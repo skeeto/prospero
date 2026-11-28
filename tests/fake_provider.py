@@ -3659,6 +3659,8 @@ GUI_PROMPTS = ("Stream slowly", "Run the tools", "be allowed", "wait for nobody"
                "Remove the lines",
                "Restore the lines",
                "Run a command to stop", "Read a long prompt",
+               "Run a long command tool", "Run a command tool to stop",
+               "Ask to read with a command",
                "Give me commands to run", "Tell me how it ran",
                "Start a subagent in a container", "Sleep in a container as a subagent")
 
@@ -4097,6 +4099,31 @@ def sc_gui(model, n, req):
             killed = any("the user stopped it" in c for c in seen)
             yield from answer(model, "The second job was killed." if killed
                               else "A job ended.")
+    elif "Run a long command tool" in prompt:
+        # [command nap] (tests/gui.py), until the user moves it to the
+        # background, as "Run a long command" below
+        if step == 0:
+            yield from tool(model, n, "nap", {"args": ["5"]})
+        elif step == 1:
+            moved = "the user moved it to the background" in str(last.get("content", ""))
+            yield from answer(model, "The nap runs as a job." if moved else "The nap ran out.")
+        else:
+            yield from answer(model, "The nap ended.")
+    elif "Run a command tool to stop" in prompt:
+        if step == 0:
+            yield from tool(model, n, "nap", {"args": ["30"]})
+        else:
+            stopped = "stopped by the user" in str(last.get("content", ""))
+            yield from answer(model, "The nap was stopped." if stopped else "The nap ran out.")
+    elif "Ask to read with a command" in prompt:
+        # [command lister] given a file outside the workspace, which asks
+        if step == 0:
+            yield from tool(model, n, "lister", {"args": ["-l", "../gui-cmdread/listed.txt"]})
+        elif "listed.txt" in str(last.get("content", "")) and \
+                not str(last.get("content", "")).startswith("Not run"):
+            yield from answer(model, "Listed outside, as allowed.")
+        else:
+            yield from answer(model, "Not listed: " + str(last.get("content", "")))
     elif "Run a long command" in prompt:
         # Until the user moves it to the background (Cmd+B), whose job's
         # end brings the agent back by itself

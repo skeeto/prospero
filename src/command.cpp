@@ -2036,6 +2036,34 @@ static Str cmdpathword(Arena *a, Str cwd, Str path, b32 write, b32 win)
     return r;
 }
 
+// What a command runs, for its record, its ask and the user's view
+// (view.cpp): the program's base name, then the words, each quoted for
+// a POSIX shell where it would need it.
+static Str cmdshowline(Arena *a, Slice<Str> argv)
+{
+    Buf b(a, 256);
+    for (iz i = 0; i < argv.len; i++) {
+        Str w     = i ? argv[i] : basename(argv[i]);
+        b32 plain = w.len > 0;
+        for (iz k = 0; k < w.len; k++) {
+            u8 c = w[k];
+            plain &= alnum(c) || c=='_' || c=='-' || c=='.' || c=='/' ||
+                     c=='=' || c==':' || c==',' || c=='+' || c=='%' || c=='@';
+        }
+        print(&b, i ? Str(" ") : Str(""));
+        if (plain) {
+            print(&b, w);
+            continue;
+        }
+        putbyte(&b, '\'');
+        for (iz k = 0; k < w.len; k++) {
+            print(&b, w[k]=='\'' ? Str("'\\''") : Str(&w[k], 1));
+        }
+        putbyte(&b, '\'');
+    }
+    return finish(&b);
+}
+
 // A command line for CreateProcessW that CommandLineToArgvW reads back
 // as prog and words. Windows commands come in a later stage: until
 // then, refused.

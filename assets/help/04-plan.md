@@ -22,6 +22,10 @@ told of the change at its next step. Subagents running then follow.
   without asking. Your project's files and the system's shared
   temporary folders stay unchanged.
 - The agent is told to run only commands that change nothing.
+- Your own commands (`[command NAME]`) are offered too. Paths they
+  write are held as the file tools' are, to the plan file and the
+  scratch folder, but a program that runs your project's code (`make`,
+  a test runner, git with its hooks) can still change anything.
 - The desktop tool may only look.
 - Subagents plan too.
 

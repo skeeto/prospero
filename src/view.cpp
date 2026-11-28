@@ -282,7 +282,10 @@ struct ViewTool {
     FileRef file;   // the file a file tool's call is about (toolfileref),
                     // relative or not: kind FREF_BAD for none
     Str  cmd;       // a shell call's command, on the first lines of its
-                    // row's text, which shows it as a code block
+                    // row's text, which shows it as a code block; a
+                    // command tool's (direct) what it runs
+    b32  direct;    // a [command] tool's call: a program run with no
+                    // shell, its row a shell row (tool.start's argv)
     i32  block;     // provisional: the response block its arguments are
     i32  status;    // VTOOL_*
     i32  exit;
@@ -313,6 +316,8 @@ struct ViewTool {
     Str  req;
     Str  kind;      // path, desktop, plan (detail the plan), plan.enter
     Str  tool;      // the tool that asked
+    Str  use;       // a command's ask: what it would do with path, read
+                    // or write; else empty
     Str  path;
     Str  detail;
     Str  hint;
@@ -854,7 +859,7 @@ static b32 toolauto(ViewMsg *m)
             return 0;
         } else if (t->job) {
             return 1;
-        } else if (t->name == "shell") {
+        } else if (t->name=="shell" || t->direct) {
             i64 cmdnl = t->cmd.len ? countnl(t->cmd)+1 : 0;
             return m->nl-cmdnl > 24;
         }
@@ -864,11 +869,11 @@ static b32 toolauto(ViewMsg *m)
 }
 
 // Whether a tool row's output is a command's, which the session's Shell
-// output toggle folds: a shell command's, and grep's, its matches as
-// they would print.
+// output toggle folds: a shell command's, a command tool's, and grep's,
+// its matches as they would print.
 static b32 toolshellish(ViewTool *t)
 {
-    return t->name=="shell" || t->name=="grep";
+    return t->name=="shell" || t->direct || t->name=="grep";
 }
 
 // Whether a tool row folds: as the user chose, else as the session's
@@ -1360,8 +1365,13 @@ static Slice<ViewMem> viewmems(Arena *a, Str index)
     return r;
 }
 
-static Str toolsummary(Arena *perm, Arena scratch, Str name, Str args, Str cwd)
+// A command tool's call (argv, from its tool.start) is what it runs.
+static Str toolsummary(Arena *perm, Arena scratch, Str name, Str args, Str cwd,
+                       Slice<Str> argv = {})
 {
+    if (argv.len) {
+        return oneline(perm, cmdshowline(&scratch, argv));
+    }
     Json *j     = jsonparse(&scratch, args).root;
     Str   cmd   = jsonstr(jsonget(j, "command"));
     Str   p     = jsonstr(jsonget(j, "path"));
@@ -1717,13 +1727,30 @@ static void toollines(FileRef *r, i64 line0, i64 n)
 // offset); a line edit (hashline) is where its topmost edit's new text
 // went, which the others don't move; a write has no line; a patch names
 // its one file, where it ends up, unless that is deleted, and several
-// files name none. Its path and temporaries are in the arena; kind is
-// FREF_BAD for no file.
-static FileRef toolfileref(Arena *a, Str name, Str args, Str result)
+// files name none. A command tool's call, given its tool.start's paths
+// and cwd, is about the first path it writes, else the first it reads
+// other than the cwd itself, a folder. Its path and temporaries are in
+// the arena; kind is FREF_BAD for no file.
+static FileRef toolfileref(Arena *a, Str name, Str args, Str result,
+                           Json *paths = 0, Str cwd = {})
 {
     FileRef r = {};
     r.kind = FREF_BAD;
-    if (name!="read" && name!="write" && name!="edit") {
+    if (paths && paths->type==JSON_ARRAY) {
+        Str read = {};
+        for (Json *e = paths->child; e && !r.path.len; e = e->next) {
+            Str p   = jsonstr(jsonget(e, "path"));
+            Str use = jsonstr(jsonget(e, "use"));
+            if (use == "write") {
+                r.path = p;
+            } else if (!read.len && p.len && p!=cwd) {
+                read = p;
+            }
+        }
+        r.path = r.path.len ? r.path : read;
+        r.kind = r.path.len ? FREF_PATH : FREF_BAD;
+        return r;
+    } else if (name!="read" && name!="write" && name!="edit") {
         return r;
     }
     Json *j     = repairargs(a, args).root;
@@ -2896,6 +2923,26 @@ static b32 viewrecord(View *v, Arena scratch, EvRec *r)
         m->tool->status   = VTOOL_RUNNING;
         m->tool->start    = r->ts;
         m->tool->startseq = r->seq;
+        Json *argv = jsonget(j, "argv");
+        if (argv->type==JSON_ARRAY && argv->child) {
+            // A command tool's: what it runs, as a shell row has its
+            // command, and the file it is about
+            ViewTool  *t     = m->tool;
+            Slice<Str> words = {};
+            for (Json *e = argv->child; e; e = e->next) {
+                words = push(&scratch, words, jsonstr(e));
+            }
+            Str     cwd = jsonstr(jsonget(j, "cwd"));
+            FileRef f   = toolfileref(&scratch, t->name, t->args, {},
+                                      jsonget(j, "paths"), cwd);
+            t->direct  = 1;
+            t->cmd     = clone(&v->aux, cmdshowline(&scratch, words));
+            t->summary = toolsummary(&v->aux, scratch, t->name, t->args, cwd, words);
+            t->file    = f;
+            t->file.path = clone(&v->aux, f.path);
+            settext(v, m, withcmd(&scratch, t, {}), 0);
+            m->collapsed = toolfolded(v, m);  // unless the user chose
+        }
         if (m->tool->name == "task") {
             Json *args = jsonparse(&scratch, m->tool->args).root;
             taskhost(v, m->tool, jsonstr(jsonget(args, "host")));
@@ -3032,6 +3079,7 @@ static b32 viewrecord(View *v, Arena scratch, EvRec *r)
         t->kind     = clone(&v->aux, jsonstr(jsonget(j, "kind")));
         t->call     = clone(&v->aux, jsonstr(jsonget(j, "call")));
         t->tool     = clone(&v->aux, jsonstr(jsonget(j, "tool")));
+        t->use      = clone(&v->aux, jsonstr(jsonget(j, "use")));
         t->path     = clone(&v->aux, jsonstr(jsonget(j, "path")));
         t->detail   = clone(&v->aux, detail);
         t->hint     = clone(&v->aux, hint);

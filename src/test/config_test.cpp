@@ -1315,6 +1315,25 @@ static void testcfgjson(Test *t)
     print(&eb, jsonint(jsonget(idle, "line"), -1));
     expect(t, "json.empty", finish(&eb), "90 1 /e/h.ini:3");
     cfgfree(c);
+
+    // A command's rows: its keys, then each usage.NAME form
+    os_write(v.os, a, "/f/h.ini", "[command rg]\nusage = rg <p>\n"
+             "usage.files = rg --files\nusage.list = rg -l <p>\n");
+    c = newconfig(v.os, &a, v.scratch, "/f/h.ini", 0);
+    d = jsonparse(&a, cfgjson(&a, c, 0));
+    Buf cb(&a, 256);
+    for (Json *s = jsonget(d.root, "settings")->child; s; s = s->next) {
+        if (jsonstr(jsonget(s, "kind")) == "command") {
+            print(&cb, jsonstr(jsonget(s, "key")));
+            putbyte(&cb, '=');
+            print(&cb, jsonstr(jsonget(s, "value")));
+            putbyte(&cb, ';');
+        }
+    }
+    expect(t, "json.command", finish(&cb),
+           "program=;description=;usage=rg <p>;timeout=120;"
+           "usage.files=rg --files;usage.list=rg -l <p>;");
+    cfgfree(c);
 }
 
 // The engine resolves endpoints and models through the configuration,

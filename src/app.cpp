@@ -4972,10 +4972,12 @@ static void guicontinue(Gui *g, GuiSession *s)
 }
 
 // A tool row the user may move to the background: a command running in
-// the foreground, or a task whose subagent is at work.
+// the foreground (a shell's or a command tool's), or a task whose
+// subagent is at work.
 static b32 bgrow(ViewTool *t)
 {
-    return t->status==VTOOL_RUNNING && !t->job && (t->name=="shell" || t->name=="task");
+    return t->status==VTOOL_RUNNING && !t->job &&
+           (t->name=="shell" || t->direct || t->name=="task");
 }
 
 // Whether the session's turn waits for something the user may move to
@@ -15624,6 +15626,12 @@ enum : i32 {
     CHK_STOPBTN,      // the running command's row shows its command as a
                       // code block, and offers Stop right of Run in background
     CHK_STOPPED,      // that row is stopped, with no job, and nothing to stop
+    CHK_DIRECTROW,    // the latest tool row is a command tool's (text its
+                      // name), its command the program's base name first
+    CHK_CMDASK,       // the latest ask is pending, a command's (text its
+                      // name) to read a path outside the workspace
+    CHK_CMDLINKED,    // the latest tool row, a command's, worked, its
+                      // header a link to the file it read (text its name)
     CHK_NEWPICKS,     // the new session's model list drew: the defaults
                       // first, then text's models (text "fake/")
     CHK_NEWPICKED,    // the combo shows the pick (pickwant)
@@ -16049,6 +16057,9 @@ static Str chknames[] = {
     "the task rows at work offer Run in background, and their subagents",
     "the running command's row shows the command, and offers Stop after Run in background",
     "Stop killed the command alone: its row is stopped, and the agent went on",
+    "the running row is a command tool's, its program's line its command",
+    "a command's ask card, to read a path outside the workspace",
+    "the command ran as allowed, its row a link to the file it read",
     "the model list has the defaults first, then the endpoint's models",
     "the model combo shows the model picked",
     "the new session has the endpoint and model picked",
@@ -17724,6 +17735,50 @@ static DriveOp m3ops[] = {
     {OP_UP, 0, 0, 0, 300, ""},
     {OP_WAIT, W_SAID, 0, 0, 10000, "It was stopped."},
     {OP_CHECK, CHK_STOPPED, 0, 0, 0, ""},
+#if !defined(_WIN32)
+    // A command tool's row ([command nap], tests/gui.py) is a shell
+    // row: Run in background moves it to a job, and Stop stops it
+    // (Windows offers commands from Stage 3)
+    {OP_PROMPT, 0, 0, 0, 0, "Run a long command tool."},
+    {OP_WAIT, W_TOOL, 0, 0, 10000, ""},
+    {OP_CHECK, CHK_DIRECTROW, 0, 0, 0, "nap"},
+    {OP_MOVE, T_TRANSCRIPTTAB, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_BGBTN, 0, 0, 0, ""},
+    {OP_KEYDOWN, 0, GKEY_CMD, KEY_CMD, 50, ""},
+    {OP_KEYDOWN, 0, GKEY_B, KEY_CMD, 50, ""},
+    {OP_KEYUP, 0, GKEY_B, KEY_CMD, 50, ""},
+    {OP_KEYUP, 0, GKEY_CMD, 0, 300, ""},
+    {OP_WAIT, W_SAID, 0, 0, 10000, "The nap runs as a job."},
+    {OP_CHECK, CHK_BGMOVED, 0, 0, 0, ""},
+    {OP_WAIT, W_SAID, 0, 0, 15000, "The nap ended."},
+    {OP_PROMPT, 0, 0, 0, 0, "Run a command tool to stop."},
+    {OP_WAIT, W_TOOL, 0, 0, 10000, ""},
+    {OP_CHECK, CHK_DIRECTROW, 0, 0, 0, "nap"},
+    {OP_WAIT, W_NAMED, 0, 0, 5000, "stop command"},
+    {OP_CHECK, CHK_STOPBTN, 0, 0, 0, ""},
+    {OP_SHOT, 0, 0, 0, 300, "10-cmdstop"},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "stop command"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_WAIT, W_SAID, 0, 0, 10000, "The nap was stopped."},
+    {OP_CHECK, CHK_STOPPED, 0, 0, 0, ""},
+    // A command given a path outside the workspace ([command lister])
+    // asks, its card saying what it would do with it; allowed, it runs,
+    // its row a link to the file
+    {OP_PROMPT, 0, 0, 0, 100, "Ask to read with a command."},
+    {OP_WAIT, W_ASK, 0, 0, 10000, ""},
+    {OP_MOVE, T_EMPTY, 0, 0, 300, ""},
+    {OP_CHECK, CHK_CMDASK, 0, 0, 0, "lister"},
+    {OP_SHOT, 0, 0, 0, 300, "10-cmdask"},
+    {OP_MOVE, T_ALLOW, 0, 0, 200, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_WAIT, W_IDLE, 0, 0, 10000, ""},
+    {OP_CHECK, CHK_ASKALLOWED, 0, 0, 0, ""},
+    {OP_CHECK, CHK_CMDLINKED, 0, 0, 0, "lister"},
+#endif
     // Then dark. The latest write undone from its row, the turn rewound
     // into a conflict with a change made outside, then forced
     {OP_SYSTHEME, 0, 1, 0, 1000, ""},
@@ -30038,8 +30093,8 @@ static b32 drivecheck(Gui *g, i32 chk)
     }
     case CHK_BGBTN: {
         ViewMsg *m = lastof(v, VIEW_TOOL);
-        return m && m->tool->name=="shell" && bgrow(m->tool) && g->bgshown==1 &&
-               canbackground(g->sess);
+        return m && (m->tool->name=="shell" || m->tool->direct) && bgrow(m->tool) &&
+               g->bgshown==1 && canbackground(g->sess);
     }
     case CHK_BGTASKS: {
         i32 rows = 0;
@@ -30060,9 +30115,31 @@ static b32 drivecheck(Gui *g, i32 chk)
         }
         i32  mi  = m ? (i32)(m - v->msgs.data) : -1;
         Doc *d   = m && !m->collapsed ? msgdoc(v, mi) : 0;
-        return m && m->tool->name=="shell" && bgrow(m->tool) && g->bgshown==1 &&
-               g->stopshown==1 && bg.x1>0 && stp.x0>=bg.x1 && d && d->blocks.len &&
-               d->blocks[0].type==DOC_CODE && copyblock(v, &g->frame, mi, 0)==m->tool->cmd;
+        return m && (m->tool->name=="shell" || m->tool->direct) && bgrow(m->tool) &&
+               g->bgshown==1 && g->stopshown==1 && bg.x1>0 && stp.x0>=bg.x1 && d &&
+               d->blocks.len && d->blocks[0].type==DOC_CODE && copyblock(v, &g->frame, mi, 0)==m->tool->cmd;
+    }
+    case CHK_DIRECTROW: {
+        ViewMsg *m    = lastof(v, VIEW_TOOL);
+        Str      name = g->ops[g->drivepc-1].text;
+        return m && m->tool->direct && m->tool->name==name && m->tool->cmd.len &&
+               m->tool->summary==m->tool->cmd && !startswith(m->tool->cmd, "/");
+    }
+    case CHK_CMDASK: {
+        ViewMsg *k = lastmsg(g, VIEW_ASK);
+        Rect     r = g->rects[RECT_ALLOW];
+        return k && k->tool->answer==VASK_PENDING && k->tool->use=="read" &&
+               k->tool->tool==g->ops[g->drivepc-1].text &&
+               startswith(k->tool->path, "/") && r.x1>r.x0 &&
+               find(k->text, "It would run: ")>=0;
+    }
+    case CHK_CMDLINKED: {
+        ViewMsg *m = lastof(v, VIEW_TOOL);
+        Rect     r = g->rects[RECT_TOOLPATH];
+        return m && m->tool->direct && m->tool->name==g->ops[g->drivepc-1].text &&
+               m->tool->status==VTOOL_OK && m->tool->file.kind==FREF_PATH &&
+               endswith(m->tool->file.path, "listed.txt") && r.x1>r.x0 &&
+               g->toolpathmsg==(i32)(m - v->msgs.data);
     }
     case CHK_STOPPED: {
         ViewMsg *m = lastof(v, VIEW_TOOL);
@@ -30074,7 +30151,8 @@ static b32 drivecheck(Gui *g, i32 chk)
         ViewMsg *m = 0;
         for (iz i = v->msgs.len-1; !m && i >= 0; i--) {
             ViewTool *t = v->msgs[i].tool;
-            m = v->msgs[i].role==VIEW_TOOL && t->name=="shell" ? &v->msgs[i] : 0;
+            m = v->msgs[i].role==VIEW_TOOL && (t->name=="shell" || t->direct)
+              ? &v->msgs[i] : 0;
         }
         ViewJob *jb = m ? findjob(v, m->tool->job) : 0;
         return m && m->tool->status==VTOOL_BACKGROUND && jb && jb->call==m->tool->call &&

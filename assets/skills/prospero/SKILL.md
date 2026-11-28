@@ -75,8 +75,13 @@ the tool's result whether it found problems there.
   otherwise: their own file overrides it below the include line.
 - Endpoints, models and `[guard]` apply from every session's next
   request, and `[ui]` at once in the window. Most else, such as tools,
-  shells, roles and MCP servers, applies to sessions started after the
-  change: say so when the user needs a new session.
+  shells, roles, MCP servers and `[command]` tools, applies to sessions
+  started after the change: say so when the user needs a new session.
+- A `[command NAME]` counts only in the user's own file, never an
+  included one. Write its `usage` as a man page's synopsis, tag every
+  path `<x:read>` or `<x:write>`, list only the options that are safe,
+  and add hidden `{words}` that keep the program from reading the
+  project's own config (`rg {--no-config}`).
 - A session on another host runs that host's engine, which reads that
   host's file; `[ui]` belongs to the window, on its own machine.
 - Afterwards, say what changed, and link the setting.

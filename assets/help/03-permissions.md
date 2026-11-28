@@ -13,6 +13,14 @@ nothing holds a command to it, and files that commands change cannot
 be undone. After a denial the agent is told to go on without the path
 and, if it cannot finish, to ask you for it when it ends its turn.
 
+Commands of your own (`[command NAME]`, see
+[Configuration](help:config#settings-worth-knowing)) are held to the
+same rules for the paths they are given: one outside asks, "Allow rg
+to read PATH?", a path holding a denied one is refused, and a write
+given a folder holding the configuration asks every time. What the
+program then does with a path is its own: a folder hands it everything
+inside.
+
 ## Answering an ask
 
 An ask shows as a card in the transcript, "Allow TOOL PATH?", with a
@@ -51,8 +59,9 @@ in the Session menu, shows the [Permissions](view:permissions) pane:
 what the agent may reach without asking, in this session and its
 subagents. Grant ahead what you expect it to need, or take back what
 it no longer does. The agent is told of each change before its next
-step. These rules hold the file tools, not shell commands, which the
-agent is told to keep to them too.
+step. These rules hold the file tools and the paths given to your
+commands, not shell commands, which the agent is told to keep to them
+too.
 
 Under **Folders and files**, the workspace comes first: the session's
 folder, the roots and the temporary directories, which you cannot

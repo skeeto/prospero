@@ -2445,6 +2445,16 @@ def main():
             before += (f"\n# Open in editor's editor, a test script, and Files' "
                        f"Open in editor's command\n[ui]\neditor = sh {shword(editor)}\n"
                        f"editor_line = sh {shword(editor)} +{{line}} {{file}}\n")
+        # Command tools (Run a long command tool, ...), and a file
+        # outside the workspace for one to ask to read; not on Windows,
+        # whose engine offers none yet, and whose checklist skips them
+        if os.name != "nt" and not isinstance(host, Remote):
+            before += ("\n# Command tools, run with no shell\n"
+                       "[command nap]\nprogram = sleep\nusage = nap <secs:int>\n"
+                       "\n[command lister]\nprogram = ls\n"
+                       "usage = lister [-l] [<path:read>...]\n")
+            host.mkdir(host.path("gui-cmdread"))
+            host.write(host.path("gui-cmdread", "listed.txt"), "listed\n")
         # A directory for the ask allowed always
         host.mkdir(host.path("gui-always"))
         host.mkdir(host.path("gui-perms"))  # and one the Permissions pane grants

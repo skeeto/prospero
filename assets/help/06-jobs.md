@@ -22,6 +22,11 @@ as for any job. Only you can do this; the agent cannot. With 16 jobs
 running already in the session, it is refused. Or Stop, right of it,
 kills the command, and the agent goes on with its output so far.
 
+Your own commands (`[command NAME]`) run as shell commands do, with
+Run in background and Stop on their rows. Each has its own `timeout`
+(two minutes by default), at which it becomes a job where the session
+has the job tools, and is killed where it has not.
+
 The Jobs pane lists the session's jobs, newest first. Each is named
 by the agent's description of its command, if it gave one, with the
 command under it; else the command is its name. Hover for all of the

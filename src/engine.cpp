@@ -16913,34 +16913,6 @@ static b32 cmdcovered(Session *s, Slice<CmdPath> paths, Slice<GuardPath> gps, iz
     return 0;
 }
 
-// What a command runs, for its record and the user: the program's base
-// name, then the words, each quoted for a POSIX shell where it would
-// need it.
-static Str cmdshowline(Arena *a, Slice<Str> argv)
-{
-    Buf b(a, 256);
-    for (iz i = 0; i < argv.len; i++) {
-        Str w     = i ? argv[i] : basename(argv[i]);
-        b32 plain = w.len > 0;
-        for (iz k = 0; k < w.len; k++) {
-            u8 c = w[k];
-            plain &= alnum(c) || c=='_' || c=='-' || c=='.' || c=='/' ||
-                     c=='=' || c==':' || c==',' || c=='+' || c=='%' || c=='@';
-        }
-        print(&b, i ? Str(" ") : Str(""));
-        if (plain) {
-            print(&b, w);
-            continue;
-        }
-        putbyte(&b, '\'');
-        for (iz k = 0; k < w.len; k++) {
-            print(&b, w[k]=='\'' ? Str("'\\''") : Str(&w[k], 1));
-        }
-        putbyte(&b, '\'');
-    }
-    return finish(&b);
-}
-
 // Run a command's program, argv[0], for the current call, as a
 // foreground command of the shell's: its PATH without the entries the
 // agent may write to, in the guard's working directory (relative path
@@ -19345,12 +19317,13 @@ static Str findprog(Os *os, Arena *perm, Arena scratch, Str path, Str prog,
 // be a file. A name is looked for on the PATH programs are found by
 // (enginepath), past its entries that are relative or that the agent
 // may write to. Either is refused where the agent may write to it, or
-// to where it leads: it could be the agent's own program.
-static Str cmdprogram(Session *s, Arena *perm, Arena scratch, Str value, Str *why,
-                      b32 *gone)
+// to where it leads: it could be the agent's own program. With no
+// session (Settings' status, putcommands), only where it is: what a
+// session's agent may write is that session's.
+static Str cmdresolve(Engine *e, Session *s, Arena *perm, Arena scratch, Str value,
+                      Str *why, b32 *gone = 0)
 {
-    Engine *e   = s->e;
-    b32     win = s->te.windows;
+    b32     win = s ? s->te.windows : HOST_WINDOWS;
     Str     v   = trim(value);
     b32     sep = 0;
     for (iz i = 0; i < v.len; i++) {
@@ -19372,18 +19345,25 @@ static Str cmdprogram(Session *s, Arena *perm, Arena scratch, Str value, Str *wh
         Str        path   = enginepath(e, &scratch, win);
         p = findpathext(e->os, perm, scratch, path, v, exts, win, 1, s);
         if (!p.len) {
-            *why = concat(perm, v, " is not found on PATH (directories the "
-                                   "agent may write to are skipped)");
+            *why = s ? concat(perm, v, " is not found on PATH (directories the "
+                                       "agent may write to are skipped)")
+                     : concat(perm, v, " is not found on PATH");
         }
     }
     if (!p.len) {
         if (gone) *gone = 1;
         return {};
-    } else if (cmdwritable(s, scratch, p)) {
+    } else if (s && cmdwritable(s, scratch, p)) {
         *why = concat(perm, p, " is in a directory the agent may write to");
         return {};
     }
     return p;
+}
+
+static Str cmdprogram(Session *s, Arena *perm, Arena scratch, Str value, Str *why,
+                      b32 *gone)
+{
+    return cmdresolve(s->e, s, perm, scratch, value, why, gone);
 }
 
 // The PATH a command's program runs with: enginepath's, without its
@@ -28516,10 +28496,97 @@ static void reconfigure(Engine *e, Arena scratch)
     }
 }
 
+// A command as Settings shows it (putcommands): its program, as a
+// session would find it but for that session's own writable roots,
+// else why it is not offered, and its forms as the agent sees them.
+struct CmdStatus {
+    Str        name;
+    Str        program;
+    Str        problem;
+    Slice<Str> shown;
+};
+
+static Slice<CmdStatus> cmdstatuses(Engine *e, Arena *a)
+{
+    Config          *c     = e->cfg;
+    b32              win   = HOST_WINDOWS;
+    Slice<Str>       names = cfgcommands(a, c->user);
+    Slice<CmdStatus> r     = {};
+    Arena            tmp   = carve(a, 1<<20);
+    for (iz i = 0; i < names.len; i++) {
+        CmdStatus st = {};
+        st.name = names[i];
+        Slice<Str> forms = cfgcmdforms(a, c->user, st.name);
+        for (iz k = 0; k < forms.len; k++) {
+            st.shown = push(a, st.shown, cmdshown(a, forms[k]));
+        }
+        CmdTool ct = {};
+        ct.name  = st.name;
+        ct.value = trim(cmdown(c, st.name, "program"));
+        Arena   t   = tmp;  // each its own
+        Str     why = {};
+        Command cmd = forms.len ? cmdcompile(&t, st.name, cmdbase(&ct), forms, win)
+                                : Command{};
+        if (!forms.len) {
+            st.problem = "it has no usage";
+        } else if (cmd.err.data) {
+            Buf b(a, 128 + cmd.err.len);
+            print(&b, "a usage line does not parse (");
+            print(&b, cmd.err);
+            print(&b, ", at column ");
+            print(&b, (i64)cmd.col);
+            putbyte(&b, ')');
+            st.problem = finish(&b);
+        } else if (win) {
+            winline(a, {}, {}, &why);
+            st.problem = why;
+        }
+        st.program = cmdresolve(e, 0, a, tmp, ct.value.len ? ct.value : st.name, &why);
+        if (!st.program.len && !st.problem.len) {
+            st.problem = why;
+        }
+        if (!st.problem.len && i >= CMD_TOOLS) {
+            // cmdoffer keeps the first CMD_TOOLS a session's role allows
+            st.problem = "it comes after the first 64 commands, the most a session "
+                         "has, unless its role leaves out some of those";
+        }
+        r = push(a, r, st);
+    }
+    return r;
+}
+
+// The user's commands, for config.get's reply, which Settings shows on
+// each one's page: commands [{name, program, problem, forms: [...]}],
+// program empty where none is found, problem empty where a session
+// whose role allows it would be offered it (but for a program in a
+// directory that session's agent may write to), forms as the agent
+// sees them, hidden {words} left out.
+static void putcommands(JsonOut *w, Slice<CmdStatus> cmds)
+{
+    putkey(w, "commands");
+    putarray(w);
+    for (iz i = 0; i < cmds.len; i++) {
+        putobject(w);
+        putstrkey(w, "name", cmds[i].name);
+        putstrkey(w, "program", cmds[i].program);
+        putstrkey(w, "problem", cmds[i].problem);
+        putkey(w, "forms");
+        putarray(w);
+        for (iz k = 0; k < cmds[i].shown.len; k++) {
+            putstr(w, cmds[i].shown[k]);
+        }
+        putend(w);
+        putend(w);
+    }
+    putend(w);
+}
+
 // Reply to config.get or config.set with the configuration as loaded.
 static void replyconfig(Engine *e, Arena scratch, i64 id, i32 cmd, CfgSet *r)
 {
-    Config *c = e->cfg;
+    Config          *c    = e->cfg;
+    Slice<CmdStatus> cmds = cmd==CMD_CONFIGGET ? cmdstatuses(e, &scratch)
+                                               : Slice<CmdStatus>{};
     Buf     b(&scratch, 1<<14);
     EvOut   w = evbegin(&b, {}, 0, os_time(e->os), EV_REPLY);
     putintkey(&w.json, "id", id);
@@ -28530,6 +28597,7 @@ static void replyconfig(Engine *e, Arena scratch, i64 id, i32 cmd, CfgSet *r)
     if (cmd == CMD_CONFIGGET) {
         putcfg(&w.json, c);
         putroles(e, &w.json);
+        putcommands(&w.json, cmds);
     } else {
         putcfgset(&w.json, c, r);
     }

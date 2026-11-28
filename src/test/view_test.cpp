@@ -551,6 +551,50 @@ static void test_view(Test *t)
         expect(t, "view.deniedopen", istr(&a, v->msgs[0].collapsed), "0");
     }
 
+    // A command tool's call ([command]): its ask says what it would do
+    // with the path; its tool.start's argv makes the row a shell row,
+    // its command the program's base name and the words, and a link to
+    // the first path it writes, else one it reads other than the cwd
+    {
+        Arena a = perm;
+        View *v = testview(&a);
+        v->foldshell = 1;
+        apply(v, a, R"({"sid":"s","seq":1,"ts":0,"ev":"assistant","turn":1,"attempt":1,"blocks":[)"
+                    R"({"t":"call","id":"d1","name":"rg","args":"{\"args\":[\"-n\",\"x y\",\"../o\"]}"}]})");
+        expect(t, "view.cmdcall", istr(&a, v->msgs[0].tool->direct), "0");
+        apply(v, a, R"({"sid":"s","seq":2,"ts":0,"ev":"ask","req":"d1/ask","call":"d1","kind":"path",)"
+                    R"("tool":"rg","use":"read","path":"/o","detail":"outside\nIt would run: rg -n 'x y' /o",)"
+                    R"("deadline":30000,"dflt":"deny"})");
+        ViewTool *k = v->msgs[1].tool;
+        expect(t, "view.cmdask", concat(&a, k->tool, concat(&a, " ", k->use)), "rg read");
+        apply(v, a, R"({"sid":"s","seq":3,"ts":0,"ev":"answer","req":"d1/ask","decision":"allow","by":"user"})");
+        apply(v, a, R"({"sid":"s","seq":4,"ts":0,"ev":"tool.start","call":"d1","name":"rg",)"
+                    R"("args":"{\"args\":[\"-n\",\"x y\",\"../o\"]}","cwd":"/w",)"
+                    R"("argv":["/usr/bin/rg","--no-config","-n","--","x y","/o","."],)"
+                    R"("paths":[{"path":"/w","use":"read"},{"path":"/o","use":"read"}]})");
+        ViewTool *d = v->msgs[0].tool;
+        expect(t, "view.cmddirect", istr(&a, d->direct*10 + v->msgs[0].collapsed), "11");
+        expect(t, "view.cmdline", d->cmd, "rg --no-config -n -- 'x y' /o .");
+        expect(t, "view.cmdsummary", d->summary, d->cmd);
+        expect(t, "view.cmdfile", d->file.path, "/o");
+        expect(t, "view.cmdrunning", v->msgs[0].text, "rg --no-config -n -- 'x y' /o .\n");
+        apply(v, a, R"({"sid":"s","seq":5,"ts":0,"ev":"tool.end","call":"d1","status":"error","exit":1,"text":"","ms":3})");
+        // Shell output folded, as a shell row's is, failed or not
+        expect(t, "view.cmdend", istr(&a, v->msgs[0].collapsed), "1");
+        Doc *dd = msgdoc(v, 0);
+        expect(t, "view.cmddoc", istr(&a, dd->blocks.len && dd->blocks[0].type==DOC_CODE), "1");
+
+        // A write path wins over the reads before it
+        apply(v, a, R"({"sid":"s","seq":6,"ts":0,"ev":"assistant","turn":1,"attempt":1,"blocks":[)"
+                    R"({"t":"call","id":"d2","name":"ctags","args":"{}"}]})");
+        apply(v, a, R"({"sid":"s","seq":7,"ts":0,"ev":"tool.start","call":"d2","name":"ctags","args":"{}",)"
+                    R"("cwd":"/w","argv":["/bin/ctags","-R","-f","/w/tags","src"],)"
+                    R"("paths":[{"path":"/w/src","use":"read"},{"path":"/w/tags","use":"write"}]})");
+        ViewTool *w = v->msgs[2].tool;
+        expect(t, "view.cmdwrite", w->file.path, "/w/tags");
+        expect(t, "view.cmdshellish", istr(&a, toolshellish(w)), "1");
+    }
+
     // The agent's questions: no text while they wait, the form's height
     // below, read-only too; answered, the questions with the answers
     {

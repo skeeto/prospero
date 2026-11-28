@@ -95,6 +95,76 @@ static void testcmdroles(Test *t)
            "norg=[\"ctags\"] open=[\"rg\",\"ctags\"] ");
 }
 
+// Settings' view of the user's commands (config.get's commands): the
+// program found on PATH, or why none is offered, and the forms as the
+// agent sees them, hidden words left out.
+static void testcmdstatus(Test *t)
+{
+    if (HOST_WINDOWS) {
+        return;  // Windows paths, and no commands there yet (winline)
+    }
+    Arena  a = t->perm;
+    CfgEnv v = newcfgenv(&a);
+    os_mkdirs(v.os, a, "/usr/bin");
+    os_write(v.os, a, "/usr/bin/rg", "");
+    os_write(v.os, a, "/r/h.ini",
+             "[command rg]\nusage = rg {--no-config} <pattern>\nusage.files = rg --files\n"
+             "[command bad]\nprogram = rg\nusage = bad [-x\n"
+             "[command none]\nprogram = rg\n"
+             "[command gone]\nusage = gone\n");
+    Engine *e = alloc<Engine>(&a);
+    e->os   = v.os;
+    e->cfg  = newconfig(v.os, &a, v.scratch, "/r/h.ini", 0);
+    e->ini  = e->cfg->ini;
+    e->home = "/home/u";
+    Str env[] = {"PATH=/usr/bin"};
+    e->env = {env, 1, 1};
+
+    Buf     b(&a, 1024);
+    JsonOut w = {&b};
+    putobject(&w);
+    putcommands(&w, cmdstatuses(e, &a));
+    putend(&w);
+    JsonDoc d = jsonparse(&a, finish(&b));
+    Buf     got(&a, 512);
+    for (Json *c = jsonget(d.root, "commands")->child; c; c = c->next) {
+        print(&got, jsonstr(jsonget(c, "name")));
+        print(&got, "|");
+        print(&got, jsonstr(jsonget(c, "program")));
+        print(&got, "|");
+        print(&got, jsonstr(jsonget(c, "problem")));
+        print(&got, "|");
+        print(&got, jsonget(c, "forms")->raw);
+        print(&got, "\n");
+    }
+    expect(t, "command statuses", finish(&got),
+           "rg|/usr/bin/rg||[\"rg <pattern>\",\"rg --files\"]\n"
+           "bad|/usr/bin/rg|a usage line does not parse (a [ is not closed, at column 5)"
+           "|[\"bad [-x\"]\n"
+           "none|/usr/bin/rg|it has no usage|[]\n"
+           "gone||gone is not found on PATH|[\"gone\"]\n");
+
+    // Past the 64 a session may have, each says so
+    Buf many(&a, 4096);
+    for (i32 i = 0; i < CMD_TOOLS+2; i++) {
+        print(&many, "[command c");
+        print(&many, (i64)i);
+        print(&many, "]\nprogram = rg\nusage = rg <p>\n");
+    }
+    os_write(v.os, a, "/r/many.ini", finish(&many));
+    e->cfg = newconfig(v.os, &a, v.scratch, "/r/many.ini", 0);
+    e->ini = e->cfg->ini;
+    Slice<CmdStatus> st = cmdstatuses(e, &a);
+    expect(t, "command statuses: count", istr(&a, (i32)st.len), istr(&a, CMD_TOOLS+2));
+    if (st.len == CMD_TOOLS+2) {
+        expect(t, "command statuses: 64th", st[CMD_TOOLS-1].problem, "");
+        expect(t, "command statuses: 65th", st[CMD_TOOLS].problem,
+               "it comes after the first 64 commands, the most a session has, "
+               "unless its role leaves out some of those");
+        expect(t, "command statuses: 66th", istr(&a, !!st[CMD_TOOLS+1].problem.len), "1");
+    }
+}
+
 // Where a command's program may not be: where the agent may write, the
 // memory directory too, by path or by where it leads. A PATH entry
 // there is passed over, as are relative ones, when a program is looked
@@ -1664,6 +1734,7 @@ static void test_engine(Test *t)
     testtilde(t);
     testroles(t);
     testcmdroles(t);
+    testcmdstatus(t);
     testcmdwritable(t);
     testlist(t);
     testsidecars(t);

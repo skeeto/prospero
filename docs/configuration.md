@@ -10,8 +10,8 @@ until a setting is first saved, which writes the file from its
 built-in copy ([assets/prospero.ini](../assets/prospero.ini)). The copy
 sets nothing, and documents every section and key: `[endpoint NAME]`,
 `[model NAME]`, `[role NAME]`, `[guard]`, `[tools]`, `[instructions]`,
-`[skills]`, `[sessions]`, `[ui]`, `[desktop]`, `[host]`, `[remote NAME]`
-and `[container]`. Changes take effect while it
+`[skills]`, `[sessions]`, `[ui]`, `[desktop]`, `[host]`, `[remote NAME]`,
+`[command NAME]` and `[container]`. Changes take effect while it
 runs. An unknown key or a bad value is reported in the diagnostics,
 and a bad value falls back to its default: nothing in the file keeps
 Prospero from starting. The settings window edits the file a line at a
@@ -54,7 +54,7 @@ settings, an
 `[tools] shell` other than a keyword (`auto`, `sh`, `powershell`,
 `cmd`, `builtin` or `bash (builtin)`, and `bash` except on Windows),
 `[tools] shells` and `git`, a `[shell]` section that your own file has
-no header for, and
+no header for, every `[command]` setting, and
 `[ui] editor`, `editor_line`, `editor_remote` and `terminal` are
 ignored. It may define an MCP server by its url, and `[web]`, but
 cannot change a server your own file gives the `url` or `command` of,
@@ -488,6 +488,136 @@ is set (as "Prospero", or as `client_name`), and uses PKCE. The browser comes ba
 as some servers require, needs it. It keeps the tokens in the state directory's
 `mcp/auth`, mode 0600, and refreshes them when the server refuses
 one. `prospero mcp logout NAME`, or Sign out, forgets them.
+
+## Commands
+
+A `[command NAME]` section makes a program a tool of its own, named
+NAME, which the agent calls with one `args` array and which runs with
+no shell between. What it may be given is its usage, written as a man
+page's synopsis; the agent's words must match one of its forms, and
+the program gets them normalized, with every path checked by the
+guard first. A role without `shell`, such as the built-in `explore`,
+can still search code this way.
+
+    [command rg]
+    description = Search file contents with ripgrep
+    usage = rg {--no-config} [-inwFUvlco] [-A <n:int>] [-B <n:int>] [-C <n:int>] [-m <n:int>] [-g <glob>]... [-t <type>]... [--hidden] [--no-ignore] [--] <pattern> [<path:read>...]
+    usage.files = rg {--no-config} --files [-g <glob>]... [-t <type>]... [--hidden] [--no-ignore] [<path:read>...]
+
+`program` is the executable: a name found on PATH, or an absolute path
+(`~/` for the home directory), by default NAME. `description` is what
+the agent is told the command is for, followed by its forms. `timeout`
+is how many seconds a call may run (120 by default); then it becomes a
+background job where the session has `job_output` and `job_kill`, and
+is killed where it has not. A command's row in the transcript is a
+shell command's, with Stop and Run in background, its command line the
+program's name and the words it was given.
+
+A form is a `usage` key, or `usage.NAME` for each more, tried in file
+order; the first that matches runs, and NAME only tells them apart. A
+form begins with NAME or the program's name, then:
+- `-a` or `[-abc]` flags, required or not, and `--name` long ones;
+- `-m <n>` and `--name=<v>` options with values;
+- `[ ]` around what is optional, `( a | b )` a choice, and `...` after
+  what may repeat;
+- `<name>` a word the agent gives, the name being what it sees. A tag
+  says what it is: `<x:read>` a path the program reads, `<x:write>` one
+  it writes, and `<x:int>` a whole number. Untagged, it is passed as
+  given;
+- `{words}`, passed where they stand but never shown to the agent nor
+  matched.
+
+Options are those listed, never any word beginning with `-`: leaving
+out `rg --pre`, `-z` and `-f`, `git -c` and `--output`, and `ctags
+--options` is what keeps such a program from running another. The
+agent's options may come in any order before the operands; they reach
+the program as the usage spells them, one to a word, an option's value
+a word of its own after it. A value given as its own word may not
+begin with `-`, nor may an untagged operand unless it follows `--`. A
+path a program reads inside the session's folder is passed relative to
+it (`./` in front where its first character could be read as an option
+or a response file), and every other path absolute, each just as the
+guard judged it.
+
+Hidden words harden a program that reads its own configuration, some
+of which may lie in the workspace:
+
+    [command ctags]
+    usage = ctags {--options=NONE} [-a] -R -f <out:write> <src:read>...
+    usage.list = ctags {--options=NONE} -x <src:read>...
+
+    [command gitlog]
+    program = git
+    usage = git {-c core.fsmonitor=false} log {--no-textconv --no-ext-diff} [-n <n:int>] [--oneline] [--] [<path:read>...]
+
+Paths go through the guard as the file tools' do. A path in the
+workspace or another root needs no ask. Outside them a call asks, as
+"Allow rg to read PATH?", with an "always" as read and write have,
+and several such paths in one call ask one at a time. A write value
+that holds the configuration's files is asked about every time, with
+no "always". A path that holds one you denied is refused, since the
+program would be given all of it, and so is one that holds other
+sessions' worktrees (`.prospero/worktrees`) while one exists. In
+Bypass nothing asks, but denied paths are still refused, as is a write
+value holding the state directory. A program inside the workspace or
+any root the agent may write to is refused, and PATH directories there
+are skipped, as it could be the agent's own.
+
+In plan mode the commands are offered too. A read is checked as
+always; a write value only to the plan or the session's scratch
+directory runs, and any other is refused, as the write tool's path is.
+
+Commands come with roles, as MCP servers' tools do. A session with no
+role, or whose role has no tools list (as the built-in `general`), has
+every command; a built-in model's session with neither has none. A
+role's tools list names commands as it names tools: NAME for one, `*`
+for every one, and `-NAME` to take one away, while `default` gives
+none. The built-in `explore` role has a command only when `[role
+explore] tools` names it. A subagent has its role's commands, or else
+its parent's.
+
+Only your own file's `[command]` sections count: anything an included
+file sets for one is ignored, as an included form would widen what may
+run. A change reaches only sessions started after it, and those that
+compact; a call to a command whose definition has changed, has gone,
+or whose program is now found elsewhere is refused, saying a new
+session has the new one. Settings shows on a command's page whether
+sessions are offered it, the program it runs, which roles have it, its
+forms as the agent sees them, and the warnings on its lines. Windows
+engines offer no commands yet, and say so.
+
+### Not a sandbox
+
+A command guards the paths the agent names, not what the program does
+with them:
+- Programs read their own configuration, some of it in the workspace,
+  which an agent that can write there can change: `.git/config` and
+  `.gitattributes` textconv drivers under `git log -p`, or `.ctags.d/`.
+  Harden each with hidden `{…}` words, as `{--no-config}` for rg,
+  `{--options=NONE}` for ctags, and `{--no-textconv --no-ext-diff}`
+  for git.
+- A write value hands the program the whole subtree under it, not
+  just the file it is meant for.
+- Links inside a directory a command is given are not judged: the
+  program follows them where they lead.
+- Plan mode still runs commands that execute the workspace's code,
+  such as `make`, `pytest`, or git's hooks; leave those out of a role
+  used to plan.
+- Tag every path with `:read` or `:write`: an untagged word goes to
+  the program as given, and the guard never sees it.
+- An option whose value is optional, as `--color[=WHEN]`, is written
+  `--color=<when>`, so that the next word is never taken as its value.
+- Single-dash long options, as `find -name`, are not supported.
+- A non-zero exit reads as an error, as for the shell, though some
+  programs exit non-zero for an ordinary outcome: `rg` exits 1 when
+  nothing matches.
+- In a session whose folder is the home directory, programs in
+  `~/.local/bin` and `~/.cargo/bin` are refused, being in a directory
+  the agent may write to; give such a program by a path outside it, or
+  start the session elsewhere.
+- Nothing checks that the program is executable before it runs; one
+  that is not fails to start.
+- Rewinding does not put back what commands wrote, as for the shell.
 
 ## Web search
 

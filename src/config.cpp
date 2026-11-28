@@ -4615,8 +4615,9 @@ static void putcfgrow(JsonOut *w, Config *c, CfgKey *k, Str kind, Str name,
     putend(w);
 }
 
-// Every schema key of one section, as in effect, and for a model each
-// template argument, its own and then those it inherits.
+// Every schema key of one section, as in effect, for a model each
+// template argument, its own and then those it inherits, and for a
+// command each of its usage.NAME forms.
 static void putcfgsection(JsonOut *w, Config *c, Str kind, Str name)
 {
     b32 local = 0;
@@ -4639,7 +4640,16 @@ static void putcfgsection(JsonOut *w, Config *c, Str kind, Str name)
         putcfgrow(w, c, k, kind, name, k->key, e, like, local);
     }
 
-    if (kind != "model") {
+    if (kind == "command") {
+        CfgKey     *k = cfgkey(kind, "usage.");
+        IniSection *s = inisection(c->ini, kind, name);
+        for (IniEntry *e = s ? s->keys : 0; e; e = e->next) {
+            if (k && startswith(e->key, "usage.") && e->key.len>6) {
+                putcfgrow(w, c, k, kind, name, e->key, e, {}, 0);
+            }
+        }
+        return;
+    } else if (kind != "model") {
         return;
     }
     Str chain[CFG_LIKEMAX];

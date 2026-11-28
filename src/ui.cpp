@@ -1651,6 +1651,14 @@ static ImVec2 drawheader(Gui *g, Pen *p, View *v, ViewMsg *m, i64 nowms)
             pen(p, "Send credentials to ", STYLE_BOLD, pal->amber);
             pen(p, t->path, STYLE_CODE, pal->summary);
             pen(p, "?  ", STYLE_BOLD, pal->amber);
+        } else if (t->use=="read" || t->use=="write") {
+            // A command's: what it would do with the path
+            pen(p, "Allow ", STYLE_BOLD, pal->amber);
+            pen(p, t->tool, STYLE_CODE, pal->summary);
+            pen(p, t->use=="write" ? Str(" to write ") : Str(" to read "),
+                STYLE_BOLD, pal->amber);
+            pen(p, t->path, STYLE_CODE, pal->summary);
+            pen(p, "?  ", STYLE_BOLD, pal->amber);
         } else {
             Buf b(&a, 256);
             print(&b, t->tool);
@@ -2004,10 +2012,10 @@ static void itemnamed(Gui *, Str);
 static b32  hostlive(Gui *, GuiSession *);
 
 // Whether a row's command can be stopped alone (call.stop): a shell call
-// running in the foreground, as its host can.
+// or a command tool's running in the foreground, as its host can.
 static b32 canstop(Gui *g, GuiSession *s, ViewTool *t)
 {
-    return s && s->view && !s->readonly && t->name=="shell" &&
+    return s && s->view && !s->readonly && (t->name=="shell" || t->direct) &&
            t->status==VTOOL_RUNNING && !t->job && !t->stopasked &&
            hostcap(s->host, "call.stop") && hostlive(g, s);
 }
@@ -14545,9 +14553,16 @@ static void drawperms(Gui *g)
     b32         ro   = s->readonly;
 
     ImGui::PushTextWrapPos(0);
-    ImGui::TextDisabled("For this session and its subagents. These rules hold the "
-                        "file tools, not shell commands. The agent is told of each "
-                        "change before its next step.");
+    if (hostcap(s->host, "command")) {
+        ImGui::TextDisabled("For this session and its subagents. These rules hold the "
+                            "file tools and the paths given to commands, not shell "
+                            "commands. The agent is told of each change before its "
+                            "next step.");
+    } else {
+        ImGui::TextDisabled("For this session and its subagents. These rules hold the "
+                            "file tools, not shell commands. The agent is told of each "
+                            "change before its next step.");
+    }
     if (v && v->bypass) {
         ImGui::PushStyleColor(ImGuiCol_Text, pal->amber);
         ImGui::TextUnformatted("Bypass mode: nothing asks, but denied paths are refused.");
@@ -16399,6 +16414,112 @@ static void drawmcp(Gui *g, Arena a, Str name)
     ImGui::PopID();
 }
 
+// A command's page, above its settings: whether a session would be
+// offered it and what it runs, as the engine judged at config.get
+// (commands), which roles have it, its forms as the agent sees them, and
+// the configuration's warnings within its section of your file.
+static void drawcmdpage(Gui *g, Arena a, Str name)
+{
+    f32         sc   = g->scale;
+    ImGuiStyle &st   = ImGui::GetStyle();
+    Json       *list = jsonget(g->cfg, "commands");
+    Json       *c    = 0;
+    for (Json *e = list->child; e; e = e->next) {
+        c = jsonstr(jsonget(e, "name"))==name ? e : c;
+    }
+    CfgHead *own     = cfghead(g, "command", name, 1);
+    Str      problem = jsonstr(jsonget(c, "problem"));
+    Str      program = jsonstr(jsonget(c, "program"));
+    u32      dot     = g->pal->dim;
+    Buf      b(&a, 256);
+    if (list->type != JSON_ARRAY) {
+        print(&b, "The engine is too old to show whether sessions are offered it");
+    } else if (!own) {
+        print(&b, "Not offered: a command comes only from your own file");
+        dot = g->pal->bad;
+    } else if (!c) {
+        print(&b, "Not offered: see the warnings");
+        dot = g->pal->bad;
+    } else if (problem.len) {
+        print(&b, "Not offered: ");
+        print(&b, problem);
+        dot = g->pal->amber;
+    } else {
+        print(&b, "Offered to sessions whose role allows it. It runs ");
+        print(&b, program);
+        print(&b, ", with no shell, unless that is in a directory the session's "
+                  "agent may write to.");
+        dot = g->pal->ok;
+    }
+    pushstr(concat(&a, "command ", name));
+    ImVec2 p  = ImGui::GetCursorScreenPos();
+    f32    lh = ImGui::GetTextLineHeight();
+    drawdot(ImGui::GetWindowDrawList(), v2(p.x + 4*sc, p.y + lh/2 + st.FramePadding.y),
+            3.5f*sc, dot);
+    ImGui::Dummy(v2(10*sc, 0));
+    ImGui::SameLine();
+    ImGui::AlignTextToFramePadding();
+    ImGui::PushTextWrapPos(0);
+    text(finish(&b));
+    itemnamed(g, concat(&a, "command state ", name));
+
+    // The roles that have it; a session with none has every command,
+    // but on the built-in model
+    Buf r(&a, 256);
+    for (Json *k = jsonget(g->cfg, "roles")->child; k; k = k->next) {
+        for (Json *n = jsonget(k, "commands")->child; n; n = n->next) {
+            if (jsonstr(n) == name) {
+                print(&r, r.len ? Str(", ") : Str("Roles that have it: "));
+                print(&r, jsonstr(jsonget(k, "name")));
+            }
+        }
+    }
+    if (c && !problem.len) {
+        ImGui::TextDisabled("%s", cstr0(&a, r.len ? finish(&r) : Str("No role has it.")));
+    }
+
+    // Its forms as the agent sees them, {words} left out
+    Json *forms = jsonget(c, "forms");
+    if (forms->child) {
+        ImGui::TextDisabled("%s", forms->child->next ? "The agent sees these forms:"
+                                                     : "The agent sees this form:");
+        ImGui::PushFont(g->fonts.mono, 0);
+        for (Json *f = forms->child; f; f = f->next) {
+            ImGui::Indent();
+            text(jsonstr(f));
+            ImGui::Unindent();
+        }
+        ImGui::PopFont();
+    }
+
+    // The warnings on its lines, which end at the next section's header
+    i64 lo = own ? own->line : 0;
+    i64 hi = 0;
+    for (iz i = 0; own && i < g->cfgheads.len; i++) {
+        CfgHead *h = &g->cfgheads[i];
+        if (h->file==own->file && h->line>lo && (!hi || h->line<hi)) {
+            hi = h->line;
+        }
+    }
+    for (Json *d = own ? jsonget(g->cfg, "diags")->child : 0; d; d = d->next) {
+        i64 line = jsonint(jsonget(d, "line"), 0);
+        if (jsonstr(jsonget(d, "file"))!=own->file || line<lo || (hi && line>=hi)) {
+            continue;
+        }
+        b32 err = jsonstr(jsonget(d, "severity")) == "error";
+        Buf m(&a, 256);
+        print(&m, "Line ");
+        print(&m, line);
+        print(&m, ": ");
+        print(&m, jsonstr(jsonget(d, "message")));
+        ImGui::PushStyleColor(ImGuiCol_Text, err ? g->pal->bad : g->pal->amber);
+        text(finish(&m));
+        ImGui::PopStyleColor();
+    }
+    ImGui::PopTextWrapPos();
+    ImGui::PopID();
+}
+
 // A chatgpt endpoint's sign-in, on its page: who is signed in, as the
 // main host's engine lists it (models, asked as the page shows), with
 // Sign in and Sign out.
@@ -16573,6 +16694,8 @@ static void drawcfgpage(Gui *g, Arena scratch)
         drawremote(g, a, name, RECT_PAGECONNECT);
     } else if (kind=="mcp" && name.len) {
         drawmcp(g, a, name);
+    } else if (kind=="command" && name.len) {
+        drawcmdpage(g, a, name);
     } else if (kind=="endpoint" && name.len) {
         drawapprove(g, a, kind, name);
         Str epkind = cfgepkind(g, name);
