@@ -884,6 +884,7 @@ static u32     os_guilimits(Os *);
 #include "instructions.cpp"
 #include "memory.cpp"
 #include "skills.cpp"
+#include "command.cpp"  // after tools.cpp, guard.cpp, provider.cpp: toolnames, normpath, repairargs
 #include "config.cpp"
 #include "mcp.cpp"
 #include "admit.cpp"

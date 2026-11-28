@@ -734,6 +734,7 @@ static Str istr(Arena *a, i64 v)
 #include "test/instructions_test.cpp"
 #include "test/memory_test.cpp"
 #include "test/skills_test.cpp"
+#include "test/command_test.cpp"
 #include "test/config_test.cpp"
 #include "test/mcp_test.cpp"
 #include "test/engine_test.cpp"  // after config's test platform
@@ -847,6 +848,7 @@ int main()
     test_engine(&t);
     test_git(&t);
     test_worktree(&t);
+    test_command(&t);
     test_config(&t);
     test_mcp(&t);
     test_deploy(&t);

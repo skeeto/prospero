@@ -511,6 +511,72 @@ static void test_guard(Test *t)
         Str got = guarddenylex(&dg, lex[i].path);
         expect(t, concat(a, "denylex ", lex[i].path), got.data ? got : Str("-"), lex[i].want);
     }
+
+    // A deny under a directory handed to a program whole: lexically, for
+    // real through a link, never the directory itself, nor one inside the
+    // deny, and a grant inside it opens nothing (each real path given as
+    // realpathof would, were /w/tog a link to /g)
+    struct { Str path, real, want; } under[] = {
+        {"/w",          "/w",          "/w/sec"},
+        {"/",           "/",           "/w/sec"},
+        {"/w/sec",      "/w/sec",      "-"},       // the deny itself
+        {"/w/tosec",    "/w/sec",      "-"},       // the same, by a link
+        {"/w/sec/open", "/w/sec/open", "-"},       // inside it
+        {"/w/sub",      "/w/sub",      "-"},
+        {"/w/tog",      "/g",          "/g/hid"},  // through a link
+        {"/w/tog",      {},            "-"},       // with no real path
+        {"/g",          {},            "/g/hid"},
+        {"/w/secret",   "/w/secret",   "-"},       // a prefix, not a parent
+    };
+    for (iz i = 0; i < countof(under); i++) {
+        Str got = guarddenyunder(&dg, under[i].path, under[i].real);
+        expect(t, concat(a, "denyunder ", under[i].path), got.data ? got : Str("-"),
+               under[i].want);
+    }
+    Guard nd = newguard(os, a, "/w", "/home/u", {}, "", 0);
+    expect(t, "denyunder none", istr(a, guarddenyunder(&nd, "/", "/").data != 0), "0");
+
+    // Other sessions' worktrees, a hole not the user's: only with any
+    {
+        Guard wg = newguard(os, a, "/w", "/home/u", {}, "", 0);
+        guardhole(os, a, &wg, "/w/.prospero/worktrees");
+        Str d = guarddenyunder(&wg, "/w", "/w");
+        expect(t, "holeunder deny only", d.data ? d : Str("-"), "-");
+        Str h = guarddenyunder(&wg, "/w", "/w", 1);
+        expect(t, "holeunder any", h.data ? h : Str("-"), "/w/.prospero/worktrees");
+        Str in = guarddenyunder(&wg, "/w/.prospero/worktrees/x", "/w/.prospero/worktrees/x", 1);
+        expect(t, "holeunder inside", in.data ? in : Str("-"), "-");
+        Str sib = guarddenyunder(&wg, "/w/src", "/w/src", 1);
+        expect(t, "holeunder beside", sib.data ? sib : Str("-"), "-");
+    }
+
+    // Where a write could land: the working directory, a grant for
+    // writes, scratch and temp (hidden roots), but not the session's own
+    // directory, a grant for reads, or memory (read-only roots), and
+    // holes do not count
+    os_mkdirs(os, *a, "/s/scratch");
+    os_mkdirs(os, *a, "/s/mem");
+    guardadd(os, a, &h, "/s/scratch", ROOT_HIDDEN|ROOT_MISSING);
+    guardadd(os, a, &h, "/s/mem", ROOT_HIDDEN|ROOT_MISSING|ROOT_READ);
+    struct { Guard *g; Str path, real; b32 want; } writable[] = {
+        {&h,  "/w/bin/rg",          "/w/bin/rg",          1},  // cwd
+        {&h,  "/g/later/rg",        {},                   1},  // write grant
+        {&h,  "/x/extra/rg",        "/x/extra/rg",        0},  // read grant
+        {&h,  "/s/sess/rg",         "/s/sess/rg",         0},  // session's
+        {&h,  "/s/mem/rg",          "/s/mem/rg",          0},  // memory
+        {&h,  "/s/scratch/rg",      {},                   1},  // scratch
+        {&h,  "/tmp/rg",            "/private/tmp/rg",    1},  // temp
+        {&h,  "/private/tmp/rg",    {},                   1},
+        {&h,  "/usr/bin/rg",        "/usr/bin/rg",        0},
+        {&h,  "/usr/local/bin/rg",  "/w/rg",              1},  // a link in
+        {&dg, "/w/sec/rg",          "/w/sec/rg",          1},  // in a hole
+    };
+    for (iz i = 0; i < countof(writable); i++) {
+        b32 got = guardwritable(writable[i].g, writable[i].path, writable[i].real);
+        expect(t, concat(a, "writable ", writable[i].path), istr(a, got),
+               istr(a, writable[i].want));
+    }
+
     GuardPath dp = guardpath(os, a, &dg, "/w/sec/s.txt", 1);
     Str why = guardwhy(a, "read", &dp, "/w");
     expect(t, "deny why", istr(a, find(why, "denied in the Permissions pane") >= 0), "1");

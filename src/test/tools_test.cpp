@@ -227,6 +227,23 @@ static void test_tools(Test *t)
                "No tool named \"bash\" is available, so nothing was run. The "
                "tools are: read, grep, glob.");
 
+        // Commands: listed after the built-in tools, suggested for a
+        // namespaced name before an alias (rg is grep's), and a command
+        // of the user's that the session does not offer said to be so
+        Str cmds[] = {"rg", "ctags"};
+        expect(t, "unknown with commands", unknowntool(a, "functions.rg", deny, {cmds, 2, 2}),
+               "No tool named \"functions.rg\" is available, so nothing was run. "
+               "The tools are: read, grep, glob, rg, ctags. Did you mean \"rg\"?");
+        expect(t, "rg is grep's without commands",
+               istr(a, find(unknowntool(a, "functions.rg", deny), "Did you mean \"grep\"?")>0), "1");
+        expect(t, "a command not offered", unknowntool(a, "lint", deny, {cmds, 2, 2}, 1),
+               "No tool named \"lint\" is available, so nothing was run. The "
+               "tools are: read, grep, glob, rg, ctags. [command lint] is not "
+               "among this session's tools.");
+        expect(t, "only commands", unknowntool(a, "x", ~(u32)0, {cmds, 1, 1}),
+               "No tool named \"x\" is available, so nothing was run. The tools "
+               "are: rg.");
+
         // task: description is forgiven, the prompt is not
         Args ta = parseargs(a, TOOL_TASK, "{\"description\":\" Find it \","
                             "\"prompt\":\"Find the parser\",\"role\":\"explore\","
@@ -1578,12 +1595,33 @@ static void test_tools(Test *t)
                "it, but go on with other work, or end your turn if there is nothing "
                "else to do. Use job_output to read more of its output, and job_kill "
                "to stop it]");
+        e.moved      = 0;
+        e.nojobtools = 1;
+        o = shellresult(os, a, "/s/none.log", &e);
+        expect(t, "a job without the job tools", o.text, "[still running after 2 "
+               "minutes, so it continues in the background as job 3. You will be "
+               "told when it ends, at your next request after that: do not poll it "
+               "or wait for it, but go on with other work, or end your turn if there "
+               "is nothing else to do.]");
         e = {};
         e.timedout = 1;
         e.nojob    = 1;
         e.timeout  = 5;
         o = shellresult(os, a, "/s/none.log", &e);
         expect(t, "no room for a job", istr(a, find(o.text, "too many background jobs")>0), "1");
+        e.direct = 1;
+        o = shellresult(os, a, "/s/none.log", &e);
+        expect(t, "no room for a command's job", istr(a, find(o.text, "too many background jobs")>0), "1");
+        e.nojob = 0;
+        o = shellresult(os, a, "/s/none.log", &e);
+        expect(t, "a command timed out", o.text, "[timed out after 5 seconds: the "
+               "command was killed. Give it less to do at once, as fewer or narrower "
+               "paths]");
+        e.direct = 0;
+        o = shellresult(os, a, "/s/none.log", &e);
+        expect(t, "the shell timed out", o.text, "[timed out after 5 seconds: the "
+               "command was killed. Run long jobs with a larger timeout, or in "
+               "smaller steps]");
 
         e = {};
         e.ms = 3249;

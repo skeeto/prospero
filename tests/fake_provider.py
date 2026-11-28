@@ -3355,6 +3355,99 @@ sc_mcp_plan = sc_mcp_flow
 
 sc_mcp_home = sc_mcp_policy
 
+
+# Commands ([command NAME]): programs that print their words, one to a
+# line in brackets, then where they ran (tests/scenarios.py, argvprog).
+
+def sc_command_run(model, n, req):
+    yield from mcp_steps(model, n, req, [
+        ("lister", {"args": ["-in", "foo"]}),
+        ("lister", {"args": "printargs -m 007 foo src"}),
+        ("lister", {"args": ["printargs", "-n", "foo"]}),
+        ("counter", {"args": ["counter", "5"]}),
+        ("lister", {"args": ["-x", "foo"]}),
+        ("lister", {"args": "foo | head"}),
+        ("lister", {"args": ["foo", "@x", "--", "-y"]}),
+        ("lister", {"args": ["foo", "/"]}),
+        "Done with commands."])
+
+
+def sc_command_roles(model, n, req):
+    # Each subagent calls lister, offered or not, and says which it was
+    k = step(req)
+    if "# Subagent" in system_of(req):
+        if k == 0:
+            yield from tool(model, n, "lister", {"args": ["hi"]})
+        else:
+            have = "yes" if "lister" in tool_names(req) else "no"
+            yield from answer(model, have + ": " + tool_results(req)[0][:600])
+        return
+    if k == 0:
+        yield from calls(model, n, [
+            ("task", {"description": "Named", "prompt": "named", "role": "named"}),
+            ("task", {"description": "No list", "prompt": "nolist", "role": "nolist"}),
+            ("task", {"description": "Not it", "prompt": "notit", "role": "notit"}),
+            ("task", {"description": "Explore", "prompt": "explore", "role": "explore"})])
+    else:
+        yield from answer(model, "Heard them.")
+
+
+def sc_command_resolve(model, n, req):
+    # Three runs of one session, by their prompts: calls in the first two,
+    # then reads until it compacts, each file read once (the summary
+    # names those read before it)
+    said = last_user_text(req)
+    k = since_user(req)
+    first = [("onpath", {"args": ["x"]}), ("moved", {"args": ["x"]})]
+    again = [("gone", {"args": ["x"]}), ("edited", {"args": ["x"]}),
+             ("moved", {"args": ["x"]}), ("onpath", {"args": ["y"]})]
+    if said == "go" and k < len(first):
+        yield from real_tool(model, req, n, *first[k])
+    elif said == "again" and k < len(again):
+        yield from real_tool(model, req, n, *again[k])
+    elif said == "read them":
+        seen = json.dumps(req)
+        left = [i for i in range(8) if f"f{i}.txt" not in seen]
+        if left:
+            yield from real_tool(model, req, n, "read", {"path": f"f{left[0]}.txt"})
+        else:
+            yield from real_answer(model, req, "All files read.")
+    else:
+        yield from real_answer(model, req, "Done: " + " | ".join(tool_results(req)))
+
+
+def sc_command_calls(model, n, req):
+    # The calls the latest prompt gives as JSON, one after another (a
+    # notice may follow the prompt or a call); a user message after an
+    # answer (a job's end) is answered
+    msgs = req.get("messages", [])
+    at = max((i for i, m in enumerate(msgs) if m.get("role") == "user" and
+              isinstance(m.get("content"), str) and m["content"].startswith("[[")),
+             default=-1)
+    calls = json.loads(msgs[at]["content"]) if at >= 0 else []
+    k = sum(m.get("role") == "tool" for m in msgs[at+1:])
+    said = [i for i in range(at+1, len(msgs)) if msgs[i].get("role") == "assistant"]
+    fresh = at >= 0 and (not said or any(m.get("role") == "tool"
+                                         for m in msgs[said[-1]+1:]))
+    if fresh and k < len(calls):
+        yield from tool(model, n, *calls[k])
+    else:
+        yield from answer(model, "Done.")
+
+
+sc_command_guard = sc_command_calls
+sc_command_plan = sc_command_calls
+sc_command_job = sc_command_calls
+
+
+def sc_command_reopen(model, n, req):
+    said = last_user_text(req)
+    if since_user(req) == 0:
+        yield from tool(model, n, "lister", {"args": [said]})
+    else:
+        yield from answer(model, "Ran it.")
+
+
 def sc_mcp_ask(model, n, req):
     # Two turns, the second in a later process
     yield from mcp_steps(model, n, req, [

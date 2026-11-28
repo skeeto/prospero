@@ -32,7 +32,10 @@
 //   timeout        seconds the run may take, not counting waits in the
 //                  endpoint's queue (600)
 //   steps          model requests at most (100)
-//   tools          the tools offered, as a role's tools are (all)
+//   tools          the tools offered, as a role's tools are (all).
+//                  Unset, a run gets every command as well, or what
+//                  its role allows (none on a built-in model with no
+//                  role); set, only * among its words names commands
 //   role           a [role] of the configuration
 //   check_timeout  seconds a setup or check command may take (300)
 //

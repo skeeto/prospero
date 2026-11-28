@@ -436,6 +436,11 @@ static Str capnames[] = {
     "plan.clear",      // answer {decision:"clear"} to a plan's ask: approved,
                        // the history then gives way to a checkpoint with the
                        // plan (compact {why:"plan"}), and answer {clear:1}
+    "command",         // [command NAME] tools: tool.start's argv (as run,
+                       // the program first) and paths [{path, use}], asks
+                       // of kind path with use (read or write), prefix
+                       // records' commands, and config.get's
+                       // roles[].commands
 };
 
 static Str evname(i32 ev)

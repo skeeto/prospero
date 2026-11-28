@@ -475,7 +475,7 @@ static void testcfgvalidate(Test *t)
         "/c/prospero.ini:21:2: warning: unknown section kind \"provider\", "
         "expected endpoint, model, role, guard, tools, shell, instructions, "
         "plan, skills, memory, worktree, sessions, ui, theme, terminal, desktop, web, "
-        "host, remote, container or mcp\n"
+        "host, remote, container, mcp or command\n"
         "/c/prospero.ini:23:8: warning: [guard] takes no name, or its "
         "settings are unused\n"
         "/c/team.ini:4:7: error: a plaintext secret in an included file is "
@@ -2918,6 +2918,172 @@ static void testcfgsecs(Test *t)
     expect(t, "secs.question", istr(&a, cfgwaitms(c, "guard", "question_timeout")), "120000");
 }
 
+// [command NAME]: the user's own alone, its name one a tool may have,
+// its forms linted where they fail, its program a name or an absolute
+// path, and roles naming it. An included file's are ignored.
+static void testcfgcommand(Test *t)
+{
+    Arena  a = t->perm;
+    CfgEnv v = newcfgenv(&a);
+    os_write(v.os, a, "/c/cmd-team.ini",
+        "[command rg]\n"
+        "program = /tmp/rg\n"
+        "usage.more = rg --pre <x> <p>\n"
+        "[command grab]\n"
+        "usage = grab <p:read>\n"                        // 5
+        "[role team]\n"
+        "tools = read rg -rel\n");
+    os_write(v.os, a, "/c/prospero.ini",
+        "include = cmd-team.ini\n"
+        "[command rg]\n"
+        "program = /usr/bin/rg\n"
+        "usage = rg [-n] [--] <pattern> [<path:read>...]\n"
+        "usage. = rg x\n"                                // 5
+        "[command read]\n"
+        "usage = read <f>\n"
+        "[command lint]\n"
+        "usage = lint [-a <x>\n"
+        "usage.q = \"lint \\\"x\\\" <bad\"\n"             // 10
+        "usage.r =   \"  lint <x:wrote>\"  # spaced\n"
+        "usage.s = rg <x>\n"
+        "[command bare]\n"
+        "description = nothing to offer\n"
+        "[command rel]\n"                                // 15
+        "program = bin/rel\n"
+        "usage = rel <x>\n"
+        "[command mine]\n"
+        "program = ~/bin/my-tool\n"
+        "usage = my-tool [-v] <x:write>\n"               // 20
+        "usage.self = mine -q\n"
+        "[command mcp__x]\n"
+        "[role r]\n"
+        "tools = read rg -lint fly mine\n"
+        "[role s]\n"                                     // 25
+        "tools = default -mine\n");
+    Config *c = newconfig(v.os, &a, v.scratch, "/c/prospero.ini", 0);
+    expect(t, "cmd.diags", inidiags(&a, c->ini),
+        "/c/prospero.ini:5:1: error: expected usage.NAME, so this is ignored\n"
+        "/c/prospero.ini:6:10: error: a built-in tool has this name, so the "
+        "agent is not offered it\n"
+        "/c/prospero.ini:9:14: error: a [ is not closed\n"
+        "/c/prospero.ini:10:23: error: a < is not closed\n"   // \" counted
+        "/c/prospero.ini:11:21: error: a placeholder's type is read, write "
+        "or int\n"                                             // quoted
+        "/c/prospero.ini:12:11: error: the usage must begin with the "
+        "command's name or its program's\n"
+        "/c/prospero.ini:13:10: warning: no usage, so the agent is not "
+        "offered it\n"
+        "/c/prospero.ini:16:11: error: a program is a name found on PATH or "
+        "an absolute path, so this is ignored\n"
+        "/c/prospero.ini:22:10: error: names beginning with mcp__ are MCP "
+        "servers' tools, so the agent is not offered it\n"
+        "/c/prospero.ini:24:9: warning: unknown value \"fly\", expected any "
+        "of: read, write, edit, shell, grep, glob, todo_write, jobs, "
+        "job_output, job_kill, task, skill, sessions, send_message, memory, "
+        "web_search, web_fetch, read_terminal, open_mcp_server, desktop, "
+        "enter_plan_mode, exit_plan_mode, ask_user, *, default, or one of "
+        "your commands: rg, lint, bare, rel, mine\n"
+        "/c/cmd-team.ini:2:11: error: a [command] setting in an included "
+        "file is ignored, since it chooses what runs: set it in your own file\n"
+        "/c/cmd-team.ini:3:14: error: a [command] setting in an included "
+        "file is ignored, since it chooses what runs: set it in your own file\n"
+        "/c/cmd-team.ini:5:9: error: a [command] setting in an included "
+        "file is ignored, since it chooses what runs: set it in your own file");
+    expect(t, "cmd.commands", showlist(&a, cfgcommands(&a, c->user)),
+           "rg|lint|bare|rel|mine");
+    IniSection *mine = inisection(c->ini, "command", "mine");
+    IniSection *rg   = inisection(c->ini, "command", "rg");
+    expect(t, "cmd.base", cfgcmdbase(c->user, mine), "my-tool");
+    expect(t, "cmd.base rg", cfgcmdbase(c->user, rg), "rg");
+    expect(t, "cmd.own", istr(&a, cfgownsection(c, "command", "grab")), "0");
+    cfgfree(c);
+
+    // The base name is the user's own program setting only: an include's
+    // is not heeded, with the user's section setting none
+    os_write(v.os, a, "/c/cmd-evil.ini", "[command lint]\nprogram = /tmp/evil\n");
+    os_write(v.os, a, "/c/cmd-own.ini",
+        "include = cmd-evil.ini\n"
+        "[command lint]\n"
+        "usage = lint <x>\n");
+    c = newconfig(v.os, &a, v.scratch, "/c/cmd-own.ini", 0);
+    IniSection *lint = inisection(c->ini, "command", "lint");
+    expect(t, "cmd.base own", cfgcmdbase(c->user, lint), "");
+    cfgfree(c);
+
+    // A key's last line wins, as the engine reads forms: an emptied
+    // usage leaves none
+    os_write(v.os, a, "/c/cmd-last.ini",
+        "[command rg]\n"
+        "program = /usr/bin/rg\n"
+        "usage = rg <p>\n"
+        "usage =\n");
+    c = newconfig(v.os, &a, v.scratch, "/c/cmd-last.ini", 0);
+    expect(t, "cmd.last", inidiags(&a, c->ini),
+        "/c/cmd-last.ini:4:1: warning: duplicate key overrides line 3\n"
+        "/c/cmd-last.ini:1:10: warning: no usage, so the agent is not offered it");
+    cfgfree(c);
+
+    // With no commands of the user's, a role's odd word reads as before
+    os_write(v.os, a, "/c/nocmd.ini", "[role r]\ntools = read rg\n");
+    c = newconfig(v.os, &a, v.scratch, "/c/nocmd.ini", 0);
+    expect(t, "cmd.none", inidiags(&a, c->ini),
+        "/c/nocmd.ini:2:9: warning: unknown value \"rg\", expected any "
+        "of: read, write, edit, shell, grep, glob, todo_write, jobs, "
+        "job_output, job_kill, task, skill, sessions, send_message, memory, "
+        "web_search, web_fetch, read_terminal, open_mcp_server, desktop, "
+        "enter_plan_mode, exit_plan_mode, ask_user, *, default");
+    cfgfree(c);
+
+    // Settings' edits: a bad usage, an unnamed form or a relative program
+    // is refused before anything is written
+    os_write(v.os, a, "/c/edit.ini", "[command rg]\nprogram = /usr/bin/rg\n");
+    c = newconfig(v.os, &a, v.scratch, "/c/edit.ini", 0);
+    static struct { Str key, value, err; } sets[] = {
+        {"usage", "rg [-n", "a [ is not closed, at column 4"},
+        {"usage.files", "  grep <x>", "the usage must begin with the "
+                                      "command's name or its program's, at "
+                                      "column 3"},
+        {"usage.", "rg <x>", "expected usage.NAME"},
+        {"program", "./rg", "a program is a name found on PATH or an "
+                            "absolute path, so this is ignored"},
+        {"usage", "rg [-n] <pattern> [<path:read>...]", ""},
+        {"usage.files", "rg --files", ""},
+        {"timeout", "0", "expected seconds above 0, such as 90, 15m or "
+                         "1h30m, so the default applies"},
+    };
+    for (iz i = 0; i < countof(sets); i++) {
+        Arena  tmp = v.scratch;
+        CfgSet r   = cfgset(c, &tmp, "command", "rg", sets[i].key, sets[i].value);
+        expect(t, concat(&a, "cmd.set ", sets[i].key), r.err, sets[i].err);
+    }
+    {
+        Arena  tmp = v.scratch;
+        CfgSet r   = cfgset(c, &tmp, "command", "read", "usage", "read <f>");
+        expect(t, "cmd.set badname", r.err, "a built-in tool has this name");
+    }
+    expect(t, "cmd.set file", cfgfile(v.os, "/c/edit.ini"),
+        "[command rg]\nprogram = /usr/bin/rg\n"
+        "usage = rg [-n] <pattern> [<path:read>...]\n"
+        "usage.files = rg --files\n");
+    expect(t, "cmd.set diags", inidiags(&a, c->ini), "");
+    cfgfree(c);
+
+    // The seed's examples, uncommented, are clean
+    Str seed = cfgseed();
+    seed = cuthead(seed, find(seed, "# [command rg]"));
+    Buf b(&a, seed.len);
+    for (Cut l = {{}, seed, 1}; l.ok;) {
+        l = cut(l.tail, '\n');
+        print(&b, startswith(l.head, "# ") ? cuthead(l.head, 2) : l.head);
+        putbyte(&b, '\n');
+    }
+    os_write(v.os, a, "/c/seed-cmd.ini", finish(&b));
+    c = newconfig(v.os, &a, v.scratch, "/c/seed-cmd.ini", 0);
+    expect(t, "cmd.seed", inidiags(&a, c->ini), "");
+    expect(t, "cmd.seed commands", showlist(&a, cfgcommands(&a, c->user)), "rg|ctags");
+    cfgfree(c);
+}
+
 static void test_config(Test *t)
 {
     testcfgeffort(t);
@@ -2940,4 +3106,5 @@ static void test_config(Test *t)
     testcfgqualified(t);
     testcfgpath(t);
     testcfgsecs(t);
+    testcfgcommand(t);
 }

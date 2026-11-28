@@ -15603,7 +15603,7 @@ static void drawcfglist(Gui *g, Arena scratch, b32 combo)
         // it read as not to be (#67)
         b32  add  = cfgitem(g, a, combo, what, 0, jsonstr(jsonget(k, "desc")),
                             g->pal->link, &at, ICON_ADD);
-        if (group < 7) {
+        if (group < RECT_ADDOPENS) {
             g->rects[RECT_ADDOPEN+group] = at;
         }
         cfgreveal(g, concat(&a, "add ", kind), 0);
@@ -16605,19 +16605,21 @@ static void drawcfgpage(Gui *g, Arena scratch)
 }
 
 // The kind of section's first key, which a new one is written with: a
-// remote's ssh and a shell's program are aliases of its name.
+// remote's ssh and a shell's or command's program are aliases of its name.
 static void cfgseed(Str kind, Str name, Str *key, Str *val)
 {
     *key = kind=="endpoint" ? Str("url") :
            kind=="model"    ? Str("reasoning") :
            kind=="remote"   ? Str("ssh") :
            kind=="shell"    ? Str("program") :
+           kind=="command"  ? Str("program") :
            kind=="mcp"      ? Str("url") :
            kind=="theme"    ? Str("base") : Str("tools");
     *val = kind=="endpoint" ? Str("http://localhost/") :
            kind=="model"    ? Str("reasoning_content") :
            kind=="remote"   ? name :
            kind=="shell"    ? name :
+           kind=="command"  ? name :
            kind=="mcp"      ? Str("https://mcp.example.com/mcp") :
            kind=="theme"    ? Str("dark") :
                               Str("read write edit shell");
@@ -16771,6 +16773,12 @@ static void drawcfgadd(Gui *g, Arena scratch)
             g->adderr = "A section needs a name";
         } else if (!iniword(name, 0)) {
             g->adderr = "A name is one word, without [ or ]";
+        } else if (kind=="command" && cmdnamebad(name).data) {
+            // Not a tool's name, which the agent would never be offered
+            Str msg = clone(&g->perm, cmdnamebad(name));
+            msg.data[0] = msg.data[0]>='a' && msg.data[0]<='z' ? msg.data[0]-32
+                                                                 : msg.data[0];
+            g->adderr = msg;
         } else if (cfghas(g, kind, name)) {
             // Its first key would be overwritten: leave it be, and show it
             Buf eb(&a, 128);

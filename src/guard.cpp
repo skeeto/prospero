@@ -623,6 +623,61 @@ static Str guarddenylex(Guard *g, Str path)
     return d.data ? d : guarddenyform(g, path, 1, 1);
 }
 
+// The user's deny strictly under path, by the lexical or real form of
+// each, or null: a directory named to a program hands it the whole
+// subtree, which it walks with no regard for holes, as built-in grep
+// has. A grant inside the deny opens nothing here, since the program
+// reaches the rest of it too. A deny that is the path itself is not
+// under it: the guard judges that one (GuardPath deny), asking each
+// time. Real may be null. With any, a hole not the user's counts too:
+// other sessions' worktrees, which the program would be handed as well.
+static Str guarddenyunder(Guard *g, Str path, Str real, b32 any = 0)
+{
+    Str forms[2] = {path, real};
+    for (iz i = 0; i < g->holes.len; i++) {
+        GuardRoot *h = &g->holes[i];
+        if (!h->deny && !any) {
+            continue;
+        }
+        Str  at[2] = {h->lex, h->real};
+        b32  same  = 0;
+        b32  under = 0;
+        for (i32 p = 0; p < 2; p++) {
+            for (i32 d = 0; forms[p].data && d < 2; d++) {
+                b32 in  = within(forms[p], at[d], g->win);
+                b32 out = within(at[d], forms[p], g->win);
+                same  |= in && out;
+                under |= in && !out;
+            }
+        }
+        if (under && !same) {
+            return h->lex;
+        }
+    }
+    return {};
+}
+
+// Whether path, or its real path, lies in a root not only for reads:
+// the working directory, the extra roots, scratch, the temporary
+// directories, and grants for writes. Holes are ignored: this asks
+// where a write could land at all, for a program that must not be one
+// the agent could have written. Real may be null.
+static b32 guardwritable(Guard *g, Str path, Str real)
+{
+    for (iz i = 0; i < g->roots.len; i++) {
+        GuardRoot *t = &g->roots[i];
+        if (t->read) {
+            continue;
+        }
+        if (within(t->lex, path, g->win) || within(t->real, path, g->win) ||
+                (real.data && (within(t->real, real, g->win) ||
+                               within(t->lex, real, g->win)))) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 // Whether a hole takes path out of root t.
 static b32 guardholed(Guard *g, GuardRoot *t, Str real)
 {
@@ -932,14 +987,19 @@ static Str guarddenial(Arena *a, GuardDenial *d)
 // The tool result for a write under the harness's state directory,
 // which Bypass mode refuses, though it allows writes elsewhere outside
 // the working directory: the sessions' logs, locks and caches are there.
-static Str guardstatedenial(Arena *a, Str tool, Str path, Str statedir, Str cwd)
+// With holds, a write anywhere in a directory that holds it (a command's
+// write value).
+static Str guardstatedenial(Arena *a, Str tool, Str path, Str statedir, Str cwd,
+                            b32 holds = 0)
 {
     Buf b(a, 512 + path.len + statedir.len + cwd.len);
     print(&b, "Permission denied: ");
     print(&b, tool);
     print(&b, " of ");
     print(&b, path);
-    print(&b, " would write under the harness's state directory ");
+    print(&b, holds ? Str(" would write anywhere in it, and it holds the "
+                          "harness's state directory ")
+                    : Str(" would write under the harness's state directory "));
     print(&b, statedir);
     print(&b, ", where it keeps its sessions' logs, locks and caches. Bypass "
               "mode allows writes outside the working directory, but never "

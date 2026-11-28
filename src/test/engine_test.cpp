@@ -36,11 +36,123 @@ static void testroles(Test *t)
     taskroles(e, &a, v.scratch, &te);
     expect(t, "task roles", te.roles,
            "\n- explore: Finds and reads code to answer a question, and reports "
-           "what it found; it cannot change files or run commands (tools: read, "
+           "what it found; it cannot change files or use the shell (tools: read, "
            "grep, glob, skill)\n- general: Does any task, with every tool (every tool)\n"
            "- reader: Reads (tools: read, glob)\n- open: (no description) (every tool)");
     expect(t, "task role enum", te.roleenum,
            "\"enum\":[\"explore\",\"general\",\"reader\",\"open\"]");
+}
+
+// Roles and the user's own commands: a role naming one has it, -NAME
+// takes it away again from *, a role with no tools has every one, and
+// explore none; "(every tool)" only where every command comes too. An
+// include's [command] is no command of the user's.
+static void testcmdroles(Test *t)
+{
+    Arena  a = t->perm;
+    CfgEnv v = newcfgenv(&a);
+    os_write(v.os, a, "/r/inc.ini", "[command lint]\nusage = lint <x>\n");
+    os_write(v.os, a, "/r/h.ini",
+             "include = inc.ini\n"
+             "[command rg]\nusage = rg <pattern>\n"
+             "[command ctags]\nusage = ctags -x <src:read>...\n"
+             "[role finder]\ndescription = Finds\ntools = read rg\n"
+             "[role norg]\ndescription = No rg\ntools = * -rg\n"
+             "[role open]\n");
+    Engine *e = alloc<Engine>(&a);
+    e->os  = v.os;
+    e->cfg = newconfig(v.os, &a, v.scratch, "/r/h.ini", 0);
+    e->ini = e->cfg->ini;
+
+    ToolEnv te = {};
+    taskroles(e, &a, v.scratch, &te);
+    expect(t, "task roles with commands", te.roles,
+           "\n- explore: Finds and reads code to answer a question, and reports "
+           "what it found; it cannot change files or use the shell (tools: read, "
+           "grep, glob, skill)\n- general: Does any task, with every tool (every tool)\n"
+           "- finder: Finds (tools: read, rg)\n"
+           "- norg: No rg (tools: read, write, edit, shell, grep, glob, todo_write, "
+           "jobs, job_output, job_kill, task, desktop, skill, sessions, "
+           "send_message, memory, web_search, web_fetch, read_terminal, "
+           "open_mcp_server, ctags)\n"
+           "- open: (no description) (every tool)");
+
+    Buf     b(&a, 1024);
+    JsonOut w = {&b};
+    putobject(&w);
+    putroles(e, &w);
+    putend(&w);
+    JsonDoc d = jsonparse(&a, finish(&b));
+    Buf     got(&a, 256);
+    for (Json *r = jsonget(d.root, "roles")->child; r; r = r->next) {
+        print(&got, jsonstr(jsonget(r, "name")));
+        print(&got, "=");
+        print(&got, jsonget(r, "commands")->raw);
+        print(&got, " ");
+    }
+    expect(t, "roles' commands", finish(&got),
+           "explore=[] general=[\"rg\",\"ctags\"] finder=[\"rg\"] "
+           "norg=[\"ctags\"] open=[\"rg\",\"ctags\"] ");
+}
+
+// Where a command's program may not be: where the agent may write, the
+// memory directory too, by path or by where it leads. A PATH entry
+// there is passed over, as are relative ones, when a program is looked
+// for and in the PATH it runs with.
+static void testcmdwritable(Test *t)
+{
+    Arena  a = t->perm;
+    CfgEnv v = newcfgenv(&a);
+    os_write(v.os, a, "/r/h.ini", "");
+    os_mkdirs(v.os, a, "/w");
+    os_mkdirs(v.os, a, "/w/bin");
+    os_mkdirs(v.os, a, "/m/mem");
+    os_mkdirs(v.os, a, "/m/mem/bin");
+    os_mkdirs(v.os, a, "/usr/bin");
+    os_write(v.os, a, "/w/bin/rg", "");
+    os_write(v.os, a, "/m/mem/bin/rg", "");
+    os_write(v.os, a, "/m/mem/bin/mine", "");
+    os_write(v.os, a, "/usr/bin/rg", "");
+    Engine *e = alloc<Engine>(&a);
+    e->os   = v.os;
+    e->cfg  = newconfig(v.os, &a, v.scratch, "/r/h.ini", 0);
+    e->ini  = e->cfg->ini;
+    e->home = "/home/u";
+    Str env[] = {"PATH=/w/bin:rel:/m/mem/bin:/usr/bin"};
+    e->env = {env, 1, 1};
+    Session *s = alloc<Session>(&a);
+    s->e      = e;
+    s->memdir = "/m/mem";
+    s->guard  = newguard(v.os, &a, "/w", "/home/u", {}, "", 0);
+
+    struct { Str path; b32 want; } cases[] = {
+        {"/w/bin/rg",     1},
+        {"/w",            1},
+        {"/m/mem/bin/rg", 1},
+        {"/m/mem",        1},
+        {"/m/memo",       0},
+        {"/usr/bin/rg",   0},
+        {"/",             0},
+    };
+    for (iz i = 0; i < countof(cases); i++) {
+        expect(t, concat(&a, "cmdwritable ", cases[i].path),
+               istr(&a, cmdwritable(s, v.scratch, cases[i].path)), istr(&a, cases[i].want));
+    }
+    Str why = {};
+    expect(t, "cmdprogram on PATH", cmdprogram(s, &a, v.scratch, "rg", &why), "/usr/bin/rg");
+    b32 gone = 0;
+    Str none = cmdprogram(s, &a, v.scratch, "mine", &why, &gone);
+    expect(t, "cmdprogram skips writable entries", concat(&a, why, istr(&a, none.len+gone)),
+           "mine is not found on PATH (directories the agent may write to are skipped)1");
+    gone = 0;
+    none = cmdprogram(s, &a, v.scratch, " /w/bin/rg ", &why, &gone);
+    expect(t, "cmdprogram in the cwd", concat(&a, why, istr(&a, none.len+gone)),
+           "/w/bin/rg is in a directory the agent may write to0");
+    none = cmdprogram(s, &a, v.scratch, "/usr/bin/nope", &why);
+    expect(t, "cmdprogram no file", why, "/usr/bin/nope is not a file");
+    expect(t, "cmdprogram absolute", cmdprogram(s, &a, v.scratch, "/usr/bin/../bin/rg", &why),
+           "/usr/bin/rg");
+    expect(t, "cmdpath", cmdpath(s, &a), "/usr/bin");
 }
 
 // Sessions in a state directory of the test platform, each a session
@@ -1551,6 +1663,8 @@ static void test_engine(Test *t)
     testremotetask(t);
     testtilde(t);
     testroles(t);
+    testcmdroles(t);
+    testcmdwritable(t);
     testlist(t);
     testsidecars(t);
     testdelete(t);

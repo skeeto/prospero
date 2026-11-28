@@ -2779,6 +2779,522 @@ def path_settings(t):
             f"PATH from {norm(pre)} to {norm(post)}: {line!r}")
 
 
+# Commands ([command NAME]): programs run as tools of their own
+
+def argvprog(t, d, name):
+    """A program in d that prints each of its words in brackets, a line
+    each, then the directory it runs in and its PATH."""
+    t.host.mkdir(d)
+    p = t.host.join(d, name)
+    t.host.write(p, "#!/bin/sh\nfor a in \"$@\"; do printf '[%s]\\n' \"$a\"; done\n"
+                    "echo \"cwd=$(pwd -P)\"\necho \"PATH=$PATH\"\n")
+    os.chmod(p, 0o755)
+    return p
+
+
+def addconfig(t, text):
+    t.host.write(t.config, t.host.read(t.config) + text)
+
+
+def prefixes(t, sid):
+    return [e for e in logged(t, sid) if e["ev"] == "prefix"]
+
+
+@scenario(bound=20, posix=True)
+def command_run(t):
+    """A [command] is a tool of its own: its schema shows the usage without
+    its hidden words; a call's words are matched and normalized, hidden
+    words go at their place, a command line's program name is dropped and
+    an array's only when nothing else matches; a mismatch answers with the
+    usage, a shell's syntax is refused, path words are made safe, a path
+    outside is not given, and tool.start records what ran."""
+    prog = argvprog(t, t.host.join(t.base, "bin"), "printargs")
+    t.host.mkdir(t.host.join(t.work, "src"))
+    t.put("@x", "")
+    t.put("-y", "")
+    addconfig(t, f"[command lister]\nprogram = {prog}\ndescription = Prints its words\n"
+                 "usage = printargs {--hidden-word} [-in] [-m <n:int>] [--] <pattern> "
+                 "[<path:read>...]\n"
+                 f"[command counter]\nprogram = {prog}\nusage = counter <n:int>\n")
+    r = t.run(timeout=60)
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    shown = "printargs [-in] [-m <n:int>] [--] <pattern> [<path:read>...]"
+
+    body = t.requests()[0]["body"]
+    fns = {x["function"]["name"]: x["function"] for x in body.get("tools", [])}
+    t.check("lister" in fns and "counter" in fns, f"offered {list(fns)}")
+    if "lister" in fns:
+        f = fns["lister"]
+        t.check(f.get("description") == "Prints its words\n" + shown,
+                f"described {f.get('description')!r}")
+        params = f.get("parameters", {})
+        t.check(params.get("properties", {}).get("args", {}).get("type") == "array" and
+                params.get("required") == ["args"], f"parameters {params}")
+    t.check("only with the file tools and your commands" in fake_provider.system_of(body),
+            "the prompt names commands")
+
+    starts = r.all("tool.start")
+    ends = r.all("tool.end")
+    t.check(len(starts) == 8 and len(ends) == 8, f"{len(ends)} calls")
+    if len(ends) < 8:
+        return
+    cwd = starts[0]["cwd"]
+    argvs = [s.get("argv") for s in starts]
+    want = [
+        [prog, "--hidden-word", "-i", "-n", "--", "foo"],
+        [prog, "--hidden-word", "-m", "7", "--", "foo", "src"],
+        [prog, "--hidden-word", "-n", "--", "printargs", "foo"],
+        [prog, "5"],
+        None,
+        None,
+        [prog, "--hidden-word", "--", "foo", "./@x", "./-y"],
+        None,
+    ]
+    for i, w in enumerate(want):
+        t.check(argvs[i] == w, f"call {i}: argv {argvs[i]}, not {w}")
+        if w:
+            lines = "".join(f"[{x}]\n" for x in w[1:])
+            t.check(ends[i]["status"] == "ok" and ends[i]["text"].startswith(lines) and
+                    f"cwd={cwd}\n" in ends[i]["text"], f"call {i}: {ends[i]}")
+    t.check(starts[6].get("paths") == [{"path": cwd + "/@x", "use": "read"},
+                                       {"path": cwd + "/-y", "use": "read"}],
+            f"paths {starts[6].get('paths')}")
+    t.check("args was a string, taken as a command line, and its first word, "
+            "printargs, names the program" in ends[1].get("repair", ""),
+            f"the line's repair {ends[1].get('repair')!r}")
+    t.check("is the command's own name, which args leaves out: it was dropped"
+            in ends[3].get("repair", ""), f"the dropped name {ends[3].get('repair')!r}")
+    t.check("repair" not in ends[2], f"kept as given {ends[2]}")
+    bad = ends[4]["text"]
+    t.check(ends[4]["status"] == "error" and
+            bad.startswith('Invalid arguments for tool "lister", so it was not run:\n') and
+            "unknown option -x" in bad and f"Usage:\n{shown}\n" in bad and
+            "hidden-word" not in bad, f"mismatch {bad!r}")
+    t.check(ends[5]["status"] == "error" and "no shell here" in ends[5]["text"],
+            f"no shell {ends[5]}")
+    t.check(ends[7]["status"] == "denied", f"outside {ends[7]}")
+
+
+@scenario(bound=30, posix=True)
+def command_roles(t):
+    """Commands come with roles as MCP tools do: a role naming one has it,
+    a role with no tools has every one, * -NAME takes it away, explore
+    has none, and a call to one not offered says so; the task tool lists
+    each role's commands. A built-in model's session with no role or
+    tools has none, though a role gives it its commands."""
+    prog = argvprog(t, t.host.join(t.base, "bin"), "printargs")
+    addconfig(t, f"[command lister]\nprogram = {prog}\nusage = lister <word>\n"
+                 "[role named]\ndescription = Named\ntools = read lister\n"
+                 "[role nolist]\ndescription = No list\n"
+                 "[role notit]\ndescription = Not it\ntools = * -lister\n"
+                 "[endpoint g]\nkind = builtin\n")
+    r = t.run(timeout=60)
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    own, kids = r.sessions()
+    t.check(sorted(k["role"] for k in kids) == ["explore", "named", "nolist", "notit"],
+            f"kids {kids}")
+    ends = r.all("tool.end", own)
+    t.check(len(ends) == 4, f"{len(ends)} tasks")
+    if len(ends) == 4:
+        said = [report(e["text"]) or "" for e in ends]
+        t.check(said[0].startswith("yes: [hi]\n"), f"named {said[0]!r}")
+        t.check(said[1].startswith("yes: [hi]\n"), f"no list {said[1]!r}")
+        for i in (2, 3):
+            t.check(said[i].startswith("no: ") and
+                    "[command lister] is not among this session's tools" in said[i],
+                    f"not offered {said[i]!r}")
+    body = t.requests()[0]["body"]
+    t.check("lister" in fake_provider.tool_names(body), "the parent has it")
+    task = [x["function"]["description"] for x in body.get("tools", [])
+            if x["function"]["name"] == "task"]
+    desc = task[0] if task else ""
+    lines = {ln.split(":")[0]: ln for ln in desc.splitlines() if ln.startswith("- ")}
+    t.check(lines.get("- named", "").endswith("Named (tools: read, lister)"),
+            f"named {lines.get('- named')!r}")
+    t.check(lines.get("- nolist", "").endswith("No list (every tool)"),
+            f"no list {lines.get('- nolist')!r}")
+    notit = lines.get("- notit", "")
+    t.check("(tools: read, write" in notit and "lister" not in notit, f"not it {notit!r}")
+
+    h = t.headless()
+    try:
+        def offered(**kw):
+            sid = h.call("new", cwd=t.work, **kw)["sid"]
+            pre = prefixes(t, sid)[0]
+            names = [c["name"] for c in pre.get("commands", [])]
+            return names, "\"lister\"" in pre["tools"]
+        got = offered(model="gemma-4-e2b", endpoint="g")
+        t.check(got == ([], False), f"small: {got}")
+        got = offered(model="gemma-4-e2b", endpoint="g", role="named")
+        t.check(got == (["lister"], True), f"small with a role: {got}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(conf={"_listing": {"meta": {"n_ctx": 25500, "n_ctx_train": 262144}}},
+          bound=40, posix=True, alone=True)
+def command_resolve(t):
+    """A command's program is found as the prefix is built and again at
+    every call: one where the agent may write is not offered, with a
+    warning, and a PATH entry there is passed over, in the search and in
+    the PATH it runs with. Reopened after the settings changed, a call
+    to one whose program is gone, whose usage changed, or whose name now
+    finds another program is refused; a compaction offers them as they
+    are, and warns of one it drops."""
+    work, base = t.work, t.base
+    argvprog(t, work, "tool")
+    argvprog(t, t.host.join(work, "bin"), "mytool")
+    mytool = argvprog(t, t.host.join(base, "bin2"), "mytool")
+    mover = argvprog(t, t.host.join(base, "bin2"), "mover")
+    mover2 = argvprog(t, t.host.join(base, "bin4"), "mover")
+    goner = argvprog(t, t.host.join(base, "bin3"), "goner")
+    argvprog(t, t.host.join(base, "bin3"), "editor")
+    addconfig(t, f"[tools]\npath_prepend = {work}/bin\npath_append = {base}/bin2\n"
+                 f"[command inwork]\nprogram = {work}/tool\nusage = inwork <w>\n"
+                 "[command onpath]\nprogram = mytool\nusage = mytool <w>\n"
+                 f"[command gone]\nprogram = {goner}\nusage = gone <w>\n"
+                 f"[command edited]\nprogram = {base}/bin3/editor\nusage = edited <w>\n"
+                 "[command moved]\nprogram = mover\nusage = moved <w>\n")
+    r = t.run(timeout=60)
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    sid, _ = r.sessions()
+    warns = [n["text"] for n in r.all("note") if n.get("level") == "warn"]
+    t.check(any(f"[command inwork]: {work}/tool is in a directory the agent may write "
+                "to, so the agent is not offered it" in w for w in warns), f"warned {warns}")
+    names = fake_provider.tool_names(t.requests()[0]["body"])
+    t.check([x for x in names if x in ("inwork", "onpath", "gone", "edited", "moved")] ==
+            ["onpath", "gone", "edited", "moved"], f"offered {names}")
+    starts = r.all("tool.start")
+    ends = r.all("tool.end")
+    t.check(len(starts) == 2 and len(ends) == 2, f"{len(ends)} calls")
+    if len(ends) == 2:
+        t.check(starts[0].get("argv") == [mytool, "x"], f"onpath {starts[0].get('argv')}")
+        path = next((x for x in ends[0]["text"].splitlines() if x.startswith("PATH=")), "")
+        t.check(path and f"{work}/bin" not in path and f"{base}/bin2" in path,
+                f"its PATH {path!r}")
+        t.check(starts[1].get("argv") == [mover, "x"], f"moved {starts[1].get('argv')}")
+
+    os.remove(goner)
+    conf = t.host.read(t.config)
+    conf = conf.replace("usage = edited <w>\n", "usage = edited <w> <v>\n")
+    conf = conf.replace(f"path_prepend = {work}/bin\n", f"path_prepend = {base}/bin4\n")
+    t.host.write(t.config, conf)
+    r = t.run("again", resume=sid, timeout=60)
+    t.check(r.rc == 0, f"again: exit {r.rc}: {r.stderr}")
+    ends = r.all("tool.end")
+    want = [
+        ("denied", f"Not run: gone's program, {goner}, is gone."),
+        ("denied", "Not run: [command edited] changed in the settings since this "
+                   "session began; a new session has the new one."),
+        ("denied", f"Not run: moved's program is now {mover2}, not {mover} as when "
+                   "this session began; a new session has the new one."),
+    ]
+    t.check(len(ends) == 4, f"again: {len(ends)} calls")
+    if len(ends) == 4:
+        for i, (status, text) in enumerate(want):
+            t.check((ends[i]["status"], ends[i]["text"]) == (status, text),
+                    f"again {i}: {ends[i]}")
+        t.check(ends[3]["status"] == "ok" and ends[3]["text"].startswith("[y]\n"),
+                f"onpath still {ends[3]}")
+
+    bigfiles(t, 8, 150)
+    r = t.run("read them", resume=sid, timeout=60)
+    t.check(r.rc == 0, f"read: exit {r.rc}: {r.stderr}")
+    t.check(len(r.all("compact")) == 1, f"compacted {r.all('compact')}")
+    warns = [n["text"] for n in r.all("note") if n.get("level") == "warn"]
+    t.check(any(f"[command gone]: {goner} is not a file" in w for w in warns),
+            f"the dropped one told {warns}")
+    pre = prefixes(t, sid)
+    t.check(len(pre) == 2, f"{len(pre)} prefixes")
+    cmds = {c["name"]: c for c in pre[-1].get("commands", [])}
+    t.check(list(cmds) == ["onpath", "edited", "moved"], f"offered then {list(cmds)}")
+    t.check(cmds.get("edited", {}).get("forms") == ["edited <w> <v>"] and
+            cmds.get("moved", {}).get("program") == mover2, f"as they are {cmds}")
+
+
+@scenario(bound=20, posix=True)
+def command_reopen(t):
+    """A session reopened offers its commands as its prefix logged them,
+    and runs them."""
+    prog = argvprog(t, t.host.join(t.base, "bin"), "printargs")
+    addconfig(t, f"[command lister]\nprogram = {prog}\nusage = lister <word>\n")
+    r = t.run("alpha", timeout=60)
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    sid, _ = r.sessions()
+    ends = r.all("tool.end")
+    t.check(ends and ends[0]["status"] == "ok" and ends[0]["text"].startswith("[alpha]\n"),
+            f"first {ends}")
+    r = t.run("beta", resume=sid, timeout=60)
+    t.check(r.rc == 0, f"reopened: exit {r.rc}: {r.stderr}")
+    starts = r.all("tool.start")
+    ends = r.all("tool.end")
+    t.check(starts and starts[0].get("argv") == [prog, "beta"], f"reopened {starts}")
+    t.check(ends and ends[0]["status"] == "ok" and ends[0]["text"].startswith("[beta]\n"),
+            f"reopened {ends}")
+    pre = prefixes(t, sid)
+    t.check(len(pre) == 1 and pre[0].get("commands") ==
+            [{"name": "lister", "program": prog, "value": prog, "forms": ["lister <word>"],
+              "timeout": 120}], f"logged {[p.get('commands') for p in pre]}")
+
+
+def cmdgo(h, sid, *calls):
+    h.send("prompt", sid=sid, text=json.dumps(calls))
+
+
+@scenario(bound=40, posix=True)
+def command_guard(t):
+    """A command's paths go through the guard. Attended: a read outside
+    asks, saying what would run, and always grants it; several outside
+    paths in one call ask one after another, ID/ask then ID/ask.2, the
+    same path once, and a stale answer is refused; a path holding a deny
+    is refused unasked, for a read and for a write, and so is one holding
+    other sessions' worktrees; a write word is absolute; the
+    configuration's file, and a directory holding it, are asked about
+    every time, with no always; turning on Bypass mid-ask
+    runs the command, and Bypass refuses a write over the state
+    directory and a denied path. Unattended, an outside path is denied."""
+    prog = argvprog(t, t.host.join(t.base, "bin"), "printargs")
+    out = t.host.join(t.base, "out")
+    for d in "abcde":
+        t.host.mkdir(t.host.join(out, d))
+    sec = t.host.join(t.work, "secret")
+    t.host.mkdir(sec)
+    addconfig(t, f"[command lister]\nprogram = {prog}\nusage = lister [<path:read>...]\n"
+                 f"[command writer]\nprogram = {prog}\n"
+                 "usage = writer -o <out:write> [<src:read>...]\n")
+    a, b, c, d, e = (t.host.join(out, x) for x in "abcde")
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake", attended=1)["sid"]
+        r = h.call("grant", sid=sid, path=sec, access="deny")
+        t.check(r.get("ok") == 1, f"denied: {r}")
+
+        # A read outside, allowed for good
+        cmdgo(h, sid, ["lister", {"args": [a]}])
+        ask = nextask(h, sid)
+        t.check(ask["req"].endswith("/ask") and ask["tool"] == "lister" and
+                ask.get("use") == "read" and ask["kind"] == "path" and
+                ask["path"] == a and ask.get("always") == a and
+                ask.get("access") == "read", f"the ask {ask}")
+        t.check(ask["detail"].startswith(f"lister's read of {a} is outside the "
+                                         "working directory ") and
+                ask["detail"].endswith(f"\nIt would run: printargs {a}"),
+                f"its detail {ask['detail']!r}")
+        h.call("answer", sid=sid, req=ask["req"], decision="always")
+        ended(h, sid, 1)
+        end = h.all("tool.end", sid)[-1]
+        t.check(end["status"] == "ok" and end["text"].startswith(f"[{a}]\n"), f"ran {end}")
+        g = [x for x in logged(t, sid) if x["ev"] == "grant" and x.get("path") == a]
+        t.check(g and not g[0].get("write"), f"granted {g}")
+        logask = [x for x in logged(t, sid) if x["ev"] == "ask"]
+        t.check(logask and logask[0].get("use") == "read", f"logged {logask}")
+
+        # Chained asks, one path twice, a stale answer
+        seen = len(h.all("ask", sid))
+        cmdgo(h, sid, ["lister", {"args": [a, b, c, b]}])
+        one = nextask(h, sid, ask["seq"])
+        t.check(one["path"] == b and one["req"].endswith("/ask"), f"first {one}")
+        h.call("answer", sid=sid, req=one["req"], decision="allow")
+        two = nextask(h, sid, one["seq"])
+        t.check(two["path"] == c and two["req"] == one["req"] + ".2", f"second {two}")
+        r = h.call("answer", sid=sid, req=one["req"], decision="allow")
+        t.check(r.get("ok") == 0 and "no such request" in r.get("err", ""), f"stale {r}")
+        h.call("answer", sid=sid, req=two["req"], decision="allow")
+        ended(h, sid, 2)
+        t.check(len(h.all("ask", sid)) == seen + 2, f"asks {h.all('ask', sid)[seen:]}")
+        end = h.all("tool.end", sid)[-1]
+        t.check(end["status"] == "ok" and
+                end["text"].startswith(f"[{a}]\n[{b}]\n[{c}]\n[{b}]\n"), f"ran {end}")
+
+        # Refused unasked: a deny under the path, a read's and a write's;
+        # a write inside runs, its word absolute
+        seen = len(h.all("ask", sid))
+        cmdgo(h, sid, ["lister", {"args": ["."]}], ["writer", {"args": ["-o", "."]}],
+              ["writer", {"args": ["-o", "new.txt"]}])
+        ended(h, sid, 3)
+        t.check(len(h.all("ask", sid)) == seen, "nothing asked")
+        ends = h.all("tool.end", sid)[-3:]
+        starts = h.all("tool.start", sid)[-3:]
+        for i, x in enumerate(ends[:2]):
+            t.check(x["status"] == "denied" and x["text"].startswith("Not run: ") and
+                    f" (args[{i}]) holds " in x["text"] and
+                    "/secret, which the user denied, and" in x["text"], f"deny {i}: {x}")
+        cwd = starts[2]["cwd"]
+        t.check(starts[2].get("argv") == [prog, "-o", cwd + "/new.txt"] and
+                starts[2].get("paths") == [{"path": cwd + "/new.txt", "use": "write"}],
+                f"absolute {starts[2]}")
+        t.check(ends[2]["status"] == "ok", f"wrote {ends[2]}")
+
+        # The configuration: asked each time, with no always (the deny,
+        # which the directory holding it holds too, gone for now)
+        h.call("grant", sid=sid, path=sec, access="none")
+        last = h.all("ask", sid)[-1]["seq"]
+        cmdgo(h, sid, ["writer", {"args": ["-o", t.config]}],
+              ["writer", {"args": ["-o", t.config]}], ["writer", {"args": ["-o", t.base]}])
+        k1 = nextask(h, sid, last)
+        t.check(k1["path"] == t.config and "always" not in k1 and k1.get("use") == "write"
+                and "Prospero's own configuration" in k1["detail"], f"config {k1}")
+        r = h.call("answer", sid=sid, req=k1["req"], decision="always")
+        t.check(r.get("ok") == 0, f"no always {r}")
+        h.call("answer", sid=sid, req=k1["req"], decision="allow")
+        k2 = nextask(h, sid, k1["seq"])
+        t.check(k2["path"] == t.config and "always" not in k2, f"again {k2}")
+        h.call("answer", sid=sid, req=k2["req"], decision="deny")
+        k3 = nextask(h, sid, k2["seq"])
+        t.check(k3["path"] == t.base and "always" not in k3 and
+                "Prospero's own configuration" in k3["detail"], f"holding it {k3}")
+        h.call("answer", sid=sid, req=k3["req"], decision="deny")
+        ended(h, sid, 4)
+        st = [x["status"] for x in h.all("tool.end", sid)[-3:]]
+        t.check(st == ["ok", "denied", "denied"], f"statuses {st}")
+
+        # Refused unasked: a path holding other sessions' worktrees
+        wts = t.host.join(t.work, ".prospero", "worktrees")
+        t.host.mkdir(t.host.join(wts, "other"))
+        cmdgo(h, sid, ["lister", {"args": ["."]}])
+        ended(h, sid, 5)
+        end = h.all("tool.end", sid)[-1]
+        t.check(end["status"] == "denied" and end["text"].startswith("Not run: ") and
+                "/.prospero/worktrees, other sessions' worktrees, and lister would be "
+                "given all of it." in end["text"], f"worktrees {end}")
+        rmtree(t, t.host.join(t.work, ".prospero"))
+
+        # Bypass mid-ask runs it; then it refuses the state directory's
+        # holder, and a denied path
+        last = k3["seq"]
+        cmdgo(h, sid, ["lister", {"args": [d]}], ["writer", {"args": ["-o", t.base]}])
+        k4 = nextask(h, sid, last)
+        t.check(k4["path"] == d, f"asked {k4}")
+        t.check(h.call("mode", sid=sid, mode="bypass").get("ok") == 1, "bypass")
+        ended(h, sid, 6)
+        ends = h.all("tool.end", sid)[-2:]
+        t.check(ends[0]["status"] == "ok" and ends[0]["text"].startswith(f"[{d}]\n"),
+                f"ran {ends[0]}")
+        t.check(ends[1]["status"] == "denied" and
+                "would write anywhere in it, and it holds the harness's state directory"
+                in ends[1]["text"], f"state {ends[1]}")
+        h.call("grant", sid=sid, path=sec, access="deny")
+        cmdgo(h, sid, ["lister", {"args": [sec]}])
+        ended(h, sid, 7)
+        end = h.all("tool.end", sid)[-1]
+        t.check(end["status"] == "denied" and "Permissions pane" in end["text"],
+                f"denied path {end}")
+        t.check(h.all("ask", sid)[-1]["seq"] == k4["seq"], "no more asks")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+    r = t.run(json.dumps([["lister", {"args": [e]}]]), timeout=60)
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    end = r.all("tool.end")
+    t.check(end and end[0]["status"] == "denied" and "non-interactive" in end[0]["text"]
+            and end[0]["text"].startswith(f"Permission denied: lister's read of {e}"),
+            f"unattended {end}")
+
+
+@scenario(bound=20, posix=True)
+def command_plan(t):
+    """In plan mode a command's read runs, a write value outside what plan
+    mode allows is refused, and one in the session's scratch runs."""
+    prog = argvprog(t, t.host.join(t.base, "bin"), "printargs")
+    t.host.mkdir(t.host.join(t.work, "src"))
+    addconfig(t, f"[command lister]\nprogram = {prog}\nusage = lister [<path:read>...]\n"
+                 f"[command writer]\nprogram = {prog}\nusage = writer -o <out:write>\n")
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake", attended=1,
+                     plan=1)["sid"]
+        scratch = logged(t, sid)[0]["scratch"]
+        notes = scratch + "/notes.txt"
+        cmdgo(h, sid, ["lister", {"args": ["src"]}], ["writer", {"args": ["-o", "out.txt"]}],
+              ["writer", {"args": ["-o", notes]}])
+        ended(h, sid, 1)
+        ends = h.all("tool.end", sid)
+        st = [x["status"] for x in ends]
+        t.check(st == ["ok", "denied", "ok"], f"statuses {st}: {ends}")
+        if len(ends) == 3:
+            t.check(ends[0]["text"].startswith("[src]\n"), f"read {ends[0]}")
+            t.check("plan mode" in ends[1]["text"].lower(), f"why {ends[1]}")
+            t.check(ends[2]["text"].startswith(f"[-o]\n[{notes}]\n"), f"scratch {ends[2]}")
+        t.check(not h.all("ask", sid), f"nothing asked {h.all('ask', sid)}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=40, posix=True)
+def command_job(t):
+    """A command still running at its timeout becomes a job where the
+    session has the job tools, its end told; where it has none, it is
+    killed, with the command's own text. The user moves one to the
+    background (with no job tools too, then told without them), stops
+    one, and cancels a turn running one."""
+    addconfig(t, "[command nap]\nprogram = /bin/sleep\nusage = nap <secs:int>\ntimeout = 1\n"
+                 "[command doze]\nprogram = /bin/sleep\nusage = doze <secs:int>\n"
+                 "[role nojobs]\ndescription = No jobs\ntools = read nap doze\n")
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        cmdgo(h, sid, ["nap", {"args": ["3"]}])
+        ended(h, sid, 1)
+        end = h.all("tool.end", sid)[-1]
+        t.check(end["status"] == "background" and end.get("job") == 1 and
+                "job_output" in end["text"] and end["ms"] < 2500, f"a job {end}")
+        je = h.wait(lambda x: x.get("ev") == "job.end" and x.get("sid") == sid)
+        t.check(je["status"] == "exited" and je.get("exit") == 0, f"job.end {je}")
+        ended(h, sid, 2)
+        t.check(h.all("notice", sid)[-1]["kind"] == "job", "told of its end")
+
+        cmdgo(h, sid, ["doze", {"args": ["30"]}])
+        start = h.wait(lambda x: x.get("ev") == "tool.start" and x.get("sid") == sid and
+                       x.get("name") == "doze")
+        time.sleep(0.5)
+        r = h.call("call.stop", sid=sid, call=start["call"])
+        t.check(r.get("ok") == 1, f"stopped {r}")
+        ended(h, sid, 3)
+        end = h.all("tool.end", sid)[-1]
+        t.check(end["status"] == "stopped" and "job" not in end, f"stopped {end}")
+
+        cmdgo(h, sid, ["doze", {"args": ["30"]}])
+        start = h.wait(lambda x: x.get("ev") == "tool.start" and x.get("sid") == sid and
+                       x["seq"] > start["seq"])
+        time.sleep(0.5)
+        h.call("cancel", sid=sid)
+        te = ended(h, sid, 4)
+        t.check(te["why"] == "cancel", f"cancelled {te}")
+        end = h.all("tool.end", sid)[-1]
+        t.check(end["status"] == "cancelled", f"its call {end}")
+
+        nj = h.call("new", cwd=t.work, model=t.model, endpoint="fake", role="nojobs")["sid"]
+        cmdgo(h, nj, ["nap", {"args": ["3"]}])
+        ended(h, nj, 1)
+        end = h.all("tool.end", nj)[-1]
+        t.check(end["status"] == "timeout" and "job" not in end and
+                "[timed out after 1 seconds: the command was killed. Give it less to do "
+                "at once, as fewer or narrower paths]" in end["text"], f"killed {end}")
+        t.check(not h.all("job.start", nj), "no job")
+
+        cmdgo(h, nj, ["doze", {"args": ["2"]}])
+        start = h.wait(lambda x: x.get("ev") == "tool.start" and x.get("sid") == nj and
+                       x.get("name") == "doze")
+        time.sleep(0.5)
+        r = h.call("background", sid=nj, call=start["call"])
+        t.check(r.get("ok") == 1, f"moved {r}")
+        end = h.wait(lambda x: x.get("ev") == "tool.end" and x.get("sid") == nj and
+                     x["seq"] > start["seq"])
+        t.check(end["status"] == "background" and end.get("job") == 1 and
+                "job_output" not in end["text"] and "job_kill" not in end["text"],
+                f"moved, no job tools {end}")
+        ended(h, nj, 2)
+        je = h.wait(lambda x: x.get("ev") == "job.end" and x.get("sid") == nj)
+        t.check(je["status"] == "exited", f"job.end {je}")
+        ended(h, nj, 3)
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
 @scenario(bound=20)
 def shell_profile(t):
     """[tools] shell names a [shell] section: commands find programs in

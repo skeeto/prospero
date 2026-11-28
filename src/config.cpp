@@ -14,33 +14,33 @@
 // settings-window group and description. Loading checks every line
 // against it and adds what it finds to the reader's diagnostics, with
 // file, line and column. Nothing stops the harness from starting: a bad
-// value is an error and falls back to its default, while an unknown
-// key, section kind or enum value is a warning. Secrets are references,
-// key = env:NAME or key = file:PATH, resolved when used. A plaintext
-// secret in the user's own file is used, with a warning; in an included
-// (shared) file it is an error and ignored, as is file:PATH there,
-// which could send any of the user's files (as could a role's
-// prompt_file, refused in a file from the web), and any setting of a
-// [remote] section, which chooses a program to run and where (ssh,
-// path, state, config, deploy), of a [shell] section, which chooses a
-// program to run, or of the [desktop] section, which lets the agent use
-// the screen, an [mcp] section's command, cwd and env.NAME, which run a
-// server, its trust = true and [web] ask = false, which let the agent
-// act unasked, and any other setting that chooses a program to run here
-// (cfgruns): [tools] path_prepend and path_append, which say where
-// programs are found, a [tools] shell other than a keyword (auto, sh,
-// powershell, cmd, builtin or bash (builtin)), [tools] shells and git,
-// and [ui] editor, editor_line, editor_remote and terminal. A [shell]
-// section counts only where the user's own file has its header
-// (cfgownsection), and an included
-// file's settings in an [mcp] or [web] section that the user's own file
-// defines (its url or command, its search or url) are ignored
-// (cfgsealed): it may define those, but not change the user's. The
-// user's file may add to an included one's, a token or key say. What
-// an endpoint or MCP server would send to a url a web include gives (an
-// env:NAME, a secret or header of the user's own, trust = true) holds
-// only for a url the user approved it for (cfgcreds), as the engine
-// keeps them.
+// value is an error and falls back to its default, while an unknown key,
+// section kind or enum value is a warning. Secrets are references, key =
+// env:NAME or key = file:PATH, resolved when used. A plaintext secret in
+// the user's own file is used, with a warning; in an included (shared)
+// file it is an error and ignored, as is file:PATH there, which could
+// send any of the user's files (as could a role's prompt_file, refused
+// in a file from the web), and any setting of a [remote] section, which
+// chooses a program to run and where (ssh, path, state, config, deploy),
+// of a [shell] section, which chooses a program to run, or of a
+// [command] section, which chooses a program and what the agent may give
+// it, or of the [desktop] section, which lets the agent use the screen,
+// an [mcp] section's command, cwd and env.NAME, which run a server, its
+// trust = true and [web] ask = false, which let the agent act unasked,
+// and any other setting that chooses a program to run here (cfgruns):
+// [tools] path_prepend and path_append, which say where programs are
+// found, a [tools] shell other than a keyword (auto, sh, powershell,
+// cmd, builtin or bash (builtin)), [tools] shells and git, and [ui]
+// editor, editor_line, editor_remote and terminal. A [shell] or
+// [command] section counts only where the user's own file has its header
+// (cfgownsection), and an included file's settings in an [mcp] or [web]
+// section that the user's own file defines (its url or command, its
+// search or url) are ignored (cfgsealed): it may define those, but not
+// change the user's. The user's file may add to an included one's, a
+// token or key say. What an endpoint or MCP server would send to a url a
+// web include gives (an env:NAME, a secret or header of the user's own,
+// trust = true) holds only for a url the user approved it for
+// (cfgcreds), as the engine keeps them.
 //
 // Edits (cfgset) go to the user's file only, never into an include,
 // through iniedit: one changed line, with comments, blank lines and
@@ -80,14 +80,15 @@
 //   is an error and is ignored, never cached, so a cached copy that does
 //   match stays in use; a cached copy that does not match is never used.
 //
-// Only the user's own file chooses what runs: its [remote] and [shell]
-// sections, its MCP servers' commands, a shell, git, the editor, and
-// where programs are found. An included file's [remote], [shell],
-// [container] and [desktop] settings, those of cfgruns and plaintext secrets are
-// ignored, so a shared file, local or from the web, can point the
-// harness at endpoints, models, MCP servers by url and search services,
-// and reach the environment variables that env:NAME names, but cannot
-// run anything, nor let the agent act without asking.
+// Only the user's own file chooses what runs: its [remote], [shell] and
+// [command] sections, its MCP servers' commands, a shell, git, the
+// editor, and where programs are found. An included file's [remote],
+// [shell], [command], [container] and [desktop] settings, those of
+// cfgruns and plaintext secrets are ignored, so a shared file, local or
+// from the web, can point the harness at endpoints, models, MCP
+// servers by url and search services, and reach the environment
+// variables that env:NAME names, but cannot run anything, nor let the
+// agent act without asking.
 // (A shared [role] may list desktop in its tools, which matters only
 // once the user's own [desktop] offer says roles.)
 //
@@ -136,8 +137,8 @@
 // lists every file read, in load order. Settings list every schema key
 // of the top level and of the unnamed kinds ([guard], [tools],
 // [instructions], [skills], [ui] and [host]), and of each named [endpoint],
-// [model], [role], [shell], [remote] and [mcp] section that exists, in
-// schema order, but for families of keys (env.NAME), which only a
+// [model], [role], [shell], [remote], [mcp] and [command] section that
+// exists, in schema order, but for families of keys (env.NAME), which only a
 // model's templates (template.NAME) show. A
 // value is the one in effect as written, or its default ("default":1,
 // with file "" and line 0, or where the key is set empty); "valid":0
@@ -262,6 +263,7 @@ static CfgKind cfgkinds[] = {
     {"remote",   1, "An engine on another machine, reached over ssh, by a command, or in a WSL distro"},
     {"container", 0, "Container sessions: Docker or Podman containers made for sessions"},
     {"mcp",      1, "An MCP server, whose tools the agent may use"},
+    {"command",  1, "A program the agent runs as a tool of its own, with no shell: its usage and the paths it takes"},
 };
 
 // A key ending in a dot names a family: any key with that prefix, as
@@ -488,8 +490,9 @@ static CfgKey cfgschema[] = {
      "exit_plan_mode lets you plan in the role's sessions, "
      "enter_plan_mode lets its agent ask to, and ask_user lets it ask "
      "you questions where you attend it, never as a subagent. MCP tools "
-     "come with a role that names no tools; one that does names them, mcp__SERVER for a server's every tool or "
-     "mcp__SERVER__TOOL for one, or * for all"},
+     "and commands come with a role that names no tools; one that does "
+     "names them, mcp__SERVER for a server's every tool or "
+     "mcp__SERVER__TOOL for one, a [command] by its NAME, or * for all"},
 
     {"guard", "roots", CFG_PATHS, "", {}, {}, "guard",
      "More directories the file tools may use, separated by ;"},
@@ -1012,6 +1015,24 @@ static CfgKey cfgschema[] = {
     {"mcp", "description", CFG_STRING, "", {}, {}, "mcp",
      "What the server is for, one line, which the agent reads in its list "
      "of servers to open (lazy)"},
+
+    {"command", "program", CFG_STRING, "", {}, {}, "command",
+     "Its executable: a name found on PATH, or an absolute path (~/ the "
+     "home directory); by default the section's name. A program in a "
+     "directory the agent may write to is refused, and PATH directories "
+     "there are skipped"},
+    {"command", "description", CFG_STRING, "", {}, {}, "command",
+     "What the agent is told the command is for, before its usage lines"},
+    {"command", "usage", CFG_STRING, "", {}, {}, "command",
+     "A usage line, as a man page's synopsis: NAME [-ab] [-m <n:int>] "
+     "<file:read>...; <x:read> and <x:write> are paths the guard checks, "
+     "<x:int> a whole number, and {words} are passed but not shown"},
+    {"command", "usage.", CFG_STRING, "", {}, {}, "command",
+     "usage.NAME = another form, tried in file order, and the first that "
+     "matches runs; NAME only tells the forms apart"},
+    {"command", "timeout", CFG_SECONDS, "120", {}, {}, "command",
+     "Seconds a call may run: then it becomes a background job where the "
+     "session has the job tools, and is killed where it has not"},
 };
 
 // Value judgments
@@ -1419,7 +1440,9 @@ static b32 cfgruns(CfgKey *k, Str v)
 // the user's machines, and where, what may use the screen, and what the
 // agent may do unasked. An included file may define an MCP server by its
 // url, but not one that runs a command, nor trust its tools, and may set
-// up [web], but not searches and reads without asking.
+// up [web], but not searches and reads without asking. A [command] is
+// the user's alone, its usage too: an included usage.NAME would widen
+// what the agent may run.
 static b32 cfgownonly(CfgKey *k, Str v)
 {
     v = trim(v);
@@ -1430,7 +1453,19 @@ static b32 cfgownonly(CfgKey *k, Str v)
         return k->key=="ask" && cfgbool(v)==0;
     }
     return k->kind=="remote" || k->kind=="desktop" || k->kind=="shell" ||
-           k->kind=="container" || cfgruns(k, v);
+           k->kind=="container" || k->kind=="command" || cfgruns(k, v);
+}
+
+// Whether a [command]'s program is one the engine can look for: a name
+// found on PATH, else a path that is absolute or under ~. A relative
+// path would depend on the session's folder, which the agent may write.
+static b32 cfgprogram(Str v)
+{
+    b32 sep = 0;
+    for (iz i = 0; i < v.len; i++) {
+        sep |= issep(v[i], HOST_WINDOWS);
+    }
+    return !sep || iniroot(v) || cfgtilde(v);
 }
 
 // A role's tools may name MCP tools: mcp__SERVER, or mcp__SERVER__TOOL.
@@ -1550,6 +1585,8 @@ static i32 cfgjudge(CfgKey *k, Str v, b32 shared)
         return priceparse(v, &p) ? CFG_OK : CFG_BAD;
     } else if (k->kind=="ui" && k->key=="theme") {
         return CFG_OK;  // or a [theme NAME], which cfgvalidate checks
+    } else if (k->kind=="command" && k->key=="program") {
+        return cfgprogram(v) ? CFG_OK : CFG_BAD;
     }
     switch (k->type) {
     case CFG_STRING:
@@ -1636,6 +1673,9 @@ static Str cfgproblem(Arena *a, CfgKey *k, Str v, b32 shared)
     } else if (shared && k->kind=="shell") {
         return "a [shell] setting in an included file is ignored, since it "
                "chooses what runs: set it in your own file";
+    } else if (shared && k->kind=="command") {
+        return "a [command] setting in an included file is ignored, since it "
+               "chooses what runs: set it in your own file";
     } else if (shared && k->kind=="container") {
         return "a [container] setting in an included file is ignored, since it "
                "chooses what runs: set it in your own file";
@@ -1662,6 +1702,9 @@ static Str cfgproblem(Arena *a, CfgKey *k, Str v, b32 shared)
     }
     if (k->kind=="mcp" && k->key=="redirect_uri") {
         return "expected http://127.0.0.1:PORT/PATH or http://localhost:PORT/PATH";
+    } else if (k->kind=="command" && k->key=="program") {
+        return "a program is a name found on PATH or an absolute path, so "
+               "this is ignored";
     } else if (k->kind=="endpoint" && k->key=="integration_id") {
         return "expected a name of letters, digits, '.', '_' and '-', at most 64";
     } else if (k->kind=="sessions" && k->key=="trash_days") {
@@ -2576,6 +2619,96 @@ static IniEntry *cfgheeded(IniFile *user, IniSection *s, Str key)
     return x ? 0 : e;
 }
 
+// Whether a key is one of a [command]'s forms: usage, or usage.NAME.
+static b32 cfgusagekey(Str key)
+{
+    return key=="usage" || startswith(key, "usage.");
+}
+
+// A [command]'s forms, from a file's own lines in its order: each
+// usage or usage.NAME key with a value, raw, a key set twice counting
+// once, at its last line, so that an empty last line drops it.
+static Slice<Str> cfgcmdforms(Arena *a, IniFile *f, Str name)
+{
+    Slice<Str> keys  = {};
+    Slice<Str> forms = {};
+    for (iz i = 0; f && i < f->lines.len; i++) {
+        IniLine *l = &f->lines[i];
+        if (l->type!=INI_KEY || !l->section || l->section->kind!="command" ||
+                l->section->name!=name || !cfgusagekey(l->key) || l->key=="usage.") {
+            continue;
+        }
+        iz n = 0;
+        for (iz k = 0; k < keys.len; k++) {
+            if (keys[k] != l->key) {
+                keys[n]    = keys[k];
+                forms[n++] = forms[k];
+            }
+        }
+        keys.len = forms.len = n;
+        if (trim(l->value).len) {
+            keys  = push(a, keys, l->key);
+            forms = push(a, forms, l->value);
+        }
+    }
+    return forms;
+}
+
+// Whether a file's own lines give a [command] section a form, as the
+// engine finds them (cfgcmdforms).
+static b32 cfgcmdusage(Arena scratch, IniFile *f, IniSection *s)
+{
+    return cfgcmdforms(&scratch, f, s->name).len > 0;
+}
+
+// The names of the user's own [command] sections that may be tools,
+// each once, in file order.
+static Slice<Str> cfgcommands(Arena *a, IniFile *user)
+{
+    Slice<Str> r = {};
+    for (iz i = 0; user && i < user->lines.len; i++) {
+        IniLine    *l = &user->lines[i];
+        IniSection *s = l->type==INI_SECTION ? l->section : 0;
+        if (!s || s->kind!="command" || !s->name.len || cmdnamebad(s->name).data) {
+            continue;
+        }
+        b32 seen = 0;
+        for (iz j = 0; j<r.len && !seen; j++) {
+            seen = r[j] == s->name;
+        }
+        if (!seen) {
+            r = push(a, r, s->name);
+        }
+    }
+    return r;
+}
+
+// The name a [command]'s usage lines may begin with besides its own:
+// its program's base name, the user's own program setting only, or
+// empty for none.
+static Str cfgcmdbase(IniFile *user, IniSection *s)
+{
+    IniEntry *e = s ? cfgheeded(user, s, "program") : 0;
+    Str       v = e ? trim(e->value) : Str{};
+    return v.len && cfgprogram(v) ? basename(v) : Str{};
+}
+
+// The byte offset in a key line's raw text of a 1-based column of its
+// decoded value: past the opening quote, and each \" or \\ before it
+// counting two bytes.
+static iz cfgrawcol(IniLine *l, i32 col)
+{
+    iz  i   = l->valbeg;
+    b32 quo = i<l->valend && l->raw[i]=='"';
+    i += quo;
+    for (i32 n = 1; n<col && i<l->valend; n++) {
+        b32 esc = quo && l->raw[i]=='\\' && i+1<l->valend &&
+                  (l->raw[i+1]=='"' || l->raw[i+1]=='\\');
+        i += 1 + esc;
+    }
+    return i;
+}
+
 static void cfgsectionline(Ini *ini, Arena *perm, IniFile *f, IniFile *user,
                            IniLine *l)
 {
@@ -2601,6 +2734,24 @@ static void cfgsectionline(Ini *ini, Arena *perm, IniFile *f, IniFile *user,
                        !inientry(l->section, "url");
     b32      themebad = k && l->key=="theme" &&
                         cfghasword("system dark light", trim(l->value));
+    // The user's own commands, as only theirs count: a name that cannot
+    // be a tool's, and one with no form to offer
+    b32      cmd     = k && l->key=="command" && f==user && l->value.len;
+    Str      cmdbad  = cmd ? cmdnamebad(l->value) : Str{};
+    b32      cmdnone = cmd && !cmdbad.data && !cfgcmdusage(*perm, f, l->section);
+    if (cmdbad.data) {
+        Str msg = {};
+        if (!cfgmuted(f)) {
+            msg = concat(perm, cmdbad, ", so the agent is not offered it");
+        }
+        cfgreport(ini, perm, f, l, INI_ERROR, l->valbeg, msg);
+        return;
+    } else if (cmdnone) {
+        cfgreport(ini, perm, f, l, INI_WARNING, l->valbeg,
+                  cfgmuted(f) ? Str{} :
+                  Str("no usage, so the agent is not offered it"));
+        return;
+    }
     if (k && !unnamed && !named && !nourl && !mcpbad && !webbad && !themebad) {
         return;
     } else if (cfgmuted(f)) {
@@ -2647,6 +2798,47 @@ static void cfgsectionline(Ini *ini, Arena *perm, IniFile *f, IniFile *user,
     }
     iz off = named ? l->valbeg : l->keybeg;
     cfgreport(ini, perm, f, l, INI_WARNING, off, finish(&b));
+}
+
+// A role's tools that the schema finds odd, judged again without the
+// words that name the user's own commands (-NAME too), so that only a
+// word naming nothing is reported, and then with those commands named
+// among what it may be.
+static void cfgrolecmds(Ini *ini, Arena *perm, IniFile *f, IniFile *user,
+                        IniLine *l, CfgKey *key)
+{
+    Slice<Str> cmds = cfgcommands(perm, user);
+    Str        v    = l->value;
+    if (cmds.len) {
+        Buf b(perm, v.len);
+        for (Str rest = v; rest.len;) {
+            Str  w    = cfgnextword(&rest);
+            b32  mine = 0;
+            for (iz i = 0; w.len && i<cmds.len && !mine; i++) {
+                mine = cfglistword(w) == cmds[i];
+            }
+            if (w.len && !mine) {
+                print(&b, b.len ? Str(" ") : Str(""));
+                print(&b, w);
+            }
+        }
+        v = finish(&b);
+        if (cfgjudge(key, v, f!=user) == CFG_OK) {
+            return;
+        }
+    }
+    Str msg = {};
+    if (!cfgmuted(f)) {
+        Str problem = cfgproblem(perm, key, v, f!=user);
+        Buf b(perm, problem.len + 64);
+        print(&b, problem);
+        for (iz i = 0; i < cmds.len; i++) {
+            print(&b, i ? Str(", ") : Str(", or one of your commands: "));
+            print(&b, cmds[i]);
+        }
+        msg = finish(&b);
+    }
+    cfgreport(ini, perm, f, l, INI_WARNING, l->valbeg, msg);
 }
 
 static void cfgkeyline(Ini *ini, Arena *perm, IniFile *f, IniFile *user,
@@ -2706,6 +2898,10 @@ static void cfgkeyline(Ini *ini, Arena *perm, IniFile *f, IniFile *user,
                   "expected template.NAME, NAME letters, digits and _ "
                   "but not a digit first, so this is ignored");
         return;
+    } else if (s->kind=="command" && l->key=="usage.") {
+        cfgreport(ini, perm, f, l, INI_ERROR, l->keybeg,
+                  "expected usage.NAME, so this is ignored");
+        return;
     }
 
     b32 shared = f != user;
@@ -2744,13 +2940,26 @@ static void cfgkeyline(Ini *ini, Arena *perm, IniFile *f, IniFile *user,
         return;
     }
     i32 j = cfgjudge(key, l->value, shared);
-    if (j != CFG_OK) {
+    if (j==CFG_ODD && s->kind=="role" && l->key=="tools") {
+        cfgrolecmds(ini, perm, f, user, l, key);
+    } else if (j != CFG_OK) {
         Str msg = {};
         i32 sev = j==CFG_BAD ? INI_ERROR : INI_WARNING;
         if (!cfgmuted(f)) {
             msg = cfgproblem(perm, key, l->value, shared);
         }
         cfgreport(ini, perm, f, l, sev, l->valbeg, msg);
+    } else if (!shared && s->kind=="command" && cfgusagekey(l->key) &&
+               trim(l->value).len) {
+        // A form that does not parse is reported where it fails, a
+        // literal (inidiag keeps the pointer)
+        Str base = cfgcmdbase(user, s);
+        i32 col  = 0;
+        Str why  = cmdlint(*perm, l->value, s->name, base.len ? base : s->name,
+                           HOST_WINDOWS, &col);
+        if (why.data) {
+            cfgreport(ini, perm, f, l, INI_ERROR, cfgrawcol(l, col), why);
+        }
     }
 }
 
@@ -4128,10 +4337,32 @@ static CfgSet cfgset(Config *c, Arena *perm, Str kind, Str name, Str key,
         r.err = "expected template.NAME, NAME letters, digits and _ but not "
                 "a digit first";
         return r;
+    } else if (kind=="command" && cmdnamebad(name).data) {
+        r.err = cmdnamebad(name);
+        return r;
+    } else if (kind=="command" && key=="usage.") {
+        r.err = "expected usage.NAME";
+        return r;
     } else if (value.data && cfgjudge(s, value, 0)==CFG_BAD) {
         r.err = cfgproblem(perm, s, value, 0);
         return r;
-    } else if (value.data && s->type==CFG_SECRET && trim(value).len &&
+    } else if (value.data && kind=="command" && cfgusagekey(key) &&
+               trim(value).len) {
+        IniSection *sec  = c->user ? inisection(c->ini, "command", name) : 0;
+        Str         base = cfgcmdbase(c->user, sec);
+        i32         col  = 0;
+        Str         why  = cmdlint(*perm, value, name, base.len ? base : name,
+                                   HOST_WINDOWS, &col);
+        if (why.data) {
+            Buf b(perm, why.len + 32);
+            print(&b, why);
+            print(&b, ", at column ");
+            print(&b, (i64)col);
+            r.err = finish(&b);
+            return r;
+        }
+    }
+    if (value.data && s->type==CFG_SECRET && trim(value).len &&
                !startswith(trim(value), "env:") && !startswith(trim(value), "file:")) {
         r.err = "a secret must be a reference such as env:NAME or file:PATH";
         return r;

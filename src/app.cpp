@@ -280,12 +280,13 @@ enum : i32 {
     RECT_CFGFIND,    // its search field
     RECT_CFGCLEAR,   // and the X that empties it
     RECT_ADDOPEN,    // its Add for each named kind, in order: endpoint,
-    RECT_ADDOPEN1,   // model, role, shell, theme, remote, mcp
+    RECT_ADDOPEN1,   // model, role, shell, theme, remote, mcp, command
     RECT_ADDOPEN2,
     RECT_ADDOPEN3,
     RECT_ADDOPEN4,
     RECT_ADDOPEN5,
     RECT_ADDOPEN6,
+    RECT_ADDOPEN7,
     RECT_DELETE,     // the page's Delete, and its confirmation's buttons
     RECT_DELOK,
     RECT_DELCANCEL,
@@ -316,6 +317,9 @@ enum : i32 {
     RECT_PANE0 = RECT_THEME0 + THEME_COUNT,  // View's toggle of each pane
     RECT_COUNT = RECT_PANE0 + PANE_COUNT,
 };
+
+// The Adds of the named kinds, one rectangle each (RECT_ADDOPEN...)
+enum : i32 { RECT_ADDOPENS = RECT_ADDOPEN7 - RECT_ADDOPEN + 1 };
 
 static_assert(countof(viewnames) == PANE_COUNT);  // help.cpp's view: names
 
@@ -19799,6 +19803,25 @@ static DriveOp settingsops[] = {
     {OP_CHECK, CHK_PAGE, 0, 0, 0, "theme mine"},
     {OP_CHECK, CHK_CFGVAL, 0, 0, 0, "theme mine base=dark"},
     {OP_CHECK, CHK_CFGSAVED, 0, 0, 0, ""},
+    // A new command, written with its program: no usage yet, so it is
+    // warned about and not offered, but the section is the user's to fill
+    {OP_SHOWPAGE, 0, 0, 0, 300, "add command"},
+    {OP_MOVE, T_ADDOPEN, 0, 0, 100, "command"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 800, ""},
+    {OP_MOVE, T_ADDNAME, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 200, ""},
+    {OP_TEXT, 0, 0, 0, 200, "rg"},
+    {OP_MOVE, T_ADDBTN, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_WAIT, W_CONFIGSET, 0, 0, 5000, ""},
+    {OP_MOVE, T_EMPTY, 0, 0, 500, ""},
+    {OP_CHECK, CHK_PAGE, 0, 0, 0, "command rg"},
+    {OP_CHECK, CHK_CFGVAL, 0, 0, 0, "command rg program=rg"},
+    {OP_CHECK, CHK_DIAGS, 0, 0, 0, "no usage, so the agent is not offered it"},
+    {OP_CHECK, CHK_CFGSAVED, 0, 0, 0, ""},
     // A new remote: reached how and where, asked as it is named
     {OP_SNAPCFG, 0, 0, 0, 100, ""},
     {OP_SHOWPAGE, 0, 0, 0, 300, "add remote"},
@@ -25698,7 +25721,8 @@ static ImVec2 targetpos(Gui *g, Arena scratch, i32 t)
                 if (!jsonint(jsonget(k, "named"), 0)) {
                     continue;
                 } else if (jsonstr(jsonget(k, "kind")) == text) {
-                    return n<7 ? rectcenter(g->rects[RECT_ADDOPEN+n]) : v2(-1, -1);
+                    return n<RECT_ADDOPENS ? rectcenter(g->rects[RECT_ADDOPEN+n])
+                                           : v2(-1, -1);
                 }
                 n++;
             }
@@ -28653,7 +28677,17 @@ static b32 drivecheck(Gui *g, i32 chk)
         return startswith(got, want);
     }
     case CHK_DIAGS: {
-        Json *d = jsonget(g->cfg, "diags")->child;
+        // With text, any diagnostic saying it; else the first, of colour
+        Str   want = g->ops[g->drivepc-1].text;
+        Json *d    = jsonget(g->cfg, "diags")->child;
+        if (want.len) {
+            for (; d; d = d->next) {
+                if (find(jsonstr(jsonget(d, "message")), want) >= 0) {
+                    return 1;
+                }
+            }
+            return 0;
+        }
         return d && jsonstr(jsonget(d, "file")).len && jsonint(jsonget(d, "line"), 0)>0 &&
                find(jsonstr(jsonget(d, "message")), "colour")>=0;
     }

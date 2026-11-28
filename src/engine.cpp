@@ -549,6 +549,23 @@ struct ShellRun {
     b32  carried;   // the carry applies to it
     Str  startdir;  // where it started
     Str  state;     // absolute: the state file it leaves, foreground only
+    // A [command]'s program, run as the shell's commands are (cmdcall)
+    b32  cmd;
+    Slice<Str> writes;  // its write values, and the configuration's files
+                        // they hold, for cfgwrote
+};
+
+// A [command NAME] a session offers (cmdoffer), as its prefix has it:
+// each call takes it up again (cmdkept), and refuses it if the
+// configuration since says otherwise.
+struct CmdTool {
+    Str        name;
+    Str        prog;     // resolved: absolute, lexical
+    Str        value;    // its program setting as written, empty for NAME
+    Str        desc;
+    Slice<Str> forms;    // its usage lines, raw, in file order
+    i64        timeout;  // seconds
+    b32        writes;   // a form has a write placeholder
 };
 
 // A session's desktop helper (deskrun), while it runs.
@@ -696,6 +713,10 @@ struct Ask {
     i64       deadline; // epoch ms, as the frontends have it, or 0
     i64       delay;    // ticks: the deadline's, which a touch starts over
     b32       held;     // the user chose to wait for it: no deadline (ask.hold)
+    Str       cmd;      // a command's path ask: its name, else null
+    Str       cmdwho;   // and "NAME's read" or "NAME's write", as the
+                        // guard's texts name the tool
+    i32       cmdslot;  // and the path's index among the call's paths
 };
 
 // A summary compaction under way (REQ_COMPACT).
@@ -1068,6 +1089,11 @@ struct Session {
     Slice<Approval> approving;  // what its approve ask is about
     Slice<Approval> apprno;     // and what the turn was refused, not
                                 // asked again until the next turn
+    // Commands (see "Commands")
+    Slice<CmdTool> cmds;     // offered, as its prefix has them
+    u64          cmdok;      // the paths of the call running allowed, by
+                             // their index (cmdcall)
+    Str          cmdwarn;    // why commands were not offered (cmdoffer)
     // The web (see "Web")
     Map<b32>    *webseen;    // URLs the agent was shown: web_fetch's
     Map<WebSpill> *webspill; // pages read, by URL, to read on
@@ -1548,6 +1574,24 @@ static b32 bypassing(Session *s)
         }
     }
     return 0;
+}
+
+// The command a session offers by this name ([command NAME]), or null.
+static CmdTool *cmdtoolof(Session *s, Str name)
+{
+    for (iz i = 0; i < s->cmds.len; i++) {
+        if (s->cmds[i].name == name) {
+            return &s->cmds[i];
+        }
+    }
+    return 0;
+}
+
+// Whether the agent can follow a job: a command still running at its
+// timeout becomes one only then, and is killed otherwise.
+static b32 cmdjobs(Session *s)
+{
+    return tooloffered(&s->te, TOOL_JOBOUT) && tooloffered(&s->te, TOOL_JOBKILL);
 }
 
 // The mode as the agent should know it.
@@ -4427,17 +4471,24 @@ static void toolend(Session *s, Arena scratch, Str status, Str text,
     s->callspend = {};
     b32 done = status=="ok" || status=="background";
     s->progressed |= done;
-    if (done && toolmutates(toolfind(c->name))) {
+    // A command that ran was started this call (startcmd), its writes
+    // its own
+    b32 wrote = done && cmdtoolof(s, c->name) && s->sh.cmd && s->sh.writes.len;
+    if (done && (toolmutates(toolfind(c->name)) || wrote)) {
         s->mutations++;
     }
     s->callfail = {};
     s->callfix  = {};
+    s->cmdok    = 0;
     s->shdirty  = 0;
     s->shnote   = {};
     s->callidx++;
 }
 
-static void toolstartat(Session *s, Arena scratch, iz k)
+// A call starts. A command's records what runs, argv (its program
+// first), and the paths it is given, each normalized with its use.
+static void toolstartat(Session *s, Arena scratch, iz k, Slice<Str> argv = {},
+                        Slice<CmdPath> paths = {})
 {
     Block *c = &s->calls[k];
     Buf    b(&scratch, 512 + c->args.len);
@@ -4446,6 +4497,25 @@ static void toolstartat(Session *s, Arena scratch, iz k)
     putstrkey(&w.json, "name", c->name);
     putstrkey(&w.json, "args", c->args);
     putstrkey(&w.json, "cwd", s->cwd);
+    if (argv.len) {
+        putkey(&w.json, "argv");
+        putarray(&w.json);
+        for (iz i = 0; i < argv.len; i++) {
+            putstr(&w.json, argv[i]);
+        }
+        putend(&w.json);
+    }
+    if (paths.len) {
+        putkey(&w.json, "paths");
+        putarray(&w.json);
+        for (iz i = 0; i < paths.len; i++) {
+            putobject(&w.json);
+            putstrkey(&w.json, "path", paths[i].value);
+            putstrkey(&w.json, "use", paths[i].write ? Str("write") : Str("read"));
+            putend(&w.json);
+        }
+        putend(&w.json);
+    }
     ssend(s, &w);
     s->callstart = os_ticks(s->e->os);
     CallMark m = {c->id, s->log.seq, s->turn};
@@ -5343,8 +5413,9 @@ static b32 ancestorplan(Session *s, Arena scratch, Str path)
 // Whether a write to a normalized absolute path is one Bypass mode
 // refuses: under the state directory, lexically or for real, but
 // neither the plan file (a real path) nor inside the guard's roots, as
-// the user allowed those without it.
-static b32 bypassrefuses(Session *s, Arena scratch, Str path)
+// the user allowed those without it. With tree, a write anywhere under
+// the path (a command's write value), so one holding the directory too.
+static b32 bypassrefuses(Session *s, Arena scratch, Str path, b32 tree = 0)
 {
     Os *os  = s->e->os;
     b32 win = s->guard.win;
@@ -5358,7 +5429,9 @@ static b32 bypassrefuses(Session *s, Arena scratch, Str path)
     Str dir  = normpath(&scratch, s->guard.cwd, s->e->statedir, win);
     Str real = realpathof(os, &scratch, dir, win);
     return within(dir, path, win) ||
-           (real.data && want.data && within(real, want, win));
+           (real.data && want.data && within(real, want, win)) ||
+           (tree && (within(path, dir, win) ||
+                     (real.data && want.data && within(want, real, win))));
 }
 
 // Whether plan mode lets the file tools change the file at a normalized
@@ -5760,6 +5833,27 @@ static b32 cfggranted(Session *s, Arena scratch, Str path)
         }
     }
     return 0;
+}
+
+// The configuration's files at or under a normalized absolute path,
+// lexically or where they lead: what a command's write value would let
+// its program change.
+static Slice<Str> cfgheld(Session *s, Arena *a, Str path)
+{
+    Config    *c = s->e->cfg;
+    Slice<Str> r = {};
+    if (!c || !c->path.len || cut(path, 0).ok) {
+        return r;
+    }
+    b32 win  = s->te.windows;
+    Str real = cfgreal(s, a, path);
+    for (iz i = 0; i < c->watch.len; i++) {
+        Str f = normpath(a, s->guard.cwd, c->watch[i], win);
+        if (within(path, f, win) || within(real, cfgreal(s, a, f), win)) {
+            r = push(a, r, f);
+        }
+    }
+    return r;
 }
 
 // A load of the configuration put to use: by the sessions, and by the
@@ -6818,6 +6912,11 @@ static void resolve(Session *s, Arena scratch, b32 allow, i32 by, Str note,
     } else if (k->tool == TOOL_TASK) {
         taskanswered(s, allow, by, note, (t - k->opened + SEC/2) / SEC);
         return;  // the caller's nexttool asks the next, or starts them
+    } else if (k->cmd.len && allow) {
+        // A command's path, allowed for this call: the caller's nexttool
+        // runs the call again, which asks about its next path, or starts
+        s->cmdok |= (u64)1 << k->cmdslot;
+        return;
     }
     toolstart(s, scratch);
     if (k->mcp) {
@@ -6846,7 +6945,7 @@ static void resolve(Session *s, Arena scratch, b32 allow, i32 by, Str note,
         return;
     }
     GuardDenial d = {};
-    d.tool = toolnames[k->tool];
+    d.tool = k->cmd.len ? k->cmdwho : toolnames[k->tool];
     d.gp   = k->gp;
     d.cwd  = s->guard.cwd;
     d.hint = k->hint;
@@ -6857,23 +6956,25 @@ static void resolve(Session *s, Arena scratch, b32 allow, i32 by, Str note,
     toolend(s, scratch, "denied", text, 0, 0, {}, 0);
 }
 
-// A call the guard does not allow by itself. The user is asked if
+// A path the guard does not allow by itself. The user is asked if
 // attending, and otherwise it is denied at once. Returns 1 if the call
-// finished, 0 if the session now waits for an answer.
-static b32 askcall(Session *s, Arena scratch, i32 tool, GuardPath *gp)
+// finished, 0 if the session now waits for an answer. who names the use
+// in the guard's texts; create says the tool may make the path, for the
+// hint; isdir that "always" offers the path itself, not its directory;
+// req is the request's id. A command's ask (cmd its name) says too what
+// would run (shown), and which of the call's paths it is about (slot).
+static b32 askpath(Session *s, Arena scratch, i32 tool, Str who, b32 read,
+                   b32 create, b32 isdir, GuardPath *gp, Str req, Str shown = {},
+                   Str cmd = {}, i32 slot = 0)
 {
     Engine   *e    = s->e;
     Block    *c    = &s->calls[s->callidx];
-    b32       read = toolreads(tool);
     GuardHint h    = {};
     if (!gp->diverged) {
-        h = guardhint(e->os, &scratch, &s->guard, gp->path, read, tool==TOOL_WRITE);
+        h = guardhint(e->os, &scratch, &s->guard, gp->path, read, create);
     }
-    // What "always" would allow: a search's directory itself, else the
-    // directory the path is in; nothing in a path the user denied, which
+    // What "always" would allow: nothing in a path the user denied, which
     // only the Permissions pane opens again
-    b32 search = tool==TOOL_GREP || tool==TOOL_GLOB;
-    b32 isdir  = search && os_stat(e->os, scratch, gp->path).type==STAT_DIR;
     Str grant  = gp->config || gp->deny.data ? Str{}
                  : guardgrant(&scratch, &s->guard, gp, isdir);
 
@@ -6881,7 +6982,7 @@ static b32 askcall(Session *s, Arena scratch, i32 tool, GuardPath *gp)
     *k = {};
     k->grant       = grant.data ? clone(&s->perm, grant) : Str{};
     k->gwrite      = !read;
-    k->req         = clone(&s->perm, concat(&scratch, c->id, "/ask"));
+    k->req         = clone(&s->perm, req);
     k->tool        = tool;
     k->gp.path     = clone(&s->perm, gp->path);
     k->gp.real     = gp->real.data ? clone(&s->perm, gp->real) : Str{};
@@ -6892,6 +6993,11 @@ static b32 askcall(Session *s, Arena scratch, i32 tool, GuardPath *gp)
     k->hint.path   = h.path.data ? clone(&s->perm, h.path) : Str{};
     k->hint.exists = h.exists;
     k->opened      = os_ticks(e->os);
+    if (cmd.len) {
+        k->cmd     = clone(&s->perm, cmd);
+        k->cmdwho  = clone(&s->perm, who);
+        k->cmdslot = slot;
+    }
 
     // A steer waiting for the next step waits behind this ask, as behind
     // every ask: the user may not have seen it when writing the steer
@@ -6903,13 +7009,19 @@ static b32 askcall(Session *s, Arena scratch, i32 tool, GuardPath *gp)
         askarm(s, delay);
     }
     {
-        Str   why = guardwhy(&scratch, toolnames[tool], gp, s->guard.cwd);
+        Str why = guardwhy(&scratch, who, gp, s->guard.cwd);
+        if (shown.len) {
+            why = concat(&scratch, concat(&scratch, why, "\nIt would run: "), shown);
+        }
         Buf   b(&scratch, 512 + why.len);
         EvOut w = sbegin(s, &b, EV_ASK);
         putstrkey(&w.json, "req", k->req);
         putstrkey(&w.json, "call", c->id);
         putstrkey(&w.json, "kind", "path");
-        putstrkey(&w.json, "tool", toolnames[tool]);
+        putstrkey(&w.json, "tool", cmd.len ? cmd : who);
+        if (cmd.len) {
+            putstrkey(&w.json, "use", read ? Str("read") : Str("write"));
+        }
         putstrkey(&w.json, "path", gp->path);
         putstrkey(&w.json, "detail", why);
         if (h.path.data) {
@@ -6929,6 +7041,20 @@ static b32 askcall(Session *s, Arena scratch, i32 tool, GuardPath *gp)
     }
     setstate(s, S_ASK);
     return 0;
+}
+
+// A built-in tool's call whose path the guard does not allow by itself
+// (askpath). "Always" offers a search's directory itself, else the
+// directory the path is in.
+static b32 askcall(Session *s, Arena scratch, i32 tool, GuardPath *gp)
+{
+    Block *c      = &s->calls[s->callidx];
+    b32    read   = toolreads(tool);
+    b32    search = tool==TOOL_GREP || tool==TOOL_GLOB;
+    b32    isdir  = search && os_stat(s->e->os, scratch, gp->path).type==STAT_DIR;
+    Str    req    = concat(&scratch, c->id, "/ask");
+    return askpath(s, scratch, tool, toolnames[tool], read, tool==TOOL_WRITE, isdir,
+                   gp, req);
 }
 
 // out/<call>.log for a call's output, unless a model reused the call id
@@ -7780,6 +7906,8 @@ static void movetojob(Session *s, Arena scratch, b32 user)
     end.moved   = user;
     end.resume  = canresume(s);
     end.ms      = shellran(s);
+    end.direct  = s->sh.cmd;
+    end.nojobtools = s->sh.cmd && !cmdjobs(s);
     ToolOut o  = shellresult(e->os, &scratch, s->sh.spill, &end);
     Stat    st = os_stat(e->os, scratch, s->sh.spill);
     toolend(s, scratch, "background", o.text, 0, 0, s->sh.rel, st.size, j->n);
@@ -8186,8 +8314,15 @@ static void finishshell(Session *s, Arena scratch, b32 cancelled, b32 stopped = 
     end.timeout   = s->sh.timeout;
     end.nojob     = s->sh.nojob;
     end.ms        = shellran(s);
+    end.direct    = s->sh.cmd;
+    end.nojobtools = s->sh.cmd && !cmdjobs(s);
     ToolOut o = shellresult(e->os, &scratch, s->sh.spill, &end);
-    if (!cancelled && !stopped && jobsrunning(s) && canresume(s) &&
+    if (s->sh.cmd && s->sh.writes.len && !cancelled) {
+        // Its write values may hold the configuration's files: loaded
+        // again if so, and what is wrong in them told
+        o.text = cfgwrote(s, &scratch, s->sh.writes, o.text);
+    }
+    if (!cancelled && !stopped && !s->sh.cmd && jobsrunning(s) && canresume(s) &&
         onlysleeps(s->sh.command)) {
         // Sleeping to wait for a job: say plainly that it need not
         o.text = concat(&scratch, o.text,
@@ -10028,7 +10163,8 @@ static void webnotetool(Session *s, Arena scratch, Str name, Str status, Str tex
     b32 counts = t==TOOL_READ   || t==TOOL_GREP  || t==TOOL_GLOB  ||
                  t==TOOL_SHELL  || t==TOOL_JOBOUT || t==TOOL_SKILL ||
                  t==TOOL_DESKTOP || t==TOOL_WEBSEARCH || t==TOOL_WEBFETCH ||
-                 t==TOOL_READTERM || startswith(name, "mcp__");
+                 t==TOOL_READTERM || startswith(name, "mcp__") ||
+                 cmdtoolof(s, name);
     if (counts) {
         webnote(s, scratch, text, 0);
     }
@@ -16538,6 +16674,504 @@ static void cmdmcp(Engine *e, Arena scratch, i64 id, Json *j)
 }
 
 
+// Commands
+//
+// A [command NAME] section of the user's own file makes a program a
+// tool of its own, which the agent gives one args array (command.cpp
+// has the matcher). A session's prefix offers the commands its role
+// allows, whose forms parse and whose programs are found (cmdoffer).
+// Each call takes its command up again (cmdkept), since the user may
+// have changed it and the guard's roots change mid-session; matches the
+// words against its forms as the session began; puts every path value
+// through the guard; and runs the program with the words the matcher
+// gave, no shell between. It runs as the shell's commands do, in a
+// ShellRun of the shell's: its output in a spill file, its timeout,
+// Stop and Background, a job only where the agent can follow one.
+
+// A [command]'s setting in the user's own file, decoded but raw, as its
+// last line there sets it: null if none does. The whole kind is the
+// user's own (cfgownonly), as an include's usage would widen what runs.
+static Str cmdown(Config *c, Str name, Str key)
+{
+    Str      v = {};
+    IniFile *f = c->user;
+    for (iz i = 0; f && i < f->lines.len; i++) {
+        IniLine *l = &f->lines[i];
+        if (l->type==INI_KEY && l->section && l->section->kind=="command" &&
+                l->section->name==name && l->key==key) {
+            v = l->value;
+        }
+    }
+    return v;
+}
+
+// A [command]'s forms, from the user's own file in its order
+// (cfgcmdforms, which the configuration's warnings share).
+static Slice<Str> cmdforms(Arena *a, Config *c, Str name)
+{
+    return cfgcmdforms(a, c->user, name);
+}
+
+// The name a command's usage lines may begin with besides its own: its
+// program's base name.
+static Str cmdbase(CmdTool *ct)
+{
+    Str v = trim(ct->value);
+    return v.len && cfgprogram(v) ? basename(v) : ct->name;
+}
+
+static Str cmdprogram(Session *, Arena *, Arena, Str, Str *, b32 *gone = 0);
+static Str cmdpath(Session *, Arena *);
+
+// Whether a session is a built-in model's with no role or tool list of
+// its own, offered the small model's tools alone as it began, and no
+// commands.
+static b32 cmdsmall(Session *s)
+{
+    u32 small = tooldeny(TOOLS_SMALL);
+    return !s->mcpfilter.data && (s->te.deny & small)==small;
+}
+
+// Why the session is not offered a command, for its warn note: a line
+// in cmdwarn, which compaction tells again, and in shellwarn, which a
+// session's start tells.
+static void cmdaddwarn(Session *s, Arena scratch, Str line)
+{
+    s->cmdwarn   = s->cmdwarn.len ? concat(&s->perm, concat(&scratch, s->cmdwarn, "\n"), line)
+                                  : clone(&s->perm, line);
+    s->shellwarn = s->shellwarn.len ? concat(&s->perm, concat(&scratch, s->shellwarn, "\n"), line)
+                                    : clone(&s->perm, line);
+}
+
+static void cmdnotoffered(Session *s, Arena scratch, Str name, Str why)
+{
+    Buf b(&scratch, 128 + name.len + why.len);
+    print(&b, "[command ");
+    print(&b, name);
+    print(&b, "]: ");
+    print(&b, why);
+    print(&b, ", so the agent is not offered it");
+    cmdaddwarn(s, scratch, finish(&b));
+}
+
+// The commands the session offers, as its prefix is built: s->cmds, and
+// their tools' JSON array in a, or null for none. Those of the user's
+// own [command] sections that its role allows (a built-in model's
+// session with no role or tools gets none), whose forms all parse, and
+// whose programs are found, CMD_TOOLS at most; each other is warned of.
+// On Windows none yet, as winline says.
+static Str cmdoffer(Session *s, Arena *a)
+{
+    Engine *e   = s->e;
+    Config *c   = e->cfg;
+    b32     win = s->te.windows;
+    s->cmds    = {};
+    s->te.cmds = 0;
+    s->cmdwarn = {};
+    Slice<Str> names = cfgcommands(a, c->user);
+    if (!names.len) {
+        return {};
+    } else if (win) {
+        Str why = {};
+        winline(a, {}, {}, &why);
+        cmdaddwarn(s, *a, why);
+        return {};
+    }
+
+    Str        filter = cmdsmall(s) ? Str("") : s->mcpfilter;
+    Arena      tmp    = carve(a, 1<<20);
+    Slice<Str> tools  = {};
+    for (iz i = 0; i < names.len; i++) {
+        Str        name  = names[i];
+        Slice<Str> forms = cmdallowed(filter, name) ? cmdforms(a, c, name) : Slice<Str>{};
+        if (!forms.len) {
+            continue;  // the configuration warns of a section with none
+        } else if (s->cmds.len == CMD_TOOLS) {
+            cmdnotoffered(s, *a, name, "a session has 64 commands at most");
+            continue;
+        }
+        CmdTool ct = {};
+        ct.name  = name;
+        ct.value = trim(cmdown(c, name, "program"));
+        Command cmd = cmdcompile(a, name, cmdbase(&ct), forms, win);
+        if (cmd.err.data) {
+            Buf b(a, 128 + cmd.err.len);
+            print(&b, "a usage line does not parse (");
+            print(&b, cmd.err);
+            print(&b, ", at column ");
+            print(&b, (i64)cmd.col);
+            putbyte(&b, ')');
+            cmdnotoffered(s, *a, name, finish(&b));
+            continue;
+        }
+        Str why  = {};
+        Str prog = cmdprogram(s, a, tmp, ct.value.len ? ct.value : name, &why);
+        if (!prog.len) {
+            cmdnotoffered(s, *a, name, why);
+            continue;
+        }
+        Float secs = parsesecs(trim(cmdown(c, name, "timeout")));
+        ct.name    = clone(&s->perm, name);
+        ct.prog    = clone(&s->perm, prog);
+        ct.value   = clone(&s->perm, ct.value);
+        ct.desc    = clone(&s->perm, trim(cmdown(c, name, "description")));
+        ct.timeout = !secs.ok || secs.val<=0 ? SHELL_DEFAULT :
+                     secs.val<1 ? 1 : (i64)secs.val;
+        ct.writes  = cmd.writes;
+        for (iz k = 0; k < forms.len; k++) {
+            ct.forms = push(&s->perm, ct.forms, clone(&s->perm, forms[k]));
+        }
+        s->cmds = push(&s->perm, s->cmds, ct);
+        tools   = push(a, tools, cmdtooljson(a, ct.name, ct.desc, ct.forms));
+    }
+    s->te.cmds = s->cmds.len > 0;
+    if (!tools.len) {
+        return {};
+    }
+    Buf b(a, 1024);
+    putbyte(&b, '[');
+    for (iz i = 0; i < tools.len; i++) {
+        print(&b, i ? Str(",") : Str(""));
+        print(&b, tools[i]);
+    }
+    putbyte(&b, ']');
+    return finish(&b);
+}
+
+// Why a call to a command the session offers is refused now, in a, or
+// null if it may run: its role no longer allows it, its definition
+// (forms or program setting) changed in the user's file since the
+// prefix, its program is gone or now one the agent may write, or its
+// name now finds another program (a PATH changed). The program is
+// resolved again from the user's file as it is now, so the one the
+// prefix logged, an edited log's too, is never trusted alone.
+static Str cmdkept(Session *s, Arena *a, CmdTool *ct)
+{
+    Config    *c     = s->e->cfg;
+    Buf        b(a, 256);
+    if (!cmdallowed(cmdsmall(s) ? Str("") : s->mcpfilter, ct->name)) {
+        print(&b, "Not run: this session's tools do not include ");
+        print(&b, ct->name);
+        print(&b, ".");
+        return finish(&b);
+    }
+    b32        own   = cfgownsection(c, "command", ct->name);
+    Slice<Str> forms = own ? cmdforms(a, c, ct->name) : Slice<Str>{};
+    Str        value = own ? trim(cmdown(c, ct->name, "program")) : Str{};
+    b32        same  = forms.len && forms.len==ct->forms.len && value==ct->value;
+    for (iz i = 0; same && i < forms.len; i++) {
+        same = forms[i] == ct->forms[i];
+    }
+    if (!same) {
+        print(&b, "Not run: [command ");
+        print(&b, ct->name);
+        print(&b, "] changed in the settings since this session began; a new "
+                  "session has the new one.");
+        return finish(&b);
+    }
+    Arena tmp  = carve(a, 1<<20);
+    Str   why  = {};
+    b32   gone = 0;
+    Str   prog = cmdprogram(s, a, tmp, value.len ? value : ct->name, &why, &gone);
+    if (prog == ct->prog) {
+        return {};
+    }
+    print(&b, "Not run: ");
+    print(&b, ct->name);
+    if (!prog.len) {
+        print(&b, "'s program, ");
+        print(&b, ct->prog);
+        print(&b, gone ? Str(", is gone.")
+                       : Str(", is now in a directory the agent may write to."));
+    } else {
+        print(&b, "'s program is now ");
+        print(&b, prog);
+        print(&b, ", not ");
+        print(&b, ct->prog);
+        print(&b, " as when this session began; a new session has the new one.");
+    }
+    return finish(&b);
+}
+
+// How the guard's texts name a command's use of a path.
+static Str cmdwho(Arena *a, CmdTool *ct, b32 read)
+{
+    return concat(a, ct->name, read ? Str("'s read") : Str("'s write"));
+}
+
+// Whether a path of a call needs no ask, as one allowed before covers
+// it: its own slot, or another naming the same path where that one is
+// a write or this one a read.
+static b32 cmdcovered(Session *s, Slice<CmdPath> paths, Slice<GuardPath> gps, iz i)
+{
+    for (iz j = 0; j < paths.len && j < 64; j++) {
+        if ((s->cmdok>>j & 1) && (j==i || (gps[j].path==gps[i].path &&
+                                           (paths[j].write || !paths[i].write)))) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// What a command runs, for its record and the user: the program's base
+// name, then the words, each quoted for a POSIX shell where it would
+// need it.
+static Str cmdshowline(Arena *a, Slice<Str> argv)
+{
+    Buf b(a, 256);
+    for (iz i = 0; i < argv.len; i++) {
+        Str w     = i ? argv[i] : basename(argv[i]);
+        b32 plain = w.len > 0;
+        for (iz k = 0; k < w.len; k++) {
+            u8 c = w[k];
+            plain &= alnum(c) || c=='_' || c=='-' || c=='.' || c=='/' ||
+                     c=='=' || c==':' || c==',' || c=='+' || c=='%' || c=='@';
+        }
+        print(&b, i ? Str(" ") : Str(""));
+        if (plain) {
+            print(&b, w);
+            continue;
+        }
+        putbyte(&b, '\'');
+        for (iz k = 0; k < w.len; k++) {
+            print(&b, w[k]=='\'' ? Str("'\\''") : Str(&w[k], 1));
+        }
+        putbyte(&b, '\'');
+    }
+    return finish(&b);
+}
+
+// Run a command's program, argv[0], for the current call, as a
+// foreground command of the shell's: its PATH without the entries the
+// agent may write to, in the guard's working directory (relative path
+// words are made against it), its input closed. Returns 0 if it could
+// not start, os_lasterr saying why.
+static b32 startcmd(Session *s, Arena scratch, CmdTool *ct, Slice<Str> argv,
+                    Slice<Str> writes)
+{
+    Engine  *e   = s->e;
+    Block   *c   = &s->calls[s->callidx];
+    b32      win = s->te.windows;
+    ShellRun sh  = {};
+    sh.tool    = TOOL_SHELL;
+    sh.cmd     = 1;
+    sh.timeout = ct->timeout>0 ? ct->timeout : SHELL_DEFAULT;
+    sh.start   = os_ticks(e->os);
+    sh.command = clone(&s->perm, cmdshowline(&scratch, argv));
+    sh.desc    = clone(&s->perm, ct->name);
+    sh.spill   = spillfile(s, scratch, c->id, &sh.rel);
+    for (iz i = 0; i < writes.len; i++) {
+        sh.writes = push(&s->perm, sh.writes, clone(&s->perm, writes[i]));
+    }
+    s->sh = sh;
+
+    Str        path = cmdpath(s, &scratch);
+    Slice<Str> env  = engineenv(e, &scratch, win);
+    env = envsetpath(&scratch, env, path, win);
+    s->proc = spawncall(s, scratch, argv, {}, 0, env, s->guard.cwd, s->sh.spill,
+                        SHELL_OUTMAX, &s->procid);
+    if (!s->proc) {
+        return 0;
+    }
+    arm(s, T_TOOL, s->sh.timeout*SEC);
+    setstate(s, S_TOOL);
+    return 1;
+}
+
+// The result of a call whose arguments the length limit cut off.
+static Str lengthcuttext(Arena *a, Block *c)
+{
+    // Cut off, not malformed: say that first, as nothing else in the
+    // arguments is worth reading back
+    Buf b(a, 256);
+    print(&b, "Your response hit the length limit while writing the "
+              "arguments for tool \"");
+    print(&b, c->name);
+    print(&b, "\", so they were cut off after ");
+    print(&b, c->args.len);
+    print(&b, " bytes and the tool was not run. Write less at once, "
+              "for example a file in several smaller writes or "
+              "edits.");
+    return finish(&b);
+}
+
+// A call to a command the session offers (runtool). Returns 1 when the
+// call has ended, 0 while it asks or its program runs. In turn: the
+// command taken up again (cmdkept); the words matched against its forms;
+// each path value judged by the guard, refusals first; each path word
+// made as cmdpathword says, so that the program gets what the guard
+// judged; the user asked about what needs it; and the program started.
+static b32 cmdcall(Session *s, Arena scratch, CmdTool *ct)
+{
+    Engine *e   = s->e;
+    Os     *os  = e->os;
+    Block  *c   = &s->calls[s->callidx];
+    b32     win = s->te.windows;
+    Str     why = cmdkept(s, &scratch, ct);
+    if (why.data) {
+        toolstart(s, scratch);
+        toolend(s, scratch, "denied", why, 0, 0, {}, 0);
+        return 1;
+    }
+
+    Command    cmd    = cmdcompile(&scratch, ct->name, cmdbase(ct), ct->forms, win);
+    CmdArgs    ca     = cmdargs(&scratch, c->args, &cmd, win);
+    CmdMatch   m      = cmdmatch(&scratch, &cmd, &ca, win);
+    Slice<Str> issues = ca.issues;
+    if (m.ok && m.paths.len>CMD_PATHS) {
+        m.ok   = 0;
+        issues = push(&scratch, issues, Str("args: too many paths: at most 64"));
+    } else if (!m.ok && !issues.len) {
+        issues = push(&scratch, issues, m.issue);
+    }
+    if (!m.ok) {
+        toolstart(s, scratch);
+        s->callfail = "args";
+        Str text = s->lengthcut && s->callidx==s->calls.len-1
+                   ? lengthcuttext(&scratch, c)
+                   : cmderror(&scratch, ct->name, c->args, ct->forms, issues);
+        toolend(s, scratch, "error", text, 0, 0, {}, 0);
+        return 1;
+    }
+
+    // Refusals, before anything is asked: a deny under a path, or other
+    // sessions' worktrees, which the program would be given all of; in
+    // Bypass a deny itself, and a write value under or holding the state
+    // directory; in plan mode a write value that plan mode does not allow
+    b32              bypass = bypassing(s);
+    Slice<GuardPath> gps    = {};
+    for (iz i = 0; i < m.paths.len; i++) {
+        CmdPath  *p    = &m.paths[i];
+        b32       read = !p->write;
+        GuardPath g    = guardpath(os, &scratch, &s->guard, p->value, read);
+        Str       real = g.real.data ? g.real : realpathof(os, &scratch, g.path, win);
+        Str       deny = guarddenyunder(&s->guard, g.path, real);
+        Str       hole = deny.data ? Str{} : guarddenyunder(&s->guard, g.path, real, 1);
+        hole = hole.data && os_stat(os, scratch, hole).type==STAT_DIR ? hole : Str{};
+        Str       who  = cmdwho(&scratch, ct, read);
+        Str       text = {};
+        if (hole.data) {
+            Buf b(&scratch, 256 + g.path.len + 2*hole.len);
+            print(&b, "Not run: ");
+            print(&b, showpath(s->guard.cwd, g.path));
+            print(&b, " (");
+            cmdputwhere(&b, ca.line, p->arg);
+            print(&b, ") holds ");
+            print(&b, hole);
+            print(&b, ", other sessions' worktrees, and ");
+            print(&b, ct->name);
+            print(&b, " would be given all of it. Give paths that leave ");
+            print(&b, hole);
+            print(&b, " out.");
+            text = finish(&b);
+        } else if (deny.data) {
+            Buf b(&scratch, 256 + g.path.len + 2*deny.len);
+            print(&b, "Not run: ");
+            print(&b, showpath(s->guard.cwd, g.path));
+            print(&b, " (");
+            cmdputwhere(&b, ca.line, p->arg);
+            print(&b, ") holds ");
+            print(&b, deny);
+            print(&b, ", which the user denied, and ");
+            print(&b, ct->name);
+            print(&b, " would be given all of it. Give paths that leave ");
+            print(&b, deny);
+            print(&b, " out.");
+            text = finish(&b);
+        } else if (bypass && g.deny.data) {
+            text = guarddenyrefusal(&scratch, who, g.path, g.deny);
+        } else if (bypass && !read && bypassrefuses(s, scratch, g.path, 1)) {
+            Str dir = normpath(&scratch, s->guard.cwd, e->statedir, win);
+            text = guardstatedenial(&scratch, who, g.path, e->statedir, s->guard.cwd,
+                                    !within(dir, g.path, win));
+        } else if (planning(s) && !read && !planallows(s, scratch, g.path)) {
+            text = planrefusal(s, &scratch, g.path);
+        }
+        if (text.data) {
+            toolstart(s, scratch);
+            toolend(s, scratch, "denied", text, 0, 0, {}, 0);
+            return 1;
+        }
+        gps = push(&scratch, gps, g);
+    }
+
+    // The words as the program gets them: each path what the guard judged
+    for (iz i = 0; i < m.paths.len; i++) {
+        CmdPath *p = &m.paths[i];
+        Str      w = cmdpathword(&scratch, s->guard.cwd, gps[i].path, p->write, win);
+        m.argv[p->word] = concat(&scratch, p->glue, w);
+        p->value = gps[i].path;  // for the record
+    }
+    Slice<Str> argv = {};
+    argv = push(&scratch, argv, ct->prog);
+    for (iz i = 0; i < m.argv.len; i++) {
+        argv = push(&scratch, argv, m.argv[i]);
+    }
+
+    // What needs the user, as runtool's path guard judges it: a path
+    // outside the roots, or a write value holding the configuration's
+    // files, asked about every time. Bypass asks about none of them. One
+    // ask at a time, each saying what would run: an allowed one sets its
+    // bit in cmdok, and the call runs again (resolve), asking about the
+    // next path not covered, under the next request id, ID/ask.2 and on.
+    Slice<Str> writes = {};
+    for (iz i = 0; i < m.paths.len; i++) {
+        GuardPath *g      = &gps[i];
+        b32        read   = !m.paths[i].write;
+        b32        mine   = isplanfile(s, g->path) ||  // the harness's own file
+                            (read && !g->deny.data && ancestorplan(s, scratch, g->path));
+        b32        planok = planning(s) && !read;  // the rest refused above
+        Slice<Str> held   = read ? Slice<Str>{} : cfgheld(s, &scratch, g->path);
+        b32        config = 0;
+        for (iz k = 0; k < held.len; k++) {
+            config |= !cfggranted(s, scratch, held[k]);
+        }
+        if (!read) {
+            writes = push(&scratch, writes, g->path);
+            for (iz k = 0; k < held.len; k++) {
+                writes = push(&scratch, writes, held[k]);
+            }
+        }
+        g->config = config && !mine && !planok && !bypass;
+        b32 ask   = (!g->inside || g->config) && !mine && !planok && !bypass &&
+                    !cmdcovered(s, m.paths, gps, i);
+        if (ask) {
+            i32 n = __builtin_popcountll(s->cmdok);
+            Buf r(&scratch, 64 + c->id.len);
+            print(&r, c->id);
+            print(&r, "/ask");
+            if (n) {
+                putbyte(&r, '.');
+                print(&r, (i64)n + 1);
+            }
+            Str req   = finish(&r);
+            b32 isdir = read && os_stat(os, scratch, g->path).type==STAT_DIR;
+            Str who   = cmdwho(&scratch, ct, read);
+            Str shown = cmdshowline(&scratch, argv);
+            return askpath(s, scratch, TOOL_NONE, who, read, !read, isdir, g, req,
+                           shown, ct->name, (i32)i);
+        }
+    }
+
+    Str fix = m.fix;
+    Str how = repairargs(&scratch, c->args).how;
+    if (how.len && startswith(fix, how)) {
+        fix = cuthead(fix, how.len);  // callrepair says it too
+        fix = startswith(fix, "; ") ? cuthead(fix, 2) : fix;
+    }
+    s->callfix = fix.len ? clone(&s->perm, fix) : Str{};
+
+    toolstartat(s, scratch, s->callidx, argv, m.paths);
+    if (!startcmd(s, scratch, ct, argv, writes)) {
+        Str err  = os_lasterr(os, &scratch);
+        Str text = concat(&scratch, "The command could not be started: ", err);
+        toolend(s, scratch, "error", text, 0, 0, {}, 0);
+        return 1;
+    }
+    return 0;
+}
+
+
 static b32 runtool(Session *s, Arena scratch)
 {
     Engine *e    = s->e;
@@ -16547,6 +17181,10 @@ static b32 runtool(Session *s, Arena scratch)
     McpTool *mt  = s->blocked ? 0 : mcptoolof(s, c->name);
     if (mt) {
         return mcpcall(s, scratch, mt);  // asks before it starts
+    }
+    CmdTool *ct  = s->blocked ? 0 : cmdtoolof(s, c->name);
+    if (ct) {
+        return cmdcall(s, scratch, ct);
     }
     if (!tooloffered(&s->te, tool)) {
         tool = TOOL_NONE;  // one the role leaves out is unknown
@@ -16632,7 +17270,12 @@ static b32 runtool(Session *s, Arena scratch)
     }
 
     if (tool == TOOL_NONE) {
-        Str text = unknowntool(&scratch, c->name, s->te.deny);
+        Slice<Str> cmds = {};
+        for (iz i = 0; i < s->cmds.len; i++) {
+            cmds = push(&scratch, cmds, s->cmds[i].name);
+        }
+        b32 cmdout = !cmdnamebad(c->name).data && cfgownsection(e->cfg, "command", c->name);
+        Str text   = unknowntool(&scratch, c->name, s->te.deny, cmds, cmdout);
         Str shut = mcpclosedof(s, &scratch, c->name);
         if (shut.len) {
             // A lazy server's, not opened: its tools are not the agent's yet
@@ -16651,18 +17294,7 @@ static b32 runtool(Session *s, Arena scratch)
         s->callfail = "args";
         Str text = {};
         if (s->lengthcut && s->callidx==s->calls.len-1) {
-            // Cut off, not malformed: say that first, as nothing else in
-            // the arguments is worth reading back
-            Buf b(&scratch, 256);
-            print(&b, "Your response hit the length limit while writing the "
-                      "arguments for tool \"");
-            print(&b, c->name);
-            print(&b, "\", so they were cut off after ");
-            print(&b, c->args.len);
-            print(&b, " bytes and the tool was not run. Write less at once, "
-                      "for example a file in several smaller writes or "
-                      "edits.");
-            text = finish(&b);
+            text = lengthcuttext(&scratch, c);
         } else {
             text = argserror(&scratch, c->name, c->args, &args);
         }
@@ -18600,13 +19232,36 @@ static Guard sessionguard(Session *s, Arena *perm)
     return g;
 }
 
+// Whether the agent may write a path, lexically or where it leads: in
+// a root of its guard not only for reads, or in its memory directory,
+// which the memory tool writes. A command's program there, or found on
+// a PATH entry there, could be the agent's own (cmdprogram).
+static b32 cmdwritable(Session *s, Arena scratch, Str path)
+{
+    Os *os   = s->e->os;
+    b32 win  = s->guard.win;
+    Str p    = normpath(&scratch, s->guard.cwd, path, win);
+    Str real = realpathof(os, &scratch, p, win);
+    if (guardwritable(&s->guard, p, real)) {
+        return 1;
+    } else if (!s->memdir.len) {
+        return 0;
+    }
+    Str mem  = normpath(&scratch, s->guard.cwd, s->memdir, win);
+    Str mreal = realpathof(os, &scratch, mem, win);
+    return within(mem, p, win) || (real.data && within(mem, real, win)) ||
+           (mreal.data && (within(mreal, p, win) ||
+                           (real.data && within(mreal, real, win))));
+}
+
 // An executable on a PATH, by its file name with each of exts appended
 // in turn (an empty one for the name alone), entry by entry, or null.
 // Strict, for a line cmd.exe runs, passes over an entry that is not a
 // full path or is a network one (which may stall for seconds), and
-// takes one in double quotes as Windows does.
+// takes one in double quotes as Windows does. With skip, also an entry
+// that session's agent may write to (cmdwritable).
 static Str findpathext(Os *os, Arena *perm, Arena scratch, Str path, Str name,
-                       Slice<Str> exts, b32 win, b32 strict)
+                       Slice<Str> exts, b32 win, b32 strict, Session *skip = 0)
 {
     for (Str rest = path; rest.len;) {
         Cut c = cut(rest, win ? ';' : ':');
@@ -18615,7 +19270,8 @@ static Str findpathext(Os *os, Arena *perm, Arena scratch, Str path, Str name,
         if (strict && d.len>=2 && d[0]=='"' && d[d.len-1]=='"') {
             d = takehead(cuthead(d, 1), d.len-2);
         }
-        if (!d.len || (strict && (!pathroot(d, win) || netpath(d, win)))) {
+        if (!d.len || (strict && (!pathroot(d, win) || netpath(d, win))) ||
+                (skip && cmdwritable(skip, scratch, d))) {
             continue;
         }
         for (iz i = 0; i < exts.len; i++) {
@@ -18680,6 +19336,74 @@ static Str findprog(Os *os, Arena *perm, Arena scratch, Str path, Str prog,
         }
     }
     return {};
+}
+
+// Where a command's program is ([command] program, else its name), in
+// perm, absolute and lexical, or null with why in perm and *gone set
+// when it is not found at all. A path is absolute (or under ~) and must
+// be a file. A name is looked for on the PATH programs are found by
+// (enginepath), past its entries that are relative or that the agent
+// may write to. Either is refused where the agent may write to it, or
+// to where it leads: it could be the agent's own program.
+static Str cmdprogram(Session *s, Arena *perm, Arena scratch, Str value, Str *why,
+                      b32 *gone)
+{
+    Engine *e   = s->e;
+    b32     win = s->te.windows;
+    Str     v   = trim(value);
+    b32     sep = 0;
+    for (iz i = 0; i < v.len; i++) {
+        sep |= issep(v[i], win);
+    }
+    Str p = {};
+    if (sep) {
+        Str x = expandhome(&scratch, v, e->home, win);
+        if (pathroot(x, win)) {
+            x = normpath(&scratch, {}, x, win);
+            p = os_stat(e->os, scratch, x).type==STAT_FILE ? clone(perm, x) : Str{};
+        }
+        if (!p.len) {
+            *why = concat(perm, v, " is not a file");
+        }
+    } else {
+        Str        none[] = {{}};
+        Slice<Str> exts   = {none, 1, 1};
+        Str        path   = enginepath(e, &scratch, win);
+        p = findpathext(e->os, perm, scratch, path, v, exts, win, 1, s);
+        if (!p.len) {
+            *why = concat(perm, v, " is not found on PATH (directories the "
+                                   "agent may write to are skipped)");
+        }
+    }
+    if (!p.len) {
+        if (gone) *gone = 1;
+        return {};
+    } else if (cmdwritable(s, scratch, p)) {
+        *why = concat(perm, p, " is in a directory the agent may write to");
+        return {};
+    }
+    return p;
+}
+
+// The PATH a command's program runs with: enginepath's, without its
+// entries that are relative or that the agent may write to, as its
+// program was found.
+static Str cmdpath(Session *s, Arena *a)
+{
+    b32 win  = s->te.windows;
+    Str path = enginepath(s->e, a, win);
+    Buf b(a, path.len + 1);
+    for (Str rest = path; rest.len;) {
+        Cut c = cut(rest, win ? ';' : ':');
+        rest  = c.tail;
+        Str d = trim(c.head);
+        if (!d.len || !pathroot(d, win) || netpath(d, win) || cmdwritable(s, *a, d)) {
+            continue;
+        }
+        print(&b, b.len ? Str(win ? ";" : ":") : Str(""));
+        print(&b, d);
+    }
+    return finish(&b);
 }
 
 // ripgrep, if [tools] use_rg allows it, on the PATH programs are found
@@ -19361,6 +20085,7 @@ static void buildprefix(Session *s, Arena scratch)
     s->te.shells    = listshells(e, &s->perm, scratch, s->te.shell, s->te.windows,
                                  &s->shellwarn);
     s->te.shellenum = shellsenum(&s->perm, scratch, s->te.shells);
+    Str cmdjson     = cmdoffer(s, &scratch);  // and te.cmds, for the prompt
     s->te.coords    = s->mc.coords;
     s->te.vision    = !s->mc.novision;
     s->te.pdf       = pdfon(s);
@@ -19381,6 +20106,9 @@ static void buildprefix(Session *s, Arena scratch)
     s->system = s->wt.name.len ? concat(&s->perm, s->system, wtpromptline(s, &scratch))
                                : s->system;
     s->tools  = tooljson(&s->perm, &s->te);
+    if (cmdjson.len) {
+        s->tools = mcpjointools(&s->perm, s->tools, cmdjson);
+    }
     if (s->rolepr.len) {
         s->system = concat(&s->perm, s->system, "\n\n# Your role: ");
         s->system = concat(&s->perm, s->system, s->role);
@@ -19569,6 +20297,7 @@ static i32 reprefix(Session *s, Arena scratch)
         s->memseen = clone(&s->perm, memread(s, &scratch));
     }
 
+    Str   oldwarn = s->cmdwarn;  // told already, as it began or compacted
     Shell from = s->shellfrom;
     s->shellfrom = s->te.shell.path.len ? s->te.shell : from;
     buildprefix(s, scratch);
@@ -19587,6 +20316,27 @@ static i32 reprefix(Session *s, Arena scratch)
     mcpbase(s, scratch, add);
     logprefix(s, scratch);
     loadheed(s, scratch);
+    {
+        // Only the lines new since: one went missing, say
+        Buf b(&scratch, s->cmdwarn.len);
+        for (Str rest = s->cmdwarn; rest.len;) {
+            Cut  c   = cut(rest, '\n');
+            b32  had = 0;
+            rest = c.tail;
+            for (Str old = oldwarn; old.len && !had;) {
+                Cut o = cut(old, '\n');
+                had = o.head == c.head;
+                old = o.tail;
+            }
+            if (!had) {
+                print(&b, b.len ? Str("\n") : Str(""));
+                print(&b, c.head);
+            }
+        }
+        if (b.len) {
+            note(s, scratch, "warn", finish(&b));
+        }
+    }
 
     i32 r = PREFIX_REBUILT;
     r |= !(instr == s->instr)   ? PREFIX_INSTR  : 0;
@@ -19638,6 +20388,63 @@ static void getmcprows(Arena *a, Session *s, Json *rows)
         t.origin = clone(a, jsonstr(jsonget(k, "origin")));
         if (t.name.len && t.server.len && t.tool.len) {
             s->mcptools = push(a, s->mcptools, t);
+        }
+    }
+}
+
+// The commands of a prefix, as cmdoffer found them: each call checks
+// them against the configuration again (cmdkept), the program too.
+static void putcmdrows(JsonOut *w, Slice<CmdTool> rows)
+{
+    if (!rows.len) {
+        return;
+    }
+    putkey(w, "commands");
+    putarray(w);
+    for (iz i = 0; i < rows.len; i++) {
+        CmdTool *t = &rows[i];
+        putobject(w);
+        putstrkey(w, "name", t->name);
+        putstrkey(w, "program", t->prog);
+        if (t->value.len) {
+            putstrkey(w, "value", t->value);
+        }
+        if (t->desc.len) {
+            putstrkey(w, "description", t->desc);
+        }
+        putkey(w, "forms");
+        putarray(w);
+        for (iz k = 0; k < t->forms.len; k++) {
+            putstr(w, t->forms[k]);
+        }
+        putend(w);
+        putintkey(w, "timeout", t->timeout);
+        if (t->writes) {
+            putintkey(w, "writes", 1);
+        }
+        putend(w);
+    }
+    putend(w);
+}
+
+static void getcmdrows(Arena *a, Session *s, Json *rows)
+{
+    for (Json *k = rows->child; k; k = k->next) {
+        CmdTool t = {};
+        t.name    = clone(a, jsonstr(jsonget(k, "name")));
+        t.prog    = clone(a, jsonstr(jsonget(k, "program")));
+        t.value   = clone(a, jsonstr(jsonget(k, "value")));
+        t.desc    = clone(a, jsonstr(jsonget(k, "description")));
+        t.timeout = jsonint(jsonget(k, "timeout"), SHELL_DEFAULT);
+        t.timeout = t.timeout>0 ? t.timeout : SHELL_DEFAULT;
+        t.writes  = jsonflag(jsonget(k, "writes"), 0);
+        for (Json *f = jsonget(k, "forms")->child; f; f = f->next) {
+            t.forms = push(a, t.forms, clone(a, jsonstr(f)));
+        }
+        // Only those the restored tools allow, an edited log's too
+        b32 allowed = cmdallowed(cmdsmall(s) ? Str("") : s->mcpfilter, t.name);
+        if (allowed && t.name.len && t.prog.len && t.forms.len && s->cmds.len<CMD_TOOLS) {
+            s->cmds = push(a, s->cmds, t);
         }
     }
 }
@@ -19699,6 +20506,7 @@ static void logprefix(Session *s, Arena scratch)
         putend(&w.json);
     }
     putmcprows(&w.json, s->mcptools);
+    putcmdrows(&w.json, s->cmds);
     ssend(s, &w);
 }
 
@@ -19956,11 +20764,11 @@ static struct {
     {
         "explore",
         "Finds and reads code to answer a question, and reports what it "
-        "found; it cannot change files or run commands",
+        "found; it cannot change files or use the shell",
         "Explore the code to answer the question you were given: find what "
         "is relevant with grep and glob, read it, and report what you "
         "found, with file paths and line numbers. You can only read: you "
-        "cannot change files or run commands.",
+        "cannot change files or use the shell.",
         "read grep glob skill",
     },
     {
@@ -20040,13 +20848,15 @@ static Slice<Str> rolenames(Engine *e, Arena *a)
 }
 
 // The roles, for config.get's reply, which the GUI offers for a new
-// session: roles [{name, description, tools: [...]}], the tools a
-// session in it would have (but the desktop's offer and the skills').
-// Its names go in the output's own arena, not a copy of it, which the
-// output would grow over.
+// session: roles [{name, description, tools: [...], commands: [...]}],
+// the tools a session in it would have (but the desktop's offer and the
+// skills'), and the user's own commands it may have. Its names go in
+// the output's own arena, not a copy of it, which the output would grow
+// over.
 static void putroles(Engine *e, JsonOut *w)
 {
     Slice<Str> names = rolenames(e, w->b->a);
+    Slice<Str> cmds  = cfgcommands(w->b->a, e->cfg->user);
     putkey(w, "roles");
     putarray(w);
     for (iz i = 0; i < names.len; i++) {
@@ -20062,6 +20872,14 @@ static void putroles(Engine *e, JsonOut *w)
             }
         }
         putend(w);
+        putkey(w, "commands");
+        putarray(w);
+        for (iz k = 0; k < cmds.len; k++) {
+            if (cmdallowed(r.mcp, cmds[k])) {
+                putstr(w, cmds[k]);
+            }
+        }
+        putend(w);
         putend(w);
     }
     putend(w);
@@ -20072,6 +20890,7 @@ static void putroles(Engine *e, JsonOut *w)
 static void taskroles(Engine *e, Arena *perm, Arena scratch, ToolEnv *te)
 {
     Slice<Str> names = rolenames(e, &scratch);
+    Slice<Str> cmds  = cfgcommands(&scratch, e->cfg->user);
 
     Buf text(&scratch, 1024);
     for (iz i = 0; i < names.len; i++) {
@@ -20080,7 +20899,11 @@ static void taskroles(Engine *e, Arena *perm, Arena scratch, ToolEnv *te)
         print(&text, r.name);
         print(&text, ": ");
         print(&text, r.desc.len ? utf8head(r.desc, 300) : Str("(no description)"));
-        if (!(r.deny & ~(TOOL_OFFMASK|TOOL_PLANMASK|TOOL_ASKMASK))) {
+        b32 every = 1;  // of the user's own commands too
+        for (iz k = 0; k < cmds.len; k++) {
+            every &= cmdallowed(r.mcp, cmds[k]);
+        }
+        if (every && !(r.deny & ~(TOOL_OFFMASK|TOOL_PLANMASK|TOOL_ASKMASK))) {
             print(&text, " (every tool)");
             continue;
         }
@@ -20090,6 +20913,13 @@ static void taskroles(Engine *e, Arena *perm, Arena scratch, ToolEnv *te)
             if (!(r.deny>>t & 1) && !((u32)(TOOL_PLANMASK|TOOL_ASKMASK)>>t & 1)) {
                 print(&text, any ? Str(", ") : Str(" "));
                 print(&text, toolnames[t]);
+                any = 1;
+            }
+        }
+        for (iz k = 0; k < cmds.len; k++) {
+            if (cmdallowed(r.mcp, cmds[k])) {
+                print(&text, any ? Str(", ") : Str(" "));
+                print(&text, cmds[k]);
                 any = 1;
             }
         }
@@ -22901,6 +23731,9 @@ static Session *loadsession(Engine *e, Arena scratch, Str sid, Str model,
                                ? clone(&s->perm, jsonstr(jsonget(j, "mcp_filter"))) : Str{};
             s->mcptools      = {};
             getmcprows(&s->perm, s, jsonget(j, "mcp"));
+            s->cmds          = {};
+            getcmdrows(&s->perm, s, jsonget(j, "commands"));
+            s->te.cmds       = s->cmds.len > 0;
             s->toolsbase     = s->tools;
             s->tooladds      = {};
             s->mcplazyon     = clone(&s->perm, jsonstr(jsonget(j, "mcp_lazy")));
@@ -28522,6 +29355,12 @@ static void ontimer(Session *s, Arena scratch, i32 t)
             return;
         } else if (s->sh.exited) {
             return;  // done, and draining its output already
+        } else if (s->sh.cmd && !cmdjobs(s)) {
+            // A command, where the agent could not follow a job: killed
+            s->sh.timedout = 1;
+            os_kill(e->os, s->proc, 0);
+            arm(s, T_KILL, stopgrace(e));
+            return;
         } else if (jobsrunning(s) < JOB_RUNNING) {
             movetojob(s, scratch, 0);
             nexttool(s, scratch);
