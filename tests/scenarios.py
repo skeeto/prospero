@@ -21678,7 +21678,12 @@ def term_close(t):
         tt.line("hup set")
         pid = int(tt.line("nohup ")[6:])
         h.send("term.close", tid=tt.tid)
-        t.check(waitfile(t, hup) == "hup\n", "the shell got SIGHUP")
+        # The probe's handler creates the file, then writes to it: wait
+        # for what it writes, not for the file
+        deadline = time.monotonic() + 5
+        while (got := t.host.read(hup)) != "hup\n" and time.monotonic() < deadline:
+            time.sleep(0.05)
+        t.check(got == "hup\n", f"the shell got SIGHUP: {got!r}")
         t.check(t.host.alive(pid), "what ignored the hang-up lives on")
         t.host.killpid(pid)
         count = tt.records

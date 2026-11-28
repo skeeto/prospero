@@ -4842,9 +4842,17 @@ static void ttyprobe(char **argv)
             probeput(&o, "busy done");
             probeflush(&o);
         } else if (c.head=="nohup" && n.ok) {
+            // SIGHUP blocked across the fork: a Close right after its pid
+            // is printed would otherwise reach the child, in the group in
+            // front, before it ignores the signal (it has hup's handler)
+            sigset_t hup, old;
+            sigemptyset(&hup);
+            sigaddset(&hup, SIGHUP);
+            sigprocmask(SIG_BLOCK, &hup, &old);
             pid_t pid = fork();
             if (!pid) {
-                signal(SIGHUP, SIG_IGN);
+                signal(SIGHUP, SIG_IGN);  // discards one pending
+                sigprocmask(SIG_SETMASK, &old, 0);
                 i32 null = open("/dev/null", O_RDWR);
                 dup2(null, 0);
                 dup2(null, 1);
@@ -4852,6 +4860,7 @@ static void ttyprobe(char **argv)
                 probenap(n.val*1000);
                 _exit(0);
             }
+            sigprocmask(SIG_SETMASK, &old, 0);
             probeput(&o, "nohup ");
             probeint(&o, pid);
             probeflush(&o);
