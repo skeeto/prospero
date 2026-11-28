@@ -167,19 +167,55 @@ static void test_skills(Test *t)
             print(&n, (i64)(1000+i));
             os_mkdirs(os, *a, finish(&n));
             print(&n, "/SKILL.md");
-            os_write(os, *a, finish(&n), i ? Str("x\n") : Str(
-                "---\ndescription: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n---\n"));
+            Buf d(a, 2*SKILL_DESC);
+            print(&d, "---\ndescription: ");
+            for (i32 k = 0; k < SKILL_DESC+50; k++) {
+                print(&d, "a");
+            }
+            print(&d, "\n---\n");
+            os_write(os, *a, finish(&n), i ? Str("x\n") : finish(&d));
         }
         Slice<SkillDir> md = {};
         md = push(a, md, SkillDir{"/many", {}});
         Skills many = skillfind(os, a, md, 0);
         expect(t, "capped", istr(a, many.list.len), istr(a, SKILL_MAX));
         expect(t, "capped note", istr(a, many.skipped.len), "1");
-        expect(t, "description cut", istr(a, many.list[0].desc.len), istr(a, SKILL_DESC));
+        Str cut = many.list[0].desc;
+        expect(t, "description cut", istr(a, cut.len), istr(a, SKILL_DESC));
+        expect(t, "description ellipsis", istr(a, endswith(cut, "\xe2\x80\xa6")), "1");
+    }
+
+    // The prompt's list cuts descriptions evenly past its budget, the
+    // longest first, but not below SKILL_DESCMIN
+    {
+        Buf l(a, SKILL_DESC);
+        for (i32 k = 0; k < SKILL_DESC; k++) {
+            print(&l, "b");
+        }
+        Str          full  = finish(&l);
+        Slice<Skill> list  = {};
+        Skill        k     = {};
+        k.desc = takehead(full, 100);
+        list = push(a, list, k);
+        k.desc = full;
+        list = push(a, list, k);
+        expect(t, "cap fits", istr(a, skilldesccap(list)), istr(a, SKILL_DESC));
+        for (i32 i = 0; i < 20; i++) {
+            list = push(a, list, k);
+        }
+        // 100 + 21*cap <= SKILL_LISTDESC
+        iz want = (SKILL_LISTDESC - 100)/21;
+        expect(t, "cap even", istr(a, skilldesccap(list)), istr(a, want));
+        expect(t, "cap total", istr(a, skilldesctotal(list, want) <= SKILL_LISTDESC), "1");
+        expect(t, "cap tight", istr(a, skilldesctotal(list, want+1) > SKILL_LISTDESC), "1");
+        Str c = skillcut(a, full, want);
+        expect(t, "cut len", istr(a, c.len <= want), "1");
+        expect(t, "cut mark", istr(a, endswith(c, "\xe2\x80\xa6")), "1");
+        expect(t, "cut short", skillcut(a, "short", want), "short");
+        for (i32 i = 0; i < 200; i++) {
+            list = push(a, list, k);
+        }
+        expect(t, "cap floor", istr(a, skilldesccap(list)), istr(a, SKILL_DESCMIN));
     }
 
     // A prompt invoking a skill, and back

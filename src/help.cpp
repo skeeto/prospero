@@ -510,7 +510,7 @@ static Skill helpskill(Arena *a)
     SkillMeta m = skillparse(a, helpskillmd());
     Skill     k = {};
     k.name    = m.name;
-    k.desc    = utf8head(skilloneline(a, m.desc), SKILL_DESC);
+    k.desc    = skillcut(a, skilloneline(a, m.desc), SKILL_DESC);
     k.builtin = 1;
     return k;
 }

@@ -244,7 +244,7 @@ static Str relaymachine(Arena *a, Str s)
 
 // A skill's description as an offer gives it, as the agent may read
 // it: on one line, of valid UTF-8 without control characters, at most
-// SKILL_DESC bytes.
+// SKILL_DESC bytes (skillcut).
 static Str relayskilldesc(Arena *a, Str s)
 {
     Buf b(a, s.len<SKILL_DESC ? s.len : (iz)SKILL_DESC);
@@ -259,7 +259,7 @@ static Str relayskilldesc(Arena *a, Str s)
             print(&b, Str(s.data+at, i-at));
         }
     }
-    return utf8head(skilloneline(a, finish(&b)), SKILL_DESC);
+    return skillcut(a, skilloneline(a, finish(&b)), SKILL_DESC);
 }
 
 // A value as an offer's layer may carry it: printable, on one line.

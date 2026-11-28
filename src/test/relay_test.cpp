@@ -193,7 +193,7 @@ static void testrelayskills(Test *t)
               "{\"name\":\"prospero\"},{\"name\":\"../x\"},{\"name\":\"a b\"},"
               "{\"name\":\"\"},{\"description\":\"nameless\"},"
               "{\"name\":\"long\",\"description\":\"");
-    for (i32 i = 0; i < 400; i++) {
+    for (i32 i = 0; i < SKILL_DESC+100; i++) {
         print(&b, "x");
     }
     print(&b, "\"}");

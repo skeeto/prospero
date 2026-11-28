@@ -20212,11 +20212,12 @@ static void buildprefix(Session *s, Arena scratch)
         skillsee(s, sk.list);
         s->skillsys = s->skillseen;
         Buf t(&a, 1024);
+        iz  cap = skilldesccap(s->skillseen);
         for (iz i = 0; i < s->skillseen.len; i++) {
             print(&t, "\n- ");
             print(&t, s->skillseen[i].name);
             print(&t, ": ");
-            print(&t, s->skillseen[i].desc);
+            print(&t, skillcut(&a, s->skillseen[i].desc, cap));
             for (iz j = 0; j < loaded.len; j++) {
                 if (loaded[j] == s->skillseen[i].name) {
                     print(&t, " (loaded above)");

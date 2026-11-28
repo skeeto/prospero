@@ -22,7 +22,9 @@
 // body's first paragraph, and disable-model-invocation: true keeps the
 // skill out of the agent's list and its tool, for the user alone. Other
 // keys are ignored. A SKILL.md with malformed frontmatter is skipped,
-// as is one too large, and the skills past SKILL_MAX.
+// as is one too large, and the skills past SKILL_MAX. A description is
+// cut to SKILL_DESC, and the system prompt's list of skills cuts them
+// further, evenly, when together they pass SKILL_LISTDESC (skilldesccap).
 //
 // One skill is built in, Prospero's own (help.cpp), listed after those
 // found unless one of the user's own has its name. A project's may not:
@@ -32,7 +34,9 @@
 
 enum : i64 {
     SKILL_MAX   = 200,        // skills at most
-    SKILL_DESC  = 300,        // bytes of a description
+    SKILL_DESC  = 1024,       // bytes of a description, as the spec allows
+    SKILL_DESCMIN  = 300,     // the least the prompt's list cuts one to
+    SKILL_LISTDESC = 16 << 10,  // bytes of descriptions in that list, all told
     SKILL_BYTES = 256 << 10,  // largest SKILL.md
     SKILL_HEAD  = 16 << 10,   // its frontmatter ends within this
     SKILL_NAME  = 64,         // bytes of a name
@@ -107,6 +111,47 @@ static Str skilloneline(Arena *a, Str s)
         }
     }
     return trimright(finish(&b));
+}
+
+// At most max bytes of a description, an ellipsis marking a cut.
+static Str skillcut(Arena *a, Str s, iz max)
+{
+    if (s.len <= max) {
+        return s;
+    }
+    return concat(a, trimright(utf8head(s, max-3)), "\xe2\x80\xa6");
+}
+
+// The bytes of a list's descriptions, each cut to at most cap.
+static iz skilldesctotal(Slice<Skill> list, iz cap)
+{
+    iz n = 0;
+    for (iz i = 0; i < list.len; i++) {
+        n += list[i].desc.len<cap ? list[i].desc.len : cap;
+    }
+    return n;
+}
+
+// The bytes each description may take in the system prompt's list of
+// skills (skillcut), so that together they take at most SKILL_LISTDESC:
+// the most that fits, cutting only the longest, but never less than
+// SKILL_DESCMIN, as many skills may pass the budget.
+static iz skilldesccap(Slice<Skill> list)
+{
+    iz lo = SKILL_DESCMIN;
+    iz hi = SKILL_DESC;
+    if (skilldesctotal(list, hi) <= SKILL_LISTDESC) {
+        return hi;
+    }
+    while (lo < hi) {
+        iz mid = lo + (hi - lo + 1)/2;
+        if (skilldesctotal(list, mid) <= SKILL_LISTDESC) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    return lo;
 }
 
 // A scalar's value: quoted ("..." with backslash escapes, '...' with ''
@@ -426,7 +471,7 @@ static Skills skillfind(Os *os, Arena *a, Slice<SkillDir> dirs, b32 win)
             Skill s = {};
             s.name   = name;
             s.desc   = skilloneline(a, m.desc.data ? m.desc : skillpara(a, m.body));
-            s.desc   = utf8head(s.desc, SKILL_DESC);
+            s.desc   = skillcut(a, s.desc, SKILL_DESC);
             s.dir    = dir;
             s.path   = path;
             s.hidden = m.hidden;
