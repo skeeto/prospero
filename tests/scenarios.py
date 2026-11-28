@@ -3049,7 +3049,7 @@ def command_guard(t):
     paths in one call ask one after another, ID/ask then ID/ask.2, the
     same path once, and a stale answer is refused; a path holding a deny
     is refused unasked, for a read and for a write, and so is one holding
-    other sessions' worktrees; a write word is absolute; the
+    other sessions' worktrees while one exists; a write word is absolute; the
     configuration's file, and a directory holding it, are asked about
     every time, with no always; turning on Bypass mid-ask
     runs the command, and Bypass refuses a write over the state
@@ -3149,11 +3149,17 @@ def command_guard(t):
         st = [x["status"] for x in h.all("tool.end", sid)[-3:]]
         t.check(st == ["ok", "denied", "denied"], f"statuses {st}")
 
-        # Refused unasked: a path holding other sessions' worktrees
+        # Refused unasked: a path holding other sessions' worktrees, but
+        # only while one is there: an empty directory gives nothing away
         wts = t.host.join(t.work, ".prospero", "worktrees")
-        t.host.mkdir(t.host.join(wts, "other"))
+        t.host.mkdir(wts)
         cmdgo(h, sid, ["lister", {"args": ["."]}])
         ended(h, sid, 5)
+        end = h.all("tool.end", sid)[-1]
+        t.check(end["status"] == "ok", f"empty worktrees {end}")
+        t.host.mkdir(t.host.join(wts, "other"))
+        cmdgo(h, sid, ["lister", {"args": ["."]}])
+        ended(h, sid, 6)
         end = h.all("tool.end", sid)[-1]
         t.check(end["status"] == "denied" and end["text"].startswith("Not run: ") and
                 "/.prospero/worktrees, other sessions' worktrees, and lister would be "
@@ -3167,7 +3173,7 @@ def command_guard(t):
         k4 = nextask(h, sid, last)
         t.check(k4["path"] == d, f"asked {k4}")
         t.check(h.call("mode", sid=sid, mode="bypass").get("ok") == 1, "bypass")
-        ended(h, sid, 6)
+        ended(h, sid, 7)
         ends = h.all("tool.end", sid)[-2:]
         t.check(ends[0]["status"] == "ok" and ends[0]["text"].startswith(f"[{d}]\n"),
                 f"ran {ends[0]}")
@@ -3176,7 +3182,7 @@ def command_guard(t):
                 in ends[1]["text"], f"state {ends[1]}")
         h.call("grant", sid=sid, path=sec, access="deny")
         cmdgo(h, sid, ["lister", {"args": [sec]}])
-        ended(h, sid, 7)
+        ended(h, sid, 8)
         end = h.all("tool.end", sid)[-1]
         t.check(end["status"] == "denied" and "Permissions pane" in end["text"],
                 f"denied path {end}")

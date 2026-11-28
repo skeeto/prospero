@@ -17035,7 +17035,8 @@ static b32 cmdcall(Session *s, Arena scratch, CmdTool *ct)
     }
 
     // Refusals, before anything is asked: a deny under a path, or other
-    // sessions' worktrees, which the program would be given all of; in
+    // sessions' worktrees while one exists, which the program would be
+    // given all of; in
     // Bypass a deny itself, and a write value under or holding the state
     // directory; in plan mode a write value that plan mode does not allow
     b32              bypass = bypassing(s);
@@ -17047,7 +17048,7 @@ static b32 cmdcall(Session *s, Arena scratch, CmdTool *ct)
         Str       real = g.real.data ? g.real : realpathof(os, &scratch, g.path, win);
         Str       deny = guarddenyunder(&s->guard, g.path, real);
         Str       hole = deny.data ? Str{} : guarddenyunder(&s->guard, g.path, real, 1);
-        hole = hole.data && os_stat(os, scratch, hole).type==STAT_DIR ? hole : Str{};
+        hole = hole.data && os_list(os, &scratch, hole) ? hole : Str{};  // one there now
         Str       who  = cmdwho(&scratch, ct, read);
         Str       text = {};
         if (hole.data) {
