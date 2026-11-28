@@ -600,6 +600,8 @@ struct WebRun {
     Endpoint    ep;
 };
 
+static Str relaysession(WebRun *w);  // relay.cpp: a relayed call's session id
+
 // A fetch of a skill that the computer a thin engine relays to shares
 // (relay://skill/NAME), for a session's skill tool or for the frontend
 // (skill.fetch), before a prompt invokes it: see "Skills relayed".
@@ -2303,12 +2305,14 @@ static Str authheaders(Arena *a, Endpoint *ep, Str accept, Str beta = {},
     print(&b, "\r\nUser-Agent: prospero/" PROSPERO_VERSION "\r\n");
     // OpenCode's inference routes and caches a conversation by the ID
     // in x-opencode-session, and refuses a request without it.
-    Url u = parseurl(ep->url);
-    if (sid.len && u.ok && (equalfold(u.host, "opencode.ai") ||
-            (u.host.len>12 && equalfold(taketail(u.host, 12), ".opencode.ai")))) {
-        print(&b, "x-opencode-session: ");
-        print(&b, sid);
-        print(&b, "\r\n");
+    if (sid.len) {
+        Url u = parseurl(ep->url);
+        if (u.ok && (equalfold(u.host, "opencode.ai") ||
+                (u.host.len>12 && equalfold(taketail(u.host, 12), ".opencode.ai")))) {
+            print(&b, "x-opencode-session: ");
+            print(&b, sid);
+            print(&b, "\r\n");
+        }
     }
     if (ep->wire == EP_ANTHROPIC) {
         print(&b, "anthropic-version: ");
@@ -10304,7 +10308,7 @@ static Str websend(Engine *e, WebRun *w, Arena *sa)
         r.body   = webanthropicbody(&scratch, w->model, w->query,
                                     webtoday(e, &scratch), w->acc.blocks);
         print(&h, authheaders(&scratch, &w->ep, "application/json", {},
-                              w->s ? w->s->sid : Str{}));
+                              w->s ? w->s->sid : relaysession(w)));
     }
     r.headers   = finish(&h);
     r.connectms = 15000;

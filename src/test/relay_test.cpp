@@ -393,6 +393,17 @@ static void testrelaycall(Test *t)
         n += m->key == "invoked";
     }
     expect(t, "relaycall.invoked", istr(&a, jsonint(jsonget(call, "invoked"), 0)*10 + n), "11");
+
+    // A relayed web call carries the thin engine's session id
+    {
+        RelayServe v = {};
+        v.session    = "20260101-000000-abcd";
+        WebRun     w = {};
+        w.v          = &v;
+        expect(t, "relaysession.relayed", relaysession(&w), "20260101-000000-abcd");
+        WebRun none = {};
+        expect(t, "relaysession.none", relaysession(&none), "");
+    }
 }
 
 static void testmailroom(Test *t)

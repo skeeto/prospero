@@ -150,6 +150,7 @@ static void test_provider(Test *t)
 
         Str hosts[][2] = {
             {"https://api.opencode.ai/v1", "1"},
+            {"https://opencode.ai:443/v1", "1"},
             {"https://OPENCODE.AI/v1", "1"},
             {"https://api.openai.com/v1", "0"},
             {"https://opencode.ai.example/v1", "0"},

@@ -1444,6 +1444,9 @@ static void relaysearch(Engine *e, Arena scratch, RelayServe *v)
     v->webby = os_ticks(e->os) + (w->service==WEBS_ANTHROPIC ? 2*e->minute : e->minute/2);
 }
 
+// A relayed web call's id, which its endpoint may route and cache by.
+static Str relaysession(WebRun *w) { return w->v ? w->v->session : Str{}; }
+
 // A thin engine's page read: the URL, if web_fetch here would read it,
 // as GET as a session's, its response going back as it comes, for the
 // thin engine to judge as its own (webpage). A redirect is the thin
