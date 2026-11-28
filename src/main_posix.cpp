@@ -5044,7 +5044,7 @@ struct BashRun {
     b32        known;  // delta was reported
 };
 
-static_assert(UB_VERSION >= 0x000800, "ub_exit.delta, linger, UB_SYSROOT, UB_TERMINAL");
+static_assert(UB_VERSION >= 0x000900, "ub_exit.delta, linger, UB_SYSROOT, UB_TERMINAL, job control");
 
 static ub_os *bashos;
 static b32    bashterm;  // --term: the run has the terminal (UB_TERMINAL)
@@ -5053,6 +5053,9 @@ static b32    bashterm;  // --term: the run has the terminal (UB_TERMINAL)
 // fault of the host's own raises (sent with kill, they kill it), and
 // SIGPIPE and SIGXFSZ, which the run raises on its own thread. On a
 // terminal, Linux's real-time signals too, as bash would get them.
+// SIGCHLD too, blocked everywhere: a forwarded one only wakes the run,
+// which on Linux then sees a foreground program's stop at once, where
+// it would otherwise look every 16 ms.
 static void bashwaitset(sigset_t *set)
 {
     sigemptyset(set);
@@ -5065,7 +5068,7 @@ static void bashwaitset(sigset_t *set)
     #endif
     for (i32 sig = 1; sig < 32; sig++) {
         switch (sig) {
-        case SIGKILL: case SIGSTOP: case SIGCHLD:
+        case SIGKILL: case SIGSTOP:
             continue;
         #if !__linux__
         case SIGILL: case SIGTRAP: case SIGBUS: case SIGFPE: case SIGSEGV:
@@ -5231,6 +5234,9 @@ static void bashnever(int) {}
     // XNU discards a signal whose default is to ignore it, blocked or
     // not, unless it has a handler: so a resize would never reach the
     // forwarder. Programs still start with these at their default.
+    // SIGCHLD's has no SA_NOCLDSTOP, which would hide stops from the
+    // run (the run's kqueue sees SIGCHLD anyway: one path for both).
+    signal(SIGCHLD, bashnever);
     if (bashterm) {
         signal(SIGWINCH, bashnever);
         signal(SIGURG,   bashnever);
@@ -5294,7 +5300,9 @@ static void bashnever(int) {}
     cfg.exit   = bashterm ? 0 : bashonexit;  // a tab carries no state
     cfg.linger = 1000;  // TERM, then this long, below the 2 s stop_grace
     // In a tab the run's programs outlive it as bash's would: a Close
-    // hangs them up with the host, and only nohup'd ones survive
+    // hangs up the host and its jobs, and disowned or nohup'd jobs live
+    // on, but for those that ran in its group (background pipelines,
+    // `( )&`, coprocs), which die with it
     cfg.flags  = bashterm ? UB_TERMINAL : 0;
 
     ub_cmd cmd = {};

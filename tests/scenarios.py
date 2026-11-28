@@ -22188,13 +22188,14 @@ def term_marks_bash(t):
                 h.close()
 
 
-@scenario(bound=90, posix=True)
+@scenario(bound=120, posix=True)
 def builtin_term(t):
     """bash (builtin) as the session's shell is its tabs' too, on macOS
     and Linux: this program on the terminal (--bash --term), hooked as a
-    bash tab is, with the line editor, read -s, /dev/tty, ^C, a resize
-    and logout; a Close hangs it up, its history saved and what nohup
-    started left running."""
+    bash tab is, with the line editor, read -s, /dev/tty, ^C, a resize,
+    job control (^Z, fg, bg, notices, logout's warning) and exec; a
+    Close hangs it up and its jobs, its history saved, and what nohup
+    started or disown let go left running; a Kill ends all."""
     builtinconf(t)
     hist = t.host.join(t.base, "builtin-history")
     home = hookhome(t, "home", {
@@ -22267,62 +22268,310 @@ def builtin_term(t):
         got = markline(tt, "size=")
         t.check(got.strip() == "size=123:40 123", f"resize: {got}")
 
-        # No job control yet
+        # Job control: -m is on, and suspend is refused
         promptwait(tt)
-        tt.type("set -m; echo m=$?\r")
+        tt.type("case $- in *m*) echo m=on;; *) echo m=off;; esac\r")
         got = markline(tt, "m=")
-        t.check(got.strip() == "m=1", f"set -m: {got}")
+        t.check(got.strip() == "m=on", f"set -m: {got}")
+        promptwait(tt)
+        tt.type("suspend; echo s=$?\r")
+        got = markline(tt, "s=")
+        t.check(got.strip() == "s=1", f"suspend: {got}")
 
-        tt.type("logout\r")
+        # ^Z stops the program in front, 148 (the library's numbering on
+        # both systems), and the shell goes on; fg brings it back, busy
+        # again, and ^C ends it
+        jobpid = t.host.join(t.base, "job-pid")
+        start = len(tt.data)
+        jobstop(tt, f"sh -c 'echo $$ >{jobpid}; exec sleep 30'", jobpid)
+        pid = pidwait(t, jobpid)
+        jobseen(tt, start, r"\[1\]\+\s+Stopped\s+sh -c", "Stopped")
+        tt.pump(lambda x: x.busy[-1:] == [0], 10, "not busy, stopped")
+        t.check(t.host.alive(pid), "the stopped job lives")
+        promptwait(tt)
+        have = len(marksof(tt))
+        tt.type("fg\r")
+        markwait(tt, have + 1)
+        tt.pump(lambda x: x.busy[-1:] == [1], 10, "busy after fg")
+        time.sleep(0.3)
+        tt.type("\x03")
+        got = markwait(tt, have + 3)[have:]
+        t.check(got == ["C", "D;130", "A"], f"fg, ^C: marks {got}")
+        t.check(t.gone([pid], 5), "^C ended the job fg brought back")
+
+        # bg: it runs on, behind, as the leader of a group of its own,
+        # apart from the shell's; kill %1 ends it, told at a prompt
+        bgpid = t.host.join(t.base, "bg-pid")
+        start = len(tt.data)
+        jobstop(tt, f"sh -c 'echo $$ >{bgpid}; exec sleep 30'", bgpid)
+        markrun(tt, "bg", ["C", "D;0", "A"])
+        jobseen(tt, start, r"\[1\]\+\s+sh -c .* &", "bg's line")
+        promptwait(tt)
+        tt.type("p=$(jobs -p); echo g=$(( $(ps -o pgid= -p $p) == p ))"
+                "$(( $(ps -o pgid= -p $$) == $$ ))$(ps -o stat= -p $p)\r")
+        got = markline(tt, "g=").strip()
+        t.check(re.fullmatch(r"g=11S\S*", got), f"bg's job's group: {got}")
+        start = len(tt.data)
+        markrun(tt, "kill %1; sleep 0.3", ["C", "D;0", "A"])
+        markrun(tt, "", ["D", "A"])
+        jobseen(tt, start, r"\[1\]\+\s+Terminated", "kill %1 told")
+
+        # A job that ends behind is told at the next prompt
+        start = len(tt.data)
+        markrun(tt, "sleep 0.2 &", ["C", "D;0", "A"])
+        markrun(tt, "sleep 0.5", ["C", "D;0", "A"])
+        jobseen(tt, start, r"\[1\]\+\s+Done\s+sleep 0\.2", "Done")
+
+        # A loop's program stops, and the loop breaks, as in bash; a
+        # function's stops, and the function goes on
+        for name, line, want in (
+                ("loop", "for i in 1 2; do {}; done; echo after=$?", "after=148"),
+                ("func", "f() {{ {}; echo infn=$?; }}; f", "infn=148")):
+            f = t.host.join(t.base, f"{name}-pid")
+            start = len(tt.data)
+            jobstop(tt, line.format(f"sh -c 'echo $$ >{f}; exec sleep 30'"), f, want="D;0")
+            jobseen(tt, start, want, f"^Z in a {name}")
+            jobseen(tt, start, r"\[1\]\+\s+Stopped", f"^Z in a {name}: Stopped")
+            markrun(tt, "kill %1; sleep 0.3", ["C", "D;0", "A"])
+            markrun(tt, "", ["D", "A"])
+
+        # A pipeline of programs stops whole, and fg gives its status.
+        # Stopped, its status is 128, as bash 5.3's is with a stage ended
+        jobstop(tt, "/usr/bin/true | sh -c 'sleep 1; exit 3'", want="D;128")
+        promptwait(tt)
+        tt.type("fg; echo p=$?\r")
+        got = markline(tt, "p=")
+        t.check(got.strip() == "p=3", f"a pipeline's fg: {got}")
+
+        # Its last stage gone, the terminal is the shell's again, and a ^C
+        # reaches the stages left: the prompt comes back at once
+        promptwait(tt)
+        have = len(marksof(tt))
+        tt.type("sh -c 'echo relay-a; sleep 30' | head -1\r")
+        markline(tt, "relay-a")
+        time.sleep(0.3)
+        tt.type("\x03")
+        got = markwait(tt, have + 3, 3)[have:]
+        t.check(got[0] == "C" and got[-1] == "A", f"^C relayed: marks {got}")
+
+        # A resize during wait interrupts nothing
+        promptwait(tt)
+        have = len(marksof(tt))
+        tt.type("sleep 1 & wait; echo w=$?\r")
+        markwait(tt, have + 1)
+        time.sleep(0.3)
+        h.send("term.resize", tid=tt.tid, cols=100, rows=30)
+        got = markline(tt, "w=")
+        t.check(got.strip() == "w=0", f"a resize during wait: {got}")
+
+        # read, shell code with the shell's own group in front, is busy
+        # by its marks, and ^Z there does nothing
+        promptwait(tt)
+        have = len(marksof(tt))
+        tt.type("read v; echo r=$v\r")
+        markwait(tt, have + 1)
+        tt.pump(lambda x: x.busy[-1:] == [1], 10, "busy in read")
+        time.sleep(0.3)
+        tt.type("\x1a")
+        until = time.monotonic() + 0.5
+        tt.pump(lambda x: time.monotonic() >= until, 5, "a moment")
+        t.check(marksof(tt)[have:] == ["C"] and tt.busy[-1:] == [1],
+                f"^Z in read: marks {marksof(tt)[have:]}, busy {tt.busy[-3:]}")
+        tt.type("xyz\r")
+        got = markline(tt, "r=")
+        t.check(got.strip() == "r=xyz", f"read after ^Z: {got}")
+        got = markwait(tt, have + 3)[have:]
+        t.check(got == ["C", "D;0", "A"], f"read: marks {got}")
+
+        # logout with a job stopped warns, and exit then leaves, the job
+        # hung up and continued
+        outpid = t.host.join(t.base, "logout-pid")
+        jobstop(tt, f"sh -c 'echo $$ >{outpid}; exec sleep 30'", outpid)
+        pid = pidwait(t, outpid)
+        start = len(tt.data)
+        markrun(tt, "logout", ["C", "D;1", "A"])
+        jobseen(tt, start, r"There are stopped jobs\.", "the warning")
+        promptwait(tt)
+        tt.type("exit\r")
         end = tt.ended()
-        t.check(end.get("code") == 0, f"logout {end}")
+        t.check(end.get("code") == 1, f"exit after the warning {end}")
+        t.check(t.gone([pid], 10), "the stopped job ended with the shell")
 
-        # A Close: the shell dies of the hang-up, its history saved, and
-        # what nohup started lives on
+        # A Close: the shell dies of the hang-up, its history saved; what
+        # nohup started and a disowned job live on, but a job running,
+        # one stopped, and a disowned background pipeline (in the shell's
+        # own group) end with it
         tt = Tty(t, h, sid)
         markwait(tt, 1)
         shfile = t.host.join(t.base, "shell-pid")
         markrun(tt, f"echo $$ >{shfile}", ["C", "D;0", "A"])
         shpid = int(t.host.read(shfile))
-        pidfile = t.host.join(t.base, "nohup-pid")
-        markrun(tt, f"nohup sh -c 'echo $$ >{pidfile}; exec sleep 60' >/dev/null 2>&1 &",
-                ["C", "D;0", "A"])
-        got = waitfile(t, pidfile, 10)
-        t.check(got and got.strip().isdigit(), f"nohup's pid: {got!r}")
-        pid = int(got)
-        markrun(tt, "echo marker-before-close", ["C", "D;0", "A"])
-        # At the prompt drawn whole: a hang-up during PROMPT_COMMAND
-        # loses the session's history, in bash too
+        files = {k: t.host.join(t.base, f"{k}-pid")
+                 for k in ("nohup", "disown", "running", "stopped", "pipe")}
+        job = "sh -c 'echo $$ >{}; exec sleep 60'"
+        pids = {}
+        try:
+            markrun(tt, f"nohup {job.format(files['nohup'])} >/dev/null 2>&1 &",
+                    ["C", "D;0", "A"])
+            markrun(tt, f"{job.format(files['disown'])} & disown", ["C", "D;0", "A"])
+            markrun(tt, f"{job.format(files['running'])} &", ["C", "D;0", "A"])
+            markrun(tt, f"{job.format(files['pipe'])} | cat & disown", ["C", "D;0", "A"])
+            jobstop(tt, job.format(files["stopped"]), files["stopped"])
+            for k, f in files.items():
+                pids[k] = pidwait(t, f)
+                t.check(pids[k], f"{k}'s pid")
+            markrun(tt, "echo marker-before-close", ["C", "D;0", "A"])
+            # At the prompt drawn whole: a hang-up during PROMPT_COMMAND
+            # loses the session's history, in bash too
+            promptwait(tt)
+            h.send("term.close", tid=tt.tid)
+            deadline = time.monotonic() + 10
+            while "marker-before-close" not in (t.host.read(hist) or ""):
+                t.check(time.monotonic() < deadline,
+                        f"history at close: {t.host.read(hist)!r}")
+                time.sleep(0.1)
+            t.check(t.gone([shpid], 10), "the shell ended with the hang-up")
+            for k in ("running", "stopped", "pipe"):
+                t.check(t.gone([pids[k]], 10), f"the {k} job ended with the hang-up")
+            time.sleep(0.3)
+            for k in ("nohup", "disown"):
+                t.check(t.host.alive(pids[k]), f"the {k} job lives on")
+        finally:
+            for k, f in files.items():
+                p = pids.get(k) or pidwait(t, f, 0.1)
+                if p and t.host.alive(p):
+                    t.host.killpid(p)
+
+        # A Close with a job in front: its group hangs up, its program's
+        # own background child too
+        script = t.host.join(t.base, "front.sh")
+        ppid, cpid = t.host.join(t.base, "front-pid"), t.host.join(t.base, "child-pid")
+        t.host.write(script, f"sh -c 'echo $$ >\"$1\"; exec sleep 60' x {cpid} &\n"
+                             f"echo $$ >{ppid}\nwait\n")
+        tt = Tty(t, h, sid)
+        markwait(tt, 1)
         promptwait(tt)
-        h.send("term.close", tid=tt.tid)
-        deadline = time.monotonic() + 10
-        while "marker-before-close" not in (t.host.read(hist) or ""):
-            t.check(time.monotonic() < deadline, f"history at close: {t.host.read(hist)!r}")
-            time.sleep(0.1)
-        # Once the shell is gone, and so its group hung up
-        t.check(t.gone([shpid], 10), "the shell ended with the hang-up")
-        time.sleep(0.3)
-        t.check(t.host.alive(pid), "nohup's program lives on")
-        t.host.killpid(pid)
-        t.check(not tt.busy or tt.busy[-1] == 0, f"not busy with a job behind: {tt.busy}")
+        tt.type(f"sh {script}\r")
+        front = [pidwait(t, f) for f in (ppid, cpid)]
+        try:
+            t.check(all(front), f"front's pids: {front}")
+            h.send("term.close", tid=tt.tid)
+            t.check(t.gone(front, 10), "the job in front ended with the hang-up")
+        finally:
+            for p in front:
+                if p and t.host.alive(p):
+                    t.host.killpid(p)
+
+        # A Kill ends everything the tab started, a disowned job too
+        kpid = t.host.join(t.base, "kill-pid")
+        tt = Tty(t, h, sid)
+        markwait(tt, 1)
+        markrun(tt, f"{job.format(kpid)} >/dev/null 2>&1 & disown", ["C", "D;0", "A"])
+        got = pidwait(t, kpid)
+        try:
+            t.check(got, "kill's job's pid")
+            promptwait(tt)
+            h.send("term.close", tid=tt.tid, kill=True)
+            t.check(t.gone([got], 10), "Kill ended the disowned job")
+        finally:
+            if got and t.host.alive(got):
+                t.host.killpid(got)
+
+        # exec: the program's status is the tab's, and the history the
+        # shell had is saved first
+        tt = Tty(t, h, sid)
+        markwait(tt, 1)
+        markrun(tt, "echo marker-before-exec", ["C", "D;0", "A"])
+        promptwait(tt)
+        tt.type("exec sh -c 'exit 7'\r")
+        end = tt.ended()
+        t.check(end.get("code") == 7, f"exec {end}")
+        t.check("marker-before-exec" in (t.host.read(hist) or ""),
+                f"history at exec: {t.host.read(hist)!r}")
         h.close()
 
         # With the agent kept out of terminals there is no screen for it,
-        # but a tab is still busy by its marks
+        # but a tab is still busy by its marks, through ^Z and fg
         t.host.write(t.config, t.host.read(t.config) + "[terminal]\nagent = false\n")
         h = t.headless(env={"HOME": home})
         sid = termsession(t, h)
         tt = Tty(t, h, sid)
         markwait(tt, 1)
         promptwait(tt)
-        tt.type("sleep 30\r")
+        offpid = t.host.join(t.base, "off-pid")
+        tt.type(f"sh -c 'echo $$ >{offpid}; exec sleep 30'\r")
         tt.pump(lambda x: x.busy[-1:] == [1], 10, "busy, agent off")
+        waitfile(t, offpid, 10)
+        time.sleep(0.3)
+        tt.type("\x1a")
+        tt.pump(lambda x: x.busy[-1:] == [0], 10, "not busy, stopped, agent off")
+        promptwait(tt)
+        tt.type("fg\r")
+        tt.pump(lambda x: x.busy[-1:] == [1], 10, "busy after fg, agent off")
+        time.sleep(0.3)
         tt.type("\x03")
         tt.pump(lambda x: x.busy[-1:] == [0], 10, "not busy, agent off")
-        tt.type("logout\r")
-        tt.ended()
+        promptwait(tt)
+        tt.type("logout 0\r")  # $? is 130, which logout alone would give
+        end = tt.ended()
+        t.check(end.get("code") == 0, f"logout {end}")
+        h.close()
+
+        # Without the hooks a tab is busy by its foreground group: a
+        # program's, not the shell's
+        t.host.write(t.config, t.host.read(t.config) + "integration = false\n")
+        h = t.headless(env={"HOME": home})
+        sid = termsession(t, h)
+        tt = Tty(t, h, sid)
+        t.check("nonce" not in tt.reply, f"integration off: {tt.reply}")
+        tt.type("echo ready\r")
+        markline(tt, "ready")
+        tt.type("sleep 30\r")
+        tt.pump(lambda x: x.busy[-1:] == [1], 10, "busy, unhooked")
+        tt.type("\x1a")
+        tt.pump(lambda x: x.busy[-1:] == [0], 10, "not busy, stopped, unhooked")
+        tt.type("kill -9 %1; sleep 0.3\r")
+        tt.type("exit 0\r")
+        end = tt.ended()
+        t.check(end.get("code") == 0, f"exit, unhooked {end}")
     finally:
         h.close()
+
+
+def jobseen(tt, start, pat, what, timeout=10):
+    """Until the tab's output after start, escapes out, matches pat."""
+    def has(x):
+        text = re.sub(rb"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|\r", b"",
+                      bytes(x.data[start:]))
+        return re.search(pat, text.decode(errors="replace"))
+    tt.pump(has, timeout, what)
+
+
+def pidwait(t, path, within=10):
+    """The pid a job's `echo $$ >path` wrote, whole, or None."""
+    deadline = time.monotonic() + within
+    while time.monotonic() < deadline:
+        got = t.host.read(path) or ""
+        if got.endswith("\n") and got.strip().isdigit():
+            return int(got)
+        time.sleep(0.05)
+    return None
+
+
+def jobstop(tt, line, pidfile=None, want="D;148"):
+    """Run line at the prompt and stop it with ^Z, once it runs (its pid
+    in pidfile, else a moment after its C): marks C, want, A."""
+    promptwait(tt)
+    have = len(marksof(tt))
+    tt.type(line + "\r")
+    markwait(tt, have + 1)
+    if pidfile:
+        got = pidwait(tt.t, pidfile)
+        tt.t.check(got, f"{line!r}: no pid in {pidfile}")
+    time.sleep(0.3)
+    tt.type("\x1a")
+    got = markwait(tt, have + 3)[have:]
+    tt.t.check(got == ["C", want, "A"], f"^Z on {line!r}: marks {got}")
 
 
 @scenario(bound=60, posix=True)

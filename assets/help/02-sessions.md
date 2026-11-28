@@ -500,12 +500,15 @@ Right-click a session in the sidebar, or open the Session menu, for:
   folder in that folder. On Linux and macOS the Terminal pane's tabs
   and Run blocks of such a session run bash (builtin) too, with line
   editing and history, apart from the agent's commands: nothing
-  carries between them. It has no job control yet, so Ctrl+Z does
-  nothing, and closing a tab ends what it started in the background
-  unless that was started with `nohup`. Without the terminal's shell
-  integration, such a tab never shows that a program is running. On Windows they use the shell
-  auto finds, and Open in external terminal uses the terminal's own
-  everywhere.
+  carries between them. Ctrl+Z, `jobs`, `fg` and `bg` work as in bash
+  for programs and for pipelines of programs alone, but not for
+  `( ... )`, pipelines with a builtin in them, background pipelines,
+  `( ... ) &` or coprocs. Closing a tab hangs up what it started, as a
+  terminal's bash does: what was started with `nohup` or `disown`ed
+  lives on, but background pipelines, `( ... ) &` and coprocs end
+  with the tab. On
+  Windows they use the shell auto finds, and Open in external terminal
+  uses the terminal's own everywhere.
 - **Export**: Markdown..., with or without reasoning and tool calls, to
   a file or the clipboard; or Raw log..., the session's log as it is.
 - **Archive**: move it under Archived, at the end of the sidebar.

@@ -279,7 +279,8 @@ and are asked to test their work, which a small model needs.
   tools for them beside `prospero.exe` (as in w64devkit's `bin`),
   `ls.exe` on PATH, or Git for Windows, and `/` and `~` then mean what they mean
   to those tools. It is never auto's choice, and a build without it
-  says so. Its Terminal tabs open auto's shell.
+  says so. Its Terminal tabs and Run blocks run it too on Linux and
+  macOS, interactive; on Windows they open auto's shell.
 - **`[shell NAME]`**: a shell you name, for `[tools] shell`, `shells`
   and the shell picker. `program` is a path, a name on PATH, or `sh`,
   `powershell`, `cmd` or `builtin`, and defaults to NAME. `login = true` starts

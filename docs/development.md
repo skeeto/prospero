@@ -121,15 +121,24 @@ Linux and macOS, an interactive one on its terminal:
 with the hooks' `--init-file` after it, as for a bash tab. It carries
 nothing, so it takes no other option. It runs under `--reap-tty`, which
 makes it its terminal's session leader with its group in front, as
-the library's terminal mode (`UB_TERMINAL`, unabashed 0.8.0) requires;
+the library's terminal mode (`UB_TERMINAL`, unabashed 0.9.0) requires;
 elsewhere it refuses to start and exits 2. It forwards every signal
-but SIGCHLD to the run plainly, as it comes. This is the library's
-first stage, `bash +m`: programs stay in its process group, `set -m` is
-refused, and a hang-up ends what it started but what ignores SIGHUP
-(`nohup`). Windows refuses `--term`: the GUI's executable has no
-console to give the library. Its programs share its group, so a tab
-is busy by the hooks' marks (from a C to its D), not by its foreground
-group, and without them (`[terminal] integration = false`) never. By
+to the run plainly, as it comes, SIGCHLD included: that one only
+wakes the run, which on Linux then sees a foreground program's stop at
+once rather than within 16 ms. It has job control as bash's: a program
+in front, a loop's or a function's too, or a pipeline of programs
+alone, gets a group of its own and the terminal, so Ctrl+Z stops it
+(and breaks the loop, as in bash), and `jobs`, `fg`, `bg` and `%N`
+work. `( )` and pipelines with a builtin or a function in them keep
+the host's group in front and cannot stop. Background pipelines,
+`( prog )&` and coprocs stay in the host's group: `fg` and `bg` refuse
+them, and they die with the host even when disowned. A hang-up sends
+HUP to every job but those `disown -h`'d, so disowned and nohup'd jobs
+live on, and `suspend` is refused. Windows refuses `--term`: the GUI's
+executable has no console to give the library. Since shell code runs
+with the host's group in front, between programs and in `read`, a
+hooked tab is busy by the hooks' marks (from a C to its D), and without them (`[terminal] integration
+= false`) by its foreground group, as other shells' tabs. By
 hand, in a terminal of its own, on macOS and on Linux:
 
     $ script -q /dev/null build/prospero --bash --term

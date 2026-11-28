@@ -273,8 +273,8 @@ struct Term {
     iz          cwdlen;
     u8          nonce[32];  // its hooks' marks', when hooked
     b32         hooked;
-    b32         builtin;    // bash (builtin) on it: busy by its marks, as
-                            // its programs share its group (bash +m)
+    b32         builtin;    // bash (builtin) on it: busy by its marks when
+                            // hooked, as its shell code keeps the terminal
     TermMarkScan mscan;     // its marks, from its output, with no screen
     b32         win;        // its shell is on Windows: OSC 7's paths are
     i32         lastmark;   // the last verified mark's letter but B, 0 for none
@@ -2495,10 +2495,11 @@ static void termtick(Engine *e, Arena scratch)
             termwaitheed(e, scratch, t);
         }
         if (look && t->proc && !t->exited) {
-            // A program in front of the shell, or with bash (builtin),
-            // whose programs never are, a command between its C and D
-            b32 busy = t->builtin ? t->hooked && t->lastmark=='C'
-                                  : os_ptybusy(e->os, t->proc);
+            // A program in front of the shell, or with bash (builtin)
+            // hooked, a command between its C and D: its shell code and
+            // some pipelines run with its own group in front
+            b32 busy = t->builtin && t->hooked ? t->lastmark=='C'
+                                               : os_ptybusy(e->os, t->proc);
             if (busy != t->busy) {
                 Arena a = scratch;
                 Buf   b(&a, 256);
