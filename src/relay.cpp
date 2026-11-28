@@ -1277,7 +1277,8 @@ static void relaysend(Engine *e, Arena scratch, RelayServe *v)
     r.method    = v->method;
     r.url       = url;
     r.headers   = authheaders(&scratch, &v->ep, v->accept,
-                              v->ep.kind==EP_ANTHROPIC ? v->beta : Str{});
+                              v->ep.kind==EP_ANTHROPIC ? v->beta : Str{},
+                              v->session);
     if (v->ep.kind == EP_CHATGPT) {
         r.headers = concat(&scratch, r.headers,
                            chatgptheaders(e, &scratch, &v->ep, v->session, 0));

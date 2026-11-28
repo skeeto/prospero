@@ -2293,13 +2293,23 @@ static void release(Session *s, b32 linger)
     pump(e, s->point);
 }
 
-static Str authheaders(Arena *a, Endpoint *ep, Str accept, Str beta = {})
+static Str authheaders(Arena *a, Endpoint *ep, Str accept, Str beta = {},
+                       Str sid = {})
 {
     Buf b(a, 256 + beta.len);
     print(&b, "Content-Type: application/json\r\n");
     print(&b, "Accept: ");
     print(&b, accept);
     print(&b, "\r\nUser-Agent: prospero/" PROSPERO_VERSION "\r\n");
+    // OpenCode's inference routes and caches a conversation by the ID
+    // in x-opencode-session, and refuses a request without it.
+    Url u = parseurl(ep->url);
+    if (sid.len && u.ok && (equalfold(u.host, "opencode.ai") ||
+            (u.host.len>12 && equalfold(taketail(u.host, 12), ".opencode.ai")))) {
+        print(&b, "x-opencode-session: ");
+        print(&b, sid);
+        print(&b, "\r\n");
+    }
     if (ep->wire == EP_ANTHROPIC) {
         print(&b, "anthropic-version: ");
         print(&b, anversion);
@@ -2814,7 +2824,7 @@ static b32 startreq(Session *s, Arena scratch, Endpoint *ep, Str method,
     HttpReq r = {};
     r.method    = method;
     r.url       = url;
-    r.headers   = authheaders(&scratch, ep, accept, beta);
+    r.headers   = authheaders(&scratch, ep, accept, beta, s->sid);
     if (ep->kind==EP_CHATGPT && !ep->relay.len) {
         Str more  = chatgptheaders(e, &scratch, ep, s->sid, &s->authsent);
         r.headers = concat(&scratch, r.headers, more);
@@ -10293,7 +10303,8 @@ static Str websend(Engine *e, WebRun *w, Arena *sa)
         r.url    = apiurl(&scratch, w->ep.url, "messages");
         r.body   = webanthropicbody(&scratch, w->model, w->query,
                                     webtoday(e, &scratch), w->acc.blocks);
-        print(&h, authheaders(&scratch, &w->ep, "application/json"));
+        print(&h, authheaders(&scratch, &w->ep, "application/json", {},
+                              w->s ? w->s->sid : Str{}));
     }
     r.headers   = finish(&h);
     r.connectms = 15000;

@@ -135,6 +135,34 @@ static void test_provider(Test *t)
                "https://h/x/models?limit=1000");
     }
 
+    // OpenCode's inference takes the conversation's ID in
+    // x-opencode-session, and only at its own host
+    {
+        Endpoint ep = {};
+        ep.url = "https://opencode.ai/inference/go/openai/v1";
+        Str h = authheaders(a, &ep, "text/event-stream", {},
+                            "20260101-000000-abcd");
+        expect(t, "opencode session header",
+               istr(a, find(h, "x-opencode-session: 20260101-000000-abcd\r\n")>=0), "1");
+        Str none = authheaders(a, &ep, "application/json");
+        expect(t, "opencode header needs a session",
+               istr(a, find(none, "x-opencode-session")>=0), "0");
+
+        Str hosts[][2] = {
+            {"https://api.opencode.ai/v1", "1"},
+            {"https://OPENCODE.AI/v1", "1"},
+            {"https://api.openai.com/v1", "0"},
+            {"https://opencode.ai.example/v1", "0"},
+            {"https://xopencode.ai/v1", "0"},
+        };
+        for (iz i = 0; i < countof(hosts); i++) {
+            ep.url = hosts[i][0];
+            Str x = authheaders(a, &ep, "application/json", {}, "sid");
+            expect(t, hosts[i][0],
+                   istr(a, find(x, "x-opencode-session: sid\r\n")>=0), hosts[i][1]);
+        }
+    }
+
     // Classification
     {
         struct { i32 status; Str text; i32 want; } cases[] = {
