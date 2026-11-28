@@ -8,10 +8,23 @@ symbolic link counts as where the link leads.
 Anywhere else, reading as well as writing, the tool asks you first.
 Shell commands do not ask: the agent is told to stay inside the
 working directory, to reach outside it only with the file tools, so
-that you are asked, and not to reach a denied path another way. But
-nothing holds a command to it, and files that commands change cannot
-be undone. After a denial the agent is told to go on without the path
-and, if it cannot finish, to ask you for it when it ends its turn.
+that you are asked, and not to reach a denied path another way. Files
+that commands change cannot be undone. After a denial the agent is
+told to go on without the path and, if it cannot finish, to ask you
+for it when it ends its turn.
+
+In [bash (builtin)](help:sessions#the-sessions-menu), the paths a
+command names itself (its redirections, `source`, `cd`, `test` and
+`[[`, globs, the scripts it runs) are held to these rules: a write
+outside the working directory and the write grants, or of Prospero's
+configuration, and anything at all in a denied path, fails at once
+with a message saying why, without asking, and the agent is pointed to
+the file tools. Plan mode lets such a command write only the plan file
+and the agent's scratch files, and Bypass mode anything but a denied
+path and Prospero's state directory. The programs a command runs
+(`rm`, `cp`, `sed -i`) are not held, and in other shells nothing holds
+a command. A command sees the rules as they were when it started: a
+grant made while a background job runs reaches only later commands.
 
 Commands of your own (`[command NAME]`, see
 [Configuration](help:config#settings-worth-knowing)) are held to the
@@ -59,9 +72,9 @@ in the Session menu, shows the [Permissions](view:permissions) pane:
 what the agent may reach without asking, in this session and its
 subagents. Grant ahead what you expect it to need, or take back what
 it no longer does. The agent is told of each change before its next
-step. These rules hold the file tools and the paths given to your
-commands, not shell commands, which the agent is told to keep to them
-too.
+step. These rules hold the file tools, the paths given to your
+commands, and in bash (builtin) the paths a command names itself
+(above); other shell commands the agent is told to keep to them.
 
 Under **Folders and files**, the workspace comes first: the session's
 folder, the roots and the temporary directories, which you cannot

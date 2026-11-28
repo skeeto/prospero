@@ -3824,6 +3824,7 @@ struct BuiltinRun {
     Str exe;    // what runs --bash; empty: the shell's path
     Str carry;  // the state file whose exports it starts with
     Str state;  // where it leaves its own
+    Str guard;  // the session's guard (bashguard.cpp)
 };
 
 // How WSL runs a command, in sh -c, the command its $1. wsl.exe ended,
@@ -3881,6 +3882,10 @@ static ShellCmd shellcmd(Arena *a, Shell *sh, b32 windows, Str command,
         if (run.state.len) {
             r.argv = push(a, r.argv, Str("--state"));
             r.argv = push(a, r.argv, run.state);
+        }
+        if (run.guard.len) {
+            r.argv = push(a, r.argv, Str("--guard"));
+            r.argv = push(a, r.argv, run.guard);
         }
         if (sh->login) {
             r.argv = push(a, r.argv, Str("-l"));

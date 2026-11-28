@@ -878,6 +878,7 @@ static u32     os_guilimits(Os *);
 #include "tools.cpp"
 #include "bashstate.cpp"  // after tools.cpp: envset, envdel
 #include "guard.cpp"
+#include "bashguard.cpp"  // after bashstate.cpp and guard.cpp
 #include "fswork.cpp"    // after guard.cpp and mailbox.cpp: normpath, mailpost
 #include "editjump.cpp"  // after tools.cpp and guard.cpp: basename, pathroot
 #include "search.cpp"

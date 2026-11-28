@@ -86,7 +86,7 @@ reaper's program on Linux and macOS, the program in the call's job on
 Windows. That process is `prospero` itself, which runs one command and
 exits with its status:
 
-    prospero --bash [--root DIR] [--carry IN] [--state OUT] -c CMD
+    prospero --bash [--root DIR] [--carry IN] [--state OUT] [--guard FILE] -c CMD
 
 The arguments after the options are bash's own (`-c CMD`, `-l`), with
 `$0` `bash`; `src/bashstate.cpp`'s head describes them all. `--root`,
@@ -108,6 +108,19 @@ the directory carries as the next command's working directory and
 
     $ build/prospero --bash --state st -c 'cd /tmp; exit 3'; echo $?
     3
+
+`--guard FILE` holds the command to the session's guard, through the
+library's access hook (`ub_config.access`): each file the script names
+itself is checked as `src/bashguard.cpp` decides, and a refusal fails
+that access with a one-line reason, as the script sees a missing
+permission. The engine writes it to `out/shell.guard` for each of the
+agent's runs, foreground and background, replaced whole each time: the
+mode (build, plan or bypass), the guard's roots and holes already
+resolved, the configuration's files, the state directory, the plan
+file and the scratch directory, NUL-separated (`bashguard.cpp`'s head
+gives the layout). A file that cannot be read, or of another version,
+exits 2 rather than run unguarded. Terminal tabs, eval's commands and
+runs by hand take none.
 
 A build without the library prints that bash (builtin) is not in it,
 and exits 126, as does a run that fails to start (2 when out of

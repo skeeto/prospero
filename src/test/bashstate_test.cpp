@@ -47,7 +47,7 @@ static void test_bashstate(Test *t)
         Str termcarry[] = {"prospero", "--bash", "--term", "--carry", "in.state"};
         r = bashargs(termcarry, countof(termcarry), 1);
         expect(t, "args term carry", istr(a, r.ok), "0");
-        expect(t, "args term carry err", r.err, "--term takes no --root, --carry or --state");
+        expect(t, "args term carry err", r.err, "--term takes no --root, --carry, --state or --guard");
 
         Str statelate[] = {"prospero", "--bash", "--state", "o", "--term"};
         r = bashargs(statelate, countof(statelate), 1);

@@ -5051,6 +5051,9 @@ struct BashRun {
     Str        cwd;
     Slice<Str> delta;  // the run's own export changes (ub_exit.delta)
     b32        known;  // delta was reported
+    BashGuard *guard;  // --guard: what the script names is held to it
+    Os        *os;
+    Arena      scratch;  // the access hook's, carved apart from perm
 };
 
 static_assert(UB_VERSION >= 0x000900, "ub_exit.delta, linger, UB_SYSROOT, UB_TERMINAL, job control");
@@ -5140,6 +5143,28 @@ static void bashonexit(void *user, ub_exit const *e)
 }
 
 // A whole small file, or empty.
+// The access hook: each file the script names, held to the session's
+// guard (bashguard.cpp). The reason is copied as the hook returns.
+static int bashonaccess(void *user, ub_access const *acc, char const **reason)
+{
+    static char why[256];
+    BashRun *run   = (BashRun *)user;
+    b32      write = acc->op==UB_OPEN &&
+                     (acc->flags & (UB_WRITE|UB_CREATE|UB_TRUNC|UB_APPEND));
+    i32      op    = write ? BASHG_WRITE : acc->op==UB_TEMPFILE ? BASHG_TEMP : BASHG_READ;
+    Str      path  = bashcstr(acc->path);
+    i32      r     = bashguardcheck(run->os, run->scratch, run->guard, op, path);
+    if (r == BASHG_ALLOW) {
+        return 0;
+    }
+    Str text = bashguardwhy(r);
+    iz  n    = text.len<(iz)sizeof(why)-1 ? text.len : (iz)sizeof(why)-1;
+    __builtin_memcpy(why, text.data, (size_t)n);
+    why[n]  = 0;
+    *reason = why;
+    return -UB_EACCES;
+}
+
 static Str bashslurp(Arena *a, Str path)
 {
     i32 fd = open(cstr(a, path), O_RDONLY|O_CLOEXEC);
@@ -5274,6 +5299,16 @@ static void bashnever(int) {}
     for (char **e = environ; *e; e++) {
         env = push(&a, env, bashcstr(*e));
     }
+    // The guard, without which an agent's run must not start
+    BashGuard guard = {};
+    if (ba.guard.len) {
+        guard = bashguarddecode(&a, bashslurp(&a, ba.guard));
+        if (!guard.ok) {
+            writeall(2, "prospero: --bash: bad guard file\n");
+            _exit(2);
+        }
+    }
+
     BashState carry = {};
     if (ba.carry.len) {
         carry = bashstatedecode(&a, bashslurp(&a, ba.carry));
@@ -5307,6 +5342,12 @@ static void bashnever(int) {}
     cfg.user = &run;
     cfg.fds    = 256;
     cfg.exit   = bashterm ? 0 : bashonexit;  // a tab carries no state
+    if (guard.ok) {
+        run.guard   = &guard;
+        run.os      = &os;
+        run.scratch = carve(&a, (iz)1<<20);
+        cfg.access  = bashonaccess;
+    }
     cfg.linger = 1000;  // TERM, then this long, below the 2 s stop_grace
     // In a tab the run's programs outlive it as bash's would: a Close
     // hangs up the host and its jobs, and disowned or nohup'd jobs live

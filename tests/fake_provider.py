@@ -565,6 +565,7 @@ sc_builtin_rewind = sc_builtin_say
 sc_builtin_switch = sc_builtin_say
 sc_builtin_fork = sc_builtin_say
 sc_builtin_stop = sc_builtin_say
+sc_builtin_guard = sc_builtin_say
 
 
 def sc_builtin_compact(model, n, req):

@@ -3,13 +3,15 @@
 // spill. The hosts (main_posix.cpp, main_win32.cpp) run libunabashed;
 // this part is portable and needs no library, so the tests cover it.
 //
-//   prospero --bash [--root DIR] [--carry IN] [--state OUT] ARGS...
+//   prospero --bash [--root DIR] [--carry IN] [--state OUT] [--guard G] ARGS...
 //   prospero --bash --term ARGS...
 //
 // ARGS are bash's own (-c CMD, -l), with $0 "bash". --root is the
 // Windows tools' directory (ub_config.root). --carry names the state
 // file whose exports this run starts with; --state, where it leaves its
-// own once it ends on its own (not a signal, not an abort). --term runs
+// own once it ends on its own (not a signal, not an abort). --guard
+// names the session's guard, which holds what the script itself names
+// (bashguard.cpp): the agent's runs have one. --term runs
 // the shell on the terminal it leads, a Terminal tab's (UB_TERMINAL,
 // POSIX): it carries nothing, so it takes none of the others.
 //
@@ -24,6 +26,7 @@ struct BashArgs {
     Str root;
     Str carry;
     Str state;
+    Str guard;
     Str err;   // why not ok
     i32 rest;  // index of bash's arguments, after the options
     b32 term;
@@ -42,7 +45,8 @@ static BashArgs bashargs(Str *args, i32 argc, i32 at)
         }
         Str *dst = args[i]=="--root"  ? &r.root  :
                    args[i]=="--carry" ? &r.carry :
-                   args[i]=="--state" ? &r.state : 0;
+                   args[i]=="--state" ? &r.state :
+                   args[i]=="--guard" ? &r.guard : 0;
         if (!dst) break;
         if (i+1 >= argc) {
             r.err = "an option needs a value";
@@ -50,8 +54,8 @@ static BashArgs bashargs(Str *args, i32 argc, i32 at)
         }
         *dst = args[++i];
     }
-    if (r.term && (r.root.len || r.carry.len || r.state.len)) {
-        r.err = "--term takes no --root, --carry or --state";
+    if (r.term && (r.root.len || r.carry.len || r.state.len || r.guard.len)) {
+        r.err = "--term takes no --root, --carry, --state or --guard";
         return r;
     }
     r.rest = i;

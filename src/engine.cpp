@@ -7318,6 +7318,47 @@ static Str shellstartdir(Session *s, Arena scratch, Shell *sh)
     return s->cwd;
 }
 
+// The session's guard as bash (builtin) holds a run to it (bashguard.cpp),
+// written for each run to out/shell.guard (os_write replaces it whole,
+// as a run before may still read it). A run reads it as it starts, and so keeps
+// the guard of that moment. Its path, whether written or not: a run
+// that cannot read it refuses to start, never running unguarded.
+static Str shellguardfile(Session *s, Arena *a)
+{
+    Engine   *e    = s->e;
+    Os       *os   = e->os;
+    b32       win  = s->guard.win;
+    Str       dir  = join(a, s->dir, "out");
+    Str       path = join(a, dir, "shell.guard");
+    Arena     t    = *a;  // scratch, past what is returned
+    BashGuard bg   = {};
+    bg.g    = s->guard;
+    bg.mode = planning(s) ? BASHG_PLAN : bypassing(s) ? BASHG_BYPASS : BASHG_BUILD;
+    Config *c = e->cfg;
+    for (iz i = 0; c && c->path.len && i < c->watch.len; i++) {
+        // A file the user let the agent write in the Permissions pane is
+        // no longer asked about (cfggranted)
+        if (!cfggranted(s, t, c->watch[i])) {
+            bg.config = push(&t, bg.config, cfgreal(s, &t, c->watch[i]));
+        }
+    }
+    if (e->statedir.len) {
+        bg.statelex  = normpath(&t, s->guard.cwd, e->statedir, win);
+        bg.statereal = realpathof(os, &t, bg.statelex, win);
+    }
+    bg.planfile = s->planfile;
+    if (s->scratch.len) {
+        bg.scratchlex  = normpath(&t, s->guard.cwd, s->scratch, win);
+        bg.scratchreal = realpathof(os, &t, bg.scratchlex, win);
+    }
+    Str data = bashguardencode(&t, &bg);
+    os_mkdirs(os, t, dir);
+    if (!os_write(os, t, path, data)) {
+        os_remove(os, t, path);
+    }
+    return path;
+}
+
 // How a command runs in a shell: its argv, environment and directory,
 // and for bash (builtin) a foreground one's state file.
 static ShellCmd sessioncmd(Session *s, Arena *a, Shell *in, Str command,
@@ -7331,6 +7372,7 @@ static ShellCmd sessioncmd(Session *s, Arena *a, Shell *in, Str command,
         run.exe   = s->te.bash.exe;
         run.carry = s->shenv.len ? join(a, s->dir, s->shenv) : Str{};
         run.state = state;
+        run.guard = shellguardfile(s, a);
         if (!s->te.windows) {
             Str pwd = *cwd!=s->shcwd ? *cwd : s->shpwd.len ? s->shpwd : s->shcwd;
             *env = envset(a, *env, "PWD", pwd, 0);

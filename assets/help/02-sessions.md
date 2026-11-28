@@ -503,7 +503,9 @@ Right-click a session in the sidebar, or open the Session menu, for:
   carries between them. Ctrl+Z, `jobs`, `fg` and `bg` work as in bash
   for programs and for pipelines of programs alone, but not for
   `( ... )`, pipelines with a builtin in them, background pipelines,
-  `( ... ) &` or coprocs. Closing a tab hangs up what it started, as a
+  `( ... ) &` or coprocs. The agent's commands there are held to the
+  [permissions](help:permissions) in what they name themselves, as
+  redirections and `cd`; Terminal tabs are yours, and are not. Closing a tab hangs up what it started, as a
   terminal's bash does: what was started with `nohup` or `disown`ed
   lives on, but background pipelines, `( ... ) &` and coprocs end
   with the tab. On

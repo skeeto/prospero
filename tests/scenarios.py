@@ -3796,6 +3796,102 @@ def builtin_basic(t):
     t.check(biat(t, t.host.read(job) or "", "sub"), f"the job in sub: {t.host.read(job)!r}")
 
 
+@scenario(bound=60)
+def builtin_guard(t):
+    """bash (builtin) holds what a command names itself to the guard
+    (the access hook): a write inside the workspace goes, one outside,
+    through a link out, or in a read grant fails with a reason that
+    sends the agent to the file tools, and one in a write grant goes;
+    /dev/null is no file; a deny holds reads, tests, globs and cd too;
+    a background job is held as well; a program the command runs is
+    not; plan mode writes nothing in the workspace; Bypass writes
+    outside, but never in a deny."""
+    builtinconf(t)
+    out = t.host.join(t.base, "outside")
+    t.host.mkdir(out)
+    sec = t.host.join(t.work, "secret")
+    t.host.mkdir(sec)
+    t.host.write(t.host.join(sec, "key"), "hush-7f3a\n")
+    t.host.mkdir(t.host.join(t.work, "sub"))
+    q = lambda p: shlex.quote(p.replace("\\", "/"))
+    h = t.headless()
+    try:
+        builtinon(h)
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+
+        def run(cmd):
+            return bish(t, h, sid, cmd)["text"]
+
+        why = "outside your workspace; write it with the file tools"
+        got = run("echo in >sub/in.txt; echo rc=$?")
+        t.check("rc=0" in got and t.host.read(t.host.join(t.work, "sub", "in.txt")) == "in\n",
+                f"a write inside: {got!r}")
+        got = run(f"echo x >{q(out)}/f; echo rc=$?")
+        t.check("rc=1" in got and why in got and t.host.read(t.host.join(out, "f")) is None,
+                f"a write outside: {got!r}")
+        got = run(f"echo x >>{q(out)}/f; mv sub/in.txt {q(out)}/moved; echo rc=$?")
+        t.check(why in got, f"an append outside: {got!r}")
+        t.check(t.host.read(t.host.join(out, "moved")) is not None,
+                "a program (mv) is not held")
+        got = run("echo x >/dev/null; echo rc=$?")
+        t.check("rc=0" in got, f"/dev/null: {got!r}")
+        if not t.host.windows:
+            os.symlink(out, os.path.join(t.work, "away"))
+            got = run("echo x >away/g; echo rc=$?")
+            t.check("rc=1" in got and why in got, f"a write through a link out: {got!r}")
+
+        # Grants: for reads only, then for writes
+        t.check(h.call("grant", sid=sid, path=out, access="read").get("ok") == 1, "read grant")
+        got = run(f"echo x >{q(out)}/r; echo rc=$?")
+        t.check("rc=1" in got and why in got, f"a write in a read grant: {got!r}")
+        t.check(h.call("grant", sid=sid, path=out, access="write").get("ok") == 1, "write grant")
+        got = run(f"echo x >{q(out)}/w; echo rc=$?")
+        t.check("rc=0" in got and t.host.read(t.host.join(out, "w")) == "x\n",
+                f"a write in a write grant: {got!r}")
+        h.call("grant", sid=sid, path=out, access="none")
+
+        # A background job is held too
+        got = run({"command": f"echo x >{q(out)}/job; echo job-rc=$? >sub/job.rc",
+                   "background": True})
+        for _ in range(50):
+            if t.host.read(t.host.join(t.work, "sub", "job.rc")):
+                break
+            time.sleep(0.1)
+        t.check((t.host.read(t.host.join(t.work, "sub", "job.rc")) or "").strip() == "job-rc=1"
+                and t.host.read(t.host.join(out, "job")) is None, f"a job: {got!r}")
+
+        # A deny holds what the command names, reads too
+        t.check(h.call("grant", sid=sid, path=sec, access="deny").get("ok") == 1, "deny")
+        got = run("cat <secret/key; echo rc=$?")
+        t.check("hush-7f3a" not in got and "denied by the user" in got,
+                f"a read in a deny: {got!r}")
+        got = run("test -e secret/key && echo yes || echo no")
+        t.check("no" in got, f"a test in a deny: {got!r}")
+        got = run("echo secret/*")
+        t.check("secret/*" in got and "secret/key" not in got, f"a glob in a deny: {got!r}")
+        got = run(f"cd secret; echo rc=$?; {WHERE}")
+        t.check("rc=1" in got and not biat(t, got, "secret"), f"cd into a deny: {got!r}")
+        got = run("cat <<EOF\nheredoc-ok\nEOF")
+        t.check("heredoc-ok" in got, f"a here-document: {got!r}")
+
+        # Plan mode writes nothing in the workspace
+        t.check(h.call("mode", sid=sid, mode="plan").get("ok") == 1, "plan mode")
+        got = run("echo x >sub/plan.txt; echo rc=$?")
+        t.check("rc=1" in got and "plan mode is on" in got and
+                t.host.read(t.host.join(t.work, "sub", "plan.txt")) is None,
+                f"a write in plan mode: {got!r}")
+
+        # Bypass writes outside, never in a deny
+        t.check(h.call("mode", sid=sid, mode="bypass").get("ok") == 1, "bypass")
+        got = run(f"echo x >{q(out)}/b; echo rc=$?")
+        t.check("rc=0" in got and t.host.read(t.host.join(out, "b")) == "x\n",
+                f"bypass outside: {got!r}")
+        got = run("echo x >secret/b; echo rc=$?")
+        t.check("rc=1" in got and "denied by the user" in got, f"bypass in a deny: {got!r}")
+    finally:
+        h.close()
+
+
 @scenario(conf={"_tools": {"auto_resume": 0}}, bound=20)
 def builtin_nocarry(t):
     """bash (builtin): a command that did not end on its own carries
