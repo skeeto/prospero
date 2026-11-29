@@ -63,6 +63,15 @@
 // as it would be under fold. A row the user chose to tail, by Ctrl+click
 // (viewpeek), does the same, folded once it ends.
 //
+// A fold the view makes by itself, of a row that shows something, waits
+// a moment (FOLD_HOLD, from the record's time) and the row is drawn as it
+// was meanwhile: a tail that ends, a command's output that auto folds as
+// it ends, long or moved to the background. It is folded already, but
+// shows a tail as tall as it was drawn (holdto, holdh) until the
+// frontend's clock passes the moment (viewsettle). A click, a setting or
+// a toggle folds or opens at once, cancelling it. Old records, a replay's,
+// are past their moment, and records with no time fold at once.
+//
 // A search (ViewSearch) finds text in what the messages show, as copied
 // text has it, not in their markdown, so that text copied from the
 // transcript finds itself: ASCII case ignored, and any run of whitespace
@@ -267,6 +276,10 @@ static i32 countparse(Str s)
 enum : iz {
     VIEW_DIFFMAX = 64 << 10,  // bytes of a write's content shown as a diff
     VIEW_SUMMARY = 160,       // bytes of a tool row's summary
+};
+
+enum : i64 {
+    FOLD_HOLD = 1000,  // ms a fold the view makes by itself waits
 };
 
 // A tool call's row, or an ask's card.
@@ -525,6 +538,8 @@ struct ViewMsg {
     b32       collapsed;  // only the header shows
     b32       chosen;     // the user opened or closed it: settings keep off
     b32       peek;       // folded, its tail showing while it streams
+    i64       holdto;     //   or until then, epoch ms, as a fold waits
+    f32       holdh;      //   meanwhile as tall as when it began
     b32       fold;       // its header shows and hides the rest
     i32       cuts;       // cuts in force that hide it: rewound away
     b32       md;         // markdown, not plain text
@@ -624,6 +639,8 @@ struct View {
     b32             showtools;  //   open, whatever the mode
     b32             showthink;
     f32             peekh;      // a tail's window, as tall as [ui] tail_lines
+    i64             holdnext;   // the first waiting fold's moment, 0 if none
+    i64             evts;       // the record being applied's time, epoch ms
     f32             lastw;      // the width laid out last
     f32             head;       // a message's header line, as drawn
     b32             foldkeep;   // a fold since last drawn: keep the place,
@@ -881,16 +898,57 @@ static b32 msglive(View *v, ViewMsg *m)
     return 0;
 }
 
+// A fold the view makes by itself, of a row that shows something: it
+// waits a moment, from the record's time, folded but drawn meanwhile as
+// tall as it was, as a tail (its last lines). Returns 0 where it cannot
+// wait, a record with no time or a row that takes no room, for the
+// caller to fold it at once.
+static b32 holdfold(View *v, ViewMsg *m)
+{
+    if (!v->evts || m->h<=0) {
+        return 0;
+    }
+    if (!m->collapsed || !m->peek) {
+        m->measured = 0;  // open: a tail now (a tail stays as laid out)
+        m->ver++;
+    }
+    m->holdh     = m->h;
+    m->holdto    = v->evts + FOLD_HOLD;
+    m->collapsed = 1;
+    m->peek      = 1;
+    v->topsdirty = 1;
+    v->holdnext  = v->holdnext && v->holdnext<m->holdto ? v->holdnext : m->holdto;
+    return 1;
+}
+
+// A waiting fold no longer waits: folded at its moment, or taken over
+// by a click, a setting or a toggle.
+static void unhold(ViewMsg *m)
+{
+    m->holdto = 0;
+    m->holdh  = 0;
+}
+
+// The height of a row's tail: as tall as it was while a fold waits, else
+// a window's.
+static f32 peekwin(View *v, ViewMsg *m)
+{
+    return m->holdto ? m->holdh : v->peekh;
+}
+
 // The stream ends: later deltas start a new message. Its tail, if it
-// showed one, goes, leaving it folded.
+// showed one, goes after a moment, leaving it folded.
 static void endstream(View *v)
 {
     if (v->stream>=0 && v->msgs[v->stream].peek) {
         ViewMsg *m = &v->msgs[v->stream];
-        m->peek     = 0;
-        m->measured = 0;
-        m->ver++;
-        v->topsdirty = 1;
+        if (!holdfold(v, m)) {
+            unhold(m);
+            m->peek     = 0;
+            m->measured = 0;
+            m->ver++;
+            v->topsdirty = 1;
+        }
     }
     v->stream = -1;
 }
@@ -971,14 +1029,19 @@ static b32 toolpeek(View *v, ViewMsg *m)
 }
 
 // Fold a tool row as toolfolded says, its tail showing as toolpeek says.
-// Returns whether that changed it.
-static b32 foldtool(View *v, ViewMsg *m)
+// With hold, as the call ends, a fold that takes away what shows, its
+// output or its tail, waits a moment (holdfold). Returns whether that
+// changed it.
+static b32 foldtool(View *v, ViewMsg *m, b32 hold)
 {
     b32 c = toolfolded(v, m);
     b32 p = c && toolpeek(v, m);
-    if (c==m->collapsed && p==m->peek) {
+    if (hold && c && !p && (!m->collapsed || m->peek) && holdfold(v, m)) {
+        return 1;
+    } else if (c==m->collapsed && p==m->peek && !m->holdto) {
         return 0;
     }
+    unhold(m);
     m->collapsed = c;
     m->peek      = p;
     m->measured  = 0;
@@ -1237,7 +1300,8 @@ static Slice<ViewMsg> provthinks(View *v, Arena *a)
 }
 
 // The nth reasoning of a response takes over its provisional one's
-// times, and whether the user opened or closed it.
+// times, whether the user opened or closed it, and a fold of its tail
+// still waiting.
 static void takethink(View *v, ViewMsg *m, Slice<ViewMsg> was, iz n)
 {
     if (n >= was.len) {
@@ -1252,6 +1316,12 @@ static void takethink(View *v, ViewMsg *m, Slice<ViewMsg> was, iz n)
         m->chosen    = 1;
         m->collapsed = w->collapsed;
         m->peek      = w->peek && msglive(v, m);
+    }
+    if (w->holdto && !msglive(v, m)) {
+        m->collapsed = 1;
+        m->peek      = 1;
+        m->holdto    = w->holdto;
+        m->holdh     = w->holdh;
     }
 }
 
@@ -1276,8 +1346,9 @@ static void rethink(View *v)
     for (iz i = 0; i < v->msgs.len; i++) {
         ViewMsg *m = &v->msgs[i];
         if (m->role == VIEW_THINK) {
+            unhold(m);
             m->collapsed = m->chosen ? m->collapsed : thinkfolded(v);
-            m->peek      = m->chosen ? m->peek : thinkpeek(v) && msglive(v, m);
+            m->peek      = (m->chosen ? m->peek : thinkpeek(v)) && msglive(v, m);
             m->measured  = 0;
             m->ver++;
         }
@@ -1319,7 +1390,7 @@ static void retool(View *v)
         if (m->role != VIEW_TOOL) {
             continue;
         }
-        if (foldtool(v, m)) {
+        if (foldtool(v, m, 0)) {
             v->foldkeep = 1;
         }
     }
@@ -2310,7 +2381,7 @@ static i32 addcall(View *v, Arena scratch, Str id, Str name, Str args)
     if (t->cmd.len) {
         settext(v, &v->msgs[i], withcmd(&scratch, t, {}), 0);
     }
-    foldtool(v, &v->msgs[i]);
+    foldtool(v, &v->msgs[i], 0);
     return i;
 }
 
@@ -2618,6 +2689,7 @@ static b32 viewrecord(View *v, Arena scratch, EvRec *r)
         }
         v->lastseq = r->seq;
     }
+    v->evts = r->ts;
     viewspend(v, r);
 
     Json *j = r->root;
@@ -3036,7 +3108,7 @@ static b32 viewrecord(View *v, Arena scratch, EvRec *r)
             t->file    = f;
             t->file.path = clone(&v->aux, f.path);
             settext(v, m, withcmd(&scratch, t, {}), 0);
-            foldtool(v, m);  // unless the user chose
+            foldtool(v, m, 0);  // unless the user chose
         }
         if (m->tool->name == "task") {
             Json *args = jsonparse(&scratch, m->tool->args).root;
@@ -3155,7 +3227,7 @@ static b32 viewrecord(View *v, Arena scratch, EvRec *r)
             }
         }
         t->ended = 1;
-        foldtool(v, m);  // unless the user chose; its tail goes
+        foldtool(v, m, 1);  // unless the user chose; what shows goes in a moment
     } return 1;
 
     case EV_ASK: {
@@ -4104,8 +4176,9 @@ static MsgLayout *msglayout(View *v, i32 i, Measure *ms, f32 width, f32 scale)
         m->layoutver = m->ver;
         m->layoutgen = c->gen;
         m->layoutw   = width;
-        f32 h = m->layout.h;
-        h = m->collapsed && h>v->peekh ? v->peekh : h;
+        f32 h   = m->layout.h;
+        f32 win = peekwin(v, m);
+        h = m->collapsed && h>win ? win : h;
         if (!m->measured || m->h!=h) {
             v->topsdirty = 1;
         }
@@ -4117,7 +4190,7 @@ static MsgLayout *msglayout(View *v, i32 i, Measure *ms, f32 width, f32 scale)
 
 // Height estimate for a message not yet laid out: its lines, plus its
 // bytes wrapped at a typical character width, at most a tail's window
-// (peekh) for one showing its tail.
+// (peekwin) for one showing its tail.
 static f32 estimate(ViewMsg *m, f32 width, f32 charw, f32 lineh, f32 peekh)
 {
     if ((m->collapsed && !m->peek) || (m->role==VIEW_ASK && !m->text.len)) {
@@ -4166,7 +4239,7 @@ static f64 viewtops(View *v, f32 width, f32 charw, f32 lineh)
             ViewMsg *m = &v->msgs[i];
             if (!m->measured || m->layoutw!=width) {
                 m->measured = 0;
-                m->h = estimate(m, width, charw, lineh, v->peekh);
+                m->h = estimate(m, width, charw, lineh, peekwin(v, m));
             }
             m->top = y;
             if (!msghidden(v, m)) {
@@ -4211,6 +4284,7 @@ static i32 viewfind(View *v, f64 y)
 static void togglemsg(View *v, i32 i)
 {
     ViewMsg *m = &v->msgs[i];
+    unhold(m);  // folded already, but showing: it opens
     m->chosen    = 1;
     m->collapsed = !m->collapsed;
     m->peek      = 0;
@@ -4252,6 +4326,36 @@ static void viewpeekh(View *v, f32 h)
             v->topsdirty = 1;
         }
     }
+}
+
+// Folds that waited (holdfold) and whose moment is past by the clock
+// (now, epoch ms) fold. A moment further off than a hold's whole wait is
+// another computer's clock, ahead: it is cut to a wait from now. Returns
+// the next one's moment, 0 if none waits: perhaps the moment of one a
+// click or a setting took over, which costs a frame.
+static i64 viewsettle(View *v, i64 now)
+{
+    if (!v->holdnext || (now<v->holdnext && v->holdnext-now<=FOLD_HOLD)) {
+        return v->holdnext;
+    }
+    v->holdnext = 0;
+    for (iz i = 0; i < v->msgs.len; i++) {
+        ViewMsg *m = &v->msgs[i];
+        if (!m->holdto) {
+            continue;
+        }
+        m->holdto = m->holdto-now>FOLD_HOLD ? now+FOLD_HOLD : m->holdto;
+        if (now >= m->holdto) {
+            unhold(m);
+            m->peek     = 0;
+            m->measured = 0;
+            m->ver++;
+            v->topsdirty = 1;
+        } else {
+            v->holdnext = v->holdnext && v->holdnext<m->holdto ? v->holdnext : m->holdto;
+        }
+    }
+    return v->holdnext;
 }
 
 // What is at a height in the transcript, as a place in the source that a

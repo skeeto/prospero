@@ -3671,6 +3671,7 @@ GUI_PROMPTS = ("Stream slowly", "Run the tools", "be allowed", "wait for nobody"
                "Write outside as a subagent", "Make undoable changes",
                "Read the big files", "Fail over", "Stream in the background",
                "Stream for the link", "Look at the desktop", "Think slowly",
+               "Count to thirty",
                "Think briefly", "Answer at length", "Write outside for good",
                "Write where the pane granted",
                "Start a desktop subagent", "Type on the desktop as a subagent",
@@ -3969,6 +3970,17 @@ def sc_gui(model, n, req):
             yield S.sleep(0.02)
         yield from text(model, "Thought it through.")
         yield from finish(model)
+    elif "Count to thirty" in prompt:
+        # Thirty lines, open as it runs, past the 24 lines that auto
+        # folds as it ends (in sh and PowerShell alike). Two bursts a
+        # second apart: the reader passes on output at most every 50 ms,
+        # as a read returns, so the second's first read shows the first
+        if step == 0:
+            cmd = ("; ".join(f"echo {i}" for i in range(1, 21)) + "; sleep 1; " +
+                   "; ".join(f"echo {i}" for i in range(21, 31)) + "; sleep 1")
+            yield from tool(model, n, "shell", {"command": cmd, "timeout": 60})
+        else:
+            yield from answer(model, "Counted.")
     elif "Think briefly" in prompt:
         # Reasoning for about 1.5 s, then an answer
         yield S.head()

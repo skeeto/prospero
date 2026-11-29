@@ -4735,7 +4735,7 @@ static f32 drawtail(Gui *g, Arena scratch, ImDrawList *dl, ImDrawListSplitter *s
     }
     sp->SetCurrentChannel(dl, CH_TEXT);
     if (ml->h > h) {
-        f32 fh = h/3;
+        f32 fh = (h<ta->v->peekh ? h : ta->v->peekh)/3;  // a waiting fold may be taller
         u32 c  = bg | IM_COL32_A_MASK;
         u32 cz = bg & ~IM_COL32_A_MASK;
         dl->AddRectFilledMultiColor(v2(at.x, at.y), v2(right, at.y + fh), c, c, cz, cz);
@@ -6281,6 +6281,14 @@ static void drawtranscript(Gui *g)
     v->head  = head;
     v->gap   = 6*sc;
     viewpeekh(v, (f32)(g->taillines ? g->taillines : 8) * fm.lineh);
+    {
+        // Folds the view made by itself fold once their moment passes
+        i64 nowms = os_time(g->os);
+        i64 next  = viewsettle(v, nowms);
+        if (next) {
+            schedat(&g->sched, g->sched.now + (next - nowms)*1000 + 1000, DUE_CLOCK);
+        }
+    }
     f32 thumbw = (f32)IMG_THUMBW*sc<width ? (f32)IMG_THUMBW*sc : width;
     f32 thumbh = (f32)IMG_THUMBH*sc;
     if (v->thumbw!=thumbw || v->thumbh!=thumbh || v->thumbpad!=pad/2 ||

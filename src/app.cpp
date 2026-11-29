@@ -15483,7 +15483,11 @@ enum : i32 {
     CHK_THINKOPEN,
     CHK_THINKSTAYS,
     CHK_THINKTAIL,
+    CHK_TAILHELD,
     CHK_TAILDONE,
+    CHK_CMDOPEN,
+    CHK_CMDHELD,
+    CHK_CMDFOLDED,
     CHK_THINKREFOLD,
     CHK_COPYBTN,
     CHK_RUNBTN,       // the aimed code block's Run button shows, enabled
@@ -15935,7 +15939,11 @@ static Str chknames[] = {
     "open: the reasoning streams open",
     "open: the committed reasoning stays open",
     "tail: streaming reasoning shows its last lines in a window under its header",
-    "tail: its tail went as the answer began, leaving it folded",
+    "tail: as the answer began, its tail stayed a moment, as tall",
+    "tail: then its tail went, leaving it folded",
+    "auto: a running command's output shows open",
+    "auto: as it ended, long, it stayed a moment as tall",
+    "auto: then it folded",
     "fold again: reasoning folded, but for what the user opened",
     "a code block shows its Copy button while the mouse is over it",
     "a shell's code block shows its Run button, enabled, while the mouse is over it",
@@ -16226,6 +16234,7 @@ enum : i32 {
     W_SHOT,       // the Screenshot window's image came, or failed
     W_THINKING,   // the session shown streams reasoning
     W_THINKSTALL, // and has had none for a while
+    W_TOOLENDED,  // the session shown's last tool row ended
     W_TURNS,      // the session shown is idle after dx turns
     W_EDITED,     // no editor runs, nor a plan read again it left
     W_PLANREAD,   // the editor exited, and its plan waits to be read
@@ -16296,7 +16305,7 @@ static Str waitnames[] = {
     "the window to come back", "a background host", "the remote host",
     "the link to drop", "the remote to close", "the output", "a file",
     "the includes", "the thumbnails", "the screenshot", "reasoning",
-    "a pause in reasoning", "turns", "the editor", "the plan to be read again", "a note",
+    "a pause in reasoning", "a tool to end", "turns", "the editor", "the plan to be read again", "a note",
     "a change to the session", "a compaction card",
     "a named item", "a launch to hand off", "the import", "the export",
     "the plan", "the menu's pick", "the drafts kept", "the offer to deploy",
@@ -17198,7 +17207,8 @@ static DriveOp m3ops[] = {
     {OP_MOVE, T_EMPTY, 0, 0, 300, ""},
     {OP_CHECK, CHK_THINKSTAYS, 0, 0, 0, ""},
     // Tail: folded, but its last lines show in a window under its header
-    // while it streams, through a pause too; gone once the answer begins
+    // while it streams, through a pause too; gone a moment after the
+    // answer begins (FOLD_HOLD), which ends the turn at once
     {OP_THINKING, 0, THINK_TAIL, 0, 0, ""},
     {OP_PROMPT, 0, 0, 0, 0, "Think slowly."},
     {OP_WAIT, W_THINKSTALL, 0, 0, 10000, ""},
@@ -17206,10 +17216,24 @@ static DriveOp m3ops[] = {
     {OP_CHECK, CHK_THINKTAIL, 0, 0, 0, ""},
     {OP_SHOT, 0, 0, 0, 300, "17-tail"},
     {OP_WAIT, W_IDLE, 0, 0, 20000, ""},
-    {OP_MOVE, T_EMPTY, 0, 0, 300, ""},
+    {OP_CHECK, CHK_TAILHELD, 0, 0, 0, ""},
+    {OP_MOVE, T_EMPTY, 0, 0, 1500, ""},
     {OP_CHECK, CHK_TAILDONE, 0, 0, 0, ""},
     {OP_THINKING, 0, THINK_FOLD, 0, 500, ""},
     {OP_CHECK, CHK_THINKREFOLD, 0, 0, 0, ""},
+    // A fold the transcript makes by itself waits a moment: a command's
+    // output, open as it runs, past 24 lines as it ends (tools = auto),
+    // stays as tall for a second, then folds
+    {OP_PROMPT, 0, 0, 0, 0, "Count to thirty."},
+    {OP_WAIT, W_TOOL, 0, 0, 10000, ""},
+    {OP_MOVE, T_EMPTY, 0, 0, 1500, ""},  // into its second burst
+    {OP_CHECK, CHK_CMDOPEN, 0, 0, 0, ""},
+    {OP_WAIT, W_TOOLENDED, 0, 0, 10000, ""},
+    {OP_CHECK, CHK_CMDHELD, 0, 0, 0, ""},
+    {OP_SHOT, 0, 0, 0, 0, "17-held"},
+    {OP_WAIT, W_SAID, 0, 0, 10000, "Counted."},
+    {OP_MOVE, T_EMPTY, 0, 0, 1500, ""},
+    {OP_CHECK, CHK_CMDFOLDED, 0, 0, 0, ""},
     // The transcript's M8 parts, over what the turns so far made. A code
     // block's Copy, shown while the mouse is over it: the code byte for
     // byte, then "Copied" until its deadline, and little else drawn
@@ -27110,6 +27134,10 @@ static b32 drivewaitdone(Gui *g)
         return g->sess && thinking(v) && (v->thinking==THINK_HIDE || g->thinkcount>0);
     case W_THINKSTALL:
         return g->sess && thinking(v) && os_time(g->os)-v->lastdata>=700;
+    case W_TOOLENDED: {
+        ViewMsg *m = lastof(v, VIEW_TOOL);
+        return g->sess && m && m->tool->ended;
+    }
     case W_TURNS:
         return g->sess && !v->busy && v->turn>=(i32)g->ops[g->drivepc-1].dx;
     case W_EDITED:
@@ -28058,6 +28086,52 @@ static b32 drivecheck(Gui *g, i32 chk)
         print(&b, (i64)v->peekh);
         guilog(g, finish(&b));
         return ok;
+    }
+    case CHK_TAILHELD: {
+        // Committed, its fold waiting, still the window it was
+        ViewMsg *m  = lastthink(v);
+        i64      in = m && m->holdto ? os_time(g->os) - (m->holdto - FOLD_HOLD) : -1;
+        b32      ok = m && !m->prov && !v->busy && m->collapsed && m->peek && m->holdto &&
+                      m->measured && m->h>0 && m->h==m->holdh && m->h>v->peekh-0.5f &&
+                      m->h<=v->peekh+0.5f && g->tailsdrawn>0 && g->tailh==m->h;
+        Arena    a = g->frame;
+        Buf      b(&a, 96);
+        print(&b, "drive: reasoning's waiting fold: ");
+        print(&b, (i64)(m ? m->h : -1));
+        print(&b, " px, ");
+        print(&b, in);
+        print(&b, " ms in");
+        guilog(g, finish(&b));
+        return ok;
+    }
+    case CHK_CMDOPEN: {
+        // Its first burst of 20 lines at least, taller than a tail
+        ViewMsg *m = lastof(v, VIEW_TOOL);
+        return m && m->tool->name=="shell" && m->tool->status==VTOOL_RUNNING &&
+               !m->collapsed && m->nl>20 && m->measured && m->h>v->peekh;
+    }
+    case CHK_CMDHELD: {
+        // Folded, but still as tall as it was open: taller than a tail
+        ViewMsg *m  = lastof(v, VIEW_TOOL);
+        i64      in = m && m->holdto ? os_time(g->os) - (m->holdto - FOLD_HOLD) : -1;
+        b32      ok = m && m->tool->ended && m->collapsed && m->peek && m->holdto &&
+                      m->measured && m->h==m->holdh && m->h>v->peekh &&
+                      m->layout.h>=m->h && g->tailsdrawn>0;
+        Arena    a = g->frame;
+        Buf      b(&a, 96);
+        print(&b, "drive: a command's waiting fold: ");
+        print(&b, (i64)(m ? m->h : -1));
+        print(&b, " of ");
+        print(&b, (i64)(m ? m->layout.h : -1));
+        print(&b, " px, ");
+        print(&b, in);
+        print(&b, " ms in");
+        guilog(g, finish(&b));
+        return ok;
+    }
+    case CHK_CMDFOLDED: {
+        ViewMsg *m = lastof(v, VIEW_TOOL);
+        return m && m->tool->ended && m->collapsed && !m->peek && !m->holdto && m->h==0;
     }
     case CHK_TAILDONE: {
         ViewMsg *m = lastthink(v);

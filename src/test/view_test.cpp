@@ -2064,7 +2064,8 @@ static void test_viewthinking(Test *t)
     }
 
     // Tail: reasoning shows its tail while it is the stream, as tall as
-    // its text up to the window, and folds once the answer begins. The
+    // its text up to the window, and folds a moment after the answer
+    // begins, as tall as it was meanwhile, through its commit. The
     // session's toggle opens it and gives it back. Ctrl+click (viewpeek)
     // tails one that streams, or folds its tail, under any setting, and
     // leaves one that doesn't alone.
@@ -2092,10 +2093,57 @@ static void test_viewthinking(Test *t)
         viewshowthink(v, 0);
         expect(t, "tail.back", thinkshow(&a, v), "t~ 24/10 1;");
         apply(v, a, d3);
-        expect(t, "tail.answer", thinkshow(&a, v), "f~ 24/10 1;");
+        expect(t, "tail.answer", thinkshow(&a, v), "t~ 24/10 1;");
         msglayout(v, 1, &ms, 400, 1);
-        expect(t, "tail.folded", istr(&a, (i64)v->msgs[1].h), "0");
+        expect(t, "tail.waits", istr(&a, (i64)v->msgs[1].h), "30");
         expect(t, "tail.notlive", istr(&a, viewpeek(v, 1)), "0");
+        expect(t, "tail.next", istr(&a, viewsettle(v, 5999)), "6000");
+        expect(t, "tail.waiting", thinkshow(&a, v), "t~ 24/10 1;");
+        apply(v, a, done);
+        expect(t, "tail.committed", thinkshow(&a, v), "t 11/3 1;");
+        expect(t, "tail.settled", istr(&a, viewsettle(v, 6000)), "0");
+        expect(t, "tail.folded", thinkshow(&a, v), "f 11/3 1;");
+        msglayout(v, 1, &ms, 400, 1);
+        expect(t, "tail.gone", istr(&a, (i64)v->msgs[1].h), "0");
+    }
+
+    // A tail's waiting fold: a setting folds it at once, as does a record
+    // with no time, and a click opens it
+    {
+        Arena a = perm;
+        View *v = testview(&a);
+        viewthink(v, THINK_TAIL);
+        viewpeekh(v, 30);
+        Str rs[] = {user, turn, att, d1, d2};
+        for (iz i = 0; i < countof(rs); i++) apply(v, a, rs[i]);
+        viewtops(v, 400, 10, 10);
+        apply(v, a, d3);
+        expect(t, "tailhold.waits", thinkshow(&a, v), "t~ 11/3 3;");
+        viewthink(v, THINK_FOLD);
+        expect(t, "tailhold.setting", thinkshow(&a, v), "f~ 11/3 3;");
+        viewsettle(v, 6000);
+        expect(t, "tailhold.none", thinkshow(&a, v), "f~ 11/3 3;");
+
+        a = perm;
+        v = testview(&a);
+        viewthink(v, THINK_TAIL);
+        viewpeekh(v, 30);
+        for (iz i = 0; i < countof(rs); i++) apply(v, a, rs[i]);
+        viewtops(v, 400, 10, 10);
+        apply(v, a, R"({"sid":"s","ts":0,"ev":"delta","turn":1,"attempt":1,"kind":"text","text":"Hi"})");
+        expect(t, "tailhold.notime", thinkshow(&a, v), "f~ 11/3 3;");
+
+        a = perm;
+        v = testview(&a);
+        viewthink(v, THINK_TAIL);
+        viewpeekh(v, 30);
+        for (iz i = 0; i < countof(rs); i++) apply(v, a, rs[i]);
+        viewtops(v, 400, 10, 10);
+        apply(v, a, d3);
+        togglemsg(v, 1);
+        expect(t, "tailhold.click", thinkshow(&a, v), "o*~ 11/3 3;");
+        viewsettle(v, 6000);
+        expect(t, "tailhold.clicked", thinkshow(&a, v), "o*~ 11/3 3;");
     }
     {
         Arena a = perm;
@@ -2283,6 +2331,72 @@ static void test_viewtranscript(Test *t)
         expect(t, "peek.running", foldshow(&a, v), "f;f;t*;o;");
         apply(v, a, end2);
         expect(t, "peek.endedtool", foldshow(&a, v), "f;f;f*;o;");
+    }
+
+    // A fold the view makes by itself as a call ends waits a moment, the
+    // row as tall as it was drawn: a long output under auto, a job's
+    // start, a tail's end. A click opens one at once and a toggle folds
+    // one at once. A moment further off than a whole wait, another
+    // computer's clock, is cut to a wait from now.
+    {
+        Str end2t = R"({"sid":"s","seq":8,"ts":2000,"ev":"tool.end","call":"c2","status":"ok","text":)"
+                    R"("1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n13\n14\n15\n16\n17\n18\n19\n20\n21\n22\n23\n24\n25\n26\n"})";
+        Str job3  = R"({"sid":"s","seq":9,"ts":2500,"ev":"tool.end","call":"c3","status":"ok",)"
+                    R"("job":1,"text":"Moved to the background as job 1."})";
+        Str ahead = R"({"sid":"s","seq":8,"ts":100000,"ev":"tool.end","call":"c2","status":"ok","text":)"
+                    R"("1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n13\n14\n15\n16\n17\n18\n19\n20\n21\n22\n23\n24\n25\n26\n"})";
+        Arena a = perm;
+        View *v = testview(&a);
+        for (iz i = 0; i < countof(recs); i++) apply(v, a, recs[i]);
+        viewtops(v, 400, 10, 10);  // as drawn, each as tall as it is
+        f32 h0 = v->msgs[3].h;
+        apply(v, a, end2t);
+        expect(t, "hold.long", foldshow(&a, v), "f;f;t;o;");
+        viewtops(v, 400, 10, 10);
+        expect(t, "hold.height", istr(&a, v->msgs[3].h==h0 && h0>0), "1");
+        apply(v, a, job3);
+        expect(t, "hold.job", foldshow(&a, v), "f;f;t;t;");
+        expect(t, "hold.next", istr(&a, viewsettle(v, 2999)), "3000");
+        expect(t, "hold.waiting", foldshow(&a, v), "f;f;t;t;");
+        expect(t, "hold.then", istr(&a, viewsettle(v, 3000)), "3500");
+        expect(t, "hold.first", foldshow(&a, v), "f;f;f;t;");
+        expect(t, "hold.last", istr(&a, viewsettle(v, 3500)), "0");
+        expect(t, "hold.done", foldshow(&a, v), "f;f;f;f;");
+        viewtops(v, 400, 10, 10);
+        expect(t, "hold.gone", istr(&a, (i64)v->msgs[3].h), "0");
+
+        a = perm;
+        v = testview(&a);
+        for (iz i = 0; i < countof(recs); i++) apply(v, a, recs[i]);
+        viewtops(v, 400, 10, 10);
+        apply(v, a, end2t);
+        apply(v, a, job3);
+        togglemsg(v, 3);
+        expect(t, "hold.click", foldshow(&a, v), "f;f;o*;t;");
+        viewfoldshell(v, 1);
+        expect(t, "hold.toggle", foldshow(&a, v), "f;f;o*;f;");
+        viewsettle(v, 4000);
+        expect(t, "hold.cancelled", foldshow(&a, v), "f;f;o*;f;");
+        viewfoldshell(v, 0);
+        expect(t, "hold.toggleoff", foldshow(&a, v), "f;f;o*;f;");
+
+        a = perm;
+        v = testview(&a);
+        viewtools(v, TOOLS_TAIL);
+        viewpeekh(v, 30);
+        for (iz i = 0; i < countof(recs); i++) apply(v, a, recs[i]);
+        viewtops(v, 400, 10, 10);
+        apply(v, a, end2t);
+        expect(t, "hold.tail", istr(&a, v->msgs[3].holdto), "3000");
+        viewsettle(v, 3000);
+        expect(t, "hold.tailended", foldshow(&a, v), "f;f;f;t;");
+
+        a = perm;
+        v = testview(&a);
+        for (iz i = 0; i < countof(recs); i++) apply(v, a, recs[i]);
+        viewtops(v, 400, 10, 10);
+        apply(v, a, ahead);
+        expect(t, "hold.ahead", istr(&a, viewsettle(v, 2000)), "3000");
     }
 
     // The Shell output toggle folds grep's rows too, short ones as well,

@@ -455,7 +455,11 @@ and are asked to test their work, which a small model needs.
   folds, but while it streams its last lines show in a window under its
   header, the newest always in view, and a running command's output does
   the same under `tools` (otherwise `tail` folds tools as `auto` does).
-  Once the reasoning ends, or the command, only the header is left.
+  Once the reasoning ends, or the command, only the header is left,
+  after a second in which the window stays as it was. Every fold the
+  transcript makes by itself waits that second: `auto` folding a
+  command's long output as it ends, or a command moved to the
+  background. A click opens or folds at once.
 - **[`[ui] tail_lines`](settings:ui#tail_lines)**: how many lines that
   window holds, 2 to 40 (8 by default).
 - **`[ui] count`**: whether folded reasoning's line counts `words` (the
