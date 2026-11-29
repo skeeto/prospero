@@ -89,7 +89,9 @@
 //
 // Locks: each session's directory has a lock file, held while a process
 // has the session open. A second process opens it read-only: it replays
-// and lists, but refuses anything that would write.
+// and lists, but refuses anything that would write. While open, it
+// follows the log for what the holder writes, and says when the holder
+// lets go (released), after which an open takes it over (logtail).
 //
 // Files of this machine for a frontend (fs.read, fs.stat and dir) are
 // read on fswork.cpp's workers, never on this thread, so that a dead
@@ -133,6 +135,7 @@ enum : i64 {
     SSE_MAX      = sizeof(void *)==8 ? 16 << 20 : 4 << 20,
     QUIT_WAIT    = 5*SEC,         // for turns to end after quit
     LIVE_EVERY   = 1*SEC,         // live records while a request runs
+    TAIL_EVERY   = 1*SEC,         // a read-only session's log read again
     TITLE_MAX    = 60,            // code points
     RENAME_MAX   = 120,           // code points of a title from the user
     GROUP_MAX    = 120,           // bytes of a group's name
@@ -202,6 +205,7 @@ enum : i32 {
     T_PARK,      // idle so long: free its memory
     T_DESK,      // the desktop helper's answer is due
     T_RELAY,     // no computer relayed its calls in time: the turn ends
+    T_TAIL,      // read-only: what its holder logged since (logtail)
     T_COUNT,
 };
 
@@ -854,6 +858,9 @@ struct Session {
     iz           lock;       // os_lockfile handle, -1 if not held
     b32          readonly;   // another process holds the lock, or kept
     Str          kept;       // the container it ran in, gone (ctrkeep)
+    i64          tailoff;    // read-only: its log read up to here (logtail)
+    b32          tailing;    // read-only and open: its log is followed
+    b32          tailfree;   // the holder let go, told so (released)
     b32          attended;   // a frontend that can answer asks has it open
     Slice<Msg>   history;
     i32          state;
@@ -18600,7 +18607,7 @@ static void endturn(Session *s, Arena scratch, Str why, Str err)
     deskstop(s);
     cool(s);  // no next step to keep it for
     for (i32 t = 0; t < T_COUNT; t++) {
-        if (t != T_JOBS) {
+        if (t!=T_JOBS && t!=T_TAIL) {
             disarm(s, t);  // jobs outlive turns
         }
     }
@@ -22073,7 +22080,7 @@ static b32 parkable(Session *s)
     }
     return !busy(s) && !s->intask && !s->notices.len && !s->queued.len &&
            !s->steers.len && !s->http && !s->ctl && s->slot==SLOT_NONE &&
-           !skillfetching(s) && !s->e->quitting;
+           !skillfetching(s) && !s->tailing && !s->e->quitting;
 }
 
 static void park(Engine *e, Session *s)
@@ -23555,6 +23562,7 @@ static Session *loadsession(Engine *e, Arena scratch, Str sid, Str model,
     Replay rp    = logreplay(e->os, &lines, scratch, path, s->sid, 0, LOG_MAX);
     if (s->readonly) {
         s->log.seq = rp.last;
+        s->tailoff = rp.end;
         *firstnew  = rp.last;
     }
     Str     storedmodel = {};
@@ -24084,6 +24092,17 @@ static void cmdopen(Engine *e, Arena scratch, i64 id, Json *j)
     Replay rp    = logreplay(e->os, &lines, scratch, path, s->sid, from, LOG_MAX);
     for (iz i = 0; i < rp.lines.len; i++) {
         emit(e, rp.lines[i]);
+    }
+    if (s->readonly && !s->kept.len) {
+        // Followed from where this replay ends (logtail)
+        if (rp.ok && rp.last>s->log.seq) {
+            s->log.seq = rp.last;
+            s->tailoff = rp.end;
+        }
+        if (!s->tailing) {
+            s->tailing = 1;
+            arm(s, T_TAIL, TAIL_EVERY);
+        }
     }
     Json *att = jsonget(j, "attended");
     if (att->type != JSON_MISSING) {
@@ -29153,6 +29172,8 @@ static void command(Engine *e, Arena scratch, Str line)
         reply(e, scratch, id, 1, {}, sid);
         s->attended = 0;
         s->forget   = jsonflag(jsonget(j, "forget"), 0);
+        s->tailing  = 0;
+        disarm(s, T_TAIL);
         if (!s->readonly) {
             s->closed = 1;
             stopjobs(s, scratch, 0);
@@ -29513,6 +29534,41 @@ static void onrecord(Engine *e, Arena scratch, Record r)
     }
 }
 
+// T_TAIL: a session open read-only, which another process holds, shows
+// what that process logs, a second late at most: what its log gained
+// since it was read goes to the frontends as the records they are, and
+// once the holder lets go, a released record says so, after what it
+// logged last, so that a frontend may open the session again for real
+// (cmdopen). The lock is probed only while held, since os_lockheld
+// takes it for a moment when it is free, which could make the holder's
+// own open fail. A record logged since means a holder again.
+static void logtail(Session *s, Arena scratch)
+{
+    Engine *e     = s->e;
+    Str     lock  = lockpath(&scratch, s);
+    b32     letgo = !s->tailfree && !os_lockheld(e->os, scratch, lock);
+    Str     path  = join(&scratch, s->dir, "events.jsonl");
+    Arena   a     = newarena(e->replay);
+    Replay  rp    = logreplayat(e->os, &a, scratch, path, s->sid, s->log.seq,
+                                s->tailoff, LOG_MAX);
+    if (rp.ok) {
+        s->tailoff = rp.end;
+        for (iz i = 0; i < rp.lines.len; i++) {
+            emit(e, rp.lines[i]);
+        }
+        if (rp.last > s->log.seq) {
+            s->log.seq  = rp.last;
+            s->tailfree = 0;
+        }
+    }
+    if (letgo) {
+        s->tailfree = 1;
+        Buf   b(&scratch, 256);
+        EvOut w = evbegin(&b, s->sid, 0, os_time(e->os), EV_RELEASED);
+        emit(e, evend(&w));
+    }
+}
+
 static void ontimer(Session *s, Arena scratch, i32 t)
 {
     Engine *e = s->e;
@@ -29617,6 +29673,12 @@ static void ontimer(Session *s, Arena scratch, i32 t)
     case T_LIVE:
         live(s);
         arm(s, T_LIVE, LIVE_EVERY);
+        return;
+    case T_TAIL:
+        logtail(s, scratch);
+        if (s->tailing) {
+            arm(s, T_TAIL, TAIL_EVERY);
+        }
         return;
     case T_TASK:
         taskflush(s, scratch);

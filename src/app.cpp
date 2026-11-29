@@ -632,6 +632,7 @@ struct GuiSession {
     View        *sizeview;  // a new text size puts back sizeat in this
     Anchor       sizeat;    //   view when next drawn (fontsize), else null
     b32          readonly;  // another process holds it: replayed only
+    b32          released;  // and has let go of it since: open it again
     Str          kept;      // or the container it ran in, gone (ctrkeep)
     b32          listed;    // in the latest sessions list
     b32          locked;    // listed as open in another process
@@ -5815,6 +5816,7 @@ static void movesess(Gui *g, GuiSession *s, GuiHost *to)
     }
     s->host     = to;
     s->readonly = 0;
+    s->released = 0;
     s->kept     = {};
     s->locked   = 0;
     s->openid   = 0;
@@ -7308,6 +7310,7 @@ static void onreply(Gui *g, GuiHost *h, Arena scratch, EvRec *r, Str line)
             return;
         }
         s->readonly = jsonint(jsonget(j, "readonly"), 0) != 0;
+        s->released = 0;
         Str kept    = jsonstr(jsonget(j, "kept"));
         if (kept != s->kept) {
             s->kept = clone(&g->perm, kept);
@@ -9124,6 +9127,15 @@ static b32 guiapply(Gui *g, GuiHost *h, Arena a, EvRec *r, Str line)
     case EV_RELIST:
         h->relist = 1;  // as a subagent's container's sessions, kept
         return 1;
+    case EV_RELEASED: {
+        // The process holding a read-only session let go: the banner
+        // offers to take it over, and the list shows it unlocked
+        GuiSession *s = findsess(g, h, r->sid);
+        if (s && s->readonly) {
+            s->released = 1;
+            h->relist   = 1;
+        }
+    } return 1;
     case EV_TERM:
     case EV_TERMEND:
     case EV_TERMBUSY:

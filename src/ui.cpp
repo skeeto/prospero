@@ -6168,9 +6168,15 @@ static void drawtranscript(Gui *g)
     } else if (gs->readonly) {
         g->bannershown = 1;
         ImGui::PushStyleColor(ImGuiCol_Text, g->pal->amber);
-        ImGui::TextWrapped("Read-only: another Prospero process has this "
-                           "session open. Its changes show after it lets go "
-                           "and the session is opened again.");
+        if (gs->released) {
+            ImGui::TextWrapped("Read-only: the other Prospero process has let "
+                               "go of this session. Open it again to take it "
+                               "over.");
+        } else {
+            ImGui::TextWrapped("Read-only: another Prospero process has this "
+                               "session open. Its changes show here as it "
+                               "makes them.");
+        }
         ImGui::PopStyleColor();
         if (ImGui::Button("Open again")) {
             guiopen(g, gs);

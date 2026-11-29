@@ -82,6 +82,7 @@ enum : i32 {
     EV_TERM,      // a terminal's output (ptyhost.cpp)
     EV_TERMEND,   // a terminal's shell exited, its output all sent
     EV_TERMBUSY,  // a job of the shell's has the terminal, or no longer
+    EV_RELEASED,  // a session open read-only: its holder let go of it
     EV_COUNT,
 };
 
@@ -154,6 +155,7 @@ static EvInfo evinfo[] = {
     {"term",       0, 0},
     {"term.end",   0, 0},
     {"term.busy",  0, 0},
+    {"released",   0, 0},
 };
 static_assert(countof(evinfo) == EV_COUNT);
 

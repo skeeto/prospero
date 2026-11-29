@@ -5333,6 +5333,51 @@ def readonly(t):
             t.check(rc == 0, f"headless exit {rc}")
 
 
+@scenario(bound=20)
+def readonly_tail(t):
+    """A session open read-only follows what its holder logs (#115): the
+    holder's next turn reaches the reader, each record once and in order,
+    without a command. Once the holder lets go, a released record comes,
+    after what it logged last, and an open then takes it over."""
+    a = t.headless()
+    b = None
+    try:
+        sid = a.call("new", cwd=t.work, model=t.model, endpoint="fake", attended=1)["sid"]
+        a.send("prompt", sid=sid, text="first")
+        a.wait(lambda e: e.get("ev") == "turn.end" and e.get("sid") == sid)
+        b = t.headless()
+        r = b.call("open", sid=sid)
+        t.check(r.get("ok") == 1 and r.get("readonly") == 1, f"read-only: {r}")
+
+        def seqs(h):
+            return [e["seq"] for e in h.events if e.get("sid") == sid and e.get("seq")]
+
+        a.send("prompt", sid=sid, text="second")
+        b.wait(lambda e: e.get("ev") == "turn.end" and e.get("sid") == sid
+               and e.get("turn") == 2, timeout=10)
+        t.check(seqs(b) == seqs(a), f"the reader has the log: {seqs(b)} vs {seqs(a)}")
+        t.check(not b.all("released", sid), "not released while held")
+
+        t.check(a.close() == 0, "the holder exits")
+        rel = b.wait(lambda e: e.get("ev") == "released" and e.get("sid") == sid,
+                     timeout=10)
+        t.check(rel.get("seq", 0) == 0, f"transient: {rel}")
+        t.check(seqs(b) == seqs(a), f"all of it before: {seqs(b)} vs {seqs(a)}")
+        r = b.call("open", sid=sid)
+        t.check(r.get("ok") == 1 and r.get("readonly") == 0, f"taken over: {r}")
+        r = b.call("prompt", sid=sid, text="third")
+        t.check(r.get("ok") == 1, f"prompt accepted: {r}")
+        b.wait(lambda e: e.get("ev") == "turn.end" and e.get("sid") == sid
+               and e.get("turn") == 3)
+        n = len(b.all("released", sid))
+        t.check(n == 1, f"released once: {n}")
+    finally:
+        a.close()
+        if b:
+            rc = b.close()
+            t.check(rc == 0, f"headless exit {rc}")
+
+
 def keptlog(sid, kept):
     """A container subagent's log as ctrkeep leaves it: Linux's paths, a
     relayed endpoint, its parent on this host, and kept if marked."""

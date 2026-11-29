@@ -4251,14 +4251,16 @@ def sc_gui(model, n, req):
         # Reasoning of 5 MiB, never repeating itself, collapsed once
         # committed: its record is too big for any mailbox on the way to
         # the GUI, so opening the session overflows and resyncs. Then a
-        # command that runs until the holder quits, so that the GUI shows
-        # a turn running in another process.
+        # write outside, whose ask has no deadline (tests/gui.py), so that
+        # the GUI shows a turn running in another process, which logs
+        # nothing more until the holder quits: the GUI follows that log.
         yield S.head()
         for i in range(50):
             part = "".join(f"r{i}x{j} " for j in range(12000))
             yield S.data(chunk(model, {"reasoning_content": part}))
         yield from text(model, "Holding.")
-        yield from call(model, 0, f"call_{n}", "shell", {"command": "sleep 600"})
+        yield from call(model, 0, f"call_{n}", "write", {"path": "../gui-hold.txt",
+                                                        "content": "held\n"})
         yield from finish(model, "tool_calls")
     elif "Hold me" in prompt:
         yield from answer(model, "Let go.")

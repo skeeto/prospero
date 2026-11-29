@@ -892,9 +892,10 @@ class Remote:
 def makesessions(host, ini, state, work):
     """Two sessions for the GUI to find: "Say hello." run and closed, and
     "Hold me" held open by a headless engine, which is returned, its
-    turn running a command until the holder quits. Its record of 5 MiB
-    is too big for any mailbox, the holder's own too, so the command's
-    start may show only in its log."""
+    turn waiting on an ask with no deadline until the holder quits, so
+    that its log, which the GUI follows, stays as it is meanwhile. Its
+    record of 5 MiB is too big for any mailbox, the holder's own too, so
+    the ask may show only in its log."""
     p = host.popen(["run", "-C", work, "-c", ini, "--state", state, "Say hello."])
     p.communicate(timeout=60)
     if isinstance(host, Local):
@@ -911,20 +912,24 @@ def makesessions(host, ini, state, work):
                            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
         shots = r.stdout.count('"image":"out/')
         print(f"the desktop session: exit {r.returncode}, {shots} screenshots", flush=True)
-    holder = host.popen(["--headless", "--state", state, "-c", ini], stdin=True)
-    cmd = {"cmd": "new", "id": 1, "cwd": work, "prompt": "Hold me: say hello."}
+    hold = host.path("hold.ini")
+    host.write(hold, (host.read(ini) or "") +
+               "\n# The holder's ask waits for good\n[guard]\nask_timeout = 0\n")
+    holder = host.popen(["--headless", "--state", state, "-c", hold], stdin=True)
+    cmd = {"cmd": "new", "id": 1, "cwd": work, "prompt": "Hold me: say hello.",
+           "attended": 1}
     holder.stdin.write(json.dumps(cmd) + "\n")
     holder.stdin.flush()
     sid = None
     for line in holder.stdout:
         if sid is None and '"ev":"reply"' in line:
             sid = json.loads(line).get("sid")
-        if '"ev":"tool.start"' in line:
+        if '"ev":"ask"' in line:
             break
         if '"ev":"overflow"' in line and sid:
             log = host.path("state", "sessions", sid, "events.jsonl")
             deadline = time.monotonic() + 60
-            while time.monotonic() < deadline and '"ev":"tool.start"' not in (host.read(log) or ""):
+            while time.monotonic() < deadline and '"ev":"ask"' not in (host.read(log) or ""):
                 time.sleep(0.5)
             break
     # Its output must keep flowing, or it would block writing it
