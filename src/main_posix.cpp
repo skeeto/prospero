@@ -1345,6 +1345,7 @@ static b32 sendsignal(i64 id, i32 sig, b32 group)
 
 enum : iz {
     PROC_TAILMAX  = 1<<12,
+    PROC_TAILUS   = 50000,         // a tail at most this often
     PROC_BUFLEN   = 1<<16,
     PROC_QUEUEMAX = (iz)64 << 20,  // bytes waiting for a child's input
 };
@@ -1417,12 +1418,41 @@ static void put32(u8 *dst, i32 v)
     __builtin_memcpy(dst, &v, 4);
 }
 
+// The output's last bytes so far, as PROC_TAIL.
+static void posttail(Proc *p)
+{
+    iz len = p->total<PROC_TAILMAX ? (iz)p->total : PROC_TAILMAX;
+    put64(p->msg, p->total);
+    for (iz i = 0; i < len; i++) {
+        p->msg[8+i] = p->tail[(p->tailpos - len + i) & (PROC_TAILMAX-1)];
+    }
+    mailpost(p->mbox, PROC_TAIL, p->id, {p->msg, 8+len}, 0);
+}
+
+// The reader of a child's output: to its file, and its tail to the
+// mailbox at most every PROC_TAILUS. Output read within that of the
+// last tail is owed: it goes once the time is up if nothing more comes
+// meanwhile, so that a command gone quiet shows its last lines.
 static void procreader(void *arg)
 {
     Proc *p    = (Proc *)arg;
     i64   last = 0;
     b32   kept = 1;  // still writing to the file
+    b32   owed = 0;  // read since the last tail
     for (;;) {
+        if (owed) {
+            i64           left = last + PROC_TAILUS - monotonic();
+            struct pollfd pf   = {p->outfd, POLLIN, 0};
+            i32           r    = poll(&pf, 1, left>0 ? (i32)((left+999)/1000) : 0);
+            if (r<0 && errno==EINTR) {
+                continue;
+            } else if (r == 0) {
+                last = monotonic();
+                owed = 0;
+                posttail(p);
+                continue;
+            }
+        }
         iz n = read(p->outfd, p->buf, PROC_BUFLEN);
         if (n<0 && errno==EINTR) {
             continue;
@@ -1449,14 +1479,10 @@ static void procreader(void *arg)
             p->tail[p->tailpos++ & (PROC_TAILMAX-1)] = p->buf[i];
         }
         i64 now = monotonic();
-        if (now-last >= 50000) {
+        owed = now-last < PROC_TAILUS;
+        if (!owed) {
             last = now;
-            iz len = p->total<PROC_TAILMAX ? (iz)p->total : PROC_TAILMAX;
-            put64(p->msg, p->total);
-            for (iz i = 0; i < len; i++) {
-                p->msg[8+i] = p->tail[(p->tailpos - len + i) & (PROC_TAILMAX-1)];
-            }
-            mailpost(p->mbox, PROC_TAIL, p->id, {p->msg, 8+len}, 0);
+            posttail(p);
         }
     }
     close(p->outfd);

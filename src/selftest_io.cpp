@@ -18,6 +18,7 @@ struct ProcWatch {
     b32 limit;
     i32 tails;
     i64 sofar;   // output bytes, as the last PROC_TAIL counted them
+    i64 tailat;  // and when it came, ticks
     i64 data;    // PROC_DATA bytes, and their hash in order
     u64 hash;
     Buf keep;    // PROC_DATA bytes, if given room
@@ -48,7 +49,8 @@ static b32 procwatch(Os *os, Mailbox *mb, u64 id, ProcWatch *w, i32 ms)
             i64 now = os_ticks(os);
             switch (r.type) {
             case PROC_TAIL:  w->tails++;
-                             w->sofar = get64(r.data);                       break;
+                             w->sofar  = get64(r.data);
+                             w->tailat = now;                                break;
             case PROC_LIMIT: w->limit = 1;                                   break;
             case PROC_EXIT:  w->exitat = now;
                              w->code   = get32(r.data);
@@ -132,6 +134,31 @@ static void testspawn(ProcTest *p, Arena scratch)
         check(t, 1, "a missing program fails at once");
     }
     say(os, "spawn done");
+}
+
+// Output that came just after a tail, then nothing for a second: a tail
+// still comes with all of it, soon, not only once the command ends. (The
+// reader passes tails on at most every PROC_TAILUS, so the second line,
+// read within that of the first, is owed until it is up.)
+static void testquiet(ProcTest *p, Arena scratch)
+{
+    Selftest *t   = p->t;
+    Os       *os  = p->os;
+    Str       out = join(&scratch, p->dir, "quiet.log");
+    i64       t0  = os_ticks(os);
+    Proc     *pr  = spawnsh(p, scratch, "echo one; sleep 0.01; echo two; sleep 1", out, 1<<20);
+    if (!check(t, pr!=0, "os_spawn for output, then quiet")) return;
+    ProcWatch w = {};
+    if (check(t, procwatch(os, p->mb, p->id, &w, 10000), "output, then quiet, ends")) {
+        check(t, w.sofar==w.total && w.total>=8, "the last tail counts every byte");
+        check(t, w.tailat && w.exitat-w.tailat>500000,
+              "the last tail comes while it is quiet, not as it ends");
+        report(os, scratch, "the last tail of output, then quiet, after",
+               millis(w.tailat - t0), 0, " ms");
+    }
+    os_kill(os, pr, 1);
+    os_procfree(os, pr);
+    os_remove(os, scratch, out);
 }
 
 // The time the shell takes to pipe 100 MiB into a file itself, with no
@@ -1371,6 +1398,7 @@ static void testprocs(Selftest *t, Arena *perm, Arena scratch, Str dir)
         return;
     }
     testspawn(p, scratch);
+    testquiet(p, scratch);
     testbulk(p, scratch);
     testholder(p, scratch);
     testletgo(p, scratch);

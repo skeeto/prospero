@@ -3971,13 +3971,11 @@ def sc_gui(model, n, req):
         yield from text(model, "Thought it through.")
         yield from finish(model)
     elif "Count to thirty" in prompt:
-        # Thirty lines, open as it runs, past the 24 lines that auto
-        # folds as it ends (in sh and PowerShell alike). Two bursts a
-        # second apart: the reader passes on output at most every 50 ms,
-        # as a read returns, so the second's first read shows the first
+        # Thirty lines at once, then a second of quiet, in which all of
+        # them show: open as it runs, past the 24 lines that auto folds
+        # as it ends (in sh and PowerShell alike)
         if step == 0:
-            cmd = ("; ".join(f"echo {i}" for i in range(1, 21)) + "; sleep 1; " +
-                   "; ".join(f"echo {i}" for i in range(21, 31)) + "; sleep 1")
+            cmd = "; ".join(f"echo {i}" for i in range(1, 31)) + "; sleep 1"
             yield from tool(model, n, "shell", {"command": cmd, "timeout": 60})
         else:
             yield from answer(model, "Counted.")

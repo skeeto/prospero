@@ -61,6 +61,7 @@ enum : i32 {
     FindExInfoBasic                   = 1,
     FindExInfoStandard                = 0,
     FindExSearchNameMatch             = 0,
+    FILE_READ_ATTRIBUTES              = 0x80,
     GENERIC_READ                      = (i32)0x80000000,
     GENERIC_WRITE                     = 0x40000000,
     GetFileExInfoStandard             = 0,
@@ -1627,6 +1628,7 @@ static Str os_lasterr(Os *, Arena *a)
 
 enum : iz {
     PROC_TAILMAX  = 1<<12,
+    PROC_TAILUS   = 50000,         // a tail at most this often
     PROC_BUFLEN   = 1<<16,
     PROC_QUEUEMAX = (iz)64 << 20,  // bytes waiting for a child's input
 };
@@ -1760,16 +1762,50 @@ static void put32(u8 *dst, i32 v)
     __builtin_memcpy(dst, &v, 4);
 }
 
+// The output's last bytes so far, as PROC_TAIL.
+static void posttail(Proc *p)
+{
+    iz len = p->total<PROC_TAILMAX ? (iz)p->total : PROC_TAILMAX;
+    put64(p->msg, p->total);
+    for (iz i = 0; i < len; i++) {
+        p->msg[8+i] = p->tail[(p->tailpos - len + i) & (PROC_TAILMAX-1)];
+    }
+    mailpost(p->mbox, PROC_TAIL, p->id, {p->msg, 8+len}, 0);
+}
+
+static b32 outpipe(Os *, Arena, uz *, uz *);
+static i32 outread(uz, Overlapped *, b32 *, u8 *, i32, i32);
+
+// The reader of a child's output: to its file, and its tail to the
+// mailbox at most every PROC_TAILUS. Output read within that of the
+// last tail is owed: it goes once the time is up if nothing more comes
+// meanwhile, so that a command gone quiet shows its last lines. The
+// pipe reads overlapped (outpipe), for a wait that ends with output or
+// with the time.
 static void procreader(void *arg)
 {
-    Proc *p    = (Proc *)arg;
-    i64   last = 0;
-    b32   kept = 1;  // still writing to the file
-    Os    os   = {};
+    Proc      *p       = (Proc *)arg;
+    i64        last    = 0;
+    b32        kept    = 1;  // still writing to the file
+    b32        owed    = 0;  // read since the last tail
+    b32        pending = 0;  // a read waits
+    Overlapped ov      = {};
+    Os         os      = {};
     QueryPerformanceFrequency(&os.freq);
+    ov.event = CreateEventW(0, 1, 0, 0);  // if none, the pipe signals
     for (;;) {
-        i32 n = 0;
-        if (!ReadFile(p->pipe, p->buf, PROC_BUFLEN, &n, 0) || !n) {
+        i32 ms = -1;
+        if (owed) {
+            i64 left = last + PROC_TAILUS - os_ticks(&os);
+            ms = left>0 ? (i32)((left+999)/1000) : 0;
+        }
+        i32 n = outread(p->pipe, &ov, &pending, p->buf, PROC_BUFLEN, ms);
+        if (n < 0) {
+            last = os_ticks(&os);
+            owed = 0;
+            posttail(p);
+            continue;
+        } else if (!n) {
             break;
         }
         if (kept) {
@@ -1791,15 +1827,14 @@ static void procreader(void *arg)
             p->tail[p->tailpos++ & (PROC_TAILMAX-1)] = p->buf[i];
         }
         i64 now = os_ticks(&os);
-        if (now-last >= 50000) {
+        owed = now-last < PROC_TAILUS;
+        if (!owed) {
             last = now;
-            iz len = p->total<PROC_TAILMAX ? (iz)p->total : PROC_TAILMAX;
-            put64(p->msg, p->total);
-            for (iz i = 0; i < len; i++) {
-                p->msg[8+i] = p->tail[(p->tailpos - len + i) & (PROC_TAILMAX-1)];
-            }
-            mailpost(p->mbox, PROC_TAIL, p->id, {p->msg, 8+len}, 0);
+            posttail(p);
         }
+    }
+    if (ov.event) {
+        CloseHandle(ov.event);
     }
     CloseHandle(p->pipe);
     CloseHandle(p->file);
@@ -2028,7 +2063,7 @@ static Proc *spawnproc(Os *os, Spawn *sp, Arena scratch, b32 io)
     }
     uz    pr = 0, pw = 0, ir = 0, iw = 0;
     Event wake = {};
-    ok = ok && CreatePipe(&pr, &pw, 0, 1<<16) &&
+    ok = ok && (io ? CreatePipe(&pr, &pw, 0, 1<<16) : outpipe(os, scratch, &pr, &pw)) &&
          (!io || (CreatePipe(&ir, &iw, 0, 1<<16) && os_eventinit(&wake))) &&
          (io || !sp->holdin || CreatePipe(&ir, &iw, 0, 1<<16));
     if (ok && job) {
@@ -2838,6 +2873,7 @@ enum : i32 {
     FILE_FLAG_OVERLAPPED          = 0x40000000,
     OWNER_SECURITY_INFORMATION    = 1,
     PIPE_ACCESS_DUPLEX            = 3,
+    PIPE_ACCESS_INBOUND           = 1,
     PIPE_REJECT_REMOTE_CLIENTS    = 8,
     PIPE_UNLIMITED_INSTANCES      = 255,
     SECURITY_IDENTIFICATION       = 1 << 16,
@@ -3201,6 +3237,66 @@ static Str os_endpoint(Os *os, Arena *a, Str statedir, Str name)
     u8 *out = allocbytes(a, r.len);
     __builtin_memmove(out, r.data, (uz)r.len);
     return {out, r.len};
+}
+
+// A child's output pipe, as CreatePipe makes one (a named pipe of a
+// name of its own, one instance, the default security), but read
+// overlapped (outread), so that procreader can wait for output with a
+// timeout, which an anonymous pipe cannot. The name is unguessable and
+// its first instance is ours, or none is made; remote clients are
+// refused where that exists (Vista on), and only this end can read.
+// The child's end is an ordinary handle, as CreatePipe's write end.
+static b32 outpipe(Os *os, Arena scratch, uz *r, uz *w)
+{
+    Buf b(&scratch, 96);
+    print(&b, "\\\\.\\pipe\\prospero-out-");
+    print(&b, (i64)GetCurrentProcessId());
+    putbyte(&b, '-');
+    printhex(&b, os_random(os), 16);
+    c16 *name = towide(&scratch, finish(&b)).data;
+    i32  open = PIPE_ACCESS_INBOUND | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE;
+    uz   rh   = INVALID_HANDLE_VALUE;
+    for (i32 mode = PIPE_REJECT_REMOTE_CLIENTS;; mode = 0) {
+        rh = CreateNamedPipeW(name, open, mode, 1, 1<<16, 1<<16, 0, 0);
+        if (rh!=INVALID_HANDLE_VALUE || !mode || GetLastError()!=ERROR_INVALID_PARAMETER) {
+            break;  // else XP: without the Vista flag
+        }
+    }
+    if (rh == INVALID_HANDLE_VALUE) {
+        return 0;
+    }
+    uz wh = CreateFileW(name, GENERIC_WRITE|FILE_READ_ATTRIBUTES, 0, 0, OPEN_EXISTING,
+                        FILE_ATTRIBUTE_NORMAL, 0);
+    if (wh == INVALID_HANDLE_VALUE) {
+        i32 err = GetLastError();
+        CloseHandle(rh);
+        SetLastError(err);
+        return 0;
+    }
+    *r = rh;
+    *w = wh;
+    return 1;
+}
+
+// Read a child's output from its pipe (outpipe), waiting up to ms, -1
+// for as long as it takes. Returns the bytes read, 0 at the end (the
+// last writer gone), or -1 if ms passed first, the read still pending
+// (*pending) for the next call to wait on again.
+static i32 outread(uz pipe, Overlapped *ov, b32 *pending, u8 *buf, i32 len, i32 ms)
+{
+    if (!*pending) {
+        if (!ReadFile(pipe, buf, len, 0, ov) && GetLastError()!=ERROR_IO_PENDING) {
+            return 0;  // ERROR_BROKEN_PIPE
+        }
+        *pending = 1;
+    }
+    uz ev = ov->event ? ov->event : pipe;
+    if (WaitForSingleObject(ev, ms<0 ? INFINITE : ms) == WAIT_TIMEOUT) {
+        return -1;
+    }
+    *pending = 0;
+    i32 n = 0;
+    return GetOverlappedResult(pipe, ov, &n, 1) ? n : 0;
 }
 
 // A new instance of a listener's pipe, the first of its name or not.

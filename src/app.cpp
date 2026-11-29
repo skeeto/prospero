@@ -15941,7 +15941,7 @@ static Str chknames[] = {
     "tail: streaming reasoning shows its last lines in a window under its header",
     "tail: as the answer began, its tail stayed a moment, as tall",
     "tail: then its tail went, leaving it folded",
-    "auto: a running command's output shows open",
+    "auto: a running command's output shows open, all of it while it's quiet",
     "auto: as it ended, long, it stayed a moment as tall",
     "auto: then it folded",
     "fold again: reasoning folded, but for what the user opened",
@@ -17226,7 +17226,7 @@ static DriveOp m3ops[] = {
     // stays as tall for a second, then folds
     {OP_PROMPT, 0, 0, 0, 0, "Count to thirty."},
     {OP_WAIT, W_TOOL, 0, 0, 10000, ""},
-    {OP_MOVE, T_EMPTY, 0, 0, 1500, ""},  // into its second burst
+    {OP_MOVE, T_EMPTY, 0, 0, 700, ""},  // into its quiet second
     {OP_CHECK, CHK_CMDOPEN, 0, 0, 0, ""},
     {OP_WAIT, W_TOOLENDED, 0, 0, 10000, ""},
     {OP_CHECK, CHK_CMDHELD, 0, 0, 0, ""},
@@ -28105,10 +28105,11 @@ static b32 drivecheck(Gui *g, i32 chk)
         return ok;
     }
     case CHK_CMDOPEN: {
-        // Its first burst of 20 lines at least, taller than a tail
+        // All 30 lines while it's quiet, the command's line before them,
+        // taller than a tail
         ViewMsg *m = lastof(v, VIEW_TOOL);
         return m && m->tool->name=="shell" && m->tool->status==VTOOL_RUNNING &&
-               !m->collapsed && m->nl>20 && m->measured && m->h>v->peekh;
+               !m->collapsed && m->nl>30 && m->measured && m->h>v->peekh;
     }
     case CHK_CMDHELD: {
         // Folded, but still as tall as it was open: taller than a tail
