@@ -51,7 +51,8 @@
 // thinking, how reasoning shows, and [ui] tools, how tool rows fold,
 // come the same ways and apply to every session's view at once
 // (setthinking, settools). [ui] count, what folded reasoning counts,
-// applies the same way (setcount). [ui] font_size sets the
+// applies the same way (setcount), and so does [ui] tail_lines, the
+// height of a tail (settaillines). [ui] font_size sets the
 // text's size, which the View menu's zoom scales for this run only
 // (setzoom), both applied between frames (fontsize). The layout
 // file is written by a thread of its own (Saver), since a write that is
@@ -1664,6 +1665,7 @@ struct Gui {
     i32                thinkset;   // THINK_*, from [ui] thinking
     i32                toolset;    // TOOLS_*, from [ui] tools
     i32                countset;   // COUNT_*, from [ui] count
+    i32                taillines;  // a tail's lines, from [ui] tail_lines
     b32                sysdark;    // the system prefers dark
     b32                syshas;     // the platform said so once
     b32                titleok;    // the window's frame follows the theme
@@ -2377,6 +2379,8 @@ struct Gui {
     b32                workedshown;  // a turn's work, in its last message's header
     i32                railfold;     // the message the fold rail last folded, plus one
     b32                railseen;     //   its header drawn in view this frame
+    i32                tailsdrawn;   // messages' tails the transcript drew
+    f32                tailh;        //   the latest one's window, as drawn
     View              *flashview;    // the view of the message last folded or
     i32                flashmsg;     //   opened by hand, plus one, outlined a
     i64                flashms;      //   moment from then, folded (foldflash)
@@ -5621,6 +5625,7 @@ static void settheme(Gui *, Str);
 static b32  themehead(Gui *, iz);
 static void setthinking(Gui *, i32);
 static void setcount(Gui *, i32);
+static void settaillines(Gui *, Str);
 static void settools(Gui *, i32);
 static void setfontbase(Gui *, Str);
 
@@ -5745,6 +5750,8 @@ static void loadcfg(Gui *g, Arena scratch, Str line)
             settools(g, toolsparse(r.value));
         } else if (r.kind=="ui" && r.key=="count") {
             setcount(g, countparse(r.value));
+        } else if (r.kind=="ui" && r.key=="tail_lines") {
+            settaillines(g, r.value);
         } else if (r.kind=="ui" && r.key=="font_size") {
             setfontbase(g, r.value);
         } else if (r.kind=="ui" && r.key=="editor") {
@@ -15475,6 +15482,8 @@ enum : i32 {
     CHK_THINKNONE,
     CHK_THINKOPEN,
     CHK_THINKSTAYS,
+    CHK_THINKTAIL,
+    CHK_TAILDONE,
     CHK_THINKREFOLD,
     CHK_COPYBTN,
     CHK_RUNBTN,       // the aimed code block's Run button shows, enabled
@@ -15925,6 +15934,8 @@ static Str chknames[] = {
     "hide: no reasoning drawn once committed either",
     "open: the reasoning streams open",
     "open: the committed reasoning stays open",
+    "tail: streaming reasoning shows its last lines in a window under its header",
+    "tail: its tail went as the answer began, leaving it folded",
     "fold again: reasoning folded, but for what the user opened",
     "a code block shows its Copy button while the mouse is over it",
     "a shell's code block shows its Run button, enabled, while the mouse is over it",
@@ -17186,6 +17197,17 @@ static DriveOp m3ops[] = {
     {OP_WAIT, W_IDLE, 0, 0, 20000, ""},
     {OP_MOVE, T_EMPTY, 0, 0, 300, ""},
     {OP_CHECK, CHK_THINKSTAYS, 0, 0, 0, ""},
+    // Tail: folded, but its last lines show in a window under its header
+    // while it streams, through a pause too; gone once the answer begins
+    {OP_THINKING, 0, THINK_TAIL, 0, 0, ""},
+    {OP_PROMPT, 0, 0, 0, 0, "Think slowly."},
+    {OP_WAIT, W_THINKSTALL, 0, 0, 10000, ""},
+    {OP_MOVE, T_EMPTY, 0, 0, 300, ""},
+    {OP_CHECK, CHK_THINKTAIL, 0, 0, 0, ""},
+    {OP_SHOT, 0, 0, 0, 300, "17-tail"},
+    {OP_WAIT, W_IDLE, 0, 0, 20000, ""},
+    {OP_MOVE, T_EMPTY, 0, 0, 300, ""},
+    {OP_CHECK, CHK_TAILDONE, 0, 0, 0, ""},
     {OP_THINKING, 0, THINK_FOLD, 0, 500, ""},
     {OP_CHECK, CHK_THINKREFOLD, 0, 0, 0, ""},
     // The transcript's M8 parts, over what the turns so far made. A code
@@ -28018,6 +28040,30 @@ static b32 drivecheck(Gui *g, i32 chk)
         ViewMsg *m = lastthink(v);
         return m && !m->prov && !v->busy && !m->collapsed && !m->chosen && g->thinkrows>0;
     }
+    case CHK_THINKTAIL: {
+        // Its header with its count, and under it a window of tail_lines,
+        // full, cut from more than it holds
+        ViewMsg *m = lastthink(v);
+        b32      ok = m && m->prov && m->collapsed && m->peek && m->measured &&
+                      m->layout.h>m->h && m->h>0 && m->h<=v->peekh+0.5f &&
+                      g->tailsdrawn>0 && g->tailh==m->h && g->thinkrows>0 &&
+                      g->thinkcount==thinkcount(g, m);
+        Arena    a = g->frame;
+        Buf      b(&a, 96);
+        print(&b, "drive: reasoning's tail: ");
+        print(&b, (i64)(m ? m->h : -1));
+        print(&b, " of ");
+        print(&b, (i64)(m ? m->layout.h : -1));
+        print(&b, " px, window ");
+        print(&b, (i64)v->peekh);
+        guilog(g, finish(&b));
+        return ok;
+    }
+    case CHK_TAILDONE: {
+        ViewMsg *m = lastthink(v);
+        return m && !m->prov && !v->busy && m->collapsed && !m->peek && !m->chosen &&
+               m->h==0 && !g->tailsdrawn && g->thinkrows>0;
+    }
     case CHK_THINKREFOLD: {
         // The one opened by a click stays open, the rest fold
         i32 opened = 0, wrong = 0;
@@ -31875,6 +31921,7 @@ static void readconfig(Gui *g, Arena scratch)
     g->toolset = tools<0 ? TOOLS_AUTO : tools;
     i32 count = countparse(cfgget(cfg, "ui", "", "count", 0));
     g->countset = count<0 ? COUNT_WORDS : count;
+    settaillines(g, cfgget(cfg, "ui", "", "tail_lines", 0));
     setfontbase(g, cfgget(cfg, "ui", "", "font_size", 0));
     g->fontsset   = clone(&g->perm, cfgget(cfg, "ui", "", "fonts", 0));
     g->editor     = clone(&g->perm, cfgget(cfg, "ui", "", "editor", 0));

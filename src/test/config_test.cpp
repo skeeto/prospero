@@ -1201,6 +1201,7 @@ static void testcfgjson(Test *t)
         "ui//thinking=fold*\n"
         "ui//count=words*\n"
         "ui//tools=auto*\n"
+        "ui//tail_lines=8*\n"
         "ui//font_size=17*\n"
         "ui//fonts=auto*\n"
         "ui//editor=*\n"

@@ -687,16 +687,22 @@ static CfgKey cfgschema[] = {
     {"ui", "theme", CFG_ENUM, "system", {}, "system dark light", "ui",
      "Colors: dark, light, system to follow the operating system, or "
      "the name of a [theme NAME]"},
-    {"ui", "thinking", CFG_ENUM, "fold", {}, "fold open hide", "ui",
+    {"ui", "thinking", CFG_ENUM, "fold", {}, "fold tail open hide", "ui",
      "Reasoning in the transcript: fold to a line that counts it as it "
+     "streams, tail to that line with its last lines under it while it "
      "streams, open, or hide"},
     {"ui", "count", CFG_ENUM, "words", {}, "words characters", "ui",
      "What folded reasoning's line counts as it streams: words or "
      "characters"},
-    {"ui", "tools", CFG_ENUM, "auto", {}, "auto fold open", "ui",
+    {"ui", "tools", CFG_ENUM, "auto", {}, "auto tail fold open", "ui",
      "Tool output in the transcript: auto folds reads, writes, todo lists, "
-     "background jobs and long shell output and opens failures; fold or "
-     "open every row"},
+     "background jobs and long shell output and opens failures; tail does "
+     "too, but shows a running command's last lines; fold or open every "
+     "row"},
+    {"ui", "tail_lines", CFG_INT, "8", {}, {}, "ui",
+     "Lines a tail shows, 2 to 40: reasoning's while it streams (thinking "
+     "= tail), a command's while it runs (tools = tail), or a row "
+     "Ctrl+clicked"},
     {"ui", "font_size", CFG_NUMBER, "17", {}, {}, "ui",
      "Text size in pixels at 100% display scale, 8 to 40; the View "
      "menu's zoom scales it until Prospero exits"},

@@ -451,7 +451,13 @@ and are asked to test their work, which a small model needs.
   or the name of a theme of your own (see [Color themes](help:config#color-themes)),
   also in View → Theme.
 - **`[ui] thinking`** and **`[ui] tools`**: whether reasoning and tool
-  output show folded or open in the transcript.
+  output show folded or open in the transcript. With `tail`, reasoning
+  folds, but while it streams its last lines show in a window under its
+  header, the newest always in view, and a running command's output does
+  the same under `tools` (otherwise `tail` folds tools as `auto` does).
+  Once the reasoning ends, or the command, only the header is left.
+- **[`[ui] tail_lines`](settings:ui#tail_lines)**: how many lines that
+  window holds, 2 to 40 (8 by default).
 - **`[ui] count`**: whether folded reasoning's line counts `words` (the
   default) or `characters` as it streams.
 - **`[guard]`**: see [Permissions and asks](help:permissions).

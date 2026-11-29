@@ -785,6 +785,19 @@ static void setcount(Gui *g, i32 unit)
     }
 }
 
+// A tail's lines, as [ui] tail_lines says: 2 to 40, else 8. Each view
+// takes its window's height from it as it draws (viewpeekh).
+static void settaillines(Gui *g, Str value)
+{
+    Int n     = parseint(trim(value));
+    i32 lines = n.ok && n.val>=2 && n.val<=40 ? (i32)n.val : 8;
+    if (g->taillines != lines) {
+        g->taillines = lines;
+        g->woke |= WOKE_FORCE;
+        schedforce(&g->sched);
+    }
+}
+
 // Fold tool rows as [ui] tools says: TOOLS_*, or -1 for an unknown name,
 // which means auto. Every view at once, in one frame.
 static void settools(Gui *g, i32 mode)
@@ -4690,6 +4703,47 @@ static void drawmsgtext(Gui *g, Arena scratch, ImDrawList *dl, ImDrawListSplitte
     ImGui::PopID();
 }
 
+// A message's tail: its last lines, in the window of height h under its
+// header at at, the whole of it laid out (ml) and drawn up from the
+// window's bottom, clipped to it. No selection, find hits or buttons,
+// as a folded message has none. What is cut off at the top fades into
+// the background (bg). Returns the window's height as drawn.
+static f32 drawtail(Gui *g, Arena scratch, ImDrawList *dl, ImDrawListSplitter *sp,
+                    TextArea *ta, i32 i, MsgLayout *ml, ImVec2 at, f32 h, u32 bg, f32 alpha)
+{
+    f32 top = ta->wpos.y;
+    f32 bot = ta->wpos.y + ta->winh;
+    f32 c0  = at.y>top ? at.y : top;
+    f32 c1  = at.y+h<bot ? at.y+h : bot;
+    if (c1 <= c0) {
+        return 0;
+    }
+    Doc   *d      = msgdoc(ta->v, i);
+    ImVec2 origin = v2(at.x, at.y + h - ml->h);
+    Range  none   = {};
+    Marks  mk     = {};
+    f32    right  = at.x + ta->width;
+    dl->PushClipRect(v2(ta->wpos.x, c0), v2(right + ta->pad, c1), true);
+    for (iz k = 0; k < ml->blocks.len; k++) {
+        Placed *pl = &ml->blocks[k];
+        f32     y  = origin.y + pl->y;
+        if (y > c1) {
+            break;
+        } else if (y+pl->bl->h >= c0) {
+            drawblock(g, scratch, dl, sp, d, i, pl, origin, none, &mk, c0, c1, alpha, 0);
+        }
+    }
+    sp->SetCurrentChannel(dl, CH_TEXT);
+    if (ml->h > h) {
+        f32 fh = h/3;
+        u32 c  = bg | IM_COL32_A_MASK;
+        u32 cz = bg & ~IM_COL32_A_MASK;
+        dl->AddRectFilledMultiColor(v2(at.x, at.y), v2(right, at.y + fh), c, c, cz, cz);
+    }
+    dl->PopClipRect();
+    return h;
+}
+
 // Links in a view's text (help.cpp's helpdest says where each goes):
 // a tooltip saying where, and followed when let go of where pressed,
 // without a drag between, since a press alone may begin a selection.
@@ -6226,6 +6280,7 @@ static void drawtranscript(Gui *g)
     v->foot  = foot;
     v->head  = head;
     v->gap   = 6*sc;
+    viewpeekh(v, (f32)(g->taillines ? g->taillines : 8) * fm.lineh);
     f32 thumbw = (f32)IMG_THUMBW*sc<width ? (f32)IMG_THUMBW*sc : width;
     f32 thumbh = (f32)IMG_THUMBH*sc;
     if (v->thumbw!=thumbw || v->thumbh!=thumbh || v->thumbpad!=pad/2 ||
@@ -6503,6 +6558,7 @@ static void drawtranscript(Gui *g)
     g->copiedshown = 0;
     g->clockshown  = 0;
     g->railseen    = 0;
+    g->tailsdrawn  = 0;
     g->bgshown     = 0;
     g->stopshown   = 0;
     sp->Split(dl, CH_COUNT);
@@ -6566,6 +6622,11 @@ static void drawtranscript(Gui *g)
         if (!m->collapsed) {
             Marks mk = msgmarks(g, v, i);
             drawmsgtext(g, g->frame, dl, sp, &ta, i, ml, v2(x, y + head), sel, &mk, alpha, 1);
+        } else if (m->peek && m->h>0) {
+            u32 bg = m->role==VIEW_TOOL ? g->pal->toolbg : g->pal->panel;
+            f32 th = drawtail(g, g->frame, dl, sp, &ta, i, ml, v2(x, y + head), m->h, bg, alpha);
+            g->tailsdrawn += th > 0;
+            g->tailh       = th>0 ? th : g->tailh;
         }
 
         ImGui::PushID(i);
@@ -6582,7 +6643,11 @@ static void drawtranscript(Gui *g)
             axname(g, headername(&ha, v, m));
             axexpanded(g, !m->collapsed);
             if (go) {
-                togglemsg(v, i);
+                // With Ctrl (Cmd on macOS), a row that streams shows
+                // its tail, or one that shows it folds
+                if (!ImGui::GetIO().KeyCtrl || !viewpeek(v, i)) {
+                    togglemsg(v, i);
+                }
                 foldflash(g, v, i, y);
             }
             if (m->role == VIEW_COMPACT) {
@@ -6627,7 +6692,9 @@ static void drawtranscript(Gui *g)
                 if (box0.y < top) {
                     g->scrollto = m->top;  // its header at the top
                 }
-                togglemsg(v, i);
+                if (!ImGui::GetIO().KeyCtrl || !viewpeek(v, i)) {
+                    togglemsg(v, i);
+                }
                 foldflash(g, v, i, box0.y<top ? top : y);
                 g->railfold = i + 1;
             }

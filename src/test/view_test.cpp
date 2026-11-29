@@ -1761,7 +1761,8 @@ static Str thinkshow(Arena *a, View *v)
         if (m->role != VIEW_THINK) {
             continue;
         }
-        print(&b, msghidden(v, m) ? Str("h") : m->collapsed ? Str("f") : Str("o"));
+        print(&b, msghidden(v, m) ? Str("h") : m->collapsed && m->peek ? Str("t") :
+                  m->collapsed ? Str("f") : Str("o"));
         if (m->chosen) putbyte(&b, '*');
         if (m->prov)   putbyte(&b, '~');
         putbyte(&b, ' ');
@@ -1985,13 +1986,16 @@ static void test_viewthinking(Test *t)
                  R"("blocks":[{"t":"think","text":"Hm, café ok"},{"t":"text","text":"Hi"}]})";
 
     // Each setting, streamed then committed: folded from the first delta
-    // (fold), open throughout (open), or hidden (hide); counted in code
-    // points, and timed from the first delta to the last
+    // (fold), open throughout (open), hidden (hide), or folded once the
+    // answer began (tail); counted in code points, and timed from the
+    // first delta to the last
     Str want[][2] = {
         {"f~ 11/3 3;", "f 11/3 3;"},
         {"o~ 11/3 3;", "o 11/3 3;"},
         {"h~ 11/3 3;", "h 11/3 3;"},
+        {"f~ 11/3 3;", "f 11/3 3;"},
     };
+    static_assert(countof(want) == THINK_COUNT);
     for (i32 mode = 0; mode < THINK_COUNT; mode++) {
         Arena a = perm;
         View *v = testview(&a);
@@ -2059,6 +2063,67 @@ static void test_viewthinking(Test *t)
         expect(t, "thinking.twocommitted", thinkshow(&a, v), "f 3/1 0;o* 4/1 0;");
     }
 
+    // Tail: reasoning shows its tail while it is the stream, as tall as
+    // its text up to the window, and folds once the answer begins. The
+    // session's toggle opens it and gives it back. Ctrl+click (viewpeek)
+    // tails one that streams, or folds its tail, under any setting, and
+    // leaves one that doesn't alone.
+    {
+        Arena   a  = perm;
+        View   *v  = testview(&a);
+        Measure ms = fixedmeasure();
+        viewthink(v, THINK_TAIL);
+        viewpeekh(v, 30);
+        apply(v, a, user);
+        apply(v, a, turn);
+        apply(v, a, att);
+        apply(v, a, d1);
+        expect(t, "tail.streaming", thinkshow(&a, v), "t~ 8/2 0;");
+        msglayout(v, 1, &ms, 400, 1);
+        f32 one = v->msgs[1].h;
+        expect(t, "tail.short", istr(&a, one>0 && one<30), "1");
+        apply(v, a, R"({"sid":"s","ts":2000,"ev":"delta","turn":1,"attempt":1,"kind":"think",)"
+                    R"("text":"\n1\n2\n3\n4\n5\n6\n7\n8"})");
+        msglayout(v, 1, &ms, 400, 1);
+        expect(t, "tail.window", istr(&a, (i64)v->msgs[1].h), "30");
+        expect(t, "tail.whole", istr(&a, v->msgs[1].layout.h > 30), "1");
+        viewshowthink(v, 1);
+        expect(t, "tail.toggle", thinkshow(&a, v), "o~ 24/10 1;");
+        viewshowthink(v, 0);
+        expect(t, "tail.back", thinkshow(&a, v), "t~ 24/10 1;");
+        apply(v, a, d3);
+        expect(t, "tail.answer", thinkshow(&a, v), "f~ 24/10 1;");
+        msglayout(v, 1, &ms, 400, 1);
+        expect(t, "tail.folded", istr(&a, (i64)v->msgs[1].h), "0");
+        expect(t, "tail.notlive", istr(&a, viewpeek(v, 1)), "0");
+    }
+    {
+        Arena a = perm;
+        View *v = testview(&a);
+        apply(v, a, user);
+        apply(v, a, turn);
+        apply(v, a, att);
+        apply(v, a, d1);
+        expect(t, "peek.fold", thinkshow(&a, v), "f~ 8/2 0;");
+        viewpeek(v, 1);
+        expect(t, "peek.on", thinkshow(&a, v), "t*~ 8/2 0;");
+        viewpeek(v, 1);
+        expect(t, "peek.off", thinkshow(&a, v), "f*~ 8/2 0;");
+        togglemsg(v, 1);
+        viewpeek(v, 1);
+        expect(t, "peek.fromopen", thinkshow(&a, v), "t*~ 8/2 0;");
+        togglemsg(v, 1);
+        expect(t, "peek.opened", thinkshow(&a, v), "o*~ 8/2 0;");
+        viewpeek(v, 1);
+        viewthink(v, THINK_OPEN);
+        expect(t, "peek.kept", thinkshow(&a, v), "t*~ 8/2 0;");
+        apply(v, a, d2);
+        apply(v, a, d3);
+        expect(t, "peek.ended", thinkshow(&a, v), "f*~ 11/3 3;");
+        apply(v, a, done);
+        expect(t, "peek.committed", thinkshow(&a, v), "f* 11/3 3;");
+    }
+
     // Hidden, reasoning takes no space and is never the message at a
     // height, even last; folded, it takes its header's. Copying across
     // it still takes its text.
@@ -2087,8 +2152,8 @@ static void test_viewthinking(Test *t)
     }
 }
 
-// Tool rows and reasoning as each message has it: f folded or o open, h
-// hidden, then * if the user chose.
+// Tool rows and reasoning as each message has it: f folded, t folded
+// with its tail showing, or o open, h hidden, then * if the user chose.
 static Str foldshow(Arena *a, View *v)
 {
     Buf b(a, 128);
@@ -2097,7 +2162,8 @@ static Str foldshow(Arena *a, View *v)
         if (m->role!=VIEW_TOOL && m->role!=VIEW_THINK) {
             continue;
         }
-        print(&b, msghidden(v, m) ? Str("h") : m->collapsed ? Str("f") : Str("o"));
+        print(&b, msghidden(v, m) ? Str("h") : m->collapsed && m->peek ? Str("t") :
+                  m->collapsed ? Str("f") : Str("o"));
         if (m->chosen) putbyte(&b, '*');
         putbyte(&b, ';');
     }
@@ -2148,7 +2214,8 @@ static void test_viewtranscript(Test *t)
     // the failure; fold and open apply to every row; a row the user
     // opened or closed keeps it through its end and every mode
     {
-        Str want[] = {"f;f;f;o;", "f;f;f;f;", "f;o;o;o;"};
+        Str want[] = {"f;f;f;o;", "f;f;f;f;", "f;o;o;o;", "f;f;f;o;"};
+        static_assert(countof(want) == TOOLS_COUNT);
         for (i32 mode = 0; mode < TOOLS_COUNT; mode++) {
             Arena a = perm;
             View *v = testview(&a);
@@ -2187,6 +2254,37 @@ static void test_viewtranscript(Test *t)
         expect(t, "toggle.off", foldshow(&a, v), "h;f*;f*;f*;");
     }
 
+    // tools = tail: a command's row shows its tail while it runs, called
+    // or started, then folds as auto would (long output) or opens (a
+    // failure). The session's toggles take it over while on. Under auto,
+    // Ctrl+click tails a running one, which folds once it ends.
+    {
+        Arena a = perm;
+        View *v = testview(&a);
+        viewtools(v, TOOLS_TAIL);
+        for (iz i = 0; i < countof(recs); i++) apply(v, a, recs[i]);
+        expect(t, "tail.running", foldshow(&a, v), "f;f;t;t;");
+        viewshowtools(v, 1);
+        expect(t, "tail.showtools", foldshow(&a, v), "f;o;o;o;");
+        viewshowtools(v, 0);
+        viewfoldshell(v, 1);
+        expect(t, "tail.foldshell", foldshow(&a, v), "f;f;f;f;");
+        viewfoldshell(v, 0);
+        expect(t, "tail.back", foldshow(&a, v), "f;f;t;t;");
+        apply(v, a, end2);
+        apply(v, a, end3);
+        expect(t, "tail.ended", foldshow(&a, v), "f;f;f;o;");
+
+        a = perm;
+        v = testview(&a);
+        for (iz i = 0; i < countof(recs); i++) apply(v, a, recs[i]);
+        expect(t, "peek.notcmd", istr(&a, viewpeek(v, 2)), "0");
+        viewpeek(v, 3);
+        expect(t, "peek.running", foldshow(&a, v), "f;f;t*;o;");
+        apply(v, a, end2);
+        expect(t, "peek.endedtool", foldshow(&a, v), "f;f;f*;o;");
+    }
+
     // The Shell output toggle folds grep's rows too, short ones as well,
     // and leaves other tools' rows as they were
     {
@@ -2223,7 +2321,8 @@ static void test_viewtranscript(Test *t)
             R"({"sid":"s","seq":7,"ts":0,"ev":"tool.start","call":"c2","name":"skill","args":"{}"})",
             R"({"sid":"s","seq":8,"ts":0,"ev":"tool.end","call":"c2","status":"error","text":"no skill b"})",
         };
-        Str want[] = {"f;o;", "f;f;", "f;o;"};
+        Str want[] = {"f;o;", "f;f;", "f;o;", "f;o;"};
+        static_assert(countof(want) == TOOLS_COUNT);
         for (i32 mode = 0; mode < TOOLS_COUNT; mode++) {
             Arena a = perm;
             View *v = testview(&a);
@@ -2525,9 +2624,9 @@ static void test_viewlines(Test *t)
         addlines(v, cuthead(v->body, v->body.len), 7);
         Buf b(&a, 64);
         for (i32 i = 0; i < 3; i++) {
-            print(&b, (i64)estimate(&v->msgs[i], 100, 10, 14));
+            print(&b, (i64)estimate(&v->msgs[i], 100, 10, 14, 0));
             putbyte(&b, ' ');
-            print(&b, (i64)estimate(&v->msgs[i], 10000, 10, 14));
+            print(&b, (i64)estimate(&v->msgs[i], 10000, 10, 14, 0));
             putbyte(&b, ' ');
         }
         expect(t, "view.estimate.lines", finish(&b), "56 56 70 28 14 14 ");
@@ -2543,9 +2642,9 @@ static void test_viewlines(Test *t)
                   "x                         \n";
         addlines(v, v->body, 1);
         Buf b(&a, 64);
-        print(&b, (i64)estimate(&v->msgs[0], 100, 10, 14));
+        print(&b, (i64)estimate(&v->msgs[0], 100, 10, 14, 0));
         putbyte(&b, ' ');
-        print(&b, (i64)estimate(&v->msgs[0], 10000, 10, 14));
+        print(&b, (i64)estimate(&v->msgs[0], 10000, 10, 14, 0));
         expect(t, "view.estimate.columns", finish(&b), "56 42");
     }
 }

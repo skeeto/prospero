@@ -142,6 +142,13 @@ Either way the header stays where it is on screen, even near the end
 of the transcript, where a little empty room is left below the end
 until you scroll back up or more output fills it, and a folded one is
 outlined for a moment so that your eye finds it.
+<kbd>Ctrl+click</kbd> on the header or the bar of reasoning that is still
+streaming, or of a command that is still running, folds it to its tail
+instead: its last lines, in a window under the header that keeps
+the newest in view as more arrive, as `tail` in
+[`[ui] thinking`](settings:ui#thinking) and [`[ui] tools`](settings:ui#tools)
+does for every one. <kbd>Ctrl+click</kbd> again folds it all the way,
+and a plain click opens it. Once it ends it is folded.
 A click on a tool row's file path, though, opens that file in the
 Files pane.
 

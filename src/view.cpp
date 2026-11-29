@@ -37,8 +37,9 @@
 // streaming. Copying turns it back into text or markdown.
 //
 // Reasoning shows as the [ui] thinking setting says (viewthink): folded
-// to its header, even while it streams (fold, the default), open, or
-// not at all (hide), when it takes no space and draws nothing. A row
+// to its header, even while it streams (fold, the default), folded with
+// its last lines showing under the header while it streams (tail), open,
+// or not at all (hide), when it takes no space and draws nothing. A row
 // the user opened or closed keeps that (chosen) through setting
 // changes, and through its commit: a commit, or a snapshot, carries the
 // state of the provisional reasoning it replaces over to its own, by
@@ -47,11 +48,20 @@
 // Tool rows fold as [ui] tools says (viewtools): auto, the default, folds
 // reads, writes and todo lists, and once a call ends opens a failure and
 // folds a background job's start and a long shell output; fold and open
-// apply to every row. A row the user opened or closed keeps that, through
-// its end too. A session's own toggles (viewshowtools, viewshowthink)
+// apply to every row; tail folds as auto does, but for a command's row
+// while it runs, which shows its last lines. A row the user opened or
+// closed keeps that, through its end too. A session's own toggles (viewshowtools, viewshowthink)
 // open every row of their kind, hidden reasoning included, and another
 // (viewfoldshell) folds every shell and grep row, over the tools toggle too,
 // each until turned off, leaving the configuration alone.
+//
+// A row showing its tail (peek) is folded, as find, selection and the
+// anchor see it, but takes the height of its last lines, at most a
+// window's (peekh), which the frontend draws there. Only a row that
+// streams shows its tail: reasoning while it is the stream, a command's
+// row while it runs. Once it ends the tail goes and the row is folded,
+// as it would be under fold. A row the user chose to tail, by Ctrl+click
+// (viewpeek), does the same, folded once it ends.
 //
 // A search (ViewSearch) finds text in what the messages show, as copied
 // text has it, not in their markdown, so that text copied from the
@@ -98,10 +108,11 @@ enum : i32 {
     TOOLS_AUTO,  // by kind and outcome
     TOOLS_FOLD,
     TOOLS_OPEN,
+    TOOLS_TAIL,  // as auto, but a running command's last lines show
     TOOLS_COUNT,
 };
 
-static Str toolsnames[] = {"auto", "fold", "open"};
+static Str toolsnames[] = {"auto", "fold", "open", "tail"};
 static_assert(countof(toolsnames) == TOOLS_COUNT);
 
 // The setting's value from its name, or -1 if it names none.
@@ -214,10 +225,11 @@ enum : i32 {
     THINK_FOLD,  // its header only, until opened
     THINK_OPEN,
     THINK_HIDE,  // not at all
+    THINK_TAIL,  // folded, its last lines showing while it streams
     THINK_COUNT,
 };
 
-static Str thinknames[] = {"fold", "open", "hide"};
+static Str thinknames[] = {"fold", "open", "hide", "tail"};
 static_assert(countof(thinknames) == THINK_COUNT);
 
 // What folded reasoning counts as it streams ([ui] count)
@@ -512,6 +524,7 @@ struct ViewMsg {
     b32       faded;      // provisional text of a failed attempt
     b32       collapsed;  // only the header shows
     b32       chosen;     // the user opened or closed it: settings keep off
+    b32       peek;       // folded, its tail showing while it streams
     b32       fold;       // its header shows and hides the rest
     i32       cuts;       // cuts in force that hide it: rewound away
     b32       md;         // markdown, not plain text
@@ -610,6 +623,7 @@ struct View {
                                 //   folded, every tool row or reasoning
     b32             showtools;  //   open, whatever the mode
     b32             showthink;
+    f32             peekh;      // a tail's window, as tall as [ui] tail_lines
     f32             lastw;      // the width laid out last
     f32             head;       // a message's header line, as drawn
     b32             foldkeep;   // a fold since last drawn: keep the place,
@@ -841,6 +855,46 @@ static b32 thinkfolded(View *v)
     return v->thinking!=THINK_OPEN && !v->showthink;
 }
 
+// Whether reasoning not chosen shows its tail while it streams.
+static b32 thinkpeek(View *v)
+{
+    return v->thinking==THINK_TAIL && !v->showthink;
+}
+
+// Whether a tool row's output is a command's that streams as it runs: a
+// shell command's or a command tool's.
+static b32 toolcmd(ViewTool *t)
+{
+    return t->name=="shell" || t->direct;
+}
+
+// Whether a message streams, so that it may show its tail: reasoning
+// that is the stream, a command's row that has not ended.
+static b32 msglive(View *v, ViewMsg *m)
+{
+    if (m->role == VIEW_THINK) {
+        return v->stream>=0 && m==&v->msgs[v->stream];
+    } else if (m->role == VIEW_TOOL) {
+        ViewTool *t = m->tool;
+        return toolcmd(t) && !t->ended && t->status!=VTOOL_STREAMING;
+    }
+    return 0;
+}
+
+// The stream ends: later deltas start a new message. Its tail, if it
+// showed one, goes, leaving it folded.
+static void endstream(View *v)
+{
+    if (v->stream>=0 && v->msgs[v->stream].peek) {
+        ViewMsg *m = &v->msgs[v->stream];
+        m->peek     = 0;
+        m->measured = 0;
+        m->ver++;
+        v->topsdirty = 1;
+    }
+    v->stream = -1;
+}
+
 // Whether a message takes no space and draws nothing.
 static b32 msghidden(View *v, ViewMsg *m)
 {
@@ -899,8 +953,38 @@ static b32 toolfolded(View *v, ViewMsg *m)
     switch (v->toolmode) {
     case TOOLS_FOLD: return 1;
     case TOOLS_OPEN: return 0;
+    case TOOLS_TAIL: return toolcmd(t) && !t->ended ? 1 : toolauto(m);
     }
     return toolauto(m);
+}
+
+// Whether a tool row shows its tail: a command's while it runs, as the
+// user chose, else under tools = tail but for the session's toggles.
+static b32 toolpeek(View *v, ViewMsg *m)
+{
+    if (!msglive(v, m)) {
+        return 0;
+    } else if (m->chosen) {
+        return m->peek;
+    }
+    return v->toolmode==TOOLS_TAIL && !v->foldshell && !v->showtools;
+}
+
+// Fold a tool row as toolfolded says, its tail showing as toolpeek says.
+// Returns whether that changed it.
+static b32 foldtool(View *v, ViewMsg *m)
+{
+    b32 c = toolfolded(v, m);
+    b32 p = c && toolpeek(v, m);
+    if (c==m->collapsed && p==m->peek) {
+        return 0;
+    }
+    m->collapsed = c;
+    m->peek      = p;
+    m->measured  = 0;
+    m->ver++;
+    v->topsdirty = 1;
+    return 1;
 }
 
 // A copy in the text arena, which provisional messages must know about.
@@ -929,7 +1013,7 @@ static i32 addmsg(View *v, i32 role, Str text)
     v->topsdirty = 1;
     if (v->prov<0 || v->stream<0) {
         v->provmixed |= v->prov >= 0;
-        v->stream     = -1;  // later deltas start a new message after it
+        endstream(v);  // later deltas start a new message after it
         return (i32)v->msgs.len - 1;
     }
 
@@ -1026,6 +1110,7 @@ static i32 addprov(View *v, i32 role)
     m.prov    = 1;
     m.md      = role == VIEW_ASSISTANT;
     m.collapsed = role==VIEW_THINK && thinkfolded(v);
+    m.peek      = role==VIEW_THINK && thinkpeek(v);  // the stream it begins
     v->msgs = push(&v->meta, v->msgs, m);
     v->topsdirty = 1;
     return (i32)v->msgs.len - 1;
@@ -1037,6 +1122,7 @@ static i32 addprov(View *v, i32 role)
 static void viewdelta(View *v, i32 role, Str text, i64 ts)
 {
     if (v->stream<0 || v->streamkind!=role) {
+        endstream(v);
         v->stream     = addprov(v, role);
         v->streamkind = role;
     }
@@ -1072,7 +1158,7 @@ static void viewargs(View *v, i32 block, Str id, Str name, Str text)
         t->status = VTOOL_STREAMING;
         v->msgs[i].tool      = t;
         v->msgs[i].collapsed = toolfolded(v, &v->msgs[i]);
-        v->stream = -1;  // text after it is a new message
+        endstream(v);  // text after it is a new message
     }
     if (id.len)   t->call = clone(&v->aux, id);
     if (name.len) t->name = clone(&v->aux, name);
@@ -1123,7 +1209,7 @@ static void dropprov(View *v)
         v->prov      = -1;
         v->topsdirty = 1;
     }
-    v->stream = -1;
+    v->stream = -1;  // dropped with the rest, its tail too
 }
 
 // A failed attempt's provisional messages stay faded until the next one
@@ -1133,7 +1219,7 @@ static void fadeprov(View *v)
     for (iz i = v->prov<0 ? v->msgs.len : v->prov; i < v->msgs.len; i++) {
         v->msgs[i].faded |= v->msgs[i].prov;
     }
-    v->stream = -1;
+    endstream(v);
 }
 
 // The provisional reasoning, in order, whose state the messages that
@@ -1152,7 +1238,7 @@ static Slice<ViewMsg> provthinks(View *v, Arena *a)
 
 // The nth reasoning of a response takes over its provisional one's
 // times, and whether the user opened or closed it.
-static void takethink(ViewMsg *m, Slice<ViewMsg> was, iz n)
+static void takethink(View *v, ViewMsg *m, Slice<ViewMsg> was, iz n)
 {
     if (n >= was.len) {
         return;
@@ -1165,6 +1251,7 @@ static void takethink(ViewMsg *m, Slice<ViewMsg> was, iz n)
     if (w->chosen) {
         m->chosen    = 1;
         m->collapsed = w->collapsed;
+        m->peek      = w->peek && msglive(v, m);
     }
 }
 
@@ -1190,6 +1277,7 @@ static void rethink(View *v)
         ViewMsg *m = &v->msgs[i];
         if (m->role == VIEW_THINK) {
             m->collapsed = m->chosen ? m->collapsed : thinkfolded(v);
+            m->peek      = m->chosen ? m->peek : thinkpeek(v) && msglive(v, m);
             m->measured  = 0;
             m->ver++;
         }
@@ -1231,13 +1319,8 @@ static void retool(View *v)
         if (m->role != VIEW_TOOL) {
             continue;
         }
-        b32 c = toolfolded(v, m);
-        if (c != m->collapsed) {
-            m->collapsed = c;
-            m->measured  = 0;
-            m->ver++;
-            v->topsdirty = 1;
-            v->foldkeep  = 1;
+        if (foldtool(v, m)) {
+            v->foldkeep = 1;
         }
     }
 }
@@ -2227,7 +2310,7 @@ static i32 addcall(View *v, Arena scratch, Str id, Str name, Str args)
     if (t->cmd.len) {
         settext(v, &v->msgs[i], withcmd(&scratch, t, {}), 0);
     }
-    v->msgs[i].collapsed = toolfolded(v, &v->msgs[i]);
+    foldtool(v, &v->msgs[i]);
     return i;
 }
 
@@ -2868,7 +2951,7 @@ static b32 viewrecord(View *v, Arena scratch, EvRec *r)
         iz n = 0;
         for (iz i = v->prov<0 ? v->msgs.len : v->prov; i < v->msgs.len; i++) {
             if (v->msgs[i].prov && v->msgs[i].role==VIEW_THINK) {
-                takethink(&v->msgs[i], was, n++);
+                takethink(v, &v->msgs[i], was, n++);
             }
         }
         clampsel(v);
@@ -2899,7 +2982,7 @@ static b32 viewrecord(View *v, Arena scratch, EvRec *r)
                 continue;  // reasoning a server kept to itself (Anthropic)
             } else if (t == "think") {
                 i = addmsg(v, VIEW_THINK, jsonstr(jsonget(b, "text")));
-                takethink(&v->msgs[i], was, n++);
+                takethink(v, &v->msgs[i], was, n++);
             } else if (t == "text") {
                 i = addmsg(v, VIEW_ASSISTANT, jsonstr(jsonget(b, "text")));
                 v->msgs[i].ts = r->ts;
@@ -2911,6 +2994,7 @@ static b32 viewrecord(View *v, Arena scratch, EvRec *r)
                     if (chosen[k].tool->call == id) {
                         v->msgs[i].chosen    = 1;
                         v->msgs[i].collapsed = chosen[k].collapsed;
+                        v->msgs[i].peek      = 0;
                     }
                 }
             } else {
@@ -2952,7 +3036,7 @@ static b32 viewrecord(View *v, Arena scratch, EvRec *r)
             t->file    = f;
             t->file.path = clone(&v->aux, f.path);
             settext(v, m, withcmd(&scratch, t, {}), 0);
-            m->collapsed = toolfolded(v, m);  // unless the user chose
+            foldtool(v, m);  // unless the user chose
         }
         if (m->tool->name == "task") {
             Json *args = jsonparse(&scratch, m->tool->args).root;
@@ -3070,8 +3154,8 @@ static b32 viewrecord(View *v, Arena scratch, EvRec *r)
                 v->topsdirty = 1;
             }
         }
-        t->ended     = 1;
-        m->collapsed = toolfolded(v, m);  // unless the user chose
+        t->ended = 1;
+        foldtool(v, m);  // unless the user chose; its tail goes
     } return 1;
 
     case EV_ASK: {
@@ -3999,14 +4083,16 @@ static f32 msgfoot(View *v, ViewMsg *m)
 }
 
 // Lay out message i at the width, updating its height. A collapsed
-// or hidden message has no content.
+// or hidden message has no content, but for one showing its tail, laid
+// out whole, its height its window's at most.
 static MsgLayout *msglayout(View *v, i32 i, Measure *ms, f32 width, f32 scale)
 {
     ViewMsg   *m = &v->msgs[i];
     ViewCache *c = v->c;
     if (m->layoutver!=m->ver || m->layoutgen!=c->gen || m->layoutw!=width ||
             !m->measured) {
-        if (m->collapsed || msghidden(v, m) || (m->role==VIEW_ASK && !m->text.len)) {
+        if ((m->collapsed && !m->peek) || msghidden(v, m) ||
+                (m->role==VIEW_ASK && !m->text.len)) {
             // An ask with no text (questions, which their form shows)
             m->layout = {};
             m->layout.width = width;
@@ -4018,20 +4104,23 @@ static MsgLayout *msglayout(View *v, i32 i, Measure *ms, f32 width, f32 scale)
         m->layoutver = m->ver;
         m->layoutgen = c->gen;
         m->layoutw   = width;
-        if (!m->measured || m->h!=m->layout.h) {
+        f32 h = m->layout.h;
+        h = m->collapsed && h>v->peekh ? v->peekh : h;
+        if (!m->measured || m->h!=h) {
             v->topsdirty = 1;
         }
-        m->h        = m->layout.h;
+        m->h        = h;
         m->measured = 1;
     }
     return &m->layout;
 }
 
 // Height estimate for a message not yet laid out: its lines, plus its
-// bytes wrapped at a typical character width.
-static f32 estimate(ViewMsg *m, f32 width, f32 charw, f32 lineh)
+// bytes wrapped at a typical character width, at most a tail's window
+// (peekh) for one showing its tail.
+static f32 estimate(ViewMsg *m, f32 width, f32 charw, f32 lineh, f32 peekh)
 {
-    if (m->collapsed || (m->role==VIEW_ASK && !m->text.len)) {
+    if ((m->collapsed && !m->peek) || (m->role==VIEW_ASK && !m->text.len)) {
         return 0;
     }
     charw = charw>=1 ? charw : 1;  // a face whose 'n' has no width
@@ -4064,7 +4153,8 @@ static f32 estimate(ViewMsg *m, f32 width, f32 charw, f32 lineh)
         return (f32)m->estrows * lineh;
     }
     i64 lines   = m->nl + 1 + m->text.len/perline;
-    return (f32)lines * lineh;
+    f32 h       = (f32)lines * lineh;
+    return m->collapsed && h>peekh ? peekh : h;
 }
 
 // Recompute message tops if anything moved. Returns the total height.
@@ -4076,7 +4166,7 @@ static f64 viewtops(View *v, f32 width, f32 charw, f32 lineh)
             ViewMsg *m = &v->msgs[i];
             if (!m->measured || m->layoutw!=width) {
                 m->measured = 0;
-                m->h = estimate(m, width, charw, lineh);
+                m->h = estimate(m, width, charw, lineh, v->peekh);
             }
             m->top = y;
             if (!msghidden(v, m)) {
@@ -4123,9 +4213,45 @@ static void togglemsg(View *v, i32 i)
     ViewMsg *m = &v->msgs[i];
     m->chosen    = 1;
     m->collapsed = !m->collapsed;
+    m->peek      = 0;
     m->ver++;
     v->topsdirty = 1;
     v->foldkeep  = 1;
+}
+
+// Show a streaming message's tail, as the user chose (Ctrl+click), or
+// fold one that shows it. Returns 0 for a message that does not stream,
+// which is left alone.
+static b32 viewpeek(View *v, i32 i)
+{
+    ViewMsg *m = &v->msgs[i];
+    if (!msglive(v, m)) {
+        return 0;
+    }
+    m->chosen    = 1;
+    m->peek      = !(m->collapsed && m->peek);
+    m->collapsed = 1;
+    m->measured  = 0;
+    m->ver++;
+    v->topsdirty = 1;
+    v->foldkeep  = 1;
+    return 1;
+}
+
+// The height of a tail's window: a message showing its tail is laid out
+// again at the new one.
+static void viewpeekh(View *v, f32 h)
+{
+    if (v->peekh == h) {
+        return;
+    }
+    v->peekh = h;
+    for (iz i = 0; i < v->msgs.len; i++) {
+        if (v->msgs[i].peek) {
+            v->msgs[i].measured = 0;
+            v->topsdirty = 1;
+        }
+    }
 }
 
 // What is at a height in the transcript, as a place in the source that a
