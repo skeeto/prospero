@@ -831,8 +831,10 @@ static Str tooljson(Arena *a, ToolEnv *te)
             "its entries.",
             {
                 {"path", "string", "Relative to the working directory, or absolute", 1, {}},
-                {"offset", "integer", "First line, from 1", 0, {}},
-                {"limit", "integer", "Lines, at most 2000", 0, {}},
+                {"offset", "integer", "The line number to start reading "
+                 "from (default 1)", 0, {}},
+                {"limit", "integer", "How many lines to read (default and "
+                 "at most 2000)", 0, {}},
             },
         },
         {
@@ -939,7 +941,8 @@ static Str tooljson(Arena *a, ToolEnv *te)
                 {"lines", "integer", "At most 2000 (default 100)", 0, {}},
                 {"from", "string", "Default tail", 0,
                  "\"enum\":[\"head\",\"tail\"]"},
-                {"offset", "integer", "First line, from 1, instead of from", 0, {}},
+                {"offset", "integer", "The line number to start reading "
+                 "from, in place of from", 0, {}},
             },
         },
         {
@@ -1505,6 +1508,7 @@ struct Args {
     Slice<AskQuestion> questions;  // ask_user
     Slice<Str>      issues;
     Str             repaired;   // what repairargs fixed, if anything
+    Str             note;       // read: arguments renamed or ignored
 };
 
 static void issue(Arena *a, Args *r, Str key, Str msg)
@@ -2461,6 +2465,81 @@ static void putanswers(JsonOut *w, QAnswers *qa)
 
 // Arguments for a tool, edit's as the session's format (EDIT_*) takes
 // them.
+// read's arguments under names other tools give them. Unknown names
+// were once dropped silently, so a model asking for "start_line" read
+// from line 1, again and again (#117). A start line, a count or an end
+// line under a common name stands in for offset or limit when that is
+// absent; any other name is ignored. Either way the note, shown after
+// what was read, says so and names read's own arguments.
+static void readaliases(Arena *a, Args *r, Json *j)
+{
+    static Str const starts[] = {
+        "start_line", "startLine", "line_start", "lineStart", "start",
+        "line", "line_number", "lineNumber", "first_line", "from",
+        "begin",
+    };
+    static Str const counts[] = {
+        "lines", "count", "line_count", "num_lines", "max_lines",
+        "length",
+    };
+    static Str const ends[] = {
+        "end_line", "endLine", "line_end", "lineEnd", "end", "last_line",
+        "to",
+    };
+    b32  hasoff = jsonget(j, "offset")->type > JSON_NULL;
+    b32  haslim = jsonget(j, "limit")->type > JSON_NULL;
+    i64  end    = 0;
+    Buf  used(a, 128);
+    Buf  ignored(a, 128);
+    for (Json *k = j->child; k; k = k->next) {
+        Str key = k->key;
+        if (key=="path" || key=="offset" || key=="limit") {
+            continue;
+        }
+        b32 start = 0, count = 0, last = 0;
+        for (iz i = 0; i < countof(starts); i++) start |= key == starts[i];
+        for (iz i = 0; i < countof(counts); i++) count |= key == counts[i];
+        for (iz i = 0; i < countof(ends);   i++) last  |= key == ends[i];
+        Buf *list = &ignored;
+        if (start && !hasoff) {
+            r->offset = argint(a, r, j, key, 0);
+            hasoff    = 1;
+            list      = &used;
+        } else if (count && !haslim) {
+            r->limit = argint(a, r, j, key, 0);
+            haslim   = 1;
+            list     = &used;
+        } else if (last && !haslim && !end) {
+            end  = argint(a, r, j, key, 0);
+            list = &used;
+        }
+        print(list, list->len ? Str(", ") : Str(""));
+        print(list, key);
+    }
+    if (end > 0) {
+        i64 first = r->offset>0 ? r->offset : 1;
+        r->limit  = end>=first ? end-first+1 : 1;
+    }
+    if (!used.len && !ignored.len) {
+        return;
+    }
+    Buf b(a, 256 + used.len + ignored.len);
+    print(&b, "[read takes path, offset (the line to start from, default 1) "
+              "and limit (how many lines, default and at most 2000).");
+    if (used.len) {
+        print(&b, " Taken as offset or limit: ");
+        print(&b, finish(&used));
+        putbyte(&b, '.');
+    }
+    if (ignored.len) {
+        print(&b, " Ignored: ");
+        print(&b, finish(&ignored));
+        putbyte(&b, '.');
+    }
+    print(&b, "]\n");
+    r->note = finish(&b);
+}
+
 static Args parseargs(Arena *a, i32 tool, Str raw, i32 edit)
 {
     Args   r  = {};
@@ -2477,6 +2556,7 @@ static Args parseargs(Arena *a, i32 tool, Str raw, i32 edit)
         r.path   = argstr(a, &r, j, "path", 1);
         r.offset = argint(a, &r, j, "offset", 0);
         r.limit  = argint(a, &r, j, "limit", 0);
+        readaliases(a, &r, j);
         if (r.offset < 0) issue(a, &r, "offset", "must be 1 or more");
         if (r.limit < 0) issue(a, &r, "limit", "must be 1 or more");
         break;
@@ -3170,6 +3250,7 @@ static ToolOut toolread(Os *os, Arena *a, Str cwd, Str path, Args *args, b32 tag
               :                     (iz)args->offset;
     iz limit = args->limit && args->limit<READ_LINES ? (iz)args->limit : (iz)READ_LINES;
     r.text = readbody(a, data, head, first, limit);
+    r.text = args->note.len ? concat(a, r.text, args->note) : r.text;
     r.ok   = 1;
     return r;
 }

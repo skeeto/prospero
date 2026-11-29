@@ -199,6 +199,32 @@ static void test_tools(Test *t)
         expect(t, "not an object", argsshow(a, TOOL_WRITE, "[1]"),
                "the arguments are not a valid JSON object; ");
 
+        // read under other tools' names (#117): stand-ins when offset
+        // or limit is absent, others ignored, and a note says which
+        expect(t, "read start_line", argsshow(a, TOOL_READ,
+               "{\"path\":\"p\",\"start_line\":1200,\"lines\":50}"), "p 1200 50");
+        expect(t, "read end_line", argsshow(a, TOOL_READ,
+               "{\"path\":\"p\",\"start_line\":10,\"end_line\":19}"), "p 10 10");
+        expect(t, "read end_line alone", argsshow(a, TOOL_READ,
+               "{\"path\":\"p\",\"end_line\":5}"), "p 0 5");
+        expect(t, "read end before start", argsshow(a, TOOL_READ,
+               "{\"path\":\"p\",\"line\":9,\"end\":3}"), "p 9 1");
+        expect(t, "read offset wins", argsshow(a, TOOL_READ,
+               "{\"path\":\"p\",\"offset\":7,\"line\":3}"), "p 7 0");
+        expect(t, "read bad alias", argsshow(a, TOOL_READ,
+               "{\"path\":\"p\",\"start\":\"x\"}"), "start: must be an integer; ");
+        {
+            Args n = parseargs(a, TOOL_READ,
+                "{\"path\":\"p\",\"offset\":7,\"line\":3,\"lines\":4,\"why\":1}",
+                EDIT_REPLACE);
+            expect(t, "read note", n.note,
+                   "[read takes path, offset (the line to start from, default 1) "
+                   "and limit (how many lines, default and at most 2000). Taken as "
+                   "offset or limit: lines. Ignored: line, why.]\n");
+            n = parseargs(a, TOOL_READ, "{\"path\":\"p\",\"offset\":7}", EDIT_REPLACE);
+            expect(t, "read no note", istr(a, n.note.len), "0");
+        }
+
         Args bad = parseargs(a, TOOL_READ, "{}", EDIT_REPLACE);
         Str  err = argserror(a, "read", "{}", &bad);
         expect(t, "argserror says how", istr(a, find(err, "Invalid arguments for tool \"read\"")==0 &&
@@ -460,6 +486,12 @@ static void test_tools(Test *t)
         o = toolread(os, a, "/w", "/w/r.txt", &r, 0);
         expect(t, "read window", o.text,
                "     2\tsecond\n[Showing lines 2-2 of 3. To read more, call read with offset=3.]\n");
+        r.note = "[note]\n";
+        o = toolread(os, a, "/w", "/w/r.txt", &r, 0);
+        expect(t, "read with note", o.text,
+               "     2\tsecond\n[Showing lines 2-2 of 3. To read more, call read with "
+               "offset=3.]\n[note]\n");
+        r.note   = {};
         r.offset = 9;
         o = toolread(os, a, "/w", "/w/r.txt", &r, 0);
         expect(t, "read past the end", o.text, "The file has only 3 lines, so offset 9 is past its end.");
