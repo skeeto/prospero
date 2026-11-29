@@ -17,20 +17,20 @@ static void testroles(Test *t)
     e->cfg = newconfig(v.os, &a, v.scratch, "/r/h.ini", 0);
     e->ini = e->cfg->ini;
 
-    Role ex = findrole(e, "explore");
+    Role ex = findrole(e, &a, "explore");
     expect(t, "explore over the built-in", concat(&a, concat(&a, ex.model, "|"),
            istr(&a, ex.deny==tooldeny("read grep glob skill"))), "small|1");
     expect(t, "explore keeps its prompt", istr(&a, startswith(ex.prompt, "Explore the code")), "1");
-    Role rd = findrole(e, "reader");
+    Role rd = findrole(e, &a, "reader");
     expect(t, "reader", concat(&a, concat(&a, rd.desc, "|"), concat(&a, rd.prompt,
            concat(&a, "|", rd.endpoint))), "Reads|Only read.|fast");
     expect(t, "reader tools", istr(&a, rd.deny==tooldeny("read glob")), "1");
-    Role op = findrole(e, "open");
+    Role op = findrole(e, &a, "open");
     expect(t, "a section's default tools", istr(&a, op.ok*10 + (op.deny==(TOOL_OFFMASK|TOOL_PLANMASK|TOOL_ASKMASK))), "11");
-    expect(t, "general", istr(&a, findrole(e, "general").deny),
+    expect(t, "general", istr(&a, findrole(e, &a, "general").deny),
            istr(&a, TOOL_OFFMASK|TOOL_PLANMASK|TOOL_ASKMASK));
-    expect(t, "no such role", istr(&a, findrole(e, "nope").ok), "0");
-    expect(t, "no empty role", istr(&a, findrole(e, "").ok), "0");
+    expect(t, "no such role", istr(&a, findrole(e, &a, "nope").ok), "0");
+    expect(t, "no empty role", istr(&a, findrole(e, &a, "").ok), "0");
 
     ToolEnv te = {};
     taskroles(e, &a, v.scratch, &te);
@@ -58,7 +58,9 @@ static void testcmdroles(Test *t)
              "[command ctags]\nusage = ctags -x <src:read>...\n"
              "[role finder]\ndescription = Finds\ntools = read rg\n"
              "[role norg]\ndescription = No rg\ntools = * -rg\n"
-             "[role open]\n");
+             "[role open]\n"
+             "[role explore]\ntools = +rg -skill\n"
+             "[role lean]\ndescription = Lean\ntools = -shell -ctags\n");
     Engine *e = alloc<Engine>(&a);
     e->os  = v.os;
     e->cfg = newconfig(v.os, &a, v.scratch, "/r/h.ini", 0);
@@ -69,13 +71,17 @@ static void testcmdroles(Test *t)
     expect(t, "task roles with commands", te.roles,
            "\n- explore: Finds and reads code to answer a question, and reports "
            "what it found; it cannot change files or use the shell (tools: read, "
-           "grep, glob, skill)\n- general: Does any task, with every tool (every tool)\n"
+           "grep, glob, rg)\n- general: Does any task, with every tool (every tool)\n"
            "- finder: Finds (tools: read, rg)\n"
            "- norg: No rg (tools: read, write, edit, shell, grep, glob, todo_write, "
            "jobs, job_output, job_kill, task, desktop, skill, sessions, "
            "send_message, memory, web_search, web_fetch, read_terminal, "
            "open_mcp_server, ctags)\n"
-           "- open: (no description) (every tool)");
+           "- open: (no description) (every tool)\n"
+           "- lean: Lean (tools: read, write, edit, grep, glob, todo_write, "
+           "jobs, job_output, job_kill, task, skill, sessions, "
+           "send_message, memory, web_search, web_fetch, read_terminal, "
+           "open_mcp_server, rg)");
 
     Buf     b(&a, 1024);
     JsonOut w = {&b};
@@ -91,8 +97,17 @@ static void testcmdroles(Test *t)
         print(&got, " ");
     }
     expect(t, "roles' commands", finish(&got),
-           "explore=[] general=[\"rg\",\"ctags\"] finder=[\"rg\"] "
-           "norg=[\"ctags\"] open=[\"rg\",\"ctags\"] ");
+           "explore=[\"rg\"] general=[\"rg\",\"ctags\"] finder=[\"rg\"] "
+           "norg=[\"ctags\"] open=[\"rg\",\"ctags\"] lean=[\"rg\"] ");
+    expect(t, "an edited list over explore's",
+           roletools(&a, "read grep glob skill", "+rg -skill"),
+           "read grep glob skill  rg -skill");
+    expect(t, "an edited list over none", roletools(&a, "* -desktop", "-shell"),
+           "* -desktop -shell");
+    expect(t, "a plus later on", roletools(&a, "x", "read +rg"), "read  rg");
+    Str same = "read rg";
+    expect(t, "a plain list as is", istr(&a, roletools(&a, "x", same).data==same.data), "1");
+    expect(t, "a lone + is a word", roletools(&a, "x", "read +"), "read +");
 }
 
 // Settings' view of the user's commands (config.get's commands): the

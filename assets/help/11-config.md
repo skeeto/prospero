@@ -334,7 +334,8 @@ and are asked to test their work, which a small model needs.
   notation, and `usage.NAME` another, which the agent's words must
   match; paths tagged `<x:read>` or `<x:write>` go through the guard,
   and `{words}` are passed but never shown, to harden a program that
-  reads its own config. `program` defaults to NAME, and one in a
+  reads its own config. `<x:any>...` takes any words, unchecked, as
+  `usage = cymbal [<args:any>...]`, in a form with no options. `program` defaults to NAME, and one in a
   directory the agent may write to is refused. Only your own file's
   count; a role's tools list names them as it names tools. It is not a
   sandbox: a program does as it likes with what it is given. A

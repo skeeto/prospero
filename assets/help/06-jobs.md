@@ -66,7 +66,10 @@ once. Each runs in a role:
 A role's `tools` are read left to right: `*` is every tool, `default`
 those a role has when it names none (every tool but desktop), and
 `-NAME` takes one away. So `tools = default desktop` adds the desktop
-tool, and `tools = * -shell` gives every tool but the shell. The New
+tool, and `tools = * -shell` gives every tool but the shell. A list
+that begins with `+NAME` or `-NAME` changes what the role has without
+one: `[role explore]` with `tools = +rg` keeps explore's tools and
+adds the rg command. The New
 session dialog's Role starts a session in a role, too.
 
 Plan mode's tools and `ask_user` come only by name, never with `*`

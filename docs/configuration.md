@@ -522,8 +522,8 @@ form begins with NAME or the program's name, then:
   what may repeat;
 - `<name>` a word the agent gives, the name being what it sees. A tag
   says what it is: `<x:read>` a path the program reads, `<x:write>` one
-  it writes, and `<x:int>` a whole number. Untagged, it is passed as
-  given;
+  it writes, `<x:int>` a whole number, and `<x:any>` any word at all
+  (see below). Untagged, it is passed as given;
 - `{words}`, passed where they stand but never shown to the agent nor
   matched.
 
@@ -538,6 +538,24 @@ path a program reads inside the session's folder is passed relative to
 it (`./` in front where its first character could be read as an option
 or a response file), and every other path absolute, each just as the
 guard judged it.
+
+To give a program whatever the agent likes, tag an operand `any`. Its
+words go as given, those beginning with `-` too, so a form with one
+lists no options and no `--`. Fixed words and hidden words still
+stand where they are, and other placeholders are as strict as ever:
+
+    [command cymbal]
+    usage = cymbal [<args:any>...]
+
+    [command gitlog]
+    program = git
+    usage = git {-c core.fsmonitor=false} log [<rest:any>...]
+
+Nothing guards what such a form passes. The program reads every
+option it has, including those that run other programs or write
+files, and no path in its words is checked. Plan mode refuses such a
+form, and a call through one counts as a change. Use it for programs
+you would trust with the shell.
 
 Hidden words harden a program that reads its own configuration, some
 of which may lie in the workspace:
@@ -573,8 +591,13 @@ every command; a built-in model's session with neither has none. A
 role's tools list names commands as it names tools: NAME for one, `*`
 for every one, and `-NAME` to take one away, while `default` gives
 none. The built-in `explore` role has a command only when `[role
-explore] tools` names it. A subagent has its role's commands, or else
-its parent's.
+explore] tools` names it. A list that begins with `+NAME` or `-NAME`
+changes what the role has without one, so `tools = +rg` gives
+`explore` its usual tools and rg, and `tools = -shell` gives another
+role everything it has by default but the shell; for a subagent, a
+role with no list has its parent's commands and MCP tools, so such a
+list edits those. A subagent has its role's commands, or else its
+parent's.
 
 Only your own file's `[command]` sections count: anything an included
 file sets for one is ignored, as an included form would widen what may
@@ -622,7 +645,8 @@ with them:
   such as `make`, `pytest`, or git's hooks; leave those out of a role
   used to plan.
 - Tag every path with `:read` or `:write`: an untagged word goes to
-  the program as given, and the guard never sees it.
+  the program as given, and the guard never sees it. An `<x:any>`
+  word is not checked at all, options included.
 - An option whose value is optional, as `--color[=WHEN]`, is written
   `--color=<when>`, so that the next word is never taken as its value.
 - Single-dash long options, as `find -name`, are not supported.

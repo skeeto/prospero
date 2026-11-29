@@ -2966,25 +2966,31 @@ def command_roles(t):
     """Commands come with roles as MCP tools do: a role naming one has it,
     a role with no tools has every one, * -NAME takes it away, explore
     has none, and a call to one not offered says so; the task tool lists
-    each role's commands. A built-in model's session with no role or
-    tools has none, though a role gives it its commands."""
+    each role's commands. A list that begins with -NAME edits what a
+    role has without one: every command, or a subagent's parent's. A
+    built-in model's session with
+    no role or tools has none, though a role gives it its commands."""
     P = argvprog(t, t.host.join(t.base, "bin"), "printargs")
     addconfig(t, f"[command lister]\nprogram = {P.program}\nusage = lister {P.hidden}<word>\n"
                  "[role named]\ndescription = Named\ntools = read lister\n"
                  "[role nolist]\ndescription = No list\n"
                  "[role notit]\ndescription = Not it\ntools = * -lister\n"
+                 "[role plus]\ndescription = Plus\ntools = -shell\n"
+                 "[role named2]\ndescription = No lister\ntools = read task\n"
                  "[endpoint g]\nkind = builtin\n")
     r = t.run(timeout=60)
     t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
     own, kids = r.sessions()
-    t.check(sorted(k["role"] for k in kids) == ["explore", "named", "nolist", "notit"],
-            f"kids {kids}")
+    t.check(sorted(k["role"] for k in kids) ==
+            ["explore", "named", "named2", "nolist", "notit", "plus", "plus"], f"kids {kids}")
     ends = r.all("tool.end", own)
-    t.check(len(ends) == 4, f"{len(ends)} tasks")
-    if len(ends) == 4:
+    t.check(len(ends) == 6, f"{len(ends)} tasks")
+    if len(ends) == 6:
         said = [report(e["text"]) or "" for e in ends]
         t.check(said[0].startswith("yes: [hi]\n"), f"named {said[0]!r}")
         t.check(said[1].startswith("yes: [hi]\n"), f"no list {said[1]!r}")
+        t.check(said[4].startswith("yes: [hi]\n"), f"plus {said[4]!r}")
+        t.check("no: " in said[5] and "not among" in said[5], f"nested plus {said[5]!r}")
         for i in (2, 3):
             t.check(said[i].startswith("no: ") and
                     "[command lister] is not among this session's tools" in said[i],
@@ -3001,6 +3007,9 @@ def command_roles(t):
             f"no list {lines.get('- nolist')!r}")
     notit = lines.get("- notit", "")
     t.check("(tools: read, write" in notit and "lister" not in notit, f"not it {notit!r}")
+    plus = lines.get("- plus", "")
+    t.check("(tools: read, write, edit, grep" in plus and plus.endswith(", lister)"),
+            f"plus {plus!r}")
 
     h = t.headless()
     try:
@@ -3327,13 +3336,17 @@ def command_guard(t):
 @scenario(bound=20)
 def command_plan(t):
     """In plan mode a command's read runs, a write value outside what plan
-    mode allows is refused, and one in the session's scratch runs."""
+    mode allows is refused, and one in the session's scratch runs; a form
+    whose words go as given (any) is refused, and outside plan mode runs
+    them as given."""
     P = argvprog(t, t.host.join(t.base, "bin"), "printargs")
     t.host.mkdir(t.host.join(t.work, "src"))
     addconfig(t, f"[command lister]\nprogram = {P.program}\n"
                  f"usage = lister {P.hidden}[<path:read>...]\n"
                  f"[command writer]\nprogram = {P.program}\n"
-                 f"usage = writer {P.hidden}-o <out:write>\n")
+                 f"usage = writer {P.hidden}-o <out:write>\n"
+                 f"[command loose]\nprogram = {P.program}\n"
+                 f"usage = loose {P.hidden}[<words:any>...]\n")
     h = t.headless()
     try:
         sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake", attended=1,
@@ -3341,17 +3354,26 @@ def command_plan(t):
         scratch = logged(t, sid)[0]["scratch"]
         notes = scratch + "/notes.txt"
         cmdgo(h, sid, ["lister", {"args": ["src"]}], ["writer", {"args": ["-o", "out.txt"]}],
-              ["writer", {"args": ["-o", notes]}])
+              ["writer", {"args": ["-o", notes]}], ["loose", {"args": ["-x"]}])
         ended(h, sid, 1)
         ends = h.all("tool.end", sid)
         st = [x["status"] for x in ends]
-        t.check(st == ["ok", "denied", "ok"], f"statuses {st}: {ends}")
-        if len(ends) == 3:
+        t.check(st == ["ok", "denied", "ok", "denied"], f"statuses {st}: {ends}")
+        if len(ends) == 4:
+            t.check("as given" in ends[3]["text"] and "plan mode" in ends[3]["text"],
+                    f"loose {ends[3]}")
             t.check(ends[0]["text"].startswith("[src]\n"), f"read {ends[0]}")
             t.check("plan mode" in ends[1]["text"].lower(), f"why {ends[1]}")
             t.check(ends[2]["text"].startswith(f"[-o]\n[{pathword(t, notes)}]\n"),
                     f"scratch {ends[2]}")
         t.check(not h.all("ask", sid), f"nothing asked {h.all('ask', sid)}")
+
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake", attended=1)["sid"]
+        cmdgo(h, sid, ["loose", {"args": ["-x", "--", "../y"]}])
+        ended(h, sid, 1)
+        end = h.all("tool.end", sid)[-1]
+        t.check(end["status"] == "ok" and end["text"].startswith("[-x]\n[--]\n[../y]\n"),
+                f"as given {end}")
     finally:
         rc = h.close()
     t.check(rc == 0, f"headless exit {rc}")

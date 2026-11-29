@@ -45,8 +45,10 @@ enum : i32 {
     CMD_LINTCAP  = 1 << 18,    // cmdlint's carve, which every form fits
 };
 
-// A placeholder's tag: <name>, <name:read>, <name:write>, <name:int>
-enum : i32 { PH_STR, PH_READ, PH_WRITE, PH_INT };
+// A placeholder's tag: <name>, <name:read>, <name:write>, <name:int>,
+// <name:any>. An any operand takes a word as given, one beginning with -
+// too, in a form that lists no options and no -- (cmdparse).
+enum : i32 { PH_STR, PH_READ, PH_WRITE, PH_INT, PH_ANY };
 
 // An option a form lists: a flag, or one taking a value.
 struct CmdOpt {
@@ -99,6 +101,7 @@ struct CmdForm {
     i32            optat;   // the top-level item where options go, or -1
     b32            dd;      // it has --
     b32            writes;  // it has a write placeholder
+    b32            any;     // it has an any placeholder: no options, no --
 };
 
 struct Command {
@@ -106,6 +109,7 @@ struct Command {
     Str            base;    // the program's base name
     Slice<CmdForm> forms;   // those that parse, in order
     b32            writes;  // one of them has a write placeholder
+    b32            any;     // one of them has an any placeholder
     Str            err;     // the first form that does not parse: why,
     i32            col;     //   where, 1-based,
     i32            errform; //   and which, 0-based
@@ -135,6 +139,7 @@ struct CmdMatch {
     Slice<Str>    argv;   // the words after the program
     Slice<CmdPath> paths;
     iz            form;   // the form that matched
+    b32           any;    // it passes words as given (PH_ANY)
     Str           issue;  // why none did
     iz            blame;  // the word blamed, as given; the count for none
     Str           fix;    // how the words were taken, if not as given
@@ -304,8 +309,10 @@ static b32 cmdlexph(CmdLex *x, Str s, iz col, i32 *type)
         *type = PH_WRITE;
     } else if (c.tail == "int") {
         *type = PH_INT;
+    } else if (c.tail == "any") {
+        *type = PH_ANY;
     } else {
-        return cmdlexfail(x, "a placeholder's type is read, write or int", col);
+        return cmdlexfail(x, "a placeholder's type is read, write, int or any", col);
     }
     return 1;
 }
@@ -494,6 +501,9 @@ static i32 cmdaddopt(CmdParse *p, Str name, Str ph, i32 type, b32 glued, i32 col
     }
     if (p->opts.len == CMD_OPTIONS) {
         cmdfail(p, "too many options: at most 64", col);
+        return -1;
+    } else if (type == PH_ANY) {
+        cmdfail(p, "an any placeholder is an operand, not an option's value", col);
         return -1;
     }
     CmdOpt *o = p->opts.data + p->opts.len++;
@@ -744,14 +754,16 @@ static b32 cmdclassify(CmdParse *p, CmdNode *n)
     return 1;
 }
 
-static b32 cmdhaswrite(CmdNode *n)
+// The first placeholder of a type in a part, or null.
+static CmdNode *cmdfindph(CmdNode *n, i32 type)
 {
-    if (n->kind==CN_PH && n->type==PH_WRITE) {
-        return 1;
+    if (n->kind==CN_PH && n->type==type) {
+        return n;
     }
     for (CmdNode *k = n->kids; k; k = k->next) {
-        if (cmdhaswrite(k)) {
-            return 1;
+        CmdNode *r = cmdfindph(k, type);
+        if (r) {
+            return r;
         }
     }
     return 0;
@@ -902,12 +914,17 @@ static Str cmdparse(Arena *perm, Arena scratch, Str usage, Str name, Str base,
         cmdclassify(&p, root);
     }
 
-    // -- once, at the top level, with no option after it
+    // -- once, at the top level, with no option after it; neither where
+    // a word goes as given, since a word the call gives may be either
+    CmdNode *any = root && !p.err.data ? cmdfindph(root, PH_ANY) : 0;
     i32 optat = -1;
     b32 dd    = 0;
     i32 top   = 0;
     for (CmdNode *k = root ? root->kids : 0; k && !p.err.data; k = k->next, top++) {
-        if (k->hasdd && dd) {
+        if (any && (k->hasopt || k->hasdd)) {
+            cmdfail(&p, "a usage with an any placeholder lists no options "
+                        "and no --: the words go as given", k->col);
+        } else if (k->hasdd && dd) {
             cmdfail(&p, "-- goes at the top level, once, as -- or [--]", k->col);
         } else if (k->hasopt && dd) {
             cmdfail(&p, "options must come before --", k->col);
@@ -946,7 +963,8 @@ static Str cmdparse(Arena *perm, Arena scratch, Str usage, Str name, Str base,
     }
     f->optat  = optat;
     f->dd     = dd;
-    f->writes = cmdhaswrite(root);
+    f->any    = any != 0;
+    f->writes = cmdfindph(root, PH_WRITE) != 0;
     for (iz i = 0; i < p.opts.len; i++) {
         f->writes |= p.opts[i].type == PH_WRITE;
     }
@@ -998,6 +1016,7 @@ static Command cmdcompile(Arena *a, Str name, Str base, Slice<Str> forms, b32 wi
         }
         c.forms.data[c.forms.len++] = f;
         c.writes |= f.writes;
+        c.any    |= f.any;
     }
     return c;
 }
@@ -1546,6 +1565,8 @@ static Str cmdoperandbad(Arena *a, CmdForm *f, CmdInst *in, Str w, b32 late, b32
     }
     if (n->type==PH_READ || n->type==PH_WRITE) {
         return cmdpathbad(w, win);
+    } else if (n->type == PH_ANY) {
+        return {};  // as given, an option word too
     }
     // On Windows a word led by / or a look-alike of - is no option word,
     // so it gets here before the call's -- too, where a native program,
@@ -1739,8 +1760,9 @@ static CmdTry cmdtry(Arena *a, CmdForm *f, CmdWords *x, CmdState *st, b32 win)
     iz     nops  = 0;
     Slice<CmdOcc> occ = {};
 
-    // Options, before the call's --
-    b32 ended = 0;
+    // Options, before the call's --; with an any placeholder none, and
+    // the call's -- a word as any other
+    b32 ended = f->any;
     for (iz i = 0; i < n; i++) {
         Str w = x->w[i];
         if (!ended && w=="--") {
@@ -1748,7 +1770,7 @@ static CmdTry cmdtry(Arena *a, CmdForm *f, CmdWords *x, CmdState *st, b32 win)
             continue;
         } else if (ended || w.len<2 || w[0]!='-') {
             ops[nops]    = i;
-            late[nops++] = ended;
+            late[nops++] = ended && !f->any;
             continue;
         }
 
@@ -2018,6 +2040,7 @@ static CmdMatch cmdmatch(Arena *a, Command *c, CmdArgs *ca, b32 win)
                 m.argv  = r.argv;
                 m.paths = r.paths;
                 m.form  = i;
+                m.any   = c->forms[i].any;
                 if (again) {
                     Buf b(a, 128);
                     print(&b, "the first word, ");

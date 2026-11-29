@@ -266,7 +266,16 @@ static void test_command(Test *t)
             {"rg [--] <p> [--]", "13: -- goes at the top level, once, as -- or [--]"},
             {"rg [<a> [--] <b>]", "4: -- goes at the top level, once, as -- or [--]"},
             {"rg [--]... <p>", "4: -- goes at the top level, once, as -- or [--]"},
-            {"rg <p:regex>", "4: a placeholder's type is read, write or int"},
+            {"rg <p:regex>", "4: a placeholder's type is read, write, int or any"},
+            {"rg [-n] [<a:any>...]", "4: a usage with an any placeholder lists no "
+                                     "options and no --: the words go as given"},
+            {"rg <a:any>... [-n]", "15: a usage with an any placeholder lists no "
+                                   "options and no --: the words go as given"},
+            {"rg [--] <a:any>...", "4: a usage with an any placeholder lists no "
+                                   "options and no --: the words go as given"},
+            {"rg -x<v:any>", "4: an any placeholder is an operand, not an option's value"},
+            {"rg --x=<v:any> <p>", "4: an any placeholder is an operand, not an option's value"},
+            {"rg -x <v:any>", "4: an any placeholder is an operand, not an option's value"},
             {"rg <> x", "4: a placeholder needs a name"},
             {"rg <a b>", "4: a < is not closed"},
             {"rg <a!> x", "4: a placeholder's name is letters, digits, _, . and -, at most 32"},
@@ -860,6 +869,43 @@ static void test_command(Test *t)
         };
         ctrows(t, &a, "u11", &u11, rows, countof(rows));
         expect(t, "u11.shown", cmdshown(&a, u11form), "git log [-n <n:int>] [--] [<path:read>...]");
+    }
+
+    // U12, words as given: no options, the call's -- a word too, and
+    // other placeholders as strict as anywhere
+    Command u12 = ctmake(t, &a, "cymbal", "cymbal", "cymbal {--quiet} [<args:any>...]");
+    {
+        static CtRow const rows[] = {
+            {"", "--quiet"},
+            {"-x --y=1 -- z", "--quiet -x --y=1 -- z"},
+            {"--quiet @f +5 ../x", "--quiet --quiet @f +5 ../x"},
+            {"{\"args\":[\"cymbal\",\"-v\"]}", "--quiet cymbal -v"},  // as given, which matches
+        };
+        ctrows(t, &a, "u12", &u12, rows, countof(rows));
+        static CtRow const wrows[] = {{"/x -y", "--quiet /x -y"}};
+        ctrows(t, &a, "u12.win", &u12, wrows, countof(wrows), 1);
+        CmdMatch m = {};
+        ctcall(&a, &u12, ctwords(&a, "-x"), 0, &m);
+        expect(t, "u12.any", istr(&a, m.ok*10 + m.any), "11");
+        expect(t, "u12.compiled", istr(&a, u12.any*10 + u12.writes), "10");
+    }
+    Command u13 = ctmake(t, &a, "git", "git",
+                         "git {-c core.fsmonitor=false} log [<rest:any>...]",
+                         "git show <rev> [<path:read>...]");
+    {
+        static CtRow const rows[] = {
+            {"log --oneline -5", "-c core.fsmonitor=false log --oneline -5"},
+            {"--oneline", "!args[0] \"--oneline\": expected log"},
+            {"show -p", "!args[1] \"-p\": unknown option -p"},
+            {"show HEAD ../x", "show HEAD /x"},
+        };
+        ctrows(t, &a, "u13", &u13, rows, countof(rows));
+        CmdMatch m = {};
+        ctcall(&a, &u13, ctwords(&a, "show HEAD"), 0, &m);
+        expect(t, "u13.not any", istr(&a, m.ok*10 + m.any), "10");
+        Command sub = ctmake(t, &a, "tool", "tool", "tool <sub> [<rest:any>...]");
+        expect(t, "u13.sub", ctcall(&a, &sub, ctwords(&a, "-x y")),
+               "!args[0] \"-x\": may not begin with - (this usage has no --)");
     }
 
     // A word with a blank, sent as one element

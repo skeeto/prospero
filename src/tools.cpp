@@ -278,6 +278,41 @@ static u32 tooldeny(Str list)
     return (((u32)1<<TOOL_COUNT) - 1) & ~have;
 }
 
+// A role's tools list as written, over base, the list it has without
+// one: a first word +NAME or -NAME edits base rather than starting from
+// none, as in "+rg" or "-skill", and a + anywhere is dropped, as +NAME
+// adds just as NAME does. In a, unless the list needs no change.
+static Str roletools(Arena *a, Str base, Str list)
+{
+    Str  first = {};
+    b32  plus  = 0;
+    for (Str rest = list; rest.len;) {
+        iz i = 0;
+        for (; i<rest.len && (whitespace(rest[i]) || rest[i]==','); i++) {}
+        rest = cuthead(rest, i);
+        for (i = 0; i<rest.len && !whitespace(rest[i]) && rest[i]!=','; i++) {}
+        Str word = takehead(rest, i);
+        rest  = cuthead(rest, i);
+        first = first.data ? first : word;
+        plus |= word.len>1 && word[0]=='+';
+    }
+    b32 edits = first.len>1 && (first[0]=='+' || first[0]=='-');
+    if (!edits && !plus) {
+        return list;
+    }
+    Buf b(a, base.len + list.len + 1);
+    if (edits) {
+        print(&b, base);
+        putbyte(&b, ' ');
+    }
+    for (iz i = 0; i < list.len; i++) {
+        b32 start = !i || whitespace(list[i-1]) || list[i-1]==',';
+        b32 more  = i+1<list.len && !whitespace(list[i+1]) && list[i+1]!=',';
+        putbyte(&b, start && more && list[i]=='+' ? ' ' : list[i]);
+    }
+    return finish(&b);
+}
+
 // Tools that change files or run commands, for the todo reminder.
 static b32 toolmutates(i32 tool)
 {

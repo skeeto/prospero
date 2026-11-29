@@ -553,6 +553,7 @@ struct ShellRun {
     b32  cmd;
     Slice<Str> writes;  // its write values, and the configuration's files
                         // they hold, for cfgwrote
+    b32  any;           // its words went as given (an any placeholder)
 };
 
 // A [command NAME] a session offers (cmdoffer), as its prefix has it:
@@ -4473,7 +4474,8 @@ static void toolend(Session *s, Arena scratch, Str status, Str text,
     s->progressed |= done;
     // A command that ran was started this call (startcmd), its writes
     // its own
-    b32 wrote = done && cmdtoolof(s, c->name) && s->sh.cmd && s->sh.writes.len;
+    b32 wrote = done && cmdtoolof(s, c->name) && s->sh.cmd &&
+                (s->sh.writes.len || s->sh.any);
     if (done && (toolmutates(toolfind(c->name)) || wrote)) {
         s->mutations++;
     }
@@ -16956,7 +16958,7 @@ static b32 cmdcovered(Session *s, Slice<CmdPath> paths, Slice<GuardPath> gps, iz
 // command line (winline), which the child is given verbatim. Returns 0
 // if it could not start, os_lasterr saying why.
 static b32 startcmd(Session *s, Arena scratch, CmdTool *ct, Slice<Str> argv,
-                    Str line, Slice<Str> writes)
+                    Str line, Slice<Str> writes, b32 any)
 {
     Engine  *e   = s->e;
     Block   *c   = &s->calls[s->callidx];
@@ -16964,6 +16966,7 @@ static b32 startcmd(Session *s, Arena scratch, CmdTool *ct, Slice<Str> argv,
     ShellRun sh  = {};
     sh.tool    = TOOL_SHELL;
     sh.cmd     = 1;
+    sh.any     = any;
     sh.timeout = ct->timeout>0 ? ct->timeout : SHELL_DEFAULT;
     sh.start   = os_ticks(e->os);
     sh.command = clone(&s->perm, cmdshowline(&scratch, argv));
@@ -17045,6 +17048,18 @@ static b32 cmdcall(Session *s, Arena scratch, CmdTool *ct)
                    ? lengthcuttext(&scratch, c)
                    : cmderror(&scratch, ct->name, c->args, ct->forms, issues);
         toolend(s, scratch, "error", text, 0, 0, {}, 0);
+        return 1;
+    }
+    if (m.any && planning(s)) {
+        // Its words go as given, so nothing says what it may change
+        Buf b(&scratch, 256 + ct->name.len);
+        print(&b, "Not run: the usage it matched gives ");
+        print(&b, ct->name);
+        print(&b, " its words as given (an any placeholder), so nothing says "
+                  "what it would change, and plan mode changes nothing outside "
+                  "the plan.");
+        toolstart(s, scratch);
+        toolend(s, scratch, "denied", finish(&b), 0, 0, {}, 0);
         return 1;
     }
 
@@ -17232,7 +17247,7 @@ static b32 cmdcall(Session *s, Arena scratch, CmdTool *ct)
     s->callfix = fix.len ? clone(&s->perm, fix) : Str{};
 
     toolstartat(s, scratch, s->callidx, argv, m.paths);
-    if (!startcmd(s, scratch, ct, argv, line, writes)) {
+    if (!startcmd(s, scratch, ct, argv, line, writes, m.any)) {
         Str err  = os_lasterr(os, &scratch);
         Str text = concat(&scratch, "The command could not be started: ", err);
         toolend(s, scratch, "error", text, 0, 0, {}, 0);
@@ -20855,6 +20870,8 @@ struct Role {
     Str endpoint;
     u32 deny;      // tools not offered
     Str mcp;       // the tools it names, null if none: MCP tools by name
+    Str edits;     // a tools list editing no list, which for a subagent
+                   // edits its parent's filter, as no list inherits it
     b32 ok;
 };
 
@@ -20885,8 +20902,11 @@ static struct {
 
 // A role by name: a [role NAME] section's settings, over a built-in
 // role's for the keys the section leaves out. Not ok if there is no
-// such role. The strings may be the configuration's, until it reloads.
-static Role findrole(Engine *e, Str name)
+// such role. The strings may be the configuration's, until it reloads,
+// or a's: a tools list that edits what the role has without one
+// (roletools), the built-in role's, else a role's default tools with
+// every MCP tool and command, which no list means.
+static Role findrole(Engine *e, Arena *a, Str name)
 {
     Role r = {};
     i32  b = -1;
@@ -20899,11 +20919,10 @@ static Role findrole(Engine *e, Str name)
     Config *c     = e->cfg;
     Str     desc  = cfgown(c, "role", name, "description");
     Str     pr    = cfgown(c, "role", name, "prompt");
-    Str     tools = cfgown(c, "role", name, "tools");
-    if (!tools.data) {
-        tools = b>=0 && builtinroles[b].tools.data ? builtinroles[b].tools
-                                                   : cfgget(c, "role", name, "tools", 0);
-    }
+    Str     own   = cfgown(c, "role", name, "tools");
+    Str     base  = b>=0 && builtinroles[b].tools.data ? builtinroles[b].tools : Str{};
+    Str     tools = own.data ? roletools(a, base.data ? base : Str("* -desktop"), own) :
+                    base.data ? base : cfgget(c, "role", name, "tools", 0);
     r.name     = name;
     r.desc     = desc.data ? trim(desc) : b>=0 ? builtinroles[b].desc : Str{};
     r.prompt   = pr.data ? trim(pr) : b>=0 ? builtinroles[b].prompt : Str{};
@@ -20911,8 +20930,8 @@ static Role findrole(Engine *e, Str name)
     r.model    = trim(cfgget(c, "role", name, "model", 0));
     r.endpoint = trim(cfgget(c, "role", name, "endpoint", 0));
     r.deny     = tooldeny(tools);
-    r.mcp      = cfgown(c, "role", name, "tools").data ? tools :
-                 b>=0 && builtinroles[b].tools.data ? builtinroles[b].tools : Str{};
+    r.mcp      = own.data || base.data ? tools : Str{};
+    r.edits    = own.data && !base.data && tools.data!=own.data ? own : Str{};
     r.ok       = 1;
     return r;
 }
@@ -20959,12 +20978,16 @@ static Slice<Str> rolenames(Engine *e, Arena *a)
 // over.
 static void putroles(Engine *e, JsonOut *w)
 {
-    Slice<Str> names = rolenames(e, w->b->a);
-    Slice<Str> cmds  = cfgcommands(w->b->a, e->cfg->user);
+    Slice<Str>  names = rolenames(e, w->b->a);
+    Slice<Str>  cmds  = cfgcommands(w->b->a, e->cfg->user);
+    Slice<Role> roles = {};
+    for (iz i = 0; i < names.len; i++) {
+        roles = push(w->b->a, roles, findrole(e, w->b->a, names[i]));
+    }
     putkey(w, "roles");
     putarray(w);
-    for (iz i = 0; i < names.len; i++) {
-        Role r = findrole(e, names[i]);
+    for (iz i = 0; i < roles.len; i++) {
+        Role r = roles[i];
         putobject(w);
         putstrkey(w, "name", r.name);
         putstrkey(w, "description", r.desc);
@@ -20998,7 +21021,7 @@ static void taskroles(Engine *e, Arena *perm, Arena scratch, ToolEnv *te)
 
     Buf text(&scratch, 1024);
     for (iz i = 0; i < names.len; i++) {
-        Role r = findrole(e, names[i]);
+        Role r = findrole(e, &scratch, names[i]);
         print(&text, "\n- ");
         print(&text, r.name);
         print(&text, ": ");
@@ -21114,7 +21137,7 @@ static Session *newchild(Session *p, Arena scratch, iz k, Args *args, Str *err,
     Engine *e    = p->e;
     Block  *c    = &p->calls[k];
     Str     name = args->role.len ? args->role : Str("general");
-    Role    r    = findrole(e, name);
+    Role    r    = findrole(e, &scratch, name);
     if (!r.ok) {
         Buf b(&p->perm, 256);
         print(&b, "No role is named \"");
@@ -21204,7 +21227,10 @@ static Session *newchild(Session *p, Arena scratch, iz k, Args *args, Str *err,
                  deskdeny(e, scratch, 1) | skilldeny(e) | webdeny(e) |
                  (p->te.deny & TOOL_TERMMASK) | termdeny(e, 1) |
                  TOOL_PLANMASK | TOOL_ASKMASK;
-    s->mcpfilter = r.mcp.data ? clone(&s->perm, r.mcp) :
+    Str filter   = r.edits.data && p->mcpfilter.data
+                   ? roletools(&scratch, p->mcpfilter, r.edits)  // as below, edited
+                   : r.mcp;
+    s->mcpfilter = filter.data ? clone(&s->perm, filter) :
                    p->mcpfilter.data ? clone(&s->perm, p->mcpfilter) : Str{};
     s->te.deny  |= lazydeny(e, s->mcpfilter);
     for (iz i = 0; i < p->mcpopen.len; i++) {
@@ -23042,7 +23068,7 @@ static void cmdnew(Engine *e, Arena scratch, i64 id, Json *j)
         return;
     }
     name = task.ok && !name.len ? Str("general") : name;
-    Role role  = name.len ? findrole(e, name) : Role{};
+    Role role  = name.len ? findrole(e, &scratch, name) : Role{};
     if (name.len && !role.ok && task.ok) {
         Buf b(&scratch, 512);
         print(&b, "no role is named \"");

@@ -3386,8 +3386,17 @@ def sc_command_run(model, n, req):
 
 
 def sc_command_roles(model, n, req):
-    # Each subagent calls lister, offered or not, and says which it was
+    # Each subagent calls lister, offered or not, and says which it was;
+    # "nested" asks one of its own in the role plus, and passes on what
+    # it said
     k = step(req)
+    if "# Subagent" in system_of(req) and "nested" in last_user_text(req):
+        if k == 0:
+            yield from tool(model, n, "task",
+                            {"description": "Deep", "prompt": "deep", "role": "plus"})
+        else:
+            yield from answer(model, "deep " + tool_results(req)[0][:600])
+        return
     if "# Subagent" in system_of(req):
         if k == 0:
             yield from tool(model, n, "lister", {"args": ["hi"]})
@@ -3400,7 +3409,9 @@ def sc_command_roles(model, n, req):
             ("task", {"description": "Named", "prompt": "named", "role": "named"}),
             ("task", {"description": "No list", "prompt": "nolist", "role": "nolist"}),
             ("task", {"description": "Not it", "prompt": "notit", "role": "notit"}),
-            ("task", {"description": "Explore", "prompt": "explore", "role": "explore"})])
+            ("task", {"description": "Explore", "prompt": "explore", "role": "explore"}),
+            ("task", {"description": "Plus", "prompt": "plus", "role": "plus"}),
+            ("task", {"description": "Nested", "prompt": "nested", "role": "named2"})])
     else:
         yield from answer(model, "Heard them.")
 

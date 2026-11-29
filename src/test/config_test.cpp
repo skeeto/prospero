@@ -3004,8 +3004,8 @@ static void testcfgcommand(Test *t)
         "agent is not offered it\n"
         "/c/prospero.ini:9:14: error: a [ is not closed\n"
         "/c/prospero.ini:10:23: error: a < is not closed\n"   // \" counted
-        "/c/prospero.ini:11:21: error: a placeholder's type is read, write "
-        "or int\n"                                             // quoted
+        "/c/prospero.ini:11:21: error: a placeholder's type is read, write, "
+        "int or any\n"                                             // quoted
         "/c/prospero.ini:12:11: error: the usage must begin with the "
         "command's name or its program's\n"
         "/c/prospero.ini:13:10: warning: no usage, so the agent is not "

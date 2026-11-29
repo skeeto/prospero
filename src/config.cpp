@@ -485,7 +485,9 @@ static CfgKey cfgschema[] = {
     {"role", "tools", CFG_LIST, TOOLS_DEFAULT, {}, TOOLS_DEFAULT " desktop enter_plan_mode exit_plan_mode ask_user * default",
      "role", "Tools the role may use, read left to right: * is every tool, "
      "default those a role has unless it says, and -NAME takes one away, "
-     "as in \"default desktop\" or \"* -shell\"; desktop also needs "
+     "as in \"default desktop\" or \"* -shell\"; a list that begins "
+     "with +NAME or -NAME changes the tools the role has without one, as "
+     "\"+rg\" for explore's and rg; desktop also needs "
      "[desktop] offer. Plan mode's tools and ask_user come only by name: "
      "exit_plan_mode lets you plan in the role's sessions, "
      "enter_plan_mode lets its agent ask to, and ask_user lets it ask "
@@ -1289,10 +1291,10 @@ static Str cfgnextword(Str *s)
 }
 
 // A list's word as its choices have it: "-NAME", which takes NAME away
-// (as a role's tools may), is NAME.
+// (as a role's tools may), and "+NAME", which adds it, are NAME.
 static Str cfglistword(Str w)
 {
-    return w.len>1 && w[0]=='-' ? cuthead(w, 1) : w;
+    return w.len>1 && (w[0]=='-' || w[0]=='+') ? cuthead(w, 1) : w;
 }
 
 static b32 cfghasword(Str words, Str w)
