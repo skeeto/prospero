@@ -3360,11 +3360,23 @@ sc_mcp_home = sc_mcp_policy
 # Commands ([command NAME]): programs that print their words, one to a
 # line in brackets, then where they ran (tests/scenarios.py, argvprog).
 
+def usage_head(req, name, default):
+    """The first word of a tool's last usage line, in its description."""
+    for x in req.get("tools", []):
+        f = x.get("function", x)
+        if f.get("name") == name and f.get("description", "").strip():
+            return f["description"].strip().splitlines()[-1].split()[0]
+    return default
+
+
 def sc_command_run(model, n, req):
+    # The program's name as the usage gives it: printargs, or on Windows
+    # busybox (tests/scenarios.py)
+    head = usage_head(req, "lister", "printargs")
     yield from mcp_steps(model, n, req, [
         ("lister", {"args": ["-in", "foo"]}),
-        ("lister", {"args": "printargs -m 007 foo src"}),
-        ("lister", {"args": ["printargs", "-n", "foo"]}),
+        ("lister", {"args": f"{head} -m 007 foo src"}),
+        ("lister", {"args": [head, "-n", "foo"]}),
         ("counter", {"args": ["counter", "5"]}),
         ("lister", {"args": ["-x", "foo"]}),
         ("lister", {"args": "foo | head"}),

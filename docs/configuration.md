@@ -583,8 +583,26 @@ compact; a call to a command whose definition has changed, has gone,
 or whose program is now found elsewhere is refused, saying a new
 session has the new one. Settings shows on a command's page whether
 sessions are offered it, the program it runs, which roles have it, its
-forms as the agent sees them, and the warnings on its lines. Windows
-engines offer no commands yet, and say so.
+forms as the agent sees them, and the warnings on its lines.
+
+On Windows a program is a `.exe` or `.com`, judged by its name and by
+the file it leads to: a `.bat` or `.cmd` would run through cmd.exe,
+which parses the words again. A name with no extension is looked for as
+NAME.exe, then NAME.com, and a program on a network path is refused.
+The words reach the program as one command line, quoted as
+CommandLineToArgvW reads them back, so a program that parses its own
+line differently may read them otherwise. A word beginning with `/`
+counts as one beginning with `-`, since Windows programs (findstr,
+robocopy) take their options so, and dash look-alikes such as U+2212
+count too. A word holding a character that a program reading its line
+in the ANSI code page gets as `"` or `\`, and a path value naming a
+device, a stream (`file:name`), a network path, a `*` or `?` (which no
+Windows file name holds), or a look-alike of `/`, `.` or `:`, are
+refused. A call is refused while its working directory holds a DLL,
+any file named `*.dll`: Windows looks for a program's DLLs there, after
+the program's own folder and the system's, before PATH, so one the
+agent wrote could be loaded in place of the program's own (see
+[Windows](windows.md)). Remove it, or start the session elsewhere.
 
 ### Not a sandbox
 
@@ -618,6 +636,28 @@ with them:
 - Nothing checks that the program is executable before it runs; one
   that is not fails to start.
 - Rewinding does not put back what commands wrote, as for the shell.
+- On Windows, the working directory is checked for DLLs when a call
+  starts, not while it runs: a program still running, as a job, that
+  loads a library later may load one written there since.
+- On Windows, look-alikes are refused as far as they are known, best
+  effort. A program that reads its command line through the ANSI
+  (narrow) API, as every MinGW C program built without `-municode`
+  does, gets characters its code page lacks converted to ASCII, some of
+  them metacharacters, so under a code page such as cp1252 it may split
+  or read a word otherwise than the guard judged it: look-alikes of
+  `"` add arguments, of `-` and `/` options, and of `:` and `.` file
+  streams and `..`. Prospero comes with no commands, so a program that
+  reads its arguments so is the user's choice and at their own risk.
+  Where the system code page is UTF-8, or the program reads its command
+  line as Unicode (wide), this does not arise.
+- On Windows, don't give untagged words to a program built with wildcard
+  expansion (MinGW's `_dowildcard`, MSVC's setargv): its runtime expands
+  a `*` or `?` even in quotes. A path value never holds one, but an
+  untagged word is passed as given. w64devkit's `busybox.exe` does not
+  expand them.
+- On Windows, quoting does not stop a program's own expansion of an
+  `@file` word as a response file: path words are passed with `.\` in
+  front, but an untagged word is passed as given.
 
 ## Web search
 

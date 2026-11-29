@@ -2937,9 +2937,26 @@ static void testcfgsecs(Test *t)
     expect(t, "secs.question", istr(&a, cfgwaitms(c, "guard", "question_timeout")), "120000");
 }
 
+// Text with each %e an executable's extension: .exe on Windows, where
+// a command's program must have one, else none.
+static Str cfgexe(Arena *a, Str s)
+{
+    Buf b(a, s.len + 64);
+    for (iz i = 0; i < s.len; i++) {
+        if (s[i]=='%' && i+1<s.len && s[i+1]=='e') {
+            print(&b, HOST_WINDOWS ? Str(".exe") : Str(""));
+            i++;
+        } else {
+            putbyte(&b, s[i]);
+        }
+    }
+    return finish(&b);
+}
+
 // [command NAME]: the user's own alone, its name one a tool may have,
 // its forms linted where they fail, its program a name or an absolute
-// path, and roles naming it. An included file's are ignored.
+// path (on Windows a .exe or .com), and roles naming it. An included
+// file's are ignored.
 static void testcfgcommand(Test *t)
 {
     Arena  a = t->perm;
@@ -2952,10 +2969,10 @@ static void testcfgcommand(Test *t)
         "usage = grab <p:read>\n"                        // 5
         "[role team]\n"
         "tools = read rg -rel\n");
-    os_write(v.os, a, "/c/prospero.ini",
+    Str ini = cfgexe(&a,
         "include = cmd-team.ini\n"
         "[command rg]\n"
-        "program = /usr/bin/rg\n"
+        "program = /usr/bin/rg%e\n"
         "usage = rg [-n] [--] <pattern> [<path:read>...]\n"
         "usage. = rg x\n"                                // 5
         "[command read]\n"
@@ -2971,7 +2988,7 @@ static void testcfgcommand(Test *t)
         "program = bin/rel\n"
         "usage = rel <x>\n"
         "[command mine]\n"
-        "program = ~/bin/my-tool\n"
+        "program = ~/bin/my-tool%e\n"
         "usage = my-tool [-v] <x:write>\n"               // 20
         "usage.self = mine -q\n"
         "[command mcp__x]\n"
@@ -2979,6 +2996,7 @@ static void testcfgcommand(Test *t)
         "tools = read rg -lint fly mine\n"
         "[role s]\n"                                     // 25
         "tools = default -mine\n");
+    os_write(v.os, a, "/c/prospero.ini", ini);
     Config *c = newconfig(v.os, &a, v.scratch, "/c/prospero.ini", 0);
     expect(t, "cmd.diags", inidiags(&a, c->ini),
         "/c/prospero.ini:5:1: error: expected usage.NAME, so this is ignored\n"
@@ -3012,8 +3030,8 @@ static void testcfgcommand(Test *t)
            "rg|lint|bare|rel|mine");
     IniSection *mine = inisection(c->ini, "command", "mine");
     IniSection *rg   = inisection(c->ini, "command", "rg");
-    expect(t, "cmd.base", cfgcmdbase(c->user, mine), "my-tool");
-    expect(t, "cmd.base rg", cfgcmdbase(c->user, rg), "rg");
+    expect(t, "cmd.base", cfgcmdbase(c->user, mine), cfgexe(&a, "my-tool%e"));
+    expect(t, "cmd.base rg", cfgcmdbase(c->user, rg), cfgexe(&a, "rg%e"));
     expect(t, "cmd.own", istr(&a, cfgownsection(c, "command", "grab")), "0");
     cfgfree(c);
 
@@ -3031,11 +3049,12 @@ static void testcfgcommand(Test *t)
 
     // A key's last line wins, as the engine reads forms: an emptied
     // usage leaves none
-    os_write(v.os, a, "/c/cmd-last.ini",
+    ini = cfgexe(&a,
         "[command rg]\n"
-        "program = /usr/bin/rg\n"
+        "program = /usr/bin/rg%e\n"
         "usage = rg <p>\n"
         "usage =\n");
+    os_write(v.os, a, "/c/cmd-last.ini", ini);
     c = newconfig(v.os, &a, v.scratch, "/c/cmd-last.ini", 0);
     expect(t, "cmd.last", inidiags(&a, c->ini),
         "/c/cmd-last.ini:4:1: warning: duplicate key overrides line 3\n"
@@ -3055,7 +3074,8 @@ static void testcfgcommand(Test *t)
 
     // Settings' edits: a bad usage, an unnamed form or a relative program
     // is refused before anything is written
-    os_write(v.os, a, "/c/edit.ini", "[command rg]\nprogram = /usr/bin/rg\n");
+    ini = cfgexe(&a, "[command rg]\nprogram = /usr/bin/rg%e\n");
+    os_write(v.os, a, "/c/edit.ini", ini);
     c = newconfig(v.os, &a, v.scratch, "/c/edit.ini", 0);
     static struct { Str key, value, err; } sets[] = {
         {"usage", "rg [-n", "a [ is not closed, at column 4"},
@@ -3080,10 +3100,24 @@ static void testcfgcommand(Test *t)
         CfgSet r   = cfgset(c, &tmp, "command", "read", "usage", "read <f>");
         expect(t, "cmd.set badname", r.err, "a built-in tool has this name");
     }
-    expect(t, "cmd.set file", cfgfile(v.os, "/c/edit.ini"),
-        "[command rg]\nprogram = /usr/bin/rg\n"
+    if (HOST_WINDOWS) {
+        // Only a .exe or .com runs as a command, never through cmd.exe
+        Str const bad[] = {"C:/x/rg.bat", "rg.cmd", "C:/x/rg", "~/rg.ps1"};
+        for (iz i = 0; i < countof(bad); i++) {
+            Arena  tmp = v.scratch;
+            CfgSet r   = cfgset(c, &tmp, "command", "rg", "program", bad[i]);
+            expect(t, concat(&a, "cmd.set win ", bad[i]), r.err,
+                   "on Windows a program is a .exe or .com, so this is ignored");
+        }
+        Str const good[] = {"C:/x/rg.EXE", "rg", "rg.com", "~/bin/rg.exe"};
+        for (iz i = 0; i < countof(good); i++) {
+            expect(t, concat(&a, "cmd.win ok ", good[i]), istr(&a, cfgprogram(good[i])), "1");
+        }
+    }
+    expect(t, "cmd.set file", cfgfile(v.os, "/c/edit.ini"), cfgexe(&a,
+        "[command rg]\nprogram = /usr/bin/rg%e\n"
         "usage = rg [-n] <pattern> [<path:read>...]\n"
-        "usage.files = rg --files\n");
+        "usage.files = rg --files\n"));
     expect(t, "cmd.set diags", inidiags(&a, c->ini), "");
     cfgfree(c);
 

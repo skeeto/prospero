@@ -150,29 +150,53 @@ enum : i32 {
     CMDWORD_BESTFIT,  // a character an ANSI program may read as " or \ (WorstFit)
 };
 
+// The ASCII character that the UTF-8 at s's start may reach a program as
+// through the ANSI code page's best fit (WorstFit), or 0: a program that
+// takes its arguments in the ANSI code page (GetCommandLineA, as mingw
+// builds of nano, mg and joe do) gets a character the code page lacks
+// best-fit, some of them as " or \, which end or escape its quotes:
+// U+FF02, U+02BA, U+030E, U+2033 and U+3003 as "; U+FF3C, U+00A5,
+// U+20A9, U+2216 and U+FE68 as \. Also U+FF0F and U+2215 as /, U+FF0E
+// as . and U+FF1A as :, which a path may become. Not the whole fullwidth
+// block, which Japanese names use. These are the known look-alikes, best
+// effort: the best-fit tables differ by code page, and this list is not
+// all of theirs. Where the code page is UTF-8, or a program reads its
+// line as UTF-16, none arises.
+static u8 bestfit(Str s)
+{
+    static struct { Str utf8; u8 ascii; } const table[] = {
+        {"\xef\xbc\x82", '"'}, {"\xca\xba", '"'}, {"\xcc\x8e", '"'},
+        {"\xe2\x80\xb3", '"'}, {"\xe3\x80\x83", '"'},
+        {"\xef\xbc\xbc", '\\'}, {"\xc2\xa5", '\\'}, {"\xe2\x82\xa9", '\\'},
+        {"\xe2\x88\x96", '\\'}, {"\xef\xb9\xa8", '\\'},
+        {"\xef\xbc\x8f", '/'}, {"\xe2\x88\x95", '/'}, {"\xef\xbc\x8e", '.'},
+        {"\xef\xbc\x9a", ':'},
+    };
+    if (!s.len || s[0]<0x80) {
+        return 0;
+    }
+    for (iz k = 0; k < countof(table); k++) {
+        if (startswith(s, table[k].utf8)) {
+            return table[k].ascii;
+        }
+    }
+    return 0;
+}
+
 // Whether s can be a word in double quotes on a line cmd.exe runs:
 // CMDWORD_*. cmd.exe reads the line as UTF-16, but a program that takes
-// its arguments in the ANSI code page (GetCommandLineA, as mingw builds
-// of nano, mg and joe do) gets a character the code page lacks best-fit,
-// some of them as " or \, which end or escape its quotes, and the rest
-// of the word becomes arguments of its own: U+FF02, U+02BA, U+030E,
-// U+2033 and U+3003 as "; U+FF3C, U+00A5, U+20A9, U+2216 and U+FE68 as
-// \. Not the whole fullwidth block, which Japanese names use.
+// its arguments in the ANSI code page may get a character best-fit as "
+// or \ (bestfit), and the rest of the word becomes arguments of its own.
 static i32 cmdwordok(Str s)
 {
-    static Str bestfit[] = {
-        "\xef\xbc\x82", "\xca\xba", "\xcc\x8e", "\xe2\x80\xb3", "\xe3\x80\x83",
-        "\xef\xbc\xbc", "\xc2\xa5", "\xe2\x82\xa9", "\xe2\x88\x96", "\xef\xb9\xa8",
-    };
     i32 r = CMDWORD_OK;
     for (iz i = 0; i < s.len; i++) {
         u8 c = s[i];
         if (c=='%' || c=='"' || c<0x20 || c==0x7f) {
             return CMDWORD_CMD;
         }
-        for (iz k = 0; c>=0x80 && k<countof(bestfit); k++) {
-            r = startswith(cuthead(s, i), bestfit[k]) ? CMDWORD_BESTFIT : r;
-        }
+        u8 f = bestfit(cuthead(s, i));
+        r = f=='"' || f=='\\' ? CMDWORD_BESTFIT : r;
     }
     return r;
 }

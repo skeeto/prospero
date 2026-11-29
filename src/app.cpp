@@ -17735,10 +17735,8 @@ static DriveOp m3ops[] = {
     {OP_UP, 0, 0, 0, 300, ""},
     {OP_WAIT, W_SAID, 0, 0, 10000, "It was stopped."},
     {OP_CHECK, CHK_STOPPED, 0, 0, 0, ""},
-#if !defined(_WIN32)
     // A command tool's row ([command nap], tests/gui.py) is a shell
     // row: Run in background moves it to a job, and Stop stops it
-    // (Windows offers commands from Stage 3)
     {OP_PROMPT, 0, 0, 0, 0, "Run a long command tool."},
     {OP_WAIT, W_TOOL, 0, 0, 10000, ""},
     {OP_CHECK, CHK_DIRECTROW, 0, 0, 0, "nap"},
@@ -17778,7 +17776,6 @@ static DriveOp m3ops[] = {
     {OP_WAIT, W_IDLE, 0, 0, 10000, ""},
     {OP_CHECK, CHK_ASKALLOWED, 0, 0, 0, ""},
     {OP_CHECK, CHK_CMDLINKED, 0, 0, 0, "lister"},
-#endif
     // Then dark. The latest write undone from its row, the turn rewound
     // into a conflict with a change made outside, then forced
     {OP_SYSTHEME, 0, 1, 0, 1000, ""},
@@ -30123,14 +30120,14 @@ static b32 drivecheck(Gui *g, i32 chk)
         ViewMsg *m    = lastof(v, VIEW_TOOL);
         Str      name = g->ops[g->drivepc-1].text;
         return m && m->tool->direct && m->tool->name==name && m->tool->cmd.len &&
-               m->tool->summary==m->tool->cmd && !startswith(m->tool->cmd, "/");
+               m->tool->summary==m->tool->cmd && !pathroot(m->tool->cmd, HOST_WINDOWS);
     }
     case CHK_CMDASK: {
         ViewMsg *k = lastmsg(g, VIEW_ASK);
         Rect     r = g->rects[RECT_ALLOW];
         return k && k->tool->answer==VASK_PENDING && k->tool->use=="read" &&
                k->tool->tool==g->ops[g->drivepc-1].text &&
-               startswith(k->tool->path, "/") && r.x1>r.x0 &&
+               pathroot(k->tool->path, HOST_WINDOWS) && r.x1>r.x0 &&
                find(k->text, "It would run: ")>=0;
     }
     case CHK_CMDLINKED: {

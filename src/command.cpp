@@ -1312,7 +1312,8 @@ static CmdArgs cmdargs(Arena *a, Str raw, Command *c, b32 win)
 // Matching
 
 // What a word begins with that could be read as an option: "-", or on
-// Windows "/" or a look-alike of -. Null if nothing.
+// Windows "/" or a known look-alike of - (best effort: not every code
+// page's). Null if nothing.
 static Str cmddash(Str w, b32 win)
 {
     if (!w.len) {
@@ -1334,7 +1335,14 @@ static Str cmddash(Str w, b32 win)
     return {};
 }
 
-static Str cmdpathbad(Str v)
+// Why a path value is refused before the guard sees it, or null. On
+// Windows also a device (NUL, a name with a stream after a ':', \\.\),
+// a network path, which opening may send the user's credentials to, a
+// * or ?, which no Windows file name holds and a runtime built with
+// wildcard expansion expands even in quotes, and a known look-alike of
+// / . or : that a program may get as one (bestfit, best effort), so that
+// the program reads the path the guard judged.
+static Str cmdpathbad(Str v, b32 win)
 {
     if (!v.len) {
         return "a path must not be empty";
@@ -1345,7 +1353,28 @@ static Str cmdpathbad(Str v)
     for (iz i = 0; i < v.len; i++) {
         parts += v[i]=='/' || v[i]=='\\';
     }
-    return parts>PATH_PARTS ? Str("a path has at most 256 parts") : Str{};
+    if (parts > PATH_PARTS) {
+        return "a path has at most 256 parts";
+    } else if (!win) {
+        return {};
+    } else if (netpath(v, 1)) {
+        return "a network path, which commands are not given";
+    } else if (devicepath(v, 1)) {
+        return "names a device or a stream, which commands are not given";
+    }
+    for (iz i = 0; i < v.len; i++) {
+        if (v[i]=='*' || v[i]=='?') {
+            return "a * or ? names no file on Windows";
+        }
+    }
+    for (iz i = 0; i < v.len; i++) {
+        u8 f = bestfit(cuthead(v, i));
+        if (f && f!='"' && f!='\\') {
+            return "holds a look-alike of /, . or :, which a Windows program may "
+                   "read as one";
+        }
+    }
+    return {};
 }
 
 // A whole number in canonical form, or why not.
@@ -1483,7 +1512,7 @@ static Str cmdunknown(Arena *a, CmdForm *f, Str name, Str word)
 static Str cmdvaluebad(Arena *a, CmdOpt *o, Str *v, b32 win)
 {
     if (o->type==PH_READ || o->type==PH_WRITE) {
-        return cmdpathbad(*v);
+        return cmdpathbad(*v, win);
     }
     if (o->glued && !v->len && !startswith(o->name, "--")) {
         // -x with nothing glued on would take the next word as its value
@@ -1516,9 +1545,12 @@ static Str cmdoperandbad(Arena *a, CmdForm *f, CmdInst *in, Str w, b32 late, b32
         return {};
     }
     if (n->type==PH_READ || n->type==PH_WRITE) {
-        return cmdpathbad(w);
+        return cmdpathbad(w, win);
     }
-    Str d = in->afterdd ? Str{} : cmddash(w, win);
+    // On Windows a word led by / or a look-alike of - is no option word,
+    // so it gets here before the call's -- too, where a native program,
+    // which may not heed --, would read it as an option
+    Str d = in->afterdd && (late || !win) ? Str{} : cmddash(w, win);
     if (d.len) {
         Buf b(a, 64);
         print(&b, "may not begin with ");
@@ -2065,10 +2097,122 @@ static Str cmdshowline(Arena *a, Slice<Str> argv)
 }
 
 // A command line for CreateProcessW that CommandLineToArgvW reads back
-// as prog and words. Windows commands come in a later stage: until
-// then, refused.
-static Str winline(Arena *, Str, Slice<Str>, Str *why)
+// as prog and words, by its rules: prog (backslashed) always in quotes,
+// with no escapes, so it may not hold a "; a word in quotes where it is
+// empty, holds a blank, ", a control character, any of * ? [ ] { } ( )
+// ' or a byte past ASCII, or begins with ~ or @ (a home directory, a
+// response file). Quotes stop some programs' own expansion of these, but
+// not a runtime built with wildcard expansion (_dowildcard, setargv),
+// which expands a quoted * or ? too: path values never hold one
+// (cmdpathbad), but an untagged word may. In quotes, n backslashes
+// become 2n before the closing quote and 2n+1 before a ". Null with
+// *why where it cannot be made: a word with a known character that a
+// program taking its arguments in the ANSI code page gets as " or as \,
+// best effort (bestfit), and a line longer than CreateProcessW takes,
+// 32766 UTF-16 units.
+static Str winline(Arena *a, Str prog, Slice<Str> words, Str *why)
 {
-    *why = "[command] tools are not yet supported on Windows";
-    return {};
+    Buf b(a, 256);
+    putbyte(&b, '"');
+    for (iz i = 0; i < prog.len; i++) {
+        u8 c = prog[i];
+        u8 f = bestfit(cuthead(prog, i));
+        if (c=='"' || c<0x20 || f=='"' || f=='\\') {
+            *why = concat(a, prog, ": a program's path with this character cannot be "
+                                   "passed on Windows");
+            return {};
+        }
+        putbyte(&b, c=='/' ? '\\' : c);
+    }
+    putbyte(&b, '"');
+
+    for (iz i = 0; i < words.len; i++) {
+        Str w     = words[i];
+        b32 quote = !w.len || w[0]=='~' || w[0]=='@';
+        for (iz k = 0; k < w.len; k++) {
+            u8 c = w[k];
+            u8 f = bestfit(cuthead(w, k));
+            if (f=='"' || f=='\\') {
+                Buf e(a, 128 + w.len);
+                print(&e, "\"");
+                print(&e, w);
+                print(&e, "\": holds a character that a Windows program may read as ");
+                print(&e, f=='"' ? Str("\"") : Str("\\"));
+                print(&e, ", so it cannot be passed on");
+                *why = finish(&e);
+                return {};
+            }
+            quote |= c==' ' || c=='\t' || c=='"' || c<0x20 || c==0x7f || c>=0x80 ||
+                     c=='*' || c=='?' || c=='[' || c==']' || c=='{' || c=='}' ||
+                     c=='(' || c==')' || c=='\'';
+        }
+        putbyte(&b, ' ');
+        if (!quote) {
+            print(&b, w);
+            continue;
+        }
+        putbyte(&b, '"');
+        for (iz k = 0; k < w.len;) {
+            iz n = 0;
+            for (; k<w.len && w[k]=='\\'; k++, n++) {}
+            n = k==w.len ? 2*n : w[k]=='"' ? 2*n+1 : n;  // before the closing ", a "
+            for (iz j = 0; j < n; j++) {
+                putbyte(&b, '\\');
+            }
+            if (k < w.len) {
+                putbyte(&b, w[k++]);
+            }
+        }
+        putbyte(&b, '"');
+    }
+
+    Str line  = finish(&b);
+    iz  units = 0;
+    for (iz i = 0; i < line.len; i++) {
+        u8 c = line[i];
+        units += c<0x80 || (c>=0xc0 && c<0xf0) ? 1 : c>=0xf0 ? 2 : 0;
+    }
+    if (units > 32766) {
+        *why = "args: too long for a Windows command line: at most 32766 UTF-16 units";
+        return {};
+    }
+    return line;
+}
+
+// Whether a program's file name may run as a command on Windows: CMDEXE_OK
+// for a .exe or .com, CMDEXE_NONE for no extension at all (a name found
+// on PATH then takes .exe, else .com), and CMDEXE_BAD for any other: a
+// .bat or .cmd runs through cmd.exe, which parses its arguments again.
+// Whether a file in a command's working directory is a DLL that a
+// Windows program may load in place of one of its own: a name ending in
+// .dll, in any case. The loader's search for a load-time import or a
+// bare-name LoadLibrary looks in the current directory, after the
+// program's and the system's, before PATH, and a parent cannot take it
+// out of a child's search (SetDllDirectoryW and SetDefaultDllDirectories
+// are not inherited), so a command runs only where none is.
+static b32 cmddllname(Str name)
+{
+    return name.len>=4 && equalfold(cuthead(name, name.len-4), ".dll");
+}
+
+enum : i32 { CMDEXE_OK, CMDEXE_NONE, CMDEXE_BAD };
+
+static i32 cmdexe(Str path)
+{
+    Str name = path;
+    for (iz i = path.len; i > 0; i--) {
+        if (path[i-1]=='/' || path[i-1]=='\\' || path[i-1]==':') {
+            name = cuthead(path, i);
+            break;
+        }
+    }
+    iz dot = -1;
+    for (iz i = 0; i < name.len; i++) {
+        dot = name[i]=='.' ? i : dot;
+    }
+    if (dot < 0) {
+        return CMDEXE_NONE;
+    }
+    Str ext = cuthead(name, dot);
+    return equalfold(ext, ".exe") || equalfold(ext, ".com") ? CMDEXE_OK : CMDEXE_BAD;
 }

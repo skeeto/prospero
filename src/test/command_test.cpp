@@ -491,6 +491,170 @@ static void test_command(Test *t)
         expect(t, "u1.blame", istr(&a, m.blame), "0");
         ctcall(&a, &u1, "{}", 0, &m);
         expect(t, "u1.blameend", istr(&a, m.blame), "0");
+
+        // On Windows: / leads an option, dash look-alikes are dashes,
+        // path words take backslashes, and a path naming a device, a
+        // stream, a network share or holding a look-alike is refused
+        static CtRow const win[] = {
+            {"foo", "-- foo"},
+            {"/n foo", "!args[0] \"/n\": may not begin with / before --"},
+            {"-g /x foo", "!args[1] \"/x\": the value of -g may not begin with /"},
+            {"-g/x foo", "!args[0] \"-g/x\": the value of -g may not begin with /"},
+            {"\xe2\x88\x92n foo", "!args[0] \"\xe2\x88\x92n\": may not begin with - before --"},
+            {"-- /n", "-- /n"},
+            {"foo /x", "-- foo C:\\x"},
+            {"foo src/lib", "-- foo src\\lib"},
+            {"foo src\\lib", "-- foo src\\lib"},
+            {"foo -- -src", "-- foo .\\-src"},
+            {"foo @args", "-- foo .\\@args"},
+            {"foo C:/w", "-- foo ."},
+            {"foo c:\\W\\src", "-- foo src"},
+            {"foo NUL", "!args[1] \"NUL\": names a device or a stream, which commands are not given"},
+            {"foo src/con.txt", "!args[1] \"src/con.txt\": names a device or a stream, which "
+                                "commands are not given"},
+            {"foo a.txt:x", "!args[1] \"a.txt:x\": names a device or a stream, which commands "
+                            "are not given"},
+            {"foo //host/share", "!args[1] \"//host/share\": a network path, which commands "
+                                 "are not given"},
+            {"foo \\\\?\\UNC\\h\\s", "!args[1] \"\\\\?\\UNC\\h\\s\": a network path, "
+                                     "which commands are not given"},
+            {"foo a\xef\xbc\x8f..", "!args[1] \"a\xef\xbc\x8f..\": holds a look-alike of /, "
+                                 ". or :, which a Windows program may read as one"},
+            {"foo \xef\xbc\x8e\xef\xbc\x8e", "!args[1] \"\xef\xbc\x8e\xef\xbc\x8e\": holds a "
+                                     "look-alike of /, . or :, which a Windows program "
+                                     "may read as one"},
+            {"foo C\xef\xbc\x9a", "!args[1] \"C\xef\xbc\x9a\": holds a look-alike of /, . "
+                               "or :, which a Windows program may read as one"},
+            {"foo ~/notes", "-- foo C:\\h\\notes"},
+            {"foo *.c", "!args[1] \"*.c\": a * or ? names no file on Windows"},
+            {"foo src/a?.c", "!args[1] \"src/a?.c\": a * or ? names no file on Windows"},
+            {"-g *.c foo", "-g *.c -- foo"},
+        };
+        ctrows(t, &a, "u1.win", &u1, win, countof(win), 1);
+    }
+
+    // winline: the command line CommandLineToArgvW reads back as the
+    // argv, and what it refuses
+    {
+        struct { Str words; Str want; } const rows[] = {
+            // words joined by \x01
+            {"-n\x01" "a b\x01\x01x\"y\x01*.c\x01" "a\\\x01~x\x01@f\x01\xc3\xa9",
+             "\"C:\\bin\\rg.exe\" -n \"a b\" \"\" \"x\\\"y\" \"*.c\" a\\ \"~x\" \"@f\" \"\xc3\xa9\""},
+            {"", "\"C:\\bin\\rg.exe\""},
+            {"a\\b\\", "\"C:\\bin\\rg.exe\" a\\b\\"},
+            {"a b\\", "\"C:\\bin\\rg.exe\" \"a b\\\\\""},
+            {"a b\\\\", "\"C:\\bin\\rg.exe\" \"a b\\\\\\\\\""},
+            {"\\\"", "\"C:\\bin\\rg.exe\" \"\\\\\\\"\""},
+            {"\\\\\"x", "\"C:\\bin\\rg.exe\" \"\\\\\\\\\\\"x\""},
+            {"a\\\\b", "\"C:\\bin\\rg.exe\" a\\\\b"},
+            {"x?\x01[a]\x01{b}\x01(c)\x01it's\x01q\x7f\x01t\tu\x01~\x01@\x01-~\x01x@",
+             "\"C:\\bin\\rg.exe\" \"x?\" \"[a]\" \"{b}\" \"(c)\" \"it's\" \"q\x7f\" \"t\tu\" "
+             "\"~\" \"@\" -~ x@"},
+            {"x\xef\xbc\x82y", "!\"x\xef\xbc\x82y\": holds a character that a Windows program "
+                            "may read as \", so it cannot be passed on"},
+            {"\xc2\xa5", "!\"\xc2\xa5\": holds a character that a Windows program may read "
+                       "as \\, so it cannot be passed on"},
+            {"\xe2\x80\xb3\x01\xef\xb9\xa8", "!\"\xe2\x80\xb3\": holds a character that a "
+                                       "Windows program may read as \", so it cannot be "
+                                       "passed on"},
+            {"a\xef\xbc\x8f" "b", "\"C:\\bin\\rg.exe\" \"a\xef\xbc\x8f" "b\""},
+        };
+        for (iz i = 0; i < countof(rows); i++) {
+            Str        ws    = rows[i].words;
+            Slice<Str> words = {};
+            for (Str rest = ws; rest.len;) {
+                Cut c = cut(rest, '\x01');
+                words = push(&a, words, c.head);
+                rest  = c.tail;
+            }
+            if (ws.len && ws[ws.len-1]=='\x01') {
+                words = push(&a, words, Str(""));
+            }
+            Str why  = {};
+            Str line = winline(&a, "C:/bin/rg.exe", words, &why);
+            Str name = concat(&a, "winline ", istr(&a, i));
+            expect(t, name, line.len ? line : concat(&a, "!", why), rows[i].want);
+            if (!line.len) {
+                continue;
+            }
+            // Read back as CreateProcessW's child would
+            Slice<Str> back = splitcmdline(&a, clone(&a, line));
+            b32        same = back.len==words.len+1 && back[0]=="C:\\bin\\rg.exe";
+            for (iz k = 0; same && k < words.len; k++) {
+                same = back[k+1] == words[k];
+            }
+            expect(t, concat(&a, name, " back"), istr(&a, same), "1");
+        }
+
+        // A round trip of every byte that matters, in every position
+        Str     alpha = " \t\"\\a*@~";
+        u64     rng   = 1;
+        i32     bad   = 0;
+        for (i32 n = 0; n < 2000; n++) {
+            Slice<Str> words = {};
+            i32        nw    = (i32)(rng % 4);
+            for (i32 k = 0; k < nw; k++) {
+                rng = rng*0x9e3779b97f4a7c15u + 1;
+                i32 len = (i32)(rng>>60) % 6;
+                Buf w(&a, 8);
+                for (i32 j = 0; j < len; j++) {
+                    rng = rng*0x9e3779b97f4a7c15u + 1;
+                    putbyte(&w, alpha[(iz)((rng>>40) % (u64)alpha.len)]);
+                }
+                words = push(&a, words, finish(&w));
+            }
+            rng = rng*0x9e3779b97f4a7c15u + 1;
+            Str        why  = {};
+            Str        line = winline(&a, "C:/p.exe", words, &why);
+            Slice<Str> back = splitcmdline(&a, clone(&a, line));
+            b32        same = back.len==words.len+1;
+            for (iz k = 0; same && k < words.len; k++) {
+                same = back[k+1] == words[k];
+            }
+            bad += !same;
+        }
+        expect(t, "winline.roundtrip", istr(&a, bad), "0");
+
+        // The program: backslashed, and never one with a "
+        Str why = {};
+        expect(t, "winline.progquote", winline(&a, "C:/a\"b.exe", {}, &why), "");
+        expect(t, "winline.progwhy", why, "C:/a\"b.exe: a program's path with this "
+                                          "character cannot be passed on Windows");
+
+        // The longest line CreateProcessW takes: 32766 UTF-16 units, an
+        // é one unit of two bytes, a U+1F600 two units of four
+        Str prog = "C:/p.exe";  // 10 units, quoted, then a blank
+        Slice<Str> words = push(&a, Slice<Str>{}, ctrepeat(&a, "", "x", 32766 - 11));
+        expect(t, "winline.max", istr(&a, winline(&a, prog, words, &why).len), "32766");
+        words[0] = ctrepeat(&a, "", "x", 32766 - 10);
+        expect(t, "winline.max+", winline(&a, prog, words, &why), "");
+        expect(t, "winline.maxwhy", why, "args: too long for a Windows command line: at "
+                                         "most 32766 UTF-16 units");
+        words[0] = concat(&a, ctrepeat(&a, "", "x", 32766 - 15), "\xf0\x9f\x98\x80");  // quoted
+        expect(t, "winline.wide", istr(&a, winline(&a, prog, words, &why).len), "32768");
+        words[0] = concat(&a, ctrepeat(&a, "", "x", 32766 - 14), "\xf0\x9f\x98\x80");
+        expect(t, "winline.wide+", winline(&a, prog, words, &why), "");
+
+        // Which program names may run on Windows
+        expect(t, "exe.exe", istr(&a, cmdexe("rg.exe")), istr(&a, CMDEXE_OK));
+        expect(t, "exe.COM", istr(&a, cmdexe("C:/x/RG.COM")), istr(&a, CMDEXE_OK));
+        expect(t, "exe.none", istr(&a, cmdexe("rg")), istr(&a, CMDEXE_NONE));
+        expect(t, "exe.dir", istr(&a, cmdexe("C:\\a.b\\rg")), istr(&a, CMDEXE_NONE));
+        expect(t, "exe.bat", istr(&a, cmdexe("rg.bat")), istr(&a, CMDEXE_BAD));
+        expect(t, "exe.cmd", istr(&a, cmdexe("C:/x/rg.CMD")), istr(&a, CMDEXE_BAD));
+        expect(t, "exe.ps1", istr(&a, cmdexe("rg.ps1")), istr(&a, CMDEXE_BAD));
+        expect(t, "exe.exe.bat", istr(&a, cmdexe("rg.exe.bat")), istr(&a, CMDEXE_BAD));
+        expect(t, "exe.trail", istr(&a, cmdexe("rg.")), istr(&a, CMDEXE_BAD));
+
+        // Which names in a working directory are DLLs that refuse a call
+        static Str const dlls[] = {"x.dll", "x.DLL", "zlib1.Dll", "a.b.dll", ".dll"};
+        for (iz i = 0; i < countof(dlls); i++) {
+            expect(t, concat(&a, "dll ", dlls[i]), istr(&a, cmddllname(dlls[i])), "1");
+        }
+        static Str const notdlls[] = {"x.dl", "dll", "x.dll.txt", "x.dllx", "xdll", ""};
+        for (iz i = 0; i < countof(notdlls); i++) {
+            expect(t, concat(&a, "dll ", notdlls[i]), istr(&a, cmddllname(notdlls[i])), "0");
+        }
     }
 
     // U2, ctags: a write value, a second form
@@ -505,6 +669,12 @@ static void test_command(Test *t)
             {"-aR -f tags a b", "-a -R -f /w/tags a b"},
         };
         ctrows(t, &a, "u2", &u2, rows, countof(rows));
+        static CtRow const win[] = {
+            {"-R -f tags src", "-R -f C:\\w\\tags src"},
+            {"-R -f t*gs src", "!args[2] \"t*gs\": a * or ? names no file on Windows"},
+            {"-x a?.c", "!args[1] \"a?.c\": a * or ? names no file on Windows"},
+        };
+        ctrows(t, &a, "u2.win", &u2, win, countof(win), 1);
         CmdMatch m = {};
         ctcall(&a, &u2, ctwords(&a, "-x a.c"), 0, &m);
         expect(t, "u2.form", istr(&a, m.form), "1");
@@ -639,6 +809,12 @@ static void test_command(Test *t)
             {"-oa -ob", "!args[1] \"-ob\": -o is given twice; give it once"},
         };
         ctrows(t, &a, "u10", &u10, rows, countof(rows));
+        static CtRow const win[] = {
+            {"-oout.txt x", "-oC:\\w\\out.txt -- x"},
+            {"-oout*.txt x", "!args[0] \"-oout*.txt\": a * or ? names no file on Windows"},
+            {"-o out?.txt x", "!args[1] \"out?.txt\": a * or ? names no file on Windows"},
+        };
+        ctrows(t, &a, "u10.win", &u10, win, countof(win), 1);
         CmdMatch m = {};
         ctcall(&a, &u10, ctwords(&a, "-o out.txt x"), 0, &m);
         expect(t, "u10.glue", concat(&a, m.paths[0].glue, istr(&a, m.paths[0].word*10 + m.paths[0].arg)),

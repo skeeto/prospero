@@ -16801,7 +16801,6 @@ static void cmdnotoffered(Session *s, Arena scratch, Str name, Str why)
 // own [command] sections that its role allows (a built-in model's
 // session with no role or tools gets none), whose forms all parse, and
 // whose programs are found, CMD_TOOLS at most; each other is warned of.
-// On Windows none yet, as winline says.
 static Str cmdoffer(Session *s, Arena *a)
 {
     Engine *e   = s->e;
@@ -16812,11 +16811,6 @@ static Str cmdoffer(Session *s, Arena *a)
     s->cmdwarn = {};
     Slice<Str> names = cfgcommands(a, c->user);
     if (!names.len) {
-        return {};
-    } else if (win) {
-        Str why = {};
-        winline(a, {}, {}, &why);
-        cmdaddwarn(s, *a, why);
         return {};
     }
 
@@ -16958,10 +16952,11 @@ static b32 cmdcovered(Session *s, Slice<CmdPath> paths, Slice<GuardPath> gps, iz
 // Run a command's program, argv[0], for the current call, as a
 // foreground command of the shell's: its PATH without the entries the
 // agent may write to, in the guard's working directory (relative path
-// words are made against it), its input closed. Returns 0 if it could
-// not start, os_lasterr saying why.
+// words are made against it), its input closed. On Windows line is its
+// command line (winline), which the child is given verbatim. Returns 0
+// if it could not start, os_lasterr saying why.
 static b32 startcmd(Session *s, Arena scratch, CmdTool *ct, Slice<Str> argv,
-                    Slice<Str> writes)
+                    Str line, Slice<Str> writes)
 {
     Engine  *e   = s->e;
     Block   *c   = &s->calls[s->callidx];
@@ -16982,7 +16977,12 @@ static b32 startcmd(Session *s, Arena scratch, CmdTool *ct, Slice<Str> argv,
     Str        path = cmdpath(s, &scratch);
     Slice<Str> env  = engineenv(e, &scratch, win);
     env = envsetpath(&scratch, env, path, win);
-    s->proc = spawncall(s, scratch, argv, {}, 0, env, s->guard.cwd, s->sh.spill,
+    if (win) {
+        // Its own launches by bare name (git's of ssh or sh) skip the
+        // working directory, which the agent may write
+        env = envset(&scratch, env, "NoDefaultCurrentDirectoryInExePath", "1", 1);
+    }
+    s->proc = spawncall(s, scratch, argv, line, 0, env, s->guard.cwd, s->sh.spill,
                         SHELL_OUTMAX, &s->procid);
     if (!s->proc) {
         return 0;
@@ -17065,7 +17065,20 @@ static b32 cmdcall(Session *s, Arena scratch, CmdTool *ct)
         hole = hole.data && os_list(os, &scratch, hole) ? hole : Str{};  // one there now
         Str       who  = cmdwho(&scratch, ct, read);
         Str       text = {};
-        if (hole.data) {
+        b32       far  = win && (devicepath(g.path, 1) || netpath(g.path, 1) ||
+                                 (real.data && (devicepath(real, 1) || netpath(real, 1))));
+        if (far) {
+            // As the matcher refuses one given so, one it leads to
+            Buf b(&scratch, 128 + g.path.len + ct->name.len);
+            print(&b, "Not run: ");
+            print(&b, showpath(s->guard.cwd, g.path));
+            print(&b, " (");
+            cmdputwhere(&b, ca.line, p->arg);
+            print(&b, ") is a device, a stream or a network path, which ");
+            print(&b, ct->name);
+            print(&b, " is not given.");
+            text = finish(&b);
+        } else if (hole.data) {
             Buf b(&scratch, 256 + g.path.len + 2*hole.len);
             print(&b, "Not run: ");
             print(&b, showpath(s->guard.cwd, g.path));
@@ -17123,6 +17136,48 @@ static b32 cmdcall(Session *s, Arena scratch, CmdTool *ct)
         argv = push(&scratch, argv, m.argv[i]);
     }
 
+    // On Windows the line the program gets, which CommandLineToArgvW
+    // reads back as argv, or refused before anything is asked
+    Str line = {};
+    if (win) {
+        Str bad = {};
+        line = winline(&scratch, ct->prog, m.argv, &bad);
+        if (!line.len) {
+            toolstart(s, scratch);
+            s->callfail = "args";
+            Slice<Str> one  = push(&scratch, Slice<Str>{}, bad);
+            Str        text = cmderror(&scratch, ct->name, c->args, ct->forms, one);
+            toolend(s, scratch, "error", text, 0, 0, {}, 0);
+            return 1;
+        }
+    }
+
+    // On Windows none where a DLL is in the working directory, which the
+    // program may load in place of its own (cmddllname): the first by
+    // name. os_listall, unlike os_list, keeps links, which the loader
+    // follows, typed by what they name.
+    if (win) {
+        Str     dll = {};
+        Listing l   = os_listall(os, &scratch, s->guard.cwd, 0, (iz)1<<30, 0, 0);
+        for (Dirent *d = l.head; d; d = d->next) {
+            if (!d->isdir && cmddllname(d->name) && (!dll.data || compare(d->name, dll)<0)) {
+                dll = d->name;
+            }
+        }
+        if (dll.data) {
+            Buf b(&scratch, 256 + dll.len + 2*ct->name.len);
+            print(&b, "Not run: the working directory holds ");
+            print(&b, dll);
+            print(&b, ", which ");
+            print(&b, ct->name);
+            print(&b, " could load in place of a library of its own; on Windows a "
+                      "command runs only where its working directory holds no DLL.");
+            toolstart(s, scratch);
+            toolend(s, scratch, "denied", finish(&b), 0, 0, {}, 0);
+            return 1;
+        }
+    }
+
     // What needs the user, as runtool's path guard judges it: a path
     // outside the roots, or a write value holding the configuration's
     // files, asked about every time. Bypass asks about none of them. One
@@ -17177,7 +17232,7 @@ static b32 cmdcall(Session *s, Arena scratch, CmdTool *ct)
     s->callfix = fix.len ? clone(&s->perm, fix) : Str{};
 
     toolstartat(s, scratch, s->callidx, argv, m.paths);
-    if (!startcmd(s, scratch, ct, argv, writes)) {
+    if (!startcmd(s, scratch, ct, argv, line, writes)) {
         Str err  = os_lasterr(os, &scratch);
         Str text = concat(&scratch, "The command could not be started: ", err);
         toolend(s, scratch, "error", text, 0, 0, {}, 0);
@@ -19361,7 +19416,9 @@ static Str findprog(Os *os, Arena *perm, Arena scratch, Str path, Str prog,
 // may write to. Either is refused where the agent may write to it, or
 // to where it leads: it could be the agent's own program. With no
 // session (Settings' status, putcommands), only where it is: what a
-// session's agent may write is that session's.
+// session's agent may write is that session's. On Windows it is a .exe
+// or a .com, by its name and by where it leads (cmdexe): a name with no
+// extension takes .exe, else .com; and not on a network path.
 static Str cmdresolve(Engine *e, Session *s, Arena *perm, Arena scratch, Str value,
                       Str *why, b32 *gone = 0)
 {
@@ -19371,8 +19428,16 @@ static Str cmdresolve(Engine *e, Session *s, Arena *perm, Arena scratch, Str val
     for (iz i = 0; i < v.len; i++) {
         sep |= issep(v[i], win);
     }
+    i32 exe = win ? cmdexe(v) : CMDEXE_OK;
+    if (exe==CMDEXE_BAD || (sep && exe==CMDEXE_NONE)) {
+        *why = concat(perm, v, " is not a .exe or .com, which a command on Windows must be");
+        return {};
+    }
     Str p = {};
-    if (sep) {
+    if (sep && win && netpath(expandhome(&scratch, v, e->home, win), 1)) {
+        *why = concat(perm, v, " is on a network path");
+        return {};
+    } else if (sep) {
         Str x = expandhome(&scratch, v, e->home, win);
         if (pathroot(x, win)) {
             x = normpath(&scratch, {}, x, win);
@@ -19383,9 +19448,11 @@ static Str cmdresolve(Engine *e, Session *s, Arena *perm, Arena scratch, Str val
         }
     } else {
         Str        none[] = {{}};
-        Slice<Str> exts   = {none, 1, 1};
+        Str        bare[] = {".exe", ".com"};
+        Slice<Str> exts   = exe==CMDEXE_NONE ? Slice<Str>{bare, 2, 2} : Slice<Str>{none, 1, 1};
         Str        path   = enginepath(e, &scratch, win);
         p = findpathext(e->os, perm, scratch, path, v, exts, win, 1, s);
+        p = p.len && win ? normpath(perm, {}, p, win) : p;  // C:\x/y.exe is C:/x/y.exe
         if (!p.len) {
             *why = s ? concat(perm, v, " is not found on PATH (directories the "
                                        "agent may write to are skipped)")
@@ -19394,6 +19461,19 @@ static Str cmdresolve(Engine *e, Session *s, Arena *perm, Arena scratch, Str val
     }
     if (!p.len) {
         if (gone) *gone = 1;
+        return {};
+    }
+    Str real = win ? os_realpath(e->os, &scratch, p) : Str{};
+    if (real.data && (netpath(real, 1) || devicepath(real, 1))) {
+        *why = concat(perm, p, " leads to a network path");
+        return {};
+    } else if (real.data && cmdexe(real)!=CMDEXE_OK) {
+        Buf b(perm, 128 + p.len + real.len);
+        print(&b, p);
+        print(&b, " leads to ");
+        print(&b, real);
+        print(&b, ", not a .exe or .com, which a command on Windows must be");
+        *why = finish(&b);
         return {};
     } else if (s && cmdwritable(s, scratch, p)) {
         *why = concat(perm, p, " is in a directory the agent may write to");
@@ -28579,9 +28659,6 @@ static Slice<CmdStatus> cmdstatuses(Engine *e, Arena *a)
             print(&b, (i64)cmd.col);
             putbyte(&b, ')');
             st.problem = finish(&b);
-        } else if (win) {
-            winline(a, {}, {}, &why);
-            st.problem = why;
         }
         st.program = cmdresolve(e, 0, a, tmp, ct.value.len ? ct.value : st.name, &why);
         if (!st.program.len && !st.problem.len) {

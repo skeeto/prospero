@@ -1020,7 +1020,8 @@ static CfgKey cfgschema[] = {
      "Its executable: a name found on PATH, or an absolute path (~/ the "
      "home directory); by default the section's name. A program in a "
      "directory the agent may write to is refused, and PATH directories "
-     "there are skipped"},
+     "there are skipped. On Windows a .exe or .com: a name without an "
+     "extension takes .exe, else .com"},
     {"command", "description", CFG_STRING, "", {}, {}, "command",
      "What the agent is told the command is for, before its usage lines"},
     {"command", "usage", CFG_STRING, "", {}, {}, "command",
@@ -1459,13 +1460,28 @@ static b32 cfgownonly(CfgKey *k, Str v)
 // Whether a [command]'s program is one the engine can look for: a name
 // found on PATH, else a path that is absolute or under ~. A relative
 // path would depend on the session's folder, which the agent may write.
+// On Windows a .exe or .com, or a name with no extension (cfgexebad).
+static b32 cfgexebad(Str v);
+
 static b32 cfgprogram(Str v)
 {
     b32 sep = 0;
     for (iz i = 0; i < v.len; i++) {
         sep |= issep(v[i], HOST_WINDOWS);
     }
-    return !sep || iniroot(v) || cfgtilde(v);
+    return (!sep || iniroot(v) || cfgtilde(v)) && !cfgexebad(v);
+}
+
+// Whether a program is one Windows runs as a command would not: one
+// with an extension but .exe or .com, or a path with none (cmdexe).
+static b32 cfgexebad(Str v)
+{
+    b32 sep = 0;
+    for (iz i = 0; i < v.len; i++) {
+        sep |= issep(v[i], HOST_WINDOWS);
+    }
+    i32 exe = HOST_WINDOWS ? cmdexe(v) : CMDEXE_OK;
+    return exe==CMDEXE_BAD || (sep && exe==CMDEXE_NONE);
 }
 
 // A role's tools may name MCP tools: mcp__SERVER, or mcp__SERVER__TOOL.
@@ -1703,6 +1719,13 @@ static Str cfgproblem(Arena *a, CfgKey *k, Str v, b32 shared)
     if (k->kind=="mcp" && k->key=="redirect_uri") {
         return "expected http://127.0.0.1:PORT/PATH or http://localhost:PORT/PATH";
     } else if (k->kind=="command" && k->key=="program") {
+        b32 sep = 0;
+        for (iz i = 0; i < v.len; i++) {
+            sep |= issep(v[i], HOST_WINDOWS);
+        }
+        if ((!sep || iniroot(v) || cfgtilde(v)) && cfgexebad(v)) {
+            return "on Windows a program is a .exe or .com, so this is ignored";
+        }
         return "a program is a name found on PATH or an absolute path, so "
                "this is ignored";
     } else if (k->kind=="endpoint" && k->key=="integration_id") {

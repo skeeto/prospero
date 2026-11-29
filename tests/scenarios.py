@@ -2780,16 +2780,99 @@ def path_settings(t):
 
 
 # Commands ([command NAME]): programs run as tools of their own
+#
+# On Windows a command runs only a .exe or .com, so there the programs
+# are w64devkit's busybox.exe, by its full path, running a script with
+# its sh, the applet and the script hidden words of the usage.
 
-def argvprog(t, d, name):
+def busybox(t):
+    """w64devkit's busybox.exe on a Windows host, by its full path."""
+    bb = getattr(t.host, "busybox", None)
+    if not bb:
+        if isinstance(t.host, LocalHost):
+            bb = shutil.which("busybox") or ""
+            bb = bb and os.path.join(os.path.dirname(bb), "busybox.exe").replace("\\", "/")
+        else:
+            bb = t.host.sh('cd "$HOME/w64devkit/bin" && pwd -W').strip() + "/busybox.exe"
+        if not bb:
+            raise RuntimeError("no busybox.exe on PATH")
+        t.host.busybox = bb
+    return bb
+
+
+def hostcopy(t, src, dst):
+    if isinstance(t.host, LocalHost):
+        shutil.copyfile(src, dst)
+    else:
+        t.host.sh(f"cp {shlex.quote(src)} {shlex.quote(dst)}")
+
+
+def hostremove(t, path):
+    if isinstance(t.host, LocalHost):
+        os.remove(path)
+    else:
+        t.host.sh(f"rm -f {shlex.quote(path)}")
+
+
+class Argv:
+    """A command's program as argvprog makes it: program, its [command]
+    program value; head, the name its usage lines may begin with; hidden,
+    the hidden words its usage lines take after the head ("{sh}
+    {SCRIPT} " on Windows, else none); pre, the argv before the call's
+    words; script, the script it runs."""
+
+    def __init__(self, program, head, hidden, pre, script):
+        self.program, self.head, self.hidden = program, head, hidden
+        self.pre, self.script = pre, script
+
+
+def argvprog(t, d, name, copy=False):
     """A program in d that prints each of its words in brackets, a line
-    each, then the directory it runs in and its PATH."""
+    each, then the directory it runs in and its PATH: an Argv. On POSIX
+    the script itself, d/name. On Windows busybox.exe running it, by
+    sh: w64devkit's own, or with copy a copy in d named busybox-NAME.exe
+    (which busybox runs as itself, by its prefix), for a program found
+    on PATH by its name, or one in a directory of its own."""
     t.host.mkdir(d)
     p = t.host.join(d, name)
     t.host.write(p, "#!/bin/sh\nfor a in \"$@\"; do printf '[%s]\\n' \"$a\"; done\n"
                     "echo \"cwd=$(pwd -P)\"\necho \"PATH=$PATH\"\n")
-    os.chmod(p, 0o755)
-    return p
+    if not t.host.windows:
+        os.chmod(p, 0o755)
+        return Argv(p, name, "", [p], p)
+    bb = busybox(t)
+    head = "busybox"
+    if copy:
+        head = "busybox-" + name
+        bb2 = t.host.join(d, head + ".exe")
+        hostcopy(t, bb, bb2)
+        bb = bb2
+    return Argv(bb, head, f"{{sh}} {{{p}}} ", [bb, "sh", p], p)
+
+
+def pathword(t, path):
+    """A path as a command's word gives it: on Windows backslashed."""
+    return path.replace("/", "\\") if t.host.windows else path
+
+
+def relword(t, rel):
+    """A relative path word led by ./ (cmdpathword)."""
+    return (".\\" + rel.replace("/", "\\")) if t.host.windows else "./" + rel
+
+
+def showline(argv):
+    """What a command runs, as its ask and record show it (cmdshowline):
+    the program's base name, then each word quoted for a POSIX shell
+    where it needs it."""
+    out = []
+    for i, w in enumerate(argv):
+        if not i:
+            w = re.split(r"[/\\]", w)[-1]
+        if w and all(c.isascii() and (c.isalnum() or c in "_-./=:,+%@") for c in w):
+            out.append(w)
+        else:
+            out.append("'" + w.replace("'", "'\\''") + "'")
+    return " ".join(out)
 
 
 def addconfig(t, text):
@@ -2800,25 +2883,28 @@ def prefixes(t, sid):
     return [e for e in logged(t, sid) if e["ev"] == "prefix"]
 
 
-@scenario(bound=20, posix=True)
+@scenario(bound=20)
 def command_run(t):
     """A [command] is a tool of its own: its schema shows the usage without
     its hidden words; a call's words are matched and normalized, hidden
     words go at their place, a command line's program name is dropped and
     an array's only when nothing else matches; a mismatch answers with the
     usage, a shell's syntax is refused, path words are made safe, a path
-    outside is not given, and tool.start records what ran."""
-    prog = argvprog(t, t.host.join(t.base, "bin"), "printargs")
+    outside is not given, and tool.start records what ran. On Windows the
+    program is busybox's sh running the script, its usage's head busybox,
+    and path words take backslashes."""
+    P = argvprog(t, t.host.join(t.base, "bin"), "printargs")
+    head, hid, pre = P.head, P.hidden, P.pre
     t.host.mkdir(t.host.join(t.work, "src"))
     t.put("@x", "")
     t.put("-y", "")
-    addconfig(t, f"[command lister]\nprogram = {prog}\ndescription = Prints its words\n"
-                 "usage = printargs {--hidden-word} [-in] [-m <n:int>] [--] <pattern> "
+    addconfig(t, f"[command lister]\nprogram = {P.program}\ndescription = Prints its words\n"
+                 f"usage = {head} {hid}{{--hidden-word}} [-in] [-m <n:int>] [--] <pattern> "
                  "[<path:read>...]\n"
-                 f"[command counter]\nprogram = {prog}\nusage = counter <n:int>\n")
+                 f"[command counter]\nprogram = {P.program}\nusage = counter {hid}<n:int>\n")
     r = t.run(timeout=60)
     t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
-    shown = "printargs [-in] [-m <n:int>] [--] <pattern> [<path:read>...]"
+    shown = f"{head} [-in] [-m <n:int>] [--] <pattern> [<path:read>...]"
 
     body = t.requests()[0]["body"]
     fns = {x["function"]["name"]: x["function"] for x in body.get("tools", [])}
@@ -2838,29 +2924,29 @@ def command_run(t):
     t.check(len(starts) == 8 and len(ends) == 8, f"{len(ends)} calls")
     if len(ends) < 8:
         return
-    cwd = starts[0]["cwd"]
+    cwd = starts[0]["cwd"].replace("\\", "/")  # as the guard and busybox's pwd give it
     argvs = [s.get("argv") for s in starts]
     want = [
-        [prog, "--hidden-word", "-i", "-n", "--", "foo"],
-        [prog, "--hidden-word", "-m", "7", "--", "foo", "src"],
-        [prog, "--hidden-word", "-n", "--", "printargs", "foo"],
-        [prog, "5"],
+        pre + ["--hidden-word", "-i", "-n", "--", "foo"],
+        pre + ["--hidden-word", "-m", "7", "--", "foo", "src"],
+        pre + ["--hidden-word", "-n", "--", head, "foo"],
+        pre + ["5"],
         None,
         None,
-        [prog, "--hidden-word", "--", "foo", "./@x", "./-y"],
+        pre + ["--hidden-word", "--", "foo", relword(t, "@x"), relword(t, "-y")],
         None,
     ]
     for i, w in enumerate(want):
         t.check(argvs[i] == w, f"call {i}: argv {argvs[i]}, not {w}")
         if w:
-            lines = "".join(f"[{x}]\n" for x in w[1:])
+            lines = "".join(f"[{x}]\n" for x in w[len(pre):])
             t.check(ends[i]["status"] == "ok" and ends[i]["text"].startswith(lines) and
                     f"cwd={cwd}\n" in ends[i]["text"], f"call {i}: {ends[i]}")
     t.check(starts[6].get("paths") == [{"path": cwd + "/@x", "use": "read"},
                                        {"path": cwd + "/-y", "use": "read"}],
             f"paths {starts[6].get('paths')}")
     t.check("args was a string, taken as a command line, and its first word, "
-            "printargs, names the program" in ends[1].get("repair", ""),
+            f"{head}, names the program" in ends[1].get("repair", ""),
             f"the line's repair {ends[1].get('repair')!r}")
     t.check("is the command's own name, which args leaves out: it was dropped"
             in ends[3].get("repair", ""), f"the dropped name {ends[3].get('repair')!r}")
@@ -2875,15 +2961,15 @@ def command_run(t):
     t.check(ends[7]["status"] == "denied", f"outside {ends[7]}")
 
 
-@scenario(bound=30, posix=True)
+@scenario(bound=30)
 def command_roles(t):
     """Commands come with roles as MCP tools do: a role naming one has it,
     a role with no tools has every one, * -NAME takes it away, explore
     has none, and a call to one not offered says so; the task tool lists
     each role's commands. A built-in model's session with no role or
     tools has none, though a role gives it its commands."""
-    prog = argvprog(t, t.host.join(t.base, "bin"), "printargs")
-    addconfig(t, f"[command lister]\nprogram = {prog}\nusage = lister <word>\n"
+    P = argvprog(t, t.host.join(t.base, "bin"), "printargs")
+    addconfig(t, f"[command lister]\nprogram = {P.program}\nusage = lister {P.hidden}<word>\n"
                  "[role named]\ndescription = Named\ntools = read lister\n"
                  "[role nolist]\ndescription = No list\n"
                  "[role notit]\ndescription = Not it\ntools = * -lister\n"
@@ -2933,7 +3019,7 @@ def command_roles(t):
 
 
 @scenario(conf={"_listing": {"meta": {"n_ctx": 25500, "n_ctx_train": 262144}}},
-          bound=40, posix=True, alone=True)
+          bound=40, alone=True)
 def command_resolve(t):
     """A command's program is found as the prefix is built and again at
     every call: one where the agent may write is not offered, with a
@@ -2941,26 +3027,30 @@ def command_resolve(t):
     the PATH it runs with. Reopened after the settings changed, a call
     to one whose program is gone, whose usage changed, or whose name now
     finds another program is refused; a compaction offers them as they
-    are, and warns of one it drops."""
+    are, and warns of one it drops. On Windows the programs are copies
+    of busybox.exe, busybox-NAME.exe, found by NAME with no .exe."""
     work, base = t.work, t.base
-    argvprog(t, work, "tool")
-    argvprog(t, t.host.join(work, "bin"), "mytool")
-    mytool = argvprog(t, t.host.join(base, "bin2"), "mytool")
-    mover = argvprog(t, t.host.join(base, "bin2"), "mover")
-    mover2 = argvprog(t, t.host.join(base, "bin4"), "mover")
-    goner = argvprog(t, t.host.join(base, "bin3"), "goner")
-    argvprog(t, t.host.join(base, "bin3"), "editor")
+    inwork = argvprog(t, work, "tool", copy=True)
+    argvprog(t, t.host.join(work, "bin"), "mytool", copy=True)
+    mytool = argvprog(t, t.host.join(base, "bin2"), "mytool", copy=True)
+    mover = argvprog(t, t.host.join(base, "bin2"), "mover", copy=True)
+    mover2 = argvprog(t, t.host.join(base, "bin4"), "mover", copy=True)
+    goner = argvprog(t, t.host.join(base, "bin3"), "goner", copy=True)
+    editor = argvprog(t, t.host.join(base, "bin3"), "editor", copy=True)
     addconfig(t, f"[tools]\npath_prepend = {work}/bin\npath_append = {base}/bin2\n"
-                 f"[command inwork]\nprogram = {work}/tool\nusage = inwork <w>\n"
-                 "[command onpath]\nprogram = mytool\nusage = mytool <w>\n"
-                 f"[command gone]\nprogram = {goner}\nusage = gone <w>\n"
-                 f"[command edited]\nprogram = {base}/bin3/editor\nusage = edited <w>\n"
-                 "[command moved]\nprogram = mover\nusage = moved <w>\n")
+                 f"[command inwork]\nprogram = {inwork.program}\n"
+                 f"usage = inwork {inwork.hidden}<w>\n"
+                 f"[command onpath]\nprogram = {mytool.head}\n"
+                 f"usage = {mytool.head} {mytool.hidden}<w>\n"
+                 f"[command gone]\nprogram = {goner.program}\nusage = gone {goner.hidden}<w>\n"
+                 f"[command edited]\nprogram = {editor.program}\n"
+                 f"usage = edited {editor.hidden}<w>\n"
+                 f"[command moved]\nprogram = {mover.head}\nusage = moved {mover.hidden}<w>\n")
     r = t.run(timeout=60)
     t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
     sid, _ = r.sessions()
     warns = [n["text"] for n in r.all("note") if n.get("level") == "warn"]
-    t.check(any(f"[command inwork]: {work}/tool is in a directory the agent may write "
+    t.check(any(f"[command inwork]: {inwork.program} is in a directory the agent may write "
                 "to, so the agent is not offered it" in w for w in warns), f"warned {warns}")
     names = fake_provider.tool_names(t.requests()[0]["body"])
     t.check([x for x in names if x in ("inwork", "onpath", "gone", "edited", "moved")] ==
@@ -2969,15 +3059,24 @@ def command_resolve(t):
     ends = r.all("tool.end")
     t.check(len(starts) == 2 and len(ends) == 2, f"{len(ends)} calls")
     if len(ends) == 2:
-        t.check(starts[0].get("argv") == [mytool, "x"], f"onpath {starts[0].get('argv')}")
+        t.check(starts[0].get("argv") == mytool.pre + ["x"],
+                f"onpath {starts[0].get('argv')}")
         path = next((x for x in ends[0]["text"].splitlines() if x.startswith("PATH=")), "")
-        t.check(path and f"{work}/bin" not in path and f"{base}/bin2" in path,
-                f"its PATH {path!r}")
-        t.check(starts[1].get("argv") == [mover, "x"], f"moved {starts[1].get('argv')}")
+        if t.host.windows:
+            # As busybox's sh shows it, and in any case
+            path = path.replace("\\", "/").lower()
+            t.check(path and f"{work}/bin;".lower() not in path + ";" and
+                    f"{base}/bin2".lower() in path, f"its PATH {path!r}")
+        else:
+            t.check(path and f"{work}/bin" not in path and f"{base}/bin2" in path,
+                    f"its PATH {path!r}")
+        t.check(starts[1].get("argv") == mover.pre + ["x"], f"moved {starts[1].get('argv')}")
 
-    os.remove(goner)
+    hostremove(t, goner.program)
+    goner, mover, mover2 = goner.program, mover.program, mover2.program
     conf = t.host.read(t.config)
-    conf = conf.replace("usage = edited <w>\n", "usage = edited <w> <v>\n")
+    conf = conf.replace(f"usage = edited {editor.hidden}<w>\n",
+                        f"usage = edited {editor.hidden}<w> <v>\n")
     conf = conf.replace(f"path_prepend = {work}/bin\n", f"path_prepend = {base}/bin4\n")
     t.host.write(t.config, conf)
     r = t.run("again", resume=sid, timeout=60)
@@ -3009,16 +3108,17 @@ def command_resolve(t):
     t.check(len(pre) == 2, f"{len(pre)} prefixes")
     cmds = {c["name"]: c for c in pre[-1].get("commands", [])}
     t.check(list(cmds) == ["onpath", "edited", "moved"], f"offered then {list(cmds)}")
-    t.check(cmds.get("edited", {}).get("forms") == ["edited <w> <v>"] and
+    t.check(cmds.get("edited", {}).get("forms") == [f"edited {editor.hidden}<w> <v>"] and
             cmds.get("moved", {}).get("program") == mover2, f"as they are {cmds}")
 
 
-@scenario(bound=20, posix=True)
+@scenario(bound=20)
 def command_reopen(t):
     """A session reopened offers its commands as its prefix logged them,
     and runs them."""
-    prog = argvprog(t, t.host.join(t.base, "bin"), "printargs")
-    addconfig(t, f"[command lister]\nprogram = {prog}\nusage = lister <word>\n")
+    P = argvprog(t, t.host.join(t.base, "bin"), "printargs")
+    prog = P.program
+    addconfig(t, f"[command lister]\nprogram = {prog}\nusage = lister {P.hidden}<word>\n")
     r = t.run("alpha", timeout=60)
     t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
     sid, _ = r.sessions()
@@ -3029,40 +3129,44 @@ def command_reopen(t):
     t.check(r.rc == 0, f"reopened: exit {r.rc}: {r.stderr}")
     starts = r.all("tool.start")
     ends = r.all("tool.end")
-    t.check(starts and starts[0].get("argv") == [prog, "beta"], f"reopened {starts}")
+    t.check(starts and starts[0].get("argv") == P.pre + ["beta"], f"reopened {starts}")
     t.check(ends and ends[0]["status"] == "ok" and ends[0]["text"].startswith("[beta]\n"),
             f"reopened {ends}")
     pre = prefixes(t, sid)
     t.check(len(pre) == 1 and pre[0].get("commands") ==
-            [{"name": "lister", "program": prog, "value": prog, "forms": ["lister <word>"],
-              "timeout": 120}], f"logged {[p.get('commands') for p in pre]}")
+            [{"name": "lister", "program": prog, "value": prog,
+              "forms": [f"lister {P.hidden}<word>"], "timeout": 120}],
+            f"logged {[p.get('commands') for p in pre]}")
 
 
 def cmdgo(h, sid, *calls):
     h.send("prompt", sid=sid, text=json.dumps(calls))
 
 
-@scenario(bound=40, posix=True)
+@scenario(bound=40)
 def command_guard(t):
     """A command's paths go through the guard. Attended: a read outside
     asks, saying what would run, and always grants it; several outside
     paths in one call ask one after another, ID/ask then ID/ask.2, the
     same path once, and a stale answer is refused; a path holding a deny
     is refused unasked, for a read and for a write, and so is one holding
-    other sessions' worktrees while one exists; a write word is absolute; the
+    other sessions' worktrees while one exists, and on Windows a call
+    while the working directory holds a DLL; a write word is absolute; the
     configuration's file, and a directory holding it, are asked about
     every time, with no always; turning on Bypass mid-ask
     runs the command, and Bypass refuses a write over the state
     directory and a denied path. Unattended, an outside path is denied."""
-    prog = argvprog(t, t.host.join(t.base, "bin"), "printargs")
+    P = argvprog(t, t.host.join(t.base, "bin"), "printargs")
+    pw = lambda p: pathword(t, p)
     out = t.host.join(t.base, "out")
     for d in "abcde":
         t.host.mkdir(t.host.join(out, d))
     sec = t.host.join(t.work, "secret")
     t.host.mkdir(sec)
-    addconfig(t, f"[command lister]\nprogram = {prog}\nusage = lister [<path:read>...]\n"
-                 f"[command writer]\nprogram = {prog}\n"
-                 "usage = writer -o <out:write> [<src:read>...]\n")
+    addconfig(t, f"[command lister]\nprogram = {P.program}\n"
+                 f"usage = lister {P.hidden}[<path:read>...]\n"
+                 f"[command writer]\nprogram = {P.program}\n"
+                 f"usage = writer {P.hidden}-o <out:write> [<src:read>...]\n")
     a, b, c, d, e = (t.host.join(out, x) for x in "abcde")
     h = t.headless()
     try:
@@ -3079,12 +3183,13 @@ def command_guard(t):
                 ask.get("access") == "read", f"the ask {ask}")
         t.check(ask["detail"].startswith(f"lister's read of {a} is outside the "
                                          "working directory ") and
-                ask["detail"].endswith(f"\nIt would run: printargs {a}"),
+                ask["detail"].endswith("\nIt would run: " + showline(P.pre + [pw(a)])),
                 f"its detail {ask['detail']!r}")
         h.call("answer", sid=sid, req=ask["req"], decision="always")
         ended(h, sid, 1)
         end = h.all("tool.end", sid)[-1]
-        t.check(end["status"] == "ok" and end["text"].startswith(f"[{a}]\n"), f"ran {end}")
+        t.check(end["status"] == "ok" and end["text"].startswith(f"[{pw(a)}]\n"),
+                f"ran {end}")
         g = [x for x in logged(t, sid) if x["ev"] == "grant" and x.get("path") == a]
         t.check(g and not g[0].get("write"), f"granted {g}")
         logask = [x for x in logged(t, sid) if x["ev"] == "ask"]
@@ -3105,7 +3210,8 @@ def command_guard(t):
         t.check(len(h.all("ask", sid)) == seen + 2, f"asks {h.all('ask', sid)[seen:]}")
         end = h.all("tool.end", sid)[-1]
         t.check(end["status"] == "ok" and
-                end["text"].startswith(f"[{a}]\n[{b}]\n[{c}]\n[{b}]\n"), f"ran {end}")
+                end["text"].startswith(f"[{pw(a)}]\n[{pw(b)}]\n[{pw(c)}]\n[{pw(b)}]\n"),
+                f"ran {end}")
 
         # Refused unasked: a deny under the path, a read's and a write's;
         # a write inside runs, its word absolute
@@ -3120,8 +3226,8 @@ def command_guard(t):
             t.check(x["status"] == "denied" and x["text"].startswith("Not run: ") and
                     f" (args[{i}]) holds " in x["text"] and
                     "/secret, which the user denied, and" in x["text"], f"deny {i}: {x}")
-        cwd = starts[2]["cwd"]
-        t.check(starts[2].get("argv") == [prog, "-o", cwd + "/new.txt"] and
+        cwd = starts[2]["cwd"].replace("\\", "/")  # as the guard gives it
+        t.check(starts[2].get("argv") == P.pre + ["-o", pw(cwd + "/new.txt")] and
                 starts[2].get("paths") == [{"path": cwd + "/new.txt", "use": "write"}],
                 f"absolute {starts[2]}")
         t.check(ends[2]["status"] == "ok", f"wrote {ends[2]}")
@@ -3166,6 +3272,25 @@ def command_guard(t):
                 "given all of it." in end["text"], f"worktrees {end}")
         rmtree(t, t.host.join(t.work, ".prospero"))
 
+        # On Windows refused unasked while the working directory holds a
+        # DLL, which the program could load (on POSIX it runs)
+        t.put("x.DLL", "")
+        cmdgo(h, sid, ["lister", {"args": ["."]}])
+        ended(h, sid, 7)
+        end = h.all("tool.end", sid)[-1]
+        if t.host.windows:
+            t.check(end["status"] == "denied" and end["text"] ==
+                    "Not run: the working directory holds x.DLL, which lister could load "
+                    "in place of a library of its own; on Windows a command runs only "
+                    "where its working directory holds no DLL.", f"a DLL {end}")
+        else:
+            t.check(end["status"] == "ok", f"a .DLL on POSIX {end}")
+        hostremove(t, t.host.join(t.work, "x.DLL"))
+        cmdgo(h, sid, ["lister", {"args": ["."]}])
+        ended(h, sid, 8)
+        end = h.all("tool.end", sid)[-1]
+        t.check(end["status"] == "ok", f"the DLL gone {end}")
+
         # Bypass mid-ask runs it; then it refuses the state directory's
         # holder, and a denied path
         last = k3["seq"]
@@ -3173,16 +3298,16 @@ def command_guard(t):
         k4 = nextask(h, sid, last)
         t.check(k4["path"] == d, f"asked {k4}")
         t.check(h.call("mode", sid=sid, mode="bypass").get("ok") == 1, "bypass")
-        ended(h, sid, 7)
+        ended(h, sid, 9)
         ends = h.all("tool.end", sid)[-2:]
-        t.check(ends[0]["status"] == "ok" and ends[0]["text"].startswith(f"[{d}]\n"),
+        t.check(ends[0]["status"] == "ok" and ends[0]["text"].startswith(f"[{pw(d)}]\n"),
                 f"ran {ends[0]}")
         t.check(ends[1]["status"] == "denied" and
                 "would write anywhere in it, and it holds the harness's state directory"
                 in ends[1]["text"], f"state {ends[1]}")
         h.call("grant", sid=sid, path=sec, access="deny")
         cmdgo(h, sid, ["lister", {"args": [sec]}])
-        ended(h, sid, 8)
+        ended(h, sid, 10)
         end = h.all("tool.end", sid)[-1]
         t.check(end["status"] == "denied" and "Permissions pane" in end["text"],
                 f"denied path {end}")
@@ -3199,14 +3324,16 @@ def command_guard(t):
             f"unattended {end}")
 
 
-@scenario(bound=20, posix=True)
+@scenario(bound=20)
 def command_plan(t):
     """In plan mode a command's read runs, a write value outside what plan
     mode allows is refused, and one in the session's scratch runs."""
-    prog = argvprog(t, t.host.join(t.base, "bin"), "printargs")
+    P = argvprog(t, t.host.join(t.base, "bin"), "printargs")
     t.host.mkdir(t.host.join(t.work, "src"))
-    addconfig(t, f"[command lister]\nprogram = {prog}\nusage = lister [<path:read>...]\n"
-                 f"[command writer]\nprogram = {prog}\nusage = writer -o <out:write>\n")
+    addconfig(t, f"[command lister]\nprogram = {P.program}\n"
+                 f"usage = lister {P.hidden}[<path:read>...]\n"
+                 f"[command writer]\nprogram = {P.program}\n"
+                 f"usage = writer {P.hidden}-o <out:write>\n")
     h = t.headless()
     try:
         sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake", attended=1,
@@ -3222,22 +3349,28 @@ def command_plan(t):
         if len(ends) == 3:
             t.check(ends[0]["text"].startswith("[src]\n"), f"read {ends[0]}")
             t.check("plan mode" in ends[1]["text"].lower(), f"why {ends[1]}")
-            t.check(ends[2]["text"].startswith(f"[-o]\n[{notes}]\n"), f"scratch {ends[2]}")
+            t.check(ends[2]["text"].startswith(f"[-o]\n[{pathword(t, notes)}]\n"),
+                    f"scratch {ends[2]}")
         t.check(not h.all("ask", sid), f"nothing asked {h.all('ask', sid)}")
     finally:
         rc = h.close()
     t.check(rc == 0, f"headless exit {rc}")
 
 
-@scenario(bound=40, posix=True)
+@scenario(bound=40)
 def command_job(t):
     """A command still running at its timeout becomes a job where the
     session has the job tools, its end told; where it has none, it is
     killed, with the command's own text. The user moves one to the
     background (with no job tools too, then told without them), stops
-    one, and cancels a turn running one."""
-    addconfig(t, "[command nap]\nprogram = /bin/sleep\nusage = nap <secs:int>\ntimeout = 1\n"
-                 "[command doze]\nprogram = /bin/sleep\nusage = doze <secs:int>\n"
+    one, and cancels a turn running one. On Windows the program is
+    busybox.exe, its sleep applet a hidden word."""
+    if t.host.windows:
+        sleep, hid = busybox(t), "{sleep} "
+    else:
+        sleep, hid = "/bin/sleep", ""
+    addconfig(t, f"[command nap]\nprogram = {sleep}\nusage = nap {hid}<secs:int>\ntimeout = 1\n"
+                 f"[command doze]\nprogram = {sleep}\nusage = doze {hid}<secs:int>\n"
                  "[role nojobs]\ndescription = No jobs\ntools = read nap doze\n")
     h = t.headless()
     try:
