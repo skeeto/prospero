@@ -1171,15 +1171,21 @@ static void test_viewpanels(Test *t)
                     R"("tools":["read","grep"],"prompt":"Look."})");
         expect(t, "panels.parent", concat(&a, concat(&a, v->parent, " "), v->pcall), "p c7");
         expect(t, "panels.tools", v->tools, "read grep");
+        apply(v, a, R"({"sid":"k","seq":2,"ts":0,"ev":"prefix","system":"","tools":"[]",)"
+                    R"("commands":[{"name":"ripwire","program":"/bin/rw","forms":["ripwire"]},)"
+                    R"({"name":"rg","program":"/bin/rg","forms":["rg <p>"]}]})");
+        expect(t, "panels.cmds", v->cmds, "ripwire rg");
+        apply(v, a, R"({"sid":"k","seq":3,"ts":0,"ev":"prefix","system":"","tools":"[]"})");
+        expect(t, "panels.cmdsgone", v->cmds, "");
         expect(t, "panels.depth", istr(&a, v->depth), "1");
-        apply(v, a, R"({"sid":"k","seq":2,"ts":0,"ev":"assistant","turn":1,"attempt":1,)"
+        apply(v, a, R"({"sid":"k","seq":4,"ts":0,"ev":"assistant","turn":1,"attempt":1,)"
                     R"("blocks":[{"t":"call","id":"c1","name":"todo_write","args":)"
                     R"("{\"todos\":\"[{\\\"content\\\":\\\"a\\\",\\\"status\\\":\\\"done\\\"},)"
                     R"({\\\"content\\\":\\\"b\\\",\\\"status\\\":\\\"in_progress\\\"}]\"}"}]})");
         expect(t, "panels.todorow", msgsshow(&a, v),
                "X[todo_write 2 items, 1 done, 1 in progress called]:;");
         expect(t, "panels.todofolded", istr(&a, v->msgs[0].collapsed), "1");
-        apply(v, a, R"({"sid":"k","seq":3,"ts":0,"ev":"todo","call":"c1","items":[)"
+        apply(v, a, R"({"sid":"k","seq":5,"ts":0,"ev":"todo","call":"c1","items":[)"
                     R"({"content":"a","status":"done"},{"content":"b","status":"in_progress"},)"
                     R"({"content":"c","status":"pending"}]})");
         Buf b(&a, 64);
@@ -1188,7 +1194,7 @@ static void test_viewpanels(Test *t)
             print(&b, (i64)v->todos[i].status);
         }
         expect(t, "panels.todo", finish(&b), "a2b1c0");
-        apply(v, a, R"({"sid":"k","seq":4,"ts":0,"ev":"todo","call":"c2","items":[]})");
+        apply(v, a, R"({"sid":"k","seq":6,"ts":0,"ev":"todo","call":"c2","items":[]})");
         expect(t, "panels.todoempty", istr(&a, v->todos.len), "0");
     }
 

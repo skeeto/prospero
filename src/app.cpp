@@ -2360,6 +2360,7 @@ struct Gui {
     i32                infoagents;   // of them AGENTS.md
     i32                infomems;     // memories the info listed
     b32                infowork;     // the info had the work's rows
+    b32                infocmds;     // its Commands row named nap and lister
     i32                bgbadge;      // the session shown was badged background
     b32                outshown;     // the Output window showed text
     i32                thumbsdrawn;  // thumbnails drawn with their image
@@ -15873,7 +15874,7 @@ static Str chknames[] = {
     "a summary's card with its token counts",
     "the compaction card opened to its summary",
     "a pruning's card listed the elided outputs, their rows marked",
-    "the session's info listed its instruction file",
+    "the session's info listed its instruction file and its commands",
     "a session queued behind another model, with its place in line",
     "a retry's countdown named the fallback model",
     "a new layout shows the Jobs tab",
@@ -29315,7 +29316,7 @@ static b32 drivecheck(Gui *g, i32 chk)
     }
     case CHK_INFO:
         return c.OpenPopupStack.Size>0 && g->infoshown>=1 && g->infoagents>=1 &&
-               g->infomems>=1 && g->infowork;
+               g->infomems>=1 && g->infowork && g->infocmds;
     case CHK_QUEUED:
         return g->queuedshown && v->state==LIVE_QUEUED && v->queuepos==1;
     case CHK_FALLBACK:

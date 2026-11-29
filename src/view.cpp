@@ -649,6 +649,7 @@ struct View {
     i32             depth;
     i32             hostcalls;  // task calls with a host, for kidsweep
     Str             tools;      // those offered, if restricted: blank separated
+    Str             cmds;       // its [command] tools, by the last prefix: blank separated
     Str             roleprompt;
     Str             scratch;    // its scratch directory, if any
     Str             forkedfrom; // the session it was forked from, if any
@@ -2594,8 +2595,18 @@ static b32 viewrecord(View *v, Arena scratch, EvRec *r)
 
     case EV_PREFIX:
         // The shell it began in, until a shell record: a prefix record
-        // written again later (MCP tools) names that one still
+        // written again later (MCP tools) names that one still. Its
+        // commands, as the last prefix has them (compaction resolves them
+        // again).
         v->permrev++;
+        {
+            Buf b(&scratch, 256);
+            for (Json *c = jsonget(j, "commands")->child; c; c = c->next) {
+                if (b.len) putbyte(&b, ' ');
+                print(&b, jsonstr(jsonget(c, "name")));
+            }
+            v->cmds = clone(&v->aux, finish(&b));
+        }
         if (!v->shellset) {
             Str path = jsonstr(jsonget(j, "shell"));
             Str name = jsonstr(jsonget(j, "shell_name"));
