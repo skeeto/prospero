@@ -2809,7 +2809,7 @@ def busybox(t):
             bb = shutil.which("busybox") or ""
             bb = bb and os.path.join(os.path.dirname(bb), "busybox.exe").replace("\\", "/")
         else:
-            bb = t.host.sh('cd "$HOME/w64devkit/bin" && pwd -W').strip() + "/busybox.exe"
+            bb = t.host.sh('cd "$HOME/w64devkit/bin" && (pwd -W 2>/dev/null || pwd)').strip() + "/busybox.exe"
         if not bb:
             raise RuntimeError("no busybox.exe on PATH")
         t.host.busybox = bb
@@ -16309,9 +16309,14 @@ def mcp_compact_threshold(t):
     r = t.run(env=mcpenv(t))
     t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
     t.check(r.text() == "Echoed.", f"text {r.text()!r}")
+    # One summary, or two where the prompt is longer (Windows: its shells'
+    # descriptions and paths), each at the threshold with the tools as
+    # they were
     cps = r.all("compact")
-    t.check(len(cps) == 1 and cps[0]["why"] == "threshold", f"one summary: {cps}")
-    t.check(cps and "tools" not in cps[0].get("changed", []), f"tools unchanged: {cps}")
+    t.check(1 <= len(cps) <= 2 and all(c["why"] == "threshold" for c in cps),
+            f"a summary: {cps}")
+    t.check(cps and all("tools" not in c.get("changed", []) for c in cps),
+            f"tools unchanged: {cps}")
     reqs = t.requests()
     k = next((i for i, x in enumerate(reqs) if checkpointed(chat(x))), None)
     t.check(k is not None, "a request after the summary")
@@ -16323,7 +16328,9 @@ def mcp_compact_threshold(t):
     end = r.all("tool.end")[-1]
     t.check(end["status"] == "ok" and end["text"] == "echo: after", f"echoed {end}")
     # As it began, with its MCP tools for the first request, and rebuilt
-    t.check(len(r.all("prefix")) == 3, f"three prefix records: {len(r.all('prefix'))}")
+    # by each summary
+    t.check(len(r.all("prefix")) == 2 + len(cps),
+            f"prefix records: {len(r.all('prefix'))} for {len(cps)} summaries")
 
 
 EXTRA_TOOLS = [
