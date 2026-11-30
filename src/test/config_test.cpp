@@ -1332,7 +1332,7 @@ static void testcfgjson(Test *t)
         }
     }
     expect(t, "json.command", finish(&cb),
-           "program=;description=;usage=rg <p>;timeout=120;"
+           "program=;description=;usage=rg <p>;readonly=;timeout=120;"
            "usage.files=rg --files;usage.list=rg -l <p>;");
     cfgfree(c);
 }
@@ -2992,10 +2992,11 @@ static void testcfgcommand(Test *t)
         "program = ~/bin/my-tool%e\n"
         "usage = my-tool [-v] <x:write>\n"               // 20
         "usage.self = mine -q\n"
+        "readonly = yes\n"
         "[command mcp__x]\n"
         "[role r]\n"
-        "tools = read rg -lint fly mine\n"
-        "[role s]\n"                                     // 25
+        "tools = read rg -lint fly mine\n"              // 25
+        "[role s]\n"
         "tools = default -mine\n");
     os_write(v.os, a, "/c/prospero.ini", ini);
     Config *c = newconfig(v.os, &a, v.scratch, "/c/prospero.ini", 0);
@@ -3013,9 +3014,11 @@ static void testcfgcommand(Test *t)
         "offered it\n"
         "/c/prospero.ini:16:11: error: a program is a name found on PATH or "
         "an absolute path, so this is ignored\n"
-        "/c/prospero.ini:22:10: error: names beginning with mcp__ are MCP "
+        "/c/prospero.ini:20:9: error: a write placeholder, but readonly = yes "
+        "says the command changes nothing, so it is not offered\n"
+        "/c/prospero.ini:23:10: error: names beginning with mcp__ are MCP "
         "servers' tools, so the agent is not offered it\n"
-        "/c/prospero.ini:24:9: warning: unknown value \"fly\", expected any "
+        "/c/prospero.ini:25:9: warning: unknown value \"fly\", expected any "
         "of: read, write, edit, shell, grep, glob, todo_write, jobs, "
         "job_output, job_kill, task, skill, sessions, send_message, memory, "
         "web_search, web_fetch, read_terminal, open_mcp_server, desktop, "

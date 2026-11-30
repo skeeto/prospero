@@ -571,6 +571,7 @@ struct CmdTool {
     Slice<Str> forms;    // its usage lines, raw, in file order
     i64        timeout;  // seconds
     b32        writes;   // a form has a write placeholder
+    i32        readonly; // its readonly setting: -1 unset (by its usage), 0 or 1
 };
 
 // A session's desktop helper (deskrun), while it runs.
@@ -16874,7 +16875,13 @@ static Str cmdoffer(Session *s, Arena *a)
         ct.desc    = clone(&s->perm, trim(cmdown(c, name, "description")));
         ct.timeout = !secs.ok || secs.val<=0 ? SHELL_DEFAULT :
                      secs.val<1 ? 1 : (i64)secs.val;
-        ct.writes  = cmd.writes;
+        ct.writes   = cmd.writes;
+        ct.readonly = cfgbool(trim(cmdown(c, name, "readonly")));
+        if (ct.readonly==1 && ct.writes) {
+            cmdnotoffered(s, *a, name, "readonly = yes, but a usage line has a write "
+                                       "placeholder");
+            continue;
+        }
         for (iz k = 0; k < forms.len; k++) {
             ct.forms = push(&s->perm, ct.forms, clone(&s->perm, forms[k]));
         }
@@ -16915,7 +16922,9 @@ static Str cmdkept(Session *s, Arena *a, CmdTool *ct)
     b32        own   = cfgownsection(c, "command", ct->name);
     Slice<Str> forms = own ? cmdforms(a, c, ct->name) : Slice<Str>{};
     Str        value = own ? trim(cmdown(c, ct->name, "program")) : Str{};
-    b32        same  = forms.len && forms.len==ct->forms.len && value==ct->value;
+    i32        ro    = own ? cfgbool(trim(cmdown(c, ct->name, "readonly"))) : -1;
+    b32        same  = forms.len && forms.len==ct->forms.len && value==ct->value &&
+                       ro==ct->readonly;
     for (iz i = 0; same && i < forms.len; i++) {
         same = forms[i] == ct->forms[i];
     }
@@ -17069,14 +17078,28 @@ static b32 cmdcall(Session *s, Arena scratch, CmdTool *ct)
         toolend(s, scratch, "error", text, 0, 0, {}, 0);
         return 1;
     }
-    if (m.any && planning(s)) {
-        // Its words go as given, so nothing says what it may change
-        Buf b(&scratch, 256 + ct->name.len);
-        print(&b, "Not run: the usage it matched gives ");
-        print(&b, ct->name);
-        print(&b, " its words as given (an any placeholder), so nothing says "
-                  "what it would change, and plan mode changes nothing outside "
-                  "the plan.");
+    if (planning(s) && (ct->readonly==0 || (m.any && ct->readonly!=1))) {
+        // Its words go as given, so nothing says what it may change,
+        // unless the user said: readonly = yes, or no for every form
+        Buf b(&scratch, 256 + 2*ct->name.len);
+        print(&b, "Not run: ");
+        if (ct->readonly == 0) {
+            print(&b, "[command ");
+            print(&b, ct->name);
+            print(&b, "] sets readonly = no");
+        } else {
+            print(&b, "the usage it matched gives ");
+            print(&b, ct->name);
+            print(&b, " its words as given (an any placeholder), so nothing says "
+                      "what it would change");
+        }
+        print(&b, ", and plan mode changes nothing outside the plan.");
+        if (ct->readonly != 0) {
+            print(&b, " If it changes nothing, the user may set readonly = yes in "
+                      "[command ");
+            print(&b, ct->name);
+            print(&b, "].");
+        }
         toolstart(s, scratch);
         toolend(s, scratch, "denied", finish(&b), 0, 0, {}, 0);
         return 1;
@@ -20560,6 +20583,9 @@ static void putcmdrows(JsonOut *w, Slice<CmdTool> rows)
         if (t->writes) {
             putintkey(w, "writes", 1);
         }
+        if (t->readonly >= 0) {
+            putintkey(w, "readonly", t->readonly);
+        }
         putend(w);
     }
     putend(w);
@@ -20576,6 +20602,8 @@ static void getcmdrows(Arena *a, Session *s, Json *rows)
         t.timeout = jsonint(jsonget(k, "timeout"), SHELL_DEFAULT);
         t.timeout = t.timeout>0 ? t.timeout : SHELL_DEFAULT;
         t.writes  = jsonflag(jsonget(k, "writes"), 0);
+        t.readonly = (i32)jsonint(jsonget(k, "readonly"), -1);
+        t.readonly = t.readonly<-1 || t.readonly>1 ? -1 : t.readonly;
         for (Json *f = jsonget(k, "forms")->child; f; f = f->next) {
             t.forms = push(a, t.forms, clone(a, jsonstr(f)));
         }

@@ -1039,6 +1039,11 @@ static CfgKey cfgschema[] = {
     {"command", "usage.", CFG_STRING, "", {}, {}, "command",
      "usage.NAME = another form, tried in file order, and the first that "
      "matches runs; NAME only tells the forms apart"},
+    {"command", "readonly", CFG_BOOL, "", {}, {}, "command",
+     "Whether it changes nothing, so plan mode runs it: by default a "
+     "command whose usage lines have no write placeholder and no any "
+     "placeholder. yes lets plan mode run its any forms (your word for it, "
+     "unchecked); no keeps it out of plan mode altogether"},
     {"command", "timeout", CFG_SECONDS, "120", {}, {}, "command",
      "Seconds a call may run: then it becomes a background job where the "
      "session has the job tools, and is killed where it has not"},
@@ -2984,12 +2989,18 @@ static void cfgkeyline(Ini *ini, Arena *perm, IniFile *f, IniFile *user,
                trim(l->value).len) {
         // A form that does not parse is reported where it fails, a
         // literal (inidiag keeps the pointer)
-        Str base = cfgcmdbase(user, s);
-        i32 col  = 0;
-        Str why  = cmdlint(*perm, l->value, s->name, base.len ? base : s->name,
-                           HOST_WINDOWS, &col);
+        Str       base = cfgcmdbase(user, s);
+        i32       col  = 0;
+        b32       wr   = 0;
+        Str       why  = cmdlint(*perm, l->value, s->name, base.len ? base : s->name,
+                                 HOST_WINDOWS, &col, &wr);
+        IniEntry *ro   = cfgheeded(user, s, "readonly");
         if (why.data) {
             cfgreport(ini, perm, f, l, INI_ERROR, cfgrawcol(l, col), why);
+        } else if (wr && ro && cfgbool(trim(ro->value))==1) {
+            cfgreport(ini, perm, f, l, INI_ERROR, l->valbeg,
+                      Str("a write placeholder, but readonly = yes says the "
+                          "command changes nothing, so it is not offered"));
         }
     }
 }

@@ -3354,7 +3354,8 @@ def command_plan(t):
     """In plan mode a command's read runs, a write value outside what plan
     mode allows is refused, and one in the session's scratch runs; a form
     whose words go as given (any) is refused, and outside plan mode runs
-    them as given."""
+    them as given. readonly = yes lets plan mode run one's any form, and
+    readonly = no keeps a command with no write placeholder out of it."""
     P = argvprog(t, t.host.join(t.base, "bin"), "printargs")
     t.host.mkdir(t.host.join(t.work, "src"))
     addconfig(t, f"[command lister]\nprogram = {P.program}\n"
@@ -3362,7 +3363,11 @@ def command_plan(t):
                  f"[command writer]\nprogram = {P.program}\n"
                  f"usage = writer {P.hidden}-o <out:write>\n"
                  f"[command loose]\nprogram = {P.program}\n"
-                 f"usage = loose {P.hidden}[<words:any>...]\n")
+                 f"usage = loose {P.hidden}[<words:any>...]\n"
+                 f"[command trusted]\nprogram = {P.program}\nreadonly = yes\n"
+                 f"usage = trusted {P.hidden}[<words:any>...]\n"
+                 f"[command maker]\nprogram = {P.program}\nreadonly = no\n"
+                 f"usage = maker {P.hidden}[<target>]\n")
     h = t.headless()
     try:
         sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake", attended=1,
@@ -3370,14 +3375,20 @@ def command_plan(t):
         scratch = logged(t, sid)[0]["scratch"]
         notes = scratch + "/notes.txt"
         cmdgo(h, sid, ["lister", {"args": ["src"]}], ["writer", {"args": ["-o", "out.txt"]}],
-              ["writer", {"args": ["-o", notes]}], ["loose", {"args": ["-x"]}])
+              ["writer", {"args": ["-o", notes]}], ["loose", {"args": ["-x"]}],
+              ["trusted", {"args": ["-x", "y"]}], ["maker", {"args": ["all"]}])
         ended(h, sid, 1)
         ends = h.all("tool.end", sid)
         st = [x["status"] for x in ends]
-        t.check(st == ["ok", "denied", "ok", "denied"], f"statuses {st}: {ends}")
-        if len(ends) == 4:
-            t.check("as given" in ends[3]["text"] and "plan mode" in ends[3]["text"],
+        t.check(st == ["ok", "denied", "ok", "denied", "ok", "denied"],
+                f"statuses {st}: {ends}")
+        if len(ends) == 6:
+            t.check("as given" in ends[3]["text"] and "plan mode" in ends[3]["text"] and
+                    "readonly = yes in [command loose]" in ends[3]["text"],
                     f"loose {ends[3]}")
+            t.check(ends[4]["text"].startswith("[-x]\n[y]\n"), f"trusted {ends[4]}")
+            t.check("sets readonly = no" in ends[5]["text"] and
+                    "readonly = yes" not in ends[5]["text"], f"maker {ends[5]}")
             t.check(ends[0]["text"].startswith("[src]\n"), f"read {ends[0]}")
             t.check("plan mode" in ends[1]["text"].lower(), f"why {ends[1]}")
             t.check(ends[2]["text"].startswith(f"[-o]\n[{pathword(t, notes)}]\n"),

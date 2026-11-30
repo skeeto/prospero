@@ -973,13 +973,18 @@ static Str cmdparse(Arena *perm, Arena scratch, Str usage, Str name, Str base,
 
 // What a usage line does not parse for, as cmdparse says: for the
 // config, which has no use for the form, in an arena that cannot grow.
-static Str cmdlint(Arena scratch, Str usage, Str name, Str base, b32 win, i32 *col)
+static Str cmdlint(Arena scratch, Str usage, Str name, Str base, b32 win, i32 *col,
+                   b32 *writes = 0)
 {
     // arenalint: carve ok: cmdparse reads nothing, and its tables are
     // bounded by the limits (CMD_LINTCAP's static_assert)
     Arena   perm = carve(&scratch, CMD_LINTCAP);
     CmdForm f    = {};
-    return cmdparse(&perm, scratch, usage, name, base, win, &f, col);
+    Str     why  = cmdparse(&perm, scratch, usage, name, base, win, &f, col);
+    if (writes) {
+        *writes = !why.data && f.writes;
+    }
+    return why;
 }
 
 // A command's forms, each parsed, keeping those that parse: the first

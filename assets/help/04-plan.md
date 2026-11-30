@@ -25,7 +25,9 @@ told of the change at its next step. Subagents running then follow.
 - Your own commands (`[command NAME]`) are offered too. Paths they
   write are held as the file tools' are, to the plan file and the
   scratch folder, but a program that runs your project's code (`make`,
-  a test runner, git with its hooks) can still change anything.
+  a test runner, git with its hooks) can still change anything: set
+  `readonly = no` on those. One given its words as given (`<x:any>`)
+  runs only with `readonly = yes`.
 - The desktop tool may only look.
 - Subagents plan too.
 

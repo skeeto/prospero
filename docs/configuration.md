@@ -557,6 +557,19 @@ files, and no path in its words is checked. Plan mode refuses such a
 form, and a call through one counts as a change. Use it for programs
 you would trust with the shell.
 
+`readonly` says whether a command changes nothing, which is what plan
+mode runs. By default its usage decides: a command whose forms have no
+write placeholder and no `any` placeholder is read-only. Set `readonly
+= yes` for a search tool given its words as given, so that plan mode
+runs its `any` forms; that is your word for it, and nothing checks it.
+Set `readonly = no` to keep a command out of plan mode altogether, as
+for `make`, which runs the project's code. A command with a write
+placeholder cannot also be `readonly = yes`.
+
+    [command cymbal]
+    usage = cymbal [<args:any>...]
+    readonly = yes
+
 Hidden words harden a program that reads its own configuration, some
 of which may lie in the workspace:
 
@@ -584,6 +597,8 @@ are skipped, as it could be the agent's own.
 In plan mode the commands are offered too. A read is checked as
 always; a write value only to the plan or the session's scratch
 directory runs, and any other is refused, as the write tool's path is.
+A form with an `any` placeholder runs only when the command sets
+`readonly = yes`, and one that sets `readonly = no` does not run.
 
 Commands come with roles, as MCP servers' tools do. A session with no
 role, or whose role has no tools list (as the built-in `general`), has
@@ -642,8 +657,9 @@ with them:
 - Links inside a directory a command is given are not judged: the
   program follows them where they lead.
 - Plan mode still runs commands that execute the workspace's code,
-  such as `make`, `pytest`, or git's hooks; leave those out of a role
-  used to plan.
+  such as `make`, `pytest`, or git's hooks; set `readonly = no` on
+  those, or leave them out of a role used to plan. `readonly = yes` is
+  taken on your word.
 - Tag every path with `:read` or `:write`: an untagged word goes to
   the program as given, and the guard never sees it. An `<x:any>`
   word is not checked at all, options included.
