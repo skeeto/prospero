@@ -1505,6 +1505,19 @@ static void test_viewpanels(Test *t)
                "one<0 wait>1 A1>1 note>2 A2>2 two<3 A4>4 three<4 A5>5 ");
     }
 
+    // A nudge folds like a notice, named by its kind (#118)
+    {
+        Arena a = perm;
+        View *v = testview(&a);
+        apply(v, a, R"({"sid":"s","seq":1,"ts":0,"ev":"session","cwd":"/w","model":"m"})");
+        apply(v, a, R"({"sid":"s","seq":2,"ts":0,"ev":"nudge","kind":"todo_reminder","n":1,"cap":2,"text":"Update."})");
+        apply(v, a, R"({"sid":"s","seq":3,"ts":0,"ev":"nudge","kind":"novel","text":"Go."})");
+        expect(t, "panels.nudge",
+               concat(&a, v->msgs[0].label, istr(&a, v->msgs[0].fold*10 + v->msgs[0].collapsed)),
+               "To the agent: todo reminder11");
+        expect(t, "panels.nudgeother", v->msgs[1].label, "To the agent: a reminder");
+    }
+
     // A turn the session began by itself, its notice folded; liveness
     {
         Arena a = perm;

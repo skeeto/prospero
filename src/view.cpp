@@ -3373,10 +3373,25 @@ static b32 viewrecord(View *v, Arena scratch, EvRec *r)
         return 1;
 
     case EV_NUDGE: {
+        // A reminder the agent reads, folded like the notices: what it
+        // was told, under what it was about (#118)
         fadeprov(v);
-        i32 i = addmsg(v, VIEW_NOTE, jsonstr(jsonget(j, "text")));
-        v->msgs[i].seq   = r->seq;
-        v->msgs[i].label = "Reminder to the agent";
+        Str      kind = jsonstr(jsonget(j, "kind"));
+        i32      i    = addmsg(v, VIEW_NOTE, jsonstr(jsonget(j, "text")));
+        ViewMsg *m    = &v->msgs[i];
+        m->seq       = r->seq;
+        m->fold      = 1;
+        m->collapsed = 1;
+        m->label = kind=="continue" ||
+                   kind=="resume"        ? Str("To the agent: continue") :
+                   kind=="empty"         ? Str("To the agent: an empty response") :
+                   kind=="length"        ? Str("To the agent: the length limit") :
+                   kind=="loop"          ? Str("To the agent: repeating itself") :
+                   kind=="guard"         ? Str("To the agent: repeated calls") :
+                   kind=="stop"          ? Str("To the agent: work not done") :
+                   kind=="todo"          ? Str("To the agent: todo items open") :
+                   kind=="todo_reminder" ? Str("To the agent: todo reminder") :
+                   Str("To the agent: a reminder");
     } return 1;
 
     case EV_NOTE: {
