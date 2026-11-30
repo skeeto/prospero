@@ -130,9 +130,9 @@ enum : i64 {
     LOG_MAX      = (i64)1 << 30,
     // Longest line or event of a stream. Its line, data and type buffers
     // each grow toward it by doubling in the attempt region, which is
-    // 64 MiB in a 32-bit build: a quarter there, or a broken stream's
-    // long lines exit the engine.
-    SSE_MAX      = sizeof(void *)==8 ? 16 << 20 : 4 << 20,
+    // 32 MiB in a 32-bit build (newsession): a sixteenth there, or a
+    // broken stream's long lines exit the engine.
+    SSE_MAX      = sizeof(void *)==8 ? 16 << 20 : 2 << 20,
     QUIT_WAIT    = 5*SEC,         // for turns to end after quit
     LIVE_EVERY   = 1*SEC,         // live records while a request runs
     TAIL_EVERY   = 1*SEC,         // a read-only session's log read again
@@ -19232,11 +19232,17 @@ static void effortapply(Arena *a, ModelConf *mc, i32 wire, i32 effort)
 
 static Session *newsession(Engine *e, Arena scratch, Str sid)
 {
+    // In a 32-bit build, 64 MiB for its history and 32 for a request:
+    // XP's 2 GiB of address space, in pieces between its DLLs, then
+    // holds 11 sessions in --headless, fewer in run (its spare)
     Os     *os  = e->os;
     b32     big = sizeof(void *) == 8;
     Region *r1  = os_reserve(os, (iz)1<<(big ? 32 : 26));
-    Region *r2  = os_reserve(os, (iz)1<<(big ? 30 : 26));
-    if (!r1 || !r2) {
+    Region *r2  = r1 ? os_reserve(os, (iz)1<<(big ? 30 : 25)) : 0;
+    if (!r2) {
+        if (r1) {
+            os_release(os, r1);
+        }
         return 0;
     }
     Arena    perm = newarena(r1);

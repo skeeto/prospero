@@ -654,7 +654,9 @@ static i32 climain(Os *os, Arena perm, Arena scratch, Str *args, i32 nargs, b32 
         return 2;
     }
 
-    c.spare = os_reserve(os, sizeof(void *)==8 ? (iz)1<<32 : (iz)1<<27);
+    // The run's own log, for a resync: 64 MiB in a 32-bit build, where
+    // the address space is for sessions (newsession)
+    c.spare = os_reserve(os, sizeof(void *)==8 ? (iz)1<<32 : (iz)1<<26);
     c.out   = c.spare ? newmailbox(&perm, 4<<20, 0, 0) : 0;
     c.e   = c.out ? newengine(os, &perm, cfg, c.statedir, c.out, skills) : 0;
     if (!c.e || !enginestart(c.e)) {
