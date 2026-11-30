@@ -921,6 +921,14 @@ def crash_said(t):
     rc, out, err = run("detached")
     t.check(rc == 0 and "prospero" in out and "crashed" not in err,
             f"not a detached window: no crash: {rc} {out!r} {err!r}")
+    if not t.host.windows:
+        # A trap, as a sanitizer's: said once, then dies of it, where
+        # SA_RESETHAND may leave SIGTRAP and SIGILL's handler in place
+        rc, out, err = run("trap")
+        said = [l for l in err.splitlines() if l.startswith("prospero: crashed with")]
+        t.check(len(said) == 1 and ("SIGTRAP" in said[0] or "SIGILL" in said[0]),
+                f"a trap said once: {said[:3]!r}")
+        t.check(rc in (-5, -4, 128+5, 128+4, 133, 132), f"killed by the trap: {rc}")
 
 
 @scenario(conf={"idle_timeout": 3, "progress_timeout": 5}, bound=20)

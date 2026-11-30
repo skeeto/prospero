@@ -4958,8 +4958,8 @@ extern "C" int prospero_desktop(int argc, char **argv);
 // dies of it, as it would anyway. A window launched from a terminal
 // runs detached, its standard error in gui.log, and nobody waits on it:
 // this line is all its launch can report of a crash (#74). Only what is
-// safe in a signal handler: write, raise. A fault returns to fault
-// again, with the default action back (SA_RESETHAND), so that the
+// safe in a signal handler: sigaction, write, raise. A fault returns to
+// fault again, with the default action back (put back here too), so the
 // system's crash report or core sees the very same fault; one sent with
 // kill is raised again instead. A handler already there (a sanitizer's)
 // is left alone.
@@ -4978,6 +4978,14 @@ static void crashhex(u8 *buf, iz *len, uz v)
 
 static void crashsig(int sig, siginfo_t *si, void *)
 {
+    // SA_RESETHAND may not reset SIGILL and SIGTRAP (POSIX allows it, and
+    // macOS does so): a trap would return to trap again forever, saying
+    // so each time, rather than die
+    struct sigaction dfl = {};
+    dfl.sa_handler = SIG_DFL;
+    sigemptyset(&dfl.sa_mask);
+    sigaction(sig, &dfl, 0);
+
     Str name = {}, what = {};
     switch (sig) {
     case SIGSEGV: name = "SIGSEGV"; what = "a bad memory access";    break;
@@ -5043,8 +5051,9 @@ static void crashnote()
 }
 
 // PROSPERO_TEST_CRASH: crash on purpose, with a bad memory access, for
-// the checks of what a crash says. "detached" crashes only the window a
-// launch from a terminal starts, and not the launch.
+// the checks of what a crash says, or with a trap instruction ("trap").
+// "detached" crashes only the window a launch from a terminal starts,
+// and not the launch.
 static void crashtest(i32 argc, char **argv)
 {
     char *v = getenv("PROSPERO_TEST_CRASH");
@@ -5055,7 +5064,9 @@ static void crashtest(i32 argc, char **argv)
     for (i32 i = 1; i < argc; i++) {
         detached |= !__builtin_strcmp(argv[i], "--detached");
     }
-    if (__builtin_strcmp(v, "detached") || detached) {
+    if (!__builtin_strcmp(v, "trap")) {
+        __builtin_trap();  // as a sanitizer's trap: SIGTRAP or SIGILL
+    } else if (__builtin_strcmp(v, "detached") || detached) {
         u8 *volatile bad = (u8 *)(uz)0x44;  // opaque, or GCC warns
         *bad = 0;
     }
