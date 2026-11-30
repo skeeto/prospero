@@ -2426,6 +2426,7 @@ struct Gui {
     Str                picked;       // what Create sent, "ENDPOINT/MODEL"
     i64                tailseen;     // tool.out records for running rows
     b32                drive;
+    b32                instep;       // a step runs: frames it draws step none
     i32                drivepc;
     i64                driveat;
     i32                drivechecks;
@@ -14778,9 +14779,17 @@ static void gui_frame(Gui *g)
     if (g->quitting && s->now>=g->quitby) {
         g->quit = 1;  // the engine did not stop in time
     }
-    while (g->drive && !g->quit &&
+    // Not from a frame a step draws before it returns (SDL's exposes, as
+    // macOS's live-resize loop sends them; Win32's WM_SIZE): a step due
+    // by then would run inside that one, ahead of what the main loop has
+    // yet to dispatch. The a11y checklist's live resize on the Mac, its
+    // frames 190 ms apart in some runs, ran on past its step's 500 ms,
+    // and the text typed after it was checked for before it ever was.
+    while (g->drive && !g->quit && !g->instep &&
            (s->now>=g->driveat || (g->drivewait && drivewaitdone(g)))) {
+        g->instep = 1;
         drivestep(g);
+        g->instep = 0;
     }
     if (g->drive && g->driveat!=I64MAX) {
         schedat(s, g->driveat, DUE_APP);
@@ -14814,9 +14823,11 @@ static void bgwait(Gui *g)
         g->quit = 1;  // the host did not stop in time
         return;
     }
-    while (g->bg && g->drive && !g->quit &&
+    while (g->bg && g->drive && !g->quit && !g->instep &&
            (s->now>=g->driveat || (g->drivewait && drivewaitdone(g)))) {
+        g->instep = 1;
         drivestep(g);
+        g->instep = 0;
     }
 }
 
