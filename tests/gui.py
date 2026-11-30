@@ -2899,7 +2899,8 @@ def main():
                      "sessions-archived", "sessions-picker", "sessions-export",
                      "sessions-forkhere", "sessions-forked", "sessions-delete",
                      "sessions-trashdrag", "sessions-trash", "sessions-trashopen",
-                     "sessions-import", "sessions-imported", "sessions-picked"):
+                     "sessions-import", "sessions-imported", "sessions-picked",
+                     "sessions-newingroup"):
             if not os.path.exists(os.path.join(args.shots, name + ".png")):
                 problems.append(f"no {name}.png")
     if args.mode == "enginestop":

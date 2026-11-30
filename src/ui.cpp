@@ -8817,7 +8817,6 @@ static u32 hostcolor(Gui *g, GuiHost *h)
 }
 
 static b32  cannew(Gui *);
-static void newsession(Gui *);
 
 // Remember where something went by name, for the scripted checklist
 // (T_NAMED): menu items by their labels, and the sidebar's headings and
@@ -10382,7 +10381,7 @@ static void drawheading(Gui *g, Arena a, SideRow *r, GuiHost *h, Str remote, i64
             } else {
                 g->newhost = rt ? 0 : h;
                 g->newctr  = rt;
-                newsession(g);
+                newsession(g, rt ? Str{} : r->group);
             }
         }
         ImGui::EndDisabled();
@@ -10430,7 +10429,7 @@ static void drawheading(Gui *g, Arena a, SideRow *r, GuiHost *h, Str remote, i64
             g->newctr  = 0;
             fieldput(g->newcwd, homeshow(&a, h, r->folder));
             g->cwdhost = h==g->main ? 0 : h->uid;
-            newsession(g);
+            newsession(g, r->group);
         }
         ImGui::EndDisabled();
         itemnamed(g, concat(&a, "new ", r->key));
@@ -13753,6 +13752,7 @@ static void drawnew(Gui *g)
         g->newrole = {};
         g->newroleset = 0;  // the host's default role until one is picked
         if (!g->newerr.len) {
+            g->newingroup = 1;
             g->newwt     = 0;  // as it was, should the engine have refused it
             g->wtname[0] = 0;
             g->wtnamed   = 0;
@@ -14044,6 +14044,16 @@ static void drawnew(Gui *g)
                              "before it changes anything"));
     }
     noplan |= smallbl;
+    // Into the group under whose heading its "+" was, unless unticked
+    b32 grouped = !import && !ctr && g->newgroup.len && hostcap(host, "group");
+    if (grouped) {
+        ImGui::Spacing();
+        Str label = concat(&a, concat(&a, "In group ", g->newgroup), "##new group");
+        checkbox(cstr0(&a, label), &g->newingroup);
+        itemnamed(g, "new group");
+        whytip("Where it begins: the group whose + this is. Untick it for no group");
+    }
+    b32 ingroup = grouped && g->newingroup;
     if (g->newerr.len) {
         ImGui::PushStyleColor(ImGuiCol_Text, g->pal->bad);
         ImGui::TextWrapped("%s", cstr0(&a, g->newerr));
@@ -14071,7 +14081,8 @@ static void drawnew(Gui *g)
                          hasrole ? pick : Str{}, plan && g->newplan && !noplan);
         } else {
             guinew(g, host, cwd, ep, model, hasrole ? pick : Str{},
-                   plan && g->newplan && !noplan, nofolder, wt, wtname);
+                   plan && g->newplan && !noplan, nofolder, wt, wtname,
+                   ingroup ? g->newgroup : Str{});
         }
         g->newerr = err.len ? clone(&g->perm, err) : Str{};
         if (!err.len) {
@@ -17734,10 +17745,13 @@ static b32 cannew(Gui *g)
     return g->enginekind!=ENGINE_FAKE && g->engineok && !g->quitting;
 }
 
-static void newsession(Gui *g)
+// The new session dialog, for a session in group, if named: a "+"
+// under a group's heading.
+static void newsession(Gui *g, Str group)
 {
-    g->opennew = 1;
-    g->newerr  = {};
+    g->opennew  = 1;
+    g->newerr   = {};
+    g->newgroup = g->newgroup==group ? g->newgroup : clone(&g->perm, group);
 }
 
 // Why a session with no folder can't start straight away, here with

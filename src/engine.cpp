@@ -23075,6 +23075,19 @@ static Str taskmodel(Config *c, Str model, Str rolemodel, Str prefer)
     return cfgqualified(c, prefer).ok ? prefer : Str{};
 }
 
+// Why a group's name, as trimmed, will not do, or null: bad if it is
+// not one line of text, or too long past GROUP_MAX bytes. Empty is no
+// group.
+static Str groupwhy(Str name, Str bad)
+{
+    for (iz i = 0; i < name.len; i++) {
+        if (name[i]<0x20 || name[i]==0x7f) {
+            return bad;
+        }
+    }
+    return name.len>GROUP_MAX ? Str("a group's name is at most 120 bytes") : Str{};
+}
+
 // new {cwd, model?, endpoint?, role?, roots?, attended?, prompt?,
 //      edit_format?, tools?, steps?, instructions?, fallback?, temp?}: the
 // model and endpoint given, else the role's, else the configuration's.
@@ -23100,7 +23113,8 @@ static Str taskmodel(Config *c, Str model, Str rolemodel, Str prefer)
 // with side_of SID as well, it is a worktree session started from that
 // session, under which a sidebar shows it: fresh, with none of its
 // conversation, but told that session's id, to report its work to it
-// for merging (wtpromptline).
+// for merging (wtpromptline). With group NAME, it begins in that group,
+// as group would put it, listed there from the first.
 static void cmdnew(Engine *e, Arena scratch, i64 id, Json *j)
 {
     Str  cwd   = jsonstr(jsonget(j, "cwd"));
@@ -23231,6 +23245,18 @@ static void cmdnew(Engine *e, Arena scratch, i64 id, Json *j)
             return;
         }
     }
+    Json *groupj = jsonget(j, "group");
+    Str   group  = trim(jsonstr(groupj));
+    Str   gbad   = "group must be one line of text";
+    Str   gwhy   = groupj->type!=JSON_MISSING && groupj->type!=JSON_STRING &&
+                   groupj->type!=JSON_NULL ? gbad : groupwhy(group, gbad);
+    if (gwhy.len) {
+        reply(e, scratch, id, 0, gwhy, {});
+        return;
+    } else if (group.len && task.ok) {
+        reply(e, scratch, id, 0, "a subagent has no group of its own", {});
+        return;
+    }
     Json *sidej  = jsonget(j, "side_of");
     Str   sideof = jsonstr(sidej);
     if (sidej->type != JSON_MISSING) {
@@ -23312,6 +23338,9 @@ static void cmdnew(Engine *e, Arena scratch, i64 id, Json *j)
         real = os_mkdirs(e->os, scratch, work) ? os_realpath(e->os, &scratch, work) : Str{};
         why  = real.len ? Str{} : Str("cannot create the session's folder");
         s->cwd = clone(&s->perm, real);
+    }
+    if (!why.data && group.len && !sidecarwrite(e, scratch, sid, "group", group)) {
+        why = "cannot write the session's files";
     }
     if (why.data) {
         dropsession(e, s);
@@ -25582,15 +25611,9 @@ static void cmdsidecar(Engine *e, Arena scratch, i64 id, i32 cmd, Json *j)
     case CMD_GROUP: {
         Json *n    = jsonget(j, "name");
         Str   name = trim(jsonstr(n));
-        b32   ok   = n->type==JSON_STRING || n->type==JSON_NULL;
-        for (iz i = 0; ok && i<name.len; i++) {
-            ok = name[i]>=0x20 && name[i]!=0x7f;
-        }
-        if (!ok) {
-            err = "name must be one line of text, or null to leave the group";
-        } else if (name.len > GROUP_MAX) {
-            err = "a group's name is at most 120 bytes";
-        } else {
+        Str   bad  = "name must be one line of text, or null to leave the group";
+        err = n->type!=JSON_STRING && n->type!=JSON_NULL ? bad : groupwhy(name, bad);
+        if (!err.len) {
             err = sidecarput(e, scratch, sid, "group", name.len ? name : Str{});
         }
     } break;

@@ -443,6 +443,7 @@ static Str capnames[] = {
                        // of kind path with use (read or write), prefix
                        // records' commands, and config.get's
                        // roles[].commands
+    "new.group",       // new {group}: a session that begins in a group
 };
 
 static Str evname(i32 ev)

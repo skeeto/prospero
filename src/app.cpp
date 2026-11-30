@@ -729,6 +729,7 @@ struct Request {
     GuiSession *s;
     GuiHost    *h;   // where it went
     Str         quote;  // a side chat's draft (guiside), else null
+    Str         group;  // a new session's group (guinew), else null
 };
 
 // The toast for sessions just moved to the Trash: its Undo restores
@@ -1865,6 +1866,8 @@ struct Gui {
     char              *rempath;    // and its prospero, all New section's
     i32                addepkind;  // a new endpoint's kind, EP_*
     GuiHost           *newhost;    // the new session's host
+    Str                newgroup;   // and its group, from a "+" under one
+    b32                newingroup; // the dialog's: it goes in newgroup
     OutFile            out;        // the Output window's file
     PlanFile           plan;       // the Plan window's
     PlanRead           planread;   // an ssh remote's plan, as edited
@@ -4740,7 +4743,8 @@ static void imgdrop(Gui *g, GuiSession *s)
 // role, whose own may differ, the defaults the host's endpoints listed
 // go along, which the engine would pick alike, given those listings.
 static void guinew(Gui *g, GuiHost *h, Str cwd, Str endpoint, Str model, Str role = {},
-                   b32 plan = 0, b32 nofolder = 0, b32 wt = 0, Str wtname = {})
+                   b32 plan = 0, b32 nofolder = 0, b32 wt = 0, Str wtname = {},
+                   Str group = {})
 {
     if (!endpoint.len && !model.len && !role.len && h->listgot) {
         endpoint = h->epdflt;
@@ -4776,6 +4780,14 @@ static void guinew(Gui *g, GuiHost *h, Str cwd, Str endpoint, Str model, Str rol
         putobject(&w.json);
         if (wtname.len) putstrkey(&w.json, "name", wtname);
         putend(&w.json);
+    }
+    if (group.len && hostcap(h, "new.group")) {
+        putstrkey(&w.json, "group", group);
+    }
+    for (i32 i = 0; group.len && i<REQ_MAX; i++) {
+        if (g->reqs[i].id == g->nextid) {
+            g->reqs[i].group = clone(&g->perm, group);  // for its reply
+        }
     }
     putkey(&w.json, "attended");
     putint(&w.json, 1);
@@ -5810,6 +5822,7 @@ static void guiopen(Gui *, GuiSession *);
 static void guiclose(Gui *, GuiSession *);
 
 static void addgroup(Gui *, Str);
+static void guigroup(Gui *, GuiSession *, Str);
 
 // A session moves to another host on this machine, which shares the
 // state directory: one a background host holds, or one it let go. A
@@ -6554,10 +6567,11 @@ static void gui_drop(Gui *g, Str path, b32 app, f32 x, f32 y, b32 at)
         } else if (app) {
             opendirnew(g, g->frame, real, "opened in the application");
         } else {
-            g->newhost = g->main;
-            g->newerr  = {};
-            g->opennew = 1;
-            g->cwdhost = 0;
+            g->newhost  = g->main;
+            g->newgroup = {};
+            g->newerr   = {};
+            g->opennew  = 1;
+            g->cwdhost  = 0;
             fieldput(g->newcwd, real);
         }
         scheddirty(&g->sched);
@@ -7141,6 +7155,12 @@ static void onreply(Gui *g, GuiHost *h, Arena scratch, EvRec *r, Str line)
         }
         GuiSession *s = findsess(g, h, r->sid);
         s = s ? s : addsess(g, h, r->sid);
+        if (q.group.len && !s->group.len && hostcap(h, "new.group")) {
+            s->group = q.group;  // as the list will say
+            addgroup(g, s->group);
+        } else if (q.group.len && !s->group.len && hostcap(h, "group")) {
+            guigroup(g, s, q.group);  // an older engine's: grouped after
+        }
         sessview(g, s);
         if ((mine && g->newmine) || q.s) {
             navjump(g);  // asked for: not opendirnew's, nor the checklist's
@@ -12005,7 +12025,7 @@ static Str ctrnew(Gui *g, Arena *a, Str image, i32 ws, Str folder, b32 net, Str 
     return {};
 }
 
-static void newsession(Gui *);
+static void newsession(Gui *, Str group = {});
 
 // A container's host changed, as onremote heard: its new session, once
 // up, and one that stopped meanwhile.
@@ -20562,6 +20582,32 @@ static DriveOp sessionsops[] = {
     {OP_KEYDOWN, 0, GKEY_ENTER, 0, 50, ""},
     {OP_KEYUP, 0, GKEY_ENTER, 0, 1500, ""},
     {OP_CHECK, CHK_SIDE, 0, 0, 0, "G Dropped\n H this\n  S Whole fork\n"},
+    // The + of its host there: the new session begins in that group
+    {OP_MOVE, T_NAMED, 0, 0, 100, "new g:Dropped|h:this"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 800, ""},
+    {OP_CHECK, CHK_MODAL, 0, 0, 0, ""},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "new group"},  // ticked, as it opens
+    {OP_SHOT, 0, 0, 0, 300, "sessions-newingroup"},
+    {OP_MOVE, T_NEWCREATE, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_WAIT, W_SESSION, 0, 0, 10000, ""},
+    {OP_MOVE, T_EMPTY, 0, 0, 1500, ""},
+    {OP_CHECK, CHK_SIDE, 0, 0, 0, "G Dropped\n H this\n  S (untitled)\n  S Whole fork\n"},
+    // Deleted from the Session menu, as it is current, for the steps
+    // below as they were
+    {OP_MOVE, T_SESSMENU, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "Delete Permanently"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 800, ""},
+    {OP_CHECK, CHK_DELCOUNT, 1, 0, 0, ""},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "delete ok"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 1500, ""},
+    {OP_CHECK, CHK_NOSIDE, 0, 0, 0, "S (untitled)"},
     {OP_TOASTMARK, 0, 0, 0, 0, ""},  // the turn above was news, rightly
     // Files cited in it, in work/cite, for the fork below to open
     {OP_MOVE, T_SESSTITLE, 0, 0, 100, "Whole fork"},

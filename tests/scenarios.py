@@ -5509,7 +5509,7 @@ def hello_caps(t):
                  "mcp", "mcp.auth", "task.remote", "task.host", "memory", "shell",
                  "git", "answer.trust", "trash", "cut", "endpoint.auth",
                  "endpoint.copilot", "term", "ask.hold", "fs", "pause", "skill.fetch",
-                 "term.edit", "term.run", "grants", "effort"} <= set(caps)
+                 "term.edit", "term.run", "grants", "effort", "new.group"} <= set(caps)
                 and "host" not in caps,
                 f"caps: {caps}")
         want = 0 if isinstance(t.host, XpHost) else 1  # ConPTY, from 10 1809
@@ -10203,7 +10203,8 @@ def session_ops(t):
     """rename, archive and group: a title from the user, also while a turn
     runs, and sidecars the list shows, written by whoever holds the
     session, refused while another process does, and on a closed session
-    for the moment, which stays closed."""
+    for the moment, which stays closed. new {group}: a session that
+    begins in a group, listed there from the first."""
     a = t.headless()
     b = None
     try:
@@ -10256,6 +10257,18 @@ def session_ops(t):
         t.check(r.get("ok") == 1, f"unarchived {r}")
         r = b.call("group", sid=sid, name=None)
         t.check(r.get("ok") == 1, f"ungrouped {r}")
+        r = b.call("new", cwd=t.work, model=t.model, endpoint="fake", group="  Fresh ")
+        t.check(r.get("ok") == 1, f"new in a group {r}")
+        if r.get("ok") == 1:
+            en = listentry(b, r["sid"])
+            t.check(en.get("group") == "Fresh" and sidecar(t, r["sid"], "group") == "Fresh",
+                    f"begun in its group {en}")
+        r = b.call("new", cwd=t.work, model=t.model, endpoint="fake", group=None)
+        t.check(r.get("ok") == 1 and "group" not in listentry(b, r["sid"]),
+                f"new in no group {r}")
+        for name in ("a\nb", "x" * 121, 5):
+            r = b.call("new", cwd=t.work, model=t.model, endpoint="fake", group=name)
+            t.check(r.get("ok") == 0 and r.get("err"), f"new in group {name!r}: {r}")
         en = listentry(b, sid)
         t.check(en["state"] == "closed" and en["locked"] == 0 and
                 en["title"] == "Closed rename" and "archived" not in en and
