@@ -1611,6 +1611,8 @@ struct Named {
     u8   name[64];
     iz   len;
     Rect r;
+    i32  frame;  // when last drawn
+    i32  moved;  // when first drawn where it is
 };
 
 struct DriveOp;
@@ -16293,6 +16295,7 @@ enum : i32 {
                   // waits: each attached or dropped (filesrestore)
     W_CFGVAL,     // text "KIND NAME KEY=VALUE": that row's value, as CHK_CFGVAL
     W_TERMRAN,    // dx external terminals launched, or noted (termlaunch)
+    W_NAMEDSTILL, // the item named text drew in one place for 3 frames
 };
 
 static Str waitnames[] = {
@@ -16322,9 +16325,9 @@ static Str waitnames[] = {
     "the file", "the file checked", "the file's find", "the pause",
     "Open file's check", "the file work",
     "Files tabs of the remote attached or dropped",
-    "a setting's value", "an external terminal",
+    "a setting's value", "an external terminal", "the named item to settle",
 };
-static_assert(countof(waitnames) == W_TERMRAN+1);
+static_assert(countof(waitnames) == W_NAMEDSTILL+1);
 
 enum : i32 {
     KEY_CTRL  = 1,
@@ -21521,7 +21524,9 @@ static DriveOp remote2ops[] = {
     {OP_CHECK, CHK_SIDEINI, 0, 0, 0, ",hr\nTab="},
     {OP_CHECK, CHK_SIDEINI, 0, 0, 0, "pixels.png\n"},
     // Connected from the sidebar, whose place the restored layout keeps
-    // (the Hosts tab's moves as the tabs beside it are drawn)
+    // (the Hosts tab's moves as the tabs beside it are drawn), once its
+    // panes have settled: the first frames draw it elsewhere
+    {OP_WAIT, W_NAMEDSTILL, 0, 0, 10000, "connect r"},
     {OP_MOVE, T_NAMED, 0, 0, 300, "connect r"},
     {OP_DOWN, 0, 0, 0, 60, ""},
     {OP_UP, 0, 0, 0, 300, ""},
@@ -25482,7 +25487,8 @@ static DriveOp a11yops[] = {
     {OP_A11Y, 0, 0, 0, 0, "has button New session on This computer"},
     // Its renaming dialog's field, named for what it holds
     {OP_A11Y, 0, 0, 0, 300, "menu listitem abcde!"},
-    {OP_A11Y, 0, 0, 0, 300, "press menuitem Rename..."},
+    {OP_A11Y, 0, 0, 0, 0, "press menuitem Rename..."},
+    {OP_WAIT, W_NAMEDSTILL, 0, 0, 5000, "name field"},  // slow frames: a fixed wait missed it
     {OP_A11Y, 0, 0, 0, 0, "has textfield Session name"},
     KEY(GKEY_ESCAPE, 0, 300),
 
@@ -25657,15 +25663,27 @@ static ImGuiDockNode *rootsplit(Gui *g)
 }
 
 // The center of the item whose name (itemnamed) starts with text.
+// Where the item named text, or the first whose name begins with it, is.
+// One drawn last frame wins over one gone since (its rect left as it
+// was), then an exact name over a longer one: "connect r" is not the
+// stale "connect rw", nor the Hosts pane's after it was hidden.
 static ImVec2 namedpos(Gui *g, Str text)
 {
+    i32    now  = ImGui::GetFrameCount();
+    Named *best = 0;
+    i32    rank = 0;
     for (i32 i = 0; i < g->nnamed; i++) {
-        Named *n = &g->named[i];
-        if (startswith(Str{n->name, n->len}, text)) {
-            return rectcenter(n->r);
+        Named *n    = &g->named[i];
+        Str    name = Str{n->name, n->len};
+        if (startswith(name, text)) {
+            i32 r = 1 + 2*(n->frame>=now-1) + (name==text);
+            if (r > rank) {
+                best = n;
+                rank = r;
+            }
         }
     }
-    return v2(-1, -1);
+    return best ? rectcenter(best->r) : v2(-1, -1);
 }
 
 static GuiSession *drivekid(Gui *, b32);
@@ -27159,6 +27177,18 @@ static b32 drivewaitdone(Gui *g)
         return g->imp.imports && g->imp.state==IMP_IDLE;
     case W_EXPORTED:
         return g->exp.saves && g->exp.state==EXP_IDLE && !g->exp.want;
+    case W_NAMEDSTILL:
+        // A restored layout moves its panes for some frames after the
+        // first, so an item drawn then is not yet where it will stay
+        for (i32 i = 0; i < g->nnamed; i++) {
+            Named *n   = &g->named[i];
+            i32    now = ImGui::GetFrameCount();
+            if (Str{n->name, n->len}==g->ops[g->drivepc-1].text &&
+                    n->frame>=now-1 && n->frame-n->moved>=3) {
+                return 1;
+            }
+        }
+        return 0;
     case W_NAMED:
         for (i32 i = 0; i < g->nnamed; i++) {
             Named *n = &g->named[i];

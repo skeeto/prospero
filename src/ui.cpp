@@ -8839,7 +8839,14 @@ static void namedrect(Gui *g, Str name, ImVec2 a, ImVec2 z)
         n->len = name.len;
     }
     if (n) {
-        n->r = {a.x, a.y, z.x, z.y};
+        Rect r   = {a.x, a.y, z.x, z.y};
+        i32  now = ImGui::GetFrameCount();
+        if (n->frame<now-1 || r.x0!=n->r.x0 || r.y0!=n->r.y0 ||
+                r.x1!=n->r.x1 || r.y1!=n->r.y1) {
+            n->moved = now;
+        }
+        n->r     = r;
+        n->frame = now;
     }
 }
 
