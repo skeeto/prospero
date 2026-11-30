@@ -634,6 +634,26 @@ class Meter:
         return ", ".join(out)
 
 
+# Skill directories under ~ that the engine reads as the user's own
+# (skills.cpp), which would otherwise join every session of the run.
+HOMESKILLS = {".claude", ".agents", ".cursor", ".codex"}
+
+
+def standinhome(home):
+    """HOME as the real one, a link to each of its entries, but without
+    the user's own skills: else they join the run's sessions, longer
+    prompts and longer lists in Info, and the checklist fails on a
+    desktop whose user has skills (drive did on the Mac). The cache stays
+    the real one's (uv; the desktop lock is already taken)."""
+    real = os.path.expanduser("~")
+    os.makedirs(home)
+    for name in os.listdir(real):
+        if name not in HOMESKILLS:
+            os.symlink(os.path.join(real, name), os.path.join(home, name))
+    os.environ.setdefault("XDG_CACHE_HOME", os.path.join(real, ".cache"))
+    os.environ["HOME"] = home
+
+
 class Local:
     """The GUI here, its directories in a temporary one."""
 
@@ -650,6 +670,8 @@ class Local:
         tmp = os.path.join(self.root, "tmp")
         os.makedirs(tmp)
         os.environ.update({"TMP": tmp, "TEMP": tmp} if os.name == "nt" else {"TMPDIR": tmp})
+        if os.name != "nt" and not args.ssh:
+            standinhome(self.path("home"))
 
     def path(self, *parts):
         return os.path.join(self.root, *parts)
@@ -758,6 +780,12 @@ class Local:
         if keep:
             print(f"kept {self.root}")
         else:
+            # The stand-in home's links first, by themselves: they lead
+            # into the user's real home
+            home = self.path("home")
+            for name in os.listdir(home) if os.path.isdir(home) else []:
+                if os.path.islink(os.path.join(home, name)):
+                    os.unlink(os.path.join(home, name))
             shutil.rmtree(self.root, ignore_errors=True)
 
 
