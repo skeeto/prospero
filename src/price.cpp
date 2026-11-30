@@ -145,6 +145,28 @@ static b32 priceparse(Str v, Price *p)
     return 1;
 }
 
+enum : i32 {
+    PRICE_FREE_UNSAID,  // unset, or no price there: the name may say
+    PRICE_FREE_YES,     // set, and every part of it zero
+    PRICE_FREE_NO,      // set, and some part of it is not; or none: unpriced
+};
+
+[[maybe_unused]] static i32 pricefree(Str v)
+{
+    Price p = {};
+    if (!priceparse(v, &p)) {
+        return PRICE_FREE_UNSAID;
+    }
+    if (p.how == PRICE_NONE) {
+        return PRICE_FREE_NO;  // price = none: unpriced, so not free
+    }
+    if (p.how != PRICE_SET) {
+        return PRICE_FREE_UNSAID;
+    }
+    return p.in==0 && p.out==0 && p.cached==0 && p.written==0 ? PRICE_FREE_YES
+                                                             : PRICE_FREE_NO;
+}
+
 // A request's price: its model's [model] price (cfg), else by its
 // endpoint's kind, else the table's for the model the response named
 // (answered), else for the one asked for. how is PRICE_NONE if none.

@@ -1,6 +1,6 @@
 // Price tests: model ids normalized to the table's, each row, the cost
-// of a request in microusd, [model] price parsed, and which price a
-// request takes (pricefor)
+// of a request in microusd, [model] price parsed and what it says of a
+// model being free, and which price a request takes (pricefor)
 
 // The input price of the row an id finds, as text, or "none".
 static Str ptrow(Arena *a, Str id)
@@ -49,6 +49,14 @@ static Str ptparse(Arena *a, Str v)
         }
     }
     return finish(&b);
+}
+
+static Str ptfree(Str v)
+{
+    i32 said = pricefree(v);
+    return said==PRICE_FREE_YES ? Str("free")
+         : said==PRICE_FREE_NO  ? Str("not free")
+                                : Str("unsaid");
 }
 
 static void test_price(Test *t)
@@ -167,6 +175,20 @@ static void test_price(Test *t)
         expect(t, "parse word", ptparse(a, "cheap"), "bad unset");
         expect(t, "parse dollar", ptparse(a, "$3 $15"), "bad unset");
         expect(t, "parse huge", ptparse(a, "1e9 1"), "bad unset");
+    }
+
+    {
+        expect(t, "free of 0", ptfree("0"), "free");
+        expect(t, "free of 0 0", ptfree("0 0"), "free");
+        expect(t, "free of 0 0 0 0", ptfree("0 0 0 0"), "free");
+        expect(t, "free of 0 tab 0", ptfree("0\t0"), "free");
+        expect(t, "not free of 0 3", ptfree("0 3"), "not free");
+        expect(t, "not free of 3 15", ptfree("3 15"), "not free");
+        expect(t, "not free of 1 0", ptfree("1 0"), "not free");
+        expect(t, "unsaid of empty", ptfree(""), "unsaid");
+        expect(t, "not free of none", ptfree("none"), "not free");
+        expect(t, "unsaid of one", ptfree("3"), "unsaid");
+        expect(t, "unsaid of word", ptfree("cheap"), "unsaid");
     }
 
     // Which price a request takes: the setting, then the endpoint's

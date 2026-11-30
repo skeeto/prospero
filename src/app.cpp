@@ -1660,6 +1660,14 @@ struct GuiLater {
 
 struct Builtin;
 
+// The model picker's recent list and chips, ahead of Gui which holds them.
+enum { MODELRECENT_MAX = 6 };
+// Longest key kept: six of them, escaped in JSON, stay under the 64 KiB read
+enum { MODELRECENT_KEY_MAX = 4096 };
+
+// Which rows the model picker shows: all of them, or only the free ones.
+enum { MODELQUICK_ALL = 0, MODELQUICK_FREE = 1 };
+
 struct Gui {
     Os                *os;
     Arena              perm;
@@ -1837,6 +1845,15 @@ struct Gui {
     b32                openexport; // the Markdown export's options
     GuiSession        *exportsess;
     char              *modelbuf;   // the model picker's own name
+    Str                modelrecent[MODELRECENT_MAX]; // most recent first
+    i32                modelrecentn;
+    Arena              modelrecmem; // their strings, reset as one is added
+    byte              *modelrecbase;
+    i32                modelquick; // MODELQUICK_*: which chip filters rows
+    b32                modelstate_loaded;
+    char              *modelprov;
+    b32                pickscroll; // the switch-model list still to open at current
+    b32                newscroll;  // the new-session combo still to open at current
     u64                hostuids;
 
     // Hosts
@@ -3896,6 +3913,7 @@ struct ModelPick {
     Str label;     // as shown: ENDPOINT/MODEL
     Str err;       // an endpoint that failed: a row of its own, disabled
     b32 dflt;      // the defaults, which go first
+    b32                free;
 };
 
 // Whether picks begin with the defaults, as endpoint and model.
@@ -3905,23 +3923,182 @@ static b32 isdefault(Slice<ModelPick> picks, Str endpoint, Str model)
            picks[0].model==model;
 }
 
+struct ModelCost {
+    Str ep;     // its endpoint, when its name is ENDPOINT/MODEL
+    Str model;  // the model it names, which may hold a slash of its own
+    i32 free;   // what its price says of it: PRICE_FREE_*
+};
+
+static ModelPick modeltyped(GuiHost *, Str);
+
+// one cfgrows scan, not one per pick
+static Slice<ModelCost> modelcosts(Arena *a, Gui *g)
+{
+    Slice<ModelCost> r = {};
+    for (iz i = 0; i < g->cfgrows.len; i++) {
+        CfgRow *row = &g->cfgrows[i];
+        if (row->kind != "model" || row->key != "price") {
+            continue;
+        }
+        ModelCost c = {};
+        ModelPick m = modeltyped(g->main, row->name);
+        c.ep = m.endpoint;
+        c.model = m.model;
+        c.free = pricefree(row->value);
+        r      = push(a, r, c);
+    }
+    return r;
+}
+
+// config price before kind/name; inherited rows resolved. Another host's
+// prices are not here (its h->confs hold names only), so for those the
+// Free chip is a name/kind heuristic: builtin endpoints, else "free" in
+// the model name. A remote paid model with "free" in its name shows as
+// free, and a remote price-0 model without it does not.
+static b32 modelfree_pick(Gui *g, GuiHost *h, ModelPick p, Slice<ModelCost> costs)
+{
+    if (p.err.len) {
+        return 0;
+    }
+    Str ep = p.endpoint;
+    if (h == g->main) {  // its configuration's prices; another host's are not here
+        i32 said = PRICE_FREE_UNSAID;
+        for (iz k = 0; k < costs.len; k++) {
+            if (costs[k].ep.len && costs[k].ep == ep && costs[k].model == p.model) {
+                said = costs[k].free;
+                break;
+            }
+        }
+        for (iz k = 0; said == PRICE_FREE_UNSAID && k < costs.len; k++) {
+            if (!costs[k].ep.len && costs[k].model == p.model) {
+                said = costs[k].free;
+                break;
+            }
+        }
+        if (said != PRICE_FREE_UNSAID) {
+            return said == PRICE_FREE_YES;
+        }
+    }
+    for (iz i = 0; i < h->eps.len; i++) {
+        if (h->eps[i].name == ep && h->eps[i].kind == Str("builtin")) {
+            return 1;
+        }
+    }
+    return contains(p.model, Str("free"));
+}
+
+// An endpoint as the name its URL was configured with, where one names it
+static Str epname(GuiHost *h, Str ep)
+{
+    for (iz i = 0; i < h->eps.len; i++) {
+        if (h->eps[i].url == ep && h->eps[i].name.len) {
+            return h->eps[i].name;
+        }
+    }
+    return ep;
+}
+
+// same key as a pick's label
+static Str modelpickkey(Arena *a, ModelPick p)
+{
+    return p.endpoint.len && p.model.len ? concat(a, concat(a, p.endpoint, Str("/")), p.model)
+                                         : p.model;
+}
+
+// scratch carved; 64 KiB cap holds 6 short keys
+static void modelstate_load(Gui *g, Arena *a)
+{
+    if (g->modelstate_loaded) {
+        return;
+    }
+    g->modelstate_loaded = 1;
+    Arena tmp = carve(a, 1 << 17);
+    Read rd = os_read(g->os, &tmp, join(&tmp, g->statedir, Str("model.json")), 1 << 16);
+    if (rd.err != READ_OK) {
+        return;
+    }
+    JsonDoc d = jsonparse(&tmp, rd.data);
+    if (!d.ok) {
+        return;
+    }
+    Json *recent = jsonget(d.root, Str("recent"));
+    for (Json *x = recent ? recent->child : 0; x; x = x->next) {
+        Str s = jsonstr(x);
+        b32 dup = 0;
+        for (i32 i = 0; !dup && i < g->modelrecentn; i++) {
+            dup = g->modelrecent[i] == s;
+        }
+        if (s.len && s.len <= MODELRECENT_KEY_MAX && !dup &&
+                g->modelrecentn < MODELRECENT_MAX) {
+            // in its own arena, which a first add resets: kept short-lived
+            g->modelrecent[g->modelrecentn++] = clone(&g->modelrecmem, s);
+        }
+    }
+}
+
+static void modelstate_save(Gui *g, Arena *a)
+{
+    Buf b(a, 1 << 16);
+    JsonOut w = {&b};
+    putobject(&w);
+    putkey(&w, Str("recent"));
+    putarray(&w);
+    for (i32 i = 0; i < g->modelrecentn; i++) {
+        putstr(&w, g->modelrecent[i]);
+    }
+    putend(&w);
+    putend(&w);
+    putbyte(&b, '\n');
+    Arena scratch = carve(a, 1 << 16);
+    Str   path    = join(&scratch, g->statedir, Str("model.json"));
+    os_mkdirs(g->os, scratch, g->statedir);
+    os_write(g->os, scratch, path, finish(&b));
+}
+
+static void modelrecent_add(Gui *g, Arena *a, Str key)
+{
+    if (!key.len || key.len > MODELRECENT_KEY_MAX) {
+        return;  // none, or too long to keep within the file's read cap
+    }
+    modelstate_load(g, a);
+    if (g->modelrecentn && g->modelrecent[0] == key) {
+        return;  // already first
+    }
+    // Keys to keep, copied out of modelrecmem, which is about to reset
+    Str keep[MODELRECENT_MAX];
+    i32 n = 0;
+    for (i32 i = 0; i < g->modelrecentn && n < MODELRECENT_MAX-1; i++) {
+        if (g->modelrecent[i] != key) {
+            keep[n++] = clone(a, g->modelrecent[i]);
+        }
+    }
+    g->modelrecmem.beg = g->modelrecbase;  // its storage, all of it, again
+    g->modelrecent[0]   = clone(&g->modelrecmem, key);
+    for (i32 i = 0; i < n; i++) {
+        g->modelrecent[i+1] = clone(&g->modelrecmem, keep[i]);
+    }
+    g->modelrecentn = n+1;
+    modelstate_save(g, a);
+}
+
 // The models a host's endpoints list, as picks: the defaults first, then
 // for each endpoint in the engine's order, the configuration's [model]
 // sections that it lists by name or by id, but a variant like a model on
 // another endpoint (ENDPOINT/MODEL), then the rest of its ids; last, the
 // [model] sections that none lists, a variant like ENDPOINT/MODEL at that
 // endpoint. Each model goes once: the defaults' row stands for that model
-// where its endpoint lists it too.
-static Slice<ModelPick> modelpicks(Gui *g, Arena *a, GuiHost *h)
+// where its endpoint lists it too. wantfree marks which are free;
+// callers without a filter pass 0 to skip the config scan.
+static Slice<ModelPick> modelpicks(Gui *g, Arena *a, GuiHost *h, b32 wantfree)
 {
     Slice<ModelPick> r     = {};
     Slice<GuiModel>  confs = h==g->main ? replyconfs(a, g->cfg) : h->confs;
     if (h->modeldflt.len) {
         ModelPick p = {};
-        p.endpoint = h->epdflt;
+        p.endpoint = epname(h, h->epdflt);  // a URL's, by the name it has
         p.model    = h->modeldflt;
-        p.label    = h->epdflt.len ? concat(a, concat(a, h->epdflt, "/"), h->modeldflt)
-                                   : h->modeldflt;
+        p.label    = p.endpoint.len ? concat(a, concat(a, p.endpoint, "/"), h->modeldflt)
+                                    : h->modeldflt;
         p.dflt     = 1;
         r = push(a, r, p);
     }
@@ -3983,6 +4160,14 @@ static Slice<ModelPick> modelpicks(Gui *g, Arena *a, GuiHost *h)
             r = push(a, r, p);
         }
     }
+    // no config scan while Free off
+    Slice<ModelCost> costs = {};
+    if (wantfree && h == g->main) {
+        costs = modelcosts(a, g);
+    }
+    for (iz i = 0; i < r.len; i++) {
+        r[i].free = wantfree && modelfree_pick(g, h, r[i], costs);
+    }
     return r;
 }
 
@@ -4000,6 +4185,34 @@ static ModelPick modeltyped(GuiHost *h, Str text)
         }
     }
     return p;
+}
+
+// key typed model at prefer's endpoint
+static Str modeltypedkey(Arena *a, GuiHost *h, Slice<ModelPick> picks, Str text, Str prefer)
+{
+    ModelPick t = modeltyped(h, text);
+    if (t.endpoint.len) {
+        return modelpickkey(a, t);
+    }
+    for (iz i = 0; i < picks.len; i++) {
+        if (picks[i].err.len || (picks[i].model != t.model && picks[i].label != text)) {
+            continue;
+        }
+        if (prefer.len && picks[i].endpoint != prefer) {
+            Str url = picks[i].endpoint;
+            for (iz k = 0; k < h->eps.len; k++) {
+                if (h->eps[k].name == picks[i].endpoint) {
+                    url = h->eps[k].url;
+                    break;
+                }
+            }
+            if (url != prefer) {
+                continue;
+            }
+        }
+        return modelpickkey(a, picks[i]);
+    }
+    return modelpickkey(a, t);
 }
 
 // The main host's first listing, on a first run that showed Settings
@@ -5772,6 +5985,7 @@ static void bldrawpage(Gui *, Arena);
 // theme they set.
 static void loadcfg(Gui *g, Arena scratch, Str line)
 {
+    i64 wasrev = g->cfg ? jsonint(jsonget(g->cfg, "rev"), 0) : -1;
     // What is typed in a field and not yet sent, as the field just gone
     // to after another's edit went out, outlives the rows made anew
     Arena      t     = scratch;
@@ -5790,6 +6004,7 @@ static void loadcfg(Gui *g, Arena scratch, Str line)
     g->cfgmem.beg = g->cfgbase;
     Arena *a = &g->cfgmem;
     Json  *j = jsonparse(a, clone(a, line)).root;
+    i64    nowrev = jsonint(jsonget(j, "rev"), 0);
     g->cfg      = j;
     g->cfgrows  = {};
     g->cfgheads = {};
@@ -5895,6 +6110,15 @@ static void loadcfg(Gui *g, Arena scratch, Str line)
     }
     if (themerow) {
         settheme(g, themewant);  // its colors as they are now, too
+    }
+    if (g->main && wasrev >= 0 && nowrev != wasrev) {
+        for (GuiHost *h = g->hosts; h; h = h->next) {
+            // remote config may differ; thin layers use this offer
+            h->listgot = 0;
+            h->listid  = 0;  // an answer on its way is the old set's: dropped
+        }
+        g->picklisted = 0;  // an open picker asks again, with the new set
+        g->newlisted  = 0;  // and so does the new session dialog
     }
     wslremotes(g);
     if (g->palw.shown) {
@@ -7614,6 +7838,9 @@ static void onreply(Gui *g, GuiHost *h, Arena scratch, EvRec *r, Str line)
             onhostmodels(g, q.h, scratch, j, ok, err);
             return;
         }
+        if (q.h && q.h != g->main) {
+            return;  // an abandoned hostmodels reply: not this configuration
+        }
         if (g->cfgget == id) {
             g->cfgget = 0;
         }
@@ -9253,6 +9480,13 @@ static b32 guiapply(Gui *g, GuiHost *h, Arena a, EvRec *r, Str line)
         }
         if (h == g->main) {
             guiofferask(g);  // its models for thin hosts, as they are now
+        } else {
+            h->listgot    = 0;  // its own configuration loaded again
+            h->listid     = 0;  // an answer on its way is the old set's
+            h->modelsgot  = 0;  // and so are its configuration's models
+            h->modelsid   = 0;
+            g->picklisted = 0;
+            g->newlisted  = 0;
         }
         return 1;
     case EV_REMOTE:
@@ -10548,9 +10782,12 @@ static void onremote(Gui *g, GuiHost *h, Arena a, EvRec *r)
         }
         h->modelsid  = 0;  // its configuration may differ now
         h->modelsgot = 0;
+        h->listgot   = 0;  // and its listing: asked again when wanted
         h->listid    = 0;  // its reply may have gone with the link
         h->shellsid  = 0;
-        if (h==g->main && !h->listgot) {
+        g->picklisted = 0;  // an open picker asks once it is up
+        g->newlisted  = 0;  // and so does the new session dialog
+        if (h==g->main) {
             hostlist(g, h);
         }
         if (h->updating == UPD_RESTART) {
@@ -30800,7 +31037,7 @@ static b32 drivecheck(Gui *g, i32 chk)
         Arena            a  = g->frame;
         GuiHost         *h  = g->main;
         DriveOp         *op = &g->ops[g->drivepc-1];
-        Slice<ModelPick> p  = modelpicks(g, &a, h);
+        Slice<ModelPick> p  = modelpicks(g, &a, h, 0);
         b32 ok = g->picksframe>=ImGui::GetFrameCount()-1 && h->listgot &&
                  p.len>=2 && p[0].dflt && g->pickwant.len &&
                  p[0].label==concat(&a, op->text, h->modeldflt);
@@ -32921,12 +33158,14 @@ static i32 gui_main(Os *os, Arena mem, Str *args, i32 nargs)
     g->pendbase  = g->pendmem.beg;
     // The file workers' (guifs): fstick's, and the far mount table read
     // into it on Linux, 1 MiB
+    g->modelrecmem = newarena(os_reserve(os, 1*mb));
+    g->modelrecbase = g->modelrecmem.beg;
     g->fsmem     = newarena(os_reserve(os, 64*mb));
     g->memmem    = newarena(os_reserve(os, mb));
     g->membase   = g->memmem.beg;
     if (!g->perm.beg || !g->frame.beg || !g->vcache->arena.beg || !g->replayr ||
-            !g->cmdr || !g->cfgmem.beg || !g->pendmem.beg || !g->fsmem.beg ||
-            !g->memmem.beg) {
+            !g->cmdr || !g->cfgmem.beg || !g->pendmem.beg || !g->modelrecmem.beg ||
+            !g->fsmem.beg || !g->memmem.beg) {
         os_print(os, 2, "prospero: out of memory\n");
         return 2;
     }
@@ -32954,6 +33193,7 @@ static i32 gui_main(Os *os, Arena mem, Str *args, i32 nargs)
     g->newmodel   = alloc<char>(&g->perm, FIELD_MAX);
     g->newep      = alloc<char>(&g->perm, FIELD_MAX);
     g->newfilter  = alloc<char>(&g->perm, FIELD_MAX);
+    g->modelprov  = alloc<char>(&g->perm, FIELD_MAX);
     g->denynote   = alloc<char>(&g->perm, FIELD_MAX);
     g->addname    = alloc<char>(&g->perm, FIELD_MAX);
     g->cfgpbuf    = alloc<u8>(&g->perm, FIELD_MAX);

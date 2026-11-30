@@ -9234,56 +9234,267 @@ static Slice<Str> cfgmodels(Gui *g, Arena *a)
     return r;
 }
 
-// Rows of a host's model picks (modelpicks), those whose label has the
-// filter in it, ignoring case, in a list of their own that scrolls past
-// a dozen, a failed endpoint's row disabled, the defaults' marked. Row
-// cur is checked, and row mark's place kept as rect. Returns the row
-// clicked, else -1.
-static i32 pickrows(Gui *g, Arena a, Slice<ModelPick> picks, Str filter, i32 cur,
-                    i32 mark, i32 rect)
+static b32 pickshown(Gui *g, ModelPick *p, Str filter)
 {
-    f32 w = 280*g->scale;
-    i32 n = 0;
+    return (!filter.len || contains(p->label, filter)) && (g->modelquick != MODELQUICK_FREE || p->free);
+}
+
+static i32 pickrow(Gui *g, Arena a, Slice<ModelPick> picks, i32 i, Str label, b32 focus, i32 cur,
+                   i32 mark, i32 rect, i32 sect, b32 named)
+{
+    ModelPick *p = &picks[i];
+    ImGui::PushID((sect << 20) | i);
+    ImGui::BeginDisabled(p->err.len > 0);
+    b32 clicked = ImGui::Selectable(cstr0(&a, label), i==cur);
+    ImGui::EndDisabled();
+    if (focus) {
+        ImGui::SetItemDefaultFocus();
+    }
+    if (named) {
+        itemnamed(g, p->dflt ? Str("model (default)") : concat(&a, "model ", p->model));
+    }
+    if (sect) {
+        // header not read; name includes endpoint
+        axname(g, p->dflt ? concat(&a, p->label, "  (default)") : p->label);
+    }
+    if (i == mark) {
+        itemrect(g, rect);
+    }
+    ImGui::PopID();
+    return clicked && !p->err.len ? i : -1;
+}
+
+static void modelchips(Gui *g, Arena a, GuiHost *h, Slice<ModelPick> picks)
+{
+    struct Chip {
+        Str label;
+        Str name;
+        i32 val;
+    };
+    static Chip const chips[] = {
+        {Str("All"), Str("model all"), MODELQUICK_ALL},
+        {Str("Free"), Str("model free"), MODELQUICK_FREE},
+    };
+    for (iz i = 0; i < countof(chips); i++) {
+        b32 on = g->modelquick == chips[i].val;
+        if (on) {
+            ImGui::PushStyleColor(ImGuiCol_Button, g->pal->btnon);
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, g->pal->btnonhover);
+            ImGui::PushStyleColor(ImGuiCol_ButtonActive, g->pal->btnonhover);
+        }
+        if (ImGui::SmallButton(cstr0(&a, chips[i].label))) {
+            g->modelquick = chips[i].val;
+        }
+        if (on) {
+            ImGui::PopStyleColor(3);
+        }
+        axrole(g, AX_RADIO);  // which chip is on, for a reader, not colour alone
+        axchecked(g, on);
+        axname(g, chips[i].name);
+        itemnamed(g, chips[i].name);
+        ImGui::SameLine();
+    }
+
+    Str prov = {(u8 *)g->modelprov, (iz)__builtin_strlen(g->modelprov)};
+    b32 found = !prov.len;
     for (iz i = 0; i < picks.len; i++) {
-        Str label = picks[i].dflt ? concat(&a, picks[i].label, "  (default)") : picks[i].label;
-        if (!filter.len || contains(picks[i].label, filter)) {
-            f32 lw = ImGui::CalcTextSize(cstr0(&a, label)).x;
-            w = lw>w ? lw : w;
-            n++;
+        found |= picks[i].endpoint == prov;
+    }
+    if (!found) {
+        g->modelprov[0] = 0;
+        prov = {};
+    }
+    Str allprov = Str("All providers");
+    f32 need = ImGui::CalcTextSize(cstr0(&a, allprov)).x;
+    for (iz i = 0; i < picks.len; i++) {  // one of them is prov, when one is chosen
+        if (picks[i].endpoint.len) {
+            f32 lw = ImGui::CalcTextSize(cstr0(&a, picks[i].endpoint)).x;
+            need   = lw>need ? lw : need;
         }
     }
-    if (!n) {
+    ImGuiStyle &chst = ImGui::GetStyle();
+    ImGui::SetNextItemWidth(need + ImGui::GetFrameHeight() +
+                             2*chst.FramePadding.x + chst.ItemInnerSpacing.x);
+    axnextname(g, "Model provider");
+    if (ImGui::BeginCombo("##modelprov", prov.len ? cstr0(&a, prov) : "All providers")) {
+        if (ImGui::Selectable("All providers", !prov.len)) {
+            g->modelprov[0] = 0;
+        }
+        axselected(g, !prov.len);
+        Slice<Str> seen = {};
+        for (iz i = 0; i < picks.len; i++) {
+            Str ep = picks[i].endpoint;
+            b32 dup = !ep.len;
+            for (iz k = 0; !dup && k < seen.len; k++) {
+                dup = seen[k] == ep;
+            }
+            if (dup) {
+                continue;
+            }
+            seen = push(&a, seen, ep);
+            if (ImGui::Selectable(cstr0(&a, ep), prov == ep)) {
+                fieldput(g->modelprov, ep);
+            }
+            axselected(g, prov == ep);
+        }
+        ImGui::EndCombo();
+    }
+    itemnamed(g, Str("model provider"));
+    if (hostcan(h, "models")) {
+        b32 asking = h->listid != 0;
+        ImGui::SameLine();
+        ImGui::BeginDisabled(asking || !h->up || !engineup(g) || h->closing ||
+                             (h->kind != GH_ENGINE && !h->r));
+        if (iconbutton(ICON_REFRESH "##modelrefresh")) {
+            if (h==g->main) {
+                g->cfgget = 0;  // an answer on its way is not this refresh
+                guiconfigget(g, 1);
+            } else {
+                h->modelsgot = 0;
+                hostmodels(g, h);
+            }
+            hostlist(g, h);  // config and listings, the rows meanwhile as they were
+        }
+        ImGui::EndDisabled();
+        axname(g, Str("refresh models"));
+        itemnamed(g, Str("refresh models"));
+        whytip(asking ? Str("Asking the endpoints for their models...")
+                      : Str("Refresh: read the configuration and ask for models again"));
+    }
+}
+
+// one layout for measure and draw
+struct PickItem {
+    Str text;
+    i32 pick;   // a pick's row: its index in picks, else -1
+    i32 sect;   // 0 recent, 1 group
+    b32 named;
+};
+
+static Slice<PickItem> modellayout(Arena *a, Gui *g, Slice<ModelPick> picks, Str filter)
+{
+    Slice<PickItem> r = {};
+    Str prov = {(u8 *)g->modelprov, (iz)__builtin_strlen(g->modelprov)};
+
+    // recent named; repeats in groups not
+    Slice<b32> recent = {};
+    for (iz i = 0; i < picks.len; i++) {
+        recent = push(a, recent, 0);
+    }
+    if (g->modelrecentn) {
+        b32 head = 0;
+        for (i32 k = 0; k < g->modelrecentn; k++) {
+            Str key = g->modelrecent[k];
+            i32 at  = -1;
+            // exact label first; then a bare typed key, by model
+            for (i32 pass = 0; pass < 2 && at < 0; pass++) {
+                for (iz i = 0; i < picks.len; i++) {
+                    b32 hit = pass==0 ? picks[i].label==key : picks[i].model==key;
+                    if (!recent[i] && !picks[i].err.len && hit &&
+                            (!prov.len || picks[i].endpoint == prov) &&
+                            pickshown(g, &picks[i], filter)) {
+                        at = (i32)i;
+                        break;
+                    }
+                }
+            }
+            if (at < 0) {
+                continue;  // not listed now, or filtered out
+            }
+            if (!head) {
+                r = push(a, r, PickItem{Str("Recent"), -1, 0, 0});
+                head = 1;
+            }
+            recent[at] = 1;
+            r = push(a, r, PickItem{
+                picks[at].dflt ? concat(a, picks[at].label, "  (default)")
+                               : picks[at].label,
+                at, 0, 1});
+        }
+    }
+
+    // Provider groups, the default's endpoint among them
+    Slice<Str> groups = {};
+    for (iz i = 0; i < picks.len; i++) {
+        b32 seen = 0;
+        for (iz k = 0; !seen && k < groups.len; k++) {
+            seen = groups[k] == picks[i].endpoint;
+        }
+        if (!seen) {
+            groups = push(a, groups, picks[i].endpoint);
+        }
+    }
+    for (iz k = 0; k < groups.len; k++) {
+        Str group = groups[k];
+        if (prov.len && group != prov) {
+            continue;
+        }
+        b32 head = 0;
+        for (iz i = 0; i < picks.len; i++) {
+            if (picks[i].endpoint == group && pickshown(g, &picks[i], filter)) {
+                if (!head) {
+                    r = push(a, r, PickItem{group.len ? group : Str("Default"), -1, 0, 0});
+                    head = 1;
+                }
+                Str label = picks[i].model.len ? picks[i].model : picks[i].label;
+                Str text  = picks[i].dflt ? concat(a, label, "  (default)") : label;
+                r = push(a, r, PickItem{text, (i32)i, 1, !recent[i]});
+            }
+        }
+    }
+    return r;
+}
+
+static i32 pickrows(Gui *g, Arena a, Slice<ModelPick> picks, Str filter, i32 cur,
+                    i32 focuspick, i32 mark, i32 rect, b32 *scroll)
+{
+    Slice<PickItem> items = modellayout(&a, g, picks, filter);
+    f32 w = 280*g->scale;
+    i32 rows = 0, heads = 0, focus = -1;
+    for (iz i = 0; i < items.len; i++) {
+        PickItem *it = &items[i];
+        f32 lw = ImGui::CalcTextSize(cstr0(&a, it->text)).x;
+        w      = lw>w ? lw : w;
+        heads += it->pick < 0;
+        rows  += it->pick >= 0;
+        // first item for the pick to show: focus and scroll target
+        focus  = focus<0 && it->pick>=0 && it->pick==focuspick ? (i32)i : focus;
+    }
+
+    if (!items.len) {
         ImGui::TextDisabled(filter.len ? "None has that: Enter takes it as typed"
-                                       : "No models listed");
+                            : !picks.len ? "No models listed"
+                            : g->modelprov[0] ? "No models match the filters"
+                            : g->modelquick == MODELQUICK_FREE ? "No free models"
+                                                 : "No models listed");
         return -1;
     }
     ImGuiStyle &st  = ImGui::GetStyle();
     f32         row = ImGui::GetTextLineHeightWithSpacing();
-    f32         h   = (f32)(n<12 ? n : 12)*row + 2*st.WindowPadding.y;
+    i32         total = rows + 2*heads;
+    f32         h   = (f32)(total<12 ? total : 12)*row + 2*st.WindowPadding.y;
     i32         hit = -1;
     f32         cw  = w + 2*st.WindowPadding.x + st.ScrollbarSize;
     f32         av  = ImGui::GetContentRegionAvail().x;
     ImGui::BeginChild("##picks", v2(cw>av ? cw : av, h));  // a combo's width
-    for (iz i = 0; i < picks.len; i++) {
-        ModelPick *p = &picks[i];
-        if (filter.len && !contains(p->label, filter)) {
+    for (iz i = 0; i < items.len; i++) {
+        PickItem *it = &items[i];
+        if (it->pick < 0) {
+            ImGui::Spacing();
+            ImGui::TextDisabled("%s", cstr0(&a, it->text));
+            itemnamed(g, concat(&a, "model group ", it->text));
+            ImGui::Separator();
             continue;
         }
-        Str label = p->dflt ? concat(&a, p->label, "  (default)") : p->label;
-        ImGui::PushID((i32)i);
-        ImGui::BeginDisabled(p->err.len > 0);
-        if (ImGui::Selectable(cstr0(&a, label), i==cur) && !p->err.len) {
-            hit = (i32)i;
+        i32 r = pickrow(g, a, picks, it->pick, it->text, (i32)i==focus, cur, mark, rect,
+                        it->sect, it->named);
+        if (scroll && *scroll && focus >= 0 && i == focus) {
+            ImGui::SetScrollHereY(0.5f);  // the list opens at the current model,
+            *scroll = 0;  // once its rows have arrived, if that took a moment
         }
-        ImGui::EndDisabled();
-        if (i == cur) {
-            ImGui::SetItemDefaultFocus();
+        if (r >= 0) {
+            hit = r;
         }
-        itemnamed(g, p->dflt ? Str("model (default)") : concat(&a, "model ", p->model));
-        if (i == mark) {
-            itemrect(g, rect);
-        }
-        ImGui::PopID();
     }
     ImGui::EndChild();
     return hit;
@@ -9307,17 +9518,23 @@ static Str pickurl(GuiHost *h, Str endpoint)
 // splits.
 static void listitems(Gui *g, Arena a, GuiSession *s)
 {
+    modelstate_load(g, &a);
     View    *v   = s->view;
     GuiHost *h   = s->host;
     Str      now = v && v->model.len ? v->model : s->model;
     Str      url = v ? v->endpoint : Str{};
     if (ImGui::IsWindowAppearing()) {
-        g->picklisted  = 0;  // anew, the last answer shown meanwhile
-        g->modelbuf[0] = 0;
+        g->picklisted   = h->listgot;
+        g->modelbuf[0]  = 0;
+        g->modelquick   = MODELQUICK_ALL;  // no row hidden
+        g->modelprov[0] = 0;
+        g->pickscroll   = 1;  // the list opens at the current model
+        ImGui::SetKeyboardFocusHere();
     }
     if (!g->picklisted) {
-        g->picklisted = hostlist(g, h);  // once it can be asked
+        g->picklisted = h->listgot || hostlist(g, h);  // once it can be asked
     }
+    Slice<ModelPick> picks = modelpicks(g, &a, h, g->modelquick == MODELQUICK_FREE);  // the field below keys with it too
     ImGui::SetNextItemWidth(280*g->scale);
     Str filter = {};
     if (ImGui::InputTextWithHint("##other", "filter, or another model, Enter", g->modelbuf,
@@ -9326,24 +9543,37 @@ static void listitems(Gui *g, Arena a, GuiSession *s)
         if (m.len) {
             s->note = {};
             guimodel(g, s, m);
+            modelrecent_add(g, &a, modeltypedkey(&a, h, picks, m, url));
             g->modelbuf[0] = 0;
             ImGui::CloseCurrentPopup();
         }
     }
     fieldmenu(g, a, g->modelbuf);
     filter = trim({(u8 *)g->modelbuf, (iz)__builtin_strlen(g->modelbuf)});
-    if (!h->listgot) {
+    if (h->listid) {
         ImGui::TextDisabled("Asking the endpoints for their models...");
     }
-    Slice<ModelPick> picks = modelpicks(g, &a, h);
-    i32 cur = -1, mark = -1;
+    // chips filter rows: marks follow them, not the unfiltered picks
+    i32 quick = g->modelquick;
+    modelchips(g, a, h, picks);
+    if (g->modelquick != quick) {
+        picks = modelpicks(g, &a, h, g->modelquick == MODELQUICK_FREE);
+    }
+    Str prov = {(u8 *)g->modelprov, (iz)__builtin_strlen(g->modelprov)};
+    i32 cur = -1, focuspick = -1, mark = -1;
     for (iz i = 0; i < picks.len; i++) {
         ModelPick *p  = &picks[i];
         b32        is = !p->err.len && p->model==now && (!url.len || pickurl(h, p->endpoint)==url);
+        // The row to show: the current one, the default's too (cur is not)
+        focuspick = focuspick<0 && is ? (i32)i : focuspick;
         cur  = cur<0 && is && !p->dflt ? (i32)i : cur;
-        mark = mark<0 && !is && !p->err.len ? (i32)i : mark;
+        mark = mark<0 && !is && !p->err.len && pickshown(g, p, filter) &&
+               (!prov.len || p->endpoint==prov) ? (i32)i : mark;
     }
-    i32 hit = pickrows(g, a, picks, filter, cur, mark, RECT_MODEL0);
+    if (focuspick < 0) {
+        focuspick = mark;  // the current one is not listed: the pick to switch to
+    }
+    i32 hit = pickrows(g, a, picks, filter, cur, focuspick, mark, RECT_MODEL0, &g->pickscroll);
     if (hit >= 0) {
         ModelPick *p = &picks[hit];
         s->note = {};
@@ -9352,6 +9582,7 @@ static void listitems(Gui *g, Arena a, GuiSession *s)
         } else {
             guimodel(g, s, p->model, p->endpoint);  // the default's, by URL
         }
+        modelrecent_add(g, &a, p->label);
         g->modelbuf[0] = 0;
         ImGui::CloseCurrentPopup();
     }
@@ -12897,7 +13128,7 @@ static void importfill(Gui *g, Arena scratch, GuiHost *h)
         }
         x->modelwait = 0;
         g->newcheck  = 0;
-        Slice<ModelPick> picks = modelpicks(g, &a, h);
+        Slice<ModelPick> picks = modelpicks(g, &a, h, 0);
         Slice<GuiModel>  confs = h==g->main ? replyconfs(&a, g->cfg) : h->confs;
         ModelPick        got   = {};
         for (iz i = 0; !got.model.len && i < picks.len; i++) {
@@ -13364,6 +13595,21 @@ static void drawpathask(Gui *g, Arena scratch, PathAsk *pa, char const *pid, cha
     }
 }
 
+// The row of the current pick: a typed model by endpoint and name, else
+// the default. Recomputed when a chip rebuilds the rows.
+static i32 pickcur(Slice<ModelPick> picks, Str ep, Str m)
+{
+    for (iz i = 0; i < picks.len; i++) {
+        ModelPick *p = &picks[i];
+        b32        is = m.len ? !p->dflt && !p->err.len && p->endpoint==ep && p->model==m
+                              : p->dflt;
+        if (is) {
+            return (i32)i;
+        }
+    }
+    return -1;
+}
+
 // The new session dialog's model. For a host whose engine lists its
 // endpoints' models, a combo of them, the defaults first, with a field
 // to filter them, or for another, MODEL or ENDPOINT/MODEL, which Enter
@@ -13390,7 +13636,8 @@ static void drawnewmodel(Gui *g, Arena a, GuiHost *host)
         return;
     }
 
-    Slice<ModelPick> picks = modelpicks(g, &a, host);
+    modelstate_load(g, &a);
+    Slice<ModelPick> picks = modelpicks(g, &a, host, g->modelquick == MODELQUICK_FREE);
     Str ep = {(u8 *)g->newep, (iz)__builtin_strlen(g->newep)};
     Str m  = {(u8 *)g->newmodel, (iz)__builtin_strlen(g->newmodel)};
     if (g->newcheck && host->listgot && !host->listid) {
@@ -13406,22 +13653,12 @@ static void drawnewmodel(Gui *g, Arena a, GuiHost *host)
             ep = m = {};
         }
     }
-    i32 cur = -1, mark = -1;
-    for (iz i = 0; i < picks.len; i++) {
-        ModelPick *p  = &picks[i];
-        b32        is = m.len ? !p->dflt && !p->err.len && p->endpoint==ep && p->model==m
-                              : p->dflt;
-        cur  = cur<0 && is ? (i32)i : cur;
-        mark = mark<0 && !p->err.len && !p->dflt && p->model!=host->modeldflt ? (i32)i : mark;
-    }
-    if (mark >= 0 && g->pickwant!=picks[mark].label) {
-        g->pickwant = clone(&g->perm, picks[mark].label);
-    }
+    i32 cur = pickcur(picks, ep, m);
     Str shown = cur>=0 && picks[cur].dflt ? concat(&a, picks[cur].label, "  (default)") :
                 cur >= 0                  ? picks[cur].label :
                 m.len && ep.len           ? concat(&a, concat(&a, ep, "/"), m) :
                 m.len                     ? m :
-                !host->listgot            ? Str("Asking the endpoints for their models...") :
+                host->listid              ? Str("Asking the endpoints for their models...") :
                 Str("No model listed: type one");
 
     ImVec2 at = ImGui::GetCursorScreenPos();
@@ -13430,7 +13667,10 @@ static void drawnewmodel(Gui *g, Arena a, GuiHost *host)
     if (ImGui::BeginCombo("##model", cstr0(&a, shown), ImGuiComboFlags_HeightLargest)) {
         g->picksframe = ImGui::GetFrameCount();
         if (ImGui::IsWindowAppearing()) {
-            g->newfilter[0] = 0;
+            g->newfilter[0]  = 0;
+            g->modelquick    = MODELQUICK_ALL;  // no row hidden
+            g->modelprov[0]  = 0;
+            g->newscroll     = 1;  // the combo opens at the current model
             ImGui::SetKeyboardFocusHere();
         }
         ImGui::SetNextItemWidth(-1);
@@ -13442,6 +13682,7 @@ static void drawnewmodel(Gui *g, Arena a, GuiHost *host)
                 ModelPick p = modeltyped(host, t);
                 fieldput(g->newep, p.endpoint);
                 fieldput(g->newmodel, p.model);
+                modelrecent_add(g, &a, modeltypedkey(&a, host, picks, t, host->epdflt));
                 ImGui::CloseCurrentPopup();
             }
         }
@@ -13449,17 +13690,40 @@ static void drawnewmodel(Gui *g, Arena a, GuiHost *host)
         axname(g, "Filter models");
         fieldmenu(g, a, g->newfilter);
         Str filter = trim({(u8 *)g->newfilter, (iz)__builtin_strlen(g->newfilter)});
+        // chips filter rows: marks follow them, not the unfiltered picks
+        i32 quick = g->modelquick;
+        modelchips(g, a, host, picks);
+        if (g->modelquick != quick) {
+            picks = modelpicks(g, &a, host, g->modelquick == MODELQUICK_FREE);
+            cur   = pickcur(picks, ep, m);  // a row of the new set
+        }
+        Str prov = {(u8 *)g->modelprov, (iz)__builtin_strlen(g->modelprov)};
+        i32 mark = -1;
+        for (iz i = 0; i < picks.len; i++) {
+            ModelPick *p  = &picks[i];
+            b32        is = m.len ? !p->dflt && !p->err.len && p->endpoint==ep && p->model==m
+                                  : p->dflt;
+            mark = mark<0 && !is && !p->err.len && !p->dflt && p->model!=host->modeldflt &&
+                   pickshown(g, p, filter) && (!prov.len || p->endpoint==prov) ? (i32)i : mark;
+        }
+        if (mark >= 0 && g->pickwant!=picks[mark].label) {
+            g->pickwant = clone(&g->perm, picks[mark].label);
+        }
         if (host->listid) {
             ImGui::TextDisabled("Asking the endpoints for their models...");
         }
-        i32 hit = pickrows(g, a, picks, filter, cur, mark, RECT_NEWPICK);
+        i32 hit = pickrows(g, a, picks, filter, cur, cur, mark, RECT_NEWPICK, &g->newscroll);
         if (hit >= 0) {
             ModelPick *p = &picks[hit];
             fieldput(g->newep, p->dflt ? Str{} : p->endpoint);
             fieldput(g->newmodel, p->dflt ? Str{} : p->model);
+            modelrecent_add(g, &a, p->label);
             ImGui::CloseCurrentPopup();
         }
         ImGui::EndCombo();
+    } else {
+        g->modelquick   = MODELQUICK_ALL;
+        g->modelprov[0] = 0;
     }
     g->rects[RECT_NEWMODEL] = {at.x, at.y, at.x+w, at.y+ImGui::GetFrameHeight()};
     itemnamed(g, "new model");
@@ -14021,7 +14285,7 @@ static void drawnew(Gui *g)
 
     ImGui::Spacing();
     ImGui::TextUnformatted("Model");
-    if (g->newlisted!=host && hostlist(g, host)) {
+    if (g->newlisted!=host && (host->listgot || hostlist(g, host))) {
         g->newlisted = host;  // asked, or else again once it can be
     }
     drawnewmodel(g, a, host);
