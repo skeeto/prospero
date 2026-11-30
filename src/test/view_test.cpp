@@ -1973,6 +1973,38 @@ static void test_viewwork(Test *t)
            "12000/3000/5000/400/22000/20000/0/3010/405/2300/3 A0 A30000 A4000");
 }
 
+// An agent message's time: its last delta while it streams, through a
+// call's arguments streaming after it, then its record's on commit.
+static void test_viewmsgtime(Test *t)
+{
+    Arena a = t->perm;
+    View *v = testview(&a);
+    apply(v, a, R"({"sid":"s","seq":1,"ts":0,"ev":"user","text":"hi"})");
+    apply(v, a, R"({"sid":"s","seq":2,"ts":0,"ev":"turn","n":1})");
+    apply(v, a, R"({"sid":"s","seq":3,"ts":0,"ev":"attempt","turn":1,"n":1})");
+    apply(v, a, R"({"sid":"s","ts":5000,"ev":"delta","turn":1,"attempt":1,"kind":"text","text":"Let me"})");
+    apply(v, a, R"({"sid":"s","ts":5200,"ev":"delta","turn":1,"attempt":1,"kind":"text","text":" look."})");
+    apply(v, a, R"({"sid":"s","ts":5300,"ev":"delta","turn":1,"attempt":1,"kind":"args",)"
+                R"("block":1,"id":"c1","name":"read","text":"{"})");
+    apply(v, a, R"({"sid":"s","ts":8000,"ev":"delta","turn":1,"attempt":1,"kind":"args",)"
+                R"("block":1,"text":"}"})");
+    auto when = [&](Str name, i64 want) {
+        i64 got = -1;
+        for (iz i = 0; i < v->msgs.len; i++) {
+            got = v->msgs[i].role==VIEW_ASSISTANT ? v->msgs[i].ts : got;
+        }
+        Buf gb(&a, 32);
+        Buf wb(&a, 32);
+        print(&gb, got);
+        print(&wb, want);
+        expect(t, name, finish(&gb), finish(&wb));
+    };
+    when("msgtime.streamed", 5200);
+    apply(v, a, R"({"sid":"s","seq":4,"ts":9000,"ev":"assistant","turn":1,"attempt":1,)"
+                R"("blocks":[{"t":"text","text":"Let me look."},{"t":"call","id":"c1","name":"read","args":"{}"}]})");
+    when("msgtime.committed", 9000);
+}
+
 static void test_viewthinking(Test *t)
 {
     Arena perm = t->perm;

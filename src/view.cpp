@@ -554,8 +554,9 @@ struct ViewMsg {
     b32       inword;     //   whether its text so far ends in a word
     i64       ts0;        // reasoning: its first and last deltas, epoch
     i64       ts1;        //   ms, or 0 where it did not stream
-    i64       ts;         // the user's taken in, the agent's finished:
-                          //   epoch ms, 0 if not known
+    i64       ts;         // the user's taken in, the agent's finished
+                          //   (streaming: its last delta): epoch ms,
+                          //   0 if not known
     i64       worked;     // the agent's last of a turn: the turn's work, ms
     Str       label;      // the header, if not the role's name
     Str       from;       // a message's sender, a session's id, or the
@@ -1197,6 +1198,10 @@ static void viewdelta(View *v, i32 role, Str text, i64 ts)
         m->words += countwords(text, &m->inword);
         m->ts0    = m->ts0 ? m->ts0 : ts;
         m->ts1    = ts;
+    } else {
+        // Until its record commits, which may be long after, while a
+        // call's arguments stream: when its text last grew
+        m->ts = ts;
     }
     m->ver++;
     v->deltas++;

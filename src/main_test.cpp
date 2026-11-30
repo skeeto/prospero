@@ -898,6 +898,7 @@ int main()
     test_viewwork(&t);
     test_viewcost(&t);
     test_viewthinking(&t);
+    test_viewmsgtime(&t);
     test_viewwords(&t);
     test_viewtranscript(&t);
     test_viewlines(&t);
