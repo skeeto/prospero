@@ -3978,7 +3978,7 @@ def builtin_basic(t):
     t.check(biat(t, t.host.read(job) or "", "sub"), f"the job in sub: {t.host.read(job)!r}")
 
 
-@scenario(bound=60)
+@scenario(conf={"_tools": {"auto_resume": 0}}, bound=60)
 def builtin_guard(t):
     """bash (builtin) holds what a command names itself to the guard
     (the access hook): a write inside the workspace goes, one outside,
