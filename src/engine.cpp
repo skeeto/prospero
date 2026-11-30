@@ -4716,8 +4716,10 @@ static void loginstr(Session *s, Arena scratch, Slice<InstrFile> files,
 }
 
 // The instructions of directories between the working directory and a
-// file a tool worked on, not loaded yet, for the next request.
-static void instrlazy(Session *s, Arena scratch, Str path)
+// file a tool worked on, not loaded yet, for the next request. Seen when
+// the agent read or wrote that file whole: if it is one of them, the
+// note only names it.
+static void instrlazy(Session *s, Arena scratch, Str path, b32 seen = 0)
 {
     Engine    *e      = s->e;
     Slice<Str> loaded = {};
@@ -4726,15 +4728,25 @@ static void instrlazy(Session *s, Arena scratch, Str path)
     }
     Slice<Str>   names = instrlist(s, &scratch);
     Instructions in    = instrnested(e->os, &scratch, s->guard.cwd, path, names,
-                                     loaded, e->home, s->te.windows);
+                                     loaded, e->home, s->te.windows, seen);
     if (!in.files.len) {
         return;
     }
-    Str dir = normpath(&scratch, in.files[0].path, "..", s->te.windows);
-    Buf b(&scratch, 256 + in.text.len);
+    Str dir   = normpath(&scratch, in.files[0].path, "..", s->te.windows);
+    b32 known = 0;
+    for (iz i = 0; i < in.files.len; i++) {
+        known |= seen && in.files[i].path==path;
+    }
+    Buf b(&scratch, 512 + in.text.len);
     print(&b, "Instructions for the files under ");
     print(&b, showpath(s->guard.cwd, dir));
-    print(&b, " apply from now on. Follow them when you work there:");
+    print(&b, " apply from now on. Follow them when you work there");
+    if (known) {
+        print(&b, ", including ");
+        print(&b, showpath(s->guard.cwd, path));
+        print(&b, ", which you have just seen in full");
+    }
+    print(&b, in.text.len ? Str(":") : Str("."));
     print(&b, in.text);
     Str text = finish(&b);
     loginstr(s, scratch, in.files, in.skipped, "nested", {});
@@ -6141,7 +6153,7 @@ static b32 runfile(Session *s, Arena scratch, i32 tool, Str path, Args *args)
         instrown(s, scratch, path);
     }
     if (o.ok) {
-        instrlazy(s, scratch, path);
+        instrlazy(s, scratch, path, tool==TOOL_WRITE || o.whole);
     }
     if (o.ok && (tool==TOOL_WRITE || tool==TOOL_EDIT)) {
         Slice<Str> wrote = {};

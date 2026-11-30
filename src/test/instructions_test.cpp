@@ -93,6 +93,25 @@ static void test_instructions(Test *t)
         expect(t, "nested text", istr(a, find(n.text, "deeper rules")>=0), "1");
         n = instrnested(os, a, "/r", "/r/docs/a.md", names, loaded, "", 0);
         expect(t, "nested none", istr(a, n.files.len), "0");
+
+        // A file the agent saw whole loads, but its text is left out,
+        // not its imports' (issue 119)
+        n = instrnested(os, a, "/r", "/r/sub/deeper/AGENTS.md", names, loaded, "", 0, 1);
+        expect(t, "nested seen", instrfiles(a, n.files), "/r/sub/deeper/AGENTS.md");
+        expect(t, "nested seen text", istr(a, n.text.len), "0");
+        n = instrnested(os, a, "/r", "/r/sub/deeper/AGENTS.md", names, loaded, "", 0);
+        expect(t, "nested unseen text", istr(a, find(n.text, "deeper rules")>=0), "1");
+        os_mkdirs(os, *a, "/r/sub/deeper/more");
+        os_write(os, *a, "/r/sub/deeper/more/AGENTS.md", "more rules @m.md\n");
+        os_write(os, *a, "/r/sub/deeper/more/m.md", "imported rules\n");
+        n = instrnested(os, a, "/r", "/r/sub/deeper/more/AGENTS.md", names, loaded, "", 0, 1);
+        expect(t, "nested seen files", instrfiles(a, n.files),
+               "/r/sub/deeper/AGENTS.md /r/sub/deeper/more/AGENTS.md "
+               "/r/sub/deeper/more/m.md</r/sub/deeper/more/AGENTS.md");
+        expect(t, "nested seen others",
+               istr(a, (find(n.text, "deeper rules")>=0) + 2*(find(n.text, "imported rules")>=0) +
+                       4*(find(n.text, "more rules")>=0)),
+               "3");
         n = instrnested(os, a, "/r/sub", "/r/x.c", names, loaded, "", 0);
         expect(t, "nested outside", istr(a, n.files.len), "0");
 

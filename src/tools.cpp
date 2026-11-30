@@ -3077,6 +3077,7 @@ struct ToolOut {
     Str wrote;  // the file's new content, if the tool changed it
     Str fix;    // what an edit forgave (editrepair), null if nothing
     b32 ok;     // the call did what was asked
+    b32 whole;  // read: the agent saw the whole file
 };
 
 // Whether a file is binary, as read has it: a NUL in its first 8 KiB.
@@ -3103,10 +3104,12 @@ static b32 pdflikely(Str data)
 // last line it shows, and how many lines the file has. One that shows
 // none (an empty file, or first past the end) has last = first-1, which
 // may be past total, so a caller tests last<first, never last<total.
+// Whole when it shows every line uncut, an empty file's none included.
 struct ReadWin {
     Str text;
     iz  last;
     iz  total;
+    b32 whole;
 };
 
 // A text file's lines from first, at most limit of them and READ_BYTES
@@ -3121,7 +3124,8 @@ static ReadWin readwin(Arena *a, Str data, Str head, iz first, iz limit)
         data = cuthead(data, 3);
     }
     if (!data.len) {
-        r.text = concat(a, head, "(empty file)");
+        r.text  = concat(a, head, "(empty file)");
+        r.whole = first <= 1;
         return r;
     }
 
@@ -3143,6 +3147,7 @@ static ReadWin readwin(Arena *a, Str data, Str head, iz first, iz limit)
     iz  line = 1;
     iz  last = first - 1;
     b32 full = 0;
+    b32 cutline = 0;  // a line cut at READ_LINEMAX
     for (Str rest = data; rest.len && line<first+limit; line++) {
         Cut c = cut(rest, '\n');
         rest = c.tail;
@@ -3162,6 +3167,7 @@ static ReadWin readwin(Arena *a, Str data, Str head, iz first, iz limit)
         if (text.len > READ_LINEMAX) {
             print(&b, utf8head(text, READ_LINEMAX));
             print(&b, "... [line truncated]");
+            cutline = 1;
         } else {
             print(&b, text);
         }
@@ -3185,8 +3191,9 @@ static ReadWin readwin(Arena *a, Str data, Str head, iz first, iz limit)
         print(&b, (i64)last+1);
         print(&b, ".]\n");
     }
-    r.text = finish(&b);
-    r.last = last;
+    r.text  = finish(&b);
+    r.last  = last;
+    r.whole = first<=1 && last>=total && !cutline;
     return r;
 }
 
@@ -3249,9 +3256,10 @@ static ToolOut toolread(Os *os, Arena *a, Str cwd, Str path, Args *args, b32 tag
               : args->offset>most ? (iz)most
               :                     (iz)args->offset;
     iz limit = args->limit && args->limit<READ_LINES ? (iz)args->limit : (iz)READ_LINES;
-    r.text = readbody(a, data, head, first, limit);
-    r.text = args->note.len ? concat(a, r.text, args->note) : r.text;
-    r.ok   = 1;
+    ReadWin w = readwin(a, data, head, first, limit);
+    r.text  = args->note.len ? concat(a, w.text, args->note) : w.text;
+    r.whole = w.whole;
+    r.ok    = 1;
     return r;
 }
 

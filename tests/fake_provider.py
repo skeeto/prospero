@@ -1285,6 +1285,10 @@ def sc_instructions(model, n, req):
         yield from tool(model, n, "read", {"path": "pkg/x.txt"})
     elif n == 1:
         yield from tool(model, n, "read", {"path": "pkg/x.txt", "offset": 1})
+    elif n == 2:
+        yield from tool(model, n, "read", {"path": "lib/AGENTS.md"})
+    elif n == 3:
+        yield from tool(model, n, "read", {"path": "part/AGENTS.md", "limit": 1})
     else:
         yield from answer(model, "Read.")
 

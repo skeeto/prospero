@@ -19,7 +19,9 @@
 // Files in directories below the working directory load later, when a
 // file tool works under one (instrnested): the engine gives them to the
 // agent as a note at the next request, so that the system prompt stays
-// as it began, byte for byte, for the prompt cache.
+// as it began, byte for byte, for the prompt cache. One the agent read
+// or wrote whole itself loads all the same, but the note leaves out its
+// text, which the agent has already (issue 119).
 //
 // This is free and unencumbered software released into the public domain.
 
@@ -310,10 +312,11 @@ static Instructions instructions(Os *os, Arena *a, Str cwd, Str global,
 // The instructions for a file below cwd that are not loaded yet: those
 // of each directory from just below cwd down to the file's own, as for
 // instructions(), imports included. Loaded lists every file loaded so
-// far, which these extend.
+// far, which these extend. When the agent has seen path whole, and it
+// is one of these, the text leaves it out (but not its imports).
 static Instructions instrnested(Os *os, Arena *a, Str cwd, Str path,
                                 Slice<Str> names, Slice<Str> loaded,
-                                Str home, b32 win)
+                                Str home, b32 win, b32 seen = 0)
 {
     Instructions r = {};
     Str          root  = instrroot(os, a, cwd, win);
@@ -351,8 +354,14 @@ static Instructions instrnested(Os *os, Arena *a, Str cwd, Str path,
     n.files.data += known;
     n.files.len  -= known;
     n.files.cap   = n.files.len;
-    if (n.files.len) {
-        n.text = instrcompose(a, n.files, {}, &n.cut);
+    Slice<InstrFile> show = {};
+    for (iz i = 0; i < n.files.len; i++) {
+        if (!seen || n.files[i].path!=path) {
+            show = push(a, show, n.files[i]);
+        }
+    }
+    if (show.len) {
+        n.text = instrcompose(a, show, {}, &n.cut);
     }
     return n;
 }

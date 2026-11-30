@@ -2645,7 +2645,8 @@ def rewind(t):
 def instructions(t):
     """AGENTS.md from the user and from the repository root down, with
     imports, in the system prompt; a subdirectory's when the agent
-    works there, as a note."""
+    works there, as a note, which leaves out the text of one the agent
+    read whole itself (issue 119)."""
     xdg = t.host.join(t.base, "xdg")
     t.host.mkdir(t.host.join(xdg, "prospero"))
     t.host.write(t.host.join(xdg, "prospero", "AGENTS.md"), "Global rule: be brief.\n")
@@ -2660,6 +2661,10 @@ def instructions(t):
     t.host.mkdir(t.host.join(t.work, "pkg"))
     t.put("pkg/CLAUDE.md", "Pkg rule: no globals.\n")
     t.put("pkg/x.txt", "hello\n")
+    t.host.mkdir(t.host.join(t.work, "lib"))
+    t.put("lib/AGENTS.md", "Lib rule: no macros.\n")
+    t.host.mkdir(t.host.join(t.work, "part"))
+    t.put("part/AGENTS.md", "Part rule one.\nPart rule two.\n")
 
     r = t.run(env={"XDG_CONFIG_HOME": xdg})
     t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
@@ -2671,8 +2676,8 @@ def instructions(t):
         t.check(unwanted not in system, f"{unwanted} not in the system prompt")
     t.check(all(m[0]["content"] == system for m in reqs), "the system prompt stays")
     ins = r.all("instructions")
-    t.check(len(ins) == 2 and ins[0]["why"] == "start" and ins[1]["why"] == "nested",
-            f"records {ins}")
+    t.check(len(ins) == 4 and ins[0]["why"] == "start" and
+            all(x["why"] == "nested" for x in ins[1:]), f"records {ins}")
     names = [os.path.basename(f["path"]) for f in ins[0]["files"]]
     t.check(names == ["AGENTS.md", "AGENTS.md", "style.md"], f"loaded {names}")
     t.check(any(s.endswith("outside.md") for s in ins[0].get("skipped", [])), "skipped")
@@ -2681,6 +2686,17 @@ def instructions(t):
     t.check(reqs[1][-1]["role"] == "user" and "Pkg rule" in reqs[1][-1]["content"],
             f"told at the next request: {reqs[1][-1]}")
     t.check(sum("Pkg rule" in (m.get("content") or "") for m in reqs[2]) == 1, "once")
+
+    # Read whole: loaded, its text only in the read's result
+    t.check([os.path.basename(os.path.dirname(f["path"])) for f in ins[2]["files"]] == ["lib"],
+            f"lib loaded {ins[2]}")
+    t.check(sum("Lib rule" in (m.get("content") or "") for m in reqs[3]) == 1,
+            f"lib once: {reqs[3][-2:]}")
+    note = reqs[3][-1].get("content") or ""
+    t.check(reqs[3][-1]["role"] == "user" and "seen in full" in note, f"lib named: {note!r}")
+    # Read in part: its text comes in the note too
+    t.check(sum("Part rule two" in (m.get("content") or "") for m in reqs[4]) == 1,
+            f"part told: {reqs[4][-2:]}")
 
 
 def skillhome(t):
