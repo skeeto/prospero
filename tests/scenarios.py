@@ -586,7 +586,8 @@ class T:
                            "XDG_CONFIG_HOME": host.join(self.home, ".config")}
         # Endpoint settings, with "_top" settings before any section,
         # "_path" after the endpoint's URL, "_extra" as more sections,
-        # where {model} and {model2} are the scenario's model names, and
+        # where (in these and in "_top" and endpoint settings) {model}
+        # and {model2} are the scenario's model names, and
         # {nonce} its own part of a model name (evalmodel), and
         # any other "_name" as the section [name] ("_guard" in [guard],
         # "_tools" in [tools] and so on)
@@ -603,9 +604,15 @@ class T:
         ini.update(conf)
         self.serveurl = f"{host.url}/fake/serve"  # put up by fake_provider.STATE.served
         self.epurl = f"{host.url}/{path}"
-        body = "".join(f"{k} = {v}\n" for k, v in top.items())
+        def names(v):
+            # {model}, {model2} and {nonce} in a top or endpoint setting
+            for k, n in (("{model}", self.model), ("{model2}", self.model2),
+                         ("{nonce}", self.nonce)):
+                v = v.replace(k, n) if isinstance(v, str) else v
+            return v
+        body = "".join(f"{k} = {names(v)}\n" for k, v in top.items())
         body += f"[endpoint fake]\nurl = {host.url}/{path}\n" + "".join(
-            f"{k} = {v}\n" for k, v in ini.items())
+            f"{k} = {names(v)}\n" for k, v in ini.items())
         for name, settings in sections.items():
             body += f"[{name}]\n" + "".join(f"{k} = {v}\n" for k, v in settings.items())
         body += extra.format(model=self.model, model2=self.model2, nonce=self.nonce)
@@ -6207,6 +6214,47 @@ def compaction(t):
     t.check(again[len(last):] == [{"role": "assistant", "content": "All files read."},
                                   {"role": "user", "content": "again"}],
             f"then the rest: {again[len(last):]}")
+
+
+def compactor_check(t, by):
+    """sc_compaction's run, its one summary asked of model by."""
+    bigfiles(t, 8, 150)
+    r = t.run()
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    t.check(r.text() == "All files read.", f"text {r.text()!r}")
+    cps = r.all("compact")
+    t.check(len(cps) == 1 and cps[0]["kind"] == "summary", f"one summary: {cps}")
+    other = t.model2 if by == t.model else t.model
+    asked = fake_provider.STATE.log(by + "#compact")
+    never = fake_provider.STATE.log(other + "#compact")
+    t.check(len(asked) == 1 and not never,
+            f"summaries by {by}: {len(asked)}, by {other}: {len(never)}")
+    t.check(not t.requests(t.model2), "the second model chats not at all")
+
+
+@scenario(conf={**SMALL, "_top": {"compactor": "{model2}"}}, bound=25, alone=True)
+def compactor_general(t):
+    """The general compactor, a bare MODEL at the default endpoint,
+    summarizes for a model that names none (issue #120)."""
+    compactor_check(t, t.model2)
+
+
+@scenario(conf={**SMALL, "_top": {"compactor": "fake/{model}"},
+                "compactor": "{model2}"}, bound=25, alone=True)
+def compactor_endpoint(t):
+    """An [endpoint] compactor, MODEL at that endpoint, wins over the
+    general one."""
+    compactor_check(t, t.model2)
+
+
+@scenario(conf={**SMALL, "_top": {"compactor": "fake/{model2}"},
+                "compactor": "{model2}",
+                "_extra": "[model {model}]\ncompactor = own\n"},
+          bound=25, alone=True)
+def compactor_own(t):
+    """A model's compactor = own keeps its summaries on itself, over its
+    endpoint's and the general compactor."""
+    compactor_check(t, t.model)
 
 
 @scenario(conf=SMALL, bound=20, alone=True)

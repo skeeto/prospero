@@ -1619,6 +1619,11 @@ def sc_compaction(model, n, req):
         yield from real_answer(model, req, "All files read.")
 
 
+# sc_compaction's run, summarized by the second model or the first
+sc_compactor_general = sc_compactor_endpoint = sc_compactor_own = sc_compaction
+sc_compactor_general_b = sc_compactor_endpoint_b = sc_compactor_own_b = sc_plain
+
+
 def sc_mcp_compact_threshold(model, n, req):
     # sc_compaction's reads, then, compacted by then, an MCP call
     if n < 8:

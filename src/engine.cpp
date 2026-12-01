@@ -17650,15 +17650,27 @@ static b32 prune(Session *s, Arena scratch, i32 why)
     return 1;
 }
 
-// The compactor: [model] compactor, MODEL at the session's endpoint or
-// ENDPOINT/MODEL, else the session's own model.
+// The compactor, first set: [model] compactor, then its [endpoint]
+// compactor, each MODEL at the session's endpoint or ENDPOINT/MODEL;
+// then the general compactor, a bare MODEL at the default endpoint, as
+// for a new session's (issue #120). Else, or at "own", the session's
+// own model.
 static void compactor(Session *s, Arena scratch, Compact *cp)
 {
     Engine *e     = s->e;
     Str     own   = s->ep.name.len ? s->ep.name : s->ep.url;
     Str     mine  = epmodel(e, &scratch, own, s->model);
+    Str     at    = own;
     Str     spec  = trim(cfgget(e->cfg, "model", mine, "compactor", 0));
-    Target  t     = spec.len ? targetof(e, spec, own) : Target{own, s->model};
+    if (!spec.len && s->ep.name.len) {
+        spec = trim(cfgget(e->cfg, "endpoint", s->ep.name, "compactor", 0));
+    }
+    if (!spec.len) {
+        spec = trim(cfgget(e->cfg, "", "", "compactor", 0));
+        at   = cfgdefaults(e->cfg).endpoint;
+    }
+    spec = spec=="own" ? Str{} : spec;
+    Target  t     = spec.len ? targetof(e, spec, at) : Target{own, s->model};
     Str     which = t.which;
     Str     model = t.model;
     if (!endpointconf(e, &s->perm, which, &cp->ep)) {

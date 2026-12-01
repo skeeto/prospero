@@ -292,6 +292,10 @@ static CfgKey cfgschema[] = {
      "Role for new sessions you start, a [role] name or a built-in one "
      "(explore, general), picked at first in the new session dialog; by "
      "default none, the usual session"},
+    {"", "compactor", CFG_STRING, "", {}, {}, "general",
+     "Model that summarizes long conversations, ENDPOINT/MODEL or MODEL at "
+     "the endpoint above, for a model whose endpoint and own section name "
+     "none; by default the session's own model"},
 
     {"endpoint", "kind", CFG_ENUM, "openai", {},
      "openai anthropic responses chatgpt copilot builtin",
@@ -336,6 +340,11 @@ static CfgKey cfgschema[] = {
      "last repeating"},
     {"endpoint", "slow_retry_budget", CFG_SECONDS, "7200", {}, {}, "retries",
      "Seconds of slow retries before a turn gives up"},
+    {"endpoint", "compactor", CFG_STRING, "", {}, {}, "endpoint",
+     "Model that summarizes the long conversations of this endpoint's "
+     "models, MODEL or ENDPOINT/MODEL, for one whose section names none, "
+     "or own for the session's own model; by default the general "
+     "compactor, else the session's own model"},
     {"endpoint", "max_concurrent", CFG_INT, "", {}, {}, "capacity",
      "Most requests in flight at once, by default no limit"},
     {"endpoint", "max_models", CFG_INT, "", {}, {}, "capacity",
@@ -362,7 +371,8 @@ static CfgKey cfgschema[] = {
      "default Anthropic's list prices for its models"},
     {"model", "compactor", CFG_STRING, "", {}, {}, "model",
      "Model that summarizes long conversations, MODEL or ENDPOINT/MODEL, "
-     "by default this one"},
+     "or own for this one; by default its endpoint's compactor, else the "
+     "general one, else this one"},
     {"model", "titler", CFG_STRING, "", {}, {}, "model",
      "Model that titles a session after its first turn, MODEL or "
      "ENDPOINT/MODEL, by default this one on the conversation so far, or "
