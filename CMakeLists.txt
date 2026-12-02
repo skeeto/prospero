@@ -69,7 +69,6 @@ endif()
 add_library(prospero_core_flags INTERFACE)
 target_compile_options(prospero_core_flags INTERFACE
   -fno-exceptions -fno-rtti -fno-threadsafe-statics
-  -fno-asynchronous-unwind-tables
   -Wall -Wextra -Wconversion -Wno-sign-conversion
   -Wno-unused-parameter -Wno-unused-function
 )

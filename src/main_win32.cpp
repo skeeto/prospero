@@ -4749,13 +4749,13 @@ static uz probenap(Os *os, Arena scratch, i64 ms, b32 detach)
 // A crash says what it was on standard error before the process dies of
 // it, as it would anyway: a window launched from a console runs
 // detached, its standard error in gui.log, and this line is all its
-// launch can report of a crash (#74). A vectored handler, since built
-// without unwind tables (-fno-asynchronous-unwind-tables) no exception
-// unwinds past this program's frames to the top-level filter. It sees
-// every exception first, those that some code handles on purpose too,
-// so it speaks only for a fault inside this executable's own image,
-// where nothing handles one (no SEH here), and only once. It declines,
-// and the process ends with the exception's code, as without it.
+// launch can report of a crash (#74). A vectored handler, since it runs
+// before any frame-based dispatch and doesn't depend on that dispatch
+// reaching the top-level filter. It sees every exception first, those
+// that some code handles on purpose too, so it speaks only for a fault
+// inside this executable's own image, where nothing handles one (no SEH
+// here), and only once. It declines, and the process ends with the
+// exception's code, as without it.
 struct CrashRecord {
     u32          code;
     u32          flags;
