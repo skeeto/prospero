@@ -2089,6 +2089,27 @@ static Str questionsummary(Arena *a, ViewTool *t)
     return finish(&b);
 }
 
+// A permission ask's text: what it would do, and the nearest path for
+// one outside the workspace; once the user answers with a note, the
+// note, which the agent reads with the outcome (#121). Other answerers'
+// notes are reasons, which the ask's line says.
+static Str asktext(Arena *a, ViewTool *t)
+{
+    b32 note = t->note.len && t->by=="user";
+    Buf b(a, 64 + t->detail.len + t->hint.len + (note ? t->note.len : 0));
+    print(&b, t->detail);
+    if (t->hint.len) {
+        print(&b, "\nNearest path inside the workspace: ");
+        print(&b, t->hint);
+    }
+    if (note) {
+        print(&b, t->detail.len||t->hint.len ? Str("\n\n") : Str(""));
+        print(&b, t->answer==VASK_ALLOWED ? Str("Note: ") : Str("Instead: "));
+        print(&b, t->note);
+    }
+    return finish(&b);
+}
+
 static i32 findask(View *v, Str req)
 {
     for (iz i = v->msgs.len-1; i >= 0; i--) {
@@ -3239,22 +3260,16 @@ static b32 viewrecord(View *v, Arena scratch, EvRec *r)
         dropprov(v);
         Str detail = jsonstr(jsonget(j, "detail"));
         Str hint   = jsonstr(jsonget(j, "hint"));
-        Buf b(&scratch, detail.len + hint.len + 64);
-        print(&b, detail);
-        if (hint.len) {
-            print(&b, "\nNearest path inside the workspace: ");
-            print(&b, hint);
-        }
-        i32       i = addmsg(v, VIEW_ASK, finish(&b));
         ViewTool *t = alloc<ViewTool>(&v->aux);
+        t->detail   = clone(&v->aux, detail);
+        t->hint     = clone(&v->aux, hint);
+        i32       i = addmsg(v, VIEW_ASK, asktext(&scratch, t));
         t->req      = clone(&v->aux, jsonstr(jsonget(j, "req")));
         t->kind     = clone(&v->aux, jsonstr(jsonget(j, "kind")));
         t->call     = clone(&v->aux, jsonstr(jsonget(j, "call")));
         t->tool     = clone(&v->aux, jsonstr(jsonget(j, "tool")));
         t->use      = clone(&v->aux, jsonstr(jsonget(j, "use")));
         t->path     = clone(&v->aux, jsonstr(jsonget(j, "path")));
-        t->detail   = clone(&v->aux, detail);
-        t->hint     = clone(&v->aux, hint);
         t->deadline = jsonint(jsonget(j, "deadline"), r->ts);
         t->grant    = clone(&v->aux, jsonstr(jsonget(j, "always")));
         t->access   = clone(&v->aux, jsonstr(jsonget(j, "access")));
@@ -3303,6 +3318,8 @@ static b32 viewrecord(View *v, Arena scratch, EvRec *r)
             viewanswers(&v->aux, t, jsonget(j, "answers"));
             t->dflt = jsonflag(jsonget(j, "recommended"), 0);
             settext(v, m, questionsummary(&scratch, t), 0);
+        } else if (t->kind != "question") {
+            settext(v, m, asktext(&scratch, t), m->md);  // the user's note (#121)
         }
         m->ver++;
         v->topsdirty = 1;  // no more buttons
@@ -5230,6 +5247,13 @@ static void viewexport(Buf *b, View *v, Str sid, b32 think, b32 tools, b32 outpu
                          t->always                 ? Str(" (allowed always)") :
                          t->answer==VASK_ALLOWED ? Str(" (allowed)") :
                          t->answer==VASK_DENIED  ? Str(" (denied)")  : Str(""));
+                if (t->note.len && t->by=="user" && !t->qs.len) {
+                    print(b, t->answer==VASK_ALLOWED ? Str(", note: ") : Str(", instead: "));
+                    Str note = trim(t->note);  // whole, on this line
+                    for (iz i = 0; i < note.len; i++) {
+                        putbyte(b, note[i]=='\n' ? ' ' : note[i]);
+                    }
+                }
             } else if (t->status != VTOOL_OK) {
                 print(b, " (");
                 print(b, vtoolnames[t->status]);

@@ -551,6 +551,26 @@ static void test_view(Test *t)
         expect(t, "view.deniedopen", istr(&a, v->msgs[0].collapsed), "0");
     }
 
+    // Deny with note: the user's note stays in the ask's text, once
+    // however often the answer comes, and in the export (#121)
+    {
+        Arena a = perm;
+        View *v = testview(&a);
+        apply(v, a, R"({"sid":"s","seq":1,"ts":0,"ev":"assistant","turn":1,"attempt":1,"blocks":[)"
+                    R"({"t":"call","id":"c3","name":"write","args":"{\"path\":\"../y\",\"content\":\"a\"}"}]})");
+        apply(v, a, R"({"sid":"s","seq":2,"ts":0,"ev":"ask","req":"c3/ask","call":"c3","kind":"path",)"
+                    R"("tool":"write","path":"/x/y","detail":"outside","deadline":30000,"dflt":"deny"})");
+        Str ans = R"({"sid":"s","seq":3,"ts":0,"ev":"answer","req":"c3/ask","decision":"deny",)"
+                  R"("by":"user","note":"write it in /w instead"})";
+        apply(v, a, ans);
+        apply(v, a, ans);
+        expect(t, "view.denynote", v->msgs[1].text, "outside\n\nInstead: write it in /w instead");
+        Buf ex(&a, 4096);
+        viewexport(&ex, v, "s", 0, 1, 0);
+        expect(t, "view.denynote export",
+               istr(&a, find(finish(&ex), "(denied), instead: write it in /w instead\n")>=0), "1");
+    }
+
     // A command tool's call ([command]): its ask says what it would do
     // with the path; its tool.start's argv makes the row a shell row,
     // its command the program's base name and the words, and a link to
