@@ -708,6 +708,8 @@ struct View {
     b32             bypass;     // Bypass mode: nothing asked but plans
     Str             planpath;   // the plan file, once in plan mode
     i32             planver;    // bumped as the plan file may change
+    i32             planwrites; // the agent's writes to it, as far as
+                                //   its tool calls tell (planver's guess)
 
     // Liveness, from live and progress records (epoch ms)
     i32             state;      // LIVE_*
@@ -3237,6 +3239,7 @@ static b32 viewrecord(View *v, Arena scratch, EvRec *r)
         if (v->planpath.len && (t->name=="write" || t->name=="edit") &&
                 find(t->args, "plan.md")>=0) {
             v->planver++;  // perhaps the plan file
+            v->planwrites++;
         }
         // A call ends its ask, which after a crash has no answer
         for (iz i = v->msgs.len-1; i >= 0; i--) {

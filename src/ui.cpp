@@ -19267,6 +19267,68 @@ static void drawdialogs(Gui *g)
     drawlayoutdialogs(g);
 }
 
+// Panes whose tabs show what changed behind another tab (#122): a dot
+// in place of the close button, as ImGui marks a document unsaved, until
+// the pane is in front. What counts is what the pane is there to tell
+// of: messages, todo lists, jobs begun and ended, plans written. Not a
+// job's output, nor text streaming into a message already there.
+static b32 panetracked(i32 pane)
+{
+    return pane==PANE_TRANSCRIPT || pane==PANE_TODO || pane==PANE_PLAN ||
+           pane==PANE_JOBS;
+}
+
+// What pane shows of view v, as a signature, never 0.
+static u64 panesig(View *v, i32 pane)
+{
+    Hash64 h = {(u64)pane};
+    switch (pane) {
+    case PANE_TRANSCRIPT:
+        hashword(&h, (u64)v->msgs.len);
+        break;
+    case PANE_TODO:
+        for (iz i = 0; i < v->todos.len; i++) {
+            hashword(&h, (u64)v->todos[i].status);
+            hashbytes(&h, v->todos[i].content.data, v->todos[i].content.len);
+        }
+        hashword(&h, (u64)v->todos.len);
+        break;
+    case PANE_PLAN:
+        hashword(&h, (u64)v->planwrites);
+        break;
+    case PANE_JOBS:
+        for (iz i = 0; i < v->jobs.len; i++) {
+            hashword(&h, (u64)v->jobs[i].n);
+            hashword(&h, (u64)v->jobs[i].status);
+        }
+        hashword(&h, (u64)v->jobs.len);
+        break;
+    }
+    return hashfinal(&h) | 1;
+}
+
+// Whether pane, about to be drawn, changed since it was last drawn for
+// the session shown. What its view had as it was first shown here, or
+// replays as it opens, up to the record the open's reply named
+// (histseq), is no news: it sets what was seen. Another session's
+// changes wait for it to be shown, then mark. Its signature goes to sig
+// (0: not tracked), what is seen once it is drawn.
+static b32 paneunread(Gui *g, i32 pane, u64 *sig)
+{
+    GuiSession *s = g->sess;
+    View       *v = s ? s->view : 0;
+    *sig = 0;
+    if (!panetracked(pane) || !v || s->gone) {
+        return 0;
+    }
+    *sig = panesig(v, pane);
+    b32 history = s->openid || (s->histseq && v->lastseq<s->histseq);
+    if (history || !s->paneseen[pane]) {
+        s->paneseen[pane] = *sig;
+    }
+    return *sig != s->paneseen[pane];
+}
+
 // Begin a pane shown: its tab's close button hides it, until the View
 // menu shows it again. Returns whether its contents are visible. End
 // it with ImGui::End.
@@ -19352,11 +19414,21 @@ static b32 beginpane(Gui *g, i32 pane)
     if ((g->restored && ImGui::GetFrameCount()<=1) || g->layoutquiet) {
         flags |= ImGuiWindowFlags_NoFocusOnAppearing;
     }
+    u64 sig    = 0;
+    b32 unread = paneunread(g, pane, &sig);
+    if (unread) {
+        flags |= ImGuiWindowFlags_UnsavedDocument;  // its tab's dot
+    }
     bool open = 1;
     b32  vis  = ImGui::Begin(panenames[pane], &open, flags);
     if (!open) {
         setpane(g, pane, 0);
     }
+    if (vis && sig) {
+        g->sess->paneseen[pane] = sig;  // seen now
+    }
+    g->paneunread &= ~(1u << pane);
+    g->paneunread |= (u32)(unread && !vis) << pane;
     // What is drawn now is this pane's, which a deployment begun from it
     // notes (deploystart); and it was shown this frame (drawhosttoast)
     g->inpane = pane + 1;
@@ -19513,6 +19585,7 @@ static void dockwindows(Gui *g)
     drawdialogs(g);
     ImGui::End();
 
+    g->paneunread = 0;  // as each pane is drawn
     b32 *show = g->panes;
     if (show[PANE_SESSIONS]) {
         if (beginpane(g, PANE_SESSIONS)) {

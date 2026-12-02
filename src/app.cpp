@@ -720,6 +720,8 @@ struct GuiSession {
     b32          plantab;   // its plan is out in a Terminal tab of its
                             //   root (Edit plan), read again as the
                             //   editor is done (plantabsweep)
+    u64          paneseen[PANE_COUNT];  // each pane's content (panesig)
+                            //   as last drawn showing it, 0 if not yet
 };
 
 // A command awaiting its reply.
@@ -2172,6 +2174,8 @@ struct Gui {
     b32                pauses;
     b32                panes[PANE_COUNT];  // shown, as the View menu says
     i64                panedrawn[PANE_COUNT];  // total.frames when last drawn
+    u32                paneunread; // panes marked changed (beginpane)
+                                   //   and not in front, as bits
     i32                inpane;     // PANE_*+1 while drawing it, else 0
     // A failed connect, deployment or update (hostfailed), told in a
     // toast in the pane it began from, or the other where that is not
@@ -15862,6 +15866,8 @@ enum : i32 {
                       // "BEGINNING|PART" begins so and has that part
     CHK_PLANTAB,      // the plan waiting is out in a Terminal tab (Edit
                       // plan), Approve held, the window's editor idle
+    CHK_UNREAD,       // the panes marked changed, their tabs' dots, are
+                      // those text names, comma-separated (#122)
     CHK_COUNT,
 };
 
@@ -16221,6 +16227,7 @@ static Str chknames[] = {
     "the session remembered is shown",
     "the latest note begins as said",
     "the plan waiting is out in a Terminal tab, Approve held",
+    "the tabs marked changed are those said",
 };
 static_assert(countof(chknames) == CHK_COUNT);
 
@@ -17747,9 +17754,21 @@ static DriveOp m3ops[] = {
     // Background jobs: one done, one printing, its output drawn only
     // while the Jobs tab shows it, and a few times a second at most,
     // then killed from the panel, whose end brings the agent back by
-    // itself
+    // itself. Begun behind Log, they mark the Jobs tab, which showing
+    // clears (#122)
+    {OP_MOVE, T_LOGTAB, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_UNREAD, 0, 0, 0, ""},
     {OP_PROMPT, 0, 0, 0, 0, "Start background jobs."},
     {OP_WAIT, W_JOBS, 0, 0, 10000, ""},
+    {OP_MOVE, T_EMPTY, 0, 0, 300, ""},  // the dot, not the X a hover shows
+    {OP_CHECK, CHK_UNREAD, 0, 0, 0, "Jobs"},
+    {OP_SHOT, 0, 0, 0, 300, "10-jobs-unread"},
+    {OP_MOVE, T_JOBSTAB, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_UNREAD, 0, 0, 0, ""},
     {OP_CHECK, CHK_JOBS, 0, 0, 0, ""},
     {OP_SHOT, 0, 0, 0, 300, "10-jobs"},
     {OP_MARK, 0, 0, 0, 5000, ""},
@@ -26005,6 +26024,39 @@ static b32 tabselected(char const *name)
     return w && w->DockTabIsVisible;
 }
 
+// CHK_UNREAD: the panes marked changed (beginpane) are just those the
+// comma-separated names say, each one's dock tab drawn with its dot.
+static b32 unreadcheck(Gui *g, Arena scratch, Str names)
+{
+    u32 want = 0;
+    for (Cut c = {names, names, names.len>0}; c.ok;) {
+        c = cut(c.tail, ',');
+        for (i32 i = 0; i < PANE_COUNT; i++) {
+            want |= (u32)(c.head == inistr(panenames[i])) << i;
+        }
+    }
+    b32 ok = g->paneunread == want;
+    for (i32 i = 0; ok && i < PANE_COUNT; i++) {
+        ImGuiWindow  *w   = ImGui::FindWindowByName(panenames[i]);
+        ImGuiTabBar  *b   = w && w->DockNode ? w->DockNode->TabBar : 0;
+        ImGuiTabItem *t   = b ? ImGui::TabBarFindTabByID(b, w->TabId) : 0;
+        b32           dot = t && (t->Flags & ImGuiTabItemFlags_UnsavedDocument);
+        ok = dot == (b32)(want>>i & 1);
+    }
+    if (!ok) {
+        Buf b(&scratch, 256);
+        print(&b, "drive: tabs marked changed:");
+        for (i32 i = 0; i < PANE_COUNT; i++) {
+            if (g->paneunread>>i & 1) {
+                putbyte(&b, ' ');
+                print(&b, inistr(panenames[i]));
+            }
+        }
+        guilog(g, finish(&b));
+    }
+    return ok;
+}
+
 // The dock node a pane is in, or is to join when shown.
 static ImGuiID panedock(i32 pane)
 {
@@ -29959,6 +30011,8 @@ static b32 drivecheck(Gui *g, i32 chk)
         return g->sess && g->sess->plantab && !g->edproc && k>=0 &&
                planediting(g, g->sess, v->msgs[k].tool->req);
     }
+    case CHK_UNREAD:
+        return unreadcheck(g, g->frame, g->ops[g->drivepc-1].text);
     case CHK_PLANPLAIN:
         return g->sess && g->edsess==g->sess && g->edplan && g->edproc &&
                !g->edreq.len && planask(v)<0;

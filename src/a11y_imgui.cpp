@@ -270,6 +270,10 @@ void ImGuiTestEngineHook_ItemInfo(ImGuiContext *ctx, ImGuiID id, char const *lab
         it->role    = AX_TAB;
         it->actions = AXA_PRESS;
         it->state  |= bar->SelectedTabId==id ? (u32)AXS_SELECTED : 0;
+        ImGuiTabItem *tab = ImGui::TabBarFindTabByID(bar, id);
+        if (tab->Window && (tab->Flags & ImGuiTabItemFlags_UnsavedDocument)) {
+            it->help = "Changed since last shown";  // a pane's dot (#122)
+        }
     } else if (inmenu) {
         it->role    = AX_MENUITEM;
         it->actions = AXA_PRESS;
