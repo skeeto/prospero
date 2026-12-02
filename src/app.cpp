@@ -722,6 +722,8 @@ struct GuiSession {
                             //   editor is done (plantabsweep)
     u64          paneseen[PANE_COUNT];  // each pane's content (panesig)
                             //   as last drawn showing it, 0 if not yet
+    i64         *seen;      // its entry in Gui.seenacts, once looked up
+    b32          boldrow;   // its row was last drawn unread, in bold
 };
 
 // A command awaiting its reply.
@@ -1769,6 +1771,10 @@ struct Gui {
     Map<b32>          *folds;      // the user's fold choices (sidebar.cpp)
     Slice<Str>         groups;     // the groups' order, empty ones included
     b32                sidedirty;  // folds or groups changed: kept with the layout
+    Map<i64>          *seenacts;   // each root's lastact as of when its
+                                   //   Transcript was last in front
+                                   //   (sessunread), by seenkey, kept
+                                   //   with the layout; 0 for none
     i32                sidesort;   // SIDESORT_*: the sidebar's order, kept with the layout
     i32                sideview;   // SIDEVIEW_*: and what it is under, likewise
     i64                sideframe;  // the frame the sidebar last drew, to tell
@@ -2606,6 +2612,49 @@ static GuiSession *findlocal(Gui *g, Str sid)
         }
     }
     return 0;
+}
+
+// A session's entry in seenacts, made if make, else null if none. Its
+// key is its sid, and a remote's host's name after a ':' (a sid has no
+// ':'), cut at 256 bytes; a local host's name is a pid, a run's, so a
+// session moved to the background keeps its entry. Built on the stack:
+// callers hold copies of the frame.
+static i64 *seenslot(Gui *g, GuiSession *s, b32 make)
+{
+    if (s->seen) {
+        return s->seen;
+    }
+    u8 buf[256];
+    iz n = 0;
+    for (iz i = 0; i<s->sid.len && n<countof(buf); i++) {
+        buf[n++] = s->sid[i];
+    }
+    if (s->host->kind==GH_REMOTE && n<countof(buf)) {
+        buf[n++] = ':';
+        for (iz i = 0; i<s->host->name.len && n<countof(buf); i++) {
+            buf[n++] = s->host->name[i];
+        }
+    }
+    Str  key = {buf, n};
+    i64 *p   = upsert(&g->seenacts, key, (Arena *)0);
+    if (!p && make) {
+        p = upsert(&g->seenacts, clone(&g->perm, key), &g->perm);
+    }
+    s->seen = p;
+    return p;
+}
+
+// A root first known here, with no entry kept: as it is now is read.
+static void seenbase(Gui *g, GuiSession *s)
+{
+    if (s->parent.len || !s->lastact) {
+        return;  // a subagent, never unread, or no activity known yet
+    }
+    i64 *seen = seenslot(g, s, 1);
+    if (!*seen) {
+        *seen        = s->lastact;
+        g->sidedirty = 1;
+    }
 }
 
 static GuiSession *addsess(Gui *g, GuiHost *h, Str sid)
@@ -5915,6 +5964,7 @@ static void onsessions(Gui *g, GuiHost *h, Json *j)
         s->mtime  = jsonint(jsonget(e, "mtime"), 0);
         i64 act   = jsonint(jsonget(e, "lastact"), 0);  // an older engine's: none
         s->lastact = act>s->lastact ? act : s->lastact;
+        seenbase(g, s);
         s->jobs   = jsonint(jsonget(e, "jobs"), 0);
         s->locked = jsonint(jsonget(e, "locked"), 0) != 0;
         s->state  = livestate(state);
@@ -10907,6 +10957,11 @@ static void sessgone(Gui *g, GuiSession *s)
 {
     s->gone   = 1;
     s->listed = 0;
+    i64 *seen = seenslot(g, s, 0);
+    if (seen && *seen) {
+        *seen        = 0;  // deleted: kept no longer
+        g->sidedirty = 1;
+    }
     imgdrop(g, s);
     attachclear(g, s);
     mentionidxdrop(g, s);  // its 16 MiB of file list must not outlive it
@@ -14093,6 +14148,8 @@ static void saveini(Gui *g, b32 last)
 //   Group=Work
 //   Folded=g:Work
 //   Opened=a
+//   Seen=1763100000000,20261114-101500-ab12
+//   Seen=1763100000000,20261114-102000-cd34:box
 //   [Prospero][Help]
 //   Page=plan
 //   [Prospero][Files]
@@ -14114,7 +14171,9 @@ static void saveini(Gui *g, b32 last)
 // window's place is fitted to the displays as they are (place.cpp). The
 // sidebar keeps its groups' order, empty ones included, and each fold
 // the user chose by its key (sidebar.cpp), folded or opened, and its
-// order, written only when not the default, recent activity. Help keeps
+// order, written only when not the default, recent activity, and for
+// each root its latest activity as of when its Transcript was last in
+// front (sessunread), by sid and a remote's host, for 90 days. Help keeps
 // its topic by name (help.cpp), an unknown one the first. Files keeps
 // each root's tabs (fileset.cpp's filekeepline): a Root line, the
 // window's own (none), a session's here, or a remote's by sid and its
@@ -14180,6 +14239,12 @@ static void iniline(ImGuiContext *, ImGuiSettingsHandler *h, void *entry, char c
             g->sidedirty = 0;  // as the file has it
         } else if ((kv.head=="Folded" || kv.head=="Opened") && kv.tail.len) {
             *upsert(&g->folds, clone(&g->perm, kv.tail), &g->perm) = kv.head == "Folded";
+        } else if (kv.head == "Seen") {
+            Cut ms = cut(kv.tail, ',');
+            Int at = parseint(ms.head);
+            if (ms.ok && at.ok && at.val>0 && ms.tail.len) {
+                *upsert(&g->seenacts, clone(&g->perm, ms.tail), &g->perm) = at.val;
+            }
         }
         return;
     } else if (entry == (void *)1) {
@@ -14223,6 +14288,24 @@ static void inifolds(ImGuiTextBuffer *out, Map<b32> *m)
     }
 }
 
+// Seen lines, of the entries less than SEEN_KEEP old: an older one's
+// session is read once it is known again, or gone.
+enum : i64 { SEEN_KEEP = 90LL*24*60*60*1000 };  // ms
+static void iniseen(ImGuiTextBuffer *out, Map<i64> *m, i64 since)
+{
+    if (!m) {
+        return;
+    }
+    if (m->val > since) {
+        out->appendf("Seen=%lld,", (long long)m->val);
+        out->append((char *)m->key.data, (char *)m->key.data + m->key.len);
+        out->append("\n");
+    }
+    for (i32 i = 0; i < 4; i++) {
+        iniseen(out, m->child[i], since);
+    }
+}
+
 static void iniwrite(ImGuiContext *, ImGuiSettingsHandler *h, ImGuiTextBuffer *out)
 {
     Gui *g = (Gui *)h->UserData;
@@ -14239,7 +14322,7 @@ static void iniwrite(ImGuiContext *, ImGuiSettingsHandler *h, ImGuiTextBuffer *o
         out->appendf("Maximized=%d\n", w->max ? 1 : 0);
         out->appendf("Fullscreen=%d\n\n", w->full ? 1 : 0);
     }
-    if (g->groups.len || g->folds || g->sidesort || g->sideview) {
+    if (g->groups.len || g->folds || g->seenacts || g->sidesort || g->sideview) {
         out->append("[Prospero][Sidebar]\n");
         if (g->sidesort == SIDESORT_CREATED) {
             out->append("Sort=created\n");
@@ -14254,6 +14337,7 @@ static void iniwrite(ImGuiContext *, ImGuiSettingsHandler *h, ImGuiTextBuffer *o
             out->append("\n");
         }
         inifolds(out, g->folds);
+        iniseen(out, g->seenacts, os_time(g->os) - SEEN_KEEP);
         out->append("\n");
     }
     if (g->helppage) {
@@ -15868,6 +15952,8 @@ enum : i32 {
                       // plan), Approve held, the window's editor idle
     CHK_UNREAD,       // the panes marked changed, their tabs' dots, are
                       // those text names, comma-separated (#122)
+    CHK_SESSUNREAD,   // the checklist's session is unread, its row drawn
+                      // in bold, as dx says: 1 it is, 0 not
     CHK_COUNT,
 };
 
@@ -16228,6 +16314,7 @@ static Str chknames[] = {
     "the latest note begins as said",
     "the plan waiting is out in a Terminal tab, Approve held",
     "the tabs marked changed are those said",
+    "the session is unread, in bold, or not, as said",
 };
 static_assert(countof(chknames) == CHK_COUNT);
 
@@ -17819,6 +17906,20 @@ static DriveOp m3ops[] = {
     {OP_UP, 0, 0, 0, 500, ""},
     {OP_CHECK, CHK_PARENTSHOWN, 0, 0, 0, ""},
     {OP_WAIT, W_SAID, 0, 0, 20000, "Done, while the side chat waited."},
+    // A turn that ends while no session is shown leaves its session's
+    // row in bold, unread, until its Transcript is in front again
+    {OP_CHECK, CHK_SESSUNREAD, 0, 0, 0, ""},
+    {OP_PROMPT, 0, 0, 0, 100, "Ask on the side once more."},
+    {OP_WAIT, W_TOOL, 0, 0, 10000, ""},
+    {OP_NOSESS, 0, 0, 0, 300, ""},
+    {OP_CHECK, CHK_SESSUNREAD, 0, 0, 0, ""},
+    {OP_WAIT, W_ALLIDLE, 0, 0, 20000, ""},
+    {OP_MOVE, T_EMPTY, 0, 0, 300, ""},
+    {OP_CHECK, CHK_SESSUNREAD, 1, 0, 0, ""},
+    {OP_CHECK, CHK_SIDEINI, 0, 0, 0, "\nSeen="},  // kept for the next run
+    {OP_SHOT, 0, 0, 0, 300, "10b-unread"},
+    {OP_MAIN, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_SESSUNREAD, 0, 0, 0, ""},
     // Run in background: a long command's row offers it, and Cmd+B in
     // the transcript moves the command to a job, the agent going on at
     // once; the job's end brings the agent back by itself
@@ -30013,6 +30114,11 @@ static b32 drivecheck(Gui *g, i32 chk)
     }
     case CHK_UNREAD:
         return unreadcheck(g, g->frame, g->ops[g->drivepc-1].text);
+    case CHK_SESSUNREAD: {
+        GuiSession *s    = g->drivemain;
+        b32         want = g->ops[g->drivepc-1].dx != 0;
+        return s && sessunread(g, s)==want && s->boldrow==want;
+    }
     case CHK_PLANPLAIN:
         return g->sess && g->edsess==g->sess && g->edplan && g->edproc &&
                !g->edreq.len && planask(v)<0;

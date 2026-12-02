@@ -8676,6 +8676,42 @@ static Str sessside(GuiSession *s)
     return s->view && s->view->sideof.len ? s->view->sideof : s->sideof;
 }
 
+// The shown session's Transcript is in front: its activity so far is
+// seen (sessunread). Subagents keep no entry.
+static void sessseen(Gui *g, GuiSession *s)
+{
+    if (!s || s->gone || sessparent(s).len || !s->lastact) {
+        return;
+    }
+    i64 *seen = seenslot(g, s, 1);
+    if (*seen < s->lastact) {
+        *seen        = s->lastact;
+        g->sidedirty = 1;
+    }
+}
+
+// Whether a root or side chat had activity (lastact: a message from the
+// user, a turn begun or ended) since its Transcript was last in front
+// here, as its row shows in bold. Known for the first time, it is read
+// (seenbase). Subagents never are: what they do comes back to their
+// parent. The one shown, its Transcript in front last frame, is seen
+// already, though the Transcript is drawn after the sidebar.
+static b32 sessunread(Gui *g, GuiSession *s)
+{
+    if (s->gone || sessparent(s).len || !s->lastact) {
+        return 0;
+    }
+    if (s==g->sess && g->panedrawn[PANE_TRANSCRIPT]>=g->total.frames-1) {
+        sessseen(g, s);
+    }
+    i64 *seen = seenslot(g, s, 1);
+    if (!*seen) {
+        *seen        = s->lastact;
+        g->sidedirty = 1;
+    }
+    return s->lastact > *seen;
+}
+
 // The session another shows under in the sidebar: a subagent's parent,
 // a side chat's original while in its group and archived with it, as
 // the sidebar would place it anyway (sidebar.cpp). Only there: a side
@@ -10719,7 +10755,11 @@ static void drawsessrow(Gui *g, Arena a, SideRow *r, GuiSession *s, b32 *other, 
             }
         }
     }
+    b32 unread = !r->trashed && sessunread(g, s);
     axname(g, sesstitle(s));
+    if (unread) {
+        axtip("Unread: active since last shown");
+    }
     axselected(g, g->pickn ? s->picked : sel);
     // Its title line, as tools find it: Voice Access numbers a row
     // only about a line tall (the headings' height)
@@ -10855,7 +10895,8 @@ static void drawsessrow(Gui *g, Arena a, SideRow *r, GuiSession *s, b32 *other, 
     f32 x = dx + 11*sc;
 
     Pen t = {dl, &g->fonts, x, p.y + 2*sc, p.x + w - boxw, g->fonts.size};
-    pen(&t, sesstitle(s), 0, g->pal->text);
+    pen(&t, sesstitle(s), unread ? STYLE_BOLD : 0, g->pal->text);
+    s->boldrow = unread;
     if (r->folded) {
         Buf k(&a, 32);
         print(&k, "  +");
@@ -19426,6 +19467,9 @@ static b32 beginpane(Gui *g, i32 pane)
     }
     if (vis && sig) {
         g->sess->paneseen[pane] = sig;  // seen now
+    }
+    if (vis && pane==PANE_TRANSCRIPT) {
+        sessseen(g, g->sess);
     }
     g->paneunread &= ~(1u << pane);
     g->paneunread |= (u32)(unread && !vis) << pane;
