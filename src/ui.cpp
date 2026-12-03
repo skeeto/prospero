@@ -13307,6 +13307,7 @@ static void drawpathask(Gui *g, Arena scratch, PathAsk *pa, char const *pid, cha
         itemnamed(g, concat(&a, nm, " ok"));
         ImGui::SameLine();
         b32 cancel = ImGui::Button("Cancel", v2(120*sc, 0)) || ImGui::Shortcut(ImGuiKey_Escape);
+        itemnamed(g, concat(&a, nm, " cancel"));
         if (ok && openfile) {
             if (!checking) {  // else the answer comes first
                 pa->err = fileaskok(g, a, trim({(u8 *)pa->buf, (iz)__builtin_strlen(pa->buf)}));

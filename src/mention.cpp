@@ -503,9 +503,6 @@ static void mentionfillsrc(Arena *a, Gui *g, GuiSession *s, Str query, MentionSr
     if (!root.len) {
         src->status = "this session has no folder to list";
         return;
-    } else if (sessnofolder(s)) {
-        src->status = "this session has no folder of its own";
-        return;
     } else if (!s->host || !hostlists(s->host)) {
         src->status = "this host cannot list folders";
         return;

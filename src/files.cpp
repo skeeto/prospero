@@ -2407,7 +2407,7 @@ static void fileaskopen(Gui *g, Arena scratch)
     Arena       a = scratch;
     GuiSession *s = g->sess;
     Str         at = "~/";
-    if (s && termcwd(s).len && !sessnofolder(s)) {
+    if (s && termcwd(s).len) {  // a No folder session's too: its work/
         Str cwd = homeshow(&a, s->host, termcwd(s));
         b32 sep = cwd.len && issep(cwd[cwd.len-1], hostwin(s->host));
         at = sep ? cwd : concat(&a, cwd, hostwin(s->host) ? Str("\\") : Str("/"));
@@ -2431,15 +2431,16 @@ static void fileaskopen(Gui *g, Arena scratch)
 
 // A path typed in Open file, maybe with a line or range after it
 // (path:N, path:A-B), as fileref takes it: the file's path resolved
-// against the shown session's folder, else why not, its first letter
-// a capital, for the modal.
+// against the shown session's folder (a No folder session's work/,
+// where its field starts and its links resolve), else why not, its
+// first letter a capital, for the modal.
 static FilePath fileasked(Gui *g, Arena *a, Str text, FileRef *ref)
 {
     GuiSession *s    = g->sess;
     GuiHost    *far  = filehost(g, g->fask.host);
     GuiHost    *h    = far ? far : g->main;
     b32         win  = far ? hostwin(far) : (b32)HOST_WINDOWS;
-    Str         base = s && !sessnofolder(s) && (!far || s->host==far) ? termcwd(s) : Str{};
+    Str         base = s && (!far || s->host==far) ? termcwd(s) : Str{};
     *ref = fileref(a, text);
     FilePath p = text.len ? filepath(a, *ref, base, h ? h->home : Str{}, win, 0)
                           : FilePath{{}, "type a path"};

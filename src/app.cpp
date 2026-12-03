@@ -23908,6 +23908,27 @@ static DriveOp launchops[] = {
     {OP_CHECK, CHK_NOFOLDER, 0, 0, 0, ""},
     {OP_TEXT, 0, 0, 0, 300, "straight away"},
     {OP_CHECK, CHK_NEWTYPED, 0, 0, 0, "straight away"},
+    // Its work/ is its folder: '@' indexes it, and Open file starts
+    // there, not at ~/ (#126)
+    {OP_TEXT, 0, 0, 0, 120, " "},
+    {OP_TEXT, 0, 0, 0, 120, "@"},
+    {OP_WAIT, W_FSIDLE, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_MENTIONKIND, 0, 0, 0, "index"},
+    {OP_KEYDOWN, 0, GKEY_ESCAPE, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_ESCAPE, 0, 300, ""},
+    {OP_KEYDOWN, 0, GKEY_BACKSPACE, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_BACKSPACE, 0, 50, ""},
+    {OP_KEYDOWN, 0, GKEY_BACKSPACE, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_BACKSPACE, 0, 300, ""},
+    {OP_CHECK, CHK_NEWTYPED, 0, 0, 0, "straight away"},
+    CMDKEY(GKEY_O, 500),
+    {OP_CHECK, CHK_MODAL, 0, 0, 0, ""},
+    {OP_CHECK, CHK_FILEASKFIELD, 0, 0, 0, "/work/"},
+    // Cancel, as Esc first closes the field's list of work/
+    {OP_MOVE, T_NAMED, 0, 0, 100, "openfile cancel"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_NOMODAL, 0, 0, 0, ""},
     // The directory's completion, in a tree tests/gui.py made: a path
     // typed in part lists the folders it picks, not dot folders nor
     // files; Tab completes the first; Esc closes the list, not the
