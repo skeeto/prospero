@@ -101,13 +101,17 @@ agent recommends marked **Recommended** and already picked:
 - **Other** takes an answer in your own words: typing in it picks it.
 - The note below the questions goes to the agent with your answers.
 - **Submit answers** sends them, once every question has one.
-- **Skip** answers none: the agent goes with its recommendations, or
-  with your note instead, if you wrote one.
+- **Skip** answers none: the agent goes with its recommendations.
+  Once the note has text it reads **Send note instead**, and the agent
+  goes by your note instead.
 
 A message you send from the prompt box while they wait does not skip
 them: it waits below the card, marked "Next step", and the agent reads
-it with your answers. To skip the questions in favor of a message,
-write it in the note and click **Skip**. A notification tells of the questions while you look elsewhere (`[ui]
+it with your answers. To set the questions aside, say when they rest on
+an assumption you want to correct first, write the correction in the
+note and click **Send note instead**, or send it from the prompt box
+and then click **Skip**: either way the agent reads your words in place
+of its recommendations. A notification tells of the questions while you look elsewhere (`[ui]
 notify`). In Plan mode they wait for you with no countdown, as you
 mean to review a plan soon. Otherwise they are skipped after `[guard]
 question_timeout` (300 seconds, or no limit at 0), with the agent

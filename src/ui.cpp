@@ -2744,7 +2744,7 @@ static f32 questionform(Gui *g, GuiSession *s, ViewMsg *m, f32 width, b32 draw,
         y += frame + 4*sc;
     }
 
-    // A note for the agent, then Submit and Skip
+    // A note for the agent, then Submit and Skip (or Send note instead)
     y += gap;
     if (draw) {
         ImGui::SetCursorScreenPos(v2(o.x, o.y+y));
@@ -2771,15 +2771,21 @@ static f32 questionform(Gui *g, GuiSession *s, ViewMsg *m, f32 width, b32 draw,
         if (latest) itemrect(g, RECT_ALLOW);
         whytip(f->sent ? Str("Sent: waiting for the agent") :
                need.len ? need : Str("Send your answers to the agent"));
+        // With a note, Skip sends it in place of answers, which the agent
+        // goes by instead of its recommendations (#127): it says so
+        b32 noted = trim(Str{(u8 *)f->note, (iz)__builtin_strlen(f->note)}).len > 0;
         ImGui::SameLine();
         ImGui::BeginDisabled(off);
-        if (ImGui::Button("Skip")) {
+        if (ImGui::Button(noted ? "Send note instead###qskip" : "Skip###qskip")) {
             guianswerq(g, s, t, f, 1);
         }
         ImGui::EndDisabled();
         if (latest) itemrect(g, RECT_DENY);
-        itemtip("Answer none of them: the agent goes with its "
-                              "recommendations, or with your note instead");
+        itemtip("%s", noted ? "Answer none of them: the agent reads your note "
+                              "instead, and does not assume its recommendations"
+                            : "Answer none of them: the agent goes with its "
+                              "recommendations. To correct the questions instead, "
+                              "write a note, or send a message and then skip");
     }
     y += frame;
     if (draw) {

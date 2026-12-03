@@ -2835,7 +2835,7 @@ def sc_question(model, n, req):
 
 sc_question_answer = sc_question_default = sc_question_skip = sc_question
 sc_question_invalid = sc_question_args = sc_question_steer = sc_question
-sc_question_steer_first = sc_question
+sc_question_steer_first = sc_question_steer_skip = sc_question
 sc_question_cancel = sc_question_close = sc_question_bypass = sc_question
 sc_question_switch = sc_question_switch_b = sc_question_offered = sc_question
 sc_question_reopen = sc_question_fork = sc_question_gui = sc_question

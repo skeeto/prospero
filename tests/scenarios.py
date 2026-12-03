@@ -15051,6 +15051,47 @@ def question_steer_first(t):
 
 
 @scenario(bound=10)
+def question_steer_skip(t):
+    """A skip with a message waiting sets the questions aside for that
+    message (#127): the agent is not told to go with its recommendations,
+    nor not to ask again, and reads the message next. With a note too,
+    the note, and word of the message."""
+    h = t.headless()
+    try:
+        sid, ask = questioned(t, h)
+        h.call("steer", sid=sid, text="Stop.")
+        time.sleep(0.5)
+        r = h.call("answer", sid=sid, req=ask["req"], decision="deny")
+        t.check(r.get("ok") == 1, f"skipped: {r}")
+        ended(h, sid, 1)
+        te = h.all("tool.end", sid)[-1]
+        t.check(te["status"] == "denied" and "sent a message" in te["text"] and
+                "go by it, not by your recommended options" in te["text"] and
+                "go with your recommended" not in te["text"] and
+                "Do not ask these again" not in te["text"], f"set aside: {te}")
+        msgs = t.requests()[-1]["body"]["messages"]
+        t.check(msgs[-2]["role"] == "tool" and "sent a message" in str(msgs[-2]["content"]) and
+                msgs[-1]["role"] == "user" and msgs[-1]["content"] == "Stop.",
+                f"the skip, then the message: {msgs[-2:]}")
+        t.check(lastsaid(h, sid) == "Stopped.", f"said {lastsaid(h, sid)}")
+
+        h.send("prompt", sid=sid, text="Ask me.")
+        ask = h.wait(lambda e: e.get("ev") == "ask" and e.get("sid") == sid and
+                     e["seq"] > ask["seq"])
+        h.call("steer", sid=sid, text="Stop.")
+        time.sleep(0.5)
+        h.call("answer", sid=sid, req=ask["req"], decision="deny", note="Use MySQL.")
+        ended(h, sid, 2)
+        te = h.all("tool.end", sid)[-1]
+        t.check(te["status"] == "denied" and te["text"] == "The user skipped your "
+                "questions, and wrote instead: Use MySQL.\n\nA message from them "
+                "follows these results: read it too.", f"with a note: {te}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=10)
 def question_cancel(t):
     h = t.headless()
     try:

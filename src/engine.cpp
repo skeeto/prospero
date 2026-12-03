@@ -5722,9 +5722,12 @@ static void planresolve(Session *s, Arena scratch, b32 allow, i32 by, Str note,
 }
 
 // The result of ask_user, as the agent reads it: the answers to qs (qa,
-// for an allow), or why there are none. A cancel has its own.
+// for an allow), or why there are none. A cancel has its own. A skip
+// with a steer waiting (steered), which the agent reads next, sets the
+// questions aside for it rather than taking the recommendations: the
+// user's way to say "not these" (#127).
 static Str questiontext(Arena *a, Slice<AskQuestion> qs, QAnswers *qa,
-                        b32 allow, i32 by, Str note)
+                        b32 allow, i32 by, Str note, b32 steered)
 {
     iz cap = 512 + note.len;
     for (iz i = 0; i < qs.len; i++) {
@@ -5750,6 +5753,18 @@ static Str questiontext(Arena *a, Slice<AskQuestion> qs, QAnswers *qa,
                 print(&b, "The user skipped your questions, and wrote "
                           "instead: ");
                 print(&b, note);
+                if (steered) {
+                    print(&b, "\n\nA message from them follows these "
+                              "results: read it too.");
+                }
+                break;
+            }
+            if (steered) {
+                print(&b, "The user skipped your questions and sent a "
+                          "message, which follows these results. Read it "
+                          "before going on: it may correct what your "
+                          "questions assumed, so go by it, not by your "
+                          "recommended options.");
                 break;
             }
             print(&b, "The user skipped your questions: ");
@@ -5816,7 +5831,8 @@ static void questionresolve(Session *s, Arena scratch, b32 allow, i32 by,
                 0, 0, {}, 0);
         return;
     }
-    Str text = questiontext(&scratch, args.questions, qa, allow, by, note);
+    Str text = questiontext(&scratch, args.questions, qa, allow, by, note,
+                            s->steers.len > 0);
     toolend(s, scratch, allow ? Str("ok") : Str("denied"), text, 0, 0, {}, 0);
 }
 

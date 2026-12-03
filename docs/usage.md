@@ -403,6 +403,10 @@ most often while planning: one card shows up to four questions, each
 with a few options, the recommended one marked and picked, and a field
 for an answer in your own words, then a note, Submit answers and Skip.
 A skip, or nobody there to answer, has the agent go with its
+recommendations. To set the questions aside instead, when they rest on
+an assumption you would rather correct, write a note (Skip becomes Send
+note instead), or send a message, which waits behind the questions,
+and then skip: the agent reads the note or the message in place of its
 recommendations. In Plan mode the questions wait with no countdown;
 otherwise they are skipped after `[guard] question_timeout` (300 s;
 0 for no limit), a countdown that starts over whenever you work on the card. A
