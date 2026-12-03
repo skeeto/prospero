@@ -378,7 +378,10 @@ planning took but has the agent read again what it needs (a card says
 so in the transcript). Keep
 planning puts the keyboard in the prompt box, from which anything sent
 while the plan waits keeps planning (the ask denied, the message read
-right after it as a steer). `[plan] prompt` and `prompt_file` add the
+right after it as a steer). With a message in the box, the Approve
+buttons read Approve with message: the message is sent first, then the
+plan approved, and the agent reads it right after the approval (after
+the checkpoint, with a clean context). `[plan] prompt` and `prompt_file` add the
 user's own instructions to plan mode's rules, for the root agent. Edit plan opens the plan file in the editor
 (as Ctrl+G does a draft), on this computer or, in an editor that
 reaches it over ssh, on an ssh remote (read again there once the

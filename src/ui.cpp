@@ -2791,6 +2791,10 @@ static f32 questionform(Gui *g, GuiSession *s, ViewMsg *m, f32 width, b32 draw,
     return y;
 }
 
+enum { DRAFT_NONE, DRAFT_MSG, DRAFT_OTHER, DRAFT_WAIT };
+static i32  draftkind(GuiSession *);
+static void promptsend(Gui *, Arena, GuiSession *, Str, Str);
+
 // An open ask's buttons, below its text. Always, where the ask offers
 // it and the host's engine can take it, stands apart from Allow, past a
 // rule, so that neither is pressed for the other.
@@ -2804,37 +2808,82 @@ static void drawaskbuttons(Gui *g, GuiSession *s, ViewMsg *m, b32 latest)
         b32 enter   = t->kind == "plan.enter";
         b32 editing = !enter && planediting(g, s, t->req);
         b32 reading = !enter && planreading(g, s, t->req);
+        // A message in the Prompt goes with the approval, sent first and
+        // read with it (#46), as Send's goes with Keep planning: unless
+        // it is a command or a skill, which stays in the box. Not while
+        // the Prompt's text is out in the editor (Ctrl+G), nor while a
+        // message with attachments is still on its way (keepreq). Only
+        // where Send could send (drawprompt's can): else a plain
+        // approval, which leaves the draft be rather than lose it.
+        b32 cansend = s==g->sess && s->view && !s->readonly && !g->quitting &&
+                      (hostlive(g, s) || g->enginekind==ENGINE_FAKE);
+        i32 dk      = enter || !cansend ? DRAFT_NONE : draftkind(s);
+        b32 drafted = g->edsess==s && !g->edplan;
+        b32 with    = dk == DRAFT_MSG;
         Str nogo    = editing ? Str("The plan is open in the editor: close it first, "
                                     "and the plan as it saved it is the one approved") :
                       reading ? concat(&a, concat(&a, "The plan is being read again from ",
                                        s->host->name), ", as the editor left it") :
                       !enter && !trim(m->text).len
                               ? Str("The plan file is empty, or too long to show: write "
-                                    "the plan there, or keep planning") : Str{};
+                                    "the plan there, or keep planning") :
+                      !enter && s->keepreq.len
+                              ? Str("Your message is still being sent, with its "
+                                    "attachments: the plan is answered once it is") :
+                      !enter && drafted
+                              ? Str("The Prompt is open in the editor: close it first, "
+                                    "and what it saved goes with the approval") :
+                      dk == DRAFT_WAIT
+                              ? Str("The Prompt's message is not ready to send: wait "
+                                    "for it, and it goes with the approval") : Str{};
         ImGui::BeginDisabled(nogo.len != 0);
-        if (ImGui::Button(enter ? "Plan first" : "Approve plan")) {
-            guianswer(g, s, t->req, "allow", {});
+        if (ImGui::Button(enter ? "Plan first" : with ? "Approve with message###approve"
+                                                      : "Approve plan###approve")) {
+            if (with) {
+                promptsend(g, a, s, t->req, "allow");
+            } else {
+                guianswer(g, s, t->req, "allow", {});
+            }
         }
         ImGui::EndDisabled();
         if (latest) itemrect(g, RECT_ALLOW);
         whytip(nogo.len ? nogo :
                enter    ? Str("Plan mode: the agent explores and writes a plan, "
-                              "changing nothing else until you approve it")
-                        : Str("End plan mode: the agent carries out this plan"));
+                              "changing nothing else until you approve it") :
+               with     ? Str("End plan mode: your message in the Prompt is sent, "
+                              "and the agent carries out this plan, reading it with "
+                              "the approval") :
+               dk == DRAFT_OTHER
+                        ? Str("End plan mode: the agent carries out this plan. The "
+                              "command in the Prompt stays there, unsent")
+                        : Str("End plan mode: the agent carries out this plan. "
+                              "A message written in the Prompt goes with it"));
         if (!enter && hostcap(s->host, "plan.clear")) {
             // The same, its planning conversation cleared first (#109)
             ImGui::SameLine();
             ImGui::BeginDisabled(nogo.len != 0);
-            if (ImGui::Button("Approve, clear context")) {
-                guianswer(g, s, t->req, "clear", {});
+            if (ImGui::Button(with ? "Approve with message, clear context###approveclear"
+                                   : "Approve, clear context###approveclear")) {
+                if (with) {
+                    promptsend(g, a, s, t->req, "clear");
+                } else {
+                    guianswer(g, s, t->req, "clear", {});
+                }
             }
             ImGui::EndDisabled();
             itemnamed(g, "approve clear");
             whytip(nogo.len ? nogo :
-                   Str("End plan mode, and carry out this plan in a clean "
-                       "context: the conversation that planned it gives way "
-                       "to the plan and your own messages, which saves "
-                       "context, but the agent reads again what it needs"));
+                   with ? Str("End plan mode, and carry out this plan in a clean "
+                              "context, with your message in the Prompt, sent and "
+                              "read after the context is cleared: the conversation "
+                              "that planned it gives way to the plan and your own "
+                              "messages, which saves context, but the agent reads "
+                              "again what it needs")
+                        : Str("End plan mode, and carry out this plan in a clean "
+                              "context: the conversation that planned it gives way "
+                              "to the plan and your own messages, which saves "
+                              "context, but the agent reads again what it needs. "
+                              "A message written in the Prompt goes with it"));
         }
         ImGui::SameLine();
         if (ImGui::Button(enter ? "Go ahead without" : "Keep planning\xe2\x80\xa6")) {
@@ -2842,7 +2891,7 @@ static void drawaskbuttons(Gui *g, GuiSession *s, ViewMsg *m, b32 latest)
                 guianswer(g, s, t->req, "deny", {});
             } else {
                 // What to change is written in the Prompt, whose Send
-                // keeps planning (keepplanning)
+                // keeps planning (planwith)
                 g->promptfocus = 1;
             }
         }
@@ -8065,6 +8114,71 @@ static i32 askwaits(View *v)
     return WAITS_NONE;
 }
 
+// What Send would make of the Prompt's draft (promptsend), for a plan
+// card's Approve with message: nothing; a message, text or attachments;
+// something else, a command or a skill, which never answers a plan; or
+// a wait, while images go or a skill is fetched.
+static i32 draftkind(GuiSession *s)
+{
+    Str p = trim(draftstr(s));
+    if (parseslash(p).cmd) {
+        return DRAFT_OTHER;
+    } else if (s->fetchid && p.len) {
+        return DRAFT_WAIT;
+    } else if (parseskill(p, s->skills).skill.len && hostcap(s->host, "skills")) {
+        return DRAFT_OTHER;
+    } else if (s->att && s->att->state!=ATT_IDLE) {
+        return DRAFT_WAIT;
+    } else if ((s->att && s->att->len) || p.len) {
+        return DRAFT_MSG;
+    }
+    return DRAFT_NONE;
+}
+
+// Send the Prompt's draft, s's, the session open. With req, a plan's ask
+// waiting, a message sent (not a command or a skill) then answers it with
+// decision, a literal (planwith): Send keeps planning, "deny"; the card's
+// Approve with message approves, "allow" or "clear" (#46). With
+// attachments the answer follows the message's final send (attachnext).
+// Mirrored by draftkind.
+static void promptsend(Gui *g, Arena a, GuiSession *s, Str req, Str decision)
+{
+    Str   p  = trim(draftstr(s));
+    Slash sl = parseslash(p);
+    Slash sk = parseskill(p, s->skills);
+    b32   sent = 0;
+    if (sl.cmd) {
+        runslash(g, a, s, sl, p);
+    } else if (s->fetchid && p.len) {
+        setnote(g, s, concat(&a, concat(&a, "wait for ", s->fetchskill), " to be fetched"), 1);
+    } else if (sk.skill.len && hostcap(s->host, "skills")) {
+        draftdone(&s->dclock);
+        guiskillgo(g, s, sk.skill, sk.arg, p);
+        draftput(g, s, "");
+    } else if (s->att && s->att->state!=ATT_IDLE) {
+        setnote(g, s, "wait for the images being sent", 1);
+    } else if (s->att && s->att->len) {
+        // A token deleted from the box takes its attachment with it, so
+        // the message sent and the box cannot disagree
+        mentionreconcile(g, a, s, p);
+        draftdone(&s->dclock);
+        s->keepreq = req.len ? clone(&g->perm, req) : Str{};
+        s->keepans = req.len ? decision : Str{};
+        attachsend(g, s, p);
+        draftput(g, s, "");
+    } else if (p.len) {
+        draftdone(&s->dclock);  // the prompt clears the engine's draft
+        guiprompt(g, p);
+        draftput(g, s, "");
+        s->note      = {};  // sent: no note, fixed or not
+        s->notefixed = 0;
+        sent = 1;
+    }
+    if (sent && req.len) {
+        planwith(g, s, req, decision);
+    }
+}
+
 static void drawprompt(Gui *g)
 {
     View       *v   = g->view;
@@ -8302,7 +8416,7 @@ static void drawprompt(Gui *g)
                                             ImGui::GetColorU32(ImGuiCol_TextDisabled),
                                             hint.cdata, hint.cdata + hint.len);
     } else if (!none && !buf[0] && v && v->busy && planask(v)>=0) {
-        // A plan waits: what is sent keeps planning (keepplanning)
+        // A plan waits: what is sent keeps planning (planwith)
         Str    hint = "What to change in the plan: Send keeps planning";
         ImVec2 fp   = ImGui::GetStyle().FramePadding;
         ImGui::GetWindowDrawList()->AddText(v2(r0.x + fp.x, r0.y + fp.y),
@@ -8619,42 +8733,10 @@ static void drawprompt(Gui *g)
     }
     ImGui::EndGroup();
     if (send && can && !editing) {
-        Str   p  = trim(draftstr(s));
-        Slash sl = parseslash(p);
-        Slash sk = parseskill(p, s->skills);
-        // A plan waiting (keepplanning): a message sent answers it, after
-        i32   pk = v->busy ? planask(v) : -1;
-        Str   pr = pk>=0 ? clone(&a, v->msgs[pk].tool->req) : Str{};
-        b32   kept = 0;
-        if (sl.cmd) {
-            runslash(g, a, s, sl, p);
-        } else if (s->fetchid && p.len) {
-            setnote(g, s, concat(&a, concat(&a, "wait for ", s->fetchskill), " to be fetched"), 1);
-        } else if (sk.skill.len && hostcap(s->host, "skills")) {
-            draftdone(&s->dclock);
-            guiskillgo(g, s, sk.skill, sk.arg, p);
-            draftput(g, s, "");
-        } else if (s->att && s->att->state!=ATT_IDLE) {
-            setnote(g, s, "wait for the images being sent", 1);
-        } else if (s->att && s->att->len) {
-            // A token deleted from the box takes its attachment with it, so
-            // the message sent and the box cannot disagree
-            mentionreconcile(g, a, s, p);
-            draftdone(&s->dclock);
-            s->keepreq = pr.len ? clone(&g->perm, pr) : Str{};
-            attachsend(g, s, p);
-            draftput(g, s, "");
-        } else if (p.len) {
-            draftdone(&s->dclock);  // the prompt clears the engine's draft
-            guiprompt(g, p);
-            draftput(g, s, "");
-            s->note      = {};  // sent: no note, fixed or not
-            s->notefixed = 0;
-            kept = 1;
-        }
-        if (kept && pr.len) {
-            keepplanning(g, s, pr);
-        }
+        // A plan waiting: a message sent keeps planning (planwith)
+        i32 pk = v->busy ? planask(v) : -1;
+        Str pr = pk>=0 ? clone(&a, v->msgs[pk].tool->req) : Str{};
+        promptsend(g, a, s, pr, "deny");
         if (!g->pickmodel && !g->pickshell && !g->pickeffort && !g->openexport) {
             // To type the next, unless a popup of another window's
             // opens (/model, /export), which the box would close

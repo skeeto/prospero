@@ -14386,6 +14386,60 @@ def plan_read(t):
     t.check(rc == 0, f"headless exit {rc}")
 
 
+@scenario(bound=15)
+def plan_note(t):
+    """The GUI's Approve with message (#46): a steer sent while the plan
+    is asked about, then the plan approved: the steer does not answer
+    the ask, and the agent reads it once, right after the approval; with
+    a clean context ("clear"), after the checkpoint, not in it."""
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake", attended=1,
+                     plan=1)["sid"]
+        h.send("prompt", sid=sid, text="Write inside.")
+        ask = planask(h, sid)
+        h.call("steer", sid=sid, text="With: NOTE-ONE")
+        time.sleep(0.5)
+        t.check(not h.all("answer", sid), f"still asking: {h.all('answer', sid)}")
+        r = h.call("answer", sid=sid, req=ask["req"], decision="allow")
+        t.check(r.get("ok") == 1, f"approved: {r}")
+        ended(h, sid, 1)
+        ans = h.all("answer", sid)
+        t.check(len(ans) == 1 and ans[0]["decision"] == "allow" and ans[0]["by"] == "user",
+                f"the answer: {ans}")
+        t.check((t.file("inside.txt") or "").strip() == "With: NOTE-ONE", "the note read")
+        t.check(modes(h, sid)[-1] == "default/approved", f"modes: {modes(h, sid)}")
+        reqs = [q["body"]["messages"] for q in t.requests()]
+        read = [m for m in reqs if "NOTE-ONE" in str(m)]
+        t.check(read and str(read[0][-1].get("content")) == "With: NOTE-ONE" and
+                "approved your plan" in str(read[0][-2].get("content")) and
+                str(read[0]).count("NOTE-ONE") == 1, f"read after the approval: {read[:1]}")
+
+        # Approved with a clean context: the message after the checkpoint
+        h.call("mode", sid=sid, mode="plan")
+        t.host.write(ask["path"], "")
+        h.send("prompt", sid=sid, text="Write inside, the second time.")
+        again = planask(h, sid, ask["seq"])
+        h.call("steer", sid=sid, text="With: NOTE-TWO")
+        r = h.call("answer", sid=sid, req=again["req"], decision="clear")
+        t.check(r.get("ok") == 1, f"cleared: {r}")
+        ended(h, sid, 2)
+        t.check((t.file("inside.txt") or "").strip() == "With: NOTE-TWO", "the second note read")
+        cps = h.all("compact", sid)
+        t.check(len(cps) == 1 and cps[0]["why"] == "plan" and
+                "NOTE-TWO" not in cps[0]["summary"], f"the checkpoint: {cps}")
+        reqs = [q["body"]["messages"] for q in t.requests()]
+        read = [m for m in reqs if "NOTE-TWO" in str(m)]
+        t.check(read and "conversation-checkpoint" in str(read[0][1].get("content")) and
+                str(read[0][-1].get("content")) == "With: NOTE-TWO" and
+                not [m for m in read[0] if m["role"] in ("assistant", "tool")] and
+                str(read[0]).count("NOTE-TWO") == 1, f"read after the checkpoint: {read[:1]}")
+        t.check(lastsaid(h, sid) == "Done. With: NOTE-TWO", f"said: {lastsaid(h, sid)}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
 PLANPROMPT = """[plan]
 prompt = Inline plan rule. PLAN-INLINE
 prompt_file = plan/rules.md

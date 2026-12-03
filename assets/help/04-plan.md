@@ -49,6 +49,13 @@ shows it:
   at the cost of the agent reading again what it needs; a card in the
   transcript says so. The agent is told to write plans that stand on
   their own for this.
+- **With a message:** while the prompt box holds a message, the two
+  Approve buttons read **Approve with message** and **Approve with
+  message, clear context**: the message is sent first, as Send would
+  send it, and the agent reads it right after the approval (after the
+  clean context's checkpoint, for the second), so a note on how to
+  carry out the plan goes with it in one step. A command such as
+  `/plan` in the box stays there, unsent.
 - **Keep planning…** puts the keyboard in the prompt box, to write
   what to change in the plan. While a plan waits, anything you send
   from the box keeps planning: Plan mode stays on, and the agent reads

@@ -2631,6 +2631,30 @@ def sc_plan(model, n, req):
 sc_plan_new = sc_plan_keep = sc_plan_reopen = sc_plan_mode = sc_plan_enter = sc_plan
 
 
+def sc_plan_note(model, n, req):
+    # The GUI's Approve with message (#46): a message "With: ..." read
+    # after the approval, or after a cleared context's checkpoint, is
+    # what to write; otherwise as sc_plan
+    msgs = req.get("messages", [])
+    tail = []
+    for m in reversed(msgs):
+        if m.get("role") != "user":
+            break
+        tail.append(str(m.get("content", "")))
+    said = [c for c in tail if c.startswith("With: ")]
+    name, args = last_call(req)
+    last = str(msgs[-1].get("content", "")) if msgs else ""
+    wrote = str(args.get("content", "")) if name == "write" else ""
+    if said:
+        yield from tool(model, n, "write", {"path": "inside.txt", "content": said[0]})
+    elif msgs and msgs[-1].get("role") == "tool" and wrote.startswith("With: ") and \
+            last.startswith(("Created", "Replaced")):
+        # Done, saying what it read, for the GUI's checklist to see
+        yield from answer(model, f"Done. {wrote}")
+    else:
+        yield from sc_plan(model, n, req)
+
+
 def sc_plan_midturn(model, n, req):
     # Streams slowly, for the mode to change meanwhile, then writes: the
     # write goes as the mode is by then
@@ -2649,7 +2673,9 @@ def sc_plan_midturn(model, n, req):
         yield from answer(model, "Planning.")
     else:
         yield from answer(model, "Done.")
-sc_plan_model = sc_plan_model_b = sc_plan_gui = sc_plan_gui_b = sc_plan_revised = sc_plan
+sc_plan_model = sc_plan_model_b = sc_plan_revised = sc_plan
+# The plan GUI checklist approves with a message (Approve with message)
+sc_plan_gui = sc_plan_gui_b = sc_plan_note
 sc_plan_long = sc_plan_clear = sc_plan
 
 

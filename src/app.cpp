@@ -728,8 +728,9 @@ struct GuiSession {
                             // until it first asks
     TermSet      terms;     // a root's terminal tabs (term.cpp)
     FileSet      files;     // and its Files tabs (files.cpp)
-    Str          keepreq;   // the plan's ask to keep planning once the
-                            //   message with attachments is sent
+    Str          keepreq;   // the plan's ask to answer (keepans) once
+    Str          keepans;   //   the engine takes the message with
+                            //   attachments sent with it
     b32          plantab;   // its plan is out in a Terminal tab of its
                             //   root (Edit plan), read again as the
                             //   editor is done (plantabsweep)
@@ -5450,17 +5451,20 @@ static void guianswer(Gui *g, GuiSession *s, Str req, Str decision, Str note)
     cmdsend(g, &w, a);
 }
 
-// Keep planning from the Prompt: the plan's ask req, still waiting,
-// answered "deny" with no note, just after the message sent with it as
-// a steer, which the agent reads with that outcome (2026-11-25): so the
-// note has all the Prompt has, attachments, mentions, lines.
-static void keepplanning(Gui *g, GuiSession *s, Str req)
+// A plan answered with the Prompt's message: the plan's ask req, still
+// waiting, answered with decision and no note, just after the message
+// sent with it as a steer, which the agent reads with that outcome, so
+// the message has all the Prompt has, attachments, mentions, lines.
+// Send keeps planning, "deny" (2026-11-25); the card's Approve with
+// message approves, "allow" or "clear", in one step (#46, 2026-12-03).
+static void planwith(Gui *g, GuiSession *s, Str req, Str decision)
 {
     View *v = s->view;
     i32   i = v && req.len ? findask(v, req) : -1;
     if (i>=0 && v->msgs[i].tool->kind=="plan" && v->msgs[i].tool->answer==VASK_PENDING) {
-        guianswer(g, s, req, "deny", {});
-        guilog(g, "kept planning, with the message sent");
+        guianswer(g, s, req, decision, {});
+        guilog(g, decision=="deny" ? Str("kept planning, with the message sent")
+                                   : Str("approved the plan, with the message sent"));
     }
 }
 
@@ -6341,6 +6345,7 @@ static void attachfail(Gui *g, GuiSession *s, Str err)
     x->off    = 0;
     x->toklen = 0;
     s->keepreq = {};  // not sent: the plan waits as it was
+    s->keepans = {};
     setnote(g, s, concat(&g->frame, "not sent: ", err), 1);
     if (s->cmdtext.len && !draftstr(s).len) {
         setdraft(g, s, s->cmdtext);
@@ -6426,11 +6431,7 @@ static void attachnext(Gui *g, GuiSession *s)
     x->state = ATT_SENDING;
     x->id    = g->nextid;
     s->cmdid = g->nextid;  // its failure puts the text back (onsesscmd)
-    cmdsend(g, &w, a);
-    if (s->keepreq.len) {
-        keepplanning(g, s, s->keepreq);
-        s->keepreq = {};
-    }
+    cmdsend(g, &w, a);  // keepreq: answered once it is taken (ondone)
 }
 
 // Send the draft's text with its images.
@@ -7324,6 +7325,17 @@ static void onreply(Gui *g, GuiHost *h, Arena scratch, EvRec *r, Str line)
             }
             q.s->att->state = ATT_IDLE;
             q.s->att->id    = 0;
+            // A plan answered with this message (planwith), only once the
+            // engine took it, which queued it behind the ask: refused (a
+            // model that takes no images), the plan waits as it was, not
+            // approved without the message meant to go with it
+            Str req = q.s->keepreq;
+            Str ans = q.s->keepans;
+            q.s->keepreq = {};
+            q.s->keepans = {};
+            if (ok && req.len) {
+                planwith(g, q.s, req, ans);
+            }
         }
         if (q.s && q.s->cmdid==id) {
             onsesscmd(g, h, scratch, &q, r);  // a skill invoked (guiskill)
@@ -22815,13 +22827,23 @@ static DriveOp planops[] = {
     {OP_WAIT, W_PLAN, 0, 0, 10000, "Revised by hand."},
     {OP_MOVE, T_EMPTY, 0, 0, 500, ""},
     {OP_CHECK, CHK_PLANEDITED, 0, 0, 0, "Revised by hand."},
-    // Approved: plan mode ends, and the agent carries out the plan
+    // Approved with a message written in the Prompt (#46): the card's
+    // Approve sends it, then approves, so plan mode ends, the agent
+    // reads the message and carries out the plan, and the box is empty
+    {OP_MOVE, T_PROMPT, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_TEXT, 0, 0, 0, 300, "With: tests first."},
+    {OP_MOVE, T_EMPTY, 0, 0, 300, ""},
+    {OP_SHOT, 0, 0, 0, 300, "plan-5-with"},
     {OP_MOVE, T_ALLOW, 0, 0, 100, ""},
     {OP_DOWN, 0, 0, 0, 60, ""},
     {OP_UP, 0, 0, 0, 300, ""},
-    {OP_WAIT, W_SAID, 0, 0, 15000, "Done"},
+    {OP_WAIT, W_SAID, 0, 0, 15000, "Done. With: tests first."},
     {OP_WAIT, W_FILE, 0, 0, 5000, "inside.txt"},
     {OP_CHECK, CHK_PLANMODE, 0, 0, 0, ""},
+    {OP_CHECK, CHK_LASTUSER, 0, 0, 0, "With: tests first."},
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, ""},
     {OP_MOVE, T_EMPTY, 0, 0, 500, ""},
     {OP_SHOT, 0, 0, 0, 300, "plan-5-approved"},
     // With no plan waiting, the same button edits the file by hand:
