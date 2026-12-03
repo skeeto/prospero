@@ -489,6 +489,9 @@ struct Parked {
     b32 attended;
     b32 closed;
     b32 forget;
+    b32 compacted; // its "compacted" notice waits for the next prompt,
+    i64 cqueued;   // queued at this seq, given back by cut crecut, if
+    i64 crecut;    // any (cutnotices)
 };
 
 struct Endpoint {
@@ -2144,6 +2147,16 @@ static void notify(Session *s, Str kind, Str text, i64 job)
     n.job  = job;
     n.queued = s->log.seq;
     s->notices = push(&s->perm, s->notices, n);
+}
+
+// That a summary happened, to be told after it (compacted), or after a
+// revival (revive): its text is always the same, so parking keeps only
+// that it waits.
+static void notifycompacted(Session *s)
+{
+    notify(s, "compacted", "Your conversation was just summarized. If your "
+           "instructions say what to do after a compaction, do it now, "
+           "before you carry on.", 0);
 }
 
 // The user's input resets the hop count (see "Messages"), also of the
@@ -17954,9 +17967,7 @@ static void compacted(Session *s, Arena scratch, Partial *p)
     // a compaction is taken only when the agent is told of it here, not
     // from the checkpoint or the system prompt alone (#57, tried on a
     // model 0 times in 10 without it, 10 in 10 with it)
-    notify(s, "compacted", "Your conversation was just summarized. If your "
-           "instructions say what to do after a compaction, do it now, "
-           "before you carry on.", 0);
+    notifycompacted(s);
     // Right after the summary, in every mode: the step that follows is
     // made from these, never left to learn them a step late. A manual
     // compaction's wait for the next turn's prompt
@@ -22157,6 +22168,30 @@ static i64 parkafter(Engine *e)
     return scaled(e, PARK_IDLE);
 }
 
+// A session's notices that parking can let go of: mode, shell and
+// permissions, which a revival tells anew if need be (as reload), and a
+// summary's (Parked), with those that follow one (reheed), which its
+// revival makes again from the session's state as it replays. Others
+// wait to be told, with nowhere else to wait (#124: a manual /compact's
+// kept a session in memory for good).
+static b32 parknotices(Session *s)
+{
+    b32 summary = 0;
+    for (iz i = 0; i < s->notices.len; i++) {
+        summary |= s->notices[i].kind == "compacted";
+    }
+    for (iz i = 0; i < s->notices.len; i++) {
+        Str  k     = s->notices[i].kind;
+        b32  anew  = k=="mode" || k=="shell" || k=="grants";
+        b32  heeds = k=="shell_cwd" || k=="worktree" || k=="moved" ||
+                     k=="instructions" || k=="memory" || k=="skills";
+        if (!anew && !(k=="compacted") && !(summary && heeds)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 static b32 parkable(Session *s)
 {
     for (Job *j = s->jobs; j; j = j->next) {
@@ -22164,7 +22199,7 @@ static b32 parkable(Session *s)
             return 0;
         }
     }
-    return !busy(s) && !s->intask && !s->notices.len && !s->queued.len &&
+    return !busy(s) && !s->intask && parknotices(s) && !s->queued.len &&
            !s->steers.len && !s->http && !s->ctl && s->slot==SLOT_NONE &&
            !skillfetching(s) && !s->tailing && !s->e->quitting;
 }
@@ -22179,6 +22214,13 @@ static void park(Engine *e, Session *s)
     k.attended = s->attended;
     k.closed   = s->closed;
     k.forget   = s->forget;
+    for (iz i = 0; i < s->notices.len; i++) {
+        if (s->notices[i].kind == "compacted") {
+            k.compacted = 1;
+            k.cqueued   = s->notices[i].queued;
+            k.crecut    = s->notices[i].recut;
+        }
+    }
     e->parked  = push(&e->perm, e->parked, k);
     s->lock    = -1;  // kept for its revival
     dropsession(e, s);
@@ -22234,6 +22276,13 @@ static Session *revive(Engine *e, Arena scratch, Str sid, Str model,
         s->attended = k.attended;
         s->closed   = k.closed;
         s->forget   = k.forget;
+        if (k.compacted) {
+            // As compacted told them: what follows a summary, then it
+            reheed(s, scratch);
+            notifycompacted(s);
+            s->notices[s->notices.len-1].queued = k.cqueued;
+            s->notices[s->notices.len-1].recut  = k.crecut;
+        }
     }
     return s;
 }
@@ -24666,6 +24715,7 @@ static Session *reload(Engine *e, Arena scratch, Session *s,
             keep = push(&scratch, keep, noticecopy(&scratch, n));
         }
     }
+    s->notices = {};  // kept here, in order: park carries none (Parked)
     Str sid = clone(&scratch, s->sid);
     park(e, s);
     i64 first = 0;

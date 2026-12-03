@@ -10734,6 +10734,49 @@ def compact_manual(t):
     t.check(rc == 0, f"headless exit {rc}")
 
 
+@scenario(conf=BIG, bound=25)
+def compact_manual_park(t):
+    """compact by hand, then idle: the session parks, though the notices
+    of its summary wait for the next prompt (#124: it never parked), its
+    instructions' too, changed before it; and that prompt, reviving it,
+    carries each once, the summary's last."""
+    bigfiles(t, 8, 256)
+    t.put("AGENTS.md", "Rule one.\n")
+    h = t.headless(env=PARK)
+    summ  = "Your conversation was just summarized."
+    instr = "Instruction files changed since you read them."
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        h.send("prompt", sid=sid, text="read them")
+        end = ended(h, sid, 1)
+        t.check(end["why"] == "done", f"the reads {end}")
+        t.put("AGENTS.md", "Rule two, longer.\n")
+        t.host.touch(t.host.join(t.work, "AGENTS.md"), time.time() + 10)
+        r = h.call("compact", sid=sid)
+        t.check(r.get("ok") == 1, f"compact {r}")
+        t.check(ended(h, sid, 2)["why"] == "done", "compacted")
+
+        def entry():
+            h.call("list")
+            return [e for e in h.all("sessions")[-1]["list"] if e["sid"] == sid][0]
+        deadline = time.monotonic() + 5
+        while not entry().get("parked") and time.monotonic() < deadline:
+            time.sleep(0.2)
+        t.check(entry().get("parked") == 1, f"parked: {entry()}")
+
+        h.send("prompt", sid=sid, text="again")
+        t.check(ended(h, sid, 3)["why"] == "done", "revived")
+        req = t.requests()[-1]
+        users = [str(m.get("content")) for m in chat(req) if m.get("role") == "user"]
+        said  = [p for u in users for p in (instr, summ) if u.startswith(p)]
+        t.check(said == [instr, summ],
+                f"told of the instructions, then the summary, once each: {said}")
+        t.check("Rule two" in json.dumps(req["body"]), "the new instructions")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
 @scenario(conf=BIG, bound=25, alone=True)
 def compact_manual_cut(t):
     """compact, then a prompt, which carries the notice of the summary;
@@ -11023,6 +11066,46 @@ def builtin_compact(t):
             str(m.get("content")).startswith("In bash (builtin), the next command starts in ")]
     t.check(len(told) == 1 and "/sub, where the last one that ended on its own left off." in
             told[0].replace("\\", "/"), f"told where: {told}")
+
+
+@scenario(conf=BIG, bound=25, alone=True)
+def builtin_compact_park(t):
+    """builtin_compact's, parked between the compaction and the next
+    prompt (#124): its revival tells where the next command starts, as
+    the summary's notices wait, then the summary."""
+    builtinconf(t)
+    t.host.mkdir(t.host.join(t.work, "sub"))
+    bigfiles(t, 8, 256)
+    h = t.headless(env=PARK)
+    try:
+        builtinon(h)
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        bish(t, h, sid, "cd sub")
+        h.send("prompt", sid=sid, text="read them")
+        ended(h, sid, 2)
+        t.check(h.call("compact", sid=sid).get("ok") == 1, "compact")
+        ended(h, sid, 3)
+
+        def parked():
+            h.call("list")
+            return [e for e in h.all("sessions")[-1]["list"] if e["sid"] == sid][0].get("parked")
+        deadline = time.monotonic() + 5
+        while not parked() and time.monotonic() < deadline:
+            time.sleep(0.2)
+        t.check(parked() == 1, "parked")
+        h.send("prompt", sid=sid, text="after")
+        ended(h, sid, 4)
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+    msgs = chat(t.requests()[-1])
+    told = [str(m.get("content")) for m in msgs if m.get("role") == "user" and
+            str(m.get("content")).startswith("In bash (builtin), the next command starts in ")]
+    t.check(len(told) == 1 and "/sub, where the last one that ended on its own left off." in
+            told[0].replace("\\", "/"), f"told where: {told}")
+    summ = [str(m.get("content")) for m in msgs if m.get("role") == "user" and
+            str(m.get("content")).startswith("Your conversation was just summarized.")]
+    t.check(len(summ) == 1, f"told of the summary once: {len(summ)}")
 
 
 @scenario(conf=BIG, bound=25, alone=True)

@@ -577,6 +577,9 @@ def sc_builtin_compact(model, n, req):
         yield from sc_builtin_say(model, n, req)
 
 
+sc_builtin_compact_park = sc_builtin_compact
+
+
 def sc_bytewise(model, n, req):
     yield S.bytewise()
     if n == 0:
@@ -5951,6 +5954,7 @@ def sc_compact_manual(model, n, req):
 
 sc_compact_cancel = sc_compact_manual
 sc_compact_manual_cut = sc_compact_manual
+sc_compact_manual_park = sc_compact_manual
 
 
 def sc_compact_chat(model, n, req):
