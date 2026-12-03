@@ -19548,10 +19548,35 @@ static b32 beginpane(Gui *g, i32 pane)
     if ((g->restored && ImGui::GetFrameCount()<=1) || g->layoutquiet) {
         flags |= ImGuiWindowFlags_NoFocusOnAppearing;
     }
-    u64 sig    = 0;
-    b32 unread = paneunread(g, pane, &sig);
-    if (unread) {
-        flags |= ImGuiWindowFlags_UnsavedDocument;  // its tab's dot
+    // Its tab's dot, unless it is in front: the tab its dock node selected
+    // this frame, already (DockSpace runs before any pane begins), or a
+    // floating pane shown last frame. Unread is reckoned before the pane
+    // is drawn and so seen, and would mark the front tab for a frame.
+    u64          sig    = 0;
+    b32          unread = paneunread(g, pane, &sig);
+    ImGuiWindow *tab    = ImGui::FindWindowByName(panenames[pane]);
+    ImGuiTabBar *bar    = tab && tab->DockNode ? tab->DockNode->TabBar : 0;
+    b32          front  = tab && tab->DockNode
+                        ? !bar || bar->VisibleTabId==tab->TabId
+                        : g->panedrawn[pane] >= g->total.frames-1;
+    b32          dot    = unread && !front;
+    if (dot) {
+        flags |= ImGuiWindowFlags_UnsavedDocument;
+    }
+    // A docked pane's tab was drawn already, by DockSpace, from the flags
+    // it had last frame: a dot come or gone shows only the frame after,
+    // and a new dot one frame later still (ImGui holds back a tab just
+    // unsaved). Ask for those frames, lest nothing else does and the
+    // screen keep the old tab (a stale probe frame on the Mac's drive
+    // checklist).
+    if (tab && tab->DockNode) {
+        ImGuiWindowFlags was = tab->Flags;
+        ImGuiWindowFlags pre = tab->FlagsPreviousFrame;
+        b32 change = !(was & ImGuiWindowFlags_UnsavedDocument) != !dot;
+        b32 held   = (was ^ pre) & ImGuiWindowFlags_UnsavedDocument;
+        if (change || held) {
+            scheddirty(&g->sched);
+        }
     }
     bool open = 1;
     b32  vis  = ImGui::Begin(panenames[pane], &open, flags);
