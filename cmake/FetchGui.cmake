@@ -234,6 +234,18 @@ imgui_splice(imgui_widgets_text
         }
 ]==]
   "BeginMenuEx's close on a click of an open header")
+# A pasted tab is kept in a multiline field, and becomes a space in a
+# single-line one, as a pasted newline does there. ImGui drops it unless
+# the field takes the Tab key as input, which none does but the prompt
+# with a picker open. The Tab key itself still moves between fields.
+imgui_splice(imgui_widgets_text
+  "    // Filter non-printable (NB: isprint"
+  "    if (c == '\\t' && input_source_is_clipboard && (flags & ImGuiInputTextFlags_Multiline) == 0)  // prospero\n        c = *p_char = ' ';\n\n"
+  "InputTextFilterCharacter's control-character filter")
+imgui_splice(imgui_widgets_text
+  "        if (!pass)"
+  "        pass |= (c == '\\t') && input_source_is_clipboard;  // prospero\n"
+  "InputTextFilterCharacter's control-character pass")
 set(imgui_widgets_patched ${CMAKE_CURRENT_BINARY_DIR}/imgui-patched/imgui_widgets.cpp)
 file(WRITE ${imgui_widgets_patched}.new "${imgui_widgets_text}")
 file(COPY_FILE ${imgui_widgets_patched}.new ${imgui_widgets_patched} ONLY_IF_DIFFERENT)

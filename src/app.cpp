@@ -15281,6 +15281,7 @@ enum : i32 {
                   // text may name several, comma-separated, one drop
     OP_CLIPPNG,   // the clipboard's text kept, a dx by dy PNG put there
     OP_CLIPBACK,  // the clipboard's text put back
+    OP_CLIPTEXT,  // the clipboard's text kept, text put there
     OP_CLIPRACE,  // macOS: the window becomes key while another process
                   // changes the pasteboard (GEV_CLIPRACE), and lives
     OP_FLAGPASTE, // macOS: Cmd+V as dictation apps post it (GEV_FLAGPASTE),
@@ -24158,6 +24159,20 @@ static DriveOp composeops[] = {
     SELALL,
     SHIFTPASTE,
     {OP_CHECK, CHK_PROMPT, 0, 0, 0, "Say hello again, please. Thanks.\nline two"},
+    // Pasted tabs are kept (#123), and with the slash picker open they
+    // are text, not a Tab that completes
+    {OP_CLIPTEXT, 0, 0, 0, 100, "a\tb\n\tc"},
+    SELALL,
+    CMDKEY(GKEY_V, 300),
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, "a\tb\n\tc"},
+    SELALL,
+    TYPE1("/"),
+    CMDKEY(GKEY_V, 300),
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, "/a\tb\n\tc"},
+    {OP_CLIPBACK, 0, 0, 0, 100, ""},
+    SELALL,
+    SHIFTPASTE,
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, "Say hello again, please. Thanks.\nline two"},
     // A drag from a double-click selects by words, either way, and from
     // a triple-click by lines (#70); the double-click time longer, as
     // for the terminal's
@@ -24324,6 +24339,12 @@ static DriveOp composeops[] = {
     {OP_UP, 0, 0, 0, 500, ""},
     {OP_CHECK, CHK_MODAL, 0, 0, 0, ""},
     {OP_CHECK, CHK_PATHASK, 0, 0, 0, "Session-A.md"},
+    // A single-line field takes a pasted tab as a space (#123)
+    {OP_CLIPTEXT, 0, 0, 0, 100, "a\tb"},
+    SELALL,
+    CMDKEY(GKEY_V, 300),
+    {OP_CHECK, CHK_PATHASK, 0, 0, 0, "a b"},
+    {OP_CLIPBACK, 0, 0, 0, 100, ""},
     // A dot file, which the '@' picker below leaves out
     SELALL,
     {OP_TEXTCWD, 0, 0, 0, 300, "/.typed.md"},
@@ -31428,6 +31449,12 @@ static void drivestep(Gui *g)
         Arena a = g->frame;
         ImGui::SetClipboardText(cstr0(&a, g->clipkept));
         g->clippng = {};
+    } break;
+    case OP_CLIPTEXT: {
+        Arena a = g->frame;
+        char const *t = ImGui::GetClipboardText();
+        g->clipkept = t ? clone(&g->perm, Str{(u8 *)t, (iz)__builtin_strlen(t)}) : Str{};
+        ImGui::SetClipboardText(cstr0(&a, op->text));
     } break;
     case OP_OPENDIR: {
         // In perm, as gui_drop uses the frame's scratch

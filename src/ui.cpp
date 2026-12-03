@@ -7332,7 +7332,10 @@ static i32 composecb(ImGuiInputTextCallbackData *d)
     ComposeCb *c  = (ComposeCb *)d->UserData;
     ImGuiIO   &io = ImGui::GetIO();
     if (d->EventFlag == ImGuiInputTextFlags_CallbackCharFilter) {
-        if (d->EventChar=='\t' && (c->slash || c->mention)) {
+        // Tab completes, but a pasted tab, which comes this way too,
+        // is only text
+        if (d->EventChar=='\t' && (c->slash || c->mention) &&
+                ImGui::IsKeyPressed(ImGuiKey_Tab)) {
             c->tab = 1;
             return 1;
         }
