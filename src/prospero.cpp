@@ -105,10 +105,21 @@ struct Read {
 };
 
 // Reserve address space for a growable arena (newarena), with the Region
-// header at its start. Returns null on failure.
-static Region *os_reserve(Os *, iz cap);
+// header at its start, linked into the region list (regionlink) under
+// the caller's file and line. Returns null on failure.
+static Region *os_reserve(Os *, iz cap, char const *file = __builtin_FILE(),
+                          i32 line = __builtin_LINE());
 // Release a reservation and everything allocated in it.
 static void    os_release(Os *, Region *);
+// The process's memory, for the memory report: its commit charge
+// (Windows only), and the private bytes it holds in memory (Task
+// Manager's Memory, Linux's RssAnon, macOS's footprint). Either is -1
+// where the system won't say.
+struct MemStat {
+    i64 commit;
+    i64 resident;
+};
+static MemStat os_memstat(Os *, Arena scratch);
 // Also: os_oom() and os_commit(), declared in base.cpp.
 
 // Monotonic clock in microseconds, only for measuring intervals.
@@ -855,6 +866,7 @@ static u32     os_guilimits(Os *);
 
 
 #include "json.cpp"
+#include "memreport.cpp"  // after json.cpp
 #include "sse.cpp"
 #include "ini.cpp"
 #include "web.cpp"

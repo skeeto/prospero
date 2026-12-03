@@ -17405,6 +17405,72 @@ static void drawsettings(Gui *g)
 
 // Metrics overlay and log
 
+static void printmib(Buf *b, i64 bytes)
+{
+    if (bytes < 0) {
+        print(b, "?");
+    } else {
+        printfloat(b, (f64)bytes/(1<<20), 1);
+    }
+}
+
+// The memory report, taken again with each metrics snapshot: the
+// system's figures, the regions', the gauges, then the sites holding
+// the most.
+static void drawmemory(Gui *g, Arena a)
+{
+    if (g->memsnapat != g->snap.at) {
+        g->memmem.beg = g->membase;
+        g->memsnap    = memreport(g->os, &g->memmem);
+        g->memsnapat  = g->snap.at;
+    }
+    MemReport *r = &g->memsnap;
+    Buf        b(&a, 256);
+    print(&b, "memory MiB: commit ");
+    printmib(&b, r->os.commit);
+    print(&b, "  resident ");
+    printmib(&b, r->os.resident);
+    print(&b, "  regions ");
+    printmib(&b, r->committed);
+    print(&b, " of ");
+    printmib(&b, r->reserved);
+    print(&b, " in ");
+    print(&b, r->count);
+    text(finish(&b));
+
+    Str names[MEMGAUGES];
+    i64 vals[MEMGAUGES];
+    memgauges(g, names, vals);
+    b.len = 0;
+    for (iz i = 0; i < MEMGAUGES; i++) {
+        print(&b, i ? Str("  ") : Str(""));
+        print(&b, names[i]);
+        putbyte(&b, ' ');
+        if (names[i]=="imheap" || names[i]=="vcache") {
+            printmib(&b, vals[i]);
+        } else {
+            print(&b, vals[i]);
+        }
+    }
+    text(finish(&b));
+
+    for (iz i = 0; i<r->sites.len && i<8; i++) {
+        MemSite *s = &r->sites[i];
+        b.len = 0;
+        print(&b, "  ");
+        printmib(&b, s->committed);
+        print(&b, "  ");
+        print(&b, s->file);
+        putbyte(&b, ':');
+        print(&b, (i64)s->line);
+        if (s->count > 1) {
+            print(&b, " x");
+            print(&b, (i64)s->count);
+        }
+        text(finish(&b));
+    }
+}
+
 static void drawmetrics(Gui *g)
 {
     MetricsSnap *m = &g->snap;
@@ -17501,6 +17567,8 @@ static void drawmetrics(Gui *g)
         print(&b, "  OVERFLOW");
     }
     text(finish(&b));
+
+    drawmemory(g, a);
 
     if (checkbox("Staleness probe", &g->sched.probing)) {
         g->sched.shadowat = 0;

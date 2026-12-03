@@ -398,6 +398,33 @@ def bigfiles(host, prefix, n, lines):
                    "".join(f"file {i} line {j}: {fill}\n" for j in range(lines)))
 
 
+def memsummary(text):
+    """PROSPERO_MEMLOG's lines summed up: the system's figures and the
+    regions' at the first, the peak and the last, and the sites that
+    grew most from first to last."""
+    recs = [json.loads(l) for l in text.splitlines() if l.startswith("{")]
+    if not recs:
+        print("memsoak: the memory log is empty")
+        return
+    mib = lambda v: "?" if v is None or v < 0 else f"{v / (1 << 20):.0f}"
+    first, last = recs[0], recs[-1]
+    key = "commit" if first.get("commit", -1) >= 0 else "resident"
+    peak = max(recs, key=lambda r: r.get(key, -1))
+    for name, r in (("first", first), ("peak", peak), ("last", last)):
+        gauges = " ".join(f"{k} {r[k]}" for k in r if k not in
+                          ("time", "commit", "resident", "regions", "reserved",
+                           "committed", "sites"))
+        print(f"memsoak: {name}: commit {mib(r.get('commit'))} MiB, resident "
+              f"{mib(r.get('resident'))} MiB, regions {r.get('regions')} with "
+              f"{mib(r.get('committed'))} MiB committed; {gauges}")
+    site = lambda r: {f"{s[0]}:{s[1]}": s for s in r.get("sites", [])}
+    a, b = site(first), site(last)
+    grew = sorted(b, key=lambda k: b[k][4] - (a[k][4] if k in a else 0), reverse=True)
+    for k in grew[:10]:
+        was = a[k][4] if k in a else 0
+        print(f"memsoak:   {k:24} x{b[k][2]:<4} {mib(was):>5} -> {mib(b[k][4]):>5} MiB")
+
+
 def pngfixture(w, h):
     """A PNG, w by h, of a gradient: small enough for a Windows command
     line (Remote.write), and shown as an image in Files."""
@@ -2138,6 +2165,7 @@ MODES = {
     "settings":   dict(timeout=600,  default=True,  whole=False),
     "enginestop": dict(timeout=600,  default=True,  whole=False),
     "bench":      dict(timeout=600,  default=False, whole=True),
+    "memsoak":    dict(timeout=3600, default=False, whole=True),
     "background": dict(timeout=600,  default=True,  whole=False),
     "remote":     dict(timeout=600,  default=True,  whole=False),
     "compose":    dict(timeout=600,  default=True,  whole=False),
@@ -2167,6 +2195,12 @@ def main():
                          "256 KiB, but the GUI's own for --mode bench, which "
                          "measures how fast a history arrives)")
     ap.add_argument("--mode", default="drive", choices=list(MODES))
+    ap.add_argument("--rounds", type=int,
+                    help="--mode memsoak's rounds (default the checklist's, 40)")
+    ap.add_argument("--minute-ms", type=int, default=6000,
+                    help="--mode memsoak's engine minute (PROSPERO_TEST_MINUTE_MS), "
+                         "short so that idle sessions park within the run, after "
+                         "7 of them (default 6000; 0: a real minute)")
     ap.add_argument("--ssh", help="with --mode remote: the remote host, over real ssh "
                                   "(default: this machine, through a fake ssh)")
     ap.add_argument("--remote-prospero", help="with --ssh: the harness built there")
@@ -2510,6 +2544,11 @@ def main():
         bigfiles(host, "small-", 8, 160)
         bigfiles(host, "big-", 10, 512)
         filesfixtures(host)
+    elif args.mode == "memsoak":
+        # Memory over rounds (#124): big reads in the prune role's big
+        # window, long answers compacted in the default model's
+        before = config(curl, model, extra=m4config(curl, nonce))
+        bigfiles(host, "big-", 10, 512)
     elif args.mode == "a11y":
         # A remote listed always, never reached: a second host, so the
         # sidebar has host headings to check whatever this machine has
@@ -2601,7 +2640,7 @@ def main():
         host.write(host.path("work", "pick", "alfile"), "a file\n")
     if args.a11y_lint:
         guiargs += ["--a11y-lint"]
-    if args.inbox_cap or args.mode not in ("bench", "background"):
+    if args.inbox_cap or args.mode not in ("bench", "background", "memsoak"):
         # Small, to lose records, yet over the largest single message:
         # a config.get reply carries the whole schema, near 64 KiB alone
         guiargs += ["--inbox-cap", str(args.inbox_cap or 1 << 18)]
@@ -2688,6 +2727,14 @@ def main():
             # kept only in a developer build (Debug) or with a trace: a
             # trace, so any build passes, and a failure leaves its calls
             env = dict(env or {}, PROSPERO_AXTRACE=host.path("axtrace.log"))
+        memlog = None
+        if args.mode == "memsoak":
+            memlog = os.environ.get("PROSPERO_MEMLOG") or host.path("memlog.jsonl")
+            env = dict(env or {}, PROSPERO_MEMLOG=memlog)
+            if args.minute_ms:
+                env["PROSPERO_TEST_MINUTE_MS"] = str(args.minute_ms)
+            if args.rounds:
+                guiargs += ["--rounds", str(args.rounds)]
         axdone = threading.Event()
         axthread = None
         if args.mode == "a11y" and sys.platform == "darwin" and isinstance(host, Local):
@@ -2732,6 +2779,10 @@ def main():
         else:
             print(f"the URL include was fetched {fetched} times ({total} in both runs)")
         problems += far.close(args.keep)
+    if args.mode == "memsoak":
+        path = os.environ.get("PROSPERO_MEMLOG") or host.path("memlog.jsonl")
+        print(f"memsoak: the memory log is {path}")
+        memsummary(host.read(path) or "")
     if args.mode == "mcp":
         mcpsrv.terminate()
         mcpsrv.wait(5)

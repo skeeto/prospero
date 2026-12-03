@@ -760,6 +760,7 @@ static void testarena(Selftest *t, Arena scratch)
     Arena g = newarena(r);
     check(t, g.end-g.beg < size, "a reservation starts mostly uncommitted");
     check(t, fits(&g, size), "fits counts uncommitted space");
+    MemStat before = os_memstat(os, scratch);
 
     i64 t0 = os_ticks(os);
     u8 *p  = allocbytes(&g, size);
@@ -773,6 +774,22 @@ static void testarena(Selftest *t, Arena scratch)
     i64 dt = os_ticks(os) - t0;
     check(t, ok, "committed memory holds data");
     check(t, r->committed >= size, "the region commits on demand");
+
+    // The system's count follows: every page was touched, so nearly all
+    // of it is resident (only a page per 4 KiB was written, the rest
+    // zero, which some systems may yet compress)
+    MemStat after = os_memstat(os, scratch);
+    if (after.resident>=0 && before.resident>=0) {
+        i64 grew = after.resident - before.resident;
+        check(t, grew >= size/2, "os_memstat's resident count grows with use");
+        report(os, scratch, "resident grew by", (f64)grew/(1<<20), 0, " MiB");
+    }
+    if (after.commit>=0 && before.commit>=0) {
+        check(t, after.commit-before.commit >= size,
+              "os_memstat's commit count grows with commits");
+    }
+    MemReport m = memreport(os, &scratch);
+    check(t, m.committed >= size, "the memory report sees the region");
     os_release(os, r);
     report(os, scratch, "256 MiB committed and touched in", millis(dt), 1,
            " ms");

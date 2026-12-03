@@ -383,6 +383,17 @@ struct MetricsSnap {
     i64    at;          // when it was taken
 };
 
+// ImGui's heap, through its allocator hooks, counted for the memory
+// report: each block carries its size in a 16-byte header.
+struct ImHeap {
+    ImGuiMemAllocFunc alloc;  // ImGui's own, wrapped
+    ImGuiMemFreeFunc  free;
+    void             *ud;
+    i64               bytes;  // live, atomic
+};
+
+enum : iz { MEMGAUGES = 5 };  // memgauges' count
+
 struct Fake {
     Os      *os;
     Mailbox *out;        // records to the GUI
@@ -2317,6 +2328,15 @@ struct Gui {
     iz                 logfd;
     Slice<Str>         logs;
 
+    // Memory report (memreport.cpp)
+    iz                 memlogfd;   // PROSPERO_MEMLOG's file, or -1
+    i64                memlogat;   // its next line is due, os_ticks
+    ImHeap             imheap;
+    Arena              memmem;     // the Metrics pane's report, made anew
+    byte              *membase;    // each second
+    MemReport          memsnap;
+    i64                memsnapat;  // the snapshot it goes with
+
     // Measurement
     i64                quitat;     // µs, 0 if none
     i64                histreq;    // when history was requested
@@ -2441,6 +2461,8 @@ struct Gui {
     i64                driveat;
     i32                drivechecks;
     i32                drivefails;
+    i32                driverounds;  // --rounds: OP_REPEAT's count
+    i32                driveround;   // OP_REPEAT's passes so far
     i64                driveframes;  // total.frames when a wait began
     f32                splitx;       // dock splitter before the drag
     i32                pressop[8];   // T_PRESSED moves until OP_UP,
@@ -2538,6 +2560,7 @@ struct Gui {
 
 // Back and forward through jumps (navgui.cpp)
 static void     navjump(Gui *);
+static void     memgauges(Gui *, Str *, i64 *);
 static void     navtrack(Gui *);
 static b32      navgo(Gui *, i32);
 static NavSpot *navwhereto(Gui *, i32);
@@ -14470,6 +14493,65 @@ static void snapshot(Gui *g)
     m->at         = s->now;
 }
 
+static void *imheapalloc(uz size, void *ud)
+{
+    ImHeap *h = (ImHeap *)ud;
+    byte   *p = (byte *)h->alloc(size+16, h->ud);
+    if (!p) {
+        return 0;
+    }
+    *(uz *)p = size;
+    __atomic_add_fetch(&h->bytes, (i64)size, __ATOMIC_RELAXED);
+    return p + 16;
+}
+
+static void imheapfree(void *ptr, void *ud)
+{
+    if (ptr) {
+        ImHeap *h = (ImHeap *)ud;
+        byte   *p = (byte *)ptr - 16;
+        __atomic_sub_fetch(&h->bytes, (i64)*(uz *)p, __ATOMIC_RELAXED);
+        h->free(p, h->ud);
+    }
+}
+
+// The memory report's gauges, what its regions alone don't say, as
+// MEMGAUGES names and values.
+static void memgauges(Gui *g, Str *names, i64 *vals)
+{
+    i64 sessions = 0;
+    i64 views    = 0;
+    for (GuiSession *s = g->sessions; s; s = s->next) {
+        sessions++;
+        views += s->view != 0;
+    }
+    ViewCache *c = g->vcache;
+    names[0] = "imheap";    vals[0] = __atomic_load_n(&g->imheap.bytes, __ATOMIC_RELAXED);
+    names[1] = "vcache";    vals[1] = c->arena.beg - c->base;
+    names[2] = "vresets";   vals[2] = c->gen;
+    names[3] = "views";     vals[3] = views;
+    names[4] = "sessions";  vals[4] = sessions;
+}
+
+// PROSPERO_MEMLOG: a line every MEMLOG_PERIOD while running, and one at
+// exit. Called from the main loop, outside frames.
+enum : i64 { MEMLOG_PERIOD = 10000000 };
+static void memlog(Gui *g)
+{
+    i64 now = os_ticks(g->os);
+    if (g->memlogfd<0 || now<g->memlogat) {
+        return;
+    }
+    g->memlogat = now + MEMLOG_PERIOD;
+    Arena     a = g->frame;
+    Str       names[MEMGAUGES];
+    i64       vals[MEMGAUGES];
+    MemReport m = memreport(g->os, &a);
+    memgauges(g, names, vals);
+    os_logwrite(g->os, g->memlogfd,
+                memline(&a, &m, os_time(g->os), names, vals, MEMGAUGES));
+}
+
 // Roll the per-second counters forward to now.
 static void rollsecond(Gui *g, i64 now)
 {
@@ -14902,6 +14984,11 @@ static void bgwait(Gui *g)
         i64 left = g->quitby>s->now ? g->quitby-s->now : 0;
         t = t<0 || t>left ? left : t;
     }
+    memlog(g);
+    if (g->memlogfd >= 0) {
+        i64 left = g->memlogat>s->now ? g->memlogat-s->now : 0;
+        t = t<0 || t>left ? left : t;
+    }
     if (!os_guiwait(g->os, t)) {
         g->quit = 1;
         return;
@@ -14939,6 +15026,12 @@ static void gui_run(Gui *g)
         }
         s->now  = os_ticks(g->os);
         i64 t   = schedtimeout(s);
+        memlog(g);
+        if (g->memlogfd >= 0) {
+            i64 left = g->memlogat - s->now;
+            left = left>0 ? left : 0;
+            t    = t<0 || t>left ? left : t;
+        }
         if (g->quitting) {
             // Frames may not come (minimized), but the grace still ends
             i64 left = g->quitby - s->now;
@@ -15345,6 +15438,10 @@ enum : i32 {
     OP_TERMEDITOR,// dy 0: [ui] editor gui.py's fake mg, a terminal editor,
                   // by the path PROSPERO_TEST_MG gives, unless it is unset,
                   // which skips dx ops; dy 1: [ui] editor as it was
+    OP_NEXTSESS,  // show the session after the one shown, in the list's
+                  // order, the first after the last
+    OP_REPEAT,    // go back dx ops, until the dy-th time here (--rounds N
+                  // instead, if given); not nested
 };
 // OP_TEXTCWD with text types the --cwd directory and text after it, on
 // Windows with backslashes, as a Windows user types a path.
@@ -25848,6 +25945,53 @@ static DriveOp m3streamops[] = {
     {OP_QUIT, 0, 0, 0, 0, ""},
 };
 
+// Memory over a long run (#124), PROSPERO_MEMLOG to record it: each
+// round a session reads big files, another answers at length thrice and
+// compacts, a file opens in Files, every session so far is shown and
+// scrolled in turn, and the window resizes. Then a minute idle.
+static DriveOp memsoakops[] = {
+    {OP_WAIT, W_ENGINE, 0, 0, 10000, ""},
+    {OP_WAIT, W_CONFIG, 0, 0, 10000, ""},
+    // A round
+    {OP_NEWSESSION, 0, 0, 0, 0, "prune"},
+    {OP_WAIT, W_SESSION, 0, 0, 10000, ""},
+    {OP_PROMPT, 0, 0, 0, 0, "Read the big files."},
+    {OP_WAIT, W_SAID, 0, 0, 60000, "Pruned and done."},
+    {OP_OPENFILE, 0, 0, 0, 1000, "big-f3.txt"},
+    {OP_NEWSESSION, 0, 0, 0, 0, ""},
+    {OP_WAIT, W_SESSION, 0, 0, 10000, ""},
+    {OP_PROMPT, 0, 0, 0, 0, "Answer at length."},
+    {OP_WAIT, W_IDLE, 0, 0, 60000, ""},
+    {OP_PROMPT, 0, 0, 0, 0, "Answer at length."},
+    {OP_WAIT, W_IDLE, 0, 0, 60000, ""},
+    {OP_PROMPT, 0, 0, 0, 0, "Answer at length."},
+    {OP_WAIT, W_IDLE, 0, 0, 60000, ""},
+    {OP_MOVE, T_PROMPT, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_TEXT, 0, 0, 0, 300, "/compact"},
+    {OP_KEYDOWN, 0, GKEY_ENTER, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_ENTER, 0, 100, ""},
+    {OP_WAIT, W_COMPACTED, 0, 0, 60000, ""},
+    // The sessions so far, three shown and scrolled
+    {OP_MOVE, T_TRANSCRIPT, 0, 0, 100, ""},
+    {OP_NEXTSESS, 0, 0, 0, 500, ""},
+    {OP_WHEEL, 0, 0, 20, 200, ""},
+    {OP_WHEEL, 0, 0, -20, 200, ""},
+    {OP_NEXTSESS, 0, 0, 0, 500, ""},
+    {OP_WHEEL, 0, 0, 20, 200, ""},
+    {OP_WHEEL, 0, 0, -20, 200, ""},
+    {OP_NEXTSESS, 0, 0, 0, 500, ""},
+    {OP_WHEEL, 0, 0, 20, 200, ""},
+    {OP_WHEEL, 0, 0, -20, 200, ""},
+    {OP_RESIZE, 0, 1100, 700, 800, ""},
+    {OP_RESIZE, 0, 0, 0, 800, ""},
+    {OP_REPEAT, 0, 32, 40, 0, ""},  // back to the round's first
+    {OP_MARK, 0, 0, 0, 60000, "idle"},
+    {OP_RATES, 0, 0, 0, 3000, "idle 60 s after the rounds"},
+    {OP_QUIT, 0, 0, 0, 0, ""},
+};
+
 static ImVec2 rectcenter(Rect r)
 {
     return v2((r.x0+r.x1)/2, (r.y0+r.y1)/2);
@@ -31569,6 +31713,25 @@ static void drivestep(Gui *g)
             guiselect(g, g->drivemain);
         }
         break;
+    case OP_NEXTSESS: {
+        GuiSession *s = g->sess ? g->sess->next : 0;
+        guiselect(g, s ? s : g->sessions);
+    } break;
+    case OP_REPEAT: {
+        i32 n = g->driverounds>0 ? g->driverounds : (i32)op->dy;
+        if (++g->driveround < n) {
+            Arena a = g->frame;
+            Buf   b(&a, 64);
+            print(&b, "drive: round ");
+            print(&b, (i64)g->driveround+1);
+            print(&b, " of ");
+            print(&b, (i64)n);
+            guilog(g, finish(&b));
+            g->drivepc -= (i32)op->dx + 1;
+        } else {
+            g->driveround = 0;
+        }
+    } break;
     case OP_MINCLOSE:
         if (os_guilimits(g->os) & GUI_NOPLACE) {
             // Wayland: a window cannot leave being minimized by itself,
@@ -32174,6 +32337,9 @@ static Str guiusage =
 "  --shots DIR    the checklist saves screenshots there (SDL only)\n"
 "  --idle         measure a minute of idling, quit\n"
 "  --streamtest   measure 30 s of streaming at 100 tok/s, quit\n"
+"  --memsoak      sessions, compactions and files in rounds, for memory\n"
+"                 (#124, with PROSPERO_MEMLOG), then a minute idle, quit\n"
+"    --rounds N     how many (default 40)\n"
 "  --e2e          the checklist's end-to-end part against a real model\n"
 "  --settings     the settings window's checklist, screenshots of each theme\n"
 "  --sessions     the sessions sidebar's checklist: tree, menus, export\n"
@@ -32395,6 +32561,7 @@ static i32 gui_main(Os *os, Arena mem, Str *args, i32 nargs)
     g->os       = os;
     g->started  = os_ticks(os);
     g->logfd    = -1;
+    g->memlogfd = -1;
     g->guilock  = -1;
     g->scrollto = -1;
     g->second   = g->started;
@@ -32423,7 +32590,7 @@ static i32 gui_main(Os *os, Arena mem, Str *args, i32 nargs)
     b32 background = 0, attach = 0, remote = 0, compose = 0, sidebar = 0, plan = 0;
     b32 launch = 0, first = 0, mcp = 0, hosttask = 0, changes = 0, thin = 0;
     b32 terminal = 0, a11y = 0;
-    b32 containers = 0, builtin = 0;
+    b32 containers = 0, builtin = 0, memsoak = 0;
     i64 history = 0;
     Str opendir = {};  // prospero DIR, as given
     i32 bench   = 0;
@@ -32446,6 +32613,11 @@ static i32 gui_main(Os *os, Arena mem, Str *args, i32 nargs)
             idle = 1;
         } else if (a == "--streamtest") {
             streamtest = 1;
+        } else if (a == "--memsoak") {
+            memsoak = 1;
+        } else if (a == "--rounds") {
+            i64 n = optint(args, nargs, &i);
+            g->driverounds = n<1 ? 1 : n>1000000 ? 1000000 : (i32)n;
         } else if (a == "--e2e") {
             e2e = probe = 1;
         } else if (a == "--settings") {
@@ -32565,9 +32737,12 @@ static i32 gui_main(Os *os, Arena mem, Str *args, i32 nargs)
     if (drive || idle || streamtest || e2e || settings || enginestop ||
             background || attach || remote || compose || sidebar || plan || launch ||
             first || mcp || hosttask || changes || thin || containers || terminal || a11y ||
-            builtin) {
+            builtin || memsoak) {
         g->drive = 1;
-        if (a11y == 2) {
+        if (memsoak) {
+            g->ops  = memsoakops;
+            g->nops = countof(memsoakops);
+        } else if (a11y == 2) {
             g->ops  = a11yoffops;
             g->nops = countof(a11yoffops);
         } else if (a11y) {
@@ -32662,8 +32837,11 @@ static i32 gui_main(Os *os, Arena mem, Str *args, i32 nargs)
     // The file workers' (guifs): fstick's, and the far mount table read
     // into it on Linux, 1 MiB
     g->fsmem     = newarena(os_reserve(os, 64*mb));
+    g->memmem    = newarena(os_reserve(os, mb));
+    g->membase   = g->memmem.beg;
     if (!g->perm.beg || !g->frame.beg || !g->vcache->arena.beg || !g->replayr ||
-            !g->cmdr || !g->cfgmem.beg || !g->pendmem.beg || !g->fsmem.beg) {
+            !g->cmdr || !g->cfgmem.beg || !g->pendmem.beg || !g->fsmem.beg ||
+            !g->memmem.beg) {
         os_print(os, 2, "prospero: out of memory\n");
         return 2;
     }
@@ -32777,6 +32955,16 @@ static i32 gui_main(Os *os, Arena mem, Str *args, i32 nargs)
         g->saver   = newsaver(os, &g->perm, g->inipath);
     }
     {
+        Arena a    = g->frame;
+        Str   path = os_getenv(os, &a, "PROSPERO_MEMLOG");
+        if (path.len) {
+            g->memlogfd = os_logopen(os, a, path);
+            if (g->memlogfd < 0) {
+                guilog(g, concat(&a, "cannot open PROSPERO_MEMLOG: ", path));
+            }
+        }
+    }
+    {
         Str cwd = g->drivecwd.len ? g->drivecwd : os_realpath(os, &g->perm, ".");
         // A launcher's folder, System32 from the Start menu or "/" from
         // the Dock, is no one's to work in: new sessions start at home
@@ -32834,6 +33022,9 @@ static i32 gui_main(Os *os, Arena mem, Str *args, i32 nargs)
     readconfig(g, g->frame);
 
     IMGUI_CHECKVERSION();
+    ImHeap *h = &g->imheap;
+    ImGui::GetAllocatorFunctions(&h->alloc, &h->free, &h->ud);
+    ImGui::SetAllocatorFunctions(imheapalloc, imheapfree, h);
     ImGui::CreateContext();
     ImGuiIO &io = ImGui::GetIO();
     io.UserData     = g;
@@ -32960,8 +33151,9 @@ static i32 gui_main(Os *os, Arena mem, Str *args, i32 nargs)
         startquit(g, mem);  // the window went without asking: stop anyway
     }
     {
-        Arena a = g->frame;
-        Buf   b(&a, 512);
+        Arena     a = g->frame;
+        MemReport m = memreport(os, &a);
+        Buf       b(&a, 512);
         print(&b, "exit: frames ");
         print(&b, g->total.frames);
         print(&b, ", presents ");
@@ -32987,8 +33179,16 @@ static i32 gui_main(Os *os, Arena mem, Str *args, i32 nargs)
         print(&b, " ms, max wake ");
         printfloat(&b, (f64)g->maxwakeus/1000, 2);
         print(&b, " ms");
+        print(&b, ", memory MiB: commit ");
+        print(&b, m.os.commit<0 ? m.os.commit : m.os.commit>>20);
+        print(&b, ", resident ");
+        print(&b, m.os.resident<0 ? m.os.resident : m.os.resident>>20);
+        print(&b, ", regions ");
+        print(&b, m.committed>>20);
         guilog(g, finish(&b));
     }
+    g->memlogat = 0;
+    memlog(g);  // the last line, at exit
     toastclear(g);  // nothing left to click through to
     os_guiclose(os);
     if (g->proc) {

@@ -448,6 +448,9 @@ struct Os {
     // GUI's power throttling (os_guithreadfast, os_guibusy)
     b32  (__stdcall *setthreadinfo)(uz, i32, void *, u32);
     b32  (__stdcall *setprocinfo)(uz, i32, void *, u32);
+    // K32GetProcessMemoryInfo, from Windows 7 on, else psapi.dll's
+    // GetProcessMemoryInfo, else null: os_memstat
+    b32  (__stdcall *meminfo)(uz, void *, u32);
     i32             breakaway;  // a creation flag: tools leave our job
     b32             jobless;    // tools run without jobs (jobcheck)
     i32             warned;     // atomic: jobless was reported
@@ -523,7 +526,7 @@ static void os_arenafault(Str msg)
 #endif
 
 // Reservations are committed on demand, a page at a time at minimum.
-static Region *os_reserve(Os *, iz cap)
+static Region *os_reserve(Os *, iz cap, char const *file, i32 line)
 {
     iz    page = 1<<12;
     byte *p    = VirtualAlloc(0, cap, MEM_RESERVE, PAGE_NOACCESS);
@@ -539,6 +542,7 @@ static Region *os_reserve(Os *, iz cap)
     r->base      = p + hdr;
     r->cap       = cap - hdr;
     r->committed = page - hdr;
+    regionlink(r, file, line);
     return r;
 }
 
@@ -552,16 +556,54 @@ static b32 os_commit(Region *r, iz upto)
     if (!VirtualAlloc((uz)beg, len, MEM_COMMIT, PAGE_READWRITE)) {
         return 0;
     }
-    r->committed = upto;
+    regioncommitted(r, upto);
     return 1;
 }
 
 static void os_release(Os *, Region *r)
 {
+    regionunlink(r);
 #if PROSPERO_ARENACHECK
     arenaforget(r, r->base+r->cap);
 #endif
     VirtualFree((uz)r, 0, MEM_RELEASE);
+}
+
+// PROCESS_MEMORY_COUNTERS_EX2, whose last two fields came with Windows
+// 10 1809: before that, the call takes it only up to privws.
+struct W32MemCounters {
+    u32 cb;
+    u32 faults;
+    uz  peakws;
+    uz  ws;
+    uz  quota[4];
+    uz  pagefile;
+    uz  peakpagefile;
+    uz  priv;
+    uz  privws;
+    u64 sharedcommit;
+};
+
+static MemStat os_memstat(Os *os, Arena)
+{
+    MemStat r = {-1, -1};
+    if (!os->meminfo) {
+        return r;
+    }
+    W32MemCounters m = {};
+    m.cb = sizeof(m);
+    if (os->meminfo(GetCurrentProcess(), &m, m.cb)) {
+        r.commit   = (i64)m.priv;
+        r.resident = (i64)m.privws;
+        return r;
+    }
+    m = {};
+    m.cb = (u32)((byte *)&m.privws - (byte *)&m);
+    if (os->meminfo(GetCurrentProcess(), &m, m.cb)) {
+        r.commit   = (i64)m.priv;
+        r.resident = (i64)m.ws;  // shared pages too, for want of better
+    }
+    return r;
 }
 
 
@@ -5138,6 +5180,13 @@ void mainCRTStartup()
                        GetProcAddress(kernel32, (char *)"SetThreadInformation");
     os.setprocinfo   = (b32 (__stdcall *)(uz, i32, void *, u32))
                        GetProcAddress(kernel32, (char *)"SetProcessInformation");
+    os.meminfo = (b32 (__stdcall *)(uz, void *, u32))
+                 GetProcAddress(kernel32, (char *)"K32GetProcessMemoryInfo");
+    if (!os.meminfo) {
+        uz psapi   = LoadLibraryW((c16 *)u"psapi.dll");
+        os.meminfo = !psapi ? 0 : (b32 (__stdcall *)(uz, void *, u32))
+                     GetProcAddress(psapi, (char *)"GetProcessMemoryInfo");
+    }
     jobcheck(&os);
 
     // No dialogs from a crashing child, or from a missing disk

@@ -166,7 +166,7 @@ static void os_arenafault(Str msg)
 #endif
 
 // Reservations are mapped inaccessible and made writable as committed.
-static Region *os_reserve(Os *, iz cap)
+static Region *os_reserve(Os *, iz cap, char const *file, i32 line)
 {
     iz page = pagesize();
     cap += -cap & (page - 1);
@@ -183,6 +183,7 @@ static Region *os_reserve(Os *, iz cap)
     r->base      = p + hdr;
     r->cap       = cap - hdr;
     r->committed = page - hdr;
+    regionlink(r, file, line);
     return r;
 }
 
@@ -197,18 +198,64 @@ static b32 os_commit(Region *r, iz upto)
     if (mprotect(lo, (uz)(hi - lo), PROT_READ|PROT_WRITE)) {
         return 0;
     }
-    r->committed = upto;
+    regioncommitted(r, upto);
     return 1;
 }
 
 static void os_release(Os *, Region *r)
 {
     byte *p = (byte *)r;
+    regionunlink(r);
 #if PROSPERO_ARENACHECK
     arenaforget(p, r->base+r->cap);
 #endif
     munmap(p, (uz)(r->base + r->cap - p));
 }
+
+#if defined(__linux__)
+// RssAnon from /proc/self/status: private resident memory, swap aside.
+static MemStat os_memstat(Os *, Arena scratch)
+{
+    enum : iz { STATUS_MAX = 1 << 14 };
+    MemStat r  = {-1, -1};
+    i32     fd = open("/proc/self/status", O_RDONLY|O_CLOEXEC);
+    if (fd < 0) {
+        return r;
+    }
+    u8 *buf = allocbytes(&scratch, STATUS_MAX);
+    iz  len = 0;
+    while (len < STATUS_MAX) {
+        iz n = read(fd, buf+len, (uz)(STATUS_MAX-len));
+        if (n<0 && errno==EINTR) continue;
+        if (n <= 0) break;
+        len += n;
+    }
+    close(fd);
+    Cut c = {};
+    for (c.tail = {buf, len}; c.tail.len;) {
+        c = cut(c.tail, '\n');
+        Cut kv = cut(c.head, ':');
+        if (kv.ok && kv.head=="RssAnon") {
+            Int kb = parseint(trim(cuttail(trim(kv.tail), 2)));  // " kB"
+            r.resident = kb.ok ? kb.val<<10 : -1;
+        }
+    }
+    return r;
+}
+#elif defined(__APPLE__)
+// The footprint, Activity Monitor's Memory.
+static MemStat os_memstat(Os *, Arena)
+{
+    MemStat        r  = {-1, -1};
+    rusage_info_v2 ri = {};
+    if (!proc_pid_rusage(getpid(), RUSAGE_INFO_V2, (rusage_info_t *)&ri)) {
+        r.resident = (i64)ri.ri_phys_footprint;
+    }
+    return r;
+}
+#else
+static MemStat os_memstat(Os *, Arena) { return {-1, -1}; }
+#endif
 
 
 // Time and entropy

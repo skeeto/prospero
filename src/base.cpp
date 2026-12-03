@@ -28,10 +28,71 @@ void *operator new(uz, T *p) noexcept { return p; }
 // A reserved range of address space, committed on demand. The platform
 // places this header at the start of the reservation (os_reserve).
 struct Region {
-    byte *base;
-    iz    cap;        // reserved bytes from base
-    iz    committed;  // usable bytes from base
+    byte       *base;
+    iz          cap;        // reserved bytes from base
+    iz          committed;  // usable bytes from base: stored relaxed
+                            // (regioncommitted), as the memory report
+                            // reads it from other threads
+    Region     *next;       // the live reservations (regions)
+    Region     *prev;
+    char const *file;       // where it was reserved, for the report
+    i32         line;
 };
+static_assert(sizeof(Region) <= 64, "the platforms give the header 64 bytes");
+
+// Every live reservation, for the memory report (memreport). The
+// platform links each one it makes and unlinks it on release.
+struct RegionList {
+    Region *head;
+    i32     lock;
+    i64     count;  // ever linked
+};
+inline RegionList regions;
+
+static void regionlock()
+{
+    while (__atomic_exchange_n(&regions.lock, 1, __ATOMIC_ACQUIRE)) {}
+}
+
+static void regionunlock()
+{
+    __atomic_store_n(&regions.lock, 0, __ATOMIC_RELEASE);
+}
+
+static void regionlink(Region *r, char const *file, i32 line)
+{
+    r->file = file;
+    r->line = line;
+    r->prev = 0;
+    regionlock();
+    r->next = regions.head;
+    if (r->next) {
+        r->next->prev = r;
+    }
+    regions.head = r;
+    regions.count++;
+    regionunlock();
+}
+
+static void regionunlink(Region *r)
+{
+    regionlock();
+    if (r->prev) {
+        r->prev->next = r->next;
+    } else {
+        regions.head = r->next;
+    }
+    if (r->next) {
+        r->next->prev = r->prev;
+    }
+    regionunlock();
+}
+
+// Set a region's committed size, which other threads may read.
+static void regioncommitted(Region *r, iz committed)
+{
+    __atomic_store_n(&r->committed, committed, __ATOMIC_RELAXED);
+}
 
 // Arenas with a region grow by committing more of it. Only the arena at
 // the top of a region may grow: when splitting one, clear the region on

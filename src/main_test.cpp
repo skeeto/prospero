@@ -104,7 +104,7 @@ extern "C" __declspec(dllimport) void *__stdcall
 extern "C" __declspec(dllimport) int __stdcall
     VirtualFree(void *, size_t, unsigned long) noexcept;
 
-static Region *os_reserve(Os *, iz cap)
+static Region *os_reserve(Os *, iz cap, char const *file, i32 line)
 {
     g_reserves++;
     byte *p = (byte *)VirtualAlloc(0, (uz)cap, 0x2000, 1);  // MEM_RESERVE
@@ -113,9 +113,11 @@ static Region *os_reserve(Os *, iz cap)
         return 0;
     }
     Region *r = (Region *)p;
+    *r = {};
     r->base      = p + 64;
     r->cap       = cap - 64;
     r->committed = 0;
+    regionlink(r, file, line);
     return r;
 }
 
@@ -125,18 +127,19 @@ static b32 os_commit(Region *r, iz upto)
         if (!VirtualAlloc(r->base, (uz)upto, 0x1000, 4)) {
             return 0;
         }
-        r->committed = upto;
+        regioncommitted(r, upto);
     }
     return 1;
 }
 
 static void os_release(Os *, Region *r)
 {
+    regionunlink(r);
     arenaforget(r, r->base+r->cap);
     VirtualFree(r, 0, 0x8000);  // MEM_RELEASE
 }
 #else
-static Region *os_reserve(Os *, iz cap)
+static Region *os_reserve(Os *, iz cap, char const *file, i32 line)
 {
     g_reserves++;
     byte *p = (byte *)malloc((uz)cap);
@@ -144,24 +147,29 @@ static Region *os_reserve(Os *, iz cap)
         return 0;
     }
     Region *r = (Region *)p;
+    *r = {};
     r->base      = p + 64;
     r->cap       = cap - 64;
     r->committed = 0;
+    regionlink(r, file, line);
     return r;
 }
 
 static b32 os_commit(Region *r, iz upto)
 {
-    r->committed = upto>r->committed ? upto : r->committed;
+    regioncommitted(r, upto>r->committed ? upto : r->committed);
     return 1;
 }
 
 static void os_release(Os *, Region *r)
 {
+    regionunlink(r);
     arenaforget(r, r->base+r->cap);
     free(r);
 }
 #endif
+
+static MemStat os_memstat(Os *, Arena) { return {-1, -1}; }
 
 static i64 os_ticks(Os *os) { return os->now; }
 static i64 os_time(Os *os) { return os->now / 1000; }
@@ -708,6 +716,7 @@ static Str istr(Arena *a, i64 v)
 
 #include "test/base_test.cpp"
 #include "test/arenacheck_test.cpp"
+#include "test/memreport_test.cpp"
 #include "test/wide_test.cpp"
 #include "test/reap_test.cpp"
 #include "test/json_test.cpp"
@@ -815,6 +824,7 @@ int main()
 
     test_base(&t);
     test_arenacheck(&t);
+    test_memreport(&t);
     test_wide(&t);
     test_reap(&t);
     test_json(&t);
