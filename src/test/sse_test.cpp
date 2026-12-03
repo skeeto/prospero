@@ -675,8 +675,8 @@ static void test_sse(Test *t)
     }
 
     // Lines, types and data that grow step by step to the cap: each
-    // buffer grows at most once, so the tokenizer stays within its
-    // documented 3*max + 5 KiB of perm
+    // buffer doubles up to it, so the tokenizer stays within its
+    // documented 6*max + 5 KiB of perm
     {
         Arena tmp   = a;
         iz    max   = ((iz)1<<16) + 8;
@@ -722,7 +722,59 @@ static void test_sse(Test *t)
 
         // All three buffers reached the cap, and stopped there
         iz used = state.beg - mark;
-        expect(t, "grow.used", istr(&tmp, used/max), "3");
-        expect(t, "grow.bound", istr(&tmp, used <= 3*max+(5<<10)), "1");
+        expect(t, "grow.used", istr(&tmp, used >= 3*max), "1");
+        expect(t, "grow.bound", istr(&tmp, used <= 6*max+(5<<10)), "1");
+    }
+
+    // The same, but every growth copies, something else allocated after
+    // each feed: still within the bound
+    {
+        Arena tmp   = a;
+        iz    max   = ((iz)1<<16) + 8;
+        Arena state = carve(&tmp, 16*max);
+        byte *mark  = state.beg;
+        Sse   s     = newsse(&state, max);
+        Buf   in(&tmp, 1<<20);
+        for (iz n = 32;; n = n*3/2) {  // up to the longest line
+            n = n<max-7 ? n : max-7;
+            ssefill(&in, "event: ", n, 'e', "\n");
+            ssefill(&in, "data: ", n, 'd', "\n\n");
+            if (n == max-7) {
+                break;
+            }
+        }
+        Str src    = finish(&in);
+        iz  spacer = 0;
+        for (iz i = 0; i < src.len; i += 4096) {
+            Arena feed = tmp;
+            Str   c    = {src.data+i, src.len-i<4096 ? src.len-i : 4096};
+            ssefeed(&s, c, &feed);
+            allocbytes(&state, 1);
+            spacer++;
+        }
+        iz used = state.beg - mark - spacer;
+        expect(t, "copies.end", istr(&tmp, sseend(&s)), "0");
+        expect(t, "copies.bound", istr(&tmp, used <= 6*max+(5<<10)), "1");
+    }
+
+    // An event a little over the first buffers takes a little more, not
+    // the cap (#124: 16 MiB committed per session, for good)
+    {
+        Arena tmp   = a;
+        Arena state = carve(&tmp, 1<<20);
+        byte *mark  = state.beg;
+        Sse   s     = newsse(&state, (iz)16<<20);
+        Buf   in(&tmp, 1<<14);
+        ssefill(&in, "data: ", 3000, 'd', "\n\n");
+        Str src = finish(&in);
+        iz  n   = 0;
+        for (iz i = 0; i < src.len; i += 700) {  // split lines, too
+            Arena feed = tmp;
+            Str   c    = {src.data+i, src.len-i<700 ? src.len-i : 700};
+            n += ssefeed(&s, c, &feed).len;
+        }
+        iz used = state.beg - mark;
+        expect(t, "small.events", istr(&tmp, n), "1");
+        expect(t, "small.used", istr(&tmp, used < (32<<10)), "1");
     }
 }

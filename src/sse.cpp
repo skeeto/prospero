@@ -54,8 +54,11 @@ struct Sse {
 
 // A tokenizer whose buffers live in perm. A line longer than max bytes,
 // or an event with more than max bytes of data, is an error. Buffers
-// start small and grow at most once, so the tokenizer never takes more
-// than 3*max + 5 KiB of perm. The arena must outlive the tokenizer, and
+// start small and double as needed, so a stream of small events takes
+// little, and each buffer's copies sum to under twice its last size: the
+// tokenizer never takes more than 6*max + 5 KiB of perm. Committing max
+// at once instead cost 16 MiB of commit per idle session (#124). The
+// arena must outlive the tokenizer, and
 // must not share memory with ssefeed's arena, as a by-value copy would.
 static Sse newsse(Arena *perm, iz max)
 {
@@ -73,14 +76,25 @@ static Sse newsse(Arena *perm, iz max)
 
 // Append to one of the tokenizer's buffers. None ever holds over max+2
 // bytes (data's final newline, or a non-BOM's first two bytes under a
-// tiny cap), so growth goes straight there, and only once: no chain of
-// abandoned copies is left behind in perm.
+// tiny cap), so growth doubles toward there, and goes all the way once
+// past half: each abandoned copy is at most half of it, each twice the
+// last, so they sum to at most limit, and a buffer takes 2*limit.
 static void sseprint(Sse *s, Buf *b, Str v)
 {
     iz limit = s->max + 2;
     assert(v.len <= limit - b->len);
     if (b->cap-b->len < v.len) {
-        reserve(b, limit - b->len);
+        iz cap = b->cap>limit/2 ? limit : 2*b->cap;
+        cap = cap - b->len < v.len ? b->len + v.len : cap;
+        cap = cap>limit/2 ? limit : cap;
+        if ((byte *)(b->data+b->cap) == b->a->beg) {
+            allocbytes(b->a, cap - b->cap);  // in place
+        } else {
+            u8 *data = allocbytes(b->a, cap);
+            copybytes(data, b->data, b->len);
+            b->data = data;
+        }
+        b->cap = cap;
     }
     print(b, v);
 }
