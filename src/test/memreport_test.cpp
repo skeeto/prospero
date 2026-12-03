@@ -28,7 +28,7 @@ static void test_memreport(Test *t)
     expect(t, "memreport.site", s ? s->file : Str("none"), "memreport_test.cpp");
     expect(t, "memreport.count", istr(&a, s ? s->count : 0), "3");
     expect(t, "memreport.committed", istr(&a, s ? s->committed : 0),
-           istr(&a, 3*mb));  // 2 MiB rounds up to a grain past the first
+           istr(&a, 2*mb + 64*1024));  // 2 MiB rounds up to a 64 KiB grain
     expect(t, "memreport.reserved", istr(&a, s ? s->reserved : 0),
            istr(&a, 3*4*mb));
     b32 sorted = 1;

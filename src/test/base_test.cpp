@@ -23,16 +23,22 @@ static void test_base(Test *t)
 {
     Arena a = t->perm;
 
-    // A region-backed arena commits in grains as it grows, and a scratch
-    // copy's growth is visible to the arena it was copied from.
+    // A region-backed arena commits in grains as it grows, doubling from
+    // 64 KiB to 1 MiB, and a scratch copy's growth is visible to the arena
+    // it was copied from.
     {
         Os     *os = newos(&a, 1<<12);
         iz      mb = (iz)1<<20;
-        Region *r  = os_reserve(os, 4*mb);
+        iz      kb = (iz)1<<10;
+        Region *r  = os_reserve(os, 8*mb);
         Arena   g  = newarena(r);
         expect(t, "arena.empty", istr(&a, g.end - g.beg), "0");
         alloc<u8>(&g, 100);
-        expect(t, "arena.grain", istr(&a, r->committed), istr(&a, mb));
+        expect(t, "arena.grain", istr(&a, r->committed), istr(&a, 64*kb));
+        allocbytes(&g, 64*kb);
+        expect(t, "arena.double", istr(&a, r->committed), istr(&a, 128*kb));
+        allocbytes(&g, 200*kb);
+        expect(t, "arena.again", istr(&a, r->committed), istr(&a, 512*kb));
         {
             Arena tmp = g;
             allocbytes(&tmp, 2*mb);
@@ -40,8 +46,10 @@ static void test_base(Test *t)
         }
         allocbytes(&g, mb);
         expect(t, "arena.parent", istr(&a, g.end - r->base), istr(&a, 3*mb));
+        allocbytes(&g, 2*mb);
+        expect(t, "arena.mib", istr(&a, r->committed), istr(&a, 4*mb));
         expect(t, "arena.fits", istr(&a, fits(&g, 2*mb)), "1");
-        expect(t, "arena.nofit", istr(&a, fits(&g, 4*mb)), "0");
+        expect(t, "arena.nofit", istr(&a, fits(&g, 6*mb)), "0");
         Arena fixed = {g.beg, g.beg+10};
         expect(t, "arena.fixed", istr(&a, fits(&fixed, 11)), "0");
 

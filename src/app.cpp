@@ -4135,6 +4135,12 @@ static void guiopen(Gui *g, GuiSession *s)
 // Show a session, opening it here first if needed.
 static void guiselect(Gui *g, GuiSession *s)
 {
+    if (s->gone) {
+        // Deleted, as a message's sender may be: nothing to open, and a
+        // view made now would never be let go (#124)
+        g->lasterr = Str("the session was deleted");
+        return;
+    }
     if (!s->view && g->enginekind!=ENGINE_FAKE) {
         guiopen(g, s);
     }
@@ -7148,6 +7154,7 @@ static void guigrantkind(Gui *g, GuiSession *s, Str key, Str name, Str host, b32
 }
 
 static void sessgone(Gui *, GuiSession *);
+static void viewrelease(Gui *, GuiSession *);
 // The '@' picker's index (mention.cpp), which sessgone lets go: mention.cpp
 // is included with ui.cpp, further down, so its freeing is named here
 static void mentionidxdrop(Gui *, GuiSession *);
@@ -9293,6 +9300,9 @@ static b32 guiapply(Gui *g, GuiHost *h, Arena a, EvRec *r, Str line)
         // beginning have been lost (it resyncs). Other records, as of a
         // command on a session not open here, are not shown: an open
         // makes its view before it asks for any.
+        if (s && s->gone) {
+            return 0;  // deleted: a straggler, its view let go (#124)
+        }
         GuiSession *p = s && s->parent.len ? findsess(g, h, s->parent) : 0;
         b32 first = r->ev==EV_SESSION && r->seq==1;
         if (!first && !(r->seq && p && p->view)) {
@@ -10999,6 +11009,24 @@ static b32 trashtoasted(Gui *g, GuiSession *s)
 
 // A session is gone from its host: from the sidebar, the transcript
 // and whatever shows its files.
+// Let a session's view go: its regions are released, while the View
+// itself stays in perm, never reused, for those that hold it only by
+// identity (NavSpot, jobsview, copiedview, plan.v, ...).
+static void viewrelease(Gui *g, GuiSession *s)
+{
+    View *v = s->view;
+    if (!v) {
+        return;
+    }
+    s->view     = 0;
+    s->openid   = 0;
+    s->readonly = 0;
+    s->win      = 0;
+    os_release(g->os, v->text.region);
+    os_release(g->os, v->meta.region);
+    os_release(g->os, v->aux.region);
+}
+
 static void sessgone(Gui *g, GuiSession *s)
 {
     s->gone   = 1;
@@ -11042,6 +11070,7 @@ static void sessgone(Gui *g, GuiSession *s)
     if (g->menusess == s) {
         g->menusess = 0;
     }
+    viewrelease(g, s);  // deleted (#124)
     scheddirty(&g->sched);
 }
 
@@ -15465,6 +15494,8 @@ enum : i32 {
                   // order, the first after the last
     OP_REPEAT,    // go back dx ops, until the dy-th time here (--rounds N
                   // instead, if given); not nested
+    OP_DELSHOWN,  // delete the session shown, its view still open, as no
+                  // dialog here does (they close views first)
 };
 // OP_TEXTCWD with text types the --cwd directory and text after it, on
 // Windows with backslashes, as a Windows user types a path.
@@ -15812,6 +15843,7 @@ enum : i32 {
     CHK_HOSTTRIED,
     CHK_FORKED,
     CHK_DELCOUNT,     // the delete confirmation counts dx sessions
+    CHK_GONEVIEWS,    // dx deleted sessions keep a view
     CHK_TRASHTOAST,   // the Trash's toast shown (dx 1) or not (dx 0)
     CHK_GUILOCK,      // this process holds the state directory's window lock
     CHK_ALWAYSBTN,
@@ -16270,6 +16302,7 @@ static Str chknames[] = {
     "the remote's heading connected, or tried",
     "the fork is shown, its draft the prompt that came next",
     "the delete confirmation counts the sessions it takes",
+    "deleted sessions keep no view, or as many as expected",
     "the Trash's toast is shown, or not, as expected",
     "the window lock is held, and by this process",
     "the ask offers Always for its directory, apart from Allow",
@@ -21132,6 +21165,15 @@ static DriveOp sessionsops[] = {
     {OP_CHECK, CHK_TRASHTOAST, 0, 0, 0, ""},
     {OP_CHECK, CHK_SIDE, 0, 0, 0, "G Dropped\n H this\n  S Whole fork"},
     {OP_CHECK, CHK_SIDE, 0, 0, 0, "\n S Greeting (imported)\n"},
+    // Deleted while shown, its view open: the view goes with it (#124)
+    {OP_MOVE, T_SESSTITLE, 0, 0, 100, "Greeting (imported)"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_WAIT, W_OPENED, 0, 0, 10000, ""},
+    {OP_CHECK, CHK_TITLE, 0, 0, 0, "Greeting (imported)"},
+    {OP_DELSHOWN, 0, 0, 0, 2000, ""},
+    {OP_CHECK, CHK_NOSIDE, 0, 0, 0, "S Greeting (imported)"},
+    {OP_CHECK, CHK_GONEVIEWS, 0, 0, 0, ""},
     // Idle: no frames
     {OP_MOVE, T_EMPTY, 0, 0, 6000, ""},  // hover delays and the layout's save
     {OP_MARK, 0, 0, 0, 3000, ""},
@@ -28974,6 +29016,13 @@ static b32 drivecheck(Gui *g, i32 chk)
     }
     case CHK_DELCOUNT:
         return (f32)g->delcount == g->ops[g->drivepc-1].dx;
+    case CHK_GONEVIEWS: {
+        i32 n = 0;
+        for (GuiSession *s = g->sessions; s; s = s->next) {
+            n += s->gone && s->view;
+        }
+        return (f32)n == g->ops[g->drivepc-1].dx;
+    }
     case CHK_TRASHTOAST:
         return (f32)(g->trashtoast.host != 0) == g->ops[g->drivepc-1].dx;
     case CHK_FORKED:
@@ -31736,9 +31785,22 @@ static void drivestep(Gui *g)
             guiselect(g, g->drivemain);
         }
         break;
+    case OP_DELSHOWN:
+        if (g->sess) {
+            guidelete(g, g->frame, g->sess);
+        }
+        break;
     case OP_NEXTSESS: {
-        GuiSession *s = g->sess ? g->sess->next : 0;
-        guiselect(g, s ? s : g->sessions);
+        // The next not deleted, or none once around
+        GuiSession *s     = g->sess && g->sess->next ? g->sess->next : g->sessions;
+        GuiSession *first = s;
+        while (s && s->gone) {
+            s = s->next ? s->next : g->sessions;
+            s = s==first ? 0 : s;
+        }
+        if (s) {
+            guiselect(g, s);
+        }
     } break;
     case OP_REPEAT: {
         i32 n = g->driverounds>0 ? g->driverounds : (i32)op->dy;

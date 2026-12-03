@@ -9204,14 +9204,7 @@ static void sessclose(Gui *g, GuiSession *s)
         guiclose(g, s);
     }
     imgdrop(g, s);
-    View *v = s->view;
-    s->view     = 0;
-    s->openid   = 0;
-    s->readonly = 0;
-    s->win      = 0;
-    os_release(g->os, v->text.region);
-    os_release(g->os, v->meta.region);
-    os_release(g->os, v->aux.region);
+    viewrelease(g, s);
     if (g->sess == s) {
         setcur(g, 0);
     }

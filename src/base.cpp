@@ -150,7 +150,11 @@ static void arenagrow(Arena *a, iz pad, iz count, iz size)
     if (!r || count<0 || count >= (r->base + r->cap - a->beg - pad)/size) {
         os_oom();  // a negative count too: never the frontier moved back
     }
-    iz grain = (iz)1 << 20;
+    // The grain doubles with the commit, from 64 KiB to 1 MiB, so that a
+    // small region (a short transcript, a little file) commits about what
+    // it holds rather than a whole MiB (#124).
+    iz grain = (iz)1 << 16;
+    for (; grain<((iz)1<<20) && grain<=r->committed; grain *= 2) {}
     iz upto  = a->beg - r->base + pad + (count+1)*size;
     upto += -upto & (grain - 1);
     upto  = upto<r->cap ? upto : r->cap;
