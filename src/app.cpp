@@ -24830,14 +24830,15 @@ static DriveOp composeops[] = {
     {OP_CHECK, CHK_PROMPT, 0, 0, 0, ""},
     {OP_MOVE, T_EMPTY, 0, 0, 600, ""},
     {OP_MENTIONS, 0, 1, 0, 300, ""},
-    // Pause mid-stream holds the turn, and Resume, in its place, goes
-    // on; after Stop, the Transcript's Continue goes on with no message
+    // Pause mid-stream lets the reply and its command finish, then holds
+    // the turn, and Resume, in its place, goes on; after Stop, the
+    // Transcript's Continue goes on with no message
     {OP_NEWSESSION, 0, 0, 0, 0, ""},
     {OP_WAIT, W_SESSION, 0, 0, 10000, ""},
-    {OP_PROMPT, 0, 0, 0, 0, "Stream slowly for a while."},
+    {OP_PROMPT, 0, 0, 0, 0, "Stream into a command."},
     {OP_WAIT, W_STREAMING, 0, 0, 10000, ""},
     CLICK(T_NAMED, "pause", 300),
-    {OP_WAIT, W_PAUSED, 0, 0, 5000, ""},
+    {OP_WAIT, W_PAUSED, 0, 0, 10000, ""},
     {OP_SHOT, 0, 0, 0, 300, "compose-paused"},
     CLICK(T_NAMED, "pause", 300),
     {OP_WAIT, W_STREAMING, 0, 0, 10000, ""},

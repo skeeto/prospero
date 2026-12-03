@@ -984,7 +984,7 @@ static Str livelabel(View *v, i32 state)
     if (v && v->busy && state==LIVE_IDLE) {
         return "working";
     } else if (v && v->paused && state==LIVE_IDLE) {
-        return "paused";  // as a restart left it: Resume goes on
+        return "paused";  // as a restart, or a pause's own turn end, left it
     }
     return state==LIVE_TASK     ? Str("subagents") :
            state==LIVE_MCP      ? Str("starting MCP servers") :
@@ -7033,8 +7033,9 @@ static void drawstrip(Gui *g, Arena scratch)
         StripItem *it = stripadd(&st, "pausing before its next request", "pausing",
                                  g->pal->amber);
         if (it) {
-            it->tip = "Paused: what runs now goes on, and the agent waits "
-                      "before its next model request until Resume";
+            it->tip = "Paused: the reply it is writing and the commands it "
+                      "calls go on, then the agent waits before its next model "
+                      "request until Resume or your message";
         }
     }
 
@@ -8478,8 +8479,8 @@ static void drawprompt(Gui *g)
                                       "with your answers to its questions (Enter)"
             : waits==WAITS_ASK      ? "Steer: send to the running turn, which the agent reads "
                                       "once you answer what it asks (Enter)"
-            : v->paused             ? "Steer: send to the paused turn, which the agent reads "
-                                      "once it resumes (Enter)"
+            : v->paused             ? "Steer: send to the paused turn, which ends the pause: "
+                                      "the agent reads it at its next step (Enter)"
                                     : "Steer: send to the running turn, which the agent reads "
                                       "at its next step (Enter)");
     ImGui::EndDisabled();
@@ -8544,13 +8545,18 @@ static void drawprompt(Gui *g)
     itemnamed(g, "pause");
     if (paused) {
         whytip(pwhy.len ? pwhy :
-               Str("Resume: the agent goes on from where it paused (/continue)"));
+               v->busy || v->contmsg ?
+               Str("Resume: the agent goes on from where it paused (/continue)") :
+               Str("Resume: end the pause. The turn ended on its own, so nothing "
+                   "starts until a message, job or subagent starts it (/continue)"));
     } else {
-        whytip(pwhy.len ? concat(&a, "Pause: holds the agent before its next model "
-                                 "request; ", pwhy) :
-               Str("Pause: hold the agent before its next model request, stopping "
-                   "one under way; a running command, question or subagent goes "
-                   "on, and its subagents pause too. The pause outlasts a restart "
+        whytip(pwhy.len ? concat(&a, "Pause: the agent finishes its reply, then holds "
+                                 "before its next model request; ", pwhy) :
+               Str("Pause: the agent finishes the reply it is writing and the "
+                   "commands it calls, then holds before its next model request; "
+                   "a reply that ends the turn ends it, with no reminders. Its "
+                   "subagents pause too, and the pause outlasts a restart. Your "
+                   "next message or Resume ends it; Stop cuts the agent off now "
                    "(/pause)"));
     }
     ImGui::SameLine();

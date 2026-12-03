@@ -61,7 +61,7 @@ static SlashInfo slashinfo[] = {
     {"/shell",   "[NAME]",  "Switch this session's shell, or pick one from a list"},
     {"/effort",  "[LEVEL]", "Set how much this session's model thinks, or pick from a list "
                             "(default: the model's own)"},
-    {"/pause",   "",        "Hold the agent before its next model request, until /continue"},
+    {"/pause",   "",        "Let the agent finish its reply, then hold it until /continue"},
     {"/continue", "",       "Resume a paused agent, or go on after Stop, without a message"},
 };
 static_assert(countof(slashinfo) == SLASH_COUNT);

@@ -1451,7 +1451,22 @@ def sc_cancel_tool(model, n, req):
 
 
 def sc_pause(model, n, req):
-    # A slow stream to pause, then the answer it resumes with
+    # A slow stream that ends in a call, to pause: the stream and the
+    # call finish first; then the answer, with what was steered
+    if n == 0:
+        yield S.head()
+        for i in range(30):
+            yield from text(model, f"word{i} ")
+            yield S.sleep(0.1)
+        yield from call(model, 0, "call_0", "shell", {"command": "echo ran"})
+        yield from finish(model, "tool_calls")
+    else:
+        yield from answer(model, "Resumed.")
+
+
+def sc_pause_cut(model, n, req):
+    # A slow stream, cut by a quit or Stop while a pause waits for it to
+    # end, then the answer it goes on with
     if n == 0:
         yield S.head()
         for i in range(100):
@@ -1462,8 +1477,43 @@ def sc_pause(model, n, req):
         yield from answer(model, "Resumed.")
 
 
-sc_pause_restart = sc_pause
-sc_continue_stop = sc_pause
+sc_pause_restart = sc_pause_cut
+sc_continue_stop = sc_pause_cut
+
+
+def sc_pause_end(model, n, req):
+    # A todo item left open, then a slow final answer paused as it
+    # streams: no reminder follows. The next prompt's turn finishes it.
+    if n == 0:
+        yield from tool(model, n, "todo_write",
+                        {"todos": [{"content": "later", "status": "pending"}]})
+    elif n == 1:
+        yield S.head()
+        for i in range(20):
+            yield from text(model, f"final{i} ")
+            yield S.sleep(0.1)
+        yield from finish(model)
+    elif n == 2:
+        yield from tool(model, n, "todo_write", {"done": ["later"]})
+    else:
+        yield from answer(model, "Next answer.")
+
+
+sc_pause_queue = sc_pause_end
+
+
+def sc_pause_retry(model, n, req):
+    # Paused as it reasons, the request fails with nothing shown: its
+    # retry waits for continue
+    if n == 0:
+        yield S.head()
+        yield from think(model, "Working on it.")
+        yield S.sleep(1.0)
+        yield S.data({"error": {"code": 500, "type": "server_error",
+                                "message": "a passing hiccup"}})
+        yield S.sleep(0.2)
+    else:
+        yield from answer(model, "Retried after the pause.")
 
 
 def sc_pause_tool(model, n, req):
@@ -2248,7 +2298,7 @@ def sc_pause_task(model, n, req):
 def sc_pause_task_b(model, n, req):
     if step(req) == 0:
         yield S.head()
-        for i in range(100):
+        for i in range(30):
             yield from text(model, f"kid{i} ")
             yield S.sleep(0.1)
         yield from finish(model)
@@ -3686,7 +3736,7 @@ GUI_PROMPTS = ("Stream slowly", "Run the tools", "be allowed", "wait for nobody"
                "Start a desktop subagent", "Type on the desktop as a subagent",
                "Start a subagent that messages", "Message the parent as a subagent",
                "Describe the images", "Ask on the side", "Run a long command",
-               "Stream, then pause", "Call the MCP server", "Remember the hosts",
+               "Stream, then pause", "Stream into a command", "Call the MCP server", "Remember the hosts",
                "Answer with links", "Ask me questions", "Describe the files",
                "Cite the files", "Read the cited lines", "Link the far file",
                "Edit the lines", "Edit the far file", "Plan the far change",
@@ -3996,6 +4046,24 @@ def sc_gui(model, n, req):
             yield S.sleep(0.02)
         yield from text(model, "Thought briefly.")
         yield from finish(model)
+    elif "Stream into a command" in prompt:
+        # Pause as it streams: the text and the command finish, then the
+        # turn holds; resumed, a slow stream to Stop; continued, an answer
+        if step == 0:
+            yield S.head()
+            for i in range(100):
+                yield from text(model, f"into{i} ")
+                yield S.sleep(0.02)
+            yield from call(model, 0, f"call_{n}", "shell", {"command": "sleep 1"})
+            yield from finish(model, "tool_calls")
+        elif step == 1:
+            yield S.head()
+            for i in range(300):
+                yield from text(model, f"after{i} ")
+                yield S.sleep(0.01)
+            yield from finish(model)
+        else:
+            yield from answer(model, "Went on.")
     elif "Stream slowly" in prompt:
         yield S.head()
         for i in range(300):

@@ -890,6 +890,11 @@ struct Session {
     b32          cancelled;
     b32          paused;     // the user paused it (pause): no request until
                              // continue, nor a prompt to it while idle
+    b32          endcut;     // its last turn ended cut short (not done):
+                             // continue goes on from it
+    b32          turncompact;// this turn is /compact's: never cut short
+    b32          asis;       // the history ends with a pause_turn response,
+                             // sent back as it is: no note after it
     Slice<Queued> queued;    // prompts waiting for the turn to end
     Slice<Queued> steers;    // input for the next step: asks yield to it
     i64          queueid;    // the latest queued's id
@@ -2926,6 +2931,7 @@ static void mcplazycheck(Session *, Arena);
 static b32  busy(Session *);
 static void setpause(Session *, Arena, b32 on);
 static b32  pausehold(Session *);
+static void holdstep(Session *, Arena);
 static i32  get32(Str);
 static i64  get64(Str);
 static void starttasks(Session *, Arena);
@@ -3182,6 +3188,10 @@ static b32 relaygate(Session *s, Arena scratch, Endpoint *ep)
 // Send the current request once it is admitted at its endpoint.
 static void request(Session *s, Arena scratch)
 {
+    if (!s->cancelled && s->paused && s->purpose==REQ_CHAT) {
+        holdstep(s, scratch);  // a retry, or a resend: continue goes on
+        return;
+    }
     if (!relaygate(s, scratch, reqep(s)) || !authgate(s, scratch, reqep(s))) {
         return;
     } else if (!admit(s, scratch)) {
@@ -3211,8 +3221,9 @@ static void takesteers(Session *s, Arena scratch)
 // room in the context, then its turn at the endpoint.
 static void proceed(Session *s, Arena scratch)
 {
-    if (!s->cancelled && pausehold(s)) {
-        return;  // after a compaction, say: continue goes on
+    if (!s->cancelled && s->paused && s->purpose==REQ_CHAT) {
+        holdstep(s, scratch);  // after a compaction, say: continue goes on
+        return;
     }
     if (!s->discovered) {
         if (relaygate(s, scratch, &s->ep) && authgate(s, scratch, &s->ep)) {
@@ -18361,7 +18372,9 @@ static void finalstep(Session *s, Arena scratch)
         return;
     } else if (fr=="pause_turn" && !f.ncalls) {
         // The server paused a long turn: sent back as it is, with no
-        // message after it, the response goes on where it stopped
+        // message after it, the response goes on where it stopped,
+        // after a pause too (asis)
+        s->asis = 1;
         prepare(s, scratch);
         return;
     }
@@ -18388,6 +18401,12 @@ static void finalstep(Session *s, Arena scratch)
                 return;
             }
             prepare(s, scratch);
+        } else if (s->paused && !s->intask) {
+            // The user paused it, and this response ends the turn: it
+            // ends, with no reminder to go on (#72, #125), and the pause
+            // stays, holding what would start it again. A subagent's
+            // reminders are kept, and held: its report is final.
+            endturn(s, scratch, "done", {});
         } else if (announces(finish(&p->text)) && !jobwaiting(s)) {
             // It said it would go on, but stopped: remind it, a few
             // times, and past that let the turn end as it chose. Not
@@ -18442,8 +18461,9 @@ static void finalstep(Session *s, Arena scratch)
 static void prepare(Session *s, Arena scratch)
 {
     if (!s->cancelled && pausehold(s)) {
-        return;  // steers wait with it: continue goes on
+        return;  // continue goes on, or a steer
     }
+    s->asis = 0;
     takesteers(s, scratch);
     if (s->cancelled) {
         endturn(s, scratch, "cancel", {});
@@ -18564,6 +18584,7 @@ static void beginturn(Session *s, Arena scratch, Str via)
     s->cancelled = 0;
     s->authretried = 0;
     s->msgsent   = 0;
+    s->turncompact = via=="compact";
     s->turn++;
     {
         Arena a = scratch;
@@ -18682,6 +18703,8 @@ static void endturn(Session *s, Arena scratch, Str why, Str err)
         EvOut w = sbegin(s, &b, EV_TURNEND);
         putintkey(&w.json, "turn", s->turn);
         putstrkey(&w.json, "why", why);
+        // As the Transcript's Continue shows (view.cpp's contmsg)
+        s->endcut = why!="done" && why!="side" && !s->turncompact;
         if (err.len) {
             putstrkey(&w.json, "err", err);
         }
@@ -18712,9 +18735,14 @@ static void endturn(Session *s, Arena scratch, Str why, Str err)
     if (changed && !next.text.data) {
         sendqueue(s, scratch);
     }
+    if (s->paused && s->intask && why=="done") {
+        setpause(s, scratch, 0);  // a subagent's ends with its task
+    }
     if (next.text.data) {
         // Its message goes out ahead of the queue without it, so that a
-        // frontend never shows it in neither
+        // frontend never shows it in neither. The user's own message, so
+        // it ends a pause, as a prompt does while idle.
+        setpause(s, scratch, 0);
         startturn(s, scratch, next.text, "queue", next.images, next.files, next.sessions);
         sendqueue(s, scratch);
     } else if (mhop) {
@@ -18860,7 +18888,7 @@ static b32 pausehold(Session *s)
 static void contnote(Session *s, Arena scratch)
 {
     iz n = s->history.len;
-    if (!n || s->history[n-1].role!=ROLE_ASSISTANT) {
+    if (!n || s->history[n-1].role!=ROLE_ASSISTANT || s->asis) {
         return;
     }
     Str   text = "Your previous response was cut off before it finished. "
@@ -18877,37 +18905,12 @@ static void contnote(Session *s, Arena scratch)
     addmsg(s, m);
 }
 
-// Pause the session's turn, and its subagents' here: a model request
-// under way stops, what it showed kept as Stop keeps it (its calls left
-// out, made again), and the step waits (S_PAUSED). Tools, asks, the
-// subagents' calls and a compaction go on; the turn waits at its next
-// step.
-static void pausenow(Session *s, Arena scratch)
+// The step waits for the pause to end (S_PAUSED), after it began
+// (prepare): what it holds of its endpoint let go, its timers off, and
+// counted again as it goes on (resumenow's prepare).
+static void holdstep(Session *s, Arena scratch)
 {
-    for (Session *c = s->e->sessions; c; c = c->next) {
-        if (c->parent==s && busy(c) && !c->paused) {
-            pausenow(c, scratch);
-        }
-    }
-    setpause(s, scratch, 1);
-    i32 st  = s->state;
-    b32 req = requesting(st) || st==S_BACKOFF || st==S_QUEUED ||
-              st==S_RELAY || st==S_AUTH;
-    if (!req || s->purpose!=REQ_CHAT || s->titling) {
-        return;
-    }
-    attemptcost(s, scratch, s->part);  // billed so far
-    if (st == S_DISCOVER) {
-        s->discovered = 0;  // looked at again as it continues
-    } else if (s->part && committed(s->part)) {
-        s->part->calls = {};
-        Slice<Str> used = usedids(s, &scratch);
-        Finished   f    = finishpartial(&s->perm, s->part, 1, s->turn,
-                                        s->steps, used);
-        if (f.blocks.len) {
-            addassistant(s, scratch, f.blocks, "paused", 0);
-        }
-    }
+    attemptcost(s, scratch, s->part);  // billed so far, if any
     flushowed(s, scratch);
     stopreq(s);
     release(s, 0);
@@ -18917,7 +18920,32 @@ static void pausenow(Session *s, Arena scratch)
     disarm(s, T_RELAY);
     s->part  = 0;
     s->steps = s->steps>0 ? s->steps-1 : 0;  // the step is made again
+    if (s->intask && s->treqs>0) {
+        s->treqs--;  // and counted again against the task's budget
+    }
     setstate(s, S_PAUSED);
+}
+
+// Pause the session's turn, and its subagents' here. A model request
+// under way finishes, and the calls it makes run; the turn then waits
+// before its next request (prepare), where a steer would be read, and a
+// response that ends the turn ends it (finalstep). A request not yet
+// under way (waiting for its turn at the endpoint, a retry, a relay, a
+// sign-in) waits at once, as does a retry of one that fails (request).
+// Tools, asks, the subagents' calls and a compaction go on.
+static void pausenow(Session *s, Arena scratch)
+{
+    for (Session *c = s->e->sessions; c; c = c->next) {
+        if (c->parent==s && busy(c) && !c->paused) {
+            pausenow(c, scratch);
+        }
+    }
+    setpause(s, scratch, 1);
+    i32 st      = s->state;
+    b32 waiting = st==S_BACKOFF || st==S_QUEUED || st==S_RELAY || st==S_AUTH;
+    if (waiting && s->purpose==REQ_CHAT && !s->titling) {
+        holdstep(s, scratch);
+    }
 }
 
 // End the pause, its subagents' here too: a step waiting for it goes on.
@@ -23760,6 +23788,10 @@ static Session *loadsession(Engine *e, Arena scratch, Str sid, Str model,
         case EV_TURNEND:
             s->ctxhint = jsonint(jsonget(j, "ctx"), s->ctxhint);
             s->ovctx   = jsonint(jsonget(j, "overflow_ctx"), s->ovctx);
+            if (r.ev == EV_TURNEND) {
+                Str why   = jsonstr(jsonget(j, "why"));
+                s->endcut = why!="done" && why!="side" && !s->turncompact;
+            }
             break;
         case EV_MODE: {
             // A mode unknown here, a newer engine's, is Build
@@ -23850,7 +23882,8 @@ static Session *loadsession(Engine *e, Arena scratch, Str sid, Str model,
             s->paused = jsonint(jsonget(j, "on"), 0) != 0;
             break;
         case EV_TURN:
-            s->turn = jsonint(jsonget(j, "n"), s->turn);
+            s->turn        = jsonint(jsonget(j, "n"), s->turn);
+            s->turncompact = jsonstr(jsonget(j, "via")) == "compact";
             break;
         case EV_USER:
         case EV_NUDGE:
@@ -29376,6 +29409,11 @@ static void command(Engine *e, Arena scratch, Str line)
             Queued q = {clone(&s->perm, text), ++s->queueid, imgs, at.files, at.sessions};
             s->steers = push(&s->perm, s->steers, q);
             sendqueue(s, scratch);
+            if (s->paused) {
+                // The user's message ends the pause, as a prompt's does
+                // while idle: the agent reads it at its next step
+                resumenow(s, scratch);
+            }
         }
     } return;
     case CMD_UNQUEUE:
@@ -29403,6 +29441,11 @@ static void command(Engine *e, Arena scratch, Str line)
         } else if (!s->history.len) {
             reply(e, scratch, id, 0, "nothing to continue: the session "
                   "has no messages yet", sid);
+        } else if (s->paused && !s->endcut) {
+            // Paused as its turn ended on its own: nothing to go on
+            // from, so the pause just ends
+            reply(e, scratch, id, 1, {}, sid);
+            setpause(s, scratch, 0);
         } else {
             // A turn with no message, as Stop or a restart left off
             reply(e, scratch, id, 1, {}, sid);

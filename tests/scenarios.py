@@ -4835,10 +4835,9 @@ def cutoff(msgs):
 
 @scenario(bound=20)
 def pause(t):
-    """Pause stops a streaming response, keeping its text, and holds the
-    turn (live "paused") with no request until continue: a steer waits
-    with it. Continue tells the agent to go on from the cut, in the same
-    turn, with the steer."""
+    """Pause lets a streaming response finish and its call run, then holds
+    the turn (live "paused") with no request; a steer then ends the pause,
+    and the agent reads it at its next step, in the same turn."""
     h = t.headless()
     try:
         sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
@@ -4849,30 +4848,119 @@ def pause(t):
         time.sleep(0.5)
         t.check(h.call("continue", sid=sid).get("ok") == 0, "a running turn is no continue's")
         t.check(h.call("pause", sid=sid).get("ok") == 1, "paused")
+        h.wait(lambda e: e.get("ev") == "pause" and e.get("sid") == sid and
+               e.get("on") == 1)
+        te = h.wait(lambda e: e.get("ev") == "tool.end" and e.get("sid") == sid)
+        t.check(te.get("status") == "ok" and "ran" in te.get("text", ""),
+                f"the call ran: {te}")
+        a = h.all("assistant", sid)
+        t.check(a and a[-1]["finish"] != "paused" and "word29" in str(a[-1]["blocks"]),
+                f"the whole response is kept: {a}")
         h.wait(lambda e: e.get("ev") == "live" and e.get("sid") == sid and
                e.get("state") == "paused")
-        a = h.all("assistant", sid)
-        t.check(a and a[-1]["finish"] == "paused" and "word0" in str(a[-1]["blocks"]),
-                f"the partial text is kept: {a}")
-        p = h.all("pause", sid)
-        t.check(p and p[-1].get("on") == 1, f"the pause record: {p}")
-        h.send("steer", sid=sid, text="also this")
-        h.wait(lambda e: e.get("ev") == "queue" and e.get("sid") == sid and e.get("items"))
         time.sleep(1)
         t.check(len(t.requests()) == 1, f"no request while paused: {len(t.requests())}")
         t.check(not h.all("turn.end", sid), "the turn waits")
-        t.check(h.call("continue", sid=sid).get("ok") == 1, "continued")
+        h.send("steer", sid=sid, text="also this")
         end = h.wait(lambda e: e.get("ev") == "turn.end" and e.get("sid") == sid)
         t.check(end["why"] == "done", f"done: {end}")
         t.check(len(h.all("turn", sid)) == 1, "the same turn")
         p = h.all("pause", sid)
-        t.check(p[-1].get("on") == 0, f"the pause ended: {p}")
+        t.check(p[-1].get("on") == 0, f"the steer ended the pause: {p}")
         msgs = t.requests()[-1]["body"]["messages"]
-        t.check(cutoff(msgs), f"told to go on: {msgs[-3:]}")
+        t.check(not cutoff(msgs), f"no note: nothing was cut: {msgs[-3:]}")
         t.check(any("also this" in str(m.get("content", "")) for m in msgs),
                 f"with the steer: {msgs[-3:]}")
         t.check(h.all("assistant", sid)[-1]["blocks"][-1].get("text") == "Resumed.",
                 "the answer")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=20)
+def pause_end(t):
+    """Paused as it streams a response that ends the turn, with a todo item
+    open: the turn ends done, with no reminder, and the pause stays.
+    Continue then only ends the pause; a prompt goes."""
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        h.send("prompt", sid=sid, text="go")
+        h.wait(lambda e: e.get("ev") == "tool.end" and e.get("sid") == sid)
+        h.wait(lambda e: e.get("ev") == "delta" and e.get("sid") == sid and
+               "final" in e.get("text", ""))
+        t.check(h.call("pause", sid=sid).get("ok") == 1, "paused")
+        end = h.wait(lambda e: e.get("ev") == "turn.end" and e.get("sid") == sid)
+        t.check(end["why"] == "done", f"done: {end}")
+        t.check("final19" in str(h.all("assistant", sid)[-1]["blocks"]), "the whole answer")
+        time.sleep(1)
+        t.check(len(t.requests()) == 2, f"no reminder: {len(t.requests())} requests")
+        t.check(not h.all("nudge", sid), f"no nudge: {h.all('nudge', sid)}")
+        p = h.all("pause", sid)
+        t.check(p and p[-1].get("on") == 1, f"the pause stays: {p}")
+        t.check(h.call("continue", sid=sid).get("ok") == 1, "continued")
+        h.wait(lambda e: e.get("ev") == "pause" and e.get("sid") == sid and
+               e.get("on") == 0)
+        time.sleep(0.5)
+        t.check(len(h.all("turn", sid)) == 1, "continue began no turn")
+        t.check(len(t.requests()) == 2, "nor a request")
+        h.send("prompt", sid=sid, text="next")
+        end = h.wait(lambda e: e.get("ev") == "turn.end" and e.get("sid") == sid and
+                     e.get("turn") == 2)
+        t.check(end["why"] == "done", f"the next turn: {end}")
+        t.check(h.all("assistant", sid)[-1]["blocks"][-1].get("text") == "Next answer.",
+                "its answer")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=20)
+def pause_queue(t):
+    """A prompt queued while a pause waits is the user's own: when the
+    turn ends on its own, it ends the pause and goes."""
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        h.send("prompt", sid=sid, text="go")
+        h.wait(lambda e: e.get("ev") == "delta" and e.get("sid") == sid and
+               "final" in e.get("text", ""))
+        t.check(h.call("pause", sid=sid).get("ok") == 1, "paused")
+        t.check(h.call("prompt", sid=sid, text="next").get("ok") == 1, "queued")
+        end = h.wait(lambda e: e.get("ev") == "turn.end" and e.get("sid") == sid and
+                     e.get("turn") == 2)
+        t.check(end["why"] == "done", f"the queued prompt's turn: {end}")
+        p = h.all("pause", sid)
+        t.check(p and p[-1].get("on") == 0, f"its prompt ended the pause: {p}")
+        t.check(h.all("assistant", sid)[-1]["blocks"][-1].get("text") == "Next answer.",
+                "its answer")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=20)
+def pause_retry(t):
+    """A request that fails after a pause, with nothing shown, is not
+    retried until continue."""
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        h.send("prompt", sid=sid, text="go")
+        h.wait(lambda e: e.get("ev") == "delta" and e.get("sid") == sid)
+        t.check(h.call("pause", sid=sid).get("ok") == 1, "paused")
+        h.wait(lambda e: e.get("ev") == "retry" and e.get("sid") == sid)
+        h.wait(lambda e: e.get("ev") == "live" and e.get("sid") == sid and
+               e.get("state") == "paused", timeout=15)
+        time.sleep(1)
+        t.check(len(t.requests()) == 1, f"no retry while paused: {len(t.requests())}")
+        t.check(h.call("continue", sid=sid).get("ok") == 1, "continued")
+        end = h.wait(lambda e: e.get("ev") == "turn.end" and e.get("sid") == sid)
+        t.check(end["why"] == "done", f"done: {end}")
+        t.check(len(t.requests()) == 2, f"retried once: {len(t.requests())}")
+        t.check(h.all("assistant", sid)[-1]["blocks"][-1].get("text") ==
+                "Retried after the pause.", "the answer")
     finally:
         rc = h.close()
     t.check(rc == 0, f"headless exit {rc}")
@@ -4906,9 +4994,10 @@ def pause_tool(t):
 
 @scenario(bound=30)
 def pause_restart(t):
-    """A quit while paused ends the turn as "paused" and keeps the pause:
-    opened again, continue begins a turn of its own (via "continue") that
-    goes on from the cut, and ends the pause. Stop instead ends a pause."""
+    """A quit while a pause waits for the response cuts it, ends the turn
+    as "paused" and keeps the pause: opened again, continue begins a turn
+    of its own (via "continue") that goes on from the cut, and ends the
+    pause."""
     h = t.headless()
     try:
         sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
@@ -4916,8 +5005,8 @@ def pause_restart(t):
         h.wait(lambda e: e.get("ev") == "delta" and e.get("sid") == sid)
         time.sleep(0.3)
         t.check(h.call("pause", sid=sid).get("ok") == 1, "paused")
-        h.wait(lambda e: e.get("ev") == "live" and e.get("sid") == sid and
-               e.get("state") == "paused")
+        h.wait(lambda e: e.get("ev") == "pause" and e.get("sid") == sid and
+               e.get("on") == 1)
     finally:
         rc = h.close()
     t.check(rc == 0, f"headless exit {rc}")
@@ -4951,7 +5040,8 @@ def pause_restart(t):
 @scenario(bound=20)
 def continue_stop(t):
     """Continue after Stop: a turn with no message that goes on from the
-    text Stop kept; Stop also ends a pause."""
+    text Stop kept; Stop also ends a pause, and cuts the response a pause
+    waits for."""
     h = t.headless()
     try:
         sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
@@ -4979,8 +5069,9 @@ def continue_stop(t):
 
 @scenario(bound=30)
 def pause_task(t):
-    """Pausing the parent pauses its subagent's stream too; continue
-    resumes both, and the parent hears the report."""
+    """Pausing the parent pauses its subagent too: the subagent finishes
+    its response, reports and ends its pause, and the parent holds after
+    the call; continue goes on, with the report."""
     h = t.headless()
     try:
         sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
@@ -4989,19 +5080,24 @@ def pause_task(t):
         h.wait(lambda e: e.get("ev") == "delta" and e.get("sid") == kid)
         time.sleep(0.3)
         t.check(h.call("pause", sid=sid).get("ok") == 1, "paused")
-        h.wait(lambda e: e.get("ev") == "live" and e.get("sid") == kid and
+        kend = h.wait(lambda e: e.get("ev") == "turn.end" and e.get("sid") == kid)
+        t.check(kend["why"] == "done", f"the subagent finished: {kend}")
+        h.wait(lambda e: e.get("ev") == "pause" and e.get("sid") == kid and
+               e.get("on") == 0)
+        t.check([e.get("on") for e in h.all("pause", kid)] == [1, 0],
+                "the subagent paused, and its pause ended with its task")
+        h.wait(lambda e: e.get("ev") == "live" and e.get("sid") == sid and
                e.get("state") == "paused")
-        t.check([e.get("on") for e in h.all("pause", kid)] == [1], "the subagent paused")
         kb = fake_provider_second(t.model)
-        n = len(t.requests(kb))
+        t.check(len(t.requests(kb)) == 1, "one request of the subagent's")
+        n = len(t.requests())
         time.sleep(1)
-        t.check(len(t.requests(kb)) == n, "no request of the subagent's while paused")
+        t.check(len(t.requests()) == n, "no request of the parent's while paused")
         t.check(h.call("continue", sid=sid).get("ok") == 1, "continued")
         end = h.wait(lambda e: e.get("ev") == "turn.end" and e.get("sid") == sid)
         t.check(end["why"] == "done", f"done: {end}")
-        t.check([e.get("on") for e in h.all("pause", kid)] == [1, 0], "and resumed")
         last = h.all("assistant", sid)[-1]["blocks"][-1].get("text", "")
-        t.check("Child resumed." in last, f"the report: {last!r}")
+        t.check("Parent heard:" in last and "kid29" in last, f"the report: {last!r}")
     finally:
         rc = h.close()
     t.check(rc == 0, f"headless exit {rc}")
