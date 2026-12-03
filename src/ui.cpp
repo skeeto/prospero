@@ -19552,14 +19552,18 @@ static b32 beginpane(Gui *g, i32 pane)
     // this frame, already (DockSpace runs before any pane begins), or a
     // floating pane shown last frame. Unread is reckoned before the pane
     // is drawn and so seen, and would mark the front tab for a frame.
-    u64          sig    = 0;
-    b32          unread = paneunread(g, pane, &sig);
-    ImGuiWindow *tab    = ImGui::FindWindowByName(panenames[pane]);
-    ImGuiTabBar *bar    = tab && tab->DockNode ? tab->DockNode->TabBar : 0;
-    b32          front  = tab && tab->DockNode
-                        ? !bar || bar->VisibleTabId==tab->TabId
-                        : g->panedrawn[pane] >= g->total.frames-1;
-    b32          dot    = unread && !front;
+    // A pane left alone in a floating node keeps the node but no host: it
+    // draws as a plain window, with its own title bar, so not docked.
+    u64            sig    = 0;
+    b32            unread = paneunread(g, pane, &sig);
+    ImGuiWindow   *tab    = ImGui::FindWindowByName(panenames[pane]);
+    ImGuiDockNode *node   = tab ? tab->DockNode : 0;
+    b32            docked = node && node->HostWindow;
+    ImGuiTabBar   *bar    = docked ? node->TabBar : 0;
+    b32            front  = docked
+                          ? !bar || bar->VisibleTabId==tab->TabId
+                          : g->panedrawn[pane] >= g->total.frames-1;
+    b32            dot    = unread && !front;
     if (dot) {
         flags |= ImGuiWindowFlags_UnsavedDocument;
     }
@@ -19569,7 +19573,7 @@ static b32 beginpane(Gui *g, i32 pane)
     // unsaved). Ask for those frames, lest nothing else does and the
     // screen keep the old tab (a stale probe frame on the Mac's drive
     // checklist).
-    if (tab && tab->DockNode) {
+    if (docked) {
         ImGuiWindowFlags was = tab->Flags;
         ImGuiWindowFlags pre = tab->FlagsPreviousFrame;
         b32 change = !(was & ImGuiWindowFlags_UnsavedDocument) != !dot;
