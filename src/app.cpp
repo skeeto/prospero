@@ -671,9 +671,11 @@ struct GuiSession {
     i32          depth;     // under its parent in the sidebar, this frame
     b32          kidask;    // a subagent below it needs an answer, this frame
     // Its compose box (compose.cpp): the draft, in a reservation of its
-    // own made as it is first needed, untouched pages costing nothing
+    // own made as it is first needed, committed as its text needs
     Region      *dregion;
-    char        *draft;     // DRAFT_MAX+1 bytes, null until made
+    Arena        darena;    // the draft's alone, so that it grows in place
+    char        *draft;     // dcap bytes of DRAFT_MAX+1, null until made
+    iz           dcap;
     DraftClock   dclock;
     ImGuiID      draftid;   // the box's item, as last drawn
     i32          hist;      // recalling history entry hist (1 the newest), else 0
@@ -7800,8 +7802,10 @@ static b32 hostcan(GuiHost *h, Str name)
 // engine is too old for drafts, or is down, keeps none: the box keeps
 // its text for this run only.
 
-// A session's draft, its buffer made on first use: reserved, and
-// untouched until typed in, it costs no memory.
+// A session's draft, its buffer made on first use: reserved, with room
+// at first for what its header's page has committed already, a few KiB,
+// and more committed only as its text needs (draftgrow). Committing a
+// whole draft's worth cost a MiB for every session ever shown (#124).
 static char *draftbuf(Gui *g, GuiSession *s)
 {
     if (!s->draft) {
@@ -7809,11 +7813,29 @@ static char *draftbuf(Gui *g, GuiSession *s)
         if (!s->dregion) {
             os_oom();
         }
-        Arena a = newarena(s->dregion);
-        s->draft = (char *)allocbytes(&a, DRAFT_MAX+1);
+        s->darena = newarena(s->dregion);
+        iz n = s->darena.end - s->darena.beg;
+        n = n<1 ? 1 : n>DRAFT_MAX+1 ? (iz)DRAFT_MAX+1 : n;
+        s->draft = (char *)allocbytes(&s->darena, n);
+        s->dcap  = n;
         s->draft[0] = 0;
     }
     return s->draft;
+}
+
+// Room in a made draft for n bytes of text and its terminator, up to a
+// draft's worth: its buffer doubles in place, the arena's only one.
+static void draftgrow(GuiSession *s, iz n)
+{
+    n = n<DRAFT_MAX ? n+1 : (iz)DRAFT_MAX+1;
+    if (n > s->dcap) {
+        iz cap = s->dcap>(DRAFT_MAX+1)/2 ? (iz)DRAFT_MAX+1 : 2*s->dcap;
+        cap = cap<n ? n : cap;
+        u8 *more = allocbytes(&s->darena, cap - s->dcap);
+        assert((char *)more == s->draft+s->dcap);
+        (void)more;
+        s->dcap = cap;
+    }
 }
 
 static Str draftstr(GuiSession *s)
@@ -7885,6 +7907,7 @@ static void draftput(Gui *g, GuiSession *s, Str text)
     char *buf = draftbuf(g, s);
     iz    n   = text.len<DRAFT_MAX ? text.len : (iz)DRAFT_MAX;
     while (n>0 && n<text.len && (text[n]&0xc0)==0x80) n--;
+    draftgrow(s, n);
     copybytes(buf, text.data, n);
     buf[n]  = 0;
     s->hist = 0;

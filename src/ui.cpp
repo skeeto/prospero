@@ -7328,7 +7328,7 @@ struct ComposeCb {
 // popup accepted is applied here first, its offsets checked against the
 // token they were taken from. The active box owns every key, so the
 // callback, inside it, is where they are seen.
-static i32 composecb(ImGuiInputTextCallbackData *d)
+static i32 composeedit(ImGuiInputTextCallbackData *d)
 {
     ComposeCb *c  = (ComposeCb *)d->UserData;
     ImGuiIO   &io = ImGui::GetIO();
@@ -7365,6 +7365,8 @@ static i32 composecb(ImGuiInputTextCallbackData *d)
             c->full = 1;
             return 0;
         }
+        // Read-only (the editor holds it), d->Buf is the draft itself
+        draftgrow(c->s, d->BufTextLen - (e->end - e->beg) + e->text.len);
         d->DeleteChars((i32)e->beg, (i32)(e->end - e->beg));
         d->InsertChars((i32)e->beg, e->text.cdata, e->text.cdata + e->text.len);
         d->CursorPos = d->SelectionStart = d->SelectionEnd = (i32)e->caret;
@@ -7416,6 +7418,7 @@ static i32 composecb(ImGuiInputTextCallbackData *d)
         if (k.pos && (i<0 || text.len>=d->BufSize)) {
             break;
         }
+        draftgrow(c->s, text.len);  // read-only, d->Buf is the draft
         d->DeleteChars(0, d->BufTextLen);
         d->InsertChars(0, text.cdata, text.cdata+text.len);
         d->CursorPos = d->SelectionStart = d->SelectionEnd = d->BufTextLen;
@@ -7425,6 +7428,19 @@ static i32 composecb(ImGuiInputTextCallbackData *d)
     } break;
     }
     return 0;
+}
+
+// The box's callback: the edit, then room in the draft for the text it
+// leaves, which the box writes back before the callback is next called.
+// Every frame the box is active calls it (CallbackAlways), so the draft
+// is committed only as far as its text has reached (draftbuf).
+static i32 composecb(ImGuiInputTextCallbackData *d)
+{
+    i32 r = composeedit(d);
+    if (d->EventFlag != ImGuiInputTextFlags_CallbackCharFilter) {
+        draftgrow(((ComposeCb *)d->UserData)->s, d->BufTextLen);
+    }
+    return r;
 }
 
 // A context menu pick, as its key chord, queued for the next frame's
@@ -8255,6 +8271,12 @@ static void drawprompt(Gui *g)
     i32 selbefore = g->mentionsel;  // the pick before this frame's keys
     ImGui::PushID(s);
     ImGui::BeginDisabled(none);
+    // Room for what the box may write before its callback: the text it
+    // held as it lost focus, given back in its next frame
+    ImGuiContext *ctx = ImGui::GetCurrentContext();
+    if (ctx->InputTextDeactivatedState.ID == id) {
+        draftgrow(s, ctx->InputTextDeactivatedState.TextA.Size);
+    }
     b32 send = ImGui::InputTextMultiline("##prompt", buf, DRAFT_MAX+1, size, flags, composecb, &cb);
     ImGui::EndDisabled();
     b32 edited = ImGui::IsItemEdited();
