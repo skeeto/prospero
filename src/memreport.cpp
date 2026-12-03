@@ -51,9 +51,11 @@ static MemReport memreport(Os *os, Arena *a)
         i64 reserved  = g->base + g->cap - (byte *)g;
         iz  i = 0;
         for (; i < n; i++) {
+            // Compared as Str: strcmp would be the CRT's on Windows
             char const *f = sites[i].file.cdata;
-            if (sites[i].line==g->line &&
-                    (f==g->file || !__builtin_strcmp(f, g->file))) {
+            if (sites[i].line==g->line && (f==g->file ||
+                    Str{(u8 *)f, (iz)__builtin_strlen(f)} ==
+                    Str{(u8 *)g->file, (iz)__builtin_strlen(g->file)})) {
                 break;
             }
         }
