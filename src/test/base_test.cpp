@@ -62,6 +62,38 @@ static void test_base(Test *t)
         os_release(os, r);
     }
 
+    // Decommit: only explicit, only past the arena's beg (and keep),
+    // only when worth DECOMMIT_MIN, the arena's end following; growth
+    // commits again from the cut (#124)
+    {
+        Os     *os  = newos(&a, 1<<12);
+        iz      mb  = (iz)1<<20;
+        Region *r   = os_reserve(os, 64*mb);
+        Arena   g   = newarena(r);
+        i64     was = g_decommits;
+        u8     *p   = allocbytes(&g, 40*mb);
+        iz      cut = 10*mb + 5;
+        p[cut-1] = 0x5a;
+        g.beg = r->base + cut;
+        arenadecommit(&g, 8*mb);
+        expect(t, "decommit.keep", istr(&a, r->committed), istr(&a, 18*mb + 5));
+        expect(t, "decommit.end", istr(&a, g.end - r->base), istr(&a, 18*mb + 5));
+        arenadecommit(&g, 0);
+        expect(t, "decommit.cut", istr(&a, r->committed), istr(&a, cut));
+        expect(t, "decommit.kept", istr(&a, p[cut-1]), "90");
+        expect(t, "decommit.calls", istr(&a, g_decommits-was), "2");
+        allocbytes(&g, 2*mb);
+        expect(t, "decommit.small", istr(&a, r->committed), istr(&a, 13*mb));
+        arenadecommit(&g, 0);
+        expect(t, "decommit.notworth", istr(&a, r->committed), istr(&a, 13*mb));
+        allocbytes(&g, 20*mb);
+        expect(t, "decommit.regrow", istr(&a, r->committed), istr(&a, 33*mb));
+        regiondecommit(r, 0);
+        expect(t, "decommit.region", istr(&a, r->committed), "0");
+        expect(t, "decommit.calls2", istr(&a, g_decommits-was), "3");
+        os_release(os, r);
+    }
+
     struct { Str in, want; } ints[] = {
         {"0", "0"},
         {"-0", "0"},

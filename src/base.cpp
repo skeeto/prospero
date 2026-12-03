@@ -135,6 +135,14 @@ struct Arena {
 // Provided by the platform layer: commit a region from its base up to
 // the given size, updating committed. Returns 0 on failure.
 static b32 os_commit(Region *, iz upto);
+// Provided by the platform layer: give back a region's committed pages
+// past keep bytes from its base, rounded up to a page so that no byte
+// below keep is lost, and set committed to keep. Those pages fault when
+// touched until committed again, and then hold anything (zeroes on
+// Windows and Linux, maybe the old bytes on macOS): only alloc zeroes.
+// On Linux the resident set drops but the commit charge does not. On
+// the region's own thread only, with nothing past keep in use.
+static void os_decommit(Region *, iz keep);
 
 #if PROSPERO_ARENACHECK
 inline void arenacheck_alloc(Arena *, byte *, iz, void *pc);
@@ -168,6 +176,33 @@ static void arenagrow(Arena *a, iz pad, iz count, iz size)
     arenafresh(r, r->base+was, r->base+r->committed);
 #endif
     a->end = r->base + r->committed;
+}
+
+// Decommit only what is worth a system call and the faults to come back.
+enum : iz { DECOMMIT_MIN = (iz)4 << 20 };
+
+// Give back a per-use region's commit past keep bytes from its base,
+// between uses: no arena over it in use, and no pointer into it kept.
+// Explicit only: nothing in alloc or arenagrow ever decommits (#124).
+static void regiondecommit(Region *r, iz keep)
+{
+    if (r->committed-keep >= DECOMMIT_MIN) {
+        os_decommit(r, keep);
+    }
+}
+
+// Give back the commit of a's region past keep bytes after a->beg, and
+// bring a->end down with it, if at least min. The arena must be its
+// region's top, and no other copy of it may allocate again, nor
+// anything past beg+keep be in use.
+static void arenadecommit(Arena *a, iz keep, iz min = DECOMMIT_MIN)
+{
+    Region *r    = a->region;
+    iz      upto = a->beg - r->base + keep;
+    if (r->committed-upto > 0 && r->committed-upto >= min) {
+        os_decommit(r, upto);
+        a->end = r->base + r->committed;
+    }
 }
 
 // Whether need more bytes can be allocated, counting uncommitted space.

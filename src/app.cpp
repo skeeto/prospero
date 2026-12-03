@@ -1770,6 +1770,7 @@ struct Gui {
     b32                reissuing;  // replies may be lost: send again
     i64                resyncs;
     Region            *replayr;    // log copies for resyncs
+    iz                 vcachemin;  // the least a view cache reset gives back
     Region            *cmdr;       // commands being written
     iz                 inboxcap;
 
@@ -9492,6 +9493,7 @@ static void resync(Gui *g, GuiSession *s)
     }
     v->loose = loose;
     v->lost  = 0;
+    regiondecommit(g->replayr, 0);  // as large as the log was (#124)
     if (!v->busy) {
         // A queue record, which no log keeps, may have been lost: an
         // idle session's engine waits with nothing queued
@@ -14777,7 +14779,25 @@ static void gui_frame(Gui *g)
     if (g->fontdirty) {
         fontsize(g);  // zoomed, [ui] font_size changed, or fonts added
     }
-    cachereset(g->vcache, 0);
+    if (cachereset(g->vcache, 0)) {
+        // Past its budget, as a day of long transcripts at several widths
+        // may bring it: keep an eighth (64 MiB) for the next frames to
+        // fill again (#124). Only here, at the frame's start, where nothing holds a
+        // copy of its arena; not for the forced resets of fontsize.
+        Region *r   = g->vcache->arena.region;
+        iz      was = r->committed;
+        arenadecommit(&g->vcache->arena, g->vcache->max/8, g->vcachemin);
+        if (r->committed < was) {
+            // Straight to stderr: guilog would ask for another frame, and
+            // keep the line in perm, every reset
+            Arena a = g->frame;
+            Buf   b(&a, 64);
+            print(&b, "prospero: view cache: gave back ");
+            print(&b, (i64)((was - r->committed) >> 10));
+            print(&b, " KiB\n");
+            os_print(g->os, 2, finish(&b));
+        }
+    }
     filesframe(g);
     guifstick(g);  // its deadline consumed by schedbegin
     if (g->held && s->now>=g->holduntil) {
@@ -32936,6 +32956,14 @@ static i32 gui_main(Os *os, Arena mem, Str *args, i32 nargs)
         g->realtoast  = g->drive && os_getenv(os, &a, "PROSPERO_TEST_TOAST").len;
         g->drivefocus = g->drive;  // focused, until a step says not
         g->realterm   = g->drive && os_getenv(os, &a, "PROSPERO_TEST_TERMINAL").len;
+        // A small view cache, in MiB, so that a checklist resets it, and
+        // gives its pages back, often (#124)
+        Int vc = parseint(os_getenv(os, &a, "PROSPERO_TEST_VCACHE_MB"));
+        g->vcachemin = DECOMMIT_MIN;
+        if (vc.ok && vc.val>0 && vc.val<512) {
+            g->vcache->max = vc.val * mb;
+            g->vcachemin   = 0;  // every reset gives back, however little
+        }
     }
     g->nosession.stick = 1;
     g->nosession.view  = newview(&g->perm, g->vcache, os_reserve(os, 16*mb),

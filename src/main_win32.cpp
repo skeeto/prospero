@@ -69,6 +69,7 @@ enum : i32 {
     INVALID_FILE_ATTRIBUTES           = -1,
     IO_REPARSE_TAG_NAME_SURROGATE     = 0x20000000,  // symlinks, junctions
     MEM_COMMIT                        = 0x1000,
+    MEM_DECOMMIT                      = 0x4000,
     MEM_RELEASE                       = 0x8000,
     MEM_RESERVE                       = 0x2000,
     MOVEFILE_REPLACE_EXISTING         = 1,
@@ -558,6 +559,23 @@ static b32 os_commit(Region *r, iz upto)
     }
     regioncommitted(r, upto);
     return 1;
+}
+
+static void os_decommit(Region *r, iz keep)
+{
+    if (keep >= r->committed) {
+        return;
+    }
+    uz    page = 1<<12;
+    byte *lo   = (byte *)((uz)(r->base + keep + page - 1) & -page);
+    byte *hi   = r->base + r->committed;
+    if (lo < hi) {  // never a size of 0, which means the whole reservation
+#if PROSPERO_ARENACHECK
+        arenaforget(lo, hi);
+#endif
+        VirtualFree((uz)lo, hi - lo, MEM_DECOMMIT);
+    }
+    regioncommitted(r, keep);
 }
 
 static void os_release(Os *, Region *r)

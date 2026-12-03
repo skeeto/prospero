@@ -2728,9 +2728,10 @@ def main():
             # trace, so any build passes, and a failure leaves its calls
             env = dict(env or {}, PROSPERO_AXTRACE=host.path("axtrace.log"))
         memlog = None
-        if args.mode == "memsoak":
+        if args.mode in ("memsoak", "bench"):
             memlog = os.environ.get("PROSPERO_MEMLOG") or host.path("memlog.jsonl")
             env = dict(env or {}, PROSPERO_MEMLOG=memlog)
+        if args.mode == "memsoak":
             if args.minute_ms:
                 env["PROSPERO_TEST_MINUTE_MS"] = str(args.minute_ms)
             if args.rounds:
@@ -2779,7 +2780,7 @@ def main():
         else:
             print(f"the URL include was fetched {fetched} times ({total} in both runs)")
         problems += far.close(args.keep)
-    if args.mode == "memsoak":
+    if args.mode in ("memsoak", "bench"):
         path = os.environ.get("PROSPERO_MEMLOG") or host.path("memlog.jsonl")
         print(f"memsoak: the memory log is {path}")
         memsummary(host.read(path) or "")

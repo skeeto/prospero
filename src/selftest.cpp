@@ -790,7 +790,49 @@ static void testarena(Selftest *t, Arena scratch)
     }
     MemReport m = memreport(os, &scratch);
     check(t, m.committed >= size, "the memory report sees the region");
+
+    // Given back past the middle of a page, every byte before the cut
+    // kept, the system's counts drop, and what grows back is writable
+    // (#124)
+    iz   keep = size/2 + 1234;
+    Region was  = *r;
+    p[keep-1] = 0x5a;
+    g.beg = r->base + keep;
+    i64 t1 = os_ticks(os);
+    arenadecommit(&g, 0);
+    i64 dt1 = os_ticks(os) - t1;
+    check(t, r->committed == keep, "os_decommit sets committed to the cut");
+    check(t, g.end == r->base+r->committed, "the arena's end follows the cut");
+    check(t, r->base==was.base && r->cap==was.cap, "the header survives");
+    ok = p[keep-1] == 0x5a;
+    for (iz i = 0; i < keep-1; i += 4096) {
+        ok &= p[i] == (u8)(i >> 12);
+    }
+    check(t, ok, "every byte before the cut survives");
+    MemStat cut = os_memstat(os, scratch);
+    iz      gone = size - keep;
+    if (cut.resident>=0 && after.resident>=0) {
+        i64 drop = after.resident - cut.resident;
+        check(t, drop >= gone/2, "os_memstat's resident count drops");
+        report(os, scratch, "resident dropped by", (f64)drop/(1<<20), 0,
+               " MiB");
+    }
+    if (cut.commit>=0 && after.commit>=0) {
+        i64 drop = after.commit - cut.commit;
+        check(t, drop >= gone/10*9, "os_memstat's commit count drops");
+        report(os, scratch, "commit dropped by", (f64)drop/(1<<20), 0, " MiB");
+    }
+    u8 *q = allocbytes(&g, gone);
+    for (iz i = 0; i < gone; i += 4096) {
+        q[i] = (u8)(i >> 12);
+    }
+    ok = 1;
+    for (iz i = 0; i < gone; i += 4096) {
+        ok &= q[i] == (u8)(i >> 12);
+    }
+    check(t, ok, "pages committed again hold data");
     os_release(os, r);
+    report(os, scratch, "128 MiB decommitted in", millis(dt1), 2, " ms");
     report(os, scratch, "256 MiB committed and touched in", millis(dt), 1,
            " ms");
 }

@@ -812,14 +812,18 @@ static View *newview(Arena *perm, ViewCache *c, Region *text, Region *meta,
 // At frame start: drop every cached document and layout if the cache
 // has grown past its budget. Nothing from the cache may be held across
 // this call. Measured heights stay right: layouts are only made again.
-static void cachereset(ViewCache *c, b32 force)
+// Start the cache over once past its budget, or when forced. Returns
+// whether it did: everything in it is then stale by gen.
+static b32 cachereset(ViewCache *c, b32 force)
 {
     if (force || c->arena.beg-c->base > c->max) {
         c->arena.beg = c->base;
         c->gen++;
         c->memo   = 0;
         c->lcache = 0;
+        return 1;
     }
+    return 0;
 }
 
 // Newlines in s, eight bytes at a time: a history's texts are megabytes,

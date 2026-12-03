@@ -162,6 +162,7 @@ static void os_arenafault(Str msg)
 }
 #endif
 static b32 os_commit(Region *, iz) { return 0; }
+static void os_decommit(Region *, iz) {}
 static Region *os_reserve(Os *, iz, char const *, i32) { return 0; }
 static void os_release(Os *, Region *) {}
 static MemStat os_memstat(Os *, Arena) { return {-1, -1}; }

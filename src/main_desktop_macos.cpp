@@ -190,6 +190,9 @@ static b32 os_commit(Region *r, iz upto)
     return 1;
 }
 
+// The helper never decommits: nothing to give back.
+static void os_decommit(Region *, iz) {}
+
 static Region *reserve(iz cap)
 {
     iz page = pagesize();

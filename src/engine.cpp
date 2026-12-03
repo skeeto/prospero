@@ -29908,6 +29908,9 @@ static void enginethread(void *arg)
             ms = wait<0 ? 0 : wait>3600000 ? 3600000 : (i32)wait;
         }
         if (ms) {
+            // Idle: no replay in use, and the last may have been a whole
+            // large log (#124)
+            regiondecommit(e->replay, 0);
             mailwait(e->in, ms);
         }
 

@@ -198,8 +198,39 @@ static b32 os_commit(Region *r, iz upto)
     if (mprotect(lo, (uz)(hi - lo), PROT_READ|PROT_WRITE)) {
         return 0;
     }
+#ifdef __APPLE__
+    // Pages given back reusable count again in the footprint (os_decommit)
+    madvise(lo, (uz)(hi - lo), MADV_FREE_REUSE);
+#endif
     regioncommitted(r, upto);
     return 1;
+}
+
+static void os_decommit(Region *r, iz keep)
+{
+    if (keep >= r->committed) {
+        return;
+    }
+    uz    page = (uz)pagesize();
+    byte *lo   = (byte *)((uz)(r->base + keep + page - 1) & -page);
+    byte *hi   = (byte *)((uz)(r->base + r->committed + page - 1) & -page);
+    if (lo < hi) {
+#if PROSPERO_ARENACHECK
+        arenaforget(lo, hi);
+#endif
+        // Dropped from the resident set (on macOS, from the footprint),
+        // then made to fault. A failure leaves dead pages mapped, never
+        // a hole in the reservation.
+#ifdef __APPLE__
+        if (madvise(lo, (uz)(hi - lo), MADV_FREE_REUSABLE)) {
+            madvise(lo, (uz)(hi - lo), MADV_DONTNEED);
+        }
+#else
+        madvise(lo, (uz)(hi - lo), MADV_DONTNEED);
+#endif
+        mprotect(lo, (uz)(hi - lo), PROT_NONE);
+    }
+    regioncommitted(r, keep);
 }
 
 static void os_release(Os *, Region *r)

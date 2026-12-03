@@ -132,6 +132,24 @@ static b32 os_commit(Region *r, iz upto)
     return 1;
 }
 
+static i64 g_decommits;  // os_decommit calls that gave pages back
+
+static void os_decommit(Region *r, iz keep)
+{
+    if (keep >= r->committed) {
+        return;
+    }
+    uz    page = 1<<12;
+    byte *lo   = (byte *)((uz)(r->base + keep + page - 1) & -page);
+    byte *hi   = r->base + r->committed;
+    if (lo < hi) {
+        arenaforget(lo, hi);
+        VirtualFree(lo, (uz)(hi - lo), 0x4000);  // MEM_DECOMMIT
+    }
+    g_decommits++;
+    regioncommitted(r, keep);
+}
+
 static void os_release(Os *, Region *r)
 {
     regionunlink(r);
@@ -159,6 +177,26 @@ static b32 os_commit(Region *r, iz upto)
 {
     regioncommitted(r, upto>r->committed ? upto : r->committed);
     return 1;
+}
+
+static i64 g_decommits;  // os_decommit calls that gave pages back
+
+// Whole pages given back are spoiled, as a stale use would find them;
+// the page with the cut stays, as on the platforms.
+static void os_decommit(Region *r, iz keep)
+{
+    if (keep >= r->committed) {
+        return;
+    }
+    uz    page = 1<<12;
+    byte *lo   = (byte *)((uz)(r->base + keep + page - 1) & -page);
+    byte *hi   = r->base + r->committed;
+    if (lo < hi) {
+        arenaforget(lo, hi);
+        __builtin_memset(lo, 0xa5, (uz)(hi - lo));
+    }
+    g_decommits++;
+    regioncommitted(r, keep);
 }
 
 static void os_release(Os *, Region *r)
