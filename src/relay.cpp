@@ -59,6 +59,7 @@ struct RelayEp {
     i32        kind;    // EP_*
     Slice<Str> models;  // as its listing gave them, none for any
     b32        inlines; // it passes on anbeta, for tools defined inline
+    b32        warm;    // a builtin endpoint's model prefills ahead (REQ_WARM)
 };
 
 // A connected computer's offer, kept after it goes, so that the sessions
@@ -366,6 +367,7 @@ static void relayparse(RelayPeer *p, Arena *a, Json *o)
         for (Json *m = jsonget(x, "betas")->child; m; m = m->next) {
             ep.inlines |= jsonstr(m) == anbeta;
         }
+        ep.warm = kind==EP_BUILTIN && jsonflag(jsonget(x, "warm"), 0);
         p->eps = push(a, p->eps, ep);
 
         print(&eps, "[endpoint ");
@@ -685,6 +687,15 @@ static b32 relayinline(Session *s, Endpoint *ep)
     RelayPeer *p = s->relaypeer ? relaypeerbynum(s->e, s->relaypeer) : 0;
     RelayEp   *x = p ? relayepof(p, ep) : 0;
     return x && x->inlines;
+}
+
+// Whether the computer that relays session s's calls to ep, a builtin
+// endpoint, prefills a warm's prompt (REQ_WARM) rather than answer it.
+static b32 relaywarm(Session *s, Endpoint *ep)
+{
+    RelayPeer *p = s->relaypeer ? relaypeerbynum(s->e, s->relaypeer) : 0;
+    RelayEp   *x = p ? relayepof(p, ep) : 0;
+    return x && x->warm;
 }
 
 // A listing of the models that computers here offer at ep, as /v1/models
@@ -1198,8 +1209,10 @@ static void relayadmit(Engine *e, Arena scratch, RelayServe *v)
         probe(e, p, &v->ep, scratch);
     }
     pointlimits(p);
+    b32 one = v->ep.kind == EP_BUILTIN;  // one call at a time, as admit has it
+    p->maxreq = p->maxreq ? p->maxreq : one;
     i32 cap = confint(cfg, "model", v->model, "max_concurrent");
-    cap = cap ? cap : sl ? sl : p->slots ? p->slots : 4;
+    cap = cap ? cap : one ? 1 : sl ? sl : p->slots ? p->slots : 4;
     v->admid     = ++e->nextid;
     v->point     = p;
     v->slot      = SLOT_WAIT;
@@ -1207,8 +1220,8 @@ static void relayadmit(Engine *e, Arena scratch, RelayServe *v)
     admenqueue(p, &e->perm, v->admid, v->model, cap, ll || p->cfgmodels,
                os_ticks(e->os));
     pump(e, p);
-    if (v->slot==SLOT_WAIT && p->maxreq==1) {
-        titleyieldat(e, p, scratch);  // as a local request would (admit)
+    if (v->slot == SLOT_WAIT) {
+        asideyieldat(e, p, scratch, p->maxreq==1);  // as a local request would (admit)
     }
 }
 

@@ -240,11 +240,12 @@ static_assert(countof(nudgeinfo) == N_COUNT);
 enum : i32 {
     REQ_CHAT,     // what a request is for: a step of the turn
     REQ_COMPACT,  // a summary of older messages
-    REQ_TITLE,    // the session's title, after its turn (titling)
+    REQ_TITLE,    // the session's title, after its turn (aside)
     REQ_SEARCH,   // a web search an Anthropic model makes (Owed only)
+    REQ_WARM,     // the next turn's prefix, prefilled as the user types (aside)
 };
 
-static Str reqnames[] = {"chat", "compact", "title", "search"};
+static Str reqnames[] = {"chat", "compact", "title", "search", "warm"};
 
 
 enum : i32 {
@@ -949,9 +950,11 @@ struct Session {
                              // older reasoning bound to what it changed
     Compact      cp;         // with REQ_COMPACT
     Titler       tt;         // with REQ_TITLE
-    b32          titling;    // a title's request holds the slot, while
-                             // the session is idle as far as all else
-                             // can tell (busy, live): a turn stops it
+    b32          aside;      // an idle-time request (a title, a warm)
+                             // holds the slot, while the session is idle
+                             // as far as all else can tell (busy, live):
+                             // a turn stops it
+    i64          warmseq;    // the log's seq last warmed (warmstart)
     b32          titled;     // by a model, or the user: never again
     i32          titletries; // in this process
     b32          compactnext;  // the turn compacts, as asked (compact)
@@ -1446,7 +1449,7 @@ static void live(Session *s)
     Os   *os  = s->e->os;
     i64   now = os_ticks(os);
     EvOut w   = sbegin(s, &b, EV_LIVE);
-    i32   st  = s->titling ? (i32)S_IDLE : s->state;  // titling: idle
+    i32   st  = s->aside ? (i32)S_IDLE : s->state;  // aside: idle
     b32   cp  = s->purpose==REQ_COMPACT && requesting(st);
     putstrkey(&w.json, "state", cp ? Str("compacting") : statenames[st]);
     putgauge(s, &w.json, requesting(st) ? s->sentest : estimate(s));
@@ -1557,7 +1560,7 @@ static void sendqueue(Session *s, Arena scratch)
 
 static void setstate(Session *s, i32 state)
 {
-    if (s->titling) {
+    if (s->aside) {
         s->state = state;  // the session is idle to all else
         return;
     }
@@ -2599,7 +2602,7 @@ static Str kindkey(Arena *a, Str url, Str model)
 
 // Wait for the current request's turn at its endpoint. Returns 1 if it
 // may go now; otherwise the session waits, queued, for its T_ADMIT.
-static void titleyieldat(Engine *, AdmPoint *, Arena);
+static void asideyieldat(Engine *, AdmPoint *, Arena, b32 titles);
 
 static b32 admit(Session *s, Arena scratch)
 {
@@ -2638,8 +2641,9 @@ static b32 admit(Session *s, Arena scratch)
     cap = cap ? cap : one ? 1 : mi.slots ? mi.slots : p->slots ? p->slots : 4;
 
     // Where requests go one at a time, a title waits for a quiet
-    // endpoint, and gives the place up to any other that must wait
-    b32 bg = s->purpose==REQ_TITLE && p->maxreq==1;
+    // endpoint, and gives the place up to any other that must wait; a
+    // warm goes only on a quiet endpoint, and stops for any other
+    b32 bg = (s->purpose==REQ_TITLE && p->maxreq==1) || s->purpose==REQ_WARM;
     s->admid     = s->admid ? s->admid : ++e->nextid;
     s->point     = p;
     s->slot      = SLOT_WAIT;
@@ -2647,8 +2651,8 @@ static b32 admit(Session *s, Arena scratch)
     admenqueue(p, &e->perm, s->admid, id, cap, mi.llamacpp || p->cfgmodels,
                os_ticks(e->os), bg);
     pump(e, p);
-    if (s->slot==SLOT_WAIT && !bg && p->maxreq==1) {
-        titleyieldat(e, p, scratch);
+    if (s->slot==SLOT_WAIT && !bg) {
+        asideyieldat(e, p, scratch, p->maxreq==1);
     }
     if (s->slot == SLOT_HELD) {
         disarm(s, T_ADMIT);  // it goes now
@@ -2664,6 +2668,7 @@ static RelayCall *relaystart(Engine *, Endpoint *, HttpReq *, Session *,
                              b32 keep, Arena scratch, i64 to, Str sid = {});
 struct RelayPeer;
 static b32 relayinline(Session *, Endpoint *);
+static b32 relaywarm(Session *, Endpoint *);
 static Slice<Skill> relayskills(Engine *, Session *, Arena *);
 static void relaycancel(Engine *, RelayCall *);
 static void relayfree(Engine *, RelayCall *);
@@ -3034,9 +3039,10 @@ static b32 startreq(Session *s, Arena scratch, Endpoint *ep, Str method,
         s->httpid = 0;
         return 0;
     }
-    // Only a chat keeps a sequence there: titles and summaries are one-off
+    // Only a chat or a warm keeps a sequence there: titles and summaries
+    // are one-off
     Str which = ep->name.len ? ep->name : ep->url;
-    if (ep->kind==EP_BUILTIN && s->purpose==REQ_CHAT) {
+    if (ep->kind==EP_BUILTIN && (s->purpose==REQ_CHAT || s->purpose==REQ_WARM)) {
         if (s->blwhich != which) {
             s->blwhich = clone(&s->perm, which);
         }
@@ -3203,6 +3209,24 @@ static b32 inlineok(Session *s, Endpoint *ep, ModelConf *mc)
     return ep->kind==EP_ANTHROPIC && api && anfamily(mc->name);
 }
 
+// The turn's request as it stands, its model's settings in mc, a copy
+// of the session's, with its pick of effort applied (effortapply).
+static ChatReq turnreq(Session *s, Arena *scratch, ModelConf *mc)
+{
+    effortapply(scratch, mc, s->ep.wire, s->effort);
+    ChatReq req = {};
+    req.mc        = mc;
+    req.system    = s->system;
+    req.tools     = s->tools;
+    req.history   = deskimages(s, scratch);
+    req.thinkfrom = s->thinkfrom;
+    req.cachekey  = s->sid;
+    req.base      = s->toolsbase;
+    req.adds      = s->tooladds;
+    req.inlineok  = inlineok(s, &s->ep, mc);
+    return req;
+}
+
 static void sendchat(Session *s, Arena scratch)
 {
     Engine *e = s->e;
@@ -3229,18 +3253,8 @@ static void sendchat(Session *s, Arena scratch)
     if (!s->target) {
         effortsync(s, scratch, 0);  // a wire learned, a configuration reloaded
     }
-    ModelConf mc = s->mc;
-    effortapply(&scratch, &mc, s->ep.wire, s->effort);
-    ChatReq req = {};
-    req.mc        = &mc;
-    req.system    = s->system;
-    req.tools     = s->tools;
-    req.history   = deskimages(s, &scratch);
-    req.thinkfrom = s->thinkfrom;
-    req.cachekey  = s->sid;
-    req.base      = s->toolsbase;
-    req.adds      = s->tooladds;
-    req.inlineok  = inlineok(s, &s->ep, &mc);
+    ModelConf mc  = s->mc;
+    ChatReq   req = turnreq(s, &scratch, &mc);
     s->reqseq     = s->log.seq;
     i32 wire      = s->ep.wire;
     Str body      = wire==EP_ANTHROPIC ? anencode(&s->attempt, scratch, &req) :
@@ -3262,6 +3276,31 @@ static void sendchat(Session *s, Arena scratch)
     setstate(s, S_HEAD);
 }
 
+static void asideend(Session *, Arena);
+
+// The warm's request: the turn's as it would go now, then an empty user
+// message, at which the built-in model cuts the prompt it prefills. No
+// attempt, nothing counted, and nothing frozen by it (mcpfixed).
+static void sendwarm(Session *s, Arena scratch)
+{
+    newattempt(s);
+    ModelConf mc  = s->mc;
+    ChatReq   req = turnreq(s, &scratch, &mc);
+    Msg       end = {};
+    end.role        = ROLE_USER;
+    req.history.cap = req.history.len;  // a copy: it may be the history
+    req.history     = push(&scratch, req.history, end);
+    req.warm        = 1;
+    Str body = encodechat(&s->attempt, scratch, &req);
+    Str url  = callurl(&scratch, &s->ep);
+    if (!startreq(s, scratch, &s->ep, "POST", url, body, "text/event-stream", 0)) {
+        asideend(s, scratch);
+        return;
+    }
+    arm(s, T_FIRSTBYTE, s->ep.firstbyte);
+    setstate(s, S_HEAD);
+}
+
 static void sendtitle(Session *, Arena);
 
 static void sendreq(Session *s, Arena scratch)
@@ -3270,6 +3309,8 @@ static void sendreq(Session *s, Arena scratch)
         sendcompact(s, scratch);
     } else if (s->purpose == REQ_TITLE) {
         sendtitle(s, scratch);
+    } else if (s->purpose == REQ_WARM) {
+        sendwarm(s, scratch);
     } else {
         sendchat(s, scratch);
     }
@@ -3322,6 +3363,10 @@ static void request(Session *s, Arena scratch)
     if (!relaygate(s, scratch, reqep(s)) || !authgate(s, scratch, reqep(s))) {
         return;
     } else if (!admit(s, scratch)) {
+        if (s->purpose == REQ_WARM) {
+            asideend(s, scratch);  // not worth a wait: another goes there
+            return;
+        }
         setstate(s, S_QUEUED);
         return;
     }
@@ -3814,7 +3859,7 @@ static b32 refuseimage(Session *, Str);
 // nothing visible has streamed, and otherwise commit what streamed and
 // ask the agent to continue. Once quick retries are spent, fallbacks and
 // slow retries follow (above). retryms is the server's wish, -1 if none.
-static void titleend(Session *, Arena);
+static void asideend(Session *, Arena);
 
 // Whether a request's failure is its model's or endpoint's refusal of
 // tools inline (anbeta), which it learns for the rest of the session.
@@ -3834,7 +3879,10 @@ static void failstep(Session *s, Arena scratch, i32 cls, i32 status, Str msg, i6
 {
     if (s->purpose == REQ_TITLE) {
         inlinerefused(s, cls, msg);
-        titleend(s, scratch);  // no retries: the prompt's title stays
+        asideend(s, scratch);  // no retries: the prompt's title stays
+        return;
+    } else if (s->purpose == REQ_WARM) {
+        asideend(s, scratch);  // no retries, nothing shown: the turn's own will do
         return;
     }
     if (cls == CLASS_RELAY) {
@@ -4023,11 +4071,12 @@ static void failstep(Session *s, Arena scratch, i32 cls, i32 status, Str msg, i6
     endturn(s, scratch, "error", err);
 }
 
-// A failed request, its usage, if any, priced (titles price their own),
-// carried by the record that follows if one does, else logged alone.
+// A failed request, its usage, if any, priced (titles price their own,
+// and a warm is free), carried by the record that follows if one does,
+// else logged alone.
 static void fail(Session *s, Arena scratch, i32 cls, i32 status, Str msg, i64 retryms)
 {
-    if (s->purpose != REQ_TITLE) {
+    if (s->purpose!=REQ_TITLE && s->purpose!=REQ_WARM) {
         attemptcost(s, scratch, s->part);
     }
     failstep(s, scratch, cls, status, msg, retryms);
@@ -4148,7 +4197,7 @@ static PrefillLine *prefillline(Engine *e, u64 key)
 
 static void emitprogress(Session *s, Arena scratch, Chunk *c)
 {
-    if (s->titling) {
+    if (s->aside) {
         return;  // the session is idle to its frontends
     }
     // The server's clock if it gives one (llama.cpp's time_ms), which
@@ -18210,11 +18259,11 @@ static Str const titlesystem =
     "as plain text with no quotes, markdown or closing period, and "
     "nothing else.";
 
-// Stop the title's request, if one is under way, the session idle as it
-// was. The prompt's title stays.
-static void titleend(Session *s, Arena scratch)
+// Stop the idle-time request, a title's or a warm's, if one is under
+// way, the session idle as it was. The prompt's title stays.
+static void asideend(Session *s, Arena scratch)
 {
-    if (!s->titling) {
+    if (!s->aside) {
         return;
     }
     if (s->purpose==REQ_TITLE && s->part) {
@@ -18231,7 +18280,7 @@ static void titleend(Session *s, Arena scratch)
     s->purpose = REQ_CHAT;
     s->tt      = {};
     s->state   = S_IDLE;  // never shown otherwise (setstate)
-    s->titling = 0;
+    s->aside   = 0;
 }
 
 // Stop the title's request for another's that waits for its place, and
@@ -18241,7 +18290,7 @@ static void titleyield(Session *s, Arena scratch)
 {
     release(s, 0);  // no linger: the waiter goes now, whatever its model
     if (++s->tt.yields > TITLE_YIELDS) {
-        titleend(s, scratch);
+        asideend(s, scratch);
         s->titletries--;
         return;
     }
@@ -18254,11 +18303,18 @@ static void titleyield(Session *s, Arena scratch)
     request(s, scratch);
 }
 
-// Each title holding a place at p yields (titleyield).
-static void titleyieldat(Engine *e, AdmPoint *p, Arena scratch)
+// Each idle-time request holding a place at p gives it up: a warm
+// stops, and with titles, where requests go one at a time, a title
+// yields (titleyield).
+static void asideyieldat(Engine *e, AdmPoint *p, Arena scratch, b32 titles)
 {
     for (Session *s = e->sessions; s; s = s->next) {
-        if (s->titling && s->purpose==REQ_TITLE && s->point==p && s->slot==SLOT_HELD) {
+        if (!s->aside || s->point!=p || s->slot!=SLOT_HELD) {
+            continue;
+        } else if (s->purpose == REQ_WARM) {
+            asideend(s, scratch);
+            s->warmseq = -1;  // cut short: the next pause tries again
+        } else if (s->purpose==REQ_TITLE && titles) {
             titleyield(s, scratch);
         }
     }
@@ -18396,10 +18452,46 @@ static void titlestart(Session *s, Arena scratch)
     tt.began      = os_ticks(e->os);
     s->tt         = tt;
     s->titletries++;
-    s->titling    = 1;
+    s->aside      = 1;
     s->purpose    = REQ_TITLE;
     s->retries    = 0;
     request(s, scratch);
+}
+
+// The user paused in typing draft into the idle session's box: on this
+// computer's own window's built-in model, prefill the next turn's
+// prompt, as far as it is known, into the session's cached sequence
+// (REQ_WARM). At most once for each state of the history, and only on
+// a quiet endpoint (admit), so that it never delays another's request.
+// It shows nothing, costs nothing, and stops for any request.
+static void warmstart(Session *s, Arena scratch, Str draft)
+{
+    if (s->aside && s->purpose==REQ_WARM && s->warmseq!=s->log.seq) {
+        asideend(s, scratch);  // a history since rewound, say
+    }
+    Engine *e   = s->e;
+    i64     ctx = s->mc.ctx ? s->mc.ctx : s->ctxhint;
+    if (!draft.len || draft[0]=='/' || s->warmseq==s->log.seq ||
+            busy(s) || s->aside || s->http || s->slot!=SLOT_NONE ||
+            s->readonly || s->paused || s->closed || s->depth || s->target ||
+            s->queued.len || s->steers.len || e->quitting ||
+            !s->mcpfixed || !s->history.len) {
+        return;
+    } else if (!epwindow(e, &s->ep) || !relaychoose(s, &s->ep) ||
+               !relaywarm(s, &s->ep)) {
+        return;  // not this window's own model, or one that can't warm
+    } else if (s->compactnext || !ctx || estimate(s)>=compactat(ctx)) {
+        return;  // the turn compacts first
+    }
+    i64 was = s->warmseq;
+    s->warmseq = s->log.seq;  // tried: not again for this history
+    s->aside   = 1;
+    s->purpose = REQ_WARM;
+    s->retries = 0;
+    request(s, scratch);
+    if (!s->aside) {
+        s->warmseq = was;  // never went, the endpoint busy: the next pause tries
+    }
 }
 
 // The text of a message's text blocks, or a user message's text.
@@ -18476,7 +18568,7 @@ static void sendtitle(Session *s, Arena scratch)
     Str beta = req.inlined ? anbeta : Str{};
     s->inlined = req.inlined ? clone(&s->attempt, tt->mc.name) : Str{};
     if (!startreq(s, scratch, &tt->ep, "POST", url, body, "text/event-stream", 0, 0, beta)) {
-        titleend(s, scratch);
+        asideend(s, scratch);
         return;
     }
     arm(s, T_FIRSTBYTE, tt->ep.firstbyte);
@@ -18489,8 +18581,8 @@ static void titled(Session *s, Arena scratch, Partial *p)
 {
     Str   text = p->finish=="refusal" || p->calls.len ? Str{}
                : titletext(&scratch, finish(&p->text));
-    attemptcost(s, scratch, p);  // before titleend forgets the titler
-    titleend(s, scratch);
+    attemptcost(s, scratch, p);  // before asideend forgets the titler
+    asideend(s, scratch);
     if (text.len && !s->usertitle) {
         settitle(s, scratch, text, "model");
     }
@@ -18500,11 +18592,11 @@ static void titled(Session *s, Arena scratch, Partial *p)
     }
 }
 
-// A finished response, its usage priced (titles price their own) for
-// the record it makes, else logged alone.
+// A finished response, its usage priced (titles price their own, and a
+// warm is free) for the record it makes, else logged alone.
 static void finalize(Session *s, Arena scratch)
 {
-    if (s->purpose != REQ_TITLE) {
+    if (s->purpose!=REQ_TITLE && s->purpose!=REQ_WARM) {
         attemptcost(s, scratch, s->part);
     }
     finalstep(s, scratch);
@@ -18523,6 +18615,9 @@ static void finalstep(Session *s, Arena scratch)
         return;
     } else if (s->purpose == REQ_TITLE) {
         titled(s, scratch, p);
+        return;
+    } else if (s->purpose == REQ_WARM) {
+        asideend(s, scratch);  // prefilled: nothing to show or keep
         return;
     }
     if (p->finish == "refusal") {
@@ -18769,7 +18864,7 @@ static void settitle(Session *s, Arena scratch, Str title, Str by)
 static void contnote(Session *, Arena);
 static void beginturn(Session *s, Arena scratch, Str via)
 {
-    titleend(s, scratch);  // the turn has the slot
+    asideend(s, scratch);  // the turn has the slot
     s->apprno    = {};  // refused for that turn: asked again
     s->cancelled = 0;
     s->authretried = 0;
@@ -18969,12 +19064,12 @@ static void endturn(Session *s, Arena scratch, Str why, Str err)
 
 static b32 busy(Session *s)
 {
-    return (s->state!=S_IDLE && !s->titling) || s->calls.len;
+    return (s->state!=S_IDLE && !s->aside) || s->calls.len;
 }
 
 static void cancelturn(Session *s, Arena scratch)
 {
-    titleend(s, scratch);
+    asideend(s, scratch);
     if (!busy(s)) {
         return;
     }
@@ -19133,7 +19228,7 @@ static void pausenow(Session *s, Arena scratch)
     setpause(s, scratch, 1);
     i32 st      = s->state;
     b32 waiting = st==S_BACKOFF || st==S_QUEUED || st==S_RELAY || st==S_AUTH;
-    if (waiting && s->purpose==REQ_CHAT && !s->titling) {
+    if (waiting && s->purpose==REQ_CHAT && !s->aside) {
         holdstep(s, scratch);
     }
 }
@@ -25748,8 +25843,9 @@ static void listput(Engine *e, JsonOut *w, Slice<ListEntry> list, iz i, i32 dept
     }
     en->shown = 1;
     Session *live = findsession(e, en->sid);
-    Str      state = live ? statenames[live->state] : en->parked ? Str("idle")
-                                                                 : Str("closed");
+    i32      st    = live && !live->aside ? live->state : (i32)S_IDLE;  // as live
+    Str      state = live ? statenames[st] : en->parked ? Str("idle")
+                                                        : Str("closed");
     putobject(w);
     putstrkey(w, "sid", en->sid);
     putstrkey(w, "title", en->title);
@@ -25875,14 +25971,16 @@ static void cmdrename(Engine *e, Arena scratch, i64 id, Json *j)
     emit(e, evend(&w));
 }
 
-// archive {sid, on}, group {sid, name} and draft {sid, text}: what is
-// kept beside a session's log (sidecars), set whether it is open here
-// or not, and never waking it if parked. Archived (on, 1 if absent) is
-// for a frontend to set the session aside, its subagents with it. A
+// archive {sid, on}, group {sid, name} and draft {sid, text, typing}:
+// what is kept beside a session's log (sidecars), set whether it is open
+// here or not, and never waking it if parked. Archived (on, 1 if absent)
+// is for a frontend to set the session aside, its subagents with it. A
 // group is named by one line of text, and null or empty leaves it. A
 // draft is a frontend's unsent prompt, which open returns, and prompt
 // and steer remove; the last to write it wins, as two frontends may
-// each have the session open. Empty text removes it.
+// each have the session open. Empty text removes it. Typing (1) says
+// the user paused in typing it, which may warm the built-in model for
+// the session's next turn (warmstart).
 static void cmdsidecar(Engine *e, Arena scratch, i64 id, i32 cmd, Json *j)
 {
     Str sid = jsonstr(jsonget(j, "sid"));
@@ -25922,6 +26020,10 @@ static void cmdsidecar(Engine *e, Arena scratch, i64 id, i32 cmd, Json *j)
             err = "no such session";
         } else if (!sidecarwrite(e, scratch, sid, "draft", text.len ? text : Str{})) {
             err = "cannot write the session's files";
+        }
+        Session *s = err.len ? 0 : findsession(e, sid);
+        if (s && jsonflag(jsonget(j, "typing"), 0)) {
+            warmstart(s, scratch, text);  // a pause in typing it
         }
     } break;
     }
@@ -25979,6 +26081,9 @@ static void cmdmodel(Engine *e, Arena scratch, i64 id, Json *j)
 
     if (planask) {
         cool(s);  // the old model's lane need not wait for this one
+    }
+    if (s->purpose == REQ_WARM) {
+        asideend(s, scratch);  // its request is the old model's
     }
     if (probe.kind!=EP_BUILTIN || (probe.name.len ? probe.name : probe.url)!=s->blwhich) {
         blforget(s, scratch);  // off the built-in endpoint: its sequence is dead
@@ -26824,8 +26929,8 @@ static Str treebusy(Engine *e, Arena *a, SessScan *sc, Slice<iz> tree)
         ListEntry *en = &sc->list[tree[i]];
         Session   *s  = findsession(e, en->sid);
         Str        of = en->sid==root ? Str{} : concat(a, ": its subagent ", en->sid);
-        if (s && s->titling) {
-            titleend(s, *a);  // never worth keeping it for
+        if (s && s->aside) {
+            asideend(s, *a);  // never worth keeping it for
         }
         if (s && !s->readonly && !forgettable(s)) {
             return concat(a, "busy: cancel its turn and stop its jobs first", of);
@@ -29545,6 +29650,9 @@ static void command(Engine *e, Arena scratch, Str line)
         // soon as nothing goes on in it (enginethread): an eval's runs
         // are many, and none is opened again.
         reply(e, scratch, id, 1, {}, sid);
+        if (s->purpose == REQ_WARM) {
+            asideend(s, scratch);  // nobody types there now
+        }
         s->attended = 0;
         s->forget   = jsonflag(jsonget(j, "forget"), 0);
         s->tailing  = 0;

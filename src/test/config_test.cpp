@@ -2017,6 +2017,11 @@ static void testcfglike(Test *t)
     expect(t, "like.maxtokens",
            istr(&a, find(capped, "\"max_tokens\":64")>0 && find(capped, "32768")<0), "1");
     r.maxtokens = 0;
+    expect(t, "like.nowarm", istr(&a, find(encodechat(&a, tmp, &r), "\"warm\"")), "-1");
+    r.warm = 1;  // the built-in model only prefills it
+    expect(t, "like.warm",
+           istr(&a, find(encodechat(&a, tmp, &r), ",\"warm\":true,")>0), "1");
+    r.warm = 0;
     Str an = anencode(&a, tmp, &r);
     expect(t, "like.anthropic", istr(&a, find(an, "chat_template_kwargs")), "-1");
     expect(t, "like.anthropic.model", istr(&a, find(an, "\"model\":\"large\"")>0), "1");

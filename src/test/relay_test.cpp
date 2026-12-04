@@ -102,6 +102,18 @@ static void testrelayparse(Test *t)
     Ini ini = {};
     iniparse(&ini, &a, "relayed", p.layer);
     expect(t, "relayparse.parses", istr(&a, ini.diags.len), "0");
+
+    // The window's builtin endpoints that warm (REQ_WARM): only builtin
+    RelayPeer w = {};
+    relayparse(&w, &a, jsonparse(&a,
+        "{\"machine\":\"\",\"endpoints\":["
+        "{\"name\":\"g\",\"kind\":\"builtin\",\"models\":[\"gemma-4-e2b\"],\"warm\":1},"
+        "{\"name\":\"h\",\"kind\":\"builtin\"},"
+        "{\"name\":\"o\",\"kind\":\"openai\",\"warm\":1}]}").root);
+    expect(t, "relayparse.warm",
+           istr(&a, w.eps.len==3 ? w.eps[0].warm*100 + w.eps[1].warm*10 + w.eps[2].warm : -1),
+           "100");
+    expect(t, "relayparse.warm.layer", istr(&a, find(w.layer, "warm")), "-1");
 }
 
 static void testrelaylayer(Test *t)

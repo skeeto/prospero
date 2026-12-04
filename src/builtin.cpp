@@ -464,7 +464,8 @@ static Str blfakeevent(Arena *a, Str key, Str text)
 
 // PROSPERO_TEST_BUILTIN=fake's answer to every chat, without the model:
 // thoughts, then words, slowly enough to wait in line behind, and to
-// cancel, as the model's own stream would come.
+// cancel, as the model's own stream would come. A warm's, 2 s of
+// "prefill" then the end, nothing generated.
 static void blfake(Builtin *b, BlCall *c, Arena scratch)
 {
     static Str const words[] = {
@@ -473,6 +474,20 @@ static void blfake(Builtin *b, BlCall *c, Arena scratch)
     };
     BlEmit e = {b, c};
     blpost(b, c, blhead(&scratch, c, 200, "text/event-stream"));
+    Arena   t = scratch;
+    JsonDoc d = jsonparse(&t, Str(c->body, c->len));
+    if (d.ok && jsonbool(jsonget(d.root, "warm"), 0)) {
+        for (i32 i = 0; i < 20; i++) {
+            os_wait(&b->nap, 100);
+            if (__atomic_load_n(&c->cancel, __ATOMIC_RELAXED)) {
+                return;
+            }
+        }
+        blemit(&e, blfakeevent(&scratch, {}, {}));
+        blemit(&e, "data: [DONE]\n\n");
+        blpost(b, c, bldone(&scratch, c, "ok", {}));
+        return;
+    }
     blemit(&e, blfakeevent(&scratch, "reasoning_content", "A greeting."));
     for (iz i = 0; i < countof(words); i++) {
         os_wait(&b->nap, 500);
@@ -645,6 +660,7 @@ static void bloffer(Gui *g, b32 force)
             putarray(&w);
             putstr(&w, gmmodelid);
             putend(&w);
+            putintkey(&w, "warm", 1);  // it prefills a "warm" request's prompt
             putend(&w);
             any = 1;
         }

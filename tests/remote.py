@@ -3375,9 +3375,11 @@ def thinconfig(t, extra=""):
 
 
 def offer(t, model, machine="testbox", budget=None, name="fake", search=0, listed=(),
-          kind="openai", skills=(), fetch=0):
+          kind="openai", skills=(), fetch=0, warm=0):
     ep = {"name": name, "kind": kind, "first_byte_timeout": "5",
           "idle_timeout": "5", "progress_timeout": "10", "models": list(listed)}
+    if warm:
+        ep["warm"] = 1  # as the window offers its built-in model
     if budget:
         ep["slow_retry_budget"] = str(budget)
     o = {"machine": machine, "endpoint": name, "model": model, "endpoints": [ep],
@@ -3541,6 +3543,8 @@ class Relayer:
         self.forget = 200     # a forget's answer: a status, or None for connect
         self.ended = {}       # rid: when its answer ended (monotonic)
         self.came = {}        # rid: when its last part came (monotonic)
+        self.warms = []       # (head, body JSON) of each warm, as the window's
+        self.warmgo = threading.Event()  # set: a warm's "prefill" ends
         threading.Thread(target=self.run, daemon=True).start()
 
     def send(self, obj):
@@ -3604,6 +3608,24 @@ class Relayer:
             self.send({"rid": rid, "head": {"status": self.forget,
                                             "headers": "Content-Type: application/json\r\n"}})
             self.send({"rid": rid, "body": base64.b64encode(text).decode()})
+            self.send({"rid": rid, "done": {"err": "ok", "text": ""}})
+            return
+        if head["path"] == "v1/chat/completions" and json.loads(body).get("warm"):
+            # As the window's built-in model prefills it: the head at
+            # once, its end when let go (warmgo), nothing generated
+            with self.lock:
+                self.warms.append((head, json.loads(body)))
+            self.send({"rid": rid, "head": {"status": 200,
+                                            "headers": "Content-Type: text/event-stream\r\n"}})
+            while rid not in self.cancelled and not self.warmgo.wait(0.05):
+                pass
+            if rid in self.cancelled:
+                return
+            end = {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                   "usage": {"prompt_tokens": WARM_TOKENS, "completion_tokens": 0,
+                             "total_tokens": WARM_TOKENS}}
+            sse = f"data: {json.dumps(end)}\n\ndata: [DONE]\n\n".encode()
+            self.send({"rid": rid, "body": base64.b64encode(sse).decode()})
             self.send({"rid": rid, "done": {"err": "ok", "text": ""}})
             return
         if head["path"].startswith("skill/"):
@@ -4007,7 +4029,7 @@ def waitforget(t, rl, sid, timeout=20):
     raise Failure(f"no forget for {sid}")
 
 
-def builtinforget(t, scenario, env=None):
+def builtinforget(t, scenario, env=None, warm=0):
     """A builtin endpoint, gemma, served by a Relayer standing in for the
     window, beside the fake provider's own endpoint, fake. Returns the
     model, the client, the Relayer, and turn(text, sid=None, **new)."""
@@ -4020,7 +4042,8 @@ def builtinforget(t, scenario, env=None):
     c.call("hello")
     second = model.replace(f":{scenario}:", f":{scenario}_b:")
     r = c.call("relay.offer", offer=offer(t, model, machine="", name="gemma",
-                                          kind="builtin", listed=[model, second]))
+                                          kind="builtin", listed=[model, second],
+                                          warm=warm))
     t.check(r.get("ok") == 1 and r.get("thin") == 0, f"relay.offer: {r}")
     rl = Relayer(t, c)
 
@@ -4139,6 +4162,141 @@ def builtin_forget_kept(t):
         time.sleep(1)
         t.check(not forgets(rl, q), "none at quit")
     finally:
+        rl.stop = True
+
+
+def chats(rl, sid):
+    """The bodies of the chat requests relayed for session sid, warms
+    left out."""
+    with rl.lock:
+        bodies = [json.loads(b) for h, b in rl.calls
+                  if h["path"] == "v1/chat/completions" and h.get("session") == sid]
+    return [b for b in bodies if not b.get("warm")]
+
+
+def warmsof(rl, sid):
+    with rl.lock:
+        return [(h, b) for h, b in rl.warms if h.get("session") == sid]
+
+
+def waitwarm(t, rl, sid, n, timeout=20):
+    """Session sid's nth warm (from 1), once it comes."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        w = warmsof(rl, sid)
+        if len(w) >= n:
+            return w[n-1]
+        time.sleep(0.05)
+    raise Failure(f"no warm {n} for {sid}")
+
+
+def waitcancel(t, rl, rid, timeout=20):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline and rid not in rl.cancelled:
+        time.sleep(0.05)
+    t.check(rid in rl.cancelled, f"warm {rid} cancelled")
+
+
+
+WARM_TOKENS = 76543  # a warm's prompt tokens, as the stand-in reports them
+
+@scenario
+def builtin_warm(t):
+    """A pause in typing a draft into an idle session on the window's
+    built-in model warms it: one request, the next turn's prefix then an
+    empty user message, marked warm, shown nowhere. Once for each state
+    of the history; stopped by the session's prompt, whose request
+    extends it, and by another session's."""
+    model, c, rl, turn = builtinforget(t, "delete", warm=1)
+    try:
+        a = turn("hi")
+        mark = len(c.all())
+        t.check(c.call("draft", sid=a, text="next", typing=1).get("ok") == 1, "draft")
+        h, w = waitwarm(t, rl, a, 1)
+        first = chats(rl, a)[-1]["messages"]
+        msgs = w["messages"]
+        t.check(w.get("warm") is True and h.get("kind") == "builtin" and
+                not h.get("keep") and not h.get("base") and
+                "cache_prompt" not in w and "max_tokens" not in w, f"the warm {w}")
+        t.check(msgs[-1] == {"role": "user", "content": ""} and
+                msgs[:len(first)] == first and len(msgs) == len(first) + 2 and
+                msgs[-2]["role"] == "assistant", f"its messages {msgs}")
+        t.check(w.get("tools") == chats(rl, a)[-1].get("tools"), "the turn's tools")
+        rl.warmgo.set()
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and h["rid"] not in rl.ended:
+            time.sleep(0.05)
+        t.check(h["rid"] in rl.ended, "the warm's end")
+        time.sleep(0.3)
+        rl.warmgo.clear()
+        seen = [r for r in c.all()[mark:] if r.get("sid") == a]
+        shown = [r for r in seen if r.get("ev") in ("attempt", "usage", "retry", "note",
+                                                    "error", "turn.end", "progress")
+                 or (r.get("ev") == "live" and r.get("state") != "idle")]
+        t.check(not shown, f"nothing shown: {shown}")
+
+        # No history change since: no more
+        c.call("draft", sid=a, text="next two", typing=1)
+        time.sleep(1)
+        t.check(len(warmsof(rl, a)) == 1, f"once: {len(warmsof(rl, a))}")
+
+        # A slash command is no chat; the turn after a warm counts none
+        # of the warm's tokens
+        turn("again", sid=a)
+        spent = [r for r in c.all()[mark:] if r.get("sid") == a and
+                 str(WARM_TOKENS) in json.dumps(r)]
+        t.check(not spent, f"the warm's tokens counted: {spent}")
+        c.call("draft", sid=a, text="/compact", typing=1)
+        time.sleep(1)
+        t.check(len(warmsof(rl, a)) == 1, "none for a command")
+
+        # The session's prompt stops a running warm, its request
+        # extending the warm's prefix
+        c.call("draft", sid=a, text="more", typing=1)
+        h, w = waitwarm(t, rl, a, 2)
+        turn("more", sid=a)
+        waitcancel(t, rl, h["rid"])
+        nxt = chats(rl, a)[-1]["messages"]
+        t.check(nxt[:len(w["messages"]) - 1] == w["messages"][:-1] and
+                nxt[len(w["messages"]) - 1] == {"role": "user", "content": "more"},
+                f"extends it: {nxt}")
+
+        # Another session's prompt stops one too, and goes at once
+        c.call("draft", sid=a, text="later", typing=1)
+        h, w = waitwarm(t, rl, a, 3)
+        start = time.monotonic()
+        b = turn("hi")
+        waitcancel(t, rl, h["rid"])
+        t.check(time.monotonic() - start < 10, "b's turn without waiting")
+        t.check(not warmsof(rl, b), "b's own turn, not warmed")
+        ends = [r for r in c.all() if r.get("ev") == "turn.end" and r.get("sid") == a]
+        t.check(len(ends) == 3, f"a's turns alone: {len(ends)}")
+    finally:
+        rl.warmgo.set()
+        rl.stop = True
+
+
+@scenario
+def builtin_warm_none(t):
+    """No warm for a draft sent but for a pause in typing (leaving the
+    session, say), nor where the window's model doesn't offer it."""
+    model, c, rl, turn = builtinforget(t, "delete", warm=1)
+    try:
+        a = turn("hi")
+        t.check(c.call("draft", sid=a, text="next").get("ok") == 1, "draft")
+        time.sleep(1)
+        t.check(not warmsof(rl, a), "none without typing")
+        second = model.replace(":delete:", ":delete_b:")
+        r = c.call("relay.offer", offer=offer(t, model, machine="", name="gemma",
+                                              kind="builtin", listed=[model, second]))
+        t.check(r.get("ok") == 1, f"relay.offer: {r}")
+        c.call("draft", sid=a, text="next", typing=1)
+        time.sleep(1)
+        t.check(not warmsof(rl, a), "none from a window without it")
+        turn("again", sid=a)
+        t.check(len(chats(rl, a)) == 2, f"the turns' requests: {len(chats(rl, a))}")
+    finally:
+        rl.warmgo.set()
         rl.stop = True
 
 

@@ -492,6 +492,77 @@ static void gmtfill(GmSeq *s, i32 n, i32 base)
     s->ringlo = n>GM_RING ? n-GM_RING : 0;
 }
 
+// A warm's prompt (REQ_WARM): the conversation, then an empty user
+// message, cut just past that message's "<|turn>", a prefix of the next
+// request's text and tokens, the last turn's thoughts dropped in both,
+// and nothing generated. Only a cached request ending with a user's.
+static void test_gemmawarm(Test *t)
+{
+    Arena a = t->perm;
+    Str   history =
+        "{\"role\":\"system\",\"content\":\"Be brief.\"},"
+        "{\"role\":\"user\",\"content\":\"Read a\"},"
+        "{\"role\":\"assistant\",\"reasoning_content\":\"first\",\"content\":\"\","
+        "\"tool_calls\":[{\"id\":\"c1\",\"function\":{\"name\":\"read\","
+        "\"arguments\":\"{\\\"path\\\":\\\"a\\\"}\"}}]},"
+        "{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"content\":\"x\"},"
+        "{\"role\":\"assistant\",\"reasoning_content\":\"then\",\"content\":\"Done.\"},";
+    Str warm = concat(&a, concat(&a, "{\"warm\":true,\"messages\":[", history),
+                      "{\"role\":\"user\",\"content\":\"\"}]}");
+    Str next = concat(&a, concat(&a, "{\"messages\":[", history),
+                      "{\"role\":\"user\",\"content\":\"And <|turn>b?\"}]}");
+
+    JsonDoc  dw = jsonparse(&a, warm);
+    JsonDoc  dn = jsonparse(&a, next);
+    GmRender rw = gmrender(&a, dw.root, gmthinking(dw.root), 8192);
+    GmRender rn = gmrender(&a, dn.root, gmthinking(dn.root), 8192);
+    Str      tw = Str(rw.p.text, rw.warmat);
+    Str      tn = Str(rn.p.text, rn.p.len);
+    expect(t, "gemmachat.warm.cut", istr(&a, endswith(tw, "<turn|>\n<|turn>")), "1");
+    expect(t, "gemmachat.warm.prefix", istr(&a, startswith(tn, tw) && tw.len<tn.len), "1");
+    expect(t, "gemmachat.warm.thoughts",
+           istr(&a, find(tw, "<|channel>")<0 && find(tn, "<|channel>thought\nthen")<0), "1");
+
+    // The same as tokens, the next prompt's ending in a user's "<|turn>"
+    GmTok tok = gmtchattok(&a);
+    tok.pieceexp = tok.mergeexp = 4;  // no pieces nor merges: bytes
+    tok.piecekey = alloc<u64>(&a, 1<<4);
+    tok.mergekey = alloc<u64>(&a, 1<<4);
+    Gemma  *g = alloc<Gemma>(&a);
+    GmChat  c = {};
+    g->tok       = tok;
+    c.g          = g;
+    c.ids        = gmids(&g->tok);
+    c.cache.cap  = 1<<14;
+    Arena   scratch = carve(&a, 1<<22);
+    GmTurn  w = gmturn(&c, &a, scratch, dw.root, warm.len);
+    GmTurn  n = gmturn(&c, &a, scratch, dn.root, next.len);
+    b32     same = !w.status && !n.status && w.tokens.len<n.tokens.len && w.tokens.len>0;
+    for (iz i = 0; same && i < w.tokens.len; i++) {
+        same = w.tokens[i] == n.tokens[i];
+    }
+    expect(t, "gemmachat.warm.tokens", istr(&a, same), "1");
+    expect(t, "gemmachat.warm.end",
+           istr(&a, w.tokens.len && w.tokens[w.tokens.len-1]==c.ids.turn), "1");
+    expect(t, "gemmachat.warm.turn",
+           istr(&a, w.warm*1000 + w.userlast*100 + w.oneoff*10 + w.maxnew), "1100");
+    expect(t, "gemmachat.warm.sysend", istr(&a, w.sysend>0 && w.sysend==n.sysend), "1");
+
+    // Refused: not ending with a user's message, or not cached
+    Str bad[] = {
+        concat(&a, concat(&a, "{\"warm\":true,\"messages\":[", history),
+               "{\"role\":\"system\",\"content\":\"\"}]}"),
+        "{\"warm\":true,\"messages\":[{\"role\":\"user\",\"content\":\"a\"},"
+        "{\"role\":\"assistant\",\"content\":\"b\"}]}",
+        "{\"warm\":true,\"cache_prompt\":false,\"messages\":["
+        "{\"role\":\"user\",\"content\":\"\"}]}",
+    };
+    for (iz i = 0; i < countof(bad); i++) {
+        GmTurn r = gmturn(&c, &a, scratch, jsonparse(&a, bad[i]).root, bad[i].len);
+        expect(t, concat(&a, "gemmachat.warm.refused ", istr(&a, i)), istr(&a, r.status), "400");
+    }
+}
+
 static void test_gemmacache(Test *t)
 {
     Arena   a = t->perm;

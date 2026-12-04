@@ -384,6 +384,7 @@ struct GmRender {
     b32      system;     // it has a system turn
     b32      userlast;   // it ends with the user's message
     b32      inthought;  // the reply starts inside a thought
+    iz       warmat;     // past the last message's "<|turn>", if a user's
     Str      err;
 };
 
@@ -444,6 +445,11 @@ static GmRender gmrender(Arena *perm, Json *req, b32 thinking, iz cap)
             continue;  // with the call that asked for it
         }
         if (!gmrole(msg, "assistant")) {
+            // A warm's prompt ends past this "<|turn>", a special
+            // token, so its tokens are a prefix of the next request's
+            // whichever turn comes next there (gmencode splits at them)
+            static Str const turn = "<|turn>";
+            r.warmat = i==n-1 && gmrole(msg, "user") ? p->len + turn.len : 0;
             gmsyn(p, gmrole(msg, "user") ? Str("<|turn>user\n") : Str("<|turn>system\n"));
             gmraw(p, gmtrim(gmcontent(&t, jsonget(msg, "content"))));
             gmsyn(p, "<turn|>\n");
@@ -1870,6 +1876,7 @@ struct GmTurn {
     GmSampler  sp;
     i32        maxnew;
     b32        oneoff;    // cache_prompt false: no sequence kept after
+    b32        warm;      // only prefill, to its last user message's turn
     i32        status;    // an HTTP error's, else 0
     Str        err;       // its JSON body
 };
@@ -1905,10 +1912,20 @@ static GmTurn gmturn(GmChat *c, Arena *perm, Arena scratch, Json *req, iz bodyle
         r.err    = gmerrbody(perm, rn.err);
         return r;
     }
-    r.tokens    = gmencode(&c->g->tok, perm, scratch, Str(rn.p.text, rn.p.len), rn.p.mask);
-    r.inthought = rn.inthought;
+    // A warm prefills the conversation as the next request will have
+    // it, so its prompt goes up to where its last, empty, user message
+    // begins, kept as any cached prompt is, with a checkpoint at its end
+    r.warm   = jsonbool(jsonget(req, "warm"), 0);
+    r.oneoff = !jsonbool(jsonget(req, "cache_prompt"), 1);
+    if (r.warm && (!rn.warmat || r.oneoff)) {
+        r.status = 400;
+        r.err    = gmerrbody(perm, "a warm request ends with a user message, and is cached");
+        return r;
+    }
+    iz len      = r.warm ? rn.warmat : rn.p.len;
+    r.tokens    = gmencode(&c->g->tok, perm, scratch, Str(rn.p.text, len), rn.p.mask);
+    r.inthought = rn.inthought && !r.warm;
     r.userlast  = rn.userlast;
-    r.oneoff    = !jsonbool(jsonget(req, "cache_prompt"), 1);
     if (rn.system) {
         for (iz i = 0; i+1 < r.tokens.len; i++) {
             if (r.tokens[i] == c->ids.turnend) {
@@ -1943,6 +1960,7 @@ static GmTurn gmturn(GmChat *c, Arena *perm, Arena scratch, Json *req, iz bodyle
     mt = mt->type==JSON_NUMBER ? mt : jsonget(req, "max_completion_tokens");
     i64 maxnew = jsonint(mt, GM_MAXNEW);
     r.maxnew   = (i32)(maxnew>0 && maxnew<ctx ? maxnew : (i64)GM_MAXNEW);
+    r.maxnew   = r.warm ? 0 : r.maxnew;  // nothing generated
 
     // Gemma's own defaults (its generation_config), as llama.cpp reads
     // them from a GGUF, and llama.cpp's own min_p: greedy decoding falls
@@ -2037,7 +2055,7 @@ static GmStats gmrun(GmChat *c, Arena scratch, GmTurn *t, GmSeq *q, Json *req, G
     i64 t1 = os_ticks(c->os);
     st.prefillus = t1 - t0;
 
-    Str why = "length";
+    Str why = t->warm ? Str("stop") : Str("length");  // a warm makes none
     i32 pos = n;
     i32 end = n+t->maxnew<q->kv.cap ? n+t->maxnew : q->kv.cap;
     end = end<g->ctx ? end : g->ctx;

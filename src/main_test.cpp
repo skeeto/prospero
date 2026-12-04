@@ -985,6 +985,7 @@ int main()
     test_gemmastream(&t);
     test_gemmaargs(&t);
     test_gemmasample(&t);
+    test_gemmawarm(&t);
     test_gemmacache(&t);
     test_a11ylog(&t);
     test_viewexport(&t);

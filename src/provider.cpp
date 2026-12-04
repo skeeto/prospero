@@ -717,6 +717,9 @@ struct ChatReq {
                            // says it, for the built-in model to keep no
                            // cache of it
     i64        maxtokens;  // OpenAI chat: max_tokens, over [model]'s, or 0
+    b32        warm;       // OpenAI chat: the built-in model only prefills
+                           // the prompt, up to its last (empty) user
+                           // message, for the next request (REQ_WARM)
 };
 
 // Base64 data as a JSON string, put raw (base64 needs no escapes): as
@@ -1004,6 +1007,10 @@ static Str encodechat(Arena *a, Arena tmp, ChatReq *r)
     if (r->oneoff) {
         putkey(&w, "cache_prompt");
         putbool(&w, 0);
+    }
+    if (r->warm) {
+        putkey(&w, "warm");
+        putbool(&w, 1);
     }
     if (r->mc->llamacpp) {
         // Prefill progress, and the means to end reasoning early

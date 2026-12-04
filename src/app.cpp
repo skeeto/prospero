@@ -2726,7 +2726,7 @@ static View *sessview(Gui *g, GuiSession *s)
 }
 
 // The session shown, or none.
-static void draftsend(Gui *, GuiSession *);
+static void draftsend(Gui *, GuiSession *, b32 typing = 0);
 
 static void setcur(Gui *g, GuiSession *s)
 {
@@ -7879,7 +7879,9 @@ static b32 draftkept(Gui *g, GuiSession *s)
 
 // Give the engine the draft now, if it changed since it last did. A
 // host that cannot keep it leaves it here, waiting for no deadline.
-static void draftsend(Gui *g, GuiSession *s)
+// Typing says the user paused in typing it (draftpoll), as the engine
+// may warm the built-in model for the next turn then.
+static void draftsend(Gui *g, GuiSession *s, b32 typing)
 {
     if (!s->dclock.dirty) {
         return;
@@ -7893,6 +7895,9 @@ static void draftsend(Gui *g, GuiSession *s)
     EvOut w = cmdopen(g, &b, CMD_DRAFT, s);
     putkey(&w.json, "text");
     putstr(&w.json, text);
+    if (typing) {
+        putintkey(&w.json, "typing", 1);
+    }
     cmdsend(g, &w, a);
     draftdone(&s->dclock);
     g->draftsout++;
@@ -7911,7 +7916,7 @@ static void draftpoll(Gui *g, Sched *sc)
 {
     for (GuiSession *s = g->sessions; s; s = s->next) {
         if (draftdue(&s->dclock, sc->now)) {
-            draftsend(g, s);
+            draftsend(g, s, 1);
         }
         if (s->dclock.due) {
             schedat(sc, s->dclock.due, DUE_APP);
