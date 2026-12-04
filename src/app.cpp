@@ -689,6 +689,7 @@ struct GuiSession {
     Str          cmdtext;   // that command, put back in the box if it fails
     i64          unqueue;   // the queued message being withdrawn, else 0
     Str          cuttext;   // the prompt a rewind (cut) put in the box
+    Slice<Str>   cutatt;    // the attachments it put there, by name
     i64          cmdid;
     // The '@' picker (mention.cpp, ui.cpp): the queued edit and the '@'
     // the user dismissed are per session, so neither can land in another
@@ -6290,6 +6291,14 @@ static Str attachfile(Gui *g, Arena *a, GuiSession *s, Str path)
     return err;
 }
 
+// A files/ name as a chip shows it: "files/" and "N-" gone, a PDF's
+// text its ".txt" gone; any other name comes back itself
+static Str attachshown(Str name)
+{
+    Str r = startswith(name, "files/") ? cut(cuthead(name, 6), '-').tail : name;
+    return endswith(r, ".pdf.txt") ? cuttail(r, 4) : r;
+}
+
 // A text file the queue gave back, already in the session's directory.
 static void attachnamedfile(Gui *g, GuiSession *s, Json *k)
 {
@@ -6309,10 +6318,9 @@ static void attachnamedfile(Gui *g, GuiSession *s, Json *k)
     m->r     = r;
     m->mem   = attarena(r);
     m->name  = clone(m->mem, name);
-    m->label = cut(cuthead(m->name, 6), '-').tail;
+    m->label = attachshown(m->name);  // the reply's own bytes are the frame's
     m->file  = 1;
-    m->pdf   = endswith(m->label, ".pdf.txt");  // its text, kept beside it
-    m->label = m->pdf ? cuttail(m->label, 4) : m->label;
+    m->pdf   = endswith(name, ".pdf.txt");  // its text, kept beside it
     m->bytes = jsonint(jsonget(k, "bytes"), 0);
     m->lines = jsonint(jsonget(k, "lines"), 0);
 }
@@ -6341,6 +6349,29 @@ static void attachnamed(Gui *g, GuiSession *s, Json *k)
     m->mime = mime=="image/png" ? Str("image/png") : Str("image/jpeg");
     m->w    = (i32)jsonint(jsonget(k, "w"), 0);
     m->h    = (i32)jsonint(jsonget(k, "h"), 0);
+}
+
+// Holds the queued file: exact name, or same label, kind, size and
+// lines. Not distinguished: a filesafe name, a PDF's text, an empty
+// file (they go in twice), nor two files alike in all of them (the
+// box's copy is kept). Images match by name alone
+static b32 attachholds(GuiSession *s, Str name, Json *k)
+{
+    Str shown = attachshown(name);
+    b32 pdf   = endswith(name, ".pdf.txt");
+    i64 bytes = jsonint(jsonget(k, "bytes"), 0);
+    i64 lines = jsonint(jsonget(k, "lines"), 0);
+    for (i32 i = 0; s->att && i<s->att->len; i++) {
+        AttImage *m = s->att->imgs + i;
+        if (m->name.len && m->name==name) {
+            return 1;
+        }
+        if (m->file && bytes>0 && m->pdf==pdf && m->bytes==bytes &&
+                m->lines==lines && m->label==shown) {
+            return 1;
+        }
+    }
+    return 0;
 }
 
 static void attachremove(Gui *g, GuiSession *s, i32 i)
@@ -7562,8 +7593,10 @@ static void onreply(Gui *g, GuiHost *h, Arena scratch, EvRec *r, Str line)
 
     case CMD_CUT:
     case CMD_UNCUT: {
-        // The rewound prompt in the box to edit, and taken out again by
-        // the undo unless edited; the records show the rest
+        // The rewound prompt and its attachments in the box to edit, and
+        // taken out again by the undo while the draft is untouched: empty
+        // text counts untouched, chips do not touch it; the records show
+        // the rest
         g->cutid = g->cutid==id ? 0 : g->cutid;
         GuiSession *s = q.s;
         if (!ok) {
@@ -7573,10 +7606,40 @@ static void onreply(Gui *g, GuiHost *h, Arena scratch, EvRec *r, Str line)
             Str next = jsonstr(jsonget(j, "next"));
             setdraft(g, s, next);
             s->cuttext     = clone(&g->perm, next);
+            s->cutatt      = {};
+            Json *att      = jsonget(j, "attached");
+            i32   base     = s->att ? s->att->len : 0;
+            for (Json *k = jsonget(att, "images")->child; k; k = k->next) {
+                if (!attachholds(s, jsonstr(jsonget(k, "name")), k)) {
+                    attachnamed(g, s, k);  // the prompt's own images, each once
+                }
+            }
+            for (Json *k = jsonget(att, "files")->child; k; k = k->next) {
+                if (!attachholds(s, jsonstr(jsonget(k, "name")), k)) {
+                    attachnamedfile(g, s, k);  // and its text files
+                }
+            }
+            for (i32 i = base; s->att && i<s->att->len; i++) {
+                s->cutatt = push(&g->perm, s->cutatt,
+                                 clone(&g->perm, s->att->imgs[i].name));
+            }
             g->promptfocus = s == g->sess;
-        } else if (s && s->cuttext.len && draftstr(s)==s->cuttext) {
+        } else if (s && s->att && s->att->state!=ATT_IDLE) {
+            return;  // an upload owns the box: the record waits for a later undo
+        } else if (s && (s->cuttext.len || s->cutatt.len) && draftstr(s)==s->cuttext) {
             setdraft(g, s, {});
             s->cuttext = {};
+            for (i32 i = s->att ? s->att->len-1 : -1; i>=0; i--) {
+                for (iz k = 0; k < s->cutatt.len; k++) {
+                    if (s->att->imgs[i].name==s->cutatt[k]) {
+                        attachremove(g, s, i);
+                        break;
+                    }
+                }
+            }
+            s->cutatt = {};
+        } else if (s) {
+            s->cutatt = {};
         }
     } return;
 
@@ -24938,6 +25001,43 @@ static DriveOp composeops[] = {
     {OP_WAIT, W_TURNS, 1, 0, 10000, ""},
     {OP_MOVE, T_EMPTY, 0, 0, 600, ""},
     {OP_CHECK, CHK_ATTACHED, 0, 0, 0, ""},  // sent: no draft left behind
+    // E5: rewind to the prompt restores its attachment as a chip, so
+    // sending it again sends the file the session kept; undoing the
+    // rewind takes both out of the box again
+    {OP_NEWSESSION, 0, 0, 0, 0, ""},
+    {OP_WAIT, W_SESSION, 0, 0, 10000, ""},
+    {OP_DROP, 0, 0, 3, 800, "rewind.txt"},
+    {OP_CHECK, CHK_ATTACHED, 1, 0, 0, ""},
+    CLICK(T_PROMPT, "", 200),
+    {OP_TEXT, 0, 0, 0, 200, "Describe the files."},
+    KEY(GKEY_ENTER, 0, 300),
+    {OP_WAIT, W_TURNS, 1, 0, 10000, ""},
+    {OP_WAIT, W_IDLE, 0, 0, 20000, ""},
+    {OP_MOVE, T_EMPTY, 0, 0, 600, ""},
+    {OP_CHECK, CHK_ATTACHED, 0, 0, 0, ""},
+    {OP_CHECK, CHK_USERFILES, 0, 0, 0, "Attached: rewind.txt"},
+    CLICK(T_REWINDTURN, "", 600),
+    CLICK(T_REWINDOK, "", 600),
+    {OP_WAIT, W_CUT, 0, 0, 5000, ""},
+    {OP_MOVE, T_EMPTY, 0, 0, 400, ""},
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, "Describe the files."},
+    {OP_CHECK, CHK_ATTACHED, 1, 0, 0, ""},
+    {OP_SHOT, 0, 0, 0, 300, "compose-rewind"},
+    CLICK(T_CUTUNDO, "", 600),
+    {OP_WAIT, W_CUT, 0, 0, 5000, ""},
+    {OP_MOVE, T_EMPTY, 0, 0, 400, ""},
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, ""},
+    {OP_CHECK, CHK_ATTACHED, 0, 0, 0, ""},
+    CLICK(T_REWINDTURN, "", 600),
+    CLICK(T_REWINDOK, "", 600),
+    {OP_WAIT, W_CUT, 0, 0, 5000, ""},
+    {OP_MOVE, T_EMPTY, 0, 0, 400, ""},
+    {OP_CHECK, CHK_ATTACHED, 1, 0, 0, ""},
+    KEY(GKEY_ENTER, 0, 300),
+    {OP_WAIT, W_TURNS, 1, 0, 10000, ""},
+    {OP_MOVE, T_EMPTY, 0, 0, 600, ""},
+    {OP_CHECK, CHK_USERFILES, 0, 0, 0, "Attached: rewind.txt"},
+    {OP_CHECK, CHK_USERIMAGES, 0, 0, 0, "I see 3 lines, 0 lost."},
     // Mentions: '@' at a word's start opens the picker of the session
     // folder's files and folders, which typing narrows, Up/Down pick in,
     // and Tab or a bare Enter insert without sending, a file's text
@@ -25253,6 +25353,88 @@ static DriveOp composeops[] = {
     {OP_CHECK, CHK_PROMPT, 0, 0, 0, ""},
     {OP_MOVE, T_EMPTY, 0, 0, 600, ""},
     {OP_MENTIONS, 0, 1, 0, 300, ""},
+    {OP_NEWSESSION, 0, 0, 0, 0, ""},
+    {OP_WAIT, W_SESSION, 0, 0, 10000, ""},
+    {OP_DROP, 0, 0, 3, 800, "only.txt"},
+    {OP_CHECK, CHK_ATTACHED, 1, 0, 0, ""},
+    CLICK(T_PROMPT, "", 200),
+    KEY(GKEY_ENTER, 0, 300),
+    {OP_WAIT, W_TURNS, 1, 0, 10000, ""},
+    {OP_WAIT, W_IDLE, 0, 0, 20000, ""},
+    {OP_MOVE, T_EMPTY, 0, 0, 600, ""},
+    {OP_CHECK, CHK_ATTACHED, 0, 0, 0, ""},
+    CLICK(T_REWINDTURN, "", 600),
+    CLICK(T_REWINDOK, "", 600),
+    {OP_WAIT, W_CUT, 0, 0, 5000, ""},
+    {OP_MOVE, T_EMPTY, 0, 0, 400, ""},
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, ""},
+    {OP_CHECK, CHK_ATTACHED, 1, 0, 0, ""},
+    CLICK(T_CUTUNDO, "", 600),
+    {OP_WAIT, W_CUT, 0, 0, 5000, ""},
+    {OP_MOVE, T_EMPTY, 0, 0, 400, ""},
+    {OP_CHECK, CHK_ATTACHED, 0, 0, 0, ""},
+    {OP_NEWSESSION, 0, 0, 0, 0, ""},
+    {OP_WAIT, W_SESSION, 0, 0, 10000, ""},
+    {OP_DROP, 0, 0, 3, 800, "only.txt"},
+    {OP_CHECK, CHK_ATTACHED, 1, 0, 0, ""},
+    CLICK(T_PROMPT, "", 200),
+    {OP_TEXT, 0, 0, 0, 200, "First."},
+    KEY(GKEY_ENTER, 0, 300),
+    {OP_WAIT, W_TURNS, 1, 0, 10000, ""},
+    {OP_WAIT, W_IDLE, 0, 0, 20000, ""},
+    {OP_MOVE, T_EMPTY, 0, 0, 600, ""},
+    {OP_CHECK, CHK_ATTACHED, 0, 0, 0, ""},
+    {OP_DROP, 0, 0, 3, 800, "only.txt"},
+    {OP_CHECK, CHK_ATTACHED, 1, 0, 0, ""},
+    CLICK(T_REWINDTURN, "", 600),
+    CLICK(T_REWINDOK, "", 600),
+    {OP_WAIT, W_CUT, 0, 0, 5000, ""},
+    {OP_MOVE, T_EMPTY, 0, 0, 400, ""},
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, "First."},
+    {OP_CHECK, CHK_ATTACHED, 1, 0, 0, ""},
+    CLICK(T_CUTUNDO, "", 600),
+    {OP_WAIT, W_CUT, 0, 0, 5000, ""},
+    {OP_MOVE, T_EMPTY, 0, 0, 400, ""},
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, ""},
+    {OP_CHECK, CHK_ATTACHED, 1, 0, 0, ""},
+    CLICK(T_PROMPT, "", 200),
+    {OP_TEXT, 0, 0, 0, 200, "Again."},
+    KEY(GKEY_ENTER, 0, 300),
+    {OP_WAIT, W_TURNS, 2, 0, 10000, ""},
+    {OP_WAIT, W_IDLE, 0, 0, 20000, ""},
+    {OP_CHECK, CHK_USERFILES, 0, 0, 0, "Attached: only.txt"},
+    {OP_NEWSESSION, 0, 0, 0, 0, ""},
+    {OP_WAIT, W_SESSION, 0, 0, 10000, ""},
+    {OP_DROP, 0, 96, 64, 800, "dropped-a.png"},
+    {OP_CHECK, CHK_ATTACHED, 1, 0, 0, ""},
+    CLICK(T_PROMPT, "", 200),
+    {OP_TEXT, 0, 0, 0, 200, "First."},
+    KEY(GKEY_ENTER, 0, 300),
+    {OP_WAIT, W_TURNS, 1, 0, 10000, ""},
+    {OP_WAIT, W_IDLE, 0, 0, 20000, ""},
+    {OP_MOVE, T_EMPTY, 0, 0, 600, ""},
+    {OP_CHECK, CHK_ATTACHED, 0, 0, 0, ""},
+    CLICK(T_REWINDTURN, "", 600),
+    CLICK(T_REWINDOK, "", 600),
+    {OP_WAIT, W_CUT, 0, 0, 5000, ""},
+    {OP_MOVE, T_EMPTY, 0, 0, 400, ""},
+    {OP_CHECK, CHK_ATTACHED, 1, 0, 0, ""},
+    CLICK(T_PROMPT, "", 200),
+    {OP_TEXT, 0, 0, 0, 200, "Edited."},
+    CLICK(T_CUTUNDO, "", 600),
+    {OP_WAIT, W_CUT, 0, 0, 5000, ""},
+    {OP_MOVE, T_EMPTY, 0, 0, 400, ""},
+    {OP_CHECK, CHK_ATTACHED, 1, 0, 0, ""},
+    CLICK(T_REWINDTURN, "", 600),
+    CLICK(T_REWINDOK, "", 600),
+    {OP_WAIT, W_CUT, 0, 0, 5000, ""},
+    {OP_MOVE, T_EMPTY, 0, 0, 400, ""},
+    {OP_CHECK, CHK_ATTACHED, 1, 0, 0, ""},
+    CLICK(T_CUTUNDO, "", 600),
+    {OP_WAIT, W_CUT, 0, 0, 5000, ""},
+    {OP_MOVE, T_EMPTY, 0, 0, 400, ""},
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, ""},
+    {OP_CHECK, CHK_ATTACHED, 1, 0, 0, ""},
     // Pause mid-stream lets the reply and its command finish, then holds
     // the turn, and Resume, in its place, goes on; after Stop, the
     // Transcript's Continue goes on with no message
@@ -29383,8 +29565,12 @@ static b32 drivecheck(Gui *g, i32 chk)
                (!op->text.len || (a && a->text==op->text));
     }
     case CHK_USERFILES: {
+        // bound to the message just sent, so an older note of the same
+        // label cannot pass it without the file
         ViewMsg *m = lastmsg(g, VIEW_NOTE);
-        return m && m->fold && m->label==g->ops[g->drivepc-1].text;
+        ViewMsg *u = lastmsg(g, VIEW_USER);
+        return m && u && m->seq==u->seq && m->fold &&
+               m->label==g->ops[g->drivepc-1].text;
     }
     case CHK_QUEUESHOWN: {
         DriveOp *op = &g->ops[g->drivepc-1];

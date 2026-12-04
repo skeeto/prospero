@@ -1027,7 +1027,10 @@ def sc_rewind(model, n, req):
     prompt = ""
     k = 0  # steps since the prompt
     for m in reversed(req.get("messages", [])):
-        c = m.get("content") or ""
+        c = m.get("content")
+        if isinstance(c, list):
+            c = " ".join(p.get("text", "") for p in c if p.get("type") == "text")
+        c = c or ""
         if m.get("role") == "user" and not c.startswith("The user rewound"):
             prompt = c
             break
