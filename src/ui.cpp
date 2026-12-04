@@ -6463,6 +6463,20 @@ static void drawtranscript(Gui *g)
     // above it do not move what is on screen.
     i32 anchor   = viewfind(v, scrolly);
     f64 anchordy = anchor>=0 ? scrolly - v->msgs[anchor].top : 0;
+    // A fold, though, has already moved the tops by the time they are
+    // read here: all of a toggle's rows are estimated again at once,
+    // above the screen too. Its place is the one last drawn, unless the
+    // view has moved since (more than the window's rounding of it), so
+    // that folds above it no longer leave room past the end. A
+    // message there that folded under the top edge puts its header there.
+    if (v->foldkeep && !bottom && scrolly-v->keepy<1 && v->keepy-scrolly<1 &&
+            v->keepmsg>=0 && v->keepmsg<v->msgs.len) {
+        ViewMsg *m   = &v->msgs[v->keepmsg];
+        f64      ext = msghidden(v, m) ? 0 : v->extra + m->h + msgfoot(v, m);
+        anchor   = v->keepmsg;
+        anchordy = v->keepdy>ext ? 0 : v->keepdy;
+        scrolly  = (f32)(m->top + anchordy);
+    }
 
     // Lay out what is visible, plus a screen of margin each way.
     i32 i0 = viewfind(v, scrolly - winh);
@@ -6535,6 +6549,11 @@ static void drawtranscript(Gui *g)
     end += v->slack;
     want = want>end ? end : want;
     want = want<0 ? 0 : want;
+
+    // The place as drawn, for the next fold
+    v->keepy   = want;
+    v->keepmsg = viewfind(v, want);
+    v->keepdy  = v->keepmsg>=0 ? want - v->msgs[v->keepmsg].top : 0;
 
     ImGui::SetNextWindowContentSize(v2(0, (f32)(total + pad + v->slack)));
     if ((f32)want != scroll0) {

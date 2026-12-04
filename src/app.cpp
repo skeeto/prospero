@@ -15799,6 +15799,7 @@ enum : i32 {
     CHK_CODECOPIED,
     CHK_COPYQUIET,
     CHK_REFLOW,
+    CHK_FOLDKEPT,     // the top edge's line kept through folds, or its header
     CHK_FRESHLAYOUT,
     CHK_TOOLSOPEN,
     CHK_TOOLSFOLD,
@@ -16260,6 +16261,7 @@ static Str chknames[] = {
     "its Copy put its code on the clipboard byte for byte, and said so",
     "Copied went back to Copy on its deadline, and little else drew",
     "a new width or zoom kept the line at the top edge there",
+    "folds and opens all over kept the line at the top edge there, or its header",
     "the transcript's layouts are as fresh ones, none measured at an old size",
     "tools = open: every tool row open but those the user chose",
     "tools = fold: every tool row folded but those the user chose",
@@ -17590,14 +17592,24 @@ static DriveOp m3ops[] = {
     {OP_CHECK, CHK_ZOOM, 0, 0, 0, "100"},
     {OP_CHECK, CHK_REFLOW, 0, 0, 0, ""},
     {OP_CHECK, CHK_FRESHLAYOUT, 0, 0, 0, ""},
-    // tools = open, fold and auto again, as the settings would set it
+    // tools = open, fold and auto again, as the settings would set it,
+    // away from the end: what is at the top edge stays there, though
+    // rows above it fold and open
+    {OP_MOVE, T_TRANSCRIPT, 0, 0, 100, ""},
+    {OP_WHEEL, 0, 0, -2, 800, ""},
     {OP_MOVE, T_EMPTY, 0, 0, 100, ""},
+    {OP_ANCHOR, 0, 0, 0, 0, ""},
     {OP_TOOLS, 0, TOOLS_OPEN, 0, 300, ""},
     {OP_CHECK, CHK_TOOLSOPEN, 0, 0, 0, ""},
+    {OP_CHECK, CHK_FOLDKEPT, 0, 0, 0, ""},
+    {OP_ANCHOR, 0, 0, 0, 0, ""},
     {OP_TOOLS, 0, TOOLS_FOLD, 0, 300, ""},
     {OP_CHECK, CHK_TOOLSFOLD, 0, 0, 0, ""},
+    {OP_CHECK, CHK_FOLDKEPT, 0, 0, 0, ""},
+    {OP_ANCHOR, 0, 0, 0, 0, ""},
     {OP_TOOLS, 0, TOOLS_AUTO, 0, 300, ""},
     {OP_CHECK, CHK_TOOLSAUTO, 0, 0, 0, ""},
+    {OP_CHECK, CHK_FOLDKEPT, 0, 0, 0, ""},
     // The session's toggles, from the session bar, then off by their
     // shortcuts, Cmd+Shift+S, T and R (Ctrl elsewhere). Shell's first,
     // alone, then the others
@@ -28777,6 +28789,39 @@ static b32 drivecheck(Gui *g, i32 chk)
         printfloat(&b, now.dy, 1);
         print(&b, " px into its line for ");
         printfloat(&b, was.dy, 1);
+        guilog(g, finish(&b));
+        return ok;
+    }
+    case CHK_FOLDKEPT: {
+        // Folds and opens all over the transcript: the line at the top
+        // edge stays there, or its message's header if it folded
+        GuiSession *gs  = g->sess;
+        Anchor      was = g->driveanchor;
+        if (!gs || !gs->win || was.msg<0) {
+            return 0;
+        }
+        Anchor now = viewanchor(v, &g->measure, v->lastw, g->scale, v->head, gs->win->Scroll.y);
+        b32    ok  = now.msg==was.msg && now.off==was.off &&
+                     now.dy-was.dy<1.5 && was.dy-now.dy<1.5;
+        if (!ok && now.msg==was.msg && now.off<0 && v->msgs[now.msg].collapsed) {
+            ok = now.dy<1.5;
+        }
+        Arena a = g->frame;
+        Buf   b(&a, 128);
+        print(&b, "drive: the top edge after folds: message ");
+        print(&b, (i64)now.msg);
+        print(&b, " for ");
+        print(&b, (i64)was.msg);
+        print(&b, ", offset ");
+        print(&b, (i64)now.off);
+        print(&b, " for ");
+        print(&b, (i64)was.off);
+        print(&b, ", ");
+        printfloat(&b, now.dy, 1);
+        print(&b, " px for ");
+        printfloat(&b, was.dy, 1);
+        print(&b, ", room past the end ");
+        printfloat(&b, v->slack, 1);
         guilog(g, finish(&b));
         return ok;
     }

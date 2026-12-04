@@ -647,6 +647,9 @@ struct View {
     b32             foldkeep;   // a fold since last drawn: keep the place,
     f64             slack;      //   with this much room past the end, which
                                 //   the place's coming back up uses up
+    i32             keepmsg;    // the place as last drawn, for a fold to
+    f64             keepdy;     //   keep: the message at the top edge, how
+    f64             keepy;      //   far into it, and the scroll it was at
     Str             body;       // a lines view: the text its chunks slice
     Slice<HlTok>    toks;       //   and its tokens, over the whole of it
 
