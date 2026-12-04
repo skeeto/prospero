@@ -18212,6 +18212,7 @@ static void titlestart(Session *s, Arena scratch)
         tt.ep    = s->ep;
         tt.model = s->model;
         tt.mc    = s->mc;
+        effortapply(&s->perm, &tt.mc, s->ep.wire, s->effort);  // as the turn's went
     } else {
         Target t = targetof(e, spec, own);
         if (t.which==own || t.which==s->ep.url) {

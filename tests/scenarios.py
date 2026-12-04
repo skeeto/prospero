@@ -10141,6 +10141,32 @@ def title_fork(t):
         h.close()
 
 
+@scenario(bound=20)
+def title_fork_effort(t):
+    """The fork carries the session's pick of effort, as the turn's
+    requests did: else its prompt differs from theirs (the built-in
+    model's template puts thinking in its system turn) and no cached
+    prefix serves it."""
+    h = t.headless()
+    try:
+        model = "fake:title_fork:" + t.nonce  # its script
+        sid = h.call("new", cwd=t.work, model=model, endpoint="fake")["sid"]
+        h.wait(lambda e: e.get("sid") == sid and e.get("ev") == "effort")
+        t.check(h.call("effort", sid=sid, effort="low").get("ok") == 1, "picked")
+        h.send("prompt", sid=sid, text=LONG_PROMPT)
+        ended(h, sid, 1)
+        titled(h, sid)
+        chat = t.requests(model)[0]["body"]
+        ask  = t.requests(model + "#title")[0]["body"]
+        t.check(chat.get("reasoning_effort") == "low" and
+                ask.get("reasoning_effort") == "low",
+                f"the pick in both: {chat.get('reasoning_effort')}, "
+                f"{ask.get('reasoning_effort')}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
 @scenario(conf=AN, bound=20)
 def an_title(t):
     """The fork's title over the Messages API: the turn's system prompt,
