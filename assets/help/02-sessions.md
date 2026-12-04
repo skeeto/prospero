@@ -23,12 +23,15 @@ here... in a host's menu in the sidebar, opens the New session dialog:
   below). Its name is suggested, and may be changed. The line below it
   says what the branch starts from, and how many uncommitted changes
   stay behind in the folder.
-- **Model**: the models the endpoints list, as `ENDPOINT/MODEL`: the
-  default first, then each endpoint's, its `[model]` sections first.
-  An endpoint that cannot be reached shows why, greyed out. Type in
-  the field at the top to filter the list, or type a model it lacks,
-  `MODEL` or `ENDPOINT/MODEL`, and press <kbd>Enter</kbd>. The pick holds for
-  later sessions while the endpoint still lists it.
+- **Model**: the models the endpoints list: the default first, then
+  **Recent**, the models you used last on that host, then each
+  endpoint's under its name, its `[model]` sections first, and last
+  the `[model]` sections no endpoint lists. An endpoint that cannot be
+  reached shows why, greyed out. Type in the field at the top to filter
+  the list by `ENDPOINT/MODEL` (`openrouter/` keeps one endpoint's), or
+  type a model it lacks, `MODEL` or `ENDPOINT/MODEL`, and press
+  <kbd>Enter</kbd>. The pick holds for later sessions while the endpoint
+  still lists it. The model list beside the prompt is the same.
 - **Role**, when the configuration has roles: start in one, with its
   instructions, model and tools (see [Subagents](help:jobs)). A
   session with a role may use Plan mode only if the role's tools name

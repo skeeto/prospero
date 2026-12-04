@@ -823,6 +823,7 @@ static Str istr(Arena *a, i64 v)
 #  include "dock.cpp"
 #  include "fileset.cpp"
 #  include "palette.cpp"
+#  include "modelpick.cpp"
 #  include "nav.cpp"
 #  include "dropto.cpp"
 #  include "a11y.cpp"
@@ -843,6 +844,7 @@ static Str istr(Arena *a, i64 v)
 #  include "test/dock_test.cpp"
 #  include "test/fileset_test.cpp"
 #  include "test/palette_test.cpp"
+#  include "test/modelpick_test.cpp"
 #  include "test/nav_test.cpp"
 #  include "test/dropto_test.cpp"
 #  include "test/a11y_test.cpp"
@@ -966,6 +968,7 @@ int main()
     test_filereadall(&t);
     test_filefind(&t);
     test_palette(&t);
+    test_modelpick(&t);
     test_nav(&t);
     test_dropto(&t);
     test_dropload(&t);

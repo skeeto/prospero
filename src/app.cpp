@@ -77,6 +77,7 @@
 #include "dock.cpp"
 #include "fileset.cpp"
 #include "palette.cpp"
+#include "modelpick.cpp"
 #include "nav.cpp"
 #include "dropto.cpp"
 #include "a11y.cpp"
@@ -1839,6 +1840,7 @@ struct Gui {
     b32                openexport; // the Markdown export's options
     GuiSession        *exportsess;
     char              *modelbuf;   // the model picker's own name
+    RecentModels       recent;     // the models used last, by host (modelpick.cpp)
     u64                hostuids;
 
     // Hosts
@@ -3891,16 +3893,8 @@ static void onhostlist(Gui *g, GuiHost *h, Arena scratch, Json *j, b32 ok)
     scheddirty(&g->sched);
 }
 
-// A model to pick for a new session, or to switch a session to.
-struct ModelPick {
-    Str endpoint;  // an endpoint's name, or the default's (maybe a URL)
-    Str model;
-    Str label;     // as shown: ENDPOINT/MODEL
-    Str err;       // an endpoint that failed: a row of its own, disabled
-    b32 dflt;      // the defaults, which go first
-};
-
-// Whether picks begin with the defaults, as endpoint and model.
+// Whether picks (ModelPick, modelpick.cpp) begin with the defaults, as
+// endpoint and model.
 static b32 isdefault(Slice<ModelPick> picks, Str endpoint, Str model)
 {
     return picks.len && picks[0].dflt && picks[0].endpoint==endpoint &&
@@ -14246,6 +14240,10 @@ static void saveini(Gui *g, b32 last)
 //   Seen=1763100000000,20261114-102000-cd34:box
 //   [Prospero][Help]
 //   Page=plan
+//   [Prospero][Models]
+//   Recent=fake/fake:gui_b
+//   Host=box
+//   Recent=anthropic/claude-sonnet-5-5
 //   [Prospero][Files]
 //   Wrap=0
 //   Root=here,u1763100000000,s20261114-101500-ab12
@@ -14268,7 +14266,9 @@ static void saveini(Gui *g, b32 last)
 // order, written only when not the default, recent activity, and for
 // each root its latest activity as of when its Transcript was last in
 // front (sessunread), by sid and a remote's host, for 90 days. Help keeps
-// its topic by name (help.cpp), an unknown one the first. Files keeps
+// its topic by name (help.cpp), an unknown one the first. Models keeps
+// the models used last on each host, newest first, for the model
+// pickers' Recent (modelpick.cpp). Files keeps
 // each root's tabs (fileset.cpp's filekeepline): a Root line, the
 // window's own (none), a session's here, or a remote's by sid and its
 // host's name, when last known alive, then its tabs in the bar's order,
@@ -14296,6 +14296,9 @@ static void *iniopen(ImGuiContext *, ImGuiSettingsHandler *h, char const *name)
     } else if (n == "Files") {
         g->fkeep.at = 0;  // its lines to no record yet
         return (void *)6;
+    } else if (n == "Models") {
+        g->recent.readhost = {};  // this computer's, until a Host line
+        return (void *)7;
     }
     return n=="Panes"   ? (void *)1 : n=="Window" ? (void *)2 :
            n=="Sidebar" ? (void *)3 : n=="Help"   ? (void *)4 : 0;
@@ -14314,6 +14317,9 @@ static void iniline(ImGuiContext *, ImGuiSettingsHandler *h, void *entry, char c
         if (!filekeepline(&g->fkeep, &g->perm, kv.head, kv.tail)) {
             g->fkeep.bad++;
         }
+        return;
+    } else if (entry == (void *)7) {
+        recentline(&g->recent, &g->perm, kv.head, kv.tail);
         return;
     }
     Int v = parseint(kv.tail);
@@ -14439,6 +14445,10 @@ static void iniwrite(ImGuiContext *, ImGuiSettingsHandler *h, ImGuiTextBuffer *o
         out->appendf("[Prospero][Help]\nPage=%.*s\n\n", (int)page.len, page.cdata);
     }
     Arena a  = g->frame;
+    Str   rm = recentsection(&a, &g->recent);
+    if (rm.len) {
+        out->append((char *)rm.data, (char *)rm.data + rm.len);
+    }
     Str   fk = filekeepsection(g, &a);
     if (fk.len) {  // a null end would be taken for a C string's
         out->append((char *)fk.data, (char *)fk.data + fk.len);
@@ -16145,6 +16155,8 @@ enum : i32 {
                       // those text names, comma-separated (#122)
     CHK_SESSUNREAD,   // the checklist's session is unread, its row drawn
                       // in bold, as dx says: 1 it is, 0 not
+    CHK_RECENTROWS,   // the main host's model pickers begin Recent with
+                      // its model used last, as the host lists it now
     CHK_COUNT,
 };
 
@@ -16508,6 +16520,7 @@ static Str chknames[] = {
     "the plan waiting is out in a Terminal tab, Approve held",
     "the tabs marked changed are those said",
     "the session is unread, in bold, or not, as said",
+    "the model pickers' Recent begins with the model used last",
 };
 static_assert(countof(chknames) == CHK_COUNT);
 
@@ -24254,6 +24267,7 @@ static DriveOp launchops[] = {
     {OP_WAIT, W_SESSION, 0, 0, 10000, ""},
     {OP_MOVE, T_EMPTY, 0, 0, 500, ""},
     {OP_CHECK, CHK_SESSPICKED, 0, 0, 0, ""},
+    {OP_CHECK, CHK_SIDEINI, 0, 0, 0, "[Prospero][Models]\nRecent=fake/"},  // used
     {OP_SHOT, 0, 0, 0, 300, "launch-8-picked"},
     {OP_CHECK, CHK_NOSTALE, 0, 0, 0, ""},
     {OP_SUMMARY, 0, 0, 0, 0, ""},
@@ -24536,6 +24550,8 @@ static DriveOp composeops[] = {
     CLICK(T_MODEL0, "", 300),
     {OP_WAIT, W_MARK, 0, 0, 10000, "Model"},
     {OP_CHECK, CHK_MARK, 0, 0, 0, "Model: "},
+    // The model switched to is the newest of Recent, for the layout file
+    {OP_CHECK, CHK_SIDEINI, 0, 0, 0, "[Prospero][Models]\nRecent="},
     // /fork shows the new session, renamed here so that "Session A"
     // still names one; /export saves it as Markdown, as the menus do
     CLICK(T_PROMPT, "", 200),
@@ -25157,6 +25173,7 @@ static DriveOp compose2ops[] = {
     {OP_WAIT, W_ENGINE, 0, 0, 10000, ""},
     {OP_WAIT, W_CONFIG, 0, 0, 10000, ""},
     {OP_CHECK, CHK_MAXIMIZED, 0, 0, 0, ""},
+    {OP_CHECK, CHK_SIDEINI, 0, 0, 0, "[Prospero][Models]\nRecent="},  // read back
     {OP_CHECK, CHK_FILESHOWN, 1, 0, 0, ""},
     {OP_SHOWFILES, 0, 0, 0, 300, ""},
     {OP_WAIT, W_FILEREADY, 0, 0, 5000, ""},
@@ -25191,6 +25208,7 @@ static DriveOp compose2ops[] = {
     CLICK(T_SESSTITLE, "Session A", 300),
     {OP_WAIT, W_OPENED, 0, 0, 10000, ""},
     {OP_CHECK, CHK_PROMPT, 0, 0, 0, "Kept across a restart"},
+    {OP_CHECK, CHK_RECENTROWS, 0, 0, 0, ""},  // the first run's /model pick
     CLICK(T_SESSTITLE, "Session B", 300),
     {OP_WAIT, W_OPENED, 0, 0, 10000, ""},
     {OP_CHECK, CHK_PROMPT, 0, 0, 0, "Draft for B"},
@@ -30929,6 +30947,21 @@ static b32 drivecheck(Gui *g, i32 chk)
         return g->sess && v && g->sess->host==g->main && g->pickwant.len &&
                g->picked==g->pickwant &&
                modelshown(&a, g->main, v->endpoint, v->model)==g->pickwant;
+    }
+    case CHK_RECENTROWS: {
+        Arena            a    = g->frame;
+        GuiHost         *h    = g->main;
+        Slice<ModelPick> p    = modelpicks(g, &a, h);
+        Slice<PickRow>   rows = pickrowsof(&a, p, &g->recent, recenthost(h), {});
+        RecentModel     *first = 0;
+        for (i32 i = 0; !first && i < g->recent.n; i++) {
+            first = g->recent.at[i].host==recenthost(h) ? &g->recent.at[i] : 0;
+        }
+        // The defaults' row, then the heading, then the newest
+        iz at = p.len && p[0].dflt ? 1 : 0;
+        return h->listgot && first && rows.len>at+1 && rows[at].pick<0 &&
+               rows[at].text=="Recent" && rows[at+1].recent &&
+               p[rows[at+1].pick].label==first->label;
     }
     case CHK_WSLLISTED: {
         b32 deb = 0, docker = 0;

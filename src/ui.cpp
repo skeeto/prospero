@@ -7651,6 +7651,10 @@ static void fieldmenu(Gui *g, Arena a, char const *buf, b32 fixed)
     fieldchord(g, id);
 }
 
+// A model a session switched to or started on, for the pickers' Recent
+// (defined below, with them)
+static void modelused(Gui *, Arena, GuiHost *, Str endpoint, Str model, Str near);
+
 // Run a slash command typed in the box (parseslash). Sent commands
 // clear the box, keeping the text to put back if the command fails.
 static void runslash(Gui *g, Arena scratch, GuiSession *s, Slash sl, Str text)
@@ -7676,6 +7680,8 @@ static void runslash(Gui *g, Arena scratch, GuiSession *s, Slash sl, Str text)
             return;
         } else if ((sent = hostcan(h, "model"))) {
             guimodel(g, s, sl.arg);
+            ModelPick t = modeltyped(h, sl.arg);
+            modelused(g, scratch, h, t.endpoint, t.model, s->view ? s->view->endpoint : Str{});
         }
         break;
     case SLASH_SHELL:
@@ -9341,56 +9347,98 @@ static Slice<Str> cfgmodels(Gui *g, Arena *a)
     return r;
 }
 
-// Rows of a host's model picks (modelpicks), those whose label has the
-// filter in it, ignoring case, in a list of their own that scrolls past
-// a dozen, a failed endpoint's row disabled, the defaults' marked. Row
-// cur is checked, and row mark's place kept as rect. Returns the row
-// clicked, else -1.
-static i32 pickrows(Gui *g, Arena a, Slice<ModelPick> picks, Str filter, i32 cur,
-                    i32 mark, i32 rect)
+static void cfgheading(Gui *, Arena, b32 combo, Str label, b32 first = 0, f32 room = 0.5f);
+
+// The key of a host's models used last (RecentModels): a remote's name,
+// and "" for this computer's hosts, whose names are their pids.
+static Str recenthost(GuiHost *h)
 {
-    f32 w = 280*g->scale;
-    i32 n = 0;
-    for (iz i = 0; i < picks.len; i++) {
-        Str label = picks[i].dflt ? concat(&a, picks[i].label, "  (default)") : picks[i].label;
-        if (!filter.len || contains(picks[i].label, filter)) {
-            f32 lw = ImGui::CalcTextSize(cstr0(&a, label)).x;
-            w = lw>w ? lw : w;
-            n++;
-        }
-    }
-    if (!n) {
+    return h->kind==GH_REMOTE ? h->name : Str{};
+}
+
+// Rows of a host's model picks (modelpicks), as pickrowsof lays them out:
+// the defaults', then Recent, then each endpoint's under its name, those
+// whose label has the filter in it, ignoring case, in a list of their
+// own that scrolls past a dozen rows, a failed endpoint's row disabled.
+// Headings are as Settings' (cfgheading), the rows under them indented;
+// they are text alone, which the keyboard passes over, and a row shown
+// by its model alone has its whole label for assistive tools.
+// Pick cur is checked, and the first row of pick mark keeps its place as
+// rect. Returns the pick clicked, else -1.
+static i32 pickrows(Gui *g, Arena a, GuiHost *h, Slice<ModelPick> picks, Str filter,
+                    i32 cur, i32 mark, i32 rect)
+{
+    Slice<PickRow> rows = pickrowsof(&a, picks, &g->recent, recenthost(h), filter);
+    if (!rows.len) {
         ImGui::TextDisabled(filter.len ? "None has that: Enter takes it as typed"
                                        : "No models listed");
         return -1;
     }
-    ImGuiStyle &st  = ImGui::GetStyle();
-    f32         row = ImGui::GetTextLineHeightWithSpacing();
-    f32         h   = (f32)(n<12 ? n : 12)*row + 2*st.WindowPadding.y;
+    ImGuiStyle &st   = ImGui::GetStyle();
+    f32         sc   = g->scale;
+    f32         ind  = 8*sc;     // rows under a heading
+    f32         room = 0.25f;    // lines above a heading, less than Settings'
+    f32         row  = ImGui::GetTextLineHeightWithSpacing();
+    f32         w    = 280*sc;
+    f32         ht   = 2*st.WindowPadding.y;  // down to the twelfth row
+    i32         shown = 0;
+    for (iz i = 0; i < rows.len; i++) {
+        b32 head = rows[i].pick < 0;
+        f32 lw   = ImGui::CalcTextSize(cstr0(&a, rows[i].text)).x + (head ? 0 : ind);
+        w = lw>w ? lw : w;
+        if (shown < 12) {
+            shown += !head;
+            ht    += row;
+            if (head) {  // cfgheading's room, rule and spacing
+                ht += (i ? room*ImGui::GetTextLineHeight() + st.ItemSpacing.y : 0) +
+                      2*sc + st.ItemSpacing.y;
+            }
+        }
+    }
     i32         hit = -1;
     f32         cw  = w + 2*st.WindowPadding.x + st.ScrollbarSize;
     f32         av  = ImGui::GetContentRegionAvail().x;
-    ImGui::BeginChild("##picks", v2(cw>av ? cw : av, h));  // a combo's width
-    for (iz i = 0; i < picks.len; i++) {
-        ModelPick *p = &picks[i];
-        if (filter.len && !contains(p->label, filter)) {
+    b32         focused = 0;
+    b32         marked  = 0;
+    b32         under   = 0;  // indented under a heading
+    ImGui::BeginChild("##picks", v2(cw>av ? cw : av, ht));  // a combo's width
+    for (iz i = 0; i < rows.len; i++) {
+        PickRow *r = &rows[i];
+        if (r->pick < 0) {
+            if (under) {
+                ImGui::Unindent(ind);
+            }
+            cfgheading(g, a, 0, r->text, i==0, room);
+            ImGui::Indent(ind);
+            under = 1;
             continue;
         }
-        Str label = p->dflt ? concat(&a, p->label, "  (default)") : p->label;
-        ImGui::PushID((i32)i);
+        ModelPick *p  = &picks[r->pick];
+        b32        is = r->pick == cur;
+        ImGui::PushID(r->recent ? -1-r->pick : r->pick);  // Recent's again below
         ImGui::BeginDisabled(p->err.len > 0);
-        if (ImGui::Selectable(cstr0(&a, label), i==cur) && !p->err.len) {
-            hit = (i32)i;
+        if (ImGui::Selectable(cstr0(&a, r->text), is) && !p->err.len) {
+            hit = r->pick;
         }
         ImGui::EndDisabled();
-        if (i == cur) {
-            ImGui::SetItemDefaultFocus();
+        axselected(g, is);
+        if (!p->dflt && !r->recent) {
+            axname(g, p->label);  // shown under its endpoint's heading
         }
-        itemnamed(g, p->dflt ? Str("model (default)") : concat(&a, "model ", p->model));
-        if (i == mark) {
+        if (is && !focused) {
+            ImGui::SetItemDefaultFocus();
+            focused = 1;
+        }
+        itemnamed(g, r->recent ? concat(&a, "recent ", p->label) :
+                     p->dflt   ? Str("model (default)") : concat(&a, "model ", p->model));
+        if (r->pick==mark && !marked) {
             itemrect(g, rect);
+            marked = 1;
         }
         ImGui::PopID();
+    }
+    if (under) {
+        ImGui::Unindent(ind);
     }
     ImGui::EndChild();
     return hit;
@@ -9406,6 +9454,36 @@ static Str pickurl(GuiHost *h, Str endpoint)
         }
     }
     return endpoint;
+}
+
+// An endpoint of a host's listing, by name or URL, as its name; else as
+// given (pickurl the other way).
+static Str pickname(GuiHost *h, Str endpoint)
+{
+    for (iz i = 0; i < h->eps.len; i++) {
+        if (h->eps[i].name==endpoint || h->eps[i].url==endpoint) {
+            return h->eps[i].name;
+        }
+    }
+    return endpoint;
+}
+
+// A row's label first in its host's Recent, kept in the layout file.
+static void modelrecent(Gui *g, GuiHost *h, Str label)
+{
+    if (recentput(&g->recent, &g->perm, recenthost(h), label)) {
+        ImGui::MarkIniSettingsDirty();
+    }
+}
+
+// A model a session switched to or started on, by endpoint and name: by
+// the label of its row in the host's picks (pickedlabel), near being
+// the endpoint, by name or URL, that the engine takes a model named
+// alone to. Nothing without a row.
+static void modelused(Gui *g, Arena scratch, GuiHost *h, Str endpoint, Str model, Str near)
+{
+    Slice<ModelPick> picks = modelpicks(g, &scratch, h);
+    modelrecent(g, h, pickedlabel(&scratch, picks, endpoint, model, pickname(h, near)));
 }
 
 // The models to switch to, as the host's endpoints list them (models):
@@ -9433,6 +9511,8 @@ static void listitems(Gui *g, Arena a, GuiSession *s)
         if (m.len) {
             s->note = {};
             guimodel(g, s, m);
+            ModelPick t = modeltyped(h, m);
+            modelused(g, a, h, t.endpoint, t.model, url);  // a name alone: its endpoint's
             g->modelbuf[0] = 0;
             ImGui::CloseCurrentPopup();
         }
@@ -9450,7 +9530,7 @@ static void listitems(Gui *g, Arena a, GuiSession *s)
         cur  = cur<0 && is && !p->dflt ? (i32)i : cur;
         mark = mark<0 && !is && !p->err.len ? (i32)i : mark;
     }
-    i32 hit = pickrows(g, a, picks, filter, cur, mark, RECT_MODEL0);
+    i32 hit = pickrows(g, a, h, picks, filter, cur, mark, RECT_MODEL0);
     if (hit >= 0) {
         ModelPick *p = &picks[hit];
         s->note = {};
@@ -9458,6 +9538,9 @@ static void listitems(Gui *g, Arena a, GuiSession *s)
             guimodel(g, s, concat(&a, concat(&a, p->endpoint, "/"), p->model));
         } else {
             guimodel(g, s, p->model, p->endpoint);  // the default's, by URL
+        }
+        if (!p->dflt) {
+            modelrecent(g, h, p->label);  // the defaults' row comes first anyway
         }
         g->modelbuf[0] = 0;
         ImGui::CloseCurrentPopup();
@@ -13599,7 +13682,7 @@ static void drawnewmodel(Gui *g, Arena a, GuiHost *host)
         if (host->listid) {
             ImGui::TextDisabled("Asking the endpoints for their models...");
         }
-        i32 hit = pickrows(g, a, picks, filter, cur, mark, RECT_NEWPICK);
+        i32 hit = pickrows(g, a, host, picks, filter, cur, mark, RECT_NEWPICK);
         if (hit >= 0) {
             ModelPick *p = &picks[hit];
             fieldput(g->newep, p->dflt ? Str{} : p->endpoint);
@@ -14298,6 +14381,10 @@ static void drawnew(Gui *g)
                    ingroup ? g->newgroup : Str{});
         }
         g->newerr = err.len ? clone(&g->perm, err) : Str{};
+        if (!err.len && model.len) {
+            // A name alone goes to the default endpoint (the engine's defaults)
+            modelused(g, a, host, ep, model, host->epdflt);
+        }
         if (!err.len) {
             ImGui::CloseCurrentPopup();
         }
@@ -15816,12 +15903,13 @@ static void cfgreveal(Gui *g, Str key, b32 sel)
 }
 
 // A heading of the list, which sets its pages apart from those above:
-// bold, in the pane's text, a rule under it, room above it but at the
-// top. Not dimmed, as a page that cannot be picked would be (#67).
-static void cfgheading(Gui *g, Arena a, b32 combo, Str label, b32 first = 0)
+// bold, in the pane's text, a rule under it, room above it (in lines)
+// but at the top. Not dimmed, as a page that cannot be picked would be
+// (#67). The model pickers' headings are these too, with less room.
+static void cfgheading(Gui *g, Arena a, b32 combo, Str label, b32 first, f32 room)
 {
     if (!first) {
-        ImGui::Dummy(v2(0, 0.5f*ImGui::GetTextLineHeight()));
+        ImGui::Dummy(v2(0, room*ImGui::GetTextLineHeight()));
     }
     ImGui::PushFont(g->fonts.bold, 0);
     textfit(a, label, combo ? 1e6f : ImGui::GetContentRegionAvail().x, g->pal->paneltext);

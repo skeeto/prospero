@@ -483,7 +483,9 @@ session that names no endpoint gets the configuration's `endpoint`,
 else the first endpoint that listed the model when last asked, else
 the first `[endpoint]` section with a URL. The New
 session dialog asks every endpoint for its listing (`/v1/models`, which
-loads nothing) and offers what they serve as `ENDPOINT/MODEL`.
+loads nothing) and offers what they serve, each endpoint's under its
+name, after the models used last on that host (kept in the state
+directory's `imgui.ini`).
 
 `prospero --headless` is the engine alone, speaking the protocol (one
 JSON object per line, `src/events.cpp`) on standard input and output:
