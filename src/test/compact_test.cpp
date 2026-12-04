@@ -225,6 +225,11 @@ static void test_compact(Test *t)
         expect(t, "summary request parses", istr(a, d.ok), "1");
         expect(t, "summary no tools",
                istr(a, jsonget(d.root, "tools")->type == JSON_MISSING), "1");
+        expect(t, "summary cached",
+               istr(a, jsonget(d.root, "cache_prompt")->type == JSON_MISSING), "1");
+        Str  lone = encodesummary(a, tmp, &mc, "old", "[user]\nhi\n\n", 300, {}, 0, 0);
+        Json *cp  = jsonget(jsonparse(a, lone).root, "cache_prompt");
+        expect(t, "summary oneoff", istr(a, cp->type==JSON_BOOL && !cp->boolean), "1");
         Json *msgs = jsonget(d.root, "messages");
         expect(t, "summary system", takehead(jsonstr(jsonget(jsonat(msgs, 0), "content")), 30),
                "You summarize a coding session");

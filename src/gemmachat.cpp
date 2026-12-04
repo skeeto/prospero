@@ -1616,8 +1616,8 @@ static void gmevict(GmCache *c, GmSeq *s)
 }
 
 // Fit the budget, and the count, evicting the least recently used but
-// keep.
-static void gmfit(GmCache *c, GmSeq *keep)
+// keep, with room for extra bytes more (a sequence apart from the cache).
+static void gmfit(GmCache *c, GmSeq *keep, i64 extra = 0)
 {
     for (;;) {
         i64    total = 0;
@@ -1628,7 +1628,7 @@ static void gmfit(GmCache *c, GmSeq *keep)
             count++;
             last = s!=keep ? s : last;
         }
-        if (!last || (total<=c->budget && count<=GM_SEQS)) {
+        if (!last || (total+extra<=c->budget && count<=GM_SEQS)) {
             return;
         }
         gmevict(c, last);
@@ -1775,6 +1775,14 @@ static GmSeq *gmtake(GmCache *c, Str sid, GmPlan p, b32 keep = 1)
     }
     own->n      = p.start;
     own->ringlo = p.start ? own->ringlo : 0;
+    // Positions past the start are written again before they're read:
+    // their memory goes back now, as what a compaction left is dead
+    if (own->hi > p.start) {
+        byte *cut = (byte *)(own->kv.full + (iz)p.start*GM_POSFLOATS);
+        iz    at  = cut - own->kv.region->base;
+        regiondecommit(own->kv.region, at);
+        own->hi = own->kv.region->committed<=at ? p.start : own->hi;
+    }
     for (i32 i = 0; i < GM_CHECKS; i++) {
         if (own->checks[i].pos > p.start) {
             gmdropcheck(c, own->checks+i);  // positions about to change
@@ -2059,6 +2067,21 @@ static GmStats gmrun(GmChat *c, Arena scratch, GmTurn *t, GmSeq *q, Json *req, G
     return st;
 }
 
+// The sequence for a prepared request of session sid, as gmtake gives
+// it. A one-off first makes room for itself, as though it were cached,
+// the most it may hold: before the plan, which it would otherwise evict
+// the sequence to copy from.
+static GmSeq *gmstart(GmCache *c, Str sid, GmTurn *t)
+{
+    i32 n = (i32)t->tokens.len;
+    if (t->oneoff) {
+        i64 most = n+t->maxnew<c->cap ? n+t->maxnew : c->cap;
+        i64 size = gmringbytes() + (i64)c->cap*4 + most*GM_POSFLOATS*4;
+        gmfit(c, gmfindseq(c, sid), size);
+    }
+    return gmtake(c, sid, gmplan(c, sid, t->tokens.data, n), !t->oneoff);
+}
+
 // Run a prepared request for session sid, its SSE to out. A one-off
 // starts from the best prefix of any, as others do, but in a sequence
 // of its own, released after, leaving the session's as it was: a
@@ -2067,8 +2090,7 @@ static GmStats gmrun(GmChat *c, Arena scratch, GmTurn *t, GmSeq *q, Json *req, G
 static GmStats gmgenerate(GmChat *c, Arena scratch, GmTurn *t, Str sid, Json *req,
                           GmOut *out)
 {
-    GmPlan  p  = gmplan(&c->cache, sid, t->tokens.data, (i32)t->tokens.len);
-    GmSeq  *q  = gmtake(&c->cache, sid, p, !t->oneoff);
+    GmSeq  *q  = gmstart(&c->cache, sid, t);
     GmStats st = gmrun(c, scratch, t, q, req, out);
     if (q && t->oneoff) {
         gmevict(&c->cache, q);

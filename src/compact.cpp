@@ -453,9 +453,11 @@ static b32 hasgoal(Str summary)
     return 0;
 }
 
-// The summarizer's request: no tools offered, text only.
+// The summarizer's request: no tools offered, text only. Unless cache,
+// cache_prompt false (the built-in model's): a prompt of its own, whose
+// sequence would be dead once the summary replaces the conversation.
 static Str encodesummary(Arena *a, Arena scratch, ModelConf *mc, Str prev,
-                         Str convo, i64 words, Str focus, i64 over)
+                         Str convo, i64 words, Str focus, i64 over, b32 cache = 1)
 {
     Str     u = summaryprompt(&scratch, prev, convo, words, focus, over);
     Buf     b(a, u.len + 1024);
@@ -485,6 +487,10 @@ static Str encodesummary(Arena *a, Arena scratch, ModelConf *mc, Str prev,
     putkey(&w, "include_usage");
     putbool(&w, 1);
     putend(&w);
+    if (!cache) {
+        putkey(&w, "cache_prompt");
+        putbool(&w, 0);
+    }
     if (mc->llamacpp) {
         putkey(&w, "return_progress");
         putbool(&w, 1);

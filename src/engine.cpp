@@ -17804,7 +17804,7 @@ static void sendcompact(Session *s, Arena scratch)
                     rssummary(&s->attempt, scratch, &cp->mc, prev, convo, words,
                               cp->focus, over, cp->ep.kind==EP_CHATGPT) :
                     encodesummary(&s->attempt, scratch, &cp->mc, prev, convo, words,
-                                  cp->focus, over);
+                                  cp->focus, over, cp->ep.kind!=EP_BUILTIN);
     Str url   = callurl(&scratch, &cp->ep);
     cp->inbytes = convo.len;
     if (!startreq(s, scratch, &cp->ep, "POST", url, body, "text/event-stream", 0)) {

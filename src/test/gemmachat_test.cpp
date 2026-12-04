@@ -578,6 +578,26 @@ static void test_gemmacache(Test *t)
     }
     expect(t, "gemmachat.cache.dropped", istr(&a, sa->n==400 && !any), "1");
 
+    // What it held past there, written again before it's read, goes back
+    iz at = (byte *)(sa->kv.full + 400*GM_POSFLOATS) - sa->kv.region->base;
+    expect(t, "gemmachat.cache.decommit",
+           istr(&a, sa->hi==400 && sa->kv.region->committed==at), "1");
+    gmtfill(sa, 600, 0);
+    expect(t, "gemmachat.cache.regrow",
+           istr(&a, sa->hi==600 && sa->kv.tokens[599]==599), "1");
+
+    // Room for a sequence apart, the least recently used going, never keep
+    i64 room = c.budget;
+    i32 before = 0;
+    for (GmSeq *s = c.seqs; s; s = s->next) before++;
+    c.budget = gmseqbytes(sa) + gmseqbytes(sb);
+    gmfit(&c, sa, gmseqbytes(sb));
+    i32 left = 0;
+    for (GmSeq *s = c.seqs; s; s = s->next) left++;
+    expect(t, "gemmachat.cache.fitextra",
+           istr(&a, before==2 && left==1 && c.seqs==sa), "1");
+    c.budget = room;
+
     // At most GM_SEQS, the least recently used going
     for (i32 i = 0; i < GM_SEQS; i++) {
         Str sid = concat(&a, "s", istr(&a, i));
@@ -594,6 +614,41 @@ static void test_gemmacache(Test *t)
     n = 0;
     for (GmSeq *s = c.seqs; s; s = s->next) n++;
     expect(t, "gemmachat.cache.budget", istr(&a, n==1 && gmfindseq(&c, "z")), "1");
+
+    // A one-off's room, made under a tight budget, never takes the
+    // sequence its plan copies from: a's long one, its rings past the
+    // start, plans to 0, so b's short one shares the most
+    while (c.seqs) {
+        gmevict(&c, c.seqs);
+    }
+    for (i32 i = 0; i < 4096; i++) p[i] = i;
+    c.budget = (i64)1<<40;
+    sa = gmtake(&c, "a", gmplan(&c, "a", p, 3010));
+    sb = gmtake(&c, "b", gmplan(&c, "b", p, 50));
+    if (!sa || !sb) {
+        return;
+    }
+    gmtfill(sa, 3000, 0);
+    gmtfill(sb, 40, 0);
+    {
+        i64    room = c.budget;
+        GmTurn tn   = {};
+        tn.tokens = {p, 100, 100};
+        tn.maxnew = 10;
+        tn.oneoff = 1;
+        c.budget  = gmseqbytes(sa) + gmseqbytes(sb);
+        GmSeq *q  = gmstart(&c, "a", &tn);
+        b32    ok = q && q->n<=100;
+        for (i32 i = 0; ok && i < q->n; i++) {
+            ok = q->kv.tokens[i] == p[i];
+        }
+        expect(t, "gemmachat.cache.oneoffroom", istr(&a, ok && gmfindseq(&c, "a")==sa), "1");
+        if (q) {
+            gmevict(&c, q);
+        }
+        c.budget = room;
+    }
+
     while (c.seqs) {
         gmevict(&c, c.seqs);
     }
