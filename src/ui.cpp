@@ -12499,6 +12499,22 @@ static Str changetip(Arena *a, ChangeRow *r)
     return finish(&b);
 }
 
+// Why a changed file's row shows nothing in Files, or null: a file gone
+// from the worktree, an untracked folder (git lists one whole, its name
+// ending in '/'), or a folder that is no absolute path on its host (a
+// container's /work seen from Windows), as filelinkfrom has it.
+static Str changenogo(GuiSession *s, Str root, ChangeRow *r)
+{
+    if (r->y=='D' || (r->x=='D' && r->y=='.')) {
+        return "Deleted: there is no file to show";
+    } else if (r->x=='?' && r->path.len && r->path[r->path.len-1]=='/') {
+        return "An untracked folder: Files shows only files";
+    } else if (pathroot(root, hostwin(s->host)) <= 0) {
+        return "Its folder is on another machine";
+    }
+    return {};
+}
+
 // Lines added and deleted, as "+a −d".
 static Str changecounts(Arena *a, i64 add, i64 del)
 {
@@ -12657,10 +12673,40 @@ static void drawchanges(Gui *g)
         clip.Begin((i32)c->rows.len);
         while (clip.Step()) {
             for (i32 i = clip.DisplayStart; i < clip.DisplayEnd; i++) {
-                ChangeRow *r = &c->rows[i];
-                u8         l = changeletter(r);
+                ChangeRow *r    = &c->rows[i];
+                u8         l    = changeletter(r);
+                Str        nogo = changenogo(s, w->root, r);
                 ImGui::TableNextRow();
                 ImGui::TableNextColumn();
+
+                // The whole row a selectable, which shows its file in
+                // Files (#128), drawn under the row's text
+                f32 x0 = ImGui::GetCursorPosX();
+                ImGuiSelectableFlags sf = ImGuiSelectableFlags_SpanAllColumns |
+                                          ImGuiSelectableFlags_AllowOverlap;
+                ImGui::PushID(i);
+                b32 click = ImGui::Selectable("##open", false,
+                                              sf | (nogo.len ? ImGuiSelectableFlags_Disabled : 0));
+                ImGui::PopID();
+                axname(g, concat(&a, concat(&a, changeword(l), Str(" ")), r->path));
+                itemnamed(g, concat(&a, "changes row ", r->path));
+                if (ImGui::BeginItemTooltip()) {
+                    Str tip = concat(&a, changetip(&a, r), "\n\n");
+                    tip = concat(&a, tip, nogo.len ? nogo : Str("Show it in Files"));
+                    ImGui::PushTextWrapPos(tipwrap());
+                    text(tip);
+                    ImGui::PopTextWrapPos();
+                    ImGui::EndTooltip();
+                }
+                if (click) {
+                    b32 win = hostwin(s->host);
+                    u64 uid = s->host->kind==GH_REMOTE ? s->host->uid : 0;
+                    navjump(g);
+                    filelinkgo(g, s, uid, normpath(&a, w->root, r->path, win), win, 0, 0, {});
+                }
+                ImGui::SameLine(0, 0);
+                ImGui::SetCursorPosX(x0);
+
                 u32 col = l=='A' || l=='?' ? pal->ok : l=='D' || l=='U' ? pal->bad
                                                                        : pal->paneltext;
                 ImGui::PushStyleColor(ImGuiCol_Text, col);
@@ -12669,12 +12715,6 @@ static void drawchanges(Gui *g)
                 ImGui::TableNextColumn();
                 Str path = midcut(&a, r->path, ImGui::GetContentRegionAvail().x, &m, 0);
                 text(path.len ? path : Str("\xe2\x80\xa6"));
-                if (ImGui::BeginItemTooltip()) {
-                    ImGui::PushTextWrapPos(tipwrap());
-                    text(changetip(&a, r));
-                    ImGui::PopTextWrapPos();
-                    ImGui::EndTooltip();
-                }
                 if (cw<=0 || !r->counted) {
                     continue;
                 }

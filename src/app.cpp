@@ -23989,6 +23989,21 @@ static DriveOp changesops[] = {
     {OP_MOVE, T_EMPTY, 0, 0, 500, ""},
     {OP_CHECK, CHK_CHANGES, 0, 0, 0,
      "M hello.txt +1 -1; ? elsewhere.txt +1 -0; ? new.txt +2 -0"},
+    // A row clicked shows its file in Files (#128)
+    {OP_CHECK, CHK_FILETABS, 0, 0, 0, ""},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "changes row hello.txt"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_FILESHOWN, 1, 0, 0, ""},
+    {OP_CHECK, CHK_FILETABS, 0, 0, 0, "*hello.txt"},
+    {OP_WAIT, W_FILEREADY, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_FILETEXT, 0, 0, 0, "hello there\n"},
+    // Files went in front of Changes, in Plan's node (dockaddfiles), so
+    // the branch first brings Changes back, then hides it
+    {OP_MOVE, T_NAMED, 0, 0, 100, "git branch"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_PANEOPEN, 0, 0, 0, "Changes"},
     {OP_MOVE, T_NAMED, 0, 0, 100, "git branch"},
     {OP_DOWN, 0, 0, 0, 60, ""},
     {OP_UP, 0, 0, 0, 500, ""},
