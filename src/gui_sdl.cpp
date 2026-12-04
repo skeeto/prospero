@@ -35,7 +35,7 @@
 // Desktop notifications: on macOS UserNotifications, through the
 // Objective-C runtime, which serves only the app bundle; on Linux the
 // desktop's org.freedesktop.Notifications, from a thread with a D-Bus
-// connection of its own (libdbus, as the portal watch loads it). Their
+// connection of its own (libdbus, through dbusload's table). Their
 // clicks and refusals come back as events of our own (toastevent).
 //
 // SDL reports the system's theme (macOS: the app's effective appearance;
@@ -46,7 +46,8 @@
 // Linux, SDL reads the portal's signal only when its event loop runs,
 // and an idle loop waits on the display connection alone, so a thread
 // of ours watches for the signal on a D-Bus connection of its own
-// (libdbus, loaded as SDL loads it) and brings the change in at once.
+// (libdbus, loaded as SDL loads it: dbusload) and brings the change in
+// at once.
 //
 // The window opens where it was last, its client area's place and size
 // fitted to the displays as they are (place.cpp), the title bar counted
@@ -246,96 +247,176 @@ static b32 sysdark(GuiSdl *p)
 }
 
 #ifdef __linux__
-// libdbus, as much as the portal watch needs, declared by hand
-using DbusInit     = u32   (*)();
-using DbusGet      = void *(*)(i32, void *);
-using DbusExit     = void  (*)(void *, u32);
-using DbusMatch    = void  (*)(void *, char const *, void *);
-using DbusRead     = u32   (*)(void *, i32);
-using DbusPop      = void *(*)(void *);
-using DbusIsSignal = u32   (*)(void *, char const *, char const *);
-using DbusIterInit = u32   (*)(void *, void *);
-using DbusIterNext = u32   (*)(void *);
-using DbusIterType = i32   (*)(void *);
-using DbusIterSub  = void  (*)(void *, void *);
-using DbusIterGet  = void  (*)(void *, void *);
-using DbusUnref    = void  (*)(void *);
-using DbusFlush    = void  (*)(void *);
+// libdbus, loaded as SDL loads it (dlopen: NEEDED and the glibc floor
+// stay as they are), as much as our own D-Bus clients need: the portal
+// watch, ShowItems, notifications and keep_awake, each a thread with a
+// private connection of its own. Loaded once, on the GUI's thread, by
+// whichever of them starts first, before it starts its thread, which
+// is how the table reaches the others' threads. Null if libdbus or any
+// of these is missing, dbuswhy saying which.
+struct Dbus {
+    void *(*get)(i32 bus, void *err);  // dbus_bus_get_private
+    void  (*exitondisc)(void *conn, u32 exit);
+    void  (*shut)(void *conn);         // dbus_connection_close
+    void  (*connunref)(void *conn);
+    void  (*match)(void *conn, char const *rule, void *err);
+    u32   (*read)(void *conn, i32 ms);  // dbus_connection_read_write
+    void *(*pop)(void *conn);
+    void  (*flush)(void *conn);
+    u32   (*fd)(void *conn, i32 *fd);
+    u32   (*send)(void *conn, void *msg, u32 *serial);
+    void *(*callw)(void *conn, void *msg, i32 ms, void *err);
+    void *(*newcall)(char const *dest, char const *path, char const *iface,
+                     char const *method);
+    u32   (*issignal)(void *msg, char const *iface, char const *name);
+    void  (*unref)(void *msg);         // dbus_message_unref
+    u32   (*iterinit)(void *msg, void *it);
+    u32   (*iternext)(void *it);
+    i32   (*itertype)(void *it);
+    void  (*itersub)(void *it, void *sub);
+    void  (*iterget)(void *it, void *value);
+    void  (*args)(void *msg, void *it);  // dbus_message_iter_init_append
+    u32   (*nest)(void *it, i32 type, char const *sig, void *sub);
+    u32   (*unnest)(void *it, void *sub);
+    u32   (*put)(void *it, i32 type, void const *value);
+};
+static Dbus *dbus;
+static Str   dbuswhy;
+static b32   dbustried;
 
 struct DbusIter {
     void *opaque[16];  // a DBusMessageIter, 72 bytes on 64-bit hosts
 };
 
-struct Portal {
-    GuiSdl      *p;
-    DbusGet      get;
-    DbusExit     exitondisc;
-    DbusMatch    match;
-    DbusRead     read;
-    DbusPop      pop;
-    DbusIsSignal issignal;
-    DbusIterInit iterinit;
-    DbusIterNext iternext;
-    DbusIterType itertype;
-    DbusIterSub  itersub;
-    DbusIterGet  iterget;
-    DbusUnref    unref;
-    DbusFlush    flush;
-};
+static Dbus *dbusload(Arena *perm)
+{
+    if (dbustried) {
+        return dbus;
+    }
+    dbustried = 1;
+    void *h = dlopen("libdbus-1.so.3", RTLD_NOW|RTLD_LOCAL);
+    if (!h) {
+        dbuswhy = "libdbus is not installed";
+        return 0;
+    }
+    Dbus *d = alloc<Dbus>(perm);
+    u32 (*threadsinit)() = 0;
+    struct {
+        void       *slot;
+        char const *name;
+    } syms[] = {
+        {&threadsinit,   "dbus_threads_init_default"},
+        {&d->get,        "dbus_bus_get_private"},
+        {&d->exitondisc, "dbus_connection_set_exit_on_disconnect"},
+        {&d->shut,       "dbus_connection_close"},
+        {&d->connunref,  "dbus_connection_unref"},
+        {&d->match,      "dbus_bus_add_match"},
+        {&d->read,       "dbus_connection_read_write"},
+        {&d->pop,        "dbus_connection_pop_message"},
+        {&d->flush,      "dbus_connection_flush"},
+        {&d->fd,         "dbus_connection_get_unix_fd"},
+        {&d->send,       "dbus_connection_send"},
+        {&d->callw,      "dbus_connection_send_with_reply_and_block"},
+        {&d->newcall,    "dbus_message_new_method_call"},
+        {&d->issignal,   "dbus_message_is_signal"},
+        {&d->unref,      "dbus_message_unref"},
+        {&d->iterinit,   "dbus_message_iter_init"},
+        {&d->iternext,   "dbus_message_iter_next"},
+        {&d->itertype,   "dbus_message_iter_get_arg_type"},
+        {&d->itersub,    "dbus_message_iter_recurse"},
+        {&d->iterget,    "dbus_message_iter_get_basic"},
+        {&d->args,       "dbus_message_iter_init_append"},
+        {&d->nest,       "dbus_message_iter_open_container"},
+        {&d->unnest,     "dbus_message_iter_close_container"},
+        {&d->put,        "dbus_message_iter_append_basic"},
+    };
+    for (i32 i = 0; i < countof(syms); i++) {
+        void *f = dlsym(h, syms[i].name);
+        if (!f) {
+            dbuswhy = concat(perm, "libdbus lacks ", inistr(syms[i].name));
+            return 0;
+        }
+        __builtin_memcpy(syms[i].slot, &f, sizeof(f));  // into a function pointer
+    }
+    if (!threadsinit()) {
+        dbuswhy = "libdbus cannot be used from threads";
+        return 0;
+    }
+    dbus = d;
+    return d;
+}
+
+// A private connection to the session bus (0) or the system bus (1),
+// whose going away is no reason to exit, else null.
+static void *dbusconn(i32 bus)
+{
+    void *conn = dbus->get(bus, 0);
+    if (conn) {
+        dbus->exitondisc(conn, 0);
+    }
+    return conn;
+}
+
+static void dbusshut(void *conn)
+{
+    if (conn) {
+        dbus->shut(conn);
+        dbus->connunref(conn);
+    }
+}
 
 // The color-scheme of a SettingChanged signal: 1 dark, 2 light, 0 no
 // preference, or -1 if it is not that setting.
-static i32 portalscheme(Portal *d, void *msg)
+static i32 portalscheme(void *msg)
 {
     static char const *const want[] = {"org.freedesktop.appearance", "color-scheme"};
     DbusIter it = {};
-    if (!d->iterinit(msg, &it)) {
+    if (!dbus->iterinit(msg, &it)) {
         return -1;
     }
     for (i32 i = 0; i < 2; i++) {
         char const *s = 0;
-        if (d->itertype(&it) != 's') {
+        if (dbus->itertype(&it) != 's') {
             return -1;
         }
-        d->iterget(&it, &s);
-        if (!s || __builtin_strcmp(s, want[i]) || !d->iternext(&it)) {
+        dbus->iterget(&it, &s);
+        if (!s || __builtin_strcmp(s, want[i]) || !dbus->iternext(&it)) {
             return -1;
         }
     }
     DbusIter v = {};
-    if (d->itertype(&it) != 'v') {
+    if (dbus->itertype(&it) != 'v') {
         return -1;
     }
-    d->itersub(&it, &v);
+    dbus->itersub(&it, &v);
     u32 scheme = 0;
-    if (d->itertype(&v) != 'u') {
+    if (dbus->itertype(&v) != 'u') {
         return -1;
     }
-    d->iterget(&v, &scheme);
+    dbus->iterget(&v, &scheme);
     return (i32)scheme;
 }
 
 static void portalthread(void *arg)
 {
-    Portal *d    = (Portal *)arg;
-    void   *conn = d->get(0, 0);  // the session bus, privately
+    GuiSdl *p    = (GuiSdl *)arg;
+    void   *conn = dbusconn(0);
     if (!conn) {
         return;  // no session bus: no portal to follow
     }
-    d->exitondisc(conn, 0);  // the bus going away is no reason to exit
-    d->match(conn, "type='signal',interface='org.freedesktop.portal.Settings',"
-                   "member='SettingChanged',arg0='org.freedesktop.appearance',"
-                   "arg1='color-scheme'", 0);
-    d->flush(conn);
-    while (d->read(conn, -1)) {
-        for (void *m; (m = d->pop(conn));) {
+    dbus->match(conn, "type='signal',interface='org.freedesktop.portal.Settings',"
+                      "member='SettingChanged',arg0='org.freedesktop.appearance',"
+                      "arg1='color-scheme'", 0);
+    dbus->flush(conn);
+    while (dbus->read(conn, -1)) {
+        for (void *m; (m = dbus->pop(conn));) {
             i32 scheme = -1;
-            if (d->issignal(m, "org.freedesktop.portal.Settings", "SettingChanged")) {
-                scheme = portalscheme(d, m);
+            if (dbus->issignal(m, "org.freedesktop.portal.Settings", "SettingChanged")) {
+                scheme = portalscheme(m);
             }
-            d->unref(m);
+            dbus->unref(m);
             if (scheme >= 0) {
-                __atomic_store_n(&d->p->portal, scheme==2 ? 1 : 2, __ATOMIC_RELEASE);
+                __atomic_store_n(&p->portal, scheme==2 ? 1 : 2, __ATOMIC_RELEASE);
                 SDL_Event e = {};
                 e.type = SDL_EVENT_SYSTEM_THEME_CHANGED;
                 e.common.timestamp = SDL_GetTicksNS();
@@ -348,31 +429,8 @@ static void portalthread(void *arg)
 // Start the portal watch, if libdbus is there to watch with.
 static void portalwatch(Os *os, Arena *perm, GuiSdl *p)
 {
-    void *h = dlopen("libdbus-1.so.3", RTLD_NOW|RTLD_LOCAL);
-    if (!h) {
-        return;
-    }
-    Portal  *d    = alloc<Portal>(perm);
-    DbusInit init = (DbusInit)dlsym(h, "dbus_threads_init_default");
-    d->p          = p;
-    d->get        = (DbusGet)dlsym(h, "dbus_bus_get_private");
-    d->exitondisc = (DbusExit)dlsym(h, "dbus_connection_set_exit_on_disconnect");
-    d->match      = (DbusMatch)dlsym(h, "dbus_bus_add_match");
-    d->read       = (DbusRead)dlsym(h, "dbus_connection_read_write");
-    d->pop        = (DbusPop)dlsym(h, "dbus_connection_pop_message");
-    d->issignal   = (DbusIsSignal)dlsym(h, "dbus_message_is_signal");
-    d->iterinit   = (DbusIterInit)dlsym(h, "dbus_message_iter_init");
-    d->iternext   = (DbusIterNext)dlsym(h, "dbus_message_iter_next");
-    d->itertype   = (DbusIterType)dlsym(h, "dbus_message_iter_get_arg_type");
-    d->itersub    = (DbusIterSub)dlsym(h, "dbus_message_iter_recurse");
-    d->iterget    = (DbusIterGet)dlsym(h, "dbus_message_iter_get_basic");
-    d->unref      = (DbusUnref)dlsym(h, "dbus_message_unref");
-    d->flush      = (DbusFlush)dlsym(h, "dbus_connection_flush");
-    b32 ok = init && d->get && d->exitondisc && d->match && d->read && d->pop &&
-             d->issignal && d->iterinit && d->iternext && d->itertype &&
-             d->itersub && d->iterget && d->unref && d->flush;
-    if (ok && init()) {
-        os_thread(os, portalthread, d);
+    if (dbusload(perm)) {
+        os_thread(os, portalthread, p);
     }
 }
 #endif
@@ -3314,15 +3372,6 @@ static b32 os_guishow(Os *, Arena scratch, Str file)
 }
 
 #elif defined(__linux__)
-// libdbus, as much as ShowItems needs, beside the portal watch's
-using DbusClose    = void  (*)(void *);
-using DbusNewCall  = void *(*)(char const *, char const *, char const *, char const *);
-using DbusIterApp  = void  (*)(void *, void *);
-using DbusIterOpen = u32   (*)(void *, i32, char const *, void *);
-using DbusIterEnd  = u32   (*)(void *, void *);
-using DbusIterPut  = u32   (*)(void *, i32, void const *);
-using DbusCallWait = void *(*)(void *, void *, i32, void *);
-
 // A file to show, its URL and its directory's, which a thread shows,
 // then frees: in one allocation of SDL's.
 struct ShowFile {
@@ -3335,48 +3384,28 @@ struct ShowFile {
 // it; with no answer, its directory opened instead.
 static void showthread(void *arg)
 {
-    ShowFile *sf = (ShowFile *)arg;
-    b32       ok = 0;
-    void     *h  = dlopen("libdbus-1.so.3", RTLD_NOW|RTLD_LOCAL);
-    if (h) {
-        DbusInit     init    = (DbusInit)dlsym(h, "dbus_threads_init_default");
-        DbusGet      get     = (DbusGet)dlsym(h, "dbus_bus_get_private");
-        DbusExit     noexit  = (DbusExit)dlsym(h, "dbus_connection_set_exit_on_disconnect");
-        DbusClose    shut    = (DbusClose)dlsym(h, "dbus_connection_close");
-        DbusUnref    connrel = (DbusUnref)dlsym(h, "dbus_connection_unref");
-        DbusNewCall  newcall = (DbusNewCall)dlsym(h, "dbus_message_new_method_call");
-        DbusIterApp  args    = (DbusIterApp)dlsym(h, "dbus_message_iter_init_append");
-        DbusIterOpen nest    = (DbusIterOpen)dlsym(h, "dbus_message_iter_open_container");
-        DbusIterEnd  unnest  = (DbusIterEnd)dlsym(h, "dbus_message_iter_close_container");
-        DbusIterPut  put     = (DbusIterPut)dlsym(h, "dbus_message_iter_append_basic");
-        DbusCallWait callw   = (DbusCallWait)dlsym(h, "dbus_connection_send_with_reply_and_block");
-        DbusUnref    msgrel  = (DbusUnref)dlsym(h, "dbus_message_unref");
-        b32 have = init && get && noexit && shut && connrel && newcall && args && nest &&
-                   unnest && put && callw && msgrel;
-        void *conn = have && init() ? get(0, 0) : 0;  // the session bus
-        if (conn) {
-            noexit(conn, 0);
-            void *m = newcall("org.freedesktop.FileManager1", "/org/freedesktop/FileManager1",
-                              "org.freedesktop.FileManager1", "ShowItems");
-            if (m) {
-                DbusIter    it  = {};
-                DbusIter    arr = {};
-                char const *url = sf->url;
-                char const *id  = "";
-                args(m, &it);
-                ok = nest(&it, 'a', "s", &arr) && put(&arr, 's', &url) &&
-                     unnest(&it, &arr) && put(&it, 's', &id);
-                void *r = ok ? callw(conn, m, 10000, 0) : 0;
-                ok = r != 0;
-                if (r) {
-                    msgrel(r);
-                }
-                msgrel(m);
-            }
-            shut(conn);
-            connrel(conn);
+    ShowFile *sf   = (ShowFile *)arg;
+    b32       ok   = 0;
+    void     *conn = dbus ? dbusconn(0) : 0;
+    void     *m    = conn ? dbus->newcall("org.freedesktop.FileManager1",
+                                          "/org/freedesktop/FileManager1",
+                                          "org.freedesktop.FileManager1", "ShowItems") : 0;
+    if (m) {
+        DbusIter    it  = {};
+        DbusIter    arr = {};
+        char const *url = sf->url;
+        char const *id  = "";
+        dbus->args(m, &it);
+        ok = dbus->nest(&it, 'a', "s", &arr) && dbus->put(&arr, 's', &url) &&
+             dbus->unnest(&it, &arr) && dbus->put(&it, 's', &id);
+        void *r = ok ? dbus->callw(conn, m, 10000, 0) : 0;
+        ok = r != 0;
+        if (r) {
+            dbus->unref(r);
         }
+        dbus->unref(m);
     }
+    dbusshut(conn);
     if (!ok) {
         SDL_OpenURL(sf->dir);
     }
@@ -3389,9 +3418,6 @@ static void showthread(void *arg)
 // pipe, and it waits on that and the bus at once. A notification
 // replaces the toast's last, by its number there; a click on it comes as
 // the server's ActionInvoked, "default", and its closing unmaps it.
-using DbusFd   = u32 (*)(void *, i32 *);
-using DbusSend = u32 (*)(void *, void *, u32 *);
-
 enum : i32 {
     TOASTQ    = 16,  // requests queued, at most
     TOASTLIVE = 32,  // toasts the thread knows the server's numbers of
@@ -3414,27 +3440,6 @@ struct Toaster {
     i32          ids[TOASTLIVE];
     u32          nids[TOASTLIVE];
     b32          markup;  // the server reads the body as markup
-    DbusGet      get;
-    DbusExit     exitondisc;
-    DbusMatch    match;
-    DbusRead     read;
-    DbusPop      pop;
-    DbusIsSignal issignal;
-    DbusIterInit iterinit;
-    DbusIterNext iternext;
-    DbusIterType itertype;
-    DbusIterSub  itersub;
-    DbusIterGet  iterget;
-    DbusUnref    unref;
-    DbusFlush    flush;
-    DbusNewCall  newcall;
-    DbusIterApp  args;
-    DbusIterOpen nest;
-    DbusIterEnd  unnest;
-    DbusIterPut  put;
-    DbusCallWait callw;
-    DbusSend     send;
-    DbusFd       fd;
 };
 static Toaster *toaster;
 
@@ -3461,26 +3466,26 @@ static i32 toasterslot(Toaster *t, i32 id, u32 nid)
 // The server's capabilities: whether it is there, and reads markup.
 static b32 toastercaps(Toaster *t, void *conn)
 {
-    void *m = t->newcall("org.freedesktop.Notifications", "/org/freedesktop/Notifications",
+    void *m = dbus->newcall("org.freedesktop.Notifications", "/org/freedesktop/Notifications",
                          "org.freedesktop.Notifications", "GetCapabilities");
-    void *r = m ? t->callw(conn, m, 5000, 0) : 0;
+    void *r = m ? dbus->callw(conn, m, 5000, 0) : 0;
     if (m) {
-        t->unref(m);
+        dbus->unref(m);
     }
     if (!r) {
         return 0;
     }
     DbusIter it  = {};
     DbusIter arr = {};
-    if (t->iterinit(r, &it) && t->itertype(&it)=='a') {
-        t->itersub(&it, &arr);
-        for (b32 more = 1; more && t->itertype(&arr)=='s'; more = t->iternext(&arr)) {
+    if (dbus->iterinit(r, &it) && dbus->itertype(&it)=='a') {
+        dbus->itersub(&it, &arr);
+        for (b32 more = 1; more && dbus->itertype(&arr)=='s'; more = dbus->iternext(&arr)) {
             char const *cap = 0;
-            t->iterget(&arr, &cap);
+            dbus->iterget(&arr, &cap);
             t->markup |= cap && !__builtin_strcmp(cap, "body-markup");
         }
     }
-    t->unref(r);
+    dbus->unref(r);
     return 1;
 }
 
@@ -3503,7 +3508,7 @@ static u32 toasternotify(Toaster *t, void *conn, u32 nid, char const *title, cha
         esc[n] = 0;
         body = esc;
     }
-    void *m = t->newcall("org.freedesktop.Notifications", "/org/freedesktop/Notifications",
+    void *m = dbus->newcall("org.freedesktop.Notifications", "/org/freedesktop/Notifications",
                          "org.freedesktop.Notifications", "Notify");
     if (!m) {
         return 0;
@@ -3513,37 +3518,37 @@ static u32 toasternotify(Toaster *t, void *conn, u32 nid, char const *title, cha
     char const *acts[]  = {"default", "Open"};
     i32         expire  = -1;
     DbusIter    it = {}, arr = {}, dict = {};
-    t->args(m, &it);
-    b32 ok = t->put(&it, 's', &app) && t->put(&it, 'u', &nid) && t->put(&it, 's', &icon) &&
-             t->put(&it, 's', &title) && t->put(&it, 's', &body) &&
-             t->nest(&it, 'a', "s", &arr) && t->put(&arr, 's', &acts[0]) &&
-             t->put(&arr, 's', &acts[1]) && t->unnest(&it, &arr) &&
-             t->nest(&it, 'a', "{sv}", &dict) && t->unnest(&it, &dict) &&
-             t->put(&it, 'i', &expire);
-    void *r = ok ? t->callw(conn, m, 5000, 0) : 0;
-    t->unref(m);
+    dbus->args(m, &it);
+    b32 ok = dbus->put(&it, 's', &app) && dbus->put(&it, 'u', &nid) && dbus->put(&it, 's', &icon) &&
+             dbus->put(&it, 's', &title) && dbus->put(&it, 's', &body) &&
+             dbus->nest(&it, 'a', "s", &arr) && dbus->put(&arr, 's', &acts[0]) &&
+             dbus->put(&arr, 's', &acts[1]) && dbus->unnest(&it, &arr) &&
+             dbus->nest(&it, 'a', "{sv}", &dict) && dbus->unnest(&it, &dict) &&
+             dbus->put(&it, 'i', &expire);
+    void *r = ok ? dbus->callw(conn, m, 5000, 0) : 0;
+    dbus->unref(m);
     u32 got = 0;
     if (r) {
         DbusIter ri = {};
-        if (t->iterinit(r, &ri) && t->itertype(&ri)=='u') {
-            t->iterget(&ri, &got);
+        if (dbus->iterinit(r, &ri) && dbus->itertype(&ri)=='u') {
+            dbus->iterget(&ri, &got);
         }
-        t->unref(r);
+        dbus->unref(r);
     }
     return got;
 }
 
 static void toasterclose(Toaster *t, void *conn, u32 nid)
 {
-    void *m = t->newcall("org.freedesktop.Notifications", "/org/freedesktop/Notifications",
+    void *m = dbus->newcall("org.freedesktop.Notifications", "/org/freedesktop/Notifications",
                          "org.freedesktop.Notifications", "CloseNotification");
     if (m) {
         DbusIter it = {};
-        t->args(m, &it);
-        if (t->put(&it, 'u', &nid)) {
-            t->send(conn, m, 0);
+        dbus->args(m, &it);
+        if (dbus->put(&it, 'u', &nid)) {
+            dbus->send(conn, m, 0);
         }
-        t->unref(m);
+        dbus->unref(m);
     }
 }
 
@@ -3553,10 +3558,10 @@ static u32 toasterargs(Toaster *t, void *m, char const **s)
     DbusIter it  = {};
     u32      nid = 0;
     *s = 0;
-    if (t->iterinit(m, &it) && t->itertype(&it)=='u') {
-        t->iterget(&it, &nid);
-        if (t->iternext(&it) && t->itertype(&it)=='s') {
-            t->iterget(&it, s);
+    if (dbus->iterinit(m, &it) && dbus->itertype(&it)=='u') {
+        dbus->iterget(&it, &nid);
+        if (dbus->iternext(&it) && dbus->itertype(&it)=='s') {
+            dbus->iterget(&it, s);
         }
     }
     return nid;
@@ -3565,19 +3570,18 @@ static u32 toasterargs(Toaster *t, void *m, char const **s)
 static void toasterthread(void *arg)
 {
     Toaster *t    = (Toaster *)arg;
-    void    *conn = t->get(0, 0);  // the session bus, privately
+    void    *conn = dbusconn(0);
     if (!conn || !toastercaps(t, conn)) {
         __atomic_store_n(&t->failed, 1, __ATOMIC_RELEASE);
         toasterpush(t, -1, conn ? "no notification server answers"
                                 : "there is no session bus");
         return;
     }
-    t->exitondisc(conn, 0);
-    t->match(conn, "type='signal',sender='org.freedesktop.Notifications',"
+    dbus->match(conn, "type='signal',sender='org.freedesktop.Notifications',"
                    "path='/org/freedesktop/Notifications'", 0);
-    t->flush(conn);
+    dbus->flush(conn);
     i32 busfd = -1;
-    t->fd(conn, &busfd);
+    dbus->fd(conn, &busfd);
     for (;;) {
         ToastReq reqs[TOASTQ];
         os_lock(&t->lock);
@@ -3609,26 +3613,26 @@ static void toasterthread(void *arg)
                 t->nids[slot] = 0;
             }
         }
-        t->flush(conn);
+        dbus->flush(conn);
 
-        if (!t->read(conn, 0)) {
+        if (!dbus->read(conn, 0)) {
             return;  // the bus went away
         }
-        for (void *m; (m = t->pop(conn));) {
+        for (void *m; (m = dbus->pop(conn));) {
             char const *s = 0;
-            if (t->issignal(m, "org.freedesktop.Notifications", "ActionInvoked")) {
+            if (dbus->issignal(m, "org.freedesktop.Notifications", "ActionInvoked")) {
                 i32 slot = toasterslot(t, 0, toasterargs(t, m, &s));
                 if (slot>=0 && t->nids[slot] && s && !__builtin_strcmp(s, "default")) {
                     toasterpush(t, t->ids[slot], 0);
                 }
-            } else if (t->issignal(m, "org.freedesktop.Notifications", "NotificationClosed")) {
+            } else if (dbus->issignal(m, "org.freedesktop.Notifications", "NotificationClosed")) {
                 i32 slot = toasterslot(t, 0, toasterargs(t, m, &s));
                 if (slot>=0 && t->nids[slot]) {
                     t->ids[slot]  = 0;
                     t->nids[slot] = 0;
                 }
             }
-            t->unref(m);
+            dbus->unref(m);
         }
 
         struct pollfd fds[2] = {};
@@ -3648,41 +3652,11 @@ static Str linuxtoastprep(Os *os, GuiSdl *p)
     if (toaster) {
         return {};
     }
-    void *h = dlopen("libdbus-1.so.3", RTLD_NOW|RTLD_LOCAL);
-    if (!h) {
-        return "libdbus is not installed";
+    if (!dbusload(&p->gui->perm)) {
+        return dbuswhy;
     }
-    Toaster *t    = alloc<Toaster>(&p->gui->perm);
-    DbusInit init = (DbusInit)dlsym(h, "dbus_threads_init_default");
-    t->p          = p;
-    t->get        = (DbusGet)dlsym(h, "dbus_bus_get_private");
-    t->exitondisc = (DbusExit)dlsym(h, "dbus_connection_set_exit_on_disconnect");
-    t->match      = (DbusMatch)dlsym(h, "dbus_bus_add_match");
-    t->read       = (DbusRead)dlsym(h, "dbus_connection_read_write");
-    t->pop        = (DbusPop)dlsym(h, "dbus_connection_pop_message");
-    t->issignal   = (DbusIsSignal)dlsym(h, "dbus_message_is_signal");
-    t->iterinit   = (DbusIterInit)dlsym(h, "dbus_message_iter_init");
-    t->iternext   = (DbusIterNext)dlsym(h, "dbus_message_iter_next");
-    t->itertype   = (DbusIterType)dlsym(h, "dbus_message_iter_get_arg_type");
-    t->itersub    = (DbusIterSub)dlsym(h, "dbus_message_iter_recurse");
-    t->iterget    = (DbusIterGet)dlsym(h, "dbus_message_iter_get_basic");
-    t->unref      = (DbusUnref)dlsym(h, "dbus_message_unref");
-    t->flush      = (DbusFlush)dlsym(h, "dbus_connection_flush");
-    t->newcall    = (DbusNewCall)dlsym(h, "dbus_message_new_method_call");
-    t->args       = (DbusIterApp)dlsym(h, "dbus_message_iter_init_append");
-    t->nest       = (DbusIterOpen)dlsym(h, "dbus_message_iter_open_container");
-    t->unnest     = (DbusIterEnd)dlsym(h, "dbus_message_iter_close_container");
-    t->put        = (DbusIterPut)dlsym(h, "dbus_message_iter_append_basic");
-    t->callw      = (DbusCallWait)dlsym(h, "dbus_connection_send_with_reply_and_block");
-    t->send       = (DbusSend)dlsym(h, "dbus_connection_send");
-    t->fd         = (DbusFd)dlsym(h, "dbus_connection_get_unix_fd");
-    b32 ok = init && t->get && t->exitondisc && t->match && t->read && t->pop &&
-             t->issignal && t->iterinit && t->iternext && t->itertype && t->itersub &&
-             t->iterget && t->unref && t->flush && t->newcall && t->args && t->nest &&
-             t->unnest && t->put && t->callw && t->send && t->fd;
-    if (!ok || !init()) {
-        return "libdbus lacks what notifications need";
-    }
+    Toaster *t = alloc<Toaster>(&p->gui->perm);
+    t->p       = p;
     os_lockinit(&t->lock);
     if (!os_eventinit(&t->wake) || !os_thread(os, toasterthread, t)) {
         return "notifications could not start";
@@ -3742,6 +3716,7 @@ static b32 os_guishow(Os *os, Arena scratch, Str file)
     sf->dir = sf->url + ul;
     SDL_memcpy(sf->url, url, (size_t)ul);
     SDL_memcpy(sf->dir, du, (size_t)dl);
+    dbusload(&((GuiSdl *)os->gui)->gui->perm);  // else the directory, as it would
     if (!os_thread(os, showthread, sf)) {
         SDL_free(sf);
         return os_guireveal(os, scratch, dir);
@@ -3802,74 +3777,42 @@ struct Awaker {
     Event        wake;
     i32          want;   // atomic: hold, or let go
     u32          event;  // the window's awakeevent
-    DbusGet      get;
-    DbusExit     exitondisc;
-    DbusClose    shut;
-    DbusUnref    connrel;
-    DbusNewCall  newcall;
-    DbusIterApp  args;
-    DbusIterOpen nest;
-    DbusIterEnd  unnest;
-    DbusIterPut  put;
-    DbusCallWait callw;
-    DbusUnref    msgrel;
-    DbusIterInit iterinit;
-    DbusIterType itertype;
-    DbusIterGet  iterget;
 };
 static Awaker *awaker;
 
-// A private connection to the session bus (0) or the system bus (1).
-static void *awakeconn(Awaker *w, i32 bus)
-{
-    void *conn = w->get(bus, 0);
-    if (conn) {
-        w->exitondisc(conn, 0);  // the bus going away is no reason to exit
-    }
-    return conn;
-}
-
-static void awakeshut(Awaker *w, void *conn)
-{
-    if (conn) {
-        w->shut(conn);
-        w->connrel(conn);
-    }
-}
-
 // Call m, then let it go: the reply's first argument, if of type, into
 // out (a string's copied, at most len bytes with its NUL); 0 on failure.
-static b32 awakecall(Awaker *w, void *conn, void *m, i32 type, void *out, iz len)
+static b32 awakecall(void *conn, void *m, i32 type, void *out, iz len)
 {
-    void *r = w->callw(conn, m, 5000, 0);
-    w->msgrel(m);
+    void *r = dbus->callw(conn, m, 5000, 0);
+    dbus->unref(m);
     if (!r) {
         return 0;
     }
     DbusIter it = {};
     b32      ok = !type;
-    if (type && w->iterinit(r, &it) && w->itertype(&it)==type) {
+    if (type && dbus->iterinit(r, &it) && dbus->itertype(&it)==type) {
         if (type == 'o') {
             char const *s = 0;
-            w->iterget(&it, &s);
+            dbus->iterget(&it, &s);
             iz n = s ? (iz)__builtin_strlen(s) : 0;
             ok = n>0 && n<len;
             if (ok) {
                 SDL_memcpy(out, s, (size_t)n+1);
             }
         } else {
-            w->iterget(&it, out);  // a descriptor: a duplicate, ours to close
+            dbus->iterget(&it, out);  // a descriptor: a duplicate, ours to close
             ok = 1;
         }
     }
-    w->msgrel(r);
+    dbus->unref(r);
     return ok;
 }
 
 // The portal's Inhibit of suspending, its request's path into req.
-static b32 awakeportal(Awaker *w, void *conn, char *req, iz len)
+static b32 awakeportal(void *conn, char *req, iz len)
 {
-    void *m = w->newcall("org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop",
+    void *m = dbus->newcall("org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop",
                          "org.freedesktop.portal.Inhibit", "Inhibit");
     if (!m) {
         return 0;
@@ -3879,33 +3822,33 @@ static b32 awakeportal(Awaker *w, void *conn, char *req, iz len)
     char const *key    = "reason";
     char const *why    = "An agent is working";
     DbusIter it = {}, dict = {}, entry = {}, var = {};
-    w->args(m, &it);
-    b32 ok = w->put(&it, 's', &window) && w->put(&it, 'u', &flags) &&
-             w->nest(&it, 'a', "{sv}", &dict) && w->nest(&dict, 'e', 0, &entry) &&
-             w->put(&entry, 's', &key) && w->nest(&entry, 'v', "s", &var) &&
-             w->put(&var, 's', &why) && w->unnest(&entry, &var) &&
-             w->unnest(&dict, &entry) && w->unnest(&it, &dict);
+    dbus->args(m, &it);
+    b32 ok = dbus->put(&it, 's', &window) && dbus->put(&it, 'u', &flags) &&
+             dbus->nest(&it, 'a', "{sv}", &dict) && dbus->nest(&dict, 'e', 0, &entry) &&
+             dbus->put(&entry, 's', &key) && dbus->nest(&entry, 'v', "s", &var) &&
+             dbus->put(&var, 's', &why) && dbus->unnest(&entry, &var) &&
+             dbus->unnest(&dict, &entry) && dbus->unnest(&it, &dict);
     if (!ok) {
-        w->msgrel(m);
+        dbus->unref(m);
         return 0;
     }
-    return awakecall(w, conn, m, 'o', req, len);
+    return awakecall(conn, m, 'o', req, len);
 }
 
-static void awakeunportal(Awaker *w, void *conn, char const *req)
+static void awakeunportal(void *conn, char const *req)
 {
-    void *m = w->newcall("org.freedesktop.portal.Desktop", req,
+    void *m = dbus->newcall("org.freedesktop.portal.Desktop", req,
                          "org.freedesktop.portal.Request", "Close");
     if (m) {
-        awakecall(w, conn, m, 0, 0, 0);
+        awakecall(conn, m, 0, 0, 0);
     }
 }
 
 // logind's idle inhibitor, a descriptor, else -1.
-static i32 awakelogind(Awaker *w)
+static i32 awakelogind()
 {
-    void *conn = awakeconn(w, 1);
-    void *m    = conn ? w->newcall("org.freedesktop.login1", "/org/freedesktop/login1",
+    void *conn = dbusconn(1);
+    void *m    = conn ? dbus->newcall("org.freedesktop.login1", "/org/freedesktop/login1",
                                    "org.freedesktop.login1.Manager", "Inhibit") : 0;
     i32   fd   = -1;
     if (m) {
@@ -3914,17 +3857,17 @@ static i32 awakelogind(Awaker *w)
         char const *why  = "An agent is working";
         char const *mode = "block";
         DbusIter it = {};
-        w->args(m, &it);
-        if (w->put(&it, 's', &what) && w->put(&it, 's', &who) &&
-                w->put(&it, 's', &why) && w->put(&it, 's', &mode)) {
-            if (!awakecall(w, conn, m, 'h', &fd, 0)) {
+        dbus->args(m, &it);
+        if (dbus->put(&it, 's', &what) && dbus->put(&it, 's', &who) &&
+                dbus->put(&it, 's', &why) && dbus->put(&it, 's', &mode)) {
+            if (!awakecall(conn, m, 'h', &fd, 0)) {
                 fd = -1;
             }
         } else {
-            w->msgrel(m);
+            dbus->unref(m);
         }
     }
-    awakeshut(w, conn);
+    dbusshut(conn);
     return fd;
 }
 
@@ -3938,12 +3881,12 @@ static void awakethread(void *arg)
     for (;;) {
         b32 want = __atomic_load_n(&w->want, __ATOMIC_ACQUIRE);
         if (want && !on) {
-            conn = awakeconn(w, 0);
-            if (conn && !awakeportal(w, conn, req, countof(req))) {
-                awakeshut(w, conn);
+            conn = dbusconn(0);
+            if (conn && !awakeportal(conn, req, countof(req))) {
+                dbusshut(conn);
                 conn = 0;
             }
-            fd = conn ? -1 : awakelogind(w);
+            fd = conn ? -1 : awakelogind();
             if (!conn && fd<0) {
                 SDL_Event e = {};
                 e.type       = w->event;
@@ -3954,9 +3897,9 @@ static void awakethread(void *arg)
             }
         } else if (!want && on) {
             if (conn) {
-                awakeunportal(w, conn, req);
+                awakeunportal(conn, req);
             }
-            awakeshut(w, conn);
+            dbusshut(conn);
             conn = 0;
             if (fd >= 0) {
                 close(fd);
@@ -3971,33 +3914,14 @@ static void awakethread(void *arg)
 static Str awakestart(Os *os)
 {
     GuiSdl *p = (GuiSdl *)os->gui;
-    void   *h = p ? dlopen("libdbus-1.so.3", RTLD_NOW|RTLD_LOCAL) : 0;
-    if (!h) {
-        return p ? Str("libdbus is not installed") : Str("there is no window");
+    if (!p) {
+        return "there is no window";
+    } else if (!dbusload(&p->gui->perm)) {
+        return dbuswhy;
     }
-    Awaker  *w    = alloc<Awaker>(&p->gui->perm);
-    DbusInit init = (DbusInit)dlsym(h, "dbus_threads_init_default");
-    w->event      = p->awakeevent;
-    w->get        = (DbusGet)dlsym(h, "dbus_bus_get_private");
-    w->exitondisc = (DbusExit)dlsym(h, "dbus_connection_set_exit_on_disconnect");
-    w->shut       = (DbusClose)dlsym(h, "dbus_connection_close");
-    w->connrel    = (DbusUnref)dlsym(h, "dbus_connection_unref");
-    w->newcall    = (DbusNewCall)dlsym(h, "dbus_message_new_method_call");
-    w->args       = (DbusIterApp)dlsym(h, "dbus_message_iter_init_append");
-    w->nest       = (DbusIterOpen)dlsym(h, "dbus_message_iter_open_container");
-    w->unnest     = (DbusIterEnd)dlsym(h, "dbus_message_iter_close_container");
-    w->put        = (DbusIterPut)dlsym(h, "dbus_message_iter_append_basic");
-    w->callw      = (DbusCallWait)dlsym(h, "dbus_connection_send_with_reply_and_block");
-    w->msgrel     = (DbusUnref)dlsym(h, "dbus_message_unref");
-    w->iterinit   = (DbusIterInit)dlsym(h, "dbus_message_iter_init");
-    w->itertype   = (DbusIterType)dlsym(h, "dbus_message_iter_get_arg_type");
-    w->iterget    = (DbusIterGet)dlsym(h, "dbus_message_iter_get_basic");
-    b32 ok = init && w->get && w->exitondisc && w->shut && w->connrel && w->newcall &&
-             w->args && w->nest && w->unnest && w->put && w->callw && w->msgrel &&
-             w->iterinit && w->itertype && w->iterget;
-    if (!ok || !init()) {
-        return "libdbus lacks what inhibiting sleep needs";
-    } else if (!os_eventinit(&w->wake) || !os_thread(os, awakethread, w)) {
+    Awaker *w = alloc<Awaker>(&p->gui->perm);
+    w->event  = p->awakeevent;
+    if (!os_eventinit(&w->wake) || !os_thread(os, awakethread, w)) {
         return "its thread could not start";
     }
     awaker = w;
