@@ -457,7 +457,10 @@ and are asked to test their work, which a small model needs.
   pixels, 8 to 40 (17 by default). The View menu's zoom scales it until Prospero exits.
 - **[`[ui] theme`](settings:ui#theme)**: `system`, `dark` or `light`,
   or the name of a theme of your own (see [Color themes](help:config#color-themes)),
-  also in View → Theme.
+  also in View → Theme. `system` follows the desktop's light or dark
+  setting as it changes. On Linux that is the desktop portal's, where
+  "no preference" (GNOME's default style) counts as light, and with no
+  portal it is dark.
 - **`[ui] thinking`** and **`[ui] tools`**: whether reasoning and tool
   output show folded or open in the transcript. With `tail`, reasoning
   folds, but while it streams its last lines show in a window under its

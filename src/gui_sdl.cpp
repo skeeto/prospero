@@ -47,7 +47,9 @@
 // and an idle loop waits on the display connection alone, so a thread
 // of ours watches for the signal on a D-Bus connection of its own
 // (libdbus, loaded as SDL loads it: dbusload) and brings the change in
-// at once.
+// at once. Ours also reads the scheme before the window opens, as SDL
+// takes the portal's "no preference" as unknown, which is GNOME's
+// default style, a light one (portaltheme).
 //
 // The window opens where it was last, its client area's place and size
 // fitted to the displays as they are (place.cpp), the title bar counted
@@ -397,10 +399,92 @@ static i32 portalscheme(void *msg)
     return (i32)scheme;
 }
 
+// The color-scheme the portal holds now, as portalscheme gives it: Read,
+// as SDL reads it at its start (ReadOne is newer), which wraps the value
+// in two variants, where ReadOne wraps it in one.
+static i32 portalread(void *conn)
+{
+    void *m = dbus->newcall("org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop",
+                            "org.freedesktop.portal.Settings", "Read");
+    if (!m) {
+        return -1;
+    }
+    char const *ns  = "org.freedesktop.appearance";
+    char const *key = "color-scheme";
+    DbusIter    it  = {};
+    dbus->args(m, &it);
+    b32   ok = dbus->put(&it, 's', &ns) && dbus->put(&it, 's', &key);
+    void *r  = ok ? dbus->callw(conn, m, 300, 0) : 0;  // SDL's own wait
+    dbus->unref(m);
+    if (!r) {
+        return -1;  // no portal, or none that answers
+    }
+    i32      scheme = -1;
+    DbusIter v[3]   = {};
+    i32      depth  = 0;
+    if (dbus->iterinit(r, &v[0])) {
+        for (; depth<2 && dbus->itertype(&v[depth])=='v'; depth++) {
+            dbus->itersub(&v[depth], &v[depth+1]);
+        }
+        if (dbus->itertype(&v[depth]) == 'u') {
+            u32 u = 0;
+            dbus->iterget(&v[depth], &u);
+            scheme = (i32)u;
+        }
+    }
+    dbus->unref(r);
+    return scheme;
+}
+
+// GuiSdl's portal from the portal's color-scheme: 1 (prefers dark) is
+// dark, and 2 (prefers light) and 0 (no preference) are light, as
+// GNOME's default style is light and is 0 to the portal. Else 0, as if
+// it said nothing, which leaves it to SDL (unknown, taken as dark).
+static i32 portaltheme(i32 scheme)
+{
+    switch (scheme) {
+    case 0:
+    case 2:  return 1;
+    case 1:  return 2;
+    default: return 0;
+    }
+}
+
+struct PortalWatch {
+    GuiSdl *p;
+    void   *conn;
+};
+
 static void portalthread(void *arg)
 {
-    GuiSdl *p    = (GuiSdl *)arg;
-    void   *conn = dbusconn(0);
+    // What came in with portalwatch's Read is queued already, and read
+    // blocks on the socket alone: pop first, then wait for more.
+    PortalWatch *w = (PortalWatch *)arg;
+    do {
+        for (void *m; (m = dbus->pop(w->conn));) {
+            i32 theme = 0;
+            if (dbus->issignal(m, "org.freedesktop.portal.Settings", "SettingChanged")) {
+                theme = portaltheme(portalscheme(m));
+            }
+            dbus->unref(m);
+            if (theme) {
+                __atomic_store_n(&w->p->portal, theme, __ATOMIC_RELEASE);
+                SDL_Event e = {};
+                e.type = SDL_EVENT_SYSTEM_THEME_CHANGED;
+                e.common.timestamp = SDL_GetTicksNS();
+                SDL_PushEvent(&e);
+            }
+        }
+    } while (dbus->read(w->conn, -1));
+}
+
+// Start the portal watch, if libdbus is there to watch with: on the GUI's
+// thread, before the window opens, so that the scheme read here is the
+// one it opens in (SDL's own read takes no preference as unknown). The
+// match goes first, so a change from here on reaches the thread.
+static void portalwatch(Os *os, Arena *perm, GuiSdl *p)
+{
+    void *conn = dbusload(perm) ? dbusconn(0) : 0;
     if (!conn) {
         return;  // no session bus: no portal to follow
     }
@@ -408,30 +492,11 @@ static void portalthread(void *arg)
                       "member='SettingChanged',arg0='org.freedesktop.appearance',"
                       "arg1='color-scheme'", 0);
     dbus->flush(conn);
-    while (dbus->read(conn, -1)) {
-        for (void *m; (m = dbus->pop(conn));) {
-            i32 scheme = -1;
-            if (dbus->issignal(m, "org.freedesktop.portal.Settings", "SettingChanged")) {
-                scheme = portalscheme(m);
-            }
-            dbus->unref(m);
-            if (scheme >= 0) {
-                __atomic_store_n(&p->portal, scheme==2 ? 1 : 2, __ATOMIC_RELEASE);
-                SDL_Event e = {};
-                e.type = SDL_EVENT_SYSTEM_THEME_CHANGED;
-                e.common.timestamp = SDL_GetTicksNS();
-                SDL_PushEvent(&e);
-            }
-        }
-    }
-}
-
-// Start the portal watch, if libdbus is there to watch with.
-static void portalwatch(Os *os, Arena *perm, GuiSdl *p)
-{
-    if (dbusload(perm)) {
-        os_thread(os, portalthread, p);
-    }
+    p->portal = portaltheme(portalread(conn));  // no thread yet
+    PortalWatch *w = alloc<PortalWatch>(perm);
+    w->p    = p;
+    w->conn = conn;
+    os_thread(os, portalthread, w);
 }
 #endif
 
@@ -1837,13 +1902,13 @@ static b32 os_guiopen(Os *os, Gui *g, Arena scratch, Str title)
     }
     axmacinit(g);
     #endif
+    #ifdef __linux__
+    portalwatch(os, &g->perm, p);  // before the window takes its theme
+    #endif
     if (!sdlwindow(os, g, p, scratch, title)) {
         return 0;
     }
     os_thread(os, sigthread, 0);
-    #ifdef __linux__
-    portalwatch(os, &g->perm, p);
-    #endif
     return 1;
 }
 
