@@ -3941,8 +3941,22 @@ def builtin_relay(t):
             end = c.stream.wait(lambda r: r.get("ev") == "turn.end" and r.get("sid") == sid,
                                 timeout=60, what="turn.end")
             t.check(end.get("why") == "done", f"turn.end {end}")
-        # Not the titles, which may or may not have come yet
+        # b's title, long as its prompt is: on a request of its own, not
+        # a fork, thinking off, short, and leaving no cache behind
+        def titles():
+            return [json.loads(base64.b64decode(h.get("data", ""))) for h, _ in rl.calls
+                    if h["method"] == "POST" and
+                    b"You name coding sessions" in base64.b64decode(h.get("data", ""))]
+        deadline = time.time() + 30
+        while not titles() and time.time() < deadline:
+            time.sleep(0.1)
+        ask = (titles() or [{}])[0]
+        t.check(ask.get("cache_prompt") is False and ask.get("max_tokens") == 64 and
+                ask.get("reasoning_effort") == "none" and
+                ask.get("chat_template_kwargs") == {"enable_thinking": False} and
+                "tools" not in ask, f"the title's request {ask}")
         posts = [h for h, _ in rl.calls if h["method"] == "POST" and
+                 b"You name coding sessions" not in base64.b64decode(h.get("data", "")) and
                  b"Name this session" not in base64.b64decode(h.get("data", ""))]
         t.check(len(posts) == 2 and all(h.get("kind") == "builtin" and
                                         h["path"] == "v1/chat/completions" and

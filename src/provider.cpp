@@ -716,6 +716,7 @@ struct ChatReq {
     b32        oneoff;     // OpenAI chat: cache_prompt false, as llama.cpp
                            // says it, for the built-in model to keep no
                            // cache of it
+    i64        maxtokens;  // OpenAI chat: max_tokens, over [model]'s, or 0
 };
 
 // Base64 data as a JSON string, put raw (base64 needs no escapes): as
@@ -1012,8 +1013,14 @@ static Str encodechat(Arena *a, Arena tmp, ChatReq *r)
         putbool(&w, 1);
     }
     for (iz i = 0; i < r->mc->extras.len; i++) {
+        if (r->maxtokens && r->mc->extras[i].key=="max_tokens") {
+            continue;  // the request's own, below
+        }
         putkey(&w, r->mc->extras[i].key);
         putraw(&w, r->mc->extras[i].json);
+    }
+    if (r->maxtokens) {
+        putintkey(&w, "max_tokens", r->maxtokens);
     }
     if (r->mc->effkey.len) {
         putkey(&w, r->mc->effkey);

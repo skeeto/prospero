@@ -2012,6 +2012,11 @@ static void testcfglike(Test *t)
     expect(t, "like.oneoff",
            istr(&a, find(encodechat(&a, tmp, &r), ",\"cache_prompt\":false,")>0), "1");
     r.oneoff = 0;
+    r.maxtokens = 64;  // over [model] max_tokens, which goes
+    Str capped  = encodechat(&a, tmp, &r);
+    expect(t, "like.maxtokens",
+           istr(&a, find(capped, "\"max_tokens\":64")>0 && find(capped, "32768")<0), "1");
+    r.maxtokens = 0;
     Str an = anencode(&a, tmp, &r);
     expect(t, "like.anthropic", istr(&a, find(an, "chat_template_kwargs")), "-1");
     expect(t, "like.anthropic.model", istr(&a, find(an, "\"model\":\"large\"")>0), "1");

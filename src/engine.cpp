@@ -18074,9 +18074,10 @@ static void cool(Session *);
 static b32  endpointconf(Engine *, Arena *, Str, Endpoint *);
 
 enum : i32 {
-    TITLE_WORDS = 6,  // a first prompt this short is title enough
-    TITLE_TRIES = 2,  // requests for a session's title, at most, a run
-    TITLE_TURNS = 3,  // user messages after which none is asked for
+    TITLE_WORDS  = 6,   // a first prompt this short is title enough
+    TITLE_TRIES  = 2,   // requests for a session's title, at most, a run
+    TITLE_TURNS  = 3,   // user messages after which none is asked for
+    TITLE_TOKENS = 64,  // the built-in model's reply, at most: 6 words and more
 };
 
 // The fork's request: the conversation as it stands, then this.
@@ -18206,9 +18207,13 @@ static void titlestart(Session *s, Arena scratch)
         s->titled = 1;
         return;
     }
+    // The built-in model titles as a titler would, on a request of its
+    // own: thinking on, as its template says it in the system turn, it
+    // reasons even past a thought already ended; and thinking off, its
+    // prompt shares no cached prefix with the conversation's anyway
     Titler tt = {};
-    tt.fork = !spec.len;
-    if (tt.fork) {
+    tt.fork = !spec.len && s->ep.kind!=EP_BUILTIN;
+    if (!spec.len) {
         tt.ep    = s->ep;
         tt.model = s->model;
         tt.mc    = s->mc;
@@ -18229,6 +18234,13 @@ static void titlestart(Session *s, Arena scratch)
             i64 *k = upsert(&e->kinds, kindkey(&scratch, tt.ep.url, tt.mc.name), (Arena *)0);
             tt.mc.llamacpp = k && (*k&1);
         }
+    }
+    if (!tt.fork && tt.ep.kind==EP_BUILTIN) {
+        // A title at once: thinking off, whatever its settings say, where
+        // its 64 tokens would otherwise go to a thought
+        tt.mc.effkey  = "reasoning_effort";
+        tt.mc.effjson = "\"none\"";
+        tt.mc.chatkw  = "{\"enable_thinking\":false}";
     }
     // Nothing is waited for: no relay, no sign-in
     Str why = {};
@@ -18306,7 +18318,9 @@ static void sendtitle(Session *s, Arena scratch)
         req.history = {&m, 1, 1};
         // A prompt of its own, held by nothing after: the built-in model
         // keeps no sequence for it, nor replaces the session's
-        req.oneoff  = tt->ep.kind == EP_BUILTIN;
+        b32 builtin   = tt->ep.kind == EP_BUILTIN;
+        req.oneoff    = builtin;
+        req.maxtokens = builtin ? (i64)TITLE_TOKENS : 0;
     }
     i32 wire = tt->ep.wire;
     Str body = wire==EP_ANTHROPIC ? anencode(&s->attempt, scratch, &req) :
