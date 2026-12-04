@@ -41,6 +41,7 @@ enum : i32 {
     BL_MAIL   = 1 << 20,  // bytes of lines for the UI thread
     BL_PIECE  = 192 << 10,  // SSE bytes per line, well within BL_MAIL
     BL_MINRAM = 6,        // GiB
+    BL_DEAD   = 16,       // sessions forgotten, waiting for the model's thread
 };
 
 enum : u32 {
@@ -71,6 +72,8 @@ struct BlCall {
     i32     state;     // under the lock
     i32     cancel;    // atomic: the engine cancelled it
     b32     dead;      // the UI thread's: its lines go nowhere
+    b32     forget;    // under the lock: its session's sequence goes after it
+    b32     done;      // under the lock: run, mem soon released, until BL_FREE
 };
 
 struct Builtin {
@@ -84,6 +87,9 @@ struct Builtin {
     Str      path;     // the model's file
     b32      fake;     // canned answers (PROSPERO_TEST_BUILTIN=fake)
     b32      started;  // the model's thread
+    u8       dead[BL_DEAD][GM_SIDMAX];  // under the lock: sessions forgotten,
+    i32      deadlen[BL_DEAD];          // their sequences to go before the
+    i32      ndead;                     // next call is taken (blforgetin)
 
     // The UI thread's
     struct BlDown *down;  // the download, once one starts
@@ -529,12 +535,22 @@ static void blrun(Builtin *b, BlCall *c, Arena scratch)
     os_release(os, work.region);
 }
 
-// The next call queued, waiting for one, as the model's thread's.
+// The next call queued, waiting for one, as the model's thread's. The
+// sessions forgotten before it lose their sequences first, taken in the
+// same hold of the lock, so that none goes that a later call built.
 static BlCall *bltake(Builtin *b)
 {
     for (;;) {
         BlCall *next = 0;
+        u8      dead[BL_DEAD][GM_SIDMAX];
+        i32     deadlen[BL_DEAD];
         os_lock(&b->lock);
+        i32 ndead = b->ndead;
+        for (i32 i = 0; i < ndead; i++) {
+            copybytes(dead[i], b->dead[i], b->deadlen[i]);
+            deadlen[i] = b->deadlen[i];
+        }
+        b->ndead = 0;
         for (i32 i = 0; i < BL_CALLS; i++) {
             BlCall *c = b->calls + i;
             if (c->state==BL_QUEUED && (!next || c->seq<next->seq)) {
@@ -545,6 +561,9 @@ static BlCall *bltake(Builtin *b)
             next->state = BL_RUNNING;
         }
         os_unlock(&b->lock);
+        for (i32 i = 0; b->chat && i < ndead; i++) {
+            gmforget(&b->chat->cache, Str(dead[i], deadlen[i]));
+        }
         if (next) {
             return next;
         }
@@ -564,6 +583,13 @@ static void blthread(void *arg)
         BlCall *c = bltake(b);
         if (!__atomic_load_n(&c->cancel, __ATOMIC_RELAXED)) {
             blrun(b, c, newarena(mem));
+        }
+        os_lock(&b->lock);
+        b32 forget = c->forget;
+        c->done    = 1;  // forgets from here on go to the dead list
+        os_unlock(&b->lock);
+        if (forget && b->chat) {
+            gmforget(&b->chat->cache, c->sid);  // in c->mem
         }
         os_release(b->os, c->mem);
         mailpost(b->out, BL_FREE, (u64)(c - b->calls), {}, 1);
@@ -663,6 +689,17 @@ static void blsend(Gui *g, Str line)
     guimainline(g, newarena(g->cmdr), line);
 }
 
+// Session sid's sequence to go before the next call is taken, if there
+// is room: else the cache's LRU takes it in time. Under the lock.
+static void bldeadput(Builtin *b, Str sid)
+{
+    sid = gmsidkey(sid);
+    if (sid.len && b->ndead<BL_DEAD) {
+        copybytes(b->dead[b->ndead], sid.data, sid.len);
+        b->deadlen[b->ndead++] = (i32)sid.len;
+    }
+}
+
 static BlCall *blcall(Builtin *b, i64 rid)
 {
     for (i32 i = 0; rid>0 && i < BL_CALLS; i++) {
@@ -683,12 +720,58 @@ static void blend(Builtin *b, BlCall *c)
         __atomic_store_n(&c->cancel, 1, __ATOMIC_RELAXED);
         c->dead = 1;
     } else {
+        if (c->forget) {
+            bldeadput(b, c->sid);  // never run, but its session still gone
+            os_signal(&b->ready);
+        }
         if (c->mem) {
             os_release(b->os, c->mem);
         }
         *c = {};
     }
     os_unlock(&b->lock);
+}
+
+// A forget (POST v1/chat/completions/forget): session sid is gone, so
+// its sequence goes, after its chat that is coming, queued or running,
+// else before the next call is taken. Never a slot, never the model
+// loaded for it, answered at once, whatever happens to it.
+static void blforgetin(Gui *g, Arena a, i64 rid, i64 peer, Str sid)
+{
+    Builtin *b = g->bl;
+    sid = gmsidkey(sid);
+    if (b && sid.len) {
+        os_lock(&b->lock);
+        if (b->started) {  // else nothing is loaded
+            BlCall *last = 0;
+            for (i32 i = 0; i < BL_CALLS; i++) {
+                BlCall *c    = b->calls + i;
+                b32     mine = !c->dead && !c->done && gmsidkey(c->sid)==sid;
+                if (!mine) {
+                    continue;
+                } else if (c->state==BL_PARTS && c->seq==2) {
+                    last = c;  // queued after all those queued now
+                    break;
+                } else if ((c->state==BL_QUEUED || c->state==BL_RUNNING) &&
+                           (!last || c->seq>last->seq)) {
+                    last = c;
+                }
+            }
+            if (last) {
+                last->forget = 1;
+            } else {
+                bldeadput(b, sid);
+            }
+        }
+        os_unlock(&b->lock);
+        os_signal(&b->ready);
+    }
+    BlCall c = {};
+    c.rid  = rid;
+    c.peer = peer;
+    blsend(g, blhead(&a, &c, 200, "application/json"));
+    blsend(g, blbody(&a, &c, "{}"));
+    blsend(g, bldone(&a, &c, "ok", {}));
 }
 
 // The call can't be taken: lost, with why.
@@ -735,6 +818,11 @@ static b32 blrelayin(Gui *g, Arena a, Json *j)
         return c != 0;
     } else if (!c && (part || !(jsonstr(jsonget(j, "kind")) == "builtin"))) {
         return 0;
+    } else if (!c && jsonstr(jsonget(j, "method"))=="POST" &&
+               jsonint(jsonget(j, "parts"), 1)==1 &&
+               endswith(jsonstr(jsonget(j, "path")), "chat/completions/forget")) {
+        blforgetin(g, a, rid, peer, jsonstr(jsonget(j, "session")));
+        return 1;
     }
 
     if (!c) {

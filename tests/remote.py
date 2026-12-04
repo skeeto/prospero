@@ -3538,6 +3538,9 @@ class Relayer:
         self.found = "FOUND"  # a search's text, then its query
         self.skills = {}      # name: a package's JSON, as relayskill sends it
         self.skilldelay = 0   # seconds before a package is sent
+        self.forget = 200     # a forget's answer: a status, or None for connect
+        self.ended = {}       # rid: when its answer ended (monotonic)
+        self.came = {}        # rid: when its last part came (monotonic)
         threading.Thread(target=self.run, daemon=True).start()
 
     def send(self, obj):
@@ -3563,11 +3566,18 @@ class Relayer:
                 data.append(base64.b64decode(r["data"]))
                 if r["part"] == r["parts"] - 1:
                     del self.parts[rid]
+                    self.came[rid] = time.monotonic()
                     threading.Thread(target=self.make, args=(rid, head, b"".join(data)),
                                      daemon=True).start()
             time.sleep(0.02)
 
     def make(self, rid, head, payload):
+        try:
+            self.answer(rid, head, payload)
+        finally:
+            self.ended[rid] = time.monotonic()
+
+    def answer(self, rid, head, payload):
         if head.get("zlen"):
             payload = zlib.decompress(payload, -15)
         sid = head.get("session", "")
@@ -3584,6 +3594,17 @@ class Relayer:
         with self.lock:
             self.calls.append((head, body))
         if self.mute:
+            return
+        if head["path"] == "v1/chat/completions/forget":
+            # As the window's built-in model answers, or an older one
+            if self.forget is None:
+                self.send({"rid": rid, "done": {"err": "connect", "text": "refused"}})
+                return
+            text = b"{}" if self.forget == 200 else b'{"error":{"message":"no"}}'
+            self.send({"rid": rid, "head": {"status": self.forget,
+                                            "headers": "Content-Type: application/json\r\n"}})
+            self.send({"rid": rid, "body": base64.b64encode(text).decode()})
+            self.send({"rid": rid, "done": {"err": "ok", "text": ""}})
             return
         if head["path"].startswith("skill/"):
             pkg = self.skills.get(head["path"][6:])
@@ -3963,6 +3984,160 @@ def builtin_relay(t):
                                         not h.get("base") and not h.get("zlen") and
                                         not h.get("keep") for h in posts),
                 f"calls: {posts}")
+    finally:
+        rl.stop = True
+
+
+FORGET = "v1/chat/completions/forget"
+
+
+def forgets(rl, sid):
+    """The forgets relayed for session sid, as they came."""
+    with rl.lock:
+        return [h for h, _ in rl.calls if h["path"] == FORGET and h.get("session") == sid]
+
+
+def waitforget(t, rl, sid, timeout=20):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        f = forgets(rl, sid)
+        if f:
+            return f
+        time.sleep(0.05)
+    raise Failure(f"no forget for {sid}")
+
+
+def builtinforget(t, scenario, env=None):
+    """A builtin endpoint, gemma, served by a Relayer standing in for the
+    window, beside the fake provider's own endpoint, fake. Returns the
+    model, the client, the Relayer, and turn(text, sid=None, **new)."""
+    model = t.model(scenario)
+    with open(t.config, "w", newline="") as f:
+        f.write(f"endpoint = gemma\nmodel = {model}\n[endpoint gemma]\nkind = builtin\n"
+                f"[endpoint fake]\nurl = {t.url}/\n")
+    c = Client(t)
+    c.attach(env=env)
+    c.call("hello")
+    second = model.replace(f":{scenario}:", f":{scenario}_b:")
+    r = c.call("relay.offer", offer=offer(t, model, machine="", name="gemma",
+                                          kind="builtin", listed=[model, second]))
+    t.check(r.get("ok") == 1 and r.get("thin") == 0, f"relay.offer: {r}")
+    rl = Relayer(t, c)
+
+    def ends(sid):
+        return [r for r in c.all() if r.get("ev") == "turn.end" and r.get("sid") == sid]
+
+    def turn(text, sid=None, **kw):
+        n = len(ends(sid)) if sid else 0
+        if sid:
+            t.check(c.call("prompt", sid=sid, text=text).get("ok") == 1, "prompt")
+        else:
+            sid = c.call("new", cwd=t.work, prompt=text, **kw)["sid"]
+        c.stream.wait(lambda r: len(ends(sid)) > n, timeout=60, what="turn.end")
+        end = ends(sid)[-1]
+        t.check(end.get("why") == "done", f"turn.end {end}")
+        return sid
+    return model, c, rl, turn
+
+
+@scenario
+def builtin_forget(t):
+    """The built-in model is told to forget a session's sequence once the
+    engine knows the session is dead: closed (idle, or once its turn
+    ends), a subagent that reported, trashed, deleted, or switched to
+    another endpoint. Each once, as a POST to the builtin endpoint with
+    the session's id."""
+    model, c, rl, turn = builtinforget(t, "delete")
+    try:
+        # Closed while idle
+        a = turn("hi")
+        t.check(not forgets(rl, a), "none while open")
+        t.check(c.call("close", sid=a).get("ok") == 1, "close")
+        f = waitforget(t, rl, a)[0]
+        t.check(f["method"] == "POST" and f.get("kind") == "builtin" and
+                f.get("endpoint") == "gemma" and not f.get("base") and not f.get("keep"),
+                f"the forget {f}")
+
+        # Closed while its turn runs: only once it ends
+        b = c.call("new", cwd=t.work, prompt="slow")["sid"]
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline and not any(
+                h.get("session") == b and h["path"] == "v1/chat/completions"
+                for h, _ in list(rl.calls)):
+            time.sleep(0.05)
+        t.check(c.call("close", sid=b).get("ok") == 1, "close while busy")
+        time.sleep(0.5)
+        t.check(not forgets(rl, b), "none while its turn runs")
+        f = waitforget(t, rl, b, timeout=30)[0]
+        calls = [h for h, _ in list(rl.calls) if h.get("session") == b and h["path"] != FORGET]
+        last = max(rl.ended.get(h["rid"], float("inf")) for h in calls)
+        t.check(calls and rl.came[f["rid"]] >= last,
+                f"after its calls ended: {[h['path'] for h in calls]}")
+
+        # A subagent, once it reports; its parent, once trashed
+        p = turn("task", tools="task read")
+        kids = [r["sid"] for r in c.all() if r.get("ev") == "session" and r.get("parent") == p]
+        t.check(len(kids) == 1, f"a subagent: {kids}")
+        waitforget(t, rl, kids[0])
+        t.check(not forgets(rl, p), "none for the parent yet")
+        r = c.call("trash", sid=p)
+        t.check(r.get("ok") == 1, f"trash: {r}")
+        waitforget(t, rl, p)
+
+        # Deleted
+        d = turn("hi")
+        r = c.call("delete", sid=d)
+        t.check(r.get("ok") == 1, f"delete: {r}")
+        waitforget(t, rl, d)
+
+        # Switched to another endpoint; closed later, nothing more
+        m = turn("hi")
+        r = c.call("model", sid=m, model=model, endpoint="fake")
+        t.check(r.get("ok") == 1, f"model: {r}")
+        waitforget(t, rl, m)
+        turn("again", sid=m)
+        t.check(c.call("close", sid=m).get("ok") == 1, "close")
+
+        time.sleep(1)
+        for sid in (a, b, kids[0], p, d, m):
+            n = len(forgets(rl, sid))
+            t.check(n == 1, f"{n} forgets for {sid}")
+    finally:
+        rl.stop = True
+
+
+@scenario
+def builtin_forget_kept(t):
+    """No forget for a session parked, which comes back, nor at quit;
+    and an older window that answers a forget with a 404, or not at all,
+    changes nothing for the engine."""
+    env = dict(t.env, PROSPERO_TEST_MINUTE_MS="600")  # parked after 4.2 s
+    model, c, rl, turn = builtinforget(t, "delete", env=env)
+    try:
+        a = turn("hi")
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline and not c.call("status").get("parked"):
+            time.sleep(0.2)
+        t.check(c.call("status").get("parked") == 1, "parked")
+        t.check(not forgets(rl, a), "none on park")
+        turn("again", sid=a)  # revived
+        t.check(c.call("close", sid=a).get("ok") == 1, "close")
+        waitforget(t, rl, a)
+
+        for answer in (404, None):
+            rl.forget = answer
+            o = turn("hi")
+            t.check(c.call("close", sid=o).get("ok") == 1, "close")
+            waitforget(t, rl, o)
+        rl.forget = 200
+        q = turn("hi")
+        notes = [r for r in c.all() if r.get("ev") in ("note", "error") and
+                 "forget" in json.dumps(r)]
+        t.check(not notes, f"nothing shown: {notes}")
+
+        t.check(c.call("quit").get("ok") == 1, "quit")
+        time.sleep(1)
+        t.check(not forgets(rl, q), "none at quit")
     finally:
         rl.stop = True
 

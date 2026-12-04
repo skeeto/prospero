@@ -598,6 +598,32 @@ static void test_gemmacache(Test *t)
            istr(&a, before==2 && left==1 && c.seqs==sa), "1");
     c.budget = room;
 
+    // A session forgotten: its sequence goes at once, others stay
+    GmSeq *sf = gmtake(&c, "f", gmplan(&c, "f", p, 10));
+    GmSeq *sg = gmtake(&c, "g", gmplan(&c, "g", p, 10));
+    gmforget(&c, "f");
+    expect(t, "gemmachat.cache.forget",
+           istr(&a, sf && sg && !gmfindseq(&c, "f") && gmfindseq(&c, "g")==sg &&
+                    c.free==sf && !sf->kv.region && !sf->sidlen), "1");
+
+    // An unknown one: nothing goes
+    count = 0;
+    for (GmSeq *s = c.seqs; s; s = s->next) count++;
+    gmforget(&c, "nobody");
+    gmforget(&c, "");
+    after = 0;
+    for (GmSeq *s = c.seqs; s; s = s->next) after++;
+    expect(t, "gemmachat.cache.forget.none", istr(&a, after==count && count>0), "1");
+
+    // A long one, keyed by its head (gmsidkey), as it was taken
+    Str    lsid = "0123456789012345678901234567890123456789012345678901234567890123456789";
+    GmSeq *sl   = gmtake(&c, lsid, gmplan(&c, lsid, p, 10));
+    b32    had  = sl && gmfindseq(&c, lsid)==sl;
+    gmforget(&c, lsid);
+    expect(t, "gemmachat.cache.forget.long",
+           istr(&a, lsid.len==70 && had && !gmfindseq(&c, lsid) && gmfindseq(&c, "g")==sg),
+           "1");
+
     // At most GM_SEQS, the least recently used going
     for (i32 i = 0; i < GM_SEQS; i++) {
         Str sid = concat(&a, "s", istr(&a, i));

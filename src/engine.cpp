@@ -489,6 +489,9 @@ struct Parked {
     b32 attended;
     b32 closed;
     b32 forget;
+    Str blwhich;   // a built-in endpoint that may hold a sequence of its
+                   // (Session.blwhich), else null
+    i64 blpeer;    // and the computer it went to (Session.blpeer)
     b32 compacted; // its "compacted" notice waits for the next prompt,
     i64 cqueued;   // queued at this seq, given back by cut crecut, if
     i64 crecut;    // any (cutnotices)
@@ -991,6 +994,10 @@ struct Session {
     b32          noctl;      // the endpoint cannot: cancel instead
     // Relayed model calls (relay.cpp)
     i64          relaypeer;  // the computer chosen last, 0 if none
+    Str          blwhich;    // the built-in endpoint (name or URL) whose
+                             // model may hold a sequence for its sid,
+                             // told to forget it once it is dead (blforget)
+    i64          blpeer;     // the computer serving it then, 0 if unknown
     u8           relayby[64];  // its name, for live
     i32          relaybylen;
     i32          relaylost;  // calls lost in a row before visible output
@@ -1252,6 +1259,8 @@ struct Engine {
     HostLink   *links;    // to other hosts, for subagents there (hostlink.cpp)
     u64         farserial;
     EHttp      *freehttp; // handles to reuse (ehttp)
+    struct BlForget *blf;    // forgets sent (blforgetsid)
+    struct BlForget *freeblf;
     Relay      *relay;    // offers, relayed calls, and those served (relay.cpp)
     SkillFetch *skillfetches;  // relayed skills being fetched
     Terms      *terms;    // terminals' shells (ptyhost.cpp)
@@ -2680,9 +2689,10 @@ static Terms *newterms(Arena *);
 // relay://skill/NAME, a skill's fetch from that computer (to). A relayed
 // one never fails here: a failure arrives as its HTTP_DONE, after the
 // caller's own next steps. A body that keep marks is the base of the
-// next one's delta. Null on failure, as os_lasterr explains.
+// next one's delta. A relayed one without a session may name its sid.
+// Null on failure, as os_lasterr explains.
 static EHttp *ehttp(Engine *e, Endpoint *ep, HttpReq *req, Session *s,
-                    b32 keep, Arena scratch, i64 to = 0)
+                    b32 keep, Arena scratch, i64 to = 0, Str sid = {})
 {
     EHttp *h = e->freehttp;
     if (h) {
@@ -2692,7 +2702,7 @@ static EHttp *ehttp(Engine *e, Endpoint *ep, HttpReq *req, Session *s,
     }
     *h = {};
     if (ep && ep->relay.len) {
-        h->relay = relaystart(e, ep, req, s, keep, scratch, 0);
+        h->relay = relaystart(e, ep, req, s, keep, scratch, to, sid);
     } else if (!ep && startswith(req->url, "relay://")) {
         h->relay = relaystart(e, 0, req, s, 0, scratch, to);  // a search or skill
     } else {
@@ -2836,6 +2846,93 @@ static b32 onctl(Engine *e, Arena scratch, Record r)
 }
 
 
+// Forgetting sessions on the built-in model
+//
+// The window's model keeps a sequence per session id, which only its
+// LRU would take. Once a session is dead to the engine (closed and idle,
+// trashed or deleted, a subagent that reported, or switched off that
+// endpoint), the model is told: POST v1/chat/completions/forget, its sid
+// as the relay record's session. Fire and forget: an older window or
+// relaying engine answers 404 or "connect", which is fine. Never on park
+// or quit, as the session may well come back.
+
+static b32  endpointconf(Engine *, Arena *, Str which, Endpoint *);
+static void relaydropbase(Engine *, Str key);
+
+struct BlForget {
+    BlForget *next;
+    EHttp    *h;
+    i64       id;
+};
+
+// Tell which, a built-in endpoint (name or URL), that session sid is
+// dead: to peer, the computer its chats went to, else the newest one
+// that offers it.
+static void blforgetsid(Engine *e, Arena scratch, Session *s, Str sid,
+                        Str which, i64 peer)
+{
+    if (e->quitting || !sid.len) {
+        return;
+    }
+    Endpoint ep = {};
+    if (!endpointconf(e, &scratch, which, &ep) || ep.kind!=EP_BUILTIN || !ep.relay.len) {
+        return;
+    }
+    HttpReq r = {};
+    r.method  = "POST";
+    r.url     = apiurl(&scratch, ep.url, "chat/completions/forget");
+    r.headers = "Accept: application/json\r\n";
+    r.body    = "{}";
+    r.readms  = 10000;
+    r.mbox    = e->in;
+    r.id      = ++e->nextid;
+    EHttp *h  = ehttp(e, &ep, &r, s, 0, scratch, peer, sid);
+    if (h) {
+        BlForget *f = e->freeblf;
+        if (f) {
+            e->freeblf = f->next;
+        } else {
+            f = alloc<BlForget>(&e->perm);
+        }
+        f->h   = h;
+        f->id  = r.id;
+        f->next = e->blf;
+        e->blf  = f;
+    }
+    if (e->cfg->thin) {
+        relaydropbase(e, sid);  // its last chat's, for deltas
+    }
+}
+
+// The session is dead to the engine: its built-in sequence, if any, too.
+static void blforget(Session *s, Arena scratch)
+{
+    if (s->blwhich.len && !s->readonly) {
+        blforgetsid(s->e, scratch, s, s->sid, s->blwhich, s->blpeer);
+    }
+    s->blwhich = {};
+    s->blpeer  = 0;
+}
+
+// A record of a forget: only its end matters. Returns 0 if not one.
+static b32 onblforget(Engine *e, Arena, Record r)
+{
+    for (BlForget **p = &e->blf; r.id && *p; p = &(*p)->next) {
+        BlForget *f = *p;
+        if (f->id == (i64)r.id) {
+            if (r.type == HTTP_DONE) {
+                ehttpfree(e, f->h);
+                *p         = f->next;
+                f->next    = e->freeblf;
+                e->freeblf = f;
+            }
+            return 1;
+        }
+    }
+    return 0;
+}
+
+
 // Requests
 
 static void stopreq(Session *s)
@@ -2927,6 +3024,14 @@ static b32 startreq(Session *s, Arena scratch, Endpoint *ep, Str method,
     if (!s->http) {
         s->httpid = 0;
         return 0;
+    }
+    // Only a chat keeps a sequence there: titles and summaries are one-off
+    Str which = ep->name.len ? ep->name : ep->url;
+    if (ep->kind==EP_BUILTIN && s->purpose==REQ_CHAT) {
+        if (s->blwhich != which) {
+            s->blwhich = clone(&s->perm, which);
+        }
+        s->blpeer = s->relaypeer;
     }
     return 1;
 }
@@ -21853,6 +21958,7 @@ static void taskreport(Session *c, Arena scratch, Str why, Str err, Str wtline =
 {
     c->intask  = 0;
     c->wtcheck = 0;  // its answer, should it come, is dropped
+    blforget(c, scratch);  // done, unless messaged again (not as it quits)
     wtline = wtline.len || !wtkid(c) ? wtline : wtfallback(c, &scratch);
     if (c->rparent.len) {
         // Not as the engine quits: opened again, it reports interrupted
@@ -22248,6 +22354,8 @@ static void park(Engine *e, Session *s)
     k.attended = s->attended;
     k.closed   = s->closed;
     k.forget   = s->forget;
+    k.blwhich  = s->blwhich.len ? clone(&e->perm, s->blwhich) : Str{};
+    k.blpeer   = s->blpeer;
     for (iz i = 0; i < s->notices.len; i++) {
         if (s->notices[i].kind == "compacted") {
             k.compacted = 1;
@@ -22270,6 +22378,17 @@ static b32 forgettable(Session *s)
         }
     }
     return !busy(s) && !s->intask && !s->http && !s->ctl && s->slot==SLOT_NONE;
+}
+
+// A subagent here still owes s its report, which starts a turn in it.
+static b32 taskowed(Session *s)
+{
+    for (Session *c = s->e->sessions; c; c = c->next) {
+        if (c->intask && c->psid==s->sid) {
+            return 1;
+        }
+    }
+    return 0;
 }
 
 // Drop a session from memory for good, its lock released. Its log stays,
@@ -22310,6 +22429,8 @@ static Session *revive(Engine *e, Arena scratch, Str sid, Str model,
         s->attended = k.attended;
         s->closed   = k.closed;
         s->forget   = k.forget;
+        s->blwhich  = k.blwhich;
+        s->blpeer   = k.blpeer;
         if (k.compacted) {
             // As compacted told them: what follows a summary, then it
             reheed(s, scratch);
@@ -24130,6 +24251,9 @@ static Session *loadsession(Engine *e, Arena scratch, Str sid, Str model,
         return 0;
     }
     modelconf(e, &s->perm, s->ep.name, s->model, &s->mc);
+    // A window whose model outlived an engine may hold its sequence
+    s->blwhich = s->ep.kind!=EP_BUILTIN ? Str{} :
+                 s->ep.name.len         ? s->ep.name : s->ep.url;
     s->ovctx = s->model==storedmodel ? s->ovctx : 0;  // another model's
     ctxheed(s);
     replayjobs(s, scratch);
@@ -25816,6 +25940,9 @@ static void cmdmodel(Engine *e, Arena scratch, i64 id, Json *j)
     if (planask) {
         cool(s);  // the old model's lane need not wait for this one
     }
+    if (probe.kind!=EP_BUILTIN || (probe.name.len ? probe.name : probe.url)!=s->blwhich) {
+        blforget(s, scratch);  // off the built-in endpoint: its sequence is dead
+    }
     usetarget(s, t.which, t.model);
     s->home      = clone(&s->perm, t.which);
     s->homemodel = s->model;
@@ -26703,9 +26830,14 @@ static Str deletetree(Engine *e, Arena *a, SessScan *sc, Slice<iz> tree,
             // Out of memory, but the lock kept for the rename
             mine    = s->scratch.len ? clone(a, s->scratch) : mine;
             lock    = s->readonly ? -1 : s->lock;
+            blforget(s, *a);
             s->lock = -1;
             forget(e, s);
         } else if (park >= 0) {
+            if (e->parked[park].blwhich.len) {
+                blforgetsid(e, *a, 0, msid, e->parked[park].blwhich,
+                            e->parked[park].blpeer);
+            }
             lock = e->parked[park].lock;
             e->parked[park] = e->parked[e->parked.len-1];
             e->parked.len--;
@@ -26862,8 +26994,13 @@ static void cmdtrash(Engine *e, Arena scratch, i64 id, Json *j)
         Session *s    = findsession(e, msid);
         iz       park = parkedat(e, msid);
         if (s) {
+            blforget(s, scratch);
             forget(e, s);  // its lock let go
         } else if (park >= 0) {
+            if (e->parked[park].blwhich.len) {
+                blforgetsid(e, scratch, 0, msid, e->parked[park].blwhich,
+                            e->parked[park].blpeer);
+            }
             os_unlockfile(e->os, e->parked[park].lock);
             e->parked[park] = e->parked[e->parked.len-1];
             e->parked.len--;
@@ -29642,7 +29779,8 @@ static void onrecord(Engine *e, Arena scratch, Record r)
         reply(e, scratch, (i64)r.id, 0, "command too long", {});
         return;
     } else if (onconfig(e, scratch, r) || onprobe(e, scratch, r) ||
-               onctl(e, scratch, r) || onlister(e, scratch, r) ||
+               onctl(e, scratch, r) || onblforget(e, scratch, r) ||
+               onlister(e, scratch, r) ||
                relayrecord(e, scratch, r) || termrecord(e, scratch, r)) {
         return;
     }
@@ -30001,6 +30139,9 @@ static void enginethread(void *arg)
         }
         for (Session **p = &e->sessions; *p;) {
             Session *s = *p;
+            if (s->closed && s->blwhich.len && forgettable(s) && !taskowed(s)) {
+                blforget(s, newarena(e->scratch));  // once its turn is over
+            }
             if (s->forget && forgettable(s)) {
                 forget(e, s);  // unlinks it: *p is the next
             } else if (s->parkme && parkable(s)) {

@@ -1635,6 +1635,15 @@ static void gmfit(GmCache *c, GmSeq *keep, i64 extra = 0)
     }
 }
 
+// Session sid is gone: its sequence, if any, goes now, not by LRU.
+static void gmforget(GmCache *c, Str sid)
+{
+    GmSeq *s = gmfindseq(c, sid);
+    if (s) {
+        gmevict(c, s);
+    }
+}
+
 // Where to start a prompt of n tokens: the sequence whose state to take,
 // how many of its positions, and whether from a checkpoint.
 struct GmPlan {

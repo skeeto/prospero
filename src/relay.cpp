@@ -852,7 +852,9 @@ static void relayfailpeer(Engine *e, RelayPeer *p, Str why)
 // Start relaying a request for session s (or none), to the computer its
 // gate chose, or with no ep, at relay://PATH: a web search (search), to
 // one that searches, a page's read (fetch), to one that reads them, or a
-// skill's fetch (skill/NAME), to the one that listed it (to). With no session, sid names the one it is for, if any.
+// skill's fetch (skill/NAME), to the one that listed it (to). With ep,
+// to picks the computer over the session's last. With no session, sid
+// names the one it is for, if any.
 // Never fails here: a failure ends it at the next pass.
 static RelayCall *relaystart(Engine *e, Endpoint *ep, HttpReq *req,
                              Session *s, b32 keep, Arena scratch, i64 to, Str sid)
@@ -863,7 +865,7 @@ static RelayCall *relaystart(Engine *e, Endpoint *ep, HttpReq *req,
     b32    skill = !ep && startswith(path, "skill/");
     path = ep || skill || path=="search" || path=="fetch" ? path : Str{};
     i64    peer = skill ? to : !ep ? relaysearcher(e, s, path=="fetch") :
-                  s ? s->relaypeer : 0;
+                  to && relaypeerbynum(e, to) ? to : s ? s->relaypeer : 0;
     Str    body = req->body;
     sid = s ? s->sid : sid;
     if (!peer && ep) {
@@ -1301,13 +1303,15 @@ static void relaysend(Engine *e, Arena scratch, RelayServe *v)
 }
 
 // A served call's path, as an endpoint's: only the API's calls that
-// sessions make, so that the key serves nothing else.
+// sessions make, so that the key serves nothing else. A forget is the
+// built-in model's alone (relayserve).
 static b32 relaypath(Str path, Str method)
 {
     Str p = cut(path, '?').head;
     if (method=="POST") {
         return p=="v1/messages" || p=="v1/chat/completions" ||
-               p=="v1/chat/completions/control" || p=="v1/responses";
+               p=="v1/chat/completions/control" || p=="v1/responses" ||
+               p=="v1/chat/completions/forget";
     } else if (method=="GET") {
         return p=="v1/models" || p=="props";
     }
@@ -1739,6 +1743,14 @@ static void relayserve(Engine *e, Arena scratch, Json *j, i64 cid, Str origin,
             relayfinish(v, "connect", concat(&scratch, name, " is of another kind here"));
         } else if (!relaypath(v->path, v->method)) {
             relayfinish(v, "connect", "not a call relayed calls may make");
+        } else if (cut(v->path, '?').head == "v1/chat/completions/forget") {
+            if (v->ep.kind != EP_BUILTIN) {
+                relayfinish(v, "connect", "not a call relayed calls may make");
+            } else {
+                // The far session is gone: so is its delta base here
+                Str key = concat(&scratch, concat(&scratch, v->origin, " "), v->session);
+                relaydropbase(e, key);
+            }
         }
     }
     if (!v || v->done || part!=v->got) {

@@ -406,6 +406,20 @@ static void testrelaycall(Test *t)
     }
 }
 
+// The paths a served call may take: a forget only as a POST (and only
+// to a builtin endpoint, which relayserve checks)
+static void testrelaypath(Test *t)
+{
+    Arena a = t->perm;
+    expect(t, "relaypath.chat", istr(&a, relaypath("v1/chat/completions", "POST")), "1");
+    expect(t, "relaypath.forget",
+           istr(&a, relaypath("v1/chat/completions/forget", "POST")), "1");
+    expect(t, "relaypath.forget.get",
+           istr(&a, relaypath("v1/chat/completions/forget", "GET")), "0");
+    expect(t, "relaypath.other",
+           istr(&a, relaypath("v1/chat/completions/other", "POST")), "0");
+}
+
 static void testmailroom(Test *t)
 {
     Arena    a = t->perm;
@@ -427,6 +441,7 @@ static void test_relay(Test *t)
     testrelaylayer(t);
     testrelaybuiltin(t);
     testrelaycall(t);
+    testrelaypath(t);
     testrelayskills(t);
     testownskills(t);
     testmailroom(t);
