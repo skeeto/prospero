@@ -447,6 +447,30 @@ static void test_view(Test *t)
                                                         "\n\nshort")), "1");
     }
 
+    // A list item's marker, never drawn selected, is copied only with
+    // more than the item: a double click on its first word, or the item
+    // whole, copies the text alone
+    {
+        Arena a  = perm;
+        View *v  = testview(&a);
+        Str   md = "1. `3cd8ebe` \xe2\x80\x94 **out-of-bounds write**\n2. `392cd0c` next\n";
+        addmsg(v, VIEW_ASSISTANT, md);
+        addmsg(v, VIEW_USER, "after");
+        i32 w = (i32)find(md, "3cd8ebe");
+        selset(v, 0, w, 0, w+7);
+        expect(t, "view.copyitemword", copysel(v, &a, COPY_TEXT), "3cd8ebe");
+        i32 n = (i32)find(md, "write")+5;
+        selset(v, 0, w, 0, n);
+        expect(t, "view.copyitemwhole", copysel(v, &a, COPY_TEXT),
+               "3cd8ebe \xe2\x80\x94 out-of-bounds write");
+        selset(v, 0, w, 0, (i32)find(md, "next"));
+        expect(t, "view.copyitems", copysel(v, &a, COPY_TEXT),
+               "1. 3cd8ebe \xe2\x80\x94 out-of-bounds write\n2. 392cd0c ");
+        i32 x = (i32)find(md, "392cd0c");
+        selset(v, 0, x, 1, 3);
+        expect(t, "view.copyitemmsgs", copysel(v, &a, COPY_TEXT), "2. 392cd0c next\n\naft");
+    }
+
     // Copy as markdown: the source within a block, whole blocks' lines
     // (fences included) across blocks
     {

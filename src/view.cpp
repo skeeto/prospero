@@ -4655,10 +4655,16 @@ static void blockmarker(Buf *b, DocBlock *k)
 }
 
 // The selected part [s, e) of a message as plain text: piece texts, code
-// byte-exact, with list markers and block separators restored.
-static void copytext(Buf *b, Doc *d, i32 s, i32 e)
+// byte-exact, with list markers and block separators restored. A list
+// item's marker, which is never drawn selected, goes with more than the
+// item (more blocks, or more messages if lone is false): a double click
+// on an item's first word copies just the word.
+static void copytext(Buf *b, Doc *d, i32 s, i32 e, b32 lone)
 {
-    DocBlock *prev = 0;
+    DocBlock *prev  = 0;
+    iz        mark0 = -1;  // the first block's item marker, if copied
+    iz        mark1 = -1;
+    i32       nblk  = 0;
     for (iz i = 0; i < d->blocks.len; i++) {
         DocBlock *k = &d->blocks[i];
         if (k->off1<s || k->off0>e) {
@@ -4675,7 +4681,12 @@ static void copytext(Buf *b, Doc *d, i32 s, i32 e)
         }
         b32 any = 0;
         if ((k->item || k->type==DOC_HR) && starts) {
+            iz m = b->len;
             blockmarker(b, k);
+            if (!prev && k->item) {
+                mark0 = m;
+                mark1 = b->len;
+            }
             any = 1;
         }
         if (!k->npiece && starts) {
@@ -4691,6 +4702,14 @@ static void copytext(Buf *b, Doc *d, i32 s, i32 e)
             continue;
         }
         prev = k;
+        nblk++;
+    }
+    if (lone && nblk==1 && mark0>=0) {
+        iz cut = mark1 - mark0;
+        for (iz i = mark1; i < b->len; i++) {
+            b->data[i-cut] = b->data[i];
+        }
+        b->len -= cut;
     }
 }
 
@@ -4790,7 +4809,7 @@ static Str copysel(View *v, Arena *perm, i32 how)
         if (how == COPY_MARKDOWN) {
             copymarkdown(&b, d, s, e);
         } else {
-            copytext(&b, d, s, e);
+            copytext(&b, d, s, e, r.beg.msg==r.end.msg);
         }
     }
     return finish(&b);
@@ -4805,7 +4824,7 @@ static Str copyblock(View *v, Arena *perm, i32 msg, i32 block)
     Doc      *d = msgdoc(v, msg);
     DocBlock *k = &d->blocks[block];
     Buf       b(perm, k->off1 - k->off0 + 64);
-    copytext(&b, d, k->off0, k->off1);
+    copytext(&b, d, k->off0, k->off1, 1);
     return finish(&b);
 }
 
