@@ -185,6 +185,8 @@ struct GuiSdl {
     u32           trayevent;   // a tray menu pick: code is the TRAY_* item
     u32           toastevent;  // a toast's click, code its id, or its
                                // refusal, data1 why (a literal)
+    u32           awakeevent;  // the system could not be held awake,
+                               // data1 why (a literal)
     i32           wakeflag;    // atomic: a wake event is queued
     b32           inwatch;     // drawing from the event watch
     i32           framedark;   // the frame's theme: -1 unset, 0 light, 1 dark
@@ -1760,9 +1762,10 @@ static b32 os_guiopen(Os *os, Gui *g, Arena scratch, Str title)
         #endif
         return sdlfailed(os, scratch, "no display (Wayland or X11)");
     }
-    p->wakeevent  = SDL_RegisterEvents(3);
+    p->wakeevent  = SDL_RegisterEvents(4);
     p->trayevent  = p->wakeevent + 1;
     p->toastevent = p->wakeevent + 2;
+    p->awakeevent = p->wakeevent + 3;
     p->framedark = -1;
     #ifdef __APPLE__
     handlereopen(p->trayevent);
@@ -2026,6 +2029,9 @@ static void dispatch(Os *os, GuiSdl *p, SDL_Event *e)
         } else {
             gui_toasted(g, e->user.code);
         }
+        return;
+    } else if (e->type == p->awakeevent) {
+        gui_awakefail(g, inistr((char const *)e->user.data1));
         return;
     } else if (!p->window) {
         // Shed: what is left is quitting (a signal, a logout)
@@ -3749,6 +3755,272 @@ static b32 os_guishow(Os *os, Arena scratch, Str file)
     iz i = file.len;
     for (; i>1 && file[i-1]!='/'; i--) {}
     return os_guireveal(os, scratch, takehead(file, i>1 ? i-1 : i));
+}
+#endif
+
+// Holding the system awake while a session works ([ui] keep_awake): on
+// macOS an NSProcessInfo activity, on Linux the desktop portal's Inhibit
+// from a thread of its own (below).
+#ifdef __APPLE__
+// NSActivityUserInitiated, which keeps the system from idle sleep
+// (NSActivityIdleSystemSleepDisabled) and leaves the display to its own.
+static void *awaketoken;
+
+static Str os_guiawake(Os *, b32 on)
+{
+    void *pool = objc_autoreleasePoolPush();
+    void *info = objcsend<void *>(objc_getClass("NSProcessInfo"), "processInfo");
+    if (on) {
+        void *t = objcsend<void *>(info, "beginActivityWithOptions:reason:",
+                                   (u64)0x00FFFFFF, nsstring("An agent is working"));
+        awaketoken = t ? objcsend<void *>(t, "retain") : 0;
+    } else if (awaketoken) {
+        objcsend<void>(info, "endActivity:", awaketoken);
+        objcsend<void>(awaketoken, "release");
+        awaketoken = 0;
+    }
+    objc_autoreleasePoolPop(pool);
+    return on && !awaketoken ? Str("NSProcessInfo began no activity") : Str{};
+}
+
+#elif defined(__linux__)
+// The desktop portal's Inhibit of suspending, which GNOME and KDE honor
+// for their own idle suspend, lasts while its request is open and the
+// connection that asked is there: so a thread of its own holds one for
+// as long as it holds, and closes the request to let go. Where there is
+// no portal, or no Inhibit (wlroots' has none), logind's idle inhibitor
+// instead, a descriptor that holds until closed, which logind's
+// IdleAction honors, though GNOME's idle suspend does not. Not both:
+// KDE's PowerDevil takes a logind idle inhibitor as keeping the display
+// on too. So a portal whose backend fails after answering with its
+// request (a signal tells of it), or inhibits only the screensaver
+// (xdg-desktop-portal-gtk without GNOME's session manager), holds
+// nothing, unknown here. The GUI's thread only says what it wants and
+// wakes the thread, so a slow bus never holds up the window; a failure
+// of both comes back as awakeevent.
+struct Awaker {
+    Event        wake;
+    i32          want;   // atomic: hold, or let go
+    u32          event;  // the window's awakeevent
+    DbusGet      get;
+    DbusExit     exitondisc;
+    DbusClose    shut;
+    DbusUnref    connrel;
+    DbusNewCall  newcall;
+    DbusIterApp  args;
+    DbusIterOpen nest;
+    DbusIterEnd  unnest;
+    DbusIterPut  put;
+    DbusCallWait callw;
+    DbusUnref    msgrel;
+    DbusIterInit iterinit;
+    DbusIterType itertype;
+    DbusIterGet  iterget;
+};
+static Awaker *awaker;
+
+// A private connection to the session bus (0) or the system bus (1).
+static void *awakeconn(Awaker *w, i32 bus)
+{
+    void *conn = w->get(bus, 0);
+    if (conn) {
+        w->exitondisc(conn, 0);  // the bus going away is no reason to exit
+    }
+    return conn;
+}
+
+static void awakeshut(Awaker *w, void *conn)
+{
+    if (conn) {
+        w->shut(conn);
+        w->connrel(conn);
+    }
+}
+
+// Call m, then let it go: the reply's first argument, if of type, into
+// out (a string's copied, at most len bytes with its NUL); 0 on failure.
+static b32 awakecall(Awaker *w, void *conn, void *m, i32 type, void *out, iz len)
+{
+    void *r = w->callw(conn, m, 5000, 0);
+    w->msgrel(m);
+    if (!r) {
+        return 0;
+    }
+    DbusIter it = {};
+    b32      ok = !type;
+    if (type && w->iterinit(r, &it) && w->itertype(&it)==type) {
+        if (type == 'o') {
+            char const *s = 0;
+            w->iterget(&it, &s);
+            iz n = s ? (iz)__builtin_strlen(s) : 0;
+            ok = n>0 && n<len;
+            if (ok) {
+                SDL_memcpy(out, s, (size_t)n+1);
+            }
+        } else {
+            w->iterget(&it, out);  // a descriptor: a duplicate, ours to close
+            ok = 1;
+        }
+    }
+    w->msgrel(r);
+    return ok;
+}
+
+// The portal's Inhibit of suspending, its request's path into req.
+static b32 awakeportal(Awaker *w, void *conn, char *req, iz len)
+{
+    void *m = w->newcall("org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop",
+                         "org.freedesktop.portal.Inhibit", "Inhibit");
+    if (!m) {
+        return 0;
+    }
+    char const *window = "";
+    u32         flags  = 4;  // suspend
+    char const *key    = "reason";
+    char const *why    = "An agent is working";
+    DbusIter it = {}, dict = {}, entry = {}, var = {};
+    w->args(m, &it);
+    b32 ok = w->put(&it, 's', &window) && w->put(&it, 'u', &flags) &&
+             w->nest(&it, 'a', "{sv}", &dict) && w->nest(&dict, 'e', 0, &entry) &&
+             w->put(&entry, 's', &key) && w->nest(&entry, 'v', "s", &var) &&
+             w->put(&var, 's', &why) && w->unnest(&entry, &var) &&
+             w->unnest(&dict, &entry) && w->unnest(&it, &dict);
+    if (!ok) {
+        w->msgrel(m);
+        return 0;
+    }
+    return awakecall(w, conn, m, 'o', req, len);
+}
+
+static void awakeunportal(Awaker *w, void *conn, char const *req)
+{
+    void *m = w->newcall("org.freedesktop.portal.Desktop", req,
+                         "org.freedesktop.portal.Request", "Close");
+    if (m) {
+        awakecall(w, conn, m, 0, 0, 0);
+    }
+}
+
+// logind's idle inhibitor, a descriptor, else -1.
+static i32 awakelogind(Awaker *w)
+{
+    void *conn = awakeconn(w, 1);
+    void *m    = conn ? w->newcall("org.freedesktop.login1", "/org/freedesktop/login1",
+                                   "org.freedesktop.login1.Manager", "Inhibit") : 0;
+    i32   fd   = -1;
+    if (m) {
+        char const *what = "idle";
+        char const *who  = "Prospero";
+        char const *why  = "An agent is working";
+        char const *mode = "block";
+        DbusIter it = {};
+        w->args(m, &it);
+        if (w->put(&it, 's', &what) && w->put(&it, 's', &who) &&
+                w->put(&it, 's', &why) && w->put(&it, 's', &mode)) {
+            if (!awakecall(w, conn, m, 'h', &fd, 0)) {
+                fd = -1;
+            }
+        } else {
+            w->msgrel(m);
+        }
+    }
+    awakeshut(w, conn);
+    return fd;
+}
+
+static void awakethread(void *arg)
+{
+    Awaker *w    = (Awaker *)arg;
+    b32     on   = 0;
+    void   *conn = 0;   // the portal's caller, while it holds
+    char    req[256];   //   and its request
+    i32     fd   = -1;  // else logind's inhibitor
+    for (;;) {
+        b32 want = __atomic_load_n(&w->want, __ATOMIC_ACQUIRE);
+        if (want && !on) {
+            conn = awakeconn(w, 0);
+            if (conn && !awakeportal(w, conn, req, countof(req))) {
+                awakeshut(w, conn);
+                conn = 0;
+            }
+            fd = conn ? -1 : awakelogind(w);
+            if (!conn && fd<0) {
+                SDL_Event e = {};
+                e.type       = w->event;
+                e.user.data1 = (void *)"neither the desktop portal nor logind "
+                                       "would inhibit sleep";
+                e.common.timestamp = SDL_GetTicksNS();
+                SDL_PushEvent(&e);
+            }
+        } else if (!want && on) {
+            if (conn) {
+                awakeunportal(w, conn, req);
+            }
+            awakeshut(w, conn);
+            conn = 0;
+            if (fd >= 0) {
+                close(fd);
+                fd = -1;
+            }
+        }
+        on = want;
+        os_wait(&w->wake, -1);
+    }
+}
+
+static Str awakestart(Os *os)
+{
+    GuiSdl *p = (GuiSdl *)os->gui;
+    void   *h = p ? dlopen("libdbus-1.so.3", RTLD_NOW|RTLD_LOCAL) : 0;
+    if (!h) {
+        return p ? Str("libdbus is not installed") : Str("there is no window");
+    }
+    Awaker  *w    = alloc<Awaker>(&p->gui->perm);
+    DbusInit init = (DbusInit)dlsym(h, "dbus_threads_init_default");
+    w->event      = p->awakeevent;
+    w->get        = (DbusGet)dlsym(h, "dbus_bus_get_private");
+    w->exitondisc = (DbusExit)dlsym(h, "dbus_connection_set_exit_on_disconnect");
+    w->shut       = (DbusClose)dlsym(h, "dbus_connection_close");
+    w->connrel    = (DbusUnref)dlsym(h, "dbus_connection_unref");
+    w->newcall    = (DbusNewCall)dlsym(h, "dbus_message_new_method_call");
+    w->args       = (DbusIterApp)dlsym(h, "dbus_message_iter_init_append");
+    w->nest       = (DbusIterOpen)dlsym(h, "dbus_message_iter_open_container");
+    w->unnest     = (DbusIterEnd)dlsym(h, "dbus_message_iter_close_container");
+    w->put        = (DbusIterPut)dlsym(h, "dbus_message_iter_append_basic");
+    w->callw      = (DbusCallWait)dlsym(h, "dbus_connection_send_with_reply_and_block");
+    w->msgrel     = (DbusUnref)dlsym(h, "dbus_message_unref");
+    w->iterinit   = (DbusIterInit)dlsym(h, "dbus_message_iter_init");
+    w->itertype   = (DbusIterType)dlsym(h, "dbus_message_iter_get_arg_type");
+    w->iterget    = (DbusIterGet)dlsym(h, "dbus_message_iter_get_basic");
+    b32 ok = init && w->get && w->exitondisc && w->shut && w->connrel && w->newcall &&
+             w->args && w->nest && w->unnest && w->put && w->callw && w->msgrel &&
+             w->iterinit && w->itertype && w->iterget;
+    if (!ok || !init()) {
+        return "libdbus lacks what inhibiting sleep needs";
+    } else if (!os_eventinit(&w->wake) || !os_thread(os, awakethread, w)) {
+        return "its thread could not start";
+    }
+    awaker = w;
+    return {};
+}
+
+static Str os_guiawake(Os *os, b32 on)
+{
+    if (!awaker) {
+        Str why = on ? awakestart(os) : Str{};
+        if (!awaker) {
+            return why;
+        }
+    }
+    __atomic_store_n(&awaker->want, on, __ATOMIC_RELEASE);
+    os_signal(&awaker->wake);
+    return {};
+}
+
+#else
+static Str os_guiawake(Os *, b32 on)
+{
+    return on ? Str("not supported here") : Str{};
 }
 #endif
 

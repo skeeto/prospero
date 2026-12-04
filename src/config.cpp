@@ -802,6 +802,10 @@ static CfgKey cfgschema[] = {
      "ask waits for you (a permission, a plan to approve, the agent's "
      "questions), done when a session stops by itself "
      "(finished, failed or out of budget); none for neither"},
+    {"ui", "keep_awake", CFG_BOOL, "false", {}, {}, "ui",
+     "Whether the system is kept from sleeping for want of input while a "
+     "session open in the window works; not while it waits for your answer "
+     "or is paused. The display still turns off as it would"},
 
     // [theme NAME]: theme.cpp maps each color to the palette (themekeys),
     // and theme_test checks that the two lists agree

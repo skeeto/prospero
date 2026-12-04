@@ -441,6 +441,13 @@ and are asked to test their work, which a small model needs.
 - **[`[ui] mentions`](settings:ui#mentions)**: `false` turns off the
   `@` picker of files, folders and sessions in the compose box, leaving
   `@` as plain text. On by default.
+- **[`[ui] keep_awake`](settings:ui#keep_awake)**: `true` keeps the
+  computer from going to sleep for want of input while a session open in
+  the window works, here or on another host, and lets it sleep again
+  once none does. A session waiting for your answer, or paused, doesn't
+  count. The display still turns off as it would, and a window kept
+  running in the background lets go. On Linux it asks the desktop
+  portal (GNOME, KDE), else logind. Off by default.
 - **[`[ui] accessibility`](settings:ui#accessibility)**: what assistive
   tools (dictation, voice control, screen readers) see of the window:
   its panes, its controls and the text being edited. `auto`, the

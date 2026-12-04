@@ -1214,6 +1214,7 @@ static void testcfgjson(Test *t)
         "ui//mentions=true*\n"
         "ui//accessibility=auto*\n"
         "ui//notify=allow done*\n"
+        "ui//keep_awake=false*\n"
         "terminal//shell=*\n"
         "terminal//scrollback=10000*\n"
         "terminal//copy_on_select=false*\n"

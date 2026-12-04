@@ -2941,6 +2941,18 @@ static void os_guibusy(Os *os, b32 on)
     }
 }
 
+W32(u32, SetThreadExecutionState(u32));
+
+// The GUI's thread asks that the system stay up (ES_SYSTEM_REQUIRED),
+// continuously until it asks otherwise, the display left to its timeout.
+static Str os_guiawake(Os *, b32 on)
+{
+    u32 continuous = 0x80000000;  // ES_CONTINUOUS
+    u32 system     = 0x00000001;  // ES_SYSTEM_REQUIRED
+    b32 ok = SetThreadExecutionState(continuous | (on ? system : 0)) != 0;
+    return ok ? Str{} : Str("SetThreadExecutionState failed");
+}
+
 static b32 os_guiarmdot(Os *)
 {
     return IsProcessorFeaturePresent(43);  // PF_ARM_V82_DP_INSTRUCTIONS_AVAILABLE

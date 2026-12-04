@@ -2103,6 +2103,12 @@ struct Gui {
     // Desktop notifications ([ui] notify, toastpass)
     u32                notify;     // NOTIFY_*
     b32                nomentions; // [ui] mentions = false: '@' is plain text
+    // Holding the system awake while a session works ([ui] keep_awake,
+    // awakepass): the setting, whether it is held, and the latest reason
+    // the platform could not, said in the log
+    b32                keepawake;
+    b32                awake;
+    Str                awakewhy;
     i32                axset;      // [ui] accessibility (AXSET_*)
     b32                axlint;     // --a11y-lint: log what is unnamed
     AxGui             *ax;         // accessibility (a11y_imgui.cpp), unless off
@@ -5868,6 +5874,8 @@ static void loadcfg(Gui *g, Arena scratch, Str line)
             g->nomentions = cfgbool(r.valid && r.value.len ? r.value : r.dflt) == 0;
         } else if (r.kind=="ui" && r.key=="notify") {
             setnotify(g, t, notifyparse(r.valid && r.value.len ? r.value : r.dflt));  // past typed
+        } else if (r.kind=="ui" && r.key=="keep_awake") {
+            g->keepawake = cfgbool(r.valid && r.value.len ? r.value : r.dflt) == 1;
         } else if (r.kind=="tools" && r.key=="path_prepend") {
             setcfgstr(g, &g->pathpre, r);
         } else if (r.kind=="tools" && r.key=="path_append") {
@@ -12745,6 +12753,62 @@ static void toastlook(Gui *g)
     }
 }
 
+// Whether a session works unattended, which [ui] keep_awake holds the
+// system awake for: open here, its host there, its turn running, but
+// not paused (once the pause begins, at its next request), nor waiting
+// for the user's answer, which may be a long wait, nor for subagents,
+// which count for themselves, so that one's ask counts for neither. A
+// session not open here is left out: its listed state is not kept up.
+static b32 sessworking(Gui *g, GuiSession *s)
+{
+    View    *v    = s->view;
+    GuiHost *h    = s->host;
+    b32      live = h->kind==GH_ENGINE ? !g->enginegone : h->up && !h->closing;
+    return v && live && !s->gone && !s->readonly && v->busy && !v->asks &&
+           v->state!=LIVE_PAUSED && v->state!=LIVE_TASK;
+}
+
+// The platform could not hold the system awake, why a literal: said in
+// the log, once for each reason.
+static void gui_awakefail(Gui *g, Str why)
+{
+    if (why != g->awakewhy) {
+        Str head = "keep_awake: ";
+        Str line = concat(&g->perm, head, why);
+        g->awakewhy = cuthead(line, head.len);
+        guilog(g, line);
+    }
+}
+
+// Hold the system awake, or let go, if not already.
+static void awakeset(Gui *g, b32 on)
+{
+    if (on != g->awake) {
+        g->awake = on;
+        Str why = os_guiawake(g->os, on);
+        if (why.len) {
+            gui_awakefail(g, why);
+        }
+    }
+}
+
+// After the mail, and after a frame applies records held back for it:
+// the system held awake while a session works, if [ui] keep_awake,
+// else let go. In the background, never: its views stand still. The
+// shown session's latest state may be among those held back, as a
+// pause begun, which a minimized window draws no frame to apply.
+static void awakepass(Gui *g)
+{
+    if (g->keepawake && !g->bg && g->sched.minimized && g->pending.len) {
+        flushdeltas(g);
+    }
+    b32 want = 0;
+    for (GuiSession *s = g->sessions; g->keepawake && !g->bg && s && !want; s = s->next) {
+        want = sessworking(g, s);
+    }
+    awakeset(g, want);
+}
+
 // Each frame, after drawing: the shown session's branch, or its changes
 // too while the Changes pane shows, asked for as gitnext says once they
 // may have changed (gitstale), else a frame wanted when it allows.
@@ -12876,6 +12940,7 @@ static void shed(Gui *g)
     saveini(g, 0);
     flushdeltas(g);
     toastclear(g);  // its asks are denied now, unattended
+    awakeset(g, 0);  // no mail here to say when to let go: the host's now
     g->bg     = 1;
     g->shedat = g->total.frames;
     schedminimize(&g->sched, 1);  // no frames, whatever is owed or busy
@@ -13829,6 +13894,7 @@ static void drainmail(Gui *g, i64 now)
     }
     kidsweep(g);  // subagents on other hosts, as the records name them
     toastpass(g);
+    awakepass(g);
     if (g->drive && g->drivewait && drivewaitdone(g)) {
         other = 1;
     }
@@ -14833,6 +14899,7 @@ static void gui_frame(Gui *g)
     if (g->pending.len && s->now-g->lastcontent>=STREAM_PERIOD) {
         flushdeltas(g);
         g->lastcontent = s->now;
+        awakepass(g);  // a pause begun, say
     }
     // Not every frame with job output waiting: one a settling frame came
     // late for (App Nap), if it showed it, would owe another, and so on
@@ -15490,6 +15557,7 @@ enum : i32 {
                   // B, as a drag of its tab there would
     OP_FOCUS,     // the window has the focus as dx says: 1 it does, 2 not
     OP_NOTIFY,    // [ui] notify is dx (NOTIFY_*), as a setting would
+    OP_KEEPAWAKE, // [ui] keep_awake is dx, as a setting would
     OP_TOASTMARK, // remember the toasts shown and withdrawn so far
     OP_TOASTCLICK,// click the latest toast, which gives the window focus
     OP_MENTIONHOLD,// dx 1: the shown session's '@' index begins again and its
@@ -16018,6 +16086,7 @@ enum : i32 {
     CHK_UNTOASTED,    // the latest toast was withdrawn
     CHK_TOASTSEL,     // its click showed a subagent (dx 1) or a root (0)
     CHK_NOTIFY,       // [ui] notify is dx
+    CHK_AWAKE,        // the system is held awake (dx 1), or not (0)
     CHK_CFGFIND,      // the settings' search lists first the keys text
                       // names, in order; nothing listed if text is ""
     CHK_GITBRANCH,    // the session bar shows the branch text, cut if dx
@@ -16445,7 +16514,7 @@ static Str chknames[] = {
     "its row's Close closed the subagent on far, its parent still shown",
     "a toast told of it", "no toast told of anything",
     "the toast was withdrawn", "the toast's click showed its session",
-    "[ui] notify is as set",
+    "[ui] notify is as set", "the system held awake, or let go, as wanted",
     "the settings' search listed as expected",
     "the session bar shows the branch",
     "the Changes pane lists the changes",
@@ -17222,11 +17291,15 @@ static DriveOp m3ops[] = {
     {OP_RESIZE, 0, 1100, 700, 800, ""},
     {OP_CHECK, CHK_RESIZED, 0, 0, 0, ""},
     {OP_RESIZE, 0, 0, 0, 800, ""},
-    // The system's modal resize loop while a reply streams
+    // The system's modal resize loop while a reply streams, the system
+    // held awake for it ([ui] keep_awake), and let go once it ends
+    {OP_KEEPAWAKE, 0, 1, 0, 0, ""},
     {OP_PROMPT, 0, 0, 0, 500, "Stream slowly for a while."},
     {OP_MODALSIZE, 0, 12, 0, 1500, ""},
     {OP_CHECK, CHK_MODALSIZE, 0, 0, 0, ""},
+    {OP_CHECK, CHK_AWAKE, 1, 0, 0, ""},
     {OP_WAIT, W_IDLE, 0, 0, 20000, ""},
+    {OP_CHECK, CHK_AWAKE, 0, 0, 0, ""},
     {OP_RESIZE, 0, 0, 0, 800, ""},
     // Moving to a monitor of another DPI
     {OP_DPI, 0, 144, 0, 800, ""},
@@ -17758,6 +17831,7 @@ static DriveOp m3ops[] = {
     {OP_TOASTMARK, 0, 0, 0, 0, ""},
     {OP_PROMPT, 0, 0, 0, 100, "Write outside the workspace, ask, and be allowed."},
     {OP_WAIT, W_ASK, 0, 0, 10000, ""},
+    {OP_CHECK, CHK_AWAKE, 0, 0, 0, ""},  // waiting on the user: let go
     {OP_WAIT, W_TOAST, 0, 0, 2000, ""},
     {OP_CHECK, CHK_TOAST, 0, 0, 0, "Allow write "},
     {OP_CHECK, CHK_TOAST, 0, 0, 0, "s unless allowed"},
@@ -17778,6 +17852,8 @@ static DriveOp m3ops[] = {
     {OP_UP, 0, 0, 0, 300, ""},
     {OP_WAIT, W_IDLE, 0, 0, 10000, ""},
     {OP_CHECK, CHK_ASKALLOWED, 0, 0, 0, ""},
+    {OP_CHECK, CHK_AWAKE, 0, 0, 0, ""},
+    {OP_KEEPAWAKE, 0, 0, 0, 0, ""},
     {OP_WAIT, W_TOAST, 0, 0, 2000, ""},
     {OP_CHECK, CHK_TOAST, 0, 0, 0, "Written outside, as allowed."},
     {OP_TOASTMARK, 0, 0, 0, 0, ""},
@@ -30530,6 +30606,8 @@ static b32 drivecheck(Gui *g, i32 chk)
     }
     case CHK_NOTIFY:
         return g->notify == (u32)g->ops[g->drivepc-1].dx;
+    case CHK_AWAKE:
+        return g->awake == (g->ops[g->drivepc-1].dx != 0);
     case CHK_TERMRAN: {
         DriveOp *op   = &g->ops[g->drivepc-1];
         Arena    a    = g->frame;
@@ -32076,6 +32154,10 @@ static void drivestep(Gui *g)
     case OP_NOTIFY:
         setnotify(g, g->frame, (u32)op->dx);
         break;
+    case OP_KEEPAWAKE:
+        g->keepawake = op->dx != 0;
+        awakepass(g);
+        break;
     case OP_TOASTMARK:
         g->drivetoasts = g->toastsshown;
         g->drivegone   = g->toastsgone;
@@ -32692,6 +32774,7 @@ static void readconfig(Gui *g, Arena scratch)
     g->terminal   = clone(&g->perm, cfgget(cfg, "ui", "", "terminal", 0));
     g->notify     = notifyparse(cfgget(cfg, "ui", "", "notify", 0));
     g->nomentions = cfgbool(cfgget(cfg, "ui", "", "mentions", 0)) == 0;
+    g->keepawake  = cfgbool(cfgget(cfg, "ui", "", "keep_awake", 0)) == 1;
     i32 axset = axsetparse(cfgget(cfg, "ui", "", "accessibility", 0));
     g->axset = axset<0 ? AXSET_AUTO : axset;
     g->termscroll  = termscrollparse(cfgget(cfg, "terminal", "", "scrollback", 0));

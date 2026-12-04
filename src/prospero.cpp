@@ -596,6 +596,13 @@ static void    os_guithreadfast(Os *);
 // macOS keeps App Nap away, Windows its power throttling. From one
 // thread at a time; on and off are not counted.
 static void    os_guibusy(Os *, b32 on);
+// While on, the system does not sleep for want of input, though the
+// display may ([ui] keep_awake): macOS's NSProcessInfo activity,
+// Windows' SetThreadExecutionState, a Linux desktop's portal Inhibit
+// (logind's idle inhibitor without one). Called from the GUI's thread,
+// on and off by turns. Returns why it cannot, else empty; a failure
+// found later, on Linux, comes back as gui_awakefail, why a literal.
+static Str     os_guiawake(Os *, b32 on);
 // Whether an arm64 processor has the dot product instructions (ARMv8.2
 // DotProd), which the built-in model's kernels need. Not asked on x86.
 static b32     os_guiarmdot(Os *);
