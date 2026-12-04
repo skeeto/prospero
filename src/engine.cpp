@@ -25070,7 +25070,8 @@ static void putrewound(JsonOut *w, Slice<RewindFile> files)
 // for a turn the conversation no longer has, and for one before the
 // latest compaction, whose summary covers it. The agent is told nothing:
 // its history is back where it was. The reply has from, turn, files,
-// and next, the prompt's text, for the frontend to offer again.
+// next, the prompt's text, and attached, the prompt's own images and
+// files, for the frontend to offer again with it.
 static void cmdcut(Engine *e, Session *s, Arena scratch, i64 id, Json *j)
 {
     Json *tj    = jsonget(j, "turn");
@@ -25120,10 +25121,25 @@ static void cmdcut(Engine *e, Session *s, Arena scratch, i64 id, Json *j)
         }
     }
     // Only the chosen turn's prompt, which may be large, past keep
+    Slice<MsgImage> atti = {};  // its own images, to offer again with it
+    Slice<MsgFile>  attf = {};  // and its files
     Str next = {};
     if (nextat >= 0) {
         EvRec r = evparse(&scratch, rp.lines[nextat]);
         next = jsonstr(jsonget(r.root, "text"));
+        Slice<MsgImage> imgs = getimages(&scratch, jsonget(r.root, "images"));
+        for (iz i = 0; i < imgs.len; i++) {
+            // A PDF's page images carry a label: its file brings them again
+            if (!imgs[i].label.len && validimage(imgs[i].name)) {
+                atti = push(&scratch, atti, imgs[i]);
+            }
+        }
+        Slice<MsgFile> fls = getfiles(&scratch, jsonget(r.root, "files"));
+        for (iz i = 0; i < fls.len; i++) {
+            if (validfile(fls[i].name)) {
+                attf = push(&scratch, attf, fls[i]);
+            }
+        }
     }
     for (iz i = rp.lines.len-1; i>=0 && from && !compact; i--) {
         if (lineev(rp.lines[i]) == "compact") {
@@ -25197,6 +25213,17 @@ static void cmdcut(Engine *e, Session *s, Arena scratch, i64 id, Json *j)
         putintkey(&w.json, "from", from);
         putintkey(&w.json, "cut", cut);
         putrewound(&w.json, run.files);
+        if (!pass && (atti.len || attf.len)) {
+            putkey(&w.json, "attached");
+            putobject(&w.json);
+            if (atti.len) {
+                putimages(&w.json, atti);
+            }
+            if (attf.len) {
+                putfiles(&w.json, attf);
+            }
+            putend(&w.json);
+        }
         if (!pass && next.len) {
             putstrkey(&w.json, "next", next);
         }

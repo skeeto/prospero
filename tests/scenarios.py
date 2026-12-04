@@ -1892,7 +1892,8 @@ def cut(t):
         r = h.call("cut", sid=sid, turn=2, files=1)
         got = [(os.path.basename(f["path"]), f["result"]) for f in r.get("files", [])]
         t.check(r.get("ok") == 1 and r.get("next") == "second" and r.get("turn") == 2
-                and got == [("c.txt", "conflict")], f"cut, a conflict: {r}")
+                and got == [("c.txt", "conflict")] and "attached" not in r,
+                f"cut, a conflict: {r}")
         t.check(t.file("c.txt") == "edited by hand\n", "left alone")
         r = h.call("uncut", sid=sid)
         t.check(r.get("ok") == 1 and r.get("files") == [], f"undone: {r}")
@@ -1938,6 +1939,24 @@ def cut(t):
         t.check(r.get("ok") == 0 and "rewound" in r.get("err", ""), f"no fork of it: {r}")
         r = h.call("fork", sid=sid, turn=1)
         t.check(r.get("ok") == 1 and r.get("next") == "third", f"fork before third: {r}")
+
+        # A rewound prompt keeps what it carried: a text file, an image
+        # and a PDF (whose pages come back with its file, not on their own)
+        sid2 = h.call("new", cwd=t.work, model=model, endpoint="fake")["sid"]
+        note = upfile(t, h, sid2, b"a note\n", "note.txt")["name"]
+        pdf  = upfile(t, h, sid2, imgpdf(), "img.pdf")["name"]
+        pic  = attached(t, h, sid2, PNG)
+        h.call("prompt", sid=sid2, text="attached", files=[note, pdf], images=[pic])
+        h.wait(lambda e: e.get("ev") == "turn.end" and e.get("sid") == sid2
+               and e.get("turn") == 1)
+        r = h.call("cut", sid=sid2, turn=1)
+        att = r.get("attached", {})
+        t.check(r.get("ok") == 1 and r.get("next") == "attached" and
+                [f["name"] for f in att.get("files", [])] == [note, pdf] and
+                [i["name"] for i in att.get("images", [])] == [pic],
+                f"attachments back: {r}")
+        r = h.call("uncut", sid=sid2)
+        t.check(r.get("ok") == 1, f"undo: {r}")
     finally:
         rc = h.close()
     t.check(rc == 0, f"headless exit {rc}")

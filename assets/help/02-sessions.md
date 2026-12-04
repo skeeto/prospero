@@ -771,7 +771,9 @@ tracked, and cannot be put back this way.
 
 Each of your prompts has Rewind to here (a clock). It takes the
 conversation back to just before that prompt, in the same session,
-and puts the prompt back in the box to edit and send again. The turns
+and puts the prompt back in the box to edit and send again, with the
+files and images it carried, as the session kept them, so sending it
+again sends them again. The turns
 from there on leave the conversation, so the agent no longer sees
 them, though the session's log keeps them. The confirmation also
 offers to put back the files the agent's file tools wrote or edited
@@ -779,7 +781,8 @@ from that turn on; a file changed since by something else is left
 alone, and the card says so, with Put back anyway... to overwrite it.
 
 A card marks the rewind, with Undo rewind, which brings the turns back
-and the files as they were before the rewind. It is offered until the
+and the files as they were before the rewind, and takes the prompt,
+and what it brought, out of the box again. It is offered until the
 next message is sent, also after a restart. Rewinding works only while
 the session is idle (no turn, subagent or job running), and not to a
 prompt before the latest compaction, which summarized it: there the
