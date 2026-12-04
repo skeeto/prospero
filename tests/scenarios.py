@@ -10180,6 +10180,7 @@ def title_titler(t):
         t.check(len(asks) == 1 and not t.titles(), "asked of the titler alone")
         body = asks[0]["body"]
         t.check("tools" not in body, "no tools")
+        t.check("cache_prompt" not in body, "cache_prompt only for the built-in model")
         user = body["messages"][-1]["content"]
         t.check(body["messages"][0]["content"].startswith("You name coding sessions") and
                 LONG_PROMPT in user and "Done 0." in user, f"its request {body}")

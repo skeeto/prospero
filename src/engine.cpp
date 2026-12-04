@@ -18303,6 +18303,9 @@ static void sendtitle(Session *s, Arena scratch)
         m.text      = finish(&b);
         req.system  = titlesystem;
         req.history = {&m, 1, 1};
+        // A prompt of its own, held by nothing after: the built-in model
+        // keeps no sequence for it, nor replaces the session's
+        req.oneoff  = tt->ep.kind == EP_BUILTIN;
     }
     i32 wire = tt->ep.wire;
     Str body = wire==EP_ANTHROPIC ? anencode(&s->attempt, scratch, &req) :

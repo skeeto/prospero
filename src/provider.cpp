@@ -713,6 +713,9 @@ struct ChatReq {
                            // is not sent back (Anthropic: compaction
                            // changed what it was bound to)
     Str        cachekey;   // the Responses API's prompt_cache_key, if any
+    b32        oneoff;     // OpenAI chat: cache_prompt false, as llama.cpp
+                           // says it, for the built-in model to keep no
+                           // cache of it
 };
 
 // Base64 data as a JSON string, put raw (base64 needs no escapes): as
@@ -997,6 +1000,10 @@ static Str encodechat(Arena *a, Arena tmp, ChatReq *r)
     putkey(&w, "include_usage");
     putbool(&w, 1);
     putend(&w);
+    if (r->oneoff) {
+        putkey(&w, "cache_prompt");
+        putbool(&w, 0);
+    }
     if (r->mc->llamacpp) {
         // Prefill progress, and the means to end reasoning early
         putkey(&w, "return_progress");

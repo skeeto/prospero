@@ -547,6 +547,26 @@ static void test_gemmacache(Test *t)
                     sb->kv.ring[0]==42 && c.seqs==sb), "1");
     p[1000] = 1000;
 
+    // A one-off takes b's prefix in a sequence apart, b's left as it was
+    i32 count = 0;
+    for (GmSeq *s = c.seqs; s; s = s->next) count++;
+    pl = gmplan(&c, "b", p, 2000);
+    GmSeq *so = gmtake(&c, "b", pl, 0);
+    i32 after = 0;
+    for (GmSeq *s = c.seqs; s; s = s->next) after++;
+    expect(t, "gemmachat.cache.oneoff",
+           istr(&a, so && so!=sb && so->n==500 && so->kv.tokens[499]==499 &&
+                    !so->sidlen && c.seqs==sb && after==count && sb->n==500 &&
+                    gmfindseq(&c, "b")==sb), "1");
+    if (so) {
+        gmtfill(so, 1500, 7);
+        gmevict(&c, so);
+    }
+    after = 0;
+    for (GmSeq *s = c.seqs; s; s = s->next) after++;
+    expect(t, "gemmachat.cache.oneoff.gone",
+           istr(&a, after==count && c.free==so && sb->kv.tokens[499]==499), "1");
+
     // Going back before a checkpoint drops it
     pl = gmplan(&c, "a", p, 3010);
     pl.start = 400;

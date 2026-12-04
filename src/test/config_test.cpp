@@ -2008,6 +2008,10 @@ static void testcfglike(Test *t)
            "true},\"top_p\":0.95,\"max_tokens\":32768,\"chat_template_kwargs\":"
            "{\"thinking\":true,\"reasoning_effort\":25,\"label\":\"42\","
            "\"empty\":\"\"}}");
+    r.oneoff = 1;
+    expect(t, "like.oneoff",
+           istr(&a, find(encodechat(&a, tmp, &r), ",\"cache_prompt\":false,")>0), "1");
+    r.oneoff = 0;
     Str an = anencode(&a, tmp, &r);
     expect(t, "like.anthropic", istr(&a, find(an, "chat_template_kwargs")), "-1");
     expect(t, "like.anthropic.model", istr(&a, find(an, "\"model\":\"large\"")>0), "1");

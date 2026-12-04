@@ -1705,11 +1705,12 @@ static b32 gmgrowseq(GmSeq *s, i32 end)
 
 // Session sid's sequence, set up as plan says: its own gone back to the
 // plan's start, or a copy of another's prefix, into its own or a new
-// one. Null if there is no memory for it.
-static GmSeq *gmtake(GmCache *c, Str sid, GmPlan p)
+// one. Null if there is no memory for it. Unless keep, a new one apart
+// from the cache, for one request, for the caller to gmevict.
+static GmSeq *gmtake(GmCache *c, Str sid, GmPlan p, b32 keep = 1)
 {
     sid = gmsidkey(sid);
-    GmSeq *own = gmfindseq(c, sid);
+    GmSeq *own = keep ? gmfindseq(c, sid) : 0;
     if (!own) {
         own = c->free;
         if (own) {
@@ -1737,13 +1738,17 @@ static GmSeq *gmtake(GmCache *c, Str sid, GmPlan p)
             c->free   = own;
             return 0;
         }
-        copybytes(own->sid, sid.data, sid.len);
-        own->sidlen = (i32)sid.len;
+        if (keep) {
+            copybytes(own->sid, sid.data, sid.len);
+            own->sidlen = (i32)sid.len;
+        }
     } else {
         gmunlink(c, own);
     }
-    own->next = c->seqs;
-    c->seqs   = own;
+    if (keep) {
+        own->next = c->seqs;
+        c->seqs   = own;
+    }
 
     GmSeq *from = p.from ? p.from : own;
     if (from != own) {
@@ -1847,6 +1852,7 @@ struct GmTurn {
     b32        inthought;
     GmSampler  sp;
     i32        maxnew;
+    b32        oneoff;    // cache_prompt false: no sequence kept after
     i32        status;    // an HTTP error's, else 0
     Str        err;       // its JSON body
 };
@@ -1885,6 +1891,7 @@ static GmTurn gmturn(GmChat *c, Arena *perm, Arena scratch, Json *req, iz bodyle
     r.tokens    = gmencode(&c->g->tok, perm, scratch, Str(rn.p.text, rn.p.len), rn.p.mask);
     r.inthought = rn.inthought;
     r.userlast  = rn.userlast;
+    r.oneoff    = !jsonbool(jsonget(req, "cache_prompt"), 1);
     if (rn.system) {
         for (iz i = 0; i+1 < r.tokens.len; i++) {
             if (r.tokens[i] == c->ids.turnend) {
@@ -1952,9 +1959,9 @@ static b32 gmcancelled(GmOut *o)
     return o->cancel && __atomic_load_n(o->cancel, __ATOMIC_RELAXED);
 }
 
-// Run a prepared request for session sid, its SSE to out.
-static GmStats gmgenerate(GmChat *c, Arena scratch, GmTurn *t, Str sid, Json *req,
-                          GmOut *out)
+// Run a prepared request in sequence q (null if out of memory), its SSE
+// to out.
+static GmStats gmrun(GmChat *c, Arena scratch, GmTurn *t, GmSeq *q, Json *req, GmOut *out)
 {
     GmStats st  = {};
     Gemma  *g   = c->g;
@@ -1970,7 +1977,6 @@ static GmStats gmgenerate(GmChat *c, Arena scratch, GmTurn *t, Str sid, Json *re
     s.thought  = t->inthought;
     st.prompt  = n;
 
-    GmSeq *q = gmtake(&c->cache, sid, gmplan(&c->cache, sid, tok, n));
     if (!q) {
         gmstreamerror(&s, scratch, "out of memory for the built-in model's cache");
         return st;
@@ -2000,7 +2006,7 @@ static GmStats gmgenerate(GmChat *c, Arena scratch, GmTurn *t, Str sid, Json *re
         last  = chunk - 1;
         q->n      = done;
         q->ringlo = done-GM_RING>q->ringlo ? done-GM_RING : q->ringlo;
-        if (done == t->sysend) {
+        if (done==t->sysend && !t->oneoff) {
             gmcheckpoint(&c->cache, q, 1);
         }
         gmprogress(&s, scratch, n, st.cached, done, (os_ticks(c->os) - t0)/1000);
@@ -2008,7 +2014,7 @@ static GmStats gmgenerate(GmChat *c, Arena scratch, GmTurn *t, Str sid, Json *re
     if (gmcancelled(out)) {
         return st;  // what it prefilled stays, for a retry
     }
-    if (t->userlast) {
+    if (t->userlast && !t->oneoff) {
         gmcheckpoint(&c->cache, q, 0);
     }
     i64 t1 = os_ticks(c->os);
@@ -2050,6 +2056,23 @@ static GmStats gmgenerate(GmChat *c, Arena scratch, GmTurn *t, Str sid, Json *re
     }
     gmflushtext(&s, scratch);
     gmfinish(&s, scratch, why, n, st.cached, st.made);
+    return st;
+}
+
+// Run a prepared request for session sid, its SSE to out. A one-off
+// starts from the best prefix of any, as others do, but in a sequence
+// of its own, released after, leaving the session's as it was: a
+// dedicated titler's request, a different prompt, would otherwise
+// replace it, or hold one for good.
+static GmStats gmgenerate(GmChat *c, Arena scratch, GmTurn *t, Str sid, Json *req,
+                          GmOut *out)
+{
+    GmPlan  p  = gmplan(&c->cache, sid, t->tokens.data, (i32)t->tokens.len);
+    GmSeq  *q  = gmtake(&c->cache, sid, p, !t->oneoff);
+    GmStats st = gmrun(c, scratch, t, q, req, out);
+    if (q && t->oneoff) {
+        gmevict(&c->cache, q);
+    }
     return st;
 }
 
