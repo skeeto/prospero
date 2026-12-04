@@ -2941,6 +2941,11 @@ static void os_guibusy(Os *os, b32 on)
     }
 }
 
+static void os_guiawake(Os *, b32 on)
+{
+    SetThreadExecutionState(ES_CONTINUOUS | (on ? ES_SYSTEM_REQUIRED : 0));
+}
+
 static b32 os_guiarmdot(Os *)
 {
     return IsProcessorFeaturePresent(43);  // PF_ARM_V82_DP_INSTRUCTIONS_AVAILABLE

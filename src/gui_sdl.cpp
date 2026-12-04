@@ -3752,6 +3752,102 @@ static b32 os_guishow(Os *os, Arena scratch, Str file)
 }
 #endif
 
+// Holds the system awake while a session works, released once idle.
+#ifdef __APPLE__
+static void *awaketoken;
+
+static void os_guiawake(Os *, b32 on)
+{
+    if (on == (awaketoken != 0)) {
+        return;
+    }
+    void *pool = objc_autoreleasePoolPush();
+    void *info = objcsend<void *>(objc_getClass("NSProcessInfo"), "processInfo");
+    if (on) {
+        void *why = objcsend<void *>(objc_getClass("NSString"), "stringWithUTF8String:",
+                                     "An agent is working");
+        void *t = objcsend<void *>(info, "beginActivityWithOptions:reason:",
+                                   (u64)0x00FFFFFFull, why);
+        awaketoken = t ? objcsend<void *>(t, "retain") : 0;
+    } else {
+        objcsend<void>(info, "endActivity:", awaketoken);
+        objcsend<void>(awaketoken, "release");
+        awaketoken = 0;
+    }
+    objc_autoreleasePoolPop(pool);
+}
+#elif defined(__linux__)
+static i32 linuxinhibit()
+{
+    void *h = dlopen("libdbus-1.so.3", RTLD_NOW|RTLD_LOCAL);
+    if (!h) {
+        return -1;
+    }
+    DbusInit     init     = (DbusInit)dlsym(h, "dbus_threads_init_default");
+    DbusGet      get      = (DbusGet)dlsym(h, "dbus_bus_get_private");
+    DbusExit     noexit   = (DbusExit)dlsym(h, "dbus_connection_set_exit_on_disconnect");
+    DbusClose    shut     = (DbusClose)dlsym(h, "dbus_connection_close");
+    DbusUnref    connrel  = (DbusUnref)dlsym(h, "dbus_connection_unref");
+    DbusNewCall  newcall  = (DbusNewCall)dlsym(h, "dbus_message_new_method_call");
+    DbusIterApp  args     = (DbusIterApp)dlsym(h, "dbus_message_iter_init_append");
+    DbusIterPut  put      = (DbusIterPut)dlsym(h, "dbus_message_iter_append_basic");
+    DbusCallWait callw    = (DbusCallWait)dlsym(h, "dbus_connection_send_with_reply_and_block");
+    DbusUnref    msgrel   = (DbusUnref)dlsym(h, "dbus_message_unref");
+    DbusIterInit iterinit = (DbusIterInit)dlsym(h, "dbus_message_iter_init");
+    DbusIterType itertype = (DbusIterType)dlsym(h, "dbus_message_iter_get_arg_type");
+    DbusIterGet  iterget  = (DbusIterGet)dlsym(h, "dbus_message_iter_get_basic");
+    b32 have = init && get && noexit && shut && connrel && newcall && args && put &&
+               callw && msgrel && iterinit && itertype && iterget;
+    void *conn = have && init() ? get(1, 0) : 0;  // the system bus
+    if (!conn) {
+        return -1;
+    }
+    noexit(conn, 0);
+    void *m = newcall("org.freedesktop.login1", "/org/freedesktop/login1",
+                      "org.freedesktop.login1.Manager", "Inhibit");
+    i32 fd = -1;
+    if (m) {
+        char const *what = "idle";
+        char const *who  = "Prospero";
+        char const *why  = "An agent is working";
+        char const *mode = "block";
+        DbusIter it = {};
+        args(m, &it);
+        b32 ok = put(&it, 's', &what) && put(&it, 's', &who) &&
+                 put(&it, 's', &why) && put(&it, 's', &mode);
+        void *r = ok ? callw(conn, m, 5000, 0) : 0;
+        if (r) {
+            DbusIter ri = {};
+            if (iterinit(r, &ri) && itertype(&ri)=='h') {
+                iterget(&ri, &fd);
+            }
+            msgrel(r);
+        }
+        msgrel(m);
+    }
+    shut(conn);
+    connrel(conn);
+    return fd;
+}
+
+static i32 awakefd = -1;
+
+static void os_guiawake(Os *, b32 on)
+{
+    if (on == (awakefd >= 0)) {
+        return;
+    }
+    if (on) {
+        awakefd = linuxinhibit();
+    } else if (awakefd >= 0) {
+        close(awakefd);
+        awakefd = -1;
+    }
+}
+#else
+static void os_guiawake(Os *, b32) {}
+#endif
+
 static Str os_guitoastprep(Os *os, Arena *)
 {
     GuiSdl *p = (GuiSdl *)os->gui;

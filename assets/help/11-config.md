@@ -441,6 +441,8 @@ and are asked to test their work, which a small model needs.
 - **[`[ui] mentions`](settings:ui#mentions)**: `false` turns off the
   `@` picker of files, folders and sessions in the compose box, leaving
   `@` as plain text. On by default.
+- **[`[ui] keep_awake`](settings:ui#keep_awake)**: holds the system
+  awake while a session works, released once idle. Off by default.
 - **[`[ui] accessibility`](settings:ui#accessibility)**: what assistive
   tools (dictation, voice control, screen readers) see of the window:
   its panes, its controls and the text being edited. `auto`, the

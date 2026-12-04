@@ -2101,6 +2101,8 @@ struct Gui {
     // Desktop notifications ([ui] notify, toastpass)
     u32                notify;     // NOTIFY_*
     b32                nomentions; // [ui] mentions = false: '@' is plain text
+    b32                keepawake;  // [ui] keep_awake
+    b32                awake;      // os_guiawake's latest word
     i32                axset;      // [ui] accessibility (AXSET_*)
     b32                axlint;     // --a11y-lint: log what is unnamed
     AxGui             *ax;         // accessibility (a11y_imgui.cpp), unless off
@@ -5874,6 +5876,8 @@ static void loadcfg(Gui *g, Arena scratch, Str line)
             g->nomentions = cfgbool(r.valid && r.value.len ? r.value : r.dflt) == 0;
         } else if (r.kind=="ui" && r.key=="notify") {
             setnotify(g, t, notifyparse(r.valid && r.value.len ? r.value : r.dflt));  // past typed
+        } else if (r.kind=="ui" && r.key=="keep_awake") {
+            g->keepawake = cfgbool(r.valid && r.value.len ? r.value : r.dflt) != 0;
         } else if (r.kind=="tools" && r.key=="path_prepend") {
             setcfgstr(g, &g->pathpre, r);
         } else if (r.kind=="tools" && r.key=="path_append") {
@@ -12751,6 +12755,26 @@ static void toastlook(Gui *g)
     }
 }
 
+// Is any session busy, for keep_awake?
+static b32 anybusy(Gui *g)
+{
+    for (GuiSession *s = g->sessions; s; s = s->next) {
+        if (s->view && s->view->busy && !s->gone) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void awakepass(Gui *g)
+{
+    b32 want = g->keepawake && anybusy(g);
+    if (want != g->awake) {
+        g->awake = want;
+        os_guiawake(g->os, want);
+    }
+}
+
 // Each frame, after drawing: the shown session's branch, or its changes
 // too while the Changes pane shows, asked for as gitnext says once they
 // may have changed (gitstale), else a frame wanted when it allows.
@@ -13835,6 +13859,7 @@ static void drainmail(Gui *g, i64 now)
     }
     kidsweep(g);  // subagents on other hosts, as the records name them
     toastpass(g);
+    awakepass(g);
     if (g->drive && g->drivewait && drivewaitdone(g)) {
         other = 1;
     }
@@ -32623,7 +32648,7 @@ static Str cstrclone(Arena *a, Str s)
 // latter leaves that to the engine. The fake agent has none.
 static void readconfig(Gui *g, Arena scratch)
 {
-    g->notify = NOTIFY_ALLOW | NOTIFY_DONE;  // [ui] notify, unless read
+    g->notify    = NOTIFY_ALLOW | NOTIFY_DONE;  // [ui] notify, unless read
     if (g->enginekind == ENGINE_FAKE) {
         return;
     }
@@ -32659,6 +32684,7 @@ static void readconfig(Gui *g, Arena scratch)
     g->terminal   = clone(&g->perm, cfgget(cfg, "ui", "", "terminal", 0));
     g->notify     = notifyparse(cfgget(cfg, "ui", "", "notify", 0));
     g->nomentions = cfgbool(cfgget(cfg, "ui", "", "mentions", 0)) == 0;
+    g->keepawake  = cfgbool(cfgget(cfg, "ui", "", "keep_awake", 0)) != 0;
     i32 axset = axsetparse(cfgget(cfg, "ui", "", "accessibility", 0));
     g->axset = axset<0 ? AXSET_AUTO : axset;
     g->termscroll  = termscrollparse(cfgget(cfg, "terminal", "", "scrollback", 0));

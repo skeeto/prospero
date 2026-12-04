@@ -596,6 +596,8 @@ static void    os_guithreadfast(Os *);
 // macOS keeps App Nap away, Windows its power throttling. From one
 // thread at a time; on and off are not counted.
 static void    os_guibusy(Os *, b32 on);
+// While on, the system is kept from sleeping idly ([ui] keep_awake).
+static void    os_guiawake(Os *, b32 on);
 // Whether an arm64 processor has the dot product instructions (ARMv8.2
 // DotProd), which the built-in model's kernels need. Not asked on x86.
 static b32     os_guiarmdot(Os *);
