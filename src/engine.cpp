@@ -758,6 +758,7 @@ struct Titler {
     ModelConf mc;
     b32       fork;
     i64       began;  // ticks
+    i32       yields; // times stopped for another's request (titleyield)
 };
 
 // A message from the user waiting to be taken in, which the user may
@@ -2598,6 +2599,8 @@ static Str kindkey(Arena *a, Str url, Str model)
 
 // Wait for the current request's turn at its endpoint. Returns 1 if it
 // may go now; otherwise the session waits, queued, for its T_ADMIT.
+static void titleyieldat(Engine *, AdmPoint *, Arena);
+
 static b32 admit(Session *s, Arena scratch)
 {
     Engine   *e     = s->e;
@@ -2634,13 +2637,19 @@ static b32 admit(Session *s, Arena scratch)
     i32 cap = confint(cfg, "model", epmodel(e, &scratch, ep->name, model), "max_concurrent");
     cap = cap ? cap : one ? 1 : mi.slots ? mi.slots : p->slots ? p->slots : 4;
 
+    // Where requests go one at a time, a title waits for a quiet
+    // endpoint, and gives the place up to any other that must wait
+    b32 bg = s->purpose==REQ_TITLE && p->maxreq==1;
     s->admid     = s->admid ? s->admid : ++e->nextid;
     s->point     = p;
     s->slot      = SLOT_WAIT;
     s->slotmodel = id;
     admenqueue(p, &e->perm, s->admid, id, cap, mi.llamacpp || p->cfgmodels,
-               os_ticks(e->os));
+               os_ticks(e->os), bg);
     pump(e, p);
+    if (s->slot==SLOT_WAIT && !bg && p->maxreq==1) {
+        titleyieldat(e, p, scratch);
+    }
     if (s->slot == SLOT_HELD) {
         disarm(s, T_ADMIT);  // it goes now
         return 1;
@@ -18183,6 +18192,7 @@ enum : i32 {
     TITLE_TRIES  = 2,   // requests for a session's title, at most, a run
     TITLE_TURNS  = 3,   // user messages after which none is asked for
     TITLE_TOKENS = 64,  // the built-in model's reply, at most: 6 words and more
+    TITLE_YIELDS = 2,   // times stopped for others, then asked after the next turn
 };
 
 // The fork's request: the conversation as it stands, then this.
@@ -18222,6 +18232,36 @@ static void titleend(Session *s, Arena scratch)
     s->tt      = {};
     s->state   = S_IDLE;  // never shown otherwise (setstate)
     s->titling = 0;
+}
+
+// Stop the title's request for another's that waits for its place, and
+// put it back in line, behind; after TITLE_YIELDS, give it up, to be
+// asked again after the session's next turn.
+static void titleyield(Session *s, Arena scratch)
+{
+    release(s, 0);  // no linger: the waiter goes now, whatever its model
+    if (++s->tt.yields > TITLE_YIELDS) {
+        titleend(s, scratch);
+        s->titletries--;
+        return;
+    }
+    if (s->part) {
+        attemptcost(s, scratch, s->part);  // killed, but billed so far
+        flushowed(s, scratch);
+    }
+    stopreq(s);
+    s->part = 0;
+    request(s, scratch);
+}
+
+// Each title holding a place at p yields (titleyield).
+static void titleyieldat(Engine *e, AdmPoint *p, Arena scratch)
+{
+    for (Session *s = e->sessions; s; s = s->next) {
+        if (s->titling && s->purpose==REQ_TITLE && s->point==p && s->slot==SLOT_HELD) {
+            titleyield(s, scratch);
+        }
+    }
 }
 
 // The text before its first line break with something in it.

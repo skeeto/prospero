@@ -155,4 +155,28 @@ static void test_admit(Test *t)
         expect(t, "unlimited", admgostr(a, p, 0), "3");
         expect(t, "recycled", istr(a, p->spare != 0), "1");
     }
+
+    // One at a time, a background waiter (a title) yields to the rest
+    {
+        Adm       adm = {};
+        AdmPoint *p   = admpoint(&adm, a, "http://b/");
+        p->maxreq = 1;
+        admenqueue(p, a, 1, "M", 1, 0, 0, 1);
+        admenqueue(p, a, 2, "M", 1, 0, 0, 1);
+        admenqueue(p, a, 3, "M", 1, 0, 0);
+        expect(t, "bg.passed", istr(a, admpos(p, 3)), "1");
+        expect(t, "bg.fifo", istr(a, admpos(p, 1)*10 + admpos(p, 2)), "23");
+        expect(t, "bg.fg first", admgostr(a, p, 0), "3");
+        i64 P = ADM_PATIENCE;
+        admdone(p, "M", P, 1);  // lingering, mid-turn
+        expect(t, "bg.not lingering", admgostr(a, p, P+1*S), "0");  // patience or not
+        expect(t, "bg.admnext", istr(a, admnext(p, P+1*S)), istr(a, P + ADM_LINGER));
+        admenqueue(p, a, 4, "M", 1, 0, P+2*S);
+        expect(t, "bg.fg lingers on", admgostr(a, p, P+2*S), "4");
+        admdone(p, "M", P+3*S, 0);
+        admcool(p, "M");
+        expect(t, "bg.quiet", admgostr(a, p, P+3*S), "1");
+        admdone(p, "M", P+4*S, 0);
+        expect(t, "bg.then the next", admgostr(a, p, P+4*S), "2");
+    }
 }

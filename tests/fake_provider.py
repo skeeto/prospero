@@ -6057,6 +6057,7 @@ sc_title_titler = sc_title_fork
 sc_title_none = sc_title_fork
 sc_title_slow = sc_title_fork
 sc_title_rename = sc_title_fork
+sc_title_yield = sc_title_fork
 
 
 def sc_title_small(model, n, req):
@@ -6073,6 +6074,9 @@ def sc_title_slow_title(model, n, req):
     yield S.sleep(30 if n == 0 else 0)
     yield from text(model, "Titled at last", 2)
     yield from finish(model)
+
+
+sc_title_yield_title = sc_title_slow_title
 
 
 def sc_title_rename_title(model, n, req):

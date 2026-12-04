@@ -32,6 +32,13 @@
 // models of a one-model router so take turns of about ADM_PATIENCE each,
 // rather than a model load at every step.
 //
+// A background waiter (a session's title, where requests go one at a
+// time) yields to all the rest: the others go ahead of it in the queue,
+// and it goes only once the endpoint is quiet, nothing in flight or
+// lingering, so that it doesn't start between the steps of a turn only
+// to be stopped at the next. The engine stops one running when another
+// request has to wait.
+//
 // This is pure: the engine sends what is admitted, and wakes up for
 // admnext to admit what time alone lets go.
 //
@@ -67,6 +74,7 @@ struct AdmWait {
     Str      model;     // must outlive the wait
     i32      cap;       // the model's concurrency
     b32      counted;
+    b32      bg;        // in the background: yields to the rest
     i64      since;     // os_ticks
 };
 
@@ -138,6 +146,11 @@ static b32 admfits(AdmPoint *p, AdmWait *w, i64 now, b32 strict)
     if (p->maxreq && p->inflight>=p->maxreq) {
         return 0;
     }
+    for (AdmLane *o = w->bg ? p->lanes : 0; o; o = o->next) {
+        if (adminuse(o, now, 0)) {
+            return 0;  // only on a quiet endpoint
+        }
+    }
     AdmLane *l   = admlane(p, 0, w->model);
     i32      cap = l && l->most && l->most<w->cap ? l->most : w->cap;
     if (l && l->inflight>=cap) {
@@ -153,7 +166,7 @@ static b32 admfits(AdmPoint *p, AdmWait *w, i64 now, b32 strict)
 }
 
 static void admenqueue(AdmPoint *p, Arena *perm, u64 id, Str model, i32 cap,
-                       b32 counted, i64 now)
+                       b32 counted, i64 now, b32 bg = 0)
 {
     AdmWait *w = p->spare;
     if (w) {
@@ -166,10 +179,13 @@ static void admenqueue(AdmPoint *p, Arena *perm, u64 id, Str model, i32 cap,
     w->model   = model;
     w->cap     = cap>0 ? cap : 1;
     w->counted = counted;
+    w->bg      = bg;
     w->since   = now;
+    // At the tail, but ahead of the background waiters if not one
     AdmWait **tail = &p->head;
-    for (; *tail; tail = &(*tail)->next) {}
-    *tail = w;
+    for (; *tail && (bg || !(*tail)->bg); tail = &(*tail)->next) {}
+    w->next = *tail;
+    *tail   = w;
 }
 
 // Admit one waiter that may go now, in turn, counting its request in

@@ -10263,6 +10263,33 @@ def title_slow(t):
     t.check(rc == 0, f"headless exit {rc}")
 
 
+@scenario(conf={"max_concurrent": 1}, bound=40)
+def title_yield(t):
+    """Where requests go one at a time, another session's prompt while a
+    title's request runs goes at once, the title stopped and put back in
+    line, then asked again once the endpoint is quiet."""
+    h = t.headless()
+    try:
+        a = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        h.send("prompt", sid=a, text=LONG_PROMPT)
+        ended(h, a, 1)
+        deadline = time.monotonic() + 10
+        while not t.titles() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        t.check(t.titles(), "asked")
+        start = time.monotonic()
+        b = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        h.send("prompt", sid=b, text="go on")
+        t.check(ended(h, b, 1)["why"] == "done", "b's turn")
+        t.check(time.monotonic() - start < 10, "without waiting for a's title")
+        ev = titled(h, a)
+        t.check(ev.get("text") == "Titled at last" and len(t.titles()) == 2,
+                f"asked again {ev}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
 @scenario(bound=20)
 def title_rename(t):
     """Renamed while its title is asked for: the user's title stays."""

@@ -1207,6 +1207,9 @@ static void relayadmit(Engine *e, Arena scratch, RelayServe *v)
     admenqueue(p, &e->perm, v->admid, v->model, cap, ll || p->cfgmodels,
                os_ticks(e->os));
     pump(e, p);
+    if (v->slot==SLOT_WAIT && p->maxreq==1) {
+        titleyieldat(e, p, scratch);  // as a local request would (admit)
+    }
 }
 
 // A chatgpt endpoint's refresh ended: its served calls that waited go
