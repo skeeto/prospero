@@ -1895,21 +1895,143 @@ static Str ggname(Arena *a, i32 layer, Str part)  // blk.N.PART.weight
     return finish(&b);
 }
 
+// The packed weights: what gmload rearranges and converts (the q4_0
+// matrices, the token table and the per-layer projection), most of a
+// load's work and of its memory, kept in a file of its own beside the
+// model's (builtin.cpp). Built once, then mapped read-only: its pages are
+// the file's, clean and shared, so they count against neither the commit
+// charge nor the private working set, and the system drops and rereads
+// them under pressure instead of writing them to the page file.
+//
+// The file is the pieces in the order gmload takes them, each at a
+// multiple of GM_PACKALIGN, the first a GmPackHead. Bump GM_PACKVER with
+// any change to what is packed or how, the order included.
+enum : iz  { GM_PACKALIGN = 4096 };
+enum : u32 { GM_PACKVER = 1 };
+
+struct GmPackHead {
+    u8  magic[8];    // gmpackmagic
+    u32 version;     // GM_PACKVER
+    u32 align;       // GM_PACKALIGN
+    i64 total;       // the file's length
+    u8  source[64];  // gmprint of the model's file, in hex
+};
+
+static Str const gmpackmagic = "GMPACK\r\n";
+
+// Pieces taken in order: from a region, committed as they go, to build a
+// pack, or from a mapped pack, read-only.
+struct GmPack {
+    u8     *base;
+    iz      len;    // taken so far
+    iz      cap;
+    Region *build;  // building into this region, else mapped
+    b32     nomem;  // building ran out of memory
+};
+
+// A pack to map pieces from, read-only.
+static GmPack gmpackmapped(Str file)
+{
+    GmPack p = {};
+    p.base = file.data;
+    p.cap  = file.len;
+    return p;
+}
+
+// A pack to build in r, committed as pieces are taken.
+static GmPack gmpackbuild(Region *r)
+{
+    GmPack p = {};
+    p.base  = (u8 *)r->base;
+    p.cap   = r->cap;
+    p.build = r;
+    return p;
+}
+
+// The next piece of n bytes, or null if it doesn't fit.
+static u8 *gmpacktake(GmPack *p, iz n)
+{
+    iz off = p->len;
+    if (n<0 || n>p->cap-off) {
+        return 0;
+    }
+    iz end = (off + n + GM_PACKALIGN-1) & -GM_PACKALIGN;
+    end = end<p->cap ? end : p->cap;
+    if (p->build && !os_commit(p->build, end)) {
+        p->nomem = 1;
+        return 0;
+    }
+    p->len = end;
+    return p->base + off;
+}
+
+// A fingerprint of a model's file, cheap enough for every load: its
+// length, its first MiB (the metadata and the tensor index), and 64 KiB
+// at each of 63 places spread over the rest, which other weights would
+// change. Hex, in a.
+static Str gmprint(Arena *a, Str file)
+{
+    Sha256 c   = sha256init();
+    i64    len = file.len;
+    sha256put(&c, {(u8 *)&len, 8});
+    sha256put(&c, takehead(file, file.len<((iz)1<<20) ? file.len : (iz)1<<20));
+    for (i32 i = 1; i < 64; i++) {
+        iz at = (iz)(len/64*i) & ~(iz)0xffff;
+        iz n  = file.len-at < 0x10000 ? file.len-at : 0x10000;
+        sha256put(&c, {file.data+at, n});
+    }
+    return sha256hex(a, c);
+}
+
+// Whether a mapped file is a pack this program built from the model
+// whose fingerprint is source.
+static b32 gmpackok(Str pack, Str source)
+{
+    GmPackHead h = {};
+    if (pack.len < (iz)sizeof(h) || source.len!=countof(h.source)) {
+        return 0;
+    }
+    copybytes(&h, pack.data, sizeof(h));
+    return Str{h.magic, countof(h.magic)}==gmpackmagic &&
+           h.version==GM_PACKVER && h.align==GM_PACKALIGN &&
+           h.total==pack.len && Str{h.source, countof(h.source)}==source;
+}
+
+// Finish a built pack: its header, now that its length is known.
+static void gmpackseal(GmPack *p, Str source)
+{
+    GmPackHead h = {};
+    copybytes(h.magic, gmpackmagic.data, countof(h.magic));
+    h.version = GM_PACKVER;
+    h.align   = GM_PACKALIGN;
+    h.total   = p->len;
+    copybytes(h.source, source.data, countof(h.source));
+    copybytes(p->base, &h, sizeof(h));
+}
+
 // A q4_0 matrix to bind, and where it goes.
 struct GmQ4 {
     GmMat *m;
     u8    *src;
 };
 
-// Room for a q4_0 matrix in gmpackq4's layout.
-static GmMat gmq4mat(Arena *perm, i32 rows, i32 cols)
+// Room for a matrix, in perm or the next pieces of a pack: null data or
+// scales if the pack has no room.
+static GmMat gmmat(Arena *perm, GmPack *pack, i32 type, i32 rows, i32 cols)
 {
     GmMat m = {};
-    m.rows   = rows;
-    m.cols   = cols;
-    m.type   = GM_Q4;
-    m.data   = allocbytes(perm, (iz)rows/8*(cols/32)*128);
-    m.scales = alloc<u16>(perm, (iz)rows/8*(cols/32)*8);
+    m.rows  = rows;
+    m.cols  = cols;
+    m.type  = type;
+    iz data   = type==GM_Q4 ? (iz)rows/8*(cols/32)*128 : (iz)rows*cols;
+    iz scales = type==GM_Q4 ? (iz)rows/8*(cols/32)*8   : (iz)rows*cols/64;
+    if (pack) {
+        m.data   = gmpacktake(pack, data);
+        m.scales = (u16 *)gmpacktake(pack, scales*2);
+    } else {
+        m.data   = (u8 *)alloc<u64>(perm, (data+7)/8);
+        m.scales = alloc<u16>(perm, scales);
+    }
     return m;
 }
 
@@ -1971,26 +2093,28 @@ struct GmLoad {
     u8    *embedsrc;  // q6_K
     u8    *plmodelsrc;  // f16
     f32    theta[2];  // [full]
+    b32    packed;    // the matrices are a mapped pack's, done already
 };
 
 static void gmloadpass(void *arg, GmWork *w)
 {
     GmLoad *l = (GmLoad *)arg;
     Gemma  *g = l->g;
+    GmSpan  s = {};
 
-    for (i32 i = 0; i < l->nq4; i++) {
-        GmSpan s = gmspan(w, l->q4[i].m->rows/8);
+    for (i32 i = 0; !l->packed && i < l->nq4; i++) {
+        s = gmspan(w, l->q4[i].m->rows/8);
         for (iz grp = s.beg; grp < s.end; grp++) {
             gmpackq4(l->q4[i].m, l->q4[i].src, grp);
         }
     }
 
-    GmSpan s = gmspan(w, GM_VOCAB);
+    s = l->packed ? GmSpan{} : gmspan(w, GM_VOCAB);
     for (iz r = s.beg; r < s.end; r++) {
         gmq6k(w->scratch, l->embedsrc + r*(GM_WIDTH/256*210), GM_WIDTH, 1);
         gmpacki8row(&g->embed, w->scratch, r);
     }
-    s = gmspan(w, g->plmodel.rows);
+    s = l->packed ? GmSpan{} : gmspan(w, g->plmodel.rows);
     for (iz r = s.beg; r < s.end; r++) {
         u8 *src = l->plmodelsrc + r*GM_WIDTH*2;
         for (iz i = 0; i < GM_WIDTH; i++) {
@@ -2021,9 +2145,11 @@ struct GmLoaded {
 
 // Load the model from the mapped file, which must outlive it, for a
 // context of ctx positions, its work done by the pool. Large: about
-// 1.6 GB in perm, most of it the rearranged weights.
+// 1.6 GB in perm, most of it the rearranged weights, unless they go in
+// a pack instead: built there (pack->build) or a mapped pack's already,
+// which must also outlive the model.
 static GmLoaded gmload(GmPool *pool, Arena *perm, Arena scratch, Str file,
-                       i32 ctx, i32 isa)
+                       i32 ctx, i32 isa, GmPack *pack = 0)
 {
     GmLoaded r = {};
     b32      bad = 0;
@@ -2154,6 +2280,11 @@ static GmLoaded gmload(GmPool *pool, Arena *perm, Arena scratch, Str file,
         return r;
     }
 
+    if (pack && !gmpacktake(pack, sizeof(GmPackHead))) {
+        r.err = "the packed weights don't fit";
+        return r;
+    }
+
     Gemma *g = alloc<Gemma>(perm);
     g->pool = pool;
     g->isa  = isa;
@@ -2221,8 +2352,10 @@ static GmLoaded gmload(GmPool *pool, Arena *perm, Arena scratch, Str file,
             u8 *src = ggbind(&x, ggname(&t, i, mats[j].part), GG_Q4_0, mats[j].rows,
                              mats[j].cols, mats[j].optional);
             if (src) {
-                *mats[j].m = gmq4mat(perm, (i32)mats[j].rows, (i32)mats[j].cols);
+                *mats[j].m = gmmat(perm, pack, GM_Q4, (i32)mats[j].rows,
+                                   (i32)mats[j].cols);
                 q4[nq4++] = {mats[j].m, src};
+                x.bad |= !mats[j].m->data || !mats[j].m->scales;
             }
         }
         x.bad |= !own && (l->k.data || l->knorm);
@@ -2239,8 +2372,8 @@ static GmLoaded gmload(GmPool *pool, Arena *perm, Arena scratch, Str file,
     g->pairs[0] = GM_SLIDEHD/2;
     for (; g->pairs[1]<GM_FULLHD/2 && ropefreqs[g->pairs[1]]==1.0f; g->pairs[1]++) {}
     for (i32 full = 0; full < 2; full++) {
-        g->ropecos[full] = (f32 *)allocbytes(perm, (iz)g->ctx*g->pairs[full]*4 + 64);
-        g->ropesin[full] = (f32 *)allocbytes(perm, (iz)g->ctx*g->pairs[full]*4 + 64);
+        g->ropecos[full] = alloc<f32>(perm, (iz)g->ctx*g->pairs[full] + 16);
+        g->ropesin[full] = alloc<f32>(perm, (iz)g->ctx*g->pairs[full] + 16);
     }
 
     g->gelu = alloc<f32>(perm, GM_GELUN);
@@ -2249,16 +2382,13 @@ static GmLoaded gmload(GmPool *pool, Arena *perm, Arena scratch, Str file,
         g->gelu[i] = 0.5f*v*(1.0f + __builtin_tanhf(0.7978845608f*(v + 0.044715f*v*v*v)));
     }
 
-    g->embed.rows   = GM_VOCAB;
-    g->embed.cols   = GM_WIDTH;
-    g->embed.type   = GM_I8;
-    g->embed.data   = (u8 *)alloc<u64>(perm, (iz)GM_VOCAB*GM_WIDTH/8);
-    g->embed.scales = alloc<u16>(perm, (iz)GM_VOCAB*GM_WIDTH/64);
-    g->plmodel.rows   = GM_LAYERS*GM_PERLAYER;
-    g->plmodel.cols   = GM_WIDTH;
-    g->plmodel.type   = GM_I8;
-    g->plmodel.data   = (u8 *)alloc<u64>(perm, (iz)g->plmodel.rows*GM_WIDTH/8);
-    g->plmodel.scales = alloc<u16>(perm, (iz)g->plmodel.rows*GM_WIDTH/64);
+    g->embed   = gmmat(perm, pack, GM_I8, GM_VOCAB, GM_WIDTH);
+    g->plmodel = gmmat(perm, pack, GM_I8, GM_LAYERS*GM_PERLAYER, GM_WIDTH);
+    b32 fits = g->embed.data && g->embed.scales && g->plmodel.data && g->plmodel.scales;
+    if (!fits || (pack && !pack->build && pack->len!=pack->cap)) {
+        r.err = "the packed weights don't fit";  // nor fill a mapped pack
+        return r;
+    }
 
     GmLoad l = {};
     l.g          = g;
@@ -2268,6 +2398,7 @@ static GmLoaded gmload(GmPool *pool, Arena *perm, Arena scratch, Str file,
     l.plmodelsrc = plmodelsrc;
     l.theta[0]   = thetaslide;
     l.theta[1]   = theta;
+    l.packed     = pack && !pack->build;
     gmrun(pool, gmloadpass, &l);
 
     iz big = (iz)GM_BATCH*GM_FFNMAX;
@@ -2289,13 +2420,16 @@ static GmLoaded gmload(GmPool *pool, Arena *perm, Arena scratch, Str file,
 //   prospero builtin-logits MODEL TEXT  (every position's, f32, on stdout)
 
 #if PROSPERO_DEVTOOLS
-// Load the model for a dev command, telling how on stderr, or null.
+static Gemma *bldevopen(Os *, GmPool *, Arena *perm, Arena, Str path, Str file,
+                        i32 isa, i32 ctx, Str *err);  // builtin.cpp
+
+// Load the model for a dev command, telling how on stderr, or null: as
+// the window does, with its pack (PATH.pack, PROSPERO_BUILTIN_PACK=0 for
+// none).
 static Gemma *gmdevload(Os *os, Arena *perm, Arena scratch, Str path, i32 ctx)
 {
-    Arena *model = alloc<Arena>(perm);
-    *model = newarena(os_reserve(os, (iz)4<<30));
     Str file = os_guimap(os, scratch, path);
-    if (!file.len || !model->beg) {
+    if (!file.len) {
         os_print(os, 2, "prospero: could not map the model\n");
         return 0;
     }
@@ -2309,13 +2443,13 @@ static Gemma *gmdevload(Os *os, Arena *perm, Arena scratch, Str path, i32 ctx)
     i32 isa = gmisa(os_guiarmdot(os));
     i64 t0  = os_ticks(os);
     os_guithreadfast(os);
-    GmPool  *pool = gmpool(os, perm, threads, GM_SCRATCH,
-                           os_guithreadfast);
-    GmLoaded m    = gmload(pool, model, scratch, file, ctx, isa);
+    GmPool *pool = gmpool(os, perm, threads, GM_SCRATCH, os_guithreadfast);
+    Str    err = {};
+    Gemma *g   = bldevopen(os, pool, perm, scratch, path, file, isa, ctx, &err);
     Buf b(&scratch);
-    if (!m.g) {
+    if (!g) {
         print(&b, "prospero: ");
-        print(&b, m.err);
+        print(&b, err);
         print(&b, "\n");
         os_print(os, 2, finish(&b));
         return 0;
@@ -2324,10 +2458,16 @@ static Gemma *gmdevload(Os *os, Arena *perm, Arena scratch, Str path, i32 ctx)
     print(&b, (os_ticks(os) - t0)/1000);
     print(&b, " ms, ");
     print(&b, (i64)pool->n);
-    print(&b, isa==GM_AVX2 ? Str(" threads, AVX2\n") :
-              isa==GM_NEONDOT ? Str(" threads, NEON dot\n") : Str(" threads, scalar\n"));
+    print(&b, isa==GM_AVX2 ? Str(" threads, AVX2") :
+              isa==GM_NEONDOT ? Str(" threads, NEON dot") : Str(" threads, scalar"));
+    MemStat ms = os_memstat(os, scratch);
+    print(&b, ", commit ");
+    print(&b, ms.commit<0 ? ms.commit : ms.commit>>20);
+    print(&b, " MiB, resident ");
+    print(&b, ms.resident<0 ? ms.resident : ms.resident>>20);
+    print(&b, " MiB\n");
     os_print(os, 2, finish(&b));
-    return m.g;
+    return g;
 }
 
 static i32 gmmain(Os *os, Arena perm, Str *args, i32 nargs)

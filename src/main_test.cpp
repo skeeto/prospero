@@ -978,6 +978,7 @@ int main()
     test_gemmaattend(&t);
     test_gemmatokens(&t);
     test_gemmagguf(&t);
+    test_gemmapack(&t);
     test_gemmarender(&t);
     test_gemmacalls(&t);
     test_gemmacallprefix(&t);

@@ -103,7 +103,7 @@ static void test_gemmakernels(Test *t)
 
     // The q4 layout, by the plain kernel, against the plain blocks
     u8   *src = gmtq4(&a, &rng, ROWS, COLS);
-    GmMat q4  = gmq4mat(&a, ROWS, COLS);
+    GmMat q4  = gmmat(&a, 0, GM_Q4, ROWS, COLS);
     for (iz g = 0; g < ROWS/8; g++) {
         gmpackq4(&q4, src, g);
     }
@@ -554,4 +554,69 @@ static void test_gemmagguf(Test *t)
     expect(t, "gemma.gguf.nested",
            gmload(pool, &a, s, finish(&b), 32768, GM_SCALAR).err,
            "not the Gemma 4 E2B model this program runs");
+}
+
+// The pack's pieces, header and fingerprint (builtin.cpp writes and
+// maps the file; the logits match with and without one, checked by hand
+// with builtin-logits).
+static void test_gemmapack(Test *t)
+{
+    Arena a = t->perm;
+
+    // Pieces at multiples of GM_PACKALIGN, the last cut at the end
+    iz     cap = 3*GM_PACKALIGN + 100;
+    u8    *buf = (u8 *)alloc<u64>(&a, cap/8 + 1);
+    GmPack p   = gmpackmapped({buf, cap});
+    u8    *p0  = gmpacktake(&p, 1);
+    u8    *p1  = gmpacktake(&p, GM_PACKALIGN);
+    u8    *p2  = gmpacktake(&p, GM_PACKALIGN+1);
+    expect(t, "gemma.pack.first", istr(&a, p0-buf), "0");
+    expect(t, "gemma.pack.aligned", istr(&a, (p1-buf) + (p2-buf)), istr(&a, 3*GM_PACKALIGN));
+    expect(t, "gemma.pack.cut", istr(&a, p.len), istr(&a, cap));
+    expect(t, "gemma.pack.full", istr(&a, !gmpacktake(&p, 1)), "1");
+    p = gmpackmapped({buf, cap});
+    expect(t, "gemma.pack.over", istr(&a, !gmpacktake(&p, cap+1) && !p.len), "1");
+    expect(t, "gemma.pack.negative", istr(&a, !gmpacktake(&p, -1) && !p.len), "1");
+    expect(t, "gemma.pack.exact", istr(&a, gmpacktake(&p, cap)==buf && p.len==cap), "1");
+
+    // A fingerprint: the length, the head and samples, nothing else
+    iz  n    = (iz)8 << 20;
+    u8 *file = (u8 *)alloc<u64>(&a, n/8);
+    for (iz i = 0; i < n; i++) {
+        file[i] = (u8)(i*7 + (i>>9));
+    }
+    Str f      = {file, n};
+    Str source = gmprint(&a, f);
+    expect(t, "gemma.print.hex", istr(&a, source.len), "64");
+    expect(t, "gemma.print.same", gmprint(&a, clone(&a, f)), source);
+    expect(t, "gemma.print.length", istr(&a, gmprint(&a, takehead(f, n-1))==source), "0");
+    file[n/64*17 & ~(iz)0xffff] ^= 1;  // in a sample
+    expect(t, "gemma.print.sample", istr(&a, gmprint(&a, f)==source), "0");
+    file[n/64*17 & ~(iz)0xffff] ^= 1;
+    file[((iz)1<<20) + 0x10010] ^= 1;  // between samples: unseen
+    expect(t, "gemma.print.unsampled", istr(&a, gmprint(&a, f)==source), "1");
+    expect(t, "gemma.print.small", istr(&a, gmprint(&a, takehead(f, 100)).len), "64");
+
+    // The header: this program's, this model's, this length
+    p = gmpackmapped({buf, cap});
+    gmpacktake(&p, sizeof(GmPackHead));
+    gmpacktake(&p, 2*GM_PACKALIGN);
+    gmpackseal(&p, source);
+    Str pk = {buf, p.len};
+    expect(t, "gemma.pack.ok", istr(&a, gmpackok(pk, source)), "1");
+    expect(t, "gemma.pack.other", istr(&a, gmpackok(pk, gmprint(&a, takehead(f, 99)))), "0");
+    expect(t, "gemma.pack.short", istr(&a, gmpackok(takehead(pk, pk.len-1), source)), "0");
+    expect(t, "gemma.pack.tiny", istr(&a, gmpackok(takehead(pk, 8), source)), "0");
+    expect(t, "gemma.pack.badsource", istr(&a, gmpackok(pk, "abc")), "0");
+    GmPackHead *h = (GmPackHead *)buf;
+    h->version++;
+    expect(t, "gemma.pack.version", istr(&a, gmpackok(pk, source)), "0");
+    h->version--;
+    h->magic[0] ^= 1;
+    expect(t, "gemma.pack.magic", istr(&a, gmpackok(pk, source)), "0");
+    h->magic[0] ^= 1;
+    h->align = 64;
+    expect(t, "gemma.pack.align", istr(&a, gmpackok(pk, source)), "0");
+    h->align = GM_PACKALIGN;
+    expect(t, "gemma.pack.restored", istr(&a, gmpackok(pk, source)), "1");
 }

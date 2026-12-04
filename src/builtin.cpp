@@ -98,6 +98,7 @@ struct Builtin {
 
     // The model's thread's
     Arena    model;    // its weights and cache
+    Str      pack;     // the mapped pack its weights are in, if any
     GmPool  *pool;
     Gemma   *g;
     GmChat  *chat;
@@ -206,6 +207,162 @@ static Str blmissing(Builtin *b, BlCall *c, Arena *a)
     return finish(&m);
 }
 
+// The model, loaded into an arena of the caller's (never copied: the
+// arena checker frees what a copy's original made when it goes).
+struct BlOpened {
+    Gemma  *g;
+    Region *mem;   // the arena's
+    Str     pack;  // the mapped pack its weights are in, if any
+    Str     err;   // when g is null
+    b32     oom;
+};
+
+// gmload into model, over a region of its own, released again on failure.
+static BlOpened blopenwith(Os *os, GmPool *pool, Arena *model, Arena scratch,
+                           Str file, i32 isa, i32 ctx, GmPack *pack)
+{
+    BlOpened r = {};
+    r.mem = os_reserve(os, (iz)4<<30);
+    if (!r.mem) {
+        r.oom = 1;
+        return r;
+    }
+    *model     = newarena(r.mem);
+    GmLoaded m = gmload(pool, model, scratch, file, ctx, isa, pack);
+    if (!m.g) {
+        *model = {};
+        os_release(os, r.mem);
+        r.mem = 0;
+        r.err = m.err;
+        r.oom = pack && pack->nomem;  // not the file's fault
+        return r;
+    }
+    r.g = m.g;
+    return r;
+}
+
+// The folder holding path, "." for a bare name.
+static Str blfolder(Str path)
+{
+    Str dir = parentdir(path);
+    return dir.len ? dir : Str(".");
+}
+
+// Delete what an os_write of the pack left when cut short (the process
+// killed): its temporaries, which sit beside it as PACK.HEX.tmp. Only
+// old ones: a fresh one may be another process's, writing the same pack.
+static void blpackclean(Os *os, Arena scratch, Str pack)
+{
+    Str pre = concat(&scratch, basename(pack), ".");
+    Str dir = blfolder(pack);
+    i64 now = os_time(os);
+    for (Dirent *e = os_list(os, &scratch, dir); e; e = e->next) {
+        b32 old = now - e->mtime > (i64)10*60*1000;
+        if (old && !e->isdir && startswith(e->name, pre) && endswith(e->name, ".tmp")) {
+            Arena t    = scratch;
+            Str   file = concat(&t, concat(&t, dir, "/"), e->name);
+            os_remove(os, t, file);
+        }
+    }
+}
+
+// Load the model from its mapped file, its weights packed (gemma.cpp):
+// mapped from the pack beside the file, PATH.pack, if that is this
+// file's, else built, written there, and mapped from it after all. If
+// it can't be written (no room, a read-only folder, another process's
+// mapping of an old pack on Windows) and no other process wrote it
+// meanwhile, or with PROSPERO_BUILTIN_PACK=0, the weights stay in
+// memory, as before packs.
+static BlOpened blopen(Os *os, GmPool *pool, Arena *model, Arena scratch,
+                       Str path, Str file, i32 isa, i32 ctx)
+{
+    if (os_getenv(os, &scratch, "PROSPERO_BUILTIN_PACK") == "0") {
+        return blopenwith(os, pool, model, scratch, file, isa, ctx, 0);
+    }
+    Str source = gmprint(&scratch, file);
+    Str name   = concat(&scratch, path, ".pack");
+
+    Str pk = os_guimap(os, scratch, name);
+    if (pk.len && gmpackok(pk, source)) {
+        GmPack   p = gmpackmapped(pk);
+        BlOpened r = blopenwith(os, pool, model, scratch, file, isa, ctx, &p);
+        if (r.g) {
+            r.pack = pk;
+            return r;
+        } else if (r.oom) {
+            os_guiunmap(os, pk);
+            return r;
+        }
+    }
+    os_guiunmap(os, pk);  // stale, or another model's: rebuilt
+
+    // Built once, in a region laid out as the file, then the file is
+    // mapped and the model loaded from it; the build is let go either way
+    i64     t0 = os_ticks(os);
+    Region *br = os_reserve(os, (iz)4<<30);
+    if (!br) {
+        BlOpened r = {};
+        r.oom = 1;
+        return r;
+    }
+    GmPack   p     = gmpackbuild(br);
+    Arena    built = {};
+    BlOpened r     = blopenwith(os, pool, &built, scratch, file, isa, ctx, &p);
+    if (r.g) {
+        gmpackseal(&p, source);
+        blpackclean(os, scratch, name);
+        i64 room = os_guidiskfree(os, scratch, blfolder(name));
+        if (room<0 || room-p.len>(i64)64<<20) {
+            os_write(os, scratch, name, {p.base, p.len});
+        }
+        built = {};
+        os_release(os, r.mem);
+    }
+    os_release(os, br);
+    if (!r.g) {
+        return r;
+    }
+
+    Str made = os_guimap(os, scratch, name);  // this one's, or another's
+    if (made.len && gmpackok(made, source)) {
+        GmPack q = gmpackmapped(made);
+        r = blopenwith(os, pool, model, scratch, file, isa, ctx, &q);
+        if (r.g) {
+            r.pack = made;
+            Buf b(&scratch, name.len+96);
+            print(&b, "prospero: built-in model: packed its weights in ");
+            print(&b, name);
+            print(&b, " (");
+            print(&b, p.len>>20);
+            print(&b, " MiB, ");
+            print(&b, (os_ticks(os) - t0)/1000);
+            print(&b, " ms)\n");
+            os_print(os, 2, finish(&b));
+            return r;
+        }
+    }
+    os_guiunmap(os, made);
+    Buf b(&scratch, name.len+96);
+    print(&b, "prospero: built-in model: could not write ");
+    print(&b, name);
+    print(&b, ": its weights stay in memory\n");
+    os_print(os, 2, finish(&b));
+    return blopenwith(os, pool, model, scratch, file, isa, ctx, 0);
+}
+
+#if PROSPERO_DEVTOOLS
+// For the dev commands (gmdevload): the model as the window loads it,
+// packed, its regions kept until the process exits.
+static Gemma *bldevopen(Os *os, GmPool *pool, Arena *perm, Arena scratch,
+                        Str path, Str file, i32 isa, i32 ctx, Str *err)
+{
+    Arena   *model = alloc<Arena>(perm);
+    BlOpened m     = blopen(os, pool, model, scratch, path, file, isa, ctx);
+    *err = m.oom ? Str("out of memory") : m.err;
+    return m.g;
+}
+#endif
+
 // Load the model if it isn't yet. Returns why it can't be, or null.
 static Str blload(Builtin *b, BlCall *c, Arena scratch)
 {
@@ -244,19 +401,14 @@ static Str blload(Builtin *b, BlCall *c, Arena scratch)
                          os_guithreadfast);
     }
 
-    Region *mem = os_reserve(os, (iz)4<<30);
-    if (!mem) {
-        os_guiunmap(os, file);
-        return "Out of memory for the built-in model.";
-    }
-    b->model   = newarena(mem);
-    GmLoaded m = gmload(b->pool, &b->model, scratch, file, GM_CONTEXT, isa);
+    BlOpened m = blopen(os, b->pool, &b->model, scratch, b->path, file, isa,
+                        GM_CONTEXT);
     if (!m.g) {
-        os_release(os, mem);
         os_guiunmap(os, file);
-        b->model = {};
-        return concat(&scratch, "The built-in model's file is unusable: ", m.err);
+        return m.oom ? Str("Out of memory for the built-in model.")
+                     : concat(&scratch, "The built-in model's file is unusable: ", m.err);
     }
+    b->pack = m.pack;
     // The file stays mapped: the model reads its tokenizer's text there
     i64 budget = ram ? ram/8 : (i64)1<<30;
     budget  = budget<((i64)2<<30) ? budget : (i64)2<<30;
