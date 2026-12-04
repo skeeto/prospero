@@ -3838,6 +3838,28 @@ def shell_list(t):
     t.check("WHICH=other" in (t.host.read(job) or ""), f"the job's shell: {t.host.read(job)!r}")
 
 
+def narrow(t):
+    """Whether the harness is a 32-bit program (XP's, or 32-bit Arm's),
+    whose limits are smaller (sizeof(iz) == 4), from its ELF or PE
+    header. Mach-O is 64-bit only."""
+    h = t.host
+    if not hasattr(h, "narrowbits"):
+        if isinstance(h, LocalHost):
+            with open(h.prospero, "rb") as f:
+                head = f.read(1024)
+        else:
+            out = h.sh(f"head -c 1024 {shlex.quote(h.prospero)} | base64")
+            head = base64.b64decode("".join(out.split()))
+        if head[:4] == b"\x7fELF":
+            h.narrowbits = head[4] == 1  # ELFCLASS32
+        elif head[:2] == b"MZ":
+            pe = int.from_bytes(head[0x3c:0x40], "little")
+            h.narrowbits = int.from_bytes(head[pe+4:pe+6], "little") == 0x14c  # i386
+        else:
+            h.narrowbits = False
+    return h.narrowbits
+
+
 def builtinconf(t, extra=""):
     """bash (builtin) as the session's shell, with more sections."""
     t.host.write(t.config, t.host.read(t.config) + "[tools]\nshell = builtin\n" + extra)
@@ -19122,7 +19144,7 @@ def an_read_pdf_edge(t):
     """On kind anthropic, a PDF of exactly the 50 pages a request has room
     for goes as a document; one whose pages cannot be counted, or over
     the 16 MiB a document may be, has its text extracted, the head saying
-    why."""
+    why (a 32-bit engine reads no more than that)."""
     t.host.write(t.host.join(t.work, "fifty.pdf"), mkpdf(50))
     nocount = mkpdf(2)
     for s in (b"/Type /Pages ", b"/Type /Page ", b" /Count 2"):
@@ -19141,10 +19163,15 @@ def an_read_pdf_edge(t):
                                "     1\t--- page 1 ---\n     2\tPage 1\n"
                                "     3\t--- page 2 ---\n     4\tPage 2\n" and
             "pdf" not in ends[1], f"nocount {ends[1]}")
-    t.check(ends[2]["text"].startswith("huge.pdf: a PDF, 2 pages, its text extracted, as "
-                                       "it is over the 16 MiB that can be sent as a "
-                                       "document:\n     1\t--- page 1 ---\n") and
-            "pdf" not in ends[2], f"huge {ends[2]['text'][:300]!r}")
+    if narrow(t):
+        # A 32-bit engine reads at most the 16 MiB a document may be
+        t.check(ends[2]["text"].startswith("huge.pdf: a PDF over 16 MiB, too large to read.") and
+                "pdf" not in ends[2], f"huge {ends[2]['text'][:300]!r}")
+    else:
+        t.check(ends[2]["text"].startswith("huge.pdf: a PDF, 2 pages, its text extracted, as "
+                                           "it is over the 16 MiB that can be sent as a "
+                                           "document:\n     1\t--- page 1 ---\n") and
+                "pdf" not in ends[2], f"huge {ends[2]['text'][:300]!r}")
 
 
 @scenario(conf={**AN, "_extra": "[model {model}]\nimage_edge = 1000\n"}, bound=60)

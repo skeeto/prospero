@@ -302,7 +302,9 @@ when the first has none for the platform, or are the executable itself
 when it is built for that platform. The Community Edition carries no
 others: the engines zip that `tools/engines.py --zip` builds unpacks
 into either place. The Professional Edition, from itch.io, has every
-engine built in, so it needs neither. FreeBSD gets Linux's engine, which
+engine built in, so it needs neither. A 32-bit Arm Linux machine, such as a
+Raspberry Pi 1 or Zero, or a later Pi on a 32-bit system, gets an ARMv6
+engine, with no desktop helper. FreeBSD gets Linux's engine, which
 it runs with its Linux binary compatibility on (`sysrc linux_enable=YES`
 and `service linux start`, as root). Connecting deploys one by itself
 when the machine has none, or one of another protocol (`deploy = auto`,

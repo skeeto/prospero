@@ -1711,7 +1711,7 @@ static void testfscmd(Test *t)
         if (ents->type == JSON_ARRAY) {
             iz n = 0, dirs = 0;
             for (Json *d = ents->child; d; d = d->next, n++) {
-                dirs += jsonint(jsonget(d, "dir"), 0);
+                dirs += (iz)jsonint(jsonget(d, "dir"), 0);
             }
             print(&got, " entries=");
             print(&got, n);

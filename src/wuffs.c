@@ -168,10 +168,13 @@ WuffsHead wuffshead(void *state, int32_t kind, uint8_t *data, ptrdiff_t len)
     s->width  = wuffs_base__pixel_config__width(&ic.pixcfg);
     s->height = wuffs_base__pixel_config__height(&ic.pixcfg);
     uint64_t work = workbuflen(s, d);
-    if (s->width>0x7fffffff || s->height>0x7fffffff || work>PTRDIFF_MAX/2) {
+    if (s->width>0x7fffffff || s->height>0x7fffffff) {
         r.err = "#wuffs: too large";
         return r;
     }
+    // More than a 32-bit program can have, for a huge image: kept to a
+    // size the caller can refuse, by its pixels or its memory, as such
+    work = work>PTRDIFF_MAX/2 ? PTRDIFF_MAX/2 : work;
     r.width   = (int32_t)s->width;
     r.height  = (int32_t)s->height;
     r.worklen = (ptrdiff_t)work;

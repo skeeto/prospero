@@ -8,6 +8,8 @@
 #
 #   /opt/musl/bin/x86_64-linux-musl-*    static musl, the Linux engines
 #   /opt/musl/bin/aarch64-linux-musl-*
+#   /opt/musl/bin/arm-linux-musleabihf-*  (ARMv6 and VFPv2: Raspberry
+#                                         Pi 1 and Zero, and later)
 #   /opt/mingw64/bin/x86_64-w64-mingw32-*   the Windows engines
 #   /opt/mingw32/bin/i686-w64-mingw32-*     (the XP engine)
 #   /opt/glibc/bin/x86_64-linux-gnu-*       glibc 2.28, the Linux desktop
@@ -54,6 +56,18 @@ FROM dl AS musl-aarch64
 COPY musl.sh /dl/
 # Cortex-A53 erratum 843419 (Raspberry Pi 3 and others), as Debian does
 RUN sh /dl/musl.sh aarch64-linux-musl /opt/musl --enable-fix-cortex-a53-843419
+
+# 32-bit Arm as Raspbian has it: ARMv6 (the original Raspberry Pi's
+# ARM1176, which is ARMv6KZ, so 64-bit atomics are instructions) with
+# its VFPv2, the hard-float ABI, and Arm code, never Thumb-2 (ARMv7).
+# Static by default, as there is no shared libc: a dynamic link lists
+# -lgcc -lc -lgcc, and Arm's libgcc division calls raise, in libc,
+# which only a static link's group finds (libstdc++'s configure fails)
+FROM dl AS musl-armv6
+COPY musl.sh /dl/
+RUN sh /dl/musl.sh arm-linux-musleabihf /opt/musl \
+        --with-arch=armv6kz --with-fpu=vfp --with-float=hard --with-mode=arm \
+        '--with-specs=%{!static:%{!static-pie:-static}}'
 
 # glibc 2.28 for the desktop helpers: Debian 10's packages (buster),
 # whose hashes come from its signed archive index
@@ -146,6 +160,7 @@ RUN sh /dl/mingw.sh i686-w64-mingw32 /opt/mingw32 \
 FROM base
 COPY --from=musl-x86_64 /opt/musl /opt/musl
 COPY --from=musl-aarch64 /opt/musl /opt/musl
+COPY --from=musl-armv6 /opt/musl /opt/musl
 COPY --from=mingw-x86_64 /opt/mingw64 /opt/mingw64
 COPY --from=mingw-i686 /opt/mingw32 /opt/mingw32
 COPY --from=glibc-x86_64 /opt/glibc /opt/glibc

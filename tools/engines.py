@@ -42,8 +42,10 @@ writes it:
                   which glibc has built in; mDNS (.local) needs the
                   machine's NSS module, which a static program loads
                   only where glibc's version matches
+  linux-armv6     only with --docker: 32-bit Arm (Raspberry Pi 1 and
+                  Zero, and any later Pi on a 32-bit system), static musl
 
-Beside each Linux engine goes its desktop helper,
+Beside each Linux engine except linux-armv6 goes its desktop helper,
 prospero-desktop-VERSION-OS-ARCH, which deploy puts beside the engine
 there: linked dynamically, since it loads the X11 libraries at run
 time, and run once (--version). A Windows engine is its own helper
@@ -77,8 +79,10 @@ IMAGE = "prospero-toolchain"
 # FetchContent sources: as --deps holds them, and as deps/ names them
 DEPS = [("mbedtls-src", "mbedtls"), ("cpp-httplib-src", "cpp-httplib"),
         ("wuffs-src", "wuffs"), ("unabashed-src", "unabashed")]
-PLATFORMS = ["macos-arm64", "linux-aarch64", "linux-x86_64",
+PLATFORMS = ["macos-arm64", "linux-aarch64", "linux-x86_64", "linux-armv6",
              "windows-x86_64", "windows-i686"]
+# Built only in the toolchain image, and with no desktop helper
+DOCKERONLY = ["linux-armv6"]
 
 
 def say(msg):
@@ -207,7 +211,7 @@ def docker(args, ver, plats):
          "sh", "/w/src/tools/toolchain/build.sh", "/w/src", "/w/out", *plats])
     for plat in plats:
         publish(args.out, ver, plat, os.path.join(d, "out", f"{plat}-engine.bin"))
-        if plat.startswith("linux-"):
+        if plat.startswith("linux-") and plat not in DOCKERONLY:
             publish(args.out, ver, plat, os.path.join(d, "out", f"{plat}-desktop.bin"),
                     "desktop")
 
@@ -365,6 +369,11 @@ def main():
             pack(args.out, ver, plats, os.path.join(args.work, "docker", "out", "LICENSES"))
         say(f"done: {args.out}")
         return
+    for p in [p for p in lin if p in DOCKERONLY]:
+        if p in args.platforms:
+            sys.exit(f"engines: {p} is built only with --docker")
+        say(f"leaving out {p}, built only with --docker")
+        lin.remove(p)
     if lin and not args.linux:
         if args.platforms:
             sys.exit("engines: the Linux builds need --linux HOST or $PROSPERO_LINUX_HOST")

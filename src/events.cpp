@@ -608,7 +608,7 @@ static void putcaps(JsonOut *w, b32 host, Str drop = {})
     putkey(w, "caps");
     putarray(w);
     for (iz i = 0; i < countof(capnames); i++) {
-        if (!(capnames[i] == drop)) {
+        if (!drop.len || !(capnames[i] == drop)) {
             putstr(w, capnames[i]);
         }
     }

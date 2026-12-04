@@ -135,7 +135,10 @@ macOS engine on the Mac itself. All are optimized for size:
 
 - the Linux engines link musl statically, so they run with any C
   library, or none, but have no bash (builtin);
-- the Linux desktop helpers need glibc 2.28 or later;
+- the 32-bit Arm engine is ARMv6 with VFPv2 and the hard-float ABI,
+  as Raspbian is, so it runs on every Raspberry Pi;
+- the Linux desktop helpers need glibc 2.28 or later, and there is
+  none for 32-bit Arm, whose Debian glibc is ARMv7;
 - the Windows engines are the same CRT-free programs as above;
 - the macOS engine, for Apple Silicon, needs macOS 11 or later.
 

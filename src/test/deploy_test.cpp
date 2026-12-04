@@ -44,8 +44,12 @@ static void test_deploy(Test *t)
         // cmd.exe with Git's uname on its PATH
         {"MINGW64_NT-10.0-26200 x86_64\r\nWindows_NT\r\n",
          "windows-x86_64 cmd MINGW64_NT-10.0-26200 x86_64"},
+        // 32-bit Arm: one ARMv6 engine for all
+        {"Linux armv6l\n%OS%\n", "linux-armv6 sh Linux armv6l"},
+        {"Linux armv8l\n%OS%\n", "linux-armv6 sh Linux armv8l"},
         // a chatty login, and a machine without an engine anywhere
-        {"Welcome to the machine\nLinux armv7l\n%OS%\n", "linux-armv7l sh Linux armv7l"},
+        {"Welcome to the machine\nLinux armv7l\n%OS%\n", "linux-armv6 sh Linux armv7l"},
+        {"Linux armv5tel\n%OS%\n", "linux-armv5tel sh Linux armv5tel"},
         {"FreeBSD amd64\n%OS%\n", "freebsd-x86_64 sh FreeBSD amd64"},
         // nothing to go by
         {"%OS% %PROCESSOR_ARCHITECTURE% %PROCESSOR_ARCHITEW6432%\n", "none"},

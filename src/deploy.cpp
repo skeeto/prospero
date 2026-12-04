@@ -131,7 +131,7 @@ struct Deployed {
 
 struct Platform {
     Str os;     // linux, macos, windows
-    Str arch;   // x86_64, aarch64 (arm64 on macOS), i686
+    Str arch;   // x86_64, aarch64 (arm64 on macOS), i686, armv6
     Str name;   // OS-ARCH
     Str about;  // what the probe said, for messages
     i32 shell;
@@ -181,12 +181,18 @@ static Platform deployuname(Arena *a, Str sys, Str mach)
     b32 x86 = equalfold(mach, "x86") || equalfold(mach, "i386") ||
               equalfold(mach, "i486") || equalfold(mach, "i586") ||
               equalfold(mach, "i686");
+    // 32-bit Arm, as a 32-bit kernel names it: ARMv6 code runs on all
+    // (a 64-bit kernel says aarch64, and runs the aarch64 engine)
+    b32 a32 = equalfold(mach, "armv6l") || equalfold(mach, "armv7l") ||
+              equalfold(mach, "armv8l");
     if (x64 || (a64 && r.os=="windows")) {
         r.arch = "x86_64";  // Windows on Arm runs x86-64 programs
     } else if (a64) {
         r.arch = r.os=="macos" ? Str("arm64") : Str("aarch64");
     } else if (x86) {
         r.arch = "i686";
+    } else if (a32) {
+        r.arch = "armv6";
     } else {
         Buf b(a, 32);
         for (iz i = 0; i < mach.len; i++) {
@@ -266,6 +272,8 @@ static Str deployself()
     return "linux-aarch64";
     #elif defined(__linux__) && defined(__x86_64__)
     return "linux-x86_64";
+    #elif defined(__linux__) && defined(__arm__)
+    return "linux-armv6";
     #else
     return {};
     #endif

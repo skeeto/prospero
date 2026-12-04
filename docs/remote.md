@@ -161,7 +161,10 @@ built in, used when neither directory has one: it extracts it into the
 state directory's `deploy/engines`, and deploys it from there. `tools/engines.py` builds them: macOS
 arm64, Windows x86-64 and i686, and Linux aarch64 and x86-64 (static,
 in the Docker image with `--docker`, or else on a Linux host given
-with `--linux HOST`, else left out). FreeBSD, for which none is built,
+with `--linux HOST`, else left out), and 32-bit Arm Linux as `armv6`
+(static, only with `--docker`), which every 32-bit Arm kernel from
+ARMv6 up (`armv6l`, `armv7l`, `armv8l`) gets: the original Raspberry
+Pi and later ones on 32-bit systems. FreeBSD, for which none is built,
 gets Linux's engine of its machine, to run under its Linux binary
 compatibility (`linux_enable="YES"`), the engine being static; a deploy
 there that cannot run it says how to turn that on.

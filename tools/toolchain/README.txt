@@ -17,6 +17,8 @@ The engines' version must match the program's.
 engines/
   prospero-engine-VERSION-linux-x86_64        Linux, static
   prospero-engine-VERSION-linux-aarch64
+  prospero-engine-VERSION-linux-armv6         32-bit Arm, ARMv6 and later
+                                              (Raspberry Pi 1 and Zero)
   prospero-desktop-VERSION-linux-x86_64       Linux desktop helpers (Desktop
   prospero-desktop-VERSION-linux-aarch64      control), glibc @GLIBC@ or later
   prospero-engine-VERSION-windows-x86_64.exe  64-bit Windows, x86-64 (and
@@ -27,7 +29,8 @@ engines/
   *.sha256                                    each one's SHA-256, which
                                               deploy checks
 
-A Windows engine is its own desktop helper. A macOS engine gets none:
+A Windows engine is its own desktop helper. A 32-bit Arm engine gets
+none yet. A macOS engine gets none:
 Desktop control there needs privacy permissions that belong to
 Prospero.app. An engine started over ssh on macOS also can't read
 ~/Desktop, ~/Documents or ~/Downloads unless Remote Login has full disk

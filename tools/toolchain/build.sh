@@ -5,10 +5,10 @@
 #   sh build.sh SRC OUT PLATFORM...
 #
 # SRC is a source tree with its FetchContent sources in SRC/deps. OUT
-# gets PLATFORM-engine.bin for each, and PLATFORM-desktop.bin for Linux,
-# checked here: a static engine that runs (under QEMU) and a helper that
-# needs nothing newer than glibc 2.28 for Linux, imports that XP loads
-# for Windows. Any compiler warning fails the build.
+# gets PLATFORM-engine.bin for each, and PLATFORM-desktop.bin for Linux
+# (except linux-armv6), checked here: a static engine that runs (under
+# QEMU) and a helper that needs nothing newer than glibc 2.28 for Linux,
+# imports that XP loads for Windows. Any compiler warning fails the build.
 set -eu
 src=$1
 out=$2
@@ -67,6 +67,21 @@ for plat; do
         fi
         QEMU_LD_PREFIX=/opt/glibc/$arch-linux-gnu qemu-$arch $exe --version
         cp $exe $out/$plat-desktop.bin
+        ;;
+    linux-armv6)
+        # The engine alone: Debian's armhf glibc, which the helpers link
+        # against, is ARMv7 (its startup files are Thumb-2)
+        tc=-DCMAKE_TOOLCHAIN_FILE=$src/cmake/Toolchain-Linux-cross.cmake
+        build $plat prospero $tc -DPROSPERO_TARGET=arm-linux-musleabihf -DPROSPERO_STATIC=ON
+        exe=/tmp/build-$plat-prospero/prospero
+        if file $exe | grep -qv 'statically linked'; then
+            echo "build.sh: $plat: the engine is not static" >&2
+            exit 1
+        fi
+        # On the original Raspberry Pi's CPU, which faults on anything
+        # newer than ARMv6
+        qemu-arm -cpu arm1176 $exe --version
+        cp $exe $out/$plat-engine.bin
         ;;
     windows-x86_64|windows-i686)
         tc=Toolchain-Mingw64.cmake
