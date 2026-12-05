@@ -2563,7 +2563,9 @@ def sc_edit_hashline(model, n, req):
 # plan again with the user's note. It decides from the last message, and
 # the call before it, so that one script serves every turn.
 
-PLAN_FILE = re.compile(r"(?:plan file, |plan to |stays in )(\S+?plan\.md)")
+# An absolute path, which may have spaces (XP's "Documents and Settings")
+PLAN_FILE = re.compile(r"(?:plan file, |plan to |stays in )"
+                       r"((?:[A-Za-z]:)?[/\\][^\n]*?plan\.md)")
 
 
 def plan_path(req):

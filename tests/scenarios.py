@@ -51,7 +51,9 @@ import tempfile
 import threading
 import time
 import traceback
+import urllib.error
 import urllib.parse
+import urllib.request
 import zlib
 
 sys.dont_write_bytecode = True
@@ -401,6 +403,12 @@ class XpHost(SshHost):
             sets += f'PATH={shlex.quote(self.binpath)}";$PATH" '
         cmd = (f"cd {shlex.quote(cwd)} && {sets}{shlex.quote(self.exe)} " +
                " ".join(shlex.quote(a) for a in args))
+        if len(cmd.encode()) > 3000:
+            # skeeto/sshd cuts an exec's command line at 4 KiB, so a long
+            # one (a prompt of JSON, as read_pdf_more's) goes in a script
+            script = f"{self.root}/cmd-{random.randrange(1 << 32):08x}.sh"
+            self.write(script, cmd + "\n")
+            cmd = f"exec sh {shlex.quote(script)}"
         return subprocess.Popen(
             ["ssh", "-o", "ConnectTimeout=30", self.host, cmd],
             stdin=subprocess.PIPE if stdin else subprocess.DEVNULL,
@@ -2290,10 +2298,15 @@ def file_links(t):
     finally:
         rc = h.close()
     t.check(rc == 0, f"headless exit {rc}")
-    # Then the Run blocks' bullet, read_terminal being offered
-    t.check(bullet in shown and "around a path with spaces.\n- When the user must run" in shown
-            and "Run everything else yourself.\n\nWorking directory: " in shown,
-            f"attended: {shown[:1200]!r}")
+    # Then the Run blocks' bullet, read_terminal being offered: not on
+    # XP, which has no terminals (no ConPTY before Windows 10 1809)
+    if isinstance(t.host, XpHost):
+        t.check(bullet in shown and "around a path with spaces.\n\nWorking directory: " in shown,
+                f"attended, no terminals: {shown[:1200]!r}")
+    else:
+        t.check(bullet in shown and "around a path with spaces.\n- When the user must run" in shown
+                and "Run everything else yourself.\n\nWorking directory: " in shown,
+                f"attended: {shown[:1200]!r}")
     kid = fake_provider.system_of(t.requests(t.model2)[0]["body"])
     t.check(bullet in kid, f"its subagent: {kid[:1200]!r}")
     t.check(bullet not in alone, "unattended")
@@ -2737,6 +2750,9 @@ def powershell(t):
     if not t.host.windows:
         t.note("Windows only")
         return
+    if isinstance(t.host, XpHost):
+        raise Skip("no PowerShell on XP, an optional install there (shell = powershell "
+                   "not found is as auto)")
     r = t.run(timeout=60)
     t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
     ends = [e["text"] for e in r.all("tool.end")]
@@ -9712,9 +9728,39 @@ def cgenv(t):
 
 
 def cgfiles(t):
-    d = os.path.join(t.state, "endpoints", "auth")
-    names = sorted(os.listdir(d)) if os.path.isdir(d) else []
-    return [os.path.join(d, n) for n in names]
+    d = t.host.join(t.state, "endpoints", "auth")
+    if isinstance(t.host, LocalHost):
+        names = sorted(os.listdir(d)) if os.path.isdir(d) else []
+    else:
+        q = shlex.quote(d)
+        names = sorted(t.host.sh(f"if [ -d {q} ]; then ls -A {q}; fi").split())
+    return [t.host.join(d, n) for n in names]
+
+
+def cgkept(t, path):
+    return json.loads(t.host.read(path))
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kw):
+        return None
+
+
+def hostcallback(t, url):
+    """A browser's visit to url, which redirects to the harness's loopback
+    callback, from a remote host: the redirect read here, and the callback
+    asked for over there, where its address leads, by busybox's nc (its
+    wget hangs on XP)."""
+    try:
+        urllib.request.build_opener(NoRedirect).open(url, timeout=10).read()
+        t.check(False, f"no redirect from {url}")
+        return
+    except urllib.error.HTTPError as e:
+        loc = e.headers.get("Location", "")
+    u = urllib.parse.urlsplit(loc)
+    get = shlex.quote(f"GET {u.path}?{u.query} HTTP/1.0")
+    t.host.sh(f"printf '%s\\r\\nHost: %s\\r\\n\\r\\n' {get} {shlex.quote(u.netloc)} | "
+              f"timeout 20 nc {shlex.quote(u.hostname)} {u.port} >/dev/null", check=False)
 
 
 def cgsignin(t):
@@ -9730,8 +9776,11 @@ def cgsignin(t):
         for line in p.stdout:
             out.append(line)
             m = re.search(r"(https?://\S+/oauth/authorize\?\S+)", line)
-            if m:
+            if m and isinstance(t.host, LocalHost):
                 urllib.request.urlopen(m.group(1), timeout=10).read()
+                break
+            elif m:
+                hostcallback(t, m.group(1))
                 break
         rest, err = p.communicate()
     finally:
@@ -9751,11 +9800,10 @@ def cgcalls(t):
                 if "_call" in e and e.get("model") == t.model]
 
 
-def cgedit(path, **kv):
-    keep = json.loads(open(path).read())
+def cgedit(t, path, **kv):
+    keep = cgkept(t, path)
     keep.update(kv)
-    with open(path, "w") as f:
-        f.write(json.dumps(keep))
+    t.host.write(path, json.dumps(keep))
     return keep
 
 
@@ -9767,10 +9815,10 @@ def cg_signin(t):
     Codex headers, and the backend's listing read; signed out, a turn
     ends before any request, saying how to sign in."""
     path = cgsignin(t)
-    if os.name != "nt":
+    if isinstance(t.host, LocalHost) and not t.host.windows:
         mode = os.stat(path).st_mode & 0o777
         t.check(mode == 0o600, f"privately: {oct(mode)}")
-    keep = json.loads(open(path).read())
+    keep = cgkept(t, path)
     t.check(keep.get("account_id") == "acct-fake" and keep.get("email") == "me@example.com" and
             keep.get("plan") == "plus" and keep.get("refresh_token", "").startswith("rt-") and
             keep.get("expires_at", 0) > time.time(), f"kept {keep}")
@@ -9818,12 +9866,12 @@ def cg_refresh(t):
     no cost, once; the refresh tokens rotate, and the file keeps the
     account a refresh did not name again."""
     path = cgsignin(t)
-    first = cgedit(path, expires_at=int(time.time()) - 10)
+    first = cgedit(t, path, expires_at=int(time.time()) - 10)
     r = t.run(env=cgenv(t))
     t.check(r.rc == 0 and r.text() == "Hello! This is a plain answer.",
             f"exit {r.rc}: {r.last('turn.end')} {r.stderr}")
     t.check(not r.all("retry"), f"no retries {r.all('retry')}")
-    second = json.loads(open(path).read())
+    second = cgkept(t, path)
     t.check(second["access_token"] != first["access_token"] and
             second["refresh_token"] != first["refresh_token"] and
             second.get("account_id") == "acct-fake" and second.get("email") == "me@example.com",
@@ -9842,7 +9890,7 @@ def cg_refresh(t):
             f"exit {r.rc}: {r.last('turn.end')} {r.stderr}")
     rt = r.all("retry")
     t.check(len(rt) == 1 and "refreshed" in rt[0].get("msg", ""), f"one retry {rt}")
-    third = json.loads(open(path).read())
+    third = cgkept(t, path)
     t.check(third["access_token"] != second["access_token"], "refreshed again")
     calls = cgcalls(t)
     t.check([c["auth"] is None for c in calls[-2:]] == [False, True], f"calls {calls[-2:]}")
@@ -9853,7 +9901,7 @@ def cg_refused(t):
     """A refresh the issuer refuses forgets the tokens, and the turn ends
     saying to sign in again, with no model call made."""
     path = cgsignin(t)
-    keep = cgedit(path, expires_at=int(time.time()) - 10)
+    keep = cgedit(t, path, expires_at=int(time.time()) - 10)
     fake_provider.cg_revoke(access=keep["access_token"], refresh=keep["refresh_token"])
     n = len(cgcalls(t))
     r = t.run(env=cgenv(t))
@@ -9930,10 +9978,10 @@ def cp_signin(t):
     the account's API; signed out, a turn ends before any request."""
     out, path = cpsignin(t)
     t.check("visit this in any browser" in out and "FAKE-" in out, f"told {out}")
-    if os.name != "nt":
+    if isinstance(t.host, LocalHost) and not t.host.windows:
         mode = os.stat(path).st_mode & 0o777
         t.check(mode == 0o600, f"privately: {oct(mode)}")
-    keep = json.loads(open(path).read())
+    keep = cgkept(t, path)
     t.check(keep.get("login") == "me" and keep.get("plan") == "individual" and
             keep.get("client_id") == fake_provider.CP_CLIENT and
             keep.get("api") == "https://api.example.invalid" and
@@ -10050,7 +10098,7 @@ def cp_clientid(t):
     kept apart: without it, the endpoint is not signed in. [endpoint]
     integration_id goes with each request, the listing's too."""
     out, path = cpsignin(t)
-    keep = json.loads(open(path).read())
+    keep = cgkept(t, path)
     dev = [e for e in cplog(t, "_device")
            if e.get("device_code") == keep.get("access_token", "")[4:]]
     t.check(dev and dev[-1].get("client_id") == fake_provider.CP_OTHER, f"asked as {dev[-1:]}")
@@ -10339,36 +10387,42 @@ def sessions_root(t):
     linked worktree its main checkout; a submodule is a project of its
     own, and a folder in no repository is its own. Given as its real
     path, and sent only when that differs from the cwd."""
+    host = t.host
     main = os.path.join(t.work, "main")
-    os.makedirs(os.path.join(main, ".git", "worktrees", "wt"))
-    os.makedirs(os.path.join(main, ".git", "modules", "sub"))
-    os.makedirs(os.path.join(main, "src", "deep"))
-    with open(os.path.join(main, ".git", "worktrees", "wt", "commondir"), "w") as f:
-        f.write("../..\n")
+    host.mkdir(os.path.join(main, ".git", "worktrees", "wt"))
+    host.mkdir(os.path.join(main, ".git", "modules", "sub"))
+    host.mkdir(os.path.join(main, "src", "deep"))
+    host.write(os.path.join(main, ".git", "worktrees", "wt", "commondir"), "../..\n")
     wt = os.path.join(t.work, "linked")
-    os.makedirs(os.path.join(wt, "lib"))
-    with open(os.path.join(wt, ".git"), "w") as f:
-        f.write("gitdir: " + os.path.join(main, ".git", "worktrees", "wt") + "\n")
+    host.mkdir(os.path.join(wt, "lib"))
+    host.write(os.path.join(wt, ".git"),
+               "gitdir: " + os.path.join(main, ".git", "worktrees", "wt") + "\n")
     sub = os.path.join(main, "sub")
-    os.makedirs(sub)
-    with open(os.path.join(sub, ".git"), "w") as f:
-        f.write("gitdir: ../.git/modules/sub\n")
+    host.mkdir(sub)
+    host.write(os.path.join(sub, ".git"), "gitdir: ../.git/modules/sub\n")
     plain = os.path.join(t.work, "plain")
-    os.makedirs(plain)
+    host.mkdir(plain)
     h = t.headless()
     try:
         want = {}
         for cwd, root in ((main, main), (os.path.join(main, "src", "deep"), main),
                           (os.path.join(wt, "lib"), main), (sub, sub), (plain, plain)):
             sid = h.call("new", cwd=cwd, model=t.model, endpoint="fake")["sid"]
-            want[sid] = (cwd, os.path.realpath(root))
+            want[sid] = (cwd, os.path.realpath(root) if isinstance(host, LocalHost) else root)
         # The folder each groups under, its root or else its cwd, one
         # spelling for one project: on Windows a cwd given with mixed
         # separators is still the folder its subfolders' sessions name.
+        # Over ssh its real path is the engine's alone (on XP, with long
+        # names for the TMP's short ones), so its end within the run's.
         for sid, (cwd, root) in want.items():
             en = listentry(h, sid)
             got = en and (en.get("root") or en.get("cwd"))
-            t.check(got == root, f"{cwd}: folder {got}, want {root}")
+            if isinstance(host, LocalHost):
+                t.check(got == root, f"{cwd}: folder {got}, want {root}")
+            else:
+                end = root[len(t.base):].lower()
+                t.check(got and got.replace("\\", "/").lower().endswith(end),
+                        f"{cwd}: folder {got}, want {root}")
             t.check(not en or en.get("root") != en.get("cwd"), f"{cwd}: root sent as its cwd")
     finally:
         rc = h.close()
@@ -12597,14 +12651,17 @@ def dir_listing(t):
         target = t.host.join(t.base, "elsewhere")
         t.host.mkdir(target)
         win = lambda p: p.replace("/", "\\")
+        # XP has no mklink (Vista on), so no junctions there
+        xp = isinstance(t.host, XpHost)
         for name, to in [("linked", target), ("lost", t.host.join(t.base, "missing"))]:
             link, to = win(t.host.join(base, name)), win(to)
             if isinstance(t.host, LocalHost):
                 subprocess.run(["cmd", "/c", "mklink", "/J", link, to], check=True,
                                stdout=subprocess.DEVNULL)
-            else:
+            elif not xp:
                 t.host.sh(f'cmd /c mklink /J "{link}" "{to}"')
-        want.update(linked=1)
+        if not xp:
+            want.update(linked=1)
     big = t.host.join(t.base, "big")
     t.host.bulk(big, {f"f{i:04}": "" for i in range(2001)})
     t.host.mkdir(t.host.join(big, "sub"))
@@ -19174,7 +19231,10 @@ def an_read_pdf_edge(t):
                 "pdf" not in ends[2], f"huge {ends[2]['text'][:300]!r}")
 
 
-@scenario(conf={**AN, "_extra": "[model {model}]\nimage_edge = 1000\n"}, bound=60)
+# A first byte timeout past the time its requests (9 and 28 MB) take to
+# send over XP's Wi-Fi, about 1 MB/s, as the watchdog counts from the start
+@scenario(conf={**AN, "first_byte_timeout": 120,
+                "_extra": "[model {model}]\nimage_edge = 1000\n"}, bound=90)
 def an_read_pdf_reqbytes(t):
     """A request carries at most 20 MiB of PDFs and PDF images together,
     within the API's 32 MB of base64: a 14 MiB document read after seven
@@ -23079,6 +23139,8 @@ def read_terminal_off(t):
 def read_terminal_replay(t):
     """A session offered read_terminal keeps it when it opens again, and
     one born without it (unattended) never gains it."""
+    if isinstance(t.host, XpHost):
+        raise Skip("no ConPTY before Windows 10 1809 (term_refused)")
     h = t.headless()
     try:
         sid = readsession(t, h)
@@ -24072,6 +24134,8 @@ def term_wait(t):
     it went; a tab with nothing running has nothing to wait for; in a
     shell that marks no commands, it waits for the terminal's program
     to end."""
+    if isinstance(t.host, XpHost):
+        raise Skip("no ConPTY before Windows 10 1809 (term_refused)")
     env = {}
     if t.host.windows:
         shell = "powershell"
@@ -24151,6 +24215,8 @@ def term_marks_pwsh(t):
     Run typed there is told to the agent with its exit code."""
     if not t.host.windows:
         raise Skip("Windows only (term_marks_bash, term_marks_zsh on POSIX)")
+    if isinstance(t.host, XpHost):
+        raise Skip("no ConPTY before Windows 10 1809 (term_refused)")
     h = t.headless()
     try:
         # As the window opens a tab for a PowerShell block, the session's
@@ -24438,6 +24504,8 @@ def term_run_fish(t):
 def term_run_refused(t):
     """term.open refuses a run that may not run: with edit, a language no
     shell here runs, cmd's off Windows, an invisible character, too long."""
+    if isinstance(t.host, XpHost):
+        raise Skip("no ConPTY before Windows 10 1809 (term_refused)")
     h = t.headless()
     try:
         sid = termsession(t, h)
@@ -24473,6 +24541,8 @@ def term_run_windows(t):
     native exit code, shown first, and Read-Host reads what is typed."""
     if not t.host.windows:
         raise Skip("Windows only (term_run on POSIX)")
+    if isinstance(t.host, XpHost):
+        raise Skip("no ConPTY before Windows 10 1809 (term_refused)")
     t.host.write(t.host.join(t.work, "planted.cmd"), "@echo PLANTED-RAN\r\n")
     h = t.headless(env={"RUNVAR": "val"})
     try:
