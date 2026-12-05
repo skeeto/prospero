@@ -3038,6 +3038,12 @@ static void drawterm(Gui *g)
     GuiSession  *s   = g->sess ? termroot(g, g->sess) : 0;
     ImGuiWindow *win = ImGui::GetCurrentWindow();
     ImGuiID      id  = win->GetID("##grid");
+    // Its dock tab picked, by a click or the keyboard: brought forward
+    // from behind another tab (drawn last frame, so not the pane newly
+    // shown) and given the focus, which a layout, a launch or a
+    // neighbour closed doesn't give it
+    b32 picked = win->Appearing && win->WasActive &&
+                 ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows);
     g->termid        = id;
     g->termfocused   = 0;
     g->termwaitshown = 0;
@@ -3190,6 +3196,10 @@ static void drawterm(Gui *g)
     // rest focus it at once, as before, lest the grid take the active ID
     // frames later, when a click meant for another item can't hover it
     g->termnavgo |= c.NavActivateId == id;
+    // The front tab's shell takes the keyboard when the pane's dock tab
+    // is picked, as for Ctrl+`, once that Enter is up too; a tab with no
+    // shell returned above, so none starts
+    g->termnavgo |= picked;
     b32 keyup = !ImGui::IsKeyDown(ImGuiKey_Enter) && !ImGui::IsKeyDown(ImGuiKey_KeypadEnter) &&
                 !ImGui::IsKeyDown(ImGuiKey_Space);
     // Focused so, or by a click off the scrollbar (a11y: not uiclicked,

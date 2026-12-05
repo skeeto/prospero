@@ -15639,6 +15639,7 @@ enum : i32 {
     T_SPLITTER,    // the dock splitter between the columns
     T_HELPTAB,
     T_TRANSCRIPTTAB,
+    T_TERMINALTAB,
     T_BELOW,       // below the transcript's bottom edge
     T_COPYITEM,    // "Copy" in the transcript's context menu
     T_NEWBTN,      // the Session menu's "New session..."
@@ -23302,6 +23303,14 @@ static DriveOp termops[] = {
     {OP_SHOT, 0, 0, 0, 300, "terminal-compact"},
     CTRLKEY(GKEY_GRAVE, 500),
     {OP_CHECK, CHK_TERMHOME, 2, 0, 0, "Prompt"},
+    // Its dock tab clicked gives its shell the keyboard, as Ctrl+` does
+    {OP_MOVE, T_TERMINALTAB, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_TERMHOME, 2, 0, 0, "Terminal"},
+    {OP_CHECK, CHK_TERMFOCUS, 0, 0, 0, ""},
+    CTRLKEY(GKEY_GRAVE, 500),
+    {OP_CHECK, CHK_TERMHOME, 2, 0, 0, "Prompt"},
     LAYOUT("Focus"),
     {OP_CHECK, CHK_PANECLOSED, 0, 0, 0, "Terminal"},
     CTRLKEY(GKEY_GRAVE, 500),
@@ -26504,6 +26513,7 @@ static ImVec2 targetpos(Gui *g, Arena scratch, i32 t)
     case T_HOSTSTAB:      return tabcenter("Hosts");
     case T_HELPTAB:       return tabcenter("Help");
     case T_TRANSCRIPTTAB: return tabcenter("Transcript");
+    case T_TERMINALTAB:   return tabcenter("Terminal");
     case T_SETTINGSTAB:   return tabcenter("Settings");
     case T_JOBSTAB:       return tabcenter("Jobs");
     case T_LOGTAB:        return tabcenter("Log");
