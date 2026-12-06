@@ -7544,12 +7544,31 @@ static Str shellguardfile(Session *s, Arena *a)
     BashGuard bg   = {};
     bg.g    = s->guard;
     bg.mode = planning(s) ? BASHG_PLAN : bypassing(s) ? BASHG_BYPASS : BASHG_BUILD;
-    // A subagent reads its ancestors' plan files, unless denied, as the
-    // read tool does (ancestorplan): each a read-only root of its own
+    if (e->statedir.len) {
+        bg.statelex  = normpath(&t, s->guard.cwd, e->statedir, win);
+        bg.statereal = realpathof(os, &t, bg.statelex, win);
+    }
+    // Inside the state directory, Prospero's own, only the session's
+    // roots there remain: its working directory (No folder), its
+    // records and its memory, never a grant (bashguardhidden)
+    Str own[] = {s->cwd, s->dir, s->memdir};
     Slice<GuardRoot> roots = {};
     for (iz i = 0; i < s->guard.roots.len; i++) {
-        roots = push(&t, roots, s->guard.roots[i]);
+        GuardRoot r    = s->guard.roots[i];
+        b32       keep = !bg.statereal.len || !within(bg.statereal, r.real, win);
+        for (iz k = 0; !keep && k < countof(own); k++) {
+            if (own[k].len) {
+                Str lex  = normpath(&t, s->guard.cwd, own[k], win);
+                Str real = realpathof(os, &t, lex, win);
+                keep = r.lex==lex || (real.data && r.real==real);
+            }
+        }
+        if (keep) {
+            roots = push(&t, roots, r);
+        }
     }
+    // A subagent reads its ancestors' plan files, unless denied, as the
+    // read tool does (ancestorplan): each a read-only root of its own
     Session *p = s;
     for (i32 n = 0; p->parent && n<=TASK_DEPTH; n++) {
         p = p->parent;
@@ -7574,9 +7593,9 @@ static Str shellguardfile(Session *s, Arena *a)
             bg.config = push(&t, bg.config, cfgreal(s, &t, c->watch[i]));
         }
     }
-    if (e->statedir.len) {
-        bg.statelex  = normpath(&t, s->guard.cwd, e->statedir, win);
-        bg.statereal = realpathof(os, &t, bg.statelex, win);
+    for (iz i = 0; c && i < c->keys.len; i++) {
+        Str real = realpathof(os, &t, c->keys[i], win);
+        bg.keys = push(&t, bg.keys, real.data ? real : c->keys[i]);
     }
     bg.planfile = s->planfile;
     if (s->scratch.len) {

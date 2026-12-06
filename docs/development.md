@@ -117,9 +117,17 @@ permission. The engine writes it to `out/shell.guard` for each of the
 agent's runs, foreground and background, replaced whole each time: the
 mode (build, plan or bypass), the guard's roots and holes already
 resolved, the configuration's files, the state directory, the plan
-file and the scratch directory, NUL-separated (`bashguard.cpp`'s head
-gives the layout). Each ancestor session's plan file, which a subagent
-may read, travels among the roots as a hidden read-only root. The
+file, the scratch directory and the files of the configuration's
+`file:` secrets, NUL-separated (`bashguard.cpp`'s head gives the
+layout). Each ancestor session's plan file, which a subagent may read,
+travels among the roots as a hidden read-only root. Prospero's state
+is refused in every mode for reads, writes, `cd` and globs
+(`bashguardhidden`): the state directory, but for the roots inside it,
+which are only the session's own (its records, a No folder working
+directory, memory, plan files), as the engine leaves out any grant
+there, and the secrets' files. In Bypass, where a read is otherwise
+judged with no lookups, only one naming the state directory is
+resolved. The
 library says what each access is for (`ub_access.why`, unabashed
 0.10.0), and `bashguardclass` sorts them: outside Bypass, a content
 read (redirections, `source`, `BASH_ENV`), the directory a `cd`

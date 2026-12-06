@@ -25,12 +25,20 @@
 // agent to them. Programs the script runs are not held: they open what
 // they like.
 //
+// Prospero's own state, the state directory but for what the session
+// may reach there (the session's records, plan files and memory, read;
+// a No folder working directory), and the files its configuration's
+// file:PATH secrets name, are refused in every mode, for reads, writes,
+// cd and globs: what is there steers Prospero itself (its socket, its
+// approvals, its credentials). The engine leaves out of the file any
+// grant inside the state directory, so only those roots remain there.
+//
 // The file, NUL-separated: a version line, then "mode" (build, plan or
 // bypass), "cwd", "home", "win" (0 or 1), "roots" with a count and
 // that many lex, real and kind ("r" for reads only, else "w"), "holes"
 // likewise with lex, real and deny (0 or 1), "config" with a count of
 // real paths, "state" lex and real, "plan" the plan file, "scratch"
-// lex and real, and "end". Roots and holes travel resolved, so reading
+// lex and real, "keys" with a count of real paths, and "end". Roots and holes travel resolved, so reading
 // one needs no look at the file system.
 
 enum : i32 {
@@ -48,10 +56,11 @@ struct BashGuard {
     Str        planfile;    // normalized, absolute; empty: none
     Str        scratchlex;  // the session's scratch directory
     Str        scratchreal;
+    Slice<Str> keys;        // the files of file:PATH secrets, real paths
     b32        ok;
 };
 
-static Str const bashguardmagic = "prospero-bash-guard 1";
+static Str const bashguardmagic = "prospero-bash-guard 2";
 
 static void bashguardroots(Buf *b, Str key, Slice<GuardRoot> rs, b32 holes)
 {
@@ -98,6 +107,12 @@ static Str bashguardencode(Arena *a, BashGuard *bg)
     bashfield(&b, "scratch");
     bashfield(&b, bg->scratchlex);
     bashfield(&b, bg->scratchreal);
+    bashfield(&b, "keys");
+    print(&b, (i64)bg->keys.len);
+    putbyte(&b, 0);
+    for (iz i = 0; i < bg->keys.len; i++) {
+        bashfield(&b, bg->keys[i]);
+    }
     bashfield(&b, "end");
     return finish(&b);
 }
@@ -168,6 +183,12 @@ static BashGuard bashguarddecode(Arena *a, Str data)
     if (bashnext(&in, &bad) != "scratch")      return r;
     g.scratchlex  = bashnext(&in, &bad);
     g.scratchreal = bashnext(&in, &bad);
+    if (bashnext(&in, &bad) != "keys")         return r;
+    n = parseint(bashnext(&in, &bad));
+    if (bad || !n.ok || n.val<0 || n.val>in.len) return r;
+    for (i64 i = 0; i < n.val; i++) {
+        g.keys = push(a, g.keys, bashnext(&in, &bad));
+    }
     if (bashnext(&in, &bad)!="end" || bad || in.len || !g.g.cwd.len) return r;
     g.ok = 1;
     return g;
@@ -238,7 +259,7 @@ enum : i32 {
     BASHG_OUTSIDE,  // a write outside the workspace and the grants
     BASHG_CONFIG,   // Prospero's configuration
     BASHG_PLANNED,  // plan mode
-    BASHG_STATE,    // Bypass mode, under the state directory
+    BASHG_HIDDEN,   // Prospero's own state, or a secret's file
     BASHG_UNREAD,   // a read outside the workspace and the grants
     BASHG_LINKOUT,  // a read through a link leading out of them
     BASHG_FAR,      // Windows: a device, stream or network path
@@ -283,12 +304,7 @@ static i32 bashguarddecide(BashGuard *bg, i32 op, Str lex, Str real, b32 inside,
     }
     switch (bg->mode) {
     case BASHG_BYPASS:
-        if (!inside && !plan &&
-                ((bg->statelex.len && within(bg->statelex, lex, win)) ||
-                 (bg->statereal.len && real.data && within(bg->statereal, real, win)))) {
-            return BASHG_STATE;
-        }
-        return BASHG_ALLOW;
+        return BASHG_ALLOW;  // but Prospero's state (bashguardhidden)
     case BASHG_PLAN:
         if (plan) {
             return BASHG_ALLOW;
@@ -319,8 +335,9 @@ static Str bashguardwhy(i32 r)
         return "Prospero's configuration; change it with the file tools, which ask the user";
     case BASHG_PLANNED:
         return "plan mode is on: only the plan file and your scratch files may change";
-    case BASHG_STATE:
-        return "in Prospero's state directory, which Bypass mode keeps closed";
+    case BASHG_HIDDEN:
+        return "Prospero's own state, or a secret of its configuration: no command "
+               "may read or change it; continue without it";
     case BASHG_UNREAD:
         return "outside your workspace; read it with the read tool, which asks the "
                "user; once they always allow its folder, commands can read it too";
@@ -440,22 +457,84 @@ static b32 bashguardown(BashGuard *bg, Slice<Str> env)
     return 1;
 }
 
+// Whether a path, lexically (absolute and normalized), names the state
+// directory or a secret's file: a look with no lookups, for an access
+// otherwise judged without any (a read, cd or glob in Bypass).
+static b32 bashguardnear(BashGuard *bg, Str lex)
+{
+    b32 win = bg->g.win;
+    if ((bg->statelex.len && within(bg->statelex, lex, win)) ||
+            (bg->statereal.len && within(bg->statereal, lex, win))) {
+        return 1;
+    }
+    for (iz i = 0; i < bg->keys.len; i++) {
+        if (bashguardsame(bg->keys[i], lex, win)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// Whether an access of kind op (READ, WRITE, ENTER or LIST) reaches
+// Prospero's own state: a secret's file, or the state directory but for
+// the plan file and the roots inside it (the session's records, plan
+// files and memory for reads, a No folder working directory), lex the
+// path as the kernel takes it and real its real path, if known.
+static b32 bashguardhidden(BashGuard *bg, i32 op, Str lex, Str real)
+{
+    b32 win = bg->g.win;
+    for (iz i = 0; i < bg->keys.len; i++) {
+        if (bashguardsame(bg->keys[i], lex, win) ||
+                (real.data && bashguardsame(bg->keys[i], real, win))) {
+            return 1;
+        }
+    }
+    b32 in = (bg->statelex.len && within(bg->statelex, lex, win)) ||
+             (bg->statereal.len && within(bg->statereal, lex, win)) ||
+             (bg->statereal.len && real.data && within(bg->statereal, real, win));
+    if (!in) {
+        return 0;
+    } else if (bashguardsame(bg->planfile, lex, win) ||
+               (real.data && bashguardsame(bg->planfile, real, win))) {
+        return 0;  // judged as the plan file, by mode
+    }
+    b32 read = op != BASHG_WRITE;
+    for (iz i = 0; i < bg->g.roots.len; i++) {
+        GuardRoot *t = &bg->g.roots[i];
+        if ((t->read && !read) || !bg->statereal.len ||
+                !within(bg->statereal, t->real, win)) {
+            continue;
+        }
+        if (real.data ? within(t->real, real, win)
+                      : within(t->lex, lex, win) || within(t->real, lex, win)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 // The hook's question: an access of kind op to path, as the library
 // names it (absolute; Windows: native with forward slashes). Without
 // the user's denies, only what is held (a write, and outside Bypass a
-// read, a cd or a glob) needs a look at the file system, so a PATH
-// search or a test costs nothing.
+// read, a cd or a glob, or in Bypass one naming the state directory)
+// needs a look at the file system: a stat, as a PATH search, a test or
+// cd's probe of each candidate makes (BASHG_LOOK), never does.
 static i32 bashguardcheck(Os *os, Arena scratch, BashGuard *bg, i32 op, Str path)
 {
     Guard *g      = &bg->g;
     b32    bypass = bg->mode == BASHG_BYPASS;
-    b32    held   = op==BASHG_WRITE ||
-                    ((op==BASHG_READ || op==BASHG_ENTER || op==BASHG_LIST) && !bypass);
+    b32    hide   = op==BASHG_READ || op==BASHG_WRITE || op==BASHG_ENTER || op==BASHG_LIST;
+    b32    held   = op==BASHG_WRITE || (hide && !bypass);
     if (g->win && bashguardwindev(path)) {
         return BASHG_ALLOW;
     } else if (g->win && bashguardfar(path)) {
         return BASHG_FAR;
-    } else if (!held && !guardhasdeny(g)) {
+    }
+    if (hide && !held && !cut(path, 0).ok) {
+        // Bypass: Prospero's state by name alone, keeping reads free
+        held = bashguardnear(bg, normpath(&scratch, g->cwd, path, g->win));
+    }
+    if (!held && !guardhasdeny(g)) {
         return BASHG_ALLOW;
     } else if (!path.len || cut(path, 0).ok) {
         return op==BASHG_WRITE ? BASHG_OUTSIDE : op==BASHG_READ  ? BASHG_UNREAD  :
@@ -488,17 +567,24 @@ static i32 bashguardcheck(Os *os, Arena scratch, BashGuard *bg, i32 op, Str path
         Str at = gp.real.data ? gp.real : lex;
         device = os_stat(os, scratch, at).type == STAT_OTHER;
     }
-    if (!device && !gp.inside && !gp.real.data && (op==BASHG_WRITE || op==BASHG_READ) && held) {
+    if (!device && !gp.inside && !gp.real.data && held &&
+            (op==BASHG_WRITE || op==BASHG_READ || bashguardnear(bg, lex))) {
         gp.real = realpathof(os, &scratch, lex, g->win);  // the config, the plan file
     }
     i32 r = bashguarddecide(bg, op, lex, gp.real, gp.inside, gp.diverged, gp.deny, device);
+    if (r!=BASHG_DENIED && hide && bashguardhidden(bg, op, lex, gp.real)) {
+        r = BASHG_HIDDEN;
+    }
     // A glob that names a place outside fails, saying why (UB_LOUD), but
     // one that meets a deny, a link out or another session's worktree
     // inside the workspace, as */x or ** may, passes it by, as it always
-    // has; so does a search (PATH, source's, CDPATH) or a test meeting a
-    // deny, which UB_LOUD would otherwise stop there
+    // has, and so does one that meets Prospero's state; so does source's
+    // PATH search, a CDPATH search or a test meeting a deny, which
+    // UB_LOUD would otherwise stop there (a command's PATH lookup skips a
+    // refused candidate either way)
     if ((op==BASHG_LIST && r==BASHG_UNLIST && (gp.diverged || gp.holed)) ||
-            ((op==BASHG_LIST || op==BASHG_LOOK) && r==BASHG_DENIED)) {
+            ((op==BASHG_LIST || op==BASHG_LOOK) && r==BASHG_DENIED) ||
+            (op==BASHG_LIST && r==BASHG_HIDDEN)) {
         return BASHG_QUIET;
     }
     return r;

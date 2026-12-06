@@ -35,6 +35,8 @@ static void test_bashguard(Test *t)
     os_write(os, *a, "/w/src/a.c", "c");
     os_write(os, *a, "/state/sess/plan.md", "p");
     os_write(os, *a, "/state/other", "s");
+    os_write(os, *a, "/cfg/api.key", "k");
+    vlink(os, "/w/st", "/state");      // into Prospero's state
     vlink(os, "/w/away", "/out");      // leads out of the workspace
     vlink(os, "/w/ini", "/cfg/prospero.ini");
     vlink(os, "/w/dang", "/out/new");  // to something missing
@@ -56,6 +58,7 @@ static void test_bashguard(Test *t)
     bg.planfile    = "/state/sess/plan.md";
     bg.scratchlex  = "/scr";
     bg.scratchreal = "/scr";
+    bg.keys        = push(a, bg.keys, Str("/cfg/api.key"));
 
     // The file round trips, and a damaged one is refused
     {
@@ -108,7 +111,18 @@ static void test_bashguard(Test *t)
            bgcheck(t, os, &bg, BASHG_READ, "/cfg/prospero.ini"), unread);
     expect(t, "read the session's records",
            bgcheck(t, os, &bg, BASHG_READ, "/state/sess/plan.md"), allow);
-    expect(t, "read the state dir", bgcheck(t, os, &bg, BASHG_READ, "/state/other"), unread);
+    Str hidden = istr(a, BASHG_HIDDEN);
+    expect(t, "read the state dir", bgcheck(t, os, &bg, BASHG_READ, "/state/other"), hidden);
+    expect(t, "read the state dir through a link",
+           bgcheck(t, os, &bg, BASHG_READ, "/w/st/other"), hidden);
+    expect(t, "write the state dir through a link",
+           bgcheck(t, os, &bg, BASHG_WRITE, "/w/st/other"), hidden);
+    expect(t, "read a secret's file", bgcheck(t, os, &bg, BASHG_READ, "/cfg/api.key"), hidden);
+    expect(t, "write a secret's file", bgcheck(t, os, &bg, BASHG_WRITE, "/cfg/api.key"),
+           hidden);
+    expect(t, "look in the state dir", bgcheck(t, os, &bg, BASHG_LOOK, "/state/other"), allow);
+    expect(t, "glob the state dir, quietly", bgcheck(t, os, &bg, BASHG_LIST, "/w/st"),
+           istr(a, BASHG_QUIET));
     expect(t, "read a NUL", bgcheck(t, os, &bg, BASHG_READ, Str{(u8 *)"/w/a\0b", 6}), unread);
     expect(t, "look outside", bgcheck(t, os, &bg, BASHG_LOOK, "/out"), allow);
     expect(t, "look in a deny, quietly", bgcheck(t, os, &bg, BASHG_LOOK, "/w/sec/key"),
@@ -120,7 +134,9 @@ static void test_bashguard(Test *t)
     expect(t, "cd through a link out", bgcheck(t, os, &bg, BASHG_ENTER, "/w/away"), unenter);
     expect(t, "cd a read grant", bgcheck(t, os, &bg, BASHG_ENTER, "/rgrant"), allow);
     expect(t, "cd a deny", bgcheck(t, os, &bg, BASHG_ENTER, "/w/sec"), istr(a, BASHG_DENIED));
-    expect(t, "cd the state dir", bgcheck(t, os, &bg, BASHG_ENTER, "/state"), unenter);
+    expect(t, "cd the state dir", bgcheck(t, os, &bg, BASHG_ENTER, "/state"), hidden);
+    expect(t, "cd the session's records", bgcheck(t, os, &bg, BASHG_ENTER, "/state/sess"),
+           allow);
     expect(t, "cd a NUL", bgcheck(t, os, &bg, BASHG_ENTER, Str{(u8 *)"/w/a\0b", 6}), unenter);
     expect(t, "glob inside", bgcheck(t, os, &bg, BASHG_LIST, "/w/src"), allow);
     expect(t, "glob outside", bgcheck(t, os, &bg, BASHG_LIST, "/out"),
@@ -284,7 +300,7 @@ static void test_bashguard(Test *t)
         expect(t, "read an ancestor's plan",
                bgcheck(t, os, &sub, BASHG_READ, "/state/par/plan.md"), allow);
         expect(t, "write an ancestor's plan",
-               bgcheck(t, os, &sub, BASHG_WRITE, "/state/par/plan.md"), istr(a, BASHG_OUTSIDE));
+               bgcheck(t, os, &sub, BASHG_WRITE, "/state/par/plan.md"), hidden);
     }
 
     // Plan mode: the plan file and scratch, nothing else
@@ -314,20 +330,46 @@ static void test_bashguard(Test *t)
         expect(t, "bypass writes outside", bgcheck(t, os, &b, BASHG_WRITE, "/out/f"), allow);
         expect(t, "bypass writes the config", bgcheck(t, os, &b, BASHG_WRITE, "/w/ini"), allow);
         expect(t, "bypass keeps out of the state dir",
-               bgcheck(t, os, &b, BASHG_WRITE, "/state/sess/x"), istr(a, BASHG_STATE));
+               bgcheck(t, os, &b, BASHG_WRITE, "/state/sess/x"), hidden);
         expect(t, "bypass writes the plan file",
                bgcheck(t, os, &b, BASHG_WRITE, "/state/sess/plan.md"), allow);
         expect(t, "bypass keeps out of a deny", bgcheck(t, os, &b, BASHG_WRITE, "/w/sec/key"),
                istr(a, BASHG_DENIED));
         expect(t, "bypass reads outside", bgcheck(t, os, &b, BASHG_READ, "/out/file"), allow);
-        expect(t, "bypass reads the state dir",
-               bgcheck(t, os, &b, BASHG_READ, "/state/other"), allow);
+        expect(t, "bypass reads no state",
+               bgcheck(t, os, &b, BASHG_READ, "/state/other"), hidden);
+        expect(t, "bypass reads the session's records",
+               bgcheck(t, os, &b, BASHG_READ, "/state/sess/plan.md"), allow);
+        expect(t, "bypass reads no secret", bgcheck(t, os, &b, BASHG_READ, "/cfg/api.key"),
+               hidden);
+        expect(t, "bypass cds no state", bgcheck(t, os, &b, BASHG_ENTER, "/state"), hidden);
         expect(t, "bypass reads no deny", bgcheck(t, os, &b, BASHG_READ, "/w/sec/key"),
                istr(a, BASHG_DENIED));
         expect(t, "bypass cds anywhere", bgcheck(t, os, &b, BASHG_ENTER, "/"), allow);
         expect(t, "bypass globs anywhere", bgcheck(t, os, &b, BASHG_LIST, "/out"), allow);
         expect(t, "bypass cds no deny", bgcheck(t, os, &b, BASHG_ENTER, "/w/sec"),
                istr(a, BASHG_DENIED));
+    }
+
+    // A No folder session works in the state directory: its own folder
+    // there is the workspace, and the rest stays closed
+    {
+        os_mkdirs(os, *a, "/state/sess/work");
+        Guard     nf = newguard(os, a, "/state/sess/work", "/home/u", {}, "/state/sess", 0);
+        BashGuard n  = bg;
+        n.g = nf;
+        expect(t, "no folder writes its folder",
+               bgcheck(t, os, &n, BASHG_WRITE, "/state/sess/work/f"), allow);
+        expect(t, "no folder cds its folder",
+               bgcheck(t, os, &n, BASHG_ENTER, "/state/sess/work"), allow);
+        expect(t, "no folder writes no records",
+               bgcheck(t, os, &n, BASHG_WRITE, "/state/sess/x"), hidden);
+        expect(t, "no folder reads its records",
+               bgcheck(t, os, &n, BASHG_READ, "/state/sess/plan.md"), allow);
+        expect(t, "no folder reads no other state",
+               bgcheck(t, os, &n, BASHG_READ, "/state/other"), hidden);
+        expect(t, "no folder globs no state", bgcheck(t, os, &n, BASHG_LIST, "/state"),
+               istr(a, BASHG_QUIET));
     }
 
     // Every reason is one line, and short enough for the library's 255

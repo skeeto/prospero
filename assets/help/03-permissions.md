@@ -26,8 +26,10 @@ meets a denied folder or a link leading out passes it by. Once you let the read
 tool always read a folder, commands read, glob and `cd` there too. A
 link is judged by where it leads. Plan mode lets such a command write
 only the plan file and the agent's scratch files, and Bypass mode
-read, glob and `cd` anywhere and write anything but a denied path and
-Prospero's state directory. `test` and the search for a command are
+read, glob and `cd` anywhere and write anything but a denied path. In
+every mode, even granted, Prospero's state directory, but for the
+session's own records, and the files of its configuration's `file:`
+secrets are refused, for reads too. `test` and the search for a command are
 held only by denied paths, as is what your own login profile reads
 (`[shell] login = true`), unless the agent has set `BASH_ENV`, `ENV`
 or another `HOME`, since then it could have chosen what runs. The programs a command runs

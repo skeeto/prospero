@@ -4060,8 +4060,10 @@ def builtin_guard(t):
     search are not held; /dev/null is no file; a deny holds reads,
     tests, globs and cd too, and a BASH_ENV in one is not sourced; a
     background job is held as well; a program the command runs is not;
-    plan mode writes nothing in the workspace and reads nothing outside;
-    Bypass reads, globs and writes outside, but never in a deny. On Windows a device, stream or
+    Prospero's state directory is refused in every mode, granted or not,
+    but for the session's own records; plan mode writes nothing in the
+    workspace and reads nothing outside; Bypass reads, globs and writes
+    outside, but never in a deny or the state directory. On Windows a device, stream or
     network path is refused, and a device name like //./NUL is not."""
     builtinconf(t)
     out = t.host.join(t.base, "outside")
@@ -4220,6 +4222,19 @@ def builtin_guard(t):
         got = run(f"compgen -f {q(out)}/; echo went-on")
         t.check("r.txt" not in got and "went-on" in got, f"compgen outside: {got!r}")
 
+        # Prospero's state is no command's, even granted, but for the
+        # session's own records
+        hid = "Prospero's own state"
+        t.host.write(t.host.join(t.state, "hidden.txt"), "state-5e21\n")
+        st = q(t.state)
+        h.call("grant", sid=sid, path=t.state, access="write")
+        got = run(f"cat <{st}/hidden.txt; echo x >{st}/made; cd {st}; echo rc=$?")
+        t.check("state-5e21" not in got and hid in got and "rc=1" in got and
+                t.host.read(t.host.join(t.state, "made")) is None, f"the state dir: {got!r}")
+        h.call("grant", sid=sid, path=t.state, access="none")
+        got = run(f"head -c1 <{st}/sessions/{sid}/events.jsonl; echo; echo rc=$?")
+        t.check("rc=0" in got and hid not in got, f"the session's records: {got!r}")
+
         # Plan mode writes nothing in the workspace
         t.check(h.call("mode", sid=sid, mode="plan").get("ok") == 1, "plan mode")
         got = run("echo x >sub/plan.txt; echo rc=$?")
@@ -4241,6 +4256,8 @@ def builtin_guard(t):
                 f"bypass reads and globs: {got!r}")
         got = run("echo x >secret/b; echo rc=$?")
         t.check("rc=1" in got and "denied by the user" in got, f"bypass in a deny: {got!r}")
+        got = run(f"cat <{st}/hidden.txt; echo rc=$?")
+        t.check("state-5e21" not in got and hid in got, f"bypass in the state dir: {got!r}")
     finally:
         h.close()
 
