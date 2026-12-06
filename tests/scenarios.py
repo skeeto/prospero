@@ -1965,6 +1965,34 @@ def cut(t):
                 f"attachments back: {r}")
         r = h.call("uncut", sid=sid2)
         t.check(r.get("ok") == 1, f"undo: {r}")
+
+        # A fork before that prompt offers them too, as copies of its own,
+        # with the PDF beside its text
+        r = h.call("fork", sid=sid2, turn=0)
+        att = r.get("attached", {})
+        t.check(r.get("ok") == 1 and r.get("next") == "attached" and
+                [f["name"] for f in att.get("files", [])] == [note, pdf] and
+                [i["name"] for i in att.get("images", [])] == [pic],
+                f"fork offers the attachments: {r}")
+        def kept(name):
+            got = t.host.read(t.host.join(t.state, "sessions", r.get("sid", "-"),
+                                          *name.split("/")))
+            return len(got or "")
+        t.check(all(kept(n) for n in [note, pdf, pdf[:-4], pic]),
+                f"the fork's copies: {[(n, kept(n)) for n in [note, pdf, pdf[:-4], pic]]}")
+
+        # The same files sent again, as a rewound prompt's chips are: a
+        # fork before that prompt copies each once, as the turn before it
+        # names them too
+        h.call("prompt", sid=sid2, text="again", files=[note, pdf], images=[pic])
+        h.wait(lambda e: e.get("ev") == "turn.end" and e.get("sid") == sid2
+               and e.get("turn") == 2)
+        r = h.call("fork", sid=sid2, turn=1)
+        att = r.get("attached", {})
+        t.check(r.get("ok") == 1 and r.get("next") == "again" and
+                [f["name"] for f in att.get("files", [])] == [note, pdf] and
+                [i["name"] for i in att.get("images", [])] == [pic],
+                f"fork past files named before: {r}")
     finally:
         rc = h.close()
     t.check(rc == 0, f"headless exit {rc}")

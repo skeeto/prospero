@@ -1365,6 +1365,7 @@ struct LogCopy {
     Str        log;    // the new events.jsonl, null on failure
     Str        err;    // why not
     Str        next;   // the prompt that began the turn after the cut
+    Str        nextrec;  // its user record, whole, for its attachments
     Str        title;  // the copy's own
     Str        model;  // as a model record left it at the cut, else null
     i64        turn;   // the last turn kept
@@ -1447,6 +1448,16 @@ static Slice<Str> lognames(Arena *a, Str log)
                     r    = push(a, r, rel);
                 }
                 for (; name.len && name[name.len-1]=='.'; name.len--) {}
+            }
+            // A PDF's text names the PDF beside it, which read and the
+            // prompt's page images need
+            if (d[0]=='f' && endswith(name, ".pdf.txt")) {
+                Str  rel = concat(a, dir, cuttail(name, 4));
+                b32 *got = upsert(&seen, rel, a);
+                if (!*got) {
+                    *got = 1;
+                    r    = push(a, r, rel);
+                }
             }
             break;
         }
@@ -1865,7 +1876,8 @@ static LogCopy logcopy(Arena *a, Arena scratch, Slice<Str> lines, Str from,
         if ((rec.ev!=EV_USER && rec.ev!=EV_TURN) || incut(&cuts, rec.seq)) {
             continue;
         } else if (rec.ev == EV_USER) {
-            r.next = clone(a, jsonstr(jsonget(rec.root, "text")));
+            r.next    = clone(a, jsonstr(jsonget(rec.root, "text")));
+            r.nextrec = clone(a, lines[i]);
         }
         break;
     }

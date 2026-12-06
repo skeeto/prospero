@@ -6374,6 +6374,43 @@ static b32 attachholds(GuiSession *s, Str name, Json *k)
     return 0;
 }
 
+// Put a prompt's own attachments (a cut's or fork's "attached": images
+// and files, session names) back in the box, each once (attachholds).
+// Returns how many did not go in: no room, or the box refused them.
+static i32 attachrestore(Gui *g, GuiSession *s, Json *att)
+{
+    i32 lost = 0;
+    for (i32 pass = 0; pass < 2; pass++) {
+        for (Json *k = jsonget(att, pass ? Str("files") : Str("images"))->child; k; k = k->next) {
+            if (attachholds(s, jsonstr(jsonget(k, "name")), k)) {
+                continue;
+            }
+            i32 len = s->att ? s->att->len : 0;
+            if (pass) {
+                attachnamedfile(g, s, k);
+            } else {
+                attachnamed(g, s, k);
+            }
+            lost += (s->att ? s->att->len : 0) == len;
+        }
+    }
+    return lost;
+}
+
+// The note for lost prompt attachments that attachrestore left out.
+static Str attachlost(Arena *a, GuiSession *s, i32 lost)
+{
+    Str why = attachwhy(s);
+    Buf b(a, 128 + why.len);
+    print(&b, lost==1 ? Str("an attachment of the prompt was not put back")
+                      : Str("some attachments of the prompt were not put back"));
+    if (why.len) {
+        print(&b, ": ");
+        print(&b, why);
+    }
+    return finish(&b);
+}
+
 static void attachremove(Gui *g, GuiSession *s, i32 i)
 {
     AttBox *x = s->att;
@@ -6387,6 +6424,21 @@ static void attachremove(Gui *g, GuiSession *s, i32 i)
     }
     x->imgs[--x->len] = {};
     scheddirty(&g->sched);
+}
+
+// Take out of the box the chips a rewind put there (cutatt), and forget
+// them.
+static void cuttakeback(Gui *g, GuiSession *s)
+{
+    for (i32 i = s->att ? s->att->len-1 : -1; i>=0; i--) {
+        for (iz k = 0; k < s->cutatt.len; k++) {
+            if (s->att->imgs[i].name==s->cutatt[k]) {
+                attachremove(g, s, i);
+                break;
+            }
+        }
+    }
+    s->cutatt = {};
 }
 
 static void attachclear(Gui *g, GuiSession *s)
@@ -6919,10 +6971,12 @@ static void onsesscmd(Gui *g, GuiHost *h, Arena scratch, Request *q, EvRec *r)
         if (next.len) {
             setdraft(g, f, next);
         }
-        Str cwd = jsonstr(jsonget(j, "cwd"));
-        Str say = concat(&scratch, "forked from ", s->sid);
-        say     = cwd.len ? concat(&scratch, concat(&scratch, say, " into "), cwd) : say;
-        setnote(g, f, say, 0);
+        // With the prompt's own attachments, the fork's copies of them
+        i32 lost = attachrestore(g, f, jsonget(j, "attached"));
+        Str cwd  = jsonstr(jsonget(j, "cwd"));
+        Str say  = concat(&scratch, "forked from ", s->sid);
+        say      = cwd.len ? concat(&scratch, concat(&scratch, say, " into "), cwd) : say;
+        setnote(g, f, lost ? attachlost(&scratch, f, lost) : say, lost>0);
         guilist(g, h);
     } break;
     }
@@ -7603,41 +7657,33 @@ static void onreply(Gui *g, GuiHost *h, Arena scratch, EvRec *r, Str line)
             g->lasterr = clone(&g->perm, err);
             guilog(g, g->lasterr);
         } else if (s && q.cmd==CMD_CUT) {
+            // An earlier rewind's prompt, still untouched, goes for this one
+            if (s->cutatt.len && draftstr(s)==s->cuttext) {
+                cuttakeback(g, s);
+            }
             Str next = jsonstr(jsonget(j, "next"));
             setdraft(g, s, next);
             s->cuttext     = clone(&g->perm, next);
             s->cutatt      = {};
-            Json *att      = jsonget(j, "attached");
-            i32   base     = s->att ? s->att->len : 0;
-            for (Json *k = jsonget(att, "images")->child; k; k = k->next) {
-                if (!attachholds(s, jsonstr(jsonget(k, "name")), k)) {
-                    attachnamed(g, s, k);  // the prompt's own images, each once
-                }
-            }
-            for (Json *k = jsonget(att, "files")->child; k; k = k->next) {
-                if (!attachholds(s, jsonstr(jsonget(k, "name")), k)) {
-                    attachnamedfile(g, s, k);  // and its text files
-                }
-            }
+            i32 base = s->att ? s->att->len : 0;
+            i32 lost = attachrestore(g, s, jsonget(j, "attached"));
             for (i32 i = base; s->att && i<s->att->len; i++) {
                 s->cutatt = push(&g->perm, s->cutatt,
                                  clone(&g->perm, s->att->imgs[i].name));
             }
+            if (lost) {
+                setnote(g, s, attachlost(&scratch, s, lost), 1);
+            }
             g->promptfocus = s == g->sess;
         } else if (s && s->att && s->att->state!=ATT_IDLE) {
-            return;  // an upload owns the box: the record waits for a later undo
+            // A message is being sent with what the box held: it is that
+            // message's now, and the box is left to it
+            s->cuttext = {};
+            s->cutatt  = {};
         } else if (s && (s->cuttext.len || s->cutatt.len) && draftstr(s)==s->cuttext) {
             setdraft(g, s, {});
             s->cuttext = {};
-            for (i32 i = s->att ? s->att->len-1 : -1; i>=0; i--) {
-                for (iz k = 0; k < s->cutatt.len; k++) {
-                    if (s->att->imgs[i].name==s->cutatt[k]) {
-                        attachremove(g, s, i);
-                        break;
-                    }
-                }
-            }
-            s->cutatt = {};
+            cuttakeback(g, s);
         } else if (s) {
             s->cutatt = {};
         }
@@ -25034,6 +25080,28 @@ static DriveOp composeops[] = {
     {OP_MOVE, T_EMPTY, 0, 0, 400, ""},
     {OP_CHECK, CHK_ATTACHED, 1, 0, 0, ""},
     KEY(GKEY_ENTER, 0, 300),
+    {OP_WAIT, W_TURNS, 2, 0, 10000, ""},  // the cut turn 1 still counts
+    {OP_WAIT, W_IDLE, 0, 0, 20000, ""},
+    {OP_MOVE, T_EMPTY, 0, 0, 600, ""},
+    {OP_CHECK, CHK_USERFILES, 0, 0, 0, "Attached: rewind.txt"},
+    {OP_CHECK, CHK_USERIMAGES, 0, 0, 0, "I see 3 lines, 0 lost."},
+    // Fork before this prompt likewise puts its attachment in the new
+    // session's box, as the fork's own copy
+    {OP_WAIT, W_IDLE, 0, 0, 20000, ""},
+    {OP_MOVE, T_USERMSG, 0, 0, 100, ""},
+    {OP_RDOWN, 0, 0, 0, 60, ""},
+    {OP_RUP, 0, 0, 0, 500, ""},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "Fork before this prompt"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 100, ""},
+    {OP_WAIT, W_NOTE, 0, 0, 10000, ""},
+    {OP_WAIT, W_OPENED, 0, 0, 10000, ""},
+    {OP_MOVE, T_EMPTY, 0, 0, 500, ""},
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, "Describe the files."},
+    {OP_CHECK, CHK_ATTACHED, 1, 0, 0, ""},
+    {OP_SHOT, 0, 0, 0, 300, "compose-forkatt"},
+    CLICK(T_PROMPT, "", 200),
+    KEY(GKEY_ENTER, 0, 300),
     {OP_WAIT, W_TURNS, 1, 0, 10000, ""},
     {OP_MOVE, T_EMPTY, 0, 0, 600, ""},
     {OP_CHECK, CHK_USERFILES, 0, 0, 0, "Attached: rewind.txt"},
@@ -25435,6 +25503,42 @@ static DriveOp composeops[] = {
     {OP_MOVE, T_EMPTY, 0, 0, 400, ""},
     {OP_CHECK, CHK_PROMPT, 0, 0, 0, ""},
     {OP_CHECK, CHK_ATTACHED, 1, 0, 0, ""},
+    // A second rewind, the first's prompt untouched in the box, takes
+    // that prompt's chip out with its text: the box holds the earlier
+    // prompt's alone, and the undo empties it
+    {OP_NEWSESSION, 0, 0, 0, 0, ""},
+    {OP_WAIT, W_SESSION, 0, 0, 10000, ""},
+    {OP_DROP, 0, 0, 3, 800, "one.txt"},
+    CLICK(T_PROMPT, "", 200),
+    {OP_TEXT, 0, 0, 0, 200, "One."},
+    KEY(GKEY_ENTER, 0, 300),
+    {OP_WAIT, W_TURNS, 1, 0, 10000, ""},
+    {OP_WAIT, W_IDLE, 0, 0, 20000, ""},
+    {OP_DROP, 0, 0, 3, 800, "two.txt"},
+    CLICK(T_PROMPT, "", 200),
+    {OP_TEXT, 0, 0, 0, 200, "Two."},
+    KEY(GKEY_ENTER, 0, 300),
+    {OP_WAIT, W_TURNS, 2, 0, 10000, ""},
+    {OP_WAIT, W_IDLE, 0, 0, 20000, ""},
+    {OP_MOVE, T_EMPTY, 0, 0, 600, ""},
+    {OP_CHECK, CHK_ATTACHED, 0, 0, 0, ""},
+    CLICK(T_REWINDTURN, "", 600),
+    CLICK(T_REWINDOK, "", 600),
+    {OP_WAIT, W_CUT, 0, 0, 5000, ""},
+    {OP_MOVE, T_EMPTY, 0, 0, 400, ""},
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, "Two."},
+    {OP_CHECK, CHK_ATTACHED, 1, 0, 0, ""},
+    CLICK(T_REWINDTURN, "", 600),
+    CLICK(T_REWINDOK, "", 600),
+    {OP_WAIT, W_CUT, 0, 0, 5000, ""},
+    {OP_MOVE, T_EMPTY, 0, 0, 400, ""},
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, "One."},
+    {OP_CHECK, CHK_ATTACHED, 1, 0, 0, ""},
+    CLICK(T_CUTUNDO, "", 600),
+    {OP_WAIT, W_CUT, 0, 0, 5000, ""},
+    {OP_MOVE, T_EMPTY, 0, 0, 400, ""},
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, ""},
+    {OP_CHECK, CHK_ATTACHED, 0, 0, 0, ""},
     // Pause mid-stream lets the reply and its command finish, then holds
     // the turn, and Resume, in its place, goes on; after Stop, the
     // Transcript's Continue goes on with no message

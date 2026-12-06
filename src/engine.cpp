@@ -25022,6 +25022,50 @@ static void putrewound(JsonOut *w, Slice<RewindFile> files)
     putend(w);
 }
 
+// A prompt's own attachments, from its user record rec, in a, for a
+// frontend to put back in the box with its text (cut, fork): its images
+// and files, each one the session kept. A PDF's page images, which carry
+// a label, are left out: its file brings them again.
+struct PromptAtt {
+    Slice<MsgImage> images;
+    Slice<MsgFile>  files;
+};
+
+static PromptAtt promptatt(Arena *a, Json *rec)
+{
+    PromptAtt       r    = {};
+    Slice<MsgImage> imgs = getimages(a, jsonget(rec, "images"));
+    for (iz i = 0; i < imgs.len; i++) {
+        if (!imgs[i].label.len && validimage(imgs[i].name)) {
+            r.images = push(a, r.images, imgs[i]);
+        }
+    }
+    Slice<MsgFile> fls = getfiles(a, jsonget(rec, "files"));
+    for (iz i = 0; i < fls.len; i++) {
+        if (validfile(fls[i].name)) {
+            r.files = push(a, r.files, fls[i]);
+        }
+    }
+    return r;
+}
+
+// A reply's "attached" (promptatt), unless there are none.
+static void putpromptatt(JsonOut *w, PromptAtt att)
+{
+    if (!att.images.len && !att.files.len) {
+        return;
+    }
+    putkey(w, "attached");
+    putobject(w);
+    if (att.images.len) {
+        putimages(w, att.images);
+    }
+    if (att.files.len) {
+        putfiles(w, att.files);
+    }
+    putend(w);
+}
+
 // cut {sid, turn, files?, force?}: rewind the conversation to just before
 // a turn, which a user's prompt began, in this session. A cut record
 // says that the conversation ends before the turn's first record (from),
@@ -25086,25 +25130,12 @@ static void cmdcut(Engine *e, Session *s, Arena scratch, i64 id, Json *j)
         }
     }
     // Only the chosen turn's prompt, which may be large, past keep
-    Slice<MsgImage> atti = {};  // its own images, to offer again with it
-    Slice<MsgFile>  attf = {};  // and its files
-    Str next = {};
+    PromptAtt att  = {};  // and its own attachments, to offer with it
+    Str       next = {};
     if (nextat >= 0) {
         EvRec r = evparse(&scratch, rp.lines[nextat]);
         next = jsonstr(jsonget(r.root, "text"));
-        Slice<MsgImage> imgs = getimages(&scratch, jsonget(r.root, "images"));
-        for (iz i = 0; i < imgs.len; i++) {
-            // A PDF's page images carry a label: its file brings them again
-            if (!imgs[i].label.len && validimage(imgs[i].name)) {
-                atti = push(&scratch, atti, imgs[i]);
-            }
-        }
-        Slice<MsgFile> fls = getfiles(&scratch, jsonget(r.root, "files"));
-        for (iz i = 0; i < fls.len; i++) {
-            if (validfile(fls[i].name)) {
-                attf = push(&scratch, attf, fls[i]);
-            }
-        }
+        att  = promptatt(&scratch, r.root);
     }
     for (iz i = rp.lines.len-1; i>=0 && from && !compact; i--) {
         if (lineev(rp.lines[i]) == "compact") {
@@ -25178,16 +25209,8 @@ static void cmdcut(Engine *e, Session *s, Arena scratch, i64 id, Json *j)
         putintkey(&w.json, "from", from);
         putintkey(&w.json, "cut", cut);
         putrewound(&w.json, run.files);
-        if (!pass && (atti.len || attf.len)) {
-            putkey(&w.json, "attached");
-            putobject(&w.json);
-            if (atti.len) {
-                putimages(&w.json, atti);
-            }
-            if (attf.len) {
-                putfiles(&w.json, attf);
-            }
-            putend(&w.json);
+        if (!pass) {
+            putpromptatt(&w.json, att);
         }
         if (!pass && next.len) {
             putstrkey(&w.json, "next", next);
@@ -27234,7 +27257,9 @@ static b32 copytree(Os *os, Arena scratch, Str from, Str to, i32 depth)
 // original's own (new {nofolder}), which the fork has a whole copy of
 // (copytree), as its log, rewritten, says it works there. The reply names the fork
 // (sid) and its original (from), the turn, and next, the prompt that
-// began the turn after it, which a frontend may offer to send again.
+// began the turn after it, which a frontend may offer to send again,
+// with attached, its own images and files (promptatt), copied into the
+// fork's directory.
 //
 // fork {sid, side:1}: a side chat (cap "side"), a fork of the whole log
 // made also while the original is at work, its turn closed in the copy
@@ -27381,6 +27406,37 @@ static void cmdfork(Engine *e, Arena scratch, i64 id, Json *j)
         return;
     }
 
+    // The next prompt's own attachments, offered with its text, as the
+    // fork's copies: the copied log does not name them
+    PromptAtt att = {};
+    if (!side && c.nextrec.len) {
+        att = promptatt(&scratch, evparse(&scratch, c.nextrec).root);
+    }
+    // Each name once: an earlier turn's record may name the same file
+    // (a resent chip), and os_copyfile will not overwrite
+    Slice<Str> copies = c.files;
+    Slice<Str> more   = {};
+    Map<b32>  *named  = 0;
+    for (iz i = 0; i < c.files.len; i++) {
+        *upsert(&named, c.files[i], &scratch) = 1;
+    }
+    for (iz i = 0; i < att.images.len; i++) {
+        more = push(&scratch, more, att.images[i].name);
+    }
+    for (iz i = 0; i < att.files.len; i++) {
+        more = push(&scratch, more, att.files[i].name);
+        if (endswith(att.files[i].name, ".pdf.txt")) {
+            more = push(&scratch, more, cuttail(att.files[i].name, 4));
+        }
+    }
+    for (iz i = 0; i < more.len; i++) {
+        b32 *got = upsert(&named, more[i], &scratch);
+        if (!*got) {
+            *got   = 1;
+            copies = push(&scratch, copies, more[i]);
+        }
+    }
+
     // Its files, of those regular files there that the log names
     Map<b32> *have = 0;
     for (i32 k = 0; k < 4; k++) {
@@ -27394,8 +27450,8 @@ static void cmdfork(Engine *e, Arena scratch, i64 id, Json *j)
     Str out = join(&scratch, dir, "out");
     Str log = join(&scratch, dir, "events.jsonl");
     b32 ok  = os_mkdirs(os, scratch, out);
-    for (iz i = 0; ok && i<c.files.len; i++) {
-        Str rel = c.files[i];
+    for (iz i = 0; ok && i<copies.len; i++) {
+        Str rel = copies[i];
         if (!upsert(&have, rel, (Arena *)0)) {
             continue;  // named, but not there
         }
@@ -27435,8 +27491,21 @@ static void cmdfork(Engine *e, Arena scratch, i64 id, Json *j)
         return;
     }
 
-    // With the next prompt, unless the reply would then be too long for
-    // the frontend's mailbox
+    // The attachments copied, which are all the fork has to offer
+    PromptAtt kept = {};
+    for (iz i = 0; i < att.images.len; i++) {
+        if (upsert(&have, att.images[i].name, (Arena *)0)) {
+            kept.images = push(&scratch, kept.images, att.images[i]);
+        }
+    }
+    for (iz i = 0; i < att.files.len; i++) {
+        if (upsert(&have, att.files[i].name, (Arena *)0)) {
+            kept.files = push(&scratch, kept.files, att.files[i]);
+        }
+    }
+
+    // With the next prompt and its attachments, unless the reply would
+    // then be too long for the frontend's mailbox
     for (i32 pass = 0; pass < 2; pass++) {
         Arena a = scratch;
         Buf   b(&a, 256 + (pass ? 0 : c.next.len + c.next.len/8));
@@ -27458,8 +27527,11 @@ static void cmdfork(Engine *e, Arena scratch, i64 id, Json *j)
         }
         if (side) {
             putintkey(&w.json, "side", 1);
-        } else if (!pass && c.next.len) {
-            putstrkey(&w.json, "next", c.next);
+        } else if (!pass) {
+            if (c.next.len) {
+                putstrkey(&w.json, "next", c.next);
+            }
+            putpromptatt(&w.json, kept);
         }
         Str line = evend(&w);
         if (pass || line.len<=mailmax(e->out)) {

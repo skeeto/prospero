@@ -560,8 +560,8 @@ Most of these wait until the turn ends.
 
 Right-click in the transcript to Copy Message, or to fork there: Fork
 before this prompt puts that prompt in the fork's box to edit and
-send, and Fork after this turn keeps the conversation up to that
-point.
+send, with the files and images it carried, and Fork after this turn
+keeps the conversation up to that point.
 
 ## The agent and your terminals
 
