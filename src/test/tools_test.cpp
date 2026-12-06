@@ -150,24 +150,20 @@ static void test_tools(Test *t)
         expect(t, "glob pattern", argsshow(a, TOOL_GLOB, "{\"pattern\":\" \"}"),
                "pattern: must not be empty; ");
         expect(t, "todo missing", argsshow(a, TOOL_TODO, "{}"),
-               "todos: give todos, the whole list, or the changes to it: done, start, "
-               "add, remove or rename; ");
-        expect(t, "todo bad renames",
-               argsshow(a, TOOL_TODO, "{\"rename\":[{\"from\":\"x\"},{\"from\":\" \",\"to\":\"y\"}]}"),
-               "rename[0]: must be an object with from and to, both text; "
-               "rename[1].from: must name an item by its text; ");
-        expect(t, "todo rename not array", argsshow(a, TOOL_TODO, "{\"rename\":5}"),
-               "rename: must be an array of {from, to} objects; ");
-        expect(t, "todo bad names", argsshow(a, TOOL_TODO, "{\"done\":[\"\",3],\"start\":\" \"}"),
+               "todos: give todos, the whole list, or done, the items now finished; ");
+        expect(t, "todo bad names", argsshow(a, TOOL_TODO, "{\"done\":[\"\",3]}"),
                "done[0]: must name an item by its text; done[1]: must name an item by "
-               "its text; start: must name an item by its text; ");
+               "its text; ");
+        // The older changes, still in the prefixes of sessions from before
+        expect(t, "todo gone keys",
+               argsshow(a, TOOL_TODO, "{\"done\":\"x\",\"add\":[\"y\"],\"rename\":[]}"),
+               "add: is no longer taken: send todos, the whole list, to change items, "
+               "and done to mark them finished; ");
         {
-            Args d = parseargs(a, TOOL_TODO, "{\"done\":\"x\",\"add\":\"[\\\"y\\\",\\\"z\\\"]\","
-                                             "\"remove\":[{\"content\":\"w\"}],\"start\":\"v\"}",
+            Args d = parseargs(a, TOOL_TODO, "{\"done\":\"[\\\"y\\\",\\\"z\\\"]\"}",
                                EDIT_REPLACE);
-            expect(t, "todo changes", istr(a, !d.issues.len && !d.haslist && d.tdone.len==1 &&
-                                              d.tadd.len==2 && d.tadd[1]=="z" &&
-                                              d.tremove[0]=="w" && d.tstart=="v"), "1");
+            expect(t, "todo done as a string", istr(a, !d.issues.len && !d.haslist &&
+                                                       d.tdone.len==2 && d.tdone[1]=="z"), "1");
         }
         expect(t, "todo not array", argsshow(a, TOOL_TODO, "{\"todos\":5}"),
                "todos: must be an array of {content, status} objects; ");
@@ -1428,32 +1424,6 @@ static void test_tools(Test *t)
         alldone = push(a, alldone, d2);
         expect(t, "todoshow all done", todoshow(a, alldone), "Todo list, 2 of 2 done.\n");
 
-        // What the summary hides: an item added past open ones, and the
-        // item in progress set back by starting another (the "1a" case)
-        {
-            Slice<TodoItem> three = {};
-            TodoItem m1 = {"1. Scaffold", TODO_ACTIVE}, m2 = {"2. Rules", TODO_PENDING},
-                     m3 = {"3. Saving", TODO_PENDING};
-            three = push(a, three, m1);
-            three = push(a, three, m2);
-            three = push(a, three, m3);
-            Str  json = "{\"add\":[\"1a. part\"],\"start\":\"1a. part\"}";
-            Args r    = parseargs(a, TOOL_TODO, json, EDIT_REPLACE);
-            Str  err  = {};
-            Slice<TodoItem> l = todoapply(a, three, &r, &err);
-            expect(t, "todomoved 1a", todomoved(a, three, l, &r),
-                   "The added item is at the end, after \"3. Saving\": add puts "
-                   "items there. \"1. Scaffold\" is pending again, as one item "
-                   "is in progress at a time. To note progress on an item still "
-                   "underway, rename it.\n");
-            Args r2 = parseargs(a, TOOL_TODO, "{\"done\":[\"1. Scaffold\"]}", EDIT_REPLACE);
-            Slice<TodoItem> l2 = todoapply(a, three, &r2, &err);
-            expect(t, "todomoved done", istr(a, !todomoved(a, three, l2, &r2).data), "1");
-            Args r3 = parseargs(a, TOOL_TODO, "{\"add\":[\"4. Sound\"]}", EDIT_REPLACE);
-            Slice<TodoItem> l3 = todoapply(a, alldone, &r3, &err);
-            expect(t, "todomoved after done", istr(a, !todomoved(a, alldone, l3, &r3).data), "1");
-        }
-
         // Changes applied to a list, by name
         auto apply = [&](Slice<TodoItem> cur, Str json) -> Str {
             Args r   = parseargs(a, TOOL_TODO, json, EDIT_REPLACE);
@@ -1469,32 +1439,10 @@ static void test_tools(Test *t)
         three = push(a, three, u);
         expect(t, "todo done starts next", apply(three, "{\"done\":[\"Read the parser\"]}"),
                "[x] Read the parser\n[>] Fix the bug (in progress)\n[ ] Run tests\n");
-        expect(t, "todo start demotes", apply(three, "{\"start\":\"run tests\"}"),
-               "[ ] Read the parser\n[ ] Fix the bug\n[>] Run tests (in progress)\n");
         expect(t, "todo by part", apply(three, "{\"done\":[\"parser\",\"BUG\"]}"),
                "[x] Read the parser\n[x] Fix the bug\n[>] Run tests (in progress)\n");
-        expect(t, "todo add remove", apply(three, "{\"add\":[\"Ship\",\"fix  THE bug\"],"
-                                                  "\"remove\":\"Run tests\"}"),
-               "[>] Read the parser (in progress)\n[ ] Fix the bug\n[ ] Ship\n");
-        // #81: an item added and started in one call
-        expect(t, "todo add then start", apply(three, "{\"add\":\"Ship it\",\"start\":\"ship it\"}"),
-               "[ ] Read the parser\n[ ] Fix the bug\n[ ] Run tests\n[>] Ship it (in progress)\n");
-        expect(t, "todo add with status",
-               apply(three, "{\"add\":[{\"content\":\"Bisect\",\"status\":\"done\"},"
-                            "{\"content\":\"Ship\",\"status\":\"in_progress\"},"
-                            "{\"content\":\"Tag\",\"status\":\"in_progress\"},"
-                            "{\"content\":\"Announce\"}]}"),
-               "[ ] Read the parser\n[ ] Fix the bug\n[ ] Run tests\n[x] Bisect\n"
-               "[>] Ship (in progress)\n[ ] Tag\n[ ] Announce\n");
-        expect(t, "todo add status, start wins",
-               apply(three, "{\"add\":{\"content\":\"Ship\",\"status\":\"in_progress\"},"
-                            "\"start\":\"Run tests\"}"),
-               "[ ] Read the parser\n[ ] Fix the bug\n[>] Run tests (in progress)\n[ ] Ship\n");
-        expect(t, "todo add bad status",
-               argsshow(a, TOOL_TODO, "{\"add\":[{\"content\":\"Ship\",\"status\":\"soon\"}]}"),
-               "add[0]: status must be pending, in_progress or done; ");
-        expect(t, "todo unknown", apply(three, "{\"done\":[\"parser\",\"deploy\"],\"start\":\"the\"}"),
-               "error: done: no item \"deploy\"\nstart: more than one item matches \"the\"\n"
+        expect(t, "todo unknown", apply(three, "{\"done\":[\"parser\",\"deploy\",\"the\"]}"),
+               "error: done: no item \"deploy\"\ndone: more than one item matches \"the\"\n"
                "The list is unchanged:\n[>] Read the parser (in progress)\n[ ] Fix the bug\n"
                "[ ] Run tests\nName items by their text, as listed.");
         expect(t, "todo whole then done",
@@ -1502,28 +1450,6 @@ static void test_tools(Test *t)
                             "{\"content\":\"b2\",\"status\":\"in_progress\"},"
                             "{\"content\":\"c3\",\"status\":\"in_progress\"}],\"done\":\"b2\"}"),
                "[ ] a1\n[x] b2\n[>] c3 (in progress)\n");
-        expect(t, "todo rename in place",
-               apply(three, "{\"rename\":[{\"from\":\"fix the bug\",\"to\":\"Fix the lexer bug\"}]}"),
-               "[>] Read the parser (in progress)\n[ ] Fix the lexer bug\n[ ] Run tests\n");
-        expect(t, "todo rename then done by old name",
-               apply(three, "{\"rename\":{\"old\":\"Run tests\",\"new\":\"Run all tests\"},"
-                            "\"done\":[\"Read the parser\",\"Run tests\"]}"),
-               "[x] Read the parser\n[>] Fix the bug (in progress)\n[x] Run all tests\n");
-        expect(t, "todo rename start by new name",
-               apply(three, "{\"rename\":[[\"Run tests\",\"Run all tests\"]],\"start\":\"run all tests\"}"),
-               "[ ] Read the parser\n[ ] Fix the bug\n[>] Run all tests (in progress)\n");
-        expect(t, "todo rename pair as string",
-               apply(three, "{\"rename\":\"[\\\"Fix the bug\\\",\\\"Fix it\\\"]\"}"),
-               "[>] Read the parser (in progress)\n[ ] Fix it\n[ ] Run tests\n");
-        expect(t, "todo rename errors",
-               apply(three, "{\"rename\":[{\"from\":\"deploy\",\"to\":\"x\"},"
-                            "{\"from\":\"Run tests\",\"to\":\"fix THE bug\"}]}"),
-               "error: rename: no item \"deploy\"\nrename: another item is already \"fix THE bug\"\n"
-               "The list is unchanged:\n[>] Read the parser (in progress)\n[ ] Fix the bug\n"
-               "[ ] Run tests\nName items by their text, as listed.");
-        expect(t, "todo rename case only",
-               apply(three, "{\"rename\":{\"from\":\"Run tests\",\"to\":\"Run TESTS\"}}"),
-               "[>] Read the parser (in progress)\n[ ] Fix the bug\n[ ] Run TESTS\n");
         {
             // An item quoting a command, its name with backslashes doubled
             Slice<TodoItem> q1 = {};
@@ -1534,14 +1460,9 @@ static void test_tools(Test *t)
                    "[x] Check printf \"a b\\n\" | ./wc\n");
         }
         // #96: names wrapped in quote marks, the item's own quotes first
-        expect(t, "todo quoted start",
-               apply(three, "{\"start\":\"\\\"Run tests\\\"\",\"done\":[\"'Read the parser'\"],"
-                            "\"remove\":[\"`fix the bug`\"]}"),
-               "[x] Read the parser\n[>] Run tests (in progress)\n");
-        expect(t, "todo quoted renamed",
-               apply(three, "{\"rename\":{\"from\":\"Run tests\",\"to\":\"Run all\"},"
-                            "\"start\":\"\\\"Run tests\\\"\"}"),
-               "[ ] Read the parser\n[ ] Fix the bug\n[>] Run all (in progress)\n");
+        expect(t, "todo quoted names",
+               apply(three, "{\"done\":[\"'Read the parser'\",\"`fix the bug`\"]}"),
+               "[x] Read the parser\n[x] Fix the bug\n[>] Run tests (in progress)\n");
         {
             Slice<TodoItem> q2 = {};
             TodoItem e1 = {"\"Run tests\"", TODO_PENDING}, e2 = {"Run tests", TODO_ACTIVE};
@@ -1554,22 +1475,6 @@ static void test_tools(Test *t)
                "error: done: no item \"\"deploy\"\"\nThe list is unchanged:\n"
                "[>] Read the parser (in progress)\n[ ] Fix the bug\n[ ] Run tests\n"
                "Name items by their text, as listed.");
-        {
-            Args w = parseargs(a, TOOL_TODO, "{\"todos\":[{\"content\":\"Read the parser\","
-                "\"status\":\"done\"},{\"content\":\"Fix the bug\",\"status\":\"pending\"},"
-                "{\"content\":\"Run tests\",\"status\":\"pending\"}]}", EDIT_REPLACE);
-            Args d = parseargs(a, TOOL_TODO, "{\"done\":\"Run tests\"}", EDIT_REPLACE);
-            expect(t, "todo resent", istr(a, todoresent(three, &w)*100 + todoresent({}, &w)*10 +
-                                             todoresent(three, &d)), "100");
-            Args rw = parseargs(a, TOOL_TODO, "{\"todos\":[{\"content\":\"Read the parser\","
-                "\"status\":\"done\"},{\"content\":\"Fix the lexer bug\",\"status\":\"pending\"},"
-                "{\"content\":\"Run tests\",\"status\":\"pending\"}]}", EDIT_REPLACE);
-            Args nw = parseargs(a, TOOL_TODO, "{\"todos\":[{\"content\":\"a\","
-                "\"status\":\"done\"},{\"content\":\"b\",\"status\":\"pending\"},"
-                "{\"content\":\"Run tests\",\"status\":\"pending\"}]}", EDIT_REPLACE);
-            expect(t, "todo reworded", istr(a, todoresent(three, &rw)*10 + todoresent(three, &nw)),
-                   istr(a, TODO_REWORDED*10));
-        }
         expect(t, "todo first pending starts",
                apply({}, "{\"todos\":[{\"content\":\"a1\",\"status\":\"pending\"}]}"),
                "[>] a1 (in progress)\n");

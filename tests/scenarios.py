@@ -2529,9 +2529,10 @@ def todo_job(t):
 
 @scenario(bound=10)
 def todo_ops(t):
-    """The list goes with other calls, then changes by name: done starts
-    the next item, and a name that matches none fails and changes
-    nothing."""
+    """The list goes with other calls, then changes: done starts the next
+    item, a name that matches none fails and changes nothing, as does a
+    change the tool no longer takes, and the whole list adds and removes
+    items."""
     r = t.run()
     t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
     lists = [[(i["content"], i["status"]) for i in x["items"]] for x in r.all("todo")]
@@ -2539,7 +2540,6 @@ def todo_ops(t):
         [("write a", "in_progress"), ("write b", "pending")],
         [("write a", "done"), ("write b", "in_progress")],
         [("write a", "done"), ("write b", "done"), ("check", "in_progress")],
-        [("write a", "done"), ("write b", "done")],
         [("write a", "done"), ("write b", "in_progress")],
         [("write a", "done"), ("write b", "done")],
     ], f"lists {lists}")
@@ -2547,33 +2547,13 @@ def todo_ops(t):
     t.check(ends[2] == ("ok", "Todo list, 1 of 2 done; in progress: write b.\n"),
             f"after done {ends[2]!r}")
     t.check(ends[4][0] == "error" and 'no item "write z"' in ends[4][1], f"bad name {ends[4]!r}")
+    t.check(ends[5][0] == "error" and "add: is no longer taken" in ends[5][1],
+            f"older change {ends[5]!r}")
     t.check(ends[-1] == ("ok", "Todo list, 2 of 2 done.\n"), f"the end {ends[-1]!r}")
     hint = "Next time, send todo_write in the same response"
-    t.check(hint not in ends[0][1] and hint in ends[5][1],
+    t.check(hint not in ends[0][1] and hint in ends[6][1] and hint not in ends[7][1],
             "the hint only for a list alone in its response, with items left")
-    t.check(ends[7][1].endswith("Next time, mark items with done and start instead "
-                                "of sending the whole list again."), f"resent {ends[7]!r}")
     t.check(not r.all("nudge"), "no nudges")
-
-
-@scenario(bound=10)
-def todo_rename(t):
-    """rename rewords an item where it is and keeps its status; a whole
-    list sent to reword one is told to use rename next time."""
-    r = t.run()
-    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
-    lists = [[(i["content"], i["status"]) for i in x["items"]] for x in r.all("todo")]
-    t.check(lists == [
-        [("write a", "in_progress"), ("write b", "pending"), ("check", "pending")],
-        [("write a", "done"), ("write b twice", "in_progress"), ("check", "pending")],
-        [("write a", "done"), ("write b twice", "done"), ("check both", "in_progress")],
-        [("write a", "done"), ("write b twice", "done"), ("check both", "done")],
-    ], f"lists {lists}")
-    ends = [(e["status"], e["text"]) for e in r.all("tool.end")]
-    t.check(ends[2] == ("ok", "Todo list, 1 of 3 done; in progress: write b twice.\n"),
-            f"after rename {ends[2]!r}")
-    t.check(ends[4][1].endswith("Next time, reword items with rename instead of sending "
-                                "the whole list again."), f"reworded {ends[4]!r}")
 
 
 @scenario(bound=10)
@@ -2599,19 +2579,6 @@ def todo_cap(t):
     kinds = [n["kind"] for n in r.all("nudge")]
     t.check(kinds == ["todo"] * 3, f"nudges {kinds}")
     t.check(r.last("turn.end").get("why") == "done", "the turn ends anyway")
-
-
-@scenario(bound=15)
-def todo_remind(t):
-    """Twelve changes without the list changing: one reminder."""
-    r = t.run()
-    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
-    kinds = [n["kind"] for n in r.all("nudge")]
-    t.check(kinds == ["todo_reminder"], f"nudges {kinds}")
-    names = r.names()
-    at = names.index("nudge")
-    t.check(sum(1 for e in r.events[:at] if e.get("ev") == "tool.end") == 13,
-            "after the twelfth change")
 
 
 @scenario(bound=20)

@@ -218,7 +218,6 @@ enum : i32 {
     N_STOP,      // a final response that announced more work
     // Reset only by todo progress and new input, not by tool progress
     N_TODO,      // the turn ends with todo items not done
-    N_REMIND,    // many changes without a todo update
     N_COUNT,
 };
 
@@ -233,7 +232,6 @@ static struct {
     {"guard",    2},
     {"stop",     3},
     {"todo",     3},
-    {"todo_reminder", 2},
 };
 static_assert(countof(nudgeinfo) == N_COUNT);
 
@@ -269,10 +267,6 @@ enum : i32 {
     CTL_NONE,     // why reasoning was asked to end
     CTL_LOOP,
     CTL_BUDGET,
-};
-
-enum : i64 {
-    TODO_REMIND = 12,  // mutating calls without a todo update
 };
 
 // A session's mode (Plan mode, Bypass mode), by its record's name.
@@ -564,7 +558,6 @@ struct ShellRun {
     b32  cmd;
     Slice<Str> writes;  // its write values, and the configuration's files
                         // they hold, for cfgwrote
-    b32  any;           // its words went as given (an any placeholder)
 };
 
 // A [command NAME] a session offers (cmdoffer), as its prefix has it:
@@ -1032,7 +1025,6 @@ struct Session {
     i32          msghop;     // the message's hop
     // The todo list
     Slice<TodoItem> todos;
-    i32          mutations;  // mutating calls since the list changed
     i64          todoseq;    // the record that last gave the agent the
                              // list's items: a todo_write, its error, a
                              // nudge that listed them
@@ -4667,13 +4659,6 @@ static void toolend(Session *s, Arena scratch, Str status, Str text,
     s->callspend = {};
     b32 done = status=="ok" || status=="background";
     s->progressed |= done;
-    // A command that ran was started this call (startcmd), its writes
-    // its own
-    b32 wrote = done && cmdtoolof(s, c->name) && s->sh.cmd &&
-                (s->sh.writes.len || s->sh.any);
-    if (done && (toolmutates(toolfind(c->name)) || wrote)) {
-        s->mutations++;
-    }
     s->callfail = {};
     s->callfix  = {};
     s->cmdok    = 0;
@@ -8639,8 +8624,6 @@ static void tooltodo(Session *s, Arena scratch, Args *args)
 {
     Block          *c      = &s->calls[s->callidx];
     Str             err    = {};
-    Slice<TodoItem> was    = s->todos;
-    i32             resent = todoresent(s->todos, args);
     Slice<TodoItem> now    = todoapply(&scratch, s->todos, args, &err);
     if (err.data) {
         toolend(s, scratch, "error", err, 0, 0, {}, 0);
@@ -8656,8 +8639,7 @@ static void tooltodo(Session *s, Arena scratch, Args *args)
     if (todoprogress(s->todos, items)) {
         s->nudges[N_TODO] = 0;
     }
-    s->todos     = items;
-    s->mutations = 0;
+    s->todos = items;
     {
         Arena a = scratch;
         Buf   b(&a, 1024);
@@ -8675,37 +8657,16 @@ static void tooltodo(Session *s, Arena scratch, Args *args)
         ssend(s, &w);
         s->todoseq = s->log.seq;
     }
-    // The slow habits, said here, where the agent reads them, since the
-    // description alone didn't stop some models: the whole list sent
-    // again (to reword an item, too), and a response with nothing but
-    // the list, a round trip of its own. Neither for a list now
-    // finished, as there's nothing left to send with it.
-    Str  text  = todoshow(&scratch, items);
-    b32  alone = s->calls.len == 1;
-    Str  moved = resent ? Str{} : todomoved(&scratch, was, items, args);
-    if (moved.data) {
-        text = concat(&scratch, text, moved);
-    }
-    if ((resent || alone) && todoleft(&scratch, items).data) {
-        Str how = resent==TODO_REWORDED ? Str("reword items with rename")
-                                        : Str("mark items with done and start");
-        Buf b(&scratch, 256);
-        print(&b, text);
-        print(&b, "Next time, ");
-        if (resent) {
-            print(&b, how);
-            print(&b, alone ? Str(" instead of sending the whole list, and ")
-                            : Str(" instead of sending the whole list again."));
-        }
-        if (alone) {
-            print(&b, resent ? Str("send todo_write in the same response as "
-                                   "your other tool calls, not in one of its own.")
-                             : Str("send todo_write in the same response as "
-                                   "your other tool calls, such as the first "
-                                   "call of the next step, not in a response "
-                                   "of its own."));
-        }
-        text = finish(&b);
+    // A response with nothing but the list is a round trip of its own,
+    // said here, where the agent reads it, since the description alone
+    // didn't stop some models. Not for a list now finished, as there's
+    // nothing left to send with it.
+    Str text = todoshow(&scratch, items);
+    if (s->calls.len==1 && todoleft(&scratch, items).data) {
+        text = concat(&scratch, text, "Next time, send todo_write in the "
+                      "same response as your other tool calls, such as the "
+                      "first call of the next step, not in a response of its "
+                      "own.");
     }
     toolend(s, scratch, "ok", text, 0, 0, {}, 0);
 }
@@ -8773,22 +8734,6 @@ static b32 todonudge(Session *s, Arena scratch)
     s->todoseq = forgot ? s->log.seq : s->todoseq;
     prepare(s, scratch);
     return 1;
-}
-
-// After a step: many changes without the list changing is a sign that
-// it has gone stale.
-static void todoremind(Session *s, Arena scratch)
-{
-    if (!s->todos.len || s->mutations<TODO_REMIND) {
-        return;
-    }
-    s->mutations = 0;
-    nudge(s, scratch, N_REMIND, "You have made 12 changes since your todo "
-          "list last changed. If an item is finished, mark it with todo_write "
-          "(done, start), in the same response as your next tool call. If "
-          "the item in progress is still what you are doing, rename it to say "
-          "how far it got, or leave the list as it is; don't add items for "
-          "parts of it, as add puts them at the end.");
 }
 
 
@@ -17211,7 +17156,7 @@ static b32 cmdcovered(Session *s, Slice<CmdPath> paths, Slice<GuardPath> gps, iz
 // command line (winline), which the child is given verbatim. Returns 0
 // if it could not start, os_lasterr saying why.
 static b32 startcmd(Session *s, Arena scratch, CmdTool *ct, Slice<Str> argv,
-                    Str line, Slice<Str> writes, b32 any)
+                    Str line, Slice<Str> writes)
 {
     Engine  *e   = s->e;
     Block   *c   = &s->calls[s->callidx];
@@ -17219,7 +17164,6 @@ static b32 startcmd(Session *s, Arena scratch, CmdTool *ct, Slice<Str> argv,
     ShellRun sh  = {};
     sh.tool    = TOOL_SHELL;
     sh.cmd     = 1;
-    sh.any     = any;
     sh.timeout = ct->timeout>0 ? ct->timeout : SHELL_DEFAULT;
     sh.start   = os_ticks(e->os);
     sh.command = clone(&s->perm, cmdshowline(&scratch, argv));
@@ -17514,7 +17458,7 @@ static b32 cmdcall(Session *s, Arena scratch, CmdTool *ct)
     s->callfix = fix.len ? clone(&s->perm, fix) : Str{};
 
     toolstartat(s, scratch, s->callidx, argv, m.paths);
-    if (!startcmd(s, scratch, ct, argv, line, writes, m.any)) {
+    if (!startcmd(s, scratch, ct, argv, line, writes)) {
         Str err  = os_lasterr(os, &scratch);
         Str text = concat(&scratch, "The command could not be started: ", err);
         toolend(s, scratch, "error", text, 0, 0, {}, 0);
@@ -17725,7 +17669,6 @@ static void toolsdone(Session *s, Arena scratch)
             return;
         }
     }
-    todoremind(s, scratch);
     prepare(s, scratch);
 }
 

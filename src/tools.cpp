@@ -313,12 +313,6 @@ static Str roletools(Arena *a, Str base, Str list)
     return finish(&b);
 }
 
-// Tools that change files or run commands, for the todo reminder.
-static b32 toolmutates(i32 tool)
-{
-    return tool==TOOL_WRITE || tool==TOOL_EDIT || tool==TOOL_SHELL;
-}
-
 // Tools with a path argument for the guard to judge.
 static b32 toolhaspath(i32 tool)
 {
@@ -804,11 +798,6 @@ static Str tooljson(Arena *a, ToolEnv *te)
         "\"type\":\"string\"},\"status\":{\"type\":\"string\",\"enum\":[\"pending\","
         "\"in_progress\",\"done\"]}},\"required\":[\"content\",\"status\"],"
         "\"additionalProperties\":false}";
-    Str todorename =
-        "\"items\":{\"type\":\"object\",\"properties\":{\"from\":{"
-        "\"type\":\"string\",\"description\":\"The item, by its text\"},"
-        "\"to\":{\"type\":\"string\",\"description\":\"Its new text\"}},"
-        "\"required\":[\"from\",\"to\"],\"additionalProperties\":false}";
     Str askitem =
         "\"items\":{\"type\":\"object\",\"properties\":{\"question\":{"
         "\"type\":\"string\",\"description\":\"The whole question, ending "
@@ -909,24 +898,15 @@ static Str tooljson(Arena *a, ToolEnv *te)
         },
         {
             "todo_write",
-            "Keep a todo list for a task of three or more steps. Give todos, "
-            "the whole list, to begin one or to replace it. After that, change "
-            "it with done, start, add, remove and rename, naming items by their "
-            "text, and don't send the whole list again, not even to reword an "
-            "item. One item is in progress at a time: when none is, the first "
-            "pending one starts. Changes apply in the order add, remove, "
-            "rename, done, start, so one call can add an item and start it. "
-            "Never call it on its own: put it in the same "
-            "response as your other tool calls, such as the list with the "
-            "first call of the task, or an item marked done with the first "
-            "call of the next.",
+            "Keep a todo list for a task of three or more steps. Send todos, "
+            "the whole list, to begin it, and again to add, remove, reword or "
+            "reorder items. To mark items finished, send done with their text "
+            "instead. One item is in progress at a time: when it is done, the "
+            "next pending one starts. Send it in the same response as your "
+            "other tool calls, never in one of its own.",
             {
                 {"todos", "array", "The whole list, replacing any before", 0, todoitem},
-                {"done", "array", "Items now done", 0, "\"items\":{\"type\":\"string\"}"},
-                {"start", "string", "The item now in progress", 0, {}},
-                {"add", "array", "New items, at the end", 0, "\"items\":{\"type\":\"string\"}"},
-                {"remove", "array", "Items that no longer apply", 0, "\"items\":{\"type\":\"string\"}"},
-                {"rename", "array", "Items reworded in place, status kept", 0, todorename},
+                {"done", "array", "Items now finished, by their text", 0, "\"items\":{\"type\":\"string\"}"},
             },
         },
         {
@@ -1422,12 +1402,6 @@ struct TodoItem {
     i32 status;  // TODO_*
 };
 
-// todo_write's rename: an item named by its text, and its new text
-struct TodoRename {
-    Str from;
-    Str to;
-};
-
 // ask_user's questions: each with its options, of which the agent
 // recommends one (or, with multi, several), and the user's answers, as
 // option indices and words of their own.
@@ -1492,10 +1466,6 @@ struct Args {
     Slice<TodoItem> todos;      // todo_write: the whole list, if given
     b32             haslist;    // todo_write: todos was given
     Slice<Str>      tdone;      // todo_write: items to mark done, by text
-    Slice<Str>      tadd;       // todo_write: items to append
-    Slice<Str>      tremove;    // todo_write: items to remove
-    Slice<TodoRename> trename;  // todo_write: items to reword in place
-    Str             tstart;     // todo_write: the item to start, null if none
     Str             tag;        // edit as hashline: the file's tag as read
     Slice<HashEdit> hedits;
     Patch           patch;      // edit as patch
@@ -1756,27 +1726,9 @@ static Str argtodoname(Arena *a, Args *r, Str where, Json *e)
     return c;
 }
 
-// The status of an item named as an object ({content, status}), into
-// *st: TODO_PENDING when it has none.
-static void argtodostatus(Arena *a, Args *r, Str where, Json *e, Slice<i32> *st)
-{
-    i32  s = TODO_PENDING;
-    Json *v = e->type==JSON_OBJECT ? jsonget(e, "status") : e;
-    if (e->type==JSON_OBJECT && v->type!=JSON_MISSING && v->type!=JSON_NULL) {
-        s = todostatus(jsonstr(v));
-        if (s < 0) {
-            issue(a, r, where, "status must be pending, in_progress or done");
-            s = TODO_PENDING;
-        }
-    }
-    *st = push(a, *st, s);
-}
-
 // Items named by text: an array of strings, one string, or an array
-// encoded as a string, which some models send. With st, each item's
-// status too, for an item given as {content, status}.
-static Slice<Str> argtodonames(Arena *a, Args *r, Json *root, Str key,
-                               Slice<i32> *st = 0)
+// encoded as a string, which some models send.
+static Slice<Str> argtodonames(Arena *a, Args *r, Json *root, Str key)
 {
     Slice<Str> names = {};
     Json *v = jsonget(root, key);
@@ -1789,9 +1741,6 @@ static Slice<Str> argtodonames(Arena *a, Args *r, Json *root, Str key,
         return names;
     } else if (v->type != JSON_ARRAY) {
         Str n = argtodoname(a, r, key, v);
-        if (n.data && st) {
-            argtodostatus(a, r, key, v, st);
-        }
         return n.data ? push(a, names, n) : names;
     }
     iz n = 0;
@@ -1801,13 +1750,9 @@ static Slice<Str> argtodonames(Arena *a, Args *r, Json *root, Str key,
         putbyte(&at, '[');
         print(&at, (i64)n);
         putbyte(&at, ']');
-        Str where = finish(&at);
-        Str c     = argtodoname(a, r, where, e);
+        Str c = argtodoname(a, r, finish(&at), e);
         if (c.data) {
             names = push(a, names, c);
-            if (st) {
-                argtodostatus(a, r, where, e, st);
-            }
         }
     }
     if (n > TODO_ITEMS) {
@@ -1816,87 +1761,23 @@ static Slice<Str> argtodonames(Arena *a, Args *r, Json *root, Str key,
     return names;
 }
 
-// Items reworded: an array of {from, to}, one such object, or such an
-// array encoded as a string. Also taken: old and new for from and to,
-// and a [from, to] pair for an object.
-static Slice<TodoRename> argtodorenames(Arena *a, Args *r, Json *root)
-{
-    Slice<TodoRename> renames = {};
-    Json *v = jsonget(root, "rename");
-    if (v->type == JSON_STRING) {
-        Str t = trim(v->str);
-        JsonDoc d = t.len && (t[0]=='[' || t[0]=='{') ? jsonparse(a, t) : JsonDoc{};
-        v = d.ok ? d.root : v;
-    }
-    // One object, or one [from, to] pair, stands for an array of it
-    b32 one = v->type==JSON_OBJECT ||
-              (v->type==JSON_ARRAY && v->child && v->child->type==JSON_STRING);
-    if (v->type==JSON_MISSING || v->type==JSON_NULL) {
-        return renames;
-    } else if (!one && v->type!=JSON_ARRAY) {
-        issue(a, r, "rename", "must be an array of {from, to} objects");
-        return renames;
-    }
-    iz n = 0;
-    for (Json *e = one ? v : v->child; e; e = one ? 0 : e->next, n++) {
-        Buf at(a, 32);
-        print(&at, "rename[");
-        print(&at, (i64)n);
-        putbyte(&at, ']');
-        Str where = finish(&at);
-        Json *from = 0, *to = 0;
-        if (e->type == JSON_OBJECT) {
-            from = jsonget(e, "from");
-            from = from->type==JSON_MISSING ? jsonget(e, "old") : from;
-            to   = jsonget(e, "to");
-            to   = to->type==JSON_MISSING ? jsonget(e, "new") : to;
-        } else if (e->type==JSON_ARRAY && e->child && e->child->next &&
-                   !e->child->next->next) {
-            from = e->child;
-            to   = e->child->next;
-        }
-        if (!from || from->type!=JSON_STRING || !to || to->type!=JSON_STRING) {
-            issue(a, r, where, "must be an object with from and to, both text");
-            continue;
-        }
-        Str f = argtodoname(a, r, concat(a, where, ".from"), from);
-        Str t = argtodoname(a, r, concat(a, where, ".to"), to);
-        if (f.data && t.data) {
-            TodoRename x = {f, t};
-            renames = push(a, renames, x);
-        }
-    }
-    if (n > TODO_ITEMS) {
-        issue(a, r, "rename", "too many items: at most 50");
-    }
-    return renames;
-}
-
 // todo_write's arguments: the whole list as todos, an array of {content,
-// status} or such an array encoded as a string, and the changes to it,
-// done, start, add, remove and rename, each naming items by their text.
+// status} or such an array encoded as a string, and done, items marked
+// finished by their text. The tool's older changes (start, add, remove,
+// rename), still in the prefixes of sessions from before, fail the call
+// rather than vanish, and point to the whole list.
 static void argtodos(Arena *a, Args *r, Json *root)
 {
-    Slice<i32> addst = {};
-    r->tdone   = argtodonames(a, r, root, "done");
-    r->tadd    = argtodonames(a, r, root, "add", &addst);
-    r->tremove = argtodonames(a, r, root, "remove");
-    r->trename = argtodorenames(a, r, root);
-    Json *sv = jsonget(root, "start");
-    if (sv->type!=JSON_MISSING && sv->type!=JSON_NULL) {
-        r->tstart = argtodoname(a, r, "start", sv);
-    }
-
-    // An item added as {content, status} keeps its status (#81): done
-    // joins done, and in_progress is start, unless start names another,
-    // the first such item if several
-    for (iz i = 0; i < addst.len; i++) {
-        if (addst[i] == TODO_DONE) {
-            r->tdone = push(a, r->tdone, r->tadd[i]);
-        } else if (addst[i]==TODO_ACTIVE && !r->tstart.data) {
-            r->tstart = r->tadd[i];
+    static Str const gone[] = {"start", "add", "remove", "rename"};
+    for (i32 i = 0; i < countof(gone); i++) {
+        Json *g = jsonget(root, gone[i]);
+        if (g->type!=JSON_MISSING && g->type!=JSON_NULL) {
+            issue(a, r, gone[i], "is no longer taken: send todos, the whole "
+                  "list, to change items, and done to mark them finished");
+            break;
         }
     }
+    r->tdone = argtodonames(a, r, root, "done");
 
     Json *v = jsonget(root, "todos");
     if (v->type == JSON_STRING) {
@@ -1904,10 +1785,9 @@ static void argtodos(Arena *a, Args *r, Json *root)
         v = d.ok ? d.root : v;
     }
     if (v->type==JSON_MISSING || v->type==JSON_NULL) {
-        if (!r->tdone.len && !r->tadd.len && !r->tremove.len &&
-            !r->trename.len && !r->tstart.data && !r->issues.len) {
-            issue(a, r, "todos", "give todos, the whole list, or the changes "
-                  "to it: done, start, add, remove or rename");
+        if (!r->tdone.len && !r->issues.len) {
+            issue(a, r, "todos", "give todos, the whole list, or done, the "
+                  "items now finished");
         }
         return;
     } else if (v->type != JSON_ARRAY) {
@@ -4347,26 +4227,11 @@ static void todoerr(Buf *e, Str key, Str name, iz at)
     print(e, "\"\n");
 }
 
-// An item named by done or start: by its text now, else by the text a
-// rename in the same call gave a new one, so either names it.
-static iz todofindr(Arena scratch, Slice<TodoItem> items, Str name, Args *r)
-{
-    iz at = todofind(scratch, items, name);
-    for (iz i = 0; at==-1 && i<r->trename.len; i++) {
-        if (todofold(&scratch, r->trename[i].from) == todofold(&scratch, name)) {
-            at = todofind(scratch, items, r->trename[i].to);
-        }
-    }
-    Str inner = at==-1 ? todounquote(name) : Str{};
-    return inner.data ? todofindr(scratch, items, inner, r) : at;
-}
-
 // The list after a todo_write call: todos if given, else the list as it
-// was, then add, remove, rename, done and start, in that order. A rename
-// keeps the item's place and status. One item is in
-// progress at a time: start demotes any other, and when none is, the
-// first pending one starts. On a name that matches no item, or too many
-// items, *err says why and the list is as it was.
+// was, then the items done marks. One item is in progress at a time:
+// the first of several, and when none is, the first pending one starts.
+// On a name that matches no item, *err says why and the list is as it
+// was.
 static Slice<TodoItem> todoapply(Arena *a, Slice<TodoItem> cur, Args *r, Str *err)
 {
     Slice<TodoItem> items = {};
@@ -4375,75 +4240,13 @@ static Slice<TodoItem> todoapply(Arena *a, Slice<TodoItem> cur, Args *r, Str *er
         items = push(a, items, from[i]);
     }
     Buf e(a, 256);
-    for (iz i = 0; i < r->tadd.len; i++) {
-        // Adding an item that is there already (but for case and
-        // spacing) adds nothing, so a call repeated does no harm
-        Arena t   = *a;
-        Str   f   = todofold(&t, r->tadd[i]);
-        b32   dup = 0;
-        for (iz k = 0; k<items.len && !dup; k++) {
-            dup = todofold(&t, items[k].content) == f;
-        }
-        if (!dup) {
-            TodoItem n = {r->tadd[i], TODO_PENDING};
-            items = push(a, items, n);
-        }
-    }
-    for (iz i = 0; i < r->tremove.len; i++) {
-        iz at = todofind(*a, items, r->tremove[i]);
-        if (at < 0) {
-            todoerr(&e, "remove", r->tremove[i], at);
-            continue;
-        }
-        for (iz k = at; k+1 < items.len; k++) {
-            items[k] = items[k+1];
-        }
-        items.len--;
-    }
-    for (iz i = 0; i < r->trename.len; i++) {
-        TodoRename x  = r->trename[i];
-        iz         at = todofind(*a, items, x.from);
-        if (at < 0) {
-            todoerr(&e, "rename", x.from, at);
-            continue;
-        }
-        Arena t   = *a;
-        Str   f   = todofold(&t, x.to);
-        b32   dup = 0;
-        for (iz k = 0; k<items.len && !dup; k++) {
-            dup = k!=at && todofold(&t, items[k].content)==f;
-        }
-        if (dup) {
-            print(&e, "rename: another item is already \"");
-            print(&e, x.to);
-            print(&e, "\"\n");
-            continue;
-        }
-        items[at].content = x.to;
-    }
     for (iz i = 0; i < r->tdone.len; i++) {
-        iz at = todofindr(*a, items, r->tdone[i], r);
+        iz at = todofind(*a, items, r->tdone[i]);
         if (at < 0) {
             todoerr(&e, "done", r->tdone[i], at);
         } else {
             items[at].status = TODO_DONE;
         }
-    }
-    if (r->tstart.data) {
-        iz at = todofindr(*a, items, r->tstart, r);
-        if (at < 0) {
-            todoerr(&e, "start", r->tstart, at);
-        } else {
-            for (iz i = 0; i < items.len; i++) {
-                if (items[i].status == TODO_ACTIVE) {
-                    items[i].status = TODO_PENDING;
-                }
-            }
-            items[at].status = TODO_ACTIVE;
-        }
-    }
-    if (items.len > TODO_ITEMS) {
-        print(&e, "too many items: at most 50\n");
     }
     if (e.len) {
         print(&e, "The list is unchanged:\n");
@@ -4472,27 +4275,6 @@ static Slice<TodoItem> todoapply(Arena *a, Slice<TodoItem> cur, Args *r, Str *er
     }
     *err = {};
     return items;
-}
-
-// Whether a call sent the whole list again where a few words would have
-// said the same: TODO_SAME for the same items in the same order (done
-// and start), TODO_REWORDED for the same but a few reworded in place
-// (rename), else 0.
-enum { TODO_SAME = 1, TODO_REWORDED };
-static i32 todoresent(Slice<TodoItem> old, Args *r)
-{
-    if (!r->haslist || !old.len || r->todos.len!=old.len) {
-        return 0;
-    }
-    iz changed = 0;
-    for (iz i = 0; i < old.len; i++) {
-        changed += r->todos[i].content != old[i].content;
-    }
-    if (!changed) {
-        return TODO_SAME;
-    }
-    // A list mostly new is a new list, not a few items reworded
-    return changed<=3 && changed*2<old.len ? TODO_REWORDED : 0;
 }
 
 // Items not done yet, as todoshow lists them, or null if none.
@@ -4538,50 +4320,6 @@ static b32 todoprogress(Slice<TodoItem> old, Slice<TodoItem> now)
         }
     }
     return 0;
-}
-
-// What todo_write's summary line hides, as whole sentences, or null: an
-// item added after open ones, which lands at the end and not beside
-// them, and an item in progress set back to pending by starting
-// another. An agent once added "1a" for part of item 1, started it, and
-// never learned that it sat last while item 1 went back to pending.
-static Str todomoved(Arena *a, Slice<TodoItem> old, Slice<TodoItem> now, Args *r)
-{
-    Buf b(a, 256);
-    if (r->tadd.len) {
-        iz at = todofind(*a, now, r->tadd[0]);
-        b32 open = 0;  // an open item before the one just before it
-        for (iz i = 0; i < at-1; i++) {
-            open |= now[i].status != TODO_DONE;
-        }
-        if (at>0 && open) {
-            print(&b, r->tadd.len==1 ? Str("The added item is ")
-                                     : Str("The added items are "));
-            print(&b, "at the end, after \"");
-            print(&b, now[at-1].content);
-            print(&b, "\": add puts items there. ");
-        }
-    }
-    for (iz i = 0; i < old.len; i++) {
-        if (old[i].status != TODO_ACTIVE) {
-            continue;
-        }
-        for (iz k = 0; k < now.len; k++) {
-            if (now[k].content==old[i].content && now[k].status==TODO_PENDING) {
-                print(&b, "\"");
-                print(&b, now[k].content);
-                print(&b, "\" is pending again, as one item is in progress "
-                          "at a time. ");
-                break;
-            }
-        }
-        break;
-    }
-    if (!b.len) {
-        return {};
-    }
-    print(&b, "To note progress on an item still underway, rename it.\n");
-    return finish(&b);
 }
 
 

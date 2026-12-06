@@ -961,9 +961,11 @@ def sc_todo(model, n, req):
 
 
 def sc_todo_ops(model, n, req):
-    # The list sent with other calls, then changed item by item: done
-    # starts the next, a bad name changes nothing, add and remove
+    # The list sent with other calls, then changed: done starts the next,
+    # a bad name changes nothing, nor does an older change (add), and the
+    # whole list adds and removes items
     pend = lambda c: {"content": c, "status": "pending"}
+    done = lambda c: {"content": c, "status": "done"}
     if n == 0:
         yield from calls(model, n, [
             ("todo_write", {"todos": [pend("write a"), pend("write b")]}),
@@ -977,41 +979,16 @@ def sc_todo_ops(model, n, req):
     elif n == 3:
         yield from tool(model, n, "todo_write", {"done": ["WRITE  b"], "add": ["check"]})
     elif n == 4:
-        yield from tool(model, n, "todo_write", {"remove": ["check"]})
+        yield from tool(model, n, "todo_write",
+                        {"todos": [done("write a"), done("write b"), pend("check")]})
     elif n == 5:
-        # The whole list again, only a status changed
         yield from calls(model, n, [
-            ("todo_write", {"todos": [{"content": "write a", "status": "done"},
-                                      {"content": "write b", "status": "pending"}]}),
+            ("todo_write", {"todos": [done("write a"), pend("write b")]}),
             ("write", {"path": "c.txt", "content": "c\n"})])
     elif n == 6:
         yield from tool(model, n, "todo_write", {"done": ["write b"]})
     else:
         yield from answer(model, "Both written.")
-
-
-def sc_todo_rename(model, n, req):
-    # An item reworded in place by rename, then the whole list sent again
-    # to reword one, which earns the rename hint
-    item = lambda c, st="pending": {"content": c, "status": st}
-    if n == 0:
-        yield from calls(model, n, [
-            ("todo_write", {"todos": [item("write a"), item("write b"), item("check")]}),
-            ("write", {"path": "a.txt", "content": "a\n"})])
-    elif n == 1:
-        yield from calls(model, n, [
-            ("todo_write", {"rename": [{"from": "write b", "to": "write b twice"}],
-                            "done": ["write a"]}),
-            ("write", {"path": "b.txt", "content": "b\nb\n"})])
-    elif n == 2:
-        yield from calls(model, n, [
-            ("todo_write", {"todos": [item("write a", "done"), item("write b twice", "done"),
-                                      item("check both")]}),
-            ("read", {"path": "a.txt"})])
-    elif n == 3:
-        yield from tool(model, n, "todo_write", {"done": "check both"})
-    else:
-        yield from answer(model, "Done.")
 
 
 def sc_resume_qualified(model, n, req):
@@ -1042,20 +1019,6 @@ def sc_todo_cap(model, n, req):
                         {"todos": [{"content": "never", "status": "pending"}]})
     else:
         yield from answer(model, f"Stopping, attempt {n}.")
-
-
-def sc_todo_remind(model, n, req):
-    # Twelve changes without touching the list: one reminder
-    if n == 0:
-        yield from tool(model, n, "todo_write",
-                        {"todos": [{"content": "many files", "status": "in_progress"}]})
-    elif n <= 13:
-        yield from tool(model, n, "write", {"path": f"f{n}.txt", "content": f"{n}\n"})
-    elif n == 14:
-        yield from tool(model, n, "todo_write",
-                        {"todos": [{"content": "many files", "status": "done"}]})
-    else:
-        yield from answer(model, "Wrote many files.")
 
 
 def sc_rewind(model, n, req):
