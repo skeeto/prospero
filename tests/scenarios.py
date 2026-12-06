@@ -24554,11 +24554,12 @@ def term_run(t):
         read = ends[0].get("text", "") if ends else ""
         t.check("do not poll" in read and ", running" in read, f"read: {read!r}")
         t.check(not [e for e in evs if e.get("ev") == "notice"], "no notice while it runs")
+        # Its notice is left once the shell's exit and EOF are in, after the
+        # hang-up, as its slot goes: the first one's kept screen is then the
+        # only one. (The notices so far say nothing: the first one's is
+        # among them, and a notice is only an event at a request.)
         h.send("term.close", tid=tt.tid)
-        deadline = time.monotonic() + 5
-        while not [e for e in sessevs(h, sid) if e.get("ev") == "notice"] and \
-                time.monotonic() < deadline:
-            time.sleep(0.1)
+        waitstatus(t, h, "screens", 1)
         evs = turnof(h, sid)
         notices = [e for e in evs if e.get("ev") == "notice" and e.get("kind") == "terminal"]
         t.check(len(notices) == 1 and "closed while it ran" in notices[0].get("text", ""),
