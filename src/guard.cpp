@@ -718,6 +718,7 @@ struct GuardPath {
     Str real;      // symlinks resolved; null unless lexically inside
     b32 inside;    // allowed without asking
     b32 diverged;  // inside lexically, but a symlink leads out
+    b32 holed;     // inside lexically, but in a hole (another session's)
     b32 config;    // Prospero's own configuration: asked about each time
     Str deny;      // the user's deny holding it, when not inside: asked
                    // about each time, never always, and refused in Bypass
@@ -761,6 +762,7 @@ static GuardPath guardpath(Os *os, Arena *a, Guard *g, Str path, b32 read)
         r.inside = in && !cut;
     }
     r.diverged = !r.inside && !holed;
+    r.holed    = !r.inside && holed;
     if (!r.inside && guardhasdeny(g)) {
         r.deny = guarddenyform(g, r.real.data ? r.real : r.path, read, 1);
     }

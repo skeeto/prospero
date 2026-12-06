@@ -17,15 +17,20 @@ In [bash (builtin)](help:sessions#the-sessions-menu), the paths a
 command names itself (its redirections, `source`, `cd`, `test` and
 `[[`, globs, the scripts it runs) are held to these rules: a write
 outside the working directory and the write grants, or of Prospero's
-configuration, a read (`<`, `$(<FILE)`, `source`) of a file the read
-tool would ask about, and anything at all in a denied path, fails at
-once with a message saying why, without asking, and the agent is
-pointed to the file tools. Once you let the read tool always read a
-folder, commands read there too. A link is judged by where it leads.
-Plan mode lets such a command write only the plan file and the
-agent's scratch files, and Bypass mode read anything and write
-anything but a denied path and Prospero's state directory. For now
-`cd`, `test`, globs and the stats behind them are held only by denies. The programs a command runs
+configuration, a read (`<`, `$(<FILE)`, `source`, `BASH_ENV`), a `cd`
+or a glob where the read tool would ask, and anything at all in a
+denied path, fails at once with a message saying why, without asking,
+and the agent is pointed to the file tools. A glob that names a place
+outside stops the command, as bash's `failglob` does; one that only
+meets a denied folder or a link leading out passes it by. Once you let the read
+tool always read a folder, commands read, glob and `cd` there too. A
+link is judged by where it leads. Plan mode lets such a command write
+only the plan file and the agent's scratch files, and Bypass mode
+read, glob and `cd` anywhere and write anything but a denied path and
+Prospero's state directory. `test` and the search for a command are
+held only by denied paths, as is what your own login profile reads
+(`[shell] login = true`), unless the agent has set `BASH_ENV`, `ENV`
+or another `HOME`, since then it could have chosen what runs. The programs a command runs
 (`rm`, `cp`, `sed -i`) are not held, and in other shells nothing holds
 a command. A command sees the rules as they were when it started: a
 grant made while a background job runs reaches only later commands.
@@ -85,7 +90,7 @@ folder, the roots and the temporary directories, which you cannot
 change here. Then each path granted or denied, with three boxes:
 
 - **Read**: read it, and everything in it, without asking, with the
-  read tool and in bash (builtin)'s redirections.
+  read tool, and in bash (builtin) with redirections, `cd` and globs.
 - **Write**: write there too.
 - **Deny**: the file tools ask there every time, with no Always, even
   inside the session's folder or a grant; grep and glob leave it out of

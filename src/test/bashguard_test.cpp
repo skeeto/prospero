@@ -24,7 +24,7 @@ static void test_bashguard(Test *t)
     }
 
     Os *os = newos(a, 1<<20);
-    Str dirs[] = {"/w", "/w/sec", "/w/sec/open", "/w/src", "/out", "/grant",
+    Str dirs[] = {"/w", "/w/sec", "/w/sec/open", "/w/src", "/w/wt", "/out", "/grant",
                   "/rgrant", "/state", "/state/sess", "/scr", "/cfg"};
     for (iz i = 0; i < countof(dirs); i++) {
         os_mkdirs(os, *a, dirs[i]);
@@ -46,6 +46,7 @@ static void test_bashguard(Test *t)
     guardadd(os, a, &g, "/rgrant", ROOT_HIDDEN|ROOT_READ);
     guarddeny(os, a, &g, "/w/sec");
     guardadd(os, a, &g, "/w/sec/open", ROOT_HIDDEN);  // a grant reopens it
+    guardhole(os, a, &g, "/w/wt");  // another session's worktree
 
     BashGuard bg = {};
     bg.g           = g;
@@ -110,8 +111,105 @@ static void test_bashguard(Test *t)
     expect(t, "read the state dir", bgcheck(t, os, &bg, BASHG_READ, "/state/other"), unread);
     expect(t, "read a NUL", bgcheck(t, os, &bg, BASHG_READ, Str{(u8 *)"/w/a\0b", 6}), unread);
     expect(t, "look outside", bgcheck(t, os, &bg, BASHG_LOOK, "/out"), allow);
-    expect(t, "look in a deny", bgcheck(t, os, &bg, BASHG_LOOK, "/w/sec/key"),
-           istr(a, BASHG_DENIED));
+    expect(t, "look in a deny, quietly", bgcheck(t, os, &bg, BASHG_LOOK, "/w/sec/key"),
+           istr(a, BASHG_QUIET));
+    Str unenter = istr(a, BASHG_UNENTER);
+    expect(t, "cd inside", bgcheck(t, os, &bg, BASHG_ENTER, "/w/src"), allow);
+    expect(t, "cd outside", bgcheck(t, os, &bg, BASHG_ENTER, "/out"), unenter);
+    expect(t, "cd up out", bgcheck(t, os, &bg, BASHG_ENTER, "/w/.."), unenter);
+    expect(t, "cd through a link out", bgcheck(t, os, &bg, BASHG_ENTER, "/w/away"), unenter);
+    expect(t, "cd a read grant", bgcheck(t, os, &bg, BASHG_ENTER, "/rgrant"), allow);
+    expect(t, "cd a deny", bgcheck(t, os, &bg, BASHG_ENTER, "/w/sec"), istr(a, BASHG_DENIED));
+    expect(t, "cd the state dir", bgcheck(t, os, &bg, BASHG_ENTER, "/state"), unenter);
+    expect(t, "cd a NUL", bgcheck(t, os, &bg, BASHG_ENTER, Str{(u8 *)"/w/a\0b", 6}), unenter);
+    expect(t, "glob inside", bgcheck(t, os, &bg, BASHG_LIST, "/w/src"), allow);
+    expect(t, "glob outside", bgcheck(t, os, &bg, BASHG_LIST, "/out"),
+           istr(a, BASHG_UNLIST));
+    expect(t, "glob root", bgcheck(t, os, &bg, BASHG_LIST, "/"), istr(a, BASHG_UNLIST));
+    expect(t, "glob a grant", bgcheck(t, os, &bg, BASHG_LIST, "/grant"), allow);
+    expect(t, "glob a deny, quietly", bgcheck(t, os, &bg, BASHG_LIST, "/w/sec"),
+           istr(a, BASHG_QUIET));
+    expect(t, "glob a link out, quietly", bgcheck(t, os, &bg, BASHG_LIST, "/w/away"),
+           istr(a, BASHG_QUIET));
+    expect(t, "glob through a link out, quietly",
+           bgcheck(t, os, &bg, BASHG_LIST, "/w/away/file"), istr(a, BASHG_QUIET));
+    expect(t, "glob up out", bgcheck(t, os, &bg, BASHG_LIST, "/w/.."), istr(a, BASHG_UNLIST));
+    expect(t, "glob a hole, quietly", bgcheck(t, os, &bg, BASHG_LIST, "/w/wt"),
+           istr(a, BASHG_QUIET));
+    expect(t, "cd a hole", bgcheck(t, os, &bg, BASHG_ENTER, "/w/wt"), unenter);
+
+    // What the library asks, by its op, flags and purpose
+    {
+        i32 S = BASHG_WHY_STARTUP;
+        struct { i32 op, flags, why; b32 own; i32 want; } c[] = {
+            {BASHG_UB_OPEN, 1, BASHG_WHY_REDIRECT, 1, BASHG_READ},
+            {BASHG_UB_OPEN, 2|4|8, BASHG_WHY_REDIRECT, 1, BASHG_WRITE},
+            {BASHG_UB_OPEN, 1|16, BASHG_WHY_REDIRECT, 1, BASHG_WRITE},
+            {BASHG_UB_OPEN, 1, BASHG_WHY_SOURCE, 1, BASHG_READ},
+            {BASHG_UB_OPEN, 1, BASHG_WHY_SOURCE|S, 1, BASHG_LOOK},
+            {BASHG_UB_OPEN, 1, BASHG_WHY_SOURCE|S, 0, BASHG_READ},     // steered
+            {BASHG_UB_STAT, 0, BASHG_WHY_CHDIR|S, 1, BASHG_LOOK},
+            {BASHG_UB_STAT, 0, BASHG_WHY_CHDIR|S, 0, BASHG_ENTER},
+            {BASHG_UB_LIST, 1, BASHG_WHY_GLOB|S, 0, BASHG_LIST},
+            {BASHG_UB_OPEN, 2|4, BASHG_WHY_REDIRECT|S, 1, BASHG_WRITE},
+            {BASHG_UB_OPEN, 1, BASHG_WHY_CONFIG|S, 1, BASHG_READ},
+            {BASHG_UB_STAT, 0, BASHG_WHY_CONFIG|S, 1, BASHG_LOOK},
+            {BASHG_UB_OPEN, 1, BASHG_WHY_CONFIG, 1, BASHG_READ},
+            {BASHG_UB_OPEN, 1, BASHG_WHY_SCRIPT, 1, BASHG_READ},
+            {BASHG_UB_OPEN, 1, BASHG_WHY_COMMAND, 1, BASHG_LOOK},
+            {BASHG_UB_OPEN, 1, BASHG_WHY_COMPLETE, 1, BASHG_READ},
+            {BASHG_UB_OPEN, 1, BASHG_WHY_BUILTIN, 1, BASHG_READ},
+            {BASHG_UB_OPEN, 1, BASHG_WHY_OTHER, 1, BASHG_READ},
+            {BASHG_UB_OPEN, 1, 77, 1, BASHG_READ},                // a purpose unknown
+            {99, 1, BASHG_WHY_REDIRECT, 1, BASHG_READ},           // an op unknown
+            {BASHG_UB_STAT, 0, BASHG_WHY_CHDIR, 1, BASHG_ENTER},
+            {BASHG_UB_STAT, 0, BASHG_WHY_CDPATH, 1, BASHG_LOOK},
+            {BASHG_UB_STAT, 0, BASHG_WHY_COMMAND, 1, BASHG_LOOK},
+            {BASHG_UB_STAT, 1, BASHG_WHY_TEST, 1, BASHG_LOOK},
+            {BASHG_UB_LIST, 1, BASHG_WHY_GLOB, 1, BASHG_LIST},
+            {BASHG_UB_STAT, 0, BASHG_WHY_GLOB, 1, BASHG_LIST},
+            {BASHG_UB_READLINK, 0, BASHG_WHY_GLOB, 1, BASHG_LOOK},
+            {BASHG_UB_LIST, 1, BASHG_WHY_COMPLETE, 1, BASHG_LIST},
+            {BASHG_UB_STAT, 0, BASHG_WHY_COMPLETE, 1, BASHG_LIST},
+            {BASHG_UB_READLINK, 0, BASHG_WHY_OTHER, 1, BASHG_LOOK},
+            {BASHG_UB_STAT, 0, BASHG_WHY_OTHER, 1, BASHG_LOOK},
+            {BASHG_UB_TEMPFILE, 1|2|4|32, BASHG_WHY_HEREDOC, 1, BASHG_TEMP},
+        };
+        for (iz i = 0; i < countof(c); i++) {
+            expect(t, concat(a, "class ", istr(a, i)),
+                   istr(a, bashguardclass(c[i].op, c[i].flags, c[i].why, c[i].own)),
+                   istr(a, c[i].want));
+        }
+    }
+
+    // Startup is the user's own only when nothing the script set steers it
+    {
+        BashGuard h = bg;
+        h.g.home = "/home/u";
+        struct { Str env[3]; b32 win; b32 want; } c[] = {
+            {{"HOME=/home/u", "PATH=/bin"}, 0, 1},
+            {{"HOME=/home/u/"}, 0, 1},
+            {{"PATH=/bin"}, 0, 1},
+            {{"HOME=/w"}, 0, 0},
+            {{"HOME=/home/u", "BASH_ENV=/w/e.sh"}, 0, 0},
+            {{"HOME=/home/u", "ENV=$(x)"}, 0, 0},
+            {{"HOME=/home/u", "BASH_ENV="}, 0, 1},
+            {{"HOME=C:\\Users\\U", "USERPROFILE=c:/users/u/"}, 1, 1},
+            {{"USERPROFILE=C:/w"}, 1, 0},
+            {{"HOME=/home/U"}, 0, 0},
+        };
+        for (iz i = 0; i < countof(c); i++) {
+            Slice<Str> env = {};
+            for (iz j = 0; j<3 && c[i].env[j].len; j++) {
+                env = push(a, env, c[i].env[j]);
+            }
+            BashGuard g = h;
+            g.g.win  = c[i].win;
+            g.g.home = c[i].win ? Str("C:/Users/U") : Str("/home/u");
+            expect(t, concat(a, "own ", istr(a, i)), istr(a, bashguardown(&g, env)),
+                   istr(a, c[i].want));
+        }
+    }
 
     // A .. after a link is where the kernel takes it: the parent of
     // where the link leads
@@ -158,6 +256,7 @@ static void test_bashguard(Test *t)
         open.g.holes = {};
         i64 before = os->realpaths;
         bgcheck(t, os, &open, BASHG_LOOK, "/usr/bin/ls");
+
         bgcheck(t, os, &open, BASHG_TEMP, "/tmp");
         for (i32 i = 0; i < 200; i++) {
             Arena s = t->perm;
@@ -166,6 +265,8 @@ static void test_bashguard(Test *t)
         }
         open.mode = BASHG_BYPASS;
         bgcheck(t, os, &open, BASHG_READ, "/out/file");
+        bgcheck(t, os, &open, BASHG_ENTER, "/out");
+        bgcheck(t, os, &open, BASHG_LIST, "/");
         expect(t, "no denies, no lookups", istr(a, os->realpaths - before), "0");
     }
 
@@ -202,6 +303,8 @@ static void test_bashguard(Test *t)
                bgcheck(t, os, &p, BASHG_READ, "/out/file"), unread);
         expect(t, "plan still denies", bgcheck(t, os, &p, BASHG_READ, "/w/sec/key"),
                istr(a, BASHG_DENIED));
+        expect(t, "plan cds in the workspace", bgcheck(t, os, &p, BASHG_ENTER, "/w/src"), allow);
+        expect(t, "plan cds only there", bgcheck(t, os, &p, BASHG_ENTER, "/out"), unenter);
     }
 
     // Bypass: anywhere but the state directory and the denies
@@ -221,10 +324,14 @@ static void test_bashguard(Test *t)
                bgcheck(t, os, &b, BASHG_READ, "/state/other"), allow);
         expect(t, "bypass reads no deny", bgcheck(t, os, &b, BASHG_READ, "/w/sec/key"),
                istr(a, BASHG_DENIED));
+        expect(t, "bypass cds anywhere", bgcheck(t, os, &b, BASHG_ENTER, "/"), allow);
+        expect(t, "bypass globs anywhere", bgcheck(t, os, &b, BASHG_LIST, "/out"), allow);
+        expect(t, "bypass cds no deny", bgcheck(t, os, &b, BASHG_ENTER, "/w/sec"),
+               istr(a, BASHG_DENIED));
     }
 
     // Every reason is one line, and short enough for the library's 255
-    for (i32 r = BASHG_DENIED; r <= BASHG_FAR; r++) {
+    for (i32 r = BASHG_DENIED; r <= BASHG_UNLIST; r++) {
         Str why = bashguardwhy(r);
         expect(t, concat(a, "reason ", istr(a, r)),
                istr(a, why.len>0 && why.len<200 && find(why, "\n")<0), "1");
@@ -252,40 +359,5 @@ static void test_bashguard(Test *t)
                istr(a, BASHG_FAR));
         expect(t, "win device allowed",
                istr(a, bashguardcheck(os, *a, &w, BASHG_WRITE, "//./NUL")), allow);
-    }
-
-    // BASH_ENV and ENV, which the library reads unasked, go when the
-    // guard would refuse their file
-    {
-        Slice<Str> env = {};
-        env = push(a, env, Str("BASH_ENV=/w/sec/key"));
-        env = push(a, env, Str("ENV=/w/src/a.c"));
-        env = push(a, env, Str("HOME=/home/u"));
-        Arena wa = carve(a, 4096);
-        Buf   warn(&wa, 256);
-        Slice<Str> got = bashguardenv(os, a, &bg, env, &warn);
-        expect(t, "bash_env denied dropped", envget(got, "BASH_ENV", 0), "");
-        expect(t, "env inside kept", envget(got, "ENV", 0), "/w/src/a.c");
-        expect(t, "bash_env warning", finish(&warn),
-               concat(a, "bash: BASH_ENV: ", concat(a, bashguardwhy(BASHG_DENIED), "\n")));
-        env = {};
-        env = push(a, env, Str("BASH_ENV=/out/file"));
-        env = push(a, env, Str("ENV=$HOME/x"));
-        Buf warn2(&wa, 256);
-        got = bashguardenv(os, a, &bg, env, &warn2);
-        expect(t, "bash_env outside dropped", envget(got, "BASH_ENV", 0), "");
-        expect(t, "env with an expansion dropped", envget(got, "ENV", 0), "");
-        env = {};
-        env = push(a, env, Str("BASH_ENV=rel/x"));
-        BashGuard b = bg;
-        b.mode = BASHG_BYPASS;
-        Buf warn3(&wa, 256);
-        got = bashguardenv(os, a, &b, env, &warn3);
-        expect(t, "bash_env relative dropped", envget(got, "BASH_ENV", 0), "");
-        env = {};
-        env = push(a, env, Str("BASH_ENV=/out/file"));
-        Buf warn4(&wa, 256);
-        got = bashguardenv(os, a, &b, env, &warn4);
-        expect(t, "bash_env outside in Bypass kept", envget(got, "BASH_ENV", 0), "/out/file");
     }
 }

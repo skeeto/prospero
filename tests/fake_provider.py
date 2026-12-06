@@ -499,7 +499,7 @@ def sc_builtin_carry(model, n, req):
         'F=$(type -t f || echo none) G=$(g)"',
         'unset Y; cd /',
         'echo "PWD=$PWD"; echo "X=${X-unset} Y=${Y-unset}"',
-        'export W=1; cd sub; kill -TERM $$',
+        'export W=1; cd ..; kill -TERM $$',
         'echo "PWD=$PWD"; echo "W=${W-unset}"; exit 3',
     ]
     if n < len(calls):

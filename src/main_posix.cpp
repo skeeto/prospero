@@ -5183,11 +5183,23 @@ struct BashRun {
     Slice<Str> delta;  // the run's own export changes (ub_exit.delta)
     b32        known;  // delta was reported
     BashGuard *guard;  // --guard: what the script names is held to it
+    b32        own;    // the startup files read the user's own (bashguardown)
     Os        *os;
     Arena      scratch;  // the access hook's, carved apart from perm
 };
 
-static_assert(UB_VERSION >= 0x000900, "ub_exit.delta, linger, UB_SYSROOT, UB_TERMINAL, job control");
+static_assert(UB_VERSION >= 0x000a00, "ub_exit.delta, linger, UB_SYSROOT, UB_TERMINAL, job control, "
+              "ub_access.why, UB_LOUD");
+// bashguardclass's copy of the library's numbering
+static_assert((int)BASHG_UB_OPEN==(int)UB_OPEN && (int)BASHG_UB_STAT==(int)UB_STAT &&
+              (int)BASHG_UB_READLINK==(int)UB_READLINK && (int)BASHG_UB_LIST==(int)UB_LIST &&
+              (int)BASHG_UB_TEMPFILE==(int)UB_TEMPFILE, "ub_access.op");
+static_assert((int)BASHG_UB_WRITES==(int)(UB_WRITE|UB_CREATE|UB_TRUNC|UB_APPEND), "ub_access.flags");
+static_assert((int)BASHG_WHY_REDIRECT==(int)UB_WHY_REDIRECT && (int)BASHG_WHY_SOURCE==(int)UB_WHY_SOURCE &&
+              (int)BASHG_WHY_SCRIPT==(int)UB_WHY_SCRIPT && (int)BASHG_WHY_COMMAND==(int)UB_WHY_COMMAND &&
+              (int)BASHG_WHY_CHDIR==(int)UB_WHY_CHDIR && (int)BASHG_WHY_GLOB==(int)UB_WHY_GLOB &&
+              (int)BASHG_WHY_COMPLETE==(int)UB_WHY_COMPLETE && (int)BASHG_WHY_CONFIG==(int)UB_WHY_CONFIG &&
+              (int)BASHG_WHY_STARTUP==(int)UB_STARTUP, "ub_access.why");
 
 static ub_os *bashos;
 static b32    bashterm;  // --term: the run has the terminal (UB_TERMINAL)
@@ -5280,18 +5292,13 @@ static int bashonaccess(void *user, ub_access const *acc, char const **reason)
 {
     static char why[256];
     BashRun *run   = (BashRun *)user;
-    b32      write = acc->op==UB_OPEN &&
-                     (acc->flags & (UB_WRITE|UB_CREATE|UB_TRUNC|UB_APPEND));
-    i32      op    = write                 ? BASHG_WRITE :
-                     acc->op==UB_TEMPFILE  ? BASHG_TEMP  :
-                     acc->op==UB_STAT      ? BASHG_LOOK  :
-                     acc->op==UB_READLINK  ? BASHG_LOOK  :
-                     acc->op==UB_LIST      ? BASHG_LOOK  :
-                     BASHG_READ;  // an open to read, or an op unknown: held
+    i32      op    = bashguardclass(acc->op, acc->flags, acc->why, run->own);
     Str      path  = bashcstr(acc->path);
     i32      r     = bashguardcheck(run->os, run->scratch, run->guard, op, path);
     if (r == BASHG_ALLOW) {
         return 0;
+    } else if (r == BASHG_QUIET) {
+        return -UB_EACCES;  // no reason: the glob passes it by
     }
     Str text = bashguardwhy(r);
     iz  n    = text.len<(iz)sizeof(why)-1 ? text.len : (iz)sizeof(why)-1;
@@ -5452,12 +5459,6 @@ static void bashnever(int) {}
             env = bashapply(&a, env, carry.exports, 0);
         }
     }
-    if (guard.ok) {
-        Arena wa = carve(&a, 4096);
-        Buf   warn(&wa, 256);
-        env = bashguardenv(&os, &a, &guard, env, &warn);
-        writeall(2, finish(&warn));
-    }
     Str pwd = envget(env, "PWD", 0);
     if (pwd.len) {
         struct stat p, d;
@@ -5486,6 +5487,7 @@ static void bashnever(int) {}
     cfg.exit   = bashterm ? 0 : bashonexit;  // a tab carries no state
     if (guard.ok) {
         run.guard   = &guard;
+        run.own     = bashguardown(&guard, env);
         run.os      = &os;
         run.scratch = carve(&a, (iz)1<<20);
         cfg.access  = bashonaccess;
@@ -5496,6 +5498,9 @@ static void bashnever(int) {}
     // on, but for those that ran in its group (background pipelines,
     // `( )&`, coprocs), which die with it
     cfg.flags  = bashterm ? UB_TERMINAL : 0;
+    // A glob or a CDPATH search the guard refuses says why, not merely
+    // matching nothing
+    cfg.flags |= guard.ok ? UB_LOUD : 0;
 
     ub_cmd cmd = {};
     cmd.argc   = nargs;

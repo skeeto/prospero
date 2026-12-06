@@ -6,20 +6,21 @@
 // library, so the tests cover it.
 //
 // The policy: the user's denies hold every access. A read (an open to
-// read: a redirection, $(<f), source, a script without #!) reaches only
-// what the read tool reads without asking: the workspace, the roots and
-// grants, scratch, the session's records and plan files, and devices;
-// in Bypass, anything. A write (an open to write, create, truncate or
+// read: a redirection, $(<f), source, BASH_ENV), a cd, and a glob's
+// listing reach only what the read tool reads without asking: the
+// workspace, the roots and grants, scratch, the session's records and
+// plan files, and devices; in Bypass, anything. A write (an open to write, create, truncate or
 // append, and a rename's target) needs the workspace or a write grant,
 // but for a device (/dev/null, /dev/tty); plan mode writes only the plan
 // file and scratch; Bypass writes anywhere but the state directory; the
 // configuration's files are refused, as the file tools ask about them
 // each time. A link is judged where it leads, a .. after a link where
 // the kernel takes it, and on Windows a device, stream or network path
-// is refused but for a device's own name (//./NUL). A here-document's
-// file, stats, listings and link reads (cd, globs, tests, PATH searches)
-// are held to the denies alone, as unabashed 0.9.0 cannot tell a cd
-// from a PATH search. The hook cannot wait for an answer, so what the
+// is refused but for a device's own name (//./NUL). The library says
+// what each access is for (ub_access.why, unabashed 0.10.0), and
+// bashguardclass sorts them: a here-document's file, tests, PATH
+// searches, cd's probes, and what a login profile reads, when nothing
+// the script set could have steered it, are held to the denies alone. The hook cannot wait for an answer, so what the
 // file tools would ask about is refused, with a reason that sends the
 // agent to them. Programs the script runs are not held: they open what
 // they like.
@@ -177,8 +178,58 @@ enum : i32 {
     BASHG_READ,   // an open to read
     BASHG_WRITE,  // an open to write, create, truncate or append
     BASHG_TEMP,   // a here-document's file, made in a directory
-    BASHG_LOOK,   // a stat, a listing, a link read
+    BASHG_LOOK,   // anything else: a test, a PATH search, a link read
+    BASHG_ENTER,  // the directory cd, pushd or popd decides on
+    BASHG_LIST,   // a glob's listing or probe
 };
+
+// The library's numbering of ub_access (unabashed.h, 0.10.0), copied so
+// that this file needs no library; the hosts check that they agree.
+enum : i32 {
+    BASHG_UB_OPEN = 1, BASHG_UB_STAT, BASHG_UB_READLINK, BASHG_UB_LIST,
+    BASHG_UB_TEMPFILE,
+};
+enum : i32 {
+    BASHG_UB_WRITES = 2|4|8|16,  // UB_WRITE|UB_CREATE|UB_TRUNC|UB_APPEND
+};
+enum : i32 {
+    BASHG_WHY_OTHER, BASHG_WHY_REDIRECT, BASHG_WHY_SOURCE, BASHG_WHY_SCRIPT,
+    BASHG_WHY_COMMAND, BASHG_WHY_CHDIR, BASHG_WHY_CDPATH, BASHG_WHY_TEST,
+    BASHG_WHY_GLOB, BASHG_WHY_COMPLETE, BASHG_WHY_HISTORY, BASHG_WHY_HEREDOC,
+    BASHG_WHY_BUILTIN, BASHG_WHY_CONFIG,
+    BASHG_WHY_STARTUP = 0x100,
+};
+
+// An access as the library asks it (op, flags, why), as the guard holds
+// it. A write is always a write. With own, what the startup files read
+// is the user's (a login profile), but for the BASH_ENV or ENV file
+// itself (CONFIG); the host sets own only when the script cannot have
+// steered startup: no BASH_ENV or ENV, and HOME the user's, since all
+// of BASH_ENV's own work is marked startup too. A #! line is read only
+// to report a bad interpreter. Any other open, a script without #!
+// included (the shell runs it, and verbose shows it), is a read.
+// Completion's listings (compgen -f) are a glob's.
+static i32 bashguardclass(i32 op, i32 flags, i32 why, b32 own)
+{
+    i32 w = why & 0xff;
+    if (op==BASHG_UB_OPEN && (flags & BASHG_UB_WRITES)) {
+        return BASHG_WRITE;
+    } else if (op == BASHG_UB_TEMPFILE) {
+        return BASHG_TEMP;
+    } else if (own && (why & BASHG_WHY_STARTUP) && w!=BASHG_WHY_CONFIG) {
+        return BASHG_LOOK;
+    } else if (op==BASHG_UB_OPEN || (op!=BASHG_UB_STAT && op!=BASHG_UB_READLINK &&
+                                     op!=BASHG_UB_LIST)) {
+        return w==BASHG_WHY_COMMAND ? BASHG_LOOK : BASHG_READ;
+    } else if (op == BASHG_UB_READLINK) {
+        return BASHG_LOOK;
+    } else if (w == BASHG_WHY_CHDIR) {
+        return BASHG_ENTER;
+    } else if (w==BASHG_WHY_GLOB || w==BASHG_WHY_COMPLETE) {
+        return BASHG_LIST;
+    }
+    return BASHG_LOOK;
+}
 
 // The answer, and with a refusal, why.
 enum : i32 {
@@ -191,6 +242,11 @@ enum : i32 {
     BASHG_UNREAD,   // a read outside the workspace and the grants
     BASHG_LINKOUT,  // a read through a link leading out of them
     BASHG_FAR,      // Windows: a device, stream or network path
+    BASHG_UNENTER,  // a cd outside the workspace and the grants
+    BASHG_UNLIST,   // a glob outside them
+    BASHG_QUIET,    // refused without a reason, so the shell passes it
+                    // by: a glob's step into a deny, a link out or a hole,
+                    // a PATH, source or CDPATH candidate in a deny
 };
 
 static b32 bashguardsame(Str a, Str b, b32 win)
@@ -212,6 +268,11 @@ static i32 bashguarddecide(BashGuard *bg, i32 op, Str lex, Str real, b32 inside,
         return BASHG_DENIED;
     } else if (op==BASHG_TEMP || op==BASHG_LOOK) {
         return BASHG_ALLOW;
+    } else if (op==BASHG_ENTER || op==BASHG_LIST) {
+        if (inside || bg->mode==BASHG_BYPASS) {
+            return BASHG_ALLOW;
+        }
+        return op==BASHG_ENTER ? BASHG_UNENTER : BASHG_UNLIST;
     } else if (op == BASHG_READ) {
         if (inside || plan || device || bg->mode==BASHG_BYPASS) {
             return BASHG_ALLOW;
@@ -270,6 +331,14 @@ static Str bashguardwhy(i32 r)
     case BASHG_FAR:
         return "a Windows device, stream or network path; name the file by its "
                "drive path instead";
+    case BASHG_UNENTER:
+        return "outside your workspace, or a link leads out of it; look there with "
+               "the read and glob tools, which ask the user; once they always allow "
+               "it, cd can go there too";
+    case BASHG_UNLIST:
+        return "outside your workspace, or a link leads out of it; search there with "
+               "the glob tool, which asks the user; once they always allow it, "
+               "globs can match there too";
     }
     return {};
 }
@@ -335,15 +404,53 @@ static Str bashguardphys(Os *os, Arena *a, Str cwd, Str path)
     return cur;
 }
 
+// Whether what the startup files read is the user's own, for
+// bashguardclass: not when the run's environment, which carried
+// exports shape, names a BASH_ENV or ENV (whose whole run is marked
+// startup), nor a home other than the user's (whose profile the agent
+// could have written). Windows: USERPROFILE too, and either slash.
+static b32 bashguardown(BashGuard *bg, Slice<Str> env)
+{
+    b32 win = bg->g.win;
+    if (envget(env, "BASH_ENV", win).len || envget(env, "ENV", win).len) {
+        return 0;
+    }
+    Str homes[] = {"HOME", "USERPROFILE"};
+    for (iz i = 0; i < (win ? 2 : 1); i++) {
+        Str v = envget(env, homes[i], win);
+        if (!v.len) {
+            continue;
+        }
+        Str h = bg->g.home;
+        for (; v.len>1 && (v[v.len-1]=='/' || (win && v[v.len-1]=='\\')); v.len--) {}
+        for (; h.len>1 && h[h.len-1]=='/'; h.len--) {}
+        b32 same = v.len == h.len;
+        for (iz j = 0; same && j < v.len; j++) {
+            u8 a = v[j], b = h[j];
+            if (win) {
+                a = a=='\\' ? '/' : a>='A' && a<='Z' ? (u8)(a+32) : a;
+                b = b=='\\' ? '/' : b>='A' && b<='Z' ? (u8)(b+32) : b;
+            }
+            same = a == b;
+        }
+        if (!same) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 // The hook's question: an access of kind op to path, as the library
 // names it (absolute; Windows: native with forward slashes). Without
-// the user's denies, nothing but a write needs a look at the file
-// system, so a PATH search costs nothing.
+// the user's denies, only what is held (a write, and outside Bypass a
+// read, a cd or a glob) needs a look at the file system, so a PATH
+// search or a test costs nothing.
 static i32 bashguardcheck(Os *os, Arena scratch, BashGuard *bg, i32 op, Str path)
 {
     Guard *g      = &bg->g;
     b32    bypass = bg->mode == BASHG_BYPASS;
-    b32    held   = op==BASHG_WRITE || (op==BASHG_READ && !bypass);
+    b32    held   = op==BASHG_WRITE ||
+                    ((op==BASHG_READ || op==BASHG_ENTER || op==BASHG_LIST) && !bypass);
     if (g->win && bashguardwindev(path)) {
         return BASHG_ALLOW;
     } else if (g->win && bashguardfar(path)) {
@@ -351,7 +458,9 @@ static i32 bashguardcheck(Os *os, Arena scratch, BashGuard *bg, i32 op, Str path
     } else if (!held && !guardhasdeny(g)) {
         return BASHG_ALLOW;
     } else if (!path.len || cut(path, 0).ok) {
-        return op==BASHG_WRITE ? BASHG_OUTSIDE : op==BASHG_READ ? BASHG_UNREAD : BASHG_ALLOW;
+        return op==BASHG_WRITE ? BASHG_OUTSIDE : op==BASHG_READ  ? BASHG_UNREAD  :
+               op==BASHG_ENTER ? BASHG_UNENTER : op==BASHG_LIST ? BASHG_UNLIST  :
+               BASHG_ALLOW;
     }
 
     Str lex = g->win ? normpath(&scratch, g->cwd, path, 1)
@@ -375,46 +484,22 @@ static i32 bashguardcheck(Os *os, Arena scratch, BashGuard *bg, i32 op, Str path
         return BASHG_FAR;
     }
     b32 device = 0;
-    if (op==BASHG_WRITE || (held && !gp.inside && !gp.deny.data)) {
+    if (op==BASHG_WRITE || (op==BASHG_READ && held && !gp.inside && !gp.deny.data)) {
         Str at = gp.real.data ? gp.real : lex;
         device = os_stat(os, scratch, at).type == STAT_OTHER;
     }
-    if (!device && !gp.inside && !gp.real.data && held) {
+    if (!device && !gp.inside && !gp.real.data && (op==BASHG_WRITE || op==BASHG_READ) && held) {
         gp.real = realpathof(os, &scratch, lex, g->win);  // the config, the plan file
     }
-    return bashguarddecide(bg, op, lex, gp.real, gp.inside, gp.diverged, gp.deny, device);
-}
-
-// The run's environment, but for a BASH_ENV or ENV whose file the guard
-// would not let the script read: the library reads it as the shell's
-// own, unasked. A value with an expansion in it cannot be judged here,
-// nor a relative one, so it goes too. Each one dropped adds a line to
-// *warn, for the run's standard error.
-static Slice<Str> bashguardenv(Os *os, Arena *a, BashGuard *bg, Slice<Str> env, Buf *warn)
-{
-    b32 win     = bg->g.win;
-    Str names[] = {"BASH_ENV", "ENV"};
-    for (iz i = 0; i < countof(names); i++) {
-        Str v = envget(env, names[i], win);
-        if (!v.len) {
-            continue;
-        }
-        Str path = v;
-        if (startswith(v, "~/") || v=="~") {
-            path = concat(a, bg->g.home, cuthead(v, 1));
-        }
-        b32 plain = find(v, "$")<0 && find(v, "`")<0 && path.len &&
-                    (path[0]=='/' || (win && pathroot(path, 1)));
-        Arena t = *a;
-        i32   r = plain ? bashguardcheck(os, t, bg, BASHG_READ, path) : BASHG_UNREAD;
-        if (r != BASHG_ALLOW) {
-            env = envdel(a, env, names[i], win);
-            print(warn, "bash: ");
-            print(warn, names[i]);
-            print(warn, ": ");
-            print(warn, plain ? bashguardwhy(r) : Str("not a plain absolute path, so not read"));
-            putbyte(warn, '\n');
-        }
+    i32 r = bashguarddecide(bg, op, lex, gp.real, gp.inside, gp.diverged, gp.deny, device);
+    // A glob that names a place outside fails, saying why (UB_LOUD), but
+    // one that meets a deny, a link out or another session's worktree
+    // inside the workspace, as */x or ** may, passes it by, as it always
+    // has; so does a search (PATH, source's, CDPATH) or a test meeting a
+    // deny, which UB_LOUD would otherwise stop there
+    if ((op==BASHG_LIST && r==BASHG_UNLIST && (gp.diverged || gp.holed)) ||
+            ((op==BASHG_LIST || op==BASHG_LOOK) && r==BASHG_DENIED)) {
+        return BASHG_QUIET;
     }
-    return env;
+    return r;
 }

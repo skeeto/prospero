@@ -119,13 +119,20 @@ mode (build, plan or bypass), the guard's roots and holes already
 resolved, the configuration's files, the state directory, the plan
 file and the scratch directory, NUL-separated (`bashguard.cpp`'s head
 gives the layout). Each ancestor session's plan file, which a subagent
-may read, travels among the roots as a hidden read-only root. A
-content read (an open without write flags) follows the read tool's
-rule, outside Bypass; a stat, listing or here-document only the
-denies, until the library says which ones are `cd`'s. The library
-reads `BASH_ENV` and `ENV` as its own, unasked, so the host checks
-them as reads before the run and drops one the guard refuses, with a
-line on standard error. A file that cannot be read, or of another
+may read, travels among the roots as a hidden read-only root. The
+library says what each access is for (`ub_access.why`, unabashed
+0.10.0), and `bashguardclass` sorts them: outside Bypass, a content
+read (redirections, `source`, `BASH_ENV`), the directory a `cd`
+decides on, and a glob's or completion's listing follow the read
+tool's rule (a script without `#!` is a read too); tests, PATH
+searches and cd's probes only the denies, and so does what the
+startup files read, but only when the run's environment has no
+`BASH_ENV` or `ENV` and the user's `HOME` (`bashguardown`), since all
+of `BASH_ENV`'s work is marked startup. The run sets `UB_LOUD`,
+so a glob that names a place outside fails with its reason rather
+than matching nothing, while its steps into a deny or a link out
+inside the workspace are refused without one (`BASHG_QUIET`), so it
+passes them by. A file that cannot be read, or of another
 version, exits 2 rather than run unguarded. Terminal tabs, eval's commands and
 runs by hand take none.
 

@@ -953,11 +953,12 @@ static void test_tools(Test *t)
                  "functions, aliases and unexported variables don't carry over;",
                  ", but variables"},
                 {0, "", "", FLAVOR_NONE, 0,
-                 "working directory. A < or source reaches only what the read "
-                 "tool reads without asking; elsewhere it fails at once, saying "
-                 "why. Run a script", "Unix tools"},
+                 "working directory. A <, source, cd or glob reaches only what "
+                 "the read tool reads without asking; elsewhere it fails at "
+                 "once, saying why, and such a glob ends the command. Run a "
+                 "script", "Unix tools"},
                 {1, "", "", FLAVOR_NONE, 0,
-                 "A < or source reaches only what the read tool", "cygpath -m"},
+                 "A <, source, cd or glob reaches only what the read tool", "cygpath -m"},
                 {0, "", "", FLAVOR_NONE, 0,
                  "its #! interpreter, and bash or sh as a command is the "
                  "system's own.", "Unix tools"},

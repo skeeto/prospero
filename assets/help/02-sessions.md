@@ -508,8 +508,9 @@ Right-click a session in the sidebar, or open the Session menu, for:
   `( ... )`, pipelines with a builtin in them, background pipelines,
   `( ... ) &` or coprocs. The agent's commands there are held to the
   [permissions](help:permissions) in what they name themselves, as
-  redirections and `source`, which read only what the read tool reads
-  without asking; Terminal tabs are yours, and are not. Closing a tab hangs up what it started, as a
+  redirections, `source`, `cd` and globs, which reach only what the
+  read tool reads without asking; Terminal tabs are yours, and are
+  not. Closing a tab hangs up what it started, as a
   terminal's bash does: what was started with `nohup` or `disown`ed
   lives on, but background pipelines, `( ... ) &` and coprocs end
   with the tab. On

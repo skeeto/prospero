@@ -3927,9 +3927,10 @@ def builtin_carry(t):
     in the directory the last one that ended on its own left off, the
     result saying so, with its exports and exported functions, and an
     unset too, when the library reports them (unabashed 0.7.0 on), never
-    other variables or functions; a directory outside the workspace
-    resets to it, with a note, though its exports still carry; a command
-    killed by a signal carries nothing, and an exit code passes through."""
+    other variables or functions; a cd out of the workspace is refused,
+    saying why, and the next command starts where the last one was, its
+    exports and an unset carried; a command killed by a signal carries
+    nothing, not even its cd, and an exit code passes through."""
     builtinconf(t)
     h = t.headless()
     try:
@@ -3950,14 +3951,13 @@ def builtin_carry(t):
     t.check("F=none" in ends[1], f"no functions: {ends[1]!r}")
     if exports:
         t.check("G=gee" in ends[1], f"exported functions: {ends[1]!r}")
-        t.check("X=1 Y=unset" in ends[3], f"exports after a reset, and an unset: {ends[3]!r}")
+        t.check("X=1 Y=unset" in ends[3], f"exports after a refused cd, and an unset: {ends[3]!r}")
     else:
         t.note("exports do not carry with this library")
-    t.check("[the next command starts in the working directory: / is gone or "
-            "outside your workspace]" in ends[2], f"reset note: {ends[2]!r}")
-    t.check(biat(t, ends[3], ""), f"reset to the workspace: {ends[3]!r}")
+    t.check("cd: /: outside your workspace" in ends[2], f"cd / refused: {ends[2]!r}")
+    t.check(biat(t, ends[3], "sub"), f"still where it was: {ends[3]!r}")
     t.check("143" in ends[4] or "signal" in ends[4], f"killed: {ends[4]!r}")
-    t.check(biat(t, ends[5], "") and "W=unset" in ends[5] and
+    t.check(biat(t, ends[5], "sub") and "W=unset" in ends[5] and
             "[exit code 3, after " in ends[5], f"nothing carried: {ends[5]!r}")
 
 
@@ -4040,11 +4040,14 @@ def builtin_guard(t):
     tools, and one in a write grant goes; a read (<, $(<), source, exec)
     follows the read tool: outside, or through a link out, it fails with
     a reason that sends the agent to the read tool, and a read grant
-    opens it; /dev/null is no file; a deny holds reads, tests, globs and
-    cd too, and a BASH_ENV in one is not sourced; a background job is
-    held as well; a program the command runs is not; plan mode writes
-    nothing in the workspace and reads nothing outside; Bypass reads and
-    writes outside, but never in a deny. On Windows a device, stream or
+    opens it; a cd or a glob outside fails the same way, sending the
+    agent to the read and glob tools, and a read grant opens them too,
+    the next command starting where the cd went; a test and a PATH
+    search are not held; /dev/null is no file; a deny holds reads,
+    tests, globs and cd too, and a BASH_ENV in one is not sourced; a
+    background job is held as well; a program the command runs is not;
+    plan mode writes nothing in the workspace and reads nothing outside;
+    Bypass reads, globs and writes outside, but never in a deny. On Windows a device, stream or
     network path is refused, and a device name like //./NUL is not."""
     builtinconf(t)
     out = t.host.join(t.base, "outside")
@@ -4102,10 +4105,29 @@ def builtin_guard(t):
                     f"a read outside, {cmd}: {got!r}")
         got = run("cat </dev/null; echo rc=$?")
         t.check("rc=0" in got, f"a read of /dev/null: {got!r}")
+
+        # cd and globs follow it too; tests and PATH searches do not
+        got = run(f"cd {q(out)}; echo rc=$?; {WHERE}")
+        t.check("rc=1" in got and "cd can go there too" in got and biat(t, got, ""),
+                f"a cd outside: {got!r}")
+        got = run(f"cd ..; echo rc=$?; {WHERE}")
+        t.check("rc=1" in got and "cd can go there too" in got and biat(t, got, ""),
+                f"a cd up out of the workspace: {got!r}")
+        got = run("cd sub && cd .. && echo rc=$?")
+        t.check("rc=0" in got, f"a cd within: {got!r}")
+        got = run(f"echo {q(out)}/r*; echo went-on")
+        t.check("r.txt" not in got and "with the glob tool" in got and "went-on" not in got,
+                f"a glob outside: {got!r}")
+        got = run(f"test -d {q(out)} && echo isdir; command -v ls >/dev/null && echo found")
+        t.check("isdir" in got and ("found" in got or t.host.windows),
+                f"a test and a PATH search: {got!r}")
         if not t.host.windows:
             got = run("cat <away/r.txt; echo rc=$?")
             t.check("far-9c1e" not in got and "a link leads it out" in got,
                     f"a read through a link out: {got!r}")
+            got = run("echo */ */r.txt; echo went-on")
+            t.check("sub/" in got and "away/r.txt" not in got and "went-on" in got,
+                    f"a glob passes a link out by: {got!r}")
         if t.host.windows:
             w = out.replace("\\", "/")
             # The library may name it by its drive path: refused either way
@@ -4122,8 +4144,17 @@ def builtin_guard(t):
 
         # Grants: for reads only, then for writes
         t.check(h.call("grant", sid=sid, path=out, access="read").get("ok") == 1, "read grant")
-        got = run(f"cat <{q(out)}/r.txt; source {q(out)}/x.sh")
-        t.check("far-9c1e" in got and "sourced-4b2d" in got, f"a read in a read grant: {got!r}")
+        got = run(f"cat <{q(out)}/r.txt; source {q(out)}/x.sh; echo {q(out)}/r*")
+        t.check("far-9c1e" in got and "sourced-4b2d" in got and "r.txt" in got,
+                f"a read and a glob in a read grant: {got!r}")
+        got = run(f"cd {q(out)}; echo rc=$?")
+        t.check("rc=0" in got, f"a cd into a read grant: {got!r}")
+        got = run(WHERE)
+        t.check((bipwd(got) or "").rstrip("/").endswith("/outside"),
+                f"the next command starts there: {got!r}")
+        back = os.path.relpath(t.work, out).replace("\\", "/")
+        got = run(f"cd {q(back)}; {WHERE}")
+        t.check(biat(t, got, ""), f"back in the workspace: {got!r}")
         got = run(f"echo x >{q(out)}/r; echo rc=$?")
         t.check("rc=1" in got and why in got, f"a write in a read grant: {got!r}")
         t.check(h.call("grant", sid=sid, path=out, access="write").get("ok") == 1, "write grant")
@@ -4149,8 +4180,9 @@ def builtin_guard(t):
                 f"a read in a deny: {got!r}")
         got = run("test -e secret/key && echo yes || echo no")
         t.check("no" in got, f"a test in a deny: {got!r}")
-        got = run("echo secret/*")
-        t.check("secret/*" in got and "secret/key" not in got, f"a glob in a deny: {got!r}")
+        got = run("echo secret/*; echo */")
+        t.check("secret/*" in got and "secret/key" not in got and "sub/" in got,
+                f"a glob in a deny passes it by: {got!r}")
         got = run(f"cd secret; echo rc=$?; {WHERE}")
         t.check("rc=1" in got and not biat(t, got, "secret"), f"cd into a deny: {got!r}")
         got = run("cat <<EOF\nheredoc-ok\nEOF")
@@ -4161,9 +4193,18 @@ def builtin_guard(t):
         # An exported BASH_ENV in a deny is not sourced by the next command
         run('export BASH_ENV="$PWD/secret/key"; echo set')
         got = run("echo next")
-        t.check("hush-7f3a" not in got and "BASH_ENV" in got and "denied by the user" in got,
+        t.check("hush-7f3a" not in got and "key: denied by the user" in got,
                 f"a BASH_ENV in a deny: {got!r}")
+        # A BASH_ENV in the workspace runs, but what it reads is held
+        t.host.write(t.host.join(t.work, "benv.sh"),
+                     f"echo benv-ran; cat <{q(out)}/r.txt; echo {q(out)}/r*\n")
+        run('export BASH_ENV="$PWD/benv.sh"; echo set')
+        got = run("echo next")
+        t.check("benv-ran" in got and "far-9c1e" not in got and unread in got and
+                "next" in got, f"a BASH_ENV's reads: {got!r}")
         run("unset BASH_ENV")
+        got = run(f"compgen -f {q(out)}/; echo went-on")
+        t.check("r.txt" not in got and "went-on" in got, f"compgen outside: {got!r}")
 
         # Plan mode writes nothing in the workspace
         t.check(h.call("mode", sid=sid, mode="plan").get("ok") == 1, "plan mode")
@@ -4173,14 +4214,17 @@ def builtin_guard(t):
                 f"a write in plan mode: {got!r}")
         got = run(f"cat <{q(out)}/r.txt; echo rc=$?")
         t.check("far-9c1e" not in got and unread in got, f"a read outside in plan mode: {got!r}")
+        got = run(f"cd {q(out)}; echo rc=$?")
+        t.check("rc=1" in got and "cd can go there too" in got, f"a cd outside in plan mode: {got!r}")
 
         # Bypass writes outside, never in a deny
         t.check(h.call("mode", sid=sid, mode="bypass").get("ok") == 1, "bypass")
         got = run(f"echo x >{q(out)}/b; echo rc=$?")
         t.check("rc=0" in got and t.host.read(t.host.join(out, "b")) == "x\n",
                 f"bypass outside: {got!r}")
-        got = run(f"cat <{q(out)}/r.txt; cat <secret/key; echo rc=$?")
-        t.check("far-9c1e" in got and "hush-7f3a" not in got, f"bypass reads: {got!r}")
+        got = run(f"cat <{q(out)}/r.txt; cat <secret/key; echo {q(out)}/r*; echo rc=$?")
+        t.check("far-9c1e" in got and "hush-7f3a" not in got and "r.txt" in got,
+                f"bypass reads and globs: {got!r}")
         got = run("echo x >secret/b; echo rc=$?")
         t.check("rc=1" in got and "denied by the user" in got, f"bypass in a deny: {got!r}")
     finally:
@@ -4251,8 +4295,8 @@ def builtin_nocarry(t):
 def builtin_carry_reset(t):
     """bash (builtin): a carried directory that is gone, or (POSIX) can't
     be entered, starts the next command back in the working directory,
-    whose result says why; a cd out of the workspace does the same at
-    once. A reset at the start of a call that then timed out, as a job,
+    whose result says why; a cd out of the workspace is refused, but in
+    Bypass, where it goes and the next command resets at once. A reset at the start of a call that then timed out, as a job,
     is in its tool.end record, so a cut after it and a reopen keep it,
     though the directory is back by then."""
     builtinconf(t)
@@ -4269,10 +4313,15 @@ def builtin_carry_reset(t):
                 "sub is gone or outside your workspace]" in end["text"],
                 f"removed: {end['text']!r}")
 
+        end = bish(t, h, sid, "cd /; echo rc=$?")
+        t.check("rc=1" in end["text"] and "outside your workspace" in end["text"],
+                f"cd / refused: {end['text']!r}")
+        t.check(h.call("mode", sid=sid, mode="bypass").get("ok") == 1, "bypass")
         end = bish(t, h, sid, "cd /")
         t.check("[the next command starts in the working directory: / is gone or "
                 "outside your workspace]" in end["text"], f"out of it: {end['text']!r}")
         t.check(biat(t, bish(t, h, sid, WHERE)["text"], ""), "back in the workspace")
+        t.check(h.call("mode", sid=sid, mode="default").get("ok") == 1, "default mode")
 
         if not t.host.windows:
             locked = t.host.join(t.work, "locked")
