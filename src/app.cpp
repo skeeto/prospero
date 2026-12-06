@@ -2563,6 +2563,9 @@ struct Gui {
     iz                 queuemark;    // and its messages as it last changed
     i32                attshown;     // attached images drawn above it
     i32                attready;     // of them with their thumbnail
+    b32                attcompact;   // drawn as chips, the Prompt too short (#132)
+    f32                attroom;      // the height they had, and thumbnails needed
+    f32                attneed;
     i64                drops;        // files dropped on the window
     b32                wakelater;    // a wake came inside a frame (guilater)
     Slice<GuiLater>    later;        // and what else did, to replay after it
@@ -15887,6 +15890,7 @@ enum : i32 {
     T_OUTCLOSE,    // the Output window's title bar X
     T_PRESSED,     // T_NAMED's item, where it was at the drag's OP_DOWN
     T_POINTER,     // where the pointer was last moved, for a drag on
+    T_PROMPTSPLIT, // the dock splitter above the Prompt, at its middle
 };
 
 enum : i32 {
@@ -16133,6 +16137,8 @@ enum : i32 {
     CHK_MSGNOTE,      // a message's notice names its sender, with a link
     CHK_MSGSENDER,    // the link showed the sender, whose row links back
     CHK_ATTACHED,     // dx images attached to the draft, their thumbnails drawn
+    CHK_ATTCOMPACT,   // the draft's attachments drawn as chips (dx 1) or
+                      // thumbnails (dx 0)
     CHK_USERIMAGES,   // the latest user message has dx images, drawn
     CHK_USERFILES,    // the latest attached-files note is labeled text
     CHK_BROWSED,      // Browse put its directory in the new session dialog
@@ -16595,6 +16601,7 @@ static Str chknames[] = {
     "the message from the subagent is shown, with a link to it",
     "the link showed the subagent, its message row linking back",
     "the images attached show above the box",
+    "the attachments are chips, or thumbnails, as the room for them says",
     "the message shows the images sent with it",
     "the message notes the files sent with it",
     "Browse put the directory chosen in the field",
@@ -24960,6 +24967,7 @@ static DriveOp composeops[] = {
     {OP_KEYUP, 0, GKEY_CMD, 0, 800, ""},
     {OP_CLIPBACK, 0, 0, 0, 100, ""},
     {OP_CHECK, CHK_ATTACHED, 3, 0, 0, ""},
+    {OP_CHECK, CHK_ATTCOMPACT, 0, 0, 0, ""},
     {OP_FLAGPASTE, 0, 0, 0, 100, ""},
     {OP_CLIPRACE, 0, 0, 0, 300, ""},
     {OP_CHECK, CHK_PROMPT, 0, 0, 0, ""},
@@ -25000,6 +25008,38 @@ static DriveOp composeops[] = {
     {OP_CHECK, CHK_USERIMAGES, 0, 0, 0, "I see 3 lines, 0 lost."},
     {OP_CHECK, CHK_USERFILES, 0, 0, 0, "Attached: notes.txt"},
     {OP_SHOT, 0, 0, 0, 300, "compose-filesent"},
+    // E2b: in a Prompt too short for thumbnails and a few lines of text
+    // (#132), its splitter dragged down, the attachments are chips a line
+    // high, an x on each; dragged back up, thumbnails. (A short window
+    // leaves the Prompt as it is: the Transcript gives up the height.) In
+    // E2's session, idle, not a new one, which would push compose2's
+    // sessions off the Sessions pane's rows it can click
+    {OP_MOVE, T_PROMPTSPLIT, 0, 0, 300, ""},
+    {OP_DOWN, 0, 0, 0, 50, ""},
+    {OP_MOVE, T_POINTER, 0, 30, 30, ""},
+    {OP_MOVE, T_POINTER, 0, 30, 30, ""},
+    {OP_MOVE, T_POINTER, 0, 30, 30, ""},
+    {OP_MOVE, T_POINTER, 0, 30, 300, ""},
+    {OP_UP, 0, 0, 0, 800, ""},
+    {OP_DROP, 0, 96, 64, 800, "short-a.png"},
+    {OP_DROP, 0, 0, 3, 800, "short-b.txt"},
+    {OP_CHECK, CHK_ATTACHED, 2, 0, 0, ""},
+    {OP_CHECK, CHK_ATTCOMPACT, 1, 0, 0, ""},
+    {OP_SHOT, 0, 0, 0, 300, "compose-chips"},
+    CLICK(T_NAMED, "attach first remove", 600),
+    {OP_CHECK, CHK_ATTACHED, 1, 0, 0, ""},
+    {OP_CHECK, CHK_ATTCOMPACT, 1, 0, 0, ""},
+    {OP_MOVE, T_PROMPTSPLIT, 0, 0, 300, ""},
+    {OP_DOWN, 0, 0, 0, 50, ""},
+    {OP_MOVE, T_POINTER, 0, -30, 30, ""},
+    {OP_MOVE, T_POINTER, 0, -30, 30, ""},
+    {OP_MOVE, T_POINTER, 0, -30, 30, ""},
+    {OP_MOVE, T_POINTER, 0, -30, 300, ""},
+    {OP_UP, 0, 0, 0, 800, ""},
+    {OP_CHECK, CHK_ATTACHED, 1, 0, 0, ""},
+    {OP_CHECK, CHK_ATTCOMPACT, 0, 0, 0, ""},
+    {OP_ATTCLEAR, 0, 0, 0, 300, ""},
+    {OP_CHECK, CHK_ATTACHED, 0, 0, 0, ""},
     // E3: a PDF dropped is attached as a file too, its text extracted by
     // the engine, a line for each page's marker and one for its text
     {OP_NEWSESSION, 0, 0, 0, 0, ""},
@@ -26890,6 +26930,11 @@ static ImVec2 targetpos(Gui *g, Arena scratch, i32 t)
     case T_JOBSTAB:       return tabcenter("Jobs");
     case T_LOGTAB:        return tabcenter("Log");
     case T_POINTER:       return v2(g->drivex, g->drivey);
+    case T_PROMPTSPLIT: {
+        ImGuiWindow   *w = ImGui::FindWindowByName("Prompt");
+        ImGuiDockNode *n = w ? w->DockNode : 0;
+        return n ? v2(n->Pos.x + n->Size.x/2, n->Pos.y - 1) : v2(-1, -1);
+    }
     case T_BELOW: {
         Rect r = g->rects[RECT_TRANSCRIPT];
         return v2((r.x0+r.x1)/2, r.y1);
@@ -29659,6 +29704,16 @@ static b32 drivecheck(Gui *g, i32 chk)
         DriveOp *op = &g->ops[g->drivepc-1];
         i32      n  = g->sess && g->sess->att ? g->sess->att->len : 0;
         return n==(i32)op->dx && g->attshown==n && g->attready==n;
+    }
+    case CHK_ATTCOMPACT: {
+        DriveOp *op = &g->ops[g->drivepc-1];
+        Buf b(&g->frame, 96);
+        print(&b, "drive: attachments had ");
+        print(&b, (i64)g->attroom);
+        print(&b, " px, thumbnails need ");
+        print(&b, (i64)g->attneed);
+        guilog(g, finish(&b));
+        return g->attshown>0 && g->attcompact==(b32)op->dx;
     }
     case CHK_USERIMAGES: {
         // Their thumbnails drawn, and the agent's answer, if named

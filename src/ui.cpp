@@ -8244,8 +8244,267 @@ static i32 drawmention(Gui *g, Arena a, MentionSrc *src, ImVec2 at, f32 maxw)
 }
 
 
+// What an attachment's tooltip says: its name, then what it is and
+// what becomes of it.
+static Str attachtip(Arena *a, AttImage *m, b32 busy)
+{
+    Buf b(a, 128 + m->label.len + m->why.len);
+    print(&b, m->label.len ? m->label : Str("Pasted"));
+    if (m->file && m->pathonly) {
+        // Never read: no size and no lines, only the path it names
+        // and why its text did not come
+        print(&b, ": its text did not come ");
+        if (m->why.len) {
+            print(&b, "\xe2\x80\x94 ");
+            print(&b, m->why);
+            print(&b, " \xe2\x80\x94 ");
+        }
+        print(&b, "so the agent reads this path itself");
+    } else if (m->rpath.len) {
+        // On another machine: its host reads it as the message goes
+        print(&b, busy ? Str(": being attached on its host")
+                       : Str(": its host attaches it to the next message"));
+    } else {
+        print(&b, ", ");
+        if (m->file && m->pdf) {
+            print(&b, "PDF");  // its size, of the PDF or its text
+        } else if (m->file) {
+            print(&b, m->lines);
+            print(&b, m->lines==1 ? Str(" line of text") : Str(" lines of text"));
+        } else {
+            print(&b, (i64)m->w);
+            putbyte(&b, 'x');
+            print(&b, (i64)m->h);
+            putbyte(&b, ' ');
+            print(&b, imagename(m->mime));
+        }
+        if (m->data.len || m->bytes) {
+            print(&b, ", ");
+            print(&b, bytesize(a, m->data.len ? m->data.len : m->bytes));
+        }
+        print(&b, busy ? Str(": being sent") : Str(": sent with the next message"));
+    }
+    return finish(&b);
+}
+
+// An attachment's thumbnail texture, its own or as uploaded, null for a
+// file or one not decoded (yet).
+static ImTextureData *attachtex(Gui *g, GuiSession *s, AttImage *m)
+{
+    ImTextureData *td = m->tex ? &m->tex->td : 0;
+    if (!m->file && !td && m->name.len) {
+        ImgSlot *sl = imgslot(g, s, m->name);
+        td = sl && sl->state==IMG_READY ? &sl->tex->td : 0;
+    }
+    return m->file ? 0 : td;
+}
+
+// Its texture drawn whole inside the square at c0, of side box, no
+// larger than it is.
+static void attachfit(ImDrawList *dl, ImTextureData *td, ImVec2 c0, f32 box, b32 busy)
+{
+    f32 iw = (f32)td->Width;
+    f32 ih = (f32)td->Height;
+    f32 k  = box/iw < box/ih ? box/iw : box/ih;
+    k = k<1 ? k : 1;
+    ImVec2 q0 = v2(c0.x + (box - iw*k)/2, c0.y + (box - ih*k)/2);
+    dl->AddImage(td->GetTexRef(), q0, v2(q0.x+iw*k, q0.y+ih*k), v2(0, 0), v2(1, 1),
+                 busy ? IM_COL32(255, 255, 255, 110) : IM_COL32_WHITE);
+}
+
+// Its x, a circle of radius rad centered at k, an invisible button
+// placed before the rest of it claims the pointer: true when pressed.
+static b32 attachx(Gui *g, Arena a, AttImage *m, i32 i, ImVec2 k, f32 rad, b32 busy)
+{
+    f32         sc = g->scale;
+    ImDrawList *dl = ImGui::GetWindowDrawList();
+    ImGui::SetCursorScreenPos(v2(k.x-rad, k.y-rad));
+    ImGui::BeginDisabled(busy);
+    b32 go  = ImGui::InvisibleButton("##remove", v2(2*rad, 2*rad));
+    b32 hov = ImGui::IsItemHovered();
+    axname(g, concat(&a, "Remove ", m->label.len ? m->label : Str("pasted image")));
+    ImGui::EndDisabled();
+    if (!busy) {
+        itemnamed(g, "attach remove");  // the last one's, as names go
+        if (i == 0) {
+            itemnamed(g, "attach first remove");
+        }
+        itemtip("Remove it");
+        f32 d = rad*0.4f;
+        dl->AddCircleFilled(k, rad, hov ? g->pal->bad : g->pal->paneldim);
+        dl->AddLine(v2(k.x-d, k.y-d), v2(k.x+d, k.y+d), g->pal->codebg, 1.5f*sc);
+        dl->AddLine(v2(k.x-d, k.y+d), v2(k.x+d, k.y-d), g->pal->codebg, 1.5f*sc);
+    }
+    return go;
+}
+
+// The attachments as chips a line high, in one row, where thumbnails
+// would leave the box too little room (#132): each its image or a file's
+// icon, its name, as much as fits, and its x. Names shorten to fit them
+// all; past that the last chip counts those left out, whose names its
+// tooltip gives. A chip's tooltip shows its thumbnail.
+static void drawchips(Gui *g, Arena scratch, GuiSession *s)
+{
+    AttBox     *x    = s->att;
+    Arena       a    = scratch;
+    f32         sc   = g->scale;
+    f32         fs   = ImGui::GetFontSize();
+    f32         h    = ImGui::GetFrameHeight();
+    f32         pad  = 4*sc;
+    f32         gap  = 6*sc;
+    f32         lead = h - 2*pad;         // its image or icon, square
+    f32         rad  = h*0.3f;            // its x
+    f32         rest = pad + lead + pad + pad + 2*rad + pad;  // all but the name
+    f32         wmin = rest + 2.5f*fs;
+    ImDrawList *dl   = ImGui::GetWindowDrawList();
+    ImVec2      p    = ImGui::GetCursorScreenPos();
+    f32         maxw = ImGui::GetContentRegionAvail().x;
+    b32         busy = x->state != ATT_IDLE;
+    i32         n    = x->len;
+    i32         drop = -1;
+
+    // Each chip's width with its whole name, at most 12 ems of it
+    f32 *ws = alloc<f32>(&a, n);
+    for (i32 i = 0; i < n; i++) {
+        AttImage *m = x->imgs + i;
+        Str t  = m->label.len ? m->label : imagename(m->mime);
+        f32 tw = ImGui::CalcTextSize(t.cdata, t.cdata+t.len).x;
+        ws[i] = rest + (tw < 12*fs ? tw : 12*fs);
+    }
+
+    // As many as fit at their least, the rest counted by a last chip
+    Str more  = {};
+    f32 morew = 0;
+    i32 shown = n;
+    f32 least = (f32)n*wmin + (f32)(n-1)*gap;
+    if (least > maxw) {
+        Buf b(&a, 16);
+        putbyte(&b, '+');
+        print(&b, (i64)n);  // the widest it gets
+        more  = finish(&b);
+        morew = ImGui::CalcTextSize(more.cdata, more.cdata+more.len).x + 2*pad;
+        shown = (i32)((maxw - morew) / (wmin + gap));
+        shown = shown<1 ? 1 : shown;
+        shown = shown<n ? shown : n;
+        Buf c(&a, 16);
+        putbyte(&c, '+');
+        print(&c, (i64)(n - shown));
+        more = finish(&c);
+    }
+
+    // A cap on their widths so that those shown fill the row, no more:
+    // what the narrower ones leave shared among the wider
+    f32 room = maxw - (f32)(shown-1)*gap - (shown<n ? morew + gap : 0);
+    f32 cap  = room / (f32)shown;
+    for (i32 iter = 0; iter < 4; iter++) {
+        f32 fixed = 0;
+        i32 wide  = 0;
+        for (i32 i = 0; i < shown; i++) {
+            if (ws[i] < cap) {
+                fixed += ws[i];
+            } else {
+                wide++;
+            }
+        }
+        if (!wide) {
+            break;
+        }
+        cap = (room - fixed) / (f32)wide;
+    }
+    cap = cap>wmin ? cap : wmin;
+
+    f32 cx = 0;
+    for (i32 i = 0; i < shown; i++) {
+        AttImage *m  = x->imgs + i;
+        f32       w  = ws[i]<cap ? ws[i] : cap;
+        ImVec2    c0 = v2(p.x+cx, p.y);
+        ImVec2    c1 = v2(c0.x+w, c0.y+h);
+        cx += w + gap;
+        dl->AddRectFilled(c0, c1, g->pal->codebg, 4*sc);
+
+        ImU32          col = busy || m->pathonly ? g->pal->dim : ImGui::GetColorU32(ImGuiCol_Text);
+        ImTextureData *td  = attachtex(g, s, m);
+        ImVec2         l0  = v2(c0.x+pad, c0.y+pad);
+        if (m->file) {
+            f32 iw = ImGui::CalcTextSize(ICON_FILE).x;
+            dl->AddText(v2(l0.x + (lead - iw)/2, c0.y + (h - fs)/2), col, ICON_FILE);
+            g->attready++;
+        } else if (td) {
+            attachfit(dl, td, l0, lead, busy);
+            g->attready++;
+        }
+        Str t  = m->label.len ? m->label : imagename(m->mime);
+        f32 tx = l0.x + lead + pad;
+        f32 te = c1.x - pad - 2*rad - pad;
+        dl->PushClipRect(v2(tx, c0.y), v2(te, c1.y), true);
+        dl->AddText(v2(tx, c0.y + (h - fs)/2), col, t.cdata, t.cdata+t.len);
+        dl->PopClipRect();
+        dl->AddRect(c0, c1, g->pal->rule, 4*sc);
+
+        ImGui::PushID(i);
+        b32 go = attachx(g, a, m, i, v2(c1.x - pad - rad, c0.y + h/2), rad, busy);
+        ImGui::SetCursorScreenPos(c0);
+        ImGui::InvisibleButton("##att", v2(w - pad - 2*rad - pad, h));
+        axrole(g, m->file ? AX_TEXT : AX_IMAGE);  // nothing to press: its tooltip says what
+        axname(g, m->label.len ? m->label : Str("Pasted image"));
+        if (ImGui::IsItemHovered() && ImGui::BeginTooltip()) {
+            if (td) {
+                f32 box = (f32)ATT_THUMB * sc;
+                ImVec2 q = ImGui::GetCursorScreenPos();
+                ImGui::Dummy(v2(box, box));
+                attachfit(ImGui::GetWindowDrawList(), td, q, box, 0);
+            }
+            ImGui::PushTextWrapPos(tipwrap());
+            ImGui::TextUnformatted(cstr0(&a, attachtip(&a, m, busy)));
+            ImGui::PopTextWrapPos();
+            ImGui::EndTooltip();
+        }
+        drop = go ? i : drop;
+        ImGui::PopID();
+    }
+
+    if (shown < n) {
+        // Those left out, counted, their names in its tooltip
+        ImVec2 c0 = v2(p.x+cx, p.y);
+        ImVec2 c1 = v2(c0.x+morew, c0.y+h);
+        dl->AddRectFilled(c0, c1, g->pal->codebg, 4*sc);
+        dl->AddRect(c0, c1, g->pal->rule, 4*sc);
+        dl->AddText(v2(c0.x+pad, c0.y + (h - fs)/2), g->pal->dim, more.cdata, more.cdata+more.len);
+        Buf b(&a, 256);
+        print(&b, "Also attached: ");
+        for (i32 i = shown; i < n; i++) {
+            AttImage *m = x->imgs + i;
+            print(&b, i>shown ? Str(", ") : Str(""));
+            print(&b, m->label.len ? m->label : Str("pasted image"));
+            g->attready += m->file || attachtex(g, s, m);
+        }
+        print(&b, ". A taller Prompt shows them all.");
+        Str tip = finish(&b);
+        ImGui::SetCursorScreenPos(c0);
+        ImGui::InvisibleButton("##attmore", v2(morew, h));
+        axrole(g, AX_TEXT);  // nothing to press: it names those left out
+        axname(g, tip);
+        itemnamed(g, "attach more");
+        if (ImGui::IsItemHovered()) {
+            tipnow("%s", cstr0(&a, tip));
+        }
+    }
+
+    ImGui::SetCursorScreenPos(p);
+    ImGui::Dummy(v2(maxw, h));
+    if (busy) {
+        ImGui::TextDisabled(x->state==ATT_UPLOADING ? "sending the attachments..." : "sending...");
+    }
+    g->attshown   = n;
+    g->attcompact = 1;
+    if (drop >= 0) {
+        attachremove(g, s, drop);
+    }
+}
+
 // The images attached to the draft: thumbnails above the box, in rows,
-// each with an x that removes it, dimmed while they are sent.
+// each with an x that removes it, dimmed while they are sent. Where
+// those rows would leave the box less than a few lines, chips instead.
 static void drawattached(Gui *g, Arena scratch, GuiSession *s)
 {
     AttBox     *x    = s->att;
@@ -8256,11 +8515,30 @@ static void drawattached(Gui *g, Arena scratch, GuiSession *s)
     f32         rad  = 8*sc;
     ImDrawList *dl   = ImGui::GetWindowDrawList();
     ImVec2      p    = ImGui::GetCursorScreenPos();
-    f32         maxw = ImGui::GetContentRegionAvail().x;
+    ImVec2      room = ImGui::GetContentRegionAvail();
+    f32         maxw = room.x;
     f32         cx   = 0;
     f32         cy   = 0;
     b32         busy = x->state != ATT_IDLE;
     i32         drop = -1;
+
+    // The rows' height, and the box's least: three lines of text. The
+    // space they share does not depend on which is drawn, so the choice
+    // holds still from frame to frame.
+    ImGuiStyle &st    = ImGui::GetStyle();
+    i32         row   = (i32)((maxw + gap) / (box + gap));
+    row = row<1 ? 1 : row;
+    i32         rows  = (x->len + row - 1) / row;
+    f32         rowsh = (f32)rows*box + (f32)(rows-1)*gap + st.ItemSpacing.y;
+    f32         boxh  = 3*ImGui::GetTextLineHeight() + 2*st.FramePadding.y;
+    g->attroom = room.y;
+    g->attneed = rowsh + boxh;
+    if (room.y - rowsh < boxh) {
+        drawchips(g, scratch, s);
+        return;
+    }
+    g->attcompact = 0;
+
     for (i32 i = 0; i < x->len; i++) {
         AttImage *m = x->imgs + i;
         if (cx>0 && cx+box>maxw) {
@@ -8274,7 +8552,7 @@ static void drawattached(Gui *g, Arena scratch, GuiSession *s)
 
         // The image fit in the box: its own thumbnail, else as uploaded;
         // a text file, its icon and its name, as much as fits
-        ImTextureData *td = m->tex ? &m->tex->td : 0;
+        ImTextureData *td = attachtex(g, s, m);
         if (m->file) {
             f32 fs = ImGui::GetFontSize();
             ImU32 col = busy || m->pathonly ? g->pal->dim : ImGui::GetColorU32(ImGuiCol_Text);
@@ -8287,20 +8565,8 @@ static void drawattached(Gui *g, Arena scratch, GuiSession *s)
             dl->AddText(v2(tx, c1.y - fs - 6*sc), col, t.cdata, t.cdata+t.len);
             dl->PopClipRect();
             g->attready++;
-        } else if (!td && m->name.len) {
-            ImgSlot *sl = imgslot(g, s, m->name);
-            td = sl && sl->state==IMG_READY ? &sl->tex->td : 0;
-        }
-        if (m->file) {
-            // drawn above
         } else if (td) {
-            f32 iw = (f32)td->Width;
-            f32 ih = (f32)td->Height;
-            f32 k  = box/iw < box/ih ? box/iw : box/ih;
-            k = k<1 ? k : 1;
-            ImVec2 q0 = v2(c0.x + (box - iw*k)/2, c0.y + (box - ih*k)/2);
-            dl->AddImage(td->GetTexRef(), q0, v2(q0.x+iw*k, q0.y+ih*k), v2(0, 0), v2(1, 1),
-                         busy ? IM_COL32(255, 255, 255, 110) : IM_COL32_WHITE);
+            attachfit(dl, td, c0, box, busy);
             g->attready++;
         } else {
             Str t = imagename(m->mime);
@@ -8309,69 +8575,13 @@ static void drawattached(Gui *g, Arena scratch, GuiSession *s)
         dl->AddRect(c0, c1, g->pal->rule, 4*sc);
 
         ImGui::PushID(i);
-        // Its x, in a circle at the corner, before the rest of the
-        // thumbnail claims the pointer
-        ImVec2 k = v2(c1.x - rad - 2*sc, c0.y + rad + 2*sc);
-        ImGui::SetCursorScreenPos(v2(k.x-rad, k.y-rad));
-        ImGui::BeginDisabled(busy);
-        b32 go  = ImGui::InvisibleButton("##remove", v2(2*rad, 2*rad));
-        b32 hov = ImGui::IsItemHovered();
-        axname(g, concat(&a, "Remove ", m->label.len ? m->label : Str("pasted image")));
-        ImGui::EndDisabled();
-        if (!busy) {
-            itemnamed(g, "attach remove");  // the last one's, as names go
-            if (i == 0) {
-                itemnamed(g, "attach first remove");
-            }
-            itemtip("Remove it");
-            f32 d = rad*0.4f;
-            dl->AddCircleFilled(k, rad, hov ? g->pal->bad : g->pal->paneldim);
-            dl->AddLine(v2(k.x-d, k.y-d), v2(k.x+d, k.y+d), g->pal->codebg, 1.5f*sc);
-            dl->AddLine(v2(k.x-d, k.y+d), v2(k.x+d, k.y-d), g->pal->codebg, 1.5f*sc);
-        }
-
+        b32 go = attachx(g, a, m, i, v2(c1.x - rad - 2*sc, c0.y + rad + 2*sc), rad, busy);
         ImGui::SetCursorScreenPos(c0);
         ImGui::InvisibleButton("##att", v2(box, box));
         axrole(g, m->file ? AX_TEXT : AX_IMAGE);  // nothing to press: its tooltip says what
         axname(g, m->label.len ? m->label : Str("Pasted image"));
         if (ImGui::IsItemHovered()) {
-            Buf b(&a, 128 + m->label.len);
-            print(&b, m->label.len ? m->label : Str("Pasted"));
-            if (m->file && m->pathonly) {
-                // Never read: no size and no lines, only the path it names
-                // and why its text did not come
-                print(&b, ": its text did not come ");
-                if (m->why.len) {
-                    print(&b, "\xe2\x80\x94 ");
-                    print(&b, m->why);
-                    print(&b, " \xe2\x80\x94 ");
-                }
-                print(&b, "so the agent reads this path itself");
-            } else if (m->rpath.len) {
-                // On another machine: its host reads it as the message goes
-                print(&b, busy ? Str(": being attached on its host")
-                               : Str(": its host attaches it to the next message"));
-            } else {
-                print(&b, ", ");
-                if (m->file && m->pdf) {
-                    print(&b, "PDF");  // its size, of the PDF or its text
-                } else if (m->file) {
-                    print(&b, m->lines);
-                    print(&b, m->lines==1 ? Str(" line of text") : Str(" lines of text"));
-                } else {
-                    print(&b, (i64)m->w);
-                    putbyte(&b, 'x');
-                    print(&b, (i64)m->h);
-                    putbyte(&b, ' ');
-                    print(&b, imagename(m->mime));
-                }
-                if (m->data.len || m->bytes) {
-                    print(&b, ", ");
-                    print(&b, bytesize(&a, m->data.len ? m->data.len : m->bytes));
-                }
-                print(&b, busy ? Str(": being sent") : Str(": sent with the next message"));
-            }
-            tipnow("%s", cstr0(&a, finish(&b)));
+            tipnow("%s", cstr0(&a, attachtip(&a, m, busy)));
         }
         drop = go ? i : drop;
         ImGui::PopID();
@@ -8490,6 +8700,7 @@ static void drawprompt(Gui *g)
     g->histshown    = 0;
     g->attshown     = 0;
     g->attready     = 0;
+    g->attcompact   = 0;
     g->mentionshown = 0;
     g->mentionrows  = 0;  // the picker's, as drawmention sets them
     g->mentiontag   = 0;
