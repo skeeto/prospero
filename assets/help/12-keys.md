@@ -93,8 +93,9 @@ there too.
   the same panes); the agent goes on, and you may talk to it. See
   [Jobs, todo and subagents](help:jobs).
 - <kbd>Up</kbd>, on an empty box, recalls the session's earlier prompts,
-  newest first; <kbd>Up</kbd> and <kbd>Down</kbd> go back and forth, and <kbd>Esc</kbd>
-  returns to the empty draft.
+  newest first, with the files and images each carried; <kbd>Up</kbd> and
+  <kbd>Down</kbd> go back and forth, and <kbd>Esc</kbd> returns to the empty draft.
+  Typing in a recalled prompt makes it, and its attachments, the draft.
 - <kbd>Tab</kbd> completes a `/` command or skill name, and <kbd>Up</kbd> and <kbd>Down</kbd> pick
   one from the list that shows as you type it.
 - <kbd>@</kbd> at the start of a word, after a space or `(`, opens a list of

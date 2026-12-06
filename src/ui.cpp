@@ -8933,6 +8933,16 @@ static void drawprompt(Gui *g)
                                             hint.cdata, hint.cdata + hint.len);
     }
     if (cb.recalled) {
+        s->histpend = 1;  // its chips follow (histchips)
+        // Nor can an undo bring back a recall's text without its chips:
+        // the recall is no edit to undo
+        ImGuiInputTextState *st = ImGui::GetInputTextState(id);
+        if (st) {
+            st->Stb->undostate.undo_point      = 0;
+            st->Stb->undostate.undo_char_point = 0;
+            st->Stb->undostate.redo_point      = IMSTB_TEXTEDIT_UNDOSTATECOUNT;
+            st->Stb->undostate.redo_char_point = IMSTB_TEXTEDIT_UNDOCHARCOUNT;
+        }
         imedrop(g, s->draftid);
         axtextput(g, s->draftid, {(u8 *)buf, (iz)__builtin_strlen(buf)});
     }
@@ -8940,7 +8950,7 @@ static void drawprompt(Gui *g)
         // Typed: the draft, kept once typing pauses, out of history. A note
         // marked fixed is what typing must not take away, as a mention's
         // reason for attaching no text is
-        s->hist = 0;
+        histadopt(s);  // the recalled chips are the draft's now
         if (!s->notefixed) {
             s->note = {};
         }

@@ -690,6 +690,7 @@ struct GuiSession {
     i64          unqueue;   // the queued message being withdrawn, else 0
     Str          cuttext;   // the prompt a rewind (cut) put in the box
     Slice<Str>   cutatt;    // the attachments it put there, by name
+    b32          histpend;  // recalled: the chips follow at the next frame (histlate)
     i64          cmdid;
     // The '@' picker (mention.cpp, ui.cpp): the queued edit and the '@'
     // the user dismissed are per session, so neither can land in another
@@ -1595,6 +1596,8 @@ struct AttImage {
     Str     rpath;      // a mention on another machine: the path, relative to
                         // the working directory, its engine attaches as the
                         // message goes (upload {path}), until then no data
+    b32     recalled;   // history's recall put it here, and takes it back
+                        // with the text (histchips), until the draft keeps it
 };
 
 enum : i32 {
@@ -6302,10 +6305,9 @@ static Str attachshown(Str name)
     return endswith(r, ".pdf.txt") ? cuttail(r, 4) : r;
 }
 
-// A text file the queue gave back, already in the session's directory.
-static void attachnamedfile(Gui *g, GuiSession *s, Json *k)
+// A text file already in the session's directory, by its name there.
+static void attachkeptfile(Gui *g, GuiSession *s, Str name, i64 bytes, i64 lines)
 {
-    Str name = jsonstr(jsonget(k, "name"));
     if (attachwhy(s).len || !startswith(name, "files/") || name.len>128) {
         return;
     }
@@ -6324,15 +6326,20 @@ static void attachnamedfile(Gui *g, GuiSession *s, Json *k)
     m->label = attachshown(m->name);  // the reply's own bytes are the frame's
     m->file  = 1;
     m->pdf   = endswith(name, ".pdf.txt");  // its text, kept beside it
-    m->bytes = jsonint(jsonget(k, "bytes"), 0);
-    m->lines = jsonint(jsonget(k, "lines"), 0);
+    m->bytes = bytes;
+    m->lines = lines;
 }
 
-// An image the queue gave back, already in the session's directory.
-static void attachnamed(Gui *g, GuiSession *s, Json *k)
+// A text file the queue gave back, already in the session's directory.
+static void attachnamedfile(Gui *g, GuiSession *s, Json *k)
 {
-    Str name = jsonstr(jsonget(k, "name"));
-    Str mime = jsonstr(jsonget(k, "mime"));
+    attachkeptfile(g, s, jsonstr(jsonget(k, "name")), jsonint(jsonget(k, "bytes"), 0),
+                   jsonint(jsonget(k, "lines"), 0));
+}
+
+// An image already in the session's directory, by its name there.
+static void attachkeptimage(Gui *g, GuiSession *s, Str name, Str mime, i32 w, i32 h)
+{
     if (attachwhy(s).len || !name.len || name.len>64 ||
             (mime!="image/png" && mime!="image/jpeg")) {
         return;
@@ -6350,20 +6357,25 @@ static void attachnamed(Gui *g, GuiSession *s, Json *k)
     m->mem  = attarena(r);
     m->name = clone(m->mem, name);
     m->mime = mime=="image/png" ? Str("image/png") : Str("image/jpeg");
-    m->w    = (i32)jsonint(jsonget(k, "w"), 0);
-    m->h    = (i32)jsonint(jsonget(k, "h"), 0);
+    m->w    = w;
+    m->h    = h;
+}
+
+// An image the queue gave back, already in the session's directory.
+static void attachnamed(Gui *g, GuiSession *s, Json *k)
+{
+    attachkeptimage(g, s, jsonstr(jsonget(k, "name")), jsonstr(jsonget(k, "mime")),
+                    (i32)jsonint(jsonget(k, "w"), 0), (i32)jsonint(jsonget(k, "h"), 0));
 }
 
 // Holds the queued file: exact name, or same label, kind, size and
 // lines. Not distinguished: a filesafe name, a PDF's text, an empty
 // file (they go in twice), nor two files alike in all of them (the
 // box's copy is kept). Images match by name alone
-static b32 attachholds(GuiSession *s, Str name, Json *k)
+static b32 attachholds(GuiSession *s, Str name, i64 bytes, i64 lines)
 {
     Str shown = attachshown(name);
     b32 pdf   = endswith(name, ".pdf.txt");
-    i64 bytes = jsonint(jsonget(k, "bytes"), 0);
-    i64 lines = jsonint(jsonget(k, "lines"), 0);
     for (i32 i = 0; s->att && i<s->att->len; i++) {
         AttImage *m = s->att->imgs + i;
         if (m->name.len && m->name==name) {
@@ -6385,7 +6397,8 @@ static i32 attachrestore(Gui *g, GuiSession *s, Json *att)
     i32 lost = 0;
     for (i32 pass = 0; pass < 2; pass++) {
         for (Json *k = jsonget(att, pass ? Str("files") : Str("images"))->child; k; k = k->next) {
-            if (attachholds(s, jsonstr(jsonget(k, "name")), k)) {
+            if (attachholds(s, jsonstr(jsonget(k, "name")),
+                            jsonint(jsonget(k, "bytes"), 0), jsonint(jsonget(k, "lines"), 0))) {
                 continue;
             }
             i32 len = s->att ? s->att->len : 0;
@@ -6430,7 +6443,7 @@ static void attachremove(Gui *g, GuiSession *s, i32 i)
 }
 
 // Take out of the box the chips a rewind put there (cutatt), and forget
-// them.
+// them. One a message being sent holds stays with it (attachremove).
 static void cuttakeback(Gui *g, GuiSession *s)
 {
     for (i32 i = s->att ? s->att->len-1 : -1; i>=0; i--) {
@@ -6442,6 +6455,83 @@ static void cuttakeback(Gui *g, GuiSession *s)
         }
     }
     s->cutatt = {};
+}
+
+// Take out of the box the chips history's recall put there (recalled).
+// One a message being sent holds goes with that message, the draft's.
+static void histtakeback(Gui *g, GuiSession *s)
+{
+    AttBox *x = s->att;
+    for (i32 i = x ? x->len-1 : -1; i>=0; i--) {
+        if (x->imgs[i].recalled && x->state==ATT_IDLE) {
+            attachremove(g, s, i);
+        } else {
+            x->imgs[i].recalled = 0;
+        }
+    }
+}
+
+// The recalled text is the draft's now, by typing or otherwise kept: its
+// chips with it.
+static void histadopt(GuiSession *s)
+{
+    s->hist     = 0;
+    s->histpend = 0;
+    for (i32 i = 0; s->att && i<s->att->len; i++) {
+        s->att->imgs[i].recalled = 0;
+    }
+}
+
+// History's recall changed the text (histpend): the chips the last
+// recall put in the box go, and the recalled message's own attachments,
+// as the session kept them, come in their place, each once (attachholds).
+// At a frame's start (histlate), not from inside the box.
+static void histchips(Gui *g, GuiSession *s)
+{
+    s->histpend = 0;
+    histtakeback(g, s);
+    View *v = s->view;
+    if (!s->hist || !v || s->histmsg<0 || s->histmsg>=v->msgs.len ||
+            v->msgs[s->histmsg].role!=VIEW_USER) {
+        return;
+    }
+    ViewMsg *m    = &v->msgs[s->histmsg];
+    i32      base = s->att ? s->att->len : 0;
+    i32      lost = 0;
+    for (iz i = 0; i < m->images.len; i++) {
+        ViewImage *im = &m->images[i];
+        if (im->page || attachholds(s, im->name, 0, 0)) {
+            continue;  // a PDF's page comes back with its file
+        }
+        i32 len = s->att ? s->att->len : 0;
+        attachkeptimage(g, s, im->name, im->mime, im->w, im->h);
+        lost += (s->att ? s->att->len : 0) == len;
+    }
+    for (iz i = 0; i < m->files.len; i++) {
+        ViewFile *f = &m->files[i];
+        if (attachholds(s, f->name, f->bytes, f->lines)) {
+            continue;
+        }
+        i32 len = s->att ? s->att->len : 0;
+        attachkeptfile(g, s, f->name, f->bytes, f->lines);
+        lost += (s->att ? s->att->len : 0) == len;
+    }
+    for (i32 i = base; s->att && i<s->att->len; i++) {
+        s->att->imgs[i].recalled = 1;
+    }
+    if (lost) {
+        Arena a = newarena(g->cmdr);
+        setnote(g, s, attachlost(&a, s, lost), 1);
+    }
+}
+
+static void histlate(Gui *g)
+{
+    for (GuiSession *s = g->sessions; s; s = s->next) {
+        if (s->histpend) {
+            histchips(g, s);
+        }
+    }
 }
 
 static void attachclear(Gui *g, GuiSession *s)
@@ -7619,6 +7709,7 @@ static void onreply(Gui *g, GuiHost *h, Arena scratch, EvRec *r, Str line)
         if (q.s && ok) {
             Str text  = jsonstr(jsonget(j, "text"));
             Str draft = draftstr(q.s);
+            histadopt(q.s);  // a recalled draft is kept, with its chips
             setdraft(g, q.s, draft.len ? concat(&scratch, concat(&scratch, draft, "\n"), text)
                                        : text);
             for (Json *k = jsonget(j, "images")->child; k; k = k->next) {
@@ -8087,6 +8178,13 @@ static void draftput(Gui *g, GuiSession *s, Str text)
     draftgrow(s, n);
     copybytes(buf, text.data, n);
     buf[n]  = 0;
+    if (s->hist || s->histpend) {
+        // Text replacing a recall's: its chips go with it, now, before
+        // whatever put the text adds its own (a rewind's)
+        s->hist     = 0;
+        s->histpend = 0;
+        histtakeback(g, s);
+    }
     s->hist = 0;
     ImGuiInputTextState *st = ImGui::GetCurrentContext() ? ImGui::GetInputTextState(s->draftid) : 0;
     if (st) {
@@ -8448,8 +8546,8 @@ static void editstart(Gui *g, Arena a, GuiSession *s)
     g->edlog  = clone(&g->perm, log);
     g->edname = clone(&g->perm, editorname(cmd));
     guilog(g, concat(&a, "editing a draft: ", cmd));
-    s->hist   = 0;
-    s->note   = {};
+    histadopt(s);  // the draft goes to the editor with its chips
+    s->note     = {};
     scheddirty(&g->sched);
 }
 
@@ -15005,6 +15103,7 @@ static void gui_frame(Gui *g)
     i64 t0 = s->now;
     g->frame.beg = g->framebase;
     mentionlate(g);  // while nothing holds a copy of the frame arena
+    histlate(g);     // likewise
     if (g->exp.want) {
         exportstart(g);  // asked for in the last frame
     }
@@ -25579,6 +25678,76 @@ static DriveOp composeops[] = {
     {OP_MOVE, T_EMPTY, 0, 0, 400, ""},
     {OP_CHECK, CHK_PROMPT, 0, 0, 0, ""},
     {OP_CHECK, CHK_ATTACHED, 0, 0, 0, ""},
+    // History recalls a message's attachments with its text, each step
+    // putting the last one's back; Down past the newest and Esc take
+    // them out, and a message of only a file recalls that file. "Two.",
+    // its rewind not undone (the undo was the later one's), is history's
+    // all the same
+    CLICK(T_PROMPT, "", 300),
+    KEY(GKEY_UP, 0, 300),
+    {OP_MOVE, T_EMPTY, 0, 0, 300, ""},
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, "Two."},
+    {OP_CHECK, CHK_ATTACHED, 1, 0, 0, ""},
+    KEY(GKEY_UP, 0, 300),
+    {OP_MOVE, T_EMPTY, 0, 0, 300, ""},
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, "One."},
+    {OP_CHECK, CHK_ATTACHED, 1, 0, 0, ""},
+    {OP_SHOT, 0, 0, 0, 300, "compose-historyatt"},
+    KEY(GKEY_DOWN, 0, 300),
+    KEY(GKEY_DOWN, 0, 300),
+    {OP_MOVE, T_EMPTY, 0, 0, 300, ""},
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, ""},
+    {OP_CHECK, CHK_ATTACHED, 0, 0, 0, ""},
+    KEY(GKEY_UP, 0, 300),
+    KEY(GKEY_ESCAPE, 0, 300),
+    {OP_MOVE, T_EMPTY, 0, 0, 300, ""},
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, ""},
+    {OP_CHECK, CHK_ATTACHED, 0, 0, 0, ""},
+    {OP_DROP, 0, 0, 3, 800, "alone.txt"},
+    CLICK(T_PROMPT, "", 200),
+    KEY(GKEY_ENTER, 0, 300),
+    {OP_WAIT, W_TURNS, 3, 0, 10000, ""},
+    {OP_WAIT, W_IDLE, 0, 0, 20000, ""},
+    {OP_MOVE, T_EMPTY, 0, 0, 600, ""},
+    {OP_CHECK, CHK_ATTACHED, 0, 0, 0, ""},
+    CLICK(T_PROMPT, "", 300),
+    KEY(GKEY_UP, 0, 300),
+    {OP_MOVE, T_EMPTY, 0, 0, 300, ""},
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, ""},
+    {OP_CHECK, CHK_ATTACHED, 1, 0, 0, ""},
+    // An undo cannot bring back the text a recall replaced, which would
+    // leave it with another message's chips: the recall is no edit
+    KEY(GKEY_UP, 0, 300),
+    CMDKEY(GKEY_Z, 300),
+    {OP_MOVE, T_EMPTY, 0, 0, 300, ""},
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, "Two."},
+    {OP_CHECK, CHK_HIST, 0, 0, 0, "2/3"},
+    {OP_CHECK, CHK_ATTACHED, 1, 0, 0, ""},
+    // Typing keeps the recalled chips as the draft's: a recall once the
+    // text is cleared adds its own beside them, Esc takes back only
+    // those, and the kept chip is sent
+    {OP_TEXT, 0, 0, 0, 300, " Again."},
+    {OP_MOVE, T_EMPTY, 0, 0, 300, ""},
+    {OP_CHECK, CHK_HIST, 0, 0, 0, ""},
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, "Two. Again."},
+    {OP_CHECK, CHK_ATTACHED, 1, 0, 0, ""},
+    CMDKEY(GKEY_A, 100),
+    KEY(GKEY_BACKSPACE, 0, 300),
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, ""},
+    KEY(GKEY_UP, 0, 300),
+    {OP_MOVE, T_EMPTY, 0, 0, 300, ""},
+    {OP_CHECK, CHK_ATTACHED, 2, 0, 0, ""},
+    KEY(GKEY_ESCAPE, 0, 300),
+    {OP_MOVE, T_EMPTY, 0, 0, 300, ""},
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, ""},
+    {OP_CHECK, CHK_ATTACHED, 1, 0, 0, ""},
+    {OP_TEXT, 0, 0, 0, 300, "Two. Again."},
+    KEY(GKEY_ENTER, 0, 300),
+    {OP_WAIT, W_TURNS, 4, 0, 10000, ""},
+    {OP_WAIT, W_IDLE, 0, 0, 20000, ""},
+    {OP_MOVE, T_EMPTY, 0, 0, 600, ""},
+    {OP_CHECK, CHK_ATTACHED, 0, 0, 0, ""},
+    {OP_CHECK, CHK_USERFILES, 0, 0, 0, "Attached: two.txt"},
     // Pause mid-stream lets the reply and its command finish, then holds
     // the turn, and Resume, in its place, goes on; after Stop, the
     // Transcript's Continue goes on with no message

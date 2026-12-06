@@ -475,6 +475,14 @@ struct ViewImage {
     Str mime;
     i32 w;
     i32 h;
+    b32 page;  // a PDF's page (labelled): its file brings it again
+};
+
+// A text file attached to a user's message, as the session kept it.
+struct ViewFile {
+    Str name;  // files/N-NAME, a PDF's text files/N-NAME.pdf.txt
+    i64 bytes;
+    i64 lines;
 };
 
 // What a session spent working, as its records' own times say: in
@@ -566,6 +574,7 @@ struct ViewMsg {
     ViewTool *tool;       // tool rows and asks
     ViewCard *card;       // compactions and rewinds
     Slice<ViewImage> images;  // the user's, attached
+    Slice<ViewFile>  files;   // and their text files, for history's recall
     f64       top;        // prefix sum of heights above, with gaps
     f32       h;          // content height: measured, or estimated
     b32       measured;   // h is from a layout at the current width
@@ -2875,6 +2884,7 @@ static b32 viewrecord(View *v, Arena scratch, EvRec *r)
             im.mime = clone(&v->aux, jsonstr(jsonget(k, "mime")));
             im.w    = (i32)jsonint(jsonget(k, "w"), 0);
             im.h    = (i32)jsonint(jsonget(k, "h"), 0);
+            im.page = jsonstr(jsonget(k, "label")).len > 0;
             v->msgs[i].images = push(&v->aux, v->msgs[i].images, im);
         }
         v->msgs[i].label = via=="steer" ? Str("You (steering)") :
@@ -2890,6 +2900,8 @@ static b32 viewrecord(View *v, Arena scratch, EvRec *r)
                 Str name = jsonstr(jsonget(k, "name"));
                 Str own  = cut(cuthead(name, name.len<6 ? name.len : 6), '-').tail;
                 i64 n    = jsonint(jsonget(k, "lines"), 0);
+                ViewFile vf = {clone(&v->aux, name), jsonint(jsonget(k, "bytes"), 0), n};
+                v->msgs[i].files = push(&v->aux, v->msgs[i].files, vf);
                 print(&names, names.len ? Str(", ") : Str(""));
                 print(&names, endswith(own, ".pdf.txt") ? cuttail(own, 4) : own);  // a PDF's text
                 print(&body, "- `");
