@@ -1212,6 +1212,7 @@ static void testcfgjson(Test *t)
         "ui//editor_remote=*\n"
         "ui//terminal=*\n"
         "ui//mentions=true*\n"
+        "ui//spellcheck=auto*\n"
         "ui//accessibility=auto*\n"
         "ui//notify=allow done*\n"
         "ui//keep_awake=false*\n"

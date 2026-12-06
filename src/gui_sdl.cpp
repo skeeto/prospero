@@ -3240,6 +3240,377 @@ static Slice<FontFile> os_guifonts(Os *os, Arena *a, Arena scratch, Str statedir
 }
 #endif
 
+
+// Spell checking
+
+#ifdef __APPLE__
+// NSSpellChecker, asked of each language in turn, explicitly: with none
+// it would guess the language of the one word it is given. Only names
+// from its availableLanguages are passed, since an exception it might
+// raise for another can't unwind through C++ (a11y_macos.cpp).
+enum { MACSPELL_LANGS = 8 };
+static struct {
+    void *checker;
+    iz    doctag;
+    void *langs[MACSPELL_LANGS];  // NSString, retained
+    i32   nlangs;
+} macspell;
+
+// The NSString in avail of tag as given, else of its language alone, or
+// null if neither is there.
+static void *macspellfind(void *avail, Str tag)
+{
+    iz    n    = objcsend<iz>(avail, "count");
+    Str   lang = spelllang(tag);
+    void *alt  = 0;
+    for (iz i = 0; i < n; i++) {
+        void       *s = objcsend<void *>(avail, "objectAtIndex:", (uz)i);
+        char const *c = cstring(s);
+        Str         name = c ? Str{(u8 *)c, (iz)__builtin_strlen(c)} : Str{};
+        if (name == tag) {
+            return s;
+        } else if (!alt && name==lang) {
+            alt = s;
+        }
+    }
+    return alt;
+}
+
+static void macspelladd(void *s)
+{
+    for (i32 i = 0; i < macspell.nlangs; i++) {
+        if (objcsend<ObjcBool>(macspell.langs[i], "isEqualToString:", s)) {
+            return;
+        }
+    }
+    if (s && macspell.nlangs<MACSPELL_LANGS) {
+        macspell.langs[macspell.nlangs++] = objcsend<void *>(s, "retain");
+    }
+}
+
+static void os_spellclose(Os *)
+{
+    for (i32 i = 0; i < macspell.nlangs; i++) {
+        objcsend<void>(macspell.langs[i], "release");
+    }
+    macspell = {};
+}
+
+static Str os_spellopen(Os *os, Arena *a, Arena scratch, Str langs)
+{
+    os_spellclose(os);
+    void *pool  = objc_autoreleasePoolPush();
+    void *cls   = objc_getClass("NSSpellChecker");
+    void *sc    = cls ? objcsend<void *>(cls, "sharedSpellChecker") : 0;
+    void *avail = sc ? objcsend<void *>(sc, "availableLanguages") : 0;
+    if (avail) {
+        Slice<Str> tags = spelltags(&scratch, langs);
+        if (tags.len) {
+            for (iz i = 0; i < tags.len; i++) {
+                Str t = spelltag(&scratch, tags[i], '_');
+                macspelladd(t.len ? macspellfind(avail, t) : 0);
+            }
+        } else if (objcsend<ObjcBool>(sc, "automaticallyIdentifiesLanguages")) {
+            // "Automatic by Language": the user's preferred languages
+            // (Language & Region), since the checker's own
+            // userPreferredLanguages is then every dictionary it has,
+            // and some dictionary takes nearly any word
+            void *loc  = objc_getClass("NSLocale");
+            void *pref = loc ? objcsend<void *>(loc, "preferredLanguages") : 0;
+            iz    n    = pref ? objcsend<iz>(pref, "count") : 0;
+            for (iz i = 0; i < n; i++) {
+                void       *s = objcsend<void *>(pref, "objectAtIndex:", (uz)i);
+                char const *c = cstring(s);
+                Str         t = c ? Str{(u8 *)c, (iz)__builtin_strlen(c)} : Str{};
+                t = spelltag(&scratch, t, '_');
+                macspelladd(t.len ? macspellfind(avail, t) : 0);
+            }
+        } else {
+            char const *c = cstring(objcsend<void *>(sc, "language"));
+            Str         t = c ? Str{(u8 *)c, (iz)__builtin_strlen(c)} : Str{};
+            macspelladd(t.len ? macspellfind(avail, t) : 0);
+        }
+    }
+    Str r = {};
+    if (macspell.nlangs) {
+        macspell.checker = sc;
+        macspell.doctag  = objcsend<iz>(cls, "uniqueSpellDocumentTag");  // a class method
+        for (i32 i = 0; i < macspell.nlangs; i++) {
+            char const *c = cstring(macspell.langs[i]);
+            Str         t = c ? Str{(u8 *)c, (iz)__builtin_strlen(c)} : Str{};
+            r = i ? concat(a, concat(a, r, ";"), t) : clone(a, t);
+        }
+    }
+    objc_autoreleasePoolPop(pool);
+    return r;
+}
+
+static b32 os_spellok(Os *, Arena, Str word)
+{
+    if (!macspell.checker) {
+        return 1;
+    }
+    b32   ok   = 0;
+    void *pool = objc_autoreleasePoolPush();
+    void *s    = nsstringn(word);
+    if (!s) {
+        ok = 1;  // not UTF-8: no word to judge
+    }
+    for (i32 i = 0; !ok && i<macspell.nlangs; i++) {
+        NsRange r = objcsend<NsRange>(
+            macspell.checker,
+            "checkSpellingOfString:startingAt:language:wrap:inSpellDocumentWithTag:wordCount:",
+            s, (iz)0, macspell.langs[i], (ObjcBool)0, macspell.doctag, (iz *)0
+        );
+        ok = r.loc==NSNOTFOUND || !r.len;
+    }
+    objc_autoreleasePoolPop(pool);
+    return ok;
+}
+
+static Slice<Str> os_spellguess(Os *, Arena *a, Arena, Str word, i32 max)
+{
+    Slice<Str> r = {};
+    if (!macspell.checker) {
+        return r;
+    }
+    void *pool = objc_autoreleasePoolPush();
+    void *s    = nsstringn(word);
+    NsRange all = {0, s ? objcsend<uz>(s, "length") : 0};
+    for (i32 i = 0; s && i<macspell.nlangs; i++) {
+        void *g = objcsend<void *>(
+            macspell.checker, "guessesForWordRange:inString:language:inSpellDocumentWithTag:",
+            all, s, macspell.langs[i], macspell.doctag
+        );
+        iz n = g ? objcsend<iz>(g, "count") : 0;
+        for (iz j = 0; j<n && r.len<max; j++) {
+            char const *c = cstring(objcsend<void *>(g, "objectAtIndex:", (uz)j));
+            Str         t = c ? Str{(u8 *)c, (iz)__builtin_strlen(c)} : Str{};
+            b32         dup = !t.len;
+            for (iz k = 0; !dup && k<r.len; k++) {
+                dup = r[k] == t;
+            }
+            if (!dup) {
+                r = push(a, r, clone(a, t));
+            }
+        }
+    }
+    objc_autoreleasePoolPop(pool);
+    return r;
+}
+
+static void os_spelllearn(Os *, Arena, Str word)
+{
+    if (!macspell.checker) {
+        return;
+    }
+    void *pool = objc_autoreleasePoolPush();
+    void *s    = nsstringn(word);
+    if (s) {
+        objcsend<void>(macspell.checker, "learnWord:", s);
+    }
+    objc_autoreleasePoolPop(pool);
+}
+#elif defined(__linux__)
+// Enchant, loaded as libdbus is (dlopen), which picks a backend for each
+// language (Hunspell's dictionaries, usually) and keeps the user's own
+// word list, shared with the other programs that use it. The table and
+// broker are loaded on first use, on the GUI's thread; Enchant itself
+// isn't thread-safe.
+enum { LNXSPELL_LANGS = 8 };
+static struct {
+    b32   tried;
+    void *(*init)();                                       // broker_init
+    void  (*brokerfree)(void *);
+    i32   (*exists)(void *broker, char const *tag);        // broker_dict_exists
+    void *(*request)(void *broker, char const *tag);       // broker_request_dict
+    void  (*dictfree)(void *broker, void *dict);           // broker_free_dict
+    i32   (*check)(void *dict, char const *, iz);          // 0 for right
+    char **(*suggest)(void *dict, char const *, iz, uz *);
+    void  (*freelist)(void *dict, char **);
+    void  (*add)(void *dict, char const *, iz);            // the user's list
+    void *broker;
+    void *dicts[LNXSPELL_LANGS];
+    i32   ndicts;
+} lnxspell;
+
+static b32 lnxspellload()
+{
+    if (lnxspell.tried) {
+        return !!lnxspell.init;
+    }
+    lnxspell.tried = 1;
+    void *h = dlopen("libenchant-2.so.2", RTLD_NOW|RTLD_LOCAL);
+    h = h ? h : dlopen("libenchant.so.1", RTLD_NOW|RTLD_LOCAL);
+    if (!h) {
+        return 0;
+    }
+    void *init = 0;
+    struct {
+        void       *slot;
+        char const *name;
+    } syms[] = {
+        {&init,                "enchant_broker_init"},
+        {&lnxspell.brokerfree, "enchant_broker_free"},
+        {&lnxspell.exists,     "enchant_broker_dict_exists"},
+        {&lnxspell.request,    "enchant_broker_request_dict"},
+        {&lnxspell.dictfree,   "enchant_broker_free_dict"},
+        {&lnxspell.check,      "enchant_dict_check"},
+        {&lnxspell.suggest,    "enchant_dict_suggest"},
+        {&lnxspell.freelist,   "enchant_dict_free_string_list"},
+        {&lnxspell.add,        "enchant_dict_add"},
+    };
+    for (i32 i = 0; i < countof(syms); i++) {
+        void *f = dlsym(h, syms[i].name);
+        if (!f) {
+            return 0;  // too old an Enchant
+        }
+        __builtin_memcpy(syms[i].slot, &f, sizeof(f));  // into a function pointer
+    }
+    __builtin_memcpy(&lnxspell.init, &init, sizeof(init));
+    return 1;
+}
+
+static void os_spellclose(Os *)
+{
+    for (i32 i = 0; i < lnxspell.ndicts; i++) {
+        lnxspell.dictfree(lnxspell.broker, lnxspell.dicts[i]);
+    }
+    if (lnxspell.broker) {
+        lnxspell.brokerfree(lnxspell.broker);
+    }
+    lnxspell.broker = 0;
+    lnxspell.ndicts = 0;
+}
+
+// A dictionary for tag, or for its language alone, opened and kept,
+// unless one of that name already is, or for auto, one of its language.
+// The name opened goes on names.
+static void lnxspelladd(Arena *a, Str tag, Slice<Str> *names, b32 autolang)
+{
+    for (iz i = 0; autolang && i<names->len; i++) {
+        if (spelllang((*names)[i]) == spelllang(tag)) {
+            return;
+        }
+    }
+    Str try_[2] = {tag, spelllang(tag)};
+    for (i32 k = 0; k<2 && lnxspell.ndicts<LNXSPELL_LANGS; k++) {
+        Str t = try_[k];
+        if (!t.len || (k && t==tag)) {
+            continue;
+        }
+        for (iz i = 0; i < names->len; i++) {
+            if ((*names)[i] == t) {
+                return;
+            }
+        }
+        char *z = cstr0(a, t);
+        if (!lnxspell.exists(lnxspell.broker, z)) {
+            continue;
+        }
+        void *d = lnxspell.request(lnxspell.broker, z);
+        if (d) {
+            lnxspell.dicts[lnxspell.ndicts++] = d;
+            *names = push(a, *names, clone(a, t));
+            return;
+        }
+    }
+}
+
+static Str os_spellopen(Os *os, Arena *a, Arena scratch, Str langs)
+{
+    os_spellclose(os);
+    if (!lnxspellload() || !(lnxspell.broker = lnxspell.init())) {
+        return {};
+    }
+    Slice<Str> names = {};
+    if (langs.len) {
+        Slice<Str> tags = spelltags(&scratch, langs);
+        for (iz i = 0; i < tags.len; i++) {
+            lnxspelladd(&scratch, spelltag(&scratch, tags[i], '_'), &names, 0);
+        }
+    } else {
+        // The user's languages as gettext takes them: $LANGUAGE, unless
+        // the locale is C, else the locale's
+        Str loc = os_getenv(os, &scratch, "LC_ALL");
+        loc = loc.len ? loc : os_getenv(os, &scratch, "LC_MESSAGES");
+        loc = loc.len ? loc : os_getenv(os, &scratch, "LANG");
+        Str base = spelltag(&scratch, loc, '_');
+        if (base.len) {
+            Str list = os_getenv(os, &scratch, "LANGUAGE");
+            for (Cut c = {{}, list, list.len>0}; c.ok;) {
+                c = cut(c.tail, ':');
+                Str t = spelltag(&scratch, trim(c.head), '_');
+                if (t.len) {
+                    lnxspelladd(&scratch, t, &names, 1);
+                }
+            }
+            lnxspelladd(&scratch, base, &names, 1);
+        }
+    }
+    if (!names.len) {
+        os_spellclose(os);
+        return {};
+    }
+    Buf b(a, 64);
+    for (iz i = 0; i < names.len; i++) {
+        print(&b, i ? Str(";") : Str(""));
+        print(&b, names[i]);
+    }
+    return finish(&b);
+}
+
+static b32 os_spellok(Os *, Arena, Str word)
+{
+    if (!lnxspell.ndicts) {
+        return 1;
+    }
+    for (i32 i = 0; i < lnxspell.ndicts; i++) {
+        if (!lnxspell.check(lnxspell.dicts[i], (char const *)word.data, word.len)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static Slice<Str> os_spellguess(Os *, Arena *a, Arena, Str word, i32 max)
+{
+    Slice<Str> r = {};
+    for (i32 i = 0; i < lnxspell.ndicts; i++) {
+        uz     n    = 0;
+        char **list = lnxspell.suggest(lnxspell.dicts[i], (char const *)word.data,
+                                       word.len, &n);
+        for (uz k = 0; list && k<n && r.len<max; k++) {
+            Str g = {(u8 *)list[k], (iz)__builtin_strlen(list[k])};
+            b32 dup = 0;
+            for (iz j = 0; j < r.len; j++) {
+                dup |= r[j] == g;
+            }
+            if (!dup) {
+                r = push(a, r, clone(a, g));
+            }
+        }
+        if (list) {
+            lnxspell.freelist(lnxspell.dicts[i], list);
+        }
+    }
+    return r;
+}
+
+static void os_spelllearn(Os *, Arena, Str word)
+{
+    if (lnxspell.ndicts) {
+        lnxspell.add(lnxspell.dicts[0], (char const *)word.data, word.len);
+    }
+}
+#else
+static Str        os_spellopen(Os *, Arena *, Arena, Str) { return {}; }
+static b32        os_spellok(Os *, Arena, Str) { return 1; }
+static Slice<Str> os_spellguess(Os *, Arena *, Arena, Str, i32) { return {}; }
+static void       os_spelllearn(Os *, Arena, Str) {}
+static void       os_spellclose(Os *) {}
+#endif
+
 // And for a directory, starting in at.
 static b32 os_guiopendir(Os *os, Arena scratch, Str title, Str at, Mailbox *mb,
                          u32 type, u64 id)

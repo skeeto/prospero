@@ -179,6 +179,12 @@ imgui_splice(imgui_widgets_text
   "    // Render blinking cursor"
   "    if (render_selection)  // prospero\n        prospero_seldraw(g, state, draw_window->DrawList, line_index, buf_display, buf_display_end,\n                         line_visible_n0, line_visible_n1, draw_pos - draw_scroll, clip_rect,\n                         is_multiline, render_cursor);\n\n"
   "the comment before InputTextEx's caret")
+# Misspelled words in the Prompt get a wavy underline (src/imgui_a11y.h,
+# prospero_spelldraw), over a selection, under a composition.
+imgui_splice(imgui_widgets_text
+  "    // Render blinking cursor"
+  "    if (is_multiline)  // prospero\n        prospero_spelldraw(g, state, id, draw_window->DrawList, line_index, buf_display,\n                           buf_display_end, line_visible_n0, line_visible_n1,\n                           draw_pos - draw_scroll, clip_rect, is_displaying_hint);\n\n"
+  "the comment before InputTextEx's caret")
 imgui_splice(imgui_widgets_text
   "    // Render blinking cursor"
   "    if (g.TestEngineHookItems)  // prospero\n        prospero_axdraw(g, state, id, flags, is_password, hint, buf_display, buf_display_end,\n                        draw_pos - draw_scroll, clip_rect, wrap_width);\n\n"

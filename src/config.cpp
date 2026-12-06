@@ -792,6 +792,13 @@ static CfgKey cfgschema[] = {
      "Whether @ at a word's start in the compose box opens the picker of "
      "the session's files and folders and other sessions; false leaves @ "
      "as plain text, and a message carries no mentioned sessions' ids"},
+    {"ui", "spellcheck", CFG_STRING, "auto", {}, {}, "ui",
+     "Spell checking in the compose box, misspelled words underlined with "
+     "suggestions in its context menu: auto for the system's checker in "
+     "your languages (macOS's own, Windows', or Enchant's on Linux), off "
+     "for none, or languages separated by ; (en_US; fr). A word any of "
+     "them knows is right. Code, paths, mentions and identifiers are "
+     "never checked"},
     {"ui", "accessibility", CFG_ENUM, "auto", {}, "auto on off", "ui",
      "What assistive tools see of the window, its panes, controls and the "
      "text being edited, for dictation, voice control and screen readers: "

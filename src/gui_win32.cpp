@@ -226,6 +226,18 @@ extern "C" void      w32gui_trayclose(void *);
 // The save dialog, on a thread of its own, over the window, which calls
 // done with the path chosen, empty if cancelled, and a copy of ctx (at
 // most 32 bytes)
+// Spell checking (ISpellChecker, Windows 8 and later), on the GUI's
+// thread: open the languages in langs, ';'-separated tags (en-US;fr), or
+// the user's own if empty, putting those opened, ';'-separated, in out;
+// returns how many. A word is right if any of them knows it. Guesses go
+// in out separated by '\n'; returns how many.
+extern "C" int       w32gui_spellopen(unsigned short const *langs, unsigned short *out,
+                                      int cap);
+extern "C" int       w32gui_spellok(unsigned short const *word);
+extern "C" int       w32gui_spellguess(unsigned short const *word, int max,
+                                       unsigned short *out, int cap);
+extern "C" void      w32gui_spelllearn(unsigned short const *word);
+extern "C" void      w32gui_spellclose(void);
 extern "C" int       w32gui_save(void *, unsigned short const *title,
                                  unsigned short const *name,
                                  void (*done)(void *ctx, unsigned short const *path),
@@ -272,6 +284,8 @@ extern "C" void      w32gui_axdrive(void *, char const *cmd, int len, char *out,
 #include <shellapi.h>
 #include <shlobj.h>  // DROPFILES
 #include <shobjidl.h>  // IFileOpenDialog
+#define MIN_SPELLING_NTDDI 0  // the GUI's floor is Windows 7: none there
+#include <spellcheck.h>
 #include <dwmapi.h>
 #include <d3d11.h>
 #include <dxgi.h>
@@ -2312,6 +2326,208 @@ extern "C" int w32gui_select(unsigned short const *file)
     return SUCCEEDED(r);
 }
 
+// Spell checking: a checker per language from the system's factory,
+// which is absent before Windows 8, and so nothing is checked there.
+enum { SPELL_LANGS = 8 };
+static ISpellCheckerFactory *spellfactory;
+static ISpellChecker        *spellers[SPELL_LANGS];
+static wchar_t               spellnames[SPELL_LANGS][LOCALE_NAME_MAX_LENGTH];
+static int                   nspellers;
+
+static int spellhas(wchar_t const *tag)
+{
+    for (int i = 0; i < nspellers; i++) {
+        if (!lstrcmpiW(spellnames[i], tag)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void spelladd1(wchar_t const *tag)
+{
+    BOOL ok = FALSE;
+    if (nspellers>=SPELL_LANGS || spellhas(tag) ||
+            FAILED(spellfactory->IsSupported(tag, &ok)) || !ok) {
+        return;
+    }
+    ISpellChecker *c = 0;
+    if (SUCCEEDED(spellfactory->CreateSpellChecker(tag, &c)) && c) {
+        lstrcpynW(spellnames[nspellers], tag, LOCALE_NAME_MAX_LENGTH);
+        spellers[nspellers++] = c;
+    }
+}
+
+// Whether a and b, n units of tag, name the same language.
+static int spellsame(wchar_t const *a, wchar_t const *b, int n)
+{
+    int m = 0;
+    for (; b[m] && b[m]!='-'; m++) {}
+    int same = m == n;
+    for (int i = 0; same && i<n; i++) {
+        same = (a[i]|0x20) == (b[i]|0x20);
+    }
+    return same;
+}
+
+// A language as tagged, else the first supported one of its language
+// (fr-FR for fr-BE, where only fr-FR has a dictionary), unless one of
+// that language is open already.
+static void spelladd(wchar_t const *tag)
+{
+    int before = nspellers;
+    spelladd1(tag);
+    int n = 0;
+    for (; tag[n] && tag[n]!='-'; n++) {}
+    for (int i = 0; i < nspellers; i++) {
+        if (spellsame(tag, spellnames[i], n)) {
+            return;
+        }
+    }
+    if (nspellers>before || !n) {
+        return;
+    }
+    IEnumString *e = 0;
+    if (FAILED(spellfactory->get_SupportedLanguages(&e)) || !e) {
+        return;
+    }
+    LPOLESTR l = 0;
+    while (e->Next(1, &l, 0) == S_OK) {
+        if (spellsame(tag, l, n)) {
+            spelladd1(l);
+        }
+        CoTaskMemFree(l);
+        if (nspellers > before) {
+            break;
+        }
+    }
+    e->Release();
+}
+
+extern "C" void w32gui_spellclose(void)
+{
+    for (int i = 0; i < nspellers; i++) {
+        spellers[i]->Release();
+    }
+    nspellers = 0;
+}
+
+extern "C" int w32gui_spellopen(unsigned short const *langs, unsigned short *out, int cap)
+{
+    w32gui_spellclose();
+    for (int tries = 0; !spellfactory && tries<2; tries++) {
+        HRESULT r = CoCreateInstance(__uuidof(SpellCheckerFactory), 0, CLSCTX_INPROC_SERVER,
+                                     __uuidof(ISpellCheckerFactory), (void **)&spellfactory);
+        if (r == CO_E_NOTINITIALIZED) {
+            CoInitializeEx(0, COINIT_APARTMENTTHREADED);  // --spell-probe, before the window
+        } else if (FAILED(r)) {
+            spellfactory = 0;
+            return 0;
+        }
+    }
+    if (!spellfactory) {
+        return 0;
+    }
+    wchar_t tag[LOCALE_NAME_MAX_LENGTH];
+    if (langs[0]) {
+        for (unsigned short const *p = langs; *p;) {
+            int n = 0;
+            for (; *p && *p!=';'; p++) {
+                if (n < LOCALE_NAME_MAX_LENGTH-1) tag[n++] = (wchar_t)*p;
+            }
+            tag[n] = 0;
+            spelladd(tag);
+            p += *p == ';';
+        }
+    } else {
+        // The user's languages: the keyboard layouts', the real sign of
+        // what one writes in, then the display languages and the locale
+        HKL hkls[16];
+        int nhkl = GetKeyboardLayoutList(16, hkls);
+        for (int i = 0; i < nhkl; i++) {
+            LCID id = MAKELCID(LOWORD((UINT_PTR)hkls[i]), SORT_DEFAULT);
+            if (LCIDToLocaleName(id, tag, LOCALE_NAME_MAX_LENGTH, 0)) {
+                spelladd(tag);
+            }
+        }
+        wchar_t ui[256];
+        ULONG   nui = 0, len = 256;
+        if (GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &nui, ui, &len)) {
+            for (wchar_t *p = ui; *p; p += lstrlenW(p) + 1) {
+                spelladd(p);
+            }
+        }
+        if (GetUserDefaultLocaleName(tag, LOCALE_NAME_MAX_LENGTH)) {
+            spelladd(tag);
+        }
+    }
+    int k = 0;
+    for (int i = 0; i < nspellers; i++) {
+        for (wchar_t *c = i ? (wchar_t *)L";" : (wchar_t *)L""; *c && k<cap-1; c++) {
+            out[k++] = *c;
+        }
+        for (wchar_t *c = spellnames[i]; *c && k<cap-1; c++) {
+            out[k++] = *c;
+        }
+    }
+    out[k] = 0;
+    return nspellers;
+}
+
+extern "C" int w32gui_spellok(unsigned short const *word)
+{
+    for (int i = 0; i < nspellers; i++) {
+        IEnumSpellingError *e = 0;
+        if (FAILED(spellers[i]->Check((wchar_t const *)word, &e)) || !e) {
+            continue;
+        }
+        ISpellingError *err = 0;
+        HRESULT         r   = e->Next(&err);
+        if (err) {
+            err->Release();
+        }
+        e->Release();
+        if (r == S_FALSE) {
+            return 1;  // no errors
+        }
+    }
+    return !nspellers;
+}
+
+extern "C" int w32gui_spellguess(unsigned short const *word, int max,
+                                 unsigned short *out, int cap)
+{
+    int n = 0, k = 0;
+    for (int i = 0; i<nspellers && n<max; i++) {
+        IEnumString *e = 0;
+        if (FAILED(spellers[i]->Suggest((wchar_t const *)word, &e)) || !e) {
+            continue;
+        }
+        LPOLESTR s = 0;
+        while (n<max && e->Next(1, &s, 0)==S_OK) {
+            int len = lstrlenW(s);
+            if (k+len+1 < cap) {
+                for (int j = 0; j < len; j++) {
+                    out[k++] = s[j];
+                }
+                out[k++] = '\n';
+                n++;
+            }
+            CoTaskMemFree(s);
+        }
+        e->Release();
+    }
+    out[k] = 0;
+    return n;
+}
+
+extern "C" void w32gui_spelllearn(unsigned short const *word)
+{
+    if (nspellers) {
+        spellers[0]->Add((wchar_t const *)word);
+    }
+}
+
 // CRT startup lands here (-municode), and the core takes over.
 extern "C" void prospero_main();
 
@@ -2956,6 +3172,64 @@ static Str os_guiawake(Os *, b32 on)
 static b32 os_guiarmdot(Os *)
 {
     return IsProcessorFeaturePresent(43);  // PF_ARM_V82_DP_INSTRUCTIONS_AVAILABLE
+}
+
+// Spell checking, by the edge's ISpellChecker (w32gui_spell*): tags
+// spelled as Windows does, en-US
+static Str os_spellopen(Os *, Arena *a, Arena scratch, Str langs)
+{
+    Buf        b(&scratch, 256);
+    Slice<Str> tags = spelltags(&scratch, langs);
+    for (iz i = 0; i < tags.len; i++) {
+        print(&b, i ? Str(";") : Str(""));
+        print(&b, spelltag(&scratch, tags[i], '-'));
+    }
+    Str   list = finish(&b);
+    c16  *out  = alloc<c16>(&scratch, 1024);
+    if (!w32gui_spellopen((unsigned short *)towide(&scratch, list).data,
+                          (unsigned short *)out, 1024)) {
+        return {};
+    }
+    iz n = 0;
+    for (; out[n]; n++) {}
+    return fromwide(a, out, n);
+}
+
+static b32 os_spellok(Os *, Arena scratch, Str word)
+{
+    return w32gui_spellok((unsigned short *)towide(&scratch, word).data);
+}
+
+static Slice<Str> os_spellguess(Os *, Arena *a, Arena scratch, Str word, i32 max)
+{
+    Slice<Str> r   = {};
+    c16       *out = alloc<c16>(&scratch, 1024);
+    w32gui_spellguess((unsigned short *)towide(&scratch, word).data, max,
+                      (unsigned short *)out, 1024);
+    for (iz i = 0, beg = 0; out[i]; i++) {
+        if (out[i] == '\n') {
+            Str g = fromwide(a, out+beg, i-beg);
+            b32 dup = 0;
+            for (iz j = 0; j < r.len; j++) {
+                dup |= r[j] == g;
+            }
+            if (!dup) {
+                r = push(a, r, g);
+            }
+            beg = i + 1;
+        }
+    }
+    return r;
+}
+
+static void os_spelllearn(Os *, Arena scratch, Str word)
+{
+    w32gui_spelllearn((unsigned short *)towide(&scratch, word).data);
+}
+
+static void os_spellclose(Os *)
+{
+    w32gui_spellclose();
 }
 
 static Slice<Str> fontnames(Arena *a, Slice<Str> names, Str *list, iz n)

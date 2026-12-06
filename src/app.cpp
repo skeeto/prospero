@@ -71,6 +71,7 @@
 #include "fonts.cpp"
 #include "place.cpp"
 #include "compose.cpp"
+#include "spell.cpp"
 #include "pathpick.cpp"
 #include "filewalk.cpp"
 #include "sidebar.cpp"
@@ -1923,6 +1924,29 @@ struct Gui {
     i32                linktippedlen;
     i32                toolpathmsg; // RECT_TOOLPATH's row, under the checklist
     LinkMenu           linkmenu;   // the text menu's file link, if any
+    // Spell checking in the Prompt (spell.cpp, ui.cpp's prospero_spellmarks)
+    SpellCache        *spell;      // answers and marks, made on first use
+    Arena              spellmem;   // scratch for the draw hook, its own region
+    Str                spellcfg;   // [ui] spellcheck: auto, off, or languages
+    i32                spellstate; // SPELL_CLOSED, _OPEN, or _FAILED until the
+                                   // setting changes
+    Str                spelllangs; // those opened, ';'-separated
+    ImGuiID            spellid;    // the Prompt being drawn, for the hook
+    b32                realspell;  // the checklist's ask the system's
+                                   // (PROSPERO_TEST_SPELL)
+    u64                spelltext;  // the active Prompt's hash, last frame,
+    iz                 spelltlen;  //   and length, to tell typing
+    iz                 spellanchor;// the word being typed's start plus one,
+                                   //   or 0 for none
+    i32                nspellshow;
+    ProsperoMark       spellshow[SPELL_MARKMAX];  // the marks shown
+    i32                spellhover; // the shown mark under the mouse, or -1
+    SpellMenu          spellmenu;  // the word the Prompt's menu opened on
+    Str                spellbuf;   // the text the hook was given this frame
+    i32                spelllast;  // the shown mark last underlined
+    iz                 nspelldrawn;
+    u8                 spelldrawn[512];  // the words underlined this frame,
+                                         // '|' joined, for CHK_SPELL
     CodeLinks          codelinks;  // inline code's files, found or not
     Images             img;        // screenshots
     b32                outopen;
@@ -5763,6 +5787,18 @@ static void setcfgstr(Gui *g, Str *dst, CfgRow r)
 
 static void wslremotes(Gui *);
 static void setnotify(Gui *, Arena, u32);
+static void spellreopen(Gui *);
+
+// [ui] spellcheck: the checker opened again only when it changed, since
+// every config.get reply runs this
+static void setspell(Gui *g, CfgRow r)
+{
+    Str v = r.valid && r.value.len ? r.value : r.dflt;
+    if (v != g->spellcfg) {
+        g->spellcfg = clone(&g->perm, v);
+        spellreopen(g);
+    }
+}
 
 static void palbuild(Gui *, Arena, b32);
 static void bloffer(Gui *, b32);
@@ -5872,6 +5908,8 @@ static void loadcfg(Gui *g, Arena scratch, Str line)
             g->termcopysel = cfgbool(r.valid && r.value.len ? r.value : r.dflt) == 1;
         } else if (r.kind=="ui" && r.key=="mentions") {
             g->nomentions = cfgbool(r.valid && r.value.len ? r.value : r.dflt) == 0;
+        } else if (r.kind=="ui" && r.key=="spellcheck") {
+            setspell(g, r);
         } else if (r.kind=="ui" && r.key=="notify") {
             setnotify(g, t, notifyparse(r.valid && r.value.len ? r.value : r.dflt));  // past typed
         } else if (r.kind=="ui" && r.key=="keep_awake") {
@@ -12822,6 +12860,9 @@ static void guigit(Gui *g)
     }
     if (focused && !g->gitfocused) {
         guiofferask(g);  // the user's skills may have changed meanwhile
+        if (g->spell) {
+            spellforget(g->spell);  // and the dictionary, by another program
+        }
     }
     g->gitfocused = focused;
     g->gitpane    = pane;
@@ -16227,6 +16268,7 @@ enum : i32 {
                       // in bold, as dx says: 1 it is, 0 not
     CHK_RECENTROWS,   // the main host's model pickers begin Recent with
                       // its model used last, as the host lists it now
+    CHK_SPELL,        // the Prompt's words underlined, '|' joined
     CHK_COUNT,
 };
 
@@ -16591,6 +16633,7 @@ static Str chknames[] = {
     "the tabs marked changed are those said",
     "the session is unread, in bold, or not, as said",
     "the model pickers' Recent begins with the model used last",
+    "the Prompt's misspelled words are underlined",
 };
 static_assert(countof(chknames) == CHK_COUNT);
 
@@ -24508,6 +24551,49 @@ static DriveOp composeops[] = {
     SELALL,
     SHIFTPASTE,
     {OP_CHECK, CHK_PROMPT, 0, 0, 0, "Say hello again, please. Thanks.\nline two"},
+    // Spell checking, by the checklist's stand-in for the system's:
+    // misspellings underlined, but not the word still being typed, nor
+    // anything in code
+    SELALL,
+    KEY(GKEY_BACKSPACE, 0, 200),
+    TYPE1("r"), TYPE1("e"), TYPE1("c"), TYPE1("i"), TYPE1("e"), TYPE1("v"),
+    TYPE1("e"), TYPE1(" "), TYPE1("t"), TYPE1("e"), TYPE1("h"),
+    {OP_CHECK, CHK_SPELL, 0, 0, 0, "recieve"},
+    TYPE1(" "),
+    {OP_CHECK, CHK_SPELL, 0, 0, 0, "recieve|teh"},
+    {OP_TEXT, 0, 0, 0, 300, "`wrold` wrold"},
+    {OP_CHECK, CHK_SPELL, 0, 0, 0, "recieve|teh"},
+    TYPE1(" "),
+    {OP_CHECK, CHK_SPELL, 0, 0, 0, "recieve|teh|wrold"},
+    KEY(GKEY_LEFT, 0, 100),  // arrowing into one keeps its underline
+    KEY(GKEY_LEFT, 0, 300),
+    {OP_CHECK, CHK_SPELL, 0, 0, 0, "recieve|teh|wrold"},
+    {OP_SHOT, 0, 0, 0, 300, "compose-spell"},
+    // A right click on one offers its suggestions first: a pick replaces
+    // it, as one undo step; Add to dictionary clears its underline
+    {OP_MOVE, T_PROMPTTEXT, 0, 0, 100, "teh"},
+    {OP_RDOWN, 0, 0, 0, 60, ""}, {OP_RUP, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_CMENU, 32, 32, 0, ""},
+    {OP_SHOT, 0, 0, 0, 300, "compose-spellmenu"},
+    CLICK(T_NAMED, "the", 100), {OP_WAIT, W_PICKED, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, "recieve the `wrold` wrold "},
+    {OP_CHECK, CHK_SPELL, 0, 0, 0, "recieve|wrold"},
+    CMDKEY(GKEY_Z, 300),
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, "recieve teh `wrold` wrold "},
+    {OP_MOVE, T_PROMPTTEXT, 0, 0, 100, "recieve"},
+    {OP_RDOWN, 0, 0, 0, 60, ""}, {OP_RUP, 0, 0, 0, 500, ""},
+    CLICK(T_NAMED, "Add to dictionary", 100), {OP_WAIT, W_PICKED, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_SPELL, 0, 0, 0, "teh|wrold"},
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, "recieve teh `wrold` wrold "},
+    // On a word now right, none: the menu as it was
+    {OP_MOVE, T_PROMPTTEXT, 0, 0, 100, "recieve"},
+    {OP_RDOWN, 0, 0, 0, 60, ""}, {OP_RUP, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_CMENU, 32, 0, 0, ""},
+    KEY(GKEY_ESCAPE, 0, 300),
+    CLICK(T_PROMPT, "", 300),
+    SELALL,
+    SHIFTPASTE,
+    {OP_CHECK, CHK_SPELL, 0, 0, 0, ""},
     // A drag from a double-click selects by words, either way, and from
     // a triple-click by lines (#70); the double-click time longer, as
     // for the terminal's
@@ -28326,6 +28412,10 @@ static b32 composecheck(Gui *g, i32 chk, DriveOp *op)
         got = promptstr(g);
         ok  = got == want;
         break;
+    case CHK_SPELL:
+        got = span(g->spelldrawn, g->spelldrawn+g->nspelldrawn);
+        ok  = got == want;
+        break;
     case CHK_HIST: {
         Buf b(&a, 32);
         if (s->hist) {
@@ -29111,6 +29201,7 @@ static b32 drivecheck(Gui *g, i32 chk)
     case CHK_CMENU:
     case CHK_SELALL:
     case CHK_PROMPTSEL:
+    case CHK_SPELL:
     case CHK_CLIPBOARD:
     case CHK_NOTE:
     case CHK_MARK:
@@ -32404,14 +32495,15 @@ static void drivestep(Gui *g)
 
 // Whether the arguments ask for the window: none, gui and its options,
 // or a directory for a new session (prospero DIR), any first argument
-// that is neither an option nor one of app_main's commands.
+// that is neither an option nor one of app_main's commands; and the
+// spell checker's probe, which is the GUI's (gui_main).
 static b32 guiwanted(Str *args, i32 nargs)
 {
     static Str const cmds[] = {
         "run", "serve", "attach", "hosts", "connect", "deploy", "eval", "mcp",
         "approve", "endpoint",
     };
-    if (nargs<2 || args[1]=="gui") {
+    if (nargs<2 || args[1]=="gui" || args[1]=="--spell-probe") {
         return 1;
     } else if (!args[1].len || args[1][0]=='-') {
         return 0;
@@ -32422,6 +32514,54 @@ static b32 guiwanted(Str *args, i32 nargs)
         }
     }
     return 1;
+}
+
+// prospero --spell-probe [WORD...]: the system's spell checker as the
+// compose box opens it, for PROSPERO_SPELL_LANGS or else the user's own
+// languages, to check a platform's checker without a window: the
+// languages and the time the open took, then each word, right or not,
+// with its guesses, and the time each answer took.
+static i32 spellprobe(Os *os, Arena a, Str *args, i32 nargs)
+{
+    Arena scratch = carve(&a, 1<<20);
+    Arena work    = carve(&a, 1<<16);  // each word's guesses
+    Str   langs   = os_getenv(os, &a, "PROSPERO_SPELL_LANGS");
+    i64   t0      = os_ticks(os);
+    Str   got     = os_spellopen(os, &a, scratch, langs);
+    i64   t1      = os_ticks(os);
+    Buf   b(&a, 1<<12);
+    print(&b, "languages: ");
+    print(&b, got.len ? got : Str("(none)"));
+    print(&b, " (");
+    print(&b, t1 - t0);
+    print(&b, " us)\n");
+    for (i32 i = 2; i < nargs; i++) {
+        t0 = os_ticks(os);
+        b32 ok = os_spellok(os, scratch, args[i]);
+        t1 = os_ticks(os);
+        print(&b, args[i]);
+        print(&b, ok ? Str(" ok (") : Str(" bad ("));
+        print(&b, t1 - t0);
+        print(&b, " us)");
+        if (!ok) {
+            t0 = os_ticks(os);
+            Arena      w  = work;
+            Slice<Str> gs = os_spellguess(os, &w, scratch, args[i], 5);
+            t1 = os_ticks(os);
+            print(&b, ":");
+            for (iz j = 0; j < gs.len; j++) {
+                putbyte(&b, ' ');
+                print(&b, gs[j]);
+            }
+            print(&b, " (");
+            print(&b, t1 - t0);
+            print(&b, " us)");
+        }
+        putbyte(&b, '\n');
+    }
+    os_spellclose(os);
+    os_print(os, 1, finish(&b));
+    return got.len ? 0 : 1;
 }
 
 // A launch from a terminal, with no window on the state directory yet:
@@ -32784,6 +32924,7 @@ static void readconfig(Gui *g, Arena scratch)
     g->terminal   = clone(&g->perm, cfgget(cfg, "ui", "", "terminal", 0));
     g->notify     = notifyparse(cfgget(cfg, "ui", "", "notify", 0));
     g->nomentions = cfgbool(cfgget(cfg, "ui", "", "mentions", 0)) == 0;
+    g->spellcfg   = clone(&g->perm, cfgget(cfg, "ui", "", "spellcheck", 0));
     g->keepawake  = cfgbool(cfgget(cfg, "ui", "", "keep_awake", 0)) == 1;
     i32 axset = axsetparse(cfgget(cfg, "ui", "", "accessibility", 0));
     g->axset = axset<0 ? AXSET_AUTO : axset;
@@ -32865,9 +33006,14 @@ static b32 startsubprocess(Gui *g, Arena scratch)
     return 1;
 }
 
+static i32 spellprobe(Os *, Arena, Str *, i32);
+
 // arenalint: frame ok, as args are the command line's
 static i32 gui_main(Os *os, Arena mem, Str *args, i32 nargs)
 {
+    if (nargs>1 && args[1]=="--spell-probe") {
+        return spellprobe(os, mem, args, nargs);
+    }
     #if PROSPERO_DEVTOOLS
     if (nargs>1 && (args[1]=="builtin-bench" || args[1]=="builtin-logits")) {
         return gmmain(os, mem, args, nargs);  // gemma.cpp
@@ -33167,6 +33313,7 @@ static i32 gui_main(Os *os, Arena mem, Str *args, i32 nargs)
         Arena a = g->frame;
         g->realreveal = g->drive && os_getenv(os, &a, "PROSPERO_TEST_REVEAL").len;
         g->realtoast  = g->drive && os_getenv(os, &a, "PROSPERO_TEST_TOAST").len;
+        g->realspell  = g->drive && os_getenv(os, &a, "PROSPERO_TEST_SPELL").len;
         g->drivefocus = g->drive;  // focused, until a step says not
         g->realterm   = g->drive && os_getenv(os, &a, "PROSPERO_TEST_TERMINAL").len;
         // A small view cache, in MiB, so that a checklist resets it, and

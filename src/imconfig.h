@@ -96,3 +96,13 @@ extern "C" int prospero_preedit(ProsperoPreedit *);
 // patch draws a field's selection in, as the transcript draws it; 0 for
 // ImGui's own, the text's color.
 extern "C" unsigned prospero_seltext(void);
+
+// Misspelled words in a field (ui.cpp, spell.cpp), byte ranges of the
+// text it shows, which the InputTextEx patch underlines in color with a
+// wavy line; 0 for every field but the Prompt being drawn. caret is -1
+// while the field is inactive. Each segment drawn is told back, a mark
+// split by a wrap once per line, for the menu's hit test.
+struct ProsperoMark { int lo, hi; };
+extern "C" int  prospero_spellmarks(unsigned id, char const *text, int len, int caret,
+                                    ProsperoMark const **marks, unsigned *color);
+extern "C" void prospero_spellseg(int mark, float x0, float y0, float x1, float y1);

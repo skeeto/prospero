@@ -605,6 +605,179 @@ extern "C" unsigned prospero_seltext(void)
     return g && g->pal ? g->pal->seltext : 0;
 }
 
+// Spell checking in the Prompt (spell.cpp). Under a checklist a fixed
+// list stands in for the system's checker, so its steps go the same on
+// every desktop and never touch the user's dictionary, unless
+// PROSPERO_TEST_SPELL asks for the real one (realspell).
+static b32 spellfake(Gui *g)
+{
+    return g->drive && !g->realspell;
+}
+
+static b32 spellfakeok(Str word)
+{
+    return word!="teh" && word!="recieve" && word!="wrold";
+}
+
+static Slice<Str> spellfakeguess(Arena *a, Str word)
+{
+    Slice<Str> r = {};
+    if (word == "teh") {
+        r = push(a, r, Str("the"));
+        r = push(a, r, Str("ten"));
+    } else if (word == "recieve") {
+        r = push(a, r, Str("receive"));
+    } else if (word == "wrold") {
+        r = push(a, r, Str("world"));
+    }
+    return r;
+}
+
+static b32 spellaskok(void *ctx, Arena scratch, Str word)
+{
+    Gui *g = (Gui *)ctx;
+    return spellfake(g) ? spellfakeok(word) : os_spellok(g->os, scratch, word);
+}
+
+static i64 spellasknow(void *ctx)
+{
+    return os_ticks(((Gui *)ctx)->os);
+}
+
+// Whether the Prompt is checked, its cache made and the checker opened
+// on first need. A failed open holds until the setting changes.
+static b32 spellready(Gui *g)
+{
+    if (g->spellcfg=="off" || g->spellstate==SPELL_FAILED) {
+        return 0;
+    }
+    if (!g->spell) {
+        Region *r = os_reserve(g->os, (iz)16<<20);
+        Region *q = r ? os_reserve(g->os, (iz)16<<20) : 0;
+        if (!q) {
+            if (r) os_release(g->os, r);
+            g->spellstate = SPELL_FAILED;
+            return 0;
+        }
+        Arena trie = newarena(r);
+        g->spell    = alloc<SpellCache>(&trie);
+        g->spellmem = newarena(q);
+        spellinit(g->spell, trie);
+    }
+    if (spellfake(g)) {
+        return 1;
+    }
+    if (g->spellstate == SPELL_CLOSED) {
+        Str langs = g->spellcfg=="auto" ? Str{} : g->spellcfg;
+        g->spelllangs = os_spellopen(g->os, &g->perm, g->spellmem, langs);
+        g->spellstate = g->spelllangs.len ? SPELL_OPEN : SPELL_FAILED;
+        spellreset(g->spell);
+    }
+    return g->spellstate == SPELL_OPEN;
+}
+
+// Close the checker, to open it again as the setting now says.
+static void spellreopen(Gui *g)
+{
+    if (g->spellstate == SPELL_OPEN) {
+        os_spellclose(g->os);
+    }
+    g->spellstate = SPELL_CLOSED;
+    g->spelllangs = {};
+    if (g->spell) {
+        spellreset(g->spell);
+    }
+}
+
+static b32 spellwordbyte(u8 c)
+{
+    return letter(c) || c>=0x80 || c=='\'' || c=='-';
+}
+
+// The patched InputTextEx's side (imconfig.h): the Prompt's misspelled
+// words, but the one being typed. A word is being typed once the text
+// changed with the caret in it or at its end, until the caret leaves it
+// or the box goes inactive; arrowing into an old misspelling keeps its
+// underline.
+extern "C" int prospero_spellmarks(unsigned id, char const *text, int len, int caret,
+                                   ProsperoMark const **marks, unsigned *color)
+{
+    ImGuiContext *c = ImGui::GetCurrentContext();
+    Gui          *g = c ? (Gui *)c->IO.UserData : 0;
+    if (!g || !id || id!=g->spellid || !g->pal || len<=0 || len>SPELL_TEXTMAX ||
+            !spellready(g)) {
+        return 0;
+    }
+    Str        t   = span((u8 *)text, (u8 *)text + len);
+    SpellAsk   ask = {spellaskok, spellasknow, g};
+    SpellMarks m   = spellmark(g->spell, g->spellmem, id, t, ask,
+                               os_ticks(g->os) + 3000);
+    if (m.pending) {
+        scheddirty(&g->sched);  // the rest next frame
+    }
+
+    u64 h       = hash(t) ^ id;
+    b32 changed = h!=g->spelltext || t.len!=g->spelltlen;
+    g->spelltext = h;
+    g->spelltlen = t.len;
+    iz wb = caret, we = caret;
+    if (caret>=0 && caret<=t.len) {
+        for (; wb>0 && spellwordbyte(t[wb-1]); wb--) {}
+        for (; we<t.len && spellwordbyte(t[we]); we++) {}
+        if (wb == we) {
+            g->spellanchor = 0;
+        } else if (changed) {
+            g->spellanchor = wb + 1;
+        } else if (g->spellanchor != wb+1) {
+            g->spellanchor = 0;
+        }
+    } else {
+        g->spellanchor = 0;
+    }
+
+    i32 n = 0;
+    for (iz i = 0; i < m.marks.len; i++) {
+        SpellWord w = m.marks[i];
+        if (g->spellanchor && w.beg<=we && w.end>=wb) {
+            continue;
+        }
+        g->spellshow[n++] = {(int)w.beg, (int)w.end};
+    }
+    g->nspellshow = n;
+    g->spellbuf   = t;
+    *marks = g->spellshow;
+    *color = g->pal->bad;
+    return n;
+}
+
+// Each underline drawn: the checklist's record, and the mark under the
+// mouse for the context menu.
+extern "C" void prospero_spellseg(int mark, float x0, float y0, float x1, float y1)
+{
+    ImGuiContext *c = ImGui::GetCurrentContext();
+    Gui          *g = c ? (Gui *)c->IO.UserData : 0;
+    if (!g || mark<0 || mark>=g->nspellshow) {
+        return;
+    }
+    ImVec2 mp = c->IO.MousePos;
+    if (mp.x>=x0 && mp.x<x1 && mp.y>=y0 && mp.y<y1) {
+        g->spellhover = mark;
+    }
+    if (mark != g->spelllast) {
+        ProsperoMark k    = g->spellshow[mark];
+        Str          word = cuthead(takehead(g->spellbuf, k.hi), k.lo);
+        iz           need = word.len + !!g->nspelldrawn;
+        if (need <= countof(g->spelldrawn) - g->nspelldrawn) {
+            if (g->nspelldrawn) {
+                g->spelldrawn[g->nspelldrawn++] = '|';
+            }
+            copybytes(g->spelldrawn+g->nspelldrawn, word.data, word.len);
+            g->nspelldrawn += word.len;
+        }
+    }
+    g->spelllast = mark;
+}
+
 static void themestyle(ImGuiStyle *st, Palette *p)
 {
     if (p->dark) {
@@ -7343,6 +7516,7 @@ enum : i32 {
     CM_COPY,
     CM_PASTE,
     CM_SELALL,
+    CM_SPELL,   // a suggestion or a learned word: no chord, the box back
 };
 
 // The session's own prompts and steers, which history recalls: its
@@ -7621,6 +7795,88 @@ static void fieldchord(Gui *g, ImGuiID id)
     } else {
         scheddirty(&g->sched);
     }
+}
+
+// As the Prompt's menu opens: the misspelled word under the mouse for a
+// right click, else the one at the caret (a keyboard's or an assistive
+// tool's menu), and its guesses, kept while the menu is open.
+static void spellmenuopen(Gui *g, Arena a, ImGuiID id, b32 mouse)
+{
+    g->spellmenu = {};
+    i32 k = mouse ? g->spellhover : -1;
+    ImGuiInputTextState *st = ImGui::GetInputTextState(id);
+    if (!mouse && st && ImGui::GetActiveID()==id) {
+        i32 caret = st->Stb->cursor;
+        for (i32 i = 0; i<g->nspellshow && k<0; i++) {
+            k = g->spellshow[i].lo<=caret && caret<=g->spellshow[i].hi ? i : -1;
+        }
+    }
+    if (k<0 || k>=g->nspellshow || !g->spellbuf.len) {
+        return;
+    }
+    ProsperoMark m    = g->spellshow[k];
+    Str          word = cuthead(takehead(g->spellbuf, m.hi), m.lo);
+    Arena        scratch = carve(&a, 1<<16);
+    Str          norm = spellnorm(&scratch, word);
+    Slice<Str>   guesses = spellfake(g) ? spellfakeguess(&a, norm)
+                         : g->spellstate==SPELL_OPEN
+                         ? os_spellguess(g->os, &a, scratch, norm, SPELL_GUESSES)
+                         : Slice<Str>{};
+    spellmenuset(&g->spellmenu, g->spellbuf, m.lo, m.hi, guesses);
+}
+
+// The top of the Prompt's menu, for a misspelled word: its suggestions,
+// each replacing it as one undo step, and Add to dictionary. A pick
+// queues its edit for the box, active again next frame (composeedit),
+// as a mention's pick is, the caret after it. Returns whether shown.
+static b32 spellmenuitems(Gui *g, Arena a, GuiSession *s, ImGuiID id)
+{
+    SpellMenu *m = &g->spellmenu;
+    if (!m->on) {
+        return 0;
+    }
+    Str word = spellmenuword(m);
+    i32 pick = -1;
+    for (i32 i = 0; i < m->nguess; i++) {
+        ImGui::PushID(i);  // a guess may be named as another item is
+        pick = menuitem(g, a, spellmenuguess(m, i), "", 0) ? i : pick;
+        ImGui::PopID();
+    }
+    if (!m->nguess) {
+        ImGui::MenuItem("No suggestions", 0, false, false);
+    }
+    b32 learn = menuitem(g, a, "Add to dictionary", "", 0);
+    ImGui::Separator();
+
+    ImGuiInputTextState *st = ImGui::GetInputTextState(id);
+    if (pick >= 0) {
+        Str guess = spellmenuguess(m, pick);
+        if (!mentionqueue(&s->medit, m->lo, m->hi, word, guess)) {
+            return 1;
+        }
+        g->menusel[0] = g->menusel[1] = g->menusel[2] = (i32)(m->lo + guess.len);
+    } else if (learn) {
+        Arena scratch = carve(&a, 1<<16);
+        Str   norm    = spellnorm(&scratch, word);
+        if (!g->drive && g->spellstate==SPELL_OPEN) {
+            os_spelllearn(g->os, scratch, norm);  // never a checklist's
+        }
+        if (g->spell) {
+            spellset(g->spell, scratch, norm, 1);
+        }
+        g->menusel[0] = st ? st->Stb->select_start : -1;
+        g->menusel[1] = st ? st->Stb->select_end : -1;
+        g->menusel[2] = st ? st->Stb->cursor : -1;
+    } else {
+        return 1;
+    }
+    g->menuact  = CM_SPELL;
+    g->menuid   = id;
+    g->menuwait = 0;
+    ImGui::ActivateItemByID(id);
+    scheddirty(&g->sched);
+    m->on = 0;
+    return 1;
 }
 
 // The last item, a text field holding buf, its context menu (#66): on a
@@ -8422,7 +8678,18 @@ static void drawprompt(Gui *g)
     if (ctx->InputTextDeactivatedState.ID == id) {
         draftgrow(s, ctx->InputTextDeactivatedState.TextA.Size);
     }
+    // Misspelled words underlined (prospero_spellmarks), unless the box
+    // is disabled or the editor holds the draft
+    g->spellid     = none || editing ? 0 : id;
+    g->spellhover  = -1;
+    g->spelllast   = -1;
+    g->nspellshow  = 0;
+    g->nspelldrawn = 0;
     b32 send = ImGui::InputTextMultiline("##prompt", buf, DRAFT_MAX+1, size, flags, composecb, &cb);
+    g->spellid = 0;
+    if (!ImGui::IsItemHovered()) {
+        g->spellhover = -1;
+    }
     ImGui::EndDisabled();
     b32 edited = ImGui::IsItemEdited();
     g->promptend = g->promptend==2 ? 0 : g->promptend;
@@ -8612,9 +8879,13 @@ static void drawprompt(Gui *g)
     if (!none && ((ImGui::IsMouseReleased(ImGuiMouseButton_Right) && ImGui::IsMouseHoveringRect(r0, r1) &&
             ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows)) || axmenuasked(g, id))) {
         ImGui::OpenPopup("##composemenu");
+        // a11y: a tool's or the keyboard's menu takes the word at the caret
+        spellmenuopen(g, a, id, ImGui::IsMouseReleased(ImGuiMouseButton_Right));
     }
     if (ImGui::BeginPopup("##composemenu")) {
+        b32 spelled = spellmenuitems(g, a, s, id);
         fieldmenuitems(g, a, id, editing, draftstr(s).len>0);
+        g->cmenustate |= spelled ? 32 : 0;
         ImGui::Separator();
         Str edwhy = editorwhy(g, s, &a);
         b32 ed    = !edwhy.len;

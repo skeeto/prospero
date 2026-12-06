@@ -285,6 +285,63 @@ static void prospero_seldraw(ImGuiContext &g, ImGuiInputTextState *state, ImDraw
     }
 }
 
+// Misspelled words (prospero_spellmarks) underlined with a zigzag along
+// the bottom of their line box, over a selection and under an input
+// method's composition. Visible lines only, a mark's segment on each
+// (with a wrap's blank, as prospero_seldraw), clipped to the field.
+static void prospero_spelldraw(ImGuiContext &g, ImGuiInputTextState *state, ImGuiID id,
+                               ImDrawList *dl, ImGuiTextIndex *line_index,
+                               char const *buf, char const *end, int n0, int n1,
+                               ImVec2 origin, ImRect clip, bool hint)
+{
+    if (hint) {
+        return;
+    }
+    int caret = g.ActiveId==id && state ? state->Stb->cursor : -1;
+    ProsperoMark const *marks = 0;
+    unsigned            col   = 0;
+    int nmarks = prospero_spellmarks(id, buf, (int)(end - buf), caret, &marks, &col);
+    if (!nmarks) {
+        return;
+    }
+    float amp  = ImMax(1.0f, IM_TRUNC(g.FontSize*0.08f));
+    float step = 2*amp;
+    float th   = ImMax(1.0f, g.FontSize*0.06f);
+    ImU32 c    = ImGui::GetColorU32(col);
+    dl->PushClipRect(clip.Min, clip.Max, true);
+    int m = 0;
+    for (int n = n0; n < n1; n++) {
+        char const *p   = line_index->get_line_begin(buf, n);
+        char const *eol = line_index->get_line_end(buf, n);
+        if (eol<end && *eol!='\n') {
+            eol++;  // a wrap's blank
+        }
+        for (; m<nmarks && buf+marks[m].hi<=p; m++) {}  // those above
+        for (int i = m; i<nmarks && buf+marks[i].lo<eol; i++) {
+            char const *lb = buf+marks[i].lo > p ? buf+marks[i].lo : p;
+            char const *le = buf+marks[i].hi < eol ? buf+marks[i].hi : eol;
+            if (lb >= le) {
+                continue;
+            }
+            float y  = origin.y + (float)(n + 1)*g.FontSize - amp - th*0.5f;
+            float x0 = origin.x + ImGui::CalcTextSize(p, lb).x;
+            float x1 = x0 + ImGui::CalcTextSize(lb, le).x;
+            if (x1<clip.Min.x || x0>clip.Max.x || y-amp>clip.Max.y || y+amp<clip.Min.y) {
+                continue;
+            }
+            ImVec2 pts[256];
+            int    np = 0;
+            for (float x = x0; np<255 && x<x1; x += step, np++) {
+                pts[np] = ImVec2(x, y + (np&1 ? amp : -amp));
+            }
+            pts[np++] = ImVec2(x1, y + (np&1 ? amp : -amp));
+            dl->AddPolyline(pts, np, c, th);
+            prospero_spellseg(i, x0, y - (float)g.FontSize + amp, x1, y + amp);
+        }
+    }
+    dl->PopClipRect();
+}
+
 // A double-click selects a word and a triple-click a line (InputTextEx),
 // and a drag from either extends the selection by whole words or lines,
 // as the transcript's does, where ImGui extends it by characters (#70).

@@ -618,6 +618,21 @@ struct FontFile {
 // their character maps. It may run programs (fc-match), so not on the
 // window's thread; statedir is where their errors go.
 static Slice<FontFile> os_guifonts(Os *, Arena *, Arena scratch, Str statedir);
+// Spell checking, by the system's own checker, its dictionaries and the
+// user's own words, which other programs share: NSSpellChecker on macOS,
+// ISpellChecker on Windows 8 and later, Enchant (libenchant) on Linux.
+// From the GUI's thread only. os_spellopen opens it for langs, tags
+// separated by ';' (en_US;fr), each taken as is or by its language
+// alone, or for the user's own languages when empty, and returns those
+// opened, ';' separated: empty where there is no checker, or none of
+// them. A word is spelled right if any of them takes it, and its
+// guesses are theirs together, best first. Learning a word adds it to
+// the user's own dictionary.
+static Str        os_spellopen(Os *, Arena *, Arena scratch, Str langs);
+static b32        os_spellok(Os *, Arena scratch, Str word);
+static Slice<Str> os_spellguess(Os *, Arena *, Arena scratch, Str word, i32 max);
+static void       os_spelllearn(Os *, Arena scratch, Str word);
+static void       os_spellclose(Os *);
 // Close the window, and everything with it.
 static void    os_guiclose(Os *);
 // (M5) Shed the window and its renderer, keeping the event loop, which

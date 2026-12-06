@@ -441,6 +441,15 @@ and are asked to test their work, which a small model needs.
 - **[`[ui] mentions`](settings:ui#mentions)**: `false` turns off the
   `@` picker of files, folders and sessions in the compose box, leaving
   `@` as plain text. On by default.
+- **[`[ui] spellcheck`](settings:ui#spellcheck)**: misspelled words in
+  the compose box get a wavy underline, and a right click on one offers
+  suggestions and Add to dictionary at the top of its menu. `auto`, the
+  default, asks the system's own checker in your languages (macOS's,
+  Windows', or Enchant's on Linux, with Hunspell's dictionaries), and
+  learned words go to the list it shares with your other programs.
+  `off` turns it off, or name languages separated by `;` (`en_US; fr`):
+  a word any of them knows is right. Code, paths, mentions and
+  identifiers are left alone, as is the word you are still typing.
 - **[`[ui] keep_awake`](settings:ui#keep_awake)**: `true` keeps the
   computer from going to sleep for want of input while a session open in
   the window works, here or on another host, and lets it sleep again

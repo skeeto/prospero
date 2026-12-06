@@ -817,6 +817,7 @@ static Str istr(Arena *a, i64 v)
 #  include "fonts.cpp"
 #  include "place.cpp"
 #  include "compose.cpp"
+#  include "spell.cpp"
 #  include "filewalk.cpp"
 #  include "pathpick.cpp"
 #  include "sidebar.cpp"
@@ -838,6 +839,7 @@ static Str istr(Arena *a, i64 v)
 #  include "test/help_test.cpp"
 #  include "test/place_test.cpp"
 #  include "test/compose_test.cpp"
+#  include "test/spell_test.cpp"
 #  include "test/filewalk_test.cpp"
 #  include "test/pathpick_test.cpp"
 #  include "test/sidebar_test.cpp"
@@ -959,6 +961,7 @@ int main()
     test_place(&t);
     test_firstgeom(&t);
     test_compose(&t);
+    test_spell(&t);
     test_filewalk(&t);
     test_pathpick(&t);
     test_sidebar(&t);

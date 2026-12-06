@@ -261,6 +261,12 @@ and keeps the picker open inside it. `@` is already how an instruction
 file imports another, `@docs/a.md`, so the two read alike. `[ui]
 mentions = false` turns the picker off, and `@` is then plain text.
 
+Misspelled words in the box get a wavy underline, by the system's own
+spell checker in your languages (macOS's, Windows', or Enchant's on
+Linux), and a right click on one offers suggestions and Add to
+dictionary. Code, paths, mentions and identifiers are left alone. `[ui]
+spellcheck` turns it off, or names the languages (`en_US; fr`).
+
 Picking a file also attaches its text to the next message, as the Attach
 button does, so the agent has the contents as well as the path. A file
 that cannot be attached (binary, over 16 MiB, a PDF an older engine
