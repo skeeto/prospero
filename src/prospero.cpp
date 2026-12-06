@@ -315,6 +315,10 @@ static Str     os_lasterr(Os *, Arena *);
 // junctions, where the system can tell; else only made absolute). Null
 // if missing, including a link to something missing.
 static Str     os_realpath(Os *, Arena *, Str path);
+// The target of a symbolic link, as the link holds it (relative to the
+// link's folder unless absolute), or null if path is not a link. Windows:
+// always null, its links being left to os_realpath.
+static Str     os_readlink(Os *, Arena *, Str path);
 // (M3) Does a link along an absolute path lead off this computer's
 // disks: on Windows to a UNC path, a device or a pipe, through a symlink
 // or junction, or past too many links to tell? Told without opening a

@@ -4035,12 +4035,17 @@ def builtin_basic(t):
 def builtin_guard(t):
     """bash (builtin) holds what a command names itself to the guard
     (the access hook): a write inside the workspace goes, one outside,
-    through a link out, or in a read grant fails with a reason that
-    sends the agent to the file tools, and one in a write grant goes;
-    /dev/null is no file; a deny holds reads, tests, globs and cd too;
-    a background job is held as well; a program the command runs is
-    not; plan mode writes nothing in the workspace; Bypass writes
-    outside, but never in a deny."""
+    through a link out, past one with "..", through a dangling link, or
+    in a read grant fails with a reason that sends the agent to the file
+    tools, and one in a write grant goes; a read (<, $(<), source, exec)
+    follows the read tool: outside, or through a link out, it fails with
+    a reason that sends the agent to the read tool, and a read grant
+    opens it; /dev/null is no file; a deny holds reads, tests, globs and
+    cd too, and a BASH_ENV in one is not sourced; a background job is
+    held as well; a program the command runs is not; plan mode writes
+    nothing in the workspace and reads nothing outside; Bypass reads and
+    writes outside, but never in a deny. On Windows a device, stream or
+    network path is refused, and a device name like //./NUL is not."""
     builtinconf(t)
     out = t.host.join(t.base, "outside")
     t.host.mkdir(out)
@@ -4074,9 +4079,51 @@ def builtin_guard(t):
             os.symlink(out, os.path.join(t.work, "away"))
             got = run("echo x >away/g; echo rc=$?")
             t.check("rc=1" in got and why in got, f"a write through a link out: {got!r}")
+            # away/.. is the kernel's parent of outside, not the workspace
+            got = run("echo x >away/../dotdot; echo rc=$?")
+            t.check("rc=1" in got and why in got and
+                    t.host.read(t.host.join(t.base, "dotdot")) is None and
+                    t.host.read(t.host.join(t.work, "dotdot")) is None,
+                    f"a write past a link with ..: {got!r}")
+            os.symlink(os.path.join(out, "new"), os.path.join(t.work, "dang"))
+            got = run("echo x >dang; echo rc=$?")
+            t.check("rc=1" in got and why in got and t.host.read(t.host.join(out, "new")) is None,
+                    f"a write through a dangling link: {got!r}")
+
+        # Reads follow the read tool: outside, only through a read grant
+        unread = "read it with the read tool"
+        t.host.write(t.host.join(out, "r.txt"), "far-9c1e\n")
+        t.host.write(t.host.join(out, "x.sh"), "echo sourced-4b2d\n")
+        reads = (f"cat <{q(out)}/r.txt", f'echo "$(<{q(out)}/r.txt)"',
+                 f"source {q(out)}/x.sh", f"(exec 3<{q(out)}/r.txt)")
+        for cmd in reads:
+            got = run(f"{cmd}; echo rc=$?")
+            t.check("far-9c1e" not in got and "sourced-4b2d" not in got and unread in got,
+                    f"a read outside, {cmd}: {got!r}")
+        got = run("cat </dev/null; echo rc=$?")
+        t.check("rc=0" in got, f"a read of /dev/null: {got!r}")
+        if not t.host.windows:
+            got = run("cat <away/r.txt; echo rc=$?")
+            t.check("far-9c1e" not in got and "a link leads it out" in got,
+                    f"a read through a link out: {got!r}")
+        if t.host.windows:
+            w = out.replace("\\", "/")
+            # The library may name it by its drive path: refused either way
+            got = run(f"cat <//./{w}/r.txt; echo rc=$?")
+            t.check("far-9c1e" not in got and "rc=1" in got and
+                    ("Windows device" in got or unread in got), f"a //./ read: {got!r}")
+            got = run(f"echo x >//./{w}/dev.txt; echo rc=$?")
+            t.check("rc=1" in got and t.host.read(t.host.join(out, "dev.txt")) is None,
+                    f"a //./ write: {got!r}")
+            got = run("echo x >//nosuchhost/share/f; echo rc=$?")
+            t.check("rc=1" in got and "network path" in got, f"a UNC write: {got!r}")
+            got = run("cat <//./NUL; echo x >//./NUL; echo rc=$?")
+            t.check("rc=0" in got, f"//./NUL: {got!r}")
 
         # Grants: for reads only, then for writes
         t.check(h.call("grant", sid=sid, path=out, access="read").get("ok") == 1, "read grant")
+        got = run(f"cat <{q(out)}/r.txt; source {q(out)}/x.sh")
+        t.check("far-9c1e" in got and "sourced-4b2d" in got, f"a read in a read grant: {got!r}")
         got = run(f"echo x >{q(out)}/r; echo rc=$?")
         t.check("rc=1" in got and why in got, f"a write in a read grant: {got!r}")
         t.check(h.call("grant", sid=sid, path=out, access="write").get("ok") == 1, "write grant")
@@ -4108,6 +4155,15 @@ def builtin_guard(t):
         t.check("rc=1" in got and not biat(t, got, "secret"), f"cd into a deny: {got!r}")
         got = run("cat <<EOF\nheredoc-ok\nEOF")
         t.check("heredoc-ok" in got, f"a here-document: {got!r}")
+        if sys.platform == "darwin" and not t.host.windows:
+            got = run("cat <SECRET/key; echo rc=$?")
+            t.check("hush-7f3a" not in got, f"a deny in another case: {got!r}")
+        # An exported BASH_ENV in a deny is not sourced by the next command
+        run('export BASH_ENV="$PWD/secret/key"; echo set')
+        got = run("echo next")
+        t.check("hush-7f3a" not in got and "BASH_ENV" in got and "denied by the user" in got,
+                f"a BASH_ENV in a deny: {got!r}")
+        run("unset BASH_ENV")
 
         # Plan mode writes nothing in the workspace
         t.check(h.call("mode", sid=sid, mode="plan").get("ok") == 1, "plan mode")
@@ -4115,12 +4171,16 @@ def builtin_guard(t):
         t.check("rc=1" in got and "plan mode is on" in got and
                 t.host.read(t.host.join(t.work, "sub", "plan.txt")) is None,
                 f"a write in plan mode: {got!r}")
+        got = run(f"cat <{q(out)}/r.txt; echo rc=$?")
+        t.check("far-9c1e" not in got and unread in got, f"a read outside in plan mode: {got!r}")
 
         # Bypass writes outside, never in a deny
         t.check(h.call("mode", sid=sid, mode="bypass").get("ok") == 1, "bypass")
         got = run(f"echo x >{q(out)}/b; echo rc=$?")
         t.check("rc=0" in got and t.host.read(t.host.join(out, "b")) == "x\n",
                 f"bypass outside: {got!r}")
+        got = run(f"cat <{q(out)}/r.txt; cat <secret/key; echo rc=$?")
+        t.check("far-9c1e" in got and "hush-7f3a" not in got, f"bypass reads: {got!r}")
         got = run("echo x >secret/b; echo rc=$?")
         t.check("rc=1" in got and "denied by the user" in got, f"bypass in a deny: {got!r}")
     finally:

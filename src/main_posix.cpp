@@ -1232,6 +1232,22 @@ static b32 os_haslink(Os *, Arena scratch, Str path, iz from)
     return 0;
 }
 
+static Str os_readlink(Os *, Arena *a, Str path)
+{
+    if (hasnul(path)) {
+        return {};
+    }
+    char   *out = (char *)allocbytes(a, 4096);
+    Arena   tmp = *a;
+    ssize_t n   = readlink(cstr(&tmp, path), out, 4096);
+    if (n<=0 || n>=4096) {
+        a->beg = (byte *)out;
+        return {};
+    }
+    a->beg = (byte *)out + n;
+    return Str{(u8 *)out, (iz)n};
+}
+
 static Str os_realpath(Os *, Arena *a, Str path)
 {
     if (hasnul(path)) {
@@ -5266,7 +5282,12 @@ static int bashonaccess(void *user, ub_access const *acc, char const **reason)
     BashRun *run   = (BashRun *)user;
     b32      write = acc->op==UB_OPEN &&
                      (acc->flags & (UB_WRITE|UB_CREATE|UB_TRUNC|UB_APPEND));
-    i32      op    = write ? BASHG_WRITE : acc->op==UB_TEMPFILE ? BASHG_TEMP : BASHG_READ;
+    i32      op    = write                 ? BASHG_WRITE :
+                     acc->op==UB_TEMPFILE  ? BASHG_TEMP  :
+                     acc->op==UB_STAT      ? BASHG_LOOK  :
+                     acc->op==UB_READLINK  ? BASHG_LOOK  :
+                     acc->op==UB_LIST      ? BASHG_LOOK  :
+                     BASHG_READ;  // an open to read, or an op unknown: held
     Str      path  = bashcstr(acc->path);
     i32      r     = bashguardcheck(run->os, run->scratch, run->guard, op, path);
     if (r == BASHG_ALLOW) {
@@ -5430,6 +5451,12 @@ static void bashnever(int) {}
         if (carry.ok && carry.known) {
             env = bashapply(&a, env, carry.exports, 0);
         }
+    }
+    if (guard.ok) {
+        Arena wa = carve(&a, 4096);
+        Buf   warn(&wa, 256);
+        env = bashguardenv(&os, &a, &guard, env, &warn);
+        writeall(2, finish(&warn));
     }
     Str pwd = envget(env, "PWD", 0);
     if (pwd.len) {

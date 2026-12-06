@@ -470,7 +470,9 @@ static void shellintro(Buf *b, Shell *sh)
                  : Str(", but variables don't carry over"));
         print(b, "; a directory outside your workspace starts the next one "
                  "back in the working directory. The file tools still take "
-                 "relative paths from the working directory. Run a script "
+                 "relative paths from the working directory. A < or source "
+                 "reaches only what the read tool reads without asking; "
+                 "elsewhere it fails at once, saying why. Run a script "
                  "in this shell with . x.sh; by name, a script runs under "
                  "its #! interpreter");
         print(b, sh->win ? Str(" (sh and bash scripts in this shell), and bash "

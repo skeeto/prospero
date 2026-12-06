@@ -526,6 +526,16 @@ static Str os_farmount(Os *os, Arena *, Str path)
     return r;
 }
 
+static Str os_readlink(Os *os, Arena *a, Str path)
+{
+    for (VLink *l = os->links; l; l = l->next) {
+        if (l->from == path) {
+            return clone(a, l->to);
+        }
+    }
+    return {};
+}
+
 static Str os_realpath(Os *os, Arena *a, Str path)
 {
     os->realpaths++;

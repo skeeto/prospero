@@ -31,8 +31,15 @@ static void test_bashguard(Test *t)
     }
     os_write(os, *a, "/w/sec/key", "k");
     os_write(os, *a, "/cfg/prospero.ini", "x");
+    os_write(os, *a, "/out/file", "o");
+    os_write(os, *a, "/w/src/a.c", "c");
+    os_write(os, *a, "/state/sess/plan.md", "p");
+    os_write(os, *a, "/state/other", "s");
     vlink(os, "/w/away", "/out");      // leads out of the workspace
     vlink(os, "/w/ini", "/cfg/prospero.ini");
+    vlink(os, "/w/dang", "/out/new");  // to something missing
+    vlink(os, "/w/hop", "/w/dang");    // to a link to something missing
+    vlink(os, "/w/rel", "src/a.c");    // relative, inside
 
     Guard g = newguard(os, a, "/w", "/home/u", {}, "/state/sess", 0);
     guardadd(os, a, &g, "/grant", ROOT_HIDDEN);
@@ -86,7 +93,45 @@ static void test_bashguard(Test *t)
            istr(a, BASHG_DENIED));
     expect(t, "read the deny itself", bgcheck(t, os, &bg, BASHG_READ, "/w/sec"),
            istr(a, BASHG_DENIED));
-    expect(t, "read outside", bgcheck(t, os, &bg, BASHG_READ, "/out/f"), allow);
+    Str unread = istr(a, BASHG_UNREAD);
+    expect(t, "read outside", bgcheck(t, os, &bg, BASHG_READ, "/out/file"), unread);
+    expect(t, "read outside, missing", bgcheck(t, os, &bg, BASHG_READ, "/out/f"), unread);
+    expect(t, "read inside", bgcheck(t, os, &bg, BASHG_READ, "/w/src/a.c"), allow);
+    expect(t, "read inside, missing", bgcheck(t, os, &bg, BASHG_READ, "/w/src/new"), allow);
+    expect(t, "read a read grant", bgcheck(t, os, &bg, BASHG_READ, "/rgrant/f"), allow);
+    expect(t, "read a write grant", bgcheck(t, os, &bg, BASHG_READ, "/grant/f"), allow);
+    expect(t, "read through a link out", bgcheck(t, os, &bg, BASHG_READ, "/w/away/file"),
+           istr(a, BASHG_LINKOUT));
+    expect(t, "read a relative link", bgcheck(t, os, &bg, BASHG_READ, "/w/rel"), allow);
+    expect(t, "read the config elsewhere",
+           bgcheck(t, os, &bg, BASHG_READ, "/cfg/prospero.ini"), unread);
+    expect(t, "read the session's records",
+           bgcheck(t, os, &bg, BASHG_READ, "/state/sess/plan.md"), allow);
+    expect(t, "read the state dir", bgcheck(t, os, &bg, BASHG_READ, "/state/other"), unread);
+    expect(t, "read a NUL", bgcheck(t, os, &bg, BASHG_READ, Str{(u8 *)"/w/a\0b", 6}), unread);
+    expect(t, "look outside", bgcheck(t, os, &bg, BASHG_LOOK, "/out"), allow);
+    expect(t, "look in a deny", bgcheck(t, os, &bg, BASHG_LOOK, "/w/sec/key"),
+           istr(a, BASHG_DENIED));
+
+    // A .. after a link is where the kernel takes it: the parent of
+    // where the link leads
+    expect(t, "read .. after a link", bgcheck(t, os, &bg, BASHG_READ, "/w/away/../file"),
+           unread);
+    expect(t, "write .. after a link", bgcheck(t, os, &bg, BASHG_WRITE, "/w/away/../f"),
+           istr(a, BASHG_OUTSIDE));
+    expect(t, "a deny reached by ..",
+           bgcheck(t, os, &bg, BASHG_READ, "/w/away/../w/sec/key"), istr(a, BASHG_DENIED));
+    expect(t, ".. without links", bgcheck(t, os, &bg, BASHG_READ, "/w/src/../src/a.c"), allow);
+    expect(t, "bashguardphys", bashguardphys(os, a, "/w", "/w/away/../x"), "/x");
+    expect(t, "bashguardphys root", bashguardphys(os, a, "/w", "/../../w/src"), "/w/src");
+    expect(t, "bashguardphys relative", bashguardphys(os, a, "/w", "src/../a"), "/w/a");
+
+    // A write through a link to something missing creates its target
+    expect(t, "write a dangling link", bgcheck(t, os, &bg, BASHG_WRITE, "/w/dang"),
+           istr(a, BASHG_OUTSIDE));
+    expect(t, "write a link to a dangling link", bgcheck(t, os, &bg, BASHG_WRITE, "/w/hop"),
+           istr(a, BASHG_OUTSIDE));
+    expect(t, "write a relative link", bgcheck(t, os, &bg, BASHG_WRITE, "/w/rel"), allow);
     expect(t, "read in a grant in a deny", bgcheck(t, os, &bg, BASHG_READ, "/w/sec/open"),
            allow);
     expect(t, "temp file outside", bgcheck(t, os, &bg, BASHG_TEMP, "/out"), allow);
@@ -97,20 +142,48 @@ static void test_bashguard(Test *t)
 
     // A device is no file: written anywhere but in a deny
     expect(t, "write a device",
-           istr(a, bashguarddecide(&bg, BASHG_WRITE, "/dev/null", "/dev/null", 0, {}, 1)),
+           istr(a, bashguarddecide(&bg, BASHG_WRITE, "/dev/null", "/dev/null", 0, 0, {}, 1)),
            allow);
     expect(t, "write a device in a deny",
-           istr(a, bashguarddecide(&bg, BASHG_WRITE, "/w/sec/d", "/w/sec/d", 0, "/w/sec", 1)),
+           istr(a, bashguarddecide(&bg, BASHG_WRITE, "/w/sec/d", "/w/sec/d", 0, 0, "/w/sec", 1)),
            istr(a, BASHG_DENIED));
+    expect(t, "read a device",
+           istr(a, bashguarddecide(&bg, BASHG_READ, "/dev/tty", "/dev/tty", 0, 0, {}, 1)),
+           allow);
 
-    // Without denies, nothing but a write is looked at
+    // Without denies, a stat, a listing or a here-document is not looked
+    // at, so a PATH search costs nothing, nor in Bypass a read
     {
         BashGuard open = bg;
         open.g.holes = {};
         i64 before = os->realpaths;
-        bgcheck(t, os, &open, BASHG_READ, "/usr/bin/ls");
+        bgcheck(t, os, &open, BASHG_LOOK, "/usr/bin/ls");
         bgcheck(t, os, &open, BASHG_TEMP, "/tmp");
+        for (i32 i = 0; i < 200; i++) {
+            Arena s = t->perm;
+            Str   p = concat(&s, concat(&s, "/p", istr(&s, i)), "/ls");
+            bashguardcheck(os, s, &open, BASHG_LOOK, p);
+        }
+        open.mode = BASHG_BYPASS;
+        bgcheck(t, os, &open, BASHG_READ, "/out/file");
         expect(t, "no denies, no lookups", istr(a, os->realpaths - before), "0");
+    }
+
+    // A subagent's ancestor's plan file travels as a root for reads only
+    {
+        BashGuard sub = bg;
+        GuardRoot r   = {};
+        r.lex = r.real = "/state/par/plan.md";
+        r.read = r.hidden = 1;
+        sub.g.roots = {};
+        for (iz i = 0; i < bg.g.roots.len; i++) {
+            sub.g.roots = push(a, sub.g.roots, bg.g.roots[i]);
+        }
+        sub.g.roots = push(a, sub.g.roots, r);
+        expect(t, "read an ancestor's plan",
+               bgcheck(t, os, &sub, BASHG_READ, "/state/par/plan.md"), allow);
+        expect(t, "write an ancestor's plan",
+               bgcheck(t, os, &sub, BASHG_WRITE, "/state/par/plan.md"), istr(a, BASHG_OUTSIDE));
     }
 
     // Plan mode: the plan file and scratch, nothing else
@@ -125,6 +198,8 @@ static void test_bashguard(Test *t)
         expect(t, "plan writes the workspace", bgcheck(t, os, &p, BASHG_WRITE, "/w/src/x"),
                istr(a, BASHG_PLANNED));
         expect(t, "plan reads the workspace", bgcheck(t, os, &p, BASHG_READ, "/w/src"), allow);
+        expect(t, "plan reads only the workspace",
+               bgcheck(t, os, &p, BASHG_READ, "/out/file"), unread);
         expect(t, "plan still denies", bgcheck(t, os, &p, BASHG_READ, "/w/sec/key"),
                istr(a, BASHG_DENIED));
     }
@@ -141,12 +216,76 @@ static void test_bashguard(Test *t)
                bgcheck(t, os, &b, BASHG_WRITE, "/state/sess/plan.md"), allow);
         expect(t, "bypass keeps out of a deny", bgcheck(t, os, &b, BASHG_WRITE, "/w/sec/key"),
                istr(a, BASHG_DENIED));
+        expect(t, "bypass reads outside", bgcheck(t, os, &b, BASHG_READ, "/out/file"), allow);
+        expect(t, "bypass reads the state dir",
+               bgcheck(t, os, &b, BASHG_READ, "/state/other"), allow);
+        expect(t, "bypass reads no deny", bgcheck(t, os, &b, BASHG_READ, "/w/sec/key"),
+               istr(a, BASHG_DENIED));
     }
 
     // Every reason is one line, and short enough for the library's 255
-    for (i32 r = BASHG_DENIED; r <= BASHG_STATE; r++) {
+    for (i32 r = BASHG_DENIED; r <= BASHG_FAR; r++) {
         Str why = bashguardwhy(r);
         expect(t, concat(a, "reason ", istr(a, r)),
                istr(a, why.len>0 && why.len<200 && find(why, "\n")<0), "1");
+    }
+
+    // Windows: a device's own name, but no other device, stream or
+    // network path
+    expect(t, "windev NUL", istr(a, bashguardwindev("//./NUL")), "1");
+    expect(t, "windev CONIN$", istr(a, bashguardwindev("//./CONIN$")), "1");
+    expect(t, "windev a drive", istr(a, bashguardwindev("//./C:/out/f")), "0");
+    expect(t, "far a drive by //./", istr(a, bashguardfar("//./C:/out/f")), "1");
+    expect(t, "far a share", istr(a, bashguardfar("//host/share/x")), "1");
+    expect(t, "far globalroot", istr(a, bashguardfar("//?/GLOBALROOT/x")), "1");
+    expect(t, "far a stream", istr(a, bashguardfar("C:/w/f:s")), "1");
+    expect(t, "far NUL", istr(a, bashguardfar("//./NUL")), "0");
+    expect(t, "far a drive", istr(a, bashguardfar("C:/w/f")), "0");
+    expect(t, "far a long drive path", istr(a, bashguardfar("//?/C:/w/f")), "0");
+    {
+        BashGuard w = bg;
+        w.g.win = 1;
+        w.g.cwd = "C:/w";
+        expect(t, "win far refused in Bypass too",
+               istr(a, (w.mode = BASHG_BYPASS, bashguardcheck(os, *a, &w, BASHG_READ,
+                                                               "//host/s/x"))),
+               istr(a, BASHG_FAR));
+        expect(t, "win device allowed",
+               istr(a, bashguardcheck(os, *a, &w, BASHG_WRITE, "//./NUL")), allow);
+    }
+
+    // BASH_ENV and ENV, which the library reads unasked, go when the
+    // guard would refuse their file
+    {
+        Slice<Str> env = {};
+        env = push(a, env, Str("BASH_ENV=/w/sec/key"));
+        env = push(a, env, Str("ENV=/w/src/a.c"));
+        env = push(a, env, Str("HOME=/home/u"));
+        Arena wa = carve(a, 4096);
+        Buf   warn(&wa, 256);
+        Slice<Str> got = bashguardenv(os, a, &bg, env, &warn);
+        expect(t, "bash_env denied dropped", envget(got, "BASH_ENV", 0), "");
+        expect(t, "env inside kept", envget(got, "ENV", 0), "/w/src/a.c");
+        expect(t, "bash_env warning", finish(&warn),
+               concat(a, "bash: BASH_ENV: ", concat(a, bashguardwhy(BASHG_DENIED), "\n")));
+        env = {};
+        env = push(a, env, Str("BASH_ENV=/out/file"));
+        env = push(a, env, Str("ENV=$HOME/x"));
+        Buf warn2(&wa, 256);
+        got = bashguardenv(os, a, &bg, env, &warn2);
+        expect(t, "bash_env outside dropped", envget(got, "BASH_ENV", 0), "");
+        expect(t, "env with an expansion dropped", envget(got, "ENV", 0), "");
+        env = {};
+        env = push(a, env, Str("BASH_ENV=rel/x"));
+        BashGuard b = bg;
+        b.mode = BASHG_BYPASS;
+        Buf warn3(&wa, 256);
+        got = bashguardenv(os, a, &b, env, &warn3);
+        expect(t, "bash_env relative dropped", envget(got, "BASH_ENV", 0), "");
+        env = {};
+        env = push(a, env, Str("BASH_ENV=/out/file"));
+        Buf warn4(&wa, 256);
+        got = bashguardenv(os, a, &b, env, &warn4);
+        expect(t, "bash_env outside in Bypass kept", envget(got, "BASH_ENV", 0), "/out/file");
     }
 }

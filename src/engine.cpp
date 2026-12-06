@@ -7559,6 +7559,28 @@ static Str shellguardfile(Session *s, Arena *a)
     BashGuard bg   = {};
     bg.g    = s->guard;
     bg.mode = planning(s) ? BASHG_PLAN : bypassing(s) ? BASHG_BYPASS : BASHG_BUILD;
+    // A subagent reads its ancestors' plan files, unless denied, as the
+    // read tool does (ancestorplan): each a read-only root of its own
+    Slice<GuardRoot> roots = {};
+    for (iz i = 0; i < s->guard.roots.len; i++) {
+        roots = push(&t, roots, s->guard.roots[i]);
+    }
+    Session *p = s;
+    for (i32 n = 0; p->parent && n<=TASK_DEPTH; n++) {
+        p = p->parent;
+        if (p->planfile.len) {
+            GuardPath gp = guardpath(os, &t, &s->guard, p->planfile, 1);
+            if (!gp.inside && !gp.deny.data) {
+                GuardRoot r = {};
+                r.lex    = p->planfile;
+                r.real   = p->planfile;
+                r.read   = 1;
+                r.hidden = 1;
+                roots = push(&t, roots, r);
+            }
+        }
+    }
+    bg.g.roots = roots;
     Config *c = e->cfg;
     for (iz i = 0; c && c->path.len && i < c->watch.len; i++) {
         // A file the user let the agent write in the Permissions pane is
