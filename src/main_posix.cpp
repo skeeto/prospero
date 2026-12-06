@@ -93,6 +93,118 @@ static Resp respspi()
     return r;
 }
 
+static char *cstr(Arena *, Str);
+
+// The OS sandbox for bash (builtin) (sandbox.cpp). macOS: Seatbelt, by
+// sandbox_init_with_parameters, the private but long stable call behind
+// sandbox-exec and every App Sandbox, looked up at run time (as Chromium
+// and Bazel use it); a process sandboxed already cannot nest another.
+struct SbSpi {
+    i32  (*init)(char const *, u64, char const *const *, char **);
+    void (*freeerr)(char *);
+    i32  (*check)(i32, char const *, i32, ...);
+};
+
+static SbSpi sbspi()
+{
+    SbSpi r = {};
+    #ifdef __APPLE__
+    void *init    = dlsym(RTLD_DEFAULT, "sandbox_init_with_parameters");
+    void *freeerr = dlsym(RTLD_DEFAULT, "sandbox_free_error");
+    void *check   = dlsym(RTLD_DEFAULT, "sandbox_check");
+    if (init && freeerr && check) {
+        r.init    = (i32 (*)(char const *, u64, char const *const *, char **))init;
+        r.freeerr = (void (*)(char *))freeerr;
+        r.check   = (i32 (*)(i32, char const *, i32, ...))check;
+    }
+    #endif
+    return r;
+}
+
+static SandboxProbe os_sandboxprobe(Os *, Arena *)
+{
+    SandboxProbe r = {};
+    #ifdef __APPLE__
+    SbSpi s = sbspi();
+    if (!s.init) {
+        r.why = "Seatbelt's sandbox_init_with_parameters is missing";
+    } else if (s.check(getpid(), 0, 0) == 1) {
+        r.why = "Prospero runs sandboxed already, and a sandbox cannot nest";
+    } else {
+        r.backend = SANDBOX_SEATBELT;
+    }
+    #else
+    r.why = "no sandbox for bash (builtin) on this system yet";
+    #endif
+    return r;
+}
+
+// macOS: the folders /usr/share/firmlinks names, as /Users, whose paths
+// under /System/Volumes/Data Seatbelt matches only by the plain name.
+static Slice<Str> sbfirmlinks(Arena *a)
+{
+    Slice<Str> r  = {};
+    i32        fd = open("/usr/share/firmlinks", O_RDONLY|O_CLOEXEC);
+    if (fd < 0) {
+        return r;
+    }
+    Buf b(a, 1<<12);
+    for (;;) {
+        reserve(&b, 1<<12);
+        iz n = read(fd, b.data+b.len, (uz)(b.cap-b.len));
+        if (n < 0 && errno==EINTR) continue;
+        if (n <= 0 || b.len>(1<<16)) break;
+        b.len += n;
+    }
+    close(fd);
+    for (Str rest = finish(&b); rest.len;) {
+        Cut line = cut(rest, '\n');
+        Str name = cut(line.head, '\t').head;
+        if (name.len>1 && name[0]=='/') {
+            r = push(a, r, name);
+        }
+        rest = line.tail;
+    }
+    return r;
+}
+
+// Confine this process, and all it will start, to the plan. Null on
+// success, else why not.
+static Str os_sandbox(Os *, Arena *a, SandboxPlan *p)
+{
+    #ifdef __APPLE__
+    if (p->backend != SANDBOX_SEATBELT) {
+        return "this system's backend is Seatbelt";
+    }
+    SbSpi s = sbspi();
+    if (!s.init) {
+        return "Seatbelt's sandbox_init_with_parameters is missing";
+    } else if (s.check(getpid(), 0, 0) == 1) {
+        return "this process is sandboxed already";
+    }
+    Str err  = {};
+    Str prof = sandboxsbpl(a, p, sbfirmlinks(a), &err);
+    if (!prof.len) {
+        return err;
+    }
+    char const *params[] = {0};
+    char       *ebuf     = 0;
+    if (s.init(cstr(a, prof), 0, params, &ebuf)) {
+        Str why = ebuf ? Str{(u8 *)ebuf, (iz)__builtin_strlen(ebuf)} : Str{};
+        why = cut(why, '\n').head;
+        why = clone(a, takehead(why, why.len<200 ? why.len : 200));
+        if (ebuf) {
+            s.freeerr(ebuf);
+        }
+        return why.len ? why : Str("Seatbelt refused the profile");
+    }
+    return {};
+    #else
+    (void)a; (void)p;
+    return "no sandbox for bash (builtin) on this system yet";
+    #endif
+}
+
 // What tells one file from another put in its place, or from itself
 // rewritten since: for the executable that reapers run.
 struct FileId {
@@ -3526,6 +3638,21 @@ static Slice<Str> os_tempdirs(Os *, Arena *a)
     if (env.len && !(env == "/tmp")) {
         r = push(a, r, clone(a, env));
     }
+    #ifdef __APPLE__
+    // The user's own, which mktemp and NSTemporaryDirectory use whatever
+    // TMPDIR says: usually TMPDIR itself
+    char buf[1024];
+    size_t n = confstr(_CS_DARWIN_USER_TEMP_DIR, buf, sizeof(buf));
+    if (n>1 && n<=sizeof(buf)) {
+        Str dir = {(u8 *)buf, (iz)n-1};
+        for (; dir.len>1 && dir[dir.len-1]=='/'; dir.len--) {}
+        Str t = env;
+        for (; t.len>1 && t[t.len-1]=='/'; t.len--) {}
+        if (!(dir == t)) {
+            r = push(a, r, clone(a, dir));
+        }
+    }
+    #endif
     return push(a, r, Str("/tmp"));
 }
 
@@ -5308,6 +5435,26 @@ static int bashonaccess(void *user, ub_access const *acc, char const **reason)
     return -UB_EACCES;
 }
 
+// The spawn hook, sandboxed: a program that changes privileges, which
+// no sandbox lets run (no setuid), refused by name with a reason that
+// says so, rather than the system's bare "Operation not permitted".
+static int bashonspawn(void *, ub_spawn *sp)
+{
+    static Str const priv[] = {"sudo", "sudoedit", "su", "doas", "pkexec", "run0"};
+    Str path = bashcstr(sp->path);
+    iz  n    = path.len;
+    for (; n>0 && path[n-1]!='/'; n--) {}
+    Str name = cuthead(path, n);
+    for (iz i = 0; i < countof(priv); i++) {
+        if (name == priv[i]) {
+            sp->reason = "refused: commands run sandboxed, with no privilege changes; "
+                         "ask the user to run it";
+            return -UB_EACCES;
+        }
+    }
+    return 0;
+}
+
 static Str bashslurp(Arena *a, Str path)
 {
     i32 fd = open(cstr(a, path), O_RDONLY|O_CLOEXEC);
@@ -5467,6 +5614,23 @@ static void bashnever(int) {}
             env = envdel(&a, env, "PWD", 0);
         }
     }
+    // The sandbox's plan (sandbox.cpp), from the guard alone, never from
+    // this environment, which carried exports steer. A TMPDIR programs
+    // could not write moves into scratch.
+    SandboxPlan sp    = {};
+    b32         boxed = guard.ok && guard.sandbox!=SANDBOX_OFF && !bashterm;
+    if (boxed) {
+        sp = sandboxplan(&a, &guard, 0);
+        for (iz i = 0; i < sp.mkdirs.len; i++) {
+            os_mkdirs(&os, a, sp.mkdirs[i]);
+        }
+        Str tmp  = envget(env, "TMPDIR", 0);
+        Str real = tmp.len && tmp[0]=='/' ? os_realpath(&os, &a, tmp) : Str{};
+        if (sp.tmpdir.len && (!real.len || !sandboxallows(&sp, real, 1))) {
+            env = envset(&a, env, "TMPDIR", sp.tmpdir, 0);
+        }
+    }
+
     char const **envp = alloc<char const *>(&a, env.len+1);
     for (iz i = 0; i < env.len; i++) {
         envp[i] = cstr(&a, env[i]);
@@ -5501,6 +5665,7 @@ static void bashnever(int) {}
     // A glob or a CDPATH search the guard refuses says why, not merely
     // matching nothing
     cfg.flags |= guard.ok ? UB_LOUD : 0;
+    cfg.spawn  = boxed ? bashonspawn : 0;
 
     ub_cmd cmd = {};
     cmd.argc   = nargs;
@@ -5512,6 +5677,29 @@ static void bashnever(int) {}
     cmd.pid    = getpid();
     cmd.ppid   = getppid();
     cmd.sigign = sigign;
+
+    // The state file, opened before the sandbox, which may not let it be
+    // written: startshell removed the last one, and an empty one reads
+    // as none, as when the run does not end on its own
+    i32 statefd = -1;
+    if (ba.state.len) {
+        statefd = open(cstr(&a, ba.state), O_WRONLY|O_CREAT|O_CLOEXEC|O_NOFOLLOW, 0600);
+    }
+
+    // Confined from here on, with every program the run starts. Applied
+    // with this the only thread, before the library's and the forwarder's.
+    // A failure after a good probe means a bug or a crafted path: never
+    // run unconfined, as only the engine chooses to (mode = off)
+    if (boxed) {
+        Str why = guard.sbfail ? Str("the test asked it to fail (PROSPERO_TEST_SANDBOX)")
+                               : os_sandbox(&os, &a, &sp);
+        if (why.len) {
+            writeall(2, "prospero: bash (builtin): the sandbox did not start: ");
+            writeall(2, why);
+            writeall(2, "; [sandbox] mode = off runs commands unsandboxed\n");
+            _exit(126);
+        }
+    }
 
     sigset_t set;
     bashwaitset(&set);
@@ -5539,11 +5727,12 @@ static void bashnever(int) {}
             st.changed = run.delta.len > 0;
         }
         Str data = bashstateencode(&a, &st);
-        i32 fd   = open(cstr(&a, ba.state), O_WRONLY|O_CREAT|O_TRUNC|O_CLOEXEC|O_NOFOLLOW, 0600);
-        if (fd >= 0) {
-            writeall(fd, data);
-            close(fd);
+        if (statefd >= 0) {
+            writeall(statefd, data);
         }
+    }
+    if (statefd >= 0) {
+        close(statefd);
     }
     // ub_free never: the forwarder may still be in ub_signal
     bashexit(status);
@@ -5556,12 +5745,77 @@ static void bashnever(int) {}
 }
 #endif
 
+// `prospero --sandbox-probe`: what os_sandboxprobe finds, one line.
+// `prospero --sandbox-profile GUARD`: the sandbox a run with that guard
+// file would get, as its backend renders it (sandbox.cpp). For tests
+// and debugging.
+[[noreturn]] static void sandboxmain(i32 argc, char **argv)
+{
+    Os      os  = {};
+    Region *reg = os_reserve(&os, (iz)1<<28);
+    if (!reg) {
+        writeall(2, "prospero: out of memory\n");
+        _exit(2);
+    }
+    Arena a = newarena(reg);
+    if (!__builtin_strcmp(argv[1], "--sandbox-probe")) {
+        SandboxProbe p = os_sandboxprobe(&os, &a);
+        Buf b(&a, 256);
+        print(&b, sandboxnames[p.backend]);
+        if (p.detail.len) {
+            putbyte(&b, ' ');
+            print(&b, p.detail);
+        }
+        if (p.why.len) {
+            print(&b, ": ");
+            print(&b, p.why);
+        }
+        putbyte(&b, '\n');
+        writeall(1, finish(&b));
+        _exit(p.backend==SANDBOX_OFF ? 1 : 0);
+    }
+    if (argc != 3) {
+        writeall(2, "usage: prospero --sandbox-profile GUARDFILE\n");
+        _exit(2);
+    }
+    Read      rd = os_read(&os, &a, Str{(u8 *)argv[2], (iz)__builtin_strlen(argv[2])}, 1<<24);
+    BashGuard bg = rd.err ? BashGuard{} : bashguarddecode(&a, rd.data);
+    if (!bg.ok) {
+        writeall(2, "prospero: --sandbox-profile: bad guard file\n");
+        _exit(2);
+    }
+    if (bg.sandbox == SANDBOX_OFF) {
+        writeall(1, "off\n");
+        _exit(0);
+    }
+    SandboxPlan p   = sandboxplan(&a, &bg, 0);
+    Str         err = {};
+    Str         out = {};
+    #ifdef __APPLE__
+    out = sandboxsbpl(&a, &p, sbfirmlinks(&a), &err);
+    #else
+    (void)p;
+    err = "no renderer for this system's backend yet";
+    #endif
+    if (!out.len) {
+        writeall(2, "prospero: --sandbox-profile: ");
+        writeall(2, err);
+        writeall(2, "\n");
+        _exit(1);
+    }
+    writeall(1, out);
+    _exit(0);
+}
+
 int main(int argc, char **argv)
 {
     if (argc>1 && reapmode(argv[1])) {
         reap(argc, argv);
     } else if (argc>1 && !__builtin_strcmp(argv[1], "--bash")) {
         bashhost(argc, argv);
+    } else if (argc>1 && (!__builtin_strcmp(argv[1], "--sandbox-probe") ||
+                          !__builtin_strcmp(argv[1], "--sandbox-profile"))) {
+        sandboxmain(argc, argv);
     } else if (argc>1 && !__builtin_strcmp(argv[1], "--tty-probe")) {
         ttyprobe(argv);
     } else if (argc>1 && !__builtin_strcmp(argv[1], "--tty-edit")) {

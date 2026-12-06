@@ -9,7 +9,7 @@ under home. With no file, nothing is configured, and none is written
 until a setting is first saved, which writes the file from its
 built-in copy ([assets/prospero.ini](../assets/prospero.ini)). The copy
 sets nothing, and documents every section and key: `[endpoint NAME]`,
-`[model NAME]`, `[role NAME]`, `[guard]`, `[tools]`, `[instructions]`,
+`[model NAME]`, `[role NAME]`, `[guard]`, `[sandbox]`, `[tools]`, `[instructions]`,
 `[skills]`, `[sessions]`, `[ui]`, `[desktop]`, `[host]`, `[remote NAME]`,
 `[command NAME]` and `[container]`. Changes take effect while it
 runs. An unknown key or a bad value is reported in the diagnostics,
@@ -417,6 +417,47 @@ about Prospero and change its settings. Its replies link Help topics
 user's own named `prospero` replaces it, never a project's, and eval
 sessions do without it.
 
+## The sandbox
+
+`[sandbox]` sets the system's sandbox around bash (builtin)'s
+commands and every program they start: Seatbelt on macOS; none yet on
+Linux and Windows. Only the user's own file may set it, never an
+included one.
+
+    [sandbox]
+    mode     = auto          ; off, or required
+    writable = ~/.ccache     ; more folders programs may write
+    services = docker        ; docker, tmux, display, editors, dbus
+
+In Build mode programs write the workspace, the write grants, scratch,
+the temporary folders (unless `[guard] temp = ask`), known caches and
+`writable`'s folders, and a linked worktree's git folder; in Plan mode
+the plan file, scratch, temp and caches; in Bypass anywhere. They
+never write denied paths or Prospero's state directory, and but in
+Bypass never Prospero's configuration files (unless granted), git's
+control files (`config`, `config.worktree`, `hooks/`, `info/`, other
+worktrees' admin folders, submodules' config and hooks, a linked
+worktree's `.git` file), nor other sessions' worktrees and scratch;
+renaming a folder that holds one is refused too. They read anything
+but denied paths, the state directory (but the session's own records,
+plan files and memory) and `file:` secrets' files. Prospero's sockets,
+and ssh on localhost (macOS), are hidden in every mode; docker
+(colima, lima, orbstack, podman), tmux (screen, zellij), the display
+(X11, Wayland) and editors' remote control (VS Code, nvim, emacs,
+kitty, wezterm) are hidden unless `services` names them. setuid
+programs, sudo among them, fail in every mode; `mode = off` is for a
+machine where the agent needs them. A sandbox that fails to start
+fails the command (exit 126), in `auto` as in `required`: only the
+configuration chooses to run unsandboxed. `required` refuses bash
+(builtin)'s commands where there is none, and other shells' while bash
+(builtin) is the session's shell.
+
+Not sandboxed: other shells, Terminal tabs, commands (`[command
+NAME]`), grep and glob, the reaper and the engine. Gaps: repositories
+a command creates, services on TCP ports, caches your own builds read
+later, persistence in Bypass (shell startup files, LaunchAgents), and
+hard links made before the sandbox.
+
 ## MCP servers
 
 MCP servers give the agent more tools, offered beside the built-in
@@ -645,7 +686,7 @@ agent wrote could be loaded in place of the program's own (see
 ### Not a sandbox
 
 A command guards the paths the agent names, not what the program does
-with them:
+with them, and `[sandbox]` does not hold it:
 - Programs read their own configuration, some of it in the workspace,
   which an agent that can write there can change: `.git/config` and
   `.gitattributes` textconv drivers under `git log -p`, or `.ctags.d/`.

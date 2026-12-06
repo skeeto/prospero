@@ -3947,6 +3947,14 @@ static Str os_scratchdir(Os *, Arena *a)
     return dir;
 }
 
+// No sandbox on Windows yet (Part D3)
+static SandboxProbe os_sandboxprobe(Os *, Arena *)
+{
+    SandboxProbe r = {};
+    r.why = "Windows has no sandbox for bash (builtin) yet";
+    return r;
+}
+
 static Slice<Str> os_tempdirs(Os *, Arena *a)
 {
     Slice<Str> r   = {};

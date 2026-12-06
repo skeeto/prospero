@@ -516,9 +516,15 @@ static b32       os_copyfile(Os *, Arena scratch, Str from, Str to);
 // (mode 0700) and no link; on Windows, prospero in GetTempPathW's. Null
 // on failure, explained by os_lasterr.
 static Str       os_scratchdir(Os *, Arena *);
-// (M8) The system's temporary directories: $TMPDIR (if absolute) and
-// /tmp, or GetTempPathW's on Windows, without a trailing separator.
+// (M8) The system's temporary directories: $TMPDIR (if absolute), on
+// macOS the user's own (DARWIN_USER_TEMP_DIR) if another, and /tmp, or
+// GetTempPathW's on Windows, without a trailing separator.
 static Slice<Str> os_tempdirs(Os *, Arena *);
+// (M8) Whether bash (builtin)'s runs can be sandboxed here (sandbox.cpp),
+// and by what: the backend, a detail for the guard, or why not. macOS
+// asks Seatbelt in place; elsewhere, for now, none.
+struct SandboxProbe;
+static SandboxProbe os_sandboxprobe(Os *, Arena *);
 
 // (M1) GUI builds: wake the GUI loop from any thread, coalesced.
 static void    os_wake(Os *);
@@ -917,6 +923,7 @@ static u32     os_guilimits(Os *);
 #include "bashstate.cpp"  // after tools.cpp: envset, envdel
 #include "guard.cpp"
 #include "bashguard.cpp"  // after bashstate.cpp and guard.cpp
+#include "sandbox.cpp"    // after bashguard.cpp
 #include "fswork.cpp"    // after guard.cpp and mailbox.cpp: normpath, mailpost
 #include "editjump.cpp"  // after tools.cpp and guard.cpp: basename, pathroot
 #include "search.cpp"

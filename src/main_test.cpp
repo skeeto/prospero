@@ -579,6 +579,13 @@ static b32 os_copyfile(Os *os, Arena scratch, Str from, Str to)
 }
 
 // $TMPDIR, else /tmp, as the test's environment has it.
+static SandboxProbe os_sandboxprobe(Os *, Arena *)
+{
+    SandboxProbe r = {};
+    r.why = "no sandbox in the tests";
+    return r;
+}
+
 static Slice<Str> os_tempdirs(Os *os, Arena *a)
 {
     Slice<Str> r   = {};
@@ -783,6 +790,7 @@ static Str istr(Arena *a, i64 v)
 #include "test/bashstate_test.cpp"
 #include "test/guard_test.cpp"
 #include "test/bashguard_test.cpp"  // after guard_test.cpp
+#include "test/sandbox_test.cpp"
 #include "test/fswork_test.cpp"
 #include "test/editjump_test.cpp"
 #include "test/fileref_test.cpp"
@@ -899,6 +907,7 @@ int main()
     test_bashstate(&t);
     test_guard(&t);
     test_bashguard(&t);
+    test_sandbox(&t);
     test_editjump(&t);
     test_fileref(&t);
     test_admit(&t);

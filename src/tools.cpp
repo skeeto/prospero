@@ -210,6 +210,7 @@ struct ToolEnv {
     b32 pdf;         // and PDFs, which read sends as documents
     i32 year;        // when the prefix was built, for web_search
     b32 cmds;        // commands ([command]) are offered too
+    i32 sandbox;     // SANDBOX_*: bash (builtin)'s runs are sandboxed so
 };
 
 static i32 toolfind(Str name)
@@ -595,6 +596,25 @@ static Str shellnotice(Arena *a, Shell *now, Shell *pre, Shell *gone, b32 user,
     return finish(&b);
 }
 
+// What a sandboxed bash (builtin) adds to its description, the same in
+// every mode, so that the prefix stays as it is when the mode changes.
+static void shellboxed(Buf *b, ToolEnv *te, Shell *sh)
+{
+    if (!te->sandbox) {
+        return;
+    } else if (sh->kind != SHELL_BUILTIN) {
+        print(b, " Its programs are not sandboxed.");
+        return;
+    }
+    print(b, " The programs it runs are sandboxed: they write only where the "
+             "file tools write without asking (in plan mode, only the plan "
+             "file; in Bypass mode, anywhere), in temporary folders and "
+             "caches, but never git's config or hooks; they cannot read "
+             "Prospero's own state, nor use sudo. A write elsewhere fails "
+             "with the system's \"Operation not permitted\": write such a "
+             "file with the file tools, which ask the user.");
+}
+
 static Str shelldesc(Arena *a, ToolEnv *te)
 {
     i64 job = te->jobtimeout ? te->jobtimeout : JOB_DEFAULT;
@@ -602,6 +622,9 @@ static Str shelldesc(Arena *a, ToolEnv *te)
     Buf b(a, 1024);
     shellintro(&b, &te->shell);
     shellabout(&b, &te->shell);
+    if (te->shell.kind == SHELL_BUILTIN) {
+        shellboxed(&b, te, &te->shell);
+    }
     b32 listed = 0;
     b32 others = 0;  // listed shells where cd does not carry
     for (iz i = 1; i < te->shells.len; i++) {
@@ -652,6 +675,9 @@ static Str shelldesc(Arena *a, ToolEnv *te)
             print(&b, ": ");
             shellintro(&b, &te->shells[i]);
             shellabout(&b, &te->shells[i]);
+            if (te->shell.kind==SHELL_BUILTIN || te->shells[i].kind==SHELL_BUILTIN) {
+                shellboxed(&b, te, &te->shells[i]);
+            }
         }
     }
     return finish(&b);
@@ -3995,7 +4021,68 @@ struct ShellEnd {
     b32  stopped;   // the user stopped it, and the turn went on
     b32  direct;    // a command's program ([command]), not the shell's
     b32  nojobtools;  // the session has no job_output and job_kill
+    i32  sandbox;   // SANDBOX_*: bash (builtin)'s OS sandbox held it
+    i32  sbmode;    // BASHG_*: in this mode
+    b32  sbtold;    // the session knows what it lets programs write: set
+                    // once a result says
 };
+
+// Whether s holds needle.
+static b32 shellhas(Str s, Str needle)
+{
+    for (iz i = 0; i+needle.len <= s.len; i++) {
+        if (takehead(cuthead(s, i), needle.len) == needle) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// What a sandboxed run's result adds: why a run never started, why a
+// program's own sandbox failed, and for a refusal, the first time in a
+// session, what programs may write in this mode, then a line.
+static void shellboxnote(Buf *b, Str head, Str tail, ShellEnd *e)
+{
+    auto has = [&](Str s) { return shellhas(head, s) || shellhas(tail, s); };
+    if (e->code==126 && has("bash (builtin): the sandbox did not start")) {
+        print(b, "\n[the sandbox did not start, so the command did not run: "
+                 "tell the user, whose [sandbox] mode = off would run commands "
+                 "unsandboxed]");
+    } else if (has("sandbox_apply") || has("sandbox_init") ||
+               has("Failed to move to new namespace") ||
+               has("No usable sandbox")) {
+        print(b, "\n[a program's own sandbox failed: none can start inside "
+                 "Prospero's. Turn that program's off (as --no-sandbox, "
+                 "--disable-sandbox), which leaves it inside Prospero's]");
+    } else if (has("Operation not permitted")) {
+        if (e->sbtold) {
+            print(b, "\n[\"Operation not permitted\" may be the sandbox: "
+                     "write such a file with the file tools]");
+            return;
+        }
+        e->sbtold = 1;
+        print(b, "\n[\"Operation not permitted\" is likely the sandbox that "
+                 "bash (builtin)'s programs run in. ");
+        switch (e->sbmode) {
+        case 1:  // BASHG_PLAN
+            print(b, "In plan mode they write only the plan file, your scratch "
+                     "files, temporary folders and caches");
+            break;
+        case 2:  // BASHG_BYPASS
+            print(b, "In Bypass mode they write anywhere but paths the user "
+                     "denied and Prospero's own state");
+            break;
+        default:
+            print(b, "They write only your workspace, the user's write grants, "
+                     "your scratch files, temporary folders and caches, never "
+                     "git's config or hooks");
+        }
+        print(b, "; they read anything but Prospero's state, denied paths and "
+                 "secrets, and cannot use sudo or reach the user's services. "
+                 "Write elsewhere with the file tools, which ask the user. "
+                 "Do not try to get around it]");
+    }
+}
 
 // What the agent sees of a finished command: an excerpt of the cleaned
 // output, how it ended, and after how long. Reads the spill file in
@@ -4086,6 +4173,9 @@ static ToolOut shellresult(Os *os, Arena *a, Str spill, ShellEnd *e)
     if (e->cut) {
         print(&b, "\n[processes started by the command kept its output open, "
                   "so they were killed and later output was lost]");
+    }
+    if (e->sandbox && !e->cancelled && !e->stopped) {
+        shellboxnote(&b, head, tail, e);
     }
     r.text = finish(&b);
     return r;

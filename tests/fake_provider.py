@@ -566,6 +566,14 @@ sc_builtin_switch = sc_builtin_say
 sc_builtin_fork = sc_builtin_say
 sc_builtin_stop = sc_builtin_say
 sc_builtin_guard = sc_builtin_say
+sc_sandbox_write = sc_builtin_say
+sc_sandbox_read = sc_builtin_say
+sc_sandbox_socket = sc_builtin_say
+sc_sandbox_git = sc_builtin_say
+sc_sandbox_modes = sc_builtin_say
+sc_sandbox_hostbash = sc_builtin_say
+sc_sandbox_off = sc_builtin_say
+sc_sandbox_required = sc_builtin_say
 
 
 def sc_builtin_compact(model, n, req):

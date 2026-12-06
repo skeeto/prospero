@@ -290,6 +290,7 @@ static b32   os_removetree(Os *, Arena, Str) { return 0; }
 static b32   os_copyfile(Os *, Arena, Str, Str) { return 0; }
 static Str   os_scratchdir(Os *, Arena *) { return {}; }
 static Slice<Str> os_tempdirs(Os *, Arena *) { return {}; }
+static SandboxProbe os_sandboxprobe(Os *, Arena *) { return {}; }
 
 
 // Valid UTF-8 without surrogates or raw control characters.

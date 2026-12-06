@@ -32,10 +32,12 @@ session's own records, and the files of its configuration's `file:`
 secrets are refused, for reads too. `test` and the search for a command are
 held only by denied paths, as is what your own login profile reads
 (`[shell] login = true`), unless the agent has set `BASH_ENV`, `ENV`
-or another `HOME`, since then it could have chosen what runs. The programs a command runs
-(`rm`, `cp`, `sed -i`) are not held, and in other shells nothing holds
-a command. A command sees the rules as they were when it started: a
-grant made while a background job runs reaches only later commands.
+or another `HOME`, since then it could have chosen what runs. The
+programs a command runs (`rm`, `cp`, `sed -i`) are held by
+[the sandbox](help:permissions#the-sandbox), where the system has one;
+in other shells nothing holds a command. A command sees the rules as
+they were when it started: a grant made while a background job runs
+reaches only later commands.
 
 Commands of your own (`[command NAME]`, see
 [Configuration](help:config#settings-worth-knowing)) are held to the
@@ -116,6 +118,57 @@ own pane. A subagent in a worktree of its own gets a grant or deny in
 its parent's checkout at the same place in its worktree, and a deny
 holds in both.
 
+## The sandbox
+
+On macOS, the commands of bash (builtin), and every program they
+start, run in the system's sandbox (Seatbelt), which holds them to
+these rules. Linux and Windows have none yet, so there they run as in
+any shell. Programs:
+
+- write, in Build mode, the working directory, the roots and the
+  write grants, the session's scratch folder, the temporary folders
+  (unless `[guard] temp = ask`), the caches of common tools
+  (`~/.cache`, `~/Library/Caches`, `~/.npm`, Cargo's registry, Go's
+  module cache, Gradle's and Maven's), the folders `[sandbox]
+  writable` names, and a linked worktree's git folder; in Plan mode
+  only the plan file, scratch, the temporary folders and caches; in
+  Bypass mode anywhere;
+- never write, but in Bypass, Prospero's configuration (unless the
+  file is granted for writes), git's own config and hooks
+  (`.git/config`, `.git/hooks`, `.git/info`), nor other sessions'
+  worktrees and scratch folders; and in no mode denied paths or
+  Prospero's state directory;
+- read anything but denied paths, Prospero's state directory (but the
+  session's own records), and the files of `file:` secrets;
+- reach none of Prospero's sockets, nor docker, tmux and screen, the
+  display, your editors' remote control, or ssh on this computer,
+  unless `[sandbox] services` names them (`docker`, `tmux`, `display`,
+  `editors`); send no Apple Events, `open` no app, add no launchd job,
+  and in Build and Plan, `defaults write` fails;
+- run no sudo, su or other setuid program, in any mode.
+
+A refused write fails with the system's "Operation not permitted",
+and the agent is told why. So do `git config`, `git remote add`,
+`git push -u`, `git submodule init`, husky and `pre-commit install`:
+the write tool still edits git's config and hooks, asking you each
+time. A program with a sandbox of its own fails to start it: Chromium,
+Electron and Puppeteer need `--no-sandbox`, SwiftPM
+`--disable-sandbox`. Under `[guard] temp = ask`, TMPDIR moves into the
+session's scratch folder, and programs that ignore it (macOS `mktemp`
+without a template) fail.
+
+It leaves gaps: a repository a command creates is not protected;
+services on TCP ports (databases, dev servers) are reachable; a
+writable cache can hold what your own builds later use; and in Bypass
+mode a program can change your shell's startup files or LaunchAgents.
+
+`[sandbox] mode = off` runs the programs unsandboxed, as on a VM where
+the agent needs sudo; `mode = required` refuses bash (builtin)'s
+commands where the system has no sandbox, and any other shell for a
+command while bash (builtin) is the session's. Other shells, Terminal
+tabs, your commands (`[command NAME]`) and searches are never
+sandboxed. The Permissions pane says how bash (builtin)'s programs run.
+
 ## Attended and unattended
 
 A session is attended while a window has it open. One nobody is
@@ -151,7 +204,9 @@ Even in Bypass, the agent's questions and plan approvals remain (it
 cannot ask to plan, so that it neither waits on you nor leaves Bypass),
 and the harness still refuses:
 
-- writes under the state directory, other than the plan file;
+- writes under the state directory, other than the plan file, and
+  bash (builtin)'s programs reading it too (see
+  [the sandbox](help:permissions#the-sandbox));
 - paths denied in the [Permissions pane](help:permissions#the-permissions-pane);
 - a path that names nothing (one with a NUL byte);
 - a web page whose address never appeared in the conversation, or a

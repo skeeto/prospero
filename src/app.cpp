@@ -1097,6 +1097,9 @@ struct Perms {
     b32            webask;   // [web] ask, false letting both go unasked
     Slice<Str>     mcp;      // the session's MCP servers
     Slice<Str>     images;   // [container] images
+    Str            sandbox;  // bash (builtin)'s backend, off, or empty
+    Str            sbmode;   //   if the session has no bash (builtin)
+    Str            sbwhy;    //   (grants' sandbox), why there is none
     Arena          mem;
     byte          *base;
     char           add[1024];  // the add row's path, and its access:
@@ -7242,6 +7245,10 @@ static void onperms(Gui *g, GuiSession *s, Json *j, b32 ok, Str err)
     if (!ok) {
         return;
     }
+    Json *sb   = jsonget(j, "sandbox");
+    p->sandbox = clone(m, jsonstr(jsonget(sb, "backend")));
+    p->sbmode  = clone(m, jsonstr(jsonget(sb, "mode")));
+    p->sbwhy   = clone(m, jsonstr(jsonget(sb, "why")));
     for (Json *k = jsonget(j, "roots")->child; k; k = k->next) {
         PermRow r = {};
         r.kind   = "root";

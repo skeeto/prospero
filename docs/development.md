@@ -144,6 +144,46 @@ passes them by. A file that cannot be read, or of another
 version, exits 2 rather than run unguarded. Terminal tabs, eval's commands and
 runs by hand take none.
 
+The guard file (version 3) also carries the OS sandbox's fields,
+which `src/sandbox.cpp` turns into a plan: the backend the engine
+chose (`seatbelt`, `bwrap`, `landlock`, or `off`) and a test's fail
+flag, the temporary directories, caches and `[sandbox] writable`,
+linked worktrees' git dirs (writable), git's control files (never),
+the hidden services' sockets, Linux's runtime dir, and the scratch
+directories' base. `sandboxplan` works from the file alone, never
+from the run's environment, which carried exports steer: rules for
+writes and reads, matched last to first in three tiers (the mode's
+allows and the soft denies by depth; the user's denies and the roots
+inside them by depth; then the hard denies), pins (writable folders
+above protected paths, which must not move), and TMPDIR's home in
+scratch where the run's is not writable. Rules that never decide a
+verdict are dropped (`sbprune`: covered by a later rule, or by an
+earlier one with the same verdict and nothing overlapping between),
+since Seatbelt's compile grows faster than linearly: 400 write rules
+cost about 170 ms a run, while a grant inside the workspace now costs
+nothing. A run costs about 9 ms more sandboxed (Release, this Mac).
+`sandboxallows` gives its
+verdict, which the tests hold the hook to, and `sandboxsbpl` renders
+it as a Seatbelt profile: literals only, but for a protected path's
+last name folded for case, behind as many regex dots as its folder
+has characters, so no path goes into a regex. The host applies it
+after reading the guard and carry and opening the state file
+(`O_NOFOLLOW`, written through that descriptor at the end), with one
+thread, before `ub_new`: on macOS by `sandbox_init_with_parameters`,
+looked up with dlsym. A failure prints why and exits 126, never
+running unconfined. When sandboxed, `ub_config.spawn` refuses sudo,
+su and the like by name. A version-2 file reads as unsandboxed.
+
+    $ build/prospero --sandbox-probe
+    seatbelt
+    $ build/prospero --sandbox-profile st/sessions/SID/out/shell.guard
+
+The engine asks `os_sandboxprobe` once, in place (macOS: Seatbelt's
+calls are there, and Prospero is not sandboxed already).
+`PROSPERO_TEST_SANDBOX` in the engine's environment steers it for the
+tests: `none` for no sandbox, `fail` for one whose every run fails to
+apply it (the guard's fail flag). Only the engine reads it.
+
 A build without the library prints that bash (builtin) is not in it,
 and exits 126, as does a run that fails to start (2 when out of
 memory); an option without its value exits 2.

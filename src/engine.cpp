@@ -554,6 +554,8 @@ struct ShellRun {
     b32  carried;   // the carry applies to it
     Str  startdir;  // where it started
     Str  state;     // absolute: the state file it leaves, foreground only
+    i32  sandbox;   // SANDBOX_*: the OS sandbox it ran in
+    i32  sbmode;    // BASHG_*: and the guard's mode then
     // A [command]'s program, run as the shell's commands are (cmdcall)
     b32  cmd;
     Slice<Str> writes;  // its write values, and the configuration's files
@@ -809,6 +811,9 @@ struct Session {
     Str          cwd;
     Slice<Str>   roots;     // extra workspace roots
     WtSess       wt;        // its worktree, if a worktree session's
+    i32          shbox;     // the last guard file's sandbox (SANDBOX_*)
+    i32          shboxmode; //   and mode (BASHG_*)
+    b32          sbtold;    // told what the sandbox lets programs write
     Str          movedfrom; // the folder of the session it forked from into
                             // this one's (fork {cwd}), else null
     b32          wtfresh;   // its worktree made since its guard was built
@@ -1248,6 +1253,9 @@ struct Engine {
     i64         cfgwait[8];  // config.get {refresh} ids awaiting fetches
     i32         ncfgwait;
     Slice<Str>  tempdirs; // the system's (os_tempdirs), for [guard] temp
+    SandboxProbe sbprobe; // bash (builtin)'s sandbox (sandboxprobe)
+    b32         sbprobed;
+    b32         sbtestfail; // PROSPERO_TEST_SANDBOX=fail
     Str         scratchbase;  // os_scratchdir, null until made
     Lister     *listers;  // models commands at work
     McpServer  *mcp;      // MCP servers, running or not (see "MCP servers")
@@ -6158,6 +6166,8 @@ struct PatchGuard {
     GuardPath deny;  // in Bypass, a file the user denied: refused
 };
 
+static b32 gitcontrol(Session *, Arena, Str);
+
 static PatchGuard patchguard(Session *s, Arena *a, Patch *p, Str allowed)
 {
     PatchGuard r = {};
@@ -6172,8 +6182,8 @@ static PatchGuard patchguard(Session *s, Arena *a, Patch *p, Str allowed)
             } else {
                 f->file = g.path;
             }
-            g.config = !bypassing(s) && cfgfile(s, *a, g.path) &&
-                       !cfggranted(s, *a, g.path);
+            g.config = !bypassing(s) && ((cfgfile(s, *a, g.path) &&
+                       !cfggranted(s, *a, g.path)) || gitcontrol(s, *a, g.path));
             if ((g.inside && !g.config) || g.path==allowed || g.path==r.out.path ||
                     isplanfile(s, g.path)) {
                 continue;
@@ -7435,12 +7445,52 @@ static Shell *callshell(Session *s, Args *args)
     return &s->te.shell;
 }
 
-// Whether a call's shell is one it may name, or the session's own:
-// else its result says which it may.
+// [sandbox] mode
+enum : i32 {
+    SBMODE_AUTO,      // where the system has one
+    SBMODE_OFF,
+    SBMODE_REQUIRED,  // never unsandboxed: bash (builtin) refused instead
+};
+
+static i32           sandboxmode(Engine *);
+static SandboxProbe *sandboxprobe(Engine *);
+
+// Why a command may not run in shell sh under [sandbox] mode = required,
+// or null: bash (builtin) only sandboxed, and while it is the session's
+// shell, no other. A shell the user picked for the session runs as ever.
+static Str shellunboxed(Session *s, Arena *a, Shell *sh)
+{
+    Engine *e = s->e;
+    if (sandboxmode(e)!=SBMODE_REQUIRED || s->te.shell.kind!=SHELL_BUILTIN) {
+        return {};
+    } else if (sh->kind != SHELL_BUILTIN) {
+        return "Commands run only in bash (builtin), sandboxed, as the user's "
+               "[sandbox] mode = required says: leave shell out.";
+    }
+    SandboxProbe *p = sandboxprobe(e);
+    if (p->backend != SANDBOX_OFF) {
+        return {};
+    }
+    Buf b(a, 256);
+    print(&b, "Commands cannot run: the user's [sandbox] mode = required runs "
+              "them only sandboxed, and this system has no sandbox (");
+    print(&b, p->why);
+    print(&b, "). Tell the user, and go on with the other tools.");
+    return finish(&b);
+}
+
+// Whether a call's shell is one it may name, or the session's own, and
+// may run it: else its result says why not, and which it may.
 static b32 shellcall(Session *s, Arena scratch, Args *args)
 {
-    if (callshell(s, args)!=&s->te.shell || args->shell==s->te.shell.name) {
-        return 1;
+    Shell *sh = callshell(s, args);
+    if (sh!=&s->te.shell || !args->shell.len || args->shell==s->te.shell.name) {
+        Str why = shellunboxed(s, &scratch, sh);
+        if (!why.len) {
+            return 1;
+        }
+        toolend(s, scratch, "error", why, 0, 0, {}, 0);
+        return 0;
     }
     Buf b(&scratch, 256);
     print(&b, "There is no shell \"");
@@ -7528,6 +7578,344 @@ static Str shellstartdir(Session *s, Arena scratch, Shell *sh)
     return s->cwd;
 }
 
+// The OS sandbox around bash (builtin)'s runs (sandbox.cpp): what this
+// system offers, and the guard file's fields for it.
+
+static Str gitdirat(Os *, Arena *, Str dir, b32 win);  // git.cpp
+static Str gitline(Os *, Arena *, Str path);
+
+static i32 sandboxmode(Engine *e)
+{
+    Str m = trim(cfgget(e->cfg, "sandbox", "", "mode", 0));
+    return m=="off" ? SBMODE_OFF : m=="required" ? SBMODE_REQUIRED : SBMODE_AUTO;
+}
+
+// What the system offers (os_sandboxprobe), asked once. The tests steer
+// it with PROSPERO_TEST_SANDBOX in the engine's environment: none for no
+// sandbox, fail for one whose every run fails to apply it. Only the
+// engine reads that, never a run, whose environment carried exports set.
+static SandboxProbe *sandboxprobe(Engine *e)
+{
+    if (!e->sbprobed) {
+        e->sbprobed = 1;
+        e->sbprobe  = os_sandboxprobe(e->os, &e->perm);
+        Str test = envget(e->env, "PROSPERO_TEST_SANDBOX", HOST_WINDOWS);
+        if (test == "none") {
+            e->sbprobe     = {};
+            e->sbprobe.why = "PROSPERO_TEST_SANDBOX=none";
+        }
+        e->sbtestfail = test == "fail";
+    }
+    return &e->sbprobe;
+}
+
+// The backend bash (builtin)'s runs get now, or SANDBOX_OFF.
+static i32 sandboxbackend(Engine *e)
+{
+    return sandboxmode(e)==SBMODE_OFF ? SANDBOX_OFF : sandboxprobe(e)->backend;
+}
+
+// An absolute path's real form, for the sandbox, which matches only
+// those; a relative one, as a variable may hold, is no path at all.
+static Str sbreal(Engine *e, Arena *a, Str path)
+{
+    if (!path.len || pathroot(path, HOST_WINDOWS)==0) {
+        return {};
+    }
+    Str lex  = normpath(a, path, ".", HOST_WINDOWS);
+    Str real = realpathof(e->os, a, lex, HOST_WINDOWS);
+    return real.data ? real : lex;
+}
+
+static void sbpath(Engine *e, Arena *a, Slice<BashGuardPath> *ps, Str path, i32 kind)
+{
+    Str real = sbreal(e, a, path);
+    for (iz i = 0; real.len && i < ps->len; i++) {
+        if ((*ps)[i].path==real && (*ps)[i].kind==kind) {
+            return;
+        }
+    }
+    if (real.len) {
+        *ps = push(a, *ps, BashGuardPath{real, kind});
+    }
+}
+
+// Names beginning with prefix in a folder: its real path, then the name.
+static void sbprefix(Engine *e, Arena *a, Slice<BashGuardPath> *ps, Str dir, Str prefix)
+{
+    Str real = sbreal(e, a, dir);
+    if (real.len) {
+        sbpath(e, a, ps, join(a, real, prefix), GUARDP_PREFIX);
+    }
+}
+
+// Where tools keep caches, which sandboxed programs may write in Build
+// and Plan, from the engine's own environment (never a run's), then the
+// folders of [sandbox] writable. Never where programs are installed.
+static Slice<BashGuardPath> sandboxcaches(Engine *e, Arena *a)
+{
+    Slice<BashGuardPath> r    = {};
+    b32                  win  = HOST_WINDOWS;
+    Str                  home = e->home;
+    auto env = [&](Str name) { return envget(e->env, name, win); };
+    auto at  = [&](Str dir, Str name) { return dir.len ? join(a, dir, name) : Str{}; };
+
+    Str xdg = env("XDG_CACHE_HOME");
+    sbpath(e, a, &r, xdg.len ? xdg : at(home, ".cache"), GUARDP_CACHE);
+    #ifdef __APPLE__
+    sbpath(e, a, &r, at(home, "Library/Caches"), GUARDP_CACHE);
+    // DARWIN_USER_CACHE_DIR, beside DARWIN_USER_TEMP_DIR: .../T -> .../C
+    for (iz i = 0; i < e->tempdirs.len; i++) {
+        Str tmp = e->tempdirs[i];
+        if (startswith(tmp, "/var/folders/") && endswith(tmp, "/T")) {
+            sbpath(e, a, &r, concat(a, takehead(tmp, tmp.len-1), "C"), GUARDP_CACHE);
+        }
+    }
+    #endif
+    sbpath(e, a, &r, at(home, ".npm"), GUARDP_CACHE);
+    Str cargo = env("CARGO_HOME");
+    cargo = cargo.len ? cargo : at(home, ".cargo");
+    sbpath(e, a, &r, at(cargo, "registry"), GUARDP_CACHE);
+    sbpath(e, a, &r, at(cargo, "git"), GUARDP_CACHE);
+    Str gomod = env("GOMODCACHE");
+    if (!gomod.len) {
+        Str gopath = cut(env("GOPATH"), win ? ';' : ':').head;
+        gomod = at(gopath.len ? gopath : at(home, "go"), "pkg/mod");
+    }
+    sbpath(e, a, &r, gomod, GUARDP_CACHE);
+    sbpath(e, a, &r, env("GOCACHE"), GUARDP_CACHE);
+    sbpath(e, a, &r, at(home, ".gradle/caches"), GUARDP_CACHE);
+    sbpath(e, a, &r, at(home, ".m2/repository"), GUARDP_CACHE);
+    Slice<Str> more = cfgpaths(e->cfg, a, "sandbox", "", "writable", home);
+    for (iz i = 0; i < more.len; i++) {
+        sbpath(e, a, &r, more[i], GUARDP_WRITABLE);
+    }
+    return r;
+}
+
+// The local services sandboxed programs may not reach, but for those
+// [sandbox] services names: Prospero's own sockets always, and on macOS
+// sshd on localhost. A folder of sockets is also unwritable to them.
+static Slice<BashGuardPath> sandboxsockets(Engine *e, Arena *a)
+{
+    Slice<BashGuardPath> r    = {};
+    b32                  win  = HOST_WINDOWS;
+    Str                  home = e->home;
+    Str                  svc  = cfgget(e->cfg, "sandbox", "", "services", 0);
+    auto env  = [&](Str name) { return envget(e->env, name, win); };
+    auto at   = [&](Str dir, Str name) { return dir.len ? join(a, dir, name) : Str{}; };
+    auto file = [&](Str path) { sbpath(e, a, &r, path, GUARDP_FILE); };
+    auto dir  = [&](Str path) { sbpath(e, a, &r, path, GUARDP_DIR); };
+    Str tmp = "/tmp";
+    Str tmpdir = env("TMPDIR");
+    Str rundir = env("XDG_RUNTIME_DIR");
+
+    if (e->statedir.len) {
+        dir(join(a, e->statedir, "run"));
+    }
+    sbprefix(e, a, &r, tmp, "prospero-");  // the link to it (os_endpoint)
+    #ifdef __APPLE__
+    r = push(a, r, BashGuardPath{"22", GUARDP_TCP});  // sshd: a port, not a path
+    #endif
+    if (!cfghasword(svc, "docker")) {
+        dir(at(home, ".docker/run"));
+        file("/var/run/docker.sock");
+        file("/run/docker.sock");
+        Str host = env("DOCKER_HOST");
+        if (startswith(host, "unix://")) {
+            file(cuthead(host, 7));
+        }
+        dir(at(home, ".colima"));
+        dir(at(home, ".lima"));
+        dir(at(home, ".orbstack/run"));
+        dir(at(home, ".rd"));
+        dir(at(home, ".local/share/containers/podman/machine"));
+        dir(at(rundir, "podman"));
+        dir("/run/podman");
+    }
+    if (!cfghasword(svc, "tmux")) {
+        sbprefix(e, a, &r, tmp, "tmux-");
+        sbprefix(e, a, &r, env("TMUX_TMPDIR"), "tmux-");
+        file(cut(env("TMUX"), ',').head);
+        sbprefix(e, a, &r, tmp, "uscreens");
+        sbprefix(e, a, &r, tmp, ".screen");
+        dir(at(home, ".screen"));
+        dir("/run/screen");
+        sbprefix(e, a, &r, tmpdir, "zellij-");
+        dir(at(rundir, "zellij"));
+    }
+    if (!cfghasword(svc, "display")) {
+        Str display = env("DISPLAY");
+        if (startswith(display, "/")) {
+            file(display);  // XQuartz's launchd socket
+        }
+        dir(at(tmp, ".X11-unix"));
+        Str wl = env("WAYLAND_DISPLAY");
+        file(startswith(wl, "/") ? wl : at(rundir, wl));
+    }
+    if (!cfghasword(svc, "editors")) {
+        file(env("VSCODE_IPC_HOOK_CLI"));
+        sbprefix(e, a, &r, tmpdir, "vscode-ipc-");
+        sbprefix(e, a, &r, rundir, "vscode-ipc-");
+        file(env("NVIM"));
+        sbprefix(e, a, &r, tmpdir, "nvim.");
+        sbprefix(e, a, &r, rundir, "nvim.");
+        sbprefix(e, a, &r, tmpdir, "emacs");
+        dir(at(rundir, "emacs"));
+        Str kitty = env("KITTY_LISTEN_ON");
+        if (startswith(kitty, "unix:/")) {
+            file(cuthead(kitty, 5));
+        }
+        file(env("WEZTERM_UNIX_SOCKET"));
+        dir(at(home, ".local/share/wezterm"));
+    }
+    return r;
+}
+
+// git's control files for the repository holding dir, which git runs
+// unsandboxed (hooks, config), and a linked worktree's git dir, which
+// sandboxed programs may write when it is Prospero's own worktree, or
+// git's back-link names this one: never on a file's word alone that a
+// command could have written, while a protection may rest on one.
+static void sandboxgit(Session *s, Arena *a, BashGuard *bg, Str dir)
+{
+    Engine *e   = s->e;
+    Os     *os  = e->os;
+    b32     win = HOST_WINDOWS;
+    Str     top = sbreal(e, a, dir);
+    Str     g   = {};
+    for (i32 n = 0; top.len && n < 64; n++) {
+        g = gitdirat(os, a, top, win);
+        if (g.len) {
+            break;
+        }
+        Str up = parentdir(top);
+        if (!up.len || up==top) {
+            return;
+        }
+        top = up;
+    }
+    if (!g.len) {
+        return;
+    }
+    Str dotgit = join(a, top, ".git");
+    g = sbreal(e, a, g);
+    Str c = g;
+    Str common = gitline(os, a, join(a, g, "commondir"));
+    if (common.len) {
+        c = sbreal(e, a, normpath(a, g, common, win));
+    }
+    auto keep = [&](Str path, i32 kind) { sbpath(e, a, &bg->gitkeep, path, kind); };
+    keep(join(a, c, "config"), GUARDP_FILE);
+    keep(join(a, c, "config.worktree"), GUARDP_FILE);
+    keep(join(a, c, "hooks"), GUARDP_DIR);
+    keep(join(a, c, "info"), GUARDP_DIR);
+    for (Dirent *d = os_list(os, a, join(a, c, "modules")); d; d = d->next) {
+        Str m = join(a, join(a, c, "modules"), d->name);
+        if (d->isdir) {
+            keep(join(a, m, "config"), GUARDP_FILE);
+            keep(join(a, m, "hooks"), GUARDP_DIR);
+            keep(join(a, m, "info"), GUARDP_DIR);
+        }
+    }
+    for (Dirent *d = os_list(os, a, join(a, c, "worktrees")); d; d = d->next) {
+        Str w = sbreal(e, a, join(a, join(a, c, "worktrees"), d->name));
+        if (d->isdir && w!=g) {
+            keep(w, GUARDP_DIR);  // another worktree's admin dir
+        }
+    }
+    if (g != c) {
+        keep(join(a, g, "config.worktree"), GUARDP_FILE);
+        keep(join(a, g, "commondir"), GUARDP_FILE);
+        keep(join(a, g, "gitdir"), GUARDP_FILE);
+    }
+    if (os_stat(os, *a, dotgit).type == STAT_FILE) {
+        keep(dotgit, GUARDP_FILE);
+    }
+    if (g == c) {
+        return;
+    }
+    Str back = gitline(os, a, join(a, g, "gitdir"));
+    Str link = back.len ? sbreal(e, a, normpath(a, g, back, win)) : Str{};
+    b32 ours = s->wt.path.len && sbreal(e, a, s->wt.path)==top;
+    if (ours || (link.len && link==sbreal(e, a, dotgit))) {
+        for (iz i = 0; i < bg->gitdirs.len; i++) {
+            if (bg->gitdirs[i] == c) {
+                return;
+            }
+        }
+        bg->gitdirs = push(a, bg->gitdirs, c);
+    }
+}
+
+// git's control files for the working directory and the write roots,
+// but those in temp, scratch and the state directory: bg's temps,
+// scratch and state (real) as the guard file has them.
+static void sandboxgits(Session *s, Arena *a, BashGuard *bg)
+{
+    sandboxgit(s, a, bg, s->cwd);
+    for (iz i = 0; i < bg->g.roots.len; i++) {
+        GuardRoot *r = &bg->g.roots[i];
+        b32 temp = r->real==bg->scratchreal;
+        for (iz k = 0; !temp && k < bg->temps.len; k++) {
+            temp = within(bg->temps[k], r->real, HOST_WINDOWS);
+        }
+        for (iz k = 0; !temp && k < s->e->tempdirs.len; k++) {
+            Str t = sbreal(s->e, a, s->e->tempdirs[k]);
+            temp = t.len && within(t, r->real, HOST_WINDOWS);
+        }
+        if (!r->read && !temp && !(bg->statereal.len && within(bg->statereal, r->real, 0))) {
+            sandboxgit(s, a, bg, r->real);
+        }
+    }
+}
+
+// Whether the file tools' write of path reaches git's control files,
+// which git runs outside any sandbox: asked about every time, as the
+// configuration is (Build and Plan; Bypass asks about nothing).
+static b32 gitcontrol(Session *s, Arena scratch, Str path)
+{
+    if (!path.len || cut(path, 0).ok) {
+        return 0;
+    }
+    BashGuard bg = {};
+    bg.g = s->guard;
+    if (s->scratch.len) {
+        bg.scratchreal = sbreal(s->e, &scratch, s->scratch);
+    }
+    if (s->e->statedir.len) {
+        bg.statereal = sbreal(s->e, &scratch, s->e->statedir);
+    }
+    sandboxgits(s, &scratch, &bg);
+    Str lex = normpath(&scratch, s->guard.cwd, path, HOST_WINDOWS);
+    return bashguardgit(&bg, lex, sbreal(s->e, &scratch, lex));
+}
+
+// The guard file's sandbox fields (sandbox.cpp), for a run in Build,
+// Plan or Bypass with backend sb.
+static void sandboxguard(Session *s, Arena *a, BashGuard *bg, i32 sb)
+{
+    Engine *e = s->e;
+    bg->sandbox = sb;
+    bg->sbdetail = sandboxprobe(e)->detail;
+    bg->sbfail  = e->sbtestfail;
+    if (!s->tempask && trim(cfgget(e->cfg, "guard", "", "temp", 0))!="ask") {
+        for (iz i = 0; i < e->tempdirs.len; i++) {
+            Str real = sbreal(e, a, e->tempdirs[i]);
+            if (real.len) {
+                bg->temps = push(a, bg->temps, real);
+            }
+        }
+    }
+    bg->caches  = sandboxcaches(e, a);
+    bg->sockets = sandboxsockets(e, a);
+    if (s->scratch.len) {
+        Str base = parentdir(normpath(a, s->scratch, ".", HOST_WINDOWS));
+        bg->peers = base.len ? sbreal(e, a, base) : Str{};
+    }
+    sandboxgits(s, a, bg);
+}
+
 // The session's guard as bash (builtin) holds a run to it (bashguard.cpp),
 // written for each run to out/shell.guard (os_write replaces it whole,
 // as a run before may still read it). A run reads it as it starts, and so keeps
@@ -7602,6 +7990,12 @@ static Str shellguardfile(Session *s, Arena *a)
         bg.scratchlex  = normpath(&t, s->guard.cwd, s->scratch, win);
         bg.scratchreal = realpathof(os, &t, bg.scratchlex, win);
     }
+    i32 sb = sandboxbackend(e);
+    if (sb != SANDBOX_OFF) {
+        sandboxguard(s, &t, &bg, sb);
+    }
+    s->shbox     = sb;
+    s->shboxmode = bg.mode;
     Str data = bashguardencode(&t, &bg);
     os_mkdirs(os, t, dir);
     if (!os_write(os, t, path, data)) {
@@ -8393,9 +8787,12 @@ static b32 startshell(Session *s, Arena scratch, Args *args)
 
     Slice<Str> env = {};
     Str        cwd = {};
+    s->shbox = SANDBOX_OFF;
     ShellCmd   sc  = sessioncmd(s, &scratch, callshell(s, args), args->command,
                                 &env, &cwd, s->sh.state);
     s->sh.startdir = clone(&s->perm, cwd);
+    s->sh.sandbox  = s->shbox;
+    s->sh.sbmode   = s->shboxmode;
     s->proc = spawncall(s, scratch, sc.argv, sc.cmdline, sc.holdin, env, cwd,
                         s->sh.spill, SHELL_OUTMAX, &s->procid, sc.stopevent);
     if (!s->proc) {
@@ -8609,7 +9006,11 @@ static void finishshell(Session *s, Arena scratch, b32 cancelled, b32 stopped = 
     end.ms        = shellran(s);
     end.direct    = s->sh.cmd;
     end.nojobtools = s->sh.cmd && !cmdjobs(s);
+    end.sandbox   = s->sh.sandbox;
+    end.sbmode    = s->sh.sbmode;
+    end.sbtold    = s->sbtold;
     ToolOut o = shellresult(e->os, &scratch, s->sh.spill, &end);
+    s->sbtold = end.sbtold;
     if (s->sh.cmd && s->sh.writes.len && !cancelled) {
         // Its write values may hold the configuration's files: loaded
         // again if so, and what is wrong in them told
@@ -17441,6 +17842,7 @@ static b32 cmdcall(Session *s, Arena scratch, CmdTool *ct)
         for (iz k = 0; k < held.len; k++) {
             config |= !cfggranted(s, scratch, held[k]);
         }
+        config |= !read && gitcontrol(s, scratch, g->path);
         if (!read) {
             writes = push(&scratch, writes, g->path);
             for (iz k = 0; k < held.len; k++) {
@@ -17539,7 +17941,8 @@ static b32 runtool(Session *s, Arena scratch)
                           ancestorplan(s, scratch, g.path));
         b32       plan = planning(s) && !toolreads(tool);  // refused
         g.config = !toolreads(tool) && !mine && !plan && !bypass &&
-                   cfgfile(s, scratch, g.path) && !cfggranted(s, scratch, g.path);
+                   ((cfgfile(s, scratch, g.path) && !cfggranted(s, scratch, g.path)) ||
+                    gitcontrol(s, scratch, g.path));
         if ((!g.inside || g.config) && !mine && !plan && !bypass) {
             return askcall(s, scratch, tool, &g);
         }
@@ -17636,7 +18039,7 @@ static b32 runtool(Session *s, Arena scratch)
     case TOOL_PLANEXIT:  assert(0);
     case TOOL_ASKUSER:   assert(0);  // askusercall has these
     }
-    if (args.shell.len && !shellcall(s, scratch, &args)) {
+    if (!shellcall(s, scratch, &args)) {
         return 1;
     }
     if (args.background) {
@@ -20385,6 +20788,7 @@ static void jobconf(Session *s)
     s->te.jobmax     = max;
     s->te.jobtimeout = dft<1 ? 1 : dft>max ? max : dft;
     s->te.resume     = parseint(trim(cfgget(cfg, "tools", "", "auto_resume", 0))).val != 0;
+    s->te.sandbox    = s->te.bash.exe.len ? sandboxbackend(s->e) : SANDBOX_OFF;
 }
 
 // Discover the session's instruction files, unless its log told which
@@ -26505,8 +26909,12 @@ static void cmdshellenv(Engine *e, Arena scratch, i64 id, Json *j)
 }
 
 // One shell of a shells reply, found or not.
-static void putshell(JsonOut *w, Str name, Shell *sh, Str err)
+// A shell for the shells reply. bash (builtin) says how its programs
+// run: "sandbox" {backend (off for none), mode, why there is none}; under
+// [sandbox] mode = required with none, it is not ok.
+static void putshell(Engine *e, JsonOut *w, Str name, Shell *sh, Str err)
 {
+    b32 ok = sh->path.len > 0;
     putobject(w);
     putstrkey(w, "name", name);
     if (sh->path.len) {
@@ -26516,13 +26924,29 @@ static void putshell(JsonOut *w, Str name, Shell *sh, Str err)
     if (sh->path.len && sh->kind==SHELL_BUILTIN) {
         putkey(w, "exports");  // they carry, not only cd
         putbool(w, sh->exports);
+        i32           mode = sandboxmode(e);
+        SandboxProbe *p    = sandboxprobe(e);
+        i32           sb   = mode==SBMODE_OFF ? SANDBOX_OFF : p->backend;
+        putkey(w, "sandbox");
+        putobject(w);
+        putstrkey(w, "backend", sandboxnames[sb]);
+        putstrkey(w, "mode", mode==SBMODE_OFF ? Str("off") :
+                             mode==SBMODE_REQUIRED ? Str("required") : Str("auto"));
+        if (sb==SANDBOX_OFF && mode!=SBMODE_OFF) {
+            putstrkey(w, "why", p->why);
+        }
+        putend(w);
+        if (sb==SANDBOX_OFF && mode==SBMODE_REQUIRED) {
+            ok  = 0;
+            err = "[sandbox] mode = required, but this system has no sandbox";
+        }
     }
     if (sh->desc.len) {
         putstrkey(w, "desc", sh->desc);
     }
     putkey(w, "ok");
-    putbool(w, sh->path.len > 0);
-    if (!sh->path.len) {
+    putbool(w, ok);
+    if (!ok) {
         putstrkey(w, "error", err);
     }
     putend(w);
@@ -26550,7 +26974,7 @@ static void cmdshells(Engine *e, Arena scratch, i64 id)
     for (iz i = 0; i < names.len; i++) {
         Str   err = {};
         Shell sh  = shellnamed(e, &scratch, tmp, names[i], 0, win, &err);
-        putshell(&w.json, names[i], &sh, err);
+        putshell(e, &w.json, names[i], &sh, err);
     }
     Str kw[] = {"bash", "zsh", "sh", "powershell", "cmd"};
     for (iz i = win ? 2 : 0; i < countof(kw); i++) {
@@ -26561,7 +26985,7 @@ static void cmdshells(Engine *e, Arena scratch, i64 id)
         Str   err = {};
         Shell sh  = dup ? Shell{} : shellnamed(e, &scratch, tmp, kw[i], 0, win, &err);
         if (sh.path.len) {
-            putshell(&w.json, kw[i], &sh, {});
+            putshell(e, &w.json, kw[i], &sh, {});
         }
     }
     {
@@ -26572,12 +26996,12 @@ static void cmdshells(Engine *e, Arena scratch, i64 id)
         Str   epath = enginepath(e, &tmp, win);
         Shell sh    = dup ? Shell{} : builtinshell(e, &scratch, tmp, epath, win);
         if (sh.path.len) {
-            putshell(&w.json, BUILTIN_NAME, &sh, {});
+            putshell(e, &w.json, BUILTIN_NAME, &sh, {});
         }
     }
     Shell prog = shellprog(e, &scratch, tmp, win);
     if (prog.path.len) {
-        putshell(&w.json, prog.name, &prog, {});
+        putshell(e, &w.json, prog.name, &prog, {});
     }
     putend(&w.json);
     emit(e, evend(&w));
@@ -26618,6 +27042,26 @@ static void cmdgrants(Engine *e, Session *s, Arena scratch, i64 id)
     EvOut w = evbegin(&b, s->sid, 0, os_time(e->os), EV_REPLY);
     putintkey(&w.json, "id", id);
     putintkey(&w.json, "ok", 1);
+
+    // How bash (builtin)'s programs run (sandbox.cpp), when it is the
+    // session's shell or one it may name
+    b32 builtin = s->te.shell.kind == SHELL_BUILTIN;
+    for (iz i = 0; i < s->te.shells.len; i++) {
+        builtin |= s->te.shells[i].kind == SHELL_BUILTIN;
+    }
+    if (builtin && s->te.bash.exe.len) {
+        i32           mode = sandboxmode(e);
+        SandboxProbe *p    = sandboxprobe(e);
+        putkey(&w.json, "sandbox");
+        putobject(&w.json);
+        putstrkey(&w.json, "backend", sandboxnames[mode==SBMODE_OFF ? SANDBOX_OFF : p->backend]);
+        putstrkey(&w.json, "mode", mode==SBMODE_OFF ? Str("off") :
+                                   mode==SBMODE_REQUIRED ? Str("required") : Str("auto"));
+        if (mode!=SBMODE_OFF && p->backend==SANDBOX_OFF) {
+            putstrkey(&w.json, "why", p->why);
+        }
+        putend(&w.json);
+    }
 
     putkey(&w.json, "roots");
     putarray(&w.json);

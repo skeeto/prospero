@@ -509,8 +509,9 @@ Right-click a session in the sidebar, or open the Session menu, for:
   `( ... ) &` or coprocs. The agent's commands there are held to the
   [permissions](help:permissions) in what they name themselves, as
   redirections, `source`, `cd` and globs, which reach only what the
-  read tool reads without asking; Terminal tabs are yours, and are
-  not. Closing a tab hangs up what it started, as a
+  read tool reads without asking, and on macOS the programs they run
+  are [sandboxed](help:permissions#the-sandbox); Terminal tabs are
+  yours, and are not. Closing a tab hangs up what it started, as a
   terminal's bash does: what was started with `nohup` or `disown`ed
   lives on, but background pipelines, `( ... ) &` and coprocs end
   with the tab. On

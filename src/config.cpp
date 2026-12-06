@@ -246,6 +246,7 @@ static CfgKind cfgkinds[] = {
     {"model",    1, "Settings for one model, named as its endpoint lists it"},
     {"role",     1, "Instructions, a model and tools for one kind of work"},
     {"guard",    0, "Where the file tools may go without asking"},
+    {"sandbox",  0, "The OS sandbox around bash (builtin)'s commands"},
     {"tools",    0, "Background jobs, stopping commands, and search"},
     {"shell",    1, "A shell for the agent's commands: its program, environment and description"},
     {"instructions", 0, "Instruction files for the agent: AGENTS.md and the like"},
@@ -520,6 +521,22 @@ static CfgKey cfgschema[] = {
     {"guard", "temp", CFG_ENUM, "allow", {}, "allow ask", "guard",
      "The system's temporary directory: allow the file tools there without "
      "asking, or ask as for any directory outside the roots"},
+
+    {"sandbox", "mode", CFG_ENUM, "auto", {}, "auto off required", "sandbox",
+     "Run bash (builtin)'s commands in the system's sandbox: auto where "
+     "this system has one, off never (as other shells run), or required, "
+     "refusing bash (builtin) where there is none"},
+    {"sandbox", "writable", CFG_PATHS, "", {}, {}, "sandbox",
+     "More directories that sandboxed programs may write in Build and "
+     "Plan mode, such as a cache, separated by ;"},
+    {"sandbox", "services", CFG_LIST, "", {}, "docker tmux display editors dbus", "sandbox",
+     "Local services that sandboxed programs may reach, hidden otherwise: "
+     "docker (and colima, lima, orbstack, podman), tmux (and screen, "
+     "zellij), display (X11, Wayland), editors (their remote control), "
+     "dbus (Linux's session bus)"},
+    {"sandbox", "bwrap", CFG_PATHS, "", {}, {}, "sandbox",
+     "Linux: the bubblewrap program, if not /usr/bin/bwrap; it and its "
+     "folders must be root's and writable by no one else"},
 
     {"tools", "job_timeout", CFG_SECONDS, "1800", {}, {}, "tools",
      "Seconds a background job may run, unless the agent asks for less "
@@ -1477,7 +1494,7 @@ static b32 cfgruns(CfgKey *k, Str v)
 // url, but not one that runs a command, nor trust its tools, and may set
 // up [web], but not searches and reads without asking. A [command] is
 // the user's alone, its usage too: an included usage.NAME would widen
-// what the agent may run.
+// what the agent may run. So is [sandbox], which confines its commands.
 static b32 cfgownonly(CfgKey *k, Str v)
 {
     v = trim(v);
@@ -1488,7 +1505,8 @@ static b32 cfgownonly(CfgKey *k, Str v)
         return k->key=="ask" && cfgbool(v)==0;
     }
     return k->kind=="remote" || k->kind=="desktop" || k->kind=="shell" ||
-           k->kind=="container" || k->kind=="command" || cfgruns(k, v);
+           k->kind=="container" || k->kind=="command" || k->kind=="sandbox" ||
+           cfgruns(k, v);
 }
 
 // Whether a [command]'s program is one the engine can look for: a name

@@ -15458,6 +15458,26 @@ static void drawperms(Gui *g)
                             "file tools, not shell commands. The agent is told of each "
                             "change before its next step.");
     }
+    // bash (builtin)'s programs, held by the OS sandbox to these rules
+    if (p->sandbox.len && p->sandbox!="off") {
+        Str name = p->sandbox=="seatbelt" ? Str("Seatbelt") :
+                   p->sandbox=="bwrap" ? Str("bubblewrap") :
+                   p->sandbox=="landlock" ? Str("Landlock") : p->sandbox;
+        Str line = concat(&a, concat(&a, "bash (builtin)'s programs run sandboxed (", name),
+                          "): they write only where the agent writes without asking, "
+                          "and in temporary folders and caches, never git's config "
+                          "or hooks; they read anything but denied paths and "
+                          "Prospero's own state.");
+        ImGui::TextDisabled("%.*s", (int)line.len, (char *)line.data);
+    } else if (p->sandbox == "off") {
+        Str line = p->sbmode=="off"
+                   ? Str("bash (builtin)'s programs are not sandboxed: [sandbox] mode = off.")
+                   : concat(&a, concat(&a, "bash (builtin)'s programs are not sandboxed: ",
+                                       p->sbwhy), Str("."));
+        ImGui::PushStyleColor(ImGuiCol_Text, pal->amber);
+        ImGui::TextUnformatted((char *)line.data, (char *)line.data + line.len);
+        ImGui::PopStyleColor();
+    }
     if (v && v->bypass) {
         ImGui::PushStyleColor(ImGuiCol_Text, pal->amber);
         ImGui::TextUnformatted("Bypass mode: nothing asks, but denied paths are refused.");
