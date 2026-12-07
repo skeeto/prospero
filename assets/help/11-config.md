@@ -329,9 +329,9 @@ and are asked to test their work, which a small model needs.
   missing, rather than asking to install them. The branch on the
   session bar needs no git. A remote host's engine uses its own
   configuration's.
-- **`[sandbox]`**: the system's sandbox around bash (builtin)'s
-  programs ([Permissions](help:permissions#the-sandbox)): `mode`
-  (`auto`, `off` or `required`), `writable` folders beyond the
+- **`[sandbox]`**: the system's sandbox around the agent's commands
+  ([Permissions](help:permissions#the-sandbox)): `mode` (`off`, the
+  default for now, `auto` or `required`), `writable` folders beyond the
   workspace and caches, and `services` to let through (`docker`,
   `tmux`, `display`, `editors`, `dbus`). Only your own file may set it.
 - **`[command NAME]`**: a program the agent runs as a tool of its own,

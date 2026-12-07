@@ -1097,9 +1097,9 @@ struct Perms {
     b32            webask;   // [web] ask, false letting both go unasked
     Slice<Str>     mcp;      // the session's MCP servers
     Slice<Str>     images;   // [container] images
-    Str            sandbox;  // bash (builtin)'s backend, off, or empty
-    Str            sbmode;   //   if the session has no bash (builtin)
-    Str            sbwhy;    //   (grants' sandbox), why there is none
+    Str            sandbox;  // the commands' backend, off, or empty for
+    Str            sbmode;   //   an engine before (grants' sandbox), and
+    Str            sbwhy;    //   why there is none
     Arena          mem;
     byte          *base;
     char           add[1024];  // the add row's path, and its access:

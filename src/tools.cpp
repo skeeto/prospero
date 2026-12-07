@@ -194,6 +194,7 @@ struct ToolEnv {
     Str rg;          // ripgrep's absolute path, empty if not used
     Str exe;         // this executable, for the built-in search
     BashExe bash;    // and how it runs bash (builtin)
+    Str self;        // what runs it again, for `--sandbox` (os_self)
     i64 jobtimeout;  // seconds a job may run, unless asked otherwise
     i64 jobmax;      // seconds a job may be asked to run
     b32 resume;      // a job's end starts a turn: [tools] auto_resume
@@ -210,7 +211,7 @@ struct ToolEnv {
     b32 pdf;         // and PDFs, which read sends as documents
     i32 year;        // when the prefix was built, for web_search
     b32 cmds;        // commands ([command]) are offered too
-    i32 sandbox;     // SANDBOX_*: bash (builtin)'s runs are sandboxed so
+    i32 sandbox;     // SANDBOX_*: the agent's commands are sandboxed so
 };
 
 static i32 toolfind(Str name)
@@ -596,23 +597,34 @@ static Str shellnotice(Arena *a, Shell *now, Shell *pre, Shell *gone, b32 user,
     return finish(&b);
 }
 
-// What a sandboxed bash (builtin) adds to its description, the same in
-// every mode, so that the prefix stays as it is when the mode changes.
-static void shellboxed(Buf *b, ToolEnv *te, Shell *sh)
+// The refusal as each backend's programs see it: Seatbelt's EPERM, a
+// read-only bwrap mount's EROFS, Landlock's EACCES.
+static Str sandboxrefusal(i32 sandbox)
+{
+    switch (sandbox) {
+    case 1:  return "Operation not permitted";  // SANDBOX_SEATBELT
+    case 2:  return "Read-only file system";    // SANDBOX_BWRAP
+    case 3:  return "Permission denied";        // SANDBOX_LANDLOCK
+    }
+    return {};
+}
+
+// What sandboxed commands add to the description, once for all shells,
+// the same in every mode, so that the prefix stays as it is when the
+// mode changes.
+static void shellboxed(Buf *b, ToolEnv *te)
 {
     if (!te->sandbox) {
         return;
-    } else if (sh->kind != SHELL_BUILTIN) {
-        print(b, " Its programs are not sandboxed.");
-        return;
     }
-    print(b, " The programs it runs are sandboxed: they write only where the "
+    print(b, " Commands run sandboxed: their programs write only where the "
              "file tools write without asking (in plan mode, only the plan "
              "file; in Bypass mode, anywhere), in temporary folders and "
              "caches, but never git's config or hooks; they cannot read "
              "Prospero's own state, nor use sudo. A write elsewhere fails "
-             "with the system's \"Operation not permitted\": write such a "
-             "file with the file tools, which ask the user.");
+             "with the system's \"");
+    print(b, sandboxrefusal(te->sandbox));
+    print(b, "\": write such a file with the file tools, which ask the user.");
 }
 
 static Str shelldesc(Arena *a, ToolEnv *te)
@@ -622,9 +634,7 @@ static Str shelldesc(Arena *a, ToolEnv *te)
     Buf b(a, 1024);
     shellintro(&b, &te->shell);
     shellabout(&b, &te->shell);
-    if (te->shell.kind == SHELL_BUILTIN) {
-        shellboxed(&b, te, &te->shell);
-    }
+    shellboxed(&b, te);
     b32 listed = 0;
     b32 others = 0;  // listed shells where cd does not carry
     for (iz i = 1; i < te->shells.len; i++) {
@@ -675,9 +685,6 @@ static Str shelldesc(Arena *a, ToolEnv *te)
             print(&b, ": ");
             shellintro(&b, &te->shells[i]);
             shellabout(&b, &te->shells[i]);
-            if (te->shell.kind==SHELL_BUILTIN || te->shells[i].kind==SHELL_BUILTIN) {
-                shellboxed(&b, te, &te->shells[i]);
-            }
         }
     }
     return finish(&b);
@@ -3988,6 +3995,33 @@ static ShellCmd shellcmd(Arena *a, Shell *sh, b32 windows, Str command,
     return r;
 }
 
+// A host shell's command as `prospero --sandbox` runs it (bashstate.cpp):
+// self the executable, guard the session's guard file, state where
+// bwrap's marker goes (none but under bwrap), loader the run's loader
+// variables (NAME=VALUE), which it sets once confined.
+static Slice<Str> sandboxargv(Arena *a, Str self, Str guard, Str state, Slice<Str> loader,
+                              Slice<Str> argv)
+{
+    Slice<Str> r = {};
+    r = push(a, r, self);
+    r = push(a, r, Str("--sandbox"));
+    r = push(a, r, Str("--guard"));
+    r = push(a, r, guard);
+    if (state.len) {
+        r = push(a, r, Str("--state"));
+        r = push(a, r, state);
+    }
+    for (iz i = 0; i < loader.len; i++) {
+        r = push(a, r, Str("--loader"));
+        r = push(a, r, loader[i]);
+    }
+    r = push(a, r, Str("--"));
+    for (iz i = 0; i < argv.len; i++) {
+        r = push(a, r, argv[i]);
+    }
+    return r;
+}
+
 // What the agent is told of waiting for a job, resume if its end starts
 // a turn by itself ([tools] auto_resume, unless spent).
 static void printjobwait(Buf *b, b32 resume)
@@ -4021,8 +4055,9 @@ struct ShellEnd {
     b32  stopped;   // the user stopped it, and the turn went on
     b32  direct;    // a command's program ([command]), not the shell's
     b32  nojobtools;  // the session has no job_output and job_kill
-    i32  sandbox;   // SANDBOX_*: bash (builtin)'s OS sandbox held it
+    i32  sandbox;   // SANDBOX_*: the OS sandbox held it
     i32  sbmode;    // BASHG_*: in this mode
+    Str  command;   // what ran, for the sudo note
     b32  sbtold;    // the session knows what it lets programs write: set
                     // once a result says
 };
@@ -4038,13 +4073,62 @@ static b32 shellhas(Str s, Str needle)
     return 0;
 }
 
+// The program that changes privileges, which no sandbox lets run (no
+// setuid), that a command runs, if any: a word in command position (at
+// the start, after a separator, an assignment or a runner such as env),
+// by its name past any directory.
+static Str shellsudo(Str command)
+{
+    static Str const priv[] = {"sudo", "sudoedit", "su", "doas", "pkexec", "run0"};
+    static Str const lead[] = {"exec", "env", "nohup", "time", "command", "then",
+                               "do", "else", "xargs", "!", "{"};
+    auto sep = [](u8 c) {
+        return c=='|' || c==';' || c=='&' || c=='(' || c==')' || c=='`' || c=='\n';
+    };
+    b32 cmdpos = 1;
+    for (iz i = 0; i < command.len;) {
+        u8 c = command[i];
+        if (sep(c)) {
+            cmdpos = c != ')';
+            i++;
+            continue;
+        } else if (whitespace(c)) {
+            i++;
+            continue;
+        }
+        iz j = i;
+        while (j<command.len && !whitespace(command[j]) && !sep(command[j])) {
+            j++;
+        }
+        Str w = takehead(cuthead(command, i), j-i);
+        i = j;
+        if (!cmdpos) {
+            continue;
+        }
+        Str base = w;
+        for (iz k = 0; k < w.len; k++) {
+            if (w[k] == '/') base = cuthead(w, k+1);
+        }
+        for (iz k = 0; k < countof(priv); k++) {
+            if (base == priv[k]) return priv[k];
+        }
+        Cut asg = cut(w, '=');
+        cmdpos = asg.ok && asg.head.len;
+        for (iz k = 0; k < countof(lead); k++) {
+            cmdpos |= w == lead[k];
+        }
+    }
+    return {};
+}
+
 // What a sandboxed run's result adds: why a run never started, why a
-// program's own sandbox failed, and for a refusal, the first time in a
-// session, what programs may write in this mode, then a line.
+// program's own sandbox failed, that sudo cannot run, and for a
+// refusal, the first time in a session, what programs may write in this
+// mode, then a line.
 static void shellboxnote(Buf *b, Str head, Str tail, ShellEnd *e)
 {
     auto has = [&](Str s) { return shellhas(head, s) || shellhas(tail, s); };
-    if (e->code==126 && has("bash (builtin): the sandbox did not start")) {
+    if (e->code==126 && has("the sandbox did not start")) {
         print(b, "\n[the sandbox did not start, so the command did not run: "
                  "tell the user, whose [sandbox] mode = off would run commands "
                  "unsandboxed]");
@@ -4055,16 +4139,27 @@ static void shellboxnote(Buf *b, Str head, Str tail, ShellEnd *e)
                  "Prospero's. Turn that program's off (as --no-sandbox, "
                  "--disable-sandbox), which leaves it inside Prospero's]");
     }
-    // The refusal as each backend's programs see it: Seatbelt's EPERM,
-    // a read-only bwrap mount's EROFS, Landlock's EACCES
-    Str refused = e->sandbox==1 ? Str("Operation not permitted") :  // SANDBOX_SEATBELT
-                  e->sandbox==2 ? Str("Read-only file system")   :  // SANDBOX_BWRAP
-                  e->sandbox==3 ? Str("Permission denied")       :  // SANDBOX_LANDLOCK
-                                  Str{};
-    if (e->code==126 && has("bash (builtin): the sandbox did not start")) {
+    Str refused = sandboxrefusal(e->sandbox);
+    if (e->code==126 && has("the sandbox did not start")) {
         return;
     } else if (has("sandbox_apply") || has("sandbox_init") ||
                has("Failed to move to new namespace") || has("No usable sandbox")) {
+        return;
+    }
+    // Only for a failure that shows it: "sudo: ...", the refusal, or
+    // no_new_privs, not a failure of the command sudo would run
+    Str sudo     = e->code ? shellsudo(e->command) : Str{};
+    b32 privfail = 0;
+    if (sudo.len) {
+        u8 said[16] = {};  // "sudo:"
+        __builtin_memcpy(said, sudo.data, (uz)sudo.len);
+        said[sudo.len] = ':';
+        privfail = has(Str{said, sudo.len+1}) || (refused.len && has(refused)) ||
+                   has("no new privileges") || has("setuid");
+    }
+    if (privfail) {
+        print(b, "\n[sudo and other privilege changes cannot run sandboxed: "
+                 "ask the user to run it]");
         return;
     } else if (refused.len && has(refused)) {
         if (e->sbtold) {
@@ -4076,7 +4171,7 @@ static void shellboxnote(Buf *b, Str head, Str tail, ShellEnd *e)
         e->sbtold = 1;
         print(b, "\n[\"");
         print(b, refused);
-        print(b, "\" is likely the sandbox that bash (builtin)'s programs run in. ");
+        print(b, "\" is likely the sandbox that commands run in. ");
         switch (e->sbmode) {
         case 1:  // BASHG_PLAN
             print(b, "In plan mode they write only the plan file, your scratch "

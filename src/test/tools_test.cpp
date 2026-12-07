@@ -1604,4 +1604,96 @@ static void test_tools(Test *t)
             expect(t, "printelapsed", finish(&b), cases[i].want);
         }
     }
+
+    // Sandboxed commands: `prospero --sandbox` around the shell's argv,
+    // one sentence in the description, and the notes in a result
+    {
+        Slice<Str> argv = {};
+        argv = push(a, argv, Str("/bin/bash"));
+        argv = push(a, argv, Str("-c"));
+        argv = push(a, argv, Str("ls"));
+        Slice<Str> ld = {};
+        ld = push(a, ld, Str("LD_PRELOAD=/w/x.so"));
+        Slice<Str> w = sandboxargv(a, "/proc/self/exe", "/s/out/shell.guard", "/s/out/c1.state",
+                                   ld, argv);
+        Buf b(a, 256);
+        for (iz i = 0; i < w.len; i++) {
+            print(&b, i ? Str("|") : Str{});
+            print(&b, w[i]);
+        }
+        expect(t, "sandboxargv", finish(&b), "/proc/self/exe|--sandbox|--guard|"
+               "/s/out/shell.guard|--state|/s/out/c1.state|--loader|LD_PRELOAD=/w/x.so|--|"
+               "/bin/bash|-c|ls");
+        w = sandboxargv(a, "/p", "g", {}, {}, argv);
+        expect(t, "sandboxargv no state", istr(a, w.len==8 && w[4]=="--" && w[5]=="/bin/bash"),
+               "1");
+
+        expect(t, "shellsudo", istr(a, shellsudo("sudo ls")=="sudo" &&
+               shellsudo("x && sudo -n y").len && shellsudo("cd /; su -c id")=="su" &&
+               shellsudo("(doas ls)")=="doas" && shellsudo("run0").len &&
+               shellsudo("/usr/bin/sudo ls")=="sudo" && shellsudo("A=1 sudo x").len &&
+               shellsudo("env sudo x").len && shellsudo("ls | xargs sudo rm").len &&
+               shellsudo("echo $(sudo id)").len && !shellsudo("sudoku").len &&
+               !shellsudo("echo pseudo").len && !shellsudo("issue").len &&
+               !shellsudo("echo sudo").len && !shellsudo("grep su f").len &&
+               !shellsudo("man sudo").len && !shellsudo("ls /usr/bin/sudo").len), "1");
+
+        ToolEnv te = {};
+        te.shell.path = "/bin/bash";
+        te.shell.kind = SHELL_SH;
+        te.shell.name = "bash";
+        Str plain = shelldesc(a, &te);
+        expect(t, "shelldesc unsandboxed", istr(a, find(plain, "sandboxed")<0), "1");
+        te.sandbox = SANDBOX_BWRAP;
+        Str boxed = shelldesc(a, &te);
+        expect(t, "shelldesc sandboxed", istr(a, find(boxed, "Commands run sandboxed")>0 &&
+               find(boxed, "\"Read-only file system\"")>0), "1");
+        te.shells = push(a, te.shells, te.shell);
+        Shell zsh = te.shell;
+        zsh.name  = "zsh";
+        zsh.path  = "/bin/zsh";
+        te.shells = push(a, te.shells, zsh);
+        Str two = shelldesc(a, &te);
+        iz  at  = find(two, "Commands run sandboxed");
+        expect(t, "shelldesc sandboxed once", istr(a, at>0 &&
+               find(cuthead(two, at+1), "Commands run sandboxed")<0), "1");
+
+        auto note = [&](Str out, i32 code, i32 sb, Str command, b32 *told) {
+            ShellEnd e = {};
+            e.code    = code;
+            e.sandbox = sb;
+            e.command = command;
+            e.sbtold  = *told;
+            Buf nb(a, 1024);
+            shellboxnote(&nb, out, {}, &e);
+            *told = e.sbtold;
+            return finish(&nb);
+        };
+        b32 told = 0;
+        Str n = note("touch: /etc/x: Operation not permitted", 1, SANDBOX_SEATBELT, "touch /etc/x",
+                     &told);
+        expect(t, "boxnote refusal", istr(a, find(n, "likely the sandbox that commands run in")>0
+               && told), "1");
+        n = note("touch: /etc/x: Operation not permitted", 1, SANDBOX_SEATBELT, "touch /etc/x",
+                 &told);
+        expect(t, "boxnote refusal again", istr(a, find(n, "may be the sandbox")>0), "1");
+        n = note("sudo: effective uid is not 0: Operation not permitted", 1, SANDBOX_SEATBELT,
+                 "sudo ls", &told);
+        expect(t, "boxnote sudo", n, "\n[sudo and other privilege changes cannot run "
+               "sandboxed: ask the user to run it]");
+        n = note("root", 0, SANDBOX_SEATBELT, "sudo -n true || whoami", &told);
+        expect(t, "boxnote sudo, success", n, "");
+        n = note("ls: cannot access 'x': No such file or directory", 2, SANDBOX_BWRAP,
+                 "sudo ls x", &told);
+        expect(t, "boxnote sudo, its command failed", n, "");
+        n = note("sudo: The \"no new privileges\" flag is set", 1, SANDBOX_LANDLOCK,
+                 "echo hi; sudo id", &told);
+        expect(t, "boxnote sudo, nnp", istr(a, find(n, "privilege changes")>0), "1");
+        n = note("prospero: the sandbox did not start: x; [sandbox] mode = off runs commands "
+                 "unsandboxed", 126, SANDBOX_LANDLOCK, "ls", &told);
+        expect(t, "boxnote no start", istr(a, find(n, "the sandbox did not start, so")>0), "1");
+        n = note("prospero: bash (builtin): the sandbox did not start: x", 126, SANDBOX_BWRAP,
+                 "ls", &told);
+        expect(t, "boxnote no start, builtin", istr(a, find(n, "did not start, so")>0), "1");
+    }
 }

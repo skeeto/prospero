@@ -21,10 +21,10 @@ told of the change at its next step. Subagents running then follow.
   the session's own temporary folder (notes, test inputs), both
   without asking. Your project's files and the system's shared
   temporary folders stay unchanged.
-- The agent is told to run only commands that change nothing. In bash
-  (builtin), on macOS, the programs they run can write only the plan
-  file, scratch, the temporary folders and caches
-  ([the sandbox](help:permissions#the-sandbox)).
+- The agent is told to run only commands that change nothing. With
+  [the sandbox](help:permissions#the-sandbox) on, the programs they
+  run can write only the plan file, scratch, the temporary folders and
+  caches.
 - Your own commands (`[command NAME]`) are offered too. Paths they
   write are held as the file tools' are, to the plan file and the
   scratch folder, but a program that runs your project's code (`make`,

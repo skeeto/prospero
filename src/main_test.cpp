@@ -412,6 +412,7 @@ static Str os_getenv(Os *os, Arena *a, Str name)
 }
 static Str os_exepath(Os *, Arena *) { return "prospero"; }
 static BashExe os_bash(Os *os, Arena *) { return os->bash; }
+static Str os_self(Os *, Arena *) { return "/prospero"; }
 static b32 os_canenter(Os *os, Arena scratch, Str dir)
 {
     for (iz i = 0; i < os->noenter.len; i++) {

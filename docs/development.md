@@ -144,12 +144,12 @@ passes them by. A file that cannot be read, or of another
 version, exits 2 rather than run unguarded. Terminal tabs, eval's commands and
 runs by hand take none.
 
-The guard file (version 3) also carries the OS sandbox's fields,
+The guard file (version 4) also carries the OS sandbox's fields,
 which `src/sandbox.cpp` turns into a plan: the backend the engine
 chose (`seatbelt`, `bwrap`, `landlock`, or `off`) and a test's fail
 flag, the temporary directories, caches and `[sandbox] writable`,
 linked worktrees' git dirs (writable), git's control files (never),
-the hidden services' sockets, Linux's runtime dir, and the scratch
+the hidden services' sockets, Linux's runtime dir, the scratch
 directories' base. `sandboxplan` works from the file alone, never
 from the run's environment, which carried exports steer: rules for
 writes and reads, matched last to first in three tiers (the mode's
@@ -202,6 +202,28 @@ says the sandbox did not start, and probes again. No
 pids stay the host's, for `$$`, pkill and stops. If bwrap cannot
 exec, the host exits 126 with the marker left, never Landlock in
 place, which the engine would not know held less.
+
+Host shells run sandboxed the same way, by `prospero --sandbox
+--guard G [--state S] [--loader NAME=VALUE]... -- PROG ARG...` around
+the shell's own argv (`sandboxargv`, through the reaper as any
+command). `sbconfine`, which bash (builtin)'s host shares, decodes
+nothing itself: given the guard, it builds the plan, moves TMPDIR,
+makes the plan's folders, and applies Seatbelt or Landlock in place,
+the fence inside bwrap, or the re-exec under bwrap (`--sandbox
+--confined --state-fd N --guard /proc/self/fd/M ... -- PROG ...`: the
+inner host reads the guard the outer one opened, as the engine
+rewrites the file for the session's next run). Then the host sets the
+`--loader` variables, which the engine moved there from the run's
+environment (`sandboxloader`: so a library the agent wrote where
+`LD_LIBRARY_PATH` looks never loads into an unconfined Prospero),
+unblocks every signal (a mask survives
+execve), and execs the shell, which keeps the pid the reaper knows.
+The state file exists only under bwrap, for the marker, and is removed
+after the run. An unreadable guard, one naming no sandbox, or a
+failure to confine prints "the sandbox did not start" and exits 126; a
+missing program exits 127. Under bwrap, a TERM that comes after the
+outer host blocks it and before bwrap forks stays pending in bwrap's
+own process, so that stop waits for the kill.
 
 `sandboxlandlock` walks the plan into Landlock rules: a folder whose
 verdict is the same throughout gets one rule; otherwise only READ_DIR

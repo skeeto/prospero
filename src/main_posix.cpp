@@ -121,9 +121,7 @@ static SbSpi sbspi()
     return r;
 }
 
-// The Linux sandbox lives beside bash (builtin)'s host: only in a build
-// with it, never in an engine without (PROSPERO_UNABASHED=0)
-#if defined(__linux__) && PROSPERO_UNABASHED
+#if defined(__linux__)
 #  define SB_LINUX 1
 #else
 #  define SB_LINUX 0
@@ -150,7 +148,7 @@ static SandboxProbe os_sandboxprobe(Os *os, Arena *a, Str bwrap)
     r = sbprobelinux(os, a, bwrap);
     #else
     (void)os; (void)a; (void)bwrap;
-    r.why = "no sandbox for bash (builtin) on this system, or in this build";
+    r.why = "no sandbox for commands on this system";
     #endif
     return r;
 }
@@ -224,7 +222,7 @@ static Str os_sandbox(Os *os, Arena *a, SandboxPlan *p)
     return sbapplylinux(os, a, p);
     #else
     (void)os; (void)a; (void)p;
-    return "no sandbox for bash (builtin) on this system, or in this build";
+    return "no sandbox for commands on this system";
     #endif
 }
 
@@ -654,7 +652,6 @@ static Dirent *os_list(Os *, Arena *a, Str path, b32 sockets)
         d->size   = (i64)st.st_size;
         d->mtime  = mtimems(&st);
         d->isdir  = S_ISDIR(st.st_mode);
-        d->issock = sock;
         d->next  = head;
         head = d;
     }
@@ -926,6 +923,11 @@ static Str os_getenv(Os *, Arena *a, Str name)
     Str r = {(u8 *)v, 0};
     while (r.data[r.len]) r.len++;
     return clone(a, r);  // non-null even when empty
+}
+
+static Str os_self(Os *os, Arena *a)
+{
+    return os->exe ? clone(a, Str{(u8 *)os->exe, (iz)__builtin_strlen(os->exe)}) : Str{};
 }
 
 static BashExe os_bash(Os *os, Arena *a)
@@ -5319,146 +5321,30 @@ static void crashtest(i32 argc, char **argv)
     }
 }
 
-// "bash (builtin)": `prospero --bash ...` (bashstate.cpp), the process
-// that runs one command in libunabashed, as the reaper's tool in place
-// of a host bash, so the reaper, spill, jobs and Stop are as for any
-// shell. Modeled on unabashed's tools/ubhost.c. Each program it starts
-// leads a session of its own, so the soft stop's TERM, which reaches
-// only this process, goes on to every one of them (UB_GROUP).
-#if PROSPERO_UNABASHED
-#include "unabashed.h"
-
-struct BashRun {
-    Arena     *perm;
-    b32        ended;  // the exit hook ran
-    Str        pwd;
-    Str        cwd;
-    Slice<Str> delta;  // the run's own export changes (ub_exit.delta)
-    b32        known;  // delta was reported
-    BashGuard *guard;  // --guard: what the script names is held to it
-    b32        own;    // the startup files read the user's own (bashguardown)
-    Os        *os;
-    Arena      scratch;  // the access hook's, carved apart from perm
-};
-
-static_assert(UB_VERSION >= 0x000a00, "ub_exit.delta, linger, UB_SYSROOT, UB_TERMINAL, job control, "
-              "ub_access.why, UB_LOUD");
-// bashguardclass's copy of the library's numbering
-static_assert((int)BASHG_UB_OPEN==(int)UB_OPEN && (int)BASHG_UB_STAT==(int)UB_STAT &&
-              (int)BASHG_UB_READLINK==(int)UB_READLINK && (int)BASHG_UB_LIST==(int)UB_LIST &&
-              (int)BASHG_UB_TEMPFILE==(int)UB_TEMPFILE, "ub_access.op");
-static_assert((int)BASHG_UB_WRITES==(int)(UB_WRITE|UB_CREATE|UB_TRUNC|UB_APPEND), "ub_access.flags");
-static_assert((int)BASHG_WHY_REDIRECT==(int)UB_WHY_REDIRECT && (int)BASHG_WHY_SOURCE==(int)UB_WHY_SOURCE &&
-              (int)BASHG_WHY_SCRIPT==(int)UB_WHY_SCRIPT && (int)BASHG_WHY_COMMAND==(int)UB_WHY_COMMAND &&
-              (int)BASHG_WHY_CHDIR==(int)UB_WHY_CHDIR && (int)BASHG_WHY_GLOB==(int)UB_WHY_GLOB &&
-              (int)BASHG_WHY_COMPLETE==(int)UB_WHY_COMPLETE && (int)BASHG_WHY_CONFIG==(int)UB_WHY_CONFIG &&
-              (int)BASHG_WHY_STARTUP==(int)UB_STARTUP, "ub_access.why");
-
-static ub_os *bashos;
-static b32    bashterm;  // --term: the run has the terminal (UB_TERMINAL)
-
-// What the forwarder waits for: as ubhost's, every signal but those a
-// fault of the host's own raises (sent with kill, they kill it), and
-// SIGPIPE and SIGXFSZ, which the run raises on its own thread. On a
-// terminal, Linux's real-time signals too, as bash would get them.
-// SIGCHLD too, blocked everywhere: a forwarded one only wakes the run,
-// which on Linux then sees a foreground program's stop at once, where
-// it would otherwise look every 16 ms.
-static void bashwaitset(sigset_t *set)
-{
-    sigemptyset(set);
-    #if __linux__
-    if (bashterm) {
-        for (i32 sig = SIGRTMIN; sig <= SIGRTMAX; sig++) {
-            sigaddset(set, sig);
-        }
-    }
-    #endif
-    for (i32 sig = 1; sig < 32; sig++) {
-        switch (sig) {
-        case SIGKILL: case SIGSTOP:
-            continue;
-        #if !__linux__
-        case SIGILL: case SIGTRAP: case SIGBUS: case SIGFPE: case SIGSEGV:
-        case SIGSYS:
-            continue;
-        #endif
-        }
-        sigaddset(set, sig);
-    }
-}
-
-static void *bashforward(void *)
-{
-    sigset_t set;
-    bashwaitset(&set);
-    for (;;) {
-        i32 sig;
-        if (sigwait(&set, &sig)) continue;
-        // On a terminal every signal goes plainly, and at once: the
-        // kernel sent the terminal's ^C to the programs already, and a
-        // program dead of one waits (up to 250 ms) for this copy
-        b32 group = !bashterm && (sig==SIGTERM || sig==SIGINT || sig==SIGHUP);
-        ub_signal(bashos, sig | (group ? UB_GROUP : 0));
-    }
-    return 0;
-}
+// The OS sandbox's host side (sandbox.cpp has the plan): Linux's
+// backends, and `prospero --sandbox`, which confines itself and execs
+// a shell to run one of the agent's commands.
 
 static Str bashcstr(char const *s)
 {
     return s ? Str{(u8 *)s, (iz)__builtin_strlen(s)} : Str{};
 }
 
-// The exit hook, on the run's thread: copied only if it all fits, so
-// that it never fails partway.
-static void bashonexit(void *user, ub_exit const *e)
-{
-    BashRun *r   = (BashRun *)user;
-    Str      pwd = bashcstr(e->pwd);
-    Str      cwd = bashcstr(e->cwd);
-    iz       n   = 0;
-    iz       len = pwd.len + cwd.len + 64;
-    for (; e->delta && e->delta[n]; n++) {
-        len += bashcstr(e->delta[n]).len + (iz)sizeof(Str);
-    }
-    if (!fits(r->perm, len + (iz)sizeof(Str))) {
-        return;
-    }
-    r->pwd   = clone(r->perm, pwd);
-    r->cwd   = clone(r->perm, cwd);
-    r->known = e->delta != 0;
-    r->delta = {};
-    if (n) {
-        r->delta.data = alloc<Str>(r->perm, n);
-        r->delta.len  = r->delta.cap = n;
-        for (iz i = 0; i < n; i++) {
-            r->delta[i] = clone(r->perm, bashcstr(e->delta[i]));
-        }
-    }
-    r->ended = 1;
-}
-
 // A whole small file, or empty.
-// The access hook: each file the script names, held to the session's
-// guard (bashguard.cpp). The reason is copied as the hook returns.
-static int bashonaccess(void *user, ub_access const *acc, char const **reason)
+static Str bashslurp(Arena *a, Str path)
 {
-    static char why[256];
-    BashRun *run   = (BashRun *)user;
-    i32      op    = bashguardclass(acc->op, acc->flags, acc->why, run->own);
-    Str      path  = bashcstr(acc->path);
-    i32      r     = bashguardcheck(run->os, run->scratch, run->guard, op, path);
-    if (r == BASHG_ALLOW) {
-        return 0;
-    } else if (r == BASHG_QUIET) {
-        return -UB_EACCES;  // no reason: the glob passes it by
+    i32 fd = open(cstr(a, path), O_RDONLY|O_CLOEXEC);
+    if (fd < 0) return {};
+    Buf b(a, 1<<12);
+    for (;;) {
+        reserve(&b, 1<<12);
+        iz n = read(fd, b.data+b.len, (uz)(b.cap-b.len));
+        if (n < 0 && errno==EINTR) continue;
+        if (n <= 0) break;
+        b.len += n;
     }
-    Str text = bashguardwhy(r);
-    iz  n    = text.len<(iz)sizeof(why)-1 ? text.len : (iz)sizeof(why)-1;
-    __builtin_memcpy(why, text.data, (size_t)n);
-    why[n]  = 0;
-    *reason = why;
-    return -UB_EACCES;
+    close(fd);
+    return finish(&b);
 }
 
 #ifdef __linux__
@@ -5600,8 +5486,10 @@ static Str sbtrusted(Arena scratch, Str real)
 
 // Run argv, its output and errors captured, for at most ms: its exit
 // status, or -1 if it would not start, died by a signal, or ran out of
-// time (then killed, with its group).
-static i32 sbrun(Arena *a, char const **argv, i32 ms, Str *out)
+// time (then killed, with its group). Descriptor keep, if any, is
+// SBKEEP in it, open across its exec.
+enum { SBKEEP = 100 };
+static i32 sbrun(Arena *a, char const **argv, i32 ms, Str *out, i32 keep = -1)
 {
     *out = {};
     i32 pipefd[2];
@@ -5617,6 +5505,9 @@ static i32 sbrun(Arena *a, char const **argv, i32 ms, Str *out)
     posix_spawn_file_actions_adddup2(&fa, null, 0);
     posix_spawn_file_actions_adddup2(&fa, pipefd[1], 1);
     posix_spawn_file_actions_adddup2(&fa, pipefd[1], 2);
+    if (keep >= 0) {
+        posix_spawn_file_actions_adddup2(&fa, keep, SBKEEP);
+    }
     posix_spawnattr_t attr;
     childsignals(&attr, POSIX_SPAWN_SETPGROUP, 1);
     posix_spawnattr_setpgroup(&attr, 0);
@@ -5726,9 +5617,12 @@ static SandboxProbe sbprobelinux(Os *os, Arena *a, Str want)
     }
     if (version.len) {
         // On itself, as a run would: the base mounts, an empty /tmp, a
-        // masked file, and the fence inside
+        // masked file, and the fence inside. By descriptor, as a run
+        // runs it (sbbwrap), so this executable runs from anywhere,
+        // /tmp too, which the empty one hides
         Str fence = abi>=6 ? Str("scope") : abi>=2 ? Str("refer") : Str("pidns");
         Arena t = *a;
+        i32   self = open("/proc/self/exe", O_RDONLY|O_CLOEXEC);
         Slice<char const *> av = {};
         auto add = [&](char const *s) { av = push(&t, av, s); };
         add(cstr(&t, bwrap));
@@ -5746,13 +5640,17 @@ static SandboxProbe sbprobelinux(Os *os, Arena *a, Str want)
             add("--ro-bind"); add("/dev/null"); add("/etc/hostname");
         }
         add("--");
-        add(cstr(&t, exe));
+        add(self>=0 ? "/proc/self/fd/100" : cstr(&t, exe));
+        static_assert(SBKEEP == 100);
         add("--sandbox-selftest");
         add(cstr(&t, fence));
         add(host ? "hostname" : "-");
         add(0);
         Str out = {};
-        i32 rc  = sbrun(&t, av.data, 10000, &out);
+        i32 rc  = sbrun(&t, av.data, 10000, &out, self);
+        if (self >= 0) {
+            close(self);
+        }
         if (rc==0 && trim(out)=="ok") {
             r.backend = SANDBOX_BWRAP;
             Buf b(a, 128);
@@ -5785,15 +5683,16 @@ static SandboxProbe sbprobelinux(Os *os, Arena *a, Str want)
 }
 
 // Run this host again inside bwrap, confined by the plan's mounts:
-// never returns but to say why not. The inner host (--confined) gets
+// never returns but to say why not. The inner host, the same mode
+// (--bash or --sandbox) with --confined, then rest, gets
 // this executable by descriptor, as it is now, the state file by
 // descriptor too, as the folder holding it is not writable in there,
 // with a marker the inner host clears once its fence is on (so the
 // engine learns of a sandbox that never started), and TERM, INT and HUP
 // blocked, never lost while it starts: bwrap's own process outlives a
 // stop sent to the group, which the inner host passes on.
-static Str sbbwrap(Os *os, Arena *a, SandboxPlan *p, BashArgs *ba, i32 argc, char **argv,
-                   char const **envp, i32 statefd)
+static Str sbbwrap(Os *os, Arena *a, SandboxPlan *p, char const *mode,
+                   Slice<char const *> rest, char const **envp, i32 statefd)
 {
     SbDetail d = sbdetail(p->detail);
     if (!d.bwrap.len) {
@@ -5844,20 +5743,14 @@ static Str sbbwrap(Os *os, Arena *a, SandboxPlan *p, BashArgs *ba, i32 argc, cha
     }
     av = push(a, av, (char const *)"--");
     av = push(a, av, (char const *)cstr(a, concat(a, "/proc/self/fd/", bashcstr(num(exe)))));
-    av = push(a, av, (char const *)"--bash");
+    av = push(a, av, mode);
     av = push(a, av, (char const *)"--confined");
     if (statefd >= 0) {
         av = push(a, av, (char const *)"--state-fd");
         av = push(a, av, (char const *)num(statefd));
     }
-    if (ba->carry.len) {
-        av = push(a, av, (char const *)"--carry");
-        av = push(a, av, (char const *)cstr(a, ba->carry));
-    }
-    av = push(a, av, (char const *)"--guard");
-    av = push(a, av, (char const *)cstr(a, ba->guard));
-    for (i32 i = ba->rest; i < argc; i++) {
-        av = push(a, av, (char const *)argv[i]);
+    for (iz i = 0; i < rest.len; i++) {
+        av = push(a, av, rest[i]);
     }
     av = push(a, av, (char const *)0);
 
@@ -5939,6 +5832,341 @@ static Str sbapplylinux(Os *os, Arena *a, SandboxPlan *p)
 }
 #endif
 
+// Confine this process, and all it will start, by the guard's sandbox,
+// with this the only thread: Seatbelt or Landlock in place; or under
+// bwrap, this host started again inside it (sbbwrap: mode --confined,
+// statefd, then rest), with the environment outer, which holds nothing
+// that steers the loader; or inside bwrap (confined), the fence. First
+// a TMPDIR programs could not write moves into scratch, in *env. A
+// failure after a good probe means a bug or a crafted path: the caller
+// must never run unconfined, as only the engine chooses to (mode = off).
+// Returns why not, or empty once confined.
+static Str sbconfine(Os *os, Arena *a, BashGuard *guard, Slice<Str> *env, b32 confined,
+                     i32 statefd, char const *mode, Slice<char const *> rest,
+                     char const **outer)
+{
+    SandboxPlan sp = sandboxplan(a, guard, 0);
+    for (iz i = 0; !confined && i < sp.mkdirs.len; i++) {
+        os_mkdirs(os, *a, sp.mkdirs[i]);
+    }
+    Str tmp  = envget(*env, "TMPDIR", 0);
+    Str real = tmp.len && tmp[0]=='/' ? os_realpath(os, a, tmp) : Str{};
+    if (sp.tmpdir.len && (!real.len || !sandboxallows(&sp, real, 1))) {
+        *env = envset(a, *env, "TMPDIR", sp.tmpdir, 0);
+    }
+
+    Str why = {};
+    if (guard->sbfail) {
+        why = "the test asked it to fail (PROSPERO_TEST_SANDBOX)";
+    } else if (confined) {
+        // Inside bwrap, which the outer host started: the fence
+        #ifdef __linux__
+        why = llfence(*a, sbdetail(guard->sbdetail).fence);
+        #else
+        why = "--confined is for Linux";
+        #endif
+    #ifdef __linux__
+    } else if (sp.backend == SANDBOX_BWRAP) {
+        // Returns only if bwrap would not start: the marker stays, so
+        // the engine says so and probes again (never Landlock here,
+        // which the engine would not know held less)
+        why = sbbwrap(os, a, &sp, mode, rest, outer, statefd);
+    #endif
+    } else {
+        (void)mode; (void)rest; (void)outer;
+        why = os_sandbox(os, a, &sp);
+    }
+    if (why.len) {
+        return why;
+    }
+    #ifdef __linux__
+    // Programs share this host's uid and domain: not dumpable, its
+    // /proc/PID/fd (the state file, opened outside) is root's. Each
+    // program is dumpable again at its execve.
+    prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
+    #endif
+    if (confined && statefd>=0) {
+        // Started: the outer host's marker, gone
+        if (ftruncate(statefd, 0)) {}
+        lseek(statefd, 0, SEEK_SET);
+    }
+    return {};
+}
+
+// An environment without what steers the loader (sandboxloader).
+static Slice<Str> sbouter(Arena *a, Slice<Str> env)
+{
+    Slice<Str> r = {};
+    for (iz i = 0; i < env.len; i++) {
+        if (!sandboxloader(cut(env[i], '=').head)) {
+            r = push(a, r, env[i]);
+        }
+    }
+    return r;
+}
+
+static char const **sbenvp(Arena *a, Slice<Str> env)
+{
+    char const **r = alloc<char const *>(a, env.len+1);
+    for (iz i = 0; i < env.len; i++) {
+        r[i] = cstr(a, env[i]);
+    }
+    return r;
+}
+
+// `prospero --sandbox ...` (bashstate.cpp): confined, then the shell,
+// exec'd in this process, so that pids, stops and jobs are as for any
+// shell the reaper starts (bwrap adds its own process). Never runs it
+// unconfined: a guard it cannot read, or one with no sandbox, refuses.
+[[noreturn]] static void sandboxhost(i32 argc, char **argv)
+{
+    Os      os  = {};
+    Region *reg = os_reserve(&os, (iz)1<<28);
+    if (!reg) {
+        writeall(2, "prospero: out of memory\n");
+        _exit(2);
+    }
+    Arena a = newarena(reg);
+
+    Str *args = alloc<Str>(&a, argc);
+    for (i32 i = 0; i < argc; i++) {
+        args[i] = bashcstr(argv[i]);
+    }
+    SandboxArgs sa = sandboxargs(&a, args, argc, 1);
+    if (!sa.ok) {
+        writeall(2, "prospero: --sandbox: ");
+        writeall(2, sa.err);
+        writeall(2, "\n");
+        _exit(2);
+    }
+    // Nothing inherited past stdio reaches the shell: bwrap's descriptor
+    // of this executable, the state file
+    for (i32 fd = 3; fd < 1024; fd++) {
+        i32 fl = fcntl(fd, F_GETFD);
+        if (fl >= 0) fcntl(fd, F_SETFD, fl|FD_CLOEXEC);
+    }
+    auto fail = [](Str why) {
+        writeall(2, "prospero: the sandbox did not start: ");
+        writeall(2, why);
+        writeall(2, "; [sandbox] mode = off runs commands unsandboxed\n");
+        _exit(126);
+    };
+
+#if defined(__linux__)
+    // bwrap's inner host reads the guard this one read, by descriptor:
+    // the engine rewrites the file for the session's next run
+    i32 gfd = open(cstr(&a, sa.guard), O_RDONLY|O_CLOEXEC);
+    if (gfd >= 0) {
+        Buf b(&a, 32);
+        print(&b, "/proc/self/fd/");
+        print(&b, (i64)gfd);
+        sa.guard = finish(&b);
+    }
+#endif
+    BashGuard guard = bashguarddecode(&a, bashslurp(&a, sa.guard));
+    if (!guard.ok) {
+        fail("its guard file is missing or bad");
+    } else if (guard.sandbox == SANDBOX_OFF) {
+        fail("its guard file names no sandbox");
+    }
+#if defined(__linux__)
+    if (gfd>=0 && guard.sandbox==SANDBOX_BWRAP && !sa.confined) {
+        fcntl(gfd, F_SETFD, 0);  // into bwrap, closed at the shell's exec
+    }
+#endif
+
+    Slice<Str> env = {};
+    for (char **e = environ; *e; e++) {
+        env = push(&a, env, bashcstr(*e));
+    }
+    env = sbouter(&a, env);
+    char const **outer = sbenvp(&a, env);
+
+    i32 statefd = -1;
+    if (sa.state.len) {
+        statefd = open(cstr(&a, sa.state), O_WRONLY|O_CREAT|O_CLOEXEC|O_NOFOLLOW, 0600);
+    } else if (sa.confined && sa.statefd>=0) {
+        statefd = sa.statefd;
+    }
+
+    Slice<char const *> rest = {};
+    rest = push(&a, rest, (char const *)"--guard");
+    rest = push(&a, rest, (char const *)cstr(&a, sa.guard));
+    for (iz i = 0; i < sa.loader.len; i++) {
+        rest = push(&a, rest, (char const *)"--loader");
+        rest = push(&a, rest, (char const *)cstr(&a, sa.loader[i]));
+    }
+    rest = push(&a, rest, (char const *)"--");
+    for (i32 i = sa.rest; i < argc; i++) {
+        rest = push(&a, rest, (char const *)argv[i]);
+    }
+    Str why = sbconfine(&os, &a, &guard, &env, sa.confined, statefd, "--sandbox",
+                        rest, outer);
+    if (why.len) {
+        fail(why);
+    }
+    if (statefd >= 0) {
+        close(statefd);
+    }
+
+    // Confined: the loader's variables now load only into the shell
+    for (iz i = 0; i < sa.loader.len; i++) {
+        Cut c = cut(sa.loader[i], '=');
+        env = envset(&a, env, c.head, c.tail, 0);
+    }
+    environ = (char **)sbenvp(&a, env);
+
+    // A mask survives execve, and bwrap's outer host blocked the stops
+    sigset_t none;
+    sigemptyset(&none);
+    sigprocmask(SIG_SETMASK, &none, 0);
+    execvp(argv[sa.rest], argv+sa.rest);
+    i32  err = errno;
+    char ebuf[128] = {};
+    writeall(2, "prospero: ");
+    writeall(2, bashcstr(argv[sa.rest]));
+    writeall(2, ": ");
+    writeall(2, bashcstr(errtext(err, ebuf, strerror_r(err, ebuf, sizeof(ebuf)))));
+    writeall(2, "\n");
+    _exit(err==ENOENT ? 127 : 126);
+}
+
+// "bash (builtin)": `prospero --bash ...` (bashstate.cpp), the process
+// that runs one command in libunabashed, as the reaper's tool in place
+// of a host bash, so the reaper, spill, jobs and Stop are as for any
+// shell. Modeled on unabashed's tools/ubhost.c. Each program it starts
+// leads a session of its own, so the soft stop's TERM, which reaches
+// only this process, goes on to every one of them (UB_GROUP).
+#if PROSPERO_UNABASHED
+#include "unabashed.h"
+
+struct BashRun {
+    Arena     *perm;
+    b32        ended;  // the exit hook ran
+    Str        pwd;
+    Str        cwd;
+    Slice<Str> delta;  // the run's own export changes (ub_exit.delta)
+    b32        known;  // delta was reported
+    BashGuard *guard;  // --guard: what the script names is held to it
+    b32        own;    // the startup files read the user's own (bashguardown)
+    Os        *os;
+    Arena      scratch;  // the access hook's, carved apart from perm
+};
+
+static_assert(UB_VERSION >= 0x000a00, "ub_exit.delta, linger, UB_SYSROOT, UB_TERMINAL, job control, "
+              "ub_access.why, UB_LOUD");
+// bashguardclass's copy of the library's numbering
+static_assert((int)BASHG_UB_OPEN==(int)UB_OPEN && (int)BASHG_UB_STAT==(int)UB_STAT &&
+              (int)BASHG_UB_READLINK==(int)UB_READLINK && (int)BASHG_UB_LIST==(int)UB_LIST &&
+              (int)BASHG_UB_TEMPFILE==(int)UB_TEMPFILE, "ub_access.op");
+static_assert((int)BASHG_UB_WRITES==(int)(UB_WRITE|UB_CREATE|UB_TRUNC|UB_APPEND), "ub_access.flags");
+static_assert((int)BASHG_WHY_REDIRECT==(int)UB_WHY_REDIRECT && (int)BASHG_WHY_SOURCE==(int)UB_WHY_SOURCE &&
+              (int)BASHG_WHY_SCRIPT==(int)UB_WHY_SCRIPT && (int)BASHG_WHY_COMMAND==(int)UB_WHY_COMMAND &&
+              (int)BASHG_WHY_CHDIR==(int)UB_WHY_CHDIR && (int)BASHG_WHY_GLOB==(int)UB_WHY_GLOB &&
+              (int)BASHG_WHY_COMPLETE==(int)UB_WHY_COMPLETE && (int)BASHG_WHY_CONFIG==(int)UB_WHY_CONFIG &&
+              (int)BASHG_WHY_STARTUP==(int)UB_STARTUP, "ub_access.why");
+
+static ub_os *bashos;
+static b32    bashterm;  // --term: the run has the terminal (UB_TERMINAL)
+
+// What the forwarder waits for: as ubhost's, every signal but those a
+// fault of the host's own raises (sent with kill, they kill it), and
+// SIGPIPE and SIGXFSZ, which the run raises on its own thread. On a
+// terminal, Linux's real-time signals too, as bash would get them.
+// SIGCHLD too, blocked everywhere: a forwarded one only wakes the run,
+// which on Linux then sees a foreground program's stop at once, where
+// it would otherwise look every 16 ms.
+static void bashwaitset(sigset_t *set)
+{
+    sigemptyset(set);
+    #if __linux__
+    if (bashterm) {
+        for (i32 sig = SIGRTMIN; sig <= SIGRTMAX; sig++) {
+            sigaddset(set, sig);
+        }
+    }
+    #endif
+    for (i32 sig = 1; sig < 32; sig++) {
+        switch (sig) {
+        case SIGKILL: case SIGSTOP:
+            continue;
+        #if !__linux__
+        case SIGILL: case SIGTRAP: case SIGBUS: case SIGFPE: case SIGSEGV:
+        case SIGSYS:
+            continue;
+        #endif
+        }
+        sigaddset(set, sig);
+    }
+}
+
+static void *bashforward(void *)
+{
+    sigset_t set;
+    bashwaitset(&set);
+    for (;;) {
+        i32 sig;
+        if (sigwait(&set, &sig)) continue;
+        // On a terminal every signal goes plainly, and at once: the
+        // kernel sent the terminal's ^C to the programs already, and a
+        // program dead of one waits (up to 250 ms) for this copy
+        b32 group = !bashterm && (sig==SIGTERM || sig==SIGINT || sig==SIGHUP);
+        ub_signal(bashos, sig | (group ? UB_GROUP : 0));
+    }
+    return 0;
+}
+
+// The exit hook, on the run's thread: copied only if it all fits, so
+// that it never fails partway.
+static void bashonexit(void *user, ub_exit const *e)
+{
+    BashRun *r   = (BashRun *)user;
+    Str      pwd = bashcstr(e->pwd);
+    Str      cwd = bashcstr(e->cwd);
+    iz       n   = 0;
+    iz       len = pwd.len + cwd.len + 64;
+    for (; e->delta && e->delta[n]; n++) {
+        len += bashcstr(e->delta[n]).len + (iz)sizeof(Str);
+    }
+    if (!fits(r->perm, len + (iz)sizeof(Str))) {
+        return;
+    }
+    r->pwd   = clone(r->perm, pwd);
+    r->cwd   = clone(r->perm, cwd);
+    r->known = e->delta != 0;
+    r->delta = {};
+    if (n) {
+        r->delta.data = alloc<Str>(r->perm, n);
+        r->delta.len  = r->delta.cap = n;
+        for (iz i = 0; i < n; i++) {
+            r->delta[i] = clone(r->perm, bashcstr(e->delta[i]));
+        }
+    }
+    r->ended = 1;
+}
+
+// The access hook: each file the script names, held to the session's
+// guard (bashguard.cpp). The reason is copied as the hook returns.
+static int bashonaccess(void *user, ub_access const *acc, char const **reason)
+{
+    static char why[256];
+    BashRun *run   = (BashRun *)user;
+    i32      op    = bashguardclass(acc->op, acc->flags, acc->why, run->own);
+    Str      path  = bashcstr(acc->path);
+    i32      r     = bashguardcheck(run->os, run->scratch, run->guard, op, path);
+    if (r == BASHG_ALLOW) {
+        return 0;
+    } else if (r == BASHG_QUIET) {
+        return -UB_EACCES;  // no reason: the glob passes it by
+    }
+    Str text = bashguardwhy(r);
+    iz  n    = text.len<(iz)sizeof(why)-1 ? text.len : (iz)sizeof(why)-1;
+    __builtin_memcpy(why, text.data, (size_t)n);
+    why[n]  = 0;
+    *reason = why;
+    return -UB_EACCES;
+}
+
 // The spawn hook, sandboxed: a program that changes privileges, which
 // no sandbox lets run (no setuid), refused by name with a reason that
 // says so, rather than the system's bare "Operation not permitted".
@@ -5957,22 +6185,6 @@ static int bashonspawn(void *, ub_spawn *sp)
         }
     }
     return 0;
-}
-
-static Str bashslurp(Arena *a, Str path)
-{
-    i32 fd = open(cstr(a, path), O_RDONLY|O_CLOEXEC);
-    if (fd < 0) return {};
-    Buf b(a, 1<<12);
-    for (;;) {
-        reserve(&b, 1<<12);
-        iz n = read(fd, b.data+b.len, (uz)(b.cap-b.len));
-        if (n < 0 && errno==EINTR) continue;
-        if (n <= 0) break;
-        b.len += n;
-    }
-    close(fd);
-    return finish(&b);
 }
 
 [[noreturn]] static void bashexit(i32 status)
@@ -6107,20 +6319,7 @@ static void bashnever(int) {}
     // never the run's carried exports, nor anything that has the loader
     // put code into bwrap, or this host before its fence (LD_PRELOAD, a
     // library in the workspace). The inner host applies the carry again.
-    Slice<Str> outer = {};
-    for (iz i = 0; i < env.len; i++) {
-        Str  name = cut(env[i], '=').head;
-        b32  bad  = startswith(name, "LD_");
-        Str  unsafe[] = {"GCONV_PATH", "GETCONF_DIR", "GLIBC_TUNABLES", "HOSTALIASES",
-                         "LOCALDOMAIN", "LOCPATH", "MALLOC_TRACE", "NIS_PATH", "NLSPATH",
-                         "RESOLV_HOST_CONF", "RES_OPTIONS"};
-        for (Str u : unsafe) {
-            bad |= name == u;
-        }
-        if (!bad) {
-            outer = push(&a, outer, env[i]);
-        }
-    }
+    Slice<Str> outer = sbouter(&a, env);
 
     BashState carry = {};
     if (ba.carry.len) {
@@ -6137,32 +6336,47 @@ static void bashnever(int) {}
             env = envdel(&a, env, "PWD", 0);
         }
     }
-    // The sandbox's plan (sandbox.cpp), from the guard alone, never from
-    // this environment, which carried exports steer. A TMPDIR programs
-    // could not write moves into scratch, in the inner host too (inside
-    // bwrap), which applied the carry again.
-    SandboxPlan sp    = {};
-    b32         boxed = guard.ok && guard.sandbox!=SANDBOX_OFF && !bashterm;
+    // The sandbox (sbconfine), from the guard alone, never from this
+    // environment, which carried exports steer. A TMPDIR programs could
+    // not write moves into scratch, in the inner host too (inside bwrap),
+    // which applied the carry again.
+    b32 boxed = guard.ok && guard.sandbox!=SANDBOX_OFF && !bashterm;
+
+    // The state file, opened before the sandbox, which may not let it be
+    // written: startshell removed the last one, and an empty one reads
+    // as none, as when the run does not end on its own
+    i32 statefd = -1;
+    if (ba.state.len) {
+        statefd = open(cstr(&a, ba.state), O_WRONLY|O_CREAT|O_CLOEXEC|O_NOFOLLOW, 0600);
+    } else if (ba.confined && ba.statefd>=0) {
+        statefd = ba.statefd;
+        fcntl(statefd, F_SETFD, FD_CLOEXEC);
+    }
+
+    // Confined from here on, with every program the run starts. Applied
+    // with this the only thread, before the library's and the forwarder's.
     if (boxed) {
-        sp = sandboxplan(&a, &guard, 0);
-        for (iz i = 0; !ba.confined && i < sp.mkdirs.len; i++) {
-            os_mkdirs(&os, a, sp.mkdirs[i]);
+        Slice<char const *> rest = {};
+        if (ba.carry.len) {
+            rest = push(&a, rest, (char const *)"--carry");
+            rest = push(&a, rest, (char const *)cstr(&a, ba.carry));
         }
-        Str tmp  = envget(env, "TMPDIR", 0);
-        Str real = tmp.len && tmp[0]=='/' ? os_realpath(&os, &a, tmp) : Str{};
-        if (sp.tmpdir.len && (!real.len || !sandboxallows(&sp, real, 1))) {
-            env = envset(&a, env, "TMPDIR", sp.tmpdir, 0);
+        rest = push(&a, rest, (char const *)"--guard");
+        rest = push(&a, rest, (char const *)cstr(&a, ba.guard));
+        for (i32 i = ba.rest; i < argc; i++) {
+            rest = push(&a, rest, (char const *)argv[i]);
+        }
+        Str why = sbconfine(&os, &a, &guard, &env, ba.confined, statefd, "--bash", rest,
+                            sbenvp(&a, outer));
+        if (why.len) {
+            writeall(2, "prospero: bash (builtin): the sandbox did not start: ");
+            writeall(2, why);
+            writeall(2, "; [sandbox] mode = off runs commands unsandboxed\n");
+            _exit(126);
         }
     }
 
-    char const **envp = alloc<char const *>(&a, env.len+1);
-    for (iz i = 0; i < env.len; i++) {
-        envp[i] = cstr(&a, env[i]);
-    }
-    char const **outerp = alloc<char const *>(&a, outer.len+1);
-    for (iz i = 0; i < outer.len; i++) {
-        outerp[i] = cstr(&a, outer[i]);
-    }
+    char const **envp = sbenvp(&a, env);
 
     i32 nargs = argc - ba.rest + 1;
     char const **bargv = alloc<char const *>(&a, nargs+1);
@@ -6205,63 +6419,6 @@ static void bashnever(int) {}
     cmd.pid    = getpid();
     cmd.ppid   = getppid();
     cmd.sigign = sigign;
-
-    // The state file, opened before the sandbox, which may not let it be
-    // written: startshell removed the last one, and an empty one reads
-    // as none, as when the run does not end on its own
-    i32 statefd = -1;
-    if (ba.state.len) {
-        statefd = open(cstr(&a, ba.state), O_WRONLY|O_CREAT|O_CLOEXEC|O_NOFOLLOW, 0600);
-    } else if (ba.confined && ba.statefd>=0) {
-        statefd = ba.statefd;
-        fcntl(statefd, F_SETFD, FD_CLOEXEC);
-    }
-
-    // Confined from here on, with every program the run starts. Applied
-    // with this the only thread, before the library's and the forwarder's.
-    // A failure after a good probe means a bug or a crafted path: never
-    // run unconfined, as only the engine chooses to (mode = off)
-    if (boxed) {
-        Str why = {};
-        if (guard.sbfail) {
-            why = "the test asked it to fail (PROSPERO_TEST_SANDBOX)";
-        } else if (ba.confined) {
-            // Inside bwrap, which the outer host started: the fence
-            #ifdef __linux__
-            why = llfence(a, sbdetail(guard.sbdetail).fence);
-            #else
-            why = "--confined is for Linux";
-            #endif
-        #ifdef __linux__
-        } else if (sp.backend == SANDBOX_BWRAP) {
-            // Returns only if bwrap would not start: the marker stays,
-            // so the engine says so and probes again (never Landlock
-            // here, which the engine would not know held less)
-            why = sbbwrap(&os, &a, &sp, &ba, argc, argv, outerp, statefd);
-        #endif
-        } else {
-            why = os_sandbox(&os, &a, &sp);
-        }
-        #ifdef __linux__
-        if (!why.len) {
-            // Programs share this host's uid and domain: not dumpable,
-            // its /proc/PID/fd (the state file, opened outside) is
-            // root's. Each program is dumpable again at its execve.
-            prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
-        }
-        #endif
-        if (!why.len && ba.confined && statefd>=0) {
-            // Started: the outer host's marker, gone
-            if (ftruncate(statefd, 0)) {}
-            lseek(statefd, 0, SEEK_SET);
-        }
-        if (why.len) {
-            writeall(2, "prospero: bash (builtin): the sandbox did not start: ");
-            writeall(2, why);
-            writeall(2, "; [sandbox] mode = off runs commands unsandboxed\n");
-            _exit(126);
-        }
-    }
 
     sigset_t set;
     bashwaitset(&set);
@@ -6418,6 +6575,8 @@ int main(int argc, char **argv)
         reap(argc, argv);
     } else if (argc>1 && !__builtin_strcmp(argv[1], "--bash")) {
         bashhost(argc, argv);
+    } else if (argc>1 && !__builtin_strcmp(argv[1], "--sandbox")) {
+        sandboxhost(argc, argv);
     #if SB_LINUX
     } else if (argc>1 && !__builtin_strcmp(argv[1], "--sandbox-selftest")) {
         sbselftest(argc, argv);

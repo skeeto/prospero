@@ -417,6 +417,8 @@ struct Job {
     i64   turn;      // the session's turn it began in
     i64   seen;      // its output's size at the agent's last job_output,
                      // or -1: polling, if no larger at the next
+    i32   sandbox;   // SANDBOX_*: the OS sandbox it runs in
+    i32   sbmode;    // BASHG_*: and the guard's mode then
 };
 
 // The original of a file the harness changed, kept as snap/<n> in the
@@ -1255,7 +1257,7 @@ struct Engine {
     i64         cfgwait[8];  // config.get {refresh} ids awaiting fetches
     i32         ncfgwait;
     Slice<Str>  tempdirs; // the system's (os_tempdirs), for [guard] temp
-    SandboxProbe sbprobe; // bash (builtin)'s sandbox (sandboxprobe)
+    SandboxProbe sbprobe; // the commands' sandbox (sandboxprobe)
     b32         sbprobed;
     Str         sbbwrap;   // [sandbox] bwrap, as the probe had it
     b32         sbtestfail; // PROSPERO_TEST_SANDBOX=fail
@@ -7451,34 +7453,41 @@ static Shell *callshell(Session *s, Args *args)
 // [sandbox] mode
 enum : i32 {
     SBMODE_AUTO,      // where the system has one
-    SBMODE_OFF,
-    SBMODE_REQUIRED,  // never unsandboxed: bash (builtin) refused instead
+    SBMODE_OFF,       // the default, for now
+    SBMODE_REQUIRED,  // never unsandboxed: commands refused instead
 };
 
 static i32           sandboxmode(Engine *);
 static SandboxProbe *sandboxprobe(Engine *);
 
 // Why a command may not run in shell sh under [sandbox] mode = required,
-// or null: bash (builtin) only sandboxed, and while it is the session's
-// shell, no other. A shell the user picked for the session runs as ever.
+// or null: commands run only sandboxed, in every shell, so with no
+// sandbox on this system, none runs.
 static Str shellunboxed(Session *s, Arena *a, Shell *sh)
 {
     Engine *e = s->e;
-    if (sandboxmode(e)!=SBMODE_REQUIRED || s->te.shell.kind!=SHELL_BUILTIN) {
+    if (sandboxmode(e) != SBMODE_REQUIRED) {
         return {};
-    } else if (sh->kind != SHELL_BUILTIN) {
-        return "Commands run only in bash (builtin), sandboxed, as the user's "
-               "[sandbox] mode = required says: leave shell out.";
     }
-    SandboxProbe *p = sandboxprobe(e);
-    if (p->backend != SANDBOX_OFF) {
+    SandboxProbe *p   = sandboxprobe(e);
+    Str           why = p->why;
+    if (p->backend!=SANDBOX_OFF && sh->kind==SHELL_BUILTIN && s->te.bash.exe.len) {
+        return {};
+    } else if (p->backend!=SANDBOX_OFF && sh->kind!=SHELL_BUILTIN && sh->path.len &&
+               s->e->te.self.len) {
         return {};
     }
     Buf b(a, 256);
     print(&b, "Commands cannot run: the user's [sandbox] mode = required runs "
-              "them only sandboxed, and this system has no sandbox (");
-    print(&b, p->why);
-    print(&b, "). Tell the user, and go on with the other tools.");
+              "them only sandboxed, and ");
+    if (p->backend == SANDBOX_OFF) {
+        print(&b, "this system has no sandbox (");
+        print(&b, why);
+        print(&b, ")");
+    } else {
+        print(&b, "this shell cannot run in it");
+    }
+    print(&b, ". Tell the user, and go on with the other tools.");
     return finish(&b);
 }
 
@@ -7581,7 +7590,7 @@ static Str shellstartdir(Session *s, Arena scratch, Shell *sh)
     return s->cwd;
 }
 
-// The OS sandbox around bash (builtin)'s runs (sandbox.cpp): what this
+// The OS sandbox around the agent's commands (sandbox.cpp): what this
 // system offers, and the guard file's fields for it.
 
 static Str gitdirat(Os *, Arena *, Str dir, b32 win);  // git.cpp
@@ -7590,7 +7599,7 @@ static Str gitline(Os *, Arena *, Str path);
 static i32 sandboxmode(Engine *e)
 {
     Str m = trim(cfgget(e->cfg, "sandbox", "", "mode", 0));
-    return m=="off" ? SBMODE_OFF : m=="required" ? SBMODE_REQUIRED : SBMODE_AUTO;
+    return m=="auto" ? SBMODE_AUTO : m=="required" ? SBMODE_REQUIRED : SBMODE_OFF;
 }
 
 // What the system offers (os_sandboxprobe), asked once, and again after
@@ -7663,10 +7672,20 @@ static Str sandboxwhy(SandboxProbe *p)
     return {};
 }
 
-// The backend bash (builtin)'s runs get now, or SANDBOX_OFF.
+// The backend the agent's commands get now, or SANDBOX_OFF.
 static i32 sandboxbackend(Engine *e)
 {
     return sandboxmode(e)==SBMODE_OFF ? SANDBOX_OFF : sandboxprobe(e)->backend;
+}
+
+// Whether a command in host shell sh runs sandboxed, by `prospero
+// --sandbox` around it (main_posix.cpp). bash (builtin)'s host confines
+// itself instead (carries).
+static b32 sandboxes(Session *s, Shell *sh)
+{
+    Engine *e = s->e;
+    return !HOST_WINDOWS && sh->path.len && sh->kind!=SHELL_BUILTIN &&
+           e->te.self.len && sandboxbackend(e)!=SANDBOX_OFF;
 }
 
 // An absolute path's real form, for the sandbox, which matches only
@@ -8139,7 +8158,8 @@ static void shgitcheck(Session *s, Arena scratch)
 }
 
 // The session's guard as bash (builtin) holds a run to it (bashguard.cpp),
-// written for each run to out/shell.guard (os_write replaces it whole,
+// with the sandbox's fields for any shell's run (sandbox.cpp), written for
+// each run to out/shell.guard (os_write replaces it whole,
 // as a run before may still read it). A run reads it as it starts, and so keeps
 // the guard of that moment. Its path, whether written or not: a run
 // that cannot read it refuses to start, never running unguarded.
@@ -8216,10 +8236,11 @@ static Str shellguardfile(Session *s, Arena *a)
     if (sb != SANDBOX_OFF) {
         sandboxguard(s, &t, &bg, sb);
     }
-    if (sb==SANDBOX_BWRAP && bg.mode==BASHG_PLAN && s->planfile.len &&
-        os_stat(os, t, s->planfile).type==STAT_MISSING) {
-        // bwrap opens only a path there is: the plan file, empty (which
-        // reads as no plan), for programs to write in plan mode
+    if ((sb==SANDBOX_BWRAP || sb==SANDBOX_LANDLOCK) && bg.mode==BASHG_PLAN &&
+        s->planfile.len && os_stat(os, t, s->planfile).type==STAT_MISSING) {
+        // bwrap mounts, and Landlock grants, only a path there is: the
+        // plan file, empty (which reads as no plan), for programs to
+        // write in plan mode
         os_mkdirs(os, t, parentdir(s->planfile));
         os_write(os, t, s->planfile, "");
     }
@@ -8239,7 +8260,11 @@ static Str shellguardfile(Session *s, Arena *a)
 }
 
 // How a command runs in a shell: its argv, environment and directory,
-// and for bash (builtin) a foreground one's state file.
+// and for bash (builtin), or a host shell sandboxed under bwrap, a
+// foreground one's state file. A sandboxed one runs inside `prospero
+// --sandbox`, its loader variables moved from its environment into
+// that host's arguments, which it sets only once confined: the guard
+// file is shared by the session's runs, never per run.
 static ShellCmd sessioncmd(Session *s, Arena *a, Shell *in, Str command,
                            Slice<Str> *env, Str *cwd, Str state = {})
 {
@@ -8247,6 +8272,25 @@ static ShellCmd sessioncmd(Session *s, Arena *a, Shell *in, Str command,
     *env = shellenvfor(s, a, &sh);
     *cwd = shellstartdir(s, *a, &sh);
     BuiltinRun run = {};
+    if (sandboxes(s, &sh)) {
+        Slice<Str> keep   = {};
+        Slice<Str> loader = {};
+        for (iz i = 0; i < env->len; i++) {
+            if (sandboxloader(cut((*env)[i], '=').head)) {
+                loader = push(a, loader, (*env)[i]);
+            } else {
+                keep = push(a, keep, (*env)[i]);
+            }
+        }
+        *env = keep;
+        Str      guard = shellguardfile(s, a);
+        ShellCmd sc    = shellcmd(a, &sh, s->te.windows, command);
+        if (sc.env.len) {
+            *env = push(a, *env, sc.env);
+        }
+        sc.argv = sandboxargv(a, s->e->te.self, guard, state, loader, sc.argv);
+        return sc;
+    }
     if (carries(s, &sh)) {
         run.exe   = s->te.bash.exe;
         run.carry = s->shenv.len ? join(a, s->dir, s->shenv) : Str{};
@@ -8549,6 +8593,24 @@ static Str jobnotice(Session *s, Arena *a, Job *j, i64 bytes)
     } else {
         print(&b, ".\n");
     }
+    if (j->sandbox!=SANDBOX_OFF && j->why==JOBEND_EXIT) {
+        // As a command's result says why the sandbox refused: only for a
+        // job that ended by itself, never one stopped
+        ShellEnd end = {};
+        end.code    = !j->signal ? j->code : -1;
+        end.sandbox = j->sandbox;
+        end.sbmode  = j->sbmode;
+        end.sbtold  = s->sbtold;
+        end.command = j->command;
+        iz at = b.len;
+        shellboxnote(&b, {}, tail, &end);
+        s->sbtold = end.sbtold;
+        if (b.len > at) {
+            // Its own line, as the output ends with one
+            __builtin_memmove(b.data+at, b.data+at+1, (uz)(b.len-at-1));
+            b.data[b.len-1] = '\n';
+        }
+    }
     Str git = shgitchanged(s, a);  // what the job's programs changed
     if (git.len) {
         print(&b, git);
@@ -8754,6 +8816,7 @@ static void startjob(Session *s, Arena scratch, Args *args)
     Str      spill = spillfile(s, scratch, c->id, &rel);
     Slice<Str> env = {};
     Str        cwd = {};
+    s->shbox = SANDBOX_OFF;
     ShellCmd   sc  = sessioncmd(s, &scratch, callshell(s, args), args->command, &env, &cwd);
     u64        id  = 0;
     Proc      *p   = spawncall(s, scratch, sc.argv, sc.cmdline, sc.holdin, env, cwd,
@@ -8770,6 +8833,8 @@ static void startjob(Session *s, Arena scratch, Args *args)
     }
     Job *j = newjob(s, scratch, c->id, args->command, args->desc, p, id,
                     spill, rel, os_ticks(e->os), timeout, 0);
+    j->sandbox = s->shbox;
+    j->sbmode  = s->shboxmode;
     Buf b(&scratch, 512);
     print(&b, "Started background job ");
     print(&b, j->n);
@@ -8822,6 +8887,13 @@ static void movetojob(Session *s, Arena scratch, b32 user)
                     s->procid, s->sh.spill, s->sh.rel, s->sh.start,
                     s->te.jobtimeout, 0);
     jobadopt(s, j);
+    j->sandbox = s->sh.sandbox;
+    j->sbmode  = s->sh.sbmode;
+    if (s->sh.state.len) {
+        // A job leaves no state, nor learns of bwrap's marker: the run
+        // started long since
+        os_remove(e->os, scratch, s->sh.state);
+    }
     s->proc   = 0;
     s->procid = 0;
     setstate(s, S_IDLE);
@@ -9017,8 +9089,10 @@ static b32 startshell(Session *s, Arena scratch, Args *args)
     sh.desc    = clone(&s->perm, args->desc);
     sh.spill   = spillfile(s, scratch, c->id, &sh.rel);
     sh.carried = carries(s, callshell(s, args));
-    if (sh.carried) {
-        // Beside the spill, out/ID.state, none left from before
+    b32 marker = sandboxes(s, callshell(s, args)) && sandboxbackend(e)==SANDBOX_BWRAP;
+    if (sh.carried || marker) {
+        // Beside the spill, out/ID.state, none left from before: bash
+        // (builtin)'s state, or where bwrap's marker says it never started
         sh.state = concat(&s->perm, cuttail(sh.spill, 4), ".state");
         os_remove(e->os, scratch, sh.state);
     }
@@ -9137,6 +9211,32 @@ static b32 onlysleeps(Str cmd)
     return num;
 }
 
+// What a state file holds when bwrap ended before the run inside it
+// began (main_posix.cpp, sbbwrap): the command never ran. Probe again
+// before the next.
+static void shpending(Session *s, Str data)
+{
+    if (data == "sandbox-pending") {
+        s->e->sbprobed = 0;
+        s->shnote = "[the sandbox (bubblewrap) did not start, so the command did "
+                    "not run: tell the user, whose [sandbox] mode = off would run "
+                    "commands unsandboxed]";
+    }
+}
+
+// After a sandboxed host shell's command: bwrap's marker, if it ended on
+// its own (own), then its state file, gone.
+static void shboxended(Session *s, Arena scratch, b32 own)
+{
+    Os *os    = s->e->os;
+    Str state = s->sh.state;
+    if (state.len) {
+        Read rd = own ? os_read(os, &scratch, state, 64) : Read{};
+        shpending(s, rd.data);
+        os_remove(os, scratch, state);
+    }
+}
+
 // After a bash (builtin) command: where the next one starts, from the
 // state it left if it ended on its own (own), else as before.
 static void shellended(Session *s, Arena scratch, b32 own, i32 code)
@@ -9147,14 +9247,7 @@ static void shellended(Session *s, Arena scratch, b32 own, i32 code)
     Read    rd    = own && state.len ? os_read(e->os, &scratch, state, 1<<24) : Read{};
     BashState st  = rd.data.data ? bashstatedecode(&scratch, rd.data) : BashState{};
     Str     start = s->sh.startdir;
-    if (rd.data == "sandbox-pending") {
-        // bwrap ended before the run inside it began (main_posix.cpp,
-        // sbbwrap): the command never ran. Probe again before the next.
-        e->sbprobed = 0;
-        s->shnote = "[the sandbox (bubblewrap) did not start, so the command did "
-                    "not run: tell the user, whose [sandbox] mode = off would run "
-                    "commands unsandboxed]";
-    }
+    shpending(s, rd.data);
     if (!st.ok) {
         // None: a start that failed, as the reaper's chdir (126), resets
         // only if the directory now could not be started in
@@ -9256,6 +9349,7 @@ static void finishshell(Session *s, Arena scratch, b32 cancelled, b32 stopped = 
     end.sandbox   = s->sh.sandbox;
     end.sbmode    = s->sh.sbmode;
     end.sbtold    = s->sbtold;
+    end.command   = s->sh.command;
     ToolOut o = shellresult(e->os, &scratch, s->sh.spill, &end);
     s->sbtold = end.sbtold;
     if (s->sh.cmd && s->sh.writes.len && !cancelled) {
@@ -9275,10 +9369,13 @@ static void finishshell(Session *s, Arena scratch, b32 cancelled, b32 stopped = 
                  stopped      ? Str("stopped")   :
                  end.timedout ? Str("timeout")   :
                  o.ok         ? Str("ok")        : Str("error");
+    b32 own = !cancelled && !stopped && !end.timedout && !end.signal && end.code>=0;
     if (s->sh.carried) {
-        b32 own = !cancelled && !stopped && !end.timedout && !end.signal &&
-                  end.code>=0;
         shellended(s, scratch, own, end.code);
+    } else {
+        shboxended(s, scratch, own);
+    }
+    if (s->sh.carried || s->sh.sandbox!=SANDBOX_OFF) {
         shgitcheck(s, scratch);
     }
     toolend(s, scratch, status, o.text, end.code,
@@ -21036,7 +21133,7 @@ static void jobconf(Session *s)
     s->te.jobmax     = max;
     s->te.jobtimeout = dft<1 ? 1 : dft>max ? max : dft;
     s->te.resume     = parseint(trim(cfgget(cfg, "tools", "", "auto_resume", 0))).val != 0;
-    s->te.sandbox    = s->te.bash.exe.len ? sandboxbackend(s->e) : SANDBOX_OFF;
+    s->te.sandbox    = s->e->te.self.len ? sandboxbackend(s->e) : SANDBOX_OFF;
 }
 
 // Discover the session's instruction files, unless its log told which
@@ -27157,10 +27254,28 @@ static void cmdshellenv(Engine *e, Arena scratch, i64 id, Json *j)
 }
 
 // One shell of a shells reply, found or not.
-// A shell for the shells reply. bash (builtin) says how its programs
-// run: "sandbox" {backend (off for none), mode, why there is none or
-// why Landlock stands in for bwrap}; under
-// [sandbox] mode = required with none, it is not ok.
+// "sandbox": {backend (off for none), mode, why there is none or why
+// Landlock stands in for bwrap}, how the agent's commands run. With mode
+// off, never probed (on Linux the probe runs bwrap). The backend.
+static i32 putsandbox(Engine *e, JsonOut *w)
+{
+    i32           mode = sandboxmode(e);
+    SandboxProbe *p    = mode==SBMODE_OFF ? 0 : sandboxprobe(e);
+    i32           sb   = p ? p->backend : SANDBOX_OFF;
+    putkey(w, "sandbox");
+    putobject(w);
+    putstrkey(w, "backend", sandboxnames[sb]);
+    putstrkey(w, "mode", mode==SBMODE_OFF ? Str("off") :
+                         mode==SBMODE_REQUIRED ? Str("required") : Str("auto"));
+    if (p && sandboxwhy(p).len) {
+        putstrkey(w, "why", sandboxwhy(p));
+    }
+    putend(w);
+    return sb;
+}
+
+// A shell for the shells reply, with how its commands run (putsandbox);
+// under [sandbox] mode = required with none, it is not ok.
 static void putshell(Engine *e, JsonOut *w, Str name, Shell *sh, Str err)
 {
     b32 ok = sh->path.len > 0;
@@ -27173,21 +27288,15 @@ static void putshell(Engine *e, JsonOut *w, Str name, Shell *sh, Str err)
     if (sh->path.len && sh->kind==SHELL_BUILTIN) {
         putkey(w, "exports");  // they carry, not only cd
         putbool(w, sh->exports);
-        i32           mode = sandboxmode(e);
-        SandboxProbe *p    = sandboxprobe(e);
-        i32           sb   = mode==SBMODE_OFF ? SANDBOX_OFF : p->backend;
-        putkey(w, "sandbox");
-        putobject(w);
-        putstrkey(w, "backend", sandboxnames[sb]);
-        putstrkey(w, "mode", mode==SBMODE_OFF ? Str("off") :
-                             mode==SBMODE_REQUIRED ? Str("required") : Str("auto"));
-        if (mode!=SBMODE_OFF && sandboxwhy(p).len) {
-            putstrkey(w, "why", sandboxwhy(p));
-        }
-        putend(w);
-        if (sb==SANDBOX_OFF && mode==SBMODE_REQUIRED) {
+    }
+    if (sh->path.len) {
+        i32  sb   = putsandbox(e, w);
+        b32  can  = sh->kind==SHELL_BUILTIN ? e->te.bash.exe.len>0 : e->te.self.len>0;
+        if ((sb==SANDBOX_OFF || !can) && sandboxmode(e)==SBMODE_REQUIRED) {
             ok  = 0;
-            err = "[sandbox] mode = required, but this system has no sandbox";
+            err = sb==SANDBOX_OFF
+                ? Str("[sandbox] mode = required, but this system has no sandbox")
+                : Str("[sandbox] mode = required, but this shell cannot run in it");
         }
     }
     if (sh->desc.len) {
@@ -27292,25 +27401,8 @@ static void cmdgrants(Engine *e, Session *s, Arena scratch, i64 id)
     putintkey(&w.json, "id", id);
     putintkey(&w.json, "ok", 1);
 
-    // How bash (builtin)'s programs run (sandbox.cpp), when it is the
-    // session's shell or one it may name
-    b32 builtin = s->te.shell.kind == SHELL_BUILTIN;
-    for (iz i = 0; i < s->te.shells.len; i++) {
-        builtin |= s->te.shells[i].kind == SHELL_BUILTIN;
-    }
-    if (builtin && s->te.bash.exe.len) {
-        i32           mode = sandboxmode(e);
-        SandboxProbe *p    = sandboxprobe(e);
-        putkey(&w.json, "sandbox");
-        putobject(&w.json);
-        putstrkey(&w.json, "backend", sandboxnames[mode==SBMODE_OFF ? SANDBOX_OFF : p->backend]);
-        putstrkey(&w.json, "mode", mode==SBMODE_OFF ? Str("off") :
-                                   mode==SBMODE_REQUIRED ? Str("required") : Str("auto"));
-        if (mode!=SBMODE_OFF && sandboxwhy(p).len) {
-            putstrkey(&w.json, "why", sandboxwhy(p));
-        }
-        putend(&w.json);
-    }
+    // How the agent's commands run (sandbox.cpp)
+    putsandbox(e, &w.json);
 
     putkey(&w.json, "roots");
     putarray(&w.json);
@@ -31153,6 +31245,7 @@ static Engine *newengine(Os *os, Arena *perm, Config *cfg, Str statedir,
     e->te.windows = HOST_WINDOWS;
     e->te.exe     = exe;
     e->te.bash    = os_bash(os, &e->perm);
+    e->te.self    = os_self(os, &e->perm);
     e->te.shell   = defaultshell(e, &e->perm, scratch, HOST_WINDOWS, 0);
     e->te.rg    = findrg(e, &e->perm, newarena(e->scratch));
     // The user's own instructions, next to the configuration

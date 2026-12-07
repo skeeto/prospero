@@ -419,14 +419,15 @@ sessions do without it.
 
 ## The sandbox
 
-`[sandbox]` sets the system's sandbox around bash (builtin)'s
-commands and every program they start: Seatbelt on macOS; on Linux
-bubblewrap if it works, else Landlock (ABI 2 or later); none on
-Windows, where `required` refuses bash (builtin)'s commands. Only the
-user's own file may set it, never an included one.
+`[sandbox]` sets the system's sandbox around the agent's commands, in
+every shell, foreground and background, and every program they start:
+Seatbelt on macOS; on Linux bubblewrap if it works, else Landlock (ABI
+2 or later); none on Windows, where `required` refuses every command.
+It is off by default, for now. Only the user's own file may set it,
+never an included one.
 
     [sandbox]
-    mode     = auto          ; off, or required
+    mode     = auto          ; off (the default), or required
     writable = ~/.ccache     ; more folders programs may write
     services = docker        ; docker, tmux, display, editors, dbus
     bwrap    = /opt/bin/bwrap ; Linux: if not /usr/bin/bwrap or /bin/bwrap
@@ -450,15 +451,22 @@ kitty, wezterm) are hidden unless `services` names them. setuid
 programs, sudo among them, fail in every mode; `mode = off` is for a
 machine where the agent needs them. A sandbox that fails to start
 fails the command (exit 126), in `auto` as in `required`: only the
-configuration chooses to run unsandboxed. `required` refuses bash
-(builtin)'s commands where there is none, and other shells' while bash
-(builtin) is the session's shell.
+configuration chooses to run unsandboxed. `required` refuses every
+command where there is none. A shell runs inside `prospero --sandbox`,
+which confines itself, then execs the shell, so its process is the
+shell's (under bwrap, bwrap's own runs beside it); variables that
+steer the loader (`LD_*`, `DYLD_*`, glibc's) reach only the shell,
+set once it is confined. Each command still starts in the working
+directory. A shell's startup files that write outside the workspace
+fail with every command (a login profile, fish's `fish_variables`).
 
-Not sandboxed: other shells, Terminal tabs, commands (`[command
-NAME]`), grep and glob, the reaper and the engine. Gaps: repositories
-a command creates, services on TCP ports, caches your own builds read
-later, persistence in Bypass (shell startup files, LaunchAgents), and
-hard links made before the sandbox.
+Not sandboxed: Terminal tabs and their Run blocks, commands
+(`[command NAME]`), evals' task commands, grep and glob, the reaper and
+the engine. Gaps: repositories a command creates, services on TCP
+ports, caches your own builds read later, persistence in Bypass (shell
+startup files, LaunchAgents), and hard links made before the sandbox.
+Under bwrap, a stop in a run's first few milliseconds waits for the
+kill at the end of `stop_grace`.
 
 On Linux, Prospero checks bubblewrap once per engine (and again when
 `[sandbox] bwrap` changes or a run's sandbox did not start): it must be
@@ -477,8 +485,9 @@ the run's own; before 6.12, X11 and buses on abstract sockets stay
 reachable. If bwrap then fails to start, the command does not run,
 and Prospero checks again. It costs about 15 ms a run. Without a
 working bubblewrap, Landlock applies in place, holding less: denies,
-holes and git's control files inside writable folders fall to bash
-(builtin)'s checks, sockets stay reachable by path, the names inside
+holes and git's control files inside writable folders are not held
+(but by bash (builtin)'s checks; a change to git's is reported), sockets
+stay reachable by path, Prospero's own among them, the names inside
 hidden folders show, files made during a run right beside Prospero's
 state or a key file read denied until the next run, and in Bypass
 only reads are held; before ABI 3 (kernel 6.2) `truncate` by path is

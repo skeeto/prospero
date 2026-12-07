@@ -1136,6 +1136,11 @@ static Str os_getenv(Os *, Arena *a, Str name)
     }
 }
 
+static Str os_self(Os *, Arena *)
+{
+    return {};  // no sandbox (D3)
+}
+
 static BashExe os_bash(Os *os, Arena *a)
 {
     BashExe r = {};

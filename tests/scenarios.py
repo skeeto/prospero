@@ -3904,9 +3904,9 @@ def builtinon(h):
     return sh
 
 
-def bish(t, h, sid, cmd, timeout=30):
-    """A turn of one shell call, as sc_builtin_say makes of "sh: CMD"
-    (CMD a dict: the call's arguments), and that call's tool.end."""
+def shcall(t, h, sid, cmd, timeout=30):
+    """A turn of one shell call, as sc_say makes of "sh: CMD" (CMD a
+    dict: the call's arguments), and that call's tool.end."""
     done = len(h.all("turn.end", sid))
     calls = len(h.all("tool.end", sid))
     text = cmd if isinstance(cmd, str) else json.dumps(cmd)
@@ -3915,6 +3915,9 @@ def bish(t, h, sid, cmd, timeout=30):
     ends = h.all("tool.end", sid)
     t.check(len(ends) == calls + 1, f"one call for {text!r}: {ends[calls:]}")
     return ends[-1]
+
+
+bish = shcall
 
 
 def sbhost(t, env=None):
@@ -3933,7 +3936,9 @@ def sbhost(t, env=None):
         backend = r.stdout.split(" ", 1)[0].split(":", 1)[0]
         m = re.search(r"landlock=(\d+)", r.stdout)
         t.llabi = int(m.group(1)) if m else 0
-        test = (env or {}).get("PROSPERO_TEST_SANDBOX", "")
+        # A scenario's own, else the whole run's (the engines inherit it)
+        test = ((env or {}).get("PROSPERO_TEST_SANDBOX") or
+                os.environ.get("PROSPERO_TEST_SANDBOX", ""))
         if test.startswith("landlock"):
             # The engine forces Landlock only from ABI 2
             backend = "landlock" if t.llabi >= 2 else "none"
@@ -3963,30 +3968,40 @@ def sblinux(t, env=None):
     return sbhost(t, env)
 
 
-def sbsession(t, extra="", env=None):
-    """A headless engine with bash (builtin) as the session's shell, a
-    session, and run(cmd) giving a shell call's text."""
-    builtinconf(t, extra)
+def sbsession(t, extra="", env=None, mode="auto"):
+    """A headless engine whose session's shell is the host's bash, with
+    [sandbox] mode (None: as the scenario's own section has it) and more
+    sections, a session, and run(cmd) giving a shell call's text."""
+    conf = "[tools]\nshell = bash\n"
+    if mode:
+        conf += f"[sandbox]\nmode = {mode}\n"
+    t.host.write(t.config, t.host.read(t.config) + conf + extra)
     h = t.headless(env=env) if env else t.headless()
-    builtinon(h)
     sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
-    return h, sid, lambda cmd: bish(t, h, sid, cmd)["text"]
+    return h, sid, lambda cmd: shcall(t, h, sid, cmd)["text"]
 
 
-@scenario(conf={"_tools": {"auto_resume": 0}}, bound=60)
+@scenario(conf={"_tools": {"auto_resume": 0}}, bound=90)
 def sandbox_write(t):
-    """bash (builtin)'s programs run sandboxed: a program's write outside
-    the workspace fails with the system's refusal, and inside it goes,
-    as do a here-document and mktemp in TMPDIR, which moves into scratch
-    under [guard] temp = ask; ps runs, while sudo is refused by name;
-    exports and cd still carry, and /bin/pwd works; the guard file's
-    profile compiles under sandbox-exec (macOS), or names bwrap's mounts."""
+    """Commands run sandboxed, in the host's bash: a program's write
+    outside the workspace fails with the system's refusal, and inside it
+    goes, as do a here-document and mktemp in TMPDIR, which moves into
+    scratch under [guard] temp = ask; ps runs, while sudo fails, with a
+    note that sends the agent to the user; each command starts in the
+    working directory; the engine's LD_LIBRARY_PATH still reaches the
+    command; a background job's write is refused, and its notice says
+    so; zsh, and bash (builtin), where there are, run sandboxed too; the
+    guard file's profile compiles under sandbox-exec (macOS), or names
+    bwrap's mounts."""
     sbhost(t)
     out = t.host.join(t.base, "outside")
     t.host.mkdir(out)
     t.host.mkdir(t.host.join(t.work, "sub"))
     q = shlex.quote
-    h, sid, run = sbsession(t)
+    zsh = shutil.which("zsh")
+    shells = "bash" + (" zsh" if zsh else "") + " builtin"
+    h, sid, run = sbsession(t, f"[tools]\nshells = {shells}\n",
+                            env={"LD_LIBRARY_PATH": "/nonexistent-sbtest"})
     try:
         got = run(f"touch {q(out)}/f; echo rc=$?")
         t.check("rc=1" in got and t.denied in got and t.host.read(t.host.join(out, "f")) is None,
@@ -4001,12 +4016,32 @@ def sandbox_write(t):
                   "echo rc=$?")
         t.check("rc=0" in got and "made" in got and t.file("sub/b") == "hi\n" and
                 t.file("sub/a") == "", f"writes inside and in temp: {got!r}")
-        got = run("ps -p $$ -o pid= >/dev/null && echo ps-ok; sudo -n true; echo rc=$?")
-        t.check("ps-ok" in got and "no privilege changes" in got and "rc=126" in got,
-                f"ps and sudo: {got!r}")
-        run("export SBX=carried; cd sub")
-        got = run('echo "v=$SBX"; /bin/pwd -P')
-        t.check("v=carried" in got and "/work/sub\n" in got, f"the carry: {got!r}")
+        got = run("ps -p $$ -o pid= >/dev/null && echo ps-ok; sudo -n true")
+        want = "[exit code 126" if t.backend == "seatbelt" else "[exit code 1,"
+        t.check("ps-ok" in got and want in got and "sudo and other privilege changes "
+                "cannot run sandboxed" in got, f"ps and sudo: {got!r}")
+        run("cd sub")
+        got = run('echo "L=$LD_LIBRARY_PATH"; /bin/pwd -P')
+        t.check("L=/nonexistent-sbtest" in got and "/work\n" in got,
+                f"no carry, the loader's variable: {got!r}")
+
+        n = len(h.all("job.end", sid))
+        run({"command": f"touch {q(out)}/j; echo rc=$?", "background": True})
+        h.wait(lambda e: len(h.all("job.end", sid)) > n, 20)
+        run("true")
+        told = [x.get("text", "") for x in h.all("notice", sid)]
+        t.check(any("rc=1" in x and t.denied in x and "the sandbox" in x for x in told) and
+                t.host.read(t.host.join(out, "j")) is None, f"a job's write: {told}")
+
+        listed = {x.get("name"): x for x in h.call("shells").get("shells", [])}
+        if zsh:
+            got = run({"command": f"touch {q(out)}/z; echo rc=$?", "shell": "zsh"})
+            t.check("rc=1" in got and t.host.read(t.host.join(out, "z")) is None,
+                    f"zsh: {got!r}")
+        if listed.get("bash (builtin)", {}).get("ok"):
+            got = run({"command": f"touch {q(out)}/b; echo rc=$?", "shell": "bash (builtin)"})
+            t.check("rc=1" in got and t.host.read(t.host.join(out, "b")) is None,
+                    f"bash (builtin): {got!r}")
 
         guard = t.host.join(t.state, "sessions", sid, "out", "shell.guard")
         prof = subprocess.run([t.host.prospero, "--sandbox-profile", guard],
@@ -4108,11 +4143,11 @@ def sandbox_socket(t):
 @scenario(conf={"_tools": {"auto_resume": 0}}, bound=60)
 def sandbox_git(t):
     """Sandboxed programs work in a repository, committing, but change
-    neither its config nor its hooks, nor rename .git; the hook refuses
-    a script's own write there too, saying why. (Landlock's runs change
-    the hooks, which the result then says: sandbox_landlock.)"""
+    neither its config nor its hooks, nor rename .git, nor does a
+    redirection the shell itself opens. (Landlock's runs change the
+    hooks, which the result then says: sandbox_landlock.)"""
     if sbhost(t) == "landlock":
-        raise Skip("Landlock leaves git's files to the hook: sandbox_landlock")
+        raise Skip("Landlock leaves git's files unheld: sandbox_landlock")
     gitrun = lambda *a: subprocess.run(["git", *a], cwd=t.work, capture_output=True,
                                        text=True, timeout=20)
     gitrun("init", "-q")
@@ -4130,7 +4165,7 @@ def sandbox_git(t):
                 not os.path.exists(os.path.join(t.work, ".git", "hooks", "pre-commit")),
                 f"hooks and .git: {got!r}")
         got = run("echo x >.git/hooks/post-commit; echo rc=$?")
-        t.check("git's own configuration or hooks" in got, f"the hook's refusal: {got!r}")
+        t.check(t.denied in got and "rc=1" in got, f"a redirection's write: {got!r}")
         cfg = gitrun("config", "--get", "core.sbtest")
         t.check(cfg.stdout.strip() == "", "the config is unchanged")
     finally:
@@ -4213,8 +4248,7 @@ def sandbox_landlock(t):
     """Linux: Landlock in place of bwrap (PROSPERO_TEST_SANDBOX=landlock):
     a write outside is refused and one inside goes, another session's
     records are hidden; a program's change to git's hooks, which Landlock
-    leaves to the hook, is said in the result; the pane says it holds
-    less. At ABI 2, truncate(2) by path outside goes (its gap), at the
+    cannot hold, is said in the result. At ABI 2, truncate(2) by path outside goes (its gap), at the
     kernel's own (3 or later) it is refused."""
     env = {"PROSPERO_TEST_SANDBOX": "landlock"}
     if sblinux(t, env) != "landlock":
@@ -4229,7 +4263,7 @@ def sandbox_landlock(t):
     h, sid, run = sbsession(t, env=env)
     try:
         sh = next(x for x in h.call("shells").get("shells", [])
-                  if x.get("name") == "bash (builtin)")
+                  if x.get("name") == "bash")
         t.check(sh.get("sandbox", {}).get("backend") == "landlock", f"the shells reply: {sh}")
         got = run(f"touch {q(out)}/f; touch inside && echo in-ok; echo rc=$?")
         t.check("Permission denied" in got and "in-ok" in got and
@@ -4272,29 +4306,49 @@ def sandbox_nostart(t):
         h.close()
 
 
-@scenario(conf={"_tools": {"auto_resume": 0, "shells": "bash"}}, bound=60)
-def sandbox_hostbash(t):
-    """Only bash (builtin) is sandboxed: a command in the host's bash,
-    in the same session, writes outside."""
+@scenario(conf={"_tools": {"auto_resume": 0}}, bound=60)
+def sandbox_default(t):
+    """The sandbox is opt-in, for now: with no [sandbox] section the
+    host's bash runs unconfined, and with mode = auto confined (Seatbelt
+    by sandbox_check; on Linux, no_new_privs and a refused write)."""
     sbhost(t)
     out = t.host.join(t.base, "outside")
     t.host.mkdir(out)
+    q = shlex.quote
+    if t.backend == "seatbelt":
+        probe = ("/usr/bin/python3 -c 'import ctypes,os; "
+                 "print(\"boxed=%d\" % ctypes.CDLL(None).sandbox_check(os.getpid(), None, 0))'")
+        inside, outside = "boxed=1", "boxed=0"
+    else:
+        probe = "grep NoNewPrivs /proc/self/status | tr -d ' \\t'"
+        inside, outside = "NoNewPrivs:1", "NoNewPrivs:0"
+    h, sid, run = sbsession(t, mode=None)
+    try:
+        got = run(f"{probe}; touch {q(out)}/d && echo wrote")
+        t.check(outside in got and "wrote" in got, f"no [sandbox]: {got!r}")
+        t.check(h.call("grants", sid=sid).get("sandbox", {}).get("mode") == "off",
+                "the grants reply says off")
+    finally:
+        h.close()
     h, sid, run = sbsession(t)
     try:
-        got = run({"command": f"touch {shlex.quote(out)}/h && echo host-ok", "shell": "bash"})
-        t.check("host-ok" in got and t.host.read(t.host.join(out, "h")) is not None,
-                f"the host's bash: {got!r}")
+        got = run(f"{probe}; touch {q(out)}/e; echo rc=$?")
+        t.check(inside in got and "rc=1" in got and t.host.read(t.host.join(out, "e")) is None,
+                f"mode = auto: {got!r}")
+        g = h.call("grants", sid=sid).get("sandbox", {})
+        t.check(g.get("mode") == "auto" and g.get("backend") == t.backend,
+                f"the grants reply: {g}")
     finally:
         h.close()
 
 
 @scenario(conf={"_tools": {"auto_resume": 0}, "_sandbox": {"mode": "off"}}, bound=60)
 def sandbox_off(t):
-    """[sandbox] mode = off runs bash (builtin)'s programs unsandboxed."""
+    """[sandbox] mode = off runs commands unsandboxed."""
     sbhost(t)
     out = t.host.join(t.base, "outside")
     t.host.mkdir(out)
-    h, sid, run = sbsession(t)
+    h, sid, run = sbsession(t, mode=None)
     try:
         got = run(f"touch {shlex.quote(out)}/o && echo off-ok")
         t.check("off-ok" in got, f"mode = off: {got!r}")
@@ -4304,36 +4358,77 @@ def sandbox_off(t):
 
 @scenario(conf={"_tools": {"auto_resume": 0}, "_sandbox": {"mode": "required"}}, bound=60)
 def sandbox_required(t):
-    """mode = required with no sandbox refuses bash (builtin)'s
-    commands, saying why; a sandbox that fails to start fails the run
-    (126), never running it unsandboxed, in auto too."""
-    backend = sbhost(t)
-    builtinconf(t)
+    """mode = required with no sandbox (as on Windows) refuses every
+    shell's commands, saying why, and the shells reply says none is ok."""
     h = t.headless(env={"PROSPERO_TEST_SANDBOX": "none"})
     try:
-        r = h.call("shells")
-        sh = next((x for x in r.get("shells", []) if x.get("name") == "bash (builtin)"), None)
-        if not sh:
-            raise Skip("bash (builtin) is not in this build")
-        t.check(not sh.get("ok") and sh.get("sandbox", {}).get("mode") == "required" and
-                sh["sandbox"].get("backend") == "off" and "required" in sh.get("error", ""),
-                f"the shells reply: {sh}")
+        shells = [x for x in h.call("shells").get("shells", []) if x.get("path")]
+        t.check(shells and all(not x.get("ok") and "required" in x.get("error", "") and
+                               x.get("sandbox", {}).get("backend") == "off" and
+                               x["sandbox"].get("mode") == "required" for x in shells),
+                f"the shells reply: {shells}")
         sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
-        got = bish(t, h, sid, "touch made; echo ran")["text"]
-        t.check("ran" not in got and "mode = required" in got and t.file("made") is None,
+        got = shcall(t, h, sid, "echo made > made.txt")["text"]
+        t.check("mode = required" in got and t.file("made.txt") is None,
                 f"required, none: {got!r}")
     finally:
         h.close()
-    h = t.headless(env={"PROSPERO_TEST_SANDBOX": "fail"})
+
+
+@scenario(conf={"_tools": {"auto_resume": 0}}, bound=90)
+def sandbox_failed(t):
+    """A sandbox that fails to start fails the run (126), never running
+    it unsandboxed, saying so, in required as in auto."""
+    env = {"PROSPERO_TEST_SANDBOX": "fail"}
+    backend = sbhost(t, env)
+    base = t.host.read(t.config)
+    for mode in ("required", "auto"):
+        t.host.write(t.config, base)
+        h, sid, run = sbsession(t, mode=mode, env=env)
+        try:
+            sh = next(x for x in h.call("shells").get("shells", [])
+                      if x.get("name") == "bash")
+            t.check(sh.get("ok") and sh.get("sandbox", {}).get("backend") == backend,
+                    f"{mode}: the shells reply: {sh}")
+            got = run(f"touch made-{mode}; echo ran")
+            t.check("ran" not in got and "[exit code 126" in got and
+                    "the sandbox did not start, so the command did not run" in got and
+                    t.file(f"made-{mode}") is None, f"{mode}: a failed start: {got!r}")
+        finally:
+            h.close()
+
+
+@scenario(conf={"_tools": {"auto_resume": 0, "stop_grace": 2}}, bound=60, posix=True)
+def sandbox_stop(t):
+    """A sandboxed command stops at the soft stop (TERM), long before the
+    kill; one that ignores TERM is killed when the grace is over."""
+    backend = sbhost(t)
+    if (os.environ.get("PROSPERO_TEST_SANDBOX") == "bwrap:pidns" or
+            (backend == "bwrap" and t.llabi < 2)):
+        # Without Landlock, bwrap's fence is a pid namespace of its own
+        raise Skip("$$ is a pid in bwrap's own namespace")
+    h, sid, run = sbsession(t)
     try:
-        sh = builtinon(h)
-        t.check(sh.get("sandbox", {}).get("backend") == backend, f"the shells reply: {sh}")
-        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
-        got = bish(t, h, sid, "touch made; echo ran")["text"]
-        t.check("ran" not in got and "the sandbox did not start" in got and
-                t.file("made") is None, f"a failed start: {got!r}")
+        for name, cmd, lo, hi in [
+                ("softpid", "echo $$ > softpid; sleep 30", 0, 1.5),
+                ("gracepid", "trap '' TERM; echo $$ > gracepid; while :; do sleep 0.1; done",
+                 1.8, 4)]:
+            done = len(h.all("turn.end", sid))
+            h.send("prompt", sid=sid, text="sh: " + cmd)
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline and not t.pids(name):
+                time.sleep(0.05)
+            pids = t.pids(name)
+            time.sleep(0.3)
+            t0 = time.monotonic()
+            h.call("cancel", sid=sid)
+            h.wait(lambda e: len(h.all("turn.end", sid)) > done, 10)
+            t.check(pids and t.gone(pids, within=hi), f"{name}: gone: {pids}")
+            dt = time.monotonic() - t0
+            t.check(lo <= dt < hi, f"{name}: stopped after {dt:.1f} s")
     finally:
-        h.close()
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
 
 
 WHERE = 'echo "PWD=$PWD"'

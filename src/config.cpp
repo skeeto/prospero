@@ -246,7 +246,7 @@ static CfgKind cfgkinds[] = {
     {"model",    1, "Settings for one model, named as its endpoint lists it"},
     {"role",     1, "Instructions, a model and tools for one kind of work"},
     {"guard",    0, "Where the file tools may go without asking"},
-    {"sandbox",  0, "The OS sandbox around bash (builtin)'s commands"},
+    {"sandbox",  0, "The OS sandbox around the agent's commands"},
     {"tools",    0, "Background jobs, stopping commands, and search"},
     {"shell",    1, "A shell for the agent's commands: its program, environment and description"},
     {"instructions", 0, "Instruction files for the agent: AGENTS.md and the like"},
@@ -522,10 +522,10 @@ static CfgKey cfgschema[] = {
      "The system's temporary directory: allow the file tools there without "
      "asking, or ask as for any directory outside the roots"},
 
-    {"sandbox", "mode", CFG_ENUM, "auto", {}, "auto off required", "sandbox",
-     "Run bash (builtin)'s commands in the system's sandbox: auto where "
-     "this system has one, off never (as other shells run), or required, "
-     "refusing bash (builtin) where there is none"},
+    {"sandbox", "mode", CFG_ENUM, "off", {}, "off auto required", "sandbox",
+     "Run the agent's commands in the system's sandbox: off (default, for "
+     "now), auto where this system has one, or required, refusing "
+     "commands where there is none"},
     {"sandbox", "writable", CFG_PATHS, "", {}, {}, "sandbox",
      "More directories that sandboxed programs may write in Build and "
      "Plan mode, such as a cache, separated by ;"},

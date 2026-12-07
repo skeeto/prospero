@@ -72,6 +72,69 @@ static void test_bashstate(Test *t)
         expect(t, "args term confined", istr(a, bashargs(termconf, countof(termconf), 1).ok), "0");
     }
 
+    // `prospero --sandbox`: a host shell's command, confined
+    {
+        Str full[] = {"prospero", "--sandbox", "--guard", "g", "--state", "s", "--",
+                      "/bin/bash", "-c", "ls"};
+        SandboxArgs r = sandboxargs(a, full, countof(full), 1);
+        expect(t, "sandbox args", istr(a, r.ok && r.guard=="g" && r.state=="s" &&
+               r.rest==7 && !r.confined && r.statefd<0), "1");
+        Str nostate[] = {"prospero", "--sandbox", "--guard", "g", "--", "/bin/sh"};
+        r = sandboxargs(a, nostate, countof(nostate), 1);
+        expect(t, "sandbox args no state", istr(a, r.ok && !r.state.len && r.rest==5), "1");
+        Str conf[] = {"prospero", "--sandbox", "--confined", "--state-fd", "7", "--guard",
+                      "g", "--", "/bin/sh", "-c", "x"};
+        r = sandboxargs(a, conf, countof(conf), 1);
+        expect(t, "sandbox args confined", istr(a, r.ok && r.confined && r.statefd==7 &&
+               r.rest==8), "1");
+        Str conf2[] = {"prospero", "--sandbox", "--confined", "--guard", "g", "--", "sh"};
+        expect(t, "sandbox args confined no fd",
+               istr(a, sandboxargs(a, conf2, countof(conf2), 1).ok), "1");
+
+        Str noguard[] = {"prospero", "--sandbox", "--", "/bin/sh"};
+        r = sandboxargs(a, noguard, countof(noguard), 1);
+        expect(t, "sandbox args no guard", r.err, "--guard is required");
+        Str noprog[] = {"prospero", "--sandbox", "--guard", "g", "--"};
+        r = sandboxargs(a, noprog, countof(noprog), 1);
+        expect(t, "sandbox args no program", r.err, "needs -- and a program");
+        Str nodash[] = {"prospero", "--sandbox", "--guard", "g", "/bin/sh"};
+        expect(t, "sandbox args no --", istr(a, sandboxargs(a, nodash, countof(nodash), 1).ok), "0");
+        Str fdalone[] = {"prospero", "--sandbox", "--state-fd", "7", "--guard", "g", "--", "sh"};
+        expect(t, "sandbox args state-fd alone",
+               istr(a, sandboxargs(a, fdalone, countof(fdalone), 1).ok), "0");
+        Str confstate[] = {"prospero", "--sandbox", "--confined", "--state", "s", "--guard",
+                           "g", "--", "sh"};
+        expect(t, "sandbox args confined state",
+               istr(a, sandboxargs(a, confstate, countof(confstate), 1).ok), "0");
+        Str fdlow[] = {"prospero", "--sandbox", "--confined", "--state-fd", "1", "--guard",
+                       "g", "--", "sh"};
+        expect(t, "sandbox args state-fd stdio",
+               istr(a, sandboxargs(a, fdlow, countof(fdlow), 1).ok), "0");
+        Str unknown[] = {"prospero", "--sandbox", "--guard", "g", "-c", "--", "sh"};
+        expect(t, "sandbox args unknown", istr(a, sandboxargs(a, unknown, countof(unknown), 1).ok),
+               "0");
+        Str ld[] = {"prospero", "--sandbox", "--guard", "g", "--loader", "LD_PRELOAD=/x.so",
+                    "--loader", "DYLD_LIBRARY_PATH=", "--", "sh"};
+        r = sandboxargs(a, ld, countof(ld), 1);
+        expect(t, "sandbox args loader", istr(a, r.ok && r.loader.len==2 &&
+               r.loader[0]=="LD_PRELOAD=/x.so" && r.loader[1]=="DYLD_LIBRARY_PATH=" &&
+               r.rest==9), "1");
+        Str ldpath[] = {"prospero", "--sandbox", "--guard", "g", "--loader", "PATH=/w", "--",
+                        "sh"};
+        expect(t, "sandbox args loader only",
+               istr(a, sandboxargs(a, ldpath, countof(ldpath), 1).ok), "0");
+        Str ldbare[] = {"prospero", "--sandbox", "--guard", "g", "--loader", "LD_PRELOAD", "--",
+                        "sh"};
+        expect(t, "sandbox args loader needs =",
+               istr(a, sandboxargs(a, ldbare, countof(ldbare), 1).ok), "0");
+        expect(t, "sandbox loader names", istr(a, sandboxloader("LD_PRELOAD") &&
+               sandboxloader("DYLD_LIBRARY_PATH") && sandboxloader("GCONV_PATH") &&
+               !sandboxloader("PATH") && !sandboxloader("XLD_X")), "1");
+        Str empty[] = {"prospero", "--sandbox", "--guard", "", "--", "sh"};
+        expect(t, "sandbox args empty guard",
+               istr(a, sandboxargs(a, empty, countof(empty), 1).ok), "0");
+    }
+
     // Round trips
     {
         BashState s = {};

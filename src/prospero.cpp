@@ -82,7 +82,6 @@ struct Dirent {
     i64     size;
     i64     mtime;  // Unix epoch milliseconds
     b32     isdir;
-    b32     issock;  // only when asked for (os_list's sockets)
 };
 
 struct Listing {
@@ -176,6 +175,11 @@ struct BashExe {
     b32 exports;  // the library reports a run's own exports, which then carry
 };
 static BashExe os_bash(Os *, Arena *);
+// What a process runs to start this executable again, as the reaper and
+// `prospero --sandbox` do (POSIX: /proc/self/exe on Linux, which stays
+// this binary even if replaced); empty where commands are never
+// sandboxed (Windows).
+static Str     os_self(Os *, Arena *);
 // Whether a directory can be entered, as a process starting in it would.
 static b32     os_canenter(Os *, Arena, Str dir);
 

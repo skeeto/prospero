@@ -15464,7 +15464,12 @@ static void drawperms(Gui *g)
     b32         ro   = s->readonly;
 
     ImGui::PushTextWrapPos(0);
-    if (hostcap(s->host, "command")) {
+    b32 boxed = p->sandbox.len && p->sandbox!="off";
+    if (boxed) {
+        ImGui::TextDisabled("For this session and its subagents. These rules hold the "
+                            "file tools, and commands by the sandbox below. The agent "
+                            "is told of each change before its next step.");
+    } else if (hostcap(s->host, "command")) {
         ImGui::TextDisabled("For this session and its subagents. These rules hold the "
                             "file tools and the paths given to commands, not shell "
                             "commands. The agent is told of each change before its "
@@ -15474,40 +15479,41 @@ static void drawperms(Gui *g)
                             "file tools, not shell commands. The agent is told of each "
                             "change before its next step.");
     }
-    // bash (builtin)'s programs, held by the OS sandbox to these rules
-    if (p->sandbox == "landlock") {
-        // In place of bwrap: less held, which the user should know
-        Str line = concat(&a, "bash (builtin)'s programs run sandboxed by Landlock, which "
-                              "holds less than bubblewrap: git's config and hooks and "
-                              "denied paths inside the workspace are left to the guard, "
-                              "and the user's services stay reachable. ", p->sbwhy);
+    // The agent's commands, held by the OS sandbox to these rules
+    auto amber = [&](Str line) {
         ImGui::PushStyleColor(ImGuiCol_Text, pal->amber);
         ImGui::TextWrapped("%.*s", (int)line.len, (char *)line.data);
         ImGui::PopStyleColor();
-    } else if (p->sandbox.len && p->sandbox!="off") {
+    };
+    if (boxed) {
         Str name = p->sandbox=="seatbelt" ? Str("Seatbelt") :
                    p->sandbox=="bwrap" ? Str("bubblewrap") :
                    p->sandbox=="landlock" ? Str("Landlock") : p->sandbox;
-        Str line = concat(&a, concat(&a, "bash (builtin)'s programs run sandboxed (", name),
-                          "): they write only where the agent writes without asking, "
-                          "and in temporary folders and caches, never git's config "
-                          "or hooks; they read anything but denied paths and "
-                          "Prospero's own state.");
+        Str line = concat(&a, concat(&a, "Commands run sandboxed (", name),
+                          "): their programs write only where the agent writes "
+                          "without asking, and in temporary folders and caches, "
+                          "never git's config or hooks; they read anything but "
+                          "denied paths and Prospero's own state.");
         ImGui::TextDisabled("%.*s", (int)line.len, (char *)line.data);
-        if (p->sbwhy.len) {
+        if (p->sandbox == "landlock") {
+            // In place of bwrap: less held, which the user should know
+            amber(concat(&a, "Landlock holds less than bubblewrap: denied paths inside "
+                             "the workspace, other sessions' worktrees, and git's config "
+                             "and hooks are not held (a change to git's is reported), "
+                             "and the user's services and Prospero's own socket "
+                             "stay reachable. ",
+                         p->sbwhy));
+        } else if (p->sbwhy.len) {
             // bwrap on an older kernel: what it leaves open
-            ImGui::PushStyleColor(ImGuiCol_Text, pal->amber);
-            ImGui::TextWrapped("%.*s", (int)p->sbwhy.len, (char *)p->sbwhy.data);
-            ImGui::PopStyleColor();
+            amber(p->sbwhy);
         }
-    } else if (p->sandbox == "off") {
-        Str line = p->sbmode=="off"
-                   ? Str("bash (builtin)'s programs are not sandboxed: [sandbox] mode = off.")
-                   : concat(&a, concat(&a, "bash (builtin)'s programs are not sandboxed: ",
-                                       p->sbwhy), Str("."));
-        ImGui::PushStyleColor(ImGuiCol_Text, pal->amber);
-        ImGui::TextUnformatted((char *)line.data, (char *)line.data + line.len);
-        ImGui::PopStyleColor();
+    } else if (p->sbmode == "required") {
+        amber(concat(&a, concat(&a, "Commands are refused: [sandbox] mode = required, "
+                                    "and this system has no sandbox (", p->sbwhy), ")."));
+    } else if (p->sbmode == "auto") {
+        amber(concat(&a, concat(&a, "Commands are not sandboxed: ", p->sbwhy), "."));
+    } else if (p->sbmode.len) {
+        ImGui::TextDisabled("Commands are not sandboxed ([sandbox] mode = off).");
     }
     if (v && v->bypass) {
         ImGui::PushStyleColor(ImGuiCol_Text, pal->amber);

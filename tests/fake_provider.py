@@ -550,7 +550,7 @@ def shprompt(req):
     return None, ran
 
 
-def sc_builtin_say(model, n, req):
+def sc_say(model, n, req):
     # One shell call per prompt "sh: CMD", then an answer
     args, ran = shprompt(req)
     if args is None or ran:
@@ -559,25 +559,28 @@ def sc_builtin_say(model, n, req):
         yield from tool(model, n, "shell", args)
 
 
-sc_builtin_nocarry = sc_builtin_say
-sc_builtin_carry_reset = sc_builtin_say
-sc_builtin_rewind = sc_builtin_say
-sc_builtin_switch = sc_builtin_say
-sc_builtin_fork = sc_builtin_say
-sc_builtin_stop = sc_builtin_say
-sc_builtin_guard = sc_builtin_say
-sc_sandbox_write = sc_builtin_say
-sc_sandbox_read = sc_builtin_say
-sc_sandbox_socket = sc_builtin_say
-sc_sandbox_git = sc_builtin_say
-sc_sandbox_modes = sc_builtin_say
-sc_sandbox_hostbash = sc_builtin_say
-sc_sandbox_off = sc_builtin_say
-sc_sandbox_required = sc_builtin_say
-sc_sandbox_proc = sc_builtin_say
-sc_sandbox_systemd = sc_builtin_say
-sc_sandbox_landlock = sc_builtin_say
-sc_sandbox_nostart = sc_builtin_say
+sc_builtin_say = sc_say
+sc_builtin_nocarry = sc_say
+sc_builtin_carry_reset = sc_say
+sc_builtin_rewind = sc_say
+sc_builtin_switch = sc_say
+sc_builtin_fork = sc_say
+sc_builtin_stop = sc_say
+sc_builtin_guard = sc_say
+sc_sandbox_write = sc_say
+sc_sandbox_read = sc_say
+sc_sandbox_socket = sc_say
+sc_sandbox_git = sc_say
+sc_sandbox_modes = sc_say
+sc_sandbox_default = sc_say
+sc_sandbox_off = sc_say
+sc_sandbox_required = sc_say
+sc_sandbox_failed = sc_say
+sc_sandbox_proc = sc_say
+sc_sandbox_systemd = sc_say
+sc_sandbox_landlock = sc_say
+sc_sandbox_nostart = sc_say
+sc_sandbox_stop = sc_say
 
 
 def sc_builtin_compact(model, n, req):
@@ -586,7 +589,7 @@ def sc_builtin_compact(model, n, req):
     if last_user_text(req) == "read them":
         yield from sc_compact_manual(model, n, req)
     else:
-        yield from sc_builtin_say(model, n, req)
+        yield from sc_say(model, n, req)
 
 
 sc_builtin_compact_park = sc_builtin_compact

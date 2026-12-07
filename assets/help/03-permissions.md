@@ -8,7 +8,9 @@ symbolic link counts as where the link leads.
 Anywhere else, reading as well as writing, the tool asks you first.
 Shell commands do not ask: the agent is told to stay inside the
 working directory, to reach outside it only with the file tools, so
-that you are asked, and not to reach a denied path another way. Files
+that you are asked, and not to reach a denied path another way, and
+where you turn on [the sandbox](help:permissions#the-sandbox), the
+system holds them to it. Files
 that commands change cannot be undone. After a denial the agent is
 told to go on without the path and, if it cannot finish, to ask you
 for it when it ends its turn.
@@ -33,9 +35,9 @@ secrets are refused, for reads too. `test` and the search for a command are
 held only by denied paths, as is what your own login profile reads
 (`[shell] login = true`), unless the agent has set `BASH_ENV`, `ENV`
 or another `HOME`, since then it could have chosen what runs. The
-programs a command runs (`rm`, `cp`, `sed -i`) are held by
-[the sandbox](help:permissions#the-sandbox), where the system has one;
-in other shells nothing holds a command. A command sees the rules as
+programs a command runs (`rm`, `cp`, `sed -i`), in any shell, are held
+only by [the sandbox](help:permissions#the-sandbox), once you turn it
+on. A command sees the rules as
 they were when it started: a grant made while a background job runs
 reaches only later commands.
 
@@ -86,8 +88,10 @@ what the agent may reach without asking, in this session and its
 subagents. Grant ahead what you expect it to need, or take back what
 it no longer does. The agent is told of each change before its next
 step. These rules hold the file tools, the paths given to your
-commands, and in bash (builtin) the paths a command names itself
-(above); other shell commands the agent is told to keep to them.
+commands, in bash (builtin) the paths a command names itself (above),
+and with [the sandbox](help:permissions#the-sandbox) on, every
+command's programs; otherwise commands the agent is told to keep to
+them.
 
 Under **Folders and files**, the workspace comes first: the session's
 folder, the roots and the temporary directories, which you cannot
@@ -120,12 +124,17 @@ holds in both.
 
 ## The sandbox
 
-The commands of bash (builtin), and every program they start, run in
-the system's sandbox, which holds them to these rules: Seatbelt on
-macOS; on Linux bubblewrap (`bwrap`, which most distributions package)
-or, without it, Landlock, which holds less (below). Windows has none,
-so there they run as in any shell, held only by bash (builtin)'s own
-checks of the paths a command names. Programs:
+With `[sandbox] mode = auto`, the agent's commands, in every shell,
+background jobs too, and every program they start, run in the
+system's sandbox, which holds them to these rules: Seatbelt on macOS;
+on Linux bubblewrap (`bwrap`, which most distributions package) or,
+without it, Landlock, which holds less (below). Windows has none. For
+now the sandbox is off unless you turn it on:
+
+    [sandbox]
+    mode = auto
+
+Programs:
 
 - write, in Build mode, the working directory, the roots and the
   write grants, the session's scratch folder, the temporary folders
@@ -153,16 +162,22 @@ checks of the paths a command names. Programs:
 
 A refused write fails with the system's error ("Operation not
 permitted" on macOS, "Read-only file system" under bubblewrap,
-"Permission denied" under Landlock), and the agent is told why. So do `git config`, `git remote add`,
+"Permission denied" under Landlock), and the agent is told why; so
+does sudo, and the agent is told to ask you to run it. So do `git config`, `git remote add`,
 `git push -u`, `git submodule init`, husky and `pre-commit install`:
 the write tool still edits git's config and hooks, asking you each
 time. A program with a sandbox of its own fails to start it: Chromium,
 Electron and Puppeteer need `--no-sandbox`, SwiftPM
 `--disable-sandbox`. Under `[guard] temp = ask`, TMPDIR moves into the
 session's scratch folder, and programs that ignore it (macOS `mktemp`
-without a template) fail. On Linux, fusermount (AppImage, sshfs),
-newuidmap (rootless podman) and snaps fail too; under bubblewrap a
-command stopped by a signal reads "exit code 143", and where git's
+without a template) fail. A shell's startup files that write outside
+the workspace fail with every command: a login profile
+(`[shell] login = true`) that writes a log, or fish's
+`fish_variables`. On Linux, fusermount (AppImage, sshfs), newuidmap
+(rootless podman), snaps and other programs that rely on file
+capabilities fail too; under bubblewrap a command stopped by a signal
+reads "exit code 143", a stop that comes in its first few milliseconds
+waits for the kill at the end of `[tools] stop_grace`, and where git's
 `hooks` or `info` folder, or a configuration file Prospero watches, was
 missing inside a folder programs write, it is left behind, empty. On a
 kernel before 6.12 the display (X11) and a session bus listening on an
@@ -171,10 +186,11 @@ abstract socket stay reachable; the Permissions pane says so.
 Landlock, used where bubblewrap is missing or cannot run (in many
 containers), cannot refuse what lies inside a folder programs may
 write: there denied paths, other sessions' worktrees and git's config
-and hooks are held by bash (builtin)'s own checks alone, which see
-only the paths a command names. When a program changes git's config
-or hooks anyway, the agent is told, to look before running git. It
-reaches sockets by their paths (`systemd-run --user`, docker, tmux),
+and hooks are not held (in bash (builtin), its own checks hold the
+paths a command names). When a program changes git's config or hooks,
+the agent is told, to look before running git. It reaches sockets by
+their paths (`systemd-run --user`, docker, tmux, and Prospero's own,
+through which a program could drive Prospero as a window does),
 shows the names (not the contents) of files in hidden folders, and in
 Bypass it holds only reads. A file a program makes during a command
 right inside a folder that holds Prospero's state or a secret's file
@@ -186,12 +202,14 @@ services on TCP ports (databases, dev servers) are reachable; a
 writable cache can hold what your own builds later use; and in Bypass
 mode a program can change your shell's startup files or LaunchAgents.
 
-`[sandbox] mode = off` runs the programs unsandboxed, as on a VM where
-the agent needs sudo; `mode = required` refuses bash (builtin)'s
-commands where the system has no sandbox, and any other shell for a
-command while bash (builtin) is the session's. Other shells, Terminal
-tabs, your commands (`[command NAME]`) and searches are never
-sandboxed. The Permissions pane says how bash (builtin)'s programs run.
+`[sandbox] mode = off`, the default for now, runs commands
+unsandboxed, as on a VM where the agent needs sudo; `mode = required`
+refuses every command where the system has no sandbox (on Windows,
+always). Terminal tabs and their Run blocks, your commands
+(`[command NAME]`), evals' task commands and searches are never
+sandboxed. In a host shell, each command still starts in the working
+directory, sandboxed or not. The Permissions pane says how commands
+run.
 
 ## Attended and unattended
 
@@ -229,7 +247,7 @@ cannot ask to plan, so that it neither waits on you nor leaves Bypass),
 and the harness still refuses:
 
 - writes under the state directory, other than the plan file, and
-  bash (builtin)'s programs reading it too (see
+  sandboxed programs reading it too (see
   [the sandbox](help:permissions#the-sandbox));
 - paths denied in the [Permissions pane](help:permissions#the-permissions-pane);
 - a path that names nothing (one with a NUL byte);

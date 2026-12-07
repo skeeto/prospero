@@ -1174,7 +1174,7 @@ static void testcfgjson(Test *t)
         "guard//ask_timeout=60*\n"
         "guard//question_timeout=300*\n"
         "guard//temp=allow*\n"
-        "sandbox//mode=auto*\n"
+        "sandbox//mode=off*\n"
         "sandbox//writable=*\n"
         "sandbox//services=*\n"
         "sandbox//bwrap=*\n"
