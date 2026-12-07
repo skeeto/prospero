@@ -3320,6 +3320,14 @@ static Str dibpng(Os *os, Arena *a, Str dib)
     if (off>dib.len || stride*h>dib.len-off) {
         return r;
     }
+    // A long header's masks repeated after it, as in the CF_DIBV5 that
+    // Windows makes from a CF_BITMAP (a screenshot): the pixels follow
+    // them (#137)
+    if (comp==3 && hdr>40 && stride*h<=dib.len-off-12 &&
+            dibint(p+off)==0xff0000 && dibint(p+off+4)==0xff00 &&
+            dibint(p+off+8)==0xff) {
+        off += 12;
+    }
     iz      pixels = (iz)w * h;
     Region *reg    = os_reserve(os, 14*pixels + ((iz)4<<20));
     if (!reg) {
