@@ -3485,6 +3485,13 @@ static b32 viewrecord(View *v, Arena scratch, EvRec *r)
             m->from     = clone(&v->aux, kid);
             m->fromkid  = 1;
             m->fromhost = clone(&v->aux, jsonstr(jsonget(j, "host")));
+        } else if (kind == "mode") {
+            // The mode the notice tells, by the names the window gives them
+            Str mode = jsonstr(jsonget(j, "mode"));
+            m->label = mode=="plan"    ? Str("To the agent: plan mode") :
+                       mode=="bypass"  ? Str("To the agent: Bypass mode") :
+                       mode=="default" ? Str("To the agent: Build mode") :
+                       Str("To the agent: the mode");
         } else {
             m->label = kind=="rewind"       ? Str("To the agent: files rewound") :
                        kind=="instructions" ? Str("To the agent: instruction files") :
@@ -3499,6 +3506,8 @@ static b32 viewrecord(View *v, Arena scratch, EvRec *r)
                        kind=="cleared"      ? Str("To the agent: context cleared") :
                        kind=="mcp"          ? Str("To the agent: MCP tools") :
                        kind=="mcp.lazy"     ? Str("To the agent: MCP servers") :
+                       kind=="shell"        ? Str("To the agent: the shell") :
+                       kind=="shell_cwd"    ? Str("To the agent: the shell's folder") :
                        Str("To the agent");
         }
     } return 1;

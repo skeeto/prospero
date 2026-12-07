@@ -1708,6 +1708,23 @@ static void test_viewpanels(Test *t)
         expect(t, "panels.mems", concat(&a, mv->memdir, finish(&b)), "/m/-whosts=Test hosts;b=B;");
         expect(t, "panels.memnotice", mv->msgs.len ? mv->msgs[mv->msgs.len-1].label : Str{},
                "To the agent: memory");
+
+        // Every notice's header says what it is about (#134)
+        apply(mv, a, R"({"sid":"s","seq":4,"ts":0,"ev":"notice","kind":"mode","mode":"plan","text":"P"})");
+        apply(mv, a, R"({"sid":"s","seq":5,"ts":0,"ev":"notice","kind":"mode","mode":"bypass","text":"B"})");
+        apply(mv, a, R"({"sid":"s","seq":6,"ts":0,"ev":"notice","kind":"mode","mode":"default","text":"D"})");
+        apply(mv, a, R"({"sid":"s","seq":7,"ts":0,"ev":"notice","kind":"mode","text":"M"})");
+        apply(mv, a, R"({"sid":"s","seq":8,"ts":0,"ev":"notice","kind":"shell","text":"S"})");
+        apply(mv, a, R"({"sid":"s","seq":9,"ts":0,"ev":"notice","kind":"shell_cwd","text":"C"})");
+        b.len = 0;
+        for (iz i = mv->msgs.len-6; i < mv->msgs.len; i++) {
+            print(&b, mv->msgs[i].label);
+            putbyte(&b, ';');
+        }
+        expect(t, "panels.noticelabels", finish(&b),
+               "To the agent: plan mode;To the agent: Bypass mode;"
+               "To the agent: Build mode;To the agent: the mode;"
+               "To the agent: the shell;To the agent: the shell's folder;");
         Arena tmp = carve(&a, 1<<16);
         expect(t, "panels.memsave", toolsummary(&a, tmp, "memory",
                "{\"action\":\"save\",\"name\":\"hosts\"}", "/w"), "Save hosts");
