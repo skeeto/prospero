@@ -1,15 +1,15 @@
 // The words of `prospero --sandbox`'s command line, and the
-// NUL-separated fields the guard file is made of (bashguard.cpp).
+// NUL-separated fields the guard file is made of (sandboxguard.cpp).
 // Portable, so the tests cover it.
 
-static void bashfield(Buf *b, Str v)
+static void sbfield(Buf *b, Str v)
 {
     print(b, v);
     putbyte(b, 0);
 }
 
 // The next NUL-terminated field, failing past the end.
-static Str bashnext(Str *in, b32 *bad)
+static Str sbnext(Str *in, b32 *bad)
 {
     Cut c = cut(*in, 0);
     *bad |= !c.ok;

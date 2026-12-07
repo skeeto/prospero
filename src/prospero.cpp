@@ -919,10 +919,10 @@ static u32     os_guilimits(Os *);
 #include "delta.cpp"
 #include "desktop.cpp"
 #include "tools.cpp"
-#include "bashstate.cpp"  // after tools.cpp: envset, envdel
+#include "sandboxargs.cpp"  // after tools.cpp: envset, envdel
 #include "guard.cpp"
-#include "bashguard.cpp"  // after bashstate.cpp and guard.cpp
-#include "sandbox.cpp"    // after bashguard.cpp
+#include "sandboxguard.cpp"  // after sandboxargs.cpp and guard.cpp
+#include "sandbox.cpp"       // after sandboxguard.cpp
 #include "fswork.cpp"    // after guard.cpp and mailbox.cpp: normpath, mailpost
 #include "editjump.cpp"  // after tools.cpp and guard.cpp: basename, pathroot
 #include "search.cpp"

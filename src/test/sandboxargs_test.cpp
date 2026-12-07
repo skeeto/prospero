@@ -1,7 +1,7 @@
-// `prospero --sandbox`'s command line (bashstate.cpp), and the
+// `prospero --sandbox`'s command line (sandboxargs.cpp), and the
 // loader variables it takes.
 
-static void test_bashstate(Test *t)
+static void test_sandboxargs(Test *t)
 {
     Arena *a = &t->perm;
 

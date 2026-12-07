@@ -1,7 +1,7 @@
-// The guard file (bashguard.cpp) the engine hands `prospero --sandbox`,
+// The guard file (sandboxguard.cpp) the engine hands `prospero --sandbox`,
 // on the virtual file system, and the check of git's control files.
 
-static void test_bashguard(Test *t)
+static void test_sandboxguard(Test *t)
 {
     Arena *a = &t->perm;
 
@@ -32,7 +32,7 @@ static void test_bashguard(Test *t)
     guardadd(os, a, &g, "/w/sec/open", ROOT_HIDDEN);  // a grant reopens it
     guardhole(os, a, &g, "/w/wt");  // another session's worktree
 
-    BashGuard bg = {};
+    SbGuard bg = {};
     bg.g           = g;
     bg.config      = push(a, bg.config, Str("/cfg/prospero.ini"));
     bg.statereal   = "/state";
@@ -42,29 +42,29 @@ static void test_bashguard(Test *t)
 
     // The file round trips, and a damaged one is refused
     {
-        Str       data = bashguardencode(a, &bg);
-        BashGuard back = bashguarddecode(a, data);
+        Str       data = sbguardencode(a, &bg);
+        SbGuard back = sbguarddecode(a, data);
         expect(t, "guard round trip", istr(a, back.ok), "1");
-        expect(t, "guard round trip again", bashguardencode(a, &back), data);
-        expect(t, "guard cut short", istr(a, bashguarddecode(a, cuttail(data, 4)).ok), "0");
-        expect(t, "guard empty", istr(a, bashguarddecode(a, {}).ok), "0");
-        BashGuard bad = bg;
-        bad.mode = BASHG_BYPASS;
-        Str other = bashguardencode(a, &bad);
+        expect(t, "guard round trip again", sbguardencode(a, &back), data);
+        expect(t, "guard cut short", istr(a, sbguarddecode(a, cuttail(data, 4)).ok), "0");
+        expect(t, "guard empty", istr(a, sbguarddecode(a, {}).ok), "0");
+        SbGuard bad = bg;
+        bad.mode = GUARD_BYPASS;
+        Str other = sbguardencode(a, &bad);
         expect(t, "guard bypass round trip",
-               istr(a, bashguarddecode(a, other).mode == BASHG_BYPASS), "1");
+               istr(a, sbguarddecode(a, other).mode == GUARD_BYPASS), "1");
     }
 
     // git's control files, by either path, a folder's all inside it
     {
-        BashGuard gk = bg;
-        gk.gitkeep = push(a, gk.gitkeep, BashGuardPath{"/w/.git/config", GUARDP_FILE});
-        gk.gitkeep = push(a, gk.gitkeep, BashGuardPath{"/w/.git/hooks", GUARDP_DIR});
-        expect(t, "guard git config", istr(a, bashguardgit(&gk, "/w/.git/config", {})), "1");
-        expect(t, "guard git hook", istr(a, bashguardgit(&gk, "/x", "/w/.git/hooks/pre-commit")),
+        SbGuard gk = bg;
+        gk.gitkeep = push(a, gk.gitkeep, SbGuardPath{"/w/.git/config", GUARDP_FILE});
+        gk.gitkeep = push(a, gk.gitkeep, SbGuardPath{"/w/.git/hooks", GUARDP_DIR});
+        expect(t, "guard git config", istr(a, sbguardgit(&gk, "/w/.git/config", {})), "1");
+        expect(t, "guard git hook", istr(a, sbguardgit(&gk, "/x", "/w/.git/hooks/pre-commit")),
                "1");
-        expect(t, "guard git other", istr(a, bashguardgit(&gk, "/w/.git/HEAD", "/w/.git/HEAD")),
+        expect(t, "guard git other", istr(a, sbguardgit(&gk, "/w/.git/HEAD", "/w/.git/HEAD")),
                "0");
-        expect(t, "guard git none", istr(a, bashguardgit(&bg, "/w/.git/config", {})), "0");
+        expect(t, "guard git none", istr(a, sbguardgit(&bg, "/w/.git/config", {})), "0");
     }
 }

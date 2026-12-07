@@ -1,6 +1,6 @@
 // The OS sandbox around the agent's commands (decisions.md, 2026-12-06,
 // Part D, and 2026-12-07): the plan of what programs a run starts may write, read and
-// reach, worked out from the guard file alone (bashguard.cpp), and its
+// reach, worked out from the guard file alone (sandboxguard.cpp), and its
 // renderings for each backend. Portable and pure, so the tests cover
 // it; the hosts apply it (os_sandbox, main_posix.cpp).
 //
@@ -49,20 +49,20 @@ struct SandboxRule {
 
 struct SandboxPlan {
     i32                  backend;  // SANDBOX_*
-    i32                  mode;     // BASHG_*
+    i32                  mode;     // GUARD_*
     b32                  win;
     Slice<SandboxRule>   writes;   // in order: the last match decides
     Slice<SandboxRule>   reads;
-    Slice<BashGuardPath> sockets;  // hidden services
-    Slice<BashGuardPath> gitkeep;  // git's control files, as the guard has them
+    Slice<SbGuardPath> sockets;  // hidden services
+    Slice<SbGuardPath> gitkeep;  // git's control files, as the guard has them
     Slice<Str>           pins;     // writable folders that hold protected
                                    //   paths, which must not move
     Str                  tmpdir;   // TMPDIR where the run's is not writable
     Slice<Str>           mkdirs;   // to make before the sandbox applies
-    Str                  detail;   // the probe's (BashGuard sbdetail)
+    Str                  detail;   // the probe's (SbGuard sbdetail)
     Str                  state;    // the state directory, real
     Str                  cwd;      // where the run starts
-    Slice<BashGuardPath> runtime;  // Linux: XDG_RUNTIME_DIR (GUARDP_RUNDIR)
+    Slice<SbGuardPath> runtime;  // Linux: XDG_RUNTIME_DIR (GUARDP_RUNDIR)
                                    //   and what stays in it (GUARDP_KEEP)
 };
 
@@ -202,17 +202,17 @@ static Slice<SandboxRule> sbsorted(SandboxBuild *b, Arena scratch)
 
 // Whether root r of the guard is in the mode's writable set: in Build
 // and Bypass a write root, in Plan only scratch.
-static b32 sbwroot(BashGuard *bg, GuardRoot *r)
+static b32 sbwroot(SbGuard *bg, GuardRoot *r)
 {
     if (r->read) {
         return 0;
-    } else if (bg->mode == BASHG_PLAN) {
+    } else if (bg->mode == GUARD_PLAN) {
         return bg->scratchreal.len && r->real==bg->scratchreal;
     }
     return 1;
 }
 
-static SandboxPlan sandboxplan(Arena *a, BashGuard *bg, i32 platform)
+static SandboxPlan sandboxplan(Arena *a, SbGuard *bg, i32 platform)
 {
     (void)platform;
     SandboxPlan p   = {};
@@ -220,8 +220,8 @@ static SandboxPlan sandboxplan(Arena *a, BashGuard *bg, i32 platform)
     p.backend = bg->sandbox;
     p.mode    = bg->mode;
     p.win     = win;
-    b32 bypass = bg->mode == BASHG_BYPASS;
-    b32 plan   = bg->mode == BASHG_PLAN;
+    b32 bypass = bg->mode == GUARD_BYPASS;
+    b32 plan   = bg->mode == GUARD_PLAN;
     Str state  = bg->statereal;
 
     // Writes
@@ -307,7 +307,7 @@ static SandboxPlan sandboxplan(Arena *a, BashGuard *bg, i32 platform)
             sbrule(&w, bg->config[i], 0, SBR_DENY, 3, 1);
         }
         for (iz i = 0; i < bg->gitkeep.len; i++) {
-            BashGuardPath *k = &bg->gitkeep[i];
+            SbGuardPath *k = &bg->gitkeep[i];
             sbrule(&w, k->path, k->kind==GUARDP_DIR, SBR_DENY, 3, 1, 1);
         }
     }
@@ -316,7 +316,7 @@ static SandboxPlan sandboxplan(Arena *a, BashGuard *bg, i32 platform)
         sbrule(&r, bg->keys[i], 0, SBR_DENY, 3);
     }
     for (iz i = 0; i < bg->sockets.len; i++) {
-        BashGuardPath *s = &bg->sockets[i];
+        SbGuardPath *s = &bg->sockets[i];
         if (s->kind==GUARDP_DIR || s->kind==GUARDP_FILE) {
             sbrule(&w, s->path, s->kind==GUARDP_DIR, SBR_DENY, 3, 0, 1);
         }
@@ -516,7 +516,7 @@ static Str sandboxsbpl(Arena *a, SandboxPlan *p, Slice<Str> firmlinks, Str *err)
         *err = "too many paths for the sandbox's profile";
         return {};
     }
-    b32 bypass = p->mode == BASHG_BYPASS;
+    b32 bypass = p->mode == GUARD_BYPASS;
     Buf b(a, 4096);
     print(&b, "(version 1)\n(allow default)\n");
     b32 ok = sbrules(&b, *a, p->writes, sbwrites, bypass, firmlinks);
@@ -536,7 +536,7 @@ static Str sandboxsbpl(Arena *a, SandboxPlan *p, Slice<Str> firmlinks, Str *err)
     // name pattern in a folder, a port on localhost
     b32 any = 0;
     for (iz i = 0; i < p->sockets.len; i++) {
-        BashGuardPath *s = &p->sockets[i];
+        SbGuardPath *s = &p->sockets[i];
         if (s->kind == GUARDP_TCP) {
             Int port = parseint(s->path);
             if (port.ok && port.val>0 && port.val<65536) {
@@ -600,7 +600,7 @@ static Str sandboxsbpl(Arena *a, SandboxPlan *p, Slice<Str> firmlinks, Str *err)
     // A link to the state's sockets can be made only where a pattern
     // names it (the /tmp link): never made, nor removed, by a program
     for (iz i = 0; i < p->sockets.len; i++) {
-        BashGuardPath *s = &p->sockets[i];
+        SbGuardPath *s = &p->sockets[i];
         if (s->kind != GUARDP_PREFIX) {
             continue;
         }
@@ -747,7 +747,7 @@ static void sbpoint(Arena *a, Slice<SbPoint> *ps, Str path, b32 dir, i32 forced 
 static void sbsockets(Arena *a, Os *os, SandboxPlan *p, Slice<SbPoint> *ps)
 {
     for (iz i = 0; i < p->sockets.len; i++) {
-        BashGuardPath *s = &p->sockets[i];
+        SbGuardPath *s = &p->sockets[i];
         if (s->kind==GUARDP_DIR || s->kind==GUARDP_FILE) {
             sbpoint(a, ps, s->path, s->kind==GUARDP_DIR, SBM_HIDE);
         } else if (s->kind == GUARDP_PREFIX) {
@@ -788,7 +788,7 @@ static Slice<Str> sandboxbwrap(Arena *a, Os *os, SandboxPlan *p, b32 pidns, Slic
     }
     sbsockets(a, os, p, &ps);
     for (iz i = 0; i < p->runtime.len; i++) {
-        BashGuardPath *r = &p->runtime[i];
+        SbGuardPath *r = &p->runtime[i];
         if (r->kind == GUARDP_RUNDIR) {
             sbpoint(a, &ps, r->path, 1, SBM_HIDE, 0, 1);
         } else if (r->kind == GUARDP_KEEP) {
@@ -1037,7 +1037,7 @@ static SandboxLandlock sandboxlandlock(Arena *a, Os *os, SandboxPlan *p, i32 abi
         ll.err = "Landlock is older than ABI 2";
         return ll;
     }
-    b32 bypass = p->mode == BASHG_BYPASS;
+    b32 bypass = p->mode == GUARD_BYPASS;
     u64 writes = LL_WRITE_FILE | LL_REMOVE_DIR | LL_REMOVE_FILE | LL_MAKE |
                  (abi>=3 ? (u64)LL_TRUNCATE : 0);
     ll.handled = LL_READ | LL_REFER | (bypass ? 0 : writes);

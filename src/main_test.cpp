@@ -787,9 +787,9 @@ static Str istr(Arena *a, i64 v)
 #include "test/price_test.cpp"
 #include "test/edit_test.cpp"
 #include "test/tools_test.cpp"
-#include "test/bashstate_test.cpp"
+#include "test/sandboxargs_test.cpp"
 #include "test/guard_test.cpp"
-#include "test/bashguard_test.cpp"  // after guard_test.cpp
+#include "test/sandboxguard_test.cpp"  // after guard_test.cpp
 #include "test/sandbox_test.cpp"
 #include "test/fswork_test.cpp"
 #include "test/editjump_test.cpp"
@@ -904,9 +904,9 @@ int main()
     test_price(&t);
     test_edit(&t);
     test_tools(&t);
-    test_bashstate(&t);
+    test_sandboxargs(&t);
     test_guard(&t);
-    test_bashguard(&t);
+    test_sandboxguard(&t);
     test_sandbox(&t);
     test_editjump(&t);
     test_fileref(&t);

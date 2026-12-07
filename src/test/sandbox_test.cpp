@@ -74,7 +74,7 @@ static void test_sandbox(Test *t)
     guardadd(os, a, &g, "/w/sec/open", ROOT_HIDDEN);  // a grant reopens it
     guardhole(os, a, &g, "/w/wt");  // another session's worktree
 
-    BashGuard bg = {};
+    SbGuard bg = {};
     bg.g           = g;
     bg.config      = push(a, bg.config, Str("/cfg/prospero.ini"));
     bg.statereal   = "/state";
@@ -83,36 +83,36 @@ static void test_sandbox(Test *t)
     bg.keys        = push(a, bg.keys, Str("/cfg/api.key"));
     bg.sandbox     = SANDBOX_SEATBELT;
     bg.temps       = push(a, bg.temps, Str("/tmp"));
-    bg.caches      = push(a, bg.caches, BashGuardPath{"/cache", GUARDP_CACHE});
+    bg.caches      = push(a, bg.caches, SbGuardPath{"/cache", GUARDP_CACHE});
     bg.gitdirs     = push(a, bg.gitdirs, Str("/gd"));
-    bg.gitkeep     = push(a, bg.gitkeep, BashGuardPath{"/w/.git/config", GUARDP_FILE});
-    bg.gitkeep     = push(a, bg.gitkeep, BashGuardPath{"/w/.git/hooks", GUARDP_DIR});
-    bg.sockets     = push(a, bg.sockets, BashGuardPath{"/state/run", GUARDP_DIR});
-    bg.sockets     = push(a, bg.sockets, BashGuardPath{"22", GUARDP_TCP});
-    bg.sockets     = push(a, bg.sockets, BashGuardPath{"/tmp/prospero-501-", GUARDP_PREFIX});
+    bg.gitkeep     = push(a, bg.gitkeep, SbGuardPath{"/w/.git/config", GUARDP_FILE});
+    bg.gitkeep     = push(a, bg.gitkeep, SbGuardPath{"/w/.git/hooks", GUARDP_DIR});
+    bg.sockets     = push(a, bg.sockets, SbGuardPath{"/state/run", GUARDP_DIR});
+    bg.sockets     = push(a, bg.sockets, SbGuardPath{"22", GUARDP_TCP});
+    bg.sockets     = push(a, bg.sockets, SbGuardPath{"/tmp/prospero-501-", GUARDP_PREFIX});
     bg.peers       = "/tmp/p";
 
     // The guard file carries the sandbox's fields
     {
-        Str       data = bashguardencode(a, &bg);
-        BashGuard back = bashguarddecode(a, data);
+        Str       data = sbguardencode(a, &bg);
+        SbGuard back = sbguarddecode(a, data);
         expect(t, "sandbox guard round trip", istr(a, back.ok), "1");
-        expect(t, "sandbox guard round trip again", bashguardencode(a, &back), data);
+        expect(t, "sandbox guard round trip again", sbguardencode(a, &back), data);
         expect(t, "sandbox guard backend", istr(a, back.sandbox), istr(a, SANDBOX_SEATBELT));
         expect(t, "sandbox guard socket kind", istr(a, back.sockets[2].kind),
                istr(a, GUARDP_PREFIX));
-        BashGuard odd = bg;
+        SbGuard odd = bg;
         odd.sbdetail = "/usr/bin/bwrap 0.11.0";
         odd.sandbox  = SANDBOX_BWRAP;
         odd.sbfail   = 1;
-        BashGuard oback = bashguarddecode(a, bashguardencode(a, &odd));
+        SbGuard oback = sbguarddecode(a, sbguardencode(a, &odd));
         expect(t, "sandbox guard bwrap", istr(a, oback.ok && oback.sandbox==SANDBOX_BWRAP &&
                oback.sbfail && oback.sbdetail=="/usr/bin/bwrap 0.11.0"), "1");
 
         // Another version, as an engine older than its binary writes,
         // is refused: never run unconfined
         Str old = concat(a, "prospero-bash-guard 3", cuthead(data, cut(data, 0).head.len));
-        expect(t, "sandbox guard old", istr(a, bashguarddecode(a, old).ok), "0");
+        expect(t, "sandbox guard old", istr(a, sbguarddecode(a, old).ok), "0");
     }
 
     // What programs may write, and read, in each mode
@@ -142,10 +142,10 @@ static void test_sandbox(Test *t)
         {"/cfg/api.key",             "0", "0", "0"},
         {"/out/x",                   "0", "0", "1"},
     };
-    i32 modes[] = {BASHG_BUILD, BASHG_PLAN, BASHG_BYPASS};
+    i32 modes[] = {GUARD_BUILD, GUARD_PLAN, GUARD_BYPASS};
     Str mnames[] = {"build", "plan", "bypass"};
     for (iz m = 0; m < countof(modes); m++) {
-        BashGuard mg = bg;
+        SbGuard mg = bg;
         mg.mode = modes[m];
         SandboxPlan p = sandboxplan(a, &mg, 0);
         for (iz i = 0; i < countof(writes); i++) {
@@ -191,7 +191,7 @@ static void test_sandbox(Test *t)
 
     // Build's profile in detail
     {
-        BashGuard   mg = bg;
+        SbGuard   mg = bg;
         SandboxPlan p  = sandboxplan(a, &mg, 0);
         Str err  = {};
         Str prof = sandboxsbpl(a, &p, {}, &err);
@@ -239,7 +239,7 @@ static void test_sandbox(Test *t)
         expect(t, "sbcanon plain", sbcanon(a, "/Users/u", firm), "/Users/u");
         expect(t, "sbchars", istr(a, sbchars("/w\xc3\xa9")), "3");
 
-        BashGuard mg = bg;
+        SbGuard mg = bg;
         GuardRoot r = {"/w\nx", "/w\nx", 0, 0, 0};
         mg.g.roots = push(a, mg.g.roots, r);
         SandboxPlan p = sandboxplan(a, &mg, 0);
@@ -248,7 +248,7 @@ static void test_sandbox(Test *t)
         expect(t, "sbpl control char", istr(a, prof.len), "0");
         expect(t, "sbpl control char err", err, "a path holds a control character");
 
-        BashGuard qg = bg;
+        SbGuard qg = bg;
         GuardRoot q = {"/q/a\"b\\c", "/q/a\"b\\c", 0, 0, 0};
         qg.g.roots = push(a, qg.g.roots, q);
         p    = sandboxplan(a, &qg, 0);
@@ -307,7 +307,7 @@ static void test_sandbox(Test *t)
 
     // Grants inside the workspace leave no rules of their own
     {
-        BashGuard mg = bg;
+        SbGuard mg = bg;
         for (i32 i = 0; i < 300; i++) {
             Str path = concat(a, "/w/g", istr(a, i));
             GuardRoot r = {path, path, 0, 0, 0};
@@ -334,16 +334,16 @@ static void test_sandbox(Test *t)
     os_mkdirs(os, *a, "/run/user/501/gnupg");
     os_write(os, *a, "/run/user/501/bus", "b");
     for (i32 m = 0; m < 3; m++) {
-        BashGuard mg = bg;
+        SbGuard mg = bg;
         mg.mode     = modes[m];
         mg.sandbox  = SANDBOX_BWRAP;
         mg.sbdetail = "/usr/bin/bwrap 0.11.1 fence=scope landlock=8";
-        mg.runtime  = push(a, mg.runtime, BashGuardPath{"/run/user/501", GUARDP_RUNDIR});
-        mg.runtime  = push(a, mg.runtime, BashGuardPath{"/run/user/501/gnupg", GUARDP_KEEP});
+        mg.runtime  = push(a, mg.runtime, SbGuardPath{"/run/user/501", GUARDP_RUNDIR});
+        mg.runtime  = push(a, mg.runtime, SbGuardPath{"/run/user/501/gnupg", GUARDP_KEEP});
         // A service's socket folder that isn't there: no mount point,
         // which bwrap could not make under a read-only mount, and would
         // leave behind under a writable one
-        mg.sockets  = push(a, mg.sockets, BashGuardPath{"/home/.colima", GUARDP_DIR});
+        mg.sockets  = push(a, mg.sockets, SbGuardPath{"/home/.colima", GUARDP_DIR});
         // A config include not there yet, in the workspace: held, as an
         // empty file, so no program makes it
         mg.config   = push(a, mg.config, Str("/w/inc.ini"));

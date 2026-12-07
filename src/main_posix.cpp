@@ -5312,13 +5312,13 @@ static void crashtest(i32 argc, char **argv)
 // backends, and `prospero --sandbox`, which confines itself and execs
 // a shell to run one of the agent's commands.
 
-static Str bashcstr(char const *s)
+static Str sbcstr(char const *s)
 {
     return s ? Str{(u8 *)s, (iz)__builtin_strlen(s)} : Str{};
 }
 
 // A whole small file, or empty.
-static Str bashslurp(Arena *a, Str path)
+static Str sbslurp(Arena *a, Str path)
 {
     i32 fd = open(cstr(a, path), O_RDONLY|O_CLOEXEC);
     if (fd < 0) return {};
@@ -5729,7 +5729,7 @@ static Str sbbwrap(Os *os, Arena *a, SandboxPlan *p, Slice<char const *> rest,
         }
     }
     av = push(a, av, (char const *)"--");
-    av = push(a, av, (char const *)cstr(a, concat(a, "/proc/self/fd/", bashcstr(num(exe)))));
+    av = push(a, av, (char const *)cstr(a, concat(a, "/proc/self/fd/", sbcstr(num(exe)))));
     av = push(a, av, (char const *)"--sandbox");
     av = push(a, av, (char const *)"--confined");
     if (statefd >= 0) {
@@ -5764,7 +5764,7 @@ static Str sbbwrap(Os *os, Arena *a, SandboxPlan *p, Slice<char const *> rest,
     }
     char ebuf[128] = {};
     return concat(a, "bwrap would not start: ",
-                  bashcstr(errtext(err, ebuf, strerror_r(err, ebuf, sizeof(ebuf)))));
+                  sbcstr(errtext(err, ebuf, strerror_r(err, ebuf, sizeof(ebuf)))));
 }
 
 // Landlock in place: bwrap's runs are confined from outside instead
@@ -5828,7 +5828,7 @@ static Str sbapplylinux(Os *os, Arena *a, SandboxPlan *p)
 // failure after a good probe means a bug or a crafted path: the caller
 // must never run unconfined, as only the engine chooses to (mode = off).
 // Returns why not, or empty once confined.
-static Str sbconfine(Os *os, Arena *a, BashGuard *guard, Slice<Str> *env, b32 confined,
+static Str sbconfine(Os *os, Arena *a, SbGuard *guard, Slice<Str> *env, b32 confined,
                      i32 statefd, Slice<char const *> rest,
                      char const **outer)
 {
@@ -5901,7 +5901,7 @@ static char const **sbenvp(Arena *a, Slice<Str> env)
     return r;
 }
 
-// `prospero --sandbox ...` (bashstate.cpp): confined, then the shell,
+// `prospero --sandbox ...` (sandboxargs.cpp): confined, then the shell,
 // exec'd in this process, so that pids, stops and jobs are as for any
 // shell the reaper starts (bwrap adds its own process). Never runs it
 // unconfined: a guard it cannot read, or one with no sandbox, refuses.
@@ -5917,7 +5917,7 @@ static char const **sbenvp(Arena *a, Slice<Str> env)
 
     Str *args = alloc<Str>(&a, argc);
     for (i32 i = 0; i < argc; i++) {
-        args[i] = bashcstr(argv[i]);
+        args[i] = sbcstr(argv[i]);
     }
     SandboxArgs sa = sandboxargs(&a, args, argc, 1);
     if (!sa.ok) {
@@ -5950,7 +5950,7 @@ static char const **sbenvp(Arena *a, Slice<Str> env)
         sa.guard = finish(&b);
     }
 #endif
-    BashGuard guard = bashguarddecode(&a, bashslurp(&a, sa.guard));
+    SbGuard guard = sbguarddecode(&a, sbslurp(&a, sa.guard));
     if (!guard.ok) {
         fail("its guard file is missing or bad");
     } else if (guard.sandbox == SANDBOX_OFF) {
@@ -5964,7 +5964,7 @@ static char const **sbenvp(Arena *a, Slice<Str> env)
 
     Slice<Str> env = {};
     for (char **e = environ; *e; e++) {
-        env = push(&a, env, bashcstr(*e));
+        env = push(&a, env, sbcstr(*e));
     }
     env = sbouter(&a, env);
     char const **outer = sbenvp(&a, env);
@@ -6010,9 +6010,9 @@ static char const **sbenvp(Arena *a, Slice<Str> env)
     i32  err = errno;
     char ebuf[128] = {};
     writeall(2, "prospero: ");
-    writeall(2, bashcstr(argv[sa.rest]));
+    writeall(2, sbcstr(argv[sa.rest]));
     writeall(2, ": ");
-    writeall(2, bashcstr(errtext(err, ebuf, strerror_r(err, ebuf, sizeof(ebuf)))));
+    writeall(2, sbcstr(errtext(err, ebuf, strerror_r(err, ebuf, sizeof(ebuf)))));
     writeall(2, "\n");
     _exit(err==ENOENT ? 127 : 126);
 }
@@ -6053,7 +6053,7 @@ static char const **sbenvp(Arena *a, Slice<Str> env)
         _exit(2);
     }
     Read      rd = os_read(&os, &a, Str{(u8 *)argv[2], (iz)__builtin_strlen(argv[2])}, 1<<24);
-    BashGuard bg = rd.err ? BashGuard{} : bashguarddecode(&a, rd.data);
+    SbGuard bg = rd.err ? SbGuard{} : sbguarddecode(&a, rd.data);
     if (!bg.ok) {
         writeall(2, "prospero: --sandbox-profile: bad guard file\n");
         _exit(2);

@@ -1,7 +1,7 @@
 // The guard file: the session's guard, and the sandbox's fields for it
 // (sandbox.cpp), which the engine writes for the agent's runs and
 // `prospero --sandbox` (main_posix.cpp) reads to confine one. Portable,
-// so the tests cover it. bashguardgit also answers gitcontrol.
+// so the tests cover it. sbguardgit also answers gitcontrol.
 //
 // The file, NUL-separated: a version line, then "mode" (build, plan or
 // bypass), "cwd", "win" (0 or 1), "roots" with a count and that many
@@ -17,9 +17,9 @@
 // at the file system.
 
 enum : i32 {
-    BASHG_BUILD,
-    BASHG_PLAN,
-    BASHG_BYPASS,
+    GUARD_BUILD,
+    GUARD_PLAN,
+    GUARD_BYPASS,
 };
 
 enum : i32 {
@@ -41,12 +41,12 @@ enum : i32 {
     GUARDP_RUNDIR,    // Linux: XDG_RUNTIME_DIR itself
 };
 
-struct BashGuardPath {
+struct SbGuardPath {
     Str path;
     i32 kind;
 };
 
-struct BashGuard {
+struct SbGuard {
     Guard      g;
     i32        mode;
     Slice<Str> config;      // the configuration's files, real paths
@@ -61,114 +61,114 @@ struct BashGuard {
     b32              sbfail;    // a test's: the host fails to apply it
     Slice<Str>       temps;     // the system's temporary directories,
                                 //   unless [guard] temp = ask
-    Slice<BashGuardPath> caches;   // GUARDP_CACHE, GUARDP_WRITABLE
+    Slice<SbGuardPath> caches;   // GUARDP_CACHE, GUARDP_WRITABLE
     Slice<Str>       gitdirs;   // linked worktrees' git dirs, writable
-    Slice<BashGuardPath> gitkeep;  // git's control files: GUARDP_FILE, _DIR
-    Slice<BashGuardPath> sockets;  // hidden services
-    Slice<BashGuardPath> runtime;  // Linux: XDG_RUNTIME_DIR and what stays
+    Slice<SbGuardPath> gitkeep;  // git's control files: GUARDP_FILE, _DIR
+    Slice<SbGuardPath> sockets;  // hidden services
+    Slice<SbGuardPath> runtime;  // Linux: XDG_RUNTIME_DIR and what stays
     Str              peers;     // where all sessions' scratch goes
     b32              ok;
 };
 
-static Str const bashguardmagic = "prospero-guard 4";
+static Str const sbguardmagic = "prospero-guard 4";
 
 static Str const sandboxnames[] = {"off", "seatbelt", "bwrap", "landlock"};
 
 static Str const guardpkinds = "fdcwtpkr";
 
-static void bashguardpaths(Buf *b, Str key, Slice<BashGuardPath> ps)
+static void sbguardpaths(Buf *b, Str key, Slice<SbGuardPath> ps)
 {
-    bashfield(b, key);
+    sbfield(b, key);
     print(b, (i64)ps.len);
     putbyte(b, 0);
     for (iz i = 0; i < ps.len; i++) {
-        bashfield(b, ps[i].path);
-        bashfield(b, takehead(cuthead(guardpkinds, ps[i].kind), 1));
+        sbfield(b, ps[i].path);
+        sbfield(b, takehead(cuthead(guardpkinds, ps[i].kind), 1));
     }
 }
 
-static void bashguardstrs(Buf *b, Str key, Slice<Str> ss)
+static void sbguardstrs(Buf *b, Str key, Slice<Str> ss)
 {
-    bashfield(b, key);
+    sbfield(b, key);
     print(b, (i64)ss.len);
     putbyte(b, 0);
     for (iz i = 0; i < ss.len; i++) {
-        bashfield(b, ss[i]);
+        sbfield(b, ss[i]);
     }
 }
 
-static void bashguardroots(Buf *b, Str key, Slice<GuardRoot> rs, b32 holes)
+static void sbguardroots(Buf *b, Str key, Slice<GuardRoot> rs, b32 holes)
 {
-    bashfield(b, key);
+    sbfield(b, key);
     print(b, (i64)rs.len);
     putbyte(b, 0);
     for (iz i = 0; i < rs.len; i++) {
-        bashfield(b, rs[i].lex);
-        bashfield(b, rs[i].real);
+        sbfield(b, rs[i].lex);
+        sbfield(b, rs[i].real);
         if (holes) {
-            bashfield(b, rs[i].deny ? Str("1") : Str("0"));
+            sbfield(b, rs[i].deny ? Str("1") : Str("0"));
         } else {
-            bashfield(b, rs[i].read ? Str("r") : Str("w"));
+            sbfield(b, rs[i].read ? Str("r") : Str("w"));
         }
     }
 }
 
-static Str bashguardencode(Arena *a, BashGuard *bg)
+static Str sbguardencode(Arena *a, SbGuard *bg)
 {
     Buf b(a, 1024);
-    bashfield(&b, bashguardmagic);
-    bashfield(&b, "mode");
-    bashfield(&b, bg->mode==BASHG_PLAN   ? Str("plan")   :
-                  bg->mode==BASHG_BYPASS ? Str("bypass") : Str("build"));
-    bashfield(&b, "cwd");
-    bashfield(&b, bg->g.cwd);
-    bashfield(&b, "win");
-    bashfield(&b, bg->g.win ? Str("1") : Str("0"));
-    bashguardroots(&b, "roots", bg->g.roots, 0);
-    bashguardroots(&b, "holes", bg->g.holes, 1);
-    bashfield(&b, "config");
+    sbfield(&b, sbguardmagic);
+    sbfield(&b, "mode");
+    sbfield(&b, bg->mode==GUARD_PLAN   ? Str("plan")   :
+                  bg->mode==GUARD_BYPASS ? Str("bypass") : Str("build"));
+    sbfield(&b, "cwd");
+    sbfield(&b, bg->g.cwd);
+    sbfield(&b, "win");
+    sbfield(&b, bg->g.win ? Str("1") : Str("0"));
+    sbguardroots(&b, "roots", bg->g.roots, 0);
+    sbguardroots(&b, "holes", bg->g.holes, 1);
+    sbfield(&b, "config");
     print(&b, (i64)bg->config.len);
     putbyte(&b, 0);
     for (iz i = 0; i < bg->config.len; i++) {
-        bashfield(&b, bg->config[i]);
+        sbfield(&b, bg->config[i]);
     }
-    bashfield(&b, "state");
-    bashfield(&b, bg->statereal);
-    bashfield(&b, "plan");
-    bashfield(&b, bg->planfile);
-    bashfield(&b, "scratch");
-    bashfield(&b, bg->scratchreal);
-    bashguardstrs(&b, "keys", bg->keys);
-    bashfield(&b, "sandbox");
-    bashfield(&b, sandboxnames[bg->sandbox]);
-    bashfield(&b, bg->sbdetail);
-    bashfield(&b, bg->sbfail ? Str("1") : Str("0"));
-    bashguardstrs(&b, "temps", bg->temps);
-    bashguardpaths(&b, "caches", bg->caches);
-    bashguardstrs(&b, "gitdirs", bg->gitdirs);
-    bashguardpaths(&b, "gitkeep", bg->gitkeep);
-    bashguardpaths(&b, "sockets", bg->sockets);
-    bashguardpaths(&b, "runtime", bg->runtime);
-    bashfield(&b, "peers");
-    bashfield(&b, bg->peers);
-    bashfield(&b, "end");
+    sbfield(&b, "state");
+    sbfield(&b, bg->statereal);
+    sbfield(&b, "plan");
+    sbfield(&b, bg->planfile);
+    sbfield(&b, "scratch");
+    sbfield(&b, bg->scratchreal);
+    sbguardstrs(&b, "keys", bg->keys);
+    sbfield(&b, "sandbox");
+    sbfield(&b, sandboxnames[bg->sandbox]);
+    sbfield(&b, bg->sbdetail);
+    sbfield(&b, bg->sbfail ? Str("1") : Str("0"));
+    sbguardstrs(&b, "temps", bg->temps);
+    sbguardpaths(&b, "caches", bg->caches);
+    sbguardstrs(&b, "gitdirs", bg->gitdirs);
+    sbguardpaths(&b, "gitkeep", bg->gitkeep);
+    sbguardpaths(&b, "sockets", bg->sockets);
+    sbguardpaths(&b, "runtime", bg->runtime);
+    sbfield(&b, "peers");
+    sbfield(&b, bg->peers);
+    sbfield(&b, "end");
     return finish(&b);
 }
 
 // A count, then that many roots or holes, else bad.
-static Slice<GuardRoot> bashguardrootsof(Arena *a, Str *in, b32 *bad, b32 holes)
+static Slice<GuardRoot> sbguardrootsof(Arena *a, Str *in, b32 *bad, b32 holes)
 {
     Slice<GuardRoot> r = {};
-    Int n = parseint(bashnext(in, bad));
+    Int n = parseint(sbnext(in, bad));
     if (*bad || !n.ok || n.val<0 || n.val>in->len) {
         *bad = 1;
         return r;
     }
     for (i64 i = 0; i < n.val && !*bad; i++) {
         GuardRoot t = {};
-        t.lex  = bashnext(in, bad);
-        t.real = bashnext(in, bad);
-        Str k  = bashnext(in, bad);
+        t.lex  = sbnext(in, bad);
+        t.real = sbnext(in, bad);
+        Str k  = sbnext(in, bad);
         if (holes) {
             *bad |= k!="0" && k!="1";
             t.deny = k == "1";
@@ -183,35 +183,35 @@ static Slice<GuardRoot> bashguardrootsof(Arena *a, Str *in, b32 *bad, b32 holes)
 }
 
 // A key, then a count and that many strings, else bad.
-static Slice<Str> bashguardstrsof(Arena *a, Str *in, b32 *bad, Str key)
+static Slice<Str> sbguardstrsof(Arena *a, Str *in, b32 *bad, Str key)
 {
     Slice<Str> r = {};
-    *bad |= bashnext(in, bad) != key;
-    Int n = parseint(bashnext(in, bad));
+    *bad |= sbnext(in, bad) != key;
+    Int n = parseint(sbnext(in, bad));
     if (*bad || !n.ok || n.val<0 || n.val>in->len) {
         *bad = 1;
         return r;
     }
     for (i64 i = 0; i < n.val && !*bad; i++) {
-        r = push(a, r, bashnext(in, bad));
+        r = push(a, r, sbnext(in, bad));
     }
     return r;
 }
 
 // A key, then a count and that many paths and kinds, else bad.
-static Slice<BashGuardPath> bashguardpathsof(Arena *a, Str *in, b32 *bad, Str key)
+static Slice<SbGuardPath> sbguardpathsof(Arena *a, Str *in, b32 *bad, Str key)
 {
-    Slice<BashGuardPath> r = {};
-    *bad |= bashnext(in, bad) != key;
-    Int n = parseint(bashnext(in, bad));
+    Slice<SbGuardPath> r = {};
+    *bad |= sbnext(in, bad) != key;
+    Int n = parseint(sbnext(in, bad));
     if (*bad || !n.ok || n.val<0 || n.val>in->len) {
         *bad = 1;
         return r;
     }
     for (i64 i = 0; i < n.val && !*bad; i++) {
-        BashGuardPath p = {};
-        p.path = bashnext(in, bad);
-        Str k  = bashnext(in, bad);
+        SbGuardPath p = {};
+        p.path = sbnext(in, bad);
+        Str k  = sbnext(in, bad);
         p.kind = -1;
         for (i32 j = 0; k.len==1 && j < guardpkinds.len; j++) {
             p.kind = guardpkinds.data[j]==k.data[0] ? j : p.kind;
@@ -224,83 +224,83 @@ static Slice<BashGuardPath> bashguardpathsof(Arena *a, Str *in, b32 *bad, Str ke
 
 // A guard file's contents; ok 0 for one cut short, of another version,
 // or otherwise wrong, which a host must refuse to run with.
-static BashGuard bashguarddecode(Arena *a, Str data)
+static SbGuard sbguarddecode(Arena *a, Str data)
 {
-    BashGuard r   = {};
-    BashGuard g   = {};
+    SbGuard r   = {};
+    SbGuard g   = {};
     Str       in  = data;
     b32       bad = 0;
     // An engine older than its binary, replaced under it, writes another
     // version: refused, never run unconfined
-    if (bashnext(&in, &bad) != bashguardmagic) return r;
-    if (bashnext(&in, &bad) != "mode")         return r;
-    Str mode = bashnext(&in, &bad);
-    g.mode = mode=="plan" ? BASHG_PLAN : mode=="bypass" ? BASHG_BYPASS : BASHG_BUILD;
+    if (sbnext(&in, &bad) != sbguardmagic) return r;
+    if (sbnext(&in, &bad) != "mode")         return r;
+    Str mode = sbnext(&in, &bad);
+    g.mode = mode=="plan" ? GUARD_PLAN : mode=="bypass" ? GUARD_BYPASS : GUARD_BUILD;
     if (mode!="plan" && mode!="bypass" && mode!="build") return r;
-    if (bashnext(&in, &bad) != "cwd")          return r;
-    g.g.cwd  = bashnext(&in, &bad);
-    if (bashnext(&in, &bad) != "win")          return r;
-    Str win = bashnext(&in, &bad);
+    if (sbnext(&in, &bad) != "cwd")          return r;
+    g.g.cwd  = sbnext(&in, &bad);
+    if (sbnext(&in, &bad) != "win")          return r;
+    Str win = sbnext(&in, &bad);
     if (win!="0" && win!="1")                  return r;
     g.g.win  = win == "1";
-    if (bashnext(&in, &bad) != "roots")        return r;
-    g.g.roots = bashguardrootsof(a, &in, &bad, 0);
-    if (bad || bashnext(&in, &bad) != "holes") return r;
-    g.g.holes = bashguardrootsof(a, &in, &bad, 1);
-    if (bad || bashnext(&in, &bad) != "config") return r;
-    Int n = parseint(bashnext(&in, &bad));
+    if (sbnext(&in, &bad) != "roots")        return r;
+    g.g.roots = sbguardrootsof(a, &in, &bad, 0);
+    if (bad || sbnext(&in, &bad) != "holes") return r;
+    g.g.holes = sbguardrootsof(a, &in, &bad, 1);
+    if (bad || sbnext(&in, &bad) != "config") return r;
+    Int n = parseint(sbnext(&in, &bad));
     if (bad || !n.ok || n.val<0 || n.val>in.len) return r;
     for (i64 i = 0; i < n.val; i++) {
-        g.config = push(a, g.config, bashnext(&in, &bad));
+        g.config = push(a, g.config, sbnext(&in, &bad));
     }
-    if (bashnext(&in, &bad) != "state")        return r;
-    g.statereal   = bashnext(&in, &bad);
-    if (bashnext(&in, &bad) != "plan")         return r;
-    g.planfile    = bashnext(&in, &bad);
-    if (bashnext(&in, &bad) != "scratch")      return r;
-    g.scratchreal = bashnext(&in, &bad);
-    g.keys = bashguardstrsof(a, &in, &bad, "keys");
-    if (bad || bashnext(&in, &bad) != "sandbox") return r;
-    Str sb = bashnext(&in, &bad);
+    if (sbnext(&in, &bad) != "state")        return r;
+    g.statereal   = sbnext(&in, &bad);
+    if (sbnext(&in, &bad) != "plan")         return r;
+    g.planfile    = sbnext(&in, &bad);
+    if (sbnext(&in, &bad) != "scratch")      return r;
+    g.scratchreal = sbnext(&in, &bad);
+    g.keys = sbguardstrsof(a, &in, &bad, "keys");
+    if (bad || sbnext(&in, &bad) != "sandbox") return r;
+    Str sb = sbnext(&in, &bad);
     g.sandbox = -1;
     for (i32 i = 0; i < countof(sandboxnames); i++) {
         g.sandbox = sandboxnames[i]==sb ? i : g.sandbox;
     }
-    g.sbdetail = bashnext(&in, &bad);
-    Str fail   = bashnext(&in, &bad);
+    g.sbdetail = sbnext(&in, &bad);
+    Str fail   = sbnext(&in, &bad);
     if (g.sandbox<0 || (fail!="0" && fail!="1")) return r;
     g.sbfail  = fail == "1";
-    g.temps   = bashguardstrsof(a, &in, &bad, "temps");
-    g.caches  = bashguardpathsof(a, &in, &bad, "caches");
-    g.gitdirs = bashguardstrsof(a, &in, &bad, "gitdirs");
-    g.gitkeep = bashguardpathsof(a, &in, &bad, "gitkeep");
-    g.sockets = bashguardpathsof(a, &in, &bad, "sockets");
-    g.runtime = bashguardpathsof(a, &in, &bad, "runtime");
-    if (bad || bashnext(&in, &bad) != "peers") return r;
-    g.peers   = bashnext(&in, &bad);
-    if (bashnext(&in, &bad)!="end" || bad || in.len || !g.g.cwd.len) return r;
+    g.temps   = sbguardstrsof(a, &in, &bad, "temps");
+    g.caches  = sbguardpathsof(a, &in, &bad, "caches");
+    g.gitdirs = sbguardstrsof(a, &in, &bad, "gitdirs");
+    g.gitkeep = sbguardpathsof(a, &in, &bad, "gitkeep");
+    g.sockets = sbguardpathsof(a, &in, &bad, "sockets");
+    g.runtime = sbguardpathsof(a, &in, &bad, "runtime");
+    if (bad || sbnext(&in, &bad) != "peers") return r;
+    g.peers   = sbnext(&in, &bad);
+    if (sbnext(&in, &bad)!="end" || bad || in.len || !g.g.cwd.len) return r;
     g.ok = 1;
     return g;
 }
 
-static b32 bashguardsame(Str a, Str b, b32 win)
+static b32 sbguardsame(Str a, Str b, b32 win)
 {
     return a.len && (win ? equalfold(a, b) : a==b);
 }
 
 // Whether a write reaches git's control files (gitkeep): its hooks and
 // configuration, which git itself runs outside any sandbox.
-static b32 bashguardgit(BashGuard *bg, Str lex, Str real)
+static b32 sbguardgit(SbGuard *bg, Str lex, Str real)
 {
     b32 win = bg->g.win;
     for (iz i = 0; i < bg->gitkeep.len; i++) {
-        BashGuardPath *k = &bg->gitkeep[i];
+        SbGuardPath *k = &bg->gitkeep[i];
         if (k->kind == GUARDP_DIR) {
             if (within(k->path, lex, win) || (real.data && within(k->path, real, win))) {
                 return 1;
             }
-        } else if (bashguardsame(k->path, lex, win) ||
-                   (real.data && bashguardsame(k->path, real, win))) {
+        } else if (sbguardsame(k->path, lex, win) ||
+                   (real.data && sbguardsame(k->path, real, win))) {
             return 1;
         }
     }

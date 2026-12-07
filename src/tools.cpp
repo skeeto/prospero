@@ -3876,7 +3876,7 @@ static ShellCmd shellcmd(Arena *a, Shell *sh, b32 windows, Str command)
     return r;
 }
 
-// A host shell's command as `prospero --sandbox` runs it (bashstate.cpp):
+// A host shell's command as `prospero --sandbox` runs it (sandboxargs.cpp):
 // self the executable, guard the session's guard file, state where
 // bwrap's marker goes (none but under bwrap), loader the run's loader
 // variables (NAME=VALUE), which it sets once confined.
@@ -3937,7 +3937,7 @@ struct ShellEnd {
     b32  direct;    // a command's program ([command]), not the shell's
     b32  nojobtools;  // the session has no job_output and job_kill
     i32  sandbox;   // SANDBOX_*: the OS sandbox held it
-    i32  sbmode;    // BASHG_*: in this mode
+    i32  sbmode;    // GUARD_*: in this mode
     Str  command;   // what ran, for the sudo note
     b32  sbtold;    // the session knows what it lets programs write: set
                     // once a result says
@@ -4054,11 +4054,11 @@ static void shellboxnote(Buf *b, Str head, Str tail, ShellEnd *e)
         print(b, refused);
         print(b, "\" is likely the sandbox that commands run in. ");
         switch (e->sbmode) {
-        case 1:  // BASHG_PLAN
+        case 1:  // GUARD_PLAN
             print(b, "In plan mode they write only the plan file, your scratch "
                      "files, temporary folders and caches");
             break;
-        case 2:  // BASHG_BYPASS
+        case 2:  // GUARD_BYPASS
             print(b, "In Bypass mode they write anywhere but paths the user "
                      "denied and Prospero's own state");
             break;

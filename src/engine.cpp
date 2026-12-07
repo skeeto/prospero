@@ -418,7 +418,7 @@ struct Job {
     i64   seen;      // its output's size at the agent's last job_output,
                      // or -1: polling, if no larger at the next
     i32   sandbox;   // SANDBOX_*: the OS sandbox it runs in
-    i32   sbmode;    // BASHG_*: and the guard's mode then
+    i32   sbmode;    // GUARD_*: and the guard's mode then
 };
 
 // The original of a file the harness changed, kept as snap/<n> in the
@@ -554,7 +554,7 @@ struct ShellRun {
     b32  fold;      // grep ignore_case
     Str  state;     // absolute: bwrap's state file, foreground only
     i32  sandbox;   // SANDBOX_*: the OS sandbox it ran in
-    i32  sbmode;    // BASHG_*: and the guard's mode then
+    i32  sbmode;    // GUARD_*: and the guard's mode then
     // A [command]'s program, run as the shell's commands are (cmdcall)
     b32  cmd;
     Slice<Str> writes;  // its write values, and the configuration's files
@@ -811,7 +811,7 @@ struct Session {
     Slice<Str>   roots;     // extra workspace roots
     WtSess       wt;        // its worktree, if a worktree session's
     i32          shbox;     // the last guard file's sandbox (SANDBOX_*)
-    i32          shboxmode; //   and mode (BASHG_*)
+    i32          shboxmode; //   and mode (GUARD_*)
     b32          sbtold;    // told what the sandbox lets programs write
     Slice<Str>   shgitkeep; // git's control files, which the Linux backends
     Slice<u64>   shgitsum;  //   leave to the hook, summed before a run
@@ -7587,7 +7587,7 @@ static Str sbreal(Engine *e, Arena *a, Str path)
     return real.data ? real : lex;
 }
 
-static void sbpath(Engine *e, Arena *a, Slice<BashGuardPath> *ps, Str path, i32 kind)
+static void sbpath(Engine *e, Arena *a, Slice<SbGuardPath> *ps, Str path, i32 kind)
 {
     Str real = sbreal(e, a, path);
     for (iz i = 0; real.len && i < ps->len; i++) {
@@ -7596,12 +7596,12 @@ static void sbpath(Engine *e, Arena *a, Slice<BashGuardPath> *ps, Str path, i32 
         }
     }
     if (real.len) {
-        *ps = push(a, *ps, BashGuardPath{real, kind});
+        *ps = push(a, *ps, SbGuardPath{real, kind});
     }
 }
 
 // Names beginning with prefix in a folder: its real path, then the name.
-static void sbprefix(Engine *e, Arena *a, Slice<BashGuardPath> *ps, Str dir, Str prefix)
+static void sbprefix(Engine *e, Arena *a, Slice<SbGuardPath> *ps, Str dir, Str prefix)
 {
     Str real = sbreal(e, a, dir);
     if (real.len) {
@@ -7612,9 +7612,9 @@ static void sbprefix(Engine *e, Arena *a, Slice<BashGuardPath> *ps, Str dir, Str
 // Where tools keep caches, which sandboxed programs may write in Build
 // and Plan, from the engine's own environment (never a run's), then the
 // folders of [sandbox] writable. Never where programs are installed.
-static Slice<BashGuardPath> sandboxcaches(Engine *e, Arena *a)
+static Slice<SbGuardPath> sandboxcaches(Engine *e, Arena *a)
 {
-    Slice<BashGuardPath> r    = {};
+    Slice<SbGuardPath> r    = {};
     b32                  win  = HOST_WINDOWS;
     Str                  home = e->home;
     auto env = [&](Str name) { return envget(e->env, name, win); };
@@ -7656,9 +7656,9 @@ static Slice<BashGuardPath> sandboxcaches(Engine *e, Arena *a)
 // The local services sandboxed programs may not reach, but for those
 // [sandbox] services names: Prospero's own sockets always, and on macOS
 // sshd on localhost. A folder of sockets is also unwritable to them.
-static Slice<BashGuardPath> sandboxsockets(Engine *e, Arena *a)
+static Slice<SbGuardPath> sandboxsockets(Engine *e, Arena *a)
 {
-    Slice<BashGuardPath> r    = {};
+    Slice<SbGuardPath> r    = {};
     b32                  win  = HOST_WINDOWS;
     Str                  home = e->home;
     Str                  svc  = cfgget(e->cfg, "sandbox", "", "services", 0);
@@ -7675,7 +7675,7 @@ static Slice<BashGuardPath> sandboxsockets(Engine *e, Arena *a)
     }
     sbprefix(e, a, &r, tmp, "prospero-");  // the link to it (os_endpoint)
     #ifdef __APPLE__
-    r = push(a, r, BashGuardPath{"22", GUARDP_TCP});  // sshd: a port, not a path
+    r = push(a, r, SbGuardPath{"22", GUARDP_TCP});  // sshd: a port, not a path
     #endif
     if (!cfghasword(svc, "docker")) {
         dir(at(home, ".docker/run"));
@@ -7736,21 +7736,21 @@ static Slice<BashGuardPath> sandboxsockets(Engine *e, Arena *a)
 // systemd's sockets live there, and through them systemd-run starts
 // programs outside any sandbox), but for the SSH and GPG agents and what
 // [sandbox] services names, which stay.
-static Slice<BashGuardPath> sandboxruntime(Engine *e, Arena *a)
+static Slice<SbGuardPath> sandboxruntime(Engine *e, Arena *a)
 {
-    Slice<BashGuardPath> r = {};
+    Slice<SbGuardPath> r = {};
     #ifdef __linux__
     Str rundir = sbreal(e, a, envget(e->env, "XDG_RUNTIME_DIR", 0));
     if (!rundir.len || os_stat(e->os, *a, rundir).type!=STAT_DIR) {
         return r;
     }
-    r = push(a, r, BashGuardPath{rundir, GUARDP_RUNDIR});
+    r = push(a, r, SbGuardPath{rundir, GUARDP_RUNDIR});
     Str  svc  = cfgget(e->cfg, "sandbox", "", "services", 0);
     auto keep = [&](Str path) {
         Str real = sbreal(e, a, path);
         if (real.len && real!=rundir && within(rundir, real, 0) &&
             os_stat(e->os, *a, real).type!=STAT_MISSING) {
-            r = push(a, r, BashGuardPath{real, GUARDP_KEEP});
+            r = push(a, r, SbGuardPath{real, GUARDP_KEEP});
         }
     };
     auto named = [&](Str prefix) {
@@ -7794,7 +7794,7 @@ static Slice<BashGuardPath> sandboxruntime(Engine *e, Arena *a)
 // sandboxed programs may write when it is Prospero's own worktree, or
 // git's back-link names this one: never on a file's word alone that a
 // command could have written, while a protection may rest on one.
-static void sandboxgit(Session *s, Arena *a, BashGuard *bg, Str dir)
+static void sandboxgit(Session *s, Arena *a, SbGuard *bg, Str dir)
 {
     Engine *e   = s->e;
     Os     *os  = e->os;
@@ -7868,7 +7868,7 @@ static void sandboxgit(Session *s, Arena *a, BashGuard *bg, Str dir)
 // git's control files for the working directory and the write roots,
 // but those in temp, scratch and the state directory: bg's temps,
 // scratch and state (real) as the guard file has them.
-static void sandboxgits(Session *s, Arena *a, BashGuard *bg)
+static void sandboxgits(Session *s, Arena *a, SbGuard *bg)
 {
     sandboxgit(s, a, bg, s->cwd);
     for (iz i = 0; i < bg->g.roots.len; i++) {
@@ -7895,7 +7895,7 @@ static b32 gitcontrol(Session *s, Arena scratch, Str path)
     if (!path.len || cut(path, 0).ok) {
         return 0;
     }
-    BashGuard bg = {};
+    SbGuard bg = {};
     bg.g = s->guard;
     if (s->scratch.len) {
         bg.scratchreal = sbreal(s->e, &scratch, s->scratch);
@@ -7905,12 +7905,12 @@ static b32 gitcontrol(Session *s, Arena scratch, Str path)
     }
     sandboxgits(s, &scratch, &bg);
     Str lex = normpath(&scratch, s->guard.cwd, path, HOST_WINDOWS);
-    return bashguardgit(&bg, lex, sbreal(s->e, &scratch, lex));
+    return sbguardgit(&bg, lex, sbreal(s->e, &scratch, lex));
 }
 
 // The guard file's sandbox fields (sandbox.cpp), for a run in Build,
 // Plan or Bypass with backend sb.
-static void sandboxguard(Session *s, Arena *a, BashGuard *bg, i32 sb)
+static void sandboxguard(Session *s, Arena *a, SbGuard *bg, i32 sb)
 {
     Engine *e = s->e;
     bg->sandbox = sb;
@@ -7983,7 +7983,7 @@ static u64 shgitsum(Os *os, Arena scratch, Str path)
 // Linux: what a run's programs might change unseen, as neither backend
 // holds it all (Landlock leaves git's files to the hook, bwrap a missing
 // one), summed now for shgitcheck after the run.
-static void shgitsnap(Session *s, Arena *a, BashGuard *bg)
+static void shgitsnap(Session *s, Arena *a, SbGuard *bg)
 {
     Engine *e  = s->e;
     b32     same = s->shgitkeep.len == bg->gitkeep.len;
@@ -8044,7 +8044,7 @@ static void shgitcheck(Session *s, Arena scratch)
                                                        "\n"), note) : note);
 }
 
-// The session's guard (bashguard.cpp), with the sandbox's fields
+// The session's guard (sandboxguard.cpp), with the sandbox's fields
 // (sandbox.cpp), as `prospero --sandbox` confines a run to it, written for
 // each run to out/shell.guard (os_write replaces it whole,
 // as a run before may still read it). A run reads it as it starts, and so keeps
@@ -8058,9 +8058,9 @@ static Str shellguardfile(Session *s, Arena *a)
     Str       dir  = join(a, s->dir, "out");
     Str       path = join(a, dir, "shell.guard");
     Arena     t    = *a;  // scratch, past what is returned
-    BashGuard bg   = {};
+    SbGuard bg   = {};
     bg.g    = s->guard;
-    bg.mode = planning(s) ? BASHG_PLAN : bypassing(s) ? BASHG_BYPASS : BASHG_BUILD;
+    bg.mode = planning(s) ? GUARD_PLAN : bypassing(s) ? GUARD_BYPASS : GUARD_BUILD;
     if (e->statedir.len) {
         Str lex = normpath(&t, s->guard.cwd, e->statedir, win);
         bg.statereal = realpathof(os, &t, lex, win);
@@ -8123,7 +8123,7 @@ static Str shellguardfile(Session *s, Arena *a)
     if (sb != SANDBOX_OFF) {
         sandboxguard(s, &t, &bg, sb);
     }
-    if ((sb==SANDBOX_BWRAP || sb==SANDBOX_LANDLOCK) && bg.mode==BASHG_PLAN &&
+    if ((sb==SANDBOX_BWRAP || sb==SANDBOX_LANDLOCK) && bg.mode==GUARD_PLAN &&
         s->planfile.len && os_stat(os, t, s->planfile).type==STAT_MISSING) {
         // bwrap mounts, and Landlock grants, only a path there is: the
         // plan file, empty (which reads as no plan), for programs to
@@ -8131,14 +8131,14 @@ static Str shellguardfile(Session *s, Arena *a)
         os_mkdirs(os, t, parentdir(s->planfile));
         os_write(os, t, s->planfile, "");
     }
-    if ((sb==SANDBOX_LANDLOCK || sb==SANDBOX_BWRAP) && bg.mode!=BASHG_BYPASS) {
+    if ((sb==SANDBOX_LANDLOCK || sb==SANDBOX_BWRAP) && bg.mode!=GUARD_BYPASS) {
         shgitsnap(s, &t, &bg);
     } else {
         s->shgitkeep.len = 0;
     }
     s->shbox     = sb;
     s->shboxmode = bg.mode;
-    Str data = bashguardencode(&t, &bg);
+    Str data = sbguardencode(&t, &bg);
     os_mkdirs(os, t, dir);
     if (!os_write(os, t, path, data)) {
         os_remove(os, t, path);
