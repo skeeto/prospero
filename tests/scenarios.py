@@ -2384,6 +2384,42 @@ def memory_plan(t):
     t.check(rc == 0, f"headless exit {rc}")
 
 
+@scenario(bound=15)
+def memory_refuse(t):
+    """write and edit of a memory's files are refused at once, unasked,
+    saying to use the memory tool (#139); the files stay as saved."""
+    r = t.run()
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    t.check(not r.all("ask"), f"no ask: {r.all('ask')}")
+    ends = r.all("tool.end")
+    t.check([e["status"] for e in ends] == ["ok", "denied", "denied"],
+            f"statuses {[(e['status'], e['text'][:80]) for e in ends]}")
+    t.check(ends[1]["text"].startswith("Not done: edit may not change ") and
+            "call memory with action save and name hosts," in ends[1]["text"],
+            f"edit: {ends[1]['text']}")
+    t.check(ends[2]["text"].startswith("Not done: write may not change ") and
+            "MEMORY.md follows the memory tool's saves" in ends[2]["text"],
+            f"write: {ends[2]['text']}")
+    d = memdir(t, r.events)
+    t.check(memfiles(t, d) == f"- [hosts](hosts.md) {DASH} Test hosts\n", f"index {memfiles(t, d)!r}")
+    t.check(t.host.read(t.host.join(d, "hosts.md")).endswith("\nbiron.\n"), "the file kept")
+
+
+@scenario(conf={"_extra": "[model {model}]\nedit_format = patch\n"}, bound=15)
+def memory_refuse_patch(t):
+    """A patch changing a memory's file is refused as edit is."""
+    r = t.run()
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    t.check(not r.all("ask"), f"no ask: {r.all('ask')}")
+    ends = r.all("tool.end")
+    t.check([e["status"] for e in ends] == ["ok", "denied"],
+            f"statuses {[(e['status'], e['text'][:80]) for e in ends]}")
+    t.check("call memory with action save and name hosts," in ends[1]["text"],
+            f"patch: {ends[1]['text']}")
+    d = memdir(t, r.events)
+    t.check(t.host.read(t.host.join(d, "hosts.md")).endswith("\nbiron.\n"), "the file kept")
+
+
 @scenario(bound=20)
 def memory_limits(t):
     """Past 200 lines the prompt shows the first 200 with a note, and a

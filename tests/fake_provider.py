@@ -1145,6 +1145,37 @@ def sc_memory_plan(model, n, req):
         yield from answer(model, "Saved, still planning.")
 
 
+def memdir_of(req):
+    m = re.search(r"notes you saved for later sessions in it, kept in (.+?)\. Every new",
+                  req["messages"][0]["content"])
+    return m.group(1) if m else "nowhere"
+
+
+def sc_memory_refuse(model, n, req):
+    # Saves, then tries the file tools on the memory's files (#139)
+    d, k = memdir_of(req), step(req)
+    if k == 0:
+        yield from tool(model, n, *memsave("hosts", "Test hosts", "reference", "biron.\n"))
+    elif k == 1:
+        yield from tool(model, n, "edit", {"path": d + "/hosts.md", "old_string": "biron.",
+                                           "new_string": "rat."})
+    elif k == 2:
+        yield from tool(model, n, "write", {"path": d + "/MEMORY.md", "content": "gone\n"})
+    else:
+        yield from answer(model, "Refused.")
+
+
+def sc_memory_refuse_patch(model, n, req):
+    d, k = memdir_of(req), step(req)
+    if k == 0:
+        yield from tool(model, n, *memsave("hosts", "Test hosts", "reference", "biron.\n"))
+    elif k == 1:
+        yield from tool(model, n, "edit", {"patch":
+            f"*** Begin Patch\n*** Update File: {d}/hosts.md\n-biron.\n+rat.\n*** End Patch"})
+    else:
+        yield from answer(model, "Refused.")
+
+
 def sc_memory_limits(model, n, req):
     if n in (0, 2):
         yield from tool(model, n, *memsave(f"m{n}", f"Memory {n}"))

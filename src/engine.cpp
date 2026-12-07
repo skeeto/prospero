@@ -5084,6 +5084,59 @@ static void logmem(Session *s, Arena scratch, Str why)
     ssend(s, &w);
 }
 
+// Whether a path is in the session's memory directory, lexically or
+// where it leads, however either is spelled.
+static b32 inmemdir(Session *s, Arena scratch, Str path)
+{
+    if (!s->memdir.len) {
+        return 0;
+    }
+    Os *os    = s->e->os;
+    b32 win   = s->guard.win;
+    Str p     = normpath(&scratch, s->guard.cwd, path, win);
+    Str real  = realpathof(os, &scratch, p, win);
+    Str mem   = normpath(&scratch, s->guard.cwd, s->memdir, win);
+    Str mreal = realpathof(os, &scratch, mem, win);
+    return within(mem, p, win) || (real.data && within(mem, real, win)) ||
+           (mreal.data && (within(mreal, p, win) ||
+                           (real.data && within(mreal, real, win))));
+}
+
+// Why a file tool or command may not write a path in the memory
+// directory: only the memory tool writes there (#139), under its lock,
+// keeping each file's frontmatter and its line in MEMORY.md together.
+// Refused at once, never asked about, also in Bypass mode.
+static Str memrefusal(Session *s, Arena *a, Str who, Str path)
+{
+    Str base = path;
+    for (iz i = path.len; i > 0; i--) {
+        if (path[i-1]=='/' || (s->guard.win && path[i-1]=='\\')) {
+            base = cuthead(path, i);
+            break;
+        }
+    }
+    Buf b(a, 768 + path.len);
+    print(&b, "Not done: ");
+    print(&b, who);
+    print(&b, " may not change ");
+    print(&b, path);
+    print(&b, ", which is in your memory: only the memory tool changes "
+              "memories, and nothing was written. ");
+    if (endswith(base, ".md") && !(s->guard.win ? equalfold(base, "MEMORY.md")
+                                                : base=="MEMORY.md")) {
+        print(&b, "To update this memory, call memory with action save and "
+                  "name ");
+        print(&b, takehead(base, base.len-3));
+        print(&b, ", giving its whole new text, which replaces its file and "
+                  "its line in MEMORY.md; to remove it, forget it.");
+    } else {
+        print(&b, "MEMORY.md follows the memory tool's saves and forgets: "
+                  "to update a memory, save it again under its name with its "
+                  "whole new text; to remove one, forget it.");
+    }
+    return finish(&b);
+}
+
 static void memlogstart(Session *s, Arena scratch)
 {
     if (s->memlog) {
@@ -5119,6 +5172,10 @@ static Str memprompt(Session *s, Arena *a)
             "before you rely on it, and fix or forget it if it is wrong.\n\n"
             "Save a memory with the memory tool when you learn something a "
             "later session here would need and could not easily find again. "
+            "Change memories only through the memory tool, never with write, "
+            "edit or a command: to update one, save it again under its name "
+            "with its whole new text, which replaces its file and its line "
+            "in MEMORY.md. "
             "Its type is one of:\n"
             "- user: who the user is, their role and expertise, how they "
             "like to work;\n"
@@ -5658,6 +5715,21 @@ static Str planpatchout(Session *s, Arena scratch, Patch *p)
         if (f->file.data && !planallows(s, scratch, f->file)) {
             return f->file;
         } else if (f->fileto.data && !planallows(s, scratch, f->fileto)) {
+            return f->fileto;
+        }
+    }
+    return {};
+}
+
+// The first file a patch changes in the memory directory, or null.
+// The patch's paths are absolute (patchguard).
+static Str mempatchout(Session *s, Arena scratch, Patch *p)
+{
+    for (iz i = 0; s->memdir.len && i<p->files.len; i++) {
+        PatchFile *f = &p->files[i];
+        if (f->file.data && inmemdir(s, scratch, f->file)) {
+            return f->file;
+        } else if (f->fileto.data && inmemdir(s, scratch, f->fileto)) {
             return f->fileto;
         }
     }
@@ -17903,6 +17975,8 @@ static b32 cmdcall(Session *s, Arena scratch, CmdTool *ct)
             print(&b, deny);
             print(&b, " out.");
             text = finish(&b);
+        } else if (!read && inmemdir(s, scratch, g.path)) {
+            text = memrefusal(s, &scratch, who, g.path);
         } else if (bypass && g.deny.data) {
             text = guarddenyrefusal(&scratch, who, g.path, g.deny);
         } else if (bypass && !read && bypassrefuses(s, scratch, g.path, 1)) {
@@ -18067,8 +18141,14 @@ static b32 runtool(Session *s, Arena scratch)
     // none of them, but refuses some (runfile, runpatch).
     b32 bypass = bypassing(s);
     if (!s->blocked && tool==TOOL_EDIT && s->te.edit==EDIT_PATCH && !args.issues.len) {
-        PatchGuard pg = patchguard(s, &scratch, &args.patch, {});
-        if (planpatchout(s, scratch, &args.patch).data || bypass) {
+        PatchGuard pg  = patchguard(s, &scratch, &args.patch, {});
+        Str        mem = mempatchout(s, scratch, &args.patch);
+        if (mem.data) {
+            toolstart(s, scratch);
+            Str text = memrefusal(s, &scratch, toolnames[TOOL_EDIT], mem);
+            toolend(s, scratch, "denied", text, 0, 0, {}, 0);
+            return 1;
+        } else if (planpatchout(s, scratch, &args.patch).data || bypass) {
             toolstart(s, scratch);
             return runfile(s, scratch, tool, s->guard.cwd, &args);  // or refused
         } else if (pg.many) {
@@ -18087,6 +18167,12 @@ static b32 runtool(Session *s, Arena scratch)
     if (!s->blocked && tool!=TOOL_NONE && toolhaspath(tool) && !args.issues.len) {
         Str       want = args.path.data ? args.path : Str(".");
         GuardPath g    = guardpath(e->os, &scratch, &s->guard, want, toolreads(tool));
+        if (!toolreads(tool) && inmemdir(s, scratch, g.path)) {
+            toolstart(s, scratch);
+            Str text = memrefusal(s, &scratch, toolnames[tool], g.path);
+            toolend(s, scratch, "denied", text, 0, 0, {}, 0);
+            return 1;
+        }
         b32       mine = isplanfile(s, g.path) ||  // the harness's own file
                          (toolreads(tool) && !g.deny.data &&
                           ancestorplan(s, scratch, g.path));
@@ -20237,16 +20323,7 @@ static b32 cmdwritable(Session *s, Arena scratch, Str path)
     b32 win  = s->guard.win;
     Str p    = normpath(&scratch, s->guard.cwd, path, win);
     Str real = realpathof(os, &scratch, p, win);
-    if (guardwritable(&s->guard, p, real)) {
-        return 1;
-    } else if (!s->memdir.len) {
-        return 0;
-    }
-    Str mem  = normpath(&scratch, s->guard.cwd, s->memdir, win);
-    Str mreal = realpathof(os, &scratch, mem, win);
-    return within(mem, p, win) || (real.data && within(mem, real, win)) ||
-           (mreal.data && (within(mreal, p, win) ||
-                           (real.data && within(mreal, real, win))));
+    return guardwritable(&s->guard, p, real) || inmemdir(s, scratch, p);
 }
 
 // An executable on a PATH, by its file name with each of exts appended

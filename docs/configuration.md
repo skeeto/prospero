@@ -375,8 +375,9 @@ Memory is the agent's own, as Claude Code's auto memory is: for each
 project, below `memory` in the state directory, a `MEMORY.md` index of
 one line per memory, given to each new session in the project, and a
 file for each, which the agent saves and forgets with its memory tool,
-on its own judgment and when asked. A repository's worktrees share
-one. To remember something for every project on this machine, the
+on its own judgment and when asked. Only that tool writes them: the
+agent's write and edit, and command tools, are refused there without
+asking, even in Bypass mode. A repository's worktrees share one. To remember something for every project on this machine, the
 agent adds it to the user's own `AGENTS.md`, asking first.
 `[memory] enabled = false` turns it off.
 
