@@ -121,7 +121,15 @@ static SbSpi sbspi()
     return r;
 }
 
-#ifdef __linux__
+// The Linux sandbox lives beside bash (builtin)'s host: only in a build
+// with it, never in an engine without (PROSPERO_UNABASHED=0)
+#if defined(__linux__) && PROSPERO_UNABASHED
+#  define SB_LINUX 1
+#else
+#  define SB_LINUX 0
+#endif
+
+#if SB_LINUX
 static SandboxProbe sbprobelinux(Os *, Arena *, Str);
 #endif
 
@@ -138,11 +146,11 @@ static SandboxProbe os_sandboxprobe(Os *os, Arena *a, Str bwrap)
     } else {
         r.backend = SANDBOX_SEATBELT;
     }
-    #elif defined(__linux__)
+    #elif SB_LINUX
     r = sbprobelinux(os, a, bwrap);
     #else
     (void)os; (void)a; (void)bwrap;
-    r.why = "no sandbox for bash (builtin) on this system yet";
+    r.why = "no sandbox for bash (builtin) on this system, or in this build";
     #endif
     return r;
 }
@@ -178,7 +186,7 @@ static Slice<Str> sbfirmlinks(Arena *a)
 
 // Confine this process, and all it will start, to the plan. Null on
 // success, else why not.
-#ifdef __linux__
+#if SB_LINUX
 static Str sbapplylinux(Os *, Arena *, SandboxPlan *);
 #endif
 
@@ -212,11 +220,11 @@ static Str os_sandbox(Os *os, Arena *a, SandboxPlan *p)
         return why.len ? why : Str("Seatbelt refused the profile");
     }
     return {};
-    #elif defined(__linux__)
+    #elif SB_LINUX
     return sbapplylinux(os, a, p);
     #else
     (void)os; (void)a; (void)p;
-    return "no sandbox for bash (builtin) on this system yet";
+    return "no sandbox for bash (builtin) on this system, or in this build";
     #endif
 }
 
@@ -5802,8 +5810,8 @@ static Str sbbwrap(Os *os, Arena *a, SandboxPlan *p, BashArgs *ba, i32 argc, cha
     };
     // The run starts where this host was started (a carried cd), not
     // in the guard's working directory
-    char *here = alloc<char>(a, PATH_MAX);
-    if (getcwd(here, PATH_MAX)) {
+    char *here = alloc<char>(a, 4096);  // Linux's PATH_MAX
+    if (getcwd(here, 4096)) {
         p->cwd = Str{(u8 *)here, (iz)strlen(here)};
     }
     Slice<Str> gaps = {};
@@ -6351,7 +6359,7 @@ static void bashnever(int) {}
     Str         out = {};
     #ifdef __APPLE__
     out = sandboxsbpl(&a, &p, sbfirmlinks(&a), &err);
-    #elif defined(__linux__)
+    #elif SB_LINUX
     Buf b(&a, 1<<12);
     if (p.backend == SANDBOX_BWRAP) {
         Slice<Str> gaps = {};
@@ -6392,7 +6400,7 @@ static void bashnever(int) {}
     out = err.len ? Str{} : finish(&b);
     #else
     (void)p;
-    err = "no renderer for this system's backend yet";
+    err = "no renderer for this system's backend, or in this build";
     #endif
     if (!out.len) {
         writeall(2, "prospero: --sandbox-profile: ");
@@ -6410,7 +6418,7 @@ int main(int argc, char **argv)
         reap(argc, argv);
     } else if (argc>1 && !__builtin_strcmp(argv[1], "--bash")) {
         bashhost(argc, argv);
-    #ifdef __linux__
+    #if SB_LINUX
     } else if (argc>1 && !__builtin_strcmp(argv[1], "--sandbox-selftest")) {
         sbselftest(argc, argv);
     #endif
