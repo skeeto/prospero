@@ -15,27 +15,7 @@ that commands change cannot be undone. After a denial the agent is
 told to go on without the path and, if it cannot finish, to ask you
 for it when it ends its turn.
 
-In [bash (builtin)](help:sessions#the-sessions-menu), the paths a
-command names itself (its redirections, `source`, `cd`, `test` and
-`[[`, globs, the scripts it runs) are held to these rules: a write
-outside the working directory and the write grants, or of Prospero's
-configuration, a read (`<`, `$(<FILE)`, `source`, `BASH_ENV`), a `cd`
-or a glob where the read tool would ask, and anything at all in a
-denied path, fails at once with a message saying why, without asking,
-and the agent is pointed to the file tools. A glob that names a place
-outside stops the command, as bash's `failglob` does; one that only
-meets a denied folder or a link leading out passes it by. Once you let the read
-tool always read a folder, commands read, glob and `cd` there too. A
-link is judged by where it leads. Plan mode lets such a command write
-only the plan file and the agent's scratch files, and Bypass mode
-read, glob and `cd` anywhere and write anything but a denied path. In
-every mode, even granted, Prospero's state directory, but for the
-session's own records, and the files of its configuration's `file:`
-secrets are refused, for reads too. `test` and the search for a command are
-held only by denied paths, as is what your own login profile reads
-(`[shell] login = true`), unless the agent has set `BASH_ENV`, `ENV`
-or another `HOME`, since then it could have chosen what runs. The
-programs a command runs (`rm`, `cp`, `sed -i`), in any shell, are held
+What a command does (`rm`, `cp`, `sed -i`, a redirection) is held
 only by [the sandbox](help:permissions#the-sandbox), once you turn it
 on. A command sees the rules as
 they were when it started: a grant made while a background job runs
@@ -88,8 +68,7 @@ what the agent may reach without asking, in this session and its
 subagents. Grant ahead what you expect it to need, or take back what
 it no longer does. The agent is told of each change before its next
 step. These rules hold the file tools, the paths given to your
-commands, in bash (builtin) the paths a command names itself (above),
-and with [the sandbox](help:permissions#the-sandbox) on, every
+commands, and with [the sandbox](help:permissions#the-sandbox) on, every
 command's programs; otherwise commands the agent is told to keep to
 them.
 
@@ -98,7 +77,7 @@ folder, the roots and the temporary directories, which you cannot
 change here. Then each path granted or denied, with three boxes:
 
 - **Read**: read it, and everything in it, without asking, with the
-  read tool, and in bash (builtin) with redirections, `cd` and globs.
+  read tool.
 - **Write**: write there too.
 - **Deny**: the file tools ask there every time, with no Always, even
   inside the session's folder or a grant; grep and glob leave it out of
@@ -186,8 +165,7 @@ abstract socket stay reachable; the Permissions pane says so.
 Landlock, used where bubblewrap is missing or cannot run (in many
 containers), cannot refuse what lies inside a folder programs may
 write: there denied paths, other sessions' worktrees and git's config
-and hooks are not held (in bash (builtin), its own checks hold the
-paths a command names). When a program changes git's config or hooks,
+and hooks are not held. When a program changes git's config or hooks,
 the agent is told, to look before running git. It reaches sockets by
 their paths (`systemd-run --user`, docker, tmux, and Prospero's own,
 through which a program could drive Prospero as a window does),
@@ -207,8 +185,8 @@ unsandboxed, as on a VM where the agent needs sudo; `mode = required`
 refuses every command where the system has no sandbox (on Windows,
 always). Terminal tabs and their Run blocks, your commands
 (`[command NAME]`), evals' task commands and searches are never
-sandboxed. In a host shell, each command still starts in the working
-directory, sandboxed or not. The Permissions pane says how commands
+sandboxed. Each command starts in the working directory, sandboxed
+or not. The Permissions pane says how commands
 run.
 
 ## Attended and unattended

@@ -52,7 +52,7 @@ settings, an
 `[mcp]` section's `command`, `cwd`, `env.NAME` and `trust = yes`,
 `[web] ask = no`, `[tools] path_prepend` and `path_append`, a
 `[tools] shell` other than a keyword (`auto`, `sh`, `powershell`,
-`cmd`, `builtin` or `bash (builtin)`, and `bash` except on Windows),
+`cmd`, and `bash` except on Windows),
 `[tools] shells` and `git`, a `[shell]` section that your own file has
 no header for, every `[command]` setting, and
 `[ui] editor`, `editor_line`, `editor_remote` and `terminal` are
@@ -456,7 +456,7 @@ command where there is none. A shell runs inside `prospero --sandbox`,
 which confines itself, then execs the shell, so its process is the
 shell's (under bwrap, bwrap's own runs beside it); variables that
 steer the loader (`LD_*`, `DYLD_*`, glibc's) reach only the shell,
-set once it is confined. Each command still starts in the working
+set once it is confined. Each command starts in the working
 directory. A shell's startup files that write outside the workspace
 fail with every command (a login profile, fish's `fish_variables`).
 
@@ -486,7 +486,7 @@ reachable. If bwrap then fails to start, the command does not run,
 and Prospero checks again. It costs about 15 ms a run. Without a
 working bubblewrap, Landlock applies in place, holding less: denies,
 holes and git's control files inside writable folders are not held
-(but by bash (builtin)'s checks; a change to git's is reported), sockets
+(a change to git's is reported), sockets
 stay reachable by path, Prospero's own among them, the names inside
 hidden folders show, files made during a run right beside Prospero's
 state or a key file read denied until the next run, and in Bypass

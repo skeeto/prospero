@@ -552,10 +552,7 @@ struct ShellRun {
     Str  pattern;   // a search's, as given
     Str  glob;      // grep's file filter, or glob's pattern
     b32  fold;      // grep ignore_case
-    // bash (builtin), whose directory carries (decisions.md, 2026-11-24)
-    b32  carried;   // the carry applies to it
-    Str  startdir;  // where it started
-    Str  state;     // absolute: the state file it leaves, foreground only
+    Str  state;     // absolute: bwrap's state file, foreground only
     i32  sandbox;   // SANDBOX_*: the OS sandbox it ran in
     i32  sbmode;    // BASHG_*: and the guard's mode then
     // A [command]'s program, run as the shell's commands are (cmdcall)
@@ -856,13 +853,6 @@ struct Session {
     Shell        shellfrom;  // a subagent's: its parent's, to start in
     b32          shellset;   // a shell record replayed (loadsession)
     b32          shelluser;  // the user switched it, untold
-    // bash (builtin)'s carry (decisions.md, 2026-11-24): where its next
-    // command starts, and with whose exports. A tool.end records each
-    // change (toolend), so replay and rewind follow it.
-    Str          shcwd;      // native, real; empty: the session folder
-    Str          shpwd;      // its logical form, for PWD; may be empty
-    Str          shenv;      // out/NAME.state, the exports; empty: none
-    b32          shdirty;    // changed during this call, for its tool.end
     Str          shnote;     // what the call's result says of it
     Guard        guard;
     EventLog     log;
@@ -4592,7 +4582,7 @@ static void toolend(Session *s, Arena scratch, Str status, Str text,
     if (s->shnote.len) {
         text = concat(&scratch, text, concat(&scratch, "\n", s->shnote));
     }
-    Buf     b(&scratch, 512 + text.len + s->shcwd.len + s->shpwd.len);
+    Buf     b(&scratch, 512 + text.len);
     EvOut   w = sbegin(s, &b, EV_TOOLEND);
     putstrkey(&w.json, "call", c->id);
     putstrkey(&w.json, "status", status);
@@ -4618,11 +4608,6 @@ static void toolend(Session *s, Arena scratch, Str status, Str text,
     }
     if (child.len) {
         putstrkey(&w.json, "child", child);
-    }
-    if (s->shdirty) {  // bash (builtin)'s carry from here on, "" for none
-        putstrkey(&w.json, "shell_cwd", s->shcwd);
-        putstrkey(&w.json, "shell_pwd", s->shpwd);
-        putstrkey(&w.json, "shell_env", s->shenv);
     }
     if (s->msgto.len) {
         putstrkey(&w.json, "to", s->msgto);  // send_message's target
@@ -4675,7 +4660,6 @@ static void toolend(Session *s, Arena scratch, Str status, Str text,
     s->callfail = {};
     s->callfix  = {};
     s->cmdok    = 0;
-    s->shdirty  = 0;
     s->shnote   = {};
     s->callidx++;
 }
@@ -5568,25 +5552,6 @@ static void shellheed(Session *s, Arena scratch)
         notify(s, "shell", text, 0);
         s->notices[s->notices.len-1].shell = s->te.shell;
     }
-}
-
-// After a compaction, which may have left out the cd that bash
-// (builtin)'s commands start from, where that is, when one of the
-// session's shells is that shell.
-static void shcarryheed(Session *s, Arena scratch)
-{
-    b32 builtin = s->te.shell.kind == SHELL_BUILTIN;
-    for (iz i = 0; i < s->te.shells.len; i++) {
-        builtin |= s->te.shells[i].kind == SHELL_BUILTIN;
-    }
-    if (!builtin || !s->te.bash.exe.len || !s->shcwd.len) {
-        return;
-    }
-    Str dir  = s->shpwd.len ? s->shpwd : s->shcwd;
-    Str text = concat(&scratch, concat(&scratch,
-        "In bash (builtin), the next command starts in ", dir),
-        ", where the last one that ended on its own left off.");
-    notify(s, "shell_cwd", text, 0);
 }
 
 // Whether a normalized absolute path is the session's plan file.
@@ -7386,12 +7351,7 @@ static Slice<Str> shellover(Session *s, Arena *a, Shell *sh, Slice<Str> env, b32
     if (sh->flavor == FLAVOR_BUSYBOX) {
         env = envhome(a, env, e->home, win);
     }
-    // bash (builtin)'s Unix tools ahead of the rest, behind the section's own
     Str base = enginepath(e, a, win);
-    if (sh->kind==SHELL_BUILTIN && sh->tools.len) {
-        base = concat(a, concat(a, sh->tools, win ? Str(";") : Str(":")), base);
-        env  = envsetpath(a, env, base, win);
-    }
     if (own) {
         Str pre  = cfgget(e->cfg, "shell", sh->name, "path_prepend", 0);
         Str post = cfgget(e->cfg, "shell", sh->name, "path_append", 0);
@@ -7404,8 +7364,7 @@ static Slice<Str> shellover(Session *s, Arena *a, Shell *sh, Slice<Str> env, b32
         }
         sh->login = cfgbool(cfgget(e->cfg, "shell", sh->name, "login", 0)) == 1;
     }
-    b32 msys = sh->kind==SHELL_SH || sh->kind==SHELL_BUSYBOX ||
-               (sh->kind==SHELL_BUILTIN && sh->root.len);  // its /etc/profile
+    b32 msys = sh->kind==SHELL_SH || sh->kind==SHELL_BUSYBOX;  // its /etc/profile
     if ((sh->login || login) && win && msys) {
         env = envset(a, env, "CHERE_INVOKING", "1", win);
         env = envset(a, env, "MSYS2_PATH_TYPE", "inherit", win);
@@ -7471,9 +7430,7 @@ static Str shellunboxed(Session *s, Arena *a, Shell *sh)
     }
     SandboxProbe *p   = sandboxprobe(e);
     Str           why = p->why;
-    if (p->backend!=SANDBOX_OFF && sh->kind==SHELL_BUILTIN && s->te.bash.exe.len) {
-        return {};
-    } else if (p->backend!=SANDBOX_OFF && sh->kind!=SHELL_BUILTIN && sh->path.len &&
+    if (p->backend!=SANDBOX_OFF && sh->kind!=SHELL_BUILTIN && sh->path.len &&
                s->e->te.self.len) {
         return {};
     }
@@ -7522,74 +7479,6 @@ static b32 shellcall(Session *s, Arena scratch, Args *args)
     return 0;
 }
 
-// bash (builtin)'s carry (decisions.md, 2026-11-24)
-
-// Whether a command in shell sh starts where the last one ended.
-static b32 carries(Session *s, Shell *sh)
-{
-    return sh->kind==SHELL_BUILTIN && s->te.bash.exe.len;
-}
-
-// The carry from here on, recorded by the call's tool.end.
-static void shcarry(Session *s, Str cwd, Str pwd, Str env)
-{
-    s->shcwd   = clone(&s->perm, cwd);
-    s->shpwd   = clone(&s->perm, pwd);
-    s->shenv   = clone(&s->perm, env);
-    s->shdirty = 1;
-}
-
-// A tool.end's change to the carry, on replay: "" clears, and a key
-// missing leaves it. Exports only from a state file of this session's.
-static void shcarryrec(Session *s, Json *j)
-{
-    Json *cwd = jsonget(j, "shell_cwd");
-    if (cwd->type != JSON_STRING) {
-        return;
-    }
-    Str env  = jsonstr(jsonget(j, "shell_env"));
-    Str name = startswith(env, "out/") ? cuthead(env, 4) : Str{};
-    b32 ok   = name.len>6 && endswith(name, ".state") && find(name, "..")<0 &&
-               find(name, "/")<0 && find(name, "\\")<0;
-    s->shcwd = clone(&s->perm, jsonstr(cwd));
-    s->shpwd = clone(&s->perm, jsonstr(jsonget(j, "shell_pwd")));
-    s->shenv = ok ? clone(&s->perm, env) : Str{};
-}
-
-// Whether commands may start in a directory: one they can enter, in the
-// workspace or its grants.
-static b32 shcanstart(Session *s, Arena scratch, Str dir)
-{
-    return dir.len && os_canenter(s->e->os, scratch, dir) &&
-           guardpath(s->e->os, &scratch, &s->guard, dir, 1).inside;
-}
-
-// The carried directory dropped, with a note to the agent about it.
-static void shreset(Session *s, Arena scratch, Str dir, Str why)
-{
-    Buf b(&scratch, 256 + dir.len);
-    print(&b, why);
-    print(&b, dir);
-    print(&b, " is gone or outside your workspace]");
-    s->shnote = clone(&s->perm, finish(&b));
-    shcarry(s, {}, {}, s->shenv);
-}
-
-// Where a command in shell sh starts: for bash (builtin), where the last
-// one ended, while that may be; else the working directory.
-static Str shellstartdir(Session *s, Arena scratch, Shell *sh)
-{
-    if (!carries(s, sh) || !s->shcwd.len) {
-        return s->cwd;
-    } else if (shcanstart(s, scratch, s->shcwd)) {
-        return s->shcwd;
-    }
-    shreset(s, scratch, s->shpwd.len ? s->shpwd : s->shcwd,
-            "[this command started in the working directory: where the last "
-            "one ended, ");
-    return s->cwd;
-}
-
 // The OS sandbox around the agent's commands (sandbox.cpp): what this
 // system offers, and the guard file's fields for it.
 
@@ -7608,8 +7497,7 @@ static i32 sandboxmode(Engine *e)
 // sandbox, fail for one whose every run fails to apply it, and on Linux
 // landlock[:ABI] for Landlock in place of bwrap, bwrap:pidns for bwrap
 // fenced by a pid namespace, bwrap:false for a bwrap that ends before
-// the run starts. Only the engine reads that, never a run,
-// whose environment carried exports set.
+// the run starts. Only the engine reads that, never a run.
 static SandboxProbe *sandboxprobe(Engine *e)
 {
     Str bwrap = trim(cfgget(e->cfg, "sandbox", "", "bwrap", 0));
@@ -7678,9 +7566,8 @@ static i32 sandboxbackend(Engine *e)
     return sandboxmode(e)==SBMODE_OFF ? SANDBOX_OFF : sandboxprobe(e)->backend;
 }
 
-// Whether a command in host shell sh runs sandboxed, by `prospero
-// --sandbox` around it (main_posix.cpp). bash (builtin)'s host confines
-// itself instead (carries).
+// Whether a command in shell sh runs sandboxed, by `prospero
+// --sandbox` around it (main_posix.cpp).
 static b32 sandboxes(Session *s, Shell *sh)
 {
     Engine *e = s->e;
@@ -8157,8 +8044,8 @@ static void shgitcheck(Session *s, Arena scratch)
                                                        "\n"), note) : note);
 }
 
-// The session's guard as bash (builtin) holds a run to it (bashguard.cpp),
-// with the sandbox's fields for any shell's run (sandbox.cpp), written for
+// The session's guard (bashguard.cpp), with the sandbox's fields
+// (sandbox.cpp), as `prospero --sandbox` confines a run to it, written for
 // each run to out/shell.guard (os_write replaces it whole,
 // as a run before may still read it). A run reads it as it starts, and so keeps
 // the guard of that moment. Its path, whether written or not: a run
@@ -8175,12 +8062,12 @@ static Str shellguardfile(Session *s, Arena *a)
     bg.g    = s->guard;
     bg.mode = planning(s) ? BASHG_PLAN : bypassing(s) ? BASHG_BYPASS : BASHG_BUILD;
     if (e->statedir.len) {
-        bg.statelex  = normpath(&t, s->guard.cwd, e->statedir, win);
-        bg.statereal = realpathof(os, &t, bg.statelex, win);
+        Str lex = normpath(&t, s->guard.cwd, e->statedir, win);
+        bg.statereal = realpathof(os, &t, lex, win);
     }
     // Inside the state directory, Prospero's own, only the session's
     // roots there remain: its working directory (No folder), its
-    // records and its memory, never a grant (bashguardhidden)
+    // records and its memory, never a grant
     Str own[] = {s->cwd, s->dir, s->memdir};
     Slice<GuardRoot> roots = {};
     for (iz i = 0; i < s->guard.roots.len; i++) {
@@ -8229,8 +8116,8 @@ static Str shellguardfile(Session *s, Arena *a)
     }
     bg.planfile = s->planfile;
     if (s->scratch.len) {
-        bg.scratchlex  = normpath(&t, s->guard.cwd, s->scratch, win);
-        bg.scratchreal = realpathof(os, &t, bg.scratchlex, win);
+        Str lex = normpath(&t, s->guard.cwd, s->scratch, win);
+        bg.scratchreal = realpathof(os, &t, lex, win);
     }
     i32 sb = sandboxbackend(e);
     if (sb != SANDBOX_OFF) {
@@ -8259,8 +8146,8 @@ static Str shellguardfile(Session *s, Arena *a)
     return path;
 }
 
-// How a command runs in a shell: its argv, environment and directory,
-// and for bash (builtin), or a host shell sandboxed under bwrap, a
+// How a command runs in a shell: its argv, environment and directory
+// (the working directory), and for one sandboxed under bwrap, a
 // foreground one's state file. A sandboxed one runs inside `prospero
 // --sandbox`, its loader variables moved from its environment into
 // that host's arguments, which it sets only once confined: the guard
@@ -8270,8 +8157,7 @@ static ShellCmd sessioncmd(Session *s, Arena *a, Shell *in, Str command,
 {
     Shell    sh = *in;
     *env = shellenvfor(s, a, &sh);
-    *cwd = shellstartdir(s, *a, &sh);
-    BuiltinRun run = {};
+    *cwd = s->cwd;
     if (sandboxes(s, &sh)) {
         Slice<Str> keep   = {};
         Slice<Str> loader = {};
@@ -8291,23 +8177,7 @@ static ShellCmd sessioncmd(Session *s, Arena *a, Shell *in, Str command,
         sc.argv = sandboxargv(a, s->e->te.self, guard, state, loader, sc.argv);
         return sc;
     }
-    if (carries(s, &sh)) {
-        run.exe   = s->te.bash.exe;
-        run.carry = s->shenv.len ? join(a, s->dir, s->shenv) : Str{};
-        run.state = state;
-        run.guard = shellguardfile(s, a);
-        if (!s->te.windows) {
-            Str pwd = *cwd!=s->shcwd ? *cwd : s->shpwd.len ? s->shpwd : s->shcwd;
-            *env = envset(a, *env, "PWD", pwd, 0);
-        } else if (*cwd==s->shcwd && s->shpwd.len) {
-            *env = envset(a, *env, "PWD", s->shpwd, 1);  // its own spelling, /c/x
-        } else {
-            // An inherited one naming the same directory, as a busybox
-            // shell exports it (C:/x), would win over the library's /c/x
-            *env = envdel(a, *env, "PWD", 1);
-        }
-    }
-    ShellCmd sc = shellcmd(a, &sh, s->te.windows, command, run);
+    ShellCmd sc = shellcmd(a, &sh, s->te.windows, command);
     if (sc.env.len) {
         *env = push(a, *env, sc.env);
     }
@@ -8317,14 +8187,13 @@ static ShellCmd sessioncmd(Session *s, Arena *a, Shell *in, Str command,
 // Spawn a process for the current call, its output into spill.
 static Proc *spawncall(Session *s, Arena scratch, Slice<Str> argv, Str cmdline,
                        b32 holdin, Slice<Str> env, Str cwd, Str spill, i64 maxbytes,
-                       u64 *id, b32 stopevent = 0)
+                       u64 *id)
 {
     Engine *e  = s->e;
     Spawn   sp = {};
-    sp.argv      = argv;
-    sp.cmdline   = cmdline;
-    sp.holdin    = holdin;
-    sp.stopevent = stopevent;
+    sp.argv     = argv;
+    sp.cmdline  = cmdline;
+    sp.holdin   = holdin;
     sp.cwd      = cwd;
     sp.env      = env;
     sp.outpath  = spill;
@@ -8820,13 +8689,9 @@ static void startjob(Session *s, Arena scratch, Args *args)
     ShellCmd   sc  = sessioncmd(s, &scratch, callshell(s, args), args->command, &env, &cwd);
     u64        id  = 0;
     Proc      *p   = spawncall(s, scratch, sc.argv, sc.cmdline, sc.holdin, env, cwd,
-                               spill, SHELL_OUTMAX, &id, sc.stopevent);
+                               spill, SHELL_OUTMAX, &id);
     if (!p) {
         Str err  = os_lasterr(e->os, &scratch);
-        if (cwd != s->cwd) {
-            shreset(s, scratch, s->shpwd.len ? s->shpwd : s->shcwd,
-                    "[the next command starts in the working directory: ");
-        }
         Str text = concat(&scratch, "The shell could not be started: ", err);
         toolend(s, scratch, "error", text, 0, 0, {}, 0);
         return;
@@ -9088,11 +8953,10 @@ static b32 startshell(Session *s, Arena scratch, Args *args)
     sh.command = clone(&s->perm, args->command);
     sh.desc    = clone(&s->perm, args->desc);
     sh.spill   = spillfile(s, scratch, c->id, &sh.rel);
-    sh.carried = carries(s, callshell(s, args));
     b32 marker = sandboxes(s, callshell(s, args)) && sandboxbackend(e)==SANDBOX_BWRAP;
-    if (sh.carried || marker) {
-        // Beside the spill, out/ID.state, none left from before: bash
-        // (builtin)'s state, or where bwrap's marker says it never started
+    if (marker) {
+        // Beside the spill, out/ID.state, none left from before: where
+        // bwrap's marker says it never started
         sh.state = concat(&s->perm, cuttail(sh.spill, 4), ".state");
         os_remove(e->os, scratch, sh.state);
     }
@@ -9103,16 +8967,11 @@ static b32 startshell(Session *s, Arena scratch, Args *args)
     s->shbox = SANDBOX_OFF;
     ShellCmd   sc  = sessioncmd(s, &scratch, callshell(s, args), args->command,
                                 &env, &cwd, s->sh.state);
-    s->sh.startdir = clone(&s->perm, cwd);
     s->sh.sandbox  = s->shbox;
     s->sh.sbmode   = s->shboxmode;
     s->proc = spawncall(s, scratch, sc.argv, sc.cmdline, sc.holdin, env, cwd,
-                        s->sh.spill, SHELL_OUTMAX, &s->procid, sc.stopevent);
+                        s->sh.spill, SHELL_OUTMAX, &s->procid);
     if (!s->proc) {
-        if (cwd != s->cwd) {
-            shreset(s, scratch, s->shpwd.len ? s->shpwd : s->shcwd,
-                    "[the next command starts in the working directory: ");
-        }
         return 0;
     }
     arm(s, T_TOOL, s->sh.timeout*SEC);
@@ -9237,55 +9096,6 @@ static void shboxended(Session *s, Arena scratch, b32 own)
     }
 }
 
-// After a bash (builtin) command: where the next one starts, from the
-// state it left if it ended on its own (own), else as before.
-static void shellended(Session *s, Arena scratch, b32 own, i32 code)
-{
-    Engine *e     = s->e;
-    b32     win   = s->te.windows;
-    Str     state = s->sh.state;
-    Read    rd    = own && state.len ? os_read(e->os, &scratch, state, 1<<24) : Read{};
-    BashState st  = rd.data.data ? bashstatedecode(&scratch, rd.data) : BashState{};
-    Str     start = s->sh.startdir;
-    shpending(s, rd.data);
-    if (!st.ok) {
-        // None: a start that failed, as the reaper's chdir (126), resets
-        // only if the directory now could not be started in
-        if (own && code==126 && start!=s->cwd && !shcanstart(s, scratch, start)) {
-            shreset(s, scratch, start, "[the next command starts in the "
-                    "working directory: ");
-        }
-        if (state.len) os_remove(e->os, scratch, state);
-        return;
-    }
-
-    Str env = st.changed ? cuthead(state, s->dir.len+1) : s->shenv;
-    Str cwd = st.cwd.len ? realpathof(e->os, &scratch, st.cwd, win) : Str{};
-    Str was = realpathof(e->os, &scratch, start, win);
-    Str top = realpathof(e->os, &scratch, s->cwd, win);
-    if (!cwd.data || (was.data && cwd==was)) {
-        // Where it started, or unknown: the directory stays
-        if (env != s->shenv) {
-            shcarry(s, s->shcwd, s->shpwd, env);
-        }
-    } else if (top.data && cwd==top) {
-        shcarry(s, {}, {}, env);
-        s->shnote = "[the next command starts in the working directory]";
-    } else if (shcanstart(s, scratch, cwd)) {
-        Str pwd = st.pwd.len ? st.pwd : cwd;
-        shcarry(s, cwd, st.pwd, env);
-        s->shnote = clone(&s->perm, concat(&scratch, concat(&scratch,
-                          "[the next command starts in ", pwd), "]"));
-    } else {
-        shcarry(s, s->shcwd, s->shpwd, env);
-        shreset(s, scratch, st.pwd.len ? st.pwd : cwd,
-                "[the next command starts in the working directory: ");
-    }
-    if (cuthead(state, s->dir.len+1) != s->shenv) {
-        os_remove(e->os, scratch, state);  // no exports of its own to carry
-    }
-}
-
 // A command or search ends: cancelled with the turn, or stopped alone
 // by the user, or done.
 static void finishshell(Session *s, Arena scratch, b32 cancelled, b32 stopped = 0)
@@ -9370,12 +9180,8 @@ static void finishshell(Session *s, Arena scratch, b32 cancelled, b32 stopped = 
                  end.timedout ? Str("timeout")   :
                  o.ok         ? Str("ok")        : Str("error");
     b32 own = !cancelled && !stopped && !end.timedout && !end.signal && end.code>=0;
-    if (s->sh.carried) {
-        shellended(s, scratch, own, end.code);
-    } else {
-        shboxended(s, scratch, own);
-    }
-    if (s->sh.carried || s->sh.sandbox!=SANDBOX_OFF) {
+    shboxended(s, scratch, own);
+    if (s->sh.sandbox != SANDBOX_OFF) {
         shgitcheck(s, scratch);
     }
     toolend(s, scratch, status, o.text, end.code,
@@ -10293,7 +10099,7 @@ static b32 deskstart(Session *s, Arena scratch)
     }
     deskreset(s);
     Spawn sp = {};
-    sp.argv      = argv;
+    sp.argv     = argv;
     sp.cwd       = s->cwd;
     sp.env       = engineenv(e, &scratch, s->te.windows);
     // Where it keeps what it must remember, as Wayland's portal approval
@@ -14014,7 +13820,7 @@ static void mcpstart(Engine *e, Arena scratch, McpServer *m, Session *s)
     os_write(e->os, scratch, m->log, {});  // this start's only
 
     Spawn sp = {};
-    sp.argv      = argv;
+    sp.argv     = argv;
     sp.cwd       = m->cwd;
     sp.env       = env;
     sp.outpath   = m->log;
@@ -18756,7 +18562,6 @@ static void reheed(Session *s, Arena scratch)
     planheed(s, scratch);
     s->shellheard = s->shellpre;  // and a shell other than the tool's
     shellheed(s, scratch);
-    shcarryheed(s, scratch);  // and where bash (builtin) carried its cd
     grantforget(s);  // and the Permissions pane's grants, as they hold
     grantheed(s, scratch);
     wtheed(s, scratch);  // and a side chat in a worktree, where it works
@@ -20827,72 +20632,12 @@ static Str shellkeywordof(Shell *sh, b32 win)
 }
 
 // Whether a name is a keyword of [tools] shell's: auto, sh, powershell
-// or cmd, builtin, and elsewhere than Windows bash and zsh. Empty is auto.
+// or cmd, and elsewhere than Windows bash and zsh, or builtin, which is
+// gone. Empty is auto.
 static b32 shellkw(Str name, b32 win)
 {
     return !name.len || name=="auto" || name=="sh" || name=="powershell" ||
            name=="cmd" || builtinkw(name) || (!win && (name=="bash" || name=="zsh"));
-}
-
-// bash (builtin), this executable's own bash 5.3 (bashstate.cpp), if
-// this build has it, else a shell without a path. On Windows it finds
-// Unix tools for it along path (decisions.md, 2026-11-24): ls.exe beside
-// this executable, as w64devkit's, or on path, else Git for Windows'
-// usr/bin from its git.exe. The library's root is their directory when
-// that is an install's, MSYS2's, Cygwin's or busybox's, so that / and ~
-// mean what they do to its tools.
-static Shell builtinshell(Engine *e, Arena *perm, Arena scratch, Str path, b32 win)
-{
-    Shell sh = {};
-    if (!e->te.bash.exe.len) {
-        return sh;
-    }
-    sh.name    = BUILTIN_NAME;
-    sh.path    = e->te.exe;
-    sh.kind    = SHELL_BUILTIN;
-    sh.exports = e->te.bash.exports;
-    sh.win     = win;
-    if (!win) {
-        return sh;
-    }
-
-    Str tools = {};
-    Str ls    = join(&scratch, e->exedir, "ls.exe");
-    if (os_stat(e->os, scratch, ls).type == STAT_FILE) {
-        tools = e->exedir;
-    }
-    if (!tools.len) {
-        Arena t = carve(&scratch, 1<<16);
-        ls    = findpath(e->os, &scratch, t, path, "ls.exe", win);
-        tools = ls.len ? parentdir(ls) : Str{};
-    }
-    if (!tools.len) {
-        Arena t   = carve(&scratch, 1<<16);
-        Str   git = findpath(e->os, &scratch, t, path, "git.exe", win);
-        Str   up  = git.len ? parentdir(parentdir(git)) : Str{};
-        for (i32 i = 0; up.len && i<2 && !tools.len; i++, up = parentdir(up)) {
-            Str bin = join(&scratch, up, "usr/bin");
-            Str dll = join(&scratch, bin, "msys-2.0.dll");
-            tools = os_stat(e->os, scratch, dll).type==STAT_FILE ? bin : Str{};
-        }
-    }
-    if (!tools.len) {
-        return sh;
-    }
-    sh.tools = clone(perm, tools);
-    struct { Str file; i32 flavor; } marks[] = {
-        {"msys-2.0.dll", FLAVOR_MSYS},
-        {"cygwin1.dll",  FLAVOR_CYGWIN},
-        {"busybox.exe",  FLAVOR_BUSYBOX},
-    };
-    for (iz i = 0; i<countof(marks) && !sh.root.len; i++) {
-        Str mark = join(&scratch, tools, marks[i].file);
-        if (os_stat(e->os, scratch, mark).type == STAT_FILE) {
-            sh.root   = sh.tools;
-            sh.flavor = marks[i].flavor;
-        }
-    }
-    return sh;
 }
 
 // A shell by name: a [shell NAME] section of the user's own file, whose
@@ -20923,11 +20668,8 @@ static Shell shellnamed(Engine *e, Arena *perm, Arena scratch, Str name,
     Shell sh = {};
     b32   kw = shellkw(want, win);
     if (builtinkw(want)) {
-        sh = builtinshell(e, perm, scratch, path, win);
-        if (!sh.path.len) {
-            *err = "bash (builtin) is not in this build";
-            return {};
-        }
+        *err = BUILTIN_GONE;
+        return {};
     } else if (kw) {
         sh = findshell(e->os, perm, scratch, e->exedir, path, win, want);
         Str got = shellkeywordof(&sh, win);
@@ -21009,7 +20751,7 @@ static Slice<Shell> listshells(Engine *e, Arena *perm, Arena scratch, Shell firs
         Str   err = {};
         Shell sh  = shellnamed(e, perm, scratch, name, 0, win, &err);
         for (iz i = 0; sh.path.len && i<r.len; i++) {
-            dup |= r[i].name == sh.name;  // builtin, as bash (builtin)
+            dup |= r[i].name == sh.name;  // a keyword, as its shell's name
         }
         if (dup) {
             continue;
@@ -21053,21 +20795,11 @@ static Shell shellrec(Engine *e, Arena *perm, Arena scratch, Json *j, Str key,
     Str   name = jsonstr(jsonget(j, namekey));
     Shell sh   = {};
     if (path.len && kind=="builtin") {
-        // Found again, as its section's PATH has it now; without this
-        // build's library, a shell named as it was, for useshell to miss
-        Str rname = name.len ? name : BUILTIN_NAME;
-        Str err   = {};
-        b32 own   = cfgownsection(e->cfg, "shell", rname) &&
-                    builtinkw(trim(cfgget(e->cfg, "shell", rname, "program", 0)));
-        Str epath = own ? Str{} : enginepath(e, &scratch, HOST_WINDOWS);
-        sh = own ? shellnamed(e, perm, scratch, rname, 0, HOST_WINDOWS, &err)
-                 : builtinshell(e, perm, scratch, epath, HOST_WINDOWS);
-        if (!sh.path.len) {
-            sh.kind = SHELL_BUILTIN;
-            sh.path = clone(perm, path);
-            sh.win  = HOST_WINDOWS;
-        }
-        sh.name = clone(perm, rname);
+        // bash (builtin), removed in 0.25.0: named as it was, for
+        // useshell to miss, and the agent to be told (shellnotice)
+        sh.kind = SHELL_BUILTIN;
+        sh.path = clone(perm, path);
+        sh.name = clone(perm, name.len ? name : BUILTIN_NAME);
         return sh;
     }
     for (i32 k = 0; path.len && k<countof(shellkinds); k++) {
@@ -21089,9 +20821,8 @@ static Shell shellrec(Engine *e, Arena *perm, Arena scratch, Json *j, Str key,
 // found now, [tools] shell's, and the agent is told why (shellheed).
 static void useshell(Session *s, Arena scratch, Shell sh)
 {
-    b32 found = sh.kind==SHELL_BUILTIN
-              ? s->te.bash.exe.len>0
-              : os_stat(s->e->os, scratch, sh.path).type==STAT_FILE;
+    b32 found = sh.kind!=SHELL_BUILTIN &&
+                os_stat(s->e->os, scratch, sh.path).type==STAT_FILE;
     if (sh.path.len && found) {
         s->te.shell  = sh;
         s->shellmiss = {};
@@ -21114,7 +20845,7 @@ static void prefixshell(Session *s, Arena scratch, Json *j)
     s->te.shells  = {};
     for (Json *k = jsonget(j, "shells")->child; k; k = k->next) {
         Shell x = shellrec(s->e, &s->perm, scratch, k, "path", "kind", "name");
-        if (x.path.len && (x.kind!=SHELL_BUILTIN || s->te.bash.exe.len)) {
+        if (x.path.len && x.kind!=SHELL_BUILTIN) {
             s->te.shells = push(&s->perm, s->te.shells, x);
         }
     }
@@ -23191,7 +22922,7 @@ static b32 parknotices(Session *s)
     for (iz i = 0; i < s->notices.len; i++) {
         Str  k     = s->notices[i].kind;
         b32  anew  = k=="mode" || k=="shell" || k=="grants";
-        b32  heeds = k=="shell_cwd" || k=="worktree" || k=="moved" ||
+        b32  heeds = k=="worktree" || k=="moved" ||
                      k=="instructions" || k=="memory" || k=="skills";
         if (!anew && !(k=="compacted") && !(summary && heeds)) {
             return 0;
@@ -24880,11 +24611,16 @@ static Session *loadsession(Engine *e, Arena scratch, Str sid, Str model,
                 i32 told = modefind(jsonstr(jsonget(j, "mode")));
                 s->modeheard = told<0 ? s->mode : told;
             } else if (jsonstr(jsonget(j, "kind")) == "shell") {
-                // Only its name and path matter (sameshell)
+                // Only its name and path matter (sameshell). A notice
+                // of the shell a record names, missing now, keeps it in
+                // shellmiss: it went since, untold (shellheed). Of any
+                // other, the miss was told, or is no longer the shell.
                 s->shellheard      = {};
                 s->shellheard.name = clone(&s->perm, jsonstr(jsonget(j, "shell")));
                 s->shellheard.path = clone(&s->perm, jsonstr(jsonget(j, "path")));
-                s->shellmiss       = {};
+                if (!sameshell(&s->shellheard, &s->shellmiss)) {
+                    s->shellmiss = {};
+                }
                 s->shelluser       = 0;
             } else if (jsonstr(jsonget(j, "kind")) == "grants") {
                 // The whole set it left the agent knowing
@@ -24909,10 +24645,8 @@ static Session *loadsession(Engine *e, Arena scratch, Str sid, Str model,
             s->effinfo = effortkey(&s->perm, j);
         } break;
         case EV_SHELL: {
-            // Switched (shell): the shell from here on, if it is found,
-            // starting afresh in the working directory
+            // Switched (shell): the shell from here on, if it is found
             Shell sh = shellrec(e, &s->perm, t, j, "path", "kind", "name");
-            s->shcwd = s->shpwd = s->shenv = {};
             if (sh.path.len) {
                 s->shellset  = 1;
                 s->shelluser = jsonstr(jsonget(j, "by")) == "user";
@@ -25041,7 +24775,6 @@ static Session *loadsession(Engine *e, Arena scratch, Str sid, Str model,
                 webnotetool(s, t, callname(s, m.callid), jsonstr(jsonget(j, "status")),
                             m.text, urls);
             }
-            shcarryrec(s, j);
             break;
         case EV_PREFIX:
             // As it began, rather than as the configuration has it now
@@ -27176,11 +26909,8 @@ static void cmdshell(Engine *e, Arena scratch, i64 id, Json *j)
     s->te.shell.name  = clone(&s->perm, sh.name);
     s->te.shell.path  = clone(&s->perm, sh.path);
     s->te.shell.desc  = clone(&s->perm, sh.desc);
-    s->te.shell.tools = clone(&s->perm, sh.tools);
-    s->te.shell.root  = clone(&s->perm, sh.root);
     s->shellmiss      = {};
     s->shelluser      = 1;
-    s->shcwd = s->shpwd = s->shenv = {};  // a fresh start, as on replay
     {
         Arena a = scratch;
         Buf   b(&a, 256 + sh.name.len + sh.path.len);
@@ -27285,13 +27015,9 @@ static void putshell(Engine *e, JsonOut *w, Str name, Shell *sh, Str err)
         putstrkey(w, "path", sh->path);
         putstrkey(w, "kind", shellkinds[sh->kind]);
     }
-    if (sh->path.len && sh->kind==SHELL_BUILTIN) {
-        putkey(w, "exports");  // they carry, not only cd
-        putbool(w, sh->exports);
-    }
     if (sh->path.len) {
         i32  sb   = putsandbox(e, w);
-        b32  can  = sh->kind==SHELL_BUILTIN ? e->te.bash.exe.len>0 : e->te.self.len>0;
+        b32  can  = e->te.self.len > 0;
         if ((sb==SANDBOX_OFF || !can) && sandboxmode(e)==SBMODE_REQUIRED) {
             ok  = 0;
             err = sb==SANDBOX_OFF
@@ -27344,17 +27070,6 @@ static void cmdshells(Engine *e, Arena scratch, i64 id)
         Shell sh  = dup ? Shell{} : shellnamed(e, &scratch, tmp, kw[i], 0, win, &err);
         if (sh.path.len) {
             putshell(e, &w.json, kw[i], &sh, {});
-        }
-    }
-    {
-        b32 dup = 0;
-        for (iz k = 0; k < names.len; k++) {
-            dup |= builtinkw(names[k]);
-        }
-        Str   epath = enginepath(e, &tmp, win);
-        Shell sh    = dup ? Shell{} : builtinshell(e, &scratch, tmp, epath, win);
-        if (sh.path.len) {
-            putshell(e, &w.json, BUILTIN_NAME, &sh, {});
         }
     }
     Shell prog = shellprog(e, &scratch, tmp, win);
@@ -31244,7 +30959,6 @@ static Engine *newengine(Os *os, Arena *perm, Config *cfg, Str statedir,
     Arena scratch = newarena(e->scratch);
     e->te.windows = HOST_WINDOWS;
     e->te.exe     = exe;
-    e->te.bash    = os_bash(os, &e->perm);
     e->te.self    = os_self(os, &e->perm);
     e->te.shell   = defaultshell(e, &e->perm, scratch, HOST_WINDOWS, 0);
     e->te.rg    = findrg(e, &e->perm, newarena(e->scratch));

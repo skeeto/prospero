@@ -168,13 +168,6 @@ static Str     os_getenv(Os *, Arena *, Str name);
 // is replaced, this names the replacement: exec /proc/self/exe to run
 // this same binary again.
 static Str     os_exepath(Os *, Arena *);
-// How this executable runs bash (builtin), `prospero --bash` (bashstate.cpp):
-// exe is empty when this build has no libunabashed.
-struct BashExe {
-    Str exe;      // what runs --bash (POSIX: os->exe, /proc/self/exe on Linux)
-    b32 exports;  // the library reports a run's own exports, which then carry
-};
-static BashExe os_bash(Os *, Arena *);
 // What a process runs to start this executable again, as the reaper and
 // `prospero --sandbox` do (POSIX: /proc/self/exe on Linux, which stays
 // this binary even if replaced); empty where commands are never
@@ -273,9 +266,6 @@ struct Spawn {
                           // the programs the desktop helper starts do
     b32        holdin;    // Windows: input a pipe that sends nothing, held
                           // open until the Proc is freed, not NUL
-    b32        stopevent; // Windows: a soft stop sets the named event
-                          // Local\prospero-stop-PID, for a process with
-                          // no console to send Ctrl+Break to (bashhost)
 };
 // Null on failure, explained by os_lasterr. The process is not waited
 // for, and its records may arrive before this returns.
@@ -528,7 +518,7 @@ static Str       os_scratchdir(Os *, Arena *);
 // macOS the user's own (DARWIN_USER_TEMP_DIR) if another, and /tmp, or
 // GetTempPathW's on Windows, without a trailing separator.
 static Slice<Str> os_tempdirs(Os *, Arena *);
-// (M8) Whether bash (builtin)'s runs can be sandboxed here (sandbox.cpp),
+// (M8) Whether the agent's commands can be sandboxed here (sandbox.cpp),
 // and by what: the backend, a detail for the guard, or why not. macOS
 // asks Seatbelt in place. Linux tries bubblewrap (bwrap, its path, else
 // the system's), running it on itself, else Landlock; Windows, none.

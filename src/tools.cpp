@@ -141,13 +141,16 @@ enum : i32 {
     SHELL_PWSH,     // PowerShell 7: pwsh -Command BOOT, command in PSBOOTVAR
     SHELL_PS,       // Windows PowerShell 5.1, as SHELL_PWSH
     SHELL_WSL,      // wsl.exe [-d DISTRO] --exec sh -c COMMAND
-    SHELL_BUILTIN,  // bash (builtin): PROSPERO --bash [OPTIONS] -c COMMAND
+    SHELL_BUILTIN,  // bash (builtin), removed in 0.25.0: a record of it
+                    // has no path, and a config naming it is warned
 };
 static Str const shellkinds[] = {"sh", "busybox", "cmd", "pwsh", "powershell", "wsl",
                                  "builtin"};
 static Str const BUILTIN_NAME = "bash (builtin)";
+static Str const BUILTIN_GONE = "bash (builtin) was removed in 0.25.0";
 
-// Whether a name is bash (builtin)'s: builtin, or its own name.
+// Whether a name is bash (builtin)'s, which is gone: builtin, or its own
+// name.
 static b32 builtinkw(Str name)
 {
     return name=="builtin" || name==BUILTIN_NAME;
@@ -176,11 +179,6 @@ struct Shell {
     Str desc;      // its section's description, for the agent
     Str distro;    // wsl: its section's distribution, empty for the default
     Str prelude;   // wsl: its section's PATH, set before the command
-    // bash (builtin), as builtinshell (engine.cpp) finds it
-    Str tools;     // Windows: the Unix tools' directory, on PATH; empty: none
-    Str root;      // Windows: ub_config.root, tools when theirs is an install
-    b32 exports;   // exports carry from command to command, not only cd
-    b32 win;       // it runs on Windows
 };
 
 
@@ -193,7 +191,6 @@ struct ToolEnv {
     b32 windows;     // path rules and the environment's case
     Str rg;          // ripgrep's absolute path, empty if not used
     Str exe;         // this executable, for the built-in search
-    BashExe bash;    // and how it runs bash (builtin)
     Str self;        // what runs it again, for `--sandbox` (os_self)
     i64 jobtimeout;  // seconds a job may run, unless asked otherwise
     i64 jobmax;      // seconds a job may be asked to run
@@ -455,63 +452,6 @@ static void shellintro(Buf *b, Shell *sh)
                  "native program's exit status ($LASTEXITCODE) when it has "
                  "one.");
         break;
-    case SHELL_BUILTIN:
-        print(b, "Run a command with bash (builtin), Prospero's own bash 5.3 "
-                 "(bash -c). Each command starts in the directory the last "
-                 "one ended in");
-        print(b, sh->exports
-                 ? Str(", with its exports and exported functions: other "
-                       "functions, aliases and unexported variables don't "
-                       "carry over")
-                 : Str(", but variables don't carry over"));
-        print(b, "; a directory outside your workspace starts the next one "
-                 "back in the working directory. The file tools still take "
-                 "relative paths from the working directory. A <, source, "
-                 "cd or glob reaches only what the read tool reads without "
-                 "asking; elsewhere it fails at once, saying why, and such a "
-                 "glob ends the command. Run a script "
-                 "in this shell with . x.sh; by name, a script runs under "
-                 "its #! interpreter");
-        print(b, sh->win ? Str(" (sh and bash scripts in this shell), and bash "
-                               "or sh as a command is another program, if any.")
-                         : Str(", and bash or sh as a command is the system's own."));
-        if (!sh->win) {
-            break;
-        }
-        if (!sh->tools.len) {
-            print(b, " There are no Unix tools here: no ls, grep or sed, and "
-                     "find and sort are Windows' own, so look at files with "
-                     "the file tools. It names drives as /c/x, and / is the "
-                     "root of the drive it starts on, which a cd to another "
-                     "drive changes. Give the file tools Windows paths: C:/x "
-                     "for /c/x.");
-            break;
-        }
-        print(b, " Its Unix tools are in ");
-        print(b, sh->tools);
-        switch (sh->root.len ? sh->flavor : FLAVOR_NONE) {
-        case FLAVOR_MSYS:
-            print(b, ", MSYS2's, as Git Bash has them. It names drives as "
-                     "/c/x, as they do. Give the file tools Windows paths: "
-                     "C:/x for /c/x, and for its own paths, like /tmp or ~, "
-                     "what cygpath -m prints.");
-            break;
-        case FLAVOR_CYGWIN:
-            print(b, ", Cygwin's. It names drives as /c/x, and they as "
-                     "/cygdrive/c/x. Give the file tools Windows paths: C:/x "
-                     "for /c/x, and for its own paths, like /tmp or ~, what "
-                     "cygpath -m prints.");
-            break;
-        case FLAVOR_BUSYBOX:
-            print(b, ", busybox's (w64devkit), with fewer options than GNU's. "
-                     "It names drives as /c/x. Give the file tools Windows "
-                     "paths: C:/x for /c/x.");
-            break;
-        default:
-            print(b, ". It names drives as /c/x. Give the file tools Windows "
-                     "paths: C:/x for /c/x.");
-        }
-        break;
     case SHELL_WSL:
         print(b, "Run a command in WSL, Linux under Windows, with sh -c in ");
         if (sh->distro.len) {
@@ -545,9 +485,6 @@ static void shellabout(Buf *b, Shell *sh)
 
 static b32 sameshell(Shell *a, Shell *b)
 {
-    if (a->kind==SHELL_BUILTIN || b->kind==SHELL_BUILTIN) {
-        return a->kind==b->kind && a->name==b->name;  // wherever prospero is
-    }
     return a->path==b->path && a->name==b->name;
 }
 
@@ -563,10 +500,9 @@ static Str shellnotice(Arena *a, Shell *now, Shell *pre, Shell *gone, b32 user,
         named |= sameshell(now, &listed[i]);
     }
     Buf b(a, 1024 + now->path.len + now->desc.len + gone->path.len);
-    if (gone->path.len && gone->kind==SHELL_BUILTIN) {
-        print(&b, "Your shell, ");
-        print(&b, gone->name);
-        print(&b, ", is not in this build of Prospero, so commands run in ");
+    if (gone->kind == SHELL_BUILTIN) {
+        print(&b, "Your shell, bash (builtin), was removed in 0.25.0, so "
+                  "commands run in ");
     } else if (gone->path.len) {
         print(&b, "Your shell, ");
         print(&b, gone->name);
@@ -590,7 +526,7 @@ static Str shellnotice(Arena *a, Shell *now, Shell *pre, Shell *gone, b32 user,
         shellintro(&b, now);
         shellabout(&b, now);
     }
-    if (!sameshell(now, pre) && pre->kind==SHELL_BUILTIN && now->kind!=SHELL_BUILTIN) {
+    if ((!sameshell(now, pre) && pre->kind==SHELL_BUILTIN) || gone->kind==SHELL_BUILTIN) {
         print(&b, " Each command starts in the working directory: cd "
                   "does not carry over.");
     }
@@ -635,26 +571,8 @@ static Str shelldesc(Arena *a, ToolEnv *te)
     shellintro(&b, &te->shell);
     shellabout(&b, &te->shell);
     shellboxed(&b, te);
-    b32 listed = 0;
-    b32 others = 0;  // listed shells where cd does not carry
-    for (iz i = 1; i < te->shells.len; i++) {
-        listed |= te->shells[i].kind == SHELL_BUILTIN;
-        others |= te->shells[i].kind != SHELL_BUILTIN;
-    }
-    if (te->shell.kind==SHELL_BUILTIN && others) {
-        print(&b, " Each command runs in a fresh shell, in bash (builtin) "
-                  "where the last one there ended, as said, and in another "
-                  "shell in the working directory (cd does not carry over).");
-    } else if (te->shell.kind == SHELL_BUILTIN) {
-        print(&b, " Each command runs in a fresh shell, where the last one "
-                  "ended, as said.");
-    } else if (listed) {
-        print(&b, " Each command runs in the working directory, in a fresh "
-                  "shell (cd does not carry over, but in bash (builtin)).");
-    } else {
-        print(&b, " Each command runs in the working directory, in a fresh "
-                  "shell (cd does not carry over).");
-    }
+    print(&b, " Each command runs in the working directory, in a fresh "
+              "shell (cd does not carry over).");
     print(&b, " There is no input or "
               "terminal: use non-interactive flags. GIT_EDITOR is true. "
               "Output is cut to "
@@ -3799,9 +3717,8 @@ static Slice<Str> envdel(Arena *a, Slice<Str> env, Str name, b32 windows)
 // program: a POSIX sh as a login shell, so its profile sets it up; wsl
 // in its section's distro, if any. None for a POSIX system's bash or
 // /bin/sh, the defaults, where the terminal's own shell, the user's, is
-// better, nor for bash (builtin), which a Terminal tab runs itself
-// (ptyhost.cpp termargv) and an external terminal cannot: it may not
-// lead its terminal's session there.
+// better, nor for bash (builtin), which was removed (an old session's
+// records may name it).
 static Slice<Str> termshell(Arena *a, Str kind, Str path, b32 win, Str distro = {})
 {
     Slice<Str> r = {};
@@ -3856,15 +3773,6 @@ struct ShellCmd {
     Str        cmdline;  // Windows cmd.exe only
     Str        env;      // PowerShell: NAME=value to add to the environment
     b32        holdin;   // WSL: input held open, as Spawn.holdin
-    b32        stopevent;  // bash (builtin) on Windows, as Spawn.stopevent
-};
-
-// bash (builtin)'s part of a command line (bashstate.cpp)
-struct BuiltinRun {
-    Str exe;    // what runs --bash; empty: the shell's path
-    Str carry;  // the state file whose exports it starts with
-    Str state;  // where it leaves its own
-    Str guard;  // the session's guard (bashguard.cpp)
 };
 
 // How WSL runs a command, in sh -c, the command its $1. wsl.exe ended,
@@ -3903,37 +3811,10 @@ static char const psboot[] =
 // How a shell runs a command: as a login shell (sh -l, in WSL too,
 // PowerShell with its profile, cmd with its AutoRun) only if its section
 // says so.
-static ShellCmd shellcmd(Arena *a, Shell *sh, b32 windows, Str command,
-                         BuiltinRun run = {})
+static ShellCmd shellcmd(Arena *a, Shell *sh, b32 windows, Str command)
 {
     ShellCmd r = {};
     switch (sh->kind) {
-    case SHELL_BUILTIN:
-        r.argv = push(a, r.argv, run.exe.len ? run.exe : sh->path);
-        r.argv = push(a, r.argv, Str("--bash"));
-        if (windows && sh->root.len) {
-            r.argv = push(a, r.argv, Str("--root"));
-            r.argv = push(a, r.argv, sh->root);
-        }
-        if (run.carry.len) {
-            r.argv = push(a, r.argv, Str("--carry"));
-            r.argv = push(a, r.argv, run.carry);
-        }
-        if (run.state.len) {
-            r.argv = push(a, r.argv, Str("--state"));
-            r.argv = push(a, r.argv, run.state);
-        }
-        if (run.guard.len) {
-            r.argv = push(a, r.argv, Str("--guard"));
-            r.argv = push(a, r.argv, run.guard);
-        }
-        if (sh->login) {
-            r.argv = push(a, r.argv, Str("-l"));
-        }
-        r.argv      = push(a, r.argv, Str("-c"));
-        r.argv      = push(a, r.argv, command);
-        r.stopevent = windows;
-        break;
     case SHELL_BUSYBOX:
     case SHELL_SH:
         r.argv = push(a, r.argv, sh->path);

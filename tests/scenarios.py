@@ -3868,6 +3868,189 @@ def shell_list(t):
     t.check("WHICH=other" in (t.host.read(job) or ""), f"the job's shell: {t.host.read(job)!r}")
 
 
+BUILTIN_GONE = "bash (builtin) was removed in 0.25.0"
+BUILTIN_TOLD = "bash (builtin), was removed in 0.25.0"  # the agent's notice
+
+
+def relog(t, sid, fn):
+    """Rewrite a session's log, record by record, through fn."""
+    path = t.host.join(t.state, "sessions", sid, "events.jsonl")
+    out = [json.dumps(fn(json.loads(x))) for x in t.host.read(path).splitlines() if x.strip()]
+    t.host.write(path, "\n".join(out) + "\n")
+
+
+@scenario(conf={"_tools": {"auto_resume": 0}}, bound=90)
+def shell_builtin_gone(t):
+    """bash (builtin) is gone (0.25.0), and where the configuration or a
+    session's log still names it, it is told so: [tools] shell = builtin
+    warns, and the session runs in auto's shell; [tools] shells drops
+    builtin, with a warning, as does an included file's [tools] shell; a
+    [shell NAME] whose program is builtin is listed, not ok; a session
+    whose log has it, in its prefix or by a shell record, opens in the
+    default shell, and the agent is told it is gone and that a cd no
+    longer carries to the next command."""
+    base = t.host.read(t.config)
+    t.host.mkdir(t.host.join(t.work, "sub"))
+    engine = t.host.prospero.replace("\\", "/")
+    bi = {"name": "bash (builtin)", "path": engine, "kind": "builtin"}
+
+    def warned(notes, key):
+        return [n.get("text", "") for n in notes
+                if n.get("level") == "warn" and key in n.get("text", "")]
+
+    def told(sid):
+        return [x.get("text", "") for x in logged(t, sid)
+                if x.get("ev") == "notice" and x.get("kind") == "shell"]
+
+    def gone(text):
+        # Removed, and a cd does not carry to the next command now
+        return (BUILTIN_TOLD in text and re.search(r"\bcd\b", text) is not None and
+                "carr" in text)
+
+    # Two sessions in auto's shell, to be made bash (builtin)'s: one by
+    # its prefix, the other by a switch (its shell record, and the
+    # notice the agent heard of it)
+    h = t.headless()
+    try:
+        r = h.call("shells")
+        auto = r.get("default", "")
+        listed = r.get("shells", [])
+        t.check(auto and "builtin" not in auto, f"auto's shell: {auto!r}")
+        t.check(not any("builtin" in x.get("name", "") or x.get("kind") == "builtin"
+                        for x in listed), f"no bash (builtin) listed: {listed}")
+        other = next((x["name"] for x in listed if x.get("ok") and x.get("path") and
+                      x["name"] not in (auto, "cmd", "powershell")), None)
+        pre = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        shcall(t, h, pre, "echo first")
+        rec = None
+        if other:
+            rec = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+            r = h.call("shell", sid=rec, shell=other)
+            t.check(r.get("ok") == 1, f"switched to {other}: {r}")
+            shcall(t, h, rec, "echo first")
+            t.check(len(told(rec)) == 1, f"told of {other}: {told(rec)}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+    def byprefix(x):
+        if x.get("ev") == "prefix":
+            first = {"name": x.get("shell_name"), "path": x.get("shell"),
+                     "kind": x.get("shell_kind")}
+            x["shell"], x["shell_kind"], x["shell_name"] = bi["path"], "builtin", bi["name"]
+            x["shells"] = [dict(bi), first]
+        return x
+    relog(t, pre, byprefix)
+
+    def byrecord(x):
+        if x.get("ev") == "shell":
+            x.update(bi)
+        elif x.get("ev") == "notice" and x.get("kind") == "shell":
+            x["shell"], x["path"] = bi["name"], bi["path"]
+        return x
+    if rec:
+        relog(t, rec, byrecord)
+
+    h = t.headless()
+    try:
+        h.call("open", sid=pre)
+        end = shcall(t, h, pre, 'echo "ran-$((40+2))"')
+        t.check("ran-42" in end["text"], f"a prefix's builtin: the command ran: {end['text']!r}")
+        r = h.call("shell.env", sid=pre)
+        t.check(r.get("ok") == 1 and r.get("shell") == auto,
+                f"a prefix's builtin: the default shell, {auto}: {r.get('shell')!r}")
+        n = told(pre)
+        t.check(len(n) == 1 and gone(n[0]),
+                f"a prefix's builtin: told it is gone and cd does not carry: {n}")
+        msgs = json.dumps(t.requests()[-1]["body"].get("messages"))
+        t.check(BUILTIN_TOLD in msgs, "a prefix's builtin: the request tells the agent")
+        end = shcall(t, h, pre, {"command": 'echo "ran-$((40+2))"', "shell": "bash (builtin)"})
+        t.check("ran-42" not in end["text"],
+                f"a prefix's builtin: a call naming bash (builtin) does not run: {end['text']!r}")
+        shcall(t, h, pre, "cd sub")
+        end = shcall(t, h, pre, 'echo "PWD=$PWD"')
+        m = re.search(r"^PWD=(.*)$", end["text"], re.M)
+        got = m.group(1).replace("\\", "/").rstrip("/") if m else ""
+        t.check(got.endswith("/" + os.path.basename(t.work)),
+                f"a prefix's builtin: a cd does not carry: {end['text']!r}")
+        t.check(len(told(pre)) == 1, f"a prefix's builtin: told once: {told(pre)}")
+
+        if rec:
+            h.call("open", sid=rec)
+            end = shcall(t, h, rec, 'echo "ran-$((40+2))"')
+            t.check("ran-42" in end["text"],
+                    f"a shell record's builtin: the command ran: {end['text']!r}")
+            r = h.call("shell.env", sid=rec)
+            t.check(r.get("ok") == 1 and r.get("shell") == auto,
+                    f"a shell record's builtin: the default shell, {auto}: {r.get('shell')!r}")
+            n = told(rec)
+            t.check(len(n) == 2 and gone(n[1]),
+                    f"a shell record's builtin: told it is gone and cd does not carry: {n[1:]}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+    # [tools] shell = builtin: a warning, and auto's shell
+    t.host.write(t.config, base + "[tools]\nshell = builtin\n")
+    h = t.headless()
+    try:
+        r = h.call("shells")
+        t.check(r.get("default") == auto, f"[tools] shell = builtin: the default is auto's, "
+                f"{auto}: {r.get('default')!r}")
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        end = shcall(t, h, sid, 'echo "ran-$((40+2))"')
+        t.check("ran-42" in end["text"], f"[tools] shell = builtin: the command ran: {end['text']!r}")
+        w = warned(h.all("note", sid), "[tools] shell")
+        t.check(len(w) == 1 and BUILTIN_GONE in w[0],
+                f"[tools] shell = builtin: warned it was removed: {w}")
+        r = h.call("shell.env", sid=sid)
+        t.check(r.get("shell") == auto,
+                f"[tools] shell = builtin: the session's shell is auto's: {r.get('shell')!r}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+    tools = t.requests()[-1]["body"].get("tools")
+    sh = next(x["function"] for x in tools if x["function"]["name"] == "shell")
+    t.check("bash (builtin)" not in sh["description"],
+            "[tools] shell = builtin: the shell tool does not describe bash (builtin)")
+
+    # [tools] shells drops builtin; a [shell NAME] of it is listed, not ok
+    t.host.write(t.config, base + "[tools]\nshells = bash, sh, builtin\n"
+                 "[shell old]\nprogram = builtin\n")
+    r = t.run(timeout=60)
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    w = warned(r.all("note"), "[tools] shells")
+    t.check(len(w) == 1 and BUILTIN_GONE in w[0],
+            f"[tools] shells with builtin: warned it was removed: {w}")
+    tools = t.requests()[-1]["body"].get("tools")
+    sh = next(x["function"] for x in tools if x["function"]["name"] == "shell")
+    enum = sh["parameters"]["properties"].get("shell", {}).get("enum") or []
+    t.check(not any("builtin" in x for x in enum) and "bash (builtin)" not in sh["description"],
+            f"[tools] shells with builtin: the shell tool leaves it out: {enum}")
+    h = t.headless()
+    try:
+        listed = h.call("shells").get("shells", [])
+    finally:
+        h.close()
+    t.check(not any(x.get("name") in ("builtin", "bash (builtin)") or
+                    x.get("kind") == "builtin" for x in listed),
+            f"[tools] shells with builtin: no bash (builtin) in the shells reply: "
+            f"{[x.get('name') for x in listed]}")
+    old = next((x for x in listed if x.get("name") == "old"), {})
+    t.check(old.get("ok") is False and BUILTIN_GONE in old.get("error", ""),
+            f"[shell old] program = builtin: listed, not ok, as removed: {old}")
+
+    # An included file's [tools] shell = builtin
+    inc = t.host.join(t.base, "included.ini")
+    t.host.write(inc, "[tools]\nshell = builtin\n")
+    t.host.write(t.config, f"include = {inc}\n" + base)
+    r = t.run(timeout=60)
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    w = warned(r.all("note"), "[tools] shell")
+    t.check(len(w) == 1 and BUILTIN_GONE in w[0],
+            f"an included [tools] shell = builtin: warned it was removed: {w}")
+
+
 def narrow(t):
     """Whether the harness is a 32-bit program (XP's, or 32-bit Arm's),
     whose limits are smaller (sizeof(iz) == 4), from its ELF or PE
@@ -3890,20 +4073,6 @@ def narrow(t):
     return h.narrowbits
 
 
-def builtinconf(t, extra=""):
-    """bash (builtin) as the session's shell, with more sections."""
-    t.host.write(t.config, t.host.read(t.config) + "[tools]\nshell = builtin\n" + extra)
-
-
-def builtinon(h):
-    """bash (builtin) in the shells reply, or the scenario is skipped."""
-    r = h.call("shells")
-    sh = next((x for x in r.get("shells", []) if x.get("name") == "bash (builtin)"), None)
-    if not sh or not sh.get("ok"):
-        raise Skip("bash (builtin) is not in this build")
-    return sh
-
-
 def shcall(t, h, sid, cmd, timeout=30):
     """A turn of one shell call, as sc_say makes of "sh: CMD" (CMD a
     dict: the call's arguments), and that call's tool.end."""
@@ -3915,9 +4084,6 @@ def shcall(t, h, sid, cmd, timeout=30):
     ends = h.all("tool.end", sid)
     t.check(len(ends) == calls + 1, f"one call for {text!r}: {ends[calls:]}")
     return ends[-1]
-
-
-bish = shcall
 
 
 def sbhost(t, env=None):
@@ -3990,7 +4156,7 @@ def sandbox_write(t):
     note that sends the agent to the user; each command starts in the
     working directory; the engine's LD_LIBRARY_PATH still reaches the
     command; a background job's write is refused, and its notice says
-    so; zsh, and bash (builtin), where there are, run sandboxed too; the
+    so; zsh, where there is one, runs sandboxed too; the
     guard file's profile compiles under sandbox-exec (macOS), or names
     bwrap's mounts."""
     sbhost(t)
@@ -3999,7 +4165,7 @@ def sandbox_write(t):
     t.host.mkdir(t.host.join(t.work, "sub"))
     q = shlex.quote
     zsh = shutil.which("zsh")
-    shells = "bash" + (" zsh" if zsh else "") + " builtin"
+    shells = "bash" + (" zsh" if zsh else "")
     h, sid, run = sbsession(t, f"[tools]\nshells = {shells}\n",
                             env={"LD_LIBRARY_PATH": "/nonexistent-sbtest"})
     try:
@@ -4033,15 +4199,10 @@ def sandbox_write(t):
         t.check(any("rc=1" in x and t.denied in x and "the sandbox" in x for x in told) and
                 t.host.read(t.host.join(out, "j")) is None, f"a job's write: {told}")
 
-        listed = {x.get("name"): x for x in h.call("shells").get("shells", [])}
         if zsh:
             got = run({"command": f"touch {q(out)}/z; echo rc=$?", "shell": "zsh"})
             t.check("rc=1" in got and t.host.read(t.host.join(out, "z")) is None,
                     f"zsh: {got!r}")
-        if listed.get("bash (builtin)", {}).get("ok"):
-            got = run({"command": f"touch {q(out)}/b; echo rc=$?", "shell": "bash (builtin)"})
-            t.check("rc=1" in got and t.host.read(t.host.join(out, "b")) is None,
-                    f"bash (builtin): {got!r}")
 
         guard = t.host.join(t.state, "sessions", sid, "out", "shell.guard")
         prof = subprocess.run([t.host.prospero, "--sandbox-profile", guard],
@@ -4428,677 +4589,6 @@ def sandbox_stop(t):
             t.check(lo <= dt < hi, f"{name}: stopped after {dt:.1f} s")
     finally:
         rc = h.close()
-    t.check(rc == 0, f"headless exit {rc}")
-
-
-WHERE = 'echo "PWD=$PWD"'
-
-
-def bipwd(text):
-    """The directory WHERE printed, with forward slashes, or None."""
-    m = re.search(r"^PWD=(.*)$", text, re.M)
-    return m.group(1).replace("\\", "/") if m else None
-
-
-def biat(t, text, rel):
-    """Whether WHERE ran in this directory of the work directory ("" for
-    the work directory itself); by its tail, as PWD may be logical (a
-    link of the system's temporary directory) or not."""
-    want = "/" + os.path.basename(t.work) + ("/" + rel if rel else "")
-    got = bipwd(text)
-    return got is not None and got.rstrip("/").endswith(want)
-
-
-@scenario(bound=20)
-def builtin_carry(t):
-    """bash (builtin): bash 5.3 in this executable, and a command starts
-    in the directory the last one that ended on its own left off, the
-    result saying so, with its exports and exported functions, and an
-    unset too, when the library reports them (unabashed 0.7.0 on), never
-    other variables or functions; a cd out of the workspace is refused,
-    saying why, and the next command starts where the last one was, its
-    exports and an unset carried; a command killed by a signal carries
-    nothing, not even its cd, and an exit code passes through."""
-    builtinconf(t)
-    h = t.headless()
-    try:
-        builtinon(h)
-    finally:
-        h.close()
-    r = t.run(timeout=60)
-    ends = [e["text"] for e in r.all("tool.end")]
-    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
-    t.check(len(ends) == 6, f"{len(ends)} shell calls: {ends}")
-    t.check("V=5.3" in ends[0], f"bash 5.3: {ends[0]!r}")
-    t.check("[the next command starts in " in ends[0] and "sub]" in ends[0],
-            f"said where: {ends[0]!r}")
-    exports = "X=1" in ends[1]
-    t.check(biat(t, ends[1], "sub"), f"carried cd: {ends[1]!r}")
-    t.check(("X=1 Y=2" if exports else "X=unset Y=unset") in ends[1], f"exports: {ends[1]!r}")
-    t.check("Z=unset" in ends[1], f"no unexported variables: {ends[1]!r}")
-    t.check("F=none" in ends[1], f"no functions: {ends[1]!r}")
-    if exports:
-        t.check("G=gee" in ends[1], f"exported functions: {ends[1]!r}")
-        t.check("X=1 Y=unset" in ends[3], f"exports after a refused cd, and an unset: {ends[3]!r}")
-    else:
-        t.note("exports do not carry with this library")
-    t.check("cd: /: outside your workspace" in ends[2], f"cd / refused: {ends[2]!r}")
-    t.check(biat(t, ends[3], "sub"), f"still where it was: {ends[3]!r}")
-    t.check("143" in ends[4] or "signal" in ends[4], f"killed: {ends[4]!r}")
-    t.check(biat(t, ends[5], "sub") and "W=unset" in ends[5] and
-            "[exit code 3, after " in ends[5], f"nothing carried: {ends[5]!r}")
-
-
-@scenario(bound=15, posix=True)
-def builtin_login(t):
-    """bash (builtin) as a login shell ([shell NAME] program = builtin,
-    login = true): each command reads the profile anew, and what the
-    profile exports is not carried as the command's own, so a PATH it
-    prepends to, or a variable it appends to, never compounds, while
-    the command's own exports still carry."""
-    home = t.host.join(t.base, "loginhome")
-    t.host.mkdir(home)
-    t.host.write(t.host.join(home, ".bash_profile"),
-                 'export PATH="/loginbin:$PATH"\nexport LOGINS="x$LOGINS"\n')
-    t.host.write(t.config, t.host.read(t.config) +
-                 "[tools]\nshell = login\n"
-                 f"[shell login]\nprogram = builtin\nlogin = true\nenv.HOME = {home}\n")
-    h = t.headless()
-    try:
-        exports = builtinon(h).get("exports")
-    finally:
-        h.close()
-    if not exports:
-        raise Skip("exports do not carry with this library")
-    r = t.run(timeout=60)
-    ends = [e["text"] for e in r.all("tool.end")]
-    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
-    t.check(len(ends) == 3, f"{len(ends)} shell calls: {ends}")
-    if len(ends) == 3:
-        t.check("N=1 L=x A=unset" in ends[0], f"the profile read: {ends[0]!r}")
-        t.check("N=1 L=x A=1" in ends[1], f"once, its own export carried: {ends[1]!r}")
-        t.check("N=1 L=x A=1" in ends[2], f"still once: {ends[2]!r}")
-
-
-@scenario(bound=10)
-def builtin_basic(t):
-    """bash (builtin): the shells reply lists it, as a builtin, with
-    whether exports carry; the shell tool says it is bash 5.3, which
-    $BASH_VERSION bears out; an exit code passes through, and so does a
-    program's death by TERM, as bash reports it (143); a background job
-    started after a cd starts there."""
-    builtinconf(t)
-    h = t.headless()
-    try:
-        sh = builtinon(h)
-        t.check(sh.get("kind") == "builtin" and isinstance(sh.get("exports"), bool),
-                f"listed: {sh}")
-        names = [x.get("name") for x in h.call("shells").get("shells", [])]
-        t.check(names.count("bash (builtin)") == 1, f"listed once: {names}")
-    finally:
-        h.close()
-    r = t.run(timeout=60)
-    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
-    ends = [e["text"] for e in r.all("tool.end")]
-    t.check(len(ends) == 4, f"{len(ends)} shell calls: {ends}")
-    desc = (tooldef(t.requests()[0]["body"], "shell") or {}).get("description", "")
-    t.check("Run a command with bash (builtin), Prospero's own bash 5.3" in desc,
-            f"described: {desc[:200]!r}")
-    t.check("V=5.3" in ends[0] and "[exit code 3, after " in ends[0], f"bash 5.3: {ends[0]!r}")
-    if t.host.windows:
-        # busybox-w32's kill ends its own shell with 0, as it does alone
-        t.check("[exit code " in ends[1], f"TERM: {ends[1]!r}")
-    else:
-        t.check("[exit code 143, after " in ends[1], f"TERM: {ends[1]!r}")
-    t.check("[the next command starts in " in ends[2], f"the cd: {ends[2]!r}")
-    job = t.host.join(t.work, "sub", "job.txt")
-    for _ in range(50):
-        if t.host.read(job):
-            break
-        time.sleep(0.1)
-    t.check(biat(t, t.host.read(job) or "", "sub"), f"the job in sub: {t.host.read(job)!r}")
-
-
-@scenario(conf={"_tools": {"auto_resume": 0}, "_sandbox": {"mode": "off"}}, bound=60)
-def builtin_guard(t):
-    """bash (builtin) holds what a command names itself to the guard
-    (the access hook), tested here alone, without the OS sandbox: a write inside the workspace goes, one outside,
-    through a link out, past one with "..", through a dangling link, or
-    in a read grant fails with a reason that sends the agent to the file
-    tools, and one in a write grant goes; a read (<, $(<), source, exec)
-    follows the read tool: outside, or through a link out, it fails with
-    a reason that sends the agent to the read tool, and a read grant
-    opens it; a cd or a glob outside fails the same way, sending the
-    agent to the read and glob tools, and a read grant opens them too,
-    the next command starting where the cd went; a test and a PATH
-    search are not held; /dev/null is no file; a deny holds reads,
-    tests, globs and cd too, and a BASH_ENV in one is not sourced; a
-    background job is held as well; a program the command runs is not;
-    Prospero's state directory is refused in every mode, granted or not,
-    but for the session's own records; plan mode writes nothing in the
-    workspace and reads nothing outside; Bypass reads, globs and writes
-    outside, but never in a deny or the state directory. On Windows a device, stream or
-    network path is refused, and a device name like //./NUL is not."""
-    builtinconf(t)
-    out = t.host.join(t.base, "outside")
-    t.host.mkdir(out)
-    sec = t.host.join(t.work, "secret")
-    t.host.mkdir(sec)
-    t.host.write(t.host.join(sec, "key"), "hush-7f3a\n")
-    t.host.mkdir(t.host.join(t.work, "sub"))
-    q = lambda p: shlex.quote(p.replace("\\", "/"))
-    h = t.headless()
-    try:
-        builtinon(h)
-        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
-
-        def run(cmd):
-            return bish(t, h, sid, cmd)["text"]
-
-        why = "outside your workspace; write it with the file tools"
-        got = run("echo in >sub/in.txt; echo rc=$?")
-        t.check("rc=0" in got and t.host.read(t.host.join(t.work, "sub", "in.txt")) == "in\n",
-                f"a write inside: {got!r}")
-        got = run(f"echo x >{q(out)}/f; echo rc=$?")
-        t.check("rc=1" in got and why in got and t.host.read(t.host.join(out, "f")) is None,
-                f"a write outside: {got!r}")
-        got = run(f"echo x >>{q(out)}/f; mv sub/in.txt {q(out)}/moved; echo rc=$?")
-        t.check(why in got, f"an append outside: {got!r}")
-        t.check(t.host.read(t.host.join(out, "moved")) is not None,
-                "a program (mv) is not held")
-        got = run("echo x >/dev/null; echo rc=$?")
-        t.check("rc=0" in got, f"/dev/null: {got!r}")
-        if not t.host.windows:
-            os.symlink(out, os.path.join(t.work, "away"))
-            got = run("echo x >away/g; echo rc=$?")
-            t.check("rc=1" in got and why in got, f"a write through a link out: {got!r}")
-            # away/.. is the kernel's parent of outside, not the workspace
-            got = run("echo x >away/../dotdot; echo rc=$?")
-            t.check("rc=1" in got and why in got and
-                    t.host.read(t.host.join(t.base, "dotdot")) is None and
-                    t.host.read(t.host.join(t.work, "dotdot")) is None,
-                    f"a write past a link with ..: {got!r}")
-            os.symlink(os.path.join(out, "new"), os.path.join(t.work, "dang"))
-            got = run("echo x >dang; echo rc=$?")
-            t.check("rc=1" in got and why in got and t.host.read(t.host.join(out, "new")) is None,
-                    f"a write through a dangling link: {got!r}")
-
-        # Reads follow the read tool: outside, only through a read grant
-        unread = "read it with the read tool"
-        t.host.write(t.host.join(out, "r.txt"), "far-9c1e\n")
-        t.host.write(t.host.join(out, "x.sh"), "echo sourced-4b2d\n")
-        reads = (f"cat <{q(out)}/r.txt", f'echo "$(<{q(out)}/r.txt)"',
-                 f"source {q(out)}/x.sh", f"(exec 3<{q(out)}/r.txt)")
-        for cmd in reads:
-            got = run(f"{cmd}; echo rc=$?")
-            t.check("far-9c1e" not in got and "sourced-4b2d" not in got and unread in got,
-                    f"a read outside, {cmd}: {got!r}")
-        got = run("cat </dev/null; echo rc=$?")
-        t.check("rc=0" in got, f"a read of /dev/null: {got!r}")
-
-        # cd and globs follow it too; tests and PATH searches do not
-        got = run(f"cd {q(out)}; echo rc=$?; {WHERE}")
-        t.check("rc=1" in got and "cd can go there too" in got and biat(t, got, ""),
-                f"a cd outside: {got!r}")
-        got = run(f"cd ..; echo rc=$?; {WHERE}")
-        t.check("rc=1" in got and "cd can go there too" in got and biat(t, got, ""),
-                f"a cd up out of the workspace: {got!r}")
-        got = run("cd sub && cd .. && echo rc=$?")
-        t.check("rc=0" in got, f"a cd within: {got!r}")
-        got = run(f"echo {q(out)}/r*; echo went-on")
-        t.check("r.txt" not in got and "with the glob tool" in got and "went-on" not in got,
-                f"a glob outside: {got!r}")
-        got = run(f"test -d {q(out)} && echo isdir; command -v ls >/dev/null && echo found")
-        t.check("isdir" in got and ("found" in got or t.host.windows),
-                f"a test and a PATH search: {got!r}")
-        if not t.host.windows:
-            got = run("cat <away/r.txt; echo rc=$?")
-            t.check("far-9c1e" not in got and "a link leads it out" in got,
-                    f"a read through a link out: {got!r}")
-            got = run("echo */ */r.txt; echo went-on")
-            t.check("sub/" in got and "away/r.txt" not in got and "went-on" in got,
-                    f"a glob passes a link out by: {got!r}")
-        if t.host.windows:
-            w = out.replace("\\", "/")
-            # The library may name it by its drive path: refused either way
-            got = run(f"cat <//./{w}/r.txt; echo rc=$?")
-            t.check("far-9c1e" not in got and "rc=1" in got and
-                    ("Windows device" in got or unread in got), f"a //./ read: {got!r}")
-            got = run(f"echo x >//./{w}/dev.txt; echo rc=$?")
-            t.check("rc=1" in got and t.host.read(t.host.join(out, "dev.txt")) is None,
-                    f"a //./ write: {got!r}")
-            got = run("echo x >//nosuchhost/share/f; echo rc=$?")
-            t.check("rc=1" in got and "network path" in got, f"a UNC write: {got!r}")
-            got = run("cat <//./NUL; echo x >//./NUL; echo rc=$?")
-            t.check("rc=0" in got, f"//./NUL: {got!r}")
-
-        # Grants: for reads only, then for writes
-        t.check(h.call("grant", sid=sid, path=out, access="read").get("ok") == 1, "read grant")
-        got = run(f"cat <{q(out)}/r.txt; source {q(out)}/x.sh; echo {q(out)}/r*")
-        t.check("far-9c1e" in got and "sourced-4b2d" in got and "r.txt" in got,
-                f"a read and a glob in a read grant: {got!r}")
-        got = run(f"cd {q(out)}; echo rc=$?")
-        t.check("rc=0" in got, f"a cd into a read grant: {got!r}")
-        got = run(WHERE)
-        t.check((bipwd(got) or "").rstrip("/").endswith("/outside"),
-                f"the next command starts there: {got!r}")
-        back = os.path.relpath(t.work, out).replace("\\", "/")
-        got = run(f"cd {q(back)}; {WHERE}")
-        t.check(biat(t, got, ""), f"back in the workspace: {got!r}")
-        got = run(f"echo x >{q(out)}/r; echo rc=$?")
-        t.check("rc=1" in got and why in got, f"a write in a read grant: {got!r}")
-        t.check(h.call("grant", sid=sid, path=out, access="write").get("ok") == 1, "write grant")
-        got = run(f"echo x >{q(out)}/w; echo rc=$?")
-        t.check("rc=0" in got and t.host.read(t.host.join(out, "w")) == "x\n",
-                f"a write in a write grant: {got!r}")
-        h.call("grant", sid=sid, path=out, access="none")
-
-        # A background job is held too
-        got = run({"command": f"echo x >{q(out)}/job; echo job-rc=$? >sub/job.rc",
-                   "background": True})
-        for _ in range(50):
-            if t.host.read(t.host.join(t.work, "sub", "job.rc")):
-                break
-            time.sleep(0.1)
-        t.check((t.host.read(t.host.join(t.work, "sub", "job.rc")) or "").strip() == "job-rc=1"
-                and t.host.read(t.host.join(out, "job")) is None, f"a job: {got!r}")
-
-        # A deny holds what the command names, reads too
-        t.check(h.call("grant", sid=sid, path=sec, access="deny").get("ok") == 1, "deny")
-        got = run("cat <secret/key; echo rc=$?")
-        t.check("hush-7f3a" not in got and "denied by the user" in got,
-                f"a read in a deny: {got!r}")
-        got = run("test -e secret/key && echo yes || echo no")
-        t.check("no" in got, f"a test in a deny: {got!r}")
-        got = run("echo secret/*; echo */")
-        t.check("secret/*" in got and "secret/key" not in got and "sub/" in got,
-                f"a glob in a deny passes it by: {got!r}")
-        got = run(f"cd secret; echo rc=$?; {WHERE}")
-        t.check("rc=1" in got and not biat(t, got, "secret"), f"cd into a deny: {got!r}")
-        got = run("cat <<EOF\nheredoc-ok\nEOF")
-        t.check("heredoc-ok" in got, f"a here-document: {got!r}")
-        if sys.platform == "darwin" and not t.host.windows:
-            got = run("cat <SECRET/key; echo rc=$?")
-            t.check("hush-7f3a" not in got, f"a deny in another case: {got!r}")
-        # An exported BASH_ENV in a deny is not sourced by the next command
-        run('export BASH_ENV="$PWD/secret/key"; echo set')
-        got = run("echo next")
-        t.check("hush-7f3a" not in got and "key: denied by the user" in got,
-                f"a BASH_ENV in a deny: {got!r}")
-        # A BASH_ENV in the workspace runs, but what it reads is held
-        t.host.write(t.host.join(t.work, "benv.sh"),
-                     f"echo benv-ran; cat <{q(out)}/r.txt; echo {q(out)}/r*\n")
-        run('export BASH_ENV="$PWD/benv.sh"; echo set')
-        got = run("echo next")
-        t.check("benv-ran" in got and "far-9c1e" not in got and unread in got and
-                "next" in got, f"a BASH_ENV's reads: {got!r}")
-        run("unset BASH_ENV")
-        got = run(f"compgen -f {q(out)}/; echo went-on")
-        t.check("r.txt" not in got and "went-on" in got, f"compgen outside: {got!r}")
-
-        # Prospero's state is no command's, even granted, but for the
-        # session's own records
-        hid = "Prospero's own state"
-        t.host.write(t.host.join(t.state, "hidden.txt"), "state-5e21\n")
-        st = q(t.state)
-        h.call("grant", sid=sid, path=t.state, access="write")
-        got = run(f"cat <{st}/hidden.txt; echo x >{st}/made; cd {st}; echo rc=$?")
-        t.check("state-5e21" not in got and hid in got and "rc=1" in got and
-                t.host.read(t.host.join(t.state, "made")) is None, f"the state dir: {got!r}")
-        h.call("grant", sid=sid, path=t.state, access="none")
-        got = run(f"head -c1 <{st}/sessions/{sid}/events.jsonl; echo; echo rc=$?")
-        t.check("rc=0" in got and hid not in got, f"the session's records: {got!r}")
-
-        # Plan mode writes nothing in the workspace
-        t.check(h.call("mode", sid=sid, mode="plan").get("ok") == 1, "plan mode")
-        got = run("echo x >sub/plan.txt; echo rc=$?")
-        t.check("rc=1" in got and "plan mode is on" in got and
-                t.host.read(t.host.join(t.work, "sub", "plan.txt")) is None,
-                f"a write in plan mode: {got!r}")
-        got = run(f"cat <{q(out)}/r.txt; echo rc=$?")
-        t.check("far-9c1e" not in got and unread in got, f"a read outside in plan mode: {got!r}")
-        got = run(f"cd {q(out)}; echo rc=$?")
-        t.check("rc=1" in got and "cd can go there too" in got, f"a cd outside in plan mode: {got!r}")
-
-        # Bypass writes outside, never in a deny
-        t.check(h.call("mode", sid=sid, mode="bypass").get("ok") == 1, "bypass")
-        got = run(f"echo x >{q(out)}/b; echo rc=$?")
-        t.check("rc=0" in got and t.host.read(t.host.join(out, "b")) == "x\n",
-                f"bypass outside: {got!r}")
-        got = run(f"cat <{q(out)}/r.txt; cat <secret/key; echo {q(out)}/r*; echo rc=$?")
-        t.check("far-9c1e" in got and "hush-7f3a" not in got and "r.txt" in got,
-                f"bypass reads and globs: {got!r}")
-        got = run("echo x >secret/b; echo rc=$?")
-        t.check("rc=1" in got and "denied by the user" in got, f"bypass in a deny: {got!r}")
-        got = run(f"cat <{st}/hidden.txt; echo rc=$?")
-        t.check("state-5e21" not in got and hid in got, f"bypass in the state dir: {got!r}")
-    finally:
-        h.close()
-
-
-@scenario(conf={"_tools": {"auto_resume": 0}}, bound=20)
-def builtin_nocarry(t):
-    """bash (builtin): a command that did not end on its own carries
-    nothing, the directory staying where the last one left it: one the
-    user stopped, one moved to a job at its timeout, and one dead of
-    TERM or ABRT. ABRT, a core-dumping signal, reads as exit code 134 on
-    POSIX, as the host exits 128+n rather than dump core."""
-    builtinconf(t)
-    t.host.mkdir(t.host.join(t.work, "sub", "deep"))
-    h = t.headless()
-    try:
-        builtinon(h)
-        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
-        bish(t, h, sid, "cd sub")
-        t.check(biat(t, bish(t, h, sid, WHERE)["text"], "sub"), "carried to sub")
-
-        # Stopped by the user
-        done = len(h.all("turn.end", sid))
-        calls = len(h.all("tool.start", sid))
-        h.send("prompt", sid=sid, text="sh: " + json.dumps(
-            {"command": "cd deep; echo $$ > stoppid; echo started; sleep 30", "timeout": 60}))
-        h.wait(lambda e: len(h.all("tool.start", sid)) > calls)
-        start = h.all("tool.start", sid)[-1]
-        t.check(waitpids(t, "sub/deep/stoppid"), "the command started")
-        r = h.call("call.stop", sid=sid, call=start["call"])
-        t.check(r.get("ok") == 1, f"stopped: {r}")
-        h.wait(lambda e: len(h.all("turn.end", sid)) > done)
-        t.check(h.all("tool.end", sid)[-1]["status"] == "stopped", "its status")
-        end = bish(t, h, sid, WHERE)
-        t.check(biat(t, end["text"], "sub"), f"after the stop: {end['text']!r}")
-
-        # Timed out: a job, which never changes the carry
-        end = bish(t, h, sid, {"command": "cd deep; sleep 2", "timeout": 1})
-        t.check(end["status"] == "background", f"a job: {end}")
-        h.wait(lambda e: e.get("ev") == "job.end" and e.get("sid") == sid, 10)
-        end = bish(t, h, sid, WHERE)
-        t.check(biat(t, end["text"], "sub"), f"after the timeout: {end['text']!r}")
-
-        # Dead of a signal
-        end = bish(t, h, sid, "cd deep; kill -TERM $$")
-        t.check("[killed by signal 15" in end["text"] or "[exit code 143" in end["text"],
-                f"TERM: {end['text']!r}")
-        end = bish(t, h, sid, WHERE)
-        t.check(biat(t, end["text"], "sub"), f"after TERM: {end['text']!r}")
-        end = bish(t, h, sid, "cd deep; kill -ABRT $$")
-        if t.host.windows:
-            t.check("[killed by signal 6" in end["text"], f"ABRT: {end['text']!r}")
-        else:
-            t.check("[exit code 134, after " in end["text"], f"ABRT: {end['text']!r}")
-        end = bish(t, h, sid, WHERE)
-        t.check(biat(t, end["text"], "sub"), f"after ABRT: {end['text']!r}")
-    finally:
-        rc = h.close()
-    t.check(rc == 0, f"headless exit {rc}")
-    if isinstance(t.host, LocalHost):
-        cores = [os.path.join(d, f) for d, _, fs in os.walk(t.work) for f in fs
-                 if f == "core" or f.startswith("core.")]
-        t.check(not cores, f"no core files: {cores}")
-
-
-@scenario(conf={"_tools": {"auto_resume": 0}}, bound=20)
-def builtin_carry_reset(t):
-    """bash (builtin): a carried directory that is gone, or (POSIX) can't
-    be entered, starts the next command back in the working directory,
-    whose result says why; a cd out of the workspace is refused, but in
-    Bypass, where it goes and the next command resets at once. A reset at the start of a call that then timed out, as a job,
-    is in its tool.end record, so a cut after it and a reopen keep it,
-    though the directory is back by then."""
-    builtinconf(t)
-    reset = "[this command started in the working directory: where the last one ended, "
-    h = t.headless()
-    try:
-        builtinon(h)
-        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
-        end = bish(t, h, sid, "mkdir -p sub; cd sub")
-        t.check("[the next command starts in " in end["text"], f"carried: {end['text']!r}")
-        rmtree(t, t.host.join(t.work, "sub"))
-        end = bish(t, h, sid, WHERE)
-        t.check(biat(t, end["text"], "") and reset in end["text"] and
-                "sub is gone or outside your workspace]" in end["text"],
-                f"removed: {end['text']!r}")
-
-        end = bish(t, h, sid, "cd /; echo rc=$?")
-        t.check("rc=1" in end["text"] and "outside your workspace" in end["text"],
-                f"cd / refused: {end['text']!r}")
-        t.check(h.call("mode", sid=sid, mode="bypass").get("ok") == 1, "bypass")
-        end = bish(t, h, sid, "cd /")
-        t.check("[the next command starts in the working directory: / is gone or "
-                "outside your workspace]" in end["text"], f"out of it: {end['text']!r}")
-        t.check(biat(t, bish(t, h, sid, WHERE)["text"], ""), "back in the workspace")
-        t.check(h.call("mode", sid=sid, mode="default").get("ok") == 1, "default mode")
-
-        if not t.host.windows:
-            locked = t.host.join(t.work, "locked")
-            bish(t, h, sid, "mkdir -p locked; cd locked")
-            os.chmod(locked, 0)
-            try:
-                end = bish(t, h, sid, WHERE)
-            finally:
-                os.chmod(locked, 0o755)
-            t.check(biat(t, end["text"], "") and reset in end["text"] and
-                    "locked is gone or outside your workspace]" in end["text"],
-                    f"can't be entered: {end['text']!r}")
-
-        # The reset on a call that times out
-        bish(t, h, sid, "mkdir -p sub; cd sub")
-        rmtree(t, t.host.join(t.work, "sub"))
-        end = bish(t, h, sid, {"command": "sleep 2", "timeout": 1})
-        t.check(end["status"] == "background", f"a job: {end}")
-        h.wait(lambda e: e.get("ev") == "job.end" and e.get("sid") == sid, 10)
-        recs = [x for x in logged(t, sid) if x.get("ev") == "tool.end"]
-        t.check(recs[-1].get("shell_cwd") == "", f"recorded: {recs[-1]}")
-        t.host.mkdir(t.host.join(t.work, "sub"))
-        t.check(biat(t, bish(t, h, sid, WHERE)["text"], ""), "the reset kept")
-        turn = h.all("turn.end", sid)[-1]["turn"]
-        r = h.call("cut", sid=sid, turn=turn)
-        t.check(r.get("ok") == 1, f"cut: {r}")
-        t.check(biat(t, bish(t, h, sid, WHERE)["text"], ""), "after the cut")
-    finally:
-        rc = h.close()
-    t.check(rc == 0, f"headless exit {rc}")
-    h = t.headless()
-    try:
-        t.check(h.call("open", sid=sid).get("ok") == 1, "reopened")
-        end = bish(t, h, sid, WHERE)
-        t.check(biat(t, end["text"], ""), f"after the reopen: {end['text']!r}")
-    finally:
-        rc = h.close()
-    t.check(rc == 0, f"headless exit {rc}")
-
-
-@scenario(bound=15)
-def builtin_rewind(t):
-    """bash (builtin): a cut back past the turn of a cd undoes it, as the
-    carry is replayed from the log; uncut brings it back; and a session
-    opened again starts where its log says."""
-    builtinconf(t)
-    t.host.mkdir(t.host.join(t.work, "sub"))
-    h = t.headless()
-    try:
-        builtinon(h)
-        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
-        t.check(biat(t, bish(t, h, sid, WHERE)["text"], ""), "the workspace first")
-        bish(t, h, sid, "cd sub")
-        t.check(biat(t, bish(t, h, sid, WHERE)["text"], "sub"), "carried to sub")
-        r = h.call("cut", sid=sid, turn=2)
-        t.check(r.get("ok") == 1, f"cut: {r}")
-        r = h.call("uncut", sid=sid)
-        t.check(r.get("ok") == 1, f"uncut: {r}")
-        t.check(biat(t, bish(t, h, sid, WHERE)["text"], "sub"), "back after uncut")
-        r = h.call("cut", sid=sid, turn=2)
-        t.check(r.get("ok") == 1, f"cut again: {r}")
-        end = bish(t, h, sid, WHERE)
-        t.check(biat(t, end["text"], ""), f"undone: {end['text']!r}")
-        bish(t, h, sid, "cd sub")
-        turn = h.all("turn.end", sid)[-1]["turn"]
-    finally:
-        rc = h.close()
-    t.check(rc == 0, f"headless exit {rc}")
-    h = t.headless()
-    try:
-        t.check(h.call("open", sid=sid).get("ok") == 1, "reopened")
-        end = bish(t, h, sid, WHERE)
-        t.check(biat(t, end["text"], "sub"), f"after the reopen: {end['text']!r}")
-        r = h.call("cut", sid=sid, turn=turn)
-        t.check(r.get("ok") == 1, f"cut after the reopen: {r}")
-        end = bish(t, h, sid, WHERE)
-        t.check(biat(t, end["text"], ""), f"undone after the reopen: {end['text']!r}")
-    finally:
-        rc = h.close()
-    t.check(rc == 0, f"headless exit {rc}")
-
-
-@scenario(bound=15)
-def builtin_switch(t):
-    """bash (builtin): a switch to another shell drops the carried
-    directory, the notice saying cd no longer carries, and a switch back
-    starts fresh, the notice pointing to the shell tool, whose
-    description says that cd carries."""
-    builtinconf(t, "[shell other]\nprogram = sh\nenv.WHICH = other\n")
-    t.host.mkdir(t.host.join(t.work, "sub"))
-
-    def told(sid):
-        return [x.get("text", "") for x in logged(t, sid)
-                if x.get("ev") == "notice" and x.get("kind") == "shell"]
-
-    show = 'echo "PWD=$PWD"; echo "WHICH=${WHICH-builtin}"'
-    h = t.headless()
-    try:
-        builtinon(h)
-        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
-        bish(t, h, sid, "cd sub")
-        t.check(biat(t, bish(t, h, sid, show)["text"], "sub"), "carried to sub")
-        r = h.call("shell", sid=sid, shell="other")
-        t.check(r.get("ok") == 1, f"to other: {r}")
-        end = bish(t, h, sid, show)
-        t.check("WHICH=other" in end["text"] and biat(t, end["text"], ""),
-                f"in other: {end['text']!r}")
-        n = told(sid)
-        t.check(len(n) == 1 and "Each command starts in the working directory: cd does "
-                "not carry over." in n[0], f"the notice: {n}")
-        r = h.call("shell", sid=sid, shell="bash (builtin)")
-        t.check(r.get("ok") == 1, f"back: {r}")
-        end = bish(t, h, sid, show)
-        t.check("WHICH=builtin" in end["text"] and biat(t, end["text"], ""),
-                f"fresh: {end['text']!r}")
-        n = told(sid)
-        t.check(len(n) == 2 and "the one the shell tool names, from now on" in n[1],
-                f"the notice back: {n[-1:]}")
-        desc = (tooldef(t.requests()[-1]["body"], "shell") or {}).get("description", "")
-        t.check("Each command starts in the directory the last one ended in" in desc,
-                f"which says that cd carries: {desc[:200]!r}")
-    finally:
-        rc = h.close()
-    t.check(rc == 0, f"headless exit {rc}")
-
-
-@scenario(bound=40)
-def builtin_fork(t):
-    """bash (builtin): a fork keeps the carried directory; a fork into
-    another folder starts in that folder, with no reset note, as the
-    carry is dropped rather than found outside; a side chat in a
-    worktree (with git) starts at the same subdirectory of the
-    worktree."""
-    git = shutil.which("git") and isinstance(t.host, LocalHost)
-    env = gitrepo(t) if git else None
-    if not git:
-        t.host.mkdir(t.host.join(t.work, "src"))
-        t.note("no git here: the worktree side chat is left out")
-    builtinconf(t)
-    ext = t.host.join(t.base, "ext")
-    t.host.mkdir(ext)
-    hostenv = {k: env[k] for k in ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM")} if git else None
-    h = t.headless(env=hostenv)
-    try:
-        builtinon(h)
-        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
-        bish(t, h, sid, "cd src")
-        t.check(biat(t, bish(t, h, sid, WHERE)["text"], "src"), "carried to src")
-
-        r = h.call("fork", sid=sid)
-        t.check(r.get("ok") == 1, f"fork: {r}")
-        h.call("open", sid=r["sid"])
-        end = bish(t, h, r["sid"], WHERE)
-        t.check(biat(t, end["text"], "src"), f"the fork: {end['text']!r}")
-
-        r = h.call("fork", sid=sid, cwd=ext)
-        t.check(r.get("ok") == 1, f"fork into ext: {r}")
-        h.call("open", sid=r["sid"])
-        end = bish(t, h, r["sid"], WHERE)
-        got = bipwd(end["text"]) or ""
-        t.check(got.rstrip("/").endswith("/ext") and "is gone or outside" not in end["text"],
-                f"the fork into ext: {end['text']!r}")
-
-        if git:
-            r = h.call("fork", sid=sid, side=1, worktree={"name": "side-bi"})
-            t.check(r.get("ok") == 1, f"side chat: {r}")
-            path = r["worktree"]["path"]
-            h.wait(lambda e: e.get("ev") == "worktree" and e.get("path") == path, 60)
-            h.call("open", sid=r["sid"])
-            end = bish(t, h, r["sid"], WHERE)
-            got = (bipwd(end["text"]) or "").rstrip("/")
-            want = "/.prospero/worktrees/side-bi/src"
-            t.check(got.endswith(want) and "is gone or outside" not in end["text"],
-                    f"the side chat: {end['text']!r}")
-    finally:
-        rc = h.close()
-    t.check(rc == 0, f"headless exit {rc}")
-
-
-@scenario(conf={"_tools": {"stop_grace": 2}}, bound=15, posix=True)
-def builtin_stop(t):
-    """bash (builtin): cancelling a command asks it to stop, which ends it
-    and the programs it started long before the kill would; programs
-    that ignore TERM, or take a while to clean up on it, are gone by the
-    end of the grace period. The host gives them a second (unabashed's
-    linger) after the TERM before its teardown kills them, so a TERM
-    handler that takes half a second finishes."""
-    builtinconf(t)
-    t.put("ignore.sh", "trap '' TERM\necho $$ >> gracepids\nwhile :; do sleep 0.1; done\n")
-    t.put("clean.sh", "trap 'sleep 0.5; echo cleaned > cleaned; exit 0' TERM\n"
-                      "echo $$ >> gracepids\nwhile :; do sleep 0.1; done\n")
-    h = t.headless()
-    left = []
-    try:
-        builtinon(h)
-        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
-        cmd = ("echo $$ >> softpids; sleep 30 & echo $! >> softpids; "
-               "sh -c 'echo $$ >> softpids; sleep 30' & wait")
-        h.send("prompt", sid=sid, text="sh: " + json.dumps({"command": cmd, "timeout": 60}))
-        h.wait(lambda e: e.get("ev") == "tool.start" and e.get("sid") == sid)
-        pids = waitpids(t, "softpids", 3)
-        left = pids
-        t.check(len(pids) == 3, f"started: {pids}")
-        time.sleep(0.3)
-        t0 = time.monotonic()
-        h.call("cancel", sid=sid)
-        end = ended(h, sid, 1)
-        t.check(end["why"] == "cancel", f"cancelled: {end}")
-        t.check(t.gone(pids, within=1.5), f"gone before the kill: {pids}")
-        dt = time.monotonic() - t0
-        t.check(dt < 1.8, f"by the soft stop: {dt:.1f} s")
-
-        cmd = "sh ignore.sh & sh clean.sh & wait"
-        h.send("prompt", sid=sid, text="sh: " + json.dumps({"command": cmd, "timeout": 60}))
-        h.wait(lambda e: len(h.all("tool.start", sid)) == 2)
-        pids = waitpids(t, "gracepids", 2)
-        left = pids
-        t.check(len(pids) == 2, f"started: {pids}")
-        time.sleep(0.3)
-        t0 = time.monotonic()
-        h.call("cancel", sid=sid)
-        t.check(t.gone(pids, within=5.0), f"gone by the grace: {pids}")
-        dt = time.monotonic() - t0
-        t.check(dt < 4.5, f"by the end of the grace: {dt:.1f} s")
-        t.check(dt >= 0.5, f"given time before the kill: {dt:.1f} s")
-        t.check(t.file("cleaned") is not None, "a TERM handler had time to clean up")
-        left = []
-    finally:
-        rc = h.close()
-        for p in left:
-            if t.host.alive(p):
-                t.host.killpid(p)
     t.check(rc == 0, f"headless exit {rc}")
 
 
@@ -11821,75 +11311,6 @@ def compact_shell(t):
     again = t.requests()[-1]["body"]
     t.check(again["tools"] == last["tools"], "the same tools, replayed")
     t.check(not toldafter(sid), f"not told after opening: {toldafter(sid)}")
-
-
-@scenario(conf=BIG, bound=25, alone=True)
-def builtin_compact(t):
-    """bash (builtin): after a compaction, which may have summarized away
-    the cd, the agent is told where the next command starts."""
-    builtinconf(t)
-    t.host.mkdir(t.host.join(t.work, "sub"))
-    bigfiles(t, 8, 256)
-    h = t.headless()
-    try:
-        builtinon(h)
-        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
-        bish(t, h, sid, "cd sub")
-        h.send("prompt", sid=sid, text="read them")
-        ended(h, sid, 2)
-        t.check(h.call("compact", sid=sid).get("ok") == 1, "compact")
-        ended(h, sid, 3)
-        h.send("prompt", sid=sid, text="after")
-        ended(h, sid, 4)
-    finally:
-        rc = h.close()
-    t.check(rc == 0, f"headless exit {rc}")
-    msgs = chat(t.requests()[-1])
-    t.check(checkpointed(msgs), "summarized")
-    told = [str(m.get("content")) for m in msgs if m.get("role") == "user" and
-            str(m.get("content")).startswith("In bash (builtin), the next command starts in ")]
-    t.check(len(told) == 1 and "/sub, where the last one that ended on its own left off." in
-            told[0].replace("\\", "/"), f"told where: {told}")
-
-
-@scenario(conf=BIG, bound=25, alone=True)
-def builtin_compact_park(t):
-    """builtin_compact's, parked between the compaction and the next
-    prompt (#124): its revival tells where the next command starts, as
-    the summary's notices wait, then the summary."""
-    builtinconf(t)
-    t.host.mkdir(t.host.join(t.work, "sub"))
-    bigfiles(t, 8, 256)
-    h = t.headless(env=PARK)
-    try:
-        builtinon(h)
-        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
-        bish(t, h, sid, "cd sub")
-        h.send("prompt", sid=sid, text="read them")
-        ended(h, sid, 2)
-        t.check(h.call("compact", sid=sid).get("ok") == 1, "compact")
-        ended(h, sid, 3)
-
-        def parked():
-            h.call("list")
-            return [e for e in h.all("sessions")[-1]["list"] if e["sid"] == sid][0].get("parked")
-        deadline = time.monotonic() + 5
-        while not parked() and time.monotonic() < deadline:
-            time.sleep(0.2)
-        t.check(parked() == 1, "parked")
-        h.send("prompt", sid=sid, text="after")
-        ended(h, sid, 4)
-    finally:
-        rc = h.close()
-    t.check(rc == 0, f"headless exit {rc}")
-    msgs = chat(t.requests()[-1])
-    told = [str(m.get("content")) for m in msgs if m.get("role") == "user" and
-            str(m.get("content")).startswith("In bash (builtin), the next command starts in ")]
-    t.check(len(told) == 1 and "/sub, where the last one that ended on its own left off." in
-            told[0].replace("\\", "/"), f"told where: {told}")
-    summ = [str(m.get("content")) for m in msgs if m.get("role") == "user" and
-            str(m.get("content")).startswith("Your conversation was just summarized.")]
-    t.check(len(summ) == 1, f"told of the summary once: {len(summ)}")
 
 
 @scenario(conf=BIG, bound=25, alone=True)
@@ -24183,392 +23604,6 @@ def term_marks_bash(t):
         finally:
             if h:
                 h.close()
-
-
-@scenario(bound=120, posix=True)
-def builtin_term(t):
-    """bash (builtin) as the session's shell is its tabs' too, on macOS
-    and Linux: this program on the terminal (--bash --term), hooked as a
-    bash tab is, with the line editor, read -s, /dev/tty, ^C, a resize,
-    job control (^Z, fg, bg, notices, logout's warning) and exec; a
-    Close hangs it up and its jobs, its history saved, and what nohup
-    started or disown let go left running; a Kill ends all."""
-    builtinconf(t)
-    hist = t.host.join(t.base, "builtin-history")
-    home = hookhome(t, "home", {
-        ".bash_profile": "echo user-bash_profile\n. ~/.bashrc\n",
-        ".bashrc": f"echo user-bashrc\nPS1='p$ '\nHISTFILE='{hist}'\n",
-    })
-    h = t.headless(env={"HOME": home})
-    try:
-        builtinon(h)
-        sid = termsession(t, h)
-        tt = Tty(t, h, sid)
-        r = tt.reply
-        t.check(r.get("kind") == "sh" and re.fullmatch(r"[0-9a-f]{32}", r.get("nonce") or ""),
-                f"reply {r}")
-        argv = r.get("argv") or []
-        t.check(len(argv) == 5 and argv[1:4] == ["--bash", "--term", "--init-file"] and
-                argv[4].endswith("/bashrc"), f"argv {argv}")
-        t.check(markwait(tt, 1) == ["A"], f"marks {marksof(tt)}")
-        t.check(startorder(tt) == ["bash_profile", "bashrc"], f"order {startorder(tt)}")
-        tt.type("echo v=${BASH_VERSINFO[0]}.${BASH_VERSINFO[1]}\r")
-        got = markline(tt, "v=").strip()
-        t.check(got == "v=5.3", f"version {got}")
-        markwait(tt, 4)
-        markrun(tt, "echo one; echo two", ["C", "D;0", "A"])
-        markrun(tt, "", ["D", "A"])
-        markrun(tt, "false", ["C", "D;1", "A"])
-        markrun(tt, "(exit 3)", ["C", "D;3", "A"])
-        odd = os.path.join(t.base, "odd %?#\x01 dir")
-        os.makedirs(odd)
-        markfolder(tt, odd)
-        markfolder(tt, t.work)
-
-        # The line editor: a key moves the cursor back before the X
-        promptwait(tt)
-        tt.type("echo ed=abc\x02\x02X\r")
-        got = markline(tt, "ed=")
-        t.check(got.strip() == "ed=aXbc", f"line editor: {got}")
-
-        # read -s echoes nothing, and /dev/tty is the tab
-        promptwait(tt)
-        tt.type("read -s v; echo got=$v\r")
-        tt.pump(lambda x: marksof(x)[-1:] == ["C"], 20, "read -s running")
-        tt.type("hush42\r")
-        got = markline(tt, "got=")
-        t.check(got.strip() == "got=hush42", f"read -s: {got}")
-        t.check(bytes(tt.data).count(b"hush42") == 1, "read -s echoed nothing")
-        promptwait(tt)
-        tt.type("echo tty-ok >/dev/tty\r")
-        markline(tt, "tty-ok")
-
-        # ^C ends the program in front, 130, and the shell goes on
-        promptwait(tt)
-        have = len(marksof(tt))
-        tt.type("sleep 30\r")
-        markwait(tt, have + 1)
-        # Busy while it runs, by its marks: its programs share its group
-        tt.pump(lambda x: x.busy[-1:] == [1], 10, "busy")
-        tt.type("\x03")
-        got = markwait(tt, have + 3)[have:]
-        t.check(got == ["C", "D;130", "A"], f"^C: marks {got}")
-        tt.pump(lambda x: x.busy[-1:] == [0], 10, "not busy")
-
-        # A resize reaches the shell (checkwinsize) and its programs.
-        # The editor redraws its prompt, a B with no A, as bash's does.
-        promptwait(tt)
-        bs = marksof(tt, True).count("B")
-        h.send("term.resize", tid=tt.tid, cols=123, rows=40)
-        tt.pump(lambda x: marksof(x, True).count("B") > bs, 20, "the prompt redrawn")
-        tt.type("sleep 0.1; echo size=$COLUMNS:$(stty size)\r")
-        got = markline(tt, "size=")
-        t.check(got.strip() == "size=123:40 123", f"resize: {got}")
-
-        # Job control: -m is on, and suspend is refused
-        promptwait(tt)
-        tt.type("case $- in *m*) echo m=on;; *) echo m=off;; esac\r")
-        got = markline(tt, "m=")
-        t.check(got.strip() == "m=on", f"set -m: {got}")
-        promptwait(tt)
-        tt.type("suspend; echo s=$?\r")
-        got = markline(tt, "s=")
-        t.check(got.strip() == "s=1", f"suspend: {got}")
-
-        # ^Z stops the program in front, 148 (the library's numbering on
-        # both systems), and the shell goes on; fg brings it back, busy
-        # again, and ^C ends it
-        jobpid = t.host.join(t.base, "job-pid")
-        start = len(tt.data)
-        jobstop(tt, f"sh -c 'echo $$ >{jobpid}; exec sleep 30'", jobpid)
-        pid = pidwait(t, jobpid)
-        jobseen(tt, start, r"\[1\]\+\s+Stopped\s+sh -c", "Stopped")
-        tt.pump(lambda x: x.busy[-1:] == [0], 10, "not busy, stopped")
-        t.check(t.host.alive(pid), "the stopped job lives")
-        promptwait(tt)
-        have = len(marksof(tt))
-        tt.type("fg\r")
-        markwait(tt, have + 1)
-        tt.pump(lambda x: x.busy[-1:] == [1], 10, "busy after fg")
-        time.sleep(0.3)
-        tt.type("\x03")
-        got = markwait(tt, have + 3)[have:]
-        t.check(got == ["C", "D;130", "A"], f"fg, ^C: marks {got}")
-        t.check(t.gone([pid], 5), "^C ended the job fg brought back")
-
-        # bg: it runs on, behind, as the leader of a group of its own,
-        # apart from the shell's; kill %1 ends it, told at a prompt
-        bgpid = t.host.join(t.base, "bg-pid")
-        start = len(tt.data)
-        jobstop(tt, f"sh -c 'echo $$ >{bgpid}; exec sleep 30'", bgpid)
-        markrun(tt, "bg", ["C", "D;0", "A"])
-        jobseen(tt, start, r"\[1\]\+\s+sh -c .* &", "bg's line")
-        promptwait(tt)
-        tt.type("p=$(jobs -p); echo g=$(( $(ps -o pgid= -p $p) == p ))"
-                "$(( $(ps -o pgid= -p $$) == $$ ))$(ps -o stat= -p $p)\r")
-        got = markline(tt, "g=").strip()
-        t.check(re.fullmatch(r"g=11S\S*", got), f"bg's job's group: {got}")
-        start = len(tt.data)
-        markrun(tt, "kill %1; sleep 0.3", ["C", "D;0", "A"])
-        markrun(tt, "", ["D", "A"])
-        jobseen(tt, start, r"\[1\]\+\s+Terminated", "kill %1 told")
-
-        # A job that ends behind is told at the next prompt
-        start = len(tt.data)
-        markrun(tt, "sleep 0.2 &", ["C", "D;0", "A"])
-        markrun(tt, "sleep 0.5", ["C", "D;0", "A"])
-        jobseen(tt, start, r"\[1\]\+\s+Done\s+sleep 0\.2", "Done")
-
-        # A loop's program stops, and the loop breaks, as in bash; a
-        # function's stops, and the function goes on
-        for name, line, want in (
-                ("loop", "for i in 1 2; do {}; done; echo after=$?", "after=148"),
-                ("func", "f() {{ {}; echo infn=$?; }}; f", "infn=148")):
-            f = t.host.join(t.base, f"{name}-pid")
-            start = len(tt.data)
-            jobstop(tt, line.format(f"sh -c 'echo $$ >{f}; exec sleep 30'"), f, want="D;0")
-            jobseen(tt, start, want, f"^Z in a {name}")
-            jobseen(tt, start, r"\[1\]\+\s+Stopped", f"^Z in a {name}: Stopped")
-            markrun(tt, "kill %1; sleep 0.3", ["C", "D;0", "A"])
-            markrun(tt, "", ["D", "A"])
-
-        # A pipeline of programs stops whole, and fg gives its status.
-        # Stopped, its status is 128, as bash 5.3's is with a stage ended
-        jobstop(tt, "/usr/bin/true | sh -c 'sleep 1; exit 3'", want="D;128")
-        promptwait(tt)
-        tt.type("fg; echo p=$?\r")
-        got = markline(tt, "p=")
-        t.check(got.strip() == "p=3", f"a pipeline's fg: {got}")
-
-        # Its last stage gone, the terminal is the shell's again, and a ^C
-        # reaches the stages left: the prompt comes back at once
-        promptwait(tt)
-        have = len(marksof(tt))
-        tt.type("sh -c 'echo relay-a; sleep 30' | head -1\r")
-        markline(tt, "relay-a")
-        time.sleep(0.3)
-        tt.type("\x03")
-        got = markwait(tt, have + 3, 3)[have:]
-        t.check(got[0] == "C" and got[-1] == "A", f"^C relayed: marks {got}")
-
-        # A resize during wait interrupts nothing
-        promptwait(tt)
-        have = len(marksof(tt))
-        tt.type("sleep 1 & wait; echo w=$?\r")
-        markwait(tt, have + 1)
-        time.sleep(0.3)
-        h.send("term.resize", tid=tt.tid, cols=100, rows=30)
-        got = markline(tt, "w=")
-        t.check(got.strip() == "w=0", f"a resize during wait: {got}")
-
-        # read, shell code with the shell's own group in front, is busy
-        # by its marks, and ^Z there does nothing
-        promptwait(tt)
-        have = len(marksof(tt))
-        tt.type("read v; echo r=$v\r")
-        markwait(tt, have + 1)
-        tt.pump(lambda x: x.busy[-1:] == [1], 10, "busy in read")
-        time.sleep(0.3)
-        tt.type("\x1a")
-        until = time.monotonic() + 0.5
-        tt.pump(lambda x: time.monotonic() >= until, 5, "a moment")
-        t.check(marksof(tt)[have:] == ["C"] and tt.busy[-1:] == [1],
-                f"^Z in read: marks {marksof(tt)[have:]}, busy {tt.busy[-3:]}")
-        tt.type("xyz\r")
-        got = markline(tt, "r=")
-        t.check(got.strip() == "r=xyz", f"read after ^Z: {got}")
-        got = markwait(tt, have + 3)[have:]
-        t.check(got == ["C", "D;0", "A"], f"read: marks {got}")
-
-        # logout with a job stopped warns, and exit then leaves, the job
-        # hung up and continued
-        outpid = t.host.join(t.base, "logout-pid")
-        jobstop(tt, f"sh -c 'echo $$ >{outpid}; exec sleep 30'", outpid)
-        pid = pidwait(t, outpid)
-        start = len(tt.data)
-        markrun(tt, "logout", ["C", "D;1", "A"])
-        jobseen(tt, start, r"There are stopped jobs\.", "the warning")
-        promptwait(tt)
-        tt.type("exit\r")
-        end = tt.ended()
-        t.check(end.get("code") == 1, f"exit after the warning {end}")
-        t.check(t.gone([pid], 10), "the stopped job ended with the shell")
-
-        # A Close: the shell dies of the hang-up, its history saved; what
-        # nohup started and a disowned job live on, but a job running,
-        # one stopped, and a disowned background pipeline (in the shell's
-        # own group) end with it
-        tt = Tty(t, h, sid)
-        markwait(tt, 1)
-        shfile = t.host.join(t.base, "shell-pid")
-        markrun(tt, f"echo $$ >{shfile}", ["C", "D;0", "A"])
-        shpid = int(t.host.read(shfile))
-        files = {k: t.host.join(t.base, f"{k}-pid")
-                 for k in ("nohup", "disown", "running", "stopped", "pipe")}
-        job = "sh -c 'echo $$ >{}; exec sleep 60'"
-        pids = {}
-        try:
-            markrun(tt, f"nohup {job.format(files['nohup'])} >/dev/null 2>&1 &",
-                    ["C", "D;0", "A"])
-            markrun(tt, f"{job.format(files['disown'])} & disown", ["C", "D;0", "A"])
-            markrun(tt, f"{job.format(files['running'])} &", ["C", "D;0", "A"])
-            markrun(tt, f"{job.format(files['pipe'])} | cat & disown", ["C", "D;0", "A"])
-            jobstop(tt, job.format(files["stopped"]), files["stopped"])
-            for k, f in files.items():
-                pids[k] = pidwait(t, f)
-                t.check(pids[k], f"{k}'s pid")
-            markrun(tt, "echo marker-before-close", ["C", "D;0", "A"])
-            # At the prompt drawn whole: a hang-up during PROMPT_COMMAND
-            # loses the session's history, in bash too
-            promptwait(tt)
-            h.send("term.close", tid=tt.tid)
-            deadline = time.monotonic() + 10
-            while "marker-before-close" not in (t.host.read(hist) or ""):
-                t.check(time.monotonic() < deadline,
-                        f"history at close: {t.host.read(hist)!r}")
-                time.sleep(0.1)
-            t.check(t.gone([shpid], 10), "the shell ended with the hang-up")
-            for k in ("running", "stopped", "pipe"):
-                t.check(t.gone([pids[k]], 10), f"the {k} job ended with the hang-up")
-            time.sleep(0.3)
-            for k in ("nohup", "disown"):
-                t.check(t.host.alive(pids[k]), f"the {k} job lives on")
-        finally:
-            for k, f in files.items():
-                p = pids.get(k) or pidwait(t, f, 0.1)
-                if p and t.host.alive(p):
-                    t.host.killpid(p)
-
-        # A Close with a job in front: its group hangs up, its program's
-        # own background child too
-        script = t.host.join(t.base, "front.sh")
-        ppid, cpid = t.host.join(t.base, "front-pid"), t.host.join(t.base, "child-pid")
-        t.host.write(script, f"sh -c 'echo $$ >\"$1\"; exec sleep 60' x {cpid} &\n"
-                             f"echo $$ >{ppid}\nwait\n")
-        tt = Tty(t, h, sid)
-        markwait(tt, 1)
-        promptwait(tt)
-        tt.type(f"sh {script}\r")
-        front = [pidwait(t, f) for f in (ppid, cpid)]
-        try:
-            t.check(all(front), f"front's pids: {front}")
-            h.send("term.close", tid=tt.tid)
-            t.check(t.gone(front, 10), "the job in front ended with the hang-up")
-        finally:
-            for p in front:
-                if p and t.host.alive(p):
-                    t.host.killpid(p)
-
-        # A Kill ends everything the tab started, a disowned job too
-        kpid = t.host.join(t.base, "kill-pid")
-        tt = Tty(t, h, sid)
-        markwait(tt, 1)
-        markrun(tt, f"{job.format(kpid)} >/dev/null 2>&1 & disown", ["C", "D;0", "A"])
-        got = pidwait(t, kpid)
-        try:
-            t.check(got, "kill's job's pid")
-            promptwait(tt)
-            h.send("term.close", tid=tt.tid, kill=True)
-            t.check(t.gone([got], 10), "Kill ended the disowned job")
-        finally:
-            if got and t.host.alive(got):
-                t.host.killpid(got)
-
-        # exec: the program's status is the tab's, and the history the
-        # shell had is saved first
-        tt = Tty(t, h, sid)
-        markwait(tt, 1)
-        markrun(tt, "echo marker-before-exec", ["C", "D;0", "A"])
-        promptwait(tt)
-        tt.type("exec sh -c 'exit 7'\r")
-        end = tt.ended()
-        t.check(end.get("code") == 7, f"exec {end}")
-        t.check("marker-before-exec" in (t.host.read(hist) or ""),
-                f"history at exec: {t.host.read(hist)!r}")
-        h.close()
-
-        # With the agent kept out of terminals there is no screen for it,
-        # but a tab is still busy by its marks, through ^Z and fg
-        t.host.write(t.config, t.host.read(t.config) + "[terminal]\nagent = false\n")
-        h = t.headless(env={"HOME": home})
-        sid = termsession(t, h)
-        tt = Tty(t, h, sid)
-        markwait(tt, 1)
-        promptwait(tt)
-        offpid = t.host.join(t.base, "off-pid")
-        tt.type(f"sh -c 'echo $$ >{offpid}; exec sleep 30'\r")
-        tt.pump(lambda x: x.busy[-1:] == [1], 10, "busy, agent off")
-        waitfile(t, offpid, 10)
-        time.sleep(0.3)
-        tt.type("\x1a")
-        tt.pump(lambda x: x.busy[-1:] == [0], 10, "not busy, stopped, agent off")
-        promptwait(tt)
-        tt.type("fg\r")
-        tt.pump(lambda x: x.busy[-1:] == [1], 10, "busy after fg, agent off")
-        time.sleep(0.3)
-        tt.type("\x03")
-        tt.pump(lambda x: x.busy[-1:] == [0], 10, "not busy, agent off")
-        promptwait(tt)
-        tt.type("logout 0\r")  # $? is 130, which logout alone would give
-        end = tt.ended()
-        t.check(end.get("code") == 0, f"logout {end}")
-        h.close()
-
-        # Without the hooks a tab is busy by its foreground group: a
-        # program's, not the shell's
-        t.host.write(t.config, t.host.read(t.config) + "integration = false\n")
-        h = t.headless(env={"HOME": home})
-        sid = termsession(t, h)
-        tt = Tty(t, h, sid)
-        t.check("nonce" not in tt.reply, f"integration off: {tt.reply}")
-        tt.type("echo ready\r")
-        markline(tt, "ready")
-        tt.type("sleep 30\r")
-        tt.pump(lambda x: x.busy[-1:] == [1], 10, "busy, unhooked")
-        tt.type("\x1a")
-        tt.pump(lambda x: x.busy[-1:] == [0], 10, "not busy, stopped, unhooked")
-        tt.type("kill -9 %1; sleep 0.3\r")
-        tt.type("exit 0\r")
-        end = tt.ended()
-        t.check(end.get("code") == 0, f"exit, unhooked {end}")
-    finally:
-        h.close()
-
-
-def jobseen(tt, start, pat, what, timeout=10):
-    """Until the tab's output after start, escapes out, matches pat."""
-    def has(x):
-        text = re.sub(rb"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|\r", b"",
-                      bytes(x.data[start:]))
-        return re.search(pat, text.decode(errors="replace"))
-    tt.pump(has, timeout, what)
-
-
-def pidwait(t, path, within=10):
-    """The pid a job's `echo $$ >path` wrote, whole, or None."""
-    deadline = time.monotonic() + within
-    while time.monotonic() < deadline:
-        got = t.host.read(path) or ""
-        if got.endswith("\n") and got.strip().isdigit():
-            return int(got)
-        time.sleep(0.05)
-    return None
-
-
-def jobstop(tt, line, pidfile=None, want="D;148"):
-    """Run line at the prompt and stop it with ^Z, once it runs (its pid
-    in pidfile, else a moment after its C): marks C, want, A."""
-    promptwait(tt)
-    have = len(marksof(tt))
-    tt.type(line + "\r")
-    markwait(tt, have + 1)
-    if pidfile:
-        got = pidwait(tt.t, pidfile)
-        tt.t.check(got, f"{line!r}: no pid in {pidfile}")
-    time.sleep(0.3)
-    tt.type("\x1a")
-    got = markwait(tt, have + 3)[have:]
-    tt.t.check(got == ["C", want, "A"], f"^Z on {line!r}: marks {got}")
 
 
 @scenario(bound=60, posix=True)

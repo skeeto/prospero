@@ -1,10 +1,10 @@
-// The OS sandbox around bash (builtin)'s runs (decisions.md, 2026-12-06,
-// Part D): the plan of what programs a run starts may write, read and
+// The OS sandbox around the agent's commands (decisions.md, 2026-12-06,
+// Part D, and 2026-12-07): the plan of what programs a run starts may write, read and
 // reach, worked out from the guard file alone (bashguard.cpp), and its
 // renderings for each backend. Portable and pure, so the tests cover
 // it; the hosts apply it (os_sandbox, main_posix.cpp).
 //
-// The policy, as the hook holds a script's own paths: programs write the
+// The policy, as the file tools hold their paths: programs write the
 // workspace and write grants in Build, the plan file in Plan, anywhere
 // in Bypass; in Build and Plan also scratch, the temporary directories
 // (unless [guard] temp = ask), caches, devices, and in Build a linked
@@ -43,7 +43,7 @@ struct SandboxRule {
     i32 act;    // SBR_*
     i32 tier;   // 0 the base, then 1, 2, 3
     b32 fold;   // also deny the last name in any case (APFS ignores it)
-    b32 weak;   // a deny Landlock leaves to the hook, inside writable
+    b32 weak;   // a deny Landlock leaves unheld, inside writable
                 //   folders: git's, holes, the user's, peers, sockets
 };
 
@@ -662,7 +662,7 @@ enum : i32 {
 
 // The plan's verdict on what lies inside path (a folder), or on path
 // itself (a file). Without weak, Landlock's writes alone: written as if
-// the weak denies were not there, the hook holding those, else RO.
+// the weak denies were not there, leaving those unheld, else RO.
 static i32 sbmstate(SandboxPlan *p, Arena scratch, Str path, b32 inside, b32 weak = 1)
 {
     Str at = inside ? concat(&scratch, path, path=="/" ? Str("\x01") : Str("/\x01")) : path;
@@ -768,8 +768,8 @@ static void sbsockets(Arena *a, Os *os, SandboxPlan *p, Slice<SbPoint> *ps)
 // namespace and its own /proc, for a kernel with no Landlock to fence
 // /proc/PID/root (the host's fence, sandbox.cpp's callers). A path that
 // must be held but is missing, inside a writable mount, gets an empty
-// read-only folder or file (which bwrap leaves behind, empty); what the
-// hook holds goes to gaps. One missing under a read-only mount needs
+// read-only folder or file (which bwrap leaves behind, empty); what
+// stays unheld goes to gaps. One missing under a read-only mount needs
 // nothing, nor does a missing socket, with no service behind it.
 static Slice<Str> sandboxbwrap(Arena *a, Os *os, SandboxPlan *p, b32 pidns, Slice<Str> *gaps)
 {
@@ -846,7 +846,7 @@ static Slice<Str> sandboxbwrap(Arena *a, Os *os, SandboxPlan *p, b32 pidns, Slic
             // as an empty file or folder, and git's hooks and info
             // folders. A missing socket has no service behind it; the
             // rest (the user's denies, holes, git's files, which an
-            // empty file would break) is the hook's.
+            // empty file would break) is not held.
             if (parent!=SBM_RW || q->state<=parent) {
                 continue;
             }
@@ -1028,7 +1028,7 @@ static void sbllwalk(SbLLWalk *w, Str dir, i32 state, i32 depth)
 
 // The rules for Landlock at abi (2 or later), for in place: reads around
 // what is hidden, writes around the state and Prospero's configuration,
-// the weak denies left to the hook (gaps). In Bypass it handles reads
+// the weak denies left unheld (gaps). In Bypass it handles reads
 // alone, and so the state can be moved.
 static SandboxLandlock sandboxlandlock(Arena *a, Os *os, SandboxPlan *p, i32 abi)
 {
@@ -1047,7 +1047,7 @@ static SandboxLandlock sandboxlandlock(Arena *a, Os *os, SandboxPlan *p, i32 abi
     // A folder taken apart for reads gives rules to the entries it has
     // now, by inode: what programs make there later reads as denied
     // until the next run. So the weak read denies where programs write
-    // are the hook's, as the weak write denies are, and only the strong
+    // are left unheld, as the weak write denies are, and only the strong
     // (the state, key files) take a writable folder apart.
     SandboxPlan rp = *p;
     rp.reads = {};
@@ -1090,7 +1090,7 @@ static SandboxLandlock sandboxlandlock(Arena *a, Os *os, SandboxPlan *p, i32 abi
     if (!bypass) {
         ll.rules = push(a, ll.rules, SandboxLLRule{"/proc", LL_WRITE_FILE |
                                                    (abi>=3 ? (u64)LL_TRUNCATE : 0)});
-        // What the hook alone holds: a weak deny where programs write
+        // What is left unheld: a weak deny where programs write
         for (iz i = 0; i < p->writes.len; i++) {
             SandboxRule *r = &p->writes[i];
             if (r->weak && r->act==SBR_DENY &&

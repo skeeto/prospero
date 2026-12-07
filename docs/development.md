@@ -78,101 +78,61 @@ gui --quit-after S --shot FILE`, SDL builds only):
 `--theme dark` takes the same shot in dark colors, as
 `docs/screenshot-dark.png`, which the itch.io page shows.
 
-## bash (builtin)
+## The sandbox
 
-The shell `builtin` is libunabashed ([Building](building.md)), run in
-a process of its own for each command, as a host bash would be: the
-reaper's program on Linux and macOS, the program in the call's job on
-Windows. That process is `prospero` itself, which runs one command and
-exits with its status:
+With `[sandbox] mode` on, each of the agent's commands runs its shell
+inside `prospero` itself, which confines itself and then execs the
+shell's own argv (`sandboxargv`, through the reaper as any command), so
+the shell keeps the pid the reaper knows:
 
-    prospero --bash [--root DIR] [--carry IN] [--state OUT] [--guard FILE] -c CMD
+    prospero --sandbox --guard G [--state S] [--loader NAME=VALUE]... -- PROG ARG...
 
-The arguments after the options are bash's own (`-c CMD`, `-l`), with
-`$0` `bash`; `src/bashstate.cpp`'s head describes them all. `--root`,
-on Windows, is the directory of the Unix tools Prospero found for it
-(`ub_config.root`), whose install's `/`, fstab and profile the library
-then takes as its own. `--state OUT` is where a command that ended on
-its own (by `exit` or its end, not by a signal) leaves the directory
-it ended in, for the next: `out/STEM.state`, beside the command's
-output in the session's records, for foreground calls only. It is
-NUL-separated: a version line, `pwd` and `cwd` (logical and native),
-then, only once the library reports what a command itself exported,
-those exports, then `changed` and `end`; a file cut short or of
-another version reads as none. `--carry IN` names the file whose
-exports the command starts with. Its exports are those it started
-with, with the changes the library reports (`ub_exit.delta`, from
-unabashed 0.7.0) over them, and `changed` says whether there were any;
-the directory carries as the next command's working directory and
-`PWD`. By hand:
+The guard file is the engine's `out/shell.guard`, written for each of
+the agent's runs, foreground and background, and replaced whole each
+time. It is NUL-separated: a version line, the mode (build, plan or
+bypass), the working directory, whether it is Windows, the guard's roots and holes
+already resolved, the configuration's files, the state directory, the
+plan file, the scratch directory and the files of the configuration's
+`file:` secrets, then the sandbox's fields. Each ancestor session's
+plan file, which a subagent may read, travels among the roots as a
+hidden read-only root. The engine leaves out any grant inside the
+state directory, so the only roots there are the session's own (its
+records, a No folder working directory, memory, plan files).
 
-    $ build/prospero --bash --state st -c 'cd /tmp; exit 3'; echo $?
-    3
+The sandbox's fields, which `src/sandbox.cpp` turns into a plan, are
+the backend the engine chose (`seatbelt`, `bwrap`, `landlock`, or
+`off`) and a test's fail flag, the temporary directories, caches and
+`[sandbox] writable`, linked worktrees' git dirs (writable), git's
+control files (never), the hidden services' sockets, Linux's runtime
+dir, and the scratch directories' base. `sandboxplan` works from the
+file alone, never from the run's environment, which the agent's
+commands could steer: rules for writes and reads, matched last to
+first in three tiers (the mode's allows and the soft denies by depth;
+the user's denies and the roots inside them by depth; then the hard
+denies), pins (writable folders above protected paths, which must not
+move), and TMPDIR's home in scratch where the run's is not writable.
+Rules that never decide a verdict are dropped (`sbprune`: covered by a
+later rule, or by an earlier one with the same verdict and nothing
+overlapping between), since Seatbelt's compile grows faster than
+linearly: 400 write rules cost about 170 ms a run, while a grant
+inside the workspace now costs nothing. A run costs about 9 ms more
+sandboxed (Release, this Mac). `sandboxallows` gives its verdict, and
+`sandboxsbpl` renders it as a Seatbelt profile: literals only, but for
+a protected path's last name folded for case, behind as many regex
+dots as its folder has characters, so no path goes into a regex.
 
-`--guard FILE` holds the command to the session's guard, through the
-library's access hook (`ub_config.access`): each file the script names
-itself is checked as `src/bashguard.cpp` decides, and a refusal fails
-that access with a one-line reason, as the script sees a missing
-permission. The engine writes it to `out/shell.guard` for each of the
-agent's runs, foreground and background, replaced whole each time: the
-mode (build, plan or bypass), the guard's roots and holes already
-resolved, the configuration's files, the state directory, the plan
-file, the scratch directory and the files of the configuration's
-`file:` secrets, NUL-separated (`bashguard.cpp`'s head gives the
-layout). Each ancestor session's plan file, which a subagent may read,
-travels among the roots as a hidden read-only root. Prospero's state
-is refused in every mode for reads, writes, `cd` and globs
-(`bashguardhidden`): the state directory, but for the roots inside it,
-which are only the session's own (its records, a No folder working
-directory, memory, plan files), as the engine leaves out any grant
-there, and the secrets' files. In Bypass, where a read is otherwise
-judged with no lookups, only one naming the state directory is
-resolved. The
-library says what each access is for (`ub_access.why`, unabashed
-0.10.0), and `bashguardclass` sorts them: outside Bypass, a content
-read (redirections, `source`, `BASH_ENV`), the directory a `cd`
-decides on, and a glob's or completion's listing follow the read
-tool's rule (a script without `#!` is a read too); tests, PATH
-searches and cd's probes only the denies, and so does what the
-startup files read, but only when the run's environment has no
-`BASH_ENV` or `ENV` and the user's `HOME` (`bashguardown`), since all
-of `BASH_ENV`'s work is marked startup. The run sets `UB_LOUD`,
-so a glob that names a place outside fails with its reason rather
-than matching nothing, while its steps into a deny or a link out
-inside the workspace are refused without one (`BASHG_QUIET`), so it
-passes them by. A file that cannot be read, or of another
-version, exits 2 rather than run unguarded. Terminal tabs, eval's commands and
-runs by hand take none.
-
-The guard file (version 4) also carries the OS sandbox's fields,
-which `src/sandbox.cpp` turns into a plan: the backend the engine
-chose (`seatbelt`, `bwrap`, `landlock`, or `off`) and a test's fail
-flag, the temporary directories, caches and `[sandbox] writable`,
-linked worktrees' git dirs (writable), git's control files (never),
-the hidden services' sockets, Linux's runtime dir, the scratch
-directories' base. `sandboxplan` works from the file alone, never
-from the run's environment, which carried exports steer: rules for
-writes and reads, matched last to first in three tiers (the mode's
-allows and the soft denies by depth; the user's denies and the roots
-inside them by depth; then the hard denies), pins (writable folders
-above protected paths, which must not move), and TMPDIR's home in
-scratch where the run's is not writable. Rules that never decide a
-verdict are dropped (`sbprune`: covered by a later rule, or by an
-earlier one with the same verdict and nothing overlapping between),
-since Seatbelt's compile grows faster than linearly: 400 write rules
-cost about 170 ms a run, while a grant inside the workspace now costs
-nothing. A run costs about 9 ms more sandboxed (Release, this Mac).
-`sandboxallows` gives its
-verdict, which the tests hold the hook to, and `sandboxsbpl` renders
-it as a Seatbelt profile: literals only, but for a protected path's
-last name folded for case, behind as many regex dots as its folder
-has characters, so no path goes into a regex. The host applies it
-after reading the guard and carry and opening the state file
-(`O_NOFOLLOW`, written through that descriptor at the end), with one
-thread, before `ub_new`: on macOS by `sandbox_init_with_parameters`,
-looked up with dlsym. A failure prints why and exits 126, never
-running unconfined. When sandboxed, `ub_config.spawn` refuses sudo,
-su and the like by name. A version-2 file reads as unsandboxed.
+`sbconfine` decodes nothing itself: given the guard, it builds the
+plan, moves TMPDIR, makes the plan's folders, and applies Seatbelt or
+Landlock in place, the fence inside bwrap, or the re-exec under bwrap
+(below), with one thread; on macOS by `sandbox_init_with_parameters`,
+looked up with dlsym. Then the host sets the `--loader` variables,
+which the engine moved there from the run's environment
+(`sandboxloader`: so a library the agent wrote where `LD_LIBRARY_PATH`
+looks never loads into an unconfined Prospero), unblocks every signal
+(a mask survives execve), and execs the shell. An unreadable guard,
+one naming no sandbox, or a failure to confine prints "the sandbox did
+not start" and exits 126, never running unconfined; a missing program
+exits 127, and an option without its value 2.
 
 On Linux, `sandboxbwrap` renders the plan as bwrap's mounts. Rules
 match last-wins, while mounts go deepest-wins, so it works from
@@ -181,63 +141,46 @@ socket and runtime entry, sorted by depth, and mounts only where the
 verdict differs from the nearest one above. A missing path is held
 only inside a writable mount: a strong deny as an empty read-only file
 or folder, git's hooks and info as folders; a missing socket never,
-and the rest (the user's denies, holes, git's files) is the hook's.
-The host re-execs itself under bwrap: it opens /proc/self/exe, writes
-"sandbox-pending" to the state file, blocks TERM, INT and HUP
-(blocked, so a stop during setup is not lost), and execs `bwrap ARGS
--- /proc/self/fd/X --bash --confined --state-fd N [--carry F] --guard
-G ...` (arguments past 60000 bytes through `--args` and a memfd), in
-the environment the engine gave it, less the loader's variables
-(`LD_*`, `GCONV_PATH` and the like), so no carried export puts code
-into bwrap or the inner host before its fence. `--chdir` is the host's
-own directory, where a carried `cd` started it. The inner host, `--confined`, builds
-no plan; it puts on the fence (`llfence`: a Landlock domain scoping
-abstract sockets, or handling REFER, so /proc/PID/root of a process
-outside fails; or nothing when bwrap made a pid namespace), makes
-itself not dumpable (its /proc/PID/fd holds the state file, opened
-outside), applies the carry and the plan's TMPDIR again, clears the
-marker, and runs. An engine that finds the marker after a run
-says the sandbox did not start, and probes again. No
-`--die-with-parent`, `--new-session` or pid namespace by default:
-pids stay the host's, for `$$`, pkill and stops. If bwrap cannot
-exec, the host exits 126 with the marker left, never Landlock in
-place, which the engine would not know held less.
-
-Host shells run sandboxed the same way, by `prospero --sandbox
---guard G [--state S] [--loader NAME=VALUE]... -- PROG ARG...` around
-the shell's own argv (`sandboxargv`, through the reaper as any
-command). `sbconfine`, which bash (builtin)'s host shares, decodes
-nothing itself: given the guard, it builds the plan, moves TMPDIR,
-makes the plan's folders, and applies Seatbelt or Landlock in place,
-the fence inside bwrap, or the re-exec under bwrap (`--sandbox
---confined --state-fd N --guard /proc/self/fd/M ... -- PROG ...`: the
-inner host reads the guard the outer one opened, as the engine
-rewrites the file for the session's next run). Then the host sets the
-`--loader` variables, which the engine moved there from the run's
-environment (`sandboxloader`: so a library the agent wrote where
-`LD_LIBRARY_PATH` looks never loads into an unconfined Prospero),
-unblocks every signal (a mask survives
-execve), and execs the shell, which keeps the pid the reaper knows.
-The state file exists only under bwrap, for the marker, and is removed
-after the run. An unreadable guard, one naming no sandbox, or a
-failure to confine prints "the sandbox did not start" and exits 126; a
-missing program exits 127. Under bwrap, a TERM that comes after the
-outer host blocks it and before bwrap forks stays pending in bwrap's
-own process, so that stop waits for the kill.
+and the rest (the user's denies, holes, git's files) not at all. The
+host re-execs itself under bwrap: it opens /proc/self/exe, writes
+"sandbox-pending" to the state file (`--state S`, opened `O_NOFOLLOW`),
+blocks TERM, INT and HUP (blocked, so a stop during setup is not
+lost), and execs `bwrap ARGS -- /proc/self/fd/X --sandbox --confined
+--state-fd N --guard /proc/self/fd/M ... -- PROG ...` (arguments past
+60000 bytes through `--args` and a memfd), in the environment the
+engine gave it, less the loader's variables (`LD_*`, `GCONV_PATH` and
+the like), so nothing the agent exported puts code into bwrap or the
+inner host before its fence. The inner host reads the guard the outer
+one opened, as the engine rewrites the file for the session's next
+run. `--chdir` is the host's own directory. The inner host,
+`--confined`, moves TMPDIR again and puts on the fence
+(`llfence`: a Landlock domain scoping abstract sockets, or handling
+REFER, so /proc/PID/root of a process outside fails; or nothing when
+bwrap made a pid namespace), makes itself not dumpable (its
+/proc/PID/fd holds the state file, opened outside), clears the
+marker, and execs the shell. An engine that finds the marker after a
+run says the sandbox did not start, and probes again. The state file
+exists only under bwrap, for the marker, and is removed after the
+run. No `--die-with-parent`, `--new-session` or pid namespace by
+default: pids stay the host's, for `$$`, pkill and stops. If bwrap
+cannot exec, the host exits 126 with the marker left, never Landlock
+in place, which the engine would not know held less. A TERM that
+comes after the outer host blocks it and before bwrap forks stays
+pending in bwrap's own process, so that stop waits for the kill.
 
 `sandboxlandlock` walks the plan into Landlock rules: a folder whose
 verdict is the same throughout gets one rule; otherwise only READ_DIR
 (names show) and each entry is walked. Writes are taken apart only
 around the strong denies (the state directory, configuration and key
 files); weak ones (the user's denies, for reads too, holes, git's
-control files, peers, sockets) inside writable folders fall to the
-hook and are listed as gaps, since rules go by inode: a folder taken
-apart gives none to what is made in it later. The engine sums git's
-control files (`shgitsnap`: content and execute bits, of other
-worktrees' admin folders only their config) and compares after a run
-and at a background job's end, to say when a program changed git's
-config or hooks. At most 4096 rules, and 64 levels; past either a run
-is refused.
+control files, peers, sockets) inside writable folders are not held,
+and are listed as gaps, since rules go by inode: a folder taken apart
+gives none to what is made in it later. The engine sums git's control
+files (`shgitsnap`: content and execute bits, of other worktrees'
+admin folders only their config) and compares after a run and at a
+background job's end, to say when a program changed git's config or
+hooks. At most 4096 rules, and 64 levels; past either a run is
+refused.
 
     $ build/prospero --sandbox-probe
     seatbelt
@@ -255,66 +198,8 @@ tests: `none` for no sandbox, `fail` for one whose every run fails to
 apply it (the guard's fail flag), `landlock[:ABI]` for Landlock in
 place of bwrap, `bwrap:pidns` for the pid namespace fence, and
 `bwrap:false` for a bwrap that ends before the run starts. Only the
-engine reads it.
-
-A build without the library prints that bash (builtin) is not in it,
-and exits 126, as does a run that fails to start (2 when out of
-memory); an option without its value exits 2.
-
-A Terminal tab of a session whose shell is bash (builtin) runs, on
-Linux and macOS, an interactive one on its terminal:
-
-    prospero --bash --term [-l]
-
-with the hooks' `--init-file` after it, as for a bash tab. It carries
-nothing, so it takes no other option. It runs under `--reap-tty`, which
-makes it its terminal's session leader with its group in front, as
-the library's terminal mode (`UB_TERMINAL`, unabashed 0.9.0) requires;
-elsewhere it refuses to start and exits 2. It forwards every signal
-to the run plainly, as it comes, SIGCHLD included: that one only
-wakes the run, which on Linux then sees a foreground program's stop at
-once rather than within 16 ms. It has job control as bash's: a program
-in front, a loop's or a function's too, or a pipeline of programs
-alone, gets a group of its own and the terminal, so Ctrl+Z stops it
-(and breaks the loop, as in bash), and `jobs`, `fg`, `bg` and `%N`
-work. `( )` and pipelines with a builtin or a function in them keep
-the host's group in front and cannot stop. Background pipelines,
-`( prog )&` and coprocs stay in the host's group: `fg` and `bg` refuse
-them, and they die with the host even when disowned. A hang-up sends
-HUP to every job but those `disown -h`'d, so disowned and nohup'd jobs
-live on, and `suspend` is refused. Windows refuses `--term`: the GUI's
-executable has no console to give the library. Since shell code runs
-with the host's group in front, between programs and in `read`, a
-hooked tab is busy by the hooks' marks (from a C to its D), and without them (`[terminal] integration
-= false`) by its foreground group, as other shells' tabs. By
-hand, in a terminal of its own, on macOS and on Linux:
-
-    $ script -q /dev/null build/prospero --bash --term
-    $ script -q -c 'build/prospero --bash --term' /dev/null
-
-A command killed by a signal exits as its own bash would have, but
-for the signals that would dump core and leave a crash report naming
-`prospero`: QUIT, ILL, TRAP, ABRT, BUS, FPE, SEGV, SYS, XCPU, XFSZ,
-and EMT on macOS. For those it exits 128+n, as for a program killed by
-one, so `kill -ABRT $$` reads as exit code 134. On Windows every
-signal death exits 0xE0550000 plus 128+n, which Prospero reads back as
-signal n. A soft stop there is the named event
-`Local\prospero-stop-PID`, PID the host's own process ID, which the
-engine makes as it starts the host and sets to stop it, since a GUI
-build's host can't take CTRL_BREAK; the host sends TERM to the command
-and to every program it runs. On Linux and macOS a stop's TERM goes to
-the host, which passes it on the same way, since each program leads a
-session of its own. Either way, the library kills what its programs
-left running as soon as the command ends, so they get no stop grace of
-their own yet.
-
-On Linux and macOS, the host raises its soft limit on open files to
-1024, or the hard limit if lower, when it is below 512, and the
-programs a command runs inherit that limit. In a Debug build on Linux
-other than x86-64, whose fibers switch with `swapcontext`, ASan warns
-on standard error, once for each command, that it doesn't fully
-support `swapcontext`; the warning lands in the command's output, and
-means nothing more.
+engine reads it. Windows has no sandbox: there `mode = required`
+refuses every command.
 
 ## Evals
 

@@ -62,7 +62,6 @@ struct Os {
     i32        growevery;
     i32        growtimes;
     i32        growreads;
-    BashExe    bash;      // os_bash's answer: none unless a test sets it
     Slice<Str> noenter;   // directories os_canenter refuses, VFiles having
                           //   no mode bits
 };
@@ -411,7 +410,6 @@ static Str os_getenv(Os *os, Arena *a, Str name)
     return {};
 }
 static Str os_exepath(Os *, Arena *) { return "prospero"; }
-static BashExe os_bash(Os *os, Arena *) { return os->bash; }
 static Str os_self(Os *, Arena *) { return "/prospero"; }
 static b32 os_canenter(Os *os, Arena scratch, Str dir)
 {

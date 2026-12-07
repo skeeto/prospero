@@ -1,6 +1,6 @@
 // The OS sandbox's plan (sandbox.cpp): the guard file's sandbox fields,
-// what the plan lets programs write and read in each mode, that the hook
-// agrees with it about writes, and the Seatbelt profile.
+// what the plan lets programs write and read in each mode, and the
+// Seatbelt profile.
 
 static b32 sbhas(Str hay, Str needle)
 {
@@ -77,10 +77,8 @@ static void test_sandbox(Test *t)
     BashGuard bg = {};
     bg.g           = g;
     bg.config      = push(a, bg.config, Str("/cfg/prospero.ini"));
-    bg.statelex    = "/state";
     bg.statereal   = "/state";
     bg.planfile    = "/state/sess/plan.md";
-    bg.scratchlex  = "/tmp/p/me";
     bg.scratchreal = "/tmp/p/me";
     bg.keys        = push(a, bg.keys, Str("/cfg/api.key"));
     bg.sandbox     = SANDBOX_SEATBELT;
@@ -111,20 +109,13 @@ static void test_sandbox(Test *t)
         expect(t, "sandbox guard bwrap", istr(a, oback.ok && oback.sandbox==SANDBOX_BWRAP &&
                oback.sbfail && oback.sbdetail=="/usr/bin/bwrap 0.11.0"), "1");
 
-        // An engine older than its binary writes version 2: no sandbox
-        Buf v2(a, 256);
-        Str f[] = {"prospero-bash-guard 2", "mode", "build", "cwd", "/w", "home", "/h",
-                   "win", "0", "roots", "0", "holes", "0", "config", "0", "state",
-                   "/s", "/s", "plan", "", "scratch", "", "", "keys", "0", "end"};
-        for (iz i = 0; i < countof(f); i++) {
-            bashfield(&v2, f[i]);
-        }
-        BashGuard old = bashguarddecode(a, finish(&v2));
-        expect(t, "sandbox guard v2", istr(a, old.ok && old.sandbox==SANDBOX_OFF), "1");
+        // Another version, as an engine older than its binary writes,
+        // is refused: never run unconfined
+        Str old = concat(a, "prospero-bash-guard 3", cuthead(data, cut(data, 0).head.len));
+        expect(t, "sandbox guard old", istr(a, bashguarddecode(a, old).ok), "0");
     }
 
-    // What programs may write, and read, in each mode; and the hook's
-    // own verdict on a script's write agrees
+    // What programs may write, and read, in each mode
     struct {
         Str path;
         Str build, plan, bypass;  // write: 1 allowed
@@ -162,9 +153,6 @@ static void test_sandbox(Test *t)
             Str name = concat(a, concat(a, concat(a, "sandbox write ", mnames[m]), " "),
                               writes[i].path);
             expect(t, name, istr(a, sandboxallows(&p, writes[i].path, 1)), want);
-            Str hook = bashguardcheck(os, *a, &mg, BASHG_WRITE, writes[i].path)==BASHG_ALLOW
-                       ? Str("1") : Str("0");
-            expect(t, concat(a, name, " (hook)"), hook, want);
         }
 
         // Reads: anywhere but the denies, the state and secrets
@@ -484,7 +472,7 @@ static void test_sandbox(Test *t)
                 }
                 continue;
             }
-            b32 gap = 0;  // the hook's (weak denies where programs write)
+            b32 gap = 0;  // not held (weak denies where programs write)
             for (iz i = 0; i < ll.gaps.len; i++) {
                 gap |= within(ll.gaps[i], q, 0);
             }
@@ -501,8 +489,7 @@ static void test_sandbox(Test *t)
         }
         expect(t, concat(a, lname, " agrees"), lbad, "");
         if (m == 0) {
-            // What the hook alone holds under Landlock: git's, the hole,
-            // the user's deny
+            // What Landlock leaves unheld: git's, the hole, the user's deny
             b32 git = 0, hole = 0, deny = 0;
             for (iz i = 0; i < ll.gaps.len; i++) {
                 git  |= ll.gaps[i] == "/w/.git/config";
