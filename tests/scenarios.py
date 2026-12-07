@@ -4873,6 +4873,15 @@ def prospero_skill(t):
         user = h.all("user", sid)
         t.check(user[-1].get("skill") == "prospero", f"user {user[-1]}")
 
+        # Rewound or forked before it, the prompt comes back as typed,
+        # not the instructions it sent (#136)
+        r = h.call("cut", sid=sid, turn=2)
+        t.check(r.get("ok") == 1 and r.get("next") == "/prospero how?", f"cut {str(r)[:300]}")
+        r = h.call("uncut", sid=sid)
+        t.check(r.get("ok") == 1, f"uncut {r}")
+        r = h.call("fork", sid=sid, turn=1)
+        t.check(r.get("ok") == 1 and r.get("next") == "/prospero how?", f"fork {str(r)[:300]}")
+
         mine = t.host.join(env["XDG_CONFIG_HOME"], "prospero", "skills")
         skillput(t, mine, "prospero", "---\ndescription: Mine\n---\nMINE\n")
         sk = h.call("skills", sid=sid)

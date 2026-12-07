@@ -25635,7 +25635,7 @@ static void cmdcut(Engine *e, Session *s, Arena scratch, i64 id, Json *j)
     Str       next = {};
     if (nextat >= 0) {
         EvRec r = evparse(&scratch, rp.lines[nextat]);
-        next = jsonstr(jsonget(r.root, "text"));
+        next = typedprompt(&scratch, r.root);
         att  = promptatt(&scratch, r.root);
     }
     for (iz i = rp.lines.len-1; i>=0 && from && !compact; i--) {

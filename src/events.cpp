@@ -1361,6 +1361,20 @@ enum : i32 {
     COPY_MOVE,
 };
 
+// A user record's prompt as the user typed it, to edit again: a skill
+// invoked (skill, args) as /NAME ARGS, not the instructions its text
+// holds (skillprompt).
+static Str typedprompt(Arena *a, Json *rec)
+{
+    Str skill = jsonstr(jsonget(rec, "skill"));
+    if (!skill.len) {
+        return clone(a, jsonstr(jsonget(rec, "text")));
+    }
+    Str args = jsonstr(jsonget(rec, "args"));
+    Str name = concat(a, "/", skill);
+    return args.len ? concat(a, concat(a, name, " "), args) : name;
+}
+
 struct LogCopy {
     Str        log;    // the new events.jsonl, null on failure
     Str        err;    // why not
@@ -1836,7 +1850,7 @@ static LogCopy logcopy(Arena *a, Arena scratch, Slice<Str> lines, Str from,
         if ((rec.ev!=EV_USER && rec.ev!=EV_TURN) || incut(&cuts, rec.seq)) {
             continue;
         } else if (rec.ev == EV_USER) {
-            r.next    = clone(a, jsonstr(jsonget(rec.root, "text")));
+            r.next    = typedprompt(a, rec.root);
             r.nextrec = clone(a, lines[i]);
         }
         break;
