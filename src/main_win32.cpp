@@ -3947,11 +3947,12 @@ static Str os_scratchdir(Os *, Arena *a)
     return dir;
 }
 
-// No sandbox on Windows yet (Part D3)
+// No sandbox on Windows: write-restricted tokens break too much, and
+// Low integrity was judged not worth its costs (decisions.md, D3)
 static SandboxProbe os_sandboxprobe(Os *, Arena *, Str)
 {
     SandboxProbe r = {};
-    r.why = "Windows has no sandbox for bash (builtin) yet";
+    r.why = "Windows has no sandbox for bash (builtin)";
     return r;
 }
 

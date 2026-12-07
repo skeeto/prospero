@@ -421,8 +421,9 @@ sessions do without it.
 
 `[sandbox]` sets the system's sandbox around bash (builtin)'s
 commands and every program they start: Seatbelt on macOS; on Linux
-bubblewrap if it works, else Landlock (ABI 2 or later); none yet on
-Windows. Only the user's own file may set it, never an included one.
+bubblewrap if it works, else Landlock (ABI 2 or later); none on
+Windows, where `required` refuses bash (builtin)'s commands. Only the
+user's own file may set it, never an included one.
 
     [sandbox]
     mode     = auto          ; off, or required

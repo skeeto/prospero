@@ -527,7 +527,7 @@ static Slice<Str> os_tempdirs(Os *, Arena *);
 // (M8) Whether bash (builtin)'s runs can be sandboxed here (sandbox.cpp),
 // and by what: the backend, a detail for the guard, or why not. macOS
 // asks Seatbelt in place. Linux tries bubblewrap (bwrap, its path, else
-// the system's), running it on itself, else Landlock; Windows, none yet.
+// the system's), running it on itself, else Landlock; Windows, none.
 struct SandboxProbe;
 static SandboxProbe os_sandboxprobe(Os *, Arena *, Str bwrap);
 

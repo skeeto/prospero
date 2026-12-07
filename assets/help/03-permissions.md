@@ -123,8 +123,9 @@ holds in both.
 The commands of bash (builtin), and every program they start, run in
 the system's sandbox, which holds them to these rules: Seatbelt on
 macOS; on Linux bubblewrap (`bwrap`, which most distributions package)
-or, without it, Landlock, which holds less (below). Windows has none
-yet, so there they run as in any shell. Programs:
+or, without it, Landlock, which holds less (below). Windows has none,
+so there they run as in any shell, held only by bash (builtin)'s own
+checks of the paths a command names. Programs:
 
 - write, in Build mode, the working directory, the roots and the
   write grants, the session's scratch folder, the temporary folders
