@@ -115,7 +115,7 @@ static b32 filechanged(i64 size, i64 mtime, i64 readat, i64 size1, i64 mtime1)
 static Stat filestat(Os *os, Arena scratch, Str path)
 {
     if (devicepath(path, HOST_WINDOWS) || netpath(path, HOST_WINDOWS)) {
-        return {0, 0, STAT_OTHER};
+        return {0, 0, STAT_OTHER, 0};
     }
     return os_stat(os, scratch, path);
 }

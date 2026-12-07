@@ -43,6 +43,8 @@ struct SandboxRule {
     i32 act;    // SBR_*
     i32 tier;   // 0 the base, then 1, 2, 3
     b32 fold;   // also deny the last name in any case (APFS ignores it)
+    b32 weak;   // a deny Landlock leaves to the hook, inside writable
+                //   folders: git's, holes, the user's, peers, sockets
 };
 
 struct SandboxPlan {
@@ -52,10 +54,16 @@ struct SandboxPlan {
     Slice<SandboxRule>   writes;   // in order: the last match decides
     Slice<SandboxRule>   reads;
     Slice<BashGuardPath> sockets;  // hidden services
+    Slice<BashGuardPath> gitkeep;  // git's control files, as the guard has them
     Slice<Str>           pins;     // writable folders that hold protected
                                    //   paths, which must not move
     Str                  tmpdir;   // TMPDIR where the run's is not writable
     Slice<Str>           mkdirs;   // to make before the sandbox applies
+    Str                  detail;   // the probe's (BashGuard sbdetail)
+    Str                  state;    // the state directory, real
+    Str                  cwd;      // where the run starts
+    Slice<BashGuardPath> runtime;  // Linux: XDG_RUNTIME_DIR (GUARDP_RUNDIR)
+                                   //   and what stays in it (GUARDP_KEEP)
 };
 
 // A path's depth: how many names it has.
@@ -106,7 +114,8 @@ struct SandboxBuild {
     Slice<SandboxRule> rs;
 };
 
-static void sbrule(SandboxBuild *b, Str path, b32 tree, i32 act, i32 tier, b32 fold = 0)
+static void sbrule(SandboxBuild *b, Str path, b32 tree, i32 act, i32 tier, b32 fold = 0,
+                   b32 weak = 0)
 {
     if (!path.len || path[0]!='/' || cut(path, 0).ok) {
         return;  // never a rule on nothing, nor on a relative path
@@ -117,15 +126,17 @@ static void sbrule(SandboxBuild *b, Str path, b32 tree, i32 act, i32 tier, b32 f
     r.act  = act;
     r.tier = tier;
     r.fold = fold;
+    r.weak = weak;
     b->rs  = push(b->a, b->rs, r);
 }
 
 // Whether every path rule q matches, rule p matches too. Matching by
-// fold widens a rule's set, so q may fold, but never p.
+// fold widens a rule's set, so q may fold, but never p; and Landlock
+// drops weak rules, so only a weak one may cover a weak one.
 static b32 sbcovers(SandboxRule *q, SandboxRule *p, b32 win)
 {
-    if (p->fold) {
-        return 0;
+    if (p->fold || (q->weak && !p->weak)) {
+        return 0;  // nor may a weak rule stand for one Landlock keeps
     } else if (q->tree) {
         return within(q->path, p->path, win);
     }
@@ -223,7 +234,7 @@ static SandboxPlan sandboxplan(Arena *a, BashGuard *bg, i32 platform)
             sbrule(&w, bg->caches[i].path, 1, SBR_ALLOW, 1);
         }
         if (bg->peers.len) {
-            sbrule(&w, bg->peers, 1, SBR_DENY, 1);
+            sbrule(&w, bg->peers, 1, SBR_DENY, 1, 0, 1);
         }
     }
     if (plan) {
@@ -272,8 +283,8 @@ static SandboxPlan sandboxplan(Arena *a, BashGuard *bg, i32 platform)
         if (!h->deny) {
             continue;
         }
-        sbrule(&w, h->real, 1, SBR_DENY, 2);
-        sbrule(&r, h->real, 1, SBR_DENY, 2);
+        sbrule(&w, h->real, 1, SBR_DENY, 2, 0, 1);
+        sbrule(&r, h->real, 1, SBR_DENY, 2, 0, 1);
         for (iz j = 0; j < bg->g.roots.len; j++) {
             GuardRoot *t = &bg->g.roots[j];
             if (t->real!=h->real && within(h->real, t->real, win)) {
@@ -289,7 +300,7 @@ static SandboxPlan sandboxplan(Arena *a, BashGuard *bg, i32 platform)
     if (!bypass) {
         for (iz i = 0; i < bg->g.holes.len; i++) {
             if (!bg->g.holes[i].deny) {
-                sbrule(&w, bg->g.holes[i].real, 1, SBR_DENY, 3);
+                sbrule(&w, bg->g.holes[i].real, 1, SBR_DENY, 3, 0, 1);
             }
         }
         for (iz i = 0; i < bg->config.len; i++) {
@@ -297,7 +308,7 @@ static SandboxPlan sandboxplan(Arena *a, BashGuard *bg, i32 platform)
         }
         for (iz i = 0; i < bg->gitkeep.len; i++) {
             BashGuardPath *k = &bg->gitkeep[i];
-            sbrule(&w, k->path, k->kind==GUARDP_DIR, SBR_DENY, 3, 1);
+            sbrule(&w, k->path, k->kind==GUARDP_DIR, SBR_DENY, 3, 1, 1);
         }
     }
     for (iz i = 0; i < bg->keys.len; i++) {
@@ -307,12 +318,13 @@ static SandboxPlan sandboxplan(Arena *a, BashGuard *bg, i32 platform)
     for (iz i = 0; i < bg->sockets.len; i++) {
         BashGuardPath *s = &bg->sockets[i];
         if (s->kind==GUARDP_DIR || s->kind==GUARDP_FILE) {
-            sbrule(&w, s->path, s->kind==GUARDP_DIR, SBR_DENY, 3);
+            sbrule(&w, s->path, s->kind==GUARDP_DIR, SBR_DENY, 3, 0, 1);
         }
     }
     p.writes  = sbsorted(&w, *a);
     p.reads   = sbsorted(&r, *a);
     p.sockets = bg->sockets;
+    p.gitkeep = bg->gitkeep;
 
     // Pins: each writable folder above a protected path, which a rename
     // would carry it out of its rule
@@ -357,6 +369,10 @@ static SandboxPlan sandboxplan(Arena *a, BashGuard *bg, i32 platform)
         p.tmpdir = bg->scratchreal;
         p.mkdirs = push(a, p.mkdirs, bg->scratchreal);
     }
+    p.detail  = bg->sbdetail;
+    p.state   = state;
+    p.cwd     = bg->g.cwd;
+    p.runtime = bg->runtime;
     return p;
 }
 
@@ -505,7 +521,7 @@ static Str sandboxsbpl(Arena *a, SandboxPlan *p, Slice<Str> firmlinks, Str *err)
     print(&b, "(version 1)\n(allow default)\n");
     b32 ok = sbrules(&b, *a, p->writes, sbwrites, bypass, firmlinks);
     for (iz i = 0; ok && i < p->pins.len; i++) {
-        SandboxRule r = {p->pins[i], 0, SBR_DENY, 0, 0};
+        SandboxRule r = {p->pins[i], 0, SBR_DENY, 0, 0, 0};
         print(&b, "(deny file-write-unlink");
         ok = sbfilter(&b, *a, &r, firmlinks);
         print(&b, ")\n");
@@ -627,4 +643,461 @@ static Str sandboxsbpl(Arena *a, SandboxPlan *p, Slice<Str> firmlinks, Str *err)
     print(&b, "(allow process-exec (literal \"/bin/ps\") (literal \"/usr/bin/top\")"
               " (with no-sandbox))\n");
     return finish(&b);
+}
+
+
+// Linux: the plan as mounts for bubblewrap, or as Landlock rules.
+//
+// Mounts go by depth, the deepest winning, where the plan's rules go by
+// tier, so neither backend renders rules: each takes the plan's verdict
+// at every path a rule names, for that path and all inside it, and adds
+// what differs from its nearest parent's. Lookups go through Os, which
+// the tests stand in for.
+
+enum : i32 {
+    SBM_RW,    // read and written
+    SBM_RO,    // read only
+    SBM_HIDE,  // neither: an empty folder, or /dev/null
+};
+
+// The plan's verdict on what lies inside path (a folder), or on path
+// itself (a file). Without weak, Landlock's writes alone: written as if
+// the weak denies were not there, the hook holding those, else RO.
+static i32 sbmstate(SandboxPlan *p, Arena scratch, Str path, b32 inside, b32 weak = 1)
+{
+    Str at = inside ? concat(&scratch, path, path=="/" ? Str("\x01") : Str("/\x01")) : path;
+    b32 r  = sandboxallows(p, at, 0);
+    b32 w  = 0;
+    if (weak) {
+        w = sandboxallows(p, at, 1);
+    } else {
+        for (iz i = p->writes.len-1; i >= 0; i--) {
+            SandboxRule *rule = &p->writes[i];
+            if (!rule->weak && sandboxmatch(rule, at, p->win)) {
+                w = rule->act == SBR_ALLOW;
+                break;
+            }
+        }
+        return w ? SBM_RW : SBM_RO;
+    }
+    return !r ? SBM_HIDE : w ? SBM_RW : SBM_RO;
+}
+
+// A name in a folder, the root's too ("/x", never "//x").
+static Str sbjoin(Arena *a, Str dir, Str name)
+{
+    return dir=="/" ? concat(a, "/", name) : join(a, dir, name);
+}
+
+struct SbPoint {
+    Str path;
+    i32 state;   // SBM_*
+    i32 forced;  // -1, or the state it must take whatever the plan says
+    b32 pin;     // must be a mount point of its own, which cannot move
+    b32 rundir;  // XDG_RUNTIME_DIR: hidden, but for what stays (KEEP)
+    b32 dir;     // a folder, or names one the plan treats as such
+};
+
+static b32 sbpointless(SbPoint *a, SbPoint *b)
+{
+    i32 da = sandboxdepth(a->path), db = sandboxdepth(b->path);
+    if (da != db) {
+        return da < db;
+    }
+    iz n = a->path.len<b->path.len ? a->path.len : b->path.len;
+    for (iz i = 0; i < n; i++) {
+        if (a->path[i] != b->path[i]) {
+            return a->path[i] < b->path[i];
+        }
+    }
+    return a->path.len < b->path.len;
+}
+
+static void sbpoint(Arena *a, Slice<SbPoint> *ps, Str path, b32 dir, i32 forced = -1,
+                    b32 pin = 0, b32 rundir = 0)
+{
+    if (!path.len || path[0]!='/' || path=="/" || cut(path, 0).ok) {
+        return;
+    }
+    for (iz i = 0; i < ps->len; i++) {
+        SbPoint *q = &(*ps)[i];
+        if (q->path == path) {
+            // Hidden wins over pinned, which wins over the plan's verdict
+            if (forced==SBM_HIDE || (forced>=0 && q->forced<0)) {
+                q->forced = forced;
+            }
+            q->pin    |= pin;
+            q->rundir |= rundir;
+            q->dir    |= dir;
+            return;
+        }
+    }
+    SbPoint q = {};
+    q.path   = path;
+    q.forced = forced;
+    q.pin    = pin;
+    q.rundir = rundir;
+    q.dir    = dir;
+    *ps = push(a, *ps, q);
+}
+
+// The hidden services: sockets by path, and by a name pattern in a
+// folder, each that exists now (a link, the /tmp link to the state's
+// sockets, leads into what the plan hides already).
+static void sbsockets(Arena *a, Os *os, SandboxPlan *p, Slice<SbPoint> *ps)
+{
+    for (iz i = 0; i < p->sockets.len; i++) {
+        BashGuardPath *s = &p->sockets[i];
+        if (s->kind==GUARDP_DIR || s->kind==GUARDP_FILE) {
+            sbpoint(a, ps, s->path, s->kind==GUARDP_DIR, SBM_HIDE);
+        } else if (s->kind == GUARDP_PREFIX) {
+            iz n = s->path.len;
+            for (; n>1 && s->path[n-1]!='/'; n--) {}
+            Str dir    = n>1 ? takehead(s->path, n-1) : Str("/");
+            Str prefix = cuthead(s->path, n);
+            for (Dirent *d = os_list(os, a, dir, 1); d; d = d->next) {
+                if (startswith(d->name, prefix)) {
+                    sbpoint(a, ps, sbjoin(a, dir, d->name), d->isdir, SBM_HIDE);
+                }
+            }
+        }
+    }
+}
+
+// The mounts for bwrap: its arguments before "--". With pidns, a pid
+// namespace and its own /proc, for a kernel with no Landlock to fence
+// /proc/PID/root (the host's fence, sandbox.cpp's callers). A path that
+// must be held but is missing, inside a writable mount, gets an empty
+// read-only folder or file (which bwrap leaves behind, empty); what the
+// hook holds goes to gaps. One missing under a read-only mount needs
+// nothing, nor does a missing socket, with no service behind it.
+static Slice<Str> sandboxbwrap(Arena *a, Os *os, SandboxPlan *p, b32 pidns, Slice<Str> *gaps)
+{
+    Slice<Str> args = {};
+    auto arg = [&](Str s) { args = push(a, args, s); };
+
+    Slice<SbPoint> ps = {};
+    for (iz i = 0; i < p->writes.len; i++) {
+        sbpoint(a, &ps, p->writes[i].path, p->writes[i].tree);
+    }
+    for (iz i = 0; i < p->reads.len; i++) {
+        sbpoint(a, &ps, p->reads[i].path, p->reads[i].tree);
+    }
+    for (iz i = 0; i < p->pins.len; i++) {
+        sbpoint(a, &ps, p->pins[i], 1, SBM_RW, 1);
+    }
+    sbsockets(a, os, p, &ps);
+    for (iz i = 0; i < p->runtime.len; i++) {
+        BashGuardPath *r = &p->runtime[i];
+        if (r->kind == GUARDP_RUNDIR) {
+            sbpoint(a, &ps, r->path, 1, SBM_HIDE, 0, 1);
+        } else if (r->kind == GUARDP_KEEP) {
+            sbpoint(a, &ps, r->path, os_stat(os, *a, r->path).type==STAT_DIR);
+        }
+    }
+    sort(ps.data, ps.len, sbpointless, *a);
+
+    // The base: the whole system, read-only but in Bypass, with devices
+    // and /proc as they are
+    i32 base = sbmstate(p, *a, "/", 1);
+    arg(base==SBM_RW ? Str("--bind") : Str("--ro-bind"));
+    arg("/");
+    arg("/");
+    arg("--dev-bind");
+    arg("/dev");
+    arg("/dev");
+    if (pidns) {
+        arg("--unshare-pid");
+        arg("--proc");
+        arg("/proc");
+    } else {
+        arg("--bind");
+        arg("/proc");
+        arg("/proc");
+    }
+
+    Slice<Str> remount = {};
+    for (iz i = 0; i < ps.len; i++) {
+        SbPoint *q = &ps[i];
+        if (within("/dev", q->path, 0) || within("/proc", q->path, 0)) {
+            q->state = SBM_RW;
+            continue;  // as the base left them
+        }
+        Stat st     = os_stat(os, *a, q->path);
+        b32  exists = st.type != STAT_MISSING;
+        b32  isdir  = exists ? st.type==STAT_DIR : q->dir;
+        q->state = q->forced>=0 ? q->forced : sbmstate(p, *a, q->path, isdir);
+
+        i32 parent = base;
+        for (iz j = i-1; j >= 0; j--) {
+            if (within(ps[j].path, q->path, 0)) {
+                parent = ps[j].state;
+                break;
+            }
+        }
+        if (q->state==parent && !q->pin && !q->rundir) {
+            continue;
+        }
+        if (!exists) {
+            // Only a writable mount lets a program make it, and only
+            // there must it be held (bwrap could not make the mount
+            // point anywhere else). What is held leaves its mount point
+            // behind, empty: a strong deny (configuration, a key file),
+            // as an empty file or folder, and git's hooks and info
+            // folders. A missing socket has no service behind it; the
+            // rest (the user's denies, holes, git's files, which an
+            // empty file would break) is the hook's.
+            if (parent!=SBM_RW || q->state<=parent) {
+                continue;
+            }
+            b32 socket = 0, git = 0;
+            for (iz k = 0; k < p->sockets.len; k++) {
+                socket |= p->sockets[k].path == q->path;
+            }
+            for (iz k = 0; k < p->gitkeep.len; k++) {
+                git |= p->gitkeep[k].path == q->path;
+            }
+            b32 strong = sbmstate(p, *a, q->path, q->dir, 0) != SBM_RW;
+            if (socket) {
+            } else if (q->dir && (strong || git)) {
+                arg("--tmpfs");
+                arg(q->path);
+                remount = push(a, remount, q->path);
+            } else if (strong && !git) {
+                arg("--ro-bind");
+                arg("/dev/null");
+                arg(q->path);
+            } else {
+                *gaps = push(a, *gaps, q->path);
+            }
+            continue;  // nothing to open again
+        }
+        switch (q->state) {
+        case SBM_RW:
+            arg("--bind");
+            arg(q->path);
+            arg(q->path);
+            break;
+        case SBM_RO:
+            arg("--ro-bind");
+            arg(q->path);
+            arg(q->path);
+            break;
+        case SBM_HIDE:
+            if (isdir) {
+                if (q->rundir) {
+                    arg("--perms");
+                    arg("0700");
+                }
+                arg("--tmpfs");
+                arg(q->path);
+                remount = push(a, remount, q->path);
+                if (p->state.len && q->path==p->state) {
+                    // A nested Prospero finds its sockets' folder, and
+                    // leaves the engine's /tmp link to it alone
+                    arg("--dir");
+                    arg(join(a, q->path, "run"));
+                }
+            } else {
+                arg("--ro-bind");
+                arg("/dev/null");
+                arg(q->path);
+            }
+            break;
+        }
+    }
+    for (iz i = 0; i < remount.len; i++) {
+        arg("--remount-ro");
+        arg(remount[i]);
+    }
+    if (p->cwd.len) {
+        arg("--chdir");
+        arg(p->cwd);
+    }
+    return args;
+}
+
+// Landlock's rights (linux/landlock.h), by ABI
+enum : u64 {
+    LL_EXECUTE     = 1<<0,
+    LL_WRITE_FILE  = 1<<1,
+    LL_READ_FILE   = 1<<2,
+    LL_READ_DIR    = 1<<3,
+    LL_REMOVE_DIR  = 1<<4,
+    LL_REMOVE_FILE = 1<<5,
+    LL_MAKE_CHAR   = 1<<6,
+    LL_MAKE_DIR    = 1<<7,
+    LL_MAKE_REG    = 1<<8,
+    LL_MAKE_SOCK   = 1<<9,
+    LL_MAKE_FIFO   = 1<<10,
+    LL_MAKE_BLOCK  = 1<<11,
+    LL_MAKE_SYM    = 1<<12,
+    LL_REFER       = 1<<13,  // ABI 2
+    LL_TRUNCATE    = 1<<14,  // ABI 3
+
+    LL_READ  = LL_READ_FILE | LL_READ_DIR,
+    LL_MAKE  = LL_MAKE_CHAR | LL_MAKE_DIR | LL_MAKE_REG | LL_MAKE_SOCK |
+               LL_MAKE_FIFO | LL_MAKE_BLOCK | LL_MAKE_SYM,
+    LL_FILE  = LL_EXECUTE | LL_WRITE_FILE | LL_READ_FILE | LL_TRUNCATE,  // a file's own
+
+    LL_SCOPE_ABSTRACT = 1<<0,  // ABI 6: abstract unix sockets
+};
+
+enum : iz {
+    LL_MAXRULES = 4096,  // past this many, refused
+};
+
+struct SandboxLLRule {
+    Str path;
+    u64 access;  // the host keeps only a file's own rights for a file
+};
+
+struct SandboxLandlock {
+    u64                   handled;  // handled_access_fs
+    u64                   scoped;
+    Slice<SandboxLLRule>  rules;
+    Slice<Str>            gaps;     // weak denies inside writable folders
+    Str                   err;
+};
+
+struct SbLLWalk {
+    Arena         *a;
+    Os            *os;
+    SandboxPlan   *p;
+    Slice<SbPoint> ps;     // where the verdict may change
+    SandboxLandlock *ll;
+    b32            write;  // the write walk, else the read walk
+    u64            rights;
+};
+
+static b32 sbllgood(SbLLWalk *w, i32 state)
+{
+    return w->write ? state==SBM_RW : state!=SBM_HIDE;
+}
+
+static void sbllrule(SbLLWalk *w, Str path, u64 access)
+{
+    if (w->ll->rules.len >= LL_MAXRULES) {
+        w->ll->err = "too many paths for Landlock";
+        return;
+    }
+    w->ll->rules = push(w->a, w->ll->rules, SandboxLLRule{path, access});
+}
+
+// The rules for dir, whose own verdict is state: one rule when nothing
+// inside it differs; else rights to list it, and each entry in turn, as
+// Landlock rights pass to all below where they are given.
+static void sbllwalk(SbLLWalk *w, Str dir, i32 state, i32 depth)
+{
+    b32 uniform = 1, inside = 0;
+    for (iz i = 0; i < w->ps.len; i++) {
+        SbPoint *q = &w->ps[i];
+        if (q->path!=dir && within(dir, q->path, 0)) {
+            inside = 1;
+            uniform = uniform && sbllgood(w, q->state)==sbllgood(w, state);
+        }
+    }
+    if (uniform) {
+        if (sbllgood(w, state)) {
+            sbllrule(w, dir, w->rights);
+        }
+        return;
+    }
+    if (depth > 64) {
+        w->ll->err = "paths too deep for Landlock";  // never more than the plan
+        return;
+    }
+    (void)inside;
+    if (!w->write && sbllgood(w, state)) {
+        sbllrule(w, dir, LL_READ_DIR);  // names show, their contents not
+    }
+    for (Dirent *d = os_list(w->os, w->a, dir, 1); d && !w->ll->err.len; d = d->next) {
+        Str c   = sbjoin(w->a, dir, d->name);
+        b32 has = 0;
+        for (iz i = 0; i<w->ps.len && !has; i++) {
+            has = within(c, w->ps[i].path, 0);
+        }
+        if (has) {
+            i32 cs = sbmstate(w->p, *w->a, c, d->isdir, !w->write);
+            sbllwalk(w, c, cs, depth+1);
+        } else if (sbllgood(w, state)) {
+            sbllrule(w, c, w->rights);
+        }
+    }
+}
+
+// The rules for Landlock at abi (2 or later), for in place: reads around
+// what is hidden, writes around the state and Prospero's configuration,
+// the weak denies left to the hook (gaps). In Bypass it handles reads
+// alone, and so the state can be moved.
+static SandboxLandlock sandboxlandlock(Arena *a, Os *os, SandboxPlan *p, i32 abi)
+{
+    SandboxLandlock ll = {};
+    if (abi < 2) {
+        ll.err = "Landlock is older than ABI 2";
+        return ll;
+    }
+    b32 bypass = p->mode == BASHG_BYPASS;
+    u64 writes = LL_WRITE_FILE | LL_REMOVE_DIR | LL_REMOVE_FILE | LL_MAKE |
+                 (abi>=3 ? (u64)LL_TRUNCATE : 0);
+    ll.handled = LL_READ | LL_REFER | (bypass ? 0 : writes);
+    ll.scoped  = abi>=6 ? (u64)LL_SCOPE_ABSTRACT : 0;
+    ll.rules   = push(a, ll.rules, SandboxLLRule{"/", LL_REFER});
+
+    // A folder taken apart for reads gives rules to the entries it has
+    // now, by inode: what programs make there later reads as denied
+    // until the next run. So the weak read denies where programs write
+    // are the hook's, as the weak write denies are, and only the strong
+    // (the state, key files) take a writable folder apart.
+    SandboxPlan rp = *p;
+    rp.reads = {};
+    for (iz i = 0; i < p->reads.len; i++) {
+        SandboxRule *r = &p->reads[i];
+        b32 writable = bypass || sbmstate(p, *a, r->path, r->tree, 0)==SBM_RW;
+        if (r->weak && r->act==SBR_DENY && writable) {
+            ll.gaps = push(a, ll.gaps, r->path);
+        } else {
+            rp.reads = push(a, rp.reads, *r);
+        }
+    }
+
+    for (i32 pass = 0; pass < 2 && !ll.err.len; pass++) {
+        b32 write = pass == 1;
+        if (write && bypass) {
+            break;
+        }
+        SandboxPlan *pp = write ? p : &rp;
+        SbLLWalk w = {};
+        w.a  = a;
+        w.os = os;
+        w.p  = pp;
+        w.ll = &ll;
+        w.write  = write;
+        w.rights = write ? writes : (u64)LL_READ;
+        Slice<SandboxRule> rs = write ? pp->writes : pp->reads;
+        for (iz i = 0; i < rs.len; i++) {
+            if (!(write && rs[i].weak)) {
+                sbpoint(a, &w.ps, rs[i].path, rs[i].tree);
+            }
+        }
+        for (iz i = 0; i < w.ps.len; i++) {
+            SbPoint *q = &w.ps[i];
+            b32 isdir = q->dir || os_stat(os, *a, q->path).type==STAT_DIR;
+            q->state = sbmstate(pp, *a, q->path, isdir, !write);
+        }
+        sbllwalk(&w, "/", sbmstate(pp, *a, "/", 1, !write), 0);
+    }
+    if (!bypass) {
+        ll.rules = push(a, ll.rules, SandboxLLRule{"/proc", LL_WRITE_FILE |
+                                                   (abi>=3 ? (u64)LL_TRUNCATE : 0)});
+        // What the hook alone holds: a weak deny where programs write
+        for (iz i = 0; i < p->writes.len; i++) {
+            SandboxRule *r = &p->writes[i];
+            if (r->weak && r->act==SBR_DENY &&
+                sbmstate(p, *a, r->path, r->tree, 0)==SBM_RW) {
+                ll.gaps = push(a, ll.gaps, r->path);
+            }
+        }
+    }
+    return ll;
 }

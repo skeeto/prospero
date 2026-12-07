@@ -3917,34 +3917,71 @@ def bish(t, h, sid, cmd, timeout=30):
     return ends[-1]
 
 
+def sbhost(t, env=None):
+    """The OS sandbox's scenarios run where there is one: Seatbelt on
+    macOS, bwrap or Landlock on Linux (as the probe finds, or as
+    PROSPERO_TEST_SANDBOX in env steers the engine). The backend's name;
+    t.denied and t.hidden are how a program sees a refused write and a
+    hidden path there."""
+    if not isinstance(t.host, LocalHost):
+        raise Skip("the sandbox's scenarios run on this host")
+    if sys.platform == "darwin":
+        backend = "seatbelt"
+    elif sys.platform.startswith("linux"):
+        r = subprocess.run([t.host.prospero, "--sandbox-probe"], capture_output=True,
+                           text=True, timeout=30)
+        backend = r.stdout.split(" ", 1)[0].split(":", 1)[0]
+        m = re.search(r"landlock=(\d+)", r.stdout)
+        t.llabi = int(m.group(1)) if m else 0
+        test = (env or {}).get("PROSPERO_TEST_SANDBOX", "")
+        if test.startswith("landlock"):
+            # The engine forces Landlock only from ABI 2
+            backend = "landlock" if t.llabi >= 2 else "none"
+        if backend not in ("bwrap", "landlock"):
+            raise Skip(f"no sandbox here: {r.stdout.strip()}")
+    else:
+        raise Skip("no sandbox on this system")
+    t.backend = backend
+    t.denied = {"seatbelt": "Operation not permitted", "bwrap": "Read-only file system",
+                "landlock": "Permission denied"}[backend]
+    t.hidden = {"seatbelt": "Operation not permitted", "bwrap": "No such file or directory",
+                "landlock": "Permission denied"}[backend]
+    return backend
+
+
 def sbmac(t):
-    """The OS sandbox's scenarios: Seatbelt, so this Mac only."""
+    """What only Seatbelt does: this Mac."""
     if sys.platform != "darwin" or not isinstance(t.host, LocalHost):
-        raise Skip("the sandbox's scenarios run on macOS (Seatbelt)")
+        raise Skip("this scenario runs on macOS (Seatbelt)")
+    return sbhost(t)
 
 
-def sbsession(t, extra=""):
+def sblinux(t, env=None):
+    """What only the Linux backends do."""
+    if not sys.platform.startswith("linux"):
+        raise Skip("this scenario runs on Linux (bwrap, Landlock)")
+    return sbhost(t, env)
+
+
+def sbsession(t, extra="", env=None):
     """A headless engine with bash (builtin) as the session's shell, a
     session, and run(cmd) giving a shell call's text."""
     builtinconf(t, extra)
-    h = t.headless()
+    h = t.headless(env=env) if env else t.headless()
     builtinon(h)
     sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
     return h, sid, lambda cmd: bish(t, h, sid, cmd)["text"]
 
 
-SBDENIED = "Operation not permitted"
-
-
 @scenario(conf={"_tools": {"auto_resume": 0}}, bound=60)
 def sandbox_write(t):
-    """bash (builtin)'s programs run sandboxed (Seatbelt): a program's
-    write outside the workspace fails with the system's refusal, and
-    inside it goes, as do a here-document and mktemp in TMPDIR, which
-    moves into scratch under [guard] temp = ask; ps runs, while
-    sudo is refused by name; exports and cd still carry, and /bin/pwd
-    works; the guard file's profile compiles under sandbox-exec."""
-    sbmac(t)
+    """bash (builtin)'s programs run sandboxed: a program's write outside
+    the workspace fails with the system's refusal, and inside it goes,
+    as do a here-document and mktemp in TMPDIR, which moves into scratch
+    under [guard] temp = ask; ps runs, while sudo is refused by name;
+    exports and cd still carry, and /bin/pwd works; the guard file's
+    profile compiles under sandbox-exec (macOS), or names bwrap's mounts."""
+    sbhost(t)
     out = t.host.join(t.base, "outside")
     t.host.mkdir(out)
     t.host.mkdir(t.host.join(t.work, "sub"))
@@ -3952,7 +3989,7 @@ def sandbox_write(t):
     h, sid, run = sbsession(t)
     try:
         got = run(f"touch {q(out)}/f; echo rc=$?")
-        t.check("rc=1" in got and SBDENIED in got and t.host.read(t.host.join(out, "f")) is None,
+        t.check("rc=1" in got and t.denied in got and t.host.read(t.host.join(out, "f")) is None,
                 f"a program's write outside: {got!r}")
         t.check("is likely the sandbox" in got and "with the file tools" in got,
                 f"the first refusal's note: {got!r}")
@@ -3974,6 +4011,11 @@ def sandbox_write(t):
         guard = t.host.join(t.state, "sessions", sid, "out", "shell.guard")
         prof = subprocess.run([t.host.prospero, "--sandbox-profile", guard],
                               capture_output=True, text=True, timeout=10)
+        if t.backend != "seatbelt":
+            want = "--ro-bind\n/\n/\n" if t.backend == "bwrap" else "handled "
+            t.check(prof.returncode == 0 and prof.stdout.startswith(want),
+                    f"the profile: {prof.stdout[:200]!r} {prof.stderr!r}")
+            return
         t.check(prof.returncode == 0 and "(deny file-write* file-link (subpath \"/\"))"
                 in prof.stdout, f"the profile: {prof.stderr!r}")
         r = subprocess.run(["sandbox-exec", "-p", prof.stdout, "/usr/bin/true"],
@@ -3987,8 +4029,9 @@ def sandbox_write(t):
 def sandbox_read(t):
     """Sandboxed programs read anywhere but Prospero's state and the
     files of file: secrets: another session's records and the key are
-    refused, the session's own records and the configuration read."""
-    sbmac(t)
+    refused (or under bwrap, hidden: missing, or empty), the session's
+    own records and the configuration read."""
+    sbhost(t)
     key = t.host.join(t.base, "web.key")
     t.host.write(key, "key-41d7\n")
     q = shlex.quote
@@ -3998,13 +4041,14 @@ def sandbox_read(t):
         mine = t.host.join(t.state, "sessions", sid, "events.jsonl")
         theirs = t.host.join(t.state, "sessions", other, "events.jsonl")
         got = run(f"/bin/cat {q(theirs)} >/dev/null; echo rc=$?")
-        t.check("rc=1" in got and SBDENIED in got, f"another session's records: {got!r}")
+        t.check("rc=1" in got and t.hidden in got, f"another session's records: {got!r}")
         got = run(f"/bin/cat {q(key)}; echo rc=$?")
-        t.check("key-41d7" not in got and "rc=1" in got, f"a secret's file: {got!r}")
+        t.check("key-41d7" not in got and ("rc=1" in got or t.backend == "bwrap"),
+                f"a secret's file: {got!r}")
         got = run(f"/usr/bin/head -c1 {q(mine)}; echo; /bin/cat {q(t.config)} >/dev/null; echo rc=$?")
-        t.check("rc=0" in got and SBDENIED not in got, f"own records, config: {got!r}")
+        t.check("rc=0" in got and t.hidden not in got, f"own records, config: {got!r}")
         got = run(f"echo x >>{q(t.config)}; /bin/cp /dev/null {q(t.config)}; echo rc=$?")
-        t.check(SBDENIED in got and "[tools]" in (t.host.read(t.config) or ""),
+        t.check(t.denied in got and "[tools]" in (t.host.read(t.config) or ""),
                 f"the config is unwritable: {got!r}")
     finally:
         h.close()
@@ -4013,8 +4057,10 @@ def sandbox_read(t):
 @scenario(conf={"_tools": {"auto_resume": 0}}, bound=60)
 def sandbox_socket(t):
     """Sandboxed programs reach no socket of Prospero's state, directly
-    or through a link in /tmp, while one in the workspace answers."""
-    sbmac(t)
+    or through a link in /tmp, while one in the workspace answers; nor,
+    on macOS, sshd on localhost. Landlock before ABI 9 holds no socket."""
+    if sbhost(t) == "landlock":
+        raise Skip("Landlock before ABI 9 holds no socket")
     run_dir = t.host.join(t.state, "run")
     os.makedirs(run_dir, exist_ok=True)
     # Socket addresses are short: bound through links, as the engine does
@@ -4034,16 +4080,18 @@ def sandbox_socket(t):
         h, sid, run = sbsession(t)
         try:
             con = ("/usr/bin/python3 -c 'import socket,sys; s=socket.socket(socket.AF_UNIX); "
-                   "s.connect(sys.argv[1]); print(\"connected\")' ")
+                   "s.connect(sys.argv[1]); print(\"con\" + \"nected\")' ")
             got = run(con + shlex.quote(link + "/x.sock") + "; echo rc=$?")
-            t.check("connected" not in got and "Operation not permitted" in got,
+            t.check("connected" not in got and t.hidden in got,
                     f"the state's socket, through a /tmp link: {got!r}")
             got = run(con + shlex.quote(wlink + "/w.sock") + "; echo rc=$?")
             t.check("connected" in got, f"the workspace's socket: {got!r}")
+            if t.backend != "seatbelt":
+                return
             # sshd on localhost: refused by the sandbox (EPERM), whether
             # or not anything listens there (that would be ECONNREFUSED)
             got = run("/usr/bin/python3 -c 'import socket; s=socket.socket(); "
-                      "s.settimeout(5); s.connect((\"127.0.0.1\", 22)); print(\"connected\")'"
+                      "s.settimeout(5); s.connect((\"127.0.0.1\", 22)); print(\"con\" + \"nected\")'"
                       "; echo rc=$?")
             t.check("connected" not in got and "Operation not permitted" in got,
                     f"localhost:22: {got!r}")
@@ -4061,8 +4109,10 @@ def sandbox_socket(t):
 def sandbox_git(t):
     """Sandboxed programs work in a repository, committing, but change
     neither its config nor its hooks, nor rename .git; the hook refuses
-    a script's own write there too, saying why."""
-    sbmac(t)
+    a script's own write there too, saying why. (Landlock's runs change
+    the hooks, which the result then says: sandbox_landlock.)"""
+    if sbhost(t) == "landlock":
+        raise Skip("Landlock leaves git's files to the hook: sandbox_landlock")
     gitrun = lambda *a: subprocess.run(["git", *a], cwd=t.work, capture_output=True,
                                        text=True, timeout=20)
     gitrun("init", "-q")
@@ -4076,7 +4126,7 @@ def sandbox_git(t):
         got = run("git config core.sbtest yes; echo rc=$?")
         t.check("rc=0" not in got, f"git config: {got!r}")
         got = run("/bin/cp /dev/null .git/hooks/pre-commit; mkdir .git/HOOKS2; mv .git .git2; echo rc=$?")
-        t.check(SBDENIED in got and os.path.isdir(os.path.join(t.work, ".git")) and
+        t.check(t.denied in got and os.path.isdir(os.path.join(t.work, ".git")) and
                 not os.path.exists(os.path.join(t.work, ".git", "hooks", "pre-commit")),
                 f"hooks and .git: {got!r}")
         got = run("echo x >.git/hooks/post-commit; echo rc=$?")
@@ -4090,8 +4140,9 @@ def sandbox_git(t):
 @scenario(conf={"_tools": {"auto_resume": 0}}, bound=60)
 def sandbox_modes(t):
     """Plan mode's programs write the plan file and temp, never the
-    workspace; Bypass's write outside, but never the state directory."""
-    sbmac(t)
+    workspace; Bypass's write outside, but never the state directory
+    (but under Landlock, which handles no writes in Bypass)."""
+    sbhost(t)
     out = t.host.join(t.base, "outside")
     t.host.mkdir(out)
     q = shlex.quote
@@ -4101,12 +4152,122 @@ def sandbox_modes(t):
         plan = t.host.join(t.state, "sessions", sid, "plan.md")
         got = run(f"touch planned.txt; /usr/bin/printf '# P\\n' | /usr/bin/tee {q(plan)} >/dev/null; "
                   "f=$(mktemp \"$TMPDIR/t.XXXXXX\") && echo tmp-ok; echo rc=$?")
-        t.check(SBDENIED in got and t.file("planned.txt") is None and "tmp-ok" in got and
+        t.check(t.denied in got and t.file("planned.txt") is None and "tmp-ok" in got and
                 (t.host.read(plan) or "") == "# P\n", f"plan mode: {got!r}")
         t.check(h.call("mode", sid=sid, mode="bypass").get("ok") == 1, "bypass")
         got = run(f"touch {q(out)}/b && echo out-ok; touch {q(t.state)}/made; echo rc=$?")
-        t.check("out-ok" in got and SBDENIED in got and
-                t.host.read(t.host.join(t.state, "made")) is None, f"bypass: {got!r}")
+        t.check("out-ok" in got and (t.backend == "landlock" or (
+                t.denied in got and t.host.read(t.host.join(t.state, "made")) is None)),
+                f"bypass: {got!r}")
+    finally:
+        h.close()
+
+
+@scenario(conf={"_tools": {"auto_resume": 0}}, bound=90)
+def sandbox_proc(t):
+    """Linux: programs reach no process outside the sandbox through
+    /proc, whose root leads around every mount: fenced by Landlock, or
+    by a pid namespace (bwrap:pidns)."""
+    out = t.host.join(t.base, "outside")
+    t.host.mkdir(out)
+    pid = os.getpid()
+    for env in [None, {"PROSPERO_TEST_SANDBOX": "bwrap:pidns"}]:
+        if sblinux(t, env) != "bwrap":
+            raise Skip("bwrap's fence")
+        h, sid, run = sbsession(t, env=env)
+        try:
+            got = run(f"ls /proc/{pid}/root/ | head -3; cat /proc/{pid}/environ >/dev/null && "
+                      f"echo env-leaked; touch /proc/{pid}/root{shlex.quote(out)}/p; echo rc=$?")
+            t.check("env-leaked" not in got and ("cannot" in got or "No such" in got) and
+                    t.host.read(t.host.join(out, "p")) is None,
+                    f"{env or 'the fence'}: {got!r}")
+        finally:
+            h.close()
+
+
+@scenario(conf={"_tools": {"auto_resume": 0}}, bound=60)
+def sandbox_systemd(t):
+    """Linux: programs start nothing outside the sandbox through the
+    user's systemd, whose bus bwrap hides (XDG_RUNTIME_DIR)."""
+    if sblinux(t) != "bwrap":
+        raise Skip("bwrap hides the bus")
+    probe = subprocess.run(["systemd-run", "--user", "--wait", "--quiet", "/bin/true"],
+                           capture_output=True, text=True, timeout=30) \
+        if shutil.which("systemd-run") else None
+    if not probe or probe.returncode != 0:
+        raise Skip("no user systemd here")
+    out = t.host.join(t.base, "outside")
+    t.host.mkdir(out)
+    h, sid, run = sbsession(t)
+    try:
+        got = run(f"systemd-run --user --wait --quiet /usr/bin/touch {shlex.quote(out)}/s; "
+                  "echo rc=$?")
+        t.check("rc=0" not in got and t.host.read(t.host.join(out, "s")) is None,
+                f"systemd-run: {got!r}")
+    finally:
+        h.close()
+
+
+@scenario(conf={"_tools": {"auto_resume": 0}}, bound=90)
+def sandbox_landlock(t):
+    """Linux: Landlock in place of bwrap (PROSPERO_TEST_SANDBOX=landlock):
+    a write outside is refused and one inside goes, another session's
+    records are hidden; a program's change to git's hooks, which Landlock
+    leaves to the hook, is said in the result; the pane says it holds
+    less. At ABI 2, truncate(2) by path outside goes (its gap), at the
+    kernel's own (3 or later) it is refused."""
+    env = {"PROSPERO_TEST_SANDBOX": "landlock"}
+    if sblinux(t, env) != "landlock":
+        raise Skip("no Landlock")
+    out = t.host.join(t.base, "outside")
+    t.host.mkdir(out)
+    t.host.write(t.host.join(out, "trunc"), "data\n")
+    subprocess.run(["git", "init", "-q"], cwd=t.work, capture_output=True, timeout=20)
+    q = shlex.quote
+    # truncate(2) by path: coreutils' truncate opens the file for writing
+    trunc = "python3 -c 'import os,sys; os.truncate(sys.argv[1], 0)'"
+    h, sid, run = sbsession(t, env=env)
+    try:
+        sh = next(x for x in h.call("shells").get("shells", [])
+                  if x.get("name") == "bash (builtin)")
+        t.check(sh.get("sandbox", {}).get("backend") == "landlock", f"the shells reply: {sh}")
+        got = run(f"touch {q(out)}/f; touch inside && echo in-ok; echo rc=$?")
+        t.check("Permission denied" in got and "in-ok" in got and
+                t.host.read(t.host.join(out, "f")) is None, f"writes: {got!r}")
+        other = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        theirs = t.host.join(t.state, "sessions", other, "events.jsonl")
+        got = run(f"/bin/cat {q(theirs)} >/dev/null; echo rc=$?")
+        t.check("rc=1" in got and "Permission denied" in got, f"another's records: {got!r}")
+        got = run("/bin/cp /dev/null .git/hooks/pre-commit; echo rc=$?")
+        t.check("a program changed" in got and "hooks" in got, f"git's hooks: {got!r}")
+        if t.llabi >= 3:  # truncate(2) is held from ABI 3
+            got = run(f"{trunc} {q(out)}/trunc; echo rc=$?")
+            t.check("rc=0" not in got and t.host.read(t.host.join(out, "trunc")) == "data\n",
+                    f"truncate at the kernel's ABI: {got!r}")
+    finally:
+        h.close()
+    env = {"PROSPERO_TEST_SANDBOX": "landlock:2"}
+    h, sid, run = sbsession(t, env=env)
+    try:
+        got = run(f"{trunc} {q(out)}/trunc; echo rc=$?; touch {q(out)}/g; echo rc=$?")
+        t.check("rc=0\n" in got and t.host.read(t.host.join(out, "trunc")) == "" and
+                t.host.read(t.host.join(out, "g")) is None, f"ABI 2: {got!r}")
+    finally:
+        h.close()
+
+
+@scenario(conf={"_tools": {"auto_resume": 0}}, bound=60)
+def sandbox_nostart(t):
+    """Linux: a bwrap that ends before the run inside it starts leaves
+    the command unrun, and its result says the sandbox did not start."""
+    env = {"PROSPERO_TEST_SANDBOX": "bwrap:false"}
+    if sblinux(t, env) != "bwrap":
+        raise Skip("bwrap")
+    h, sid, run = sbsession(t, env=env)
+    try:
+        got = run("touch made; echo ran")
+        t.check("ran" not in got and "did not start" in got and t.file("made") is None,
+                f"a bwrap that ends: {got!r}")
     finally:
         h.close()
 
@@ -4115,7 +4276,7 @@ def sandbox_modes(t):
 def sandbox_hostbash(t):
     """Only bash (builtin) is sandboxed: a command in the host's bash,
     in the same session, writes outside."""
-    sbmac(t)
+    sbhost(t)
     out = t.host.join(t.base, "outside")
     t.host.mkdir(out)
     h, sid, run = sbsession(t)
@@ -4130,7 +4291,7 @@ def sandbox_hostbash(t):
 @scenario(conf={"_tools": {"auto_resume": 0}, "_sandbox": {"mode": "off"}}, bound=60)
 def sandbox_off(t):
     """[sandbox] mode = off runs bash (builtin)'s programs unsandboxed."""
-    sbmac(t)
+    sbhost(t)
     out = t.host.join(t.base, "outside")
     t.host.mkdir(out)
     h, sid, run = sbsession(t)
@@ -4146,7 +4307,7 @@ def sandbox_required(t):
     """mode = required with no sandbox refuses bash (builtin)'s
     commands, saying why; a sandbox that fails to start fails the run
     (126), never running it unsandboxed, in auto too."""
-    sbmac(t)
+    backend = sbhost(t)
     builtinconf(t)
     h = t.headless(env={"PROSPERO_TEST_SANDBOX": "none"})
     try:
@@ -4166,7 +4327,7 @@ def sandbox_required(t):
     h = t.headless(env={"PROSPERO_TEST_SANDBOX": "fail"})
     try:
         sh = builtinon(h)
-        t.check(sh.get("sandbox", {}).get("backend") == "seatbelt", f"the shells reply: {sh}")
+        t.check(sh.get("sandbox", {}).get("backend") == backend, f"the shells reply: {sh}")
         sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
         got = bish(t, h, sid, "touch made; echo ran")["text"]
         t.check("ran" not in got and "the sandbox did not start" in got and

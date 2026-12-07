@@ -265,9 +265,10 @@ static b32 os_mkdirs(Os *os, Arena, Str path)
     return 1;
 }
 
-static Dirent *os_list(Os *os, Arena *a, Str path)
+static Dirent *os_list(Os *os, Arena *a, Str path, b32)
 {
     Dirent *head = 0;
+    path = path=="/" ? Str{} : path;  // the root's entries, "/x"
     for (VFile *f = os->files; f; f = f->next) {
         Str p = f->path;
         if (!f->exists || p.len<=path.len+1 || !startswith(p, path) ||
@@ -579,7 +580,7 @@ static b32 os_copyfile(Os *os, Arena scratch, Str from, Str to)
 }
 
 // $TMPDIR, else /tmp, as the test's environment has it.
-static SandboxProbe os_sandboxprobe(Os *, Arena *)
+static SandboxProbe os_sandboxprobe(Os *, Arena *, Str)
 {
     SandboxProbe r = {};
     r.why = "no sandbox in the tests";

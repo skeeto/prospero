@@ -4,6 +4,7 @@
 // this part is portable and needs no library, so the tests cover it.
 //
 //   prospero --bash [--root DIR] [--carry IN] [--state OUT] [--guard G] ARGS...
+//   prospero --bash --confined --state-fd N [--carry IN] --guard G ARGS...
 //   prospero --bash --term ARGS...
 //
 // ARGS are bash's own (-c CMD, -l), with $0 "bash". --root is the
@@ -14,6 +15,10 @@
 // (bashguard.cpp): the agent's runs have one. --term runs
 // the shell on the terminal it leads, a Terminal tab's (UB_TERMINAL,
 // POSIX): it carries nothing, so it takes none of the others.
+// --confined is the host again inside bwrap (Linux), which the outer
+// one applied (sandbox.cpp): it leaves its state through descriptor N,
+// open already, as the folder holding the state file is not writable
+// in there.
 //
 // The state file, NUL-separated: a version line, then key and value
 // pairs, pwd and cwd (logical and native, either empty), then, only
@@ -27,9 +32,11 @@ struct BashArgs {
     Str carry;
     Str state;
     Str guard;
-    Str err;   // why not ok
-    i32 rest;  // index of bash's arguments, after the options
+    Str err;      // why not ok
+    i32 rest;     // index of bash's arguments, after the options
+    i32 statefd;  // --state-fd, else -1
     b32 term;
+    b32 confined;
     b32 ok;
 };
 
@@ -37,10 +44,23 @@ struct BashArgs {
 static BashArgs bashargs(Str *args, i32 argc, i32 at)
 {
     BashArgs r = {};
+    r.statefd = -1;
     i32 i = at + 1;
     for (; i < argc; i++) {
         if (args[i] == "--term") {
             r.term = 1;
+            continue;
+        } else if (args[i] == "--confined") {
+            r.confined = 1;
+            continue;
+        } else if (args[i] == "--state-fd") {
+            Int fd = i+1<argc ? parseint(args[i+1]) : Int{};
+            if (!fd.ok || fd.val<3 || fd.val>1<<20) {
+                r.err = "--state-fd needs a descriptor past stdio";
+                return r;
+            }
+            r.statefd = (i32)fd.val;
+            i++;
             continue;
         }
         Str *dst = args[i]=="--root"  ? &r.root  :
@@ -54,8 +74,17 @@ static BashArgs bashargs(Str *args, i32 argc, i32 at)
         }
         *dst = args[++i];
     }
-    if (r.term && (r.root.len || r.carry.len || r.state.len || r.guard.len)) {
-        r.err = "--term takes no --root, --carry, --state or --guard";
+    if (r.term && (r.root.len || r.carry.len || r.state.len || r.guard.len ||
+                   r.confined || r.statefd>=0)) {
+        r.err = "--term takes no --root, --carry, --state, --guard, --confined or --state-fd";
+        return r;
+    }
+    if (r.confined && (!r.guard.len || r.state.len)) {
+        r.err = "--confined needs --guard, and takes --state-fd for --state";
+        return r;
+    }
+    if (r.statefd>=0 && (!r.confined || r.state.len)) {
+        r.err = "--state-fd goes with --confined, never --state";
         return r;
     }
     r.rest = i;

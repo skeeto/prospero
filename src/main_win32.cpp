@@ -893,7 +893,7 @@ static b32 os_mkdirs(Os *, Arena scratch, Str path)
     return statwide(s).type == STAT_DIR;
 }
 
-static Dirent *os_list(Os *, Arena *a, Str path)
+static Dirent *os_list(Os *, Arena *a, Str path, b32)
 {
     if (!path.len || hasnul(path)) {
         return 0;  // fail like opendir(""), not list \* (the drive root)
@@ -3948,7 +3948,7 @@ static Str os_scratchdir(Os *, Arena *a)
 }
 
 // No sandbox on Windows yet (Part D3)
-static SandboxProbe os_sandboxprobe(Os *, Arena *)
+static SandboxProbe os_sandboxprobe(Os *, Arena *, Str)
 {
     SandboxProbe r = {};
     r.why = "Windows has no sandbox for bash (builtin) yet";

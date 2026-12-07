@@ -73,6 +73,7 @@ struct Stat {
     i64 size;
     i64 mtime;  // Unix epoch milliseconds
     i32 type;
+    b32 exec;   // POSIX: a file any may execute (git runs only those)
 };
 
 struct Dirent {
@@ -81,6 +82,7 @@ struct Dirent {
     i64     size;
     i64     mtime;  // Unix epoch milliseconds
     b32     isdir;
+    b32     issock;  // only when asked for (os_list's sockets)
 };
 
 struct Listing {
@@ -143,7 +145,9 @@ static b32     os_writemode(Os *, Arena, Str path, Str data, i32 mode);
 // Create a directory and all its parents.
 static b32     os_mkdirs(Os *, Arena, Str path);
 // List a directory, excluding "." and "..", symlinks, and special files.
-static Dirent *os_list(Os *, Arena *, Str path);
+// Folders and regular files, and with sockets, unix sockets too (never
+// links, devices or pipes)
+static Dirent *os_list(Os *, Arena *, Str path, b32 sockets = 0);
 // List a directory for a person to pick from (path completion): as
 // os_list, but symlinks are what they name, a link to a directory one
 // too, only directories with dirs, and at most max entries, in no
@@ -522,9 +526,10 @@ static Str       os_scratchdir(Os *, Arena *);
 static Slice<Str> os_tempdirs(Os *, Arena *);
 // (M8) Whether bash (builtin)'s runs can be sandboxed here (sandbox.cpp),
 // and by what: the backend, a detail for the guard, or why not. macOS
-// asks Seatbelt in place; elsewhere, for now, none.
+// asks Seatbelt in place. Linux tries bubblewrap (bwrap, its path, else
+// the system's), running it on itself, else Landlock; Windows, none yet.
 struct SandboxProbe;
-static SandboxProbe os_sandboxprobe(Os *, Arena *);
+static SandboxProbe os_sandboxprobe(Os *, Arena *, Str bwrap);
 
 // (M1) GUI builds: wake the GUI loop from any thread, coalesced.
 static void    os_wake(Os *);

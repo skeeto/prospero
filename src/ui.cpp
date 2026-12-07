@@ -15459,7 +15459,16 @@ static void drawperms(Gui *g)
                             "change before its next step.");
     }
     // bash (builtin)'s programs, held by the OS sandbox to these rules
-    if (p->sandbox.len && p->sandbox!="off") {
+    if (p->sandbox == "landlock") {
+        // In place of bwrap: less held, which the user should know
+        Str line = concat(&a, "bash (builtin)'s programs run sandboxed by Landlock, which "
+                              "holds less than bubblewrap: git's config and hooks and "
+                              "denied paths inside the workspace are left to the guard, "
+                              "and the user's services stay reachable. ", p->sbwhy);
+        ImGui::PushStyleColor(ImGuiCol_Text, pal->amber);
+        ImGui::TextWrapped("%.*s", (int)line.len, (char *)line.data);
+        ImGui::PopStyleColor();
+    } else if (p->sandbox.len && p->sandbox!="off") {
         Str name = p->sandbox=="seatbelt" ? Str("Seatbelt") :
                    p->sandbox=="bwrap" ? Str("bubblewrap") :
                    p->sandbox=="landlock" ? Str("Landlock") : p->sandbox;
@@ -15469,6 +15478,12 @@ static void drawperms(Gui *g)
                           "or hooks; they read anything but denied paths and "
                           "Prospero's own state.");
         ImGui::TextDisabled("%.*s", (int)line.len, (char *)line.data);
+        if (p->sbwhy.len) {
+            // bwrap on an older kernel: what it leaves open
+            ImGui::PushStyleColor(ImGuiCol_Text, pal->amber);
+            ImGui::TextWrapped("%.*s", (int)p->sbwhy.len, (char *)p->sbwhy.data);
+            ImGui::PopStyleColor();
+        }
     } else if (p->sandbox == "off") {
         Str line = p->sbmode=="off"
                    ? Str("bash (builtin)'s programs are not sandboxed: [sandbox] mode = off.")

@@ -174,15 +174,66 @@ looked up with dlsym. A failure prints why and exits 126, never
 running unconfined. When sandboxed, `ub_config.spawn` refuses sudo,
 su and the like by name. A version-2 file reads as unsandboxed.
 
+On Linux, `sandboxbwrap` renders the plan as bwrap's mounts. Rules
+match last-wins, while mounts go deepest-wins, so it works from
+verdicts (read-write, read-only, hidden) at every rule's path, pin,
+socket and runtime entry, sorted by depth, and mounts only where the
+verdict differs from the nearest one above. A missing path is held
+only inside a writable mount: a strong deny as an empty read-only file
+or folder, git's hooks and info as folders; a missing socket never,
+and the rest (the user's denies, holes, git's files) is the hook's.
+The host re-execs itself under bwrap: it opens /proc/self/exe, writes
+"sandbox-pending" to the state file, blocks TERM, INT and HUP
+(blocked, so a stop during setup is not lost), and execs `bwrap ARGS
+-- /proc/self/fd/X --bash --confined --state-fd N [--carry F] --guard
+G ...` (arguments past 60000 bytes through `--args` and a memfd), in
+the environment the engine gave it, less the loader's variables
+(`LD_*`, `GCONV_PATH` and the like), so no carried export puts code
+into bwrap or the inner host before its fence. `--chdir` is the host's
+own directory, where a carried `cd` started it. The inner host, `--confined`, builds
+no plan; it puts on the fence (`llfence`: a Landlock domain scoping
+abstract sockets, or handling REFER, so /proc/PID/root of a process
+outside fails; or nothing when bwrap made a pid namespace), makes
+itself not dumpable (its /proc/PID/fd holds the state file, opened
+outside), applies the carry and the plan's TMPDIR again, clears the
+marker, and runs. An engine that finds the marker after a run
+says the sandbox did not start, and probes again. No
+`--die-with-parent`, `--new-session` or pid namespace by default:
+pids stay the host's, for `$$`, pkill and stops. If bwrap cannot
+exec, the host exits 126 with the marker left, never Landlock in
+place, which the engine would not know held less.
+
+`sandboxlandlock` walks the plan into Landlock rules: a folder whose
+verdict is the same throughout gets one rule; otherwise only READ_DIR
+(names show) and each entry is walked. Writes are taken apart only
+around the strong denies (the state directory, configuration and key
+files); weak ones (the user's denies, for reads too, holes, git's
+control files, peers, sockets) inside writable folders fall to the
+hook and are listed as gaps, since rules go by inode: a folder taken
+apart gives none to what is made in it later. The engine sums git's
+control files (`shgitsnap`: content and execute bits, of other
+worktrees' admin folders only their config) and compares after a run
+and at a background job's end, to say when a program changed git's
+config or hooks. At most 4096 rules, and 64 levels; past either a run
+is refused.
+
     $ build/prospero --sandbox-probe
     seatbelt
+    $ build/prospero --sandbox-probe        # Linux
+    bwrap /usr/bin/bwrap 0.11.1 fence=scope landlock=8
     $ build/prospero --sandbox-profile st/sessions/SID/out/shell.guard
 
 The engine asks `os_sandboxprobe` once, in place (macOS: Seatbelt's
-calls are there, and Prospero is not sandboxed already).
+calls are there, and Prospero is not sandboxed already; Linux: a
+trusted bwrap that runs `prospero --sandbox-selftest` inside it, else
+Landlock's ABI). On Linux `--sandbox-profile` prints bwrap's
+arguments one per line, or Landlock's rules and the gaps.
 `PROSPERO_TEST_SANDBOX` in the engine's environment steers it for the
 tests: `none` for no sandbox, `fail` for one whose every run fails to
-apply it (the guard's fail flag). Only the engine reads it.
+apply it (the guard's fail flag), `landlock[:ABI]` for Landlock in
+place of bwrap, `bwrap:pidns` for the pid namespace fence, and
+`bwrap:false` for a bwrap that ends before the run starts. Only the
+engine reads it.
 
 A build without the library prints that bash (builtin) is not in it,
 and exits 126, as does a run that fails to start (2 when out of

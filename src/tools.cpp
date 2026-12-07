@@ -4054,15 +4054,29 @@ static void shellboxnote(Buf *b, Str head, Str tail, ShellEnd *e)
         print(b, "\n[a program's own sandbox failed: none can start inside "
                  "Prospero's. Turn that program's off (as --no-sandbox, "
                  "--disable-sandbox), which leaves it inside Prospero's]");
-    } else if (has("Operation not permitted")) {
+    }
+    // The refusal as each backend's programs see it: Seatbelt's EPERM,
+    // a read-only bwrap mount's EROFS, Landlock's EACCES
+    Str refused = e->sandbox==1 ? Str("Operation not permitted") :  // SANDBOX_SEATBELT
+                  e->sandbox==2 ? Str("Read-only file system")   :  // SANDBOX_BWRAP
+                  e->sandbox==3 ? Str("Permission denied")       :  // SANDBOX_LANDLOCK
+                                  Str{};
+    if (e->code==126 && has("bash (builtin): the sandbox did not start")) {
+        return;
+    } else if (has("sandbox_apply") || has("sandbox_init") ||
+               has("Failed to move to new namespace") || has("No usable sandbox")) {
+        return;
+    } else if (refused.len && has(refused)) {
         if (e->sbtold) {
-            print(b, "\n[\"Operation not permitted\" may be the sandbox: "
-                     "write such a file with the file tools]");
+            print(b, "\n[\"");
+            print(b, refused);
+            print(b, "\" may be the sandbox: write such a file with the file tools]");
             return;
         }
         e->sbtold = 1;
-        print(b, "\n[\"Operation not permitted\" is likely the sandbox that "
-                 "bash (builtin)'s programs run in. ");
+        print(b, "\n[\"");
+        print(b, refused);
+        print(b, "\" is likely the sandbox that bash (builtin)'s programs run in. ");
         switch (e->sbmode) {
         case 1:  // BASHG_PLAN
             print(b, "In plan mode they write only the plan file, your scratch "

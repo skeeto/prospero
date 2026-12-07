@@ -121,10 +121,15 @@ static SbSpi sbspi()
     return r;
 }
 
-static SandboxProbe os_sandboxprobe(Os *, Arena *)
+#ifdef __linux__
+static SandboxProbe sbprobelinux(Os *, Arena *, Str);
+#endif
+
+static SandboxProbe os_sandboxprobe(Os *os, Arena *a, Str bwrap)
 {
     SandboxProbe r = {};
     #ifdef __APPLE__
+    (void)os; (void)a; (void)bwrap;
     SbSpi s = sbspi();
     if (!s.init) {
         r.why = "Seatbelt's sandbox_init_with_parameters is missing";
@@ -133,7 +138,10 @@ static SandboxProbe os_sandboxprobe(Os *, Arena *)
     } else {
         r.backend = SANDBOX_SEATBELT;
     }
+    #elif defined(__linux__)
+    r = sbprobelinux(os, a, bwrap);
     #else
+    (void)os; (void)a; (void)bwrap;
     r.why = "no sandbox for bash (builtin) on this system yet";
     #endif
     return r;
@@ -170,9 +178,14 @@ static Slice<Str> sbfirmlinks(Arena *a)
 
 // Confine this process, and all it will start, to the plan. Null on
 // success, else why not.
-static Str os_sandbox(Os *, Arena *a, SandboxPlan *p)
+#ifdef __linux__
+static Str sbapplylinux(Os *, Arena *, SandboxPlan *);
+#endif
+
+static Str os_sandbox(Os *os, Arena *a, SandboxPlan *p)
 {
     #ifdef __APPLE__
+    (void)os;
     if (p->backend != SANDBOX_SEATBELT) {
         return "this system's backend is Seatbelt";
     }
@@ -199,8 +212,10 @@ static Str os_sandbox(Os *, Arena *a, SandboxPlan *p)
         return why.len ? why : Str("Seatbelt refused the profile");
     }
     return {};
+    #elif defined(__linux__)
+    return sbapplylinux(os, a, p);
     #else
-    (void)a; (void)p;
+    (void)os; (void)a; (void)p;
     return "no sandbox for bash (builtin) on this system yet";
     #endif
 }
@@ -595,7 +610,7 @@ static b32 os_mkdirs(Os *, Arena scratch, Str path)
     return 1;
 }
 
-static Dirent *os_list(Os *, Arena *a, Str path)
+static Dirent *os_list(Os *, Arena *a, Str path, b32 sockets)
 {
     if (hasnul(path)) {
         return 0;
@@ -622,14 +637,16 @@ static Dirent *os_list(Os *, Arena *a, Str path)
         if (fstatat(fd, e->d_name, &st, AT_SYMLINK_NOFOLLOW)) {
             continue;
         }
-        if (!S_ISDIR(st.st_mode) && !S_ISREG(st.st_mode)) {
+        b32 sock = sockets && S_ISSOCK(st.st_mode);
+        if (!S_ISDIR(st.st_mode) && !S_ISREG(st.st_mode) && !sock) {
             continue;
         }
         Dirent *d = alloc<Dirent>(a);
-        d->name  = clone(a, name);
-        d->size  = (i64)st.st_size;
-        d->mtime = mtimems(&st);
-        d->isdir = S_ISDIR(st.st_mode);
+        d->name   = clone(a, name);
+        d->size   = (i64)st.st_size;
+        d->mtime  = mtimems(&st);
+        d->isdir  = S_ISDIR(st.st_mode);
+        d->issock = sock;
         d->next  = head;
         head = d;
     }
@@ -700,6 +717,7 @@ static Stat os_stat(Os *, Arena scratch, Str path)
     r.type  = S_ISREG(st.st_mode) ? STAT_FILE :
               S_ISDIR(st.st_mode) ? STAT_DIR  :
               STAT_OTHER;
+    r.exec  = S_ISREG(st.st_mode) && (st.st_mode & 0111);
     return r;
 }
 
@@ -5435,6 +5453,484 @@ static int bashonaccess(void *user, ub_access const *acc, char const **reason)
     return -UB_EACCES;
 }
 
+#ifdef __linux__
+// Linux: Landlock, by its system calls (no wrapper in every libc), and
+// bubblewrap, found and tried by the probe. sandbox.cpp renders both.
+#ifndef SYS_landlock_create_ruleset
+#  define SYS_landlock_create_ruleset 444
+#  define SYS_landlock_add_rule       445
+#  define SYS_landlock_restrict_self  446
+#endif
+
+struct LLAttr {
+    u64 fs;
+    u64 net;
+    u64 scoped;  // ABI 6; a kernel before takes it if zero
+};
+
+struct __attribute__((packed)) LLBeneath {
+    u64 allowed;
+    i32 fd;
+};
+
+static i32 llabi()
+{
+    long r = syscall(SYS_landlock_create_ruleset, (void *)0, (uz)0, (u32)1);
+    return r<0 ? 0 : (i32)r;
+}
+
+// Confine this process, and all it will start, by rules, with this the
+// only thread. A rule's path that is gone, a link, or a file with more
+// names than one (whose rights its other names would get) is left out;
+// a file keeps only a file's own rights.
+static Str llapply(Arena scratch, u64 handled, u64 scoped, Slice<SandboxLLRule> rules)
+{
+    LLAttr at = {handled, 0, scoped};
+    i32    rs = (i32)syscall(SYS_landlock_create_ruleset, &at, sizeof(at), (u32)0);
+    if (rs < 0) {
+        return "Landlock refused the ruleset";
+    }
+    for (iz i = 0; i < rules.len; i++) {
+        Arena t  = scratch;
+        i32   fd = open(cstr(&t, rules[i].path), O_PATH|O_NOFOLLOW|O_CLOEXEC);
+        if (fd < 0) {
+            continue;
+        }
+        struct stat st;
+        u64 acc = rules[i].access & handled;
+        if (fstat(fd, &st) || S_ISLNK(st.st_mode)) {
+            acc = 0;
+        } else if (S_ISREG(st.st_mode) ? st.st_nlink==1 : !S_ISDIR(st.st_mode)) {
+            acc &= LL_FILE;  // a socket, pipe or device too, by its own rights
+        } else if (!S_ISDIR(st.st_mode)) {
+            acc = 0;  // another link would carry these rights elsewhere
+        }
+        if (acc) {
+            LLBeneath b = {acc, fd};
+            if (syscall(SYS_landlock_add_rule, rs, 1, &b, (u32)0)) {  // PATH_BENEATH
+                close(fd);
+                close(rs);
+                return "Landlock refused a rule";
+            }
+        }
+        close(fd);
+    }
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) ||
+        syscall(SYS_landlock_restrict_self, rs, (u32)0)) {
+        close(rs);
+        return "Landlock would not apply";
+    }
+    close(rs);
+    return {};
+}
+
+// What the probe found, from the guard's detail: "PATH VERSION
+// fence=KIND landlock=ABI" for bwrap, "landlock=ABI" for Landlock.
+struct SbDetail {
+    Str bwrap;
+    Str fence;  // scope, refer or pidns
+    i32 abi;
+};
+
+static SbDetail sbdetail(Str d)
+{
+    SbDetail r = {};
+    while (d.len) {
+        Cut c = cut(d, ' ');
+        d = c.tail;
+        if (startswith(c.head, "/") && !r.bwrap.len) {
+            r.bwrap = c.head;
+        } else if (startswith(c.head, "fence=")) {
+            r.fence = cuthead(c.head, 6);
+        } else if (startswith(c.head, "landlock=")) {
+            Int n = parseint(cuthead(c.head, 9));
+            r.abi = n.ok && n.val>0 && n.val<1000 ? (i32)n.val : 0;
+        }
+    }
+    return r;
+}
+
+// Inside bwrap, the inner host's fence: a Landlock domain, which keeps
+// its programs from any process outside it (/proc/PID/root leads around
+// every mount), and from abstract sockets outside (ABI 6), or handling
+// only renames across folders before; with no Landlock at all, bwrap's
+// pid namespace stands in (fence=pidns), and nothing is needed here.
+static Str llfence(Arena scratch, Str fence)
+{
+    if (fence == "scope") {
+        return llapply(scratch, 0, LL_SCOPE_ABSTRACT, {});
+    } else if (fence == "refer") {
+        SandboxLLRule r = {"/", LL_REFER};
+        return llapply(scratch, LL_REFER, 0, {&r, 1, 1});
+    } else if (fence == "pidns") {
+        return {};
+    }
+    return "no fence for this kernel";
+}
+
+// Whether a bwrap may be trusted to confine: it and every folder above
+// it root's, and written by root alone. Never one found on PATH.
+static Str sbtrusted(Arena scratch, Str real)
+{
+    Str at = real;
+    for (i32 n = 0; n < 64; n++) {
+        Arena       t = scratch;
+        struct stat st;
+        if (lstat(cstr(&t, at), &st)) {
+            return "missing";
+        } else if (st.st_uid!=0 || (st.st_mode & 022)) {
+            return "not root's alone";
+        } else if (at.len<=1) {
+            return {};
+        }
+        iz k = at.len;
+        for (; k>1 && at[k-1]!='/'; k--) {}
+        at = takehead(at, k>1 ? k-1 : 1);
+    }
+    return "too deep";
+}
+
+// Run argv, its output and errors captured, for at most ms: its exit
+// status, or -1 if it would not start, died by a signal, or ran out of
+// time (then killed, with its group).
+static i32 sbrun(Arena *a, char const **argv, i32 ms, Str *out)
+{
+    *out = {};
+    i32 pipefd[2];
+    i32 null = open("/dev/null", O_RDWR|O_CLOEXEC);
+    if (null < 0) {
+        return -1;
+    } else if (!cloexecpipe(pipefd)) {
+        close(null);
+        return -1;
+    }
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_adddup2(&fa, null, 0);
+    posix_spawn_file_actions_adddup2(&fa, pipefd[1], 1);
+    posix_spawn_file_actions_adddup2(&fa, pipefd[1], 2);
+    posix_spawnattr_t attr;
+    childsignals(&attr, POSIX_SPAWN_SETPGROUP, 1);
+    posix_spawnattr_setpgroup(&attr, 0);
+    pid_t pid = 0;
+    i32   err = posix_spawn(&pid, argv[0], &fa, &attr, (char *const *)argv, environ);
+    posix_spawn_file_actions_destroy(&fa);
+    posix_spawnattr_destroy(&attr);
+    close(null);
+    close(pipefd[1]);
+    if (err || pid<=0) {
+        close(pipefd[0]);
+        return -1;
+    }
+    iz  cap = 1 << 14;
+    u8 *buf = alloc<u8>(a, cap);
+    iz  len = 0;
+    i64 by  = monotonic() + (i64)ms*1000;
+    for (;;) {
+        i64 now = monotonic();
+        struct pollfd p = {pipefd[0], POLLIN, 0};
+        if (now>=by || poll(&p, 1, (int)((by-now+999)/1000))<=0 || len==cap) {
+            break;
+        }
+        ssize_t r = read(pipefd[0], buf+len, (uz)(cap-len));
+        if (r < 0 && errno==EINTR) {
+            continue;
+        } else if (r <= 0) {
+            break;
+        }
+        len += r;
+    }
+    close(pipefd[0]);
+    *out = {buf, len};
+    i32 status = 0;
+    i32 reaped = 0;
+    while (!reaped && monotonic()<by) {
+        reaped = (i32)waitpid(pid, &status, WNOHANG);
+        reaped = reaped<0 && errno==EINTR ? 0 : reaped;
+        if (!reaped) {
+            poll(0, 0, 10);
+        }
+    }
+    if (!reaped) {
+        sendsignal(pid, SIGKILL, 1);  // its own group, its children too
+        sendsignal(pid, SIGKILL, 0);
+        while (waitpid(pid, 0, 0)<0 && errno==EINTR) {}
+        return -1;
+    }
+    return reaped>0 && WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+// The first line of a program's output, for a reason.
+static Str sbfirstline(Arena *a, Str s)
+{
+    s = cut(s, '\n').head;
+    return clone(a, takehead(s, s.len<160 ? s.len : 160));
+}
+
+static SandboxProbe sbprobelinux(Os *os, Arena *a, Str want)
+{
+    SandboxProbe r   = {};
+    i32          abi = llabi();
+    Str          exe = os_exepath(os, a);
+    Str          why = {};
+    want = trim(want);
+
+    // bwrap: the one [sandbox] bwrap names, else the system's
+    Str cands[] = {want, "/usr/bin/bwrap", "/bin/bwrap"};
+    Str bwrap   = {};
+    for (iz i = 0; i<countof(cands) && !bwrap.len; i++) {
+        if (!cands[i].len || (want.len && i>0)) {
+            continue;
+        }
+        Str real = os_realpath(os, a, cands[i]);
+        Str bad  = real.len ? sbtrusted(*a, real) : Str("missing");
+        if (bad.len) {
+            if (want.len || i==1) {
+                why = concat(a, concat(a, cands[i], ": "), bad);
+            }
+            continue;
+        }
+        bwrap = real;
+    }
+    if (!bwrap.len && !why.len) {
+        why = "bubblewrap is not installed (/usr/bin/bwrap)";
+    }
+
+    Str version = {};
+    if (bwrap.len && exe.len) {
+        Arena       t     = *a;
+        char const *ver[] = {cstr(&t, bwrap), "--version", 0};
+        Str         out   = {};
+        i32         st    = sbrun(&t, ver, 5000, &out);
+        Cut         c     = cut(trim(out), ' ');
+        if (st!=0 || c.head!="bubblewrap") {
+            why = "bubblewrap: no version";
+        } else {
+            version = clone(a, trim(c.tail));
+            Cut maj = cut(version, '.');
+            Cut min = cut(maj.tail, '.');
+            Int ma  = parseint(maj.head), mi = parseint(min.head);
+            if (!ma.ok || !mi.ok || (ma.val==0 && mi.val<5)) {
+                why = concat(a, concat(a, "bubblewrap ", version), " is older than 0.5");
+                version = {};
+            }
+        }
+    }
+    if (version.len) {
+        // On itself, as a run would: the base mounts, an empty /tmp, a
+        // masked file, and the fence inside
+        Str fence = abi>=6 ? Str("scope") : abi>=2 ? Str("refer") : Str("pidns");
+        Arena t = *a;
+        Slice<char const *> av = {};
+        auto add = [&](char const *s) { av = push(&t, av, s); };
+        add(cstr(&t, bwrap));
+        add("--ro-bind"); add("/"); add("/");
+        add("--dev-bind"); add("/dev"); add("/dev");
+        if (fence == "pidns") {
+            add("--unshare-pid"); add("--proc"); add("/proc");
+        } else {
+            add("--bind"); add("/proc"); add("/proc");
+        }
+        add("--tmpfs"); add("/tmp");
+        struct stat st;
+        b32 host = !stat("/etc/hostname", &st) && S_ISREG(st.st_mode);
+        if (host) {
+            add("--ro-bind"); add("/dev/null"); add("/etc/hostname");
+        }
+        add("--");
+        add(cstr(&t, exe));
+        add("--sandbox-selftest");
+        add(cstr(&t, fence));
+        add(host ? "hostname" : "-");
+        add(0);
+        Str out = {};
+        i32 rc  = sbrun(&t, av.data, 10000, &out);
+        if (rc==0 && trim(out)=="ok") {
+            r.backend = SANDBOX_BWRAP;
+            Buf b(a, 128);
+            print(&b, bwrap);
+            putbyte(&b, ' ');
+            print(&b, version);
+            print(&b, " fence=");
+            print(&b, fence);
+            print(&b, " landlock=");
+            print(&b, (i64)abi);
+            r.detail = finish(&b);
+            return r;
+        }
+        Str line = sbfirstline(a, trim(out));
+        why = concat(a, "bubblewrap failed on itself: ", line.len ? line : Str("no output"));
+    }
+
+    if (abi >= 2) {
+        r.backend = SANDBOX_LANDLOCK;
+        Buf b(a, 32);
+        print(&b, "landlock=");
+        print(&b, (i64)abi);
+        r.detail  = finish(&b);
+        r.why     = why;  // why not bwrap, for the notice
+        return r;
+    }
+    Str ll = abi ? Str("Landlock is older than ABI 2") : Str("Landlock is off in this kernel");
+    r.why = concat(a, concat(a, why, "; "), ll);
+    return r;
+}
+
+// Run this host again inside bwrap, confined by the plan's mounts:
+// never returns but to say why not. The inner host (--confined) gets
+// this executable by descriptor, as it is now, the state file by
+// descriptor too, as the folder holding it is not writable in there,
+// with a marker the inner host clears once its fence is on (so the
+// engine learns of a sandbox that never started), and TERM, INT and HUP
+// blocked, never lost while it starts: bwrap's own process outlives a
+// stop sent to the group, which the inner host passes on.
+static Str sbbwrap(Os *os, Arena *a, SandboxPlan *p, BashArgs *ba, i32 argc, char **argv,
+                   char const **envp, i32 statefd)
+{
+    SbDetail d = sbdetail(p->detail);
+    if (!d.bwrap.len) {
+        return "the guard names no bwrap";
+    }
+    i32 exe = open("/proc/self/exe", O_RDONLY);
+    if (exe < 0) {
+        return "cannot open /proc/self/exe";
+    }
+    auto num = [&](i64 v) {
+        Buf b(a, 24);
+        print(&b, v);
+        return cstr(a, finish(&b));
+    };
+    // The run starts where this host was started (a carried cd), not
+    // in the guard's working directory
+    char *here = alloc<char>(a, PATH_MAX);
+    if (getcwd(here, PATH_MAX)) {
+        p->cwd = Str{(u8 *)here, (iz)strlen(here)};
+    }
+    Slice<Str> gaps = {};
+    Slice<Str> args = sandboxbwrap(a, os, p, d.fence=="pidns", &gaps);
+    Slice<char const *> av = {};
+    av = push(a, av, (char const *)cstr(a, d.bwrap));
+    iz total = 0;
+    for (iz i = 0; i < args.len; i++) {
+        total += args[i].len + 1;
+    }
+    i32 memfd = -1;
+    if (total > 60000) {
+        // Past what a command line holds: bwrap reads them from a file
+        memfd = (i32)syscall(SYS_memfd_create, "bwrap-args", 0u);
+        if (memfd < 0) {
+            close(exe);
+            return "too many mounts for bwrap's command line";
+        }
+        for (iz i = 0; i < args.len; i++) {
+            writeall(memfd, args[i]);
+            writeall(memfd, Str{(u8 *)"", 1});
+        }
+        lseek(memfd, 0, SEEK_SET);
+        av = push(a, av, (char const *)"--args");
+        av = push(a, av, (char const *)num(memfd));
+    } else {
+        for (iz i = 0; i < args.len; i++) {
+            av = push(a, av, (char const *)cstr(a, args[i]));
+        }
+    }
+    av = push(a, av, (char const *)"--");
+    av = push(a, av, (char const *)cstr(a, concat(a, "/proc/self/fd/", bashcstr(num(exe)))));
+    av = push(a, av, (char const *)"--bash");
+    av = push(a, av, (char const *)"--confined");
+    if (statefd >= 0) {
+        av = push(a, av, (char const *)"--state-fd");
+        av = push(a, av, (char const *)num(statefd));
+    }
+    if (ba->carry.len) {
+        av = push(a, av, (char const *)"--carry");
+        av = push(a, av, (char const *)cstr(a, ba->carry));
+    }
+    av = push(a, av, (char const *)"--guard");
+    av = push(a, av, (char const *)cstr(a, ba->guard));
+    for (i32 i = ba->rest; i < argc; i++) {
+        av = push(a, av, (char const *)argv[i]);
+    }
+    av = push(a, av, (char const *)0);
+
+    if (statefd >= 0) {
+        fcntl(statefd, F_SETFD, 0);
+        if (ftruncate(statefd, 0)) {}
+        writeall(statefd, "sandbox-pending");
+    }
+    sigset_t stop, old;
+    sigemptyset(&stop);
+    sigaddset(&stop, SIGTERM);
+    sigaddset(&stop, SIGINT);
+    sigaddset(&stop, SIGHUP);
+    sigprocmask(SIG_BLOCK, &stop, &old);
+    execve(av[0], (char *const *)av.data, (char *const *)envp);
+    i32 err = errno;
+    sigprocmask(SIG_SETMASK, &old, 0);
+    if (statefd >= 0) {
+        fcntl(statefd, F_SETFD, FD_CLOEXEC);  // the marker stays
+    }
+    close(exe);
+    if (memfd >= 0) {
+        close(memfd);
+    }
+    char ebuf[128] = {};
+    return concat(a, "bwrap would not start: ",
+                  bashcstr(errtext(err, ebuf, strerror_r(err, ebuf, sizeof(ebuf)))));
+}
+
+// Landlock in place: bwrap's runs are confined from outside instead
+// (sbbwrap), and fall back to this only if bwrap would not start.
+static Str sbapplylinux(Os *os, Arena *a, SandboxPlan *p)
+{
+    if (p->backend != SANDBOX_LANDLOCK) {
+        return "this backend confines from outside";
+    }
+    SandboxLandlock ll = sandboxlandlock(a, os, p, sbdetail(p->detail).abi);
+    if (ll.err.len) {
+        return ll.err;
+    }
+    return llapply(*a, ll.handled, ll.scoped, ll.rules);
+}
+
+// `prospero --sandbox-selftest FENCE HOSTNAME`, the probe's run of
+// itself in bwrap: what bwrap was asked to do, done, and the fence on.
+[[noreturn]] static void sbselftest(i32 argc, char **argv)
+{
+    if (argc != 4) {
+        _exit(2);
+    }
+    DIR *d = opendir("/tmp");
+    if (!d) {
+        writeall(1, "no /tmp\n");
+        _exit(1);
+    }
+    for (struct dirent *e; (e = readdir(d));) {
+        if (__builtin_strcmp(e->d_name, ".") && __builtin_strcmp(e->d_name, "..")) {
+            writeall(1, "/tmp is not empty\n");
+            _exit(1);
+        }
+    }
+    closedir(d);
+    struct stat st;
+    if (!__builtin_strcmp(argv[3], "hostname") &&
+        (stat("/etc/hostname", &st) || S_ISREG(st.st_mode))) {
+        writeall(1, "a masked file shows through\n");
+        _exit(1);
+    }
+    static byte mem[1<<16];
+    Arena a = {mem, mem+sizeof(mem)};
+    Str   why = llfence(a, Str{(u8 *)argv[2], (iz)__builtin_strlen(argv[2])});
+    if (why.len) {
+        writeall(1, why);
+        writeall(1, "\n");
+        _exit(1);
+    }
+    writeall(1, "ok\n");
+    _exit(0);
+}
+#endif
+
 // The spawn hook, sandboxed: a program that changes privileges, which
 // no sandbox lets run (no setuid), refused by name with a reason that
 // says so, rather than the system's bare "Operation not permitted".
@@ -5599,6 +6095,25 @@ static void bashnever(int) {}
         }
     }
 
+    // What bwrap is started with: the environment as the engine gave it,
+    // never the run's carried exports, nor anything that has the loader
+    // put code into bwrap, or this host before its fence (LD_PRELOAD, a
+    // library in the workspace). The inner host applies the carry again.
+    Slice<Str> outer = {};
+    for (iz i = 0; i < env.len; i++) {
+        Str  name = cut(env[i], '=').head;
+        b32  bad  = startswith(name, "LD_");
+        Str  unsafe[] = {"GCONV_PATH", "GETCONF_DIR", "GLIBC_TUNABLES", "HOSTALIASES",
+                         "LOCALDOMAIN", "LOCPATH", "MALLOC_TRACE", "NIS_PATH", "NLSPATH",
+                         "RESOLV_HOST_CONF", "RES_OPTIONS"};
+        for (Str u : unsafe) {
+            bad |= name == u;
+        }
+        if (!bad) {
+            outer = push(&a, outer, env[i]);
+        }
+    }
+
     BashState carry = {};
     if (ba.carry.len) {
         carry = bashstatedecode(&a, bashslurp(&a, ba.carry));
@@ -5616,12 +6131,13 @@ static void bashnever(int) {}
     }
     // The sandbox's plan (sandbox.cpp), from the guard alone, never from
     // this environment, which carried exports steer. A TMPDIR programs
-    // could not write moves into scratch.
+    // could not write moves into scratch, in the inner host too (inside
+    // bwrap), which applied the carry again.
     SandboxPlan sp    = {};
     b32         boxed = guard.ok && guard.sandbox!=SANDBOX_OFF && !bashterm;
     if (boxed) {
         sp = sandboxplan(&a, &guard, 0);
-        for (iz i = 0; i < sp.mkdirs.len; i++) {
+        for (iz i = 0; !ba.confined && i < sp.mkdirs.len; i++) {
             os_mkdirs(&os, a, sp.mkdirs[i]);
         }
         Str tmp  = envget(env, "TMPDIR", 0);
@@ -5634,6 +6150,10 @@ static void bashnever(int) {}
     char const **envp = alloc<char const *>(&a, env.len+1);
     for (iz i = 0; i < env.len; i++) {
         envp[i] = cstr(&a, env[i]);
+    }
+    char const **outerp = alloc<char const *>(&a, outer.len+1);
+    for (iz i = 0; i < outer.len; i++) {
+        outerp[i] = cstr(&a, outer[i]);
     }
 
     i32 nargs = argc - ba.rest + 1;
@@ -5684,6 +6204,9 @@ static void bashnever(int) {}
     i32 statefd = -1;
     if (ba.state.len) {
         statefd = open(cstr(&a, ba.state), O_WRONLY|O_CREAT|O_CLOEXEC|O_NOFOLLOW, 0600);
+    } else if (ba.confined && ba.statefd>=0) {
+        statefd = ba.statefd;
+        fcntl(statefd, F_SETFD, FD_CLOEXEC);
     }
 
     // Confined from here on, with every program the run starts. Applied
@@ -5691,8 +6214,39 @@ static void bashnever(int) {}
     // A failure after a good probe means a bug or a crafted path: never
     // run unconfined, as only the engine chooses to (mode = off)
     if (boxed) {
-        Str why = guard.sbfail ? Str("the test asked it to fail (PROSPERO_TEST_SANDBOX)")
-                               : os_sandbox(&os, &a, &sp);
+        Str why = {};
+        if (guard.sbfail) {
+            why = "the test asked it to fail (PROSPERO_TEST_SANDBOX)";
+        } else if (ba.confined) {
+            // Inside bwrap, which the outer host started: the fence
+            #ifdef __linux__
+            why = llfence(a, sbdetail(guard.sbdetail).fence);
+            #else
+            why = "--confined is for Linux";
+            #endif
+        #ifdef __linux__
+        } else if (sp.backend == SANDBOX_BWRAP) {
+            // Returns only if bwrap would not start: the marker stays,
+            // so the engine says so and probes again (never Landlock
+            // here, which the engine would not know held less)
+            why = sbbwrap(&os, &a, &sp, &ba, argc, argv, outerp, statefd);
+        #endif
+        } else {
+            why = os_sandbox(&os, &a, &sp);
+        }
+        #ifdef __linux__
+        if (!why.len) {
+            // Programs share this host's uid and domain: not dumpable,
+            // its /proc/PID/fd (the state file, opened outside) is
+            // root's. Each program is dumpable again at its execve.
+            prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
+        }
+        #endif
+        if (!why.len && ba.confined && statefd>=0) {
+            // Started: the outer host's marker, gone
+            if (ftruncate(statefd, 0)) {}
+            lseek(statefd, 0, SEEK_SET);
+        }
         if (why.len) {
             writeall(2, "prospero: bash (builtin): the sandbox did not start: ");
             writeall(2, why);
@@ -5716,7 +6270,7 @@ static void bashnever(int) {}
     // The state for the next run, only from one that ended on its own:
     // the exports carried in with the run's own changes over them, when
     // it reported them (decisions.md, 2026-11-24)
-    if (ba.state.len && run.ended && status>=0 && !(status & UB_SIGNALED)) {
+    if (statefd>=0 && run.ended && status>=0 && !(status & UB_SIGNALED)) {
         BashState st = {};
         st.pwd = run.pwd;
         st.cwd = run.cwd;
@@ -5728,6 +6282,8 @@ static void bashnever(int) {}
         }
         Str data = bashstateencode(&a, &st);
         if (statefd >= 0) {
+            if (ftruncate(statefd, 0)) {}
+            lseek(statefd, 0, SEEK_SET);
             writeall(statefd, data);
         }
     }
@@ -5745,7 +6301,8 @@ static void bashnever(int) {}
 }
 #endif
 
-// `prospero --sandbox-probe`: what os_sandboxprobe finds, one line.
+// `prospero --sandbox-probe [BWRAP]`: what os_sandboxprobe finds, one
+// line, with [sandbox] bwrap's path if given.
 // `prospero --sandbox-profile GUARD`: the sandbox a run with that guard
 // file would get, as its backend renders it (sandbox.cpp). For tests
 // and debugging.
@@ -5759,7 +6316,8 @@ static void bashnever(int) {}
     }
     Arena a = newarena(reg);
     if (!__builtin_strcmp(argv[1], "--sandbox-probe")) {
-        SandboxProbe p = os_sandboxprobe(&os, &a);
+        Str bwrap = argc>2 ? Str{(u8 *)argv[2], (iz)__builtin_strlen(argv[2])} : Str{};
+        SandboxProbe p = os_sandboxprobe(&os, &a, bwrap);
         Buf b(&a, 256);
         print(&b, sandboxnames[p.backend]);
         if (p.detail.len) {
@@ -5793,6 +6351,45 @@ static void bashnever(int) {}
     Str         out = {};
     #ifdef __APPLE__
     out = sandboxsbpl(&a, &p, sbfirmlinks(&a), &err);
+    #elif defined(__linux__)
+    Buf b(&a, 1<<12);
+    if (p.backend == SANDBOX_BWRAP) {
+        Slice<Str> gaps = {};
+        Slice<Str> args = sandboxbwrap(&a, &os, &p, sbdetail(p.detail).fence=="pidns", &gaps);
+        for (iz i = 0; i < args.len; i++) {
+            print(&b, args[i]);
+            putbyte(&b, '\n');
+        }
+        for (iz i = 0; i < gaps.len; i++) {
+            print(&b, "# held by the hook alone: ");
+            print(&b, gaps[i]);
+            putbyte(&b, '\n');
+        }
+    } else if (p.backend == SANDBOX_LANDLOCK) {
+        SandboxLandlock ll = sandboxlandlock(&a, &os, &p, sbdetail(p.detail).abi);
+        err = ll.err;
+        if (!err.len) {
+            print(&b, "handled ");
+            print(&b, (i64)ll.handled);
+            print(&b, " scoped ");
+            print(&b, (i64)ll.scoped);
+            putbyte(&b, '\n');
+            for (iz i = 0; i < ll.rules.len; i++) {
+                print(&b, (i64)ll.rules[i].access);
+                putbyte(&b, ' ');
+                print(&b, ll.rules[i].path);
+                putbyte(&b, '\n');
+            }
+            for (iz i = 0; i < ll.gaps.len; i++) {
+                print(&b, "# held by the hook alone: ");
+                print(&b, ll.gaps[i]);
+                putbyte(&b, '\n');
+            }
+        }
+    } else {
+        err = "not this system's backend";
+    }
+    out = err.len ? Str{} : finish(&b);
     #else
     (void)p;
     err = "no renderer for this system's backend yet";
@@ -5813,6 +6410,10 @@ int main(int argc, char **argv)
         reap(argc, argv);
     } else if (argc>1 && !__builtin_strcmp(argv[1], "--bash")) {
         bashhost(argc, argv);
+    #ifdef __linux__
+    } else if (argc>1 && !__builtin_strcmp(argv[1], "--sandbox-selftest")) {
+        sbselftest(argc, argv);
+    #endif
     } else if (argc>1 && (!__builtin_strcmp(argv[1], "--sandbox-probe") ||
                           !__builtin_strcmp(argv[1], "--sandbox-profile"))) {
         sandboxmain(argc, argv);

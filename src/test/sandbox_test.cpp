@@ -329,4 +329,200 @@ static void test_sandbox(Test *t)
         SandboxPlan small = sandboxplan(a, &bg, 0);
         expect(t, "sandbox prune grants", istr(a, big.writes.len==small.writes.len), "1");
     }
+
+    // Linux: what bwrap's mounts and Landlock's rules let programs do,
+    // emulated, agrees with the plan on every path there is
+    os_mkdirs(os, *a, "/tmp/prospero-501-x");
+    os_write(os, *a, "/w/sec/x", "s");
+    os_write(os, *a, "/w/sec/open/x", "o");
+    os_write(os, *a, "/w/wt/x", "w");
+    os_write(os, *a, "/tmp/p/other/x", "o");
+    os_write(os, *a, "/cache/x", "c");
+    os_write(os, *a, "/grant/x", "g");
+    os_write(os, *a, "/rgrant/x", "r");
+    os_write(os, *a, "/out/x", "o");
+    os_write(os, *a, "/w/.git/hooks/pre-commit", "h");
+    os_mkdirs(os, *a, "/run/user/501");
+    os_mkdirs(os, *a, "/run/user/501/gnupg");
+    os_write(os, *a, "/run/user/501/bus", "b");
+    for (i32 m = 0; m < 3; m++) {
+        BashGuard mg = bg;
+        mg.mode     = modes[m];
+        mg.sandbox  = SANDBOX_BWRAP;
+        mg.sbdetail = "/usr/bin/bwrap 0.11.1 fence=scope landlock=8";
+        mg.runtime  = push(a, mg.runtime, BashGuardPath{"/run/user/501", GUARDP_RUNDIR});
+        mg.runtime  = push(a, mg.runtime, BashGuardPath{"/run/user/501/gnupg", GUARDP_KEEP});
+        // A service's socket folder that isn't there: no mount point,
+        // which bwrap could not make under a read-only mount, and would
+        // leave behind under a writable one
+        mg.sockets  = push(a, mg.sockets, BashGuardPath{"/home/.colima", GUARDP_DIR});
+        // A config include not there yet, in the workspace: held, as an
+        // empty file, so no program makes it
+        mg.config   = push(a, mg.config, Str("/w/inc.ini"));
+        SandboxPlan p = sandboxplan(a, &mg, 0);
+        Slice<Str> gaps = {};
+        Slice<Str> args = sandboxbwrap(a, os, &p, 0, &gaps);
+
+        // The mounts, as bwrap makes them: a later one at a path covers
+        // all at or below it, which then would be lost (buried)
+        struct EmMount { Str path; i32 state; };
+        Slice<EmMount> ms = {};
+        i32 buried = 0;
+        auto mount = [&](Str at, i32 st) {
+            iz k = 0;
+            for (iz i = 0; i < ms.len; i++) {
+                if (within(at, ms[i].path, 0)) {
+                    buried += ms[i].path != at && at != "/";
+                } else {
+                    ms[k++] = ms[i];
+                }
+            }
+            ms.len = k;
+            ms = push(a, ms, EmMount{at, st});
+        };
+        Str chdir = {};
+        for (iz i = 0; i < args.len; i++) {
+            Str op = args[i];
+            if (op=="--bind" || op=="--dev-bind") {
+                mount(args[i+2], SBM_RW);
+                i += 2;
+            } else if (op == "--ro-bind") {
+                mount(args[i+2], args[i+1]=="/dev/null" ? SBM_HIDE : SBM_RO);
+                i += 2;
+            } else if (op == "--tmpfs") {
+                mount(args[++i], SBM_HIDE);
+            } else if (op == "--proc") {
+                mount(args[++i], SBM_RW);
+            } else if (op=="--remount-ro" || op=="--perms" || op=="--dir") {
+                i++;
+            } else if (op == "--chdir") {
+                chdir = args[++i];
+            }
+        }
+        auto em = [&](Str q) {
+            iz best = -1;
+            for (iz i = 0; i < ms.len; i++) {
+                if (within(ms[i].path, q, 0) &&
+                    (best<0 || ms[i].path.len>ms[best].path.len)) {
+                    best = i;
+                }
+            }
+            return best<0 ? -1 : ms[best].state;
+        };
+        Str name = concat(a, "sandbox bwrap ", mnames[m]);
+        b32 absent = 1;
+        for (iz i = 0; i < args.len; i++) {
+            absent = absent && args[i]!="/home/.colima";
+        }
+        expect(t, concat(a, name, " missing socket"), istr(a, absent), "1");
+        b32 held = 0;
+        for (iz i = 2; i < args.len; i++) {
+            held |= args[i]=="/w/inc.ini" && args[i-1]=="/dev/null" && args[i-2]=="--ro-bind";
+        }
+        expect(t, concat(a, name, " missing config held"), istr(a, held || m!=0), "1");  // Build: /w writable
+        expect(t, concat(a, name, " buried"), istr(a, buried), "0");
+        expect(t, concat(a, name, " chdir"), chdir, "/w");
+        expect(t, concat(a, name, " socket hidden"), istr(a, em("/state/run/x")), istr(a, SBM_HIDE));
+        expect(t, concat(a, name, " prefix hidden"),
+               istr(a, em("/tmp/prospero-501-x/s")), istr(a, SBM_HIDE));
+        expect(t, concat(a, name, " rundir hidden"),
+               istr(a, em("/run/user/501/bus")), istr(a, SBM_HIDE));
+        expect(t, concat(a, name, " rundir keeps"),
+               istr(a, em("/run/user/501/gnupg/S.gpg-agent")), istr(a, m==2 ? SBM_RW : SBM_RO));
+        Str bad = {};
+        for (VFile *f = os->files; f && !bad.len; f = f->next) {
+            Str q = f->path;
+            if (!f->exists || within("/run/user/501", q, 0) || within("/state/run", q, 0) ||
+                startswith(q, "/tmp/prospero-")) {
+                continue;
+            }
+            i32 want = sbmstate(&p, *a, q, f->isdir);
+            i32 got  = em(f->isdir ? join(a, q, "\x01") : q);
+            if (want != got) {
+                bad = concat(a, concat(a, q, " "), concat(a, istr(a, got), concat(a, " want ", istr(a, want))));
+            }
+        }
+        expect(t, concat(a, name, " agrees"), bad, "");
+
+        // Landlock, its rights passing down from where they are given
+        SandboxLandlock ll = sandboxlandlock(a, os, &p, 8);
+        Str lname = concat(a, "sandbox landlock ", mnames[m]);
+        expect(t, concat(a, lname, " err"), ll.err, "");
+        // The workspace, which programs write, is not taken apart for
+        // the user's deny inside it (its new files would read denied)
+        b32 split = 0;
+        for (iz i = 0; i < ll.rules.len; i++) {
+            split |= ll.rules[i].path=="/w" && ll.rules[i].access==LL_READ_DIR;
+        }
+        expect(t, concat(a, lname, " workspace whole"), istr(a, split && m==0), "0");
+        auto rights = [&](Str q, b32 file) {
+            u64 r = 0;
+            for (iz i = 0; i < ll.rules.len; i++) {
+                if (within(ll.rules[i].path, q, 0)) {
+                    u64 acc = ll.rules[i].access;
+                    if (ll.rules[i].path == q && file) {
+                        acc &= LL_FILE;
+                    }
+                    r |= acc;
+                }
+            }
+            return r | ~ll.handled;  // what it handles not, it allows
+        };
+        Str lbad = {};
+        for (VFile *f = os->files; f && !lbad.len; f = f->next) {
+            Str q = f->path;
+            if (!f->exists || within("/run/user/501", q, 0) || startswith(q, "/tmp/prospero-") ||
+                within("/proc", q, 0)) {
+                continue;
+            }
+            u64 r = rights(q, !f->isdir);
+            if (f->isdir) {
+                // Never more than the plan: making a file where it has
+                // programs write not (the walk gives less, around denies)
+                if (m!=2 && (r & LL_MAKE_REG) && sbmstate(&p, *a, q, 1, 0)!=SBM_RW) {
+                    lbad = concat(a, "makes in ", q);
+                }
+                continue;
+            }
+            b32 gap = 0;  // the hook's (weak denies where programs write)
+            for (iz i = 0; i < ll.gaps.len; i++) {
+                gap |= within(ll.gaps[i], q, 0);
+            }
+            if (gap) {
+                continue;
+            }
+            b32 wantr = sbmstate(&p, *a, q, 0) != SBM_HIDE;
+            b32 wantw = sbmstate(&p, *a, q, 0, 0) == SBM_RW;
+            if (!!(r & LL_READ_FILE) != wantr) {
+                lbad = concat(a, "reads ", q);
+            } else if (m!=2 && !!(r & LL_WRITE_FILE) != wantw) {  // Bypass: reads alone
+                lbad = concat(a, "writes ", q);
+            }
+        }
+        expect(t, concat(a, lname, " agrees"), lbad, "");
+        if (m == 0) {
+            // What the hook alone holds under Landlock: git's, the hole,
+            // the user's deny
+            b32 git = 0, hole = 0, deny = 0;
+            for (iz i = 0; i < ll.gaps.len; i++) {
+                git  |= ll.gaps[i] == "/w/.git/config";
+                hole |= ll.gaps[i] == "/w/wt";
+                deny |= ll.gaps[i] == "/w/sec";
+            }
+            expect(t, "sandbox landlock gaps", istr(a, git && hole && deny), "1");
+            // ... but never the state, nor the configuration
+            b32 strong = 0;
+            for (iz i = 0; i < ll.rules.len; i++) {
+                u64 w = ll.rules[i].access & (LL_WRITE_FILE|LL_MAKE_REG);
+                strong |= w && (within(ll.rules[i].path, "/state/other", 0) ||
+                                within(ll.rules[i].path, "/cfg/prospero.ini", 0));
+            }
+            expect(t, "sandbox landlock holds the state", istr(a, strong), "0");
+            expect(t, "sandbox landlock scope", istr(a, ll.scoped), istr(a, LL_SCOPE_ABSTRACT));
+            SandboxLandlock old = sandboxlandlock(a, os, &p, 2);
+            expect(t, "sandbox landlock abi 2", istr(a, !old.scoped && !(old.handled & LL_TRUNCATE)), "1");
+            expect(t, "sandbox landlock abi 1", sandboxlandlock(a, os, &p, 1).err,
+                   "Landlock is older than ABI 2");
+        }
+    }
 }

@@ -47,11 +47,29 @@ static void test_bashstate(Test *t)
         Str termcarry[] = {"prospero", "--bash", "--term", "--carry", "in.state"};
         r = bashargs(termcarry, countof(termcarry), 1);
         expect(t, "args term carry", istr(a, r.ok), "0");
-        expect(t, "args term carry err", r.err, "--term takes no --root, --carry, --state or --guard");
+        expect(t, "args term carry err", r.err,
+               "--term takes no --root, --carry, --state, --guard, --confined or --state-fd");
 
         Str statelate[] = {"prospero", "--bash", "--state", "o", "--term"};
         r = bashargs(statelate, countof(statelate), 1);
         expect(t, "args state term", istr(a, r.ok), "0");
+
+        // The host again inside bwrap
+        Str conf[] = {"prospero", "--bash", "--confined", "--state-fd", "5",
+                      "--carry", "in", "--guard", "g", "-c", "ls"};
+        r = bashargs(conf, countof(conf), 1);
+        expect(t, "args confined", istr(a, r.ok && r.confined && r.statefd==5 && r.rest==9), "1");
+        Str noguard[] = {"prospero", "--bash", "--confined", "--state-fd", "5", "-c", "ls"};
+        expect(t, "args confined no guard", istr(a, bashargs(noguard, countof(noguard), 1).ok), "0");
+        Str fdalone[] = {"prospero", "--bash", "--state-fd", "5", "--guard", "g", "-c", "ls"};
+        expect(t, "args state-fd alone", istr(a, bashargs(fdalone, countof(fdalone), 1).ok), "0");
+        Str fdlow[] = {"prospero", "--bash", "--confined", "--state-fd", "2", "--guard", "g"};
+        expect(t, "args state-fd stdio", istr(a, bashargs(fdlow, countof(fdlow), 1).ok), "0");
+        Str fdboth[] = {"prospero", "--bash", "--confined", "--state-fd", "5", "--state", "s",
+                        "--guard", "g"};
+        expect(t, "args state-fd and state", istr(a, bashargs(fdboth, countof(fdboth), 1).ok), "0");
+        Str termconf[] = {"prospero", "--bash", "--term", "--confined"};
+        expect(t, "args term confined", istr(a, bashargs(termconf, countof(termconf), 1).ok), "0");
     }
 
     // Round trips

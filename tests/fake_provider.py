@@ -574,6 +574,10 @@ sc_sandbox_modes = sc_builtin_say
 sc_sandbox_hostbash = sc_builtin_say
 sc_sandbox_off = sc_builtin_say
 sc_sandbox_required = sc_builtin_say
+sc_sandbox_proc = sc_builtin_say
+sc_sandbox_systemd = sc_builtin_say
+sc_sandbox_landlock = sc_builtin_say
+sc_sandbox_nostart = sc_builtin_say
 
 
 def sc_builtin_compact(model, n, req):

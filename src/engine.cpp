@@ -814,6 +814,8 @@ struct Session {
     i32          shbox;     // the last guard file's sandbox (SANDBOX_*)
     i32          shboxmode; //   and mode (BASHG_*)
     b32          sbtold;    // told what the sandbox lets programs write
+    Slice<Str>   shgitkeep; // git's control files, which the Linux backends
+    Slice<u64>   shgitsum;  //   leave to the hook, summed before a run
     Str          movedfrom; // the folder of the session it forked from into
                             // this one's (fork {cwd}), else null
     b32          wtfresh;   // its worktree made since its guard was built
@@ -1255,6 +1257,7 @@ struct Engine {
     Slice<Str>  tempdirs; // the system's (os_tempdirs), for [guard] temp
     SandboxProbe sbprobe; // bash (builtin)'s sandbox (sandboxprobe)
     b32         sbprobed;
+    Str         sbbwrap;   // [sandbox] bwrap, as the probe had it
     b32         sbtestfail; // PROSPERO_TEST_SANDBOX=fail
     Str         scratchbase;  // os_scratchdir, null until made
     Lister     *listers;  // models commands at work
@@ -7590,23 +7593,74 @@ static i32 sandboxmode(Engine *e)
     return m=="off" ? SBMODE_OFF : m=="required" ? SBMODE_REQUIRED : SBMODE_AUTO;
 }
 
-// What the system offers (os_sandboxprobe), asked once. The tests steer
-// it with PROSPERO_TEST_SANDBOX in the engine's environment: none for no
-// sandbox, fail for one whose every run fails to apply it. Only the
-// engine reads that, never a run, whose environment carried exports set.
+// What the system offers (os_sandboxprobe), asked once, and again after
+// a sandbox that did not start, or when [sandbox] bwrap changes. The tests steer it with
+// PROSPERO_TEST_SANDBOX in the engine's environment: none for no
+// sandbox, fail for one whose every run fails to apply it, and on Linux
+// landlock[:ABI] for Landlock in place of bwrap, bwrap:pidns for bwrap
+// fenced by a pid namespace, bwrap:false for a bwrap that ends before
+// the run starts. Only the engine reads that, never a run,
+// whose environment carried exports set.
 static SandboxProbe *sandboxprobe(Engine *e)
 {
-    if (!e->sbprobed) {
+    Str bwrap = trim(cfgget(e->cfg, "sandbox", "", "bwrap", 0));
+    if (!e->sbprobed || bwrap!=e->sbbwrap) {
         e->sbprobed = 1;
-        e->sbprobe  = os_sandboxprobe(e->os, &e->perm);
+        e->sbbwrap  = clone(&e->perm, bwrap);
+        e->sbprobe  = os_sandboxprobe(e->os, &e->perm, e->sbbwrap);
         Str test = envget(e->env, "PROSPERO_TEST_SANDBOX", HOST_WINDOWS);
         if (test == "none") {
             e->sbprobe     = {};
             e->sbprobe.why = "PROSPERO_TEST_SANDBOX=none";
         }
         e->sbtestfail = test == "fail";
+        Str abi = {};
+        for (Str d = e->sbprobe.detail; d.len;) {
+            Cut c = cut(d, ' ');
+            d = c.tail;
+            if (startswith(c.head, "landlock=")) {
+                abi = cuthead(c.head, 9);
+            }
+        }
+        b32 ll2 = abi.len && abi!="0" && abi!="1";  // ABI 2 or later
+        if (startswith(test, "landlock") && ll2) {
+            Cut want = cut(test, ':');
+            e->sbprobe.backend = SANDBOX_LANDLOCK;
+            e->sbprobe.detail  = concat(&e->perm, "landlock=", want.ok ? want.tail : abi);
+            e->sbprobe.why     = "PROSPERO_TEST_SANDBOX=landlock";
+        } else if ((test=="bwrap:pidns" || test=="bwrap:false") &&
+                   e->sbprobe.backend==SANDBOX_BWRAP) {
+            // A pid namespace for the fence; or bwrap as /bin/false, which
+            // ends before the run inside it starts
+            Str d = e->sbprobe.detail;
+            Buf b(&e->perm, d.len+16);
+            for (b32 first = 1; d.len; first = 0) {
+                Cut c = cut(d, ' ');
+                d = c.tail;
+                print(&b, test=="bwrap:pidns" && startswith(c.head, "fence=") ? Str("fence=pidns") :
+                          test=="bwrap:false" && first ? Str("/bin/false") : c.head);
+                if (d.len) putbyte(&b, ' ');
+            }
+            e->sbprobe.detail = finish(&b);
+        }
     }
     return &e->sbprobe;
+}
+
+// What a backend's probe leaves out, or why there is none: for the
+// shells reply and the Permissions pane. bwrap's fence on a kernel
+// before 6.12 (Landlock ABI 6) cannot scope abstract unix sockets,
+// where X11 and some session buses listen.
+static Str sandboxwhy(SandboxProbe *p)
+{
+    if (p->backend==SANDBOX_OFF || p->backend==SANDBOX_LANDLOCK) {
+        return p->why;  // none, or why not bwrap
+    }
+    if (p->backend==SANDBOX_BWRAP && !contains(p->detail, "fence=scope")) {
+        return "This kernel (before 6.12) leaves abstract sockets open, so the "
+               "display (X11) and a session bus may stay reachable.";
+    }
+    return {};
 }
 
 // The backend bash (builtin)'s runs get now, or SANDBOX_OFF.
@@ -7772,6 +7826,63 @@ static Slice<BashGuardPath> sandboxsockets(Engine *e, Arena *a)
     return r;
 }
 
+// Linux: XDG_RUNTIME_DIR, which bwrap hides (the D-Bus session bus and
+// systemd's sockets live there, and through them systemd-run starts
+// programs outside any sandbox), but for the SSH and GPG agents and what
+// [sandbox] services names, which stay.
+static Slice<BashGuardPath> sandboxruntime(Engine *e, Arena *a)
+{
+    Slice<BashGuardPath> r = {};
+    #ifdef __linux__
+    Str rundir = sbreal(e, a, envget(e->env, "XDG_RUNTIME_DIR", 0));
+    if (!rundir.len || os_stat(e->os, *a, rundir).type!=STAT_DIR) {
+        return r;
+    }
+    r = push(a, r, BashGuardPath{rundir, GUARDP_RUNDIR});
+    Str  svc  = cfgget(e->cfg, "sandbox", "", "services", 0);
+    auto keep = [&](Str path) {
+        Str real = sbreal(e, a, path);
+        if (real.len && real!=rundir && within(rundir, real, 0) &&
+            os_stat(e->os, *a, real).type!=STAT_MISSING) {
+            r = push(a, r, BashGuardPath{real, GUARDP_KEEP});
+        }
+    };
+    auto named = [&](Str prefix) {
+        for (Dirent *d = os_list(e->os, a, rundir, 1); d; d = d->next) {
+            if (startswith(d->name, prefix)) {
+                keep(join(a, rundir, d->name));
+            }
+        }
+    };
+    keep(join(a, rundir, "gnupg"));
+    keep(envget(e->env, "SSH_AUTH_SOCK", 0));
+    if (cfghasword(svc, "dbus")) {
+        keep(join(a, rundir, "bus"));
+    }
+    if (cfghasword(svc, "display")) {
+        Str wl = envget(e->env, "WAYLAND_DISPLAY", 0);
+        if (wl.len) {
+            keep(startswith(wl, "/") ? wl : join(a, rundir, wl));
+        }
+    }
+    if (cfghasword(svc, "docker")) {
+        keep(join(a, rundir, "docker.sock"));
+        keep(join(a, rundir, "podman"));
+    }
+    if (cfghasword(svc, "tmux")) {
+        keep(join(a, rundir, "zellij"));
+    }
+    if (cfghasword(svc, "editors")) {
+        named("vscode-ipc-");
+        named("nvim.");
+        keep(join(a, rundir, "emacs"));
+    }
+    #else
+    (void)e; (void)a;
+    #endif
+    return r;
+}
+
 // git's control files for the repository holding dir, which git runs
 // unsandboxed (hooks, config), and a linked worktree's git dir, which
 // sandboxed programs may write when it is Prospero's own worktree, or
@@ -7909,11 +8020,122 @@ static void sandboxguard(Session *s, Arena *a, BashGuard *bg, i32 sb)
     }
     bg->caches  = sandboxcaches(e, a);
     bg->sockets = sandboxsockets(e, a);
+    bg->runtime = sandboxruntime(e, a);
     if (s->scratch.len) {
         Str base = parentdir(normpath(a, s->scratch, ".", HOST_WINDOWS));
         bg->peers = base.len ? sbreal(e, a, base) : Str{};
     }
     sandboxgits(s, a, bg);
+}
+
+static i32 jobsrunning(Session *);
+
+// git's control files, as they are: a sum of what each holds and
+// whether it may run (never its time: git touches worktrees/NAME/gitdir
+// as it uses that worktree); a folder by its entries, any order. Of
+// another worktree's admin folder (worktrees/NAME), only what git reads
+// as configuration, not its index and refs, which its own git changes.
+static u64 shgitsum(Os *os, Arena scratch, Str path)
+{
+    u64  h   = 0;
+    auto mix = [&](u64 x, Str d) {
+        x ^= 0x9e3779b97f4a7c15u;
+        for (iz i = 0; i < d.len; i++) {
+            x = (x ^ d[i]) * 0x100000001b3u;
+        }
+        return x;
+    };
+    auto file = [&](Arena t, Str p, Stat st) {
+        Read rd = os_read(os, &t, p, 1<<20);
+        return mix((u64)st.size*4 + (u64)st.exec*2 + 1, rd.data);
+    };
+    Stat st = os_stat(os, scratch, path);
+    if (st.type == STAT_FILE) {
+        h = file(scratch, path, st);
+    } else if (st.type == STAT_DIR) {
+        h = 2;
+        Str up = parentdir(path);
+        if (endswith(up, "/worktrees")) {
+            Str names[] = {"config.worktree", "commondir", "gitdir"};
+            for (Str n : names) {
+                Str  p = join(&scratch, path, n);
+                Stat f = os_stat(os, scratch, p);
+                h += mix(f.type==STAT_FILE ? file(scratch, p, f) : 3, n);
+            }
+            return h;
+        }
+        for (Dirent *d = os_list(os, &scratch, path); d; d = d->next) {
+            Arena t = scratch;
+            Str   p = join(&t, path, d->name);
+            u64   x = d->isdir ? 5 : file(t, p, os_stat(os, t, p));
+            h += mix(x, d->name);
+        }
+    }
+    return h;
+}
+
+// Linux: what a run's programs might change unseen, as neither backend
+// holds it all (Landlock leaves git's files to the hook, bwrap a missing
+// one), summed now for shgitcheck after the run.
+static void shgitsnap(Session *s, Arena *a, BashGuard *bg)
+{
+    Engine *e  = s->e;
+    b32     same = s->shgitkeep.len == bg->gitkeep.len;
+    for (iz i = 0; same && i < bg->gitkeep.len; i++) {
+        same = s->shgitkeep[i] == bg->gitkeep[i].path;
+    }
+    if (!same) {
+        s->shgitkeep = {};
+        s->shgitsum  = {};
+        for (iz i = 0; i < bg->gitkeep.len; i++) {
+            s->shgitkeep = push(&s->perm, s->shgitkeep, clone(&s->perm, bg->gitkeep[i].path));
+            s->shgitsum  = push(&s->perm, s->shgitsum, (u64)0);
+        }
+    }
+    // While a background job runs, a change since the last look may be
+    // its: left for the check after this run (shgitcheck), or the job's
+    // notice. Else it was the user's, or a job's already said.
+    b32 jobs = jobsrunning(s) > 0;
+    for (iz i = 0; i < s->shgitkeep.len; i++) {
+        u64 now = shgitsum(e->os, *a, s->shgitkeep[i]);
+        if (!same || !jobs || s->shgitsum[i]==now) {
+            s->shgitsum[i] = now;
+        }
+    }
+}
+
+// Which of git's control files programs changed since the sums, as git
+// would run them outside any sandbox: a note, or none. Those said are
+// summed again, to be said once.
+static Str shgitchanged(Session *s, Arena *a)
+{
+    Buf b(a, 256);
+    iz  n = 0;
+    for (iz i = 0; i < s->shgitkeep.len; i++) {
+        u64 now = shgitsum(s->e->os, *a, s->shgitkeep[i]);
+        if (now != s->shgitsum[i]) {
+            s->shgitsum[i] = now;
+            print(&b, n++ ? Str(", ") : Str("[a program changed "));
+            print(&b, s->shgitkeep[i]);
+        }
+    }
+    if (!n) {
+        return {};
+    }
+    print(&b, ", which git runs outside any sandbox and this system's cannot hold: "
+              "tell the user, and look at it before running git]");
+    return finish(&b);
+}
+
+// After a run: what shgitchanged finds, in its result.
+static void shgitcheck(Session *s, Arena scratch)
+{
+    Str note = shgitchanged(s, &scratch);
+    if (!note.len) {
+        return;
+    }
+    s->shnote = clone(&s->perm, s->shnote.len ? concat(&scratch, concat(&scratch, s->shnote,
+                                                       "\n"), note) : note);
 }
 
 // The session's guard as bash (builtin) holds a run to it (bashguard.cpp),
@@ -7993,6 +8215,18 @@ static Str shellguardfile(Session *s, Arena *a)
     i32 sb = sandboxbackend(e);
     if (sb != SANDBOX_OFF) {
         sandboxguard(s, &t, &bg, sb);
+    }
+    if (sb==SANDBOX_BWRAP && bg.mode==BASHG_PLAN && s->planfile.len &&
+        os_stat(os, t, s->planfile).type==STAT_MISSING) {
+        // bwrap opens only a path there is: the plan file, empty (which
+        // reads as no plan), for programs to write in plan mode
+        os_mkdirs(os, t, parentdir(s->planfile));
+        os_write(os, t, s->planfile, "");
+    }
+    if ((sb==SANDBOX_LANDLOCK || sb==SANDBOX_BWRAP) && bg.mode!=BASHG_BYPASS) {
+        shgitsnap(s, &t, &bg);
+    } else {
+        s->shgitkeep.len = 0;
     }
     s->shbox     = sb;
     s->shboxmode = bg.mode;
@@ -8314,6 +8548,11 @@ static Str jobnotice(Session *s, Arena *a, Job *j, i64 bytes)
         if (tail[tail.len-1] != '\n') putbyte(&b, '\n');
     } else {
         print(&b, ".\n");
+    }
+    Str git = shgitchanged(s, a);  // what the job's programs changed
+    if (git.len) {
+        print(&b, git);
+        putbyte(&b, '\n');
     }
     if (j->cut) {
         print(&b, "[processes it started kept its output open, so they "
@@ -8908,6 +9147,14 @@ static void shellended(Session *s, Arena scratch, b32 own, i32 code)
     Read    rd    = own && state.len ? os_read(e->os, &scratch, state, 1<<24) : Read{};
     BashState st  = rd.data.data ? bashstatedecode(&scratch, rd.data) : BashState{};
     Str     start = s->sh.startdir;
+    if (rd.data == "sandbox-pending") {
+        // bwrap ended before the run inside it began (main_posix.cpp,
+        // sbbwrap): the command never ran. Probe again before the next.
+        e->sbprobed = 0;
+        s->shnote = "[the sandbox (bubblewrap) did not start, so the command did "
+                    "not run: tell the user, whose [sandbox] mode = off would run "
+                    "commands unsandboxed]";
+    }
     if (!st.ok) {
         // None: a start that failed, as the reaper's chdir (126), resets
         // only if the directory now could not be started in
@@ -9032,6 +9279,7 @@ static void finishshell(Session *s, Arena scratch, b32 cancelled, b32 stopped = 
         b32 own = !cancelled && !stopped && !end.timedout && !end.signal &&
                   end.code>=0;
         shellended(s, scratch, own, end.code);
+        shgitcheck(s, scratch);
     }
     toolend(s, scratch, status, o.text, end.code,
             !cancelled && !stopped && !end.timedout, s->sh.rel, n);
@@ -26910,7 +27158,8 @@ static void cmdshellenv(Engine *e, Arena scratch, i64 id, Json *j)
 
 // One shell of a shells reply, found or not.
 // A shell for the shells reply. bash (builtin) says how its programs
-// run: "sandbox" {backend (off for none), mode, why there is none}; under
+// run: "sandbox" {backend (off for none), mode, why there is none or
+// why Landlock stands in for bwrap}; under
 // [sandbox] mode = required with none, it is not ok.
 static void putshell(Engine *e, JsonOut *w, Str name, Shell *sh, Str err)
 {
@@ -26932,8 +27181,8 @@ static void putshell(Engine *e, JsonOut *w, Str name, Shell *sh, Str err)
         putstrkey(w, "backend", sandboxnames[sb]);
         putstrkey(w, "mode", mode==SBMODE_OFF ? Str("off") :
                              mode==SBMODE_REQUIRED ? Str("required") : Str("auto"));
-        if (sb==SANDBOX_OFF && mode!=SBMODE_OFF) {
-            putstrkey(w, "why", p->why);
+        if (mode!=SBMODE_OFF && sandboxwhy(p).len) {
+            putstrkey(w, "why", sandboxwhy(p));
         }
         putend(w);
         if (sb==SANDBOX_OFF && mode==SBMODE_REQUIRED) {
@@ -27057,8 +27306,8 @@ static void cmdgrants(Engine *e, Session *s, Arena scratch, i64 id)
         putstrkey(&w.json, "backend", sandboxnames[mode==SBMODE_OFF ? SANDBOX_OFF : p->backend]);
         putstrkey(&w.json, "mode", mode==SBMODE_OFF ? Str("off") :
                                    mode==SBMODE_REQUIRED ? Str("required") : Str("auto"));
-        if (mode!=SBMODE_OFF && p->backend==SANDBOX_OFF) {
-            putstrkey(&w.json, "why", p->why);
+        if (mode!=SBMODE_OFF && sandboxwhy(p).len) {
+            putstrkey(&w.json, "why", sandboxwhy(p));
         }
         putend(&w.json);
     }

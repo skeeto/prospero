@@ -20,7 +20,7 @@ static void test_bashguard(Test *t)
         r = bashargs(term, countof(term), 1);
         expect(t, "guard arg with term", istr(a, r.ok), "0");
         expect(t, "guard arg with term err", r.err,
-               "--term takes no --root, --carry, --state or --guard");
+               "--term takes no --root, --carry, --state, --guard, --confined or --state-fd");
     }
 
     Os *os = newos(a, 1<<20);

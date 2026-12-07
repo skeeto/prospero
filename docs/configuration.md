@@ -420,14 +420,15 @@ sessions do without it.
 ## The sandbox
 
 `[sandbox]` sets the system's sandbox around bash (builtin)'s
-commands and every program they start: Seatbelt on macOS; none yet on
-Linux and Windows. Only the user's own file may set it, never an
-included one.
+commands and every program they start: Seatbelt on macOS; on Linux
+bubblewrap if it works, else Landlock (ABI 2 or later); none yet on
+Windows. Only the user's own file may set it, never an included one.
 
     [sandbox]
     mode     = auto          ; off, or required
     writable = ~/.ccache     ; more folders programs may write
     services = docker        ; docker, tmux, display, editors, dbus
+    bwrap    = /opt/bin/bwrap ; Linux: if not /usr/bin/bwrap or /bin/bwrap
 
 In Build mode programs write the workspace, the write grants, scratch,
 the temporary folders (unless `[guard] temp = ask`), known caches and
@@ -457,6 +458,33 @@ NAME]`), grep and glob, the reaper and the engine. Gaps: repositories
 a command creates, services on TCP ports, caches your own builds read
 later, persistence in Bypass (shell startup files, LaunchAgents), and
 hard links made before the sandbox.
+
+On Linux, Prospero checks bubblewrap once per engine (and again when
+`[sandbox] bwrap` changes or a run's sandbox did not start): it must be
+owned by root, in folders only root may write, version 0.5 or later,
+and run a test of itself (an empty /tmp, a hidden file). `bwrap` is
+never looked up on PATH. Each run then starts again inside bwrap, with
+the system read-only, its writable folders bound back, hidden folders
+covered by empty read-only ones, and `$XDG_RUNTIME_DIR` emptied but
+for the SSH and GPG agents and the named services. A configuration or
+key file missing inside a writable folder is held as an empty file,
+which stays behind. Processes outside are kept out of reach through
+`/proc` by Landlock's scopes (a kernel of 6.12 or later, which also
+closes abstract unix sockets), else by Landlock's rename rights (5.19
+or later; nested bubblewrap then fails), else by a pid namespace of
+the run's own; before 6.12, X11 and buses on abstract sockets stay
+reachable. If bwrap then fails to start, the command does not run,
+and Prospero checks again. It costs about 15 ms a run. Without a
+working bubblewrap, Landlock applies in place, holding less: denies,
+holes and git's control files inside writable folders fall to bash
+(builtin)'s checks, sockets stay reachable by path, the names inside
+hidden folders show, files made during a run right beside Prospero's
+state or a key file read denied until the next run, and in Bypass
+only reads are held; before ABI 3 (kernel 6.2) `truncate` by path is
+not held, and past 4096 rules a run is refused. Install bubblewrap
+where you can. Both set no_new_privs, so setuid programs
+fail; `dbus` lets programs reach the session bus, and with it
+`systemd-run --user`, which starts programs outside the sandbox.
 
 ## MCP servers
 

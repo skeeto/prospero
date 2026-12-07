@@ -120,10 +120,11 @@ holds in both.
 
 ## The sandbox
 
-On macOS, the commands of bash (builtin), and every program they
-start, run in the system's sandbox (Seatbelt), which holds them to
-these rules. Linux and Windows have none yet, so there they run as in
-any shell. Programs:
+The commands of bash (builtin), and every program they start, run in
+the system's sandbox, which holds them to these rules: Seatbelt on
+macOS; on Linux bubblewrap (`bwrap`, which most distributions package)
+or, without it, Landlock, which holds less (below). Windows has none
+yet, so there they run as in any shell. Programs:
 
 - write, in Build mode, the working directory, the roots and the
   write grants, the session's scratch folder, the temporary folders
@@ -143,19 +144,41 @@ any shell. Programs:
 - reach none of Prospero's sockets, nor docker, tmux and screen, the
   display, your editors' remote control, or ssh on this computer,
   unless `[sandbox] services` names them (`docker`, `tmux`, `display`,
-  `editors`); send no Apple Events, `open` no app, add no launchd job,
-  and in Build and Plan, `defaults write` fails;
+  `editors`), nor on Linux the session bus and the rest of
+  `$XDG_RUNTIME_DIR` (`dbus`), through which `systemd-run` would start
+  a program outside; on macOS send no Apple Events, `open` no app, add
+  no launchd job, and in Build and Plan, `defaults write` fails;
 - run no sudo, su or other setuid program, in any mode.
 
-A refused write fails with the system's "Operation not permitted",
-and the agent is told why. So do `git config`, `git remote add`,
+A refused write fails with the system's error ("Operation not
+permitted" on macOS, "Read-only file system" under bubblewrap,
+"Permission denied" under Landlock), and the agent is told why. So do `git config`, `git remote add`,
 `git push -u`, `git submodule init`, husky and `pre-commit install`:
 the write tool still edits git's config and hooks, asking you each
 time. A program with a sandbox of its own fails to start it: Chromium,
 Electron and Puppeteer need `--no-sandbox`, SwiftPM
 `--disable-sandbox`. Under `[guard] temp = ask`, TMPDIR moves into the
 session's scratch folder, and programs that ignore it (macOS `mktemp`
-without a template) fail.
+without a template) fail. On Linux, fusermount (AppImage, sshfs),
+newuidmap (rootless podman) and snaps fail too; under bubblewrap a
+command stopped by a signal reads "exit code 143", and where git's
+`hooks` or `info` folder, or a configuration file Prospero watches, was
+missing inside a folder programs write, it is left behind, empty. On a
+kernel before 6.12 the display (X11) and a session bus listening on an
+abstract socket stay reachable; the Permissions pane says so.
+
+Landlock, used where bubblewrap is missing or cannot run (in many
+containers), cannot refuse what lies inside a folder programs may
+write: there denied paths, other sessions' worktrees and git's config
+and hooks are held by bash (builtin)'s own checks alone, which see
+only the paths a command names. When a program changes git's config
+or hooks anyway, the agent is told, to look before running git. It
+reaches sockets by their paths (`systemd-run --user`, docker, tmux),
+shows the names (not the contents) of files in hidden folders, and in
+Bypass it holds only reads. A file a program makes during a command
+right inside a folder that holds Prospero's state or a secret's file
+reads as denied until the next command. The Permissions pane says
+Landlock holds less, and why bubblewrap was not used.
 
 It leaves gaps: a repository a command creates is not protected;
 services on TCP ports (databases, dev servers) are reachable; a
