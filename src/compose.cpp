@@ -171,6 +171,25 @@ static Str sidequote(Arena *a, Str text)
     return finish(&b);
 }
 
+// The part of the box the slash popup completes: from its start to the
+// caret, while that is a slash and one word, else empty. Text after the
+// caret is not part of it, so a slash typed in front of a draft offers
+// every command, and the draft becomes the pick's arguments (#135).
+static Str slashquery(Str text, iz caret)
+{
+    caret = caret<0 || caret>text.len ? text.len : caret;
+    Str q = takehead(text, caret);
+    if (!startswith(q, "/")) {
+        return {};
+    }
+    for (iz i = 0; i < q.len; i++) {
+        if (whitespace(q[i])) {
+            return {};
+        }
+    }
+    return q;
+}
+
 // The commands a partly typed first word may become, as a mask of bits
 // 1<<SLASH_*: while the text is a slash and the start of a name, with
 // nothing after it yet. Zero once the word is done or matches nothing.
@@ -209,11 +228,13 @@ static i32 slashcount(u32 mask)
     return __builtin_popcount(mask);
 }
 
-// Whether completing the typed word to cmd would change it: Tab and
-// Enter complete a word typed in part, and Enter sends a whole one.
-static b32 slashcompletes(Str text, i32 cmd)
+// Whether Enter takes the pick named name rather than sending: Tab and
+// Enter complete a word typed in part (query, slashquery), and Enter
+// sends a whole one, unless text follows it (rest, after the caret)
+// with no space between, which taking the pick puts there.
+static b32 slashcompletes(Str query, Str rest, Str name)
 {
-    return cmd && text!=slashinfo[cmd].name;
+    return query!=name || (rest.len && !whitespace(rest[0]));
 }
 
 // Mentions: '@' and a path, typed in the box
@@ -720,13 +741,24 @@ static SlashInfo slashpickinfo(Arena *a, i32 pick, Slice<SkillItem> skills)
 }
 
 
-// What Tab makes of the box's first word, with the popup's picks and
-// its highlighted one (sel). As a shell does, a word that more than one
-// pick starts with goes as far as they all agree, with no space, so
-// that Tab never chooses for the user; once it can go no further, or
-// once the user has moved the highlight, Tab takes the pick, with a
-// space after it if it takes arguments.
-static Str slashtab(Arena *a, Str text, Slice<i32> picks, i32 sel, Slice<SkillItem> skills)
+// What a pick taken makes of the query (slashquery), with rest the
+// text after the caret: its name, then a space if it takes arguments,
+// or if rest follows with none of its own, which would run into the
+// name and make another word. A pick that takes nothing still gets it,
+// so that its error says it takes nothing.
+static Str slashtake(Arena *a, SlashInfo c, Str rest)
+{
+    b32 sp = rest.len ? !whitespace(rest[0]) : c.args.len>0;
+    return sp ? concat(a, c.name, " ") : c.name;
+}
+
+// What Tab makes of the query (slashquery), with the popup's picks,
+// its highlighted one (sel) and the text after the caret (rest). As a
+// shell does, a word that more than one pick starts with goes as far
+// as they all agree, with no space, so that Tab never chooses for the
+// user; once it can go no further, or once the user has moved the
+// highlight, Tab takes the pick (slashtake).
+static Str slashtab(Arena *a, Str text, Slice<i32> picks, i32 sel, Slice<SkillItem> skills, Str rest)
 {
     if (sel<0 || sel>=picks.len) {
         return text;
@@ -743,8 +775,7 @@ static Str slashtab(Arena *a, Str text, Slice<i32> picks, i32 sel, Slice<SkillIt
             return common;
         }
     }
-    SlashInfo c = slashpickinfo(a, picks[sel], skills);
-    return c.args.len ? concat(a, c.name, " ") : c.name;
+    return slashtake(a, slashpickinfo(a, picks[sel], skills), rest);
 }
 
 

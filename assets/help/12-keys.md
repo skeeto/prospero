@@ -97,7 +97,9 @@ there too.
   <kbd>Down</kbd> go back and forth, and <kbd>Esc</kbd> returns to the empty draft.
   Typing in a recalled prompt makes it, and its attachments, the draft.
 - <kbd>Tab</kbd> completes a `/` command or skill name, and <kbd>Up</kbd> and <kbd>Down</kbd> pick
-  one from the list that shows as you type it.
+  one from the list that shows as you type it. Typed at the start of
+  text already in the box, it completes up to the caret, and that text
+  becomes the command's arguments.
 - <kbd>@</kbd> at the start of a word, after a space or `(`, opens a list of
   the session's files and folders, and once a word is typed, other
   sessions, ranked as you type. <kbd>Tab</kbd> or a

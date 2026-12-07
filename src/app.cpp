@@ -24872,6 +24872,20 @@ static DriveOp composeops[] = {
     CLICK(T_EDITCANCEL, "", 500),
     {OP_CHECK, CHK_PROMPT, 0, 0, 0, "sleep please"},
     {OP_CHECK, CHK_NOTEDITING, 0, 0, 0, ""},
+    // A slash typed in front of a draft (#135): the popup completes the
+    // word up to the caret, and the draft becomes its argument
+    CLICK(T_PROMPT, "", 200),
+    SELALL,
+    {OP_TEXT, 0, 0, 0, 200, "Bee"},
+    KEY(GKEY_LEFT, 0, 100),
+    KEY(GKEY_LEFT, 0, 100),
+    KEY(GKEY_LEFT, 0, 200),
+    {OP_TEXT, 0, 0, 0, 300, "/rena"},
+    {OP_CHECK, CHK_SLASH, 1, 0, 0, ""},
+    KEY(GKEY_TAB, 0, 300),
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, "/rename Bee"},
+    KEY(GKEY_ENTER, 0, 300),
+    {OP_WAIT, W_MARK, 0, 0, 10000, "Renamed: Bee"},
     // Slash commands: the popup while the first word is typed, Down to
     // pick, Tab to complete; /rename end to end
     CLICK(T_PROMPT, "", 200),
@@ -28992,7 +29006,8 @@ static b32 composecheck(Gui *g, i32 chk, DriveOp *op)
         break;
     case CHK_SLASH: {
         // Commands only: the user's own skills may be listed too
-        i32 n = slashcount(slashmatches(promptstr(g)));
+        i32 n = slashcount(slashmatches(g->sess ? draftquery(g->sess, g->sess->draftid)
+                                                : promptstr(g)));
         n = g->slashshown ? n : 0;
         Buf b(&a, 24);
         print(&b, (i64)n);
@@ -29001,7 +29016,8 @@ static b32 composecheck(Gui *g, i32 chk, DriveOp *op)
     } break;
     case CHK_SLASHSEL: {
         Slice<SkillItem> sk = g->sess ? g->sess->skills : Slice<SkillItem>{};
-        Slice<i32>       p  = slashpicks(&a, promptstr(g), sk);
+        Slice<i32>       p  = slashpicks(&a, g->sess ? draftquery(g->sess, g->sess->draftid)
+                                                     : promptstr(g), sk);
         got = g->slashsel<p.len ? slashpickinfo(&a, p[g->slashsel], sk).name : Str{};
         ok  = g->slashshown && got==want;
     } break;

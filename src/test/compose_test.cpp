@@ -141,8 +141,24 @@ static void test_compose(Test *t)
     expect(t, "slash.nomatch", istr(&a, slashmatches("/usr")), "0");
     expect(t, "slash.noslash", istr(&a, slashmatches("compact")), "0");
     expect(t, "slash.whole", istr(&a, slashcount(slashmatches("/fork"))), "1");
-    expect(t, "slash.completes", istr(&a, slashcompletes("/fo", SLASH_FORK)), "1");
-    expect(t, "slash.complete", istr(&a, slashcompletes("/fork", SLASH_FORK)), "0");
+    expect(t, "slash.completes", istr(&a, slashcompletes("/fo", "", "/fork")), "1");
+    expect(t, "slash.complete", istr(&a, slashcompletes("/fork", "", "/fork")), "0");
+    // A slash typed in front of a draft (#135): the query ends at the
+    // caret, and what follows becomes the arguments, a space between
+    expect(t, "slash.qcaret", slashquery("/abc", 1), "/");
+    expect(t, "slash.qend", slashquery("/rev", -1), "/rev");
+    expect(t, "slash.qword", slashquery("/re abc", 3), "/re");
+    expect(t, "slash.qspace", slashquery("/re abc", 4), "");
+    expect(t, "slash.qnoslash", slashquery("abc", 0), "");
+    expect(t, "slash.qstart", slashquery("/abc", 0), "");
+    expect(t, "slash.restsend", istr(&a, slashcompletes("/fork", " 3", "/fork")), "0");
+    expect(t, "slash.restjoin", istr(&a, slashcompletes("/fork", "3", "/fork")), "1");
+    expect(t, "slash.takeargs", slashtake(&a, slashinfo[SLASH_RENAME], ""), "/rename ");
+    expect(t, "slash.takenone", slashtake(&a, slashinfo[SLASH_SIDE], ""), "/side");
+    expect(t, "slash.takerest", slashtake(&a, slashinfo[SLASH_RENAME], "abc"), "/rename ");
+    expect(t, "slash.takenorest", slashtake(&a, slashinfo[SLASH_SIDE], "abc"), "/side ");
+    expect(t, "slash.takespace", slashtake(&a, slashinfo[SLASH_RENAME], " abc"), "/rename");
+    expect(t, "slash.takeline", slashtake(&a, slashinfo[SLASH_RENAME], "\nabc"), "/rename");
 
     // Mentions: '@' at a word's start, the word it runs through, quotes
     expect(t, "mention.trigger", mentionstr(&a, "@src/ui", 7), "on 0 7 [src/ui]");
@@ -306,19 +322,25 @@ static void test_compose(Test *t)
                              {"sidecar", "", "", 0, 0, {}}};
         Slice<SkillItem> sk = {items, countof(items)};
         Slice<i32>       p  = slashpicks(&a, "/sk", sk);
-        expect(t, "tab.common", slashtab(&a, "/sk", p, 0, sk), "/skill");
+        expect(t, "tab.common", slashtab(&a, "/sk", p, 0, sk, ""), "/skill");
         p = slashpicks(&a, "/skill", sk);
         expect(t, "tab.exactfirst", slashpickinfo(&a, p[0], sk).name, "/skill");
-        expect(t, "tab.exact", slashtab(&a, "/skill", p, 0, sk), "/skill ");
-        expect(t, "tab.moved", slashtab(&a, "/skill", p, 1, sk), "/skill-lite ");
+        expect(t, "tab.exact", slashtab(&a, "/skill", p, 0, sk, ""), "/skill ");
+        expect(t, "tab.moved", slashtab(&a, "/skill", p, 1, sk, ""), "/skill-lite ");
         p = slashpicks(&a, "/sk", sk);
-        expect(t, "tab.movedpart", slashtab(&a, "/sk", p, 1, sk), "/skill ");
+        expect(t, "tab.movedpart", slashtab(&a, "/sk", p, 1, sk, ""), "/skill ");
         // /side, /shell and /sidecar agree on no more than typed
         p = slashpicks(&a, "/s", sk);
-        expect(t, "tab.nofurther", slashtab(&a, "/s", p, 0, sk), "/side");
+        expect(t, "tab.nofurther", slashtab(&a, "/s", p, 0, sk, ""), "/side");
         p = slashpicks(&a, "/sid", sk);
-        expect(t, "tab.cmd", slashtab(&a, "/sid", p, 0, sk), "/side");
-        expect(t, "tab.one", slashtab(&a, "/skill-", slashpicks(&a, "/skill-", sk), 0, sk),
+        expect(t, "tab.cmd", slashtab(&a, "/sid", p, 0, sk, ""), "/side");
+        // Text after the caret: Tab's common prefix leaves it as it is,
+        // and a pick taken is kept from it by a space
+        p = slashpicks(&a, "/sk", sk);
+        expect(t, "tab.restcommon", slashtab(&a, "/sk", p, 0, sk, "abc"), "/skill");
+        p = slashpicks(&a, "/side", sk);
+        expect(t, "tab.restcmd", slashtab(&a, "/side", p, 0, sk, "abc"), "/side ");
+        expect(t, "tab.one", slashtab(&a, "/skill-", slashpicks(&a, "/skill-", sk), 0, sk, ""),
                "/skill-lite ");
     }
 

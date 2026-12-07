@@ -8052,6 +8052,15 @@ static void runslash(Gui *g, Arena scratch, GuiSession *s, Slash sl, Str text)
     drafttyped(&s->dclock, g->sched.now);
 }
 
+// The slash popup's query in a session's box (slashquery): its draft up
+// to the caret, the end if the box is not the one with the keys.
+static Str draftquery(GuiSession *s, ImGuiID id)
+{
+    Str                  t  = draftstr(s);
+    ImGuiInputTextState *st = id ? ImGui::GetInputTextState(id) : 0;
+    return slashquery(t, st ? st->GetCursorPos() : t.len);
+}
+
 // The slash popup, above the box while its first word is typed: each
 // command and skill that word may become, with what it does, the pick
 // marked. Its scratch is a, after what the caller keeps there (picks).
@@ -8757,7 +8766,9 @@ static void drawprompt(Gui *g)
     // Esc closes it before it reaches the turn, as for the '@' popup
     // below, and it stays closed while its word is there
     Str        text  = draftstr(s);
-    Slice<i32> picks = active && !editing ? slashpicks(&a, text, s->skills) : Slice<i32>{};
+    Str        query = draftquery(s, id);  // the caret's slash word, and what follows it
+    Str        rest  = cuthead(text, query.len);
+    Slice<i32> picks = active && !editing ? slashpicks(&a, query, s->skills) : Slice<i32>{};
     b32        esctaken = 0;  // this frame's Esc closed something
     s->slashmute = s->slashmute && picks.len;
     if (picks.len && !s->slashmute && wasslash && ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
@@ -8974,12 +8985,17 @@ static void drawprompt(Gui *g)
         s->medit.on = 0;
     }
     SlashInfo c = pick ? slashpickinfo(&a, pick, s->skills) : SlashInfo{};
-    if (pick && (cb.tab || (send && text!=c.name))) {
+    if (pick && (cb.tab || (send && slashcompletes(query, rest, c.name)))) {
         // Completed rather than sent, the box kept active: Tab as far as
-        // the picks agree, Enter to the pick
-        draftput(g, s, cb.tab ? slashtab(&a, text, picks, g->slashsel, s->skills)
-                              : c.args.len ? concat(&a, c.name, " ") : c.name);
-        drafttyped(&s->dclock, g->sched.now);
+        // the picks agree, Enter to the pick. Only the query is replaced,
+        // as the '@' picker's edit (composeedit), so that text after the
+        // caret stays, the pick's arguments.
+        Str t = cb.tab ? slashtab(&a, query, picks, g->slashsel, s->skills, rest)
+                       : slashtake(&a, c, rest);
+        if (mentionqueue(&s->medit, 0, query.len, query, t)) {
+            ImGui::ActivateItemByID(id);
+            drafttyped(&s->dclock, g->sched.now);
+        }
         send = 0;
     }
     // The '@' picker once the box has run: this frame's offsets, the rows
@@ -9093,7 +9109,7 @@ static void drawprompt(Gui *g)
         send = 0;  // a pick never sends, and never makes a new line
     }
     if (slash && ImGui::GetActiveID()==id) {
-        drawslash(g, a, draftstr(s), s->skills, v2(r0.x, r0.y));
+        drawslash(g, a, draftquery(s, id), s->skills, v2(r0.x, r0.y));
     }
 
     // The context menu, on the box (a11y: axmenu marks it, above)
