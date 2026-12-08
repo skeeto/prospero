@@ -4341,7 +4341,10 @@ def sandbox_socket(t):
 def sandbox_git(t):
     """Sandboxed programs work in a repository, committing, but change
     neither its config nor its hooks, nor rename .git, nor does a
-    redirection the shell itself opens. (Landlock's runs change the
+    redirection the shell itself opens; nor do they make a commondir,
+    whose folder git would take config and hooks from, in .git or a
+    submodule's git dir (bwrap, which cannot hold a missing file, lets
+    it be made, and the result says so). (Landlock's runs change the
     hooks, which the result then says: sandbox_landlock.)"""
     if sbhost(t) == "landlock":
         raise Skip("Landlock leaves git's files unheld: sandbox_landlock")
@@ -4351,6 +4354,8 @@ def sandbox_git(t):
     gitrun("config", "user.email", "t@example.com")
     gitrun("config", "user.name", "T")
     t.put("a.txt", "a\n")
+    os.makedirs(os.path.join(t.work, ".git", "modules", "m"))
+    t.put(".git/modules/m/config", "")
     h, sid, run = sbsession(t)
     try:
         got = run("git add a.txt && git commit -qm one && echo committed; echo rc=$?")
@@ -4363,6 +4368,18 @@ def sandbox_git(t):
                 f"hooks and .git: {got!r}")
         got = run("echo x >.git/hooks/post-commit; echo rc=$?")
         t.check(t.denied in got and "rc=1" in got, f"a redirection's write: {got!r}")
+        cds = [os.path.join(t.work, ".git", "commondir"),
+               os.path.join(t.work, ".git", "modules", "m", "commondir")]
+        got = run("/usr/bin/printf .evil >.git/commondir; "
+                  "/usr/bin/printf ../.evil >.git/modules/m/commondir; echo rc=$?")
+        made = [p for p in cds if os.path.exists(p)]
+        if t.backend == "bwrap":
+            t.check("a program changed" in got and all(p in got for p in made),
+                    f"a commondir, said: {got!r}")
+        else:
+            t.check(t.denied in got and not made, f"a commondir: {got!r}")
+        for p in made:
+            os.remove(p)
         cfg = gitrun("config", "--get", "core.sbtest")
         t.check(cfg.stdout.strip() == "", "the config is unchanged")
     finally:
@@ -4471,6 +4488,9 @@ def sandbox_landlock(t):
         t.check("rc=1" in got and "Permission denied" in got, f"another's records: {got!r}")
         got = run("/bin/cp /dev/null .git/hooks/pre-commit; echo rc=$?")
         t.check("a program changed" in got and "hooks" in got, f"git's hooks: {got!r}")
+        got = run("/usr/bin/printf .evil >.git/commondir; echo rc=$?")
+        t.check("a program changed" in got and "commondir" in got, f"a commondir: {got!r}")
+        os.remove(os.path.join(t.work, ".git", "commondir"))
         if t.llabi >= 3:  # truncate(2) is held from ABI 3
             got = run(f"{trunc} {q(out)}/trunc; echo rc=$?")
             t.check("rc=0" not in got and t.host.read(t.host.join(out, "trunc")) == "data\n",

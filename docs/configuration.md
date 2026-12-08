@@ -439,9 +439,10 @@ the temporary folders (unless `[guard] temp = ask`), known caches and
 the plan file, scratch, temp and caches; in Bypass anywhere. They
 never write denied paths or Prospero's state directory, and but in
 Bypass never Prospero's configuration files (unless granted), git's
-control files (`config`, `config.worktree`, `hooks/`, `info/`, other
-worktrees' admin folders, submodules' config and hooks, a linked
-worktree's `.git` file), nor other sessions' worktrees and scratch;
+control files (`config`, `config.worktree`, `commondir`, even before
+it exists, `hooks/`, `info/`, other worktrees' admin folders,
+submodules' config, commondir and hooks, a linked worktree's `.git`
+file), nor other sessions' worktrees and scratch;
 renaming a folder that holds one is refused too. They read anything
 but denied paths, the state directory (but the session's own records,
 plan files and memory) and `file:` secrets' files. Prospero's sockets,

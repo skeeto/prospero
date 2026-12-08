@@ -7894,15 +7894,20 @@ static void sandboxgit(Session *s, Arena *a, SbGuard *bg, Str dir)
     if (common.len) {
         c = sbreal(e, a, normpath(a, g, common, win));
     }
+    // A commondir, missing or not: git reads one in any git dir, not
+    // just a linked worktree's, and then takes config and hooks from
+    // the folder it names, which a command could fill.
     auto keep = [&](Str path, i32 kind) { sbpath(e, a, &bg->gitkeep, path, kind); };
     keep(join(a, c, "config"), GUARDP_FILE);
     keep(join(a, c, "config.worktree"), GUARDP_FILE);
+    keep(join(a, c, "commondir"), GUARDP_FILE);
     keep(join(a, c, "hooks"), GUARDP_DIR);
     keep(join(a, c, "info"), GUARDP_DIR);
     for (Dirent *d = os_list(os, a, join(a, c, "modules")); d; d = d->next) {
         Str m = join(a, join(a, c, "modules"), d->name);
         if (d->isdir) {
             keep(join(a, m, "config"), GUARDP_FILE);
+            keep(join(a, m, "commondir"), GUARDP_FILE);
             keep(join(a, m, "hooks"), GUARDP_DIR);
             keep(join(a, m, "info"), GUARDP_DIR);
         }
