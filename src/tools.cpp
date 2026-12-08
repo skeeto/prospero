@@ -312,6 +312,12 @@ static Str roletools(Arena *a, Str base, Str list)
     return finish(&b);
 }
 
+// Tools that change files or run commands, for the todo reminder.
+static b32 toolmutates(i32 tool)
+{
+    return tool==TOOL_WRITE || tool==TOOL_EDIT || tool==TOOL_SHELL;
+}
+
 // Tools with a path argument for the guard to judge.
 static b32 toolhaspath(i32 tool)
 {

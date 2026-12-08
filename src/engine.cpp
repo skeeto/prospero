@@ -218,6 +218,7 @@ enum : i32 {
     N_STOP,      // a final response that announced more work
     // Reset only by todo progress and new input, not by tool progress
     N_TODO,      // the turn ends with todo items not done
+    N_REMIND,    // many changes without a todo update
     N_COUNT,
 };
 
@@ -232,6 +233,7 @@ static struct {
     {"guard",    2},
     {"stop",     3},
     {"todo",     3},
+    {"todo_reminder", 2},
 };
 static_assert(countof(nudgeinfo) == N_COUNT);
 
@@ -267,6 +269,10 @@ enum : i32 {
     CTL_NONE,     // why reasoning was asked to end
     CTL_LOOP,
     CTL_BUDGET,
+};
+
+enum : i64 {
+    TODO_REMIND = 12,  // mutating calls without a todo update
 };
 
 // A session's mode (Plan mode, Bypass mode), by its record's name.
@@ -559,6 +565,7 @@ struct ShellRun {
     b32  cmd;
     Slice<Str> writes;  // its write values, and the configuration's files
                         // they hold, for cfgwrote
+    b32  any;           // its words went as given (an any placeholder)
 };
 
 // A [command NAME] a session offers (cmdoffer), as its prefix has it:
@@ -1027,6 +1034,7 @@ struct Session {
     i64          todoseq;    // the record that last gave the agent the
                              // list's items: a todo_write, its error, a
                              // nudge that listed them
+    i32          mutations;  // mutating calls since the list changed
     // Plan mode and Bypass mode
     i32          mode;       // MODE_*, its own: a subagent's Bypass is
                              // its parent's (bypassing)
@@ -4657,6 +4665,13 @@ static void toolend(Session *s, Arena scratch, Str status, Str text,
     s->callspend = {};
     b32 done = status=="ok" || status=="background";
     s->progressed |= done;
+    // A command that ran was started this call (startcmd), its writes
+    // its own
+    b32 wrote = done && cmdtoolof(s, c->name) && s->sh.cmd &&
+                (s->sh.writes.len || s->sh.any);
+    if (done && (toolmutates(toolfind(c->name)) || wrote)) {
+        s->mutations++;
+    }
     s->callfail = {};
     s->callfix  = {};
     s->cmdok    = 0;
@@ -9341,7 +9356,8 @@ static void tooltodo(Session *s, Arena scratch, Args *args)
     if (todoprogress(s->todos, items)) {
         s->nudges[N_TODO] = 0;
     }
-    s->todos = items;
+    s->todos     = items;
+    s->mutations = 0;
     {
         Arena a = scratch;
         Buf   b(&a, 1024);
@@ -9436,6 +9452,21 @@ static b32 todonudge(Session *s, Arena scratch)
     s->todoseq = forgot ? s->log.seq : s->todoseq;
     prepare(s, scratch);
     return 1;
+}
+
+
+// After a step: many changes without the list changing is a sign that
+// it has gone stale.
+static void todoremind(Session *s, Arena scratch)
+{
+    if (!s->todos.len || s->mutations<TODO_REMIND) {
+        return;
+    }
+    s->mutations = 0;
+    nudge(s, scratch, N_REMIND, "You have made 12 changes since your todo "
+          "list last changed. If an item is finished, mark it with todo_write "
+          "(done), in the same response as your next tool call. If not, "
+          "leave the list as it is.");
 }
 
 
@@ -17858,7 +17889,7 @@ static b32 cmdcovered(Session *s, Slice<CmdPath> paths, Slice<GuardPath> gps, iz
 // command line (winline), which the child is given verbatim. Returns 0
 // if it could not start, os_lasterr saying why.
 static b32 startcmd(Session *s, Arena scratch, CmdTool *ct, Slice<Str> argv,
-                    Str line, Slice<Str> writes)
+                    Str line, Slice<Str> writes, b32 any)
 {
     Engine  *e   = s->e;
     Block   *c   = &s->calls[s->callidx];
@@ -17866,6 +17897,7 @@ static b32 startcmd(Session *s, Arena scratch, CmdTool *ct, Slice<Str> argv,
     ShellRun sh  = {};
     sh.tool    = TOOL_SHELL;
     sh.cmd     = 1;
+    sh.any     = any;
     sh.timeout = ct->timeout>0 ? ct->timeout : SHELL_DEFAULT;
     sh.start   = os_ticks(e->os);
     sh.command = clone(&s->perm, cmdshowline(&scratch, argv));
@@ -18163,7 +18195,7 @@ static b32 cmdcall(Session *s, Arena scratch, CmdTool *ct)
     s->callfix = fix.len ? clone(&s->perm, fix) : Str{};
 
     toolstartat(s, scratch, s->callidx, argv, m.paths);
-    if (!startcmd(s, scratch, ct, argv, line, writes)) {
+    if (!startcmd(s, scratch, ct, argv, line, writes, m.any)) {
         Str err  = os_lasterr(os, &scratch);
         Str text = concat(&scratch, "The command could not be started: ", err);
         toolend(s, scratch, "error", text, 0, 0, {}, 0);
@@ -18387,6 +18419,7 @@ static void toolsdone(Session *s, Arena scratch)
             return;
         }
     }
+    todoremind(s, scratch);
     prepare(s, scratch);
 }
 

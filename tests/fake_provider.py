@@ -977,6 +977,19 @@ def sc_todo_cap(model, n, req):
         yield from answer(model, f"Stopping, attempt {n}.")
 
 
+def sc_todo_remind(model, n, req):
+    # Twelve changes without touching the list: one reminder
+    if n == 0:
+        yield from tool(model, n, "todo_write",
+                        {"todos": [{"content": "many files", "status": "in_progress"}]})
+    elif n <= 13:
+        yield from tool(model, n, "write", {"path": f"f{n}.txt", "content": f"{n}\n"})
+    elif n == 14:
+        yield from tool(model, n, "todo_write", {"done": "many files"})
+    else:
+        yield from answer(model, "Wrote many files.")
+
+
 def sc_rewind(model, n, req):
     # Turn 1: a write, an edit, a new file; turn 2: one more file. The
     # prompt is the last user message that is not a notice.

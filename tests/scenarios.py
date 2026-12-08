@@ -2664,6 +2664,22 @@ def todo_cap(t):
     t.check(r.last("turn.end").get("why") == "done", "the turn ends anyway")
 
 
+@scenario(bound=15)
+def todo_remind(t):
+    """Twelve changes without the list changing: one reminder, which
+    asks for done and nothing else."""
+    r = t.run()
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    kinds = [n["kind"] for n in r.all("nudge")]
+    t.check(kinds == ["todo_reminder"], f"nudges {kinds}")
+    text = r.last("nudge")["text"]
+    t.check("todo_write (done)" in text and "rename" not in text, f"reminder {text!r}")
+    names = r.names()
+    at = names.index("nudge")
+    t.check(sum(1 for e in r.events[:at] if e.get("ev") == "tool.end") == 13,
+            "after the twelfth change")
+
+
 @scenario(bound=20)
 def rewind(t):
     """rewind puts back what write and edit changed, newest first, and
