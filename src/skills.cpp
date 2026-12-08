@@ -572,6 +572,19 @@ static SkillCall skillcalled(Str text)
     return r;
 }
 
+// A prompt's text as the user typed it: "/name args" for one invoking a
+// skill (skillprompt), whose instructions say nothing of the session,
+// else the text itself.
+static Str skilltyped(Arena *a, Str text)
+{
+    SkillCall sc = skillcalled(text);
+    if (!sc.ok) {
+        return text;
+    }
+    Str r = concat(a, "/", sc.name);
+    return sc.args.len ? concat(a, concat(a, r, " "), sc.args) : r;
+}
+
 
 // Packages: a skill as a computer sends it to a thin engine, which
 // relays its calls there, to copy for a session (relay.cpp, engine.cpp)

@@ -10653,6 +10653,35 @@ def title_titler(t):
     t.check(rc == 0, f"headless exit {rc}")
 
 
+@scenario(conf={"_extra": "[model {model}]\ntitler = fake:title_small:{nonce}\n"},
+          bound=20)
+def title_skill(t):
+    """A first prompt invoking a skill (#140) is titled as the user typed
+    it, "/name args", not by the skill's instructions; however short,
+    the titler is still asked, and is told of "/name args" alone."""
+    env = skillhome(t)
+    t.host.mkdir(t.host.join(t.work, ".git"))
+    skillput(t, t.host.join(t.work, ".claude", "skills"), "review",
+             "---\ndescription: Review a change\n---\nREVIEW-BODY\n")
+    h = t.headless(env)
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        h.send("prompt", sid=sid, text="the parser", skill="review")
+        t.check(ended(h, sid, 1)["why"] == "done", "the turn")
+        auto = h.all("title", sid)
+        t.check(auto and auto[0].get("text") == "/review the parser" and
+                auto[0].get("by") == "auto", f"the prompt's title {auto}")
+        ev = titled(h, sid)
+        t.check(ev.get("text") == "Add a dark theme", f"the titler's {ev}")
+        asks = fake_provider.STATE.log("fake:title_small:" + t.nonce + "#title")
+        user = asks[0]["body"]["messages"][-1]["content"] if asks else ""
+        t.check("/review the parser" in user and "REVIEW-BODY" not in user,
+                f"its request {user!r}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
 @scenario(conf={"_extra": "[model {model}]\ntitler = none\n"}, bound=20)
 def title_none(t):
     """titler = none, and a first prompt short enough to be a title: the

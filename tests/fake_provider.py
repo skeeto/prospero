@@ -6008,6 +6008,7 @@ def sc_title_fork_title(model, n, req):
 
 
 sc_title_titler = sc_title_fork
+sc_title_skill = sc_title_fork
 sc_title_none = sc_title_fork
 sc_title_slow = sc_title_fork
 sc_title_rename = sc_title_fork

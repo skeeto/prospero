@@ -231,6 +231,9 @@ static void test_skills(Test *t)
         c = skillcalled(skillprompt(a, &k, "", ""));
         expect(t, "called bare", concat(a, istr(a, c.ok), c.name), "1pdf");
         expect(t, "not called", istr(a, skillcalled("<skill name=\"x\">no end").ok), "0");
+        expect(t, "typed", skilltyped(a, p), "/pdf file.pdf");
+        expect(t, "typed bare", skilltyped(a, skillprompt(a, &k, "Do it.", "")), "/pdf");
+        expect(t, "typed plain", skilltyped(a, "just a prompt"), "just a prompt");
 
         Skill b = helpskill(a);
         p = skillprompt(a, &b, "Body.", "how?");

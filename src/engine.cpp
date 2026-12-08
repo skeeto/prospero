@@ -19047,12 +19047,17 @@ static b32 titlewant(Session *s)
             s->depth>0 || s->readonly || s->e->quitting || !s->title.len) {
         return 0;
     }
-    iz users = 0;
+    iz  users = 0;
+    Str first = {};
     for (iz i = 0; i < s->history.len; i++) {
-        users += s->history[i].role == ROLE_USER;
+        Msg *m = &s->history[i];
+        first  = m->user && !first.len ? m->text : first;  // not a notice
+        users += m->role == ROLE_USER;
     }
     if (!users || users>TITLE_TURNS) {
         return 0;
+    } else if (skillcalled(first).ok) {
+        return 1;  // "/name args", which may say nothing of the session
     }
     i32 words = 0;
     for (Str rest = s->title; rest.len;) {
@@ -19211,13 +19216,14 @@ static void sendtitle(Session *s, Arena scratch)
         Str first = {}, last = {};
         for (iz i = 0; i < s->history.len; i++) {
             Msg *m = &s->history[i];
-            if (m->role==ROLE_USER && !first.len) {
-                first = m->text;
+            if (m->user && !first.len) {
+                first = m->text;  // the prompt, not a notice before it
             } else if (m->role == ROLE_ASSISTANT) {
                 Str t = trim(msgtext(&scratch, m));
                 last  = t.len ? t : last;
             }
         }
+        first = skilltyped(&scratch, first);  // the skill's text says little
         Buf b(&scratch, 4096 + 2048);
         print(&b, "The user's first message:\n\n");
         print(&b, utf8head(first, 4000));
@@ -19601,7 +19607,7 @@ static void startturn(Session *s, Arena scratch, Str text, Str via,
     }
     adduser(s, scratch, text, via, images, files, refs);
     if (!s->title.len) {
-        Str title = cleantitle(&scratch, text, TITLE_MAX);
+        Str title = cleantitle(&scratch, skilltyped(&scratch, text), TITLE_MAX);
         settitle(s, scratch, title, "auto");
     }
     beginturn(s, scratch, {});
