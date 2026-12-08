@@ -4654,7 +4654,8 @@ def sandbox_stop(t):
     """A sandboxed command stops at the soft stop (TERM), long before the
     kill; one that ignores TERM is killed when the grace is over. On
     Windows the launcher passes the stop event on as CTRL_BREAK, which
-    ends a sleep, while busybox's sh goes on with a loop until the kill."""
+    ends a sleep; w64devkit's sh (unabashed) takes CTRL_BREAK as SIGQUIT,
+    which bash ignores, so it goes on with a loop until the kill."""
     backend = sbhost(t)
     win = getattr(t.host, "windows", False)
     if (os.environ.get("PROSPERO_TEST_SANDBOX") == "bwrap:pidns" or
@@ -4665,7 +4666,7 @@ def sandbox_stop(t):
     try:
         cases = [("softpid", "echo $$ > softpid; sleep 30", 0, 1.5)]
         if win:
-            # busybox's sh, unsandboxed too, goes on with a loop at CTRL_BREAK
+            # unabashed's SIGQUIT, which bash ignores: the loop waits for the kill
             cases.append(("loopid", "echo $$ > loopid; while :; do sleep 0.1; done", 1.8, 4))
         else:
             cases.append(("gracepid", "trap '' TERM; echo $$ > gracepid; "
@@ -4695,7 +4696,9 @@ def sandbox_windows(t):
     the environment, and the launcher puts the run's back, as a child of
     the shell sees them (TMP in the session's scratch under [guard] temp
     = ask); a cache under LOCALAPPDATA takes writes; cmd's refused write
-    says "Access is denied"; a loopback listener outside is reached."""
+    says "Access is denied"; a loopback listener outside is reached. Git
+    Bash, where there is one (MSYS2, which cannot start in it), runs
+    unsandboxed under auto, saying so, and required refuses it."""
     sbhost(t)
     if not getattr(t.host, "windows", False):
         raise Skip("BaseContainer is Windows'")
@@ -4743,6 +4746,36 @@ def sandbox_windows(t):
     finally:
         srv.close()
         h.close()
+
+    gitbash = next((p for p in (hostfile(t, x) for x in
+                                ["~/git/bin/bash.exe", "C:/Program Files/Git/bin/bash.exe"])
+                    if p), None)
+    if not gitbash:
+        return
+    base = t.host.read(t.config).split("[tools]\nshell = ")[0]
+    for mode in ("auto", "required"):
+        made = t.host.join(out, f"gb-{mode}")
+        t.host.write(t.config, base + f"[tools]\nshell = {gitbash}\n[sandbox]\nmode = {mode}\n")
+        h = t.headless()
+        try:
+            sh = next((x for x in h.call("shells").get("shells", [])
+                       if "git" in x.get("path", "").lower()), {})
+            if mode == "auto":
+                t.check(sh.get("ok") and "MSYS2" in sh.get("unsandboxed", ""),
+                        f"auto: Git Bash's shells reply: {sh}")
+            else:
+                t.check(not sh.get("ok") and "cannot run in it" in sh.get("error", ""),
+                        f"required: Git Bash's shells reply: {sh}")
+            sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+            got = shcall(t, h, sid, f"touch {shlex.quote(made)} && echo gb-ran")["text"]
+            there = t.host.read(made) is not None
+            if mode == "auto":
+                t.check("gb-ran" in got and there, f"auto: Git Bash unsandboxed: {got!r}")
+            else:
+                t.check("gb-ran" not in got and "cannot run in it" in got and not there,
+                        f"required: Git Bash refused: {got!r}")
+        finally:
+            h.close()
 
 
 def skillput(t, parent, name, text):
@@ -12741,6 +12774,16 @@ def rmtree(t, path):
         shutil.rmtree(path)
     else:
         t.host.sh(f"rm -rf {shlex.quote(path)}")
+
+
+def hostfile(t, path):
+    """A regular file's path on the host, "~/" expanded, or None."""
+    if isinstance(t.host, LocalHost):
+        path = os.path.expanduser(path).replace("\\", "/")
+        return path if os.path.isfile(path) else None
+    out = t.host.sh(f"p={shlex.quote(path)}; case $p in '~/'*) p=$HOME/${{p#'~/'}};; esac; "
+                    'test -f "$p" && echo "$p"', check=False).strip()
+    return out or None
 
 
 def isdir(t, path):
