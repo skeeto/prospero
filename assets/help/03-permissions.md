@@ -188,7 +188,11 @@ files go in the session's scratch folder when `[guard] temp = ask`.
 Git Bash and other MSYS2 or Cygwin shells cannot start in it, nor can
 WSL reach it: under `auto` their commands run unsandboxed, with a
 note, and `required` refuses them. Use w64devkit's `sh`, cmd or
-PowerShell. Programs reach the network and services on this machine,
+PowerShell. No MSYS2 or Cygwin program starts inside a sandboxed
+command either, so with Git for Windows its hooks (run by its `sh`),
+git over ssh with its own `ssh`, and its Perl commands fail, while git
+itself runs. For ssh, set `GIT_SSH` to Windows' own OpenSSH,
+`C:\Windows\System32\OpenSSH\ssh.exe`. Programs reach the network and services on this machine,
 an sshd among them, as on Linux. While a command runs, the folders
 holding git's control files (`.git` and those above it in the
 workspace) cannot be renamed, by you either. There is no sandbox in

@@ -4032,8 +4032,18 @@ static Str shellsudo(Str command)
     return {};
 }
 
+// Whether output shows an MSYS2 or Cygwin program dying at its start in
+// BaseContainer, its runtime refused its \BaseNamedObjects folder:
+// "fatal error - NtCreateDirectoryObject(\BaseNamedObjects\msys-2.0S5-...)"
+static b32 sandboxmsys(Str head, Str tail)
+{
+    Str sig = "NtCreateDirectoryObject(\\BaseNamedObjects\\";
+    return shellhas(head, sig) || shellhas(tail, sig);
+}
+
 // What a sandboxed run's result adds: why a run never started, why a
-// program's own sandbox failed, that sudo cannot run, and for a
+// program's own sandbox failed, that an MSYS2 program cannot start
+// (BaseContainer), that sudo cannot run, and for a
 // refusal, the first time in a session, what programs may write in this
 // mode, then a line.
 static void shellboxnote(Buf *b, Str head, Str tail, ShellEnd *e)
@@ -4049,6 +4059,14 @@ static void shellboxnote(Buf *b, Str head, Str tail, ShellEnd *e)
         print(b, "\n[a program's own sandbox failed: none can start inside "
                  "Prospero's. Turn that program's off (as --no-sandbox, "
                  "--disable-sandbox), which leaves it inside Prospero's]");
+    } else if (e->sandbox==4 && sandboxmsys(head, tail)) {
+        print(b, "\n[an MSYS2 or Cygwin program cannot start in the sandbox "
+                 "(BaseContainer): Git for Windows' bash, sh, ssh and perl among "
+                 "them, so git's hooks, git over ssh and git's Perl commands fail "
+                 "too. Use native programs: for git over ssh, Windows' own "
+                 "OpenSSH (GIT_SSH=C:/Windows/System32/OpenSSH/ssh.exe). For a "
+                 "hook, tell the user, who can run that git command]");
+        return;
     }
     Str refused = sandboxrefusal(e->sandbox);
     if (e->sandbox == 4) {  // SANDBOX_BASECONTAINER: whichever it printed

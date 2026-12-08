@@ -1567,6 +1567,15 @@ static void test_tools(Test *t)
                  &told);
         expect(t, "boxnote basecontainer busybox", istr(a, find(n, "may be the sandbox")>0 &&
                find(n, "\"Permission denied\"")>0), "1");
+        Str msys = "      1 [main] bash (7416) C:\\Users\\u\\git\\usr\\bin\\bash.exe: *** fatal "
+                   "error - NtCreateDirectoryObject(\\BaseNamedObjects\\msys-2.0S5-259ba8ff"
+                   "0841dfb3): 0xC0000022\nAccess is denied.";
+        b32 mtold = 0;
+        n = note(msys, 1, SANDBOX_BASECONTAINER, "git commit -m x", &mtold);
+        expect(t, "boxnote msys", istr(a, find(n, "MSYS2 or Cygwin program cannot start")>0 &&
+               find(n, "GIT_SSH=")>0 && find(n, "likely the sandbox")<0 && !mtold), "1");
+        expect(t, "boxnote msys, other sandboxes",
+               istr(a, find(note(msys, 1, SANDBOX_BWRAP, "x", &mtold), "MSYS2")<0), "1");
         ToolEnv wte = {};
         wte.sandbox    = SANDBOX_BASECONTAINER;
         wte.shell.path = "C:/w64devkit/bin/sh.exe";

@@ -4698,7 +4698,8 @@ def sandbox_windows(t):
     = ask); a cache under LOCALAPPDATA takes writes; cmd's refused write
     says "Access is denied"; a loopback listener outside is reached. Git
     Bash, where there is one (MSYS2, which cannot start in it), runs
-    unsandboxed under auto, saying so, and required refuses it."""
+    unsandboxed under auto, saying so, and required refuses it; one of
+    its programs, run sandboxed, dies with a note that says why."""
     sbhost(t)
     if not getattr(t.host, "windows", False):
         raise Skip("BaseContainer is Windows'")
@@ -4752,6 +4753,17 @@ def sandbox_windows(t):
                     if p), None)
     if not gitbash:
         return
+    # One of its MSYS programs, from a sandboxed shell: it dies at its
+    # start, and the result says why
+    msysls = t.host.join(os.path.dirname(os.path.dirname(gitbash)), "usr", "bin", "ls.exe")
+    h, sid, run = sbsession(t)
+    try:
+        got = run(f"{shlex.quote(msysls)} /; echo rc=$?")
+        t.check("rc=0" not in got and "MSYS2 or Cygwin program cannot start" in got and
+                "GIT_SSH=" in got, f"an MSYS program, sandboxed: {got!r}")
+    finally:
+        h.close()
+
     base = t.host.read(t.config).split("[tools]\nshell = ")[0]
     for mode in ("auto", "required"):
         made = t.host.join(out, f"gb-{mode}")

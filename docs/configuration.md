@@ -511,9 +511,14 @@ out, as on Linux. Windows sets its own TMP, TEMP and LOCALAPPDATA in a
 container; the run's are put back. While a command runs the folders
 above git's control files in the workspace (`.git`, `.git/modules/M`)
 are held open and cannot be renamed, by the user either. MSYS2 and
-Cygwin programs (Git Bash, and so git's `sh` hooks) fail to start in
-it, and WSL is outside it: under `auto` such a shell's commands run
-unsandboxed, with a note in the shell tool's description, and
+Cygwin programs fail to start in it, refused the folder their runtime
+makes under `\BaseNamedObjects` (a fatal `NtCreateDirectoryObject`
+error, which the result explains to the agent). With Git for Windows
+that is its bash and `sh`, so git's hooks, its `ssh`, so git over ssh
+(set `GIT_SSH` to `C:\Windows\System32\OpenSSH\ssh.exe`), and its
+Perl commands; `git.exe` and the native programs beside it run. WSL is
+outside it. Under `auto` a shell of either kind (Git Bash, WSL) runs
+its commands unsandboxed, with a note in the shell tool's description, and
 `required` refuses them. A soft stop reaches the command as
 CTRL_BREAK. Gaps beyond Linux's: the Windows Error Reporting folders
 stay writable. None in the 32-bit build, on older Windows, in session
