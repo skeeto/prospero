@@ -978,11 +978,12 @@ def sc_todo_cap(model, n, req):
 
 
 def sc_todo_remind(model, n, req):
-    # Twelve changes without touching the list: one reminder
+    # Twelve changes without touching the list: a reminder; then twelve
+    # more with every item done: the other reminder
     if n == 0:
         yield from tool(model, n, "todo_write",
                         {"todos": [{"content": "many files", "status": "in_progress"}]})
-    elif n <= 13:
+    elif n <= 13 or 15 <= n <= 26:
         yield from tool(model, n, "write", {"path": f"f{n}.txt", "content": f"{n}\n"})
     elif n == 14:
         yield from tool(model, n, "todo_write", {"done": "many files"})

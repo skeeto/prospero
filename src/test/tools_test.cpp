@@ -1258,7 +1258,7 @@ static void test_tools(Test *t)
         old = push(a, old, x);
         old = push(a, old, y);
         expect(t, "todoshow", todoshow(a, old),
-               "Todo list, 0 of 2 done; in progress: write.\n");
+               "Todo list: 0 done, 2 left; in progress: write.\n");
         expect(t, "todoleft", todoleft(a, old), "[>] write\n[ ] test\n");
         expect(t, "todoshow empty", todoshow(a, now), "The todo list is empty now.");
         {
@@ -1266,7 +1266,7 @@ static void test_tools(Test *t)
             TodoItem s1 = {"Write the lexer.", TODO_ACTIVE};
             one = push(a, one, s1);
             expect(t, "todoshow one period", todoshow(a, one),
-                   "Todo list, 0 of 1 done; in progress: Write the lexer.\n");
+                   "Todo list: 0 done, 1 left; in progress: Write the lexer.\n");
         }
         expect(t, "todo same", istr(a, todoprogress(old, old)), "0");
         x.status = TODO_DONE;
@@ -1287,7 +1287,7 @@ static void test_tools(Test *t)
         TodoItem d1 = {"write", TODO_DONE}, d2 = {"test", TODO_DONE};
         alldone = push(a, alldone, d1);
         alldone = push(a, alldone, d2);
-        expect(t, "todoshow all done", todoshow(a, alldone), "Todo list, 2 of 2 done.\n");
+        expect(t, "todoshow all done", todoshow(a, alldone), "Todo list: all 2 done.\n");
 
         // Changes applied to a list, by name
         auto apply = [&](Slice<TodoItem> cur, Str json) -> Str {

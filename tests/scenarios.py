@@ -2586,15 +2586,15 @@ def todo(t):
     t.check(kinds == ["todo"], f"nudges {kinds}")
     text = r.last("nudge")["text"]
     # One line, not the list again (#47)
-    t.check(text.startswith("Your todo list still has 2 items not done (0 of 2 done); "
+    t.check(text.startswith("Your todo list still has 2 items not done; "
                             "in progress: write it. Continue") and "[ ]" not in text,
             f"nudge {text!r}")
     todos = r.all("todo")
     t.check(len(todos) == 2 and all(i["status"] == "done" for i in todos[1]["items"]),
             f"todo records {todos}")
     ends = r.all("tool.end")
-    t.check(ends[0]["text"].startswith("Todo list, 0 of 2 done") and
-            ends[1]["text"].startswith("Todo list, 2 of 2 done"), "the lists shown")
+    t.check(ends[0]["text"].startswith("Todo list: 0 done, 2 left") and
+            ends[1]["text"].startswith("Todo list: all 2 done"), "the lists shown")
     t.check(r.last("turn.end").get("why") == "done", "the turn ends")
 
 
@@ -2627,12 +2627,12 @@ def todo_ops(t):
         [("write a", "done"), ("write b", "done")],
     ], f"lists {lists}")
     ends = [(e["status"], e["text"]) for e in r.all("tool.end")]
-    t.check(ends[2] == ("ok", "Todo list, 1 of 2 done; in progress: write b.\n"),
+    t.check(ends[2] == ("ok", "Todo list: 1 done, 1 left; in progress: write b.\n"),
             f"after done {ends[2]!r}")
     t.check(ends[4][0] == "error" and 'no item "write z"' in ends[4][1], f"bad name {ends[4]!r}")
     t.check(ends[5][0] == "error" and "add: is no longer taken" in ends[5][1],
             f"older change {ends[5]!r}")
-    t.check(ends[-1] == ("ok", "Todo list, 2 of 2 done.\n"), f"the end {ends[-1]!r}")
+    t.check(ends[-1] == ("ok", "Todo list: all 2 done.\n"), f"the end {ends[-1]!r}")
     hint = "Next time, send todo_write in the same response"
     t.check(hint not in ends[0][1] and hint in ends[6][1] and hint not in ends[7][1],
             "the hint only for a list alone in its response, with items left")
@@ -2664,20 +2664,24 @@ def todo_cap(t):
     t.check(r.last("turn.end").get("why") == "done", "the turn ends anyway")
 
 
-@scenario(bound=15)
+@scenario(bound=30)
 def todo_remind(t):
-    """Twelve changes without the list changing: one reminder, which
-    asks for done and nothing else."""
+    """Twelve changes without the list changing: a reminder, which asks
+    for done and nothing else. Twelve more once every item is done: one
+    that asks for a new list only if the work is new (#131)."""
     r = t.run()
     t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
-    kinds = [n["kind"] for n in r.all("nudge")]
-    t.check(kinds == ["todo_reminder"], f"nudges {kinds}")
-    text = r.last("nudge")["text"]
+    nudges = r.all("nudge")
+    kinds = [n["kind"] for n in nudges]
+    t.check(kinds == ["todo_reminder"] * 2, f"nudges {kinds}")
+    text = nudges[0]["text"]
     t.check("todo_write (done)" in text and "rename" not in text, f"reminder {text!r}")
-    names = r.names()
-    at = names.index("nudge")
-    t.check(sum(1 for e in r.events[:at] if e.get("ev") == "tool.end") == 13,
-            "after the twelfth change")
+    text = nudges[1]["text"]
+    t.check("every item on your todo list was done" in text and
+            "the new list" in text and "(done)" not in text, f"all done {text!r}")
+    ats = [i for i, e in enumerate(r.events) if e.get("ev") == "nudge"]
+    ends = [sum(1 for e in r.events[:at] if e.get("ev") == "tool.end") for at in ats]
+    t.check(ends == [13, 27], f"after the twelfth changes {ends}")
 
 
 @scenario(bound=20)
@@ -11262,7 +11266,7 @@ def todo_compact(t):
     nudges = [e for e in logged(t, sid) if e.get("ev") == "nudge"]
     texts = [e["text"] for e in nudges]
     t.check([e["kind"] for e in nudges] == ["todo"] * 6, f"nudges {texts}")
-    line = "1 item not done (1 of 2 done); in progress: sum them."
+    line = "1 item not done; in progress: sum them."
     t.check(all(line in x and "[" not in x for x in texts[:3]), f"before {texts[:3]}")
     t.check("not done:\n[>] sum them\n" in texts[3] and "read the files" not in texts[3],
             f"after the compaction {texts[3]!r}")

@@ -4322,10 +4322,12 @@ static Str todolist(Arena *a, Slice<TodoItem> items)
     return finish(&b);
 }
 
-// A list after a change, in one line: the count done and the item in
-// progress. Not the items themselves: the agent has them from its own
-// calls, and a name that matches none gets the whole list back. Echoing
-// them cost every call input tokens (a 50-item list, ~1,800).
+// A list after a change, in one line: the counts done and left, and the
+// item in progress. Not the items themselves: the agent has them from
+// its own calls, and a name that matches none gets the whole list back.
+// Echoing them cost every call input tokens (a 50-item list, ~1,800).
+// No "N of M done": a model read the M as the most items a list may
+// have, not its length (#131).
 static Str todoshow(Arena *a, Slice<TodoItem> items)
 {
     if (!items.len) {
@@ -4340,11 +4342,17 @@ static Str todoshow(Arena *a, Slice<TodoItem> items)
         }
     }
     Buf b(a, 64 + active.len);
-    print(&b, "Todo list, ");
-    print(&b, (i64)done);
-    print(&b, " of ");
-    print(&b, (i64)items.len);
-    print(&b, " done");
+    if (done == items.len) {
+        print(&b, "Todo list: all ");
+        print(&b, (i64)done);
+        print(&b, " done");
+    } else {
+        print(&b, "Todo list: ");
+        print(&b, (i64)done);
+        print(&b, " done, ");
+        print(&b, (i64)(items.len - done));
+        print(&b, " left");
+    }
     if (active.data) {
         print(&b, "; in progress: ");
         print(&b, active);

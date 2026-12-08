@@ -9455,11 +9455,6 @@ static b32 todonudge(Session *s, Arena scratch)
         print(&b, ":\n");
         print(&b, left);
     } else {
-        print(&b, " (");
-        print(&b, (i64)(s->todos.len - open));
-        print(&b, " of ");
-        print(&b, (i64)s->todos.len);
-        print(&b, " done)");
         if (active.data) {
             print(&b, "; in progress: ");
             print(&b, active);
@@ -9467,9 +9462,9 @@ static b32 todonudge(Session *s, Arena scratch)
         b32 stop = active.len && active[active.len-1]=='.';
         print(&b, stop ? Str(" ") : Str(". "));
     }
-    print(&b, "Continue with them now. If some are finished already, or "
-              "will not be done, mark them with todo_write (done, or remove) "
-              "first, then end your turn.");
+    print(&b, "Continue with them now. If some are finished already, mark "
+              "them with todo_write (done). If some will not be done, send "
+              "todos, the list without them. Then end your turn.");
     Str text = finish(&b);
     if (!nudge(s, scratch, N_TODO, text)) {
         return 0;
@@ -9481,13 +9476,22 @@ static b32 todonudge(Session *s, Arena scratch)
 
 
 // After a step: many changes without the list changing is a sign that
-// it has gone stale.
+// it has gone stale. With every item done, the work is likely new, and
+// there is nothing left to mark (#131).
 static void todoremind(Session *s, Arena scratch)
 {
     if (!s->todos.len || s->mutations<TODO_REMIND) {
         return;
     }
     s->mutations = 0;
+    if (!todoleft(&scratch, s->todos).data) {
+        nudge(s, scratch, N_REMIND, "You have made 12 changes since every "
+              "item on your todo list was done. If you are on new work of "
+              "several steps, send todo_write with todos, the new list, in "
+              "the same response as your next tool call. If not, leave the "
+              "list as it is.");
+        return;
+    }
     nudge(s, scratch, N_REMIND, "You have made 12 changes since your todo "
           "list last changed. If an item is finished, mark it with todo_write "
           "(done), in the same response as your next tool call. If not, "
