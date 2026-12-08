@@ -3880,8 +3880,9 @@ static void settingsitem(Gui *g, Arena a, Str label, Str kind, Str name)
 }
 
 // The shells a host lists (shells), as menu items: the current one
-// checked, one not found disabled, with why. Asked for anew each time
-// the list opens.
+// checked, one not found or refused disabled, with why, and one whose
+// commands would run unsandboxed though [sandbox] mode asks for the
+// sandbox in amber, with why. Asked for anew each time the list opens.
 static void shellitems(Gui *g, Arena a, GuiSession *s, b32 opened)
 {
     GuiHost *h   = s->host;
@@ -3900,14 +3901,25 @@ static void shellitems(Gui *g, Arena a, GuiSession *s, b32 opened)
         b32       cur = sh->name == now;
         Str       lbl = sh->name==h->shelldflt ? concat(&a, sh->name, "  (default)")
                                                : sh->name;
+        b32 amber = sh->ok && sh->unboxed.len;
+        if (amber) {
+            ImGui::PushStyleColor(ImGuiCol_Text, g->pal->amber);
+        }
         if (ImGui::MenuItem(cstr0(&a, lbl), 0, cur, sh->ok && !cur)) {
             s->note = {};
             guishell(g, s, sh->name);
+        }
+        if (amber) {
+            ImGui::PopStyleColor();
         }
         itemnamed(g, concat(&a, "shell ", sh->name));
         Str tip = !sh->ok      ? sh->err :
                   sh->desc.len ? concat(&a, concat(&a, sh->path, "\n"), sh->desc)
                                : sh->path;
+        if (amber) {
+            tip = concat(&a, concat(&a, concat(&a, "Its commands run unsandboxed: ",
+                                               sh->unboxed), ".\n"), tip);
+        }
         if (tip.len) {
             itemtip("%s", cstr0(&a, tip));
         }
@@ -3918,7 +3930,10 @@ static void shellitems(Gui *g, Arena a, GuiSession *s, b32 opened)
 }
 
 // The session's shell, a list of those its host has to switch to
-// (shell) while idle, on hosts whose engine can: whether it drew.
+// (shell) while idle, on hosts whose engine can: whether it drew. Its
+// label is amber where [sandbox] mode = auto runs the shell's commands
+// unsandboxed (no sandbox here, or a shell that cannot run in it), and
+// red where required refuses them, as the host's shells say.
 static b32 drawshellpick(Gui *g, Arena a, GuiSession *s, View *v)
 {
     if (!hostcap(s->host, "shell") || !v->shell.len) {
@@ -3928,6 +3943,22 @@ static b32 drawshellpick(Gui *g, Arena a, GuiSession *s, View *v)
         }
         return 0;
     }
+    GuiHost *h = s->host;
+    if ((!h->shellsgot && !h->shellserr.len) || h->shellsold) {
+        hostshells(g, h);
+        h->shellsold = h->shellsid ? 0 : h->shellsold;
+    }
+    GuiShell *cur = 0;
+    for (iz i = 0; i < h->shells.len; i++) {
+        cur = h->shells[i].name==v->shell ? &h->shells[i] : cur;
+    }
+    Str boxtip = !cur          ? Str{} :
+                 !cur->ok      ? concat(&a, concat(&a, "Its commands are refused: ", cur->err), ".") :
+                 cur->unboxed.len ? concat(&a, concat(&a, "Its commands run unsandboxed: ",
+                                                     cur->unboxed), ".")
+                               : Str{};
+    u32 color = !boxtip.len ? ImGui::GetColorU32(ImGuiCol_Text) :
+                !cur->ok    ? g->pal->bad : g->pal->amber;
     Str why = g->enginekind==ENGINE_FAKE ? Str("No engine") :
               sesswhy(g, s, "shell", !planwaits(v), 0);
     Str label = concat(&a, shorten(&a, v->shell, 24),
@@ -3935,12 +3966,17 @@ static b32 drawshellpick(Gui *g, Arena a, GuiSession *s, View *v)
     if (why.len) {
         ImGui::BeginDisabled();
     }
+    ImGui::PushStyleColor(ImGuiCol_Text, color);
+    g->shelltext = color;  // for CHK_SHELLTINT
     b32 click = ImGui::Button(cstr0(&a, label));
+    ImGui::PopStyleColor();
     if (why.len) {
         ImGui::EndDisabled();
     }
     itemnamed(g, "shell picker");
-    whytip(why.len ? why : concat(&a, "The shell commands run in, ", v->shellpath));
+    Str tip = concat(&a, "The shell commands run in, ", v->shellpath);
+    tip = boxtip.len ? concat(&a, concat(&a, boxtip, "\n"), tip) : tip;
+    whytip(why.len ? why : tip);
     b32 opened = 0;
     if (click || (g->pickshell==s && !why.len)) {
         ImGui::OpenPopup("##shellpop");
@@ -15485,7 +15521,15 @@ static void drawperms(Gui *g)
         ImGui::TextWrapped("%.*s", (int)line.len, (char *)line.data);
         ImGui::PopStyleColor();
     };
-    if (boxed) {
+    if (p->unboxed.len) {
+        // Not in the session's shell, though [sandbox] mode asks for it
+        Str who = p->shell.len ? concat(&a, concat(&a, "Commands in ", p->shell), " are ")
+                               : Str("Commands are ");
+        amber(p->sbmode == "required"
+              ? concat(&a, concat(&a, concat(&a, who, "refused: [sandbox] mode = required, "
+                                                      "and "), p->unboxed), ".")
+              : concat(&a, concat(&a, concat(&a, who, "not sandboxed: "), p->unboxed), "."));
+    } else if (boxed) {
         Str name = p->sandbox=="seatbelt" ? Str("Seatbelt") :
                    p->sandbox=="bwrap" ? Str("bubblewrap") :
                    p->sandbox=="landlock" ? Str("Landlock") :

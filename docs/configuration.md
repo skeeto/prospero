@@ -456,7 +456,12 @@ programs, sudo among them, fail in every mode; `mode = off` is for a
 machine where the agent needs them. A sandbox that fails to start
 fails the command (exit 126), in `auto` as in `required`: only the
 configuration chooses to run unsandboxed. `required` refuses every
-command where there is none. A shell runs inside `prospero --sandbox`,
+command where there is none, and the shell tool's description tells
+the agent so. The session bar's shell list is amber where `auto` runs
+the session's shell unsandboxed (no sandbox here, or a shell that
+cannot run in it), and red where `required` refuses it; in the list
+itself such shells are amber, or disabled, each tooltip saying why, and
+the Permissions pane says the same of the session's shell. A shell runs inside `prospero --sandbox`,
 which confines itself, then execs the shell, so its process is the
 shell's (under bwrap, bwrap's own runs beside it); variables that
 steer the loader (`LD_*`, `DYLD_*`, glibc's) reach only the shell,

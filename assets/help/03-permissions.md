@@ -208,8 +208,10 @@ refuses every command where the system has no sandbox (on Windows,
 see above). Terminal tabs and their Run blocks, your commands
 (`[command NAME]`), evals' task commands and searches are never
 sandboxed. Each command starts in the working directory, sandboxed
-or not. The Permissions pane says how commands
-run.
+or not. The Permissions pane says how commands run, and the session
+bar's shell list shows it: amber where `auto` runs that shell's
+commands unsandboxed, red where `required` refuses them, its tooltip
+saying why.
 
 ## Attended and unattended
 

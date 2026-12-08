@@ -1622,5 +1622,17 @@ static void test_tools(Test *t)
         wd = shelldesc(a, &wte);
         expect(t, "shelldesc basecontainer msys", istr(a, find(wd, "cannot run sandboxed")>0 &&
                find(wd, "Commands run sandboxed")<0), "1");
+        // Under required, told before it tries: refused, in that shell or in any
+        wte.sbrequired = 1;
+        wd = shelldesc(a, &wte);
+        expect(t, "shelldesc required msys", istr(a, find(wd, "commands cannot run: the "
+               "user's [sandbox] mode = required")>0 && find(wd, "Do not call")<0), "1");
+        wte.sandbox = 0;
+        wd = shelldesc(a, &wte);
+        expect(t, "shelldesc required none", istr(a, find(wd, "no sandbox here. Do not "
+               "call it")>0 && find(wd, "Commands run sandboxed")<0), "1");
+        wte.sbrequired = 0;
+        wd = shelldesc(a, &wte);
+        expect(t, "shelldesc auto none", istr(a, find(wd, "mode = required")<0), "1");
     }
 }

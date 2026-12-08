@@ -7685,6 +7685,31 @@ static b32 sandboxes(Session *s, Shell *sh)
            sandboxbackend(e)!=SANDBOX_OFF && !shellboxless(e, sh).len;
 }
 
+// Why commands in shell sh do not run sandboxed though [sandbox] mode
+// asks for it, auto or required (which refuses them instead), or null:
+// where they do, and under off, which never sandboxes. For the window's
+// shell picker and Permissions pane (putshell, cmdgrants).
+static Str shellnobox(Engine *e, Arena *a, Shell *sh)
+{
+    if (sandboxmode(e) == SBMODE_OFF) {
+        return {};
+    }
+    SandboxProbe *p = sandboxprobe(e);
+    if (p->backend == SANDBOX_OFF) {
+        return p->why.len ? concat(a, concat(a, "this system has no sandbox (", p->why), ")")
+                          : Str("this system has no sandbox");
+    }
+    Str off = shellboxless(e, sh);
+    if (off.len) {
+        return off;
+    } else if (!sh->path.len || sh->kind==SHELL_BUILTIN) {
+        return "no shell program";
+    } else if (!e->te.self.len) {
+        return "Prospero cannot find its own program, which starts the sandbox";
+    }
+    return {};
+}
+
 // An absolute path's real form, for the sandbox, which matches only
 // those; a relative one, as a variable may hold, is no path at all.
 static Str sbreal(Engine *e, Arena *a, Str path)
@@ -21040,6 +21065,7 @@ static void jobconf(Session *s)
     s->te.jobtimeout = dft<1 ? 1 : dft>max ? max : dft;
     s->te.resume     = parseint(trim(cfgget(cfg, "tools", "", "auto_resume", 0))).val != 0;
     s->te.sandbox    = s->e->te.self.len ? sandboxbackend(s->e) : SANDBOX_OFF;
+    s->te.sbrequired = sandboxmode(s->e) == SBMODE_REQUIRED;
 }
 
 // Discover the session's instruction files, unless its log told which
@@ -27181,7 +27207,7 @@ static i32 putsandbox(Engine *e, JsonOut *w)
 
 // A shell for the shells reply, with how its commands run (putsandbox);
 // under [sandbox] mode = required with none, it is not ok.
-static void putshell(Engine *e, JsonOut *w, Str name, Shell *sh, Str err)
+static void putshell(Engine *e, Arena tmp, JsonOut *w, Str name, Shell *sh, Str err)
 {
     b32 ok = sh->path.len > 0;
     putobject(w);
@@ -27191,17 +27217,16 @@ static void putshell(Engine *e, JsonOut *w, Str name, Shell *sh, Str err)
         putstrkey(w, "kind", shellkinds[sh->kind]);
     }
     if (sh->path.len) {
-        i32  sb   = putsandbox(e, w);
-        Str  off  = sb==SANDBOX_OFF ? Str{} : shellboxless(e, sh);
-        b32  can  = e->te.self.len>0 && !off.len;
-        if (off.len) {
-            putstrkey(w, "unsandboxed", off);  // under auto, runs without
+        i32 sb  = putsandbox(e, w);
+        Str why = shellnobox(e, &tmp, sh);
+        if (why.len) {
+            putstrkey(w, "unsandboxed", why);  // under auto, runs without
         }
-        if ((sb==SANDBOX_OFF || !can) && sandboxmode(e)==SBMODE_REQUIRED) {
+        if (why.len && sandboxmode(e)==SBMODE_REQUIRED) {
             ok  = 0;
-            err = sb==SANDBOX_OFF
-                ? Str("[sandbox] mode = required, but this system has no sandbox")
-                : Str("[sandbox] mode = required, but this shell cannot run in it");
+            err = concat(&tmp, sb==SANDBOX_OFF
+                ? Str("[sandbox] mode = required, but ")
+                : Str("[sandbox] mode = required, but this shell cannot run in it: "), why);
         }
     }
     if (sh->desc.len) {
@@ -27237,7 +27262,7 @@ static void cmdshells(Engine *e, Arena scratch, i64 id)
     for (iz i = 0; i < names.len; i++) {
         Str   err = {};
         Shell sh  = shellnamed(e, &scratch, tmp, names[i], 0, win, &err);
-        putshell(e, &w.json, names[i], &sh, err);
+        putshell(e, tmp, &w.json, names[i], &sh, err);
     }
     Str kw[] = {"bash", "zsh", "sh", "powershell", "cmd"};
     for (iz i = win ? 2 : 0; i < countof(kw); i++) {
@@ -27248,12 +27273,12 @@ static void cmdshells(Engine *e, Arena scratch, i64 id)
         Str   err = {};
         Shell sh  = dup ? Shell{} : shellnamed(e, &scratch, tmp, kw[i], 0, win, &err);
         if (sh.path.len) {
-            putshell(e, &w.json, kw[i], &sh, {});
+            putshell(e, tmp, &w.json, kw[i], &sh, {});
         }
     }
     Shell prog = shellprog(e, &scratch, tmp, win);
     if (prog.path.len) {
-        putshell(e, &w.json, prog.name, &prog, {});
+        putshell(e, tmp, &w.json, prog.name, &prog, {});
     }
     putend(&w.json);
     emit(e, evend(&w));
@@ -27295,8 +27320,17 @@ static void cmdgrants(Engine *e, Session *s, Arena scratch, i64 id)
     putintkey(&w.json, "id", id);
     putintkey(&w.json, "ok", 1);
 
-    // How the agent's commands run (sandbox.cpp)
+    // How the agent's commands run (sandbox.cpp), and in the session's
+    // shell, why not sandboxed if not
     putsandbox(e, &w.json);
+    {
+        Arena tmp = carve(&scratch, 1<<12);
+        Str   why = shellnobox(e, &tmp, &s->te.shell);
+        putstrkey(&w.json, "shell", s->te.shell.name);
+        if (why.len) {
+            putstrkey(&w.json, "unsandboxed", why);
+        }
+    }
 
     putkey(&w.json, "roots");
     putarray(&w.json);

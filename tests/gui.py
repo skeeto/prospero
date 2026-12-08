@@ -2423,10 +2423,13 @@ def main():
                          f"\n[endpoint cop]\nkind = copilot\nurl = {curl}/copilot\n"))
     elif args.mode == "sessions":
         # A model and a shell to switch to; a remote listed always,
-        # never reached, and one listed only while connected
+        # never reached, and one listed only while connected; [sandbox]
+        # mode = auto with no sandbox (PROSPERO_TEST_SANDBOX=none below),
+        # so that the shell list's label is amber
         before = config(curl, model, 60,
                         f"\n[model fake:gui_b:{nonce}]\ntemperature = 0.5\n"
                         "\n[shell other]\nprogram = sh\ndescription = A second shell\n"
+                        "\n[sandbox]\nmode = auto\n"
                         "\n[remote far]\nssh = far.invalid\n"
                         "\n[remote hidden]\nssh = hidden.invalid\nlist = connected\n")
         if isinstance(host, Local):
@@ -2722,6 +2725,8 @@ def main():
             env = FSSTALL
         if args.builtin and args.host:
             env = {"PROSPERO_BUILTIN_MODEL": args.builtin}
+        if args.mode == "sessions":
+            env = dict(env or {}, PROSPERO_TEST_SANDBOX="none")  # see its config
         if args.mode == "a11y":
             # The accessibility log, which the "logged" checks read, is
             # kept only in a developer build (Debug) or with a trace: a

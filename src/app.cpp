@@ -466,7 +466,8 @@ struct GuiShell {
     Str path;
     Str desc;
     b32 ok;
-    Str err;   // why not, if not
+    Str err;      // why not, if not
+    Str unboxed;  // why its commands run unsandboxed though [sandbox] asks
 };
 
 // A [model NAME] section of a host's configuration, and the id it
@@ -551,11 +552,13 @@ struct GuiHost {
     b32        listgot;    // eps is an answer
     Str        listsig;    // that answer, to tell when it changed
     // Its shells (shells), asked anew each time a shell picker opens,
-    // the latest answer shown while the next is asked for
+    // or shows them stale (its configuration loaded again), the latest
+    // answer shown while the next is asked for
     Slice<GuiShell> shells;
     Str        shelldflt;  // what new sessions start in
     i64        shellsid;   // its shells in flight, 0 if none
     b32        shellsgot;  // shells is an answer
+    b32        shellsold;  // to ask again: its configuration changed
     Str        shellserr;  // why the latest asking failed
     // A thin engine's (relay.offer): what it was offered, and its calls'
     // relay.data lines waiting for room in its link, in order
@@ -1100,6 +1103,8 @@ struct Perms {
     Str            sandbox;  // the commands' backend, off, or empty for
     Str            sbmode;   //   an engine before (grants' sandbox), and
     Str            sbwhy;    //   why there is none
+    Str            shell;    // the session's shell, and why its commands
+    Str            unboxed;  //   are not sandboxed though mode asks it
     Arena          mem;
     byte          *base;
     char           add[1024];  // the add row's path, and its access:
@@ -2515,6 +2520,7 @@ struct Gui {
     Named              named[NAMED_MAX];
     i32                nnamed;
     u32                modetext;     // the mode list's label colour, as drawn
+    u32                shelltext;    // and the shell list's
     u8                 sidedump[SIDEDUMP_MAX];  // the sidebar's tree, drawn last
     iz                 sidelen;
     ImGuiID            dockspace;
@@ -3222,6 +3228,7 @@ static void onhostshells(Gui *g, GuiHost *h, Json *j, b32 ok)
         sh.desc = clone(&g->perm, jsonstr(jsonget(k, "desc")));
         sh.ok   = jsonflag(jsonget(k, "ok"), 0);
         sh.err  = clone(&g->perm, jsonstr(jsonget(k, "error")));
+        sh.unboxed = clone(&g->perm, jsonstr(jsonget(k, "unsandboxed")));
         if (sh.name.len) {
             list = push(&g->perm, list, sh);
         }
@@ -7249,6 +7256,8 @@ static void onperms(Gui *g, GuiSession *s, Json *j, b32 ok, Str err)
     p->sandbox = clone(m, jsonstr(jsonget(sb, "backend")));
     p->sbmode  = clone(m, jsonstr(jsonget(sb, "mode")));
     p->sbwhy   = clone(m, jsonstr(jsonget(sb, "why")));
+    p->shell   = clone(m, jsonstr(jsonget(j, "shell")));
+    p->unboxed = clone(m, jsonstr(jsonget(j, "unsandboxed")));
     for (Json *k = jsonget(j, "roots")->child; k; k = k->next) {
         PermRow r = {};
         r.kind   = "root";
@@ -9519,6 +9528,7 @@ static b32 guiapply(Gui *g, GuiHost *h, Arena a, EvRec *r, Str line)
         }
         return 1;
     case EV_CONFIG:
+        h->shellsold = 1;  // their sandboxes too, for the shell pickers
         // The main engine's configuration loaded again: Settings and the
         // [ui] settings as the file now says, once no field is mid-edit
         if (h==g->main && g->cfg &&
@@ -16262,6 +16272,7 @@ enum : i32 {
     CHK_PLANREADING,  // the plan waiting is being read again from its ssh
                       // remote, Approve held, and says so
     CHK_BYPASS,       // dx 1: the session shown is in Bypass, its mode in red; 0 not
+    CHK_SHELLTINT,    // the shell list's label: dx 0 plain, 1 amber, 2 red
     CHK_LAUNCHDIR,    // the session shown is in the launch's directory (DIR)
     CHK_OPENED,       // dx sessions asked for by launches and open events,
                       // the one shown in a directory ending in text, if any
@@ -16722,6 +16733,7 @@ static Str chknames[] = {
     "the agent heard that the plan it carries out was revised by hand",
     "the plan is being read again from its host, Approve held meanwhile",
     "Bypass mode is on or off as it should be, in red when on",
+    "the shell list's label tinted as its sandbox says",
     "the launch's directory has the session shown, made after hello",
     "launches and open events asked for as many sessions as they should",
     "the second launch's directory has the session shown, the window up",
@@ -21112,6 +21124,9 @@ static DriveOp sessionsops[] = {
     {OP_UP, 0, 0, 0, 1500, ""},
     {OP_WAIT, W_MARK, 0, 0, 5000, "Shell"},
     {OP_CHECK, CHK_MARK, 0, 0, 0, "Shell: other"},
+    // In amber, as [sandbox] mode = auto runs its commands unsandboxed,
+    // with no sandbox here (tests/gui.py)
+    {OP_CHECK, CHK_SHELLTINT, 1, 0, 0, ""},
     // Its effort, from the picker beside the model's: a level of the
     // chat endpoint's, then the model's own again, each marked
     {OP_MOVE, T_NAMED, 0, 0, 100, "effort picker"},
@@ -30836,6 +30851,14 @@ static b32 drivecheck(Gui *g, i32 chk)
     case CHK_PLANMODE: {
         DriveOp *op = &g->ops[g->drivepc-1];
         return g->sess && v->plan==(b32)op->dx && (!op->text.len || v->role==op->text);
+    }
+    case CHK_SHELLTINT: {
+        // Amber where its commands run unsandboxed under [sandbox] mode =
+        // auto, red where required refuses them
+        i32 want = (i32)g->ops[g->drivepc-1].dx;
+        u32 col  = g->shelltext & 0xffffff;
+        i32 got  = col==(g->pal->bad & 0xffffff) ? 2 : col==(g->pal->amber & 0xffffff) ? 1 : 0;
+        return g->sess && got==want;
     }
     case CHK_BYPASS: {
         // In Bypass, the session bar's mode list's label in red

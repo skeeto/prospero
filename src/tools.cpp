@@ -209,6 +209,7 @@ struct ToolEnv {
     i32 year;        // when the prefix was built, for web_search
     b32 cmds;        // commands ([command]) are offered too
     i32 sandbox;     // SANDBOX_*: the agent's commands are sandboxed so
+    b32 sbrequired;  // [sandbox] mode = required: else refused
 };
 
 static i32 toolfind(Str name)
@@ -571,7 +572,17 @@ static b32 shellboxable(ToolEnv *te, Shell *sh)
 // mode changes.
 static void shellboxed(Buf *b, ToolEnv *te)
 {
-    if (!te->sandbox) {
+    if (te->sbrequired && !te->sandbox) {
+        print(b, " Its commands cannot run: the user's [sandbox] mode = required "
+                 "runs them only sandboxed, and there is no sandbox here. Do not "
+                 "call it; tell the user when the task needs a command.");
+        return;
+    } else if (!te->sandbox) {
+        return;
+    } else if (te->sbrequired && !shellboxable(te, &te->shell)) {
+        print(b, " This shell's commands cannot run: the user's [sandbox] mode = "
+                 "required runs them only sandboxed, and BaseContainer starts no "
+                 "MSYS2 or Cygwin program, and does not reach WSL.");
         return;
     } else if (!shellboxable(te, &te->shell)) {
         print(b, " This shell's commands cannot run sandboxed (BaseContainer starts "

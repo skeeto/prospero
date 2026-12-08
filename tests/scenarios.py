@@ -4626,18 +4626,42 @@ def sandbox_off(t):
 @scenario(conf={"_tools": {"auto_resume": 0}, "_sandbox": {"mode": "required"}}, bound=60)
 def sandbox_required(t):
     """mode = required with no sandbox (as on Windows) refuses every
-    shell's commands, saying why, and the shells reply says none is ok."""
-    h = t.headless(env={"PROSPERO_TEST_SANDBOX": "none"})
+    shell's commands, foreground and background, saying why, and the
+    shell tool's description says so before; the shells reply says none
+    is ok, and why, and grants that the session's shell is refused. Under
+    auto the same shells are ok, with why they run unsandboxed (the
+    window's shell list in amber)."""
+    env = {"PROSPERO_TEST_SANDBOX": "none"}
+    h = t.headless(env=env)
     try:
         shells = [x for x in h.call("shells").get("shells", []) if x.get("path")]
         t.check(shells and all(not x.get("ok") and "required" in x.get("error", "") and
+                               "no sandbox (PROSPERO_TEST_SANDBOX=none)" in x["error"] and
                                x.get("sandbox", {}).get("backend") == "off" and
                                x["sandbox"].get("mode") == "required" for x in shells),
                 f"the shells reply: {shells}")
         sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        g = h.call("grants", sid=sid)
+        t.check(g.get("shell") and "no sandbox" in g.get("unsandboxed", ""),
+                f"grants: {g.get('shell')!r} {g.get('unsandboxed')!r}")
         got = shcall(t, h, sid, "echo made > made.txt")["text"]
         t.check("mode = required" in got and t.file("made.txt") is None,
                 f"required, none: {got!r}")
+        got = shcall(t, h, sid, {"command": "echo bg > bg.txt", "background": True})["text"]
+        t.check("mode = required" in got, f"required, none, background: {got!r}")
+        tools = h.all("prefix", sid)[-1].get("tools", "")
+        t.check("no sandbox here. Do not call it" in tools, "the shell tool's description")
+    finally:
+        h.close()
+    time.sleep(0.5)
+    t.check(t.file("bg.txt") is None, "no background job ran")
+
+    t.host.write(t.config, t.host.read(t.config).replace("mode = required", "mode = auto"))
+    h = t.headless(env=env)
+    try:
+        shells = [x for x in h.call("shells").get("shells", []) if x.get("path")]
+        t.check(shells and all(x.get("ok") and "no sandbox" in x.get("unsandboxed", "")
+                               for x in shells), f"auto: the shells reply: {shells}")
     finally:
         h.close()
 
