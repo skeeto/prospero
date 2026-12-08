@@ -8293,6 +8293,12 @@ static ShellCmd sessioncmd(Session *s, Arena *a, Shell *in, Str command,
             }
             sc.wrap      = sandboxargv(a, s->e->te.self, guard, {}, {}, {});
             sc.stopevent = 1;
+            // ssh, git's too, by Windows' own, as Git's cannot start here
+            Str ssh = sandboxbackend(s->e)==SANDBOX_BASECONTAINER
+                    ? winssh(a, *env) : Str{};
+            if (ssh.len && os_stat(s->e->os, *a, ssh).type==STAT_FILE) {
+                *env = sandboxsshenv(a, *env, ssh);
+            }
         } else {
             sc.argv = sandboxargv(a, s->e->te.self, guard, state, loader, sc.argv);
         }

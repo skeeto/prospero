@@ -3594,6 +3594,56 @@ static Str envget(Slice<Str> env, Str name, b32 windows)
     return {};
 }
 
+// Windows' own ssh (System32\OpenSSH), with forward slashes, or null
+// without SystemRoot.
+static Str winssh(Arena *a, Slice<Str> env)
+{
+    Str root = envget(env, "SystemRoot", 1);
+    if (!root.len) {
+        return {};
+    }
+    Str r = concat(a, root, "/System32/OpenSSH/ssh.exe");
+    for (iz i = 0; i < r.len; i++) {
+        r.data[i] = r[i]=='\\' ? '/' : r[i];
+    }
+    return r;
+}
+
+// The environment of a command sandboxed in BaseContainer, given
+// Windows' own ssh, there. Git for Windows' ssh is MSYS2's, which cannot
+// start there, nor can its sh, which git runs GIT_SSH_COMMAND through
+// when it has arguments, as envoverlay's has. So in place of that one
+// (another left alone), git gets GIT_SSH, unless set: a path alone,
+// which git runs directly. That cannot carry BatchMode, so every
+// ssh's prompts (passwords, unknown host keys) go to an askpass program
+// that isn't there, and fail at once instead of waiting on a console no
+// one sees.
+static Slice<Str> sandboxsshenv(Arena *a, Slice<Str> env, Str ssh)
+{
+    Str ours = {};
+    for (iz k = 0; k < countof(envoverlay); k++) {
+        ours = envoverlay[k][0]==Str("GIT_SSH_COMMAND") ? envoverlay[k][1] : ours;
+    }
+    Str  cmd  = envget(env, "GIT_SSH_COMMAND", 1);
+    b32  swap = !cmd.data || cmd==ours;
+    Slice<Str> r = {};
+    for (iz i = 0; i < env.len; i++) {
+        if ((swap && envnameis(env[i], "GIT_SSH_COMMAND", 1)) ||
+                envnameis(env[i], "SSH_ASKPASS_REQUIRE", 1) ||
+                envnameis(env[i], "SSH_ASKPASS", 1)) {
+            continue;
+        }
+        r = push(a, r, env[i]);
+    }
+    if (swap && !envget(env, "GIT_SSH", 1).data) {
+        r = push(a, r, concat(a, "GIT_SSH=", ssh));
+    }
+    r = push(a, r, Str("SSH_ASKPASS_REQUIRE=force"));
+    Str dir = takehead(ssh, ssh.len - Str("ssh.exe").len);
+    r = push(a, r, concat(a, concat(a, "SSH_ASKPASS=", dir), "no-askpass.exe"));
+    return r;
+}
+
 // A window the desktop started on macOS (Dock, Spotlight, Finder) gets
 // launchd's environment, with this PATH and nothing from the user's
 // profile, so Homebrew's programs, say, are not found. Seeing it, the
@@ -4064,9 +4114,11 @@ static void shellboxnote(Buf *b, Str head, Str tail, ShellEnd *e)
                  "(BaseContainer): Git for Windows' bash, sh, ssh and perl among "
                  "them, so git's hooks, git over ssh, a clone of a local path "
                  "and git's Perl commands fail too. Use native programs: for git "
-                 "over ssh, Windows' own OpenSSH "
-                 "(GIT_SSH=C:/Windows/System32/OpenSSH/ssh.exe). For a hook or a "
-                 "local clone, tell the user, who can run that git command]");
+                 "over ssh, Windows' own OpenSSH, which commands get as GIT_SSH "
+                 "unless GIT_SSH_COMMAND or core.sshCommand names another "
+                 "(GIT_SSH_COMMAND=C:/Windows/System32/OpenSSH/ssh.exe, a path "
+                 "alone, overrides both). For a hook or a local clone, tell the "
+                 "user, who can run that git command]");
         return;
     }
     Str refused = sandboxrefusal(e->sandbox);

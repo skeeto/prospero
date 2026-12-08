@@ -517,10 +517,19 @@ are held open and cannot be renamed, by the user either. MSYS2 and
 Cygwin programs fail to start in it, refused the folder their runtime
 makes under `\BaseNamedObjects` (a fatal `NtCreateDirectoryObject`
 error, which the result explains to the agent). With Git for Windows
-that is its bash and `sh`, so git's hooks, its `ssh`, so git over ssh
-(set `GIT_SSH` to `C:\Windows\System32\OpenSSH\ssh.exe`), a clone
-of a local path, whose `git-upload-pack` its `sh` starts, and its Perl
-commands; `git.exe` and the native programs beside it run. WSL is
+that is its bash and `sh`, so git's hooks (whatever their `#!` line
+names; a native `pre-commit.exe` runs), a clone of a local path, whose
+`git-upload-pack` its `sh` starts, and its Perl commands; no setting
+makes it use another `sh`. Its `ssh` fails too, and so would any
+`GIT_SSH_COMMAND` with arguments, run through that `sh`, so in place of
+the commands' usual `ssh -o BatchMode=yes` they get `GIT_SSH` set to
+Windows' own, `C:/Windows/System32/OpenSSH/ssh.exe`, which git starts
+directly, unless `GIT_SSH` is set (`core.sshCommand` outranks it,
+and the user's own `GIT_SSH_COMMAND` never reaches commands). For want of
+BatchMode, `SSH_ASKPASS` names a program that isn't there, with
+`SSH_ASKPASS_REQUIRE=force`, so a password or host key prompt fails at
+once instead of waiting. `git.exe` and the native programs beside it
+run. WSL is
 outside it. Under `auto` a shell of either kind (Git Bash, WSL) runs
 its commands unsandboxed, with a note in the shell tool's description, and
 `required` refuses them. A soft stop reaches the command as

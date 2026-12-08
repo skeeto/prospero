@@ -4727,7 +4727,8 @@ def sandbox_windows(t):
     the environment, and the launcher puts the run's back, as a child of
     the shell sees them (TMP in the session's scratch under [guard] temp
     = ask); a cache under LOCALAPPDATA takes writes; cmd's refused write
-    says "Access is denied"; a loopback listener outside is reached. Git
+    says "Access is denied"; a loopback listener outside is reached; git
+    over ssh uses Windows' own ssh, through GIT_SSH. Git
     Bash, where there is one (MSYS2, which cannot start in it), runs
     unsandboxed under auto, saying so, and required refuses it; one of
     its programs, run sandboxed, dies with a note that says why."""
@@ -4775,6 +4776,12 @@ def sandbox_windows(t):
 
         got = run(f"nc 127.0.0.1 {port} </dev/null")
         t.check("loop-ok" in got, f"loopback: {got!r}")
+
+        # git over ssh by Windows' own ssh, which reports the refusal,
+        # where Git for Windows' would die at its start
+        got = run("echo \"S=$GIT_SSH\"; git ls-remote ssh://127.0.0.1:9/x 2>&1; echo rc=$?")
+        t.check("/System32/OpenSSH/ssh.exe" in got and "MSYS2" not in got and
+                ("git: not found" in got or "port 9" in got), f"git over ssh: {got!r}")
     finally:
         srv.close()
         h.close()
@@ -4791,7 +4798,7 @@ def sandbox_windows(t):
     try:
         got = run(f"{shlex.quote(msysls)} /; echo rc=$?")
         t.check("rc=0" not in got and "MSYS2 or Cygwin program cannot start" in got and
-                "GIT_SSH=" in got, f"an MSYS program, sandboxed: {got!r}")
+                "GIT_SSH_COMMAND=" in got, f"an MSYS program, sandboxed: {got!r}")
     finally:
         h.close()
 

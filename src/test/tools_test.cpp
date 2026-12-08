@@ -1573,9 +1573,38 @@ static void test_tools(Test *t)
         b32 mtold = 0;
         n = note(msys, 1, SANDBOX_BASECONTAINER, "git commit -m x", &mtold);
         expect(t, "boxnote msys", istr(a, find(n, "MSYS2 or Cygwin program cannot start")>0 &&
-               find(n, "GIT_SSH=")>0 && find(n, "likely the sandbox")<0 && !mtold), "1");
+               find(n, "GIT_SSH_COMMAND=C:/Windows")>0 && find(n, "likely the sandbox")<0 && !mtold), "1");
         expect(t, "boxnote msys, other sandboxes",
                istr(a, find(note(msys, 1, SANDBOX_BWRAP, "x", &mtold), "MSYS2")<0), "1");
+        Str wenv[] = {"SystemRoot=C:\\WINDOWS", "PATH=x"};
+        Str wssh   = winssh(a, {wenv, countof(wenv)});
+        expect(t, "winssh", wssh, "C:/WINDOWS/System32/OpenSSH/ssh.exe");
+        Str wenv4[] = {"PATH=x"};
+        expect(t, "winssh none", istr(a, !winssh(a, {wenv4, countof(wenv4)}).data), "1");
+        auto sshenv = [&](Slice<Str> in) {
+            Slice<Str> e = sandboxsshenv(a, in, wssh);
+            Buf b(a, 512);
+            for (iz i = 0; i < e.len; i++) {
+                print(&b, i ? Str("|") : Str{});
+                print(&b, e[i]);
+            }
+            return finish(&b);
+        };
+        Slice<Str> dflt = shellenv(a, {wenv, countof(wenv)}, 1, {});
+        Str got = sshenv(dflt);
+        expect(t, "sandboxsshenv default", istr(a,
+               find(got, "GIT_SSH_COMMAND")<0 && find(got, "SSH_ASKPASS_REQUIRE=never")<0 &&
+               find(got, "|GIT_SSH=C:/WINDOWS/System32/OpenSSH/ssh.exe|SSH_ASKPASS_REQUIRE=force|"
+                         "SSH_ASKPASS=C:/WINDOWS/System32/OpenSSH/no-askpass.exe")>0 &&
+               find(got, "PATH=x")>=0), "1");
+        Str wenv2[] = {"git_ssh=C:/p/plink.exe", "GIT_SSH_COMMAND=ssh -o BatchMode=yes"};
+        expect(t, "sandboxsshenv user GIT_SSH", sshenv({wenv2, countof(wenv2)}),
+               "git_ssh=C:/p/plink.exe|SSH_ASKPASS_REQUIRE=force|"
+               "SSH_ASKPASS=C:/WINDOWS/System32/OpenSSH/no-askpass.exe");
+        Str wenv3[] = {"GIT_SSH_COMMAND=C:/x/ssh.exe", "SSH_ASKPASS=y"};
+        expect(t, "sandboxsshenv another GIT_SSH_COMMAND", sshenv({wenv3, countof(wenv3)}),
+               "GIT_SSH_COMMAND=C:/x/ssh.exe|SSH_ASKPASS_REQUIRE=force|"
+               "SSH_ASKPASS=C:/WINDOWS/System32/OpenSSH/no-askpass.exe");
         ToolEnv wte = {};
         wte.sandbox    = SANDBOX_BASECONTAINER;
         wte.shell.path = "C:/w64devkit/bin/sh.exe";

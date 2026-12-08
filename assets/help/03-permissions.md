@@ -192,9 +192,11 @@ PowerShell. No MSYS2 or Cygwin program starts inside a sandboxed
 command either, so with Git for Windows its hooks (run by its `sh`),
 git over ssh with its own `ssh`, cloning a local path (its `sh` starts
 `git-upload-pack`), and its Perl commands fail, while git itself runs,
-and clones over HTTPS. For ssh, set `GIT_SSH` to Windows' own OpenSSH,
-`C:\Windows\System32\OpenSSH\ssh.exe`. Programs reach the network and services on this machine,
-an sshd among them, as on Linux. While a command runs, the folders
+and clones over HTTPS. For ssh, git uses Windows' own OpenSSH
+(`C:\Windows\System32\OpenSSH\ssh.exe`), as `GIT_SSH`, unless you set
+`GIT_SSH`, or `core.sshCommand`, yourself; a password or host key
+prompt fails at once. Programs reach the network and services on this
+machine, an sshd among them, as on Linux. While a command runs, the folders
 holding git's control files (`.git` and those above it in the
 workspace) cannot be renamed, by you either. There is no sandbox in
 the 32-bit build, on older Windows, or in a session over OpenSSH
