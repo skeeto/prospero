@@ -528,6 +528,8 @@ static void test_sandbox(Test *t)
         os_write(os, *a, "C:/top.txt", "t");
         Guard wg = newguard(os, a, "C:/w", "C:/Users/u", {}, "C:/state/sess", 1);
         guarddeny(os, a, &wg, "C:/w/sec");  // missing, in a writable folder
+        os_mkdirs(os, *a, "C:/Users/u/secret");
+        guarddeny(os, a, &wg, "C:/Users/u/secret");  // holds nothing reachable: denied
         SbGuard wb = {};
         wb.g           = wg;
         wb.statereal   = "C:/state";
@@ -552,9 +554,10 @@ static void test_sandbox(Test *t)
             "ro C:\\state\\sess\n"
             "ro C:\\w\\.git\\config\n"
             "ro C:\\w\\.git\\hooks\n"
-            "deny C:\\state\n"
             "deny C:\\w\\sec\n"
+            "deny C:\\Users\\u\\secret\n"
             "deny C:\\w\\.git\\commondir\n"
+            "list C:\\state\n"  // holds the session's records: git stats it
             "pin C:\\w\n"
             "pin C:\\w\\.git\n"
             "caps internetClient,privateNetworkClientServer,networkLoopback\n"
@@ -563,7 +566,8 @@ static void test_sandbox(Test *t)
             "rw C:\\Users\\u\\AppData\\Local\\uv\\cache\n"
             "ro C:\\\n"
             "ro C:\\state\\sess\n"
-            "deny C:\\state\n"
+            "deny C:\\Users\\u\\secret\n"
+            "list C:\\state\n"
             "caps internetClient,privateNetworkClientServer,networkLoopback\n"
             "egress allow\n",
             // Writable: each folder of the drive, but the state's
@@ -573,9 +577,12 @@ static void test_sandbox(Test *t)
             "rw C:\\Windows\n"
             "ro C:\\\n"
             "ro C:\\state\\sess\n"
-            "deny C:\\state\n"
             "deny C:\\w\\sec\n"
+            "deny C:\\Users\\u\\secret\n"
+            "list C:\\state\n"
             "pin C:\\w\n"
+            "pin C:\\Users\\u\n"   // above the denied folder, in a writable one
+            "pin C:\\Users\n"
             "caps internetClient,privateNetworkClientServer,networkLoopback\n"
             "egress allow\n",
         };
@@ -640,5 +647,32 @@ static void test_sandbox(Test *t)
             "\x00\x00\x00\x00\x00\x00\x00\x00\x10\x00\x00\x00\x01\x00\x00\x00";
         Str enc = psecencode(a, &gp);
         expect(t, "psecencode", istr(a, enc==Str{(u8 *)gold, countof(gold)-1}), "1");
+
+        // With a listed folder, policy 1.1 and its fs_enumerate
+        PsecPolicy lp = {};
+        Str lrw[] = {"C:\\s\\w"};
+        Str lro[] = {"C:\\"};
+        Str lls[] = {"C:\\s"};
+        lp.rw     = {lrw, countof(lrw)};
+        lp.ro     = {lro, countof(lro)};
+        lp.listed = {lls, countof(lls)};
+        lp.caps   = "internetClient";
+        lp.egress = 1;
+        static u8 const gold2[] =
+            "\x20\x00\x00\x00\x50\x53\x45\x43\x16\x00\x2c\x00\x04\x00\x10\x00"
+            "\x00\x00\x00\x00\x14\x00\x18\x00\x00\x00\x20\x00\x24\x00\x00\x00"
+            "\x18\x00\x00\x00\x01\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+            "\x1c\x00\x00\x00\x2c\x00\x00\x00\x3c\x00\x00\x00\x00\x00\x00\x00"
+            "\x68\x00\x00\x00\x40\x00\x00\x00\x00\x00\x00\x00\x0e\x00\x00\x00"
+            "internetClient\x00\x00"
+            "\x01\x00\x00\x00\x04\x00\x00\x00\x06\x00\x00\x00" "C:\\s"
+            "\\w\x00\x00\x01\x00\x00\x00\x04\x00\x00\x00\x03\x00\x00\x00"
+            "C:\\\x00\x01\x00\x00\x00\x04\x00\x00\x00\x04\x00\x00\x00"
+            "C:\\s\x00\x00\x0c\x00\x10\x00\x00\x00\x08\x00\x00\x00"
+            "\x00\x00\x00\x00\x00\x00\x00\x00\x12\x00\x00\x00\x00\x00\x00\x00"
+            "\x18\x00\x00\x00\x00\x00\x00\x00\x0a\x00\x08\x00\x04\x00\x00\x00"
+            "\x00\x00\x00\x00\x00\x00\x00\x00\x10\x00\x00\x00\x01\x00\x00\x00";
+        Str lenc = psecencode(a, &lp);
+        expect(t, "psecencode listed", istr(a, lenc==Str{(u8 *)gold2, countof(gold2)-1}), "1");
     }
 }

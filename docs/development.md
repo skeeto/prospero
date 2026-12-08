@@ -208,7 +208,12 @@ most specific path winning, from verdicts as for bwrap. PSEC fails to
 create an environment that grants a missing path, so a missing grant
 is left out; a protected path missing inside a writable folder is
 denied instead, or, below a missing folder, its outermost missing
-folder, as a deny under a missing parent fails too. A drive's root
+folder, as a deny under a missing parent fails too. A deny refuses
+even a folder's attributes, and git fails on a refused stat of a
+folder above its repository, so a hidden folder that holds a point
+programs reach is listed instead (`fs_enumerate`, policy 1.1: names
+and attributes, no contents), or denied where Windows lacks it
+(`psecfit`). A drive's root
 takes no writes, so a writable base (Bypass) grants each top-level
 folder. `psecencode` writes the FlatBuffer (schema 1.0).
 `prospero --sandbox --guard G -- LINE` is the host, unconfined, and

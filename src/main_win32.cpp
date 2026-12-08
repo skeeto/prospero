@@ -4530,6 +4530,7 @@ enum : i32 {
     LOAD_LIBRARY_SEARCH_SYSTEM32 = 0x800,
     PSEC_TERMINATE_ON_CLOSE      = 1,
     PSEC_SUPPORT_FS_DENY         = 1,
+    PSEC_SUPPORT_FS_ENUMERATE    = 4,
     STATUS_DLL_INIT_FAILED       = (i32)0xc0000142,
     TokenIsAppContainer          = 29,
 };
@@ -4551,6 +4552,7 @@ struct Psec {
     UpdateAttr  update;
     DeleteAttrs del;
     u32         minor;  // of version 1
+    b32         listing;  // fs_enumerate (1.1)
     Str         why;    // why there is none
 };
 
@@ -4594,8 +4596,21 @@ static Psec pseload()
         r.why = "this Windows's BaseContainer lacks version 1 of its policy";
         return r;
     }
-    r.minor = minor;
+    r.minor   = minor;
+    r.listing = minor>=1 && support&PSEC_SUPPORT_FS_ENUMERATE;
     return r;
+}
+
+// The policy as this Windows takes it: without fs_enumerate, a listed
+// folder is denied, which git above a repository there cannot stat.
+static void psecfit(Psec *ps, Arena *a, PsecPolicy *pol)
+{
+    if (!ps->listing) {
+        for (iz i = 0; i < pol->listed.len; i++) {
+            psecdeny(a, pol, pol->listed[i]);
+        }
+        pol->listed = {};
+    }
 }
 
 // Whether a process runs in an AppContainer (on XP, never).
@@ -4979,6 +4994,7 @@ static SandboxProbe os_sandboxprobe(Os *os, Arena *a, Str)
                         "network or removable one is out of BaseContainer's reach");
     }
     PsecPolicy pol  = sandboxpsec(&a, os, &p, drives);
+    psecfit(&ps, &a, &pol);
     Str        spec = psecencode(&a, &pol);
 
     // The run's environment, a TMP or TEMP programs could not write
@@ -5121,6 +5137,8 @@ static SandboxProbe os_sandboxprobe(Os *os, Arena *a, Str)
     }
     SandboxPlan p   = sandboxplan(&a, &bg, 0);
     PsecPolicy  pol = sandboxpsec(&a, os, &p, psecdrives(&a));
+    Psec        ps  = pseload();
+    psecfit(&ps, &a, &pol);  // as the host would run it
     os_print(os, 1, psecprofile(&a, &pol));
     ExitProcess(0);
 }

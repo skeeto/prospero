@@ -504,7 +504,10 @@ On Windows each command runs in a BaseContainer of its own, a fresh
 AppContainer that reads each fixed drive (network and removable drives
 stay out, so a workspace there is refused) and writes only the plan's
 folders; a protected path that doesn't exist yet is denied, so nothing
-makes it. Its caches are uv's, pip's, npm's, Go's build cache, ccache
+makes it. A hidden folder that holds one programs reach, as the state
+directory holds a session's own folder, shows its names and attributes
+but not its files' contents, as on macOS, since git stats every folder
+above a repository. Its caches are uv's, pip's, npm's, Go's build cache, ccache
 and NuGet's. Programs reach the internet, the local network and
 loopback, so a local sshd, with the user's keys readable, is a way
 out, as on Linux. Windows sets its own TMP, TEMP and LOCALAPPDATA in a

@@ -1129,13 +1129,19 @@ static SandboxLandlock sandboxlandlock(Arena *a, Os *os, SandboxPlan *p, i32 abi
 // denied instead, which holds, and still reads as missing. A deny holds
 // a missing path only where its parent exists (a deny below a missing
 // folder fails the creation), so one deeper is held by denying its
-// outermost missing folder. Pins are left to the host, which holds each
-// open, so that it cannot move.
+// outermost missing folder. A hidden folder that holds something
+// programs reach (a session's workspace in the state directory) is
+// listed instead (fs_enumerate, policy 1.1): its names and attributes
+// show, as under Seatbelt, so that git, which stats each folder above a
+// repository, and fails on a refusal, still works there; its files'
+// contents stay out. A host without fs_enumerate denies it. Pins are
+// left to the host, which holds each open, so that it cannot move.
 
 struct PsecPolicy {
     Slice<Str> rw;      // Win32 paths, \\?\ past MAX_PATH
     Slice<Str> ro;
     Slice<Str> deny;
+    Slice<Str> listed;  // fs_enumerate: names and attributes, no contents
     Slice<Str> pins;
     Str        caps;    // the capabilities, comma-separated
     b32        egress;  // outbound connections allowed
@@ -1182,6 +1188,22 @@ static void psecdeny(Arena *a, PsecPolicy *r, Str path)
         }
     }
     r->deny = push(a, r->deny, path);
+}
+
+// Whether a folder holds a point that exists and programs may read.
+static b32 psecholds(Arena *a, Os *os, SandboxPlan *p, Slice<SbPoint> ps, Str dir)
+{
+    for (iz i = 0; i < ps.len; i++) {
+        Str at = ps[i].path;
+        if (at.len>dir.len && sbwithin(dir, at, p->win)) {
+            Stat st = os_stat(os, *a, at);
+            if (st.type!=STAT_MISSING &&
+                    sbmstate(p, *a, at, st.type==STAT_DIR)!=SBM_HIDE) {
+                return 1;
+            }
+        }
+    }
+    return 0;
 }
 
 // The environment for plan p. drives are the fixed drives' roots ("C:/"),
@@ -1252,7 +1274,9 @@ static PsecPolicy sandboxpsec(Arena *a, Os *os, SandboxPlan *p, Slice<Str> drive
             }
             break;
         case SBM_HIDE:
-            if (exists) {
+            if (exists && psecholds(a, os, p, ps, q->path)) {
+                r.listed = push(a, r.listed, path);
+            } else if (exists) {
                 psecdeny(a, &r, path);
             } else if (parent == SBM_RW) {
                 psecdeny(a, &r, top);
@@ -1269,6 +1293,9 @@ static PsecPolicy sandboxpsec(Arena *a, Os *os, SandboxPlan *p, Slice<Str> drive
         }
         for (iz j = 0; !named && j < r.deny.len; j++) {
             named = equalfold(r.deny[j], tops[i]);
+        }
+        for (iz j = 0; !named && j < r.listed.len; j++) {
+            named = equalfold(r.listed[j], tops[i]);
         }
         if (!named) {
             r.rw = push(a, r.rw, tops[i]);
@@ -1372,9 +1399,10 @@ static i32 fbstrings(PsecFb *b, Slice<Str> ss)
 static Str psecencode(Arena *a, PsecPolicy *pol)
 {
     enum { VERSION, CAPS, NOWIN32K, UI, RW, RO, DENY, NETWORK, ENUMERATE, NFIELDS };
-    enum { O_VERSION=4, O_CAPS=16, O_RW=20, O_RO=24, O_DENY=28, O_NET=32, O_SIZE=44 };
+    enum { O_VERSION=4, O_CAPS=16, O_RW=20, O_RO=24, O_DENY=28, O_NET=32, O_ENUM=36,
+           O_SIZE=44 };
     iz cap = 1024 + pol->caps.len;
-    Slice<Str> lists[] = {pol->rw, pol->ro, pol->deny};
+    Slice<Str> lists[] = {pol->rw, pol->ro, pol->deny, pol->listed};
     for (iz k = 0; k < countof(lists); k++) {
         for (iz i = 0; i < lists[k].len; i++) {
             cap += lists[k][i].len + 16;
@@ -1391,14 +1419,15 @@ static Str psecencode(Arena *a, PsecPolicy *pol)
     b.p[id+3] = 'C';
     PsecTable t = fbtable(&b, NFIELDS, O_SIZE-4);
     fblink(&b, root, t.tbl);
-    fbfield(&b, t, VERSION, O_VERSION, 1, 4);  // 1.0: major, then minor
+    // 1.0, major then minor, or 1.1 for fs_enumerate
+    fbfield(&b, t, VERSION, O_VERSION, pol->listed.len ? 0x10001 : 1, 4);
     if (pol->caps.len) {
         fbfield(&b, t, CAPS, O_CAPS);
         fblink(&b, t.tbl+O_CAPS, fbstring(&b, pol->caps));
     }
-    i32 const ids[]  = {RW, RO, DENY};
-    i32 const offs[] = {O_RW, O_RO, O_DENY};
-    for (i32 k = 0; k < 3; k++) {
+    i32 const ids[]  = {RW, RO, DENY, ENUMERATE};
+    i32 const offs[] = {O_RW, O_RO, O_DENY, O_ENUM};
+    for (i32 k = 0; k < 4; k++) {
         if (lists[k].len) {
             fbfield(&b, t, ids[k], offs[k]);
             fblink(&b, t.tbl+offs[k], fbstrings(&b, lists[k]));
@@ -1417,13 +1446,13 @@ static Str psecencode(Arena *a, PsecPolicy *pol)
 }
 
 // The policy as `prospero --sandbox-profile` shows it: one "rw", "ro",
-// "deny" or "pin" and a path per line, then the network.
+// "deny", "list" or "pin" and a path per line, then the network.
 static Str psecprofile(Arena *a, PsecPolicy *pol)
 {
     Buf b(a, 1024);
-    Str const        names[] = {"rw", "ro", "deny", "pin"};
-    Slice<Str> lists[] = {pol->rw, pol->ro, pol->deny, pol->pins};
-    for (i32 k = 0; k < 4; k++) {
+    Str const        names[] = {"rw", "ro", "deny", "list", "pin"};
+    Slice<Str> lists[] = {pol->rw, pol->ro, pol->deny, pol->listed, pol->pins};
+    for (i32 k = 0; k < 5; k++) {
         for (iz i = 0; i < lists[k].len; i++) {
             print(&b, names[k]);
             putbyte(&b, ' ');
