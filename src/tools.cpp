@@ -4062,10 +4062,11 @@ static void shellboxnote(Buf *b, Str head, Str tail, ShellEnd *e)
     } else if (e->sandbox==4 && sandboxmsys(head, tail)) {
         print(b, "\n[an MSYS2 or Cygwin program cannot start in the sandbox "
                  "(BaseContainer): Git for Windows' bash, sh, ssh and perl among "
-                 "them, so git's hooks, git over ssh and git's Perl commands fail "
-                 "too. Use native programs: for git over ssh, Windows' own "
-                 "OpenSSH (GIT_SSH=C:/Windows/System32/OpenSSH/ssh.exe). For a "
-                 "hook, tell the user, who can run that git command]");
+                 "them, so git's hooks, git over ssh, a clone of a local path "
+                 "and git's Perl commands fail too. Use native programs: for git "
+                 "over ssh, Windows' own OpenSSH "
+                 "(GIT_SSH=C:/Windows/System32/OpenSSH/ssh.exe). For a hook or a "
+                 "local clone, tell the user, who can run that git command]");
         return;
     }
     Str refused = sandboxrefusal(e->sandbox);

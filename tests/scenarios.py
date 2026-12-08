@@ -4690,6 +4690,37 @@ def sandbox_stop(t):
     t.check(rc == 0, f"headless exit {rc}")
 
 
+@scenario(conf={"_tools": {"auto_resume": 0}}, bound=60)
+def sandbox_nofolder(t):
+    """A session with no folder of its own works in the state directory,
+    which programs cannot read: git, which stats each folder above a
+    repository, still commits and clones there (BaseContainer lists the
+    state rather than denying it; Windows clones no local path, as Git for
+    Windows runs upload-pack through its sh), and the state's files stay
+    unread."""
+    sbhost(t)
+    if isinstance(t.host, LocalHost) and not shutil.which("git"):
+        raise Skip("no git")
+    # Git for Windows clones a local path through its sh (MSYS2), which
+    # cannot start in BaseContainer: there, a status in place of a clone
+    win = getattr(t.host, "windows", False)
+    clone = ("git -C src status --short" if win else
+             "git clone -q src dst && git -C dst status --short")
+    secret = t.host.join(t.state, "sbtest-secret")
+    t.host.write(secret, "hush\n")
+    h, _, _ = sbsession(t)
+    try:
+        sid = h.call("new", nofolder=1, model=t.model, endpoint="fake")["sid"]
+        got = shcall(t, h, sid,
+                     "git init -q src && git -C src -c user.name=t -c user.email=t@t "
+                     f"commit -q --allow-empty -m one && {clone} && echo git-ok; "
+                     f"cat {shlex.quote(secret)}; echo rc=$?")["text"]
+        t.check("git-ok" in got and "hush" not in got and "rc=0" not in got,
+                f"git in a folderless session: {got!r}")
+    finally:
+        h.close()
+
+
 @scenario(conf={"_tools": {"auto_resume": 0}, "_guard": {"temp": "ask"}}, bound=60)
 def sandbox_windows(t):
     """Windows: BaseContainer puts its own TMP, TEMP and LOCALAPPDATA in
@@ -4699,9 +4730,7 @@ def sandbox_windows(t):
     says "Access is denied"; a loopback listener outside is reached. Git
     Bash, where there is one (MSYS2, which cannot start in it), runs
     unsandboxed under auto, saying so, and required refuses it; one of
-    its programs, run sandboxed, dies with a note that says why. git
-    works in a session with no folder of its own, inside the state
-    directory, whose files stay unread."""
+    its programs, run sandboxed, dies with a note that says why."""
     sbhost(t)
     if not getattr(t.host, "windows", False):
         raise Skip("BaseContainer is Windows'")
@@ -4748,21 +4777,6 @@ def sandbox_windows(t):
         t.check("loop-ok" in got, f"loopback: {got!r}")
     finally:
         srv.close()
-        h.close()
-
-    # A session with no folder of its own works in the state directory,
-    # which programs cannot read: git, which stats each folder above a
-    # repository, still works there, and the state's files stay unread
-    secret = t.host.join(t.state, "sbtest-secret")
-    t.host.write(secret, "hush\n")
-    h, _, _ = sbsession(t)
-    try:
-        nf = h.call("new", nofolder=1, model=t.model, endpoint="fake")["sid"]
-        got = shcall(t, h, nf, "git init -q r && git -C r status --short && echo git-ok; "
-                     f"cat {shlex.quote(secret)}; echo rc=$?")["text"]
-        t.check("git-ok" in got and "hush" not in got and "rc=1" in got,
-                f"git in a folderless session: {got!r}")
-    finally:
         h.close()
 
     gitbash = next((p for p in (hostfile(t, x) for x in

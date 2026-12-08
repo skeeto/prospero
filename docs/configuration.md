@@ -518,8 +518,9 @@ Cygwin programs fail to start in it, refused the folder their runtime
 makes under `\BaseNamedObjects` (a fatal `NtCreateDirectoryObject`
 error, which the result explains to the agent). With Git for Windows
 that is its bash and `sh`, so git's hooks, its `ssh`, so git over ssh
-(set `GIT_SSH` to `C:\Windows\System32\OpenSSH\ssh.exe`), and its
-Perl commands; `git.exe` and the native programs beside it run. WSL is
+(set `GIT_SSH` to `C:\Windows\System32\OpenSSH\ssh.exe`), a clone
+of a local path, whose `git-upload-pack` its `sh` starts, and its Perl
+commands; `git.exe` and the native programs beside it run. WSL is
 outside it. Under `auto` a shell of either kind (Git Bash, WSL) runs
 its commands unsandboxed, with a note in the shell tool's description, and
 `required` refuses them. A soft stop reaches the command as
