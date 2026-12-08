@@ -198,8 +198,38 @@ tests: `none` for no sandbox, `fail` for one whose every run fails to
 apply it (the guard's fail flag), `landlock[:ABI]` for Landlock in
 place of bwrap, `bwrap:pidns` for the pid namespace fence, and
 `bwrap:false` for a bwrap that ends before the run starts. Only the
-engine reads it. Windows has no sandbox: there `mode = required`
-refuses every command.
+engine reads it.
+
+On Windows the sandbox is BaseContainer: processmodel.dll's process
+security environments (PSEC), loaded with `LOAD_LIBRARY_SEARCH_SYSTEM32`
+and looked up by name, so the binary still runs on XP. `sandboxpsec`
+renders the plan as PSEC's lists, read-write, read-only and deny, the
+most specific path winning, from verdicts as for bwrap. PSEC fails to
+create an environment that grants a missing path, so a missing grant
+is left out; a protected path missing inside a writable folder is
+denied instead, or, below a missing folder, its outermost missing
+folder, as a deny under a missing parent fails too. A drive's root
+takes no writes, so a writable base (Bypass) grants each top-level
+folder. `psecencode` writes the FlatBuffer (schema 1.0).
+`prospero --sandbox --guard G -- LINE` is the host, unconfined, and
+LINE is the rest of its command line verbatim (`sandboxtail`), as
+cmd.exe's line must reach it as written: the engine puts
+`quoteargv(self --sandbox --guard G --)` before the shell's line
+(`Spawn.wrap`). The host builds the plan, holds the pins open without
+FILE_SHARE_DELETE, creates the environment (TERMINATE_ON_CLOSE),
+starts the program suspended in it, with no window and a process group
+of its own, checks that it is in an AppContainer, writes the run's
+TMP, TEMP and LOCALAPPDATA back into its environment block through its
+PEB (PSEC puts its own there), puts it in a kill-on-close job, and
+resumes it. A soft stop sets the event `Local\prospero-stop-PID`,
+which spawnproc makes for the host before resuming it
+(`Spawn.stopevent`): the host attaches to the program's console and
+sends CTRL_BREAK to its group. Failures exit 126 with the POSIX wording.
+`os_sandboxprobe` refuses the 32-bit build, session 0, a process
+already in an AppContainer and a Windows without the API, then runs
+`cmd /d /c exit 0` in an environment as a trial; its detail is PSEC's
+version. `--sandbox-profile` prints one `rw|ro|deny|pin PATH` per
+line, then the capabilities and egress.
 
 ## Evals
 

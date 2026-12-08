@@ -71,4 +71,31 @@ static void test_sandboxargs(Test *t)
     // A record's bash (builtin), which is gone: no terminal runs it
     expect(t, "builtin no terminal",
            istr(a, termshell(a, "builtin", "/opt/prospero", 0).len), "0");
+
+    // Windows: the command after "--", verbatim, as splitcmdline finds
+    // the words before it
+    {
+        Str line = "\"C:\\Program Files\\p.exe\" --sandbox --guard \"C:\\a b\\g\" -- "
+                   "C:\\Windows\\system32\\cmd.exe /d /s /c \"echo \"x y\" > z\"";
+        Slice<Str> w = splitcmdline(a, clone(a, line));
+        SandboxArgs r = sandboxargs(a, w.data, (i32)w.len, 1);
+        expect(t, "sandbox args windows", istr(a, r.ok && r.guard=="C:\\a b\\g"), "1");
+        expect(t, "sandboxtail", sandboxtail(line, r.rest - 1),
+               "C:\\Windows\\system32\\cmd.exe /d /s /c \"echo \"x y\" > z\"");
+        Str odd = "p.exe  --sandbox\t--guard \"a\\\"--\" \"--\"  x \"y z\"";
+        w = splitcmdline(a, clone(a, odd));
+        r = sandboxargs(a, w.data, (i32)w.len, 1);
+        expect(t, "sandboxtail quotes", istr(a, r.ok && r.guard=="a\"--"), "1");
+        expect(t, "sandboxtail quoted dashes", sandboxtail(odd, r.rest - 1), "x \"y z\"");
+        Str inner[] = {"C:/bin/sh.exe", "-c", "echo \"a b\" \\\"c"};
+        Str wrap[]  = {"C:/p.exe", "--sandbox", "--guard", "g", "--"};
+        Str full    = concat(a, concat(a, quoteargv(a, {wrap, countof(wrap)}), " "),
+                             quoteargv(a, {inner, countof(inner)}));
+        w = splitcmdline(a, clone(a, full));
+        r = sandboxargs(a, w.data, (i32)w.len, 1);
+        Slice<Str> back = splitcmdline(a, clone(a, sandboxtail(full, r.rest - 1)));
+        expect(t, "sandboxtail round trip", istr(a, r.ok && back.len==3 && back[0]==inner[0] &&
+               back[1]==inner[1] && back[2]==inner[2]), "1");
+        expect(t, "sandboxtail none", sandboxtail("p.exe --sandbox --", 3), "");
+    }
 }

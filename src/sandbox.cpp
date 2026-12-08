@@ -2,7 +2,9 @@
 // Part D, and 2026-12-07): the plan of what programs a run starts may write, read and
 // reach, worked out from the guard file alone (sandboxguard.cpp), and its
 // renderings for each backend. Portable and pure, so the tests cover
-// it; the hosts apply it (os_sandbox, main_posix.cpp).
+// it; the hosts apply it (main_posix.cpp, main_win32.cpp). On Windows
+// paths have roots of their own ("C:/", "//h/s/"), and "/", the base
+// rule's, stands for all of them.
 //
 // The policy, as the file tools hold their paths: programs write the
 // workspace and write grants in Build, the plan file in Plan, anywhere
@@ -76,9 +78,16 @@ static i32 sandboxdepth(Str p)
     return n + (p.len>1);
 }
 
+// Whether path is root or inside it, where "/" holds every path, as
+// on Windows no path is inside it.
+static b32 sbwithin(Str root, Str path, b32 win)
+{
+    return root=="/" ? path.len>0 : within(root, path, win);
+}
+
 static b32 sandboxmatch(SandboxRule *r, Str path, b32 win)
 {
-    return r->tree ? within(r->path, path, win)
+    return r->tree ? sbwithin(r->path, path, win)
                    : (win ? equalfold(r->path, path) : r->path==path);
 }
 
@@ -112,12 +121,13 @@ static b32 sandboxless(SandboxRule *a, SandboxRule *b)
 struct SandboxBuild {
     Arena             *a;
     Slice<SandboxRule> rs;
+    b32                win;
 };
 
 static void sbrule(SandboxBuild *b, Str path, b32 tree, i32 act, i32 tier, b32 fold = 0,
                    b32 weak = 0)
 {
-    if (!path.len || path[0]!='/' || cut(path, 0).ok) {
+    if (!path.len || (path!="/" && !pathroot(path, b->win)) || cut(path, 0).ok) {
         return;  // never a rule on nothing, nor on a relative path
     }
     SandboxRule r = {};
@@ -138,7 +148,7 @@ static b32 sbcovers(SandboxRule *q, SandboxRule *p, b32 win)
     if (p->fold || (q->weak && !p->weak)) {
         return 0;  // nor may a weak rule stand for one Landlock keeps
     } else if (q->tree) {
-        return within(q->path, p->path, win);
+        return sbwithin(q->path, p->path, win);
     }
     return !p->tree && (win ? equalfold(q->path, p->path) : q->path==p->path);
 }
@@ -147,8 +157,8 @@ static b32 sbcovers(SandboxRule *q, SandboxRule *p, b32 win)
 static b32 sboverlaps(SandboxRule *r, SandboxRule *p, b32 win)
 {
     b32 fw = win || r->fold || p->fold;
-    return (r->tree && within(r->path, p->path, fw)) ||
-           (p->tree && within(p->path, r->path, fw)) ||
+    return (r->tree && sbwithin(r->path, p->path, fw)) ||
+           (p->tree && sbwithin(p->path, r->path, fw)) ||
            (fw ? equalfold(r->path, p->path) : r->path==p->path);
 }
 
@@ -225,10 +235,12 @@ static SandboxPlan sandboxplan(Arena *a, SbGuard *bg, i32 platform)
     Str state  = bg->statereal;
 
     // Writes
-    SandboxBuild w = {a, {}};
+    SandboxBuild w = {a, {}, win};
     sbrule(&w, "/", 1, bypass ? SBR_ALLOW : SBR_DENY, 0);
     if (!bypass) {
-        sbrule(&w, "/dev", 1, SBR_ALLOW, 1);
+        if (!win) {
+            sbrule(&w, "/dev", 1, SBR_ALLOW, 1);
+        }
         sbrule(&w, bg->scratchreal, 1, SBR_ALLOW, 1);
         for (iz i = 0; i < bg->caches.len; i++) {
             sbrule(&w, bg->caches[i].path, 1, SBR_ALLOW, 1);
@@ -262,7 +274,7 @@ static SandboxPlan sandboxplan(Arena *a, SbGuard *bg, i32 platform)
     }
 
     // Reads
-    SandboxBuild r = {a, {}};
+    SandboxBuild r = {a, {}, win};
     sbrule(&r, "/", 1, SBR_ALLOW, 0);
     if (state.len) {
         sbrule(&r, state, 1, SBR_DENY, 1);
@@ -340,11 +352,12 @@ static SandboxPlan sandboxplan(Arena *a, SbGuard *bg, i32 platform)
         }
     }
     for (iz i = 0; i < prot.len; i++) {
-        Str at = prot[i];
+        Str at   = prot[i];
+        iz  root = pathroot(at, win);  // which never moves
         for (;;) {
             iz n = at.len;
-            for (; n>1 && at[n-1]!='/'; n--) {}
-            if (n <= 1) {
+            for (; n>root && at[n-1]!='/'; n--) {}
+            if (n <= root) {
                 break;
             }
             at = takehead(at, n-1);
@@ -353,7 +366,7 @@ static SandboxPlan sandboxplan(Arena *a, SbGuard *bg, i32 platform)
             }
             b32 dup = 0;
             for (iz j = 0; j<p.pins.len && !dup; j++) {
-                dup = p.pins[j] == at;
+                dup = win ? equalfold(p.pins[j], at) : p.pins[j]==at;
             }
             if (!dup) {
                 p.pins = push(a, p.pins, at);
@@ -665,7 +678,8 @@ enum : i32 {
 // the weak denies were not there, leaving those unheld, else RO.
 static i32 sbmstate(SandboxPlan *p, Arena scratch, Str path, b32 inside, b32 weak = 1)
 {
-    Str at = inside ? concat(&scratch, path, path=="/" ? Str("\x01") : Str("/\x01")) : path;
+    b32 slash = path.len && path[path.len-1]=='/';  // "/", "C:/"
+    Str at    = inside ? concat(&scratch, path, slash ? Str("\x01") : Str("/\x01")) : path;
     b32 r  = sandboxallows(p, at, 0);
     b32 w  = 0;
     if (weak) {
@@ -686,7 +700,7 @@ static i32 sbmstate(SandboxPlan *p, Arena scratch, Str path, b32 inside, b32 wea
 // A name in a folder, the root's too ("/x", never "//x").
 static Str sbjoin(Arena *a, Str dir, Str name)
 {
-    return dir=="/" ? concat(a, "/", name) : join(a, dir, name);
+    return dir.len && dir[dir.len-1]=='/' ? concat(a, dir, name) : join(a, dir, name);
 }
 
 struct SbPoint {
@@ -716,7 +730,7 @@ static b32 sbpointless(SbPoint *a, SbPoint *b)
 static void sbpoint(Arena *a, Slice<SbPoint> *ps, Str path, b32 dir, i32 forced = -1,
                     b32 pin = 0, b32 rundir = 0)
 {
-    if (!path.len || path[0]!='/' || path=="/" || cut(path, 0).ok) {
+    if (!path.len || (path[0]!='/' && !pathroot(path, 1)) || path=="/" || cut(path, 0).ok) {
         return;
     }
     for (iz i = 0; i < ps->len; i++) {
@@ -1100,4 +1114,325 @@ static SandboxLandlock sandboxlandlock(Arena *a, Os *os, SandboxPlan *p, i32 abi
         }
     }
     return ll;
+}
+
+
+// BaseContainer (Windows): the plan as a process security environment
+// (processmodel.dll's PSEC), which the host (main_win32.cpp) creates for
+// one command. Its lists hold paths read-write, read-only and denied,
+// the most specific winning, outside them nothing but what Windows
+// grants every AppContainer. As for bwrap, the verdict is taken at each
+// path a rule names, and given where it differs from its parent's. PSEC
+// refuses to grant a path that is missing (ERROR_PATH_NOT_FOUND), so a
+// missing one goes unlisted, as nothing could make it under a parent
+// that is not writable; but a read-only one inside a writable folder is
+// denied instead, which holds, and still reads as missing. A deny holds
+// a missing path only where its parent exists (a deny below a missing
+// folder fails the creation), so one deeper is held by denying its
+// outermost missing folder. Pins are left to the host, which holds each
+// open, so that it cannot move.
+
+struct PsecPolicy {
+    Slice<Str> rw;      // Win32 paths, \\?\ past MAX_PATH
+    Slice<Str> ro;
+    Slice<Str> deny;
+    Slice<Str> pins;
+    Str        caps;    // the capabilities, comma-separated
+    b32        egress;  // outbound connections allowed
+};
+
+// A plan's path ("C:/x", "//h/s/x") as PSEC takes it: backslashes, and
+// past 247 characters the extended form, as a longer one is dropped.
+static Str psecpath(Arena *a, Str p)
+{
+    b32 unc  = p.len>=2 && p[0]=='/' && p[1]=='/';
+    Str body = unc ? cuthead(p, 2) : p;
+    iz  full = body.len + (unc ? 2 : 0);
+    Str pre  = full<248 ? (unc ? Str("\\\\") : Str{})
+                        : (unc ? Str("\\\\?\\UNC\\") : Str("\\\\?\\"));
+    Buf b(a, pre.len + body.len);
+    print(&b, pre);
+    for (iz i = 0; i < body.len; i++) {
+        putbyte(&b, body[i]=='/' ? '\\' : body[i]);
+    }
+    return finish(&b);
+}
+
+static Str const psecnetcaps = "internetClient,privateNetworkClientServer,networkLoopback";
+
+// The outermost missing folder above path, missing too, else path.
+static Str psecmissing(Arena *a, Os *os, Str path, b32 win)
+{
+    iz root = pathroot(path, win);
+    for (;;) {
+        iz n = path.len;
+        for (; n>root && path[n-1]!='/'; n--) {}
+        if (n<=root || os_stat(os, *a, takehead(path, n-1)).type!=STAT_MISSING) {
+            return path;
+        }
+        path = takehead(path, n-1);
+    }
+}
+
+static void psecdeny(Arena *a, PsecPolicy *r, Str path)
+{
+    for (iz i = 0; i < r->deny.len; i++) {
+        if (r->deny[i] == path) {
+            return;
+        }
+    }
+    r->deny = push(a, r->deny, path);
+}
+
+// The environment for plan p. drives are the fixed drives' roots ("C:/"),
+// each readable as "/" is, and writable (Bypass) as its folders are:
+// other drives (network, removable) stay out.
+static PsecPolicy sandboxpsec(Arena *a, Os *os, SandboxPlan *p, Slice<Str> drives)
+{
+    PsecPolicy r   = {};
+    b32        win = p->win;
+
+    Slice<SbPoint> ps = {};
+    for (iz i = 0; i < p->writes.len; i++) {
+        sbpoint(a, &ps, p->writes[i].path, p->writes[i].tree);
+    }
+    for (iz i = 0; i < p->reads.len; i++) {
+        sbpoint(a, &ps, p->reads[i].path, p->reads[i].tree);
+    }
+    sort(ps.data, ps.len, sbpointless, *a);
+
+    // PSEC grants no writes through a drive's root, so a writable base
+    // is each drive's folders, below a root that reads.
+    i32        base = sbmstate(p, *a, "/", 1);
+    Slice<Str> tops = {};
+    for (iz i = 0; base!=SBM_HIDE && i < drives.len; i++) {
+        r.ro = push(a, r.ro, psecpath(a, drives[i]));
+        for (Dirent *e = base==SBM_RW ? os_list(os, a, drives[i]) : 0; e; e = e->next) {
+            if (e->isdir) {
+                tops = push(a, tops, psecpath(a, concat(a, drives[i], e->name)));
+            }
+        }
+    }
+
+    for (iz i = 0; i < ps.len; i++) {
+        SbPoint *q      = &ps[i];
+        Stat     st     = os_stat(os, *a, q->path);
+        b32      exists = st.type != STAT_MISSING;
+        b32      isdir  = exists ? st.type==STAT_DIR : q->dir;
+        q->state = sbmstate(p, *a, q->path, isdir);
+
+        i32 parent = base;
+        for (iz j = i-1; j >= 0; j--) {
+            if (sbwithin(ps[j].path, q->path, win)) {
+                parent = ps[j].state;
+                break;
+            }
+        }
+        if (q->state == parent) {
+            continue;
+        }
+        Str path = psecpath(a, q->path);
+        Str top  = exists ? path : psecpath(a, psecmissing(a, os, q->path, win));
+        switch (q->state) {
+        case SBM_RW:
+            if (exists) {
+                r.rw = push(a, r.rw, path);
+            } else {
+                q->state = parent;  // as PSEC holds it
+            }
+            break;
+        case SBM_RO:
+            if (exists) {
+                r.ro = push(a, r.ro, path);
+            } else if (parent == SBM_RW) {
+                psecdeny(a, &r, top);
+                q->state = SBM_HIDE;
+            } else {
+                q->state = parent;
+            }
+            break;
+        case SBM_HIDE:
+            if (exists) {
+                psecdeny(a, &r, path);
+            } else if (parent == SBM_RW) {
+                psecdeny(a, &r, top);
+            } else {
+                q->state = parent;
+            }
+            break;
+        }
+    }
+    for (iz i = 0; i < tops.len; i++) {
+        b32 named = 0;
+        for (iz j = 0; !named && j < r.ro.len; j++) {
+            named = equalfold(r.ro[j], tops[i]);
+        }
+        for (iz j = 0; !named && j < r.deny.len; j++) {
+            named = equalfold(r.deny[j], tops[i]);
+        }
+        if (!named) {
+            r.rw = push(a, r.rw, tops[i]);
+        }
+    }
+    for (iz i = 0; i < p->pins.len; i++) {
+        r.pins = push(a, r.pins, psecpath(a, p->pins[i]));
+    }
+    r.caps   = psecnetcaps;
+    r.egress = 1;
+    return r;
+}
+
+// A FlatBuffer built forward: each table's vtable just before it, each
+// offset to what follows, little-endian, as PSEC's verifier takes it.
+struct PsecFb {
+    u8 *p;
+    i32 len;
+};
+
+struct PsecTable {
+    i32 vt;
+    i32 tbl;
+};
+
+static void fbput(PsecFb *b, i32 at, u64 v, i32 n)
+{
+    for (i32 i = 0; i < n; i++) {
+        b->p[at+i] = (u8)(v >> (8*i));
+    }
+}
+
+static void fbpad(PsecFb *b, i32 align)
+{
+    for (; b->len%align; b->len++) {
+        b->p[b->len] = 0;
+    }
+}
+
+static i32 fbbytes(PsecFb *b, i32 n)
+{
+    i32 at = b->len;
+    for (i32 i = 0; i < n; i++) {
+        b->p[b->len++] = 0;
+    }
+    return at;
+}
+
+// A table of nfields slots and size inline bytes past its soffset
+static PsecTable fbtable(PsecFb *b, i32 nfields, i32 size)
+{
+    PsecTable t = {};
+    fbpad(b, 2);
+    t.vt = fbbytes(b, 4 + 2*nfields);
+    fbput(b, t.vt,   (u64)(4 + 2*nfields), 2);
+    fbput(b, t.vt+2, (u64)(4 + size), 2);
+    fbpad(b, 8);
+    t.tbl = fbbytes(b, 4 + size);
+    fbput(b, t.tbl, (u64)(u32)(t.tbl - t.vt), 4);
+    return t;
+}
+
+static void fbfield(PsecFb *b, PsecTable t, i32 id, i32 off, u64 v = 0, i32 n = 0)
+{
+    fbput(b, t.vt + 4 + 2*id, (u64)off, 2);
+    if (n) {
+        fbput(b, t.tbl + off, v, n);
+    }
+}
+
+static void fblink(PsecFb *b, i32 slot, i32 target)
+{
+    fbput(b, slot, (u64)(u32)(target - slot), 4);
+}
+
+static i32 fbstring(PsecFb *b, Str s)
+{
+    fbpad(b, 4);
+    i32 at = fbbytes(b, 4 + (i32)s.len + 1);
+    fbput(b, at, (u64)s.len, 4);
+    for (iz i = 0; i < s.len; i++) {
+        b->p[at+4+i] = s[i];
+    }
+    return at;
+}
+
+static i32 fbstrings(PsecFb *b, Slice<Str> ss)
+{
+    fbpad(b, 4);
+    i32 at = fbbytes(b, 4 + 4*(i32)ss.len);
+    fbput(b, at, (u64)ss.len, 4);
+    for (iz i = 0; i < ss.len; i++) {
+        fblink(b, at + 4 + 4*(i32)i, fbstring(b, ss[i]));
+    }
+    return at;
+}
+
+// The policy as PSEC's specification (ProcessSecurityEnvironment.fbs,
+// notes/basecontainer-spike/api.md): schema 1.0, with no UI limits
+// (which would put the program in a job of PSEC's).
+static Str psecencode(Arena *a, PsecPolicy *pol)
+{
+    enum { VERSION, CAPS, NOWIN32K, UI, RW, RO, DENY, NETWORK, ENUMERATE, NFIELDS };
+    enum { O_VERSION=4, O_CAPS=16, O_RW=20, O_RO=24, O_DENY=28, O_NET=32, O_SIZE=44 };
+    iz cap = 1024 + pol->caps.len;
+    Slice<Str> lists[] = {pol->rw, pol->ro, pol->deny};
+    for (iz k = 0; k < countof(lists); k++) {
+        for (iz i = 0; i < lists[k].len; i++) {
+            cap += lists[k][i].len + 16;
+        }
+    }
+    PsecFb b = {};
+    b.p = (u8 *)alloc<u64>(a, cap/8 + 1);
+
+    i32 root = fbbytes(&b, 4);
+    i32 id   = fbbytes(&b, 4);
+    b.p[id+0] = 'P';
+    b.p[id+1] = 'S';
+    b.p[id+2] = 'E';
+    b.p[id+3] = 'C';
+    PsecTable t = fbtable(&b, NFIELDS, O_SIZE-4);
+    fblink(&b, root, t.tbl);
+    fbfield(&b, t, VERSION, O_VERSION, 1, 4);  // 1.0: major, then minor
+    if (pol->caps.len) {
+        fbfield(&b, t, CAPS, O_CAPS);
+        fblink(&b, t.tbl+O_CAPS, fbstring(&b, pol->caps));
+    }
+    i32 const ids[]  = {RW, RO, DENY};
+    i32 const offs[] = {O_RW, O_RO, O_DENY};
+    for (i32 k = 0; k < 3; k++) {
+        if (lists[k].len) {
+            fbfield(&b, t, ids[k], offs[k]);
+            fblink(&b, t.tbl+offs[k], fbstrings(&b, lists[k]));
+        }
+    }
+    // NetworkPolicy {proxy@4, egress@8, peer@12}: EndpointPolicy
+    // {default_action@4}, deny (0) or allow (1)
+    fbfield(&b, t, NETWORK, O_NET);
+    PsecTable n = fbtable(&b, 4, 12);
+    fblink(&b, t.tbl+O_NET, n.tbl);
+    fbfield(&b, n, 1, 8);
+    PsecTable e = fbtable(&b, 3, 4);
+    fblink(&b, n.tbl+8, e.tbl);
+    fbfield(&b, e, 0, 4, pol->egress ? 1 : 0, 1);
+    return Str{b.p, b.len};
+}
+
+// The policy as `prospero --sandbox-profile` shows it: one "rw", "ro",
+// "deny" or "pin" and a path per line, then the network.
+static Str psecprofile(Arena *a, PsecPolicy *pol)
+{
+    Buf b(a, 1024);
+    Str const        names[] = {"rw", "ro", "deny", "pin"};
+    Slice<Str> lists[] = {pol->rw, pol->ro, pol->deny, pol->pins};
+    for (i32 k = 0; k < 4; k++) {
+        for (iz i = 0; i < lists[k].len; i++) {
+            print(&b, names[k]);
+            putbyte(&b, ' ');
+            print(&b, lists[k][i]);
+            putbyte(&b, '\n');
+        }
+    }
+    print(&b, "caps ");
+    print(&b, pol->caps);
+    print(&b, pol->egress ? Str("\negress allow\n") : Str("\negress deny\n"));
+    return finish(&b);
 }

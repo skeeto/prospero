@@ -29,6 +29,12 @@ to start, so each command is that much slower than in busybox.
 Each tool runs in a job object, so that its whole process tree dies
 with it, or with Prospero.
 
+With `[sandbox] mode = auto`, on Windows 11 from build 26100.9278,
+each of the agent's commands runs in a BaseContainer of its own (see
+[configuration](configuration.md#the-sandbox)). Git Bash and other
+MSYS2 shells cannot start in one, so prefer w64devkit's `sh`, which
+Prospero picks first anyway.
+
 A `[command NAME]` (see [configuration](configuration.md#commands))
 runs a `.exe` or `.com` directly, given one command line quoted for
 CommandLineToArgvW, with no cmd.exe between, and with

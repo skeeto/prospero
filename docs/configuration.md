@@ -423,7 +423,9 @@ sessions do without it.
 `[sandbox]` sets the system's sandbox around the agent's commands, in
 every shell, foreground and background, and every program they start:
 Seatbelt on macOS; on Linux bubblewrap if it works, else Landlock (ABI
-2 or later); none on Windows, where `required` refuses every command.
+2 or later); on Windows 11 (26100.9278 or later, or 26300.9550)
+BaseContainer, and elsewhere on Windows none, so `required` refuses
+every command.
 It is off by default, for now. Only the user's own file may set it,
 never an included one.
 
@@ -497,6 +499,26 @@ not held, and past 4096 rules a run is refused. Install bubblewrap
 where you can. Both set no_new_privs, so setuid programs
 fail; `dbus` lets programs reach the session bus, and with it
 `systemd-run --user`, which starts programs outside the sandbox.
+
+On Windows each command runs in a BaseContainer of its own, a fresh
+AppContainer that reads each fixed drive (network and removable drives
+stay out, so a workspace there is refused) and writes only the plan's
+folders; a protected path that doesn't exist yet is denied, so nothing
+makes it. Its caches are uv's, pip's, npm's, Go's build cache, ccache
+and NuGet's. Programs reach the internet, the local network and
+loopback, so a local sshd, with the user's keys readable, is a way
+out, as on Linux. Windows sets its own TMP, TEMP and LOCALAPPDATA in a
+container; the run's are put back. While a command runs the folders
+above git's control files in the workspace (`.git`, `.git/modules/M`)
+are held open and cannot be renamed, by the user either. MSYS2 and
+Cygwin programs (Git Bash, and so git's `sh` hooks) fail to start in
+it, and WSL is outside it: under `auto` such a shell's commands run
+unsandboxed, with a note in the shell tool's description, and
+`required` refuses them. A soft stop reaches the command as
+CTRL_BREAK. Gaps beyond Linux's: the Windows Error Reporting folders
+stay writable. None in the 32-bit build, on older Windows, in session
+0 (services, a session over OpenSSH), or inside another AppContainer;
+the probe says which.
 
 ## MCP servers
 

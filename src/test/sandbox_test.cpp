@@ -281,7 +281,7 @@ static void test_sandbox(Test *t)
         b32 same   = 1;
         for (i32 trial = 0; trial < 3000 && same; trial++) {
             Arena        scratch = *a;
-            SandboxBuild b       = {&scratch, {}};
+            SandboxBuild b       = {&scratch, {}, 0};
             sbrule(&b, "/", 1, next(2) ? SBR_ALLOW : SBR_DENY, 0);
             for (i32 n = next(10); n > 0; n--) {
                 Str path = names[1 + next(countof(names)-1)];
@@ -511,5 +511,134 @@ static void test_sandbox(Test *t)
             expect(t, "sandbox landlock abi 1", sandboxlandlock(a, os, &p, 1).err,
                    "Landlock is older than ABI 2");
         }
+    }
+
+    // BaseContainer (Windows): the plan on drive paths, "/" every drive,
+    // and the environment PSEC is given for it
+    {
+        Str wdirs[] = {"C:/w", "C:/w/.git", "C:/w/.git/hooks", "C:/w/src", "C:/state",
+                       "C:/state/sess", "C:/Users", "C:/Users/u", "C:/Users/u/AppData",
+                       "C:/Users/u/AppData/Local", "C:/Users/u/AppData/Local/uv",
+                       "C:/Users/u/AppData/Local/uv/cache", "C:/Windows"};
+        for (iz i = 0; i < countof(wdirs); i++) {
+            os_mkdirs(os, *a, wdirs[i]);
+        }
+        os_write(os, *a, "C:/w/.git/config", "[core]");
+        os_write(os, *a, "C:/state/sess/plan.md", "p");
+        os_write(os, *a, "C:/top.txt", "t");
+        Guard wg = newguard(os, a, "C:/w", "C:/Users/u", {}, "C:/state/sess", 1);
+        guarddeny(os, a, &wg, "C:/w/sec");  // missing, in a writable folder
+        SbGuard wb = {};
+        wb.g           = wg;
+        wb.statereal   = "C:/state";
+        wb.planfile    = "C:/state/sess/plan.md";
+        wb.scratchreal = "C:/state/scratch/s1";
+        wb.sandbox     = SANDBOX_BASECONTAINER;
+        wb.caches      = push(a, wb.caches,
+                              SbGuardPath{"C:/Users/u/AppData/Local/uv/cache", GUARDP_CACHE});
+        wb.gitkeep     = push(a, wb.gitkeep, SbGuardPath{"C:/w/.git/config", GUARDP_FILE});
+        wb.gitkeep     = push(a, wb.gitkeep, SbGuardPath{"C:/w/.git/hooks", GUARDP_DIR});
+        wb.gitkeep     = push(a, wb.gitkeep, SbGuardPath{"C:/w/.git/commondir", GUARDP_FILE});
+
+        SbGuard wback = sbguarddecode(a, sbguardencode(a, &wb));
+        expect(t, "sandbox guard basecontainer", istr(a, wback.ok &&
+               wback.sandbox==SANDBOX_BASECONTAINER), "1");
+
+        Str drives[] = {"C:/"};
+        Str want[] = {
+            "rw C:\\w\n"
+            "rw C:\\Users\\u\\AppData\\Local\\uv\\cache\n"
+            "ro C:\\\n"
+            "ro C:\\state\\sess\n"
+            "ro C:\\w\\.git\\config\n"
+            "ro C:\\w\\.git\\hooks\n"
+            "deny C:\\state\n"
+            "deny C:\\w\\sec\n"
+            "deny C:\\w\\.git\\commondir\n"
+            "pin C:\\w\n"
+            "pin C:\\w\\.git\n"
+            "caps internetClient,privateNetworkClientServer,networkLoopback\n"
+            "egress allow\n",
+            "rw C:\\state\\sess\\plan.md\n"
+            "rw C:\\Users\\u\\AppData\\Local\\uv\\cache\n"
+            "ro C:\\\n"
+            "ro C:\\state\\sess\n"
+            "deny C:\\state\n"
+            "caps internetClient,privateNetworkClientServer,networkLoopback\n"
+            "egress allow\n",
+            // Writable: each folder of the drive, but the state's
+            "rw C:\\state\\sess\\plan.md\n"
+            "rw C:\\w\n"
+            "rw C:\\Users\n"
+            "rw C:\\Windows\n"
+            "ro C:\\\n"
+            "ro C:\\state\\sess\n"
+            "deny C:\\state\n"
+            "deny C:\\w\\sec\n"
+            "pin C:\\w\n"
+            "caps internetClient,privateNetworkClientServer,networkLoopback\n"
+            "egress allow\n",
+        };
+        Str mnames2[] = {"build", "plan", "bypass"};
+        for (iz m = 0; m < 3; m++) {
+            SbGuard mg = wb;
+            mg.mode = modes[m];
+            SandboxPlan p = sandboxplan(a, &mg, 0);
+            if (m == 0) {
+                expect(t, "sandbox win plan", istr(a, sandboxallows(&p, "C:/w/src/a.c", 1) &&
+                       !sandboxallows(&p, "C:/Windows/x", 1) &&
+                       sandboxallows(&p, "D:/x", 0) && sandboxallows(&p, "c:/W/x", 1) &&
+                       !sandboxallows(&p, "C:/w/.git/config", 1)), "1");
+                b32 root = 0, git = 0;
+                for (iz i = 0; i < p.pins.len; i++) {
+                    root |= p.pins[i]=="C:/" || p.pins[i]=="C:" || p.pins[i]=="/";
+                    git  |= p.pins[i]=="C:/w/.git";
+                }
+                expect(t, "sandbox win pins", istr(a, git && !root), "1");
+            }
+            PsecPolicy pol = sandboxpsec(a, os, &p, {drives, countof(drives)});
+            expect(t, concat(a, "sandbox psec ", mnames2[m]), psecprofile(a, &pol), want[m]);
+        }
+
+        // Paths as PSEC takes them: past 247 characters, the extended form
+        Str seg = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";  // 64
+        Str lng = concat(a, concat(a, concat(a, concat(a, "C:/", seg), "/"), seg), "/");
+        lng = concat(a, concat(a, concat(a, lng, seg), "/"), seg);
+        Str lw  = psecpath(a, lng);
+        expect(t, "psecpath", psecpath(a, "C:/a/b"), "C:\\a\\b");
+        expect(t, "psecpath unc", psecpath(a, "//h/s/x"), "\\\\h\\s\\x");
+        expect(t, "psecpath long", istr(a, startswith(lw, "\\\\?\\C:\\aaa") &&
+               lw.len==lng.len+4 && find(lw, "/")<0), "1");
+        Str ul = psecpath(a, concat(a, "//h/s/", cuthead(lng, 3)));
+        expect(t, "psecpath long unc", istr(a, startswith(ul, "\\\\?\\UNC\\h\\s\\aaa")), "1");
+
+        // The encoding, byte for byte the spike's (notes/basecontainer-spike)
+        PsecPolicy gp = {};
+        Str grw[]  = {"C:\\w", "C:\\t"};
+        Str gro[]  = {"C:\\", "C:\\w\\.git\\config"};
+        Str gdeny[] = {"C:\\w\\.git\\commondir"};
+        gp.rw     = {grw, countof(grw)};
+        gp.ro     = {gro, countof(gro)};
+        gp.deny   = {gdeny, countof(gdeny)};
+        gp.caps   = psecnetcaps;
+        gp.egress = 1;
+        static u8 const gold[] =
+            "\x20\x00\x00\x00\x50\x53\x45\x43\x16\x00\x2c\x00\x04\x00\x10\x00"
+            "\x00\x00\x00\x00\x14\x00\x18\x00\x1c\x00\x20\x00\x00\x00\x00\x00"
+            "\x18\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+            "\x1c\x00\x00\x00\x58\x00\x00\x00\x78\x00\x00\x00\xa0\x00\x00\x00"
+            "\xc8\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x39\x00\x00\x00"
+            "internetClient,privateNetworkClientServer,networkLoopback"
+            "\x00\x00\x00\x02\x00\x00\x00"
+            "\x08\x00\x00\x00\x10\x00\x00\x00\x04\x00\x00\x00" "C:\\w"
+            "\x00\x00\x00\x00\x04\x00\x00\x00" "C:\\t\x00\x00\x00\x00"
+            "\x02\x00\x00\x00\x08\x00\x00\x00\x0c\x00\x00\x00\x03\x00\x00\x00"
+            "C:\\\x00\x10\x00\x00\x00" "C:\\w\\.git\\config\x00\x00\x00\x00\x01\x00\x00\x00"
+            "\x04\x00\x00\x00\x13\x00\x00\x00" "C:\\w\\.git\\commondir\x00\x0c\x00\x10\x00"
+            "\x00\x00\x08\x00\x00\x00\x00\x00\x0c\x00\x00\x00\x00\x00\x00\x00"
+            "\x18\x00\x00\x00\x00\x00\x00\x00\x0a\x00\x08\x00\x04\x00\x00\x00"
+            "\x00\x00\x00\x00\x00\x00\x00\x00\x10\x00\x00\x00\x01\x00\x00\x00";
+        Str enc = psecencode(a, &gp);
+        expect(t, "psecencode", istr(a, enc==Str{(u8 *)gold, countof(gold)-1}), "1");
     }
 }

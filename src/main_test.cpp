@@ -267,7 +267,9 @@ static b32 os_mkdirs(Os *os, Arena, Str path)
 static Dirent *os_list(Os *os, Arena *a, Str path, b32)
 {
     Dirent *head = 0;
-    path = path=="/" ? Str{} : path;  // the root's entries, "/x"
+    if (path.len && path[path.len-1]=='/') {
+        path.len--;  // a root's entries, "/x" and "C:/x"
+    }
     for (VFile *f = os->files; f; f = f->next) {
         Str p = f->path;
         if (!f->exists || p.len<=path.len+1 || !startswith(p, path) ||

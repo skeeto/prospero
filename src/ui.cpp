@@ -15488,7 +15488,8 @@ static void drawperms(Gui *g)
     if (boxed) {
         Str name = p->sandbox=="seatbelt" ? Str("Seatbelt") :
                    p->sandbox=="bwrap" ? Str("bubblewrap") :
-                   p->sandbox=="landlock" ? Str("Landlock") : p->sandbox;
+                   p->sandbox=="landlock" ? Str("Landlock") :
+                   p->sandbox=="basecontainer" ? Str("BaseContainer") : p->sandbox;
         Str line = concat(&a, concat(&a, "Commands run sandboxed (", name),
                           "): their programs write only where the agent writes "
                           "without asking, and in temporary folders and caches, "
@@ -15503,6 +15504,11 @@ static void drawperms(Gui *g)
                              "and the user's services and Prospero's own socket "
                              "stay reachable. ",
                          p->sbwhy));
+        } else if (p->sandbox == "basecontainer") {
+            amber("BaseContainer leaves local services reachable (a local sshd among "
+                  "them), and three of Windows Error Reporting's folders writable. "
+                  "Git Bash, other MSYS2 and Cygwin shells, and WSL run unsandboxed "
+                  "under [sandbox] mode = auto, and are refused under required.");
         } else if (p->sbwhy.len) {
             // bwrap on an older kernel: what it leaves open
             amber(p->sbwhy);

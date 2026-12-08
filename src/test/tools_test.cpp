@@ -1557,5 +1557,32 @@ static void test_tools(Test *t)
         n = note("prospero: the sandbox did not start: x; [sandbox] mode = off runs commands "
                  "unsandboxed", 126, SANDBOX_LANDLOCK, "ls", &told);
         expect(t, "boxnote no start", istr(a, find(n, "the sandbox did not start, so")>0), "1");
+
+        // BaseContainer: Windows' refusals, and shells it cannot run
+        told = 0;
+        n = note("Access is denied.", 1, SANDBOX_BASECONTAINER, "echo x>C:\\x", &told);
+        expect(t, "boxnote basecontainer", istr(a, find(n, "likely the sandbox")>0 &&
+               find(n, "\"Access is denied\"")>0), "1");
+        n = note("touch: C:/x: Permission denied", 1, SANDBOX_BASECONTAINER, "touch C:/x",
+                 &told);
+        expect(t, "boxnote basecontainer busybox", istr(a, find(n, "may be the sandbox")>0 &&
+               find(n, "\"Permission denied\"")>0), "1");
+        ToolEnv wte = {};
+        wte.sandbox    = SANDBOX_BASECONTAINER;
+        wte.shell.path = "C:/w64devkit/bin/sh.exe";
+        wte.shell.kind = SHELL_SH;
+        wte.shell.name = "sh";
+        Str wd = shelldesc(a, &wte);
+        expect(t, "shelldesc basecontainer", istr(a, find(wd, "Commands run sandboxed")>0 &&
+               find(wd, "run elevated")>0 && find(wd, "sudo")<0), "1");
+        Shell gb = wte.shell;
+        gb.flavor = FLAVOR_MSYS;
+        gb.name   = "bash";
+        expect(t, "shellboxable", istr(a, shellboxable(&wte, &wte.shell) &&
+               !shellboxable(&wte, &gb) && shellboxable(&te, &gb)), "1");
+        wte.shell = gb;
+        wd = shelldesc(a, &wte);
+        expect(t, "shelldesc basecontainer msys", istr(a, find(wd, "cannot run sandboxed")>0 &&
+               find(wd, "Commands run sandboxed")<0), "1");
     }
 }

@@ -7490,10 +7490,12 @@ enum : i32 {
 
 static i32           sandboxmode(Engine *);
 static SandboxProbe *sandboxprobe(Engine *);
+static Str           shellboxless(Engine *, Shell *);
 
 // Why a command may not run in shell sh under [sandbox] mode = required,
 // or null: commands run only sandboxed, in every shell, so with no
-// sandbox on this system, none runs.
+// sandbox on this system, none runs, nor in a shell that cannot run in
+// it (shellboxless).
 static Str shellunboxed(Session *s, Arena *a, Shell *sh)
 {
     Engine *e = s->e;
@@ -7502,8 +7504,9 @@ static Str shellunboxed(Session *s, Arena *a, Shell *sh)
     }
     SandboxProbe *p   = sandboxprobe(e);
     Str           why = p->why;
+    Str           off = shellboxless(e, sh);
     if (p->backend!=SANDBOX_OFF && sh->kind!=SHELL_BUILTIN && sh->path.len &&
-               s->e->te.self.len) {
+               s->e->te.self.len && !off.len) {
         return {};
     }
     Buf b(a, 256);
@@ -7515,6 +7518,11 @@ static Str shellunboxed(Session *s, Arena *a, Shell *sh)
         print(&b, ")");
     } else {
         print(&b, "this shell cannot run in it");
+        if (off.len) {
+            print(&b, " (");
+            print(&b, off);
+            print(&b, ")");
+        }
     }
     print(&b, ". Tell the user, and go on with the other tools.");
     return finish(&b);
@@ -7638,13 +7646,28 @@ static i32 sandboxbackend(Engine *e)
     return sandboxmode(e)==SBMODE_OFF ? SANDBOX_OFF : sandboxprobe(e)->backend;
 }
 
+// Why commands in shell sh cannot run in the system's sandbox, if they
+// cannot: under BaseContainer, MSYS2's and Cygwin's shells (Git Bash),
+// whose runtime dies there, and WSL, whose Linux side it cannot reach.
+static Str shellboxless(Engine *e, Shell *sh)
+{
+    if (sandboxbackend(e) != SANDBOX_BASECONTAINER) {
+        return {};
+    } else if (sh->kind == SHELL_WSL) {
+        return "WSL's Linux side is out of BaseContainer's reach";
+    } else if (sh->flavor==FLAVOR_MSYS || sh->flavor==FLAVOR_CYGWIN) {
+        return "MSYS2's and Cygwin's programs (Git Bash's) cannot start in BaseContainer";
+    }
+    return {};
+}
+
 // Whether a command in shell sh runs sandboxed, by `prospero
-// --sandbox` around it (main_posix.cpp).
+// --sandbox` around it (main_posix.cpp, main_win32.cpp).
 static b32 sandboxes(Session *s, Shell *sh)
 {
     Engine *e = s->e;
-    return !HOST_WINDOWS && sh->path.len && sh->kind!=SHELL_BUILTIN &&
-           e->te.self.len && sandboxbackend(e)!=SANDBOX_OFF;
+    return sh->path.len && sh->kind!=SHELL_BUILTIN && e->te.self.len &&
+           sandboxbackend(e)!=SANDBOX_OFF && !shellboxless(e, sh).len;
 }
 
 // An absolute path's real form, for the sandbox, which matches only
@@ -7718,6 +7741,15 @@ static Slice<SbGuardPath> sandboxcaches(Engine *e, Arena *a)
     sbpath(e, a, &r, env("GOCACHE"), GUARDP_CACHE);
     sbpath(e, a, &r, at(home, ".gradle/caches"), GUARDP_CACHE);
     sbpath(e, a, &r, at(home, ".m2/repository"), GUARDP_CACHE);
+    if (win) {
+        Str local = env("LOCALAPPDATA");
+        sbpath(e, a, &r, at(local, "uv/cache"), GUARDP_CACHE);
+        sbpath(e, a, &r, at(local, "pip/Cache"), GUARDP_CACHE);
+        sbpath(e, a, &r, at(local, "npm-cache"), GUARDP_CACHE);
+        sbpath(e, a, &r, at(local, "go-build"), GUARDP_CACHE);
+        sbpath(e, a, &r, at(local, "ccache"), GUARDP_CACHE);
+        sbpath(e, a, &r, at(home, ".nuget/packages"), GUARDP_CACHE);
+    }
     Slice<Str> more = cfgpaths(e->cfg, a, "sandbox", "", "writable", home);
     for (iz i = 0; i < more.len; i++) {
         sbpath(e, a, &r, more[i], GUARDP_WRITABLE);
@@ -7958,7 +7990,8 @@ static void sandboxgits(Session *s, Arena *a, SbGuard *bg)
             Str t = sbreal(s->e, a, s->e->tempdirs[k]);
             temp = t.len && within(t, r->real, HOST_WINDOWS);
         }
-        if (!r->read && !temp && !(bg->statereal.len && within(bg->statereal, r->real, 0))) {
+        b32 state = bg->statereal.len && within(bg->statereal, r->real, HOST_WINDOWS);
+        if (!r->read && !temp && !state) {
             sandboxgit(s, a, bg, r->real);
         }
     }
@@ -8200,11 +8233,12 @@ static Str shellguardfile(Session *s, Arena *a)
     if (sb != SANDBOX_OFF) {
         sandboxguard(s, &t, &bg, sb);
     }
-    if ((sb==SANDBOX_BWRAP || sb==SANDBOX_LANDLOCK) && bg.mode==GUARD_PLAN &&
-        s->planfile.len && os_stat(os, t, s->planfile).type==STAT_MISSING) {
-        // bwrap mounts, and Landlock grants, only a path there is: the
-        // plan file, empty (which reads as no plan), for programs to
-        // write in plan mode
+    if ((sb==SANDBOX_BWRAP || sb==SANDBOX_LANDLOCK || sb==SANDBOX_BASECONTAINER) &&
+        bg.mode==GUARD_PLAN && s->planfile.len &&
+        os_stat(os, t, s->planfile).type==STAT_MISSING) {
+        // bwrap mounts, and Landlock and BaseContainer grant, only a path
+        // there is: the plan file, empty (which reads as no plan), for
+        // programs to write in plan mode
         os_mkdirs(os, t, parentdir(s->planfile));
         os_write(os, t, s->planfile, "");
     }
@@ -8251,7 +8285,17 @@ static ShellCmd sessioncmd(Session *s, Arena *a, Shell *in, Str command,
         if (sc.env.len) {
             *env = push(a, *env, sc.env);
         }
-        sc.argv = sandboxargv(a, s->e->te.self, guard, state, loader, sc.argv);
+        if (HOST_WINDOWS) {
+            // The launcher's words, then the shell's own line (spawnproc),
+            // the loader's variables left alone, as nothing reads them
+            for (iz i = 0; i < loader.len; i++) {
+                *env = push(a, *env, loader[i]);
+            }
+            sc.wrap      = sandboxargv(a, s->e->te.self, guard, {}, {}, {});
+            sc.stopevent = 1;
+        } else {
+            sc.argv = sandboxargv(a, s->e->te.self, guard, state, loader, sc.argv);
+        }
         return sc;
     }
     ShellCmd sc = shellcmd(a, &sh, s->te.windows, command);
@@ -8264,13 +8308,17 @@ static ShellCmd sessioncmd(Session *s, Arena *a, Shell *in, Str command,
 // Spawn a process for the current call, its output into spill.
 static Proc *spawncall(Session *s, Arena scratch, Slice<Str> argv, Str cmdline,
                        b32 holdin, Slice<Str> env, Str cwd, Str spill, i64 maxbytes,
-                       u64 *id)
+                       u64 *id, ShellCmd *sc = 0)
 {
     Engine *e  = s->e;
     Spawn   sp = {};
     sp.argv     = argv;
     sp.cmdline  = cmdline;
     sp.holdin   = holdin;
+    if (sc) {
+        sp.wrap      = sc->wrap;
+        sp.stopevent = sc->stopevent;
+    }
     sp.cwd      = cwd;
     sp.env      = env;
     sp.outpath  = spill;
@@ -8766,7 +8814,7 @@ static void startjob(Session *s, Arena scratch, Args *args)
     ShellCmd   sc  = sessioncmd(s, &scratch, callshell(s, args), args->command, &env, &cwd);
     u64        id  = 0;
     Proc      *p   = spawncall(s, scratch, sc.argv, sc.cmdline, sc.holdin, env, cwd,
-                               spill, SHELL_OUTMAX, &id);
+                               spill, SHELL_OUTMAX, &id, &sc);
     if (!p) {
         Str err  = os_lasterr(e->os, &scratch);
         Str text = concat(&scratch, "The shell could not be started: ", err);
@@ -9047,7 +9095,7 @@ static b32 startshell(Session *s, Arena scratch, Args *args)
     s->sh.sandbox  = s->shbox;
     s->sh.sbmode   = s->shboxmode;
     s->proc = spawncall(s, scratch, sc.argv, sc.cmdline, sc.holdin, env, cwd,
-                        s->sh.spill, SHELL_OUTMAX, &s->procid);
+                        s->sh.spill, SHELL_OUTMAX, &s->procid, &sc);
     if (!s->proc) {
         return 0;
     }
@@ -27099,7 +27147,11 @@ static void putshell(Engine *e, JsonOut *w, Str name, Shell *sh, Str err)
     }
     if (sh->path.len) {
         i32  sb   = putsandbox(e, w);
-        b32  can  = e->te.self.len > 0;
+        Str  off  = sb==SANDBOX_OFF ? Str{} : shellboxless(e, sh);
+        b32  can  = e->te.self.len>0 && !off.len;
+        if (off.len) {
+            putstrkey(w, "unsandboxed", off);  // under auto, runs without
+        }
         if ((sb==SANDBOX_OFF || !can) && sandboxmode(e)==SBMODE_REQUIRED) {
             ok  = 0;
             err = sb==SANDBOX_OFF

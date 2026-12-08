@@ -1137,9 +1137,13 @@ static Str os_getenv(Os *, Arena *a, Str name)
     }
 }
 
-static Str os_self(Os *, Arena *)
+// For `prospero --sandbox`, this executable: renamed aside by a deploy,
+// the guard's version makes the one it finds refuse, never run a
+// command unconfined.
+static Str os_exepath(Os *, Arena *a);
+static Str os_self(Os *os, Arena *a)
 {
-    return {};  // no sandbox (D3)
+    return os_exepath(os, a);
 }
 
 static b32 os_canenter(Os *, Arena scratch, Str dir)
@@ -1737,6 +1741,7 @@ struct Proc {
     u8         tail[PROC_TAILMAX];
     u8         msg[8+PROC_TAILMAX];
     u8         buf[PROC_BUFLEN];
+    uz         stopev;    // Spawn.stopevent: what a soft stop sets
 };
 
 // How tools get jobs, decided once at startup: Windows 8 and later nest
@@ -1801,6 +1806,9 @@ static void procrelease(Proc *p)
         if (p->pty) {
             CloseHandle((uz)p->stop.h[0]);
             HeapFree(GetProcessHeap(), 0, p->ring);
+        }
+        if (p->stopev) {
+            CloseHandle(p->stopev);
         }
         HeapFree(GetProcessHeap(), 0, p);
     }
@@ -2095,6 +2103,9 @@ static Proc *spawnproc(Os *os, Spawn *sp, Arena scratch, b32 io)
         argv = copy;
     }
     Str  line = sp->cmdline.len ? sp->cmdline : quoteargv(&scratch, argv);
+    if (sp->wrap.len) {
+        line = concat(&scratch, concat(&scratch, quoteargv(&scratch, sp->wrap), " "), line);
+    }
     c16 *cmd  = towide(&scratch, line).data;
     c16 *cwd  = towide(&scratch, sp->cwd).data;  // not \\?\, which cmd rejects
     c16 *env  = envblock(&scratch, sp->env);
@@ -2178,6 +2189,19 @@ static Proc *spawnproc(Os *os, Spawn *sp, Arena scratch, b32 io)
     } else if (!job) {
         joblesswarn(os);
     }
+    // Made before it runs, which opens it as it starts; none if the
+    // name is taken, so that no one else's event stops it
+    uz stopev = 0;
+    if (sp->stopevent) {
+        Buf name(&scratch, 64);
+        print(&name, "Local\\prospero-stop-");
+        print(&name, (i64)pi.pid);
+        stopev = CreateEventW(0, 1, 0, towide(&scratch, finish(&name)).data);
+        if (stopev && GetLastError()==ERROR_ALREADY_EXISTS) {
+            CloseHandle(stopev);
+            stopev = 0;
+        }
+    }
     ResumeThread(pi.thread);
     CloseHandle(pi.thread);
 
@@ -2187,10 +2211,12 @@ static Proc *spawnproc(Os *os, Spawn *sp, Arena scratch, b32 io)
         killproc(job, pi.process);
         CloseHandle(pi.process);
         closeall(mine, countof(mine));
+        if (stopev) CloseHandle(stopev);
         SetLastError(ERROR_NOT_ENOUGH_MEMORY);
         return 0;
     }
     p->refs     = io ? 4 : 3;
+    p->stopev   = stopev;
     p->job      = job;
     p->pid      = pi.pid;
     p->process  = pi.process;
@@ -2212,6 +2238,7 @@ static Proc *spawnproc(Os *os, Spawn *sp, Arena scratch, b32 io)
         if (io) {
             DeleteCriticalSection((CriticalSection *)p->lock.opaque);
         }
+        if (stopev) CloseHandle(stopev);
         HeapFree(heap, 0, p);
         SetLastError(ERROR_NOT_ENOUGH_MEMORY);
         return 0;
@@ -2354,6 +2381,8 @@ static void os_kill(Os *os, Proc *p, b32 hard)
 {
     if (hard) {
         killproc(p->job, p->process);
+    } else if (p->stopev) {
+        SetEvent(p->stopev);
     } else {
         ctrlbreak(os, p);
     }
@@ -3913,15 +3942,6 @@ static Str os_scratchdir(Os *, Arena *a)
     return dir;
 }
 
-// No sandbox on Windows: write-restricted tokens break too much, and
-// Low integrity was judged not worth its costs (decisions.md, D3)
-static SandboxProbe os_sandboxprobe(Os *, Arena *, Str)
-{
-    SandboxProbe r = {};
-    r.why = "Windows has no sandbox for commands";
-    return r;
-}
-
 static Slice<Str> os_tempdirs(Os *, Arena *a)
 {
     Slice<Str> r   = {};
@@ -4488,6 +4508,623 @@ static Str os_farmount(Os *, Arena *a, Str path)
 #endif
 
 
+// BaseContainer (decisions.md, 2026-12-07): each of the agent's commands
+// in a process security environment of its own (processmodel.dll's
+// PSEC, Windows 11 26100.9278 and later), a fresh AppContainer that
+// reads and writes only what sandboxpsec lists. `prospero --sandbox`
+// makes one and starts the command in it, as main_posix.cpp's host does
+// with its own sandbox, and the engine's job holds it. The API has no
+// header: notes/basecontainer-spike/api.md has what is known of it. All
+// of it is looked up at run time, and only the 64-bit build has it.
+
+W32(uz,     OpenEventW(i32, b32, c16 *));
+W32(b32,    ProcessIdToSessionId(i32, u32 *));
+W32(u32,    GetLogicalDrives());
+W32(uz,     LoadLibraryExW(c16 *, uz, i32));
+W32(b32,    ReadProcessMemory(uz, void const *, void *, uz, uz *));
+W32(b32,    WriteProcessMemory(uz, void *, void const *, uz, uz *));
+W32(void *, VirtualAllocEx(uz, void *, uz, i32, i32));
+
+enum : i32 {
+    FILE_LIST_DIRECTORY          = 1,
+    LOAD_LIBRARY_SEARCH_SYSTEM32 = 0x800,
+    PSEC_TERMINATE_ON_CLOSE      = 1,
+    PSEC_SUPPORT_FS_DENY         = 1,
+    STATUS_DLL_INIT_FAILED       = (i32)0xc0000142,
+    TokenIsAppContainer          = 29,
+};
+
+enum : uz {
+    PROC_THREAD_ATTRIBUTE_SECURITY_ENVIRONMENT = 0x20023,
+};
+
+using PsecCreate  = i32  (__stdcall *)(void const *, u32, u32, uz *);
+using PsecClose   = void (__stdcall *)(uz);
+using PsecQuery   = i32  (__stdcall *)(u64 *);
+using PsecVersion = i32  (__stdcall *)(u32, u8 *, u32 *);
+using NtQueryProc = i32  (__stdcall *)(uz, i32, void *, u32, u32 *);
+
+struct Psec {
+    PsecCreate  create;
+    PsecClose   close;
+    InitAttrs   init;
+    UpdateAttr  update;
+    DeleteAttrs del;
+    u32         minor;  // of version 1
+    Str         why;    // why there is none
+};
+
+// The API, if this Windows has it, else why not.
+static Psec pseload()
+{
+    Psec r    = {};
+    Str  none = "this Windows has no BaseContainer (Windows 11 26100.9278 or later)";
+    uz   kb   = GetModuleHandleW((c16 *)u"kernelbase.dll");
+    auto api  = (b32 (__stdcall *)(char const *))
+                (kb ? GetProcAddress(kb, (char *)"IsApiSetImplemented") : 0);
+    if (!api || !api("api-win-appmodel-processmodel~securityenvironment")) {
+        r.why = none;
+        return r;
+    }
+    // From System32 alone: the working directory is a session's
+    uz m   = LoadLibraryExW((c16 *)u"processmodel.dll", 0, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    uz k32 = GetModuleHandleW((c16 *)u"kernel32.dll");
+    auto get = [&](uz mod, char const *name) {
+        return mod ? GetProcAddress(mod, (char *)name) : (void *)0;
+    };
+    r.create = (PsecCreate)get(m, "CreateProcessSecurityEnvironment");
+    r.close  = (PsecClose)get(m, "CloseProcessSecurityEnvironment");
+    r.init   = (InitAttrs)get(k32, "InitializeProcThreadAttributeList");
+    r.update = (UpdateAttr)get(k32, "UpdateProcThreadAttribute");
+    r.del    = (DeleteAttrs)get(k32, "DeleteProcThreadAttributeList");
+    PsecQuery   query   = (PsecQuery)get(m, "QueryProcessSecurityEnvironmentSupport");
+    PsecVersion version = (PsecVersion)get(m, "IsProcessSecurityEnvironmentVersionSupported");
+    if (!r.create || !r.close || !query || !r.init || !r.update || !r.del) {
+        r.why = none;
+        return r;
+    }
+    u64 support = 0;
+    if (query(&support)<0 || !(support & PSEC_SUPPORT_FS_DENY)) {
+        r.why = "this Windows's BaseContainer cannot deny paths";
+        return r;
+    }
+    u8  avail = 1;  // without the export, version 1.0 alone
+    u32 minor = 0;
+    if (version && (version(1, &avail, &minor)<0 || !avail)) {
+        r.why = "this Windows's BaseContainer lacks version 1 of its policy";
+        return r;
+    }
+    r.minor = minor;
+    return r;
+}
+
+// Whether a process runs in an AppContainer (on XP, never).
+static b32 psecconfined(uz process)
+{
+    uz  tok  = 0;
+    u32 isac = 0;
+    i32 len  = 0;
+    b32 ok   = OpenProcessToken(process, TOKEN_QUERY, &tok) &&
+               GetTokenInformation(tok, TokenIsAppContainer, &isac, sizeof(isac), &len) &&
+               isac;
+    if (tok) {
+        CloseHandle(tok);
+    }
+    return ok;
+}
+
+struct PsecChild {
+    uz  env;      // the environment, which ends the child when closed
+    uz  process;
+    uz  thread;
+    i32 pid;
+    i32 err;      // CreateProcessW's, if it failed
+    Str why;      // why it did not start
+};
+
+// Command line cmd, its program app, in a new environment for spec,
+// suspended, with a hidden console and a process group of its own, as
+// spawnproc starts every program, inheriting only std's handles. Why
+// not, and the attribute list, go in a.
+static PsecChild psecstart(Psec *ps, Arena *a, Str spec, c16 *app, c16 *cmd, c16 *env,
+                           uz *std)
+{
+    PsecChild r  = {};
+    i32       hr = ps->create(spec.data, (u32)spec.len, PSEC_TERMINATE_ON_CLOSE, &r.env);
+    if (hr < 0) {
+        Buf b(a, 64);
+        print(&b, "BaseContainer refused its policy (0x");
+        printhex(&b, (u32)hr, 8);
+        print(&b, ")");
+        r.why = finish(&b);
+        r.env = 0;
+        return r;
+    }
+    uz  list[3] = {};
+    i32 n       = 0;
+    for (i32 fd = 0; fd < 3; fd++) {
+        uz  h   = std[fd];
+        b32 dup = !h || h==INVALID_HANDLE_VALUE;
+        for (i32 k = 0; k < n; k++) {
+            dup |= list[k] == h;
+        }
+        if (!dup) {
+            SetHandleInformation(h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+            list[n++] = h;
+        }
+    }
+    uz size = 0;
+    ps->init(0, 2, 0, &size);
+    void *attrs = alloc<uz>(a, (iz)(size/sizeof(uz) + 1));
+    b32   made  = size && ps->init(attrs, 2, 0, &size);
+    b32   ok    = made &&
+        ps->update(attrs, 0, PROC_THREAD_ATTRIBUTE_SECURITY_ENVIRONMENT, &r.env, sizeof(uz), 0, 0) &&
+        (!n || ps->update(attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, list, n*sizeof(uz), 0, 0));
+
+    StartupInfoEx six = {};
+    six.si.cb     = sizeof(six);
+    six.si.flags  = STARTF_USESTDHANDLES | STARTF_FORCEOFFFEEDBACK;
+    six.si.input  = std[0];
+    six.si.output = std[1];
+    six.si.error  = std[2];
+    six.attrs     = attrs;
+    i32 flags = CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP |
+                CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT;
+    ProcessInfo pi = {};
+    ok    = ok && CreateProcessW(app, cmd, 0, 0, n>0, flags, env, 0, &six.si, &pi);
+    r.err = ok ? 0 : GetLastError();
+    if (made) {
+        ps->del(attrs);
+    }
+    if (!ok) {
+        ps->close(r.env);
+        r.env = 0;
+        SetLastError(r.err);
+        r.why = concat(a, "it could not start a program in BaseContainer: ",
+                       os_lasterr(0, a));
+        return r;
+    }
+    r.process = pi.process;
+    r.thread  = pi.thread;
+    r.pid     = pi.pid;
+    return r;
+}
+
+// One environment block of the suspended child: penv and psize where its
+// address and size are (in the native or the 32-bit process
+// parameters), wide their size. Each of vars (NAME=VALUE) replaces the
+// child's own, or is added.
+static b32 psecpatchat(uz h, Arena scratch, uz penv, uz psize, i32 wide, Slice<Str> vars)
+{
+    u64 envp = 0, size = 0;
+    if (!ReadProcessMemory(h, (void *)penv, &envp, (uz)wide, 0) ||
+        !ReadProcessMemory(h, (void *)psize, &size, (uz)wide, 0) ||
+        size>(u64)1<<24 || size%2) {
+        return 0;
+    }
+    c16 *old = alloc<c16>(&scratch, (iz)size/2 + 2);  // zeroed: it ends
+    if (!ReadProcessMemory(h, (void *)(uz)envp, old, (uz)size, 0)) {
+        return 0;
+    }
+    Slice<Str> env = {};
+    for (c16 *p = old; *p;) {
+        iz len = 0;
+        for (; p[len]; len++) {}
+        env = push(&scratch, env, fromwide(&scratch, p, len));
+        p  += len + 1;
+    }
+    for (iz i = 0; i < vars.len; i++) {
+        Str name = cut(vars[i], '=').head;
+        b32 set  = 0;
+        for (iz k = 0; k < env.len; k++) {
+            Cut c = cut(env[k], '=');
+            if (c.ok && c.head.len && equalfold(c.head, name)) {
+                env[k] = vars[i];
+                set    = 1;
+            }
+        }
+        if (!set) {
+            env = push(&scratch, env, vars[i]);
+        }
+    }
+    c16 *block = envblock(&scratch, env);
+    iz   units = 0;
+    for (; block[units] || block[units+1]; units++) {}
+    uz    bytes = (uz)(units + 2) * 2;
+    void *at    = VirtualAllocEx(h, 0, bytes, MEM_COMMIT|MEM_RESERVE, PAGE_READWRITE);
+    if (!at || (wide==4 && (u64)(uz)at+bytes > (u64)1<<32)) {
+        return 0;
+    }
+    u64 addr = (uz)at, nsize = bytes;
+    return WriteProcessMemory(h, at, block, bytes, 0) &&
+           WriteProcessMemory(h, (void *)penv, &addr, (uz)wide, 0) &&
+           WriteProcessMemory(h, (void *)psize, &nsize, (uz)wide, 0);
+}
+
+// The suspended child's environment given vars: PSEC put TMP, TEMP and
+// LOCALAPPDATA in its own folder for the AppContainer when it made the
+// process, where renames fail (uv's cache), and its programs would keep
+// their temporary files in the AppContainer's profile. The block is read
+// only once the child runs, so putting the run's values back here holds
+// for it and all it starts. A 64-bit PEB (x64, ARM64): its parameters
+// at 0x20, there the environment at 0x80 and its size at 0x3f0. A WOW64
+// child's 32-bit PEB too: its parameters at 0x10, there the environment
+// at 0x48 and its size at 0x290.
+static b32 psecenv(uz h, Arena scratch, Slice<Str> vars)
+{
+    uz          ntdll = GetModuleHandleW((c16 *)u"ntdll.dll");
+    NtQueryProc query = (NtQueryProc)
+        (ntdll ? GetProcAddress(ntdll, (char *)"NtQueryInformationProcess") : 0);
+    struct { iz exit; uz peb; uz mask; iz prio; uz pid; uz ppid; } pbi = {};
+    if (!query || query(h, 0, &pbi, sizeof(pbi), 0)) {
+        return 0;
+    }
+    uz pp = 0;
+    if (!ReadProcessMemory(h, (void *)(pbi.peb + 0x20), &pp, sizeof(pp), 0) ||
+        !psecpatchat(h, scratch, pp + 0x80, pp + 0x3f0, 8, vars)) {
+        return 0;
+    }
+    uz peb32 = 0;
+    if (!query(h, 26, &peb32, sizeof(peb32), 0) && peb32) {  // ProcessWow64Information
+        u32 pp32 = 0;
+        return ReadProcessMemory(h, (void *)(peb32 + 0x10), &pp32, 4, 0) &&
+               psecpatchat(h, scratch, (uz)pp32 + 0x48, (uz)pp32 + 0x290, 4, vars);
+    }
+    return 1;
+}
+
+// The fixed drives' roots, "C:/": others (network, removable) never
+// reach an AppContainer.
+static Slice<Str> psecdrives(Arena *a)
+{
+    Slice<Str> r    = {};
+    u32        mask = GetLogicalDrives();
+    for (i32 i = 0; i < 26; i++) {
+        c16 root[] = {(c16)('A' + i), ':', '\\', 0};
+        if (mask>>i & 1 && GetDriveTypeW(root)==DRIVE_FIXED) {
+            u8 s[] = {(u8)('A' + i), ':', '/'};
+            r = push(a, r, clone(a, Str{s, 3}));
+        }
+    }
+    return r;
+}
+
+// A plan's path ("C:/x") as Win32 writes it in a variable ("C:\x")
+static Str psecslashes(Arena *a, Str p)
+{
+    Str r = clone(a, p);
+    for (iz i = 0; i < r.len; i++) {
+        r.data[i] = r[i]=='/' ? '\\' : r[i];
+    }
+    return r;
+}
+
+// The soft stop, as ctrlbreak sends it, from this launcher, which has
+// left its own console (FreeConsole) for this. Attaching resets the
+// standard handles, so they are put back.
+static void psecbreak(Os *os, i32 pid)
+{
+    if (AttachConsole(pid)) {
+        SetConsoleCtrlHandler(0, 1);
+        GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, pid);
+        FreeConsole();
+    }
+    for (i32 fd = 0; fd < 3; fd++) {
+        SetStdHandle(-10 - fd, os->std[fd]);
+    }
+}
+
+// What os_sandboxprobe tries last: cmd.exe in an environment that reads
+// every fixed drive, which must exit 0 within 5 seconds, since some
+// systems pass every other check and still cannot start a program in
+// one (api.md, section 4). Why not goes in a.
+static Str psectrial(Os *os, Psec *ps, Arena *a)
+{
+    c16 root[260];
+    i32 n = GetEnvironmentVariableW((c16 *)u"SystemRoot", root, 200);
+    if (n<=0 || n>=200) {
+        return "SystemRoot is not set";
+    }
+    Str        sys = fromwide(a, root, n);
+    Str        app = concat(a, sys, "\\System32\\cmd.exe");
+    PsecPolicy pol = {};
+    pol.ro = psecdrives(a);
+    for (iz i = 0; i < pol.ro.len; i++) {
+        pol.ro[i] = psecpath(a, pol.ro[i]);
+    }
+    Str spec = psecencode(a, &pol);
+    uz  nul  = CreateFileW((c16 *)u"NUL", GENERIC_READ|GENERIC_WRITE, FILE_SHARE_ALL, 0,
+                           OPEN_EXISTING, 0, 0);
+    if (nul == INVALID_HANDLE_VALUE) {
+        return "NUL could not be opened";
+    }
+    uz        std[3] = {nul, nul, nul};
+    c16      *cmd    = towide(a, "cmd.exe /d /c exit 0").data;
+    PsecChild c      = psecstart(ps, a, spec, towide(a, app).data, cmd, 0, std);
+    CloseHandle(nul);
+    if (c.why.len) {
+        return c.why;
+    }
+    Str why = {};
+    if (!psecconfined(c.process)) {
+        why = "a trial command did not start inside an AppContainer";
+    } else {
+        ResumeThread(c.thread);
+        i32 code = -1;
+        if (WaitForSingleObject(c.process, 5000) != WAIT_OBJECT_0) {
+            why = "a trial command did not finish within 5 seconds";
+        } else if (!GetExitCodeProcess(c.process, &code) || code) {
+            Buf b(a, 64);
+            print(&b, "a trial command failed (exit 0x");
+            printhex(&b, (u32)code, 8);
+            print(&b, ")");
+            why = finish(&b);
+        }
+    }
+    TerminateProcess(c.process, 1);
+    uz hs[] = {c.thread, c.process};
+    closeall(hs, countof(hs));
+    ps->close(c.env);
+    (void)os;
+    return why;
+}
+
+// In order, each failing with its reason: the 32-bit build, session 0
+// (services, OpenSSH), already in an AppContainer, the API, its
+// features, then a trial.
+static SandboxProbe os_sandboxprobe(Os *os, Arena *a, Str)
+{
+    SandboxProbe r   = {};
+    u32          sid = 1;
+    if (sizeof(uz) != 8) {
+        r.why = "the 32-bit build has no sandbox";
+        return r;
+    } else if (ProcessIdToSessionId(GetCurrentProcessId(), &sid) && !sid) {
+        r.why = "session 0 (services, OpenSSH): programs that use USER32 cannot "
+                "start in BaseContainer";
+        return r;
+    } else if (psecconfined(GetCurrentProcess())) {
+        r.why = "already inside a sandbox";
+        return r;
+    }
+    Psec ps = pseload();
+    if (ps.why.len) {
+        r.why = ps.why;
+        return r;
+    }
+    Str why = psectrial(os, &ps, a);
+    if (why.len) {
+        r.why = why;
+        return r;
+    }
+    Buf b(a, 16);
+    print(&b, "psec 1.");
+    print(&b, (i64)ps.minor);
+    r.backend = SANDBOX_BASECONTAINER;
+    r.detail  = finish(&b);
+    return r;
+}
+
+[[noreturn]] static void psecexit(Os *os, Str msg, i32 code)
+{
+    os_print(os, 2, msg);
+    ExitProcess(code);
+}
+
+[[noreturn]] static void psecfail(Os *os, Arena *a, Str why)
+{
+    Buf b(a, 128 + why.len);
+    print(&b, "prospero: the sandbox did not start: ");
+    print(&b, why);
+    print(&b, "; [sandbox] mode = off runs commands unsandboxed\n");
+    psecexit(os, finish(&b), 126);
+}
+
+// `prospero --sandbox --guard G -- LINE` (sandboxargs.cpp): LINE, the
+// rest of the command line as written (cmd.exe's own /s /c "..."), in a
+// new BaseContainer for the guard, inside a job of this launcher's,
+// which waits for it and exits as it did. Never runs it unconfined. A
+// soft stop comes as the event the engine made for this process
+// (Spawn.stopevent), and goes on to the command's process group as
+// CTRL_BREAK.
+[[noreturn]] static void sandboxhost(Os *os, Arena a, Slice<Str> args, Str line)
+{
+    SandboxArgs sa = sandboxargs(&a, args.data, (i32)args.len, 1);
+    if (sa.ok && (sa.confined || sa.state.len || sa.loader.len)) {
+        sa.ok  = 0;
+        sa.err = "--confined, --state and --loader are for Linux and macOS";
+    }
+    if (!sa.ok) {
+        psecexit(os, concat(&a, concat(&a, "prospero: --sandbox: ", sa.err), "\n"), 2);
+    }
+    Str inner = sandboxtail(line, sa.rest - 1);
+
+    // Its console goes, so that it may attach to the command's
+    FreeConsole();
+    uz stop = 0;
+    {
+        Buf name(&a, 64);
+        print(&name, "Local\\prospero-stop-");
+        print(&name, (i64)GetCurrentProcessId());
+        stop = OpenEventW(SYNCHRONIZE, 0, towide(&a, finish(&name)).data);
+    }
+
+    Read    rd    = os_read(os, &a, sa.guard, 1<<24);
+    SbGuard guard = rd.err ? SbGuard{} : sbguarddecode(&a, rd.data);
+    if (!guard.ok) {
+        psecfail(os, &a, "its guard file is missing or bad");
+    } else if (guard.sandbox != SANDBOX_BASECONTAINER) {
+        psecfail(os, &a, "its guard file names no sandbox for Windows");
+    } else if (guard.sbfail) {
+        psecfail(os, &a, "the test asked it to fail (PROSPERO_TEST_SANDBOX)");
+    } else if (sizeof(uz) != 8) {
+        psecfail(os, &a, "the 32-bit build has no sandbox");
+    }
+    Psec ps = pseload();
+    if (ps.why.len) {
+        psecfail(os, &a, ps.why);
+    }
+
+    SandboxPlan p = sandboxplan(&a, &guard, 0);
+    for (iz i = 0; i < p.mkdirs.len; i++) {
+        os_mkdirs(os, a, p.mkdirs[i]);
+    }
+    Slice<Str> drives = psecdrives(&a);
+    b32        fixed  = 0;
+    for (iz i = 0; i < drives.len; i++) {
+        fixed |= pathroot(p.cwd, 1)==3 && equalfold(takehead(p.cwd, 3), drives[i]);
+    }
+    if (p.cwd.len && !fixed) {
+        psecfail(os, &a, "its working directory is not on a fixed drive, and a "
+                        "network or removable one is out of BaseContainer's reach");
+    }
+    PsecPolicy pol  = sandboxpsec(&a, os, &p, drives);
+    Str        spec = psecencode(&a, &pol);
+
+    // The run's environment, a TMP or TEMP programs could not write
+    // moved into scratch, as sbconfine moves TMPDIR
+    Slice<Str> env  = os_environ(os, &a);
+    Slice<Str> vars = {};
+    Str const  names[] = {"TMP", "TEMP", "LOCALAPPDATA"};
+    for (i32 k = 0; k < 3; k++) {
+        Str v = envget(env, names[k], 1);
+        if (k < 2 && p.tmpdir.len) {
+            Str real = v.len ? os_realpath(os, &a, v) : Str{};
+            if (!real.len || !sandboxallows(&p, real, 1)) {
+                v   = psecslashes(&a, p.tmpdir);
+                env = envset(&a, env, names[k], v, 1);
+            }
+        }
+        if (v.len) {
+            vars = push(&a, vars, concat(&a, concat(&a, names[k], "="), v));
+        }
+    }
+
+    // The program by its full path, so that nothing is searched for
+    Slice<Str> words = splitcmdline(&a, clone(&a, inner));
+    Str        prog  = words.len ? words[0] : Str{};
+    if (prog.len && !pathroot(prog, 1)) {
+        prog = childpath(os, &a, env, prog);
+    }
+    if (!prog.len || os_stat(os, a, prog).type!=STAT_FILE) {
+        Str name = words.len ? words[0] : Str("(none)");
+        psecexit(os, concat(&a, concat(&a, "prospero: ", name),
+                            ": The system cannot find the file specified\n"), 127);
+    }
+
+    // Each pin held open, without FILE_SHARE_DELETE, so that it cannot
+    // move while the command runs, which would carry what it protects
+    // out of its rule: one missing needs nothing
+    for (iz i = 0; i < pol.pins.len; i++) {
+        uz h = CreateFileW(towide(&a, pol.pins[i]).data, (i32)FILE_LIST_DIRECTORY|SYNCHRONIZE,
+                           3, 0, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, 0);
+        i32 err = h==INVALID_HANDLE_VALUE ? GetLastError() : 0;
+        if (err && err!=ERROR_FILE_NOT_FOUND && err!=ERROR_PATH_NOT_FOUND) {
+            Str msg = concat(&a, concat(&a, "a protected folder could not be held (",
+                                        pol.pins[i]), "): ");
+            psecfail(os, &a, concat(&a, msg, os_lasterr(os, &a)));
+        }
+    }
+
+    c16      *wprog  = towide(&a, prog).data;
+    c16      *winner = towide(&a, inner).data;
+    c16      *wenv   = envblock(&a, env);
+    PsecChild c      = psecstart(&ps, &a, spec, wprog, winner, wenv, os->std);
+    if (c.err==ERROR_FILE_NOT_FOUND || c.err==ERROR_PATH_NOT_FOUND) {
+        SetLastError(c.err);
+        psecexit(os, concat(&a, concat(&a, concat(&a, "prospero: ", prog), ": "),
+                            concat(&a, os_lasterr(os, &a), "\n")), 127);
+    } else if (c.why.len) {
+        psecfail(os, &a, c.why);
+    }
+    uz         job = CreateJobObjectW(0, 0);
+    JobLimits  lim = {};
+    lim.flags = JOB_KILL_ON_JOB_CLOSE;
+    Str why = {};
+    if (!psecconfined(c.process)) {
+        why = "the program did not start inside an AppContainer";
+    } else if (!psecenv(c.process, a, vars)) {
+        why = "the program's environment could not be set";
+    } else if (!job ||
+               !SetInformationJobObject(job, JobObjectExtendedLimitInformation,
+                                        &lim, sizeof(lim)) ||
+               !AssignProcessToJobObject(job, c.process)) {
+        why = concat(&a, "the program could not be put in a job: ", os_lasterr(os, &a));
+    }
+    if (why.len) {
+        TerminateProcess(c.process, 126);
+        psecfail(os, &a, why);
+    }
+    ResumeThread(c.thread);
+    CloseHandle(c.thread);
+
+    uz  hs[] = {c.process, stop};
+    i32 nh   = stop ? 2 : 1;
+    for (;;) {
+        i32 w = WaitForMultipleObjects(nh, hs, 0, INFINITE);
+        if (w == WAIT_OBJECT_0+1) {
+            psecbreak(os, c.pid);
+            nh = 1;
+        } else if (w == WAIT_OBJECT_0) {
+            break;
+        } else {
+            TerminateProcess(c.process, 1);
+            break;
+        }
+    }
+    i32 code = 1;
+    GetExitCodeProcess(c.process, &code);
+    if (code == STATUS_DLL_INIT_FAILED) {
+        Buf b(&a, 256);
+        print(&b, "prospero: ");
+        print(&b, prog);
+        print(&b, " could not start in the sandbox (0xC0000142: a DLL failed to "
+                  "initialize)\n");
+        os_print(os, 2, finish(&b));
+    }
+    ExitProcess(code);
+}
+
+// `prospero --sandbox-probe`: what os_sandboxprobe finds, one line.
+// `prospero --sandbox-profile GUARD`: the environment a run with that
+// guard file would get (psecprofile). For tests and debugging.
+[[noreturn]] static void sandboxmain(Os *os, Arena a, Slice<Str> args)
+{
+    if (args[1] == "--sandbox-probe") {
+        SandboxProbe p = os_sandboxprobe(os, &a, {});
+        Buf b(&a, 256);
+        print(&b, sandboxnames[p.backend]);
+        if (p.detail.len) {
+            putbyte(&b, ' ');
+            print(&b, p.detail);
+        }
+        if (p.why.len) {
+            print(&b, ": ");
+            print(&b, p.why);
+        }
+        putbyte(&b, '\n');
+        os_print(os, 1, finish(&b));
+        ExitProcess(p.backend==SANDBOX_OFF ? 1 : 0);
+    }
+    if (args.len != 3) {
+        psecexit(os, "usage: prospero --sandbox-profile GUARDFILE\n", 2);
+    }
+    Read    rd = os_read(os, &a, args[2], 1<<24);
+    SbGuard bg = rd.err ? SbGuard{} : sbguarddecode(&a, rd.data);
+    if (!bg.ok) {
+        psecexit(os, "prospero: --sandbox-profile: bad guard file\n", 2);
+    } else if (bg.sandbox == SANDBOX_OFF) {
+        os_print(os, 1, "off\n");
+        ExitProcess(0);
+    } else if (bg.sandbox != SANDBOX_BASECONTAINER) {
+        psecexit(os, "prospero: --sandbox-profile: not this system's backend\n", 1);
+    }
+    SandboxPlan p   = sandboxplan(&a, &bg, 0);
+    PsecPolicy  pol = sandboxpsec(&a, os, &p, psecdrives(&a));
+    os_print(os, 1, psecprofile(&a, &pol));
+    ExitProcess(0);
+}
+
 #if PROSPERO_GUI
 // A GUI program run as a command at a console prompt has no standard
 // output or error, so its messages would go nowhere: use its parent's
@@ -4939,7 +5576,8 @@ void mainCRTStartup()
     c16 *cmd = GetCommandLineW();
     iz   len = 0;
     for (; cmd[len]; len++) {}
-    Slice<Str> args = splitcmdline(&a, fromwide(&a, cmd, len));
+    Str        line = fromwide(&a, cmd, len);
+    Slice<Str> args = splitcmdline(&a, clone(&a, line));  // which it rewrites
     crashtest(&os, a, args);
 
     if (args.len>2 && args[1]=="--tty-nap") {
@@ -4947,6 +5585,13 @@ void mainCRTStartup()
         ExitProcess(0);
     } else if (args.len>1 && args[1]=="--tty-probe") {
         ttyprobe(&os, a, args);
+    } else if (args.len>1 && args[1]=="--sandbox") {
+        sandboxhost(&os, a, args, line);
+    } else if (args.len>1 && (args[1]=="--sandbox-probe" || args[1]=="--sandbox-profile")) {
+        #if PROSPERO_GUI
+        guiconsole(&os);
+        #endif
+        sandboxmain(&os, a, args);
     }
 
     if (args.len>1 && args[1]=="desktop") {

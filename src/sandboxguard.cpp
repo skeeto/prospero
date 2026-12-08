@@ -1,7 +1,8 @@
 // The guard file: the session's guard, and the sandbox's fields for it
 // (sandbox.cpp), which the engine writes for the agent's runs and
-// `prospero --sandbox` (main_posix.cpp) reads to confine one. Portable,
-// so the tests cover it. sbguardgit also answers gitcontrol.
+// `prospero --sandbox` (main_posix.cpp, main_win32.cpp) reads to
+// confine one. Portable, so the tests cover it. sbguardgit also answers
+// gitcontrol.
 //
 // The file, NUL-separated: a version line, then "mode" (build, plan or
 // bypass), "cwd", "win" (0 or 1), "roots" with a count and that many
@@ -9,8 +10,8 @@
 // with lex, real and deny (0 or 1), "config" with a count of real
 // paths, "state" the state directory's real path, "plan" the plan
 // file, "scratch" the scratch directory's real path, "keys" with a
-// count of real paths, "sandbox" its backend (off, seatbelt, bwrap or
-// landlock), a detail for it and a test's fail flag (0 or 1), "temps",
+// count of real paths, "sandbox" its backend (off, seatbelt, bwrap,
+// landlock or basecontainer), a detail for it and a test's fail flag (0 or 1), "temps",
 // "caches", "gitdirs", "gitkeep", "sockets" and "runtime", each a
 // count of paths and kinds, "peers" the scratch directories' base, and
 // "end". Roots and holes travel resolved, so reading one needs no look
@@ -27,6 +28,7 @@ enum : i32 {
     SANDBOX_SEATBELT,  // macOS, applied in place
     SANDBOX_BWRAP,     // Linux, by re-exec under bubblewrap
     SANDBOX_LANDLOCK,  // Linux, applied in place
+    SANDBOX_BASECONTAINER,  // Windows, a launcher starting it in one
 };
 
 // A path of the sandbox's, and what it is (guardpkinds names them).
@@ -72,7 +74,7 @@ struct SbGuard {
 
 static Str const sbguardmagic = "prospero-guard 4";
 
-static Str const sandboxnames[] = {"off", "seatbelt", "bwrap", "landlock"};
+static Str const sandboxnames[] = {"off", "seatbelt", "bwrap", "landlock", "basecontainer"};
 
 static Str const guardpkinds = "fdcwtpkr";
 

@@ -113,3 +113,45 @@ static SandboxArgs sandboxargs(Arena *a, Str *args, i32 argc, i32 at)
     r.ok   = 1;
     return r;
 }
+
+// The rest of a Windows command line after its word number idx (0 the
+// program), its words found as splitcmdline finds them (wide.cpp), its
+// leading blanks dropped: for `prospero --sandbox` on Windows, the
+// command after the "--" (SandboxArgs.rest - 1), passed on verbatim, so
+// that cmd.exe's own line reaches it as written. Empty if there is none.
+static Str sandboxtail(Str line, i32 idx)
+{
+    iz i = 0;
+    if (i<line.len && line[i]=='"') {
+        for (i++; i<line.len && line[i]!='"'; i++) {}
+        i += i < line.len;
+    } else {
+        for (; i<line.len && line[i]!=' ' && line[i]!='\t'; i++) {}
+    }
+    for (i32 word = 1; word <= idx; word++) {
+        for (; i<line.len && (line[i]==' ' || line[i]=='\t'); i++) {}
+        if (i == line.len) {
+            return {};
+        }
+        b32 quoted = 0;
+        while (i<line.len && (quoted || (line[i]!=' ' && line[i]!='\t'))) {
+            if (line[i] == '\\') {
+                iz n = 0;
+                for (; i<line.len && line[i]=='\\'; i++, n++) {}
+                if (n%2 && i<line.len && line[i]=='"') {
+                    i++;  // escaped quote
+                }
+            } else if (line[i] == '"') {
+                i++;
+                if (quoted && i<line.len && line[i]=='"') {
+                    i++;
+                }
+                quoted = !quoted;
+            } else {
+                i++;
+            }
+        }
+    }
+    for (; i<line.len && (line[i]==' ' || line[i]=='\t'); i++) {}
+    return cuthead(line, i);
+}

@@ -534,15 +534,30 @@ static Str shellnotice(Arena *a, Shell *now, Shell *pre, Shell *gone, b32 user,
 }
 
 // The refusal as each backend's programs see it: Seatbelt's EPERM, a
-// read-only bwrap mount's EROFS, Landlock's EACCES.
+// read-only bwrap mount's EROFS, Landlock's EACCES, and on Windows
+// ERROR_ACCESS_DENIED, as Win32 programs and cmd say it. Then the
+// others there: busybox's and git's, PowerShell's.
 static Str sandboxrefusal(i32 sandbox)
 {
     switch (sandbox) {
     case 1:  return "Operation not permitted";  // SANDBOX_SEATBELT
     case 2:  return "Read-only file system";    // SANDBOX_BWRAP
     case 3:  return "Permission denied";        // SANDBOX_LANDLOCK
+    case 4:  return "Access is denied";         // SANDBOX_BASECONTAINER
     }
     return {};
+}
+
+static Str const sandboxrefusals4[] = {"Access is denied", "Permission denied",
+                                       "Access to the path"};
+
+// Whether a shell's commands can run in the session's sandbox: under
+// BaseContainer, neither MSYS2's and Cygwin's shells (Git Bash), whose
+// programs cannot start there, nor WSL (engine.cpp's shellboxless).
+static b32 shellboxable(ToolEnv *te, Shell *sh)
+{
+    return te->sandbox!=4 || (sh->kind!=SHELL_WSL && sh->flavor!=FLAVOR_MSYS &&
+                              sh->flavor!=FLAVOR_CYGWIN);
 }
 
 // What sandboxed commands add to the description, once for all shells,
@@ -552,15 +567,22 @@ static void shellboxed(Buf *b, ToolEnv *te)
 {
     if (!te->sandbox) {
         return;
+    } else if (!shellboxable(te, &te->shell)) {
+        print(b, " This shell's commands cannot run sandboxed (BaseContainer starts "
+                 "no MSYS2 or Cygwin program, and does not reach WSL).");
+        return;
     }
+    b32 win = te->sandbox == 4;  // SANDBOX_BASECONTAINER
     print(b, " Commands run sandboxed: their programs write only where the "
              "file tools write without asking (in plan mode, only the plan "
              "file; in Bypass mode, anywhere), in temporary folders and "
              "caches, but never git's config or hooks; they cannot read "
-             "Prospero's own state, nor use sudo. A write elsewhere fails "
-             "with the system's \"");
+             "Prospero's own state, nor ");
+    print(b, win ? Str("run elevated") : Str("use sudo"));
+    print(b, ". A write elsewhere fails with the system's \"");
     print(b, sandboxrefusal(te->sandbox));
-    print(b, "\": write such a file with the file tools, which ask the user.");
+    print(b, win ? Str("\" (or \"Permission denied\")") : Str("\""));
+    print(b, ": write such a file with the file tools, which ask the user.");
 }
 
 static Str shelldesc(Arena *a, ToolEnv *te)
@@ -603,6 +625,9 @@ static Str shelldesc(Arena *a, ToolEnv *te)
             print(&b, ": ");
             shellintro(&b, &te->shells[i]);
             shellabout(&b, &te->shells[i]);
+            if (te->sandbox && !shellboxable(te, &te->shells[i])) {
+                print(&b, " Its commands cannot run sandboxed.");
+            }
         }
     }
     return finish(&b);
@@ -3771,9 +3796,11 @@ static Str pathjoin(Arena *a, Slice<Str> pre, Str path, Slice<Str> post,
 
 struct ShellCmd {
     Slice<Str> argv;
-    Str        cmdline;  // Windows cmd.exe only
-    Str        env;      // PowerShell: NAME=value to add to the environment
-    b32        holdin;   // WSL: input held open, as Spawn.holdin
+    Str        cmdline;    // Windows cmd.exe only
+    Str        env;        // PowerShell: NAME=value to add to the environment
+    b32        holdin;     // WSL: input held open, as Spawn.holdin
+    Slice<Str> wrap;       // Windows: the sandbox's launcher, as Spawn.wrap
+    b32        stopevent;  // Windows: stopped by its event, as Spawn.stopevent
 };
 
 // How WSL runs a command, in sh -c, the command its $1. wsl.exe ended,
@@ -3880,7 +3907,9 @@ static ShellCmd shellcmd(Arena *a, Shell *sh, b32 windows, Str command)
 // A host shell's command as `prospero --sandbox` runs it (sandboxargs.cpp):
 // self the executable, guard the session's guard file, state where
 // bwrap's marker goes (none but under bwrap), loader the run's loader
-// variables (NAME=VALUE), which it sets once confined.
+// variables (NAME=VALUE), which it sets once confined. On Windows argv
+// is empty, for the launcher's words alone (ShellCmd.wrap), before the
+// shell's own command line, which it passes on as written.
 static Slice<Str> sandboxargv(Arena *a, Str self, Str guard, Str state, Slice<Str> loader,
                               Slice<Str> argv)
 {
@@ -4022,6 +4051,14 @@ static void shellboxnote(Buf *b, Str head, Str tail, ShellEnd *e)
                  "--disable-sandbox), which leaves it inside Prospero's]");
     }
     Str refused = sandboxrefusal(e->sandbox);
+    if (e->sandbox == 4) {  // SANDBOX_BASECONTAINER: whichever it printed
+        for (iz i = 0; i < countof(sandboxrefusals4); i++) {
+            if (has(sandboxrefusals4[i])) {
+                refused = sandboxrefusals4[i];
+                break;
+            }
+        }
+    }
     if (e->code==126 && has("the sandbox did not start")) {
         return;
     } else if (has("sandbox_apply") || has("sandbox_init") ||

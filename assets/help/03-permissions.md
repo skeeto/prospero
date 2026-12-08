@@ -107,8 +107,9 @@ With `[sandbox] mode = auto`, the agent's commands, in every shell,
 background jobs too, and every program they start, run in the
 system's sandbox, which holds them to these rules: Seatbelt on macOS;
 on Linux bubblewrap (`bwrap`, which most distributions package) or,
-without it, Landlock, which holds less (below). Windows has none. For
-now the sandbox is off unless you turn it on:
+without it, Landlock, which holds less (below); on Windows 11
+BaseContainer (below). For now the sandbox is off unless you turn it
+on:
 
     [sandbox]
     mode = auto
@@ -180,10 +181,24 @@ services on TCP ports (databases, dev servers) are reachable; a
 writable cache can hold what your own builds later use; and in Bypass
 mode a program can change your shell's startup files or LaunchAgents.
 
+On Windows the sandbox is BaseContainer, which Windows 11 has from
+build 26100.9278 (26300.9550 on that branch). Programs read each fixed
+drive (not network or removable ones) and write as above; temporary
+files go in the session's scratch folder when `[guard] temp = ask`.
+Git Bash and other MSYS2 or Cygwin shells cannot start in it, nor can
+WSL reach it: under `auto` their commands run unsandboxed, with a
+note, and `required` refuses them. Use w64devkit's `sh`, cmd or
+PowerShell. Programs reach the network and services on this machine,
+an sshd among them, as on Linux. While a command runs, the folders
+holding git's control files (`.git` and those above it in the
+workspace) cannot be renamed, by you either. There is no sandbox in
+the 32-bit build, on older Windows, or in a session over OpenSSH
+(session 0).
+
 `[sandbox] mode = off`, the default for now, runs commands
 unsandboxed, as on a VM where the agent needs sudo; `mode = required`
 refuses every command where the system has no sandbox (on Windows,
-always). Terminal tabs and their Run blocks, your commands
+see above). Terminal tabs and their Run blocks, your commands
 (`[command NAME]`), evals' task commands and searches are never
 sandboxed. Each command starts in the working directory, sandboxed
 or not. The Permissions pane says how commands

@@ -256,6 +256,8 @@ enum : i32 {
 struct Spawn {
     Slice<Str> argv;
     Str        cmdline;   // Windows: used verbatim instead of quoting argv
+    Slice<Str> wrap;      // Windows: what runs it (the sandbox's launcher),
+                          // quoted before its line
     Str        cwd;
     Slice<Str> env;       // complete environment, "NAME=value"
     Str        outpath;   // receives merged output
@@ -266,6 +268,10 @@ struct Spawn {
                           // the programs the desktop helper starts do
     b32        holdin;    // Windows: input a pipe that sends nothing, held
                           // open until the Proc is freed, not NUL
+    b32        stopevent; // Windows: a soft stop sets the named event
+                          // Local\prospero-stop-PID, for a process with
+                          // no console to send Ctrl+Break to (the
+                          // sandbox's launcher, a GUI build's)
 };
 // Null on failure, explained by os_lasterr. The process is not waited
 // for, and its records may arrive before this returns.

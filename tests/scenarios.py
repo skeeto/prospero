@@ -4128,6 +4128,19 @@ def sbhost(t, env=None):
     PROSPERO_TEST_SANDBOX in env steers the engine). The backend's name;
     t.denied and t.hidden are how a program sees a refused write and a
     hidden path there."""
+    if getattr(t.host, "windows", False):
+        # BaseContainer, on a Windows 11 that has it (the probe says)
+        if isinstance(t.host, LocalHost):
+            out = subprocess.run([t.host.prospero, "--sandbox-probe"], capture_output=True,
+                                 text=True, timeout=30).stdout
+        else:
+            out = t.host.sh(f"{shlex.quote(t.host.exe)} --sandbox-probe", check=False)
+        backend = out.split(" ", 1)[0].split(":", 1)[0].strip()
+        if backend != "basecontainer":
+            raise Skip(f"no sandbox here: {out.strip()}")
+        t.backend = backend
+        t.denied = t.hidden = "Permission denied"  # busybox's
+        return backend
     if not isinstance(t.host, LocalHost):
         raise Skip("the sandbox's scenarios run on this host")
     if sys.platform == "darwin":
@@ -4171,10 +4184,12 @@ def sblinux(t, env=None):
 
 
 def sbsession(t, extra="", env=None, mode="auto"):
-    """A headless engine whose session's shell is the host's bash, with
+    """A headless engine whose session's shell is the host's bash (on
+    Windows, w64devkit's sh, as Git Bash cannot run sandboxed), with
     [sandbox] mode (None: as the scenario's own section has it) and more
     sections, a session, and run(cmd) giving a shell call's text."""
-    conf = "[tools]\nshell = bash\n"
+    t.shname = "sh" if getattr(t.host, "windows", False) else "bash"
+    conf = f"[tools]\nshell = {t.shname}\n"
     if mode:
         conf += f"[sandbox]\nmode = {mode}\n"
     t.host.write(t.config, t.host.read(t.config) + conf + extra)
@@ -4194,8 +4209,11 @@ def sandbox_write(t):
     command; a background job's write is refused, and its notice says
     so; zsh, where there is one, runs sandboxed too; the
     guard file's profile compiles under sandbox-exec (macOS), or names
-    bwrap's mounts."""
+    bwrap's mounts, or BaseContainer's lists. On Windows the temporary
+    folder is TMP, and there is no sudo."""
     sbhost(t)
+    win = getattr(t.host, "windows", False)
+    tmpvar = "TMP" if win else "TMPDIR"
     out = t.host.join(t.base, "outside")
     t.host.mkdir(out)
     t.host.mkdir(t.host.join(t.work, "sub"))
@@ -4214,16 +4232,17 @@ def sandbox_write(t):
         t.check("may be the sandbox" in got and "is likely" not in got,
                 f"a later refusal's note: {got!r}")
         got = run("touch sub/a && cat >sub/b <<EOF\nhi\nEOF\n"
-                  "f=$(mktemp \"$TMPDIR/t.XXXXXX\") && echo made >$f && cat $f && rm $f; "
+                  f"f=$(mktemp \"${tmpvar}/t.XXXXXX\") && echo made >$f && cat $f && rm $f; "
                   "echo rc=$?")
         t.check("rc=0" in got and "made" in got and t.file("sub/b") == "hi\n" and
                 t.file("sub/a") == "", f"writes inside and in temp: {got!r}")
-        got = run("ps -p $$ -o pid= >/dev/null && echo ps-ok; sudo -n true")
-        want = "[exit code 126" if t.backend == "seatbelt" else "[exit code 1,"
-        t.check("ps-ok" in got and want in got and "sudo and other privilege changes "
-                "cannot run sandboxed" in got, f"ps and sudo: {got!r}")
+        if not win:
+            got = run("ps -p $$ -o pid= >/dev/null && echo ps-ok; sudo -n true")
+            want = "[exit code 126" if t.backend == "seatbelt" else "[exit code 1,"
+            t.check("ps-ok" in got and want in got and "sudo and other privilege changes "
+                    "cannot run sandboxed" in got, f"ps and sudo: {got!r}")
         run("cd sub")
-        got = run('echo "L=$LD_LIBRARY_PATH"; /bin/pwd -P')
+        got = run('echo "L=$LD_LIBRARY_PATH"; ' + ("pwd" if win else "/bin/pwd -P"))
         t.check("L=/nonexistent-sbtest" in got and "/work\n" in got,
                 f"no carry, the loader's variable: {got!r}")
 
@@ -4243,6 +4262,11 @@ def sandbox_write(t):
         guard = t.host.join(t.state, "sessions", sid, "out", "shell.guard")
         prof = subprocess.run([t.host.prospero, "--sandbox-profile", guard],
                               capture_output=True, text=True, timeout=10)
+        if win:
+            t.check(prof.returncode == 0 and "\nro C:\\\n" in "\n" + prof.stdout and
+                    "\negress allow\n" in prof.stdout, f"the profile: {prof.stdout[:400]!r} "
+                    f"{prof.stderr!r}")
+            return
         if t.backend != "seatbelt":
             want = "--ro-bind\n/\n/\n" if t.backend == "bwrap" else "handled "
             t.check(prof.returncode == 0 and prof.stdout.startswith(want),
@@ -4290,7 +4314,10 @@ def sandbox_read(t):
 def sandbox_socket(t):
     """Sandboxed programs reach no socket of Prospero's state, directly
     or through a link in /tmp, while one in the workspace answers; nor,
-    on macOS, sshd on localhost. Landlock before ABI 9 holds no socket."""
+    on macOS, sshd on localhost. Landlock before ABI 9 holds no socket,
+    and Windows has none of these (its services are named pipes)."""
+    if getattr(t.host, "windows", False):
+        raise Skip("unix sockets")
     if sbhost(t) == "landlock":
         raise Skip("Landlock before ABI 9 holds no socket")
     run_dir = t.host.join(t.state, "run")
@@ -4392,6 +4419,8 @@ def sandbox_modes(t):
     workspace; Bypass's write outside, but never the state directory
     (but under Landlock, which handles no writes in Bypass)."""
     sbhost(t)
+    win = getattr(t.host, "windows", False)
+    ub = "" if win else "/usr/bin/"
     out = t.host.join(t.base, "outside")
     t.host.mkdir(out)
     q = shlex.quote
@@ -4399,8 +4428,9 @@ def sandbox_modes(t):
     try:
         t.check(h.call("mode", sid=sid, mode="plan").get("ok") == 1, "plan mode")
         plan = t.host.join(t.state, "sessions", sid, "plan.md")
-        got = run(f"touch planned.txt; /usr/bin/printf '# P\\n' | /usr/bin/tee {q(plan)} >/dev/null; "
-                  "f=$(mktemp \"$TMPDIR/t.XXXXXX\") && echo tmp-ok; echo rc=$?")
+        tmp = "$TMP" if win else "$TMPDIR"
+        got = run(f"touch planned.txt; {ub}printf '# P\\n' | {ub}tee {q(plan)} >/dev/null; "
+                  f"f=$(mktemp \"{tmp}/t.XXXXXX\") && echo tmp-ok; echo rc=$?")
         t.check(t.denied in got and t.file("planned.txt") is None and "tmp-ok" in got and
                 (t.host.read(plan) or "") == "# P\n", f"plan mode: {got!r}")
         t.check(h.call("mode", sid=sid, mode="bypass").get("ok") == 1, "bypass")
@@ -4536,6 +4566,10 @@ def sandbox_default(t):
         probe = ("/usr/bin/python3 -c 'import ctypes,os; "
                  "print(\"boxed=%d\" % ctypes.CDLL(None).sandbox_check(os.getpid(), None, 0))'")
         inside, outside = "boxed=1", "boxed=0"
+    elif t.backend == "basecontainer":
+        # Where LOCALAPPDATA has no AppContainer profile's folders
+        probe = "echo probed"
+        inside, outside = "probed", "probed"
     else:
         probe = "grep NoNewPrivs /proc/self/status | tr -d ' \\t'"
         inside, outside = "NoNewPrivs:1", "NoNewPrivs:0"
@@ -4604,7 +4638,7 @@ def sandbox_failed(t):
         h, sid, run = sbsession(t, mode=mode, env=env)
         try:
             sh = next(x for x in h.call("shells").get("shells", [])
-                      if x.get("name") == "bash")
+                      if x.get("name") == t.shname)
             t.check(sh.get("ok") and sh.get("sandbox", {}).get("backend") == backend,
                     f"{mode}: the shells reply: {sh}")
             got = run(f"touch made-{mode}; echo ran")
@@ -4615,21 +4649,28 @@ def sandbox_failed(t):
             h.close()
 
 
-@scenario(conf={"_tools": {"auto_resume": 0, "stop_grace": 2}}, bound=60, posix=True)
+@scenario(conf={"_tools": {"auto_resume": 0, "stop_grace": 2}}, bound=60)
 def sandbox_stop(t):
     """A sandboxed command stops at the soft stop (TERM), long before the
-    kill; one that ignores TERM is killed when the grace is over."""
+    kill; one that ignores TERM is killed when the grace is over. On
+    Windows the launcher passes the stop event on as CTRL_BREAK, which
+    ends a sleep, while busybox's sh goes on with a loop until the kill."""
     backend = sbhost(t)
+    win = getattr(t.host, "windows", False)
     if (os.environ.get("PROSPERO_TEST_SANDBOX") == "bwrap:pidns" or
             (backend == "bwrap" and t.llabi < 2)):
         # Without Landlock, bwrap's fence is a pid namespace of its own
         raise Skip("$$ is a pid in bwrap's own namespace")
     h, sid, run = sbsession(t)
     try:
-        for name, cmd, lo, hi in [
-                ("softpid", "echo $$ > softpid; sleep 30", 0, 1.5),
-                ("gracepid", "trap '' TERM; echo $$ > gracepid; while :; do sleep 0.1; done",
-                 1.8, 4)]:
+        cases = [("softpid", "echo $$ > softpid; sleep 30", 0, 1.5)]
+        if win:
+            # busybox's sh, unsandboxed too, goes on with a loop at CTRL_BREAK
+            cases.append(("loopid", "echo $$ > loopid; while :; do sleep 0.1; done", 1.8, 4))
+        else:
+            cases.append(("gracepid", "trap '' TERM; echo $$ > gracepid; "
+                          "while :; do sleep 0.1; done", 1.8, 4))
+        for name, cmd, lo, hi in cases:
             done = len(h.all("turn.end", sid))
             h.send("prompt", sid=sid, text="sh: " + cmd)
             deadline = time.monotonic() + 10
@@ -4646,6 +4687,62 @@ def sandbox_stop(t):
     finally:
         rc = h.close()
     t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(conf={"_tools": {"auto_resume": 0}, "_guard": {"temp": "ask"}}, bound=60)
+def sandbox_windows(t):
+    """Windows: BaseContainer puts its own TMP, TEMP and LOCALAPPDATA in
+    the environment, and the launcher puts the run's back, as a child of
+    the shell sees them (TMP in the session's scratch under [guard] temp
+    = ask); a cache under LOCALAPPDATA takes writes; cmd's refused write
+    says "Access is denied"; a loopback listener outside is reached."""
+    sbhost(t)
+    if not getattr(t.host, "windows", False):
+        raise Skip("BaseContainer is Windows'")
+    out = t.host.join(t.base, "outside")
+    t.host.mkdir(out)
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(4)
+    port = srv.getsockname()[1]
+
+    def serve():
+        while True:
+            try:
+                c, _ = srv.accept()
+            except OSError:
+                return
+            c.sendall(b"loop-ok\n")
+            c.close()
+    threading.Thread(target=serve, daemon=True).start()
+    h, sid, run = sbsession(t)
+    try:
+        got = run("sh -c 'echo \"T=$TMP\"; echo \"E=$TEMP\"; echo \"L=$LOCALAPPDATA\"'")
+        env = dict(x.split("=", 1) for x in got.splitlines() if x[:2] in ("T=", "E=", "L="))
+        tmp = env.get("T", "").replace("\\", "/").rstrip("/")
+        local = env.get("L", "")
+        t.check(tmp.endswith("/" + sid) and env.get("E") == env.get("T"),
+                f"TMP in scratch: {got!r}")
+        t.check(local and "\\Packages\\" not in local and
+                (not isinstance(t.host, LocalHost) or
+                 local == os.environ.get("LOCALAPPDATA", local)), f"LOCALAPPDATA: {got!r}")
+
+        cache = t.host.join(local.replace("\\", "/"), "uv", "cache")
+        if local and isdir(t, cache):
+            probe = t.host.join(cache, f".prospero-sbtest-{sid}")
+            got = run(f"echo c > {shlex.quote(probe)} && echo cache-ok; rm -f {shlex.quote(probe)}")
+            t.check("cache-ok" in got, f"a cache write: {got!r}")
+
+        target = t.host.join(out, "c.txt").replace("/", "\\")
+        got = run(f'cmd /d /c "echo x>{target}"; echo rc=$?')
+        t.check("Access is denied" in got and t.host.read(t.host.join(out, "c.txt")) is None,
+                f"cmd's refusal: {got!r}")
+
+        got = run(f"nc 127.0.0.1 {port} </dev/null")
+        t.check("loop-ok" in got, f"loopback: {got!r}")
+    finally:
+        srv.close()
+        h.close()
 
 
 def skillput(t, parent, name, text):
