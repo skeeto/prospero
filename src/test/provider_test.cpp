@@ -503,6 +503,84 @@ static void test_provider(Test *t)
                                 "\"reasoning_control\":true,\"temperature\":0.7}")), "1");
     }
 
+    // Copilot's reasoning_opaque (Gemini's thought signature): kept with
+    // the reasoning, as the latest that came, in a think block of its own
+    // when no reasoning text came, after the blocks already numbered
+    {
+        Str withtext[] = {
+            "{\"choices\":[{\"delta\":{\"reasoning_text\":\"plan\"}}]}",
+            "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\","
+                "\"function\":{\"name\":\"read\",\"arguments\":\"{}\"}}],"
+                "\"reasoning_opaque\":\"OP1\"}}]}",
+            "{\"choices\":[{\"delta\":{\"reasoning_opaque\":\"OP2\"},"
+                "\"finish_reason\":\"tool_calls\"}]}",
+        };
+        Partial *p = feed(a, withtext, countof(withtext), 0);
+        Finished f = finishpartial(a, p, 1, 1, 1);
+        expect(t, "opaque: blocks", blocksshow(a, f.blocks), "think:plan|call:c1,read,{}");
+        expect(t, "opaque: the latest", f.blocks[0].sig, "OP2");
+
+        Str bare[] = {
+            "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c2\","
+                "\"function\":{\"name\":\"grep\",\"arguments\":\"{}\"}}]}}]}",
+            "{\"choices\":[{\"delta\":{\"reasoning_opaque\":\"OP3\"},"
+                "\"finish_reason\":\"tool_calls\"}]}",
+        };
+        p = feed(a, bare, countof(bare), 0);
+        f = finishpartial(a, p, 1, 1, 2);
+        expect(t, "opaque alone: blocks", blocksshow(a, f.blocks), "call:c2,grep,{}|think:");
+        expect(t, "opaque alone: sig", f.blocks[1].sig, "OP3");
+        expect(t, "opaque alone is not committed",
+               istr(a, committed(feed(a, bare+1, 1, 0))), "0");
+
+        // Sent back as it came, with the reasoning as the model's
+        // setting names, or without it; never from before thinkfrom
+        ModelConf mc = {};
+        mc.name      = "m";
+        mc.reasoning = "reasoning_text";
+        Block think[2] = {};
+        think[0].type = BLOCK_CALL;
+        think[0].id   = "c2";
+        think[0].name = "grep";
+        think[0].args = "{}";
+        think[1].type = BLOCK_THINK;
+        think[1].sig  = "OP3";
+        Block old[1] = {};
+        old[0].type = BLOCK_THINK;
+        old[0].text = "before";
+        old[0].sig  = "OP0";
+        Msg msgs[3] = {};
+        msgs[0].role   = ROLE_ASSISTANT;
+        msgs[0].blocks = {old, 1, 1};
+        msgs[0].seq    = 3;
+        msgs[1].role   = ROLE_USER;
+        msgs[1].text   = "go";
+        msgs[1].seq    = 5;
+        msgs[2].role   = ROLE_ASSISTANT;
+        msgs[2].blocks = {think, 2, 2};
+        msgs[2].seq    = 6;
+        ChatReq r = {};
+        r.mc        = &mc;
+        r.history   = {msgs, 3, 3};
+        r.thinkfrom = 5;
+        Arena tmp = *a;
+        tmp.beg  += (tmp.end - tmp.beg)/2;
+        Str one = encodechat(a, tmp, &r);
+        expect(t, "opaque: encoded",
+               takehead(one, find(one, ",\"stream\"")),
+               "{\"model\":\"m\",\"messages\":[{\"role\":\"assistant\",\"content\":\"\","
+               "\"reasoning_text\":\"before\"},{\"role\":\"user\",\"content\":\"go\"},"
+               "{\"role\":\"assistant\",\"content\":\"\",\"reasoning_opaque\":\"OP3\","
+               "\"tool_calls\":[{\"id\":\"c2\",\"type\":\"function\",\"function\":"
+               "{\"name\":\"grep\",\"arguments\":\"{}\"}}]}]");
+        r.thinkfrom  = 0;
+        mc.reasoning = {};
+        Str two = encodechat(a, tmp, &r);
+        expect(t, "opaque: sent with no reasoning field",
+               istr(a, find(two, "\"content\":\"\",\"reasoning_opaque\":\"OP0\"},") > 0), "1");
+        expect(t, "opaque: no reasoning text", istr(a, find(two, "before")), "-1");
+    }
+
     // Cycles
     {
         Cycle *c = alloc<Cycle>(a);

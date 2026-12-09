@@ -793,7 +793,12 @@ static b32 toolimages(Msg *m)
            (m->imgb64.len || m->imgalt.len || m->images.len);
 }
 
-static void encodemsg(JsonOut *w, ModelConf *mc, Msg *m, Arena *a)
+// A message of the history, as Chat Completions takes it. An assistant's
+// reasoning goes back in the field the model's reasoning setting names,
+// and its state (a think block's sig: Copilot's reasoning_opaque, which
+// Gemini needs to go on) as it came, unless old, from before thinkfrom,
+// when it is bound to a model or a conversation no longer there.
+static void encodemsg(JsonOut *w, ModelConf *mc, Msg *m, Arena *a, b32 old)
 {
     putobject(w);
     switch (m->role) {
@@ -852,11 +857,15 @@ static void encodemsg(JsonOut *w, ModelConf *mc, Msg *m, Arena *a)
     case ROLE_ASSISTANT: {
         Buf  think(a, 256);
         Buf  text(a, 256);
+        Str  opaque = {};
         iz   ncalls = 0;
         for (iz i = 0; i < m->blocks.len; i++) {
             Block *b = &m->blocks[i];
             switch (b->type) {
-            case BLOCK_THINK: print(&think, b->text); break;
+            case BLOCK_THINK:
+                print(&think, b->text);
+                opaque = b->sig.len && !old ? b->sig : opaque;
+                break;
             case BLOCK_TEXT:  print(&text, b->text);  break;
             case BLOCK_CALL:  ncalls++;               break;
             }
@@ -868,6 +877,9 @@ static void encodemsg(JsonOut *w, ModelConf *mc, Msg *m, Arena *a)
         if (think.len && mc->reasoning.len) {
             putkey(w, mc->reasoning);
             putstr(w, finish(&think));
+        }
+        if (opaque.len) {
+            putstrkey(w, "reasoning_opaque", opaque);
         }
         if (ncalls) {
             putkey(w, "tool_calls");
@@ -987,7 +999,8 @@ static Str encodechat(Arena *a, Arena tmp, ChatReq *r)
             results = -1;
         }
         results = tool && results<0 ? i : results;
-        encodemsg(&w, r->mc, &r->history[i], &t);
+        Msg *m = &r->history[i];
+        encodemsg(&w, r->mc, m, &t, m->seq<r->thinkfrom);
     }
     if (results >= 0) {
         encodeimages(&w, tmp, r->history, results, r->history.len);
@@ -1072,6 +1085,8 @@ struct PartBlock {
 struct Partial {
     Arena           *a;
     Buf              think;
+    Str              opaque;      // OpenAI chat: the reasoning's state, the
+                                  // latest reasoning_opaque (Copilot's)
     Buf              text;
     i32              thinkblock;  // -1 until it starts
     i32              textblock;
@@ -1241,6 +1256,17 @@ static Chunk applychunk(Partial *p, Json *j, Arena *scratch)
         r.deltas  = push(scratch, r.deltas, d);
         r.content = 1;
     }
+    // Copilot's Gemini: its reasoning's state (thought signature), whole,
+    // with the calls or at the end, and with no reasoning text at all at
+    // times, which the model needs back to go on from where it was. Its
+    // block, if it opens one, comes after those already numbered.
+    Str opaque = jsonstr(jsonget(delta, "reasoning_opaque"));
+    if (opaque.len) {
+        if (p->thinkblock < 0) {
+            p->thinkblock = p->nblocks++;
+        }
+        p->opaque = clone(p->a, opaque);
+    }
 
     Str text = jsonstr(jsonget(delta, "content"));
     if (text.len) {
@@ -1363,6 +1389,7 @@ static Finished finishpartial(Arena *perm, Partial *p, b32 complete,
     if (p->thinkblock >= 0) {
         order[p->thinkblock].type = BLOCK_THINK;
         order[p->thinkblock].text = clone(perm, finish(&p->think));
+        order[p->thinkblock].sig  = clone(perm, p->opaque);
         keep[p->thinkblock] = 1;
     }
     if (p->textblock >= 0) {

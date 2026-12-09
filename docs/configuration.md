@@ -182,7 +182,11 @@ sign-in names (such as `api.individual.githubcopilot.com`); a URL you
 typed is used as it is. Copilot serves each model by one of three
 APIs, and Prospero speaks to each in the one its listing names:
 Anthropic's Messages API for Claude, the Responses API for newer GPT
-models, Chat Completions for the rest.
+models, Chat Completions for the rest. On Chat Completions a model's
+reasoning goes back to it as `reasoning_text` (unless its `reasoning`
+setting says otherwise), and Gemini's reasoning state, which Copilot
+sends as `reasoning_opaque`, goes back as it came: without it Gemini
+loses track of its own work from one step to the next.
 
 GitHub gives each app that signs in its own set of models. Prospero
 signs in as its own GitHub app, which GitHub gives only its older

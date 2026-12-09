@@ -20299,6 +20299,12 @@ static void modelconf(Engine *e, Arena *perm, Str which, Str bare, ModelConf *mc
     mc->name   = clone(perm, cfgmodelid(cfg, model));
     mc->kwargs = cfgtemplate(cfg, perm, model);
     Str r = trim(cfgget(cfg, "model", model, "reasoning", 0));
+    CfgFound rf = cfgfind(cfg, "model", model, "reasoning");
+    if ((!rf.e || !trim(rf.e->value).len) &&
+            (relayurl(which).kind==EP_COPILOT ||
+             trim(cfgget(cfg, "endpoint", which, "kind", 0))=="copilot")) {
+        r = "reasoning_text";  // the field Copilot's chat models read it in
+    }
     mc->reasoning = r=="none" || r=="never" ? Str{} : clone(perm, r);
     for (iz i = 0; i < countof(sampling); i++) {
         Str v = trim(cfgget(cfg, "model", model, sampling[i], 0));

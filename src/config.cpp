@@ -361,7 +361,7 @@ static CfgKey cfgschema[] = {
     {"model", "reasoning", CFG_ENUM, "reasoning_content", {},
      "reasoning_content reasoning reasoning_text none", "model",
      "Field that returns the model's reasoning to it in later requests, "
-     "or none"},
+     "or none; by default reasoning_text on a copilot endpoint"},
     {"model", "context", CFG_INT, "", {}, {}, "model",
      "Context limit in tokens, for a server that does not report it, or "
      "less than one reports, to compact sooner"},

@@ -2197,6 +2197,36 @@ static void testcfgqualified(Test *t)
            "/q/h.ini:6:8: warning: like makes a cycle, foo/B -> B -> foo/A -> A -> "
            "foo/B, so settings are taken once around it");
     cfgfree(c);
+
+    // Reasoning goes back to Copilot's chat models as reasoning_text,
+    // unless the model's section says how
+    os_write(v.os, a, "/q/cp.ini",
+             "[endpoint cp]\n"
+             "kind = copilot\n"
+             "url = https://api.githubcopilot.com\n"
+             "[endpoint plain]\n"
+             "url = http://plain.test/v1\n"
+             "[model Set]\n"
+             "reasoning = reasoning\n"
+             "[model Off]\n"
+             "reasoning = none\n");
+    c = newconfig(v.os, &a, v.scratch, "/q/cp.ini", 0);
+    e->cfg = c;
+    e->ini = c->ini;
+    static struct { Str ep, model, want; } rs[] = {
+        {"cp", "gemini-x", "reasoning_text"},
+        {"plain", "gemini-x", "reasoning_content"},
+        {"", "gemini-x", "reasoning_content"},
+        {"cp", "Set", "reasoning"},
+        {"cp", "Off", ""},
+    };
+    for (iz i = 0; i < countof(rs); i++) {
+        ModelConf rm = {};
+        modelconf(e, &a, rs[i].ep, rs[i].model, &rm);
+        expect(t, concat(&a, concat(&a, concat(&a, "cp.reasoning ", rs[i].ep), "/"),
+                         rs[i].model), rm.reasoning, rs[i].want);
+    }
+    cfgfree(c);
 }
 
 // [tools] path_prepend and path_append: the PATH programs are found by,
