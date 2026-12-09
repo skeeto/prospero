@@ -9050,16 +9050,15 @@ def effort_pick(t):
     t.check(rc == 0, f"headless exit {rc}")
 
 
-@scenario(conf={**AN, "_top": {"effort": "xhigh"},
-                "_extra": "[model {model}]\neffort = high\n"}, bound=20)
+@scenario(conf={**AN, "_top": {"effort": "xhigh"}}, bound=20)
 def effort_top(t):
-    """Defaults' effort is where a new session starts, as if picked but
-    not marked as the user's, the model's own still its Default."""
+    """Defaults' effort is the Default of a model that sets none: nothing
+    picked, and the requests carry it."""
     h = t.headless(env=ANENV)
     try:
         sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
         rec = h.wait(lambda e: e.get("sid") == sid and e.get("ev") == "effort")
-        t.check(rec.get("effort") == "xhigh" and rec.get("default") == "high" and
+        t.check(rec.get("effort") == "" and rec.get("default") == "xhigh" and
                 "by" not in rec, f"the first record {rec}")
         h.call("prompt", sid=sid, text="go")
         te = ended(h, sid, 1)
@@ -9072,23 +9071,71 @@ def effort_top(t):
     t.check(rc == 0, f"headless exit {rc}")
 
 
-@scenario(conf={**AN, "_top": {"effort": "minimal"},
-                "_extra": "[model {model}]\neffort = high\n"}, bound=20)
+@scenario(conf={**AN, "_top": {"effort": "minimal"}}, bound=20)
 def effort_top_untaken(t):
     """Defaults' effort that the model does not take (minimal, on
-    Anthropic) starts a new session at the model's own."""
+    Anthropic) is not sent: its Default is none."""
     h = t.headless(env=ANENV)
     try:
         sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
         rec = h.wait(lambda e: e.get("sid") == sid and e.get("ev") == "effort")
-        t.check(rec.get("effort") == "" and rec.get("default") == "high",
+        t.check(rec.get("effort") == "" and rec.get("default") == "",
                 f"the first record {rec}")
         h.call("prompt", sid=sid, text="go")
         te = ended(h, sid, 1)
         t.check(t.requests(), f"a request: {te} {h.all('note', sid)}")
         body = t.requests()[-1]["body"]
-        t.check(body.get("output_config") == {"effort": "high"},
+        t.check(not body.get("output_config"),
                 f"output_config {body.get('output_config')}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(conf={**AN, "_top": {"effort": "high"},
+                "_extra": "[model {model}]\neffort = xhigh\n"}, bound=20)
+def effort_top_model(t):
+    """A model's own effort wins over Defaults' (issue 143): its Default
+    and its requests carry xhigh, not the top-level high."""
+    h = t.headless(env=ANENV)
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        rec = h.wait(lambda e: e.get("sid") == sid and e.get("ev") == "effort")
+        t.check(rec.get("effort") == "" and rec.get("default") == "xhigh" and
+                "by" not in rec, f"the first record {rec}")
+        h.call("prompt", sid=sid, text="go")
+        te = ended(h, sid, 1)
+        t.check(t.requests(), f"a request: {te} {h.all('note', sid)}")
+        body = t.requests()[-1]["body"]
+        t.check(body.get("output_config") == {"effort": "xhigh"},
+                f"output_config {body.get('output_config')}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(conf={**AN, "_top": {"effort": "high"}}, bound=20)
+def effort_top_pick(t):
+    """A pick wins over Defaults' effort, and "" is the Default again."""
+    def turn(h, sid):
+        n = len(h.all("turn.end", sid))
+        h.call("prompt", sid=sid, text="go")
+        h.wait(lambda e: e.get("sid") == sid and e.get("ev") == "turn.end" and
+               len(h.all("turn.end", sid)) > n)
+        reqs = t.requests()
+        t.check(reqs, f"a request: {h.all('turn.end', sid)[-1]}")
+        return reqs[-1]["body"].get("output_config")
+
+    h = t.headless(env=ANENV)
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        t.check(turn(h, sid) == {"effort": "high"}, "the top-level, as Default")
+        r = h.call("effort", sid=sid, effort="low")
+        t.check(r.get("ok") == 1 and r.get("effort") == "low", f"picked {r}")
+        t.check(turn(h, sid) == {"effort": "low"}, "the pick carried")
+        r = h.call("effort", sid=sid, effort="")
+        t.check(r.get("ok") == 1 and r.get("effort") == "", f"default {r}")
+        t.check(turn(h, sid) == {"effort": "high"}, "the top-level again")
     finally:
         rc = h.close()
     t.check(rc == 0, f"headless exit {rc}")

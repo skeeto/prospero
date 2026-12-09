@@ -282,8 +282,8 @@ or effort_as's NAME) wins over `effort`.
 The effort list after the model list on the Prompt's status line, or
 `/effort LEVEL`, picks a session's effort without a section, from its
 next request, for the rest of the session and its subagents on the same
-model. Its first item, Default, is the model's `effort`, or none sent
-where it has none, for the server's own; the rest are the levels the
+model. Its first item, Default, is the model's `effort`, else the top-level
+one below, or none sent where there is neither, for the server's own; the rest are the levels the
 endpoint takes: `low` to `max` on Anthropic, `none` to `xhigh` on the
 Responses API, and on an OpenAI-compatible server effort_map's words,
 else `none`, `low`, `medium` and `high`, each sent as `effort` would
@@ -291,9 +291,10 @@ send it. A pick the next model cannot carry goes back to Default.
 Changing it mid-session can cost a cache miss, as Anthropic renders the
 effort into the prompt.
 
-A top-level `effort`, next to `model`, is the pick a new session starts
-with, where its model takes that level; else it starts at Default.
-Subagents still take their parent's, as above.
+A top-level `effort`, next to `model`, is the default for models whose
+section sets no `effort` (nor one through `like`): a new session's
+Default is that level, where its endpoint takes it, else none sent. A
+model's own `effort` wins over it, and a pick wins over both.
 
 A top-level `role` is the role a new session you start is in: the New
 session dialog's Role starts at it (None still picks none), each

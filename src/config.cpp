@@ -287,8 +287,8 @@ static CfgKey cfgschema[] = {
      "Model for new sessions: ENDPOINT/MODEL, or MODEL as the endpoint "
      "names it, at the endpoint above, else at one that lists it"},
     {"", "effort", CFG_ENUM, "", {}, "none minimal low medium high xhigh max",
-     "general", "Effort for new sessions, as picked from the Prompt: one "
-     "their model takes, else its own default ([model] effort)"},
+     "general", "Effort for models that set no [model] effort, where "
+     "their wire takes the level; a model's own effort wins"},
     {"", "role", CFG_STRING, "", {}, {}, "general",
      "Role for new sessions you start, a [role] name or a built-in one "
      "(explore, general), picked at first in the new session dialog; by "

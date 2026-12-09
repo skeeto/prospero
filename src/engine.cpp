@@ -20354,6 +20354,7 @@ static void modelconf(Engine *e, Arena *perm, Str which, Str bare, ModelConf *mc
     Str it = trim(cfgget(cfg, "model", model, "inline_tools", 0));
     mc->inlinetools = it=="yes" ? INLINE_YES : it=="no" ? INLINE_NO : INLINE_AUTO;
     mc->effort    = ef.len ? clone(perm, ef) : Str{};
+    mc->efftop    = clone(perm, trim(cfgget(cfg, "", "", "effort", 0)));
     mc->effas     = clone(perm, trim(cfgget(cfg, "model", model, "effort_as", 0)));
     mc->effmap    = clone(perm, trim(cfgget(cfg, "model", model, "effort_map", 0)));
 
@@ -20450,17 +20451,41 @@ static Str effortlevels(Arena *a, ModelConf *mc, i32 wire, Str *off)
     return finish(&b);
 }
 
+// The effort a model's requests carry with none picked: its own
+// [model] effort, else the top-level effort if they can carry it at the
+// wire, else none (empty).
+static Str effortdefault(Arena *a, ModelConf *mc, i32 wire)
+{
+    if (mc->effort.len) {
+        return mc->effort;
+    }
+    Str off = {};
+    return effortindex(mc->efftop)>0 &&
+           effortin(effortlevels(a, mc, wire, &off), mc->efftop) ? mc->efftop
+                                                                 : Str{};
+}
+
 // A model's settings with the session's pick of effort (index), if its
-// requests at the wire can carry that level: else as configured. In a,
-// as the request is.
+// requests at the wire can carry that level: else as configured, its
+// [model] effort, else the top-level one if the wire takes it
+// (effortdefault). In a, as the request is.
 static void effortapply(Arena *a, ModelConf *mc, i32 wire, i32 effort)
 {
     Str off = {};
-    if (effort<=0 || effort>=countof(effortnames) ||
-            !effortin(effortlevels(a, mc, wire, &off), effortnames[effort])) {
+    Str level = {};
+    if (effort > 0) {
+        if (effort>=countof(effortnames) ||
+                !effortin(effortlevels(a, mc, wire, &off), effortnames[effort])) {
+            return;
+        }
+        level = effortnames[effort];
+    } else if (!mc->effort.len) {
+        level = effortdefault(a, mc, wire);
+    }
+    if (!level.len) {
         return;
     }
-    mc->effort   = effortnames[effort];
+    mc->effort   = level;
     CfgEffort ce = cfgeffort(a, mc->effort, mc->effas, mc->effmap, mc->kwargs);
     mc->effkey   = ce.key;
     mc->effjson  = ce.json;
@@ -24562,10 +24587,9 @@ static void cmdnew(Engine *e, Arena scratch, i64 id, Json *j)
     s->scratch = newscratch(e, &s->perm, scratch, s->sid);
     sessionready(s, scratch);
     logsession(s, scratch);
-    // Defaults' effort, as if picked, where the model takes it
-    // (effortsync drops it otherwise); a subagent's is its parent's
-    i32 effix = effortindex(trim(cfgget(e->cfg, "", "", "effort", 0)));
-    s->effort = !task.ok && effix>0 ? effix : 0;
+    // None picked: the model's default applies, its [model] effort, else
+    // the top-level effort where its wire takes it (effortdefault)
+    s->effort = 0;
     effortsync(s, scratch, 0);
     instrlogstart(s, scratch);
     memlogstart(s, scratch);
@@ -27135,7 +27159,8 @@ static Str effortkey(Arena *a, Json *j)
 }
 
 // Log the session's effort, and what a frontend shows of it: the model's
-// own default ([model] effort, else empty: none sent), the levels its
+// own default ([model] effort, else the top-level effort where its wire
+// takes it, else empty: none sent), the levels its
 // requests can carry (effortlevels), and off, why there are none. Only
 // when that changed since it was last logged, as for another model, a
 // configuration loaded again, or a wire learned by discovery (Copilot),
@@ -27150,11 +27175,12 @@ static b32 effortsync(Session *s, Arena scratch, b32 byuser)
     Str levels = effortlevels(&scratch, &s->mc, s->ep.wire, &off);
     b32 drop   = s->effort>0 && !effortin(levels, effortnames[s->effort]);
     s->effort  = drop ? 0 : s->effort;
+    Str dflt   = effortdefault(&scratch, &s->mc, s->ep.wire);
 
-    Buf   b(&scratch, 256 + s->mc.effort.len + levels.len + off.len);
+    Buf   b(&scratch, 256 + dflt.len + levels.len + off.len);
     EvOut w = sbegin(s, &b, EV_EFFORT);
     putstrkey(&w.json, "effort", effortnames[s->effort]);
-    putstrkey(&w.json, "default", s->mc.effort);
+    putstrkey(&w.json, "default", dflt);
     putstrkey(&w.json, "levels", levels);
     if (off.len) {
         putstrkey(&w.json, "off", off);
@@ -27164,10 +27190,10 @@ static b32 effortsync(Session *s, Arena scratch, b32 byuser)
     }
     // As effortkey makes it of the record
     Arena a = scratch;
-    Buf   kb(&a, 256 + s->mc.effort.len + levels.len + off.len);
+    Buf   kb(&a, 256 + dflt.len + levels.len + off.len);
     print(&kb, effortnames[s->effort]);
     putbyte(&kb, '\n');
-    print(&kb, s->mc.effort);
+    print(&kb, dflt);
     putbyte(&kb, '\n');
     print(&kb, levels);
     putbyte(&kb, '\n');

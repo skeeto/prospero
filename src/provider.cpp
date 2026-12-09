@@ -678,6 +678,8 @@ struct ModelConf {
     i32          think;      // THINK_*
     b32          hidethink;  // thinking_display omitted, else summarized
     Str          effort;     // output_config.effort, empty: not sent
+    Str          efftop;     // the top-level effort: used where effort is empty
+                             // and the wire takes it (effortdefault)
     i32          inlinetools;  // INLINE_*: [model] inline_tools
     // The desktop tool's screenshots (desktop.cpp)
     i32          coords;     // COORDS_*: how the model gives points
