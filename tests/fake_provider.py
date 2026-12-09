@@ -1854,6 +1854,23 @@ def sc_fallback_b(model, n, req):
         yield from answer(model, "Still on the fallback.")
 
 
+def sc_fallback_opaque(model, n, req):
+    # The primary: a step with its reasoning's state (Copilot's Gemini),
+    # then down for its quick retries
+    if n == 0:
+        yield S.head()
+        yield S.data(chunk(model, {"reasoning_text": "plan"}))
+        yield from call(model, 0, "call_0", "shell", {"command": "echo up"}, 1)
+        yield S.data(chunk(model, {"reasoning_opaque": "OPQ"}))
+        yield from finish(model, "tool_calls")
+    else:
+        yield S.error(503, {"error": {"code": 503, "message": "primary down"}})
+
+
+def sc_fallback_opaque_b(model, n, req):
+    yield from answer(model, "The fallback answered.")
+
+
 def sc_limit(model, n, req):
     # A spending limit: straight to the fallback
     yield S.error(429, {"error": {"type": "insufficient_quota",

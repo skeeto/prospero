@@ -7257,6 +7257,22 @@ def fallback(t):
     t.check(r.text() == "Back on the primary.", f"text {r.text()!r}")
 
 
+@scenario(conf={"_extra": "[model {model}]\nfallback = {model2}\n"}, bound=15)
+def fallback_opaque(t):
+    """Reasoning's state (reasoning_opaque) goes back to the model that
+    made it, but not to its fallback, another model."""
+    r = t.run(env=MINUTE)
+    t.check(r.rc == 0 and r.text() == "The fallback answered.",
+            f"exit {r.rc}: {r.last('turn.end')} {r.stderr}")
+    def opaque(req):
+        return [m.get("reasoning_opaque") for m in req["body"].get("messages", [])
+                if m.get("role") == "assistant"]
+    mine = t.requests(t.model)
+    t.check(len(mine) > 1 and opaque(mine[1]) == ["OPQ"], f"the primary's {mine[1:2]}")
+    fb = t.requests(t.model2)
+    t.check(fb and opaque(fb[0]) == [None], f"the fallback's {fb[:1]}")
+
+
 @scenario(bound=8)
 def default_qualified(t):
     """A default model named with its endpoint, ENDPOINT/MODEL, goes to

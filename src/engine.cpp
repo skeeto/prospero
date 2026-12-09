@@ -3686,14 +3686,22 @@ static b32 slowwait(Session *s, Arena scratch, i32 cls, i32 status, Str msg,
     return 1;
 }
 
+static b32 unbind(Session *);
+
 // Make an endpoint (name or URL) and model the target of the session's
-// next requests, whose listing is read again first.
+// next requests, whose listing is read again first. Reasoning sent back
+// so far is bound to the model that made it, so another model's requests
+// leave it out (unbind): its signatures would be refused, or go to the
+// other model as its own (reasoning_opaque).
 static b32 usetarget(Session *s, Str which, Str model)
 {
     Engine  *e  = s->e;
     Endpoint ep = {};
     if (!endpointconf(e, &s->perm, which, &ep)) {
         return 0;
+    }
+    if (model!=s->model || ep.url!=s->ep.url) {
+        unbind(s);
     }
     ModelConf mc = {};
     s->ovctx = model==s->model ? s->ovctx : 0;
