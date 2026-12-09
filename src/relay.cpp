@@ -77,6 +77,7 @@ struct RelayPeer {
     b32            fetch;    // it reads web pages ([web] fetch)
     Slice<Skill>   skills;   // its user's own that it shares, with no files
     Str            own;      // relays only sessions made with this token
+    i32            sbrank;   // its [sandbox] mode, by strictness (sbmodes)
     b32            away;     // no stream now: chosen by none
     b32            gone;
 };
@@ -331,6 +332,7 @@ static void relayparse(RelayPeer *p, Arena *a, Json *o)
     p->machine = relaymachine(a, jsonstr(jsonget(o, "machine")));
     p->search  = jsonflag(jsonget(o, "search"), 0);
     p->fetch   = jsonflag(jsonget(o, "fetch"), 0);
+    p->sbrank  = sbrankof(jsonstr(jsonget(o, "sandbox")));
     Str own    = jsonstr(jsonget(o, "own"));
     p->own     = relaytoken(own) ? clone(a, own) : Str{};
 
@@ -503,6 +505,44 @@ static void relayreply(Engine *e, Arena scratch, i64 id, b32 thin)
 
 static void relayfailpeer(Engine *e, RelayPeer *p, Str why);
 
+// The strictest [sandbox] mode, by rank (sbmodes), that the computers
+// connected now offer, away or not, the newest of equals, and its
+// machine. A thin engine with no mode of its own takes it (sandboxmode).
+static i32 relaysbrank(Engine *e, Str *machine)
+{
+    RelayPeer *best = 0;
+    for (RelayPeer *p = e->relay->peers; p; p = p->next) {
+        if (!p->gone && p->sbrank && (!best || p->sbrank>best->sbrank ||
+                                      (p->sbrank==best->sbrank && p->seq>best->seq))) {
+            best = p;
+        }
+    }
+    if (machine) {
+        *machine = best ? best->machine : Str{};
+    }
+    return best ? best->sbrank : 0;
+}
+
+// Tell the window of a change to the relayed [sandbox] mode, which its
+// Permissions pane and shell picker show: a config event, as cfgapply's.
+static void relaysbtell(Engine *e, Arena scratch)
+{
+    Buf   b(&scratch, 128);
+    EvOut w = evbegin(&b, {}, 0, os_time(e->os), EV_CONFIG);
+    putintkey(&w.json, "rev", e->cfg->rev);
+    emit(e, evend(&w));
+}
+
+// After the computers changed: told if the relayed mode did.
+static void relaysbcheck(Engine *e, Arena scratch)
+{
+    i32 r = relaysbrank(e, 0);
+    if (r != e->sbrelayed) {
+        e->sbrelayed = r;
+        relaysbtell(e, scratch);
+    }
+}
+
 // relay.offer {peer, offer}: a client's offer, the host's peer number
 // stamped on it, kept in place of its last. The reply's thin says
 // whether this engine uses offers at all.
@@ -557,9 +597,11 @@ static void relayoffer(Engine *e, Arena scratch, i64 id, Json *j)
     p->peer = peer;
     p->seq  = ++r->seq;
     if (changed) {
-        relayload(e, scratch);
+        relayload(e, scratch);  // told, with the relayed mode as it is now
+        e->sbrelayed = relaysbrank(e, 0);
     } else {
         relaylayers(e);  // the same text, but in the new offer's memory
+        relaysbcheck(e, scratch);
     }
     // The window's own model is known from its offer: it lists as the
     // default model before discovery, so a new session can take it
@@ -815,7 +857,7 @@ static Slice<Skill> relayskills(Engine *e, Session *s, Arena *a)
 // Choose the computer for the session's next request at ep: the one it
 // used last, if it still may, else the newest offer that may and lists
 // the model, else the newest that may. Returns 0 if none may.
-static b32 relaychoose(Session *s, Endpoint *ep)
+static b32 relaychoose(Session *s, Arena scratch, Endpoint *ep)
 {
     Engine    *e     = s->e;
     Str        model = reqmc(s)->name;
@@ -834,9 +876,16 @@ static b32 relaychoose(Session *s, Endpoint *ep)
     if (!best) {
         return 0;
     }
+    // The session's commands keep the mode of the computer that relayed
+    // its latest call, even once it is gone (sandboxmode)
+    b32 told = s->relaysb==best->sbrank && Str(s->relayby, s->relaybylen)==best->machine;
     s->relaypeer  = best->peer;
+    s->relaysb    = best->sbrank;
     s->relaybylen = (i32)best->machine.len;
     copybytes(s->relayby, best->machine.data, best->machine.len);
+    if (!told) {
+        relaysbtell(e, scratch);
+    }
     return 1;
 }
 
@@ -1128,6 +1177,7 @@ static void relaypeernews(Engine *e, Arena scratch, Json *j)
                          Str(", which relayed it, disconnected") :
                          Str(", which relayed it, lost its connection"));
         relayfailpeer(e, p, why);
+        relaysbcheck(e, scratch);
     }
 }
 
@@ -1430,6 +1480,7 @@ static EvOut relaydatabegin(Engine *e, Buf *b, HostLink *far, i64 cid, Str origi
 
 static b32 farrelay(HostLink *, Str);
 static b32 farskills(HostLink *);
+static b32 farctr(HostLink *);
 
 // A thin engine's web search, run as one of a session's is, but with no
 // session: its records come by relayrecord, its deadline by relaytick.
@@ -2245,6 +2296,12 @@ static void relayofferput(Engine *e, JsonOut *w, Arena scratch, Str own, HostLin
     Str web = trim(cfgget(cfg, "web", "", "search", 0));
     putintkey(w, "search", web.len && !(web=="none"));
     putintkey(w, "fetch", cfgwebfetch(cfg));
+    // A thin engine with none of its own takes it, but in a container,
+    // its own boundary, it does not (the window strips it for its own)
+    if (!link || !farctr(link)) {
+        Str m = trim(cfgget(cfg, "sandbox", "", "mode", 0));
+        putstrkey(w, "sandbox", sbmodenames[sbrankof(m)]);
+    }
 
     // None for a container with no network (farskills), and for any
     // hostlink none of the user's alone: only /NAME invokes those

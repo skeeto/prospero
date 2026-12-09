@@ -1103,6 +1103,7 @@ struct Perms {
     Str            sandbox;  // the commands' backend, off, or empty for
     Str            sbmode;   //   an engine before (grants' sandbox), and
     Str            sbwhy;    //   why there is none
+    Str            sbfrom;   // the computer a relayed mode comes from
     Str            shell;    // the session's shell, and why its commands
     Str            unboxed;  //   are not sandboxed though mode asks it
     Arena          mem;
@@ -7256,6 +7257,7 @@ static void onperms(Gui *g, GuiSession *s, Json *j, b32 ok, Str err)
     p->sandbox = clone(m, jsonstr(jsonget(sb, "backend")));
     p->sbmode  = clone(m, jsonstr(jsonget(sb, "mode")));
     p->sbwhy   = clone(m, jsonstr(jsonget(sb, "why")));
+    p->sbfrom  = clone(m, jsonstr(jsonget(sb, "from")));
     p->shell   = clone(m, jsonstr(jsonget(j, "shell")));
     p->unboxed = clone(m, jsonstr(jsonget(j, "unsandboxed")));
     for (Json *k = jsonget(j, "roots")->child; k; k = k->next) {
@@ -9419,15 +9421,28 @@ static b32 hostskills(GuiHost *h)
     return !task || (h->taskctr && h->taskctr->network);
 }
 
-// An offer without its skills, for a host that may not have them.
-static Str offerunskilled(Arena *a, Str offer)
+// Whether a host is a container, its own boundary, which gets no
+// [sandbox] mode in the offer: a thin engine there keeps its own.
+static b32 hostctr(GuiHost *h)
 {
+    return h->taskexec.len || startswith(h->name, "ctr:");
+}
+
+// The offer as host h may have it: without the skills where it may not
+// have them (hostskills), nor the [sandbox] mode in a container.
+static Str offerfor(Arena *a, Str offer, GuiHost *h)
+{
+    b32 skills = hostskills(h);
+    b32 sb     = !hostctr(h);
+    if (skills && sb) {
+        return offer;
+    }
     JsonDoc d = jsonparse(a, offer);
     Buf     b(a, offer.len);
     JsonOut w = {&b};
     putobject(&w);
     for (Json *m = d.root->child; m; m = m->next) {
-        if (!(m->key == "skills")) {
+        if (!(!skills && m->key=="skills") && !(!sb && m->key=="sandbox")) {
             putkey(&w, m->key);
             putjson(&w, m);
         }
@@ -9448,7 +9463,7 @@ static void guioffersend(Gui *g)
             continue;
         }
         Arena a     = newarena(g->cmdr);
-        Str   offer = hostskills(h) ? g->offer : offerunskilled(&a, g->offer);
+        Str   offer = offerfor(&a, g->offer, h);
         Buf   b(&a, 256 + offer.len);
         EvOut w = cmdopen(g, &b, CMD_RELAYOFFER, 0, h);
         putkey(&w.json, "offer");
@@ -9529,6 +9544,9 @@ static b32 guiapply(Gui *g, GuiHost *h, Arena a, EvRec *r, Str line)
         return 1;
     case EV_CONFIG:
         h->shellsold = 1;  // their sandboxes too, for the shell pickers
+        if (g->sess && g->sess->host==h) {
+            g->perms.stale = 1;  // and the Permissions pane's (a thin
+        }                        // engine's relayed [sandbox] mode)
         // The main engine's configuration loaded again: Settings and the
         // [ui] settings as the file now says, once no field is mid-edit
         if (h==g->main && g->cfg &&
@@ -22703,6 +22721,10 @@ static DriveOp thinops[] = {
     {OP_CHECK, CHK_VIA, 0, 0, 0, ""},
     {OP_SHOT, 0, 0, 0, 300, "thin-2-via"},
     {OP_WAIT, W_IDLE, 0, 0, 60000, ""},
+    // r, which sets no [sandbox] mode, takes this window's auto, and has
+    // no sandbox: its shell picker in amber (tests/gui.py; r here only)
+    {OP_IFENV, 0, 1, 0, 0, "PROSPERO_TEST_SSH"},
+    {OP_CHECK, CHK_SHELLTINT, 1, 0, 0, ""},
     // The user's own skill here, theirs alone: /gnotes, typed and sent,
     // has r fetch its copy before the prompt that invokes it
     {OP_WAIT, W_THINSKILL, 0, 0, 30000, "listed"},

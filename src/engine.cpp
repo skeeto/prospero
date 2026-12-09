@@ -345,10 +345,11 @@ struct Owed {
 struct Notice {
     Str kind;    // "job", "rewind", "instructions", "skills", "budget",
                  // "mode", "message", "task", "shell", "terminal",
-                 // "grants", "mcp", "mcp.lazy"
+                 // "grants", "mcp", "mcp.lazy", "sandbox"
     Str text;
     i64 job;     // for "job"
     i32 mode;    // for "mode": MODE_*, the one it tells
+    i32 sb;      // for "sandbox": the sandbox it tells (sbtold)
     Shell shell; // for "shell": the one it tells
     b32 skills;  // its record lists the skills the agent knows now
     b32 lazy;    // its record lists the MCP servers to open (mcp_lazy)
@@ -856,6 +857,7 @@ struct Session {
     Str          shellwarn;  // [tools] shell was not found (buildprefix)
     Shell        shellpre;   // the shell the prefix describes
     Shell        shellheard; // the shell the agent was last told of
+    i32          sbheard;    // its sandbox as last told (sbtold), 0 unknown
     Shell        shellmiss;  // the shell it had, not found now, untold
     Shell        shellfrom;  // a subagent's: its parent's, to start in
     b32          shellset;   // a shell record replayed (loadsession)
@@ -1003,6 +1005,7 @@ struct Session {
     i64          blpeer;     // the computer serving it then, 0 if unknown
     u8           relayby[64];  // its name, for live
     i32          relaybylen;
+    i32          relaysb;    // its [sandbox] mode, by strictness (sbmodes)
     i32          relaylost;  // calls lost in a row before visible output
     // Images an endpoint refused (refuseimage)
     i64          reqseq;     // the log's seq when the last step was sent
@@ -1258,6 +1261,7 @@ struct Engine {
     SandboxProbe sbprobe; // the commands' sandbox (sandboxprobe)
     b32         sbprobed;
     Str         sbbwrap;   // [sandbox] bwrap, as the probe had it
+    i32         sbrelayed; // the relayed mode last told (relaysbcheck)
     b32         sbtestfail; // PROSPERO_TEST_SANDBOX=fail
     Str         scratchbase;  // os_scratchdir, null until made
     Lister     *listers;  // models commands at work
@@ -2191,6 +2195,7 @@ static void userinput(Session *s)
 // subagent's follows its parent's.
 static void planheed(Session *, Arena);
 static void shellheed(Session *, Arena);
+static void sandboxheed(Session *, Arena);
 static void termheed(Session *, Arena);
 static b32  termwaiting(Session *);
 static void grantheed(Session *, Arena);
@@ -2200,6 +2205,7 @@ static void deliver(Session *s, Arena scratch)
 {
     planheed(s, scratch);
     shellheed(s, scratch);
+    sandboxheed(s, scratch);
     termheed(s, scratch);
     grantheed(s, scratch);
     for (iz i = 0; i < s->notices.len; i++) {
@@ -2244,6 +2250,9 @@ static void deliver(Session *s, Arena scratch)
             putstrkey(&w.json, "shell", n->shell.name);
             putstrkey(&w.json, "path", n->shell.path);
         }
+        if (n->kind == "sandbox") {
+            putintkey(&w.json, "sb", n->sb);
+        }
         if (n->kind == "grants") {
             putkey(&w.json, "grants");
             putarray(&w.json);
@@ -2286,6 +2295,9 @@ static void deliver(Session *s, Arena scratch)
             s->shellheard = n->shell;
             s->shellmiss  = {};
             s->shelluser  = 0;
+        }
+        if (n->kind == "sandbox") {
+            s->sbheard = n->sb;
         }
         if (n->kind == "grants") {
             s->grantsheard = n->grants;
@@ -3319,7 +3331,7 @@ static void sendreq(Session *s, Arena scratch)
     }
 }
 
-static b32 relaychoose(Session *, Endpoint *);
+static b32 relaychoose(Session *, Arena, Endpoint *);
 
 // A relayed endpoint's request waits (S_RELAY) for a connected computer
 // that offers it (relaychoose), at most the endpoint's slow_retry_budget
@@ -3327,7 +3339,7 @@ static b32 relaychoose(Session *, Endpoint *);
 // the turn ends. Returns 0 while it waits: relaywake goes on.
 static b32 relaygate(Session *s, Arena scratch, Endpoint *ep)
 {
-    if (!ep->relay.len || relaychoose(s, ep)) {
+    if (!ep->relay.len || relaychoose(s, scratch, ep)) {
         disarm(s, T_RELAY);
         return 1;
     }
@@ -7503,9 +7515,11 @@ enum : i32 {
     SBMODE_REQUIRED,  // never unsandboxed: commands refused instead
 };
 
-static i32           sandboxmode(Engine *);
+static i32           sandboxmode(Engine *, Session * = 0, Str *from = 0);
 static SandboxProbe *sandboxprobe(Engine *);
-static Str           shellboxless(Engine *, Shell *);
+static Str           shellboxless(i32 backend, Shell *);
+static i32           sandboxbackend(Engine *, Session *);
+static Str           sbfromnote(Arena *, Str from);
 
 // Why a command may not run in shell sh under [sandbox] mode = required,
 // or null: commands run only sandboxed, in every shell, so with no
@@ -7513,20 +7527,22 @@ static Str           shellboxless(Engine *, Shell *);
 // it (shellboxless).
 static Str shellunboxed(Session *s, Arena *a, Shell *sh)
 {
-    Engine *e = s->e;
-    if (sandboxmode(e) != SBMODE_REQUIRED) {
+    Engine *e    = s->e;
+    Str     from = {};
+    if (sandboxmode(e, s, &from) != SBMODE_REQUIRED) {
         return {};
     }
     SandboxProbe *p   = sandboxprobe(e);
     Str           why = p->why;
-    Str           off = shellboxless(e, sh);
+    Str           off = shellboxless(p->backend, sh);
     if (p->backend!=SANDBOX_OFF && sh->kind!=SHELL_BUILTIN && sh->path.len &&
                s->e->te.self.len && !off.len) {
         return {};
     }
-    Buf b(a, 256);
-    print(&b, "Commands cannot run: the user's [sandbox] mode = required runs "
-              "them only sandboxed, and ");
+    Buf b(a, 512);
+    print(&b, "Commands cannot run: the user's [sandbox] mode = required");
+    print(&b, sbfromnote(a, from));
+    print(&b, " runs them only sandboxed, and ");
     if (p->backend == SANDBOX_OFF) {
         print(&b, "this system has no sandbox (");
         print(&b, why);
@@ -7580,10 +7596,56 @@ static b32 shellcall(Session *s, Arena scratch, Args *args)
 static Str gitdirat(Os *, Arena *, Str dir, b32 win);  // git.cpp
 static Str gitline(Os *, Arena *, Str path);
 
-static i32 sandboxmode(Engine *e)
+static i32 relaysbrank(Engine *, Str *machine);  // relay.cpp
+
+// [sandbox] mode's values by strictness, the rank offers carry (relay.cpp)
+static i32 const sbmodes[]     = {SBMODE_OFF, SBMODE_AUTO, SBMODE_REQUIRED};
+static Str const sbmodenames[] = {"off", "auto", "required"};
+
+static i32 sbrankof(Str m)
 {
-    Str m = trim(cfgget(e->cfg, "sandbox", "", "mode", 0));
-    return m=="auto" ? SBMODE_AUTO : m=="required" ? SBMODE_REQUIRED : SBMODE_OFF;
+    m = trim(m);
+    return m=="required" ? 2 : m=="auto" ? 1 : 0;
+}
+
+// The [sandbox] mode the agent's commands get: this engine's own file's
+// if it sets one, else on a thin engine the strictest that the computers
+// connected now offer, and for session s's commands, the one that relayed
+// its latest model call too (relaychoose), connected or not. from gets
+// the computer a relayed mode other than off comes from, else null.
+static i32 sandboxmode(Engine *e, Session *s, Str *from)
+{
+    if (from) {
+        *from = {};
+    }
+    IniEntry *x = cfgfind(e->cfg, "sandbox", "", "mode").e;
+    if ((x && trim(x->value).len) || !e->cfg->thin) {
+        return sbmodes[sbrankof(cfgget(e->cfg, "sandbox", "", "mode", 0))];
+    }
+    Str machine = {};
+    i32 r       = relaysbrank(e, &machine);
+    if (s && s->relaysb>r) {
+        r       = s->relaysb;
+        machine = Str(s->relayby, s->relaybylen);
+    }
+    if (from && r) {
+        *from = machine;
+    }
+    return sbmodes[r];
+}
+
+// After the mode in a text, where it is relayed: from which computer,
+// and how the host opts out.
+static Str sbfromnote(Arena *a, Str from)
+{
+    if (!from.len) {
+        return {};
+    }
+    Buf b(a, 160);
+    print(&b, " (relayed from ");
+    print(&b, from);
+    print(&b, ", as this host's own configuration sets no [sandbox] mode)");
+    return finish(&b);
 }
 
 // What the system offers (os_sandboxprobe), asked once, and again after
@@ -7655,18 +7717,19 @@ static Str sandboxwhy(SandboxProbe *p)
     return {};
 }
 
-// The backend the agent's commands get now, or SANDBOX_OFF.
-static i32 sandboxbackend(Engine *e)
+// The backend the agent's commands get now, session s's if given, or
+// SANDBOX_OFF.
+static i32 sandboxbackend(Engine *e, Session *s)
 {
-    return sandboxmode(e)==SBMODE_OFF ? SANDBOX_OFF : sandboxprobe(e)->backend;
+    return sandboxmode(e, s)==SBMODE_OFF ? SANDBOX_OFF : sandboxprobe(e)->backend;
 }
 
 // Why commands in shell sh cannot run in the system's sandbox, if they
 // cannot: under BaseContainer, MSYS2's and Cygwin's shells (Git Bash),
 // whose runtime dies there, and WSL, whose Linux side it cannot reach.
-static Str shellboxless(Engine *e, Shell *sh)
+static Str shellboxless(i32 backend, Shell *sh)
 {
-    if (sandboxbackend(e) != SANDBOX_BASECONTAINER) {
+    if (backend != SANDBOX_BASECONTAINER) {
         return {};
     } else if (sh->kind == SHELL_WSL) {
         return "WSL's Linux side is out of BaseContainer's reach";
@@ -7680,18 +7743,20 @@ static Str shellboxless(Engine *e, Shell *sh)
 // --sandbox` around it (main_posix.cpp, main_win32.cpp).
 static b32 sandboxes(Session *s, Shell *sh)
 {
-    Engine *e = s->e;
+    Engine *e  = s->e;
+    i32     sb = sandboxbackend(e, s);
     return sh->path.len && sh->kind!=SHELL_BUILTIN && e->te.self.len &&
-           sandboxbackend(e)!=SANDBOX_OFF && !shellboxless(e, sh).len;
+           sb!=SANDBOX_OFF && !shellboxless(sb, sh).len;
 }
 
 // Why commands in shell sh do not run sandboxed though [sandbox] mode
 // asks for it, auto or required (which refuses them instead), or null:
 // where they do, and under off, which never sandboxes. For the window's
-// shell picker and Permissions pane (putshell, cmdgrants).
-static Str shellnobox(Engine *e, Arena *a, Shell *sh)
+// shell picker and Permissions pane (putshell, cmdgrants), for session
+// s, or for the host (null).
+static Str shellnobox(Engine *e, Session *s, Arena *a, Shell *sh)
 {
-    if (sandboxmode(e) == SBMODE_OFF) {
+    if (sandboxmode(e, s) == SBMODE_OFF) {
         return {};
     }
     SandboxProbe *p = sandboxprobe(e);
@@ -7699,7 +7764,7 @@ static Str shellnobox(Engine *e, Arena *a, Shell *sh)
         return p->why.len ? concat(a, concat(a, "this system has no sandbox (", p->why), ")")
                           : Str("this system has no sandbox");
     }
-    Str off = shellboxless(e, sh);
+    Str off = shellboxless(p->backend, sh);
     if (off.len) {
         return off;
     } else if (!sh->path.len || sh->kind==SHELL_BUILTIN) {
@@ -7708,6 +7773,53 @@ static Str shellnobox(Engine *e, Arena *a, Shell *sh)
         return "Prospero cannot find its own program, which starts the sandbox";
     }
     return {};
+}
+
+// The session's sandbox as its shell tool's description tells it
+// (shellboxed): 1 + 2*backend + required, as jobconf has it.
+static i32 sbtold(i32 sandbox, b32 required)
+{
+    return 1 + 2*sandbox + (required!=0);
+}
+
+static i32 sbnow(Session *s)
+{
+    i32 sb = s->e->te.self.len ? sandboxbackend(s->e, s) : SANDBOX_OFF;
+    return sbtold(sb, sandboxmode(s->e, s)==SBMODE_REQUIRED);
+}
+
+// Queue the notice of the sandbox around the agent's commands, unless it
+// knows it as it is: it changes on a thin engine as the computers that
+// relay for it come and go, and with the configuration. A notice of it
+// queued before goes, as it changed since.
+static void sandboxheed(Session *s, Arena scratch)
+{
+    iz n = 0;
+    for (iz i = 0; i < s->notices.len; i++) {
+        if (!(s->notices[i].kind == "sandbox")) {
+            s->notices[n++] = s->notices[i];
+        }
+    }
+    s->notices.len = n;
+    i32 now = sbnow(s);
+    if (!s->sbheard) {
+        s->sbheard = now;  // a record from before it was kept
+    } else if (now != s->sbheard) {
+        ToolEnv te    = s->te;
+        te.sandbox    = (now - 1) / 2;
+        te.sbrequired = (now - 1) & 1;
+        Buf b(&scratch, 1024);
+        if (!te.sandbox && !te.sbrequired) {
+            print(&b, "The shell tool's commands now run without a sandbox: "
+                      "this replaces what its description says of one.");
+        } else {
+            print(&b, "The sandbox around the shell tool's commands changed, and "
+                      "this replaces what its description says of it:");
+            shellboxed(&b, &te);
+        }
+        notify(s, "sandbox", finish(&b), 0);
+        s->notices[s->notices.len-1].sb = now;
+    }
 }
 
 // An absolute path's real form, for the sandbox, which matches only
@@ -8294,7 +8406,7 @@ static Str shellguardfile(Session *s, Arena *a)
         Str lex = normpath(&t, s->guard.cwd, s->scratch, win);
         bg.scratchreal = realpathof(os, &t, lex, win);
     }
-    i32 sb = sandboxbackend(e);
+    i32 sb = sandboxbackend(e, s);
     if (sb != SANDBOX_OFF) {
         sandboxguard(s, &t, &bg, sb);
     }
@@ -8359,7 +8471,7 @@ static ShellCmd sessioncmd(Session *s, Arena *a, Shell *in, Str command,
             sc.wrap      = sandboxargv(a, s->e->te.self, guard, {}, {}, {});
             sc.stopevent = 1;
             // ssh, git's too, by Windows' own, as Git's cannot start here
-            Str ssh = sandboxbackend(s->e)==SANDBOX_BASECONTAINER
+            Str ssh = sandboxbackend(s->e, s)==SANDBOX_BASECONTAINER
                     ? winssh(a, *env) : Str{};
             if (ssh.len && os_stat(s->e->os, *a, ssh).type==STAT_FILE) {
                 *env = sandboxsshenv(a, *env, ssh);
@@ -9149,7 +9261,7 @@ static b32 startshell(Session *s, Arena scratch, Args *args)
     sh.command = clone(&s->perm, args->command);
     sh.desc    = clone(&s->perm, args->desc);
     sh.spill   = spillfile(s, scratch, c->id, &sh.rel);
-    b32 marker = sandboxes(s, callshell(s, args)) && sandboxbackend(e)==SANDBOX_BWRAP;
+    b32 marker = sandboxes(s, callshell(s, args)) && sandboxbackend(e, s)==SANDBOX_BWRAP;
     if (marker) {
         // Beside the spill, out/ID.state, none left from before: where
         // bwrap's marker says it never started
@@ -19219,7 +19331,7 @@ static void titlestart(Session *s, Arena scratch)
     }
     // Nothing is waited for: no relay, no sign-in
     Str why = {};
-    if (tt.ep.relay.len ? !relaychoose(s, &tt.ep) :
+    if (tt.ep.relay.len ? !relaychoose(s, scratch, &tt.ep) :
             epsigned(tt.ep.kind) && epauth(e, &scratch, &tt.ep, 0, &why)!=EPAUTH_OK) {
         return;
     }
@@ -19251,7 +19363,7 @@ static void warmstart(Session *s, Arena scratch, Str draft)
             s->queued.len || s->steers.len || e->quitting ||
             !s->mcpfixed || !s->history.len) {
         return;
-    } else if (!epwindow(e, &s->ep) || !relaychoose(s, &s->ep) ||
+    } else if (!epwindow(e, &s->ep) || !relaychoose(s, scratch, &s->ep) ||
                !relaywarm(s, &s->ep)) {
         return;  // not this window's own model, or one that can't warm
     } else if (s->compactnext || !ctx || estimate(s)>=compactat(ctx)) {
@@ -21093,8 +21205,8 @@ static void jobconf(Session *s)
     s->te.jobmax     = max;
     s->te.jobtimeout = dft<1 ? 1 : dft>max ? max : dft;
     s->te.resume     = parseint(trim(cfgget(cfg, "tools", "", "auto_resume", 0))).val != 0;
-    s->te.sandbox    = s->e->te.self.len ? sandboxbackend(s->e) : SANDBOX_OFF;
-    s->te.sbrequired = sandboxmode(s->e) == SBMODE_REQUIRED;
+    s->te.sandbox    = s->e->te.self.len ? sandboxbackend(s->e, s) : SANDBOX_OFF;
+    s->te.sbrequired = sandboxmode(s->e, s) == SBMODE_REQUIRED;
 }
 
 // Discover the session's instruction files, unless its log told which
@@ -21267,6 +21379,7 @@ static void buildprefix(Session *s, Arena scratch)
                       defaultshell(e, &s->perm, scratch, s->te.windows, &s->shellwarn);
     s->shellpre     = s->te.shell;
     s->shellheard   = s->te.shell;
+    s->sbheard      = sbtold(s->te.sandbox, s->te.sbrequired);
     s->te.shells    = listshells(e, &s->perm, scratch, s->te.shell, s->te.windows,
                                  &s->shellwarn);
     s->te.shellenum = shellsenum(&s->perm, scratch, s->te.shells);
@@ -21657,6 +21770,7 @@ static void logprefix(Session *s, Arena scratch)
     putstrkey(&w.json, "tools", s->tools);
     putintkey(&w.json, "job_timeout", s->te.jobtimeout);
     putintkey(&w.json, "job_timeout_max", s->te.jobmax);
+    putintkey(&w.json, "sb", s->sbheard);
     putstrkey(&w.json, "shell", s->shellpre.path);
     putstrkey(&w.json, "shell_kind", shellkinds[s->shellpre.kind]);
     putstrkey(&w.json, "shell_name", s->shellpre.name);
@@ -24852,6 +24966,8 @@ static Session *loadsession(Engine *e, Arena scratch, Str sid, Str model,
                     s->shellmiss = {};
                 }
                 s->shelluser       = 0;
+            } else if (jsonstr(jsonget(j, "kind")) == "sandbox") {
+                s->sbheard = (i32)jsonint(jsonget(j, "sb"), 0);
             } else if (jsonstr(jsonget(j, "kind")) == "grants") {
                 // The whole set it left the agent knowing
                 s->grantsheard = {};
@@ -25012,6 +25128,7 @@ static Session *loadsession(Engine *e, Arena scratch, Str sid, Str model,
             s->tools         = clone(&s->perm, jsonstr(jsonget(j, "tools")));
             s->te.jobtimeout = jsonint(jsonget(j, "job_timeout"), 0);
             s->te.jobmax     = jsonint(jsonget(j, "job_timeout_max"), 0);
+            s->sbheard       = (i32)jsonint(jsonget(j, "sb"), 0);
             prefixshell(s, t, j);  // above j, in t
             s->te.coords     = jsonstr(jsonget(j, "coordinates"))=="norm1000"
                                ? COORDS_NORM1000 : COORDS_PIXELS;
@@ -27214,12 +27331,15 @@ static void cmdshellenv(Engine *e, Arena scratch, i64 id, Json *j)
 }
 
 // One shell of a shells reply, found or not.
-// "sandbox": {backend (off for none), mode, why there is none or why
-// Landlock stands in for bwrap}, how the agent's commands run. With mode
-// off, never probed (on Linux the probe runs bwrap). The backend.
-static i32 putsandbox(Engine *e, JsonOut *w)
+// "sandbox": {backend (off for none), mode, from (the computer a relayed
+// mode comes from), why there is none or why Landlock stands in for
+// bwrap}, how the agent's commands run: session s's, or the host's
+// (null). With mode off, never probed (on Linux the probe runs bwrap).
+// The backend.
+static i32 putsandbox(Engine *e, Session *s, JsonOut *w)
 {
-    i32           mode = sandboxmode(e);
+    Str           from = {};
+    i32           mode = sandboxmode(e, s, &from);
     SandboxProbe *p    = mode==SBMODE_OFF ? 0 : sandboxprobe(e);
     i32           sb   = p ? p->backend : SANDBOX_OFF;
     putkey(w, "sandbox");
@@ -27227,6 +27347,9 @@ static i32 putsandbox(Engine *e, JsonOut *w)
     putstrkey(w, "backend", sandboxnames[sb]);
     putstrkey(w, "mode", mode==SBMODE_OFF ? Str("off") :
                          mode==SBMODE_REQUIRED ? Str("required") : Str("auto"));
+    if (from.len) {
+        putstrkey(w, "from", from);
+    }
     if (p && sandboxwhy(p).len) {
         putstrkey(w, "why", sandboxwhy(p));
     }
@@ -27246,16 +27369,17 @@ static void putshell(Engine *e, Arena tmp, JsonOut *w, Str name, Shell *sh, Str 
         putstrkey(w, "kind", shellkinds[sh->kind]);
     }
     if (sh->path.len) {
-        i32 sb  = putsandbox(e, w);
-        Str why = shellnobox(e, &tmp, sh);
+        i32 sb   = putsandbox(e, 0, w);
+        Str why  = shellnobox(e, 0, &tmp, sh);
+        Str from = {};
         if (why.len) {
             putstrkey(w, "unsandboxed", why);  // under auto, runs without
         }
-        if (why.len && sandboxmode(e)==SBMODE_REQUIRED) {
+        if (why.len && sandboxmode(e, 0, &from)==SBMODE_REQUIRED) {
             ok  = 0;
-            err = concat(&tmp, sb==SANDBOX_OFF
-                ? Str("[sandbox] mode = required, but ")
-                : Str("[sandbox] mode = required, but this shell cannot run in it: "), why);
+            err = concat(&tmp, concat(&tmp, "[sandbox] mode = required", sbfromnote(&tmp, from)),
+                         sb==SANDBOX_OFF ? Str(", but ") : Str(", but this shell cannot run in it: "));
+            err = concat(&tmp, err, why);
         }
     }
     if (sh->desc.len) {
@@ -27351,10 +27475,10 @@ static void cmdgrants(Engine *e, Session *s, Arena scratch, i64 id)
 
     // How the agent's commands run (sandbox.cpp), and in the session's
     // shell, why not sandboxed if not
-    putsandbox(e, &w.json);
+    putsandbox(e, s, &w.json);
     {
         Arena tmp = carve(&scratch, 1<<12);
-        Str   why = shellnobox(e, &tmp, &s->te.shell);
+        Str   why = shellnobox(e, s, &tmp, &s->te.shell);
         putstrkey(&w.json, "shell", s->te.shell.name);
         if (why.len) {
             putstrkey(&w.json, "unsandboxed", why);

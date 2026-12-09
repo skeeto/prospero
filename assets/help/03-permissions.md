@@ -114,6 +114,12 @@ on:
     [sandbox]
     mode = auto
 
+A remote host whose own configuration sets no mode, such as an engine
+deployed into WSL with no file of its own, follows yours: it takes the
+strictest mode of the computers relaying its models, and the
+Permissions pane names the one it comes from. Setting a mode on that
+host, `off` too, takes its place. Containers keep their own.
+
 Programs:
 
 - write, in Build mode, the working directory, the roots and the

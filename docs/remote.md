@@ -206,7 +206,8 @@ that knows the `relay` cap sends `relay.offer` with its offer, the
 settings of its endpoints (kind, timeouts, retry budget, the model ids
 it knows) and `[model]` sections (each flattened through `like`, with
 the id it sends), its defaults, whether it searches,
-and its machine name, but never a URL, key or `max_*` setting. The
+its `[sandbox] mode` (but to a container) and its machine name, but
+never a URL, key or `max_*` setting. The
 thin engine keeps up to eight offers, a gone client's too, as layers
 of its configuration under the user's file, each endpoint at
 `relay://NAME` (`relay+KIND://NAME` for another kind than openai:
@@ -234,7 +235,11 @@ showed yet, and otherwise the turn goes on from what showed. A
 hostlink offers its parent's models only for the subagents it
 started, by a token sent in `new {task}`. With `[web] search` unset, a
 thin engine's `web_search` goes the same way, as a call to the path
-`search`, which the client's engine runs with its own `[web]`. A thin
+`search`, which the client's engine runs with its own `[web]`. With
+no `[sandbox] mode` of its own, a thin engine sandboxes its commands
+as strictly as the clients connected now ask, and a session's as its
+last relaying client asked too (`docs/configuration.md`, "The
+sandbox"); a change is a `config` record. A thin
 engine offers nothing, so relays never chain, and `prospero connect`
 does not relay.
 

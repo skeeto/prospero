@@ -1935,6 +1935,11 @@ class Far:
             # descend from the GUI's reaper (Linux: a subreaper), or stay
             # in its job (Windows), and go with the stream dropped
             serve = ["serve", "--state", self.state, "-c", self.config, "--idle", "600"]
+            if args.mode == "thin":
+                # No sandbox there: the window's [sandbox] mode = auto,
+                # which it takes, runs its commands unsandboxed
+                base = env or ({} if self.windows else os.environ)
+                env = dict(base, PROSPERO_TEST_SANDBOX="none")
             if self.windows:
                 self.server = host.popen(serve, env=env)
             else:
@@ -2594,6 +2599,9 @@ def main():
                    "---\nname: gnotes\ndescription: Take notes, for the user alone\n"
                    "disable-model-invocation: true\n---\nTake notes in notes.md.\n")
         before += f"\n# The user's own skills, which r may use\n[skills]\npaths = {skills}\n"
+        before += ("\n# Taken by r, which sets none: its shell picker in amber, with no\n"
+                   "# sandbox (PROSPERO_TEST_SANDBOX=none below, here too)\n"
+                   "[sandbox]\nmode = auto\n")
         before += far.hostsection().replace("[remote far]", "[remote r]")
     elif args.mode == "containers":
         # The image first in New session's list; its container copies work
@@ -2725,7 +2733,7 @@ def main():
             env = FSSTALL
         if args.builtin and args.host:
             env = {"PROSPERO_BUILTIN_MODEL": args.builtin}
-        if args.mode == "sessions":
+        if args.mode in ("sessions", "thin"):
             env = dict(env or {}, PROSPERO_TEST_SANDBOX="none")  # see its config
         if args.mode == "a11y":
             # The accessibility log, which the "logged" checks read, is

@@ -3375,7 +3375,7 @@ def thinconfig(t, extra=""):
 
 
 def offer(t, model, machine="testbox", budget=None, name="fake", search=0, listed=(),
-          kind="openai", skills=(), fetch=0, warm=0):
+          kind="openai", skills=(), fetch=0, warm=0, sandbox=None):
     ep = {"name": name, "kind": kind, "first_byte_timeout": "5",
           "idle_timeout": "5", "progress_timeout": "10", "models": list(listed)}
     if warm:
@@ -3387,6 +3387,8 @@ def offer(t, model, machine="testbox", budget=None, name="fake", search=0, liste
          "models": [{"name": model, "settings": {"context": "100000"}}]}
     if skills:
         o["skills"] = list(skills)
+    if sandbox is not None:
+        o["sandbox"] = sandbox
     return o
 
 
@@ -3888,6 +3890,115 @@ def relay_lost(t):
         t.check(nudged, "a continue after the interruption")
     finally:
         rla.stop = rlb.stop = True
+
+
+@scenario
+def relay_sandbox(t):
+    """A thin host with no [sandbox] mode of its own takes the strictest
+    the computers connected offer, naming the computer; a session's
+    commands keep the mode of the one that relayed its latest call after
+    it goes, until a call through another; the agent is told when its
+    sandbox changes; a change of mode alone is a config record; and the
+    host's own mode, off too, takes the place of any relayed."""
+    thinconfig(t)
+    model = t.model("remote_tool")
+    env = dict(t.env, PROSPERO_TEST_SANDBOX="none")  # required refuses
+
+    def connect(machine, mode):
+        c = Client(t)
+        c.attach(env=env)
+        c.call("hello")
+        r = c.call("relay.offer", offer=offer(t, model, machine=machine, sandbox=mode))
+        t.check(r.get("ok") == 1 and r.get("thin") == 1, f"relay.offer: {r}")
+        return c
+
+    def shells(c):
+        return [x for x in c.call("shells").get("shells", []) if x.get("path")]
+
+    def sbof(c, sid=None):
+        if sid:
+            return c.call("grants", sid=sid).get("sandbox", {})
+        got = shells(c)
+        return got[0].get("sandbox", {}) if got else {}
+
+    def until(what, cond, timeout=10):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if cond():
+                return
+            time.sleep(0.1)
+        t.check(cond(), what)
+
+    def turnend(c, sid, n):
+        c.stream.wait(lambda r: len([x for x in c.all() if x.get("ev") == "turn.end"
+                                     and x.get("sid") == sid]) >= n,
+                      timeout=40, what=f"turn.end {n}")
+
+    a = connect("testbox", "auto")
+    rla = Relayer(t, a)
+    rlb = None
+    try:
+        sb = sbof(a)
+        t.check(sb.get("mode") == "auto" and sb.get("from") == "testbox", f"auto: {sb}")
+
+        b = connect("otherbox", "required")
+        rlb = Relayer(t, b)
+        got = shells(a)
+        t.check(got and all(not x.get("ok") and "relayed from otherbox" in x.get("error", "")
+                            and "no sandbox" in x["error"] for x in got), f"required: {got}")
+        t.check(got[0]["sandbox"].get("mode") == "required" and
+                got[0]["sandbox"].get("from") == "otherbox", f"required: {got[0]}")
+        sid = a.call("new", cwd=t.work, prompt="go")["sid"]
+        turnend(a, sid, 1)
+        ends = [x.get("text", "") for x in a.all() if x.get("ev") == "tool.end"
+                and x.get("sid") == sid]
+        t.check(ends and "mode = required (relayed from otherbox" in ends[0], f"refused: {ends}")
+        t.check(any(h["method"] == "POST" for h, _ in rlb.calls), "otherbox relayed")
+
+        configs = len([x for x in a.all() if x.get("ev") == "config"])
+        r = a.call("relay.offer", offer=offer(t, model, machine="testbox", sandbox="off"))
+        t.check(r.get("ok") == 1, f"relay.offer off: {r}")
+        t.check(sbof(a).get("mode") == "required", "still required, by otherbox")
+
+        rlb.stop = True
+        b.stream.disconnect()
+        until("off once otherbox went", lambda: sbof(a).get("mode") == "off")
+        sb = sbof(a, sid)
+        t.check(sb.get("mode") == "required" and sb.get("from") == "otherbox",
+                f"the session keeps otherbox's: {sb}")
+        t.check(len([x for x in a.all() if x.get("ev") == "config"]) > configs,
+                "a config record for the mode")
+
+        a.call("prompt", sid=sid, text="again")
+        turnend(a, sid, 2)
+        sb = sbof(a, sid)
+        t.check(sb.get("mode") == "off" and not sb.get("from"), f"through testbox: {sb}")
+        a.call("prompt", sid=sid, text="and again")
+        turnend(a, sid, 3)
+        told = [x for x in a.all() if x.get("ev") == "notice" and x.get("sid") == sid
+                and x.get("kind") == "sandbox"]
+        t.check(len(told) == 1 and "without a sandbox" in told[0].get("text", ""),
+                f"the agent told: {told}")
+        q = fake_provider.STATE.log(model)
+        t.check(q and "without a sandbox" in json.dumps(q[-1]["body"]), "in the request")
+
+        # A change of mode alone, from off to auto: told
+        configs = len([x for x in a.all() if x.get("ev") == "config"])
+        a.call("relay.offer", offer=offer(t, model, machine="testbox", sandbox="required"))
+        until("a config record for a mode alone",
+              lambda: len([x for x in a.all() if x.get("ev") == "config"]) > configs)
+        t.check(sbof(a).get("mode") == "required", "required, by testbox")
+
+        # The host's own, off, wins
+        r = a.call("config.set", kind="sandbox", key="mode", value="off")
+        t.check(r.get("ok") == 1, f"config.set: {r}")
+        sb = sbof(a)
+        t.check(sb.get("mode") == "off" and not sb.get("from"), f"its own: {sb}")
+        t.check(sbof(a, sid).get("mode") == "off", "its own, for the session")
+    finally:
+        rla.stop = True
+        if rlb:
+            rlb.stop = True
 
 
 @scenario

@@ -728,6 +728,13 @@ static b32 farskills(HostLink *l)
     return !l->ctr || l->ctr->network;
 }
 
+// Whether the link's host is a container, which is its own boundary:
+// it gets no [sandbox] mode in the offer (relayofferput).
+static b32 farctr(HostLink *l)
+{
+    return l->ctr || startswith(l->name, "ctr:");
+}
+
 // Offer this engine's models to the host's, for the link's subagents
 // alone, unless this engine is thin itself: relays do not chain. Its
 // skills come only at link-up and as the configuration changes, as the

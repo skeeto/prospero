@@ -237,6 +237,55 @@ static void testrelayskills(Test *t)
     expect(t, "relayskills.raw", relayskilldesc(&a, "a\xed\xa0\x80" "b\xff" "c\x01"), "abc");
 }
 
+// An offer's [sandbox] mode, junk and absent as off; and the strictest of
+// the computers still connected, away or not, the newest of equals.
+static void testrelaysandbox(Test *t)
+{
+    Arena a = t->perm;
+    static struct { Str json; i32 want; } modes[] = {
+        {"{\"sandbox\":\"auto\"}", 1}, {"{\"sandbox\":\" required \"}", 2},
+        {"{\"sandbox\":\"off\"}", 0}, {"{\"sandbox\":\"strict\"}", 0},
+        {"{\"sandbox\":1}", 0}, {"{}", 0},
+    };
+    for (iz i = 0; i < countof(modes); i++) {
+        RelayPeer p = {};
+        relayparse(&p, &a, jsonparse(&a, modes[i].json).root);
+        expect(t, concat(&a, "relaysandbox.parse ", modes[i].json),
+               istr(&a, p.sbrank), istr(&a, modes[i].want));
+    }
+    expect(t, "relaysandbox.names", sbmodenames[sbrankof("required")], "required");
+    expect(t, "relaysandbox.modes",
+           istr(&a, sbmodes[0]==SBMODE_OFF && sbmodes[1]==SBMODE_AUTO &&
+                    sbmodes[2]==SBMODE_REQUIRED), "1");
+
+    Engine *e = alloc<Engine>(&a);
+    e->relay  = alloc<Relay>(&a);
+    Str m = "x";
+    expect(t, "relaysandbox.none", istr(&a, relaysbrank(e, &m)), "0");
+    expect(t, "relaysandbox.none.machine", m, "");
+
+    static struct { Str machine; i32 rank; b32 away, gone; } peers[] = {
+        {"a", 1, 0, 0}, {"b", 2, 0, 1}, {"c", 1, 1, 0}, {"d", 0, 0, 0},
+    };
+    for (iz i = 0; i < countof(peers); i++) {
+        RelayPeer *p = alloc<RelayPeer>(&a);
+        p->machine = peers[i].machine;
+        p->sbrank  = peers[i].rank;
+        p->away    = peers[i].away;
+        p->gone    = peers[i].gone;
+        p->seq     = i + 1;
+        p->next    = e->relay->peers;
+        e->relay->peers = p;
+    }
+    // b is gone; of a and c (away), c is newer
+    expect(t, "relaysandbox.live", istr(&a, relaysbrank(e, &m)), "1");
+    expect(t, "relaysandbox.live.machine", m, "c");
+    e->relay->peers->next->next->gone = 0;  // b back
+    expect(t, "relaysandbox.strictest", istr(&a, relaysbrank(e, &m)), "2");
+    expect(t, "relaysandbox.strictest.machine", m, "b");
+    expect(t, "relaysandbox.nomachine", istr(&a, relaysbrank(e, 0)), "2");
+}
+
 static Slice<Skill> skillsdup(Arena *a, Slice<Skill> list)
 {
     Slice<Skill> r = {};
@@ -455,6 +504,7 @@ static void test_relay(Test *t)
     testrelaycall(t);
     testrelaypath(t);
     testrelayskills(t);
+    testrelaysandbox(t);
     testownskills(t);
     testmailroom(t);
 }

@@ -15565,6 +15565,14 @@ static void drawperms(Gui *g)
     } else if (p->sbmode.len) {
         ImGui::TextDisabled("Commands are not sandboxed ([sandbox] mode = off).");
     }
+    if (p->sbfrom.len) {
+        // A thin engine's, relayed: where from, and how it would not be
+        Str line = concat(&a, concat(&a, concat(&a, "[sandbox] mode = ", p->sbmode),
+                                     concat(&a, " comes from ", p->sbfrom)),
+                          ", which relays this host's models: its own configuration "
+                          "sets none, and one it sets takes its place.");
+        ImGui::TextDisabled("%.*s", (int)line.len, (char *)line.data);
+    }
     if (v && v->bypass) {
         ImGui::PushStyleColor(ImGuiCol_Text, pal->amber);
         ImGui::TextUnformatted("Bypass mode: nothing asks, but denied paths are refused.");

@@ -429,6 +429,20 @@ every command.
 It is off by default, for now. Only the user's own file may set it,
 never an included one.
 
+A thin engine (a remote with no endpoint of its own, as deployed into
+WSL or over ssh) whose own file sets no `mode` takes it from the
+computers relaying its models (`docs/remote.md`): the strictest that
+those connected now offer, and for a session's commands, also that of
+the one that relayed its latest model call, even after it disconnects,
+until a call goes through another. Only `mode` travels: `writable`,
+`services` and `bwrap` stay the thin engine's own. Containers get none
+(a window's or a subagent's), so a window container that mounts a
+folder of yours can still write that repository's git hooks, unless
+its own file sets a mode. The Permissions pane and the shells' errors
+name the computer a mode comes from; the host's own `mode`, `off`
+too, takes its place, for a machine that cannot sandbox. When the mode
+a session's commands get changes, the agent is told.
+
     [sandbox]
     mode     = auto          ; off (the default), or required
     writable = ~/.ccache     ; more folders programs may write
