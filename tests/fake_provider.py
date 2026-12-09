@@ -528,6 +528,7 @@ sc_sandbox_required = sc_say
 sc_sandbox_failed = sc_say
 sc_sandbox_windows = sc_say
 sc_sandbox_nofolder = sc_say
+sc_sandbox_wsl = sc_say
 sc_sandbox_proc = sc_say
 sc_sandbox_systemd = sc_say
 sc_sandbox_landlock = sc_say

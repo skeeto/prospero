@@ -432,7 +432,7 @@ never an included one.
     [sandbox]
     mode     = auto          ; off (the default), or required
     writable = ~/.ccache     ; more folders programs may write
-    services = docker        ; docker, tmux, display, editors, dbus
+    services = docker        ; docker, tmux, display, editors, dbus, windows
     bwrap    = /opt/bin/bwrap ; Linux: if not /usr/bin/bwrap or /bin/bwrap
 
 In Build mode programs write the workspace, the write grants, scratch,
@@ -451,7 +451,11 @@ plan files and memory) and `file:` secrets' files. Prospero's sockets,
 and ssh on localhost (macOS), are hidden in every mode; docker
 (colima, lima, orbstack, podman), tmux (screen, zellij), the display
 (X11, Wayland) and editors' remote control (VS Code, nvim, emacs,
-kitty, wezterm) are hidden unless `services` names them. setuid
+kitty, wezterm) are hidden unless `services` names them; so is WSL's
+interop (`windows`), through which a Windows program, `cmd.exe` or
+`powershell.exe` or a copy of one, would start on the Windows side,
+unsandboxed: `/init` is denied and `/run/WSL` hidden, and `wslpath`
+goes with them. setuid
 programs, sudo among them, fail in every mode; `mode = off` is for a
 machine where the agent needs them. A sandbox that fails to start
 fails the command (exit 126), in `auto` as in `required`: only the
@@ -496,7 +500,8 @@ and Prospero checks again. It costs about 15 ms a run. Without a
 working bubblewrap, Landlock applies in place, holding less: denies,
 holes and git's control files inside writable folders are not held
 (a change to git's is reported), sockets
-stay reachable by path, Prospero's own among them, the names inside
+stay reachable by path, Prospero's own among them and WSL's interop (a program that speaks its
+protocol can still start a Windows program), the names inside
 hidden folders show, files made during a run right beside Prospero's
 state or a key file read denied until the next run, and in Bypass
 only reads are held; before ABI 3 (kernel 6.2) `truncate` by path is

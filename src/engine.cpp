@@ -7797,6 +7797,25 @@ static Slice<SbGuardPath> sandboxcaches(Engine *e, Arena *a)
     return r;
 }
 
+// WSL's interop, unless [sandbox] services names windows: binfmt hands
+// a Windows program (any file that starts "MZ", a copy in the workspace
+// too) to /init, which asks Windows over /run/WSL's sockets to start it,
+// there and unsandboxed. The guard denies /init, read and run, so it
+// cannot start (Landlock cannot hide a socket by path), and hides
+// /run/WSL, which under bwrap takes the sockets too. wslpath and
+// wslinfo, links to /init, go with it.
+static b32 sandboxwsl(Engine *e, Arena scratch)
+{
+    #ifdef __linux__
+    Str svc = cfgget(e->cfg, "sandbox", "", "services", 0);
+    return !cfghasword(svc, "windows") &&
+           os_stat(e->os, scratch, "/run/WSL").type==STAT_DIR;
+    #else
+    (void)e; (void)scratch;
+    return 0;
+    #endif
+}
+
 // The local services sandboxed programs may not reach, but for those
 // [sandbox] services names: Prospero's own sockets always, and on macOS
 // sshd on localhost. A folder of sockets is also unwritable to them.
@@ -7872,6 +7891,9 @@ static Slice<SbGuardPath> sandboxsockets(Engine *e, Arena *a)
         }
         file(env("WEZTERM_UNIX_SOCKET"));
         dir(at(home, ".local/share/wezterm"));
+    }
+    if (sandboxwsl(e, *a)) {
+        dir("/run/WSL");  // and /init (sandboxwsl)
     }
     return r;
 }
@@ -8263,6 +8285,9 @@ static Str shellguardfile(Session *s, Arena *a)
     for (iz i = 0; c && i < c->keys.len; i++) {
         Str real = realpathof(os, &t, c->keys[i], win);
         bg.keys = push(&t, bg.keys, real.data ? real : c->keys[i]);
+    }
+    if (sandboxwsl(e, t)) {
+        bg.keys = push(&t, bg.keys, Str("/init"));
     }
     bg.planfile = s->planfile;
     if (s->scratch.len) {

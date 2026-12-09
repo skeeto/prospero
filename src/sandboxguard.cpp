@@ -55,7 +55,8 @@ struct SbGuard {
     Str        statereal;   // the state directory
     Str        planfile;    // normalized, absolute; empty: none
     Str        scratchreal; // the session's scratch directory
-    Slice<Str> keys;        // the files of file:PATH secrets, real paths
+    Slice<Str> keys;        // unread and unwritten, real paths: the files
+                            //   of file:PATH secrets, and WSL's /init
 
     // The sandbox's (sandbox.cpp), all real paths
     i32              sandbox;   // SANDBOX_*

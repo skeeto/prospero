@@ -136,7 +136,8 @@ Programs:
   unless `[sandbox] services` names them (`docker`, `tmux`, `display`,
   `editors`), nor on Linux the session bus and the rest of
   `$XDG_RUNTIME_DIR` (`dbus`), through which `systemd-run` would start
-  a program outside; on macOS send no Apple Events, `open` no app, add
+  a program outside, nor in WSL a Windows program, which would run
+  outside the sandbox (`windows`; `wslpath` goes with it); on macOS send no Apple Events, `open` no app, add
   no launchd job, and in Build and Plan, `defaults write` fails;
 - run no sudo, su or other setuid program, in any mode.
 

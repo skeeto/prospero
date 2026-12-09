@@ -4557,6 +4557,51 @@ def sandbox_landlock(t):
         h.close()
 
 
+@scenario(conf={"_tools": {"auto_resume": 0}}, bound=120)
+def sandbox_wsl(t):
+    """Linux in WSL: programs start no Windows program, which would run
+    outside the sandbox, through WSL's interop (binfmt runs /init, which
+    asks Windows over /run/WSL's sockets): not cmd.exe where it is
+    installed, nor a copy in the workspace; under bwrap the sockets are
+    hidden too. With [sandbox] services = windows, cmd.exe runs."""
+    if not os.path.exists("/proc/sys/fs/binfmt_misc/WSLInterop"):
+        raise Skip("not WSL, or no interop")
+    cmd = "/mnt/c/Windows/System32/cmd.exe"
+    probe = subprocess.run([cmd, "/c", "echo", "esc-ok"], capture_output=True,
+                           text=True, timeout=30, cwd="/") if os.path.exists(cmd) else None
+    if not probe or "esc-ok" not in probe.stdout:
+        raise Skip("interop does not run cmd.exe here")
+    q = shlex.quote
+    sock = ("python3 -c 'import socket,glob; s=socket.socket(socket.AF_UNIX); "
+            "s.connect((glob.glob(\"/run/WSL/*_interop\") or [\"/run/WSL/x\"])[0]); "
+            "print(\"sock-ok\")'")
+    base = t.host.read(t.config)  # sbsession adds to it
+    for env in [None, {"PROSPERO_TEST_SANDBOX": "landlock"}]:
+        backend = sblinux(t, env)
+        t.host.write(t.config, base)
+        h, sid, run = sbsession(t, env=env)
+        try:
+            got = run(f"{q(cmd)} /c echo esc-ok; echo rc=$?")
+            t.check("esc-ok" not in got, f"{backend}: cmd.exe ran: {got!r}")
+            got = run(f"cp {q(cmd)} ./c.exe && ./c.exe /c echo esc-ok; echo rc=$?")
+            t.check("esc-ok" not in got, f"{backend}: a copy of cmd.exe ran: {got!r}")
+            if backend == "bwrap":
+                got = run(f"{sock}; echo rc=$?")
+                t.check("rc=0" not in got and "No such file" in got,
+                        f"bwrap: the interop socket: {got!r}")
+        finally:
+            h.close()
+            if os.path.exists(os.path.join(t.work, "c.exe")):
+                os.remove(os.path.join(t.work, "c.exe"))
+        t.host.write(t.config, base)
+        h, sid, run = sbsession(t, extra="services = windows\n", env=env)
+        try:
+            got = run(f"{q(cmd)} /c echo esc-ok; echo rc=$?")
+            t.check("esc-ok" in got, f"{backend}, services = windows: {got!r}")
+        finally:
+            h.close()
+
+
 @scenario(conf={"_tools": {"auto_resume": 0}}, bound=60)
 def sandbox_nostart(t):
     """Linux: a bwrap that ends before the run inside it starts leaves
