@@ -6729,6 +6729,20 @@ def sc_web_flow(model, n, req):
         "Done reading."])
 
 
+def sc_web_answer(model, n, req):
+    # A question naming one URL, which the user answers with another, bare
+    # (#144); then both are read, only the user's allowed
+    d = "https://docs.example.com/{nonce}"
+    asked = [{"question": "Fetch https://made.example.com/{nonce}/up?".format(
+                  nonce=web_nonce(model)),
+              "header": "URL", "options": ["Yes", "No"]}]
+    yield from web_steps(model, n, req, [
+        lambda nonce, _: ("ask_user", {"questions": asked}),
+        web_fetch("https://docs.example.com/{nonce}/page"),
+        web_fetch("https://made.example.com/{nonce}/up"),
+        "Done reading."])
+
+
 def web_read_kept(nonce, results):
     """read the PDF the last web_fetch kept, if it kept one."""
     m = re.search(r"The PDF is kept at (\S+): read", results[-1] if results else "")

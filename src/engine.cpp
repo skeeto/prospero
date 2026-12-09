@@ -6066,6 +6066,17 @@ static void questionresolve(Session *s, Arena scratch, b32 allow, i32 by,
     }
     Str text = questiontext(&scratch, args.questions, qa, allow, by, note,
                             s->steers.len > 0);
+    // The user's own words, the agent's questions not among them, show the
+    // session the URLs they hold (webnotetool counts none of the text, which
+    // has the agent's own). host.tld forms count, as in a prompt (#144).
+    Slice<Str> urls = weburls(&scratch, note, 1);
+    for (iz i = 0; allow && qa && i < qa->a.len; i++) {
+        Slice<Str> more = weburls(&scratch, qa->a[i].text, 1);
+        for (iz k = 0; k < more.len; k++) {
+            urls = push(&scratch, urls, more[k]);
+        }
+    }
+    s->callurls = urls;
     toolend(s, scratch, allow ? Str("ok") : Str("denied"), text, 0, 0, {}, 0);
 }
 

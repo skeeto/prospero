@@ -17994,6 +17994,32 @@ FENCE = re.compile(r"--- begin web content ([a-z0-9]{8}) ---\n(.*)\n--- end web 
 
 
 @scenario(bound=20)
+def web_answer(t):
+    """A URL the user types as an answer to ask_user, bare as host.tld, may
+    be read; one only in the agent's question may not (#144)."""
+    webconf(t, ask="false")
+    h = t.headless(env=webenv(t))
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake", attended=1)["sid"]
+        h.send("prompt", sid=sid, text="Go.")
+        ask = h.wait(lambda e: e.get("ev") == "ask" and e.get("sid") == sid)
+        r = h.call("answer", sid=sid, req=ask["req"], decision="allow",
+                   answers=[{"text": f"docs.example.com/{t.nonce}/page"}])
+        t.check(r.get("ok") == 1, f"answered: {r}")
+        ended(h, sid, 1)
+        ends = h.all("tool.end", sid)
+        st = [e["status"] for e in ends]
+        t.check(st == ["ok", "ok", "error"], f"statuses {st}")
+        t.check("Widgets turn at 42 rpm." in ends[1]["text"], f"read {ends[1]['text']!r}")
+        t.check("did not appear earlier" in ends[2]["text"], f"made up {ends[2]['text']!r}")
+        t.check(ends[0].get("urls") == [f"https://docs.example.com/{t.nonce}/page"],
+                f"recorded {ends[0]}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=20)
 def perms_webask(t):
     """The Permissions pane's offers say whether [web] ask lets searches
     and page reads go unasked, which no grant shows (#68)."""
