@@ -149,6 +149,8 @@ static void testcfgschema(Test *t)
         {"ui", "notify", "none", CFG_OK, 0},
         {"ui", "notify", "done bell", CFG_ODD, 0},
         {"ui", "notify", "allow done -done", CFG_OK, 1},
+        {"sandbox", "services", "docker, windows", CFG_OK, 0},
+        {"sandbox", "services", "windows wsl", CFG_ODD, 0},
     };
     for (iz i = 0; i < countof(judge); i++) {
         CfgKey *k = cfgkey(judge[i].kind, judge[i].key);

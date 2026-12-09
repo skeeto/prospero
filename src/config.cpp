@@ -529,11 +529,12 @@ static CfgKey cfgschema[] = {
     {"sandbox", "writable", CFG_PATHS, "", {}, {}, "sandbox",
      "More directories that sandboxed programs may write in Build and "
      "Plan mode, such as a cache, separated by ;"},
-    {"sandbox", "services", CFG_LIST, "", {}, "docker tmux display editors dbus", "sandbox",
+    {"sandbox", "services", CFG_LIST, "", {}, "docker tmux display editors dbus windows",
+     "sandbox",
      "Local services that sandboxed programs may reach, hidden otherwise: "
      "docker (and colima, lima, orbstack, podman), tmux (and screen, "
      "zellij), display (X11, Wayland), editors (their remote control), "
-     "dbus (Linux's session bus)"},
+     "dbus (Linux's session bus), windows (WSL's interop: Windows programs)"},
     {"sandbox", "bwrap", CFG_PATHS, "", {}, {}, "sandbox",
      "Linux: the bubblewrap program, if not /usr/bin/bwrap; it and its "
      "folders must be root's and writable by no one else"},
