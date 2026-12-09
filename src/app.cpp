@@ -275,6 +275,8 @@ enum : i32 {
     RECT_SHELLBTN,   // the session bar's toggles
     RECT_TOOLSBTN,
     RECT_THINKBTN,
+    RECT_BRIEFBTN,   //   and Messages only
+    RECT_RUNLINE,    // a run's line, messages only: the latest drawn
     RECT_FINDFIELD,  // the find bar's field
     RECT_FINDNEXT,   // and its next arrow
     RECT_GAUGE,      // the context gauge

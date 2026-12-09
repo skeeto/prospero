@@ -566,6 +566,9 @@ struct ViewMsg {
                           //   (streaming: its last delta): epoch ms,
                           //   0 if not known
     i64       worked;     // the agent's last of a turn: the turn's work, ms
+    i32       run;        // messages only: the first row of the run of
+                          //   work it is in, plus one, 0 if none (briefruns)
+    b32       runopen;    //   and on that first row: the run shown
     Str       label;      // the header, if not the role's name
     Str       from;       // a message's sender, a session's id, or the
                           // endpoint's URL of a mark of a model, or the
@@ -648,6 +651,8 @@ struct View {
                                 //   folded, every tool row or reasoning
     b32             showtools;  //   open, whatever the mode
     b32             showthink;
+    b32             brief;      //   and messages only: each turn's work one
+    f32             runh;       //   line, this tall with its gap (briefruns)
     f32             peekh;      // a tail's window, as tall as [ui] tail_lines
     i64             holdnext;   // the first waiting fold's moment, 0 if none
     i64             evts;       // the record being applied's time, epoch ms
@@ -976,7 +981,208 @@ static void endstream(View *v)
 static b32 msghidden(View *v, ViewMsg *m)
 {
     return m->cuts>0 ||
-           (m->role==VIEW_THINK && v->thinking==THINK_HIDE && !v->showthink);
+           (m->role==VIEW_THINK && v->thinking==THINK_HIDE && !v->showthink) ||
+           (v->brief && m->run>0 && m->run<=v->msgs.len && !v->msgs[m->run-1].runopen);
+}
+
+// Messages only (the session's toggle, #142): what shows is the
+// conversation, the user's messages and the agent's answers, and each
+// turn's work between them, as claude.ai shows it, is a run drawn as one
+// line that opens in place: its tool calls, reasoning, the agent's
+// messages along the way, notes, and asks once answered. A question, a
+// plan, an ask still waiting, a turn's error, marks and cards show.
+
+// Whether a row that is no message of the conversation shows anyway.
+static b32 briefkeeps(ViewMsg *m)
+{
+    switch (m->role) {
+    case VIEW_TOOL:
+    case VIEW_THINK:
+        return 0;
+    case VIEW_ASK:
+        return m->tool->answer==VASK_PENDING || m->tool->qs.len ||
+               m->tool->kind=="question" || startswith(m->tool->kind, "plan");
+    case VIEW_NOTE:
+        // How a turn ended, when not by itself, with Continue below it
+        return m->label=="Error" || m->label=="Turn ended" || m->label=="Side chat";
+    }
+    return 1;
+}
+
+// Find the runs anew (msg.run): an agent's message is a turn's answer,
+// shown, when no more work follows it before the user's next message (a
+// call or more reasoning after it makes it one along the way, and while
+// it streams it is the answer so far). Rows rewound away belong to none
+// and part none.
+static void briefruns(View *v)
+{
+    b32 after = 0;  // work follows, before the user's next message
+    for (iz i = v->msgs.len-1; i >= 0; i--) {
+        ViewMsg *m = &v->msgs[i];
+        if (m->cuts > 0) {
+            m->run = -2;
+            continue;
+        }
+        switch (m->role) {
+        case VIEW_USER:
+            m->run = -1;
+            after  = 0;
+            break;
+        case VIEW_ASSISTANT:
+            m->run = after ? 1 : -1;
+            after  = 1;
+            break;
+        case VIEW_TOOL:
+        case VIEW_THINK:
+        case VIEW_ASK:
+            m->run = briefkeeps(m) ? -1 : 1;
+            after  = 1;
+            break;
+        default:
+            m->run = briefkeeps(m) ? -1 : 1;
+        }
+    }
+    i32 cur = 0;
+    for (iz i = 0; i < v->msgs.len; i++) {
+        ViewMsg *m = &v->msgs[i];
+        if (m->run == -2) {
+            m->run = 0;
+        } else if (m->run == 1) {
+            cur    = cur ? cur : (i32)i + 1;
+            m->run = cur;
+        } else {
+            m->run = cur = 0;
+        }
+    }
+}
+
+// Whether message i begins a run, which draws its line above it.
+static b32 runhead(View *v, iz i)
+{
+    return v->brief && v->msgs[i].run==i+1;
+}
+
+// Messages only, or everything, for the session: the place stays.
+// Returns whether anything changed.
+static b32 viewbrief(View *v, b32 on)
+{
+    if (v->brief == on) {
+        return 0;
+    }
+    v->brief     = on;
+    v->topsdirty = 1;
+    v->foldkeep  = 1;
+    return 1;
+}
+
+// Open or close the run that message i begins.
+static void togglerun(View *v, i32 i)
+{
+    v->msgs[i].runopen ^= 1;
+    v->topsdirty = 1;
+    v->foldkeep  = 1;
+}
+
+static void printsecs(Buf *, i64);
+
+// A run's line: what its work came to, in counts, the files it edited,
+// how long it took, and while it is the work going on, what runs now.
+static Str runsummary(Arena *a, View *v, i32 head)
+{
+    i32  calls = 0, failed = 0, says = 0, thinks = 0;
+    i64  beg = 0, end = 0;
+    Str  names[3] = {};
+    i32  nnames = 0, more = 0;
+    Str  now = {};
+    iz   i = head;
+    for (; i<v->msgs.len && (v->msgs[i].run==head+1 || v->msgs[i].cuts); i++) {
+        ViewMsg *m = &v->msgs[i];
+        if (m->cuts) {
+            continue;
+        }
+        i64 t0 = m->ts, t1 = m->ts;
+        switch (m->role) {
+        case VIEW_TOOL: {
+            ViewTool *t = m->tool;
+            calls++;
+            failed += t->status==VTOOL_ERROR || t->status==VTOOL_TIMEOUT;
+            t0 = t->start;
+            t1 = t->ended ? t->start + t->ms : t->start;
+            if (!t->ended && t->status!=VTOOL_BACKGROUND) {
+                now = t->summary.len ? concat(a, concat(a, t->name, ": "), utf8head(t->summary, 60))
+                                     : t->name;
+            }
+            if ((t->name=="edit" || t->name=="write") && t->status==VTOOL_OK &&
+                    t->file.path.len) {
+                Str p = t->file.path;
+                iz  k = p.len;
+                for (; k>0 && p[k-1]!='/' && p[k-1]!='\\'; k--) {}
+                Str base = cuthead(p, k);
+                b32 seen = 0;
+                for (i32 n = 0; n < nnames; n++) {
+                    seen |= names[n] == base;
+                }
+                if (!seen && nnames<countof(names)) {
+                    names[nnames++] = base;
+                } else if (!seen) {
+                    more++;  // perhaps one already counted: a guess
+                }
+            }
+        } break;
+        case VIEW_THINK:
+            thinks++;
+            t0 = m->ts0;
+            t1 = m->ts1;
+            now = m->prov ? Str("thinking\xe2\x80\xa6") : now;
+            break;
+        case VIEW_ASSISTANT:
+            says++;
+            now = m->prov ? Str("writing\xe2\x80\xa6") : now;
+            break;
+        }
+        beg = t0 && (!beg || t0<beg) ? t0 : beg;
+        end = t1>end ? t1 : end;
+    }
+    b32 live = v->busy && i==v->msgs.len;  // the work going on
+    Buf b(a, 256);
+    if (calls) {
+        print(&b, (i64)calls);
+        print(&b, calls==1 ? Str(" tool call") : Str(" tool calls"));
+        if (failed) {
+            print(&b, ", ");
+            print(&b, (i64)failed);
+            print(&b, " failed");
+        }
+    }
+    if (says) {
+        print(&b, b.len ? Str(", ") : Str(""));
+        print(&b, (i64)says);
+        print(&b, says==1 ? Str(" message") : Str(" messages"));
+    }
+    if (!calls && !says && thinks) {
+        print(&b, "Reasoning");
+    } else if (!b.len) {
+        print(&b, "Notes");
+    }
+    if (nnames) {
+        print(&b, " \xc2\xb7 edited ");
+        for (i32 n = 0; n < nnames; n++) {
+            print(&b, n ? Str(", ") : Str(""));
+            print(&b, names[n]);
+        }
+        if (more) {
+            print(&b, " +");
+            print(&b, (i64)more);
+        }
+    }
+    if (live && now.len) {
+        print(&b, " \xc2\xb7 now ");
+        print(&b, now);
+    } else if (!live && beg && end-beg>=1000) {
+        print(&b, " \xc2\xb7 ");
+        printsecs(&b, (end - beg + 500)/1000);
+    }
+    return finish(&b);
 }
 
 // Whether a tool row folds by its kind and outcome (tools = auto): reads,
@@ -3266,6 +3472,7 @@ static b32 viewrecord(View *v, Arena scratch, EvRec *r)
             if (k->role==VIEW_ASK && k->tool->call==call && k->tool->answer==VASK_PENDING) {
                 k->tool->answer = VASK_DENIED;
                 k->tool->by     = "interrupted";
+                v->topsdirty = 1;  // shown no longer, with messages only
                 if (k->tool->qs.len) {
                     settext(v, k, questionsummary(&scratch, k->tool), 0);
                 }
@@ -4045,6 +4252,7 @@ static void viewstopped(View *v)
         if (m->role==VIEW_ASK && t->answer==VASK_PENDING) {
             t->answer = VASK_DENIED;
             t->by     = "stopped";
+            v->topsdirty = 1;  // shown no longer, with messages only
             m->ver++;
         } else if (m->role==VIEW_TOOL && !m->prov &&
                    (t->status==VTOOL_CALLED || t->status==VTOOL_ASKING ||
@@ -4302,6 +4510,9 @@ static f32 estimate(ViewMsg *m, f32 width, f32 charw, f32 lineh, f32 peekh)
 static f64 viewtops(View *v, f32 width, f32 charw, f32 lineh)
 {
     if (v->topsdirty) {
+        if (v->brief) {
+            briefruns(v);
+        }
         f64 y = 0;
         for (iz i = 0; i < v->msgs.len; i++) {
             ViewMsg *m = &v->msgs[i];
@@ -4309,6 +4520,7 @@ static f64 viewtops(View *v, f32 width, f32 charw, f32 lineh)
                 m->measured = 0;
                 m->h = estimate(m, width, charw, lineh, peekwin(v, m));
             }
+            y += runhead(v, i) ? v->runh : 0;  // its run's line above it
             m->top = y;
             if (!msghidden(v, m)) {
                 y += v->extra + m->h + msgfoot(v, m) + v->gap;
@@ -4317,7 +4529,11 @@ static f64 viewtops(View *v, f32 width, f32 charw, f32 lineh)
         v->topsdirty = 0;
     }
     iz i = v->msgs.len - 1;
-    for (; i>=0 && msghidden(v, &v->msgs[i]); i--) {}
+    for (; i>=0 && msghidden(v, &v->msgs[i]); i--) {
+        if (runhead(v, i)) {
+            return v->msgs[i].top - v->gap;  // a closed run's line, last
+        }
+    }
     if (i < 0) {
         return 0;
     }
@@ -4328,6 +4544,21 @@ static f64 viewtops(View *v, f32 width, f32 charw, f32 lineh)
 // The message at y: the last whose top is at or above it. A hidden one
 // shares its top with the next, so only a run of them at the end could
 // be last: then the one shown before them, or after if none, or -1.
+// The last message whose top is at or above y, hidden or not, else 0.
+static i32 viewfindraw(View *v, f64 y)
+{
+    iz lo = 0, hi = v->msgs.len;
+    while (hi-lo > 1) {
+        iz mid = lo + (hi - lo)/2;
+        if (v->msgs[mid].top <= y) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    return (i32)lo;
+}
+
 static i32 viewfind(View *v, f64 y)
 {
     iz lo = 0, hi = v->msgs.len;
@@ -4805,9 +5036,15 @@ static Str copysel(View *v, Arena *perm, i32 how)
     if (!v->sel.active || poseq(r.beg, r.end)) {
         return {};
     }
+    // What shows: none of a hidden row (rewound away, hidden reasoning,
+    // a closed run's work with messages only)
     Buf b(perm, 1<<12);
+    b32 any = 0;
     for (i32 i = r.beg.msg; i<=r.end.msg && i<v->msgs.len; i++) {
         ViewMsg *m = &v->msgs[i];
+        if (msghidden(v, m)) {
+            continue;
+        }
         i32  s = i==r.beg.msg ? r.beg.off : 0;
         i32  e = i==r.end.msg ? r.end.off : (i32)m->text.len;
         if (m->lines) {
@@ -4818,9 +5055,10 @@ static Str copysel(View *v, Arena *perm, i32 how)
             print(&b, span(m->text.data+s, m->text.data+e));
             continue;
         }
-        if (i > r.beg.msg) {
+        if (any) {
             print(&b, "\n\n");
         }
+        any = 1;
         Doc *d = msgdoc(v, i);
         // Within its text now: a running command's output, or a plan
         // read again, may have replaced it with a shorter one

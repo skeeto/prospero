@@ -1034,6 +1034,21 @@ static b32 sessionthink(Gui *g)
     return g->sess && g->sess->view && g->sess->view->showthink;
 }
 
+// Messages only (#142): each turn's work one line, for this session
+// alone, a view to find one's way in a long session, not a setting.
+static void setsessionbrief(Gui *g, GuiSession *s, b32 on)
+{
+    s = s ? s : g->sess;
+    if (s && s->view && viewbrief(s->view, on)) {
+        scheddirty(&g->sched);
+    }
+}
+
+static b32 sessionbrief(Gui *g)
+{
+    return g->sess && g->sess->view && g->sess->view->brief;
+}
+
 // Find in the transcript (Cmd/Ctrl+F, and Edit > Find): the find bar
 // opens over the transcript with its field focused, its text selected.
 static void gui_find_open(Gui *g)
@@ -3801,6 +3816,7 @@ static char const *shortcutname(Gui *g, i32 which)
     case 0: return g->mac ? "Cmd+Shift+T" : "Ctrl+Shift+T";
     case 1: return g->mac ? "Cmd+Shift+R" : "Ctrl+Shift+R";
     case 2: return g->mac ? "Cmd+Shift+S" : "Ctrl+Shift+S";
+    case 3: return g->mac ? "Cmd+Shift+M" : "Ctrl+Shift+M";
     }
     return g->mac ? "Cmd+F" : "Ctrl+F";
 }
@@ -4335,7 +4351,8 @@ static void drawsessbar(Gui *g)
     char const *sl    = ICON_SHELL;      // Shell output
     char const *tl    = ICON_TOOLS;      // Tool output
     char const *rl    = ICON_LIGHTBULB;  // Reasoning
-    f32         rest  = (gw>0 ? gw + gap : 0) + 5*iconw() + 5*gap;
+    char const *ml    = ICON_FOLD;       // Messages only
+    f32         rest  = (gw>0 ? gw + gap : 0) + 6*iconw() + 6*gap;
     b32         lead  = 0;  // something on the line before the branch
     f32         right = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x - rest;
     if (sessparent(s).len || sessside(s).len) {
@@ -4423,6 +4440,16 @@ static void drawsessbar(Gui *g)
             "fold it again as the settings say (%s)",
             v->showthink ? "on, all of it shown" : "off, as the settings say",
             shortcutname(g, 1));
+    ImGui::SameLine();
+    if (togglebutton(g, ml, v->brief)) {
+        setsessionbrief(g, s, !v->brief);
+    }
+    itemrect(g, RECT_BRIEFBTN);
+    itemtip("Messages only: %s\n\nShow only the conversation in this session: "
+            "each turn's work, its tool calls, reasoning and the agent's messages "
+            "along the way, as one line between the prompt and the answer, which "
+            "a click opens (%s)",
+            v->brief ? "on" : "off, everything shows", shortcutname(g, 3));
     // Apart from the toggles of what the transcript shows: the
     // Permissions pane, shown and hidden as the branch shows Changes
     ImGui::SameLine(0, 2*gap);
@@ -6466,6 +6493,42 @@ static void foldflash(Gui *g, View *v, i32 i, f32 y)
     g->flashy    = y;
 }
 
+// A run's line, messages only (#142): what a turn's work came to,
+// above its first row, which opens it in place or closes it again.
+static void drawrunline(Gui *g, View *v, i32 i, ImVec2 wpos, f32 scrolly, f32 width, f32 pad)
+{
+    f32         sc   = g->scale;
+    ViewMsg    *m    = &v->msgs[i];
+    ImDrawList *dl   = ImGui::GetWindowDrawList();
+    f32         y    = wpos.y + (f32)(m->top - v->runh - scrolly);
+    f32         x    = wpos.x + pad;
+    ImVec2      box0 = v2(wpos.x+pad/4, y);
+    ImVec2      box1 = v2(wpos.x+pad*1.5f+width, y+v->extra);
+    Arena       a    = g->frame;
+    b32         open = m->runopen;
+    dl->AddRectFilled(box0, box1, g->pal->toolbg, 4*sc);
+    dl->AddRectFilled(box0, v2(box0.x+3*sc, box1.y), fade(g->pal->dim, 0.5f));
+    Pen p = {dl, &g->fonts, x, y + pad/4, x + width, smallsize(&g->fonts)};
+    pen(&p, open ? Str("Work, shown") : Str("Work"), STYLE_BOLD, g->pal->dim);
+    pen(&p, "  ", 0, g->pal->dim);
+    pen(&p, runsummary(&a, v, i), 0, g->pal->dim);
+    ImGui::PushID(i);
+    ImGui::SetCursorScreenPos(v2(wpos.x, y));
+    b32 go = ImGui::InvisibleButton("##run", v2(x - wpos.x + width, v->extra));
+    axname(g, concat(&a, "Work: ", runsummary(&a, v, i)));
+    axexpanded(g, open);
+    itemrect(g, RECT_RUNLINE);
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        dl->AddRect(box0, box1, fade(g->pal->active, 0.5f), 4*sc, sc);
+        itemtip(open ? "Hide this work again" : "Show this work: its tool calls, reasoning and messages");
+    }
+    if (go) {
+        togglerun(v, i);
+    }
+    ImGui::PopID();
+}
+
 static void drawtranscript(Gui *g)
 {
     GuiSession *gs = g->sess ? g->sess : &g->nosession;
@@ -6544,6 +6607,10 @@ static void drawtranscript(Gui *g)
     v->foot  = foot;
     v->head  = head;
     v->gap   = 6*sc;
+    if (v->runh != extra + v->gap) {
+        v->topsdirty = 1;
+    }
+    v->runh  = extra + v->gap;  // a run's line, as a folded row
     viewpeekh(v, (f32)(g->taillines ? g->taillines : 8) * fm.lineh);
     {
         // Folds the view made by itself fold once their moment passes
@@ -6684,6 +6751,12 @@ static void drawtranscript(Gui *g)
         f64      ext = msghidden(v, m) ? 0 : v->extra + m->h + msgfoot(v, m);
         anchor   = v->keepmsg;
         anchordy = v->keepdy>ext ? 0 : v->keepdy;
+        if (msghidden(v, m) && v->brief && m->run>0 && m->run<=v->msgs.len) {
+            // Gone into a run (messages only): its line there instead
+            anchor   = m->run - 1;
+            anchordy = anchor==v->keepmsg && v->keepdy<0 ? v->keepdy : -v->runh;
+            m        = &v->msgs[anchor];
+        }
         scrolly  = (f32)(m->top + anchordy);
     }
 
@@ -6763,6 +6836,16 @@ static void drawtranscript(Gui *g)
     v->keepy   = want;
     v->keepmsg = viewfind(v, want);
     v->keepdy  = v->keepmsg>=0 ? want - v->msgs[v->keepmsg].top : 0;
+    for (i32 k = v->keepmsg+1; v->keepmsg>=0 && k<v->msgs.len; k++) {
+        // On a run's line, above its first row: the place is that row's
+        if (runhead(v, k) && want>=v->msgs[k].top-v->runh) {
+            v->keepmsg = k;
+            v->keepdy  = want - v->msgs[k].top;
+            break;
+        } else if (!msghidden(v, &v->msgs[k])) {
+            break;
+        }
+    }
 
     ImGui::SetNextWindowContentSize(v2(0, (f32)(total + pad + v->slack)));
     if ((f32)want != scroll0) {
@@ -6824,8 +6907,8 @@ static void drawtranscript(Gui *g)
     ImDrawListSplitter *sp    = &g->splitter;
     Range               sel   = selrange(&v->sel);
     i64                 nowms = os_time(g->os);
-    i32                 d0    = viewfind(v, scrolly);
-    i32                 d1    = viewfind(v, scrolly + winh);
+    i32                 d0    = viewfindraw(v, scrolly);
+    i32                 d1    = viewfindraw(v, scrolly + winh + v->runh);
     i32                 lastask = -1;
     for (iz i = v->msgs.len-1; i >= 0; i--) {
         if (v->msgs[i].role==VIEW_ASK && v->msgs[i].tool->answer==VASK_PENDING) {
@@ -6853,9 +6936,12 @@ static void drawtranscript(Gui *g)
     g->bgshown     = 0;
     g->stopshown   = 0;
     sp->Split(dl, CH_COUNT);
-    for (i32 i = d0; i>=0 && i <= d1; i++) {
+    for (i32 i = d0; i>=0 && i <= d1 && i<v->msgs.len; i++) {
+        if (runhead(v, i)) {
+            drawrunline(g, v, i, wpos, scrolly, width, pad);
+        }
         if (msghidden(v, &v->msgs[i])) {
-            continue;  // reasoning, with thinking = hide
+            continue;  // reasoning, with thinking = hide, or a run's work
         }
         ViewMsg   *m     = &v->msgs[i];
         MsgLayout *ml    = msglayout(v, i, &g->measure, width, sc);
@@ -19377,6 +19463,9 @@ static void menukeys(Gui *g)
     if (ImGui::Shortcut(ctrl|ImGuiMod_Shift|ImGuiKey_R, keep)) {
         setsessionthink(g, 0, !sessionthink(g));
     }
+    if (ImGui::Shortcut(ctrl|ImGuiMod_Shift|ImGuiKey_M, keep)) {
+        setsessionbrief(g, 0, !sessionbrief(g));
+    }
     // Layouts by number, as the View menu's Layout lists them
     for (i32 n = 0; n < 9; n++) {
         if (ImGui::Shortcut(ctrl|(ImGuiKey)(ImGuiKey_1 + n), glob)) {
@@ -20101,6 +20190,9 @@ static void drawmenubar(Gui *g)
         }
         if (ImGui::MenuItem("Expand thinking", shortcutname(g, 1), sessionthink(g), has)) {
             setsessionthink(g, 0, !sessionthink(g));
+        }
+        if (ImGui::MenuItem("Messages only", shortcutname(g, 3), sessionbrief(g), has)) {
+            setsessionbrief(g, 0, !sessionbrief(g));
         }
         ImGui::Separator();
         if (ImGui::BeginMenu("Theme")) {

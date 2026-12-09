@@ -75,6 +75,7 @@ static Str fontemoji()   { return {(u8 *)emojittf, countof(emojittf)}; }
 #define ICON_DISCARD    "\xee\xab\xa2"  // U+EAE2
 #define ICON_EXTERNAL   "\xee\xac\x94"  // U+EB14, link-external
 #define ICON_LIGHTBULB  "\xee\xa9\xa1"  // U+EA61
+#define ICON_FOLD       "\xee\xab\xb5"  // U+EAF5
 #define ICON_INFO       "\xee\xa9\xb4"  // U+EA74
 #define ICON_CLOSE      "\xee\xa9\xb6"  // U+EA76
 #define ICON_FILE       "\xee\xa9\xbb"  // U+EA7B

@@ -2047,6 +2047,78 @@ static void test_viewwork(Test *t)
            "12000/3000/5000/400/22000/20000/0/3010/405/2300/3 A0 A30000 A4000");
 }
 
+// Messages only (#142): each row's letter, ^ where a run begins, h hidden.
+static Str briefshow(Arena *a, View *v)
+{
+    viewtops(v, 400, 8, 16);
+    Buf b(a, 64);
+    static char const roles[] = "UATXNKCRM";
+    for (iz i = 0; i < v->msgs.len; i++) {
+        print(&b, i ? Str(" ") : Str(""));
+        putbyte(&b, (u8)roles[v->msgs[i].role]);
+        print(&b, runhead(v, i) ? Str("^") : Str(""));
+        print(&b, msghidden(v, &v->msgs[i]) ? Str("h") : Str(""));
+    }
+    return finish(&b);
+}
+
+static void test_viewbrief(Test *t)
+{
+    Arena perm = t->perm;
+    Str recs[] = {
+        R"({"sid":"s","seq":1,"ts":0,"ev":"user","text":"go"})",
+        R"({"sid":"s","seq":2,"ts":0,"ev":"turn","n":1})",
+        R"({"sid":"s","seq":3,"ts":3000,"ev":"assistant","turn":1,"attempt":1,)"
+        R"("blocks":[{"t":"think","text":"hmm"},{"t":"text","text":"Looking."},)"
+        R"({"t":"call","id":"c1","name":"write","args":"{\"path\":\"src/a.c\",\"content\":\"x\"}"}]})",
+        R"({"sid":"s","seq":4,"ts":4000,"ev":"tool.end","call":"c1","status":"ok","text":"ok"})",
+        R"({"sid":"s","seq":5,"ts":5000,"ev":"assistant","turn":1,"attempt":1,)"
+        R"("blocks":[{"t":"text","text":"Done."}]})",
+        R"({"sid":"s","seq":6,"ts":5000,"ev":"turn.end","turn":1,"why":"done"})",
+        R"({"sid":"s","seq":7,"ts":6000,"ev":"user","text":"again"})",
+        R"({"sid":"s","seq":8,"ts":6000,"ev":"turn","n":2})",
+        R"({"sid":"s","seq":9,"ts":7000,"ev":"assistant","turn":2,"attempt":1,)"
+        R"("blocks":[{"t":"text","text":"Again."}]})",
+        R"({"sid":"s","seq":10,"ts":7000,"ev":"turn.end","turn":2,"why":"done"})",
+    };
+    Arena a = perm;
+    View *v = testview(&a);
+    for (Str r : recs) {
+        apply(v, a, r);
+    }
+    expect(t, "brief.off", briefshow(&a, v), "U T A X A U A");
+
+    // The first turn's work, reasoning, a message along the way and a
+    // call, is one run; the second turn has none
+    viewbrief(v, 1);
+    expect(t, "brief.on", briefshow(&a, v), "U T^h Ah Xh A U A");
+    expect(t, "brief.summary", runsummary(&a, v, 1), "1 tool call, 1 message \xc2\xb7 edited a.c");
+
+    // Copy takes what shows
+    selall(v);
+    expect(t, "brief.copy", copysel(v, &a, COPY_TEXT), "go\n\nDone.\n\nagain\n\nAgain.");
+
+    // Opened in place, then closed
+    togglerun(v, 1);
+    expect(t, "brief.open", briefshow(&a, v), "U T^ A X A U A");
+    togglerun(v, 1);
+    expect(t, "brief.closed", briefshow(&a, v), "U T^h Ah Xh A U A");
+
+    // A third turn at work: its reasoning is the run, the line says so
+    apply(v, a, R"({"sid":"s","seq":11,"ts":8000,"ev":"user","text":"more"})");
+    apply(v, a, R"({"sid":"s","seq":12,"ts":8000,"ev":"turn","n":3})");
+    apply(v, a, R"({"sid":"s","ts":9000,"ev":"delta","turn":3,"attempt":1,"kind":"think","text":"so"})");
+    expect(t, "brief.live", briefshow(&a, v), "U T^h Ah Xh A U A U T^h");
+    expect(t, "brief.livesum", runsummary(&a, v, 8), "Reasoning \xc2\xb7 now thinking\xe2\x80\xa6");
+
+    // Its answer streams: shown, the reasoning before it a run
+    apply(v, a, R"({"sid":"s","ts":9500,"ev":"delta","turn":3,"attempt":1,"kind":"text","text":"Here"})");
+    expect(t, "brief.answer", briefshow(&a, v), "U T^h Ah Xh A U A U T^h A");
+
+    viewbrief(v, 0);
+    expect(t, "brief.back", briefshow(&a, v), "U T A X A U A U T A");
+}
+
 // An agent message's time: its last delta while it streams, through a
 // call's arguments streaming after it, then its record's on commit.
 static void test_viewmsgtime(Test *t)
@@ -2302,7 +2374,8 @@ static void test_viewthinking(Test *t)
         expect(t, "thinking.findnext", istr(&a, viewfind(v, 22)), "2");
         expect(t, "thinking.findprev", istr(&a, viewfind(v, 5)), "0");
         selset(v, 0, 0, 2, 2);
-        expect(t, "thinking.copy", copysel(v, &a, COPY_TEXT), "hi\n\nHm, caf\xc3\xa9 ok\n\nHi");
+        // Copy takes what shows: no hidden reasoning (#142)
+        expect(t, "thinking.copy", copysel(v, &a, COPY_TEXT), "hi\n\nHi");
     }
 }
 
