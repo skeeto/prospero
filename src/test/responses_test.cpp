@@ -519,6 +519,9 @@ static void test_responses(Test *t)
         expect(t, "cg.listpath", eplistpath(EP_CHATGPT), "models?client_version=1.0.0");
         expect(t, "cg.form", mcpauthform(a, &x, "grant_type=refresh_token"),
                "grant_type=refresh_token&client_id=app_EMoamEEZ73f0CkXaXp7hrann");
+        x.client = copilotclient;
+        expect(t, "cp.form", mcpauthform(a, &x, "grant_type=refresh_token&refresh_token=ghr_1"),
+               "grant_type=refresh_token&refresh_token=ghr_1&client_id=Ov23lion1hTLsXGBOJAZ");
     }
     // Copilot: its listing, each model's format, and its URLs
     {

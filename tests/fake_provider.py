@@ -108,7 +108,7 @@ class State:
         self.cg = {"n": 0, "codes": {}, "access": set(), "refresh": set(),
                    "log": []}  # ChatGPT's sign-in and backend
         self.cp = {"n": 0, "devices": {}, "approved": set(), "tokens": {},
-                   "log": []}  # GitHub's device flow and Copilot's API
+                   "refresh": {}, "log": []}  # GitHub's device flow and Copilot's API
         self.stop = threading.Event()
 
     def register(self, model, **listing):
@@ -7414,10 +7414,14 @@ def cp_get(handler, url, path):
 def cp_post(handler, path, raw):
     """POST /copilot-gh/...: the device flow; else None, a model call at
     /copilot/ checked and logged, with the path it is served as."""
-    try:
-        body = json.loads(raw) if raw else {}
-    except ValueError:
-        body = {}
+    ctype = handler.headers.get("Content-Type", "")
+    if ctype.startswith("application/x-www-form-urlencoded"):
+        body = dict(urllib.parse.parse_qsl(raw.decode())) if raw else {}
+    else:
+        try:
+            body = json.loads(raw) if raw else {}
+        except ValueError:
+            body = {}
     if path == "/copilot-gh/login/device/code":
         if body.get("client_id") not in (CP_CLIENT, CP_OTHER, CP_UNLICENSED):
             cp_log({"_device": path, **body})
@@ -7435,6 +7439,30 @@ def cp_post(handler, path, raw):
                                 "interval": 0, "expires_in": 900})
         return None
     if path == "/copilot-gh/login/oauth/access_token":
+        if body.get("grant_type") == "refresh_token":
+            cp_log({"_refresh": path, **body})
+            rt = body.get("refresh_token", "")
+            with STATE.lock:
+                client = STATE.cp["refresh"].pop(rt, None)
+                if client and body.get("client_id") == client:
+                    STATE.cp["n"] += 1
+                    n = STATE.cp["n"]
+                    tok = f"ghu_r{n}"
+                    nrt = f"ghr_r{n}"
+                    STATE.cp["tokens"][tok] = client
+                    STATE.cp["refresh"][nrt] = client
+                else:
+                    tok = nrt = None
+            if not tok:
+                # GitHub may return bad_refresh_token with HTTP 200
+                handler.send_json(200, {"error": "bad_refresh_token",
+                                        "error_description": "The refresh token is invalid."})
+            else:
+                handler.send_json(200, {"access_token": tok, "expires_in": 28800,
+                                        "refresh_token": nrt,
+                                        "refresh_token_expires_in": 15897600,
+                                        "token_type": "bearer", "scope": "read:user"})
+            return None
         cp_log({"_poll": path, **body})
         with STATE.lock:
             d = STATE.cp["devices"].get(body.get("device_code"))
@@ -7449,10 +7477,14 @@ def cp_post(handler, path, raw):
             handler.send_json(200, {"error": "authorization_pending"})
         else:
             tok = f"gho_{body['device_code']}"
+            rt = f"ghr_{body['device_code']}"
             with STATE.lock:
                 STATE.cp["tokens"][tok] = d["client"]
-            handler.send_json(200, {"access_token": tok, "token_type": "bearer",
-                                    "scope": "read:user"})
+                STATE.cp["refresh"][rt] = d["client"]
+            handler.send_json(200, {"access_token": tok, "expires_in": 28800,
+                                    "refresh_token": rt,
+                                    "refresh_token_expires_in": 15897600,
+                                    "token_type": "bearer", "scope": "read:user"})
         return None
     client = cp_token(handler)
     serve = path[len("/copilot"):]
@@ -7468,12 +7500,17 @@ def cp_post(handler, path, raw):
     return serve
 
 
-def cp_revoke(token):
+def cp_revoke(access=None, refresh=None):
     with STATE.lock:
-        STATE.cp["tokens"].pop(token, None)
+        if access:
+            STATE.cp["tokens"].pop(access, None)
+        if refresh:
+            STATE.cp["refresh"].pop(refresh, None)
 
 
 sc_cp_signin = sc_plain
+sc_cp_refresh = sc_plain
+sc_cp_refused = sc_plain
 sc_cp_unlicensed = sc_plain
 sc_cp_clientid = sc_plain
 sc_cp_wire = sc_read_edit_shell

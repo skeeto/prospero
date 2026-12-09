@@ -170,8 +170,9 @@ model's rates. An agent's tool steps, compactions and subagents count
 like your own messages. It takes no key either: Sign in, or
 `prospero endpoint auth NAME`, shows a code to enter at GitHub's page,
 github.com/login/device, in any browser on any computer, so it suits
-an engine over ssh as well. The token is kept as ChatGPT's is, needs no
-refreshing, and is forgotten the same ways. Its URL is filled in:
+an engine over ssh as well. The token is kept as ChatGPT's is, refreshed
+as it expires (when the app issues expiring tokens), and is forgotten
+the same ways. Its URL is filled in:
 
     [endpoint copilot]
     kind = copilot

@@ -1011,7 +1011,7 @@ struct Session {
     i64          reqseq;     // the log's seq when the last step was sent
     i64          okseq;      // and when the last one taken was (200),
                              // 0 since the session opened
-    // A chatgpt endpoint's sign-in (epauth)
+    // A signed-in endpoint's sign-in (epauth)
     u64          authsent;   // the access token sent last, hashed
     u64          authstale;  // the one refused (401), to be refreshed
     b32          authretried;  // refreshed for a 401 this turn
@@ -3009,7 +3009,7 @@ static CpHint cphint(Session *s)
     return h;
 }
 
-static Str copilotheaders(Engine *, Arena *, Endpoint *, Str sid, CpHint);
+static Str copilotheaders(Engine *, Arena *, Endpoint *, Str sid, CpHint, u64 *sent = 0);
 
 // Start a request whose records go to this session, with keep for a
 // turn's body, which a relayed request's next may be a delta against,
@@ -3030,7 +3030,7 @@ static b32 startreq(Session *s, Arena scratch, Endpoint *ep, Str method,
         Str more  = chatgptheaders(e, &scratch, ep, s->sid, &s->authsent);
         r.headers = concat(&scratch, r.headers, more);
     } else if (ep->kind==EP_COPILOT && !ep->relay.len) {
-        Str more  = copilotheaders(e, &scratch, ep, s->sid, cphint(s));
+        Str more  = copilotheaders(e, &scratch, ep, s->sid, cphint(s), &s->authsent);
         r.headers = concat(&scratch, r.headers, more);
     }
     r.body      = body;
@@ -4452,14 +4452,16 @@ static void ondone(Session *s, Arena scratch, i32 err, Str text)
         }
         Endpoint *rep = reqep(s);
         b32       cgp = rep->kind==EP_CHATGPT;
-        if (cgp && !rep->relay.len && s->status==401 && !s->authretried) {
+        if (epsigned(rep->kind) && !rep->relay.len && s->status==401 && !s->authretried) {
             // Refused: refreshed, once a turn, and sent again at no cost
             s->authretried = 1;
             s->authstale   = s->authsent;
             stopreq(s);
             s->part = 0;
-            retryevent(s, scratch, RETRY_QUICK, CLASS_TRANSIENT, s->status, 0,
-                       "HTTP 401: ChatGPT refused the access token, so it is refreshed");
+            Str rmsg = concat(&scratch, "HTTP 401: ",
+                              concat(&scratch, epservice(rep->kind),
+                                     " refused the access token, so it is refreshed"));
+            retryevent(s, scratch, RETRY_QUICK, CLASS_TRANSIENT, s->status, 0, rmsg);
             request(s, scratch);
             return;
         }
@@ -16364,17 +16366,25 @@ static void mcpauthfail(Engine *e, Arena scratch, McpAuth *x, Str why)
     }
     if (x->ep && x->stage==MCPAUTH_REFRESH) {
         // Refused, the tokens are no good: forgotten, so that the
-        // endpoint shows as signed out
-        b32 refused = x->status==400 || x->status==401;
+        // endpoint shows as signed out. GitHub may report an OAuth
+        // refusal (such as bad_refresh_token) with HTTP 200.
+        Json *rj  = jsonparse(&scratch, Str{x->body.data, x->body.len}).root;
+        Str   err = jsonstr(jsonget(rj, "error"));
+        b32   perm = err=="bad_refresh_token" || err=="invalid_grant" ||
+                     err=="unauthorized_client" || err=="invalid_token" ||
+                     err=="access_denied";
+        b32 refused = x->status==400 || x->status==401 || perm;
         if (refused) {
             Str path = mcpauthpath(e, &scratch, x->name, x->resource, 1);
             os_remove(e->os, scratch, path);
         }
         // All that it allocates before the buffer, which holds the rest
+        Str svc   = epservice(x->epkind ? x->epkind : EP_CHATGPT);
         Str again = refused ? epsigninmsg(&scratch, x->name) : Str("try again");
         Str name  = clone(&scratch, x->name);
-        Buf b(&scratch, 256 + why.len + again.len);
-        print(&b, "ChatGPT's sign-in could not be refreshed (");
+        Buf b(&scratch, 256 + svc.len + why.len + again.len);
+        print(&b, svc);
+        print(&b, "'s sign-in could not be refreshed (");
         print(&b, why);
         print(&b, refused ? Str("), so it needs you to sign in again: ") : Str("); "));
         print(&b, again);
@@ -16587,7 +16597,11 @@ static void mcpauthtokens(Engine *e, Arena scratch, McpAuth *x, Json *j)
     t.refresh  = t.refresh.len ? t.refresh : x->refresh;  // kept unless replaced
     i64 in     = jsonint(jsonget(j, "expires_in"), 0);
     t.expires  = in>0 ? os_time(e->os)/1000 + in : 0;
-    if (x->ep) {
+    if (x->ep && x->epkind==EP_COPILOT) {
+        t.login = x->login;
+        t.plan  = x->plan;
+        t.api   = x->api;
+    } else if (x->ep) {
         // The account, from the id_token's claims, else the access
         // token's, else as it was; and when the access token expires
         Str   idt  = jsonstr(jsonget(j, "id_token"));
@@ -16722,7 +16736,7 @@ static void mcpauthrecord(Engine *e, Arena scratch, McpAuth *x, Record r)
     } return;
     case MCPAUTH_TOKEN:
     case MCPAUTH_REFRESH:
-        if (!j) {
+        if (!j || jsonstr(jsonget(j, "error")).len) {
             Str why = concat(&scratch, "the token request: ", mcpautherr(&scratch, x));
             mcpauthfail(e, scratch, x, why);
             return;
@@ -16997,8 +17011,11 @@ static void cmdmcplogout(Engine *e, Arena scratch, i64 id, Json *j)
 // the user to enter at GitHub's page, while the engine asks GitHub every
 // few seconds whether it was (MCPAUTH_POLL), and mcp.code {endpoint:1}
 // with no code waits for the end. GitHub is then asked whether the
-// account has Copilot, and where its API is (MCPAUTH_USER). The token
-// neither expires nor refreshes: refused, the user signs in again.
+// account has Copilot, and where its API is (MCPAUTH_USER). When GitHub
+// issues expiring tokens, the refresh token and expiry are kept and
+// refreshed at <ghauth>/login/oauth/access_token as ChatGPT's are;
+// non-expiring tokens have no refresh token and ask the user to sign in
+// again if refused.
 
 enum : i32 { EPAUTH_OK, EPAUTH_WAIT, EPAUTH_NONE };
 
@@ -17031,7 +17048,7 @@ static McpAuth *eprefreshing(Engine *e, Str name)
     return 0;
 }
 
-// Whether a chatgpt endpoint's tokens will do for a request: EPAUTH_OK,
+// Whether a signed-in endpoint's tokens will do for a request: EPAUTH_OK,
 // else EPAUTH_WAIT with a refresh under way (begun if need be), else
 // EPAUTH_NONE with *why saying so. stale is the hash of an access token
 // refused, to be refreshed unless another has replaced it already.
@@ -17039,15 +17056,14 @@ static i32 epauth(Engine *e, Arena *a, Endpoint *ep, u64 stale, Str *why)
 {
     Str       key = epauthurl(e, a, ep);
     McpTokens t   = mcptokens(e, a, ep->name, key, 1);
+    Str       svc = epservice(ep->kind);
     if (!t.access.len) {
         Str msg = concat(a, "endpoint ", ep->name);
         msg  = concat(a, msg, " is not signed in to ");
-        msg  = concat(a, msg, epservice(ep->kind));
+        msg  = concat(a, msg, svc);
         *why = concat(a, msg, concat(a, ": sign in ",
                                             epsigninmsg(a, ep->name)));
         return EPAUTH_NONE;
-    } else if (ep->kind == EP_COPILOT) {
-        return EPAUTH_OK;  // never expires; refused, it is signed in again
     }
     i64 now     = os_time(e->os) / 1000;
     b32 expired = t.expires && now>=t.expires-60;
@@ -17058,14 +17074,18 @@ static i32 epauth(Engine *e, Arena *a, Endpoint *ep, u64 stale, Str *why)
         return EPAUTH_WAIT;
     } else if (!t.refresh.len) {
         Str msg = concat(a, "endpoint ", ep->name);
-        msg  = concat(a, msg, "'s ChatGPT sign-in expired: sign in again ");
+        msg  = concat(a, msg, concat(a, "'s ", svc));
+        msg  = concat(a, msg, " sign-in expired: sign in again ");
         *why = concat(a, msg, epsigninmsg(a, ep->name));
         return EPAUTH_NONE;
     }
     for (McpAuth *x = e->mcpauths; x; x = x->next) {
         if (x->ep && x->name==ep->name) {
-            *why = "signing in to ChatGPT is under way: finish it in the "
-                   "browser, then try again";
+            *why = ep->kind==EP_COPILOT
+                 ? Str("signing in to GitHub Copilot is under way: finish it at "
+                       "GitHub, then try again")
+                 : Str("signing in to ChatGPT is under way: finish it in the "
+                       "browser, then try again");
             return EPAUTH_NONE;
         }
     }
@@ -17074,24 +17094,33 @@ static i32 epauth(Engine *e, Arena *a, Endpoint *ep, u64 stale, Str *why)
         *why = "out of memory";
         return EPAUTH_NONE;
     }
+    x->epkind   = ep->kind;
     x->stage    = MCPAUTH_REFRESH;
     x->by       = os_ticks(e->os) + 60*SEC;
-    x->issuer   = clone(&x->arena, e->chatgptauth);
-    x->tokenurl = clone(&x->arena, concat(a, e->chatgptauth, "/oauth/token"));
     x->client   = clone(&x->arena, epclient(e, ep));
     x->refresh  = clone(&x->arena, t.refresh);
-    x->account  = clone(&x->arena, t.account);
-    x->email    = clone(&x->arena, t.email);
     x->plan     = clone(&x->arena, t.plan);
     Str grant   = concat(a, "grant_type=refresh_token&refresh_token=",
                          pctencode(a, t.refresh));
-    grant = concat(a, grant, "&scope=openid%20profile%20email");
+    if (ep->kind == EP_COPILOT) {
+        x->issuer   = clone(&x->arena, t.issuer.len ? t.issuer : e->ghauth);
+        x->tokenurl = clone(&x->arena, t.tokenurl.len ? t.tokenurl
+                                     : concat(a, e->ghauth, "/login/oauth/access_token"));
+        x->login    = clone(&x->arena, t.login);
+        x->api      = clone(&x->arena, t.api);
+    } else {
+        x->issuer   = clone(&x->arena, e->chatgptauth);
+        x->tokenurl = clone(&x->arena, concat(a, e->chatgptauth, "/oauth/token"));
+        x->account  = clone(&x->arena, t.account);
+        x->email    = clone(&x->arena, t.email);
+        grant       = concat(a, grant, "&scope=openid%20profile%20email");
+    }
     Str form    = mcpauthform(a, x, grant);
     if (!mcpauthhttp(e, *a, x, "POST", x->tokenurl,
                      "application/x-www-form-urlencoded", form)) {
         mcpauthfree(e, x);
-        *why = "ChatGPT's sign-in could not be refreshed: the token request "
-               "could not be made";
+        *why = concat(a, svc, "'s sign-in could not be refreshed: the token request "
+                              "could not be made");
         return EPAUTH_NONE;
     }
     return EPAUTH_WAIT;
@@ -17130,7 +17159,8 @@ static Str chatgptheaders(Engine *e, Arena *a, Endpoint *ep, Str sid, u64 *sent)
 // the API's version, what the request is (CpHint, none for a listing),
 // and the product [endpoint] integration_id names, if it does. Nothing
 // of the token if it is not signed in, which the server then refuses.
-static Str copilotheaders(Engine *e, Arena *a, Endpoint *ep, Str sid, CpHint h)
+// *sent, if given, gets the token's hash.
+static Str copilotheaders(Engine *e, Arena *a, Endpoint *ep, Str sid, CpHint h, u64 *sent)
 {
     McpTokens t = mcptokens(e, a, ep->name, epauthurl(e, a, ep), 1);
     Buf       b(a, 512 + t.access.len + sid.len);
@@ -17163,6 +17193,9 @@ static Str copilotheaders(Engine *e, Arena *a, Endpoint *ep, Str sid, CpHint h)
         print(&b, "Copilot-Integration-Id: ");
         print(&b, product);
         print(&b, "\r\n");
+    }
+    if (sent) {
+        *sent = t.access.len ? hash(t.access) : 0;
     }
     return finish(&b);
 }
@@ -17307,8 +17340,11 @@ static void epdevicerecord(Engine *e, Arena scratch, McpAuth *x, Json *j)
         Str tok = jsonstr(jsonget(j, "access_token"));
         Str err = jsonstr(jsonget(j, "error"));
         if (tok.len) {
-            x->access = clone(&x->arena, tok);
-            x->stage  = MCPAUTH_USER;
+            x->access  = clone(&x->arena, tok);
+            x->refresh = clone(&x->arena, jsonstr(jsonget(j, "refresh_token")));
+            i64 in     = jsonint(jsonget(j, "expires_in"), 0);
+            x->expires = in>0 ? os_time(e->os)/1000 + in : 0;
+            x->stage   = MCPAUTH_USER;
             x->by     = now + 60*SEC;
             Str auth  = concat(&scratch, concat(&scratch, "Authorization: Bearer ", tok),
                                "\r\nX-GitHub-Api-Version: 2025-04-01\r\n");
@@ -17345,14 +17381,17 @@ static void epdevicerecord(Engine *e, Arena scratch, McpAuth *x, Json *j)
         }
         // Any other failure to say is no reason to refuse the sign-in
         McpTokens t = {};
-        t.url    = x->resource;
-        t.issuer = x->issuer;
-        t.client = x->client;
-        t.access = x->access;
-        t.login  = jsonstr(jsonget(j, "login"));
-        t.plan   = jsonstr(jsonget(j, "copilot_plan"));
-        Str api  = jsonstr(jsonget(jsonget(j, "endpoints"), "api"));
-        t.api    = api.len && parseurl(api).ok ? api : Str{};
+        t.url      = x->resource;
+        t.issuer   = x->issuer;
+        t.tokenurl = x->tokenurl;
+        t.client   = x->client;
+        t.access   = x->access;
+        t.refresh  = x->refresh;
+        t.expires  = x->expires;
+        t.login    = jsonstr(jsonget(j, "login"));
+        t.plan     = jsonstr(jsonget(j, "copilot_plan"));
+        Str api    = jsonstr(jsonget(jsonget(j, "endpoints"), "api"));
+        t.api      = api.len && parseurl(api).ok ? api : Str{};
         if (!mcpsavetokens(e, scratch, x->name, &t, 1)) {
             Str why = concat(&scratch, "the token could not be saved: ",
                              os_lasterr(e->os, &scratch));

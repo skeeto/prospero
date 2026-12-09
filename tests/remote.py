@@ -4821,7 +4821,11 @@ def relay_serve_copilot(t):
         killer.cancel()
     t.check(p.returncode == 0 and "Signed in to cop." in out, f"signed in: {out} {err}")
     d = os.path.join(t.state, "endpoints", "auth")
-    keep = json.loads(open(os.path.join(d, os.listdir(d)[0])).read())
+    path = os.path.join(d, os.listdir(d)[0])
+    keep = json.loads(open(path).read())
+    keep["expires_at"] = int(time.time()) - 10
+    with open(path, "w") as f:
+        f.write(json.dumps(keep))
 
     c = Client(t)
     c.attach()
@@ -4840,10 +4844,16 @@ def relay_serve_copilot(t):
     dn = sv.done(a)
     t.check(dn["err"] == "ok", f"done: {dn}")
     t.check("w39" in sv.text(a), f"the response {sv.text(a)[-200:]}")
+    now = json.loads(open(path).read())
+    t.check(now["access_token"] != keep["access_token"], "refreshed")
+    with fake_provider.STATE.lock:
+        grants = [e for e in fake_provider.STATE.cp["log"]
+                  if e.get("refresh_token") == keep["refresh_token"]]
+    t.check(len(grants) == 1, f"one refresh {grants}")
     e = calls()[-1]
     h = e["headers"]
     t.check(e["_call"] == "/chat/completions" and
-            h.get("authorization") == "Bearer " + keep["access_token"] and
+            h.get("authorization") == "Bearer " + now["access_token"] and
             h.get("x-initiator") == "agent" and
             h.get("x-interaction-type") == "conversation-subagent" and
             h.get("x-interaction-id") == "thin-s1" and

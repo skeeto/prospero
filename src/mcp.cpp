@@ -884,9 +884,7 @@ enum : i32 {
 };
 
 // A sign-in under way, or a refresh: in a region of its own. Its
-// target is an MCP server, or an endpoint of kind chatgpt, which signs
-// in to ChatGPT as the Codex CLI does: a fixed issuer and client, no
-// resource parameter, and the account's id from the id_token.
+// target is an MCP server, or an endpoint of kind chatgpt or copilot.
 struct McpAuth {
     McpAuth   *next;
     Region    *mem;
@@ -894,9 +892,13 @@ struct McpAuth {
     Str        name;      // the server's, or the endpoint's
     Str        resource;  // and its URL
     b32        ep;        // an endpoint's, not a server's
+    i32        epkind;    // EP_CHATGPT or EP_COPILOT when ep
     Str        account;   // the endpoint's, refreshing: kept unless replaced
     Str        email;
     Str        plan;
+    Str        login;     // a copilot endpoint's, kept across refreshes
+    Str        api;
+    i64        expires;   // Unix seconds from the device flow, 0 if none
     i32        stage;     // MCPAUTH_*
     Slice<Str> tries;     // metadata URLs to try, in order
     i32        at;

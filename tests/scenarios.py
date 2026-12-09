@@ -10526,6 +10526,9 @@ def cp_signin(t):
     t.check(keep.get("login") == "me" and keep.get("plan") == "individual" and
             keep.get("client_id") == fake_provider.CP_CLIENT and
             keep.get("api") == "https://api.example.invalid" and
+            keep.get("token_endpoint", "").endswith("/copilot-gh/login/oauth/access_token") and
+            keep.get("refresh_token", "").startswith("ghr_") and
+            keep.get("expires_at", 0) > time.time() and
             keep.get("access_token", "").startswith("gho_"), f"kept {keep}")
     dc = keep["access_token"][4:]
     dev = [e for e in cplog(t, "_device") if e.get("device_code") == dc]
@@ -10565,6 +10568,61 @@ def cp_signin(t):
     t.check(end.get("why") == "error" and "not signed in to GitHub Copilot" in end.get("err", "") and
             "prospero endpoint auth fake" in end.get("err", ""), f"ended {end}")
     t.check(len(cplog(t, "_call", t.model)) == 1, "no request made")
+
+
+@scenario(conf=CP, bound=30)
+def cp_refresh(t):
+    """An expired Copilot access token is refreshed before the request,
+    and one the API refused (401) is refreshed and the request sent again
+    at no cost, once; refresh tokens rotate, and the file keeps the
+    login, plan and account API."""
+    _, path = cpsignin(t)
+    first = cgedit(t, path, expires_at=int(time.time()) - 10)
+    r = t.run(env=cpenv(t))
+    t.check(r.rc == 0 and r.text() == "Hello! This is a plain answer.",
+            f"exit {r.rc}: {r.last('turn.end')} {r.stderr}")
+    t.check(not r.all("retry"), f"no retries {r.all('retry')}")
+    second = cgkept(t, path)
+    t.check(second["access_token"] != first["access_token"] and
+            second["refresh_token"] != first["refresh_token"] and
+            second.get("login") == "me" and second.get("plan") == "individual" and
+            second.get("api") == "https://api.example.invalid",
+            f"refreshed {second}")
+    grants = [e for e in cplog(t, "_refresh")
+              if e.get("refresh_token") == first["refresh_token"]]
+    t.check(len(grants) == 1 and grants[0].get("grant_type") == "refresh_token" and
+            "client_secret" not in grants[0],
+            f"refreshed once without secret: {grants}")
+    t.check(cplog(t, "_call", t.model)[-1]["headers"].get("authorization") ==
+            "Bearer " + second["access_token"], "the new token sent")
+
+    fake_provider.cp_revoke(access=second["access_token"])
+    r = t.run(env=cpenv(t))
+    t.check(r.rc == 0 and r.text() == "Hello! This is a plain answer.",
+            f"exit {r.rc}: {r.last('turn.end')} {r.stderr}")
+    rt = r.all("retry")
+    t.check(len(rt) == 1 and "refreshed" in rt[0].get("msg", ""), f"one retry {rt}")
+    third = cgkept(t, path)
+    t.check(third["access_token"] != second["access_token"], "refreshed again")
+    calls = cplog(t, "_call", t.model)
+    t.check([c["client"] is not None for c in calls[-2:]] == [False, True], f"calls {calls[-2:]}")
+
+
+@scenario(conf=CP, bound=30)
+def cp_refused(t):
+    """A Copilot refresh GitHub refuses (even as HTTP 200 bad_refresh_token)
+    forgets the tokens, and the turn ends saying to sign in again, with
+    no model call made."""
+    _, path = cpsignin(t)
+    keep = cgedit(t, path, expires_at=int(time.time()) - 10)
+    fake_provider.cp_revoke(access=keep["access_token"], refresh=keep["refresh_token"])
+    n = len(cplog(t, "_call", t.model))
+    r = t.run(env=cpenv(t))
+    end = r.last("turn.end")
+    t.check(end.get("why") == "error" and "sign in again" in end.get("err", "") and
+            "prospero endpoint auth fake" in end.get("err", ""), f"ended {end}")
+    t.check(not cgfiles(t), f"forgotten: {cgfiles(t)}")
+    t.check(len(cplog(t, "_call", t.model)) == n, "no model call")
 
 
 @scenario(conf=CP, bound=40)

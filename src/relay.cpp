@@ -140,7 +140,7 @@ struct RelayServe {
     b32         dropped;  // whose end is gone: nothing more is sent
     Str         session;
     Endpoint    ep;
-    b32         authwait;  // for a chatgpt endpoint's refresh (epauth)
+    b32         authwait;  // for a signed-in endpoint's refresh (epauth)
     b32         authtried; // once: then sent as it is
     CpHint      hint;      // a copilot endpoint's request, as the thin
                            // engine says, else empty
@@ -1275,7 +1275,7 @@ static void relayadmit(Engine *e, Arena scratch, RelayServe *v)
     }
 }
 
-// A chatgpt endpoint's refresh ended: its served calls that waited go
+// A signed-in endpoint's refresh ended: its served calls that waited go
 // at the next pass, refreshed or not.
 static void relayauthwake(Engine *e, Str name)
 {
@@ -1294,7 +1294,7 @@ static void relaysend(Engine *e, Arena scratch, RelayServe *v)
     if (v->done) {
         return;  // cancelled, or failed, since it was let go
     }
-    if (v->ep.kind==EP_CHATGPT && !v->search && !v->authtried) {
+    if (epsigned(v->ep.kind) && !v->search && !v->authtried) {
         Str why = {};
         v->authtried = 1;
         if (epauth(e, &scratch, &v->ep, 0, &why) == EPAUTH_WAIT) {
