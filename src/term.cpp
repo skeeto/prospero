@@ -3038,11 +3038,12 @@ static void drawterm(Gui *g)
     GuiSession  *s   = g->sess ? termroot(g, g->sess) : 0;
     ImGuiWindow *win = ImGui::GetCurrentWindow();
     ImGuiID      id  = win->GetID("##grid");
-    // Its dock tab picked, by a click or the keyboard: brought forward
-    // from behind another tab (drawn last frame, so not the pane newly
-    // shown) and given the focus, which a layout, a launch or a
-    // neighbour closed doesn't give it
-    b32 picked = win->Appearing && win->WasActive &&
+    // Its dock tab picked, by a click or the keyboard, or its floating
+    // window unrolled (#146): its contents drawn again, not last frame,
+    // the window there last frame (so not the pane newly shown), and given
+    // the focus, which a layout, a launch or a neighbour closed doesn't
+    // give it. An unrolled window doesn't count as appearing to ImGui.
+    b32 picked = !g->termdrawn && win->WasActive &&
                  ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows);
     g->termid        = id;
     g->termfocused   = 0;

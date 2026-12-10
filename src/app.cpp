@@ -2330,6 +2330,7 @@ struct Gui {
     i64                termsizeat;   // µs: that size last changed, shown a while
     ImVec2             termlastavail; // the pane's room for the grid last frame
     b32                termfocused;  // it has the keyboard, as last drawn
+    b32                termdrawn;    // the pane's contents were drawn last frame
     ImGuiID            termid;       // its grid's item
     i32                termforcecols;  // the checklist's grid size, past
     i32                termforcerows;  // its pane's, else 0
@@ -15929,6 +15930,7 @@ enum : i32 {
     T_HELPTAB,
     T_TRANSCRIPTTAB,
     T_TERMINALTAB,
+    T_TERMINALTITLE, // the Terminal pane's title bar, floating on its own
     T_BELOW,       // below the transcript's bottom edge
     T_COPYITEM,    // "Copy" in the transcript's context menu
     T_NEWBTN,      // the Session menu's "New session..."
@@ -16426,6 +16428,8 @@ enum : i32 {
     CHK_TERMHOME,     // the terminal in its home: beside Plan, with Prompt, or under it
     CHK_TERMHIST,     // its front tab keeps dx rows of history
     CHK_TERMVIEW,     // scrolled back into history (dx 1), or not (0)
+    CHK_TERMROLLED,   // its floating window rolled up, its grid undrawn and
+                      // without the keyboard
     CHK_TERMSEL,      // the front tab's selection is the text
     CHK_DCLICKTIME,   // (sets) ImGui's double-click time to dx seconds
     CHK_TERMREGIONS,  // dx terminal blocks are reserved, one a tab
@@ -16842,6 +16846,7 @@ static Str chknames[] = {
     "the terminal is in its home: beside Plan, a tab with the prompt, or under it",
     "the terminal keeps as much history as configured",
     "the terminal's view is scrolled back, or at the bottom, as said",
+    "the terminal's window is rolled up, without the keyboard",
     "the terminal's selection is as said",
     "the double-click time is set",
     "closed tabs let their blocks go",
@@ -23619,6 +23624,28 @@ static DriveOp termops[] = {
     {OP_CHECK, CHK_TERMFOCUS, 0, 0, 0, ""},
     CTRLKEY(GKEY_GRAVE, 500),
     {OP_CHECK, CHK_TERMHOME, 2, 0, 0, "Prompt"},
+    // Floating, rolled up by a double click on its title, the keyboard
+    // given back to the prompt, then unrolled: its shell has the
+    // keyboard, as when its dock tab is picked (#146); then home again
+    // by the layout
+    {OP_FLOAT, 0, 700, 400, 700, "Terminal"},
+    {OP_MOVE, T_TERMINALTITLE, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 30, ""},
+    {OP_UP, 0, 0, 0, 30, ""},
+    {OP_DOWN, 0, 0, 0, 30, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_MOVE, T_PROMPT, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_TERMROLLED, 0, 0, 0, ""},
+    {OP_MOVE, T_TERMINALTITLE, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 30, ""},
+    {OP_UP, 0, 0, 0, 30, ""},
+    {OP_DOWN, 0, 0, 0, 30, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_TERMFOCUS, 0, 0, 0, ""},
+    LAYOUT("Compact"),
+    {OP_CHECK, CHK_TERMHOME, 2, 0, 0, "Prompt"},
     LAYOUT("Focus"),
     {OP_CHECK, CHK_PANECLOSED, 0, 0, 0, "Terminal"},
     CTRLKEY(GKEY_GRAVE, 500),
@@ -27159,6 +27186,14 @@ static ImVec2 targetpos(Gui *g, Arena scratch, i32 t)
     case T_HELPTAB:       return tabcenter("Help");
     case T_TRANSCRIPTTAB: return tabcenter("Transcript");
     case T_TERMINALTAB:   return tabcenter("Terminal");
+    case T_TERMINALTITLE: {
+        ImGuiWindow *w = ImGui::FindWindowByName("Terminal");
+        if (!w || w->DockIsActive || (w->Flags & ImGuiWindowFlags_NoTitleBar)) {
+            return v2(-1, -1);
+        }
+        ImRect r = w->TitleBarRect();
+        return v2(r.Min.x + r.GetWidth()/3, r.GetCenter().y);  // clear of its buttons
+    }
     case T_SETTINGSTAB:   return tabcenter("Settings");
     case T_JOBSTAB:       return tabcenter("Jobs");
     case T_LOGTAB:        return tabcenter("Log");
@@ -31008,6 +31043,11 @@ static b32 drivecheck(Gui *g, i32 chk)
         print(&b, "\"");
         guilog(g, finish(&b));
         return Str{buf, n} == g->ops[g->drivepc-1].text;
+    }
+    case CHK_TERMROLLED: {
+        ImGuiWindow *w = ImGui::FindWindowByName("Terminal");
+        return w && w->Collapsed && !g->termdrawn && !g->termfocused &&
+               GImGui->ActiveId!=g->termid;
     }
     case CHK_TERMVIEW: {
         TermTab *tt = termfront(g);

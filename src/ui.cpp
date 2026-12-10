@@ -20859,6 +20859,7 @@ static void dockwindows(Gui *g)
         ImGui::End();
     }
     g->termfocused = 0;
+    b32 termdrawn  = 0;
     if (show[PANE_TERMINAL]) {
         // Its first showing, or after a layout left it no home: under the
         // prompt, as the layout with it applied the next frame
@@ -20869,8 +20870,10 @@ static void dockwindows(Gui *g)
         if (vis) {
             drawterm(g);
         }
+        termdrawn = vis;
         ImGui::End();
     }
+    g->termdrawn = termdrawn;
     g->filesdrawn  = 0;
     g->ffind.drawn = 0;
     if (show[PANE_FILES]) {
