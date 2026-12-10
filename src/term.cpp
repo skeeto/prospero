@@ -3197,11 +3197,13 @@ static void drawterm(Gui *g)
     // frames later, when a click meant for another item can't hover it
     g->termnavgo |= c.NavActivateId == id;
     // The front tab's shell takes the keyboard when the pane's dock tab
-    // is picked, as for Ctrl+`, once that Enter is up too; a tab with no
-    // shell returned above, so none starts
+    // is picked, as for Ctrl+`, once that Enter is up too, or the button
+    // that picked it: the tab is picked on the press, and the grid taking
+    // the active ID then would end a drag of the tab. A tab with no shell
+    // returned above, so none starts
     g->termnavgo |= picked;
     b32 keyup = !ImGui::IsKeyDown(ImGuiKey_Enter) && !ImGui::IsKeyDown(ImGuiKey_KeypadEnter) &&
-                !ImGui::IsKeyDown(ImGuiKey_Space);
+                !ImGui::IsKeyDown(ImGuiKey_Space) && !ImGui::IsMouseDown(ImGuiMouseButton_Left);
     // Focused so, or by a click off the scrollbar (a11y: not uiclicked,
     // which takes that in)
     if (g->termfocus || tt->refocus || (g->termnavgo && keyup) ||

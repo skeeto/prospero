@@ -16406,7 +16406,8 @@ enum : i32 {
     CHK_MENTIONSTATUS,// its one line, as drawn ("no files match")
     CHK_MENTIONSEL,   // its pick's path is text, from the path not the row
     CHK_MENTIONTAG,   // its pick was drawn marked attached (dx 1) or not (0)
-    CHK_TERMFOCUS,    // the terminal has the keyboard
+    CHK_TERMFOCUS,    // the terminal has the keyboard, or with dx 1 the
+                      // mouse still holds another item, not the grid
     CHK_TERMSCREEN,   // the terminal's screen has text, or not with dx 1
     CHK_TERMHELD,     // it holds a synchronized update, its held screen
                       // having text, or not with dx 1
@@ -23607,9 +23608,12 @@ static DriveOp termops[] = {
     {OP_SHOT, 0, 0, 0, 300, "terminal-compact"},
     CTRLKEY(GKEY_GRAVE, 500),
     {OP_CHECK, CHK_TERMHOME, 2, 0, 0, "Prompt"},
-    // Its dock tab clicked gives its shell the keyboard, as Ctrl+` does
+    // Its dock tab clicked gives its shell the keyboard, as Ctrl+` does,
+    // once the button is up: held, the tab keeps it, so it can be dragged
     {OP_MOVE, T_TERMINALTAB, 0, 0, 100, ""},
-    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_DOWN, 0, 0, 0, 400, ""},
+    {OP_CHECK, CHK_TERMHOME, 2, 0, 0, "Terminal"},
+    {OP_CHECK, CHK_TERMFOCUS, 1, 0, 0, ""},
     {OP_UP, 0, 0, 0, 500, ""},
     {OP_CHECK, CHK_TERMHOME, 2, 0, 0, "Terminal"},
     {OP_CHECK, CHK_TERMFOCUS, 0, 0, 0, ""},
@@ -30931,6 +30935,9 @@ static b32 drivecheck(Gui *g, i32 chk)
     case CHK_GITQUIET:
         return g->changesshown && drivequiet(g, g->frame, "idle with the changes shown", 2);
     case CHK_TERMFOCUS:
+        if (g->ops[g->drivepc-1].dx != 0) {
+            return !g->termfocused && GImGui->ActiveId && GImGui->ActiveId!=g->termid;
+        }
         return g->termfocused && GImGui->ActiveId==g->termid;
     case CHK_TERMSCREEN: {
         Arena a      = g->frame;
