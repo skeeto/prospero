@@ -1577,6 +1577,8 @@ static ToolOut searchresult(Os *os, Arena *a, Str spill, SearchEnd *e)
         }
         r.ok = 1;
     } else {
+        // The view counts the lines above these notes and tags, and
+        // reads the notes' starts as "more" (view.cpp's searchcount)
         if (total>shown || (e->limited && e->tool==TOOL_GREP)) {
             print(&b, e->tool==TOOL_GREP ? Str("[the first 100 matching lines; ")
                                          : Str("[the newest 100 files; "));

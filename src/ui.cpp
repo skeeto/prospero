@@ -1646,6 +1646,22 @@ static ImVec2 drawheader(Gui *g, Pen *p, View *v, ViewMsg *m, i64 nowms)
             pen(p, "  ", 0, dim);
             pen(p, duration(&a, t->ms), 0, dim);
         }
+        if (t->ended && t->found>=0 && (t->name=="grep" || t->name=="glob")) {
+            // What a search found, which its folded row shows
+            b32 g = t->name == "grep";
+            Buf b(&a, 32);
+            print(&b, "  ");
+            if (!t->found && !t->foundmore) {
+                print(&b, g ? Str("no matches") : Str("no files"));
+            } else {
+                print(&b, t->found);
+                print(&b, t->foundmore ? Str("+") : Str{});
+                b32 one = t->found==1 && !t->foundmore;
+                print(&b, g ? (one ? Str(" match") : Str(" matches"))
+                            : (one ? Str(" file")  : Str(" files")));
+            }
+            pen(p, finish(&b), 0, dim);
+        }
         // What became of it since: its job, its change undone, its
         // output no longer shown to the agent
         if (t->job) {

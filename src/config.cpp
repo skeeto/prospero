@@ -721,7 +721,7 @@ static CfgKey cfgschema[] = {
      "What folded reasoning's line counts as it streams: words or "
      "characters"},
     {"ui", "tools", CFG_ENUM, "auto", {}, "auto tail fold open", "ui",
-     "Tool output in the transcript: auto folds reads, writes, todo lists, "
+     "Tool output in the transcript: auto folds reads, writes, searches, todo lists, "
      "background jobs and long shell output and opens failures; tail does "
      "too, but shows a running command's last lines; fold or open every "
      "row"},

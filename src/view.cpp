@@ -325,6 +325,9 @@ struct ViewTool {
     u8  *tail;      // the live output, a buffer reused for each tool.out
     iz   tailcap;
     i64  job;       // the background job it started, 0 if none
+    i64  found;     // a search's: grep's matching lines or glob's files,
+                    // once it ended well (searchcount), else -1
+    b32  foundmore; // and there were more than it listed
     Str  child;     // a task's subagent, once it reported, or a
                     // message's target
     Str  host;      // the host a task's subagent runs on, if not this one
@@ -1214,7 +1217,8 @@ static Str runsummary(Arena *a, View *v, i32 head)
 }
 
 // Whether a tool row folds by its kind and outcome (tools = auto): reads,
-// writes, todo lists and the web tools fold; once it ends, a failure
+// writes, searches (grep and glob, which say on their line how many they
+// found), todo lists and the web tools fold; once it ends, a failure
 // opens, the start of a background job folds, as the Jobs panel has it,
 // and so does a shell command's output past 24 lines.
 static b32 toolauto(ViewMsg *m)
@@ -1231,15 +1235,50 @@ static b32 toolauto(ViewMsg *m)
         }
     }
     return t->name=="read" || t->name=="write" || t->name=="todo_write" ||
+           t->name=="grep" || t->name=="glob" ||
            t->name=="web_search" || t->name=="web_fetch" || t->name=="read_terminal";
 }
 
 // Whether a tool row's output is a command's, which the session's Shell
-// output toggle folds: a shell command's, a command tool's, and grep's,
-// its matches as they would print.
+// output toggle folds: a shell command's, a command tool's, and the
+// searches', grep's matches and glob's files as they would print.
 static b32 toolshellish(ViewTool *t)
 {
-    return t->name=="shell" || t->direct || t->name=="grep";
+    return t->name=="shell" || t->direct || t->name=="grep" || t->name=="glob";
+}
+
+// How many a search's result lists, from its text as search.cpp writes
+// it: its lines (grep's matching lines, glob's files) before its tags,
+// and not its notes, one line each in brackets; or none, as it says.
+// Whether there were more: a note that it listed only some, cut the
+// list or stopped. Returns -1 for a text that is not a search's listing.
+struct SearchCount {
+    i64 n;
+    b32 more;
+};
+
+static SearchCount searchcount(Str text)
+{
+    SearchCount r = {};
+    if (startswith(text, "No lines match ") || startswith(text, "No files match")) {
+        return r;  // "No files matching" too, the newest only
+    }
+    for (Str rest = text; rest.len;) {
+        Cut c    = cut(rest, '\n');
+        Str line = c.head;
+        rest = c.tail;
+        if (startswith(line, "Tags for edit:")) {
+            break;
+        } else if (startswith(line, "[") && endswith(line, "]") && find(line, " ")>=0) {
+            r.more |= startswith(line, "[the first ") || startswith(line, "[the newest ") ||
+                      startswith(line, "[so many files") ||
+                      startswith(line, "[the search was stopped");
+        } else if (line.len) {
+            r.n++;
+        }
+    }
+    r.n = r.n || r.more ? r.n : -1;  // nothing listed, nothing said
+    return r;
 }
 
 // Whether a tool row folds: as the user chose, else as the session's
@@ -3479,6 +3518,13 @@ static b32 viewrecord(View *v, Arena scratch, EvRec *r)
         t->imgh    = (i32)jsonint(jsonget(j, "height"), 0);
         m->seq     = r->seq;
         toolbody(v, scratch, m, jsonstr(jsonget(j, "text")));
+        t->found     = -1;
+        t->foundmore = 0;
+        if ((t->name=="grep" || t->name=="glob") && t->status==VTOOL_OK) {
+            SearchCount c = searchcount(jsonstr(jsonget(j, "text")));
+            t->found     = c.n;
+            t->foundmore = c.more;
+        }
         if ((t->name=="edit" || t->name=="read") && t->file.path.len &&
                 t->status==VTOOL_OK) {
             // An edit's lines, which its result says, or a read that was

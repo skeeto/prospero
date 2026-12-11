@@ -2621,7 +2621,8 @@ static void test_viewtranscript(Test *t)
         expect(t, "hold.ahead", istr(&a, viewsettle(v, 2000)), "3000");
     }
 
-    // The Shell output toggle folds grep's rows too, short ones as well,
+    // Searches fold under tools = auto; the Shell output toggle folds
+    // grep's and glob's rows too, short ones as well, under tools = open,
     // and leaves other tools' rows as they were
     {
         Str rs[] = {
@@ -2631,15 +2632,74 @@ static void test_viewtranscript(Test *t)
             R"({"sid":"s","seq":4,"ts":0,"ev":"tool.end","call":"h","status":"ok","text":"ok"})",
             R"({"sid":"s","seq":5,"ts":0,"ev":"tool.start","call":"l","name":"glob","args":"{}"})",
             R"({"sid":"s","seq":6,"ts":0,"ev":"tool.end","call":"l","status":"ok","text":"a.c"})",
+            R"({"sid":"s","seq":7,"ts":0,"ev":"tool.start","call":"w","name":"web_fetch","args":"{}"})",
+            R"({"sid":"s","seq":8,"ts":0,"ev":"tool.end","call":"w","status":"ok","text":"page"})",
+            R"({"sid":"s","seq":9,"ts":0,"ev":"tool.start","call":"e","name":"glob","args":"{}"})",
+            R"({"sid":"s","seq":10,"ts":0,"ev":"tool.end","call":"e","status":"error","text":"bad"})",
         };
         Arena a = perm;
         View *v = testview(&a);
         for (iz i = 0; i < countof(rs); i++) apply(v, a, rs[i]);
-        expect(t, "foldshell.off", foldshow(&a, v), "o;o;o;");
+        expect(t, "foldsearch.auto", foldshow(&a, v), "f;o;f;f;o;");
         viewfoldshell(v, 1);
-        expect(t, "foldshell.on", foldshow(&a, v), "f;f;o;");
+        expect(t, "foldshell.auto", foldshow(&a, v), "f;f;f;f;f;");
+
+        a = perm;
+        v = testview(&a);
+        viewtools(v, TOOLS_OPEN);
+        for (iz i = 0; i < countof(rs); i++) apply(v, a, rs[i]);
+        expect(t, "foldshell.off", foldshow(&a, v), "o;o;o;o;o;");
+        viewfoldshell(v, 1);
+        expect(t, "foldshell.on", foldshow(&a, v), "f;f;f;o;f;");
         viewfoldshell(v, 0);
-        expect(t, "foldshell.back", foldshow(&a, v), "o;o;o;");
+        expect(t, "foldshell.back", foldshow(&a, v), "o;o;o;o;o;");
+    }
+
+    // A search's row counts what it found from its result's text: its
+    // lines before the tags, not its notes, more when a note says so
+    {
+        struct {
+            Str name;
+            Str status;
+            Str text;
+            Str want;
+        } cases[] = {
+            {"grep", "ok", "a.c:1: x\\nb.c:2: y\\n", "2"},
+            {"grep", "ok", "a.c:1: x\\nTags for edit: [a.c#abcd]\\n", "1"},
+            {"grep", "ok", "a.c:1: x\\n[the first 100 matching lines; there are more: "
+                           "narrow the pattern or the path]\\nTags for edit: [a.c#abcd]\\n", "1+"},
+            {"grep", "ok", "No lines match x in src.", "0"},
+            {"glob", "ok", "a.c\\nb.c\\nc.c\\n[results under paths the user denied "
+                           "in the Permissions pane were left out]", "3"},
+            {"glob", "ok", "a.c\\n[the newest 100 files; there are more: narrow "
+                           "the pattern or the path]\\n", "1+"},
+            {"glob", "ok", "No files match *.z in src. A pattern ...", "0"},
+            {"glob", "ok", "No files matching *.z were found among the newest", "0"},
+            {"glob", "ok", "[so many files that the list was cut at 8 MiB, and "
+                           "older files were not checked: narrow the path]", "0+"},
+            {"glob", "ok", "", "-1"},
+            {"glob", "error", "a.c\\n", "-1"},
+            {"glob", "ok", "[x].c\\n", "1"},
+        };
+        for (iz i = 0; i < countof(cases); i++) {
+            Arena a = perm;
+            View *v = testview(&a);
+            Buf   b(&a, 512);
+            print(&b, R"({"sid":"s","seq":1,"ts":0,"ev":"tool.start","call":"c","name":")");
+            print(&b, cases[i].name);
+            print(&b, R"(","args":"{}"})");
+            apply(v, a, finish(&b));
+            Buf e(&a, 512);
+            print(&e, R"({"sid":"s","seq":2,"ts":0,"ev":"tool.end","call":"c","status":")");
+            print(&e, cases[i].status);
+            print(&e, R"(","text":")");
+            print(&e, cases[i].text);
+            print(&e, R"("})");
+            apply(v, a, finish(&e));
+            ViewTool *tl = v->msgs[0].tool;
+            Str got = concat(&a, istr(&a, tl->found), tl->foundmore ? Str("+") : Str{});
+            expect(t, concat(&a, "searchcount.", istr(&a, i)), got, cases[i].want);
+        }
     }
 
     // A skill's instructions fold in every mode and with the toggle on,
