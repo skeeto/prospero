@@ -71,6 +71,7 @@ struct FileBody {
     GuiTex      *tex;      // an image's, maybe shrunk to fit a texture
     i32          w;        // and the image's own size in pixels
     i32          h;
+    Str          raw;      // an image's file, as read, to copy (imgcopy)
 };
 
 // Whether a file's name says an image, shown as one.
@@ -375,9 +376,11 @@ static FileBody *fileimgmake(Gui *g, FileTab *ft, Region *sr, Arena s, Str raw, 
         os_release(g->os, sr);
         return 0;
     }
-    Region *r   = os_reserve(g->os, (iz)64<<10);
+    // The body and the file's bytes, which are its to copy
+    Region *r   = os_reserve(g->os, ((iz)64<<10) + raw.len);
     Arena   mem = newarena(r);
-    GuiTex *tex = r && fits(&mem, sizeof(FileBody)) ? bigtex(g, s, &p) : 0;
+    GuiTex *tex = r && fits(&mem, sizeof(FileBody) + raw.len + 64) ? bigtex(g, s, &p) : 0;
+    Str     own = tex ? clone(&mem, raw) : Str{};
     os_release(g->os, sr);
     if (!tex) {
         if (r) {
@@ -392,6 +395,7 @@ static FileBody *fileimgmake(Gui *g, FileTab *ft, Region *sr, Arena s, Str raw, 
     b->tex     = tex;
     b->w       = p.width;
     b->h       = p.height;
+    b->raw     = own;
     b->size    = size;
     b->mtime   = mtime;
     b->sum     = sum;
@@ -2837,6 +2841,15 @@ static FileBar filetabs(Gui *g, Arena scratch, GuiSession *root)
             if (menutip(g, &a, "Copy path", {}, "Put the file's path on the clipboard")) {
                 ImGui::SetClipboardText(cstr0(&a, ft->path));
             }
+            if (fileimgname(ft->path)) {
+                FileBody *fb  = ft->body;
+                Str       why = fb && fb->kind==FBODY_IMAGE && fb->raw.len ? Str{} :
+                                fb && fb->kind==FBODY_IMAGE ? Str("There was no memory to keep it to copy") :
+                                Str("Show its tab to load it first");
+                if (menutip(g, &a, "Copy image", why, "Put the image on the clipboard")) {
+                    imgcopy(g, fb->raw);
+                }
+            }
             Str farwhy = ft->host ? filehostwhy(filehost(g, ft->host)) : Str{};
             if (menutip(g, &a, "Reload", farwhy, "Read the file again")) {
                 r.reload = i;
@@ -3679,8 +3692,12 @@ static void drawfiles(Gui *g)
         print(&nb, (i64)b->h);
         print(&nb, " pixels");
         b32      fit = ft->fit;
+        Str      cw  = b->raw.len ? Str{} : Str("There was no memory to keep it to copy");
         ImgDrawn d   = drawimage(g, a, b->tex, b->w, b->h, &ft->fit, finish(&nb),
-                                 "Scale it to fit the pane");
+                                 "Scale it to fit the pane", cw);
+        if (d.copy) {
+            imgcopy(g, b->raw);
+        }
         if (ft->fit != fit) {
             filesdirty(g);
         }

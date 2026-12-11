@@ -261,8 +261,11 @@ extern "C" int       w32gui_wslwatch(void (*changed)(void *ctx), void *ctx);
 // the first of those copied, null-terminated UTF-16.
 enum { W32CLIP_PNG, W32CLIP_DIBV5, W32CLIP_DIB, W32CLIP_FILE };
 extern "C" long long w32gui_clip(void *, int format, void *buf, long long cap);
-// Put a PNG on the clipboard, as the "PNG" format. Returns 0 on failure.
-extern "C" int       w32gui_clipput(void *, void const *png, long long len);
+// Put a PNG on the clipboard, as the "PNG" format, and the same image
+// as a CF_DIBV5 if dib isn't null, for programs that take no PNG (from
+// which Windows makes CF_DIB and CF_BITMAP). Returns 0 on failure.
+extern "C" int       w32gui_clipput(void *, void const *png, long long len,
+                                    void const *dib, long long diblen);
 extern "C" int       w32gui_reveal(unsigned short const *dir);
 // Show a file selected in Explorer: a path with backslashes
 extern "C" int       w32gui_select(unsigned short const *file);
@@ -2279,28 +2282,42 @@ extern "C" long long w32gui_clip(void *p, int format, void *buf, long long cap)
     return n;
 }
 
-extern "C" int w32gui_clipput(void *p, void const *png, long long len)
+// Bytes in a movable global block, as the clipboard takes them, or null.
+static HGLOBAL w32global(void const *data, long long len)
 {
-    W32Gui *w  = (W32Gui *)p;
-    UINT    cf = RegisterClipboardFormatW(L"PNG");
-    HGLOBAL h  = cf ? GlobalAlloc(GMEM_MOVEABLE, (SIZE_T)len) : 0;
-    void   *d  = h ? GlobalLock(h) : 0;
+    HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE, (SIZE_T)len);
+    void   *d = h ? GlobalLock(h) : 0;
     if (!d) {
         if (h) GlobalFree(h);
         return 0;
     }
-    memcpy(d, png, (size_t)len);
+    memcpy(d, data, (size_t)len);
     GlobalUnlock(h);
-    if (!OpenClipboard(w ? w->hwnd : 0)) {
-        GlobalFree(h);
+    return h;
+}
+
+extern "C" int w32gui_clipput(void *p, void const *png, long long len,
+                              void const *dib, long long diblen)
+{
+    W32Gui *w  = (W32Gui *)p;
+    UINT    cf = RegisterClipboardFormatW(L"PNG");
+    HGLOBAL h  = cf ? w32global(png, len) : 0;
+    HGLOBAL hd = dib ? w32global(dib, diblen) : 0;
+    if (!h || !OpenClipboard(w ? w->hwnd : 0)) {
+        if (h)  GlobalFree(h);
+        if (hd) GlobalFree(hd);
         return 0;
     }
     EmptyClipboard();
     int ok = SetClipboardData(cf, h) != 0;
-    CloseClipboard();
     if (!ok) {
         GlobalFree(h);
     }
+    // The bitmap is a courtesy: the PNG alone is still a copy
+    if (hd && (!ok || !SetClipboardData(CF_DIBV5, hd))) {
+        GlobalFree(hd);
+    }
+    CloseClipboard();
     return ok;
 }
 
@@ -3395,9 +3412,58 @@ static ClipImage os_guiclipimage(Os *os, Arena *a)
     return r;
 }
 
-static b32 os_guiclipput(Os *os, Arena, Str png)
+// A little-endian 32-bit integer at p.
+static void dibput(u8 *p, u32 v)
 {
-    return w32gui_clipput(os->gui, png.data, png.len);
+    p[0] = (u8)v;
+    p[1] = (u8)(v >> 8);
+    p[2] = (u8)(v >> 16);
+    p[3] = (u8)(v >> 24);
+}
+
+// An image as a CF_DIBV5: a BITMAPV5HEADER, 32-bit BGRA bitfields in
+// sRGB, then its rows bottom-up, as the most programs read. Null if it
+// does not fit a.
+static Str pngdib(Arena *a, Image *p)
+{
+    iz hdr = 124;
+    iz n   = (iz)p->width * p->height * 4;
+    if (!fits(a, hdr + n + 64)) {
+        return {};
+    }
+    u8 *d = allocbytes(a, hdr + n);
+    dibput(d+0,   (u32)hdr);
+    dibput(d+4,   (u32)p->width);
+    dibput(d+8,   (u32)p->height);  // positive: bottom-up
+    d[12] = 1;                      // planes
+    d[14] = 32;                     // bits a pixel
+    dibput(d+16,  3);               // BI_BITFIELDS
+    dibput(d+20,  (u32)n);
+    dibput(d+40,  0x00ff0000);      // red, green, blue, alpha masks
+    dibput(d+44,  0x0000ff00);
+    dibput(d+48,  0x000000ff);
+    dibput(d+52,  0xff000000);
+    dibput(d+56,  0x73524742);      // LCS_sRGB
+    dibput(d+108, 4);               // LCS_GM_IMAGES
+    for (i32 y = 0; y < p->height; y++) {
+        u8 *src = p->rgba + (iz)(p->height-1-y)*p->width*4;
+        u8 *dst = d + hdr + (iz)y*p->width*4;
+        for (i32 x = 0; x < p->width; x++) {
+            dst[x*4+0] = src[x*4+2];
+            dst[x*4+1] = src[x*4+1];
+            dst[x*4+2] = src[x*4+0];
+            dst[x*4+3] = src[x*4+3];
+        }
+    }
+    return {d, hdr + n};
+}
+
+static b32 os_guiclipput(Os *os, Arena scratch, Str png)
+{
+    // A bitmap too, if scratch has the room to decode it
+    Image p   = imgdecode(&scratch, png, (iz)1<<26);
+    Str   dib = p.err.data ? Str{} : pngdib(&scratch, &p);
+    return w32gui_clipput(os->gui, png.data, png.len, dib.data, dib.len);
 }
 
 static u32 os_guilimits(Os *)

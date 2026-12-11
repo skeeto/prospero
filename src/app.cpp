@@ -1259,6 +1259,8 @@ struct ImgView {
     i32         h;
     i32         state;   // IMG_*
     GuiTex     *tex;
+    Region     *raw;     // its file's bytes, kept to copy (imgcopy)
+    Str         png;     // in raw, once ready
     ImgStr      err;
     b32         open;
     b32         focus;   // brought to the front next frame
@@ -2539,6 +2541,7 @@ struct Gui {
     f32                drivey;
     Str                drivecode;    // expected on the clipboard
     Str                driveclip;    // the latest text set on it (driveclipset)
+    Str                driveclippng; // and the latest image (imgcopy)
     f32                dpibase;      // scale before the DPI step
     b32                inmodal;
     i64                modalframes;  // drawn from inside modal loops
@@ -4600,6 +4603,7 @@ static void imgrequest(Gui *g)
 }
 
 static void imgdone(Gui *g, Image *p, Str err);
+static void imgunkeep(Gui *, ImgView *);
 
 // Start the next fetch, if none runs: the Screenshot window's first,
 // then the thumbnail drawn latest.
@@ -4702,6 +4706,13 @@ static void imgdone(Gui *g, Image *p, Str err)
             v->tex   = bigtex(g, f->mem, p);
             v->state = v->tex ? IMG_READY : IMG_FAILED;
             imgset(&v->err, v->tex ? Str{} : Str("out of memory"));
+            // Its bytes, to copy; without the memory, no Copy
+            imgunkeep(g, v);
+            v->raw = v->tex ? os_reserve(g->os, (iz)f->size + 4096) : 0;
+            if (v->raw) {
+                Arena k = newarena(v->raw);
+                v->png  = clone(&k, Str{f->png, (iz)f->size});
+            }
         }
     }
     if (f->r) {
@@ -4810,6 +4821,16 @@ static ImgSlot *imgslot(Gui *g, GuiSession *s, Str path)
     return old;
 }
 
+// The Screenshot window's bytes kept to copy let go.
+static void imgunkeep(Gui *g, ImgView *v)
+{
+    if (v->raw) {
+        os_release(g->os, v->raw);
+    }
+    v->raw = 0;
+    v->png = {};
+}
+
 // Show a screenshot whole in the Screenshot window.
 static void imgopen(Gui *g, GuiSession *s, Str path, i32 w, i32 h)
 {
@@ -4821,6 +4842,7 @@ static void imgopen(Gui *g, GuiSession *s, Str path, i32 w, i32 h)
         return;
     }
     killtex(g, v->tex);
+    imgunkeep(g, v);
     v->tex   = 0;
     v->s     = s;
     v->w     = w;
@@ -4840,6 +4862,7 @@ static void imgclose(Gui *g)
 {
     ImgView *v = &g->img.view;
     killtex(g, v->tex);
+    imgunkeep(g, v);
     v->tex   = 0;
     v->s     = 0;
     v->open  = 0;
@@ -4868,6 +4891,46 @@ static void imgdrop(Gui *g, GuiSession *s)
         m->fetch = {};
         imgnext(g);
     }
+}
+
+static b32  clipownmark(Gui *);
+static void clipownafter(Gui *, Arena, Str);
+
+// Copy an image to the clipboard from its file's bytes, raw: a PNG as
+// it is, any other kind decoded and made one, at its own size, not its
+// texture's, which may be shrunk. Returns 0, logged, on failure.
+static b32 imgcopy(Gui *g, Str raw)
+{
+    // Room to decode it, here or in the platform's (Windows: a bitmap
+    // as well, for programs that take no PNG)
+    Region *r = os_reserve(g->os, IMG_REGION);
+    if (!r) {
+        guilog(g, "cannot copy the image: out of memory");
+        return 0;
+    }
+    Arena a   = newarena(r);
+    Str   png = raw;
+    if (!startswith(raw, "\x89PNG\r\n\x1a\n")) {
+        Image p = imgdecode(&a, raw, IMG_MAXPIXELS);
+        png = p.err.data ? Str{} : pngencodez(&a, p.rgba, p.width, p.height, 0);
+    }
+    b32 ok = 0;
+    if (png.len) {
+        if (g->drive) {
+            g->driveclippng = clone(&g->perm, png);
+        }
+        b32 mark = g->drive && clipownmark(g);
+        ok = os_guiclipput(g->os, a, png);
+        if (ok && mark) {
+            clipownafter(g, a, "a copied image");
+        }
+    }
+    if (!ok) {
+        guilog(g, png.len ? Str("cannot copy the image: the clipboard refused it")
+                          : Str("cannot copy the image: it no longer decodes"));
+    }
+    os_release(g->os, r);
+    return ok;
 }
 
 // A new session in cwd, or with nofolder in a folder of its own, with
@@ -16157,6 +16220,8 @@ enum : i32 {
     CHK_SHOTOPEN,
     CHK_SHOTCLOSED,
     CHK_SHOTFIT,
+    CHK_CLIPIMAGE,    // since the last, an image was copied, a PNG dx by
+                      // dy pixels, or the Screenshot window's size if 0
     CHK_IMGQUIET,
     CHK_THINKFOLD,
     CHK_THINKGREW,
@@ -16633,6 +16698,7 @@ static Str chknames[] = {
     "a thumbnail's click opened the screenshot whole, at its size",
     "closed, the Screenshot window let its texture go",
     "Fit made the screenshot as wide or as tall as its window",
+    "Copy image put the image on the clipboard, a PNG of its own size",
     "no frames while screenshots show, once loaded",
     "reasoning streams folded to one header with its count and clock",
     "the folded header's count grew as it streamed",
@@ -19979,6 +20045,23 @@ static DriveOp m3ops[] = {
     {OP_DOWN, 0, 0, 0, 60, ""},
     {OP_UP, 0, 0, 0, 500, ""},
     {OP_CHECK, CHK_FILEIMAGE, 40, 30, 0, "fit"},
+    // Copied by its context menu, then by Ctrl+C (Cmd+C) once clicked
+    {OP_CLIPTEXT, 0, 0, 0, 100, "not an image"},
+    {OP_MOVE, T_NAMED, 0, 0, 300, "image"},
+    {OP_RDOWN, 0, 0, 0, 60, ""},
+    {OP_RUP, 0, 0, 0, 500, ""},
+    {OP_MOVE, T_NAMED, 0, 0, 300, "Copy image"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_CLIPIMAGE, 40, 30, 0, ""},
+    {OP_CLIPBACK, 0, 0, 0, 100, ""},
+    {OP_CLIPTEXT, 0, 0, 0, 100, "not an image"},
+    {OP_MOVE, T_NAMED, 0, 0, 300, "image"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    CMDKEY(GKEY_C, 500),
+    {OP_CHECK, CHK_CLIPIMAGE, 40, 30, 0, ""},
+    {OP_CLIPBACK, 0, 0, 0, 100, ""},
     {OP_OPENFILE, 0, 0, 0, 300, "files/pixels.png:5"},
     {OP_WAIT, W_FILEREADY, 0, 0, 5000, ""},
     {OP_CHECK, CHK_FILEIMAGE, 40, 30, 0, "fit"},
@@ -25218,6 +25301,15 @@ static DriveOp composeops[] = {
     CLICK(T_NAMED, "Fit", 300),
     {OP_CHECK, CHK_SHOTFIT, 0, 0, 0, ""},
     {OP_SHOT, 0, 0, 0, 300, "compose-fit"},
+    // The image's context menu copies it
+    {OP_CLIPTEXT, 0, 0, 0, 100, "not an image"},
+    {OP_MOVE, T_NAMED, 0, 0, 300, "image"},
+    {OP_RDOWN, 0, 0, 0, 60, ""},
+    {OP_RUP, 0, 0, 0, 500, ""},
+    {OP_SHOT, 0, 0, 0, 300, "compose-imagemenu"},
+    CLICK(T_NAMED, "Copy image", 500),
+    {OP_CHECK, CHK_CLIPIMAGE, 0, 0, 0, ""},
+    {OP_CLIPBACK, 0, 0, 0, 100, ""},
     KEY(GKEY_ESCAPE, 0, 1000),
     {OP_CHECK, CHK_SHOTCLOSED, 0, 0, 0, ""},
     // E2: a text file dropped is attached as a file, its chip in the box,
@@ -29390,7 +29482,55 @@ static b32 drivecheck(Gui *g, i32 chk)
     }
     case CHK_SHOTCLOSED: {
         ImGuiWindow *w = ImGui::FindWindowByName("Screenshot");
-        return !g->img.view.open && !g->img.view.tex && !g->img.dying && (!w || !w->Active);
+        return !g->img.view.open && !g->img.view.tex && !g->img.view.raw && !g->img.dying &&
+               (!w || !w->Active);
+    }
+    case CHK_CLIPIMAGE: {
+        // The clipboard's image, or, where the window system refused a
+        // selection made by synthetic input, what was copied; either way
+        // only once (driveclippng)
+        DriveOp *op = &g->ops[g->drivepc-1];
+        ImgView *iv = &g->img.view;
+        i32      ww = op->dx>0 ? (i32)op->dx : iv->tex ? iv->tex->td.Width  : -1;
+        i32      wh = op->dy>0 ? (i32)op->dy : iv->tex ? iv->tex->td.Height : -1;
+        Region  *r  = os_reserve(g->os, (iz)IMG_REGION + (iz)ATTACH_UPLOAD + 4096);
+        if (!r) {
+            return 0;
+        }
+        Arena     a   = newarena(r);
+        ClipImage c   = os_guiclipimage(g->os, &a);
+        Str       png = c.data;
+        b32       own = g->driveclippng.len > 0;
+        if (!startswith(png, "\x89PNG\r\n\x1a\n") && own &&
+                (os_guilimits(g->os) & GUI_NOSERIAL)) {
+            guilog(g, "drive: the window system refused the selection made by synthetic "
+                      "input (no real input's serial): checking what was copied");
+            png = g->driveclippng;
+        }
+        Image p  = startswith(png, "\x89PNG\r\n\x1a\n") ? imgdecode(&a, png, IMG_MAXPIXELS)
+                                                         : Image{0, 0, 0, Str("no PNG")};
+        b32   ok = own && !p.err.data && p.width==ww && p.height==wh;
+        Buf   b(&a, 256);
+        print(&b, "drive: the clipboard holds ");
+        if (p.err.data) {
+            print(&b, "no image it decodes (");
+            print(&b, p.err);
+            print(&b, ")");
+        } else {
+            print(&b, "a PNG of ");
+            print(&b, (i64)p.width);
+            putbyte(&b, 'x');
+            print(&b, (i64)p.height);
+        }
+        print(&b, own ? Str(", copied") : Str(", nothing copied since the last check"));
+        print(&b, ", want ");
+        print(&b, (i64)ww);
+        putbyte(&b, 'x');
+        print(&b, (i64)wh);
+        guilog(g, finish(&b));
+        g->driveclippng = {};
+        os_release(g->os, r);
+        return ok;
     }
     case CHK_SHOTFIT: {
         // Fit either way: larger or smaller than the window

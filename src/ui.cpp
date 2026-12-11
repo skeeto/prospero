@@ -15366,11 +15366,13 @@ static b32 textfit(Arena a, Str s, f32 width, u32 color, Str tip = {})
     return cut;
 }
 
-// Where drawimage drew its image, if it did.
+// Where drawimage drew its image, if it did, and whether Copy image
+// was asked for.
 struct ImgDrawn {
     b32    shown;
     ImVec2 size;  // at this size
     ImVec2 room;  // in a child this big
+    b32    copy;
 };
 
 // An image whole, w by h pixels, its texture tex (null while it has
@@ -15378,10 +15380,12 @@ struct ImgDrawn {
 // left, larger or smaller. Fit comes first, its tooltip fittip, ahead of
 // a description that
 // shortens to the width, so a narrow window keeps it; then a note, in
-// red if bad, as "Loading..." or why it cannot be shown. The Screenshot
-// window's, and a Files tab's for an image file.
+// red if bad, as "Loading..." or why it cannot be shown. The image's
+// context menu, and Ctrl+C (Cmd+C) while its window has the focus, ask
+// to copy it, unless copywhy says why not. The Screenshot window's, and
+// a Files tab's for an image file.
 static ImgDrawn drawimage(Gui *g, Arena scratch, GuiTex *tex, i32 w, i32 h, b32 *fit, Str desc,
-                          Str fittip, Str note = {}, b32 bad = 0)
+                          Str fittip, Str copywhy, Str note = {}, b32 bad = 0)
 {
     Arena    a = scratch;
     ImgDrawn r = {};
@@ -15409,12 +15413,32 @@ static ImgDrawn drawimage(Gui *g, Arena scratch, GuiTex *tex, i32 w, i32 h, b32 
             s    = s>0 ? s : 1;
             size = v2(size.x*s, size.y*s);
         }
-        ImGui::Image(tex->td.GetTexRef(), size);
+        // A button under it, for its context menu
+        ImVec2 p0 = ImGui::GetCursorScreenPos();
+        ImGui::InvisibleButton("##image", size);
+        ImGui::GetWindowDrawList()->AddImage(tex->td.GetTexRef(), p0, v2(p0.x+size.x, p0.y+size.y));
+        axrole(g, AX_IMAGE);
+        axname(g, desc);
+        itemnamed(g, "image");
+        if (uirclicked(g)) {
+            ImGui::OpenPopup("##imagemenu");
+        }
+        if (ImGui::BeginPopup("##imagemenu", ImGuiWindowFlags_AlwaysAutoResize|
+                              ImGuiWindowFlags_NoTitleBar|ImGuiWindowFlags_NoSavedSettings)) {
+            r.copy |= menutip(g, &a, "Copy image", copywhy, "Put the image on the clipboard",
+                              g->mac ? "Cmd+C" : "Ctrl+C");
+            ImGui::EndPopup();
+        }
         r.shown = 1;
         r.size  = size;
         r.room  = room;
     }
     ImGui::EndChild();
+    if (r.shown && !copywhy.len &&
+            ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) &&
+            ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_C)) {
+        r.copy = 1;
+    }
     return r;
 }
 
@@ -15461,12 +15485,16 @@ static void drawshot(Gui *g)
     Str desc = finish(&b);
     Str note = v->state==IMG_FAILED ? concat(a, "Cannot show the screenshot: ", imgstr(&v->err)) :
                v->state!=IMG_READY  ? Str("Loading...") : Str{};
+    Str copywhy = v->png.len ? Str{} : Str("There was no memory to keep it to copy");
     ImgDrawn d = drawimage(g, g->frame, v->state==IMG_READY ? v->tex : 0, w, h, &v->fit, desc,
-                           "Scale it to fit the window", note, v->state==IMG_FAILED);
+                           "Scale it to fit the window", copywhy, note, v->state==IMG_FAILED);
     if (d.shown) {
         g->shotshown = 1;
         g->shotsize  = d.size;
         g->shotroom  = d.room;
+    }
+    if (d.copy) {
+        imgcopy(g, v->png);
     }
     if (close) {
         imgclose(g);
