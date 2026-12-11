@@ -2117,6 +2117,49 @@ static void test_viewbrief(Test *t)
 
     viewbrief(v, 0);
     expect(t, "brief.back", briefshow(&a, v), "U T A X A U A U T A");
+
+    // Plans turned down are work, but for one answered in the user's own
+    // words; an accepted plan shows. A compaction is work too, between
+    // turns a run of its own, and its line tells of it.
+    a = perm;
+    v = testview(&a);
+    Str plans[] = {
+        R"({"sid":"s","seq":1,"ts":0,"ev":"user","text":"plan it"})",
+        R"({"sid":"s","seq":2,"ts":0,"ev":"turn","n":1})",
+        R"({"sid":"s","seq":3,"ts":1000,"ev":"assistant","turn":1,"attempt":1,)"
+        R"("blocks":[{"t":"call","id":"p1","name":"exit_plan_mode","args":"{}"}]})",
+        R"({"sid":"s","seq":4,"ts":1000,"ev":"ask","req":"p1/ask","call":"p1","kind":"plan",)"
+        R"("tool":"exit_plan_mode","detail":"# One","deadline":0})",
+        R"({"sid":"s","seq":5,"ts":2000,"ev":"answer","req":"p1/ask","decision":"deny","by":"user"})",
+        R"({"sid":"s","seq":6,"ts":2000,"ev":"tool.end","call":"p1","status":"error","text":"no"})",
+        R"({"sid":"s","seq":7,"ts":3000,"ev":"assistant","turn":1,"attempt":1,)"
+        R"("blocks":[{"t":"call","id":"p2","name":"exit_plan_mode","args":"{}"}]})",
+        R"({"sid":"s","seq":8,"ts":3000,"ev":"ask","req":"p2/ask","call":"p2","kind":"plan",)"
+        R"("tool":"exit_plan_mode","detail":"# Two","deadline":0})",
+        R"({"sid":"s","seq":9,"ts":4000,"ev":"answer","req":"p2/ask","decision":"deny","by":"user",)"
+        R"("note":"smaller"})",
+        R"({"sid":"s","seq":10,"ts":4000,"ev":"tool.end","call":"p2","status":"error","text":"no"})",
+        R"({"sid":"s","seq":11,"ts":5000,"ev":"assistant","turn":1,"attempt":1,)"
+        R"("blocks":[{"t":"call","id":"p3","name":"exit_plan_mode","args":"{}"}]})",
+        R"({"sid":"s","seq":12,"ts":5000,"ev":"ask","req":"p3/ask","call":"p3","kind":"plan",)"
+        R"("tool":"exit_plan_mode","detail":"# Three","deadline":0})",
+        R"({"sid":"s","seq":13,"ts":6000,"ev":"answer","req":"p3/ask","decision":"allow","by":"user"})",
+        R"({"sid":"s","seq":14,"ts":6000,"ev":"tool.end","call":"p3","status":"ok","text":"go"})",
+        R"({"sid":"s","seq":15,"ts":7000,"ev":"assistant","turn":1,"attempt":1,)"
+        R"("blocks":[{"t":"text","text":"Planned."}]})",
+        R"({"sid":"s","seq":16,"ts":7000,"ev":"turn.end","turn":1,"why":"done"})",
+        R"({"sid":"s","seq":17,"ts":8000,"ev":"turn","n":2,"via":"compact"})",
+        R"({"sid":"s","seq":18,"ts":8000,"ev":"compact","turn":2,"kind":"summary","why":"manual",)"
+        R"("before":500,"after":100,"summary":"S","model":"m","ms":7})",
+        R"({"sid":"s","seq":19,"ts":9000,"ev":"turn.end","turn":2,"why":"done"})",
+    };
+    for (Str r : plans) {
+        apply(v, a, r);
+    }
+    viewbrief(v, 1);
+    expect(t, "brief.plans", briefshow(&a, v), "U X^h Kh Xh K X^h K A C^h");
+    expect(t, "brief.planwork", runsummary(&a, v, 1), "2 tool calls, 2 failed");
+    expect(t, "brief.compacted", runsummary(&a, v, (i32)v->msgs.len-1), "Compacted");
 }
 
 // An agent message's time: its last delta while it streams, through a

@@ -652,7 +652,8 @@ struct View {
     b32             showtools;  //   open, whatever the mode
     b32             showthink;
     b32             brief;      //   and messages only: each turn's work one
-    f32             runh;       //   line, this tall with its gap (briefruns)
+    f32             runh;       //   line, this tall with its gap (briefruns),
+    f32             runind;     //   its rows, opened, in by this for its rail
     f32             peekh;      // a tail's window, as tall as [ui] tail_lines
     i64             holdnext;   // the first waiting fold's moment, 0 if none
     i64             evts;       // the record being applied's time, epoch ms
@@ -989,8 +990,9 @@ static b32 msghidden(View *v, ViewMsg *m)
 // conversation, the user's messages and the agent's answers, and each
 // turn's work between them, as claude.ai shows it, is a run drawn as one
 // line that opens in place: its tool calls, reasoning, the agent's
-// messages along the way, notes, and asks once answered. A question, a
-// plan, an ask still waiting, a turn's error, marks and cards show.
+// messages along the way, notes, compactions, asks once answered, and
+// plans turned down. A question, a plan accepted or answered in words, an
+// ask still waiting, a turn's error, marks and rewinds show.
 
 // Whether a row that is no message of the conversation shows anyway.
 static b32 briefkeeps(ViewMsg *m)
@@ -999,9 +1001,17 @@ static b32 briefkeeps(ViewMsg *m)
     case VIEW_TOOL:
     case VIEW_THINK:
         return 0;
-    case VIEW_ASK:
-        return m->tool->answer==VASK_PENDING || m->tool->qs.len ||
-               m->tool->kind=="question" || startswith(m->tool->kind, "plan");
+    case VIEW_ASK: {
+        // A plan shows once accepted, or turned down in the user's own
+        // words; one turned down without them was a step in the work
+        ViewTool *t = m->tool;
+        if (startswith(t->kind, "plan")) {
+            return t->answer!=VASK_DENIED || (t->by=="user" && t->note.len);
+        }
+        return t->answer==VASK_PENDING || t->qs.len || t->kind=="question";
+    }
+    case VIEW_COMPACT:
+        return 0;  // a note in its run's line (runsummary)
     case VIEW_NOTE:
         // How a turn ended, when not by itself, with Continue below it
         return m->label=="Error" || m->label=="Turn ended" || m->label=="Side chat";
@@ -1062,6 +1072,13 @@ static b32 runhead(View *v, iz i)
     return v->brief && v->msgs[i].run==i+1;
 }
 
+// How far in a row is laid out: a run's rows, opened, nest inside its
+// rail (ui.cpp drawrunrails).
+static f32 msgindent(View *v, ViewMsg *m)
+{
+    return v->brief && m->run>0 ? v->runind : 0;
+}
+
 // Messages only, or everything, for the session: the place stays.
 // Returns whether anything changed.
 static b32 viewbrief(View *v, b32 on)
@@ -1089,7 +1106,7 @@ static void printsecs(Buf *, i64);
 // how long it took, and while it is the work going on, what runs now.
 static Str runsummary(Arena *a, View *v, i32 head)
 {
-    i32  calls = 0, failed = 0, says = 0, thinks = 0;
+    i32  calls = 0, failed = 0, says = 0, thinks = 0, compacts = 0;
     i64  beg = 0, end = 0;
     Str  names[3] = {};
     i32  nnames = 0, more = 0;
@@ -1139,6 +1156,9 @@ static Str runsummary(Arena *a, View *v, i32 head)
             says++;
             now = m->prov ? Str("writing\xe2\x80\xa6") : now;
             break;
+        case VIEW_COMPACT:
+            compacts++;
+            break;
         }
         beg = t0 && (!beg || t0<beg) ? t0 : beg;
         end = t1>end ? t1 : end;
@@ -1161,6 +1181,14 @@ static Str runsummary(Arena *a, View *v, i32 head)
     }
     if (!calls && !says && thinks) {
         print(&b, "Reasoning");
+    }
+    if (compacts) {
+        // What follows works from a summary, so it is told even folded
+        print(&b, b.len ? Str(" \xc2\xb7 compacted") : Str("Compacted"));
+        if (compacts > 1) {
+            print(&b, " \xc3\x97");
+            print(&b, (i64)compacts);
+        }
     } else if (!b.len) {
         print(&b, "Notes");
     }
@@ -4437,6 +4465,7 @@ static MsgLayout *msglayout(View *v, i32 i, Measure *ms, f32 width, f32 scale)
 {
     ViewMsg   *m = &v->msgs[i];
     ViewCache *c = v->c;
+    width -= msgindent(v, m);
     if (m->layoutver!=m->ver || m->layoutgen!=c->gen || m->layoutw!=width ||
             !m->measured) {
         if ((m->collapsed && !m->peek) || msghidden(v, m) ||
@@ -4516,9 +4545,10 @@ static f64 viewtops(View *v, f32 width, f32 charw, f32 lineh)
         f64 y = 0;
         for (iz i = 0; i < v->msgs.len; i++) {
             ViewMsg *m = &v->msgs[i];
-            if (!m->measured || m->layoutw!=width) {
+            f32      w = width - msgindent(v, m);
+            if (!m->measured || m->layoutw!=w) {
                 m->measured = 0;
-                m->h = estimate(m, width, charw, lineh, peekwin(v, m));
+                m->h = estimate(m, w, charw, lineh, peekwin(v, m));
             }
             y += runhead(v, i) ? v->runh : 0;  // its run's line above it
             m->top = y;

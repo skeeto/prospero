@@ -4827,7 +4827,8 @@ static TextHit textmouse(Gui *g, TextArea *ta, Str name)
             MsgLayout *ml = msglayout(v, i, &g->measure, ta->width, sc);
             f32 ly = (f32)(cy - m->top - ta->head);
             r.at.msg = i;
-            f32 lx = io.MousePos.x - wpos.x - ta->pad - ta->padx + ta->scrollx;
+            f32 lx = io.MousePos.x - wpos.x - ta->pad - ta->padx + ta->scrollx -
+                     msgindent(v, m);
             r.at.off = ly<0 || m->collapsed ? 0 : msghit(&g->measure, msgdoc(v, i), ml, lx, ly);
             if (ly > m->h) r.at.off = (i32)m->text.len;
             r.hit  = 1;
@@ -6529,6 +6530,65 @@ static void drawrunline(Gui *g, View *v, i32 i, ImVec2 wpos, f32 scrolly, f32 wi
     ImGui::PopID();
 }
 
+// The rails of opened runs, messages only (#142): a bar down the left
+// of the run's line and its rows, nested inside it, that closes the run
+// from anywhere along it, as a row's rail folds the row.
+static void drawrunrails(Gui *g, View *v, i32 d0, i32 d1, ImVec2 wpos, f32 scrolly,
+                         f32 winh, f32 width, f32 pad)
+{
+    if (!v->brief || d0<0 || d0>=v->msgs.len) {
+        return;
+    }
+    f32         sc  = g->scale;
+    ImDrawList *dl  = ImGui::GetWindowDrawList();
+    f32         top = wpos.y;
+    f32         bot = wpos.y + winh;
+    i32         i   = v->msgs[d0].run>0 ? v->msgs[d0].run-1 : d0;
+    for (; i<=d1 && i<v->msgs.len; i++) {
+        if (!runhead(v, i) || !v->msgs[i].runopen) {
+            continue;
+        }
+        f64 end = v->msgs[i].top;
+        i32 j   = i;
+        for (; j<v->msgs.len && (v->msgs[j].run==i+1 || v->msgs[j].cuts); j++) {
+            ViewMsg *m = &v->msgs[j];
+            if (!msghidden(v, m)) {
+                end = m->top + v->extra + m->h + msgfoot(v, m);
+            }
+        }
+        f32    y0   = wpos.y + (f32)(v->msgs[i].top - v->runh - scrolly);
+        f32    y1   = wpos.y + (f32)(end - scrolly);
+        ImVec2 box0 = v2(wpos.x+pad/4, y0);
+        ImVec2 box1 = v2(wpos.x+pad*1.5f+width, y1);
+        f32    r0   = y0 + v->extra;  // below its line, which has its own button
+        r0 = r0>top ? r0 : top;
+        f32    r1   = y1<bot ? y1 : bot;
+        if (r1-r0 < 1) {
+            i = j - 1;
+            continue;
+        }
+        ImGui::PushID(i);
+        ImGui::SetCursorScreenPos(v2(wpos.x, r0));
+        b32 go  = ImGui::InvisibleButton("##runrail", v2(pad/4 + v->runind, r1 - r0));
+        axrole(g, AX_NONE);  // its line's toggle, at its side
+        b32 hov = ImGui::IsItemHovered() || ImGui::IsItemActive();
+        itemrect(g, RECT_RUNRAIL);
+        if (hov) {
+            dl->AddRectFilled(v2(box0.x, r0), v2(box0.x+5*sc, r1), g->pal->active);
+            dl->AddRect(box0, box1, fade(g->pal->active, 0.5f), 4*sc, sc);
+            ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+            itemtip("Hide this work again");
+        } else {
+            dl->AddRectFilled(v2(box0.x, r0), v2(box0.x+3*sc, r1), fade(g->pal->dim, 0.5f));
+        }
+        if (go) {
+            togglerun(v, i);  // the place stays, on its line (foldkeep)
+        }
+        ImGui::PopID();
+        i = j - 1;
+    }
+}
+
 static void drawtranscript(Gui *g)
 {
     GuiSession *gs = g->sess ? g->sess : &g->nosession;
@@ -6611,6 +6671,10 @@ static void drawtranscript(Gui *g)
         v->topsdirty = 1;
     }
     v->runh  = extra + v->gap;  // a run's line, as a folded row
+    if (v->runind != pad) {
+        v->topsdirty = 1;
+    }
+    v->runind = pad;  // its rows opened, in from its rail
     viewpeekh(v, (f32)(g->taillines ? g->taillines : 8) * fm.lineh);
     {
         // Folds the view made by itself fold once their moment passes
@@ -6918,7 +6982,8 @@ static void drawtranscript(Gui *g)
     }
     i32 latest[] = {RECT_USERMSG, RECT_TASKLINK, RECT_UNDO, RECT_REWINDTURN, RECT_FORCE,
                     RECT_CUTUNDO, RECT_COMPACTHDR,
-                    RECT_THINKHDR, RECT_ALWAYS, RECT_RAIL, RECT_TOOLPATH};
+                    RECT_THINKHDR, RECT_ALWAYS, RECT_RAIL, RECT_TOOLPATH,
+                    RECT_RUNLINE, RECT_RUNRAIL};
     for (iz i = 0; i < countof(latest); i++) {
         g->rects[latest[i]] = {};  // the latest drawn, or none
     }
@@ -6945,12 +7010,17 @@ static void drawtranscript(Gui *g)
         }
         ViewMsg   *m     = &v->msgs[i];
         MsgLayout *ml    = msglayout(v, i, &g->measure, width, sc);
+        f32        ind   = msgindent(v, m);  // in a run's rail
+        f32        left  = wpos.x + ind;
+        f32        w     = width - ind;
         f32        y     = wpos.y + (f32)(m->top - scrolly);
-        f32        x     = wpos.x + pad;
+        f32        x     = left + pad;
         f32        alpha = m->faded ? 0.45f : 1;
         f32        mfoot = msgfoot(v, m);
-        ImVec2     box0  = v2(wpos.x+pad/4, y);
+        ImVec2     box0  = v2(left+pad/4, y);
         ImVec2     box1  = v2(wpos.x+pad*1.5f+width, y+v->extra+m->h+mfoot);
+        TextArea   rta   = ta;
+        rta.width = w;
 
         // Backgrounds: the user's messages, tool rows, ask cards
         sp->SetCurrentChannel(dl, CH_BG);
@@ -6977,7 +7047,7 @@ static void drawtranscript(Gui *g)
         sp->SetCurrentChannel(dl, CH_TEXT);
         MsgAction act = msgaction(g, g->sess, v, m);
         f32       actw = act.kind ? actwidth(&act) + 8*sc : 0;
-        Pen    p    = {dl, &g->fonts, x, y + pad/4, x + width - actw, smallsize(&g->fonts)};
+        Pen    p    = {dl, &g->fonts, x, y + pad/4, x + w - actw, smallsize(&g->fonts)};
         ImVec2 path = drawheader(g, &p, v, m, nowms);
         if ((m->role==VIEW_USER || m->role==VIEW_ASSISTANT) && m->ts &&
                 ImGui::IsWindowHovered() && ImGui::IsMouseHoveringRect(box0, box1)) {
@@ -6998,10 +7068,10 @@ static void drawtranscript(Gui *g)
         }
         if (!m->collapsed) {
             Marks mk = msgmarks(g, v, i);
-            drawmsgtext(g, g->frame, dl, sp, &ta, i, ml, v2(x, y + head), sel, &mk, alpha, 1);
+            drawmsgtext(g, g->frame, dl, sp, &rta, i, ml, v2(x, y + head), sel, &mk, alpha, 1);
         } else if (m->peek && m->h>0) {
             u32 bg = m->role==VIEW_TOOL ? g->pal->toolbg : g->pal->panel;
-            f32 th = drawtail(g, g->frame, dl, sp, &ta, i, ml, v2(x, y + head), m->h, bg, alpha);
+            f32 th = drawtail(g, g->frame, dl, sp, &rta, i, ml, v2(x, y + head), m->h, bg, alpha);
             g->tailsdrawn += th > 0;
             g->tailh       = th>0 ? th : g->tailh;
         }
@@ -7015,7 +7085,7 @@ static void drawtranscript(Gui *g)
         if (m->fold || m->role==VIEW_TOOL || m->role==VIEW_THINK) {
             // The header toggles the body, but for its action
             ImGui::SetCursorScreenPos(v2(x, y));
-            b32   go = ImGui::InvisibleButton("##toggle", v2(width - actw, head));
+            b32   go = ImGui::InvisibleButton("##toggle", v2(w - actw, head));
             Arena ha = g->frame;
             axname(g, headername(&ha, v, m));
             axexpanded(g, !m->collapsed);
@@ -7038,7 +7108,7 @@ static void drawtranscript(Gui *g)
             }
         }
         if (act.kind) {
-            ImGui::SetCursorScreenPos(v2(x + width - act.w, y + pad/4));
+            ImGui::SetCursorScreenPos(v2(x + w - act.w, y + pad/4));
             drawaction(g, gs, m, &act);
         }
         // The fold rail: the bar at the left of a message that folds, a
@@ -7050,8 +7120,8 @@ static void drawtranscript(Gui *g)
         f32 r0    = box0.y>top ? box0.y : top;
         f32 r1    = box1.y<bot ? box1.y : bot;
         if (folds && r1-r0>=1) {
-            ImGui::SetCursorScreenPos(v2(wpos.x, r0));
-            b32 go  = ImGui::InvisibleButton("##rail", v2(x - wpos.x, r1 - r0));
+            ImGui::SetCursorScreenPos(v2(left, r0));
+            b32 go  = ImGui::InvisibleButton("##rail", v2(x - left, r1 - r0));
             axrole(g, AX_NONE);  // the header's toggle, at its side
             b32 hov = ImGui::IsItemHovered() || ImGui::IsItemActive();
             itemrect(g, RECT_RAIL);
@@ -7095,7 +7165,7 @@ static void drawtranscript(Gui *g)
             bg.kind  = ACT_BACKGROUND;
             bg.label = bglabel;
             bg.w     = act.bgw;
-            ImGui::SetCursorScreenPos(v2(x + width - actwidth(&act), y + pad/4));
+            ImGui::SetCursorScreenPos(v2(x + w - actwidth(&act), y + pad/4));
             drawaction(g, gs, m, &bg);
         }
         Thumb th = msgthumb(v, m);
@@ -7115,7 +7185,7 @@ static void drawtranscript(Gui *g)
             }
         } else if (mfoot>0 && m->role==VIEW_ASK && m->tool->qs.len) {
             ImGui::SetCursorScreenPos(v2(x, y + head + m->h + pad/4));
-            questionform(g, gs, m, width, 1, i==lastask);
+            questionform(g, gs, m, w, 1, i==lastask);
         } else if (mfoot>0 && m->role==VIEW_ASK) {
             ImGui::SetCursorScreenPos(v2(x, y + head + m->h + pad/4));
             drawaskbuttons(g, gs, m, i==lastask);
@@ -7132,6 +7202,7 @@ static void drawtranscript(Gui *g)
         ImGui::PopID();
     }
     sp->Merge(dl);
+    drawrunrails(g, v, d0, d1, wpos, scrolly, winh, width, pad);
     if (shows.len && gs->view==v && gs->view->queue.len>=shows.len) {
         // The session measured, which a click above may have made no
         // longer the current one

@@ -277,6 +277,7 @@ enum : i32 {
     RECT_THINKBTN,
     RECT_BRIEFBTN,   //   and Messages only
     RECT_RUNLINE,    // a run's line, messages only: the latest drawn
+    RECT_RUNRAIL,    // an opened run's rail: the latest drawn
     RECT_FINDFIELD,  // the find bar's field
     RECT_FINDNEXT,   // and its next arrow
     RECT_GAUGE,      // the context gauge
@@ -15988,6 +15989,9 @@ enum : i32 {
     T_SHELLBTN,    // the session bar's toggles
     T_TOOLSBTN,
     T_THINKBTN,
+    T_BRIEFBTN,
+    T_RUNLINE,     // the latest run's line drawn, messages only
+    T_RUNRAIL,     // the latest opened run's rail drawn
     T_FINDNEXT,    // the find bar's next arrow
     T_GAUGE,       // the context gauge
     T_PAGECOMBO,   // the settings' pages as a combo, when narrow
@@ -16184,6 +16188,10 @@ enum : i32 {
     CHK_SHOWTOOLS,
     CHK_SHOWTHINK,
     CHK_THINKBACK,
+    CHK_BRIEFON,
+    CHK_RUNOPEN,
+    CHK_RUNCLOSED,
+    CHK_BRIEFOFF,
     CHK_FINDOPEN,
     CHK_FINDFOLDED,
     CHK_FOUND,
@@ -16656,6 +16664,10 @@ static Str chknames[] = {
     "the session's toggle opened every tool row, the setting unchanged",
     "the session's toggle opened all reasoning",
     "toggled off, reasoning folded again but for what the user opened",
+    "messages only: some turn's work one line, drawn",
+    "a run's line opened its work, nested inside its rail",
+    "the run's rail closed the work again, its line in view",
+    "messages only off: everything again",
     "the find bar opened with its field focused",
     "folded reasoning is not searched",
     "found in reasoning opened by its toggle, and scrolled to",
@@ -18042,6 +18054,32 @@ static DriveOp m3ops[] = {
     {OP_KEYUP, 0, GKEY_SHIFT, KEY_CMD, 50, ""},
     {OP_KEYUP, 0, GKEY_CMD, 0, 300, ""},
     {OP_CHECK, CHK_THINKBACK, 0, 0, 0, ""},
+    // Messages only (#142): each turn's work one line, from the top one
+    // opened from it and closed again from its rail, then everything
+    // again, at the end
+    {OP_MOVE, T_BRIEFBTN, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 400, ""},
+    {OP_MOVE, T_TRANSCRIPT, 0, 0, 100, ""},
+    {OP_WHEEL, 0, 0, 100, 50, ""},
+    {OP_WHEEL, 0, 0, 100, 800, ""},
+    {OP_CHECK, CHK_BRIEFON, 0, 0, 0, ""},
+    {OP_MOVE, T_RUNLINE, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 400, ""},
+    {OP_CHECK, CHK_RUNOPEN, 0, 0, 0, ""},
+    {OP_SHOT, 0, 0, 0, 300, "22-runopen"},
+    {OP_MOVE, T_RUNRAIL, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 400, ""},
+    {OP_CHECK, CHK_RUNCLOSED, 0, 0, 0, ""},
+    {OP_MOVE, T_BRIEFBTN, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 400, ""},
+    {OP_CHECK, CHK_BRIEFOFF, 0, 0, 0, ""},
+    {OP_MOVE, T_TRANSCRIPT, 0, 0, 100, ""},
+    {OP_WHEEL, 0, 0, -100, 50, ""},
+    {OP_WHEEL, 0, 0, -100, 800, ""},
     // Find, opened by Cmd+F (Ctrl elsewhere): not in folded reasoning,
     // but in reasoning the toggle opens; Enter to the next match and
     // Shift+Enter back; nothing drawn while the matches show; folded
@@ -27104,6 +27142,9 @@ static ImVec2 targetpos(Gui *g, Arena scratch, i32 t)
     case T_SHELLBTN:      return rectcenter(g->rects[RECT_SHELLBTN]);
     case T_TOOLSBTN:      return rectcenter(g->rects[RECT_TOOLSBTN]);
     case T_THINKBTN:      return rectcenter(g->rects[RECT_THINKBTN]);
+    case T_BRIEFBTN:      return rectcenter(g->rects[RECT_BRIEFBTN]);
+    case T_RUNLINE:       return rectcenter(g->rects[RECT_RUNLINE]);
+    case T_RUNRAIL:       return rectcenter(g->rects[RECT_RUNRAIL]);
     case T_FINDNEXT:      return rectcenter(g->rects[RECT_FINDNEXT]);
     case T_GAUGE:         return rectcenter(g->rects[RECT_GAUGE]);
     case T_PAGECOMBO:     return rectcenter(g->rects[RECT_PAGECOMBO]);
@@ -29649,6 +29690,47 @@ static b32 drivecheck(Gui *g, i32 chk)
     case CHK_SHOWTOOLS:  return g->toolset==TOOLS_AUTO && v->showtools && toolsas(v, 0);
     case CHK_SHOWTHINK:  return g->thinkset==THINK_FOLD && v->showthink && thinkas(v, 0);
     case CHK_THINKBACK:  return !v->showthink && thinkas(v, 1);
+    case CHK_BRIEFON:
+    case CHK_RUNOPEN:
+    case CHK_RUNCLOSED: {
+        // Some work folded into a run's line, drawn; opened, its rows
+        // shown inside its rail; closed from there, its line in view
+        i32 runs = 0, open = 0, inside = 0;
+        for (iz i = 0; i < v->msgs.len; i++) {
+            ViewMsg *m = &v->msgs[i];
+            runs   += runhead(v, i);
+            open   += runhead(v, i) && m->runopen;
+            inside += m->run>0 && !msghidden(v, m) && msgindent(v, m)>0;
+        }
+        b32 line = g->rects[RECT_RUNLINE].y1 > g->rects[RECT_RUNLINE].y0;
+        b32 rail = g->rects[RECT_RUNRAIL].y1 > g->rects[RECT_RUNRAIL].y0;
+        {
+            Arena a = g->frame;
+            Buf   b(&a, 128);
+            print(&b, "drive: messages only ");
+            print(&b, (i64)v->brief);
+            print(&b, ", runs ");
+            print(&b, (i64)runs);
+            print(&b, ", open ");
+            print(&b, (i64)open);
+            print(&b, ", rows inside ");
+            print(&b, (i64)inside);
+            print(&b, ", line ");
+            print(&b, (i64)line);
+            print(&b, ", rail ");
+            print(&b, (i64)rail);
+            print(&b, ", rows ");
+            print(&b, (i64)v->msgs.len);
+            guilog(g, finish(&b));
+        }
+        if (!v->brief || !runs || !line) {
+            return 0;
+        } else if (chk == CHK_RUNOPEN) {
+            return open==1 && inside && rail;
+        }
+        return !open && !rail;
+    }
+    case CHK_BRIEFOFF:   return !v->brief && g->rects[RECT_RUNLINE].y1==g->rects[RECT_RUNLINE].y0;
     case CHK_FINDOPEN:   return g->findopen && g->findactive;
     case CHK_FINDFOLDED:
         return g->findopen && !g->search->hits.len && !v->showthink &&
