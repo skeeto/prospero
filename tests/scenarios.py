@@ -4331,6 +4331,30 @@ def sandbox_read(t):
 
 
 @scenario(conf={"_tools": {"auto_resume": 0}}, bound=60)
+def sandbox_tmpname(t):
+    """A folder in /tmp named prospero-something, not Prospero's own
+    (prospero-UID, its scratch, and prospero-UID-HASH, its links), is
+    another program's or a project's: sandboxed programs see it as any
+    other, not hidden as Prospero's sockets are."""
+    if getattr(t.host, "windows", False):
+        raise Skip("no /tmp")
+    sbhost(t)
+    d = f"/tmp/prospero-sbname-{t.nonce}"
+    os.makedirs(d, exist_ok=True)
+    try:
+        with open(os.path.join(d, "f"), "w") as f:
+            f.write("seen-5c2a\n")
+        h, sid, run = sbsession(t)
+        try:
+            got = run(f"/bin/cat {shlex.quote(d)}/f; echo rc=$?")
+            t.check("seen-5c2a" in got and "rc=0" in got, f"a prospero-* folder: {got!r}")
+        finally:
+            h.close()
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+@scenario(conf={"_tools": {"auto_resume": 0}}, bound=60)
 def sandbox_socket(t):
     """Sandboxed programs reach no socket of Prospero's state, directly
     or through a link in /tmp, while one in the workspace answers; nor,

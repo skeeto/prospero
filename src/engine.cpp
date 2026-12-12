@@ -7969,7 +7969,12 @@ static Slice<SbGuardPath> sandboxsockets(Engine *e, Arena *a)
     if (e->statedir.len) {
         dir(join(a, e->statedir, "run"));
     }
-    sbprefix(e, a, &r, tmp, "prospero-");  // the link to it (os_endpoint)
+    // This user's own names in /tmp: the scratch base, prospero-UID
+    // (os_scratchdir), and the links to the sockets, prospero-UID-HASH
+    // (os_endpoint). Never all of prospero-*, which would hide any
+    // folder so named, such as a project's, or the working directory.
+    Str own = basename(os_scratchdir(e->os, a));
+    sbprefix(e, a, &r, tmp, startswith(own, "prospero-") ? own : Str("prospero-"));
     #ifdef __APPLE__
     r = push(a, r, SbGuardPath{"22", GUARDP_TCP});  // sshd: a port, not a path
     #endif
