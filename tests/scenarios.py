@@ -1400,9 +1400,8 @@ def soft_stop(t):
         pids = t.pids("softpid")
         # Until the sleep has started: a CTRL_BREAK before it, between the
         # shell's commands, reaches only the shell, and w64devkit's sh
-        # (unabashed) takes it as SIGQUIT, which bash ignores, and no
-        # longer counts it against the next program when SIGINT is
-        # ignored, as it is in a process group of its own
+        # (unabashed) takes it as SIGQUIT, which bash ignores, so the
+        # sleep starts after it and runs until the kill
         time.sleep(0.3)
         t0 = time.monotonic()
         h.call("cancel", sid=sid)
