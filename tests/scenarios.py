@@ -397,6 +397,25 @@ class XpHost(SshHost):
             raise RuntimeError(f"remote script failed: {script[:2000]}\n{r.stderr}")
         return r.stdout
 
+    def write(self, path, data):
+        """As SshHost's, then for a big file, until it has every byte: a
+        command can end here before what it wrote is all in the file (a
+        PDF of 17 MB was read short), so the next step would read part."""
+        if isinstance(data, str):
+            data = data.encode()
+        super().write(path, data)
+        if len(data) < 1 << 20:
+            return
+        q = shlex.quote(path)
+        deadline = time.monotonic() + 60
+        while True:
+            got = self.sh(f"wc -c < {q}", check=False).strip()
+            if got == str(len(data)):
+                return
+            if time.monotonic() > deadline:
+                raise RuntimeError(f"{path}: {got} of {len(data)} bytes after a minute")
+            time.sleep(0.5)
+
     def popen(self, args, cwd, stdin=False, env=None):
         sets = "".join(f"{k}={shlex.quote(v)} " for k, v in (env or {}).items())
         if self.binpath and "PATH" not in (env or {}):
@@ -1379,6 +1398,12 @@ def soft_stop(t):
         while time.monotonic() < deadline and not t.pids("softpid"):
             time.sleep(0.05)
         pids = t.pids("softpid")
+        # Until the sleep has started: a CTRL_BREAK before it, between the
+        # shell's commands, reaches only the shell, and w64devkit's sh
+        # (unabashed) takes it as SIGQUIT, which bash ignores, and no
+        # longer counts it against the next program when SIGINT is
+        # ignored, as it is in a process group of its own
+        time.sleep(0.3)
         t0 = time.monotonic()
         h.call("cancel", sid=sid)
         end = h.wait(lambda e: e.get("ev") == "turn.end" and e.get("sid") == sid)
@@ -2917,6 +2942,26 @@ def busybox(t):
     return bb
 
 
+def winsh(t):
+    """The shell argvprog's programs run their script with on Windows:
+    busybox's sh applet, as (busybox.exe, ["sh"]), or, where busybox has
+    no shell (w64devkit from 2.12, whose sh.exe is unabashed, a port of
+    bash), w64devkit's sh.exe beside it, as (sh.exe, [])."""
+    got = getattr(t.host, "winsh", None)
+    if got:
+        return got
+    bb = busybox(t)
+    sh = bb[:-len("busybox.exe")] + "sh.exe"
+    if isinstance(t.host, LocalHost):
+        r = subprocess.run([bb, "sh", "-c", "exit 0"], capture_output=True)
+        has = r.returncode == 0
+    else:
+        has = t.host.sh(f"{shlex.quote(bb)} sh -c 'exit 0' && echo has",
+                        check=False).strip() == "has"
+    t.host.winsh = (bb, ["sh"]) if has else (sh, [])
+    return t.host.winsh
+
+
 def hostcopy(t, src, dst):
     if isinstance(t.host, LocalHost):
         shutil.copyfile(src, dst)
@@ -2946,25 +2991,31 @@ class Argv:
 def argvprog(t, d, name, copy=False):
     """A program in d that prints each of its words in brackets, a line
     each, then the directory it runs in and its PATH: an Argv. On POSIX
-    the script itself, d/name. On Windows busybox.exe running it, by
-    sh: w64devkit's own, or with copy a copy in d named busybox-NAME.exe
-    (which busybox runs as itself, by its prefix), for a program found
-    on PATH by its name, or one in a directory of its own."""
+    the script itself, d/name. On Windows a shell running it (winsh):
+    w64devkit's own, or with copy a copy in d, for a program found on
+    PATH by its name, or one in a directory of its own. A copy of
+    busybox.exe is named busybox-NAME.exe, which busybox runs as itself,
+    by its prefix; a copy of sh.exe is named NAME.exe."""
     t.host.mkdir(d)
     p = t.host.join(d, name)
-    t.host.write(p, "#!/bin/sh\nfor a in \"$@\"; do printf '[%s]\\n' \"$a\"; done\n"
-                    "echo \"cwd=$(pwd -P)\"\necho \"PATH=$PATH\"\n")
+    body = ("for a in \"$@\"; do printf '[%s]\\n' \"$a\"; done\n"
+            "echo \"cwd=$(pwd -P)\"\necho \"PATH=$PATH\"\n")
     if not t.host.windows:
+        t.host.write(p, "#!/bin/sh\n" + body)
         os.chmod(p, 0o755)
         return Argv(p, name, "", [p], p)
-    bb = busybox(t)
-    head = "busybox"
+    prog, applet = winsh(t)
+    # unabashed named other than sh shows paths as MSYS2's bash does,
+    # /c/x:/d/y, until told to show them as busybox's sh does
+    t.host.write(p, "#!/bin/sh\n" + ("" if applet else "shopt -u msyspath\n") + body)
+    head = "busybox" if applet else "sh"
     if copy:
-        head = "busybox-" + name
-        bb2 = t.host.join(d, head + ".exe")
-        hostcopy(t, bb, bb2)
-        bb = bb2
-    return Argv(bb, head, f"{{sh}} {{{p}}} ", [bb, "sh", p], p)
+        head = "busybox-" + name if applet else name
+        prog2 = t.host.join(d, head + ".exe")
+        hostcopy(t, prog, prog2)
+        prog = prog2
+    hidden = "".join(f"{{{w}}} " for w in applet) + f"{{{p}}} "
+    return Argv(prog, head, hidden, [prog, *applet, p], p)
 
 
 def pathword(t, path):
@@ -3154,7 +3205,7 @@ def command_resolve(t):
     to one whose program is gone, whose usage changed, or whose name now
     finds another program is refused; a compaction offers them as they
     are, and warns of one it drops. On Windows the programs are copies
-    of busybox.exe, busybox-NAME.exe, found by NAME with no .exe."""
+    of a shell (argvprog), found by NAME with no .exe."""
     work, base = t.work, t.base
     inwork = argvprog(t, work, "tool", copy=True)
     argvprog(t, t.host.join(work, "bin"), "mytool", copy=True)
@@ -24373,7 +24424,8 @@ def term_wait(t):
     if t.host.windows:
         shell = "powershell"
         line = 'Start-Sleep 3; cmd /c "echo done-x& exit 7"'
-        busy = "ping -n 4 127.0.0.1 >$null"
+        # Windows' own: w64devkit's bin, first on PATH, has busybox's
+        busy = "& $env:SystemRoot\\System32\\PING.EXE -n 4 127.0.0.1 >$null"
     else:
         shell = "bash"
         env["HOME"] = hookhome(t, "home", {".bashrc": "PS1='p$ '\n"})
