@@ -18122,7 +18122,8 @@ static DriveOp m3ops[] = {
     {OP_CHECK, CHK_THINKBACK, 0, 0, 0, ""},
     // Messages only (#142): each turn's work one line, from the top one
     // opened from it and closed again from its rail, then everything
-    // again, at the end
+    // again, at the end. A short window (the Mac's) has that line at its
+    // foot, its work opened below, so a scroll brings the work in view
     {OP_MOVE, T_BRIEFBTN, 0, 0, 100, ""},
     {OP_DOWN, 0, 0, 0, 60, ""},
     {OP_UP, 0, 0, 0, 400, ""},
@@ -18133,6 +18134,7 @@ static DriveOp m3ops[] = {
     {OP_MOVE, T_RUNLINE, 0, 0, 100, ""},
     {OP_DOWN, 0, 0, 0, 60, ""},
     {OP_UP, 0, 0, 0, 400, ""},
+    {OP_WHEEL, 0, 0, -2, 800, ""},
     {OP_CHECK, CHK_RUNOPEN, 0, 0, 0, ""},
     {OP_SHOT, 0, 0, 0, 300, "22-runopen"},
     {OP_MOVE, T_RUNRAIL, 0, 0, 100, ""},
