@@ -418,7 +418,9 @@ recommendations. To set the questions aside instead, when they rest on
 an assumption you would rather correct, write a note (Skip becomes Send
 note instead), or send a message, which waits behind the questions,
 and then skip: the agent reads the note or the message in place of its
-recommendations. In Plan mode the questions wait with no countdown;
+recommendations. In Plan mode it then asks again what is still
+undecided, rather than plan on its own choices, so a question of yours
+gets its answer first. In Plan mode the questions wait with no countdown;
 otherwise they are skipped after `[guard] question_timeout` (300 s;
 0 for no limit), a countdown that starts over whenever you work on the card. A
 notification tells of them (`[ui] notify` `allow`). Only the sessions

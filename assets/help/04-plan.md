@@ -114,7 +114,9 @@ it with your answers. To set the questions aside, say when they rest on
 an assumption you want to correct first, write the correction in the
 note and click **Send note instead**, or send it from the prompt box
 and then click **Skip**: either way the agent reads your words in place
-of its recommendations. A notification tells of the questions while you look elsewhere (`[ui]
+of its recommendations. In Plan mode the questions stay open: the agent
+answers a question of yours first, then asks again what is still
+undecided, rather than plan on its own choices. A notification tells of the questions while you look elsewhere (`[ui]
 notify`). In Plan mode they wait for you with no countdown, as you
 mean to review a plan soon. Otherwise they are skipped after `[guard]
 question_timeout` (300 seconds, or no limit at 0), with the agent

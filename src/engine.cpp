@@ -5435,7 +5435,10 @@ static Str planrules(Session *s, Arena *a)
               "this conversation, so name the files, the decisions made and "
               "the user's constraints rather than refer to what was said. "
               "Once it is complete, call exit_plan_mode to ask the user to "
-              "approve it. ");
+              "approve it. Not every turn ends with a plan: while the user "
+              "asks about the code or weighs options, answer them and end "
+              "your turn. Write the plan once the decisions it needs are "
+              "made, or when the user asks for it. ");
     print(&b, tooloffered(&s->te, TOOL_ASKUSER)
               ? Str("If the user must decide something first, ask with "
                     "ask_user before you write the plan.")
@@ -5963,9 +5966,12 @@ static void planresolve(Session *s, Arena scratch, b32 allow, i32 by, Str note,
 // for an allow), or why there are none. A cancel has its own. A skip
 // with a steer waiting (steered), which the agent reads next, sets the
 // questions aside for it rather than taking the recommendations: the
-// user's way to say "not these" (#127).
+// user's way to say "not these" (#127). In plan mode, words of the
+// user's with a skip leave the questions open, to ask again once those
+// words are dealt with, not to settle alone and plan on (#149): a user
+// who asks first may lack what they need to answer.
 static Str questiontext(Arena *a, Slice<AskQuestion> qs, QAnswers *qa,
-                        b32 allow, i32 by, Str note, b32 steered)
+                        b32 allow, i32 by, Str note, b32 steered, b32 planning)
 {
     iz cap = 512 + note.len;
     for (iz i = 0; i < qs.len; i++) {
@@ -5977,6 +5983,11 @@ static Str questiontext(Arena *a, Slice<AskQuestion> qs, QAnswers *qa,
     for (iz i = 0; allow && i < qa->a.len; i++) {
         cap += 32 + qa->a[i].text.len;
     }
+    Str stillopen = "\n\nYour questions are still open: answer what they "
+                    "asked, or do what they said, then ask again whichever "
+                    "of your questions still matter. Do not write the plan "
+                    "on assumptions in their place.";
+    cap += stillopen.len;
     Buf b(a, cap);
 
     if (!allow) {
@@ -5995,6 +6006,7 @@ static Str questiontext(Arena *a, Slice<AskQuestion> qs, QAnswers *qa,
                     print(&b, "\n\nA message from them follows these "
                               "results: read it too.");
                 }
+                print(&b, planning ? stillopen : Str{});
                 break;
             }
             if (steered) {
@@ -6003,6 +6015,7 @@ static Str questiontext(Arena *a, Slice<AskQuestion> qs, QAnswers *qa,
                           "before going on: it may correct what your "
                           "questions assumed, so go by it, not by your "
                           "recommended options.");
+                print(&b, planning ? stillopen : Str{});
                 break;
             }
             print(&b, "The user skipped your questions: ");
@@ -6070,7 +6083,7 @@ static void questionresolve(Session *s, Arena scratch, b32 allow, i32 by,
         return;
     }
     Str text = questiontext(&scratch, args.questions, qa, allow, by, note,
-                            s->steers.len > 0);
+                            s->steers.len > 0, planning(s));
     // The user's own words, the agent's questions not among them, show the
     // session the URLs they hold (webnotetool counts none of the text, which
     // has the agent's own). host.tld forms count, as in a prompt (#144).
@@ -19653,10 +19666,16 @@ static void finalstep(Session *s, Arena scratch)
             // times, and past that let the turn end as it chose. Not
             // while a job of this turn runs, whose end brings it back:
             // "I'll wait for the build" is then just what it should do.
+            // A user still asking or deciding may read the same words as
+            // an offer, and the reminder says so, lest it push talk into
+            // changes nobody asked for (#149).
             Str text = "Your response says you will continue, but it ended "
                        "without a tool call, so nothing was done. If there is "
                        "more to do, do it now with a tool call; if the task "
-                       "is finished, give your final answer.";
+                       "is finished, give your final answer. If you were "
+                       "only proposing it, and the user has not asked you to "
+                       "do it, end your turn with a one-line reply that "
+                       "says what you propose.";
             if (!nudge(s, scratch, N_STOP, text)) {
                 note(s, scratch, "warn", "the agent kept announcing work it "
                      "did not do, so its turn ends here");

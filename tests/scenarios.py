@@ -15917,6 +15917,50 @@ def question_steer_skip(t):
     t.check(rc == 0, f"headless exit {rc}")
 
 
+@scenario(bound=15)
+def question_plan_skip(t):
+    """In plan mode, a skip with the user's own words leaves the questions
+    open (#149): the agent answers them, then asks again, rather than
+    settle them alone and plan. A plain skip goes with the
+    recommendations, as outside plan mode."""
+    h = t.headless()
+    try:
+        sid, ask = questioned(t, h, plan=1)
+        h.call("answer", sid=sid, req=ask["req"], decision="deny",
+               note="How does it work now?")
+        ended(h, sid, 1)
+        te = h.all("tool.end", sid)[-1]
+        t.check(te["status"] == "denied" and te["text"].startswith(
+                "The user skipped your questions, and wrote instead: How does "
+                "it work now?\n\nYour questions are still open:") and
+                "Do not write the plan on assumptions" in te["text"],
+                f"with a note: {te}")
+
+        h.send("prompt", sid=sid, text="Ask me.")
+        ask = h.wait(lambda e: e.get("ev") == "ask" and e.get("sid") == sid and
+                     e["seq"] > ask["seq"])
+        h.call("steer", sid=sid, text="Stop.")
+        time.sleep(0.5)
+        h.call("answer", sid=sid, req=ask["req"], decision="deny")
+        ended(h, sid, 2)
+        te = h.all("tool.end", sid)[-1]
+        t.check(te["status"] == "denied" and "go by it, not by your recommended "
+                "options" in te["text"] and "still open" in te["text"],
+                f"with a message: {te}")
+
+        h.send("prompt", sid=sid, text="Ask me.")
+        ask = h.wait(lambda e: e.get("ev") == "ask" and e.get("sid") == sid and
+                     e["seq"] > ask["seq"])
+        h.call("answer", sid=sid, req=ask["req"], decision="deny")
+        ended(h, sid, 3)
+        te = h.all("tool.end", sid)[-1]
+        t.check("go with your recommended" in te["text"] and
+                "still open" not in te["text"], f"a plain skip: {te}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
 @scenario(bound=10)
 def question_cancel(t):
     h = t.headless()
