@@ -10700,6 +10700,56 @@ def cp_refused(t):
 
 
 @scenario(conf=CP, bound=40)
+def cp_models_refresh(t):
+    """The models listing of a Copilot endpoint waits for an expired
+    token's refresh, and one GitHub refused (401) is refreshed and listed
+    again, once; a refused token with nothing to refresh it, as an OAuth
+    App's, says to sign in again."""
+    _, path = cpsignin(t)
+    first = cgedit(t, path, expires_at=int(time.time()) - 10)
+    h = t.headless(env=cpenv(t))
+    try:
+        def listing():
+            r = h.call("models")
+            eps = [p for p in r.get("endpoints", []) if p.get("name") == "fake"]
+            return eps[0] if eps else {}
+
+        def sent(*toks):  # this test's listings, by token: others share the log
+            bearers = ["Bearer " + k for k in toks]
+            return [b for b in (m["headers"].get("Authorization") for m in cplog(t, "_models"))
+                    if b in bearers]
+
+        ep = listing()
+        second = cgkept(t, path)
+        t.check(ep.get("ok") == 1 and t.model in ep.get("models", []), f"listed {ep}")
+        t.check(second["access_token"] != first["access_token"], "refreshed first")
+        got = sent(first["access_token"], second["access_token"])
+        t.check(got == ["Bearer " + second["access_token"]],
+                f"only the new token sent: {[a.endswith(first['access_token']) for a in got]}")
+
+        fake_provider.cp_revoke(access=second["access_token"])
+        ep = listing()
+        third = cgkept(t, path)
+        t.check(ep.get("ok") == 1 and third["access_token"] != second["access_token"],
+                f"refused, refreshed and listed {ep}")
+        t.check(sent(second["access_token"], third["access_token"]) ==
+                ["Bearer " + second["access_token"]] * 2 + ["Bearer " + third["access_token"]],
+                "asked again once")
+
+        keep = cgkept(t, path)
+        keep.pop("refresh_token", None)
+        keep.pop("expires_at", None)
+        t.host.write(path, json.dumps(keep))
+        fake_provider.cp_revoke(access=keep["access_token"])
+        ep = listing()
+        t.check(ep.get("ok") == 0 and "was refused: sign in again" in ep.get("err", "") and
+                "prospero endpoint auth fake" in ep.get("err", ""), f"says to sign in {ep}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(conf=CP, bound=40)
 def cp_wire_reload(t):
     """A model Copilot lists as Responses stays at /responses after the
     configuration is reloaded: what discovery learned is kept."""

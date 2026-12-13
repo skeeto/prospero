@@ -1149,6 +1149,9 @@ struct EpListing {
     Buf   body;
     Str   err;     // why it failed, null if it did not
     b32   done;
+    b32   authwait;  // for its sign-in's refresh (epauth)
+    b32   retried;   // sent again after a 401
+    u64   sent;      // the access token sent, hashed
 };
 
 // A models command's listings, in a reservation of its own, released
@@ -17080,7 +17083,8 @@ static i32 epauth(Engine *e, Arena *a, Endpoint *ep, u64 stale, Str *why)
     } else if (!t.refresh.len) {
         Str msg = concat(a, "endpoint ", ep->name);
         msg  = concat(a, msg, concat(a, "'s ", svc));
-        msg  = concat(a, msg, " sign-in expired: sign in again ");
+        msg  = concat(a, msg, expired ? Str(" sign-in expired: sign in again ")
+                                      : Str(" sign-in was refused: sign in again "));
         *why = concat(a, msg, epsigninmsg(a, ep->name));
         return EPAUTH_NONE;
     }
@@ -17206,6 +17210,7 @@ static Str copilotheaders(Engine *e, Arena *a, Endpoint *ep, Str sid, CpHint h, 
 }
 
 static void relayauthwake(Engine *, Str name);
+static void listerauthwake(Engine *, Arena, Str name, Str why);
 static void proceed(Session *, Arena);
 
 // An endpoint's refresh ended, with why empty if it went well: what
@@ -17222,6 +17227,7 @@ static void epauthwake(Engine *e, Arena scratch, Str name, Str why)
         }
     }
     relayauthwake(e, name);
+    listerauthwake(e, scratch, name, why);
 }
 
 // A session's request to a chatgpt endpoint waits for its tokens, as
@@ -29984,11 +29990,85 @@ static void listerend(Engine *e, Lister *l)
     os_release(e->os, l->mem);
 }
 
+// Ask one endpoint for its listing, unless its sign-in must first be
+// refreshed: then it waits (authwait) for epauthwake to send it.
+static void listersend(Engine *e, Arena t, Lister *l, EpListing *p)
+{
+    Arena   *la = &l->arena;
+    Endpoint ep = {};
+    endpointconf(e, &t, p->name, &ep);
+    if (ep.held) {
+        p->err  = clone(la, epheldmsg(&t, &ep));
+        p->done = 1;
+        return;
+    }
+    HttpReq r = {};
+    r.method    = "GET";
+    r.url       = epurl(&t, &ep, eplistpath(ep.kind));
+    r.headers   = authheaders(&t, &ep, "application/json");
+    if (epsigned(ep.kind) && !ep.relay.len) {
+        Str why = {};
+        switch (epauth(e, &t, &ep, p->sent, &why)) {
+        case EPAUTH_WAIT:
+            p->authwait = 1;
+            return;
+        case EPAUTH_NONE:
+            p->err  = clone(la, why);
+            p->done = 1;
+            return;
+        }
+        Str more  = ep.kind==EP_CHATGPT ? chatgptheaders(e, &t, &ep, {}, &p->sent)
+                                        : copilotheaders(e, &t, &ep, {}, {}, &p->sent);
+        r.headers = concat(&t, r.headers, more);
+    }
+    r.connectms = ep.connectms;
+    r.readms    = 5000;
+    r.maxbytes  = 1 << 20;
+    r.mbox      = e->in;
+    r.id        = p->rid = ++e->nextid;
+    p->status   = 0;
+    p->body.len = 0;
+    p->http     = ehttp(e, &ep, &r, 0, 0, t);
+    if (!p->http) {
+        p->err  = clone(la, os_lasterr(e->os, &t));
+        p->done = 1;
+    }
+}
+
+// An endpoint's refresh ended, with why empty if it went well: its
+// listings that waited for it are sent, or end saying why.
+static void listerauthwake(Engine *e, Arena scratch, Str name, Str why)
+{
+    for (Lister *l = e->listers, *next = 0; l; l = next) {
+        next = l->next;  // listerend may release l
+        for (iz i = 0; i < l->eps.len; i++) {
+            EpListing *p = &l->eps[i];
+            if (!p->authwait || p->name!=name) {
+                continue;
+            }
+            p->authwait = 0;
+            if (why.len || l->replied) {
+                p->err  = clone(&l->arena, why.len ? why : Str("no answer in 5 s"));
+                p->done = 1;
+            } else {
+                listersend(e, scratch, l, p);
+            }
+        }
+        if (!l->replied && listersettled(l)) {
+            listerreply(e, scratch, l);
+        }
+        listerend(e, l);
+    }
+}
+
 // models: every [endpoint] section with a URL asked at once for its
 // listing, /v1/models with its key, which loads no model. The reply,
 // once all have answered or after 5 s, lists them in order, each as
 // {name, url, kind, ok, err?, models: [ids]}, with the defaults a new
 // session naming neither would get, endpoint and model, empty if none.
+// A signed-in endpoint's listing waits for its sign-in's refresh, as a
+// session's request does, and one refused (401) is refreshed and asked
+// once more, else its error says to sign in again.
 static void cmdmodels(Engine *e, Arena scratch, i64 id)
 {
     i32 n = 0;
@@ -30018,9 +30098,9 @@ static void cmdmodels(Engine *e, Arena scratch, i64 id)
             p.name = ep.name;
             p.url  = ep.url;
             p.kind = epkindname(ep.kind);
+            p.body = Buf(&l->arena, 1<<12);
             if (ep.relay.len) {
                 // What its offers listed, asking nobody
-                p.body   = Buf(&l->arena, 1<<12);
                 p.done   = relaylisting(e, &p.body, &ep);
                 p.status = 200;
                 p.err    = p.done ? Str{} : Str("no connected computer offers it");
@@ -30029,48 +30109,13 @@ static void cmdmodels(Engine *e, Arena scratch, i64 id)
             l->eps = push(&l->arena, l->eps, p);
         }
     }
-    for (iz i = 0; i < l->eps.len; i++) {
-        EpListing *p  = &l->eps[i];
-        Arena    t  = scratch;
-        Endpoint ep = {};
-        if (p->done) {
-            continue;
-        }
-        endpointconf(e, &t, p->name, &ep);
-        if (ep.held) {
-            p->err  = clone(&l->arena, epheldmsg(&t, &ep));
-            p->done = 1;
-            continue;
-        }
-        HttpReq r = {};
-        r.method    = "GET";
-        r.url       = epurl(&t, &ep, eplistpath(ep.kind));
-        r.headers   = authheaders(&t, &ep, "application/json");
-        if (epsigned(ep.kind) && !ep.relay.len) {
-            Str why = {};
-            if (epauth(e, &t, &ep, 0, &why) == EPAUTH_NONE) {
-                p->err  = clone(&l->arena, why);
-                p->done = 1;
-                continue;
-            }
-            Str more  = ep.kind==EP_CHATGPT ? chatgptheaders(e, &t, &ep, {}, 0)
-                                            : copilotheaders(e, &t, &ep, {}, {});
-            r.headers = concat(&t, r.headers, more);
-        }
-        r.connectms = ep.connectms;
-        r.readms    = 5000;
-        r.maxbytes  = 1 << 20;
-        r.mbox      = e->in;
-        r.id        = p->rid = ++e->nextid;
-        p->body     = Buf(&l->arena, 1<<12);
-        p->http     = ehttp(e, &ep, &r, 0, 0, t);
-        if (!p->http) {
-            p->err  = clone(&l->arena, os_lasterr(e->os, &t));
-            p->done = 1;
-        }
-    }
     l->next    = e->listers;
     e->listers = l;
+    for (iz i = 0; i < l->eps.len; i++) {
+        if (!l->eps[i].done) {
+            listersend(e, scratch, l, &l->eps[i]);
+        }
+    }
     if (listersettled(l)) {
         listerreply(e, scratch, l);
         listerend(e, l);
@@ -30105,6 +30150,18 @@ static b32 onlister(Engine *e, Arena scratch, Record r)
         p->http = 0;
         p->done = 1;
         i32 err = get32(r.data);
+        if (err==HTTP_OK && p->status==401 && p->sent && !p->retried && !l->replied) {
+            // Refused: refreshed if it can be, and asked again once,
+            // else it says to sign in again
+            p->retried = 1;
+            p->done    = 0;
+            listersend(e, scratch, l, p);
+            if (!l->replied && listersettled(l)) {
+                listerreply(e, scratch, l);
+            }
+            listerend(e, l);
+            break;
+        }
         Str why = cuthead(r.data, 4);
         Buf b(&scratch, 64 + why.len);
         if (err == HTTP_ECONNECT) {
@@ -30133,14 +30190,19 @@ static b32 onlister(Engine *e, Arena scratch, Record r)
 // still under way.
 static void listertimeout(Engine *e, Arena scratch, i64 now)
 {
-    for (Lister *l = e->listers; l; l = l->next) {
+    for (Lister *l = e->listers, *next = 0; l; l = next) {
+        next = l->next;  // listerend may release l
         if (!l->replied && l->by<=now) {
             listerreply(e, scratch, l);
             for (iz i = 0; i < l->eps.len; i++) {
                 if (l->eps[i].http) {
                     ehttpcancel(e, l->eps[i].http);
+                } else if (l->eps[i].authwait) {
+                    l->eps[i].authwait = 0;
+                    l->eps[i].done     = 1;
                 }
             }
+            listerend(e, l);
         }
     }
 }

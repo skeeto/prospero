@@ -7512,6 +7512,7 @@ def cp_revoke(access=None, refresh=None):
 sc_cp_signin = sc_plain
 sc_cp_refresh = sc_plain
 sc_cp_refused = sc_plain
+sc_cp_models_refresh = sc_plain
 sc_cp_unlicensed = sc_plain
 sc_cp_clientid = sc_plain
 sc_cp_wire = sc_read_edit_shell
