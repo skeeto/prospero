@@ -388,6 +388,27 @@ static void testlogside(Test *t)
     // Imported, the job is left for logopen
     c = logcopy(&a, scratch, lines, "A", "B", {}, {}, -1, 100, 0, COPY_IMPORT);
     expect(t, "logimport job", istr(&a, find(c.log, "forked")), "-1");
+
+    // A todo list is the main agent's: a side chat's copy empties it,
+    // and a plain fork keeps it
+    Str tsrc[] = {
+        "{\"sid\":\"A\",\"seq\":1,\"ts\":5,\"ev\":\"session\",\"proto\":0,\"cwd\":\"/w\"}\n",
+        "{\"sid\":\"A\",\"seq\":2,\"ts\":6,\"ev\":\"user\",\"text\":\"one\"}\n",
+        "{\"sid\":\"A\",\"seq\":3,\"ts\":6,\"ev\":\"turn\",\"n\":1}\n",
+        "{\"sid\":\"A\",\"seq\":4,\"ts\":7,\"ev\":\"todo\",\"call\":\"c0\",\"items\":["
+        "{\"content\":\"x\",\"status\":\"in_progress\"}]}\n",
+        "{\"sid\":\"A\",\"seq\":5,\"ts\":8,\"ev\":\"turn.end\",\"turn\":1,\"why\":\"done\"}\n",
+    };
+    Slice<Str> tlines = {tsrc, countof(tsrc), countof(tsrc)};
+    c = logcopy(&a, scratch, tlines, "A", "B", {}, {}, -1, 100, 0, COPY_SIDE);
+    expect(t, "logside todo", seqlines(&a, c.log, 6, 6),
+        "{\"sid\":\"B\",\"seq\":6,\"ts\":100,\"ev\":\"todo\",\"items\":[]}\n");
+    c = logcopy(&a, scratch, tlines, "A", "B", {}, {}, 1, 100, 0);
+    expect(t, "logfork todo", istr(&a, find(c.log, "\"items\":[]")), "-1");
+    // Emptied already, or none: nothing to empty
+    tlines.len = 3;
+    c = logcopy(&a, scratch, tlines, "A", "B", {}, {}, -1, 100, 0, COPY_SIDE);
+    expect(t, "logside no todo", istr(&a, find(c.log, "\"todo\"")), "-1");
 }
 
 // An import of a log from elsewhere (logimport): the conversation's

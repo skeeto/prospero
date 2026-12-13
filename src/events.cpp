@@ -1350,6 +1350,8 @@ static b32 cutdrops(i32 ev, Json *root)
 // result for every call without one, still running there (tool.end) or
 // not yet run (an answer to its pending ask, tool.start and tool.end),
 // each of status "cancelled" and saying so, then turn.end{why:"side"}.
+// A todo list there is the main agent's: the copy empties it (todo
+// with no items), so that its open items draw no nudge here.
 // Records not yet committed there (a reply still streaming) are not in
 // the log, and so not in the copy. A notice of kind "side" tells its
 // agent what it is, just before the title "TITLE (side chat)".
@@ -1731,6 +1733,7 @@ static LogCopy logcopy(Arena *a, Arena scratch, Slice<Str> lines, Str from,
     // last use of that line's parse, as in logopen
     b32            bypass   = 0;
     b32            paused   = 0;  // by the last pause record
+    b32            todos    = 0;  // by the last todo record: a list
     b32            memory   = 0;
     Str            planfile = {};
     Str            cwd      = {};  // raw, from the session record
@@ -1817,6 +1820,9 @@ static LogCopy logcopy(Arena *a, Arena scratch, Slice<Str> lines, Str from,
             break;
         case EV_PAUSE:
             paused = jsonint(jsonget(rec.root, "on"), 0) != 0;
+            break;
+        case EV_TODO:
+            todos = jsonget(rec.root, "items")->child != 0;
             break;
         }
     }
@@ -2071,6 +2077,17 @@ static LogCopy logcopy(Arena *a, Arena scratch, Slice<Str> lines, Str from,
         putstrkey(&w.json, "by", "fork");
         putstrkey(&w.json, "path", planfile);
         printreplaced(&out, evend(&w), o, n);
+    }
+    if (side && todos) {
+        // The list is the main agent's, whose work a side chat does not
+        // carry on: left, its open items drew the end-of-turn nudge to
+        // go on with them (#151)
+        Buf   b(&scratch, 128);
+        EvOut w = evbegin(&b, to, ++last, now, EV_TODO);
+        putkey(&w.json, "items");
+        putarray(&w.json);
+        putend(&w.json);
+        print(&out, evend(&w));
     }
     if (side || moved) {
         // What it is, durable, so that its first request has it
