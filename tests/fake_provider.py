@@ -4579,6 +4579,46 @@ def sc_task_killwait_b(model, n, req):
         yield from answer(model, "Stopped my job; done.")
 
 
+def sc_task_heldkill(model, n, req):
+    if step(req) == 0:
+        yield from tool(model, n, "task", {"description": "Stray",
+                                           "prompt": "Report, leaving a job.",
+                                           "model": second(model)})
+    else:
+        yield from answer(model, "Parent heard: " + " / ".join(tool_results(req)))
+
+
+def sc_task_heldkill_b(model, n, req):
+    # Reports with a stray job running, is told it holds the report, and
+    # stops it in a response of nothing else: the first report goes
+    if step(req) == 0:
+        yield from tool(model, n, "shell", {"command": "sleep 60", "background": True,
+                                            "description": "stray server"})
+    elif step(req) == 1:
+        yield from answer(model, "The answer is 42.")
+    elif step(req) == 2 and "job_kill" in (last_user_text(req) or ""):
+        yield from tool(model, n, "job_kill", {"job": 1})
+    else:
+        yield from answer(model, "Not nudged, or asked again.")
+
+
+sc_task_heldwait = sc_task_heldkill
+
+
+def sc_task_heldwait_b(model, n, req):
+    # Waits for a job it needs, as the nudge says: once, then the job's
+    # end brings a turn whose answer is the report
+    if step(req) == 0:
+        yield from tool(model, n, "shell", {"command": "sleep 2", "background": True,
+                                            "description": "the build"})
+    elif step(req) == 1:
+        yield from answer(model, "Waiting for the build.")
+    elif "Background job 1" in (last_user_text(req) or ""):
+        yield from answer(model, "The build passed.")
+    else:
+        yield from answer(model, "Still waiting for the build.")
+
+
 # Subagents of a session on another host (new {task}), this engine alone
 
 def sc_task_remote(model, n, req):

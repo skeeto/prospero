@@ -219,6 +219,7 @@ enum : i32 {
     // Reset only by todo progress and new input, not by tool progress
     N_TODO,      // the turn ends with todo items not done
     N_REMIND,    // many changes without a todo update
+    N_HELD,      // a subagent's report held by its jobs (heldnudge)
     N_COUNT,
 };
 
@@ -234,6 +235,7 @@ static struct {
     {"stop",     3},
     {"todo",     3},
     {"todo_reminder", 2},
+    {"held",          1},
 };
 static_assert(countof(nudgeinfo) == N_COUNT);
 
@@ -419,6 +421,7 @@ struct Job {
     b32   eof;
     b32   hidden;
     b32   quiet;     // the agent stopped it: no notice
+    b32   held;      // named to a subagent as holding its report (heldnudge)
     b32   cut;       // processes it left held its output
     i64   ran;       // ticks it ran, once done
     i64   turn;      // the session's turn it began in
@@ -1078,6 +1081,8 @@ struct Session {
     Str          rrelay;     // and its link's token: its offer relays this
     Session     *parent;     // the parent, while both are in memory
     b32          intask;     // the parent waits for this one's report
+    Str          heldreport; // its report as it was when held by its jobs,
+                             // to go as it is if it stops them (heldnudge)
     b32          wtcheck;    // and git checks its worktree first (wtchecked)
     b32          bgtask;     // or no longer: the user moved it to the
                              // background, and the report goes to psid
@@ -9653,6 +9658,88 @@ static b32 todonudge(Session *s, Arena scratch)
     return 1;
 }
 
+
+// Background jobs running, as opposed to stopping or done.
+static i32 jobsleft(Session *s)
+{
+    i32 n = 0;
+    for (Job *j = s->jobs; j; j = j->next) {
+        n += j->state==JOB_RUN && !j->hidden;
+    }
+    return n;
+}
+
+static Str lastreport(Session *, Arena *);
+
+// At the end of a subagent's turn: its report waits for its background
+// jobs (taskcheck), which may be strays it forgot, a server or a command
+// moved there at its timeout, and the parent waits with it, up to
+// job_timeout_max (#152). Ending the turn is both how it waits for a job
+// and how it reports, so ask which, once for each job: its report as
+// written is kept (heldreport), and a response of nothing but job_kill
+// calls that leaves no job running sends it as it is (toolsdone), with
+// no request for words that would replace it. Returns 1 if the agent
+// was nudged, and the next step began.
+static b32 heldnudge(Session *s, Arena scratch)
+{
+    if (!s->intask || !jobsleft(s) || !canresume(s) || !cmdjobs(s)) {
+        return 0;
+    }
+    b32 fresh = 0;
+    for (Job *j = s->jobs; j; j = j->next) {
+        fresh |= j->state==JOB_RUN && !j->hidden && !j->held;
+    }
+    Str report = lastreport(s, &scratch);
+    if (!fresh || !report.len) {
+        return 0;
+    }
+
+    i64 now = os_ticks(s->e->os);
+    i32 n   = jobsleft(s);
+    Buf b(&scratch, 1024);
+    print(&b, "Your report has not gone to the agent that gave you the "
+              "task: it goes only once none of your background jobs runs, "
+              "and ");
+    print(&b, n==1 ? Str("this one still runs") : Str("these still run"));
+    print(&b, ":\n");
+    for (Job *j = s->jobs; j; j = j->next) {
+        if (j->state!=JOB_RUN || j->hidden) {
+            continue;
+        }
+        j->held = 1;
+        print(&b, "- job ");
+        print(&b, j->n);
+        print(&b, ": ");
+        Str what = j->desc.len ? j->desc : utf8head(j->command, 200);
+        print(&b, what);
+        print(&b, ", started ");
+        printelapsed(&b, (now - j->start)/MS);
+        print(&b, " ago");
+        if (j->deadline > now) {
+            print(&b, ", may run ");
+            printelapsed(&b, (j->deadline - now)/MS);
+            print(&b, " more");
+        }
+        putbyte(&b, '\n');
+    }
+    print(&b, n==1 ? Str("If your report does not need it, stop it now with "
+                         "job_kill, ")
+                   : Str("If your report does not need them, stop them now "
+                         "with job_kill, "));
+    print(&b, "in a response with no other calls and no text: your report "
+              "then goes as you wrote it. If it needs ");
+    print(&b, n==1 ? Str("what the job does") : Str("what they do"));
+    print(&b, ", end your turn: a new one starts when ");
+    print(&b, n==1 ? Str("it ends") : Str("they end"));
+    print(&b, ", and you report then.");
+    s->nudges[N_HELD] = 0;  // once for each job, not for each task
+    if (!nudge(s, scratch, N_HELD, finish(&b))) {
+        return 0;
+    }
+    s->heldreport = clone(&s->perm, report);
+    prepare(s, scratch);
+    return 1;
+}
 
 // After a step: many changes without the list changing is a sign that
 // it has gone stale. With every item done, the work is likely new, and
@@ -18634,6 +18721,12 @@ static b32 runtool(Session *s, Arena scratch)
 static void clearforplan(Session *, Arena);
 static void toolsdone(Session *s, Arena scratch)
 {
+    // A subagent told its jobs hold its report stopped them, and nothing
+    // else: the report it wrote goes now, as it is (heldnudge)
+    b32 kills = s->heldreport.data && s->calls.len;
+    for (iz i = 0; kills && i<s->calls.len; i++) {
+        kills = toolfind(s->calls[i].name) == TOOL_JOBKILL;
+    }
     s->calls = {};
     setstate(s, S_IDLE);
     if (s->planclear) {
@@ -18641,6 +18734,10 @@ static void toolsdone(Session *s, Arena scratch)
     }
     if (s->cancelled) {
         endturn(s, scratch, "cancel", {});
+        return;
+    }
+    if (kills && !jobsleft(s)) {
+        endturn(s, scratch, "done", {});
         return;
     }
     if (s->progressed) {
@@ -19635,6 +19732,9 @@ static void finalstep(Session *s, Arena scratch)
 
     b32 visible = trim(finish(&p->text)).len > 0;
     if (!f.ncalls) {
+        if (visible) {
+            s->heldreport = {};  // a final response is the report
+        }
         if (fr == "length") {
             Str text = visible ?
                 Str("Your response was cut off at the length limit. Continue "
@@ -19683,7 +19783,7 @@ static void finalstep(Session *s, Arena scratch)
                 return;
             }
             prepare(s, scratch);
-        } else if (!todonudge(s, scratch)) {
+        } else if (!todonudge(s, scratch) && !heldnudge(s, scratch)) {
             endturn(s, scratch, "done", {});
         }
         return;
@@ -19844,6 +19944,7 @@ static void beginturn(Session *s, Arena scratch, Str via)
     s->cancelled = 0;
     s->authretried = 0;
     s->msgsent   = 0;
+    s->heldreport = {};  // a new turn reports anew (heldnudge)
     s->turncompact = via=="compact";
     s->turn++;
     {
@@ -21563,6 +21664,8 @@ static void buildprefix(Session *s, Arena scratch)
             "work, and it cannot answer questions, so do not ask any. Do "
             "the task, then report what you did and found: the facts, file "
             "paths and details it needs, and anything you could not do. "
+            "Your report goes only once none of your background jobs runs: "
+            "stop with job_kill those it does not need before you report. "
             "When you are told to wrap up, finish at once with your report.");
     }
     if (s->rparent.len && s->rvia=="wsl") {
@@ -22926,7 +23029,7 @@ static Str spentline(Arena *a, i64 ms, Str spent)
 // call it ends. why and err are as its last turn ended.
 static Str reporttext(Session *c, Arena *a, Str why, Str err, Str *status)
 {
-    Str report = lastreport(c, a);
+    Str report = c->heldreport.data ? c->heldreport : lastreport(c, a);
     Buf b(a, 512 + report.len + err.len);
     *status = "ok";
     if (why == "done") {

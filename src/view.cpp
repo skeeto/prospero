@@ -3711,6 +3711,7 @@ static b32 viewrecord(View *v, Arena scratch, EvRec *r)
                    kind=="stop"          ? Str("To the agent: work not done") :
                    kind=="todo"          ? Str("To the agent: todo items open") :
                    kind=="todo_reminder" ? Str("To the agent: todo reminder") :
+                   kind=="held"          ? Str("To the agent: jobs hold its report") :
                    Str("To the agent: a reminder");
     } return 1;
 

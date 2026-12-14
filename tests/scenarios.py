@@ -8211,6 +8211,36 @@ def task_killwait(t):
     t.check("Stopped my job; done." in r.text(), f"the parent heard: {r.text()!r}")
 
 
+@scenario(bound=15, posix=True)
+def task_heldkill(t):
+    """A subagent reports with a stray job running: it is told the job
+    holds its report, stops it with a response of job_kill alone, and its
+    report as first written goes at once, not after the job (#152)."""
+    r = t.run(timeout=14)
+    t.check(r.rc == 0, f"exit {r.rc}: {r.last('turn.end')}")
+    _, kids = r.sessions()
+    kid = kids[0]["sid"] if kids else None
+    held = [e for e in r.all("nudge", kid) if e.get("kind") == "held"]
+    t.check(len(held) == 1 and "job 1: stray server" in held[0]["text"],
+            f"the nudge: {held}")
+    t.check("Parent heard: The answer is 42." in r.text(), f"the parent heard: {r.text()!r}")
+    t.check(r.elapsed < 10, f"took {r.elapsed}")
+
+
+@scenario(bound=15, posix=True)
+def task_heldwait(t):
+    """A subagent that needs its job ends its turn again when told it
+    holds the report: the job's end brings a turn whose answer is the
+    report, and the nudge comes once for that job (#152)."""
+    r = t.run(timeout=14)
+    t.check(r.rc == 0, f"exit {r.rc}: {r.last('turn.end')}")
+    _, kids = r.sessions()
+    kid = kids[0]["sid"] if kids else None
+    held = [e for e in r.all("nudge", kid) if e.get("kind") == "held"]
+    t.check(len(held) == 1, f"nudges: {held}")
+    t.check("Parent heard: The build passed." in r.text(), f"the parent heard: {r.text()!r}")
+
+
 # Subagents of a session on another host: new {task}, as that host's
 # engine sends it, here alone (tests/remote.py has both engines)
 
