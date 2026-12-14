@@ -279,7 +279,9 @@ enum : iz {
 };
 
 enum : i64 {
-    FOLD_HOLD = 1000,  // ms a fold the view makes by itself waits
+    FOLD_HOLD  = 1000,  // ms a fold the view makes by itself waits
+    BRIEF_HOLD = 500,   // ms an agent's message waits, messages only,
+                        //   to show whether work follows it
 };
 
 // A tool call's row, or an ask's card.
@@ -550,6 +552,8 @@ struct ViewMsg {
     b32       chosen;     // the user opened or closed it: settings keep off
     b32       peek;       // folded, its tail showing while it streams
     i64       holdto;     //   or until then, epoch ms, as a fold waits
+    i64       briefto;    // messages only: hidden until then, epoch ms,
+                          //   as it streams, unless it joins a run
     f32       holdh;      //   meanwhile as tall as when it began
     b32       fold;       // its header shows and hides the rest
     i32       cuts;       // cuts in force that hide it: rewound away
@@ -985,6 +989,7 @@ static void endstream(View *v)
 static b32 msghidden(View *v, ViewMsg *m)
 {
     return m->cuts>0 ||
+           (v->brief && m->briefto && m->run<=0) ||
            (m->role==VIEW_THINK && v->thinking==THINK_HIDE && !v->showthink) ||
            (v->brief && m->run>0 && m->run<=v->msgs.len && !v->msgs[m->run-1].runopen);
 }
@@ -995,7 +1000,9 @@ static b32 msghidden(View *v, ViewMsg *m)
 // line that opens in place: its tool calls, reasoning, the agent's
 // messages along the way, notes, compactions, asks once answered, and
 // plans turned down. A question, a plan accepted or answered in words, an
-// ask still waiting, a turn's error, marks and rewinds show.
+// ask still waiting, a turn's error, marks and rewinds show. An agent's
+// message that begins to stream waits BRIEF_HOLD before it shows, as
+// most that a call follows are short, and would flash as an answer.
 
 // Whether a row that is no message of the conversation shows anyway.
 static b32 briefkeeps(ViewMsg *m)
@@ -1480,6 +1487,13 @@ static void viewdelta(View *v, i32 role, Str text, i64 ts)
         endstream(v);
         v->stream     = addprov(v, role);
         v->streamkind = role;
+        if (role==VIEW_ASSISTANT && ts) {
+            // Messages only: a call that follows soon makes it a step
+            // along the way, in the turn's run, never drawn as an answer
+            ViewMsg *m  = &v->msgs[v->stream];
+            m->briefto  = ts + BRIEF_HOLD;
+            v->holdnext = v->holdnext && v->holdnext<m->briefto ? v->holdnext : m->briefto;
+        }
     }
     ViewMsg *m = &v->msgs[v->stream];
     m->text = concat(&v->text, m->text, text);
@@ -4705,7 +4719,7 @@ static void viewpeekh(View *v, f32 h)
 }
 
 // Folds that waited (holdfold) and whose moment is past by the clock
-// (now, epoch ms) fold. A moment further off than a hold's whole wait is
+// (now, epoch ms) fold, and agent's messages held back (briefto) show. A moment further off than a hold's whole wait is
 // another computer's clock, ahead: it is cut to a wait from now. Returns
 // the next one's moment, 0 if none waits: perhaps the moment of one a
 // click or a setting took over, which costs a frame.
@@ -4717,6 +4731,15 @@ static i64 viewsettle(View *v, i64 now)
     v->holdnext = 0;
     for (iz i = 0; i < v->msgs.len; i++) {
         ViewMsg *m = &v->msgs[i];
+        if (m->briefto) {
+            m->briefto = m->briefto-now>BRIEF_HOLD ? now+BRIEF_HOLD : m->briefto;
+            if (now >= m->briefto) {
+                m->briefto   = 0;
+                v->topsdirty = 1;
+            } else {
+                v->holdnext = v->holdnext && v->holdnext<m->briefto ? v->holdnext : m->briefto;
+            }
+        }
         if (!m->holdto) {
             continue;
         }

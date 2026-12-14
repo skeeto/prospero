@@ -2111,12 +2111,42 @@ static void test_viewbrief(Test *t)
     expect(t, "brief.live", briefshow(&a, v), "U T^h Ah Xh A U A U T^h");
     expect(t, "brief.livesum", runsummary(&a, v, 8), "Reasoning \xc2\xb7 now thinking\xe2\x80\xa6");
 
-    // Its answer streams: shown, the reasoning before it a run
+    // Its answer streams: held back a moment, lest a call follow, then
+    // shown, the reasoning before it a run
     apply(v, a, R"({"sid":"s","ts":9500,"ev":"delta","turn":3,"attempt":1,"kind":"text","text":"Here"})");
+    expect(t, "brief.held", briefshow(&a, v), "U T^h Ah Xh A U A U T^h Ah");
+    expect(t, "brief.heldnext", istr(&a, viewsettle(v, 9999)), "10000");
+    expect(t, "brief.stillheld", briefshow(&a, v), "U T^h Ah Xh A U A U T^h Ah");
+    viewsettle(v, 10000);
     expect(t, "brief.answer", briefshow(&a, v), "U T^h Ah Xh A U A U T^h A");
 
     viewbrief(v, 0);
     expect(t, "brief.back", briefshow(&a, v), "U T A X A U A U T A");
+
+    // A message that a call follows within the moment is a step along
+    // the way, never shown as an answer; shown at once without messages
+    // only, and one from a replay, long past, shows at once
+    {
+        Arena a2 = a;
+        View *w  = testview(&a2);
+        viewbrief(w, 1);
+        apply(w, a2, R"({"sid":"s","seq":1,"ts":0,"ev":"user","text":"go"})");
+        apply(w, a2, R"({"sid":"s","seq":2,"ts":0,"ev":"turn","n":1})");
+        apply(w, a2, R"({"sid":"s","ts":1000,"ev":"delta","turn":1,"attempt":1,"kind":"text","text":"Let me look."})");
+        expect(t, "brief.step.held", briefshow(&a2, w), "U Ah");
+        viewbrief(w, 0);
+        expect(t, "brief.step.all", briefshow(&a2, w), "U A");
+        viewbrief(w, 1);
+        apply(w, a2, R"({"sid":"s","ts":1200,"ev":"delta","turn":1,"attempt":1,"kind":"args",)"
+                     R"("block":1,"id":"c1","name":"read","text":""})");
+        expect(t, "brief.step.run", briefshow(&a2, w), "U A^h Xh");
+        viewsettle(w, 1500);
+        expect(t, "brief.step.after", briefshow(&a2, w), "U A^h Xh");
+        viewsettle(w, 99999);
+        apply(w, a2, R"({"sid":"s","ts":2000,"ev":"delta","turn":1,"attempt":1,"kind":"text","text":"Old."})");
+        viewsettle(w, 99999);
+        expect(t, "brief.step.past", briefshow(&a2, w), "U A^h Xh A");
+    }
 
     // Plans turned down are work, but for one answered in the user's own
     // words; an accepted plan shows. A compaction is work too, between
