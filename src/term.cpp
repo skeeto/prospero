@@ -3259,16 +3259,23 @@ static void drawterm(Gui *g)
     u32         bg = termimcolor(ariel_color(tt->t, ARIEL_C_BG));
     dl->AddRectFilled(bb.Min, bb.Max, bg);
     termcells(g, tt, &m, pos, active, a);
+    ImGuiID barid = win->GetID("##termbar");
     if (sb) {
         ImS64 hist = view.total - tt->rows;
         ImS64 at   = hist - view.offset;  // rows of history above the view
         ImS64 was  = at;
-        ImGui::ScrollbarEx(barbb, win->GetID("##termbar"), ImGuiAxis_Y, &at,
-                           tt->rows, view.total, 0);
+        ImGui::ScrollbarEx(barbb, barid, ImGuiAxis_Y, &at, tt->rows, view.total, 0);
         if (at != was) {
             ariel_scroll(tt->t, (i32)(at - was));  // positive: newer
             scheddirty(&g->sched);
         }
+    }
+    // A press on the scrollbar takes the active ID, and so the keyboard,
+    // from the grid, and leaves none when it lets go: the grid takes it
+    // back then, as a click on the grid gives it. Not from an item that
+    // took it meanwhile
+    if (c.ActiveIdPreviousFrame==barid && !c.ActiveId) {
+        tt->refocus = 1;
     }
     if (!termup(tt) && (tt->state==TT_LIVE || tt->state==TT_OPENING)) {
         termwaiting(g, tt, dl, bb, a);

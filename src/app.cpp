@@ -15990,6 +15990,7 @@ enum : i32 {
     T_TERMGRID,    // the middle of the terminal's grid
     T_TERMTEXT,    // the terminal's text, where it last shows
     T_TERMTOP,     // the middle of the terminal grid's top edge
+    T_TERMBAR,     // the middle of the terminal's history scrollbar
     T_SPLITTER,    // the dock splitter between the columns
     T_HELPTAB,
     T_TRANSCRIPTTAB,
@@ -23799,6 +23800,15 @@ static DriveOp termops[] = {
     {OP_TEXT, 0, 0, 0, 300, "x"},
     {OP_CHECK, CHK_TERMVIEW, 0, 0, 0, ""},
     TERMKEY(GKEY_BACKSPACE, 300),
+    // A click on the scrollbar's track pages back, and the grid keeps
+    // the keyboard: typing comes back to the bottom
+    {OP_MOVE, T_TERMBAR, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 30, ""}, {OP_UP, 0, 0, 0, 300, ""},
+    {OP_CHECK, CHK_TERMVIEW, 1, 0, 0, ""},
+    {OP_CHECK, CHK_TERMFOCUS, 0, 0, 0, ""},
+    {OP_TEXT, 0, 0, 0, 300, "x"},
+    {OP_CHECK, CHK_TERMVIEW, 0, 0, 0, ""},
+    TERMKEY(GKEY_BACKSPACE, 300),
     // A drag-select past the grid's top scrolls back while held; a click
     // clears the selection, and typing comes back to the bottom
     {OP_MOVE, T_TERMGRID, 0, 0, 100, ""},
@@ -27202,6 +27212,11 @@ static ImVec2 targetpos(Gui *g, Arena scratch, i32 t)
     case T_TERMTOP: {
         ImRect r = g->termgrid;
         return r.Max.x>r.Min.x ? v2((r.Min.x+r.Max.x)/2, r.Min.y) : v2(-1, -1);
+    }
+    case T_TERMBAR: {
+        ImRect r = g->termgrid;
+        f32    x = r.Max.x - termbarw()/2;
+        return r.Max.x>r.Min.x ? v2(x, (r.Min.y+r.Max.y)/2) : v2(-1, -1);
     }
     case T_EMPTY: {
         Rect r = g->rects[RECT_TOOLBAR];
