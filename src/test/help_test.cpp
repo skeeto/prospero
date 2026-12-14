@@ -150,6 +150,30 @@ static void test_help(Test *t)
     expect(t, "help.link.other", istr(&a, helplink("https://example.com/")), "-1");
     expect(t, "help.named", istr(&a, helpnamed("trouble")), istr(&a, HELP_TROUBLE));
 
+    // What's New: each release's section, newest first, the version
+    // built among them (tools/news.py tag makes its tag message from it)
+    {
+        expect(t, "help.news.title", helptitle(HELP_NEWS), "What's New");
+        Slice<HelpHead> heads = helpheads(&a, helptext(HELP_NEWS));
+        Str             prev  = {};
+        Buf             bad(&a, 256);
+        b32             built = 0;
+        for (iz k = 0; k < heads.len; k++) {
+            if (heads[k].level != 2) {
+                continue;
+            }
+            Str v = cut(heads[k].text, ' ').head;
+            built |= v == PROSPERO_VERSION;
+            if (prev.len && !versionless(v, prev)) {
+                print(&bad, v);
+                putbyte(&bad, ' ');
+            }
+            prev = v;
+        }
+        expect(t, "help.news.order", finish(&bad), "");
+        expect(t, "help.news.built", istr(&a, built), "1");
+    }
+
     // The link under an offset, and none beside it
     Doc *d = parsedoc(&a, "See [plans](help:plan) here.", &memo);
     expect(t, "help.at.in", doclinkat(d, 6), "help:plan");

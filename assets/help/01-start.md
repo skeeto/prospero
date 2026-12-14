@@ -122,6 +122,8 @@ Delete layout removes one.
   without asking.
 - [Keyboard and mouse](help:keys) and
   [Troubleshooting](help:trouble).
+- [What's New](help:news): each release's changes, newest first, also
+  under Help → What's New.
 
 The full list of settings, with what each does, is in the
 configuration file itself, as Prospero first wrote it.

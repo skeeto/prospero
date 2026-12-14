@@ -9,6 +9,8 @@
 // for the page shown. The pane shows one at a time as a document
 // (app.cpp, DocView). A link may name a section too, by its heading, as
 // help:plan#approving: by its letters and digits, whatever their case.
+// The last, news, is What's New: the release notes, from which each
+// release's tag message is made (tools/news.py).
 //
 // The window follows these links (helpdest) in the transcript, in Help
 // and in the Plan pane. None changes anything but what the window shows:
@@ -77,6 +79,9 @@ static u8 const help12[] = {
 static u8 const help13[] = {
     #embed "../assets/help/13-trouble.md"
 };
+static u8 const help14[] = {
+    #embed "../assets/help/14-news.md"
+};
 static u8 const helpskillbytes[] = {
     #embed "../assets/skills/prospero/SKILL.md"
 };
@@ -98,12 +103,14 @@ enum : i32 {
     HELP_CONFIG,
     HELP_KEYS,
     HELP_TROUBLE,
+    HELP_NEWS,
     HELP_COUNT,
 };
 
 static Str helpnames[] = {
     "start", "sessions", "permissions", "plan", "instructions", "jobs",
     "hosts", "desktop", "mcp", "web", "config", "keys", "trouble",
+    "news",
 };
 static_assert(countof(helpnames) == HELP_COUNT);
 
@@ -124,6 +131,7 @@ static Str helptext(i32 i)
     case HELP_CONFIG:       return {(u8 *)help11, countof(help11)};
     case HELP_KEYS:         return {(u8 *)help12, countof(help12)};
     case HELP_TROUBLE:      return {(u8 *)help13, countof(help13)};
+    case HELP_NEWS:         return {(u8 *)help14, countof(help14)};
     }
     return {};
 }

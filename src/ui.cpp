@@ -18687,6 +18687,16 @@ static void helppick(Gui *g, i32 page)
     }
 }
 
+// What's New: the release notes, in Help. Seen, the menu bar's note of
+// them is done.
+static void shownews(Gui *g)
+{
+    navjump(g);
+    helppick(g, HELP_NEWS);
+    setpane(g, PANE_HELP, 1);
+    g->newsnote = 0;
+}
+
 // Help: its topics (help.cpp) as a list beside the page, or in a pane
 // narrower than about 40 ems, as a combo above it. The page is a
 // document, selectable and copied as the Plan window's is, and a link
@@ -18696,6 +18706,7 @@ static void drawhelp(Gui *g)
     Arena       a   = g->frame;
     ImGuiStyle &st  = ImGui::GetStyle();
     i32         cur = g->helppage>=0 && g->helppage<HELP_COUNT ? g->helppage : 0;
+    g->newsnote = g->newsnote && cur!=HELP_NEWS;
     if (!g->helpdoc) {
         g->helpdoc = newdocview(&g->perm, g->os, g->vcache);
     }
@@ -20364,6 +20375,11 @@ static void drawmenubar(Gui *g)
             navjump(g);
             setpane(g, PANE_HELP, 1);
         }
+        b32 news = ImGui::MenuItem("What's New");
+        itemnamed(g, "open What's New");
+        if (news) {
+            shownews(g);
+        }
         if (ImGui::MenuItem("About Prospero")) {
             g->openabout = 1;
         }
@@ -20390,6 +20406,18 @@ static void drawmenubar(Gui *g)
         } else {
             ImGui::TextDisabled("%s", s);
         }
+    } else if (g->newsnote) {
+        // After an upgrade, until seen or a message takes its place
+        char const *s = "What's new in " PROSPERO_VERSION;
+        f32 w = ImGui::CalcTextSize(s).x;
+        f32 x = x1 - w - pad;
+        x = x<x0 ? x0 : x;
+        ImGui::SetCursorScreenPos(v2(x, ImGui::GetCursorScreenPos().y));
+        x1 = x;
+        if (ImGui::TextLink(s)) {
+            shownews(g);
+        }
+        itemnamed(g, "news note");
     }
     ImVec2 p = ImGui::GetWindowPos();
     g->rects[RECT_TOOLBAR] = {x0, p.y, x1, p.y + ImGui::GetWindowHeight()};

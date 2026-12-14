@@ -1921,6 +1921,10 @@ struct Gui {
     Perms              perms;      // the Permissions pane's
     b32                permsshown; // and whether it drew this frame
     i32                helppage;   // the Help window's topic (HELP_*)
+    Str                iniversion; // the version that last saved the
+                                   // layout file, empty if none said
+    b32                newsnote;   // "What's new in" this version, in the
+                                   // menu bar until Help shows it
     DocView           *helpdoc;    // and its page, null until first shown
     DocView           *diagdoc;    // Settings' diagnostics, null until shown
     u64                diaghash;   // of the text it shows
@@ -14659,6 +14663,7 @@ static void saveini(Gui *g, b32 last)
 //   Seen=1763100000000,20261114-102000-cd34:box
 //   [Prospero][Help]
 //   Page=plan
+//   Version=0.25.0
 //   [Prospero][Models]
 //   Recent=fake/fake:gui_b
 //   Host=box
@@ -14746,6 +14751,8 @@ static void iniline(ImGuiContext *, ImGuiSettingsHandler *h, void *entry, char c
         i32 page = helpnamed(kv.tail);
         if (kv.head == "Page") {
             g->helppage = page<0 ? 0 : page;
+        } else if (kv.head == "Version") {
+            g->iniversion = clone(&g->perm, kv.tail);
         }
         return;
     } else if (entry == (void *)3) {
@@ -14859,10 +14866,14 @@ static void iniwrite(ImGuiContext *, ImGuiSettingsHandler *h, ImGuiTextBuffer *o
         iniseen(out, g->seenacts, os_time(g->os) - SEEN_KEEP);
         out->append("\n");
     }
+    // Always, for the version: the next one to run after an upgrade
+    // points to What's New
+    out->append("[Prospero][Help]\n");
     if (g->helppage) {
         Str page = helpnames[g->helppage];
-        out->appendf("[Prospero][Help]\nPage=%.*s\n\n", (int)page.len, page.cdata);
+        out->appendf("Page=%.*s\n", (int)page.len, page.cdata);
     }
+    out->append("Version=" PROSPERO_VERSION "\n\n");
     Arena a  = g->frame;
     Str   rm = recentsection(&a, &g->recent);
     if (rm.len) {
@@ -19044,6 +19055,14 @@ static DriveOp m3ops[] = {
     {OP_DOWN, 0, 0, 0, 60, ""},
     {OP_UP, 0, 0, 0, 300, ""},
     {OP_CHECK, CHK_HELPPAGE, 0, 0, 0, "# Troubleshooting\n"},
+    // Help → What's New, the release notes' topic
+    {OP_MOVE, T_NAMED, 0, 0, 100, "menu Help"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "open What's New"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_HELPPAGE, 0, 0, 0, "# What's New\n"},
     {OP_MOVE, T_NAMED, 0, 0, 100, "help topic Getting started"},
     {OP_DOWN, 0, 0, 0, 60, ""},
     {OP_UP, 0, 0, 0, 300, ""},
@@ -26119,6 +26138,11 @@ static DriveOp compose2ops[] = {
     {OP_MARK, 0, 0, 0, 3000, ""},
     {OP_CHECK, CHK_COMPOSEQUIET, 0, 0, 0, ""},
     {OP_CHECK, CHK_MAXIMIZED, 0, 0, 0, ""},
+    // An upgrade, as tests/gui.py gave the layout an older version: the
+    // menu bar's note opens What's New, and the layout keeps this one
+    CLICK(T_NAMED, "news note", 500),
+    {OP_CHECK, CHK_HELPPAGE, 0, 0, 0, "# What's New\n"},
+    {OP_CHECK, CHK_SIDEINI, 0, 0, 0, "Version=" PROSPERO_VERSION "\n"},
     {OP_SUMMARY, 0, 0, 0, 0, ""},
     {OP_QUIT, 0, 0, 0, 0, ""},
 };
@@ -34408,6 +34432,11 @@ static i32 gui_main(Os *os, Arena mem, Str *args, i32 nargs)
             os_release(os, r);
         }
     }
+    // A layout saved by an older version, or by one from before it was
+    // kept: this one is new to the user, who is pointed to What's New.
+    // Not on a first run, whose Help is in front already.
+    g->newsnote = g->restored && !g->firstrun &&
+                  versionless(g->iniversion, PROSPERO_VERSION);
     if (g->firstrun) {
         // Not Hosts, which is for later, when there is a remote (#67)
         g->panes[PANE_SETTINGS] = !g->configured;

@@ -2692,7 +2692,8 @@ def main():
             # Files records the second run must deal with: a session of
             # this state directory gone (dropped once listed), a remote's
             # (kept, its host unknown), and the window's own again (the
-            # first, the first run's, wins), in a second section
+            # first, the first run's, wins), in a second section; and an
+            # older version, as after an upgrade, for What's New
             ms = int(time.time()*1000)
             with open(host.path("state", "imgui.ini"), "ab") as f:
                 f.write((f"\n[Prospero][Files]\n"
@@ -2701,7 +2702,8 @@ def main():
                          f"Root=remote,u{ms},s20200101-000000-beef,hnowhere\n"
                          f"Tab=*,r,o0,p/nowhere/far.txt\n"
                          f"Root=none,u{ms}\n"
-                         f"Tab=*,o0,p/nowhere/dup.txt\n\n").encode())
+                         f"Tab=*,o0,p/nowhere/dup.txt\n\n"
+                         f"[Prospero][Help]\nVersion=0.1.0\n\n").encode())
             again = ["--compose-again" if a == "--compose" else a for a in guiargs]
             st, more = host.run(again, args.timeout, guicwd, tag="again: ")
             problems += summaryproblems(st, more, "the window again")
