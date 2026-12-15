@@ -1317,6 +1317,28 @@ def job_tools(t):
 
 
 @scenario(bound=10)
+def job_list_cap(t):
+    """jobs lists those running and the last ten that ended; the whole
+    list goes to a file it names (#153)."""
+    r = t.run()
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    text = r.all("tool.end")[-2]["text"]
+    t.check("2 earlier ones ended, not listed here; the whole list is in " in text,
+            f"the rest named: {text!r}")
+    t.check("- job 13 (Long one): running for" in text, f"the running one: {text!r}")
+    for i in range(3, 13):
+        t.check(f"- job {i}: exited with code 0" in text, f"job {i} listed: {text!r}")
+    t.check("- job 1:" not in text and "- job 2:" not in text, f"older ones not: {text!r}")
+    path = text.split("the whole list is in ", 1)[1].split("\n", 1)[0].rstrip(".")
+    with open(path) as f:
+        whole = f.read()
+    for i in range(1, 14):
+        t.check(f"- job {i}" in whole, f"job {i} in the file: {whole!r}")
+    t.check("echo j1\n" in whole, f"whole commands: {whole!r}")
+    t.check(t.gone(t.pids("jobpid")), "the job's process is gone")
+
+
+@scenario(bound=10)
 def job_announce(t):
     """An agent that says it will wait for its job and stops is not nudged
     on: the job's end starts its next turn (#32)."""

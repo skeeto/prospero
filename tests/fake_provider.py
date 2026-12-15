@@ -821,6 +821,26 @@ def sc_job_tools(model, n, req):
         yield from answer(model, "Killed the job.")
 
 
+def sc_job_list_cap(model, n, req):
+    # More ended jobs than jobs lists: the rest are in a file (#153)
+    if n == 0:
+        yield from calls(model, n, [
+            ("shell", {"command": f"echo j{i}", "background": True})
+            for i in range(1, 13)
+        ])
+    elif n == 1:
+        yield S.sleep(1)  # for them to end
+        cmd = "echo $$ > jobpid; sleep 30"
+        yield from tool(model, n, "shell", {"command": cmd, "background": True,
+                                            "description": "Long one"})
+    elif n == 2:
+        yield from tool(model, n, "jobs", {})
+    elif n == 3:
+        yield from tool(model, n, "job_kill", {"job": 13})
+    else:
+        yield from answer(model, "Listed.")
+
+
 def sc_job_announce(model, n, req):
     # Says it will wait for its job, and stops: not nudged on, since the
     # job's end brings it back (#32)

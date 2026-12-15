@@ -9131,12 +9131,57 @@ static void movetojob(Session *s, Arena scratch, b32 user)
     toolend(s, scratch, "background", o.text, 0, 0, s->sh.rel, st.size, j->n);
 }
 
+// One line of the jobs listing: "- job N (name): state, size: command".
+static void jobline(Buf *b, Os *os, Arena scratch, Job *j, i64 now, iz cmdmax)
+{
+    Stat st = os_stat(os, scratch, j->spill);
+    print(b, "- job ");
+    print(b, j->n);
+    if (j->desc.len) {
+        print(b, " (");
+        print(b, j->desc);
+        putbyte(b, ')');
+    }
+    print(b, ": ");
+    switch (j->state) {
+    case JOB_RUN:
+        print(b, "running for ");
+        printelapsed(b, (now - j->start)/MS);
+        print(b, " (stopped at its limit in ");
+        printelapsed(b, (j->deadline>now ? j->deadline-now : 0)/MS);
+        putbyte(b, ')');
+        break;
+    case JOB_STOP:
+        print(b, "stopping");
+        break;
+    case JOB_DONE:
+        if (j->why==JOBEND_EXIT && !j->signal) {
+            print(b, "exited with code ");
+            print(b, (i64)j->code);
+        } else {
+            print(b, "ended (");
+            print(b, jobendnames[j->why]);
+            putbyte(b, ')');
+        }
+        break;
+    }
+    print(b, ", ");
+    print(b, st.size);
+    print(b, " bytes of output: ");
+    print(b, cmdmax && j->command.len>cmdmax ? utf8head(j->command, cmdmax)
+                                             : j->command);
+    putbyte(b, '\n');
+}
+
+// Every job still running, and only the JOBS_ENDED latest of those that
+// ended: a long session runs hundreds (#153). When any are left out, the
+// whole list, with whole commands, is written to out/CALL.txt for the
+// agent to read or search.
 static void tooljobs(Session *s, Arena scratch)
 {
     Os *os  = s->e->os;
     i64 now = os_ticks(os);
-    Buf b(&scratch, 1024);
-    Slice<Job *> list = {};
+    Slice<Job *> list = {};  // newest first
     for (Job *j = s->jobs; j; j = j->next) {
         if (!j->hidden) {
             list = push(&scratch, list, j);
@@ -9147,40 +9192,54 @@ static void tooljobs(Session *s, Arena scratch)
                 "session.", 0, 0, {}, 0);
         return;
     }
-    print(&b, "Background jobs, oldest first:\n");
-    for (iz i = list.len-1; i >= 0; i--) {
+
+    Slice<Job *> shown = {};
+    i64 ended = 0, left = 0;
+    for (iz i = 0; i < list.len; i++) {
         Job *j = list[i];
-        Stat st = os_stat(os, scratch, j->spill);
-        print(&b, "- job ");
-        print(&b, j->n);
-        print(&b, ": ");
-        switch (j->state) {
-        case JOB_RUN:
-            print(&b, "running for ");
-            printelapsed(&b, (now - j->start)/MS);
-            print(&b, " (stopped at its limit in ");
-            printelapsed(&b, (j->deadline>now ? j->deadline-now : 0)/MS);
-            putbyte(&b, ')');
-            break;
-        case JOB_STOP:
-            print(&b, "stopping");
-            break;
-        case JOB_DONE:
-            if (j->why==JOBEND_EXIT && !j->signal) {
-                print(&b, "exited with code ");
-                print(&b, (i64)j->code);
-            } else {
-                print(&b, "ended (");
-                print(&b, jobendnames[j->why]);
-                putbyte(&b, ')');
-            }
-            break;
+        if (j->state != JOB_DONE) {
+            shown = push(&scratch, shown, j);
+        } else if (ended++ < JOBS_ENDED) {
+            shown = push(&scratch, shown, j);
+        } else {
+            left++;
         }
-        print(&b, ", ");
-        print(&b, st.size);
-        print(&b, " bytes of output: ");
-        print(&b, j->command.len>200 ? utf8head(j->command, 200) : j->command);
-        putbyte(&b, '\n');
+    }
+
+    Str kept = {};
+    if (left) {
+        Block *c = &s->calls[s->callidx];
+        Buf f(&scratch, 1024);
+        print(&f, "Background jobs of this session, oldest first:\n");
+        for (iz i = list.len-1; i >= 0; i--) {
+            jobline(&f, os, scratch, list[i], now, 0);
+        }
+        Str data = finish(&f);
+        Str rel  = concat(&scratch, concat(&scratch, "out/", c->id), ".txt");
+        Str path = join(&scratch, s->dir, rel);
+        kept = os_write(os, scratch, path, data) ? path : Str{};
+    }
+
+    Buf b(&scratch, 1024);
+    print(&b, "Background jobs, oldest first");
+    if (left) {
+        print(&b, ": any still running, and the last ");
+        print(&b, (i64)JOBS_ENDED);
+        print(&b, " that ended. ");
+        print(&b, left);
+        print(&b, left==1 ? Str(" earlier one ended, not listed here")
+                          : Str(" earlier ones ended, not listed here"));
+        if (kept.len) {
+            print(&b, "; the whole list is in ");
+            print(&b, kept);
+        }
+        putbyte(&b, '.');
+    } else {
+        putbyte(&b, ':');
+    }
+    putbyte(&b, '\n');
+    for (iz i = shown.len-1; i >= 0; i--) {
+        jobline(&b, os, scratch, shown[i], now, 200);
     }
     print(&b, canresume(s) ? Str("You are told when each job ends, in a new "
                                  "turn if yours has ended: there is no need "

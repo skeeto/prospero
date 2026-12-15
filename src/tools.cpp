@@ -100,6 +100,7 @@ enum : i64 {
     JOB_RUNNING    = 16,              // jobs at once, per session
     JOB_NOTICE     = 2 << 10,         // output tail in an end notice
     JOB_DESC       = 80,              // bytes of a command's description
+    JOBS_ENDED     = 10,              // ended jobs the jobs listing shows
     JOBOUT_LINES   = 100,
     SEARCH_RESULTS = 100,             // lines or files shown
     SEARCH_TIMEOUT = 30,              // seconds
@@ -904,8 +905,9 @@ static Str tooljson(Arena *a, ToolEnv *te)
         },
         {
             "jobs",
-            "List this session's background jobs: number, state, running "
-            "time, output size, command.",
+            "List this session's background jobs still running and the "
+            "latest that ended: number, name, state, running time, output "
+            "size, command. Older ones are in a file it names.",
             {},
         },
         {
