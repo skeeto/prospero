@@ -1,11 +1,12 @@
 // The Ctrl/Cmd+K palette's logic, apart from ImGui: the items it offers
 // and their order for a query.
 //
-// Items come in sections, in this order: sessions; layouts and panes;
-// settings; Help's sections. Each section keeps its own ranking, and
-// ranks are never compared across them. Settings and Help are searched
-// by their own panes' searches (cfgfindlist, helpsearch), which give
-// their items already ranked (rank); the rest are matched here.
+// Items come in sections, in this order: sessions; layouts and panes,
+// with the shown session's Info; settings; Help's sections. Each
+// section keeps its own ranking, and ranks are never compared across
+// them. Settings and Help are searched by their own panes' searches
+// (cfgfindlist, helpsearch), which give their items already ranked
+// (rank); the rest are matched here.
 //
 // A query is split on spaces into words, ignoring case, and every word
 // must match one of an item's fields. A title or group matches as a
@@ -36,6 +37,7 @@ enum : i32 {
     PAL_PANE,
     PAL_SETTING,
     PAL_HELP,
+    PAL_INFO,  // the shown session's Info
 };
 
 // The sections, as palsect numbers them, with their headings.
@@ -46,7 +48,8 @@ static i32 palsect(i32 kind)
     switch (kind) {
     case PAL_SESSION: return 0;
     case PAL_LAYOUT:
-    case PAL_PANE:    return 1;
+    case PAL_PANE:
+    case PAL_INFO:    return 1;
     case PAL_SETTING: return 2;
     }
     return 3;

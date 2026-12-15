@@ -501,8 +501,10 @@ Right-click a session in the sidebar, or open the Session menu, for:
 - **Copy session ID**.
 - **Open working folder**: the folder the session works in, in Finder
   or Explorer, as the folder button beside the prompt box opens it (in
-  a container, only a folder here mounted at `/work`). **Open session records**: its folder in the state
-  directory, with its log, plan and command output.
+  a container, only a folder here mounted at `/work`). **Open session
+  records**: its folder in the state directory, with its log, plan and
+  command output. **Open scratch folder**: the folder for its scratch
+  files, which its subagents share, known once the session is opened.
 - **Open in external terminal**: a terminal window in the folder the
   session works in, apart from the Terminal pane, running the
   session's shell (a POSIX sh as a login shell), or where that is
@@ -518,7 +520,8 @@ Right-click a session in the sidebar, or open the Session menu, for:
   console) on Windows, and elsewhere `$TERMINAL` or the first of the
   usual ones found.
 - **New terminal tab** (<kbd>Ctrl+Shift+\`</kbd>): another shell in its folder, in
-  a tab of the Terminal pane. A session has at most 8 tabs, and a host
+  a tab of the Terminal pane. From another session's row in the
+  sidebar, that session is shown first, with its tabs. A session has at most 8 tabs, and a host
   16 open, an editor's tab from Files' Open in editor among them. An
   editor's tab has a file open: quitting asks first, as for a tab
   running a program, and says that its unsaved changes would be lost;

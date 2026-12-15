@@ -13,6 +13,7 @@ file, which is the same as an empty one: nothing is configured. The
 first save, from Settings or by the agent, writes the file from its
 built-in copy, whose comments document every section and key: read it
 there for the full list. Changes take effect while Prospero runs.
+Session → Open configuration folder shows the file in its folder.
 
 The Settings pane ([View → Settings](view:settings), or <kbd>Ctrl+,</kbd> and
 <kbd>Cmd+,</kbd> on macOS) edits the file in place, a page for each section,

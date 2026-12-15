@@ -3595,6 +3595,7 @@ static void drawinfo(Gui *g, Arena scratch, GuiSession *s, View *v)
     g->infoshown = (i32)v->instr.len;
     g->infoagents = agents;
     g->infomems = (i32)v->mems.len;
+    g->infoframe = g->total.frames;
 }
 
 // The context gauge: a thin bar of the tokens the context holds, on the
@@ -4405,6 +4406,17 @@ static void goup(Gui *g, GuiSession *s)
     }
 }
 
+// The session bar's Info, opened from View or Go to: the Transcript
+// shown, which has the bar, for it to open on the next frame.
+static void sessinfo(Gui *g)
+{
+    if (g->sess && g->sess->view) {
+        setpane(g, PANE_TRANSCRIPT, 1);
+        g->openinfo = 1;
+        scheddirty(&g->sched);
+    }
+}
+
 // A line above the transcript: up to a subagent's parent, or a side
 // chat's original; its branch, context gauge, the toggles that fold all
 // its shell output and open its tool output and reasoning, and its
@@ -4550,7 +4562,12 @@ static void drawsessbar(Gui *g)
     ImGui::SameLine();
     if (togglebutton(g, ICON_INFO, ImGui::IsPopupOpen("##sessinfo"))) {
         ImGui::OpenPopup("##sessinfo");
+    } else if (g->openinfo) {
+        // From View or Go to: under the button, not at the pointer
+        ImGui::OpenPopup("##sessinfo");
+        ImGui::SetNextWindowPos(ImGui::GetItemRectMax(), ImGuiCond_Always, v2(1, 0));
     }
+    g->openinfo = 0;
     itemrect(g, RECT_INFOBTN);
     itemtip("Info: the session's model, role and instruction files");
     if (ImGui::BeginPopup("##sessinfo")) {
@@ -10542,7 +10559,8 @@ static void sessitems(Gui *g, Arena a, GuiSession *s)
     if (menutip(g, &a, "Copy session ID", {}, concat(&a, "Copy ", s->sid))) {
         ImGui::SetClipboardText(cstr0(&a, s->sid));
     }
-    // Its two folders: where it works, and where its records are
+    // Its folders: where it works, where its records are, and its
+    // scratch folder, which its open told (a subagent's is its parent's)
     Str there = h->kind==GH_REMOTE ? Str("Its files are on another computer") : Str{};
     Str work  = {};
     Str cwd   = sesswork(g, &a, s, &work);
@@ -10557,6 +10575,14 @@ static void sessitems(Gui *g, Arena a, GuiSession *s)
         if (!os_guireveal(g->os, a, dir)) {
             g->lasterr = clone(&g->perm, concat(&a, "cannot show ", dir));
         }
+    }
+    Str scr  = s->view ? s->view->scratch : Str{};
+    Str swhy = there.len ? there :
+               !s->view  ? Str("Open the session to learn its scratch folder") :
+               !scr.len  ? Str("It has no scratch folder") : Str{};
+    if (menutip(g, &a, "Open scratch folder", swhy,
+                concat(&a, "Open the folder of its scratch files, ", scr))) {
+        workopen(g, a, scr);
     }
     Str term = termplan(g, &a, s).why;
     if (menutip(g, &a, "Open in external terminal", term,
@@ -19115,6 +19141,16 @@ static void palbuild(Gui *g, Arena scratch, b32 keep)
         p->items = push(a, p->items, it);
         p->sess  = push(a, p->sess, (GuiSession *)0);
     }
+    if (g->sess && g->sess->view) {
+        PalItem it = {};
+        it.kind  = PAL_INFO;
+        it.id    = "i:";
+        it.title = "Session info";
+        it.group = "show";
+        it.note  = "The shown session's model, role and instruction files";
+        p->items = push(a, p->items, it);
+        p->sess  = push(a, p->sess, (GuiSession *)0);
+    }
     if (trim(q).len) {
         Slice<i32> rows = cfgfindlist(g, a, q);
         for (i32 i = 0; i<(i32)rows.len && i<PAL_FOUND; i++) {
@@ -19285,6 +19321,9 @@ static void palgo(Gui *g, i32 i)
             setpane(g, PANE_SETTINGS, 1);
             cfggoto(g, &g->cfgrows[it->ref]);
         }
+        break;
+    case PAL_INFO:
+        sessinfo(g);
         break;
     case PAL_HELP:
         navjump(g);
@@ -20246,6 +20285,19 @@ static void drawmenubar(Gui *g)
         if (menuitem(g, a, "Settings...", {}, setkey)) {
             opensettings(g);
         }
+        // The configuration file's folder, the file in it selected where
+        // there is one yet
+        Str cfg = cfgfile(g, &a);
+        Str cfd = parentdir(cfg);
+        b32 has = os_stat(g->os, a, cfg).type == STAT_FILE;
+        Str cwhy = has || os_stat(g->os, a, cfd).type==STAT_DIR ? Str{}
+                                                               : Str("There is no configuration yet");
+        if (menutip(g, &a, "Open configuration folder", cwhy,
+                    concat(&a, "Show the configuration file, ", cfg))) {
+            if (has ? !os_guishow(g->os, a, cfg) : !os_guireveal(g->os, a, cfd)) {
+                g->lasterr = clone(&g->perm, concat(&a, "cannot show ", cfd));
+            }
+        }
         ImGui::Separator();
         #if defined(__APPLE__)
         char const *quit = "Cmd+Q";
@@ -20363,9 +20415,14 @@ static void drawmenubar(Gui *g)
             setzoom(g, 1);
         }
         ImGui::Separator();
-        // Folding for the session shown, its toggles as the session
-        // bar has them
+        // Info and folding for the session shown, as the session bar
+        // has them
         b32 has = g->sess && g->sess->view;
+        if (menutip(g, &a, "Session info", has ? Str{} : Str("No session is open"),
+                    "The session's model, role and instruction files, as the "
+                    "session bar's Info shows them")) {
+            sessinfo(g);
+        }
         if (ImGui::MenuItem("Fold shell output", shortcutname(g, 2), sessionshell(g), has)) {
             setsessionshell(g, 0, !sessionshell(g));
         }

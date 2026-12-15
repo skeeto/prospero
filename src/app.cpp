@@ -1858,6 +1858,7 @@ struct Gui {
     PathAsk            pask;       // the latest file dialog asked for
     b32                nodialog;   // the checklist's: the next one fails
     b32                openexport; // the Markdown export's options
+    b32                openinfo;   // the session bar's Info, from a menu or Go to
     GuiSession        *exportsess;
     char              *modelbuf;   // the model picker's own name
     RecentModels       recent;     // the models used last, by host (modelpick.cpp)
@@ -2459,6 +2460,7 @@ struct Gui {
     i32                infomems;     // memories the info listed
     b32                infowork;     // the info had the work's rows
     b32                infocmds;     // its Commands row named nap and lister
+    i64                infoframe;    // the frame the info last drew
     i32                bgbadge;      // the session shown was badged background
     b32                outshown;     // the Output window showed text
     i32                thumbsdrawn;  // thumbnails drawn with their image
@@ -7474,6 +7476,7 @@ static void mentionlate(Gui *);
 static b32  trashtoasted(Gui *, GuiSession *);
 static void updatestatus(Gui *, GuiHost *, b32 idle);
 static void cfgeditrun(Gui *, Arena, Str path);
+static Str  cfgfile(Gui *, Arena *);
 static void setpane(Gui *, i32, b32);
 
 static void guiofferask(Gui *);
@@ -18786,6 +18789,15 @@ static DriveOp m3ops[] = {
     {OP_MOVE, T_PANEITEM, 0, 0, 100, "Files"}, {OP_DOWN, 0, 0, 0, 60, ""},
     {OP_UP, 0, 0, 0, 500, ""},
     {OP_CHECK, CHK_PANECLOSED, 0, 0, 0, "Files"},
+    // View's Session info opens the same popup (#145)
+    {OP_MOVE, T_MENU, 0, 0, 100, ""}, {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "Session info"}, {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 600, ""},
+    {OP_CHECK, CHK_INFO, 0, 0, 0, ""},
+    {OP_MOVE, T_EMPTY, 0, 0, 100, ""}, {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 400, ""},
+    {OP_CHECK, CHK_NOPOPUP, 0, 0, 0, ""},
     // Compaction: a summary in a small window, the strip saying so as it
     // runs, its card opened; then old outputs elided in a big one
     {OP_NEWSESSION, 0, 0, 0, 0, "small"},
@@ -24099,13 +24111,23 @@ static DriveOp termops[] = {
     {OP_CHECK, CHK_TERMTABS, 0, 0, 0, "*" TERMSH},
     {OP_CHECK, CHK_TERMCOUNT, 2, 0, 0, ""},
     {OP_CHECK, CHK_TERMREGIONS, 2, 0, 0, ""},
+    // New terminal tab in another session's row menu shows that session,
+    // the new tab in front, beside its first (#145)
     {OP_MOVE, T_SESSTITLE, 0, 0, 100, "Start subagents."},
+    {OP_RDOWN, 0, 0, 0, 60, ""},
+    {OP_RUP, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_POPUP, 0, 0, 0, ""},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "New terminal tab"},
     {OP_DOWN, 0, 0, 0, 60, ""},
     {OP_UP, 0, 0, 0, 800, ""},
+    {OP_WAIT, W_TERM, 0, 0, 10000, "tty$"},
+    {OP_CHECK, CHK_TERMFOCUS, 0, 0, 0, ""},
+    {OP_CHECK, CHK_TERMTABS, 0, 0, 0, TERMSH "|*" TERMSH},
+    {OP_TEXT, 0, 0, 0, 100, "exit"},
+    TERMKEY(GKEY_ENTER, 1000),
     {OP_CHECK, CHK_TERMTABS, 0, 0, 0, "*" TERMSH},
     {OP_CHECK, CHK_TERMSCREEN, 0, 0, 0, "\nrootwo"},
-    CTRLKEY(GKEY_GRAVE, 500),
-    {OP_CHECK, CHK_TERMFOCUS, 0, 0, 0, ""},
+    {OP_CHECK, CHK_TERMFOCUS, 0, 0, 0, ""},  // kept from the tab that ended
     // A program running in a tab makes quitting ask, counting it
     {OP_TEXT, 0, 0, 0, 100, "sleep 30"},
     TERMKEY(GKEY_ENTER, 100),
@@ -31152,8 +31174,9 @@ static b32 drivecheck(Gui *g, i32 chk)
         return m && m->card->kind=="prune" && m->card->count>=3 && elided==m->card->count;
     }
     case CHK_INFO:
-        return c.OpenPopupStack.Size>0 && g->infoshown>=1 && g->infoagents>=1 &&
-               g->infomems>=1 && g->infowork && g->infocmds;
+        return c.OpenPopupStack.Size>0 && g->infoframe>=g->total.frames-1 &&
+               g->infoshown>=1 && g->infoagents>=1 && g->infomems>=1 &&
+               g->infowork && g->infocmds;
     case CHK_QUEUED:
         return g->queuedshown && v->state==LIVE_QUEUED && v->queuepos==1;
     case CHK_FALLBACK:

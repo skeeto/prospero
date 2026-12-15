@@ -28,8 +28,8 @@ given again, whole, each file that changed since the session started
 and each loaded later, along with its memory index and the skills
 where they changed.
 
-The session bar's Info button (the circled i) lists the instruction
-files the agent was given, and its copy icon, Copy what the agent was
+The session bar's Info button (the circled i), or View → Session info,
+lists the instruction files the agent was given, and its copy icon, Copy what the agent was
 given, copies their text.
 
 ## Memory

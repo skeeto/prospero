@@ -2722,22 +2722,18 @@ static Str termaddwhy(Gui *g, GuiSession *s)
     return why.len ? why : termfull(g, termroot(g, s));
 }
 
-// A new tab for session s's root, shown in the pane: the shown root's
-// waits for drawterm to size it, another's starts at the last size and
-// follows the pane once shown.
+// A new tab for session s's root, shown in the pane, which drawterm
+// sizes and starts. Another session, as a sidebar row's menu names, is
+// shown first, since the pane has only the shown root's tabs (#145).
 static void termadd(Gui *g, GuiSession *s)
 {
     navjump(g);
-    GuiSession *r = termroot(g, s);
+    if (g->sess != s) {
+        guiselect(g, s);
+    }
     setpane(g, PANE_TERMINAL, 1);
     g->termfocus = 1;
-    if (g->sess && termroot(g, g->sess)==r) {
-        g->termaddto = r;
-    } else {
-        i32 cols = g->termlastcols ? g->termlastcols : 80;
-        i32 rows = g->termlastrows ? g->termlastrows : 24;
-        termnew(g, r, cols, rows);
-    }
+    g->termaddto = termroot(g, s);
     scheddirty(&g->sched);
 }
 
