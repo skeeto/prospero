@@ -636,7 +636,7 @@ struct QForm {
     char *note;
     b32   sent;       // until the reply, or for good once accepted
     i64   touched;    // when ask.touch last went, epoch ms
-    i32   focus;      // question index+1 whose field to focus next frame
+    i32   focus;      // field to focus next frame: question index+1, past them the note
 };
 
 // A session the GUI knows: listed by the engine, or opened here.
@@ -1996,6 +1996,7 @@ struct Gui {
     u8                 findshown[48];  // its count as drawn, for the checklist
     i32                findshownlen;
     b32                askactive;  // a question form's field had it
+    b32                qnoteactive; // and that field was the note's
     f32                qformdrawn; // the latest question form's height, drawn
     b32                findjump;   // scroll to the current hit
     b32                findstill;  // searched again for another session: it stays put
@@ -16151,6 +16152,7 @@ enum : i32 {
     CHK_ASKHELD,    // kept waiting: no deadline, past the one it had
     CHK_QCARD,      // the agent's questions: the form as reserved
     CHK_QWAITING,   // and as picked and typed, still waiting, touched
+    CHK_QNOTEFOCUS, // still waiting, the note's field has the keyboard
     CHK_QANSWERED,  // the agent read the answers
     CHK_QSKIPPED,   // a skip, the note its words
     CHK_ASKTIMEOUT,
@@ -16638,6 +16640,7 @@ static Str chknames[] = {
     "kept waiting: no deadline, and still waiting past the one it had",
     "the questions' form, at its reserved height, recommended options picked",
     "the questions picked and typed, still waiting",
+    "Enter in the last question's field: on to the note, still waiting",
     "the agent read the answers", "skipped with a note, which the agent read",
     "denied at its deadline, and the agent went on",
     "a steer reached the agent mid-turn", "Esc cancelled the turn mid-tool",
@@ -18360,7 +18363,8 @@ static DriveOp m3ops[] = {
     // another option; Enter in the first question's field, which goes
     // on to the second's (#155) rather than submitting, and words of the
     // user's own there; Esc, which leaves it and the turn going on; then
-    // Enter in the last field submits, and the agent reads the answers.
+    // Enter in the last question's field, which goes on to the note, and
+    // Enter there submits, and the agent reads the answers.
     // Asked again, a skip with a note.
     {OP_FOCUS, 0, 2, 0, 0, ""},
     {OP_TOASTMARK, 0, 0, 0, 0, ""},
@@ -18389,6 +18393,9 @@ static DriveOp m3ops[] = {
     {OP_MOVE, T_NAMED, 0, 0, 100, "question 2 other"},
     {OP_DOWN, 0, 0, 0, 60, ""},
     {OP_UP, 0, 0, 0, 200, ""},
+    {OP_KEYDOWN, 0, GKEY_ENTER, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_ENTER, 0, 300, ""},
+    {OP_CHECK, CHK_QNOTEFOCUS, 0, 0, 0, ""},
     {OP_KEYDOWN, 0, GKEY_ENTER, 0, 50, ""},
     {OP_KEYUP, 0, GKEY_ENTER, 0, 300, ""},
     {OP_WAIT, W_IDLE, 0, 0, 10000, ""},
@@ -30439,6 +30446,10 @@ static b32 drivecheck(Gui *g, i32 chk)
                f && !f->pick[0][0] && f->pick[0][1] && f->pick[1][0] && f->other[1] &&
                Str{(u8 *)f->own[1], (iz)__builtin_strlen(f->own[1])}=="Billing" &&
                g->qformdrawn==m->tool->formh && f->touched;
+    }
+    case CHK_QNOTEFOCUS: {
+        ViewMsg *m = lastmsg(g, VIEW_ASK);
+        return m && m->tool->answer==VASK_PENDING && g->askactive && g->qnoteactive;
     }
     case CHK_QANSWERED: {
         ViewMsg *k = lastmsg(g, VIEW_ASK);

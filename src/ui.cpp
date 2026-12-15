@@ -2961,16 +2961,12 @@ static f32 questionform(Gui *g, GuiSession *s, ViewMsg *m, f32 width, b32 draw,
                 }
             }
             ImGui::SameLine(0, 0);
-            // Enter in a question's field goes on to the next question's
-            // (#155): with the recommendations picked from the start, a
-            // submit there would answer the rest unread. In the last
-            // question's field, or the note, it submits.
+            // Enter in a question's field goes on to the next field, the
+            // last question's to the note (#155): with the recommendations
+            // picked from the start, a submit there would answer the rest
+            // unread. Only Enter in the note submits.
             if (askfield(g, "##own")) {
-                if (i+1 < t->qs.len) {
-                    f->focus = (i32)i + 2;
-                } else {
-                    entered = 1;
-                }
+                f->focus = (i32)i + 2;
             }
             if (f->focus == i+1) {
                 ImGui::SetKeyboardFocusHere();
@@ -3011,17 +3007,21 @@ static f32 questionform(Gui *g, GuiSession *s, ViewMsg *m, f32 width, b32 draw,
         ImGui::BeginDisabled(off);
         ImGui::SetNextItemWidth(width);
         entered |= askfield(g, "##qnote");
+        if (f->focus == t->qs.len+1) {
+            ImGui::SetKeyboardFocusHere();
+            f->focus = 0;
+        }
         touched |= ImGui::InputTextWithHint("##qnote", "Note for the agent (optional)",
                                             f->note, FIELD_MAX);
-        g->askactive |= ImGui::IsItemActive();
+        g->qnoteactive |= ImGui::IsItemActive();
+        g->askactive   |= g->qnoteactive;
         itemnamed(g, "question note");
         fieldmenu(g, a, f->note);
         ImGui::EndDisabled();
     }
     y += frame + gap;
     if (draw) {
-        // Enter in the last field or the note submits, once every
-        // question has an answer
+        // Enter in the note submits, once every question has an answer
         b32 enter = entered && !need.len && !off;
         ImGui::SetCursorScreenPos(v2(o.x, o.y+y));
         ImGui::BeginDisabled(off || need.len);
@@ -6786,7 +6786,8 @@ static void drawtranscript(Gui *g)
     v->thumbpad = pad/2;
     // A waiting question's form, measured before the tops are, so that
     // no frame draws it at another height than they leave it
-    g->askactive = 0;
+    g->askactive   = 0;
+    g->qnoteactive = 0;
     for (iz i = v->msgs.len-1; v->asks && i >= 0; i--) {
         ViewMsg *m = &v->msgs[i];
         if (m->role==VIEW_ASK && m->tool->answer==VASK_PENDING) {
