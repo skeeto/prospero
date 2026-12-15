@@ -73,6 +73,8 @@ struct SbGuard {
     b32              ok;
 };
 
+// Bump it with any change to the format, so that a binary replaced
+// under a running engine says so (sbguardwhy) rather than "bad".
 static Str const sbguardmagic = "prospero-guard 4";
 
 static Str const sandboxnames[] = {"off", "seatbelt", "bwrap", "landlock", "basecontainer"};
@@ -284,6 +286,22 @@ static SbGuard sbguarddecode(Arena *a, Str data)
     if (sbnext(&in, &bad)!="end" || bad || in.len || !g.g.cwd.len) return r;
     g.ok = 1;
     return g;
+}
+
+// Why a host refuses a guard file sbguarddecode refused, for its
+// message. Writes replace the file whole, so a bad one is nearly always
+// another format: a prospero rebuilt or upgraded under a running engine
+// (te.self is a path, read again for each run).
+static Str sbguardwhy(Str data)
+{
+    if (!data.len) {
+        return "its guard file is missing";
+    } else if (cut(data, 0).head != sbguardmagic) {
+        return "its guard file is from another version of prospero, which "
+               "was replaced since the session started: restart the session";
+    }
+    return "its guard file is bad, or prospero was rebuilt since the session "
+           "started with another guard format: restart the session";
 }
 
 static b32 sbguardsame(Str a, Str b, b32 win)

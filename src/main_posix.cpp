@@ -5950,9 +5950,10 @@ static char const **sbenvp(Arena *a, Slice<Str> env)
         sa.guard = finish(&b);
     }
 #endif
-    SbGuard guard = sbguarddecode(&a, sbslurp(&a, sa.guard));
+    Str     gdata = sbslurp(&a, sa.guard);
+    SbGuard guard = sbguarddecode(&a, gdata);
     if (!guard.ok) {
-        fail("its guard file is missing or bad");
+        fail(sbguardwhy(gdata));
     } else if (guard.sandbox == SANDBOX_OFF) {
         fail("its guard file names no sandbox");
     }

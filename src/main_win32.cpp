@@ -4967,7 +4967,7 @@ static SandboxProbe os_sandboxprobe(Os *os, Arena *a, Str)
     Read    rd    = os_read(os, &a, sa.guard, 1<<24);
     SbGuard guard = rd.err ? SbGuard{} : sbguarddecode(&a, rd.data);
     if (!guard.ok) {
-        psecfail(os, &a, "its guard file is missing or bad");
+        psecfail(os, &a, sbguardwhy(rd.err ? Str{} : rd.data));
     } else if (guard.sandbox != SANDBOX_BASECONTAINER) {
         psecfail(os, &a, "its guard file names no sandbox for Windows");
     } else if (guard.sbfail) {

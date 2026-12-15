@@ -48,6 +48,16 @@ static void test_sandboxguard(Test *t)
         expect(t, "guard round trip again", sbguardencode(a, &back), data);
         expect(t, "guard cut short", istr(a, sbguarddecode(a, cuttail(data, 4)).ok), "0");
         expect(t, "guard empty", istr(a, sbguarddecode(a, {}).ok), "0");
+
+        // Why the host refuses one: missing, another version, or bad,
+        // which a rebuild that kept the version also looks like
+        expect(t, "guard why missing", sbguardwhy({}), "its guard file is missing");
+        Str next = concat(a, "prospero-guard 999", cuthead(data, cut(data, 0).head.len));
+        expect(t, "guard why version",
+               istr(a, startswith(sbguardwhy(next), "its guard file is from another version")),
+               "1");
+        expect(t, "guard why bad",
+               istr(a, startswith(sbguardwhy(cuttail(data, 4)), "its guard file is bad")), "1");
         SbGuard bad = bg;
         bad.mode = GUARD_BYPASS;
         Str other = sbguardencode(a, &bad);
