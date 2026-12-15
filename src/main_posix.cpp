@@ -591,6 +591,24 @@ static b32 os_writemode(Os *os, Arena scratch, Str path, Str data, i32 mode)
     return writeas(os, scratch, path, data, mode);
 }
 
+static i32 os_writenew(Os *, Arena scratch, Str path, Str data)
+{
+    if (hasnul(path)) {
+        return -1;
+    }
+    char *p  = cstr(&scratch, path);
+    i32   fd = open(p, O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC, 0666);
+    if (fd < 0) {
+        return errno==EEXIST ? 0 : -1;
+    }
+    b32 ok = writeall(fd, data) && !fsync(fd);
+    ok &= !close(fd);
+    if (!ok) {
+        unlink(p);
+    }
+    return ok ? 1 : -1;
+}
+
 static b32 os_mkdirs(Os *, Arena scratch, Str path)
 {
     if (!path.len || hasnul(path)) {

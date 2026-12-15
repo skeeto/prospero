@@ -225,11 +225,14 @@ and are asked to test their work, which a small model needs.
 
 A plugin is a WebAssembly module, named by a `[plugin NAME]` section of
 your own prospero.ini, that judges the agent's tool calls before they
-run. It may let a call run, refuse it with a reply the agent reads (as
-a hint to search an index instead of grepping a huge tree), ask you
-about it, or allow it, answering the asks the call raises (never for a
-path you denied or a configuration file). It runs inside Prospero's
-engine, limited to what Prospero gives it, on a budget of fuel.
+run, or watches what the sessions do. It may let a call run, refuse it
+with a reply the agent reads (as a hint to search an index instead of
+grepping a huge tree), ask you about it, or allow it, answering the
+asks the call raises (never for a path you denied or a configuration
+file). It runs inside Prospero's engine, limited to what Prospero gives
+it, on a budget of fuel. It may keep files in its own folder,
+`plugins/data/NAME` in the state directory, and use the folders that
+`read` and `write` grant it (separated by `;`), nothing else.
 
     [plugin nogrep]
     setting.root = /src/mono
@@ -243,11 +246,15 @@ file on Settings puts it there. The settings its manifest declares are
 rows of its page, each described in its tooltip, with its default.
 
 A plugin that fails, or takes longer than `timeout` seconds, asks about
-the call instead; one that can't load asks about every call it might
-judge, so `enabled = no` is the way to set it aside. A plugin whose new
+the call instead, and a call that takes too long is cancelled; one
+that can't load asks about every call it might judge, so `enabled = no`
+is the way to set it aside. A plugin that watches gets each session
+record its manifest names, after the judgments waiting; past 1024
+waiting, they are dropped and counted. A plugin whose new
 module doesn't load keeps judging with the one it had, and says so;
 Reload loads its module again. View → Plugins shows each plugin's state
-and its log, and the agent's writes in the plugins folder ask, as
+and its log, what it uses, its records, and a button to show its
+folder, and the agent's writes in the plugins folder ask, as
 writes to prospero.ini do. The plugin ABI and examples are in the
 source's `plugins` folder.
 

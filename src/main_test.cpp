@@ -256,6 +256,15 @@ static b32 os_writemode(Os *os, Arena scratch, Str path, Str data, i32)
     return os_write(os, scratch, path, data);
 }
 
+static i32 os_writenew(Os *os, Arena scratch, Str path, Str data)
+{
+    VFile *f = vfind(os, path, 0);
+    if (f && f->exists) {
+        return 0;
+    }
+    return os_write(os, scratch, path, data) ? 1 : -1;
+}
+
 static b32 os_mkdirs(Os *os, Arena, Str path)
 {
     VFile *f = vfind(os, path, 1);

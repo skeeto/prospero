@@ -189,6 +189,7 @@ static Read os_read(Os *os, Arena *a, Str, iz max)
 
 static b32     os_write(Os *, Arena, Str, Str) { return 0; }
 static b32     os_writemode(Os *, Arena, Str, Str, i32) { return 0; }
+static i32     os_writenew(Os *, Arena, Str, Str) { return -1; }
 static b32     os_mkdirs(Os *, Arena, Str) { return 0; }
 static Dirent *os_list(Os *, Arena *, Str, b32) { return 0; }
 static Listing os_listall(Os *, Arena *, Str, b32, iz, void (*)(void *), void *) { return {}; }

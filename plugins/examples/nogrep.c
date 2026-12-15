@@ -5,7 +5,8 @@
 // never finish, so refuse them and tell the model what to use instead.
 // A shell command with a recursive grep (grep -r, rg) at the root, and a
 // grep tool call without a narrower path there, are refused. Settings,
-// root the tree (empty: every directory) and hint the reply:
+// root the tree (empty: every directory; on Windows, matched with either
+// separator and in any case) and hint the reply:
 //
 //     [plugin nogrep]
 //     path = ~/.prospero/plugins/nogrep.wasm
@@ -76,10 +77,33 @@ static b32 endswith(Str s, Str suffix)
            equals((Str){s.data+s.len-suffix.len, suffix.len}, suffix);
 }
 
+static b32 windows;  // paths as Windows has them: '\\' a separator, any case
+
 static Str trimslash(Str s)
 {
-    for (; s.len>1 && s.data[s.len-1]=='/'; s.len--) {}
+    for (; s.len>1 && (s.data[s.len-1]=='/' || (windows && s.data[s.len-1]=='\\'));
+         s.len--) {}
     return s;
+}
+
+// Whether two paths are the same, as the system compares them.
+static b32 samepath(Str a, Str b)
+{
+    if (a.len != b.len) {
+        return 0;
+    }
+    for (iz i = 0; i < a.len; i++) {
+        u8 x = a.data[i];
+        u8 y = b.data[i];
+        if (windows) {
+            x = x=='\\' ? '/' : x>='A' && x<='Z' ? (u8)(x + 32) : x;
+            y = y=='\\' ? '/' : y>='A' && y<='Z' ? (u8)(y + 32) : y;
+        }
+        if (x != y) {
+            return 0;
+        }
+    }
+    return 1;
 }
 
 static Str clone(Arena *a, Str s)
@@ -220,6 +244,7 @@ int prospero_init(int len)
     (void)len;  // read in place (PROSPERO_INPUT)
     Arena perm    = {permmem, permmem+sizeof(permmem)};
     Arena scratch = newscratch();
+    windows = equals(inputtext(&scratch, S("/os")), S("windows"));
     root = clone(&perm, trimslash(inputtext(&scratch, S("/config/root"))));
     hint = clone(&perm, inputtext(&scratch, S("/config/hint")));
     if (!hint.len) {
@@ -241,7 +266,7 @@ int prospero_on_tool_call(int len)
     Arena scratch = newscratch();
     Str   name    = inputtext(&scratch, S("/name"));
     Str   cwd     = trimslash(inputtext(&scratch, S("/cwd")));
-    if (root.len && !equals(cwd, root)) {
+    if (root.len && !samepath(cwd, root)) {
         return PROSPERO_PASS;  // in a subtree, where searching is fine
     }
 
@@ -251,7 +276,7 @@ int prospero_on_tool_call(int len)
     } else if (equals(name, S("grep"))) {
         Str path = trimslash(inputtext(&scratch, S("/input/path")));
         refuse = !path.len || equals(path, S(".")) ||
-                 (root.len && equals(path, root));
+                 (root.len && samepath(path, root));
     }
     if (!refuse) {
         return PROSPERO_PASS;

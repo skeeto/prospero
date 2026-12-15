@@ -1,15 +1,16 @@
 // prospero.h: the Prospero plugin ABI, for plugins compiled to Wasm
 //
 // DRAFT: any of it may change. Prospero implements a first part: tool
-// call policies. It loads a [plugin NAME] of the user's own prospero.ini
-// (path, setting.KEY, enabled, fuel, timeout, memory: see its
-// docs/configuration.md, "Plugins") and calls _initialize, prospero_init,
-// prospero_on_tool_call and prospero_fini, with the imports input, body,
-// reply, reply_body, log, json_text, json_raw, time and random. A module
-// importing anything else doesn't load yet, its problem naming the
-// import; the other handlers are not called yet, with a log line saying
-// so. The manifest's settings are read, for Settings and for init's
-// config. The rest is still a design.
+// call policies and observers. It loads a [plugin NAME] of the user's
+// own prospero.ini (path, setting.KEY, enabled, fuel, timeout, memory,
+// read, write: see its docs/configuration.md, "Plugins") and calls
+// _initialize, prospero_init, prospero_on_tool_call, prospero_on_record
+// and prospero_fini, with the imports input, body, reply, reply_body,
+// log, json_text, json_raw, time, random, sleep and the files' (fs_*). A
+// module importing anything else (http_*, agent_*, WASI) doesn't load
+// yet, its problem naming the import; the other handlers are not called
+// yet, with a log line saying so. The manifest's settings are read, for
+// Settings and for init's config. The rest is still a design.
 //
 // Installing one: put NAME.wasm in the plugins folder beside
 // prospero.ini (or drop it on Prospero's Settings), set it up from its
@@ -90,11 +91,13 @@
 // The plugin's code just waits for the result, as with a blocking call,
 // while Prospero sets the instance aside and goes on with everything
 // else: a plugin never stops Prospero, only its own instance. The codec
-// calls (encode and decode) may not wait: there, imports that would wait
-// return PROSPERO_EBADCALL instead. When a call is cancelled (its turn
-// was stopped, its deadline passed, or the plugin is being unloaded), the
-// import it waits in returns PROSPERO_ECANCELED, as does every one after
-// it: return soon, since the call gets only a little more fuel.
+// calls (encode and decode) and prospero_fini may not wait: there,
+// imports that would wait return PROSPERO_EBADCALL instead. When a call
+// is cancelled (its turn was stopped, its deadline passed, or the plugin
+// is being unloaded), the import it waits in returns PROSPERO_ECANCELED,
+// as does every one after it at once: return soon, since the call gets
+// at most a million units of fuel more. A call that returns in time
+// keeps its instance, as any call that returns does.
 //
 // Limits. A call runs on fuel, about one unit per Wasm instruction: each
 // kind of call has a budget, renewed after each wait, so a call may wait
@@ -102,22 +105,30 @@
 // Work Prospero does for a call, such as copying and parsing, costs fuel
 // too. The user sets the budget in millions ([plugin] fuel, 10 by
 // default); a recent desktop runs about a billion units a second, and
-// the Plugins pane shows what the plugin's calls spend on average. A
-// call that judges a tool call (prospero_on_tool_call) also has a
-// deadline. A call that traps, runs out of fuel or time, or exits (WASI
-// proc_exit) fails, and so does its instance, whose memory may be left
-// inconsistent: the next call gets a new instance, initialized again.
-// The plugin's log says why, with a backtrace when the module has names.
+// the Plugins pane shows what the plugin's calls spend on average. Every
+// call but prospero_fini also has a deadline, the user's [plugin]
+// timeout (10 s by default; initializing gets ten times as long), at
+// which it is cancelled (see Waiting). A call that judges a tool call
+// counts as PROSPERO_ASK from its deadline on, whatever it returns after.
+// A call that traps, runs out of fuel, or exits (WASI proc_exit) fails,
+// and so does its instance, whose memory may be left inconsistent: the
+// next call gets a new instance, initialized again. The plugin's log
+// says why, with a backtrace when the module has names.
 //
 // Capabilities. The imports a module uses are what it asks to do, and
-// Prospero shows them when the plugin is enabled. Those of the files
-// (fs_*), HTTP (http_*) and agent (agent_*) groups need the user's grant;
-// a module that imports one not granted doesn't load. fs_* reach the
-// plugin's own directory and the directories granted to it, and http_*
-// the hosts granted to it, with the plugin's own authority. agent_* act
-// for the agent, on paths and URLs that may come from the model: they
-// follow the rules of the agent's own tools, asking the user where those
-// would, so they may wait for an answer. Plugin tools use them.
+// Prospero shows them on the plugin's page and in the Plugins pane. The
+// files' (fs_*) reach the plugin's own directory, which it may always
+// use, and the directories the user grants it in its section of
+// prospero.ini: read = DIRS to read there, write = DIRS to read and
+// write (DIRS separated by ;). Anywhere else they return
+// PROSPERO_EDENIED, as they do for a link that leads out of those: what
+// counts is where a path really is. The HTTP (http_*) and agent's
+// (agent_*) groups are designed below but not provided yet, so a module
+// importing them doesn't load. http_* will reach the hosts granted to
+// it, with the plugin's own authority. agent_* act for the agent, on
+// paths and URLs that may come from the model: they follow the rules of
+// the agent's own tools, asking the user where those would, so they may
+// wait for an answer. Plugin tools use them.
 //
 // Memory. Pointers are addresses in the module's first memory, and a
 // length is a signed 32-bit count of bytes. A pointer and length that
@@ -343,8 +354,10 @@ int prospero_sleep(int ms);
 //
 // Paths are UTF-8, with / between names (also \ on Windows). Relative
 // paths start in the plugin's own directory (its "data" in init's
-// input), which it may always use; it may reach others only as granted.
-// On a remote engine, these are that machine's files. All of these wait.
+// input), which it may always use; it may reach others only as granted
+// (see Capabilities). A read or a write moves at most 16 MiB a call:
+// past that, PROSPERO_ELIMIT. On a remote engine, these are that
+// machine's files. All of these wait.
 
 // Read up to cap bytes of a file, from offset, into dst. Returns the
 // count, below cap only at the end of the file, or an error.
@@ -364,6 +377,8 @@ int prospero_fs_stat(char *path, int pathlen, prospero_Stat *st);
 
 // A directory's entries as a JSON array, names in byte order, copied out
 // whole or not at all: [{"name": "a.txt", "type": "file", "size": 12}].
+// A link is listed as what it leads to, and special files and broken
+// links are left out. More than 16384 entries is PROSPERO_ELIMIT.
 // Returns its length or an error.
 PROSPERO_IMPORT_(fs_list)
 int prospero_fs_list(char *path, int pathlen, void *dst, int cap);
@@ -373,7 +388,8 @@ int prospero_fs_list(char *path, int pathlen, void *dst, int cap);
 PROSPERO_IMPORT_(fs_mkdir)
 int prospero_fs_mkdir(char *path, int pathlen);
 
-// Remove a file or an empty directory. Returns 0 or an error.
+// Remove a file or an empty directory, but not the plugin's own
+// directory or one granted to it. Returns 0 or an error.
 PROSPERO_IMPORT_(fs_remove)
 int prospero_fs_remove(char *path, int pathlen);
 
@@ -450,17 +466,18 @@ int prospero_agent_http_open(void *req, int reqlen, void *body,
 //      "role": "main" or "worker", "os": "linux", "data": "/path",
 //      "config": {"name": "value"}}
 //
-// where data is the plugin's own directory, and config its settings
-// from Prospero's configuration, [plugin NAME]'s setting.KEY = VALUE as
-// "KEY": "VALUE" (so setting.root gives /config/root). Returns 0,
-// or anything else to disable the plugin, with the reply saying why.
-// It may wait.
+// where data is the plugin's own directory (in Prospero's state
+// directory, made for it), and config its settings from Prospero's
+// configuration, [plugin NAME]'s setting.KEY = VALUE as "KEY": "VALUE"
+// (so setting.root gives /config/root). Returns 0, or anything else to
+// disable the plugin, with the reply saying why. It may wait.
 PROSPERO_EXPORT_(prospero_init)
 int prospero_init(int len);
 
 // Called before an instance is let go: when Prospero exits, or unloads
-// or replaces the plugin. Not called after a failure. It may wait,
-// briefly.
+// or replaces the plugin. Not called after a failure. It may not wait
+// (imports that would return PROSPERO_EBADCALL), so a plugin keeps its
+// files up to date as it goes rather than saving at the end.
 PROSPERO_EXPORT_(prospero_fini)
 void prospero_fini(void);
 
@@ -475,8 +492,11 @@ void prospero_fini(void);
 //                 ...}, "dropped": 0}
 //
 // with record exactly as the protocol has it, and dropped the number of
-// records dropped just before it because the plugin fell behind. The
-// result is ignored: a record reports what has happened. It may wait.
+// records dropped just before it because the plugin fell behind: up to
+// 1024 records, 8 MiB of them, wait for it, and past that new ones are
+// dropped. A tool call to judge goes ahead of the records waiting, so a
+// record may come after the judgment of a later call. The result is
+// ignored: a record reports what has happened. It may wait.
 PROSPERO_EXPORT_(prospero_on_record)
 int prospero_on_record(int len);
 
@@ -489,9 +509,10 @@ int prospero_on_record(int len);
 //      "cwd": "/path", "attended": true}
 //
 // where args is the model's argument string as it is, and input that
-// parsed, when it parses. Returns a verdict (PROSPERO_PASS etc.), with
-// the reply as its reason. It may wait. A failure, or the deadline
-// passing, counts as PROSPERO_ASK.
+// parsed, when it parses; cwd is as the system has it (on Windows, with
+// \ between names, which settings may write as /). Returns a verdict
+// (PROSPERO_PASS etc.), with the reply as its reason. It may wait. A
+// failure, or the deadline passing, counts as PROSPERO_ASK.
 PROSPERO_EXPORT_(prospero_on_tool_call)
 int prospero_on_tool_call(int len);
 

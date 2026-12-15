@@ -1,5 +1,6 @@
 // Plugin tests: JSON Pointer, modules refused, verdicts, calls run in
-// slices, failures and deadlines, the log, and the status (plugin.cpp).
+// slices, failures and deadlines, the log, and the status; waiting,
+// cancelling, files and their path rules, and records (plugin.cpp).
 // The modules are tests/plugins/*.wasm, built by tests/plugins/build.py.
 
 #ifdef __clang__
@@ -12,8 +13,8 @@ static u8 pt_testplug[] = {
 static u8 pt_nogrep[] = {
     #embed "../../tests/plugins/nogrep.wasm"
 };
-static u8 pt_waits[] = {
-    #embed "../../tests/plugins/refused-waits.wasm"
+static u8 pt_http[] = {
+    #embed "../../tests/plugins/refused-http.wasm"
 };
 static u8 pt_wrongsig[] = {
     #embed "../../tests/plugins/refused-wrongsig.wasm"
@@ -52,6 +53,12 @@ static void ptdone(void *ctx, Plugin *, PlugJob *j, PlugResult *r)
     s->serial  = j->serial;
 }
 
+// An absolute path in tests: on Windows, with a drive.
+static Str ptpath(Arena *a, Str path)
+{
+    return HOST_WINDOWS ? concat(a, "C:", path) : path;
+}
+
 static Plugin *ptload(Os *os, Arena scratch, Str wasm, Str config, i64 fuel = 10000000)
 {
     os_write(os, scratch, "/p/x.wasm", wasm);
@@ -59,7 +66,7 @@ static Plugin *ptload(Os *os, Arena scratch, Str wasm, Str config, i64 fuel = 10
     PlugConf c = {};
     c.path    = "/p/x.wasm";
     c.config  = config;
-    c.datadir = "/p/x";
+    c.datadir = ptpath(&scratch, "/p/x");
     c.logpath = "/p/x.log";
     c.fuel    = fuel;
     c.timeout = 10*PLUG_TICKS;
@@ -110,6 +117,45 @@ static Str ptlogged(Arena *a, Plugin *p, Str text)
     return "0";
 }
 
+// How many lines in the log in memory are text.
+static i64 ptcount(Plugin *p, Str text)
+{
+    i64 n = 0;
+    for (i64 s = p->seq; s>0 && s>p->seq-PLUG_LINES; s--) {
+        PlugLine *l = &p->lines[s % PLUG_LINES];
+        n += Str{l->text, l->len} == text;
+    }
+    return n;
+}
+
+// A member of its status (putplugin), by JSON Pointer, as JSON.
+static Str ptstatus(Arena *a, Plugin *p, Str ptr)
+{
+    Arena   s = *a;
+    Buf     b(&s, 4096);
+    JsonOut w = {&b};
+    putplugin(&w, p, p->seq);
+    Str doc = finish(&b);
+    Str r   = ptptr(&s, doc, ptr);
+    return clone(a, r);
+}
+
+// The reply of a judgment by testplug's fs mode: what the file
+// operation cmd names did.
+static Str ptfs(Plugin *p, Arena *a, Arena scratch, Str cmd)
+{
+    PtSeen  seen = {a};
+    Buf     b(&scratch, 64 + 2*cmd.len);
+    JsonOut w = {&b};
+    putobject(&w);
+    putstrkey(&w, "command", cmd);
+    putend(&w);
+    Str input = finish(&b);
+    plugsubmit(p, PJ_JUDGE, ptjudge(&scratch, "shell", input, "/w"), 0, "s1", 1);
+    ptrun(p, scratch, &seen);
+    return seen.reply;
+}
+
 static void testplugunits(Test *t)
 {
     Arena a = t->perm;
@@ -136,8 +182,9 @@ static void testplugunits(Test *t)
 static void test_plugin(Test *t)
 {
     testplugunits(t);
-    Arena *a = &t->perm;
-    Arena  x = carve(a, 2<<20);  // scratch, apart from results in a
+    Arena  perm = t->perm;  // none of it kept past these tests
+    Arena *a    = &perm;
+    Arena  x    = carve(a, 2<<20);  // scratch, apart from results in a
     Os    *ptos = newos(a, 1<<20);
 
     // JSON Pointer
@@ -180,8 +227,8 @@ static void test_plugin(Test *t)
                istr(a, startswith(p->problem, "its module isn't valid WebAssembly")), "1");
         plugfree(p);
 
-        p = ptload(os, x, Str{pt_waits, countof(pt_waits)}, "{}");
-        expect(t, "load.waits", p->problem, "it imports prospero.sleep, which this "
+        p = ptload(os, x, Str{pt_http, countof(pt_http)}, "{}");
+        expect(t, "load.http", p->problem, "it imports prospero.http_open, which this "
                "version of Prospero doesn't provide yet");
         plugfree(p);
         p = ptload(os, x, Str{pt_wrongsig, countof(pt_wrongsig)}, "{}");
@@ -315,7 +362,8 @@ static void test_plugin(Test *t)
         plugfree(p);
     }
 
-    // Deadlines: a call stopped, and one that waited too long
+    // Deadlines: a call cancelled, which computes on past what it has
+    // left, and one that waited too long
     {
         Os     *os   = ptos;
         Plugin *p    = ptload(os, x, {pt_testplug, countof(pt_testplug)},
@@ -343,6 +391,8 @@ static void test_plugin(Test *t)
         expect(t, "deadline.stopped", istr(a, seen.serial), "1");
         expect(t, "deadline.stopped.why", seen.why, "it didn't answer in time");
         expect(t, "deadline.discarded", istr(a, p->inst!=0), "0");
+        expect(t, "deadline.computed",
+               ptlogged(a, p, "a call failed: it didn't return once cancelled"), "1");
         expect(t, "deadline.left", istr(a, p->njobs), "1");
         plugfree(p);
     }
@@ -381,6 +431,13 @@ static void test_plugin(Test *t)
         expect(t, "status.since", istr(a, jsonlen(jsonget(d.root, "lines"))), "1");
         Read rd = os_read(os, a, "/p/x.log", 1<<20);
         expect(t, "status.file", istr(a, find(rd.data, "judging searches of /src/mono")>0), "1");
+
+        // On Windows, the root in either separator and any case
+        plugsubmit(p, PJ_JUDGE, ptjudge(a, "shell", "{\"command\":\"grep -rn foo .\"}",
+                                        "\\SRC\\Mono\\"), 0, "s1", 4);
+        ptrun(p, x, &seen);
+        expect(t, "nogrep.windows", istr(a, seen.verdict),
+               istr(a, HOST_WINDOWS ? PLUG_DENY : PLUG_PASS));
         plugfree(p);
     }
 
@@ -450,6 +507,346 @@ static void test_plugin(Test *t)
         expect(t, "succ.after", istr(a, seen.verdict), istr(a, PLUG_ALLOW));
         Read rd = os_read(os, a, "/p/x.log", 1<<20);
         expect(t, "succ.file", istr(a, find(rd.data, "still running the previous one")>0), "1");
+        plugfree(q);
+    }
+    // Sleeping: a call waits, its plugin due when it wakes, and goes on
+    {
+        Os     *os   = newos(a, 1<<20);
+        Plugin *p    = ptload(os, x, {pt_testplug, countof(pt_testplug)},
+                              "{\"mode\":\"sleep\"}");
+        PtSeen  seen = {a};
+        i64     now  = os_ticks(os);
+        plugstep(p, x, now, ptdone, &seen);
+        expect(t, "sleep.init", istr(a, p->wait.kind), istr(a, PW_SLEEP));
+        expect(t, "sleep.due", istr(a, plugdue(p) - now), istr(a, PLUG_TICKS/10));
+        expect(t, "sleep.status", ptstatus(a, p, "/waiting"), "\"sleep\"");
+        plugstep(p, x, now, ptdone, &seen);
+        expect(t, "sleep.early", istr(a, p->ready), "0");
+        os->now += PLUG_TICKS/10;
+        ptrun(p, x, &seen);
+        expect(t, "sleep.ready", istr(a, p->ready), "1");
+        expect(t, "sleep.init.slept", ptlogged(a, p, "testplug: init slept, 0"), "1");
+        expect(t, "sleep.uses", ptstatus(a, p, "/uses"), "[\"files\",\"sleep\"]");
+        plugsubmit(p, PJ_JUDGE, ptjudge(a, "read", "{}", "/w"), 0, "s1", 1);
+        plugstep(p, x, os_ticks(os), ptdone, &seen);
+        expect(t, "sleep.waits", istr(a, seen.n), "0");
+        expect(t, "sleep.calldue", istr(a, plugdue(p) - os_ticks(os)), istr(a, PLUG_TICKS/5));
+        os->now += PLUG_TICKS/5;
+        ptrun(p, x, &seen);
+        expect(t, "sleep.verdict", istr(a, seen.verdict), istr(a, PLUG_PASS));
+        expect(t, "sleep.slept", ptlogged(a, p, "testplug: slept, 0"), "1");
+        expect(t, "sleep.idle", ptstatus(a, p, "/waiting"), "null");
+        plugfree(p);
+    }
+
+    // A call past its deadline as it waits: its judgment asks, the wait
+    // ends with PROSPERO_ECANCELED, as do those after it, and returning,
+    // its instance lives on. Unloading cancels a call that waits, which
+    // asks about its call
+    {
+        Os     *os   = newos(a, 1<<20);
+        Plugin *p    = ptload(os, x, {pt_testplug, countof(pt_testplug)},
+                              "{\"mode\":\"sleepy\"}");
+        PtSeen  seen = {a};
+        p->conf.timeout = PLUG_TICKS;
+        ptrun(p, x, &seen);
+        plugsubmit(p, PJ_JUDGE, ptjudge(a, "read", "{}", "/w"), 0, "s1", 1);
+        i64 now = os_ticks(os);
+        plugstep(p, x, now, ptdone, &seen);
+        expect(t, "cancel.waits", istr(a, p->wait.kind), istr(a, PW_SLEEP));
+        expect(t, "cancel.due", istr(a, plugdue(p) - now), istr(a, PLUG_TICKS));
+        os->now += PLUG_TICKS;
+        plugstep(p, x, os_ticks(os), ptdone, &seen);
+        expect(t, "cancel.asked", istr(a, seen.verdict), istr(a, PLUG_ASK));
+        expect(t, "cancel.why", seen.why, "it didn't answer in time");
+        expect(t, "cancel.logged", ptlogged(a, p, "a call took too long, so it is cancelled"), "1");
+        expect(t, "cancel.result", ptlogged(a, p, "testplug: sleep returned -10"), "1");
+        expect(t, "cancel.after", ptlogged(a, p, "testplug: then sleep returned -10"), "1");
+        expect(t, "cancel.lives", istr(a, p->inst!=0), "1");
+        expect(t, "cancel.idle", istr(a, p->phase), istr(a, PH_NONE));
+        expect(t, "cancel.once", istr(a, seen.n), "1");
+
+        plugsubmit(p, PJ_JUDGE, ptjudge(a, "read", "{}", "/w"), 0, "s1", 2);
+        plugstep(p, x, os_ticks(os), ptdone, &seen);
+        expect(t, "cancel.reused", istr(a, ptcount(p, "testplug: initialized")), "1");
+        expect(t, "cancel.again", istr(a, p->wait.kind), istr(a, PW_SLEEP));
+        plugunload(p, x, ptdone, &seen);
+        expect(t, "unload.cancelled",
+               ptlogged(a, p, "unloading: the call running is cancelled"), "1");
+        expect(t, "unload.judged", istr(a, seen.n), "2");
+        expect(t, "unload.verdict", istr(a, seen.verdict), istr(a, PLUG_ASK));
+        expect(t, "unload.why", seen.why, "the plugin was unloaded");
+        expect(t, "unload.returned", istr(a, ptcount(p, "testplug: sleep returned -10")), "2");
+        expect(t, "unload.fini", ptlogged(a, p, "testplug: fini"), "1");
+        plugfree(p);
+    }
+
+    // fini can't wait: sleep there returns PROSPERO_EBADCALL at once
+    {
+        Os     *os   = newos(a, 1<<20);
+        Plugin *p    = ptload(os, x, {pt_testplug, countof(pt_testplug)},
+                              "{\"mode\":\"finiwait\"}");
+        PtSeen  seen = {a};
+        ptrun(p, x, &seen);
+        plugunload(p, x, ptdone, &seen);
+        expect(t, "finiwait", ptlogged(a, p, "testplug: fini sleep returned -11"), "1");
+        plugfree(p);
+    }
+
+    // The path rules: its own folder, else a grant's, a read grant's for
+    // reading only; '\\' and ':' on Windows, and its device names
+    {
+        Os      *os  = newos(a, 1<<20);
+        Plugin  *p   = plugnew(os, "x");
+        PlugConf c   = {};
+        Str      rd[] = {ptpath(a, "/r/"), "rel"};
+        Str      wr[] = {ptpath(a, "/w/sub/..")};
+        c.datadir = ptpath(a, "/d/x/");
+        c.read    = {rd, 2, 2};
+        c.write   = {wr, 1, 1};
+        c.fuel    = 1;
+        plugconfigure(p, x, &c);
+        expect(t, "path.datadir", p->conf.datadir, ptpath(a, "/d/x"));
+        expect(t, "path.reads", istr(a, p->conf.read.len), "1");
+        expect(t, "path.writes", istr(a, p->conf.write.len), "1");
+        if (p->conf.read.len==1 && p->conf.write.len==1) {
+            expect(t, "path.read", p->conf.read[0], ptpath(a, "/r"));
+            expect(t, "path.write", p->conf.write[0], ptpath(a, "/w"));
+        }
+
+        // As POSIX has them, whichever this is
+        Str prd[] = {"/r"};
+        Str pwr[] = {"/w"};
+        p->conf.datadir = "/d/x";
+        p->conf.read    = {prd, 1, 1};
+        p->conf.write   = {pwr, 1, 1};
+        static struct { Str path; b32 write; Str want; } rules[] = {
+            {"a.txt",          0, "/d/x/a.txt"},
+            {"./sub/../b",     1, "/d/x/b"},
+            {".",              1, "/d/x"},
+            {"../y/a",         0, "-4"},
+            {"../x/c",         1, "/d/x/c"},
+            {"/r/f",           0, "/r/f"},
+            {"/r/f",           1, "-4"},
+            {"/w/f",           1, "/w/f"},
+            {"/w/f",           0, "/w/f"},
+            {"/rr/f",          0, "-4"},
+            {"/etc/passwd",    0, "-4"},
+            {"/",              0, "-4"},
+            {"",               0, "-6"},
+            {"a\0b",           0, "-6"},
+            {"\xff",           0, "-6"},
+            {"\xed\xa0\x80",   0, "-6"},
+            {"a:b",            0, "/d/x/a:b"},
+            {"a\\b",           0, "/d/x/a\\b"},
+        };
+        for (iz i = 0; i < countof(rules); i++) {
+            Arena    s = x;
+            PlugPath r = plugpath(p, &s, rules[i].path, rules[i].write, 0);
+            expect(t, concat(a, "path.", istr(a, i)),
+                   r.err ? istr(a, r.err) : clone(a, r.path), rules[i].want);
+        }
+        expect(t, "path.root", plugpath(p, a, "/r/f", 0, 0).root, "/r");
+        expect(t, "path.isroot", istr(a, plugisroot(p, "/d/x", 0)), "1");
+        expect(t, "path.notroot", istr(a, plugisroot(p, "/d/x/a", 0)), "0");
+
+        Str wwr[] = {"D:/w"};
+        p->conf.datadir = "C:/d/x";
+        p->conf.read    = {};
+        p->conf.write   = {wwr, 1, 1};
+        static struct { Str path; Str want; } wrules[] = {
+            {"sub\\f",          "C:/d/x/sub/f"},
+            {"c:\\D\\X\\f",     "C:/D/X/f"},
+            {"D:\\w\\f",        "D:/w/f"},
+            {"a.txt:stream",    "-6"},
+            {"f::$DATA",        "-6"},
+            {"C:/d/x/NUL",      "-6"},
+            {"\\\\.\\C:\\d\\x", "-6"},
+            {"\\\\?\\C:\\d\\x\\f", "-6"},
+            {"E:/f",            "-4"},
+            {"\\\\host\\share\\f", "-4"},
+        };
+        for (iz i = 0; i < countof(wrules); i++) {
+            Arena    s = x;
+            PlugPath r = plugpath(p, &s, wrules[i].path, 1, 1);
+            expect(t, concat(a, "path.win.", istr(a, i)),
+                   r.err ? istr(a, r.err) : clone(a, r.path), wrules[i].want);
+        }
+        plugfree(p);
+    }
+
+    // Files, through a pool whose jobs run inline here: its own folder
+    // read and written, nothing outside it reached, a link leading out
+    // refused, and a read grant only read
+    {
+        Os     *os = newos(a, 4<<20);
+        PlugFs *fs = alloc<PlugFs>(a);
+        fs->os   = os;
+        fs->perm = a;
+        os_mkdirs(os, x, ptpath(a, "/p/x"));
+        os_mkdirs(os, x, ptpath(a, "/r"));
+        os_write(os, x, ptpath(a, "/r/f.txt"), "granted");
+        os_mkdirs(os, x, ptpath(a, "/etc"));
+        os_write(os, x, ptpath(a, "/etc/passwd"), "secret");
+        vlink(os, ptpath(a, "/p/x/out"), ptpath(a, "/etc"));
+        Plugin *p = ptload(os, x, {pt_testplug, countof(pt_testplug)}, "{\"mode\":\"fs\"}");
+        p->fs = fs;
+        Str list = "[{\"name\":\"a.txt\",\"type\":\"file\",\"size\":11},"
+                   "{\"name\":\"b.txt\",\"type\":\"file\",\"size\":3},"
+                   "{\"name\":\"out\",\"type\":\"dir\",\"size\":0}]";
+        Str sub  = "[{\"name\":\"deeper\",\"type\":\"dir\",\"size\":0}]";
+        static struct { Str cmd; Str want; } ops[] = {
+            {"write a.txt hello",     "write -> 0"},
+            {"read a.txt",            "read -> 5: hello"},
+            {"append a.txt  world",   "append -> 0"},
+            {"read a.txt",            "read -> 11: hello world"},
+            {"create a.txt x",        "create -> -3"},
+            {"create b.txt new",      "create -> 0"},
+            {"stat a.txt",            "stat -> 0: size 11 type 1 mtime 0"},
+            {"stat .",                "stat -> 0: size 0 type 2 mtime 0"},
+            {"list .",                {}},
+            {"mkdir sub",             "mkdir -> 0"},
+            {"mkdir sub/deeper",      "mkdir -> 0"},
+            {"mkdir sub/deeper",      "mkdir -> 0"},
+            {"mkdir a.txt",           "mkdir -> -5"},
+            {"list sub",              {}},
+            {"remove b.txt",          "remove -> 0"},
+            {"read b.txt",            "read -> -2: "},
+            {"stat nothere",          "stat -> -2"},
+            {"remove nothere",        "remove -> -2"},
+            {"list a.txt",            "list -> -5: "},
+            {"read sub",              "read -> -5: "},
+            {"write sub text",        "write -> -5"},
+            {"remove .",              "remove -> -4"},
+            {"read ../x.log",         "read -> -4: "},
+            {"read out/passwd",       "read -> -4: "},
+            {"read /r/f.txt",         "read -> -4: "},
+        };
+        for (iz i = 0; i < countof(ops); i++) {
+            Str want = ops[i].want;
+            if (ops[i].cmd == "list .") {
+                want = concat(a, concat(a, "list -> ", istr(a, list.len)), concat(a, ": ", list));
+            } else if (ops[i].cmd == "list sub") {
+                want = concat(a, concat(a, "list -> ", istr(a, sub.len)), concat(a, ": ", sub));
+            }
+            expect(t, concat(a, "fs.", ops[i].cmd), ptfs(p, a, x, ops[i].cmd), want);
+        }
+        expect(t, "fs.file", os_read(os, a, ptpath(a, "/p/x/a.txt"), 1<<20).data,
+               "hello world");
+
+        Str grant[] = {ptpath(a, "/r")};
+        p->conf.read = {grant, 1, 1};
+        expect(t, "fs.grant.read", ptfs(p, a, x, "read /r/f.txt"), "read -> 7: granted");
+        expect(t, "fs.grant.write", ptfs(p, a, x, "write /r/f.txt x"), "write -> -4");
+        expect(t, "fs.grant.remove", ptfs(p, a, x, "remove /r/f.txt"), "remove -> -4");
+        expect(t, "fs.grant.root", ptfs(p, a, x, "remove /r"), "remove -> -4");
+        expect(t, "fs.grant.kept", os_read(os, a, ptpath(a, "/r/f.txt"), 1<<20).data,
+               "granted");
+        expect(t, "fs.folder", ptstatus(a, p, "/folder"),
+               concat(a, concat(a, "\"", ptpath(a, "/p/x")), "\""));
+        expect(t, "fs.reads", ptstatus(a, p, "/read"),
+               concat(a, concat(a, "[\"", ptpath(a, "/r")), "\"]"));
+        plugfree(p);
+    }
+
+    // Records: the kinds it takes, queued, and delivered one a step after
+    // the judgments waiting; past the limits, dropped, the count going
+    // with the next one; and those waiting moved to a successor
+    {
+        Os     *os = newos(a, 4<<20);
+        PlugFs *fs = alloc<PlugFs>(a);
+        fs->os   = os;
+        fs->perm = a;
+        os_mkdirs(os, x, ptpath(a, "/p/x"));
+        Plugin *p    = ptload(os, x, {pt_testplug, countof(pt_testplug)},
+                              "{\"mode\":\"records\"}");
+        PtSeen  seen = {a};
+        p->fs = fs;
+        expect(t, "rec.durable", istr(a, plugtakesrec(p, EV_TOOLSTART)), "1");
+        expect(t, "rec.live", istr(a, plugtakesrec(p, EV_DELTA)), "0");
+        plugrecord(p, EV_TOOLSTART, "{\"sid\":\"s1\",\"seq\":1,\"ev\":\"tool.start\"}\n");
+        plugrecord(p, EV_DELTA, "{\"sid\":\"s1\",\"ev\":\"delta\"}\n");
+        plugrecord(p, EV_TOOLEND, "{\"sid\":\"s1\",\"seq\":2,\"ev\":\"tool.end\"}");
+        expect(t, "rec.queued", istr(a, p->rcount), "2");
+        expect(t, "rec.due", istr(a, plugdue(p)), "0");
+        plugsubmit(p, PJ_JUDGE, ptjudge(a, "read", "{}", "/w"), 0, "s1", 1);
+        plugstep(p, x, os_ticks(os), ptdone, &seen);
+        expect(t, "rec.judgedfirst", istr(a, seen.n), "1");
+        expect(t, "rec.waiting", istr(a, p->rcount), "2");
+        i32 steps = ptrun(p, x, &seen);
+        expect(t, "rec.steps", istr(a, steps), "4");  // a record, then its file
+        expect(t, "rec.delivered", istr(a, p->recsgot), "2");
+        expect(t, "rec.file", os_read(os, a, ptpath(a, "/p/x/records.jsonl"), 1<<20).data,
+               "{\"sid\":\"s1\",\"seq\":1,\"ev\":\"tool.start\"}\n"
+               "{\"sid\":\"s1\",\"seq\":2,\"ev\":\"tool.end\"}\n");
+        expect(t, "rec.logged", ptlogged(a, p, "testplug: record tool.end dropped 0 appended 0"),
+               "1");
+        expect(t, "rec.status", ptstatus(a, p, "/records"),
+               "{\"delivered\":2,\"failed\":0,\"dropped\":0,\"queued\":0}");
+        plugfree(p);
+
+        // Past PLUG_RECORDS waiting, dropped
+        p = ptload(os, x, {pt_testplug, countof(pt_testplug)}, "{\"mode\":\"pass\"}");
+        p->fs = fs;
+        ptrun(p, x, &seen);
+        for (i32 i = 0; i < PLUG_RECORDS+5; i++) {
+            plugrecord(p, EV_NOTE, "{\"ev\":\"note\"}");
+        }
+        expect(t, "rec.full", istr(a, p->rcount), istr(a, PLUG_RECORDS));
+        expect(t, "rec.dropped", istr(a, p->recsdropped), "5");
+        steps = ptrun(p, x, &seen, 2*PLUG_RECORDS);
+        expect(t, "rec.drained", istr(a, steps), istr(a, PLUG_RECORDS));
+        plugrecord(p, EV_NOTE, "{\"ev\":\"note\"}");
+        plugrecinput(p);
+        expect(t, "rec.count", p->input, "{\"record\":{\"ev\":\"note\"},\"dropped\":5}");
+
+        // Past the ring's bytes, dropped; its end never splits a record
+        Str big[3] = {};
+        for (i32 i = 0; i < 3; i++) {
+            big[i] = {alloc<u8>(a, 3<<20), 3<<20};
+            for (iz k = 0; k < big[i].len; k++) {
+                big[i][k] = (u8)('a' + i);
+            }
+        }
+        plugrecord(p, EV_NOTE, big[0]);
+        plugrecord(p, EV_NOTE, big[1]);
+        plugrecord(p, EV_NOTE, big[2]);
+        expect(t, "rec.bytes", istr(a, p->rcount), "2");
+        expect(t, "rec.bytes.dropped", istr(a, p->recsdropped), "6");
+        plugrecinput(p);
+        expect(t, "rec.first", p->input, concat(a, concat(a, "{\"record\":", big[0]),
+                                                 ",\"dropped\":0}"));
+        plugrecord(p, EV_NOTE, big[2]);
+        expect(t, "rec.wrapped", istr(a, p->rcount), "2");
+        plugrecinput(p);
+        expect(t, "rec.second", p->input, concat(a, concat(a, "{\"record\":", big[1]),
+                                                  ",\"dropped\":0}"));
+        plugrecinput(p);
+        expect(t, "rec.third", p->input, concat(a, concat(a, "{\"record\":", big[2]),
+                                                 ",\"dropped\":1}"));
+
+        // A successor takes those waiting, with the counts
+        plugrecord(p, EV_NOTE, "{\"ev\":\"note\",\"n\":1}");
+        plugrecord(p, EV_DELTA, "{\"ev\":\"delta\"}");
+        plugrecord(p, EV_NOTE, "{\"ev\":\"note\",\"n\":2}");
+        i64      got  = p->recsgot;
+        PlugConf c    = p->conf;
+        Plugin  *q    = p;
+        c.logpath = "/p/x.log";
+        c.config  = "{\"mode\":\"allow\"}";
+        plugtry(p, x, &c);
+        for (i32 i = 0; i<1000 && q==p; i++) {
+            if (plugsuccdue(p) >= 0) {
+                q = plugsucceed(p, x, os_ticks(os), ptdone, &seen);
+            }
+        }
+        expect(t, "rec.succ", istr(a, q!=p), "1");
+        expect(t, "rec.succ.queued", istr(a, q->rcount), "2");
+        expect(t, "rec.succ.got", istr(a, q->recsgot), istr(a, got));
+        expect(t, "rec.succ.dropped", istr(a, q->recsdropped), "6");
+        plugrecinput(q);
+        expect(t, "rec.succ.first", q->input,
+               "{\"record\":{\"ev\":\"note\",\"n\":1},\"dropped\":0}");
         plugfree(q);
     }
 }

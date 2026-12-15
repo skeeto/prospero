@@ -141,6 +141,9 @@ static b32     os_write(Os *, Arena, Str path, Str data);
 // The same, the file's permissions mode (POSIX), as 0600 for a private
 // file or 0700 for a script; Windows leaves them to its directory.
 static b32     os_writemode(Os *, Arena, Str path, Str data, i32 mode);
+// A new file with data, never over one that exists: 1 when made, 0 when
+// the path exists already, -1 on another failure, which leaves no file.
+static i32     os_writenew(Os *, Arena, Str path, Str data);
 // Create a directory and all its parents.
 static b32     os_mkdirs(Os *, Arena, Str path);
 // List a directory, excluding "." and "..", symlinks, and special files.

@@ -17894,6 +17894,10 @@ static void drawplugpage(Gui *g, Arena a, Str name)
         print(&b, "Loaded, ");
         print(&b, homeshow(&a, g->main, r->path));
         print(&b, r->all ? Str(": it judges every tool's calls") : Str(""));
+        for (iz i = 0; i < r->uses.len; i++) {
+            print(&b, i ? Str(" and ") : Str(". It uses "));
+            print(&b, r->uses[i]);
+        }
         dot = g->pal->ok;
         if (r->problem.len) {
             print(&b, ". But ");
@@ -19066,8 +19070,38 @@ static void drawplugins(Gui *g)
             print(&what, " a call, on average");
         }
     }
+    // What it does besides judging, and what its call waits for
+    Buf more(&a, 256);
+    for (iz i = 0; cur->state=="on" && i<cur->uses.len; i++) {
+        print(&more, i ? Str(" and ") : Str("Uses "));
+        print(&more, cur->uses[i]);
+    }
+    if (cur->state=="on" && cur->records) {
+        print(&more, more.len ? Str(" \xc2\xb7 Records: ") : Str("Records: "));
+        print(&more, cur->recgot);
+        print(&more, " delivered");
+        i64 counts[] = {cur->recfailed, cur->recdropped, cur->recqueued};
+        Str names[]  = {" failed", " dropped", " waiting"};
+        for (i32 i = 0; i < countof(counts); i++) {
+            if (counts[i]) {
+                print(&more, ", ");
+                print(&more, counts[i]);
+                print(&more, names[i]);
+            }
+        }
+    }
+    if (cur->state=="on" && cur->waiting.len) {
+        print(&more, more.len ? Str(" \xc2\xb7 ") : Str{});
+        print(&more, cur->waiting=="file" ? Str("Its call waits on a file")
+                                          : Str("Its call sleeps"));
+    }
+
     ImGui::PushTextWrapPos(0);
     ImGui::TextDisabled("%s", cstr0(&a, finish(&what)));
+    if (more.len) {
+        ImGui::TextDisabled("%s", cstr0(&a, finish(&more)));
+        itemnamed(g, concat(&a, "plugin uses ", cur->name));
+    }
     if (cur->log.len) {
         ImGui::TextDisabled("%s", cstr0(&a, concat(&a, "Log: ",
                                                    homeshow(&a, g->plugs.h, cur->log))));
@@ -19079,6 +19113,18 @@ static void drawplugins(Gui *g)
     itemnamed(g, concat(&a, "plugin reload ", cur->name));
     itemtip("Load its module again, as when it is replaced: one that doesn't "
             "load leaves the one loaded now working");
+    ImGui::SameLine();
+    b32 far = !p->h || p->h->kind==GH_REMOTE;
+    ImGui::BeginDisabled(far || !cur->folder.len);
+    if (ImGui::SmallButton("Show its folder")) {
+        if (!os_guireveal(g->os, a, cur->folder)) {
+            g->lasterr = clone(&g->perm, concat(&a, "cannot show ", cur->folder));
+        }
+    }
+    ImGui::EndDisabled();
+    itemnamed(g, concat(&a, "plugin data ", cur->name));
+    itemtip(far ? "Its folder is on another computer"
+                : "Its own folder, where its files are");
 
     Buf all(&a, 4096);
     for (iz i = 0; i < cur->lines.len; i++) {

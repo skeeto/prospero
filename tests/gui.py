@@ -2466,11 +2466,12 @@ def main():
         before = config(curl, model)
     elif args.mode == "plugins":
         # Two plugins (tests/plugins): asker asks about every call, and
-        # bad imports what Prospero doesn't provide, so it fails to load
+        # bad imports what Prospero doesn't provide (prospero.http_open),
+        # so it fails to load
         plugdir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "plugins")
         extra = ""
         for name, module, settings in (("asker", "testplug", "setting.mode = ask\n"),
-                                       ("bad", "refused-waits", "")):
+                                       ("bad", "refused-http", "")):
             with open(os.path.join(plugdir, f"{module}.wasm"), "rb") as f:
                 path = host.path(f"{name}.wasm")
                 host.write(path, f.read())

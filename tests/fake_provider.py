@@ -7869,6 +7869,41 @@ def sc_plugin_cancel(model, n, req):
     yield from mcp_steps(model, n, req, [("read", {"path": "hello.txt"}), "Done."])
 
 
+def sc_plugin_sleep(model, n, req):
+    yield from mcp_steps(model, n, req, [("read", {"path": "hello.txt"}), "Done."])
+
+
+def sc_plugin_wait_cancel(model, n, req):
+    yield from mcp_steps(model, n, req, [
+        ("read", {"path": "hello.txt"}),
+        ("read", {"path": "hello.txt"}),
+        "Done."])
+
+
+def sc_plugin_files(model, n, req):
+    # Each command, a file operation testplug's fs mode does, from its own
+    # folder STATE/plugins/data/x, four below the run's base
+    yield from mcp_steps(model, n, req, [
+        ("shell", {"command": "write state.txt kept"}),
+        ("shell", {"command": "read state.txt"}),
+        ("shell", {"command": "read ../../../../granted/g.txt"}),
+        ("shell", {"command": "write ../../../../granted/g.txt x"}),
+        ("shell", {"command": "read ../../../../work/hello.txt"}),
+        ("shell", {"command": "read out/s.txt"}),
+        "Done."])
+
+
+def sc_plugin_records(model, n, req):
+    yield from mcp_steps(model, n, req, [
+        ("read", {"path": "hello.txt"}),
+        ("read", {"path": "../outside.txt"}),
+        "Done."])
+
+
+def sc_plugin_finiwait(model, n, req):
+    yield from mcp_steps(model, n, req, [("read", {"path": "hello.txt"}), "Done."])
+
+
 SCENARIOS = {name[3:]: fn for name, fn in globals().items()
              if name.startswith("sc_")}
 

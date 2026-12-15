@@ -854,13 +854,16 @@ with them, and `[sandbox]` does not hold it:
 ## Plugins
 
 A `[plugin NAME]` section loads a plugin: a WebAssembly module that
-judges the agent's tool calls before they run. Prospero runs it in its
-engine on Swashm, an interpreter that limits what it may use, so a
-plugin reaches nothing outside itself but what Prospero gives it: the
-call, its settings, the time, random bytes, and a log. The plugin ABI
-and three examples are in `plugins/` of the source (`prospero.h`, and
+judges the agent's tool calls before they run, or watches what the
+sessions do, or both. Prospero runs it in its engine on Swashm, an
+interpreter that limits what it may use, so a plugin reaches nothing
+outside itself but what Prospero gives it: the call, the sessions'
+records, its settings, the time, random bytes, a log, and files in its
+own folder and the folders you grant it. The plugin ABI and three
+examples are in `plugins/` of the source (`prospero.h`, and
 `plugins/examples`, where `nogrep` refuses recursive greps of a huge
-tree, with a hint to use its index instead).
+tree, with a hint to use its index instead, and `audit` writes each
+tool call, and each question about one, to a file).
 
     [plugin nogrep]
     setting.root = /src/mono
@@ -883,14 +886,31 @@ its settings, each with a description, a type and a default: Settings
 shows a row for each, its description as the row's tooltip and its
 default in the empty field, and the plugin gets the default of each
 left unset. A `setting.KEY` the manifest doesn't declare is shown too,
-marked so, as a misspelling may be. `enabled = no` turns it off. `fuel` is its budget for each call in millions of units,
-a unit about one WebAssembly instruction (10 by default, ten times that
-to initialize); `timeout` is how many seconds it may take to judge a
-call (10); `memory` is how many megabytes of memory it may grow to
-(256).
+marked so, as a misspelling may be. `enabled = no` turns it off.
+`fuel` is its budget for each call in millions of units, a unit about
+one WebAssembly instruction (10 by default, ten times that to
+initialize); `timeout` is how many seconds a call into it may take
+(10, and ten times that to initialize); `memory` is how many megabytes
+of memory it may grow to (256).
+
+A plugin has a folder of its own, `plugins/data/NAME` in the state
+directory, where it may read and write; its paths are relative to it.
+`read` and `write` grant it more folders, separated by `;`: those of
+`read` to read, list and stat, and those of `write` to change as well.
+Nothing else is reachable, a link leading out of these folders
+included, and a plugin can't remove one of them, only what is in it.
+
+    [plugin audit]
+    write = ~/audit
 
 Fuel stops a plugin that loops; `timeout` stops one that is merely
-slow. A recent desktop computer runs about a billion units a second:
+slow, or that waits too long. A call may wait, on a file or a sleep,
+without holding Prospero up, and its fuel is renewed after each wait.
+At its timeout, a call is cancelled: the wait it is in ends with
+`PROSPERO_ECANCELED`, as does any after it, and it has a little more
+fuel (a million units) to return in. A call that returns keeps its
+plugin's instance, so a plugin that handles cancelling isn't started
+over. A recent desktop computer runs about a billion units a second:
 1000 M took 0.4 s on an Apple M4 under macOS, and 1.3 s on the same
 machine under Linux, whose build of the interpreter is slower. So the
 default 10 is a few milliseconds of computing, plenty for a policy
@@ -918,22 +938,36 @@ as waiting for a plugin, and Stop ends the wait.
 
 A plugin that fails while judging, by trapping, running out of fuel or
 memory, or taking longer than `timeout`, asks about that call, and the
-session is told once. One that cannot load (its module missing or
+session is told once. Its call, cancelled, goes on to its end, its
+result for no one. One that cannot load (its module missing or
 invalid, or importing what this version doesn't provide) asks about
 every call it might judge: a policy fails closed. Turn it off to let
 those calls run unjudged. A failed plugin starts afresh on its next
 call.
 
+A plugin that exports `prospero_on_record` gets the sessions'
+records, each the JSON line a frontend gets, one call each, as they
+happen: those its manifest's `records` names, else the kinds the
+session logs keep (not `delta` and the like). It gets them after the
+judgments waiting, in order, and they wait for it, up to 1024 records
+and 8 MiB; past that, they are dropped, and the next one says how many.
+When Prospero stops, it waits for plugins to finish the records they
+have, as long as it waits for turns to end (5 seconds).
+
 A loaded plugin whose module or settings change goes on judging while
 the new ones load, and they take its place once they are ready. If
 they don't load, or their `prospero_init` declines, the plugin keeps
 the module and settings it had, and its status says that the new
-module doesn't load, and why. Reload, on its page and in the Plugins
-pane, loads its module again, as replacing it does.
+module doesn't load, and why. The records waiting for the plugin go to
+the new one. Reload, on its page and in the Plugins pane, loads its
+module again, as replacing it does.
 
 The Plugins pane (View → Plugins) lists the plugins with their states
 and what is wrong, and the log of the one picked: the plugin's own
-lines and Prospero's, on loading, failing and unloading. The log is
+lines and Prospero's, on loading, failing and unloading. For the one
+picked it also says whether it uses files or sleeps, its records
+delivered, failed and dropped, and what its call waits for; Show its
+folder opens its own folder. The log is
 also kept in the state directory, in `plugins/logs/NAME.log`, started
 over at each load. A plugin's Settings page says whether it is loaded.
 

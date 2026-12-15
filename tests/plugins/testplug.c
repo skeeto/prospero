@@ -6,6 +6,19 @@
 //     deny    refuses it          slow    computes setting.loops times
 //     ask     asks the user               (default 1000000), then passes
 //     initfail  declines in prospero_init
+//     sleep   sleeps 100 ms in init and 200 ms in each judgment, passing
+//     sleepy  sleeps 60 s in each judgment, then logs what sleep returned
+//     fs      runs the file operation a shell call's command names
+//             ("OP PATH [TEXT]", below) and refuses the call, replying
+//             with the result
+//     records appends each record it gets to records.jsonl in its own
+//             directory, logging its kind and the count dropped before it
+//     finiwait  sleeps in prospero_fini, logging what sleep returned
+//
+// The fs operations: read PATH, write PATH TEXT, append PATH TEXT,
+// create PATH TEXT, stat PATH, list PATH, mkdir PATH, remove PATH. The
+// reply is "OP -> RESULT", with what was read, listed or stated after a
+// colon.
 //
 // Its replies name the tool, so tests can tell whose they are, and it
 // logs each call. Build with tests/plugins/build.py.
@@ -37,6 +50,33 @@ static int put(char *dst, int at, char *s, int len)
     return at + len;
 }
 
+static int putint(char *dst, int at, long long v)
+{
+    char tmp[24];
+    int  n   = 0;
+    int  neg = v < 0;
+    unsigned long long u = neg ? -(unsigned long long)v : (unsigned long long)v;
+    do {
+        tmp[n++] = (char)('0' + u%10);
+        u /= 10;
+    } while (u);
+    if (neg) {
+        dst[at++] = '-';
+    }
+    while (n) {
+        dst[at++] = tmp[--n];
+    }
+    return at;
+}
+
+static void logint(char *what, int whatlen, long long v)
+{
+    char line[96];
+    int  at = put(line, 0, what, whatlen);
+    at = putint(line, at, v);
+    prospero_log(PROSPERO_INFO, line, at);
+}
+
 int prospero_init(int len)
 {
     if (len > (int)sizeof(in)) {
@@ -65,11 +105,84 @@ int prospero_init(int len)
     if (equal(mode, modelen, "initfail")) {
         prospero_reply(prospero_lit("testplug declines, as asked"));
         return 1;
+    } else if (equal(mode, modelen, "sleep")) {
+        logint(prospero_lit("testplug: init slept, "), prospero_sleep(100));
     }
     return 0;
 }
 
 static volatile long long sink;
+static char buf[1<<16];
+
+// A word of s from *at, past spaces; *at moves past it.
+static int word(char *s, int len, int *at, char **w)
+{
+    while (*at<len && s[*at]==' ') (*at)++;
+    *w = s + *at;
+    int beg = *at;
+    while (*at<len && s[*at]!=' ') (*at)++;
+    return *at - beg;
+}
+
+// The fs mode: an operation from the command, its result as the reply.
+static void fsop(char *cmd, int len)
+{
+    int   at = 0;
+    char *op, *path;
+    int   oplen   = word(cmd, len, &at, &op);
+    int   pathlen = word(cmd, len, &at, &path);
+    at += at<len;  // the space before the text
+    char *text    = cmd + at;
+    int   textlen = len - at;
+
+    long long r    = PROSPERO_EINVAL;
+    char     *out  = 0;
+    int       outn = 0;
+    prospero_Stat st;
+    if (equal(op, oplen, "read")) {
+        r = prospero_fs_read(path, pathlen, 0, buf, (int)sizeof(buf));
+        out  = buf;
+        outn = r>0 ? (int)r : 0;
+    } else if (equal(op, oplen, "write")) {
+        r = prospero_fs_write(path, pathlen, text, textlen, PROSPERO_REPLACE);
+    } else if (equal(op, oplen, "append")) {
+        r = prospero_fs_write(path, pathlen, text, textlen, PROSPERO_APPEND);
+    } else if (equal(op, oplen, "create")) {
+        r = prospero_fs_write(path, pathlen, text, textlen, PROSPERO_CREATE);
+    } else if (equal(op, oplen, "stat")) {
+        r = prospero_fs_stat(path, pathlen, &st);
+        if (!r) {
+            int n = put(buf, 0, prospero_lit("size "));
+            n = putint(buf, n, st.size);
+            n = put(buf, n, prospero_lit(" type "));
+            n = putint(buf, n, st.type);
+            n = put(buf, n, prospero_lit(" mtime "));
+            n = putint(buf, n, st.mtime > 0);
+            out  = buf;
+            outn = n;
+        }
+    } else if (equal(op, oplen, "list")) {
+        r = prospero_fs_list(path, pathlen, buf, (int)sizeof(buf));
+        out  = buf;
+        outn = r>0 && r<=(int)sizeof(buf) ? (int)r : 0;
+    } else if (equal(op, oplen, "mkdir")) {
+        r = prospero_fs_mkdir(path, pathlen);
+    } else if (equal(op, oplen, "remove")) {
+        r = prospero_fs_remove(path, pathlen);
+    }
+
+    static char reply[1<<16];
+    int n = put(reply, 0, op, oplen);
+    n = put(reply, n, prospero_lit(" -> "));
+    n = putint(reply, n, r);
+    if (out) {
+        n = put(reply, n, prospero_lit(": "));
+        outn = outn < (int)sizeof(reply)-n ? outn : (int)sizeof(reply)-n;
+        n = put(reply, n, out, outn);
+    }
+    prospero_reply(reply, n);
+    prospero_log(PROSPERO_INFO, reply, n<200 ? n : 200);
+}
 
 // Read in place (PROSPERO_INPUT), where init copies its input out
 int prospero_on_tool_call(int len)
@@ -114,11 +227,63 @@ int prospero_on_tool_call(int len)
         for (long long i = 0; i < loops; i++) {
             sink += i;
         }
+    } else if (equal(mode, modelen, "sleep")) {
+        logint(prospero_lit("testplug: slept, "), prospero_sleep(200));
+    } else if (equal(mode, modelen, "sleepy")) {
+        logint(prospero_lit("testplug: sleep returned "), prospero_sleep(60000));
+        logint(prospero_lit("testplug: then sleep returned "), prospero_sleep(1));
+    } else if (equal(mode, modelen, "fs")) {
+        static char cmd[1<<12];
+        int c = prospero_json_text(PROSPERO_INPUT, prospero_lit("/input/command"),
+                                   cmd, (int)sizeof(cmd));
+        if (c>=0 && c<=(int)sizeof(cmd)) {
+            fsop(cmd, c);
+        }
+        return PROSPERO_DENY;
     }
     return PROSPERO_PASS;
+}
+
+// Each record, a line of records.jsonl, in the records mode.
+int prospero_on_record(int len)
+{
+    (void)len;
+    if (!equal(mode, modelen, "records")) {
+        return 0;
+    }
+    static char rec[1<<16];
+    int n = prospero_json_raw(PROSPERO_INPUT, prospero_lit("/record"),
+                              rec, (int)sizeof(rec) - 1);
+    if (n<0 || n>(int)sizeof(rec)-1) {
+        prospero_log(PROSPERO_WARN, prospero_lit("testplug: a record too long"));
+        return 0;
+    }
+    rec[n++] = '\n';
+    int r = prospero_fs_write(prospero_lit("records.jsonl"), rec, n, PROSPERO_APPEND);
+
+    char ev[32];
+    int  evn = prospero_json_text(PROSPERO_INPUT, prospero_lit("/record/ev"),
+                                  ev, (int)sizeof(ev));
+    evn = evn>=0 && evn<=(int)sizeof(ev) ? evn : 0;
+    char num[24];
+    int  dn = prospero_json_raw(PROSPERO_INPUT, prospero_lit("/dropped"),
+                                num, (int)sizeof(num));
+    dn = dn>=0 && dn<=(int)sizeof(num) ? dn : 0;
+    char line[128];
+    int  at = put(line, 0, prospero_lit("testplug: record "));
+    at = put(line, at, ev, evn);
+    at = put(line, at, prospero_lit(" dropped "));
+    at = put(line, at, num, dn);
+    at = put(line, at, prospero_lit(" appended "));
+    at = putint(line, at, r);
+    prospero_log(PROSPERO_DEBUG, line, at);
+    return 0;
 }
 
 void prospero_fini(void)
 {
     prospero_log(PROSPERO_INFO, prospero_lit("testplug: fini"));
+    if (equal(mode, modelen, "finiwait")) {
+        logint(prospero_lit("testplug: fini sleep returned "), prospero_sleep(1));
+    }
 }

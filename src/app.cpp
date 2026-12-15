@@ -1104,6 +1104,14 @@ struct PlugRow {
     i64        ran;       // judgments it computed, their fuel, and os_ticks
     i64        fuel;
     i64        busy;
+    Str        folder;    // its own, on the host's machine
+    Slice<Str> uses;      // the imports that wait it uses: files, sleep
+    b32        records;   // whether it takes records, and their counts
+    i64        recgot;
+    i64        recfailed;
+    i64        recdropped;
+    i64        recqueued;
+    Str        waiting;   // what its call waits for: sleep, file, or none
     i64        seq;       // its log's latest line
     Slice<Str> lines;     // "HH:MM:SS level text"
 };
@@ -7668,6 +7676,17 @@ static void onplugins(Gui *g, Json *j, b32 ok, Str err)
         r.ran     = jsonint(jsonget(k, "ran"), 0);
         r.fuel    = jsonint(jsonget(k, "fuel"), 0);
         r.busy    = jsonint(jsonget(k, "busy"), 0);
+        r.folder  = clone(m, jsonstr(jsonget(k, "folder")));
+        r.waiting = clone(m, jsonstr(jsonget(k, "waiting")));
+        for (Json *x = jsonget(k, "uses")->child; x; x = x->next) {
+            r.uses = push(m, r.uses, clone(m, jsonstr(x)));
+        }
+        Json *rec    = jsonget(k, "records");
+        r.records    = rec->type == JSON_OBJECT;
+        r.recgot     = jsonint(jsonget(rec, "delivered"), 0);
+        r.recfailed  = jsonint(jsonget(rec, "failed"), 0);
+        r.recdropped = jsonint(jsonget(rec, "dropped"), 0);
+        r.recqueued  = jsonint(jsonget(rec, "queued"), 0);
         r.seq     = jsonint(jsonget(k, "seq"), 0);
         Json *tc  = jsonget(k, "tool_calls");
         r.all     = tc->type != JSON_ARRAY;
@@ -24854,9 +24873,11 @@ static DriveOp termops[] = {
 };
 
 // --plugins: the Plugins pane lists a plugin that judges calls, its log
-// lines, and one that failed to load, with its problem; that one's
-// Settings page says why too; and the working one asks about a call,
-// the ask card answered (tests/gui.py's [plugin asker] and [plugin bad])
+// lines, what it uses and its records, with a button to show its own
+// folder (not clicked), and one that failed to load, with its problem;
+// that one's Settings page says why too; and the working one asks about
+// a call, the ask card answered (tests/gui.py's [plugin asker] and
+// [plugin bad])
 static DriveOp pluginsops[] = {
     {OP_WAIT, W_ENGINE, 0, 0, 10000, ""},
     {OP_WAIT, W_CONFIG, 0, 0, 10000, ""},
@@ -24865,9 +24886,11 @@ static DriveOp pluginsops[] = {
     {OP_CHECK, CHK_PANECLOSED, 0, 0, 0, "Plugins"},
     SHOWPANE("Plugins"),
     {OP_WAIT, W_PLUGIN, 0, 0, 10000, "asker|on|testplug: initialized"},
-    {OP_WAIT, W_PLUGIN, 0, 0, 10000, "bad|failed|prospero.sleep"},
+    {OP_WAIT, W_PLUGIN, 0, 0, 10000, "bad|failed|prospero.http_open"},
     {OP_WAIT, W_NAMED, 0, 0, 5000, "plugin bad"},
     {OP_CHECK, CHK_PLUGSEL, 0, 0, 0, "asker"},
+    {OP_WAIT, W_NAMED, 0, 0, 5000, "plugin uses asker"},
+    {OP_WAIT, W_NAMED, 0, 0, 5000, "plugin data asker"},
     {OP_SHOT, 0, 0, 0, 300, "plugins-pane"},
     {OP_MOVE, T_NAMED, 0, 0, 100, "plugin bad"},
     {OP_DOWN, 0, 0, 0, 60, ""},

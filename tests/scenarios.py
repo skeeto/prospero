@@ -25515,7 +25515,7 @@ def plugin_status(t):
     alone when given; hello's caps name plugins."""
     t.put("hello.txt", "hi\n")
     plugin(t, "good", "nogrep", root="/nowhere", hint="no")
-    plugin(t, "bad", "refused-waits")
+    plugin(t, "bad", "refused-http")
     h = t.headless()
     try:
         h.call("hello", proto=0, client="scenarios")
@@ -25535,8 +25535,13 @@ def plugin_status(t):
         t.check(any("judging" in x for x in texts) or len(texts) > 1, f"lines {texts}")
         t.check(good.get("log", "").replace("\\", "/").endswith("plugins/logs/good.log"),
                 f"log {good.get('log')}")
-        t.check(bad.get("state") == "failed" and "prospero.sleep" in bad.get("problem", "") and
+        t.check(bad.get("state") == "failed" and "prospero.http_open" in bad.get("problem", "") and
                 bad.get("tool_calls") is None, f"bad: {bad}")
+        folder = good.get("folder", "").replace("\\", "/")
+        t.check(folder.endswith("plugins/data/good") and good.get("read") == [] and
+                good.get("write") == [] and good.get("uses") == [] and
+                good.get("records") is None and good.get("waiting") is None,
+                f"good's folder, grants and uses: {good}")
         last = good.get("seq", 0)
         r = h.call("plugins", since=last)
         later = [p for p in r.get("plugins", []) if p["name"] == "good"]
@@ -25544,6 +25549,117 @@ def plugin_status(t):
     finally:
         rc = h.close()
     t.check(rc == 0, f"headless exit {rc}")
+
+
+def pluglog(t, name):
+    """A plugin's log file, as text."""
+    return t.host.read(t.host.join(t.state, "plugins", "logs", f"{name}.log")) or ""
+
+
+def plugdata(t, name, *parts):
+    """A path in a plugin's own folder."""
+    return t.host.join(t.state, "plugins", "data", name, *parts)
+
+
+@scenario(bound=15)
+def plugin_sleep(t):
+    """A plugin whose init and judgments sleep: the call runs once its
+    judgment's sleep is over, each sleep returning 0."""
+    t.put("hello.txt", "hi\n")
+    plugin(t, "x", "testplug", mode="sleep")
+    r = t.run()
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    ends = r.all("tool.end")
+    t.check([e["status"] for e in ends] == ["ok"], f"statuses {ends}")
+    log = pluglog(t, "x")
+    t.check("testplug: init slept, 0" in log and "testplug: slept, 0" in log, f"log: {log!r}")
+
+
+@scenario(bound=20)
+def plugin_wait_cancel(t):
+    """A judgment that waits past [plugin] timeout asks about its call,
+    refused unattended, and its call is cancelled: the sleep it waits in
+    returns PROSPERO_ECANCELED, as does the one after, and the instance,
+    returning, judges the next call with no new init."""
+    t.put("hello.txt", "hi\n")
+    plugin(t, "x", "testplug", mode="sleepy", _timeout=1)
+    r = t.run()
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    ends = r.all("tool.end")
+    t.check([e["status"] for e in ends] == ["denied", "denied"], f"statuses {ends}")
+    t.check(all("it didn't answer in time" in e.get("text", "") for e in ends),
+            f"why: {[e.get('text') for e in ends]}")
+    t.check(2 <= r.elapsed < 15, f"took {r.elapsed:.1f} s")
+    log = pluglog(t, "x")
+    t.check(log.count("testplug: sleep returned -10") == 2 and
+            log.count("testplug: then sleep returned -10") == 2, f"cancelled: {log!r}")
+    t.check(log.count("a call took too long, so it is cancelled") == 2, f"log: {log!r}")
+    t.check(log.count("testplug: initialized") == 1 and log.count("ready: initializing") == 1,
+            f"one init: {log!r}")
+
+
+@scenario(bound=20)
+def plugin_files(t):
+    """A plugin's files: its own folder written and read, a read grant
+    read but not written, a file outside its folders refused, and, where
+    links are made, a link in its folder leading out refused."""
+    t.put("hello.txt", "hi\n")
+    granted = t.host.join(t.base, "granted")
+    t.host.mkdir(granted)
+    t.host.write(t.host.join(granted, "g.txt"), "granted")
+    link = isinstance(t.host, LocalHost) and os.name != "nt"
+    if link:
+        secret = t.host.join(t.base, "secret")
+        t.host.mkdir(secret)
+        t.host.write(t.host.join(secret, "s.txt"), "secret")
+        t.host.mkdir(plugdata(t, "x"))
+        os.symlink(secret, plugdata(t, "x", "out"))
+    plugin(t, "x", "testplug", mode="fs", _read=granted)
+    r = t.run()
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    texts = [e.get("text", "").rstrip() for e in r.all("tool.end")]
+    want = ["write -> 0", "read -> 4: kept", "read -> 7: granted", "write -> -4",
+            "read -> -4:", "read -> -4:" if link else "read -> -2:"]
+    t.check(texts == want, f"results {texts}")
+    t.check(t.host.read(plugdata(t, "x", "state.txt")) == "kept", "its file")
+    t.check(t.host.read(t.host.join(granted, "g.txt")) == "granted", "the grant unchanged")
+
+
+@scenario(bound=20)
+def plugin_records(t):
+    """audit, the observer: each tool.start, tool.end, ask and answer of
+    the turn goes to audit.jsonl in its own folder, all of them before
+    the engine stops, as they were sent."""
+    t.put("hello.txt", "hi\n")
+    t.host.write(t.host.join(t.base, "outside.txt"), "from outside\n")
+    plugin(t, "audit", "audit")
+    r = t.run()
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    kinds = ("tool.start", "tool.end", "ask", "answer")
+    want = [(e.get("sid"), e.get("seq"), e["ev"]) for e in r.events if e.get("ev") in kinds]
+    text = t.host.read(plugdata(t, "audit", "audit.jsonl")) or ""
+    got = []
+    for line in text.splitlines():
+        try:
+            e = json.loads(line)
+            got.append((e.get("sid"), e.get("seq"), e.get("ev")))
+        except ValueError:
+            got.append(("?", line))
+    t.check(got == want and len(want) >= 5, f"recorded {got}, sent {want}")
+    t.check({e["ev"] for e in r.events if e.get("ev") in kinds} == set(kinds),
+            f"every kind: {want}")
+
+
+@scenario(bound=15)
+def plugin_finiwait(t):
+    """prospero_fini can't wait: a sleep there returns PROSPERO_EBADCALL
+    at once as the engine stops."""
+    t.put("hello.txt", "hi\n")
+    plugin(t, "x", "testplug", mode="finiwait")
+    r = t.run()
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    log = pluglog(t, "x")
+    t.check("testplug: fini sleep returned -11" in log, f"log: {log!r}")
 
 
 def main():

@@ -1104,8 +1104,13 @@ static CfgKey cfgschema[] = {
      "on an Apple M4, 1.3 s under Linux there), so 10 is a few "
      "milliseconds. The Plugins pane shows what a plugin's calls spend"},
     {"plugin", "timeout", CFG_SECONDS, "10", {}, {}, "plugin",
-     "Seconds it may take to judge a call: then the call is asked about, "
-     "as when the plugin fails"},
+     "Seconds a call into it may take, ten times as long to initialize: "
+     "then a call it judges is asked about, as when the plugin fails, and "
+     "its call is cancelled"},
+    {"plugin", "read", CFG_PATHS, "", {}, {}, "plugin",
+     "Folders it may read, besides its own, separated by ;"},
+    {"plugin", "write", CFG_PATHS, "", {}, {}, "plugin",
+     "Folders it may read and change, besides its own, separated by ;"},
     {"plugin", "memory", CFG_INT, "256", {}, {}, "plugin",
      "Megabytes of memory it may grow to, at most 4096 (512 for a 32-bit "
      "engine, as the Windows XP one)"},

@@ -39,6 +39,7 @@ enum : i32 {
     ERROR_ALREADY_EXISTS              = 183,
     ERROR_BAD_NETPATH                 = 53,
     ERROR_BAD_PATHNAME                = 161,
+    ERROR_FILE_EXISTS                 = 80,
     ERROR_FILE_NOT_FOUND              = 2,
     ERROR_INVALID_DRIVE               = 15,
     ERROR_INVALID_NAME                = 123,
@@ -850,6 +851,25 @@ static b32 os_write(Os *os, Arena scratch, Str path, Str data)
 static b32 os_writemode(Os *os, Arena scratch, Str path, Str data, i32)
 {
     return os_write(os, scratch, path, data);
+}
+
+static i32 os_writenew(Os *, Arena scratch, Str path, Str data)
+{
+    if (hasnul(path)) {
+        return -1;
+    }
+    c16 *p = widepath(&scratch, path).data;
+    uz   h = CreateFileW(p, GENERIC_WRITE, 0, 0, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, 0);
+    if (h == INVALID_HANDLE_VALUE) {
+        i32 err = GetLastError();
+        return err==ERROR_FILE_EXISTS || err==ERROR_ALREADY_EXISTS ? 0 : -1;
+    }
+    b32 ok = writeall(h, data) && FlushFileBuffers(h);
+    ok &= !!CloseHandle(h);
+    if (!ok) {
+        DeleteFileW(p);
+    }
+    return ok ? 1 : -1;
 }
 
 static b32 os_mkdirs(Os *, Arena scratch, Str path)

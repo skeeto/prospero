@@ -5,7 +5,8 @@
   "settings": {
     "mode": {
       "type": "enum",
-      "choices": ["pass", "allow", "deny", "ask", "spin", "trap", "slow", "initfail"],
+      "choices": ["pass", "allow", "deny", "ask", "spin", "trap", "slow", "initfail",
+                  "sleep", "sleepy", "fs", "records", "finiwait"],
       "default": "pass",
       "description": "What it does with each call."
     },

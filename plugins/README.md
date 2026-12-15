@@ -118,3 +118,9 @@ As a project of its own, this directory builds the three examples:
 `-DPROSPERO_PLUGIN_EXAMPLES=OFF` leaves them out. Fetched by another
 project, it builds them only if that option is on. Installing them puts
 all three into the plugins folder, each to be set up in Settings.
+
+Two of them work in this version of Prospero: `nogrep`, and `audit`,
+which writes `audit.jsonl` in its own folder, `plugins/data/audit` in
+the state directory. `brave`, a codec that makes web searches into
+requests to Brave's API and reads their results, loads, but this
+version doesn't call codecs yet.

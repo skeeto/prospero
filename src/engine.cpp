@@ -111,6 +111,7 @@ enum : u32 {
     MAIL_WORKTREE,    // a worktree job's answer (worktree.cpp)
     MAIL_CTR,         // a container job's answer, for subagents (hostlink.cpp)
     MAIL_FS,          // an fs.read, fs.stat or dir job's end (fswork.cpp)
+    MAIL_PLUGFS,      // a plugin's file job's end (plugin.cpp, fswork.cpp)
 };
 static_assert(MAIL_FS == 108);
 
@@ -1296,6 +1297,7 @@ struct Engine {
     Plugin     *plugins;  // [plugin NAME]s, loaded or not (see "Plugins")
     i32         plugwalk; // walking plugins: a plugsync now waits (plugsync)
     b32         plugagain; //   one waited
+    PlugFs      plugfs;   // their file workers, made at their first job
     McpAuth    *mcpauths; // MCP sign-ins under way
     HostLink   *links;    // to other hosts, for subagents there (hostlink.cpp)
     u64         farserial;
@@ -1352,10 +1354,21 @@ static EvOut sbegin(Session *s, Buf *b, i32 ev)
 }
 
 // Finish a record: durable ones go to the log first.
+// A session's record for the plugins that take records of its kind,
+// each queueing it to run later (plugrecord).
+static void plugrecords(Engine *e, i32 ev, Str line)
+{
+    for (Plugin *p = e ? e->plugins : 0; p; p = p->next) {
+        plugrecord(p, ev, line);
+    }
+}
+
 static void ssend(Session *s, EvOut *w)
 {
     if (!evdurable(w->ev)) {
-        emit(s->e, evend(w));
+        Str line = evend(w);
+        emit(s->e, line);
+        plugrecords(s->e, w->ev, line);
         return;
     }
     Str line = logappend(&s->log, w);
@@ -1364,6 +1377,7 @@ static void ssend(Session *s, EvOut *w)
         line = cuthead(finish(w->json.b), w->start);
     }
     emit(s->e, line);
+    plugrecords(s->e, w->ev, line);
 }
 
 // Ticks as seconds, for messages.
@@ -19137,11 +19151,17 @@ static PlugConf plugread(Engine *e, Arena *a, Str name)
     putend(&w);
     r.config = finish(&b);
 
-    Str dir   = join(a, join(a, e->statedir, "plugins"), mcpident(a, name));
-    Str logs  = join(a, join(a, e->statedir, "plugins"), "logs");
+    // Its own folder, made now so that its first file is no special
+    // case, and its log
+    Str plugs = join(a, e->statedir, "plugins");
+    Str dir   = join(a, join(a, plugs, "data"), mcpident(a, name));
+    Str logs  = join(a, plugs, "logs");
+    os_mkdirs(e->os, *a, dir);
     os_mkdirs(e->os, *a, logs);
     r.datadir = dir;
     r.logpath = join(a, logs, concat(a, mcpident(a, name), ".log"));
+    r.read    = splitpaths(a, cfgget(c, "plugin", name, "read", 0), home);
+    r.write   = splitpaths(a, cfgget(c, "plugin", name, "write", 0), home);
 
     Float fuel = parsefloat(trim(cfgget(c, "plugin", name, "fuel", 0)));  // millions
     Int mem   = parseint(trim(cfgget(c, "plugin", name, "memory", 0)));
@@ -19173,6 +19193,16 @@ static u64 plugsum(Engine *e, Arena scratch, PlugConf *c)
     print(&b, c->memory);
     putbyte(&b, ' ');
     print(&b, (i64)c->enabled);
+    for (iz i = 0; i < c->read.len; i++) {
+        putbyte(&b, 0);
+        putbyte(&b, 'r');
+        print(&b, c->read[i]);
+    }
+    for (iz i = 0; i < c->write.len; i++) {
+        putbyte(&b, 0);
+        putbyte(&b, 'w');
+        print(&b, c->write[i]);
+    }
     putbyte(&b, ' ');
     print(&b, (i64)st.type);
     putbyte(&b, ' ');
@@ -19231,6 +19261,7 @@ static void plugsync(Engine *e, Arena scratch)
         Plugin  *p    = *pp;
         if (!p) {
             p = *pp = plugnew(e->os, names[i]);
+            p->fs = &e->plugfs;
         } else if (p->sum == sum) {
             continue;
         } else if (conf.enabled && p->state==PLUGIN_ON && p->module) {
@@ -19329,6 +19360,19 @@ static void cmdplugins(Engine *e, Arena scratch, i64 id, Json *j)
     }
     putend(&w.json);
     emit(e, evend(&w));
+}
+
+// Whether a plugin has work the engine waits for as it stops, for as
+// long as it waits for turns to end: records waiting, or a call running,
+// so that an observer gets the last of them.
+static b32 plugbusy(Engine *e)
+{
+    for (Plugin *p = e->plugins; p; p = p->next) {
+        if (p->state==PLUGIN_ON && (p->rcount || p->phase!=PH_NONE)) {
+            return 1;
+        }
+    }
+    return 0;
 }
 
 // The engine stops: each plugin's fini, and all let go.
@@ -32064,6 +32108,11 @@ static void onrecord(Engine *e, Arena scratch, Record r)
             fsdone(e->fs, r, scratch);
         }
         return;
+    } else if (r.type == MAIL_PLUGFS) {
+        if (e->plugfs.pool) {
+            fsdone(e->plugfs.pool, r, scratch);
+        }
+        return;
     } else if (r.type == MAIL_WORKTREE) {
         wtdone(e, scratch, r.data);
         return;
@@ -32362,6 +32411,7 @@ static void enginethread(void *arg)
         next = termnext(e, now)<next ? termnext(e, now) : next;
         next = skillfetchnext(e)<next ? skillfetchnext(e) : next;
         next = e->fs && fsnext(e->fs)<next ? fsnext(e->fs) : next;
+        next = e->plugfs.pool && fsnext(e->plugfs.pool)<next ? fsnext(e->plugfs.pool) : next;
         next = e->nfslost && now+20*MS<next ? now+20*MS : next;  // fsresend
         for (Lister *l = e->listers; l; l = l->next) {
             next = !l->replied && l->by<next ? l->by : next;
@@ -32417,6 +32467,9 @@ static void enginethread(void *arg)
         if (e->fs && fsnext(e->fs)<=now) {
             fstick(e->fs, newarena(e->scratch), now);
         }
+        if (e->plugfs.pool && fsnext(e->plugfs.pool)<=now) {
+            fstick(e->plugfs.pool, newarena(e->scratch), now);
+        }
         if (e->nfslost) {
             fsresend(e, newarena(e->scratch));
         }
@@ -32467,7 +32520,8 @@ static void enginethread(void *arg)
         // Cancelling ends turns at once, but should a turn linger, the
         // engine stops anyway once the wait is over
         wtq = e->quitting && wtquitting(e);
-        if (e->quitting && ((allidle(e) && !farbusy(e) && !wtbusy(e) && !wtq) || now>=e->quitby)) {
+        if (e->quitting && ((allidle(e) && !farbusy(e) && !wtbusy(e) && !wtq && !plugbusy(e)) ||
+                            now>=e->quitby)) {
             for (Session *s = e->sessions; s; s = s->next) {
                 logclose(&s->log);
                 if (s->lock >= 0) {
@@ -32486,6 +32540,10 @@ static void enginethread(void *arg)
                 fsquit(e->fs, "the engine is stopping", newarena(e->scratch));
             }
             plugquit(e, newarena(e->scratch));
+            if (e->plugfs.pool) {
+                // After the plugins, whose jobs were given up
+                fsquit(e->plugfs.pool, "the engine is stopping", newarena(e->scratch));
+            }
             mcpquit(e);
             gitquit(e);
             wtquit(e);
@@ -32509,6 +32567,9 @@ static Engine *newengine(Os *os, Arena *perm, Config *cfg, Str statedir,
     e->ini      = cfg->ini;
     e->statedir = clone(perm, statedir);
     e->in       = newmailbox(perm, 4<<20, 0, 0);
+    e->plugfs.os   = os;
+    e->plugfs.done = e->in;
+    e->plugfs.type = MAIL_PLUGFS;
     Region *r   = os_reserve(os, (iz)1<<(big ? 32 : 27));
     e->scratch  = os_reserve(os, (iz)1<<(big ? 32 : 27));
     e->replay   = os_reserve(os, (iz)1<<(big ? 32 : 27));
@@ -32516,6 +32577,7 @@ static Engine *newengine(Os *os, Arena *perm, Config *cfg, Str statedir,
         return 0;
     }
     e->perm     = newarena(r);
+    e->plugfs.perm = &e->perm;
     e->relay    = newrelay(os, &e->perm);
     e->terms    = newterms(&e->perm);
     Str exe     = os_exepath(os, &e->perm);
