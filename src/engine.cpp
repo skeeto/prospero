@@ -833,6 +833,10 @@ struct Session {
                             // instructions, memory and prefix wait for it
     Str          scratch;   // its scratch directory, null if none: a
                             // subagent's is its parent's
+    Str          work;      // its work folder for files it keeps, STATE/work/SID
+                            // (workfor), null if none (made before 0.26): a
+                            // subagent's and a fork's is its original's; a
+                            // No folder session's is its cwd, sessions/SID/work
     Slice<Grant> grants;    // "always allow" answers, inherited too, and
                             // the Permissions pane's
     Slice<Str>   denies;    // paths the user keeps the file tools out of
@@ -8518,9 +8522,9 @@ static Str shellguardfile(Session *s, Arena *a)
         bg.statereal = realpathof(os, &t, lex, win);
     }
     // Inside the state directory, Prospero's own, only the session's
-    // roots there remain: its working directory (No folder), its
-    // records and its memory, never a grant
-    Str own[] = {s->cwd, s->dir, s->memdir};
+    // roots there remain: its working directory (No folder), its work
+    // folder, its records and its memory, never a grant
+    Str own[] = {s->cwd, s->work, s->dir, s->memdir};
     Slice<GuardRoot> roots = {};
     for (iz i = 0; i < s->guard.roots.len; i++) {
         GuardRoot r    = s->guard.roots[i];
@@ -20907,7 +20911,7 @@ static Str lockpath(Arena *a, Session *s)
 
 // A root of a session's workspace (wsroots), and where it comes from:
 // "cwd", "session" (its own extra roots), "config" ([guard] roots),
-// "scratch", "memory" or "temp".
+// "scratch", "work", "memory" or "temp".
 struct WsRoot {
     Str path;
     i32 flags;  // ROOT_*
@@ -20916,9 +20920,9 @@ struct WsRoot {
 
 // The session's workspace: its working directory, its own extra roots,
 // and those of the configuration ("[guard] roots = A; B"). Then hidden
-// roots, which the system prompt leaves out: its scratch directory,
-// named in a section of its own, the system's temporary directories
-// unless "[guard] temp = ask". Its guard (sessionguard) and the
+// roots, which the system prompt leaves out: its scratch directory and
+// its work folder, each named in a section of its own, the system's
+// temporary directories unless "[guard] temp = ask". Its guard (sessionguard) and the
 // Permissions pane (grants) both list them from here.
 static Slice<WsRoot> wsroots(Session *s, Arena *a)
 {
@@ -20934,6 +20938,9 @@ static Slice<WsRoot> wsroots(Session *s, Arena *a)
     }
     if (s->scratch.len) {
         r = push(a, r, WsRoot{s->scratch, ROOT_HIDDEN|ROOT_MISSING, "scratch"});
+    }
+    if (s->work.len && !(s->work == s->cwd)) {
+        r = push(a, r, WsRoot{s->work, ROOT_HIDDEN|ROOT_MISSING, "work"});
     }
     if (s->memdir.len) {
         // Read freely: the memory tool alone writes there
@@ -21904,6 +21911,24 @@ static void buildprefix(Session *s, Arena scratch)
                                          : Str(", never in the working directory "
                                                "or /tmp."));
     }
+    if (s->work.len && !(s->work == s->cwd)) {
+        // A No folder session's is its working directory: nothing to say
+        Str dir   = normpath(&scratch, s->cwd, s->work, s->te.windows);
+        s->system = concat(&s->perm, s->system,
+                           "\n\n# Files to keep\n\nPut files you will want for as "
+                           "long as this session lasts but that do not belong in "
+                           "the working directory in ");
+        s->system = concat(&s->perm, s->system, dir);
+        s->system = concat(&s->perm, s->system,
+                           s->psid.len ? Str(", which your parent agent shares")
+                                       : Str(", this session's work folder"));
+        s->system = concat(&s->perm, s->system,
+                           ": tools and scripts you write for the task, notes on "
+                           "its progress, and git worktrees you make yourself. "
+                           "Forks of this session share the folder. Unlike "
+                           "scratch files, they survive a cleanup of temporary "
+                           "files, and go once no session uses them.");
+    }
     s->skillson = tooloffered(&s->te, TOOL_SKILL);
     if (s->skillson) {
         Arena  a  = scratch;
@@ -22236,6 +22261,16 @@ static Str scratchfor(Engine *e, Arena *a, Str sid)
     return normpath(a, base, sid, HOST_WINDOWS);
 }
 
+// Where the work folder of session sid goes, STATE/work/SID, normalized,
+// its base for real, in a: as a session's record names it, which its
+// subagents and forks share (cmdfork), as they do its scratch directory,
+// so that their frozen prompts are the same. Null without the base.
+static Str workfor(Engine *e, Arena *a, Str sid)
+{
+    Str base = os_realpath(e->os, a, join(a, e->statedir, "work"));
+    return base.len ? normpath(a, base, sid, HOST_WINDOWS) : Str{};
+}
+
 // A new session's scratch directory, made, or null if it cannot be.
 static Str newscratch(Engine *e, Arena *perm, Arena scratch, Str sid)
 {
@@ -22259,15 +22294,19 @@ static void sessionready(Session *s, Arena scratch)
             os_mkdirs(e->os, scratch, s->scratch);
         }
     }
-    // Likewise a folder of its own, should something have removed it,
-    // but only where the state directory keeps such folders
-    if (s->nofolder && !s->readonly &&
-            os_stat(e->os, scratch, s->cwd).type==STAT_MISSING) {
+    // Likewise its work folder, a No folder session's cwd, should
+    // something have removed it, but only where the state directory
+    // keeps such folders: STATE/work/SID, or sessions/SID/work
+    Str work = s->work.len ? s->work : s->nofolder ? s->cwd : Str{};
+    if (work.len && !s->readonly && os_stat(e->os, scratch, work).type==STAT_MISSING) {
         Str base = os_realpath(e->os, &scratch, join(&scratch, e->statedir, "sessions"));
-        Str cwd  = normpath(&scratch, s->cwd, ".", HOST_WINDOWS);
-        if (base.len && within(normpath(&scratch, base, ".", HOST_WINDOWS), cwd, HOST_WINDOWS) &&
-                basename(cwd)=="work") {
-            os_mkdirs(e->os, scratch, s->cwd);
+        Str dir  = normpath(&scratch, work, ".", HOST_WINDOWS);
+        Str name = basename(dir);
+        b32 own  = base.len && within(normpath(&scratch, base, ".", HOST_WINDOWS), dir,
+                                      HOST_WINDOWS) && name=="work";
+        own |= validsid(name) && workfor(e, &scratch, name)==dir;
+        if (own) {
+            os_mkdirs(e->os, scratch, work);
         }
     }
     // A worktree session's instructions, memory and prefix wait for its
@@ -22353,6 +22392,9 @@ static void logsession(Session *s, Arena scratch)
     putstrkey(&w.json, "endpoint", s->ep.url);
     if (s->scratch.len) {
         putstrkey(&w.json, "scratch", s->scratch);
+    }
+    if (s->work.len) {
+        putstrkey(&w.json, "work", s->work);
     }
     if (s->roots.len) {
         putkey(&w.json, "roots");
@@ -22781,7 +22823,7 @@ static Session *newchild(Session *p, Arena scratch, iz k, Args *args, Str *err,
         from = s->wt.src;
         s->wt.src = {};  // only a side chat's original has one
     }
-    // The parent's extra roots, scratch directory, grants and denies
+    // The parent's extra roots, scratch and work folders, grants and denies
     // (logged below), what is in its checkout as in the worktree, if
     // any, the denies there too: it hears of the pane's grants at its
     // first request (grantheed)
@@ -22790,6 +22832,7 @@ static Session *newchild(Session *p, Arena scratch, iz k, Args *args, Str *err,
         s->roots = push(&s->perm, s->roots, root);
     }
     s->scratch = p->scratch.len ? clone(&s->perm, p->scratch) : Str{};
+    s->work    = p->work.len ? clone(&s->perm, p->work) : Str{};
     for (iz i = 0; i < p->grants.len; i++) {
         Grant g = grantclone(&s->perm, p->grants[i]);
         g.path  = wtfor(s, &s->perm, from, g.path);
@@ -23966,6 +24009,7 @@ struct ListEntry {
     Str       sideof;  // a side chat's original, else empty
     Str       group;   // empty if in none
     Str       scratch; // its scratch directory, if any
+    Str       work;    // its work folder, if any
     Str       root;    // its project's folder (projroot), else empty
     i64       mtime;
     i64       lastact; // its latest activity (epoch ms), never before it was made
@@ -24075,6 +24119,7 @@ static SessScan scansessions(Engine *e, Arena *a)
         }
         en.sideof   = jsonstr(jsonget(rec.root, "side_of"));
         en.scratch  = jsonstr(jsonget(rec.root, "scratch"));
+        en.work     = jsonstr(jsonget(rec.root, "work"));
         en.group    = sidecarget(e, a, d->name, "group", GROUP_MAX);
         en.archived = sidecarget(e, a, d->name, "archived", 16).data != 0;
         en.trashed  = trashedat(e, *a, d->name);
@@ -24955,14 +25000,20 @@ static void cmdnew(Engine *e, Arena scratch, i64 id, Json *j)
     }
 
     Str why = opensession(s, scratch);
-    if (!why.data && nofolder) {
-        Str work = join(&scratch, s->dir, "work");
-        real = os_mkdirs(e->os, scratch, work) ? os_realpath(e->os, &scratch, work) : Str{};
-        why  = real.len ? Str{} : Str("cannot create the session's folder");
-        s->cwd = clone(&s->perm, real);
-    }
     if (!why.data && group.len && !sidecarwrite(e, scratch, sid, "group", group)) {
         why = "cannot write the session's files";
+    }
+    if (!why.data) {
+        // Its work folder, last, so that a failure leaves none: a No
+        // folder session's in its own directory, its cwd, else in
+        // STATE/work (workfor)
+        Str work = nofolder ? join(&scratch, s->dir, "work")
+                            : join(&scratch, join(&scratch, e->statedir, "work"), s->sid);
+        Str wr   = !os_mkdirs(e->os, scratch, work) ? Str{} :
+                   nofolder ? os_realpath(e->os, &scratch, work) : workfor(e, &scratch, s->sid);
+        why     = wr.len ? Str{} : Str("cannot create the session's folder");
+        s->work = clone(&s->perm, wr);
+        s->cwd  = nofolder ? s->work : s->cwd;
     }
     if (why.data) {
         dropsession(e, s);
@@ -25288,6 +25339,7 @@ static Session *loadsession(Engine *e, Arena scratch, Str sid, Str model,
             storedmodel = clone(&s->perm, jsonstr(jsonget(j, "model")));
             storedurl   = clone(&s->perm, jsonstr(jsonget(j, "endpoint")));
             s->scratch  = clone(&s->perm, jsonstr(jsonget(j, "scratch")));
+            s->work     = clone(&s->perm, jsonstr(jsonget(j, "work")));
             s->kept     = clone(&s->perm, jsonstr(jsonget(j, "kept")));
             wtload(s, j);
             for (Json *k = jsonget(j, "roots")->child; k; k = k->next) {
@@ -28220,13 +28272,13 @@ static Slice<iz> subtree(Arena *a, SessScan *sc, iz root)
     return tree;
 }
 
-// Of the scratch directories of sessions just deleted, those to remove:
-// each one in os_scratchdir named after a sid, so made for a session of
-// its own, that no session left names, nor is that sid's. A fork names
-// its original's (cmdfork), so that directory outlives the original
-// until the last fork of it goes too.
-static Slice<Str> ownscratch(Engine *e, Arena *a, SessScan *sc,
-                             Slice<Str> deleted, Slice<Str> dirs)
+// Of the scratch directories and work folders of sessions just deleted,
+// those to remove: each one in os_scratchdir or STATE/work named after a
+// sid, so made for a session of its own, that no session left names,
+// nor is that sid's. A fork names its original's (cmdfork), so that
+// directory outlives the original until the last fork of it goes too.
+static Slice<Str> ownshared(Engine *e, Arena *a, SessScan *sc,
+                            Slice<Str> deleted, Slice<Str> dirs)
 {
     Map<b32> *gone = 0;
     for (iz i = 0; i < deleted.len; i++) {
@@ -28236,17 +28288,19 @@ static Slice<Str> ownscratch(Engine *e, Arena *a, SessScan *sc,
     for (iz i = 0; i < dirs.len; i++) {
         Str  dir   = dirs[i];
         Str  owner = basename(dir);
-        b32  keep  = !validsid(owner) || !(scratchfor(e, a, owner)==dir);
+        b32  keep  = !validsid(owner) ||
+                     !(scratchfor(e, a, owner)==dir || workfor(e, a, owner)==dir);
         for (iz k = 0; k<r.len && !keep; k++) {
             keep = r[k] == dir;
         }
         for (iz k = 0; k<sc->list.len && !keep; k++) {
             ListEntry *en = &sc->list[k];
             keep = !upsert(&gone, en->sid, (Arena *)0) &&
-                   (en->scratch==dir || en->sid==owner);
+                   (en->scratch==dir || en->work==dir || en->sid==owner);
         }
         for (Session *s = e->sessions; s && !keep; s = s->next) {
-            keep = !upsert(&gone, s->sid, (Arena *)0) && s->scratch==dir;
+            keep = !upsert(&gone, s->sid, (Arena *)0) &&
+                   (s->scratch==dir || s->work==dir);
         }
         if (!keep) {
             r = push(a, r, dir);
@@ -28282,8 +28336,8 @@ static Str treebusy(Engine *e, Arena *a, SessScan *sc, Slice<iz> tree)
 // first, so that a failure part of the way never leaves one to show as
 // a session of its own, its parent gone. Each directory goes into
 // STATE/trash while its lock is held (on Windows, just after), and is
-// added to deleted, its scratch directory to mines, for the caller to
-// remove those no session left uses (ownscratch). Its worktrees are due
+// added to deleted, its scratch directory and work folder to mines, for
+// the caller to remove those no session left uses (ownshared). Its worktrees are due
 // a sweep. Returns why it stopped part of the way, else null.
 static Str deletetree(Engine *e, Arena *a, SessScan *sc, Slice<iz> tree,
                       Slice<Str> *deleted, Slice<Str> *mines)
@@ -28305,12 +28359,14 @@ static Str deletetree(Engine *e, Arena *a, SessScan *sc, Slice<iz> tree,
         ListEntry *en   = &sc->list[tree[n]];
         Str        msid = en->sid;
         Str        mine = en->scratch;
+        Str        kept = en->work;
         Session   *s    = findsession(e, msid);
         iz         park = parkedat(e, msid);
         iz         lock = -1;
         if (s) {
             // Out of memory, but the lock kept for the rename
             mine    = s->scratch.len ? clone(a, s->scratch) : mine;
+            kept    = s->work.len ? clone(a, s->work) : kept;
             lock    = s->readonly ? -1 : s->lock;
             blforget(s, *a);
             s->lock = -1;
@@ -28347,6 +28403,9 @@ static Str deletetree(Engine *e, Arena *a, SessScan *sc, Slice<iz> tree,
         if (mine.len) {
             *mines = push(a, *mines, mine);
         }
+        if (kept.len) {
+            *mines = push(a, *mines, kept);
+        }
     }
     return {};
 }
@@ -28373,8 +28432,9 @@ static void replydeleted(Engine *e, Arena scratch, i64 id, Str sid, Str err,
 
 // delete {sid}: a session for good, with its subagents (subtree), once
 // each of them is checked (treebusy), in the Trash or not (deletetree).
-// So do the scratch directories no session left uses (ownscratch). The
-// reply lists the sessions deleted, also those before a failure.
+// So do the scratch directories and work folders no session left uses
+// (ownshared). The reply lists the sessions deleted, also those before a
+// failure.
 static void cmddelete(Engine *e, Arena scratch, i64 id, Json *j)
 {
     Str sid = jsonstr(jsonget(j, "sid"));
@@ -28396,9 +28456,9 @@ static void cmddelete(Engine *e, Arena scratch, i64 id, Json *j)
         return;
     }
     Slice<Str> deleted = {};
-    Slice<Str> mines   = {};  // their scratch directories
+    Slice<Str> mines   = {};  // their scratch directories and work folders
     err = deletetree(e, &scratch, &sc, tree, &deleted, &mines);
-    removelater(e, ownscratch(e, &scratch, &sc, deleted, mines));
+    removelater(e, ownshared(e, &scratch, &sc, deleted, mines));
     for (iz i = 0; i < deleted.len; i++) {
         termhangupall(e, -1, deleted[i]);
     }
@@ -28410,7 +28470,7 @@ static void cmddelete(Engine *e, Arena scratch, i64 id, Json *j)
 // A session deleted by the user goes to the Trash first, unless
 // [sessions] trash_days is 0, and stays where it is, its root marked by
 // a trashed sidecar holding when (epoch ms): so it keeps its scratch
-// directory, and the name of its worktree, for a restore that undoes it
+// directory and work folder, and the name of its worktree, for a restore that undoes it
 // all. It is left out of a plain list (list {trash} has it), refused to
 // open, and set aside as if archived (scanaside): the agents see it no
 // longer, and its worktree goes as an archived session's would, to be
@@ -28514,7 +28574,7 @@ static Str trashpurge(Engine *e, Arena *a, i64 olderms, Slice<Str> *deleted)
 {
     SessScan   sc    = scansessions(e, a);
     i64        now   = os_time(e->os);
-    Slice<Str> mines = {};  // their scratch directories
+    Slice<Str> mines = {};  // their scratch directories and work folders
     Str        first = {};
     for (iz i = 0; i < sc.list.len; i++) {
         ListEntry *en = &sc.list[i];
@@ -28530,7 +28590,7 @@ static Str trashpurge(Engine *e, Arena *a, i64 olderms, Slice<Str> *deleted)
             first = concat(a, concat(a, en->sid, ": "), err);
         }
     }
-    removelater(e, ownscratch(e, a, &sc, *deleted, mines));
+    removelater(e, ownshared(e, a, &sc, *deleted, mines));
     return first;
 }
 
@@ -28571,9 +28631,9 @@ static b32 copytree(Os *os, Arena scratch, Str from, Str to, i32 depth)
 // directory has only those of the original's out/ and snap/ files its
 // log names (os_copyfile), as rewind needs the snapshots; its title,
 // "TITLE (fork)", and the original's group, but neither its draft nor
-// its archived flag; and it shares the original's scratch directory,
-// named in their frozen prompts, which a delete leaves while a session
-// naming it is left (ownscratch).
+// its archived flag; and it shares the original's scratch directory and
+// work folder, named in their frozen prompts, which a delete leaves while
+// a session naming them is left (ownshared).
 // The log is written last, so that the sessions list never shows a fork
 // half made. The workspace is left as it is, but for a folder of the
 // original's own (new {nofolder}), which the fork has a whole copy of
@@ -28790,7 +28850,8 @@ static void cmdfork(Engine *e, Arena scratch, i64 id, Json *j)
         ok = os_copyfile(os, scratch, plan, copy);
     }
     // A folder of its own (new {nofolder}), whole, as the fork's own,
-    // unless the fork works elsewhere
+    // unless the fork works elsewhere. Another's work folder, in
+    // STATE/work, the fork shares
     Str work  = join(&scratch, from, "work");
     Str wcopy = join(&scratch, dir, "work");
     if (ok && !move && os_stat(os, scratch, work).type==STAT_DIR) {
@@ -30190,22 +30251,25 @@ static void cmdimport(Engine *e, Arena scratch, i64 id, Json *j)
     Str to   = freshsid(e, &scratch);
     Str dir  = scratchfor(e, &scratch, to);
     Str sdir = join(&scratch, join(&scratch, e->statedir, "sessions"), to);
-    if (nofolder) {
-        // Its folder, made first, its real path the cwd as new has it
-        Str work = join(&scratch, sdir, "work");
-        real = os_mkdirs(os, scratch, work) ? os_realpath(os, &scratch, work) : Str{};
-        if (!real.len) {
-            toremove(e, scratch, sdir, to);
-            reply(e, scratch, id, 0, "cannot create the session's folder", {});
-            return;
-        }
+    // Its work folder, as new makes it: a No folder session's, its cwd,
+    // made first; another's in STATE/work, made once the rest is written,
+    // so that a failure leaves none behind
+    Str wbase = join(&scratch, e->statedir, "work");
+    Str work  = nofolder ? join(&scratch, sdir, "work") : join(&scratch, wbase, to);
+    Str wr    = {};
+    if (os_mkdirs(os, scratch, nofolder ? work : wbase)) {
+        wr = nofolder ? os_realpath(os, &scratch, work) : workfor(e, &scratch, to);
     }
+    if (!wr.len) {
+        toremove(e, scratch, sdir, to);
+        reply(e, scratch, id, 0, "cannot create the session's folder", {});
+        return;
+    }
+    real = nofolder ? wr : real;
     LogImport li = logimport(&lines, scratch, rd.data, to, real, t.model,
-                             ep.url, dir, os_time(os), nofolder);
+                             ep.url, dir, wr, os_time(os), nofolder);
     if (li.err.len) {
-        if (nofolder) {
-            toremove(e, scratch, sdir, to);
-        }
+        toremove(e, scratch, sdir, to);
         reply(e, scratch, id, 0, li.err, {});
         return;
     }
@@ -30214,6 +30278,7 @@ static void cmdimport(Engine *e, Arena scratch, i64 id, Json *j)
     b32 ok   = os_mkdirs(os, scratch, out);
     ok = ok && sidecarwrite(e, scratch, to, "title", li.title);
     ok = ok && os_write(os, scratch, log, li.log);
+    ok = ok && (nofolder || os_mkdirs(os, scratch, work));
     if (!ok) {
         toremove(e, scratch, sdir, to);
         reply(e, scratch, id, 0, "cannot write the imported session's files", {});

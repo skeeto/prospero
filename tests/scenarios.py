@@ -12715,6 +12715,95 @@ def temp_ask(t):
     t.check(rc == 0, f"headless exit {rc}")
 
 
+def workof(t, sid):
+    return logged(t, sid)[0].get("work", "")
+
+
+@scenario(bound=30)
+def workfolder(t):
+    """Every session has a work folder for files it keeps, STATE/work/SID,
+    named in its system prompt and written without asking, its subagent's
+    the same one; forks share it, one into another folder too, so that
+    their prompts are the same; an import has its own; a No folder
+    session's is its cwd, which its prompt says no more of; one removed is
+    made again on reopening; a delete leaves it while a fork uses it."""
+    ext = t.host.join(t.base, "ext")
+    t.host.mkdir(ext)
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake", attended=1)["sid"]
+        work = workof(t, sid)
+        t.check(work.endswith(f"/work/{sid}") and isdir(t, work), f"its work folder: {work!r}")
+        h.send("prompt", sid=sid, text="files")
+        t.check(ended(h, sid, 1)["why"] == "done", "the turn ends")
+        t.check(not h.all("ask", sid), f"no asks: {h.all('ask', sid)}")
+        kids = [e["sid"] for e in h.all("session") if e.get("parent") == sid]
+        t.check(len(kids) == 1 and workof(t, kids[0]) == work,
+                f"the subagent's is its parent's: {kids}")
+        t.check(t.host.read(t.host.join(work, "w.txt")) == "w\n" and
+                t.host.read(t.host.join(work, "kid.txt")) == "k\n",
+                "written by the session and its subagent")
+        system = fake_provider.system_of(t.requests()[0]["body"])
+        t.check("\n\n# Files to keep\n\n" in system and
+                f"in {work}, this session's work folder: tools" in system,
+                f"the prompt: {system[-800:]!r}")
+        kid = fake_provider.system_of(t.requests(t.model2)[0]["body"])
+        t.check(f"in {work}, which your parent agent shares: tools" in kid,
+                f"the subagent's prompt: {kid[-800:]!r}")
+        prefix = lambda x: [e["system"] for e in logged(t, x) if e["ev"] == "prefix"]
+
+        forks = []
+        for kw in ({}, {"cwd": ext}):
+            r = h.call("fork", sid=sid, **kw)
+            t.check(r.get("ok") == 1, f"fork {kw}: {r}")
+            forks.append(r["sid"])
+            t.check(workof(t, r["sid"]) == work, f"the fork {kw} shares it: {workof(t, r['sid'])!r}")
+        t.check(prefix(forks[0]) == prefix(sid), "the fork's prompt, the same")
+
+        log = t.host.read(t.host.join(t.state, "sessions", sid, "events.jsonl"))
+        r = importlog(t, h, log, model=t.model, endpoint="fake")
+        t.check(r.get("ok") == 1, f"import: {r}")
+        iw = workof(t, r["sid"])
+        t.check(iw.endswith(f"/work/{r['sid']}") and isdir(t, iw) and
+                t.host.read(t.host.join(iw, "w.txt")) is None,
+                f"the import's own, empty: {iw!r}")
+
+        own = h.call("new", nofolder=1, model=t.model, endpoint="fake")["sid"]
+        h.send("prompt", sid=own, text="go")
+        ended(h, own, 1)
+        sess = logged(t, own)[0]
+        t.check(sess.get("work") and sess["work"] == sess["cwd"] and
+                sess["cwd"].endswith(f"/sessions/{own}/work"),
+                f"No folder: its cwd: {sess}")
+        system = fake_provider.system_of(t.requests()[-1]["body"])
+        t.check("# Files to keep" not in system, "No folder: no section")
+        h.call("close", sid=sid)
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+    if isinstance(t.host, LocalHost):
+        shutil.rmtree(work)
+    else:
+        t.host.sh(f"rm -rf {shlex.quote(work)}")
+    h = t.headless()
+    try:
+        t.check(h.call("open", sid=sid).get("ok") == 1, "reopened")
+        t.check(isdir(t, work), "the work folder is made again")
+        h.call("close", sid=sid)
+        r = h.call("delete", sid=sid)
+        t.check(r.get("ok") == 1, f"deleted: {r}")
+        time.sleep(0.5)
+        t.check(isdir(t, work), "kept while its forks use it")
+        for f in forks:
+            r = h.call("delete", sid=f)
+            t.check(r.get("ok") == 1, f"the fork deleted: {r}")
+        t.check(gone(t, work), "gone with the last session that used it")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
 @scenario(bound=20)
 def delete(t):
     """delete: a session and its subagent, gone with the scratch directory,

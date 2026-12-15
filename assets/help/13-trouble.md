@@ -19,7 +19,7 @@
   files, with where it is, and copies them with Copy all.
 - **The transcript** notes each retry of a failed request, and the
   error a turn ended with.
-- **Session → Open session records** opens a session's folder in the
+- **Session → Open session folder** opens a session's folder in the
   state directory, with its log.
 
 ## Common problems

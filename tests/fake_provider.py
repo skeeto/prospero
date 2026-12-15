@@ -6298,6 +6298,39 @@ def sc_temp(model, n, req):
 sc_temp_ask = sc_temp
 
 
+def work_of(req):
+    """The work folder the system prompt names, or None."""
+    m = re.search(r"belong in the working directory in (.+?)"
+                  r"(?:, this session's work folder|, which your parent agent shares):",
+                  system_of(req))
+    return m.group(1) if m else None
+
+
+def sc_workfolder(model, n, req):
+    # A file in the work folder, then a subagent (the _b model) that
+    # writes another there; anything else is answered
+    work = work_of(req)
+    if "# Subagent" in system_of(req):
+        if step(req) == 0:
+            yield from tool(model, n, "write", {"path": f"{work}/kid.txt", "content": "k"})
+        else:
+            yield from answer(model, "Child wrote.")
+        return
+    k = since_user(req)
+    if last_user_text(req) != "files":
+        yield from answer(model, f"Work is {work}.")
+    elif k == 0:
+        yield from tool(model, n, "write", {"path": f"{work}/w.txt", "content": "w"})
+    elif k == 1:
+        yield from tool(model, n, "task", {"description": "Child", "prompt": "Write.",
+                                           "model": second(model)})
+    else:
+        yield from answer(model, "Kept.")
+
+
+sc_workfolder_b = sc_workfolder
+
+
 def sc_delete(model, n, req):
     # A task for a subagent (the _b model); a slow answer; a job
     u = last_user_text(req)

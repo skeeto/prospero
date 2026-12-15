@@ -295,7 +295,7 @@ static void testlogcarry(Test *t)
         print(&data, src[i]);
     }
     LogImport r = logimport(&a, scratch, finish(&data), "N", "/here", "mm", "http://e/",
-                            {}, 100);
+                            {}, {}, 100);
     expect(t, "logcarry import err", r.err, "");
     expect(t, "logcarry import", seqlines(&a, r.log, 4, 8),
         "{\"sid\":\"N\",\"seq\":4,\"ts\":7,\"ev\":\"tool.end\",\"call\":\"c1\",\"text\":\"t\"}\n"
@@ -452,11 +452,12 @@ static void testlogimport(Test *t)
         "{\"sid\":\"A\",\"seq\":19,\"ts\":9,\"ev\":\"turn.end\",\"turn\":1,\"why\":\"done\"}\n"
         "{\"sid\":\"A\",\"seq\":20,\"ts\":9,\"ev\":\"user\",\"te";
     LogImport r = logimport(&a, scratch, log, "N", "/here", "mm", "http://e/",
-                            "/t/prospero-1/N", 100);
+                            "/t/prospero-1/N", "/s/N/work", 100);
     Str want =
         "{\"sid\":\"N\",\"seq\":1,\"ts\":5,\"ev\":\"session\",\"imported_from\":\"A\","
         "\"proto\":0,\"version\":\"0.9\",\"cwd\":\"/here\",\"model\":\"mm\","
-        "\"endpoint\":\"http://e/\",\"scratch\":\"/t/prospero-1/N\",\"role\":\"r\","
+        "\"endpoint\":\"http://e/\",\"scratch\":\"/t/prospero-1/N\",\"work\":\"/s/N/work\","
+        "\"role\":\"r\","
         "\"prompt\":\"p\",\"tools\":[\"read\"],\"steps\":9}\n"
         "{\"sid\":\"N\",\"seq\":4,\"ts\":7,\"ev\":\"user\",\"text\":\"one\"}\n"
         "{\"sid\":\"N\",\"seq\":5,\"ts\":7,\"ev\":\"turn\",\"n\":1}\n"
@@ -503,7 +504,7 @@ static void testlogimport(Test *t)
     };
     for (iz i = 0; i < countof(refused); i++) {
         r = logimport(&a, scratch, refused[i].log, "N", "/here", "mm", "http://e/",
-                      {}, 100);
+                      {}, {}, 100);
         expect(t, concat(&a, "logimport refused ", istr(&a, i)), r.err, refused[i].err);
         expect(t, concat(&a, "logimport no log ", istr(&a, i)), istr(&a, !r.log.data), "1");
     }
@@ -515,7 +516,7 @@ static void testlogimport(Test *t)
         putbyte(&big, 'p');
     }
     print(&big, "\"}\n");
-    r = logimport(&a, scratch, finish(&big), "N", "/here", "mm", "http://e/", {}, 100);
+    r = logimport(&a, scratch, finish(&big), "N", "/here", "mm", "http://e/", {}, {}, 100);
     expect(t, "logimport long", r.err, "its session record is too long to be listed: over 4 KiB");
 }
 
@@ -668,7 +669,7 @@ static void testlogcuts(Test *t)
         print(&whole, lines[i]);
     }
     LogImport r = logimport(&a, scratch, finish(&whole), "B", "/here", "mm", "http://e/",
-                            {}, 100);
+                            {}, {}, 100);
     expect(t, "logimport cut", r.err.len ? r.err : logseqs(&a, r.log),
            "1 2 3 4 14 15 16 17");
 }

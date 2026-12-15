@@ -199,7 +199,10 @@ with the button set apart from Allow, which allows that directory, for
 reads or for writes too, for the rest of the session and its subagents,
 even after it is opened again. Each session has a scratch directory in the system's
 temporary directory, which tools may use freely, as they may the rest
-of it unless `[guard] temp = ask`. While you look elsewhere (another
+of it unless `[guard] temp = ask`, and a work folder in the state
+directory, for files the agent keeps (tools, notes, its own git
+worktrees), which its forks share, kept until the last session using it
+is deleted. While you look elsewhere (another
 app, the window minimized, another session shown), a desktop
 notification tells of an ask waiting for you and of a session that
 stopped by itself, and a click on it brings you there (`[ui] notify`).

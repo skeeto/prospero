@@ -2217,14 +2217,14 @@ static Str importstrip(Arena *a, EvRec *rec, Str line)
 }
 
 // The session record made anew for where the session now works: in a
-// folder of its own with nofolder (new {nofolder}).
+// folder of its own with nofolder (new {nofolder}), its work folder.
 static Str importsession(Arena *a, EvRec *rec, Str cwd, Str model,
-                         Str endpoint, Str scratch, b32 nofolder)
+                         Str endpoint, Str scratch, Str work, b32 nofolder)
 {
     static Str const kept[] = {"role", "prompt", "tools", "edit_format", "steps",
                                "questions"};
     Json *j = rec->root;
-    Buf   b(a, 1024 + cwd.len + model.len + endpoint.len + scratch.len);
+    Buf   b(a, 1024 + cwd.len + model.len + endpoint.len + scratch.len + work.len);
     EvOut w = evbegin(&b, rec->sid, rec->seq, rec->ts, EV_SESSION);
     putintkey(&w.json, "proto", 0);
     Json *v = jsonget(j, "version");
@@ -2236,6 +2236,9 @@ static Str importsession(Arena *a, EvRec *rec, Str cwd, Str model,
     putstrkey(&w.json, "endpoint", endpoint);
     if (scratch.len) {
         putstrkey(&w.json, "scratch", scratch);
+    }
+    if (work.len) {
+        putstrkey(&w.json, "work", work);
     }
     for (iz k = 0; k < countof(kept); k++) {
         Json *m = jsonget(j, kept[k]);
@@ -2251,11 +2254,12 @@ static Str importsession(Arena *a, EvRec *rec, Str cwd, Str model,
 }
 
 // An import of a raw log, data, as session to, working in cwd with the
-// model at the endpoint (a URL), with its scratch directory there, and
-// titled at now, in a folder of its own with nofolder (cwd). A session
+// model at the endpoint (a URL), with its scratch directory there and
+// its work folder, and titled at now, in a folder of its own with
+// nofolder (cwd, its work folder too). A session
 // is listed only by a first line under 4 KiB.
 static LogImport logimport(Arena *a, Arena scratch, Str data, Str to, Str cwd,
-                           Str model, Str endpoint, Str dir, i64 now,
+                           Str model, Str endpoint, Str dir, Str work, i64 now,
                            b32 nofolder = 0)
 {
     LogImport r = {};
@@ -2298,7 +2302,7 @@ static LogImport logimport(Arena *a, Arena scratch, Str data, Str to, Str cwd,
         }
         last = rec.seq;
         if (i == 0) {
-            line = importsession(a, &rec, cwd, model, endpoint, dir, nofolder);
+            line = importsession(a, &rec, cwd, model, endpoint, dir, work, nofolder);
         } else if (!importkeeps(rec.ev) || incut(&cuts, rec.seq)) {
             r.dropped++;
             continue;

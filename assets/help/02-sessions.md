@@ -464,15 +464,17 @@ Right-click a session in the sidebar, or open the Session menu, for:
   more below. <kbd>Esc</kbd> cancels a drag. A session never moves
   to another host, and dropping it never changes the sidebar's order.
 - **Fork**: a new session with a copy of this conversation, titled
-  "(fork)", which starts in Build mode. A No folder session's fork gets
-  a copy of its folder.
+  "(fork)", which starts in Build mode. It shares the session's work
+  folder (see [Temporary directories](help:permissions#temporary-directories)),
+  but a No folder session's fork gets a copy of the folder it works in.
 - **Fork into another folder...**: a fork that works in a folder you
   pick, on the same host, while this session stays where it was. Its
   agent is told of the move, and that paths earlier in the conversation
   meant the old folder. The new folder's instruction files, memory and
   skills apply. Edits made before the fork can't be rewound from the
   fork, and "always allow" answers for paths in the old folder are
-  dropped. Only between turns.
+  dropped. It shares the work folder, but for a No folder session's,
+  the old folder itself. Only between turns.
 - **Start a side chat**: a fork you can make while the agent works
   (below).
 - **Start a worktree session...**: a fresh session, nested under this
@@ -502,9 +504,11 @@ Right-click a session in the sidebar, or open the Session menu, for:
 - **Open working folder**: the folder the session works in, in Finder
   or Explorer, as the folder button beside the prompt box opens it (in
   a container, only a folder here mounted at `/work`). **Open session
-  records**: its folder in the state directory, with its log, plan and
-  command output. **Open scratch folder**: the folder for its scratch
-  files, which its subagents share, known once the session is opened.
+  folder**: its folder in the state directory, with its log, plan and
+  command output. **Open scratch folder** and **Open work folder**: the
+  folders for its scratch files and the files the agent keeps, known
+  once the session is opened (see
+  [Temporary directories](help:permissions#temporary-directories)).
 - **Open in external terminal**: a terminal window in the folder the
   session works in, apart from the Terminal pane, running the
   session's shell (a POSIX sh as a login shell), or where that is

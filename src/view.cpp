@@ -718,6 +718,7 @@ struct View {
     Str             cmds;       // its [command] tools, by the last prefix: blank separated
     Str             roleprompt;
     Str             scratch;    // its scratch directory, if any
+    Str             workdir;    // its work folder, if any
     Str             forkedfrom; // the session it was forked from, if any
     i64             forkturn;   // and the turn it was cut after
     Str             movedfrom;  // a fork into another folder: the folder
@@ -3048,6 +3049,7 @@ static b32 viewrecord(View *v, Arena scratch, EvRec *r)
         v->depth    = (i32)jsonint(jsonget(j, "depth"), 0);
         v->roleprompt = clone(&v->aux, jsonstr(jsonget(j, "prompt")));
         v->scratch    = clone(&v->aux, jsonstr(jsonget(j, "scratch")));
+        v->workdir    = clone(&v->aux, jsonstr(jsonget(j, "work")));
         v->forkedfrom = clone(&v->aux, jsonstr(jsonget(j, "forked_from")));
         v->forkturn   = jsonint(jsonget(j, "fork_turn"), 0);
         v->movedfrom  = clone(&v->aux, jsonstr(jsonget(j, "moved_from")));

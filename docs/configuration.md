@@ -456,10 +456,11 @@ a session's commands get changes, the agent is told.
     bwrap    = /opt/bin/bwrap ; Linux: if not /usr/bin/bwrap or /bin/bwrap
 
 In Build mode programs write the workspace, the write grants, scratch,
-the temporary folders (unless `[guard] temp = ask`), known caches and
-`writable`'s folders, and a linked worktree's git folder; in Plan mode
-the plan file, scratch, temp and caches; in Bypass anywhere. They
-never write denied paths or Prospero's state directory, and but in
+the session's work folder, the temporary folders (unless `[guard] temp
+= ask`), known caches and `writable`'s folders, and a linked worktree's
+git folder; in Plan mode the plan file, scratch, temp and caches; in
+Bypass anywhere. They never write denied paths or Prospero's state
+directory (but the session's work folder), and but in
 Bypass never Prospero's configuration files (unless granted), git's
 control files (`config`, `config.worktree`, `commondir`, even before
 it exists, `hooks/`, `info/`, other worktrees' admin folders,

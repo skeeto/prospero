@@ -10571,8 +10571,9 @@ static void sessitems(Gui *g, Arena a, GuiSession *s)
     if (menutip(g, &a, "Copy session ID", {}, concat(&a, "Copy ", s->sid))) {
         ImGui::SetClipboardText(cstr0(&a, s->sid));
     }
-    // Its folders: where it works, where its records are, and its
-    // scratch folder, which its open told (a subagent's is its parent's)
+    // Its folders: where it works, its own in the state directory (its
+    // records), and its scratch and work folders, which its open told
+    // (a subagent's and a fork's are its original's)
     Str there = h->kind==GH_REMOTE ? Str("Its files are on another computer") : Str{};
     Str work  = {};
     Str cwd   = sesswork(g, &a, s, &work);
@@ -10580,7 +10581,7 @@ static void sessitems(Gui *g, Arena a, GuiSession *s)
                 concat(&a, "Open the folder it works in, ", cwd))) {
         workopen(g, a, cwd);
     }
-    if (menutip(g, &a, "Open session records", there,
+    if (menutip(g, &a, "Open session folder", there,
                 "Open its folder in the state directory: its log, plan and "
                 "command output")) {
         Str dir = sessdir(g, &a, s->sid);
@@ -10595,6 +10596,15 @@ static void sessitems(Gui *g, Arena a, GuiSession *s)
     if (menutip(g, &a, "Open scratch folder", swhy,
                 concat(&a, "Open the folder of its scratch files, ", scr))) {
         workopen(g, a, scr);
+    }
+    Str kept = s->view ? s->view->workdir : Str{};
+    Str kwhy = there.len ? there :
+               !s->view  ? Str("Open the session to learn its work folder") :
+               !kept.len ? Str("It has no work folder: it began before they did") : Str{};
+    if (menutip(g, &a, "Open work folder", kwhy,
+                concat(&a, "Open the folder of files the agent keeps, which its "
+                           "forks share, ", kept))) {
+        workopen(g, a, kept);
     }
     Str term = termplan(g, &a, s).why;
     if (menutip(g, &a, "Open in external terminal", term,
@@ -15744,6 +15754,7 @@ static Str permwhy(Str why)
            why=="session" ? Str("A folder added to this session") :
            why=="config"  ? Str("[guard] roots in the configuration") :
            why=="scratch" ? Str("The session's scratch folder") :
+           why=="work"    ? Str("The session's work folder, for files it keeps") :
            why=="memory"  ? Str("The agent's memory, which only its memory tool writes") :
            why=="temp"    ? Str("The system's temporary folder") : why;
 }

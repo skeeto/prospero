@@ -123,7 +123,7 @@ host, `off` too, takes its place. Containers keep their own.
 Programs:
 
 - write, in Build mode, the working directory, the roots and the
-  write grants, the session's scratch folder, the temporary folders
+  write grants, the session's scratch and work folders, the temporary folders
   (unless `[guard] temp = ask`), the caches of common tools
   (`~/.cache`, `~/Library/Caches`, `~/.npm`, Cargo's registry, Go's
   module cache, Gradle's and Maven's), the folders `[sandbox]
@@ -233,6 +233,14 @@ Each session has a scratch directory of its own in the system's
 temporary directory, for the agent's scratch files. The file tools may
 use it, and the rest of the temporary directory, without asking,
 unless `[guard] temp = ask`.
+
+For files the agent keeps a while, such as tools it writes for the
+task, notes on its progress, and git worktrees of its own, each session
+also has a work folder, `work/SID` in the state directory, which its
+subagents and forks share. A cleanup of temporary files leaves it, and
+it goes once every session that uses it is deleted. The file tools may
+use it without asking, but not in Plan mode. A No folder session works
+in a folder of its own instead, which is its work folder too.
 
 ## Roots
 
