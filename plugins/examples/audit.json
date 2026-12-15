@@ -1,0 +1,6 @@
+{
+  "name": "audit",
+  "version": "0.1",
+  "description": "Logs tool calls, and questions about them, to audit.jsonl.",
+  "records": ["tool.start", "tool.end", "ask", "answer"]
+}

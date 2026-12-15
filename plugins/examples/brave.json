@@ -1,0 +1,9 @@
+{
+  "name": "brave",
+  "version": "0.1",
+  "description": "Brave's Search API as a web_search kind.",
+  "searches": [
+    {"kind": "brave", "label": "Brave Search",
+     "url": "https://api.search.brave.com", "secrets": ["key"]}
+  ]
+}

@@ -1,0 +1,535 @@
+// prospero.h: the Prospero plugin ABI, for plugins compiled to Wasm
+//
+// DRAFT: nothing implements this yet, and any of it may change.
+//
+// A plugin is a WebAssembly module (wasm32) that Prospero's engine runs
+// in a sandbox (Swashm): it reaches nothing outside its own memory but
+// through the functions it imports from Prospero, and it runs on fuel,
+// so a stuck loop stops instead of hanging anything. It imports from the
+// module "prospero" any of the functions declared below, and exports
+// handlers under the names declared below, which Prospero calls. A
+// plugin need have only the one handler and the few imports it uses.
+//
+// Build one with clang, freestanding:
+//
+//     $ clang --target=wasm32 -O2 -nostdlib -Wl,--no-entry -o x.wasm x.c
+//
+// or as a WASI reactor, with a wasi-libc sysroot such as wasi-sdk's:
+//
+//     $ clang --target=wasm32-wasip1 -mexec-model=reactor -O2 -o x.wasm x.c
+//
+// Freestanding, memcpy and memset become bulk memory instructions, but
+// memcmp, say, is still a call: define it, or don't use it.
+//
+// Defining a handler declared here exports it. In other languages,
+// import from "prospero" and export the same names with the same types
+// (in Rust: #[link(wasm_import_module = "prospero")] extern "C" {...},
+// and #[no_mangle] pub extern "C" fn prospero_on_tool_call(...)).
+//
+// The heart of a tool call policy (recursivegrep left out):
+//
+//     #include "prospero.h"
+//
+//     static char in[1<<20];
+//
+//     // Refuse recursive greps in the shell, and say what to use.
+//     int prospero_on_tool_call(int len)
+//     {
+//         char cmd[4096];
+//         if (len > (int)sizeof(in)) return PROSPERO_PASS;
+//         prospero_input(in, len);
+//         int n = prospero_json_text(in, len, prospero_lit("/input/command"),
+//                                    cmd, (int)sizeof(cmd));
+//         if (n<0 || n>(int)sizeof(cmd) || !recursivegrep(cmd, n)) {
+//             return PROSPERO_PASS;
+//         }
+//         static char why[] = "Use the code index instead: cs PATTERN";
+//         prospero_reply(why, (int)sizeof(why)-1);
+//         return PROSPERO_DENY;
+//     }
+//
+// Calls. Prospero calls a handler with the length of its input, a JSON
+// object the handler copies out with prospero_input. Some calls carry a
+// body too, raw bytes such as an HTTP response (prospero_body). The
+// handler answers with its return value, and with a reply set by
+// prospero_reply (and prospero_reply_body), whose meaning each handler
+// states. Handlers ignore JSON members they don't know: Prospero adds
+// members over time.
+//
+// Instances. Prospero runs a plugin as instances of its module, each
+// with its own memory, and makes one call at a time in each. The main
+// instance takes every call but prospero_tool, in the order they come.
+// A tool call takes a worker instance of its own, made when needed and
+// kept for reuse, so that a long tool holds up nothing else. Every
+// instance is initialized alike (prospero_init says which it is), and
+// they share no memory: state they share belongs in files.
+//
+// Waiting. Some imports wait for work done outside: files, HTTP, sleep.
+// The plugin's code just waits for the result, as with a blocking call,
+// while Prospero sets the instance aside and goes on with everything
+// else: a plugin never stops Prospero, only its own instance. The codec
+// calls (encode and decode) may not wait: there, imports that would wait
+// return PROSPERO_EBADCALL instead. When a call is cancelled (its turn
+// was stopped, its deadline passed, or the plugin is being unloaded), the
+// import it waits in returns PROSPERO_ECANCELED, as does every one after
+// it: return soon, since the call gets only a little more fuel.
+//
+// Limits. A call runs on fuel, about one unit per Wasm instruction: each
+// kind of call has a budget, renewed after each wait, so a call may wait
+// on a stream for minutes but can't compute for long between waits.
+// Work Prospero does for a call, such as copying and parsing, costs fuel
+// too. A call that judges a tool call (prospero_on_tool_call) also has a
+// deadline. A call that traps, runs out of fuel or time, or exits (WASI
+// proc_exit) fails, and so does its instance, whose memory may be left
+// inconsistent: the next call gets a new instance, initialized again.
+// The plugin's log says why, with a backtrace when the module has names.
+//
+// Capabilities. The imports a module uses are what it asks to do, and
+// Prospero shows them when the plugin is enabled. Those of the files
+// (fs_*), HTTP (http_*) and agent (agent_*) groups need the user's grant;
+// a module that imports one not granted doesn't load. fs_* reach the
+// plugin's own directory and the directories granted to it, and http_*
+// the hosts granted to it, with the plugin's own authority. agent_* act
+// for the agent, on paths and URLs that may come from the model: they
+// follow the rules of the agent's own tools, asking the user where those
+// would, so they may wait for an answer. Plugin tools use them.
+//
+// Memory. Pointers are addresses in the module's first memory, and a
+// length is a signed 32-bit count of bytes. A pointer and length that
+// leave the memory are a bug: the call traps. Strings are UTF-8 and
+// counted, never null-terminated. A result of unknown length is copied
+// out whole or not at all: the import returns the full length, and
+// writes the result only if it fits in cap, so call again with room.
+//
+// Manifest. An optional custom section named "prospero" holds a JSON
+// object that describes the plugin without running it (prospero_manifest
+// below embeds one). Every member is optional:
+//
+//     {
+//       "name": "nogrep",             (defaults to the file's name)
+//       "version": "1.0",
+//       "description": "One line for the plugin list.",
+//       "records": ["tool.end"],      (prospero_on_record's records)
+//       "tool_calls": ["shell"],      (prospero_on_tool_call's tools)
+//       "tools": [{"name": "...", "description": "...",
+//                  "parameters": {JSON Schema}}],
+//       "endpoints": [{"kind": "...", "label": "...", "url": "...",
+//                      "secrets": ["key"]}],
+//       "searches":  [{"kind": "...", "label": "...", "url": "...",
+//                      "secrets": ["key"]}]
+//     }
+//
+// Endpoint and search kinds name themselves; "url" is the default for a
+// configuration that gives none, and "secrets" the names of the secret
+// settings, such as API keys, that requests may use (see the codecs).
+//
+// WASI. A module may also import from "wasi_snapshot_preview1", so that
+// language runtimes work: writes to file descriptors 1 and 2 go to the
+// log, line by line; clock_time_get, random_get and poll_oneoff (to
+// sleep) work; arguments and the environment are empty; proc_exit fails
+// the call; and there are no preopened directories (use fs_*). The rest
+// return ENOSYS. Imports from any other module are refused.
+//
+// Compatibility. Prospero only adds: imports, handlers it calls, JSON
+// members, and values where a handler's comment allows. A module that
+// imports a function an older Prospero lacks doesn't load, and its log
+// names the import. A breaking change would come with a new module name.
+//
+// This is free and unencumbered software released into the public domain.
+#ifndef PROSPERO_H
+#define PROSPERO_H
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define PROSPERO_ABI 1  // the version in prospero_init's input
+
+
+// Constants
+
+// Errors, returned by imports as negative values.
+enum {
+    PROSPERO_OK        =   0,
+    PROSPERO_EFAIL     =  -1,   // failed, for a reason not below
+    PROSPERO_ENOTFOUND =  -2,   // no such file, member or handle
+    PROSPERO_EEXIST    =  -3,   // the file exists (PROSPERO_CREATE)
+    PROSPERO_EDENIED   =  -4,   // not granted, or refused by the user
+    PROSPERO_ETYPE     =  -5,   // a directory for a file, a JSON number
+                                //   for a string, and the like
+    PROSPERO_EINVAL    =  -6,   // a malformed path, request or document
+    PROSPERO_ELIMIT    =  -7,   // past a limit of Prospero's: size, count
+    PROSPERO_EIO       =  -8,   // the file system or the network failed
+    PROSPERO_ETIMEOUT  =  -9,   // took too long
+    PROSPERO_ECANCELED = -10,   // the call is cancelled: return soon
+    PROSPERO_EBADCALL  = -11,   // not possible in this call
+};
+
+// prospero_on_tool_call's verdicts. With several plugins, DENY wins,
+// then ASK, then ALLOW.
+enum {
+    PROSPERO_PASS  = 0,     // no opinion: as if the plugin weren't there
+    PROSPERO_ALLOW = 1,     // run it, without the asks the call would
+                            //   raise: as the user's "yes", once. It
+                            //   opens no path the user denied, and
+                            //   lifts none of plan mode's refusals
+    PROSPERO_DENY  = 2,     // refuse it: the model gets the reply as why
+    PROSPERO_ASK   = 3,     // ask the user first, with the reply as why;
+                            //   an unattended session refuses it
+};
+
+// prospero_endpoint_decode's result when the response is complete.
+enum {
+    PROSPERO_DONE = 1,
+};
+
+// Log levels.
+enum {
+    PROSPERO_DEBUG,
+    PROSPERO_INFO,
+    PROSPERO_WARN,
+    PROSPERO_ERROR,
+};
+
+// File types, in prospero_Stat.type ("file", "dir" or "other" in JSON).
+enum {
+    PROSPERO_FILE = 1,
+    PROSPERO_DIR,
+    PROSPERO_OTHER,
+};
+
+// prospero_fs_write's modes.
+enum {
+    PROSPERO_REPLACE,       // a whole new file, put in place at once: a
+                            //   reader sees the old or the new, never a mix
+    PROSPERO_APPEND,        // add to the end, making the file if missing
+    PROSPERO_CREATE,        // a new file; PROSPERO_EEXIST if one exists
+};
+
+// A file's metadata: 24 bytes, size at 0, mtime at 8, type at 16.
+typedef struct {
+    long long size;         // bytes, for a file
+    long long mtime;        // last changed, nanoseconds since 1970 (UTC)
+    int       type;         // PROSPERO_FILE, PROSPERO_DIR or PROSPERO_OTHER
+    int       reserved;
+} prospero_Stat;
+
+// A string literal as the two arguments (pointer and length) that the
+// imports take: prospero_log(PROSPERO_INFO, prospero_lit("hello")).
+#define prospero_lit(s)     (char *)(s), (int)(sizeof(s) - 1)
+
+// Embed a manifest from a JSON file as the custom section "prospero".
+// Use it once, at file scope. The path is relative to where the compiler
+// runs: prospero_manifest("manifest.json");
+#define prospero_manifest(path) \
+    __asm__(".section .custom_section.prospero,\"\",@\n" \
+            ".incbin \"" path "\"\n" \
+            ".text\n")
+
+
+#if defined(__wasm__)
+
+#define PROSPERO_IMPORT_(name) \
+    __attribute((import_module("prospero"), import_name(#name)))
+#define PROSPERO_EXPORT_(name) \
+    __attribute((export_name(#name)))
+
+
+// Imports: the call
+
+// Copy the call's input, a JSON object, into dst, whole or not at all.
+// Returns its length, which is also the handler's argument.
+PROSPERO_IMPORT_(input)
+int prospero_input(void *dst, int cap);
+
+// Copy the call's body, whole or not at all. Returns its length, 0 for a
+// call without one. Ask for the length with prospero_body(0, 0).
+PROSPERO_IMPORT_(body)
+int prospero_body(void *dst, int cap);
+
+// Set the call's reply, replacing any earlier one. Returns 0, or
+// PROSPERO_ELIMIT when it's too long. The reply is copied at once.
+PROSPERO_IMPORT_(reply)
+int prospero_reply(void *src, int len);
+
+// Set the reply's body, as prospero_reply sets the reply.
+PROSPERO_IMPORT_(reply_body)
+int prospero_reply_body(void *src, int len);
+
+
+// Imports: logging, JSON, time
+
+// Add a message to the plugin's log, which the user can read in the
+// Plugins pane, and which is the way to debug a plugin. Long messages
+// are cut, and a plugin that logs too much has messages dropped, with a
+// count of them in their place.
+PROSPERO_IMPORT_(log)
+void prospero_log(int level, void *msg, int len);
+
+// Look up a JSON Pointer (RFC 6901: "/input/command", "/hits/0/url", ""
+// for the whole) in the JSON document doc, and copy out the string there,
+// decoded, whole or not at all. Returns its length, PROSPERO_ENOTFOUND if
+// nothing is there, PROSPERO_ETYPE if it's not a string, or
+// PROSPERO_EINVAL if doc isn't JSON.
+PROSPERO_IMPORT_(json_text)
+int prospero_json_text(void *doc, int len, char *ptr, int ptrlen,
+                       void *dst, int cap);
+
+// As prospero_json_text, but copy out the value of any type as JSON
+// text: "12", "true", "{...}", or a string with its quotes and escapes.
+PROSPERO_IMPORT_(json_raw)
+int prospero_json_raw(void *doc, int len, char *ptr, int ptrlen,
+                      void *dst, int cap);
+
+// The time now, in nanoseconds since 1970 (UTC).
+PROSPERO_IMPORT_(time)
+long long prospero_time(void);
+
+// Fill dst with len bytes from the system's secure random generator.
+PROSPERO_IMPORT_(random)
+void prospero_random(void *dst, int len);
+
+// Wait ms milliseconds. Returns 0, or PROSPERO_ECANCELED.
+PROSPERO_IMPORT_(sleep)
+int prospero_sleep(int ms);
+
+
+// Imports: files, with the plugin's authority
+//
+// Paths are UTF-8, with / between names (also \ on Windows). Relative
+// paths start in the plugin's own directory (its "data" in init's
+// input), which it may always use; it may reach others only as granted.
+// On a remote engine, these are that machine's files. All of these wait.
+
+// Read up to cap bytes of a file, from offset, into dst. Returns the
+// count, below cap only at the end of the file, or an error.
+PROSPERO_IMPORT_(fs_read)
+int prospero_fs_read(char *path, int pathlen, long long offset,
+                     void *dst, int cap);
+
+// Write len bytes to a file as mode says (PROSPERO_REPLACE etc.). A
+// missing directory is PROSPERO_ENOTFOUND. Returns 0 or an error.
+PROSPERO_IMPORT_(fs_write)
+int prospero_fs_write(char *path, int pathlen, void *src, int len,
+                      int mode);
+
+// A path's metadata, into *st. Returns 0 or an error.
+PROSPERO_IMPORT_(fs_stat)
+int prospero_fs_stat(char *path, int pathlen, prospero_Stat *st);
+
+// A directory's entries as a JSON array, names in byte order, copied out
+// whole or not at all: [{"name": "a.txt", "type": "file", "size": 12}].
+// Returns its length or an error.
+PROSPERO_IMPORT_(fs_list)
+int prospero_fs_list(char *path, int pathlen, void *dst, int cap);
+
+// Make a directory, and any missing above it. Returns 0, also when it
+// exists already, or an error.
+PROSPERO_IMPORT_(fs_mkdir)
+int prospero_fs_mkdir(char *path, int pathlen);
+
+// Remove a file or an empty directory. Returns 0 or an error.
+PROSPERO_IMPORT_(fs_remove)
+int prospero_fs_remove(char *path, int pathlen);
+
+
+// Imports: HTTP, with the plugin's authority
+
+// Send a request and wait for the head of its response. req is JSON:
+//
+//     {"method": "POST", "url": "https://host/path?q",
+//      "headers": {"content-type": "application/json"}, "timeout": 30000}
+//
+// with only "url" required (GET), and timeout in milliseconds for the
+// whole exchange. body goes as it is (len 0 for none). Returns a handle,
+// above 0, or an error. A handle lasts until prospero_http_close or the
+// end of the call. Only the hosts granted to the plugin are reachable.
+PROSPERO_IMPORT_(http_open)
+int prospero_http_open(void *req, int reqlen, void *body, int bodylen);
+
+// The response's status and headers, copied out whole or not at all:
+// {"status": 200, "headers": {"content-type": "..."}}. Names are lower
+// case, and a repeated header's values are joined with ", ". Returns its
+// length or an error.
+PROSPERO_IMPORT_(http_head)
+int prospero_http_head(int handle, void *dst, int cap);
+
+// Read more of the response's body into dst, waiting until some arrives.
+// Returns the count, 0 at the end, or an error.
+PROSPERO_IMPORT_(http_read)
+int prospero_http_read(int handle, void *dst, int cap);
+
+// Let go of a handle, stopping its request if it's still going.
+PROSPERO_IMPORT_(http_close)
+void prospero_http_close(int handle);
+
+
+// Imports: the agent's authority
+//
+// As the imports above, but for the session the call belongs to, with
+// the rules of the agent's own tools: relative paths start in the
+// session's working directory, on the machine its tools run on; paths
+// outside its workspace are asked about, when the user attends, else
+// refused (PROSPERO_EDENIED); and agent_http_open fetches only what the
+// agent's web_fetch would. Only calls about a session (a tool, a tool
+// call) may use them; elsewhere they return PROSPERO_EBADCALL.
+
+PROSPERO_IMPORT_(agent_fs_read)
+int prospero_agent_fs_read(char *path, int pathlen, long long offset,
+                           void *dst, int cap);
+
+PROSPERO_IMPORT_(agent_fs_write)
+int prospero_agent_fs_write(char *path, int pathlen, void *src, int len,
+                            int mode);
+
+PROSPERO_IMPORT_(agent_fs_stat)
+int prospero_agent_fs_stat(char *path, int pathlen, prospero_Stat *st);
+
+PROSPERO_IMPORT_(agent_fs_list)
+int prospero_agent_fs_list(char *path, int pathlen, void *dst, int cap);
+
+// Its handle works with prospero_http_head, _read and _close.
+PROSPERO_IMPORT_(agent_http_open)
+int prospero_agent_http_open(void *req, int reqlen, void *body,
+                             int bodylen);
+
+
+// Handlers: life
+//
+// Before any handler, Prospero calls _initialize if the module exports
+// it, as WASI reactors do (it runs C and C++ constructors).
+
+// Called once in each instance, before any other handler. Input:
+//
+//     {"abi": 1, "prospero": "0.9.3", "plugin": "nogrep",
+//      "role": "main" or "worker", "os": "linux", "data": "/path",
+//      "config": {"name": "value"}}
+//
+// where data is the plugin's own directory, and config its settings
+// from Prospero's configuration ([plugin NAME]), as strings. Returns 0,
+// or anything else to disable the plugin, with the reply saying why.
+// It may wait.
+PROSPERO_EXPORT_(prospero_init)
+int prospero_init(int len);
+
+// Called before an instance is let go: when Prospero exits, or unloads
+// or replaces the plugin. Not called after a failure. It may wait,
+// briefly.
+PROSPERO_EXPORT_(prospero_fini)
+void prospero_fini(void);
+
+
+// Handlers: hooks
+
+// Every protocol record of the engine's sessions, in order: the durable
+// records of events.jsonl, or the ones the manifest's "records" names,
+// which may be transient ones ("delta", "tool.out"). Input:
+//
+//     {"record": {"sid": "...", "seq": 12, "ts": ..., "ev": "tool.end",
+//                 ...}, "dropped": 0}
+//
+// with record exactly as the protocol has it, and dropped the number of
+// records dropped just before it because the plugin fell behind. The
+// result is ignored: a record reports what has happened. It may wait.
+PROSPERO_EXPORT_(prospero_on_record)
+int prospero_on_record(int len);
+
+// A tool call about to start, before any check of Prospero's own: of
+// every tool, or of those the manifest's "tool_calls" names. Input:
+//
+//     {"sid": "...", "call": "...", "name": "shell",
+//      "args": "{\"command\": \"grep -r x .\"}",
+//      "input": {"command": "grep -r x ."},
+//      "cwd": "/path", "attended": true}
+//
+// where args is the model's argument string as it is, and input that
+// parsed, when it parses. Returns a verdict (PROSPERO_PASS etc.), with
+// the reply as its reason. It may wait. A failure, or the deadline
+// passing, counts as PROSPERO_ASK.
+PROSPERO_EXPORT_(prospero_on_tool_call)
+int prospero_on_tool_call(int len);
+
+
+// Handlers: providers
+
+// Run one of the tools the manifest offers, in a worker instance. Input
+// as prospero_on_tool_call's. The reply is the result for the model, as
+// text. Returns 0, or anything else for a failed call. It may wait, and
+// may act for the agent (agent_*).
+PROSPERO_EXPORT_(prospero_tool)
+int prospero_tool(int len);
+
+// Endpoint and search kinds are codecs: the plugin translates requests
+// and responses, while Prospero makes the requests, as it does for its
+// own kinds, with the same queueing, retries and relays. A request may
+// go only to its endpoint's origin (scheme, host and port of its
+// configured "url"), and the plugin never sees secrets: in a request's
+// URL and header values, {{NAME}} stands for the secret setting NAME of
+// the endpoint's configuration, which Prospero puts in on the way out.
+// Codec calls may not wait.
+
+// Encode a request for an endpoint kind of the manifest. Input:
+//
+//     {"op": "chat" or "models", "kind": "gemini",
+//      "url": "https://...", "config": {"name": "value"}}
+//
+// with url the endpoint's, and config its other settings, secrets left
+// out. For "chat" the body is the Chat Completions request that Prospero
+// would send to an openai endpoint, streaming; "models" has none. Reply
+// with the request as for prospero_http_open, and the reply body as its
+// body. Returns 0, or anything else to fail it, with the reply as why.
+PROSPERO_EXPORT_(prospero_endpoint_encode)
+int prospero_endpoint_encode(int len);
+
+// Decode a response from an endpoint kind of the manifest. Prospero
+// reads failed responses (status 400 and up) itself. Input:
+//
+//     {"op": "chat", "models" or "end", "kind": "gemini", "stream": 7,
+//      "status": 200, "event": "message"}
+//
+// where stream numbers one response across its calls. For "chat" the
+// body is one event of the response, as its content type says: the data
+// of a server-sent event (text/event-stream), with the event's name, if
+// any, in event; one line of JSON lines (application/x-ndjson); or else
+// the whole response. Reply with what it says as Chat Completions
+// chunks, a JSON array of zero or more:
+//
+//     [{"choices": [{"index": 0, "delta": {"content": "Hel"}}]}]
+//
+// and return 0, or PROSPERO_DONE once the response is complete.
+// Reasoning goes in delta's "reasoning_content", and token counts in a
+// chunk's "usage", as Chat Completions has them. For "models" the body
+// is the whole listing:
+// reply with it as /v1/models has it, {"data": [{"id": "..."}]}. For
+// "end" (no body) the stream is over, finished or not: forget it. A
+// negative result rejects the response, with the reply as why.
+PROSPERO_EXPORT_(prospero_endpoint_decode)
+int prospero_endpoint_decode(int len);
+
+// Encode a query for a search kind of the manifest. Input:
+//
+//     {"kind": "brave", "url": "https://...", "config": {...},
+//      "query": "...", "max": 10}
+//
+// Reply as for prospero_endpoint_encode.
+PROSPERO_EXPORT_(prospero_search_encode)
+int prospero_search_encode(int len);
+
+// Decode a search's response. Input: {"kind": "brave", "status": 200},
+// with the response as the body. Reply with the hits, best first:
+//
+//     {"hits": [{"title": "...", "url": "...", "date": "...",
+//                "excerpt": "..."}], "note": "..."}
+//
+// where all but url are optional, and note says anything the agent
+// should know. Returns 0, or anything else to fail the search, with the
+// reply as why.
+PROSPERO_EXPORT_(prospero_search_decode)
+int prospero_search_decode(int len);
+
+#endif  // __wasm__
+
+#ifdef __cplusplus
+}
+#endif
+#endif

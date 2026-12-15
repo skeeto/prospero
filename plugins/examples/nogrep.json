@@ -1,0 +1,6 @@
+{
+  "name": "nogrep",
+  "version": "0.1",
+  "description": "Refuses recursive searches of a whole tree, with a hint.",
+  "tool_calls": ["shell", "grep"]
+}
