@@ -559,6 +559,7 @@ struct ViewMsg {
     b32       collapsed;  // only the header shows
     b32       chosen;     // the user opened or closed it: settings keep off
     b32       peek;       // folded, its tail showing while it streams
+    b32       tline;      // a task row's foot of progress (taskfoot), as laid out
     i64       holdto;     //   or until then, epoch ms, as a fold waits
     i64       briefto;    // messages only: hidden until then, epoch ms,
                           //   as it streams, unless it joins a run
@@ -2293,6 +2294,8 @@ static FileRef toolfileref(Arena *a, Str name, Str args, Str result,
 }
 
 // The row of a call, most recent first; -1 if none.
+static b32 taskfoot(ViewMsg *);
+
 static i32 findcall(View *v, Str call)
 {
     for (iz i = v->msgs.len-1; i >= 0; i--) {
@@ -4276,7 +4279,8 @@ static b32 viewrecord(View *v, Arena scratch, EvRec *r)
         if (i < 0) {
             return 0;
         }
-        ViewTool *t = v->msgs[i].tool;
+        ViewMsg  *m = &v->msgs[i];
+        ViewTool *t = m->tool;
         ViewTool  o = *t;
         t->kidlive   = 1;
         t->kidbusy   = jsonflag(jsonget(j, "busy"), 1);
@@ -4285,6 +4289,10 @@ static b32 viewrecord(View *v, Arena scratch, EvRec *r)
         t->kidctx    = jsonint(jsonget(j, "ctx"), 0);
         t->kidtodos  = jsonint(jsonget(j, "todos"), 0);
         t->kiddone   = jsonint(jsonget(j, "todos_done"), 0);
+        if (m->tline != taskfoot(m)) {
+            m->tline     = !m->tline;
+            v->topsdirty = 1;
+        }
         // The context as the row shows it: a percentage, else thousands
         i64 was = o.kidctx>0 ? o.kidtokens*100/o.kidctx : o.kidtokens/1000;
         i64 now = t->kidctx>0 ? t->kidtokens*100/t->kidctx : t->kidtokens/1000;
@@ -4525,8 +4533,30 @@ static ThumbAt userthumbat(View *v, ViewMsg *m, iz k)
 // rewind's, when it left files alone, or a rewound conversation's Undo,
 // or a screenshot's thumbnail, or
 // the user's attached images'.
+// Whether a task row has its line of progress below its header (ui.cpp,
+// taskstats; issue #156): while its subagent works, in the foreground,
+// or in the background as its task.live records say.
+static b32 taskline(ViewMsg *m)
+{
+    ViewTool *t = m->tool;
+    return m->role==VIEW_TOOL && t->name=="task" &&
+           (t->status==VTOOL_RUNNING ||
+            (t->status==VTOOL_BACKGROUND && t->kidlive && t->kidbusy));
+}
+
+// And whether that line takes a foot of its own: not while the row is
+// open with no text, whose empty body line, the row's room below its
+// header, it takes instead.
+static b32 taskfoot(ViewMsg *m)
+{
+    return taskline(m) && (m->collapsed || m->text.len);
+}
+
 static f32 msgfoot(View *v, ViewMsg *m)
 {
+    if (taskfoot(m)) {
+        return v->head;  // a line of text, as tall as the header's
+    }
     if (m->role==VIEW_USER && m->images.len && !m->collapsed) {
         return userthumbat(v, m, m->images.len).y + v->thumbpad;
     }
@@ -4558,6 +4588,10 @@ static MsgLayout *msglayout(View *v, i32 i, Measure *ms, f32 width, f32 scale)
     ViewMsg   *m = &v->msgs[i];
     ViewCache *c = v->c;
     width -= msgindent(v, m);
+    if (m->tline != taskfoot(m)) {
+        m->tline     = !m->tline;  // the foot it is laid out with (msgfoot)
+        v->topsdirty = 1;
+    }
     if (m->layoutver!=m->ver || m->layoutgen!=c->gen || m->layoutw!=width ||
             !m->measured) {
         if ((m->collapsed && !m->peek) || msghidden(v, m) ||

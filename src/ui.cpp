@@ -1574,10 +1574,12 @@ static void printage(Gui *g, Buf *b, i64 ms)
     schedat(&g->sched, g->sched.now + (unit - ms%unit)*1000 + 1000, DUE_CLOCK);
 }
 
-// A task row's progress while its subagent works (issue #156): how long
-// the call has run, as a clock with a deadline a second, and what the
-// subagent's task.live records say of it, from any host. A row moved to
-// the background has its duration already, so not the clock.
+// A task row's progress while its subagent works (issue #156), on a
+// line of its own below the header (taskline), which leaves the header
+// its description: how long the call has run, as a clock with a
+// deadline a second, and what the subagent's task.live records say of
+// it, from any host. A row moved to the background has its duration
+// already, so not the clock.
 static Str taskstats(Gui *g, Arena *a, ViewTool *t, i64 nowms)
 {
     Buf b(a, 128);
@@ -1592,7 +1594,13 @@ static Str taskstats(Gui *g, Arena *a, ViewTool *t, i64 nowms)
         print(&b, t->kidcalls);
         print(&b, t->kidcalls==1 ? Str(" call, ") : Str(" calls, "));
         if (t->kidctx > 0) {
-            print(&b, t->kidtokens*100/t->kidctx);
+            // Under 1% is not none
+            i64 pct = t->kidtokens*100/t->kidctx;
+            if (!pct && t->kidtokens) {
+                print(&b, "<1");
+            } else {
+                print(&b, pct);
+            }
             print(&b, "% context");
         } else {
             printcount(&b, t->kidtokens);
@@ -1679,13 +1687,6 @@ static ImVec2 drawheader(Gui *g, Pen *p, View *v, ViewMsg *m, i64 nowms)
         } else if (t->status>=VTOOL_OK && (t->ms || t->status!=VTOOL_UNKNOWN)) {
             pen(p, "  ", 0, dim);
             pen(p, duration(&a, t->ms), 0, dim);
-        }
-        if (t->name=="task" && (t->status==VTOOL_RUNNING || t->status==VTOOL_BACKGROUND)) {
-            if (Str st = taskstats(g, &a, t, nowms); st.len) {
-                pen(p, "  ", 0, dim);
-                pen(p, st, 0, dim);
-                g->kidstatshown += t->kidlive && t->kidbusy;
-            }
         }
         if (t->ended && t->found>=0 && (t->name=="grep" || t->name=="glob")) {
             // What a search found, which its folded row shows
@@ -7158,6 +7159,14 @@ static void drawtranscript(Gui *g)
                 g->clockshown = 1;
             }
         }
+        if (taskline(m)) {
+            Arena ta = g->frame;
+            Str   st = taskstats(g, &ta, m->tool, nowms);
+            f32   qy = taskfoot(m) ? y + head + m->h + pad/4 : y + head;
+            Pen   q  = {dl, &g->fonts, x, qy, x + w, p.size};
+            pen(&q, st, 0, fade(g->pal->dim, m->faded ? 0.5f : 1));
+            g->kidstatshown += st.len && m->tool->kidlive && m->tool->kidbusy;
+        }
         if (!m->collapsed) {
             Marks mk = msgmarks(g, v, i);
             drawmsgtext(g, g->frame, dl, sp, &rta, i, ml, v2(x, y + head), sel, &mk, alpha, 1);
@@ -7287,6 +7296,8 @@ static void drawtranscript(Gui *g)
         } else if (mfoot>0 && m->role==VIEW_NOTE) {
             ImGui::SetCursorScreenPos(v2(x, y + head + m->h + pad/4));
             drawcontinue(g, gs);
+        } else if (mfoot>0 && taskfoot(m)) {
+            // A task row's progress, drawn above
         } else if (mfoot > 0) {
             ImGui::SetCursorScreenPos(v2(x, y + head + m->h + pad/4));
             drawforce(g, gs, m);

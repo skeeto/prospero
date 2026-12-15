@@ -18509,6 +18509,7 @@ static DriveOp m3ops[] = {
     {OP_CHECK, CHK_BGTASKS, 0, 0, 0, ""},
     {OP_WAIT, W_TASKLIVE, 0, 0, 3000, ""},
     {OP_CHECK, CHK_TASKSTATS, 0, 0, 0, ""},
+    {OP_SHOT, 0, 0, 0, 300, "7-taskstats"},
     {OP_WAIT, W_ALLIDLE, 0, 0, 20000, ""},
     {OP_CHECK, CHK_NESTED, 0, 0, 0, ""},
     {OP_SHOT, 0, 0, 0, 300, "7-subagents"},

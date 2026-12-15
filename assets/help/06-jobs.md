@@ -104,7 +104,7 @@ parent are finished, they gather in a "finished" row of their own
 after the rest, folded until you open it. Those still at work, asking
 something, or in view stay listed. In the parent's transcript, its task row has Open subagent (or
 Answer the subagent, when it asks something). While the subagent works,
-the row shows how long it has run, the tool calls it has made, how
+a line under the row's header shows how long it has run, the tool calls it has made, how
 full its context is, and its todo list's items done, as in
 "2 min 5 s, 14 calls, 38% context, todo 2/5", so you can follow it
 without opening it. A subagent moved to the background keeps the
