@@ -103,7 +103,12 @@ arrow. A subagent cannot be resumed, so once three or more under one
 parent are finished, they gather in a "finished" row of their own
 after the rest, folded until you open it. Those still at work, asking
 something, or in view stay listed. In the parent's transcript, its task row has Open subagent (or
-Answer the subagent, when it asks something), and the up arrow above
+Answer the subagent, when it asks something). While the subagent works,
+the row shows how long it has run, the tool calls it has made, how
+full its context is, and its todo list's items done, as in
+"2 min 5 s, 14 calls, 38% context, todo 2/5", so you can follow it
+without opening it. A subagent moved to the background keeps the
+counts while it works. The up arrow above
 the subagent's own transcript goes back to its parent. That bar also
 shows the subagent's model. A subagent has its parent's mode and
 allowed directories, and cancelling the parent cancels it.

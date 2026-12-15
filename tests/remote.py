@@ -2474,6 +2474,11 @@ def far_task(t):
         hosts = [r for r in f.x.records if r.get("ev") == "task.host" and r.get("sid") == sid]
         t.check(len(hosts) == 2 and {h["child"] for h in hosts} == {k["sid"] for k in kids},
                 f"task.host {hosts}")
+        # Each subagent's progress, passed on from y's live records (#156)
+        lives = [r for r in f.x.records if r.get("ev") == "task.live" and r.get("sid") == sid]
+        t.check({r["call"] for r in lives} == {r["call"] for r in te} and
+                {r["child"] for r in lives} == {k["sid"] for k in kids} and
+                all(r["tokens"] > 0 for r in lives), f"task.live {lives[:3]}")
         for k in kids:
             reps = [r for r in f.ylog(k["sid"]) if r.get("ev") == "task.report"]
             t.check(len(reps) == 1 and reps[0]["status"] == "ok", f"y's report {reps}")

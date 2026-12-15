@@ -2499,6 +2499,7 @@ struct Gui {
     Str                driverwd;     // --rcwd: the remote one
     b32                kidlinkshown; // a task row asked to answer its subagent
     i32                bgshown;      // tool rows' Run in background drawn
+    i32                kidstatshown; // task rows' subagent progress drawn (taskstats)
     i32                stopshown;    // and their Stop
     i64                rewsent;      // rewinds sent
     i32                drivewait;    // W_* condition it waits for
@@ -16419,6 +16420,8 @@ enum : i32 {
                       // and so does the Session menu
     CHK_BGMOVED,      // that row went to the background as a job, its chip
                       // drawn, and the agent went on: nothing more to move
+    CHK_TASKSTATS,    // the task rows at work show their clock and their
+                      // subagents' progress (issue #156)
     CHK_BGTASKS,      // the task rows at work offer Run in background beside
                       // their Open subagent
     CHK_STOPBTN,      // the running command's row shows its command as a
@@ -16878,6 +16881,7 @@ static Str chknames[] = {
     "the side chat is shown, idle, under its original, the selection quoted",
     "the running command's row offers Run in background",
     "Cmd+B moved the command to the background as a job, and the agent went on",
+    "the task rows at work show their clock and their subagents' progress",
     "the task rows at work offer Run in background, and their subagents",
     "the running command's row shows the command, and offers Stop after Run in background",
     "Stop killed the command alone: its row is stopped, and the agent went on",
@@ -17091,6 +17095,7 @@ enum : i32 {
     W_CFGVAL,     // text "KIND NAME KEY=VALUE": that row's value, as CHK_CFGVAL
     W_TERMRAN,    // dx external terminals launched, or noted (termlaunch)
     W_NAMEDSTILL, // the item named text drew in one place for 3 frames
+    W_TASKLIVE,   // both task rows heard from their subagents at work (#156)
 };
 
 static Str waitnames[] = {
@@ -17121,8 +17126,9 @@ static Str waitnames[] = {
     "Open file's check", "the file work",
     "Files tabs of the remote attached or dropped",
     "a setting's value", "an external terminal", "the named item to settle",
+    "the subagents' progress",
 };
-static_assert(countof(waitnames) == W_NAMEDSTILL+1);
+static_assert(countof(waitnames) == W_TASKLIVE+1);
 
 enum : i32 {
     KEY_CTRL  = 1,
@@ -18491,6 +18497,8 @@ static DriveOp m3ops[] = {
     {OP_WAIT, W_TASKS, 0, 0, 10000, ""},
     {OP_CHECK, CHK_TASKSTATE, 0, 0, 0, ""},
     {OP_CHECK, CHK_BGTASKS, 0, 0, 0, ""},
+    {OP_WAIT, W_TASKLIVE, 0, 0, 3000, ""},
+    {OP_CHECK, CHK_TASKSTATS, 0, 0, 0, ""},
     {OP_WAIT, W_ALLIDLE, 0, 0, 20000, ""},
     {OP_CHECK, CHK_NESTED, 0, 0, 0, ""},
     {OP_SHOT, 0, 0, 0, 300, "7-subagents"},
@@ -28927,6 +28935,16 @@ static b32 drivewaitdone(Gui *g)
         return g->enginegone;
     case W_TASKS:
         return g->sess && v->state==LIVE_TASK && v->tasks==2;
+    case W_TASKLIVE: {
+        // Both task rows heard from their subagents at work
+        i32 n = 0;
+        for (iz i = 0; i < v->msgs.len; i++) {
+            ViewTool *t = v->msgs[i].tool;
+            n += v->msgs[i].role==VIEW_TOOL && t->name=="task" &&
+                 t->status==VTOOL_RUNNING && t->kidlive && t->kidbusy;
+        }
+        return g->sess && n==2;
+    }
     case W_KIDASK:
         return drivekid(g, 1) != 0;
     case W_TODO:
@@ -31937,6 +31955,15 @@ static b32 drivecheck(Gui *g, i32 chk)
         ViewMsg *m = lastof(v, VIEW_TOOL);
         return m && (m->tool->name=="shell" || m->tool->direct) && bgrow(m->tool) &&
                g->bgshown==1 && canbackground(g->sess);
+    }
+    case CHK_TASKSTATS: {
+        i32 rows = 0;
+        for (iz i = 0; i < v->msgs.len; i++) {
+            ViewTool *t = v->msgs[i].tool;
+            rows += v->msgs[i].role==VIEW_TOOL && t->name=="task" &&
+                    t->status==VTOOL_RUNNING && t->start && t->kidlive;
+        }
+        return rows==2 && g->kidstatshown==2;
     }
     case CHK_BGTASKS: {
         i32 rows = 0;

@@ -337,6 +337,14 @@ struct ViewTool {
     b32  opened;    // the window reached that subagent (kidsweep), once
     b32  stopasked; // the user pressed its Stop, which goes meanwhile
     b32  want;      // the user asked to see it: shown once reached
+    // A task's subagent at work, as its latest task.live said (#156)
+    b32  kidlive;   // one came
+    b32  kidbusy;   // and the subagent was at work
+    i64  kidcalls;  // the calls it made
+    i64  kidtokens; // its context, against its window (0 if unknown)
+    i64  kidctx;
+    i64  kidtodos;  // its todo list's items, and those done
+    i64  kiddone;
     i32  snap;      // the file it changed: index+1 in the view's snaps
     b32  elided;    // pruned: the agent sees only where its output is
     Str  image;     // a screenshot, relative to the session directory
@@ -4260,6 +4268,29 @@ static b32 viewrecord(View *v, Arena scratch, EvRec *r)
         }
         clampsel(v);
     } return 1;
+
+    case EV_TASKLIVE: {
+        // A subagent's progress, for its task call's row: sent with
+        // each of its live records, so only a change asks for frames
+        i32 i = findcall(v, jsonstr(jsonget(j, "call")));
+        if (i < 0) {
+            return 0;
+        }
+        ViewTool *t = v->msgs[i].tool;
+        ViewTool  o = *t;
+        t->kidlive   = 1;
+        t->kidbusy   = jsonflag(jsonget(j, "busy"), 1);
+        t->kidcalls  = jsonint(jsonget(j, "calls"), 0);
+        t->kidtokens = jsonint(jsonget(j, "tokens"), 0);
+        t->kidctx    = jsonint(jsonget(j, "ctx"), 0);
+        t->kidtodos  = jsonint(jsonget(j, "todos"), 0);
+        t->kiddone   = jsonint(jsonget(j, "todos_done"), 0);
+        // The context as the row shows it: a percentage, else thousands
+        i64 was = o.kidctx>0 ? o.kidtokens*100/o.kidctx : o.kidtokens/1000;
+        i64 now = t->kidctx>0 ? t->kidtokens*100/t->kidctx : t->kidtokens/1000;
+        return !o.kidlive || o.kidbusy!=t->kidbusy || o.kidcalls!=t->kidcalls ||
+               o.kidtodos!=t->kidtodos || o.kiddone!=t->kiddone || was!=now;
+    }
 
     case EV_LIVE: {
         // Sent every second while a request runs: only a change worth

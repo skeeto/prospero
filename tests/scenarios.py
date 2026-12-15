@@ -820,7 +820,7 @@ class Headless:
 def compact(names):
     out = []
     for n in names:
-        if n in ("delta", "live", "progress", "tool.out"):
+        if n in ("delta", "live", "progress", "tool.out", "task.live"):
             continue
         out.append(n)
     return out
@@ -8172,6 +8172,33 @@ def task_long(t):
 
 
 @scenario(bound=15)
+def task_live(t):
+    """While a subagent works, its parent's frontends hear how far it has
+    come (issue #156): task.live records naming the task call and the
+    subagent, with the calls it made, its context, and its todo list."""
+    t.put("a.txt", "1\n2\n3\n")
+    r = t.run()
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    own, kids = r.sessions()
+    t.check(len(kids) == 1, f"one subagent: {kids}")
+    call = r.all("tool.start", own)[0]["call"]
+    lives = r.all("task.live", own)
+    t.check(lives, "task.live records came")
+    t.check(all(e["call"] == call and e["child"] == kids[0]["sid"] for e in lives),
+            f"each names the call and its subagent: {lives[:2]}")
+    t.check(not r.all("task.live", kids[0]["sid"]), "none in the subagent's own")
+    counts = [e["calls"] for e in lives]
+    t.check(counts == sorted(counts) and counts[-1] == 2, f"its calls, counted up: {counts}")
+    t.check(any(e.get("todos") == 2 and e.get("todos_done") == 1 for e in lives),
+            f"its todo list: {[(e.get('todos'), e.get('todos_done')) for e in lives]}")
+    t.check(all(e["tokens"] > 0 for e in lives), "its context")
+    t.check(any(e["busy"] == 1 for e in lives), "at work")
+    t.check(lives[-1]["busy"] == 0, f"then not: {lives[-1]}")
+    t.check("task" not in (r.all("live", kids[0]["sid"]) or [{}])[0],
+            "a subagent here keeps its live records plain")
+
+
+@scenario(bound=15)
 def task_unattended(t):
     """Unattended, a subagent's ask is denied by policy, and it goes on."""
     r = t.run()
@@ -8367,6 +8394,11 @@ def task_remote(t):
         t.check(re.fullmatch(r"Its context peaked at \S+ of \S+ tokens \([0-9]+%\), "
                              r"over [0-9]+ requests?\.", rep.get("spent", "")),
                 f"and what it spent, apart: {rep}")
+        # Its live records carry its progress, for the parent's host to
+        # pass on (#156)
+        prog = [e["task"] for e in h.all("live", sid) if "task" in e]
+        t.check(prog and "calls" in prog[-1] and prog[-1].get("tokens", 0) > 0 and
+                prog[-1].get("busy") == 0, f"its progress {prog[-3:]}")
         ses = h.all("session", sid)[0]
         want = {"parent": FARPARENT, "call": "call_7_0", "depth": 1, "remote": 1,
                 "via": "wsl", "distro": "Ubuntu", "role": "general"}

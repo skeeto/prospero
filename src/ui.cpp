@@ -1574,6 +1574,40 @@ static void printage(Gui *g, Buf *b, i64 ms)
     schedat(&g->sched, g->sched.now + (unit - ms%unit)*1000 + 1000, DUE_CLOCK);
 }
 
+// A task row's progress while its subagent works (issue #156): how long
+// the call has run, as a clock with a deadline a second, and what the
+// subagent's task.live records say of it, from any host. A row moved to
+// the background has its duration already, so not the clock.
+static Str taskstats(Gui *g, Arena *a, ViewTool *t, i64 nowms)
+{
+    Buf b(a, 128);
+    if (t->status==VTOOL_RUNNING && t->start) {
+        i64 el = nowms - t->start;
+        el = el<0 ? 0 : el;
+        printsecs(&b, el/1000);
+        schedat(&g->sched, g->sched.now + (1000 - el%1000)*1000 + 1000, DUE_CLOCK);
+    }
+    if (t->kidlive && t->kidbusy) {
+        print(&b, b.len ? Str(", ") : Str{});
+        print(&b, t->kidcalls);
+        print(&b, t->kidcalls==1 ? Str(" call, ") : Str(" calls, "));
+        if (t->kidctx > 0) {
+            print(&b, t->kidtokens*100/t->kidctx);
+            print(&b, "% context");
+        } else {
+            printcount(&b, t->kidtokens);
+            print(&b, " tokens");
+        }
+        if (t->kidtodos) {
+            print(&b, ", todo ");
+            print(&b, t->kiddone);
+            putbyte(&b, '/');
+            print(&b, t->kidtodos);
+        }
+    }
+    return finish(&b);
+}
+
 static GuiSession *taskchild(Gui *, Arena, GuiSession *, ViewTool *);
 static Str kidhost(Arena *, ViewTool *);
 static b32 kidnamed(Gui *, Arena, GuiSession *, Str);
@@ -1645,6 +1679,13 @@ static ImVec2 drawheader(Gui *g, Pen *p, View *v, ViewMsg *m, i64 nowms)
         } else if (t->status>=VTOOL_OK && (t->ms || t->status!=VTOOL_UNKNOWN)) {
             pen(p, "  ", 0, dim);
             pen(p, duration(&a, t->ms), 0, dim);
+        }
+        if (t->name=="task" && (t->status==VTOOL_RUNNING || t->status==VTOOL_BACKGROUND)) {
+            if (Str st = taskstats(g, &a, t, nowms); st.len) {
+                pen(p, "  ", 0, dim);
+                pen(p, st, 0, dim);
+                g->kidstatshown += t->kidlive && t->kidbusy;
+            }
         }
         if (t->ended && t->found>=0 && (t->name=="grep" || t->name=="glob")) {
             // What a search found, which its folded row shows
@@ -7031,6 +7072,7 @@ static void drawtranscript(Gui *g)
     g->railseen    = 0;
     g->tailsdrawn  = 0;
     g->bgshown     = 0;
+    g->kidstatshown = 0;
     g->stopshown   = 0;
     sp->Split(dl, CH_COUNT);
     for (i32 i = d0; i>=0 && i <= d1 && i<v->msgs.len; i++) {

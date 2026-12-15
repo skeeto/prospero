@@ -83,6 +83,7 @@ enum : i32 {
     EV_TERMEND,   // a terminal's shell exited, its output all sent
     EV_TERMBUSY,  // a job of the shell's has the terminal, or no longer
     EV_RELEASED,  // a session open read-only: its holder let go of it
+    EV_TASKLIVE,  // a task call's subagent: how far it has come (#156)
     EV_COUNT,
 };
 
@@ -156,6 +157,7 @@ static EvInfo evinfo[] = {
     {"term.end",   0, 0},
     {"term.busy",  0, 0},
     {"released",   0, 0},
+    {"task.live",  0, 0},
 };
 static_assert(countof(evinfo) == EV_COUNT);
 

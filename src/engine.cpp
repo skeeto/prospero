@@ -1455,10 +1455,70 @@ static void ctxheed(Session *s)
 }
 
 static i64 estimate(Session *);
+static i32 jobsrunning(Session *);
+
+// A subagent's progress, for its parent's task row (issue #156): the
+// calls it made, its context against its window, its todo list's items
+// and those done, and whether it is at work.
+struct KidStats {
+    i64 calls;
+    i64 tokens;
+    i64 ctx;     // 0 if not known
+    i64 todos;
+    i64 done;
+    b32 busy;
+};
+
+static void putkidstats(JsonOut *w, KidStats k)
+{
+    putintkey(w, "calls", k.calls);
+    putintkey(w, "tokens", k.tokens);
+    if (k.ctx > 0) {
+        putintkey(w, "ctx", k.ctx);
+    }
+    if (k.todos) {
+        putintkey(w, "todos", k.todos);
+        putintkey(w, "todos_done", k.done);
+    }
+    putintkey(w, "busy", k.busy);
+}
+
+static KidStats getkidstats(Json *j)
+{
+    KidStats k = {};
+    k.calls  = jsonint(jsonget(j, "calls"), 0);
+    k.tokens = jsonint(jsonget(j, "tokens"), 0);
+    k.ctx    = jsonint(jsonget(j, "ctx"), 0);
+    k.todos  = jsonint(jsonget(j, "todos"), 0);
+    k.done   = jsonint(jsonget(j, "todos_done"), 0);
+    k.busy   = jsonint(jsonget(j, "busy"), 0) != 0;
+    return k;
+}
+
+// The progress of the subagent of a task call of p's, as p's frontends
+// see it: a task.live record, transient, sent as the subagent's live
+// records are, every second while it waits on its model.
+static void tasklive(Session *p, Str call, Str sid, KidStats k)
+{
+    if (p->aside) {
+        return;
+    }
+    byte  mem[512];
+    Arena a = {mem, mem+countof(mem)};
+    Buf   b(&a, 448);
+    EvOut w = sbegin(p, &b, EV_TASKLIVE);
+    putstrkey(&w.json, "call", call);
+    putstrkey(&w.json, "child", sid);
+    putkidstats(&w.json, k);
+    ssend(p, &w);
+}
 
 // The state for the frontend. Small and bounded, so it needs no scratch.
 // While a request runs, every second, the gauge is the prompt sent, so
-// that the tick never walks the history (estimate).
+// that the tick never walks the history (estimate). A subagent's says
+// how far it has come, for its parent's task row: to a parent here
+// directly (tasklive), and to one on another host in its own record,
+// which the link there passes on (farmail).
 static void live(Session *s)
 {
     byte  mem[1024];
@@ -1469,8 +1529,27 @@ static void live(Session *s)
     EvOut w   = sbegin(s, &b, EV_LIVE);
     i32   st  = s->aside ? (i32)S_IDLE : s->state;  // aside: idle
     b32   cp  = s->purpose==REQ_COMPACT && requesting(st);
+    i64   tok = requesting(st) ? s->sentest : estimate(s);
     putstrkey(&w.json, "state", cp ? Str("compacting") : statenames[st]);
-    putgauge(s, &w.json, requesting(st) ? s->sentest : estimate(s));
+    putgauge(s, &w.json, tok);
+    KidStats kid = {};
+    if (s->pcall.len) {
+        // Every call it started, which the call marks keep (never cut)
+        kid.calls  = s->marks.len;
+        kid.tokens = tok;
+        kid.ctx    = s->mc.ctx ? s->mc.ctx : s->ctxhint;
+        kid.todos  = s->todos.len;
+        for (iz i = 0; i < s->todos.len; i++) {
+            kid.done += s->todos[i].status == TODO_DONE;
+        }
+        kid.busy = st!=S_IDLE || jobsrunning(s);
+    }
+    if (s->pcall.len && s->rparent.len) {
+        putkey(&w.json, "task");
+        putobject(&w.json);
+        putkidstats(&w.json, kid);
+        putend(&w.json);
+    }
     if (s->mc.novision) {
         putintkey(&w.json, "novision", 1);  // its model takes no images
     }
@@ -1528,6 +1607,9 @@ static void live(Session *s)
         putintkey(&w.json, "tasks", n);  // subagents still at work
     }
     ssend(s, &w);
+    if (s->pcall.len && s->parent) {
+        tasklive(s->parent, s->pcall, s->sid, kid);
+    }
 }
 
 // What waits to be taken in: steers, which the next step takes, then

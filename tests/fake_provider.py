@@ -2472,6 +2472,27 @@ def sc_task_close_b(model, n, req):
     yield from sc_task_ask_b(model, n, req)
 
 
+def sc_task_live(model, n, req):
+    if step(req) == 0:
+        yield from tool(model, n, "task", {"description": "Count a",
+                                           "prompt": "Look at a.txt.",
+                                           "model": second(model)})
+    else:
+        yield from answer(model, "Heard it.")
+
+
+def sc_task_live_b(model, n, req):
+    # A todo list with one item done, then a read, then the report
+    items = [{"content": "read a", "status": "done"},
+             {"content": "report", "status": "in_progress"}]
+    if step(req) == 0:
+        yield from tool(model, n, "todo_write", {"todos": items})
+    elif step(req) == 1:
+        yield from tool(model, n, "read", {"path": "a.txt"})
+    else:
+        yield from answer(model, "Report: a.txt has 3 lines.")
+
+
 def sc_task_long(model, n, req):
     if step(req) == 0:
         yield from tool(model, n, "task", {"description": "Say a lot",

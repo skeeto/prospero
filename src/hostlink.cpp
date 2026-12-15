@@ -860,6 +860,16 @@ static void farmail(Engine *e, Arena scratch, HostLink *l, Record r)
             return;
         }
     } break;
+    case EV_LIVE: {
+        // Its progress, which a newer engine there puts in its live
+        // records, for the parent's task row here (live)
+        HostKid *k = farkid(l, rec.sid);
+        Json    *t = jsonget(j, "task");
+        Session *p = k && !k->cancel ? findsession(e, k->psid) : 0;
+        if (p && t->type==JSON_OBJECT) {
+            tasklive(p, k->call, k->sid, getkidstats(t));
+        }
+    } return;
     case EV_TASKREPORT: {
         HostKid *k = farkid(l, rec.sid);
         if (k) {
