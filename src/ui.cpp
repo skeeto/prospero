@@ -1583,13 +1583,18 @@ static void printage(Gui *g, Buf *b, i64 ms)
 static Str taskstats(Gui *g, Arena *a, ViewTool *t, i64 nowms)
 {
     Buf b(a, 128);
+    b32 ended = t->kidlive && !t->kidbusy && t->kidend;
     if (t->status==VTOOL_RUNNING && t->start) {
-        i64 el = nowms - t->start;
+        // Stopped at its report, which waits for the calls before it
+        i64 el = (ended ? t->kidend : nowms) - t->start;
         el = el<0 ? 0 : el;
+        print(&b, ended ? Str("finished after ") : Str{});
         printsecs(&b, el/1000);
-        schedat(&g->sched, g->sched.now + (1000 - el%1000)*1000 + 1000, DUE_CLOCK);
+        if (!ended) {
+            schedat(&g->sched, g->sched.now + (1000 - el%1000)*1000 + 1000, DUE_CLOCK);
+        }
     }
-    if (t->kidlive && t->kidbusy) {
+    if (t->kidlive && (t->kidbusy || (ended && t->status==VTOOL_RUNNING))) {
         print(&b, b.len ? Str(", ") : Str{});
         print(&b, t->kidcalls);
         print(&b, t->kidcalls==1 ? Str(" call, ") : Str(" calls, "));

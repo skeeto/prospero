@@ -8192,10 +8192,32 @@ def task_live(t):
     t.check(any(e.get("todos") == 2 and e.get("todos_done") == 1 for e in lives),
             f"its todo list: {[(e.get('todos'), e.get('todos_done')) for e in lives]}")
     t.check(all(e["tokens"] > 0 for e in lives), "its context")
-    t.check(any(e["busy"] == 1 for e in lives), "at work")
-    t.check(lives[-1]["busy"] == 0, f"then not: {lives[-1]}")
+    busy = [e["busy"] for e in lives]
+    t.check(busy[0] == 1 and busy == sorted(busy, reverse=True) and busy[-1] == 0,
+            f"at work until it reported, not idle between its steps: {busy}")
     t.check("task" not in (r.all("live", kids[0]["sid"]) or [{}])[0],
             "a subagent here keeps its live records plain")
+
+
+@scenario(bound=15)
+def task_live_order(t):
+    """Two subagents, the second done first: its call ends after the
+    first's, as task calls end in order, but its task.live says at once
+    that it is no longer at work, so its row's clock stops there."""
+    r = t.run()
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    own, kids = r.sessions()
+    t.check(len(kids) == 2, f"two subagents: {kids}")
+    calls = [c["id"] for c in r.all("assistant", own)[0]["blocks"] if c["t"] == "call"]
+    evs = [e for e in r.events if e.get("sid") == own]
+    def at(pred):
+        return next((i for i, e in enumerate(evs) if pred(e)), None)
+    idle = at(lambda e: e.get("ev") == "task.live" and e["call"] == calls[1] and
+              e["busy"] == 0)
+    ends = [at(lambda e, c=c: e.get("ev") == "tool.end" and e["call"] == c) for c in calls]
+    t.check(None not in ends and ends[0] < ends[1], f"the calls end in order: {ends}")
+    t.check(idle is not None and idle < ends[0],
+            f"the second's end of work heard before the first's call ended: {idle} {ends}")
 
 
 @scenario(bound=15)

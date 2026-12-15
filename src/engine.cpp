@@ -1546,7 +1546,9 @@ static void live(Session *s)
         for (iz i = 0; i < s->todos.len; i++) {
             kid.done += s->todos[i].status == TODO_DONE;
         }
-        kid.busy = st!=S_IDLE || jobsrunning(s);
+        // At work until it reports (taskreport), not idle for the moment
+        // between its steps, which would blink the parent's row
+        kid.busy = s->intask || st!=S_IDLE || jobsrunning(s);
     }
     if (s->pcall.len && s->rparent.len) {
         putkey(&w.json, "task");
@@ -23345,6 +23347,9 @@ static void bgreport(Session *, Arena, Str why, Str err, Str wtline);
 static void taskreport(Session *c, Arena scratch, Str why, Str err, Str wtline = {})
 {
     c->intask  = 0;
+    if (!c->e->quitting) {
+        live(c);  // for the parent's row: no longer at work (task.live)
+    }
     c->wtcheck = 0;  // its answer, should it come, is dropped
     blforget(c, scratch);  // done, unless messaged again (not as it quits)
     wtline = wtline.len || !wtkid(c) ? wtline : wtfallback(c, &scratch);

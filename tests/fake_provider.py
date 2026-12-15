@@ -2493,6 +2493,22 @@ def sc_task_live_b(model, n, req):
         yield from answer(model, "Report: a.txt has 3 lines.")
 
 
+def sc_task_live_order(model, n, req):
+    if step(req) == 0:
+        b = second(model)
+        yield from calls(model, n, [
+            ("task", {"description": "Slow", "prompt": "Take a while.", "model": b}),
+            ("task", {"description": "Fast", "prompt": "Be quick.", "model": b})])
+    else:
+        yield from answer(model, "Both reported.")
+
+
+def sc_task_live_order_b(model, n, req):
+    if "Take a while" in task_prompt(req):
+        yield S.sleep(1.5)
+    yield from answer(model, "Report: " + task_prompt(req))
+
+
 def sc_task_long(model, n, req):
     if step(req) == 0:
         yield from tool(model, n, "task", {"description": "Say a lot",

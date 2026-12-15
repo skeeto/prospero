@@ -345,6 +345,8 @@ struct ViewTool {
     i64  kidctx;
     i64  kidtodos;  // its todo list's items, and those done
     i64  kiddone;
+    i64  kidend;    // epoch ms it was first no longer at work, else 0:
+                    // reported, its call waiting on those before it
     i32  snap;      // the file it changed: index+1 in the view's snaps
     b32  elided;    // pruned: the agent sees only where its output is
     Str  image;     // a screenshot, relative to the session directory
@@ -4291,6 +4293,9 @@ static b32 viewrecord(View *v, Arena scratch, EvRec *r)
         t->kidctx    = jsonint(jsonget(j, "ctx"), 0);
         t->kidtodos  = jsonint(jsonget(j, "todos"), 0);
         t->kiddone   = jsonint(jsonget(j, "todos_done"), 0);
+        // Its report, as task calls end in order (taskflush), may come
+        // well before its call ends: its clock stops there
+        t->kidend    = t->kidbusy ? 0 : o.kidend ? o.kidend : r->ts;
         if (m->tline != taskfoot(m)) {
             m->tline     = !m->tline;
             v->topsdirty = 1;

@@ -107,8 +107,10 @@ Answer the subagent, when it asks something). While the subagent works,
 a line under the row's header shows how long it has run, the tool calls it has made, how
 full its context is, and its todo list's items done, as in
 "2 min 5 s, 14 calls, 38% context, todo 2/5", so you can follow it
-without opening it. A subagent moved to the background keeps the
-counts while it works. The up arrow above
+without opening it. Task calls end in order, so a subagent that
+finishes before those started ahead of it says "finished after" and
+its time stops there, while its row waits. A subagent moved to the
+background keeps the counts while it works. The up arrow above
 the subagent's own transcript goes back to its parent. That bar also
 shows the subagent's model. A subagent has its parent's mode and
 allowed directories, and cancelling the parent cancels it.
