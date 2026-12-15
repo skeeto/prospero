@@ -6727,6 +6727,39 @@ def sc_bg_task_cancel(model, n, req):
 sc_bg_task_cancel_b = sc_bg_task_b
 
 
+def sc_task_restart_msg(model, n, req):
+    # A task, then, once the test restarts the engine, a message to the
+    # subagent its prompt names after "wake: ", then what came back
+    msgs = req.get("messages", [])
+    last = msgs[-1] if msgs else {}
+    said = str(last.get("content", ""))
+    if last.get("role") == "user" and said.startswith("wake: "):
+        yield from tool(model, n, "send_message", {"to": said[6:],
+                                                   "text": "Go on with your task."})
+    elif last.get("role") == "tool" and said.startswith("Sent to "):
+        yield from answer(model, "Sent.")
+    elif step(req) == 0:
+        yield from tool(model, n, "task", {"description": "Slow child",
+                                           "prompt": "Wait for the flag.",
+                                           "model": second(model)})
+    else:
+        yield from answer(model, "Heard: " + said[:300])
+
+
+def sc_task_restart_msg_b(model, n, req):
+    # At work until the engine dies; a message after, whose turn ends
+    # in a report, saying whether it was told the report goes back
+    note = msg_last(req)
+    if note is not None:
+        how = "owed" if "reaches it as your report" in note else "plain"
+        yield from answer(model, f"Child report: resumed, {how}")
+    elif step(req) == 0:
+        cmd = "while [ ! -e go.flag ]; do sleep 0.1; done; echo flagged"
+        yield from tool(model, n, "shell", {"command": cmd, "timeout": 60})
+    else:
+        yield from answer(model, "Child report: " + tool_results(req)[0].splitlines()[0])
+
+
 # The web tools: URLs name the run's nonce, so that the pages and the
 # requests made for them are the run's own
 

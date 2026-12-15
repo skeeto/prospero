@@ -1847,6 +1847,73 @@ def bg_task_closed(t):
     t.check(rc == 0, f"headless exit {rc}")
 
 
+@scenario(bound=40, posix=True)
+def task_restart_msg(t):
+    """The engine killed while a subagent works (#154): opened again, its
+    parent's message wakes it, and its report comes back as a notice that
+    starts the parent's turn. Once heard, as again after a restart, a
+    message to it is an ordinary one."""
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        h.send("prompt", sid=sid, text="go")
+        kid = h.wait(lambda e: e.get("ev") == "session" and e.get("parent") == sid)["sid"]
+        h.wait(lambda e: e.get("ev") == "tool.start" and e.get("sid") == kid)
+    finally:
+        t.host.killhard(h.p)
+        h.close()
+
+    def tasknotes(h):
+        return [e for e in h.all("notice", sid) if e.get("kind") == "task"]
+
+    h = t.headless()
+    try:
+        t.check(h.call("open", sid=sid).get("ok") == 1, "reopened")
+        h.send("prompt", sid=sid, text=f"wake: {kid}")
+        end = h.wait(lambda e: e.get("ev") == "turn.end" and e.get("sid") == kid)
+        t.check(end["why"] == "done", f"the subagent's turn: {end}")
+        tn = h.wait(lambda e: e.get("ev") == "turn" and e.get("sid") == sid and
+                    e.get("via") == "task")
+        pend = turnend(h, sid, tn["n"])
+        t.check(pend["why"] == "done", f"the parent's turn: {pend}")
+        res = sent(h, sid)
+        t.check(len(res) == 1 and res[0]["delivery"] == "woke" and
+                "comes to you as its report" in res[0]["text"], f"sent {res}")
+        n = tasknotes(h)
+        t.check(len(n) == 1 and n[0].get("child") == kid and
+                report(n[0]["text"]) == f"The subagent \"Slow child\" (session {kid}), "
+                                        f"which you messaged as its report had never "
+                                        f"reached you, finished. Its report:\n\n"
+                                        f"Child report: resumed, owed",
+                f"notice {n}")
+        last = t.requests()[-1]["body"]["messages"]
+        t.check("Child report: resumed, owed" in str(last[-1]["content"]),
+                f"the parent read it: {last[-1]}")
+        h.call("quit")
+    finally:
+        h.close()
+
+    h = t.headless()
+    try:
+        t.check(h.call("open", sid=sid).get("ok") == 1, "reopened again")
+        h.send("prompt", sid=sid, text=f"wake: {kid}")
+        h.wait(lambda e: e.get("ev") == "turn.end" and e.get("sid") == kid)
+        turnend(h, sid)
+        quiet(h)
+        res = sent(h, sid)  # the first, replayed, and this one
+        t.check(res and "A reply, if it sends one" in res[-1]["text"],
+                f"an ordinary message: {res[-1:]}")
+        n = list({e["seq"]: e for e in tasknotes(h)}.values())
+        t.check(len(n) == 1, f"no second report: {n}")
+        said = [x["text"] for e in h.all("assistant", kid) for x in e["blocks"]
+                if x.get("t") == "text"]
+        t.check(said and said[-1] == "Child report: resumed, plain", f"told plainly: {said}")
+    finally:
+        h.call("quit")
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
 @scenario(bound=25)
 def bg_task_cancel(t):
     """Cancelling the parent's turn leaves its subagent in the background

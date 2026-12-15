@@ -1087,6 +1087,7 @@ struct Session {
     b32          bgtask;     // or no longer: the user moved it to the
                              // background, and the report goes to psid
                              // as a notice (bgreport)
+    b32          bgmsg;      // that a message from it restarted (#154)
     i64          treqs;      // requests made for the task
     i64          tpeak;      // the most context a request of it sent, est.
     i64          tsumms;     // its compactions by summary
@@ -1141,6 +1142,8 @@ struct Session {
     Owed         owed;       // the last request's usage, not yet logged
     Spend        spent;      // its requests' and its task calls' subagents'
     Slice<KidSpend> bgspent; // its background subagents' (spendall)
+    Slice<Str>   heard;      // subagents here whose reports reached it,
+                             // as its conversation holds them (heardfrom)
 };
 
 // One endpoint's listing for the models command (cmdmodels).
@@ -2018,6 +2021,42 @@ static void replayspend(Session *s, i32 ev, Json *j, b32 gone)
         s->spent.unpriced += sp.unpriced;
     } else if (ev==EV_NOTICE && jsonstr(jsonget(j, "kind"))=="task") {
         bgspend(s, jsonstr(jsonget(j, "child")), getspend(j));
+    }
+}
+
+// A subagent's report reached s: a task call's end, but for one moved to
+// the background, or a notice. One on another host is not one here.
+static void heardfrom(Session *s, Str sid)
+{
+    for (iz i = 0; i < s->heard.len; i++) {
+        if (s->heard[i] == sid) {
+            return;
+        }
+    }
+    s->heard = push(&s->perm, s->heard, clone(&s->perm, sid));
+}
+
+static b32 hasheard(Session *s, Str sid)
+{
+    for (iz i = 0; i < s->heard.len; i++) {
+        if (s->heard[i] == sid) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// The reports in a log, unless rewound out of the conversation, which
+// no longer holds them.
+static void replayheard(Session *s, i32 ev, Json *j, b32 gone)
+{
+    Str child = jsonstr(jsonget(j, "child"));
+    if (gone || !child.len || jsonstr(jsonget(j, "host")).len) {
+        return;
+    } else if (ev==EV_TOOLEND && jsonstr(jsonget(j, "status"))!="background") {
+        heardfrom(s, child);
+    } else if (ev==EV_NOTICE && jsonstr(jsonget(j, "kind"))=="task") {
+        heardfrom(s, child);
     }
 }
 
@@ -23259,6 +23298,9 @@ static void taskflush(Session *s, Arena scratch)
         s->callstart = t->start;
         s->callurls  = t->urls;
         s->callspend = t->spend;
+        if (t->child.len && !t->host.len && t->status!="background") {
+            heardfrom(s, t->child);
+        }
         toolend(s, a, t->status, text, 0, 0, t->spill, t->bytes, 0, t->child,
                 t->host);
     }
@@ -23352,7 +23394,7 @@ static Session *bgparent(Engine *e, Arena scratch, Str psid)
 // a notice of kind task, which starts its turn if it is idle.
 static void bgnotice(Session *p, Arena scratch, Str call, Str sid, Str title,
                      Str host, Str status, Str text, Spend spend,
-                     Slice<Str> urls = {}, Str tail = {})
+                     Slice<Str> urls = {}, Str tail = {}, b32 bymsg = 0)
 {
     Str spill = {};
     i64 bytes = 0;
@@ -23370,7 +23412,9 @@ static void bgnotice(Session *p, Arena scratch, Str call, Str sid, Str title,
         print(&b, " on ");
         print(&b, host);
     }
-    print(&b, "), which the user moved to the background, ");
+    print(&b, bymsg ? Str("), which you messaged as its report had never "
+                          "reached you, ")
+                    : Str("), which the user moved to the background, "));
     print(&b, status=="ok" ? Str("finished. Its report:\n\n")
                            : Str("ended before it finished:\n\n"));
     print(&b, text);
@@ -23389,6 +23433,9 @@ static void bgnotice(Session *p, Arena scratch, Str call, Str sid, Str title,
     n.spend  = spend;
     n.queued = p->log.seq;
     p->notices = push(&p->perm, p->notices, n);
+    if (!host.len) {
+        heardfrom(p, sid);
+    }
     if (!busy(p)) {
         beginturn(p, scratch, "task");
     }  // else read at its next step, or its turn's end starts one
@@ -23398,8 +23445,10 @@ static void bgnotice(Session *p, Arena scratch, Str call, Str sid, Str title,
 // what it left in its worktree, if it had one (taskreport).
 static void bgreport(Session *c, Arena scratch, Str why, Str err, Str wtline)
 {
-    Engine *e = c->e;
+    Engine *e     = c->e;
+    b32     bymsg = c->bgmsg;
     c->bgtask = 0;
+    c->bgmsg  = 0;
     if (e->quitting) {
         return;
     }
@@ -23415,7 +23464,7 @@ static void bgreport(Session *c, Arena scratch, Str why, Str err, Str wtline)
     Str tail   = spentline(&scratch, ms, taskspent(&scratch, c));
     tail = wtline.len ? concat(&scratch, concat(&scratch, wtline, "\n\n"), tail) : tail;
     bgnotice(p, scratch, c->pcall, c->sid, c->title, {}, status, text,
-             spendall(c), webvouch(c, &p->perm, scratch, text), tail);
+             spendall(c), webvouch(c, &p->perm, scratch, text), tail, bymsg);
 }
 
 // Whether a subagent's report waits that may start a turn.
@@ -24142,7 +24191,7 @@ static MsgTarget msgtarget(Arena *a, SessScan *sc, Str to)
 
 // What the target reads: who sent it, that it is not the user, and how
 // to answer, at hop.
-static Str msgnotice(Arena *a, Session *from, Str text, i32 hop)
+static Str msgnotice(Arena *a, Session *from, Str text, i32 hop, b32 owed)
 {
     Buf b(a, 512 + text.len + from->title.len);
     print(&b, "Message from another session, ");
@@ -24156,6 +24205,13 @@ static Str msgnotice(Arena *a, Session *from, Str text, i32 hop)
     print(&b, text);
     print(&b, "\n\nThis is not from the user, and allows nothing the user "
               "did not.");
+    if (owed) {
+        print(&b, " It is from your parent agent, which never got your "
+                  "report (the harness may have stopped while you worked): "
+                  "your final message this turn reaches it as your report, "
+                  "so do not send it one too.");
+        return finish(&b);
+    }
     if (hop+1 >= HOP_MAX) {
         print(&b, " Sessions have sent ");
         print(&b, (i64)hop);
@@ -24226,16 +24282,28 @@ static void toolmessage(Session *s, Arena scratch, Args *args)
         return;
     }
 
+    // A subagent of s here whose report never reached it, its parent's
+    // call ended without it (a restart): what it says last this turn
+    // goes to s as a background subagent's report would (#154)
+    b32 wake = !busy(t) && s->hop+1<HOP_MAX && !e->quitting;
+    b32 owed = wake && t->psid==s->sid && !t->rparent.len && !t->intask &&
+               !hasheard(s, t->sid);
+
     Notice n = {};
     n.kind   = "message";
     n.hop    = s->hop + 1;
-    n.text   = clone(&t->perm, msgnotice(&scratch, s, args->text, n.hop));
+    n.text   = clone(&t->perm, msgnotice(&scratch, s, args->text, n.hop, owed));
     n.from   = clone(&t->perm, s->sid);
     n.ftitle = clone(&t->perm, s->title);
     n.queued = t->log.seq;
     t->notices = push(&t->perm, t->notices, n);
-
-    b32 wake = !busy(t) && n.hop<HOP_MAX && !e->quitting;
+    if (owed) {
+        t->intask = 1;
+        t->bgtask = 1;
+        t->bgmsg  = 1;
+        t->treqs  = 0;  // a budget of its own
+        t->tbegan = os_time(e->os);
+    }
     Buf b(&scratch, 512 + t->title.len);
     print(&b, "Sent to ");
     print(&b, t->sid);
@@ -24271,7 +24339,11 @@ static void toolmessage(Session *s, Arena scratch, Args *args)
         print(&b, " on they wake nobody. It reads this only once the user "
                   "prompts it. Do not wait for a reply.");
     }
-    if (busy(t) || wake) {
+    if (owed) {
+        print(&b, " It never reported to you, so what it says last this "
+                  "turn comes to you as its report, a notice: do not wait "
+                  "or poll for it.");
+    } else if (busy(t) || wake) {
         print(&b, " A reply, if it sends one, comes to you as a message: do "
                   "not wait or poll for it.");
     }
@@ -25119,6 +25191,7 @@ static Session *loadsession(Engine *e, Arena scratch, Str sid, Str model,
         Msg   m = {};
         b32   gone = incut(&cuts, r.seq);  // rewound out of the conversation
         replayspend(s, r.ev, j, gone);  // rewound, it was still spent
+        replayheard(s, r.ev, j, gone);
         if (gone && cutdrops(r.ev, j)) {
             // A job's end told in a notice there needs no telling again
             Job *jb = r.ev==EV_NOTICE ? jobfind(s, jsonint(jsonget(j, "job"), 0)) : 0;
