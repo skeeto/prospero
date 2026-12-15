@@ -30,12 +30,16 @@
 //
 // Records. The protocol records a plugin takes (prospero_on_record) wait
 // in a ring of their own, past which they are dropped and counted; a
-// tool call to judge goes ahead of them.
+// tool call to judge, or a codec call, goes ahead of them.
 //
-// This milestone runs prospero_init, prospero_fini, prospero_on_tool_call
-// and prospero_on_record, with sleep and the files' imports. A module
-// importing one of HTTP's or the agent's is refused, its problem naming
-// the import.
+// Codecs. A search kind's encode and decode are jobs as judgments are,
+// in the same queue, but they may not wait, and their result has the
+// handler's return value and the reply's body (PlugResult).
+//
+// This milestone runs prospero_init, prospero_fini, prospero_on_tool_call,
+// prospero_on_record, prospero_search_encode and prospero_search_decode,
+// with sleep and the files' imports. A module importing one of HTTP's or
+// the agent's is refused, its problem naming the import.
 //
 // This is free and unencumbered software released into the public domain.
 
@@ -90,6 +94,7 @@ enum : i64 {
     PLUG_FRAMES    = 4096,      // and its call frames
     PLUG_HEADROOM  = 256 << 10, // a store's region past Swashm's bound
     PLUG_REPLYMAX  = 64 << 10,  // a reply's bytes
+    PLUG_BODYMAX   = 16 << 20,  // a reply body's bytes
     PLUG_LINEMAX   = 1024,      // a log line's bytes, past which it's cut
     PLUG_LINES     = 256,       // log lines kept in memory
     PLUG_LINESPER  = 50,        // lines a plugin may log in a second
@@ -130,6 +135,8 @@ struct PlugLine {
 // and serial say whom its result is for (the engine's session and call).
 enum : i32 {
     PJ_JUDGE = 1,   // prospero_on_tool_call
+    PJ_SEARCHENC,   // prospero_search_encode
+    PJ_SEARCHDEC,   // prospero_search_decode
 };
 
 struct PlugJob {
@@ -137,6 +144,7 @@ struct PlugJob {
     i32      kind;
     i64      deadline;  // os_ticks, 0 for none
     Str      input;
+    Str      body;      // the submitter's, kept until the job ends or is forgotten
     Str      who;
     i64      serial;
 };
@@ -145,6 +153,8 @@ struct PlugResult {
     i32 verdict;    // PJ_JUDGE: PLUG_*, PLUG_ASK when failed
     Str reply;
     Str why;        // failed: why, else null
+    i32 code;       // a codec's: the handler's return
+    Str body;       // a codec's: the reply's body, for the done callback only
 };
 
 // An instance, in a store of its own.
@@ -164,7 +174,7 @@ enum : i32 {
     PH_START,       // the start function, under swashm_instantiate
     PH_INITIALIZE,  // _initialize
     PH_INIT,        // prospero_init
-    PH_JOB,         // a judgment (Plugin.job)
+    PH_JOB,         // a judgment or codec call (Plugin.job)
     PH_RECORD,      // a record
     PH_FINI,        // prospero_fini, which may not wait
 };
@@ -228,8 +238,10 @@ struct Plugin {
     Slice<Str>     tools;       // the manifest's tool_calls, in modperm
     b32            alltools;    // it had none: every tool
     Arena          modperm;     // the rest of its region, for the manifest
+    Slice<Str>     kinds;       // the manifest's search kinds, in modperm
     b32            hasjudge;
     b32            hasrecord;   // it exports prospero_on_record
+    b32            hassearch;   // and both search codec handlers
     u64            recmask;     // the records it takes, by EV kind
     b32            usesfiles;   // it imports fs_*
     b32            usessleep;   // and sleep
@@ -248,7 +260,8 @@ struct Plugin {
     b32            cancel;      // cancelled: its imports return ECANCELED
     b32            late;        // cancelled at its deadline
     PlugWait       wait;        // what it waits for, in an import
-    PlugJob       *job;         // PH_JOB: whose judgment, null once no one waits
+    PlugJob       *job;         // PH_JOB: whose call, null once no one waits
+    i32            jobkind;     // PH_JOB: the call's kind, PJ_*
     PlugFs        *fs;          // the engine's, for the files' imports
     b32            eager;       // make an instance now, not at a job
     swashm_Val     result;
@@ -258,6 +271,9 @@ struct Plugin {
     Str            body;
     u8            *reply;       // PLUG_REPLYMAX bytes
     iz             replylen;
+    u8            *rbody;       // the reply's body, in work
+    iz             rbodylen;
+    iz             rbodycap;
 
     // The judgments waiting, in their own region, emptied as they drain
     Region        *jobregion;
@@ -287,6 +303,8 @@ struct Plugin {
 
     i64            judged;      // judgments answered, and failed
     i64            failed;
+    i64            coded;       // codec calls answered, and failed
+    i64            codedfailed;
     i64            ran;         // judgments it computed, and their sums
     i64            ranfuel;
     i64            ranbusy;
@@ -660,14 +678,29 @@ static int plug_reply(swashm_Call *c)
     return SWASHM_OK;
 }
 
-// A reply body is for codecs, none of which this version calls: taken
-// and dropped, so that a module may import it.
+// A reply's body, in the work arena, its buffer grown only when too
+// small for the latest.
 static int plug_replybody(swashm_Call *c)
 {
-    i32 t = 0;
-    if (!plugguest(c, c->slots[0], c->slots[1], &t)) {
+    Plugin *p   = (Plugin *)c->user;
+    i32     t   = 0;
+    u8     *src = plugguest(c, c->slots[0], c->slots[1], &t);
+    if (!src) {
         return t;
     }
+    i32 len = PLUGARG(c, 1);
+    if (swashm_charge(c, 16 + len/16)) {
+        return SWASHM_OUTOFFUEL;
+    } else if (len > PLUG_BODYMAX) {
+        c->slots[0] = (u32)PLUG_ELIMIT;
+        return SWASHM_OK;
+    }
+    if (len > p->rbodycap) {
+        p->rbody    = allocbytes(&p->work, len);
+        p->rbodycap = len;
+    }
+    copybytes(p->rbody, src, len);
+    p->rbodylen = len;
     c->slots[0] = 0;
     return SWASHM_OK;
 }
@@ -769,11 +802,12 @@ static int plug_random(swashm_Call *c)
 // begun, it sets the plugin's wait and yields; called again, it finds
 // the wait over and returns its result. A call that may not wait gets
 // its error at once: PROSPERO_ECANCELED once cancelled, and
-// PROSPERO_EBADCALL in fini.
+// PROSPERO_EBADCALL in fini and in codec calls.
 
 static i32 plugnowait(Plugin *p)
 {
-    return p->cancel ? PLUG_ECANCELED : p->phase==PH_FINI ? PLUG_EBADCALL : 0;
+    b32 codec = p->phase==PH_JOB && p->jobkind!=PJ_JUDGE;
+    return p->cancel ? PLUG_ECANCELED : p->phase==PH_FINI || codec ? PLUG_EBADCALL : 0;
 }
 
 // The wait is over, with the import's result. The call's fuel is
@@ -1448,8 +1482,8 @@ static PlugExport plugexports[] = {
     {"prospero_tool",         plugi32, 1, SWASHM_I32, 0},
     {"prospero_endpoint_encode", plugi32, 1, SWASHM_I32, 0},
     {"prospero_endpoint_decode", plugi32, 1, SWASHM_I32, 0},
-    {"prospero_search_encode",   plugi32, 1, SWASHM_I32, 0},
-    {"prospero_search_decode",   plugi32, 1, SWASHM_I32, 0},
+    {"prospero_search_encode",   plugi32, 1, SWASHM_I32, 1},
+    {"prospero_search_decode",   plugi32, 1, SWASHM_I32, 1},
 };
 
 static swashm_Config plugconfig(Plugin *p);
@@ -1487,12 +1521,13 @@ static void plugdrop(Plugin *p);
 static_assert(EV_COUNT <= 64);
 
 // The manifest's tool_calls: the tools judged, or every one without;
-// and its records: the kinds of record it takes, or the durable ones
-// without.
+// its records: the kinds of record it takes, or the durable ones
+// without; and the kinds of its searches.
 static void plugmanifest(Plugin *p, Arena scratch)
 {
     p->alltools = 1;
     p->tools    = {};
+    p->kinds    = {};
     p->recmask  = 0;
     for (i32 k = 1; k < EV_COUNT; k++) {
         p->recmask |= (u64)evinfo[k].durable << k;
@@ -1532,6 +1567,13 @@ static void plugmanifest(Plugin *p, Arena scratch)
                     pluglogf(p, PLOG_HOST, "its manifest names a record Prospero doesn't "
                                            "have, which it won't get: ", name);
                 }
+            }
+        }
+        Json *ss = jsonget(d.root, "searches");
+        for (Json *k = ss->type==JSON_ARRAY ? ss->child : 0; k; k = k->next) {
+            Str kind = jsonstr(jsonget(k, "kind"));
+            if (kind.len) {
+                p->kinds = push(&p->modperm, p->kinds, clone(&p->modperm, kind));
             }
         }
     }
@@ -1627,6 +1669,7 @@ static b32 plugload(Plugin *p, Arena scratch)
     }
 
     // Its handlers of the right types
+    i32 codecs = 0;  // of the search's two
     for (i32 j = 0; j < countof(plugexports); j++) {
         PlugExport *x  = &plugexports[j];
         iz          at = swashm_exportindex(p->module, {x->name.data, x->name.len});
@@ -1646,6 +1689,12 @@ static b32 plugload(Plugin *p, Arena scratch)
         }
         p->hasjudge  |= x->name == "prospero_on_tool_call";
         p->hasrecord |= x->name == "prospero_on_record";
+        codecs += x->name=="prospero_search_encode" || x->name=="prospero_search_decode";
+    }
+    p->hassearch = codecs == 2;
+    if (codecs == 1) {
+        pluglog(p, PLOG_HOST, "it exports only one of prospero_search_encode and "
+                              "prospero_search_decode, so its searches don't work");
     }
 
     plugmanifest(p, scratch);
@@ -1782,8 +1831,10 @@ static void plugdrop(Plugin *p)
     p->nimports   = 0;
     p->tools      = {};
     p->alltools   = 0;
+    p->kinds      = {};
     p->hasjudge   = 0;
     p->hasrecord  = 0;
+    p->hassearch  = 0;
     p->recmask    = 0;
     p->usesfiles  = 0;
     p->usessleep  = 0;
@@ -1983,13 +2034,15 @@ static PlugRun plugresume(Plugin *p, Arena *a, i64 need)
 
 // Calls
 
-// A call's input, a copy in the work arena, and an empty reply.
-static void plugsetinput(Plugin *p, Str input)
+// A call's input and body, copies in the work arena, and an empty reply.
+static void plugsetinput(Plugin *p, Str input, Str body = {})
 {
     p->work     = newarena(p->workregion);
     p->input    = clone(&p->work, input);
-    p->body     = {};
+    p->body     = clone(&p->work, body);
     p->replylen = 0;
+    p->rbody    = 0;
+    p->rbodylen = p->rbodycap = 0;
 }
 
 static Str plugreply(Plugin *p)
@@ -2023,12 +2076,25 @@ static Str pluginitinput(Plugin *p, Arena *a)
 
 typedef void PlugDone(void *ctx, Plugin *, PlugJob *, PlugResult *);
 
+// A job's result when its call failed or never ran: why, and a
+// judgment's verdict asks about its call.
+static PlugResult plugfailure(Str why)
+{
+    PlugResult r = {};
+    r.verdict = PLUG_ASK;
+    r.why     = why;
+    return r;
+}
+
 // A job ends: its result to the engine, and the job gone.
 static void plugfinish(Plugin *p, PlugJob *j, PlugResult *r, PlugDone *done, void *ctx)
 {
     if (j->kind == PJ_JUDGE) {
         p->judged++;
         p->failed += r->why.data != 0;
+    } else {
+        p->coded++;
+        p->codedfailed += r->why.data || r->code;
     }
     done(ctx, p, j, r);
 }
@@ -2057,13 +2123,13 @@ static void plugflush(Plugin *p, Str why, PlugDone *done, void *ctx)
 {
     if (p->job) {
         PlugJob   *j = p->job;
-        PlugResult r = {PLUG_ASK, {}, why};
+        PlugResult r = plugfailure(why);
         p->job = 0;
         plugfinish(p, j, &r, done, ctx);
     }
     while (p->head) {
         PlugJob   *j = plugpop(p);
-        PlugResult r = {PLUG_ASK, {}, why};
+        PlugResult r = plugfailure(why);
         plugfinish(p, j, &r, done, ctx);
     }
     p->jobs = newarena(p->jobregion);
@@ -2079,8 +2145,11 @@ static void plugcrash(Plugin *p, Arena scratch, Str why)
     plugdiscard(p);
 }
 
-// Ask a judgment. Returns 0 if too many wait already.
-static b32 plugsubmit(Plugin *p, i32 kind, Str input, i64 deadline, Str who, i64 serial)
+// Ask a judgment or a codec call, with a body the submitter keeps until
+// the job ends or it forgets the job. Returns 0 if too many wait
+// already.
+static b32 plugsubmit(Plugin *p, i32 kind, Str input, i64 deadline, Str who, i64 serial,
+                      Str body = {})
 {
     if (p->njobs >= PLUG_JOBSMAX) {
         return 0;
@@ -2092,6 +2161,7 @@ static b32 plugsubmit(Plugin *p, i32 kind, Str input, i64 deadline, Str who, i64
     j->kind     = kind;
     j->deadline = deadline;
     j->input    = clone(&p->jobs, input);
+    j->body     = body;
     j->who      = clone(&p->jobs, who);
     j->serial   = serial;
     if (p->tail) {
@@ -2123,8 +2193,8 @@ static void plugcancel(Plugin *p, Str why)
     }
 }
 
-// Drop the judgments for who's serial, as for a cancelled call: one
-// running is cancelled, its result for no one.
+// Drop the jobs for who's serial, as for a cancelled call: one running
+// is cancelled, its result for no one.
 static void plugforget(Plugin *p, Str who, i64 serial)
 {
     for (PlugJob **pp = &p->head; *pp;) {
@@ -2140,7 +2210,9 @@ static void plugforget(Plugin *p, Str who, i64 serial)
     PlugJob *j = p->job;
     if (j && j->who==who && j->serial==serial) {
         p->job = 0;
-        plugcancel(p, "a call it judged is no longer wanted, so it is cancelled");
+        plugcancel(p, j->kind==PJ_JUDGE
+            ? Str("a call it judged is no longer wanted, so it is cancelled")
+            : Str("a search it coded for is no longer wanted, so it is cancelled"));
     }
 }
 
@@ -2280,7 +2352,7 @@ static void pluglate(Plugin *p, PlugDone *done, void *ctx)
 {
     if (p->phase==PH_JOB && p->job) {
         PlugJob   *j = p->job;
-        PlugResult r = {PLUG_ASK, {}, "it didn't answer in time"};
+        PlugResult r = plugfailure("it didn't answer in time");
         p->job = 0;
         plugfinish(p, j, &r, done, ctx);
     }
@@ -2343,6 +2415,28 @@ static PlugResult plugverdict(Plugin *p, Arena *a)
     return r;
 }
 
+// The result of a codec's call that returned: its return value, its
+// reply, and its reply's body, which stays in the work arena until the
+// next call begins.
+static PlugResult plugcoded(Plugin *p, Arena *a)
+{
+    PlugResult r = {};
+    r.code  = p->result.as.i32;
+    r.reply = clone(a, plugreply(p));
+    r.body  = {p->rbody, p->rbodylen};
+    return r;
+}
+
+// The handler a job calls.
+static Str plugjobfn(i32 kind)
+{
+    switch (kind) {
+    case PJ_SEARCHENC: return "prospero_search_encode";
+    case PJ_SEARCHDEC: return "prospero_search_decode";
+    }
+    return "prospero_on_tool_call";
+}
+
 // One step: what time ended first (judgments waiting past their
 // deadlines, the call running past its own, a sleep), then a slice of
 // the call running, or the next call begun, a judgment before a record,
@@ -2367,7 +2461,7 @@ static void plugstepx(Plugin *p, Arena scratch, i64 now, b32 drain, PlugDone *do
         *pp = j->next;
         p->njobs--;
         plugretail(p);
-        PlugResult r = {PLUG_ASK, {}, "it didn't answer in time: calls before it held it"};
+        PlugResult r = plugfailure("it didn't answer in time: calls before it held it");
         plugfinish(p, j, &r, done, ctx);
     }
 
@@ -2463,12 +2557,19 @@ static void plugstepx(Plugin *p, Arena scratch, i64 now, b32 drain, PlugDone *do
             if (!p->ready || drain) {
                 return;
             } else if (p->head) {
-                PlugJob *j = plugpop(p);
+                PlugJob *j  = plugpop(p);
                 i64      by = j->deadline ? j->deadline : now + p->conf.timeout;
-                p->job   = j;
-                p->phase = PH_JOB;
-                plugsetinput(p, j->input);
-                run = plugcall(p, &scratch, "prospero_on_tool_call", 1, p->conf.fuel, by);
+                Str      fn = plugjobfn(j->kind);
+                if (!plughas(p, fn)) {
+                    PlugResult r = plugfailure(concat(&scratch, "it exports no ", fn));
+                    plugfinish(p, j, &r, done, ctx);
+                    return;  // one job a step
+                }
+                p->job     = j;
+                p->jobkind = j->kind;
+                p->phase   = PH_JOB;
+                plugsetinput(p, j->input, j->body);
+                run = plugcall(p, &scratch, fn, 1, p->conf.fuel, by);
                 continue;
             } else if (plugrecnext(p)) {
                 p->phase = PH_RECORD;
@@ -2493,6 +2594,8 @@ static void plugstepx(Plugin *p, Arena scratch, i64 now, b32 drain, PlugDone *do
                 r.verdict = PLUG_ASK;
                 r.why     = run.why;
                 plugcrash(p, scratch, why);
+            } else if (p->jobkind != PJ_JUDGE) {
+                r = plugcoded(p, &scratch);
             } else {
                 r = plugverdict(p, &scratch);
             }
@@ -2500,7 +2603,7 @@ static void plugstepx(Plugin *p, Arena scratch, i64 now, b32 drain, PlugDone *do
             if (j) {
                 plugfinish(p, j, &r, done, ctx);
             }
-            return;  // one judgment a step
+            return;  // one job a step
         }
 
         case PH_RECORD:
@@ -2535,7 +2638,7 @@ static void plugdrain(Plugin *p, Arena scratch, PlugDone *done, void *ctx)
         return;
     } else if (p->job) {
         PlugJob   *j = p->job;
-        PlugResult r = {PLUG_ASK, {}, "the plugin was unloaded"};
+        PlugResult r = plugfailure("the plugin was unloaded");
         p->job = 0;
         plugfinish(p, j, &r, done, ctx);
     }
@@ -2762,6 +2865,8 @@ static Plugin *plugsucceed(Plugin *p, Arena scratch, i64 now, PlugDone *done, vo
     s->logbytes  = p->logbytes;
     s->judged    = p->judged;
     s->failed    = p->failed;
+    s->coded     = p->coded;
+    s->codedfailed = p->codedfailed;
     s->ran       = p->ran;
     s->ranfuel   = p->ranfuel;
     s->ranbusy   = p->ranbusy;
@@ -2795,10 +2900,11 @@ static void putpaths(JsonOut *w, Str key, Slice<Str> paths)
 }
 
 // Its status, as the plugins command replies: name, path, state,
-// problem, the tools it judges (every one: null), counts, its folders,
-// the imports it uses that wait, its records (null if it takes none),
-// what its call waits for (null for nothing), its log's path, and its
-// lines after since.
+// problem, the tools it judges (every one: null), counts, the search
+// kinds its manifest offers and its codec calls' counts (null without
+// both codec handlers), its folders, the imports it uses that wait, its
+// records (null if it takes none), what its call waits for (null for
+// nothing), its log's path, and its lines after since.
 static void putplugin(JsonOut *w, Plugin *p, i64 since)
 {
     putobject(w);
@@ -2819,9 +2925,19 @@ static void putplugin(JsonOut *w, Plugin *p, i64 since)
     }
     putintkey(w, "judged", p->judged);
     putintkey(w, "failed", p->failed);
-    putintkey(w, "ran", p->ran);          // computed, of judged
+    putintkey(w, "ran", p->ran);          // computed, of judged and coded
     putintkey(w, "fuel", p->ranfuel);     // their fuel, summed
     putintkey(w, "busy", p->ranbusy);     // and os_ticks (us) computing
+    putpaths(w, "searches", p->kinds);
+    putkey(w, "codec");
+    if (p->hassearch) {
+        putobject(w);
+        putintkey(w, "calls", p->coded);
+        putintkey(w, "failed", p->codedfailed);
+        putend(w);
+    } else {
+        putnull(w);
+    }
     putstrkey(w, "folder", p->conf.datadir);
     putpaths(w, "read", p->conf.read);
     putpaths(w, "write", p->conf.write);

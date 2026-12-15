@@ -1,6 +1,7 @@
 // Plugin tests: JSON Pointer, modules refused, verdicts, calls run in
 // slices, failures and deadlines, the log, and the status; waiting,
-// cancelling, files and their path rules, and records (plugin.cpp).
+// cancelling, files and their path rules, records, and codecs
+// (plugin.cpp).
 // The modules are tests/plugins/*.wasm, built by tests/plugins/build.py.
 
 #ifdef __clang__
@@ -22,6 +23,9 @@ static u8 pt_wrongsig[] = {
 static u8 pt_unknown[] = {
     #embed "../../tests/plugins/refused-unknown.wasm"
 };
+static u8 pt_brave[] = {
+    #embed "../../tests/plugins/brave.wasm"
+};
 #ifdef __clang__
 #  pragma clang diagnostic pop
 #endif
@@ -41,6 +45,8 @@ struct PtSeen {
     Str    reply   = {};
     Str    why     = {};
     i64    serial  = {};
+    i32    code    = {};
+    Str    body    = {};
 };
 
 static void ptdone(void *ctx, Plugin *, PlugJob *j, PlugResult *r)
@@ -51,6 +57,8 @@ static void ptdone(void *ctx, Plugin *, PlugJob *j, PlugResult *r)
     s->reply   = clone(s->a, r->reply);
     s->why     = clone(s->a, r->why);
     s->serial  = j->serial;
+    s->code    = r->code;
+    s->body    = clone(s->a, r->body);
 }
 
 // An absolute path in tests: on Windows, with a drive.
@@ -848,5 +856,147 @@ static void test_plugin(Test *t)
         expect(t, "rec.succ.first", q->input,
                "{\"record\":{\"ev\":\"note\",\"n\":1},\"dropped\":0}");
         plugfree(q);
+    }
+
+    // Codecs: encode's request and body, decode's reply, with no waiting,
+    // counted apart from judgments; forgotten, a job ends unanswered
+    {
+        Os     *os   = ptos;
+        Str     wasm = {pt_testplug, countof(pt_testplug)};
+        Plugin *p    = ptload(os, x, wasm, "{\"mode\":\"searchsleep\"}");
+        PtSeen  seen = {a};
+        ptrun(p, x, &seen);
+        expect(t, "codec.has", istr(a, p->hassearch), "1");
+        expect(t, "codec.kinds", ptstatus(a, p, "/searches"), "[\"testsearch\"]");
+        Str enc = "{\"kind\":\"testsearch\",\"url\":\"https://search.test.example/\","
+                  "\"query\":\"a \\\"b\\\"\",\"max\":5}";
+        plugsubmit(p, PJ_SEARCHENC, enc, 0, "web", 9);
+        ptrun(p, x, &seen);
+        expect(t, "codec.enc.code", istr(a, seen.code), "0");
+        expect(t, "codec.enc.why", istr(a, seen.why.len), "0");
+        expect(t, "codec.enc.reply", seen.reply,
+               "{\"method\": \"POST\", \"url\": \"https://search.test.example/search?"
+               "key={{key}}\", \"headers\": {\"content-type\": \"application/json\", "
+               "\"x-test-key\": \"{{key}}\"}}");
+        expect(t, "codec.enc.body", seen.body, "{\"query\": \"a \\\"b\\\"\", \"max\": 5}");
+        expect(t, "codec.enc.serial", istr(a, seen.serial), "9");
+        expect(t, "codec.nowait", ptlogged(a, p, "testplug: encode sleep returned -11"), "1");
+
+        Str hits = "{\"hits\":[{\"url\":\"https://a.example/\"}]}";
+        plugsubmit(p, PJ_SEARCHDEC, "{\"kind\":\"testsearch\",\"status\":200}", 0,
+                   "web", 10, hits);
+        ptrun(p, x, &seen);
+        expect(t, "codec.dec.reply", seen.reply, hits);
+        expect(t, "codec.dec.body", istr(a, seen.body.len), "0");
+        expect(t, "codec.dec.logged", ptlogged(a, p, concat(a, "testplug: decoded bytes ",
+                                                            istr(a, hits.len))), "1");
+        expect(t, "codec.counts", ptstatus(a, p, "/codec"), "{\"calls\":2,\"failed\":0}");
+        expect(t, "codec.judged", ptstatus(a, p, "/judged"), "0");
+        expect(t, "codec.ran", ptstatus(a, p, "/ran"), "2");
+
+        i32 n = seen.n;
+        plugsubmit(p, PJ_SEARCHENC, enc, 0, "web", 11);
+        plugforget(p, "web", 11);
+        ptrun(p, x, &seen);
+        expect(t, "codec.forgot", istr(a, seen.n - n), "0");
+        plugfree(p);
+
+        p = ptload(os, x, wasm, "{\"mode\":\"searchdecline\"}");
+        ptrun(p, x, &seen);
+        plugsubmit(p, PJ_SEARCHENC, enc, 0, "web", 12);
+        ptrun(p, x, &seen);
+        expect(t, "codec.decline.code", istr(a, seen.code), "1");
+        expect(t, "codec.decline.reply", seen.reply, "testplug declines the search");
+        expect(t, "codec.decline.counts", ptstatus(a, p, "/codec"),
+               "{\"calls\":1,\"failed\":1}");
+        plugfree(p);
+
+        p = ptload(os, x, wasm, "{\"mode\":\"searchtrap\"}");
+        ptrun(p, x, &seen);
+        plugsubmit(p, PJ_SEARCHDEC, "{\"kind\":\"testsearch\",\"status\":200}", 0,
+                   "web", 13, hits);
+        ptrun(p, x, &seen);
+        expect(t, "codec.trap.why", istr(a, startswith(seen.why, "it trapped")), "1");
+        expect(t, "codec.trap.state", istr(a, p->state), istr(a, PLUGIN_ON));
+        plugfree(p);
+
+        // A plugin without codecs: its jobs fail at once, and no codec counts
+        p = ptload(os, x, {pt_nogrep, countof(pt_nogrep)}, "{}");
+        ptrun(p, x, &seen);
+        expect(t, "codec.none.has", istr(a, p->hassearch), "0");
+        expect(t, "codec.none.status", ptstatus(a, p, "/codec"), "null");
+        plugsubmit(p, PJ_SEARCHENC, enc, 0, "web", 14);
+        ptrun(p, x, &seen);
+        expect(t, "codec.none.why", seen.why, "it exports no prospero_search_encode");
+        plugfree(p);
+    }
+
+    // brave: its request checks out, and its decode reads a large
+    // response's hits within the default fuel
+    {
+        Os     *os   = ptos;
+        Plugin *p    = ptload(os, x, {pt_brave, countof(pt_brave)}, "{}");
+        PtSeen  seen = {a};
+        ptrun(p, x, &seen);
+        expect(t, "brave.kinds", ptstatus(a, p, "/searches"), "[\"brave\"]");
+        plugsubmit(p, PJ_SEARCHENC,
+                   "{\"kind\":\"brave\",\"url\":\"https://api.search.brave.com\","
+                   "\"query\":\"zig arenas & more\",\"max\":50}", 0, "web", 1);
+        ptrun(p, x, &seen);
+        Str        key[] = {"key"};
+        WebCodecReq q = webcodecreq(a, x, seen.reply, seen.body,
+                                    "https://api.search.brave.com", {key, 1, 1});
+        expect(t, "brave.req.err", webshow(q.err), "(null)");
+        expect(t, "brave.req.url", q.url, "https://api.search.brave.com/res/v1/web/search"
+               "?q=zig%20arenas%20%26%20more&count=20");
+        expect(t, "brave.req.headers", q.headers,
+               "accept: application/json\r\nx-subscription-token: {{key}}\r\n");
+        expect(t, "brave.req.uses", istr(a, q.uses), "1");
+
+        // Twenty results of 9 KB each, and 50 KB of other members
+        Buf b(&x, 1<<18);
+        print(&b, "{\"type\":\"search\",\"videos\":{\"pad\":\"");
+        for (i32 i = 0; i < 50000; i++) {
+            putbyte(&b, 'v');
+        }
+        print(&b, "\"},\"web\":{\"type\":\"search\",\"results\":[");
+        for (i32 i = 0; i < 20; i++) {
+            print(&b, i ? Str(",{\"title\":\"<strong>Hit</strong> ") : Str("{\"title\":\"<strong>Hit</strong> "));
+            print(&b, (i64)i);
+            print(&b, "\",\"url\":\"https://h");
+            print(&b, (i64)i);
+            print(&b, ".example/\",\"page_age\":\"2026-01-02T00:00:00\",\"description\":\"");
+            for (i32 k = 0; k < 9000; k++) {
+                putbyte(&b, (u8)"abc <b>x</b> "[k%13]);
+            }
+            print(&b, "\"}");
+        }
+        print(&b, ",{\"title\":\"no url\"}]}}");
+        Str big = finish(&b);
+        i64 fuel = p->ranfuel;
+        plugsubmit(p, PJ_SEARCHDEC, "{\"kind\":\"brave\",\"status\":200}", 0, "web", 2, big);
+        ptrun(p, x, &seen);
+        fuel = p->ranfuel - fuel;
+        expect(t, "brave.dec.why", seen.why, "");
+        expect(t, "brave.dec.bytes", istr(a, big.len > 200000), "1");
+        expect(t, "brave.dec.fuel", istr(a, fuel < 5000000), "1");  // 4.5 M, of 10 M by default
+        WebHits h = webcodechits(a, seen.reply, 20);
+        expect(t, "brave.dec.err", webshow(h.err), "(null)");
+        expect(t, "brave.dec.hits", istr(a, h.hits.len), "20");
+        expect(t, "brave.dec.first", concat(a, concat(a, h.hits[0].title, "|"), h.hits[0].url),
+               "Hit 0|https://h0.example/");
+        expect(t, "brave.dec.date", h.hits[19].date, "2026-01-02T00:00:00");
+        expect(t, "brave.dec.excerpt", istr(a, startswith(h.hits[0].excerpt, "abc x abc x")), "1");
+
+        // Given max, as Prospero gives [web] results, it stops there
+        fuel = p->ranfuel;
+        plugsubmit(p, PJ_SEARCHDEC, "{\"kind\":\"brave\",\"status\":200,\"max\":3}",
+                   0, "web", 3, big);
+        ptrun(p, x, &seen);
+        fuel = p->ranfuel - fuel;
+        h = webcodechits(a, seen.reply, 20);
+        expect(t, "brave.max.hits", istr(a, h.hits.len), "3");
+        expect(t, "brave.max.fuel", istr(a, fuel < 1500000), "1");
+        plugfree(p);
     }
 }

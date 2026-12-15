@@ -5011,6 +5011,41 @@ def relay_search_serve(t):
             f"result {res}")
 
 
+@scenario
+def relay_search_plugin(t):
+    """An engine whose [web] search is a kind its brave plugin offers
+    offers searches, and runs a thin engine's, the plugin making the
+    request and reading the response, with its key put in there."""
+    key = "brave-key-relay-91d2"
+    plugdir = os.path.join(t.root, "plugins")
+    os.makedirs(plugdir, exist_ok=True)
+    module = os.path.join(plugdir, "brave.wasm")
+    shutil.copy(os.path.join(os.path.dirname(os.path.abspath(__file__)), "plugins",
+                             "brave.wasm"), module)
+    t.write_config(t.args.url, f"[web]\nsearch = brave\nkey = env:BRAVE_TEST_KEY\n"
+                               f"[plugin brave]\npath = {module}\n")
+    c = Client(t)
+    c.attach(env=dict(t.env, PROSPERO_TEST_WEB=t.args.url, BRAVE_TEST_KEY=key))
+    c.call("hello")
+    r = c.call("offer")
+    t.check(r["offer"].get("search") == 1, f"offered {r['offer']}")
+    sv = Served(t, c)
+    body = json.dumps({"query": f"widgets {t.nonce}"}).encode()
+    a = sv.call(body, path="search", endpoint="", keep=0)
+    d = sv.done(a)
+    t.check(d["err"] == "ok", f"searched: {d}")
+    res = json.loads(sv.text(a))
+    t.check(res["status"] == "ok" and res["searches"] == 1 and
+            "Widget docs" in res["text"] and "from Brave Search" in res["text"] and
+            "--- begin web content" in res["text"] and key not in res["text"],
+            f"result {res}")
+    with fake_provider.STATE.lock:
+        sent = [w for w in fake_provider.STATE.web if t.nonce in w["query"]]
+    t.check(len(sent) == 1 and
+            {k.lower(): v for k, v in sent[0]["headers"].items()}.get(
+                "x-subscription-token") == key, f"sent {sent}")
+
+
 def skillhome(t):
     """A home of the scenario's own, whose ~/.claude/skills the engine
     shares, rather than this machine's."""

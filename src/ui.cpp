@@ -17835,6 +17835,38 @@ static void plugreveal(Gui *g, Arena a)
     }
 }
 
+// The search kinds a plugin's manifest offers, as its page says, by
+// their labels, the one [web] search names in use: null for none.
+static Str plugoffers(Gui *g, Arena *a, Str name)
+{
+    Json *m     = cfgplugof(g, name);
+    b32   found = m && jsonint(jsonget(m, "found"), 0);
+    Json *kinds = jsonget(m, "searches");
+    if (!kinds->child) {
+        return {};
+    }
+    Str inuse = trim(cfgrowval(g, "web", "", "search"));
+    Buf k(a, 256);
+    print(&k, "It offers web search: ");
+    for (Json *e = kinds->child; e; e = e->next) {
+        Str kind  = jsonstr(jsonget(e, "kind"));
+        Str label = jsonstr(jsonget(e, "label"));
+        b32 used  = !found && kind==inuse;
+        print(&k, e==kinds->child ? Str{} : Str(", "));
+        if (label.len && !(label==kind)) {
+            print(&k, label);
+            print(&k, " (");
+            print(&k, kind);
+            print(&k, used ? Str(", in use)") : Str(")"));
+        } else {
+            print(&k, kind);
+            print(&k, used ? Str(" (in use)") : Str{});
+        }
+    }
+    print(&k, found ? Str(", once it is set up") : Str{});
+    return finish(&k);
+}
+
 // A plugin's page, above its settings: what its manifest says it is, its
 // state as the main engine has it (guiplugins asks while the page
 // shows), and what is wrong; for a module in the plugins folder that no
@@ -17865,6 +17897,12 @@ static void drawplugpage(Gui *g, Arena a, Str name)
         }
         ImGui::PushTextWrapPos(0);
         text(finish(&d));
+        ImGui::PopTextWrapPos();
+    }
+    Str offers = plugoffers(g, &a, name);
+    if (offers.len) {
+        ImGui::PushTextWrapPos(0);
+        text(offers);
         ImGui::PopTextWrapPos();
     }
 
@@ -18986,6 +19024,57 @@ static void drawlog(Gui *g)
     drawdoc(g, a, g->logdoc, "##log", "Log");
 }
 
+// What a plugin judges and codes, as the Plugins pane says it, with what
+// a call costs it, on average.
+static Str plugwhat(Arena *a, PlugRow *cur)
+{
+    Buf what(a, 256);
+    b32 codes  = cur->state=="on" && cur->codec && cur->searches.len;
+    b32 judges = cur->all || cur->tools.len || !codes;
+    if (cur->state != "on") {
+        print(&what, cur->state=="off" ? Str("Off: it judges no calls.")
+                                       : Str("Not working: the calls it would judge are asked about."));
+    } else if (cur->all) {
+        print(&what, "Judges every tool's calls");
+    } else if (cur->tools.len) {
+        print(&what, "Judges calls of ");
+        for (iz i = 0; i < cur->tools.len; i++) {
+            print(&what, i ? Str(", ") : Str{});
+            print(&what, cur->tools[i]);
+        }
+    } else if (judges) {
+        print(&what, "Judges no calls");
+    }
+    if (cur->state=="on" && judges) {
+        print(&what, " \xc2\xb7 ");
+        print(&what, cur->judged);
+        print(&what, " judged, ");
+        print(&what, cur->failed);
+        print(&what, " failed");
+    }
+    if (codes) {
+        print(&what, what.len ? Str(" \xc2\xb7 Offers web search (") : Str("Offers web search ("));
+        for (iz i = 0; i < cur->searches.len; i++) {
+            print(&what, i ? Str(", ") : Str{});
+            print(&what, cur->searches[i]);
+        }
+        print(&what, ") \xc2\xb7 ");
+        print(&what, cur->coded);
+        print(&what, cur->coded==1 ? Str(" call, ") : Str(" calls, "));
+        print(&what, cur->codedfailed);
+        print(&what, " failed");
+    }
+    if (cur->state=="on" && cur->ran>0) {
+        // What a call costs on the engine's machine, to set fuel by
+        print(&what, " \xc2\xb7 ");
+        printmfuel(&what, cur->fuel / cur->ran);
+        print(&what, " of fuel and ");
+        printms(&what, cur->busy / cur->ran);
+        print(&what, " a call, on average");
+    }
+    return finish(&what);
+}
+
 // The Plugins pane: the plugins of the shown session's engine (else the
 // main engine's), each with its state and what is wrong, and the log of
 // the one picked, its lines selectable and copied as the Log's are.
@@ -19040,36 +19129,8 @@ static void drawplugins(Gui *g)
     }
     ImGui::Separator();
 
-    Buf what(&a, 256);
-    if (cur->state != "on") {
-        print(&what, cur->state=="off" ? Str("Off: it judges no calls.")
-                                       : Str("Not working: the calls it would judge are asked about."));
-    } else if (cur->all) {
-        print(&what, "Judges every tool's calls");
-    } else if (cur->tools.len) {
-        print(&what, "Judges calls of ");
-        for (iz i = 0; i < cur->tools.len; i++) {
-            print(&what, i ? Str(", ") : Str{});
-            print(&what, cur->tools[i]);
-        }
-    } else {
-        print(&what, "Judges no calls");
-    }
-    if (cur->state == "on") {
-        print(&what, " \xc2\xb7 ");
-        print(&what, cur->judged);
-        print(&what, " judged, ");
-        print(&what, cur->failed);
-        print(&what, " failed");
-        if (cur->ran > 0) {
-            // What a call costs on the engine's machine, to set fuel by
-            print(&what, " \xc2\xb7 ");
-            printmfuel(&what, cur->fuel / cur->ran);
-            print(&what, " of fuel and ");
-            printms(&what, cur->busy / cur->ran);
-            print(&what, " a call, on average");
-        }
-    }
+    Str what = plugwhat(&a, cur);
+
     // What it does besides judging, and what its call waits for
     Buf more(&a, 256);
     for (iz i = 0; cur->state=="on" && i<cur->uses.len; i++) {
@@ -19097,7 +19158,7 @@ static void drawplugins(Gui *g)
     }
 
     ImGui::PushTextWrapPos(0);
-    ImGui::TextDisabled("%s", cstr0(&a, finish(&what)));
+    ImGui::TextDisabled("%s", cstr0(&a, what));
     if (more.len) {
         ImGui::TextDisabled("%s", cstr0(&a, finish(&more)));
         itemnamed(g, concat(&a, "plugin uses ", cur->name));

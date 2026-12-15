@@ -1112,6 +1112,10 @@ struct PlugRow {
     i64        recdropped;
     i64        recqueued;
     Str        waiting;   // what its call waits for: sleep, file, or none
+    Slice<Str> searches;  // the search kinds its manifest offers
+    b32        codec;     // whether it codes them, and its codec calls
+    i64        coded;
+    i64        codedfailed;
     i64        seq;       // its log's latest line
     Slice<Str> lines;     // "HH:MM:SS level text"
 };
@@ -7687,6 +7691,13 @@ static void onplugins(Gui *g, Json *j, b32 ok, Str err)
         r.recfailed  = jsonint(jsonget(rec, "failed"), 0);
         r.recdropped = jsonint(jsonget(rec, "dropped"), 0);
         r.recqueued  = jsonint(jsonget(rec, "queued"), 0);
+        for (Json *x = jsonget(k, "searches")->child; x; x = x->next) {
+            r.searches = push(m, r.searches, clone(m, jsonstr(x)));
+        }
+        Json *cc      = jsonget(k, "codec");
+        r.codec       = cc->type == JSON_OBJECT;
+        r.coded       = jsonint(jsonget(cc, "calls"), 0);
+        r.codedfailed = jsonint(jsonget(cc, "failed"), 0);
         r.seq     = jsonint(jsonget(k, "seq"), 0);
         Json *tc  = jsonget(k, "tool_calls");
         r.all     = tc->type != JSON_ARRAY;
@@ -17380,6 +17391,9 @@ enum : i32 {
     W_TASKLIVE,   // both task rows heard from their subagents at work (#156)
     W_PLUGIN,     // text "NAME|STATE|LINE": the Plugins pane's NAME is in
                   // STATE, with a log line containing LINE (empty: any)
+    W_PLUGTEXT,   // text "NAME|TEXT": TEXT within what the Plugins pane
+                  // says NAME does (plugwhat) or its page's search line
+                  // (plugoffers)
 };
 
 static Str waitnames[] = {
@@ -17411,9 +17425,9 @@ static Str waitnames[] = {
     "Files tabs of the remote attached or dropped",
     "a setting's value", "an external terminal", "the named item to settle",
     "the subagents' progress",
-    "a plugin's state",
+    "a plugin's state", "a plugin's line",
 };
-static_assert(countof(waitnames) == W_PLUGIN+1);
+static_assert(countof(waitnames) == W_PLUGTEXT+1);
 
 enum : i32 {
     KEY_CTRL  = 1,
@@ -24874,10 +24888,12 @@ static DriveOp termops[] = {
 
 // --plugins: the Plugins pane lists a plugin that judges calls, its log
 // lines, what it uses and its records, with a button to show its own
-// folder (not clicked), and one that failed to load, with its problem;
-// that one's Settings page says why too; and the working one asks about
-// a call, the ask card answered (tests/gui.py's [plugin asker] and
-// [plugin bad])
+// folder (not clicked), one that failed to load, with its problem, and
+// one that offers the web search kind [web] search names; the failed
+// one's Settings page says why too, and the search one's page says what
+// it offers; and the working one asks about a call, the ask card
+// answered (tests/gui.py's [plugin asker], [plugin bad] and [plugin
+// brave])
 static DriveOp pluginsops[] = {
     {OP_WAIT, W_ENGINE, 0, 0, 10000, ""},
     {OP_WAIT, W_CONFIG, 0, 0, 10000, ""},
@@ -24887,6 +24903,8 @@ static DriveOp pluginsops[] = {
     SHOWPANE("Plugins"),
     {OP_WAIT, W_PLUGIN, 0, 0, 10000, "asker|on|testplug: initialized"},
     {OP_WAIT, W_PLUGIN, 0, 0, 10000, "bad|failed|prospero.http_open"},
+    {OP_WAIT, W_PLUGIN, 0, 0, 10000, "brave|on|"},
+    {OP_WAIT, W_PLUGTEXT, 0, 0, 5000, "brave|Offers web search (brave) \xc2\xb7 0 calls, 0 failed"},
     {OP_WAIT, W_NAMED, 0, 0, 5000, "plugin bad"},
     {OP_CHECK, CHK_PLUGSEL, 0, 0, 0, "asker"},
     {OP_WAIT, W_NAMED, 0, 0, 5000, "plugin uses asker"},
@@ -24906,6 +24924,15 @@ static DriveOp pluginsops[] = {
     {OP_CHECK, CHK_PAGE, 0, 0, 0, "plugin bad"},
     {OP_WAIT, W_NAMED, 0, 0, 5000, "plugin state bad"},
     {OP_SHOT, 0, 0, 0, 300, "plugins-page"},
+    // The search one's page says what it offers, in use
+    {OP_SHOWPAGE, 0, 0, 0, 300, "plugin brave"},
+    {OP_MOVE, T_PAGEITEM, 0, 0, 100, "plugin brave"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_PAGE, 0, 0, 0, "plugin brave"},
+    {OP_WAIT, W_NAMED, 0, 0, 5000, "plugin state brave"},
+    {OP_WAIT, W_PLUGTEXT, 0, 0, 5000, "brave|It offers web search: Brave Search (brave, in use)"},
+    {OP_SHOT, 0, 0, 0, 300, "plugins-search"},
     // A call it asks about: the ask card, allowed, and the call runs
     {OP_NEWSESSION, 0, 0, 0, 0, ""},
     {OP_WAIT, W_SESSION, 0, 0, 10000, ""},
@@ -29164,6 +29191,16 @@ static b32 drivewaitdone(Gui *g)
             return !state.tail.len;
         }
         return 0;
+    }
+    case W_PLUGTEXT: {
+        Cut name = cut(g->ops[g->drivepc-1].text, '|');
+        for (iz i = 0; i < g->plugs.rows.len; i++) {
+            PlugRow *r = &g->plugs.rows[i];
+            if (r->name==name.head && find(plugwhat(&g->frame, r), name.tail)>=0) {
+                return 1;
+            }
+        }
+        return find(plugoffers(g, &g->frame, name.head), name.tail) >= 0;
     }
     case W_MCPSTATE: {
         u32 dot = 0;

@@ -676,6 +676,201 @@ static void testwebkeenable(Test *t)
         "(null)");
 }
 
+// A plugin's request checked against https://api.example.com, with the
+// secret key: method|url|headers (one line, ";" for CRLF)|uses|agent,
+// or the error.
+static Str webshowreq(Arena *a, Str reply, Str body = {})
+{
+    Str        key[]  = {"key"};
+    Slice<Str> names  = {key, 1, 1};
+    Str        base   = "https://api.example.com/v1/";
+    Arena       x = carve(a, 1<<20);  // scratch, apart from results in a
+    WebCodecReq r = webcodecreq(a, x, reply, body, base, names);
+    if (r.err.data) {
+        return concat(a, "error: ", r.err);
+    }
+    Buf b(a, 256);
+    print(&b, r.method);
+    putbyte(&b, '|');
+    print(&b, r.url);
+    putbyte(&b, '|');
+    for (iz i = 0; i < r.headers.len; i++) {
+        if (r.headers[i] == '\r') {
+            putbyte(&b, ';');
+            i++;
+        } else {
+            putbyte(&b, r.headers[i]);
+        }
+    }
+    putbyte(&b, '|');
+    print(&b, (i64)r.uses);
+    putbyte(&b, '|');
+    print(&b, (i64)r.agent);
+    if (r.body.data) {
+        putbyte(&b, '|');
+        print(&b, r.body);
+    }
+    return finish(&b);
+}
+
+static void testwebcodec(Test *t)
+{
+    Arena a = t->perm;
+    Arena x = carve(&a, 1<<20);  // scratch, apart from results in a
+
+    // Origins
+    expect(t, "websameorigin.port", istr(&a, websameorigin(
+        "https://api.example.com:443/x", "HTTPS://API.Example.com/")), "1");
+    expect(t, "websameorigin.http", istr(&a, websameorigin(
+        "http://api.example.com/", "https://api.example.com/")), "0");
+    expect(t, "websameorigin.otherport", istr(&a, websameorigin(
+        "http://127.0.0.1:8080/", "http://127.0.0.1:8081/")), "0");
+    expect(t, "websameorigin.v6", istr(&a, websameorigin(
+        "http://[::1]:8080/a", "http://[::1]:8080")), "1");
+    expect(t, "websameorigin.creds", istr(&a, websameorigin(
+        "https://user@api.example.com/", "https://api.example.com/")), "0");
+    expect(t, "websameorigin.host", istr(&a, websameorigin(
+        "https://api.example.com.evil.example/", "https://api.example.com/")), "0");
+    expect(t, "websameorigin.badport", istr(&a, websameorigin(
+        "https://api.example.com:+443/", "https://api.example.com/")), "0");
+
+    // Requests
+    expect(t, "webcodecreq.get", webshowreq(&a,
+        "{\"method\":\"GET\",\"url\":\"https://api.example.com/res/v1/web/search?q=a%20b&count=5\","
+        "\"headers\":{\"accept\":\"application/json\",\"x-subscription-token\":\" {{key}} \"},"
+        "\"timeout\":30000}"),
+        "GET|https://api.example.com/res/v1/web/search?q=a%20b&count=5|"
+        "accept: application/json;x-subscription-token: {{key}};|1|0");
+    expect(t, "webcodecreq.default", webshowreq(&a,
+        "{\"url\":\"https://api.example.com?k={{key}}&q=caf\xc3\xa9\"}"),
+        "GET|https://api.example.com/?k={{key}}&q=caf%C3%A9||1|0");
+    expect(t, "webcodecreq.post", webshowreq(&a,
+        "{\"method\":\"post\",\"url\":\"https://API.example.com:443/s\","
+        "\"headers\":{\"Content-Type\":\"application/json\",\"User-Agent\":\"x/1\"}}",
+        "{\"q\":\"{{key}}\"}"),
+        "POST|https://API.example.com:443/s|Content-Type: application/json;"
+        "User-Agent: x/1;|0|1|{\"q\":\"{{key}}\"}");
+
+    expect(t, "webcodecreq.notjson", webshowreq(&a, "GET /"),
+           "error: isn't a JSON object");
+    expect(t, "webcodecreq.method", webshowreq(&a,
+        "{\"method\":\"PUT\",\"url\":\"https://api.example.com/\"}"),
+        "error: has a method other than GET or POST");
+    expect(t, "webcodecreq.getbody", webshowreq(&a,
+        "{\"url\":\"https://api.example.com/\"}", "x"),
+        "error: is a GET with a body");
+    expect(t, "webcodecreq.nourl", webshowreq(&a, "{\"method\":\"GET\"}"),
+           "error: has no url");
+    expect(t, "webcodecreq.space", webshowreq(&a,
+        "{\"url\":\"https://api.example.com/a b\"}"), "error: has an invalid URL");
+    expect(t, "webcodecreq.fragment", webshowreq(&a,
+        "{\"url\":\"https://api.example.com/a#b\"}"), "error: has an invalid URL");
+    expect(t, "webcodecreq.origin", webshowreq(&a,
+        "{\"url\":\"https://evil.example/?k={{key}}\"}"),
+        "error: goes to another origin than https://api.example.com");
+    expect(t, "webcodecreq.scheme", webshowreq(&a,
+        "{\"url\":\"http://api.example.com/\"}"),
+        "error: goes to another origin than https://api.example.com");
+    expect(t, "webcodecreq.hostkey", webshowreq(&a,
+        "{\"url\":\"https://{{key}}.api.example.com/\"}"), "error: has an invalid URL");
+    expect(t, "webcodecreq.other", webshowreq(&a,
+        "{\"url\":\"https://api.example.com/?a={{other}}\"}"),
+        "error: names {{other}}, which isn't one of its secrets");
+    expect(t, "webcodecreq.lone", webshowreq(&a,
+        "{\"url\":\"https://api.example.com/?a={{key\"}"),
+        "error: names {{key, which isn't one of its secrets");
+    expect(t, "webcodecreq.headerother", webshowreq(&a,
+        "{\"url\":\"https://api.example.com/\",\"headers\":{\"a\":\"{{KEY}}\"}}"),
+        "error: names {{KEY}}, which isn't one of its secrets");
+    expect(t, "webcodecreq.host", webshowreq(&a,
+        "{\"url\":\"https://api.example.com/\",\"headers\":{\"Host\":\"evil.example\"}}"),
+        "error: sets Host, which is Prospero's to set");
+    expect(t, "webcodecreq.proxy", webshowreq(&a,
+        "{\"url\":\"https://api.example.com/\",\"headers\":{\"proxy-authorization\":\"x\"}}"),
+        "error: sets proxy-authorization, which is Prospero's to set");
+    expect(t, "webcodecreq.name", webshowreq(&a,
+        "{\"url\":\"https://api.example.com/\",\"headers\":{\"a b\":\"x\"}}"),
+        "error: has a header with an invalid name");
+    expect(t, "webcodecreq.crlf", webshowreq(&a,
+        "{\"url\":\"https://api.example.com/\",\"headers\":{\"a\":\"x\\r\\nHost: e\"}}"),
+        "error: has a header a with a control character");
+    expect(t, "webcodecreq.number", webshowreq(&a,
+        "{\"url\":\"https://api.example.com/\",\"headers\":{\"a\":1}}"),
+        "error: has a header a that isn't a string");
+    expect(t, "webcodecreq.headers", webshowreq(&a,
+        "{\"url\":\"https://api.example.com/\",\"headers\":[\"a: b\"]}"),
+        "error: has headers that aren't an object");
+    {
+        Buf b(&a, 1<<12);
+        print(&b, "{\"url\":\"https://api.example.com/\",\"headers\":{");
+        for (i32 i = 0; i < 65; i++) {
+            print(&b, i ? Str(",\"h") : Str("\"h"));
+            print(&b, (i64)i);
+            print(&b, "\":\"v\"");
+        }
+        print(&b, "}}");
+        expect(t, "webcodecreq.many", webshowreq(&a, finish(&b)),
+               "error: has more than 64 headers");
+    }
+
+    // Filling and redacting
+    Str        key[]  = {"key", "other"};
+    Str        val[]  = {"s3cr3t k/y+0123", "unused"};
+    Slice<Str> names  = {key, 2, 2};
+    Slice<Str> values = {val, 2, 2};
+    expect(t, "webfill.url", webfill(&a,
+        "https://h/?k={{key}}&x={{nope}}&y={{key", names, values, 1),
+        "https://h/?k=s3cr3t%20k%2Fy%2B0123&x={{nope}}&y={{key");
+    expect(t, "webfill.header", webfill(&a,
+        "x-token: {{key}}\r\nx: {{key}}{{key}}\r\n", names, values, 0),
+        "x-token: s3cr3t k/y+0123\r\nx: s3cr3t k/y+0123s3cr3t k/y+0123\r\n");
+    expect(t, "webfill.none", webfill(&a, "plain", names, values, 1), "plain");
+
+    expect(t, "webredact", webredact(&a,
+        "bad key s3cr3t k/y+0123 or s3cr3t%20k%2Fy%2B0123!", values),
+        "bad key [secret] or [secret]!");
+    Str same = "nothing here";
+    expect(t, "webredact.same", istr(&a, webredact(&a, same, values).data == same.data), "1");
+    Str shortv[] = {"abc"};
+    expect(t, "webredact.short", webredact(&a, "abc abc", {shortv, 1, 1}), "abc abc");
+
+    // Hits
+    WebHits h = webcodechits(&a,
+        "{\"hits\":[{\"url\":\"https://a.example/x\",\"title\":\"A\\u200b title\","
+        "\"date\":\"2 days ago\",\"excerpt\":\"Some   text\"},"
+        "{\"url\":\"https://a.example/x\",\"title\":\"dup\"},"
+        "{\"title\":\"no url\"},{\"url\":\"file:///etc/passwd\"},"
+        "{\"url\":\"https://b.example/\"}],\"note\":\"partial\\nresults\"}", 10);
+    expect(t, "webcodechits", webshowhits(&a, &h),
+        "A title|https://a.example/x|2 days ago|Some text\n"
+        "|https://b.example/||");
+    expect(t, "webcodechits.note", webshow(h.note), "partial results");
+    expect(t, "webcodechits.err", webshow(h.err), "(null)");
+    h = webcodechits(&a, "{\"hits\":[{\"url\":\"https://a.example/\"},"
+                         "{\"url\":\"https://b.example/\"}]}", 1);
+    expect(t, "webcodechits.max", istr(&a, h.hits.len), "1");
+    h = webcodechits(&a, "{\"results\":[]}", 10);
+    expect(t, "webcodechits.nohits", webshow(h.err), "replied without a hits array");
+
+    // Failed responses
+    expect(t, "weberrmsg.brave", webshow(weberrmsg(&a, x,
+        "{\"type\":\"ErrorResponse\",\"error\":{\"id\":\"x\",\"status\":422,"
+        "\"code\":\"VALIDATION\",\"detail\":\"Unable to validate\\nrequest\"}}")),
+        "Unable to validate request");
+    expect(t, "weberrmsg.message", webshow(weberrmsg(&a, x,
+        "{\"message\":\"Bad key\",\"error\":\"x\"}")), "Bad key");
+    expect(t, "weberrmsg.error", webshow(weberrmsg(&a, x, "{\"error\":\"Rate limited\"}")),
+           "Rate limited");
+    expect(t, "weberrmsg.detail", webshow(weberrmsg(&a, x,
+        "{\"detail\":[{\"msg\":\"x\"}],\"error\":{\"message\":\"Nested\"}}")), "Nested");
+    expect(t, "weberrmsg.none", webshow(weberrmsg(&a, x, "{\"status\":500}")), "(null)");
+    expect(t, "weberrmsg.text", webshow(weberrmsg(&a, x, "  Quota exceeded\nmore\n")),
+           "Quota exceeded");
+    expect(t, "weberrmsg.html", webshow(weberrmsg(&a, x,
+        "<html><title>502</title></html>")), "(null)");
+    expect(t, "weberrmsg.empty", webshow(weberrmsg(&a, x, "")), "(null)");
+}
+
 static void testwebanthropic(Test *t)
 {
     Arena a = t->perm;
@@ -970,6 +1165,7 @@ static void test_web(Test *t)
     testwebsearxng(t);
     testwebexa(t);
     testwebkeenable(t);
+    testwebcodec(t);
     testwebanthropic(t);
     testwebtext(t);
 }

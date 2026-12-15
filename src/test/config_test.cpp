@@ -1163,6 +1163,121 @@ static void testcfgplugins(Test *t)
     }
 }
 
+// Plugins' search kinds, read from their manifests and offered by the
+// user's own sections alone: a kind no built-in service has, once, with
+// key alone of secrets, else warned of at its section; [web] search
+// naming one that no plugin offers, or two do, or that has no url,
+// warned of too; config.get lists the offered kinds among [web]
+// search's choices, the first offer of each, and with their plugins.
+static void testcfgsearches(Test *t)
+{
+    Arena  a = t->perm;
+    CfgEnv v = newcfgenv(&a);
+    Str b = "{\"searches\": [{\"kind\": \"brave\", \"label\": \"Brave Search\","
+            "\"url\": \"https://api.search.brave.com\", \"secrets\": [\"key\"]},"
+            "{\"kind\": \"exa\"}, {\"kind\": \"Bad Kind\"},"
+            "{\"kind\": \"nourl\"}, {\"kind\": \"brave\"}]}";
+    Str o = "{\"searches\": [{\"kind\": \"brave\", \"url\": \"https://else.example\"},"
+            "{\"kind\": \"odd\", \"url\": \"ftp://x\"},"
+            "{\"kind\": \"two\", \"secrets\": [\"token\", \"key\"]}]}";
+    os_mkdirs(v.os, a, "/c/plugins");
+    os_write(v.os, v.scratch, "/c/plugins/b.wasm", wasmwith(&a, b, 0));
+    os_write(v.os, v.scratch, "/c/plugins/o.wasm", wasmwith(&a, o, 0));
+    os_write(v.os, v.scratch, "/c/plugins/f.wasm",
+             wasmwith(&a, "{\"searches\": [{\"kind\": \"found\"}]}", 0));
+    os_write(v.os, a, "/c/prospero.ini", "[web]\nsearch = brave\n[plugin b]\n[plugin o]\n");
+    Config *c = newconfig(v.os, &a, v.scratch, "/c/prospero.ini", 0);
+
+    Buf got(&a, 512);
+    for (iz i = 0; i < c->plugs.len; i++) {
+        CfgPlug *p = &c->plugs[i];
+        for (iz j = 0; j < p->searches.len; j++) {
+            CfgSearch *s = &p->searches[j];
+            print(&got, p->name);
+            print(&got, ":");
+            print(&got, s->kind);
+            print(&got, "|");
+            print(&got, s->label);
+            print(&got, "|");
+            print(&got, s->url);
+            print(&got, s->key ? Str("|key\n") : Str("\n"));
+        }
+    }
+    expect(t, "search.read", finish(&got),
+           "b:brave|Brave Search|https://api.search.brave.com|key\n"
+           "b:nourl|nourl|\n"
+           "o:brave|brave|https://else.example\n"
+           "o:two|two||key\n"
+           "f:found|found|\n");
+    CfgKindOf k = cfgsearchkind(c, "brave");
+    expect(t, "search.kind", k.plug ? k.plug->name : Str("(none)"), "b");
+    expect(t, "search.also", k.also ? k.also->name : Str("(none)"), "o");
+    expect(t, "search.found", istr(&a, cfgsearchkind(c, "found").plug != 0), "0");
+    Str diags = inidiags(&a, c->ini);
+    expect(t, "search.diag.b", istr(&a, find(diags, "/c/prospero.ini:3:1: warning: its manifest "
+           "offers a search kind that can't be used: exa") >= 0), "1");
+    expect(t, "search.diag.o", istr(&a, find(diags, "/c/prospero.ini:4:1: warning: its manifest "
+           "offers the search kind odd with a url that isn't http or https, so it is "
+           "ignored") >= 0), "1");
+    expect(t, "search.diag.two", istr(&a, find(diags, "/c/prospero.ini:2:10: warning: the "
+           "plugins b and o both offer this search kind: b's is used") >= 0), "1");
+
+    // config.get: the kinds among [web] search's choices, and with their plugins
+    Buf     out(&a, 1<<16);
+    JsonOut w = {&out};
+    putobject(&w);
+    putcfg(&w, c);
+    putend(&w);
+    Json *j = jsonparse(&a, finish(&out)).root;
+    Buf   choices(&a, 256);
+    for (Json *r = jsonget(j, "schema")->child; r; r = r->next) {
+        if (jsonstr(jsonget(r, "kind"))=="web" && jsonstr(jsonget(r, "key"))=="search") {
+            for (Json *ch = jsonget(r, "choices")->child; ch; ch = ch->next) {
+                print(&choices, jsonstr(ch));
+                print(&choices, " ");
+            }
+        }
+    }
+    expect(t, "search.choices", finish(&choices),
+           "none searxng exa keenable anthropic brave nourl two ");
+    Buf listed(&a, 256);
+    for (Json *m = jsonget(j, "plugins")->child; m; m = m->next) {
+        for (Json *s = jsonget(m, "searches")->child; s; s = s->next) {
+            print(&listed, jsonstr(jsonget(m, "name")));
+            print(&listed, ":");
+            print(&listed, jsonstr(jsonget(s, "label")));
+            print(&listed, " ");
+        }
+    }
+    expect(t, "search.listed", finish(&listed), "b:Brave Search b:nourl o:brave o:two f:found ");
+    cfgfree(c);
+
+    static struct { Str ini, want; } webs[] = {
+        {"[web]\nsearch = nourl\n[plugin b]\n",
+         "/c/w.ini:2:10: warning: the search kind nourl has no url of its own: set [web] url"},
+        {"[web]\nsearch = nourl\nurl = http://localhost:8888/\n[plugin b]\n", ""},
+        {"[web]\nsearch = found\n",
+         "/c/w.ini:2:10: warning: no plugin of yours offers the search kind found, so "
+         "web_search is off"},
+        {"[web]\nsearch = searxng\nurl = http://localhost:8888/\n[plugin b]\n", ""},
+        {"[web]\nsearch = brave\n[plugin b]\n", ""},
+    };
+    for (iz i = 0; i < countof(webs); i++) {
+        os_write(v.os, a, "/c/w.ini", webs[i].ini);
+        Config *w2 = newconfig(v.os, &a, v.scratch, "/c/w.ini", 0);
+        Str     d  = inidiags(&a, w2->ini);
+        Str     ln = {};
+        for (Str rest = d; rest.len;) {
+            Cut l = cut(rest, '\n');
+            rest  = l.tail;
+            b32 web = find(l.head, "search kind")>=0 && find(l.head, "manifest")<0;
+            ln = web ? l.head : ln;  // b's manifest's aside
+        }
+        expect(t, concat(&a, "search.web.", istr(&a, i)), ln, webs[i].want);
+        cfgfree(w2);
+    }
+}
+
 static void testcfgpoll(Test *t)
 {
     Arena  a = t->perm;
@@ -3336,6 +3451,7 @@ static void test_config(Test *t)
     testcfgset(t);
     testcfgfirstkey(t);
     testcfgplugins(t);
+    testcfgsearches(t);
     testcfgdelete(t);
     testcfgpoll(t);
     testcfgjson(t);

@@ -6,7 +6,9 @@
     "mode": {
       "type": "enum",
       "choices": ["pass", "allow", "deny", "ask", "spin", "trap", "slow", "initfail",
-                  "sleep", "sleepy", "fs", "records", "finiwait"],
+                  "sleep", "sleepy", "fs", "records", "finiwait", "searchdecline",
+                  "searchorigin", "searchother", "searchsleep", "searchtrap",
+                  "searchjunk"],
       "default": "pass",
       "description": "What it does with each call."
     },
@@ -15,5 +17,9 @@
       "default": "1000000",
       "description": "How long slow computes."
     }
-  }
+  },
+  "searches": [
+    {"kind": "testsearch", "label": "Test Search",
+     "url": "https://search.test.example", "secrets": ["key"]}
+  ]
 }

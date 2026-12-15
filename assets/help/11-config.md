@@ -225,7 +225,8 @@ and are asked to test their work, which a small model needs.
 
 A plugin is a WebAssembly module, named by a `[plugin NAME]` section of
 your own prospero.ini, that judges the agent's tool calls before they
-run, or watches what the sessions do. It may let a call run, refuse it
+run, watches what the sessions do, or offers a web search service that
+`[web] search` may name (Web search). It may let a call run, refuse it
 with a reply the agent reads (as a hint to search an index instead of
 grepping a huge tree), ask you about it, or allow it, answering the
 asks the call raises (never for a path you denied or a configuration
@@ -253,8 +254,9 @@ record its manifest names, after the judgments waiting; past 1024
 waiting, they are dropped and counted. A plugin whose new
 module doesn't load keeps judging with the one it had, and says so;
 Reload loads its module again. View → Plugins shows each plugin's state
-and its log, what it uses, its records, and a button to show its
-folder, and the agent's writes in the plugins folder ask, as
+and its log, what it judges, the searches it offers and its calls for
+them, what it uses, its records, and a button to show its folder, and
+the agent's writes in the plugins folder ask, as
 writes to prospero.ini do. The plugin ABI and examples are in the
 source's `plugins` folder.
 

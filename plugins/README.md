@@ -119,8 +119,13 @@ As a project of its own, this directory builds the three examples:
 project, it builds them only if that option is on. Installing them puts
 all three into the plugins folder, each to be set up in Settings.
 
-Two of them work in this version of Prospero: `nogrep`, and `audit`,
-which writes `audit.jsonl` in its own folder, `plugins/data/audit` in
-the state directory. `brave`, a codec that makes web searches into
-requests to Brave's API and reads their results, loads, but this
-version doesn't call codecs yet.
+All three work in this version of Prospero: `nogrep`; `audit`, which
+writes `audit.jsonl` in its own folder, `plugins/data/audit` in the
+state directory; and `brave`, a codec that makes web searches into
+requests to Brave's Search API and reads their results, while
+Prospero sends them, with the API key the plugin never sees. Set it
+up, turn it on, and name its search kind with the key:
+
+    [web]
+    search = brave
+    key    = env:BRAVE_API_KEY

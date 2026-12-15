@@ -24,6 +24,14 @@ it on.
   endpoint and `claude-haiku-5-5`. Each search costs that model's
   tokens and Anthropic's price per search ($0.01), which the session's
   cost in Info counts.
+- a kind that one of your plugins offers, such as `brave`, for Brave's
+  Search API, from the plugin of that name (Configuration, Plugins).
+  The plugin makes each request and reads the results, while Prospero
+  sends it, putting in `key` where the request asks for it: the
+  plugin never sees the key, and it goes only to the service's own
+  site. A plugin's page in Settings says which kinds it offers, and
+  the Settings list for `search` has them. While the plugin is off or
+  not working, searches fail saying why.
 
 For example:
 

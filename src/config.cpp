@@ -681,14 +681,17 @@ static CfgKey cfgschema[] = {
     {"web", "search", CFG_ENUM, "none", {}, "none searxng exa keenable anthropic", "web",
      "The service web_search uses: none (no web_search), searxng (an "
      "instance at url), exa (Exa's MCP endpoint, which needs no key), "
-     "keenable (Keenable's search API, which needs no key) or "
-     "anthropic (a model of an anthropic endpoint searches, as model says)"},
+     "keenable (Keenable's search API, which needs no key), "
+     "anthropic (a model of an anthropic endpoint searches, as model says), "
+     "or a search kind that one of your plugins offers"},
     {"web", "url", CFG_URL, "", {}, {}, "web",
      "For searxng: the instance's URL, with json among the formats in its "
-     "settings.yml (search: formats)"},
+     "settings.yml (search: formats); for a plugin's kind, where its "
+     "requests go in place of the URL its manifest gives"},
     {"web", "key", CFG_SECRET, "", {}, {}, "web",
      "For exa or keenable: an API key, as env:NAME or file:PATH, for "
-     "more searches than the service allows without one"},
+     "more searches than the service allows without one; for a plugin's "
+     "kind, the key its requests name as {{key}}"},
     {"web", "model", CFG_STRING, "", {}, {}, "web",
      "For anthropic: the model that searches, ENDPOINT/MODEL at an "
      "endpoint of kind anthropic, by default claude-haiku-5-5 at the "
@@ -1213,6 +1216,14 @@ struct CfgPlugSet {
     Slice<Str> choices;  // an enum's
 };
 
+// A search kind a plugin's manifest offers ([web] search = KIND).
+struct CfgSearch {
+    Str  kind;
+    Str  label;   // as the service is named, the kind's own without one
+    Str  url;     // the default, which [web] url replaces; null for none
+    b32  key;     // its requests may name {{key}}, [web] key
+};
+
 // A plugin's module: a [plugin NAME]'s of the user's file, or one in the
 // plugins folder that no section names (found), with what its manifest
 // says of it, read without running it.
@@ -1223,6 +1234,8 @@ struct CfgPlug {
     Str               desc;      // the manifest's description
     Str               version;
     Slice<CfgPlugSet> settings;
+    Slice<CfgSearch>  searches;
+    Str               searchbad; // what of its searches is ignored, if any
     Str               problem;   // why its manifest is unread, if so
     Stat              read;      // its file as it was when read
 };
@@ -1684,6 +1697,18 @@ static CfgColor cfgcolor(Str v)
     return c;
 }
 
+// Whether v can be a plugin's search kind: a word of lowercase letters,
+// digits, '-' and '_', 32 bytes at most.
+static b32 cfgsearchword(Str v)
+{
+    b32 ok = v.len>0 && v.len<=32;
+    for (iz i = 0; ok && i<v.len; i++) {
+        u8 c = v[i];
+        ok = (c>='a' && c<='z') || digit(c) || c=='-' || c=='_';
+    }
+    return ok;
+}
+
 static i32 cfgjudge(CfgKey *k, Str v, b32 shared)
 {
     v = trim(v);
@@ -1713,6 +1738,8 @@ static i32 cfgjudge(CfgKey *k, Str v, b32 shared)
         return priceparse(v, &p) ? CFG_OK : CFG_BAD;
     } else if (k->kind=="ui" && k->key=="theme") {
         return CFG_OK;  // or a [theme NAME], which cfgvalidate checks
+    } else if (k->kind=="web" && k->key=="search" && cfgsearchword(v)) {
+        return CFG_OK;  // or a plugin's kind, which cfgsearchcheck checks
     } else if (k->kind=="command" && k->key=="program") {
         return cfgprogram(v) ? CFG_OK : CFG_BAD;
     }
@@ -2743,6 +2770,53 @@ static CfgManifest cfgmanifest(Os *os, Arena *a, Arena scratch, Str path)
     return r;
 }
 
+// The searches a manifest offers, into p: each kind a word that no
+// built-in service has, with a label, an http or https url, and key
+// alone of secrets. What is ignored is said in searchbad, the first.
+static void cfgplugsearches(Arena *a, Json *root, CfgPlug *p)
+{
+    Str builtin = cfgkey("web", "search")->choices;
+    for (Json *k = jsonget(root, "searches")->child; k; k = k->next) {
+        CfgSearch cs   = {};
+        Str       kind = jsonstr(jsonget(k, "kind"));
+        Str       url  = trim(jsonstr(jsonget(k, "url")));
+        Str       show = webline(a, kind, 64, 0);
+        Str       bad  = {};
+        b32       dup  = 0;
+        for (iz i = 0; i < p->searches.len; i++) {
+            dup |= p->searches[i].kind == kind;
+        }
+        b32 skip = !cfgsearchword(kind) || cfghasword(builtin, kind) || dup ||
+                   (url.len && !weborigin(url).ok);
+        if (!kind.len) {
+            bad = "a search without a kind";
+        } else if (!cfgsearchword(kind) || cfghasword(builtin, kind) || dup) {
+            bad = concat(a, "a search kind that can't be used: ", show);
+        } else if (url.len && !weborigin(url).ok) {
+            bad = concat(a, concat(a, "the search kind ", show),
+                         Str(" with a url that isn't http or https, so it is ignored"));
+        }
+        for (Json *n = jsonget(k, "secrets")->child; n; n = n->next) {
+            Str name = jsonstr(n);
+            cs.key |= name == "key";
+            if (!(name == "key") && !bad.len) {
+                bad = concat(a, concat(a, "the search kind ", show),
+                             concat(a, " with a secret other than key, which no setting "
+                                       "fills: ", webline(a, name, 64, 0)));
+            }
+        }
+        p->searchbad = p->searchbad.len ? p->searchbad : bad;
+        if (skip) {
+            continue;
+        }
+        cs.kind  = clone(a, kind);
+        cs.label = webline(a, jsonstr(jsonget(k, "label")), 64, 0);
+        cs.label = cs.label.len ? cs.label : cs.kind;
+        cs.url   = url.len ? clone(a, url) : Str{};
+        p->searches = push(a, p->searches, cs);
+    }
+}
+
 // What a module's manifest says of its plugin, into p.
 static void cfgplugread(Config *c, Arena *a, Arena scratch, CfgPlug *p)
 {
@@ -2762,6 +2836,7 @@ static void cfgplugread(Config *c, Arena *a, Arena scratch, CfgPlug *p)
     }
     p->desc    = clone(a, jsonstr(jsonget(root, "description")));
     p->version = clone(a, jsonstr(jsonget(root, "version")));
+    cfgplugsearches(a, root, p);
     static Str const types[] = {"string", "bool", "int", "number", "enum", "paths"};
     for (Json *k = jsonget(root, "settings")->child; k; k = k->next) {
         // A key an INI file can hold, as written there
@@ -2824,6 +2899,39 @@ static CfgPlug *cfgplug(Config *c, Str name)
     }
     return 0;
 }
+
+// A search kind's plugin and its offer: the first [plugin NAME] of the
+// user's own file whose manifest offers it, in plugs. Null plug if none.
+struct CfgKindOf {
+    CfgPlug   *plug;
+    CfgSearch *search;
+    CfgPlug   *also;    // a later one offering it too, ignored
+};
+
+static CfgKindOf cfgkindin(Slice<CfgPlug> plugs, Str kind)
+{
+    CfgKindOf r = {};
+    for (iz i = 0; kind.len && i<plugs.len; i++) {
+        CfgPlug *p = &plugs[i];
+        for (iz j = 0; !p->found && j<p->searches.len; j++) {
+            if (!(p->searches[j].kind == kind)) {
+                continue;
+            } else if (r.plug) {
+                r.also = r.also ? r.also : p;
+            } else {
+                r.plug   = p;
+                r.search = &p->searches[j];
+            }
+        }
+    }
+    return r;
+}
+
+static CfgKindOf cfgsearchkind(Config *c, Str kind)
+{
+    return cfgkindin(c->plugs, kind);
+}
+
 
 // The paths of a paths value (CFG_PATHS), with a leading ~ replaced by
 // the home directory when one is known, in perm.
@@ -4392,6 +4500,49 @@ static void cfgload(Config *c, Arena scratch)
     }
 }
 
+// [web] search checked against the plugins' kinds, once their manifests
+// are read, and what of a plugin's searches is ignored, at its header.
+static void cfgsearchcheck(Ini *ini, Arena *perm, IniFile *user, Slice<CfgPlug> plugs)
+{
+    for (iz j = 0; user && j<plugs.len; j++) {
+        CfgPlug *p = &plugs[j];
+        IniLine *l = 0;
+        for (iz i = 0; !p->found && p->searchbad.len && !l && i<user->lines.len; i++) {
+            IniSection *s = user->lines[i].type==INI_SECTION ? user->lines[i].section : 0;
+            l = s && s->kind=="plugin" && s->name==p->name ? &user->lines[i] : 0;
+        }
+        if (l) {
+            cfgreport(ini, perm, user, l, INI_WARNING, 0, cfgmuted(user) ? Str{} :
+                      concat(perm, "its manifest offers ", p->searchbad));
+        }
+    }
+
+    IniEntry *e = inilookup(ini, "web", "", "search");
+    Str       v = e ? trim(e->value) : Str{};
+    if (!v.len || cfghasword(cfgkey("web", "search")->choices, v) || !cfgsearchword(v)) {
+        return;
+    }
+    IniEntry *u   = inilookup(ini, "web", "", "url");
+    CfgKindOf k   = cfgkindin(plugs, v);
+    Str       msg = {};
+    if (!k.plug) {
+        msg = concat(perm, concat(perm, "no plugin of yours offers the search kind ", v),
+                     Str(", so web_search is off"));
+    } else if (k.also) {
+        msg = concat(perm, concat(perm, concat(perm, "the plugins ", k.plug->name),
+                                  concat(perm, " and ", k.also->name)),
+                     concat(perm, " both offer this search kind: ", k.plug->name));
+        msg = concat(perm, msg, "'s is used");
+    } else if (!k.search->url.len && !(u && trim(u->value).len)) {
+        msg = concat(perm, concat(perm, "the search kind ", v),
+                     Str(" has no url of its own: set [web] url"));
+    }
+    if (msg.len) {
+        cfgreport(ini, perm, e->file, e->line, INI_WARNING, e->line->valbeg,
+                  cfgmuted(e->file) ? Str{} : msg);
+    }
+}
+
 static b32 cfgloadini(Config *c, Arena scratch, Arena *a, Ini *ini, i32 nlayer)
 {
     i32      next = c->cur ^ 1;
@@ -4513,6 +4664,7 @@ static b32 cfgloadini(Config *c, Arena scratch, Arena *a, Ini *ini, i32 nlayer)
             plugs   = push(a, plugs, p);
         }
     }
+    cfgsearchcheck(ini, a, user, plugs);
 
     c->cur    = next;
     c->ini    = ini;
@@ -5189,6 +5341,14 @@ static void putcfg(JsonOut *w, Config *c)
                 putstr(w, word);
             }
         }
+        for (iz j = 0; k->kind=="web" && k->key=="search" && j<c->plugs.len; j++) {
+            CfgPlug *p = &c->plugs[j];
+            for (iz n = 0; !p->found && n<p->searches.len; n++) {
+                if (cfgsearchkind(c, p->searches[n].kind).search == &p->searches[n]) {
+                    putstr(w, p->searches[n].kind);  // the first offer of each
+                }
+            }
+        }
         putend(w);
         putstrkey(w, "group", k->group);
         putstrkey(w, "desc", k->desc);
@@ -5209,6 +5369,15 @@ static void putcfg(JsonOut *w, Config *c)
         putstrkey(w, "desc", p->desc);
         putstrkey(w, "version", p->version);
         putstrkey(w, "problem", p->problem);
+        putkey(w, "searches");
+        putarray(w);
+        for (iz j = 0; j < p->searches.len; j++) {
+            putobject(w);
+            putstrkey(w, "kind", p->searches[j].kind);
+            putstrkey(w, "label", p->searches[j].label);
+            putend(w);
+        }
+        putend(w);
         putend(w);
     }
     putend(w);

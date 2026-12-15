@@ -1505,7 +1505,7 @@ static void relaysearch(Engine *e, Arena scratch, RelayServe *v)
     if (w->service == WEBS_ANTHROPIC) {
         why = webanthropicep(e, &w->arena, &w->ep, &w->model);
     }
-    why = why.len ? why : websend(e, w, &scratch);
+    why = why.len ? why : websearchbegin(e, w, &scratch);
     if (why.len) {
         relayfinish(v, "connect", why);  // before its arena goes
         webfree(e, w);
@@ -1517,6 +1517,17 @@ static void relaysearch(Engine *e, Arena scratch, RelayServe *v)
 
 // A relayed web call's id, which its endpoint may route and cache by.
 static Str relaysession(WebRun *w) { return w->v ? w->v->session : Str{}; }
+
+// The search served whose plugin's codec call this is (webbyjob).
+static WebRun *relaywebbyjob(Engine *e, i64 job)
+{
+    for (RelayServe *v = e->relay ? e->relay->serves : 0; v; v = v->next) {
+        if (v->web && v->web->job==job) {
+            return v->web;
+        }
+    }
+    return 0;
+}
 
 // A thin engine's page read: the URL, if web_fetch here would read it,
 // as GET as a session's, its response going back as it comes, for the
@@ -2118,7 +2129,7 @@ static void relaytick(Engine *e, Arena scratch)
         }
         if (v->web && now>=v->webby) {
             Str text = concat(&scratch, concat(&scratch, "Timed out: ",
-                              webservices[v->web->service]), " did not answer in time.");
+                              webwaited(&scratch, v->web)), " did not answer in time.");
             relaysearched(e, scratch, v, "timeout", text, 1);
         }
         if (!r->held || v->far) {
@@ -2293,8 +2304,8 @@ static void relayofferput(Engine *e, JsonOut *w, Arena scratch, Str own, HostLin
     }
     Str dep = trim(cfgget(cfg, "", "", "endpoint", 0));
     Str dmo = trim(cfgget(cfg, "", "", "model", 0));
-    Str web = trim(cfgget(cfg, "web", "", "search", 0));
-    putintkey(w, "search", web.len && !(web=="none"));
+    i32 web = websearchservice(e);
+    putintkey(w, "search", web!=WEBS_NONE && web!=WEBS_RELAY);
     putintkey(w, "fetch", cfgwebfetch(cfg));
     // A thin engine with none of its own takes it, but in a container,
     // its own boundary, it does not (the window strips it for its own)

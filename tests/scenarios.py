@@ -18929,6 +18929,155 @@ def web_keenable_key(t):
             "the key in no record")
 
 
+# Search kinds that plugins offer (src/plugin.cpp's codecs): the brave
+# example, and testplug's testsearch
+
+BRAVE_KEY = "brave-key-0d4c51b2"
+
+
+def lower(headers):
+    return {k.lower(): v for k, v in headers.items()}
+
+
+@scenario(bound=20)
+def web_plugin(t):
+    """[web] search = brave, a kind the brave plugin offers: its request
+    made by the plugin and sent by Prospero with [web] key put in, in a
+    header alone, and in no record nor the plugin's log; [web] results
+    hits shown from Brave Search, which web_fetch may read; a 429
+    retried once; a refusal's message reported with the key taken out,
+    its body in the plugin's log."""
+    plugin(t, "brave", "brave")
+    webconf(t, search="brave", url=None, key="env:BRAVE_TEST_KEY", ask="false", results=3)
+    r = t.run(env=webenv(t, BRAVE_TEST_KEY=BRAVE_KEY))
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    ends = r.all("tool.end")
+    t.check([e["status"] for e in ends] == ["ok", "ok", "error", "ok"],
+            f"statuses {[(e['status'], e['text'][:100]) for e in ends]}")
+    if len(ends) == 4:
+        m = FENCE.search(ends[0]["text"])
+        body = m.group(2) if m else ""
+        t.check("from Brave Search" in ends[0]["text"] and
+                f"https://docs.example.com/{t.nonce}/page" in body and
+                "42 rpm" in body and "<strong>" not in body and
+                f"https://forum.example.org/{t.nonce}/next" in body and
+                f"https://extra.example.com/{t.nonce}/0" in body and
+                f"https://extra.example.com/{t.nonce}/1" not in body,
+                f"results {ends[0]['text']}")
+        t.check("Widget docs" in ends[1]["text"], f"retried {ends[1]['text']}")
+        t.check(ends[2]["text"] == "Not done: Brave Search answered HTTP 422: Unable to "
+                                   "validate the query for token [secret].",
+                f"refused {ends[2]['text']}")
+    reqs = webreqs(t, "/res/v1/web/search")
+    busy = [w for w in reqs if "busy" in w["query"]]
+    t.check(len(reqs) == 4 and len(busy) == 2, f"requests {[w['query'] for w in reqs]}")
+    t.check(all(w["method"] == "GET" and
+                lower(w["headers"]).get("x-subscription-token") == BRAVE_KEY and
+                BRAVE_KEY not in w["path"] + w["query"] and
+                "count=3" in w["query"].split("&") and
+                lower(w["headers"]).get("accept") == "application/json" and
+                lower(w["headers"]).get("accept-encoding") == "identity" and
+                lower(w["headers"]).get("user-agent", "").startswith("prospero/")
+                for w in reqs), f"the requests {[(w['query'], w['headers']) for w in reqs]}")
+    sid, _ = r.sessions()
+    events = t.host.read(t.host.join(t.state, "sessions", sid, "events.jsonl")) or ""
+    log = pluglog(t, "brave")
+    t.check(BRAVE_KEY not in json.dumps(r.events) and BRAVE_KEY not in r.stderr and
+            BRAVE_KEY not in events and BRAVE_KEY not in log, "the key in no record")
+    t.check("search: Brave Search answered HTTP 422: " in log and "[secret]" in log,
+            f"the refusal logged: {log!r}")
+
+
+@scenario(bound=60)
+def web_plugin_fail(t):
+    """testplug's search kind, as its mode says: working, its key goes
+    percent-encoded in the URL and as it is in a header, and its hits
+    are shown, a non-web URL left out, or its note when it has none;
+    declining, a request to
+    another origin, or one naming a secret it lacks fail before anything
+    is sent; a decode that traps or replies without hits fails the
+    search; an encode that would sleep is refused the wait and goes on."""
+    key = "test key/7f3a+b"
+    base = t.host.read(t.config)
+    cases = [
+        ("pass", "ok", "from Test Search", 2),
+        ("searchdecline", "error", "Not done: the plugin x declined the search: "
+                                   "testplug declines the search.", 0),
+        ("searchorigin", "error", "Not done: the plugin x made a request that goes to "
+                                  "another origin than https://search.test.example.", 0),
+        ("searchother", "error", "Not done: the plugin x made a request that names "
+                                 "{{other}}, which isn't one of its secrets.", 0),
+        ("searchsleep", "ok", "from Test Search", 2),
+        ("searchtrap", "error", "Not done: the plugin x failed reading the response (", 2),
+        ("searchjunk", "error", "Not done: the plugin x replied without a hits array.", 2),
+    ]
+    for mode, status, want, sent in cases:
+        t.host.write(t.config, base)
+        plugin(t, "x", "testplug", mode=mode)
+        webconf(t, search="testsearch", url=None, key="env:TEST_SEARCH_KEY", ask="false")
+        before = len(webreqs(t, "/search.test.example/search"))
+        r = t.run(env=webenv(t, TEST_SEARCH_KEY=key))
+        t.check(r.rc == 0, f"{mode}: exit {r.rc}: {r.stderr}")
+        ends = r.all("tool.end")
+        end = ends[0] if ends else {}
+        t.check(end.get("status") == status and want in end.get("text", ""), f"{mode}: {end}")
+        reqs = webreqs(t, "/search.test.example/search")[before:]
+        t.check(len(reqs) == sent, f"{mode}: {len(reqs)} sent")
+        if mode == "pass" and reqs:
+            w = reqs[0]
+            # Percent-encoded by Prospero, which the HTTP library may
+            # normalize (cpp-httplib's form encoding): decoded, the key
+            t.check(w["method"] == "POST" and
+                    urllib.parse.parse_qs(w["query"]) == {"key": [key]} and
+                    lower(w["headers"]).get("x-test-key") == key and
+                    json.loads(w["body"]) == {"query": f"widgets {t.nonce}", "max": 8},
+                    f"the request {w}")
+            text = end.get("text", "")
+            t.check("42 rpm" in text and "says hello" not in text and "ftp://" not in text,
+                    f"the hits {text}")
+            none = ends[1].get("text", "") if len(ends) > 1 else ""
+            t.check(none.startswith(f'Web search found nothing for "nothing {t.nonce}" from '
+                                    'Test Search, ') and
+                    none.endswith(". The test service says hello."), f"no hits: {none}")
+            sid, _ = r.sessions()
+            events = t.host.read(t.host.join(t.state, "sessions", sid, "events.jsonl")) or ""
+            t.check(all(k not in json.dumps(r.events) + r.stderr + events + pluglog(t, "x")
+                        for k in (key, "test%20key%2F7f3a%2Bb")), "the key in no record")
+        if mode == "searchsleep":
+            log = pluglog(t, "x")
+            t.check("testplug: encode sleep returned -11" in log, f"log {log!r}")
+
+
+@scenario(bound=15)
+def web_plugin_off(t):
+    """[web] search naming a kind whose plugin is off still offers
+    web_search, whose calls fail saying why, with nothing sent."""
+    plugin(t, "brave", "brave", _enabled="no")
+    webconf(t, search="brave", url=None, key="env:BRAVE_TEST_KEY", ask="false")
+    r = t.run(env=webenv(t, BRAVE_TEST_KEY=BRAVE_KEY))
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    names = fake_provider.tool_names(t.requests()[0]["body"])
+    t.check("web_search" in names, f"offered {names}")
+    end = r.all("tool.end")[0]
+    t.check(end["status"] == "error" and
+            end["text"] == "Not done: [web] search is brave, but its plugin brave is "
+                           "off (enabled = no).", f"{end}")
+    t.check(not webreqs(t), f"sent {webreqs(t)}")
+
+
+@scenario(bound=15)
+def web_plugin_unknown(t):
+    """[web] search naming a kind that no plugin of the user's offers is
+    warned of, and web_search isn't offered."""
+    webconf(t, search="nosuch", url=None, ask="false")
+    r = t.run(env=webenv(t))
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    t.check("no plugin of yours offers the search kind nosuch, so web_search is off"
+            in r.stderr, f"warned: {r.stderr!r}")
+    names = fake_provider.tool_names(t.requests()[0]["body"])
+    t.check("web_search" not in names and "web_fetch" in names, f"offered {names}")
+
+
 AN_WEB = "[endpoint an]\nurl = {url}\nkind = anthropic\nkey = env:PROSPERO_TEST_KEY\n"
 
 
@@ -25516,6 +25665,7 @@ def plugin_status(t):
     t.put("hello.txt", "hi\n")
     plugin(t, "good", "nogrep", root="/nowhere", hint="no")
     plugin(t, "bad", "refused-http")
+    plugin(t, "brave", "brave")
     h = t.headless()
     try:
         h.call("hello", proto=0, client="scenarios")
@@ -25537,6 +25687,10 @@ def plugin_status(t):
                 f"log {good.get('log')}")
         t.check(bad.get("state") == "failed" and "prospero.http_open" in bad.get("problem", "") and
                 bad.get("tool_calls") is None, f"bad: {bad}")
+        brave = ps.get("brave", {})
+        t.check(good.get("searches") == [] and good.get("codec") is None and
+                brave.get("searches") == ["brave"] and brave.get("tool_calls") == [] and
+                brave.get("codec") == {"calls": 0, "failed": 0}, f"brave: {brave}")
         folder = good.get("folder", "").replace("\\", "/")
         t.check(folder.endswith("plugins/data/good") and good.get("read") == [] and
                 good.get("write") == [] and good.get("uses") == [] and

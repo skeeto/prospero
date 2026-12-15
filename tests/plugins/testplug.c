@@ -15,6 +15,16 @@
 //             directory, logging its kind and the count dropped before it
 //     finiwait  sleeps in prospero_fini, logging what sleep returned
 //
+// Its manifest offers the search kind testsearch, whose encode POSTs
+// {"query", "max"} to URL/search?key={{key}}, with {{key}} in the
+// x-test-key header too, and whose decode replies with the response as
+// it is, for the fake to answer with hits. The search modes vary that:
+//
+//     searchdecline  encode declines         searchtrap  decode traps
+//     searchorigin   to another origin       searchjunk  decode replies
+//     searchother    names {{other}}                     with no hits
+//     searchsleep    encode sleeps, logging what sleep returned, first
+//
 // The fs operations: read PATH, write PATH TEXT, append PATH TEXT,
 // create PATH TEXT, stat PATH, list PATH, mkdir PATH, remove PATH. The
 // reply is "OP -> RESULT", with what was read, listed or stated after a
@@ -277,6 +287,72 @@ int prospero_on_record(int len)
     at = put(line, at, prospero_lit(" appended "));
     at = putint(line, at, r);
     prospero_log(PROSPERO_DEBUG, line, at);
+    return 0;
+}
+
+// The search kind: a POST of {"query", "max"} to URL/search, with the
+// key in the URL and a header.
+int prospero_search_encode(int len)
+{
+    (void)len;
+    static char url[1<<12], q[1<<12], max[24], req[1<<14], body[1<<13];
+    int un = prospero_json_text(PROSPERO_INPUT, prospero_lit("/url"), url, (int)sizeof(url));
+    int qn = prospero_json_raw(PROSPERO_INPUT, prospero_lit("/query"), q, (int)sizeof(q));
+    int mn = prospero_json_raw(PROSPERO_INPUT, prospero_lit("/max"), max, (int)sizeof(max));
+    if (un<0 || un>(int)sizeof(url) || qn<0 || qn>(int)sizeof(q) ||
+            mn<0 || mn>(int)sizeof(max)) {
+        prospero_reply(prospero_lit("testplug: no url, query or max"));
+        return 1;
+    }
+    for (; un>0 && url[un-1]=='/'; un--) {}
+
+    if (equal(mode, modelen, "searchsleep")) {
+        logint(prospero_lit("testplug: encode sleep returned "), prospero_sleep(10));
+    } else if (equal(mode, modelen, "searchdecline")) {
+        prospero_reply(prospero_lit("testplug declines the search"));
+        return 1;
+    }
+    int at = put(req, 0, prospero_lit("{\"method\": \"POST\", \"url\": \""));
+    if (equal(mode, modelen, "searchorigin")) {
+        at = put(req, at, prospero_lit("https://elsewhere.example"));
+    } else {
+        at = put(req, at, url, un);
+    }
+    at = put(req, at, prospero_lit("/search?key={{key}}\", \"headers\": {"
+                                   "\"content-type\": \"application/json\", "
+                                   "\"x-test-key\": \"{{"));
+    at = equal(mode, modelen, "searchother") ? put(req, at, prospero_lit("other"))
+                                             : put(req, at, prospero_lit("key"));
+    at = put(req, at, prospero_lit("}}\"}}"));
+    prospero_reply(req, at);
+
+    int bn = put(body, 0, prospero_lit("{\"query\": "));
+    bn = put(body, bn, q, qn);
+    bn = put(body, bn, prospero_lit(", \"max\": "));
+    bn = put(body, bn, max, mn);
+    bn = put(body, bn, prospero_lit("}"));
+    prospero_reply_body(body, bn);
+    prospero_log(PROSPERO_INFO, prospero_lit("testplug: encoded a search"));
+    return 0;
+}
+
+int prospero_search_decode(int len)
+{
+    (void)len;
+    static char body[1<<16];
+    if (equal(mode, modelen, "searchtrap")) {
+        __builtin_trap();
+    }
+    int n = prospero_body(body, (int)sizeof(body));
+    if (n<0 || n>(int)sizeof(body)) {
+        prospero_reply(prospero_lit("testplug: the response is too long"));
+        return 1;
+    } else if (equal(mode, modelen, "searchjunk")) {
+        prospero_reply(prospero_lit("not json"));
+        return 0;
+    }
+    prospero_reply(body, n);
+    logint(prospero_lit("testplug: decoded bytes "), n);
     return 0;
 }
 

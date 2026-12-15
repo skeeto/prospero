@@ -619,6 +619,16 @@ struct WebRun {
     i32         tool;      // TOOL_WEBSEARCH or TOOL_WEBFETCH
     i32         service;   // a search's WEBS_*
     Str         query;     // a search's
+    Str         label;     // and its service, as named to the agent
+    Str         kind;      // a plugin's search: its kind,
+    Str         plug;      // its plugin's name,
+    Str         base;      // the url its requests go to,
+    b32         keyed;     // whether they may name {{key}},
+    b32         keyok;     // and [web] key may go there,
+    i64         job;       // its codec call waiting, else 0,
+    WebCodecReq req;       // the request it made,
+    Str         key;       // [web] key as sent, for webredact,
+    Str         resp;      // and the response as decoded
     Str         asked;     // a fetch's URL, canonical, as asked
     Str         url;       // and the one requested now, after redirects
     i64         offset;    // where the text shown starts
@@ -11463,10 +11473,12 @@ static Str deskdenial(Arena *a, i32 by, Str note, i64 wait)
 // between lines marked by a nonce that the pages cannot know.
 
 enum : i32 {
-    WEBS_NONE, WEBS_SEARXNG, WEBS_EXA, WEBS_KEENABLE, WEBS_ANTHROPIC, WEBS_RELAY
+    WEBS_NONE, WEBS_SEARXNG, WEBS_EXA, WEBS_KEENABLE, WEBS_ANTHROPIC, WEBS_RELAY,
+    WEBS_PLUGIN
 };
 static Str const webservices[] = {
-    "none", "SearXNG", "Exa", "Keenable", "Anthropic", "a connected computer"
+    "none", "SearXNG", "Exa", "Keenable", "Anthropic", "a connected computer",
+    "a plugin"
 };
 
 enum : i64 {
@@ -11478,7 +11490,8 @@ enum : i64 {
 static b32 relaysearches(Engine *);
 static b32 relayfetches(Engine *);
 
-// The service [web] search names, or on a thin engine where it is not
+// The service [web] search names, a kind that a plugin of the user's
+// offers (config.cpp) included, or on a thin engine where it is not
 // set, a connected computer that searches with its own (relay.cpp).
 static i32 websearchservice(Engine *e)
 {
@@ -11489,7 +11502,94 @@ static i32 websearchservice(Engine *e)
            v=="exa"       ? WEBS_EXA       :
            v=="keenable"  ? WEBS_KEENABLE  :
            v=="anthropic" ? WEBS_ANTHROPIC :
+           cfgsearchkind(e->cfg, v).plug ? WEBS_PLUGIN :
            unset && e->cfg->thin && relaysearches(e) ? WEBS_RELAY : WEBS_NONE;
+}
+
+// A service as named to the agent and the user: a plugin's kind by the
+// label its manifest gives it.
+static Str webname(Engine *e, i32 service)
+{
+    if (service == WEBS_PLUGIN) {
+        Str        v = trim(cfgget(e->cfg, "web", "", "search", 0));
+        CfgSearch *k = cfgsearchkind(e->cfg, v).search;
+        return k ? k->label : v;
+    }
+    return webservices[service];
+}
+
+// The engine's plugin of a [plugin NAME], whatever its state; null if
+// none is loaded by that name.
+static Plugin *plugnamed(Engine *e, Str name)
+{
+    for (Plugin *p = e->plugins; p; p = p->next) {
+        if (p->name == name) {
+            return p;
+        }
+    }
+    return 0;
+}
+
+// A plugin's search kind, as [web] search names it: the plugin offering
+// it, the url its requests go to, [web] url else its manifest's, and
+// whether [web] key may go there: not to a url from a web include,
+// unless it is on the manifest's own url's origin. why says what keeps
+// it from searching, else null.
+struct WebPlug {
+    Plugin    *p;
+    CfgSearch *search;
+    Str        kind;
+    Str        url;
+    b32        keyok;
+    Str        why;
+};
+
+static WebPlug webplug(Engine *e, Arena *a)
+{
+    WebPlug   r = {};
+    r.kind      = trim(cfgget(e->cfg, "web", "", "search", 0));
+    CfgKindOf k = cfgsearchkind(e->cfg, r.kind);
+    if (!k.plug) {
+        r.why = concat(a, concat(a, "[web] search is ", r.kind),
+                       Str(", which no plugin of yours offers"));
+        return r;
+    }
+    r.search = k.search;
+    r.p      = plugnamed(e, k.plug->name);
+    Str bad  = {};
+    if (!r.p) {
+        bad = "isn't loaded";
+    } else if (r.p->state == PLUGIN_OFF) {
+        bad = "is off (enabled = no)";
+    } else if (r.p->state == PLUGIN_FAILED) {
+        bad = concat(a, concat(a, "isn't working (", r.p->problem), Str(")"));
+    } else if (!r.p->hassearch) {
+        bad = "doesn't export prospero_search_encode and prospero_search_decode";
+    }
+
+    CfgFound u   = cfgfind(e->cfg, "web", "", "url");
+    Str      set = u.e ? trim(u.e->value) : Str{};
+    Str      own = k.search->url;
+    r.url   = set.len ? set : own;
+    r.keyok = !set.len || !cfgfromweb(u.e->file) || (own.len && websameorigin(set, own));
+    Buf b(a, 256);
+    print(&b, "[web] search is ");
+    print(&b, r.kind);
+    if (bad.len) {
+        print(&b, ", but its plugin ");
+        print(&b, k.plug->name);
+        print(&b, " ");
+        print(&b, bad);
+        r.why = finish(&b);
+    } else if (!r.url.len) {
+        print(&b, ", whose plugin gives it no url: set [web] url");
+        r.why = finish(&b);
+    } else if (!weborigin(r.url).ok) {
+        print(&b, ", but its url is not an http or https URL: ");
+        print(&b, webline(a, r.url, 200, 0));
+        r.why = finish(&b);
+    }
+    return r;
 }
 
 // Whether a configuration's own [web] reads web pages: it has [web], and
@@ -11597,6 +11697,8 @@ static Str webunready(Engine *e, Arena *a)
         Str      model = {};
         return webanthropicep(e, a, &ep, &model);
     }
+    case WEBS_PLUGIN:
+        return webplug(e, a).why;
     }
     return {};
 }
@@ -11766,12 +11868,16 @@ static Session *webbyhttp(Engine *e, u64 id)
     return 0;
 }
 
-// Stop a web call's request, if any, and release its reservation.
+// Stop a web call's request, if any, or its plugin's codec call, and
+// release its reservation.
 static void webfree(Engine *e, WebRun *w)
 {
     if (w->http) {
         ehttpcancel(e, w->http);
         ehttpfree(e, w->http);
+    }
+    for (Plugin *p = e->plugins; w->job && p; p = p->next) {
+        plugforget(p, "web", w->job);
     }
     os_release(e->os, w->region);
 }
@@ -11855,21 +11961,6 @@ static Str webtesturl(Engine *e, Arena *a, Str url)
     return concat(a, concat(a, test, "/web/"), rest);
 }
 
-// Percent-encode s for a URL's query.
-static void webputquerystr(Buf *b, Str s)
-{
-    for (iz i = 0; i < s.len; i++) {
-        u8 c = s[i];
-        if (alnum(c) || c=='-' || c=='.' || c=='_' || c=='~') {
-            putbyte(b, c);
-        } else {
-            putbyte(b, '%');
-            putbyte(b, (u8)"0123456789ABCDEF"[c>>4]);
-            putbyte(b, (u8)"0123456789ABCDEF"[c&15]);
-        }
-    }
-}
-
 // A page's GET's headers, here or for a thin engine (relayfetch).
 static char const webfetchheaders[] =
     "Accept: text/markdown, text/html;q=0.9, text/plain;q=0.8, */*;q=0.1\r\n"
@@ -11914,7 +12005,7 @@ static Str websend(Engine *e, WebRun *w, Arena *sa)
         print(&u, "https://mcp.exa.ai/mcp");
         if (key.len) {
             print(&u, "?exaApiKey=");
-            webputquerystr(&u, key);
+            webputpct(&u, key);
         }
         r.method = "POST";
         r.url    = webtesturl(e, &scratch, finish(&u));
@@ -11940,6 +12031,24 @@ static Str websend(Engine *e, WebRun *w, Arena *sa)
             print(&h, key);
             print(&h, "\r\n");
         }
+    } else if (w->service == WEBS_PLUGIN) {
+        // Its plugin's request (webcoded), with [web] key where it names
+        // {{key}}, which then never shows (webredact)
+        Str        name   = "key";
+        Str        key    = w->req.uses ? cfgsecret(e->cfg, &scratch, "web", "", "key") : Str{};
+        Slice<Str> names  = {&name, 1, 1};
+        Slice<Str> values = {&key, 1, 1};
+        if (!(key == w->key)) {
+            w->key = clone(&w->arena, key);
+        }
+        r.method = w->req.method;
+        r.url    = webtesturl(e, &scratch, webfill(&scratch, w->req.url, names, values, 1));
+        r.body   = w->req.body;
+        print(&h, webfill(&scratch, w->req.headers, names, values, 0));
+        if (!w->req.agent) {
+            print(&h, "User-Agent: prospero/" PROSPERO_VERSION "\r\n");
+        }
+        print(&h, "Accept-Encoding: identity\r\n");
     } else if (w->service == WEBS_RELAY) {
         Buf     q(&scratch, 64 + 2*w->query.len);
         JsonOut j = {&q};
@@ -11980,6 +12089,57 @@ static Str websend(Engine *e, WebRun *w, Arena *sa)
     return {};
 }
 
+// Ask the search's plugin to encode its request or decode its response
+// (w->resp), which stays w's until the call ends or webfree forgets it.
+// Null if asked, else why not.
+static Str webcodec(Engine *e, WebRun *w, Arena *a, i32 kind)
+{
+    Plugin *p = plugnamed(e, w->plug);
+    if (!p || p->state!=PLUGIN_ON) {
+        return concat(a, concat(a, "the plugin ", w->plug), Str(" is no longer on"));
+    }
+    Buf     b(a, 256 + 2*(w->query.len + w->base.len + w->kind.len));
+    JsonOut o = {&b};
+    putobject(&o);
+    putstrkey(&o, "kind", w->kind);
+    if (kind == PJ_SEARCHENC) {
+        putstrkey(&o, "url", w->base);
+        putstrkey(&o, "query", w->query);
+    } else {
+        putintkey(&o, "status", w->status);
+    }
+    putintkey(&o, "max", webint(e, "results", 8, 1, 20));
+    putend(&o);
+    Str in   = finish(&b);
+    Str body = kind==PJ_SEARCHDEC ? w->resp : Str{};
+    w->job = (i64)++e->nextid;
+    if (!plugsubmit(p, kind, in, os_ticks(e->os) + p->conf.timeout, "web", w->job, body)) {
+        w->job = 0;
+        return concat(a, concat(a, "the plugin ", w->plug), Str(" has too many calls waiting"));
+    }
+    return {};
+}
+
+// Begin a search: its request sent, or for a plugin's kind, its plugin
+// asked to make it first. Null if begun, else why not.
+static Str websearchbegin(Engine *e, WebRun *w, Arena *a)
+{
+    w->label = clone(&w->arena, webname(e, w->service));
+    if (w->service != WEBS_PLUGIN) {
+        return websend(e, w, a);
+    }
+    WebPlug g = webplug(e, a);
+    if (g.why.len) {
+        return g.why;
+    }
+    w->kind  = clone(&w->arena, g.kind);
+    w->plug  = clone(&w->arena, g.p->name);
+    w->base  = clone(&w->arena, g.url);
+    w->keyed = g.search->key;
+    w->keyok = g.keyok;
+    return webcodec(e, w, a, PJ_SEARCHENC);
+}
+
 // Run a web call, allowed: 1 if it finished, 0 if it goes on.
 static b32 webrun(Session *s, Arena scratch, i32 tool, Args *args)
 {
@@ -12012,7 +12172,7 @@ static b32 webrun(Session *s, Arena scratch, i32 tool, Args *args)
     }
     s->web = w;
     if (!why.len) {
-        why = websend(e, w, &scratch);
+        why = tool==TOOL_WEBSEARCH ? websearchbegin(e, w, &scratch) : websend(e, w, &scratch);
     }
     if (why.len) {
         Str text = concat(&scratch, concat(&scratch, "Not done: ", why), Str("."));
@@ -12137,7 +12297,7 @@ static b32 webcall(Session *s, Arena scratch, i32 tool, Args *args)
         askarm(s, delay);
     }
     {
-        Str service = webservices[websearchservice(e)];
+        Str service = webname(e, websearchservice(e));
         Str what    = tool==TOOL_WEBSEARCH
             ? concat(&scratch, concat(&scratch, "web search with ", service),
                      concat(&scratch, ": ", args->query))
@@ -12189,24 +12349,32 @@ static void webanswered(Session *s, Arena scratch, b32 allow, i32 by, Str note, 
             0, 0, {}, 0);
 }
 
+// What a web call that timed out was waiting for, as named to the agent:
+// a plugin's search may wait for its plugin.
+static Str webwaited(Arena *a, WebRun *w)
+{
+    return w->tool==TOOL_WEBFETCH ? Str("the site") :
+           w->job ? concat(a, "the plugin ", w->plug) : w->label;
+}
+
 static void webtimeout(Session *s, Arena scratch)
 {
     WebRun *w = s->web;
     Buf     b(&scratch, 256);
     print(&b, "Timed out: ");
-    print(&b, w->tool==TOOL_WEBFETCH ? Str("the site")
-                                     : webservices[w->service]);
+    print(&b, webwaited(&scratch, w));
     print(&b, " did not answer in time.");
     webend(s->e, w, scratch, "timeout", finish(&b));  // its usage, if any
 }
 
 // Why a request failed, for the agent: never its URL, which may hold a
-// key (Exa's).
+// key (Exa's), nor a plugin's key.
 static Str webfailure(Arena *a, WebRun *w, i32 err, Str why)
 {
+    why = webredact(a, why, {&w->key, 1, 1});
     Buf b(a, 512);
     print(&b, "Not done: ");
-    print(&b, w->tool==TOOL_WEBFETCH ? Str("the site") : webservices[w->service]);
+    print(&b, w->tool==TOOL_WEBFETCH ? Str("the site") : w->label);
     switch (err) {
     case HTTP_ECONNECT: print(&b, " could not be reached");        break;
     case HTTP_ETRUST:   print(&b, "'s certificate was refused");   break;
@@ -12515,15 +12683,61 @@ static WebHits webhitsclone(Arena *a, WebHits h)
     return r;
 }
 
+// A plugin's search's response, complete, with any key in it taken
+// out: a failed one's message, read here, with its body in the
+// plugin's log for the user; else the plugin asked to decode it.
+static void webplugsearched(Engine *e, WebRun *w, Arena scratch)
+{
+    Str body = webredact(&w->arena, {w->body.data, w->body.len}, {&w->key, 1, 1});
+    Buf b(&scratch, 512);
+    if (w->status/100 != 2) {
+        Arena   t   = carve(&scratch, 1<<20);
+        Str     why = weberrmsg(&scratch, t, body);
+        Plugin *p   = plugnamed(e, w->plug);
+        if (p) {
+            Buf l(&scratch, 1024);
+            print(&l, "search: ");
+            print(&l, w->label);
+            print(&l, " answered HTTP ");
+            print(&l, (i64)w->status);
+            print(&l, body.len ? Str(": ") : Str(", with no body"));
+            print(&l, webline(&scratch, body, 1000, 0));
+            pluglog(p, PLOG_HOST, finish(&l));
+        }
+        print(&b, "Not done: ");
+        print(&b, w->label);
+        print(&b, " answered HTTP ");
+        print(&b, (i64)w->status);
+        if (why.len) {
+            print(&b, ": ");
+            print(&b, why);
+        }
+        print(&b, ".");
+        webend(e, w, scratch, "error", finish(&b));
+        return;
+    }
+    w->resp = body;
+    Str why = webcodec(e, w, &scratch, PJ_SEARCHDEC);
+    if (why.len) {
+        print(&b, "Not done: ");
+        print(&b, why);
+        print(&b, ".");
+        webend(e, w, scratch, "error", finish(&b));
+    }
+}
+
 // A search service's response, complete: its results, or why none. A
 // relayed search's is the result its computer made.
 static void websearched(Engine *e, WebRun *w, Arena scratch)
 {
     i32     st  = w->status;
     i32     max = (i32)webint(e, "results", 8, 1, 20);
-    Str     svc = webservices[w->service];
+    Str     svc = w->label;
     Buf     b(&scratch, 512);
-    if (w->service==WEBS_SEARXNG && st==403) {
+    if (w->service == WEBS_PLUGIN) {
+        webplugsearched(e, w, scratch);
+        return;
+    } else if (w->service==WEBS_SEARXNG && st==403) {
         print(&b, "Not done: SearXNG refused the search (HTTP 403). Its JSON "
                   "output may be off: the user can add json to "
                   "search.formats in its settings.yml.");
@@ -12644,6 +12858,98 @@ static void webdone(Engine *e, WebRun *w, Arena scratch, i32 err, Str why)
         webpage(w->s, scratch);
     } else {
         websearched(e, w, scratch);
+    }
+}
+
+static WebRun *relaywebbyjob(Engine *, i64);
+
+// The search whose plugin's codec call this is: a session's, or one a
+// connected computer serves (relay.cpp).
+static WebRun *webbyjob(Engine *e, i64 job)
+{
+    for (Session *s = e->sessions; job && s; s = s->next) {
+        if (s->web && s->web->job==job) {
+            return s->web;
+        }
+    }
+    return job ? relaywebbyjob(e, job) : 0;
+}
+
+// A search's plugin made its request (PJ_SEARCHENC), sent once checked,
+// or read its response (PJ_SEARCHDEC) into hits, shown: or it failed or
+// declined, and the search did.
+static void webcoded(Engine *e, Arena scratch, Plugin *p, PlugJob *j, PlugResult *r)
+{
+    WebRun *w    = webbyjob(e, j->serial);
+    i32     kind = j->kind;  // read first: j goes once another job is asked
+    if (!w || w->job!=j->serial) {
+        return;  // a search no longer wanted
+    }
+    w->job = 0;
+    Buf b(&scratch, 1024);
+    print(&b, "Not done: the plugin ");
+    print(&b, p->name);
+    if (r->why.len) {
+        print(&b, kind==PJ_SEARCHENC ? Str(" failed making the request (")
+                                     : Str(" failed reading the response ("));
+        print(&b, r->why);
+        print(&b, ").");
+        webend(e, w, scratch, "error", finish(&b));
+        return;
+    } else if (r->code) {
+        Str why = webline(&scratch, r->reply, WEB_ERRMAX, 0);
+        print(&b, kind==PJ_SEARCHENC ? Str(" declined the search")
+                                     : Str(" declined the response"));
+        print(&b, why.len ? Str(": ") : Str(""));
+        print(&b, why);
+        print(&b, ".");
+        webend(e, w, scratch, "error", finish(&b));
+        return;
+    }
+
+    if (kind == PJ_SEARCHDEC) {
+        i32     max = (i32)webint(e, "results", 8, 1, 20);
+        WebHits h   = webcodechits(&scratch, r->reply, max);
+        if (h.err.len) {
+            print(&b, " ");
+            print(&b, h.err);
+            print(&b, ".");
+            webend(e, w, scratch, "error", finish(&b));
+            return;
+        }
+        Str nonce = webnonce(&scratch, os_random(e->os));
+        Str text  = websearchtext(&scratch, w->query, w->label, webtoday(e, &scratch), &h, nonce);
+        webend(e, w, scratch, "ok", text);
+        return;
+    }
+
+    // Its request, checked: on its url's origin, naming only its
+    // secrets, with [web] key to fill them where it may go
+    Str         name  = "key";
+    Slice<Str>  names = {&name, w->keyed ? 1 : 0, 1};
+    Arena       t     = carve(&scratch, 1<<20);
+    WebCodecReq q     = webcodecreq(&w->arena, t, r->reply, r->body, w->base, names);
+    Str         bad   = {};
+    if (q.err.len) {
+        bad = concat(&scratch, " made a request that ", q.err);
+        pluglog(p, PLOG_HOST, concat(&scratch, "search: it", bad));
+    } else if (q.uses && !w->keyok) {
+        bad = "'s request names {{key}}, but [web] url comes from a web include, "
+              "so [web] key isn't sent there";
+    } else if (q.uses && !cfgsecret(e->cfg, &scratch, "web", "", "key").len) {
+        bad = "'s request names {{key}}, but [web] key is unset";
+    }
+    if (bad.len) {
+        print(&b, bad);
+        print(&b, ".");
+        webend(e, w, scratch, "error", finish(&b));
+        return;
+    }
+    w->req = q;
+    Str why = websend(e, w, &scratch);
+    if (why.len) {
+        Str text = webfailure(&scratch, w, HTTP_ECONNECT, why);  // before scratch is passed on
+        webend(e, w, scratch, "error", text);
     }
 }
 
@@ -18880,9 +19186,8 @@ struct PlugCtx {
     Arena   scratch;
 };
 
-static void plugjudged(void *ctx, Plugin *p, PlugJob *j, PlugResult *r)
+static void plugjudged(PlugCtx *c, Plugin *p, PlugJob *j, PlugResult *r)
 {
-    PlugCtx *c = (PlugCtx *)ctx;
     Session *s = findsession(c->e, j->who);
     if (!s || s->state!=S_PLUGIN || s->plugserial!=j->serial) {
         return;  // a judgment no longer wanted
@@ -18902,6 +19207,18 @@ static void plugjudged(void *ctx, Plugin *p, PlugJob *j, PlugResult *r)
     s->plugstage = PS_JUDGED;
     setstate(s, S_IDLE);
     nexttool(s, scratch);
+}
+
+// A plugin's call for the engine ended: a judgment's, or a search's
+// codec's.
+static void plugdone(void *ctx, Plugin *p, PlugJob *j, PlugResult *r)
+{
+    PlugCtx *c = (PlugCtx *)ctx;
+    if (j->kind == PJ_JUDGE) {
+        plugjudged(c, p, j, r);
+    } else {
+        webcoded(c->e, c->scratch, p, j, r);
+    }
 }
 
 // Ask the user about the current call, as plugins asked: 1 if the call
@@ -19214,7 +19531,7 @@ static u64 plugsum(Engine *e, Arena scratch, PlugConf *c)
 
 // Load the plugins the configuration names, again those changed, and
 // unload those gone. Calls they judged are asked about.
-// A judgment's result goes on with its session at once (plugjudged),
+// A judgment's result goes on with its session at once (plugdone),
 // which may run a tool that writes the configuration, whose reload
 // would sync the plugins mid-walk, so a sync asked during a walk waits
 // for it to end (plugwalkend).
@@ -19236,7 +19553,7 @@ static void plugsync(Engine *e, Arena scratch)
     }
     Arena   a     = scratch;
     Arena   t     = carve(&a, 1<<20);
-    PlugCtx ctx   = {e, carve(&a, 1<<20)};  // plugjudged's, apart from names and conf
+    PlugCtx ctx   = {e, carve(&a, 1<<20)};  // plugdone's, apart from names and conf
     Slice<Str> names = cfgownnames(e->cfg, &a, "plugin");
     for (Plugin **pp = &e->plugins; *pp;) {
         Plugin *p    = *pp;
@@ -19248,7 +19565,7 @@ static void plugsync(Engine *e, Arena scratch)
             pp = &p->next;
             continue;
         }
-        plugunload(p, t, plugjudged, &ctx);
+        plugunload(p, t, plugdone, &ctx);
         *pp = p->next;
         plugfree(p);
     }
@@ -19276,7 +19593,7 @@ static void plugsync(Engine *e, Arena scratch)
                 plugfree(p->succ);
                 p->succ = 0;
             }
-            plugunload(p, t, plugjudged, &ctx);
+            plugunload(p, t, plugdone, &ctx);
         }
         p->sum = sum;
         plugconfigure(p, b, &conf);
@@ -19323,10 +19640,10 @@ static void plugtick(Engine *e, Arena scratch)
         Arena   t   = carve(&a, 1<<20);
         PlugCtx ctx = {e, a};
         if (plugdue(p) >= 0) {
-            plugstep(p, t, now, plugjudged, &ctx);
+            plugstep(p, t, now, plugdone, &ctx);
         }
         if (plugsuccdue(p) >= 0) {
-            *pp = plugsucceed(p, t, now, plugjudged, &ctx);
+            *pp = plugsucceed(p, t, now, plugdone, &ctx);
         }
     }
     plugwalkend(e, scratch);
@@ -19385,7 +19702,7 @@ static void plugquit(Engine *e, Arena scratch)
     while (e->plugins) {
         Plugin *p = e->plugins;
         e->plugins = p->next;
-        plugunload(p, t, plugjudged, &ctx);
+        plugunload(p, t, plugdone, &ctx);
         plugfree(p);
     }
 }

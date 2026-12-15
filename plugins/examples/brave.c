@@ -28,7 +28,9 @@ typedef __SIZE_TYPE__       uz;
 prospero_manifest("brave.json");
 
 enum {
-    BRAVE_MAX = 20,  // the API's limit on results
+    BRAVE_MAX = 20,       // the API's limit on results
+    REPLY_MAX = 64 << 10, // a reply's bytes
+    TEXT_MAX  = 1000,     // a hit's url, title or excerpt, past which it's cut
 };
 
 
@@ -284,58 +286,79 @@ int prospero_search_encode(int len)
     return 0;
 }
 
-// "/web/results/I/FIELD", a JSON Pointer to a result's field.
-static Str resultptr(Arena *a, i32 i, Str field)
+// "/web/results/I", a JSON Pointer to a result.
+static Str resultptr(Arena *a, i32 i)
 {
-    Out o = newout(a, 64);
+    Out o = newout(a, 32);
     print(&o, S("/web/results/"));
     printi64(&o, i);
-    printbyte(&o, '/');
-    print(&o, field);
     return outstr(&o);
 }
 
+// s cut to at most max bytes, at a UTF-8 boundary.
+static Str cututf8(Str s, iz max)
+{
+    if (s.len > max) {
+        s.len = max;
+        for (; s.len && (s.data[s.len]&0xc0)==0x80; s.len--) {}
+    }
+    return s;
+}
+
+// Each result is taken from the response once, and its fields from that
+// alone, since a lookup costs fuel by the size of the document it looks
+// in; and texts are cut before their tags are stripped. Up to max hits
+// are kept, as many as fit in a reply, which is 64 KiB at most.
 int prospero_search_decode(int len)
 {
     Arena scratch = newscratch();
-    input(&scratch, len);  // only the status, which Prospero checked
+    Str   in      = input(&scratch, len);  // the status Prospero checked, and max
+    i64   max     = parseint(jsonraw(&scratch, in, S("/max")), BRAVE_MAX);
+    max = max<1 ? 1 : max>BRAVE_MAX ? BRAVE_MAX : max;
     Str doc = body(&scratch);
-    Out r   = newout(&scratch, 1<<20);
+    Out r   = newout(&scratch, REPLY_MAX);
 
     print(&r, S("{\"hits\": ["));
-    for (i32 i = 0; i < BRAVE_MAX; i++) {
+    i32 n = 0;
+    for (i32 i = 0; i<BRAVE_MAX && n<max; i++) {
         Arena tmp = scratch;  // after r: freed each round
-        Str   url = jsontext(&tmp, doc, resultptr(&tmp, i, S("url")));
-        if (!url.data) {
+        Str   res = jsonraw(&tmp, doc, resultptr(&tmp, i));
+        Str   url = jsontext(&tmp, res, S("/url"));
+        if (!res.data) {
             break;
+        } else if (!url.data) {
+            continue;
         }
-        Str title   = jsontext(&tmp, doc, resultptr(&tmp, i, S("title")));
-        Str excerpt = jsontext(&tmp, doc, resultptr(&tmp, i, S("description")));
-        Str date    = jsontext(&tmp, doc, resultptr(&tmp, i, S("page_age")));
+        Str title   = jsontext(&tmp, res, S("/title"));
+        Str excerpt = jsontext(&tmp, res, S("/description"));
+        Str date    = jsontext(&tmp, res, S("/page_age"));
         if (!date.data) {
-            date = jsontext(&tmp, doc, resultptr(&tmp, i, S("age")));
+            date = jsontext(&tmp, res, S("/age"));
         }
 
-        print(&r, i ? S(", {\"url\": ") : S("{\"url\": "));
-        printjson(&r, url);
+        Out h = newout(&tmp, 1<<13);
+        print(&h, n ? S(", {\"url\": ") : S("{\"url\": "));
+        printjson(&h, cututf8(url, TEXT_MAX));
         if (title.len) {
-            print(&r, S(", \"title\": "));
-            printjson(&r, striptags(&tmp, title));
+            print(&h, S(", \"title\": "));
+            printjson(&h, cututf8(striptags(&tmp, cututf8(title, 2*TEXT_MAX)), TEXT_MAX));
         }
         if (date.len) {
-            print(&r, S(", \"date\": "));
-            printjson(&r, date);
+            print(&h, S(", \"date\": "));
+            printjson(&h, cututf8(date, 64));
         }
         if (excerpt.len) {
-            print(&r, S(", \"excerpt\": "));
-            printjson(&r, striptags(&tmp, excerpt));
+            print(&h, S(", \"excerpt\": "));
+            printjson(&h, cututf8(striptags(&tmp, cututf8(excerpt, 2*TEXT_MAX)), TEXT_MAX));
         }
-        printbyte(&r, '}');
+        printbyte(&h, '}');
+        if (h.err || h.len>r.cap-r.len-2) {
+            break;  // no room for it and the end
+        }
+        print(&r, outstr(&h));
+        n++;
     }
     print(&r, S("]}"));
-    if (r.err) {
-        return fail(S("the results are too long"));
-    }
     prospero_reply(r.buf, (i32)r.len);
     return 0;
 }

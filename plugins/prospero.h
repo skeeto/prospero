@@ -1,16 +1,18 @@
 // prospero.h: the Prospero plugin ABI, for plugins compiled to Wasm
 //
 // DRAFT: any of it may change. Prospero implements a first part: tool
-// call policies and observers. It loads a [plugin NAME] of the user's
-// own prospero.ini (path, setting.KEY, enabled, fuel, timeout, memory,
-// read, write: see its docs/configuration.md, "Plugins") and calls
-// _initialize, prospero_init, prospero_on_tool_call, prospero_on_record
-// and prospero_fini, with the imports input, body, reply, reply_body,
-// log, json_text, json_raw, time, random, sleep and the files' (fs_*). A
-// module importing anything else (http_*, agent_*, WASI) doesn't load
-// yet, its problem naming the import; the other handlers are not called
-// yet, with a log line saying so. The manifest's settings are read, for
-// Settings and for init's config. The rest is still a design.
+// call policies, observers and search kinds. It loads a [plugin NAME] of
+// the user's own prospero.ini (path, setting.KEY, enabled, fuel,
+// timeout, memory, read, write: see its docs/configuration.md,
+// "Plugins") and calls _initialize, prospero_init,
+// prospero_on_tool_call, prospero_on_record, prospero_search_encode,
+// prospero_search_decode and prospero_fini, with the imports input,
+// body, reply, reply_body, log, json_text, json_raw, time, random, sleep
+// and the files' (fs_*). A module importing anything else (http_*,
+// agent_*, WASI) doesn't load yet, its problem naming the import; the
+// other handlers are not called yet, with a log line saying so. The
+// manifest's settings are read, for Settings and for init's config, and
+// its searches, which [web] search may name. The rest is still a design.
 //
 // Installing one: put NAME.wasm in the plugins folder beside
 // prospero.ini (or drop it on Prospero's Settings), set it up from its
@@ -166,7 +168,14 @@
 //
 // Endpoint and search kinds name themselves; "url" is the default for a
 // configuration that gives none, and "secrets" the names of the secret
-// settings, such as API keys, that requests may use (see the codecs).
+// settings, such as API keys, that requests may use (see the codecs). A
+// search kind is a word of a-z, 0-9, - and _, up to 32 bytes, other than
+// Prospero's own (none, searxng, exa, keenable, anthropic), which
+// [web] search names to use it; "label" names the service to the agent
+// and the user ("from Brave Search"), the kind itself without one; its
+// "url" is http or https, which [web] url replaces; and its "secrets"
+// may name only "key", [web] key. Two plugins offering one kind: the
+// first in the file is used.
 //
 // WASI. A module may also import from "wasi_snapshot_preview1", so that
 // language runtimes work: writes to file descriptors 1 and 2 go to the
@@ -300,7 +309,8 @@ int prospero_body(void *dst, int cap);
 PROSPERO_IMPORT_(reply)
 int prospero_reply(void *src, int len);
 
-// Set the reply's body, as prospero_reply sets the reply.
+// Set the reply's body, as prospero_reply sets the reply: up to 16 MiB,
+// else PROSPERO_ELIMIT.
 PROSPERO_IMPORT_(reply_body)
 int prospero_reply_body(void *src, int len);
 
@@ -532,8 +542,10 @@ int prospero_tool(int len);
 // go only to its endpoint's origin (scheme, host and port of its
 // configured "url"), and the plugin never sees secrets: in a request's
 // URL and header values, {{NAME}} stands for the secret setting NAME of
-// the endpoint's configuration, which Prospero puts in on the way out.
-// Codec calls may not wait.
+// the endpoint's configuration, which Prospero puts in on the way out,
+// and takes out of the response, as "[secret]", should it come back.
+// Codec calls run in the main instance, in turn with judgments, and may
+// not wait.
 
 // Encode a request for an endpoint kind of the manifest. Input:
 //
@@ -575,22 +587,46 @@ int prospero_endpoint_decode(int len);
 
 // Encode a query for a search kind of the manifest. Input:
 //
-//     {"kind": "brave", "url": "https://...", "config": {...},
-//      "query": "...", "max": 10}
+//     {"kind": "brave", "url": "https://...", "query": "...", "max": 10}
 //
-// Reply as for prospero_endpoint_encode.
+// with url the kind's ([web] url, else the manifest's), and max the hits
+// wanted ([web] results). Reply with the request, as for
+// prospero_http_open:
+//
+//     {"method": "GET", "url": "https://.../search?q=...&key={{key}}",
+//      "headers": {"accept": "application/json"}}
+//
+// and its body, a POST's alone, by prospero_reply_body. The method is
+// GET (the default) or POST, and the url must be on the kind's url's
+// origin, with {{key}} only in its path and query, put in
+// percent-encoded, and in header values, put in as it is: only if the
+// manifest's secrets name key, [web] key is set, and the url isn't one
+// a web include gave, unless on the manifest's own origin. Headers are
+// strings, without control characters: Host, Content-Length,
+// Transfer-Encoding, Connection, Accept-Encoding and the like are
+// Prospero's, so naming one fails the search, and User-Agent is
+// Prospero's unless given. timeout is ignored: the search has its own.
+// Returns 0, or anything else to fail the search, with the reply as why.
+// Prospero sends it, retrying once a status of 408, 429 or 500 and up,
+// and reports a failed response itself, with the message its JSON or
+// first line gives, the body going to the plugin's log.
 PROSPERO_EXPORT_(prospero_search_encode)
 int prospero_search_encode(int len);
 
-// Decode a search's response. Input: {"kind": "brave", "status": 200},
-// with the response as the body. Reply with the hits, best first:
+// Decode a search's response, one of status 2xx. Input:
+//
+//     {"kind": "brave", "status": 200, "max": 10}
+//
+// with the response as the body, its first 4 MiB. Reply with the hits,
+// best first, in at most 64 KiB:
 //
 //     {"hits": [{"title": "...", "url": "...", "date": "...",
 //                "excerpt": "..."}], "note": "..."}
 //
-// where all but url are optional, and note says anything the agent
-// should know. Returns 0, or anything else to fail the search, with the
-// reply as why.
+// where all but url are optional. Prospero keeps the first max with an
+// http or https url, cleaned and cut, and shows them as web content;
+// note, when there are none, says why. Returns 0, or anything else to
+// fail the search, with the reply as why.
 PROSPERO_EXPORT_(prospero_search_decode)
 int prospero_search_decode(int len);
 

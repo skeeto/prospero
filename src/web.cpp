@@ -1905,6 +1905,419 @@ static void webmerge(Arena *perm, WebHits *acc, WebHits more, i32 max)
 }
 
 
+// Plugin search kinds
+
+// A search kind a plugin offers is a codec (plugin.cpp): its encode
+// makes the request, checked here (webcodecreq), which Prospero sends
+// with the secrets it names as {{NAME}} put in (webfill), and its decode
+// reads the response into hits (webcodechits). Secrets never reach the
+// plugin, nor any text shown or logged (webredact).
+
+enum : i32 {
+    WEB_HEADERSMAX = 64,    // a plugin's request's headers
+    WEB_HEADERMAX  = 8192,  // bytes of one's value
+    WEB_SECRETMIN  = 8,     // bytes of a secret webredact looks for
+    WEB_ERRJSON    = 1<<16, // bytes of a failed response read as JSON
+};
+
+struct WebOrigin {
+    Str scheme;  // http or https
+    Str host;    // as written, brackets kept for IPv6
+    i32 port;    // the scheme's own without one
+    iz  end;     // where the path begins
+    b32 ok;
+};
+
+struct WebNames {
+    u32 uses;  // the names used, names[i] as bit i
+    Str bad;   // the first {{ that starts none of them, from there, else null
+};
+
+struct WebCodecReq {
+    Str method;   // GET or POST
+    Str url;      // on base's origin, secrets as {{NAME}}
+    Str headers;  // "Name: value\r\n" lines, secrets as {{NAME}}
+    Str body;     // a POST's, else null
+    u32 uses;     // the secrets it names, names[i] as bit i
+    b32 agent;    // it sets User-Agent
+    Str err;      // why it is refused, else null
+};
+
+// Append s percent-encoded, all but unreserved bytes, for a URL's path
+// or query.
+static void webputpct(Buf *b, Str s)
+{
+    for (iz i = 0; i < s.len; i++) {
+        u8 c = s[i];
+        if (alnum(c) || c=='-' || c=='.' || c=='_' || c=='~') {
+            putbyte(b, c);
+        } else {
+            putbyte(b, '%');
+            putbyte(b, (u8)"0123456789ABCDEF"[c>>4]);
+            putbyte(b, (u8)"0123456789ABCDEF"[c&15]);
+        }
+    }
+}
+
+// The origin of an http or https URL. Not ok with credentials, an empty
+// host, a bad port, or bytes that no host has.
+static WebOrigin weborigin(Str url)
+{
+    WebOrigin r   = {};
+    iz        sep = find(url, "://");
+    if (sep <= 0) {
+        return r;
+    }
+    Str scheme = takehead(url, sep);
+    if (equalfold(scheme, "http")) {
+        r.scheme = "http";
+        r.port   = 80;
+    } else if (equalfold(scheme, "https")) {
+        r.scheme = "https";
+        r.port   = 443;
+    } else {
+        return r;
+    }
+
+    iz end = sep + 3;
+    for (; end<url.len && url[end]!='/' && url[end]!='?' && url[end]!='#'; end++) {}
+    Str auth  = takehead(cuthead(url, sep+3), end-sep-3);
+    iz  colon = -1;
+    for (iz i = 0; i < auth.len; i++) {
+        u8 c = auth[i];
+        if (c<=' ' || c>=0x7f || c=='@' || c=='\\' || c=='{' || c=='}') {
+            return r;
+        }
+        colon = c==':' ? i : c==']' ? -1 : colon;
+    }
+    r.host = colon<0 ? auth : takehead(auth, colon);
+    Str port = colon<0 ? Str{} : cuthead(auth, colon+1);
+    if (port.len) {
+        Int p = parseint(port);
+        if (!p.ok || p.val<1 || p.val>65535 || !digit(port[0])) {
+            return r;
+        }
+        r.port = (i32)p.val;
+    }
+    r.end = end;
+    r.ok  = r.host.len > 0;
+    return r;
+}
+
+// Whether two URLs have one origin: scheme, host and port.
+static b32 websameorigin(Str a, Str b)
+{
+    WebOrigin x = weborigin(a);
+    WebOrigin y = weborigin(b);
+    return x.ok && y.ok && x.scheme==y.scheme && x.port==y.port &&
+           equalfold(x.host, y.host);
+}
+
+// The {{NAME}} in s, each of which must be one of names.
+static WebNames webnames(Str s, Slice<Str> names)
+{
+    WebNames r = {};
+    for (iz i = 0; i+1 < s.len; i++) {
+        if (s[i]!='{' || s[i+1]!='{') {
+            continue;
+        }
+        Str rest = cuthead(s, i+2);
+        iz  end  = find(rest, "}}");
+        iz  k    = 0;
+        for (; end>=0 && k<names.len && !(names[k]==takehead(rest, end)); k++) {}
+        if (end<0 || k==names.len) {
+            r.bad = cuthead(s, i);
+            return r;
+        }
+        r.uses |= 1u << k;
+        i += end + 3;  // to the last '}'
+    }
+    return r;
+}
+
+// Whether c may be in a header's name (RFC 9110's tchar).
+static b32 webtchar(u8 c)
+{
+    switch (c) {
+    case '!': case '#': case '$': case '%': case '&': case '\'': case '*':
+    case '+': case '-': case '.': case '^': case '_': case '`': case '|':
+    case '~':
+        return 1;
+    }
+    return alnum(c);
+}
+
+// Whether a request's header is Prospero's to set: framing, connections
+// and encodings, which the HTTP layer owns.
+static b32 webownheader(Str name)
+{
+    static Str const own[] = {
+        "accept-encoding", "connection", "content-length", "expect", "host",
+        "keep-alive", "te", "trailer", "transfer-encoding", "upgrade",
+    };
+    for (iz i = 0; i < countof(own); i++) {
+        if (equalfold(name, own[i])) {
+            return 1;
+        }
+    }
+    return name.len>6 && equalfold(takehead(name, 6), "proxy-");
+}
+
+// A {{NAME}} that names no secret, or a lone {{, for a message.
+static Str webbadname(Arena *perm, Str bad)
+{
+    iz end = find(bad, "}}");
+    bad = end<0 || end>40 ? webcut(bad, 20) : takehead(bad, end+2);
+    return webline(perm, bad, 64, 0);
+}
+
+// The request a plugin's encode replied with, and its body, checked: a
+// JSON object with a url on base's origin, GET (the default) or POST,
+// a body only for POST, string headers that are not Prospero's to set,
+// and {{NAME}} only for the secrets in names, in the URL's path and
+// query and in header values. Results in perm, the JSON in scratch. err
+// finishes "made a request that ...".
+static WebCodecReq webcodecreq(Arena *perm, Arena scratch, Str reply, Str body,
+                               Str base, Slice<Str> names)
+{
+    WebCodecReq r = {};
+    JsonDoc     d = jsonparse(&scratch, reply);
+    if (d.root->type != JSON_OBJECT) {
+        r.err = "isn't a JSON object";
+        return r;
+    }
+
+    Json *m = jsonget(d.root, "method");
+    Str   method = jsonstr(m);
+    if (m->type == JSON_MISSING) {
+        r.method = "GET";
+    } else if (equalfold(method, "GET") || equalfold(method, "POST")) {
+        r.method = equalfold(method, "GET") ? Str("GET") : Str("POST");
+    } else {
+        r.err = "has a method other than GET or POST";
+        return r;
+    }
+    if (r.method=="GET" && body.len) {
+        r.err = "is a GET with a body";
+        return r;
+    }
+
+    Str url = jsonstr(jsonget(d.root, "url"));
+    if (!url.len) {
+        r.err = "has no url";
+        return r;
+    }
+    WebOrigin o = weborigin(url);
+    for (iz i = 0; o.ok && i<url.len; i++) {
+        o.ok = url[i]>' ' && url[i]!=0x7f && url[i]!='#';
+    }
+    if (!o.ok) {
+        r.err = "has an invalid URL";
+        return r;
+    } else if (!websameorigin(url, base)) {
+        WebOrigin b = weborigin(base);
+        r.err = concat(perm, "goes to another origin than ",
+                       webline(perm, takehead(base, b.end), 300, 0));
+        return r;
+    }
+    Str      path = cuthead(url, o.end);
+    WebNames n    = webnames(path, names);
+    if (n.bad.data) {
+        r.err = concat(perm, concat(perm, "names ", webbadname(perm, n.bad)),
+                       Str(", which isn't one of its secrets"));
+        return r;
+    }
+    r.uses = n.uses;
+
+    Json *hs = jsonget(d.root, "headers");
+    if (hs->type!=JSON_MISSING && hs->type!=JSON_OBJECT) {
+        r.err = "has headers that aren't an object";
+        return r;
+    } else if (hs->len > WEB_HEADERSMAX) {
+        r.err = "has more than 64 headers";
+        return r;
+    }
+    Buf h(perm, 256);
+    for (Json *e = hs->child; e; e = e->next) {
+        Str name = e->key;
+        Str show = webline(&scratch, name, 64, 0);
+        b32 ok   = name.len > 0;
+        for (iz i = 0; i < name.len; i++) {
+            ok &= webtchar(name[i]);
+        }
+        if (!ok) {
+            r.err = "has a header with an invalid name";
+            return r;
+        } else if (webownheader(name)) {
+            r.err = concat(perm, concat(perm, "sets ", show), Str(", which is Prospero's to set"));
+            return r;
+        } else if (e->type != JSON_STRING) {
+            r.err = concat(perm, concat(perm, "has a header ", show), Str(" that isn't a string"));
+            return r;
+        }
+        Str value = trim(e->str);
+        for (iz i = 0; ok && i<value.len; i++) {
+            ok = (value[i]>=' ' || value[i]=='\t') && value[i]!=0x7f;
+        }
+        if (!ok) {
+            r.err = concat(perm, concat(perm, "has a header ", show),
+                           Str(" with a control character"));
+            return r;
+        } else if (value.len > WEB_HEADERMAX) {
+            r.err = concat(perm, concat(perm, "has a header ", show),
+                           Str(" longer than 8192 bytes"));
+            return r;
+        }
+        n = webnames(value, names);
+        if (n.bad.data) {
+            r.err = concat(perm, concat(perm, "names ", webbadname(perm, n.bad)),
+                           Str(", which isn't one of its secrets"));
+            return r;
+        }
+        r.uses  |= n.uses;
+        r.agent |= equalfold(name, "user-agent");
+        print(&h, name);
+        print(&h, ": ");
+        print(&h, value);
+        print(&h, "\r\n");
+    }
+    r.headers = finish(&h);
+
+    // The URL as sent: a path at least "/", and bytes from 0x80 encoded
+    Buf u(perm, url.len + 16);
+    print(&u, takehead(url, o.end));
+    if (!path.len || path[0]=='?') {
+        putbyte(&u, '/');
+    }
+    for (iz i = 0; i < path.len; i++) {
+        if (path[i] < 0x80) {
+            putbyte(&u, path[i]);
+        } else {
+            webputpct(&u, {&path.data[i], 1});
+        }
+    }
+    r.url  = finish(&u);
+    r.body = r.method=="POST" ? clone(perm, body) : Str{};
+    return r;
+}
+
+// s with each {{NAME}} that names one of names replaced by the value of
+// the same index, percent-encoded in a URL. The rest is as it was.
+static Str webfill(Arena *perm, Str s, Slice<Str> names, Slice<Str> values,
+                   b32 inurl)
+{
+    Buf b(perm, s.len + 64);
+    for (iz i = 0; i < s.len; i++) {
+        iz end = -1;
+        iz k   = 0;
+        if (i+1<s.len && s[i]=='{' && s[i+1]=='{') {
+            Str rest = cuthead(s, i+2);
+            end = find(rest, "}}");
+            for (; end>=0 && k<names.len && !(names[k]==takehead(rest, end)); k++) {}
+        }
+        if (end<0 || k>=names.len || k>=values.len) {
+            putbyte(&b, s[i]);
+        } else if (inurl) {
+            webputpct(&b, values[k]);
+            i += end + 3;
+        } else {
+            print(&b, values[k]);
+            i += end + 3;
+        }
+    }
+    return finish(&b);
+}
+
+// text with every secret of values, of WEB_SECRETMIN bytes or more, as
+// it is or percent-encoded, replaced by "[secret]". text itself when it
+// has none.
+static Str webredact(Arena *perm, Str text, Slice<Str> values)
+{
+    for (iz k = 0; k < values.len; k++) {
+        Str v = values[k];
+        for (i32 form = 0; v.len>=WEB_SECRETMIN && form<2; form++) {
+            Str needle = v;
+            if (form) {
+                Buf e(perm, 3*v.len);
+                webputpct(&e, v);
+                needle = finish(&e);
+                if (needle == v) {
+                    break;
+                }
+            }
+            if (find(text, needle) < 0) {
+                continue;
+            }
+            Buf b(perm, text.len);
+            for (iz at; (at = find(text, needle)) >= 0;) {
+                print(&b, takehead(text, at));
+                print(&b, "[secret]");
+                text = cuthead(text, at+needle.len);
+            }
+            print(&b, text);
+            text = finish(&b);
+        }
+    }
+    return text;
+}
+
+// Hits from a plugin's decode reply, {"hits": [{"url", "title", "date",
+// "excerpt"}], "note"}, read as the services' are (webaddhit), its note
+// cleaned to a line. err finishes "the plugin ...".
+static WebHits webcodechits(Arena *perm, Str reply, i32 max)
+{
+    WebHits r    = {};
+    JsonDoc d    = jsonparse(perm, reply);
+    Json   *hits = jsonget(d.root, "hits");
+    if (hits->type != JSON_ARRAY) {
+        r.err = "replied without a hits array";
+        return r;
+    }
+    for (Json *e = hits->child; e; e = e->next) {
+        webaddhit(perm, &r, max,
+            jsonstr(jsonget(e, "url")),
+            jsonstr(jsonget(e, "title")),
+            jsonstr(jsonget(e, "date")),
+            jsonstr(jsonget(e, "excerpt")));
+    }
+    r.note = webline(perm, jsonstr(jsonget(d.root, "note")), WEB_ERRMAX, 0);
+    return r;
+}
+
+// What a failed response says: the first of its JSON's message,
+// error.message, error.detail, detail and error that is a string, else
+// the first line of a body that isn't JSON or markup. On one line, cut;
+// null if none. Results in perm, the JSON in scratch.
+static Str weberrmsg(Arena *perm, Arena scratch, Str body)
+{
+    Str s = trim(body);
+    if (s.len && s[0]=='{') {
+        if (s.len > WEB_ERRJSON) {
+            return {};
+        }
+        JsonDoc d   = jsonparse(&scratch, s);
+        Json   *err = jsonget(d.root, "error");
+        Str     tries[] = {
+            jsonstr(jsonget(d.root, "message")),
+            jsonstr(jsonget(err, "message")),
+            jsonstr(jsonget(err, "detail")),
+            jsonstr(jsonget(d.root, "detail")),
+            jsonstr(err),
+        };
+        for (iz i = 0; i < countof(tries); i++) {
+            Str why = webline(perm, tries[i], WEB_ERRMAX, 0);
+            if (why.len) {
+                return why;
+            }
+        }
+        return {};
+    } else if (!s.len || s[0]=='<' || s[0]=='[') {
+        return {};
+    }
+    return webline(perm, webcut(cut(s, '\n').head, 4*WEB_ERRMAX), WEB_ERRMAX, 0);
+}
+
+
 // Tool results
 
 // Eight characters of [a-z0-9] derived from r, to mark where web content

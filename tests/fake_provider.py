@@ -6988,6 +6988,23 @@ def sc_web_keenable(model, n, req):
 sc_web_keenable_key = sc_web_keenable
 
 
+def sc_web_plugin(model, n, req):
+    yield from web_steps(model, n, req, [
+        web_search("widgets"),
+        web_search("busy"),
+        web_search("refused"),
+        web_fetch("https://forum.example.org/{nonce}/next"),
+        "Done."])
+
+
+def sc_web_plugin_fail(model, n, req):
+    yield from web_steps(model, n, req, [web_search("widgets"), web_search("nothing"), "Done."])
+
+
+sc_web_plugin_off = sc_web_unattended
+sc_web_plugin_unknown = sc_web_unattended
+
+
 def sc_web_anthropic(model, n, req):
     yield from web_steps(model, n, req, [
         web_search("widgets"),
@@ -8050,7 +8067,9 @@ class Handler(BaseHTTPRequestHandler):
     # The web tools: pages at /web/HOST/NONCE/NAME, where
     # PROSPERO_TEST_WEB sends https://HOST/..., Exa's endpoint at
     # /web/mcp.exa.ai/mcp, Keenable's at /web/api.keenable.ai/v1/search
-    # and .../search/public, and SearXNG at /searxng/search
+    # and .../search/public, Brave's (for the brave plugin) at
+    # /web/api.search.brave.com/res/v1/web/search, testplug's search kind
+    # at /web/search.test.example/search, and SearXNG at /searxng/search
 
     def send_bytes(self, status, ctype, data, headers=None):
         self.send_response(status)
@@ -8077,6 +8096,10 @@ class Handler(BaseHTTPRequestHandler):
         elif url.path in ("/web/api.keenable.ai/v1/search",
                           "/web/api.keenable.ai/v1/search/public"):
             self.keenable(url.path, raw)
+        elif url.path == "/web/api.search.brave.com/res/v1/web/search":
+            self.brave(q)
+        elif url.path == "/web/search.test.example/search":
+            self.testsearch(raw)
         else:
             self.webpage(url.path)
 
@@ -8160,6 +8183,60 @@ class Handler(BaseHTTPRequestHandler):
              "published_at": None, "acquired_at": "2026-11-01T00:00:00Z"},
         ]
         self.send_json(200, {"query": query, "mode": "pro", "results": results[:n]})
+
+    def brave(self, q):
+        # Brave's Search API, keyed by X-Subscription-Token: a "busy"
+        # query is refused the first time, a "refused" one always, with a
+        # message naming the token, which Prospero takes out. It answers
+        # with more results than count asks, one without a url.
+        token = self.headers.get("X-Subscription-Token")
+        if not token:
+            self.send_json(401, {"type": "ErrorResponse", "error": {
+                "status": 401, "code": "SUBSCRIPTION_TOKEN_INVALID",
+                "detail": "The provided subscription token is invalid."}})
+            return
+        query = q.get("q", [""])[0]
+        words = query.split()
+        nonce = words[-1] if words else ""
+        with STATE.lock:
+            tries = sum(1 for w in STATE.web if w["query"] == self.path.partition("?")[2])
+        if "refused" in words:
+            self.send_json(422, {"type": "ErrorResponse", "error": {
+                "status": 422, "code": "VALIDATION",
+                "detail": f"Unable to validate the query for token {token}"}})
+            return
+        if "busy" in words and tries == 1:
+            self.send_json(429, {"type": "ErrorResponse", "error": {
+                "status": 429, "code": "RATE_LIMITED", "detail": "Request rate limit exceeded"}})
+            return
+        results = [
+            {"title": "Widget <strong>docs</strong>", "url": f"https://docs.example.com/{nonce}/page",
+             "description": "Widgets turn at <strong>42 rpm</strong>.",
+             "page_age": "2026-10-20T00:00:00"},
+            {"title": "No url, skipped"},
+            {"title": "Widget forum", "url": f"https://forum.example.org/{nonce}/next",
+             "description": "Someone asked about widgets.", "age": "October 20, 2026"},
+        ] + [{"title": f"Widget extra {i}", "url": f"https://extra.example.com/{nonce}/{i}",
+              "description": f"Extra result {i}."} for i in range(5)]
+        self.send_json(200, {"type": "search", "query": {"original": query},
+                             "web": {"type": "search", "results": results}})
+
+    def testsearch(self, raw):
+        # testplug's search kind, which decodes by passing the response on:
+        # the hits it shows, as Prospero reads them
+        try:
+            query = json.loads(raw)["query"]
+        except (ValueError, KeyError, TypeError):
+            self.send_json(400, {"message": "query is required"})
+            return
+        words = query.split()
+        nonce = words[-1] if words else ""
+        hits = [] if "nothing" in words else [
+            {"url": f"https://docs.example.com/{nonce}/page", "title": "Widget docs",
+             "excerpt": "Widgets turn at 42 rpm.", "date": "2026-10-20"},
+            {"url": "ftp://not.example/web", "title": "Not the web"},
+        ]
+        self.send_json(200, {"hits": hits, "note": "The test service\nsays hello."})
 
     WEB_HTML = (
         "<!doctype html><html><head><title>Widget &amp; docs</title>"

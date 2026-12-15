@@ -854,16 +854,18 @@ with them, and `[sandbox]` does not hold it:
 ## Plugins
 
 A `[plugin NAME]` section loads a plugin: a WebAssembly module that
-judges the agent's tool calls before they run, or watches what the
-sessions do, or both. Prospero runs it in its engine on Swashm, an
-interpreter that limits what it may use, so a plugin reaches nothing
-outside itself but what Prospero gives it: the call, the sessions'
-records, its settings, the time, random bytes, a log, and files in its
-own folder and the folders you grant it. The plugin ABI and three
-examples are in `plugins/` of the source (`prospero.h`, and
-`plugins/examples`, where `nogrep` refuses recursive greps of a huge
-tree, with a hint to use its index instead, and `audit` writes each
-tool call, and each question about one, to a file).
+judges the agent's tool calls before they run, watches what the
+sessions do, or offers a web search service, or some of these.
+Prospero runs it in its engine on Swashm, an interpreter that limits
+what it may use, so a plugin reaches nothing outside itself but what
+Prospero gives it: the call, the sessions' records, its settings, the
+time, random bytes, a log, and files in its own folder and the folders
+you grant it. The plugin ABI and three examples are in `plugins/` of
+the source (`prospero.h`, and `plugins/examples`, where `nogrep`
+refuses recursive greps of a huge tree, with a hint to use its index
+instead, `audit` writes each tool call, and each question about one,
+to a file, and `brave` searches with Brave's Search API: see
+[Web search](#web-search)).
 
     [plugin nogrep]
     setting.root = /src/mono
@@ -965,11 +967,13 @@ module again, as replacing it does.
 The Plugins pane (View → Plugins) lists the plugins with their states
 and what is wrong, and the log of the one picked: the plugin's own
 lines and Prospero's, on loading, failing and unloading. For the one
-picked it also says whether it uses files or sleeps, its records
+picked it also says what it judges, the search kinds it offers and its
+calls for them, whether it uses files or sleeps, its records
 delivered, failed and dropped, and what its call waits for; Show its
 folder opens its own folder. The log is
 also kept in the state directory, in `plugins/logs/NAME.log`, started
-over at each load. A plugin's Settings page says whether it is loaded.
+over at each load. A plugin's Settings page says whether it is loaded,
+and the search kinds its manifest offers, the one in use marked.
 
 Only your own file's plugins count, never an included file's. Its
 module, and the whole plugins folder, are guarded as the file is: the
@@ -992,10 +996,31 @@ absolute, and a PDF as its text. Neither is offered until `[web]` turns it on:
 
 `search` is `searxng` (your own instance, with `json` in its
 `search.formats`), `exa` (Exa's keyless MCP endpoint, or with `key`),
-`keenable` (Keenable's keyless search API, or with `key`), or
+`keenable` (Keenable's keyless search API, or with `key`),
 `anthropic` (a side request to an Anthropic model with Anthropic's
 web search tool: `model = ENDPOINT/MODEL`, by default
-`claude-haiku-5-5` on the first endpoint of kind `anthropic`).
+`claude-haiku-5-5` on the first endpoint of kind `anthropic`), or a
+kind that one of your plugins offers, such as `brave` from the `brave`
+example:
+
+    [plugin brave]
+
+    [web]
+    search = brave
+    key    = env:BRAVE_API_KEY
+
+The plugin's manifest names its kinds, each with the service's own
+URL, which `url` may replace, and whether its requests may use `key`.
+The plugin makes each search's request and reads its response, while
+Prospero sends it, with `key` put in where the request names it, so
+the plugin never sees the key; it goes only to the kind's site, and
+not to a `url` an include from the web set, unless that is on the
+manifest's own site. Prospero retries a busy service once and reports
+a failed response itself, its body in the plugin's log, with the key
+taken out of both. A kind no plugin of your own file offers is warned
+of, and `web_search` isn't offered; while its plugin is off or not
+working, `web_search` is offered, and its searches fail saying why.
+
 `fetch = no` leaves out `web_fetch`, `results` caps a search's
 results (8), and `searches` a session tree's searches (200). An
 included file may set `[web]`, but not `ask = no`, and not at all
