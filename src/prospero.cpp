@@ -938,6 +938,8 @@ static u32     os_guilimits(Os *);
 #include "command.cpp"  // after tools.cpp, guard.cpp, provider.cpp: toolnames, normpath, repairargs
 #include "config.cpp"
 #include "mcp.cpp"
+#include "swashm.h"
+#include "plugin.cpp"  // after json.cpp
 #include "admit.cpp"
 #include "compact.cpp"
 #include "fileref.cpp"  // after guard.cpp and mcp.cpp: normpath, hexval

@@ -221,6 +221,36 @@ this window is open: its sessions' turns run here, in the same line.
 Its sessions get fewer tools (read, write, edit, shell, grep and glob)
 and are asked to test their work, which a small model needs.
 
+## Plugins
+
+A plugin is a WebAssembly module, named by a `[plugin NAME]` section of
+your own prospero.ini, that judges the agent's tool calls before they
+run. It may let a call run, refuse it with a reply the agent reads (as
+a hint to search an index instead of grepping a huge tree), ask you
+about it, or allow it, answering the asks the call raises (never for a
+path you denied or a configuration file). It runs inside Prospero's
+engine, limited to what Prospero gives it, on a budget of fuel.
+
+    [plugin nogrep]
+    setting.root = /src/mono
+    setting.hint = Use csearch PATTERN instead: it searches the index.
+
+The module is `plugins/NAME.wasm` beside prospero.ini unless `path`
+says otherwise, and each `setting.KEY` is a setting it reads. A module
+put in that plugins folder shows in Settings under Plugins, to be set
+up from its page, turned off until you turn it on; dropping a `.wasm`
+file on Settings puts it there. The settings its manifest declares are
+rows of its page, each described in its tooltip, with its default.
+
+A plugin that fails, or takes longer than `timeout` seconds, asks about
+the call instead; one that can't load asks about every call it might
+judge, so `enabled = no` is the way to set it aside. A plugin whose new
+module doesn't load keeps judging with the one it had, and says so;
+Reload loads its module again. View → Plugins shows each plugin's state
+and its log, and the agent's writes in the plugins folder ask, as
+writes to prospero.ini do. The plugin ABI and examples are in the
+source's `plugins` folder.
+
 ## Settings worth knowing
 
 - **API keys** never go in the file: `key = env:NAME` reads one from

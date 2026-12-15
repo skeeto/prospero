@@ -851,6 +851,100 @@ with them, and `[sandbox]` does not hold it:
   `@file` word as a response file: path words are passed with `.\` in
   front, but an untagged word is passed as given.
 
+## Plugins
+
+A `[plugin NAME]` section loads a plugin: a WebAssembly module that
+judges the agent's tool calls before they run. Prospero runs it in its
+engine on Swashm, an interpreter that limits what it may use, so a
+plugin reaches nothing outside itself but what Prospero gives it: the
+call, its settings, the time, random bytes, and a log. The plugin ABI
+and three examples are in `plugins/` of the source (`prospero.h`, and
+`plugins/examples`, where `nogrep` refuses recursive greps of a huge
+tree, with a hint to use its index instead).
+
+    [plugin nogrep]
+    setting.root = /src/mono
+    setting.hint = Use csearch PATTERN instead: it searches the index.
+
+The plugins folder is `plugins/` beside prospero.ini, made when
+Prospero starts if it is missing. A module put there that no section
+names is listed in Settings, under Plugins, as in the plugins folder,
+with its description: its page has Set up, which adds its section,
+turned off, to set what it needs before turning it on (`enabled`).
+Dropping a `.wasm` file on Settings copies it into the folder, asking
+first to replace a different module of that name, and shows its page;
+Show plugins folder, on a plugin's page, opens the folder.
+
+`path` is the module, `.wasm`: an absolute path, `~/` for the home
+directory, or relative to the file, by default `plugins/NAME.wasm`
+beside prospero.ini. Each `setting.KEY` is a setting the plugin reads
+(its `config`, an object of strings). A module's manifest may declare
+its settings, each with a description, a type and a default: Settings
+shows a row for each, its description as the row's tooltip and its
+default in the empty field, and the plugin gets the default of each
+left unset. A `setting.KEY` the manifest doesn't declare is shown too,
+marked so, as a misspelling may be. `enabled = no` turns it off. `fuel` is its budget for each call in millions of units,
+a unit about one WebAssembly instruction (10 by default, ten times that
+to initialize); `timeout` is how many seconds it may take to judge a
+call (10); `memory` is how many megabytes of memory it may grow to
+(256).
+
+Fuel stops a plugin that loops; `timeout` stops one that is merely
+slow. A recent desktop computer runs about a billion units a second:
+1000 M took 0.4 s on an Apple M4 under macOS, and 1.3 s on the same
+machine under Linux, whose build of the interpreter is slower. So the
+default 10 is a few milliseconds of computing, plenty for a policy
+that looks at a command or a path. The Plugins pane shows the fuel and
+time a plugin's calls take on average, on its engine's machine, its
+log what initializing took, and a call that runs out says how long it
+ran.
+
+For each call of a tool it judges (the module's manifest names them;
+without one, every tool), the plugin says one of:
+- **pass**: nothing changes, and the call goes on as it would;
+- **deny**: the call doesn't run, and the agent reads the plugin's
+  reply as its result, as `nogrep`'s hint;
+- **ask**: you are asked about the call, the plugin's reply the
+  reason, with no Always; in a session nobody attends, it is refused;
+- **allow**: the asks the call raises are answered as you would answer
+  them once, such as a read outside the workspace, shown in the
+  transcript as allowed by plugin NAME. It never answers for a path
+  you denied or a configuration file, never lets plan mode write, and
+  never answers the agent's questions.
+
+When several plugins judge a call, deny wins over ask, ask over allow,
+and allow over pass. A session's call waits while they judge it, shown
+as waiting for a plugin, and Stop ends the wait.
+
+A plugin that fails while judging, by trapping, running out of fuel or
+memory, or taking longer than `timeout`, asks about that call, and the
+session is told once. One that cannot load (its module missing or
+invalid, or importing what this version doesn't provide) asks about
+every call it might judge: a policy fails closed. Turn it off to let
+those calls run unjudged. A failed plugin starts afresh on its next
+call.
+
+A loaded plugin whose module or settings change goes on judging while
+the new ones load, and they take its place once they are ready. If
+they don't load, or their `prospero_init` declines, the plugin keeps
+the module and settings it had, and its status says that the new
+module doesn't load, and why. Reload, on its page and in the Plugins
+pane, loads its module again, as replacing it does.
+
+The Plugins pane (View → Plugins) lists the plugins with their states
+and what is wrong, and the log of the one picked: the plugin's own
+lines and Prospero's, on loading, failing and unloading. The log is
+also kept in the state directory, in `plugins/logs/NAME.log`, started
+over at each load. A plugin's Settings page says whether it is loaded.
+
+Only your own file's plugins count, never an included file's. Its
+module, and the whole plugins folder, are guarded as the file is: the
+agent's writes there ask every time, and the sandbox keeps commands
+from writing there. Replacing a module reloads its plugin, as changing
+its section does. Each engine loads its
+own configuration's plugins: a remote's sessions are judged by the
+remote's `[plugin]` sections, with modules on that machine.
+
 ## Web search
 
 `web_search` sends a query to a search service and returns titles,

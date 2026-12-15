@@ -39,6 +39,7 @@ static void test_sandboxguard(Test *t)
     bg.planfile    = "/state/sess/plan.md";
     bg.scratchreal = "/scr";
     bg.keys        = push(a, bg.keys, Str("/cfg/api.key"));
+    bg.configdirs  = push(a, bg.configdirs, Str("/cfg/plugins"));
 
     // The file round trips, and a damaged one is refused
     {
@@ -46,6 +47,8 @@ static void test_sandboxguard(Test *t)
         SbGuard back = sbguarddecode(a, data);
         expect(t, "guard round trip", istr(a, back.ok), "1");
         expect(t, "guard round trip again", sbguardencode(a, &back), data);
+        expect(t, "guard configdirs", back.configdirs.len==1 ? back.configdirs[0] : Str{},
+               "/cfg/plugins");
         expect(t, "guard cut short", istr(a, sbguarddecode(a, cuttail(data, 4)).ok), "0");
         expect(t, "guard empty", istr(a, sbguarddecode(a, {}).ok), "0");
 

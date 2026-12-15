@@ -68,6 +68,9 @@ shows the Permissions pane: the paths the agent's file tools may read or
 write without asking, or never, and its desktop, MCP, web and container
 grants, each granted ahead or taken back for the session and its
 subagents, which the agent is told of.
+View → Plugins shows the Plugins pane: the plugins that judge the agent's
+tool calls ([configuration](configuration.md), "Plugins"), each with its
+state and what is wrong, and the picked one's log.
 Session → Open file... (Ctrl+O, Cmd+O) shows a file on the session's host
 (this computer, or another whose engine reads it for the window) in the
 Files pane, hidden until then: in a tab of the session shown, its lines

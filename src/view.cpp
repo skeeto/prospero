@@ -218,6 +218,7 @@ enum : i32 {
     LIVE_RELAY,       // paused: no connected computer relays its calls
     LIVE_AUTH,        // its endpoint's ChatGPT sign-in is refreshed
     LIVE_PAUSED,      // the user paused it before its next request
+    LIVE_PLUGIN,      // waiting for plugins to judge a tool call
     LIVE_CLOSED,
     LIVE_COUNT,
 };
@@ -225,7 +226,7 @@ enum : i32 {
 static Str livenames[] = {
     "idle", "discover", "waiting", "streaming", "error", "backoff", "tool",
     "ask", "queued", "task", "mcp", "worktree", "compacting", "relay", "auth",
-    "paused", "closed",
+    "paused", "plugin", "closed",
 };
 static_assert(countof(livenames) == LIVE_COUNT);
 

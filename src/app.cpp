@@ -318,6 +318,7 @@ enum : i32 {
     RECT_LASTMSG,    // the transcript's last message, if drawn
     RECT_TOOLPATH,   // the latest tool row's path, a link to its file
     RECT_FILESPANE,  // the Files pane's window, as last drawn
+    RECT_SETTINGSPANE, // and Settings' window
     RECT_OUTCLOSE,   // the Output window's title bar X, floating
     RECT_THEME0,     // the theme's choices in its open list
     RECT_PANE0 = RECT_THEME0 + THEME_COUNT,  // View's toggle of each pane
@@ -1088,6 +1089,42 @@ struct PermRow {
 };
 
 // The Permissions pane's: see onperms.
+// The Plugins pane's: a host's plugins as its last plugins reply gave
+// them (guiplugins), each with its log's latest lines.
+struct PlugRow {
+    Str        name;
+    Str        path;
+    Str        state;     // on, off or failed
+    Str        problem;
+    Str        log;       // its file, on the host's machine
+    Slice<Str> tools;     // the tools it judges, empty for all
+    b32        all;
+    i64        judged;
+    i64        failed;
+    i64        ran;       // judgments it computed, their fuel, and os_ticks
+    i64        fuel;
+    i64        busy;
+    i64        seq;       // its log's latest line
+    Slice<Str> lines;     // "HH:MM:SS level text"
+};
+
+struct GuiPlugins {
+    GuiHost      *h;      // whose these are, else none yet
+    i64           id;     // the plugins command in flight, else 0
+    i64           at;     // when it was sent, ms
+    Str           err;    // why there are none
+    Slice<PlugRow> rows;
+    Str           sel;    // the plugin whose log shows (in perm)
+    u8            reload[64]; // a plugin to load again, with the next ask
+    i32           reloadlen;
+    u64           reloadh;    // of the host it was asked of (uid)
+    i64           shownseq;  // the log the doc view has: its seq and name
+    Str           shownname; //   (in perm)
+    DocView      *doc;
+    Arena         mem;
+    byte         *base;
+};
+
 struct Perms {
     GuiSession    *s;        // whose these are, else none yet
     i64            id;       // the grants in flight, else 0
@@ -1922,6 +1959,9 @@ struct Gui {
     Changes            changes;    // the Changes pane's
     Perms              perms;      // the Permissions pane's
     b32                permsshown; // and whether it drew this frame
+    GuiPlugins         plugs;      // the Plugins pane's, and whether
+    b32                plugsshown; //   it drew, or a plugin's Settings
+    b32                plugspage;  //   page did
     i32                helppage;   // the Help window's topic (HELP_*)
     Str                iniversion; // the version that last saved the
                                    // layout file, empty if none said
@@ -2107,6 +2147,8 @@ struct Gui {
     i64                cfgsets;    // config.set replies so far
     i64                cfgcreate;  // config.set {create} in flight, 0 if none
     Str                cfgstatus;  // the latest config.set outcome
+    Str                plugreplace; // a module dropped on Settings, to ask to
+                                    // replace the installed one (pluginstall)
     b32                cfgok;      // and whether it worked
     i64                cfgstatusat; // µs, when (cfgsay)
 
@@ -5970,6 +6012,24 @@ static void loadcfg(Gui *g, Arena scratch, Str line)
                 }
             }
         }
+        // A plugin's setting as its manifest declares it, over the schema
+        Json *dc = jsonget(s, "declared");
+        if (dc->type == JSON_OBJECT) {
+            r.type    = jsonstr(jsonget(dc, "type"));
+            r.dflt    = jsonstr(jsonget(dc, "default"));
+            r.desc    = jsonstr(jsonget(dc, "desc"));
+            r.choices = {};
+            for (Json *c = jsonget(dc, "choices")->child; c; c = c->next) {
+                r.choices = push(a, r.choices, jsonstr(c));
+            }
+            if (r.type == "bool") {
+                r.choices = push(a, r.choices, Str("true"));
+                r.choices = push(a, r.choices, Str("false"));
+            }
+        } else if (jsonint(jsonget(s, "undeclared"), 0)) {
+            r.desc = "Not a setting the plugin's manifest declares: it may be "
+                     "a misspelling, or one a newer or older version took";
+        }
         if (r.kind=="ui" && r.key=="theme") {
             themewant = r.value;  // once the rows of its [theme NAME] are in
             themerow  = 1;
@@ -7175,6 +7235,7 @@ enum : iz {
     CHANGES_MEM  = (iz)1<<24,  // the pane's reservation
     CHANGES_ROWS = 1<<14,      // the most files it lists
     PERMS_MEM    = (iz)1<<22,  // the Permissions pane's reservation
+    PLUGS_MEM    = (iz)1<<26,  // the Plugins pane's: lines of every plugin
 };
 
 static void gitstale(Gui *g, GuiSession *s)
@@ -7439,6 +7500,188 @@ static void guiperms(Gui *g)
     cmdsend(g, &w, a);
 }
 
+// The host whose plugins the Plugins pane shows: the shown session's,
+// else the main engine.
+static GuiHost *plughost(Gui *g)
+{
+    GuiSession *s = g->sess;
+    return s && !s->gone ? s->host : g->main;
+}
+
+// Each frame, after drawing: while the Plugins pane or a plugin's
+// Settings page shows, its host's plugins asked for once a second.
+static void guiplugins(Gui *g)
+{
+    GuiPlugins *p    = &g->plugs;
+    b32         page = g->plugspage;
+    GuiHost    *h    = g->plugsshown ? plughost(g) : g->main;  // the pane's first
+    i64         now  = os_time(g->os);
+    g->plugspage = 0;  // until it draws again
+    Str         reload = {p->reload, p->reloadlen};
+    if (reload.len) {
+        // The host it was asked of, if still one; else let go
+        GuiHost *to = 0;
+        for (GuiHost *k = g->hosts; k; k = k->next) {
+            to = k->uid==p->reloadh ? k : to;
+        }
+        p->reloadlen = to ? p->reloadlen : 0;
+        reload       = to ? reload : Str{};
+        h            = to ? to : h;
+    }
+    if ((!g->plugsshown && !page && !reload.len) || p->id || g->quitting ||
+            !engineup(g) || !hostcap(h, "plugins")) {
+        return;
+    } else if (p->h==h && now-p->at<1000 && !reload.len) {
+        schedat(&g->sched, g->sched.now + (1000 - (now-p->at))*1000, DUE_CLOCK);
+        return;
+    }
+    Arena a = newarena(g->cmdr);
+    Buf   b(&a, 64);
+    EvOut w = cmdopen(g, &b, CMD_PLUGINS, 0, h);
+    if (reload.len) {
+        putstrkey(&w.json, "reload", reload);
+        p->reloadlen = 0;
+    }
+    p->id = g->nextid;
+    p->at = now;
+    if (p->h != h) {
+        p->h    = h;
+        p->rows = {};
+        p->err  = {};
+    }
+    cmdsend(g, &w, a);
+}
+
+// Load a plugin again, of the host whose plugins show: with the next
+// ask, at once.
+static void plugreload(Gui *g, Str name, b32 main)
+{
+    GuiPlugins *p = &g->plugs;
+    GuiHost    *h = main ? g->main : p->h;
+    if (h && name.len<=countof(p->reload)) {
+        p->reloadh = h->uid;
+        copybytes(p->reload, name.data, name.len);
+        p->reloadlen = (i32)name.len;
+        schedat(&g->sched, g->sched.now, DUE_CLOCK);
+    }
+}
+
+static Str  homeshow(Arena *, GuiHost *, Str);
+static void cfgselect(Gui *, Str, Str);
+static void setpane(Gui *, i32, b32);
+
+// A module dropped on Settings: copied into the plugins folder beside
+// the user's file (the main engine's, always on this machine), as the
+// file it is, asking first to replace another, then its page shown.
+// Its folder's listing names it once the engine reads the configuration
+// again, as config.get does.
+static void pluginstall(Gui *g, Arena scratch, Str path, b32 confirmed)
+{
+    Str  dir  = jsonstr(jsonget(g->cfg, "plugdir"));
+    Str  base = basename(path);
+    Str  name = endswith(base, ".wasm") ? takehead(base, base.len-5) : Str{};
+    Str  why  = {};
+    Read rd   = {};
+    if (!dir.len) {
+        why = "plugins go beside your own prospero.ini, which there isn't yet";
+    } else if (!cfgplugname(name)) {
+        why = "a plugin is a WebAssembly module, a file named NAME.wasm, "
+              "NAME of letters, digits, '-', '_' and '.'";
+    } else if ((rd = os_read(g->os, &scratch, path, 16<<20)).err) {
+        why = rd.err==READ_TOOBIG ? Str("it is too big (16 MB at most)")
+                                  : Str("it can't be read");
+    } else if (!startswith(rd.data, Str((u8 *)"\0asm", 4))) {
+        why = "it isn't a WebAssembly module";
+    }
+    if (why.len) {
+        cfgsay(g, concat(&scratch, concat(&scratch, concat(&scratch, "Not installed, ",
+                                                           base), ": "), why), 0);
+        return;
+    }
+
+    Str  dest = join(&scratch, dir, base);
+    Read old  = os_read(g->os, &scratch, dest, 16<<20);
+    if (old.err!=READ_NOTFOUND && old.data!=rd.data && !confirmed) {
+        if (g->plugreplace.len) {
+            // One asked at a time: a drop of several asks of the first
+            cfgsay(g, concat(&scratch, concat(&scratch, "Not installed, ", base),
+                             ": another of that name is there, and one replace "
+                             "is asked already"), 0);
+            return;
+        }
+        g->plugreplace = clone(&g->perm, path);  // asked by the Replace plugin? modal
+        return;
+    } else if (old.data != rd.data) {
+        os_mkdirs(g->os, scratch, dir);
+        if (!os_write(g->os, scratch, dest, rd.data)) {
+            cfgsay(g, concat(&scratch, "Couldn't write ", homeshow(&scratch, g->main, dest)), 0);
+            return;
+        }
+        cfgsay(g, concat(&scratch, "Installed in the plugins folder: ", base), 1);
+    } else {
+        cfgsay(g, concat(&scratch, "Already installed, the same: ", base), 1);
+    }
+    g->cfgstale = 1;  // asked again, after any reply in flight
+    cfgselect(g, "plugin", clone(&g->perm, name));
+    setpane(g, PANE_SETTINGS, 1);
+}
+
+// A log line as the pane shows it: its local time, level and text.
+static Str pluglinetext(Os *os, Arena *a, Json *k)
+{
+    i64 ms  = jsonint(jsonget(k, "ts"), 0);
+    i64 t   = ms/1000 + os_utcoffset(os, ms);
+    i64 day = ((t % 86400) + 86400) % 86400;
+    i64 hms[] = {day/3600, day/60%60, day%60};
+    Buf b(a, 64);
+    for (i32 i = 0; i < 3; i++) {
+        putbyte(&b, (u8)('0' + hms[i]/10));
+        putbyte(&b, (u8)('0' + hms[i]%10));
+        putbyte(&b, i<2 ? ':' : ' ');
+    }
+    print(&b, jsonstr(jsonget(k, "level")));
+    putbyte(&b, ' ');
+    print(&b, jsonstr(jsonget(k, "text")));
+    return finish(&b);
+}
+
+static void onplugins(Gui *g, Json *j, b32 ok, Str err)
+{
+    GuiPlugins *p = &g->plugs;
+    if (!p->base) {
+        p->mem  = newarena(os_reserve(g->os, PLUGS_MEM));
+        p->base = p->mem.beg;
+    }
+    p->mem.beg = p->base;
+    Arena *m   = &p->mem;
+    p->rows    = {};
+    p->err     = ok ? Str{} : clone(m, err.len ? err : Str("cannot list the plugins"));
+    for (Json *k = jsonget(j, "plugins")->child; ok && k; k = k->next) {
+        PlugRow r = {};
+        r.name    = clone(m, jsonstr(jsonget(k, "name")));
+        r.path    = clone(m, jsonstr(jsonget(k, "path")));
+        r.state   = clone(m, jsonstr(jsonget(k, "state")));
+        r.problem = clone(m, jsonstr(jsonget(k, "problem")));
+        r.log     = clone(m, jsonstr(jsonget(k, "log")));
+        r.judged  = jsonint(jsonget(k, "judged"), 0);
+        r.failed  = jsonint(jsonget(k, "failed"), 0);
+        r.ran     = jsonint(jsonget(k, "ran"), 0);
+        r.fuel    = jsonint(jsonget(k, "fuel"), 0);
+        r.busy    = jsonint(jsonget(k, "busy"), 0);
+        r.seq     = jsonint(jsonget(k, "seq"), 0);
+        Json *tc  = jsonget(k, "tool_calls");
+        r.all     = tc->type != JSON_ARRAY;
+        for (Json *x = tc->child; x; x = x->next) {
+            r.tools = push(m, r.tools, clone(m, jsonstr(x)));
+        }
+        for (Json *x = jsonget(k, "lines")->child; x; x = x->next) {
+            r.lines = push(m, r.lines, pluglinetext(g->os, m, x));
+        }
+        p->rows = push(m, p->rows, r);
+    }
+    scheddirty(&g->sched);
+}
+
 // A path's state set in the pane: none, read, write or deny.
 static void guigrantpath(Gui *g, GuiSession *s, Str path, Str access)
 {
@@ -7600,6 +7843,13 @@ static void onreply(Gui *g, GuiHost *h, Arena scratch, EvRec *r, Str line)
     case CMD_SKILLFETCH:
         if (q.s && q.s->fetchid==id) {
             onskillfetch(g, q.s, ok, err);
+        }
+        return;
+
+    case CMD_PLUGINS:
+        if (g->plugs.id == id) {
+            g->plugs.id = 0;
+            onplugins(g, j, ok, err);
         }
         return;
 
@@ -9982,6 +10232,7 @@ static void reissue(Gui *g)
         case CMD_OFFER:
         case CMD_MCP:
         case CMD_APPROVE:
+        case CMD_PLUGINS:
             // Each holds an id that its reply clears, until which no
             // other is asked for
             lostreply(g, e, q);
@@ -15351,6 +15602,7 @@ static void gui_frame(Gui *g)
     draftpoll(g, s);
     guigit(g);
     guiperms(g);
+    guiplugins(g);
     if (g->ctrs) {
         ctrpurge(g, os_time(g->os));
     }
@@ -16110,6 +16362,7 @@ enum : i32 {
     T_TOOLPATH,    // the latest tool row's path drawn, a link to its file
     T_TOOLHEAD,    // and its header, left of the path
     T_FILESPANE,   // the middle of the Files pane
+    T_SETTINGSPANE, // and of Settings
     T_OUTCLOSE,    // the Output window's title bar X
     T_PRESSED,     // T_NAMED's item, where it was at the drag's OP_DOWN
     T_POINTER,     // where the pointer was last moved, for a drag on
@@ -16620,6 +16873,9 @@ enum : i32 {
     CHK_RECENTROWS,   // the main host's model pickers begin Recent with
                       // its model used last, as the host lists it now
     CHK_SPELL,        // the Prompt's words underlined, '|' joined
+    CHK_ASKKIND,      // the latest ask is of the kind text, by text's
+                      // plugin after a '|' if any, and pending
+    CHK_PLUGSEL,      // the Plugins pane shows the log of the plugin text
     CHK_COUNT,
 };
 
@@ -16995,6 +17251,7 @@ static Str chknames[] = {
     "the session is unread, in bold, or not, as said",
     "the model pickers' Recent begins with the model used last",
     "the Prompt's misspelled words are underlined",
+    "the ask is the plugins'", "the plugin picked shows its log",
 };
 static_assert(countof(chknames) == CHK_COUNT);
 
@@ -17102,6 +17359,8 @@ enum : i32 {
     W_TERMRAN,    // dx external terminals launched, or noted (termlaunch)
     W_NAMEDSTILL, // the item named text drew in one place for 3 frames
     W_TASKLIVE,   // both task rows heard from their subagents at work (#156)
+    W_PLUGIN,     // text "NAME|STATE|LINE": the Plugins pane's NAME is in
+                  // STATE, with a log line containing LINE (empty: any)
 };
 
 static Str waitnames[] = {
@@ -17133,8 +17392,9 @@ static Str waitnames[] = {
     "Files tabs of the remote attached or dropped",
     "a setting's value", "an external terminal", "the named item to settle",
     "the subagents' progress",
+    "a plugin's state",
 };
-static_assert(countof(waitnames) == W_TASKLIVE+1);
+static_assert(countof(waitnames) == W_PLUGIN+1);
 
 enum : i32 {
     KEY_CTRL  = 1,
@@ -24593,6 +24853,88 @@ static DriveOp termops[] = {
     {OP_CLOSE, 0, 0, 0, 0, ""},  // with nothing busy, it quits at once
 };
 
+// --plugins: the Plugins pane lists a plugin that judges calls, its log
+// lines, and one that failed to load, with its problem; that one's
+// Settings page says why too; and the working one asks about a call,
+// the ask card answered (tests/gui.py's [plugin asker] and [plugin bad])
+static DriveOp pluginsops[] = {
+    {OP_WAIT, W_ENGINE, 0, 0, 10000, ""},
+    {OP_WAIT, W_CONFIG, 0, 0, 10000, ""},
+    {OP_MARK, 0, 0, 0, 1000, ""},
+    FIRSTRUN(0),
+    {OP_CHECK, CHK_PANECLOSED, 0, 0, 0, "Plugins"},
+    SHOWPANE("Plugins"),
+    {OP_WAIT, W_PLUGIN, 0, 0, 10000, "asker|on|testplug: initialized"},
+    {OP_WAIT, W_PLUGIN, 0, 0, 10000, "bad|failed|prospero.sleep"},
+    {OP_WAIT, W_NAMED, 0, 0, 5000, "plugin bad"},
+    {OP_CHECK, CHK_PLUGSEL, 0, 0, 0, "asker"},
+    {OP_SHOT, 0, 0, 0, 300, "plugins-pane"},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "plugin bad"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_PLUGSEL, 0, 0, 0, "bad"},
+    // Its Settings page says it isn't working, and why
+    SHOWPANE("Settings"),
+    {OP_WAIT, W_CONFIG, 0, 0, 5000, ""},
+    {OP_SHOWPAGE, 0, 0, 0, 300, "plugin bad"},
+    {OP_MOVE, T_PAGEITEM, 0, 0, 100, "plugin bad"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_PAGE, 0, 0, 0, "plugin bad"},
+    {OP_WAIT, W_NAMED, 0, 0, 5000, "plugin state bad"},
+    {OP_SHOT, 0, 0, 0, 300, "plugins-page"},
+    // A call it asks about: the ask card, allowed, and the call runs
+    {OP_NEWSESSION, 0, 0, 0, 0, ""},
+    {OP_WAIT, W_SESSION, 0, 0, 10000, ""},
+    {OP_PROMPT, 0, 0, 0, 100, "Ask a plugin."},
+    {OP_WAIT, W_ASK, 0, 0, 10000, ""},
+    {OP_MARK, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_ASKKIND, 0, 0, 0, "plugin|testplug asks about glob"},
+    {OP_SHOT, 0, 0, 0, 300, "plugins-ask"},
+    {OP_MOVE, T_ALLOW, 0, 0, 200, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_WAIT, W_SAID, 0, 0, 10000, "Judged."},
+    {OP_WAIT, W_PLUGIN, 0, 0, 10000, "asker|on|testplug: judging glob"},
+    // A module in the plugins folder that no section names: Settings
+    // lists it, and its page sets it up, off (Settings is open already:
+    // the shortcut brings it to the front)
+    CMDKEY(GKEY_COMMA, 500),
+    {OP_CHECK, CHK_PANEFOCUS, 0, 0, 0, "Settings"},
+    {OP_SHOWPAGE, 0, 0, 0, 300, "plugin spare"},
+    {OP_WAIT, W_NAMED, 0, 0, 5000, "found plugin spare"},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "found plugin spare"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_WAIT, W_NAMED, 0, 0, 5000, "plugin setup spare"},
+    {OP_CHECK, CHK_PAGE, 0, 0, 0, "plugin spare"},
+    {OP_SHOT, 0, 0, 0, 300, "plugins-found"},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "plugin setup spare"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_WAIT, W_PLUGIN, 0, 0, 10000, "spare|off|off: enabled = no"},
+    {OP_WAIT, W_NAMED, 0, 0, 5000, "plugin reload spare"},
+    // Reload, on the page of one loaded: the new instance replaces it
+    {OP_SHOWPAGE, 0, 0, 0, 300, "plugin asker"},
+    {OP_MOVE, T_PAGEITEM, 0, 0, 100, "plugin asker"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_PAGE, 0, 0, 0, "plugin asker"},
+    {OP_WAIT, W_NAMED, 0, 0, 5000, "plugin reload asker"},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "plugin reload asker"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_WAIT, W_PLUGIN, 0, 0, 10000, "asker|on|they replace the previous ones"},
+    // A module dropped on Settings is installed in the folder, its page
+    // shown to set it up
+    {OP_DROP, T_SETTINGSPANE, 0, 4, 4, "dropped.wasm"},
+    {OP_WAIT, W_NAMED, 0, 0, 10000, "plugin setup dropped"},
+    {OP_CHECK, CHK_PAGE, 0, 0, 0, "plugin dropped"},
+    {OP_SHOT, 0, 0, 0, 300, "plugins-dropped"},
+    {OP_SUMMARY, 0, 0, 0, 0, ""},
+    {OP_CLOSE, 0, 0, 0, 0, ""},
+};
+
 static DriveOp changesops[] = {
     {OP_WAIT, W_ENGINE, 0, 0, 10000, ""},
     {OP_WAIT, W_CONFIG, 0, 0, 10000, ""},
@@ -27242,6 +27584,7 @@ static ImVec2 targetpos(Gui *g, Arena scratch, i32 t)
     case T_UNDO:        return rectcenter(g->rects[RECT_UNDO]);
     case T_TOOLPATH:    return rectcenter(g->rects[RECT_TOOLPATH]);
     case T_FILESPANE:   return rectcenter(g->rects[RECT_FILESPANE]);
+    case T_SETTINGSPANE: return rectcenter(g->rects[RECT_SETTINGSPANE]);
     case T_TOOLHEAD: {
         Rect r = g->rects[RECT_TOOLPATH];
         return r.x1>r.x0 ? v2(r.x0 - 24*g->scale, (r.y0+r.y1)/2) : v2(-1, -1);
@@ -28781,6 +29124,23 @@ static b32 drivewaitdone(Gui *g)
     case W_NAMEDCLOSED: {
         GuiHost *h = findhost(g, GH_REMOTE, g->ops[g->drivepc-1].text);
         return h && !h->r && h->state==RS_CLOSED;
+    }
+    case W_PLUGIN: {
+        Cut name  = cut(g->ops[g->drivepc-1].text, '|');
+        Cut state = cut(name.tail, '|');
+        for (iz i = 0; i < g->plugs.rows.len; i++) {
+            PlugRow *r = &g->plugs.rows[i];
+            if (r->name!=name.head || r->state!=state.head) {
+                continue;
+            }
+            for (iz k = 0; k < r->lines.len; k++) {
+                if (find(r->lines[k], state.tail) >= 0) {
+                    return 1;
+                }
+            }
+            return !state.tail.len;
+        }
+        return 0;
     }
     case W_MCPSTATE: {
         u32 dot = 0;
@@ -30757,6 +31117,16 @@ static b32 drivecheck(Gui *g, i32 chk)
         return g->linkopened == g->ops[g->drivepc-1].text;
     case CHK_CFGSEARCH:
         return g->cfgfindon;
+    case CHK_ASKKIND: {
+        ViewMsg *m    = lastmsg(g, VIEW_ASK);
+        Cut      want = cut(g->ops[g->drivepc-1].text, '|');
+        return m && m->tool->answer==VASK_PENDING && m->tool->kind==want.head &&
+               (!want.ok || find(m->tool->detail, want.tail)>=0);
+    }
+    case CHK_PLUGSEL: {
+        GuiPlugins *p = &g->plugs;
+        return p->shownname==g->ops[g->drivepc-1].text && p->doc;
+    }
     case CHK_PAGE: {
         Arena a    = g->frame;
         Str   want = g->ops[g->drivepc-1].text;
@@ -32379,7 +32749,18 @@ static Str flatjpeg(Arena *a, i32 w, i32 h)
 // h numbered lines of text (.txt).
 static Str dropbody(Arena *a, Str name, u8 *px, i32 w, i32 h)
 {
-    if (endswith(name, ".jpg")) {
+    if (endswith(name, ".wasm")) {
+        // A module of no code, its manifest a custom section
+        Str man = "{\"description\": \"Dropped by the checklist.\"}";
+        Buf b(a, 64 + man.len);
+        print(&b, Str((u8 *)"\0asm\1\0\0\0", 8));
+        putbyte(&b, 0);
+        putbyte(&b, (u8)(1 + 8 + man.len));
+        putbyte(&b, 8);
+        print(&b, "prospero");
+        print(&b, man);
+        return finish(&b);
+    } else if (endswith(name, ".jpg")) {
         return flatjpeg(a, w, h);
     } else if (endswith(name, ".pdf")) {
         return droppdf(a, h);
@@ -34017,7 +34398,7 @@ static i32 gui_main(Os *os, Arena mem, Str *args, i32 nargs)
     b32 background = 0, attach = 0, remote = 0, compose = 0, sidebar = 0, plan = 0;
     b32 launch = 0, first = 0, mcp = 0, hosttask = 0, changes = 0, thin = 0;
     b32 terminal = 0, a11y = 0;
-    b32 containers = 0, builtin = 0, memsoak = 0;
+    b32 containers = 0, builtin = 0, memsoak = 0, plugins = 0;
     i64 history = 0;
     Str opendir = {};  // prospero DIR, as given
     i32 bench   = 0;
@@ -34070,6 +34451,8 @@ static i32 gui_main(Os *os, Arena mem, Str *args, i32 nargs)
             plan = probe = 1;
         } else if (a == "--changes") {
             changes = probe = 1;
+        } else if (a == "--plugins") {
+            plugins = probe = 1;
         } else if (a == "--terminal") {
             terminal = probe = 1;
         } else if (a == "--a11y") {
@@ -34163,7 +34546,7 @@ static i32 gui_main(Os *os, Arena mem, Str *args, i32 nargs)
     g->enginekind = fake ? ENGINE_FAKE : subprocess ? ENGINE_SUBPROCESS : ENGINE_INPROC;
     if (drive || idle || streamtest || e2e || settings || enginestop ||
             background || attach || remote || compose || sidebar || plan || launch ||
-            first || mcp || hosttask || changes || thin || containers || terminal || a11y ||
+            first || mcp || hosttask || changes || plugins || thin || containers || terminal || a11y ||
             builtin || memsoak) {
         g->drive = 1;
         if (memsoak) {
@@ -34205,6 +34588,9 @@ static i32 gui_main(Os *os, Arena mem, Str *args, i32 nargs)
         } else if (changes) {
             g->ops  = changesops;
             g->nops = countof(changesops);
+        } else if (plugins) {
+            g->ops  = pluginsops;
+            g->nops = countof(pluginsops);
         } else if (compose) {
             g->ops  = compose==1 ? composeops : compose2ops;
             g->nops = compose==1 ? countof(composeops) : countof(compose2ops);

@@ -859,6 +859,7 @@ enum : i32 {
     DENY_BYPASS,   // not denied: the user turned on Bypass mode
     DENY_SHARED,   // not denied: approved in another session, or apart
                    // from any (approve), for every session waiting
+    DENY_PLUGIN,   // not denied: a plugin allowed the call (plugcheck)
     DENY_COUNT,
 };
 

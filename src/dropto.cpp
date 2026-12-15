@@ -13,7 +13,10 @@
 //   3. with Open file shown, the first file fills its field;
 //   4. with another modal up, files attach behind it;
 //   5. at a point over the Files pane, files open there;
-//   6. otherwise files attach to the next message.
+//   6. at a point over Settings, files install as plugins (WebAssembly
+//      modules, copied into the plugins folder), or, with no plugins
+//      folder, are refused;
+//   7. otherwise files attach to the next message.
 // Files dropped together attach together or not at all: when they don't
 // all fit, none do, and the words say why (amber). Folders dropped with
 // files still start their New session, so that drop is never refused
@@ -68,6 +71,7 @@ enum : i32 {
     DROPTO_NEWSESSION,  // the New session dialog, in the folder
     DROPTO_FILES,       // the Files pane, a tab each
     DROPTO_ATTACH,      // the next message's attachments
+    DROPTO_PLUGIN,      // the plugins folder, from Settings
     DROPTO_COUNT,
 };
 
@@ -76,6 +80,8 @@ struct DropFacts {
     b32 askshown;   // Open file asks for a path
     b32 modal;      // another modal is up
     b32 overfiles;  // the point is over the Files pane
+    b32 oversettings; // or over Settings
+    Str plugwhy;    // why no plugin installs, if none does
     Str attachwhy;  // why the session takes no attachment, if it doesn't
     i32 room;       // attachments the message has room for
     i32 attachmax;  // a message's attachments, at most
@@ -92,7 +98,7 @@ struct DropWhere {
 
 static Str droptoname(i32 to)
 {
-    static Str const names[] = {"none", "field", "newsession", "files", "attach"};
+    static Str const names[] = {"none", "field", "newsession", "files", "attach", "plugin"};
     static_assert(countof(names) == DROPTO_COUNT);
     return to>=0 && to<DROPTO_COUNT ? names[to] : Str{};
 }
@@ -151,6 +157,16 @@ static DropWhere dropwhere(Arena *a, DropFacts f, DropLoad l)
         w.label  = dropcount(a, "Open", n, " in Files");
         w.detail = n>f.tabs ? dropcount(a, "only the last", f.tabs, " stay open")
                             : Str("to read, not attached");
+    } else if (!f.modal && f.at && f.oversettings) {
+        w.to     = DROPTO_PLUGIN;
+        w.label  = n>1 ? dropcount(a, "Install", n, " as plugins") : Str("Install as a plugin");
+        w.detail = "a WebAssembly module (.wasm), copied into the plugins folder";
+        if (f.plugwhy.len) {
+            w.label  = "Not installed";
+            w.detail = f.plugwhy;
+            w.amber  = 1;
+            w.refuse = known && !dirs;
+        }
     } else {
         w.to     = DROPTO_ATTACH;
         w.label  = dropcount(a, "Attach", n, "");

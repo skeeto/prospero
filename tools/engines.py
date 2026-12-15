@@ -58,7 +58,7 @@ leaves out the Linux ones, and says so.
 The Linux builds get the source as an archive of the working tree (what
 git tracks and what it would add, so uncommitted changes too) through
 scp, into --remote-dir on HOST. --deps DIR names a directory of
-FetchContent sources (mbedtls-src, cpp-httplib-src) for the builds here
+FetchContent sources (mbedtls-src, cpp-httplib-src, swashm-src) for the builds here
 and on HOST; without it CMake downloads them.
 """
 
@@ -78,7 +78,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 IMAGE = "prospero-toolchain"
 # FetchContent sources: as --deps holds them, and as deps/ names them
 DEPS = [("mbedtls-src", "mbedtls"), ("cpp-httplib-src", "cpp-httplib"),
-        ("wuffs-src", "wuffs")]
+        ("wuffs-src", "wuffs"), ("swashm-src", "swashm")]
 PLATFORMS = ["macos-arm64", "linux-aarch64", "linux-x86_64", "linux-armv6",
              "windows-x86_64", "windows-i686"]
 # Built only in the toolchain image, and with no desktop helper
@@ -331,8 +331,8 @@ def main():
                          "(default: $PROSPERO_LINUX_HOST)")
     ap.add_argument("--remote-dir", default="/tmp/prospero-engines",
                     help="its build directory (default: /tmp/prospero-engines)")
-    ap.add_argument("--deps", help="FetchContent sources: mbedtls-src, cpp-httplib-src "
-                                   "(and wuffs-src, for --docker)")
+    ap.add_argument("--deps", help="FetchContent sources: mbedtls-src, cpp-httplib-src, "
+                                   "swashm-src (and wuffs-src, for --docker)")
     ap.add_argument("--docker", action="store_true",
                     help="build the Linux and Windows engines in the toolchain "
                          "image (tools/toolchain), as releases are")

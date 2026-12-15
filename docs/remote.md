@@ -172,8 +172,10 @@ A remote whose engine is older than this program shows the operations
 it lacks disabled, and a host's menu has Update engine, which deploys
 this version's engine there and reconnects to it once nothing runs.
 Its sessions' model picker lists the models of the remote's own
-configuration. `list = connected` leaves a remote out of the sidebar
-until it is connected.
+configuration, and its own `[plugin]` sections judge its sessions'
+tool calls, with modules on that machine (the Plugins pane shows them
+while one of its sessions is shown). `list = connected` leaves a remote
+out of the sidebar until it is connected.
 
 The agent's task tool may start a subagent on a remote (one reached by
 `exec` included, as `via = exec`), or on Windows in a WSL distro, by its name (`host`), with `cwd` there. The parent's

@@ -3795,7 +3795,7 @@ def sc_mcp_http_timeout(model, n, req):
 # prompt that began the turn picks the reply, and the step is how many
 # responses the turn has had so far.
 
-GUI_PROMPTS = ("Stream slowly", "Run the tools", "be allowed", "wait for nobody",
+GUI_PROMPTS = ("Ask a plugin", "Stream slowly", "Run the tools", "be allowed", "wait for nobody",
                "Steer me", "Cancel me", "Close me", "Stream fast", "Stream at 100",
                "Say hello", "Stall for", "Fail once", "Hold me", "Show the themes",
                "Start subagents", "Start more subagents", "Report as a subagent",
@@ -4425,6 +4425,12 @@ def sc_gui(model, n, req):
         yield from finish(model, "tool_calls")
     elif "Hold me" in prompt:
         yield from answer(model, "Let go.")
+    elif "Ask a plugin" in prompt:
+        # A call the GUI checklist's plugin asks about (tests/gui.py)
+        if step == 0:
+            yield from tool(model, n, "glob", {"pattern": "*.txt"})
+        else:
+            yield from answer(model, "Judged.")
     elif "Show the themes" in prompt:
         # Reasoning, markdown with code, an edit (a diff), then a write
         # outside that asks, which the checklist answers
@@ -7798,6 +7804,71 @@ sc_cost_bg_task_b = sc_bg_task_b
 sc_cost_web_anthropic = sc_web_anthropic
 
 
+# Plugins (tests/scenarios.py)
+
+def sc_plugin_deny(model, n, req):
+    yield from mcp_steps(model, n, req, [
+        ("shell", {"command": "grep -rn foo ."}),
+        ("shell", {"command": "echo searched nothing"}),
+        ("read", {"path": "hello.txt"}),
+        "Done."])
+
+
+def sc_plugin_pass(model, n, req):
+    yield from mcp_steps(model, n, req, [("read", {"path": "hello.txt"}), "Done."])
+
+
+def sc_plugin_allow(model, n, req):
+    yield from mcp_steps(model, n, req, [
+        ("read", {"path": "../outside.txt"}),
+        ("write", {"path": "../prospero.ini", "content": "[guard]\n"}),
+        "Done."])
+
+
+def sc_plugin_ask(model, n, req):
+    yield from mcp_steps(model, n, req, [("read", {"path": "hello.txt"}), "Done."])
+
+
+def sc_plugin_fail(model, n, req):
+    yield from mcp_steps(model, n, req, [
+        ("read", {"path": "hello.txt"}),
+        ("read", {"path": "hello.txt"}),
+        "Done."])
+
+
+def sc_plugin_unloaded(model, n, req):
+    yield from mcp_steps(model, n, req, [("read", {"path": "hello.txt"}), "Done."])
+
+
+def sc_plugin_reload(model, n, req):
+    # One read a turn
+    if req["messages"][-1].get("role") == "user":
+        yield from tool(model, n, "read", {"path": "hello.txt"})
+    else:
+        yield from answer(model, "Done.")
+
+
+def sc_plugin_status(model, n, req):
+    yield from mcp_steps(model, n, req, [("shell", {"command": "echo hi"}), "Done."])
+
+
+def sc_plugin_keep(model, n, req):
+    # One read a turn
+    if req["messages"][-1].get("role") == "user":
+        yield from tool(model, n, "read", {"path": "hello.txt"})
+    else:
+        yield from answer(model, "Done.")
+
+
+def sc_plugin_found(model, n, req):
+    yield from mcp_steps(model, n, req, [
+        ("write", {"path": "../plugins/notes.txt", "content": "x\n"}), "Done."])
+
+
+def sc_plugin_cancel(model, n, req):
+    yield from mcp_steps(model, n, req, [("read", {"path": "hello.txt"}), "Done."])
+
+
 SCENARIOS = {name[3:]: fn for name, fn in globals().items()
              if name.startswith("sc_")}
 
@@ -8440,3 +8511,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+

@@ -1179,7 +1179,8 @@ static Str livelabel(View *v, i32 state)
            state==LIVE_WORKTREE ? Str("making the worktree") :
            state==LIVE_RELAY    ? (v && v->relaywin ? Str("paused: no window")
                                                     : Str("paused: no relay")) :
-           state==LIVE_AUTH     ? Str("signing in again") : livenames[state];
+           state==LIVE_AUTH     ? Str("signing in again") :
+           state==LIVE_PLUGIN   ? Str("waiting for a plugin") : livenames[state];
 }
 
 // A whole number with thousands separated: 12,345.
@@ -1974,6 +1975,7 @@ static ImVec2 drawheader(Gui *g, Pen *p, View *v, ViewMsg *m, i64 nowms)
                       t->by=="policy"  ? Str(": nobody could answer") :
                       t->by=="interrupted" ? Str(": the harness stopped while asking") :
                       t->by=="shared"  ? Str(" for every session") :
+                      t->by=="plugin"  ? concat(&a, " by plugin ", t->note) :
                       t->by=="stopped" ? Str(": the engine stopped") : Str(""));
             pen(p, finish(&c), STYLE_BOLD, ok ? pal->ok : pal->bad);
         }
@@ -12129,6 +12131,13 @@ static void drawdragover(Gui *g)
             rd = 6*sc;
         }
         break;
+    case DROPTO_PLUGIN:
+        if (ImGuiWindow *sw = ImGui::FindWindowByName(panenames[PANE_SETTINGS])) {
+            ImRect r = sw->OuterRectClipped;
+            at = {r.Min.x, r.Min.y, r.Max.x, r.Max.y};
+            rd = 6*sc;
+        }
+        break;
     case DROPTO_NEWSESSION:
         at = d->place[DROPTO_NEWSESSION];
         if (at.x1<=at.x0 || at.y1<=at.y0) {
@@ -13015,6 +13024,44 @@ static void drawsessdialogs(Gui *g)
             }
             ImGui::CloseCurrentPopup();
         } else if (cancel) {
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+    }
+
+    // A module dropped on Settings whose file is installed already, and
+    // differs (pluginstall)
+    if (g->plugreplace.len && !ImGui::IsPopupOpen("Replace plugin?")) {
+        ImGui::OpenPopup("Replace plugin?");
+    }
+    ImGui::SetNextWindowSize(v2(460*sc, 0));
+    if (ImGui::BeginPopupModal("Replace plugin?", 0, ImGuiWindowFlags_AlwaysAutoResize)) {
+        Str base = basename(g->plugreplace);
+        Buf b(&a, 256);
+        print(&b, "The plugins folder has a module named ");
+        print(&b, base);
+        print(&b, " already. Replace it with the one dropped? A plugin set "
+                  "up from it loads the new one, and goes on with the old "
+                  "one if the new one doesn't load.");
+        ImGui::PushTextWrapPos(440*sc);
+        ImGui::TextUnformatted(cstr0(&a, finish(&b)));
+        ImGui::PopTextWrapPos();
+        ImGui::Spacing();
+        b32 done = !g->plugreplace.len;
+        if (ImGui::Button("Replace", v2(120*sc, 0))) {
+            Str path = g->plugreplace;
+            g->plugreplace = {};
+            pluginstall(g, a, path, 1);
+            done = 1;
+        }
+        itemnamed(g, "plugin replace ok");
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel", v2(120*sc, 0)) || modalkey(ImGuiKey_Escape)) {
+            done = 1;
+        }
+        itemnamed(g, "plugin replace cancel");
+        if (done) {
+            g->plugreplace = {};
             ImGui::CloseCurrentPopup();
         }
         ImGui::EndPopup();
@@ -16932,6 +16979,32 @@ static void drawcfglist(Gui *g, Arena scratch, b32 combo)
                 ImGui::PopID();
             }
         }
+        if (kind == "plugin") {
+            // Modules in the plugins folder that no section names yet
+            b32 head = 0;
+            for (Json *m = jsonget(g->cfg, "plugins")->child; m; m = m->next) {
+                Str pn = jsonstr(jsonget(m, "name"));
+                if (!jsonint(jsonget(m, "found"), 0) || cfghas(g, kind, pn)) {
+                    continue;
+                }
+                if (!head && !combo) {
+                    ImGui::TextDisabled("In the plugins folder");
+                }
+                head = 1;
+                b32 sel = !g->cfgdiag && g->cfgpkind==kind && g->cfgpname==pn;
+                Str tip = jsonstr(jsonget(m, "desc"));
+                tip = tip.len ? concat(&a, tip, " (not set up)") : Str("Not set up");
+                pushstr(concat(&a, "found ", pn));
+                b32 pick = cfgitem(g, a, combo, pn, sel, tip, 0, 0);
+                itemnamed(g, concat(&a, "found plugin ", pn));
+                if (pick) {
+                    navjump(g);
+                    cfgselect(g, kind, pn);
+                }
+                cfgreveal(g, cfgpagekey(&a, kind, pn), sel);
+                ImGui::PopID();
+            }
+        }
         Buf ab(&a, 64);
         print(&ab, "Add ");
         print(&ab, kind=="mcp" ? Str("MCP server") : kind);
@@ -17738,6 +17811,149 @@ static void drawmcp(Gui *g, Arena a, Str name)
     ImGui::PopID();
 }
 
+// A plugin's module, as config.get lists it (its own section's, or one
+// found in the plugins folder), null if none.
+static Json *cfgplugof(Gui *g, Str name)
+{
+    for (Json *m = jsonget(g->cfg, "plugins")->child; m; m = m->next) {
+        if (jsonstr(jsonget(m, "name")) == name) {
+            return m;
+        }
+    }
+    return 0;
+}
+
+// Show the plugins folder beside the user's file, made if missing.
+static void plugreveal(Gui *g, Arena a)
+{
+    Str dir = jsonstr(jsonget(g->cfg, "plugdir"));
+    if (dir.len) {
+        os_mkdirs(g->os, a, dir);
+        if (!os_guireveal(g->os, a, dir)) {
+            g->lasterr = clone(&g->perm, concat(&a, "cannot show ", dir));
+        }
+    }
+}
+
+// A plugin's page, above its settings: what its manifest says it is, its
+// state as the main engine has it (guiplugins asks while the page
+// shows), and what is wrong; for a module in the plugins folder that no
+// section names yet, a way to set it up.
+static void drawplugpage(Gui *g, Arena a, Str name)
+{
+    f32         sc    = g->scale;
+    ImGuiStyle &st    = ImGui::GetStyle();
+    GuiPlugins *p     = &g->plugs;
+    PlugRow    *r     = 0;
+    Json       *m     = cfgplugof(g, name);
+    b32         found = m && jsonint(jsonget(m, "found"), 0);
+    g->plugspage = 1;
+    for (iz i = 0; p->h==g->main && i < p->rows.len; i++) {
+        r = p->rows[i].name==name ? &p->rows[i] : r;
+    }
+    pushstr(concat(&a, "plugin ", name));
+
+    Str desc    = jsonstr(jsonget(m, "desc"));
+    Str version = jsonstr(jsonget(m, "version"));
+    if (desc.len || version.len) {
+        Buf d(&a, 256);
+        print(&d, desc.len ? desc : Str("(no description)"));
+        if (version.len) {
+            print(&d, " (version ");
+            print(&d, version);
+            putbyte(&d, ')');
+        }
+        ImGui::PushTextWrapPos(0);
+        text(finish(&d));
+        ImGui::PopTextWrapPos();
+    }
+
+    u32 dot = g->pal->dim;
+    Buf b(&a, 256);
+    Str path    = homeshow(&a, g->main, jsonstr(jsonget(m, "path")));
+    Str problem = jsonstr(jsonget(m, "problem"));
+    if (found) {
+        print(&b, "In the plugins folder, not set up: ");
+        print(&b, path);
+        if (problem.len) {
+            print(&b, ", but ");
+            print(&b, problem);
+            dot = g->pal->bad;
+        }
+    } else if (!hostcap(g->main, "plugins")) {
+        print(&b, "The engine is a version without plugins");
+    } else if (p->h!=g->main || (!r && p->id)) {
+        print(&b, "Reading\xe2\x80\xa6");
+    } else if (!cfghead(g, "plugin", name, 1)) {
+        print(&b, "Not loaded: a plugin comes only from your own file");
+        dot = g->pal->bad;
+    } else if (!r) {
+        print(&b, "Not loaded yet: the engine reads the configuration again "
+                  "as a session next acts");
+    } else if (r->state == "on") {
+        print(&b, "Loaded, ");
+        print(&b, homeshow(&a, g->main, r->path));
+        print(&b, r->all ? Str(": it judges every tool's calls") : Str(""));
+        dot = g->pal->ok;
+        if (r->problem.len) {
+            print(&b, ". But ");
+            print(&b, r->problem);
+            dot = g->pal->amber;
+        }
+    } else if (r->state == "off") {
+        print(&b, "Off: it judges no calls");
+    } else {
+        print(&b, "Not working, so the calls it would judge are asked about: ");
+        print(&b, r->problem);
+        dot = g->pal->bad;
+    }
+    ImVec2 at = ImGui::GetCursorScreenPos();
+    f32    lh = ImGui::GetTextLineHeight();
+    drawdot(ImGui::GetWindowDrawList(), v2(at.x + 4*sc, at.y + lh/2 + st.FramePadding.y),
+            3.5f*sc, dot);
+    ImGui::Dummy(v2(10*sc, 0));
+    ImGui::SameLine();
+    ImGui::AlignTextToFramePadding();
+    ImGui::PushTextWrapPos(0);
+    text(finish(&b));
+    itemnamed(g, concat(&a, "plugin state ", name));
+    ImGui::PopTextWrapPos();
+
+    if (found) {
+        // A section of its own, off until turned on, its settings then
+        // shown to set first
+        if (ImGui::SmallButton("Set up")) {
+            guiconfigset(g, "plugin", name, "enabled", "no");
+        }
+        itemnamed(g, concat(&a, "plugin setup ", name));
+        itemtip("Add [plugin %s] to your file, turned off: set what it needs "
+                "on the page, then turn it on (enabled)", cstr0(&a, name));
+        ImGui::SameLine();
+    } else {
+        if (ImGui::SmallButton("Show its log")) {
+            p->sel = clone(&g->perm, name);
+            setpane(g, PANE_PLUGINS, 1);
+        }
+        itemnamed(g, concat(&a, "plugin log ", name));
+        ImGui::SameLine();
+        ImGui::BeginDisabled(!r);
+        if (ImGui::SmallButton("Reload")) {
+            plugreload(g, name, 1);
+        }
+        ImGui::EndDisabled();
+        itemnamed(g, concat(&a, "plugin reload ", name));
+        itemtip("Load its module again, as when it is replaced: one that doesn't "
+                "load leaves the one loaded now working");
+        ImGui::SameLine();
+    }
+    if (ImGui::SmallButton("Show plugins folder")) {
+        plugreveal(g, a);
+    }
+    itemnamed(g, concat(&a, "plugin folder ", name));
+    itemtip("Where a module put in the folder shows here, to be set up");
+    ImGui::PopID();
+}
+
 // A command's page, above its settings: whether a session would be
 // offered it and what it runs, as the engine judged at config.get
 // (commands), which roles have it, its forms as the agent sees them, and
@@ -18020,6 +18236,8 @@ static void drawcfgpage(Gui *g, Arena scratch)
         drawmcp(g, a, name);
     } else if (kind=="command" && name.len) {
         drawcmdpage(g, a, name);
+    } else if (kind=="plugin" && name.len) {
+        drawplugpage(g, a, name);
     } else if (kind=="endpoint" && name.len) {
         drawapprove(g, a, kind, name);
         Str epkind = cfgepkind(g, name);
@@ -18041,6 +18259,9 @@ static void drawcfgpage(Gui *g, Arena scratch)
                             "writes one in your file.", cstr0(&a, name));
         ImGui::PopTextWrapPos();
         return;
+    } else if (kind=="plugin" && name.len && !cfghas(g, kind, name) &&
+               jsonint(jsonget(cfgplugof(g, name), "found"), 0)) {
+        return;  // set up from its page above
     } else if (named && !cfghas(g, kind, name)) {
         ImGui::TextDisabled("Loading...");
         return;
@@ -18049,27 +18270,6 @@ static void drawcfgpage(Gui *g, Arena scratch)
     if (kind == "model") {
         drawcfgtemplate(g, a, name);
     }
-}
-
-// The kind of section's first key, which a new one is written with: a
-// remote's ssh and a shell's or command's program are aliases of its name.
-static void cfgseed(Str kind, Str name, Str *key, Str *val)
-{
-    *key = kind=="endpoint" ? Str("url") :
-           kind=="model"    ? Str("reasoning") :
-           kind=="remote"   ? Str("ssh") :
-           kind=="shell"    ? Str("program") :
-           kind=="command"  ? Str("program") :
-           kind=="mcp"      ? Str("url") :
-           kind=="theme"    ? Str("base") : Str("tools");
-    *val = kind=="endpoint" ? Str("http://localhost/") :
-           kind=="model"    ? Str("reasoning_content") :
-           kind=="remote"   ? name :
-           kind=="shell"    ? name :
-           kind=="command"  ? name :
-           kind=="mcp"      ? Str("https://mcp.example.com/mcp") :
-           kind=="theme"    ? Str("dark") :
-                              Str("read write edit shell");
 }
 
 // A new named section: its name, then its page. A remote's asks how it
@@ -18101,7 +18301,7 @@ static void drawcfgadd(Gui *g, Arena scratch)
     b32 ep   = kind == "endpoint";
     Str key  = {};
     Str val  = {};
-    cfgseed(kind, "NAME", &key, &val);
+    cfgfirstkey(kind, "NAME", &key, &val);
     ImGui::PushTextWrapPos(0);
     if (rem) {
         ImGui::TextUnformatted("A new [remote NAME] section: a machine reached "
@@ -18269,7 +18469,7 @@ static void drawcfgadd(Gui *g, Arena scratch)
             g->cfgshowsel = 1;
             ImGui::CloseCurrentPopup();
         } else {
-            cfgseed(kind, name, &key, &val);
+            cfgfirstkey(kind, name, &key, &val);
             guiconfigset(g, kind, name, key, val);
             cfgselect(g, kind, name);
             g->cfgshowsel = 1;
@@ -18399,6 +18599,9 @@ static void drawsettings(Gui *g)
 {
     Arena a  = g->frame;
     f32   sc = g->scale;
+    ImVec2 wp = ImGui::GetWindowPos();
+    ImVec2 ws = ImGui::GetWindowSize();
+    g->rects[RECT_SETTINGSPANE] = {wp.x, wp.y, wp.x + ws.x, wp.y + ws.y};
     if (g->enginekind == ENGINE_FAKE) {
         ImGui::TextDisabled("No engine: the fake agent has no settings.");
         g->cfglinked = 0;
@@ -18461,9 +18664,12 @@ static void drawsettings(Gui *g)
     }
 
     // A named section's page gone, deleted or never added, gives way to
-    // the first page once nothing is in flight that would bring it
+    // the first page once nothing is in flight or due that would bring
+    // it (a module just installed: cfgstale); not a module's in the
+    // plugins folder, whose page sets its section up
+    b32 plugfound = g->cfgpkind=="plugin" && cfgplugof(g, g->cfgpname);
     if (!g->cfgdiag && g->cfgpname.len && !cfghas(g, g->cfgpkind, g->cfgpname) &&
-            !g->cfgset && !g->cfgget) {
+            !plugfound && !g->cfgset && !g->cfgget && !g->cfgstale) {
         cfgselect(g, "", "");
         g->cfgshowsel = 1;
     }
@@ -18774,6 +18980,126 @@ static void drawlog(Gui *g)
         g->logshown = g->logn;
     }
     drawdoc(g, a, g->logdoc, "##log", "Log");
+}
+
+// The Plugins pane: the plugins of the shown session's engine (else the
+// main engine's), each with its state and what is wrong, and the log of
+// the one picked, its lines selectable and copied as the Log's are.
+static void drawplugins(Gui *g)
+{
+    GuiPlugins *p   = &g->plugs;
+    GuiHost    *h   = plughost(g);
+    Arena       a   = g->frame;
+    Palette    *pal = g->pal;
+    Str note = !hostcap(h, "plugins") ? Str("This engine is a version without plugins.") :
+               p->h!=h || (p->id && !p->rows.len && !p->err.len)
+                                      ? Str("Reading\xe2\x80\xa6") : p->err;
+    if (!note.len && !p->rows.len) {
+        note = "No plugins. A plugin is a WebAssembly module that judges the "
+               "agent's tool calls: one put in the plugins folder beside your "
+               "prospero.ini shows in Settings, Plugins, to be set up there. "
+               "Help, Configuration, says more.";
+    }
+    if (note.len) {
+        ImGui::PushTextWrapPos(0);
+        ImGui::TextDisabled("%s", cstr0(&a, note));
+        ImGui::PopTextWrapPos();
+        return;
+    }
+
+    PlugRow *cur = 0;
+    for (iz i = 0; i < p->rows.len; i++) {
+        cur = p->rows[i].name==p->sel ? &p->rows[i] : cur;
+    }
+    cur = cur ? cur : &p->rows[0];
+    for (iz i = 0; i < p->rows.len; i++) {
+        PlugRow *r = &p->rows[i];
+        ImGui::PushID((int)i);
+        if (ImGui::Selectable(cstr0(&a, r->name), r==cur, 0,
+                              v2(ImGui::CalcTextSize(cstr0(&a, r->name)).x, 0))) {
+            p->sel = clone(&g->perm, r->name);
+        }
+        itemnamed(g, concat(&a, "plugin ", r->name));
+        ImGui::SameLine();
+        u32 col = r->state=="on" ? pal->ok : r->state=="failed" ? pal->bad : pal->dim;
+        ImGui::PushStyleColor(ImGuiCol_Text, col);
+        ImGui::TextUnformatted(cstr0(&a, r->state));
+        ImGui::PopStyleColor();
+        if (r->problem.len) {
+            ImGui::PushTextWrapPos(0);
+            ImGui::PushStyleColor(ImGuiCol_Text, r->state=="failed" ? pal->bad : pal->amber);
+            ImGui::TextUnformatted(cstr0(&a, r->problem));
+            ImGui::PopStyleColor();
+            ImGui::PopTextWrapPos();
+        }
+        ImGui::PopID();
+    }
+    ImGui::Separator();
+
+    Buf what(&a, 256);
+    if (cur->state != "on") {
+        print(&what, cur->state=="off" ? Str("Off: it judges no calls.")
+                                       : Str("Not working: the calls it would judge are asked about."));
+    } else if (cur->all) {
+        print(&what, "Judges every tool's calls");
+    } else if (cur->tools.len) {
+        print(&what, "Judges calls of ");
+        for (iz i = 0; i < cur->tools.len; i++) {
+            print(&what, i ? Str(", ") : Str{});
+            print(&what, cur->tools[i]);
+        }
+    } else {
+        print(&what, "Judges no calls");
+    }
+    if (cur->state == "on") {
+        print(&what, " \xc2\xb7 ");
+        print(&what, cur->judged);
+        print(&what, " judged, ");
+        print(&what, cur->failed);
+        print(&what, " failed");
+        if (cur->ran > 0) {
+            // What a call costs on the engine's machine, to set fuel by
+            print(&what, " \xc2\xb7 ");
+            printmfuel(&what, cur->fuel / cur->ran);
+            print(&what, " of fuel and ");
+            printms(&what, cur->busy / cur->ran);
+            print(&what, " a call, on average");
+        }
+    }
+    ImGui::PushTextWrapPos(0);
+    ImGui::TextDisabled("%s", cstr0(&a, finish(&what)));
+    if (cur->log.len) {
+        ImGui::TextDisabled("%s", cstr0(&a, concat(&a, "Log: ",
+                                                   homeshow(&a, g->plugs.h, cur->log))));
+    }
+    ImGui::PopTextWrapPos();
+    if (ImGui::SmallButton("Reload")) {
+        plugreload(g, cur->name, 0);
+    }
+    itemnamed(g, concat(&a, "plugin reload ", cur->name));
+    itemtip("Load its module again, as when it is replaced: one that doesn't "
+            "load leaves the one loaded now working");
+
+    Buf all(&a, 4096);
+    for (iz i = 0; i < cur->lines.len; i++) {
+        print(&all, cur->lines[i]);
+        putbyte(&all, '\n');
+    }
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextDisabled("%d lines, the latest", (int)cur->lines.len);
+    copyallbutton(g, a, finish(&all), "plugin log copy", "Copy the plugin's log lines as text");
+    if (!cur->lines.len) {
+        return;
+    }
+    if (!p->doc) {
+        p->doc = newdocview(&g->perm, g->os, g->vcache);
+    }
+    if (p->shownseq!=cur->seq || p->shownname!=cur->name) {
+        docset(p->doc, mdcodeblock(&a, cur->lines));
+        p->shownseq  = cur->seq;
+        p->shownname = p->shownname==cur->name ? p->shownname : clone(&g->perm, cur->name);
+    }
+    drawdoc(g, a, p->doc, "##pluglog", "Plugin log");
 }
 
 // The fonts' licenses, which their files ask to be shown.
@@ -19862,9 +20188,11 @@ static void applylayout(Gui *g, ImGuiID id, ImVec2 pos, ImVec2 size)
     // Files, which takes no room of its own, is a tab beside Plan's.
     b32 term  = !g->panes[PANE_TERMINAL] || !dockaddterm(l);
     b32 files = !dockaddfiles(l);
+    b32 plugs = !dockaddplugins(l);
     g->homeless  = 0;
     g->homeless |= term && !(dockplaced(l)>>PANE_TERMINAL & 1) ? 1u<<PANE_TERMINAL : 0;
     g->homeless |= files && !(dockplaced(l)>>PANE_FILES & 1) ? 1u<<PANE_FILES : 0;
+    g->homeless |= plugs && !(dockplaced(l)>>PANE_PLUGINS & 1) ? 1u<<PANE_PLUGINS : 0;
     i32     at     = 0;
     ImGuiID center = id;
     applypart(l, &at, id, shown, &center, g->scale);
@@ -20845,7 +21173,8 @@ static void panehome(Gui *g, i32 pane)
         // floated by hand would have kept it
         l.floats &= ~(1u << pane);
     }
-    b32 added = pane==PANE_TERMINAL ? dockaddterm(&l) : dockaddfiles(&l);
+    b32 added = pane==PANE_TERMINAL ? dockaddterm(&l) :
+                pane==PANE_PLUGINS  ? dockaddplugins(&l) : dockaddfiles(&l);
     if (ok && added) {
         l.name = g->layout.name;
         l.keep = ~(u32)0;
@@ -21141,6 +21470,15 @@ static void dockwindows(Gui *g)
     if (show[PANE_LOG]) {
         if (beginpane(g, PANE_LOG)) {
             drawlog(g);
+        }
+        ImGui::End();
+    }
+    g->plugsshown = 0;
+    if (show[PANE_PLUGINS]) {
+        panehome(g, PANE_PLUGINS);
+        g->plugsshown = beginpane(g, PANE_PLUGINS);
+        if (g->plugsshown) {
+            drawplugins(g);
         }
         ImGui::End();
     }

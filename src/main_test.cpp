@@ -159,7 +159,7 @@ static void os_release(Os *, Region *r)
 static Region *os_reserve(Os *, iz cap, char const *file, i32 line)
 {
     g_reserves++;
-    byte *p = (byte *)malloc((uz)cap);
+    byte *p = (byte *)calloc(1, (uz)cap);  // zeroed, as the platforms' are
     if (!p) {
         return 0;
     }
@@ -797,6 +797,7 @@ static Str istr(Arena *a, i64 v)
 #include "test/editjump_test.cpp"
 #include "test/fileref_test.cpp"
 #include "test/admit_test.cpp"
+#include "test/plugin_test.cpp"
 #include "test/compact_test.cpp"
 #include "test/search_test.cpp"
 #include "test/instructions_test.cpp"
@@ -913,6 +914,7 @@ int main()
     test_editjump(&t);
     test_fileref(&t);
     test_admit(&t);
+    test_plugin(&t);
     test_compact(&t);
     test_search(&t);
     test_instructions(&t);

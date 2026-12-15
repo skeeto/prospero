@@ -186,6 +186,9 @@ set_property(SOURCE src/main_posix.cpp src/main_win32.cpp src/main_test.cpp
 # Every program with the core decodes images (src/wuffs.c)
 include(FetchWuffs)
 
+# and runs plugins, WebAssembly modules, on Swashm (src/plugin.cpp)
+include(FetchSwashm)
+
 if(PROSPERO_GUI)
   include(FetchGui)
 endif()
@@ -287,7 +290,7 @@ else()
     target_link_options(prospero PRIVATE -static)
   endif()
 endif()
-target_link_libraries(prospero PRIVATE prospero_core_flags wuffs)
+target_link_libraries(prospero PRIVATE prospero_core_flags wuffs swashm)
 if(WIN32)
   # A zero PE timestamp, as w64devkit's ld writes by default, rather than
   # the link time, so the same sources link the same program with any
@@ -479,7 +482,7 @@ endif()
 if(NOT CMAKE_CROSSCOMPILING OR PROSPERO_CROSS_TESTS)
   enable_testing()
   add_executable(prospero_test src/main_test.cpp)
-  target_link_libraries(prospero_test PRIVATE prospero_core_flags wuffs ariel)
+  target_link_libraries(prospero_test PRIVATE prospero_core_flags wuffs swashm ariel)
   target_compile_definitions(prospero_test PRIVATE PROSPERO_ARENACHECK=1)
   if(PROSPERO_GUI)
     # The GUI's pure modules: scheduler, markdown, layout, view model,

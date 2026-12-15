@@ -6279,7 +6279,8 @@ def hello_caps(t):
                                                    "term.ack", "term.close",
                                                    "fs.read", "fs.stat",
                                                    "pause", "continue", "skill.fetch",
-                                                   "grants", "grant", "effort"]
+                                                   "grants", "grant", "effort",
+                                                   "plugins"]
         t.check(cmds == want, f"cmds: {cmds}")
         caps = hello.get("caps", [])
         t.check(isinstance(caps, list) and all(isinstance(c, str) for c in caps) and
@@ -25216,6 +25217,333 @@ def term_run_windows(t):
         t.check(codes == [4, 5], f"notices {notices}")
     finally:
         h.close()
+
+
+# Plugins (src/plugin.cpp): modules built by tests/plugins/build.py
+
+PLUGINS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "plugins")
+
+
+def plugin(t, name, module, **settings):
+    """A [plugin NAME] of the module tests/plugins/MODULE.wasm, put in
+    the run's base directory, with setting.KEY for each of settings
+    (other keys with a leading underscore, as _fuel)."""
+    d = t.host.join(t.base, "plugins")
+    t.host.mkdir(d)
+    path = t.host.join(d, f"{name}.wasm")
+    if module:
+        with open(os.path.join(PLUGINS, f"{module}.wasm"), "rb") as f:
+            t.host.write(path, f.read())
+    text = f"[plugin {name}]\npath = {path}\n"
+    for k, v in settings.items():
+        text += f"{k[1:]} = {v}\n" if k.startswith("_") else f"setting.{k} = {v}\n"
+    addconfig(t, text)
+    return path
+
+
+@scenario(bound=20)
+def plugin_deny(t):
+    """nogrep, #8's case: a recursive grep at the root is refused with the
+    plugin's hint as the result, and the model reads it; a command that
+    searches nothing runs, and a read isn't judged at all."""
+    t.put("hello.txt", "hi\n")
+    # The root as the session's cwd gives it: real, as the engine makes it
+    root = os.path.realpath(t.work) if isinstance(t.host, LocalHost) else t.work
+    plugin(t, "nogrep", "nogrep", root=root, hint="Use the index: csearch PATTERN")
+    r = t.run()
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    ends = r.all("tool.end")
+    t.check([e["status"] for e in ends] == ["denied", "ok", "ok"], f"statuses {ends}")
+    if len(ends) == 3:
+        t.check(ends[0]["text"] == "Use the index: csearch PATTERN", f"refused: {ends[0]}")
+        t.check(ends[0].get("fail") == "plugin", f"failed as plugin: {ends[0]}")
+    t.check(not r.all("ask"), f"no ask: {r.all('ask')}")
+    t.check(r.last("turn.end").get("why") == "done", "the turn ends done")
+
+
+@scenario(bound=15)
+def plugin_pass(t):
+    """A plugin that passes changes nothing: the call runs as it would."""
+    t.put("hello.txt", "hi\n")
+    plugin(t, "x", "testplug", mode="pass")
+    r = t.run()
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    ends = r.all("tool.end")
+    t.check([e["status"] for e in ends] == ["ok"], f"statuses {ends}")
+    t.check(not r.all("ask") and not r.all("answer"), "no ask")
+
+
+@scenario(bound=15)
+def plugin_allow(t):
+    """A plugin that allows a call answers the ask it raises, a read
+    outside the workspace, even unattended, as the plugin; a write to the
+    configuration is still the user's to allow."""
+    out = t.host.join(t.base, "outside.txt")
+    t.host.write(out, "from outside\n")
+    plugin(t, "x", "testplug", mode="allow")
+    r = t.run()
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    ends = r.all("tool.end")
+    t.check([e["status"] for e in ends] == ["ok", "denied"], f"statuses {ends}")
+    if ends:
+        t.check("from outside" in ends[0]["text"], f"read: {ends[0]}")
+    answers = r.all("answer")
+    t.check(len(answers) == 2 and answers[0].get("by") == "plugin" and
+            answers[0].get("note") == "x" and answers[0].get("decision") == "allow" and
+            answers[1].get("by") == "policy", f"answered: {answers}")
+    t.check("[plugin x]" in t.host.read(t.config), "the configuration kept")
+
+
+@scenario(bound=15)
+def plugin_ask(t):
+    """A plugin that asks: unattended, nobody can answer, so the call is
+    refused with the plugin's reason."""
+    t.put("hello.txt", "hi\n")
+    plugin(t, "x", "testplug", mode="ask")
+    r = t.run()
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    asks = r.all("ask")
+    t.check(len(asks) == 1 and asks[0].get("kind") == "plugin" and
+            asks[0].get("plugin") == "x", f"asked: {asks}")
+    end = r.last("tool.end")
+    t.check(end.get("status") == "denied" and end.get("text") ==
+            "Not run: the plugin x asked the user about this call, and nobody can "
+            "answer in this session. Its reason: testplug asks about read", f"refused: {end}")
+    t.check(r.last("answer").get("by") == "policy", f"by policy: {r.last('answer')}")
+
+
+@scenario(bound=15)
+def plugin_fail(t):
+    """A plugin that fails judging a call (out of fuel) asks about it, so
+    unattended it is refused; the session is warned once, naming the
+    plugin's log."""
+    t.put("hello.txt", "hi\n")
+    plugin(t, "x", "testplug", mode="spin", _fuel=0.2)
+    r = t.run()
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    ends = r.all("tool.end")
+    t.check([e["status"] for e in ends] == ["denied", "denied"], f"statuses {ends}")
+    if ends:
+        t.check("plugin x failed (it ran out of fuel (0.2 M, in " in ends[0]["text"],
+                f"why: {ends[0]}")
+    warns = [n["text"] for n in r.all("note") if n.get("level") == "warn"]
+    t.check(len(warns) == 1 and warns[0].startswith("Plugin x failed judging a call") and
+            "x.log" in warns[0], f"warned: {warns}")
+    log = t.host.read(t.host.join(t.state, "plugins", "logs", "x.log")) or ""
+    t.check("it ran out of fuel" in log and "testplug: initialized" in log, f"log: {log!r}")
+
+
+@scenario(bound=15)
+def plugin_unloaded(t):
+    """A plugin configured but not loaded fails closed: each call it might
+    judge is asked about, refused unattended, with its problem; turned
+    off, it judges nothing."""
+    t.put("hello.txt", "hi\n")
+    plugin(t, "x", None)
+    r = t.run()
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    end = r.last("tool.end")
+    t.check(end.get("status") == "denied" and
+            "plugin x isn't working (its module is missing: " in end.get("text", ""),
+            f"refused: {end}")
+    addconfig(t, "enabled = no\n")
+    r = t.run()
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    t.check(r.last("tool.end").get("status") == "ok", f"off: {r.last('tool.end')}")
+
+
+@scenario(bound=20)
+def plugin_reload(t):
+    """Replacing a plugin's module reloads it: the next call is judged by
+    the new one, in the same engine."""
+    t.put("hello.txt", "hi\n")
+    path = plugin(t, "x", "refused-unknown", mode="deny")
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        h.send("prompt", sid=sid, text="first")
+        h.wait(lambda e: e.get("ev") == "turn.end" and e.get("sid") == sid)
+        with open(os.path.join(PLUGINS, "testplug.wasm"), "rb") as f:
+            t.host.write(path, f.read())
+        time.sleep(1.2)  # past CFG_POLL: the prompt finds the change
+        h.send("prompt", sid=sid, text="second")
+        h.wait(lambda e: e.get("ev") == "turn.end" and e.get("sid") == sid and
+               e.get("turn") == 2)
+        ends = h.all("tool.end", sid)
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+    t.check(len(ends) == 2, f"{len(ends)} calls")
+    if len(ends) == 2:
+        t.check("isn't one of Prospero's" in ends[0]["text"], f"first: {ends[0]}")
+        t.check(ends[1]["text"] == "testplug refuses read", f"second: {ends[1]}")
+
+
+@scenario(bound=30)
+def plugin_keep(t):
+    """A plugin's module replaced by one that doesn't load leaves the
+    loaded one judging, its status saying so; reload, asked, loads the
+    module again, and a good one takes its place, the log going on."""
+    t.put("hello.txt", "hi\n")
+    path = plugin(t, "x", "testplug", mode="deny")
+    with open(os.path.join(PLUGINS, "testplug.wasm"), "rb") as f:
+        good = f.read()
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        h.send("prompt", sid=sid, text="first")
+        h.wait(lambda e: e.get("ev") == "turn.end" and e.get("sid") == sid)
+        t.host.write(path, b"not a module")
+        time.sleep(1.2)  # past CFG_POLL: the prompt finds the change
+        h.send("prompt", sid=sid, text="second")
+        h.wait(lambda e: e.get("ev") == "turn.end" and e.get("sid") == sid and
+               e.get("turn") == 2)
+        ends = h.all("tool.end", sid)
+        x = {p["name"]: p for p in h.call("plugins").get("plugins", [])}.get("x", {})
+        t.check(x.get("state") == "on" and "the new module doesn't load: its module "
+                "isn't valid WebAssembly" in x.get("problem", "") and
+                x.get("problem", "").endswith("; still running the previous one"),
+                f"kept: {x}")
+
+        t.host.write(path, good)
+        x = {}
+        for _ in range(50):
+            r = h.call("plugins", reload="x")
+            x = {p["name"]: p for p in r.get("plugins", [])}.get("x", {})
+            if not x.get("problem"):
+                break
+            time.sleep(0.1)
+        texts = [line["text"] for line in x.get("lines", [])]
+        t.check(x.get("state") == "on" and not x.get("problem"), f"reloaded: {x}")
+        t.check(any("reloading, as asked" in s for s in texts) and
+                any("they replace the previous ones" in s for s in texts) and
+                any("still running the previous one" in s for s in texts) and
+                x.get("judged") == 2, f"its log, and counts: {texts} {x.get('judged')}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+    t.check([e["text"] for e in ends] == ["testplug refuses read"] * 2, f"calls: {ends}")
+
+
+@scenario(bound=30)
+def plugin_found(t):
+    """A module put in the plugins folder beside the file, no section
+    naming it, is listed by config.get as found, with its manifest's
+    description; setting it up gives it a section, off, and rows for the
+    settings its manifest declares, with their defaults, which init gets
+    when unset, and a row for one it doesn't. The agent can't write in
+    the folder unasked, even a file no plugin uses."""
+    d = t.host.join(t.base, "plugins")
+    t.host.mkdir(d)
+    with open(os.path.join(PLUGINS, "testplug.wasm"), "rb") as f:
+        t.host.write(t.host.join(d, "found.wasm"), f.read())
+    t.host.write(t.host.join(d, "junk.wasm"), b"junk")
+    h = t.headless()
+    try:
+        h.call("hello", proto=0, client="scenarios")
+        cfg = h.call("config.get")
+        ps = {p["name"]: p for p in cfg.get("plugins", [])}
+        t.check(cfg.get("plugdir") == d, f"plugdir {cfg.get('plugdir')!r}")
+        f = ps.get("found", {})
+        t.check(f.get("found") == 1 and f.get("desc", "").startswith("A plugin for "
+                "Prospero's tests") and not f.get("problem"), f"found: {f}")
+        t.check(ps.get("junk", {}).get("problem") == "its module isn't a WebAssembly module",
+                f"junk: {ps.get('junk')}")
+
+        r = h.call("config.set", kind="plugin", name="found", key="enabled", value="no")
+        t.check(r.get("ok"), f"set up: {r}")
+        h.call("config.set", kind="plugin", name="found", key="setting.extra", value="1")
+        cfg = h.call("config.get")
+        f = {p["name"]: p for p in cfg.get("plugins", [])}.get("found", {})
+        t.check(f.get("found") == 0, f"named: {f}")
+        rows = {r["key"]: r for r in cfg.get("settings", [])
+                if r.get("kind") == "plugin" and r.get("name") == "found"}
+        mode = rows.get("setting.mode", {}).get("declared", {})
+        t.check(mode.get("type") == "enum" and mode.get("default") == "pass" and
+                "deny" in mode.get("choices", []) and
+                mode.get("desc") == "What it does with each call.", f"mode row: {rows}")
+        t.check(rows.get("setting.extra", {}).get("undeclared") == 1, f"extra row: {rows}")
+
+        h.call("config.set", kind="plugin", name="found", key="enabled", value="yes")
+        x = {}
+        for _ in range(50):
+            r = h.call("plugins")
+            x = {p["name"]: p for p in r.get("plugins", [])}.get("found", {})
+            if any("mode" in line["text"] for line in x.get("lines", [])):
+                break
+            time.sleep(0.1)
+        texts = [line["text"] for line in x.get("lines", [])]
+        t.check("testplug: mode pass" in texts, f"init's default: {texts}")
+
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        h.send("prompt", sid=sid, text="go")
+        h.wait(lambda e: e.get("ev") == "turn.end" and e.get("sid") == sid)
+        ends = h.all("tool.end", sid)
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+    t.check([e["status"] for e in ends] == ["denied"], f"the agent's write: {ends}")
+    t.check(t.host.read(t.host.join(d, "notes.txt")) is None, "nothing written there")
+
+
+@scenario(bound=20)
+def plugin_cancel(t):
+    """A call waiting on a slow plugin shows as "plugin", and cancelling
+    the turn ends it as cancelled, the plugin's judgment dropped; the next
+    turn's call is judged afresh."""
+    t.put("hello.txt", "hi\n")
+    plugin(t, "x", "testplug", mode="slow", loops=10**12, _fuel=10**8, _timeout=60)
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        h.send("prompt", sid=sid, text="first")
+        h.wait(lambda e: e.get("ev") == "live" and e.get("sid") == sid and
+               e.get("state") == "plugin", 10)
+        h.call("cancel", sid=sid)
+        h.wait(lambda e: e.get("ev") == "turn.end" and e.get("sid") == sid)
+        ends = h.all("tool.end", sid)
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+    t.check([e["status"] for e in ends] == ["cancelled"], f"ends {ends}")
+
+
+@scenario(bound=20)
+def plugin_status(t):
+    """The plugins command: each plugin with its state, problem, the tools
+    it judges and its counts, and its log's lines, those after since
+    alone when given; hello's caps name plugins."""
+    t.put("hello.txt", "hi\n")
+    plugin(t, "good", "nogrep", root="/nowhere", hint="no")
+    plugin(t, "bad", "refused-waits")
+    h = t.headless()
+    try:
+        h.call("hello", proto=0, client="scenarios")
+        caps = h.all("hello")[0].get("caps", [])
+        t.check("plugins" in caps, f"caps {caps}")
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        h.send("prompt", sid=sid, text="go")
+        h.wait(lambda e: e.get("ev") == "turn.end" and e.get("sid") == sid)
+        r = h.call("plugins")
+        ps = {p["name"]: p for p in r.get("plugins", [])}
+        good, bad = ps.get("good", {}), ps.get("bad", {})
+        t.check(good.get("state") == "on" and good.get("tool_calls") == ["shell", "grep"] and
+                good.get("judged") == 1 and good.get("failed") == 0 and good.get("ready") == 1 and
+                good.get("ran") == 1 and good.get("fuel", 0) > 0 and good.get("busy", -1) >= 0,
+                f"good: {good}")
+        texts = [x["text"] for x in good.get("lines", [])]
+        t.check(any("judging" in x for x in texts) or len(texts) > 1, f"lines {texts}")
+        t.check(good.get("log", "").replace("\\", "/").endswith("plugins/logs/good.log"),
+                f"log {good.get('log')}")
+        t.check(bad.get("state") == "failed" and "prospero.sleep" in bad.get("problem", "") and
+                bad.get("tool_calls") is None, f"bad: {bad}")
+        last = good.get("seq", 0)
+        r = h.call("plugins", since=last)
+        later = [p for p in r.get("plugins", []) if p["name"] == "good"]
+        t.check(later and later[0].get("lines") == [], f"since: {later}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
 
 
 def main():

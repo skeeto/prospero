@@ -52,6 +52,7 @@ struct SbGuard {
     Guard      g;
     i32        mode;
     Slice<Str> config;      // the configuration's files, real paths
+    Slice<Str> configdirs;  // and its folders, the plugins', real paths
     Str        statereal;   // the state directory
     Str        planfile;    // normalized, absolute; empty: none
     Str        scratchreal; // the session's scratch directory
@@ -144,6 +145,7 @@ static Str sbguardencode(Arena *a, SbGuard *bg)
     sbfield(&b, "scratch");
     sbfield(&b, bg->scratchreal);
     sbguardstrs(&b, "keys", bg->keys);
+    sbguardstrs(&b, "configdirs", bg->configdirs);
     sbfield(&b, "sandbox");
     sbfield(&b, sandboxnames[bg->sandbox]);
     sbfield(&b, bg->sbdetail);
@@ -265,6 +267,7 @@ static SbGuard sbguarddecode(Arena *a, Str data)
     if (sbnext(&in, &bad) != "scratch")      return r;
     g.scratchreal = sbnext(&in, &bad);
     g.keys = sbguardstrsof(a, &in, &bad, "keys");
+    g.configdirs = sbguardstrsof(a, &in, &bad, "configdirs");
     if (bad || sbnext(&in, &bad) != "sandbox") return r;
     Str sb = sbnext(&in, &bad);
     g.sandbox = -1;

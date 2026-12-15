@@ -1,6 +1,19 @@
 // prospero.h: the Prospero plugin ABI, for plugins compiled to Wasm
 //
-// DRAFT: nothing implements this yet, and any of it may change.
+// DRAFT: any of it may change. Prospero implements a first part: tool
+// call policies. It loads a [plugin NAME] of the user's own prospero.ini
+// (path, setting.KEY, enabled, fuel, timeout, memory: see its
+// docs/configuration.md, "Plugins") and calls _initialize, prospero_init,
+// prospero_on_tool_call and prospero_fini, with the imports input, body,
+// reply, reply_body, log, json_text, json_raw, time and random. A module
+// importing anything else doesn't load yet, its problem naming the
+// import; the other handlers are not called yet, with a log line saying
+// so. The manifest's settings are read, for Settings and for init's
+// config. The rest is still a design.
+//
+// Installing one: put NAME.wasm in the plugins folder beside
+// prospero.ini (or drop it on Prospero's Settings), set it up from its
+// page there, set what it needs, and turn it on.
 //
 // A plugin is a WebAssembly module (wasm32) that Prospero's engine runs
 // in a sandbox (Swashm): it reaches nothing outside its own memory but
@@ -21,6 +34,18 @@
 // Freestanding, memcpy and memset become bulk memory instructions, but
 // memcmp, say, is still a call: define it, or don't use it.
 //
+// Or with CMake: plugins/CMakeLists.txt is a project of its own, which
+// builds nothing of Prospero, so a plugin's project can fetch it,
+//
+//     FetchContent_Declare(prospero URL .../archive/refs/tags/vX.Y.Z.tar.gz
+//                          SOURCE_SUBDIR plugins)
+//     FetchContent_MakeAvailable(prospero)
+//     prospero_add_plugin(myplug SOURCES myplug.c MANIFEST myplug.json)
+//
+// and gets this header, the flags above, and an install rule that copies
+// myplug.wasm into the plugins folder beside prospero.ini. See
+// plugins/README.md.
+//
 // Defining a handler declared here exports it. In other languages,
 // import from "prospero" and export the same names with the same types
 // (in Rust: #[link(wasm_import_module = "prospero")] extern "C" {...},
@@ -30,15 +55,12 @@
 //
 //     #include "prospero.h"
 //
-//     static char in[1<<20];
-//
 //     // Refuse recursive greps in the shell, and say what to use.
 //     int prospero_on_tool_call(int len)
 //     {
 //         char cmd[4096];
-//         if (len > (int)sizeof(in)) return PROSPERO_PASS;
-//         prospero_input(in, len);
-//         int n = prospero_json_text(in, len, prospero_lit("/input/command"),
+//         int n = prospero_json_text(PROSPERO_INPUT,
+//                                    prospero_lit("/input/command"),
 //                                    cmd, (int)sizeof(cmd));
 //         if (n<0 || n>(int)sizeof(cmd) || !recursivegrep(cmd, n)) {
 //             return PROSPERO_PASS;
@@ -78,7 +100,10 @@
 // kind of call has a budget, renewed after each wait, so a call may wait
 // on a stream for minutes but can't compute for long between waits.
 // Work Prospero does for a call, such as copying and parsing, costs fuel
-// too. A call that judges a tool call (prospero_on_tool_call) also has a
+// too. The user sets the budget in millions ([plugin] fuel, 10 by
+// default); a recent desktop runs about a billion units a second, and
+// the Plugins pane shows what the plugin's calls spend on average. A
+// call that judges a tool call (prospero_on_tool_call) also has a
 // deadline. A call that traps, runs out of fuel or time, or exits (WASI
 // proc_exit) fails, and so does its instance, whose memory may be left
 // inconsistent: the next call gets a new instance, initialized again.
@@ -111,6 +136,8 @@
 //       "description": "One line for the plugin list.",
 //       "records": ["tool.end"],      (prospero_on_record's records)
 //       "tool_calls": ["shell"],      (prospero_on_tool_call's tools)
+//       "settings": {"root": {"description": "...", "type": "string",
+//                             "default": "..."}},
 //       "tools": [{"name": "...", "description": "...",
 //                  "parameters": {JSON Schema}}],
 //       "endpoints": [{"kind": "...", "label": "...", "url": "...",
@@ -118,6 +145,13 @@
 //       "searches":  [{"kind": "...", "label": "...", "url": "...",
 //                      "secrets": ["key"]}]
 //     }
+//
+// "settings" declares the setting.KEY a plugin reads, by KEY: Settings
+// shows a row for each, its "description" as the row's tooltip, of its
+// "type" (string, bool, int, number, paths, or enum with "choices", a
+// list of strings), its "default" in the empty field. init's config has
+// the default of each the user left unset or empty, so the plugin and
+// Settings agree. A setting.KEY it doesn't declare is shown as such.
 //
 // Endpoint and search kinds name themselves; "url" is the default for a
 // configuration that gives none, and "secrets" the names of the secret
@@ -219,8 +253,11 @@ typedef struct {
 #define prospero_lit(s)     (char *)(s), (int)(sizeof(s) - 1)
 
 // Embed a manifest from a JSON file as the custom section "prospero".
-// Use it once, at file scope. The path is relative to where the compiler
-// runs: prospero_manifest("manifest.json");
+// Use it once, at file scope: prospero_manifest("manifest.json"). The
+// assembler looks for the file where the compiler runs, then in the -I
+// directories, so build with -I and the source's directory to build from
+// anywhere. (#embed would be relative to the source, but clang makes
+// a data segment of a global, never a custom section.)
 #define prospero_manifest(path) \
     __asm__(".section .custom_section.prospero,\"\",@\n" \
             ".incbin \"" path "\"\n" \
@@ -260,7 +297,9 @@ int prospero_reply_body(void *src, int len);
 // Imports: logging, JSON, time
 
 // Add a message to the plugin's log, which the user can read in the
-// Plugins pane, and which is the way to debug a plugin. Long messages
+// Plugins pane, and in the state directory's plugins/logs/NAME.log,
+// started over at each load; it is the way to debug a plugin, and has
+// Prospero's own lines too, on loading and failing. Long messages
 // are cut, and a plugin that logs too much has messages dropped, with a
 // count of them in their place.
 PROSPERO_IMPORT_(log)
@@ -270,7 +309,8 @@ void prospero_log(int level, void *msg, int len);
 // for the whole) in the JSON document doc, and copy out the string there,
 // decoded, whole or not at all. Returns its length, PROSPERO_ENOTFOUND if
 // nothing is there, PROSPERO_ETYPE if it's not a string, or
-// PROSPERO_EINVAL if doc isn't JSON.
+// PROSPERO_EINVAL if doc isn't JSON. PROSPERO_INPUT (below) looks in
+// the handler's input instead.
 PROSPERO_IMPORT_(json_text)
 int prospero_json_text(void *doc, int len, char *ptr, int ptrlen,
                        void *dst, int cap);
@@ -280,6 +320,11 @@ int prospero_json_text(void *doc, int len, char *ptr, int ptrlen,
 PROSPERO_IMPORT_(json_raw)
 int prospero_json_raw(void *doc, int len, char *ptr, int ptrlen,
                       void *dst, int cap);
+
+// For doc and len of either: the handler's input, read in place where
+// Prospero holds it. No copy, and no buffer sized for the largest input
+// (a write call's whole file): prospero_json_text(PROSPERO_INPUT, ...).
+#define PROSPERO_INPUT  (void *)0, -1
 
 // The time now, in nanoseconds since 1970 (UTC).
 PROSPERO_IMPORT_(time)
@@ -406,7 +451,8 @@ int prospero_agent_http_open(void *req, int reqlen, void *body,
 //      "config": {"name": "value"}}
 //
 // where data is the plugin's own directory, and config its settings
-// from Prospero's configuration ([plugin NAME]), as strings. Returns 0,
+// from Prospero's configuration, [plugin NAME]'s setting.KEY = VALUE as
+// "KEY": "VALUE" (so setting.root gives /config/root). Returns 0,
 // or anything else to disable the plugin, with the reply saying why.
 // It may wait.
 PROSPERO_EXPORT_(prospero_init)

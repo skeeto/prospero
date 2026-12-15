@@ -477,7 +477,7 @@ static void testcfgvalidate(Test *t)
         "/c/prospero.ini:21:2: warning: unknown section kind \"provider\", "
         "expected endpoint, model, role, guard, sandbox, tools, shell, instructions, "
         "plan, skills, memory, worktree, sessions, ui, theme, terminal, desktop, web, "
-        "host, remote, container, mcp or command\n"
+        "host, remote, container, mcp, command or plugin\n"
         "/c/prospero.ini:23:8: warning: [guard] takes no name, or its "
         "settings are unused\n"
         "/c/team.ini:4:7: error: a plaintext secret in an included file is "
@@ -663,6 +663,27 @@ static void testcfgvalidate(Test *t)
 }
 
 // The exact file after each edit, and the reload that follows.
+// Settings' Add writes each named kind's first key (cfgfirstkey): one
+// cfgset refuses would leave Add unable to make that kind of section.
+static void testcfgfirstkey(Test *t)
+{
+    Arena  a = t->perm;
+    CfgEnv v = newcfgenv(&a);
+    os_write(v.os, a, "/c/prospero.ini", "");
+    Config *c = newconfig(v.os, &a, v.scratch, "/c/prospero.ini", 0);
+    for (iz i = 0; i < countof(cfgkinds); i++) {
+        if (!cfgkinds[i].named) continue;
+        Arena tmp  = v.scratch;
+        Str   kind = cfgkinds[i].kind;
+        Str   key  = {};
+        Str   val  = {};
+        cfgfirstkey(kind, "x1", &key, &val);
+        CfgSet r = cfgset(c, &tmp, kind, "x1", key, val);
+        expect(t, concat(&a, concat(&a, "firstkey ", kind), concat(&a, " ", key)),
+               r.err, "");
+    }
+}
+
 static void testcfgset(Test *t)
 {
     Arena  a = t->perm;
@@ -967,6 +988,181 @@ static void testcfgdelete(Test *t)
     cfgfree(c);
 }
 
+// A WebAssembly module of no code: perhaps a type section, then a
+// custom section "prospero" holding manifest, unless null.
+static Str wasmwith(Arena *a, Str manifest, b32 typesec)
+{
+    Buf b(a, 64 + manifest.len);
+    print(&b, Str((u8 *)"\0asm\1\0\0\0", 8));
+    if (typesec) {
+        print(&b, Str((u8 *)"\1\1\0", 3));  // no types
+    }
+    if (manifest.data) {
+        u64 n = 1 + 8 + (u64)manifest.len;
+        putbyte(&b, 0);
+        do {
+            putbyte(&b, (u8)((n & 0x7f) | (n>0x7f ? 0x80 : 0)));
+            n >>= 7;
+        } while (n);
+        putbyte(&b, 8);
+        print(&b, "prospero");
+        print(&b, manifest);
+    }
+    return finish(&b);
+}
+
+// Plugins' manifests, read without running them: the settings they
+// declare, for their sections and those in the plugins folder that no
+// section names, which config.get lists and whose rows it gives;
+// modules that aren't, or whose names can't name a section, are left
+// out or have a problem; a found module changed is a change.
+static void testcfgplugins(Test *t)
+{
+    Arena  a = t->perm;
+    CfgEnv v = newcfgenv(&a);
+    v.os->now = 100 * 1000000;
+    Str man = "{\"description\": \"Says no.\", \"version\": \"2\", \"settings\": {"
+              "\"root\": {\"type\": \"paths\", \"description\": \"Where.\"},"
+              "\"hint\": {\"default\": \"Use the index.\"},"
+              "\"level\": {\"type\": \"enum\", \"choices\": [\"low\", \"high\"], \"default\": \"low\"},"
+              "\"n\": {\"type\": \"int\", \"default\": 3},"
+              "\"odd\": {\"type\": \"enum\"}, \"skip\": 1}}";
+    os_mkdirs(v.os, a, "/c/plugins/sub.wasm");
+    os_write(v.os, v.scratch, "/c/plugins/a.wasm", wasmwith(&a, man, 1));
+    os_write(v.os, v.scratch, "/c/plugins/b.wasm", wasmwith(&a, "{\"description\": \"Found.\"}", 0));
+    os_write(v.os, v.scratch, "/c/plugins/none.wasm", wasmwith(&a, {}, 1));
+    os_write(v.os, a, "/c/plugins/junk.wasm", "not a module");
+    os_write(v.os, a, "/c/plugins/cut.wasm", Str((u8 *)"\0asm\1\0\0\0\0\x7f", 10));
+    os_write(v.os, v.scratch, "/c/plugins/two words.wasm", wasmwith(&a, "{}", 0));
+    os_write(v.os, a, "/c/plugins/notes.txt", "x");
+    os_write(v.os, a, "/c/prospero.ini",
+             "[plugin a]\nsetting.root = /src\nsetting.rooot = typo\n"
+             "[plugin gone]\n");
+    Config *c = newconfig(v.os, &a, v.scratch, "/c/prospero.ini", 0);
+    expect(t, "plugins.dir", c->plugdir, "/c/plugins");
+
+    Buf got(&a, 1024);
+    for (iz i = 0; i < c->plugs.len; i++) {
+        CfgPlug *p = &c->plugs[i];
+        print(&got, p->name);
+        print(&got, p->found ? Str(" found") : Str(""));
+        print(&got, p->problem.len ? concat(&a, ": ", p->problem) : Str(""));
+        print(&got, p->desc.len ? concat(&a, " - ", p->desc) : Str(""));
+        for (iz j = 0; j < p->settings.len; j++) {
+            CfgPlugSet *ps = &p->settings[j];
+            print(&got, " [");
+            print(&got, ps->key);
+            print(&got, " ");
+            print(&got, ps->type);
+            print(&got, "=");
+            print(&got, ps->dflt);
+            for (iz k = 0; k < ps->choices.len; k++) {
+                print(&got, k ? Str("/") : Str(" "));
+                print(&got, ps->choices[k]);
+            }
+            print(&got, "]");
+        }
+        print(&got, "\n");
+    }
+    // os_list's order, the fake's: as made
+    expect(t, "plugins.read", finish(&got),
+           "a - Says no. [setting.root paths=] [setting.hint string=Use the index.]"
+           " [setting.level enum=low low/high] [setting.n int=3] [setting.odd string=]\n"
+           "gone: its module is missing\n"
+           "b found - Found.\n"
+           "none found\n"
+           "junk found: its module isn't a WebAssembly module\n"
+           "cut found: its module is cut short\n");
+
+    // config.get: the list, and the section's rows as its manifest
+    // declares them, with the one it doesn't
+    Buf     out(&a, 1<<16);
+    JsonOut w = {&out};
+    putobject(&w);
+    putcfg(&w, c);
+    putend(&w);
+    Json *j = jsonparse(&a, finish(&out)).root;
+    Buf   rows(&a, 1024);
+    for (Json *r = jsonget(j, "settings")->child; r; r = r->next) {
+        if (jsonstr(jsonget(r, "kind")) != "plugin") {
+            continue;
+        }
+        Json *d = jsonget(r, "declared");
+        print(&rows, jsonstr(jsonget(r, "name")));
+        print(&rows, " ");
+        print(&rows, jsonstr(jsonget(r, "key")));
+        print(&rows, "=");
+        print(&rows, jsonstr(jsonget(r, "value")));
+        print(&rows, d->type ? concat(&a, " (", concat(&a, jsonstr(jsonget(d, "type")), ")"))
+                             : Str(""));
+        print(&rows, jsonint(jsonget(r, "undeclared"), 0) ? Str(" undeclared") : Str(""));
+        print(&rows, "\n");
+    }
+    Str rowsgot = finish(&rows);
+    expect(t, "plugins.rows.root", istr(&a, find(rowsgot, "a setting.root=/src (paths)\n") >= 0), "1");
+    expect(t, "plugins.rows.hint",
+           istr(&a, find(rowsgot, "a setting.hint=Use the index. (string)\n") >= 0), "1");
+    expect(t, "plugins.rows.typo",
+           istr(&a, find(rowsgot, "a setting.rooot=typo undeclared\n") >= 0), "1");
+    Buf list(&a, 256);
+    for (Json *m = jsonget(j, "plugins")->child; m; m = m->next) {
+        print(&list, jsonstr(jsonget(m, "name")));
+        print(&list, jsonint(jsonget(m, "found"), 0) ? Str("+ ") : Str(" "));
+    }
+    expect(t, "plugins.list", finish(&list), "a gone b+ none+ junk+ cut+ ");
+    expect(t, "plugins.listdir", jsonstr(jsonget(j, "plugdir")), "/c/plugins");
+
+    // A found module replaced is a change; the same, none
+    expect(t, "plugins.same", istr(&a, cfgpoll(c, v.scratch, 1)), "0");
+    v.os->now += 5 * 1000000;
+    os_write(v.os, v.scratch, "/c/plugins/b.wasm", wasmwith(&a, "{\"description\": \"Again.\"}", 0));
+    expect(t, "plugins.changed", istr(&a, cfgpoll(c, v.scratch, 1)), "1");
+    expect(t, "plugins.again", cfgplug(c, "b")->desc, "Again.");
+    cfgfree(c);
+
+    // Without a file of one's own, no folder, even at a path for one
+    Config *n = newconfig(v.os, &a, v.scratch, {}, 0);
+    expect(t, "plugins.nofile", istr(&a, n->plugdir.len + n->plugs.len), "0");
+    cfgfree(n);
+    n = newconfig(v.os, &a, v.scratch, "/c/missing/prospero.ini", 1);
+    expect(t, "plugins.unwritten", istr(&a, n->plugdir.len + n->plugs.len), "0");
+    cfgfree(n);
+
+    // A manifest's odd settings: a key declared twice is its last; a
+    // null default is none; a key no INI file can hold is left out; a
+    // custom section too short for its name is no manifest, nor misread.
+    // A section's module in another case is its, not found again.
+    {
+        CfgEnv w = newcfgenv(&a);
+        Str odd = "{\"settings\": {\"k\": {\"default\": \"a\"}, \"k\": {\"default\": \"b\"},"
+                  "\"z\": {\"default\": null}, \"b\": {\"default\": true},"
+                  "\"two words\": {}, \" pad\": {}, \"x=y\": {}}}";
+        os_mkdirs(w.os, a, "/d/plugins");
+        os_write(w.os, w.scratch, "/d/plugins/odd.wasm", wasmwith(&a, odd, 0));
+        // size 1, a name of 8 whose bytes are the next section's
+        // (the next "section" is then cut short: no manifest misread)
+        Str cross = concat(&a, Str((u8 *)"\0asm\1\0\0\0\0\1\x08", 11), "prospero{}");
+        os_write(w.os, a, "/d/plugins/cross.wasm", cross);
+        os_write(w.os, w.scratch, "/d/plugins/Upper.wasm", wasmwith(&a, "{}", 0));
+        os_write(w.os, a, "/d/prospero.ini", "[plugin upper]\npath = plugins/upper.wasm\n");
+        Config *o = newconfig(w.os, &a, w.scratch, "/d/prospero.ini", 0);
+        CfgPlug *p = cfgplug(o, "odd");
+        Buf      b(&a, 256);
+        for (iz i = 0; p && i < p->settings.len; i++) {
+            print(&b, p->settings[i].key);
+            print(&b, "=");
+            print(&b, p->settings[i].dflt);
+            print(&b, " ");
+        }
+        expect(t, "plugins.odd", finish(&b), "setting.k=b setting.z= setting.b=true ");
+        CfgPlug *x = cfgplug(o, "cross");
+        expect(t, "plugins.cross", x ? concat(&a, x->problem, x->desc) : Str("(none)"),
+               "its module is cut short");
+        expect(t, "plugins.case", istr(&a, cfgplug(o, "Upper") != 0), "0");
+        cfgfree(o);
+    }
+}
+
 static void testcfgpoll(Test *t)
 {
     Arena  a = t->perm;
@@ -979,6 +1175,19 @@ static void testcfgpoll(Test *t)
     Config *c = newconfig(v.os, &a, v.scratch, "/c/h.ini", 0);
     expect(t, "poll.watch", showlist(&a, c->watch),
            "/c/h.ini|/c/t.ini|/c/later.ini");
+
+    // A plugin's module is watched, by default beside the file, as
+    // configuration, and only the user's own file's plugins
+    {
+        Arena b = a;
+        os_write(v.os, b, "/c/p.ini", "include = q.ini\n[plugin x]\n[plugin y]\n"
+                                     "path = m/y.wasm\n[plugin z]\npath = /abs/z.wasm\n");
+        os_write(v.os, b, "/c/q.ini", "[plugin w]\n");
+        Config *p = newconfig(v.os, &b, v.scratch, "/c/p.ini", 0);
+        expect(t, "poll.plugins", showlist(&b, p->watch),
+               "/c/p.ini|/c/q.ini|/c/plugins/x.wasm|/c/m/y.wasm|/abs/z.wasm");
+        cfgfree(p);
+    }
 
     // A ~/ include is watched where the reader finds it: from home
     {
@@ -3079,6 +3288,7 @@ static void testcfgcommand(Test *t)
     // The seed's examples, uncommented, are clean
     Str seed = cfgseed();
     seed = cuthead(seed, find(seed, "# [command rg]"));
+    seed = takehead(seed, find(seed, "\n# [plugin NAME]") + 1);
     Buf b(&a, seed.len);
     for (Cut l = {{}, seed, 1}; l.ok;) {
         l = cut(l.tail, '\n');
@@ -3090,6 +3300,24 @@ static void testcfgcommand(Test *t)
     expect(t, "cmd.seed", inidiags(&a, c->ini), "");
     expect(t, "cmd.seed commands", showlist(&a, cfgcommands(&a, c->user)), "rg|ctags");
     cfgfree(c);
+
+    // And the plugin's
+    {
+        Str ps = cfgseed();
+        ps = cuthead(ps, find(ps, "# [plugin nogrep]"));
+        Buf pb(&a, ps.len);
+        for (Cut l = {{}, ps, 1}; l.ok;) {
+            l = cut(l.tail, '\n');
+            print(&pb, startswith(l.head, "# ") ? cuthead(l.head, 2) : l.head);
+            putbyte(&pb, '\n');
+        }
+        os_write(v.os, a, "/c/seed-plug.ini", finish(&pb));
+        c = newconfig(v.os, &a, v.scratch, "/c/seed-plug.ini", 0);
+        expect(t, "plugin.seed", inidiags(&a, c->ini), "");
+        expect(t, "plugin.seed setting", cfgown(c, "plugin", "nogrep", "setting.root"),
+               "/src/mono");
+        cfgfree(c);
+    }
 }
 
 static void test_config(Test *t)
@@ -3106,6 +3334,8 @@ static void test_config(Test *t)
     testcfgseed(t);
     testcfgvalidate(t);
     testcfgset(t);
+    testcfgfirstkey(t);
+    testcfgplugins(t);
     testcfgdelete(t);
     testcfgpoll(t);
     testcfgjson(t);

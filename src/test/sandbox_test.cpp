@@ -81,6 +81,7 @@ static void test_sandbox(Test *t)
     bg.planfile    = "/state/sess/plan.md";
     bg.scratchreal = "/tmp/p/me";
     bg.keys        = push(a, bg.keys, Str("/cfg/api.key"));
+    bg.configdirs  = push(a, bg.configdirs, Str("/w/plugins"));  // a file in the workspace's
     bg.sandbox     = SANDBOX_SEATBELT;
     bg.temps       = push(a, bg.temps, Str("/tmp"));
     bg.caches      = push(a, bg.caches, SbGuardPath{"/cache", GUARDP_CACHE});
@@ -139,6 +140,9 @@ static void test_sandbox(Test *t)
         {"/cache/x",                 "1", "1", "1"},
         {"/gd/x",                    "1", "0", "1"},
         {"/cfg/prospero.ini",        "0", "0", "1"},
+        {"/w/plugins/x.wasm",        "0", "0", "1"},
+        {"/w/plugins/new/y",         "0", "0", "1"},
+        {"/w/pluginsx",              "1", "0", "1"},
         {"/cfg/api.key",             "0", "0", "0"},
         {"/out/x",                   "0", "0", "1"},
     };

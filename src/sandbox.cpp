@@ -318,6 +318,9 @@ static SandboxPlan sandboxplan(Arena *a, SbGuard *bg, i32 platform)
         for (iz i = 0; i < bg->config.len; i++) {
             sbrule(&w, bg->config[i], 0, SBR_DENY, 3, 1);
         }
+        for (iz i = 0; i < bg->configdirs.len; i++) {
+            sbrule(&w, bg->configdirs[i], 1, SBR_DENY, 3, 1);
+        }
         for (iz i = 0; i < bg->gitkeep.len; i++) {
             SbGuardPath *k = &bg->gitkeep[i];
             sbrule(&w, k->path, k->kind==GUARDP_DIR, SBR_DENY, 3, 1, 1);

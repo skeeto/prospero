@@ -67,6 +67,7 @@ enum : i32 {
     PANE_FILES,
     PANE_HOSTS,
     PANE_PERMISSIONS,
+    PANE_PLUGINS,
     PANE_SETTINGS,
     PANE_HELP,
     PANE_METRICS,
@@ -76,19 +77,21 @@ static_assert(PANE_COUNT <= 32);  // as bits of a u32
 
 static char const *panenames[] = {
     "Sessions", "Transcript", "Prompt", "Todo", "Plan", "Changes", "Jobs", "Log",
-    "Terminal", "Files", "Hosts", "Permissions", "Settings", "Help", "Metrics",
+    "Terminal", "Files", "Hosts", "Permissions", "Plugins", "Settings", "Help",
+    "Metrics",
 };
 static_assert(countof(panenames) == PANE_COUNT);
 
 // The panes hidden until asked for: the metrics; the changes, which a
 // click on the session bar's branch shows (ui.cpp drawbranch); the
 // files, which a file opened shows; and the permissions, which the
-// session bar's shield shows. The terminal is shown, as Standard shows
-// it, so that a first run finds it beside Plan (#67).
+// session bar's shield shows; and the plugins, for those who have any.
+// The terminal is shown, as Standard shows it, so that a first run finds
+// it beside Plan (#67).
 static b32 panehidden(i32 pane)
 {
     return pane==PANE_METRICS || pane==PANE_CHANGES || pane==PANE_FILES ||
-           pane==PANE_PERMISSIONS;
+           pane==PANE_PERMISSIONS || pane==PANE_PLUGINS;
 }
 
 #ifndef PROSPERO_DEVTOOLS
@@ -516,7 +519,7 @@ static DockLayout dockpreset(i32 preset)
         dockline(&l, "Center", "*Transcript,Settings");
         dockline(&l, "Tabs", "Prompt");
         docksplit(&l, DOCK_Y, 1 - LAYOUT_PLAN);
-        dockline(&l, "Tabs", "*Jobs,Log,Help,Hosts");
+        dockline(&l, "Tabs", "*Jobs,Log,Plugins,Help,Hosts");
         dockline(&l, "Tabs", "*Plan,Terminal,Changes,Files,Permissions");
         l.keep = extras | 1u<<PANE_FILES;
         break;
@@ -526,7 +529,7 @@ static DockLayout dockpreset(i32 preset)
         l.parts[l.nparts-1].most = LAYOUT_LEFTMAX;
         docksplit(&l, DOCK_Y, 1 - LAYOUT_TODO);
         dockline(&l, "Tabs", "Sessions");
-        dockline(&l, "Tabs", "*Todo,Jobs,Log");
+        dockline(&l, "Tabs", "*Todo,Jobs,Log,Plugins");
         docksplit(&l, DOCK_Y, 1 - LAYOUT_PROMPT);
         dockline(&l, "Center", "*Transcript,Plan,Changes,Files,Permissions,Help,"
                                "Settings,Hosts");
@@ -537,7 +540,7 @@ static DockLayout dockpreset(i32 preset)
         dockline(&l, "Shown", "Transcript,Prompt,Todo,Plan");
         docksplit(&l, DOCK_Y, 1 - LAYOUT_PROMPT);
         dockline(&l, "Center", "*Transcript,Todo,Plan,Changes,Files,Permissions,"
-                               "Sessions,Jobs,Log,Help,Settings,Hosts");
+                               "Sessions,Jobs,Log,Plugins,Help,Settings,Hosts");
         dockline(&l, "Tabs", "Prompt");
         dockline(&l, "TabBar", "Hidden");
         break;
@@ -601,18 +604,18 @@ static b32 dockaddterm(DockLayout *l)
     return 1;
 }
 
-// Give Files a home, if it has none: a tab in the leaf holding Plan,
-// else in the center. Returns whether it changed the layout.
-static b32 dockaddfiles(DockLayout *l)
+// Give a pane a home, if it has none: a tab in the leaf holding another,
+// beside, else in the center. Returns whether it changed the layout.
+static b32 dockaddbeside(DockLayout *l, i32 pane, i32 beside)
 {
-    if (dockplaced(l)>>PANE_FILES & 1) {
+    if (dockplaced(l)>>pane & 1) {
         return 0;
     }
     i32 at = -1;
     for (i32 i = 0; i < l->nparts; i++) {
         DockPart *p = l->parts + i;
         for (i32 t = 0; t < p->ntabs; t++) {
-            at = p->tabs[t]==PANE_PLAN ? i : at;
+            at = p->tabs[t]==beside ? i : at;
         }
     }
     for (i32 i = 0; at<0 && i<l->nparts; i++) {
@@ -621,7 +624,19 @@ static b32 dockaddfiles(DockLayout *l)
     if (at < 0) {
         return 0;
     }
-    docktab(l->parts + at, PANE_FILES);
-    l->floats &= ~(1u << PANE_FILES);
+    docktab(l->parts + at, pane);
+    l->floats &= ~(1u << pane);
     return 1;
+}
+
+// Files beside Plan; Plugins, newer than the layouts saved before it,
+// beside Log.
+static b32 dockaddfiles(DockLayout *l)
+{
+    return dockaddbeside(l, PANE_FILES, PANE_PLAN);
+}
+
+static b32 dockaddplugins(DockLayout *l)
+{
+    return dockaddbeside(l, PANE_PLUGINS, PANE_LOG);
 }

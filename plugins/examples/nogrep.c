@@ -4,15 +4,16 @@
 // huge FUSE-mounted monorepo, the agent's recursive greps from the top
 // never finish, so refuse them and tell the model what to use instead.
 // A shell command with a recursive grep (grep -r, rg) at the root, and a
-// grep tool call without a narrower path there, are refused. Settings:
+// grep tool call without a narrower path there, are refused. Settings,
+// root the tree (empty: every directory) and hint the reply:
 //
 //     [plugin nogrep]
 //     path = ~/.prospero/plugins/nogrep.wasm
-//     root = /src/monorepo         ; the tree (empty: every directory)
-//     hint = Use the code index instead: cs PATTERN
+//     setting.root = /src/monorepo
+//     setting.hint = Use the code index instead: cs PATTERN
 //
 // Build, in this directory:
-// $ clang --target=wasm32 -O2 -nostdlib -Wl,--no-entry -o nogrep.wasm nogrep.c
+// $ clang --target=wasm32 -O2 -nostdlib -Wl,--no-entry -I. -o nogrep.wasm nogrep.c
 //
 // This is free and unencumbered software released into the public domain.
 #include "../prospero.h"
@@ -92,26 +93,18 @@ static Str clone(Arena *a, Str s)
 
 // Prospero
 
-// The call's input, the length the handler was given.
-static Str input(Arena *a, i32 len)
-{
-    Str r = {};
-    r.data = new(a, len, u8);
-    r.len  = prospero_input(r.data, len);
-    return r;
-}
-
-// The string at JSON Pointer ptr in doc, null if there is none.
-static Str jsontext(Arena *a, Str doc, Str ptr)
+// The string at JSON Pointer ptr in the handler's input, read where
+// Prospero holds it, null if there is none.
+static Str inputtext(Arena *a, Str ptr)
 {
     Str r   = {};
-    i32 len = prospero_json_text(doc.data, (i32)doc.len, (char *)ptr.data,
+    i32 len = prospero_json_text(PROSPERO_INPUT, (char *)ptr.data,
                                  (i32)ptr.len, 0, 0);
     if (len < 0) {
         return r;
     }
     r.data = new(a, len, u8);
-    r.len  = prospero_json_text(doc.data, (i32)doc.len, (char *)ptr.data,
+    r.len  = prospero_json_text(PROSPERO_INPUT, (char *)ptr.data,
                                 (i32)ptr.len, r.data, len);
     return r;
 }
@@ -224,11 +217,11 @@ static b32 recursivegrep(Str cmd)
 
 int prospero_init(int len)
 {
+    (void)len;  // read in place (PROSPERO_INPUT)
     Arena perm    = {permmem, permmem+sizeof(permmem)};
     Arena scratch = newscratch();
-    Str   in      = input(&scratch, len);
-    root = clone(&perm, trimslash(jsontext(&scratch, in, S("/config/root"))));
-    hint = clone(&perm, jsontext(&scratch, in, S("/config/hint")));
+    root = clone(&perm, trimslash(inputtext(&scratch, S("/config/root"))));
+    hint = clone(&perm, inputtext(&scratch, S("/config/hint")));
     if (!hint.len) {
         hint = S("Not run: searching this whole tree takes too long. "
                  "Search a narrower directory, or use an index.");
@@ -244,19 +237,19 @@ int prospero_init(int len)
 
 int prospero_on_tool_call(int len)
 {
+    (void)len;
     Arena scratch = newscratch();
-    Str   in      = input(&scratch, len);
-    Str   name    = jsontext(&scratch, in, S("/name"));
-    Str   cwd     = trimslash(jsontext(&scratch, in, S("/cwd")));
+    Str   name    = inputtext(&scratch, S("/name"));
+    Str   cwd     = trimslash(inputtext(&scratch, S("/cwd")));
     if (root.len && !equals(cwd, root)) {
         return PROSPERO_PASS;  // in a subtree, where searching is fine
     }
 
     b32 refuse = 0;
     if (equals(name, S("shell"))) {
-        refuse = recursivegrep(jsontext(&scratch, in, S("/input/command")));
+        refuse = recursivegrep(inputtext(&scratch, S("/input/command")));
     } else if (equals(name, S("grep"))) {
-        Str path = trimslash(jsontext(&scratch, in, S("/input/path")));
+        Str path = trimslash(inputtext(&scratch, S("/input/path")));
         refuse = !path.len || equals(path, S(".")) ||
                  (root.len && equals(path, root));
     }

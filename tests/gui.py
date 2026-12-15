@@ -2186,6 +2186,7 @@ MODES = {
     "terminal":   dict(timeout=600,  default=True,  whole=False),
     "a11y":       dict(timeout=600,  default=True,  whole=False),
     "builtin":    dict(timeout=600,  default=True,  whole=False),
+    "plugins":    dict(timeout=600,  default=True,  whole=False),
 }
 
 
@@ -2463,6 +2464,23 @@ def main():
     elif args.mode == "changes":
         gitrepo(work)
         before = config(curl, model)
+    elif args.mode == "plugins":
+        # Two plugins (tests/plugins): asker asks about every call, and
+        # bad imports what Prospero doesn't provide, so it fails to load
+        plugdir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "plugins")
+        extra = ""
+        for name, module, settings in (("asker", "testplug", "setting.mode = ask\n"),
+                                       ("bad", "refused-waits", "")):
+            with open(os.path.join(plugdir, f"{module}.wasm"), "rb") as f:
+                path = host.path(f"{name}.wasm")
+                host.write(path, f.read())
+            extra += f"\n[plugin {name}]\npath = {path}\n{settings}"
+        # And spare, in the plugins folder beside the file, which no
+        # section names: Settings lists it, to be set up
+        host.mkdir(host.path("plugins"))
+        with open(os.path.join(plugdir, "testplug.wasm"), "rb") as f:
+            host.write(host.path("plugins", "spare.wasm"), f.read())
+        before = config(curl, model, 60, extra)
     elif args.mode in ("terminal", "background"):
         # bash without the user's rc files, for its line editing (Ubuntu's
         # /bin/sh, dash, has none), with a known prompt; else a plain sh
@@ -2829,7 +2847,7 @@ def main():
             print(f"copilot: signed in by the device flow, polled {len(cp) - 1} times")
     if args.mode in ("drive", "e2e", "settings", "enginestop", "sessions", "plan",
                      "firstrun", "mcp", "hosttask", "changes", "thin", "containers",
-                     "terminal", "a11y", "builtin"):
+                     "terminal", "a11y", "builtin", "plugins"):
         summary = [l for l in lines if "drive:" in l and " checks, " in l]
         if not summary:
             problems.append("no checklist summary")

@@ -2,5 +2,16 @@
   "name": "nogrep",
   "version": "0.1",
   "description": "Refuses recursive searches of a whole tree, with a hint.",
-  "tool_calls": ["shell", "grep"]
+  "tool_calls": ["shell", "grep"],
+  "settings": {
+    "root": {
+      "type": "string",
+      "description": "The tree whose whole searches are refused, an absolute path: a shell grep -r or rg run there, or a grep call with no narrower path. Empty: every directory."
+    },
+    "hint": {
+      "type": "string",
+      "default": "Not run: searching this whole tree takes too long. Search a narrower directory, or use an index.",
+      "description": "What the agent reads instead, as the reason: say what to use, such as an index's search command."
+    }
+  }
 }

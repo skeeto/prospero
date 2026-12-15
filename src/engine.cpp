@@ -181,12 +181,15 @@ enum : i32 {
     S_RELAY,     // waiting for a computer to relay its model calls
     S_AUTH,      // waiting for its endpoint's sign-in to be refreshed
     S_PAUSED,    // the user paused it before its next request (pause)
+    S_PLUGIN,    // waiting for plugins to judge a tool call
 };
 
 static Str statenames[] = {
     "idle", "discover", "waiting", "streaming", "error", "backoff", "tool",
     "ask", "queued", "task", "mcp", "worktree", "relay", "auth", "paused",
+    "plugin",
 };
+static_assert(countof(statenames) == S_PLUGIN+1);
 
 enum : i32 {
     T_FIRSTBYTE,
@@ -735,6 +738,7 @@ struct Ask {
     Str       cmdwho;   // and "NAME's read" or "NAME's write", as the
                         // guard's texts name the tool
     i32       cmdslot;  // and the path's index among the call's paths
+    b32       plugin;   // plugins asked it (plugask)
 };
 
 // A summary compaction under way (REQ_COMPACT).
@@ -915,6 +919,14 @@ struct Session {
     Slice<Queued> steers;    // input for the next step: asks yield to it
     i64          queueid;    // the latest queued's id
     Ask          ask;        // with S_ASK
+    // Plugins judging the current call ("Plugins")
+    i32          plugstage;  // PS_*
+    i64          plugserial; // the judgment asked last, its jobs' serial
+    i32          plugwait;   // plugins yet to answer it
+    i32          plugverdict;// what they said, combined (PLUG_*)
+    Str          plugwhy;    // the replies of those that decided it
+    Str          plugwho;    // their names, ", " between
+    Slice<Str>   plugnoted;  // plugins whose failures it was told of
     // The current request
     EHttp       *http;
     u64          httpid;
@@ -1281,6 +1293,9 @@ struct Engine {
     Str         scratchbase;  // os_scratchdir, null until made
     Lister     *listers;  // models commands at work
     McpServer  *mcp;      // MCP servers, running or not (see "MCP servers")
+    Plugin     *plugins;  // [plugin NAME]s, loaded or not (see "Plugins")
+    i32         plugwalk; // walking plugins: a plugsync now waits (plugsync)
+    b32         plugagain; //   one waited
     McpAuth    *mcpauths; // MCP sign-ins under way
     HostLink   *links;    // to other hosts, for subagents there (hostlink.cpp)
     u64         farserial;
@@ -4733,6 +4748,8 @@ static Str callrepair(Arena *a, Block *c, Str fix)
     return args.len ? args : fix;
 }
 
+static void plugclear(Session *);
+
 // End the current call. A command moved to the background names its
 // job, and a task its subagent's session. Why it failed (callfail) and
 // what was forgiven (callrepair) go into the record too, so that an
@@ -4834,6 +4851,7 @@ static void toolend(Session *s, Arena scratch, Str status, Str text,
     s->cmdok    = 0;
     s->shnote   = {};
     s->callidx++;
+    plugclear(s);
 }
 
 // A call starts. A command's records what runs, argv (its program
@@ -6239,10 +6257,15 @@ static void questionresolve(Session *s, Arena scratch, b32 allow, i32 by,
 
 // Where a path leads: through its links, else as it is (a file not
 // there yet), normalized.
+// A path's real path: a file not made yet's through its deepest
+// ancestor that is (realpathof), so a link or another case of a
+// directory doesn't hide where a new file lands.
 static Str cfgreal(Session *s, Arena *a, Str path)
 {
-    Str real = os_realpath(s->e->os, a, path);
-    return normpath(a, {}, real.len ? real : path, s->te.windows);
+    b32 win  = s->te.windows;
+    Str n    = normpath(a, {}, path, win);
+    Str real = realpathof(s->e->os, a, n, win);
+    return normpath(a, {}, real.len ? real : n, win);
 }
 
 // Whether two such paths are the same file, on Windows in any case.
@@ -6251,7 +6274,8 @@ static b32 cfgsame(Session *s, Str a, Str b)
     return s->te.windows ? equalfold(a, b) : a==b;
 }
 
-// Whether a path is one of the configuration's files.
+// Whether a path is one of the configuration's files, or in the plugins
+// folder, whose modules are configuration too, set up or not.
 static b32 cfgfile(Session *s, Arena scratch, Str path)
 {
     Config *c = s->e->cfg;
@@ -6259,6 +6283,9 @@ static b32 cfgfile(Session *s, Arena scratch, Str path)
         return 0;
     }
     Str real = cfgreal(s, &scratch, path);
+    if (c->plugdir.len && within(cfgreal(s, &scratch, c->plugdir), real, s->te.windows)) {
+        return 1;
+    }
     for (iz i = 0; i < c->watch.len; i++) {
         if (cfgsame(s, cfgreal(s, &scratch, c->watch[i]), real)) {
             return 1;
@@ -6316,10 +6343,13 @@ static Slice<Str> cfgheld(Session *s, Arena *a, Str path)
 // window, which a config event tells to ask for it again.
 static void reconfigure(Engine *, Arena);
 
+static void plugsync(Engine *, Arena);
+
 static void cfgapply(Engine *e, Arena scratch)
 {
     reconfigure(e, scratch);
     farreoffer(e, scratch);
+    plugsync(e, scratch);
     e->trashat = os_ticks(e->os);  // by trash_days as it is now
     Buf   b(&scratch, 128);
     EvOut w = evbegin(&b, {}, 0, os_time(e->os), EV_CONFIG);
@@ -6604,7 +6634,7 @@ static b32 runfile(Session *s, Arena scratch, i32 tool, Str path, Args *args)
 }
 
 static Str bynames[] = {"policy", "user", "timeout", "steer", "cancel", "bypass",
-                         "shared"};
+                         "shared", "plugin"};
 static_assert(countof(bynames) == DENY_COUNT);
 
 // Grants
@@ -7271,6 +7301,9 @@ static b32 userdeny(Session *s, Arena scratch, Str path, b32 on)
     return any;
 }
 
+static void plugresolve(Session *, Arena, b32 allow, i32 by, Str note, i64 wait);
+static Str  plugallowed(Session *);
+
 // Resolve the current call's ask: log the answer, then run the call, or
 // end it with the denial as its result. The caller moves on to the next
 // call (nexttool). With always, the answer allows it for good (Grants),
@@ -7340,6 +7373,9 @@ static void resolve(Session *s, Arena scratch, b32 allow, i32 by, Str note,
     } else if (k->approve) {
         apprresolve(s, scratch, allow, by);
         return;  // likewise
+    } else if (k->plugin) {
+        plugresolve(s, scratch, allow, by, note, (t - k->opened + SEC/2) / SEC);
+        return;  // allowed, the caller's nexttool runs the call
     }
     Block *c = &s->calls[s->callidx];
     if (allow && always && k->grant.len) {
@@ -7492,6 +7528,13 @@ static b32 askpath(Session *s, Arena scratch, i32 tool, Str who, b32 read,
         putintkey(&w.json, "deadline", askdue(s, wait, delay));
         putstrkey(&w.json, "dflt", "deny");
         ssend(s, &w);
+    }
+    // Plugins that allowed the call answer it, but for a path the user
+    // denied, or a configuration file: only the user opens those
+    Str plug = gp->deny.data || gp->config ? Str{} : plugallowed(s);
+    if (plug.len) {
+        resolve(s, scratch, 1, DENY_PLUGIN, plug);
+        return 1;
     }
     if (!wait) {
         resolve(s, scratch, 0, DENY_POLICY, {});
@@ -8567,6 +8610,9 @@ static Str shellguardfile(Session *s, Arena *a)
         if (!cfggranted(s, t, c->watch[i])) {
             bg.config = push(&t, bg.config, cfgreal(s, &t, c->watch[i]));
         }
+    }
+    if (c && c->path.len && c->plugdir.len) {
+        bg.configdirs = push(&t, bg.configdirs, cfgreal(s, &t, c->plugdir));
     }
     for (iz i = 0; c && i < c->keys.len; i++) {
         Str real = realpathof(os, &t, c->keys[i], win);
@@ -11339,6 +11385,10 @@ static b32 deskcall(Session *s, Arena scratch, DeskArgs *d)
         putstrkey(&w.json, "dflt", "deny");
         ssend(s, &w);
     }
+    if (plugallowed(s).len) {
+        resolve(s, scratch, 1, DENY_PLUGIN, plugallowed(s));  // as askpath
+        return 1;
+    }
     if (!wait) {
         resolve(s, scratch, 0, DENY_POLICY, {});
         return 1;
@@ -12097,6 +12147,10 @@ static b32 webcall(Session *s, Arena scratch, i32 tool, Args *args)
         putintkey(&w.json, "deadline", askdue(s, wait, delay));
         putstrkey(&w.json, "dflt", "deny");
         ssend(s, &w);
+    }
+    if (plugallowed(s).len) {
+        resolve(s, scratch, 1, DENY_PLUGIN, plugallowed(s));  // as askpath
+        return 1;
     }
     if (!wait) {
         resolve(s, scratch, 0, DENY_POLICY, {});
@@ -16124,6 +16178,10 @@ static b32 mcpcall(Session *s, Arena scratch, McpTool *t)
         putstrkey(&w.json, "dflt", "deny");
         ssend(s, &w);
     }
+    if (plugallowed(s).len) {
+        resolve(s, scratch, 1, DENY_PLUGIN, plugallowed(s));  // as askpath
+        return 1;
+    }
     if (!wait) {
         resolve(s, scratch, 0, DENY_POLICY, {});
         return 1;
@@ -18726,6 +18784,569 @@ static b32 cmdcall(Session *s, Arena scratch, CmdTool *ct)
 }
 
 
+// Plugins
+//
+// Each [plugin NAME] of the user's own file is a Plugin (plugin.cpp),
+// loaded when the engine starts and again when its section or its
+// module changes (plugsync). Before a tool call runs, every plugin that
+// judges its tool is asked about it (plugcheck), and the session waits
+// (S_PLUGIN) while they run, a slice at a time in the engine's loop
+// (plugtick). Then it goes on as they say, DENY beating ASK, ASK beating
+// ALLOW, and ALLOW beating PASS. A plugin that fails, doesn't answer in
+// time, or isn't loaded says ASK: its policy fails closed. ALLOW answers
+// the asks the call raises (plugallowed), as the user's "yes" once.
+
+enum : i32 {
+    PS_NONE,     // the current call not yet judged
+    PS_JUDGING,  // S_PLUGIN
+    PS_JUDGED,   // plugverdict says what next
+    PS_ASKING,   // asking the user, as plugins asked (plugask)
+    PS_CLEAR,    // it runs, as plugwho allowed it or the user did
+};
+
+static i32 plugrank(i32 verdict)
+{
+    switch (verdict) {
+    case PLUG_DENY:  return 3;
+    case PLUG_ASK:   return 2;
+    case PLUG_ALLOW: return 1;
+    }
+    return 0;
+}
+
+// One plugin's say on the current call, combined with the others'.
+static void plugsay(Session *s, Arena scratch, Plugin *p, i32 verdict, Str reply)
+{
+    i32 have = plugrank(s->plugverdict);
+    i32 got  = plugrank(verdict);
+    if (got > have) {
+        s->plugverdict = verdict;
+        s->plugwhy     = clone(&s->perm, reply);
+        s->plugwho     = clone(&s->perm, p->name);
+    } else if (got==have && got) {
+        if (reply.len) {
+            Str why = s->plugwhy.len ? concat(&scratch, s->plugwhy, "\n") : Str{};
+            s->plugwhy = clone(&s->perm, concat(&scratch, why, reply));
+        }
+        Str who = concat(&scratch, s->plugwho, ", ");
+        s->plugwho = clone(&s->perm, concat(&scratch, who, p->name));
+    }
+}
+
+// A plugin failed on a call of this session, or failed to load: said
+// once a session (each plugin's), as a warning in its transcript.
+static void plugnote(Session *s, Arena scratch, Plugin *p, Str why)
+{
+    for (iz i = 0; i < s->plugnoted.len; i++) {
+        if (s->plugnoted[i] == p->name) {
+            return;
+        }
+    }
+    s->plugnoted = push(&s->perm, s->plugnoted, clone(&s->perm, p->name));
+    Buf b(&scratch, 256 + why.len);
+    print(&b, "Plugin ");
+    print(&b, p->name);
+    print(&b, p->state==PLUGIN_FAILED ? Str(" isn't working (") : Str(" failed judging a call ("));
+    print(&b, why);
+    print(&b, "), so the calls it judges are asked about. Its log is in the "
+              "Plugins pane");
+    print(&b, p->conf.logpath.len ? Str(" and in ") : Str("."));
+    if (p->conf.logpath.len) {
+        print(&b, p->conf.logpath);
+        putbyte(&b, '.');
+    }
+    note(s, scratch, "warn", finish(&b));
+}
+
+static void nexttool(Session *, Arena);
+
+// A plugin answered a judgment: the session goes on once all have.
+struct PlugCtx {
+    Engine *e;
+    Arena   scratch;
+};
+
+static void plugjudged(void *ctx, Plugin *p, PlugJob *j, PlugResult *r)
+{
+    PlugCtx *c = (PlugCtx *)ctx;
+    Session *s = findsession(c->e, j->who);
+    if (!s || s->state!=S_PLUGIN || s->plugserial!=j->serial) {
+        return;  // a judgment no longer wanted
+    }
+    Arena scratch = c->scratch;
+    if (r->why.len) {
+        plugnote(s, scratch, p, r->why);
+        Str why = concat(&scratch, concat(&scratch, "plugin ", p->name), " failed (");
+        why = concat(&scratch, concat(&scratch, why, r->why), ")");
+        plugsay(s, scratch, p, PLUG_ASK, why);
+    } else {
+        plugsay(s, scratch, p, r->verdict, r->reply);
+    }
+    if (--s->plugwait) {
+        return;
+    }
+    s->plugstage = PS_JUDGED;
+    setstate(s, S_IDLE);
+    nexttool(s, scratch);
+}
+
+// Ask the user about the current call, as plugins asked: 1 if the call
+// finished (unattended, refused at once), 0 if the session waits.
+static b32 plugask(Session *s, Arena scratch)
+{
+    Engine *e = s->e;
+    Block  *c = &s->calls[s->callidx];
+    Ask    *k = &s->ask;
+    *k = {};
+    k->req    = clone(&s->perm, concat(&scratch, c->id, "/plugin"));
+    k->tool   = TOOL_NONE;
+    k->plugin = 1;
+    k->opened = os_ticks(e->os);
+    s->plugstage = PS_ASKING;
+
+    b32 wait  = attending(s);
+    i64 delay = cfgwaitms(e->cfg, "guard", "ask_timeout")*MS;
+    if (wait) {
+        askarm(s, delay);
+    }
+    {
+        Buf b(&scratch, 512 + s->plugwhy.len + c->args.len);
+        print(&b, s->plugwho);
+        print(&b, find(s->plugwho, ",")<0 ? Str(" wants you to decide on this call")
+                                          : Str(" want you to decide on this call"));
+        print(&b, s->plugwhy.len ? Str(": ") : Str("."));
+        print(&b, s->plugwhy);
+        print(&b, "\nThe call: ");
+        print(&b, c->name);
+        putbyte(&b, ' ');
+        print(&b, utf8head(c->args, 1000));
+        Str   why = finish(&b);
+        Buf   r(&scratch, 512 + why.len);
+        EvOut w = sbegin(s, &r, EV_ASK);
+        putstrkey(&w.json, "req", k->req);
+        putstrkey(&w.json, "call", c->id);
+        putstrkey(&w.json, "kind", "plugin");
+        putstrkey(&w.json, "tool", c->name);
+        putstrkey(&w.json, "plugin", s->plugwho);
+        putstrkey(&w.json, "detail", why);
+        putintkey(&w.json, "deadline", askdue(s, wait, delay));
+        putstrkey(&w.json, "dflt", "deny");
+        ssend(s, &w);
+    }
+    if (!wait) {
+        resolve(s, scratch, 0, DENY_POLICY, {});
+        return 1;
+    }
+    setstate(s, S_ASK);
+    return 0;
+}
+
+// A plugin's ask answered: allowed, the call runs (the caller's
+// nexttool), else it ends with why.
+static void plugresolve(Session *s, Arena scratch, b32 allow, i32 by, Str note, i64 wait)
+{
+    if (allow) {
+        s->plugstage = PS_CLEAR;
+        return;
+    }
+    toolstart(s, scratch);
+    if (by == DENY_CANCEL) {
+        toolend(s, scratch, "cancelled", "Not run: the user cancelled the turn.",
+                0, 0, {}, 0);
+        return;
+    }
+    b32 many = find(s->plugwho, ",") >= 0;
+    Buf b(&scratch, 512 + s->plugwhy.len + note.len);
+    print(&b, "Not run: ");
+    print(&b, many ? Str("the plugins ") : Str("the plugin "));
+    print(&b, s->plugwho);
+    print(&b, " asked the user about this call");
+    switch (by) {
+    case DENY_USER:    print(&b, ", and the user refused it");          break;
+    case DENY_TIMEOUT: print(&b, ", and nobody answered in time");      break;
+    case DENY_STEER:   print(&b, ", and the user sent a message instead"); break;
+    default:           print(&b, ", and nobody can answer in this session");
+    }
+    if (by==DENY_TIMEOUT && wait) {
+        print(&b, " (");
+        print(&b, wait);
+        print(&b, " s)");
+    }
+    putbyte(&b, '.');
+    if (s->plugwhy.len) {
+        print(&b, many ? Str(" Their reasons: ") : Str(" Its reason: "));
+        print(&b, s->plugwhy);
+    }
+    if (by==DENY_USER && note.len) {
+        print(&b, "\nThe user said: ");
+        print(&b, note);
+    }
+    toolend(s, scratch, "denied", finish(&b), 0, 0, {}, 0);
+}
+
+// The plugins that allowed the current call, for the asks it raises.
+static Str plugallowed(Session *s)
+{
+    return s->plugstage==PS_CLEAR && s->plugverdict==PLUG_ALLOW ? s->plugwho : Str{};
+}
+
+// The judgment of a call's input, as prospero_on_tool_call takes it.
+static Str pluginput(Session *s, Arena *a, Block *c)
+{
+    JsonDoc d = jsonparse(a, c->args);  // scratch, as the result is
+    Buf     b(a, 256 + 2*c->args.len + s->cwd.len);
+    JsonOut w = {&b};
+    putobject(&w);
+    putstrkey(&w, "sid", s->sid);
+    putstrkey(&w, "call", c->id);
+    putstrkey(&w, "name", c->name);
+    putstrkey(&w, "args", c->args);
+    if (d.ok) {
+        putkey(&w, "input");
+        putjson(&w, d.root);
+    }
+    putstrkey(&w, "cwd", s->cwd);
+    putkey(&w, "attended");
+    putbool(&w, attending(s));
+    putend(&w);
+    return finish(&b);
+}
+
+// Before the current call runs: 1 if it may (no plugin judges it, they
+// passed, allowed it, or asked and the user allowed it), else 0, the
+// call ended (refused) or the session waiting (S_PLUGIN or S_ASK).
+static b32 plugcheck(Session *s, Arena scratch)
+{
+    Engine *e = s->e;
+    Block  *c = &s->calls[s->callidx];
+    switch (s->plugstage) {
+    case PS_NONE:
+        break;
+    case PS_JUDGING:
+    case PS_ASKING:
+        return 0;
+    case PS_CLEAR:
+        return 1;
+    case PS_JUDGED:
+        switch (s->plugverdict) {
+        case PLUG_DENY: {
+            Str why = s->plugwhy;
+            if (!why.len) {
+                why = concat(&scratch, concat(&scratch, "Not run: the plugin ", s->plugwho),
+                             " refused it.");
+            }
+            toolstart(s, scratch);
+            s->callfail = "plugin";
+            toolend(s, scratch, "denied", why, 0, 0, {}, 0);
+            return 0;
+        }
+        case PLUG_ASK:
+            plugask(s, scratch);
+            return 0;
+        }
+        s->plugstage = PS_CLEAR;
+        return 1;
+    }
+
+    // Asked of every plugin that judges it; one not working says ASK now
+    s->plugverdict = PLUG_PASS;
+    s->plugwhy     = {};
+    s->plugwho     = {};
+    s->plugwait    = 0;
+    s->plugserial++;
+    Str input = {};
+    i64 now   = os_ticks(e->os);
+    for (Plugin *p = e->plugins; p; p = p->next) {
+        if (!plugjudges(p, c->name)) {
+            continue;
+        } else if (p->state == PLUGIN_FAILED) {
+            plugnote(s, scratch, p, p->problem);
+            Str why = concat(&scratch, concat(&scratch, "plugin ", p->name), " isn't working (");
+            why = concat(&scratch, concat(&scratch, why, p->problem), ")");
+            plugsay(s, scratch, p, PLUG_ASK, why);
+            continue;
+        }
+        input = input.data ? input : pluginput(s, &scratch, c);
+        if (!plugsubmit(p, PJ_JUDGE, input, now + p->conf.timeout, s->sid, s->plugserial)) {
+            Str why = concat(&scratch, concat(&scratch, "plugin ", p->name),
+                             " has too many calls waiting");
+            plugsay(s, scratch, p, PLUG_ASK, why);
+            continue;
+        }
+        s->plugwait++;
+    }
+    if (!s->plugwait) {
+        s->plugstage = PS_JUDGED;
+        return plugcheck(s, scratch);
+    }
+    s->plugstage = PS_JUDGING;
+    setstate(s, S_PLUGIN);
+    return 0;
+}
+
+// The current call ends, or the calls do: its judgment is over.
+static void plugclear(Session *s)
+{
+    if (s->plugstage==PS_JUDGING && s->e) {
+        for (Plugin *p = s->e->plugins; p; p = p->next) {
+            plugforget(p, s->sid, s->plugserial);
+        }
+    }
+    s->plugstage   = PS_NONE;
+    s->plugverdict = PLUG_PASS;
+    s->plugwhy     = {};
+    s->plugwho     = {};
+    s->plugwait    = 0;
+}
+
+// A plugin's settings, as [plugin NAME] has them.
+static PlugConf plugread(Engine *e, Arena *a, Str name)
+{
+    Config  *c    = e->cfg;
+    PlugConf r    = {};
+    Str      home = c->ini ? c->ini->home : e->home;
+    r.path = cfgplugmodule(a, home, c->path, cfgown(c, "plugin", name, "path"), name);
+
+    Slice<CfgPair> set = cfgpairs(c, a, "plugin", name, "setting.");
+    Buf     b(a, 64);
+    JsonOut w = {&b};
+    putobject(&w);
+    // Each set, else the manifest's default, as Settings shows it: empty
+    // is unset there
+    CfgPlug *p = cfgplug(c, name);
+    p = p && !p->found ? p : 0;
+    for (iz i = 0; i < set.len; i++) {
+        b32 dflt = 0;
+        for (iz j = 0; !set[i].value.len && p && j < p->settings.len; j++) {
+            dflt |= cuthead(p->settings[j].key, 8)==set[i].name && p->settings[j].dflt.len;
+        }
+        if (!dflt) {
+            putstrkey(&w, set[i].name, set[i].value);
+        }
+    }
+    for (iz i = 0; p && i < p->settings.len; i++) {
+        Str key  = cuthead(p->settings[i].key, 8);  // less setting.
+        b32 have = 0;
+        for (iz j = 0; j < set.len; j++) {
+            have |= set[j].name==key && set[j].value.len;
+        }
+        if (!have && p->settings[i].dflt.len) {
+            putstrkey(&w, key, p->settings[i].dflt);
+        }
+    }
+    putend(&w);
+    r.config = finish(&b);
+
+    Str dir   = join(a, join(a, e->statedir, "plugins"), mcpident(a, name));
+    Str logs  = join(a, join(a, e->statedir, "plugins"), "logs");
+    os_mkdirs(e->os, *a, logs);
+    r.datadir = dir;
+    r.logpath = join(a, logs, concat(a, mcpident(a, name), ".log"));
+
+    Float fuel = parsefloat(trim(cfgget(c, "plugin", name, "fuel", 0)));  // millions
+    Int mem   = parseint(trim(cfgget(c, "plugin", name, "memory", 0)));
+    i64 most  = sizeof(void *)==8 ? 4096 : 512;  // MiB, as address space allows
+    i64 mib   = mem.ok && mem.val>0 ? mem.val : 256;
+    mib       = mib<most ? mib : most;
+    f64 mfuel = fuel.ok && fuel.val>0 ? fuel.val : 10;
+    mfuel     = mfuel<1e9 ? mfuel : 1e9;  // in range of i64, with init's ten times
+    r.fuel    = (i64)(mfuel*1e6) > 0 ? (i64)(mfuel*1e6) : 1;
+    r.timeout = cfgms(c, "plugin", name, "timeout", 0) * MS;
+    r.memory  = mib << 20;
+    r.enabled = cfgbool(trim(cfgget(c, "plugin", name, "enabled", 0))) != 0;
+    return r;
+}
+
+// What a plugin was loaded from: its settings, and its module's stamp.
+static u64 plugsum(Engine *e, Arena scratch, PlugConf *c)
+{
+    Stat st = os_stat(e->os, scratch, c->path);
+    Buf  b(&scratch, 256 + c->config.len);
+    print(&b, c->path);
+    putbyte(&b, 0);
+    print(&b, c->config);
+    putbyte(&b, 0);
+    print(&b, c->fuel);
+    putbyte(&b, ' ');
+    print(&b, c->timeout);
+    putbyte(&b, ' ');
+    print(&b, c->memory);
+    putbyte(&b, ' ');
+    print(&b, (i64)c->enabled);
+    putbyte(&b, ' ');
+    print(&b, (i64)st.type);
+    putbyte(&b, ' ');
+    print(&b, st.size);
+    putbyte(&b, ' ');
+    print(&b, st.mtime);
+    return hash(finish(&b));
+}
+
+// Load the plugins the configuration names, again those changed, and
+// unload those gone. Calls they judged are asked about.
+// A judgment's result goes on with its session at once (plugjudged),
+// which may run a tool that writes the configuration, whose reload
+// would sync the plugins mid-walk, so a sync asked during a walk waits
+// for it to end (plugwalkend).
+static void plugwalkend(Engine *e, Arena scratch);
+
+static void plugsync(Engine *e, Arena scratch)
+{
+    if (e->plugwalk) {
+        e->plugagain = 1;
+        return;
+    }
+    e->plugwalk++;
+    // The plugins folder beside the user's file, made where it is
+    // missing, so that there is a place to put modules
+    Config *c = e->cfg;
+    if (c->user && c->plugdir.len &&
+            os_stat(e->os, scratch, c->plugdir).type==STAT_MISSING) {
+        os_mkdirs(e->os, scratch, c->plugdir);
+    }
+    Arena   a     = scratch;
+    Arena   t     = carve(&a, 1<<20);
+    PlugCtx ctx   = {e, carve(&a, 1<<20)};  // plugjudged's, apart from names and conf
+    Slice<Str> names = cfgownnames(e->cfg, &a, "plugin");
+    for (Plugin **pp = &e->plugins; *pp;) {
+        Plugin *p    = *pp;
+        b32     keep = 0;
+        for (iz i = 0; i < names.len; i++) {
+            keep |= names[i] == p->name;
+        }
+        if (keep) {
+            pp = &p->next;
+            continue;
+        }
+        plugunload(p, t, plugjudged, &ctx);
+        *pp = p->next;
+        plugfree(p);
+    }
+    for (iz i = 0; i < names.len; i++) {
+        Arena    b    = a;
+        PlugConf conf = plugread(e, &b, names[i]);
+        u64      sum  = plugsum(e, b, &conf);
+        Plugin **pp   = &e->plugins;
+        for (; *pp && (*pp)->name!=names[i]; pp = &(*pp)->next) {}
+        Plugin  *p    = *pp;
+        if (!p) {
+            p = *pp = plugnew(e->os, names[i]);
+        } else if (p->sum == sum) {
+            continue;
+        } else if (conf.enabled && p->state==PLUGIN_ON && p->module) {
+            // It goes on until the new one is ready, or for good if that
+            // one doesn't load
+            p->sum = sum;
+            plugtry(p, b, &conf);
+            continue;
+        } else {
+            if (p->succ) {
+                plugdrop(p->succ);
+                plugfree(p->succ);
+                p->succ = 0;
+            }
+            plugunload(p, t, plugjudged, &ctx);
+        }
+        p->sum = sum;
+        plugconfigure(p, b, &conf);
+        if (!conf.enabled) {
+            p->state   = PLUGIN_OFF;
+            p->problem = {};
+            pluglog(p, PLOG_HOST, "off: enabled = no");
+            continue;
+        }
+        plugload(p, b);
+    }
+    plugwalkend(e, scratch);
+}
+
+static void plugwalkend(Engine *e, Arena scratch)
+{
+    if (--e->plugwalk==0 && e->plugagain) {
+        e->plugagain = 0;
+        plugsync(e, scratch);
+    }
+}
+
+// When the plugins next need a step, in ticks: -1 for never.
+static i64 plugnext(Engine *e)
+{
+    i64 next = -1;
+    for (Plugin *p = e->plugins; p; p = p->next) {
+        i64 due = plugdue(p);
+        next = due>=0 && (next<0 || due<next) ? due : next;
+        due  = plugsuccdue(p);
+        next = due>=0 && (next<0 || due<next) ? due : next;
+    }
+    return next;
+}
+
+// A step of each plugin that has work.
+static void plugtick(Engine *e, Arena scratch)
+{
+    i64 now = os_ticks(e->os);
+    e->plugwalk++;
+    for (Plugin **pp = &e->plugins; *pp; pp = &(*pp)->next) {
+        Plugin *p   = *pp;
+        Arena   a   = scratch;
+        Arena   t   = carve(&a, 1<<20);
+        PlugCtx ctx = {e, a};
+        if (plugdue(p) >= 0) {
+            plugstep(p, t, now, plugjudged, &ctx);
+        }
+        if (plugsuccdue(p) >= 0) {
+            *pp = plugsucceed(p, t, now, plugjudged, &ctx);
+        }
+    }
+    plugwalkend(e, scratch);
+}
+
+// The plugins command: each plugin as it is, with its log's lines after
+// since (a seq), all that are kept if absent; with reload, that plugin
+// loaded again first.
+static void cmdplugins(Engine *e, Arena scratch, i64 id, Json *j)
+{
+    // A plugin loaded again, its module read anew, as a changed module
+    // is (a loaded one going on until the new one is ready)
+    Str reload = jsonstr(jsonget(j, "reload"));
+    for (Plugin *p = e->plugins; reload.len && p; p = p->next) {
+        if (p->name == reload) {
+            pluglog(p, PLOG_HOST, "reloading, as asked");
+            p->sum = 0;
+            plugsync(e, scratch);
+            break;
+        }
+    }
+    i64   since = jsonint(jsonget(j, "since"), 0);
+    Buf   b(&scratch, 1<<14);
+    EvOut w = evbegin(&b, {}, 0, os_time(e->os), EV_REPLY);
+    putintkey(&w.json, "id", id);
+    putintkey(&w.json, "ok", 1);
+    putkey(&w.json, "plugins");
+    putarray(&w.json);
+    for (Plugin *p = e->plugins; p; p = p->next) {
+        putplugin(&w.json, p, since);
+    }
+    putend(&w.json);
+    emit(e, evend(&w));
+}
+
+// The engine stops: each plugin's fini, and all let go.
+static void plugquit(Engine *e, Arena scratch)
+{
+    Arena   a   = scratch;
+    Arena   t   = carve(&a, 1<<20);
+    PlugCtx ctx = {e, a};
+    e->plugwalk++;  // and never ends: no sync while quitting
+    while (e->plugins) {
+        Plugin *p = e->plugins;
+        e->plugins = p->next;
+        plugunload(p, t, plugjudged, &ctx);
+        plugfree(p);
+    }
+}
+
+
 static b32 runtool(Session *s, Arena scratch)
 {
     Engine *e    = s->e;
@@ -18966,6 +19587,12 @@ static void nexttool(Session *s, Arena scratch)
             toolend(s, a, "cancelled", "Not run: the user cancelled the turn.",
                     0, 0, {}, 0);
             continue;
+        }
+        if (!s->blocked && !plugcheck(s, a)) {
+            if (s->state==S_PLUGIN || s->state==S_ASK) {
+                return;  // plugins judging it, or the user asked about it
+            }
+            continue;    // refused
         }
         if (s->calls[s->callidx].name=="task" && !s->blocked &&
                 tooloffered(&s->te, TOOL_TASK)) {
@@ -20379,6 +21006,11 @@ static void cancelturn(Session *s, Arena scratch)
     case S_ASK:
         resolve(s, scratch, 0, DENY_CANCEL, {});
         nexttool(s, scratch);
+        return;
+    case S_PLUGIN:
+        plugclear(s);  // its plugins' judgment no longer wanted
+        setstate(s, S_IDLE);
+        nexttool(s, scratch);  // the calls end as cancelled
         return;
     case S_TASK:
         taskcancel(s, scratch);
@@ -31104,6 +31736,9 @@ static void command(Engine *e, Arena scratch, Str line)
     case CMD_MCP:
         cmdmcp(e, scratch, id, j);
         return;
+    case CMD_PLUGINS:
+        cmdplugins(e, scratch, id, j);
+        return;
     case CMD_MCPAUTH:
         cmdmcpauth(e, scratch, id, j);
         return;
@@ -31709,6 +32344,7 @@ static void enginethread(void *arg)
     sweepuploads(e, newarena(e->scratch));
     e->trashat = os_ticks(e->os);  // the Trash purged as it starts
     farinit(e, newarena(e->scratch));
+    plugsync(e, newarena(e->scratch));
     e->wtdue = push(&e->perm, e->wtdue, Str{});  // left by an engine before
     wtend(e, {});  // and subagents' merged since
     for (;;) {
@@ -31717,6 +32353,7 @@ static void enginethread(void *arg)
         next = e->admat && e->admat<next ? e->admat : next;
         next = cfgnext(e->cfg)<next ? cfgnext(e->cfg) : next;
         next = mcpnext(e)<next ? mcpnext(e) : next;
+        next = (u64)plugnext(e)<(u64)next ? plugnext(e) : next;  // -1 never
         next = farnext(e)<next ? farnext(e) : next;
         next = e->wtdue.len || e->wtgone.len ? now : next;
         next = e->wtends.len && e->wtendsat<next ? (e->wtendsat<now ? now : e->wtendsat) : next;
@@ -31786,6 +32423,9 @@ static void enginethread(void *arg)
         if (mcpnext(e) <= now) {
             mcptick(e, newarena(e->scratch), now);
         }
+        if (plugnext(e)>=0 && plugnext(e)<=now) {
+            plugtick(e, newarena(e->scratch));
+        }
         if (farnext(e) <= now) {
             fartick(e, newarena(e->scratch), now);
         }
@@ -31845,6 +32485,7 @@ static void enginethread(void *arg)
                 // Every fs command answered, none waited for
                 fsquit(e->fs, "the engine is stopping", newarena(e->scratch));
             }
+            plugquit(e, newarena(e->scratch));
             mcpquit(e);
             gitquit(e);
             wtquit(e);

@@ -2657,6 +2657,15 @@ static DropFacts dropfacts(Gui *g, f32 x, f32 y, b32 at)
         ImGui::FindHoveredWindowEx(v2(x, y), true, &w, &under);
         f.overfiles = w && w->RootWindow==files;
     }
+    ImGuiWindow *settings = ImGui::FindWindowByName(panenames[PANE_SETTINGS]);
+    if (at && !f.modal && !f.overfiles && settings && settings->WasActive) {
+        ImGuiWindow *w = 0, *under = 0;
+        ImGui::FindHoveredWindowEx(v2(x, y), true, &w, &under);
+        f.oversettings = w && w->RootWindow==settings;
+        f.plugwhy      = !jsonstr(jsonget(g->cfg, "plugdir")).len
+                       ? Str("Plugins go beside your own prospero.ini, which there isn't yet")
+                       : Str{};
+    }
     return f;
 }
 
@@ -2713,6 +2722,13 @@ static void droproute(Gui *g)
                                                     : path;
                 filesopen(g, g->sess, 0, path, 0, 0, {});
             } break;
+            case DROPTO_PLUGIN:
+                if (!w.refuse) {
+                    pluginstall(g, g->frame, d->path, 0);
+                } else if (first) {
+                    cfgsay(g, concat(&g->frame, "Not installed: ", w.detail), 0);
+                }
+                break;
             case DROPTO_ATTACH:
                 if (!w.refuse) {
                     dropattach(g, g->frame, d->path);

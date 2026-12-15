@@ -265,6 +265,7 @@ static CfgKind cfgkinds[] = {
     {"container", 0, "Container sessions: Docker or Podman containers made for sessions"},
     {"mcp",      1, "An MCP server, whose tools the agent may use"},
     {"command",  1, "A program the agent runs as a tool of its own, with no shell: its usage and the paths it takes"},
+    {"plugin",   1, "A plugin, a WebAssembly module that judges the agent's tool calls before they run"},
 };
 
 // A key ending in a dot names a family: any key with that prefix, as
@@ -1084,6 +1085,30 @@ static CfgKey cfgschema[] = {
     {"command", "timeout", CFG_SECONDS, "120", {}, {}, "command",
      "Seconds a call may run: then it becomes a background job where the "
      "session has the job tools, and is killed where it has not"},
+
+    {"plugin", "path", CFG_STRING, "", {}, {}, "plugin",
+     "Its module, a .wasm file: an absolute path, ~/ the home directory, "
+     "or relative to this file; by default plugins/NAME.wasm beside "
+     "prospero.ini. Replacing the file reloads the plugin"},
+    {"plugin", "enabled", CFG_BOOL, "true", {}, {}, "plugin",
+     "Whether it runs. A plugin that fails to load asks about the calls "
+     "it would judge, so turn it off here to run them unjudged"},
+    {"plugin", "setting.", CFG_STRING, "", {}, {}, "plugin",
+     "setting.NAME = a value the plugin reads (its config at init): "
+     "what each means is the plugin's own"},
+    {"plugin", "fuel", CFG_NUMBER, "10", {}, {}, "plugin",
+     "Millions of fuel units for each call, a unit about one WebAssembly "
+     "instruction: a call that spends them all fails, and a judgment that "
+     "fails asks the user. Initializing gets ten times as much. A recent "
+     "desktop computer runs about a billion a second (1000 M took 0.4 s "
+     "on an Apple M4, 1.3 s under Linux there), so 10 is a few "
+     "milliseconds. The Plugins pane shows what a plugin's calls spend"},
+    {"plugin", "timeout", CFG_SECONDS, "10", {}, {}, "plugin",
+     "Seconds it may take to judge a call: then the call is asked about, "
+     "as when the plugin fails"},
+    {"plugin", "memory", CFG_INT, "256", {}, {}, "plugin",
+     "Megabytes of memory it may grow to, at most 4096 (512 for a 32-bit "
+     "engine, as the Windows XP one)"},
 };
 
 // Value judgments
@@ -1098,6 +1123,8 @@ enum : i64 {
     CFG_FETCHTIME = 30*1000000,   // os_ticks a fetch may take, redirects too
     CFG_REFRESH   = 600*1000000,  // os_ticks between refreshes, by default
     CFG_GRACE     = 2*1000000,    // os_ticks for a cancelled fetch to end
+    CFG_SECTIONSMAX = 4096,       // a module's sections looked through
+    CFG_MANIFESTMAX = 1 << 16,    // a manifest's bytes
 };
 
 enum {
@@ -1172,6 +1199,29 @@ struct CfgLayer {
     Str text;
 };
 
+// A setting a plugin's manifest declares, written setting.KEY.
+struct CfgPlugSet {
+    Str        key;      // setting.KEY
+    Str        type;     // string, bool, int, number, enum or paths
+    Str        dflt;
+    Str        desc;
+    Slice<Str> choices;  // an enum's
+};
+
+// A plugin's module: a [plugin NAME]'s of the user's file, or one in the
+// plugins folder that no section names (found), with what its manifest
+// says of it, read without running it.
+struct CfgPlug {
+    Str               name;
+    Str               path;
+    b32               found;
+    Str               desc;      // the manifest's description
+    Str               version;
+    Slice<CfgPlugSet> settings;
+    Str               problem;   // why its manifest is unread, if so
+    Stat              read;      // its file as it was when read
+};
+
 struct Config {
     Os         *os;
     Str         path;        // the user's file, normalized; null if none
@@ -1206,6 +1256,12 @@ struct Config {
     // file while that, with its includes, defines no endpoint of its own
     Slice<CfgLayer> layers;  // set by the engine, which keeps the text
     b32         thin;        // the last load defined no endpoint but these
+
+    // Plugins' modules: the [plugin NAME] sections' of the user's file,
+    // then those in the plugins folder beside it that none names
+    Str           plugdir;   // that folder, null without a file of one's own
+    Slice<CfgPlug> plugs;
+    Slice<Str>    stamped;   // the folder and its found modules: stamped too
 };
 
 
@@ -1505,7 +1561,7 @@ static b32 cfgownonly(CfgKey *k, Str v)
     }
     return k->kind=="remote" || k->kind=="desktop" || k->kind=="shell" ||
            k->kind=="container" || k->kind=="command" || k->kind=="sandbox" ||
-           cfgruns(k, v);
+           k->kind=="plugin" || cfgruns(k, v);
 }
 
 // Whether a [command]'s program is one the engine can look for: a name
@@ -2591,6 +2647,177 @@ static Slice<CfgPair> cfgpairs(Config *c, Arena *a, Str kind, Str name, Str pref
         r = push(a, r, p);
     }
     return r;
+}
+
+// A [plugin]'s module file, from its path setting v: ~/ from home, or
+// relative to the user's file at cfgpath, else plugins/NAME.wasm beside
+// that file.
+static Str cfgplugmodule(Arena *a, Str home, Str cfgpath, Str v, Str name)
+{
+    v = trim(v);
+    if (!v.len) {
+        Str rel = concat(a, concat(a, "plugins/", name), ".wasm");
+        return inipath(a, inidir(cfgpath), rel);
+    } else if (cfgtilde(v) && home.len) {
+        return inipath(a, home, cuthead(v, 2));
+    }
+    return inipath(a, inidir(cfgpath), v);
+}
+
+// A Wasm module file's custom section "prospero", its manifest, read a
+// section header at a time so that a large module is never read whole.
+// Null text if it has none; err if it is no module, or it is too large.
+struct CfgManifest {
+    Str text;
+    Str err;
+};
+
+static i64 cfgleb(Str b, iz *at)  // -1 if cut short or too long
+{
+    u64 v = 0;
+    for (i32 shift = 0; shift < 35; shift += 7) {
+        if (*at >= b.len) {
+            return -1;
+        }
+        u8 c = b[(*at)++];
+        v |= (u64)(c & 0x7f) << shift;
+        if (!(c & 0x80)) {
+            return (i64)v;
+        }
+    }
+    return -1;
+}
+
+static CfgManifest cfgmanifest(Os *os, Arena *a, Arena scratch, Str path)
+{
+    CfgManifest r    = {};
+    Read        head = os_readat(os, &scratch, path, 0, 8);
+    if (head.err == READ_NOTFOUND) {
+        r.err = "its module is missing";
+        return r;
+    } else if (head.err) {
+        r.err = "its module can't be read";
+        return r;
+    } else if (head.data != Str((u8 *)"\0asm\1\0\0\0", 8)) {
+        r.err = "its module isn't a WebAssembly module";
+        return r;
+    }
+    for (i64 off = 8, n = 0; off<head.size && n<CFG_SECTIONSMAX; n++) {
+        Arena t  = scratch;
+        Read  rd = os_readat(os, &t, path, off, 6 + 1 + 8);  // id, size, name length
+        iz    at = 1;
+        i64   size = rd.err ? -1 : cfgleb(rd.data, &at);
+        if (size<0 || off+at+size>rd.size) {
+            r.err = "its module is cut short";
+            return r;
+        }
+        i64 body = off + at;
+        if (rd.data[0] == 0) {  // custom: a name, then its bytes
+            iz  nat  = at;
+            i64 nlen = cfgleb(rd.data, &nat);
+            if (nlen==8 && (nat-at)+nlen<=size) {  // a name within it
+                Read nm = os_readat(os, &t, path, off+nat, 8);
+                if (!nm.err && nm.data==Str("prospero")) {
+                    i64 len = size - (nat - at) - 8;
+                    if (len > CFG_MANIFESTMAX) {
+                        r.err = "its manifest is too large";
+                        return r;
+                    }
+                    Read m = os_readat(os, a, path, off+nat+8, (iz)len);
+                    if (m.err || m.data.len!=len) {
+                        r.err = "its module can't be read";
+                        return r;
+                    }
+                    r.text = m.data;
+                    return r;
+                }
+            }
+        }
+        off = body + size;
+    }
+    return r;
+}
+
+// What a module's manifest says of its plugin, into p.
+static void cfgplugread(Config *c, Arena *a, Arena scratch, CfgPlug *p)
+{
+    Arena       t = carve(&scratch, 1<<16);  // the reader's, apart from the text
+    p->read = os_stat(c->os, scratch, p->path);
+    CfgManifest m = cfgmanifest(c->os, &scratch, t, p->path);
+    if (m.err.len) {
+        p->problem = m.err;
+        return;
+    } else if (!m.text.data) {
+        return;  // none: it declares nothing
+    }
+    Json *root = jsonparse(&scratch, m.text).root;
+    if (root->type != JSON_OBJECT) {
+        p->problem = "its manifest isn't a JSON object";
+        return;
+    }
+    p->desc    = clone(a, jsonstr(jsonget(root, "description")));
+    p->version = clone(a, jsonstr(jsonget(root, "version")));
+    static Str const types[] = {"string", "bool", "int", "number", "enum", "paths"};
+    for (Json *k = jsonget(root, "settings")->child; k; k = k->next) {
+        // A key an INI file can hold, as written there
+        if (!iniword(k->key, 1) || trim(k->key)!=k->key || k->type!=JSON_OBJECT) {
+            continue;
+        }
+        CfgPlugSet ps = {};
+        ps.key  = concat(a, "setting.", k->key);
+        ps.desc = clone(a, jsonstr(jsonget(k, "description")));
+        Json *d = jsonget(k, "default");
+        ps.dflt = d->type==JSON_STRING ? clone(a, d->str)
+                : d->type==JSON_NUMBER || d->type==JSON_BOOL
+                ? clone(a, d->raw) : Str("");
+        Str t   = jsonstr(jsonget(k, "type"));
+        ps.type = "string";
+        for (iz i = 0; i < countof(types); i++) {
+            ps.type = t==types[i] ? types[i] : ps.type;
+        }
+        for (Json *ch = jsonget(k, "choices")->child; ch; ch = ch->next) {
+            ps.choices = push(a, ps.choices, clone(a, jsonstr(ch)));
+        }
+        if (ps.type=="enum" && !ps.choices.len) {
+            ps.type = "string";
+        }
+        b32 dup = 0;  // the last of a key declared twice, as jsonget has it
+        for (iz i = 0; i < p->settings.len; i++) {
+            if (p->settings[i].key == ps.key) {
+                p->settings[i] = ps;
+                dup = 1;
+            }
+        }
+        if (!dup) {
+            p->settings = push(a, p->settings, ps);
+        }
+    }
+}
+
+// Whether a module's file name, less .wasm, can name a [plugin NAME].
+static b32 cfgplugname(Str name)
+{
+    if (!name.len || name.len>64 || name[0]=='.') {
+        return 0;
+    }
+    for (iz i = 0; i < name.len; i++) {
+        u8 b = name[i];
+        if (!alnum(b) && b!='-' && b!='_' && b!='.') {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+// The plugin of a module, or of a [plugin NAME], by name, null if none.
+static CfgPlug *cfgplug(Config *c, Str name)
+{
+    for (iz i = 0; i < c->plugs.len; i++) {
+        if (c->plugs[i].name == name) {
+            return &c->plugs[i];
+        }
+    }
+    return 0;
 }
 
 // The paths of a paths value (CFG_PATHS), with a leading ~ replaced by
@@ -4093,6 +4320,14 @@ static u64 cfgfingerprint(Os *os, Slice<Str> paths, Arena scratch, u64 h = 0x100
     return h | 1;
 }
 
+// The fingerprint of every file a load depends on but those it read.
+static u64 cfgstamp(Config *c, Arena scratch)
+{
+    u64 h = cfgfingerprint(c->os, c->watch, scratch);
+    h = cfgfingerprint(c->os, c->keys, scratch, h);
+    return cfgfingerprint(c->os, c->stamped, scratch, h);
+}
+
 // Whether ini defines no endpoint of its own: no [endpoint] url, nor a
 // top-level endpoint, that is a real URL outside the relay layer, whose
 // files are the first nlayer, and no builtin endpoint there.
@@ -4220,19 +4455,84 @@ static b32 cfgloadini(Config *c, Arena scratch, Arena *a, Ini *ini, i32 nlayer)
         }
     }
 
+    // Plugins' modules, which load nothing here, but replacing one
+    // reloads its plugin, and whose manifests say what settings they
+    // take (only the user's own file's, as cfgownnames finds them)
+    Slice<CfgPlug> plugs   = {};
+    Slice<Str>     stamped = {};
+    for (iz i = 0; user && i < user->lines.len; i++) {
+        IniSection *s = user->lines[i].type==INI_SECTION ? user->lines[i].section : 0;
+        b32         dup = 0;
+        for (iz j = 0; s && j < plugs.len; j++) {
+            dup |= plugs[j].name == s->name;
+        }
+        if (!s || s->kind!="plugin" || !s->name.len || dup) {
+            continue;
+        }
+        IniEntry *e = inilookup(ini, "plugin", s->name, "path");
+        Str       v = e && e->file==user ? e->value : Str{};
+        CfgPlug   p = {};
+        p.name = s->name;
+        p.path = cfgplugmodule(a, ini->home, c->path, v, s->name);
+        cfgplugread(c, a, scratch, &p);
+        watch = push(a, watch, p.path);
+        plugs = push(a, plugs, p);
+    }
+    Str plugdir = user && c->path.len ? inipath(a, inidir(c->path), "plugins") : Str{};
+    if (plugdir.len) {
+        stamped = push(a, stamped, plugdir);
+        Arena t = scratch;
+        for (Dirent *d = os_list(c->os, &t, plugdir); d; d = d->next) {
+            Str name = d->name;
+            if (d->isdir || !endswith(name, ".wasm")) {
+                continue;
+            }
+            name = takehead(name, name.len-5);
+            if (!cfgplugname(name)) {
+                continue;
+            }
+            CfgPlug p = {};
+            p.name  = clone(a, name);
+            p.path  = inipath(a, plugdir, clone(a, d->name));
+            p.found = 1;
+            b32 named = 0;
+            for (iz j = 0; j < plugs.len; j++) {
+                // In any case: macOS and Windows find a module so
+                named |= equalfold(plugs[j].name, p.name) || equalfold(plugs[j].path, p.path);
+            }
+            if (named) {
+                continue;  // its section's, stamped as watched
+            }
+            cfgplugread(c, a, t, &p);  // past the listing, still in t
+            stamped = push(a, stamped, p.path);
+            plugs   = push(a, plugs, p);
+        }
+    }
+
     c->cur    = next;
     c->ini    = ini;
     c->user   = user;
     c->watch  = watch;
     c->keys   = keys;
+    c->plugdir = plugdir;
+    c->plugs   = plugs;
+    c->stamped = stamped;
     c->rev++;
     c->polled = os_ticks(c->os);
-    c->stamp  = cfgfingerprint(c->os, keys, scratch, cfgfingerprint(c->os, watch, scratch));
+    c->stamp  = cfgstamp(c, scratch);
     if (c->path.len) {
         // Changed while loading: load again at the next poll
         Stat post = os_stat(c->os, scratch, c->path);
         if (post.type!=pre.type || post.size!=pre.size ||
                 post.mtime!=pre.mtime) {
+            c->stamp = 0;
+        }
+    }
+    for (iz i = 0; i < c->plugs.len; i++) {
+        // A module changed while its manifest was read: again, as above
+        Stat now = os_stat(c->os, scratch, c->plugs[i].path);
+        Stat was = c->plugs[i].read;
+        if (now.type!=was.type || now.size!=was.size || now.mtime!=was.mtime) {
             c->stamp = 0;
         }
     }
@@ -4322,8 +4622,7 @@ static b32 cfgpoll(Config *c, Arena scratch, b32 force)
         return 0;
     }
     c->polled = now;
-    u64 stamp = cfgfingerprint(c->os, c->keys, scratch,
-                               cfgfingerprint(c->os, c->watch, scratch));
+    u64 stamp = cfgstamp(c, scratch);
     if (c->stamp && stamp==c->stamp) {
         cfgrefresh(c, scratch, 0);
         return 0;
@@ -4385,6 +4684,31 @@ static IniLine *cfgheader(Ini *ini, IniSection *s, IniFile *f, IniFile **in)
         }
     }
     return 0;
+}
+
+// The kind of section's first key, which a new one is written with: a
+// remote's ssh and a shell's or command's program are aliases of its name.
+// A plugin starts off, since one whose module isn't there yet would ask
+// about every call (it fails closed).
+static void cfgfirstkey(Str kind, Str name, Str *key, Str *val)
+{
+    *key = kind=="endpoint" ? Str("url") :
+           kind=="model"    ? Str("reasoning") :
+           kind=="remote"   ? Str("ssh") :
+           kind=="shell"    ? Str("program") :
+           kind=="command"  ? Str("program") :
+           kind=="mcp"      ? Str("url") :
+           kind=="theme"    ? Str("base") :
+           kind=="plugin"   ? Str("enabled") : Str("tools");
+    *val = kind=="endpoint" ? Str("http://localhost/") :
+           kind=="model"    ? Str("reasoning_content") :
+           kind=="remote"   ? name :
+           kind=="shell"    ? name :
+           kind=="command"  ? name :
+           kind=="mcp"      ? Str("https://mcp.example.com/mcp") :
+           kind=="theme"    ? Str("dark") :
+           kind=="plugin"   ? Str("no") :
+                              Str("read write edit shell");
 }
 
 // Set a key in the user's file, or remove it given a null value, then
@@ -4654,9 +4978,10 @@ static void putcfgdiags(JsonOut *w, Config *c)
 // empty. A model's setting may come from another model, like, along its
 // chain of like.
 static void putcfgrow(JsonOut *w, Config *c, CfgKey *k, Str kind, Str name,
-                      Str key, IniEntry *e, Str like, b32 local)
+                      Str key, IniEntry *e, Str like, b32 local,
+                      CfgPlugSet *ps = 0, b32 undeclared = 0)
 {
-    Str value  = local && k->local.data ? k->local : k->dflt;
+    Str value  = local && k->local.data ? k->local : ps ? ps->dflt : k->dflt;
     b32 valid  = 1;
     b32 isdflt = 1;  // unset, or set empty
     if (k->type == CFG_TEMPLATE) {
@@ -4692,6 +5017,23 @@ static void putcfgrow(JsonOut *w, Config *c, CfgKey *k, Str kind, Str name,
     if (u) {
         putintkey(w, "fetched", u->fetched);
     }
+    if (ps) {
+        // A plugin's setting as its manifest declares it, over the schema
+        putkey(w, "declared");
+        putobject(w);
+        putstrkey(w, "type", ps->type);
+        putstrkey(w, "default", ps->dflt);
+        putstrkey(w, "desc", ps->desc.len ? ps->desc : Str("(not described)"));
+        putkey(w, "choices");
+        putarray(w);
+        for (iz i = 0; i < ps->choices.len; i++) {
+            putstr(w, ps->choices[i]);
+        }
+        putend(w);
+        putend(w);
+    } else if (undeclared) {
+        putintkey(w, "undeclared", 1);
+    }
     putend(w);
 }
 
@@ -4720,7 +5062,30 @@ static void putcfgsection(JsonOut *w, Config *c, Str kind, Str name)
         putcfgrow(w, c, k, kind, name, k->key, e, like, local);
     }
 
-    if (kind == "command") {
+    if (kind == "plugin") {
+        // Its manifest's settings, then any other setting.KEY it is given
+        CfgKey     *k = cfgkey(kind, "setting.");
+        CfgPlug    *p = cfgplug(c, name);
+        IniSection *s = inisection(c->ini, kind, name);
+        p = p && !p->found ? p : 0;
+        for (iz i = 0; p && i < p->settings.len; i++) {
+            CfgPlugSet *ps = &p->settings[i];
+            putcfgrow(w, c, k, kind, name, ps->key, inilookup(c->ini, kind, name, ps->key),
+                      {}, 0, ps);
+        }
+        for (IniEntry *e = s ? s->keys : 0; e; e = e->next) {
+            b32 known = 0;
+            for (iz i = 0; p && i < p->settings.len; i++) {
+                known |= p->settings[i].key == e->key;
+            }
+            if (k && startswith(e->key, "setting.") && e->key.len>8 && !known) {
+                b32 manifest = p && !p->problem.len && p->settings.len;
+                putcfgrow(w, c, k, kind, name, e->key, inilookup(c->ini, kind, name, e->key),
+                          {}, 0, 0, manifest);
+            }
+        }
+        return;
+    } else if (kind == "command") {
         CfgKey     *k = cfgkey(kind, "usage.");
         IniSection *s = inisection(c->ini, kind, name);
         for (IniEntry *e = s ? s->keys : 0; e; e = e->next) {
@@ -4822,6 +5187,23 @@ static void putcfg(JsonOut *w, Config *c)
         putend(w);
         putstrkey(w, "group", k->group);
         putstrkey(w, "desc", k->desc);
+        putend(w);
+    }
+    putend(w);
+
+    // Plugins' modules, sections' and found in the plugins folder alike
+    putstrkey(w, "plugdir", c->plugdir.len ? c->plugdir : Str(""));
+    putkey(w, "plugins");
+    putarray(w);
+    for (iz i = 0; i < c->plugs.len; i++) {
+        CfgPlug *p = &c->plugs[i];
+        putobject(w);
+        putstrkey(w, "name", p->name);
+        putstrkey(w, "path", p->path);
+        putintkey(w, "found", (i64)p->found);
+        putstrkey(w, "desc", p->desc);
+        putstrkey(w, "version", p->version);
+        putstrkey(w, "problem", p->problem);
         putend(w);
     }
     putend(w);

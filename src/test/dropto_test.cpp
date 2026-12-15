@@ -158,6 +158,31 @@ static void test_dropto(Test *t)
            " | amber | refuse");
 
     // Files at a point, and more than it keeps
+    // Over Settings, files install as plugins, unless there is no
+    // plugins folder; a folder still starts its New session
+    DropFacts set = f;
+    set.at           = 1;
+    set.oversettings = 1;
+    expect(t, "dropto.plugin", dropsay(&a, set, one),
+           "plugin | Install as a plugin | a WebAssembly module (.wasm), copied into "
+           "the plugins folder");
+    expect(t, "dropto.plugins", dropsay(&a, set, three),
+           "plugin | Install 3 as plugins | a WebAssembly module (.wasm), copied into "
+           "the plugins folder");
+    expect(t, "dropto.pluginfolder", dropsay(&a, set, {DRAGLOAD_FILES, 1, 1}),
+           "newsession | New session | in the folder dropped");
+    DropFacts setno = set;
+    setno.plugwhy   = "No file";
+    expect(t, "dropto.pluginwhy", dropsay(&a, setno, one),
+           "plugin | Not installed | No file | amber | refuse");
+    DropFacts setask = set;
+    setask.askshown  = 1;
+    expect(t, "dropto.pluginask", dropsay(&a, setask, one), "field | Fill in the path | ");
+    DropFacts setnoat = set;
+    setnoat.at        = 0;
+    expect(t, "dropto.pluginnoat", dropsay(&a, setnoat, one),
+           "attach | Attach | to the next message");
+
     expect(t, "dropto.files1", dropsay(&a, over, one),
            "files | Open in Files | to read, not attached");
     expect(t, "dropto.files9", dropsay(&a, over, {DRAGLOAD_FILES, 9, 0}),
