@@ -636,6 +636,7 @@ struct QForm {
     char *note;
     b32   sent;       // until the reply, or for good once accepted
     i64   touched;    // when ask.touch last went, epoch ms
+    i32   focus;      // question index+1 whose field to focus next frame
 };
 
 // A session the GUI knows: listed by the engine, or opened here.
@@ -18347,9 +18348,11 @@ static DriveOp m3ops[] = {
     // The agent's questions, while the window has no focus: a toast
     // tells of them, and of their deadline. The form, drawn at the
     // height reserved, starts with the recommended options picked;
-    // another option, words of the user's own in a field, and Esc
-    // there, which leaves it and the turn going on; then Submit, and
-    // the agent reads the answers. Asked again, a skip with a note.
+    // another option; Enter in the first question's field, which goes
+    // on to the second's (#155) rather than submitting, and words of the
+    // user's own there; Esc, which leaves it and the turn going on; then
+    // Enter in the last field submits, and the agent reads the answers.
+    // Asked again, a skip with a note.
     {OP_FOCUS, 0, 2, 0, 0, ""},
     {OP_TOASTMARK, 0, 0, 0, 0, ""},
     {OP_PROMPT, 0, 0, 0, 100, "Ask me questions."},
@@ -18364,17 +18367,21 @@ static DriveOp m3ops[] = {
     {OP_MOVE, T_NAMED, 0, 0, 100, "question 1 option 2"},
     {OP_DOWN, 0, 0, 0, 60, ""},
     {OP_UP, 0, 0, 0, 200, ""},
-    {OP_MOVE, T_NAMED, 0, 0, 100, "question 2 other"},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "question 1 other"},
     {OP_DOWN, 0, 0, 0, 60, ""},
     {OP_UP, 0, 0, 0, 200, ""},
+    {OP_KEYDOWN, 0, GKEY_ENTER, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_ENTER, 0, 300, ""},
     {OP_TEXT, 0, 0, 0, 300, "Billing"},
     {OP_KEYDOWN, 0, GKEY_ESCAPE, 0, 50, ""},
     {OP_KEYUP, 0, GKEY_ESCAPE, 0, 500, ""},
     {OP_CHECK, CHK_QWAITING, 0, 0, 0, ""},
     {OP_SHOT, 0, 0, 0, 300, "2-questions-picked"},
-    {OP_MOVE, T_ALLOW, 0, 0, 200, ""},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "question 2 other"},
     {OP_DOWN, 0, 0, 0, 60, ""},
-    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_UP, 0, 0, 0, 200, ""},
+    {OP_KEYDOWN, 0, GKEY_ENTER, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_ENTER, 0, 300, ""},
     {OP_WAIT, W_IDLE, 0, 0, 10000, ""},
     {OP_CHECK, CHK_QANSWERED, 0, 0, 0, ""},
     {OP_PROMPT, 0, 0, 0, 100, "Ask me questions again."},

@@ -2718,6 +2718,7 @@ static QForm *qformof(Gui *g, GuiSession *s, ViewTool *t)
         }
         f->note[0] = 0;
         f->sent    = 0;
+        f->focus   = 0;
     }
     return f;
 }
@@ -2919,8 +2920,22 @@ static f32 questionform(Gui *g, GuiSession *s, ViewMsg *m, f32 width, b32 draw,
                 }
             }
             ImGui::SameLine(0, 0);
+            // Enter in a question's field goes on to the next question's
+            // (#155): with the recommendations picked from the start, a
+            // submit there would answer the rest unread. In the last
+            // question's field, or the note, it submits.
+            if (askfield(g, "##own")) {
+                if (i+1 < t->qs.len) {
+                    f->focus = (i32)i + 2;
+                } else {
+                    entered = 1;
+                }
+            }
+            if (f->focus == i+1) {
+                ImGui::SetKeyboardFocusHere();
+                f->focus = 0;
+            }
             ImGui::SetNextItemWidth(width - indent);
-            entered |= askfield(g, "##own");
             b32 typed = ImGui::InputTextWithHint("##own", "Other: answer in your own words",
                                                  f->own[i], FIELD_MAX);
             touched |= typed;
@@ -2964,7 +2979,8 @@ static f32 questionform(Gui *g, GuiSession *s, ViewMsg *m, f32 width, b32 draw,
     }
     y += frame + gap;
     if (draw) {
-        // Enter in a field submits, once every question has an answer
+        // Enter in the last field or the note submits, once every
+        // question has an answer
         b32 enter = entered && !need.len && !off;
         ImGui::SetCursorScreenPos(v2(o.x, o.y+y));
         ImGui::BeginDisabled(off || need.len);
