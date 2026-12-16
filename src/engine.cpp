@@ -19755,7 +19755,7 @@ static b32 plugfetchsend(Engine *e, PlugFetch *f, Arena scratch)
     f->status   = 0;
     f->over     = 0;
     f->arena    = f->rest;
-    f->body     = Buf(&f->arena, f->size + 1);
+    f->body     = Buf(&f->arena, (iz)f->size + 1);
     f->http     = ehttp(e, 0, &r, 0, 0, scratch, f->peer);
     return !!f->http;
 }
@@ -19788,7 +19788,7 @@ static void plugfetchstart(Engine *e, Arena scratch, Str name, PlugConf *c, i64 
             break;
         }
     }
-    Region *mem = size>=0 && size<=PLUG_GIFTMAX ? os_reserve(e->os, size + (1<<16)) : 0;
+    Region *mem = size>=0 && size<=PLUG_GIFTMAX ? os_reserve(e->os, (iz)size + (1<<16)) : 0;
     if (!mem) {
         return;  // the plugin waits until its deadlines pass
     }

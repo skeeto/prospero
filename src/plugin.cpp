@@ -1815,7 +1815,7 @@ static b32 plughttprecord(Plugin *list, Arena scratch, u32 type, u64 id, Str dat
                 h->off = 0;
                 h->len = held;
             }
-            if (!os_commit(h->region, PLUG_HTTPHEAD + h->len + data.len)) {
+            if (!os_commit(h->region, (iz)(PLUG_HTTPHEAD + h->len + data.len))) {
                 plughttpfail(p, h, PLUG_EIO, Str(" failed: there isn't the memory for its body"));
             } else {
                 copybytes(h->buf + h->len, data.data, data.len);
@@ -4193,12 +4193,12 @@ static void plugrecord(Plugin *p, i32 ev, Str line)
         at += PLUG_RECRING - pos;  // never split across its end
     }
     if (!p->ring || p->rcount==PLUG_RECORDS || n>PLUG_RECRING || at+n-head>PLUG_RECRING ||
-            !os_commit(p->ringregion, recs + at%PLUG_RECRING + n)) {
+            !os_commit(p->ringregion, recs + (iz)(at%PLUG_RECRING + n))) {
         p->rdropped++;
         p->recsdropped++;
         return;
     }
-    copybytes(p->ring + at%PLUG_RECRING, line.data, n);
+    copybytes(p->ring + at%PLUG_RECRING, line.data, (iz)n);
     PlugRec *r = &p->recs[(p->rfirst + p->rcount) % PLUG_RECORDS];
     r->off     = at;
     r->len     = (i32)n;
