@@ -23,6 +23,15 @@ static u8 pt_wasiname[] = {
 static u8 pt_env[] = {
     #embed "../../tests/plugins/refused-env.wasm"
 };
+static u8 pt_emscjs[] = {
+    #embed "../../tests/plugins/refused-emscjs.wasm"
+};
+static u8 pt_emscjmp[] = {
+    #embed "../../tests/plugins/refused-emscjmp.wasm"
+};
+static u8 pt_testemsc[] = {
+    #embed "../../tests/plugins/testemsc.wasm"
+};
 static u8 pt_memory[] = {
     #embed "../../tests/plugins/refused-memory.wasm"
 };
@@ -1073,6 +1082,22 @@ static void testplugwasi(Test *t)
         plugfree(p);
     }
 
+    // Emscripten's syscalls, of the module's types, fail with ENOSYS,
+    // and its notice of memory growth does nothing
+    {
+        Os     *os  = newos(a, 1<<20);
+        PlugNet net = {};
+        Plugin *p = pttool(os, a, x, &net, "", "", Str{pt_testemsc, countof(pt_testemsc)});
+        expect(t, "emsc.on", istr(a, p->state), istr(a, PLUGIN_ON));
+        expect(t, "emsc.uses", ptstatus(a, p, "/uses"), "[]");
+        expect(t, "emsc.logged",
+               ptlogged(a, p, "Emscripten's syscalls fail with ENOSYS here: "
+                              "__syscall_unlinkat, __syscall_ftruncate64"), "1");
+        expect(t, "emsc.call", ptcall(p, a, x, &net, "emsc", "{}"),
+               "unlinkat -52, ftruncate64 -52, growth");
+        plugfree(p);
+    }
+
     // wasi-libc's printf, poll, clocks, malloc and exit
     {
         Os     *os  = newos(a, 1<<20);
@@ -1203,6 +1228,14 @@ static void test_plugin(Test *t)
             {"load.env", pt_env, countof(pt_env),
              "it imports env.compute, which its build left undefined: define it, or "
              "link what defines it"},
+            {"load.emscjs", pt_emscjs, countof(pt_emscjs),
+             "it imports env._emscripten_system, Emscripten's, for JavaScript to "
+             "provide, which Prospero doesn't (but for its syscalls): define it in "
+             "C, or build with clang and wasi-libc"},
+            {"load.emscjmp", pt_emscjmp, countof(pt_emscjmp),
+             "it imports env.invoke_ii, Emscripten's for setjmp or exceptions in "
+             "JavaScript: build with -fwasm-exceptions -sSUPPORT_LONGJMP=wasm "
+             "-sWASM_LEGACY_EXCEPTIONS=0"},
             {"load.memory", pt_memory, countof(pt_memory),
              "it imports env.memory, which isn't a function: a plugin defines its own "
              "memory, tables and globals"},

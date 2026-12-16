@@ -108,7 +108,7 @@ module, and stops with a hint if not. To name them:
 - Linux: the distribution's clang and lld (`apt install clang lld`).
 - Windows: LLVM's own release, which has both.
 
-## WASI: wasi-libc and Rust
+## WASI: wasi-libc, Rust, Go and Emscripten
 
 A plugin may also be built with a language's runtime, on WASI preview
 1 (prospero.h, "WASI"): its stdout and stderr go to the plugin's log,
@@ -159,8 +159,52 @@ module in the plugins folder.
 
       $ uv run addmanifest.py myplug.wasm myplug.json
 
-[tests/plugins](../tests/plugins) has one of each, `libc.c` and
-`rust/lib.rs`, which its `build.py` builds.
+- C with Emscripten, as a standalone module on WASI, without an entry:
+
+      $ emcc -O2 -sSTANDALONE_WASM -sPURE_WASI --no-entry -o myplug.wasm myplug.c
+
+  Its libc imports from `env` the syscalls WASI lacks (removing and
+  renaming files, for instance), which fail with ENOSYS, as the
+  plugin's log says when it loads. What else it leaves for JavaScript
+  doesn't load, and the log names it, such as `_emscripten_system`
+  for `system()`: don't call it, or define it in C. For setjmp, or
+  C++'s exceptions, add `-fwasm-exceptions -sSUPPORT_LONGJMP=wasm
+  -sWASM_LEGACY_EXCEPTIONS=0`: Prospero runs only the standard
+  exception instructions.
+
+[tests/plugins](../tests/plugins) has one of each but Go's and
+Emscripten's, `libc.c` and `rust/lib.rs`, which its `build.py` builds.
+
+### An interpreter, such as Lua
+
+An interpreter's C usually builds with wasi-libc, once told what WASI
+lacks, and then a plugin can embed it and run a script. Lua 5.5, for
+one, raises its errors with setjmp, which wasi-libc implements with
+Wasm's exceptions (`-lsetjmp`), and its os and io libraries need a few
+of its own macros, in a header given with `-include`:
+
+    // wasilua.h: what wasi-libc lacks, for Lua's os and io libraries
+    #include <stdio.h>
+    #define l_signalT          int                // no <signal.h>
+    #define l_system(cmd)      ((cmd) ? -1 : 0)   // no shell
+    #define LUA_TMPNAMBUFSIZE  32                 // no temporary names
+    #define lua_tmpnam(b, e)   { (void)(b); e = 1; }
+    static FILE *notmpfile(void) { return 0; }
+    #define tmpfile notmpfile
+
+    $ clang --target=wasm32-wasip1 --sysroot=/path/to/wasi-sysroot \
+            -mexec-model=reactor -O2 -include wasilua.h \
+            -mexception-handling -mllvm -wasm-enable-sjlj \
+            -mllvm -wasm-use-legacy-eh=false \
+            -D_WASI_EMULATED_PROCESS_CLOCKS -Wl,-z,stack-size=1048576 \
+            -o myplug.wasm myplug.c -lsetjmp -lwasi-emulated-process-clocks
+
+Here myplug.c includes Lua's .c files and the glue: its handlers call
+into Lua, and its `prospero` imports are a Lua module. The emulated
+process clocks are for `os.clock`, and the larger stack for Lua's
+recursion. Lua's `os.date` needs compiler-rt's builtins, through
+wasi-libc's `strftime` (wasi-sdk's, or Homebrew's `wasi-runtimes`). With Emscripten instead, as above, Lua
+needs only `l_system`, for its `system()`.
 
 ## Building the examples
 

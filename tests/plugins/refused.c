@@ -3,6 +3,9 @@
 //   WASINAME  imports wasi_snapshot_preview1.fd_nosuch, which isn't one
 //             of WASI preview 1's
 //   ENV       imports env.compute, which its build left undefined
+//   EMSCJS    imports env._emscripten_system, Emscripten's for
+//             JavaScript to provide
+//   EMSCJMP   imports env.invoke_ii, Emscripten's setjmp in JavaScript
 //   MEMORY    imports env.memory, which isn't a function (built with
 //             --import-memory)
 //   WRONGSIG  imports prospero.input with the wrong type
@@ -24,6 +27,14 @@ int prospero_on_tool_call(int len) { return fd_nosuch(len); }
 __attribute((import_module("env"), import_name("compute")))
 int compute(int);
 int prospero_on_tool_call(int len) { return compute(len); }
+#elif EMSCJS
+__attribute((import_module("env"), import_name("_emscripten_system")))
+int emscripten_system(char *);
+int prospero_on_tool_call(int len) { return emscripten_system(0) + len; }
+#elif EMSCJMP
+__attribute((import_module("env"), import_name("invoke_ii")))
+int invoke_ii(int, int);
+int prospero_on_tool_call(int len) { return invoke_ii(0, len); }
 #elif MEMORY
 static int calls;
 int prospero_on_tool_call(int len) { return calls++ + len; }

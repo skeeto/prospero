@@ -2638,6 +2638,15 @@ static int wasierr(swashm_Call *c, i32 err)
 }
 
 static int wasi_nosys(swashm_Call *c) { return wasierr(c, WASI_ENOSYS); }
+
+// Emscripten's syscalls return -errno, and its errno values are WASI's.
+static int emsc_nosys(swashm_Call *c) { return wasierr(c, -WASI_ENOSYS); }
+
+// Nothing to do, and nothing returned: emscripten_notify_memory_growth.
+static int emsc_none(swashm_Call *c)
+{
+    return swashm_charge(c, 16) ? SWASHM_OUTOFFUEL : SWASHM_OK;
+}
 static int wasi_badf(swashm_Call *c)  { return wasierr(c, WASI_EBADF); }
 
 // Nothing to do: args_get, environ_get, sched_yield.
@@ -3060,11 +3069,23 @@ static PlugAbi plugwasi[] = {
     {"sock_shutdown",           {PI,PI},                      2, PI, wasi_nosys},
 };
 
+// Emscripten's, from env, which its libc leaves for JavaScript where
+// WASI has nothing. Its syscalls, __syscall_*, are linked by plugsyscall.
+static PlugAbi plugemsc[] = {
+    {"emscripten_notify_memory_growth", {PI}, 1, 0, emsc_none},
+};
+
 // The import that a module's import names, null for none.
 static PlugAbi *plugimport(Str mod, Str name)
 {
-    PlugAbi *t = mod=="prospero" ? plugabi : mod=="wasi_snapshot_preview1" ? plugwasi : 0;
-    i32      n = mod=="prospero" ? countof(plugabi) : t ? countof(plugwasi) : 0;
+    PlugAbi *t = mod=="prospero" ? plugabi
+               : mod=="wasi_snapshot_preview1" ? plugwasi
+               : mod=="env" ? plugemsc
+               : 0;
+    i32      n = mod=="prospero" ? countof(plugabi)
+               : mod=="wasi_snapshot_preview1" ? countof(plugwasi)
+               : mod=="env" ? countof(plugemsc)
+               : 0;
     for (i32 i = 0; i < n; i++) {
         if (t[i].name == name) {
             return &t[i];
@@ -3073,9 +3094,55 @@ static PlugAbi *plugimport(Str mod, Str name)
     return 0;
 }
 
+// An Emscripten syscall, env.__syscall_NAME of any integer parameters
+// returning an i32, as one that fails with ENOSYS, or null if the
+// import isn't one. Its type is the module's, in perm.
+static PlugAbi *plugsyscall(Arena *perm, swashm_Port port, Str mod, Str name)
+{
+    if (mod!="env" || !startswith(name, "__syscall_") ||
+            port.type.kind!=SWASHM_EXTERN_FUNC) {
+        return 0;
+    }
+    swashm_Signature sig = port.type.sig;
+    PlugAbi          *a  = 0;
+    if (sig.nresults!=1 || sig.results[0]!=PI || sig.nparams>countof(a->params)) {
+        return 0;
+    }
+    for (i32 i = 0; i < sig.nparams; i++) {
+        if (sig.params[i]!=PI && sig.params[i]!=PL) {
+            return 0;
+        }
+    }
+    a = alloc<PlugAbi>(perm, 1);
+    a->name    = name;
+    a->nparams = sig.nparams;
+    a->result  = PI;
+    a->fn      = emsc_nosys;
+    for (i32 i = 0; i < sig.nparams; i++) {
+        a->params[i] = sig.params[i];
+    }
+    return a;
+}
+
+// Whether an env import's name is Emscripten's, for JavaScript to
+// provide: emscripten_*, _emscripten_*, __syscall_* and *_js.
+static b32 plugisemsc(Str name)
+{
+    return startswith(name, "emscripten_") || startswith(name, "_emscripten_") ||
+           startswith(name, "__syscall_") || endswith(name, "_js");
+}
+
+// Whether an env import is how Emscripten does setjmp or exceptions in
+// JavaScript, without Wasm's exceptions: invoke_* and the like.
+static b32 plugisemscjmp(Str name)
+{
+    return startswith(name, "invoke_") || name=="_emscripten_throw_longjmp" ||
+           startswith(name, "__cxa_");
+}
+
 // Why an import none provides isn't, by its module: a hint at the build
 // that made it.
-static Str plugunknown(swashm_Port port, Str mod)
+static Str plugunknown(swashm_Port port, Str mod, Str name)
 {
     if (port.type.kind != SWASHM_EXTERN_FUNC) {
         return ", which isn't a function: a plugin defines its own memory, "
@@ -3083,6 +3150,13 @@ static Str plugunknown(swashm_Port port, Str mod)
     }
     return mod=="wasi_snapshot_preview1" ? Str(", which isn't one of WASI preview 1's")
          : mod=="wasi_unstable" ? Str(", an older WASI's: build for wasm32-wasip1")
+         : mod=="env" && plugisemscjmp(name)
+           ? Str(", Emscripten's for setjmp or exceptions in JavaScript: build with "
+                 "-fwasm-exceptions -sSUPPORT_LONGJMP=wasm -sWASM_LEGACY_EXCEPTIONS=0")
+         : mod=="env" && plugisemsc(name)
+           ? Str(", Emscripten's, for JavaScript to provide, which Prospero doesn't "
+                 "(but for its syscalls): define it in C, or build with clang and "
+                 "wasi-libc")
          : mod=="env" ? Str(", which its build left undefined: define it, or "
                             "link what defines it")
          : Str(", which isn't one of Prospero's");
@@ -3305,15 +3379,26 @@ static b32 plugload(Plugin *p, Arena scratch)
     // Each import one of the ABI's or WASI's, provided and of its type
     p->nimports = swashm_importcount(p->module);
     p->abi      = alloc<PlugAbi *>(&p->modperm, p->nimports + 1);
+    Buf syscalls(&scratch, 256);  // Emscripten's, by name, for the log
+    b32 syscut = 0;               // more than fit in its line
     for (iz i = 0; i < p->nimports; i++) {
         swashm_Port port = swashm_importinfo(p->module, i);
         Str      mod  = plugstr(port.module);
         Str      name = plugstr(port.name);
         Str      what = concat(&scratch, concat(&scratch, mod, "."), name);
         PlugAbi *a    = plugimport(mod, name);
+        if (!a && (a = plugsyscall(&p->modperm, port, mod, name))) {
+            if (!syscut && syscalls.len+name.len<PLUG_LINEMAX/2) {
+                print(&syscalls, syscalls.len ? Str(", ") : Str{});
+                print(&syscalls, name);
+            } else if (!syscut) {
+                print(&syscalls, syscalls.len ? Str(", ...") : Str("..."));
+                syscut = 1;
+            }
+        }
         if (!a) {
             plugfail(p, concat(&scratch, concat(&scratch, "it imports ", what),
-                               plugunknown(port, mod)));
+                               plugunknown(port, mod, name)));
             plugdrop(p);
             return 0;
         } else if (port.type.kind!=SWASHM_EXTERN_FUNC ||
@@ -3329,12 +3414,17 @@ static b32 plugload(Plugin *p, Arena scratch)
             return 0;
         }
         p->abi[i] = a;
-        p->useswasi     |= mod != "prospero";
+        p->useswasi     |= mod == "wasi_snapshot_preview1";
         p->usesfiles    |= startswith(name, "fs_");
         p->usessleep    |= name == "sleep";
         p->usesnet      |= name == "http_open";
         p->usesagentfs  |= startswith(name, "agent_fs_");
         p->usesagentweb |= name == "agent_http_open";
+    }
+
+    if (syscalls.len) {
+        pluglogf(p, PLOG_HOST, "Emscripten's syscalls fail with ENOSYS here: ",
+                 finish(&syscalls));
     }
 
     // Its handlers of the right types

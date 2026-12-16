@@ -1,0 +1,10 @@
+{
+  "name": "testemsc",
+  "version": "1",
+  "description": "A plugin for Prospero's tests, which imports what Emscripten leaves to JavaScript.",
+  "tools": [
+    {"name": "emsc",
+     "description": "Calls Emscripten's syscalls, replying with what they gave.",
+     "parameters": {"type": "object", "properties": {}}}
+  ]
+}

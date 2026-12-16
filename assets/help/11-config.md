@@ -277,8 +277,8 @@ their calls, what it uses, its records, and a button to show its
 folder, and
 the agent's writes in the plugins folder ask, as
 writes to prospero.ini do. The plugin ABI and examples are in the
-source's `plugins` folder. A plugin built with wasi-libc or Rust's std
-(for WASI) works too, what it prints going to its log.
+source's `plugins` folder. A plugin built with wasi-libc, Rust's std,
+Go or Emscripten (for WASI) works too, what it prints going to its log.
 
 A remote, WSL distro or container with no models of its own, which
 uses this computer's, runs your plugins too, unless a plugin's section

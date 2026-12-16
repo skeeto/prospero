@@ -235,9 +235,17 @@
 // files are fs_*'s. The rest return ENOSYS, or EBADF for a descriptor
 // other than 0-2. Prospero runs no _start: a WASI command (one built
 // as a program, not a reactor) loads, with a log line saying that its
-// runtime and constructors don't start. A component (WASI 0.2) doesn't load, nor does
-// an import of the older wasi_unstable, or of env (what a build left
-// undefined).
+// runtime and constructors don't start.
+//
+// Emscripten. A module built with emcc -sSTANDALONE_WASM loads too.
+// Its libc imports from "env" the syscalls WASI lacks, __syscall_NAME
+// (removing and renaming files, dup3), which return -ENOSYS, and
+// emscripten_notify_memory_growth, which does nothing. Its other env
+// imports, which Emscripten leaves for JavaScript to provide (such as
+// system()'s _emscripten_system), don't load.
+//
+// A component (WASI 0.2) doesn't load, nor does an import of the older
+// wasi_unstable, or another of env (what a build left undefined).
 //
 // Compatibility. Prospero only adds: imports, handlers it calls, JSON
 // members, and values where a handler's comment allows. A module that

@@ -870,9 +870,10 @@ call, and each question about one, to a file, `brave` searches with
 Brave's Search API (see [Web search](#web-search)), `github` offers a
 tool that reads GitHub issues, `outline` one that lists the
 definitions in one of the agent's files, and `ntfy` notifies you
-through ntfy when a session asks you something or ends its turn). A plugin may also be built
-with wasi-libc or Rust's std, for WASI preview 1, whose output goes to
-its log: `plugins/README.md` says how.
+through ntfy when a session asks you something or ends its turn). A
+plugin may also be built with wasi-libc, Rust's std, Go or Emscripten,
+for WASI preview 1, whose output goes to its log: `plugins/README.md`
+says how, with a recipe for embedding an interpreter such as Lua.
 
     [plugin nogrep]
     setting.root = /src/mono
