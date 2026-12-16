@@ -1905,13 +1905,15 @@ static void webmerge(Arena *perm, WebHits *acc, WebHits more, i32 max)
 }
 
 
-// Plugin search kinds
+// Plugin search kinds, and plugins' requests
 
 // A search kind a plugin offers is a codec (plugin.cpp): its encode
 // makes the request, checked here (webcodecreq), which Prospero sends
 // with the secrets it names as {{NAME}} put in (webfill), and its decode
 // reads the response into hits (webcodechits). Secrets never reach the
-// plugin, nor any text shown or logged (webredact).
+// plugin, nor any text shown or logged (webredact). A plugin's own
+// requests (http_open) are checked alike (webplugreq), against the hosts
+// granted to it (webgranted) instead of an origin.
 
 enum : i32 {
     WEB_HEADERSMAX = 64,    // a plugin's request's headers
@@ -1933,14 +1935,16 @@ struct WebNames {
     Str bad;   // the first {{ that starts none of them, from there, else null
 };
 
-struct WebCodecReq {
-    Str method;   // GET or POST
-    Str url;      // on base's origin, secrets as {{NAME}}
+struct WebPlugReq {
+    Str method;   // GET or POST; http_open's also HEAD, PUT, PATCH, DELETE
+    Str url;      // where it may go, secrets as {{NAME}}
     Str headers;  // "Name: value\r\n" lines, secrets as {{NAME}}
-    Str body;     // a POST's, else null
+    Str body;     // a method's that has one, else null
     u32 uses;     // the secrets it names, names[i] as bit i
     b32 agent;    // it sets User-Agent
+    i64 timeout;  // http_open's, in milliseconds: 0 if not given
     Str err;      // why it is refused, else null
+    b32 denied;   // refused for where it goes, not for its form
 };
 
 // Append s percent-encoded, all but unreserved bytes, for a URL's path
@@ -2013,6 +2017,139 @@ static b32 websameorigin(Str a, Str b)
            equalfold(x.host, y.host);
 }
 
+// A plugin reaches the hosts its [plugin] hosts grants: each HOST or
+// HOST:PORT, or *.DOMAIN for the hosts under DOMAIN (not DOMAIN itself,
+// and DOMAIN of two labels at least), over https, or over http too when
+// written after http://. Without a port, a grant is for the scheme's
+// own. Names compare without case or a trailing dot, and an address is
+// granted only as written, a name never reaching the address it has.
+
+struct WebGrant {
+    Str host;  // as written, without "*." and trailing dots
+    i32 port;  // 0: the scheme's own
+    b32 sub;   // *.DOMAIN
+    b32 http;  // plain http too
+    b32 ok;
+};
+
+// Whether a host, without its port or trailing dots, is a name of
+// letters, digits, -, _ and nonempty labels, or a bracketed IPv6
+// address. Returns its count of dots, or -1 if it isn't.
+static iz webhostdots(Str host)
+{
+    if (!host.len) {
+        return -1;
+    } else if (host[0] == '[') {
+        if (host.len<4 || host[host.len-1]!=']') {
+            return -1;
+        }
+        for (iz i = 1; i < host.len-1; i++) {
+            u8 c = host[i];
+            if (!digit(c) && !((c|32)>='a' && (c|32)<='f') && c!=':' && c!='.') {
+                return -1;
+            }
+        }
+        return 0;
+    }
+    iz dots = 0;
+    for (iz i = 0; i < host.len; i++) {
+        u8 c = host[i];
+        if (c == '.') {
+            if (!i || host[i-1]=='.') {
+                return -1;
+            }
+            dots++;
+        } else if (!alnum(c) && c!='-' && c!='_') {
+            return -1;
+        }
+    }
+    return dots;
+}
+
+// A grant of [plugin] hosts, not ok if malformed: it may end with a
+// slash, as a URL's origin pasted, but no path.
+static WebGrant webgrant(Str word)
+{
+    WebGrant r = {};
+    Str      s = trim(word);
+    if (s.len>7 && equalfold(takehead(s, 7), "http://")) {
+        r.http = 1;
+        s = cuthead(s, 7);
+    } else if (s.len>8 && equalfold(takehead(s, 8), "https://")) {
+        s = cuthead(s, 8);
+    }
+    s.len -= s.len && s[s.len-1]=='/';
+    if (s.len>2 && s[0]=='*' && s[1]=='.') {
+        r.sub = 1;
+        s = cuthead(s, 2);
+    }
+    iz colon = -1;
+    for (iz i = 0; i < s.len; i++) {
+        colon = s[i]==':' ? i : s[i]==']' ? -1 : colon;
+    }
+    Str host = colon<0 ? s : takehead(s, colon);
+    if (colon >= 0) {
+        Str port = cuthead(s, colon+1);
+        Int p    = parseint(port);
+        if (!port.len || !digit(port[0]) || !p.ok || p.val<1 || p.val>65535) {
+            return r;
+        }
+        r.port = (i32)p.val;
+    }
+    for (; host.len && host[host.len-1]=='.'; host.len--) {}
+    iz dots = webhostdots(host);
+    if (dots<0 || (r.sub && (!dots || host[0]=='['))) {
+        return r;
+    }
+    r.host = host;
+    r.ok   = 1;
+    return r;
+}
+
+// Whether a grant reaches an origin (weborigin).
+static b32 webgrants(WebGrant g, WebOrigin o)
+{
+    if (!g.ok || !o.ok || (o.scheme=="http" && !g.http)) {
+        return 0;
+    }
+    i32 port = g.port ? g.port : o.scheme=="http" ? 80 : 443;
+    Str host = o.host;
+    for (; host.len && host[host.len-1]=='.'; host.len--) {}
+    if (o.port!=port || webhostdots(host)<0) {
+        return 0;
+    } else if (!g.sub) {
+        return equalfold(host, g.host);
+    }
+    iz n = g.host.len;
+    return host.len>n+1 && host[host.len-n-1]=='.' &&
+           equalfold(cuthead(host, host.len-n), g.host);
+}
+
+// Whether one of a plugin's grants reaches url.
+static b32 webgranted(Slice<Str> grants, Str url)
+{
+    WebOrigin o = weborigin(url);
+    for (iz i = 0; o.ok && i<grants.len; i++) {
+        if (webgrants(webgrant(grants[i]), o)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// url as a test's server gets it (PROSPERO_TEST_WEB): TEST/web/ then
+// the URL after its scheme. url itself without a test.
+static Str webtestat(Arena *a, Str test, Str url)
+{
+    if (!test.len) {
+        return url;
+    }
+    iz  at   = find(url, "://");
+    Str rest = at<0 ? url : cuthead(url, at+3);
+    for (; test.len && test[test.len-1]=='/'; test.len--) {}
+    return concat(a, concat(a, test, "/web/"), rest);
+}
+
 // The {{NAME}} in s, each of which must be one of names.
 static WebNames webnames(Str s, Slice<Str> names)
 {
@@ -2071,35 +2208,51 @@ static Str webbadname(Arena *perm, Str bad)
     return webline(perm, bad, 64, 0);
 }
 
-// The request a plugin's encode replied with, and its body, checked: a
-// JSON object with a url on base's origin, GET (the default) or POST,
-// a body only for POST, string headers that are not Prospero's to set,
-// and {{NAME}} only for the secrets in names, in the URL's path and
-// query and in header values. Results in perm, the JSON in scratch. err
-// finishes "made a request that ...".
-static WebCodecReq webcodecreq(Arena *perm, Arena scratch, Str reply, Str body,
-                               Str base, Slice<Str> names)
+// A plugin's request, and its body, checked: a JSON object with a url,
+// GET (the default) or POST, for http_open also HEAD, PUT, PATCH or
+// DELETE, with a body only for a method that has one; string headers
+// that are not Prospero's to set; {{NAME}} only for the secrets in
+// names, in the URL's path and query and in header values; and for
+// http_open, a timeout in milliseconds above 0. A codec's request goes
+// to base's origin, http_open's where the grants reach (webgranted).
+// Results in perm, the JSON in scratch. err finishes "made a request
+// that ...".
+static WebPlugReq webplugreq(Arena *perm, Arena scratch, Str reply, Str body,
+                             Slice<Str> names, Str base, Slice<Str> grants, b32 http)
 {
-    WebCodecReq r = {};
-    JsonDoc     d = jsonparse(&scratch, reply);
+    WebPlugReq r = {};
+    JsonDoc    d = jsonparse(&scratch, reply);
     if (d.root->type != JSON_OBJECT) {
         r.err = "isn't a JSON object";
         return r;
     }
 
-    Json *m = jsonget(d.root, "method");
+    static Str const methods[] = {"GET", "POST", "HEAD", "PUT", "PATCH", "DELETE"};
+    Json *m      = jsonget(d.root, "method");
     Str   method = jsonstr(m);
+    iz    k      = 0;
+    for (; k<(http ? countof(methods) : 2) && !equalfold(method, methods[k]); k++) {}
     if (m->type == JSON_MISSING) {
         r.method = "GET";
-    } else if (equalfold(method, "GET") || equalfold(method, "POST")) {
-        r.method = equalfold(method, "GET") ? Str("GET") : Str("POST");
+    } else if (k < (http ? countof(methods) : 2)) {
+        r.method = methods[k];
     } else {
-        r.err = "has a method other than GET or POST";
+        r.err = http ? Str("has a method other than GET, POST, HEAD, PUT, PATCH or DELETE")
+                     : Str("has a method other than GET or POST");
         return r;
     }
-    if (r.method=="GET" && body.len) {
-        r.err = "is a GET with a body";
+    if ((r.method=="GET" || r.method=="HEAD") && body.len) {
+        r.err = concat(perm, concat(perm, "is a ", r.method), Str(" with a body"));
         return r;
+    }
+
+    Json *to = jsonget(d.root, "timeout");
+    if (http && to->type!=JSON_MISSING) {
+        r.timeout = jsonint(to, 0);
+        if (r.timeout < 1) {
+            r.err = "has a timeout that isn't a count of milliseconds above 0";
+            return r;
+        }
     }
 
     Str url = jsonstr(jsonget(d.root, "url"));
@@ -2114,7 +2267,13 @@ static WebCodecReq webcodecreq(Arena *perm, Arena scratch, Str reply, Str body,
     if (!o.ok) {
         r.err = "has an invalid URL";
         return r;
-    } else if (!websameorigin(url, base)) {
+    } else if (http && !webgranted(grants, url)) {
+        Str host = webline(perm, takehead(url, o.end), 300, 0);
+        r.err    = concat(perm, concat(perm, "goes to ", host),
+                          Str(", which its [plugin] hosts doesn't grant"));
+        r.denied = 1;
+        return r;
+    } else if (!http && !websameorigin(url, base)) {
         WebOrigin b = weborigin(base);
         r.err = concat(perm, "goes to another origin than ",
                        webline(perm, takehead(base, b.end), 300, 0));
@@ -2197,8 +2356,15 @@ static WebCodecReq webcodecreq(Arena *perm, Arena scratch, Str reply, Str body,
         }
     }
     r.url  = finish(&u);
-    r.body = r.method=="POST" ? clone(perm, body) : Str{};
+    r.body = r.method=="GET" || r.method=="HEAD" ? Str{} : clone(perm, body);
     return r;
+}
+
+// The request a search kind's encode replied with, on base's origin.
+static WebPlugReq webcodecreq(Arena *perm, Arena scratch, Str reply, Str body,
+                              Str base, Slice<Str> names)
+{
+    return webplugreq(perm, scratch, reply, body, names, base, {}, 0);
 }
 
 // s with each {{NAME}} that names one of names replaced by the value of

@@ -265,7 +265,7 @@ static CfgKind cfgkinds[] = {
     {"container", 0, "Container sessions: Docker or Podman containers made for sessions"},
     {"mcp",      1, "An MCP server, whose tools the agent may use"},
     {"command",  1, "A program the agent runs as a tool of its own, with no shell: its usage and the paths it takes"},
-    {"plugin",   1, "A plugin, a WebAssembly module that judges the agent's tool calls before they run"},
+    {"plugin",   1, "A plugin, a WebAssembly module that judges the agent's tool calls, offers it tools, or adds a kind of web search"},
 };
 
 // A key ending in a dot names a family: any key with that prefix, as
@@ -1117,6 +1117,14 @@ static CfgKey cfgschema[] = {
     {"plugin", "memory", CFG_INT, "256", {}, {}, "plugin",
      "Megabytes of memory it may grow to, at most 4096 (512 for a 32-bit "
      "engine, as the Windows XP one)"},
+    {"plugin", "hosts", CFG_STRING, "", {}, {}, "plugin",
+     "Hosts its requests may reach, separated by ;: a host name or IP "
+     "address, *.example.com for that domain's subdomains, :PORT after "
+     "one for a port other than https's, http:// before one to allow "
+     "plain http too. Its requests may carry its secret settings"},
+    {"plugin", "tool_timeout", CFG_SECONDS, "120", {}, {}, "plugin",
+     "Seconds a call of a tool it offers may run: then the call is "
+     "cancelled, and the model told so"},
 };
 
 // Value judgments
@@ -1140,6 +1148,8 @@ enum {
     CFG_CONNECTMS = 10000,
     CFG_REDIRECTS = 5,
     CFG_FETCHES   = 4,        // fetches at once
+    CFG_PLUGTOOLS = 64,       // tools a plugin's manifest may offer
+    CFG_TOOLDESC  = 2048,     // bytes of a tool's description, at most
 };
 
 // How a Config may use the network for URL includes.
@@ -1210,7 +1220,7 @@ struct CfgLayer {
 // A setting a plugin's manifest declares, written setting.KEY.
 struct CfgPlugSet {
     Str        key;      // setting.KEY
-    Str        type;     // string, bool, int, number, enum or paths
+    Str        type;     // string, bool, int, number, enum, paths or secret
     Str        dflt;
     Str        desc;
     Slice<Str> choices;  // an enum's
@@ -1222,6 +1232,14 @@ struct CfgSearch {
     Str  label;   // as the service is named, the kind's own without one
     Str  url;     // the default, which [web] url replaces; null for none
     b32  key;     // its requests may name {{key}}, [web] key
+};
+
+// A tool a plugin's manifest offers the agent.
+struct CfgPlugTool {
+    Str name;
+    Str desc;    // cleaned, CFG_TOOLDESC bytes at most
+    Str params;  // its parameters' JSON Schema, as JSON; null for none
+    b32 ro;      // "readonly": plan mode may run it
 };
 
 // A plugin's module: a [plugin NAME]'s of the user's file, or one in the
@@ -1236,6 +1254,8 @@ struct CfgPlug {
     Slice<CfgPlugSet> settings;
     Slice<CfgSearch>  searches;
     Str               searchbad; // what of its searches is ignored, if any
+    Slice<CfgPlugTool> tools;
+    Str               toolbad;   // what of its tools is ignored, if any
     Str               problem;   // why its manifest is unread, if so
     Stat              read;      // its file as it was when read
 };
@@ -2470,17 +2490,56 @@ static Str cfgsecret(Config *c, Arena *perm, Str kind, Str name, Str key)
     return v.len ? clone(perm, v) : Str{};
 }
 
+// The judge of a plugin's secret setting, as of every secret's.
+static CfgKey cfgplugsecretjudge = {"plugin", "setting.", CFG_SECRET, "", {}, {}, "plugin", ""};
+
+// Whether a plugin's setting.KEY is one its manifest types secret.
+static b32 cfgplugsecretkey(Config *c, Str name, Str key)
+{
+    CfgPlug *p = 0;
+    for (iz i = 0; !p && i<c->plugs.len; i++) {
+        p = c->plugs[i].name==name && !c->plugs[i].found ? &c->plugs[i] : 0;
+    }
+    for (iz i = 0; p && i<p->settings.len; i++) {
+        if (p->settings[i].key==key && p->settings[i].type=="secret") {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// A plugin's secret setting, setting.KEY, resolved as cfgsecret
+// resolves a secret, from the user's own file alone as every [plugin]
+// key is. Null when unset, unreadable, or bad (cfgjudge).
+static Str cfgplugsecret(Config *c, Arena *perm, Str name, Str key)
+{
+    IniEntry *e = inilookup(c->ini, "plugin", name, key);
+    Str       v = e && e->file==c->user ? trim(e->value) : Str{};
+    if (!v.len || cfgjudge(&cfgplugsecretjudge, v, 0)==CFG_BAD) {
+        return {};
+    } else if (startswith(v, "env:")) {
+        return os_getenv(c->os, perm, trim(cuthead(v, 4)));
+    } else if (startswith(v, "file:")) {
+        Str path = cfgsecretfile(c->os, perm, v);
+        return path.len ? cfgreadsecret(c->os, perm, path) : Str{};
+    }
+    return clone(perm, v);
+}
+
 // The environment variables that secret settings name (env:NAME), in
 // any section of any file loaded, overridden definitions included, so
 // that commands run for the agent can be kept from them (shellenv). The
 // names are copies in perm, which outlive the load.
+static b32 cfgplugsecretkey(Config *c, Str name, Str key);
+
 static Slice<Str> cfgsecrets(Config *c, Arena *perm)
 {
     Slice<Str> r = {};
     for (IniSection *s = c->ini->sections; s; s = s->next) {
         for (IniEntry *k = s->keys; k; k = k->next) {
             CfgKey *key = cfgkey(s->kind, k->key);
-            if (!key || key->type!=CFG_SECRET) {
+            b32     plugsecret = s->kind=="plugin" && cfgplugsecretkey(c, s->name, k->key);
+            if (!plugsecret && (!key || key->type!=CFG_SECRET)) {
                 continue;
             }
             for (IniEntry *e = k; e; e = e->older) {
@@ -2817,6 +2876,44 @@ static void cfgplugsearches(Arena *a, Json *root, CfgPlug *p)
     }
 }
 
+// The tools a manifest offers: each with a name a command could have
+// (cmdnamebad), once, CFG_PLUGTOOLS at most. What is ignored is said in
+// toolbad, the first.
+static void cfgplugtools(Arena *a, Json *root, CfgPlug *p)
+{
+    for (Json *k = jsonget(root, "tools")->child; k; k = k->next) {
+        Str name = jsonstr(jsonget(k, "name"));
+        Str show = webline(a, name, 64, 0);
+        Str why  = cmdnamebad(name);
+        Str bad  = {};
+        b32 dup  = 0;
+        for (iz i = 0; i < p->tools.len; i++) {
+            dup |= p->tools[i].name == name;
+        }
+        if (!name.len) {
+            bad = "a tool without a name";
+        } else if (why.data) {
+            bad = concat(a, concat(a, "the tool ", show), concat(a, ", which is ignored: ", why));
+        } else if (dup) {
+            bad = concat(a, concat(a, "the tool ", show), Str(" twice: the first is used"));
+        } else if (p->tools.len == CFG_PLUGTOOLS) {
+            bad = "more than 64 tools: the rest are ignored";
+        }
+        p->toolbad = p->toolbad.len ? p->toolbad : bad;
+        if (bad.len) {
+            continue;
+        }
+        Json       *ps = jsonget(k, "parameters");
+        CfgPlugTool pt = {};
+        pt.name   = clone(a, name);
+        pt.desc   = webclean(a, webcut(trim(jsonstr(jsonget(k, "description"))), CFG_TOOLDESC));
+        pt.desc   = pt.desc.data==jsonget(k, "description")->str.data ? clone(a, pt.desc) : pt.desc;
+        pt.params = ps->type==JSON_OBJECT ? clone(a, ps->raw) : Str{};
+        pt.ro     = jsonbool(jsonget(k, "readonly"), 0);
+        p->tools  = push(a, p->tools, pt);
+    }
+}
+
 // What a module's manifest says of its plugin, into p.
 static void cfgplugread(Config *c, Arena *a, Arena scratch, CfgPlug *p)
 {
@@ -2837,7 +2934,8 @@ static void cfgplugread(Config *c, Arena *a, Arena scratch, CfgPlug *p)
     p->desc    = clone(a, jsonstr(jsonget(root, "description")));
     p->version = clone(a, jsonstr(jsonget(root, "version")));
     cfgplugsearches(a, root, p);
-    static Str const types[] = {"string", "bool", "int", "number", "enum", "paths"};
+    cfgplugtools(a, root, p);
+    static Str const types[] = {"string", "bool", "int", "number", "enum", "paths", "secret"};
     for (Json *k = jsonget(root, "settings")->child; k; k = k->next) {
         // A key an INI file can hold, as written there
         if (!iniword(k->key, 1) || trim(k->key)!=k->key || k->type!=JSON_OBJECT) {
@@ -2930,6 +3028,81 @@ static CfgKindOf cfgkindin(Slice<CfgPlug> plugs, Str kind)
 static CfgKindOf cfgsearchkind(Config *c, Str kind)
 {
     return cfgkindin(c->plugs, kind);
+}
+
+// Whether the user's own file turns a plugin off, enabled = false: as
+// for every [plugin] key, an included file's setting is not heeded.
+static b32 cfgplugoff(Ini *ini, IniFile *user, Str name)
+{
+    IniEntry *e = inilookup(ini, "plugin", name, "enabled");
+    return e && e->file==user && cfgbool(trim(e->value))==0;
+}
+
+// The plugin whose tool has a name, and the tool: the first plugin, by
+// the user's own [plugin NAME] sections in order, that is not turned
+// off and whose manifest offers it, unless one of the user's commands,
+// in cmds, has the name. Null plug if none; also, a later plugin that
+// offers it too, ignored.
+struct CfgToolOf {
+    CfgPlug     *plug;
+    CfgPlugTool *tool;
+    CfgPlug     *also;
+};
+
+static CfgToolOf cfgtoolin(Ini *ini, IniFile *user, Slice<CfgPlug> plugs,
+                           Slice<Str> cmds, Str name)
+{
+    CfgToolOf r = {};
+    for (iz i = 0; i < cmds.len; i++) {
+        if (cmds[i] == name) {
+            return r;
+        }
+    }
+    for (iz i = 0; name.len && i<plugs.len; i++) {
+        CfgPlug *p = &plugs[i];
+        if (p->found || cfgplugoff(ini, user, p->name)) {
+            continue;
+        }
+        for (iz j = 0; j < p->tools.len; j++) {
+            if (!(p->tools[j].name == name)) {
+                continue;
+            } else if (r.plug) {
+                r.also = r.also ? r.also : p;
+            } else {
+                r.plug = p;
+                r.tool = &p->tools[j];
+            }
+        }
+    }
+    return r;
+}
+
+static Slice<Str> cfgcommands(Arena *, IniFile *);
+
+// The plugin offering the tool name, as cfgtoolin finds it.
+static CfgToolOf cfgtoolof(Config *c, Arena scratch, Str name)
+{
+    return cfgtoolin(c->ini, c->user, c->plugs, cfgcommands(&scratch, c->user), name);
+}
+
+// The names of the tools the user's plugins' manifests offer, turned
+// off or not, each once, for a role's tools list.
+static Slice<Str> cfgplugtoolnames(Arena *perm, Slice<CfgPlug> plugs)
+{
+    Slice<Str> r = {};
+    for (iz i = 0; i < plugs.len; i++) {
+        for (iz j = 0; !plugs[i].found && j<plugs[i].tools.len; j++) {
+            Str  name = plugs[i].tools[j].name;
+            b32  seen = 0;
+            for (iz k = 0; k<r.len && !seen; k++) {
+                seen = r[k] == name;
+            }
+            if (!seen) {
+                r = push(perm, r, name);
+            }
+        }
+    }
+    return r;
 }
 
 
@@ -3215,14 +3388,24 @@ static void cfgsectionline(Ini *ini, Arena *perm, IniFile *f, IniFile *user,
 }
 
 // A role's tools that the schema finds odd, judged again without the
-// words that name the user's own commands (-NAME too), so that only a
-// word naming nothing is reported, and then with those commands named
-// among what it may be.
+// words that name the user's own commands or the tools of the user's
+// plugins, ptools (-NAME too), so that only a word naming nothing is
+// reported, and then with those named among what it may be.
 static void cfgrolecmds(Ini *ini, Arena *perm, IniFile *f, IniFile *user,
-                        IniLine *l, CfgKey *key)
+                        IniLine *l, CfgKey *key, Slice<Str> ptools)
 {
     Slice<Str> cmds = cfgcommands(perm, user);
-    Str        v    = l->value;
+    iz         ncmd = cmds.len;
+    for (iz i = 0; i < ptools.len; i++) {
+        b32 seen = 0;
+        for (iz j = 0; j<ncmd && !seen; j++) {
+            seen = cmds[j] == ptools[i];
+        }
+        if (!seen) {
+            cmds = push(perm, cmds, ptools[i]);
+        }
+    }
+    Str v = l->value;
     if (cmds.len) {
         Buf b(perm, v.len);
         for (Str rest = v; rest.len;) {
@@ -3244,10 +3427,13 @@ static void cfgrolecmds(Ini *ini, Arena *perm, IniFile *f, IniFile *user,
     Str msg = {};
     if (!cfgmuted(f)) {
         Str problem = cfgproblem(perm, key, v, f!=user);
+        Str lead    = ncmd==cmds.len ? Str(", or one of your commands: ")
+                    : ncmd ? Str(", or one of your commands or your plugins' tools: ")
+                    : Str(", or one of your plugins' tools: ");
         Buf b(perm, problem.len + 64);
         print(&b, problem);
         for (iz i = 0; i < cmds.len; i++) {
-            print(&b, i ? Str(", ") : Str(", or one of your commands: "));
+            print(&b, i ? Str(", ") : lead);
             print(&b, cmds[i]);
         }
         msg = finish(&b);
@@ -3255,8 +3441,23 @@ static void cfgrolecmds(Ini *ini, Arena *perm, IniFile *f, IniFile *user,
     cfgreport(ini, perm, f, l, INI_WARNING, l->valbeg, msg);
 }
 
+// The first of a [plugin]'s hosts that grants nothing (webgrant), or
+// null if none.
+static Str cfghostbad(Str v)
+{
+    for (Str rest = v; rest.len;) {
+        Cut c = cut(rest, ';');
+        Str w = trim(c.head);
+        rest = c.tail;
+        if (w.len && !webgrant(w).ok) {
+            return w;
+        }
+    }
+    return {};
+}
+
 static void cfgkeyline(Ini *ini, Arena *perm, IniFile *f, IniFile *user,
-                       IniLine *l)
+                       IniLine *l, Slice<Str> ptools)
 {
     IniSection *s = l->section;
     CfgKind    *k = cfgkind(s->kind);
@@ -3353,9 +3554,22 @@ static void cfgkeyline(Ini *ini, Arena *perm, IniFile *f, IniFile *user,
                       "which has no url"));
         return;
     }
+    Str host = s->kind=="plugin" && l->key=="hosts" ? cfghostbad(l->value) : Str{};
+    if (host.len) {
+        Str msg = {};
+        if (!cfgmuted(f)) {
+            msg = concat(perm, concat(perm, "a host that grants nothing, so it is ignored: ",
+                                      webline(perm, host, 80, 0)),
+                         Str("; write a host name or IP address, *.DOMAIN for its "
+                             "subdomains, with :PORT for another port, or http:// "
+                             "before one to allow plain http too"));
+        }
+        cfgreport(ini, perm, f, l, INI_WARNING, l->valbeg, msg);
+        return;
+    }
     i32 j = cfgjudge(key, l->value, shared);
     if (j==CFG_ODD && s->kind=="role" && l->key=="tools") {
-        cfgrolecmds(ini, perm, f, user, l, key);
+        cfgrolecmds(ini, perm, f, user, l, key, ptools);
     } else if (j != CFG_OK) {
         Str msg = {};
         i32 sev = j==CFG_BAD ? INI_ERROR : INI_WARNING;
@@ -3449,15 +3663,17 @@ static Str cfgdefaultrole(Config *c)
     return r.len && cfgisrole(c->ini, r) ? r : Str{};
 }
 
-static void cfgvalidate(Config *c, Ini *ini, IniFile *user, Arena *perm)
+static void cfgvalidate(Config *c, Ini *ini, IniFile *user, Arena *perm,
+                        Slice<CfgPlug> plugs)
 {
+    Slice<Str> ptools = cfgplugtoolnames(perm, plugs);
     for (IniFile *f = ini->files; f; f = f->next) {
         for (iz i = 0; i<f->lines.len && f->ndiags<=INI_MAXDIAGS; i++) {
             IniLine *l = &f->lines[i];
             if (l->type == INI_SECTION) {
                 cfgsectionline(ini, perm, f, user, l);
             } else if (l->type==INI_KEY && l->section) {
-                cfgkeyline(ini, perm, f, user, l);
+                cfgkeyline(ini, perm, f, user, l, ptools);
             }
         }
     }
@@ -4543,6 +4759,87 @@ static void cfgsearchcheck(Ini *ini, Arena *perm, IniFile *user, Slice<CfgPlug> 
     }
 }
 
+// The line of a [plugin NAME] header in the user's file, null if none.
+static IniLine *cfgplugline(IniFile *user, Str name)
+{
+    for (iz i = 0; user && i<user->lines.len; i++) {
+        IniSection *s = user->lines[i].type==INI_SECTION ? user->lines[i].section : 0;
+        if (s && s->kind=="plugin" && s->name==name) {
+            return &user->lines[i];
+        }
+    }
+    return 0;
+}
+
+// Each of the user's plugins' tools and secrets, once the manifests are
+// read: what of its tools is ignored, a tool that one of the user's
+// commands or an earlier plugin has the name of (cfgtoolin), and its
+// secret settings judged as secrets are, a file:PATH one checked as
+// cfgvalidate checks one. Returns the files those name, to be stamped
+// as other secrets' are (#84).
+static Slice<Str> cfgplugcheck(Os *os, Ini *ini, Arena *perm, IniFile *user,
+                               Slice<CfgPlug> plugs)
+{
+    Slice<Str> files = {};
+    Slice<Str> cmds  = cfgcommands(perm, user);
+    for (iz i = 0; user && i<plugs.len; i++) {
+        CfgPlug *p = &plugs[i];
+        IniLine *l = p->found ? 0 : cfgplugline(user, p->name);
+        if (!l) {
+            continue;
+        }
+        Str why = p->toolbad.len ? concat(perm, "its manifest offers ", p->toolbad) : Str{};
+        for (iz j = 0; !why.len && j<p->tools.len && !cfgplugoff(ini, user, p->name); j++) {
+            Str       name = p->tools[j].name;
+            CfgToolOf k    = cfgtoolin(ini, user, plugs, cmds, name);
+            if (!k.plug) {
+                why = concat(perm, concat(perm, "its tool ", name),
+                             concat(perm, " is ignored, as your [command ", name));
+                why = concat(perm, why, "] has its name");
+            } else if (k.plug != p) {
+                why = concat(perm, concat(perm, "its tool ", name),
+                             concat(perm, " is ignored, as the plugin ", k.plug->name));
+                why = concat(perm, why, " before it offers one of that name");
+            }
+        }
+        if (why.len) {
+            cfgreport(ini, perm, user, l, INI_WARNING, 0, cfgmuted(user) ? Str{} : why);
+        }
+
+        for (iz j = 0; j < p->settings.len; j++) {
+            IniEntry *e = inilookup(ini, "plugin", p->name, p->settings[j].key);
+            Str       v = e && e->file==user ? trim(e->value) : Str{};
+            if (!(p->settings[j].type=="secret") || !v.len) {
+                continue;
+            }
+            CfgKey *k = &cfgplugsecretjudge;
+            i32     r = cfgjudge(k, v, 0);
+            if (r != CFG_OK) {
+                cfgreport(ini, perm, user, e->line, r==CFG_BAD ? INI_ERROR : INI_WARNING,
+                          e->line->valbeg, cfgmuted(user) ? Str{} : cfgproblem(perm, k, v, 0));
+                continue;
+            }
+            Str path = cfgsecretfile(os, perm, v);
+            if (!startswith(v, "file:")) {
+                continue;
+            } else if (path.len) {
+                files = push(perm, files, path);
+            }
+            Arena tmp = *perm;  // the secret itself kept nowhere
+            if (!path.len || !cfgreadsecret(os, &tmp, path).len) {
+                Str msg = {};
+                if (!cfgmuted(user)) {
+                    msg = concat(perm, path.len ? path : trim(cuthead(v, 5)),
+                                 path.len ? Str(" cannot be read, or is empty")
+                                          : Str(": no home directory is known"));
+                }
+                cfgreport(ini, perm, user, e->line, INI_WARNING, e->line->valbeg, msg);
+            }
+        }
+    }
+    return files;
+}
+
 static b32 cfgloadini(Config *c, Arena scratch, Arena *a, Ini *ini, i32 nlayer)
 {
     i32      next = c->cur ^ 1;
@@ -4563,7 +4860,62 @@ static b32 cfgloadini(Config *c, Arena scratch, Arena *a, Ini *ini, i32 nlayer)
                   "or APPDATA is set";
         inidiag(ini, a, {}, 0, 0, INI_WARNING, msg);
     }
-    cfgvalidate(c, ini, user, a);
+
+    // Plugins' modules, which load nothing here, but replacing one
+    // reloads its plugin (its section's is watched, below), and whose
+    // manifests say what settings and tools they take (only the user's
+    // own file's, as cfgownnames finds them), read before the settings
+    // are judged, as a role's tools may name a plugin's
+    Slice<CfgPlug> plugs   = {};
+    Slice<Str>     stamped = {};
+    for (iz i = 0; user && i < user->lines.len; i++) {
+        IniSection *s = user->lines[i].type==INI_SECTION ? user->lines[i].section : 0;
+        b32         dup = 0;
+        for (iz j = 0; s && j < plugs.len; j++) {
+            dup |= plugs[j].name == s->name;
+        }
+        if (!s || s->kind!="plugin" || !s->name.len || dup) {
+            continue;
+        }
+        IniEntry *e = inilookup(ini, "plugin", s->name, "path");
+        Str       v = e && e->file==user ? e->value : Str{};
+        CfgPlug   p = {};
+        p.name = s->name;
+        p.path = cfgplugmodule(a, ini->home, c->path, v, s->name);
+        cfgplugread(c, a, scratch, &p);
+        plugs = push(a, plugs, p);
+    }
+    Str plugdir = user && c->path.len ? inipath(a, inidir(c->path), "plugins") : Str{};
+    if (plugdir.len) {
+        stamped = push(a, stamped, plugdir);
+        Arena t = scratch;
+        for (Dirent *d = os_list(c->os, &t, plugdir); d; d = d->next) {
+            Str name = d->name;
+            if (d->isdir || !endswith(name, ".wasm")) {
+                continue;
+            }
+            name = takehead(name, name.len-5);
+            if (!cfgplugname(name)) {
+                continue;
+            }
+            CfgPlug p = {};
+            p.name  = clone(a, name);
+            p.path  = inipath(a, plugdir, clone(a, d->name));
+            p.found = 1;
+            b32 named = 0;
+            for (iz j = 0; j < plugs.len; j++) {
+                // In any case: macOS and Windows find a module so
+                named |= equalfold(plugs[j].name, p.name) || equalfold(plugs[j].path, p.path);
+            }
+            if (named) {
+                continue;  // its section's, stamped as watched
+            }
+            cfgplugread(c, a, t, &p);  // past the listing, still in t
+            stamped = push(a, stamped, p.path);
+            plugs   = push(a, plugs, p);
+        }
+    }
+    cfgvalidate(c, ini, user, a, plugs);
 
     // The files to watch: the user's, and every include target, read
     // or not, so that creating a missing one counts as a change. URLs
@@ -4611,60 +4963,16 @@ static b32 cfgloadini(Config *c, Arena scratch, Arena *a, Ini *ini, i32 nlayer)
         }
     }
 
-    // Plugins' modules, which load nothing here, but replacing one
-    // reloads its plugin, and whose manifests say what settings they
-    // take (only the user's own file's, as cfgownnames finds them)
-    Slice<CfgPlug> plugs   = {};
-    Slice<Str>     stamped = {};
-    for (iz i = 0; user && i < user->lines.len; i++) {
-        IniSection *s = user->lines[i].type==INI_SECTION ? user->lines[i].section : 0;
-        b32         dup = 0;
-        for (iz j = 0; s && j < plugs.len; j++) {
-            dup |= plugs[j].name == s->name;
-        }
-        if (!s || s->kind!="plugin" || !s->name.len || dup) {
-            continue;
-        }
-        IniEntry *e = inilookup(ini, "plugin", s->name, "path");
-        Str       v = e && e->file==user ? e->value : Str{};
-        CfgPlug   p = {};
-        p.name = s->name;
-        p.path = cfgplugmodule(a, ini->home, c->path, v, s->name);
-        cfgplugread(c, a, scratch, &p);
-        watch = push(a, watch, p.path);
-        plugs = push(a, plugs, p);
-    }
-    Str plugdir = user && c->path.len ? inipath(a, inidir(c->path), "plugins") : Str{};
-    if (plugdir.len) {
-        stamped = push(a, stamped, plugdir);
-        Arena t = scratch;
-        for (Dirent *d = os_list(c->os, &t, plugdir); d; d = d->next) {
-            Str name = d->name;
-            if (d->isdir || !endswith(name, ".wasm")) {
-                continue;
-            }
-            name = takehead(name, name.len-5);
-            if (!cfgplugname(name)) {
-                continue;
-            }
-            CfgPlug p = {};
-            p.name  = clone(a, name);
-            p.path  = inipath(a, plugdir, clone(a, d->name));
-            p.found = 1;
-            b32 named = 0;
-            for (iz j = 0; j < plugs.len; j++) {
-                // In any case: macOS and Windows find a module so
-                named |= equalfold(plugs[j].name, p.name) || equalfold(plugs[j].path, p.path);
-            }
-            if (named) {
-                continue;  // its section's, stamped as watched
-            }
-            cfgplugread(c, a, t, &p);  // past the listing, still in t
-            stamped = push(a, stamped, p.path);
-            plugs   = push(a, plugs, p);
-        }
-    }
     cfgsearchcheck(ini, a, user, plugs);
+    Slice<Str> secretfiles = cfgplugcheck(c->os, ini, a, user, plugs);
+    for (iz i = 0; i < secretfiles.len; i++) {
+        keys = push(a, keys, secretfiles[i]);
+    }
+    for (iz i = 0; i < plugs.len; i++) {
+        if (!plugs[i].found) {
+            watch = push(a, watch, plugs[i].path);
+        }
+    }
 
     c->cur    = next;
     c->ini    = ini;
@@ -5141,6 +5449,10 @@ static void putcfgrow(JsonOut *w, Config *c, CfgKey *k, Str kind, Str name,
     Str value  = local && k->local.data ? k->local : ps ? ps->dflt : k->dflt;
     b32 valid  = 1;
     b32 isdflt = 1;  // unset, or set empty
+    if (ps && ps->type=="secret") {
+        k     = &cfgplugsecretjudge;  // judged and shown as a secret
+        value = "";
+    }
     if (k->type == CFG_TEMPLATE) {
         // As written, so that quotes show
         IniLine *l = e->line;
@@ -5375,6 +5687,15 @@ static void putcfg(JsonOut *w, Config *c)
             putobject(w);
             putstrkey(w, "kind", p->searches[j].kind);
             putstrkey(w, "label", p->searches[j].label);
+            putend(w);
+        }
+        putend(w);
+        putkey(w, "tools");
+        putarray(w);
+        for (iz j = 0; j < p->tools.len; j++) {
+            putobject(w);
+            putstrkey(w, "name", p->tools[j].name);
+            putintkey(w, "readonly", (i64)p->tools[j].ro);
             putend(w);
         }
         putend(w);

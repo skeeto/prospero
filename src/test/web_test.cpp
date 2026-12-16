@@ -685,7 +685,7 @@ static Str webshowreq(Arena *a, Str reply, Str body = {})
     Slice<Str> names  = {key, 1, 1};
     Str        base   = "https://api.example.com/v1/";
     Arena       x = carve(a, 1<<20);  // scratch, apart from results in a
-    WebCodecReq r = webcodecreq(a, x, reply, body, base, names);
+    WebPlugReq r = webcodecreq(a, x, reply, body, base, names);
     if (r.err.data) {
         return concat(a, "error: ", r.err);
     }
@@ -869,6 +869,146 @@ static void testwebcodec(Test *t)
     expect(t, "weberrmsg.html", webshow(weberrmsg(&a, x,
         "<html><title>502</title></html>")), "(null)");
     expect(t, "weberrmsg.empty", webshow(weberrmsg(&a, x, "")), "(null)");
+}
+
+// A grant of [plugin] hosts as webgrant reads it: host|port|sub|http,
+// or "bad".
+static Str webshowgrant(Arena *a, Str word)
+{
+    WebGrant g = webgrant(word);
+    if (!g.ok) {
+        return "bad";
+    }
+    Buf b(a, 64);
+    print(&b, g.host);
+    putbyte(&b, '|');
+    print(&b, (i64)g.port);
+    putbyte(&b, '|');
+    print(&b, (i64)g.sub);
+    putbyte(&b, '|');
+    print(&b, (i64)g.http);
+    return finish(&b);
+}
+
+// http_open's request checked against these grants, with the secret
+// token: method|url|body|uses|timeout, or the error with its denial.
+static Str webshowhttp(Arena *a, Str reply, Str body = {})
+{
+    Str        grant[] = {"api.example.com", "*.cdn.example.net", "http://localhost:8080"};
+    Str        key[]   = {"token"};
+    Arena      x = carve(a, 1<<20);
+    WebPlugReq r = webplugreq(a, x, reply, body, {key, 1, 1}, {}, {grant, 3, 3}, 1);
+    if (r.err.data) {
+        return concat(a, r.denied ? Str("denied: ") : Str("error: "), r.err);
+    }
+    Buf b(a, 256);
+    print(&b, r.method);
+    putbyte(&b, '|');
+    print(&b, r.url);
+    putbyte(&b, '|');
+    print(&b, r.body.data ? r.body : Str("(none)"));
+    putbyte(&b, '|');
+    print(&b, (i64)r.uses);
+    putbyte(&b, '|');
+    print(&b, r.timeout);
+    return finish(&b);
+}
+
+static void testwebgrant(Test *t)
+{
+    Arena a = t->perm;
+
+    expect(t, "webgrant.host", webshowgrant(&a, " api.Example.com "), "api.Example.com|0|0|0");
+    expect(t, "webgrant.port", webshowgrant(&a, "api.example.com:8443"), "api.example.com|8443|0|0");
+    expect(t, "webgrant.sub", webshowgrant(&a, "*.example.com."), "example.com|0|1|0");
+    expect(t, "webgrant.http", webshowgrant(&a, "HTTP://localhost:8080/"), "localhost|8080|0|1");
+    expect(t, "webgrant.https", webshowgrant(&a, "https://api.example.com/"), "api.example.com|0|0|0");
+    expect(t, "webgrant.v4", webshowgrant(&a, "127.0.0.1:11434"), "127.0.0.1|11434|0|0");
+    expect(t, "webgrant.v6", webshowgrant(&a, "http://[::1]:8080"), "[::1]|8080|0|1");
+    expect(t, "webgrant.tld", webshowgrant(&a, "*.com"), "bad");
+    expect(t, "webgrant.star", webshowgrant(&a, "*"), "bad");
+    expect(t, "webgrant.mid", webshowgrant(&a, "api.*.example.com"), "bad");
+    expect(t, "webgrant.path", webshowgrant(&a, "https://api.example.com/v1"), "bad");
+    expect(t, "webgrant.scheme", webshowgrant(&a, "ftp://example.com"), "bad");
+    expect(t, "webgrant.empty", webshowgrant(&a, ""), "bad");
+    expect(t, "webgrant.label", webshowgrant(&a, "api..example.com"), "bad");
+    expect(t, "webgrant.badport", webshowgrant(&a, "example.com:0"), "bad");
+    expect(t, "webgrant.noport", webshowgrant(&a, "example.com:"), "bad");
+    expect(t, "webgrant.user", webshowgrant(&a, "me@example.com"), "bad");
+    expect(t, "webgrant.v6sub", webshowgrant(&a, "*.[::1]"), "bad");
+
+    Str        g[]    = {"api.example.com", "*.cdn.example.net", "http://localhost:8080",
+                         "10.0.0.1:9000"};
+    Slice<Str> grants = {g, 4, 4};
+    struct { Str url; Str want; } cases[] = {
+        {"https://api.example.com/v1/x",       "1"},
+        {"https://API.EXAMPLE.COM./v1",        "1"},
+        {"https://api.example.com:443/",       "1"},
+        {"https://api.example.com:8443/",      "0"},
+        {"http://api.example.com/",            "0"},
+        {"https://example.com/",               "0"},
+        {"https://evil.api.example.com/",      "0"},
+        {"https://api.example.com.evil.net/",  "0"},
+        {"https://a.cdn.example.net/f",        "1"},
+        {"https://a.b.cdn.example.net/f",      "1"},
+        {"https://cdn.example.net/f",          "0"},
+        {"https://xcdn.example.net/f",         "0"},
+        {"http://localhost:8080/api",          "1"},
+        {"https://localhost:8080/api",         "1"},
+        {"http://localhost/api",               "0"},
+        {"http://127.0.0.1:8080/api",          "0"},
+        {"https://10.0.0.1:9000/",             "1"},
+        {"https://user@api.example.com/",      "0"},
+        {"https://a%2f.cdn.example.net/",      "0"},
+        {"ftp://api.example.com/",             "0"},
+    };
+    for (i32 i = 0; i < countof(cases); i++) {
+        Str name = concat(&a, "webgranted.", cases[i].url);
+        expect(t, name, istr(&a, webgranted(grants, cases[i].url)), cases[i].want);
+    }
+    expect(t, "webgranted.none", istr(&a, webgranted({}, "https://api.example.com/")), "0");
+
+    // http_open's requests
+    expect(t, "webplugreq.get", webshowhttp(&a,
+        "{\"url\":\"https://api.example.com/x?t={{token}}\",\"timeout\":2500}"),
+        "GET|https://api.example.com/x?t={{token}}|(none)|1|2500");
+    expect(t, "webplugreq.put", webshowhttp(&a,
+        "{\"method\":\"put\",\"url\":\"http://localhost:8080\"}", "data"),
+        "PUT|http://localhost:8080/|data|0|0");
+    expect(t, "webplugreq.delete", webshowhttp(&a,
+        "{\"method\":\"DELETE\",\"url\":\"https://x.cdn.example.net/f\"}"),
+        "DELETE|https://x.cdn.example.net/f||0|0");
+    expect(t, "webplugreq.head", webshowhttp(&a,
+        "{\"method\":\"HEAD\",\"url\":\"https://api.example.com/\"}", "data"),
+        "error: is a HEAD with a body");
+    expect(t, "webplugreq.method", webshowhttp(&a,
+        "{\"method\":\"TRACE\",\"url\":\"https://api.example.com/\"}"),
+        "error: has a method other than GET, POST, HEAD, PUT, PATCH or DELETE");
+    expect(t, "webplugreq.host", webshowhttp(&a,
+        "{\"url\":\"https://example.org/a?b\"}"),
+        "denied: goes to https://example.org, which its [plugin] hosts doesn't grant");
+    expect(t, "webplugreq.timeout", webshowhttp(&a,
+        "{\"url\":\"https://api.example.com/\",\"timeout\":0}"),
+        "error: has a timeout that isn't a count of milliseconds above 0");
+    expect(t, "webplugreq.timeoutstr", webshowhttp(&a,
+        "{\"url\":\"https://api.example.com/\",\"timeout\":\"5\"}"),
+        "error: has a timeout that isn't a count of milliseconds above 0");
+    expect(t, "webplugreq.name", webshowhttp(&a,
+        "{\"url\":\"https://api.example.com/\",\"headers\":{\"a\":\"{{key}}\"}}"),
+        "error: names {{key}}, which isn't one of its secrets");
+    expect(t, "webplugreq.own", webshowhttp(&a,
+        "{\"url\":\"https://api.example.com/\",\"headers\":{\"Host\":\"x\"}}"),
+        "error: sets Host, which is Prospero's to set");
+    expect(t, "webcodecreq.notimeout", webshowreq(&a,
+        "{\"url\":\"https://api.example.com/\",\"method\":\"PUT\"}"),
+        "error: has a method other than GET or POST");
+
+    // Tests' requests
+    expect(t, "webtestat", webtestat(&a, "http://127.0.0.1:9/", "https://api.example.com/v1?q"),
+           "http://127.0.0.1:9/web/api.example.com/v1?q");
+    expect(t, "webtestat.port", webtestat(&a, "http://t", "http://localhost:8080/x"),
+           "http://t/web/localhost:8080/x");
+    expect(t, "webtestat.none", webtestat(&a, {}, "https://a.example/"), "https://a.example/");
 }
 
 static void testwebanthropic(Test *t)
@@ -1166,6 +1306,7 @@ static void test_web(Test *t)
     testwebexa(t);
     testwebkeenable(t);
     testwebcodec(t);
+    testwebgrant(t);
     testwebanthropic(t);
     testwebtext(t);
 }

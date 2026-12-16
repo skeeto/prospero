@@ -3795,7 +3795,7 @@ def sc_mcp_http_timeout(model, n, req):
 # prompt that began the turn picks the reply, and the step is how many
 # responses the turn has had so far.
 
-GUI_PROMPTS = ("Ask a plugin", "Stream slowly", "Run the tools", "be allowed", "wait for nobody",
+GUI_PROMPTS = ("Ask a plugin", "Use a plugin tool", "Stream slowly", "Run the tools", "be allowed", "wait for nobody",
                "Steer me", "Cancel me", "Close me", "Stream fast", "Stream at 100",
                "Say hello", "Stall for", "Fail once", "Hold me", "Show the themes",
                "Start subagents", "Start more subagents", "Report as a subagent",
@@ -4431,6 +4431,12 @@ def sc_gui(model, n, req):
             yield from tool(model, n, "glob", {"pattern": "*.txt"})
         else:
             yield from answer(model, "Judged.")
+    elif "Use a plugin tool" in prompt:
+        # A call of a plugin's tool (the checklist's [plugin tools])
+        if step == 0:
+            yield from tool(model, n, "tt_echo", {"text": "from the GUI"})
+        else:
+            yield from answer(model, "Echoed.")
     elif "Show the themes" in prompt:
         # Reasoning, markdown with code, an edit (a diff), then a write
         # outside that asks, which the checklist answers
@@ -7921,6 +7927,16 @@ def sc_plugin_finiwait(model, n, req):
     yield from mcp_steps(model, n, req, [("read", {"path": "hello.txt"}), "Done."])
 
 
+sc_plugin_tool = sc_command_calls
+sc_plugin_tool_http = sc_command_calls
+sc_plugin_tool_cancel = sc_command_calls
+sc_plugin_tool_timeout = sc_command_calls
+sc_plugin_tool_plan = sc_command_calls
+sc_plugin_tool_failed = sc_command_calls
+sc_plugin_tool_judged = sc_command_calls
+sc_plugin_github = sc_command_calls
+
+
 SCENARIOS = {name[3:]: fn for name, fn in globals().items()
              if name.startswith("sc_")}
 
@@ -8069,7 +8085,10 @@ class Handler(BaseHTTPRequestHandler):
     # /web/mcp.exa.ai/mcp, Keenable's at /web/api.keenable.ai/v1/search
     # and .../search/public, Brave's (for the brave plugin) at
     # /web/api.search.brave.com/res/v1/web/search, testplug's search kind
-    # at /web/search.test.example/search, and SearXNG at /searxng/search
+    # at /web/search.test.example/search, testtool's requests at
+    # /web/plugin.test.example/NONCE/NAME, the github example's at
+    # /web/api.github.com/repos/octo/NONCE/..., and SearXNG at
+    # /searxng/search
 
     def send_bytes(self, status, ctype, data, headers=None):
         self.send_response(status)
@@ -8100,6 +8119,13 @@ class Handler(BaseHTTPRequestHandler):
             self.brave(q)
         elif url.path == "/web/search.test.example/search":
             self.testsearch(raw)
+        elif url.path.startswith("/web/plugin.test.example/"):
+            self.plugtest(url.path, method, raw)
+        elif url.path.startswith("/web/api.github.com/"):
+            try:
+                self.github(url.path)
+            except (BrokenPipeError, ConnectionResetError):
+                pass  # a redirect's body: the plugin closes it at its head
         else:
             self.webpage(url.path)
 
@@ -8251,6 +8277,73 @@ class Handler(BaseHTTPRequestHandler):
         "<p>&#xE0041;Tag&#x202E;ged</p>"
         "<ul><li>first</li><li>second</li></ul>"
         "</body></html>")
+
+    def plugtest(self, path, method, raw):
+        # testtool's tt_fetch: echo answers with the method, the x-token
+        # it got and the body, the token in a header too; moved
+        # redirects; big is 84,500 bytes of text
+        parts = path.split("/")  # "", "web", HOST, NONCE, NAME
+        name = parts[4] if len(parts) > 4 else ""
+        token = self.headers.get("x-token", "")
+        if name == "echo":
+            self.send_bytes(200, "text/plain", f"{method}\n{token}\n".encode() + raw,
+                            {"X-Echo-Token": token})
+        elif name == "moved":
+            self.send_bytes(302, "text/plain", b"moved",
+                            {"Location": f"https://plugin.test.example/{parts[3]}/target"})
+        elif name == "big":
+            self.send_bytes(200, "text/plain", (b"0123456789abcdef" * 4 + b"\n") * 1300)
+        else:
+            self.send_bytes(404, "text/plain", b"not found")
+
+    def github(self, path):
+        # GitHub's REST API, for the github example: in repository
+        # octo/NONCE, issue 7 (its body says how it was asked) with two
+        # comments, 8 a merged pull request, 9 moved to octo/NONCE-renamed,
+        # where it's closed as not planned; anything else is missing
+        parts = path.split("/")  # "", "web", HOST, "repos", OWNER, REPO, "issues", N, ...
+        if len(parts) < 8 or parts[3] != "repos" or parts[6] != "issues":
+            self.send_json(404, {"message": "Not Found"})
+            return
+        repo, num, rest = f"{parts[4]}/{parts[5]}", parts[7], parts[8:]
+        page = f"https://github.com/{repo}"
+        user = lambda login: {"login": login, "id": 1, "type": "User"}
+        if repo.endswith("-renamed") and num == "9" and not rest:
+            self.send_json(200, {
+                "number": 9, "title": "Renamed widgets", "state": "closed",
+                "state_reason": "not_planned", "user": user("dave"),
+                "labels": [{"id": 3, "name": "wontfix", "color": "ffffff"}],
+                "html_url": f"{page}/issues/9", "body": "Moved.", "comments": 3,
+                "created_at": "2026-01-06T00:00:00Z"})
+        elif num == "9":
+            to = f"https://api.github.com/repos/{repo}-renamed/issues/9"
+            self.send_json(301, {"message": "Moved Permanently", "url": to},
+                           {"Location": to})
+        elif num == "7" and rest == ["comments"]:
+            self.send_json(200, [
+                {"id": 1, "user": user("bob"), "created_at": "2026-01-03T00:00:00Z",
+                 "body": "Me too."},
+                {"id": 2, "user": user("carol"), "created_at": "2026-01-04T00:00:00Z",
+                 "body": "Fixed by #8."}])
+        elif num == "7" and not rest:
+            auth = self.headers.get("Authorization") or "nothing"
+            self.send_json(200, {
+                "number": 7, "title": "Widgets stall on Tuesdays", "state": "open",
+                "state_reason": None, "user": user("alice"),
+                "labels": [{"id": 1, "name": "bug"}, {"id": 2, "name": "help wanted"}],
+                "html_url": f"{page}/issues/7",
+                "body": f"They stall.\nAsked with: {auth}", "comments": 2,
+                "created_at": "2026-01-02T03:04:05Z"})
+        elif num == "8" and not rest:
+            self.send_json(200, {
+                "number": 8, "title": "Unstall widgets", "state": "closed",
+                "state_reason": "completed", "user": user("carol"), "labels": [],
+                "html_url": f"{page}/pull/8", "body": None, "comments": 0,
+                "pull_request": {"url": "", "merged_at": "2026-01-05T00:00:00Z"},
+                "created_at": "2026-01-04T00:00:00Z"})
+        else:
+            self.send_json(404, {"message": "Not Found",
+                                 "documentation_url": "https://docs.github.com/rest"})
 
     def webpage(self, path):
         parts = path.split("/")  # "", "web", HOST, NONCE, NAME

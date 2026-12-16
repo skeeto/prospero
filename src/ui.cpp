@@ -16522,6 +16522,11 @@ static Str cfgrowtip(Arena *a, CfgRow *r)
 {
     Buf b(a, 128);
     print(&b, r->desc);
+    if (r->type == "secret") {
+        print(&b, "\n(a secret: env:NAME, file:PATH or the value itself, which "
+                  "shows as (hidden))");
+        return finish(&b);
+    }
     print(&b, "\n(");
     print(&b, r->type);
     print(&b, ", default ");
@@ -17867,6 +17872,60 @@ static Str plugoffers(Gui *g, Arena *a, Str name)
     return finish(&k);
 }
 
+// The tools a plugin's manifest offers, as its page says: null for none.
+static Str plugtoolsline(Gui *g, Arena *a, Str name)
+{
+    Json *m     = cfgplugof(g, name);
+    b32   found = m && jsonint(jsonget(m, "found"), 0);
+    Json *tools = jsonget(m, "tools");
+    if (!tools->child) {
+        return {};
+    }
+    Buf k(a, 256);
+    print(&k, "It offers tools: ");
+    for (Json *t = tools->child; t; t = t->next) {
+        print(&k, t==tools->child ? Str{} : Str(", "));
+        print(&k, jsonstr(jsonget(t, "name")));
+        print(&k, jsonint(jsonget(t, "readonly"), 0) ? Str(" (reads only)") : Str{});
+    }
+    print(&k, found ? Str(", once it is set up") : Str{});
+    return finish(&k);
+}
+
+// Whether a plugin's module makes requests, as the main engine has it.
+static b32 plugusesnet(PlugRow *r)
+{
+    for (iz i = 0; r && i<r->uses.len; i++) {
+        if (r->uses[i] == "http") {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// The hosts a plugin's requests may reach, as its page says, or that
+// it has none though it makes requests: null otherwise.
+static Str plughostsline(Gui *g, Arena *a, Str name)
+{
+    PlugRow *r = 0;
+    for (iz i = 0; g->plugs.h==g->main && i<g->plugs.rows.len; i++) {
+        r = g->plugs.rows[i].name==name ? &g->plugs.rows[i] : r;
+    }
+    Buf b(a, 256);
+    for (Str rest = cfgrowval(g, "plugin", name, "hosts"); rest.len;) {
+        Cut h = cut(rest, ';');
+        rest  = h.tail;
+        if (trim(h.head).len) {
+            print(&b, b.len ? Str(", ") : Str("It may reach "));
+            print(&b, trim(h.head));
+        }
+    }
+    if (!b.len && plugusesnet(r)) {
+        print(&b, "It makes requests, but may reach no host: set hosts below");
+    }
+    return finish(&b);
+}
+
 // A plugin's page, above its settings: what its manifest says it is, its
 // state as the main engine has it (guiplugins asks while the page
 // shows), and what is wrong; for a module in the plugins folder that no
@@ -17899,11 +17958,14 @@ static void drawplugpage(Gui *g, Arena a, Str name)
         text(finish(&d));
         ImGui::PopTextWrapPos();
     }
-    Str offers = plugoffers(g, &a, name);
-    if (offers.len) {
-        ImGui::PushTextWrapPos(0);
-        text(offers);
-        ImGui::PopTextWrapPos();
+    Str lines[] = {plugoffers(g, &a, name), plugtoolsline(g, &a, name),
+                   plughostsline(g, &a, name)};
+    for (i32 i = 0; i < countof(lines); i++) {
+        if (lines[i].len) {
+            ImGui::PushTextWrapPos(0);
+            text(lines[i]);
+            ImGui::PopTextWrapPos();
+        }
     }
 
     u32 dot = g->pal->dim;
@@ -17934,7 +17996,7 @@ static void drawplugpage(Gui *g, Arena a, Str name)
         print(&b, r->all ? Str(": it judges every tool's calls") : Str(""));
         for (iz i = 0; i < r->uses.len; i++) {
             print(&b, i ? Str(" and ") : Str(". It uses "));
-            print(&b, r->uses[i]);
+            print(&b, r->uses[i]=="http" ? Str("the network") : r->uses[i]);
         }
         dot = g->pal->ok;
         if (r->problem.len) {
@@ -17943,9 +18005,13 @@ static void drawplugpage(Gui *g, Arena a, Str name)
             dot = g->pal->amber;
         }
     } else if (r->state == "off") {
-        print(&b, "Off: it judges no calls");
+        print(&b, jsonget(m, "tools")->child ? Str("Off: it offers no tools and judges no calls")
+                                             : Str("Off: it judges no calls"));
     } else {
-        print(&b, "Not working, so the calls it would judge are asked about: ");
+        print(&b, jsonget(m, "tools")->child
+                  ? Str("Not working, so its tools' calls fail and the calls it would "
+                        "judge are asked about: ")
+                  : Str("Not working, so the calls it would judge are asked about: "));
         print(&b, r->problem);
         dot = g->pal->bad;
     }
@@ -19024,16 +19090,22 @@ static void drawlog(Gui *g)
     drawdoc(g, a, g->logdoc, "##log", "Log");
 }
 
-// What a plugin judges and codes, as the Plugins pane says it, with what
-// a call costs it, on average.
-static Str plugwhat(Arena *a, PlugRow *cur)
+// What a plugin judges, codes and offers, as the Plugins pane says it,
+// with what a call costs it, on average.
+static Str plugwhat(Gui *g, Arena *a, PlugRow *cur)
 {
     Buf what(a, 256);
     b32 codes  = cur->state=="on" && cur->codec && cur->searches.len;
-    b32 judges = cur->all || cur->tools.len || !codes;
-    if (cur->state != "on") {
-        print(&what, cur->state=="off" ? Str("Off: it judges no calls.")
-                                       : Str("Not working: the calls it would judge are asked about."));
+    b32 offers = cur->state=="on" && cur->tooling && cur->ptools.len;
+    b32 judges = cur->all || cur->tools.len || (!codes && !offers);
+    b32 tools  = jsonget(cfgplugof(g, cur->name), "tools")->child != 0;
+    if (cur->state == "off") {
+        print(&what, tools ? Str("Off: it offers no tools and judges no calls.")
+                           : Str("Off: it judges no calls."));
+    } else if (cur->state != "on") {
+        print(&what, tools ? Str("Not working: its tools' calls fail, and the calls it "
+                                 "would judge are asked about.")
+                           : Str("Not working: the calls it would judge are asked about."));
     } else if (cur->all) {
         print(&what, "Judges every tool's calls");
     } else if (cur->tools.len) {
@@ -19064,6 +19136,18 @@ static Str plugwhat(Arena *a, PlugRow *cur)
         print(&what, cur->codedfailed);
         print(&what, " failed");
     }
+    if (offers) {
+        print(&what, what.len ? Str(" \xc2\xb7 Offers tools (") : Str("Offers tools ("));
+        for (iz i = 0; i < cur->ptools.len; i++) {
+            print(&what, i ? Str(", ") : Str{});
+            print(&what, cur->ptools[i]);
+        }
+        print(&what, ") \xc2\xb7 ");
+        print(&what, cur->tooled);
+        print(&what, cur->tooled==1 ? Str(" call, ") : Str(" calls, "));
+        print(&what, cur->toolfailed);
+        print(&what, " failed");
+    }
     if (cur->state=="on" && cur->ran>0) {
         // What a call costs on the engine's machine, to set fuel by
         print(&what, " \xc2\xb7 ");
@@ -19089,9 +19173,10 @@ static void drawplugins(Gui *g)
                                       ? Str("Reading\xe2\x80\xa6") : p->err;
     if (!note.len && !p->rows.len) {
         note = "No plugins. A plugin is a WebAssembly module that judges the "
-               "agent's tool calls: one put in the plugins folder beside your "
-               "prospero.ini shows in Settings, Plugins, to be set up there. "
-               "Help, Configuration, says more.";
+               "agent's tool calls, offers it tools, or adds a kind of web "
+               "search: one put in the plugins folder beside your prospero.ini "
+               "shows in Settings, Plugins, to be set up there. Help, "
+               "Configuration, says more.";
     }
     if (note.len) {
         ImGui::PushTextWrapPos(0);
@@ -19129,13 +19214,28 @@ static void drawplugins(Gui *g)
     }
     ImGui::Separator();
 
-    Str what = plugwhat(&a, cur);
+    Str what = plugwhat(g, &a, cur);
 
     // What it does besides judging, and what its call waits for
     Buf more(&a, 256);
     for (iz i = 0; cur->state=="on" && i<cur->uses.len; i++) {
         print(&more, i ? Str(" and ") : Str("Uses "));
-        print(&more, cur->uses[i]);
+        print(&more, cur->uses[i]=="http" ? Str("the network") : cur->uses[i]);
+    }
+    if (cur->state=="on" && cur->tooling && (cur->running || cur->queued || cur->workers)) {
+        print(&more, more.len ? Str(" \xc2\xb7 Tool calls: ") : Str("Tool calls: "));
+        if (cur->running) {
+            print(&more, cur->running);
+            print(&more, " running, ");
+        } else {
+            print(&more, "none running, ");
+        }
+        if (cur->queued) {
+            print(&more, cur->queued);
+            print(&more, " waiting for a worker, ");
+        }
+        print(&more, cur->workers);
+        print(&more, cur->workers==1 ? Str(" worker") : Str(" workers"));
     }
     if (cur->state=="on" && cur->records) {
         print(&more, more.len ? Str(" \xc2\xb7 Records: ") : Str("Records: "));
@@ -19154,6 +19254,7 @@ static void drawplugins(Gui *g)
     if (cur->state=="on" && cur->waiting.len) {
         print(&more, more.len ? Str(" \xc2\xb7 ") : Str{});
         print(&more, cur->waiting=="file" ? Str("Its call waits on a file")
+                   : cur->waiting=="http" ? Str("Its call waits on the network")
                                           : Str("Its call sleeps"));
     }
 

@@ -1,8 +1,8 @@
 # Prospero plugins
 
 A plugin is a WebAssembly module that Prospero runs in a sandbox:
-[prospero.h](prospero.h) is its ABI, and [examples](examples) has three
-(`nogrep`, `audit`, `brave`). This directory is also a small CMake
+[prospero.h](prospero.h) is its ABI, and [examples](examples) has four
+(`nogrep`, `audit`, `brave`, `github`). This directory is also a small CMake
 project for building plugins, which configures nothing of Prospero
 itself, so a plugin's own project can fetch it rather than copy the
 header.
@@ -110,18 +110,18 @@ module, and stops with a hint if not. To name them:
 
 ## Building the examples
 
-As a project of its own, this directory builds the three examples:
+As a project of its own, this directory builds the four examples:
 
     $ cmake -S plugins -B build
     $ cmake --build build
 
 `-DPROSPERO_PLUGIN_EXAMPLES=OFF` leaves them out. Fetched by another
 project, it builds them only if that option is on. Installing them puts
-all three into the plugins folder, each to be set up in Settings.
+all four into the plugins folder, each to be set up in Settings.
 
-All three work in this version of Prospero: `nogrep`; `audit`, which
+All four work in this version of Prospero: `nogrep`; `audit`, which
 writes `audit.jsonl` in its own folder, `plugins/data/audit` in the
-state directory; and `brave`, a codec that makes web searches into
+state directory; `brave`, a codec that makes web searches into
 requests to Brave's Search API and reads their results, while
 Prospero sends them, with the API key the plugin never sees. Set it
 up, turn it on, and name its search kind with the key:
@@ -129,3 +129,17 @@ up, turn it on, and name its search kind with the key:
     [web]
     search = brave
     key    = env:BRAVE_API_KEY
+
+And `github`, which offers the agent a tool, `github_issue`, that reads
+an issue or pull request with its comments through GitHub's API. Its
+requests go only to the hosts granted to it, and a token, which is
+optional, goes in as `{{token}}` where its requests name it, so the
+plugin never sees it either. Set it up, grant the host, and turn it
+on:
+
+    [plugin github]
+    hosts         = api.github.com
+    setting.token = env:GITHUB_TOKEN
+
+Without a token it reads public repositories, under GitHub's lower
+rate limit for anonymous requests.

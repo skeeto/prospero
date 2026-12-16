@@ -1163,6 +1163,179 @@ static void testcfgplugins(Test *t)
     }
 }
 
+// Plugins' tools, read from their manifests: a tool whose name a
+// command couldn't have, twice, or nameless is warned of at its
+// section; a tool one of the user's commands or an earlier plugin has
+// the name of goes to that, a plugin turned off offering none; a role's
+// tools may name them; [plugin] hosts and secret settings are judged
+// as they're written; config.get lists the tools, a secret hidden.
+static void testcfgplugtools(Test *t)
+{
+    Arena  a = t->perm;
+    CfgEnv v = newcfgenv(&a);
+    Str one = "{\"tools\": [{\"name\": \"t_echo\", \"readonly\": true,"
+              "\"description\": \"Echoes.\\u202e\", \"parameters\": {\"type\": \"object\"}},"
+              "{\"name\": \"t_fetch\"}, {\"name\": \"shell\"}, {\"name\": \"t_echo\"},"
+              "{\"name\": \"mine\"}, {\"description\": \"none\"}],"
+              "\"settings\": {\"token\": {\"type\": \"secret\", \"default\": \"no\"},"
+              "\"key\": {\"type\": \"secret\"}, \"file\": {\"type\": \"secret\"},"
+              "\"gone\": {\"type\": \"secret\"}, \"plain\": {\"type\": \"string\"}}}";
+    Str two = "{\"tools\": [{\"name\": \"t_fetch\"}, {\"name\": \"t_two\"}]}";
+    Str off = "{\"tools\": [{\"name\": \"t_off\"}, {\"name\": \"t_two\"}]}";
+    os_mkdirs(v.os, a, "/c/plugins");
+    os_write(v.os, v.scratch, "/c/plugins/one.wasm", wasmwith(&a, one, 0));
+    os_write(v.os, v.scratch, "/c/plugins/two.wasm", wasmwith(&a, two, 0));
+    os_write(v.os, v.scratch, "/c/plugins/off.wasm", wasmwith(&a, off, 0));
+    os_write(v.os, v.scratch, "/c/plugins/f.wasm",
+             wasmwith(&a, "{\"tools\": [{\"name\": \"t_found\"}]}", 0));
+    os_write(v.os, a, "/c/tok", "file-secret-1\n");
+    addenv(v.os, &a, "PLUG_KEY=env-secret-1");
+    os_write(v.os, a, "/c/prospero.ini",
+        "[command mine]\n"
+        "usage = mine <x>\n"
+        "[plugin off]\n"
+        "enabled = false\n"
+        "[plugin one]\n"                                      // 5
+        "hosts = api.example.com; *.cdn.example; bad host; http://[::1]:8080\n"
+        "tool_timeout = 30\n"
+        "setting.token = hunter2hunter2\n"
+        "setting.key = env:PLUG_KEY\n"
+        "setting.file = file:/c/tok\n"                        // 10
+        "setting.gone = file:/c/missing\n"
+        "setting.plain = env:PLUG_KEY\n"
+        "[plugin two]\n"
+        "hosts = *.com\n"
+        "[role r]\n"                                          // 15
+        "tools = read t_echo -t_two t_found nosuch\n");
+    Config *c = newconfig(v.os, &a, v.scratch, "/c/prospero.ini", 0);
+
+    Buf got(&a, 512);
+    for (iz i = 0; i < c->plugs.len; i++) {
+        CfgPlug *p = &c->plugs[i];
+        for (iz j = 0; j < p->tools.len; j++) {
+            CfgPlugTool *pt = &p->tools[j];
+            print(&got, p->name);
+            print(&got, ":");
+            print(&got, pt->name);
+            print(&got, "|");
+            print(&got, pt->desc);
+            print(&got, "|");
+            print(&got, pt->params);
+            print(&got, pt->ro ? Str("|ro\n") : Str("\n"));
+        }
+    }
+    expect(t, "tools.read", finish(&got),
+           "off:t_off||\n"
+           "off:t_two||\n"
+           "one:t_echo|Echoes.|{\"type\": \"object\"}|ro\n"
+           "one:t_fetch||\n"
+           "one:mine||\n"
+           "two:t_fetch||\n"
+           "two:t_two||\n"
+           "f:t_found||\n");
+    Arena     x  = v.scratch;
+    CfgToolOf k  = cfgtoolof(c, x, "t_fetch");
+    expect(t, "tools.first", k.plug ? k.plug->name : Str("(none)"), "one");
+    expect(t, "tools.also", k.also ? k.also->name : Str("(none)"), "two");
+    k = cfgtoolof(c, x, "t_two");
+    expect(t, "tools.off", k.plug ? concat(&a, k.plug->name, k.also ? Str("+") : Str(""))
+                                  : Str("(none)"), "two");
+    expect(t, "tools.offonly", istr(&a, cfgtoolof(c, x, "t_off").plug != 0), "0");
+    expect(t, "tools.command", istr(&a, cfgtoolof(c, x, "mine").plug != 0), "0");
+    expect(t, "tools.found", istr(&a, cfgtoolof(c, x, "t_found").plug != 0), "0");
+    expect(t, "tools.ro", istr(&a, cfgtoolof(c, x, "t_echo").tool->ro), "1");
+
+    Str diags = inidiags(&a, c->ini);
+    Str want[] = {
+        "/c/prospero.ini:5:1: warning: its manifest offers the tool shell, which is "
+        "ignored: a built-in tool has this name",
+        "/c/prospero.ini:6:9: warning: a host that grants nothing, so it is ignored: "
+        "bad host; write a host name or IP address",
+        "/c/prospero.ini:8:17: warning: a plaintext secret: write env:NAME",
+        "/c/prospero.ini:11:16: warning: /c/missing cannot be read, or is empty",
+        "/c/prospero.ini:13:1: warning: its tool t_fetch is ignored, as the plugin one "
+        "before it offers one of that name",
+        "/c/prospero.ini:14:9: warning: a host that grants nothing, so it is ignored: *.com",
+        "/c/prospero.ini:16:9: warning: unknown value \"t_found\"",
+        "or one of your commands or your plugins' tools: mine, t_off, t_two, t_echo, t_fetch\n",
+    };
+    for (iz i = 0; i < countof(want); i++) {
+        expect(t, concat(&a, "tools.diag.", istr(&a, i)), istr(&a, find(diags, want[i]) >= 0),
+               "1");
+    }
+    iz ndiags = 0;
+    for (Str rest = diags; find(rest, ": warning: ") >= 0; ndiags++) {
+        rest = cuthead(rest, find(rest, ": warning: ") + 1);
+    }
+    expect(t, "tools.diag.count", istr(&a, ndiags), "7");
+    expect(t, "tools.diag.plain", istr(&a, find(diags, ":12:") >= 0), "0");
+    expect(t, "tools.diag.nosuch", istr(&a, find(diags, "\"nosuch\"") >= 0), "0");
+
+    // Secrets resolved, the user's own alone; their env names kept from
+    // commands; their files stamped
+    expect(t, "secret.literal", cfgplugsecret(c, &a, "one", "setting.token"), "hunter2hunter2");
+    expect(t, "secret.env", cfgplugsecret(c, &a, "one", "setting.key"), "env-secret-1");
+    expect(t, "secret.file", cfgplugsecret(c, &a, "one", "setting.file"), "file-secret-1");
+    expect(t, "secret.gone", istr(&a, cfgplugsecret(c, &a, "one", "setting.gone").data != 0), "0");
+    expect(t, "secret.unset", istr(&a, cfgplugsecret(c, &a, "two", "setting.token").data != 0),
+           "0");
+    expect(t, "secret.names", showlist(&a, cfgsecrets(c, &a)), "PLUG_KEY");
+    expect(t, "secret.stamped", showlist(&a, c->keys), "/c/tok|/c/missing");
+
+    // config.get: tools, and secrets hidden as other secrets are
+    Buf     out(&a, 1<<16);
+    JsonOut w = {&out};
+    putobject(&w);
+    putcfg(&w, c);
+    putend(&w);
+    Json *j = jsonparse(&a, finish(&out)).root;
+    Buf   listed(&a, 256);
+    for (Json *m = jsonget(j, "plugins")->child; m; m = m->next) {
+        for (Json *u = jsonget(m, "tools")->child; u; u = u->next) {
+            print(&listed, jsonstr(jsonget(m, "name")));
+            print(&listed, ":");
+            print(&listed, jsonstr(jsonget(u, "name")));
+            print(&listed, jsonint(jsonget(u, "readonly"), 0) ? Str("(ro) ") : Str(" "));
+        }
+    }
+    expect(t, "tools.listed", finish(&listed),
+           "off:t_off off:t_two one:t_echo(ro) one:t_fetch one:mine two:t_fetch two:t_two "
+           "f:t_found ");
+    Buf rows(&a, 256);
+    Arena y = v.scratch;
+    Buf   sec(&y, 1<<16);
+    JsonOut sw = {&sec};
+    putarray(&sw);
+    putcfgsection(&sw, c, "plugin", "one");
+    putend(&sw);
+    for (Json *r = jsonparse(&a, finish(&sec)).root->child; r; r = r->next) {
+        Str key = jsonstr(jsonget(r, "key"));
+        if (startswith(key, "setting.")) {
+            print(&rows, key);
+            print(&rows, "=");
+            print(&rows, jsonstr(jsonget(r, "value")));
+            print(&rows, jsonint(jsonget(r, "valid"), 0) ? Str(" ") : Str("(bad) "));
+        }
+    }
+    expect(t, "secret.rows", finish(&rows),
+           "setting.token=(hidden) setting.key=env:PLUG_KEY setting.file=file:/c/tok "
+           "setting.gone=file:/c/missing setting.plain=env:PLUG_KEY ");
+    cfgfree(c);
+
+    // A bad secret is an error; an unset one shows as empty
+    os_write(v.os, a, "/c/b.ini", "[plugin one]\nsetting.key = env:no such\n"
+                                  "setting.file = file:rel/tok\n");
+    c = newconfig(v.os, &a, v.scratch, "/c/b.ini", 0);
+    diags = inidiags(&a, c->ini);
+    expect(t, "secret.bad.env", istr(&a, find(diags, "/c/b.ini:2:15: error: expected env:NAME, "
+           "with NAME an environment variable") >= 0), "1");
+    expect(t, "secret.bad.file", istr(&a, find(diags, "/c/b.ini:3:16: error: expected "
+           "file:PATH, with PATH absolute or under ~") >= 0), "1");
+    expect(t, "secret.bad.value", istr(&a, cfgplugsecret(c, &a, "one", "setting.key").data != 0),
+           "0");
+    cfgfree(c);
+}
+
 // Plugins' search kinds, read from their manifests and offered by the
 // user's own sections alone: a kind no built-in service has, once, with
 // key alone of secrets, else warned of at its section; [web] search
@@ -3452,6 +3625,7 @@ static void test_config(Test *t)
     testcfgfirstkey(t);
     testcfgplugins(t);
     testcfgsearches(t);
+    testcfgplugtools(t);
     testcfgdelete(t);
     testcfgpoll(t);
     testcfgjson(t);

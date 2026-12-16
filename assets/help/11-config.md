@@ -225,8 +225,9 @@ and are asked to test their work, which a small model needs.
 
 A plugin is a WebAssembly module, named by a `[plugin NAME]` section of
 your own prospero.ini, that judges the agent's tool calls before they
-run, watches what the sessions do, or offers a web search service that
-`[web] search` may name (Web search). It may let a call run, refuse it
+run, watches what the sessions do, offers the agent tools of its own,
+or offers a web search service that `[web] search` may name (Web
+search). It may let a call run, refuse it
 with a reply the agent reads (as a hint to search an index instead of
 grepping a huge tree), ask you about it, or allow it, answering the
 asks the call raises (never for a path you denied or a configuration
@@ -246,6 +247,20 @@ up from its page, turned off until you turn it on; dropping a `.wasm`
 file on Settings puts it there. The settings its manifest declares are
 rows of its page, each described in its tooltip, with its default.
 
+A plugin's tools are offered to sessions as your commands are, as
+their roles allow, and run without asking: what you grant the plugin is
+their permission. Plan mode runs only those its manifest says only
+read. `tool_timeout` is how many seconds a call of one may take (120),
+and `hosts` names the hosts the plugin's requests may reach, separated
+by `;` (`*.DOMAIN` for subdomains, `http://` before one to allow plain
+http too). A setting its manifest declares a secret, such as a token,
+is set as `env:NAME`, `file:PATH` or the value, and the plugin never
+sees it: Prospero puts it in the requests that name it.
+
+    [plugin github]
+    hosts         = api.github.com
+    setting.token = env:GITHUB_TOKEN
+
 A plugin that fails, or takes longer than `timeout` seconds, asks about
 the call instead, and a call that takes too long is cancelled; one
 that can't load asks about every call it might judge, so `enabled = no`
@@ -254,8 +269,9 @@ record its manifest names, after the judgments waiting; past 1024
 waiting, they are dropped and counted. A plugin whose new
 module doesn't load keeps judging with the one it had, and says so;
 Reload loads its module again. View → Plugins shows each plugin's state
-and its log, what it judges, the searches it offers and its calls for
-them, what it uses, its records, and a button to show its folder, and
+and its log, what it judges, the searches and tools it offers and
+their calls, what it uses, its records, and a button to show its
+folder, and
 the agent's writes in the plugins folder ask, as
 writes to prospero.ini do. The plugin ABI and examples are in the
 source's `plugins` folder.

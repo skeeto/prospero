@@ -1116,6 +1116,14 @@ struct PlugRow {
     b32        codec;     // whether it codes them, and its codec calls
     i64        coded;
     i64        codedfailed;
+    b32        tooling;   // whether it runs tools: their names, and counts
+    Slice<Str> ptools;
+    i64        tooled;    //   calls answered, and failed
+    i64        toolfailed;
+    i64        running;   //   running now, waiting for a worker, workers
+    i64        queued;
+    i64        workers;
+    Slice<Str> hosts;     // the hosts its requests may reach
     i64        seq;       // its log's latest line
     Slice<Str> lines;     // "HH:MM:SS level text"
 };
@@ -7698,6 +7706,19 @@ static void onplugins(Gui *g, Json *j, b32 ok, Str err)
         r.codec       = cc->type == JSON_OBJECT;
         r.coded       = jsonint(jsonget(cc, "calls"), 0);
         r.codedfailed = jsonint(jsonget(cc, "failed"), 0);
+        Json *tl      = jsonget(k, "tools");
+        r.tooling     = tl->type == JSON_OBJECT;
+        for (Json *x = jsonget(tl, "names")->child; x; x = x->next) {
+            r.ptools = push(m, r.ptools, clone(m, jsonstr(x)));
+        }
+        r.tooled      = jsonint(jsonget(tl, "calls"), 0);
+        r.toolfailed  = jsonint(jsonget(tl, "failed"), 0);
+        r.running     = jsonint(jsonget(tl, "running"), 0);
+        r.queued      = jsonint(jsonget(tl, "queued"), 0);
+        r.workers     = jsonint(jsonget(tl, "workers"), 0);
+        for (Json *x = jsonget(k, "hosts")->child; x; x = x->next) {
+            r.hosts = push(m, r.hosts, clone(m, jsonstr(x)));
+        }
         r.seq     = jsonint(jsonget(k, "seq"), 0);
         Json *tc  = jsonget(k, "tool_calls");
         r.all     = tc->type != JSON_ARRAY;
@@ -24888,12 +24909,13 @@ static DriveOp termops[] = {
 
 // --plugins: the Plugins pane lists a plugin that judges calls, its log
 // lines, what it uses and its records, with a button to show its own
-// folder (not clicked), one that failed to load, with its problem, and
-// one that offers the web search kind [web] search names; the failed
-// one's Settings page says why too, and the search one's page says what
-// it offers; and the working one asks about a call, the ask card
-// answered (tests/gui.py's [plugin asker], [plugin bad] and [plugin
-// brave])
+// folder (not clicked), one that failed to load, with its problem, one
+// that offers the web search kind [web] search names, and one that
+// offers tools; the failed one's Settings page says why too, and the
+// search and tool ones' pages say what they offer; and the working one
+// asks about a call, the ask card answered, and about a call of the
+// tools one's, which then runs (tests/gui.py's [plugin asker], [plugin
+// bad], [plugin brave] and [plugin tools])
 static DriveOp pluginsops[] = {
     {OP_WAIT, W_ENGINE, 0, 0, 10000, ""},
     {OP_WAIT, W_CONFIG, 0, 0, 10000, ""},
@@ -24902,9 +24924,12 @@ static DriveOp pluginsops[] = {
     {OP_CHECK, CHK_PANECLOSED, 0, 0, 0, "Plugins"},
     SHOWPANE("Plugins"),
     {OP_WAIT, W_PLUGIN, 0, 0, 10000, "asker|on|testplug: initialized"},
-    {OP_WAIT, W_PLUGIN, 0, 0, 10000, "bad|failed|prospero.http_open"},
+    {OP_WAIT, W_PLUGIN, 0, 0, 10000, "bad|failed|prospero.agent_http_open"},
     {OP_WAIT, W_PLUGIN, 0, 0, 10000, "brave|on|"},
     {OP_WAIT, W_PLUGTEXT, 0, 0, 5000, "brave|Offers web search (brave) \xc2\xb7 0 calls, 0 failed"},
+    {OP_WAIT, W_PLUGIN, 0, 0, 10000, "tools|on|testtool: initialized as main"},
+    {OP_WAIT, W_PLUGTEXT, 0, 0, 5000, "tools|Offers tools (tt_echo, tt_fetch, tt_wait, "
+                                      "tt_fail, tt_trap) \xc2\xb7 0 calls, 0 failed"},
     {OP_WAIT, W_NAMED, 0, 0, 5000, "plugin bad"},
     {OP_CHECK, CHK_PLUGSEL, 0, 0, 0, "asker"},
     {OP_WAIT, W_NAMED, 0, 0, 5000, "plugin uses asker"},
@@ -24933,6 +24958,18 @@ static DriveOp pluginsops[] = {
     {OP_WAIT, W_NAMED, 0, 0, 5000, "plugin state brave"},
     {OP_WAIT, W_PLUGTEXT, 0, 0, 5000, "brave|It offers web search: Brave Search (brave, in use)"},
     {OP_SHOT, 0, 0, 0, 300, "plugins-search"},
+    // The tool one's page says what it offers, and where it may reach
+    {OP_SHOWPAGE, 0, 0, 0, 300, "plugin tools"},
+    {OP_MOVE, T_PAGEITEM, 0, 0, 100, "plugin tools"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_PAGE, 0, 0, 0, "plugin tools"},
+    {OP_WAIT, W_NAMED, 0, 0, 5000, "plugin state tools"},
+    {OP_WAIT, W_PLUGTEXT, 0, 0, 5000, "tools|It offers tools: tt_echo (reads only), tt_fetch, "
+                                      "tt_wait (reads only), tt_fail (reads only), "
+                                      "tt_trap (reads only)"},
+    {OP_WAIT, W_PLUGTEXT, 0, 0, 5000, "tools|It may reach example.com"},
+    {OP_SHOT, 0, 0, 0, 300, "plugins-tools"},
     // A call it asks about: the ask card, allowed, and the call runs
     {OP_NEWSESSION, 0, 0, 0, 0, ""},
     {OP_WAIT, W_SESSION, 0, 0, 10000, ""},
@@ -24946,6 +24983,17 @@ static DriveOp pluginsops[] = {
     {OP_UP, 0, 0, 0, 300, ""},
     {OP_WAIT, W_SAID, 0, 0, 10000, "Judged."},
     {OP_WAIT, W_PLUGIN, 0, 0, 10000, "asker|on|testplug: judging glob"},
+    // A plugin tool's call, which asker asks about too: allowed, it runs
+    {OP_PROMPT, 0, 0, 0, 100, "Use a plugin tool."},
+    {OP_WAIT, W_ASK, 0, 0, 10000, ""},
+    {OP_MARK, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_ASKKIND, 0, 0, 0, "plugin|testplug asks about tt_echo"},
+    {OP_MOVE, T_ALLOW, 0, 0, 200, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_WAIT, W_SAID, 0, 0, 10000, "Echoed."},
+    {OP_WAIT, W_PLUGIN, 0, 0, 10000, "tools|on|testtool: called tt_echo"},
+    {OP_SHOT, 0, 0, 0, 300, "plugins-tool"},
     // A module in the plugins folder that no section names: Settings
     // lists it, and its page sets it up, off (Settings is open already:
     // the shortcut brings it to the front)
@@ -29196,11 +29244,13 @@ static b32 drivewaitdone(Gui *g)
         Cut name = cut(g->ops[g->drivepc-1].text, '|');
         for (iz i = 0; i < g->plugs.rows.len; i++) {
             PlugRow *r = &g->plugs.rows[i];
-            if (r->name==name.head && find(plugwhat(&g->frame, r), name.tail)>=0) {
+            if (r->name==name.head && find(plugwhat(g, &g->frame, r), name.tail)>=0) {
                 return 1;
             }
         }
-        return find(plugoffers(g, &g->frame, name.head), name.tail) >= 0;
+        return find(plugoffers(g, &g->frame, name.head), name.tail)>=0 ||
+               find(plugtoolsline(g, &g->frame, name.head), name.tail)>=0 ||
+               find(plughostsline(g, &g->frame, name.head), name.tail)>=0;
     }
     case W_MCPSTATE: {
         u32 dot = 0;

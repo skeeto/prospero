@@ -1,0 +1,23 @@
+{
+  "name": "github",
+  "version": "0.1",
+  "description": "Reads GitHub issues and pull requests, with their comments.",
+  "settings": {
+    "token": {
+      "type": "secret",
+      "description": "A GitHub token, optional: it reaches private repositories, under a higher rate limit. A fine-grained one needs only read access to issues and pull requests."
+    }
+  },
+  "tools": [
+    {"name": "github_issue", "readonly": true,
+     "description": "Read a GitHub issue or pull request: its title, state, author, labels, description and first 30 comments.",
+     "parameters": {"type": "object",
+                    "properties": {"repo": {"type": "string",
+                                            "description": "The repository, as owner/name"},
+                                   "number": {"type": "integer",
+                                              "description": "The issue's or pull request's number"},
+                                   "comments": {"type": "boolean",
+                                                "description": "Whether to read its comments too (the default)"}},
+                    "required": ["repo", "number"]}}
+  ]
+}

@@ -1,0 +1,43 @@
+{
+  "name": "testtool",
+  "version": "1",
+  "description": "A plugin for Prospero's tests, which offers tools.",
+  "settings": {
+    "token": {
+      "type": "secret",
+      "description": "A secret its requests may name as {{token}}."
+    },
+    "mode": {
+      "type": "enum",
+      "choices": ["", "workerfail", "initfail"],
+      "default": "",
+      "description": "workerfail: its workers decline in prospero_init; initfail: all do."
+    }
+  },
+  "tools": [
+    {"name": "tt_echo", "readonly": true,
+     "description": "Replies with its arguments and the instance it ran in.",
+     "parameters": {"type": "object",
+                    "properties": {"text": {"type": "string"}}}},
+    {"name": "tt_fetch",
+     "description": "Fetches a URL, replying with its status, head and body.",
+     "parameters": {"type": "object",
+                    "properties": {"url": {"type": "string"},
+                                   "method": {"type": "string"},
+                                   "body": {"type": "string"},
+                                   "header": {"type": "string",
+                                              "description": "x-token's value"},
+                                   "timeout": {"type": "integer"},
+                                   "keep": {"type": "integer",
+                                            "description": "bytes of body to reply with"}},
+                    "required": ["url"]}},
+    {"name": "tt_wait", "readonly": true,
+     "description": "Waits ms milliseconds.",
+     "parameters": {"type": "object",
+                    "properties": {"ms": {"type": "integer"}}}},
+    {"name": "tt_fail", "readonly": true,
+     "description": "Fails, saying so."},
+    {"name": "tt_trap", "readonly": true,
+     "description": "Traps."}
+  ]
+}

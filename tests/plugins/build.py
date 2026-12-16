@@ -34,9 +34,11 @@ def build(src, out, *flags):
     subprocess.run(cmd, check=True)
 
 build(here / "testplug.c", here / "testplug.wasm")
+build(here / "testtool.c", here / "testtool.wasm")
 build(examples / "nogrep.c", here / "nogrep.wasm")
 build(examples / "audit.c", here / "audit.wasm")
 build(examples / "brave.c", here / "brave.wasm")
-for macro in ["HTTP", "WRONGSIG", "UNKNOWN"]:
+build(examples / "github.c", here / "github.wasm")
+for macro in ["AGENT", "WRONGSIG", "UNKNOWN"]:
     build(here / "refused.c", here / f"refused-{macro.lower()}.wasm",
           f"-D{macro}=1", "-Wl,--export=prospero_on_tool_call")

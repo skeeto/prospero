@@ -14,8 +14,11 @@ static u8 pt_testplug[] = {
 static u8 pt_nogrep[] = {
     #embed "../../tests/plugins/nogrep.wasm"
 };
-static u8 pt_http[] = {
-    #embed "../../tests/plugins/refused-http.wasm"
+static u8 pt_agent[] = {
+    #embed "../../tests/plugins/refused-agent.wasm"
+};
+static u8 pt_testtool[] = {
+    #embed "../../tests/plugins/testtool.wasm"
 };
 static u8 pt_wrongsig[] = {
     #embed "../../tests/plugins/refused-wrongsig.wasm"
@@ -47,12 +50,14 @@ struct PtSeen {
     i64    serial  = {};
     i32    code    = {};
     Str    body    = {};
+    b32    late    = {};
 };
 
 static void ptdone(void *ctx, Plugin *, PlugJob *j, PlugResult *r)
 {
     PtSeen *s = (PtSeen *)ctx;
     s->n++;
+    s->late    = r->late;
     s->verdict = r->verdict;
     s->reply   = clone(s->a, r->reply);
     s->why     = clone(s->a, r->why);
@@ -187,9 +192,321 @@ static void testplugunits(Test *t)
     }
 }
 
+// testtool loaded, with the secret token, the hosts it may reach, and a
+// mailbox for its requests' records.
+static Plugin *pttool(Os *os, Arena *a, Arena scratch, PlugNet *net, Str mode, Str token)
+{
+    os_write(os, scratch, "/p/x.wasm", {pt_testtool, countof(pt_testtool)});
+    Plugin  *p = plugnew(os, "x");
+    Str      names[]  = {"token"};
+    Str      values[] = {token};
+    Str      hosts[]  = {"api.example.com", "http://localhost:8080"};
+    PlugConf c = {};
+    c.path         = "/p/x.wasm";
+    c.config       = concat(&scratch, concat(&scratch, "{\"mode\":\"", mode), "\"}");
+    c.datadir      = ptpath(&scratch, "/p/x");
+    c.logpath      = "/p/x.log";
+    c.fuel         = 10000000;
+    c.timeout      = 10*PLUG_TICKS;
+    c.tooltimeout  = 120*PLUG_TICKS;
+    c.memory       = (i64)256 << 20;
+    c.enabled      = 1;
+    c.hosts        = {hosts, 2, 2};
+    c.secretnames  = {names, 1, 1};
+    c.secretvalues = {values, 1, 1};
+    plugconfigure(p, scratch, &c);
+    plugload(p, scratch);
+    net->mbox = newmailbox(a, 1<<20, 0, 0);
+    p->net    = net;
+    return p;
+}
+
+// A tool call's input, as the engine makes it (pluginput).
+static Str pttoolin(Arena *a, Str name, Str args)
+{
+    Buf     b(a, 256 + 2*args.len);
+    JsonOut w = {&b};
+    putobject(&w);
+    putstrkey(&w, "sid", "s1");
+    putstrkey(&w, "call", "c1");
+    putstrkey(&w, "name", name);
+    putstrkey(&w, "args", args);
+    putkey(&w, "input");
+    putraw(&w, args);
+    putstrkey(&w, "cwd", "/w");
+    putkey(&w, "attended");
+    putbool(&w, 1);
+    putend(&w);
+    return finish(&b);
+}
+
+// Steps while it has work now, the records of its requests delivered
+// before each: how many it took.
+static i32 ptrunnet(Plugin *p, Arena scratch, PtSeen *s, PlugNet *net, i32 max = 1000)
+{
+    i32 n = 0;
+    for (; n < max; n++) {
+        Mail m = mailtake(net->mbox);
+        for (Record r = mailnext(&m); r.ok; r = mailnext(&m)) {
+            plughttprecord(p, scratch, r.type, r.id, r.data);
+        }
+        i64 due = plugdue(p);
+        if (due<0 || due>os_ticks(p->os)) {
+            break;
+        }
+        plugstep(p, scratch, os_ticks(p->os), ptdone, s);
+    }
+    return n;
+}
+
+static Str ptfetch(Plugin *p, Arena *a, Arena scratch, PlugNet *net, Str args, i64 serial)
+{
+    PtSeen seen = {a};
+    plugsubmit(p, PJ_TOOL, pttoolin(&scratch, "tt_fetch", args), 0, "s1", serial);
+    ptrunnet(p, scratch, &seen, net);
+    if (!seen.n) {
+        return "(no result)";
+    }
+    return seen.body.len ? seen.body : seen.reply;  // as the engine takes it
+}
+
+// Tool calls: each in a worker, as many at once as there are workers,
+// and their requests, with the secret put in and taken out
+static void testplugtools(Test *t)
+{
+    Arena  perm = t->perm;  // none of it kept past these tests
+    Arena *a    = &perm;
+    Arena  x    = carve(a, 4<<20);  // scratch, apart from results in a
+    Str    tok  = "s3cr3t-t0ken-value";
+
+    // A call runs in a worker, initialized as one, kept for the next
+    // call, and let go once idle for a minute
+    {
+        Os     *os   = newos(a, 1<<20);
+        PlugNet net  = {};
+        Plugin *p    = pttool(os, a, x, &net, "", tok);
+        PtSeen  seen = {a};
+        ptrunnet(p, x, &seen, &net);
+        expect(t, "tool.main", istr(a, p->slots[0].ready), "1");
+        expect(t, "tool.noworker", istr(a, p->slots[1].inst!=0), "0");
+        expect(t, "tool.has", istr(a, p->hastool), "1");
+        plugsubmit(p, PJ_TOOL, pttoolin(a, "tt_echo", "{\"text\":\"hi\"}"), 0, "s1", 1);
+        ptrunnet(p, x, &seen, &net);
+        expect(t, "tool.echo", seen.reply, "tt_echo worker: {\"text\":\"hi\"}");
+        expect(t, "tool.code", istr(a, seen.code), "0");
+        expect(t, "tool.why", seen.why, "");
+        expect(t, "tool.serial", istr(a, seen.serial), "1");
+        expect(t, "tool.worker", istr(a, p->slots[1].ready), "1");
+        expect(t, "tool.roles", concat(a, ptlogged(a, p, "testtool: initialized as main"),
+                                       ptlogged(a, p, "testtool: initialized as worker")), "11");
+        expect(t, "tool.ready", ptlogged(a, p, "a worker for tool calls is ready"), "1");
+        plugsubmit(p, PJ_TOOL, pttoolin(a, "tt_echo", "{}"), 0, "s1", 2);
+        ptrunnet(p, x, &seen, &net);
+        expect(t, "tool.reused", istr(a, ptcount(p, "testtool: initialized as worker")), "1");
+        expect(t, "tool.second", istr(a, p->slots[2].inst!=0), "0");
+
+        plugsubmit(p, PJ_TOOL, pttoolin(a, "tt_fail", "{}"), 0, "s1", 3);
+        ptrunnet(p, x, &seen, &net);
+        expect(t, "tool.fail", concat(a, concat(a, istr(a, seen.code), "|"), seen.reply),
+               "1|tt_fail failed, as asked");
+        expect(t, "tool.counts", concat(a, concat(a, istr(a, p->tooled), "|"),
+                                        istr(a, p->toolfailed)), "3|1");
+
+        // A trap fails the call and discards its worker alone
+        plugsubmit(p, PJ_TOOL, pttoolin(a, "tt_trap", "{}"), 0, "s1", 4);
+        ptrunnet(p, x, &seen, &net);
+        expect(t, "trap.why", istr(a, startswith(seen.why, "it trapped")), "1");
+        expect(t, "trap.logged", ptlogged(a, p, "a tool call failed: it trapped"), "1");
+        expect(t, "trap.on", istr(a, p->state), istr(a, PLUGIN_ON));
+        expect(t, "trap.main", istr(a, p->slots[0].inst!=0), "1");
+        expect(t, "trap.worker", istr(a, p->slots[1].inst!=0), "0");
+        plugsubmit(p, PJ_TOOL, pttoolin(a, "tt_echo", "{}"), 0, "s1", 5);
+        ptrunnet(p, x, &seen, &net);
+        expect(t, "trap.after", seen.reply, "tt_echo worker: {}");
+
+        os->now += PLUG_IDLE;
+        ptrunnet(p, x, &seen, &net);
+        expect(t, "idle.gone", istr(a, p->slots[1].inst!=0), "0");
+        expect(t, "idle.logged", ptlogged(a, p, "a worker idle for a minute is let go"), "1");
+        expect(t, "idle.main", istr(a, p->slots[0].inst!=0), "1");
+        plugunload(p, x, ptdone, &seen);
+        plugfree(p);
+    }
+
+    // Calls at once run at once, a worker each, and the rest wait for
+    // one; a call forgotten is cancelled, one past its deadline fails
+    {
+        Os     *os   = newos(a, 1<<20);
+        PlugNet net  = {};
+        Plugin *p    = pttool(os, a, x, &net, "", tok);
+        PtSeen  seen = {a};
+        for (i32 i = 1; i <= PLUG_WORKERS+1; i++) {
+            plugsubmit(p, PJ_TOOL, pttoolin(a, "tt_wait", "{\"ms\":1000}"), 0, "s1", i);
+        }
+        ptrunnet(p, x, &seen, &net);
+        i32 asleep = 0;
+        for (i32 i = 1; i < PLUG_SLOTS; i++) {
+            asleep += p->slots[i].wait.kind == PW_SLEEP;
+        }
+        expect(t, "many.atonce", istr(a, asleep), istr(a, PLUG_WORKERS));
+        expect(t, "many.queued", istr(a, p->ntjobs), "1");
+        expect(t, "many.none", istr(a, seen.n), "0");
+        os->now += PLUG_TICKS;
+        ptrunnet(p, x, &seen, &net);
+        expect(t, "many.first", istr(a, seen.n), istr(a, PLUG_WORKERS));
+        expect(t, "many.reply", seen.reply, "waited: 0");
+        os->now += PLUG_TICKS;
+        ptrunnet(p, x, &seen, &net);
+        expect(t, "many.all", istr(a, seen.n), istr(a, PLUG_WORKERS+1));
+
+        i32 n = seen.n;
+        plugsubmit(p, PJ_TOOL, pttoolin(a, "tt_wait", "{\"ms\":60000}"), 0, "s1", 20);
+        ptrunnet(p, x, &seen, &net);
+        plugforget(p, "s1", 20);
+        ptrunnet(p, x, &seen, &net);
+        expect(t, "forget.logged",
+               ptlogged(a, p, "a tool call is no longer wanted, so it is cancelled"), "1");
+        expect(t, "forget.none", istr(a, seen.n - n), "0");
+        expect(t, "forget.idle", istr(a, p->slots[1].phase), istr(a, PH_NONE));
+
+        plugsubmit(p, PJ_TOOL, pttoolin(a, "tt_wait", "{\"ms\":60000}"),
+                   os_ticks(os) + PLUG_TICKS, "s1", 21);
+        ptrunnet(p, x, &seen, &net);
+        os->now += PLUG_TICKS;
+        ptrunnet(p, x, &seen, &net);
+        expect(t, "late.why", seen.why, "it didn't answer in time");
+        expect(t, "late.late", istr(a, seen.late), "1");
+        expect(t, "late.logged", ptlogged(a, p, "a tool call took too long, so it is cancelled"),
+               "1");
+
+        // Unloading fails the calls running and those waiting
+        for (i32 i = 30; i <= 30+PLUG_WORKERS; i++) {
+            plugsubmit(p, PJ_TOOL, pttoolin(a, "tt_wait", "{\"ms\":60000}"), 0, "s1", i);
+        }
+        ptrunnet(p, x, &seen, &net);
+        n = seen.n;
+        plugunload(p, x, ptdone, &seen);
+        expect(t, "unload.tools", istr(a, seen.n - n), istr(a, PLUG_WORKERS+1));
+        expect(t, "unload.why", seen.why, "the plugin was unloaded");
+        expect(t, "unload.workers", istr(a, p->slots[1].inst!=0), "0");
+        plugfree(p);
+    }
+
+    // A worker that declines fails its call, and the plugin goes on
+    {
+        Os     *os   = newos(a, 1<<20);
+        PlugNet net  = {};
+        Plugin *p    = pttool(os, a, x, &net, "workerfail", tok);
+        PtSeen  seen = {a};
+        plugsubmit(p, PJ_TOOL, pttoolin(a, "tt_echo", "{}"), 0, "s1", 1);
+        ptrunnet(p, x, &seen, &net);
+        expect(t, "decline.why", seen.why, "its prospero_init declined as a worker: "
+               "testtool declines as a worker, as asked");
+        expect(t, "decline.on", istr(a, p->state), istr(a, PLUGIN_ON));
+        expect(t, "decline.main", istr(a, p->slots[0].ready), "1");
+        expect(t, "decline.gone", istr(a, p->slots[1].inst!=0), "0");
+        plugfree(p);
+    }
+
+    // HTTP: requests go where its hosts reach, the secret put in, and
+    // taken out of the response
+    {
+        Os     *os  = newos(a, 1<<20);
+        PlugNet net = {};
+        Plugin *p   = pttool(os, a, x, &net, "", tok);
+        vroute(os, "https://api.example.com/v1/x?k=s3cr3t-t0ken-value", 200,
+               "Content-Type: text/plain\r\nX-Echo: s3cr3t-t0ken-value\r\nX-Echo: two\r\n",
+               "hello s3cr3t-t0ken-value world");
+        vroute(os, "http://localhost:8080/ping", 204, "", "");
+        expect(t, "http.get", ptfetch(p, a, x, &net,
+               "{\"url\":\"https://api.example.com/v1/x?k={{token}}\","
+               "\"header\":\"Bearer {{token}}\"}", 1),
+               "200\n{\"content-type\":\"text/plain\",\"x-echo\":\"[secret], two\"}\n"
+               "hello [secret] world");
+        expect(t, "http.sent.token",
+               istr(a, find(os->request, "x-token: Bearer s3cr3t-t0ken-value\r\n")>=0), "1");
+        expect(t, "http.sent.identity",
+               istr(a, find(os->request, "Accept-Encoding: identity\r\n")>=0), "1");
+        expect(t, "http.sent.agent", istr(a, find(os->request, "User-Agent: prospero/")>=0), "1");
+        expect(t, "http.closed", istr(a, p->slots[1].http[0].id), "0");
+        expect(t, "http.plain", ptfetch(p, a, x, &net,
+               "{\"url\":\"http://localhost:8080/ping\"}", 2), "204\n{}\n");
+        expect(t, "http.denied", ptfetch(p, a, x, &net,
+               "{\"url\":\"https://example.org/\"}", 3), "error -4");
+        expect(t, "http.denied.logged", ptlogged(a, p, "http_open refused a request that goes "
+               "to https://example.org, which its [plugin] hosts doesn't grant"), "1");
+        expect(t, "http.nossl", ptfetch(p, a, x, &net,
+               "{\"url\":\"http://api.example.com/\"}", 4), "error -4");
+        expect(t, "http.unknown", ptfetch(p, a, x, &net,
+               "{\"url\":\"https://api.example.com/\",\"header\":\"{{nope}}\"}", 5), "error -6");
+        expect(t, "http.failed", ptfetch(p, a, x, &net,
+               "{\"url\":\"https://api.example.com/none\"}", 6), "error -8");
+        expect(t, "http.failed.logged", ptlogged(a, p, "http_open: GET "
+               "https://api.example.com/none failed: not supported in tests"), "1");
+        expect(t, "http.uses", ptstatus(a, p, "/uses"), "[\"sleep\",\"http\"]");
+        expect(t, "http.hosts", ptstatus(a, p, "/hosts"),
+               "[\"api.example.com\",\"http://localhost:8080\"]");
+        expect(t, "http.secrets", ptstatus(a, p, "/secrets"), "[\"token\"]");
+        expect(t, "http.tools", ptstatus(a, p, "/tools"),
+               "{\"names\":[\"tt_echo\",\"tt_fetch\",\"tt_wait\",\"tt_fail\",\"tt_trap\"],"
+               "\"calls\":6,\"failed\":0,\"running\":0,\"queued\":0,\"workers\":1}");
+        expect(t, "http.leak", ptlogged(a, p, tok), "0");
+        plugfree(p);
+
+        // An unset secret is refused where a request names it
+        p = pttool(os, a, x, &net, "", "");
+        expect(t, "http.unset", ptfetch(p, a, x, &net,
+               "{\"url\":\"https://api.example.com/\",\"header\":\"{{token}}\"}", 1), "error -4");
+        expect(t, "http.unset.logged", ptlogged(a, p, "names {{token}}, a secret that isn't set"),
+               "1");
+        expect(t, "http.unset.status", ptstatus(a, p, "/secrets"), "[]");
+        plugfree(p);
+    }
+
+    // A body's secret is found though split between its records, and a
+    // body held past PLUG_HTTPBUF unread is stopped
+    {
+        Os     *os  = newos(a, 1<<20);
+        PlugNet net = {};
+        Plugin *p   = pttool(os, a, x, &net, "", tok);
+        PlugHttp *h = &p->slots[1].http[0];
+        h->id     = (u64)1<<62 | 99;
+        h->region = os_reserve(os, PLUG_HTTPHEAD + PLUG_HTTPBUF + 4096);
+        h->buf    = (u8 *)h->region->base + PLUG_HTTPHEAD;
+        i32 ok    = 200;
+        i32 done  = HTTP_OK;
+        plughttprecord(p, x, HTTP_HEAD, h->id, {(u8 *)&ok, 4});
+        plughttprecord(p, x, HTTP_BODY, h->id, "abc s3cr3t-t0");
+        expect(t, "split.held", istr(a, h->len - h->pend - h->off), "0");
+        plughttprecord(p, x, HTTP_BODY, h->id, "ken-value def");
+        plughttprecord(p, x, HTTP_DONE, h->id, {(u8 *)&done, 4});
+        expect(t, "split.body", Str{h->buf + h->off, h->len - h->pend - h->off},
+               "abc [secret] def");
+        expect(t, "split.ended", concat(a, istr(a, h->ended), istr(a, h->err)), "10");
+        plughttpclose(p, h);
+
+        h->id     = (u64)1<<62 | 100;
+        h->region = os_reserve(os, PLUG_HTTPHEAD + PLUG_HTTPBUF + 4096);
+        h->buf    = (u8 *)h->region->base + PLUG_HTTPHEAD;
+        plughttprecord(p, x, HTTP_HEAD, h->id, {(u8 *)&ok, 4});
+        plughttprecord(p, x, HTTP_BODY, h->id, "kept");
+        Str big = {h->buf, PLUG_HTTPBUF};  // its bytes aren't read
+        plughttprecord(p, x, HTTP_BODY, h->id, big);
+        expect(t, "over.ended", concat(a, istr(a, h->ended), istr(a, h->err)),
+               concat(a, "1", istr(a, PLUG_ELIMIT)));
+        expect(t, "over.kept", istr(a, h->len - h->pend - h->off), "0");
+        expect(t, "over.logged", ptlogged(a, p, "held more than 16 MB unread"), "1");
+        expect(t, "over.stray", istr(a, plughttprecord(p, x, HTTP_BODY, (u64)1<<62 | 7, "x")), "1");
+        expect(t, "over.other", istr(a, plughttprecord(p, x, HTTP_BODY, 7, "x")), "0");
+        plughttpclose(p, h);
+        plugfree(p);
+    }
+}
+
 static void test_plugin(Test *t)
 {
     testplugunits(t);
+    testplugtools(t);
     Arena  perm = t->perm;  // none of it kept past these tests
     Arena *a    = &perm;
     Arena  x    = carve(a, 2<<20);  // scratch, apart from results in a
@@ -235,8 +552,8 @@ static void test_plugin(Test *t)
                istr(a, startswith(p->problem, "its module isn't valid WebAssembly")), "1");
         plugfree(p);
 
-        p = ptload(os, x, Str{pt_http, countof(pt_http)}, "{}");
-        expect(t, "load.http", p->problem, "it imports prospero.http_open, which this "
+        p = ptload(os, x, Str{pt_agent, countof(pt_agent)}, "{}");
+        expect(t, "load.agent", p->problem, "it imports prospero.agent_http_open, which this "
                "version of Prospero doesn't provide yet");
         plugfree(p);
         p = ptload(os, x, Str{pt_wrongsig, countof(pt_wrongsig)}, "{}");
@@ -279,7 +596,7 @@ static void test_plugin(Test *t)
             expect(t, "verdict.loaded", istr(a, p->state), istr(a, PLUGIN_ON));
             expect(t, "verdict.wants", istr(a, plugwants(p, "anything")), "1");
             ptrun(p, s, &seen);
-            expect(t, "verdict.ready", istr(a, p->ready), "1");
+            expect(t, "verdict.ready", istr(a, p->slots[0].ready), "1");
             expect(t, "verdict.init.logged", ptlogged(a, p, "testplug: initialized"), "1");
             plugsubmit(p, PJ_JUDGE, ptjudge(&s, "shell", "{\"command\":\"ls\"}", "/w"),
                        0, "s1", 3);
@@ -308,7 +625,7 @@ static void test_plugin(Test *t)
         expect(t, "initfail.problem", p->problem,
                "its prospero_init declined: testplug declines, as asked");
         expect(t, "initfail.job", istr(a, seen.verdict), istr(a, PLUG_ASK));
-        expect(t, "initfail.inst", istr(a, p->inst!=0), "0");
+        expect(t, "initfail.inst", istr(a, p->slots[0].inst!=0), "0");
         plugfree(p);
     }
 
@@ -334,7 +651,7 @@ static void test_plugin(Test *t)
         expect(t, "spin.steps", istr(a, steps), "3");
         expect(t, "spin.verdict", istr(a, seen.verdict), istr(a, PLUG_ASK));
         expect(t, "spin.why", seen.why, "it ran out of fuel (3 M, in 0.0 ms of computing)");
-        expect(t, "spin.discarded", istr(a, p->inst!=0), "0");
+        expect(t, "spin.discarded", istr(a, p->slots[0].inst!=0), "0");
         expect(t, "spin.state", istr(a, p->state), istr(a, PLUGIN_ON));
         expect(t, "spin.failed", istr(a, p->failed), "1");
 
@@ -398,7 +715,7 @@ static void test_plugin(Test *t)
         plugstep(p, x, os_ticks(os), ptdone, &seen);
         expect(t, "deadline.stopped", istr(a, seen.serial), "1");
         expect(t, "deadline.stopped.why", seen.why, "it didn't answer in time");
-        expect(t, "deadline.discarded", istr(a, p->inst!=0), "0");
+        expect(t, "deadline.discarded", istr(a, p->slots[0].inst!=0), "0");
         expect(t, "deadline.computed",
                ptlogged(a, p, "a call failed: it didn't return once cancelled"), "1");
         expect(t, "deadline.left", istr(a, p->njobs), "1");
@@ -525,14 +842,14 @@ static void test_plugin(Test *t)
         PtSeen  seen = {a};
         i64     now  = os_ticks(os);
         plugstep(p, x, now, ptdone, &seen);
-        expect(t, "sleep.init", istr(a, p->wait.kind), istr(a, PW_SLEEP));
+        expect(t, "sleep.init", istr(a, p->slots[0].wait.kind), istr(a, PW_SLEEP));
         expect(t, "sleep.due", istr(a, plugdue(p) - now), istr(a, PLUG_TICKS/10));
         expect(t, "sleep.status", ptstatus(a, p, "/waiting"), "\"sleep\"");
         plugstep(p, x, now, ptdone, &seen);
-        expect(t, "sleep.early", istr(a, p->ready), "0");
+        expect(t, "sleep.early", istr(a, p->slots[0].ready), "0");
         os->now += PLUG_TICKS/10;
         ptrun(p, x, &seen);
-        expect(t, "sleep.ready", istr(a, p->ready), "1");
+        expect(t, "sleep.ready", istr(a, p->slots[0].ready), "1");
         expect(t, "sleep.init.slept", ptlogged(a, p, "testplug: init slept, 0"), "1");
         expect(t, "sleep.uses", ptstatus(a, p, "/uses"), "[\"files\",\"sleep\"]");
         plugsubmit(p, PJ_JUDGE, ptjudge(a, "read", "{}", "/w"), 0, "s1", 1);
@@ -561,7 +878,7 @@ static void test_plugin(Test *t)
         plugsubmit(p, PJ_JUDGE, ptjudge(a, "read", "{}", "/w"), 0, "s1", 1);
         i64 now = os_ticks(os);
         plugstep(p, x, now, ptdone, &seen);
-        expect(t, "cancel.waits", istr(a, p->wait.kind), istr(a, PW_SLEEP));
+        expect(t, "cancel.waits", istr(a, p->slots[0].wait.kind), istr(a, PW_SLEEP));
         expect(t, "cancel.due", istr(a, plugdue(p) - now), istr(a, PLUG_TICKS));
         os->now += PLUG_TICKS;
         plugstep(p, x, os_ticks(os), ptdone, &seen);
@@ -570,14 +887,14 @@ static void test_plugin(Test *t)
         expect(t, "cancel.logged", ptlogged(a, p, "a call took too long, so it is cancelled"), "1");
         expect(t, "cancel.result", ptlogged(a, p, "testplug: sleep returned -10"), "1");
         expect(t, "cancel.after", ptlogged(a, p, "testplug: then sleep returned -10"), "1");
-        expect(t, "cancel.lives", istr(a, p->inst!=0), "1");
-        expect(t, "cancel.idle", istr(a, p->phase), istr(a, PH_NONE));
+        expect(t, "cancel.lives", istr(a, p->slots[0].inst!=0), "1");
+        expect(t, "cancel.idle", istr(a, p->slots[0].phase), istr(a, PH_NONE));
         expect(t, "cancel.once", istr(a, seen.n), "1");
 
         plugsubmit(p, PJ_JUDGE, ptjudge(a, "read", "{}", "/w"), 0, "s1", 2);
         plugstep(p, x, os_ticks(os), ptdone, &seen);
         expect(t, "cancel.reused", istr(a, ptcount(p, "testplug: initialized")), "1");
-        expect(t, "cancel.again", istr(a, p->wait.kind), istr(a, PW_SLEEP));
+        expect(t, "cancel.again", istr(a, p->slots[0].wait.kind), istr(a, PW_SLEEP));
         plugunload(p, x, ptdone, &seen);
         expect(t, "unload.cancelled",
                ptlogged(a, p, "unloading: the call running is cancelled"), "1");
@@ -805,8 +1122,8 @@ static void test_plugin(Test *t)
         steps = ptrun(p, x, &seen, 2*PLUG_RECORDS);
         expect(t, "rec.drained", istr(a, steps), istr(a, PLUG_RECORDS));
         plugrecord(p, EV_NOTE, "{\"ev\":\"note\"}");
-        plugrecinput(p);
-        expect(t, "rec.count", p->input, "{\"record\":{\"ev\":\"note\"},\"dropped\":5}");
+        plugrecinput(&p->slots[0]);
+        expect(t, "rec.count", p->slots[0].input, "{\"record\":{\"ev\":\"note\"},\"dropped\":5}");
 
         // Past the ring's bytes, dropped; its end never splits a record
         Str big[3] = {};
@@ -821,16 +1138,16 @@ static void test_plugin(Test *t)
         plugrecord(p, EV_NOTE, big[2]);
         expect(t, "rec.bytes", istr(a, p->rcount), "2");
         expect(t, "rec.bytes.dropped", istr(a, p->recsdropped), "6");
-        plugrecinput(p);
-        expect(t, "rec.first", p->input, concat(a, concat(a, "{\"record\":", big[0]),
+        plugrecinput(&p->slots[0]);
+        expect(t, "rec.first", p->slots[0].input, concat(a, concat(a, "{\"record\":", big[0]),
                                                  ",\"dropped\":0}"));
         plugrecord(p, EV_NOTE, big[2]);
         expect(t, "rec.wrapped", istr(a, p->rcount), "2");
-        plugrecinput(p);
-        expect(t, "rec.second", p->input, concat(a, concat(a, "{\"record\":", big[1]),
+        plugrecinput(&p->slots[0]);
+        expect(t, "rec.second", p->slots[0].input, concat(a, concat(a, "{\"record\":", big[1]),
                                                   ",\"dropped\":0}"));
-        plugrecinput(p);
-        expect(t, "rec.third", p->input, concat(a, concat(a, "{\"record\":", big[2]),
+        plugrecinput(&p->slots[0]);
+        expect(t, "rec.third", p->slots[0].input, concat(a, concat(a, "{\"record\":", big[2]),
                                                  ",\"dropped\":1}"));
 
         // A successor takes those waiting, with the counts
@@ -852,8 +1169,8 @@ static void test_plugin(Test *t)
         expect(t, "rec.succ.queued", istr(a, q->rcount), "2");
         expect(t, "rec.succ.got", istr(a, q->recsgot), istr(a, got));
         expect(t, "rec.succ.dropped", istr(a, q->recsdropped), "6");
-        plugrecinput(q);
-        expect(t, "rec.succ.first", q->input,
+        plugrecinput(&q->slots[0]);
+        expect(t, "rec.succ.first", q->slots[0].input,
                "{\"record\":{\"ev\":\"note\",\"n\":1},\"dropped\":0}");
         plugfree(q);
     }
@@ -944,7 +1261,7 @@ static void test_plugin(Test *t)
                    "\"query\":\"zig arenas & more\",\"max\":50}", 0, "web", 1);
         ptrun(p, x, &seen);
         Str        key[] = {"key"};
-        WebCodecReq q = webcodecreq(a, x, seen.reply, seen.body,
+        WebPlugReq q = webcodecreq(a, x, seen.reply, seen.body,
                                     "https://api.search.brave.com", {key, 1, 1});
         expect(t, "brave.req.err", webshow(q.err), "(null)");
         expect(t, "brave.req.url", q.url, "https://api.search.brave.com/res/v1/web/search"

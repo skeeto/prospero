@@ -107,6 +107,16 @@ enum : i64 {
     PLUG_LISTMAX   = 16384,     // entries fs_list gives
     PLUG_RECRING   = 8 << 20,   // bytes of records waiting
     PLUG_RECORDS   = 1024,      // and records
+    PLUG_WORKERS   = sizeof(void *)==8 ? 4 : 1,  // instances for tool calls
+    PLUG_SLOTS     = 1 + PLUG_WORKERS,
+    PLUG_TOOLS     = 64,        // plugins' tools one session offers
+    PLUG_IDLE      = 60 * 1000000,  // os_ticks a worker idles before it goes
+    PLUG_HANDLES   = 8,         // HTTP handles a call may have open
+    PLUG_HTTPREQ   = 1 << 20,   // an http_open request's JSON, at most
+    PLUG_HTTPHEAD  = 1 << 20,   // a handle's room for its request's line and head
+    PLUG_HTTPBUF   = 16 << 20,  // a response's body held unread, at most
+    PLUG_CONNECTMS = 15000,     // a request's time to connect
+    PLUG_SECRETS   = 32,        // secret settings, at most
 };
 
 // Configuration, as the engine reads it from [plugin NAME].
@@ -119,7 +129,12 @@ struct PlugConf {
     Slice<Str> write;    // and to write
     i64        fuel;     // a call's budget
     i64        timeout;  // a call's, in microseconds (os_ticks)
+    i64        tooltimeout;  // a tool call's
     i64        memory;   // bytes of linear memory, at most
+    Slice<Str> hosts;    // granted, as [plugin] hosts has them (webgrant)
+    Slice<Str> secretnames;   // its settings of type secret, PLUG_SECRETS at most
+    Slice<Str> secretvalues;  // and their values, empty if unset
+    iz         secrethold;    // body bytes held back, as a secret may begin there
     b32        enabled;
 };
 
@@ -137,6 +152,7 @@ enum : i32 {
     PJ_JUDGE = 1,   // prospero_on_tool_call
     PJ_SEARCHENC,   // prospero_search_encode
     PJ_SEARCHDEC,   // prospero_search_decode
+    PJ_TOOL,        // prospero_tool, in a worker
 };
 
 struct PlugJob {
@@ -147,14 +163,16 @@ struct PlugJob {
     Str      body;      // the submitter's, kept until the job ends or is forgotten
     Str      who;
     i64      serial;
+    Region  *region;    // a tool call's own, which it lives in
 };
 
 struct PlugResult {
     i32 verdict;    // PJ_JUDGE: PLUG_*, PLUG_ASK when failed
     Str reply;
     Str why;        // failed: why, else null
-    i32 code;       // a codec's: the handler's return
-    Str body;       // a codec's: the reply's body, for the done callback only
+    b32 late;       // failed at its deadline
+    i32 code;       // a codec's or a tool's: the handler's return
+    Str body;       // and the reply's body, for the done callback only
 };
 
 // An instance, in a store of its own.
@@ -184,13 +202,14 @@ enum : i32 {
     PW_NONE,
     PW_SLEEP,       // until
     PW_FILE,        // the plugins' pool's job, by its id
+    PW_HTTP,        // a handle's head (http_open) or more of its body
 };
 
 struct PlugWait {
     i32     kind;
     b32     done;    // over: result (and out) say how
     i64     until;   // PW_SLEEP: os_ticks
-    i64     job;     // PW_FILE: its id
+    i64     job;     // PW_FILE: its id; PW_HTTP: the handle
     Region *region;  // PW_FILE: the job's, the plugin's to release, if not null
     i32     result;  // done: the import's result
     Str     out;     // done: bytes for the guest, in region
@@ -205,6 +224,78 @@ struct PlugFs {
     Arena   *perm;    // the pool's
     Mailbox *done;    // its completions', null for none (tests: inline)
     u32      type;    // and their record type
+};
+
+// The engine's, for plugins' requests: its mailbox, and their ids, each
+// (u64)1<<62 | serial, by which the engine knows their records.
+struct PlugNet {
+    Mailbox *mbox;    // null: no network
+    u64      serial;
+    Str      test;    // PROSPERO_TEST_WEB's server, else null (webtestat)
+};
+
+// An HTTP request a call made (http_open), and its response as it comes
+// (plughttprecord), in a region of its own: the room for the request's
+// line and the response's head, then the body held until read.
+struct PlugHttp {
+    u64     id;        // its request's: 0 for a free handle
+    Http   *os;        // its request, null once it ended or was stopped
+    Region *region;
+    iz      top;       // bytes kept in the head's room
+    Str     show;      // the request as logged: method and URL, secrets as {{NAME}}
+    i32     status;    // 0 until the head arrives
+    Str     head;      // http_head's JSON
+    u8     *buf;       // the body held: [off, len) unread, its last pend held back
+    iz      off;
+    iz      len;
+    iz      pend;
+    b32     ended;     // no more comes: err says how it ended
+    i32     err;       // 0, or an import's error, once what's held is read
+    i64     deadline;  // os_ticks its timeout ends, 0 for none
+};
+
+// An instance, and the call running in it: the plugin's main instance,
+// which takes every call but its tools', or a worker, which takes tool
+// calls (plugworkers). Its imports get it as their user pointer.
+enum : i32 {
+    PR_MAIN,
+    PR_WORKER,
+};
+
+struct Plugin;
+
+struct PlugSlot {
+    Plugin        *p;
+    i32            role;        // PR_*
+    PlugInst      *inst;
+    b32            ready;       // initialized
+    i32            phase;
+    i64            budget;      // fuel until the call's next wait
+    i64            spent;       // of it
+    i64            callbudget;  // the call's, renewed at each wait
+    i64            callfuel;    // what the call spent, every step and wait
+    i64            busy;        // os_ticks it computed, the waits between slices left out
+    i64            need;        // fuel the stopped step needs
+    i64            deadline;    // the call's, in os_ticks; 0 for none (fini)
+    b32            cancel;      // cancelled: its imports return ECANCELED
+    b32            late;        // cancelled at its deadline
+    PlugWait       wait;        // what it waits for, in an import
+    PlugJob       *job;         // PH_JOB: whose call, null once no one waits
+    i32            jobkind;     // PH_JOB: the call's kind, PJ_*
+    swashm_Val     result;
+    Region        *workregion;  // a call's input and its imports' work
+    Arena          work;
+    Str            input;
+    Str            body;
+    u8            *reply;       // PLUG_REPLYMAX bytes
+    iz             replylen;
+    u8            *rbody;       // the reply's body, in work
+    iz             rbodylen;
+    iz             rbodycap;
+    i64            initfuel;    // its latest initialization's, all its steps
+    i64            initbusy;
+    i64            idle;        // a worker's: os_ticks it went idle
+    PlugHttp       http[PLUG_HANDLES];  // the call's, handle i+1 as http[i]
 };
 
 // A record waiting, in the ring.
@@ -239,41 +330,21 @@ struct Plugin {
     b32            alltools;    // it had none: every tool
     Arena          modperm;     // the rest of its region, for the manifest
     Slice<Str>     kinds;       // the manifest's search kinds, in modperm
+    Slice<Str>     toolnames;   // the manifest's tools, in modperm
     b32            hasjudge;
     b32            hasrecord;   // it exports prospero_on_record
     b32            hassearch;   // and both search codec handlers
+    b32            hastool;     // and prospero_tool
     u64            recmask;     // the records it takes, by EV kind
     b32            usesfiles;   // it imports fs_*
     b32            usessleep;   // and sleep
+    b32            usesnet;     // and http_*
 
-    // The instance, and the call running in it
-    PlugInst      *inst;
-    b32            ready;       // initialized
-    i32            phase;
-    i64            budget;      // fuel until the call's next wait
-    i64            spent;       // of it
-    i64            callbudget;  // the call's, renewed at each wait
-    i64            callfuel;    // what the call spent, every step and wait
-    i64            busy;        // os_ticks it computed, the waits between slices left out
-    i64            need;        // fuel the stopped step needs
-    i64            deadline;    // the call's, in os_ticks; 0 for none (fini)
-    b32            cancel;      // cancelled: its imports return ECANCELED
-    b32            late;        // cancelled at its deadline
-    PlugWait       wait;        // what it waits for, in an import
-    PlugJob       *job;         // PH_JOB: whose call, null once no one waits
-    i32            jobkind;     // PH_JOB: the call's kind, PJ_*
+    // Its instances: the main one (slots[0]), then the workers
+    PlugSlot       slots[PLUG_SLOTS];
     PlugFs        *fs;          // the engine's, for the files' imports
+    PlugNet       *net;         // and for HTTP's
     b32            eager;       // make an instance now, not at a job
-    swashm_Val     result;
-    Region        *workregion;  // a call's input and its imports' work
-    Arena          work;
-    Str            input;
-    Str            body;
-    u8            *reply;       // PLUG_REPLYMAX bytes
-    iz             replylen;
-    u8            *rbody;       // the reply's body, in work
-    iz             rbodylen;
-    iz             rbodycap;
 
     // The judgments waiting, in their own region, emptied as they drain
     Region        *jobregion;
@@ -281,6 +352,11 @@ struct Plugin {
     PlugJob       *head;
     PlugJob       *tail;
     i32            njobs;
+
+    // The tool calls waiting for a worker, each in a region of its own
+    PlugJob       *thead;
+    PlugJob       *ttail;
+    i32            ntjobs;
 
     // The records waiting: a ring of PLUG_RECRING bytes, PLUG_RECORDS at
     // most, the oldest at recs[rfirst]
@@ -305,11 +381,11 @@ struct Plugin {
     i64            failed;
     i64            coded;       // codec calls answered, and failed
     i64            codedfailed;
+    i64            tooled;      // tool calls answered, and failed
+    i64            toolfailed;
     i64            ran;         // judgments it computed, and their sums
     i64            ranfuel;
     i64            ranbusy;
-    i64            initfuel;    // the latest initialization's, all its steps
-    i64            initbusy;
     i64            recsgot;     // record calls ended, those failed, and records dropped
     i64            recsfailed;
     i64            recsdropped;
@@ -635,33 +711,33 @@ static i32 plugcopyout(swashm_Call *c, u64 dst, u64 cap, Str s, i32 *trap)
 
 static int plug_input(swashm_Call *c)
 {
-    Plugin *p = (Plugin *)c->user;
-    i32     t = 0;
-    if (swashm_charge(c, 16 + p->input.len/16)) {
+    PlugSlot *s = (PlugSlot *)c->user;
+    i32       t = 0;
+    if (swashm_charge(c, 16 + s->input.len/16)) {
         return SWASHM_OUTOFFUEL;
     }
-    i32 n = plugcopyout(c, c->slots[0], c->slots[1], p->input, &t);
+    i32 n = plugcopyout(c, c->slots[0], c->slots[1], s->input, &t);
     c->slots[0] = (u32)n;
     return t;
 }
 
 static int plug_body(swashm_Call *c)
 {
-    Plugin *p = (Plugin *)c->user;
-    i32     t = 0;
-    if (swashm_charge(c, 16 + p->body.len/16)) {
+    PlugSlot *s = (PlugSlot *)c->user;
+    i32       t = 0;
+    if (swashm_charge(c, 16 + s->body.len/16)) {
         return SWASHM_OUTOFFUEL;
     }
-    i32 n = plugcopyout(c, c->slots[0], c->slots[1], p->body, &t);
+    i32 n = plugcopyout(c, c->slots[0], c->slots[1], s->body, &t);
     c->slots[0] = (u32)n;
     return t;
 }
 
 static int plug_reply(swashm_Call *c)
 {
-    Plugin *p   = (Plugin *)c->user;
-    i32     t   = 0;
-    u8     *src = plugguest(c, c->slots[0], c->slots[1], &t);
+    PlugSlot *s   = (PlugSlot *)c->user;
+    i32       t   = 0;
+    u8       *src = plugguest(c, c->slots[0], c->slots[1], &t);
     if (!src) {
         return t;
     }
@@ -672,8 +748,8 @@ static int plug_reply(swashm_Call *c)
         c->slots[0] = (u32)PLUG_ELIMIT;
         return SWASHM_OK;
     }
-    copybytes(p->reply, src, len);
-    p->replylen = len;
+    copybytes(s->reply, src, len);
+    s->replylen = len;
     c->slots[0] = 0;
     return SWASHM_OK;
 }
@@ -682,9 +758,9 @@ static int plug_reply(swashm_Call *c)
 // small for the latest.
 static int plug_replybody(swashm_Call *c)
 {
-    Plugin *p   = (Plugin *)c->user;
-    i32     t   = 0;
-    u8     *src = plugguest(c, c->slots[0], c->slots[1], &t);
+    PlugSlot *s   = (PlugSlot *)c->user;
+    i32       t   = 0;
+    u8       *src = plugguest(c, c->slots[0], c->slots[1], &t);
     if (!src) {
         return t;
     }
@@ -695,21 +771,21 @@ static int plug_replybody(swashm_Call *c)
         c->slots[0] = (u32)PLUG_ELIMIT;
         return SWASHM_OK;
     }
-    if (len > p->rbodycap) {
-        p->rbody    = allocbytes(&p->work, len);
-        p->rbodycap = len;
+    if (len > s->rbodycap) {
+        s->rbody    = allocbytes(&s->work, len);
+        s->rbodycap = len;
     }
-    copybytes(p->rbody, src, len);
-    p->rbodylen = len;
+    copybytes(s->rbody, src, len);
+    s->rbodylen = len;
     c->slots[0] = 0;
     return SWASHM_OK;
 }
 
 static int plug_log(swashm_Call *c)
 {
-    Plugin *p   = (Plugin *)c->user;
-    i32     t   = 0;
-    u8     *msg = plugguest(c, c->slots[1], c->slots[2], &t);
+    PlugSlot *s   = (PlugSlot *)c->user;
+    i32       t   = 0;
+    u8       *msg = plugguest(c, c->slots[1], c->slots[2], &t);
     if (!msg) {
         return t;
     }
@@ -719,7 +795,7 @@ static int plug_log(swashm_Call *c)
     }
     i32 level = PLUGARG(c, 0);
     level = level<PLOG_DEBUG ? PLOG_DEBUG : level>PLOG_ERROR ? PLOG_ERROR : level;
-    pluglog(p, level, Str{msg, len});
+    pluglog(s->p, level, Str{msg, len});
     return SWASHM_OK;
 }
 
@@ -728,19 +804,19 @@ static int plug_log(swashm_Call *c)
 // a plugin needn't copy out a large input to look at a field of it.
 static int plugjson(swashm_Call *c, b32 text)
 {
-    Plugin *p     = (Plugin *)c->user;
-    i32     t     = 0;
-    b32     input = c->slots[0]==0 && PLUGARG(c, 1)==-1;
-    u8     *doc   = input ? (u8 *)"" : plugguest(c, c->slots[0], c->slots[1], &t);
-    u8     *ptr   = doc ? plugguest(c, c->slots[2], c->slots[3], &t) : 0;
+    PlugSlot *s     = (PlugSlot *)c->user;
+    i32       t     = 0;
+    b32       input = c->slots[0]==0 && PLUGARG(c, 1)==-1;
+    u8       *doc   = input ? (u8 *)"" : plugguest(c, c->slots[0], c->slots[1], &t);
+    u8       *ptr   = doc ? plugguest(c, c->slots[2], c->slots[3], &t) : 0;
     if (!ptr || !plugguest(c, c->slots[4], c->slots[5], &t)) {
         return t;
     }
-    Str d = input ? p->input : Str{doc, PLUGARG(c, 1)};
+    Str d = input ? s->input : Str{doc, PLUGARG(c, 1)};
     if (swashm_charge(c, 16 + d.len/4 + PLUGARG(c, 3))) {
         return SWASHM_OUTOFFUEL;
     }
-    Arena   a = p->work;
+    Arena   a = s->work;
     JsonPtr v = jsonptr(a, d, {ptr, PLUGARG(c, 3)});
     Str     out = v.val;
     if (v.err) {
@@ -766,19 +842,19 @@ static int plug_jsonraw(swashm_Call *c)  { return plugjson(c, 0); }
 
 static int plug_time(swashm_Call *c)
 {
-    Plugin *p = (Plugin *)c->user;
+    PlugSlot *s = (PlugSlot *)c->user;
     if (swashm_charge(c, 16)) {
         return SWASHM_OUTOFFUEL;
     }
-    c->slots[0] = (u64)os_time(p->os) * 1000000;
+    c->slots[0] = (u64)os_time(s->p->os) * 1000000;
     return SWASHM_OK;
 }
 
 static int plug_random(swashm_Call *c)
 {
-    Plugin *p   = (Plugin *)c->user;
-    i32     t   = 0;
-    u8     *dst = plugguest(c, c->slots[0], c->slots[1], &t);
+    PlugSlot *s   = (PlugSlot *)c->user;
+    i32       t   = 0;
+    u8       *dst = plugguest(c, c->slots[0], c->slots[1], &t);
     if (!dst) {
         return t;
     }
@@ -787,7 +863,7 @@ static int plug_random(swashm_Call *c)
         return SWASHM_OUTOFFUEL;
     }
     for (i32 i = 0; i < len; i += 8) {
-        u64 r = os_random(p->os);
+        u64 r = os_random(s->p->os);
         for (i32 k = 0; k<8 && i+k<len; k++) {
             dst[i+k] = (u8)(r >> (8*k));
         }
@@ -804,27 +880,27 @@ static int plug_random(swashm_Call *c)
 // its error at once: PROSPERO_ECANCELED once cancelled, and
 // PROSPERO_EBADCALL in fini and in codec calls.
 
-static i32 plugnowait(Plugin *p)
+static i32 plugnowait(PlugSlot *s)
 {
-    b32 codec = p->phase==PH_JOB && p->jobkind!=PJ_JUDGE;
-    return p->cancel ? PLUG_ECANCELED : p->phase==PH_FINI || codec ? PLUG_EBADCALL : 0;
+    b32 codec = s->phase==PH_JOB && (s->jobkind==PJ_SEARCHENC || s->jobkind==PJ_SEARCHDEC);
+    return s->cancel ? PLUG_ECANCELED : s->phase==PH_FINI || codec ? PLUG_EBADCALL : 0;
 }
 
 // The wait is over, with the import's result. The call's fuel is
 // renewed, a cancelled call's to at most PLUG_CANCELFUEL.
-static void plugwaitdone(Plugin *p, i32 result)
+static void plugwaitdone(PlugSlot *s, i32 result)
 {
-    i64 fuel = p->callbudget;
-    p->wait.done   = 1;
-    p->wait.result = result;
-    p->spent       = 0;
-    p->budget      = p->cancel && fuel>PLUG_CANCELFUEL ? PLUG_CANCELFUEL : fuel;
+    i64 fuel = s->callbudget;
+    s->wait.done   = 1;
+    s->wait.result = result;
+    s->spent       = 0;
+    s->budget      = s->cancel && fuel>PLUG_CANCELFUEL ? PLUG_CANCELFUEL : fuel;
 }
 
 static int plug_sleep(swashm_Call *c)
 {
-    Plugin   *p = (Plugin *)c->user;
-    PlugWait *w = &p->wait;
+    PlugSlot *s = (PlugSlot *)c->user;
+    PlugWait *w = &s->wait;
     if (w->kind) {
         c->slots[0] = (u32)w->result;  // called again: its wait is over
         *w = {};
@@ -833,13 +909,13 @@ static int plug_sleep(swashm_Call *c)
         return SWASHM_OUTOFFUEL;
     }
     i32 ms  = PLUGARG(c, 0);
-    i32 err = plugnowait(p);
+    i32 err = plugnowait(s);
     if (err || ms<=0) {
         c->slots[0] = (u32)err;
         return SWASHM_OK;
     }
     w->kind  = PW_SLEEP;
-    w->until = os_ticks(p->os) + (i64)ms*(PLUG_TICKS/1000);
+    w->until = os_ticks(s->p->os) + (i64)ms*(PLUG_TICKS/1000);
     return SWASHM_YIELDED;
 }
 
@@ -949,17 +1025,17 @@ static b32 plugisroot(Plugin *p, Str path, b32 win)
 // arena of its own. Answered, the region is the plugin's again; given
 // up, it is the pool's, which lets it go once the worker is done.
 struct PlugFsJob {
-    Plugin *p;       // waiting for it, unless it was given up
-    i32     op;
-    i32     mode;    // PF_WRITE's
-    i64     off;     // PF_READ's
-    iz      cap;     // the room for the answer
-    b32     win;     // Windows' paths
-    Str     path;    // normalized
-    Str     root;    // the folder it may reach, normalized
-    Str     data;    // PF_WRITE's
-    i32     result;  // the answer: a count, 0, or an error
-    Str     out;     // and its bytes, in the room
+    PlugSlot *s;       // waiting for it, unless it was given up
+    i32       op;
+    i32       mode;    // PF_WRITE's
+    i64       off;     // PF_READ's
+    iz        cap;     // the room for the answer
+    b32       win;     // Windows' paths
+    Str       path;    // normalized
+    Str       root;    // the folder it may reach, normalized
+    Str       data;    // PF_WRITE's
+    i32       result;  // the answer: a count, 0, or an error
+    Str       out;     // and its bytes, in the room
 };
 
 static i32 plugreaderr(i32 err)
@@ -1164,8 +1240,8 @@ static void plugfsdone(void *owner, FsJob *job, Arena)
     PlugFs    *fs   = (PlugFs *)owner;
     PlugFsJob *j    = (PlugFsJob *)job->put.ctx;
     b32        back = !fsabandon(fs->pool, job->put.id);
-    Plugin    *p    = j->p;
-    PlugWait  *w    = &p->wait;
+    PlugSlot  *s    = j->s;
+    PlugWait  *w    = &s->wait;
     if (w->kind!=PW_FILE || w->job!=job->put.id || w->done) {
         if (back) {
             os_release(fs->os, (Region *)job->put.own);  // nobody waits
@@ -1173,18 +1249,19 @@ static void plugfsdone(void *owner, FsJob *job, Arena)
         return;
     } else if (!back) {
         w->region = 0;
-        plugwaitdone(p, job->err==fsstuck ? PLUG_ETIMEOUT : PLUG_EIO);
+        plugwaitdone(s, job->err==fsstuck ? PLUG_ETIMEOUT : PLUG_EIO);
         return;
     }
-    plugwaitdone(p, j->result);
+    plugwaitdone(s, j->result);
     w->out = j->out;
 }
 
 // Let go of a file wait's job and region: a job still out is abandoned,
 // its region then the pool's when fsabandon says so.
-static void plugfsgiveup(Plugin *p)
+static void plugfsgiveup(PlugSlot *s)
 {
-    PlugWait *w = &p->wait;
+    Plugin   *p = s->p;
+    PlugWait *w = &s->wait;
     if (w->kind != PW_FILE) {
         return;
     } else if (!w->done && p->fs && p->fs->pool && fsabandon(p->fs->pool, w->job)) {
@@ -1203,12 +1280,13 @@ static void plugfsgiveup(Plugin *p)
 // to wait, else SWASHM_OK with an error for its result.
 static int plugfsbegin(swashm_Call *c, i32 op, Str raw, Str data, iz cap, i64 off, i32 mode)
 {
-    Plugin  *p     = (Plugin *)c->user;
-    PlugFs  *fs    = p->fs;
-    Arena    a     = p->work;
-    b32      write = op==PF_WRITE || op==PF_MKDIR || op==PF_REMOVE;
-    i32      err   = plugnowait(p);
-    PlugPath pp    = {};
+    PlugSlot *s     = (PlugSlot *)c->user;
+    Plugin   *p     = s->p;
+    PlugFs   *fs    = p->fs;
+    Arena     a     = s->work;
+    b32       write = op==PF_WRITE || op==PF_MKDIR || op==PF_REMOVE;
+    i32       err   = plugnowait(s);
+    PlugPath  pp    = {};
     if (!err) {
         pp  = plugpath(p, &a, raw, write, HOST_WINDOWS);
         err = pp.err;
@@ -1236,7 +1314,7 @@ static int plugfsbegin(swashm_Call *c, i32 op, Str raw, Str data, iz cap, i64 of
     PlugFsJob *j  = (PlugFsJob *)r->base;
     u8        *at = (u8 *)r->base + head;
     *j = {};
-    j->p    = p;
+    j->s    = s;
     j->op   = op;
     j->mode = mode;
     j->off  = off;
@@ -1265,7 +1343,7 @@ static int plugfsbegin(swashm_Call *c, i32 op, Str raw, Str data, iz cap, i64 of
     put.drop  = plugfsdrop;
 
     // The wait first: a job may run inline, answered before fsput returns
-    PlugWait *w = &p->wait;
+    PlugWait *w = &s->wait;
     w->kind   = PW_FILE;
     w->job    = put.id;
     w->region = r;
@@ -1284,8 +1362,8 @@ static int plugfsbegin(swashm_Call *c, i32 op, Str raw, Str data, iz cap, i64 of
 // let go.
 static int plugfsend(swashm_Call *c, u8 *dst)
 {
-    Plugin   *p = (Plugin *)c->user;
-    PlugWait *w = &p->wait;
+    PlugSlot *s = (PlugSlot *)c->user;
+    PlugWait *w = &s->wait;
     if (swashm_charge(c, 16 + w->out.len/16)) {
         return SWASHM_OUTOFFUEL;
     }
@@ -1294,7 +1372,7 @@ static int plugfsend(swashm_Call *c, u8 *dst)
     }
     c->slots[0] = (u32)w->result;
     if (w->region) {
-        os_release(p->os, w->region);
+        os_release(s->p->os, w->region);
     }
     *w = {};
     return SWASHM_OK;
@@ -1312,7 +1390,7 @@ static int plug_fsread(swashm_Call *c)
     u8 *dst  = path ? plugguest(c, c->slots[3], c->slots[4], &t) : 0;
     if (!dst) {
         return t;
-    } else if (((Plugin *)c->user)->wait.kind) {
+    } else if (((PlugSlot *)c->user)->wait.kind) {
         return plugfsend(c, dst);
     } else if (swashm_charge(c, 64 + PLUGARG(c, 1)/16)) {
         return SWASHM_OUTOFFUEL;
@@ -1333,7 +1411,7 @@ static int plug_fswrite(swashm_Call *c)
     u8 *src  = path ? plugguest(c, c->slots[2], c->slots[3], &t) : 0;
     if (!src) {
         return t;
-    } else if (((Plugin *)c->user)->wait.kind) {
+    } else if (((PlugSlot *)c->user)->wait.kind) {
         return plugfsend(c, 0);
     }
     i32 len  = PLUGARG(c, 3);
@@ -1354,7 +1432,7 @@ static int plug_fsstat(swashm_Call *c)
     u8 *st   = path ? plugguest(c, c->slots[2], 24, &t) : 0;
     if (!st) {
         return t;
-    } else if (((Plugin *)c->user)->wait.kind) {
+    } else if (((PlugSlot *)c->user)->wait.kind) {
         return plugfsend(c, st);
     } else if (swashm_charge(c, 64 + PLUGARG(c, 1)/16)) {
         return SWASHM_OUTOFFUEL;
@@ -1369,7 +1447,7 @@ static int plug_fslist(swashm_Call *c)
     u8 *dst  = path ? plugguest(c, c->slots[2], c->slots[3], &t) : 0;
     if (!dst) {
         return t;
-    } else if (((Plugin *)c->user)->wait.kind) {
+    } else if (((PlugSlot *)c->user)->wait.kind) {
         return plugfsend(c, dst);
     } else if (swashm_charge(c, 64 + PLUGARG(c, 1)/16)) {
         return SWASHM_OUTOFFUEL;
@@ -1385,7 +1463,7 @@ static int plugfsop(swashm_Call *c, i32 op)
     u8 *path = plugguest(c, c->slots[0], c->slots[1], &t);
     if (!path) {
         return t;
-    } else if (((Plugin *)c->user)->wait.kind) {
+    } else if (((PlugSlot *)c->user)->wait.kind) {
         return plugfsend(c, 0);
     } else if (swashm_charge(c, 64 + PLUGARG(c, 1)/16)) {
         return SWASHM_OUTOFFUEL;
@@ -1395,6 +1473,440 @@ static int plugfsop(swashm_Call *c, i32 op)
 
 static int plug_fsmkdir(swashm_Call *c)  { return plugfsop(c, PF_MKDIR); }
 static int plug_fsremove(swashm_Call *c) { return plugfsop(c, PF_REMOVE); }
+
+// HTTP
+//
+// A plugin's requests go where its [plugin] hosts grants (webgranted),
+// each on a thread of the platform's (os_http), whose records come back
+// through the engine's mailbox to plughttprecord, by id. The secrets of
+// its settings of type secret go into a request where it names them as
+// {{NAME}} (webfill), and come out of the response (webredact) before
+// the plugin sees it: a body's last bytes are held back until more come,
+// as many as a secret could begin with, so that a secret split between
+// two records is still found. A body is held for the plugin to read, up
+// to PLUG_HTTPBUF unread, past which its request is stopped, and its
+// reads fail (PROSPERO_ELIMIT) once what was held is read. A request's
+// handle lasts until the plugin closes it or its call ends.
+
+// The handle a plugin's number names, if open, else null.
+static PlugHttp *plughandle(PlugSlot *s, i32 handle)
+{
+    return handle>=1 && handle<=PLUG_HANDLES && s->http[handle-1].id ? &s->http[handle-1] : 0;
+}
+
+// Its request stopped and let go, if it goes on.
+static void plughttpstop(Plugin *p, PlugHttp *h)
+{
+    if (h->os) {
+        os_httpcancel(p->os, h->os);
+        os_httpfree(p->os, h->os);
+        h->os = 0;
+    }
+}
+
+static void plughttpclose(Plugin *p, PlugHttp *h)
+{
+    plughttpstop(p, h);
+    if (h->region) {
+        os_release(p->os, h->region);
+    }
+    *h = {};
+}
+
+// Every handle of the slot's closed, as its call ends.
+static void plughttpend(PlugSlot *s)
+{
+    for (i32 i = 0; i < PLUG_HANDLES; i++) {
+        if (s->http[i].id) {
+            plughttpclose(s->p, &s->http[i]);
+        }
+    }
+}
+
+// Bytes kept in the handle's head room, committed as they go: null if
+// they don't fit.
+static Str plughttpkeep(PlugHttp *h, Str b)
+{
+    if (b.len>PLUG_HTTPHEAD-h->top || !os_commit(h->region, h->top + b.len)) {
+        return {};
+    }
+    u8 *d = (u8 *)h->region->base + h->top;
+    copybytes(d, b.data, b.len);
+    h->top += b.len;
+    return {d, b.len};
+}
+
+// The response ends early, with err: no more comes, and the bytes held
+// back go, as a secret may begin in them.
+static void plughttpfail(Plugin *p, PlugHttp *h, i32 err, Str why)
+{
+    plughttpstop(p, h);
+    h->ended = 1;
+    h->err   = err;
+    h->len  -= h->pend;
+    h->pend  = 0;
+    pluglogf(p, PLOG_HOST, "http_open: ", h->show, why);
+}
+
+// The body's bytes not yet released, with the secrets taken out, then
+// released but the last few, as many as a secret could still begin
+// with, or all at the end. A secret ([secret], WEB_SECRETMIN bytes at
+// least) is never shorter than what replaces it.
+static void plughttpredact(Plugin *p, PlugHttp *h, Arena scratch, b32 end)
+{
+    iz hold = p->conf.secrethold;
+    if (hold>0 && h->pend) {
+        Str tail = {h->buf + h->len - h->pend, h->pend};
+        Str red  = webredact(&scratch, tail, p->conf.secretvalues);
+        if (red.data != tail.data) {
+            copybytes(tail.data, red.data, red.len);
+            h->len -= tail.len - red.len;
+            h->pend = red.len;
+        }
+    }
+    h->pend = end || hold<=0 ? 0 : h->pend<hold ? h->pend : hold;
+}
+
+// The head's raw "Name: value\r\n" lines as http_head's JSON: names in
+// lower case, a repeated header's values joined with ", ", secrets out.
+static Str plughttphead(Plugin *p, Arena *a, i32 status, Str lines)
+{
+    struct Header { Str name; Str value; };
+    Slice<Header> hs = {};
+    for (Str rest = lines; rest.len;) {
+        iz  end  = find(rest, "\r\n");
+        Str line = end<0 ? rest : takehead(rest, end);
+        rest = end<0 ? Str{} : cuthead(rest, end+2);
+        iz  colon = find(line, ":");
+        if (colon <= 0) {
+            continue;
+        }
+        Str name = clone(a, trim(takehead(line, colon)));
+        for (iz i = 0; i < name.len; i++) {
+            name.data[i] = name[i]>='A' && name[i]<='Z' ? (u8)(name[i] + 32) : name[i];
+        }
+        Str value = webredact(a, trim(cuthead(line, colon+1)), p->conf.secretvalues);
+        iz  k     = 0;
+        for (; k<hs.len && !(hs[k].name==name); k++) {}
+        if (k < hs.len) {
+            hs[k].value = concat(a, concat(a, hs[k].value, ", "), value);
+        } else {
+            hs = push(a, hs, Header{name, value});
+        }
+    }
+    Buf     b(a, 64 + 2*lines.len);
+    JsonOut w = {&b};
+    putobject(&w);
+    putintkey(&w, "status", status);
+    putkey(&w, "headers");
+    putobject(&w);
+    for (iz i = 0; i < hs.len; i++) {
+        putstrkey(&w, hs[i].name, hs[i].value);
+    }
+    putend(&w);
+    putend(&w);
+    return finish(&b);
+}
+
+// A response's record for a plugin's request, by its id: its head kept
+// as http_head gives it, its body held for http_read, its end noted, and
+// the call that waits for it resumed. Returns 0 if it's no plugin's.
+static b32 plughttprecord(Plugin *list, Arena scratch, u32 type, u64 id, Str data)
+{
+    PlugSlot *s = 0;
+    PlugHttp *h = 0;
+    i32       k = 0;
+    for (Plugin *q = list; !h && q; q = q->next) {
+        for (Plugin *p = q; !h && p; p = p->succ) {
+            for (i32 i = 0; !h && i<PLUG_SLOTS; i++) {
+                for (k = 0; k<PLUG_HANDLES && p->slots[i].http[k].id!=id; k++) {}
+                if (k < PLUG_HANDLES) {
+                    s = &p->slots[i];
+                    h = &s->http[k];
+                }
+            }
+        }
+    }
+    if (!h) {
+        return id>>62 == 1;  // closed since
+    } else if (h->ended) {
+        return 1;  // stopped: what still comes is dropped
+    }
+    Plugin   *p = s->p;
+    PlugWait *w = &s->wait;
+    b32       waits = w->kind==PW_HTTP && w->job==k+1 && !w->done;
+
+    if (type==HTTP_HEAD && data.len>=4 && !h->status) {
+        i32 status = get32(data);
+        Str head   = plughttphead(p, &scratch, status, cuthead(data, 4));
+        h->head    = plughttpkeep(h, head);
+        h->status  = status>0 ? status : 1;
+        if (!h->head.data) {
+            plughttpfail(p, h, PLUG_EIO, Str(" failed: its response's head is too large"));
+            h->status = 0;
+            if (waits) {
+                plugwaitdone(s, PLUG_EIO);
+            }
+        } else if (waits) {
+            plugwaitdone(s, k+1);
+        }
+
+    } else if (type==HTTP_BODY && h->status) {
+        iz held = h->len - h->off;
+        if (held+data.len > PLUG_HTTPBUF) {
+            plughttpfail(p, h, PLUG_ELIMIT, Str(" held more than 16 MB unread, so it is stopped"));
+        } else {
+            if (h->len+data.len > PLUG_HTTPBUF) {
+                __builtin_memmove(h->buf, h->buf + h->off, (uz)held);
+                h->off = 0;
+                h->len = held;
+            }
+            if (!os_commit(h->region, PLUG_HTTPHEAD + h->len + data.len)) {
+                plughttpfail(p, h, PLUG_EIO, Str(" failed: there isn't the memory for its body"));
+            } else {
+                copybytes(h->buf + h->len, data.data, data.len);
+                h->len  += data.len;
+                h->pend += data.len;
+                plughttpredact(p, h, scratch, 0);
+            }
+        }
+        if (waits) {
+            plugwaitdone(s, 0);
+        }
+
+    } else if (type == HTTP_DONE) {
+        i32 err = data.len>=4 ? get32(data) : HTTP_EIO;
+        if (h->os) {
+            os_httpfree(p->os, h->os);  // it ended
+            h->os = 0;
+        }
+        if (err == HTTP_OK) {
+            h->ended = 1;
+            plughttpredact(p, h, scratch, 1);
+        } else {
+            Str why = webredact(&scratch, webline(&scratch, cuthead(data, 4), 300, 0),
+                                p->conf.secretvalues);
+            why = concat(&scratch, " failed: ", why.len ? why : Str("(no reason given)"));
+            plughttpfail(p, h, err==HTTP_ETOOBIG ? PLUG_ELIMIT : PLUG_EIO, why);
+        }
+        if (waits) {
+            plugwaitdone(s, h->status ? 0 : h->err ? h->err : PLUG_EIO);
+        }
+    }
+    return 1;
+}
+
+// Send a request, and wait for its head: called again, the handle, or
+// the error that ended it.
+static int plug_httpopen(swashm_Call *c)
+{
+    PlugSlot *s = (PlugSlot *)c->user;
+    Plugin   *p = s->p;
+    PlugWait *w = &s->wait;
+    if (w->kind) {
+        i32       r = w->result;  // called again: its wait is over
+        PlugHttp *h = plughandle(s, (i32)w->job);
+        if (r<0 && h) {
+            plughttpclose(p, h);
+        }
+        c->slots[0] = (u32)r;
+        *w = {};
+        return SWASHM_OK;
+    }
+    i32 t    = 0;
+    u8 *req  = plugguest(c, c->slots[0], c->slots[1], &t);
+    u8 *body = req ? plugguest(c, c->slots[2], c->slots[3], &t) : 0;
+    if (!body) {
+        return t;
+    }
+    i32 reqlen  = PLUGARG(c, 1);
+    i32 bodylen = PLUGARG(c, 3);
+    if (swashm_charge(c, 256 + reqlen/4 + bodylen/16)) {
+        return SWASHM_OUTOFFUEL;
+    }
+    i32 k = 0;
+    for (; k<PLUG_HANDLES && s->http[k].id; k++) {}
+    i32 err = plugnowait(s);
+    if (!err && (!p->net || !p->net->mbox)) {
+        err = PLUG_EIO;
+        pluglog(p, PLOG_HOST, "http_open: this engine has no network for plugins");
+    } else if (!err && reqlen>PLUG_HTTPREQ) {
+        err = PLUG_ELIMIT;
+        pluglog(p, PLOG_HOST, "http_open refused a request whose JSON is over 1 MB");
+    } else if (!err && bodylen>PLUG_BODYMAX) {
+        err = PLUG_ELIMIT;
+        pluglog(p, PLOG_HOST, "http_open refused a request whose body is over 16 MB");
+    } else if (!err && k==PLUG_HANDLES) {
+        err = PLUG_ELIMIT;
+        pluglog(p, PLOG_HOST, "http_open refused a request: a call may have 8 open at once");
+    }
+    if (err) {
+        c->slots[0] = (u32)err;
+        return SWASHM_OK;
+    }
+
+    Arena      a      = s->work;
+    Arena      x      = carve(&a, (iz)(1<<20) + 8*(iz)reqlen);
+    Slice<Str> names  = p->conf.secretnames;
+    Slice<Str> values = p->conf.secretvalues;
+    WebPlugReq q = webplugreq(&a, x, {req, reqlen}, {body, bodylen}, names, {}, p->conf.hosts, 1);
+    u32        unset = 0;
+    for (iz i = 0; i < names.len; i++) {
+        unset |= (u32)!values[i].len << i;
+    }
+    if (q.err.data) {
+        pluglogf(p, PLOG_HOST, "http_open refused a request that ", q.err);
+        c->slots[0] = (u32)(q.denied ? PLUG_EDENIED : PLUG_EINVAL);
+        return SWASHM_OK;
+    } else if (q.uses & unset) {
+        iz i = 0;
+        for (; !(q.uses & unset & 1u<<i); i++) {}
+        pluglogf(p, PLOG_HOST, "http_open refused a request that names {{", names[i],
+                 "}}, a secret that isn't set");
+        c->slots[0] = (u32)PLUG_EDENIED;
+        return SWASHM_OK;
+    }
+
+    Region *r = os_reserve(p->os, PLUG_HTTPHEAD + PLUG_HTTPBUF + 4096);
+    if (!r) {
+        pluglog(p, PLOG_HOST, "http_open: there isn't the memory for a request");
+        c->slots[0] = (u32)PLUG_EIO;
+        return SWASHM_OK;
+    }
+    PlugHttp *h = &s->http[k];
+    *h = {};
+    h->id     = (u64)1<<62 | ++p->net->serial;
+    h->region = r;
+    h->buf    = (u8 *)r->base + PLUG_HTTPHEAD;
+    Buf show(&x, 512);
+    print(&show, q.method);
+    putbyte(&show, ' ');
+    print(&show, webcut(q.url, 300));
+    h->show = plughttpkeep(h, finish(&show));
+
+    i64 now = os_ticks(p->os);
+    i64 ms  = q.timeout<86400000 ? q.timeout : 86400000;  // a day at most
+    h->deadline = ms ? now + ms*(PLUG_TICKS/1000) : 0;
+    if (s->deadline && (!h->deadline || s->deadline<h->deadline)) {
+        h->deadline = s->deadline;
+    }
+
+    Str filled = webfill(&a, q.headers, names, values, 0);
+    Buf hb(&a, filled.len + 128);
+    print(&hb, filled);
+    print(&hb, "Accept-Encoding: identity\r\n");
+    if (!q.agent) {
+        print(&hb, "User-Agent: prospero/" PROSPERO_VERSION "\r\n");
+    }
+    Str     headers = finish(&hb);
+    HttpReq hr      = {};
+    hr.method    = q.method;
+    hr.url       = webtestat(&a, p->net->test, webfill(&a, q.url, names, values, 1));
+    hr.headers   = headers;
+    hr.body      = q.body;
+    hr.connectms = PLUG_CONNECTMS;
+    hr.readms    = 0;  // its deadline governs
+    hr.maxbytes  = (i64)1 << 30;
+    hr.mbox      = p->net->mbox;
+    hr.id        = h->id;
+    h->os = os_http(p->os, &hr, a);
+    if (!h->os) {
+        Str why = webredact(&a, os_lasterr(p->os, &a), values);
+        pluglogf(p, PLOG_HOST, "http_open: ", h->show, " failed: ", why);
+        plughttpclose(p, h);
+        c->slots[0] = (u32)PLUG_EIO;
+        return SWASHM_OK;
+    }
+    w->kind = PW_HTTP;
+    w->job  = k + 1;
+    return SWASHM_YIELDED;
+}
+
+static int plug_httphead(swashm_Call *c)
+{
+    PlugSlot *s = (PlugSlot *)c->user;
+    PlugHttp *h = plughandle(s, PLUGARG(c, 0));
+    i32       t = 0;
+    if (swashm_charge(c, 16 + (h ? h->head.len/16 : 0))) {
+        return SWASHM_OUTOFFUEL;
+    } else if (!h) {
+        c->slots[0] = (u32)PLUG_EINVAL;
+        return SWASHM_OK;
+    }
+    i32 n = plugcopyout(c, c->slots[1], c->slots[2], h->head, &t);
+    c->slots[0] = (u32)n;
+    return t;
+}
+
+// Read more of a body, waiting until some arrives: called again, the
+// wait's over, more arrived or the body ended.
+static int plug_httpread(swashm_Call *c)
+{
+    PlugSlot *s   = (PlugSlot *)c->user;
+    PlugWait *w   = &s->wait;
+    i32       t   = 0;
+    u8       *dst = plugguest(c, c->slots[1], c->slots[2], &t);
+    if (!dst && t) {
+        return t;
+    } else if (w->kind) {
+        i32 r = w->result;
+        *w = {};
+        if (r < 0) {
+            c->slots[0] = (u32)r;
+            return SWASHM_OK;
+        }
+    } else if (swashm_charge(c, 16)) {
+        return SWASHM_OUTOFFUEL;
+    }
+    PlugHttp *h   = plughandle(s, PLUGARG(c, 0));
+    i32       cap = PLUGARG(c, 2);
+    if (!h || cap<=0) {
+        c->slots[0] = (u32)PLUG_EINVAL;
+        return SWASHM_OK;
+    } else if (s->cancel) {
+        c->slots[0] = (u32)PLUG_ECANCELED;
+        return SWASHM_OK;
+    }
+    iz ready = h->len - h->pend - h->off;
+    if (ready > 0) {
+        iz n = ready<cap ? ready : cap;
+        if (swashm_charge(c, n/16)) {
+            return SWASHM_OUTOFFUEL;
+        }
+        copybytes(dst, h->buf + h->off, n);
+        h->off += n;
+        if (h->off == h->len) {
+            h->off = h->len = 0;
+        }
+        c->slots[0] = (u32)n;
+        return SWASHM_OK;
+    } else if (h->ended) {
+        c->slots[0] = (u32)h->err;  // 0 at its end
+        return SWASHM_OK;
+    }
+    i32 err = plugnowait(s);
+    if (err) {
+        c->slots[0] = (u32)err;
+        return SWASHM_OK;
+    }
+    w->kind = PW_HTTP;
+    w->job  = PLUGARG(c, 0);
+    return SWASHM_YIELDED;
+}
+
+static int plug_httpclose(swashm_Call *c)
+{
+    PlugSlot *s = (PlugSlot *)c->user;
+    if (swashm_charge(c, 16)) {
+        return SWASHM_OUTOFFUEL;
+    }
+    PlugHttp *h = plughandle(s, PLUGARG(c, 0));
+    if (h) {
+        plughttpclose(s->p, h);
+    }
+    return SWASHM_OK;
+}
+
 
 // The ABI's imports, with their types. Those without a function are
 // the ones this version doesn't provide.
@@ -1428,10 +1940,10 @@ static PlugAbi plugabi[] = {
     {"fs_list",         {PI,PI,PI,PI},    4, PI, plug_fslist},
     {"fs_mkdir",        {PI,PI},          2, PI, plug_fsmkdir},
     {"fs_remove",       {PI,PI},          2, PI, plug_fsremove},
-    {"http_open",       {PI,PI,PI,PI},    4, PI, 0},
-    {"http_head",       {PI,PI,PI},       3, PI, 0},
-    {"http_read",       {PI,PI,PI},       3, PI, 0},
-    {"http_close",      {PI},             1, 0,  0},
+    {"http_open",       {PI,PI,PI,PI},    4, PI, plug_httpopen},
+    {"http_head",       {PI,PI,PI},       3, PI, plug_httphead},
+    {"http_read",       {PI,PI,PI},       3, PI, plug_httpread},
+    {"http_close",      {PI},             1, 0,  plug_httpclose},
     {"agent_fs_read",   {PI,PI,PL,PI,PI}, 5, PI, 0},
     {"agent_fs_write",  {PI,PI,PI,PI,PI}, 5, PI, 0},
     {"agent_fs_stat",   {PI,PI,PI},       3, PI, 0},
@@ -1479,20 +1991,20 @@ static PlugExport plugexports[] = {
     {"prospero_fini",         0,       0, 0,          1},
     {"prospero_on_tool_call", plugi32, 1, SWASHM_I32, 1},
     {"prospero_on_record",    plugi32, 1, SWASHM_I32, 1},
-    {"prospero_tool",         plugi32, 1, SWASHM_I32, 0},
+    {"prospero_tool",         plugi32, 1, SWASHM_I32, 1},
     {"prospero_endpoint_encode", plugi32, 1, SWASHM_I32, 0},
     {"prospero_endpoint_decode", plugi32, 1, SWASHM_I32, 0},
     {"prospero_search_encode",   plugi32, 1, SWASHM_I32, 1},
     {"prospero_search_decode",   plugi32, 1, SWASHM_I32, 1},
 };
 
-static swashm_Config plugconfig(Plugin *p);
+static swashm_Config plugconfig(Plugin *p, PlugInst *in);
 
 // The store region an instance takes (Swashm's bound with headroom),
 // or -1 if the module asks more than its limits allow.
 static iz plugsize(Plugin *p)
 {
-    swashm_Config     sc = plugconfig(p);
+    swashm_Config     sc = plugconfig(p, 0);
     swashm_ExecConfig xc = {PLUG_STACK, PLUG_FRAMES, 0};
     iz n = swashm_storebytes() + swashm_execbytes(&xc, &sc);
     iz in = swashm_instancebytes(p->module, &sc);
@@ -1525,10 +2037,11 @@ static_assert(EV_COUNT <= 64);
 // without; and the kinds of its searches.
 static void plugmanifest(Plugin *p, Arena scratch)
 {
-    p->alltools = 1;
-    p->tools    = {};
-    p->kinds    = {};
-    p->recmask  = 0;
+    p->alltools  = 1;
+    p->tools     = {};
+    p->kinds     = {};
+    p->toolnames = {};
+    p->recmask   = 0;
     for (i32 k = 1; k < EV_COUNT; k++) {
         p->recmask |= (u64)evinfo[k].durable << k;
     }
@@ -1574,6 +2087,13 @@ static void plugmanifest(Plugin *p, Arena scratch)
             Str kind = jsonstr(jsonget(k, "kind"));
             if (kind.len) {
                 p->kinds = push(&p->modperm, p->kinds, clone(&p->modperm, kind));
+            }
+        }
+        Json *ts = jsonget(d.root, "tools");
+        for (Json *k = ts->type==JSON_ARRAY ? ts->child : 0; k; k = k->next) {
+            Str name = jsonstr(jsonget(k, "name"));
+            if (name.len) {
+                p->toolnames = push(&p->modperm, p->toolnames, clone(&p->modperm, name));
             }
         }
     }
@@ -1666,6 +2186,7 @@ static b32 plugload(Plugin *p, Arena scratch)
         p->abi[i] = k;
         p->usesfiles |= startswith(name, "fs_");
         p->usessleep |= name == "sleep";
+        p->usesnet   |= startswith(name, "http_");
     }
 
     // Its handlers of the right types
@@ -1689,6 +2210,7 @@ static b32 plugload(Plugin *p, Arena scratch)
         }
         p->hasjudge  |= x->name == "prospero_on_tool_call";
         p->hasrecord |= x->name == "prospero_on_record";
+        p->hastool   |= x->name == "prospero_tool";
         codecs += x->name=="prospero_search_encode" || x->name=="prospero_search_decode";
     }
     p->hassearch = codecs == 2;
@@ -1782,46 +2304,57 @@ static void *plugalloc(void *ctx, void *ptr, swashm_Size old, swashm_Size size,
     return os_commit(in->mems[i], size) ? ptr : 0;
 }
 
-static swashm_Config plugconfig(Plugin *p)
+static swashm_Config plugconfig(Plugin *p, PlugInst *in)
 {
     swashm_Config c = {};
     i64 pages = p->conf.memory >> 16;
     c.mempages = (unsigned long long)(pages>0 ? pages : 1);
     c.alloc    = plugalloc;
-    c.allocctx = p->inst;  // set again when an instance is made
+    c.allocctx = in;
     return c;
 }
 
-static void plugfsgiveup(Plugin *p);
+static void plugfsgiveup(PlugSlot *s);
 
-// The instance let go, and the call in it with its wait.
-static void plugdiscard(Plugin *p)
+// The instance let go, and the call in it with its wait. A worker's
+// work region goes with it.
+static void plugdiscard(PlugSlot *s)
 {
-    plugfsgiveup(p);
-    p->wait     = {};
-    p->deadline = 0;
-    p->cancel   = 0;
-    p->late     = 0;
-    PlugInst *in = p->inst;
-    if (!in) {
-        return;
+    Plugin *p = s->p;
+    plugfsgiveup(s);
+    plughttpend(s);
+    s->wait     = {};
+    s->deadline = 0;
+    s->cancel   = 0;
+    s->late     = 0;
+    PlugInst *in = s->inst;
+    if (in) {
+        if (in->store) {
+            swashm_release(in->store);  // its memories, through plugalloc
+        }
+        for (i32 i = 0; i < in->nmems; i++) {
+            os_release(in->os, in->mems[i]);  // should it not have
+        }
+        os_release(p->os, in->region);  // the PlugInst with it
+        s->inst  = 0;
+        s->ready = 0;
+        s->phase = PH_NONE;
     }
-    if (in->store) {
-        swashm_release(in->store);  // its memories, through plugalloc
+    if (s->role==PR_WORKER && s->workregion) {
+        os_release(p->os, s->workregion);
+        s->workregion = 0;
+        s->work     = {};
+        s->input    = s->body = {};
+        s->rbody    = 0;
+        s->rbodylen = s->rbodycap = 0;
     }
-    for (i32 i = 0; i < in->nmems; i++) {
-        os_release(in->os, in->mems[i]);  // should it not have
-    }
-    Region *r = in->region;
-    os_release(p->os, r);  // the PlugInst with it
-    p->inst  = 0;
-    p->ready = 0;
-    p->phase = PH_NONE;
 }
 
 static void plugdrop(Plugin *p)
 {
-    plugdiscard(p);
+    for (i32 i = 0; i < PLUG_SLOTS; i++) {
+        plugdiscard(&p->slots[i]);
+    }
     if (p->modregion) {
         os_release(p->os, p->modregion);
     }
@@ -1832,19 +2365,23 @@ static void plugdrop(Plugin *p)
     p->tools      = {};
     p->alltools   = 0;
     p->kinds      = {};
+    p->toolnames  = {};
     p->hasjudge   = 0;
     p->hasrecord  = 0;
     p->hassearch  = 0;
+    p->hastool    = 0;
     p->recmask    = 0;
     p->usesfiles  = 0;
     p->usessleep  = 0;
+    p->usesnet    = 0;
     p->storebytes = 0;
 }
 
 // A new instance's store, exec and imports. Returns 0, with why, if
 // the memory can't be had.
-static Str plugnewinst(Plugin *p)
+static Str plugnewinst(PlugSlot *s)
 {
+    Plugin *p    = s->p;
     iz      size = (iz)sizeof(PlugInst) + 64 + p->storebytes;
     Region *r    = os_reserve(p->os, size + 4096);
     if (!r || !os_commit(r, size)) {
@@ -1855,16 +2392,16 @@ static Str plugnewinst(Plugin *p)
     *in = {};
     in->os     = p->os;
     in->region = r;
-    p->inst    = in;
+    s->inst    = in;
 
     byte         *beg = r->base + ((sizeof(PlugInst) + 63) & ~(uz)63);
     swashm_Arena  sa  = {beg, r->base + size};
-    swashm_Config sc  = plugconfig(p);
+    swashm_Config sc  = plugconfig(p, in);
     swashm_ExecConfig xc = {PLUG_STACK, PLUG_FRAMES, 0};
     in->store = swashm_newstore(&sa, &sc);
     in->exec  = in->store ? swashm_newexec(in->store, &xc) : 0;
     if (!in->exec) {
-        plugdiscard(p);
+        plugdiscard(s);
         return "its instance's region is too small (a bug)";
     }
     return {};
@@ -1907,10 +2444,10 @@ struct PlugRun {
     Str why;
 };
 
-static void plugtrace(Plugin *p, Arena scratch)
+static void plugtrace(PlugSlot *s, Arena scratch)
 {
     swashm_Frame f[16];
-    iz           n = swashm_backtrace(p->inst->exec, f, countof(f));
+    iz           n = swashm_backtrace(s->inst->exec, f, countof(f));
     for (iz i = 0; i<n && i<countof(f); i++) {
         Buf b(&scratch, 256);
         print(&b, "  at ");
@@ -1924,44 +2461,44 @@ static void plugtrace(Plugin *p, Arena scratch)
             print(&b, ", byte 0x");
             printhex(&b, (u64)f[i].offset, 0);
         }
-        pluglog(p, PLOG_HOST, finish(&b));
+        pluglog(s->p, PLOG_HOST, finish(&b));
     }
     if (n > countof(f)) {
         Buf b(&scratch, 64);
         print(&b, "  and ");
         print(&b, (i64)(n - countof(f)));
         print(&b, " more");
-        pluglog(p, PLOG_HOST, finish(&b));
+        pluglog(s->p, PLOG_HOST, finish(&b));
     }
 }
 
-static PlugRun plugafter(Plugin *p, Arena *a, swashm_Result r, i64 given)
+static PlugRun plugafter(PlugSlot *s, Arena *a, swashm_Result r, i64 given)
 {
     PlugRun out  = {};
-    i64     used = given - swashm_fuel(p->inst->exec);
-    p->spent    += used;
-    p->callfuel += used;
-    p->need      = r.need;
+    i64     used = given - swashm_fuel(s->inst->exec);
+    s->spent    += used;
+    s->callfuel += used;
+    s->need      = r.need;
     if (r.status == SWASHM_OK) {
         out.status = 1;
         return out;
-    } else if (r.status==SWASHM_YIELDED && r.resumable && p->phase!=PH_FINI) {
+    } else if (r.status==SWASHM_YIELDED && r.resumable && s->phase!=PH_FINI) {
         return out;  // it waits: resumed when its wait is over
     } else if (r.status==SWASHM_OUTOFFUEL && r.resumable) {
-        i64 left = p->budget - p->spent;
+        i64 left = s->budget - s->spent;
         if (left>0 && left>=r.need) {
             return out;  // more at the next step
         }
         out.status = -1;
-        if (p->cancel) {
+        if (s->cancel) {
             out.why = "it didn't return once cancelled";
             return out;
         }
         Buf b(a, 96);
         print(&b, "it ran out of fuel (");
-        printmfuel(&b, p->callbudget);
+        printmfuel(&b, s->callbudget);
         print(&b, ", in ");
-        printms(&b, p->busy);
+        printms(&b, s->busy);
         print(&b, " of computing)");
         out.why = finish(&b);
         return out;
@@ -1976,90 +2513,92 @@ static PlugRun plugafter(Plugin *p, Arena *a, swashm_Result r, i64 given)
     return out;
 }
 
-static i64 plugfuel(Plugin *p, i64 need)
+static i64 plugfuel(PlugSlot *s, i64 need)
 {
-    i64 left = p->budget - p->spent;
+    i64 left = s->budget - s->spent;
     i64 give = need>PLUG_SLICE ? need : PLUG_SLICE;
     give = give<left ? give : left;
-    swashm_setfuel(p->inst->exec, give);
+    swashm_setfuel(s->inst->exec, give);
     return give;
 }
 
 // Whether its instance exports a function by this name.
-static b32 plughas(Plugin *p, Str name)
+static b32 plughas(PlugSlot *s, Str name)
 {
-    return swashm_export(p->inst->inst, {name.data, name.len}).kind == SWASHM_EXTERN_FUNC;
+    return swashm_export(s->inst->inst, {name.data, name.len}).kind == SWASHM_EXTERN_FUNC;
 }
 
 // A call's state as it begins: budget its fuel between waits, and
 // deadline its time, 0 for none.
-static void plugbegin(Plugin *p, i64 budget, i64 deadline)
+static void plugbegin(PlugSlot *s, i64 budget, i64 deadline)
 {
-    p->budget     = budget;
-    p->callbudget = budget;
-    p->spent      = 0;
-    p->callfuel   = 0;
-    p->busy       = 0;
-    p->need       = 0;
-    p->deadline   = deadline;
-    p->cancel     = 0;
-    p->late       = 0;
-    p->wait       = {};
-    p->result     = {};
+    plughttpend(s);  // a call's handles end with it
+    s->budget     = budget;
+    s->callbudget = budget;
+    s->spent      = 0;
+    s->callfuel   = 0;
+    s->busy       = 0;
+    s->need       = 0;
+    s->deadline   = deadline;
+    s->cancel     = 0;
+    s->late       = 0;
+    s->wait       = {};
+    s->result     = {};
 }
 
-static PlugRun plugcall(Plugin *p, Arena *a, Str name, b32 arg, i64 budget, i64 deadline)
+static PlugRun plugcall(PlugSlot *s, Arena *a, Str name, b32 arg, i64 budget, i64 deadline)
 {
-    swashm_Extern f = swashm_export(p->inst->inst, {name.data, name.len});
-    plugbegin(p, budget, deadline);
+    swashm_Extern f = swashm_export(s->inst->inst, {name.data, name.len});
+    plugbegin(s, budget, deadline);
     swashm_Val v = {SWASHM_I32, {}};
-    v.as.i32 = (i32)p->input.len;
-    i64 given = plugfuel(p, 0);
-    i64 began = os_ticks(p->os);
-    swashm_Result r = swashm_call(p->inst->exec, f.as.func, &v, arg, &p->result,
+    v.as.i32 = (i32)s->input.len;
+    i64 given = plugfuel(s, 0);
+    i64 began = os_ticks(s->p->os);
+    swashm_Result r = swashm_call(s->inst->exec, f.as.func, &v, arg, &s->result,
                                   name=="prospero_fini" || name=="_initialize" ? 0 : 1);
-    p->busy += os_ticks(p->os) - began;
-    return plugafter(p, a, r, given);
+    s->busy += os_ticks(s->p->os) - began;
+    return plugafter(s, a, r, given);
 }
 
-static PlugRun plugresume(Plugin *p, Arena *a, i64 need)
+static PlugRun plugresume(PlugSlot *s, Arena *a, i64 need)
 {
-    i64 given = plugfuel(p, need);
-    i64 began = os_ticks(p->os);
-    swashm_Result r = swashm_resume(p->inst->exec);
-    p->busy += os_ticks(p->os) - began;
-    return plugafter(p, a, r, given);
+    i64 given = plugfuel(s, need);
+    i64 began = os_ticks(s->p->os);
+    swashm_Result r = swashm_resume(s->inst->exec);
+    s->busy += os_ticks(s->p->os) - began;
+    return plugafter(s, a, r, given);
 }
 
 
 // Calls
 
 // A call's input and body, copies in the work arena, and an empty reply.
-static void plugsetinput(Plugin *p, Str input, Str body = {})
+static void plugsetinput(PlugSlot *s, Str input, Str body = {})
 {
-    p->work     = newarena(p->workregion);
-    p->input    = clone(&p->work, input);
-    p->body     = clone(&p->work, body);
-    p->replylen = 0;
-    p->rbody    = 0;
-    p->rbodylen = p->rbodycap = 0;
+    s->work     = newarena(s->workregion);
+    s->input    = clone(&s->work, input);
+    s->body     = clone(&s->work, body);
+    s->replylen = 0;
+    s->rbody    = 0;
+    s->rbodylen = s->rbodycap = 0;
 }
 
-static Str plugreply(Plugin *p)
+static Str plugreply(PlugSlot *s)
 {
-    return {p->reply, p->replylen};
+    return {s->reply, s->replylen};
 }
 
 // init's input, as prospero.h has it.
-static Str pluginitinput(Plugin *p, Arena *a)
+static Str pluginitinput(PlugSlot *s, Arena *a)
 {
+    Plugin *p = s->p;
     Buf     b(a, 512 + p->conf.config.len);
     JsonOut w = {&b};
     putobject(&w);
     putintkey(&w, "abi", 1);
     putstrkey(&w, "prospero", PROSPERO_VERSION);
     putstrkey(&w, "plugin", p->name);
-    putstrkey(&w, "role", "main");
+    putstrkey(&w, "role", s->role==PR_MAIN ? Str("main") : Str("worker"));
 #if _WIN32
     putstrkey(&w, "os", "windows");
 #elif __APPLE__
@@ -2068,6 +2607,14 @@ static Str pluginitinput(Plugin *p, Arena *a)
     putstrkey(&w, "os", "linux");
 #endif
     putstrkey(&w, "data", p->conf.datadir);
+    putkey(&w, "secrets");
+    putarray(&w);
+    for (iz i = 0; i < p->conf.secretnames.len; i++) {
+        if (p->conf.secretvalues[i].len) {
+            putstr(&w, p->conf.secretnames[i]);
+        }
+    }
+    putend(&w);
     putkey(&w, "config");
     putraw(&w, p->conf.config.len ? p->conf.config : Str("{}"));
     putend(&w);
@@ -2086,17 +2633,24 @@ static PlugResult plugfailure(Str why)
     return r;
 }
 
-// A job ends: its result to the engine, and the job gone.
+// A job ends: its result to the engine, and the job gone, a tool
+// call's region with it.
 static void plugfinish(Plugin *p, PlugJob *j, PlugResult *r, PlugDone *done, void *ctx)
 {
     if (j->kind == PJ_JUDGE) {
         p->judged++;
         p->failed += r->why.data != 0;
+    } else if (j->kind == PJ_TOOL) {
+        p->tooled++;
+        p->toolfailed += r->why.data || r->code;
     } else {
         p->coded++;
         p->codedfailed += r->why.data || r->code;
     }
     done(ctx, p, j, r);
+    if (j->kind == PJ_TOOL) {
+        os_release(p->os, j->region);  // j with it
+    }
 }
 
 static PlugJob *plugpop(Plugin *p)
@@ -2117,18 +2671,48 @@ static void plugretail(Plugin *p)
     }
 }
 
-// Fail every judgment waiting, and the one running, as when the plugin
-// fails or is unloaded. A call running goes on, its result for no one.
+static PlugJob *plugtoolpop(Plugin *p)
+{
+    PlugJob *j = p->thead;
+    p->thead = j->next;
+    p->ttail = p->thead ? p->ttail : 0;
+    p->ntjobs--;
+    j->next = 0;
+    return j;
+}
+
+static void plugtoolpush(Plugin *p, PlugJob *j)
+{
+    j->next = 0;
+    if (p->ttail) {
+        p->ttail->next = j;
+    } else {
+        p->thead = j;
+    }
+    p->ttail = j;
+    p->ntjobs++;
+}
+
+// Fail every job waiting, and those running, as when the plugin fails
+// or is unloaded. A call running goes on, its result for no one.
 static void plugflush(Plugin *p, Str why, PlugDone *done, void *ctx)
 {
-    if (p->job) {
-        PlugJob   *j = p->job;
-        PlugResult r = plugfailure(why);
-        p->job = 0;
-        plugfinish(p, j, &r, done, ctx);
+    for (i32 i = 0; i < PLUG_SLOTS; i++) {
+        PlugSlot *s = &p->slots[i];
+        if (s->job) {
+            PlugJob   *j = s->job;
+            PlugResult r = plugfailure(why);
+            s->job = 0;
+            plugfinish(p, j, &r, done, ctx);
+        }
     }
     while (p->head) {
         PlugJob   *j = plugpop(p);
+        PlugResult r = plugfailure(why);
+        plugfinish(p, j, &r, done, ctx);
+    }
+    while (p->thead) {
+        PlugJob   *j = plugtoolpop(p);
         PlugResult r = plugfailure(why);
         plugfinish(p, j, &r, done, ctx);
     }
@@ -2136,25 +2720,49 @@ static void plugflush(Plugin *p, Str why, PlugDone *done, void *ctx)
 }
 
 // The instance failed: discarded, with why logged, and its trace.
-static void plugcrash(Plugin *p, Arena scratch, Str why)
+static void plugcrash(PlugSlot *s, Arena scratch, Str why)
 {
-    pluglog(p, PLOG_HOST, why);
-    if (p->inst) {
-        plugtrace(p, scratch);
+    pluglog(s->p, PLOG_HOST, why);
+    if (s->inst) {
+        plugtrace(s, scratch);
     }
-    plugdiscard(p);
+    plugdiscard(s);
 }
 
-// Ask a judgment or a codec call, with a body the submitter keeps until
-// the job ends or it forgets the job. Returns 0 if too many wait
+// Ask a judgment, a codec call or a tool call, with a body the
+// submitter keeps until the job ends or it forgets the job. A tool call
+// lives in a region of its own, which goes as it ends: tool calls last,
+// and an arena of them all might never drain. Returns 0 if too many wait
 // already.
 static b32 plugsubmit(Plugin *p, i32 kind, Str input, i64 deadline, Str who, i64 serial,
                       Str body = {})
 {
+    if (kind == PJ_TOOL) {
+        if (p->ntjobs >= PLUG_JOBSMAX) {
+            return 0;
+        }
+        iz      size = (iz)sizeof(PlugJob) + input.len + who.len + 256;
+        Region *r    = os_reserve(p->os, size + 4096);
+        if (!r) {
+            return 0;
+        }
+        Arena    a = newarena(r);
+        PlugJob *j = alloc<PlugJob>(&a);
+        j->region   = r;
+        j->kind     = kind;
+        j->deadline = deadline;
+        j->input    = clone(&a, input);
+        j->body     = body;
+        j->who      = clone(&a, who);
+        j->serial   = serial;
+        plugtoolpush(p, j);
+        return 1;
+    }
+
     if (p->njobs >= PLUG_JOBSMAX) {
         return 0;
     }
-    if (!p->head && !p->job) {
+    if (!p->head && !p->slots[0].job) {
         p->jobs = newarena(p->jobregion);  // all drained: begin again
     }
     PlugJob *j = alloc<PlugJob>(&p->jobs);
@@ -2177,24 +2785,25 @@ static b32 plugsubmit(Plugin *p, i32 kind, Str input, i64 deadline, Str who, i64
 // Cancel the call running, why logged: its imports return
 // PROSPERO_ECANCELED from now on, its wait ends with that at once, and
 // it has at most PLUG_CANCELFUEL more to return in.
-static void plugcancel(Plugin *p, Str why)
+static void plugcancel(PlugSlot *s, Str why)
 {
-    if (p->phase==PH_NONE || p->cancel) {
+    if (s->phase==PH_NONE || s->cancel) {
         return;
     }
-    pluglog(p, PLOG_HOST, why);
-    p->cancel = 1;
-    if (p->wait.kind && !p->wait.done) {
-        plugfsgiveup(p);
-        plugwaitdone(p, PLUG_ECANCELED);
+    pluglog(s->p, PLOG_HOST, why);
+    s->cancel = 1;
+    if (s->wait.kind && !s->wait.done) {
+        plugfsgiveup(s);
+        plugwaitdone(s, PLUG_ECANCELED);
     } else {
-        i64 most = p->spent + PLUG_CANCELFUEL;
-        p->budget = p->budget<most ? p->budget : most;
+        i64 most = s->spent + PLUG_CANCELFUEL;
+        s->budget = s->budget<most ? s->budget : most;
     }
 }
 
 // Drop the jobs for who's serial, as for a cancelled call: one running
-// is cancelled, its result for no one.
+// is cancelled, its result for no one. A worker starting for a tool
+// call goes on starting.
 static void plugforget(Plugin *p, Str who, i64 serial)
 {
     for (PlugJob **pp = &p->head; *pp;) {
@@ -2207,12 +2816,37 @@ static void plugforget(Plugin *p, Str who, i64 serial)
         }
     }
     plugretail(p);
-    PlugJob *j = p->job;
-    if (j && j->who==who && j->serial==serial) {
-        p->job = 0;
-        plugcancel(p, j->kind==PJ_JUDGE
-            ? Str("a call it judged is no longer wanted, so it is cancelled")
-            : Str("a search it coded for is no longer wanted, so it is cancelled"));
+    for (PlugJob **pp = &p->thead; *pp;) {
+        PlugJob *j = *pp;
+        if (j->who==who && j->serial==serial) {
+            *pp = j->next;
+            p->ntjobs--;
+            os_release(p->os, j->region);
+        } else {
+            pp = &j->next;
+        }
+    }
+    p->ttail = 0;
+    for (PlugJob *t = p->thead; t; t = t->next) {
+        p->ttail = t;
+    }
+    for (i32 i = 0; i < PLUG_SLOTS; i++) {
+        PlugSlot *s = &p->slots[i];
+        PlugJob  *j = s->job;
+        if (!j || !(j->who==who && j->serial==serial)) {
+            continue;
+        }
+        s->job = 0;
+        if (s->phase == PH_JOB) {
+            plugcancel(s, j->kind==PJ_JUDGE
+                ? Str("a call it judged is no longer wanted, so it is cancelled")
+                : j->kind==PJ_TOOL
+                ? Str("a tool call is no longer wanted, so it is cancelled")
+                : Str("a search it coded for is no longer wanted, so it is cancelled"));
+        }
+        if (j->kind == PJ_TOOL) {
+            os_release(p->os, j->region);
+        }
     }
 }
 
@@ -2229,7 +2863,7 @@ static b32 plugtakesrec(Plugin *p, i32 ev)
 // ready to take its place, and its records with it, once it is idle.
 static b32 plugrecnext(Plugin *p)
 {
-    return p->rcount && !(p->succ && p->succ->state==PLUGIN_ON && p->succ->ready);
+    return p->rcount && !(p->succ && p->succ->state==PLUGIN_ON && p->succ->slots[0].ready);
 }
 
 // A protocol record for it, queued, without its newline: past
@@ -2286,21 +2920,23 @@ static void plugrecdrop(Plugin *p)
     p->rtail  = 0;
 }
 
-// The oldest record taken from the ring, as a record call's input.
-static void plugrecinput(Plugin *p)
+// The oldest record taken from the ring, as the main instance's record
+// call's input.
+static void plugrecinput(PlugSlot *m)
 {
+    Plugin  *p    = m->p;
     PlugRec *r    = &p->recs[p->rfirst];
     Str      line = {p->ring + r->off%PLUG_RECRING, r->len};
-    p->work = newarena(p->workregion);
-    Buf b(&p->work, line.len + 64);
+    m->work = newarena(m->workregion);
+    Buf b(&m->work, line.len + 64);
     print(&b, "{\"record\":");
     print(&b, line);
     print(&b, ",\"dropped\":");
     print(&b, r->dropped);
     putbyte(&b, '}');
-    p->input    = finish(&b);
-    p->body     = {};
-    p->replylen = 0;
+    m->input    = finish(&b);
+    m->body     = {};
+    m->replylen = 0;
     p->rfirst   = (i32)((p->rfirst + 1) % PLUG_RECORDS);
     p->rcount--;
 }
@@ -2314,116 +2950,193 @@ static i64 plugsooner(i64 due, i64 at)
     return at>0 && (due<0 || at<due) ? at : due;
 }
 
+// When a slot's call next needs a step: 0 while it can go on, else the
+// sooner of its wait's end and its deadline, -1 for none, as for a slot
+// without a call.
+static i64 plugcalldue(PlugSlot *s)
+{
+    if (s->phase == PH_NONE) {
+        return -1;
+    } else if (!s->wait.kind || s->wait.done) {
+        return 0;
+    }
+    i64 due = s->wait.kind==PW_SLEEP ? s->wait.until : -1;
+    for (i32 k = 0; k < PLUG_HANDLES; k++) {
+        PlugHttp *h = &s->http[k];
+        due = h->id && !h->ended ? plugsooner(due, h->deadline) : due;
+    }
+    return plugsooner(due, s->cancel ? 0 : s->deadline);
+}
+
 // When it next needs a step, in os_ticks: 0 while it has work it can do
-// (so due at any now, however late a caller read its clock); while its
-// call waits, the soonest of its wait's end, its deadline, and those of
-// the judgments queued; else -1.
+// (so due at any now, however late a caller read its clock); else the
+// soonest of its calls' waits' ends and deadlines, those of the jobs
+// queued, and an idle worker's time to go; else -1.
 static i64 plugdue(Plugin *p)
 {
     if (p->state != PLUGIN_ON) {
-        return p->head || p->job || p->rcount ? 0 : -1;  // all to end at once
-    }
-    i64 due = -1;
-    if (p->phase != PH_NONE) {
-        if (!p->wait.kind || p->wait.done) {
-            return 0;
+        b32 any = p->head || p->thead || p->rcount;
+        for (i32 i = 0; i < PLUG_SLOTS; i++) {
+            any |= p->slots[i].job || (i && p->slots[i].inst);
         }
-        due = p->wait.kind==PW_SLEEP ? p->wait.until : -1;
-        due = plugsooner(due, p->cancel ? 0 : p->deadline);
-    } else if ((!p->inst || p->ready) && (p->eager || p->head || plugrecnext(p))) {
+        return any ? 0 : -1;  // all to end at once
+    }
+    PlugSlot *m   = &p->slots[0];
+    i64       due = plugcalldue(m);
+    if (!due) {
+        return 0;
+    } else if (m->phase==PH_NONE && (!m->inst || m->ready) &&
+               (p->eager || p->head || plugrecnext(p))) {
         return 0;
     }
     for (PlugJob *j = p->head; j; j = j->next) {
         due = plugsooner(due, j->deadline);
     }
+
+    for (i32 i = 1; i < PLUG_SLOTS; i++) {
+        PlugSlot *w = &p->slots[i];
+        i64       d = plugcalldue(w);
+        if (!d) {
+            return 0;
+        } else if (w->phase == PH_NONE) {
+            if (w->job || p->thead) {
+                return 0;  // a call to begin, or an instance to make for it
+            } else if (w->ready) {
+                due = plugsooner(due, w->idle + PLUG_IDLE);
+            }
+        }
+        due = plugsooner(due, d);
+        if (w->job && w->phase!=PH_JOB) {
+            due = plugsooner(due, w->job->deadline);  // as its worker starts
+        }
+    }
+    for (PlugJob *j = p->thead; j; j = j->next) {
+        due = plugsooner(due, j->deadline);
+    }
     return due;
 }
 
-// A call failed before the plugin was ready: it fails, until reloaded.
-static void plugbroke(Plugin *p, Arena scratch, Str what, Str why)
+// The main instance failed before it was ready: the plugin fails, until
+// reloaded.
+static void plugbroke(PlugSlot *s, Arena scratch, Str what, Str why)
 {
-    plugcrash(p, scratch, why);
-    plugfail(p, concat(&scratch, concat(&scratch, what, " failed: "), why));
+    plugcrash(s, scratch, why);
+    plugfail(s->p, concat(&scratch, concat(&scratch, what, " failed: "), why));
+}
+
+// A worker failed as it started: discarded, why logged, and the tool
+// call it started for fails, the plugin going on.
+static void plugworkerbroke(PlugSlot *s, Arena scratch, Str why, PlugDone *done, void *ctx)
+{
+    plugcrash(s, scratch, why);
+    if (s->job) {
+        PlugJob   *j = s->job;
+        PlugResult r = plugfailure(why);
+        s->job = 0;
+        plugfinish(s->p, j, &r, done, ctx);
+    }
 }
 
 // The call running is past its deadline: a judgment asks about its call
-// at once, and the call is cancelled.
-static void pluglate(Plugin *p, PlugDone *done, void *ctx)
+// at once, a tool call fails, and the call is cancelled.
+static void pluglate(PlugSlot *s, PlugDone *done, void *ctx)
 {
-    if (p->phase==PH_JOB && p->job) {
-        PlugJob   *j = p->job;
+    b32 tool = s->phase==PH_JOB && s->jobkind==PJ_TOOL;
+    if (s->phase==PH_JOB && s->job) {
+        PlugJob   *j = s->job;
         PlugResult r = plugfailure("it didn't answer in time");
-        p->job = 0;
-        plugfinish(p, j, &r, done, ctx);
+        r.late = 1;
+        s->job = 0;
+        plugfinish(s->p, j, &r, done, ctx);
     }
-    plugcancel(p, "a call took too long, so it is cancelled");
-    p->late = 1;
+    plugcancel(s, tool ? Str("a tool call took too long, so it is cancelled")
+                       : Str("a call took too long, so it is cancelled"));
+    s->late = 1;
 }
 
-// A new instance, its imports made and its start function begun.
-static PlugRun plugstart(Plugin *p, Arena *scratch, i64 now)
+// A work region's reservation, smaller in a 32-bit address space.
+static iz plugworkbytes()
 {
+    return (iz)(sizeof(void *)==8 ? 1024 : 128) << 20;
+}
+
+// A new instance, its imports made and its start function begun. Not
+// begun, without an instance, its run says why.
+static PlugRun plugstart(PlugSlot *s, Arena *scratch, i64 now)
+{
+    Plugin *p   = s->p;
     PlugRun run = {-1, {}};
-    Str     why = plugnewinst(p);
+    if (!s->workregion) {
+        s->workregion = os_reserve(p->os, plugworkbytes());
+        if (!s->workregion) {
+            run.why = "there isn't the memory for an instance";
+            return run;
+        }
+        s->work = newarena(s->workregion);
+    }
+    if (!s->reply) {
+        s->reply = allocbytes(&p->perm, PLUG_REPLYMAX);
+    }
+    Str why = plugnewinst(s);
     if (why.len) {
-        plugfail(p, why);
+        run.why = why;
         return run;
     }
     Slice<swashm_Extern> imps = {};
     for (iz i = 0; i < p->nimports; i++) {
         PlugAbi         *a  = &plugabi[p->abi[i]];
         swashm_Type      rt = a->result;
-        swashm_FuncType *ft = swashm_newfunctype(p->inst->store, a->params,
+        swashm_FuncType *ft = swashm_newfunctype(s->inst->store, a->params,
                                                  a->nparams, &rt, rt ? 1 : 0);
         swashm_Extern    x  = {};
         x.kind    = SWASHM_EXTERN_FUNC;
-        x.as.func = ft ? swashm_newfunc(p->inst->store, ft, a->fn, p) : 0;
+        x.as.func = ft ? swashm_newfunc(s->inst->store, ft, a->fn, s) : 0;
         if (!x.as.func) {
-            plugdiscard(p);
-            plugfail(p, "its instance's region is too small (a bug)");
+            plugdiscard(s);
+            run.why = "its instance's region is too small (a bug)";
             return run;
         }
         imps = push(scratch, imps, x);
     }
-    p->phase    = PH_START;
-    p->initfuel = p->initbusy = 0;
-    plugbegin(p, p->conf.fuel*PLUG_INITTIMES, now + p->conf.timeout*PLUG_INITTIMES);
-    i64 given = plugfuel(p, 0);
+    s->phase    = PH_START;
+    s->initfuel = s->initbusy = 0;
+    plugbegin(s, p->conf.fuel*PLUG_INITTIMES, now + p->conf.timeout*PLUG_INITTIMES);
+    i64 given = plugfuel(s, 0);
     i64 began = os_ticks(p->os);
-    swashm_Result r = swashm_instantiate(p->inst->exec, p->module, imps.data, imps.len);
-    p->busy += os_ticks(p->os) - began;
-    p->inst->inst = r.instance;
-    return plugafter(p, scratch, r, given);
+    swashm_Result r = swashm_instantiate(s->inst->exec, p->module, imps.data, imps.len);
+    s->busy += os_ticks(p->os) - began;
+    s->inst->inst = r.instance;
+    return plugafter(s, scratch, r, given);
 }
 
 // The verdict of a judgment's call that returned.
-static PlugResult plugverdict(Plugin *p, Arena *a)
+static PlugResult plugverdict(PlugSlot *s, Arena *a)
 {
     PlugResult r = {};
-    i32        v = p->result.as.i32;
-    r.reply = clone(a, plugreply(p));
+    i32        v = s->result.as.i32;
+    r.reply = clone(a, plugreply(s));
     if (v<PLUG_PASS || v>PLUG_ASK) {
         Buf b(a, 64);
         print(&b, "it gave no verdict, but ");
         print(&b, (i64)v);
         r.verdict = PLUG_ASK;
         r.why     = finish(&b);
-        pluglog(p, PLOG_HOST, r.why);
+        pluglog(s->p, PLOG_HOST, r.why);
     } else {
         r.verdict = v;
     }
     return r;
 }
 
-// The result of a codec's call that returned: its return value, its
-// reply, and its reply's body, which stays in the work arena until the
-// next call begins.
-static PlugResult plugcoded(Plugin *p, Arena *a)
+// The result of a codec's or a tool's call that returned: its return
+// value, its reply, and its reply's body, which stays in the work arena
+// until the next call begins.
+static PlugResult plugcoded(PlugSlot *s, Arena *a)
 {
     PlugResult r = {};
-    r.code  = p->result.as.i32;
-    r.reply = clone(a, plugreply(p));
-    r.body  = {p->rbody, p->rbodylen};
+    r.code  = s->result.as.i32;
+    r.reply = clone(a, plugreply(s));
+    r.body  = {s->rbody, s->rbodylen};
     return r;
 }
 
@@ -2433,61 +3146,62 @@ static Str plugjobfn(i32 kind)
     switch (kind) {
     case PJ_SEARCHENC: return "prospero_search_encode";
     case PJ_SEARCHDEC: return "prospero_search_decode";
+    case PJ_TOOL:      return "prospero_tool";
     }
     return "prospero_on_tool_call";
 }
 
-// One step: what time ended first (judgments waiting past their
-// deadlines, the call running past its own, a sleep), then a slice of
-// the call running, or the next call begun, a judgment before a record,
-// and those after it while each finishes at once, up to one judgment or
-// record a step. Judgments that end go to done. With drain, the call
-// running goes on to its end, and none begins.
-static void plugstepx(Plugin *p, Arena scratch, i64 now, b32 drain, PlugDone *done, void *ctx)
+// A step of one instance: what time ended first (the call running past
+// its deadline, a sleep), then a slice of the call running, or the next
+// call begun, and those after it while each finishes at once, up to one
+// job or record a step. The main instance takes judgments before
+// records; a worker takes the tool call it was given (plugstepx). Jobs
+// that end go to done. With drain, the call running goes on to its end,
+// and none begins.
+static void plugslotstep(PlugSlot *s, Arena scratch, i64 now, b32 drain,
+                         PlugDone *done, void *ctx)
 {
-    if (p->state != PLUGIN_ON) {
-        plugflush(p, p->problem.len ? p->problem : Str("the plugin is off"), done, ctx);
-        plugrecdrop(p);
-        return;
-    }
-
-    // Judgments whose time passed while they waited end at once
-    for (PlugJob **pp = &p->head; *pp;) {
-        PlugJob *j = *pp;
-        if (!j->deadline || now<j->deadline) {
-            pp = &j->next;
-            continue;
-        }
-        *pp = j->next;
-        p->njobs--;
-        plugretail(p);
-        PlugResult r = plugfailure("it didn't answer in time: calls before it held it");
-        plugfinish(p, j, &r, done, ctx);
-    }
+    Plugin *p    = s->p;
+    b32     main = s->role == PR_MAIN;
 
     // The call running: past its deadline, cancelled; asleep, awoken
-    if (p->phase!=PH_NONE && p->deadline && now>=p->deadline && !p->cancel) {
-        pluglate(p, done, ctx);
+    if (s->phase!=PH_NONE && s->deadline && now>=s->deadline && !s->cancel) {
+        pluglate(s, done, ctx);
     }
-    if (p->wait.kind==PW_SLEEP && !p->wait.done && now>=p->wait.until) {
-        plugwaitdone(p, 0);
+    if (s->wait.kind==PW_SLEEP && !s->wait.done && now>=s->wait.until) {
+        plugwaitdone(s, 0);
+    }
+    for (i32 k = 0; k<PLUG_HANDLES && s->phase!=PH_NONE; k++) {
+        PlugHttp *h = &s->http[k];
+        if (h->id && !h->ended && h->deadline && now>=h->deadline) {
+            plughttpfail(p, h, PLUG_ETIMEOUT, Str(" took too long, so it is stopped"));
+            if (s->wait.kind==PW_HTTP && s->wait.job==k+1 && !s->wait.done) {
+                plugwaitdone(s, PLUG_ETIMEOUT);
+            }
+        }
     }
 
     PlugRun run = {};
-    if (!p->inst) {
-        if (drain || (!p->eager && !p->head && !plugrecnext(p))) {
+    if (!s->inst) {
+        b32 work = main ? p->eager || p->head || plugrecnext(p) : s->job!=0;
+        if (drain || !work) {
             return;  // made when work comes
         }
-        p->eager = 0;
-        run = plugstart(p, &scratch, now);
-        if (!p->inst) {
+        p->eager = main ? 0 : p->eager;
+        run = plugstart(s, &scratch, now);
+        if (!s->inst && main) {
+            plugfail(p, run.why);
+            return;
+        } else if (!s->inst) {
+            Str why = concat(&scratch, "a worker failed to start: ", run.why);
+            plugworkerbroke(s, scratch, why, done, ctx);
             return;
         }
-    } else if (p->phase != PH_NONE) {
-        if (p->wait.kind && !p->wait.done) {
+    } else if (s->phase != PH_NONE) {
+        if (s->wait.kind && !s->wait.done) {
             return;  // it waits
         }
-        run = plugresume(p, &scratch, p->need);
+        run = plugresume(s, &scratch, s->need);
     } else if (drain) {
         return;
     } else {
@@ -2498,108 +3212,145 @@ static void plugstepx(Plugin *p, Arena scratch, i64 now, b32 drain, PlugDone *do
         if (!run.status) {
             return;  // goes on at a later step
         }
-        switch (p->phase) {
+        switch (s->phase) {
         case PH_START:
         case PH_INITIALIZE:
         case PH_INIT: {
-            Str what = p->phase==PH_START      ? Str("its start function")
-                     : p->phase==PH_INITIALIZE ? Str("its _initialize")
+            Str what = s->phase==PH_START      ? Str("its start function")
+                     : s->phase==PH_INITIALIZE ? Str("its _initialize")
                      :                           Str("its prospero_init");
-            p->initfuel += p->callfuel;
-            p->initbusy += p->busy;
-            p->callfuel  = p->busy = 0;  // as a step without a call spends
-            if (p->cancel || run.status<0) {
-                Str why = p->late ? Str("it took too long")
+            s->initfuel += s->callfuel;
+            s->initbusy += s->busy;
+            s->callfuel  = s->busy = 0;  // as a step without a call spends
+            if (s->cancel || run.status<0) {
+                Str why = s->late ? Str("it took too long")
                         : run.status<0 ? run.why : Str("it was cancelled");
-                plugbroke(p, scratch, what, why);
+                if (main) {
+                    plugbroke(s, scratch, what, why);
+                } else {
+                    why = concat(&scratch, concat(&scratch, "a worker's ", cuthead(what, 4)),
+                                 concat(&scratch, " failed: ", why));
+                    plugworkerbroke(s, scratch, why, done, ctx);
+                }
                 return;
-            } else if (p->phase == PH_START) {
-                p->phase = PH_INITIALIZE;
-                run = plughas(p, "_initialize")
-                    ? plugcall(p, &scratch, "_initialize", 0, p->conf.fuel*PLUG_INITTIMES,
-                               p->deadline)
+            } else if (s->phase == PH_START) {
+                s->phase = PH_INITIALIZE;
+                run = plughas(s, "_initialize")
+                    ? plugcall(s, &scratch, "_initialize", 0, p->conf.fuel*PLUG_INITTIMES,
+                               s->deadline)
                     : PlugRun{1, {}};
                 continue;
-            } else if (p->phase == PH_INITIALIZE) {
-                p->phase  = PH_INIT;
-                p->result = {};
-                if (plughas(p, "prospero_init")) {
+            } else if (s->phase == PH_INITIALIZE) {
+                s->phase  = PH_INIT;
+                s->result = {};
+                if (plughas(s, "prospero_init")) {
                     Arena a = scratch;
-                    plugsetinput(p, pluginitinput(p, &a));
-                    run = plugcall(p, &scratch, "prospero_init", 1,
-                                   p->conf.fuel*PLUG_INITTIMES, p->deadline);
+                    plugsetinput(s, pluginitinput(s, &a));
+                    run = plugcall(s, &scratch, "prospero_init", 1,
+                                   p->conf.fuel*PLUG_INITTIMES, s->deadline);
                 } else {
                     run = {1, {}};
                 }
                 continue;
-            } else if (p->result.as.i32) {
-                Str why = plugreply(p).len ? plugreply(p) : Str("it gave no reason");
-                why = concat(&scratch, "its prospero_init declined: ", why);
-                plugdiscard(p);
-                plugfail(p, why);
+            } else if (s->result.as.i32) {
+                Str why = plugreply(s).len ? plugreply(s) : Str("it gave no reason");
+                if (main) {
+                    why = concat(&scratch, "its prospero_init declined: ", why);
+                    plugdiscard(s);
+                    plugfail(p, why);
+                } else {
+                    why = concat(&scratch, "its prospero_init declined as a worker: ", why);
+                    plugworkerbroke(s, scratch, why, done, ctx);
+                }
                 return;
             }
-            p->phase    = PH_NONE;
-            p->deadline = 0;
-            if (!p->ready) {
-                p->ready = 1;
+            s->phase    = PH_NONE;
+            s->deadline = 0;
+            plughttpend(s);
+            if (!s->ready) {
+                s->ready = 1;
+                s->idle  = now;
                 Buf b(&scratch, 96);
-                print(&b, "ready: initializing spent ");
-                printmfuel(&b, p->initfuel);
+                print(&b, main ? Str("ready: initializing spent ")
+                               : Str("a worker for tool calls is ready: initializing spent "));
+                printmfuel(&b, s->initfuel);
                 print(&b, " of fuel in ");
-                printms(&b, p->initbusy);
+                printms(&b, s->initbusy);
                 pluglog(p, PLOG_HOST, finish(&b));
             }
             continue;
         }
 
         case PH_NONE:
-            if (!p->ready || drain) {
+            if (!s->ready || drain) {
                 return;
+            } else if (!main) {
+                PlugJob *j = s->job;
+                if (!j) {
+                    return;
+                } else if (!plughas(s, "prospero_tool")) {
+                    PlugResult r = plugfailure("it exports no prospero_tool");
+                    s->job  = 0;
+                    s->idle = now;
+                    plugfinish(p, j, &r, done, ctx);
+                    return;
+                }
+                i64 by = j->deadline ? j->deadline : now + p->conf.tooltimeout;
+                s->jobkind = PJ_TOOL;
+                s->phase   = PH_JOB;
+                plugsetinput(s, j->input, j->body);
+                run = plugcall(s, &scratch, "prospero_tool", 1, p->conf.fuel, by);
+                continue;
             } else if (p->head) {
                 PlugJob *j  = plugpop(p);
                 i64      by = j->deadline ? j->deadline : now + p->conf.timeout;
                 Str      fn = plugjobfn(j->kind);
-                if (!plughas(p, fn)) {
+                if (!plughas(s, fn)) {
                     PlugResult r = plugfailure(concat(&scratch, "it exports no ", fn));
                     plugfinish(p, j, &r, done, ctx);
                     return;  // one job a step
                 }
-                p->job     = j;
-                p->jobkind = j->kind;
-                p->phase   = PH_JOB;
-                plugsetinput(p, j->input, j->body);
-                run = plugcall(p, &scratch, fn, 1, p->conf.fuel, by);
+                s->job     = j;
+                s->jobkind = j->kind;
+                s->phase   = PH_JOB;
+                plugsetinput(s, j->input, j->body);
+                run = plugcall(s, &scratch, fn, 1, p->conf.fuel, by);
                 continue;
             } else if (plugrecnext(p)) {
-                p->phase = PH_RECORD;
-                plugrecinput(p);
-                run = plugcall(p, &scratch, "prospero_on_record", 1, p->conf.fuel,
+                s->phase = PH_RECORD;
+                plugrecinput(s);
+                run = plugcall(s, &scratch, "prospero_on_record", 1, p->conf.fuel,
                                now + p->conf.timeout);
                 continue;
             }
             return;
 
         case PH_JOB: {
-            PlugJob   *j = p->job;
+            PlugJob   *j = s->job;
             PlugResult r = {};
-            p->job      = 0;
-            p->phase    = PH_NONE;
-            p->deadline = 0;
-            p->ran     += 1;
-            p->ranfuel += p->callfuel;
-            p->ranbusy += p->busy;
+            s->job      = 0;
+            s->phase    = PH_NONE;
+            s->deadline = 0;
+            plughttpend(s);
+            if (main) {
+                p->ran     += 1;
+                p->ranfuel += s->callfuel;
+                p->ranbusy += s->busy;
+            } else {
+                s->idle = now;
+            }
             if (run.status < 0) {
-                Str why = concat(&scratch, "a call failed: ", run.why);
+                Str why = concat(&scratch, main ? Str("a call failed: ")
+                                                : Str("a tool call failed: "), run.why);
                 r.verdict = PLUG_ASK;
                 r.why     = run.why;
-                plugcrash(p, scratch, why);
-            } else if (p->jobkind != PJ_JUDGE) {
-                r = plugcoded(p, &scratch);
+                plugcrash(s, scratch, why);
+            } else if (s->jobkind == PJ_JUDGE) {
+                r = plugverdict(s, &scratch);
             } else {
-                r = plugverdict(p, &scratch);
+                r = plugcoded(s, &scratch);
             }
-            p->cancel = p->late = 0;
+            s->cancel = s->late = 0;
             if (j) {
                 plugfinish(p, j, &r, done, ctx);
             }
@@ -2607,14 +3358,15 @@ static void plugstepx(Plugin *p, Arena scratch, i64 now, b32 drain, PlugDone *do
         }
 
         case PH_RECORD:
-            p->phase    = PH_NONE;
-            p->deadline = 0;
+            s->phase    = PH_NONE;
+            s->deadline = 0;
+            plughttpend(s);
             p->recsgot++;
-            p->recsfailed += run.status<0 || p->cancel;
-            p->cancel = p->late = 0;
+            p->recsfailed += run.status<0 || s->cancel;
+            s->cancel = s->late = 0;
             if (run.status < 0) {
                 Str why = concat(&scratch, "a call failed: ", run.why);
-                plugcrash(p, scratch, why);
+                plugcrash(s, scratch, why);
             }
             return;  // one record a step
 
@@ -2624,26 +3376,124 @@ static void plugstepx(Plugin *p, Arena scratch, i64 now, b32 drain, PlugDone *do
     }
 }
 
+static void plugfini(PlugSlot *s, Arena scratch);
+
+// A step of each instance: first the jobs whose time passed as they
+// waited, then the main instance's step, and then the workers', each
+// given a tool call waiting when it is free (a ready one first, else
+// one made for it), and let go when idle long enough. With drain, the
+// calls running go on to their ends, and none begins.
+static void plugstepx(Plugin *p, Arena scratch, i64 now, b32 drain, PlugDone *done, void *ctx)
+{
+    if (p->state != PLUGIN_ON) {
+        plugflush(p, p->problem.len ? p->problem : Str("the plugin is off"), done, ctx);
+        plugrecdrop(p);
+        for (i32 i = 1; i < PLUG_SLOTS; i++) {
+            plugdiscard(&p->slots[i]);  // their calls for no one
+        }
+        return;
+    }
+
+    // Jobs whose time passed while they waited end at once
+    for (PlugJob **pp = &p->head; *pp;) {
+        PlugJob *j = *pp;
+        if (!j->deadline || now<j->deadline) {
+            pp = &j->next;
+            continue;
+        }
+        *pp = j->next;
+        p->njobs--;
+        plugretail(p);
+        PlugResult r = plugfailure("it didn't answer in time: calls before it held it");
+        r.late = 1;
+        plugfinish(p, j, &r, done, ctx);
+    }
+    for (PlugJob **pp = &p->thead; *pp;) {
+        PlugJob *j = *pp;
+        if (!j->deadline || now<j->deadline) {
+            pp = &j->next;
+            continue;
+        }
+        *pp = j->next;
+        p->ntjobs--;
+        p->ttail = 0;
+        for (PlugJob *t = p->thead; t; t = t->next) {
+            p->ttail = t;
+        }
+        PlugResult r = plugfailure("it didn't start in time: its other tool calls held "
+                                   "its workers");
+        r.late = 1;
+        plugfinish(p, j, &r, done, ctx);
+    }
+    for (i32 i = 1; i < PLUG_SLOTS; i++) {
+        PlugSlot *w = &p->slots[i];
+        PlugJob  *j = w->job;
+        if (j && w->phase!=PH_JOB && j->deadline && now>=j->deadline) {
+            PlugResult r = plugfailure("it didn't start in time: its worker was "
+                                       "still initializing");
+            r.late = 1;
+            w->job = 0;
+            plugfinish(p, j, &r, done, ctx);
+        }
+    }
+
+    plugslotstep(&p->slots[0], scratch, now, drain, done, ctx);
+    if (p->state != PLUGIN_ON) {
+        return;  // it failed: everything ends at its next step
+    }
+
+    for (i32 pass = 0; !drain && pass<2; pass++) {
+        for (i32 i = 1; i<PLUG_SLOTS && p->thead; i++) {
+            PlugSlot *w = &p->slots[i];
+            if (!w->job && w->phase==PH_NONE && (pass ? !w->inst : w->ready)) {
+                w->job = plugtoolpop(p);
+            }
+        }
+    }
+    for (i32 i = 1; i < PLUG_SLOTS; i++) {
+        PlugSlot *w = &p->slots[i];
+        plugslotstep(w, scratch, now, drain, done, ctx);
+        if (!drain && w->ready && w->phase==PH_NONE && !w->job && now-w->idle>=PLUG_IDLE) {
+            pluglog(p, PLOG_HOST, "a worker idle for a minute is let go");
+            plugfini(w, scratch);
+        }
+    }
+}
+
 static void plugstep(Plugin *p, Arena scratch, i64 now, PlugDone *done, void *ctx)
 {
     plugstepx(p, scratch, now, 0, done, ctx);
 }
 
-// The call running cancelled, and run to its end at once: cancelled, it
-// can't wait, and it has little fuel left. A judgment it was making asks
-// about its call, since what a cancelled call returns goes to no one.
+// Whether a call runs in one of its instances.
+static b32 plugcalling(Plugin *p)
+{
+    b32 r = 0;
+    for (i32 i = 0; i < PLUG_SLOTS; i++) {
+        r |= p->slots[i].inst && p->slots[i].phase!=PH_NONE;
+    }
+    return r;
+}
+
+// The calls running cancelled, and run to their ends at once:
+// cancelled, they can't wait, and they have little fuel left. A
+// judgment one was making asks about its call, and a tool call fails,
+// since what a cancelled call returns goes to no one.
 static void plugdrain(Plugin *p, Arena scratch, PlugDone *done, void *ctx)
 {
-    if (!p->inst || p->phase==PH_NONE) {
-        return;
-    } else if (p->job) {
-        PlugJob   *j = p->job;
-        PlugResult r = plugfailure("the plugin was unloaded");
-        p->job = 0;
-        plugfinish(p, j, &r, done, ctx);
+    for (i32 i = 0; i < PLUG_SLOTS; i++) {
+        PlugSlot *s = &p->slots[i];
+        if (!s->inst || s->phase==PH_NONE) {
+            continue;
+        } else if (s->job) {
+            PlugJob   *j = s->job;
+            PlugResult r = plugfailure("the plugin was unloaded");
+            s->job = 0;
+            plugfinish(p, j, &r, done, ctx);
+        }
+        plugcancel(s, "unloading: the call running is cancelled");
     }
-    plugcancel(p, "unloading: the call running is cancelled");
-    for (i32 i = 0; i<1000 && p->inst && p->phase!=PH_NONE; i++) {
+    for (i32 i = 0; i<1000 && plugcalling(p); i++) {
         plugstepx(p, scratch, os_ticks(p->os), 1, done, ctx);
     }
 }
@@ -2657,7 +3507,7 @@ static Plugin *plugnew(Os *os, Str name)
 {
     b32     wide = sizeof(void *) == 8;
     Region *r = os_reserve(os, (iz)64 << 20);
-    Region *w = os_reserve(os, (iz)(wide ? 1024 : 128) << 20);
+    Region *w = os_reserve(os, plugworkbytes());
     Region *j = os_reserve(os, (iz)(wide ? 256 : 32) << 20);
     if (!r || !w || !j) {
         os_oom();
@@ -2666,13 +3516,17 @@ static Plugin *plugnew(Os *os, Str name)
     Plugin *p = alloc<Plugin>(&a);
     p->os         = os;
     p->region     = r;
-    p->workregion = w;
     p->jobregion  = j;
-    p->work       = newarena(w);
     p->jobs       = newarena(j);
     p->name       = clone(&a, name);
-    p->reply      = allocbytes(&a, PLUG_REPLYMAX);
     p->lines      = alloc<PlugLine>(&a, PLUG_LINES);
+    for (i32 i = 0; i < PLUG_SLOTS; i++) {
+        p->slots[i].p    = p;
+        p->slots[i].role = i ? PR_WORKER : PR_MAIN;
+    }
+    p->slots[0].workregion = w;
+    p->slots[0].work       = newarena(w);
+    p->slots[0].reply      = allocbytes(&a, PLUG_REPLYMAX);
     p->logfd      = -1;
     p->perm       = a;
     return p;
@@ -2701,8 +3555,21 @@ static void plugconfigure(Plugin *p, Arena scratch, PlugConf *c)
         Str d = plugdir(&p->perm, c->write[i]);
         p->conf.write = d.len ? push(&p->perm, p->conf.write, d) : p->conf.write;
     }
+    for (iz i = 0; i < c->hosts.len; i++) {
+        p->conf.hosts = push(&p->perm, p->conf.hosts, clone(&p->perm, c->hosts[i]));
+    }
+    p->conf.secrethold = 0;
+    for (iz i = 0; i<c->secretnames.len && i<PLUG_SECRETS; i++) {
+        Str v = i<c->secretvalues.len ? c->secretvalues[i] : Str{};
+        p->conf.secretnames  = push(&p->perm, p->conf.secretnames, clone(&p->perm, c->secretnames[i]));
+        p->conf.secretvalues = push(&p->perm, p->conf.secretvalues, clone(&p->perm, v));
+        iz most = 3*v.len - 1;  // percent-encoded, at most
+        p->conf.secrethold = v.len>=WEB_SECRETMIN && most>p->conf.secrethold
+                           ? most : p->conf.secrethold;
+    }
     p->conf.fuel    = c->fuel>0 ? c->fuel : 1;
     p->conf.timeout = c->timeout>0 ? c->timeout : 1;
+    p->conf.tooltimeout = c->tooltimeout>0 ? c->tooltimeout : 120*(i64)PLUG_TICKS;
     p->conf.memory  = c->memory;
     p->conf.enabled = c->enabled;
     if (p->logfd >= 0) {
@@ -2721,37 +3588,38 @@ static void plugconfigure(Plugin *p, Arena scratch, PlugConf *c)
 // prospero_fini, if the instance is ready and idle, on a small budget
 // at once, its imports that wait refused (PROSPERO_EBADCALL); then the
 // instance goes.
-static void plugfini(Plugin *p, Arena scratch)
+static void plugfini(PlugSlot *s, Arena scratch)
 {
-    if (p->inst && p->ready && p->phase==PH_NONE &&
-            plughas(p, "prospero_fini")) {
-        plugsetinput(p, {});
-        p->phase = PH_FINI;
-        PlugRun run = plugcall(p, &scratch, "prospero_fini", 0, PLUG_FINIFUEL, 0);
+    if (s->inst && s->ready && s->phase==PH_NONE &&
+            plughas(s, "prospero_fini")) {
+        plugsetinput(s, {});
+        s->phase = PH_FINI;
+        PlugRun run = plugcall(s, &scratch, "prospero_fini", 0, PLUG_FINIFUEL, 0);
         while (!run.status) {
-            run = plugresume(p, &scratch, p->need);
+            run = plugresume(s, &scratch, s->need);
         }
         if (run.status < 0) {
-            pluglogf(p, PLOG_HOST, "its prospero_fini failed: ", run.why);
+            pluglogf(s->p, PLOG_HOST, "its prospero_fini failed: ", run.why);
         }
     }
-    plugdiscard(p);
+    plugdiscard(s);
 }
 
-// Unload: the call running cancelled and ended, fini, every judgment
-// failed and record dropped, the module let go.
+// Unload: the calls running cancelled and ended, fini in each instance,
+// every job failed and record dropped, the module let go.
 static void plugunload(Plugin *p, Arena scratch, PlugDone *done, void *ctx)
 {
     if (p->module) {
         plugdrain(p, scratch, done, ctx);
-        plugfini(p, scratch);
+        for (i32 i = 0; i < PLUG_SLOTS; i++) {
+            plugfini(&p->slots[i], scratch);
+        }
         pluglog(p, PLOG_HOST, "unloaded");
     }
     plugflush(p, "the plugin was unloaded", done, ctx);
     plugrecdrop(p);
     plugdrop(p);
     p->state = PLUGIN_OFF;
-    p->ready = 0;
 }
 
 // Release everything: unload it first.
@@ -2770,7 +3638,10 @@ static void plugfree(Plugin *p)
     if (p->ringregion) {
         os_release(os, p->ringregion);
     }
-    os_release(os, p->workregion);
+    while (p->thead) {
+        os_release(os, plugtoolpop(p)->region);
+    }
+    os_release(os, p->slots[0].workregion);
     os_release(os, p->jobregion);
     os_release(os, p->region);  // p with it
 }
@@ -2788,7 +3659,8 @@ static void plugtry(Plugin *p, Arena scratch, PlugConf *c)
     }
     Plugin  *s  = plugnew(p->os, p->name);
     PlugConf sc = *c;
-    s->fs = p->fs;
+    s->fs  = p->fs;
+    s->net = p->net;
     sc.logpath = {};  // p's
     s->logto   = p;
     p->succ    = s;
@@ -2807,10 +3679,10 @@ static i64 plugsuccdue(Plugin *p)
         return -1;
     } else if (s->state != PLUGIN_ON) {
         return 0;  // failed: dropped at once
-    } else if (!s->ready || s->phase!=PH_NONE) {
+    } else if (!s->slots[0].ready || s->slots[0].phase!=PH_NONE) {
         return plugdue(s);
     }
-    return !p->head && p->phase==PH_NONE ? 0 : -1;
+    return !p->head && p->slots[0].phase==PH_NONE ? 0 : -1;
 }
 
 // The records waiting for p, queued for its successor s instead, as s
@@ -2837,7 +3709,8 @@ static void plugrecmove(Plugin *s, Plugin *p)
 static Plugin *plugsucceed(Plugin *p, Arena scratch, i64 now, PlugDone *done, void *ctx)
 {
     Plugin *s = p->succ;
-    if (s->state==PLUGIN_ON && (!s->ready || s->phase!=PH_NONE) && plugdue(s)>=0) {
+    if (s->state==PLUGIN_ON && (!s->slots[0].ready || s->slots[0].phase!=PH_NONE) &&
+            plugdue(s)>=0) {
         plugstep(s, scratch, now, done, ctx);  // no jobs: none come to it
     }
     if (s->state != PLUGIN_ON) {
@@ -2852,8 +3725,29 @@ static Plugin *plugsucceed(Plugin *p, Arena scratch, i64 now, PlugDone *done, vo
         plugdrop(s);
         plugfree(s);
         return p;
-    } else if (!s->ready || s->phase!=PH_NONE || p->head || p->phase!=PH_NONE) {
+    } else if (!s->slots[0].ready || s->slots[0].phase!=PH_NONE || p->head ||
+               p->slots[0].phase!=PH_NONE) {
         return p;
+    }
+
+    // Its tool calls: those waiting go to s, as do those whose workers
+    // were starting; those running fail, cancelled as p is unloaded
+    while (p->thead) {
+        plugtoolpush(s, plugtoolpop(p));
+    }
+    for (i32 i = 1; i < PLUG_SLOTS; i++) {
+        PlugSlot *w = &p->slots[i];
+        PlugJob  *j = w->job;
+        if (!j) {
+            continue;
+        }
+        w->job = 0;
+        if (w->phase != PH_JOB) {
+            plugtoolpush(s, j);
+        } else {
+            PlugResult r = plugfailure("the plugin was reloaded while the call ran");
+            plugfinish(p, j, &r, done, ctx);
+        }
     }
 
     copybytes(s->lines, p->lines, (iz)sizeof(PlugLine)*PLUG_LINES);
@@ -2867,6 +3761,8 @@ static Plugin *plugsucceed(Plugin *p, Arena scratch, i64 now, PlugDone *done, vo
     s->failed    = p->failed;
     s->coded     = p->coded;
     s->codedfailed = p->codedfailed;
+    s->tooled    = p->tooled;
+    s->toolfailed = p->toolfailed;
     s->ran       = p->ran;
     s->ranfuel   = p->ranfuel;
     s->ranbusy   = p->ranbusy;
@@ -2902,9 +3798,12 @@ static void putpaths(JsonOut *w, Str key, Slice<Str> paths)
 // Its status, as the plugins command replies: name, path, state,
 // problem, the tools it judges (every one: null), counts, the search
 // kinds its manifest offers and its codec calls' counts (null without
-// both codec handlers), its folders, the imports it uses that wait, its
-// records (null if it takes none), what its call waits for (null for
-// nothing), its log's path, and its lines after since.
+// both codec handlers), the tools it offers and their calls' counts
+// (null without prospero_tool), its folders, the hosts it may reach,
+// the names of its secrets that are set, the imports it uses that wait,
+// its records (null if it takes none), what its main instance's call
+// waits for (null for nothing), its log's path, and its lines after
+// since.
 static void putplugin(JsonOut *w, Plugin *p, i64 since)
 {
     putobject(w);
@@ -2912,7 +3811,7 @@ static void putplugin(JsonOut *w, Plugin *p, i64 since)
     putstrkey(w, "path", p->conf.path);
     putstrkey(w, "state", plugstates[p->state]);
     putstrkey(w, "problem", p->problem);
-    putintkey(w, "ready", p->ready);
+    putintkey(w, "ready", p->slots[0].ready);
     putkey(w, "tool_calls");
     if (p->state==PLUGIN_ON && (!p->alltools || !p->hasjudge)) {
         putarray(w);
@@ -2938,9 +3837,37 @@ static void putplugin(JsonOut *w, Plugin *p, i64 since)
     } else {
         putnull(w);
     }
+    putkey(w, "tools");
+    if (p->hastool) {
+        i32 running = 0;
+        i32 workers = 0;
+        for (i32 i = 1; i < PLUG_SLOTS; i++) {
+            running += p->slots[i].job != 0;
+            workers += p->slots[i].inst != 0;
+        }
+        putobject(w);
+        putpaths(w, "names", p->toolnames);
+        putintkey(w, "calls", p->tooled);
+        putintkey(w, "failed", p->toolfailed);
+        putintkey(w, "running", running);
+        putintkey(w, "queued", p->ntjobs);
+        putintkey(w, "workers", workers);
+        putend(w);
+    } else {
+        putnull(w);
+    }
     putstrkey(w, "folder", p->conf.datadir);
     putpaths(w, "read", p->conf.read);
     putpaths(w, "write", p->conf.write);
+    putpaths(w, "hosts", p->conf.hosts);
+    putkey(w, "secrets");
+    putarray(w);
+    for (iz i = 0; i < p->conf.secretnames.len; i++) {
+        if (p->conf.secretvalues[i].len) {
+            putstr(w, p->conf.secretnames[i]);
+        }
+    }
+    putend(w);
     putkey(w, "uses");
     putarray(w);
     if (p->usesfiles) {
@@ -2948,6 +3875,9 @@ static void putplugin(JsonOut *w, Plugin *p, i64 since)
     }
     if (p->usessleep) {
         putstr(w, "sleep");
+    }
+    if (p->usesnet) {
+        putstr(w, "http");
     }
     putend(w);
     putkey(w, "records");
@@ -2962,8 +3892,10 @@ static void putplugin(JsonOut *w, Plugin *p, i64 since)
         putnull(w);
     }
     putkey(w, "waiting");
-    if (p->phase!=PH_NONE && p->wait.kind && !p->wait.done) {
-        putstr(w, p->wait.kind==PW_SLEEP ? Str("sleep") : Str("file"));
+    PlugSlot *m = &p->slots[0];
+    if (m->phase!=PH_NONE && m->wait.kind && !m->wait.done) {
+        putstr(w, m->wait.kind==PW_SLEEP ? Str("sleep")
+                : m->wait.kind==PW_HTTP  ? Str("http") : Str("file"));
     } else {
         putnull(w);
     }

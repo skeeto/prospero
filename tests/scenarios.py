@@ -25664,8 +25664,10 @@ def plugin_status(t):
     alone when given; hello's caps name plugins."""
     t.put("hello.txt", "hi\n")
     plugin(t, "good", "nogrep", root="/nowhere", hint="no")
-    plugin(t, "bad", "refused-http")
+    plugin(t, "bad", "refused-agent")
     plugin(t, "brave", "brave")
+    plugin(t, "tt", "testtool", token="tt-literal", mode="",
+           _hosts="plugin.test.example; *.example.org")
     h = t.headless()
     try:
         h.call("hello", proto=0, client="scenarios")
@@ -25685,7 +25687,7 @@ def plugin_status(t):
         t.check(any("judging" in x for x in texts) or len(texts) > 1, f"lines {texts}")
         t.check(good.get("log", "").replace("\\", "/").endswith("plugins/logs/good.log"),
                 f"log {good.get('log')}")
-        t.check(bad.get("state") == "failed" and "prospero.http_open" in bad.get("problem", "") and
+        t.check(bad.get("state") == "failed" and "prospero.agent_http_open" in bad.get("problem", "") and
                 bad.get("tool_calls") is None, f"bad: {bad}")
         brave = ps.get("brave", {})
         t.check(good.get("searches") == [] and good.get("codec") is None and
@@ -25694,8 +25696,17 @@ def plugin_status(t):
         folder = good.get("folder", "").replace("\\", "/")
         t.check(folder.endswith("plugins/data/good") and good.get("read") == [] and
                 good.get("write") == [] and good.get("uses") == [] and
-                good.get("records") is None and good.get("waiting") is None,
-                f"good's folder, grants and uses: {good}")
+                good.get("records") is None and good.get("waiting") is None and
+                good.get("tools") is None and good.get("hosts") == [] and
+                good.get("secrets") == [], f"good's folder, grants and uses: {good}")
+        tt = ps.get("tt", {})
+        t.check(tt.get("tools") == {"names": ["tt_echo", "tt_fetch", "tt_wait", "tt_fail",
+                                              "tt_trap"],
+                                    "calls": 0, "failed": 0, "running": 0, "queued": 0,
+                                    "workers": 0} and
+                tt.get("hosts") == ["plugin.test.example", "*.example.org"] and
+                tt.get("secrets") == ["token"] and "http" in tt.get("uses", []) and
+                "tt-literal" not in json.dumps(r), f"tt: {tt}")
         last = good.get("seq", 0)
         r = h.call("plugins", since=last)
         later = [p for p in r.get("plugins", []) if p["name"] == "good"]
@@ -25814,6 +25825,383 @@ def plugin_finiwait(t):
     t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
     log = pluglog(t, "x")
     t.check("testplug: fini sleep returned -11" in log, f"log: {log!r}")
+
+
+# Plugin tools (src/engine.cpp's plugtoolcall): testtool's, called as
+# the prompt lists them (sc_command_calls)
+
+def plugcalls(*calls):
+    """A prompt of calls, [NAME, ARGS] each, for sc_command_calls."""
+    return json.dumps([list(c) for c in calls])
+
+
+def plugoff(t, name):
+    """[plugin NAME] turned off in the run's configuration."""
+    conf = t.host.read(t.config)
+    t.host.write(t.config, conf.replace(f"[plugin {name}]\n", f"[plugin {name}]\nenabled = no\n"))
+
+
+@scenario(bound=30)
+def plugin_tool(t):
+    """A plugin's tools are offered as its manifest describes them, and
+    in the prefix's rows; a call runs in a worker, which the next reuses,
+    its reply the result, a nonzero return an error, and a trap a failure
+    that leaves the plugin on, a new worker taking the next call.
+    Reopened, a session offers them as its prefix logged them, and a call
+    to a plugin since turned off says so."""
+    plugin(t, "x", "testtool")
+    r = t.run(plugcalls(("tt_echo", {"text": "one"}), ("tt_echo", {"text": "two"}),
+                        ("tt_fail", {}), ("tt_trap", {}), ("tt_echo", {"text": "three"})))
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    body = t.requests()[0]["body"]
+    fns = {x["function"]["name"]: x["function"] for x in body.get("tools", [])}
+    t.check(all(n in fns for n in ("tt_echo", "tt_fetch", "tt_wait", "tt_fail", "tt_trap")),
+            f"offered {list(fns)}")
+    echo = fns.get("tt_echo", {})
+    t.check(echo.get("description") == "(The plugin x) Replies with its arguments and the "
+                                       "instance it ran in." and
+            echo.get("parameters") == {"type": "object",
+                                       "properties": {"text": {"type": "string"}}},
+            f"tt_echo {echo}")
+    t.check(fns.get("tt_fail", {}).get("parameters") == {"type": "object", "properties": {}},
+            f"tt_fail {fns.get('tt_fail')}")
+    ends = r.all("tool.end")
+    t.check([e["status"] for e in ends] == ["ok", "ok", "error", "error", "ok"],
+            f"statuses {[(e['status'], e['text']) for e in ends]}")
+    if len(ends) == 5:
+        t.check(ends[0]["text"] == 'tt_echo worker: {"text": "one"}', f"one {ends[0]}")
+        t.check(ends[2]["text"] == "tt_fail failed, as asked", f"fail {ends[2]}")
+        t.check(ends[3]["text"].startswith("Not done: the plugin x failed ("), f"trap {ends[3]}")
+        t.check(ends[4]["text"] == 'tt_echo worker: {"text": "three"}', f"three {ends[4]}")
+    log = pluglog(t, "x")
+    t.check(log.count("testtool: initialized as main") == 1 and
+            log.count("testtool: initialized as worker") == 2, f"instances: {log!r}")
+    sid, _ = r.sessions()
+    pre = prefixes(t, sid)
+    rows = pre[0].get("plugin_tools") if pre else None
+    t.check(rows == [{"name": "tt_echo", "plugin": "x", "ro": 1},
+                     {"name": "tt_fetch", "plugin": "x"},
+                     {"name": "tt_wait", "plugin": "x", "ro": 1},
+                     {"name": "tt_fail", "plugin": "x", "ro": 1},
+                     {"name": "tt_trap", "plugin": "x", "ro": 1}], f"rows {rows}")
+
+    plugoff(t, "x")
+    r = t.run(plugcalls(("tt_echo", {"text": "again"})), resume=sid)
+    t.check(r.rc == 0, f"reopened: exit {r.rc}: {r.stderr}")
+    ends = r.all("tool.end")
+    t.check([(e["status"], e["text"]) for e in ends] ==
+            [("error", "Not run: the plugin x is off (enabled = no).")], f"off: {ends}")
+    t.check(len(prefixes(t, sid)) == 1, "the prefix kept")
+
+
+TT_SECRET = "tt-secret-5e1f0a93"
+
+
+@scenario(bound=30)
+def plugin_tool_http(t):
+    """A plugin tool's requests: to a granted host, its secret filled in
+    where named and taken out of what comes back, head and body; to a host
+    not granted, refused unsent; a redirect given, not followed; a result
+    past 50 KiB cut, the whole kept in a file. The secret is in no
+    record."""
+    plugin(t, "x", "testtool", token="env:TT_TOKEN", _hosts="plugin.test.example")
+    base = f"https://plugin.test.example/{t.nonce}"
+    r = t.run(plugcalls(
+        ("tt_fetch", {"url": f"{base}/echo", "method": "POST", "body": "hello",
+                      "header": "Bearer {{token}}"}),
+        ("tt_fetch", {"url": f"https://other.example.org/{t.nonce}/echo"}),
+        ("tt_fetch", {"url": f"{base}/moved"}),
+        ("tt_fetch", {"url": f"{base}/big"})), env=webenv(t, TT_TOKEN=TT_SECRET))
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    ends = r.all("tool.end")
+    t.check([e["status"] for e in ends] == ["ok"] * 4,
+            f"statuses {[(e['status'], e['text'][:200]) for e in ends]}")
+    if len(ends) == 4:
+        status, head, body = (ends[0]["text"].split("\n", 2) + ["", ""])[:3]
+        t.check(status == "200" and json.loads(head or "{}").get("x-echo-token") ==
+                "Bearer [secret]" and body == "POST\nBearer [secret]\nhello",
+                f"echo {ends[0]['text']!r}")
+        t.check(ends[1]["text"] == "error -4", f"not granted {ends[1]}")
+        status, head, body = (ends[2]["text"].split("\n", 2) + ["", ""])[:3]
+        t.check(status == "302" and json.loads(head or "{}").get("location") ==
+                f"{base}/target" and body == "moved", f"moved {ends[2]['text']!r}")
+        big = ends[3]
+        spill = t.host.join(t.state, "sessions", r.sessions()[0], big.get("spill") or "none")
+        whole = t.host.read(spill) or ""
+        t.check("[cut: the whole result, " in big["text"] and len(big["text"]) < 60000 and
+                whole.startswith("200\n") and len(whole) > 65536, f"big {big.get('spill')}")
+    reqs = webreqs(t)
+    paths = [w["path"] for w in reqs]
+    t.check(paths == [f"/web/plugin.test.example/{t.nonce}/{n}" for n in ("echo", "moved", "big")],
+            f"sent {paths}")
+    if reqs:
+        w = reqs[0]
+        hs = lower(w["headers"])
+        t.check(w["method"] == "POST" and hs.get("x-token") == f"Bearer {TT_SECRET}" and
+                w["body"] == "hello" and hs.get("user-agent", "").startswith("prospero/") and
+                hs.get("accept-encoding") == "identity", f"the request {w}")
+    sid, _ = r.sessions()
+    events = t.host.read(t.host.join(t.state, "sessions", sid, "events.jsonl")) or ""
+    log = pluglog(t, "x")
+    t.check(TT_SECRET not in json.dumps(r.events) and TT_SECRET not in r.stderr and
+            TT_SECRET not in events and TT_SECRET not in log, "the secret in no record")
+
+
+def plugrunning(h, name):
+    """How many of plugin NAME's tool calls run, as its status says."""
+    ps = h.call("plugins").get("plugins", [])
+    p = next((x for x in ps if x["name"] == name), {})
+    return (p.get("tools") or {}).get("running", 0)
+
+
+@scenario(bound=30)
+def plugin_tool_cancel(t):
+    """Cancelling the turn during a plugin tool's call ends it at once
+    as cancelled, the plugin's wait cancelled with it, and the worker
+    takes the next turn's call."""
+    plugin(t, "x", "testtool")
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        cmdgo(h, sid, ["tt_wait", {"ms": 60000}])
+        deadline = time.monotonic() + 10
+        while plugrunning(h, "x") < 1 and time.monotonic() < deadline:
+            time.sleep(0.05)
+        t0 = time.monotonic()
+        h.call("cancel", sid=sid)
+        ended(h, sid, 1)
+        took = time.monotonic() - t0
+        cmdgo(h, sid, ["tt_echo", {"text": "after"}])
+        ended(h, sid, 2)
+        ends = h.all("tool.end", sid)
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+    t.check([e["status"] for e in ends] == ["cancelled", "ok"], f"ends {ends}")
+    t.check(took < 5, f"cancelled in {took:.1f} s")
+    if len(ends) == 2:
+        t.check(ends[1]["text"] == 'tt_echo worker: {"text": "after"}', f"after {ends[1]}")
+    log = pluglog(t, "x")
+    t.check("a tool call is no longer wanted, so it is cancelled" in log and
+            log.count("testtool: initialized as worker") == 1, f"log: {log!r}")
+
+
+@scenario(bound=30)
+def plugin_tool_timeout(t):
+    """A plugin tool's call past [plugin] tool_timeout is cancelled, the
+    model told so, and the next call runs."""
+    plugin(t, "x", "testtool", _tool_timeout=1)
+    r = t.run(plugcalls(("tt_wait", {"ms": 60000}), ("tt_echo", {"text": "next"})))
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    ends = r.all("tool.end")
+    t.check([(e["status"], e["text"]) for e in ends] == [
+        ("timeout", "Timed out: the plugin x did not finish within its tool_timeout "
+                    "(1 second), so the call was cancelled. It may have done part of it."),
+        ("ok", 'tt_echo worker: {"text": "next"}')], f"ends {ends}")
+    t.check(1 <= r.elapsed < 15, f"took {r.elapsed:.1f} s")
+
+
+@scenario(bound=30)
+def plugin_tool_plan(t):
+    """Plan mode runs a plugin tool whose manifest says it only reads,
+    and refuses one that doesn't, asking nothing."""
+    plugin(t, "x", "testtool")
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake", attended=1,
+                     plan=1)["sid"]
+        cmdgo(h, sid, ["tt_echo", {"text": "plan"}],
+              ["tt_fetch", {"url": "https://plugin.test.example/x"}])
+        ended(h, sid, 1)
+        ends = h.all("tool.end", sid)
+        asks = h.all("ask", sid)
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+    t.check([(e["status"], e["text"]) for e in ends] == [
+        ("ok", 'tt_echo worker: {"text": "plan"}'),
+        ("denied", "Not run: plan mode is on, and this plugin tool does not say that it "
+                   "only reads.")], f"ends {ends}")
+    t.check(not asks, f"nothing asked {asks}")
+
+
+@scenario(bound=40)
+def plugin_tool_failed(t):
+    """A plugin that isn't working keeps its tools offered, each call
+    failing with why; one turned off offers none, so another's tool of
+    the same name is offered, unwarned; a worker that declines fails its
+    call alone."""
+    base = t.host.read(t.config)
+    plugin(t, "a", "testtool", _enabled="no")
+    plugin(t, "b", "testtool", mode="initfail")
+    r = t.run(plugcalls(("tt_echo", {"text": "x"})))
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    sid, _ = r.sessions()
+    pre = prefixes(t, sid)
+    rows = pre[0].get("plugin_tools", []) if pre else []
+    t.check([(x["name"], x["plugin"]) for x in rows] ==
+            [(n, "b") for n in ("tt_echo", "tt_fetch", "tt_wait", "tt_fail", "tt_trap")],
+            f"rows {rows}")
+    ends = r.all("tool.end")
+    t.check([(e["status"], e["text"]) for e in ends] ==
+            [("error", "Not run: the plugin b isn't working (its prospero_init declined: "
+                       "testtool declines, as asked).")], f"failed: {ends}")
+    warns = [n["text"] for n in r.all("note") if n.get("level") == "warn"]
+    t.check(not any("tt_echo" in w for w in warns), f"no warning: {warns}")
+
+    t.host.write(t.config, base)
+    plugin(t, "x", "testtool", mode="workerfail")
+    r = t.run(plugcalls(("tt_echo", {"text": "x"}), ("tt_echo", {"text": "y"})))
+    t.check(r.rc == 0, f"workerfail: exit {r.rc}: {r.stderr}")
+    want = ("error", "Not done: the plugin x failed (its prospero_init declined as a "
+                     "worker: testtool declines as a worker, as asked).")
+    ends = r.all("tool.end")
+    t.check([(e["status"], e["text"]) for e in ends] == [want, want], f"workerfail: {ends}")
+
+
+@scenario(bound=20)
+def plugin_tool_judged(t):
+    """Plugins judge a plugin tool's calls as any other: one refused
+    never runs."""
+    plugin(t, "j", "testplug", mode="deny")
+    plugin(t, "x", "testtool")
+    r = t.run(plugcalls(("tt_echo", {"text": "x"})))
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    ends = r.all("tool.end")
+    t.check([(e["status"], e["text"], e.get("fail")) for e in ends] ==
+            [("denied", "testplug refuses tt_echo", "plugin")], f"ends {ends}")
+    log = pluglog(t, "x")
+    t.check("testtool: called" not in log, f"not run: {log!r}")
+
+
+@scenario(bound=30)
+def plugin_tool_role(t):
+    """Plugin tools come with roles as commands do: a role naming one
+    has it alone, * -NAME takes one away, and a built-in model's session
+    with no role has none, though a role gives it its tools; the task
+    tool lists each role's."""
+    plugin(t, "x", "testtool")
+    addconfig(t, "[role reader]\ndescription = Reader\ntools = read tt_echo\n"
+                 "[role nofetch]\ndescription = No fetch\ntools = * -tt_fetch\n"
+                 "[endpoint g]\nkind = builtin\n")
+    h = t.headless()
+    try:
+        def offered(**kw):
+            sid = h.call("new", cwd=t.work, **kw)["sid"]
+            pre = prefixes(t, sid)[0]
+            rows = [x["name"] for x in pre.get("plugin_tools", [])]
+            fns = [n for n in ("tt_echo", "tt_fetch", "tt_wait") if f'"{n}"' in pre["tools"]]
+            return rows, fns
+        got = offered(model=t.model, endpoint="fake", role="reader")
+        t.check(got == (["tt_echo"], ["tt_echo"]), f"reader: {got}")
+        got = offered(model=t.model, endpoint="fake", role="nofetch")
+        t.check(got == (["tt_echo", "tt_wait", "tt_fail", "tt_trap"], ["tt_echo", "tt_wait"]),
+                f"no fetch: {got}")
+        got = offered(model="gemma-4-e2b", endpoint="g")
+        t.check(got == ([], []), f"small: {got}")
+        got = offered(model="gemma-4-e2b", endpoint="g", role="reader")
+        t.check(got == (["tt_echo"], ["tt_echo"]), f"small with a role: {got}")
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        tools = json.loads(prefixes(t, sid)[0]["tools"])
+        task = [x["function"]["description"] for x in tools if x["function"]["name"] == "task"]
+        lines = {ln.split(":")[0]: ln for ln in (task[0] if task else "").splitlines()
+                 if ln.startswith("- ")}
+        t.check(lines.get("- reader", "").endswith("Reader (tools: read, tt_echo)"),
+                f"reader {lines.get('- reader')!r}")
+        nofetch = lines.get("- nofetch", "")
+        t.check(nofetch.endswith(", tt_echo, tt_wait, tt_fail, tt_trap)"), f"no fetch {nofetch!r}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+GH_TOKEN = "ghp-test-0f1e2d3c4b5a"
+
+
+@scenario(bound=40)
+def plugin_github(t):
+    """The github example against a fake of GitHub's API: an issue and
+    its comments, the token sent and taken out of what comes back; a
+    merged pull request; a renamed repository's redirect followed, its
+    comments not asked for; a missing issue in GitHub's words; a bad
+    repo refused unsent. Without its token, requests go without; without
+    its host granted, it says how to grant it."""
+    base = t.host.read(t.config)
+    repo = f"octo/{t.nonce}"
+    calls = plugcalls(("github_issue", {"repo": repo, "number": 7}),
+                      ("github_issue", {"repo": repo, "number": 8}),
+                      ("github_issue", {"repo": repo, "number": 9, "comments": False}),
+                      ("github_issue", {"repo": repo, "number": 404}),
+                      ("github_issue", {"repo": "octo", "number": 1}))
+    plugin(t, "github", "github", token="env:GH_TEST_TOKEN", _hosts="api.github.com")
+    r = t.run(calls, env=webenv(t, GH_TEST_TOKEN=GH_TOKEN))
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    ends = r.all("tool.end")
+    t.check([e["status"] for e in ends] == ["ok", "ok", "ok", "error", "error"],
+            f"statuses {[(e['status'], e['text'][:200]) for e in ends]}")
+    if len(ends) == 5:
+        t.check(ends[0]["text"] == f"{repo}#7: Widgets stall on Tuesdays\n"
+                                   "An issue, open, opened by alice on 2026-01-02\n"
+                                   "Labels: bug, help wanted\n"
+                                   f"https://github.com/{repo}/issues/7\n\n"
+                                   "They stall.\nAsked with: Bearer [secret]\n\n"
+                                   "--- 2 comments ---\n\n"
+                                   "bob on 2026-01-03:\nMe too.\n\n"
+                                   "carol on 2026-01-04:\nFixed by #8.",
+                f"issue {ends[0]['text']!r}")
+        t.check(ends[1]["text"] == f"{repo}#8: Unstall widgets\n"
+                                   "A pull request, merged, opened by carol on 2026-01-04\n"
+                                   f"https://github.com/{repo}/pull/8\n\n"
+                                   "(no description)\n\nNo comments.",
+                f"pull {ends[1]['text']!r}")
+        t.check(ends[2]["text"] == f"{repo}#9: Renamed widgets\n"
+                                   "An issue, closed as not planned, opened by dave on 2026-01-06\n"
+                                   "Labels: wontfix\n"
+                                   f"https://github.com/{repo}-renamed/issues/9\n\n"
+                                   "Moved.\n\n3 comments, not shown.",
+                f"renamed {ends[2]['text']!r}")
+        t.check(ends[3]["text"] == "GitHub answered 404: Not Found", f"missing {ends[3]}")
+        t.check(ends[4]["text"] == "repo must be a repository as owner/name, such as "
+                                   "octocat/hello-world", f"bad repo {ends[4]}")
+    reqs = webreqs(t)
+    issues = f"/web/api.github.com/repos/{repo}/issues"
+    t.check([w["path"] for w in reqs] ==
+            [f"{issues}/7", f"{issues}/7/comments", f"{issues}/8", f"{issues}/9",
+             f"/web/api.github.com/repos/{repo}-renamed/issues/9", f"{issues}/404"],
+            f"sent {[w['path'] for w in reqs]}")
+    t.check(all(w["method"] == "GET" and
+                lower(w["headers"]).get("authorization") == f"Bearer {GH_TOKEN}" and
+                lower(w["headers"]).get("accept") == "application/vnd.github+json" and
+                lower(w["headers"]).get("x-github-api-version") == "2022-11-28"
+                for w in reqs), f"headers {[w['headers'] for w in reqs]}")
+    t.check(len(reqs) > 1 and reqs[1]["query"] == "per_page=30", f"comments {reqs[1:2]}")
+    sid, _ = r.sessions()
+    events = t.host.read(t.host.join(t.state, "sessions", sid, "events.jsonl")) or ""
+    log = pluglog(t, "github")
+    t.check(GH_TOKEN not in json.dumps(r.events) and GH_TOKEN not in r.stderr and
+            GH_TOKEN not in events and GH_TOKEN not in log, "the token in no record")
+
+    t.host.write(t.config, base)
+    plugin(t, "github", "github", _hosts="api.github.com")
+    before = len(webreqs(t))
+    r = t.run(plugcalls(("github_issue", {"repo": repo, "number": 7, "comments": False})),
+              env=webenv(t))
+    ends = r.all("tool.end")
+    t.check(len(ends) == 1 and ends[0]["status"] == "ok" and
+            "Asked with: nothing" in ends[0]["text"], f"no token {ends}")
+    reqs = webreqs(t)[before:]
+    t.check(len(reqs) == 1 and "authorization" not in lower(reqs[0]["headers"]),
+            f"no token sent {reqs}")
+
+    t.host.write(t.config, base)
+    plugin(t, "github", "github")
+    before = len(webreqs(t))
+    r = t.run(plugcalls(("github_issue", {"repo": repo, "number": 7})), env=webenv(t))
+    ends = r.all("tool.end")
+    t.check([(e["status"], e["text"]) for e in ends] ==
+            [("error", "this plugin may not reach api.github.com: add hosts = api.github.com "
+                       "to its [plugin] section")], f"no host {ends}")
+    t.check(len(webreqs(t)) == before, "nothing sent")
 
 
 def main():

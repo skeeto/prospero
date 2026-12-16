@@ -12,11 +12,11 @@ project(prospero_plugins LANGUAGES NONE)
 include("${CMAKE_CURRENT_LIST_DIR}/cmake/ProsperoPlugin.cmake")
 
 option(PROSPERO_PLUGIN_EXAMPLES
-       "Build the example plugins (nogrep, audit, brave)"
+       "Build the example plugins (nogrep, audit, brave, github)"
        ${PROJECT_IS_TOP_LEVEL})
 
 if(PROSPERO_PLUGIN_EXAMPLES)
-    foreach(name IN ITEMS nogrep audit brave)
+    foreach(name IN ITEMS nogrep audit brave github)
         prospero_add_plugin(${name}
             SOURCES  examples/${name}.c
             MANIFEST examples/${name}.json)

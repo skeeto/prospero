@@ -855,17 +855,19 @@ with them, and `[sandbox]` does not hold it:
 
 A `[plugin NAME]` section loads a plugin: a WebAssembly module that
 judges the agent's tool calls before they run, watches what the
-sessions do, or offers a web search service, or some of these.
-Prospero runs it in its engine on Swashm, an interpreter that limits
-what it may use, so a plugin reaches nothing outside itself but what
-Prospero gives it: the call, the sessions' records, its settings, the
-time, random bytes, a log, and files in its own folder and the folders
-you grant it. The plugin ABI and three examples are in `plugins/` of
-the source (`prospero.h`, and `plugins/examples`, where `nogrep`
-refuses recursive greps of a huge tree, with a hint to use its index
-instead, `audit` writes each tool call, and each question about one,
-to a file, and `brave` searches with Brave's Search API: see
-[Web search](#web-search)).
+sessions do, offers the agent tools of its own, or offers a web search
+service, or some of these. Prospero runs it in its engine on Swashm,
+an interpreter that limits what it may use, so a plugin reaches
+nothing outside itself but what Prospero gives it: the call, the
+sessions' records, its settings, the time, random bytes, a log, files
+in its own folder and the folders you grant it, and the hosts you
+grant it. The plugin ABI and four examples are in `plugins/` of the
+source (`prospero.h`, and `plugins/examples`, where `nogrep` refuses
+recursive greps of a huge tree, with a hint to use its index instead,
+`audit` writes each tool call, and each question about one, to a
+file, `brave` searches with Brave's Search API (see
+[Web search](#web-search)), and `github` offers a tool that reads
+GitHub issues).
 
     [plugin nogrep]
     setting.root = /src/mono
@@ -892,8 +894,9 @@ marked so, as a misspelling may be. `enabled = no` turns it off.
 `fuel` is its budget for each call in millions of units, a unit about
 one WebAssembly instruction (10 by default, ten times that to
 initialize); `timeout` is how many seconds a call into it may take
-(10, and ten times that to initialize); `memory` is how many megabytes
-of memory it may grow to (256).
+(10, and ten times that to initialize), and `tool_timeout` how many a
+call of one of its tools may (120); `memory` is how many megabytes of
+memory it may grow to (256).
 
 A plugin has a folder of its own, `plugins/data/NAME` in the state
 directory, where it may read and write; its paths are relative to it.
@@ -906,8 +909,9 @@ included, and a plugin can't remove one of them, only what is in it.
     write = ~/audit
 
 Fuel stops a plugin that loops; `timeout` stops one that is merely
-slow, or that waits too long. A call may wait, on a file or a sleep,
-without holding Prospero up, and its fuel is renewed after each wait.
+slow, or that waits too long. A call may wait, on a file, a request or
+a sleep, without holding Prospero up, and its fuel is renewed after
+each wait.
 At its timeout, a call is cancelled: the wait it is in ends with
 `PROSPERO_ECANCELED`, as does any after it, and it has a little more
 fuel (a million units) to return in. A call that returns keeps its
@@ -956,6 +960,45 @@ and 8 MiB; past that, they are dropped, and the next one says how many.
 When Prospero stops, it waits for plugins to finish the records they
 have, as long as it waits for turns to end (5 seconds).
 
+A plugin's manifest may offer the agent tools of its own, as
+`github` offers `github_issue`. A session is offered the tools of your
+plugins that aren't turned off as it is offered your `[command]`
+tools: by the names the manifest gives, as its role allows (a role's
+`tools` may name them), and not in a built-in model's session with no
+role or tools. A `[command]` of that name wins, as does the first plugin in
+the file to offer it, with a warning. A plugin that isn't working
+keeps its tools offered, and their calls fail saying why. A session
+has the tools of its plugins as they were when it began; a new one, or
+a compaction, has them as they are now.
+
+A call of a plugin's tool runs without asking: the plugin's grants are
+its permission, and the plugins that judge calls judge it as any
+other. Plan mode runs only a tool whose manifest says it only reads.
+Each call runs in an instance of its own, up to four at once (one in
+a 32-bit build), so a slow tool holds up nothing else; `tool_timeout` limits how long it
+takes, and Stop cancels it. The agent reads the first 50 KiB of its
+result, and the whole is kept in the session's `out` folder, as an MCP
+server's is.
+
+`hosts` grants a plugin's own requests the hosts they may reach,
+separated by `;`: a host name or IP address, `*.example.com` for that
+domain's subdomains, `:PORT` after one for a port other than https's,
+and `http://` before one to allow plain http too. Nothing else is
+reachable, and a redirect is the plugin's to follow, to a host granted
+it.
+
+    [plugin github]
+    hosts         = api.github.com
+    setting.token = env:GITHUB_TOKEN
+
+A setting the manifest declares a secret, such as an API key or a
+token, is set as `env:NAME`, `file:PATH` or the value itself, as
+`[web] key` is, and the plugin never sees it: its requests name it, as
+`{{token}}`, and Prospero puts it in on their way to a granted host and
+takes it out of what comes back. Settings shows a value written in the
+file as hidden, and the commands the agent runs don't get the
+variable an `env:` one names.
+
 A loaded plugin whose module or settings change goes on judging while
 the new ones load, and they take its place once they are ready. If
 they don't load, or their `prospero_init` declines, the plugin keeps
@@ -968,12 +1011,14 @@ The Plugins pane (View → Plugins) lists the plugins with their states
 and what is wrong, and the log of the one picked: the plugin's own
 lines and Prospero's, on loading, failing and unloading. For the one
 picked it also says what it judges, the search kinds it offers and its
-calls for them, whether it uses files or sleeps, its records
-delivered, failed and dropped, and what its call waits for; Show its
-folder opens its own folder. The log is
-also kept in the state directory, in `plugins/logs/NAME.log`, started
-over at each load. A plugin's Settings page says whether it is loaded,
-and the search kinds its manifest offers, the one in use marked.
+calls for them, the tools it offers and their calls, whether it uses
+files, sleeps or the network, its records delivered, failed and
+dropped, its tool calls running and its workers, and what its call
+waits for; Show its folder opens its own folder. The log is also kept
+in the state directory, in `plugins/logs/NAME.log`, started over at
+each load. A plugin's Settings page says whether it is loaded, the
+search kinds its manifest offers, the one in use marked, the tools it
+offers, and the hosts it may reach.
 
 Only your own file's plugins count, never an included file's. Its
 module, and the whole plugins folder, are guarded as the file is: the

@@ -1,18 +1,20 @@
 // prospero.h: the Prospero plugin ABI, for plugins compiled to Wasm
 //
 // DRAFT: any of it may change. Prospero implements a first part: tool
-// call policies, observers and search kinds. It loads a [plugin NAME] of
-// the user's own prospero.ini (path, setting.KEY, enabled, fuel,
-// timeout, memory, read, write: see its docs/configuration.md,
-// "Plugins") and calls _initialize, prospero_init,
-// prospero_on_tool_call, prospero_on_record, prospero_search_encode,
-// prospero_search_decode and prospero_fini, with the imports input,
-// body, reply, reply_body, log, json_text, json_raw, time, random, sleep
-// and the files' (fs_*). A module importing anything else (http_*,
-// agent_*, WASI) doesn't load yet, its problem naming the import; the
-// other handlers are not called yet, with a log line saying so. The
-// manifest's settings are read, for Settings and for init's config, and
-// its searches, which [web] search may name. The rest is still a design.
+// call policies, observers, search kinds and tools. It loads a [plugin
+// NAME] of the user's own prospero.ini (path, setting.KEY, enabled,
+// fuel, timeout, tool_timeout, memory, read, write, hosts: see its
+// docs/configuration.md, "Plugins") and calls _initialize,
+// prospero_init, prospero_on_tool_call, prospero_on_record,
+// prospero_tool, prospero_search_encode, prospero_search_decode and
+// prospero_fini, with the imports input, body, reply, reply_body, log,
+// json_text, json_raw, time, random, sleep, the files' (fs_*) and
+// HTTP's (http_*). A module importing anything else (agent_*, WASI)
+// doesn't load yet, its problem naming the import; the other handlers
+// are not called yet, with a log line saying so. The manifest's settings
+// are read, for Settings and for init's config, its tools, which the
+// agent is offered, and its searches, which [web] search may name. The
+// rest is still a design.
 //
 // Installing one: put NAME.wasm in the plugins folder beside
 // prospero.ini (or drop it on Prospero's Settings), set it up from its
@@ -84,10 +86,14 @@
 // Instances. Prospero runs a plugin as instances of its module, each
 // with its own memory, and makes one call at a time in each. The main
 // instance takes every call but prospero_tool, in the order they come.
-// A tool call takes a worker instance of its own, made when needed and
-// kept for reuse, so that a long tool holds up nothing else. Every
-// instance is initialized alike (prospero_init says which it is), and
-// they share no memory: state they share belongs in files.
+// A tool call takes a worker instance of its own, so that a long tool
+// holds up nothing else: up to 4 at once (1 in a 32-bit engine), made
+// when needed and kept for the next call, one idle for a minute let go
+// (prospero_fini first). A tool call waits for a free worker, and the
+// wait counts against its time. Every instance is initialized alike
+// (prospero_init says which it is); a worker that fails, or whose init
+// declines, fails its call alone, and the next call gets a new one. They
+// share no memory: state they share belongs in files.
 //
 // Waiting. Some imports wait for work done outside: files, HTTP, sleep.
 // The plugin's code just waits for the result, as with a blocking call,
@@ -109,8 +115,9 @@
 // default); a recent desktop runs about a billion units a second, and
 // the Plugins pane shows what the plugin's calls spend on average. Every
 // call but prospero_fini also has a deadline, the user's [plugin]
-// timeout (10 s by default; initializing gets ten times as long), at
-// which it is cancelled (see Waiting). A call that judges a tool call
+// timeout (10 s by default; initializing gets ten times as long; a tool
+// call gets tool_timeout, 2 minutes by default), at which it is
+// cancelled (see Waiting). A call that judges a tool call
 // counts as PROSPERO_ASK from its deadline on, whatever it returns after.
 // A call that traps, runs out of fuel, or exits (WASI proc_exit) fails,
 // and so does its instance, whose memory may be left inconsistent: the
@@ -124,13 +131,14 @@
 // prospero.ini: read = DIRS to read there, write = DIRS to read and
 // write (DIRS separated by ;). Anywhere else they return
 // PROSPERO_EDENIED, as they do for a link that leads out of those: what
-// counts is where a path really is. The HTTP (http_*) and agent's
-// (agent_*) groups are designed below but not provided yet, so a module
-// importing them doesn't load. http_* will reach the hosts granted to
-// it, with the plugin's own authority. agent_* act for the agent, on
-// paths and URLs that may come from the model: they follow the rules of
-// the agent's own tools, asking the user where those would, so they may
-// wait for an answer. Plugin tools use them.
+// counts is where a path really is. HTTP's (http_*) reach the hosts the
+// user grants it, hosts = HOSTS (see those imports), with the plugin's
+// own authority, its secret settings put in where a request names them.
+// The agent's (agent_*) are designed below but not provided yet, so a
+// module importing them doesn't load. They act for the agent, on paths
+// and URLs that may come from the model: they follow the rules of the
+// agent's own tools, asking the user where those would, so they may
+// wait for an answer. Plugin tools will use them.
 //
 // Memory. Pointers are addresses in the module's first memory, and a
 // length is a signed 32-bit count of bytes. A pointer and length that
@@ -152,7 +160,7 @@
 //       "settings": {"root": {"description": "...", "type": "string",
 //                             "default": "..."}},
 //       "tools": [{"name": "...", "description": "...",
-//                  "parameters": {JSON Schema}}],
+//                  "parameters": {JSON Schema}, "readonly": true}],
 //       "endpoints": [{"kind": "...", "label": "...", "url": "...",
 //                      "secrets": ["key"]}],
 //       "searches":  [{"kind": "...", "label": "...", "url": "...",
@@ -161,10 +169,27 @@
 //
 // "settings" declares the setting.KEY a plugin reads, by KEY: Settings
 // shows a row for each, its "description" as the row's tooltip, of its
-// "type" (string, bool, int, number, paths, or enum with "choices", a
-// list of strings), its "default" in the empty field. init's config has
-// the default of each the user left unset or empty, so the plugin and
-// Settings agree. A setting.KEY it doesn't declare is shown as such.
+// "type" (string, bool, int, number, paths, secret, or enum with
+// "choices", a list of strings), its "default" in the empty field.
+// init's config has the default of each the user left unset or empty,
+// so the plugin and Settings agree. A setting.KEY it doesn't declare is
+// shown as such. A secret, such as an API key, is set as env:NAME,
+// file:PATH or the value itself, and never comes to the plugin: init's
+// config leaves it out, init's secrets lists those set, and a request
+// names one as {{KEY}} (see prospero_http_open).
+//
+// "tools" offers the agent tools, 64 at most, each call run by
+// prospero_tool. A name is a word of letters, digits, _ and - (not
+// first), up to 64 bytes, other than the agent's own tools', "default",
+// and names beginning with mcp__, in any case; one that a [command] of
+// the user's has, or a plugin earlier in the file offers, is ignored,
+// with a warning. "description" tells the model what the tool does (2
+// KiB of it at most), "parameters" is the JSON Schema of its arguments,
+// an object (with no properties when left out), and "readonly": true
+// says it only reads, so plan mode may run it. A session is offered the
+// tools of the user's plugins that aren't turned off, as its role
+// allows, and their calls run without asking: the plugin's grants are
+// their permission. Plugins judge them as they judge any call.
 //
 // Endpoint and search kinds name themselves; "url" is the default for a
 // configuration that gives none, and "secrets" the names of the secret
@@ -405,16 +430,39 @@ int prospero_fs_remove(char *path, int pathlen);
 
 
 // Imports: HTTP, with the plugin's authority
+//
+// In the calls that may wait (see Waiting); in the others they return
+// PROSPERO_EBADCALL. A request goes only to a host the user grants the
+// plugin in its section of prospero.ini, hosts = HOSTS, separated by ;:
+// a host name or IP address (an IP address only as written), *.DOMAIN
+// for that domain's subdomains, with :PORT for a port other than the
+// scheme's default, and http:// before one to allow plain http too, as
+// https alone is otherwise. A request to another is PROSPERO_EDENIED,
+// unsent. Redirects are not followed: the plugin gets the 3xx response
+// and its location header, to follow if it will.
 
 // Send a request and wait for the head of its response. req is JSON:
 //
 //     {"method": "POST", "url": "https://host/path?q",
 //      "headers": {"content-type": "application/json"}, "timeout": 30000}
 //
-// with only "url" required (GET), and timeout in milliseconds for the
-// whole exchange. body goes as it is (len 0 for none). Returns a handle,
-// above 0, or an error. A handle lasts until prospero_http_close or the
-// end of the call. Only the hosts granted to the plugin are reachable.
+// with only "url" required. The method is GET (the default), HEAD,
+// POST, PUT, PATCH or DELETE, and body goes as it is (len 0 for none, as
+// GET and HEAD must have), 16 MiB at most. Headers are strings without
+// control characters, 64 at most: Host, Content-Length,
+// Transfer-Encoding, Connection, Accept-Encoding and the like are
+// Prospero's, so naming one is PROSPERO_EINVAL, and User-Agent is
+// Prospero's unless given. In the url's path and query and in header
+// values, {{NAME}} stands for the secret setting NAME, which Prospero
+// puts in on the way out (percent-encoded in the url) and takes out of
+// what comes back, head and body, as [secret]: naming one that isn't set
+// is PROSPERO_EDENIED, and one the manifest doesn't declare a secret,
+// PROSPERO_EINVAL. timeout is in milliseconds for the whole exchange, at
+// most what's left of the call's time, which it is when left out.
+// Returns a handle, above 0, or an error: PROSPERO_EIO when the network
+// or TLS fails (the plugin's log says why), PROSPERO_ELIMIT past 8
+// handles open in one call. A handle lasts until prospero_http_close or
+// the end of the call.
 PROSPERO_IMPORT_(http_open)
 int prospero_http_open(void *req, int reqlen, void *body, int bodylen);
 
@@ -426,7 +474,9 @@ PROSPERO_IMPORT_(http_head)
 int prospero_http_head(int handle, void *dst, int cap);
 
 // Read more of the response's body into dst, waiting until some arrives.
-// Returns the count, 0 at the end, or an error.
+// Returns the count, 0 at the end, or an error. Prospero holds up to 16
+// MiB that the plugin hasn't read: past that it stops the request, and
+// once what it held is read, this returns PROSPERO_ELIMIT.
 PROSPERO_IMPORT_(http_read)
 int prospero_http_read(int handle, void *dst, int cap);
 
@@ -474,13 +524,15 @@ int prospero_agent_http_open(void *req, int reqlen, void *body,
 //
 //     {"abi": 1, "prospero": "0.9.3", "plugin": "nogrep",
 //      "role": "main" or "worker", "os": "linux", "data": "/path",
-//      "config": {"name": "value"}}
+//      "config": {"name": "value"}, "secrets": ["token"]}
 //
 // where data is the plugin's own directory (in Prospero's state
-// directory, made for it), and config its settings from Prospero's
+// directory, made for it), config its settings from Prospero's
 // configuration, [plugin NAME]'s setting.KEY = VALUE as "KEY": "VALUE"
-// (so setting.root gives /config/root). Returns 0, or anything else to
-// disable the plugin, with the reply saying why. It may wait.
+// (so setting.root gives /config/root), but for secrets, and secrets
+// the names of its secret settings that are set. Returns 0, or anything
+// else to disable the plugin (a worker's, to fail its call), with the
+// reply saying why. It may wait.
 PROSPERO_EXPORT_(prospero_init)
 int prospero_init(int len);
 
@@ -530,9 +582,13 @@ int prospero_on_tool_call(int len);
 // Handlers: providers
 
 // Run one of the tools the manifest offers, in a worker instance. Input
-// as prospero_on_tool_call's. The reply is the result for the model, as
-// text. Returns 0, or anything else for a failed call. It may wait, and
-// may act for the agent (agent_*).
+// as prospero_on_tool_call's, with name the tool's. The result for the
+// model is the reply, or the reply body when one is set (16 MiB at
+// most), as text: the model reads its first 50 KiB, and the whole is
+// kept in a file it may read. Returns 0, or anything else for a failed
+// call, the result saying why. Its deadline is [plugin] tool_timeout,
+// and the user stopping the turn cancels it (see Waiting). It may wait,
+// and may act for the agent (agent_*, once provided).
 PROSPERO_EXPORT_(prospero_tool)
 int prospero_tool(int len);
 

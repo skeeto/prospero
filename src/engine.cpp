@@ -590,6 +590,14 @@ struct CmdTool {
     i32        readonly; // its readonly setting: -1 unset (by its usage), 0 or 1
 };
 
+// A plugin's tool a session offers (plugoffer), as its prefix has it:
+// each call finds its plugin and the tool again (plugtoolcall).
+struct PlugTool {
+    Str name;
+    Str plugin;
+    b32 ro;      // its manifest says it only reads: plan mode may run it
+};
+
 // A session's desktop helper (deskrun), while it runs.
 struct DeskRun {
     Proc    *proc;
@@ -626,7 +634,7 @@ struct WebRun {
     b32         keyed;     // whether they may name {{key}},
     b32         keyok;     // and [web] key may go there,
     i64         job;       // its codec call waiting, else 0,
-    WebCodecReq req;       // the request it made,
+    WebPlugReq req;       // the request it made,
     Str         key;       // [web] key as sent, for webredact,
     Str         resp;      // and the response as decoded
     Str         asked;     // a fetch's URL, canonical, as asked
@@ -1157,6 +1165,10 @@ struct Session {
     u64          cmdok;      // the paths of the call running allowed, by
                              // their index (cmdcall)
     Str          cmdwarn;    // why commands were not offered (cmdoffer)
+    // Plugins' tools (see "Plugin tools")
+    Slice<PlugTool> ptools;  // offered, as its prefix has them
+    PlugTool    *plugtool;   // the call running's (S_TOOL), else null
+    i64          plugtooljob;// its job's serial, plugserial's
     // The web (see "Web")
     Map<b32>    *webseen;    // URLs the agent was shown: web_fetch's
     Map<WebSpill> *webspill; // pages read, by URL, to read on
@@ -1308,6 +1320,7 @@ struct Engine {
     i32         plugwalk; // walking plugins: a plugsync now waits (plugsync)
     b32         plugagain; //   one waited
     PlugFs      plugfs;   // their file workers, made at their first job
+    PlugNet     plugnet;  // and their requests' mailbox and ids
     McpAuth    *mcpauths; // MCP sign-ins under way
     HostLink   *links;    // to other hosts, for subagents there (hostlink.cpp)
     u64         farserial;
@@ -1757,6 +1770,17 @@ static CmdTool *cmdtoolof(Session *s, Str name)
     for (iz i = 0; i < s->cmds.len; i++) {
         if (s->cmds[i].name == name) {
             return &s->cmds[i];
+        }
+    }
+    return 0;
+}
+
+// The plugin's tool a session offers by this name, or null.
+static PlugTool *plugtoolof(Session *s, Str name)
+{
+    for (iz i = 0; i < s->ptools.len; i++) {
+        if (s->ptools[i].name == name) {
+            return &s->ptools[i];
         }
     }
     return 0;
@@ -11778,7 +11802,7 @@ static void webnotetool(Session *s, Arena scratch, Str name, Str status, Str tex
                  t==TOOL_SHELL  || t==TOOL_JOBOUT || t==TOOL_SKILL ||
                  t==TOOL_DESKTOP || t==TOOL_WEBSEARCH || t==TOOL_WEBFETCH ||
                  t==TOOL_READTERM || startswith(name, "mcp__") ||
-                 cmdtoolof(s, name);
+                 cmdtoolof(s, name) || plugtoolof(s, name);
     if (counts) {
         webnote(s, scratch, text, 0);
     }
@@ -11951,14 +11975,7 @@ static void webend(Engine *e, WebRun *w, Arena scratch, Str status, Str text)
 // (PROSPERO_TEST_WEB), after every check saw the real URL.
 static Str webtesturl(Engine *e, Arena *a, Str url)
 {
-    Str test = os_getenv(e->os, a, "PROSPERO_TEST_WEB");
-    if (!test.len) {
-        return url;
-    }
-    iz at = find(url, "://");
-    Str rest = at<0 ? url : cuthead(url, at+3);
-    for (; test.len && test[test.len-1]=='/'; test.len--) {}
-    return concat(a, concat(a, test, "/web/"), rest);
+    return webtestat(a, os_getenv(e->os, a, "PROSPERO_TEST_WEB"), url);
 }
 
 // A page's GET's headers, here or for a thin engine (relayfetch).
@@ -12928,7 +12945,7 @@ static void webcoded(Engine *e, Arena scratch, Plugin *p, PlugJob *j, PlugResult
     Str         name  = "key";
     Slice<Str>  names = {&name, w->keyed ? 1 : 0, 1};
     Arena       t     = carve(&scratch, 1<<20);
-    WebCodecReq q     = webcodecreq(&w->arena, t, r->reply, r->body, w->base, names);
+    WebPlugReq q     = webcodecreq(&w->arena, t, r->reply, r->body, w->base, names);
     Str         bad   = {};
     if (q.err.len) {
         bad = concat(&scratch, " made a request that ", q.err);
@@ -16201,6 +16218,38 @@ static void mcptimeout(Session *s, Arena scratch)
     mcpcancel(s, scratch, "timeout", finish(&b));
 }
 
+// A tool's text for the model, cut at MCP_TEXTMAX where it is longer:
+// then the whole is kept in a file of the call's (spillfile), which the
+// cut text names, and spill and bytes say so for toolend.
+struct CutText {
+    Str text;
+    Str spill;
+    i64 bytes;
+};
+
+static CutText cuttext(Session *s, Arena *a, Str text)
+{
+    CutText r = {text, {}, 0};
+    if (text.len <= MCP_TEXTMAX) {
+        return r;
+    }
+    Str rel  = {};
+    Str path = spillfile(s, *a, s->calls[s->callidx].id, &rel);
+    if (os_write(s->e->os, *a, path, text)) {
+        r.spill = rel;
+        r.bytes = text.len;
+        Buf t(a, MCP_TEXTMAX + 256);
+        print(&t, utf8head(text, MCP_TEXTMAX));
+        print(&t, "\n[cut: the whole result, ");
+        print(&t, (i64)text.len);
+        print(&t, " bytes, is in ");
+        print(&t, path);
+        putbyte(&t, ']');
+        r.text = finish(&t);
+    }
+    return r;
+}
+
 // The answer to a session's call.
 static void mcpanswer(Session *s, Arena scratch, McpServer *m, Json *msg)
 {
@@ -16254,29 +16303,12 @@ static void mcpanswer(Session *s, Arena scratch, McpServer *m, Json *msg)
     if (!text.len && !s->callimage.len) {
         text = r.error ? Str("The tool failed, and said nothing.") : Str("(no output)");
     }
-    Str spill = {};
-    i64 bytes = 0;
-    if (text.len > MCP_TEXTMAX) {
-        Str rel  = {};
-        Str path = spillfile(s, scratch, s->calls[s->callidx].id, &rel);
-        if (os_write(e->os, scratch, path, text)) {
-            spill = rel;
-            bytes = text.len;
-            Buf t(&scratch, MCP_TEXTMAX + 256);
-            print(&t, utf8head(text, MCP_TEXTMAX));
-            print(&t, "\n[cut: the whole result, ");
-            print(&t, (i64)text.len);
-            print(&t, " bytes, is in ");
-            print(&t, path);
-            putbyte(&t, ']');
-            text = finish(&t);
-        }
-    }
+    CutText t = cuttext(s, &scratch, text);
     disarm(s, T_TOOL);
     s->mcpsrv  = 0;
     s->mcpcall = 0;
     setstate(s, S_IDLE);
-    toolend(s, scratch, r.error ? Str("error") : Str("ok"), text, 0, 0, spill, bytes);
+    toolend(s, scratch, r.error ? Str("error") : Str("ok"), t.text, 0, 0, t.spill, t.bytes);
     nexttool(s, scratch);
 }
 
@@ -19209,13 +19241,17 @@ static void plugjudged(PlugCtx *c, Plugin *p, PlugJob *j, PlugResult *r)
     nexttool(s, scratch);
 }
 
-// A plugin's call for the engine ended: a judgment's, or a search's
-// codec's.
+static void plugtooled(PlugCtx *, Plugin *, PlugJob *, PlugResult *);
+
+// A plugin's call for the engine ended: a judgment's, a tool's, or a
+// search's codec's.
 static void plugdone(void *ctx, Plugin *p, PlugJob *j, PlugResult *r)
 {
     PlugCtx *c = (PlugCtx *)ctx;
     if (j->kind == PJ_JUDGE) {
         plugjudged(c, p, j, r);
+    } else if (j->kind == PJ_TOOL) {
+        plugtooled(c, p, j, r);
     } else {
         webcoded(c->e, c->scratch, p, j, r);
     }
@@ -19321,10 +19357,15 @@ static Str plugallowed(Session *s)
     return s->plugstage==PS_CLEAR && s->plugverdict==PLUG_ALLOW ? s->plugwho : Str{};
 }
 
-// The judgment of a call's input, as prospero_on_tool_call takes it.
-static Str pluginput(Session *s, Arena *a, Block *c)
+// The judgment of a call's input, as prospero_on_tool_call takes it,
+// and prospero_tool: input the arguments parsed, as given, or as they
+// parse if not.
+static Str pluginput(Session *s, Arena *a, Block *c, Json *input = 0)
 {
-    JsonDoc d = jsonparse(a, c->args);  // scratch, as the result is
+    if (!input) {
+        JsonDoc d = jsonparse(a, c->args);  // scratch, as the result is
+        input = d.ok ? d.root : 0;
+    }
     Buf     b(a, 256 + 2*c->args.len + s->cwd.len);
     JsonOut w = {&b};
     putobject(&w);
@@ -19332,9 +19373,9 @@ static Str pluginput(Session *s, Arena *a, Block *c)
     putstrkey(&w, "call", c->id);
     putstrkey(&w, "name", c->name);
     putstrkey(&w, "args", c->args);
-    if (d.ok) {
+    if (input) {
         putkey(&w, "input");
-        putjson(&w, d.root);
+        putjson(&w, input);
     }
     putstrkey(&w, "cwd", s->cwd);
     putkey(&w, "attended");
@@ -19444,6 +19485,8 @@ static PlugConf plugread(Engine *e, Arena *a, Str name)
     putobject(&w);
     // Each set, else the manifest's default, as Settings shows it: empty
     // is unset there
+    // A secret setting never: its value goes into the requests that
+    // name it, and its name into init's secrets
     CfgPlug *p = cfgplug(c, name);
     p = p && !p->found ? p : 0;
     for (iz i = 0; i < set.len; i++) {
@@ -19451,7 +19494,7 @@ static PlugConf plugread(Engine *e, Arena *a, Str name)
         for (iz j = 0; !set[i].value.len && p && j < p->settings.len; j++) {
             dflt |= cuthead(p->settings[j].key, 8)==set[i].name && p->settings[j].dflt.len;
         }
-        if (!dflt) {
+        if (!dflt && !cfgplugsecretkey(c, name, concat(a, "setting.", set[i].name))) {
             putstrkey(&w, set[i].name, set[i].value);
         }
     }
@@ -19461,7 +19504,11 @@ static PlugConf plugread(Engine *e, Arena *a, Str name)
         for (iz j = 0; j < set.len; j++) {
             have |= set[j].name==key && set[j].value.len;
         }
-        if (!have && p->settings[i].dflt.len) {
+        if (p->settings[i].type == "secret") {
+            r.secretnames  = push(a, r.secretnames, key);
+            r.secretvalues = push(a, r.secretvalues,
+                                  cfgplugsecret(c, a, name, p->settings[i].key));
+        } else if (!have && p->settings[i].dflt.len) {
             putstrkey(&w, key, p->settings[i].dflt);
         }
     }
@@ -19489,7 +19536,15 @@ static PlugConf plugread(Engine *e, Arena *a, Str name)
     mfuel     = mfuel<1e9 ? mfuel : 1e9;  // in range of i64, with init's ten times
     r.fuel    = (i64)(mfuel*1e6) > 0 ? (i64)(mfuel*1e6) : 1;
     r.timeout = cfgms(c, "plugin", name, "timeout", 0) * MS;
+    r.tooltimeout = cfgms(c, "plugin", name, "tool_timeout", 0) * MS;
     r.memory  = mib << 20;
+    for (Str rest = cfgget(c, "plugin", name, "hosts", 0); rest.len;) {
+        Cut h = cut(rest, ';');
+        rest  = h.tail;
+        if (trim(h.head).len) {
+            r.hosts = push(a, r.hosts, trim(h.head));
+        }
+    }
     r.enabled = cfgbool(trim(cfgget(c, "plugin", name, "enabled", 0))) != 0;
     return r;
 }
@@ -19507,9 +19562,23 @@ static u64 plugsum(Engine *e, Arena scratch, PlugConf *c)
     putbyte(&b, ' ');
     print(&b, c->timeout);
     putbyte(&b, ' ');
+    print(&b, c->tooltimeout);
+    putbyte(&b, ' ');
     print(&b, c->memory);
     putbyte(&b, ' ');
     print(&b, (i64)c->enabled);
+    for (iz i = 0; i < c->hosts.len; i++) {
+        putbyte(&b, 0);
+        putbyte(&b, 'h');
+        print(&b, c->hosts[i]);
+    }
+    for (iz i = 0; i < c->secretnames.len; i++) {
+        putbyte(&b, 0);
+        putbyte(&b, 's');
+        print(&b, c->secretnames[i]);
+        putbyte(&b, '=');
+        print(&b, c->secretvalues[i]);  // hashed, kept nowhere
+    }
     for (iz i = 0; i < c->read.len; i++) {
         putbyte(&b, 0);
         putbyte(&b, 'r');
@@ -19578,7 +19647,8 @@ static void plugsync(Engine *e, Arena scratch)
         Plugin  *p    = *pp;
         if (!p) {
             p = *pp = plugnew(e->os, names[i]);
-            p->fs = &e->plugfs;
+            p->fs  = &e->plugfs;
+            p->net = &e->plugnet;
         } else if (p->sum == sum) {
             continue;
         } else if (conf.enabled && p->state==PLUGIN_ON && p->module) {
@@ -19685,7 +19755,7 @@ static void cmdplugins(Engine *e, Arena scratch, i64 id, Json *j)
 static b32 plugbusy(Engine *e)
 {
     for (Plugin *p = e->plugins; p; p = p->next) {
-        if (p->state==PLUGIN_ON && (p->rcount || p->phase!=PH_NONE)) {
+        if (p->state==PLUGIN_ON && (p->rcount || plugcalling(p))) {
             return 1;
         }
     }
@@ -19708,6 +19778,260 @@ static void plugquit(Engine *e, Arena scratch)
 }
 
 
+// Plugin tools
+//
+// A plugin's manifest may offer the agent tools ("tools"), each call
+// run by its prospero_tool in a worker instance of its own (plugin.cpp).
+// A session's prefix offers the tools of the user's [plugin] sections
+// not turned off, each name the first plugin's to offer it, a command
+// of that name winning (cfgtoolof), that its role allows, PLUG_TOOLS at
+// most. A plugin that isn't working keeps its tools offered, so that the
+// prefix holds, and their calls fail saying why. A call runs without
+// asking, as the plugin's grants are its permission, and plugins judge
+// it as they judge any call; plan mode runs only a tool whose manifest
+// says it only reads. Each call takes its tool up again from the
+// configuration as it is then, as a command's does.
+
+// A plugin's tool as a function of a request's tools array, shaped as
+// an MCP server's are (putmcptool): its description says whose it is.
+static Str plugtooljson(Arena *a, Str plugin, CfgPlugTool *t)
+{
+    Str schema = mcpschema(a, jsonparse(a, t->params).root);
+    Buf d(a, 64 + plugin.len + t->desc.len);
+    print(&d, "(The plugin ");
+    print(&d, plugin);
+    putbyte(&d, ')');
+    if (t->desc.len) {
+        putbyte(&d, ' ');
+        print(&d, t->desc);
+    }
+    Str     desc = finish(&d);
+    Buf     b(a, 256 + desc.len + schema.len);
+    JsonOut w = {&b};
+    putobject(&w);
+    putstrkey(&w, "type", "function");
+    putkey(&w, "function");
+    putobject(&w);
+    putstrkey(&w, "name", t->name);
+    putstrkey(&w, "description", desc);
+    putkey(&w, "parameters");
+    putraw(&w, schema);
+    putend(&w);
+    putend(&w);
+    return finish(&b);
+}
+
+// The plugins' tools the session offers, as its prefix is built:
+// s->ptools, and their tools' JSON array in a, or null for none. A
+// built-in model's session with no role or tools gets none, as it gets
+// no commands.
+static Str plugoffer(Session *s, Arena *a)
+{
+    Config *c = s->e->cfg;
+    s->ptools = {};
+    if (cmdsmall(s)) {
+        return {};
+    }
+    Slice<Str> tools = {};
+    for (iz i = 0; i < c->plugs.len; i++) {
+        CfgPlug *p = &c->plugs[i];
+        for (iz j = 0; !p->found && j<p->tools.len; j++) {
+            CfgPlugTool *t = &p->tools[j];
+            if (!cmdallowed(s->mcpfilter, t->name) || cfgtoolof(c, *a, t->name).plug!=p) {
+                continue;
+            } else if (s->ptools.len == PLUG_TOOLS) {
+                Buf b(a, 128 + p->name.len + t->name.len);
+                print(&b, "[plugin ");
+                print(&b, p->name);
+                print(&b, "]: its tool ");
+                print(&b, t->name);
+                print(&b, " is not offered, as a session has 64 plugin tools at most");
+                cmdaddwarn(s, *a, finish(&b));
+                continue;
+            }
+            PlugTool pt = {};
+            pt.name   = clone(&s->perm, t->name);
+            pt.plugin = clone(&s->perm, p->name);
+            pt.ro     = t->ro;
+            s->ptools = push(&s->perm, s->ptools, pt);
+            tools     = push(a, tools, plugtooljson(a, p->name, t));
+        }
+    }
+    if (!tools.len) {
+        return {};
+    }
+    Buf b(a, 1024);
+    putbyte(&b, '[');
+    for (iz i = 0; i < tools.len; i++) {
+        print(&b, i ? Str(",") : Str(""));
+        print(&b, tools[i]);
+    }
+    putbyte(&b, ']');
+    return finish(&b);
+}
+
+// The plugins' tools of a prefix, as plugoffer found them.
+static void putplugrows(JsonOut *w, Slice<PlugTool> rows)
+{
+    if (!rows.len) {
+        return;
+    }
+    putkey(w, "plugin_tools");
+    putarray(w);
+    for (iz i = 0; i < rows.len; i++) {
+        putobject(w);
+        putstrkey(w, "name", rows[i].name);
+        putstrkey(w, "plugin", rows[i].plugin);
+        if (rows[i].ro) {
+            putintkey(w, "ro", 1);
+        }
+        putend(w);
+    }
+    putend(w);
+}
+
+static void getplugrows(Arena *a, Session *s, Json *rows)
+{
+    for (Json *k = rows->child; k; k = k->next) {
+        PlugTool t = {};
+        t.name   = clone(a, jsonstr(jsonget(k, "name")));
+        t.plugin = clone(a, jsonstr(jsonget(k, "plugin")));
+        t.ro     = jsonflag(jsonget(k, "ro"), 0);
+        // Only those the restored tools allow, an edited log's too
+        b32 allowed = cmdallowed(cmdsmall(s) ? Str("") : s->mcpfilter, t.name);
+        if (allowed && t.name.len && t.plugin.len && s->ptools.len<PLUG_TOOLS) {
+            s->ptools = push(a, s->ptools, t);
+        }
+    }
+}
+
+// The session's plugin tool call no longer wanted: its job forgotten,
+// and cancelled if it runs.
+static void plugtoolstop(Session *s)
+{
+    if (s->plugtool) {
+        Plugin *p = plugnamed(s->e, s->plugtool->plugin);
+        if (p) {
+            plugforget(p, s->sid, s->plugtooljob);
+        }
+        s->plugtool = 0;
+    }
+}
+
+// End the current call, of a plugin's tool, and go on to the next.
+static void plugtoolend(Session *s, Arena scratch, Str status, Str text,
+                        Str spill = {}, i64 bytes = 0)
+{
+    plugtoolstop(s);
+    disarm(s, T_TOOL);
+    setstate(s, S_IDLE);
+    toolend(s, scratch, status, text, 0, 0, spill, bytes);
+    nexttool(s, scratch);
+}
+
+// Why the current call, of a plugin's tool, ran out of time.
+static Str plugtoollate(Session *s, Arena *a)
+{
+    Plugin *p    = plugnamed(s->e, s->plugtool->plugin);
+    i64     secs = (p ? p->conf.tooltimeout : 120*SEC) / SEC;
+    Buf     b(a, 256);
+    print(&b, "Timed out: the plugin ");
+    print(&b, s->plugtool->plugin);
+    print(&b, " did not finish within its tool_timeout (");
+    printduration(&b, secs);
+    print(&b, "), so the call was cancelled. It may have done part of it.");
+    return finish(&b);
+}
+
+// Run the current call, of a plugin's tool: refused or failed at once,
+// returning 1, else given to its plugin, the session waiting (S_TOOL)
+// for plugtooled, returning 0. The plugin's job has its tool_timeout as
+// its deadline, and T_TOOL is a little later, should the plugin not end
+// it then.
+static b32 plugtoolcall(Session *s, Arena scratch, PlugTool *pt)
+{
+    Engine   *e  = s->e;
+    Block    *c  = &s->calls[s->callidx];
+    Repair    r  = repairargs(&scratch, c->args);
+    Plugin   *p  = plugnamed(e, pt->plugin);
+    CfgToolOf k  = cfgtoolof(e->cfg, scratch, pt->name);
+    b32       ro = k.tool ? k.tool->ro : pt->ro;
+    Str       why = {};
+    toolstart(s, scratch);
+    if (planning(s) && !ro) {
+        toolend(s, scratch, "denied", "Not run: plan mode is on, and this plugin tool "
+                "does not say that it only reads.", 0, 0, {}, 0);
+        return 1;
+    } else if (r.root->type != JSON_OBJECT) {
+        toolend(s, scratch, "error", "Not run: the arguments must be a JSON object.",
+                0, 0, {}, 0);
+        return 1;
+    } else if (!p) {
+        why = "isn't loaded";
+    } else if (p->state == PLUGIN_OFF) {
+        why = "is off (enabled = no)";
+    } else if (p->state == PLUGIN_FAILED) {
+        why = concat(&scratch, concat(&scratch, "isn't working (", p->problem), Str(")"));
+    } else if (!p->hastool) {
+        why = "doesn't export prospero_tool, so it runs none of its tools";
+    } else if (!k.plug || !(k.plug->name == pt->plugin)) {
+        why = "no longer offers this tool";
+    }
+    i64 serial = ++s->plugserial;
+    if (!why.len && !plugsubmit(p, PJ_TOOL, pluginput(s, &scratch, c, r.root),
+                                os_ticks(e->os) + p->conf.tooltimeout, s->sid, serial)) {
+        why = "has too many calls waiting";
+    }
+    if (why.len) {
+        Buf b(&scratch, 128 + pt->plugin.len + why.len);
+        print(&b, "Not run: the plugin ");
+        print(&b, pt->plugin);
+        putbyte(&b, ' ');
+        print(&b, why);
+        putbyte(&b, '.');
+        toolend(s, scratch, "error", finish(&b), 0, 0, {}, 0);
+        return 1;
+    }
+    s->plugtool    = pt;
+    s->plugtooljob = serial;
+    setstate(s, S_TOOL);
+    arm(s, T_TOOL, p->conf.tooltimeout + 10*SEC);
+    return 0;
+}
+
+// A plugin's tool call ended: its reply, or its reply body when it set
+// one, is the call's result, cut where long (cuttext), and a nonzero
+// return makes it an error; unless the session no longer waits for it.
+static void plugtooled(PlugCtx *c, Plugin *p, PlugJob *j, PlugResult *r)
+{
+    Session *s = findsession(c->e, j->who);
+    if (!s || s->state!=S_TOOL || !s->plugtool || s->plugtooljob!=j->serial) {
+        return;  // a call no longer waited for
+    }
+    Arena scratch = c->scratch;
+    if (r->late) {
+        Str text = plugtoollate(s, &scratch);
+        plugtoolend(s, scratch, "timeout", text);
+        return;
+    } else if (r->why.len) {
+        Buf b(&scratch, 128 + p->name.len + r->why.len);
+        print(&b, "Not done: the plugin ");
+        print(&b, p->name);
+        print(&b, " failed (");
+        print(&b, r->why);
+        print(&b, ").");
+        plugtoolend(s, scratch, "error", finish(&b));
+        return;
+    }
+    Str text = webclean(&scratch, r->body.len ? r->body : r->reply);
+    if (!text.len) {
+        text = r->code ? Str("The tool failed, and said nothing.") : Str("(no output)");
+    }
+    CutText t = cuttext(s, &scratch, text);
+    plugtoolend(s, scratch, r->code ? Str("error") : Str("ok"), t.text, t.spill, t.bytes);
+}
+
+
 static b32 runtool(Session *s, Arena scratch)
 {
     Engine *e    = s->e;
@@ -19721,6 +20045,10 @@ static b32 runtool(Session *s, Arena scratch)
     CmdTool *ct  = s->blocked ? 0 : cmdtoolof(s, c->name);
     if (ct) {
         return cmdcall(s, scratch, ct);
+    }
+    PlugTool *pt = s->blocked ? 0 : plugtoolof(s, c->name);
+    if (pt) {
+        return plugtoolcall(s, scratch, pt);
     }
     if (!tooloffered(&s->te, tool)) {
         tool = TOOL_NONE;  // one the role leaves out is unknown
@@ -21349,6 +21677,10 @@ static void cancelturn(Session *s, Arena scratch)
             mcpcancel(s, scratch, "cancelled", "Stopped: the user cancelled the "
                       "turn, perhaps after the MCP server did some of it.");
             return;
+        } else if (s->plugtool) {
+            plugtoolend(s, scratch, "cancelled", "Stopped: the user cancelled the "
+                        "turn, perhaps after the plugin did some of it.");
+            return;
         } else if (s->desk.busy && s->desk.action==DESK_DRAG) {
             return;  // its button released first: the rest end after it
         } else if (s->desk.busy) {
@@ -21894,6 +22226,7 @@ static void dropsession(Engine *e, Session *s)
     }
     webstop(s);
     skillfetchdrop(e, s);
+    plugtoolstop(s);
     Region *r1 = s->perm.region;
     os_release(e->os, s->aregion);
     os_release(e->os, r1);  // holds s itself
@@ -22786,6 +23119,7 @@ static void buildprefix(Session *s, Arena scratch)
                                  &s->shellwarn);
     s->te.shellenum = shellsenum(&s->perm, scratch, s->te.shells);
     Str cmdjson     = cmdoffer(s, &scratch);  // and te.cmds, for the prompt
+    Str plugjson    = plugoffer(s, &scratch);
     s->te.coords    = s->mc.coords;
     s->te.vision    = !s->mc.novision;
     s->te.pdf       = pdfon(s);
@@ -22808,6 +23142,9 @@ static void buildprefix(Session *s, Arena scratch)
     s->tools  = tooljson(&s->perm, &s->te);
     if (cmdjson.len) {
         s->tools = mcpjointools(&s->perm, s->tools, cmdjson);
+    }
+    if (plugjson.len) {
+        s->tools = mcpjointools(&s->perm, s->tools, plugjson);
     }
     if (s->rolepr.len) {
         s->system = concat(&s->perm, s->system, "\n\n# Your role: ");
@@ -23186,7 +23523,8 @@ static void logprefix(Session *s, Arena scratch)
     if (s->readonly) {
         return;
     }
-    Buf   b(&scratch, 1024 + 2*(s->system.len + s->tools.len) + 256*s->mcptools.len);
+    Buf   b(&scratch, 1024 + 2*(s->system.len + s->tools.len) +
+                      256*(s->mcptools.len + s->ptools.len));
     EvOut w = sbegin(s, &b, EV_PREFIX);
     putstrkey(&w.json, "system", s->system);
     putstrkey(&w.json, "tools", s->tools);
@@ -23234,6 +23572,7 @@ static void logprefix(Session *s, Arena scratch)
     }
     putmcprows(&w.json, s->mcptools);
     putcmdrows(&w.json, s->cmds);
+    putplugrows(&w.json, s->ptools);
     ssend(s, &w);
 }
 
@@ -23638,11 +23977,17 @@ static void putroles(Engine *e, JsonOut *w)
 }
 
 // The roles a task may give, for the task tool's description and its
-// enum.
+// enum: their tools, the user's commands and plugins' tools among them.
 static void taskroles(Engine *e, Arena *perm, Arena scratch, ToolEnv *te)
 {
     Slice<Str> names = rolenames(e, &scratch);
     Slice<Str> cmds  = cfgcommands(&scratch, e->cfg->user);
+    Slice<Str> ptool = cfgplugtoolnames(&scratch, e->cfg->plugs);
+    for (iz i = 0; i < ptool.len; i++) {
+        if (cfgtoolof(e->cfg, scratch, ptool[i]).plug) {  // as plugoffer has it
+            cmds = push(&scratch, cmds, ptool[i]);
+        }
+    }
 
     Buf text(&scratch, 1024);
     for (iz i = 0; i < names.len; i++) {
@@ -23651,7 +23996,7 @@ static void taskroles(Engine *e, Arena *perm, Arena scratch, ToolEnv *te)
         print(&text, r.name);
         print(&text, ": ");
         print(&text, r.desc.len ? utf8head(r.desc, 300) : Str("(no description)"));
-        b32 every = 1;  // of the user's own commands too
+        b32 every = 1;  // of the user's own commands and plugin tools too
         for (iz k = 0; k < cmds.len; k++) {
             every &= cmdallowed(r.mcp, cmds[k]);
         }
@@ -26629,6 +26974,8 @@ static Session *loadsession(Engine *e, Arena scratch, Str sid, Str model,
             s->cmds          = {};
             getcmdrows(&s->perm, s, jsonget(j, "commands"));
             s->te.cmds       = s->cmds.len > 0;
+            s->ptools        = {};
+            getplugrows(&s->perm, s, jsonget(j, "plugin_tools"));
             s->toolsbase     = s->tools;
             s->tooladds      = {};
             s->mcplazyon     = clone(&s->perm, jsonstr(jsonget(j, "mcp_lazy")));
@@ -32465,6 +32812,10 @@ static void onrecord(Engine *e, Arena scratch, Record r)
             return;
         }
     }
+    if (r.type>=HTTP_HEAD && r.type<=HTTP_DONE && r.id>>62==1) {
+        plughttprecord(e->plugins, scratch, r.type, r.id, r.data);
+        return;  // a plugin's request (plugnet), or one closed since
+    }
     if (r.type>=HTTP_HEAD && r.type<=HTTP_DONE) {
         McpHttp   *q  = 0;
         McpServer *ms = mcpbyhttp(e, r.id, &q);
@@ -32624,6 +32975,10 @@ static void ontimer(Session *s, Arena scratch, i32 t)
             return;
         } else if (s->mcpsrv) {
             mcptimeout(s, scratch);
+            return;
+        } else if (s->plugtool) {
+            Str text = plugtoollate(s, &scratch);
+            plugtoolend(s, scratch, "timeout", text);
             return;
         } else if (s->sh.tool != TOOL_SHELL) {
             // A search out of time: keep what it found
@@ -32895,6 +33250,8 @@ static Engine *newengine(Os *os, Arena *perm, Config *cfg, Str statedir,
     }
     e->perm     = newarena(r);
     e->plugfs.perm = &e->perm;
+    e->plugnet.mbox = e->in;
+    e->plugnet.test = os_getenv(os, &e->perm, "PROSPERO_TEST_WEB");
     e->relay    = newrelay(os, &e->perm);
     e->terms    = newterms(&e->perm);
     Str exe     = os_exepath(os, &e->perm);
