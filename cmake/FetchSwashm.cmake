@@ -14,16 +14,11 @@ include(FetchContentBundled)
 
 fetch_content_bundled(swashm swashm)
 FetchContent_Declare(swashm
-  URL https://github.com/skeeto/swashm/releases/download/v0.1.0/swashm-0.1.0.tar.gz
-  URL_HASH SHA256=3ef08bdea7b5a11a444a94485a7b279e6aa640d86d4fb125f7958bf1a9860a73
+  URL https://github.com/skeeto/swashm/releases/download/v0.1.1/swashm-0.1.1.tar.gz
+  URL_HASH SHA256=0955edf6b8e102e6acd8790e45df553136b7665cd1199a45e87e8e7628aacabe
 )
 set(SWASHM_TESTS OFF CACHE INTERNAL "")
 set(SWASHM_TOOLS OFF CACHE INTERNAL "")
 set(SWASHM_WERROR OFF CACHE INTERNAL "")
 FetchContent_MakeAvailable(swashm)
 
-# Never in an LTO build's link-time optimization: Swashm's unity build
-# has its own Arena, Patch and the like, which GCC would compare with
-# Prospero's of the same names (-Wodr). Across its C API there is
-# nothing to inline anyway.
-target_compile_options(swashm PRIVATE -fno-lto)
