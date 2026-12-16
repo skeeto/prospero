@@ -2982,7 +2982,15 @@ class Box:
                    FAKECTR_DIR=self.dir, FAKECTR_WORK=self.cwork, FAKECTR_ARCH=arch,
                    XDG_CONFIG_HOME=xdg, **(env or {}))
         os.environ["FAKECTR_WORK"] = self.cwork  # the provider's scripts
-        p = subprocess.Popen([t.prospero, "--headless", "-C", t.work, "--state", t.state,
+        # A copy of this program, run from a directory of its own: an
+        # engines directory next to it (build/engines, from
+        # tools/engines.py, such as a release's of this same version)
+        # would serve instead of the one above
+        bindir = os.path.join(t.root, "bin")
+        os.makedirs(bindir, exist_ok=True)
+        exe = os.path.join(bindir, os.path.basename(t.prospero))
+        shutil.copy2(t.prospero, exe)
+        p = subprocess.Popen([exe, "--headless", "-C", t.work, "--state", t.state,
                               "-c", t.config, "-e", "fake", "-m", self.model],
                              stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                              stderr=subprocess.PIPE, env=env, text=True, bufsize=1)
