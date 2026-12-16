@@ -26689,6 +26689,100 @@ def plugin_outline(t):
             f"outside {rest[4]!r}")
 
 
+NTFY_TOKEN = "tk_test1a2b3c4d5e6f"
+
+
+def ntfyposts(t, topic, n, within=10.0):
+    """The fake ntfy server's notifications to topic, once n came (or the
+    time is up), each as the JSON published, with its headers."""
+    deadline = time.monotonic() + within
+    while True:
+        got = []
+        for w in webreqs(t, "/web/ntfy.sh/"):
+            try:
+                msg = json.loads(w["body"])
+            except ValueError:
+                continue
+            if msg.get("topic") == topic:
+                got.append(dict(msg, _headers={k.lower(): v for k, v in w["headers"].items()}))
+        if len(got) >= n or time.monotonic() > deadline:
+            return got
+        time.sleep(0.1)
+
+
+@scenario(bound=40)
+def plugin_ntfy(t):
+    """The ntfy example against a fake ntfy server: a permission ask and a
+    turn's end each publish a notification to the topic, titled with the
+    session's title, its token sent though the plugin never sees it; a
+    turn the user stopped publishes nothing; with turns = no, only asks
+    do; an ask nobody can answer, refused at once, publishes nothing,
+    and a session goes by the title Prospero gave it. A topic that isn't
+    one declines at init, saying why, and a server's refusal is logged in
+    its words."""
+    out, a, b = outdir(t, "a.txt", "b.txt")
+    topic, quiet, full = t.nonce, t.nonce + "q", t.nonce + "full"
+    plugin(t, "ntfy", "ntfy", topic=topic, token="env:NTFY_TEST_TOKEN", _hosts="ntfy.sh")
+    plugin(t, "quiet", "ntfy", topic=quiet, turns="no", _hosts="ntfy.sh")
+    plugin(t, "full", "ntfy", topic=full, _hosts="ntfy.sh")
+    plugin(t, "bad", "ntfy", topic="not a topic", _hosts="ntfy.sh")
+    h = t.headless(env=webenv(t, NTFY_TEST_TOKEN=NTFY_TOKEN))
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake", attended=1)["sid"]
+        t.check(h.call("rename", sid=sid, title="Widgets").get("ok") == 1, "renamed")
+        cmdgo(h, sid, ["write", {"path": a, "content": "a\n"}])
+        ask = nextask(h, sid)
+        h.call("answer", sid=sid, req=ask["req"], decision="allow")
+        ended(h, sid, 1)
+
+        got = ntfyposts(t, topic, 2)
+        t.check([(m.get("title"), m.get("priority"), m.get("tags")) for m in got] ==
+                [("Widgets", 4, ["raising_hand"]), ("Widgets", 3, ["white_check_mark"])],
+                f"notified {got}")
+        if len(got) == 2:
+            t.check(got[0]["message"].startswith("Needs your OK: ") and
+                    a in got[0]["message"] and got[1]["message"] == "Finished its turn",
+                    f"messages {[m['message'] for m in got]}")
+            t.check(all(m["_headers"].get("authorization") == f"Bearer {NTFY_TOKEN}" and
+                        m["_headers"].get("content-type") == "application/json"
+                        for m in got), f"headers {[m['_headers'] for m in got]}")
+        qgot = ntfyposts(t, quiet, 1)
+        t.check([m.get("tags") for m in qgot] == [["raising_hand"]], f"quiet {qgot}")
+
+        # A turn the user stops notifies nothing
+        cmdgo(h, sid, ["write", {"path": b, "content": "b\n"}])
+        ask = nextask(h, sid, ask["seq"])
+        h.call("cancel", sid=sid)
+        end = ended(h, sid, 2)
+        t.check(end.get("why") == "cancel", f"stopped {end}")
+        later = ntfyposts(t, topic, 4, within=1.5)
+        t.check(len(later) == 3 and later[2]["tags"] == ["raising_hand"], f"after stop {later}")
+
+        # Unattended, its ask is refused at once: only its turn's end
+        # notifies, with the title Prospero gave it
+        sid2 = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        cmdgo(h, sid2, ["write", {"path": b, "content": "b\n"}])
+        ended(h, sid2, 1)
+        t.check(h.all("ask", sid2), "the unattended session asked")
+        later = ntfyposts(t, topic, 5, within=2.0)
+        titled = [e["text"] for e in h.all("title", sid2)]
+        t.check(titled and [(m["title"], m["message"]) for m in later[3:]] ==
+                [(titled[-1], "Finished its turn")], f"unattended {later[3:]} {titled}")
+        qgot = ntfyposts(t, quiet, 3, within=0.5)
+        t.check([m.get("tags") for m in qgot] == [["raising_hand"]] * 2, f"quiet at last {qgot}")
+
+        ps = {p["name"]: p for p in h.call("plugins").get("plugins", [])}
+        bad = ps.get("bad", {})
+        t.check(bad.get("state") == "failed" and
+                "setting.topic must be an ntfy topic" in bad.get("problem", ""), f"bad {bad}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"exit {rc}")
+    log = pluglog(t, "full")
+    t.check("ntfy answered 429: " in log and "limit reached" in log, f"full's log {log!r}")
+    t.check(NTFY_TOKEN not in pluglog(t, "ntfy"), "no token in the log")
+
+
 GH_TOKEN = "ghp-test-0f1e2d3c4b5a"
 
 

@@ -1,8 +1,8 @@
 # Prospero plugins
 
 A plugin is a WebAssembly module that Prospero runs in a sandbox:
-[prospero.h](prospero.h) is its ABI, and [examples](examples) has five
-(`nogrep`, `audit`, `brave`, `github`, `outline`). This directory is
+[prospero.h](prospero.h) is its ABI, and [examples](examples) has six
+(`nogrep`, `audit`, `brave`, `github`, `outline`, `ntfy`). This directory is
 also a small CMake project for building plugins, which configures
 nothing of Prospero itself, so a plugin's own project can fetch it
 rather than copy the header.
@@ -164,16 +164,16 @@ module in the plugins folder.
 
 ## Building the examples
 
-As a project of its own, this directory builds the five examples:
+As a project of its own, this directory builds the six examples:
 
     $ cmake -S plugins -B build
     $ cmake --build build
 
 `-DPROSPERO_PLUGIN_EXAMPLES=OFF` leaves them out. Fetched by another
 project, it builds them only if that option is on. Installing them puts
-all five into the plugins folder, each to be set up in Settings.
+all six into the plugins folder, each to be set up in Settings.
 
-All five work in this version of Prospero: `nogrep`; `audit`, which
+All six work in this version of Prospero: `nogrep`; `audit`, which
 writes `audit.jsonl` in its own folder, `plugins/data/audit` in the
 state directory; `brave`, a codec that makes web searches into
 requests to Brave's Search API and reads their results, while
@@ -206,3 +206,29 @@ a file outside the workspace is asked about as that tool would ask, so
 the plugin needs no grants of its own. Turn it on, with nothing to set:
 
     [plugin outline]
+
+`ntfy` notifies you when a session needs you: when it asks you
+something (a permission, its plan, a question) that waits for you, or
+ends its turn, it
+publishes a notification to a topic of [ntfy](https://ntfy.sh), whose
+phone and desktop apps show it, titled with the session's title. It
+watches the sessions' records (`prospero_on_record`) and makes one
+request for each, so it shows how a plugin can stand in for, or add
+to, Prospero's own notifications. A turn you stopped doesn't notify,
+nor, unless `subagents` says so, do subagents' sessions; `turns = no`
+leaves only the asks. On ntfy.sh, anyone who knows the topic may read
+it, so pick one that's hard to guess:
+
+    [plugin ntfy]
+    hosts         = ntfy.sh
+    setting.topic = prospero-SOMETHING-HARD-TO-GUESS
+
+Or use a server of your own, granting its host instead, with an access
+token if it needs one (`setting.server = https://ntfy.example.com`,
+`setting.token = env:NTFY_TOKEN`).
+
+It can't tell whether you're watching the window, so it notifies of
+every such ask and turn's end. It learns each session's name and
+whether it's a subagent's from the records it sees, so a session made
+before it loaded goes as "Prospero" until it's titled again, and
+counts as yours even if it's a subagent's.

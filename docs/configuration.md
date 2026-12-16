@@ -862,14 +862,15 @@ nothing outside itself but what Prospero gives it: the call, the
 sessions' records, its settings, the time, random bytes, a log, files
 in its own folder and the folders you grant it, the hosts you grant
 it, and for a call about a session, what that session's agent may do,
-asked about as the agent's own tools are. The plugin ABI and five
+asked about as the agent's own tools are. The plugin ABI and six
 examples are in `plugins/` of the source (`prospero.h`, and
 `plugins/examples`, where `nogrep` refuses recursive greps of a huge
 tree, with a hint to use its index instead, `audit` writes each tool
 call, and each question about one, to a file, `brave` searches with
 Brave's Search API (see [Web search](#web-search)), `github` offers a
-tool that reads GitHub issues, and `outline` one that lists the
-definitions in one of the agent's files). A plugin may also be built
+tool that reads GitHub issues, `outline` one that lists the
+definitions in one of the agent's files, and `ntfy` notifies you
+through ntfy when a session asks you something or ends its turn). A plugin may also be built
 with wasi-libc or Rust's std, for WASI preview 1, whose output goes to
 its log: `plugins/README.md` says how.
 

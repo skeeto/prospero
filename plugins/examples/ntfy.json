@@ -1,0 +1,31 @@
+{
+  "name": "ntfy",
+  "version": "0.1",
+  "description": "Notifies you through ntfy when a session needs you or ends its turn.",
+  "records": ["session", "title", "ask", "turn.end"],
+  "settings": {
+    "topic": {
+      "type": "string",
+      "description": "The ntfy topic to publish to, as your phone's ntfy app subscribes to it: letters, digits, - and _. On a public server, anyone who knows it can read it, so make it hard to guess."
+    },
+    "server": {
+      "type": "string",
+      "default": "https://ntfy.sh",
+      "description": "The ntfy server, as https://HOST (http:// for a server on your own network). Grant its host in hosts too."
+    },
+    "token": {
+      "type": "secret",
+      "description": "An access token for a server or topic that needs one (tk_...), optional."
+    },
+    "turns": {
+      "type": "bool",
+      "default": "true",
+      "description": "Whether a turn's end notifies too, not only a question for you. A turn you stopped doesn't."
+    },
+    "subagents": {
+      "type": "bool",
+      "default": "false",
+      "description": "Whether subagents' sessions notify too, not only the sessions you started."
+    }
+  }
+}

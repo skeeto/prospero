@@ -7944,6 +7944,7 @@ sc_plugin_tool_plan = sc_command_calls
 sc_plugin_tool_failed = sc_command_calls
 sc_plugin_tool_judged = sc_command_calls
 sc_plugin_github = sc_command_calls
+sc_plugin_ntfy = sc_command_calls
 sc_plugin_agent_read = sc_command_calls
 sc_plugin_agent_write = sc_command_calls
 sc_plugin_agent_ask = sc_command_calls
@@ -8146,6 +8147,8 @@ class Handler(BaseHTTPRequestHandler):
             self.plugtest(url.path, method, raw)
         elif url.path.startswith("/web/agent.example/"):
             self.agentpage(url.path)
+        elif url.path == "/web/ntfy.sh/":
+            self.ntfy(raw)
         elif url.path.startswith("/web/api.github.com/"):
             try:
                 self.github(url.path)
@@ -8302,6 +8305,23 @@ class Handler(BaseHTTPRequestHandler):
         "<p>&#xE0041;Tag&#x202E;ged</p>"
         "<ul><li>first</li><li>second</li></ul>"
         "</body></html>")
+
+    def ntfy(self, raw):
+        """ntfy's JSON publishing: a topic named "full" is refused, as a
+        server over its limits refuses."""
+        try:
+            msg = json.loads(raw)
+            topic = msg["topic"]
+        except (ValueError, KeyError, TypeError):
+            self.send_json(400, {"code": 40001, "http": 400, "error": "invalid request"})
+            return
+        if topic.endswith("full"):
+            self.send_json(429, {"code": 42901, "http": 429,
+                                 "error": "limit reached: too many requests"})
+            return
+        self.send_json(200, {"id": "x" * 12, "time": int(time.time()), "event": "message",
+                             "topic": topic, "title": msg.get("title", ""),
+                             "message": msg.get("message", "")})
 
     def plugtest(self, path, method, raw):
         # testtool's tt_fetch: echo answers with the method, the x-token

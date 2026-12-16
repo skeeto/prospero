@@ -100,6 +100,7 @@ build(examples / "audit.c", here / "audit.wasm")
 build(examples / "brave.c", here / "brave.wasm")
 build(examples / "github.c", here / "github.wasm")
 build(examples / "outline.c", here / "outline.wasm")
+build(examples / "ntfy.c", here / "ntfy.wasm")
 for macro in ["UNSTABLE", "WASINAME", "ENV", "MEMORY", "WRONGSIG", "UNKNOWN"]:
     build(here / "refused.c", here / f"refused-{macro.lower()}.wasm",
           f"-D{macro}=1", "-Wl,--export=prospero_on_tool_call",
