@@ -21,3 +21,9 @@ set(SWASHM_TESTS OFF CACHE INTERNAL "")
 set(SWASHM_TOOLS OFF CACHE INTERNAL "")
 set(SWASHM_WERROR OFF CACHE INTERNAL "")
 FetchContent_MakeAvailable(swashm)
+
+# Never in an LTO build's link-time optimization: Swashm's unity build
+# has its own Arena, Patch and the like, which GCC would compare with
+# Prospero's of the same names (-Wodr). Across its C API there is
+# nothing to inline anyway.
+target_compile_options(swashm PRIVATE -fno-lto)
