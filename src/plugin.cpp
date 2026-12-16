@@ -2448,7 +2448,9 @@ static void plugagentdone(PlugSlot *s, i32 result, Str out)
 {
     PlugAgent *q = plugagentreq(s);
     iz         n = out.len<q->cap ? out.len : q->cap;
-    copybytes(q->room, out.data, n);
+    if (out.len) {
+        copybytes(q->room, out.data, n);  // GCC: out.data may be null
+    }
     s->wait.out = {q->room, n};
     plugwaitdone(s, result);
 }
