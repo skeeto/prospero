@@ -1125,6 +1125,11 @@ static CfgKey cfgschema[] = {
     {"plugin", "tool_timeout", CFG_SECONDS, "120", {}, {}, "plugin",
      "Seconds a call of a tool it offers may run: then the call is "
      "cancelled, and the model told so"},
+    {"plugin", "remote", CFG_BOOL, "true", {}, {}, "plugin",
+     "Whether the engines this computer serves that have no endpoint of "
+     "their own (a container's, or a WSL or SSH host's) run it too, on "
+     "their sessions: its module goes to them, without its secrets, and "
+     "its requests come back here to go out"},
 };
 
 // Value judgments
@@ -1141,6 +1146,8 @@ enum : i64 {
     CFG_GRACE     = 2*1000000,    // os_ticks for a cancelled fetch to end
     CFG_SECTIONSMAX = 4096,       // a module's sections looked through
     CFG_MANIFESTMAX = 1 << 16,    // a manifest's bytes
+    CFG_WASMMAX     = 16 << 20,   // a module's bytes, as plugins load them
+    CFG_EXPORTSMAX  = 1 << 20,    // an export section's bytes looked through
 };
 
 enum {
@@ -1242,13 +1249,41 @@ struct CfgPlugTool {
     b32 ro;      // "readonly": plan mode may run it
 };
 
-// A plugin's module: a [plugin NAME]'s of the user's file, or one in the
-// plugins folder that no section names (found), with what its manifest
-// says of it, read without running it.
+// A plugin a connected computer delivers to this thin engine, as its
+// offer has it (relay.cpp): its section there, but for its secrets'
+// values, and its module's hash, by which the engine fetches and keeps
+// it, at path.
+struct CfgGift {
+    Str        name;
+    Str        from;       // the computer's name
+    i64        peer;       // and its number, for the fetch and HTTP
+    Str        path;       // where the engine keeps the module
+    Str        sha;        // the module's SHA-256, 64 hex digits
+    i64        size;       // and its bytes
+    Str        manifest;   // its text, null for none
+    b32        judge;      // the module exports prospero_on_tool_call
+    b32        observe;    // and prospero_on_record
+    Str        problem;    // why the computer can't deliver it, if so
+    Str        config;     // init's config, a JSON object of strings
+    Slice<Str> secrets;    // its secret settings set there, by name
+    i64        fuel;       // as plugread has them there
+    i64        timeout;
+    i64        tooltimeout;
+    i64        memory;
+    Slice<Str> hosts;
+    b32        net;        // its requests may go out there
+    i64        since;      // the relay's seq of the offer first naming it
+};
+
+// A plugin's module: a [plugin NAME]'s of the user's file, one in the
+// plugins folder that no section names (found), or one a computer
+// delivers (gift), with what its manifest says of it, read without
+// running it.
 struct CfgPlug {
     Str               name;
     Str               path;
     b32               found;
+    CfgGift          *gift;      // a delivered one's, in the load's arena
     Str               desc;      // the manifest's description
     Str               version;
     Slice<CfgPlugSet> settings;
@@ -1258,7 +1293,22 @@ struct CfgPlug {
     Str               toolbad;   // what of its tools is ignored, if any
     Str               problem;   // why its manifest is unread, if so
     Stat              read;      // its file as it was when read
+
+    // An own one that thin engines get too ([plugin] remote): its
+    // module's hash, size, manifest and whether it judges calls and
+    // takes records, null sha if it can't be read
+    Str               sha;
+    i64               size;
+    Str               manifest;
+    b32               judge;
+    b32               observe;
 };
+
+// Whether a plugin is a [plugin NAME] of the user's own file.
+static b32 cfgplugown(CfgPlug *p)
+{
+    return !p->found && !p->gift;
+}
 
 struct Config {
     Os         *os;
@@ -1296,10 +1346,12 @@ struct Config {
     b32         thin;        // the last load defined no endpoint but these
 
     // Plugins' modules: the [plugin NAME] sections' of the user's file,
-    // then those in the plugins folder beside it that none names
+    // those its computers deliver while it is thin, then those in the
+    // plugins folder beside it that none names
     Str           plugdir;   // that folder, null without a file of one's own
     Slice<CfgPlug> plugs;
     Slice<Str>    stamped;   // the folder and its found modules: stamped too
+    Slice<CfgGift> gifts;    // set by the engine, as layers, one per name
 };
 
 
@@ -2498,7 +2550,7 @@ static b32 cfgplugsecretkey(Config *c, Str name, Str key)
 {
     CfgPlug *p = 0;
     for (iz i = 0; !p && i<c->plugs.len; i++) {
-        p = c->plugs[i].name==name && !c->plugs[i].found ? &c->plugs[i] : 0;
+        p = c->plugs[i].name==name && cfgplugown(&c->plugs[i]) ? &c->plugs[i] : 0;
     }
     for (iz i = 0; p && i<p->settings.len; i++) {
         if (p->settings[i].key==key && p->settings[i].type=="secret") {
@@ -2779,6 +2831,17 @@ static i64 cfgleb(Str b, iz *at)  // -1 if cut short or too long
     return -1;
 }
 
+// Why a module that's a WebAssembly component (layer 1) isn't run, or
+// empty for a core module, or anything else.
+static Str cfgcomponent(Str head)
+{
+    b32 is = head.len>=8 && takehead(head, 4)==Str((u8 *)"\0asm", 4) &&
+             head[6]==1 && head[7]==0;
+    return is ? Str("its module is a WebAssembly component (WASI 0.2), which "
+                    "Prospero doesn't run: build a core module, for wasm32-wasip1")
+              : Str{};
+}
+
 static CfgManifest cfgmanifest(Os *os, Arena *a, Arena scratch, Str path)
 {
     CfgManifest r    = {};
@@ -2788,6 +2851,9 @@ static CfgManifest cfgmanifest(Os *os, Arena *a, Arena scratch, Str path)
         return r;
     } else if (head.err) {
         r.err = "its module can't be read";
+        return r;
+    } else if (cfgcomponent(head.data).len) {
+        r.err = cfgcomponent(head.data);
         return r;
     } else if (head.data != Str((u8 *)"\0asm\1\0\0\0", 8)) {
         r.err = "its module isn't a WebAssembly module";
@@ -2914,8 +2980,11 @@ static void cfgplugtools(Arena *a, Json *root, CfgPlug *p)
     }
 }
 
-// What a module's manifest says of its plugin, into p.
-static void cfgplugread(Config *c, Arena *a, Arena scratch, CfgPlug *p)
+static void cfgplugparse(Arena *a, Arena scratch, Str text, CfgPlug *p);
+
+// What a module's manifest says of its plugin, into p, and with keep,
+// the manifest's text too.
+static void cfgplugread(Config *c, Arena *a, Arena scratch, CfgPlug *p, b32 keep = 0)
 {
     Arena       t = carve(&scratch, 1<<16);  // the reader's, apart from the text
     p->read = os_stat(c->os, scratch, p->path);
@@ -2923,10 +2992,22 @@ static void cfgplugread(Config *c, Arena *a, Arena scratch, CfgPlug *p)
     if (m.err.len) {
         p->problem = m.err;
         return;
-    } else if (!m.text.data) {
-        return;  // none: it declares nothing
     }
-    Json *root = jsonparse(&scratch, m.text).root;
+    p->manifest = keep && m.text.data ? clone(a, m.text) : Str{};
+    cfgplugparse(a, scratch, m.text, p);
+}
+
+// What a manifest's text says of its plugin, into p: null for none,
+// which declares nothing.
+static void cfgplugparse(Arena *a, Arena scratch, Str text, CfgPlug *p)
+{
+    if (!text.data) {
+        return;
+    } else if (text.len > CFG_MANIFESTMAX) {
+        p->problem = "its manifest is too large";
+        return;
+    }
+    Json *root = jsonparse(&scratch, text).root;
     if (root->type != JSON_OBJECT) {
         p->problem = "its manifest isn't a JSON object";
         return;
@@ -3011,7 +3092,7 @@ static CfgKindOf cfgkindin(Slice<CfgPlug> plugs, Str kind)
     CfgKindOf r = {};
     for (iz i = 0; kind.len && i<plugs.len; i++) {
         CfgPlug *p = &plugs[i];
-        for (iz j = 0; !p->found && j<p->searches.len; j++) {
+        for (iz j = 0; cfgplugown(p) && j<p->searches.len; j++) {
             if (!(p->searches[j].kind == kind)) {
                 continue;
             } else if (r.plug) {
@@ -3038,11 +3119,19 @@ static b32 cfgplugoff(Ini *ini, IniFile *user, Str name)
     return e && e->file==user && cfgbool(trim(e->value))==0;
 }
 
+// Whether the user's own plugin goes to thin engines too: on, and not
+// remote = no.
+static b32 cfgplugremote(Ini *ini, IniFile *user, Str name)
+{
+    IniEntry *e = inilookup(ini, "plugin", name, "remote");
+    return !cfgplugoff(ini, user, name) && !(e && e->file==user && cfgbool(trim(e->value))==0);
+}
+
 // The plugin whose tool has a name, and the tool: the first plugin, by
-// the user's own [plugin NAME] sections in order, that is not turned
-// off and whose manifest offers it, unless one of the user's commands,
-// in cmds, has the name. Null plug if none; also, a later plugin that
-// offers it too, ignored.
+// the user's own [plugin NAME] sections in order, then those delivered,
+// that is not turned off and whose manifest offers it, unless one of
+// the user's commands, in cmds, has the name. Null plug if none; also,
+// a later plugin that offers it too, ignored.
 struct CfgToolOf {
     CfgPlug     *plug;
     CfgPlugTool *tool;
@@ -3086,7 +3175,7 @@ static CfgToolOf cfgtoolof(Config *c, Arena scratch, Str name)
 }
 
 // The names of the tools the user's plugins' manifests offer, turned
-// off or not, each once, for a role's tools list.
+// off or not, and those delivered, each once, for a role's tools list.
 static Slice<Str> cfgplugtoolnames(Arena *perm, Slice<CfgPlug> plugs)
 {
     Slice<Str> r = {};
@@ -3968,6 +4057,94 @@ static Str cfgsha256(Arena *perm, Str s)
     return sha256hex(perm, c);
 }
 
+// Whether a module's export section, sec, exports a function by name.
+static b32 cfgexports(Str sec, Str name)
+{
+    iz  at = 0;
+    i64 n  = cfgleb(sec, &at);
+    for (i64 i = 0; i < n; i++) {
+        i64 len = cfgleb(sec, &at);
+        if (len<0 || len>sec.len-at) {
+            return 0;
+        }
+        Str got = {sec.data+at, (iz)len};
+        at += (iz)len;
+        if (at >= sec.len) {
+            return 0;
+        }
+        u8  kind = sec[at++];
+        i64 idx  = cfgleb(sec, &at);
+        if (idx < 0) {
+            return 0;
+        } else if (kind==0 && got==name) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// What a thin engine needs of an own plugin's module, into p: its
+// SHA-256 and size, read in pieces, and which handlers it exports.
+static void cfgplughash(Os *os, Arena *a, Arena scratch, CfgPlug *p)
+{
+    Sha256 h   = sha256init();
+    i64    off = 0;
+    for (;;) {
+        Arena t  = scratch;
+        Read  rd = os_readat(os, &t, p->path, off, 1<<16);
+        if (rd.err || rd.size>CFG_WASMMAX) {
+            return;  // unread: offered with its problem
+        }
+        sha256put(&h, rd.data);
+        off += rd.data.len;
+        if (!rd.data.len || off>=rd.size) {
+            p->size = off;
+            break;
+        }
+    }
+    p->sha = sha256hex(a, h);
+
+    // Its sections, for the exports: an id, a size, the bytes
+    for (i64 at = 8, n = 0; at<p->size && n<CFG_SECTIONSMAX; n++) {
+        Arena t  = scratch;
+        Read  rd = os_readat(os, &t, p->path, at, 6);
+        iz    k  = 1;
+        i64   size = rd.err ? -1 : cfgleb(rd.data, &k);
+        if (size<0 || at+k+size>p->size) {
+            return;
+        } else if (rd.data[0]==7 && size<=CFG_EXPORTSMAX) {
+            Read sec = os_readat(os, &t, p->path, at+k, (iz)size);
+            p->judge   = !sec.err && cfgexports(sec.data, "prospero_on_tool_call");
+            p->observe = !sec.err && cfgexports(sec.data, "prospero_on_record");
+            return;
+        }
+        at += k + size;
+    }
+}
+
+// A copy of a delivered plugin, in a.
+static CfgGift *cfggiftclone(Arena *a, CfgGift *g)
+{
+    CfgGift *r = alloc<CfgGift>(a);
+    *r = *g;
+    r->name     = clone(a, g->name);
+    r->from     = clone(a, g->from);
+    r->path     = clone(a, g->path);
+    r->sha      = clone(a, g->sha);
+    r->manifest = g->manifest.data ? clone(a, g->manifest) : Str{};
+    r->problem  = clone(a, g->problem);
+    r->config   = clone(a, g->config);
+    r->secrets  = {};
+    for (iz i = 0; i < g->secrets.len; i++) {
+        r->secrets = push(a, r->secrets, clone(a, g->secrets[i]));
+    }
+    r->hosts = {};
+    for (iz i = 0; i < g->hosts.len; i++) {
+        r->hosts = push(a, r->hosts, clone(a, g->hosts[i]));
+    }
+    return r;
+}
+
 // URL includes
 //
 // The reader asks for an include's text through cfgsource, which reads
@@ -4706,7 +4883,7 @@ static void cfgload(Config *c, Arena scratch)
         }
         ini->nbytes = 0;  // the file's budget is its own
         b32 thin = cfgloadini(c, scratch, &a, ini, nlayer);
-        if (thin==c->thin || !c->layers.len || pass) {
+        if (thin==c->thin || (!c->layers.len && !c->gifts.len) || pass) {
             c->thin = thin;
             break;
         }
@@ -4723,7 +4900,7 @@ static void cfgsearchcheck(Ini *ini, Arena *perm, IniFile *user, Slice<CfgPlug> 
     for (iz j = 0; user && j<plugs.len; j++) {
         CfgPlug *p = &plugs[j];
         IniLine *l = 0;
-        for (iz i = 0; !p->found && p->searchbad.len && !l && i<user->lines.len; i++) {
+        for (iz i = 0; cfgplugown(p) && p->searchbad.len && !l && i<user->lines.len; i++) {
             IniSection *s = user->lines[i].type==INI_SECTION ? user->lines[i].section : 0;
             l = s && s->kind=="plugin" && s->name==p->name ? &user->lines[i] : 0;
         }
@@ -4784,7 +4961,7 @@ static Slice<Str> cfgplugcheck(Os *os, Ini *ini, Arena *perm, IniFile *user,
     Slice<Str> cmds  = cfgcommands(perm, user);
     for (iz i = 0; user && i<plugs.len; i++) {
         CfgPlug *p = &plugs[i];
-        IniLine *l = p->found ? 0 : cfgplugline(user, p->name);
+        IniLine *l = cfgplugown(p) ? cfgplugline(user, p->name) : 0;
         if (!l) {
             continue;
         }
@@ -4882,7 +5059,36 @@ static b32 cfgloadini(Config *c, Arena scratch, Arena *a, Ini *ini, i32 nlayer)
         CfgPlug   p = {};
         p.name = s->name;
         p.path = cfgplugmodule(a, ini->home, c->path, v, s->name);
-        cfgplugread(c, a, scratch, &p);
+        b32 remote = cfgplugremote(ini, user, s->name);
+        cfgplugread(c, a, scratch, &p, remote);
+        if (remote && !p.problem.len) {
+            cfgplughash(c->os, a, scratch, &p);
+        }
+        plugs = push(a, plugs, p);
+    }
+
+    // Those its computers deliver, while it is thin, but a name a section
+    // of its own has, in any case, as a module file's might be
+    for (iz i = 0; c->thin && i < c->gifts.len; i++) {
+        CfgGift *g   = &c->gifts[i];
+        b32      dup = 0;
+        for (iz j = 0; j < plugs.len; j++) {
+            dup |= equalfold(plugs[j].name, g->name);
+        }
+        if (dup) {
+            continue;
+        }
+        CfgPlug p = {};
+        p.gift  = cfggiftclone(a, g);
+        p.name  = p.gift->name;
+        p.path  = p.gift->path;
+        p.sha   = p.gift->sha;
+        p.size  = p.gift->size;
+        p.judge = p.gift->judge;
+        p.observe = p.gift->observe;
+        p.manifest = p.gift->manifest;
+        cfgplugparse(a, scratch, p.manifest, &p);
+        p.problem = p.gift->problem.len ? p.gift->problem : p.problem;
         plugs = push(a, plugs, p);
     }
     Str plugdir = user && c->path.len ? inipath(a, inidir(c->path), "plugins") : Str{};
@@ -4969,7 +5175,7 @@ static b32 cfgloadini(Config *c, Arena scratch, Arena *a, Ini *ini, i32 nlayer)
         keys = push(a, keys, secretfiles[i]);
     }
     for (iz i = 0; i < plugs.len; i++) {
-        if (!plugs[i].found) {
+        if (cfgplugown(&plugs[i])) {
             watch = push(a, watch, plugs[i].path);
         }
     }
@@ -4995,6 +5201,9 @@ static b32 cfgloadini(Config *c, Arena scratch, Arena *a, Ini *ini, i32 nlayer)
     }
     for (iz i = 0; i < c->plugs.len; i++) {
         // A module changed while its manifest was read: again, as above
+        if (c->plugs[i].gift) {
+            continue;  // kept by its hash, its manifest the offer's
+        }
         Stat now = os_stat(c->os, scratch, c->plugs[i].path);
         Stat was = c->plugs[i].read;
         if (now.type!=was.type || now.size!=was.size || now.mtime!=was.mtime) {
@@ -5536,7 +5745,7 @@ static void putcfgsection(JsonOut *w, Config *c, Str kind, Str name)
         CfgKey     *k = cfgkey(kind, "setting.");
         CfgPlug    *p = cfgplug(c, name);
         IniSection *s = inisection(c->ini, kind, name);
-        p = p && !p->found ? p : 0;
+        p = p && cfgplugown(p) ? p : 0;
         for (iz i = 0; p && i < p->settings.len; i++) {
             CfgPlugSet *ps = &p->settings[i];
             putcfgrow(w, c, k, kind, name, ps->key, inilookup(c->ini, kind, name, ps->key),
@@ -5655,7 +5864,7 @@ static void putcfg(JsonOut *w, Config *c)
         }
         for (iz j = 0; k->kind=="web" && k->key=="search" && j<c->plugs.len; j++) {
             CfgPlug *p = &c->plugs[j];
-            for (iz n = 0; !p->found && n<p->searches.len; n++) {
+            for (iz n = 0; cfgplugown(p) && n<p->searches.len; n++) {
                 if (cfgsearchkind(c, p->searches[n].kind).search == &p->searches[n]) {
                     putstr(w, p->searches[n].kind);  // the first offer of each
                 }
@@ -5678,6 +5887,9 @@ static void putcfg(JsonOut *w, Config *c)
         putstrkey(w, "name", p->name);
         putstrkey(w, "path", p->path);
         putintkey(w, "found", (i64)p->found);
+        if (p->gift) {
+            putstrkey(w, "from", p->gift->from);
+        }
         putstrkey(w, "desc", p->desc);
         putstrkey(w, "version", p->version);
         putstrkey(w, "problem", p->problem);

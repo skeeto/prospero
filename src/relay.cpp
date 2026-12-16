@@ -42,6 +42,8 @@ enum : i32 {
     RELAY_HOLD    = 8 << 20,    // a served call's output held back
     RELAY_MODELS  = 4096,       // model ids an endpoint offers
     RELAY_RETRY   = 5,          // ms between tries while held back
+    RELAY_PLUGS   = 64,         // plugins an offer delivers
+    RELAY_PLUGBYTES = 1 << 20,  // and bytes of their manifests and configs
 };
 
 static iz relaybodymax()
@@ -76,6 +78,8 @@ struct RelayPeer {
     b32            search;   // it runs web searches ([web] search)
     b32            fetch;    // it reads web pages ([web] fetch)
     Slice<Skill>   skills;   // its user's own that it shares, with no files
+    Slice<CfgGift> plugs;    // the plugins it delivers (see "Delivered plugins")
+    u64            plugsum;  // of all they are, to compare offers by
     Str            own;      // relays only sessions made with this token
     i32            sbrank;   // its [sandbox] mode, by strictness (sbmodes)
     b32            away;     // no stream now: chosen by none
@@ -190,6 +194,11 @@ struct RelayServe {
     b32         skill;    // skill/NAME: one of the user's own skills
     b32         invoked;  // the window vouches: the user's own /NAME
     i64         webby;    // until this deadline (ticks)
+    b32         plugmod;  // plugin/NAME/SHA: a delivered plugin's module
+    b32         plughttp; // plugin/NAME/http: a delivered plugin's request,
+    Slice<Str>  secrets;  //   its response without these, its secrets,
+    iz          secrethold; // holding back as many bytes as one could
+    iz          pend;     //   begin with: those held of hold's
 };
 
 struct Relay {
@@ -204,6 +213,7 @@ struct Relay {
     b32         held;     // records wait for room in the out mailbox
     b32         farheld;  // or in a hostlink's
     CfgLayer    layers[RELAY_PEERS];
+    CfgGift     gifts[RELAY_PEERS*RELAY_PLUGS];  // for cfg->gifts, one per name
 };
 
 
@@ -325,6 +335,131 @@ static Str const relayepkeys[] = {
     "slow_retry", "slow_retry_budget",
 };
 
+// A time as an offer gives a plugin's, in microseconds: within a day,
+// else dflt.
+static i64 relayplugtime(Json *v, i64 dflt)
+{
+    i64 t = jsonint(v, 0);
+    return t>0 && t<=(i64)86400*1000000 ? t : dflt;
+}
+
+// The plugins an offer delivers (relayofferput's), into p: each once by
+// name in any case, a name a module's file could have, and with what is
+// unsound left out, as a configuration would have it, apart from what
+// they hold for the user's own (relaywon). A sum of them all, to tell
+// whether an offer changed them.
+static void relayparseplugs(RelayPeer *p, Arena *a, Json *list)
+{
+    iz  bytes = 0;
+    Buf sum(a, 1024);
+    for (Json *x = list->child; x && p->plugs.len<RELAY_PLUGS; x = x->next) {
+        Str  name = jsonstr(jsonget(x, "name"));
+        Str  sha  = jsonstr(jsonget(x, "sha256"));
+        Str  bad  = jsonstr(jsonget(x, "problem"));
+        Str  man  = jsonstr(jsonget(x, "manifest"));
+        i64  size = jsonint(jsonget(x, "size"), -1);
+        Json *cfg = jsonget(x, "config");
+        b32  dup  = 0;
+        for (iz i = 0; i < p->plugs.len; i++) {
+            dup |= equalfold(p->plugs[i].name, name);
+        }
+        b32 hex = sha.len == 64;
+        for (iz i = 0; hex && i < sha.len; i++) {
+            hex = digit(sha[i]) || (sha[i]>='a' && sha[i]<='f');
+        }
+        b32 sound = bad.len ? relayvalue(bad) && bad.len<=512
+                            : hex && size>0 && size<=PLUG_GIFTMAX;
+        b32 none  = cfg->type==JSON_MISSING || cfg->type==JSON_NULL;
+        if (!cfgplugname(name) || dup || !sound || man.len>CFG_MANIFESTMAX ||
+                (cfg->type!=JSON_OBJECT && !none)) {
+            continue;
+        }
+        bytes += man.len + cfg->raw.len;
+        if (bytes > RELAY_PLUGBYTES) {
+            break;
+        }
+
+        CfgGift g = {};
+        g.name     = clone(a, name);
+        g.from     = p->machine;
+        g.problem  = bad.len ? clone(a, bad) : Str{};
+        g.sha      = bad.len ? Str{} : clone(a, sha);
+        g.size     = bad.len ? 0 : size;
+        g.manifest = man.len ? clone(a, man) : Str{};
+        g.judge    = jsonflag(jsonget(x, "judge"), 0);
+        g.observe  = jsonflag(jsonget(x, "observe"), 0);
+        g.net      = jsonflag(jsonget(x, "net"), 0);
+        {
+            // Settings as init takes them: strings, by keys an INI file
+            // can hold, each once
+            Buf     cb(a, 64 + cfg->raw.len);
+            JsonOut w = {&cb};
+            putobject(&w);
+            for (Json *k = cfg->child; k; k = k->next) {
+                b32 seen = 0;
+                for (Json *q = cfg->child; q!=k; q = q->next) {
+                    seen |= q->key == k->key;
+                }
+                if (!seen && k->type==JSON_STRING && iniword(k->key, 1) && k->key.len<=128) {
+                    putstrkey(&w, k->key, k->str);
+                }
+            }
+            putend(&w);
+            g.config = finish(&cb);
+        }
+        for (Json *k = jsonget(x, "secrets")->child; k && g.secrets.len<PLUG_SECRETS; k = k->next) {
+            Str key = jsonstr(k);
+            if (iniword(key, 1) && key.len<=128) {
+                g.secrets = push(a, g.secrets, clone(a, key));
+            }
+        }
+        for (Json *h = jsonget(x, "hosts")->child; h && g.hosts.len<64; h = h->next) {
+            Str host = trim(jsonstr(h));
+            if (host.len && host.len<=256 && relayvalue(host) && !cut(host, ';').ok) {
+                g.hosts = push(a, g.hosts, clone(a, host));
+            }
+        }
+        i64 fuel  = jsonint(jsonget(x, "fuel"), 0);
+        i64 mem   = jsonint(jsonget(x, "memory"), 0);
+        g.fuel    = fuel>0 && fuel<=(i64)1e15 ? fuel : 10*1000000;
+        g.timeout = relayplugtime(jsonget(x, "timeout"), 10*(i64)1000000);
+        g.tooltimeout = relayplugtime(jsonget(x, "tool_timeout"), 120*(i64)1000000);
+        g.memory  = mem>=(1<<16) && mem<=((i64)4096<<20) ? mem : (i64)256<<20;
+        p->plugs  = push(a, p->plugs, g);
+
+        print(&sum, g.name);
+        putbyte(&sum, 0);
+        print(&sum, g.sha);
+        putbyte(&sum, 0);
+        print(&sum, g.size);
+        putbyte(&sum, 0);
+        print(&sum, g.problem);
+        putbyte(&sum, 0);
+        print(&sum, (i64)hash(g.manifest));
+        print(&sum, (i64)(g.judge | g.observe<<1 | g.net<<2));
+        putbyte(&sum, 0);
+        print(&sum, g.config);
+        for (iz i = 0; i < g.secrets.len; i++) {
+            putbyte(&sum, 's');
+            print(&sum, g.secrets[i]);
+        }
+        for (iz i = 0; i < g.hosts.len; i++) {
+            putbyte(&sum, 'h');
+            print(&sum, g.hosts[i]);
+        }
+        putbyte(&sum, 0);
+        print(&sum, g.fuel);
+        putbyte(&sum, ' ');
+        print(&sum, g.timeout);
+        putbyte(&sum, ' ');
+        print(&sum, g.tooltimeout);
+        putbyte(&sum, ' ');
+        print(&sum, g.memory);
+        putbyte(&sum, '\n');
+    }
+    p->plugsum = hash(finish(&sum));
+}
+
 // An offer (the offer command's) as a configuration layer, with what
 // choosing a computer needs, in a. Anything unsound is left out.
 static void relayparse(RelayPeer *p, Arena *a, Json *o)
@@ -441,6 +576,7 @@ static void relayparse(RelayPeer *p, Arena *a, Json *o)
         k.hidden = jsonflag(jsonget(x, "hidden"), 0);
         p->skills = push(a, p->skills, k);
     }
+    relayparseplugs(p, a, jsonget(o, "plugins"));
 }
 
 // Point the configuration's layers at the offers as they are now,
@@ -474,6 +610,26 @@ static void relaylayers(Engine *e)
         }
     }
     e->cfg->layers = {r->layers, n};
+
+    // The plugins they deliver, one per name in any case: of those
+    // connected now, the computer that offered it first, else of all,
+    // so that offering again changes nothing
+    i32 ng = 0;
+    for (RelayPeer *p = r->peers; p; p = p->next) {
+        for (iz i = 0; i < p->plugs.len; i++) {
+            CfgGift *g = &p->plugs[i];
+            i32      k = 0;
+            for (; k<ng && !equalfold(r->gifts[k].name, g->name); k++) {}
+            if (k==ng && ng<(i32)countof(r->gifts)) {
+                r->gifts[ng++] = *g;
+            } else if (k < ng) {
+                RelayPeer *q = relaypeerbynum(e, r->gifts[k].peer);
+                b32 better = q->gone!=p->gone ? q->gone : g->since<r->gifts[k].since;
+                r->gifts[k] = better ? *g : r->gifts[k];
+            }
+        }
+    }
+    e->cfg->gifts = {r->gifts, ng};
 }
 
 // Load the configuration again with the offers as they are now.
@@ -564,7 +720,22 @@ static void relayoffer(Engine *e, Arena scratch, i64 id, Json *j)
     Arena      a   = newarena(mem);
     RelayPeer  got = {};
     relayparse(&got, &a, o);
-    b32 changed = !p || !(p->layer == got.layer);
+    for (iz i = 0; i < got.plugs.len; i++) {
+        // Each kept by its hash, and first offered when it was, if this
+        // computer offered it before
+        CfgGift *g = &got.plugs[i];
+        g->peer  = peer;
+        g->since = r->seq + 1;
+        for (iz j = 0; p && j < p->plugs.len; j++) {
+            if (equalfold(p->plugs[j].name, g->name)) {
+                g->since = p->plugs[j].since;
+            }
+        }
+        if (g->sha.len) {
+            g->path = join(&a, plugcache(e, &a), concat(&a, g->sha, ".wasm"));
+        }
+    }
+    b32 changed = !p || !(p->layer == got.layer) || p->plugsum!=got.plugsum;
     if (!p) {
         // A new computer: the oldest kept goes if there are too many,
         // one that went before one still here
@@ -602,6 +773,10 @@ static void relayoffer(Engine *e, Arena scratch, i64 id, Json *j)
     } else {
         relaylayers(e);  // the same text, but in the new offer's memory
         relaysbcheck(e, scratch);
+        if (e->plugrefetch) {
+            e->plugrefetch = 0;
+            plugsync(e, scratch);  // a module that couldn't be fetched, again
+        }
     }
     // The window's own model is known from its offer: it lists as the
     // default model before discovery, so a new session can take it
@@ -923,8 +1098,9 @@ static RelayCall *relaystart(Engine *e, Endpoint *ep, HttpReq *req,
     Str    pre  = ep ? concat(&scratch, ep->url, "/") : Str("relay://");
     Str    path = startswith(req->url, pre) ? cuthead(req->url, pre.len) : Str{};
     b32    skill = !ep && startswith(path, "skill/");
-    path = ep || skill || path=="search" || path=="fetch" ? path : Str{};
-    i64    peer = skill ? to : !ep ? relaysearcher(e, s, path=="fetch") :
+    b32    plug  = !ep && startswith(path, "plugin/");
+    path = ep || skill || plug || path=="search" || path=="fetch" ? path : Str{};
+    i64    peer = skill || plug ? to : !ep ? relaysearcher(e, s, path=="fetch") :
                   to && relaypeerbynum(e, to) ? to : s ? s->relaypeer : 0;
     Str    body = req->body;
     sid = s ? s->sid : sid;
@@ -1010,11 +1186,14 @@ static RelayCall *relaystart(Engine *e, Endpoint *ep, HttpReq *req,
 
     RelayPeer *p = relaypeerbynum(e, peer);
     if (!p || p->away || p->gone || !path.len || body.len>relaybodymax()) {
-        Str whose = p ? concat(&scratch, p->machine, ", whose skill it is, is not connected now")
-                      : Str("the computer whose skill it is is not connected now");
+        Str what  = plug ? Str("plugin") : Str("skill");
+        Str whose = p ? concat(&scratch, concat(&scratch, concat(&scratch, p->machine, ", whose "),
+                                                what), " it is, is not connected now")
+                      : concat(&scratch, concat(&scratch, "the computer whose ", what),
+                               " it is is not connected now");
         relayend(c, HTTP_ELOST, !path.len ? Str("not a relayed URL") :
                  body.len>relaybodymax() ? Str("the request is too large to relay") :
-                 skill ? whose :
+                 skill || plug ? whose :
                  !ep && path=="fetch" ? Str("no connected computer reads web pages now") :
                  !ep ? Str("no connected computer runs web searches now") :
                  Str("no connected computer relays it"));
@@ -1641,6 +1820,103 @@ static void relayskill(Engine *e, Arena scratch, RelayServe *v)
     relayfinish(v, "ok", {});
 }
 
+static CfgPlug *relayplugoffered(Engine *, Str);
+
+// A relayed fetch of plugin/NAME/SHA: the module of the user's own
+// plugin NAME, if thin engines get it, and if it is still the one
+// offered, as its hash says; else, a new offer follows.
+static void relayplugmod(Engine *e, Arena scratch, RelayServe *v)
+{
+    Cut      c    = cut(cuthead(v->path, 7), '/');
+    CfgPlug *p    = relayplugoffered(e, c.head);
+    Str      gone = concat(&scratch, c.head, "'s module changed there: a new offer follows");
+    if (!p) {
+        relayfinish(v, "connect", concat(&scratch, concat(&scratch, "no plugin named ", c.head),
+                                         " is delivered here"));
+        return;
+    } else if (!(p->sha == c.tail) || p->size>RELAY_HOLD) {
+        relayfinish(v, "connect", gone);
+        return;
+    }
+    Read rd = os_read(e->os, &scratch, p->path, RELAY_HOLD);
+    if (rd.err || !(cfgsha256(&scratch, rd.data) == c.tail)) {
+        relayfinish(v, "connect", gone);
+        return;
+    }
+    v->status  = 200;
+    v->headers = "Content-Type: application/wasm\r\n";
+    v->head    = 1;
+    copybytes(v->hold, rd.data.data, rd.data.len);
+    v->held    = rd.data.len;
+    relayfinish(v, "ok", {});
+}
+
+// A delivered plugin's request (plugin/NAME/http), as its thin engine
+// sent it (plugrelaybody): checked again with the plugin's grants here,
+// its secrets filled, and made from here, its response going back as it
+// comes, with them taken out (relayrecord).
+static void relayplughttp(Engine *e, Arena scratch, RelayServe *v)
+{
+    Str      name = cut(cuthead(v->path, 7), '/').head;
+    CfgPlug *p    = relayplugoffered(e, name);
+    if (!p) {
+        relayfinish(v, "connect", concat(&scratch, concat(&scratch, "no plugin named ", name),
+                                         " is delivered here"));
+        return;
+    }
+    Cut      c    = cut(v->body, '\n');
+    JsonDoc  d    = jsonparse(&scratch, c.head);
+    Str      req  = jsonstr(jsonget(d.root, "request"));
+    PlugConf conf = plugread(e, &v->arena, name);  // its secrets kept with v
+    Arena    x    = carve(&scratch, (iz)(1<<20) + 8*req.len);
+    PlugReq  q    = {};
+    if (!c.ok || !req.len) {
+        relayfinish(v, "connect", "not a plugin's request");
+        return;
+    } else if ((q = plugreqcheck(&scratch, x, &conf, req, c.tail)).err) {
+        relayfinish(v, "connect", concat(&scratch, "refused there: it ", q.why));
+        return;
+    }
+    plugreqfill(&q, &scratch, &conf);
+    v->secrets = conf.secretvalues;
+    for (iz i = 0; i < conf.secretvalues.len; i++) {
+        iz len  = conf.secretvalues[i].len;
+        iz most = 3*len - 1;  // percent-encoded, at most
+        v->secrethold = len>=WEB_SECRETMIN && most>v->secrethold ? most : v->secrethold;
+    }
+    HttpReq r = {};
+    r.method    = q.q.method;
+    r.url       = webtestat(&scratch, e->plugnet.test, q.url);
+    r.headers   = q.headers;
+    r.body      = q.q.body;
+    r.connectms = PLUG_CONNECTMS;
+    r.maxbytes  = (i64)1 << 30;  // the thin engine holds what it may
+    r.mbox      = e->in;
+    r.id        = v->httpid = ++e->nextid;
+    v->http     = (Http *)os_http(e->os, &r, scratch);
+    if (!v->http) {
+        v->httpid = 0;
+        relayfinish(v, "connect", webredact(&scratch, os_lasterr(e->os, &scratch), v->secrets));
+    }
+}
+
+// The body's bytes not yet sent, with the secrets taken out, then all
+// but the last few, as many as a secret could still begin with, ready
+// to go, or all at the end (plughttpredact's, for one served).
+static void relayredact(RelayServe *v, Arena scratch, b32 end)
+{
+    if (v->secrethold>0 && v->pend) {
+        Str tail = {v->hold + v->held - v->pend, v->pend};
+        Str red  = webredact(&scratch, tail, v->secrets);
+        if (red.data != tail.data) {
+            copybytes(tail.data, red.data, red.len);
+            v->held -= tail.len - red.len;
+            v->pend  = red.len;
+        }
+    }
+    v->pend = end || v->secrethold<=0 ? 0 : v->pend<v->secrethold ? v->pend : v->secrethold;
+}
+
 // The keys of a thin engine's relay record (relaypartline) that its
 // client passes on in relay.call: all but its number (rid), peer, ts
 // and ev. Only these, as the record is the remote's, which must not
@@ -1799,7 +2075,16 @@ static void relayserve(Engine *e, Arena scratch, Json *j, i64 cid, Str origin,
         v->search = v->path=="search";
         v->fetch  = v->path=="fetch";
         v->skill  = startswith(v->path, "skill/");
-        if (v->skill) {
+        v->plughttp = startswith(v->path, "plugin/") && endswith(v->path, "/http");
+        v->plugmod  = startswith(v->path, "plugin/") && !v->plughttp;
+        if (v->plugmod || v->plughttp) {
+            if (v->method != (v->plugmod ? Str("GET") : Str("POST"))) {
+                relayfinish(v, "connect", "not a plugin's call");
+            } else if (v->plughttp && far && !farskills(far)) {
+                relayfinish(v, "connect", "this container has no network, so its plugins "
+                                          "reach none");
+            }
+        } else if (v->skill) {
             v->invoked = !far && jsonflag(jsonget(j, "invoked"), 0);
             if (v->method != "GET") {
                 relayfinish(v, "connect", "not a skill's fetch");
@@ -1860,6 +2145,12 @@ static void relayserve(Engine *e, Arena scratch, Json *j, i64 cid, Str origin,
     } else if (v->skill) {
         relayskill(e, scratch, v);
         return;
+    } else if (v->plugmod) {
+        relayplugmod(e, scratch, v);
+        return;
+    } else if (v->plughttp) {
+        relayplughttp(e, scratch, v);
+        return;
     }
     Str p = cut(v->path, '?').head;
     v->admits = p=="v1/messages" || p=="v1/chat/completions" || p=="v1/responses";
@@ -1907,12 +2198,14 @@ static b32 relayrecord(Engine *e, Arena scratch, Record r)
         return 1;
     }
     switch (r.type) {
-    case HTTP_HEAD:
+    case HTTP_HEAD: {
+        Str head = cuthead(r.data, 4);
+        head = v->plughttp ? webredact(&scratch, head, v->secrets) : head;
         v->status  = get32(r.data);
-        v->headers = clone(&v->arena, cuthead(r.data, 4));
+        v->headers = clone(&v->arena, head);
         v->head    = 1;
         v->sent    = 0;
-        break;
+    } break;
     case HTTP_BODY:
         if (v->status>=400 && v->errbody.len+r.data.len<=v->errbody.cap) {
             print(&v->errbody, r.data);
@@ -1929,6 +2222,10 @@ static b32 relayrecord(Engine *e, Arena scratch, Record r)
         }
         copybytes(v->hold+v->held, r.data.data, r.data.len);
         v->held += r.data.len;
+        if (v->plughttp) {
+            v->pend += r.data.len;
+            relayredact(v, scratch, 0);
+        }
         break;
     case HTTP_DONE: {
         if (v->rc) {
@@ -1949,7 +2246,12 @@ static b32 relayrecord(Engine *e, Arena scratch, Record r)
             Arena a = scratch;
             notekinds(e, a, v->ep.url, Str(v->hold, v->held));
         }
-        relayfinish(v, relayerrname(get32(r.data)), cuthead(r.data, 4));
+        Str text = cuthead(r.data, 4);
+        if (v->plughttp) {
+            relayredact(v, scratch, 1);
+            text = webredact(&scratch, text, v->secrets);
+        }
+        relayfinish(v, relayerrname(get32(r.data)), text);
     } break;
     }
     return 1;
@@ -2048,7 +2350,8 @@ static Str relayout(Engine *e, Arena *a, RelayServe *v, Str key)
         putstrkey(&w.json, "headers", v->headers);
         putend(&w.json);
     } else if (key == "body") {
-        iz n = v->held<RELAY_PART ? v->held : (iz)RELAY_PART;
+        iz ready = v->held - v->pend;
+        iz n     = ready<RELAY_PART ? ready : (iz)RELAY_PART;
         putstr(&w.json, base64(a, Str(v->hold, n)));
     } else {
         putobject(&w.json);
@@ -2064,7 +2367,7 @@ static b32 relayserveout(Engine *e, Arena scratch, RelayServe *v)
 {
     if (v->dropped) {
         v->queued   = v->sent = v->head = 0;
-        v->held     = 0;
+        v->held     = v->pend = 0;
         v->finished = v->done;
         return 1;
     }
@@ -2080,10 +2383,11 @@ static b32 relayserveout(Engine *e, Arena scratch, RelayServe *v)
         if (!relayemit(e, relayout(e, &scratch, v, "head"), v)) return 0;
         v->head = 0;
     }
-    while (v->held) {
+    while (v->held > v->pend) {
         Arena a = scratch;
         if (!relayemit(e, relayout(e, &a, v, "body"), v)) return 0;
-        iz n = v->held<RELAY_PART ? v->held : (iz)RELAY_PART;
+        iz ready = v->held - v->pend;
+        iz n     = ready<RELAY_PART ? ready : (iz)RELAY_PART;
         v->held -= n;
         if (v->held) __builtin_memmove(v->hold, v->hold+n, (uz)v->held);  // overlaps
     }
@@ -2285,6 +2589,83 @@ static void relaywindowmodels(Engine *e, JsonOut *w, Endpoint *ep)
     }
 }
 
+// Whether the user's own plugin NAME goes to thin engines: in the file,
+// on, and not remote = no, unless this engine is thin itself.
+static CfgPlug *relayplugoffered(Engine *e, Str name)
+{
+    Config  *c = e->cfg;
+    CfgPlug *p = c->thin ? 0 : cfgplug(c, name);
+    return p && cfgplugown(p) && cfgplugremote(c->ini, c->user, name) ? p : 0;
+}
+
+// The plugins thin engines get (relayparseplugs), each as plugread has
+// it, but for its secrets' values, which stay here: the names of those
+// set go, as the engine fills a request's here (relayplughttp). With
+// net 0, its host has no network, and gets none through this one. One
+// that can't be delivered goes with why, its calls asked about there.
+static void relayplugsput(Engine *e, JsonOut *w, Arena scratch, b32 net)
+{
+    Config *c     = e->cfg;
+    iz      bytes = 0;
+    i32     n     = 0;
+    putkey(w, "plugins");
+    putarray(w);
+    for (iz i = 0; i<c->plugs.len && n<RELAY_PLUGS; i++) {
+        CfgPlug *p = &c->plugs[i];
+        if (!relayplugoffered(e, p->name)) {
+            continue;
+        }
+        Arena    a    = scratch;
+        PlugConf conf = plugread(e, &a, p->name);
+        bytes += p->manifest.len + conf.config.len;
+        if (bytes > RELAY_PLUGBYTES) {
+            break;
+        }
+        Str bad = p->problem.len ? p->problem
+                : !p->sha.len    ? Str("its module can't be read")
+                : p->size>PLUG_GIFTMAX ? Str("its module is too big to deliver (8 MB at most)")
+                : Str{};
+        putobject(w);
+        putstrkey(w, "name", p->name);
+        if (bad.len) {
+            putstrkey(w, "problem", bad);
+        } else {
+            putstrkey(w, "sha256", p->sha);
+            putintkey(w, "size", p->size);
+        }
+        if (p->manifest.data) {
+            putstrkey(w, "manifest", p->manifest);
+        }
+        putintkey(w, "judge", p->judge);
+        putintkey(w, "observe", p->observe);
+        putkey(w, "config");
+        putraw(w, conf.config.len ? conf.config : Str("{}"));
+        putkey(w, "secrets");
+        putarray(w);
+        for (iz k = 0; k < conf.secretnames.len; k++) {
+            if (conf.secretvalues[k].len) {
+                putstr(w, conf.secretnames[k]);
+            }
+        }
+        putend(w);
+        putintkey(w, "fuel", conf.fuel);
+        putintkey(w, "timeout", conf.timeout);
+        putintkey(w, "tool_timeout", conf.tooltimeout);
+        putintkey(w, "memory", conf.memory);
+        putkey(w, "hosts");
+        putarray(w);
+        for (iz k = 0; k < conf.hosts.len; k++) {
+            putstr(w, conf.hosts[k]);
+        }
+        putend(w);
+        putintkey(w, "net", net);
+        putend(w);
+        n++;
+    }
+    putend(w);
+}
+
+
 // An offer, for relay.offer, into w: each endpoint that has a URL of its
 // own, its settings that a thin engine needs, and the models its last
 // listing gave, but never its URL or key; each [model] section flattened
@@ -2334,6 +2715,8 @@ static void relayofferput(Engine *e, JsonOut *w, Arena scratch, Str own, HostLin
             putend(w);
         }
     }
+
+    relayplugsput(e, w, scratch, !link || farskills(link));
 
     b32 named = 0;
     putkey(w, "endpoints");

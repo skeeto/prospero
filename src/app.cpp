@@ -1094,8 +1094,9 @@ struct PermRow {
 struct PlugRow {
     Str        name;
     Str        path;
-    Str        state;     // on, off or failed
+    Str        state;     // on, off, failed, or fetching its module
     Str        problem;
+    Str        from;      // the computer that delivered it, if one did
     Str        log;       // its file, on the host's machine
     Slice<Str> tools;     // the tools it judges, empty for all
     b32        all;
@@ -7682,6 +7683,7 @@ static void onplugins(Gui *g, Json *j, b32 ok, Str err)
         r.path    = clone(m, jsonstr(jsonget(k, "path")));
         r.state   = clone(m, jsonstr(jsonget(k, "state")));
         r.problem = clone(m, jsonstr(jsonget(k, "problem")));
+        r.from    = clone(m, jsonstr(jsonget(k, "from")));
         r.log     = clone(m, jsonstr(jsonget(k, "log")));
         r.judged  = jsonint(jsonget(k, "judged"), 0);
         r.failed  = jsonint(jsonget(k, "failed"), 0);
@@ -9693,9 +9695,10 @@ static void guirelaydrop(Gui *g, Arena a, GuiHost *h)
 static b32 hostskills(GuiHost *);
 
 // A thin host's relay record: part of a call, to the main engine. A
-// skill's fetch (skill/NAME) from a host that may have none is refused;
-// one of the user's alone goes only while the user's own /NAME in that
-// session waits for it, as the window vouches (invoked).
+// skill's fetch (skill/NAME) from a host that may have none is refused,
+// as is a plugin's request (plugin/NAME/http) from one with no network;
+// a skill of the user's alone goes only while the user's own /NAME in
+// that session waits for it, as the window vouches (invoked).
 static void guirelayin(Gui *g, GuiHost *h, Arena a, Json *j)
 {
     if (h==g->main && blrelayin(g, a, j)) {
@@ -9713,9 +9716,13 @@ static void guirelayin(Gui *g, GuiHost *h, Arena a, Json *j)
     i64 part    = jsonint(jsonget(j, "part"), -1);
     Str path    = jsonstr(jsonget(j, "path"));
     b32 skill   = part==0 && startswith(path, "skill/");
+    b32 plughttp = part==0 && startswith(path, "plugin/") && endswith(path, "/http");
     b32 invoked = 0;
     if (skill && !hostskills(h)) {
         guirelaylost(g, a, h, rid, "this computer shares no skills with this container");
+        return;
+    } else if (plughttp && !hostskills(h)) {
+        guirelaylost(g, a, h, rid, "this container has no network, so its plugins reach none");
         return;
     } else if (skill) {
         GuiSession *s = findsess(g, h, jsonstr(jsonget(j, "session")));
@@ -9807,7 +9814,8 @@ static b32 hostctr(GuiHost *h)
 }
 
 // The offer as host h may have it: without the skills where it may not
-// have them (hostskills), nor the [sandbox] mode in a container.
+// have them (hostskills), nor the [sandbox] mode in a container, and
+// there, its plugins reaching no network (net), as the host has none.
 static Str offerfor(Arena *a, Str offer, GuiHost *h)
 {
     b32 skills = hostskills(h);
@@ -9816,11 +9824,26 @@ static Str offerfor(Arena *a, Str offer, GuiHost *h)
         return offer;
     }
     JsonDoc d = jsonparse(a, offer);
-    Buf     b(a, offer.len);
+    Buf     b(a, offer.len + 4096);
     JsonOut w = {&b};
     putobject(&w);
     for (Json *m = d.root->child; m; m = m->next) {
-        if (!(!skills && m->key=="skills") && !(!sb && m->key=="sandbox")) {
+        if (!skills && m->key=="plugins") {
+            putkey(&w, m->key);
+            putarray(&w);
+            for (Json *x = m->child; x; x = x->next) {
+                putobject(&w);
+                for (Json *k = x->child; k; k = k->next) {
+                    if (!(k->key == "net")) {
+                        putkey(&w, k->key);
+                        putjson(&w, k);
+                    }
+                }
+                putintkey(&w, "net", 0);
+                putend(&w);
+            }
+            putend(&w);
+        } else if (!(!skills && m->key=="skills") && !(!sb && m->key=="sandbox")) {
             putkey(&w, m->key);
             putjson(&w, m);
         }
@@ -17415,6 +17438,8 @@ enum : i32 {
     W_PLUGTEXT,   // text "NAME|TEXT": TEXT within what the Plugins pane
                   // says NAME does (plugwhat) or its page's search line
                   // (plugoffers)
+    W_PLUGFROM,   // the Plugins pane's plugin text is on, delivered by
+                  // this computer
 };
 
 static Str waitnames[] = {
@@ -17446,9 +17471,9 @@ static Str waitnames[] = {
     "Files tabs of the remote attached or dropped",
     "a setting's value", "an external terminal", "the named item to settle",
     "the subagents' progress",
-    "a plugin's state", "a plugin's line",
+    "a plugin's state", "a plugin's line", "a plugin delivered from here",
 };
-static_assert(countof(waitnames) == W_PLUGTEXT+1);
+static_assert(countof(waitnames) == W_PLUGFROM+1);
 
 enum : i32 {
     KEY_CTRL  = 1,
@@ -23174,7 +23199,8 @@ static b32 thinskill(Gui *g, Arena scratch, Str what)
 // the session bar names, and lists the user's skills here, one of which,
 // the user's alone, /gnotes invokes, r fetching a copy first; its
 // stream's link dropped mid-turn, the call is lost and the turn goes on
-// once r is back.
+// once r is back. This window's plugin tt is delivered to r: while r's
+// session shows, the Plugins pane lists it there, from this computer.
 static DriveOp thinops[] = {
     {OP_WAIT, W_ENGINE, 0, 0, 10000, ""},
     {OP_WAIT, W_CONFIG, 0, 0, 10000, ""},
@@ -23251,6 +23277,10 @@ static DriveOp thinops[] = {
     {OP_WAIT, W_IDLE, 0, 0, 90000, ""},
     {OP_MARK, 0, 0, 0, 1000, ""},
     {OP_SHOT, 0, 0, 0, 300, "thin-4-after"},
+    SHOWPANE("Plugins"),
+    {OP_WAIT, W_PLUGFROM, 0, 0, 30000, "tt"},
+    {OP_MARK, 0, 0, 0, 1000, ""},
+    {OP_SHOT, 0, 0, 0, 300, "thin-5-plugin"},
     {OP_SUMMARY, 0, 0, 0, 0, ""},
     {OP_QUIT, 0, 0, 0, 0, ""},
 };
@@ -24926,7 +24956,7 @@ static DriveOp pluginsops[] = {
     {OP_CHECK, CHK_PANECLOSED, 0, 0, 0, "Plugins"},
     SHOWPANE("Plugins"),
     {OP_WAIT, W_PLUGIN, 0, 0, 10000, "asker|on|testplug: initialized"},
-    {OP_WAIT, W_PLUGIN, 0, 0, 10000, "bad|failed|wasi_snapshot_preview1.fd_write"},
+    {OP_WAIT, W_PLUGIN, 0, 0, 10000, "bad|failed|wasi_unstable.fd_write"},
     {OP_WAIT, W_PLUGIN, 0, 0, 10000, "brave|on|"},
     {OP_WAIT, W_PLUGTEXT, 0, 0, 5000, "brave|Offers web search (brave) \xc2\xb7 0 calls, 0 failed"},
     {OP_WAIT, W_PLUGIN, 0, 0, 10000, "tools|on|testtool: initialized as main"},
@@ -29276,6 +29306,15 @@ static b32 drivewaitdone(Gui *g)
                find(plugtoolsline(g, &g->frame, name.head), name.tail)>=0 ||
                find(plughostsline(g, &g->frame, name.head), name.tail)>=0;
     }
+    case W_PLUGFROM:
+        for (iz i = 0; i < g->plugs.rows.len; i++) {
+            PlugRow *r = &g->plugs.rows[i];
+            if (r->name==g->ops[g->drivepc-1].text && r->state=="on" && r->from==g->machine &&
+                    g->plugs.h==plughost(g) && g->plugs.h!=g->main) {
+                return 1;
+            }
+        }
+        return 0;
     case W_MCPSTATE: {
         u32 dot = 0;
         return startswith(mcpstatus(g, &g->frame, "web", &dot), g->ops[g->drivepc-1].text);

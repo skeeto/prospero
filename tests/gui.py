@@ -2466,14 +2466,14 @@ def main():
         before = config(curl, model)
     elif args.mode == "plugins":
         # Five plugins (tests/plugins): asker asks about every call, bad
-        # imports what Prospero doesn't provide (WASI's fd_write), so it
-        # fails to load, brave offers the search kind [web] search
+        # imports what Prospero doesn't provide (an older WASI's fd_write),
+        # so it fails to load, brave offers the search kind [web] search
         # names, tools offers the agent tools, and agent tools that act
         # for the agent
         plugdir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "plugins")
         extra = "\n[web]\nsearch = brave\n"
         for name, module, settings in (("asker", "testplug", "setting.mode = ask\n"),
-                                       ("bad", "refused-wasi", ""),
+                                       ("bad", "refused-unstable", ""),
                                        ("brave", "brave", ""),
                                        ("tools", "testtool", "hosts = example.com\n"),
                                        ("agent", "testagent", "")):
@@ -2626,6 +2626,12 @@ def main():
         before += ("\n# Taken by r, which sets none: its shell picker in amber, with no\n"
                    "# sandbox (PROSPERO_TEST_SANDBOX=none below, here too)\n"
                    "[sandbox]\nmode = auto\n")
+        # A plugin of the user's here, delivered to r, which runs it there
+        plugdir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "plugins")
+        with open(os.path.join(plugdir, "testtool.wasm"), "rb") as f:
+            tt = host.path("tt.wasm")
+            host.write(tt, f.read())
+        before += f"\n# Delivered to r\n[plugin tt]\npath = {tt}\n"
         before += far.hostsection().replace("[remote far]", "[remote r]")
     elif args.mode == "containers":
         # The image first in New session's list; its container copies work

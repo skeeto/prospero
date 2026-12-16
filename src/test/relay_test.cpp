@@ -237,6 +237,180 @@ static void testrelayskills(Test *t)
     expect(t, "relayskills.raw", relayskilldesc(&a, "a\xed\xa0\x80" "b\xff" "c\x01"), "abc");
 }
 
+// An offer's plugins: each once by name, in any case, a name a module's
+// file may have, with a hash of 64 lower-case digits and a size within
+// PLUG_GIFTMAX, or else why it can't be delivered, in a plain line; init's
+// settings strings by INI keys, each once; secrets and hosts that a file
+// could hold; limits in range, else as plugread's defaults; and a sum
+// that tells whether any of it changed.
+static void testrelayplugs(Test *t)
+{
+    Arena a   = t->perm;
+    Str   sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    Str   one =
+        "{\"machine\":\"box\",\"plugins\":["
+        "{\"name\":\"tt\",\"sha256\":\"SHA\",\"size\":100,\"manifest\":\"{}\","
+        "\"judge\":1,\"observe\":1,\"net\":1,"
+        "\"config\":{\"mode\":\"x\",\"mode\":\"y\",\"n\":5,\"a b\":\"no\",\"#c\":\"no\"},"
+        "\"secrets\":[\"token\",\"a b\",7],\"hosts\":[\"example.com\",\"a;b\",\"\"],"
+        "\"fuel\":-1,\"timeout\":1000,\"tool_timeout\":999999999999999,\"memory\":1},"
+        "{\"name\":\"TT\",\"sha256\":\"SHA\",\"size\":1},"
+        "{\"name\":\"up\",\"sha256\":\"0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef\","
+        "\"size\":1},"
+        "{\"name\":\"short\",\"sha256\":\"0123\",\"size\":1},"
+        "{\"name\":\"big\",\"sha256\":\"SHA\",\"size\":8388609},"
+        "{\"name\":\"none\",\"sha256\":\"SHA\"},"
+        "{\"name\":\"a/b\",\"sha256\":\"SHA\",\"size\":1},"
+        "{\"name\":\"arr\",\"sha256\":\"SHA\",\"size\":1,\"config\":[1]},"
+        "{\"name\":\"junk\",\"problem\":\"x\\u0001y\"},"
+        "{\"name\":\"bad\",\"problem\":\"its module can't be read\",\"sha256\":\"SHA\"},"
+        "{\"name\":\"plain\",\"sha256\":\"SHA\",\"size\":8388608}"
+        "]}";
+    Buf b(&a, 4096);
+    for (Str rest = one; rest.len;) {
+        iz at = find(rest, "SHA");
+        print(&b, at<0 ? rest : takehead(rest, at));
+        print(&b, at<0 ? Str{} : sha);
+        rest = at<0 ? Str{} : cuthead(rest, at+3);
+    }
+    Str       text = finish(&b);
+    RelayPeer p    = {};
+    relayparse(&p, &a, jsonparse(&a, text).root);
+    expect(t, "relayplugs.count", istr(&a, p.plugs.len), "3");
+    expect(t, "relayplugs.name", p.plugs[0].name, "tt");
+    expect(t, "relayplugs.from", p.plugs[0].from, "box");
+    expect(t, "relayplugs.sha", p.plugs[0].sha, sha);
+    expect(t, "relayplugs.size", istr(&a, p.plugs[0].size), "100");
+    expect(t, "relayplugs.manifest", p.plugs[0].manifest, "{}");
+    expect(t, "relayplugs.flags", istr(&a, p.plugs[0].judge + 2*p.plugs[0].observe +
+                                          4*p.plugs[0].net), "7");
+    expect(t, "relayplugs.config", p.plugs[0].config, "{\"mode\":\"x\"}");
+    expect(t, "relayplugs.secrets", istr(&a, p.plugs[0].secrets.len), "1");
+    expect(t, "relayplugs.secret", p.plugs[0].secrets[0], "token");
+    expect(t, "relayplugs.hosts", istr(&a, p.plugs[0].hosts.len), "1");
+    expect(t, "relayplugs.host", p.plugs[0].hosts[0], "example.com");
+    expect(t, "relayplugs.fuel", istr(&a, p.plugs[0].fuel), "10000000");
+    expect(t, "relayplugs.timeout", istr(&a, p.plugs[0].timeout), "1000");
+    expect(t, "relayplugs.tooltimeout", istr(&a, p.plugs[0].tooltimeout), "120000000");
+    expect(t, "relayplugs.memory", istr(&a, p.plugs[0].memory), istr(&a, (i64)256<<20));
+    expect(t, "relayplugs.bad", p.plugs[1].name, "bad");
+    expect(t, "relayplugs.problem", p.plugs[1].problem, "its module can't be read");
+    expect(t, "relayplugs.nosha", istr(&a, p.plugs[1].sha.len + p.plugs[1].size), "0");
+    expect(t, "relayplugs.plain", p.plugs[2].name, "plain");
+    expect(t, "relayplugs.most", istr(&a, p.plugs[2].size), "8388608");
+    expect(t, "relayplugs.noconfig", p.plugs[2].config, "{}");
+
+    // The sum: the same for the same, another for any change
+    RelayPeer q = {};
+    relayparse(&q, &a, jsonparse(&a, text).root);
+    expect(t, "relayplugs.same", istr(&a, p.plugsum==q.plugsum), "1");
+    Str changes[] = {"example.com", "\"judge\":1", "\"timeout\":1000,", "\"mode\":\"x\""};
+    Str instead[] = {"example.org", "\"judge\":0", "\"timeout\":1001,", "\"mode\":\"z\""};
+    for (i32 i = 0; i < countof(changes); i++) {
+        iz        at = find(text, changes[i]);
+        Str       ch = concat(&a, concat(&a, takehead(text, at), instead[i]),
+                              cuthead(text, at+changes[i].len));
+        RelayPeer r  = {};
+        relayparse(&r, &a, jsonparse(&a, ch).root);
+        expect(t, concat(&a, "relayplugs.changed.", istr(&a, i)),
+               istr(&a, r.plugs.len==3 && r.plugsum!=p.plugsum), "1");
+    }
+    RelayPeer none = {};
+    relayparse(&none, &a, jsonparse(&a, "{\"machine\":\"box\"}").root);
+    expect(t, "relayplugs.none", istr(&a, none.plugs.len), "0");
+    expect(t, "relayplugs.nonesum", istr(&a, none.plugsum!=p.plugsum), "1");
+}
+
+// The plugins a thin engine's computers deliver (Config.gifts) are its
+// configuration's while it is thin: each parsed from the manifest offered,
+// after its own sections, never in place of one of their names in any
+// case, its problem the computer's; with an endpoint of its own, none.
+static void testrelaygifts(Test *t)
+{
+    Arena   a = t->perm;
+    CfgEnv  v = newcfgenv(&a);
+    CfgGift g[3] = {};
+    g[0].name     = "tt";
+    g[0].from     = "box";
+    g[0].path     = "/s/plugins/delivered/aa.wasm";
+    g[0].sha      = "aa";
+    g[0].size     = 9;
+    g[0].judge    = 1;
+    g[0].manifest = "{\"name\":\"testtool\",\"description\":\"Test\",\"tools\":"
+                    "[{\"name\":\"tt_echo\",\"description\":\"Echoes\"}],"
+                    "\"settings\":{\"token\":{\"type\":\"secret\"}}}";
+    g[1].name     = "Mine";
+    g[1].from     = "box";
+    g[1].sha      = "bb";
+    g[2].name     = "bad";
+    g[2].from     = "box";
+    g[2].problem  = "its module can't be read";
+
+    os_write(v.os, a, "/c/p.ini", "[plugin mine]\npath = /c/mine.wasm\n");
+    Config *c = newconfig(v.os, &a, v.scratch, "/c/p.ini", 0);
+    c->gifts = {g, 3};
+    cfgload(c, v.scratch);
+    expect(t, "gifts.thin", istr(&a, c->thin), "1");
+    expect(t, "gifts.count", istr(&a, c->plugs.len), "3");
+    expect(t, "gifts.ownfirst", c->plugs[0].name, "mine");
+    expect(t, "gifts.own", istr(&a, cfgplugown(&c->plugs[0])), "1");
+    CfgPlug *tt = cfgplug(c, "tt");
+    expect(t, "gifts.tt", istr(&a, tt && tt->gift && !cfgplugown(tt)), "1");
+    expect(t, "gifts.ttfrom", tt ? tt->gift->from : Str{}, "box");
+    expect(t, "gifts.ttpath", tt ? tt->path : Str{}, "/s/plugins/delivered/aa.wasm");
+    expect(t, "gifts.ttdesc", tt ? tt->desc : Str{}, "Test");
+    expect(t, "gifts.tttools", tt && tt->tools.len ? tt->tools[0].name : Str{}, "tt_echo");
+    expect(t, "gifts.ttsecret", tt && tt->settings.len ? tt->settings[0].type : Str{}, "secret");
+    expect(t, "gifts.ttjudge", istr(&a, tt ? tt->judge : -1), "1");
+    CfgPlug *bad = cfgplug(c, "bad");
+    expect(t, "gifts.bad", bad ? bad->problem : Str{}, "its module can't be read");
+
+    // With an endpoint of its own, it is no longer thin: none delivered
+    os_write(v.os, a, "/c/p.ini", "[endpoint e]\nurl = http://h/\n[plugin mine]\npath = /c/mine.wasm\n");
+    cfgload(c, v.scratch);
+    expect(t, "gifts.notthin", istr(&a, c->thin), "0");
+    expect(t, "gifts.gone", istr(&a, c->plugs.len), "1");
+    cfgfree(c);
+}
+
+// What a computer delivers of its own plugins: those on that don't say
+// remote = no, each with its module's hash and size and the handlers it
+// exports, read without running it; none whose module can't be read.
+static void testrelayown(Test *t)
+{
+    Arena  a = t->perm;
+    CfgEnv v = newcfgenv(&a);
+    // A module that exports prospero_on_tool_call alone, as function 0
+    u8 mod[] = {0, 'a', 's', 'm', 1, 0, 0, 0, 7, 25, 1, 21,
+                'p', 'r', 'o', 's', 'p', 'e', 'r', 'o', '_', 'o', 'n', '_',
+                't', 'o', 'o', 'l', '_', 'c', 'a', 'l', 'l', 0, 0};
+    Str m = {mod, countof(mod)};
+    os_write(v.os, a, "/c/a.wasm", m);
+    os_write(v.os, a, "/c/b.wasm", m);
+    os_write(v.os, a, "/c/c.wasm", m);
+    os_write(v.os, a, "/c/p.ini",
+             "[endpoint e]\nurl = http://h/\n"
+             "[plugin a]\npath = /c/a.wasm\n"
+             "[plugin b]\npath = /c/b.wasm\nremote = no\n"
+             "[plugin c]\npath = /c/c.wasm\nenabled = no\n"
+             "[plugin d]\npath = /c/none.wasm\n");
+    Config  *c  = newconfig(v.os, &a, v.scratch, "/c/p.ini", 0);
+    CfgPlug *pa = cfgplug(c, "a");
+    CfgPlug *pb = cfgplug(c, "b");
+    CfgPlug *pd = cfgplug(c, "d");
+    expect(t, "own.sha", pa ? pa->sha : Str{}, cfgsha256(&a, m));
+    expect(t, "own.size", istr(&a, pa ? pa->size : -1), "35");
+    expect(t, "own.judge", istr(&a, pa ? pa->judge : -1), "1");
+    expect(t, "own.observe", istr(&a, pa ? pa->observe : -1), "0");
+    expect(t, "own.remote", istr(&a, cfgplugremote(c->ini, c->user, "a")), "1");
+    expect(t, "own.no", istr(&a, cfgplugremote(c->ini, c->user, "b")), "0");
+    expect(t, "own.nosha", pb ? pb->sha : Str("?"), "");
+    expect(t, "own.off", istr(&a, cfgplugremote(c->ini, c->user, "c")), "0");
+    expect(t, "own.unread", pd ? pd->sha : Str("?"), "");
+    expect(t, "own.problem", istr(&a, pd && pd->problem.len), "1");
+    cfgfree(c);
+}
+
 // An offer's [sandbox] mode, junk and absent as off; and the strictest of
 // the computers still connected, away or not, the newest of equals.
 static void testrelaysandbox(Test *t)
@@ -504,6 +678,9 @@ static void test_relay(Test *t)
     testrelaycall(t);
     testrelaypath(t);
     testrelayskills(t);
+    testrelayplugs(t);
+    testrelaygifts(t);
+    testrelayown(t);
     testrelaysandbox(t);
     testownskills(t);
     testmailroom(t);

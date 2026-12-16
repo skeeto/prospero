@@ -1,0 +1,12 @@
+{
+  "name": "libc",
+  "version": "1",
+  "description": "A plugin for Prospero's tests built with wasi-libc, as a WASI reactor.",
+  "tools": [
+    {"name": "libc",
+     "description": "Calls wasi-libc as mode says, replying with what it gave.",
+     "parameters": {"type": "object",
+                    "properties": {"mode": {"type": "string"}},
+                    "required": ["mode"]}}
+  ]
+}

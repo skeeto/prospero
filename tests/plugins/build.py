@@ -4,9 +4,14 @@
 """Build the test plugins (tests/plugins/*.wasm), which are committed.
 
 Needs a clang that targets wasm32 and wasm-ld (Homebrew's llvm and lld,
-or LLVM's own releases): CLANG names it if it's not on PATH.
+or LLVM's own releases): CLANG names it if it's not on PATH. libc.wasm
+also needs wasi-libc (Homebrew's wasi-libc, or WASI_SYSROOT names its
+sysroot), and rust.wasm rustc with its std for wasm32-wasip1 (RUSTC
+names it): without them, those stay as they are. Names given build only
+those plugins.
 
     $ uv run tests/plugins/build.py
+    $ uv run tests/plugins/build.py rust
 """
 import os
 import pathlib
@@ -16,6 +21,7 @@ import sys
 
 here = pathlib.Path(__file__).resolve().parent
 examples = here.parent.parent / "plugins" / "examples"
+only = sys.argv[1:]
 
 def clang():
     if os.environ.get("CLANG"):
@@ -25,22 +31,78 @@ def clang():
             return c
     return shutil.which("clang") or sys.exit("build.py: no clang (set CLANG)")
 
+def wanted(out):
+    return not only or out.stem in only
+
+def run(cmd, cwd=None):
+    print(" ".join(cmd))
+    subprocess.run(cmd, check=True, cwd=cwd)
+
 def build(src, out, *flags):
     # -I the source's directory, where prospero_manifest finds its file
-    cmd = [clang(), "--target=wasm32", "-O2", "-nostdlib", "-Wl,--no-entry",
-           "-Wl,--strip-debug", "-Wall", "-Wextra", "-I", str(src.parent),
-           *flags, "-o", str(out), str(src)]
-    print(" ".join(cmd))
-    subprocess.run(cmd, check=True)
+    if wanted(out):
+        run([clang(), "--target=wasm32", "-O2", "-nostdlib", "-Wl,--no-entry",
+             "-Wl,--strip-debug", "-Wall", "-Wextra", "-I", str(src.parent),
+             *flags, "-o", str(out), str(src)])
+
+def sysroot():
+    for s in [os.environ.get("WASI_SYSROOT"), "/opt/homebrew/share/wasi-sysroot",
+              "/usr/local/share/wasi-sysroot", "/usr/share/wasi-sysroot"]:
+        if s and os.path.isdir(os.path.join(s, "lib", "wasm32-wasip1")):
+            return s
+    return None
+
+# A WASI reactor, against wasi-libc: -nodefaultlibs, as Homebrew's LLVM
+# has no compiler-rt builtins for wasm32
+def buildlibc(src, out):
+    s = sysroot()
+    if not wanted(out):
+        return
+    elif not s:
+        print(f"build.py: no wasi-libc (set WASI_SYSROOT), so {out.name} stays")
+        return
+    run([clang(), "--target=wasm32-wasip1", f"--sysroot={s}", "-mexec-model=reactor",
+         "-nodefaultlibs", "-O2", "-Wl,--strip-debug", "-Wall", "-Wextra",
+         "-I", str(src.parent), "-o", str(out), str(src), "-lc"])
+
+# rustc, and the flags to link with: its own rust-lld (rustup's), or
+# wasm-ld (as Debian's and Ubuntu's rustc has none)
+def rustc():
+    r = os.environ.get("RUSTC") or shutil.which("rustc")
+    if not r:
+        return None, []
+    got  = subprocess.run([r, "--print", "sysroot"], capture_output=True, text=True)
+    root = pathlib.Path(got.stdout.strip()) / "lib" / "rustlib"
+    if got.returncode or not (root / "wasm32-wasip1").is_dir():
+        return None, []
+    own = any(root.glob("*/bin/rust-lld")) or not shutil.which("wasm-ld")
+    return r, [] if own else ["-C", "linker=wasm-ld"]
+
+def buildrust(src, out):
+    r, flags = rustc()
+    if not wanted(out):
+        return
+    elif not r:
+        print(f"build.py: no rustc with wasm32-wasip1's std (set RUSTC), "
+              f"so {out.name} stays")
+        return
+    # From its folder, so that its panics name lib.rs, not where it was built
+    run([r, "--edition", "2021", "--target", "wasm32-wasip1", "--crate-type", "cdylib",
+         "-C", "opt-level=2", "-C", "strip=debuginfo", *flags, "-o", str(out), src.name],
+        cwd=src.parent)
 
 build(here / "testplug.c", here / "testplug.wasm")
 build(here / "testtool.c", here / "testtool.wasm")
 build(here / "testagent.c", here / "testagent.wasm")
+build(here / "testwasi.c", here / "testwasi.wasm")
 build(examples / "nogrep.c", here / "nogrep.wasm")
 build(examples / "audit.c", here / "audit.wasm")
 build(examples / "brave.c", here / "brave.wasm")
 build(examples / "github.c", here / "github.wasm")
 build(examples / "outline.c", here / "outline.wasm")
-for macro in ["WASI", "WRONGSIG", "UNKNOWN"]:
+for macro in ["UNSTABLE", "WASINAME", "ENV", "MEMORY", "WRONGSIG", "UNKNOWN"]:
     build(here / "refused.c", here / f"refused-{macro.lower()}.wasm",
-          f"-D{macro}=1", "-Wl,--export=prospero_on_tool_call")
+          f"-D{macro}=1", "-Wl,--export=prospero_on_tool_call",
+          *(["-Wl,--import-memory"] if macro=="MEMORY" else []))
+buildlibc(here / "libc.c", here / "libc.wasm")
+buildrust(here / "rust" / "lib.rs", here / "rust.wasm")

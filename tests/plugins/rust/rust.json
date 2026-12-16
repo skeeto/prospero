@@ -1,0 +1,12 @@
+{
+  "name": "rust",
+  "version": "1",
+  "description": "A plugin for Prospero's tests written in Rust, with its std, on WASI.",
+  "tools": [
+    {"name": "rust",
+     "description": "Calls Rust's std as mode says, replying with what it gave.",
+     "parameters": {"type": "object",
+                    "properties": {"mode": {"type": "string"}},
+                    "required": ["mode"]}}
+  ]
+}

@@ -73,9 +73,10 @@ enum : i32 {
     PLUGIN_OFF,     // enabled = no
     PLUGIN_ON,      // loaded, or loading: its calls are made
     PLUGIN_FAILED,  // not loaded, or its init failed or declined: problem
+    PLUGIN_FETCHING,// a delivered one's module coming: its calls wait
 };
 
-static Str plugstates[] = {"off", "on", "failed"};
+static Str plugstates[] = {"off", "on", "failed", "fetching"};
 
 // Log levels, prospero.h's, and Prospero's own lines.
 enum : i32 {
@@ -120,6 +121,8 @@ enum : i64 {
     PLUG_HTTPBUF   = 16 << 20,  // a response's body held unread, at most
     PLUG_CONNECTMS = 15000,     // a request's time to connect
     PLUG_SECRETS   = 32,        // secret settings, at most
+    PLUG_GIFTMAX   = 8 << 20,   // a delivered module's bytes, as a relayed
+                                // response holds them (RELAY_HOLD)
 };
 
 // Configuration, as the engine reads it from [plugin NAME].
@@ -137,8 +140,19 @@ struct PlugConf {
     Slice<Str> hosts;    // granted, as [plugin] hosts has them (webgrant)
     Slice<Str> secretnames;   // its settings of type secret, PLUG_SECRETS at most
     Slice<Str> secretvalues;  // and their values, empty if unset
+    u32        secretset;     // which are set, secretnames[i] as bit i
     iz         secrethold;    // body bytes held back, as a secret may begin there
     b32        enabled;
+
+    // A delivered plugin's, a connected computer's: null sha for one of
+    // the user's own. Its secrets' values stay with the computer, which
+    // fills its requests and makes them.
+    Str        sha;      // its module's SHA-256 in hex, checked as it loads
+    Str        from;     // the computer
+    Str        manifest; // as offered: what it judges while it's fetched
+    b32        judge;    // as offered: it judges calls, and takes records
+    b32        observe;
+    b32        net;      // its requests may go out
 };
 
 struct PlugLine {
@@ -238,6 +252,25 @@ struct PlugNet {
     Mailbox *mbox;    // null: no network
     u64      serial;
     Str      test;    // PROSPERO_TEST_WEB's server, else null (webtestat)
+
+    // The engine's, for requests through a connected computer instead
+    // (relay://): a delivered plugin's, and the agent's reads where its
+    // web_fetch reads through one. relay opens one, as os_http would,
+    // for the session sid if any, or returns null; stop cancels and
+    // frees it, and free frees it once it ended.
+    void    *ctx;
+    void   *(*relay)(void *ctx, HttpReq *r, Str sid, Arena scratch);
+    void    (*stop)(void *ctx, void *h);
+    void    (*free)(void *ctx, void *h);
+};
+
+// How a plugin's request goes: out from here, through a connected
+// computer as web_fetch reads (relay://fetch), or through the computer
+// that delivered the plugin, which fills its secrets (relay://plugin).
+enum : i32 {
+    PH_DIRECT,
+    PH_FETCH,
+    PH_PLUGIN,
 };
 
 // An HTTP request a call made (http_open), and its response as it comes
@@ -245,7 +278,9 @@ struct PlugNet {
 // line and the response's head, then the body held until read.
 struct PlugHttp {
     u64     id;        // its request's: 0 for a free handle
-    Http   *os;        // its request, null once it ended or was stopped
+    void   *os;        // its request, null once it ended or was stopped:
+    i32     via;       //   an Http, or the engine's through a computer (PH_*)
+    Str     sid;       // the session its relayed reads are for
     Region *region;
     iz      top;       // bytes kept in the head's room
     Str     show;      // the request as logged: method and URL, secrets as {{NAME}}
@@ -273,6 +308,7 @@ enum : i32 {
 };
 
 struct Plugin;
+struct PlugAbi;
 
 struct PlugSlot {
     Plugin        *p;
@@ -308,6 +344,11 @@ struct PlugSlot {
     i64            initbusy;
     i64            idle;        // a worker's: os_ticks it went idle
     PlugHttp       http[PLUG_HANDLES];  // the call's, handle i+1 as http[i]
+    u8            *stdio;       // WASI's descriptors 1 and 2: the lines they
+                                // began, PLUG_LINEMAX bytes each, from perm
+    i32            stdiolen[2];
+    b32            exited;      // the call ended in WASI's proc_exit
+    u32            exitcode;    // with this code
 };
 
 // A record waiting, in the ring.
@@ -335,7 +376,7 @@ struct Plugin {
     // The module, in its own region
     Region        *modregion;
     swashm_Module *module;
-    i32           *abi;         // each import's index in plugabi
+    PlugAbi      **abi;         // each import's, in plugabi or plugwasi
     iz             nimports;
     iz             storebytes;  // an instance's region
     Slice<Str>     tools;       // the manifest's tool_calls, in modperm
@@ -353,6 +394,7 @@ struct Plugin {
     b32            usesnet;     // and http_open
     b32            usesagentfs; // and agent_fs_*
     b32            usesagentweb;  // and agent_http_open
+    b32            useswasi;    // and WASI
 
     // Its instances: the main one (slots[0]), then the workers
     PlugSlot       slots[PLUG_SLOTS];
@@ -1529,9 +1571,12 @@ static PlugHttp *plughandle(PlugSlot *s, i32 handle)
 // Its request stopped and let go, if it goes on.
 static void plughttpstop(Plugin *p, PlugHttp *h)
 {
-    if (h->os) {
-        os_httpcancel(p->os, h->os);
-        os_httpfree(p->os, h->os);
+    if (h->os && h->via) {
+        p->net->stop(p->net->ctx, h->os);
+        h->os = 0;
+    } else if (h->os) {
+        os_httpcancel(p->os, (Http *)h->os);
+        os_httpfree(p->os, (Http *)h->os);
         h->os = 0;
     }
 }
@@ -1668,7 +1713,7 @@ static b32 plughttpgo(Plugin *p, PlugHttp *h, Arena a, Str method, Str url, Str 
 {
     HttpReq hr = {};
     hr.method    = method;
-    hr.url       = webtestat(&a, p->net->test, url);
+    hr.url       = url;
     hr.headers   = headers;
     hr.body      = body;
     hr.connectms = PLUG_CONNECTMS;
@@ -1676,7 +1721,25 @@ static b32 plughttpgo(Plugin *p, PlugHttp *h, Arena a, Str method, Str url, Str 
     hr.maxbytes  = (i64)1 << 30;
     hr.mbox      = p->net->mbox;
     hr.id        = h->id = (u64)1<<62 | ++p->net->serial;
-    h->os = os_http(p->os, &hr, a);
+    if (h->via == PH_FETCH) {
+        // A GET as web_fetch's, which the computer makes as it makes
+        // its own, its response coming back as it comes
+        Buf     b(&a, 64 + url.len);
+        JsonOut w = {&b};
+        putobject(&w);
+        putstrkey(&w, "url", url);
+        putend(&w);
+        hr.method  = "POST";
+        hr.url     = "relay://fetch";
+        hr.headers = "Content-Type: application/json\r\n";
+        hr.body    = finish(&b);
+    }
+    if (h->via) {
+        h->os = p->net->relay ? p->net->relay(p->net->ctx, &hr, h->sid, a) : 0;
+    } else {
+        hr.url = webtestat(&a, p->net->test, url);
+        h->os  = os_http(p->os, &hr, a);
+    }
     return h->os != 0;
 }
 
@@ -1767,8 +1830,11 @@ static b32 plughttprecord(Plugin *list, Arena scratch, u32 type, u64 id, Str dat
 
     } else if (type == HTTP_DONE) {
         i32 err = data.len>=4 ? get32(data) : HTTP_EIO;
-        if (h->os) {
-            os_httpfree(p->os, h->os);  // it ended
+        if (h->os && h->via) {
+            p->net->free(p->net->ctx, h->os);  // it ended
+            h->os = 0;
+        } else if (h->os) {
+            os_httpfree(p->os, (Http *)h->os);  // it ended
             h->os = 0;
         }
         if (err == HTTP_OK) {
@@ -1792,7 +1858,7 @@ static b32 plughttprecord(Plugin *list, Arena scratch, u32 type, u64 id, Str dat
 // (0 for none, a day at most), the call's time left if that is sooner.
 // Returns the handle, or an error, logged.
 static i32 plughttpstart(PlugSlot *s, Arena a, i32 k, Str method, Str url, Str headers,
-                         Str body, Str show, i64 ms, b32 agent)
+                         Str body, Str show, i64 ms, b32 agent, i32 via = PH_DIRECT)
 {
     Plugin *p = s->p;
     Str     name = agent ? Str("agent_http_open: ") : Str("http_open: ");
@@ -1806,7 +1872,9 @@ static i32 plughttpstart(PlugSlot *s, Arena a, i32 k, Str method, Str url, Str h
     h->region = r;
     h->buf    = (u8 *)r->base + PLUG_HTTPHEAD;
     h->agent  = agent;
+    h->via    = via;
     h->show   = plughttpkeep(h, show);
+    h->sid    = via==PH_FETCH && s->job ? plughttpkeep(h, s->job->who) : Str{};
     if (agent) {
         h->url     = plughttpkeep(h, url);
         h->headers = plughttpkeep(h, headers);
@@ -1843,8 +1911,80 @@ static int plughttpopened(swashm_Call *c)
     return SWASHM_OK;
 }
 
+// A plugin's http_open request, its JSON and body, checked against its
+// configuration (its hosts, and its secrets, set or not), then as it
+// goes out: its URL and headers with its secrets filled, its identity.
+// Refused: err (PLUG_EDENIED or PLUG_EINVAL) and why, to log after
+// "http_open refused a request that ".
+struct PlugReq {
+    WebPlugReq q;
+    i32        err;
+    Str        why;
+    Str        show;     // as logged: method and URL, secrets as {{NAME}}
+    Str        url;      // filled, by plugreqfill
+    Str        headers;
+};
+
+static PlugReq plugreqcheck(Arena *a, Arena x, PlugConf *c, Str req, Str body)
+{
+    PlugReq    r     = {};
+    Slice<Str> names = c->secretnames;
+    r.q = webplugreq(a, x, req, body, names, {}, c->hosts, 1);
+    u32 unset = 0;
+    for (iz i = 0; i < names.len; i++) {
+        unset |= (u32)!(c->secretset>>i & 1) << i;
+    }
+    if (r.q.err.data) {
+        r.err = r.q.denied ? PLUG_EDENIED : PLUG_EINVAL;
+        r.why = r.q.err;
+        return r;
+    } else if (r.q.uses & unset) {
+        iz i = 0;
+        for (; !(r.q.uses & unset & 1u<<i); i++) {}
+        r.err = PLUG_EDENIED;
+        r.why = concat(a, concat(a, "names {{", names[i]), "}}, a secret that isn't set");
+        return r;
+    }
+    Buf show(a, 512);
+    print(&show, r.q.method);
+    putbyte(&show, ' ');
+    print(&show, webcut(r.q.url, 300));
+    r.show = finish(&show);
+    return r;
+}
+
+static void plugreqfill(PlugReq *r, Arena *a, PlugConf *c)
+{
+    Slice<Str> names  = c->secretnames;
+    Slice<Str> values = c->secretvalues;
+    Str filled = webfill(a, r->q.headers, names, values, 0);
+    Buf hb(a, filled.len + 128);
+    print(&hb, filled);
+    print(&hb, "Accept-Encoding: identity\r\n");
+    if (!r->q.agent) {
+        print(&hb, "User-Agent: prospero/" PROSPERO_VERSION "\r\n");
+    }
+    r->headers = finish(&hb);
+    r->url     = webfill(a, r->q.url, names, values, 1);
+}
+
+// A delivered plugin's request as its computer takes it (relay.cpp,
+// relayplughttp): its JSON as a string on the first line, then its body.
+static Str plugrelaybody(Arena *a, Str req, Str body)
+{
+    Buf     b(a, 2*req.len + body.len + 64);
+    JsonOut w = {&b};
+    putobject(&w);
+    putstrkey(&w, "request", req);
+    putend(&w);
+    putbyte(&b, '\n');
+    print(&b, body);
+    return finish(&b);
+}
+
 // Send a request, and wait for its head: called again, the handle, or
-// the error that ended it.
+// the error that ended it. A delivered plugin's goes through its
+// computer, which fills its secrets and checks it again.
 static int plug_httpopen(swashm_Call *c)
 {
     PlugSlot *s = (PlugSlot *)c->user;
@@ -1866,10 +2006,15 @@ static int plug_httpopen(swashm_Call *c)
     }
     i32 k = 0;
     for (; k<PLUG_HANDLES && s->http[k].id; k++) {}
-    i32 err = plugnowait(s);
+    b32 gift = p->conf.sha.len > 0;
+    i32 err  = plugnowait(s);
     if (!err && (!p->net || !p->net->mbox)) {
         err = PLUG_EIO;
         pluglog(p, PLOG_HOST, "http_open: this engine has no network for plugins");
+    } else if (!err && gift && !p->conf.net) {
+        err = PLUG_EDENIED;
+        pluglog(p, PLOG_HOST, "http_open: this machine has no network, so its plugins "
+                              "reach none");
     } else if (!err && reqlen>PLUG_HTTPREQ) {
         err = PLUG_ELIMIT;
         pluglog(p, PLOG_HOST, "http_open refused a request whose JSON is over 1 MB");
@@ -1885,43 +2030,25 @@ static int plug_httpopen(swashm_Call *c)
         return SWASHM_OK;
     }
 
-    Arena      a      = s->work;
-    Arena      x      = carve(&a, (iz)(1<<20) + 8*(iz)reqlen);
-    Slice<Str> names  = p->conf.secretnames;
-    Slice<Str> values = p->conf.secretvalues;
-    WebPlugReq q = webplugreq(&a, x, {req, reqlen}, {body, bodylen}, names, {}, p->conf.hosts, 1);
-    u32        unset = 0;
-    for (iz i = 0; i < names.len; i++) {
-        unset |= (u32)!values[i].len << i;
-    }
-    if (q.err.data) {
-        pluglogf(p, PLOG_HOST, "http_open refused a request that ", q.err);
-        c->slots[0] = (u32)(q.denied ? PLUG_EDENIED : PLUG_EINVAL);
-        return SWASHM_OK;
-    } else if (q.uses & unset) {
-        iz i = 0;
-        for (; !(q.uses & unset & 1u<<i); i++) {}
-        pluglogf(p, PLOG_HOST, "http_open refused a request that names {{", names[i],
-                 "}}, a secret that isn't set");
-        c->slots[0] = (u32)PLUG_EDENIED;
+    Arena   a = s->work;
+    Arena   x = carve(&a, (iz)(1<<20) + 8*(iz)reqlen);
+    PlugReq q = plugreqcheck(&a, x, &p->conf, {req, reqlen}, {body, bodylen});
+    if (q.err) {
+        pluglogf(p, PLOG_HOST, "http_open refused a request that ", q.why);
+        c->slots[0] = (u32)q.err;
         return SWASHM_OK;
     }
-
-    Buf show(&x, 512);
-    print(&show, q.method);
-    putbyte(&show, ' ');
-    print(&show, webcut(q.url, 300));
-    Str filled = webfill(&a, q.headers, names, values, 0);
-    Buf hb(&a, filled.len + 128);
-    print(&hb, filled);
-    print(&hb, "Accept-Encoding: identity\r\n");
-    if (!q.agent) {
-        print(&hb, "User-Agent: prospero/" PROSPERO_VERSION "\r\n");
+    i32 handle = 0;
+    if (gift) {
+        Str url = concat(&a, concat(&a, "relay://plugin/", p->name), "/http");
+        Str rb  = plugrelaybody(&a, {req, reqlen}, {body, bodylen});
+        handle  = plughttpstart(s, a, k, "POST", url, "Content-Type: application/json\r\n",
+                                rb, q.show, q.q.timeout, 0, PH_PLUGIN);
+    } else {
+        plugreqfill(&q, &a, &p->conf);
+        handle = plughttpstart(s, a, k, q.q.method, q.url, q.headers, q.q.body, q.show,
+                               q.q.timeout, 0);
     }
-    Str headers = finish(&hb);
-    Str url     = webfill(&a, q.url, names, values, 1);
-    i32 handle  = plughttpstart(s, a, k, q.method, url, headers, q.body, finish(&show),
-                                q.timeout, 0);
     if (handle < 0) {
         c->slots[0] = (u32)handle;
         return SWASHM_OK;
@@ -2373,9 +2500,11 @@ static void plugagentallow(PlugSlot *s)
 
 // The slot's request to fetch for the agent answered with a handle: a
 // GET of url, which the engine checked as web_fetch checks one, with
-// headers. Its region goes, and the call waits for its head, as
-// http_open's. Returns 0, else an error, with which it is answered.
-static i32 plugagentfetch(PlugSlot *s, Arena scratch, Str url, Str headers)
+// headers, made here or, relayed, by the connected computer that reads
+// the web for this engine. Its region goes, and the call waits for its
+// head, as http_open's. Returns 0, else an error, with which it is
+// answered.
+static i32 plugagentfetch(PlugSlot *s, Arena scratch, Str url, Str headers, b32 relayed = 0)
 {
     Plugin    *p = s->p;
     PlugWait  *w = &s->wait;
@@ -2389,7 +2518,8 @@ static i32 plugagentfetch(PlugSlot *s, Arena scratch, Str url, Str headers)
         handle = PLUG_ELIMIT;
     } else {
         Str show = concat(&scratch, "GET ", webcut(url, 300));
-        handle = plughttpstart(s, scratch, k, "GET", url, headers, {}, show, q->timeout, 1);
+        handle = plughttpstart(s, scratch, k, "GET", url, headers, {}, show, q->timeout, 1,
+                               relayed ? PH_FETCH : PH_DIRECT);
     }
     if (handle < 0) {
         plugagentdone(s, handle, {});
@@ -2427,11 +2557,419 @@ static void plugunpause(PlugSlot *s, i64 now)
     }
 }
 
+// WASI
+//
+// Preview 1's functions, which wasi-libc and Rust's std import, so that
+// a plugin built with either links and runs. Descriptors 0, 1 and 2 are
+// a terminal: 0 is at its end, and the lines written to 1 and 2 are the
+// log's, at info and warn. The clocks, random bytes and sleeping (in
+// poll_oneoff) work; the arguments and the environment are empty; and
+// proc_exit ends the call, as failed. No folder is preopened, since
+// files are the fs_* imports', and the rest give ENOSYS, or EBADF for a
+// descriptor that isn't 0-2. A pointer outside memory traps, as in
+// Prospero's own imports.
+
+enum : i32 {
+    WASI_EBADF     = 8,
+    WASI_EINVAL    = 28,
+    WASI_ENOSYS    = 52,
+    WASI_ENOTSUP   = 58,
+    WASI_ESPIPE    = 70,
+};
+
+enum : i32 {
+    WASI_REALTIME  = 0,        // clocks
+    WASI_MONOTONIC = 1,
+    WASI_CHARDEV   = 2,        // a descriptor's type
+    WASI_RIGHTREAD = 1 << 1,   // and its rights
+    WASI_RIGHTWRITE = 1 << 6,
+    WASI_RIGHTPOLL = 1 << 27,
+    WASI_CLOCK     = 0,        // a subscription's type, and its event's
+    WASI_FDREAD    = 1,
+    WASI_FDWRITE   = 2,
+    WASI_ABSTIME   = 1,        // a clock subscription's flag
+    WASI_HANGUP    = 1,        // a descriptor event's
+    WASI_SUBSIZE   = 48,       // a subscription's bytes
+    WASI_EVSIZE    = 32,       // an event's
+    WASI_FILESTAT  = 64,       // a filestat's
+    WASI_FDSTAT    = 24,       // an fdstat's
+};
+
+static u32 plugget32(u8 *d)
+{
+    return (u32)d[0] | (u32)d[1]<<8 | (u32)d[2]<<16 | (u32)d[3]<<24;
+}
+
+static u64 plugget64(u8 *d)
+{
+    return (u64)plugget32(d) | (u64)plugget32(d+4)<<32;
+}
+
+static void plugput32(u8 *d, u32 v)
+{
+    for (i32 i = 0; i < 4; i++) {
+        d[i] = (u8)(v >> (8*i));
+    }
+}
+
+// The guest's n elements of size bytes at ptr: null with a trap if
+// they're outside its memory, or for none without a memory.
+static u8 *plugguestn(swashm_Call *c, u64 ptr, u64 n, iz size, i32 *trap)
+{
+    u64 len = (u64)(u32)n * (u64)size;
+    return plugguest(c, ptr, len>0x7fffffff ? 0xffffffff : len, trap);
+}
+
+static b32 wasistdio(i32 fd)
+{
+    return fd>=0 && fd<=2;
+}
+
+// A function's error, or 0, for its 16 fuel.
+static int wasierr(swashm_Call *c, i32 err)
+{
+    if (swashm_charge(c, 16)) {
+        return SWASHM_OUTOFFUEL;
+    }
+    c->slots[0] = (u32)err;
+    return SWASHM_OK;
+}
+
+static int wasi_nosys(swashm_Call *c) { return wasierr(c, WASI_ENOSYS); }
+static int wasi_badf(swashm_Call *c)  { return wasierr(c, WASI_EBADF); }
+
+// Nothing to do: args_get, environ_get, sched_yield.
+static int wasi_none(swashm_Call *c)  { return wasierr(c, 0); }
+
+// A descriptor's function not provided.
+static int wasi_fdnosys(swashm_Call *c)
+{
+    return wasierr(c, wasistdio(PLUGARG(c, 0)) ? WASI_ENOSYS : WASI_EBADF);
+}
+
+// A terminal stays open, and can't seek: fd_close, fd_seek, fd_tell.
+static int wasi_fdclose(swashm_Call *c)
+{
+    return wasierr(c, wasistdio(PLUGARG(c, 0)) ? 0 : WASI_EBADF);
+}
+
+static int wasi_fdseek(swashm_Call *c)
+{
+    return wasierr(c, wasistdio(PLUGARG(c, 0)) ? WASI_ESPIPE : WASI_EBADF);
+}
+
+// No arguments, and no environment: their counts and bytes, 0.
+static int wasi_sizes(swashm_Call *c)
+{
+    i32 t = 0;
+    u8 *n = plugguest(c, c->slots[0], 4, &t);
+    u8 *b = n ? plugguest(c, c->slots[1], 4, &t) : 0;
+    if (!b) {
+        return t;
+    } else if (swashm_charge(c, 16)) {
+        return SWASHM_OUTOFFUEL;
+    }
+    plugput32(n, 0);
+    plugput32(b, 0);
+    c->slots[0] = 0;
+    return SWASHM_OK;
+}
+
+// The realtime clock is os_time's, in ms, and the monotonic os_ticks';
+// the CPU clocks aren't provided.
+static int wasi_clockres(swashm_Call *c)
+{
+    i32 t   = 0;
+    u8 *out = plugguest(c, c->slots[1], 8, &t);
+    i32 id  = PLUGARG(c, 0);
+    if (!out) {
+        return t;
+    } else if (id!=WASI_REALTIME && id!=WASI_MONOTONIC) {
+        return wasierr(c, WASI_EINVAL);
+    } else if (swashm_charge(c, 16)) {
+        return SWASHM_OUTOFFUEL;
+    }
+    plugput64(out, id==WASI_REALTIME ? 1000000 : 1000000000/PLUG_TICKS);
+    c->slots[0] = 0;
+    return SWASHM_OK;
+}
+
+static int wasi_clocktime(swashm_Call *c)
+{
+    PlugSlot *s   = (PlugSlot *)c->user;
+    i32       t   = 0;
+    u8       *out = plugguest(c, c->slots[2], 8, &t);
+    i32       id  = PLUGARG(c, 0);
+    if (!out) {
+        return t;
+    } else if (id!=WASI_REALTIME && id!=WASI_MONOTONIC) {
+        return wasierr(c, WASI_EINVAL);
+    } else if (swashm_charge(c, 16)) {
+        return SWASHM_OUTOFFUEL;
+    }
+    Os *os = s->p->os;
+    plugput64(out, id==WASI_REALTIME ? os_time(os)*1000000
+                                     : os_ticks(os)*(1000000000/PLUG_TICKS));
+    c->slots[0] = 0;
+    return SWASHM_OK;
+}
+
+// Descriptors 0-2 are a terminal's, which can't seek or tell, so that
+// wasi-libc's isatty says so, and its printf buffers lines.
+static int wasi_fdstat(swashm_Call *c)
+{
+    i32 t   = 0;
+    u8 *out = plugguest(c, c->slots[1], WASI_FDSTAT, &t);
+    i32 fd  = PLUGARG(c, 0);
+    if (!out) {
+        return t;
+    } else if (!wasistdio(fd)) {
+        return wasierr(c, WASI_EBADF);
+    } else if (swashm_charge(c, 16)) {
+        return SWASHM_OUTOFFUEL;
+    }
+    for (i32 i = 0; i < WASI_FDSTAT; i++) {
+        out[i] = 0;
+    }
+    out[0] = WASI_CHARDEV;
+    plugput64(out+8, (fd ? WASI_RIGHTWRITE : WASI_RIGHTREAD) | WASI_RIGHTPOLL);
+    c->slots[0] = 0;
+    return SWASHM_OK;
+}
+
+static int wasi_filestat(swashm_Call *c)
+{
+    i32 t   = 0;
+    u8 *out = plugguest(c, c->slots[1], WASI_FILESTAT, &t);
+    i32 fd  = PLUGARG(c, 0);
+    if (!out) {
+        return t;
+    } else if (!wasistdio(fd)) {
+        return wasierr(c, WASI_EBADF);
+    } else if (swashm_charge(c, 16)) {
+        return SWASHM_OUTOFFUEL;
+    }
+    for (i32 i = 0; i < WASI_FILESTAT; i++) {
+        out[i] = 0;
+    }
+    out[16] = WASI_CHARDEV;
+    c->slots[0] = 0;
+    return SWASHM_OK;
+}
+
+// Descriptor 0 is at its end.
+static int wasi_fdread(swashm_Call *c)
+{
+    i32 t   = 0;
+    u8 *out = plugguest(c, c->slots[3], 4, &t);
+    if (!out) {
+        return t;
+    } else if (PLUGARG(c, 0) != 0) {
+        return wasierr(c, WASI_EBADF);
+    } else if (swashm_charge(c, 16)) {
+        return SWASHM_OUTOFFUEL;
+    }
+    plugput32(out, 0);
+    c->slots[0] = 0;
+    return SWASHM_OK;
+}
+
+// A line written to descriptor 1 or 2, to the log at info or warn.
+static void plugstdioline(PlugSlot *s, i32 fd)
+{
+    u8 *line = s->stdio + (fd-1)*PLUG_LINEMAX;
+    i32 len  = s->stdiolen[fd-1];
+    len -= len>0 && line[len-1]=='\r';
+    s->stdiolen[fd-1] = 0;
+    pluglog(s->p, fd==1 ? PLOG_INFO : PLOG_WARN, Str{line, len});
+}
+
+// Bytes written to descriptor 1 or 2: each line logged at its newline,
+// what follows held for the next write, or the call's end. A line is
+// cut at PLUG_LINEMAX bytes.
+static void plugstdio(PlugSlot *s, i32 fd, u8 *data, iz len)
+{
+    if (!s->stdio) {
+        s->stdio = allocbytes(&s->p->perm, 2*PLUG_LINEMAX);
+    }
+    u8  *line = s->stdio + (fd-1)*PLUG_LINEMAX;
+    i32 *n    = &s->stdiolen[fd-1];
+    for (iz i = 0; i < len; i++) {
+        if (data[i] == '\n') {
+            plugstdioline(s, fd);
+        } else if (*n < PLUG_LINEMAX) {
+            line[(*n)++] = data[i];
+        }
+    }
+}
+
+// The call ended: the lines it began are logged.
+static void plugstdioflush(PlugSlot *s)
+{
+    for (i32 fd = 1; fd <= 2; fd++) {
+        if (s->stdiolen[fd-1]) {
+            plugstdioline(s, fd);
+        }
+    }
+}
+
+static int wasi_fdwrite(swashm_Call *c)
+{
+    PlugSlot *s  = (PlugSlot *)c->user;
+    i32       t  = 0;
+    i32       fd = PLUGARG(c, 0);
+    if (fd!=1 && fd!=2) {
+        return wasierr(c, WASI_EBADF);
+    }
+    u8 *out = plugguest(c, c->slots[3], 4, &t);
+    u8 *iov = out ? plugguestn(c, c->slots[1], c->slots[2], 8, &t) : 0;
+    if (t) {
+        return t;
+    }
+    i32 n     = PLUGARG(c, 2);  // under 1<<28, its array in memory
+    i64 total = 0;
+    for (i32 i = 0; i < n; i++) {
+        u32 len = plugget32(iov + 8*i + 4);
+        if (!plugguest(c, plugget32(iov + 8*i), len, &t) && t) {
+            return t;
+        } else if (len > 0x7fffffff-total) {
+            n = i;  // a short write: the buffers before
+            break;
+        }
+        total += len;
+    }
+    if (swashm_charge(c, 16 + total)) {
+        return SWASHM_OUTOFFUEL;
+    }
+    for (i32 i = 0; i < n; i++) {
+        u32 len = plugget32(iov + 8*i + 4);
+        plugstdio(s, fd, plugguest(c, plugget32(iov + 8*i), len, &t), len);
+    }
+    plugput32(out, (u32)total);
+    c->slots[0] = 0;
+    return SWASHM_OK;
+}
+
+// When a subscription is ready, in os_ticks: a clock's time, or -1 for
+// at once, as a descriptor is, with its event's error.
+static i64 wasiready(u8 *sub, Os *os, i64 now, i32 *err)
+{
+    u32 fd = plugget32(sub+16);  // or the clock
+    *err = 0;
+    switch (sub[8]) {
+    case WASI_FDREAD:  *err = fd==0 ? 0 : WASI_EBADF;           return -1;
+    case WASI_FDWRITE: *err = fd==1 || fd==2 ? 0 : WASI_EBADF;  return -1;
+    case WASI_CLOCK:   break;
+    default:           *err = WASI_EINVAL;                      return -1;
+    }
+    u64 ns    = plugget64(sub+24);
+    i64 per   = 1000000000 / PLUG_TICKS;
+    i64 ticks = (i64)(ns/(u64)per) + (ns%(u64)per != 0);
+    b32 abs   = sub[40] & WASI_ABSTIME;
+    if (fd == WASI_MONOTONIC) {
+        return abs ? ticks : now + ticks;
+    } else if (fd == WASI_REALTIME) {
+        i64 ms = (i64)(ns/1000000) - os_time(os);  // until then
+        return abs ? now + ms*(PLUG_TICKS/1000) : now + ticks;
+    }
+    *err = WASI_EINVAL;
+    return -1;
+}
+
+// The clocks are waited for, as the sleep import waits, the soonest's
+// time; descriptors 0-2 are ready at once, others give EBADF events.
+// The events are written as it begins: those ready at once, else those
+// due when its wait ends. A call cancelled has them at once, its wait
+// cut short, and one that may not wait gets ENOTSUP.
+static int wasi_poll(swashm_Call *c)
+{
+    PlugSlot *s = (PlugSlot *)c->user;
+    PlugWait *w = &s->wait;
+    if (w->kind) {
+        *w = {};  // called again: its wait is over, its events written
+        c->slots[0] = 0;
+        return SWASHM_OK;
+    }
+    i32 t   = 0;
+    u8 *nev = plugguest(c, c->slots[3], 4, &t);
+    u8 *in  = nev ? plugguestn(c, c->slots[0], c->slots[2], WASI_SUBSIZE, &t) : 0;
+    u8 *out = in ? plugguestn(c, c->slots[1], c->slots[2], WASI_EVSIZE, &t) : 0;
+    i32 n   = PLUGARG(c, 2);
+    if (t || !nev) {
+        return t;
+    } else if (!n) {
+        return wasierr(c, WASI_EINVAL);
+    } else if (swashm_charge(c, 16 + 16*(i64)n)) {
+        return SWASHM_OUTOFFUEL;
+    }
+
+    Os *os   = s->p->os;
+    i64 now  = os_ticks(os);
+    i64 soon = -1;
+    for (i32 i = 0; i < n; i++) {
+        i32 err = 0;
+        i64 at  = wasiready(in + i*WASI_SUBSIZE, os, now, &err);
+        at   = at<now ? now : at;
+        soon = soon<0 || at<soon ? at : soon;
+    }
+    i32 nowait = soon>now ? plugnowait(s) : 0;
+    if (nowait == PLUG_EBADCALL) {
+        c->slots[0] = WASI_ENOTSUP;
+        return SWASHM_OK;
+    }
+
+    i32 count = 0;
+    for (i32 i = 0; i < n; i++) {
+        u8 *sub = in + i*WASI_SUBSIZE;
+        i32 err = 0;
+        i64 at  = wasiready(sub, os, now, &err);
+        if (at <= soon) {
+            u8 *ev = out + count*WASI_EVSIZE;
+            count++;
+            for (i32 k = 0; k < WASI_EVSIZE; k++) {
+                ev[k] = 0;
+            }
+            copybytes(ev, sub, 8);  // its userdata
+            ev[8]  = (u8)err;
+            ev[9]  = (u8)(err >> 8);
+            ev[10] = sub[8];
+            ev[24] = (u8)(sub[8]==WASI_FDREAD && !err ? WASI_HANGUP : 0);
+        }
+    }
+    plugput32(nev, (u32)count);
+    c->slots[0] = 0;
+    if (soon<=now || nowait) {
+        return SWASHM_OK;
+    }
+    w->kind  = PW_SLEEP;
+    w->until = soon;
+    return SWASHM_YIELDED;
+}
+
+// The call fails, the instance with it, as a program that exited.
+static int wasi_exit(swashm_Call *c)
+{
+    PlugSlot *s = (PlugSlot *)c->user;
+    s->exited   = 1;
+    s->exitcode = (u32)c->slots[0];
+    return swashm_trap(c, swashm_str("prospero: it exited (WASI proc_exit)"));
+}
+
+static int wasi_random(swashm_Call *c)
+{
+    int r = plug_random(c);
+    if (r == SWASHM_OK) {
+        c->slots[0] = 0;
+    }
+    return r;
+}
+
+
 // The ABI's imports, with their types. Those without a function are
 // the ones this version doesn't provide.
 struct PlugAbi {
     Str             name;
-    swashm_Type     params[6];
+    swashm_Type     params[9];
     i32             nparams;
     swashm_Type     result;  // 0 for none
     swashm_HostFunc fn;
@@ -2469,6 +3007,84 @@ static PlugAbi plugabi[] = {
     {"agent_fs_list",   {PI,PI,PI,PI},    4, PI, plug_agentfslist},
     {"agent_http_open", {PI,PI,PI,PI},    4, PI, plug_agenthttpopen},
 };
+
+// WASI preview 1's, all of them, as wasi_snapshot_preview1 has them.
+static PlugAbi plugwasi[] = {
+    {"args_get",                {PI,PI},                      2, PI, wasi_none},
+    {"args_sizes_get",          {PI,PI},                      2, PI, wasi_sizes},
+    {"environ_get",             {PI,PI},                      2, PI, wasi_none},
+    {"environ_sizes_get",       {PI,PI},                      2, PI, wasi_sizes},
+    {"clock_res_get",           {PI,PI},                      2, PI, wasi_clockres},
+    {"clock_time_get",          {PI,PL,PI},                   3, PI, wasi_clocktime},
+    {"fd_advise",               {PI,PL,PL,PI},                4, PI, wasi_fdnosys},
+    {"fd_allocate",             {PI,PL,PL},                   3, PI, wasi_fdnosys},
+    {"fd_close",                {PI},                         1, PI, wasi_fdclose},
+    {"fd_datasync",             {PI},                         1, PI, wasi_fdnosys},
+    {"fd_fdstat_get",           {PI,PI},                      2, PI, wasi_fdstat},
+    {"fd_fdstat_set_flags",     {PI,PI},                      2, PI, wasi_fdnosys},
+    {"fd_fdstat_set_rights",    {PI,PL,PL},                   3, PI, wasi_fdnosys},
+    {"fd_filestat_get",         {PI,PI},                      2, PI, wasi_filestat},
+    {"fd_filestat_set_size",    {PI,PL},                      2, PI, wasi_fdnosys},
+    {"fd_filestat_set_times",   {PI,PL,PL,PI},                4, PI, wasi_fdnosys},
+    {"fd_pread",                {PI,PI,PI,PL,PI},             5, PI, wasi_fdnosys},
+    {"fd_prestat_get",          {PI,PI},                      2, PI, wasi_badf},
+    {"fd_prestat_dir_name",     {PI,PI,PI},                   3, PI, wasi_badf},
+    {"fd_pwrite",               {PI,PI,PI,PL,PI},             5, PI, wasi_fdnosys},
+    {"fd_read",                 {PI,PI,PI,PI},                4, PI, wasi_fdread},
+    {"fd_readdir",              {PI,PI,PI,PL,PI},             5, PI, wasi_fdnosys},
+    {"fd_renumber",             {PI,PI},                      2, PI, wasi_fdnosys},
+    {"fd_seek",                 {PI,PL,PI,PI},                4, PI, wasi_fdseek},
+    {"fd_sync",                 {PI},                         1, PI, wasi_fdnosys},
+    {"fd_tell",                 {PI,PI},                      2, PI, wasi_fdseek},
+    {"fd_write",                {PI,PI,PI,PI},                4, PI, wasi_fdwrite},
+    {"path_create_directory",   {PI,PI,PI},                   3, PI, wasi_nosys},
+    {"path_filestat_get",       {PI,PI,PI,PI,PI},             5, PI, wasi_nosys},
+    {"path_filestat_set_times", {PI,PI,PI,PI,PL,PL,PI},       7, PI, wasi_nosys},
+    {"path_link",               {PI,PI,PI,PI,PI,PI,PI},       7, PI, wasi_nosys},
+    {"path_open",               {PI,PI,PI,PI,PI,PL,PL,PI,PI}, 9, PI, wasi_nosys},
+    {"path_readlink",           {PI,PI,PI,PI,PI,PI},          6, PI, wasi_nosys},
+    {"path_remove_directory",   {PI,PI,PI},                   3, PI, wasi_nosys},
+    {"path_rename",             {PI,PI,PI,PI,PI,PI},          6, PI, wasi_nosys},
+    {"path_symlink",            {PI,PI,PI,PI,PI},             5, PI, wasi_nosys},
+    {"path_unlink_file",        {PI,PI,PI},                   3, PI, wasi_nosys},
+    {"poll_oneoff",             {PI,PI,PI,PI},                4, PI, wasi_poll},
+    {"proc_exit",               {PI},                         1, 0,  wasi_exit},
+    {"proc_raise",              {PI},                         1, PI, wasi_nosys},
+    {"random_get",              {PI,PI},                      2, PI, wasi_random},
+    {"sched_yield",             {},                           0, PI, wasi_none},
+    {"sock_accept",             {PI,PI,PI},                   3, PI, wasi_nosys},
+    {"sock_recv",               {PI,PI,PI,PI,PI,PI},          6, PI, wasi_nosys},
+    {"sock_send",               {PI,PI,PI,PI,PI},             5, PI, wasi_nosys},
+    {"sock_shutdown",           {PI,PI},                      2, PI, wasi_nosys},
+};
+
+// The import that a module's import names, null for none.
+static PlugAbi *plugimport(Str mod, Str name)
+{
+    PlugAbi *t = mod=="prospero" ? plugabi : mod=="wasi_snapshot_preview1" ? plugwasi : 0;
+    i32      n = mod=="prospero" ? countof(plugabi) : t ? countof(plugwasi) : 0;
+    for (i32 i = 0; i < n; i++) {
+        if (t[i].name == name) {
+            return &t[i];
+        }
+    }
+    return 0;
+}
+
+// Why an import none provides isn't, by its module: a hint at the build
+// that made it.
+static Str plugunknown(swashm_Port port, Str mod)
+{
+    if (port.type.kind != SWASHM_EXTERN_FUNC) {
+        return ", which isn't a function: a plugin defines its own memory, "
+               "tables and globals";
+    }
+    return mod=="wasi_snapshot_preview1" ? Str(", which isn't one of WASI preview 1's")
+         : mod=="wasi_unstable" ? Str(", an older WASI's: build for wasm32-wasip1")
+         : mod=="env" ? Str(", which its build left undefined: define it, or "
+                            "link what defines it")
+         : Str(", which isn't one of Prospero's");
+}
 
 static Str plugstr(swashm_Str s)
 {
@@ -2554,6 +3170,8 @@ static_assert(EV_COUNT <= 64);
 // The manifest's tool_calls: the tools judged, or every one without;
 // its records: the kinds of record it takes, or the durable ones
 // without; and the kinds of its searches.
+static void plugmanifestin(Plugin *p, Arena *perm, Arena scratch, Str text);
+
 static void plugmanifest(Plugin *p, Arena scratch)
 {
     p->alltools  = 1;
@@ -2567,14 +3185,21 @@ static void plugmanifest(Plugin *p, Arena scratch)
     iz n = swashm_customcount(p->module);
     for (iz i = 0; i < n; i++) {
         swashm_Custom c = swashm_customat(p->module, i);
-        if (plugstr(c.name) != "prospero") {
-            continue;
+        if (plugstr(c.name) == "prospero") {
+            plugmanifestin(p, &p->modperm, scratch, plugstr(c.data));
         }
+    }
+}
+
+// What one manifest's text says, as plugmanifest reads it, into perm.
+static void plugmanifestin(Plugin *p, Arena *perm, Arena scratch, Str text)
+{
+    {
         Arena   a = scratch;
-        JsonDoc d = jsonparse(&a, plugstr(c.data));
+        JsonDoc d = jsonparse(&a, text);
         if (!d.ok) {
             pluglogf(p, PLOG_HOST, "its manifest isn't JSON, so it's ignored: ", d.err);
-            continue;
+            return;
         }
         Json *tc = jsonget(d.root, "tool_calls");
         if (tc->type == JSON_ARRAY) {
@@ -2582,7 +3207,7 @@ static void plugmanifest(Plugin *p, Arena scratch)
             p->tools    = {};
             for (Json *t = tc->child; t; t = t->next) {
                 if (jsonstr(t).len) {
-                    p->tools = push(&p->modperm, p->tools, clone(&p->modperm, jsonstr(t)));
+                    p->tools = push(perm, p->tools, clone(perm, jsonstr(t)));
                 }
             }
         }
@@ -2605,14 +3230,14 @@ static void plugmanifest(Plugin *p, Arena scratch)
         for (Json *k = ss->type==JSON_ARRAY ? ss->child : 0; k; k = k->next) {
             Str kind = jsonstr(jsonget(k, "kind"));
             if (kind.len) {
-                p->kinds = push(&p->modperm, p->kinds, clone(&p->modperm, kind));
+                p->kinds = push(perm, p->kinds, clone(perm, kind));
             }
         }
         Json *ts = jsonget(d.root, "tools");
         for (Json *k = ts->type==JSON_ARRAY ? ts->child : 0; k; k = k->next) {
             Str name = jsonstr(jsonget(k, "name"));
             if (name.len) {
-                p->toolnames = push(&p->modperm, p->toolnames, clone(&p->modperm, name));
+                p->toolnames = push(perm, p->toolnames, clone(perm, name));
             }
         }
     }
@@ -2634,6 +3259,12 @@ static b32 plugload(Plugin *p, Arena scratch)
                 : rd.err==READ_TOOBIG   ? Str("its module is too big (16 MB at most): ")
                 : Str("its module can't be read: ");
         plugfail(p, concat(&scratch, why, p->conf.path));
+        return 0;
+    } else if (cfgcomponent(rd.data).len) {
+        plugfail(p, cfgcomponent(rd.data));
+        return 0;
+    } else if (p->conf.sha.len && !(cfgsha256(&scratch, rd.data) == p->conf.sha)) {
+        plugfail(p, concat(&scratch, "its module isn't the one offered: ", p->conf.path));
         return 0;
     }
 
@@ -2669,28 +3300,21 @@ static b32 plugload(Plugin *p, Arena scratch)
     p->module    = ld.module;
     p->modperm   = {(byte *)pa.beg, (byte *)pa.end};
 
-    // Each import one of the ABI's, provided and of its type
+    // Each import one of the ABI's or WASI's, provided and of its type
     p->nimports = swashm_importcount(p->module);
-    p->abi      = alloc<i32>(&p->modperm, p->nimports + 1);
+    p->abi      = alloc<PlugAbi *>(&p->modperm, p->nimports + 1);
     for (iz i = 0; i < p->nimports; i++) {
         swashm_Port port = swashm_importinfo(p->module, i);
-        Str mod  = plugstr(port.module);
-        Str name = plugstr(port.name);
-        Str what = concat(&scratch, concat(&scratch, mod, "."), name);
-        i32 k    = -1;
-        for (i32 j = 0; mod=="prospero" && j<countof(plugabi); j++) {
-            k = plugabi[j].name==name ? j : k;
-        }
-        if (k < 0) {
-            Str why = mod=="wasi_snapshot_preview1"
-                    ? Str(" (WASI), which this version of Prospero doesn't provide yet")
-                    : Str(", which isn't one of Prospero's");
-            plugfail(p, concat(&scratch, concat(&scratch, "it imports ", what), why));
+        Str      mod  = plugstr(port.module);
+        Str      name = plugstr(port.name);
+        Str      what = concat(&scratch, concat(&scratch, mod, "."), name);
+        PlugAbi *a    = plugimport(mod, name);
+        if (!a) {
+            plugfail(p, concat(&scratch, concat(&scratch, "it imports ", what),
+                               plugunknown(port, mod)));
             plugdrop(p);
             return 0;
-        }
-        PlugAbi *a = &plugabi[k];
-        if (port.type.kind!=SWASHM_EXTERN_FUNC ||
+        } else if (port.type.kind!=SWASHM_EXTERN_FUNC ||
                 !plugsig(port.type.sig, a->params, a->nparams, a->result)) {
             plugfail(p, concat(&scratch, concat(&scratch, "it imports ", what),
                                " with the wrong type"));
@@ -2702,7 +3326,8 @@ static b32 plugload(Plugin *p, Arena scratch)
             plugdrop(p);
             return 0;
         }
-        p->abi[i] = k;
+        p->abi[i] = a;
+        p->useswasi     |= mod != "prospero";
         p->usesfiles    |= startswith(name, "fs_");
         p->usessleep    |= name == "sleep";
         p->usesnet      |= name == "http_open";
@@ -2711,13 +3336,15 @@ static b32 plugload(Plugin *p, Arena scratch)
     }
 
     // Its handlers of the right types
-    i32 codecs = 0;  // of the search's two
+    i32 codecs   = 0;  // of the search's two
+    i32 handlers = 0;  // prospero_*
     for (i32 j = 0; j < countof(plugexports); j++) {
         PlugExport *x  = &plugexports[j];
         iz          at = swashm_exportindex(p->module, {x->name.data, x->name.len});
         if (at < 0) {
             continue;
         }
+        handlers += startswith(x->name, "prospero_");
         swashm_Port port = swashm_exportinfo(p->module, at);
         if (port.type.kind!=SWASHM_EXTERN_FUNC ||
                 !plugsig(port.type.sig, x->params, x->nparams, x->result)) {
@@ -2735,6 +3362,19 @@ static b32 plugload(Plugin *p, Arena scratch)
         codecs += x->name=="prospero_search_encode" || x->name=="prospero_search_decode";
     }
     p->hassearch = codecs == 2;
+    Str start = "_start";
+    Str init  = "_initialize";
+    if (swashm_exportindex(p->module, {start.data, start.len}) >= 0 &&
+            swashm_exportindex(p->module, {init.data, init.len}) < 0) {
+        pluglog(p, PLOG_HOST, "it exports _start and no _initialize: a WASI command, "
+                              "whose runtime and constructors don't start here; build "
+                              "a reactor (C: -mexec-model=reactor, Go: -buildmode=c-shared, "
+                              "Rust: --crate-type cdylib)");
+    }
+    if (!handlers) {
+        pluglog(p, PLOG_HOST, "it exports none of Prospero's handlers, such as "
+                              "prospero_init, so it does nothing");
+    }
     if (codecs == 1) {
         pluglog(p, PLOG_HOST, "it exports only one of prospero_search_encode and "
                               "prospero_search_decode, so its searches don't work");
@@ -2773,10 +3413,11 @@ static b32 plugtakes(Plugin *p, Str tool)
     return 0;
 }
 
-// Whether it judges a tool's calls now: loaded, as it takes them.
+// Whether it judges a tool's calls now: loaded, as it takes them, or
+// delivered and fetched, as its offer says it will.
 static b32 plugwants(Plugin *p, Str tool)
 {
-    return p->state==PLUGIN_ON && plugtakes(p, tool);
+    return (p->state==PLUGIN_ON || p->state==PLUGIN_FETCHING) && plugtakes(p, tool);
 }
 
 // Whether a tool's calls are its to judge, working or not: one that
@@ -2785,10 +3426,34 @@ static b32 plugwants(Plugin *p, Str tool)
 static b32 plugjudges(Plugin *p, Str tool)
 {
     switch (p->state) {
-    case PLUGIN_ON:     return plugtakes(p, tool);
-    case PLUGIN_FAILED: return p->module ? plugtakes(p, tool) : 1;
+    case PLUGIN_ON:       return plugtakes(p, tool);
+    case PLUGIN_FETCHING: return plugtakes(p, tool);
+    case PLUGIN_FAILED:   return p->module ? plugtakes(p, tool) : 1;
     }
     return 0;
+}
+
+// A delivered plugin whose module is being fetched: its calls wait, as
+// its offer says which it takes, until it loads (plugfetched) or their
+// deadlines pass. Its log says from where.
+static void plugfetching(Plugin *p, Arena scratch)
+{
+    plugdrop(p);
+    p->state    = PLUGIN_FETCHING;
+    p->problem  = {};
+    p->alltools = 1;
+    p->recmask  = 0;
+    for (i32 k = 1; k < EV_COUNT; k++) {
+        p->recmask |= (u64)evinfo[k].durable << k;
+    }
+    if (p->conf.manifest.data) {
+        plugmanifestin(p, &p->perm, scratch, p->conf.manifest);
+    }
+    p->hasjudge  = p->conf.judge;
+    p->hasrecord = p->conf.observe;
+    p->hastool   = p->toolnames.len > 0;  // as offered, until it loads
+    p->recmask   = p->hasrecord ? p->recmask : 0;
+    pluglogf(p, PLOG_HOST, "fetching its module from ", p->conf.from);
 }
 
 
@@ -2842,6 +3507,7 @@ static void plugwaitgiveup(PlugSlot *s);
 static void plugdiscard(PlugSlot *s)
 {
     Plugin *p = s->p;
+    plugstdioflush(s);
     plugwaitgiveup(s);
     plughttpend(s);
     s->wait     = {};
@@ -2898,6 +3564,7 @@ static void plugdrop(Plugin *p)
     p->usesnet    = 0;
     p->usesagentfs  = 0;
     p->usesagentweb = 0;
+    p->useswasi   = 0;
     p->storebytes = 0;
 }
 
@@ -3004,6 +3671,7 @@ static PlugRun plugafter(PlugSlot *s, Arena *a, swashm_Result r, i64 given)
     s->callfuel += used;
     s->need      = r.need;
     if (r.status == SWASHM_OK) {
+        plugstdioflush(s);
         out.status = 1;
         return out;
     } else if (r.status==SWASHM_YIELDED && r.resumable && s->phase!=PH_FINI) {
@@ -3013,6 +3681,7 @@ static PlugRun plugafter(PlugSlot *s, Arena *a, swashm_Result r, i64 given)
         if (left>0 && left>=r.need) {
             return out;  // more at the next step
         }
+        plugstdioflush(s);
         out.status = -1;
         if (s->cancel) {
             out.why = "it didn't return once cancelled";
@@ -3027,7 +3696,16 @@ static PlugRun plugafter(PlugSlot *s, Arena *a, swashm_Result r, i64 given)
         out.why = finish(&b);
         return out;
     }
+    plugstdioflush(s);
     out.status = -1;
+    if (s->exited) {
+        Buf b(a, 64);
+        print(&b, "it exited, with code ");
+        print(&b, (i64)s->exitcode);
+        print(&b, " (WASI proc_exit)");
+        out.why = finish(&b);
+        return out;
+    }
     Buf b(a, 128 + r.message.len);
     print(&b, r.status==SWASHM_TRAP ? Str("it trapped: ")
               : r.status==SWASHM_OOM ? Str("it ran out of memory: ")
@@ -3068,6 +3746,8 @@ static void plugbegin(PlugSlot *s, i64 budget, i64 deadline)
     s->late       = 0;
     s->wait       = {};
     s->result     = {};
+    s->exited     = 0;
+    s->exitcode   = 0;
 }
 
 static PlugRun plugcall(PlugSlot *s, Arena *a, Str name, b32 arg, i64 budget, i64 deadline)
@@ -3134,7 +3814,7 @@ static Str pluginitinput(PlugSlot *s, Arena *a)
     putkey(&w, "secrets");
     putarray(&w);
     for (iz i = 0; i < p->conf.secretnames.len; i++) {
-        if (p->conf.secretvalues[i].len) {
+        if (p->conf.secretset>>i & 1) {
             putstr(&w, p->conf.secretnames[i]);
         }
     }
@@ -3246,8 +3926,9 @@ static void plugflush(Plugin *p, Str why, PlugDone *done, void *ctx)
 // The instance failed: discarded, with why logged, and its trace.
 static void plugcrash(PlugSlot *s, Arena scratch, Str why)
 {
+    plugstdioflush(s);
     pluglog(s->p, PLOG_HOST, why);
-    if (s->inst) {
+    if (s->inst && !s->exited) {
         plugtrace(s, scratch);
     }
     plugdiscard(s);
@@ -3380,7 +4061,8 @@ static void plugforget(Plugin *p, Str who, i64 serial)
 // Whether it takes a record of this kind now.
 static b32 plugtakesrec(Plugin *p, i32 ev)
 {
-    return p->state==PLUGIN_ON && ev>0 && ev<EV_COUNT && (p->recmask>>ev & 1);
+    b32 on = p->state==PLUGIN_ON || p->state==PLUGIN_FETCHING;
+    return on && ev>0 && ev<EV_COUNT && (p->recmask>>ev & 1);
 }
 
 // Whether it begins its next record: there is one, and no successor is
@@ -3502,7 +4184,16 @@ static i64 plugcalldue(PlugSlot *s)
 // queued, and an idle worker's time to go; else -1.
 static i64 plugdue(Plugin *p)
 {
-    if (p->state != PLUGIN_ON) {
+    if (p->state == PLUGIN_FETCHING) {
+        i64 due = -1;
+        for (PlugJob *j = p->head; j; j = j->next) {
+            due = j->deadline ? plugsooner(due, j->deadline) : due;
+        }
+        for (PlugJob *j = p->thead; j; j = j->next) {
+            due = j->deadline ? plugsooner(due, j->deadline) : due;
+        }
+        return due;
+    } else if (p->state != PLUGIN_ON) {
         b32 any = p->head || p->thead || p->rcount;
         for (i32 i = 0; i < PLUG_SLOTS; i++) {
             any |= p->slots[i].job || (i && p->slots[i].inst);
@@ -3612,7 +4303,7 @@ static PlugRun plugstart(PlugSlot *s, Arena *scratch, i64 now)
     }
     Slice<swashm_Extern> imps = {};
     for (iz i = 0; i < p->nimports; i++) {
-        PlugAbi         *a  = &plugabi[p->abi[i]];
+        PlugAbi         *a  = p->abi[i];
         swashm_Type      rt = a->result;
         swashm_FuncType *ft = swashm_newfunctype(s->inst->store, a->params,
                                                  a->nparams, &rt, rt ? 1 : 0);
@@ -3914,7 +4605,8 @@ static void plugfini(PlugSlot *s, Arena scratch);
 // calls running go on to their ends, and none begins.
 static void plugstepx(Plugin *p, Arena scratch, i64 now, b32 drain, PlugDone *done, void *ctx)
 {
-    if (p->state != PLUGIN_ON) {
+    b32 fetching = p->state == PLUGIN_FETCHING;
+    if (p->state!=PLUGIN_ON && !fetching) {
         plugflush(p, p->problem.len ? p->problem : Str("the plugin is off"), done, ctx);
         plugrecdrop(p);
         for (i32 i = 1; i < PLUG_SLOTS; i++) {
@@ -3933,7 +4625,9 @@ static void plugstepx(Plugin *p, Arena scratch, i64 now, b32 drain, PlugDone *do
         *pp = j->next;
         p->njobs--;
         plugretail(p);
-        PlugResult r = plugfailure("it didn't answer in time: calls before it held it");
+        PlugResult r = plugfailure(fetching
+            ? concat(&scratch, "its module didn't come in time from ", p->conf.from)
+            : Str("it didn't answer in time: calls before it held it"));
         r.late = 1;
         plugfinish(p, j, &r, done, ctx);
     }
@@ -3949,10 +4643,14 @@ static void plugstepx(Plugin *p, Arena scratch, i64 now, b32 drain, PlugDone *do
         for (PlugJob *t = p->thead; t; t = t->next) {
             p->ttail = t;
         }
-        PlugResult r = plugfailure("it didn't start in time: its other tool calls held "
-                                   "its workers");
+        PlugResult r = plugfailure(fetching
+            ? concat(&scratch, "its module didn't come in time from ", p->conf.from)
+            : Str("it didn't start in time: its other tool calls held its workers"));
         r.late = 1;
         plugfinish(p, j, &r, done, ctx);
+    }
+    if (fetching) {
+        return;  // the rest wait for the module
     }
     for (i32 i = 1; i < PLUG_SLOTS; i++) {
         PlugSlot *w = &p->slots[i];
@@ -4088,14 +4786,22 @@ static void plugconfigure(Plugin *p, Arena scratch, PlugConf *c)
         p->conf.hosts = push(&p->perm, p->conf.hosts, clone(&p->perm, c->hosts[i]));
     }
     p->conf.secrethold = 0;
+    p->conf.secretset  = 0;
     for (iz i = 0; i<c->secretnames.len && i<PLUG_SECRETS; i++) {
         Str v = i<c->secretvalues.len ? c->secretvalues[i] : Str{};
         p->conf.secretnames  = push(&p->perm, p->conf.secretnames, clone(&p->perm, c->secretnames[i]));
         p->conf.secretvalues = push(&p->perm, p->conf.secretvalues, clone(&p->perm, v));
+        p->conf.secretset   |= (u32)(v.len>0 || (c->secretset>>i & 1)) << i;
         iz most = 3*v.len - 1;  // percent-encoded, at most
         p->conf.secrethold = v.len>=WEB_SECRETMIN && most>p->conf.secrethold
                            ? most : p->conf.secrethold;
     }
+    p->conf.sha      = clone(&p->perm, c->sha);
+    p->conf.from     = clone(&p->perm, c->from);
+    p->conf.manifest = c->manifest.data ? clone(&p->perm, c->manifest) : Str{};
+    p->conf.judge    = c->judge;
+    p->conf.observe  = c->observe;
+    p->conf.net      = c->net;
     p->conf.fuel    = c->fuel>0 ? c->fuel : 1;
     p->conf.timeout = c->timeout>0 ? c->timeout : 1;
     p->conf.tooltimeout = c->tooltimeout>0 ? c->tooltimeout : 120*(i64)PLUG_TICKS;
@@ -4197,6 +4903,35 @@ static void plugtry(Plugin *p, Arena scratch, PlugConf *c)
     pluglog(p, PLOG_HOST, "a new module or settings: loading them, while "
                           "the previous ones go on judging");
     plugload(s, scratch);
+}
+
+// A delivered plugin's module fetched: loaded in place of the wait, the
+// calls waiting kept for it, but judgments it turns out not to make,
+// which pass, and records it doesn't take, which go. One that doesn't
+// load fails them all at its next step, as its problem says.
+static b32 plugfetched(Plugin *p, Arena scratch, PlugDone *done, void *ctx)
+{
+    if (!plugload(p, scratch)) {
+        return 0;
+    }
+    for (PlugJob **pp = &p->head; *pp;) {
+        PlugJob *j = *pp;
+        if (j->kind!=PJ_JUDGE || p->hasjudge) {
+            pp = &j->next;
+            continue;
+        }
+        *pp = j->next;
+        p->njobs--;
+        plugretail(p);
+        PlugResult r = {};
+        r.verdict = PLUG_PASS;
+        plugfinish(p, j, &r, done, ctx);
+    }
+    if (!p->hasrecord) {
+        p->rcount = p->rfirst = 0;  // never its: not dropped
+        p->rtail  = 0;
+    }
+    return 1;
 }
 
 // When p's successor next needs a step: as plugdue, and once it is
@@ -4340,9 +5075,13 @@ static void putplugin(JsonOut *w, Plugin *p, i64 since)
     putstrkey(w, "path", p->conf.path);
     putstrkey(w, "state", plugstates[p->state]);
     putstrkey(w, "problem", p->problem);
+    if (p->conf.from.len) {
+        putstrkey(w, "from", p->conf.from);  // delivered by that computer
+    }
     putintkey(w, "ready", p->slots[0].ready);
     putkey(w, "tool_calls");
-    if (p->state==PLUGIN_ON && (!p->alltools || !p->hasjudge)) {
+    b32 known = p->state==PLUGIN_ON || p->state==PLUGIN_FETCHING;
+    if (known && (!p->alltools || !p->hasjudge)) {
         putarray(w);
         for (iz i = 0; p->hasjudge && i<p->tools.len; i++) {
             putstr(w, p->tools[i]);
@@ -4392,7 +5131,7 @@ static void putplugin(JsonOut *w, Plugin *p, i64 since)
     putkey(w, "secrets");
     putarray(w);
     for (iz i = 0; i < p->conf.secretnames.len; i++) {
-        if (p->conf.secretvalues[i].len) {
+        if (p->conf.secretset>>i & 1) {
             putstr(w, p->conf.secretnames[i]);
         }
     }
@@ -4413,6 +5152,9 @@ static void putplugin(JsonOut *w, Plugin *p, i64 since)
     }
     if (p->usesagentweb) {
         putstr(w, "agent_web");
+    }
+    if (p->useswasi) {
+        putstr(w, "wasi");
     }
     putend(w);
     putkey(w, "records");

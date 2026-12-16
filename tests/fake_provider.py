@@ -7936,6 +7936,7 @@ def sc_plugin_finiwait(model, n, req):
 
 
 sc_plugin_tool = sc_command_calls
+sc_plugin_wasi = sc_command_calls
 sc_plugin_tool_http = sc_command_calls
 sc_plugin_tool_cancel = sc_command_calls
 sc_plugin_tool_timeout = sc_command_calls

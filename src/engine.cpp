@@ -685,6 +685,28 @@ struct SkillFetch {
     Str         args;     // the tool's arguments
 };
 
+// A fetch of a delivered plugin's module (relay://plugin/NAME/SHA) from
+// the computer delivering it, kept by its hash: see "Delivered plugins".
+struct PlugFetch {
+    PlugFetch  *next;
+    Region     *mem;
+    Arena       arena;    // the body's, emptied for each try
+    Arena       rest;     //   from what is left after the fields
+    Str         name;
+    Str         sha;
+    Str         from;     // the computer's name
+    Str         path;     // where it's kept
+    i64         peer;
+    i64         size;     // as offered
+    EHttp      *http;
+    u64         hid;      // its records'
+    i32         status;
+    Buf         body;
+    b32         over;     // the body passed its size: cancelled
+    b32         retried;  // once, after the computer's connection broke
+    i64         by;       // its deadline, in ticks
+};
+
 // The copy of a relayed skill that a session's last fetch of it made.
 struct SkillCopy {
     Str name;
@@ -1338,6 +1360,8 @@ struct Engine {
     struct BlForget *freeblf;
     Relay      *relay;    // offers, relayed calls, and those served (relay.cpp)
     SkillFetch *skillfetches;  // relayed skills being fetched
+    PlugFetch  *plugfetches;   // and delivered plugins' modules
+    b32         plugrefetch;   // one failed: tried again at the next offer
     Terms      *terms;    // terminals' shells (ptyhost.cpp)
     b32         gui;      // the GUI's own engine, in its process
     Slice<Str>  distros;  // the WSL distros installed, as last listed
@@ -6331,8 +6355,12 @@ static b32 cfgsame(Session *s, Str a, Str b)
     return s->te.windows ? equalfold(a, b) : a==b;
 }
 
+static Str plugcache(Engine *, Arena *);
+static void plugprune(Engine *, Arena);
+
 // Whether a path is one of the configuration's files, or in the plugins
-// folder, whose modules are configuration too, set up or not.
+// folder, whose modules are configuration too, set up or not, or among
+// the modules delivered to this engine.
 static b32 cfgfile(Session *s, Arena scratch, Str path)
 {
     Config *c = s->e->cfg;
@@ -6341,6 +6369,8 @@ static b32 cfgfile(Session *s, Arena scratch, Str path)
     }
     Str real = cfgreal(s, &scratch, path);
     if (c->plugdir.len && within(cfgreal(s, &scratch, c->plugdir), real, s->te.windows)) {
+        return 1;
+    } else if (within(cfgreal(s, &scratch, plugcache(s->e, &scratch)), real, s->te.windows)) {
         return 1;
     }
     for (iz i = 0; i < c->watch.len; i++) {
@@ -8734,6 +8764,9 @@ static Str shellguardfile(Session *s, Arena *a)
     }
     if (c && c->path.len && c->plugdir.len) {
         bg.configdirs = push(&t, bg.configdirs, cfgreal(s, &t, c->plugdir));
+    }
+    if (c && c->path.len) {
+        bg.configdirs = push(&t, bg.configdirs, cfgreal(s, &t, plugcache(e, &t)));
     }
     for (iz i = 0; c && i < c->keys.len; i++) {
         Str real = realpathof(os, &t, c->keys[i], win);
@@ -19627,12 +19660,309 @@ static void plugclear(Session *s)
     s->plugwait    = 0;
 }
 
-// A plugin's settings, as [plugin NAME] has them.
+// Delivered plugins
+//
+// A thin engine runs the plugins its computers deliver (relay.cpp) as
+// its own, but that its folder grants none, their modules come by fetch,
+// kept by their hashes in plugins/delivered of the state directory
+// (plugcache), and their requests go through the computer that
+// delivered them, which fills their secrets, which never come here.
+
+// Where delivered modules are kept.
+enum : i64 { PLUG_KEEPMS = (i64)24*60*60*1000 };  // a kept module's grace
+
+static Str plugcache(Engine *e, Arena *a)
+{
+    return join(a, join(a, e->statedir, "plugins"), "delivered");
+}
+
+// A delivered plugin's settings, as its offer has them: no folders
+// granted, its secrets by name alone, set or not there, and its folder
+// and log apart from those of an own plugin of its name, and of another
+// computer's.
+static PlugConf plugreadgift(Engine *e, Arena *a, CfgPlug *cp)
+{
+    CfgGift *g = cp->gift;
+    PlugConf r = {};
+    r.path   = g->path;
+    r.config = g->config.len ? g->config : Str("{}");
+    Str id    = concat(a, concat(a, mcpident(a, g->name), "@"), mcpident(a, g->from));
+    Str plugs = join(a, e->statedir, "plugins");
+    Str dir   = join(a, join(a, plugs, "data"), id);
+    Str logs  = join(a, plugs, "logs");
+    os_mkdirs(e->os, *a, dir);
+    os_mkdirs(e->os, *a, logs);
+    r.datadir = dir;
+    r.logpath = join(a, logs, concat(a, id, ".log"));
+    i64 most  = (i64)(sizeof(void *)==8 ? 4096 : 512) << 20;
+    r.fuel    = g->fuel;
+    r.timeout = g->timeout;
+    r.tooltimeout = g->tooltimeout;
+    r.memory  = g->memory<most ? g->memory : most;
+    r.hosts   = g->hosts;
+    for (iz i = 0; i < cp->settings.len; i++) {
+        if (cp->settings[i].type=="secret" && r.secretnames.len<PLUG_SECRETS) {
+            Str key = cuthead(cp->settings[i].key, 8);  // less setting.
+            b32 set = 0;
+            for (iz j = 0; j < g->secrets.len; j++) {
+                set |= g->secrets[j] == key;
+            }
+            r.secretset   |= (u32)set << r.secretnames.len;
+            r.secretnames  = push(a, r.secretnames, key);
+            r.secretvalues = push(a, r.secretvalues, Str{});
+        }
+    }
+    r.enabled  = 1;
+    r.sha      = g->sha;
+    r.from     = g->from;
+    r.manifest = g->manifest;
+    r.judge    = g->judge;
+    r.observe  = g->observe;
+    r.net      = g->net;
+    return r;
+}
+
+// Whether a delivered plugin's module is kept, as offered: one that a
+// plugin loaded from is, else its bytes are read and hashed, and kept
+// only if they are the ones offered.
+static b32 plugcached(Engine *e, Arena scratch, Plugin *p, PlugConf *c)
+{
+    if (p && p->module && p->conf.path==c->path) {
+        return 1;  // hashed as it loaded
+    }
+    Read rd = os_read(e->os, &scratch, c->path, PLUG_WASMMAX);
+    if (rd.err) {
+        return 0;
+    } else if (cfgsha256(&scratch, rd.data) == c->sha) {
+        return 1;
+    }
+    os_remove(e->os, scratch, c->path);  // not what it was: fetched again
+    return 0;
+}
+
+// Send the fetch's request: 1 if it went.
+static b32 plugfetchsend(Engine *e, PlugFetch *f, Arena scratch)
+{
+    HttpReq r = {};
+    r.method    = "GET";
+    r.url       = concat(&scratch, concat(&scratch, concat(&scratch, "relay://plugin/", f->name),
+                                          "/"), f->sha);
+    r.headers   = "Accept: application/wasm\r\n";
+    r.connectms = 15000;
+    r.maxbytes  = PLUG_GIFTMAX;
+    r.mbox      = e->in;
+    r.id        = f->hid = ++e->nextid;
+    f->status   = 0;
+    f->over     = 0;
+    f->arena    = f->rest;
+    f->body     = Buf(&f->arena, f->size + 1);
+    f->http     = ehttp(e, 0, &r, 0, 0, scratch, f->peer);
+    return !!f->http;
+}
+
+static void plugfetchfree(Engine *e, PlugFetch *f)
+{
+    for (PlugFetch **p = &e->plugfetches; *p; p = &(*p)->next) {
+        if (*p == f) {
+            *p = f->next;
+            break;
+        }
+    }
+    if (f->http) {
+        ehttpcancel(e, f->http);
+        ehttpfree(e, f->http);
+    }
+    os_release(e->os, f->mem);
+}
+
+// Fetch a delivered plugin's module, as its configuration c names it,
+// unless that fetch runs: one of another module of its name goes.
+static void plugfetchstart(Engine *e, Arena scratch, Str name, PlugConf *c, i64 peer, i64 size)
+{
+    for (PlugFetch *f = e->plugfetches; f; f = f->next) {
+        if (f->name == name) {
+            if (f->sha == c->sha) {
+                return;
+            }
+            plugfetchfree(e, f);
+            break;
+        }
+    }
+    Region *mem = size>=0 && size<=PLUG_GIFTMAX ? os_reserve(e->os, size + (1<<16)) : 0;
+    if (!mem) {
+        return;  // the plugin waits until its deadlines pass
+    }
+    Arena      a = newarena(mem);
+    PlugFetch *f = alloc<PlugFetch>(&a);
+    f->mem   = mem;
+    f->name  = clone(&a, name);
+    f->sha   = clone(&a, c->sha);
+    f->from  = clone(&a, c->from);
+    f->path  = clone(&a, c->path);
+    f->peer  = peer;
+    f->size  = size;
+    f->by    = os_ticks(e->os) + 2*e->minute;
+    f->rest  = a;
+    f->next  = e->plugfetches;
+    e->plugfetches = f;
+    if (!plugfetchsend(e, f, scratch)) {
+        f->http = 0;
+        f->by   = os_ticks(e->os);  // fails at the next pass
+    }
+}
+
+static void plugsync(Engine *, Arena);
+static Plugin *plugnamed(Engine *, Str);
+
+// A fetch ended: its module kept, and its plugin loaded from it, else
+// failed, to be tried again at the next offer.
+static void plugfetchend(Engine *e, PlugFetch *f, Arena scratch, i32 err, Str text)
+{
+    Str  why  = {};
+    Str  body = finish(&f->body);
+    if (err != HTTP_OK) {
+        why = text.len ? text : Str("the computer did not send it");
+    } else if (f->over || f->status!=200) {
+        why = f->over ? Str("it is larger than offered") : Str("the computer did not send it");
+    } else if (body.len!=f->size || !(cfgsha256(&scratch, body) == f->sha)) {
+        why = "the computer sent another module";
+    } else {
+        Str dir = plugcache(e, &scratch);
+        os_mkdirs(e->os, scratch, dir);
+        if (!os_write(e->os, scratch, f->path, body)) {
+            why = concat(&scratch, "it couldn't be kept: ", os_lasterr(e->os, &scratch));
+        }
+    }
+    Str name = clone(&scratch, f->name);
+    Str from = clone(&scratch, f->from);
+    Str sha  = clone(&scratch, f->sha);
+    plugfetchfree(e, f);
+    if (!why.len) {
+        plugsync(e, scratch);  // it loads, in place of its wait
+        return;
+    }
+    e->plugrefetch = 1;
+    Plugin *p = plugnamed(e, name);
+    if (p && p->conf.sha==sha && p->state==PLUGIN_FETCHING) {
+        Str problem = concat(&scratch, concat(&scratch, "its module couldn't be fetched from ",
+                                              from), concat(&scratch, ": ", why));
+        plugfail(p, problem);
+        p->sum = 0;  // tried again at the next sync
+    } else if (p) {
+        pluglogf(p, PLOG_HOST, "its new module couldn't be fetched from ", from, ": ", why);
+    }
+}
+
+static PlugFetch *plugfetchbyhttp(Engine *e, u64 id)
+{
+    for (PlugFetch *f = e->plugfetches; id && f; f = f->next) {
+        if (f->hid == id) {
+            return f;
+        }
+    }
+    return 0;
+}
+
+static void plugfetchrecord(Engine *e, PlugFetch *f, Arena scratch, Record r)
+{
+    switch (r.type) {
+    case HTTP_HEAD:
+        f->status = get32(r.data);
+        return;
+    case HTTP_BODY:
+        if (f->over) {
+            return;
+        } else if (f->body.len+r.data.len > f->size) {
+            f->over = 1;
+            ehttpcancel(e, f->http);  // ends with HTTP_ECANCEL
+            return;
+        }
+        print(&f->body, r.data);
+        return;
+    case HTTP_DONE: {
+        i32 err = get32(r.data);
+        ehttpfree(e, f->http);
+        f->http = 0;
+        if (err==HTTP_ELOST && !f->retried) {
+            // Once more, to the same computer, which may be back
+            f->retried = 1;
+            if (plugfetchsend(e, f, scratch)) {
+                return;
+            }
+        }
+        plugfetchend(e, f, scratch, f->over ? HTTP_OK : err, cuthead(r.data, 4));
+    } return;
+    }
+}
+
+// The next fetch's deadline, else I64MAX.
+static i64 plugfetchnext(Engine *e)
+{
+    i64 next = I64MAX;
+    for (PlugFetch *f = e->plugfetches; f; f = f->next) {
+        next = f->by<next ? f->by : next;
+    }
+    return next;
+}
+
+static void plugfetchtimeout(Engine *e, Arena scratch, i64 now)
+{
+    for (PlugFetch *f = e->plugfetches; f;) {
+        if (f->by <= now) {
+            plugfetchend(e, f, scratch, HTTP_ECONNECT, f->http
+                         ? Str("it did not come within 2 minutes")
+                         : Str("the fetch could not be made"));
+            f = e->plugfetches;  // the list changed
+        } else {
+            f = f->next;
+        }
+    }
+}
+
+// A delivered plugin's request, or the agent's read for a plugin, through
+// a connected computer (PlugNet): to the plugin's computer, else as the
+// session's web_fetch reads (relaysearcher), its records by its id.
+static void *plugrelayopen(void *ctx, HttpReq *r, Str sid, Arena scratch)
+{
+    Engine  *e  = (Engine *)ctx;
+    Session *s  = 0;
+    i64      to = 0;
+    Str      pre = "relay://plugin/";
+    if (startswith(r->url, pre)) {
+        CfgPlug *cp = cfgplug(e->cfg, cut(cuthead(r->url, pre.len), '/').head);
+        to = cp && cp->gift ? cp->gift->peer : 0;
+    } else {
+        for (Session *t = e->sessions; sid.len && !s && t; t = t->next) {
+            s = t->sid==sid ? t : 0;
+        }
+    }
+    r->mbox = e->in;
+    return ehttp(e, 0, r, s, 0, scratch, to, sid);
+}
+
+static void plugrelaystop(void *ctx, void *h)
+{
+    Engine *e = (Engine *)ctx;
+    ehttpcancel(e, (EHttp *)h);
+    ehttpfree(e, (EHttp *)h);
+}
+
+static void plugrelayfree(void *ctx, void *h)
+{
+    ehttpfree((Engine *)ctx, (EHttp *)h);
+}
+
+// A plugin's settings, as [plugin NAME] has them, or as a computer that
+// delivers it offers them.
 static PlugConf plugread(Engine *e, Arena *a, Str name)
 {
     Config  *c    = e->cfg;
     PlugConf r    = {};
     Str      home = c->ini ? c->ini->home : e->home;
+    CfgPlug *gift = cfgplug(c, name);
+    if (gift && gift->gift) {
+        return plugreadgift(e, a, gift);
+    }
     r.path = cfgplugmodule(a, home, c->path, cfgown(c, "plugin", name, "path"), name);
 
     Slice<CfgPair> set = cfgpairs(c, a, "plugin", name, "setting.");
@@ -19643,8 +19973,7 @@ static PlugConf plugread(Engine *e, Arena *a, Str name)
     // is unset there
     // A secret setting never: its value goes into the requests that
     // name it, and its name into init's secrets
-    CfgPlug *p = cfgplug(c, name);
-    p = p && !p->found ? p : 0;
+    CfgPlug *p = gift && cfgplugown(gift) ? gift : 0;
     for (iz i = 0; i < set.len; i++) {
         b32 dflt = 0;
         for (iz j = 0; !set[i].value.len && p && j < p->settings.len; j++) {
@@ -19660,10 +19989,13 @@ static PlugConf plugread(Engine *e, Arena *a, Str name)
         for (iz j = 0; j < set.len; j++) {
             have |= set[j].name==key && set[j].value.len;
         }
-        if (p->settings[i].type == "secret") {
+        if (p->settings[i].type=="secret" && r.secretnames.len<PLUG_SECRETS) {
+            Str v = cfgplugsecret(c, a, name, p->settings[i].key);
+            r.secretset   |= (u32)(v.len>0) << r.secretnames.len;
             r.secretnames  = push(a, r.secretnames, key);
-            r.secretvalues = push(a, r.secretvalues,
-                                  cfgplugsecret(c, a, name, p->settings[i].key));
+            r.secretvalues = push(a, r.secretvalues, v);
+        } else if (p->settings[i].type == "secret") {
+            // past the most it may have: never set
         } else if (!have && p->settings[i].dflt.len) {
             putstrkey(&w, key, p->settings[i].dflt);
         }
@@ -19705,10 +20037,11 @@ static PlugConf plugread(Engine *e, Arena *a, Str name)
     return r;
 }
 
-// What a plugin was loaded from: its settings, and its module's stamp.
+// What a plugin was loaded from: its settings, and its module's stamp,
+// or a delivered one's offer, whose module is named by its hash.
 static u64 plugsum(Engine *e, Arena scratch, PlugConf *c)
 {
-    Stat st = os_stat(e->os, scratch, c->path);
+    Stat st = c->sha.len ? Stat{} : os_stat(e->os, scratch, c->path);
     Buf  b(&scratch, 256 + c->config.len);
     print(&b, c->path);
     putbyte(&b, 0);
@@ -19734,7 +20067,11 @@ static u64 plugsum(Engine *e, Arena scratch, PlugConf *c)
         print(&b, c->secretnames[i]);
         putbyte(&b, '=');
         print(&b, c->secretvalues[i]);  // hashed, kept nowhere
+        print(&b, (i64)(c->secretset>>i & 1));
     }
+    putbyte(&b, 0);
+    print(&b, c->from);
+    print(&b, (i64)c->net);
     for (iz i = 0; i < c->read.len; i++) {
         putbyte(&b, 0);
         putbyte(&b, 'r');
@@ -19781,6 +20118,11 @@ static void plugsync(Engine *e, Arena scratch)
     Arena   t     = carve(&a, 1<<20);
     PlugCtx ctx   = {e, carve(&a, 1<<20)};  // plugdone's, apart from names and conf
     Slice<Str> names = cfgownnames(e->cfg, &a, "plugin");
+    for (iz i = 0; i < c->plugs.len; i++) {
+        if (c->plugs[i].gift) {
+            names = push(&a, names, c->plugs[i].name);  // after the own ones
+        }
+    }
     for (Plugin **pp = &e->plugins; *pp;) {
         Plugin *p    = *pp;
         b32     keep = 0;
@@ -19795,13 +20137,37 @@ static void plugsync(Engine *e, Arena scratch)
         *pp = p->next;
         plugfree(p);
     }
+    for (PlugFetch *f = e->plugfetches; f;) {
+        // One no longer offered, or of a module no longer offered, goes
+        CfgPlug *cp = cfgplug(c, f->name);
+        if (!cp || !cp->gift || !(cp->gift->sha == f->sha)) {
+            plugfetchfree(e, f);
+            f = e->plugfetches;
+        } else {
+            f = f->next;
+        }
+    }
     for (iz i = 0; i < names.len; i++) {
         Arena    b    = a;
+        CfgPlug *cp   = cfgplug(c, names[i]);
+        CfgGift *g    = cp ? cp->gift : 0;
         PlugConf conf = plugread(e, &b, names[i]);
         u64      sum  = plugsum(e, b, &conf);
         Plugin **pp   = &e->plugins;
         for (; *pp && (*pp)->name!=names[i]; pp = &(*pp)->next) {}
         Plugin  *p    = *pp;
+        b32      want = g && !g->problem.len && !plugcached(e, b, p, &conf);
+        if (want && p && p->state==PLUGIN_ON && p->module) {
+            // A new module offered: it goes on with the one it has until
+            // that one is here
+            plugfetchstart(e, b, names[i], &conf, g->peer, g->size);
+            continue;
+        } else if (!want && p && p->state==PLUGIN_FETCHING && p->sum==sum) {
+            // Its module is here: it loads in place of its wait, the calls
+            // waiting kept for it
+            plugfetched(p, b, plugdone, &ctx);
+            continue;
+        }
         if (!p) {
             p = *pp = plugnew(e->os, names[i]);
             p->fs  = &e->plugfs;
@@ -19829,10 +20195,51 @@ static void plugsync(Engine *e, Arena scratch)
             p->problem = {};
             pluglog(p, PLOG_HOST, "off: enabled = no");
             continue;
+        } else if (g && g->problem.len) {
+            pluglogf(p, PLOG_HOST, "delivered from ", g->from);
+            plugfail(p, concat(&b, concat(&b, g->from, " can't deliver it: "), g->problem));
+            continue;
+        } else if (want) {
+            plugfetching(p, b);
+            plugfetchstart(e, b, names[i], &conf, g->peer, g->size);
+            continue;
+        } else if (g) {
+            pluglogf(p, PLOG_HOST, "delivered from ", g->from);
         }
         plugload(p, b);
     }
+    plugprune(e, a);
     plugwalkend(e, scratch);
+}
+
+// Kept modules that no offer names, no plugin loaded from and no fetch
+// writes go, once a day old, and only while some computer offers: an
+// engine started anew keeps them for its computers' offers to name.
+static void plugprune(Engine *e, Arena scratch)
+{
+    Config *c = e->cfg;
+    if (!c->gifts.len) {
+        return;
+    }
+    Str dir = plugcache(e, &scratch);
+    i64 now = os_time(e->os);
+    for (Dirent *d = os_list(e->os, &scratch, dir); d; d = d->next) {
+        Arena t    = scratch;
+        Str   path = join(&t, dir, d->name);
+        b32   keep = d->isdir || now-d->mtime<PLUG_KEEPMS;
+        for (iz i = 0; !keep && i < c->gifts.len; i++) {
+            keep = c->gifts[i].path == path;
+        }
+        for (Plugin *p = e->plugins; !keep && p; p = p->next) {
+            keep = p->conf.path == path;
+        }
+        for (PlugFetch *f = e->plugfetches; !keep && f; f = f->next) {
+            keep = f->path == path;
+        }
+        if (!keep) {
+            os_remove(e->os, t, path);
+        }
+    }
 }
 
 static void plugwalkend(Engine *e, Arena scratch)
@@ -20511,11 +20918,6 @@ static void agentfetch(Session *s, PlugSlot *ps, Arena scratch)
                   : Str(" acts as your web_fetch, which your role leaves out."));
         agentrefuse(s, ps, finish(&b));
         return;
-    } else if (webfetchrelayed(e)) {
-        pluglog(ps->p, PLOG_HOST, "agent_http_open: this engine reads the web "
-                "through a connected computer, which plugins can't use yet");
-        plugagentdone(ps, PLUG_EIO, {});
-        return;
     }
 
     FetchVerdict v = fetchverdict(s, &scratch, q->url);
@@ -20530,7 +20932,7 @@ static void agentfetch(Session *s, PlugSlot *ps, Arena scratch)
         agentaskweb(s, ps, scratch, who, v.url, v.host);
         return;
     }
-    plugagentfetch(ps, scratch, v.url, webfetchheaders);
+    plugagentfetch(ps, scratch, v.url, webfetchheaders, webfetchrelayed(e));
 }
 
 // Serve the requests for the agent that p's calls made, and those of
@@ -33438,6 +33840,11 @@ static void onrecord(Engine *e, Arena scratch, Record r)
             skillfetchrecord(e, sf, scratch, r);
             return;
         }
+        PlugFetch *pf = plugfetchbyhttp(e, r.id);
+        if (pf) {
+            plugfetchrecord(e, pf, scratch, r);
+            return;
+        }
     }
     Session *s = sessionbyid(e, r.id, proc);
     if (!s) {
@@ -33683,6 +34090,7 @@ static void enginethread(void *arg)
         next = relaynext(e, now)<next ? relaynext(e, now) : next;
         next = termnext(e, now)<next ? termnext(e, now) : next;
         next = skillfetchnext(e)<next ? skillfetchnext(e) : next;
+        next = plugfetchnext(e)<next ? plugfetchnext(e) : next;
         next = e->fs && fsnext(e->fs)<next ? fsnext(e->fs) : next;
         next = e->plugfs.pool && fsnext(e->plugfs.pool)<next ? fsnext(e->plugfs.pool) : next;
         next = e->nfslost && now+20*MS<next ? now+20*MS : next;  // fsresend
@@ -33736,6 +34144,9 @@ static void enginethread(void *arg)
         termtick(e, newarena(e->scratch));
         if (skillfetchnext(e) <= now) {
             skillfetchtimeout(e, newarena(e->scratch), now);
+        }
+        if (plugfetchnext(e) <= now) {
+            plugfetchtimeout(e, newarena(e->scratch), now);
         }
         if (e->fs && fsnext(e->fs)<=now) {
             fstick(e->fs, newarena(e->scratch), now);
@@ -33853,6 +34264,10 @@ static Engine *newengine(Os *os, Arena *perm, Config *cfg, Str statedir,
     e->plugfs.perm = &e->perm;
     e->plugnet.mbox = e->in;
     e->plugnet.test = os_getenv(os, &e->perm, "PROSPERO_TEST_WEB");
+    e->plugnet.ctx   = e;
+    e->plugnet.relay = plugrelayopen;
+    e->plugnet.stop  = plugrelaystop;
+    e->plugnet.free  = plugrelayfree;
     e->relay    = newrelay(os, &e->perm);
     e->terms    = newterms(&e->perm);
     Str exe     = os_exepath(os, &e->perm);

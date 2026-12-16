@@ -1,7 +1,7 @@
 // Plugin tests: JSON Pointer, modules refused, verdicts, calls run in
 // slices, failures and deadlines, the log, and the status; waiting,
-// cancelling, files and their path rules, records, codecs, and requests
-// for the agent (plugin.cpp).
+// cancelling, files and their path rules, records, codecs, requests for
+// the agent, and WASI (plugin.cpp).
 // The modules are tests/plugins/*.wasm, built by tests/plugins/build.py.
 
 #ifdef __clang__
@@ -14,8 +14,26 @@ static u8 pt_testplug[] = {
 static u8 pt_nogrep[] = {
     #embed "../../tests/plugins/nogrep.wasm"
 };
-static u8 pt_wasi[] = {
-    #embed "../../tests/plugins/refused-wasi.wasm"
+static u8 pt_unstable[] = {
+    #embed "../../tests/plugins/refused-unstable.wasm"
+};
+static u8 pt_wasiname[] = {
+    #embed "../../tests/plugins/refused-wasiname.wasm"
+};
+static u8 pt_env[] = {
+    #embed "../../tests/plugins/refused-env.wasm"
+};
+static u8 pt_memory[] = {
+    #embed "../../tests/plugins/refused-memory.wasm"
+};
+static u8 pt_testwasi[] = {
+    #embed "../../tests/plugins/testwasi.wasm"
+};
+static u8 pt_libc[] = {
+    #embed "../../tests/plugins/libc.wasm"
+};
+static u8 pt_rust[] = {
+    #embed "../../tests/plugins/rust.wasm"
 };
 static u8 pt_testtool[] = {
     #embed "../../tests/plugins/testtool.wasm"
@@ -277,6 +295,208 @@ static Str ptfetch(Plugin *p, Arena *a, Arena scratch, PlugNet *net, Str args, i
         return "(no result)";
     }
     return seen.body.len ? seen.body : seen.reply;  // as the engine takes it
+}
+
+// A plugin as a computer delivers it to a thin engine, of wasm, offered
+// as judging (judge), its module still on its way (plugfetching).
+static Plugin *ptgift(Os *os, Arena scratch, Str wasm, Str config, b32 judge)
+{
+    Plugin  *p = plugnew(os, "x");
+    PlugConf c = {};
+    c.path        = "/p/d/x.wasm";
+    c.config      = config;
+    c.datadir     = ptpath(&scratch, "/p/x@box");
+    c.logpath     = "/p/x@box.log";
+    c.fuel        = 10000000;
+    c.timeout     = 10*PLUG_TICKS;
+    c.tooltimeout = 120*PLUG_TICKS;
+    c.memory      = (i64)256 << 20;
+    c.enabled     = 1;
+    c.sha         = cfgsha256(&scratch, wasm);
+    c.from        = "box";
+    c.judge       = judge;
+    plugconfigure(p, scratch, &c);
+    plugfetching(p, scratch);
+    return p;
+}
+
+// A delivered plugin whose module is on its way: the judgments its offer
+// says it makes wait for it, then are judged once it loads in place; one
+// past its deadline first is asked about, saying why; those of a module
+// that judges nothing pass; and a module other than the one offered
+// doesn't load, its waiting judgments then asked about.
+static void testplugfetching(Test *t)
+{
+    Arena  perm = t->perm;  // none of it kept past these tests
+    Arena *a    = &perm;
+    Arena  x    = carve(a, 4<<20);
+    Str    plug = {pt_testplug, countof(pt_testplug)};
+    Str    tool = {pt_testtool, countof(pt_testtool)};
+    Str    in   = ptjudge(a, "shell", "{\"command\":\"ls\"}", "/w");
+
+    {
+        Os     *os   = newos(a, 1<<20);
+        Plugin *p    = ptgift(os, x, plug, "{\"mode\":\"deny\"}", 1);
+        PtSeen  seen = {a};
+        expect(t, "fetching.state", ptstatus(a, p, "/state"), "\"fetching\"");
+        expect(t, "fetching.from", ptstatus(a, p, "/from"), "\"box\"");
+        expect(t, "fetching.wants", istr(a, plugwants(p, "shell")), "1");
+        plugsubmit(p, PJ_JUDGE, in, os->now + 5*PLUG_TICKS, "s1", 1);
+        expect(t, "fetching.due", istr(a, plugdue(p) - os->now), istr(a, 5*PLUG_TICKS));
+        plugstep(p, x, os_ticks(os), ptdone, &seen);
+        expect(t, "fetching.waits", istr(a, seen.n), "0");
+        os_write(os, x, "/p/d/x.wasm", plug);
+        expect(t, "fetching.loads", istr(a, plugfetched(p, x, ptdone, &seen)), "1");
+        ptrun(p, x, &seen);
+        expect(t, "fetching.judged", istr(a, seen.n), "1");
+        expect(t, "fetching.verdict", istr(a, seen.verdict), istr(a, PLUG_DENY));
+        expect(t, "fetching.on", ptstatus(a, p, "/state"), "\"on\"");
+        expect(t, "fetching.logkept", ptlogged(a, p, "fetching its module from box"), "1");
+        plugfree(p);
+    }
+
+    {
+        Os     *os   = newos(a, 1<<20);
+        Plugin *p    = ptgift(os, x, plug, "{\"mode\":\"deny\"}", 1);
+        PtSeen  seen = {a};
+        plugsubmit(p, PJ_JUDGE, in, os->now + PLUG_TICKS, "s1", 1);
+        os->now += 2*PLUG_TICKS;
+        plugstep(p, x, os_ticks(os), ptdone, &seen);
+        expect(t, "fetching.late", istr(a, seen.n), "1");
+        expect(t, "fetching.ask", istr(a, seen.verdict), istr(a, PLUG_ASK));
+        expect(t, "fetching.why", seen.why, "its module didn't come in time from box");
+        expect(t, "fetching.still", ptstatus(a, p, "/state"), "\"fetching\"");
+        expect(t, "fetching.idle", istr(a, plugdue(p)), "-1");
+        plugfree(p);
+    }
+
+    {
+        // Offered as judging, but its module exports no judge
+        Os     *os   = newos(a, 1<<20);
+        Plugin *p    = ptgift(os, x, tool, "{}", 1);
+        PtSeen  seen = {a};
+        plugsubmit(p, PJ_JUDGE, in, os->now + 5*PLUG_TICKS, "s1", 1);
+        os_write(os, x, "/p/d/x.wasm", tool);
+        plugfetched(p, x, ptdone, &seen);
+        expect(t, "fetching.pass", istr(a, seen.n), "1");
+        expect(t, "fetching.passes", istr(a, seen.verdict), istr(a, PLUG_PASS));
+        plugfree(p);
+    }
+
+    {
+        Os     *os   = newos(a, 1<<20);
+        Plugin *p    = ptgift(os, x, plug, "{}", 1);
+        PtSeen  seen = {a};
+        plugsubmit(p, PJ_JUDGE, in, os->now + 5*PLUG_TICKS, "s1", 1);
+        os_write(os, x, "/p/d/x.wasm", tool);  // not the one offered
+        expect(t, "fetching.other", istr(a, plugfetched(p, x, ptdone, &seen)), "0");
+        expect(t, "fetching.otherstate", ptstatus(a, p, "/state"), "\"failed\"");
+        expect(t, "fetching.otherwhy", ptstatus(a, p, "/problem"),
+               "\"its module isn't the one offered: /p/d/x.wasm\"");
+        plugstep(p, x, os_ticks(os), ptdone, &seen);
+        expect(t, "fetching.otherask", istr(a, seen.n==1 && seen.verdict==PLUG_ASK), "1");
+        plugfree(p);
+    }
+}
+
+// The engine's relay hook, in tests: each request kept, then answered by
+// the routes, as os_http would answer it.
+struct PtRelay {
+    Arena *a;
+    Os    *os;
+    i32    n;
+    Str    url;
+    Str    method;
+    Str    body;
+};
+
+static void *ptrelayopen(void *ctx, HttpReq *r, Str, Arena scratch)
+{
+    PtRelay *x = (PtRelay *)ctx;
+    x->n++;
+    x->url    = clone(x->a, r->url);
+    x->method = clone(x->a, r->method);
+    x->body   = clone(x->a, r->body);
+    return os_http(x->os, r, scratch);
+}
+
+static void ptrelaynone(void *, void *) {}
+
+// A delivered plugin's request goes through the computer that delivered
+// it (relay://plugin/NAME/http), its secret unfilled, as checked here
+// with what the offer grants, and its response is the computer's; on a
+// machine with no network, it is refused unsent.
+static void testplugrelay(Test *t)
+{
+    Arena  perm = t->perm;
+    Arena *a    = &perm;
+    Arena  x    = carve(a, 4<<20);
+    Str    tool = {pt_testtool, countof(pt_testtool)};
+    Str    args = "{\"url\":\"https://api.example.com/v1\",\"method\":\"POST\","
+                  "\"body\":\"hello\",\"header\":\"Bearer {{token}}\"}";
+    for (i32 net = 1; net >= 0; net--) {
+        Os     *os  = newos(a, 1<<20);
+        PtRelay rl  = {};
+        PlugNet pn  = {};
+        Str     names[] = {"token"};
+        Str     none[]  = {Str{}};
+        Str     hosts[] = {"api.example.com"};
+        Plugin *p   = plugnew(os, "x");
+        PlugConf c  = {};
+        c.path         = "/p/d/x.wasm";
+        c.config       = "{\"mode\":\"\"}";
+        c.datadir      = ptpath(&x, "/p/x@box");
+        c.logpath      = "/p/x@box.log";
+        c.fuel         = 10000000;
+        c.timeout      = 10*PLUG_TICKS;
+        c.tooltimeout  = 120*PLUG_TICKS;
+        c.memory       = (i64)256 << 20;
+        c.enabled      = 1;
+        c.hosts        = {hosts, 1, 1};
+        c.secretnames  = {names, 1, 1};
+        c.secretvalues = {none, 1, 1};
+        c.secretset    = 1;  // set there
+        c.sha          = cfgsha256(&x, tool);
+        c.from         = "box";
+        c.net          = net;
+        os_write(os, x, "/p/d/x.wasm", tool);
+        plugconfigure(p, x, &c);
+        plugload(p, x);
+        rl.a     = a;
+        rl.os    = os;
+        pn.mbox  = newmailbox(a, 1<<20, 0, 0);
+        pn.ctx   = &rl;
+        pn.relay = ptrelayopen;
+        pn.stop  = ptrelaynone;
+        pn.free  = ptrelaynone;
+        p->net   = &pn;
+        vroute(os, "relay://plugin/x/http", 200, "X-Echo: Bearer [secret]\r\n", "done there");
+        Str got = ptfetch(p, a, x, &pn, args, 1);
+        Str pre = concat(a, "relay.", net ? Str("net.") : Str("nonet."));
+        if (net) {
+            expect(t, concat(a, pre, "sent"), istr(a, rl.n), "1");
+            expect(t, concat(a, pre, "url"), rl.url, "relay://plugin/x/http");
+            expect(t, concat(a, pre, "method"), rl.method, "POST");
+            Cut     body = cut(rl.body, '\n');
+            JsonDoc d    = jsonparse(a, body.head);
+            Str     req  = jsonstr(jsonget(d.root, "request"));
+            JsonDoc q    = jsonparse(a, req);
+            expect(t, concat(a, pre, "requrl"), jsonstr(jsonget(q.root, "url")),
+                   "https://api.example.com/v1");
+            expect(t, concat(a, pre, "unfilled"),
+                   jsonstr(jsonget(jsonget(q.root, "headers"), "x-token")), "Bearer {{token}}");
+            expect(t, concat(a, pre, "body"), body.tail, "hello");
+            expect(t, concat(a, pre, "result"), got,
+                   "200\n{\"x-echo\":\"Bearer [secret]\"}\ndone there");
+        } else {
+            expect(t, concat(a, pre, "unsent"), istr(a, rl.n), "0");
+            expect(t, concat(a, pre, "result"), got, "error -4");
+            expect(t, concat(a, pre, "why"),
+                   ptlogged(a, p, "this machine has no network, so its plugins reach none"),
+                   "1");
+        }
+        plugfree(p);
+    }
 }
 
 // Tool calls: each in a worker, as many at once as there are workers,
@@ -724,11 +944,211 @@ static void testplugagent(Test *t)
     }
 }
 
+// The log in memory's lines since seq, not Prospero's own, a line each
+// as "LEVEL: TEXT".
+static Str ptlines(Arena *a, Plugin *p, i64 since)
+{
+    Buf b(a, 1024);
+    for (i64 s = since+1 > p->seq-PLUG_LINES+1 ? since+1 : p->seq-PLUG_LINES+1;
+         s <= p->seq; s++) {
+        PlugLine *l = &p->lines[s % PLUG_LINES];
+        if (l->level != PLOG_HOST) {
+            print(&b, b.len ? Str("\n") : Str{});
+            print(&b, ploglevels[l->level]);
+            print(&b, ": ");
+            print(&b, Str{l->text, l->len});
+        }
+    }
+    return finish(&b);
+}
+
+// The seq of the log's latest line containing text: 0 for none.
+static i64 ptlineseq(Plugin *p, Str text)
+{
+    for (i64 s = p->seq; s>0 && s>p->seq-PLUG_LINES; s--) {
+        PlugLine *l = &p->lines[s % PLUG_LINES];
+        if (find(Str{l->text, l->len}, text) >= 0) {
+            return s;
+        }
+    }
+    return 0;
+}
+
+// A tool call, run until it waits or ends: its reply, "failed: WHY", or
+// "(waiting)".
+static Str ptcall(Plugin *p, Arena *a, Arena scratch, PlugNet *net, Str tool, Str args)
+{
+    PtSeen seen = {a};
+    plugsubmit(p, PJ_TOOL, pttoolin(&scratch, tool, args), 0, "s1", 1);
+    ptrunnet(p, scratch, &seen, net);
+    return !seen.n      ? Str("(waiting)")
+         : seen.why.len ? concat(a, "failed: ", seen.why)
+         :                seen.reply;
+}
+
+// A tool call waiting, run on once ms have passed: its reply.
+static Str ptlater(Plugin *p, Arena *a, Arena scratch, PlugNet *net, i64 ms)
+{
+    PtSeen seen = {a};
+    p->os->now += ms * (PLUG_TICKS/1000);
+    ptrunnet(p, scratch, &seen, net);
+    return !seen.n      ? Str("(waiting)")
+         : seen.why.len ? concat(a, "failed: ", seen.why)
+         :                seen.reply;
+}
+
+// WASI: every preview 1 function links, a terminal's descriptors, the
+// lines written to 1 and 2 logged as they end, or as the call does,
+// clocks, sleeping in poll_oneoff, and an exit; and wasi-libc's and
+// Rust's std, as their plugins call them
+static void testplugwasi(Test *t)
+{
+    Arena  perm = t->perm;  // none of it kept past these tests
+    Arena *a    = &perm;
+    Arena  x    = carve(a, 4<<20);  // scratch, apart from results in a
+    i64    then = (i64)1765000000 * PLUG_TICKS;  // December 2025, as os_ticks
+    Str    year = "1765000000";
+
+    {
+        Os     *os  = newos(a, 1<<20);
+        PlugNet net = {};
+        os->now = then;
+        Plugin *p = pttool(os, a, x, &net, "", "", Str{pt_testwasi, countof(pt_testwasi)});
+        expect(t, "wasi.on", istr(a, p->state), istr(a, PLUGIN_ON));
+        expect(t, "wasi.imports", istr(a, p->nimports), "49");
+        expect(t, "wasi.uses", ptstatus(a, p, "/uses"), "[\"wasi\"]");
+
+        i64 since = p->seq;
+        expect(t, "wasi.print", ptcall(p, a, x, &net, "wasi", "{\"mode\":\"print\"}"),
+               "printed 19");
+        expect(t, "wasi.print.lines", ptlines(a, p, since),
+               "info: out one\n"
+               "warn: err two\n"
+               "warn: err three\n"
+               "warn: \n"
+               "info: out last, without its newline");
+
+        expect(t, "wasi.clocks", ptcall(p, a, x, &net, "wasi", "{\"mode\":\"clocks\"}"),
+               concat(a, "res 1000000 1000, cpu 28, monotonic ok, realtime ", year));
+        expect(t, "wasi.random", ptcall(p, a, x, &net, "wasi", "{\"mode\":\"random\"}"),
+               "random 16 bytes, not all zero");
+        expect(t, "wasi.args", ptcall(p, a, x, &net, "wasi", "{\"mode\":\"args\"}"),
+               "args 0 0, environ 0 0, get 0 0");
+        expect(t, "wasi.fds", ptcall(p, a, x, &net, "wasi", "{\"mode\":\"fds\"}"),
+               "fdstat0=0/2/134217730 fdstat1=0/2/134217792 fdstat2=0/2/134217792 "
+               "fdstat3=8 filestat2=0 filestat2type=2 filestat3=8 prestat3=8 "
+               "prestat0=8 prestatname3=8 read0=0 read0got=0 read1=8 write0=8 "
+               "write5=8 seek1=70 seek4=8 tell2=70 close1=0 close9=8 write1after=0 ");
+        expect(t, "wasi.nosys", ptcall(p, a, x, &net, "wasi", "{\"mode\":\"nosys\"}"),
+               "advise=52 advise8=8 allocate=52 datasync=52 setflags=52 setrights=52 "
+               "setsize=52 settimes=52 pread=52 pread7=8 pwrite=52 readdir=8 "
+               "renumber=52 sync=52 mkdir=52 pathstat=52 pathtimes=52 link=52 "
+               "open=52 readlink=52 rmdir=52 rename=52 symlink=52 unlink=52 "
+               "raise=52 yield=0 accept=52 recv=52 send=52 shutdown=52 ");
+        expect(t, "wasi.poll", ptcall(p, a, x, &net, "wasi", "{\"mode\":\"poll\"}"),
+               "3 events, result 0: 2 0 2 0, 3 0 1 1, 4 8 1 0; none: 28; a past "
+               "clock: 0 1");
+
+        // A sleep waits, as the sleep import does, and ends on time
+        Str slept = ptcall(p, a, x, &net, "wasi", "{\"mode\":\"sleep\",\"ms\":50}");
+        expect(t, "wasi.sleep.waits", slept, "(waiting)");
+        expect(t, "wasi.sleep.kind", istr(a, p->slots[1].wait.kind), istr(a, PW_SLEEP));
+        expect(t, "wasi.sleep.due", istr(a, plugdue(p) - os->now), istr(a, 50*PLUG_TICKS/1000));
+        expect(t, "wasi.sleep.early", ptlater(p, a, x, &net, 49), "(waiting)");
+        expect(t, "wasi.sleep.done", ptlater(p, a, x, &net, 1),
+               "slept 50, result 0, 1 events, userdata 42, error 0");
+
+        // An exit fails the call, its line logged first, with no trace
+        since = p->seq;
+        expect(t, "wasi.exit", ptcall(p, a, x, &net, "wasi", "{\"mode\":\"exit\"}"),
+               "failed: it exited, with code 3 (WASI proc_exit)");
+        expect(t, "wasi.exit.line", ptlines(a, p, since), "info: exiting");
+        i64 line = ptlineseq(p, "exiting");
+        i64 why  = ptlineseq(p, "it exited, with code 3");
+        expect(t, "wasi.exit.order", istr(a, line>0 && why>line), "1");
+        expect(t, "wasi.exit.notrace", ptlogged(a, p, "  at "), "0");
+        expect(t, "wasi.exit.worker", istr(a, p->slots[1].inst!=0), "0");
+        expect(t, "wasi.after", ptcall(p, a, x, &net, "wasi", "{\"mode\":\"random\"}"),
+               "random 16 bytes, not all zero");
+        plugfree(p);
+    }
+
+    // wasi-libc's printf, poll, clocks, malloc and exit
+    {
+        Os     *os  = newos(a, 1<<20);
+        PlugNet net = {};
+        os->now = then;
+        Plugin *p = pttool(os, a, x, &net, "", "", Str{pt_libc, countof(pt_libc)});
+        expect(t, "libc.on", concat(a, istr(a, p->state), p->problem), istr(a, PLUGIN_ON));
+        i64 since = p->seq;
+        expect(t, "libc.print", ptcall(p, a, x, &net, "libc", "{\"mode\":\"print\"}"),
+               "printed 101");
+        expect(t, "libc.print.lines", ptlines(a, p, since),
+               "info: libc: printf 100\n"
+               "info: libc: a line in two writes\n"
+               "warn: libc: to stderr, unbuffered");
+        expect(t, "libc.sleep", ptcall(p, a, x, &net, "libc", "{\"mode\":\"sleep\"}"),
+               "(waiting)");
+        expect(t, "libc.slept", ptlater(p, a, x, &net, 20), "slept 20 ms, 0");
+        expect(t, "libc.time", ptcall(p, a, x, &net, "libc", "{\"mode\":\"time\"}"),
+               concat(a, "time ", year));
+        expect(t, "libc.malloc", ptcall(p, a, x, &net, "libc", "{\"mode\":\"malloc\"}"),
+               "sum 3145728");
+        since = p->seq;
+        expect(t, "libc.exit", ptcall(p, a, x, &net, "libc", "{\"mode\":\"exit\"}"),
+               "failed: it exited, with code 4 (WASI proc_exit)");
+        expect(t, "libc.exit.flushed", ptlines(a, p, since),
+               "info: libc: exiting, without a newline");
+        plugfree(p);
+    }
+
+    // Rust's std: println! and eprintln!, sleep, the clocks, a HashMap's
+    // random keys, a panic, and an exit
+    {
+        Os     *os  = newos(a, 1<<20);
+        PlugNet net = {};
+        os->now = then;
+        Plugin *p = pttool(os, a, x, &net, "", "", Str{pt_rust, countof(pt_rust)});
+        expect(t, "rust.on", concat(a, istr(a, p->state), p->problem), istr(a, PLUGIN_ON));
+        i64 since = p->seq;
+        expect(t, "rust.print", ptcall(p, a, x, &net, "rust", "{\"mode\":\"print\"}"),
+               "printed");
+        expect(t, "rust.print.lines", ptlines(a, p, since),
+               "info: rust: println 1\n"
+               "warn: rust: eprintln, in pieces");
+        expect(t, "rust.sleep", ptcall(p, a, x, &net, "rust", "{\"mode\":\"sleep\"}"),
+               "(waiting)");
+        expect(t, "rust.slept", ptlater(p, a, x, &net, 20), "slept 20 ms");
+        expect(t, "rust.time", ptcall(p, a, x, &net, "rust", "{\"mode\":\"time\"}"),
+               concat(a, "time ", year));
+        expect(t, "rust.map", ptcall(p, a, x, &net, "rust", "{\"mode\":\"map\"}"),
+               "map 328350");
+        since = p->seq;
+        expect(t, "rust.panic", ptcall(p, a, x, &net, "rust", "{\"mode\":\"panic\"}"),
+               "failed: it trapped: unreachable");
+        expect(t, "rust.panic.said", ptlogged(a, p, "rust: panicking, as asked"), "1");
+        i64 said = ptlineseq(p, "rust: panicking, as asked");
+        i64 trap = ptlineseq(p, "it trapped: unreachable");
+        expect(t, "rust.panic.order", istr(a, said>since && trap>said), "1");
+        expect(t, "rust.panic.level",
+               istr(a, said ? p->lines[said % PLUG_LINES].level : -1), istr(a, PLOG_WARN));
+        expect(t, "rust.exit", ptcall(p, a, x, &net, "rust", "{\"mode\":\"exit\"}"),
+               "failed: it exited, with code 2 (WASI proc_exit)");
+        expect(t, "rust.exit.said", ptlogged(a, p, "rust: exiting"), "1");
+        expect(t, "rust.after", ptcall(p, a, x, &net, "rust", "{\"mode\":\"map\"}"),
+               "map 328350");
+        plugfree(p);
+    }
+}
+
 static void test_plugin(Test *t)
 {
     testplugunits(t);
     testplugtools(t);
     testplugagent(t);
+    testplugwasi(t);
+    testplugfetching(t);
+    testplugrelay(t);
     Arena  perm = t->perm;  // none of it kept past these tests
     Arena *a    = &perm;
     Arena  x    = carve(a, 2<<20);  // scratch, apart from results in a
@@ -774,9 +1194,47 @@ static void test_plugin(Test *t)
                istr(a, startswith(p->problem, "its module isn't valid WebAssembly")), "1");
         plugfree(p);
 
-        p = ptload(os, x, Str{pt_wasi, countof(pt_wasi)}, "{}");
-        expect(t, "load.wasi", p->problem, "it imports wasi_snapshot_preview1.fd_write "
-               "(WASI), which this version of Prospero doesn't provide yet");
+        static struct { Str name; u8 *wasm; iz len; Str want; } refused[] = {
+            {"load.unstable", pt_unstable, countof(pt_unstable),
+             "it imports wasi_unstable.fd_write, an older WASI's: build for wasm32-wasip1"},
+            {"load.wasiname", pt_wasiname, countof(pt_wasiname),
+             "it imports wasi_snapshot_preview1.fd_nosuch, which isn't one of WASI "
+             "preview 1's"},
+            {"load.env", pt_env, countof(pt_env),
+             "it imports env.compute, which its build left undefined: define it, or "
+             "link what defines it"},
+            {"load.memory", pt_memory, countof(pt_memory),
+             "it imports env.memory, which isn't a function: a plugin defines its own "
+             "memory, tables and globals"},
+        };
+        Os *own = newos(a, 1<<20);  // apart: its log handles are few
+        for (iz i = 0; i < countof(refused); i++) {
+            p = ptload(own, x, Str{refused[i].wasm, refused[i].len}, "{}");
+            expect(t, refused[i].name, p->problem, refused[i].want);
+            plugfree(p);
+        }
+        p = ptload(own, x, Str((u8 *)"\0asm\x0d\0\1\0\0\0\0\0", 12), "{}");
+        expect(t, "load.component", p->problem, "its module is a WebAssembly component "
+               "(WASI 0.2), which Prospero doesn't run: build a core module, for "
+               "wasm32-wasip1");
+        plugfree(p);
+
+        // A WASI command, exporting _start: loaded, with a hint
+        static u8 command[] = {
+            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+            0x01, 0x04, 0x01, 0x60, 0x00, 0x00,              // type () -> ()
+            0x03, 0x02, 0x01, 0x00,                          // a function of it
+            0x07, 0x0a, 0x01, 0x06, '_', 's', 't', 'a', 'r', 't', 0x00, 0x00,
+            0x0a, 0x04, 0x01, 0x02, 0x00, 0x0b,              // its body
+        };
+        p = ptload(own, x, Str{command, countof(command)}, "{}");
+        expect(t, "load.command", istr(a, p->state), istr(a, PLUGIN_ON));
+        expect(t, "load.command.hint", ptlogged(a, p, "it exports _start and no "
+               "_initialize: a WASI command, whose runtime and constructors don't start "
+               "here; build a reactor (C: -mexec-model=reactor, Go: -buildmode=c-shared, "
+               "Rust: --crate-type cdylib)"), "1");
+        expect(t, "load.command.none", ptlogged(a, p, "it exports none of Prospero's "
+               "handlers, such as prospero_init, so it does nothing"), "1");
         plugfree(p);
         p = ptload(os, x, Str{pt_wrongsig, countof(pt_wrongsig)}, "{}");
         expect(t, "load.wrongsig", p->problem, "it imports prospero.input with the wrong type");
@@ -844,6 +1302,7 @@ static void test_plugin(Test *t)
         plugsubmit(p, PJ_JUDGE, ptjudge(a, "read", "{}", "/w"), 0, "s1", 1);
         ptrun(p, x, &seen);
         expect(t, "initfail.state", istr(a, p->state), istr(a, PLUGIN_FAILED));
+        expect(t, "initfail.handlers", ptlogged(a, p, "none of Prospero's handlers"), "0");
         expect(t, "initfail.problem", p->problem,
                "its prospero_init declined: testplug declines, as asked");
         expect(t, "initfail.job", istr(a, seen.verdict), istr(a, PLUG_ASK));

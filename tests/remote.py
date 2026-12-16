@@ -2279,6 +2279,46 @@ def sc_relay_far_skill_b(model, n, req):
         yield from F.answer(model, f"Skill: {last}")
 
 
+FARPLUG = {"calls": []}
+
+
+def sc_relay_far_plugin(model, n, req):
+    """One subagent on y, which uses what x's plugins offer there."""
+    if F.step(req) == 0:
+        yield from F.tool(model, n, "task", {"description": "Plugin", "prompt": "Use them.",
+                                             "host": "y", "cwd": os.environ["FAR_WORK"],
+                                             "model": F.second(model)})
+    else:
+        yield from F.answer(model, "Parent heard: " + F.tool_results(req)[0])
+
+
+def sc_relay_far_plugin_b(model, n, req):
+    """FARPLUG's calls, one by one, then their results as JSON."""
+    k = F.step(req)
+    calls = FARPLUG["calls"]
+    if k < len(calls):
+        yield from F.tool(model, n, *calls[k])
+    else:
+        results = [str(m.get("content", "")) for m in req.get("messages", [])
+                   if m.get("role") == "tool"]
+        yield from F.answer(model, json.dumps(results))
+
+
+RELAYPLUG = {"calls": []}
+
+
+def sc_relay_plugin(model, n, req):
+    """RELAYPLUG's calls, one by one, then their results as JSON."""
+    k = F.step(req)
+    calls = RELAYPLUG["calls"]
+    if k < len(calls):
+        yield from F.tool(model, n, *calls[k])
+    else:
+        results = [str(m.get("content", "")) for m in req.get("messages", [])
+                   if m.get("role") == "tool"]
+        yield from F.answer(model, json.dumps(results))
+
+
 def sc_far_fallback(model, n, req):
     """No model given: the parent's own, which y has, runs it there."""
     if "# Subagent" in F.system_of(req):
@@ -2327,7 +2367,8 @@ def sc_far_ask_b(model, n, req):
 
 
 for _name in ("far_task", "far_task_b", "far_fallback", "far_sleep", "far_sleep_b",
-              "relay_far_skill", "relay_far_skill_b"):
+              "relay_far_skill", "relay_far_skill_b",
+              "relay_far_plugin", "relay_far_plugin_b", "relay_plugin"):
     fake_provider.SCENARIOS[_name] = globals()["sc_" + _name]
 for _name in ("far_cancel", "far_quit", "far_restart"):
     fake_provider.SCENARIOS[_name] = sc_far_sleep
@@ -2382,7 +2423,7 @@ class Far:
     engine of its own whose [remote y] reaches Y through a fake ssh."""
 
     def __init__(self, t, scenario, yenv=None, ypath=None, wsl=False, xenv=None,
-                 ex=False):
+                 ex=False, xextra=""):
         self.t = t
         self.model = t.model(scenario)
         y = Client(t)
@@ -2401,7 +2442,7 @@ class Far:
                     f"[endpoint fake]\nurl = {t.args.url}/\nfirst_byte_timeout = 5\n"
                     f"idle_timeout = 5\nprogress_timeout = 10\nconnect_timeout = 2\n"
                     f"{section}path = {ypath or t.prospero}\nstate = {t.state}\n"
-                    f"config = {t.config}\n")
+                    f"config = {t.config}\n{xextra}")
         FARHOST[0] = "Ubuntu" if wsl else "box" if ex else "y"
         env = dict(t.env, PROSPERO_TEST_SSH=prog, FAR_WORK=t.work, **(xenv or {}))
         if wsl:
@@ -2834,6 +2875,29 @@ def sc_ctr_task(model, n, req):
         yield from F.answer(model, "Heard: " + F.tool_results(req)[0])
 
 
+def sc_ctr_plugin(model, n, req):
+    """A subagent in a container of alpine, which has no network."""
+    if F.step(req) == 0:
+        yield from F.tool(model, n, "task", {"description": "Plugins", "prompt": "Use them.",
+                                             "image": "alpine", "model": F.second(model),
+                                             "cwd": os.environ["FAKECTR_WORK"]})
+    else:
+        yield from F.answer(model, "Heard: " + F.tool_results(req)[0])
+
+
+def sc_ctr_plugin_b(model, n, req):
+    """A request of a plugin's, then a search its other one judges."""
+    calls = [("tt_fetch", {"url": "https://plugin.test.example/ctr/echo"}),
+             ("shell", {"command": "grep -r needle ."})]
+    k = F.step(req)
+    if k < len(calls):
+        yield from F.tool(model, n, *calls[k])
+    else:
+        results = [str(m.get("content", "")) for m in req.get("messages", [])
+                   if m.get("role") == "tool"]
+        yield from F.answer(model, json.dumps(results))
+
+
 def sc_ctr_task_b(model, n, req):
     if F.step(req) == 0:
         yield from F.tool(model, n, "shell", {
@@ -2877,7 +2941,7 @@ def sc_ctr_sleep(model, n, req):
         yield from F.answer(model, "Heard: " + F.tool_results(req)[0][:200])
 
 
-for _name in ("ctr_task", "ctr_task_b", "ctr_ask", "ctr_ask_b"):
+for _name in ("ctr_task", "ctr_task_b", "ctr_ask", "ctr_ask_b", "ctr_plugin", "ctr_plugin_b"):
     fake_provider.SCENARIOS[_name] = globals()["sc_" + _name]
 fake_provider.SCENARIOS["ctr_real"] = sc_ctr_task
 fake_provider.SCENARIOS["ctr_real_b"] = sc_ctr_task_b
@@ -3192,6 +3256,38 @@ def ctr_network(t):
 
 
 @scenario
+def ctr_plugin(t):
+    """A subagent in a container with no network runs the plugins of its
+    parent's engine, delivered to it: one judges its search, refusing it;
+    the other's request goes nowhere, the container having no network."""
+    if os.name == "nt":
+        return "skip"
+    tt = os.path.join(PLUGINS, "testtool.wasm")
+    ng = os.path.join(PLUGINS, "nogrep.wasm")
+    with open(t.config, "a") as f:
+        f.write(f"[plugin tt]\npath = {tt}\nhosts = plugin.test.example\n"
+                f"[plugin nogrep]\npath = {ng}\nsetting.hint = Use the index there.\n")
+    b = Box(t, "ctr_plugin", env={"PROSPERO_TEST_WEB": t.args.url})
+    try:
+        sid = b.session()
+        end = b.x.wait(lambda r: r.get("ev") == "turn.end" and r.get("sid") == sid,
+                       60, "turn end")
+        t.check(end.get("why") == "done", f"turn end {end}")
+        te = [r for r in b.x.records if r.get("ev") == "tool.end" and r.get("sid") == sid]
+        text = report(te[0].get("text", "")) if te else ""
+        try:
+            results = json.loads(text)
+        except ValueError:
+            results = []
+        t.check(results == ["error -4", "Use the index there."], f"report {text!r}")
+        with fake_provider.STATE.lock:
+            sent = [w for w in fake_provider.STATE.web if "/ctr/" in w["path"]]
+        t.check(not sent, f"sent {sent}")
+    finally:
+        b.quit()
+
+
+@scenario
 def ctr_cancel(t):
     """Cancelled while its container is being made: the call ends at
     once, and the container is removed once made."""
@@ -3380,7 +3476,7 @@ def thinconfig(t, extra=""):
 
 
 def offer(t, model, machine="testbox", budget=None, name="fake", search=0, listed=(),
-          kind="openai", skills=(), fetch=0, warm=0, sandbox=None):
+          kind="openai", skills=(), fetch=0, warm=0, sandbox=None, plugins=None):
     ep = {"name": name, "kind": kind, "first_byte_timeout": "5",
           "idle_timeout": "5", "progress_timeout": "10", "models": list(listed)}
     if warm:
@@ -3394,7 +3490,22 @@ def offer(t, model, machine="testbox", budget=None, name="fake", search=0, liste
         o["skills"] = list(skills)
     if sandbox is not None:
         o["sandbox"] = sandbox
+    if plugins is not None:
+        o["plugins"] = plugins
     return o
+
+
+def plugoffer(name, module, config=None, secrets=(), hosts=(), net=1, judge=0, **kw):
+    """A plugin as relayofferput offers it, of tests/plugins/MODULE.wasm,
+    with its bytes."""
+    with open(os.path.join(PLUGINS, module + ".wasm"), "rb") as f:
+        data = f.read()
+    with open(os.path.join(PLUGINS, module + ".json"), encoding="utf-8") as f:
+        manifest = f.read()
+    o = {"name": name, "sha256": hashlib.sha256(data).hexdigest(), "size": len(data),
+         "manifest": manifest, "judge": judge, "observe": 0, "config": config or {},
+         "secrets": list(secrets), "hosts": list(hosts), "net": net, **kw}
+    return o, data
 
 
 def skillpkg(name, files, cut=False):
@@ -3552,6 +3663,9 @@ class Relayer:
         self.came = {}        # rid: when its last part came (monotonic)
         self.warms = []       # (head, body JSON) of each warm, as the window's
         self.warmgo = threading.Event()  # set: a warm's "prefill" ends
+        self.plugmods = {}    # name: a delivered plugin's module, as served
+        self.plugdelay = 0    # seconds before a module is sent
+        self.plughttp = []    # (head, body) of each plugin request
         threading.Thread(target=self.run, daemon=True).start()
 
     def send(self, obj):
@@ -3646,6 +3760,18 @@ class Relayer:
             self.send({"rid": rid, "body": base64.b64encode(pkg.encode()).decode()})
             self.send({"rid": rid, "done": {"err": "ok", "text": ""}})
             return
+        if head["path"].startswith("plugin/"):
+            self.plugin(rid, head, body)
+            return
+        if head["path"] == "fetch" and json.loads(body)["url"].endswith("/same"):
+            # A redirect on its own host, as the computer passes it on
+            url = json.loads(body)["url"]
+            self.send({"rid": rid, "head": {"status": 302, "headers":
+                                            f"Location: {url[:-4]}page\r\n"
+                                            "Content-Type: text/plain\r\n"}})
+            self.send({"rid": rid, "body": base64.b64encode(b"moved here").decode()})
+            self.send({"rid": rid, "done": {"err": "ok", "text": ""}})
+            return
         if head["path"] == "fetch":
             # As the computer's GET of the page would answer
             page = f"<html><title>Relayed</title><p>Read at {json.loads(body)['url']}</p></html>"
@@ -3680,6 +3806,33 @@ class Relayer:
                 self.send({"rid": rid, "done": {"err": "ok", "text": ""}})
         except OSError as e:
             self.send({"rid": rid, "done": {"err": "connect", "text": str(e)}})
+
+
+    def plugin(self, rid, head, body):
+        # plugin/NAME/SHA: the module whose hash it is, if served here;
+        # plugin/NAME/http: a request, answered with what it was
+        name, _, rest = head["path"][7:].partition("/")
+        if rest == "http":
+            with self.lock:
+                self.plughttp.append((head, body))
+            req = json.loads(body.split(b"\n", 1)[0])["request"]
+            text = f"{head['method']} {req}".encode()
+            self.send({"rid": rid, "head": {"status": 200,
+                                            "headers": "Content-Type: text/plain\r\n"}})
+            self.send({"rid": rid, "body": base64.b64encode(text).decode()})
+            self.send({"rid": rid, "done": {"err": "ok", "text": ""}})
+            return
+        data = self.plugmods.get(name)
+        time.sleep(self.plugdelay)
+        if data is None or hashlib.sha256(data).hexdigest() != rest or head["method"] != "GET":
+            self.send({"rid": rid, "done": {"err": "connect", "text": "no such module here"}})
+            return
+        self.send({"rid": rid, "head": {"status": 200,
+                                        "headers": "Content-Type: application/wasm\r\n"}})
+        for at in range(0, len(data), 48 << 10):
+            piece = data[at:at + (48 << 10)]
+            self.send({"rid": rid, "body": base64.b64encode(piece).decode()})
+        self.send({"rid": rid, "done": {"err": "ok", "text": ""}})
 
 
 def fnv(data):
@@ -5273,6 +5426,272 @@ def relay_far_skill(t):
         t.check("Skill: This skill is a copy of one from " in text, f"report {text!r}")
     finally:
         f.quit()
+
+
+PLUGINS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "plugins")
+TT_SECRET = "tt-secret-5e1f0a93"
+
+
+@scenario
+def relay_far_plugin(t):
+    """A subagent on a thin host runs the plugins of its parent's
+    computer: one's tools, whose requests that computer makes, the
+    secret filled in there and taken out of what comes back, a host not
+    granted refused; another's judgment, refusing a search. The modules
+    are kept there by their hashes, with no secret anywhere."""
+    thinconfig(t)
+    nonce = f"far{os.getpid()}"
+    base = f"https://plugin.test.example/{nonce}"
+    tt = os.path.join(PLUGINS, "testtool.wasm")
+    ng = os.path.join(PLUGINS, "nogrep.wasm")
+    FARPLUG["calls"] = [
+        ("tt_echo", {"text": "far"}),
+        ("tt_fetch", {"url": f"{base}/echo", "method": "POST", "body": "hello",
+                      "header": "Bearer {{token}}"}),
+        ("tt_fetch", {"url": f"https://other.example.org/{nonce}/echo"}),
+        ("shell", {"command": "grep -r needle ."}),
+    ]
+    xextra = (f"[plugin tt]\npath = {tt}\nsetting.token = env:TT_TOKEN\n"
+              f"hosts = plugin.test.example\n"
+              f"[plugin nogrep]\npath = {ng}\nsetting.hint = Use the index there.\n")
+    f = Far(t, "relay_far_plugin", xextra=xextra,
+            xenv={"PROSPERO_TEST_WEB": t.args.url, "TT_TOKEN": TT_SECRET})
+    try:
+        sid = f.parent()
+        end = f.ends(sid, timeout=60)
+        t.check(end.get("why") == "done", f"turn end {end}")
+        te = [r for r in f.x.records if r.get("ev") == "tool.end" and r.get("sid") == sid]
+        text = report(te[0].get("text", "")) if te else ""
+        try:
+            results = json.loads(text)
+        except ValueError:
+            results = []
+        t.check(len(results) == 4, f"report {text!r}")
+        if len(results) == 4:
+            t.check(results[0] == 'tt_echo worker: {"text": "far"}', f"echo {results[0]!r}")
+            status, head, body = (results[1].split("\n", 2) + ["", ""])[:3]
+            t.check(status == "200" and json.loads(head or "{}").get("x-echo-token") ==
+                    "Bearer [secret]" and body == "POST\nBearer [secret]\nhello",
+                    f"fetched {results[1]!r}")
+            t.check(results[2] == "error -4", f"not granted {results[2]!r}")
+            t.check(results[3] == "Use the index there.", f"judged {results[3]!r}")
+        with fake_provider.STATE.lock:
+            web = [w for w in fake_provider.STATE.web if nonce in w["path"]]
+        t.check([w["path"] for w in web] == [f"/web/plugin.test.example/{nonce}/echo"],
+                f"sent {[w['path'] for w in web]}")
+        if web:
+            hs = {k.lower(): v for k, v in web[0]["headers"].items()}
+            t.check(hs.get("x-token") == f"Bearer {TT_SECRET}" and web[0]["body"] == "hello",
+                    f"the request {web[0]}")
+        kept = os.path.join(t.state, "plugins", "delivered")
+        want = []
+        for path in (tt, ng):
+            with open(path, "rb") as g:
+                want.append(hashlib.sha256(g.read()).hexdigest() + ".wasm")
+        have = sorted(os.listdir(kept)) if os.path.isdir(kept) else []
+        t.check(have == sorted(want), f"kept {have}")
+        logs = os.path.join(t.state, "plugins", "logs")
+        names = sorted(os.listdir(logs)) if os.path.isdir(logs) else []
+        t.check(len(names) == 2 and names[0].startswith("nogrep@") and
+                names[1].startswith("tt@"), f"logs {names}")
+        if len(names) == 2:
+            with open(os.path.join(logs, names[1]), encoding="utf-8") as g:
+                log = g.read()
+            t.check("fetching its module from " in log and "initialized as worker" in log,
+                    f"log {log!r}")
+        leaked = []
+        for root, _, files in os.walk(t.state):
+            for name in files:
+                path = os.path.join(root, name)
+                if not os.path.isfile(path):
+                    continue  # the host's socket
+                with open(path, "rb") as g:
+                    if TT_SECRET.encode() in g.read():
+                        leaked.append(path)
+        t.check(not leaked, f"the secret in {leaked}")
+    finally:
+        f.quit()
+
+
+def relayturn(t, c, prompt, attended=0, allow=0):
+    """A session's turn on the thin engine, allowing what it asks the
+    first allow times: its asks and tool.ends."""
+    sid = c.call("new", cwd=t.work, prompt=prompt, attended=attended)["sid"]
+    asks = []
+    while True:
+        r = c.stream.wait(lambda r: r.get("sid") == sid and (r.get("ev") == "turn.end" or
+                                                            (r.get("ev") == "ask" and
+                                                             r not in asks)),
+                          timeout=40, what="an ask or turn.end")
+        if r["ev"] == "turn.end":
+            break
+        asks.append(r)
+        c.call("answer", sid=sid, req=r["req"], decision="allow" if len(asks) <= allow
+               else "deny")
+    t.check(r.get("why") == "done", f"turn.end {r}")
+    te = [r for r in c.all() if r.get("ev") == "tool.end" and r.get("sid") == sid]
+    return asks, te
+
+
+@scenario
+def relay_plugin(t):
+    """A thin host runs the plugins its computer delivers. A judgment
+    made while the module is on its way waits for it, then judges; a
+    plugin no longer offered goes; agent_http_open reads through the
+    computer, a redirect on its host followed; one whose machine has no
+    network reaches none, its request unsent; a module the computer
+    doesn't send fails closed, its calls asked about."""
+    thinconfig(t)
+    model = t.model("relay_plugin")
+    tp, tpmod = plugoffer("tp", "testplug", config={"mode": "deny"}, judge=1)
+    c, rl = relayclient(t, model, plugins=[tp])
+    rl.plugmods["tp"] = tpmod
+    rl.plugdelay = 1.5
+    try:
+        RELAYPLUG["calls"] = [("shell", {"command": "echo hi"})]
+        t0 = time.monotonic()
+        _, te = relayturn(t, c, "go")
+        t.check([(e["status"], e["text"]) for e in te] == [("denied", "testplug refuses shell")],
+                f"judged {te}")
+        t.check(time.monotonic() - t0 >= 1.4, "the judgment waited for the module")
+        ps = c.call("plugins").get("plugins", [])
+        t.check([(p["name"], p["state"], p.get("from")) for p in ps] ==
+                [("tp", "on", "testbox")], f"plugins {ps}")
+        log = open(os.path.join(t.state, "plugins", "logs", "tp@testbox.log"),
+                   encoding="utf-8").read()
+        t.check("fetching its module from testbox" in log and
+                "testplug refuses" not in log, f"log {log!r}")
+        rl.plugdelay = 0
+
+        # tp no longer offered: it goes, and so does its module, once a
+        # day old, with any other such; ag's page read, through the computer
+        kept = os.path.join(t.state, "plugins", "delivered")
+        tppath = os.path.join(kept, tp["sha256"] + ".wasm")
+        stale = os.path.join(kept, "0" * 64 + ".wasm")
+        fresh = os.path.join(kept, "1" * 64 + ".wasm")
+        for path in (stale, fresh):
+            with open(path, "wb") as f:
+                f.write(b"\0asm")
+        old = time.time() - 2*86400
+        for path in (tppath, stale):
+            os.utime(path, (old, old))
+        ag, agmod = plugoffer("ag", "testagent")
+        rl.plugmods["ag"] = agmod
+        c.call("relay.offer", offer=offer(t, model, fetch=1, plugins=[ag]))
+        ps = c.call("plugins").get("plugins", [])
+        t.check([p["name"] for p in ps] == ["ag"], f"plugins {ps}")
+        t.check(not os.path.exists(tppath) and not os.path.exists(stale) and
+                os.path.exists(fresh), f"kept {os.listdir(kept)}")
+        url = f"https://agent.example/{t.nonce}/same"
+        RELAYPLUG["calls"] = [("ag_get", {"url": url})]
+        asks, te = relayturn(t, c, f"Read {url}", attended=1, allow=1)
+        t.check(len(asks) == 1 and asks[0].get("url") == url, f"asked {asks}")
+        got = (te[0]["text"].split("\n", 2) + ["", ""])[:3] if te else []
+        t.check(got and got[0] == "200" and
+                f"Read at https://agent.example/{t.nonce}/page" in got[2], f"read {te}")
+        reads = [json.loads(b)["url"] for h, b in rl.calls if h["path"] == "fetch"]
+        t.check(reads == [url, url[:-4] + "page"], f"relayed {reads}")
+
+        # A machine with no network: tt's request unsent; gone's module
+        # never comes, so it fails closed, asking
+        tt, ttmod = plugoffer("tt", "testtool", hosts=["plugin.test.example"], net=0)
+        gone, _ = plugoffer("gone", "testplug", config={"mode": "allow"}, judge=1)
+        gone.update(sha256=hashlib.sha256(b"never sent").hexdigest(), size=10)
+        rl.plugmods["tt"] = ttmod
+        c.call("relay.offer", offer=offer(t, model, plugins=[tt, gone]))
+        RELAYPLUG["calls"] = [("tt_fetch", {"url": f"https://plugin.test.example/{t.nonce}"})]
+        asks, te = relayturn(t, c, "go", attended=1, allow=1)
+        t.check(len(asks) == 1 and asks[0].get("tool") == "tt_fetch", f"asked {asks}")
+        t.check([(e["status"], e["text"]) for e in te] == [("ok", "error -4")], f"unsent {te}")
+        t.check(not rl.plughttp, f"requests {rl.plughttp}")
+        ps = {p["name"]: p for p in c.call("plugins").get("plugins", [])}
+        t.check(ps.get("gone", {}).get("state") == "failed" and
+                "its module couldn't be fetched from testbox: no such module here" in
+                ps.get("gone", {}).get("problem", ""), f"gone {ps.get('gone')}")
+        log = open(os.path.join(t.state, "plugins", "logs", "tt@testbox.log"),
+                   encoding="utf-8").read()
+        t.check("this machine has no network, so its plugins reach none" in log, f"log {log!r}")
+    finally:
+        rl.stop = True
+
+
+@scenario
+def relay_plugin_serve(t):
+    """An engine offers its own plugins to thin engines, each by its
+    module's hash, the names of its secrets that are set and never their
+    values, but for one that says remote = no; it serves a module for its
+    hash, refusing a stale hash and a plugin it doesn't deliver; it makes
+    a plugin's request with the plugin's grants, its secret filled in
+    and taken out of what comes back, and refuses a host not granted."""
+    plugdir = os.path.join(t.root, "plugins")
+    os.makedirs(plugdir, exist_ok=True)
+    module = os.path.join(plugdir, "tt.wasm")
+    shutil.copy(os.path.join(PLUGINS, "testtool.wasm"), module)
+    with open(module, "rb") as f:
+        data = f.read()
+    sha = hashlib.sha256(data).hexdigest()
+    t.write_config(t.args.url, f"[plugin tt]\npath = {module}\nsetting.token = env:TT_TOKEN\n"
+                               f"hosts = plugin.test.example\n"
+                               f"[plugin mine]\npath = {module}\nremote = no\n")
+    c = Client(t)
+    c.attach(env=dict(t.env, PROSPERO_TEST_WEB=t.args.url, TT_TOKEN=TT_SECRET))
+    c.call("hello")
+    o = c.call("offer")["offer"]
+    plugs = o.get("plugins", [])
+    t.check([p["name"] for p in plugs] == ["tt"], f"offered {plugs}")
+    t.check(TT_SECRET not in json.dumps(o), "no secret in the offer")
+    if plugs:
+        p = plugs[0]
+        t.check(p.get("sha256") == sha and p.get("size") == len(data) and
+                p.get("secrets") == ["token"] and p.get("hosts") == ["plugin.test.example"] and
+                p.get("net") == 1 and p.get("judge") == 0 and p.get("config") == {} and
+                json.loads(p.get("manifest") or "{}").get("name") == "testtool",
+                f"tt {dict(p, manifest='...')}")
+
+    sv = Served(t, c)
+
+    def get(path):
+        a = sv.call(b"", path=path, endpoint="", keep=0, method="GET")
+        d = sv.done(a)
+        return d, b"".join(base64.b64decode(r["body"]) for r in sv.records(a) if "body" in r)
+
+    d, got = get(f"plugin/tt/{sha}")
+    t.check(d["err"] == "ok" and got == data, f"served {d} {len(got)} bytes")
+    d, got = get(f"plugin/tt/{'0' * 64}")
+    t.check(d == {"err": "connect", "text": "tt's module changed there: a new offer follows"}
+            and not got, f"stale {d}")
+    d, _ = get(f"plugin/mine/{sha}")
+    t.check(d == {"err": "connect", "text": "no plugin named mine is delivered here"},
+            f"mine {d}")
+
+    def http(name, req, body=b""):
+        payload = json.dumps({"request": json.dumps(req)}).encode() + b"\n" + body
+        a = sv.call(payload, path=f"plugin/{name}/http", endpoint="", keep=0)
+        d = sv.done(a)
+        heads = [r["head"] for r in sv.records(a) if "head" in r]
+        text = b"".join(base64.b64decode(r["body"]) for r in sv.records(a) if "body" in r)
+        return d, heads, text.decode("utf-8", "replace")
+
+    url = f"https://plugin.test.example/{t.nonce}/echo"
+    d, heads, text = http("tt", {"method": "POST", "url": url,
+                                 "headers": {"x-token": "Bearer {{token}}"}}, b"hello")
+    t.check(d["err"] == "ok" and len(heads) == 1 and heads[0]["status"] == 200 and
+            "X-Echo-Token: Bearer [secret]" in heads[0]["headers"] and
+            TT_SECRET not in heads[0]["headers"], f"head {d} {heads}")
+    t.check(text == "POST\nBearer [secret]\nhello", f"body {text!r}")
+    with fake_provider.STATE.lock:
+        sent = [w for w in fake_provider.STATE.web if t.nonce in w["path"]]
+    t.check(len(sent) == 1 and {k.lower(): v for k, v in sent[0]["headers"].items()}.get(
+        "x-token") == f"Bearer {TT_SECRET}" and sent[0]["body"] == "hello", f"sent {sent}")
+    d, heads, _ = http("tt", {"url": f"https://other.example.org/{t.nonce}/echo"})
+    t.check(d["err"] == "connect" and d["text"].startswith("refused there: it ") and
+            "other.example.org" in d["text"] and not heads, f"not granted {d}")
+    d, _, _ = http("mine", {"url": url})
+    t.check(d == {"err": "connect", "text": "no plugin named mine is delivered here"},
+            f"mine's request {d}")
+    with fake_provider.STATE.lock:
+        sent = [w for w in fake_provider.STATE.web if t.nonce in w["path"]]
+    t.check(len(sent) == 1, f"sent {[w['path'] for w in sent]}")
 
 
 def lanaddress(host):

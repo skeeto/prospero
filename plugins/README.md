@@ -108,6 +108,60 @@ module, and stops with a hint if not. To name them:
 - Linux: the distribution's clang and lld (`apt install clang lld`).
 - Windows: LLVM's own release, which has both.
 
+## WASI: wasi-libc and Rust
+
+A plugin may also be built with a language's runtime, on WASI preview
+1 (prospero.h, "WASI"): its stdout and stderr go to the plugin's log,
+and its clocks, sleeps and allocator work. `prospero_add_plugin` builds
+freestanding C only; build these with their own tools, and put the
+module in the plugins folder.
+
+- C with wasi-libc, as a reactor, so that its constructors run:
+
+      $ clang --target=wasm32-wasip1 --sysroot=/path/to/wasi-sysroot \
+              -mexec-model=reactor -O2 -o myplug.wasm myplug.c
+
+  With Homebrew (`brew install llvm lld wasi-libc`), the sysroot is
+  `$(brew --prefix)/share/wasi-sysroot`. That LLVM has no compiler-rt
+  builtins for wasm32, which a few functions need (nanosleep, and so
+  sleep): link with `-nodefaultlibs -lc` and do without them (poll
+  waits too), or `brew install wasi-runtimes`, which adds them.
+  wasi-sdk has all of this in one.
+- Rust, as a cdylib, its handlers `#[no_mangle] pub extern "C"`, its
+  imports in an `extern "C"` block with
+  `#[link(wasm_import_module = "prospero")]`, and its manifest a
+  `#[link_section = "prospero"]` static of the file's bytes:
+
+      $ rustup target add wasm32-wasip1
+      $ rustc --edition 2021 --target wasm32-wasip1 --crate-type cdylib \
+              -C opt-level=2 -o myplug.wasm lib.rs
+
+  Debian's and Ubuntu's rustc (with `libstd-rust-dev-wasm32`) comes
+  without rust-lld: add `-C linker=wasm-ld`. A panic's message goes to
+  the log, at warn, and the call traps.
+- Go (1.24 or later), as a library, so that its runtime starts, each
+  handler named by `//go:wasmexport`, and each import by
+  `//go:wasmimport prospero NAME`, by its name in prospero.h less
+  `prospero_` (`log`, `input`, `reply`), its types as prospero.h's:
+
+      //go:wasmimport prospero log
+      func prospero_log(level int32, msg *byte, len int32)
+
+      //go:wasmexport prospero_init
+      func prospero_init(n int32) int32 { return 0 }
+
+      func main() {}
+
+      $ GOOS=wasip1 GOARCH=wasm go build -buildmode=c-shared -o myplug.wasm
+
+  Go can't put a custom section in a module, so add the manifest after
+  building, with `addmanifest.py` beside this file:
+
+      $ uv run addmanifest.py myplug.wasm myplug.json
+
+[tests/plugins](../tests/plugins) has one of each, `libc.c` and
+`rust/lib.rs`, which its `build.py` builds.
+
 ## Building the examples
 
 As a project of its own, this directory builds the five examples:

@@ -17898,6 +17898,7 @@ static Str pluguse(Str use)
     return use=="http"        ? Str("the network")
          : use=="agent_files" ? Str("the agent's files")
          : use=="agent_web"   ? Str("the web, as the agent")
+         : use=="wasi"        ? Str("WASI")
          :                      use;
 }
 
@@ -19122,6 +19123,11 @@ static Str plugwhat(Gui *g, Arena *a, PlugRow *cur)
     if (cur->state == "off") {
         print(&what, tools ? Str("Off: it offers no tools and judges no calls.")
                            : Str("Off: it judges no calls."));
+    } else if (cur->state == "fetching") {
+        print(&what, "Fetching its module from ");
+        print(&what, cur->from);
+        print(&what, cur->tooling ? Str(": the calls it judges, and its tools' calls, wait for it.")
+                                  : Str(": the calls it judges wait for it."));
     } else if (cur->state != "on") {
         print(&what, tools ? Str("Not working: its tools' calls fail, and the calls it "
                                  "would judge are asked about.")
@@ -19219,7 +19225,8 @@ static void drawplugins(Gui *g)
         }
         itemnamed(g, concat(&a, "plugin ", r->name));
         ImGui::SameLine();
-        u32 col = r->state=="on" ? pal->ok : r->state=="failed" ? pal->bad : pal->dim;
+        u32 col = r->state=="on" ? pal->ok : r->state=="failed" ? pal->bad :
+                  r->state=="fetching" ? pal->amber : pal->dim;
         ImGui::PushStyleColor(ImGuiCol_Text, col);
         ImGui::TextUnformatted(cstr0(&a, r->state));
         ImGui::PopStyleColor();
@@ -19237,8 +19244,14 @@ static void drawplugins(Gui *g)
     Str what = plugwhat(g, &a, cur);
     Str uses = plugusesline(&a, cur);
 
-    // What it does besides judging, and what its call waits for
+    // Where it came from, what it does besides judging, and what its
+    // call waits for
     Buf more(&a, 256);
+    if (cur->from.len && cur->state!="fetching") {
+        print(&more, "Delivered from ");
+        print(&more, cur->from);
+        print(&more, uses.len ? Str(" \xc2\xb7 ") : Str{});
+    }
     print(&more, uses);
     if (cur->state=="on" && cur->tooling && (cur->running || cur->queued || cur->workers)) {
         print(&more, more.len ? Str(" \xc2\xb7 Tool calls: ") : Str("Tool calls: "));

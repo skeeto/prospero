@@ -282,6 +282,16 @@ its copy first, and never to an agent's subagent. `[skills] share =
 no` in your own file shares none, and names share only those. A
 subagent's container with no network gets none.
 
+It also runs your plugins here ([Plugins](help:config#plugins)), each
+that is on and doesn't say `remote = no`: its module is copied there,
+checked by its hash, and its calls are judged there, a subagent's in a
+container too, and its tools offered. Until the module is there, the
+calls it judges wait for it. A plugin's requests go through this
+computer, which puts in its secrets, so they never leave this machine;
+in a container with no network, they are refused. A plugin of the same
+name in the remote's own configuration wins. View → Plugins, while one
+of its sessions shows, lists them as delivered from this computer.
+
 An `[endpoint]` in the remote's own configuration makes it independent:
 its sessions then use only its own models.
 

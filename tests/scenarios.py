@@ -25664,7 +25664,7 @@ def plugin_status(t):
     alone when given; hello's caps name plugins."""
     t.put("hello.txt", "hi\n")
     plugin(t, "good", "nogrep", root="/nowhere", hint="no")
-    plugin(t, "bad", "refused-wasi")
+    plugin(t, "bad", "refused-unstable")
     plugin(t, "brave", "brave")
     plugin(t, "tt", "testtool", token="tt-literal", mode="",
            _hosts="plugin.test.example; *.example.org")
@@ -25687,7 +25687,7 @@ def plugin_status(t):
         t.check(any("judging" in x for x in texts) or len(texts) > 1, f"lines {texts}")
         t.check(good.get("log", "").replace("\\", "/").endswith("plugins/logs/good.log"),
                 f"log {good.get('log')}")
-        t.check(bad.get("state") == "failed" and "wasi_snapshot_preview1.fd_write" in bad.get("problem", "") and
+        t.check(bad.get("state") == "failed" and "wasi_unstable.fd_write" in bad.get("problem", "") and
                 bad.get("tool_calls") is None, f"bad: {bad}")
         brave = ps.get("brave", {})
         t.check(good.get("searches") == [] and good.get("codec") is None and
@@ -25892,6 +25892,42 @@ def plugin_tool(t):
     t.check([(e["status"], e["text"]) for e in ends] ==
             [("error", "Not run: the plugin x is off (enabled = no).")], f"off: {ends}")
     t.check(len(prefixes(t, sid)) == 1, "the prefix kept")
+
+
+@scenario(bound=20)
+def plugin_wasi(t):
+    """Plugins built for WASI, one with wasi-libc and one with Rust's std,
+    offer their tools through the engine: their replies are the results,
+    the lines they print go to their logs, at info from stdout and warn
+    from stderr, a sleep waits as long as asked, and an exit fails its
+    call, as a trap does, the plugin going on."""
+    plugin(t, "c", "libc")
+    plugin(t, "r", "rust")
+    r = t.run(plugcalls(("libc", {"mode": "print"}), ("libc", {"mode": "sleep"}),
+                        ("rust", {"mode": "print"}), ("rust", {"mode": "sleep"}),
+                        ("rust", {"mode": "map"}), ("libc", {"mode": "exit"}),
+                        ("libc", {"mode": "malloc"})))
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    ends = r.all("tool.end")
+    texts = [e["text"] for e in ends]
+    t.check([e["status"] for e in ends] == ["ok"] * 5 + ["error", "ok"],
+            f"statuses {[(e['status'], e['text']) for e in ends]}")
+    if len(ends) == 7:
+        t.check(texts[0] == "printed 101" and texts[2] == "printed" and
+                texts[4] == "map 328350" and texts[6] == "sum 3145728", f"replies {texts}")
+        m = re.fullmatch(r"slept (\d+) ms, 0", texts[1])
+        t.check(m and 20 <= int(m.group(1)) < 5000, f"libc's sleep {texts[1]!r}")
+        m = re.fullmatch(r"slept (\d+) ms", texts[3])
+        t.check(m and 20 <= int(m.group(1)) < 5000, f"rust's sleep {texts[3]!r}")
+        t.check(texts[5].startswith("Not done: the plugin c failed (") and
+                "it exited, with code 4 (WASI proc_exit)" in texts[5], f"exit {texts[5]!r}")
+    log = pluglog(t, "c")
+    for line in ("info: libc: printf 100", "info: libc: a line in two writes",
+                 "warn: libc: to stderr, unbuffered", "info: libc: exiting, without a newline"):
+        t.check(line in log, f"c's log has {line!r}: {log!r}")
+    log = pluglog(t, "r")
+    for line in ("info: rust: println 1", "warn: rust: eprintln, in pieces"):
+        t.check(line in log, f"r's log has {line!r}: {log!r}")
 
 
 TT_SECRET = "tt-secret-5e1f0a93"

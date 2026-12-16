@@ -869,7 +869,9 @@ tree, with a hint to use its index instead, `audit` writes each tool
 call, and each question about one, to a file, `brave` searches with
 Brave's Search API (see [Web search](#web-search)), `github` offers a
 tool that reads GitHub issues, and `outline` one that lists the
-definitions in one of the agent's files).
+definitions in one of the agent's files). A plugin may also be built
+with wasi-libc or Rust's std, for WASI preview 1, whose output goes to
+its log: `plugins/README.md` says how.
 
     [plugin nogrep]
     setting.root = /src/mono
@@ -1042,9 +1044,36 @@ Only your own file's plugins count, never an included file's. Its
 module, and the whole plugins folder, are guarded as the file is: the
 agent's writes there ask every time, and the sandbox keeps commands
 from writing there. Replacing a module reloads its plugin, as changing
-its section does. Each engine loads its
-own configuration's plugins: a remote's sessions are judged by the
-remote's `[plugin]` sections, with modules on that machine.
+its section does.
+
+A remote with an endpoint of its own loads its own configuration's
+plugins: its sessions are judged by its `[plugin]` sections, with
+modules on that machine. A thin one, which runs on this computer's
+models (a remote, WSL distro or container with no endpoint of its
+own), also gets this computer's plugins: each that is on and doesn't
+say `remote = no`. It fetches the module through its connection,
+checks it by its SHA-256, keeps it in `plugins/delivered` of its state
+directory and runs it there, so a policy plugin judges the calls of
+its sessions, a subagent's in a container included, and a plugin's
+tools are offered there. Until the module is there, the calls it
+judges wait for it, and are asked about if it doesn't come within its
+`timeout`. A delivered plugin is granted no folders there but its own,
+`plugins/data/NAME@COMPUTER` in that state directory; its requests go
+through this computer, which checks them against its `hosts`, puts its
+secrets in, and takes them out of what comes back, so they never leave
+this machine. In a container with no network, its requests are
+refused. A section of the thin engine's own file wins over a plugin of
+its name delivered to it, and when two computers deliver one, the
+first to offer it of those connected does. The Plugins pane, while a
+session of that host shows, lists them, each delivered from this
+computer, with its log, `plugins/logs/NAME@COMPUTER.log` there.
+
+    [plugin audit]
+    remote = no
+
+`remote = no` keeps a plugin to this computer's own sessions. If its
+module changes to one that doesn't load, this computer keeps the one
+it had while thin engines get the new one, which fails there, closed.
 
 ## Web search
 

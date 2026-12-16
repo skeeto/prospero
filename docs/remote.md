@@ -174,7 +174,8 @@ this version's engine there and reconnects to it once nothing runs.
 Its sessions' model picker lists the models of the remote's own
 configuration, and its own `[plugin]` sections judge its sessions'
 tool calls, with modules on that machine (the Plugins pane shows them
-while one of its sessions is shown). `list = connected` leaves a remote
+while one of its sessions is shown); a thin one also runs the plugins
+this computer delivers (below). `list = connected` leaves a remote
 out of the sidebar until it is connected.
 
 The agent's task tool may start a subagent on a remote (one reached by
@@ -279,3 +280,41 @@ which the window adds, never from the remote's record, while that
 session's `skill.fetch` of that skill waits: the window vouches for the
 user's own /NAME. `relay.call` carries only the keys of a call, so
 that a remote can name neither the command nor anything else.
+
+The offer also delivers the plugins of the user's own file that are on
+and don't say `remote = no` (`plugins`, at most 64, 1 MiB of manifests
+and settings in all): each with its name, its module's `sha256` and
+`size`, its manifest's text, whether it exports a judge (`judge`) and
+takes records (`observe`), its non-secret settings as init's `config`,
+the names of its secret settings that are set (`secrets`), never their
+values, its `fuel`, `timeout`, `tool_timeout` (microseconds), `memory`
+and `hosts`, and `net`, 0 for a host with no network (a container
+without one: the window's offer says so, and a hostlink's). A module
+the client's engine can't read, or one past 8 MiB, goes with
+`problem` instead of its hash, and fails closed there. A thin engine
+takes one plugin of each name, ignoring case, and none of a name its
+own file's sections have: of the clients connected, the first to
+offer it, else of those gone. It runs them as
+its own but for their grants: no folders but its own,
+`plugins/data/NAME@MACHINE`, and requests only through the client. A
+module not kept in its `plugins/delivered/SHA.wasm` it fetches with
+`plugin/NAME/SHA` (GET, no endpoint) from that client, at most 8 MiB,
+retried once if lost and within two minutes, and keeps it once its
+size and hash match; meanwhile the plugin is `fetching`, and the
+judgments and tool calls it would take wait in its queue, each until
+its deadline. A failed fetch fails the plugin closed, tried again at
+the client's next offer. The client's engine serves the module whose
+hash its offer gave, from its file, checking the hash again ("its
+module changed there: a new offer follows"), and nothing for a plugin
+it doesn't deliver. A delivered plugin's request goes as
+`plugin/NAME/http` (POST, no endpoint) to the client that delivered
+it, its body the request's JSON as `{"request": ...}`, a newline, and
+the request's body. The client's engine checks it against that
+plugin's grants as its own would be, puts in its secrets, makes it,
+and sends the response back as it comes, with the secrets taken out
+of the head, the body (holding back the last bytes a secret could
+begin with until more comes) and the end's text; a host with no
+network gets none, refused by the window and by a hostlink too. A
+plugin's `agent_http_open` on a thin engine reads through the client
+as its `web_fetch` does (`fetch`), a redirect on the same host
+followed the same way.

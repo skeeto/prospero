@@ -1,0 +1,13 @@
+{
+  "name": "testwasi",
+  "version": "1",
+  "description": "A plugin for Prospero's tests, which calls WASI's functions itself.",
+  "tools": [
+    {"name": "wasi",
+     "description": "Calls WASI's functions, as mode says, replying with what they gave.",
+     "parameters": {"type": "object",
+                    "properties": {"mode": {"type": "string"},
+                                   "ms": {"type": "integer"}},
+                    "required": ["mode"]}}
+  ]
+}

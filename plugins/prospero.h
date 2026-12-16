@@ -9,9 +9,10 @@
 // prospero_tool, prospero_search_encode, prospero_search_decode and
 // prospero_fini, with the imports input, body, reply, reply_body, log,
 // json_text, json_raw, time, random, sleep, the files' (fs_*), HTTP's
-// (http_*) and the agent's (agent_*). A module importing anything else
-// (WASI) doesn't load yet, its problem naming the import; the other
-// handlers are not called yet, with a log line saying so. The
+// (http_*) and the agent's (agent_*), and WASI preview 1's (below). A
+// module importing anything else doesn't load, its problem naming the
+// import; the other handlers are not called yet, with a log line saying
+// so. The
 // manifest's settings are read, for Settings and for init's config, its
 // tools, which the agent is offered, and its searches, which [web]
 // search may name. The rest is still a design.
@@ -141,6 +142,18 @@
 // the agent's own tools, asking the user where those would, and may
 // wait for an answer (see those imports).
 //
+// Delivered plugins. An engine with no models of its own, on another
+// machine or in a container, runs the plugins of the computer whose
+// models it uses (unless their sections say remote = no), as that
+// computer's prospero.ini has them, the module copied there. There the
+// plugin has its own directory on that machine, and no other: read and
+// write grant nothing there. Its requests go through the computer,
+// which checks them against hosts, puts in its secrets and takes them
+// out of what comes back, as for its own; where that engine has no
+// network, as in a container without one, they return PROSPERO_EDENIED.
+// init's os is that machine's, and its data that directory. The agent's
+// imports act for that engine's sessions, on that machine.
+//
 // Memory. Pointers are addresses in the module's first memory, and a
 // length is a signed 32-bit count of bytes. A pointer and length that
 // leave the memory are a bug: the call traps. Strings are UTF-8 and
@@ -205,12 +218,26 @@
 // may name only "key", [web] key. Two plugins offering one kind: the
 // first in the file is used.
 //
-// WASI. A module may also import from "wasi_snapshot_preview1", so that
-// language runtimes work: writes to file descriptors 1 and 2 go to the
-// log, line by line; clock_time_get, random_get and poll_oneoff (to
-// sleep) work; arguments and the environment are empty; proc_exit fails
-// the call; and there are no preopened directories (use fs_*). The rest
-// return ENOSYS. Imports from any other module are refused.
+// WASI. A module may also import WASI preview 1's functions, from
+// "wasi_snapshot_preview1", so that language runtimes work: a plugin
+// built with wasi-libc (clang --target=wasm32-wasip1, as a reactor:
+// -mexec-model=reactor), with Rust's std (--target wasm32-wasip1, a
+// cdylib) or with Go (GOOS=wasip1 GOARCH=wasm, -buildmode=c-shared)
+// loads, and its stdio, clocks, sleeps and allocator work.
+// Descriptors 0, 1 and 2 are a terminal: 0 is at its end, and what is
+// written to 1 and 2 goes to the log, at info and warn, a line at its
+// newline (or at the call's end), 1 KiB at most. clock_time_get gives
+// the realtime clock (to the millisecond) and the monotonic one (to the
+// microsecond), not the CPU clocks; random_get works; poll_oneoff waits
+// for clocks, as sleep does, and gives descriptors 0-2 ready at once;
+// arguments and the environment are empty; proc_exit fails the call, as
+// a trap does ("it exited, with code N"); and no folder is preopened, as
+// files are fs_*'s. The rest return ENOSYS, or EBADF for a descriptor
+// other than 0-2. Prospero runs no _start: a WASI command (one built
+// as a program, not a reactor) loads, with a log line saying that its
+// runtime and constructors don't start. A component (WASI 0.2) doesn't load, nor does
+// an import of the older wasi_unstable, or of env (what a build left
+// undefined).
 //
 // Compatibility. Prospero only adds: imports, handlers it calls, JSON
 // members, and values where a handler's comment allows. A module that
