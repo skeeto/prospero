@@ -595,6 +595,29 @@ static void test_view(Test *t)
                istr(&a, find(finish(&ex), "(denied), instead: write it in /w instead\n")>=0), "1");
     }
 
+    // A plugin tool's request for the agent, asked about after its call
+    // started: the row asks, then runs on once answered, either way
+    {
+        Arena a = perm;
+        View *v = testview(&a);
+        apply(v, a, R"({"sid":"s","seq":1,"ts":0,"ev":"assistant","turn":1,"attempt":1,"blocks":[)"
+                    R"({"t":"call","id":"p1","name":"ag_write","args":"{}"}]})");
+        apply(v, a, R"({"sid":"s","seq":2,"ts":0,"ev":"tool.start","call":"p1","name":"ag_write",)"
+                    R"("args":"{}"})");
+        apply(v, a, R"({"sid":"s","seq":3,"ts":0,"ev":"ask","req":"p1/agent.1","call":"p1",)"
+                    R"("kind":"path","tool":"ag_write","use":"write","plugin":"ag","path":"/o/a",)"
+                    R"("detail":"the plugin ag's write of /o/a is outside","deadline":30000,)"
+                    R"("dflt":"deny"})");
+        ViewTool *p = v->msgs[0].tool;
+        expect(t, "view.agentasks", Str(vtoolnames[p->status]), vtoolnames[VTOOL_ASKING]);
+        apply(v, a, R"({"sid":"s","seq":4,"ts":0,"ev":"answer","req":"p1/agent.1",)"
+                    R"("decision":"deny","by":"user"})");
+        expect(t, "view.agentruns", Str(vtoolnames[p->status]), vtoolnames[VTOOL_RUNNING]);
+        apply(v, a, R"({"sid":"s","seq":5,"ts":0,"ev":"tool.end","call":"p1","status":"ok",)"
+                    R"("text":"error -4","ms":3})");
+        expect(t, "view.agentends", Str(vtoolnames[p->status]), vtoolnames[VTOOL_OK]);
+    }
+
     // A command tool's call ([command]): its ask says what it would do
     // with the path; its tool.start's argv makes the row a shell row,
     // its command the program's base name and the words, and a link to

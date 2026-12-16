@@ -80,7 +80,11 @@
 // ask and answer (and its grant) before the call's tool.start, so a
 // crash while asking leaves a call that never started rather than an
 // unknown outcome, which the next open closes in order: answer,
-// tool.start, tool.end (logopen).
+// tool.start, tool.end (logopen). The one exception is a plugin's tool,
+// which may ask as it runs, acting for the agent ("Acting for the
+// agent"): its asks come between its tool.start and its tool.end, and a
+// crash while asking leaves an unknown outcome, the next open closing
+// in order: answer, tool.end.
 //
 // Scratch files: each session has a directory of its own for them,
 // named in its system prompt, <sid> in os_scratchdir, which its
@@ -758,6 +762,9 @@ struct Ask {
                         // guard's texts name the tool
     i32       cmdslot;  // and the path's index among the call's paths
     b32       plugin;   // plugins asked it (plugask)
+    b32       agent;    // a plugin tool's request for the agent, as it runs:
+    i64       agentid;  // the request's id (plugagentfind)
+    Str       agenturl; // and a fetch's URL
 };
 
 // A summary compaction under way (REQ_COMPACT).
@@ -1169,6 +1176,8 @@ struct Session {
     Slice<PlugTool> ptools;  // offered, as its prefix has them
     PlugTool    *plugtool;   // the call running's (S_TOOL), else null
     i64          plugtooljob;// its job's serial, plugserial's
+    Slice<Str>   agentnotes; // what its plugin could not do for the agent (agentnote)
+    i64          agentmore;  // and how many more
     // The web (see "Web")
     Map<b32>    *webseen;    // URLs the agent was shown: web_fetch's
     Map<WebSpill> *webspill; // pages read, by URL, to read on
@@ -6612,21 +6621,81 @@ static void runpatch(Session *s, Arena scratch, Args *args, Str allowed)
 static b32 readimage(Session *, Arena, Str);
 static b32 readpdf(Session *, Arena, Str, Args *);
 
+// What becomes of a path the agent, or a plugin for it, would read or
+// write: it runs, the user is asked first, or it is refused, with why.
+enum : i32 {
+    PV_RUN,
+    PV_ASK,
+    PV_REFUSE,
+};
+
+struct PathPre {
+    i32       how;   // PV_*
+    GuardPath gp;    // the path as the guard judged it, config set
+    Str       why;   // PV_REFUSE: the refusal, the call's result
+};
+
+// A path read or written, before its call starts, with who naming the
+// tool in the texts: a write in the memory folder is refused
+// (memrefusal); a path the guard questions, or a write to a
+// configuration file or git's own, is asked about, but for the plan
+// file, plan mode's writes (pathrefusal refuses them) and Bypass mode.
+// All of it in *a.
+static PathPre pathpre(Session *s, Arena *a, b32 read, Str who, Str path)
+{
+    PathPre r      = {};
+    b32     bypass = bypassing(s);
+    r.gp = guardpath(s->e->os, a, &s->guard, path, read);
+    if (!read && inmemdir(s, *a, r.gp.path)) {
+        r.how = PV_REFUSE;
+        r.why = memrefusal(s, a, who, r.gp.path);
+        return r;
+    }
+    b32 mine = isplanfile(s, r.gp.path) ||  // the harness's own file
+               (read && !r.gp.deny.data && ancestorplan(s, *a, r.gp.path));
+    b32 plan = planning(s) && !read;  // refused
+    r.gp.config = !read && !mine && !plan && !bypass &&
+                  ((cfgfile(s, *a, r.gp.path) && !cfggranted(s, *a, r.gp.path)) ||
+                   gitcontrol(s, *a, r.gp.path));
+    b32 ask = (!r.gp.inside || r.gp.config) && !mine && !plan && !bypass;
+    r.how = ask ? PV_ASK : PV_RUN;
+    return r;
+}
+
+// Why a path that pathpre lets run, or the user allowed, is refused as
+// it runs, in *a, else null: in Bypass mode, which asks about nothing,
+// a NUL byte or a path the user denied; plan mode's writes, but for the
+// plan file and scratch (planallows); and Bypass mode's writes in the
+// harness's state directory (bypassrefuses).
+static Str pathrefusal(Session *s, Arena *a, b32 read, Str who, Str path)
+{
+    Engine *e = s->e;
+    if (bypassing(s)) {
+        if (cut(path, 0).ok) {
+            return NULREFUSAL;
+        }
+        Str deny = guardpath(e->os, a, &s->guard, path, read).deny;
+        if (deny.data) {
+            return guarddenyrefusal(a, who, path, deny);
+        }
+    }
+    if (!read && planning(s) && !planallows(s, *a, path)) {
+        return planrefusal(s, a, path);
+    } else if (!read && bypassrefuses(s, *a, path)) {
+        return guardstatedenial(a, who, path, e->statedir, s->guard.cwd);
+    }
+    return {};
+}
+
 // A path tool on a path the guard allowed, or the user did. Returns 1
 // if the call finished, 0 if it goes on (a search).
 static b32 runfile(Session *s, Arena scratch, i32 tool, Str path, Args *args)
 {
-    Str deny = {};
-    if (bypassing(s) && !(tool==TOOL_EDIT && s->te.edit==EDIT_PATCH)) {
-        // Bypass asks about nothing, but keeps out of the user's denies
-        deny = guardpath(s->e->os, &scratch, &s->guard, path, toolreads(tool)).deny;
-    }
-    if (cut(path, 0).ok && bypassing(s)) {
-        toolend(s, scratch, "denied", NULREFUSAL, 0, 0, {}, 0);
-        return 1;
-    } else if (deny.data) {
-        Str text = guarddenyrefusal(&scratch, toolnames[tool], path, deny);
-        toolend(s, scratch, "denied", text, 0, 0, {}, 0);
+    // A patch's own paths are refused by runpatch
+    b32 patch = tool==TOOL_EDIT && s->te.edit==EDIT_PATCH;
+    Str why   = patch ? Str{} : pathrefusal(s, &scratch, toolreads(tool), toolnames[tool], path);
+    if (why.data) {
+        toolend(s, scratch, "denied", why, 0, 0, {}, 0);
         return 1;
     } else if (tool==TOOL_GREP || tool==TOOL_GLOB) {
         return startsearch(s, scratch, tool, path, args);
@@ -6636,17 +6705,8 @@ static b32 runfile(Session *s, Arena scratch, i32 tool, Str path, Args *args)
     Str     ncwd = s->guard.cwd;  // as normalized paths
     SnapPre pre  = {};
     b32     hl   = s->te.edit == EDIT_HASHLINE;
-    if (tool==TOOL_EDIT && s->te.edit==EDIT_PATCH) {
+    if (patch) {
         runpatch(s, scratch, args, path);
-        return 1;
-    } else if (planning(s) && !toolreads(tool) && !planallows(s, scratch, path)) {
-        Str text = planrefusal(s, &scratch, path);
-        toolend(s, scratch, "denied", text, 0, 0, {}, 0);
-        return 1;
-    } else if (!toolreads(tool) && bypassrefuses(s, scratch, path)) {
-        Str text = guardstatedenial(&scratch, toolnames[tool], path,
-                                    e->statedir, s->guard.cwd);
-        toolend(s, scratch, "denied", text, 0, 0, {}, 0);
         return 1;
     }
     if (tool==TOOL_WRITE || tool==TOOL_EDIT) {
@@ -7351,6 +7411,7 @@ static b32 userdeny(Session *s, Arena scratch, Str path, b32 on)
 
 static void plugresolve(Session *, Arena, b32 allow, i32 by, Str note, i64 wait);
 static Str  plugallowed(Session *);
+static void plugagentanswered(Session *, Arena, b32 allow, i32 by, Str note, i64 wait);
 
 // Resolve the current call's ask: log the answer, then run the call, or
 // end it with the denial as its result. The caller moves on to the next
@@ -7444,6 +7505,10 @@ static void resolve(Session *s, Arena scratch, b32 allow, i32 by, Str note,
         }
         usergrant(s, scratch, g, k->req, "user");
     }
+    if (k->agent) {
+        plugagentanswered(s, scratch, allow, by, note, (t - k->opened + SEC/2) / SEC);
+        return;  // the call goes on (S_TOOL), which the caller's nexttool leaves
+    }
 
     if (k->tool==TOOL_PLANENTER || k->tool==TOOL_PLANEXIT) {
         planresolve(s, scratch, allow, by, note, (t - k->opened + SEC/2) / SEC);
@@ -7504,10 +7569,12 @@ static void resolve(Session *s, Arena scratch, b32 allow, i32 by, Str note,
 // in the guard's texts; create says the tool may make the path, for the
 // hint; isdir that "always" offers the path itself, not its directory;
 // req is the request's id. A command's ask (cmd its name) says too what
-// would run (shown), and which of the call's paths it is about (slot).
+// would run (shown), and which of the call's paths it is about (slot). A
+// plugin tool's, as it acts for the agent (agent, the request's id),
+// names its tool as cmd, and its plugin, which never answers it.
 static b32 askpath(Session *s, Arena scratch, i32 tool, Str who, b32 read,
                    b32 create, b32 isdir, GuardPath *gp, Str req, Str shown = {},
-                   Str cmd = {}, i32 slot = 0)
+                   Str cmd = {}, i32 slot = 0, Str plugin = {}, i64 agent = 0)
 {
     Engine   *e    = s->e;
     Block    *c    = &s->calls[s->callidx];
@@ -7540,6 +7607,8 @@ static b32 askpath(Session *s, Arena scratch, i32 tool, Str who, b32 read,
         k->cmdwho  = clone(&s->perm, who);
         k->cmdslot = slot;
     }
+    k->agent   = agent != 0;
+    k->agentid = agent;
 
     // A steer waiting for the next step waits behind this ask, as behind
     // every ask: the user may not have seen it when writing the steer
@@ -7564,6 +7633,9 @@ static b32 askpath(Session *s, Arena scratch, i32 tool, Str who, b32 read,
         if (cmd.len) {
             putstrkey(&w.json, "use", read ? Str("read") : Str("write"));
         }
+        if (plugin.len) {
+            putstrkey(&w.json, "plugin", plugin);
+        }
         putstrkey(&w.json, "path", gp->path);
         putstrkey(&w.json, "detail", why);
         if (h.path.data) {
@@ -7578,8 +7650,9 @@ static b32 askpath(Session *s, Arena scratch, i32 tool, Str who, b32 read,
         ssend(s, &w);
     }
     // Plugins that allowed the call answer it, but for a path the user
-    // denied, or a configuration file: only the user opens those
-    Str plug = gp->deny.data || gp->config ? Str{} : plugallowed(s);
+    // denied, or a configuration file: only the user opens those; nor do
+    // they answer what a plugin does for the agent
+    Str plug = gp->deny.data || gp->config || agent ? Str{} : plugallowed(s);
     if (plug.len) {
         resolve(s, scratch, 1, DENY_PLUGIN, plug);
         return 1;
@@ -12220,10 +12293,151 @@ static Str webspillread(Session *s, Arena *a, Str url, WebSpill *sp, i64 offset)
     return webfetchtext(a, url, sp->title, sp->ctype, text, off, WEB_SHOW, nonce);
 }
 
+// Whether a web call runs without asking the user: in Bypass mode, with
+// [web] ask off, or as a grant (g) allows: a search, or a host's pages.
+static b32 webunasked(Session *s, Grant g)
+{
+    Engine *e = s->e;
+    return bypassing(s) || !cfgbool(trim(cfgget(e->cfg, "web", "", "ask", 0))) ||
+           hasgrant(s, g);
+}
+
+// Why web_fetch refuses a URL (FetchVerdict.bad).
+enum : i32 {
+    FB_NONE,
+    FB_INVALID,     // not an http or https URL it can read
+    FB_REFUSED,     // the address rules refuse it (webrefuse)
+    FB_UNSEEN,      // the session wasn't shown it (webseen)
+};
+
+struct FetchVerdict {
+    i32 how;        // PV_*
+    i32 bad;        // PV_REFUSE: FB_*
+    Str url;        // as web_fetch reads it (weburl)
+    Str host;
+    Str refused;    // FB_REFUSED: webrefuse's why
+};
+
+// What web_fetch makes of a URL in this session, but for the switch
+// that turns it off (webfetchon): refused, or else run, after asking
+// unless webunasked. All of it in *a.
+static FetchVerdict fetchverdict(Session *s, Arena *a, Str raw)
+{
+    FetchVerdict r = {};
+    r.url     = weburl(a, raw);
+    r.refused = r.url.len ? webrefuse(r.url) : Str{};
+    r.bad     = !r.url.len     ? FB_INVALID
+              : r.refused.len ? FB_REFUSED
+              : !upsert(&s->webseen, r.url, (Arena *)0) ? FB_UNSEEN
+              : FB_NONE;
+    if (r.bad) {
+        r.how = PV_REFUSE;
+        return r;
+    }
+    r.host = webhost(r.url);
+    Grant g = {};
+    g.web  = "fetch";
+    g.host = r.host;
+    r.how  = webunasked(s, g) ? PV_RUN : PV_ASK;
+    return r;
+}
+
+// Why web_fetch refuses a URL, raw as given, that fetchverdict refused
+// (v), for the agent, in *a.
+static Str fetchrefusal(Arena *a, FetchVerdict *v, Str raw)
+{
+    Buf b(a, 512 + raw.len + v->url.len);
+    switch (v->bad) {
+    case FB_INVALID:
+        print(&b, "Not read: ");
+        print(&b, utf8head(raw, 300));
+        print(&b, " is not an http or https URL that web_fetch can read.");
+        break;
+    case FB_REFUSED:
+        print(&b, "Not read: ");
+        print(&b, v->url);
+        print(&b, " is refused: ");
+        print(&b, v->refused);
+        print(&b, ". web_fetch reads only public sites by name.");
+        break;
+    case FB_UNSEEN:
+        print(&b, "Not read: ");
+        print(&b, v->url);
+        print(&b, " did not appear earlier in the conversation. "
+                  "web_fetch reads only URLs given by the user, found "
+                  "in files or tool output, or in web_search results, "
+                  "exactly as they appeared, never one you composed. "
+                  "Find the page with web_search first.");
+        break;
+    }
+    return b.len ? finish(&b) : Str{};
+}
+
+// Ask the user about the current call's web search or fetch (webcall),
+// what the ask's text, or about a fetch that a plugin's tool makes for
+// the agent as it runs: cmd its tool, plugin its plugin, agent the
+// request's id, which plugins that allowed the call never answer.
+// Returns 1 if answered at once, 0 if the session now waits (S_ASK).
+static b32 askweb(Session *s, Arena scratch, i32 tool, Str req, Str what, Str query,
+                  Str url, Str host, Str cmd = {}, Str plugin = {}, i64 agent = 0)
+{
+    Engine *e = s->e;
+    Block  *c = &s->calls[s->callidx];
+    Ask    *k = &s->ask;
+    *k = {};
+    k->req      = clone(&s->perm, req);
+    k->tool     = tool;
+    k->grant    = tool==TOOL_WEBSEARCH ? Str("search") : clone(&s->perm, host);
+    k->opened   = os_ticks(e->os);
+    k->agent    = agent != 0;
+    k->agentid  = agent;
+    k->agenturl = agent ? clone(&s->perm, url) : Str{};
+    b32 wait  = attending(s);
+    i64 delay = cfgwaitms(e->cfg, "guard", "ask_timeout")*MS;
+    if (wait) {
+        askarm(s, delay);
+    }
+    {
+        Buf   b(&scratch, 512 + 2*what.len);
+        EvOut w = sbegin(s, &b, EV_ASK);
+        putstrkey(&w.json, "req", k->req);
+        putstrkey(&w.json, "call", c->id);
+        putstrkey(&w.json, "kind", "web");
+        putstrkey(&w.json, "tool", cmd.len ? cmd : toolnames[tool]);
+        if (plugin.len) {
+            putstrkey(&w.json, "plugin", plugin);
+        }
+        putstrkey(&w.json, "detail", what);
+        if (tool == TOOL_WEBSEARCH) {
+            putstrkey(&w.json, "query", query);
+            putstrkey(&w.json, "service", webname(e, websearchservice(e)));
+        } else {
+            putstrkey(&w.json, "url", url);
+            putstrkey(&w.json, "host", host);
+        }
+        putstrkey(&w.json, "always", k->grant);
+        putstrkey(&w.json, "scope", "web");
+        putintkey(&w.json, "deadline", askdue(s, wait, delay));
+        putstrkey(&w.json, "dflt", "deny");
+        ssend(s, &w);
+    }
+    Str plug = agent ? Str{} : plugallowed(s);
+    if (plug.len) {
+        resolve(s, scratch, 1, DENY_PLUGIN, plug);  // as askpath
+        return 1;
+    }
+    if (!wait) {
+        resolve(s, scratch, 0, DENY_POLICY, {});
+        return 1;
+    }
+    setstate(s, S_ASK);
+    return 0;
+}
+
 // A web_search or web_fetch call, its arguments checked (parseargs).
 // Refused if the configuration no longer offers it, for a URL the
-// address rules refuse or the session was not shown (webseen), or past
-// the tree's searches. A page read on (offset) comes from its spill
+// address rules refuse or the session was not shown (fetchverdict), or
+// past the tree's searches. A page read on (offset) comes from its spill
 // without asking. Otherwise it runs, after asking unless Bypass is on,
 // [web] ask is off or a grant covers it. Plan mode allows both, as they
 // change nothing here. Returns 1 if the call finished, 0 if it goes on.
@@ -12253,39 +12467,22 @@ static b32 webcall(Session *s, Arena scratch, i32 tool, Args *args)
             why = finish(&b);
         }
     } else {
-        url = weburl(&scratch, args->url);
-        Str refused = url.len ? webrefuse(url) : Str{};
-        WebSpill *sp = url.len ? upsert(&s->webspill, url, (Arena *)0) : 0;
-        Buf b(&scratch, 512 + args->url.len);
-        if (!url.len) {
-            print(&b, "Not read: ");
-            print(&b, utf8head(args->url, 300));
-            print(&b, " is not an http or https URL that web_fetch can read.");
-        } else if (refused.len) {
-            print(&b, "Not read: ");
-            print(&b, url);
-            print(&b, " is refused: ");
-            print(&b, refused);
-            print(&b, ". web_fetch reads only public sites by name.");
-        } else if (args->offset>0 && sp) {
-            Str text = webspillread(s, &scratch, url, sp, args->offset);
+        // A page read on comes from its spill, kept by the URL as read
+        Str       kept = weburl(&scratch, args->url);
+        WebSpill *sp   = kept.len && !webrefuse(kept).len
+                         ? upsert(&s->webspill, kept, (Arena *)0) : 0;
+        if (args->offset>0 && sp) {
+            Str text = webspillread(s, &scratch, kept, sp, args->offset);
             if (text.len) {
                 toolstart(s, scratch);
                 toolend(s, scratch, "ok", text, 0, 0, {}, 0);
                 return 1;
             }
         }
-        if (!b.len && !upsert(&s->webseen, url, (Arena *)0)) {
-            print(&b, "Not read: ");
-            print(&b, url);
-            print(&b, " did not appear earlier in the conversation. "
-                      "web_fetch reads only URLs given by the user, found "
-                      "in files or tool output, or in web_search results, "
-                      "exactly as they appeared, never one you composed. "
-                      "Find the page with web_search first.");
-        }
-        why  = b.len ? finish(&b) : Str{};
-        host = webhost(url);
+        FetchVerdict v = fetchverdict(s, &scratch, args->url);
+        why  = fetchrefusal(&scratch, &v, args->url);
+        url  = v.url;
+        host = v.host;
     }
     if (why.len) {
         toolstart(s, scratch);
@@ -12296,59 +12493,18 @@ static b32 webcall(Session *s, Arena scratch, i32 tool, Args *args)
     Grant g = {};
     g.web  = tool==TOOL_WEBSEARCH ? Str("search") : Str("fetch");
     g.host = host;
-    if (bypassing(s) || !cfgbool(trim(cfgget(e->cfg, "web", "", "ask", 0))) ||
-            hasgrant(s, g)) {
+    if (webunasked(s, g)) {
         toolstart(s, scratch);
         return webrun(s, scratch, tool, args);
     }
 
-    Ask *k = &s->ask;
-    *k = {};
-    k->req    = clone(&s->perm, concat(&scratch, c->id, "/ask"));
-    k->tool   = tool;
-    k->grant  = tool==TOOL_WEBSEARCH ? Str("search") : clone(&s->perm, host);
-    k->opened = os_ticks(e->os);
-    b32 wait  = attending(s);
-    i64 delay = cfgwaitms(e->cfg, "guard", "ask_timeout")*MS;
-    if (wait) {
-        askarm(s, delay);
-    }
-    {
-        Str service = webname(e, websearchservice(e));
-        Str what    = tool==TOOL_WEBSEARCH
-            ? concat(&scratch, concat(&scratch, "web search with ", service),
-                     concat(&scratch, ": ", args->query))
-            : concat(&scratch, "read the web page ", url);
-        Buf   b(&scratch, 512 + 2*what.len);
-        EvOut w = sbegin(s, &b, EV_ASK);
-        putstrkey(&w.json, "req", k->req);
-        putstrkey(&w.json, "call", c->id);
-        putstrkey(&w.json, "kind", "web");
-        putstrkey(&w.json, "tool", toolnames[tool]);
-        putstrkey(&w.json, "detail", what);
-        if (tool == TOOL_WEBSEARCH) {
-            putstrkey(&w.json, "query", args->query);
-            putstrkey(&w.json, "service", service);
-        } else {
-            putstrkey(&w.json, "url", url);
-            putstrkey(&w.json, "host", host);
-        }
-        putstrkey(&w.json, "always", k->grant);
-        putstrkey(&w.json, "scope", "web");
-        putintkey(&w.json, "deadline", askdue(s, wait, delay));
-        putstrkey(&w.json, "dflt", "deny");
-        ssend(s, &w);
-    }
-    if (plugallowed(s).len) {
-        resolve(s, scratch, 1, DENY_PLUGIN, plugallowed(s));  // as askpath
-        return 1;
-    }
-    if (!wait) {
-        resolve(s, scratch, 0, DENY_POLICY, {});
-        return 1;
-    }
-    setstate(s, S_ASK);
-    return 0;
+    Str service = webname(e, websearchservice(e));
+    Str what    = tool==TOOL_WEBSEARCH
+        ? concat(&scratch, concat(&scratch, "web search with ", service),
+                 concat(&scratch, ": ", args->query))
+        : concat(&scratch, "read the web page ", url);
+    Str req     = concat(&scratch, c->id, "/ask");
+    return askweb(s, scratch, tool, req, what, args->query, url, host);
 }
 
 // The current web call's ask answered, its tool.start logged (resolve).
@@ -19605,6 +19761,7 @@ static u64 plugsum(Engine *e, Arena scratch, PlugConf *c)
 // would sync the plugins mid-walk, so a sync asked during a walk waits
 // for it to end (plugwalkend).
 static void plugwalkend(Engine *e, Arena scratch);
+static void plugagentserve(Engine *, Plugin *, Arena);
 
 static void plugsync(Engine *e, Arena scratch)
 {
@@ -19715,6 +19872,7 @@ static void plugtick(Engine *e, Arena scratch)
         if (plugsuccdue(p) >= 0) {
             *pp = plugsucceed(p, t, now, plugdone, &ctx);
         }
+        plugagentserve(e, *pp, a);  // the requests for the agent its calls made
     }
     plugwalkend(e, scratch);
 }
@@ -19789,8 +19947,10 @@ static void plugquit(Engine *e, Arena scratch)
 // prefix holds, and their calls fail saying why. A call runs without
 // asking, as the plugin's grants are its permission, and plugins judge
 // it as they judge any call; plan mode runs only a tool whose manifest
-// says it only reads. Each call takes its tool up again from the
-// configuration as it is then, as a command's does.
+// says it only reads. What a call does for the agent is asked about as
+// the agent's own tools would be ("Acting for the agent"). Each call
+// takes its tool up again from the configuration as it is then, as a
+// command's does.
 
 // A plugin's tool as a function of a request's tools array, shaped as
 // an MCP server's are (putmcptool): its description says whose it is.
@@ -19918,14 +20078,25 @@ static void plugtoolstop(Session *s)
     }
 }
 
-// End the current call, of a plugin's tool, and go on to the next.
+static Str agentnoted(Session *, Arena *, Str);
+
+// End the current call, of a plugin's tool, and go on to the next. An
+// ask about a request its plugin made for the agent ends with it, and
+// what the plugin could not do for the agent is noted after text.
 static void plugtoolend(Session *s, Arena scratch, Str status, Str text,
                         Str spill = {}, i64 bytes = 0)
 {
+    if (s->state==S_ASK && s->ask.agent) {
+        Str why = s->cancelled ? Str{} : Str("the plugin's call ended first");
+        resolve(s, scratch, 0, DENY_CANCEL, why);
+    }
     plugtoolstop(s);
     disarm(s, T_TOOL);
     setstate(s, S_IDLE);
-    toolend(s, scratch, status, text, 0, 0, spill, bytes);
+    Str noted = agentnoted(s, &scratch, text);
+    s->agentnotes = {};
+    s->agentmore  = 0;
+    toolend(s, scratch, status, noted, 0, 0, spill, bytes);
     nexttool(s, scratch);
 }
 
@@ -19978,6 +20149,8 @@ static b32 plugtoolcall(Session *s, Arena scratch, PlugTool *pt)
         why = "no longer offers this tool";
     }
     i64 serial = ++s->plugserial;
+    s->agentnotes = {};
+    s->agentmore  = 0;
     if (!why.len && !plugsubmit(p, PJ_TOOL, pluginput(s, &scratch, c, r.root),
                                 os_ticks(e->os) + p->conf.tooltimeout, s->sid, serial)) {
         why = "has too many calls waiting";
@@ -20004,8 +20177,9 @@ static b32 plugtoolcall(Session *s, Arena scratch, PlugTool *pt)
 // return makes it an error; unless the session no longer waits for it.
 static void plugtooled(PlugCtx *c, Plugin *p, PlugJob *j, PlugResult *r)
 {
-    Session *s = findsession(c->e, j->who);
-    if (!s || s->state!=S_TOOL || !s->plugtool || s->plugtooljob!=j->serial) {
+    Session *s      = findsession(c->e, j->who);
+    b32      asking = s && s->state==S_ASK && s->ask.agent;  // about its request
+    if (!s || (s->state!=S_TOOL && !asking) || !s->plugtool || s->plugtooljob!=j->serial) {
         return;  // a call no longer waited for
     }
     Arena scratch = c->scratch;
@@ -20029,6 +20203,436 @@ static void plugtooled(PlugCtx *c, Plugin *p, PlugJob *j, PlugResult *r)
     }
     CutText t = cuttext(s, &scratch, text);
     plugtoolend(s, scratch, r->code ? Str("error") : Str("ok"), t.text, t.spill, t.bytes);
+}
+
+
+// Acting for the agent
+//
+// A call of a plugin's tool, or a judgment of a call, may act for its
+// session through agent_* (plugin.cpp, "The agent's authority"): read,
+// stat and list the agent's files, write them, and fetch its pages, by
+// the rules the agent's own tools follow. Its role must have the tool
+// (read; write or edit; web_fetch), a path is judged as theirs are
+// (pathpre, pathrefusal), and a URL as web_fetch's (fetchverdict).
+// Where they would ask, a tool's call asks as it runs, naming its tool
+// and plugin, its time stopped meanwhile (plugpause): the session goes
+// from S_TOOL to S_ASK and back, the ask logged between the call's
+// tool.start and its tool.end, and the request served once allowed. An
+// "always" is the agent's grant, which its own tools use too. A
+// judgment never asks, and never writes: what would be asked about is
+// refused, in its plugin's log. A write is the agent's change, its
+// snapshots the call's, which rewind and Undo put back, and what it
+// changes (instructions, the configuration) is taken up again as for
+// the agent's own. What is refused or denied is noted on the call's
+// result (agentnoted), so that the model learns what was not done.
+
+enum : i32 {
+    AGENT_NOTES = 8,  // a call's notes, past which they are only counted
+};
+
+static Str agentops[] = {"", "agent_fs_read", "agent_fs_write", "agent_fs_stat",
+                         "agent_fs_list", "agent_http_open"};
+
+// The session a slot's request for the agent acts for: its call's,
+// while that call is still waited for, else null.
+static Session *agentsession(Engine *e, PlugSlot *ps)
+{
+    PlugJob *j = ps->job;
+    Session *s = j ? findsession(e, j->who) : 0;
+    if (!s) {
+        return 0;
+    } else if (ps->jobkind == PJ_JUDGE) {
+        return s->state==S_PLUGIN && s->plugserial==j->serial ? s : 0;
+    }
+    b32 runs = s->state==S_TOOL || (s->state==S_ASK && s->ask.agent);
+    return ps->jobkind==PJ_TOOL && runs && s->plugtool && s->plugtooljob==j->serial
+           ? s : 0;
+}
+
+// What a plugin did, or failed to do, for the agent, noted on its call's
+// result.
+static void agentnote(Session *s, Str note)
+{
+    if (s->agentnotes.len < AGENT_NOTES) {
+        Str c = clone(&s->perm, note);
+        s->agentnotes = push(&s->perm, s->agentnotes, c);
+    } else {
+        s->agentmore++;
+    }
+}
+
+// A plugin tool's result, text, with its notes after it (agentnote).
+static Str agentnoted(Session *s, Arena *a, Str text)
+{
+    if (!s->agentnotes.len) {
+        return text;
+    }
+    Buf b(a, text.len + 1024);
+    print(&b, text);
+    print(&b, "\n\nProspero's notes on what the plugin tried to do for you:");
+    for (iz i = 0; i < s->agentnotes.len; i++) {
+        print(&b, "\n- ");
+        print(&b, s->agentnotes[i]);
+    }
+    if (s->agentmore) {
+        print(&b, "\n(and ");
+        print(&b, s->agentmore);
+        print(&b, " more)");
+    }
+    return finish(&b);
+}
+
+// Who acts, in the texts of a request for the agent: "the plugin
+// NAME's use".
+static Str agentwho(Arena *a, Plugin *p, Str use)
+{
+    Buf b(a, 64 + p->name.len);
+    print(&b, "the plugin ");
+    print(&b, p->name);
+    print(&b, "'s ");
+    print(&b, use);
+    return finish(&b);
+}
+
+// A request for the agent refused, why noted on its call's result, or
+// in its plugin's log for a judgment, which has no result.
+static void agentrefuse(Session *s, PlugSlot *ps, Str why)
+{
+    PlugAgent *q = plugagentreq(ps);
+    if (ps->jobkind == PJ_JUDGE) {
+        pluglogf(ps->p, PLOG_HOST, agentops[q->op], " refused, for a judgment: ",
+                 utf8head(why, 600));
+    } else {
+        agentnote(s, why);
+    }
+    plugagentdone(ps, PLUG_EDENIED, {});
+}
+
+// A request a judgment may not make, as it would ask: refused, saying
+// why in its plugin's log.
+static void agentunasked(PlugSlot *ps, Str why)
+{
+    PlugAgent *q = plugagentreq(ps);
+    pluglogf(ps->p, PLOG_HOST, agentops[q->op], " refused, for a judgment, which "
+             "never asks: ", utf8head(why, 600));
+    plugagentdone(ps, PLUG_EDENIED, {});
+}
+
+// The req of an ask about a request for the agent: CALL/agent.ID.
+static Str agentreq(Session *s, Arena *a, PlugSlot *ps)
+{
+    Block *c = &s->calls[s->callidx];
+    Buf    b(a, 32 + c->id.len);
+    print(&b, c->id);
+    print(&b, "/agent.");
+    print(&b, ps->wait.job);
+    return finish(&b);
+}
+
+// Ask the user about a path that a tool's call reads or writes for the
+// agent, as the agent's own tools would ask (askpath), naming the call's
+// tool and its plugin, the call's time stopped while it asks.
+static void agentaskpath(Session *s, PlugSlot *ps, Arena scratch, b32 read, Str who,
+                         GuardPath *gp, b32 isdir)
+{
+    Block *c   = &s->calls[s->callidx];
+    Str    req = agentreq(s, &scratch, ps);
+    plugpause(ps, os_ticks(s->e->os));
+    disarm(s, T_TOOL);
+    askpath(s, scratch, read ? TOOL_READ : TOOL_WRITE, who, read, !read, isdir, gp,
+            req, {}, c->name, 0, ps->p->name, ps->wait.job);
+}
+
+// Likewise, a page it fetches for the agent, as web_fetch would ask.
+static void agentaskweb(Session *s, PlugSlot *ps, Arena scratch, Str who, Str url,
+                        Str host)
+{
+    Block *c    = &s->calls[s->callidx];
+    Str    req  = agentreq(s, &scratch, ps);
+    Str    what = concat(&scratch, concat(&scratch, who, " of the web page "), url);
+    plugpause(ps, os_ticks(s->e->os));
+    disarm(s, T_TOOL);
+    askweb(s, scratch, TOOL_WEBFETCH, req, what, {}, url, host, c->name, ps->p->name,
+           ps->wait.job);
+}
+
+// A write for the agent, as its write tool makes one: missing folders
+// made first, the file snapshot before and after as the call's change,
+// and the configuration, if it is that, loaded again, its problems
+// noted. The agent didn't see what was written, so a changed
+// instruction file is told of as anyone's change is.
+static void agentwrite(Session *s, PlugSlot *ps, Arena scratch, Str path)
+{
+    Os        *os   = s->e->os;
+    PlugAgent *q    = plugagentreq(ps);
+    Str        data = q->data.data ? q->data : Str{(u8 *)"", 0};
+    Stat       st   = os_stat(os, scratch, path);
+    if (q->mode==PF_CREATE && st.type!=STAT_MISSING) {
+        plugagentdone(ps, PLUG_EEXIST, {});
+        return;
+    } else if (st.type==STAT_DIR || st.type==STAT_OTHER) {
+        plugagentdone(ps, PLUG_ETYPE, {});
+        return;
+    }
+    Str dir = parentdir(path);
+    if (dir.len && os_stat(os, scratch, dir).type!=STAT_DIR && !os_mkdirs(os, scratch, dir)) {
+        plugagentdone(ps, PLUG_EIO, {});
+        return;
+    }
+
+    SnapPre pre   = snapbefore(s, scratch, path);
+    i32     r     = PLUG_EIO;
+    Str     wrote = data;
+    if (q->mode == PF_CREATE) {
+        i32 made = os_writenew(os, scratch, path, data);
+        r = made>0 ? 0 : made==0 ? PLUG_EEXIST : PLUG_EIO;
+    } else if (q->mode == PF_REPLACE) {
+        r = os_write(os, scratch, path, data) ? 0 : PLUG_EIO;
+    } else {
+        iz  fd = os_logopen(os, scratch, path);
+        b32 ok = fd>=0 && (!data.len || os_logwrite(os, fd, data));
+        if (fd >= 0) {
+            os_logclose(os, fd);
+        }
+        r = ok ? 0 : PLUG_EIO;
+        if (ok) {
+            // The snapshot's after is the whole file
+            Read rd = os_read(os, &scratch, path, (iz)FILE_MAX);
+            wrote = rd.err ? Str{} : rd.data.data ? rd.data : Str{(u8 *)"", 0};
+        }
+    }
+    snapafter(s, scratch, path, &pre, r ? Str{} : wrote, 0);
+    if (!r) {
+        instrlazy(s, scratch, path);
+        Slice<Str> paths = {};
+        paths = push(&scratch, paths, path);
+        Str said = trim(cfgwrote(s, &scratch, paths, {}));
+        if (said.len) {
+            agentnote(s, said);
+        }
+    }
+    plugagentdone(ps, r, {});
+}
+
+// A file request for the agent: read, stat, list or write.
+static void agentfile(Session *s, PlugSlot *ps, Arena scratch)
+{
+    Engine    *e     = s->e;
+    PlugAgent *q     = plugagentreq(ps);
+    b32        judge = ps->jobkind == PJ_JUDGE;
+    b32        read  = q->op != PA_WRITE;
+    Str        who   = agentwho(&scratch, ps->p, read ? Str("read") : Str("write"));
+    b32        has   = read ? tooloffered(&s->te, TOOL_READ)
+                            : tooloffered(&s->te, TOOL_WRITE) ||
+                              tooloffered(&s->te, TOOL_EDIT);
+    if (!has) {
+        Buf b(&scratch, 256 + who.len + q->path.len);
+        print(&b, "Not done: ");
+        print(&b, who);
+        print(&b, " of ");
+        print(&b, utf8head(q->path, 300));
+        print(&b, read ? Str(" acts as your read tool, which your role leaves out.")
+                       : Str(" acts as your write and edit tools, which your role "
+                             "leaves out."));
+        agentrefuse(s, ps, finish(&b));
+        return;
+    }
+
+    PathPre v = pathpre(s, &scratch, read, who, q->path);
+    if (v.how == PV_REFUSE) {
+        agentrefuse(s, ps, v.why);
+        return;
+    } else if (v.how==PV_ASK && !q->allowed && judge) {
+        agentunasked(ps, guardwhy(&scratch, who, &v.gp, s->guard.cwd));
+        return;
+    } else if (v.how==PV_ASK && !q->allowed) {
+        b32 isdir = q->op==PA_LIST && os_stat(e->os, scratch, v.gp.path).type==STAT_DIR;
+        agentaskpath(s, ps, scratch, read, who, &v.gp, isdir);
+        return;
+    }
+    Str path = v.gp.path;
+    Str why  = pathrefusal(s, &scratch, read, who, path);
+    if (why.data) {
+        agentrefuse(s, ps, why);
+        return;
+    }
+
+    switch (q->op) {
+    case PA_READ: {
+        Read rd = os_readat(e->os, &scratch, path, q->off, q->cap);
+        if (rd.err) {
+            plugagentdone(ps, plugreaderr(rd.err), {});
+            return;
+        } else if (!judge) {
+            instrlazy(s, scratch, path);
+        }
+        plugagentdone(ps, (i32)rd.data.len, rd.data);
+    } return;
+
+    case PA_STAT:
+        plugagentstat(ps, os_stat(e->os, scratch, path));
+        return;
+
+    case PA_LIST: {
+        // As the read tool lists a folder: its files and folders
+        Stat st = os_stat(e->os, scratch, path);
+        if (st.type != STAT_DIR) {
+            plugagentdone(ps, st.type==STAT_MISSING ? PLUG_ENOTFOUND : PLUG_ETYPE, {});
+            return;
+        } else if (!judge) {
+            instrlazy(s, scratch, path);
+        }
+        Dirent *head = os_list(e->os, &scratch, path);
+        plugagentlist(ps, head, scratch);
+    } return;
+
+    case PA_WRITE:
+        agentwrite(s, ps, scratch, path);
+        return;
+    }
+}
+
+// A fetch for the agent: refused, asked about, or opened as a handle of
+// the call's, a GET as web_fetch makes it.
+static void agentfetch(Session *s, PlugSlot *ps, Arena scratch)
+{
+    Engine    *e   = s->e;
+    PlugAgent *q   = plugagentreq(ps);
+    Str        who = agentwho(&scratch, ps->p, "fetch");
+    if (!tooloffered(&s->te, TOOL_WEBFETCH) || !webfetchon(e)) {
+        Buf b(&scratch, 256 + who.len + q->url.len);
+        print(&b, "Not done: ");
+        print(&b, who);
+        print(&b, " of ");
+        print(&b, utf8head(q->url, 300));
+        print(&b, !webfetchon(e)
+                  ? Str(" acts as web_fetch, and reading web pages is off in "
+                        "the configuration ([web] fetch).")
+                  : Str(" acts as your web_fetch, which your role leaves out."));
+        agentrefuse(s, ps, finish(&b));
+        return;
+    } else if (webfetchrelayed(e)) {
+        pluglog(ps->p, PLOG_HOST, "agent_http_open: this engine reads the web "
+                "through a connected computer, which plugins can't use yet");
+        plugagentdone(ps, PLUG_EIO, {});
+        return;
+    }
+
+    FetchVerdict v = fetchverdict(s, &scratch, q->url);
+    if (v.how == PV_REFUSE) {
+        agentrefuse(s, ps, fetchrefusal(&scratch, &v, q->url));
+        return;
+    } else if (v.how==PV_ASK && !q->allowed && ps->jobkind==PJ_JUDGE) {
+        Str why = concat(&scratch, concat(&scratch, who, " of "), v.url);
+        agentunasked(ps, concat(&scratch, why, " needs the user's approval"));
+        return;
+    } else if (v.how==PV_ASK && !q->allowed) {
+        agentaskweb(s, ps, scratch, who, v.url, v.host);
+        return;
+    }
+    plugagentfetch(ps, scratch, v.url, webfetchheaders);
+}
+
+// Serve the requests for the agent that p's calls made, and those of
+// the plugin loading to replace it, each for the session of its call,
+// within the plugins' walk, so that a write to the configuration loads
+// them again only after.
+static void plugagentserve(Engine *e, Plugin *p, Arena scratch)
+{
+    assert(e->plugwalk > 0);
+    for (Plugin *q = p; q; q = q->succ) {
+        for (PlugSlot *ps; (ps = plugagentnext(q));) {
+            Session *s = agentsession(e, ps);
+            if (!s) {
+                plugagentdone(ps, PLUG_ECANCELED, {});
+            } else if (plugagentreq(ps)->op == PA_FETCH) {
+                agentfetch(s, ps, scratch);
+            } else {
+                agentfile(s, ps, scratch);
+            }
+        }
+    }
+}
+
+// Why a plugin's fetch for the agent was not done, its ask denied.
+static Str agentwebdenial(Arena *a, Str who, Str url, i32 by, Str note, i64 wait)
+{
+    Buf b(a, 512 + who.len + url.len + note.len);
+    switch (by) {
+    case DENY_USER:
+        print(&b, "Not done: the user denied ");
+        print(&b, who);
+        print(&b, " of ");
+        print(&b, url);
+        putbyte(&b, '.');
+        if (note.len) {
+            print(&b, " The user's note: ");
+            print(&b, note);
+        }
+        break;
+    case DENY_TIMEOUT:
+        print(&b, "Not done: ");
+        print(&b, who);
+        print(&b, " of ");
+        print(&b, url);
+        print(&b, " needs the user's approval, and nobody answered within ");
+        print(&b, wait);
+        print(&b, " seconds.");
+        break;
+    default:
+        print(&b, "Not done: ");
+        print(&b, who);
+        print(&b, " of ");
+        print(&b, url);
+        print(&b, " needs the user's approval, and nobody is there to give it "
+                  "in this run.");
+    }
+    return finish(&b);
+}
+
+// The answer to an ask about a request that a plugin tool's call made
+// for the agent (resolve): the call goes on (S_TOOL), its time running
+// again; allowed, the request is served at the plugins' next step,
+// without asking again; else refused, and noted, but where the call
+// ends with the ask. Without the request, its call is over, or soon.
+static void plugagentanswered(Session *s, Arena scratch, b32 allow, i32 by, Str note,
+                              i64 wait)
+{
+    Engine   *e   = s->e;
+    Ask      *k   = &s->ask;
+    PlugSlot *ps  = plugagentfind(e->plugins, k->agentid);
+    i64       now = os_ticks(e->os);
+    setstate(s, S_TOOL);
+    if (ps) {
+        plugunpause(ps, now);
+    }
+    i64 left = ps && ps->deadline ? ps->deadline - now : 0;
+    arm(s, T_TOOL, (left>0 ? left : 0) + 10*SEC);
+    if (!ps) {
+        return;
+    } else if (allow) {
+        plugagentallow(ps);
+        return;
+    }
+    if (by != DENY_CANCEL) {
+        Str why = {};
+        if (k->tool == TOOL_WEBFETCH) {
+            Str who = agentwho(&scratch, ps->p, "fetch");
+            why = agentwebdenial(&scratch, who, k->agenturl, by, note, wait);
+        } else {
+            GuardDenial d = {};
+            d.tool = k->cmdwho;
+            d.gp   = k->gp;
+            d.cwd  = s->guard.cwd;
+            d.hint = k->hint;
+            d.by   = by;
+            d.note = note;
+            d.wait = wait;
+            why = guarddenial(&scratch, &d);
+        }
+        agentnote(s, why);
+    }
+    plugagentdone(ps, by==DENY_CANCEL ? PLUG_ECANCELED : PLUG_EDENIED, {});
 }
 
 
@@ -20087,26 +20691,17 @@ static b32 runtool(Session *s, Arena scratch)
         return runfile(s, scratch, tool, s->guard.cwd, &args);
     }
     if (!s->blocked && tool!=TOOL_NONE && toolhaspath(tool) && !args.issues.len) {
-        Str       want = args.path.data ? args.path : Str(".");
-        GuardPath g    = guardpath(e->os, &scratch, &s->guard, want, toolreads(tool));
-        if (!toolreads(tool) && inmemdir(s, scratch, g.path)) {
+        Str     want = args.path.data ? args.path : Str(".");
+        PathPre v    = pathpre(s, &scratch, toolreads(tool), toolnames[tool], want);
+        if (v.how == PV_REFUSE) {
             toolstart(s, scratch);
-            Str text = memrefusal(s, &scratch, toolnames[tool], g.path);
-            toolend(s, scratch, "denied", text, 0, 0, {}, 0);
+            toolend(s, scratch, "denied", v.why, 0, 0, {}, 0);
             return 1;
-        }
-        b32       mine = isplanfile(s, g.path) ||  // the harness's own file
-                         (toolreads(tool) && !g.deny.data &&
-                          ancestorplan(s, scratch, g.path));
-        b32       plan = planning(s) && !toolreads(tool);  // refused
-        g.config = !toolreads(tool) && !mine && !plan && !bypass &&
-                   ((cfgfile(s, scratch, g.path) && !cfggranted(s, scratch, g.path)) ||
-                    gitcontrol(s, scratch, g.path));
-        if ((!g.inside || g.config) && !mine && !plan && !bypass) {
-            return askcall(s, scratch, tool, &g);
+        } else if (v.how == PV_ASK) {
+            return askcall(s, scratch, tool, &v.gp);
         }
         toolstart(s, scratch);
-        return runfile(s, scratch, tool, g.path, &args);  // refused in plan mode
+        return runfile(s, scratch, tool, v.gp.path, &args);  // refused in plan mode
     }
 
     if (!s->blocked && tool==TOOL_DESKTOP && !args.issues.len) {
@@ -21697,6 +22292,12 @@ static void cancelturn(Session *s, Arena scratch)
         nexttool(s, scratch);  // the rest are not run, then the turn ends
         return;
     case S_ASK:
+        if (s->ask.agent) {
+            // A plugin tool's, as it runs: the call ends too
+            plugtoolend(s, scratch, "cancelled", "Stopped: the user cancelled the "
+                        "turn, perhaps after the plugin did some of it.");
+            return;
+        }
         resolve(s, scratch, 0, DENY_CANCEL, {});
         nexttool(s, scratch);
         return;

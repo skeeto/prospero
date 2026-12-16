@@ -3795,7 +3795,7 @@ def sc_mcp_http_timeout(model, n, req):
 # prompt that began the turn picks the reply, and the step is how many
 # responses the turn has had so far.
 
-GUI_PROMPTS = ("Ask a plugin", "Use a plugin tool", "Stream slowly", "Run the tools", "be allowed", "wait for nobody",
+GUI_PROMPTS = ("Ask a plugin", "Use a plugin tool", "Act for the agent", "Stream slowly", "Run the tools", "be allowed", "wait for nobody",
                "Steer me", "Cancel me", "Close me", "Stream fast", "Stream at 100",
                "Say hello", "Stall for", "Fail once", "Hold me", "Show the themes",
                "Start subagents", "Start more subagents", "Report as a subagent",
@@ -4437,6 +4437,14 @@ def sc_gui(model, n, req):
             yield from tool(model, n, "tt_echo", {"text": "from the GUI"})
         else:
             yield from answer(model, "Echoed.")
+    elif "Act for the agent" in prompt:
+        # A plugin tool's write outside the workspace, for the agent (the
+        # checklist's [plugin agent]), which asks as it runs
+        if step == 0:
+            yield from tool(model, n, "ag_write", {"path": "../gui-agent.txt",
+                                                   "text": "from the plugin\n"})
+        else:
+            yield from answer(model, "Acted.")
     elif "Show the themes" in prompt:
         # Reasoning, markdown with code, an edit (a diff), then a write
         # outside that asks, which the checklist answers
@@ -7935,6 +7943,19 @@ sc_plugin_tool_plan = sc_command_calls
 sc_plugin_tool_failed = sc_command_calls
 sc_plugin_tool_judged = sc_command_calls
 sc_plugin_github = sc_command_calls
+sc_plugin_agent_read = sc_command_calls
+sc_plugin_agent_write = sc_command_calls
+sc_plugin_agent_ask = sc_command_calls
+sc_plugin_agent_unattended = sc_command_calls
+sc_plugin_agent_plan = sc_command_calls
+sc_plugin_agent_config = sc_command_calls
+sc_plugin_agent_cancel = sc_command_calls
+sc_plugin_agent_pause = sc_command_calls
+sc_plugin_agent_crash = sc_command_calls
+sc_plugin_agent_fetch = sc_command_calls
+sc_plugin_agent_judge = sc_command_calls
+sc_plugin_agent_badcall = sc_command_calls
+sc_plugin_outline = sc_command_calls
 
 
 SCENARIOS = {name[3:]: fn for name, fn in globals().items()
@@ -8086,7 +8107,8 @@ class Handler(BaseHTTPRequestHandler):
     # and .../search/public, Brave's (for the brave plugin) at
     # /web/api.search.brave.com/res/v1/web/search, testplug's search kind
     # at /web/search.test.example/search, testtool's requests at
-    # /web/plugin.test.example/NONCE/NAME, the github example's at
+    # /web/plugin.test.example/NONCE/NAME, testagent's at
+    # /web/agent.example/NONCE/NAME, the github example's at
     # /web/api.github.com/repos/octo/NONCE/..., and SearXNG at
     # /searxng/search
 
@@ -8121,6 +8143,8 @@ class Handler(BaseHTTPRequestHandler):
             self.testsearch(raw)
         elif url.path.startswith("/web/plugin.test.example/"):
             self.plugtest(url.path, method, raw)
+        elif url.path.startswith("/web/agent.example/"):
+            self.agentpage(url.path)
         elif url.path.startswith("/web/api.github.com/"):
             try:
                 self.github(url.path)
@@ -8293,6 +8317,23 @@ class Handler(BaseHTTPRequestHandler):
                             {"Location": f"https://plugin.test.example/{parts[3]}/target"})
         elif name == "big":
             self.send_bytes(200, "text/plain", (b"0123456789abcdef" * 4 + b"\n") * 1300)
+        else:
+            self.send_bytes(404, "text/plain", b"not found")
+
+    def agentpage(self, path):
+        # testagent's ag_get, as web_fetch's GET: page answers; same
+        # redirects to page, on its own host; other to another host
+        parts = path.split("/")  # "", "web", HOST, NONCE, NAME
+        nonce = parts[3] if len(parts) > 3 else ""
+        name = parts[4] if len(parts) > 4 else ""
+        if name == "page":
+            self.send_bytes(200, "text/plain", f"agent page {nonce}".encode())
+        elif name == "same":
+            self.send_bytes(302, "text/plain", b"moved here",
+                            {"Location": f"https://agent.example/{nonce}/page"})
+        elif name == "other":
+            self.send_bytes(302, "text/plain", b"moved away",
+                            {"Location": f"https://other.example.org/{nonce}/page"})
         else:
             self.send_bytes(404, "text/plain", b"not found")
 

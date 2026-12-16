@@ -2465,16 +2465,18 @@ def main():
         gitrepo(work)
         before = config(curl, model)
     elif args.mode == "plugins":
-        # Four plugins (tests/plugins): asker asks about every call, bad
-        # imports what Prospero doesn't provide (prospero.agent_http_open),
-        # so it fails to load, brave offers the search kind [web] search
-        # names, and tools offers the agent tools
+        # Five plugins (tests/plugins): asker asks about every call, bad
+        # imports what Prospero doesn't provide (WASI's fd_write), so it
+        # fails to load, brave offers the search kind [web] search
+        # names, tools offers the agent tools, and agent tools that act
+        # for the agent
         plugdir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "plugins")
         extra = "\n[web]\nsearch = brave\n"
         for name, module, settings in (("asker", "testplug", "setting.mode = ask\n"),
-                                       ("bad", "refused-agent", ""),
+                                       ("bad", "refused-wasi", ""),
                                        ("brave", "brave", ""),
-                                       ("tools", "testtool", "hosts = example.com\n")):
+                                       ("tools", "testtool", "hosts = example.com\n"),
+                                       ("agent", "testagent", "")):
             with open(os.path.join(plugdir, f"{module}.wasm"), "rb") as f:
                 path = host.path(f"{name}.wasm")
                 host.write(path, f.read())
@@ -2866,6 +2868,10 @@ def main():
     if "imgui assertion failed" in out:
         problems.append("an ImGui assertion failed: " +
                         [l for l in lines if "imgui assertion failed" in l][0].strip())
+    if args.mode == "plugins":
+        got = host.read(host.path("gui-agent.txt"))
+        if got != "from the plugin\n":
+            problems.append(f"the plugin tool's write for the agent: {got!r}")
     if args.mode == "settings":
         after = host.read(ini) or ""
         # Enter saved "!", and leaving by Tab the rest; what was typed in the

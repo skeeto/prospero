@@ -36,10 +36,13 @@
 // in the same queue, but they may not wait, and their result has the
 // handler's return value and the reply's body (PlugResult).
 //
-// This milestone runs prospero_init, prospero_fini, prospero_on_tool_call,
-// prospero_on_record, prospero_search_encode and prospero_search_decode,
-// with sleep and the files' imports. A module importing one of HTTP's or
-// the agent's is refused, its problem naming the import.
+// The agent's authority. A tool call, or a judgment of one, may act for
+// the session it is about (agent_*): each such request waits for the
+// engine to serve it, as the agent's own tools would (PW_AGENT), which
+// may ask the user first, the call's time stopped while it asks.
+//
+// Every import of prospero.h is provided but WASI's: a module importing
+// WASI is refused, its problem naming the import.
 //
 // This is free and unencumbered software released into the public domain.
 
@@ -203,14 +206,16 @@ enum : i32 {
     PW_SLEEP,       // until
     PW_FILE,        // the plugins' pool's job, by its id
     PW_HTTP,        // a handle's head (http_open) or more of its body
+    PW_AGENT,       // the engine, acting for the agent: its request (PlugAgent)
 };
 
 struct PlugWait {
     i32     kind;
     b32     done;    // over: result (and out) say how
     i64     until;   // PW_SLEEP: os_ticks
-    i64     job;     // PW_FILE: its id; PW_HTTP: the handle
-    Region *region;  // PW_FILE: the job's, the plugin's to release, if not null
+    i64     job;     // PW_FILE, PW_AGENT: its id; PW_HTTP: the handle
+    Region *region;  // PW_FILE: the job's, the plugin's to release, if not
+                     // null; PW_AGENT: the request's, the PlugAgent first
     i32     result;  // done: the import's result
     Str     out;     // done: bytes for the guest, in region
 };
@@ -227,7 +232,8 @@ struct PlugFs {
 };
 
 // The engine's, for plugins' requests: its mailbox, and their ids, each
-// (u64)1<<62 | serial, by which the engine knows their records.
+// (u64)1<<62 | serial, by which the engine knows their records. The
+// agent's requests (PlugAgent) take their ids from the same serial.
 struct PlugNet {
     Mailbox *mbox;    // null: no network
     u64      serial;
@@ -252,6 +258,10 @@ struct PlugHttp {
     b32     ended;     // no more comes: err says how it ended
     i32     err;       // 0, or an import's error, once what's held is read
     i64     deadline;  // os_ticks its timeout ends, 0 for none
+    b32     agent;     // agent_http_open's, which follows a redirect on its host:
+    Str     url;       // its URL now, in the head's room
+    Str     headers;   // what each of its requests sends, likewise
+    i32     hops;      // redirects followed
 };
 
 // An instance, and the call running in it: the plugin's main instance,
@@ -277,6 +287,8 @@ struct PlugSlot {
     i64            busy;        // os_ticks it computed, the waits between slices left out
     i64            need;        // fuel the stopped step needs
     i64            deadline;    // the call's, in os_ticks; 0 for none (fini)
+    b32            paused;      // its time stopped, as the user is asked (plugpause)
+    i64            pausedat;    // since then, in os_ticks
     b32            cancel;      // cancelled: its imports return ECANCELED
     b32            late;        // cancelled at its deadline
     PlugWait       wait;        // what it waits for, in an import
@@ -338,7 +350,9 @@ struct Plugin {
     u64            recmask;     // the records it takes, by EV kind
     b32            usesfiles;   // it imports fs_*
     b32            usessleep;   // and sleep
-    b32            usesnet;     // and http_*
+    b32            usesnet;     // and http_open
+    b32            usesagentfs; // and agent_fs_*
+    b32            usesagentweb;  // and agent_http_open
 
     // Its instances: the main one (slots[0]), then the workers
     PlugSlot       slots[PLUG_SLOTS];
@@ -960,22 +974,32 @@ static b32 plugsame(Str a, Str b, b32 win)
 // Windows, win), no ':' past a drive, relative to the plugin's own
 // folder. Normalized, it must lie in that folder or a write grant, or
 // for a read (not write), a read grant.
-static PlugPath plugpath(Plugin *p, Arena *a, Str raw, b32 write, b32 win)
+// A path's bytes as an import takes them: UTF-8 without NUL, up to
+// FS_PATHMAX. Returns 0, else an error.
+static i32 plugpathbytes(Str raw)
 {
-    PlugPath r = {};
-    r.err = PLUG_EINVAL;
     if (!raw.len) {
-        return r;
+        return PLUG_EINVAL;
     } else if (raw.len > FS_PATHMAX) {
-        r.err = PLUG_ELIMIT;
-        return r;
+        return PLUG_ELIMIT;
     }
     for (iz i = 0; i < raw.len;) {
         i32 c = utf8strict(raw, &i);
         if (c<=0 || (c>=0xd800 && c<=0xdfff)) {
-            return r;
+            return PLUG_EINVAL;
         }
     }
+    return 0;
+}
+
+static PlugPath plugpath(Plugin *p, Arena *a, Str raw, b32 write, b32 win)
+{
+    PlugPath r = {};
+    r.err = plugpathbytes(raw);
+    if (r.err) {
+        return r;
+    }
+    r.err = PLUG_EINVAL;
     for (iz i = win && isdrive(raw) ? 2 : 0; win && i<raw.len; i++) {
         if (raw[i] == ':') {
             return r;  // a stream, or a device
@@ -1054,6 +1078,14 @@ static void plugput64(u8 *d, i64 v)
     for (i32 i = 0; i < 8; i++) {
         d[i] = (u8)((u64)v >> (8*i));
     }
+}
+
+// A path's type, size and time, as fs_stat gives them: 24 bytes at d.
+static void plugputstat(u8 *d, Stat st)
+{
+    plugput64(d,    st.type==STAT_FILE ? st.size : 0);
+    plugput64(d+8,  st.mtime * 1000000);
+    plugput64(d+16, st.type==STAT_FILE ? 1 : st.type==STAT_DIR ? 2 : 3);
 }
 
 // A path's directory, normalized: the root of one at the root.
@@ -1184,9 +1216,7 @@ static i32 plugfsdo(FsCall *c, PlugFsJob *j, Arena a)
         if (st.type == STAT_MISSING) {
             return PLUG_ENOTFOUND;
         }
-        plugput64(j->out.data,    st.type==STAT_FILE ? st.size : 0);
-        plugput64(j->out.data+8,  st.mtime * 1000000);
-        plugput64(j->out.data+16, st.type==STAT_FILE ? 1 : st.type==STAT_DIR ? 2 : 3);
+        plugputstat(j->out.data, st);
         j->out.len = 24;
         return 0;
 
@@ -1256,15 +1286,17 @@ static void plugfsdone(void *owner, FsJob *job, Arena)
     w->out = j->out;
 }
 
-// Let go of a file wait's job and region: a job still out is abandoned,
-// its region then the pool's when fsabandon says so.
-static void plugfsgiveup(PlugSlot *s)
+// Let go of a wait's region: a file job's, or the agent's request's. A
+// file job still out is abandoned, its region then the pool's when
+// fsabandon says so.
+static void plugwaitgiveup(PlugSlot *s)
 {
     Plugin   *p = s->p;
     PlugWait *w = &s->wait;
-    if (w->kind != PW_FILE) {
+    if (w->kind!=PW_FILE && w->kind!=PW_AGENT) {
         return;
-    } else if (!w->done && p->fs && p->fs->pool && fsabandon(p->fs->pool, w->job)) {
+    } else if (w->kind==PW_FILE && !w->done && p->fs && p->fs->pool &&
+               fsabandon(p->fs->pool, w->job)) {
         w->region = 0;
     }
     if (w->region) {
@@ -1357,9 +1389,9 @@ static int plugfsbegin(swashm_Call *c, i32 op, Str raw, Str data, iz cap, i64 of
     return SWASHM_YIELDED;
 }
 
-// A file import called again, its job answered: the answer's bytes
-// copied to dst, which holds them, its result returned, and its region
-// let go.
+// A file import called again, its job answered, or an agent_* import,
+// its request answered: the answer's bytes copied to dst, which holds
+// them, its result returned, and its region let go.
 static int plugfsend(swashm_Call *c, u8 *dst)
 {
     PlugSlot *s = (PlugSlot *)c->user;
@@ -1536,6 +1568,12 @@ static Str plughttpkeep(PlugHttp *h, Str b)
     return {d, b.len};
 }
 
+// The import that opened a handle, as its log lines name it.
+static Str plughttpname(PlugHttp *h)
+{
+    return h->agent ? Str("agent_http_open: ") : Str("http_open: ");
+}
+
 // The response ends early, with err: no more comes, and the bytes held
 // back go, as a secret may begin in them.
 static void plughttpfail(Plugin *p, PlugHttp *h, i32 err, Str why)
@@ -1545,7 +1583,7 @@ static void plughttpfail(Plugin *p, PlugHttp *h, i32 err, Str why)
     h->err   = err;
     h->len  -= h->pend;
     h->pend  = 0;
-    pluglogf(p, PLOG_HOST, "http_open: ", h->show, why);
+    pluglogf(p, PLOG_HOST, plughttpname(h), h->show, why);
 }
 
 // The body's bytes not yet released, with the secrets taken out, then
@@ -1608,6 +1646,40 @@ static Str plughttphead(Plugin *p, Arena *a, i32 status, Str lines)
     return finish(&b);
 }
 
+// A raw head's Location, else null: its "Name: value\r\n" lines.
+static Str plughttplocation(Str lines)
+{
+    for (Str rest = lines; rest.len;) {
+        iz  end  = find(rest, "\r\n");
+        Str line = end<0 ? rest : takehead(rest, end);
+        rest = end<0 ? Str{} : cuthead(rest, end+2);
+        iz  colon = find(line, ":");
+        if (colon>0 && equalfold(trim(takehead(line, colon)), "location")) {
+            return trim(cuthead(line, colon+1));
+        }
+    }
+    return {};
+}
+
+// A handle's request sent: its id, and its record's mailbox and limits.
+// Returns 0 if it could not be begun.
+static b32 plughttpgo(Plugin *p, PlugHttp *h, Arena a, Str method, Str url, Str headers,
+                      Str body)
+{
+    HttpReq hr = {};
+    hr.method    = method;
+    hr.url       = webtestat(&a, p->net->test, url);
+    hr.headers   = headers;
+    hr.body      = body;
+    hr.connectms = PLUG_CONNECTMS;
+    hr.readms    = 0;  // its deadline governs
+    hr.maxbytes  = (i64)1 << 30;
+    hr.mbox      = p->net->mbox;
+    hr.id        = h->id = (u64)1<<62 | ++p->net->serial;
+    h->os = os_http(p->os, &hr, a);
+    return h->os != 0;
+}
+
 // A response's record for a plugin's request, by its id: its head kept
 // as http_head gives it, its body held for http_read, its end noted, and
 // the call that waits for it resumed. Returns 0 if it's no plugin's.
@@ -1635,6 +1707,25 @@ static b32 plughttprecord(Plugin *list, Arena scratch, u32 type, u64 id, Str dat
     Plugin   *p = s->p;
     PlugWait *w = &s->wait;
     b32       waits = w->kind==PW_HTTP && w->job==k+1 && !w->done;
+
+    if (type==HTTP_HEAD && data.len>=4 && !h->status && h->agent &&
+            get32(data)/100==3 && h->hops<WEB_REDIRECTS) {
+        // As web_fetch, a redirect on the same host is followed
+        Str         to = plughttplocation(cuthead(data, 4));
+        WebRedirect d  = to.data ? webredirect(&scratch, h->url, to) : WebRedirect{};
+        if (to.data && d.kind==WEBR_FOLLOW) {
+            plughttpstop(p, h);
+            h->hops++;
+            h->url = plughttpkeep(h, d.url);
+            if (!h->url.data || !plughttpgo(p, h, scratch, "GET", h->url, h->headers, {})) {
+                plughttpfail(p, h, PLUG_EIO, Str(" failed: its redirect could not be followed"));
+                if (waits) {
+                    plugwaitdone(s, PLUG_EIO);
+                }
+            }
+            return 1;
+        }
+    }
 
     if (type==HTTP_HEAD && data.len>=4 && !h->status) {
         i32 status = get32(data);
@@ -1696,6 +1787,62 @@ static b32 plughttprecord(Plugin *list, Arena scratch, u32 type, u64 id, Str dat
     return 1;
 }
 
+// Open a handle of the slot's call, http[k] free, and send its request,
+// url (secrets filled) shown as show (as they are named), its timeout ms
+// (0 for none, a day at most), the call's time left if that is sooner.
+// Returns the handle, or an error, logged.
+static i32 plughttpstart(PlugSlot *s, Arena a, i32 k, Str method, Str url, Str headers,
+                         Str body, Str show, i64 ms, b32 agent)
+{
+    Plugin *p = s->p;
+    Str     name = agent ? Str("agent_http_open: ") : Str("http_open: ");
+    Region *r    = os_reserve(p->os, PLUG_HTTPHEAD + PLUG_HTTPBUF + 4096);
+    if (!r) {
+        pluglogf(p, PLOG_HOST, name, "there isn't the memory for a request");
+        return PLUG_EIO;
+    }
+    PlugHttp *h = &s->http[k];
+    *h = {};
+    h->region = r;
+    h->buf    = (u8 *)r->base + PLUG_HTTPHEAD;
+    h->agent  = agent;
+    h->show   = plughttpkeep(h, show);
+    if (agent) {
+        h->url     = plughttpkeep(h, url);
+        h->headers = plughttpkeep(h, headers);
+    }
+
+    i64 now = os_ticks(p->os);
+    ms = ms<86400000 ? ms : 86400000;  // a day at most
+    h->deadline = ms ? now + ms*(PLUG_TICKS/1000) : 0;
+    if (s->deadline && (!h->deadline || s->deadline<h->deadline)) {
+        h->deadline = s->deadline;
+    }
+    if (!plughttpgo(p, h, a, method, url, headers, body)) {
+        Str why = webredact(&a, os_lasterr(p->os, &a), p->conf.secretvalues);
+        pluglogf(p, PLOG_HOST, name, h->show, " failed: ", why);
+        plughttpclose(p, h);
+        return PLUG_EIO;
+    }
+    return k + 1;
+}
+
+// http_open or agent_http_open called again, its wait for its head
+// over: the handle, or the error that ended it.
+static int plughttpopened(swashm_Call *c)
+{
+    PlugSlot *s = (PlugSlot *)c->user;
+    PlugWait *w = &s->wait;
+    i32       r = w->result;
+    PlugHttp *h = plughandle(s, (i32)w->job);
+    if (r<0 && h) {
+        plughttpclose(s->p, h);
+    }
+    c->slots[0] = (u32)r;
+    *w = {};
+    return SWASHM_OK;
+}
+
 // Send a request, and wait for its head: called again, the handle, or
 // the error that ended it.
 static int plug_httpopen(swashm_Call *c)
@@ -1704,14 +1851,7 @@ static int plug_httpopen(swashm_Call *c)
     Plugin   *p = s->p;
     PlugWait *w = &s->wait;
     if (w->kind) {
-        i32       r = w->result;  // called again: its wait is over
-        PlugHttp *h = plughandle(s, (i32)w->job);
-        if (r<0 && h) {
-            plughttpclose(p, h);
-        }
-        c->slots[0] = (u32)r;
-        *w = {};
-        return SWASHM_OK;
+        return plughttpopened(c);  // called again: its wait is over
     }
     i32 t    = 0;
     u8 *req  = plugguest(c, c->slots[0], c->slots[1], &t);
@@ -1767,30 +1907,10 @@ static int plug_httpopen(swashm_Call *c)
         return SWASHM_OK;
     }
 
-    Region *r = os_reserve(p->os, PLUG_HTTPHEAD + PLUG_HTTPBUF + 4096);
-    if (!r) {
-        pluglog(p, PLOG_HOST, "http_open: there isn't the memory for a request");
-        c->slots[0] = (u32)PLUG_EIO;
-        return SWASHM_OK;
-    }
-    PlugHttp *h = &s->http[k];
-    *h = {};
-    h->id     = (u64)1<<62 | ++p->net->serial;
-    h->region = r;
-    h->buf    = (u8 *)r->base + PLUG_HTTPHEAD;
     Buf show(&x, 512);
     print(&show, q.method);
     putbyte(&show, ' ');
     print(&show, webcut(q.url, 300));
-    h->show = plughttpkeep(h, finish(&show));
-
-    i64 now = os_ticks(p->os);
-    i64 ms  = q.timeout<86400000 ? q.timeout : 86400000;  // a day at most
-    h->deadline = ms ? now + ms*(PLUG_TICKS/1000) : 0;
-    if (s->deadline && (!h->deadline || s->deadline<h->deadline)) {
-        h->deadline = s->deadline;
-    }
-
     Str filled = webfill(&a, q.headers, names, values, 0);
     Buf hb(&a, filled.len + 128);
     print(&hb, filled);
@@ -1798,27 +1918,16 @@ static int plug_httpopen(swashm_Call *c)
     if (!q.agent) {
         print(&hb, "User-Agent: prospero/" PROSPERO_VERSION "\r\n");
     }
-    Str     headers = finish(&hb);
-    HttpReq hr      = {};
-    hr.method    = q.method;
-    hr.url       = webtestat(&a, p->net->test, webfill(&a, q.url, names, values, 1));
-    hr.headers   = headers;
-    hr.body      = q.body;
-    hr.connectms = PLUG_CONNECTMS;
-    hr.readms    = 0;  // its deadline governs
-    hr.maxbytes  = (i64)1 << 30;
-    hr.mbox      = p->net->mbox;
-    hr.id        = h->id;
-    h->os = os_http(p->os, &hr, a);
-    if (!h->os) {
-        Str why = webredact(&a, os_lasterr(p->os, &a), values);
-        pluglogf(p, PLOG_HOST, "http_open: ", h->show, " failed: ", why);
-        plughttpclose(p, h);
-        c->slots[0] = (u32)PLUG_EIO;
+    Str headers = finish(&hb);
+    Str url     = webfill(&a, q.url, names, values, 1);
+    i32 handle  = plughttpstart(s, a, k, q.method, url, headers, q.body, finish(&show),
+                                q.timeout, 0);
+    if (handle < 0) {
+        c->slots[0] = (u32)handle;
         return SWASHM_OK;
     }
     w->kind = PW_HTTP;
-    w->job  = k + 1;
+    w->job  = handle;
     return SWASHM_YIELDED;
 }
 
@@ -1908,6 +2017,416 @@ static int plug_httpclose(swashm_Call *c)
 }
 
 
+// The agent's authority
+//
+// An agent_* import's request is the engine's to serve, as the agent's
+// own tools would serve it, for the session of the call (engine.cpp,
+// "Acting for the agent"): in a region of its own, with its strings and
+// room for its answer, as a file job's, the call waiting for it
+// (PW_AGENT). After each step of the plugins, the engine takes the
+// requests not yet taken (plugagentnext) and answers each, at once or
+// once the user answers its ask (plugagentdone), the call's time stopped
+// while it asks (plugpause). A fetch's answer is a handle of the call's,
+// as http_open's, opened by the engine (plugagentfetch): the call then
+// waits for its head.
+
+enum : i32 {
+    PA_READ = 1,
+    PA_WRITE,
+    PA_STAT,
+    PA_LIST,
+    PA_FETCH,
+};
+
+struct PlugAgent {
+    i32 op;        // PA_*
+    i32 mode;      // PA_WRITE's: PF_REPLACE etc.
+    i64 off;       // PA_READ's
+    iz  cap;       // the room for the answer
+    i64 timeout;   // PA_FETCH's, in milliseconds: 0 for the call's time left
+    Str path;      // as the plugin gave it, but for PA_FETCH
+    Str data;      // PA_WRITE's
+    Str url;       // PA_FETCH's, as the plugin gave it
+    b32 taken;     // by the engine, to serve
+    b32 allowed;   // by the user: served without asking again
+    u8 *room;      // cap bytes, for the answer
+};
+
+// Why the call running may not make a request of op for the agent, as
+// the import's error, else 0: only a tool's call may, or a judgment's
+// but for a write, and not once it is cancelled.
+static i32 plugagentphase(PlugSlot *s, i32 op)
+{
+    i32 err = plugnowait(s);
+    b32 job = s->phase==PH_JOB && (s->jobkind==PJ_TOOL || s->jobkind==PJ_JUDGE);
+    if (err) {
+        return err;
+    } else if (!job || (op==PA_WRITE && s->jobkind==PJ_JUDGE)) {
+        return PLUG_EBADCALL;
+    } else if (!s->p->net) {
+        return PLUG_EFAIL;  // no engine to serve it
+    }
+    return 0;
+}
+
+// Begin an agent_* import's request q: its call and path checked, then
+// q, its strings and room for its answer in a region of its own, and the
+// call waits for the engine. Returns what the import returns:
+// SWASHM_YIELDED to wait, else SWASHM_OK with an error for its result.
+static int plugagentbegin(swashm_Call *c, PlugAgent *q)
+{
+    PlugSlot *s   = (PlugSlot *)c->user;
+    Plugin   *p   = s->p;
+    i32       err = plugagentphase(s, q->op);
+    if (!err && q->op!=PA_FETCH) {
+        err = plugpathbytes(q->path);
+    }
+    iz      head = ((iz)sizeof(PlugAgent) + 15) & ~(iz)15;
+    iz      size = head + q->path.len + q->data.len + q->url.len + q->cap;
+    Region *r    = 0;
+    if (!err) {
+        r = os_reserve(p->os, size + 4096);
+        if (!r || !os_commit(r, size)) {
+            if (r) os_release(p->os, r);
+            err = PLUG_EFAIL;  // no memory for it
+        }
+    }
+    if (err) {
+        c->slots[0] = (u32)err;
+        return SWASHM_OK;
+    }
+
+    PlugAgent *a  = (PlugAgent *)r->base;
+    u8        *at = (u8 *)r->base + head;
+    *a = *q;
+    Str *parts[] = {&a->path, &a->data, &a->url};
+    for (i32 i = 0; i < countof(parts); i++) {
+        Str from = *parts[i];
+        copybytes(at, from.data, from.len);
+        *parts[i] = {at, from.len};
+        at += from.len;
+    }
+    a->room = at;
+
+    PlugWait *w = &s->wait;
+    w->kind   = PW_AGENT;
+    w->job    = (i64)++p->net->serial;
+    w->region = r;
+    return SWASHM_YIELDED;
+}
+
+static int plug_agentfsread(swashm_Call *c)
+{
+    i32 t    = 0;
+    u8 *path = plugguest(c, c->slots[0], c->slots[1], &t);
+    u8 *dst  = path ? plugguest(c, c->slots[3], c->slots[4], &t) : 0;
+    if (!dst) {
+        return t;
+    } else if (((PlugSlot *)c->user)->wait.kind) {
+        return plugfsend(c, dst);
+    } else if (swashm_charge(c, 64 + PLUGARG(c, 1)/16)) {
+        return SWASHM_OUTOFFUEL;
+    }
+    i64 off = (i64)c->slots[2];
+    i32 cap = PLUGARG(c, 4);
+    if (off<0 || cap>PLUG_FSMAX) {
+        c->slots[0] = (u32)(off<0 ? PLUG_EINVAL : PLUG_ELIMIT);
+        return SWASHM_OK;
+    }
+    PlugAgent q = {};
+    q.op   = PA_READ;
+    q.off  = off;
+    q.cap  = cap;
+    q.path = plugfspath(c, path);
+    return plugagentbegin(c, &q);
+}
+
+static int plug_agentfswrite(swashm_Call *c)
+{
+    i32 t    = 0;
+    u8 *path = plugguest(c, c->slots[0], c->slots[1], &t);
+    u8 *src  = path ? plugguest(c, c->slots[2], c->slots[3], &t) : 0;
+    if (!src) {
+        return t;
+    } else if (((PlugSlot *)c->user)->wait.kind) {
+        return plugfsend(c, 0);
+    }
+    i32 len  = PLUGARG(c, 3);
+    i32 mode = PLUGARG(c, 4);
+    if (swashm_charge(c, 64 + (PLUGARG(c, 1) + len)/16)) {
+        return SWASHM_OUTOFFUEL;
+    } else if (len>PLUG_FSMAX || mode<PF_REPLACE || mode>PF_CREATE) {
+        c->slots[0] = (u32)(len>PLUG_FSMAX ? PLUG_ELIMIT : PLUG_EINVAL);
+        return SWASHM_OK;
+    }
+    PlugAgent q = {};
+    q.op   = PA_WRITE;
+    q.mode = mode;
+    q.path = plugfspath(c, path);
+    q.data = {src, len};
+    return plugagentbegin(c, &q);
+}
+
+static int plug_agentfsstat(swashm_Call *c)
+{
+    i32 t    = 0;
+    u8 *path = plugguest(c, c->slots[0], c->slots[1], &t);
+    u8 *st   = path ? plugguest(c, c->slots[2], 24, &t) : 0;
+    if (!st) {
+        return t;
+    } else if (((PlugSlot *)c->user)->wait.kind) {
+        return plugfsend(c, st);
+    } else if (swashm_charge(c, 64 + PLUGARG(c, 1)/16)) {
+        return SWASHM_OUTOFFUEL;
+    }
+    PlugAgent q = {};
+    q.op   = PA_STAT;
+    q.cap  = 24;
+    q.path = plugfspath(c, path);
+    return plugagentbegin(c, &q);
+}
+
+static int plug_agentfslist(swashm_Call *c)
+{
+    i32 t    = 0;
+    u8 *path = plugguest(c, c->slots[0], c->slots[1], &t);
+    u8 *dst  = path ? plugguest(c, c->slots[2], c->slots[3], &t) : 0;
+    if (!dst) {
+        return t;
+    } else if (((PlugSlot *)c->user)->wait.kind) {
+        return plugfsend(c, dst);
+    } else if (swashm_charge(c, 64 + PLUGARG(c, 1)/16)) {
+        return SWASHM_OUTOFFUEL;
+    }
+    i32 cap = PLUGARG(c, 3);
+    PlugAgent q = {};
+    q.op   = PA_LIST;
+    q.cap  = cap<PLUG_FSMAX ? cap : (i32)PLUG_FSMAX;
+    q.path = plugfspath(c, path);
+    return plugagentbegin(c, &q);
+}
+
+// A GET of a URL, as web_fetch would make it: its request is JSON,
+// {"url": "https://...", "timeout": 30000}, with only url required.
+// Called again: the handle, or the error that ended it.
+static int plug_agenthttpopen(swashm_Call *c)
+{
+    PlugSlot *s = (PlugSlot *)c->user;
+    Plugin   *p = s->p;
+    PlugWait *w = &s->wait;
+    if (w->kind == PW_AGENT) {
+        return plugfsend(c, 0);  // answered without a handle: an error
+    } else if (w->kind) {
+        return plughttpopened(c);
+    }
+    i32 t    = 0;
+    u8 *req  = plugguest(c, c->slots[0], c->slots[1], &t);
+    u8 *body = req ? plugguest(c, c->slots[2], c->slots[3], &t) : 0;
+    if (!body) {
+        return t;
+    }
+    i32 reqlen  = PLUGARG(c, 1);
+    i32 bodylen = PLUGARG(c, 3);
+    if (swashm_charge(c, 256 + reqlen/4)) {
+        return SWASHM_OUTOFFUEL;
+    }
+    i32 k = 0;
+    for (; k<PLUG_HANDLES && s->http[k].id; k++) {}
+    PlugAgent q   = {};
+    i32       err = plugagentphase(s, PA_FETCH);
+    Str       why = {};
+    q.op = PA_FETCH;
+    if (!err && reqlen>PLUG_HTTPREQ) {
+        err = PLUG_ELIMIT;
+        why = "a request whose JSON is over 1 MB";
+    } else if (!err && bodylen) {
+        err = PLUG_EINVAL;
+        why = "a request with a body: it only GETs, as web_fetch does";
+    } else if (!err && k==PLUG_HANDLES) {
+        err = PLUG_ELIMIT;
+        why = "a request: a call may have 8 open at once";
+    } else if (!err) {
+        Arena   a = s->work;
+        JsonDoc d = jsonparse(&a, {req, reqlen});
+        b32     ok = d.root->type == JSON_OBJECT;
+        for (Json *m = ok ? d.root->child : 0; m; m = m->next) {
+            if (m->key=="url" && m->type==JSON_STRING && m->str.len) {
+                q.url = m->str;  // in the work arena, until copied (plugagentbegin)
+            } else if (m->key=="timeout" && jsonint(m, 0)>0) {
+                q.timeout = jsonint(m, 0);
+            } else {
+                ok = 0;
+            }
+        }
+        if (!ok || !q.url.len) {
+            err = PLUG_EINVAL;
+            why = "a request that isn't {\"url\": \"...\", \"timeout\": ms}";
+        }
+    }
+    if (why.len) {
+        pluglogf(p, PLOG_HOST, "agent_http_open refused ", why);
+    }
+    if (err) {
+        c->slots[0] = (u32)err;
+        return SWASHM_OK;
+    }
+    return plugagentbegin(c, &q);
+}
+
+// For the engine: a request of p's calls for the agent not yet taken,
+// now taken, its slot's job saying whose it is, else null.
+static PlugSlot *plugagentnext(Plugin *p)
+{
+    for (i32 i = 0; i < PLUG_SLOTS; i++) {
+        PlugSlot *s = &p->slots[i];
+        PlugWait *w = &s->wait;
+        if (s->phase!=PH_NONE && w->kind==PW_AGENT && !w->done) {
+            PlugAgent *q = (PlugAgent *)w->region->base;
+            if (!q->taken) {
+                q->taken = 1;
+                return s;
+            }
+        }
+    }
+    return 0;
+}
+
+// The slot's request for the agent, which its call waits for.
+static PlugAgent *plugagentreq(PlugSlot *s)
+{
+    assert(s->wait.kind==PW_AGENT && !s->wait.done);
+    return (PlugAgent *)s->wait.region->base;
+}
+
+// The slot whose call waits for the request id for the agent, among the
+// plugins of list and those loading to replace them, else null.
+static PlugSlot *plugagentfind(Plugin *list, i64 id)
+{
+    for (Plugin *q = list; q; q = q->next) {
+        for (Plugin *p = q; p; p = p->succ) {
+            for (i32 i = 0; i < PLUG_SLOTS; i++) {
+                PlugWait *w = &p->slots[i].wait;
+                if (w->kind==PW_AGENT && w->job==id && !w->done) {
+                    return &p->slots[i];
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+// The slot's request for the agent answered: result for the import,
+// out the bytes it copies to the guest, as many as its room holds.
+static void plugagentdone(PlugSlot *s, i32 result, Str out)
+{
+    PlugAgent *q = plugagentreq(s);
+    iz         n = out.len<q->cap ? out.len : q->cap;
+    copybytes(q->room, out.data, n);
+    s->wait.out = {q->room, n};
+    plugwaitdone(s, result);
+}
+
+// The slot's stat for the agent answered, as fs_stat answers one.
+static void plugagentstat(PlugSlot *s, Stat st)
+{
+    if (st.type == STAT_MISSING) {
+        plugagentdone(s, PLUG_ENOTFOUND, {});
+        return;
+    }
+    u8 b[24];
+    plugputstat(b, st);
+    plugagentdone(s, 0, {b, 24});
+}
+
+// The slot's listing for the agent answered, a folder's entries as
+// fs_list gives them, its length, though they're copied only if they
+// fit; PROSPERO_ELIMIT past PLUG_LISTMAX entries or PLUG_FSMAX bytes.
+static void plugagentlist(PlugSlot *s, Dirent *head, Arena a)
+{
+    PlugAgent *q = plugagentreq(s);
+    Listing    l = {};
+    l.head = head;
+    l.ok   = 1;
+    for (Dirent *d = head; d; d = d->next) {
+        l.len++;
+    }
+    if (l.len > PLUG_LISTMAX) {
+        plugagentdone(s, PLUG_ELIMIT, {});
+        return;
+    }
+    PlugFsJob j = {};
+    j.cap = q->cap;
+    j.out = {q->room, 0};
+    i32 r = pluglistjson(&j, l, a);
+    s->wait.out = r<0 ? Str{q->room, 0} : j.out;
+    plugwaitdone(s, r);
+}
+
+// The user allowed the slot's request for the agent: the engine serves
+// it at the plugins' next step, without asking again.
+static void plugagentallow(PlugSlot *s)
+{
+    PlugAgent *q = plugagentreq(s);
+    q->taken   = 0;
+    q->allowed = 1;
+}
+
+// The slot's request to fetch for the agent answered with a handle: a
+// GET of url, which the engine checked as web_fetch checks one, with
+// headers. Its region goes, and the call waits for its head, as
+// http_open's. Returns 0, else an error, with which it is answered.
+static i32 plugagentfetch(PlugSlot *s, Arena scratch, Str url, Str headers)
+{
+    Plugin    *p = s->p;
+    PlugWait  *w = &s->wait;
+    PlugAgent *q = plugagentreq(s);
+    i32        k = 0;
+    for (; k<PLUG_HANDLES && s->http[k].id; k++) {}
+    i32 handle = PLUG_EIO;
+    if (!p->net || !p->net->mbox) {
+        pluglog(p, PLOG_HOST, "agent_http_open: this engine has no network for plugins");
+    } else if (k == PLUG_HANDLES) {
+        handle = PLUG_ELIMIT;
+    } else {
+        Str show = concat(&scratch, "GET ", webcut(url, 300));
+        handle = plughttpstart(s, scratch, k, "GET", url, headers, {}, show, q->timeout, 1);
+    }
+    if (handle < 0) {
+        plugagentdone(s, handle, {});
+        return handle;
+    }
+    os_release(p->os, w->region);
+    w->kind   = PW_HTTP;
+    w->job    = handle;
+    w->region = 0;
+    return 0;
+}
+
+// The user is asked about the call's request for the agent: its time
+// stops, as do its handles', until the answer (plugunpause), when their
+// deadlines move on by the time it was asked.
+static void plugpause(PlugSlot *s, i64 now)
+{
+    if (!s->paused) {
+        s->paused   = 1;
+        s->pausedat = now;
+    }
+}
+
+static void plugunpause(PlugSlot *s, i64 now)
+{
+    if (!s->paused) {
+        return;
+    }
+    i64 d = now>s->pausedat ? now - s->pausedat : 0;
+    s->paused   = 0;
+    s->deadline = s->deadline ? s->deadline + d : 0;
+    for (i32 k = 0; k < PLUG_HANDLES; k++) {
+        PlugHttp *h = &s->http[k];
+        h->deadline = h->id && h->deadline ? h->deadline + d : h->deadline;
+    }
+}
+
 // The ABI's imports, with their types. Those without a function are
 // the ones this version doesn't provide.
 struct PlugAbi {
@@ -1944,11 +2463,11 @@ static PlugAbi plugabi[] = {
     {"http_head",       {PI,PI,PI},       3, PI, plug_httphead},
     {"http_read",       {PI,PI,PI},       3, PI, plug_httpread},
     {"http_close",      {PI},             1, 0,  plug_httpclose},
-    {"agent_fs_read",   {PI,PI,PL,PI,PI}, 5, PI, 0},
-    {"agent_fs_write",  {PI,PI,PI,PI,PI}, 5, PI, 0},
-    {"agent_fs_stat",   {PI,PI,PI},       3, PI, 0},
-    {"agent_fs_list",   {PI,PI,PI,PI},    4, PI, 0},
-    {"agent_http_open", {PI,PI,PI,PI},    4, PI, 0},
+    {"agent_fs_read",   {PI,PI,PL,PI,PI}, 5, PI, plug_agentfsread},
+    {"agent_fs_write",  {PI,PI,PI,PI,PI}, 5, PI, plug_agentfswrite},
+    {"agent_fs_stat",   {PI,PI,PI},       3, PI, plug_agentfsstat},
+    {"agent_fs_list",   {PI,PI,PI,PI},    4, PI, plug_agentfslist},
+    {"agent_http_open", {PI,PI,PI,PI},    4, PI, plug_agenthttpopen},
 };
 
 static Str plugstr(swashm_Str s)
@@ -2184,9 +2703,11 @@ static b32 plugload(Plugin *p, Arena scratch)
             return 0;
         }
         p->abi[i] = k;
-        p->usesfiles |= startswith(name, "fs_");
-        p->usessleep |= name == "sleep";
-        p->usesnet   |= startswith(name, "http_");
+        p->usesfiles    |= startswith(name, "fs_");
+        p->usessleep    |= name == "sleep";
+        p->usesnet      |= name == "http_open";
+        p->usesagentfs  |= startswith(name, "agent_fs_");
+        p->usesagentweb |= name == "agent_http_open";
     }
 
     // Its handlers of the right types
@@ -2314,16 +2835,17 @@ static swashm_Config plugconfig(Plugin *p, PlugInst *in)
     return c;
 }
 
-static void plugfsgiveup(PlugSlot *s);
+static void plugwaitgiveup(PlugSlot *s);
 
 // The instance let go, and the call in it with its wait. A worker's
 // work region goes with it.
 static void plugdiscard(PlugSlot *s)
 {
     Plugin *p = s->p;
-    plugfsgiveup(s);
+    plugwaitgiveup(s);
     plughttpend(s);
     s->wait     = {};
+    s->paused   = 0;
     s->deadline = 0;
     s->cancel   = 0;
     s->late     = 0;
@@ -2374,6 +2896,8 @@ static void plugdrop(Plugin *p)
     p->usesfiles  = 0;
     p->usessleep  = 0;
     p->usesnet    = 0;
+    p->usesagentfs  = 0;
+    p->usesagentweb = 0;
     p->storebytes = 0;
 }
 
@@ -2793,7 +3317,7 @@ static void plugcancel(PlugSlot *s, Str why)
     pluglog(s->p, PLOG_HOST, why);
     s->cancel = 1;
     if (s->wait.kind && !s->wait.done) {
-        plugfsgiveup(s);
+        plugwaitgiveup(s);
         plugwaitdone(s, PLUG_ECANCELED);
     } else {
         i64 most = s->spent + PLUG_CANCELFUEL;
@@ -2959,6 +3483,10 @@ static i64 plugcalldue(PlugSlot *s)
         return -1;
     } else if (!s->wait.kind || s->wait.done) {
         return 0;
+    } else if (s->wait.kind==PW_AGENT && !((PlugAgent *)s->wait.region->base)->taken) {
+        return 0;  // for the engine to serve (plugagentnext)
+    } else if (s->paused) {
+        return -1;  // the user is asked: its time stopped
     }
     i64 due = s->wait.kind==PW_SLEEP ? s->wait.until : -1;
     for (i32 k = 0; k < PLUG_HANDLES; k++) {
@@ -3164,14 +3692,15 @@ static void plugslotstep(PlugSlot *s, Arena scratch, i64 now, b32 drain,
     Plugin *p    = s->p;
     b32     main = s->role == PR_MAIN;
 
-    // The call running: past its deadline, cancelled; asleep, awoken
-    if (s->phase!=PH_NONE && s->deadline && now>=s->deadline && !s->cancel) {
+    // The call running: past its deadline, cancelled; asleep, awoken.
+    // None of its time passes while the user is asked (plugpause).
+    if (s->phase!=PH_NONE && s->deadline && now>=s->deadline && !s->cancel && !s->paused) {
         pluglate(s, done, ctx);
     }
     if (s->wait.kind==PW_SLEEP && !s->wait.done && now>=s->wait.until) {
         plugwaitdone(s, 0);
     }
-    for (i32 k = 0; k<PLUG_HANDLES && s->phase!=PH_NONE; k++) {
+    for (i32 k = 0; k<PLUG_HANDLES && s->phase!=PH_NONE && !s->paused; k++) {
         PlugHttp *h = &s->http[k];
         if (h->id && !h->ended && h->deadline && now>=h->deadline) {
             plughttpfail(p, h, PLUG_ETIMEOUT, Str(" took too long, so it is stopped"));
@@ -3879,6 +4408,12 @@ static void putplugin(JsonOut *w, Plugin *p, i64 since)
     if (p->usesnet) {
         putstr(w, "http");
     }
+    if (p->usesagentfs) {
+        putstr(w, "agent_files");
+    }
+    if (p->usesagentweb) {
+        putstr(w, "agent_web");
+    }
     putend(w);
     putkey(w, "records");
     if (p->recmask) {
@@ -3895,7 +4430,8 @@ static void putplugin(JsonOut *w, Plugin *p, i64 since)
     PlugSlot *m = &p->slots[0];
     if (m->phase!=PH_NONE && m->wait.kind && !m->wait.done) {
         putstr(w, m->wait.kind==PW_SLEEP ? Str("sleep")
-                : m->wait.kind==PW_HTTP  ? Str("http") : Str("file"));
+                : m->wait.kind==PW_HTTP  ? Str("http")
+                : m->wait.kind==PW_AGENT ? Str("agent") : Str("file"));
     } else {
         putnull(w);
     }

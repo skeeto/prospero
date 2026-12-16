@@ -35,10 +35,12 @@ def build(src, out, *flags):
 
 build(here / "testplug.c", here / "testplug.wasm")
 build(here / "testtool.c", here / "testtool.wasm")
+build(here / "testagent.c", here / "testagent.wasm")
 build(examples / "nogrep.c", here / "nogrep.wasm")
 build(examples / "audit.c", here / "audit.wasm")
 build(examples / "brave.c", here / "brave.wasm")
 build(examples / "github.c", here / "github.wasm")
-for macro in ["AGENT", "WRONGSIG", "UNKNOWN"]:
+build(examples / "outline.c", here / "outline.wasm")
+for macro in ["WASI", "WRONGSIG", "UNKNOWN"]:
     build(here / "refused.c", here / f"refused-{macro.lower()}.wasm",
           f"-D{macro}=1", "-Wl,--export=prospero_on_tool_call")

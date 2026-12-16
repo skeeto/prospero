@@ -14,6 +14,13 @@
 //     records appends each record it gets to records.jsonl in its own
 //             directory, logging its kind and the count dropped before it
 //     finiwait  sleeps in prospero_fini, logging what sleep returned
+//     peek    reads the file the call names (its path) as the agent
+//             would, logging what agent_fs_read returned, and refuses
+//             the call if the file says "DO NOT EDIT"
+//     peekwrite  tries agent_fs_write on that path, logging what it
+//             returned, and passes
+//     agentinit  tries agent_fs_stat in prospero_init and on its first
+//             record, logging what it returned
 //
 // Its manifest offers the search kind testsearch, whose encode POSTs
 // {"query", "max"} to URL/search?key={{key}}, with {{key}} in the
@@ -115,6 +122,10 @@ int prospero_init(int len)
     if (equal(mode, modelen, "initfail")) {
         prospero_reply(prospero_lit("testplug declines, as asked"));
         return 1;
+    } else if (equal(mode, modelen, "agentinit")) {
+        prospero_Stat st;
+        logint(prospero_lit("testplug: agent_fs_stat in init returned "),
+               prospero_agent_fs_stat(prospero_lit("."), &st));
     } else if (equal(mode, modelen, "sleep")) {
         logint(prospero_lit("testplug: init slept, "), prospero_sleep(100));
     }
@@ -194,6 +205,19 @@ static void fsop(char *cmd, int len)
     prospero_log(PROSPERO_INFO, reply, n<200 ? n : 200);
 }
 
+// Whether s holds what.
+static int holds(char *s, int len, char *what)
+{
+    int n = 0;
+    for (; what[n]; n++) {}
+    for (int i = 0; i+n <= len; i++) {
+        if (equal(s+i, n, what)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 // Read in place (PROSPERO_INPUT), where init copies its input out
 int prospero_on_tool_call(int len)
 {
@@ -242,6 +266,25 @@ int prospero_on_tool_call(int len)
     } else if (equal(mode, modelen, "sleepy")) {
         logint(prospero_lit("testplug: sleep returned "), prospero_sleep(60000));
         logint(prospero_lit("testplug: then sleep returned "), prospero_sleep(1));
+    } else if (equal(mode, modelen, "peek") || equal(mode, modelen, "peekwrite")) {
+        static char path[1<<12];
+        int p = prospero_json_text(PROSPERO_INPUT, prospero_lit("/input/path"),
+                                   path, (int)sizeof(path));
+        p = p>=0 && p<=(int)sizeof(path) ? p : 0;
+        if (equal(mode, modelen, "peekwrite")) {
+            logint(prospero_lit("testplug: agent_fs_write returned "),
+                   prospero_agent_fs_write(path, p, prospero_lit("x"), PROSPERO_REPLACE));
+            return PROSPERO_PASS;
+        }
+        int r = prospero_agent_fs_read(path, p, 0, buf, (int)sizeof(buf));
+        logint(prospero_lit("testplug: agent_fs_read returned "), r);
+        if (r>0 && holds(buf, r, "DO NOT EDIT")) {
+            at = put(why, at, prospero_lit("testplug refuses "));
+            at = put(why, at, name, n);
+            at = put(why, at, prospero_lit(": the file says DO NOT EDIT"));
+            prospero_reply(why, at);
+            return PROSPERO_DENY;
+        }
     } else if (equal(mode, modelen, "fs")) {
         static char cmd[1<<12];
         int c = prospero_json_text(PROSPERO_INPUT, prospero_lit("/input/command"),
@@ -258,6 +301,12 @@ int prospero_on_tool_call(int len)
 int prospero_on_record(int len)
 {
     (void)len;
+    static int once;
+    if (equal(mode, modelen, "agentinit") && !once++) {
+        prospero_Stat st;
+        logint(prospero_lit("testplug: agent_fs_stat in a record returned "),
+               prospero_agent_fs_stat(prospero_lit("."), &st));
+    }
     if (!equal(mode, modelen, "records")) {
         return 0;
     }

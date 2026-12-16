@@ -783,6 +783,32 @@ struct LogAsk {
     Str call;
 };
 
+// The asks of call left open, answered as the harness stopping answers
+// them. Returns 0 if the log could not be written.
+static b32 logrepairasks(EventLog *r, Buf *b, Slice<LogAsk> asks, Str call)
+{
+    for (iz n = 0; n < asks.len; n++) {
+        if (!(asks[n].call == call)) {
+            continue;
+        }
+        b->len = 0;
+        EvOut w = logbegin(r, b, EV_ANSWER);
+        putkey(&w.json, "req");
+        putraw(&w.json, asks[n].req);
+        putkey(&w.json, "decision");
+        putstr(&w.json, "deny");
+        putkey(&w.json, "by");
+        putstr(&w.json, "cancel");
+        putkey(&w.json, "note");
+        putstr(&w.json, "the harness stopped while asking");
+        if (!logappend(r, &w).data) {
+            return 0;
+        }
+        r->synth++;
+    }
+    return 1;
+}
+
 // Remove a raw call id from a list, if there.
 static void logforget(Slice<Str> *list, Str call)
 {
@@ -971,6 +997,13 @@ static EventLog logopen(Os *os, Arena *perm, Arena scratch, Str path,
 
     Buf b(&scratch, 1<<10);
     for (iz i = 0; i < tools.len; i++) {
+        // A call that runs may ask too, as a plugin's tool acting for
+        // the agent does: its asks are answered before it ends
+        if (!logrepairasks(&r, &b, asks, tools[i])) {
+            logclose(&r);
+            return r;
+        }
+
         // A subagent on another host, named there, may have finished
         Str host  = {};
         Str child = {};
@@ -1013,25 +1046,9 @@ static EventLog logopen(Os *os, Arena *perm, Arena scratch, Str path,
     for (iz i = 0; i < unstarted.len; i++) {
         Json *k    = unstarted[i];
         Str   call = jsonget(k, "id")->raw;
-        for (iz n = 0; n < asks.len; n++) {
-            if (!(asks[n].call == call)) {
-                continue;
-            }
-            b.len = 0;
-            EvOut w = logbegin(&r, &b, EV_ANSWER);
-            putkey(&w.json, "req");
-            putraw(&w.json, asks[n].req);
-            putkey(&w.json, "decision");
-            putstr(&w.json, "deny");
-            putkey(&w.json, "by");
-            putstr(&w.json, "cancel");
-            putkey(&w.json, "note");
-            putstr(&w.json, "the harness stopped while asking");
-            if (!logappend(&r, &w).data) {
-                logclose(&r);
-                return r;
-            }
-            r.synth++;
+        if (!logrepairasks(&r, &b, asks, call)) {
+            logclose(&r);
+            return r;
         }
 
         b.len = 0;

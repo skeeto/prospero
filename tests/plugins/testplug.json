@@ -8,7 +8,7 @@
       "choices": ["pass", "allow", "deny", "ask", "spin", "trap", "slow", "initfail",
                   "sleep", "sleepy", "fs", "records", "finiwait", "searchdecline",
                   "searchorigin", "searchother", "searchsleep", "searchtrap",
-                  "searchjunk"],
+                  "searchjunk", "peek", "peekwrite", "agentinit"],
       "default": "pass",
       "description": "What it does with each call."
     },

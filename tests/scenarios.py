@@ -25664,7 +25664,7 @@ def plugin_status(t):
     alone when given; hello's caps name plugins."""
     t.put("hello.txt", "hi\n")
     plugin(t, "good", "nogrep", root="/nowhere", hint="no")
-    plugin(t, "bad", "refused-agent")
+    plugin(t, "bad", "refused-wasi")
     plugin(t, "brave", "brave")
     plugin(t, "tt", "testtool", token="tt-literal", mode="",
            _hosts="plugin.test.example; *.example.org")
@@ -25687,7 +25687,7 @@ def plugin_status(t):
         t.check(any("judging" in x for x in texts) or len(texts) > 1, f"lines {texts}")
         t.check(good.get("log", "").replace("\\", "/").endswith("plugins/logs/good.log"),
                 f"log {good.get('log')}")
-        t.check(bad.get("state") == "failed" and "prospero.agent_http_open" in bad.get("problem", "") and
+        t.check(bad.get("state") == "failed" and "wasi_snapshot_preview1.fd_write" in bad.get("problem", "") and
                 bad.get("tool_calls") is None, f"bad: {bad}")
         brave = ps.get("brave", {})
         t.check(good.get("searches") == [] and good.get("codec") is None and
@@ -26113,6 +26113,544 @@ def plugin_tool_role(t):
     finally:
         rc = h.close()
     t.check(rc == 0, f"headless exit {rc}")
+
+
+# Plugins acting for the agent (agent_*), through testagent's tools
+
+NOTES = "\n\nProspero's notes on what the plugin tried to do for you:\n- "
+
+
+def outdir(t, *names):
+    """A folder outside the working directory, and paths in it."""
+    out = t.host.join(t.base, "out")
+    t.host.mkdir(out)
+    return [out] + [t.host.join(out, n) for n in names]
+
+
+@scenario(bound=30)
+def plugin_agent_read(t):
+    """A plugin tool reads, stats and lists the agent's files as the
+    agent's read tool would, unasked inside the workspace, a relative
+    path from the session's working directory; a role without read
+    refuses them, the result saying so; the plugin's status says it
+    acts for the agent."""
+    t.put("hello.txt", "hello, agent\n")
+    t.host.mkdir(t.host.join(t.work, "sub"))
+    t.put("sub/a.txt", "a\n")
+    plugin(t, "ag", "testagent")
+    addconfig(t, "[role noread]\ndescription = No read\ntools = write ag_read\n")
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        cmdgo(h, sid, ["ag_read", {"path": "hello.txt"}],
+              ["ag_read", {"path": "hello.txt", "offset": 7, "cap": 5}],
+              ["ag_stat", {"path": "hello.txt"}], ["ag_stat", {"path": "sub"}],
+              ["ag_list", {"path": "sub"}], ["ag_read", {"path": "missing.txt"}],
+              ["ag_list", {"path": "hello.txt"}], ["ag_read", {"path": "sub"}])
+        ended(h, sid, 1)
+        ends = h.all("tool.end", sid)
+        sid2 = h.call("new", cwd=t.work, model=t.model, endpoint="fake", role="noread")["sid"]
+        cmdgo(h, sid2, ["ag_read", {"path": "hello.txt"}])
+        ended(h, sid2, 1)
+        role = h.all("tool.end", sid2)
+        ps = {x["name"]: x for x in h.call("plugins").get("plugins", [])}
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+    listing = '[{"name":"a.txt","type":"file","size":2}]'
+    t.check([(e["status"], e["text"]) for e in ends] == [
+        ("ok", "read 13: hello, agent\n"), ("ok", "read 5: agent"), ("ok", "stat 1 13"),
+        ("ok", "stat 2 0"), ("ok", f"list {len(listing)}: {listing}"), ("ok", "error -2"),
+        ("ok", "error -5"), ("ok", "error -5")], f"ends {ends}")
+    t.check(len(role) == 1 and role[0]["text"] ==
+            "error -4" + NOTES + "Not done: the plugin ag's read of hello.txt acts as "
+            "your read tool, which your role leaves out.", f"role {role}")
+    t.check(ps.get("ag", {}).get("uses") == ["agent_files", "agent_web"],
+            f"uses {ps.get('ag')}")
+
+
+@scenario(bound=30)
+def plugin_agent_write(t):
+    """A plugin tool writes the agent's files as its write tool would:
+    folders made, replaced, appended to, a create refused where one
+    exists; each write a snapshot of the call's, which rewind puts back
+    by call and by turn."""
+    t.put("keep.txt", "before\n")
+    plugin(t, "ag", "testagent")
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        cmdgo(h, sid, ["ag_write", {"path": "new/dir/a.txt", "text": "one\n"}],
+              ["ag_write", {"path": "new/dir/a.txt", "text": "two\n", "mode": "append"}],
+              ["ag_write", {"path": "keep.txt", "text": "after\n"}],
+              ["ag_write", {"path": "keep.txt", "text": "x", "mode": "create"}])
+        ended(h, sid, 1)
+        ends = h.all("tool.end", sid)
+        t.check([(e["status"], e["text"]) for e in ends] ==
+                [("ok", "wrote")] * 3 + [("ok", "error -3")], f"ends {ends}")
+        t.check(t.file("new/dir/a.txt") == "one\ntwo\n" and t.file("keep.txt") == "after\n",
+                "written")
+        calls = [e["call"] for e in h.all("tool.start", sid)]
+        snaps = h.all("snap", sid)
+        t.check([(x["call"], x["existed"]) for x in snaps] ==
+                [(calls[0], 0), (calls[1], 1), (calls[2], 1)], f"snaps {snaps}")
+
+        r = h.call("rewind", sid=sid, to=calls[1])
+        got = [(os.path.basename(f["path"]), f["result"]) for f in r.get("files", [])]
+        t.check(r.get("ok") == 1 and got == [("keep.txt", "restored"), ("a.txt", "restored")],
+                f"rewound to the second call: {r}")
+        t.check(t.file("new/dir/a.txt") == "one\n" and t.file("keep.txt") == "before\n",
+                "put back but the first call's")
+        r = h.call("rewind", sid=sid, to=1)
+        got = [(os.path.basename(f["path"]), f["result"]) for f in r.get("files", [])]
+        t.check(got == [("a.txt", "removed")] and t.file("new/dir/a.txt") is None,
+                f"rewound the turn: {r}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=40)
+def plugin_agent_ask(t):
+    """A plugin tool's write outside the workspace asks as it runs, as the
+    agent's write would, after the call's tool.start, naming its tool and
+    plugin: allowed, written; denied, PROSPERO_EDENIED, a note in the
+    result; always, a grant, after which neither its writes there nor the
+    agent's own ask."""
+    out, a, b, c, d, e = outdir(t, "a.txt", "b.txt", "c.txt", "d.txt", "e.txt")
+    plugin(t, "ag", "testagent")
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake", attended=1)["sid"]
+        cmdgo(h, sid, ["ag_write", {"path": a, "text": "a\n"}])
+        ask = nextask(h, sid)
+        start = h.all("tool.start", sid)[-1]
+        t.check(ask["kind"] == "path" and ask["tool"] == "ag_write" and
+                ask.get("use") == "write" and ask.get("plugin") == "ag" and
+                ask["path"] == a and ask.get("always") == out and
+                ask.get("access") == "write" and ask["call"] == start["call"] and
+                ask["req"].startswith(start["call"] + "/agent.") and
+                ask["seq"] > start["seq"], f"the ask {ask}")
+        t.check(ask["detail"].startswith(f"the plugin ag's write of {a} is outside the "
+                                         "working directory "), f"detail {ask['detail']!r}")
+        h.call("answer", sid=sid, req=ask["req"], decision="allow")
+        ended(h, sid, 1)
+        end = h.all("tool.end", sid)[-1]
+        t.check((end["status"], end["text"]) == ("ok", "wrote") and t.host.read(a) == "a\n",
+                f"allowed {end}")
+
+        cmdgo(h, sid, ["ag_write", {"path": b, "text": "b\n"}])
+        ask = nextask(h, sid, ask["seq"])
+        h.call("answer", sid=sid, req=ask["req"], decision="deny", note="Not there.")
+        ended(h, sid, 2)
+        end = h.all("tool.end", sid)[-1]
+        t.check(end["status"] == "ok" and end["text"].startswith(
+                    "error -4" + NOTES + "Permission denied by the user: the plugin ag's "
+                    f"write of {b} is outside the working directory ") and
+                "Not there." in end["text"] and t.host.read(b) is None, f"denied {end}")
+
+        cmdgo(h, sid, ["ag_write", {"path": c, "text": "c\n"}],
+              ["ag_write", {"path": d, "text": "d\n"}],
+              ["write", {"path": e, "content": "e\n"}])
+        ask = nextask(h, sid, ask["seq"])
+        h.call("answer", sid=sid, req=ask["req"], decision="always")
+        ended(h, sid, 3)
+        t.check(len(h.all("ask", sid)) == 3, f"asked once {h.all('ask', sid)[2:]}")
+        ends = h.all("tool.end", sid)[-3:]
+        t.check([(x["status"], x["text"]) for x in ends[:2]] == [("ok", "wrote")] * 2 and
+                ends[2]["status"] == "ok", f"ends {ends}")
+        t.check([t.host.read(x) for x in (c, d, e)] == ["c\n", "d\n", "e\n"], "written")
+        g = [x for x in logged(t, sid) if x["ev"] == "grant"]
+        t.check(len(g) == 1 and g[0].get("path") == out and g[0].get("access") == "write",
+                f"granted {g}")
+        evs = [(x["ev"], x.get("by")) for x in logged(t, sid)
+               if x["ev"] in ("tool.start", "ask", "answer", "tool.end")][:4]
+        t.check(evs == [("tool.start", None), ("ask", None), ("answer", "user"),
+                        ("tool.end", None)], f"the log's order {evs}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=30)
+def plugin_agent_unattended(t):
+    """Unattended, what a plugin tool would ask about for the agent is
+    refused at once, PROSPERO_EDENIED, each refusal noted in the result,
+    eight at most and then a count; nothing is written."""
+    out, a = outdir(t, "a.txt")
+    plugin(t, "ag", "testagent")
+    r = t.run(plugcalls(("ag_write", {"path": a, "text": "a\n"}),
+                        ("ag_write", {"path": a, "text": "a\n", "times": 10})))
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    ends = r.all("tool.end")
+    t.check(len(ends) == 2 and all(e["status"] == "ok" for e in ends), f"ends {ends}")
+    if len(ends) == 2:
+        one = ends[0]["text"]
+        t.check(one.startswith("error -4" + NOTES + "Permission denied: the plugin ag's "
+                               f"write of {a} is outside the working directory ") and
+                "This non-interactive run cannot ask the user" in one, f"one {one!r}")
+        ten = ends[1]["text"]
+        t.check(ten.startswith("\n".join(["error -4"] * 10) + NOTES) and
+                ten.count("\n- Permission denied: ") == 8 and ten.endswith("\n(and 2 more)"),
+                f"ten {ten!r}")
+    t.check([x["by"] for x in r.all("answer")] == ["policy"] * 11, f"answers {r.all('answer')}")
+    t.check(t.host.read(a) is None, "nothing written")
+
+
+@scenario(bound=30)
+def plugin_agent_plan(t):
+    """In plan mode a plugin tool that says it only reads runs, but its
+    writes for the agent are refused as plan mode refuses the agent's,
+    unasked, but for the plan file, which it writes."""
+    plugin(t, "ag", "testagent")
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake", attended=1,
+                     plan=1)["sid"]
+        mode = h.wait(lambda e: e.get("ev") == "mode" and e.get("sid") == sid)
+        plan = mode.get("path", "")
+        cmdgo(h, sid, ["ag_scribble", {"path": "inside.txt", "text": "x\n"}],
+              ["ag_scribble", {"path": plan, "text": "# Plan\n"}])
+        ended(h, sid, 1)
+        ends = h.all("tool.end", sid)
+        asks = h.all("ask", sid)
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+    t.check(len(ends) == 2 and ends[0]["text"].startswith(
+                "error -4" + NOTES + "Not done: plan mode is on") and
+            (ends[1]["status"], ends[1]["text"]) == ("ok", "wrote"), f"ends {ends}")
+    t.check(t.file("inside.txt") is None and t.host.read(plan) == "# Plan\n", "the plan alone")
+    t.check(not asks, f"nothing asked {asks}")
+
+
+@scenario(bound=30)
+def plugin_agent_config(t):
+    """A plugin tool's write to the configuration asks each time, with no
+    always; allowed, the configuration is loaded again, and the result
+    notes the problems in what was written."""
+    plugin(t, "ag", "testagent")
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake", attended=1)["sid"]
+        cmdgo(h, sid, ["ag_write", {"path": t.config, "text": "[ui]\ncolour = blue\n",
+                                    "mode": "append"}])
+        ask = nextask(h, sid)
+        t.check(ask.get("tool") == "ag_write" and "always" not in ask and
+                "Prospero's own configuration" in ask.get("detail", ""), f"asked: {ask}")
+        h.call("answer", sid=sid, req=ask["req"], decision="allow")
+        ended(h, sid, 1)
+        end = h.all("tool.end", sid)[-1]
+        t.check(end["status"] == "ok" and end["text"].startswith(
+                    "wrote" + NOTES + "Prospero read its configuration again and found "
+                    "problems in what was written:") and "colour" in end["text"],
+                f"the result: {end}")
+
+        cmdgo(h, sid, ["ag_write", {"path": t.config, "text": "", "mode": "append"}])
+        again = nextask(h, sid, ask["seq"])
+        t.check(again["path"] == ask["path"] and "always" not in again, f"again: {again}")
+        h.call("answer", sid=sid, req=again["req"], decision="deny")
+        ended(h, sid, 2)
+        state = {x["name"]: x["state"] for x in h.call("plugins").get("plugins", [])}
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+    t.check(state == {"ag": "on"}, f"the plugin kept: {state}")
+
+
+@scenario(bound=30)
+def plugin_agent_cancel(t):
+    """Stop while a plugin tool's request for the agent is asked about
+    ends the call as cancelled, its ask answered as cancelled, in that
+    order, and the plugin's call cancelled; the next turn's call runs."""
+    t.put("hello.txt", "hi\n")
+    out, a = outdir(t, "a.txt")
+    plugin(t, "ag", "testagent")
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake", attended=1)["sid"]
+        cmdgo(h, sid, ["ag_write", {"path": a, "text": "a\n"}])
+        ask = nextask(h, sid)
+        h.call("cancel", sid=sid)
+        ended(h, sid, 1)
+        tail = [(x["ev"], x.get("by") or x.get("status") or x.get("why"))
+                for x in logged(t, sid)][-5:]
+        t.check(tail == [("tool.start", None), ("ask", None), ("answer", "cancel"),
+                         ("tool.end", "cancelled"), ("turn.end", "cancel")],
+                f"the log's tail {tail}")
+        cmdgo(h, sid, ["ag_read", {"path": "hello.txt"}])
+        ended(h, sid, 2)
+        end = h.all("tool.end", sid)[-1]
+        t.check(end["text"] == "read 3: hi\n", f"the next {end}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+    t.check(t.host.read(a) is None, "nothing written")
+    log = pluglog(t, "ag")
+    t.check("a tool call is no longer wanted, so it is cancelled" in log, f"log: {log!r}")
+
+
+@scenario(bound=30)
+def plugin_agent_pause(t):
+    """A plugin tool's time stops while its request for the agent is
+    asked about: answered after its tool_timeout, the call goes on."""
+    out, a = outdir(t, "a.txt")
+    plugin(t, "ag", "testagent", _tool_timeout=1)
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake", attended=1)["sid"]
+        cmdgo(h, sid, ["ag_write", {"path": a, "text": "a\n"}])
+        ask = nextask(h, sid)
+        time.sleep(2.5)
+        h.call("answer", sid=sid, req=ask["req"], decision="allow")
+        ended(h, sid, 1)
+        ends = h.all("tool.end", sid)
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+    t.check([(e["status"], e["text"]) for e in ends] == [("ok", "wrote")], f"ends {ends}")
+    t.check(t.host.read(a) == "a\n", "written")
+
+
+@scenario(bound=30)
+def plugin_agent_crash(t):
+    """The harness dies while a plugin tool's request for the agent is
+    asked about: the next open answers the ask, then ends the call as of
+    unknown outcome, then the turn."""
+    out, a = outdir(t, "a.txt")
+    plugin(t, "ag", "testagent")
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake", attended=1)["sid"]
+        cmdgo(h, sid, ["ag_write", {"path": a, "text": "a\n"}])
+        nextask(h, sid)
+        if t.host.windows:
+            t.host.killhard(h.p, t.pids("prosperopid")[0])
+        else:
+            t.host.killhard(h.p)
+        h.p.wait()
+    finally:
+        h.close()
+    b = t.headless()
+    try:
+        r = b.call("open", sid=sid, attended=1, **{"from": 0})
+        t.check(r.get("ok") == 1, f"opened: {r}")
+        log = [e for e in b.events if e.get("sid") == sid and e.get("seq")]
+        tail = [(e["ev"], e.get("by") or e.get("status") or e.get("why")) for e in log[-5:]]
+        t.check(tail == [("tool.start", None), ("ask", None), ("answer", "cancel"),
+                         ("tool.end", "unknown"), ("turn.end", "interrupted")],
+                f"repaired: {tail}")
+        t.check([e["seq"] for e in log] == list(range(1, len(log) + 1)), "in order")
+    finally:
+        rc = b.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=40)
+def plugin_agent_fetch(t):
+    """A plugin tool fetches for the agent as its web_fetch would: a URL
+    the conversation showed, asked about by host, a GET with web_fetch's
+    headers; allowed once, then always, a grant of the host; a redirect
+    on that host followed, one to another host returned as it came; a
+    URL never shown, an IP address and a local name refused unasked,
+    noted in the result."""
+    webconf(t)
+    plugin(t, "ag", "testagent")
+    base = f"https://agent.example/{t.nonce}"
+    unseen = f"{base}/unseen"
+    h = t.headless(env=webenv(t))
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake", attended=1)["sid"]
+        prompt = plugcalls(("ag_get", {"url": f"{base}/page"}),
+                           ("ag_get", {"url": f"{base}/same"}),
+                           ("ag_get", {"url": f"{base}/other"}),
+                           ("ag_get", {"url": unseen}),
+                           ("ag_get", {"url": "https://10.0.0.1/x"}),
+                           ("ag_get", {"url": "https://printer.local/x"}))
+        # The unseen URL only as JSON can spell it, which no reader takes
+        # for that URL
+        prompt = prompt.replace(unseen, unseen.replace(".", "\\u002e", 1))
+        h.send("prompt", sid=sid, text=prompt)
+        ask = nextask(h, sid)
+        t.check(ask["kind"] == "web" and ask["tool"] == "ag_get" and
+                ask.get("plugin") == "ag" and ask.get("url") == f"{base}/page" and
+                ask.get("host") == "agent.example" and ask.get("always") == "agent.example" and
+                ask["detail"] == f"the plugin ag's fetch of the web page {base}/page",
+                f"the ask {ask}")
+        h.call("answer", sid=sid, req=ask["req"], decision="allow")
+        again = nextask(h, sid, ask["seq"])
+        t.check(again.get("url") == f"{base}/same", f"again {again}")
+        h.call("answer", sid=sid, req=again["req"], decision="always")
+        ended(h, sid, 1)
+        asks = h.all("ask", sid)
+        ends = h.all("tool.end", sid)
+        grants = [x for x in logged(t, sid) if x["ev"] == "grant"]
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+    t.check(len(asks) == 2, f"asked twice {asks}")
+    t.check(len(grants) == 1 and grants[0].get("host") == "agent.example", f"granted {grants}")
+    t.check(len(ends) == 6 and all(e["status"] == "ok" for e in ends), f"ends {ends}")
+    if len(ends) == 6:
+        got = [(e["text"].split("\n", 2) + ["", ""])[:3] for e in ends[:3]]
+        t.check(got[0][0] == "200" and got[0][2] == f"agent page {t.nonce}", f"page {got[0]}")
+        t.check(got[1][0] == "200" and got[1][2] == f"agent page {t.nonce}", f"same {got[1]}")
+        t.check(got[2][0] == "302" and json.loads(got[2][1] or "{}").get("location") ==
+                f"https://other.example.org/{t.nonce}/page" and got[2][2] == "moved away",
+                f"other {got[2]}")
+        t.check(ends[3]["text"].startswith("error -4" + NOTES + f"Not read: {unseen} did not "
+                                           "appear earlier in the conversation."),
+                f"unseen {ends[3]['text']!r}")
+        t.check(ends[4]["text"].startswith("error -4" + NOTES + "Not read: https://10.0.0.1/x "
+                                           "is refused: an IP address"),
+                f"ip {ends[4]['text']!r}")
+        t.check(ends[5]["text"].startswith("error -4" + NOTES + "Not read: "
+                                           "https://printer.local/x is refused: a local name"),
+                f"local {ends[5]['text']!r}")
+    reqs = webreqs(t)
+    paths = [w["path"] for w in reqs]
+    t.check(paths == [f"/web/agent.example/{t.nonce}/{n}" for n in ("page", "same", "page",
+                                                                     "other")],
+            f"sent {paths}")
+    if reqs:
+        hs = lower(reqs[0]["headers"])
+        t.check(reqs[0]["method"] == "GET" and hs.get("user-agent", "").startswith("prospero/")
+                and hs.get("accept-encoding") == "identity" and
+                hs.get("accept", "").startswith("text/markdown"), f"the request {reqs[0]}")
+
+
+@scenario(bound=30)
+def plugin_agent_judge(t):
+    """A judgment reads the agent's files to judge a call: peek refuses a
+    write to a file that says DO NOT EDIT and passes another; a read
+    outside the workspace is refused unasked, PROSPERO_EDENIED, saying so
+    in its log; agent_fs_write is PROSPERO_EBADCALL there."""
+    base = t.host.read(t.config)
+    t.put("locked.txt", "DO NOT EDIT\n")
+    t.put("open.txt", "edit away\n")
+    t.host.write(t.host.join(t.base, "outside.txt"), "far\n")
+    plugin(t, "j", "testplug", mode="peek")
+    r = t.run(plugcalls(("write", {"path": "locked.txt", "content": "x\n"}),
+                        ("write", {"path": "open.txt", "content": "y\n"}),
+                        ("read", {"path": "../outside.txt"})))
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    ends = r.all("tool.end")
+    t.check([(e["status"], e.get("fail")) for e in ends] ==
+            [("denied", "plugin"), ("ok", None), ("denied", None)], f"ends {ends}")
+    if ends:
+        t.check(ends[0]["text"] == "testplug refuses write: the file says DO NOT EDIT",
+                f"refused {ends[0]}")
+    t.check(t.file("locked.txt") == "DO NOT EDIT\n" and t.file("open.txt") == "y\n",
+            "the files")
+    log = pluglog(t, "j")
+    t.check("testplug: agent_fs_read returned 12" in log and
+            "testplug: agent_fs_read returned 10" in log and
+            "testplug: agent_fs_read returned -4" in log and
+            "agent_fs_read refused, for a judgment, which never asks: the plugin j's read of "
+            in log, f"log: {log!r}")
+
+    t.host.write(t.config, base)
+    plugin(t, "k", "testplug", mode="peekwrite")
+    r = t.run(plugcalls(("write", {"path": "open.txt", "content": "z\n"})))
+    t.check(r.rc == 0, f"peekwrite: exit {r.rc}: {r.stderr}")
+    t.check([e["status"] for e in r.all("tool.end")] == ["ok"] and t.file("open.txt") == "z\n",
+            f"passed {r.all('tool.end')}")
+    t.check("testplug: agent_fs_write returned -11" in pluglog(t, "k"),
+            f"log: {pluglog(t, 'k')!r}")
+
+
+@scenario(bound=20)
+def plugin_agent_badcall(t):
+    """agent_* act only for a call: in prospero_init and in a record's
+    handler they return PROSPERO_EBADCALL."""
+    t.put("hello.txt", "hi\n")
+    plugin(t, "j", "testplug", mode="agentinit")
+    r = t.run(plugcalls(("read", {"path": "hello.txt"})))
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    log = pluglog(t, "j")
+    t.check("testplug: agent_fs_stat in init returned -11" in log and
+            "testplug: agent_fs_stat in a record returned -11" in log, f"log: {log!r}")
+
+
+OUTLINE_FILES = {
+    "a.c": ("// a.c\n#include <stdio.h>\n#define MAX 10\n\ntypedef struct {\n    int x;\n"
+            "} Point;\n\n/* A comment\nint fake(void)\n{\n*/\n\n"
+            "static int add(int a, int b)  // sums; both\n{\n    return a + b;\n}\n\n"
+            "int proto(int);\n\nstatic int\nmain2(int argc,\n      char **argv)\n{\n"
+            "    return 0;\n}\n\nenum { A, B };\nstatic int table[] = {1, 2};\n"
+            "PROSPERO_IMPORT_(x)\nint y(void);\n"),
+    "b.py": ("import os\n\nclass Shape:\n    def area(self):\n        return 0\n\n"
+             "    async def load(self):\n        pass\n\ndef main():\n"
+             "    # def not_this():\n    pass\n\ndef " + "x"*200 + "():\n    pass\n"),
+    "c.rs": ("use std::io;\n\npub(crate) struct Point {\n    x: i32,\n}\n\nimpl Point {\n"
+             "    pub const fn new() -> Self {\n        Point { x: 0 }\n    }\n}\n\n/*\n"
+             "fn hidden() {}\n*/\n// fn also_hidden() {}\nextern \"C\" fn callback() {}\n"
+             "const MAX: u32 = 3;\n"),
+    "d.MD": ("# Title\n\nText.\n\n## Section\n\n```sh\n# not a heading\n```\n\n"
+             "### Sub\n#nospace\n"),
+    "e.ts": ("import x from \"y\";\n\nexport function a() {}\nconst b = (x) => x * 2;\n"
+             "const c = items.map(x => x);\nasync function d() {}\nclass E {}\n"
+             "let f = function () {};\nconst g = 3;\ninterface H {}\n"),
+    "f.go": "package main\n\ntype T struct{}\n\nfunc (t T) M() {}\n\nfunc main() {}\n",
+    "g.h": "#define X 1\r\nint f(void)\r\n{\r\n}\r\n",
+    "empty.go": "package x\n",
+}
+
+
+@scenario(bound=30)
+def plugin_outline(t):
+    """The outline example lists the definitions in the agent's files, as
+    the read tool would read them: in C, Python, Rust, Markdown,
+    TypeScript and Go, comments and fenced code skipped, long lines cut,
+    at most max; a file of another kind, a missing one or a folder fails,
+    saying so; and one outside the workspace, unattended, is refused,
+    the result noting why."""
+    for name, text in OUTLINE_FILES.items():
+        t.put(name, text)
+    t.host.mkdir(t.host.join(t.work, "sub.py"))
+    t.put("notes.txt", "hi\n")
+    t.host.write(t.host.join(t.base, "outside.c"), "int main(void)\n{\n}\n")
+    plugin(t, "ol", "outline")
+    names = list(OUTLINE_FILES)
+    calls = [("outline", {"path": n}) for n in names]
+    calls += [("outline", {"path": "a.c", "max": 2}), ("outline", {"path": "notes.txt"}),
+              ("outline", {"path": "missing.c"}), ("outline", {"path": "sub.py"}),
+              ("outline", {"path": t.host.join(t.base, "outside.c")})]
+    r = t.run(plugcalls(*calls))
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    ends = r.all("tool.end")
+    t.check(len(ends) == len(calls), f"ends {ends}")
+    if len(ends) != len(calls):
+        return
+    got = {n: (e["status"], e["text"]) for n, e in zip(names, ends)}
+    want = {
+        "a.c": "3: #define MAX 10\n5: typedef struct {\n14: static int add(int a, int b)  "
+               "// sums; both\n22: main2(int argc,\n28: enum { A, B };",
+        "b.py": "3: class Shape:\n4:     def area(self):\n7:     async def load(self):\n"
+                "10: def main():\n14: def " + "x"*156 + "...",
+        "c.rs": "3: pub(crate) struct Point {\n7: impl Point {\n8:     pub const fn new() -> "
+                "Self {\n17: extern \"C\" fn callback() {}",
+        "d.MD": "1: # Title\n5: ## Section\n11: ### Sub",
+        "e.ts": "3: export function a() {}\n4: const b = (x) => x * 2;\n6: async function "
+                "d() {}\n7: class E {}\n8: let f = function () {};\n10: interface H {}",
+        "f.go": "3: type T struct{}\n5: func (t T) M() {}\n7: func main() {}",
+        "g.h": "1: #define X 1\n2: int f(void)",
+        "empty.go": "No definitions found in its 1 line.",
+    }
+    for n in names:
+        t.check(got[n] == ("ok", want[n]), f"{n}: {got[n]!r}")
+    rest = [(e["status"], e["text"]) for e in ends[len(names):]]
+    t.check(rest[0] == ("ok", "3: #define MAX 10\n5: typedef struct {\n(and 3 more)"),
+            f"max {rest[0]!r}")
+    t.check(rest[1][0] == "error" and rest[1][1].startswith("notes.txt: outline knows C and "
+                                                            "C++, Python,"), f"txt {rest[1]!r}")
+    t.check(rest[2] == ("error", "missing.c: there is no such file"), f"missing {rest[2]!r}")
+    t.check(rest[3] == ("error", "sub.py: it isn't a file"), f"folder {rest[3]!r}")
+    out = t.host.join(t.base, "outside.c")
+    t.check(rest[4][0] == "error" and rest[4][1].startswith(
+                f"{out}: not read: permission denied" + NOTES + "Permission denied: the "
+                f"plugin ol's read of {out} is outside the working directory "),
+            f"outside {rest[4]!r}")
 
 
 GH_TOKEN = "ghp-test-0f1e2d3c4b5a"

@@ -3656,6 +3656,14 @@ static b32 viewrecord(View *v, Arena scratch, EvRec *r)
         }
         m->ver++;
         v->topsdirty = 1;  // no more buttons
+
+        // An ask of a call that started, a plugin tool's request for the
+        // agent: answered, either way, the call runs on
+        i32 c = findcall(v, t->call);
+        if (c>=0 && v->msgs[c].tool->status==VTOOL_ASKING && v->msgs[c].tool->startseq) {
+            v->msgs[c].tool->status = VTOOL_RUNNING;
+            v->msgs[c].ver++;
+        }
     } return 1;
 
     case EV_ASKDEADLINE: {

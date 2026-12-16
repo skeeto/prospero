@@ -24910,12 +24910,14 @@ static DriveOp termops[] = {
 // --plugins: the Plugins pane lists a plugin that judges calls, its log
 // lines, what it uses and its records, with a button to show its own
 // folder (not clicked), one that failed to load, with its problem, one
-// that offers the web search kind [web] search names, and one that
-// offers tools; the failed one's Settings page says why too, and the
-// search and tool ones' pages say what they offer; and the working one
-// asks about a call, the ask card answered, and about a call of the
-// tools one's, which then runs (tests/gui.py's [plugin asker], [plugin
-// bad], [plugin brave] and [plugin tools])
+// that offers the web search kind [web] search names, one that offers
+// tools, and one whose tools act for the agent; the failed one's
+// Settings page says why too, and the search and tool ones' pages say
+// what they offer; and the working one asks about a call, the ask card
+// answered, and about a call of the tools one's, which then runs, and
+// of the agent one's, whose write outside then asks as it runs, the
+// path's ask card answered (tests/gui.py's [plugin asker], [plugin
+// bad], [plugin brave], [plugin tools] and [plugin agent])
 static DriveOp pluginsops[] = {
     {OP_WAIT, W_ENGINE, 0, 0, 10000, ""},
     {OP_WAIT, W_CONFIG, 0, 0, 10000, ""},
@@ -24924,12 +24926,14 @@ static DriveOp pluginsops[] = {
     {OP_CHECK, CHK_PANECLOSED, 0, 0, 0, "Plugins"},
     SHOWPANE("Plugins"),
     {OP_WAIT, W_PLUGIN, 0, 0, 10000, "asker|on|testplug: initialized"},
-    {OP_WAIT, W_PLUGIN, 0, 0, 10000, "bad|failed|prospero.agent_http_open"},
+    {OP_WAIT, W_PLUGIN, 0, 0, 10000, "bad|failed|wasi_snapshot_preview1.fd_write"},
     {OP_WAIT, W_PLUGIN, 0, 0, 10000, "brave|on|"},
     {OP_WAIT, W_PLUGTEXT, 0, 0, 5000, "brave|Offers web search (brave) \xc2\xb7 0 calls, 0 failed"},
     {OP_WAIT, W_PLUGIN, 0, 0, 10000, "tools|on|testtool: initialized as main"},
     {OP_WAIT, W_PLUGTEXT, 0, 0, 5000, "tools|Offers tools (tt_echo, tt_fetch, tt_wait, "
                                       "tt_fail, tt_trap) \xc2\xb7 0 calls, 0 failed"},
+    {OP_WAIT, W_PLUGIN, 0, 0, 10000, "agent|on|"},
+    {OP_WAIT, W_PLUGTEXT, 0, 0, 5000, "agent|Uses the agent's files and the web, as the agent"},
     {OP_WAIT, W_NAMED, 0, 0, 5000, "plugin bad"},
     {OP_CHECK, CHK_PLUGSEL, 0, 0, 0, "asker"},
     {OP_WAIT, W_NAMED, 0, 0, 5000, "plugin uses asker"},
@@ -24994,6 +24998,25 @@ static DriveOp pluginsops[] = {
     {OP_WAIT, W_SAID, 0, 0, 10000, "Echoed."},
     {OP_WAIT, W_PLUGIN, 0, 0, 10000, "tools|on|testtool: called tt_echo"},
     {OP_SHOT, 0, 0, 0, 300, "plugins-tool"},
+    // A plugin tool's write outside the workspace, for the agent: asker
+    // asks about the call, and allowed, the call runs, its write asking
+    // as the agent's would, naming the plugin; allowed, it writes
+    {OP_PROMPT, 0, 0, 0, 100, "Act for the agent."},
+    {OP_WAIT, W_ASK, 0, 0, 10000, ""},
+    {OP_MARK, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_ASKKIND, 0, 0, 0, "plugin|testplug asks about ag_write"},
+    {OP_MOVE, T_ALLOW, 0, 0, 200, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_WAIT, W_ASK, 0, 0, 10000, ""},
+    {OP_MARK, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_ASKKIND, 0, 0, 0, "path|the plugin agent's write of "},
+    {OP_SHOT, 0, 0, 0, 300, "plugins-agent"},
+    {OP_MOVE, T_ALLOW, 0, 0, 200, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_WAIT, W_SAID, 0, 0, 10000, "Acted."},
+    {OP_WAIT, W_PLUGIN, 0, 0, 10000, "agent|on|testagent: called ag_write"},
     // A module in the plugins folder that no section names: Settings
     // lists it, and its page sets it up, off (Settings is open already:
     // the shortcut brings it to the front)
@@ -29244,7 +29267,8 @@ static b32 drivewaitdone(Gui *g)
         Cut name = cut(g->ops[g->drivepc-1].text, '|');
         for (iz i = 0; i < g->plugs.rows.len; i++) {
             PlugRow *r = &g->plugs.rows[i];
-            if (r->name==name.head && find(plugwhat(g, &g->frame, r), name.tail)>=0) {
+            if (r->name==name.head && (find(plugwhat(g, &g->frame, r), name.tail)>=0 ||
+                                       find(plugusesline(&g->frame, r), name.tail)>=0)) {
                 return 1;
             }
         }

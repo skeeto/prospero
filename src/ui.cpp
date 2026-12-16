@@ -17892,6 +17892,15 @@ static Str plugtoolsline(Gui *g, Arena *a, Str name)
     return finish(&k);
 }
 
+// What a plugin's status says it uses, in words.
+static Str pluguse(Str use)
+{
+    return use=="http"        ? Str("the network")
+         : use=="agent_files" ? Str("the agent's files")
+         : use=="agent_web"   ? Str("the web, as the agent")
+         :                      use;
+}
+
 // Whether a plugin's module makes requests, as the main engine has it.
 static b32 plugusesnet(PlugRow *r)
 {
@@ -17996,7 +18005,7 @@ static void drawplugpage(Gui *g, Arena a, Str name)
         print(&b, r->all ? Str(": it judges every tool's calls") : Str(""));
         for (iz i = 0; i < r->uses.len; i++) {
             print(&b, i ? Str(" and ") : Str(". It uses "));
-            print(&b, r->uses[i]=="http" ? Str("the network") : r->uses[i]);
+            print(&b, pluguse(r->uses[i]));
         }
         dot = g->pal->ok;
         if (r->problem.len) {
@@ -19092,6 +19101,17 @@ static void drawlog(Gui *g)
 
 // What a plugin judges, codes and offers, as the Plugins pane says it,
 // with what a call costs it, on average.
+// What a plugin uses, for the Plugins pane, if it is on.
+static Str plugusesline(Arena *a, PlugRow *cur)
+{
+    Buf b(a, 256);
+    for (iz i = 0; cur->state=="on" && i<cur->uses.len; i++) {
+        print(&b, i ? Str(" and ") : Str("Uses "));
+        print(&b, pluguse(cur->uses[i]));
+    }
+    return finish(&b);
+}
+
 static Str plugwhat(Gui *g, Arena *a, PlugRow *cur)
 {
     Buf what(a, 256);
@@ -19215,13 +19235,11 @@ static void drawplugins(Gui *g)
     ImGui::Separator();
 
     Str what = plugwhat(g, &a, cur);
+    Str uses = plugusesline(&a, cur);
 
     // What it does besides judging, and what its call waits for
     Buf more(&a, 256);
-    for (iz i = 0; cur->state=="on" && i<cur->uses.len; i++) {
-        print(&more, i ? Str(" and ") : Str("Uses "));
-        print(&more, cur->uses[i]=="http" ? Str("the network") : cur->uses[i]);
-    }
+    print(&more, uses);
     if (cur->state=="on" && cur->tooling && (cur->running || cur->queued || cur->workers)) {
         print(&more, more.len ? Str(" \xc2\xb7 Tool calls: ") : Str("Tool calls: "));
         if (cur->running) {
@@ -19253,9 +19271,10 @@ static void drawplugins(Gui *g)
     }
     if (cur->state=="on" && cur->waiting.len) {
         print(&more, more.len ? Str(" \xc2\xb7 ") : Str{});
-        print(&more, cur->waiting=="file" ? Str("Its call waits on a file")
-                   : cur->waiting=="http" ? Str("Its call waits on the network")
-                                          : Str("Its call sleeps"));
+        print(&more, cur->waiting=="file"  ? Str("Its call waits on a file")
+                   : cur->waiting=="http"  ? Str("Its call waits on the network")
+                   : cur->waiting=="agent" ? Str("Its call waits on a request for the agent")
+                                           : Str("Its call sleeps"));
     }
 
     ImGui::PushTextWrapPos(0);

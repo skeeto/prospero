@@ -1,11 +1,11 @@
 # Prospero plugins
 
 A plugin is a WebAssembly module that Prospero runs in a sandbox:
-[prospero.h](prospero.h) is its ABI, and [examples](examples) has four
-(`nogrep`, `audit`, `brave`, `github`). This directory is also a small CMake
-project for building plugins, which configures nothing of Prospero
-itself, so a plugin's own project can fetch it rather than copy the
-header.
+[prospero.h](prospero.h) is its ABI, and [examples](examples) has five
+(`nogrep`, `audit`, `brave`, `github`, `outline`). This directory is
+also a small CMake project for building plugins, which configures
+nothing of Prospero itself, so a plugin's own project can fetch it
+rather than copy the header.
 
 ## Use from a plugin's project
 
@@ -110,16 +110,16 @@ module, and stops with a hint if not. To name them:
 
 ## Building the examples
 
-As a project of its own, this directory builds the four examples:
+As a project of its own, this directory builds the five examples:
 
     $ cmake -S plugins -B build
     $ cmake --build build
 
 `-DPROSPERO_PLUGIN_EXAMPLES=OFF` leaves them out. Fetched by another
 project, it builds them only if that option is on. Installing them puts
-all four into the plugins folder, each to be set up in Settings.
+all five into the plugins folder, each to be set up in Settings.
 
-All four work in this version of Prospero: `nogrep`; `audit`, which
+All five work in this version of Prospero: `nogrep`; `audit`, which
 writes `audit.jsonl` in its own folder, `plugins/data/audit` in the
 state directory; `brave`, a codec that makes web searches into
 requests to Brave's Search API and reads their results, while
@@ -130,7 +130,7 @@ up, turn it on, and name its search kind with the key:
     search = brave
     key    = env:BRAVE_API_KEY
 
-And `github`, which offers the agent a tool, `github_issue`, that reads
+`github` offers the agent a tool, `github_issue`, that reads
 an issue or pull request with its comments through GitHub's API. Its
 requests go only to the hosts granted to it, and a token, which is
 optional, goes in as `{{token}}` where its requests name it, so the
@@ -143,3 +143,12 @@ on:
 
 Without a token it reads public repositories, under GitHub's lower
 rate limit for anonymous requests.
+
+And `outline` offers the agent a tool of that name, which lists the
+lines that start the definitions in a source file, with their numbers,
+so the agent can read a large file by the parts it needs. It reads the
+file for the agent, as the agent's read tool would (`agent_fs_read`):
+a file outside the workspace is asked about as that tool would ask, so
+the plugin needs no grants of its own. Turn it on, with nothing to set:
+
+    [plugin outline]

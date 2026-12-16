@@ -249,8 +249,11 @@ rows of its page, each described in its tooltip, with its default.
 
 A plugin's tools are offered to sessions as your commands are, as
 their roles allow, and run without asking: what you grant the plugin is
-their permission. Plan mode runs only those its manifest says only
-read. `tool_timeout` is how many seconds a call of one may take (120),
+their permission. A tool may also act for the agent, reading and
+writing its files and fetching pages as its own tools would, with no
+grant: what those tools would ask about is asked about as the call
+runs, naming the plugin, and Always covers the agent's own tools too.
+Plan mode runs only those its manifest says only read. `tool_timeout` is how many seconds a call of one may take (120),
 and `hosts` names the hosts the plugin's requests may reach, separated
 by `;` (`*.DOMAIN` for subdomains, `http://` before one to allow plain
 http too). A setting its manifest declares a secret, such as a token,

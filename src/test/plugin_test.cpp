@@ -1,7 +1,7 @@
 // Plugin tests: JSON Pointer, modules refused, verdicts, calls run in
 // slices, failures and deadlines, the log, and the status; waiting,
-// cancelling, files and their path rules, records, and codecs
-// (plugin.cpp).
+// cancelling, files and their path rules, records, codecs, and requests
+// for the agent (plugin.cpp).
 // The modules are tests/plugins/*.wasm, built by tests/plugins/build.py.
 
 #ifdef __clang__
@@ -14,8 +14,8 @@ static u8 pt_testplug[] = {
 static u8 pt_nogrep[] = {
     #embed "../../tests/plugins/nogrep.wasm"
 };
-static u8 pt_agent[] = {
-    #embed "../../tests/plugins/refused-agent.wasm"
+static u8 pt_wasi[] = {
+    #embed "../../tests/plugins/refused-wasi.wasm"
 };
 static u8 pt_testtool[] = {
     #embed "../../tests/plugins/testtool.wasm"
@@ -28,6 +28,9 @@ static u8 pt_unknown[] = {
 };
 static u8 pt_brave[] = {
     #embed "../../tests/plugins/brave.wasm"
+};
+static u8 pt_testagent[] = {
+    #embed "../../tests/plugins/testagent.wasm"
 };
 #ifdef __clang__
 #  pragma clang diagnostic pop
@@ -192,11 +195,13 @@ static void testplugunits(Test *t)
     }
 }
 
-// testtool loaded, with the secret token, the hosts it may reach, and a
-// mailbox for its requests' records.
-static Plugin *pttool(Os *os, Arena *a, Arena scratch, PlugNet *net, Str mode, Str token)
+// testtool loaded, or wasm, with the secret token, the hosts it may
+// reach, and a mailbox for its requests' records.
+static Plugin *pttool(Os *os, Arena *a, Arena scratch, PlugNet *net, Str mode, Str token,
+                      Str wasm = {})
 {
-    os_write(os, scratch, "/p/x.wasm", {pt_testtool, countof(pt_testtool)});
+    wasm = wasm.len ? wasm : Str{pt_testtool, countof(pt_testtool)};
+    os_write(os, scratch, "/p/x.wasm", wasm);
     Plugin  *p = plugnew(os, "x");
     Str      names[]  = {"token"};
     Str      values[] = {token};
@@ -240,21 +245,25 @@ static Str pttoolin(Arena *a, Str name, Str args)
     return finish(&b);
 }
 
-// Steps while it has work now, the records of its requests delivered
-// before each: how many it took.
+// Steps while it has work now, or records come, the records of its
+// requests delivered before each (those of a redirect followed come as
+// the first's are delivered): how many it took.
 static i32 ptrunnet(Plugin *p, Arena scratch, PtSeen *s, PlugNet *net, i32 max = 1000)
 {
     i32 n = 0;
     for (; n < max; n++) {
-        Mail m = mailtake(net->mbox);
+        Mail m   = mailtake(net->mbox);
+        b32  got = 0;
         for (Record r = mailnext(&m); r.ok; r = mailnext(&m)) {
             plughttprecord(p, scratch, r.type, r.id, r.data);
+            got = 1;
         }
         i64 due = plugdue(p);
-        if (due<0 || due>os_ticks(p->os)) {
+        if (due>=0 && due<=os_ticks(p->os)) {
+            plugstep(p, scratch, os_ticks(p->os), ptdone, s);
+        } else if (!got) {
             break;
         }
-        plugstep(p, scratch, os_ticks(p->os), ptdone, s);
     }
     return n;
 }
@@ -503,10 +512,223 @@ static void testplugtools(Test *t)
     }
 }
 
+// Steps, its requests' records delivered, until a call makes a request
+// for the agent: its slot, the request now taken, else null.
+static PlugSlot *ptagent(Plugin *p, Arena scratch, PtSeen *s, PlugNet *net, i32 max = 100)
+{
+    for (i32 n = 0; n < max; n++) {
+        PlugSlot *w = plugagentnext(p);
+        if (w) {
+            return w;
+        }
+        Mail m = mailtake(net->mbox);
+        for (Record r = mailnext(&m); r.ok; r = mailnext(&m)) {
+            plughttprecord(p, scratch, r.type, r.id, r.data);
+        }
+        i64 due = plugdue(p);
+        if (due<0 || due>os_ticks(p->os)) {
+            break;
+        }
+        plugstep(p, scratch, os_ticks(p->os), ptdone, s);
+    }
+    return 0;
+}
+
+// A request for the agent, briefly: its op, path or URL, and the rest.
+static Str ptagentreq(Arena *a, PlugSlot *s)
+{
+    PlugAgent *q = plugagentreq(s);
+    Buf        b(a, 64 + q->path.len + q->url.len + q->data.len);
+    print(&b, (i64)q->op);
+    print(&b, "|");
+    print(&b, q->op==PA_FETCH ? q->url : q->path);
+    print(&b, "|");
+    print(&b, q->op==PA_FETCH ? q->timeout : q->op==PA_WRITE ? (i64)q->mode : q->off);
+    print(&b, "|");
+    print(&b, (i64)q->cap);
+    print(&b, "|");
+    print(&b, q->data);
+    return finish(&b);
+}
+
+// Requests for the agent: a tool's call waits for the engine, which
+// takes each once, and answers it, or lets the user allow it to serve
+// it again; its time stops while the user is asked; its fetches, the
+// redirects on their host followed; a judgment's reads, but no writes;
+// and in init, nothing
+static void testplugagent(Test *t)
+{
+    Arena  perm = t->perm;  // none of it kept past these tests
+    Arena *a    = &perm;
+    Arena  x    = carve(a, 4<<20);  // scratch, apart from results in a
+    Str    ta   = {pt_testagent, countof(pt_testagent)};
+    Str    tp   = {pt_testplug, countof(pt_testplug)};
+
+    // A tool's read waits for the engine, which takes it once; answered,
+    // the call goes on with as much as its room holds. The status says
+    // what it uses
+    {
+        Os      *os   = newos(a, 1<<20);
+        PlugNet  net  = {};
+        Plugin  *p    = pttool(os, a, x, &net, "", "", ta);
+        PtSeen   seen = {a};
+        ptrunnet(p, x, &seen, &net);
+        expect(t, "agent.uses", ptstatus(a, p, "/uses"), "[\"agent_files\",\"agent_web\"]");
+        plugsubmit(p, PJ_TOOL, pttoolin(a, "ag_read",
+                   "{\"path\":\"x.txt\",\"offset\":3,\"cap\":4}"), 0, "s1", 1);
+        PlugSlot *s = ptagent(p, x, &seen, &net);
+        expect(t, "agent.waits", istr(a, s && s->role==PR_WORKER), "1");
+        if (s) {
+            i64 id = s->wait.job;
+            expect(t, "agent.read", ptagentreq(a, s), "1|x.txt|3|4|");
+            expect(t, "agent.once", istr(a, plugagentnext(p)!=0), "0");
+            expect(t, "agent.find", istr(a, plugagentfind(p, id)==s), "1");
+            expect(t, "agent.idle", istr(a, plugdue(p)>os_ticks(os)), "1");
+            plugagentdone(s, 4, "abcdefgh");
+            expect(t, "agent.found", istr(a, plugagentfind(p, id)!=0), "0");
+            ptrunnet(p, x, &seen, &net);
+            expect(t, "agent.reply", seen.reply, "read 4: abcd");
+            expect(t, "agent.ended", istr(a, s->wait.kind), "0");
+        }
+
+        // A write, allowed by the user: the engine takes it again
+        plugsubmit(p, PJ_TOOL, pttoolin(a, "ag_write",
+                   "{\"path\":\"y.txt\",\"text\":\"hi\",\"mode\":\"append\"}"),
+                   0, "s1", 2);
+        s = ptagent(p, x, &seen, &net);
+        expect(t, "allow.write", s ? ptagentreq(a, s) : Str("(none)"),
+               concat(a, concat(a, "2|y.txt|", istr(a, PF_APPEND)), "|0|hi"));
+        if (s) {
+            plugagentallow(s);
+            expect(t, "allow.again", istr(a, plugagentnext(p)==s), "1");
+            expect(t, "allow.allowed", istr(a, plugagentreq(s)->allowed), "1");
+            plugagentdone(s, 0, {});
+            ptrunnet(p, x, &seen, &net);
+            expect(t, "allow.reply", seen.reply, "wrote");
+        }
+
+        // Its time stops while the user is asked, however long, and goes
+        // on from there once answered
+        plugsubmit(p, PJ_TOOL, pttoolin(a, "ag_stat", "{\"path\":\"z\"}"), 0, "s1", 3);
+        s = ptagent(p, x, &seen, &net);
+        expect(t, "pause.waits", istr(a, s!=0), "1");
+        if (s) {
+            i64 deadline = s->deadline;
+            plugpause(s, os_ticks(os));
+            os->now += 200*PLUG_TICKS;
+            expect(t, "pause.due", istr(a, plugdue(p)), "-1");
+            plugstep(p, x, os_ticks(os), ptdone, &seen);
+            expect(t, "pause.alive", istr(a, s->phase!=PH_NONE && !s->late), "1");
+            plugunpause(s, os_ticks(os));
+            expect(t, "pause.moved", istr(a, s->deadline - deadline), istr(a, 200*PLUG_TICKS));
+            Stat st = {};
+            st.type = STAT_FILE;
+            st.size = 7;
+            plugagentstat(s, st);
+            ptrunnet(p, x, &seen, &net);
+            expect(t, "pause.reply", seen.reply, "stat 1 7");
+        }
+
+        // A call forgotten as it waits ends at once, its request gone
+        plugsubmit(p, PJ_TOOL, pttoolin(a, "ag_read", "{\"path\":\"x.txt\"}"), 0, "s1", 4);
+        s = ptagent(p, x, &seen, &net);
+        if (s) {
+            i64 id = s->wait.job;
+            plugforget(p, "s1", 4);
+            expect(t, "forget.gone", istr(a, plugagentfind(p, id)!=0), "0");
+            ptrunnet(p, x, &seen, &net);
+            expect(t, "forget.ended", concat(a, istr(a, s->phase), istr(a, s->wait.kind)),
+                   concat(a, istr(a, PH_NONE), "0"));
+        }
+        plugfree(p);
+    }
+
+    // Fetches: the engine opens its handle, redirects on the URL's host
+    // followed, one to another host given to the plugin as it came
+    {
+        Os      *os   = newos(a, 1<<20);
+        PlugNet  net  = {};
+        Plugin  *p    = pttool(os, a, x, &net, "", "", ta);
+        PtSeen   seen = {a};
+        vroute(os, "https://agent.example/a", 302, "Location: /b\r\n", "moved");
+        vroute(os, "https://agent.example/b", 200, "Content-Type: text/plain\r\n", "page b");
+        vroute(os, "https://agent.example/c", 302, "Location: https://other.example/d\r\n",
+               "away");
+        ptrunnet(p, x, &seen, &net);
+
+        plugsubmit(p, PJ_TOOL, pttoolin(a, "ag_get",
+                   "{\"url\":\"https://agent.example/a\",\"timeout\":5000}"), 0, "s1", 1);
+        PlugSlot *s = ptagent(p, x, &seen, &net);
+        expect(t, "fetch.req", s ? ptagentreq(a, s) : Str("(none)"),
+               "5|https://agent.example/a|5000|0|");
+        if (s) {
+            i32 r = plugagentfetch(s, x, plugagentreq(s)->url, "Accept: text/markdown\r\n");
+            expect(t, "fetch.opened", istr(a, r), "0");
+            ptrunnet(p, x, &seen, &net);
+            expect(t, "fetch.same", seen.body.len ? seen.body : seen.reply,
+                   "200\n{\"content-type\":\"text/plain\"}\npage b");
+            expect(t, "fetch.headers",
+                   istr(a, find(os->request, "Accept: text/markdown\r\n")>=0), "1");
+        }
+
+        plugsubmit(p, PJ_TOOL, pttoolin(a, "ag_get", "{\"url\":\"https://agent.example/c\"}"),
+                   0, "s1", 2);
+        s = ptagent(p, x, &seen, &net);
+        if (s) {
+            plugagentfetch(s, x, plugagentreq(s)->url, {});
+            ptrunnet(p, x, &seen, &net);
+            expect(t, "fetch.other", seen.body.len ? seen.body : seen.reply,
+                   "302\n{\"location\":\"https://other.example/d\"}\naway");
+        }
+        plugfree(p);
+    }
+
+    // A judgment reads, the main instance waiting, but may not write;
+    // init may do neither
+    {
+        Os      *os   = newos(a, 1<<20);
+        PlugNet  net  = {};
+        Plugin  *p    = ptload(os, x, tp, "{\"mode\":\"peek\"}");
+        PtSeen   seen = {a};
+        net.mbox = newmailbox(a, 1<<16, 0, 0);
+        p->net   = &net;
+        plugsubmit(p, PJ_JUDGE, ptjudge(a, "write", "{\"path\":\"a.txt\"}", "/w"), 0, "s1", 1);
+        PlugSlot *s = ptagent(p, x, &seen, &net);
+        expect(t, "judge.main", istr(a, s==&p->slots[0]), "1");
+        if (s) {
+            expect(t, "judge.read", ptagentreq(a, s), concat(a, "1|a.txt|0|",
+                   concat(a, istr(a, plugagentreq(s)->cap), "|")));
+            expect(t, "judge.status", ptstatus(a, p, "/waiting"), "\"agent\"");
+            plugagentdone(s, 12, "DO NOT EDIT\n");
+            ptrun(p, x, &seen);
+            expect(t, "judge.verdict", istr(a, seen.verdict), istr(a, PLUG_DENY));
+            expect(t, "judge.why", seen.reply, "testplug refuses write: the file says DO NOT EDIT");
+        }
+        plugfree(p);
+
+        p = ptload(os, x, tp, "{\"mode\":\"peekwrite\"}");
+        p->net = &net;
+        plugsubmit(p, PJ_JUDGE, ptjudge(a, "write", "{\"path\":\"a.txt\"}", "/w"), 0, "s1", 1);
+        ptrun(p, x, &seen);
+        expect(t, "judge.write", ptlogged(a, p, "testplug: agent_fs_write returned -11"), "1");
+        expect(t, "judge.passed", istr(a, seen.verdict), istr(a, PLUG_PASS));
+        plugfree(p);
+
+        p = ptload(os, x, tp, "{\"mode\":\"agentinit\"}");
+        p->net = &net;
+        plugsubmit(p, PJ_JUDGE, ptjudge(a, "read", "{\"path\":\"a.txt\"}", "/w"), 0, "s1", 1);
+        ptrun(p, x, &seen);
+        expect(t, "init.badcall", ptlogged(a, p, "testplug: agent_fs_stat in init returned -11"),
+               "1");
+        plugfree(p);
+    }
+}
+
 static void test_plugin(Test *t)
 {
     testplugunits(t);
     testplugtools(t);
+    testplugagent(t);
     Arena  perm = t->perm;  // none of it kept past these tests
     Arena *a    = &perm;
     Arena  x    = carve(a, 2<<20);  // scratch, apart from results in a
@@ -552,9 +774,9 @@ static void test_plugin(Test *t)
                istr(a, startswith(p->problem, "its module isn't valid WebAssembly")), "1");
         plugfree(p);
 
-        p = ptload(os, x, Str{pt_agent, countof(pt_agent)}, "{}");
-        expect(t, "load.agent", p->problem, "it imports prospero.agent_http_open, which this "
-               "version of Prospero doesn't provide yet");
+        p = ptload(os, x, Str{pt_wasi, countof(pt_wasi)}, "{}");
+        expect(t, "load.wasi", p->problem, "it imports wasi_snapshot_preview1.fd_write "
+               "(WASI), which this version of Prospero doesn't provide yet");
         plugfree(p);
         p = ptload(os, x, Str{pt_wrongsig, countof(pt_wrongsig)}, "{}");
         expect(t, "load.wrongsig", p->problem, "it imports prospero.input with the wrong type");
@@ -851,7 +1073,8 @@ static void test_plugin(Test *t)
         ptrun(p, x, &seen);
         expect(t, "sleep.ready", istr(a, p->slots[0].ready), "1");
         expect(t, "sleep.init.slept", ptlogged(a, p, "testplug: init slept, 0"), "1");
-        expect(t, "sleep.uses", ptstatus(a, p, "/uses"), "[\"files\",\"sleep\"]");
+        expect(t, "sleep.uses", ptstatus(a, p, "/uses"),
+               "[\"files\",\"sleep\",\"agent_files\"]");
         plugsubmit(p, PJ_JUDGE, ptjudge(a, "read", "{}", "/w"), 0, "s1", 1);
         plugstep(p, x, os_ticks(os), ptdone, &seen);
         expect(t, "sleep.waits", istr(a, seen.n), "0");

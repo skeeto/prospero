@@ -8,13 +8,13 @@
 // prospero_init, prospero_on_tool_call, prospero_on_record,
 // prospero_tool, prospero_search_encode, prospero_search_decode and
 // prospero_fini, with the imports input, body, reply, reply_body, log,
-// json_text, json_raw, time, random, sleep, the files' (fs_*) and
-// HTTP's (http_*). A module importing anything else (agent_*, WASI)
-// doesn't load yet, its problem naming the import; the other handlers
-// are not called yet, with a log line saying so. The manifest's settings
-// are read, for Settings and for init's config, its tools, which the
-// agent is offered, and its searches, which [web] search may name. The
-// rest is still a design.
+// json_text, json_raw, time, random, sleep, the files' (fs_*), HTTP's
+// (http_*) and the agent's (agent_*). A module importing anything else
+// (WASI) doesn't load yet, its problem naming the import; the other
+// handlers are not called yet, with a log line saying so. The
+// manifest's settings are read, for Settings and for init's config, its
+// tools, which the agent is offered, and its searches, which [web]
+// search may name. The rest is still a design.
 //
 // Installing one: put NAME.wasm in the plugins folder beside
 // prospero.ini (or drop it on Prospero's Settings), set it up from its
@@ -95,7 +95,8 @@
 // declines, fails its call alone, and the next call gets a new one. They
 // share no memory: state they share belongs in files.
 //
-// Waiting. Some imports wait for work done outside: files, HTTP, sleep.
+// Waiting. Some imports wait for work done outside: files, HTTP, sleep,
+// and the agent's, which may wait for the user too.
 // The plugin's code just waits for the result, as with a blocking call,
 // while Prospero sets the instance aside and goes on with everything
 // else: a plugin never stops Prospero, only its own instance. The codec
@@ -116,7 +117,8 @@
 // the Plugins pane shows what the plugin's calls spend on average. Every
 // call but prospero_fini also has a deadline, the user's [plugin]
 // timeout (10 s by default; initializing gets ten times as long; a tool
-// call gets tool_timeout, 2 minutes by default), at which it is
+// call gets tool_timeout, 2 minutes by default, its clock stopped while
+// the user is asked about a request for the agent), at which it is
 // cancelled (see Waiting). A call that judges a tool call
 // counts as PROSPERO_ASK from its deadline on, whatever it returns after.
 // A call that traps, runs out of fuel, or exits (WASI proc_exit) fails,
@@ -134,11 +136,10 @@
 // counts is where a path really is. HTTP's (http_*) reach the hosts the
 // user grants it, hosts = HOSTS (see those imports), with the plugin's
 // own authority, its secret settings put in where a request names them.
-// The agent's (agent_*) are designed below but not provided yet, so a
-// module importing them doesn't load. They act for the agent, on paths
-// and URLs that may come from the model: they follow the rules of the
-// agent's own tools, asking the user where those would, so they may
-// wait for an answer. Plugin tools will use them.
+// The agent's (agent_*) need no grant: they act for the agent, on paths
+// and URLs that may come from the model, so they follow the rules of
+// the agent's own tools, asking the user where those would, and may
+// wait for an answer (see those imports).
 //
 // Memory. Pointers are addresses in the module's first memory, and a
 // length is a signed 32-bit count of bytes. A pointer and length that
@@ -189,7 +190,9 @@
 // says it only reads, so plan mode may run it. A session is offered the
 // tools of the user's plugins that aren't turned off, as its role
 // allows, and their calls run without asking: the plugin's grants are
-// their permission. Plugins judge them as they judge any call.
+// their permission, while what a call does for the agent (agent_*) is
+// asked about as the agent's own tools would be. Plugins judge them as
+// they judge any call.
 //
 // Endpoint and search kinds name themselves; "url" is the default for a
 // configuration that gives none, and "secrets" the names of the secret
@@ -487,29 +490,71 @@ void prospero_http_close(int handle);
 
 // Imports: the agent's authority
 //
-// As the imports above, but for the session the call belongs to, with
-// the rules of the agent's own tools: relative paths start in the
-// session's working directory, on the machine its tools run on; paths
-// outside its workspace are asked about, when the user attends, else
-// refused (PROSPERO_EDENIED); and agent_http_open fetches only what the
-// agent's web_fetch would. Only calls about a session (a tool, a tool
-// call) may use them; elsewhere they return PROSPERO_EBADCALL.
+// As the imports above, but for the session the call belongs to, as the
+// agent's own tools would do them, with no grant of the plugin's:
+//
+// - Calls. A tool's call (prospero_tool) may use them all. A call that
+//   judges a tool call (prospero_on_tool_call) may read, stat, list and
+//   fetch, but never asks: what would be asked about is
+//   PROSPERO_EDENIED, saying so in the log, and agent_fs_write is
+//   PROSPERO_EBADCALL. Other calls get PROSPERO_EBADCALL.
+// - Paths are taken as the agent's tools take them: relative to the
+//   session's working directory, ~ for home, either separator on
+//   Windows, on the machine its tools run on.
+// - Tools. Reading, stat and listing act as the session's read tool,
+//   writing as its write or edit tool, and agent_http_open as its
+//   web_fetch: a session whose role lacks the tool gets PROSPERO_EDENIED.
+// - Rules. Inside the session's workspace (its working directory, roots,
+//   grants and scratch) a request runs; outside it, behind a link that
+//   leads out of it, or under a path the user denied, it is asked about.
+//   A write is refused in the memory folder, and in plan mode but for
+//   the plan file; one to Prospero's configuration (prospero.ini, its
+//   includes, the plugins folder) or to git's control files is asked
+//   about every time. Bypass mode asks about nothing, but refuses as
+//   it refuses the agent's tools.
+// - Asks name the plugin and its tool. Always grants the agent the
+//   folder or the host, for its own tools too. Unattended, denied or
+//   unanswered, a request is PROSPERO_EDENIED. While the user is asked,
+//   the call's time stops. A plugin's PROSPERO_ALLOW of the tool call
+//   answers none of them.
+// - Results. The model is told what was refused: the tool's result
+//   ends with a note of each request refused or denied (8, then a
+//   count), and of the problems in Prospero's configuration that a
+//   write left.
+// - Writes are the agent's changes: rewind and Undo put them back with
+//   the rest of the call's.
 
+// Read a file as fs_read does.
 PROSPERO_IMPORT_(agent_fs_read)
 int prospero_agent_fs_read(char *path, int pathlen, long long offset,
                            void *dst, int cap);
 
+// Write a file as fs_write does, but a missing directory is made, as the
+// write tool makes it.
 PROSPERO_IMPORT_(agent_fs_write)
 int prospero_agent_fs_write(char *path, int pathlen, void *src, int len,
                             int mode);
 
+// A path's metadata, as fs_stat gives it.
 PROSPERO_IMPORT_(agent_fs_stat)
 int prospero_agent_fs_stat(char *path, int pathlen, prospero_Stat *st);
 
+// A directory's entries as fs_list gives them, but as the read tool
+// lists the directory: links are left out.
 PROSPERO_IMPORT_(agent_fs_list)
 int prospero_agent_fs_list(char *path, int pathlen, void *dst, int cap);
 
-// Its handle works with prospero_http_head, _read and _close.
+// Open a GET as the agent's web_fetch would make it, with its headers.
+// The request is JSON, {"url": "https://...", "timeout": 30000}, with
+// only url required (timeout in ms; by default, the call's time left),
+// and there is no body (bodylen 0). The URL must have appeared in the
+// conversation, as web_fetch requires: one that didn't, an IP address
+// or a local name is PROSPERO_EDENIED. An http URL is fetched as https.
+// Its host is asked about where web_fetch would ask. A redirect on the
+// same host is followed, 5 at most; one to another host comes to the
+// plugin as it is, a 3xx. An engine that reaches the web only through a
+// connected computer returns PROSPERO_EIO. Its handle works with
+// prospero_http_head, _read and _close, one of the call's 8.
 PROSPERO_IMPORT_(agent_http_open)
 int prospero_agent_http_open(void *req, int reqlen, void *body,
                              int bodylen);
@@ -588,7 +633,7 @@ int prospero_on_tool_call(int len);
 // kept in a file it may read. Returns 0, or anything else for a failed
 // call, the result saying why. Its deadline is [plugin] tool_timeout,
 // and the user stopping the turn cancels it (see Waiting). It may wait,
-// and may act for the agent (agent_*, once provided).
+// and may act for the agent (agent_*).
 PROSPERO_EXPORT_(prospero_tool)
 int prospero_tool(int len);
 

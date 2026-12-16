@@ -1,0 +1,15 @@
+{
+  "name": "outline",
+  "version": "0.1",
+  "description": "Lists the definitions in a source file, by line, so the agent can read a large file by the parts it needs.",
+  "tools": [
+    {"name": "outline", "readonly": true,
+     "description": "List the lines that start the definitions in a source file, with their line numbers: functions, types, classes and the like in C, C++, Python, Go, Rust, JavaScript and TypeScript, and headings in Markdown. Use it to find your way around a large file, then read only the lines you need.",
+     "parameters": {"type": "object",
+                    "properties": {"path": {"type": "string",
+                                            "description": "The file, as the read tool takes it"},
+                                   "max": {"type": "integer",
+                                           "description": "The most lines to list (default 300)"}},
+                    "required": ["path"]}}
+  ]
+}

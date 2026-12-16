@@ -860,14 +860,16 @@ service, or some of these. Prospero runs it in its engine on Swashm,
 an interpreter that limits what it may use, so a plugin reaches
 nothing outside itself but what Prospero gives it: the call, the
 sessions' records, its settings, the time, random bytes, a log, files
-in its own folder and the folders you grant it, and the hosts you
-grant it. The plugin ABI and four examples are in `plugins/` of the
-source (`prospero.h`, and `plugins/examples`, where `nogrep` refuses
-recursive greps of a huge tree, with a hint to use its index instead,
-`audit` writes each tool call, and each question about one, to a
-file, `brave` searches with Brave's Search API (see
-[Web search](#web-search)), and `github` offers a tool that reads
-GitHub issues).
+in its own folder and the folders you grant it, the hosts you grant
+it, and for a call about a session, what that session's agent may do,
+asked about as the agent's own tools are. The plugin ABI and five
+examples are in `plugins/` of the source (`prospero.h`, and
+`plugins/examples`, where `nogrep` refuses recursive greps of a huge
+tree, with a hint to use its index instead, `audit` writes each tool
+call, and each question about one, to a file, `brave` searches with
+Brave's Search API (see [Web search](#web-search)), `github` offers a
+tool that reads GitHub issues, and `outline` one that lists the
+definitions in one of the agent's files).
 
     [plugin nogrep]
     setting.root = /src/mono
@@ -980,6 +982,21 @@ takes, and Stop cancels it. The agent reads the first 50 KiB of its
 result, and the whole is kept in the session's `out` folder, as an MCP
 server's is.
 
+A plugin's tool may also act for the agent, with no grant of its own:
+read, list and write the session's files, and fetch the pages its
+`web_fetch` may, as `outline` reads the file it outlines. These follow
+the agent's own rules, as its read, write and `web_fetch` tools would:
+a relative path is in the session's working directory, the session's
+role must have the tool, and what the tool would ask about is asked
+about as the call runs, naming the plugin and its tool, while its
+`tool_timeout` stops. Always is the agent's, so it covers the agent's
+own tools too. Unattended, or denied, the request fails, and the agent
+reads why after the tool's result. Its writes are the agent's changes:
+rewind and Undo put them back with the rest of the call's. A plugin
+judging a call may read, list and fetch as the agent would, to see
+what the call would change, but it is never asked about: what would
+be is refused, and it can't write.
+
 `hosts` grants a plugin's own requests the hosts they may reach,
 separated by `;`: a host name or IP address, `*.example.com` for that
 domain's subdomains, `:PORT` after one for a port other than https's,
@@ -1012,7 +1029,8 @@ and what is wrong, and the log of the one picked: the plugin's own
 lines and Prospero's, on loading, failing and unloading. For the one
 picked it also says what it judges, the search kinds it offers and its
 calls for them, the tools it offers and their calls, whether it uses
-files, sleeps or the network, its records delivered, failed and
+files, sleeps, the network, or the agent's files and the web as the
+agent, its records delivered, failed and
 dropped, its tool calls running and its workers, and what its call
 waits for; Show its folder opens its own folder. The log is also kept
 in the state directory, in `plugins/logs/NAME.log`, started over at
