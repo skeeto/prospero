@@ -2,7 +2,7 @@
 # pinned by URL and SHA256, or taken from deps/swashm when present
 # (FetchContentBundled.cmake).
 #
-#   swashm  a commit of github.com/skeeto/swashm, until its first release
+#   swashm  a release of github.com/skeeto/swashm, its source tarball
 #
 # Target: swashm, Swashm's own static library of its unity build, with
 # its own flags (-ffp-contract=off -fno-math-errno, Wasm's float rules),
@@ -14,8 +14,8 @@ include(FetchContentBundled)
 
 fetch_content_bundled(swashm swashm)
 FetchContent_Declare(swashm
-  URL https://github.com/skeeto/swashm/archive/1fd4528b7f83ca0cd8c4cf251595af79312650e9.tar.gz
-  URL_HASH SHA256=edcf11752a9343e794525cd42f15f9cf28950d3c6e94f51c1662e39f8bf2425d
+  URL https://github.com/skeeto/swashm/releases/download/v0.1.0/swashm-0.1.0.tar.gz
+  URL_HASH SHA256=3ef08bdea7b5a11a444a94485a7b279e6aa640d86d4fb125f7958bf1a9860a73
 )
 set(SWASHM_TESTS OFF CACHE INTERNAL "")
 set(SWASHM_TOOLS OFF CACHE INTERNAL "")
