@@ -76,7 +76,7 @@ struct SbGuard {
 
 // Bump it with any change to the format, so that a binary replaced
 // under a running engine says so (sbguardwhy) rather than "bad".
-static Str const sbguardmagic = "prospero-guard 4";
+static Str const sbguardmagic = "prospero-guard 5";
 
 static Str const sandboxnames[] = {"off", "seatbelt", "bwrap", "landlock", "basecontainer"};
 
