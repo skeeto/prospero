@@ -132,11 +132,12 @@ static b32 sendall(i32 fd, u8 *p, iz len, i32 *fds, i32 nfds)
         alignas(struct cmsghdr) char cbuf[CMSG_SPACE(sizeof(int)*4)] = {};
         if (fds && nfds>0 && nfds<=4 && !off) {
             mh.msg_control    = cbuf;
-            mh.msg_controllen = CMSG_SPACE(sizeof(int)*(uz)nfds);
+            // socklen_t in musl, size_t in glibc
+            mh.msg_controllen = (socklen_t)CMSG_SPACE(sizeof(int)*(uz)nfds);
             struct cmsghdr *cm = CMSG_FIRSTHDR(&mh);
             cm->cmsg_level = SOL_SOCKET;
             cm->cmsg_type  = SCM_RIGHTS;
-            cm->cmsg_len   = CMSG_LEN(sizeof(int)*(uz)nfds);
+            cm->cmsg_len   = (socklen_t)CMSG_LEN(sizeof(int)*(uz)nfds);
             copybytes(CMSG_DATA(cm), fds, nfds*(iz)sizeof(int));
         }
         iz n = sendmsg(fd, &mh, MSG_NOSIGNAL);
