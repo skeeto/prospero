@@ -161,16 +161,21 @@ module in the plugins folder.
 
 - C with Emscripten, as a standalone module on WASI, without an entry:
 
-      $ emcc -O2 -sSTANDALONE_WASM -sPURE_WASI --no-entry -o myplug.wasm myplug.c
+      $ emcc -O2 -sSTANDALONE_WASM -sPURE_WASI -Wno-experimental --no-entry \
+             -o myplug.wasm myplug.c
 
-  Its libc imports from `env` the syscalls WASI lacks (removing and
-  renaming files, for instance), which fail with ENOSYS, as the
-  plugin's log says when it loads. What else it leaves for JavaScript
-  doesn't load, and the log names it, such as `_emscripten_system`
-  for `system()`: don't call it, or define it in C. For setjmp, or
-  C++'s exceptions, add `-fwasm-exceptions -sSUPPORT_LONGJMP=wasm
+  Its libc always imports from `env` the syscalls WASI lacks
+  (removing and renaming files, for instance): no flag removes them,
+  and Prospero links them, failing with ENOSYS, as the plugin's log
+  says when it loads. What else it leaves for JavaScript doesn't load,
+  and the log names it, such as `_emscripten_system` for `system()`:
+  don't call it, or define it in C. For setjmp, or C++'s exceptions,
+  add `-fwasm-exceptions -sSUPPORT_LONGJMP=wasm
   -sWASM_LEGACY_EXCEPTIONS=0`: Prospero runs only the standard
-  exception instructions.
+  exception instructions, and these are emcc's whole way to them (no
+  `-mllvm` flags, no `-lsetjmp`, which are for clang with wasi-libc).
+  A plugin with no `env` imports at all is built with wasi-libc
+  instead, as below.
 
 [tests/plugins](../tests/plugins) has one of each but Go's and
 Emscripten's, `libc.c` and `rust/lib.rs`, which its `build.py` builds.
@@ -199,12 +204,22 @@ of its own macros, in a header given with `-include`:
             -D_WASI_EMULATED_PROCESS_CLOCKS -Wl,-z,stack-size=1048576 \
             -o myplug.wasm myplug.c -lsetjmp -lwasi-emulated-process-clocks
 
-Here myplug.c includes Lua's .c files and the glue: its handlers call
-into Lua, and its `prospero` imports are a Lua module. The emulated
-process clocks are for `os.clock`, and the larger stack for Lua's
-recursion. Lua's `os.date` needs compiler-rt's builtins, through
-wasi-libc's `strftime` (wasi-sdk's, or Homebrew's `wasi-runtimes`). With Emscripten instead, as above, Lua
-needs only `l_system`, for its `system()`.
+This is clang with a wasi-libc sysroot, not emcc: wasi-sdk has both,
+and compiler-rt, in one download. Here myplug.c includes Lua's .c
+files and the glue: its handlers call into Lua, and its `prospero`
+imports are a Lua module. The emulated process clocks are for
+`os.clock`, and the larger stack for Lua's recursion. Lua's `os.date`
+needs compiler-rt's builtins, through wasi-libc's `strftime`
+(wasi-sdk's, or Homebrew's `wasi-runtimes`).
+
+With Emscripten instead, Lua needs only `l_system`, for `system()`,
+and its syscalls come from `env`, which Prospero links:
+
+    $ emcc -O2 -sSTANDALONE_WASM -sPURE_WASI -Wno-experimental --no-entry \
+           -fwasm-exceptions -sSUPPORT_LONGJMP=wasm \
+           -sWASM_LEGACY_EXCEPTIONS=0 -sALLOW_MEMORY_GROWTH \
+           -sSTACK_SIZE=1MB '-Dl_system(cmd)=((cmd) ? -1 : 0)' \
+           -o myplug.wasm myplug.c
 
 ## Building the examples
 
