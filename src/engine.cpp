@@ -2850,19 +2850,33 @@ static Str kindkey(Arena *a, Str url, Str model)
 // may go now; otherwise the session waits, queued, for its T_ADMIT.
 static void asideyieldat(Engine *, AdmPoint *, Arena, b32 titles);
 
-static b32 admit(Session *s, Arena scratch)
+// The limits at the endpoint p, as configured now, for a request of
+// model (as its [model] section names it): sets p's, and returns the
+// model's own, and in counted whether it takes one of max_models.
+static i32 admconf(Engine *e, Arena scratch, AdmPoint *p, Endpoint *ep, Str model,
+                   b32 llamacpp, i32 slots, b32 *counted)
 {
-    Engine   *e     = s->e;
-    Config   *cfg   = e->cfg;
-    Endpoint *ep    = reqep(s);
-    Str       model = reqmodel(s);
-    Str       id    = reqmc(s)->name;  // variants of a model share it
-    if (ep->relay.len && ep->kind!=EP_BUILTIN) {
-        return 1;  // the computer relaying it admits it there
+    Config *cfg = e->cfg;
+    p->maxreq    = confint(cfg, "endpoint", ep->name, "max_concurrent");
+    p->cfgmodels = confint(cfg, "endpoint", ep->name, "max_models");
+    if (!p->cfgmodels && llamacpp && p->probe==PROBE_NONE) {
+        probe(e, p, ep, scratch);
     }
-    AdmPoint *p     = admpoint(&e->adm, &e->perm, ep->url);
-    assert(s->slot == SLOT_NONE);
+    pointlimits(p);
+    // The built-in model takes one call at a time, as it uses every core
+    b32 one = ep->kind == EP_BUILTIN;
+    p->maxreq = p->maxreq ? p->maxreq : one;
+    *counted  = llamacpp || p->cfgmodels;
+    i32 cap = confint(cfg, "model", model, "max_concurrent");
+    return cap ? cap : one ? 1 : slots ? slots : p->slots ? p->slots : 4;
+}
 
+// admconf for the session's current request at p.
+static i32 sessadmconf(Session *s, Arena scratch, AdmPoint *p, b32 *counted)
+{
+    Engine   *e  = s->e;
+    Endpoint *ep = reqep(s);
+    Str       id = reqmc(s)->name;  // variants of a model share it
     // What the endpoint's listing says of the model: the session's own
     // from its discovery, any other, or one its discovery missed, from
     // the last listing seen
@@ -2874,17 +2888,22 @@ static b32 admit(Session *s, Arena scratch)
         mi.llamacpp = k && (*k&1);
         mi.slots    = k ? (i32)(*k>>1) : 0;
     }
-    p->maxreq    = confint(cfg, "endpoint", ep->name, "max_concurrent");
-    p->cfgmodels = confint(cfg, "endpoint", ep->name, "max_models");
-    if (!p->cfgmodels && mi.llamacpp && p->probe==PROBE_NONE) {
-        probe(e, p, ep, scratch);
+    Str model = epmodel(e, &scratch, ep->name, reqmodel(s));
+    return admconf(e, scratch, p, ep, model, mi.llamacpp, mi.slots, counted);
+}
+
+static b32 admit(Session *s, Arena scratch)
+{
+    Engine   *e  = s->e;
+    Endpoint *ep = reqep(s);
+    Str       id = reqmc(s)->name;  // variants of a model share it
+    if (ep->relay.len && ep->kind!=EP_BUILTIN) {
+        return 1;  // the computer relaying it admits it there
     }
-    pointlimits(p);
-    // The built-in model takes one call at a time, as it uses every core
-    b32 one = ep->kind == EP_BUILTIN;
-    p->maxreq = p->maxreq ? p->maxreq : one;
-    i32 cap = confint(cfg, "model", epmodel(e, &scratch, ep->name, model), "max_concurrent");
-    cap = cap ? cap : one ? 1 : mi.slots ? mi.slots : p->slots ? p->slots : 4;
+    AdmPoint *p = admpoint(&e->adm, &e->perm, ep->url);
+    assert(s->slot == SLOT_NONE);
+    b32 counted = 0;
+    i32 cap     = sessadmconf(s, scratch, p, &counted);
 
     // Where requests go one at a time, a title waits for a quiet
     // endpoint, and gives the place up to any other that must wait; a
@@ -2894,8 +2913,7 @@ static b32 admit(Session *s, Arena scratch)
     s->point     = p;
     s->slot      = SLOT_WAIT;
     s->slotmodel = id;
-    admenqueue(p, &e->perm, s->admid, id, cap, mi.llamacpp || p->cfgmodels,
-               os_ticks(e->os), bg);
+    admenqueue(p, &e->perm, s->admid, id, cap, counted, os_ticks(e->os), bg);
     pump(e, p);
     if (s->slot==SLOT_WAIT && !bg) {
         asideyieldat(e, p, scratch, p->maxreq==1);
@@ -6432,9 +6450,12 @@ static void reconfigure(Engine *, Arena);
 
 static void plugsync(Engine *, Arena);
 
+static void admreconf(Engine *, Arena);
+
 static void cfgapply(Engine *e, Arena scratch)
 {
     reconfigure(e, scratch);
+    admreconf(e, scratch);
     farreoffer(e, scratch);
     plugsync(e, scratch);
     e->trashat = os_ticks(e->os);  // by trash_days as it is now

@@ -1427,30 +1427,45 @@ static void relayplaces(Engine *e, AdmPoint *p)
 // (admit), for the model the call names.
 static void relayadmit(Engine *e, Arena scratch, RelayServe *v)
 {
-    Config   *cfg = e->cfg;
-    AdmPoint *p   = admpoint(&e->adm, &e->perm, v->ep.url);
-    i64      *k   = upsert(&e->kinds, kindkey(&scratch, v->ep.url, v->model), (Arena *)0);
-    b32       ll  = k && (*k&1);
-    i32       sl  = k ? (i32)(*k>>1) : 0;
-    p->maxreq    = confint(cfg, "endpoint", v->ep.name, "max_concurrent");
-    p->cfgmodels = confint(cfg, "endpoint", v->ep.name, "max_models");
-    if (!p->cfgmodels && ll && p->probe==PROBE_NONE) {
-        probe(e, p, &v->ep, scratch);
-    }
-    pointlimits(p);
-    b32 one = v->ep.kind == EP_BUILTIN;  // one call at a time, as admit has it
-    p->maxreq = p->maxreq ? p->maxreq : one;
-    i32 cap = confint(cfg, "model", v->model, "max_concurrent");
-    cap = cap ? cap : one ? 1 : sl ? sl : p->slots ? p->slots : 4;
+    AdmPoint *p  = admpoint(&e->adm, &e->perm, v->ep.url);
+    i64      *k  = upsert(&e->kinds, kindkey(&scratch, v->ep.url, v->model), (Arena *)0);
+    b32       ll = k && (*k&1);
+    i32       sl = k ? (i32)(*k>>1) : 0;
+    b32 counted  = 0;
+    i32 cap      = admconf(e, scratch, p, &v->ep, v->model, ll, sl, &counted);
     v->admid     = ++e->nextid;
     v->point     = p;
     v->slot      = SLOT_WAIT;
     v->slotmodel = v->model;
-    admenqueue(p, &e->perm, v->admid, v->model, cap, ll || p->cfgmodels,
-               os_ticks(e->os));
+    admenqueue(p, &e->perm, v->admid, v->model, cap, counted, os_ticks(e->os));
     pump(e, p);
     if (v->slot == SLOT_WAIT) {
         asideyieldat(e, p, scratch, p->maxreq==1);  // as a local request would (admit)
+    }
+}
+
+// The configuration changed: each request waiting at an endpoint takes
+// the limits as they are now, local and served alike, and any that now
+// fit go at once rather than at the next request's end.
+static void admreconf(Engine *e, Arena scratch)
+{
+    for (Session *s = e->sessions; s; s = s->next) {
+        AdmWait *w = s->slot==SLOT_WAIT ? admwaiter(s->point, s->admid) : 0;
+        if (w && reqep(s)->url==s->point->url) {
+            w->cap = sessadmconf(s, scratch, s->point, &w->counted);
+        }
+    }
+    for (RelayServe *v = e->relay ? e->relay->serves : 0; v; v = v->next) {
+        AdmWait *w = v->slot==SLOT_WAIT ? admwaiter(v->point, v->admid) : 0;
+        if (w) {
+            i64 *k  = upsert(&e->kinds, kindkey(&scratch, v->ep.url, v->model), (Arena *)0);
+            b32  ll = k && (*k&1);
+            i32  sl = k ? (i32)(*k>>1) : 0;
+            w->cap  = admconf(e, scratch, v->point, &v->ep, v->model, ll, sl, &w->counted);
+        }
+    }
+    for (AdmPoint *p = e->adm.points; p; p = p->next) {
+        pump(e, p);
     }
 }
 

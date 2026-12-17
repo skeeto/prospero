@@ -8908,6 +8908,42 @@ def queue_probe(t):
     t.check(asked >= 2, f"asked again: {asked}")
 
 
+@scenario(conf={"max_concurrent": 1, "_extra": "[model {model}]\nmax_concurrent = 1\n"},
+          bound=30)
+def queue_reconf(t):
+    """A request queued behind the limits goes as soon as a change to the
+    configuration lets it, not when the one ahead of it ends: raising the
+    endpoint's max_concurrent alone leaves it waiting on its model's,
+    and raising that too sends it."""
+    h = t.headless()
+    try:
+        a = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        b = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        h.send("prompt", sid=a, text="go")
+        h.wait(lambda e: e.get("sid") == a and e.get("ev") == "live" and
+               e.get("state") == "streaming")
+        h.send("prompt", sid=b, text="go")
+        h.wait(lambda e: e.get("sid") == b and e.get("ev") == "live" and
+               e.get("state") == "queued")
+        r = h.call("config.set", kind="endpoint", name="fake", key="max_concurrent",
+                   value="2")
+        t.check(r.get("ok") == 1, f"endpoint: {r}")
+        time.sleep(0.5)
+        t.check(len(t.requests()) == 1, "still waiting on the model's limit")
+        r = h.call("config.set", kind="model", name=t.model, key="max_concurrent",
+                   value="2")
+        t.check(r.get("ok") == 1, f"model: {r}")
+        for s in (a, b):
+            end = h.wait(lambda e: e.get("sid") == s and e.get("ev") == "turn.end")
+            t.check(end["why"] == "done", f"{s}: {end}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+    reqs = t.requests()
+    t.check(len(reqs) == 2 and reqs[1]["t"] < reqs[0]["end"] - 2,
+            f"sent while the first streamed: {[(x['t'], x['end']) for x in reqs]}")
+
+
 @scenario(conf={"_path": "router1-leave/"}, bound=20)
 def queue_leave(t):
     """Sessions waiting in line hear of every change in their places: one

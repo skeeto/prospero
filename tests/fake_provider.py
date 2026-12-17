@@ -4883,6 +4883,15 @@ def sc_queue_probe(model, n, req):
 sc_queue_probe_b = sc_queue_probe
 
 
+def sc_queue_reconf(model, n, req):
+    # Five seconds of streaming, while the limits change under the other
+    yield S.head()
+    for i in range(50):
+        yield from text(model, f"slow{i} ")
+        yield S.sleep(0.1)
+    yield from finish(model)
+
+
 def sc_queue_leave(model, n, req):
     yield from sc_queue(model, n, req)
 

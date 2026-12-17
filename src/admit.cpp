@@ -278,6 +278,17 @@ static void admcool(AdmPoint *p, Str model)
 }
 
 // Leave the queue without being admitted.
+// The waiter of this id, or null if it waits no more.
+static AdmWait *admwaiter(AdmPoint *p, u64 id)
+{
+    for (AdmWait *w = p->head; w; w = w->next) {
+        if (w->id == id) {
+            return w;
+        }
+    }
+    return 0;
+}
+
 static void admleave(AdmPoint *p, u64 id)
 {
     for (AdmWait **prev = &p->head; *prev; prev = &(*prev)->next) {
