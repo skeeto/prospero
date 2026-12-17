@@ -1,5 +1,7 @@
 # Prospero: a bloat-free, native AI coding harness with ImGui
 
+[![Spark](https://spark.entire.vc/badges/skeeto-prospero/spark.svg?style=flat&theme=orange&metric=none)](https://spark.entire.vc/tools/skeeto-prospero?utm_source=github&utm_medium=readme&utm_campaign=badge&utm_content=flat-orange-none)
+
 <p align="center"><img src="docs/staff.png" width="700" alt="Prospero's staff: a gnarled wooden staff, its grip wrapped in cloth, whose clawed head holds a glowing blue gem"></p>
 
 Prospero is a native GUI application for Windows, macOS, and Linux that
