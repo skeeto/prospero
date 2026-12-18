@@ -14,8 +14,8 @@ include(FetchContentBundled)
 
 fetch_content_bundled(swashm swashm)
 FetchContent_Declare(swashm
-  URL https://github.com/skeeto/swashm/releases/download/v0.1.1/swashm-0.1.1.tar.gz
-  URL_HASH SHA256=0955edf6b8e102e6acd8790e45df553136b7665cd1199a45e87e8e7628aacabe
+  URL https://github.com/skeeto/swashm/releases/download/v0.2.0/swashm-0.2.0.tar.gz
+  URL_HASH SHA256=37da131e3f28eae1b95334bf395c115d0cb42690890828d24177c0b916b56e34
 )
 set(SWASHM_TESTS OFF CACHE INTERNAL "")
 set(SWASHM_TOOLS OFF CACHE INTERNAL "")
