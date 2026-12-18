@@ -2198,7 +2198,8 @@ static b32 importkeeps(i32 ev)
 // child, a message's target), or describing one; of a message's notice,
 // its sender, whose title and text stay; of a user record, its images,
 // files and the sessions it mentioned. The URLs one session vouched for
-// to another (urls) go too, as grants do.
+// to another (urls) go too, as grants do, and a plugin display's folder
+// (display_dir), not there: its display stays, its images alt text.
 static b32 importdrops(i32 ev, Str key)
 {
     if (key == "urls") {
@@ -2212,7 +2213,8 @@ static b32 importdrops(i32 ev, Str key)
     return key=="spill" || key=="bytes" || key=="image" || key=="images" ||
            key=="width" || key=="height" || key=="shot" || key=="pdf" ||
            key=="pages" || key=="child" || key=="host" || key=="job" ||
-           key=="to" || key=="shell_cwd" || key=="shell_pwd" || key=="shell_env";
+           key=="to" || key=="shell_cwd" || key=="shell_pwd" || key=="shell_env" ||
+         key=="display_dir";
 }
 
 // A tool result, notice or user record without the fields an import

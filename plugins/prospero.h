@@ -7,7 +7,8 @@
 // docs/configuration.md, "Plugins") and calls _initialize,
 // prospero_init, prospero_on_tool_call, prospero_on_record,
 // prospero_tool, prospero_search_encode, prospero_search_decode and
-// prospero_fini, with the imports input, body, reply, reply_body, log,
+// prospero_fini, with the imports input, body, reply, reply_body,
+// display, log,
 // json_text, json_raw, time, random, sleep, the files' (fs_*), HTTP's
 // (http_*), the agent's (agent_*), notify, job_read, and WASI preview
 // 1's (below). A
@@ -378,6 +379,15 @@ int prospero_reply(void *src, int len);
 PROSPERO_IMPORT_(reply_body)
 int prospero_reply_body(void *src, int len);
 
+// Show the user this Markdown in the tool call's row, in place of the
+// reply, which the agent alone reads. Images go as files, ![alt](path),
+// a relative path in the plugin's own directory, the only folder they
+// load from by themselves. A later call replaces it, and len 0 clears
+// it. Only from prospero_tool; else PROSPERO_EBADCALL. Returns 0, or
+// PROSPERO_ELIMIT past 64 KiB. The text is copied at once.
+PROSPERO_IMPORT_(display)
+int prospero_display(void *src, int len);
+
 
 // Imports: logging, JSON, time
 
@@ -710,7 +720,8 @@ int prospero_on_tool_call(int len);
 // as prospero_on_tool_call's, with name the tool's. The result for the
 // model is the reply, or the reply body when one is set (16 MiB at
 // most), as text: the model reads its first 50 KiB, and the whole is
-// kept in a file it may read. Returns 0, or anything else for a failed
+// kept in a file it may read. The user sees the reply too, unless
+// prospero_display gave the row something else to show. Returns 0, or anything else for a failed
 // call, the result saying why. Its deadline is [plugin] tool_timeout,
 // and the user stopping the turn cancels it (see Waiting). It may wait,
 // and may act for the agent (agent_*).

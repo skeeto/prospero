@@ -25816,7 +25816,7 @@ def plugin_status(t):
                 good.get("secrets") == [], f"good's folder, grants and uses: {good}")
         tt = ps.get("tt", {})
         t.check(tt.get("tools") == {"names": ["tt_echo", "tt_fetch", "tt_wait", "tt_fail",
-                                              "tt_trap"],
+                                              "tt_trap", "tt_display"],
                                     "calls": 0, "failed": 0, "running": 0, "queued": 0,
                                     "workers": 0} and
                 tt.get("hosts") == ["plugin.test.example", "*.example.org"] and
@@ -25998,7 +25998,8 @@ def plugin_tool(t):
                      {"name": "tt_fetch", "plugin": "x"},
                      {"name": "tt_wait", "plugin": "x", "ro": 1},
                      {"name": "tt_fail", "plugin": "x", "ro": 1},
-                     {"name": "tt_trap", "plugin": "x", "ro": 1}], f"rows {rows}")
+                     {"name": "tt_trap", "plugin": "x", "ro": 1},
+                     {"name": "tt_display", "plugin": "x", "ro": 1}], f"rows {rows}")
 
     plugoff(t, "x")
     r = t.run(plugcalls(("tt_echo", {"text": "again"})), resume=sid)
@@ -26007,6 +26008,67 @@ def plugin_tool(t):
     t.check([(e["status"], e["text"]) for e in ends] ==
             [("error", "Not run: the plugin x is off (enabled = no).")], f"off: {ends}")
     t.check(len(prefixes(t, sid)) == 1, "the prefix kept")
+
+
+@scenario(bound=30)
+def plugin_display(t):
+    """A plugin tool's display (prospero_display) is the user's: tool.end
+    has it, cleaned, and the plugin's own folder, where the image it
+    wrote is, while the model's next request has only the reply. A fork
+    keeps both; an import keeps the display and drops its folder, which
+    is not there. A plugin that is not a tool's call may not display:
+    init, a judgment and a record are refused."""
+    plugin(t, "x", "testtool")
+    plugin(t, "p", "testplug", mode="display")
+    shown = "Look: \x1b[1mbold\x1b[0m\u200b\u202e\n\n![A gradient](dot.png)\n"
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        h.send("prompt", sid=sid, text=plugcalls(("tt_display", {"text": shown}),
+                                                 ("tt_echo", {"text": "plain"})))
+        ended(h, sid, 1)
+        ends = [e for e in logged(t, sid) if e["ev"] == "tool.end"]
+        t.check(len(ends) == 2, f"two calls: {ends}")
+        if len(ends) == 2:
+            d = ends[0]
+            t.check(d.get("status") == "ok" and d.get("text") == "tt_display: 0", f"reply: {d}")
+            t.check(d.get("display") == "Look: bold\n\n![A gradient](dot.png)\n",
+                    f"the display, cleaned of escapes and invisibles: {d.get('display')!r}")
+            folder = d.get("display_dir", "").replace("\\", "/")
+            t.check(folder.endswith("plugins/data/x"), f"the plugin's folder: {folder!r}")
+            t.check("display" not in ends[1] and "display_dir" not in ends[1],
+                    f"none on the next call: {ends[1]}")
+        png = t.host.read(plugdata(t, "x", "dot.png"))
+        t.check(png is not None and png[1:4] == "PNG", "the image written in its folder")
+        reqs = t.requests()
+        msgs = reqs[-1]["body"].get("messages", []) if reqs else []
+        tool = [m.get("content") for m in msgs if m.get("role") == "tool"]
+        t.check(tool[:1] == ["tt_display: 0"], f"the model read the reply alone: {tool}")
+
+        r = h.call("fork", sid=sid)
+        t.check(r.get("ok") == 1, f"fork: {r}")
+        fe = [e for e in logged(t, r.get("sid")) if e["ev"] == "tool.end"]
+        t.check(fe and fe[0].get("display") == ends[0].get("display") and
+                fe[0].get("display_dir") == ends[0].get("display_dir"), f"the fork's: {fe[:1]}")
+
+        raw = t.host.read(t.host.join(t.state, "sessions", sid, "events.jsonl"))
+        r = importlog(t, h, raw, model=t.model, endpoint="fake")
+        t.check(r.get("ok") == 1, f"import: {r}")
+        ie = [e for e in logged(t, r.get("sid")) if e["ev"] == "tool.end"]
+        t.check(ie and ie[0].get("display") == ends[0].get("display") and
+                "display_dir" not in ie[0], f"the import's: {ie[:1]}")
+    finally:
+        h.close()
+    # Reopened, its history rebuilt from the log: still the reply alone
+    r = t.run(plugcalls(("tt_echo", {"text": "after"})), resume=sid)
+    t.check(r.rc == 0, f"reopened: exit {r.rc}: {r.stderr}")
+    msgs = t.requests()[-1]["body"].get("messages", [])
+    tool = [m.get("content") for m in msgs if m.get("role") == "tool"]
+    t.check(tool[:1] == ["tt_display: 0"], f"reopened, the model read the reply: {tool}")
+    log = pluglog(t, "p")
+    for where in ("init", "a judgment", "a record"):
+        t.check(f"testplug: display in {where} returned -11" in log,
+                f"refused in {where}: {log[-600:]!r}")
 
 
 @scenario(bound=20)
@@ -26191,7 +26253,8 @@ def plugin_tool_failed(t):
     pre = prefixes(t, sid)
     rows = pre[0].get("plugin_tools", []) if pre else []
     t.check([(x["name"], x["plugin"]) for x in rows] ==
-            [(n, "b") for n in ("tt_echo", "tt_fetch", "tt_wait", "tt_fail", "tt_trap")],
+            [(n, "b") for n in ("tt_echo", "tt_fetch", "tt_wait", "tt_fail", "tt_trap",
+                                "tt_display")],
             f"rows {rows}")
     ends = r.all("tool.end")
     t.check([(e["status"], e["text"]) for e in ends] ==
@@ -26246,7 +26309,8 @@ def plugin_tool_role(t):
         got = offered(model=t.model, endpoint="fake", role="reader")
         t.check(got == (["tt_echo"], ["tt_echo"]), f"reader: {got}")
         got = offered(model=t.model, endpoint="fake", role="nofetch")
-        t.check(got == (["tt_echo", "tt_wait", "tt_fail", "tt_trap"], ["tt_echo", "tt_wait"]),
+        t.check(got == (["tt_echo", "tt_wait", "tt_fail", "tt_trap", "tt_display"],
+                        ["tt_echo", "tt_wait"]),
                 f"no fetch: {got}")
         got = offered(model="gemma-4-e2b", endpoint="g")
         t.check(got == ([], []), f"small: {got}")
@@ -26260,7 +26324,8 @@ def plugin_tool_role(t):
         t.check(lines.get("- reader", "").endswith("Reader (tools: read, tt_echo)"),
                 f"reader {lines.get('- reader')!r}")
         nofetch = lines.get("- nofetch", "")
-        t.check(nofetch.endswith(", tt_echo, tt_wait, tt_fail, tt_trap)"), f"no fetch {nofetch!r}")
+        t.check(nofetch.endswith(", tt_echo, tt_wait, tt_fail, tt_trap, tt_display)"),
+                f"no fetch {nofetch!r}")
     finally:
         rc = h.close()
     t.check(rc == 0, f"headless exit {rc}")

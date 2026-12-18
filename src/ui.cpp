@@ -11,7 +11,8 @@
 // write's or edit's (a rewind from its call on), Rewind to here on the
 // message that began a turn, a link to a task's subagent, and Output on
 // a call with a spill file, which the Output window shows as its host
-// gives it. A rewind asks first, listing the files as the view's
+// gives it, or with a plugin's display, where it shows what the agent
+// read instead. A rewind asks first, listing the files as the view's
 // snapshots predict them.
 //
 // A host's countdown to its next try, like the strip's clocks, declares
@@ -2344,7 +2345,8 @@ static MsgAction msgaction(Gui *g, GuiSession *s, View *v, ViewMsg *m)
             r.kind  = ACT_UNDO;
             r.label = ICON_DISCARD "###undo";
             r.icon  = 1;
-        } else if (s && t->spill.len && t->status>=VTOOL_OK && hostlive(g, s)) {
+        } else if (s && t->status>=VTOOL_OK &&
+                   ((t->spill.len && hostlive(g, s)) || t->display.len)) {
             r.kind  = ACT_OUTPUT;
             r.label = ICON_EXTERNAL "###output";
             r.icon  = 1;
@@ -2489,9 +2491,16 @@ static void drawaction(Gui *g, GuiSession *s, ViewMsg *m, MsgAction *act)
         Arena a = g->frame;
         Str   d = s->view ? s->view->dir : Str{};
         Str   p = d.len ? join(&a, d, t->spill) : t->spill;
-        itemtip("Output: show all of it, from its host:\n%s (%s)",
-                              cstr0(&a, p), cstr0(&a, bytesize(&a, t->bytes)));
-        if (go) showfile(g, s, t->spill);
+        if (t->display.len && (!t->spill.len || !hostlive(g, s))) {
+            // A plugin's display shown: what the agent read instead, as
+            // the record has it when its whole is out of reach
+            itemtip("Output: show what the agent read, which this row's display replaces");
+            if (go) showtext(g, s, t->result);
+        } else {
+            itemtip("Output: show all of it, from its host:\n%s (%s)",
+                                  cstr0(&a, p), cstr0(&a, bytesize(&a, t->bytes)));
+            if (go) showfile(g, s, t->spill);
+        }
     } break;
     case ACT_BACKGROUND: {
         // Its shortcut moves everything the turn waits for at once
@@ -17921,6 +17930,7 @@ static Str pluguse(Str use)
          : use=="agent_web"   ? Str("the web, as the agent")
          : use=="notify"      ? Str("notices to the agent")
          : use=="jobs"        ? Str("background jobs' output")
+         : use=="display"     ? Str("displays in its tools' rows")
          : use=="wasi"        ? Str("WASI")
          :                      use;
 }

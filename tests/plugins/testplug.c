@@ -27,6 +27,9 @@
 //             each returned
 //     notifymany  at its first turn.end record, 9 notices that don't
 //             wake, logging what each returned
+//     display tries prospero_display in init, in each judgment and at
+//             its first record, logging what it returned (only a tool's
+//             call may display)
 //
 // Its manifest offers the search kind testsearch, whose encode POSTs
 // {"query", "max"} to URL/search?key={{key}}, with {{key}} in the
@@ -137,6 +140,9 @@ int prospero_init(int len)
     } else if (equal(mode, modelen, "notify")) {
         logint(prospero_lit("testplug: notify in init returned "),
                prospero_notify(prospero_lit("x"), prospero_lit("x"), 0));
+    } else if (equal(mode, modelen, "display")) {
+        logint(prospero_lit("testplug: display in init returned "),
+               prospero_display(prospero_lit("x")));
     }
     return 0;
 }
@@ -245,6 +251,10 @@ int prospero_on_tool_call(int len)
 
     char why[128];
     at = 0;
+    if (equal(mode, modelen, "display")) {
+        logint(prospero_lit("testplug: display in a judgment returned "),
+               prospero_display(prospero_lit("x")));
+    }
     if (equal(mode, modelen, "allow")) {
         at = put(why, at, prospero_lit("testplug allows "));
         at = put(why, at, name, n);
@@ -311,6 +321,10 @@ int prospero_on_record(int len)
 {
     (void)len;
     static int once;
+    if (equal(mode, modelen, "display") && !once++) {
+        logint(prospero_lit("testplug: display in a record returned "),
+               prospero_display(prospero_lit("x")));
+    }
     if (equal(mode, modelen, "agentinit") && !once++) {
         prospero_Stat st;
         logint(prospero_lit("testplug: agent_fs_stat in a record returned "),

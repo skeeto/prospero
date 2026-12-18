@@ -193,6 +193,7 @@ struct PlugResult {
     b32 late;       // failed at its deadline
     i32 code;       // a codec's or a tool's: the handler's return
     Str body;       // and the reply's body, for the done callback only
+    Str display;    // a tool's: what the user sees in its row (Markdown)
 };
 
 // An instance, in a store of its own.
@@ -340,6 +341,8 @@ struct PlugSlot {
     Str            body;
     u8            *reply;       // PLUG_REPLYMAX bytes
     iz             replylen;
+    u8            *display;     // a tool's display, PLUG_REPLYMAX bytes
+    iz             displaylen;  //   (a worker's only)
     u8            *rbody;       // the reply's body, in work
     iz             rbodylen;
     iz             rbodycap;
@@ -399,6 +402,7 @@ struct Plugin {
     b32            usesagentweb;  // and agent_http_open
     b32            usesnotify;  // and notify
     b32            usesjobs;    // and job_read
+    b32            usesdisplay; // and display
     b32            useswasi;    // and WASI
 
     // Its instances: the main one (slots[0]), then the workers
@@ -811,6 +815,32 @@ static int plug_reply(swashm_Call *c)
     }
     copybytes(s->reply, src, len);
     s->replylen = len;
+    c->slots[0] = 0;
+    return SWASHM_OK;
+}
+
+// A tool's display: Markdown its row shows the user in place of the
+// reply, which only the agent reads. Only from prospero_tool.
+static int plug_display(swashm_Call *c)
+{
+    PlugSlot *s   = (PlugSlot *)c->user;
+    i32       t   = 0;
+    u8       *src = plugguest(c, c->slots[0], c->slots[1], &t);
+    if (!src) {
+        return t;
+    }
+    i32 len = PLUGARG(c, 1);
+    if (swashm_charge(c, 16 + len/16)) {
+        return SWASHM_OUTOFFUEL;
+    } else if (s->phase!=PH_JOB || s->jobkind!=PJ_TOOL || !s->display) {
+        c->slots[0] = (u32)PLUG_EBADCALL;
+        return SWASHM_OK;
+    } else if (len > PLUG_REPLYMAX) {
+        c->slots[0] = (u32)PLUG_ELIMIT;
+        return SWASHM_OK;
+    }
+    copybytes(s->display, src, len);
+    s->displaylen = len;
     c->slots[0] = 0;
     return SWASHM_OK;
 }
@@ -3081,6 +3111,7 @@ static PlugAbi plugabi[] = {
     {"input",           {PI,PI},          2, PI, plug_input},
     {"body",            {PI,PI},          2, PI, plug_body},
     {"reply",           {PI,PI},          2, PI, plug_reply},
+    {"display",         {PI,PI},          2, PI, plug_display},
     {"reply_body",      {PI,PI},          2, PI, plug_replybody},
     {"log",             {PI,PI,PI},       3, 0,  plug_log},
     {"json_text",       {PI,PI,PI,PI,PI,PI}, 6, PI, plug_jsontext},
@@ -3510,6 +3541,7 @@ static b32 plugload(Plugin *p, Arena scratch)
         p->usesagentweb |= name == "agent_http_open";
         p->usesnotify   |= name == "notify";
         p->usesjobs     |= name == "job_read";
+        p->usesdisplay  |= name == "display";
     }
 
     if (syscalls.len) {
@@ -3966,7 +3998,8 @@ static void plugsetinput(PlugSlot *s, Str input, Str body = {})
     s->work     = newarena(s->workregion);
     s->input    = clone(&s->work, input);
     s->body     = clone(&s->work, body);
-    s->replylen = 0;
+    s->replylen   = 0;
+    s->displaylen = 0;
     s->rbody    = 0;
     s->rbodylen = s->rbodycap = 0;
 }
@@ -4478,7 +4511,8 @@ static PlugRun plugstart(PlugSlot *s, Arena *scratch, i64 now)
         s->work = newarena(s->workregion);
     }
     if (!s->reply) {
-        s->reply = allocbytes(&p->perm, PLUG_REPLYMAX);
+        s->reply   = allocbytes(&p->perm, PLUG_REPLYMAX);
+        s->display = allocbytes(&p->perm, PLUG_REPLYMAX);
     }
     Str why = plugnewinst(s);
     if (why.len) {
@@ -4540,6 +4574,7 @@ static PlugResult plugcoded(PlugSlot *s, Arena *a)
     r.code  = s->result.as.i32;
     r.reply = clone(a, plugreply(s));
     r.body  = {s->rbody, s->rbodylen};
+    r.display = clone(a, Str{s->display, s->displaylen});
     return r;
 }
 
@@ -5342,6 +5377,9 @@ static void putplugin(JsonOut *w, Plugin *p, i64 since)
     }
     if (p->usesjobs) {
         putstr(w, "jobs");
+    }
+    if (p->usesdisplay) {
+        putstr(w, "display");
     }
     if (p->useswasi) {
         putstr(w, "wasi");

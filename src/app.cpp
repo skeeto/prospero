@@ -4523,7 +4523,8 @@ static void guiplan(Gui *g)
 
 // Show a file of a session's directory in the Output window, taken
 // through its host, which may be on another machine.
-static void showfile(Gui *g, GuiSession *s, Str path)
+// The Output window opened afresh, for path of session s.
+static void outreset(Gui *g, GuiSession *s, Str path)
 {
     OutFile *o = &g->out;
     if (!o->base) {
@@ -4543,8 +4544,27 @@ static void showfile(Gui *g, GuiSession *s, Str path)
     o->text.data[0] = 0;
     g->outopen  = 1;
     g->outfocus = 1;
-    guifile(g);
     scheddirty(&g->sched);
+}
+
+static void showfile(Gui *g, GuiSession *s, Str path)
+{
+    outreset(g, s, path);
+    guifile(g);
+}
+
+// What a plugin tool's display replaced in its row, the text the agent
+// read, shown in the Output window as a spill file is.
+static void showtext(Gui *g, GuiSession *s, Str text)
+{
+    outreset(g, s, "what the agent read");
+    OutFile *o = &g->out;
+    o->off  = text.len;  // all here: no More, nothing fetched
+    o->size = text.len;
+    o->text.len = 0;
+    print(&o->text, text);
+    putbyte(&o->text, 0);
+    o->text.len--;
 }
 
 // A part of the plan arrived, and then the next, if more, up to what
@@ -16751,6 +16771,7 @@ enum : i32 {
     CHK_REMOTEOK,
     CHK_OUTPUT,
     CHK_OUTCOPY,      // the Output window's Copy put its text on the clipboard
+    CHK_OUTTEXT,      // the Output window shows text, from the record, not a file
     CHK_REMOTECLOSED,
     CHK_REFRESHED,
     CHK_OWNNEW,
@@ -17245,6 +17266,7 @@ static Str chknames[] = {
     "reconnected: the answer whole, each delta once",
     "a call's whole output, read through its host, in the Output window",
     "the Output window's Copy put what it shows on the clipboard, with a check mark",
+    "the Output window shows what the agent read, from the record",
     "disconnected: the remote's sessions say so",
     "the URL includes were fetched again",
     "a new session went to this process's own host",
@@ -25301,7 +25323,7 @@ static DriveOp pluginsops[] = {
     {OP_WAIT, W_PLUGTEXT, 0, 0, 5000, "brave|Offers web search (brave) \xc2\xb7 0 calls, 0 failed"},
     {OP_WAIT, W_PLUGIN, 0, 0, 10000, "tools|on|testtool: initialized as main"},
     {OP_WAIT, W_PLUGTEXT, 0, 0, 5000, "tools|Offers tools (tt_echo, tt_fetch, tt_wait, "
-                                      "tt_fail, tt_trap) \xc2\xb7 0 calls, 0 failed"},
+                                      "tt_fail, tt_trap, tt_display) \xc2\xb7 0 calls, 0 failed"},
     {OP_WAIT, W_PLUGIN, 0, 0, 10000, "agent|on|"},
     {OP_WAIT, W_PLUGTEXT, 0, 0, 5000, "agent|Uses the agent's files and the web, as the agent"},
     {OP_WAIT, W_NAMED, 0, 0, 5000, "plugin bad"},
@@ -25341,7 +25363,7 @@ static DriveOp pluginsops[] = {
     {OP_WAIT, W_NAMED, 0, 0, 5000, "plugin state tools"},
     {OP_WAIT, W_PLUGTEXT, 0, 0, 5000, "tools|It offers tools: tt_echo (reads only), tt_fetch, "
                                       "tt_wait (reads only), tt_fail (reads only), "
-                                      "tt_trap (reads only)"},
+                                      "tt_trap (reads only), tt_display (reads only)"},
     {OP_WAIT, W_PLUGTEXT, 0, 0, 5000, "tools|It may reach example.com"},
     {OP_SHOT, 0, 0, 0, 300, "plugins-tools"},
     // A call it asks about: the ask card, allowed, and the call runs
@@ -25368,6 +25390,28 @@ static DriveOp pluginsops[] = {
     {OP_WAIT, W_SAID, 0, 0, 10000, "Echoed."},
     {OP_WAIT, W_PLUGIN, 0, 0, 10000, "tools|on|testtool: called tt_echo"},
     {OP_SHOT, 0, 0, 0, 300, "plugins-tool"},
+    // A plugin tool's display: its row shows the image it wrote in its
+    // own folder, and Output what the agent read, the reply
+    {OP_PROMPT, 0, 0, 0, 100, "Show a plugin display."},
+    {OP_WAIT, W_ASK, 0, 0, 10000, ""},
+    {OP_MARK, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_ASKKIND, 0, 0, 0, "plugin|testplug asks about tt_display"},
+    {OP_MOVE, T_ALLOW, 0, 0, 200, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_WAIT, W_SAID, 0, 0, 10000, "Displayed."},
+    {OP_WAIT, W_INLINE, 0, 0, 10000, ""},
+    {OP_CHECK, CHK_INLINE, 40, 30, 0, "dot.png"},
+    {OP_SHOT, 0, 0, 0, 300, "plugins-display"},
+    {OP_MOVE, T_OUTPUT, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_WAIT, W_OUTPUT, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_OUTTEXT, 0, 0, 0, "tt_display: 0"},
+    {OP_MOVE, T_OUTCLOSE, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_OUTCLOSED, 0, 0, 0, ""},
     // A plugin tool's write outside the workspace, for the agent: asker
     // asks about the call, and allowed, the call runs, its write asking
     // as the agent's would, naming the plugin; allowed, it writes
@@ -32970,6 +33014,9 @@ static b32 drivecheck(Gui *g, i32 chk)
     case CHK_OUTPUT:
         return g->outshown && g->out.s==g->sess && g->sess->host->kind!=GH_ENGINE &&
                find(finish(&g->out.text), "line 6")>=0 && !g->out.err.len;
+    case CHK_OUTTEXT:
+        return g->outshown && g->out.s==g->sess && !g->out.err.len && !g->out.id &&
+               finish(&g->out.text)==g->ops[g->drivepc-1].text;
     case CHK_OUTCOPY: {
         Str t = finish(&g->out.text);
         return t.len && driveclipboard(g, t)==t && g->out.copiedat;

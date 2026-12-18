@@ -253,6 +253,9 @@ their permission. A tool may also act for the agent, reading and
 writing its files and fetching pages as its own tools would, with no
 grant: what those tools would ask about is asked about as the call
 runs, naming the plugin, and Always covers the agent's own tools too.
+A tool may show you something of its own in its row, in place of its
+reply: text, or images from the plugin's folder. Output then shows
+what the agent read.
 Plan mode runs only those its manifest says only read. `tool_timeout` is how many seconds a call of one may take (120),
 and `hosts` names the hosts the plugin's requests may reach, separated
 by `;` (`*.DOMAIN` for subdomains, `http://` before one to allow plain

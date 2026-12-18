@@ -38,6 +38,12 @@
     {"name": "tt_fail", "readonly": true,
      "description": "Fails, saying so."},
     {"name": "tt_trap", "readonly": true,
-     "description": "Traps."}
+     "description": "Traps."},
+    {"name": "tt_display", "readonly": true,
+     "description": "Shows the user a display, an image and text, replying what display returned.",
+     "parameters": {"type": "object",
+                    "properties": {"text": {"type": "string"},
+                                   "mode": {"type": "string",
+                                            "description": "twice, clear, big or none"}}}}
   ]
 }

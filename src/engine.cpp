@@ -1010,6 +1010,8 @@ struct Session {
     i32          callpages;  // callimage is a PDF read, of so many pages
     Slice<MsgImage> callimages;  // in perm: its several images, if any
                                  // (a PDF's), each a file under out/
+    Str          calldisplay;    // a plugin tool's display, for tool.end
+    Str          calldisplaydir; // and the folder its links are from
     DeskRun      desk;       // the desktop helper
     WebRun      *web;        // the web call running, if one is
     SkillFetch  *skillcall;  // the skill tool's fetch, if one runs
@@ -4888,7 +4890,7 @@ static void toolend(Session *s, Arena scratch, Str status, Str text,
     if (s->shnote.len) {
         text = concat(&scratch, text, concat(&scratch, "\n", s->shnote));
     }
-    Buf     b(&scratch, 512 + text.len);
+    Buf     b(&scratch, 512 + text.len + 6*(s->calldisplay.len + s->calldisplaydir.len));
     EvOut   w = sbegin(s, &b, EV_TOOLEND);
     putstrkey(&w.json, "call", c->id);
     putstrkey(&w.json, "status", status);
@@ -4905,6 +4907,11 @@ static void toolend(Session *s, Arena scratch, Str status, Str text,
     if (spill.len) {
         putstrkey(&w.json, "spill", spill);
         putintkey(&w.json, "bytes", bytes);
+    }
+    if (s->calldisplay.len) {
+        // The user's alone: what the row shows, never the model's (Msg)
+        putstrkey(&w.json, "display", s->calldisplay);
+        putstrkey(&w.json, "display_dir", s->calldisplaydir);
     }
     if (job) {
         putintkey(&w.json, "job", job);
@@ -4970,8 +4977,10 @@ static void toolend(Session *s, Arena scratch, Str status, Str text,
     if (done && (toolmutates(toolfind(c->name)) || wrote)) {
         s->mutations++;
     }
-    s->callfail = {};
-    s->callfix  = {};
+    s->callfail       = {};
+    s->callfix        = {};
+    s->calldisplay    = {};
+    s->calldisplaydir = {};
     s->cmdok    = 0;
     s->shnote   = {};
     s->callidx++;
@@ -20677,6 +20686,9 @@ static void plugtooled(PlugCtx *c, Plugin *p, PlugJob *j, PlugResult *r)
         text = r->code ? Str("The tool failed, and said nothing.") : Str("(no output)");
     }
     CutText t = cuttext(s, &scratch, text);
+    Str shown = r->display.len ? cleanoutput(&scratch, r->display) : Str{};
+    s->calldisplay    = webclean(&scratch, shown);  // no escapes, nor invisibles
+    s->calldisplaydir = s->calldisplay.len ? p->conf.datadir : Str{};
     plugtoolend(s, scratch, r->code ? Str("error") : Str("ok"), t.text, t.spill, t.bytes);
 }
 

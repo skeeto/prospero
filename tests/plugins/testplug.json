@@ -9,7 +9,7 @@
                   "sleep", "sleepy", "fs", "records", "finiwait", "searchdecline",
                   "searchorigin", "searchother", "searchsleep", "searchtrap",
                   "searchjunk", "peek", "peekwrite", "agentinit", "notify",
-                  "notifymany"],
+                  "notifymany", "display"],
       "default": "pass",
       "description": "What it does with each call."
     },

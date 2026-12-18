@@ -3795,7 +3795,7 @@ def sc_mcp_http_timeout(model, n, req):
 # prompt that began the turn picks the reply, and the step is how many
 # responses the turn has had so far.
 
-GUI_PROMPTS = ("Ask a plugin", "Use a plugin tool", "Act for the agent", "Stream slowly", "Run the tools", "be allowed", "wait for nobody",
+GUI_PROMPTS = ("Ask a plugin", "Use a plugin tool", "Show a plugin display", "Act for the agent", "Stream slowly", "Run the tools", "be allowed", "wait for nobody",
                "Steer me", "Cancel me", "Close me", "Stream fast", "Stream at 100",
                "Say hello", "Stall for", "Fail once", "Hold me", "Show the themes",
                "Start subagents", "Start more subagents", "Report as a subagent",
@@ -4479,6 +4479,13 @@ def sc_gui(model, n, req):
             yield from tool(model, n, "tt_echo", {"text": "from the GUI"})
         else:
             yield from answer(model, "Echoed.")
+    elif "Show a plugin display" in prompt:
+        # A call of a plugin tool that displays (the checklist's [plugin
+        # tools]): an image it writes in its own folder
+        if step == 0:
+            yield from tool(model, n, "tt_display", {})
+        else:
+            yield from answer(model, "Displayed.")
     elif "Act for the agent" in prompt:
         # A plugin tool's write outside the workspace, for the agent (the
         # checklist's [plugin agent]), which asks as it runs
@@ -8010,6 +8017,7 @@ def sc_plugin_finiwait(model, n, req):
 
 
 sc_plugin_tool = sc_command_calls
+sc_plugin_display = sc_command_calls
 sc_plugin_wasi = sc_command_calls
 sc_plugin_tool_http = sc_command_calls
 sc_plugin_tool_cancel = sc_command_calls

@@ -81,6 +81,7 @@ struct PtSeen {
     i32    code    = {};
     Str    body    = {};
     b32    late    = {};
+    Str    display = {};
 };
 
 static void ptdone(void *ctx, Plugin *, PlugJob *j, PlugResult *r)
@@ -94,6 +95,7 @@ static void ptdone(void *ctx, Plugin *, PlugJob *j, PlugResult *r)
     s->serial  = j->serial;
     s->code    = r->code;
     s->body    = clone(s->a, r->body);
+    s->display = clone(s->a, r->display);
 }
 
 // An absolute path in tests: on Windows, with a drive.
@@ -547,6 +549,7 @@ static void testplugtools(Test *t)
         ptrunnet(p, x, &seen, &net);
         expect(t, "tool.fail", concat(a, concat(a, istr(a, seen.code), "|"), seen.reply),
                "1|tt_fail failed, as asked");
+
         expect(t, "tool.counts", concat(a, concat(a, istr(a, p->tooled), "|"),
                                         istr(a, p->toolfailed)), "3|1");
 
@@ -681,12 +684,13 @@ static void testplugtools(Test *t)
                "{\"url\":\"https://api.example.com/none\"}", 6), "error -8");
         expect(t, "http.failed.logged", ptlogged(a, p, "http_open: GET "
                "https://api.example.com/none failed: not supported in tests"), "1");
-        expect(t, "http.uses", ptstatus(a, p, "/uses"), "[\"sleep\",\"http\"]");
+        expect(t, "http.uses", ptstatus(a, p, "/uses"),
+               "[\"files\",\"sleep\",\"http\",\"display\"]");
         expect(t, "http.hosts", ptstatus(a, p, "/hosts"),
                "[\"api.example.com\",\"http://localhost:8080\"]");
         expect(t, "http.secrets", ptstatus(a, p, "/secrets"), "[\"token\"]");
         expect(t, "http.tools", ptstatus(a, p, "/tools"),
-               "{\"names\":[\"tt_echo\",\"tt_fetch\",\"tt_wait\",\"tt_fail\",\"tt_trap\"],"
+               "{\"names\":[\"tt_echo\",\"tt_fetch\",\"tt_wait\",\"tt_fail\",\"tt_trap\",\"tt_display\"],"
                "\"calls\":6,\"failed\":0,\"running\":0,\"queued\":0,\"workers\":1}");
         expect(t, "http.leak", ptlogged(a, p, tok), "0");
         plugfree(p);
@@ -737,6 +741,49 @@ static void testplugtools(Test *t)
         expect(t, "over.stray", istr(a, plughttprecord(p, x, HTTP_BODY, (u64)1<<62 | 7, "x")), "1");
         expect(t, "over.other", istr(a, plughttprecord(p, x, HTTP_BODY, 7, "x")), "0");
         plughttpclose(p, h);
+        plugfree(p);
+    }
+
+    // A tool's display: the user's, beside the reply the agent reads; a
+    // later call replaces it, len 0 clears it, past 64 KiB is too long,
+    // and each call starts with none
+    {
+        Os     *os   = newos(a, 1<<20);
+        PlugNet net  = {};
+        PlugFs *fs   = alloc<PlugFs>(a);  // its folder, which dot.png goes in
+        fs->os   = os;
+        fs->perm = a;
+        os_mkdirs(os, x, ptpath(a, "/p/x"));
+        Plugin *p    = pttool(os, a, x, &net, "", tok);
+        PtSeen  seen = {a};
+        p->fs = fs;
+        ptrunnet(p, x, &seen, &net);
+        plugsubmit(p, PJ_TOOL, pttoolin(a, "tt_display", "{\"text\":\"**hi**\"}"), 0, "s1", 1);
+        ptrunnet(p, x, &seen, &net);
+        expect(t, "display.text", seen.display, "**hi**");
+        expect(t, "display.reply", seen.reply, "tt_display: 0");  // and dot.png written
+        plugsubmit(p, PJ_TOOL, pttoolin(a, "tt_display", "{\"mode\":\"twice\",\"text\":\"second\"}"),
+                   0, "s1", 2);
+        ptrunnet(p, x, &seen, &net);
+        expect(t, "display.replaced", seen.display, "second");
+        plugsubmit(p, PJ_TOOL, pttoolin(a, "tt_display", "{\"mode\":\"none\"}"), 0, "s1", 3);
+        ptrunnet(p, x, &seen, &net);
+        expect(t, "display.reset", seen.display, "");
+        plugsubmit(p, PJ_TOOL, pttoolin(a, "tt_display", "{\"mode\":\"clear\",\"text\":\"gone\"}"),
+                   0, "s1", 6);
+        ptrunnet(p, x, &seen, &net);
+        expect(t, "display.cleared", concat(a, seen.reply, concat(a, "|", seen.display)),
+               "tt_display: 0|");
+        plugsubmit(p, PJ_TOOL, pttoolin(a, "tt_display", "{\"mode\":\"big\"}"), 0, "s1", 4);
+        ptrunnet(p, x, &seen, &net);
+        expect(t, "display.limit", seen.reply,
+               concat(a, "tt_display: ", istr(a, PLUG_ELIMIT)));
+        expect(t, "display.limitnone", seen.display, "");
+        plugsubmit(p, PJ_TOOL, pttoolin(a, "tt_display", "{\"text\":\"\"}"), 0, "s1", 5);
+        ptrunnet(p, x, &seen, &net);
+        expect(t, "display.default", cut(seen.display, '\n').head, "Displayed for you:");
+        expect(t, "display.uses", ptstatus(a, p, "/uses"),
+               "[\"files\",\"sleep\",\"http\",\"display\"]");
         plugfree(p);
     }
 }
@@ -949,6 +996,16 @@ static void testplugagent(Test *t)
         ptrun(p, x, &seen);
         expect(t, "init.badcall", ptlogged(a, p, "testplug: agent_fs_stat in init returned -11"),
                "1");
+        plugfree(p);
+
+        // Only a tool's call may display: not init, nor a judgment
+        p = ptload(os, x, tp, "{\"mode\":\"display\"}");
+        p->net = &net;
+        plugsubmit(p, PJ_JUDGE, ptjudge(a, "read", "{\"path\":\"a.txt\"}", "/w"), 0, "s1", 1);
+        ptrun(p, x, &seen);
+        expect(t, "display.init", ptlogged(a, p, "testplug: display in init returned -11"), "1");
+        expect(t, "display.judge",
+               ptlogged(a, p, "testplug: display in a judgment returned -11"), "1");
         plugfree(p);
     }
 }
@@ -1566,7 +1623,7 @@ static void test_plugin(Test *t)
         expect(t, "sleep.ready", istr(a, p->slots[0].ready), "1");
         expect(t, "sleep.init.slept", ptlogged(a, p, "testplug: init slept, 0"), "1");
         expect(t, "sleep.uses", ptstatus(a, p, "/uses"),
-               "[\"files\",\"sleep\",\"agent_files\",\"notify\",\"jobs\"]");
+               "[\"files\",\"sleep\",\"agent_files\",\"notify\",\"jobs\",\"display\"]");
         plugsubmit(p, PJ_JUDGE, ptjudge(a, "read", "{}", "/w"), 0, "s1", 1);
         plugstep(p, x, os_ticks(os), ptdone, &seen);
         expect(t, "sleep.waits", istr(a, seen.n), "0");

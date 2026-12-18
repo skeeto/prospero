@@ -327,6 +327,9 @@ struct ViewTool {
     i64  ms;        // its duration, once ended
     Str  spill;     // the full output, relative to the session directory
     i64  bytes;
+    Str  display;   // a plugin tool's: Markdown the row shows, in place of
+    Str  displaydir;  // result, the agent's, and the folder its links are
+    Str  result;      // from (the plugin's own directory)
     b32  ended;     // tool.end came
     i64  outbytes;  // output so far, while running
     u8  *tail;      // the live output, a buffer reused for each tool.out
@@ -2540,6 +2543,10 @@ static Str showpath(View *v, Str p)
 // the notice, through the turn it was cut after.
 static Str msgcwd(View *v, i32 i)
 {
+    ViewTool *t = i>=0 && i<v->msgs.len ? v->msgs[i].tool : 0;
+    if (t && t->display.len && v->msgs[i].role==VIEW_TOOL) {
+        return t->displaydir;  // a plugin's display: its own directory,
+    }                          // empty (no images, links) once imported
     b32 before = 0;
     if (!v->movedfrom.len || i<0 || i>=v->msgs.len) {
         before = 0;
@@ -2808,6 +2815,9 @@ static void toolbody(View *v, Arena scratch, ViewMsg *m, Str text)
     }
     if (t->name=="task" && t->status==VTOOL_OK && !t->spill.len) {
         settext(v, m, text, 1);
+        return;
+    } else if (t->display.len) {
+        settext(v, m, t->display, 1);  // the row's Output has text
         return;
     }
     settext(v, m, withcmd(&scratch, t, text), 0);
@@ -3605,6 +3615,10 @@ static b32 viewrecord(View *v, Arena scratch, EvRec *r)
         t->image   = clone(&v->aux, jsonstr(jsonget(j, "image")));
         t->imgw    = (i32)jsonint(jsonget(j, "width"), 0);
         t->imgh    = (i32)jsonint(jsonget(j, "height"), 0);
+        Str shown  = jsonstr(jsonget(j, "display"));
+        t->display    = clone(&v->aux, shown);
+        t->displaydir = shown.len ? clone(&v->aux, jsonstr(jsonget(j, "display_dir"))) : Str{};
+        t->result     = shown.len ? clone(&v->aux, jsonstr(jsonget(j, "text"))) : Str{};
         m->seq     = r->seq;
         toolbody(v, scratch, m, jsonstr(jsonget(j, "text")));
         t->found     = -1;
@@ -5800,7 +5814,11 @@ static void viewexport(Buf *b, View *v, Str sid, b32 think, b32 tools, b32 outpu
             }
             putbyte(b, '\n');
             Str out = ask ? m->text : cuthead(m->text, t->cmd.len ? t->cmd.len+1 : 0);
-            if (output && !ask && out.len) {
+            if (output && !ask && t->display.len) {
+                putbyte(b, '\n');  // a plugin's display, as Markdown
+                print(b, t->display);
+                print(b, t->display[t->display.len-1]=='\n' ? Str("") : Str("\n"));
+            } else if (output && !ask && out.len) {
                 putbyte(b, '\n');
                 exportfence(b, out);
                 putbyte(b, '\n');
