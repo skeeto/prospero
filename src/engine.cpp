@@ -7614,6 +7614,22 @@ static void resolve(Session *s, Arena scratch, b32 allow, i32 by, Str note,
     toolend(s, scratch, "denied", text, 0, 0, {}, 0);
 }
 
+// Whether an ask's card says its path does not exist, which is likely a
+// slip in a path the agent made up (#159). For the user only: the card's
+// detail, never the agent's tool result, nor a plugin's (guardwhy), as a
+// tool would otherwise learn whether a file exists outside the workspace
+// unasked, in a denied path, Prospero's state, or with no shell to look.
+// Not for a tool that may create the path, and never by a stat of a
+// Windows device or network path, which opening may reach before the
+// user allows it (NTLM).
+static b32 askmissing(Os *os, Arena scratch, Guard *g, Str path, b32 create)
+{
+    if (create || devicepath(path, g->win) || netpath(path, g->win)) {
+        return 0;
+    }
+    return os_stat(os, scratch, path).type == STAT_MISSING;
+}
+
 // A path the guard does not allow by itself. The user is asked if
 // attending, and otherwise it is denied at once. Returns 1 if the call
 // finished, 0 if the session now waits for an answer. who names the use
@@ -7672,6 +7688,9 @@ static b32 askpath(Session *s, Arena scratch, i32 tool, Str who, b32 read,
     }
     {
         Str why = guardwhy(&scratch, who, gp, s->guard.cwd);
+        if (askmissing(e->os, scratch, &s->guard, gp->path, create)) {
+            why = concat(&scratch, why, "\nThe path does not exist.");
+        }
         if (shown.len) {
             why = concat(&scratch, concat(&scratch, why, "\nIt would run: "), shown);
         }

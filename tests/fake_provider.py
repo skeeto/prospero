@@ -6288,6 +6288,21 @@ def sc_always(model, n, req):
         yield from answer(model, f"Done with {u}.")
 
 
+def sc_ask_missing(model, n, req):
+    # Asks about paths outside: a read and an edit of a file that is not
+    # there, a read of one that is, and a write of one that is not, each
+    # denied
+    steps = [("read", {"path": "../mis/gone.txt"}),
+             ("read", {"path": "../mis/here.txt"}),
+             ("edit", {"path": "../mis/gone.txt", "old_string": "a", "new_string": "b"}),
+             ("write", {"path": "../mis/new.txt", "content": "n"})]
+    k = step(req)
+    if k < len(steps):
+        yield from tool(model, n, *steps[k])
+    else:
+        yield from answer(model, "Done.")
+
+
 def sc_always_task(model, n, req):
     # A parent that is allowed a directory for good, then a subagent (the
     # _b model) that writes there without asking, and asks for another

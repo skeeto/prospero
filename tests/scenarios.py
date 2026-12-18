@@ -12216,6 +12216,40 @@ def gone(t, path, within=10.0):
 
 
 @scenario(bound=20)
+def ask_missing(t):
+    """An ask's card says when a read's or an edit's path does not exist
+    (#159), but not a write's, nor one that exists; the agent is never
+    told, by its denial or otherwise."""
+    t.host.mkdir(t.host.join(t.base, "mis"))
+    t.host.write(t.host.join(t.base, "mis", "here.txt"), "here\n")
+    note = "\nThe path does not exist."
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake", attended=1)["sid"]
+        h.send("prompt", sid=sid, text="go")
+        want = [("read", "gone.txt", True), ("read", "here.txt", False),
+                ("edit", "gone.txt", True), ("write", "new.txt", False)]
+        seq = 0
+        for tool, name, missing in want:
+            ask = nextask(h, sid, seq)
+            seq = ask["seq"]
+            t.check(ask.get("tool") == tool and ask.get("path", "").endswith("/mis/" + name),
+                    f"the ask: {ask}")
+            t.check(ask.get("detail", "").endswith(note) == missing,
+                    f"{tool} {name}, missing {missing}: {ask.get('detail')!r}")
+            h.call("answer", sid=sid, req=ask["req"], decision="deny")
+        t.check(ended(h, sid, 1)["why"] == "done", "the turn ends")
+        for te in h.all("tool.end", sid):
+            t.check(te["status"] == "denied" and note.strip() not in te["text"],
+                    f"the denial: {te}")
+        for r in t.requests():
+            t.check(note.strip() not in json.dumps(r["body"]), "never told the agent")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=20)
 def always(t):
     """answer always: the ask offers its directory (a search's, itself),
     the answer and a grant are logged before the call starts, the next
