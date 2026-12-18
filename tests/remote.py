@@ -3653,7 +3653,7 @@ class Relayer:
     """A client relaying a thin host's calls: each relay record's call made
     here, at the fake provider, its response sent back as relay.data."""
 
-    def __init__(self, t, client):
+    def __init__(self, t, client, plugmods=None, plugdelay=0):
         self.t, self.c = t, client
         self.parts = {}       # rid: (first part, [data, ...])
         self.bases = {}       # session: the last turn body
@@ -3671,8 +3671,8 @@ class Relayer:
         self.came = {}        # rid: when its last part came (monotonic)
         self.warms = []       # (head, body JSON) of each warm, as the window's
         self.warmgo = threading.Event()  # set: a warm's "prefill" ends
-        self.plugmods = {}    # name: a delivered plugin's module, as served
-        self.plugdelay = 0    # seconds before a module is sent
+        self.plugmods = dict(plugmods or {})  # name: a delivered plugin's module
+        self.plugdelay = plugdelay            # seconds before a module is sent
         self.plughttp = []    # (head, body) of each plugin request
         threading.Thread(target=self.run, daemon=True).start()
 
@@ -3851,13 +3851,16 @@ def fnv(data):
     return h
 
 
-def relayclient(t, model, **kw):
+def relayclient(t, model, plugmods=None, plugdelay=0, **kw):
+    """A client that offers to relay for this thin host, and its Relayer.
+    plugmods and plugdelay are the Relayer's from the start: the offer's
+    plugins are fetched as soon as it is taken, before this returns."""
     c = Client(t)
     c.attach()
     c.call("hello")
     r = c.call("relay.offer", offer=offer(t, model, **kw))
     t.check(r.get("ok") == 1 and r.get("thin") == 1, f"relay.offer: {r}")
-    return c, Relayer(t, c)
+    return c, Relayer(t, c, plugmods, plugdelay)
 
 
 @scenario
@@ -5552,12 +5555,10 @@ def relay_plugin(t):
     thinconfig(t)
     model = t.model("relay_plugin")
     tp, tpmod = plugoffer("tp", "testplug", config={"mode": "deny"}, judge=1)
-    c, rl = relayclient(t, model, plugins=[tp])
-    rl.plugmods["tp"] = tpmod
-    rl.plugdelay = 1.5
+    t0 = time.monotonic()  # the module is asked for as the offer is taken
+    c, rl = relayclient(t, model, plugins=[tp], plugmods={"tp": tpmod}, plugdelay=1.5)
     try:
         RELAYPLUG["calls"] = [("shell", {"command": "echo hi"})]
-        t0 = time.monotonic()
         _, te = relayturn(t, c, "go")
         t.check([(e["status"], e["text"]) for e in te] == [("denied", "testplug refuses shell")],
                 f"judged {te}")
