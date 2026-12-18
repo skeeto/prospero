@@ -456,10 +456,25 @@ folder its text is from, as for links, and never through a link out of
 that folder; any other says "Image outside the working folder", and
 its Show loads it, and the same file anywhere, until Prospero quits. A
 URL never loads, so its alt text shows, and an SVG says it is not
-drawn. A click opens the image in Files; right-click it for Open in
+drawn, beside its Open in browser. A click opens the image in Files; right-click it for Open in
 Files, Copy image or Copy path. When a tool, job or turn ends, each
 image shown is checked, and drawn again if its file changed, so a plot
 the agent writes again shows anew.
+
+An HTML or SVG file (`.html`, `.htm`, `.xhtml`, `.svg`) has Open in
+browser: in a link's menu, in its Files tab's menu and toolbar, and
+beside an SVG image. HTML opens in your browser; an SVG opens in what
+your system opens SVG files with, a browser on Windows, an image
+viewer on some Linux desktops. It opens only on your click, and only
+a regular file that is still HTML or SVG once its links are followed,
+so a page named `x.html` that links to a program opens nothing. What
+opens is a copy, at most 32 MiB, in Prospero's state folder, where
+copies a day old are deleted as it starts, so a file changed after
+that check opens no program either; open it again to see the page as
+it is now. A page's copy still loads its images, styles and scripts
+from its own folder. A file in a container or WSL is copied from where
+this computer sees it, and a file on an ssh host from there, without
+the files it links to.
 
 ## The session's menu
 

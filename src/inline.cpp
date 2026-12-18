@@ -1124,21 +1124,35 @@ static void drawinline(Gui *g, Arena scratch, ImDrawList *dl, ImDrawListSplitter
     u32         col  = fade(sh.kind==INLS_FAILED ? pal->bad : pal->dim, alpha);
     sp->SetCurrentChannel(dl, CH_TEXT);
     dl->AddText(font, size, at0, col, note.cdata, note.cdata+note.len);
-    if (sh.kind!=INLS_OUTSIDE || still) {
+    if ((sh.kind!=INLS_OUTSIDE && sh.kind!=INLS_SVG) || still) {
         return;
     }
+    // Its button after it: Show, or an SVG's Open in browser
     f32 w = measure(&g->measure, STYLE_DIM, note) + 0.4f*spc.em;
     ImGui::PushID(msg);
     ImGui::PushID(pl->block);
     ImGui::SetCursorScreenPos(v2(origin.x + x0 + w, origin.y + pl->y + ln->y));
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, v2(4*g->scale, 0));
-    b32 show = ImGui::SmallButton("Show");
-    ImGui::PopStyleVar();
-    itemnamed(g, concat(&a, "inline show ", src));
-    itemtip("%s", cstr0(&a, concat(&a, "Load and show ", sh.at.path)));
-    if (show) {
-        inlineallow(g, sh.at.key);
+    if (sh.kind == INLS_OUTSIDE) {
+        b32 show = ImGui::SmallButton("Show");
+        itemnamed(g, concat(&a, "inline show ", src));
+        itemtip("%s", cstr0(&a, concat(&a, "Load and show ", sh.at.path)));
+        if (show) {
+            inlineallow(g, sh.at.key);
+        }
+    } else {
+        Str here = {};
+        Str why  = browsewhy(g, &a, at->host, sh.at.path, &here);
+        ImGui::BeginDisabled(why.len > 0);
+        b32 open = ImGui::SmallButton("Open in browser");
+        ImGui::EndDisabled();
+        itemnamed(g, concat(&a, "inline browser ", src));
+        whytip(why.len ? why : browsetip(g, &a, at->host, sh.at.path, here));
+        if (open) {
+            browseopen(g, a, at->host, sh.at.path);
+        }
     }
+    ImGui::PopStyleVar();
     ImGui::PopID();
     ImGui::PopID();
 }

@@ -274,3 +274,81 @@ static void test_fileref(Test *t)
         expect(t, "codepath 256 bytes", codepath(finish(&b)) ? Str("path") : Str("not"), "not");
     }
 }
+
+// Open in browser's names: what opens, and where a far file's copy goes
+static void test_browse(Test *t)
+{
+    Arena *a = &t->perm;
+    struct { Str path; b32 want; } names[] = {
+        {"/w/a.html", 1}, {"/w/a.HTM", 1}, {"C:/w/a.xhtml", 1}, {"/w/plot.svg", 1},
+        {"/w/a.htmlx", 0}, {"/w/.html", 1}, {"/w/a.svgz", 0}, {"/w/a.png", 0},
+        {"html", 0}, {"/w/a.html/", 0},
+    };
+    for (iz i = 0; i < countof(names); i++) {
+        Str got  = browsename(names[i].path) ? Str("opens") : Str("not");
+        Str want = names[i].want ? Str("opens") : Str("not");
+        expect(t, concat(a, "browsename ", names[i].path), got, want);
+    }
+
+    // The folder is its hash's, the same for the same file, another for
+    // another host or path
+    Str c1 = browsecopy(a, "/s/open", 7, "/far/My Report (v2).HTML");
+    Str c2 = browsecopy(a, "/s/open", 7, "/far/My Report (v2).HTML");
+    Str c3 = browsecopy(a, "/s/open", 8, "/far/My Report (v2).HTML");
+    expect(t, "browsecopy same", c1, c2);
+    expect(t, "browsecopy host", c1==c3 ? Str("same") : Str("differs"), "differs");
+    expect(t, "browsecopy dir", takehead(c1, 8), "/s/open/");  // then 16 hex digits, "/"
+    expect(t, "browsecopy dir end", c1.len>25 && c1[24]=='/' ? Str("ok") : Str("bad"), "ok");
+    expect(t, "browsecopy name", cuthead(c1, 25), "My-Report-v2.html");
+    struct { Str path; Str want; } copies[] = {
+        {"C:\\far\\x y.svg", "x-y.svg"},
+        {"/far/.html", "file.html"},
+        {"/far/--.htm", "file.htm"},
+        {"/far/a.b.html", "a.b.html"},
+        {"/far/r\xc3\xa9sum\xc3\xa9.html", "r\xc3\xa9sum\xc3\xa9.html"},
+        {"/far/$(rm -rf).html", "rm-rf.html"},
+        {"/far/r\xe9sum\xe9.html", "r-sum.html"},       // Latin-1, not UTF-8
+        {"/far/\xe0\x80\xafx.html", "x.html"},           // overlong
+        {"/far/con.html", "con_.html"},
+        {"/far/Aux.SVG", "Aux_.svg"},
+        {"/far/com1.html", "com1_.html"},
+        {"/far/console.html", "console.html"},
+    };
+    for (iz i = 0; i < countof(copies); i++) {
+        Str got = browsecopy(a, "/s/open", 1, copies[i].path);
+        expect(t, concat(a, "browsecopy ", copies[i].path), cuthead(got, 25), copies[i].want);
+    }
+    // At most 60 bytes of stem, not a UTF-8 sequence cut in two
+    Buf b(a, 200);
+    print(&b, "/far/");
+    for (i32 i = 0; i < 59; i++) putbyte(&b, 'a');
+    print(&b, "\xc3\xa9z.html");
+    expect(t, "browsecopy cut", cuthead(browsecopy(a, "/s/open", 1, finish(&b)), 25),
+           concat(a, takehead(cuthead(finish(&b), 5), 59), ".html"));
+
+    // An HTML copy's <base>, and where it goes
+    expect(t, "browsebase posix", browsebase(a, "/w/my dir/p\"q.html"),
+           "<base href=\"file:///w/my%20dir/\">");
+    expect(t, "browsebase windows", browsebase(a, "C:\\w\\r\xc3\xa9\\p.html"),
+           "<base href=\"file:///C:/w/r%C3%A9/\">");
+    struct { Str html; iz want; } ats[] = {
+        {"<html>", 0},
+        {"<!DOCTYPE html><html>", 15},
+        {"\xef\xbb\xbf<!doctype html>\n<p>", 18},
+        {"\xef\xbb\xbf<p>", 3},
+        {"  \n<!DocType html>", 18},
+        {"<!doctype html", 0},
+        {Str{(u8 *)"\xff\xfe<\0h\0", 6}, -1},
+        {"", 0},
+    };
+    for (iz i = 0; i < countof(ats); i++) {
+        Buf n(a, 32);
+        print(&n, "browsebaseat ");
+        print(&n, (i64)i);
+        Buf g(a, 32), w(a, 32);
+        print(&g, (i64)browsebaseat(ats[i].html));
+        print(&w, (i64)ats[i].want);
+        expect(t, finish(&n), finish(&g), finish(&w));
+    }
+}
+

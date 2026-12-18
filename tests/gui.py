@@ -488,6 +488,9 @@ def filesfixtures(host):
     host.write(d("stallslow.txt"), "slow\n")
     host.write(d("stalldead.txt"), "dead\n")
     host.write(d("corrupt.png"), BADPNG)
+    # Open in browser's: a page, and (below, not on Windows) a link named
+    # as a page that leads to a program
+    host.write(d("page.html"), "<!DOCTYPE html><title>Page</title><p>A page.\n")
     host.write(d("a", "x.c"), "int a(void) { return 1; }\n")
     host.write(d("b", "x.c"), "int b(void) { return 2; }\n")
     host.write(d("notes.md"), "# Notes\n\nSee [the lines](lines.txt).\n\n" +
@@ -526,6 +529,9 @@ def filesfixtures(host):
         os.symlink("/dev", d("out"))
         os.symlink(fifo, d("pipe"))
         os.symlink("a/x.c", d("in.c"))
+        host.write(d("run.sh"), "#!/bin/sh\necho ran\n")
+        os.chmod(d("run.sh"), 0o755)
+        os.symlink("run.sh", d("fake.html"))
 
 
 def alive(pid):
@@ -1898,6 +1904,7 @@ class Far:
             host.write(self.work + "/hello.txt", "hello world\n")
             host.write(self.work + "/pixels.png", pngfixture(40, 30))
             host.write(self.work + "/stallslow.txt", "slow\n")
+            host.write(self.work + "/page.html", "<!DOCTYPE html><p>A far page.\n")
             host.write(self.work + "/stalldead.txt", "dead\n")
             host.mkdir(self.work + "/nested")  # for the directory's completion
             if self.winfar:
@@ -1981,6 +1988,7 @@ class Far:
             self.sh(f"mkdir -p {self.work}/nested {self.state} && "
                     f"echo 'hello world' > {self.work}/hello.txt && "
                     f"echo slow > {self.work}/stallslow.txt && "
+                    f"echo '<p>A far page.' > {self.work}/page.html && "
                     f"echo dead > {self.work}/stalldead.txt && "
                     f"echo {png} | base64 -d > {self.work}/pixels.png")
             b = cfg.replace("'", "")

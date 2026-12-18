@@ -3490,5 +3490,14 @@ static b32 os_guishow(Os *, Arena scratch, Str file)
     }
     return w32gui_select((unsigned short *)w.data);
 }
+// ShellExecuteW's "open" on the file, with the shell's separators
+static b32 os_guilaunch(Os *, Arena scratch, Str file)
+{
+    Str16 w = towide(&scratch, file);
+    for (iz i = 0; i < w.len; i++) {
+        w.data[i] = w.data[i]=='/' ? '\\' : w.data[i];
+    }
+    return w32gui_reveal((unsigned short *)w.data);
+}
 
 #endif

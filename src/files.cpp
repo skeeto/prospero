@@ -2045,6 +2045,19 @@ static void filelinkitems(Gui *g, Arena scratch)
     } else {
         itemtip("%s", cstr0(&a, fileedittip(&a, &e)));
     }
+    if (browsename(path)) {
+        Str here = {};
+        Str bwhy = browsewhy(g, &a, m->host, path, &here);
+        if (ImGui::MenuItem("Open in browser", 0, false, !bwhy.len)) {
+            browseopen(g, a, m->host, path);
+        }
+        itemnamed(g, "linkmenu browser");
+        if (bwhy.len) {
+            whytip(bwhy);
+        } else {
+            itemtip("%s", cstr0(&a, browsetip(g, &a, m->host, path, here)));
+        }
+    }
     if (ImGui::MenuItem("Copy path", 0, false, path.len>0)) {
         ImGui::SetClipboardText(cstr0(&a, path));
     }
@@ -2625,6 +2638,9 @@ static void guifsdone(void *owner, FsJob *job, Arena scratch)
     case GFS_IMAGE:
         inlinelocal(g, job, back, err);
         break;
+    case GFS_LAUNCH:
+        browselocal(g, job, back, err);
+        break;
     }
     g->fsmem = keep;
 }
@@ -2883,6 +2899,14 @@ static FileBar filetabs(Gui *g, Arena scratch, GuiSession *root)
             Str      tip  = ewhy.len ? Str{} : fileedittip(&a, &e);
             if (menutip(g, &a, "Open in editor", ewhy, tip)) {
                 fileeditrun(g, a, root, ft->host, ft->path, line, col);
+            }
+            if (browsename(ft->path)) {
+                Str here = {};
+                Str bwhy = browsewhy(g, &a, ft->host, ft->path, &here);
+                Str btip = bwhy.len ? Str{} : browsetip(g, &a, ft->host, ft->path, here);
+                if (menutip(g, &a, "Open in browser", bwhy, btip)) {
+                    browseopen(g, a, ft->host, ft->path);
+                }
             }
             ImGui::EndPopup();
         }
@@ -3653,6 +3677,19 @@ static void drawfiles(Gui *g)
         g->fedittiplen = (i32)t;
         g->fedithow    = e.how;
         ImGui::SameLine();
+
+        if (browsename(ft->path)) {
+            Str here = {};
+            Str bwhy = browsewhy(g, &a, ft->host, ft->path, &here);
+            ImGui::BeginDisabled(bwhy.len > 0);
+            if (ImGui::Button("Open in browser")) {
+                browseopen(g, a, ft->host, ft->path);
+            }
+            ImGui::EndDisabled();
+            itemnamed(g, "file browser");
+            whytip(bwhy.len ? bwhy : browsetip(g, &a, ft->host, ft->path, here));
+            ImGui::SameLine();
+        }
     }
     {
         Measure m = {};

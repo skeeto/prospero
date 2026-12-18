@@ -406,3 +406,123 @@ static b32 codepath(Str span)
     }
     return any && ext.len<=10;
 }
+
+// Open in browser: a file the system opens by its name in a browser, or
+// in its program for SVG: HTML or SVG, the extension's case ignored.
+static b32 browsename(Str path)
+{
+    Str exts[] = {".html", ".htm", ".xhtml", ".svg"};
+    for (i32 i = 0; i < countof(exts); i++) {
+        if (path.len>exts[i].len && equalfold(cuthead(path, path.len-exts[i].len), exts[i])) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// Where a file on another computer (host its uid, path its path there,
+// a browsename) is copied to open here: below dir, in a folder of its
+// own named for both, as its name was, but its stem's bytes that a file
+// manager or a shell takes badly, or that are not UTF-8, each a run of
+// '-', at most 60 bytes, and its extension in lowercase.
+static Str browsecopy(Arena *a, Str dir, u64 host, Str path)
+{
+    iz at = path.len;
+    for (; at>0 && path[at-1]!='/' && path[at-1]!='\\'; at--) {}
+    Str name = cuthead(path, at);
+    iz  dot  = name.len;
+    for (; dot>0 && name[dot-1]!='.'; dot--) {}
+    Str stem = takehead(name, dot>0 ? dot-1 : 0);
+    Str ext  = dot>0 ? cuthead(name, dot-1) : Str{};
+
+    u64 h = hash(path) ^ (host * 1111111111111111111u);
+    Buf b(a, dir.len + 96 + ext.len);
+    print(&b, dir);
+    putbyte(&b, '/');
+    printhex(&b, h, 16);
+    putbyte(&b, '/');
+    iz  start = b.len;
+    b32 dash  = 0;
+    for (iz i = 0; i < stem.len;) {
+        iz  j  = i;
+        i32 r  = utf8decode(stem, &i);
+        iz  n  = i - j;
+        i32 lo = n==2 ? 0x80 : n==3 ? 0x800 : 0x10000;  // not overlong
+        b32 ok = n>1 ? r>=lo && r<=0x10ffff && (r<0xd800 || r>0xdfff) :
+                 alnum((u8)r) || r=='_' || (r=='.' && b.len>start);
+        if (ok && b.len-start+n>60) {
+            break;
+        } else if (ok) {
+            for (iz k = j; k < i; k++) {
+                putbyte(&b, stem[k]);
+            }
+            dash = 0;
+        } else if (!dash && b.len>start && b.len-start<60) {
+            putbyte(&b, '-');
+            dash = 1;
+        }
+    }
+    // Not a dash or a dot at its end, nor a name Windows takes for a
+    // device (CON, AUX, COM1, ...)
+    iz end = b.len;
+    for (; end>start && (b.data[end-1]=='-' || b.data[end-1]=='.'); end--) {}
+    b.len = end;
+    if (windevname({b.data+start, b.len-start})) {
+        putbyte(&b, '_');
+    }
+    if (b.len == start) {
+        print(&b, "file");
+    }
+    for (iz i = 0; i < ext.len; i++) {
+        putbyte(&b, lowercase(ext[i]));
+    }
+    return finish(&b);
+}
+
+// The <base> tag an HTML copy of the page at path (absolute, of this
+// computer, '/' or '\\' separated) begins with, so that what it links
+// by relative URLs, its images, styles and scripts, still loads from the
+// page's own folder: `<base href="file:///DIR/">`.
+static Str browsebase(Arena *a, Str path)
+{
+    iz end = path.len;
+    for (; end>0 && path[end-1]!='/' && path[end-1]!='\\'; end--) {}
+    Str dir = takehead(path, end);
+    Buf b(a, 32 + 3*dir.len);
+    print(&b, "<base href=\"file://");
+    b32 drive = dir.len>=2 && letter(dir[0]) && dir[1]==':';
+    if (drive) {
+        putbyte(&b, '/');  // file:///C:/...
+    }
+    for (iz i = 0; i < dir.len; i++) {
+        u8 c = dir[i]=='\\' ? '/' : dir[i];
+        if (alnum(c) || c=='/' || c=='-' || c=='_' || c=='.' || c=='~' ||
+                (drive && i==1)) {
+            putbyte(&b, c);
+        } else {
+            putbyte(&b, '%');
+            putbyte(&b, "0123456789ABCDEF"[c>>4]);
+            putbyte(&b, "0123456789ABCDEF"[c&15]);
+        }
+    }
+    print(&b, "\">");
+    return finish(&b);
+}
+
+// Where in an HTML page browsebase's tag goes: after a UTF-8 BOM and a
+// doctype (before which it would put the page in quirks mode), else
+// at its start; -1 for a page in UTF-16, which it cannot go in as is.
+static iz browsebaseat(Str html)
+{
+    if (html.len>=2 && ((html[0]==0xff && html[1]==0xfe) || (html[0]==0xfe && html[1]==0xff))) {
+        return -1;
+    }
+    iz at = html.len>=3 && html[0]==0xef && html[1]==0xbb && html[2]==0xbf ? 3 : 0;
+    iz i  = at;
+    for (; i<html.len && (html[i]==' ' || html[i]=='\t' || html[i]=='\r' || html[i]=='\n'); i++) {}
+    if (html.len-i>=9 && equalfold(Str{html.data+i, 9}, "<!doctype")) {
+        for (; i<html.len && html[i]!='>'; i++) {}
+        at = i<html.len ? i+1 : at;
+    }
+    return at;
+}

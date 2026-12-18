@@ -887,6 +887,10 @@ static b32     os_guireveal(Os *, Arena scratch, Str dir);
 static b32     os_guishow(Os *, Arena scratch, Str file);
 // Open a web page in the user's browser. Returns 0 on failure.
 static b32     os_guiopenurl(Os *, Arena scratch, Str url);
+// Open a file of this computer with the program the system opens it
+// with, by its name: a browser for HTML (browse.cpp). Returns 0 on
+// failure, where the platform knows of it before that program takes over.
+static b32     os_guilaunch(Os *, Arena scratch, Str file);
 // (M8) What the window system keeps from the window, as GUI_* flags.
 // Wayland's compositor places windows, so a window neither knows nor
 // sets its place, and cannot leave being minimized by itself

@@ -3816,7 +3816,7 @@ GUI_PROMPTS = ("Ask a plugin", "Use a plugin tool", "Act for the agent", "Stream
                "Edit the lines", "Edit the far file", "Plan the far change",
                "Remove the lines",
                "Restore the lines", "Show the images", "Swap the image",
-               "Show the far image",
+               "Show the far image", "Link the pages", "Link the far page",
                "Run a command to stop", "Read a long prompt",
                "Run a long command tool", "Run a command tool to stop",
                "Ask to read with a command",
@@ -4036,6 +4036,14 @@ def sc_gui(model, n, req):
             yield from answer(model, "Done.")
     elif "Show the images" in prompt:
         yield from answer(model, GUI_IMAGES)
+    elif "Link the pages" in prompt:
+        # Open in browser's: a page here, and a link named as a page that
+        # leads to a program (gui.py's files fixtures)
+        yield from answer(model, "Pages: [the page](files/page.html), "
+                                 "[not a page](files/fake.html).\n")
+    elif "Link the far page" in prompt:
+        # A page in a remote session's folder, copied here to open
+        yield from answer(model, "Far: [the page](page.html).\n")
     elif "Show the far image" in prompt:
         # An image in a remote session's folder, read there (fs.read)
         yield from answer(model, "Far: ![A far pattern](pixels.png)\n")

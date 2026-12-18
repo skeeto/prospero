@@ -1384,6 +1384,32 @@ struct InlineRoom {
     f32 maxh;
 };
 
+// Open in browser's copy of a file of this computer (GFS_LAUNCH,
+// browse.cpp), at the start of its Region, set before the job is put:
+// read to buf+BROWSE_ROOM, max bytes at most, room before it for an HTML
+// copy's <base>, then written below dir.
+struct BrowseJob {
+    Str dir;  // STATE/open
+    u8 *buf;
+    iz  max;
+};
+
+// Open in browser's read of an ssh host's file (browse.cpp), one at a
+// time, into its Region's buffer, IMG_FILEMAX at most.
+struct BrowseFetch {
+    u64     host;     // where the file is
+    u8      path[INLINE_PATHMAX];
+    i32     pathlen;
+    i64     id;       // the part asked for, 0 if none
+    i64     off;      // bytes here
+    i64     size;     // as its first part said
+    i64     mtime;
+    i32     lost;     // replies lost, asked again
+    b32     again;    // read again from the start, as it changed
+    Region *r;        // null while there is no read
+    u8     *buf;
+};
+
 // A read and decode on the window's pool (GFS_IMAGE): at the start of
 // its Region, filled in before the job is put, then by its worker.
 struct GfsImage {
@@ -1591,6 +1617,7 @@ enum : i32 {  // the window's file jobs (FsPut.kind, files.cpp's guifs)
     GFS_LIST,      // a folder's entries, for a path typed (dirget)
     GFS_WALK,      // the '@' index's walk (mention.cpp, filewalkrun)
     GFS_IMAGE,     // an inline image's read and decode (inline.cpp, inlinerun)
+    GFS_LAUNCH,    // Open in browser's check of a file (browse.cpp, browserun)
 };
 
 // A read on the window's pool (GFS_FILE): where its worker
@@ -2353,6 +2380,10 @@ struct Gui {
     Str                revealed;   // the file guishow showed last, for
     i64                reveals;    //   the checklist, and how many
     b32                realreveal; // the checklist's show the file manager
+    Str                launched;   // the file guilaunch opened last, empty
+    i64                launches;   //   if refused, for the checklist; how
+    i64                launchseen; //   many ended, and CHK_LAUNCHED saw
+    BrowseFetch        browse;     // Open in browser's far read
     // Desktop notifications ([ui] notify, toastpass)
     u32                notify;     // NOTIFY_*
     b32                nomentions; // [ui] mentions = false: '@' is plain text
@@ -7936,6 +7967,7 @@ static Str  filefindwhy(Gui *);
 static Str  fileaskwhy(Gui *);
 static void fileanswer(Gui *, Str);
 static void onfsread(Gui *, Arena, Json *, b32, Str, i64);
+static b32  browsereply(Gui *, Arena, i64, Json *, b32, Str);
 static b32  inlinereply(Gui *, Arena, i64, Json *, b32, Str, i64);
 static void onfsstat(Gui *, Arena, Json *, b32, Str);
 static void onfswatch(Gui *, i64, Json *, b32, Str);
@@ -8108,7 +8140,7 @@ static void onreply(Gui *g, GuiHost *h, Arena scratch, EvRec *r, Str line)
     case CMD_FSREAD:
         if (id && id==g->ffetch.id) {
             onfsread(g, scratch, j, ok, err, r->ts);
-        } else {
+        } else if (!browsereply(g, scratch, id, j, ok, err)) {  // Open in browser's
             inlinereply(g, scratch, id, j, ok, err, r->ts);  // an inline image's
         }
         return;
@@ -14047,12 +14079,20 @@ static void   inlinehostend(Gui *, GuiHost *);
 static void   inlinepump(Gui *);
 static ImgBox inlinebox(void *, ImgWhere *, Str, f32);
 
+static void browseopen(Gui *, Arena, u64, Str);
+static Str  browsewhy(Gui *, Arena *, u64, Str, Str *);
+static Str  browsetip(Gui *, Arena *, u64, Str, Str);
+static void browselocal(Gui *, FsJob *, b32, Str);
+static void browsetick(Gui *);
+static void browseprune(Gui *, Arena);
+
 #include "ime.cpp"
 #include "ui.cpp"
 #include "term.cpp"
 #include "files.cpp"
 #include "navgui.cpp"  // after files.cpp and term.cpp: FileTab, TermTab
 #include "inline.cpp"  // after files.cpp and navgui.cpp: guifsput, navjump
+#include "browse.cpp"  // after files.cpp: guifsput, filelocal, reqheld
 #include "a11y_imgui.cpp"
 #include "builtin.cpp"
 
@@ -15801,6 +15841,7 @@ static void gui_frame(Gui *g)
     drawdragover(g);  // over all of it, its places drawn now (dragplace)
     codelinksflush(g);  // what inline code drawn asks, here and of other hosts
     inlinepump(g);      // and what images drawn need
+    browsetick(g);      // and Open in browser's far read
     guifstick(g);       // and the deadlines of jobs put while drawing
     i64 t2 = os_ticks(g->os);
     ImGui::Render();
@@ -17059,6 +17100,10 @@ enum : i32 {
     CHK_EDITWHY,      // the Files toolbar's Open in editor is disabled,
                       // saying text
     CHK_REVEALED,     // the file shown in the file manager ends with text
+    CHK_LAUNCHED,     // an Open in browser ended since the last such
+                      // check: its file opened, its path ending with text,
+                      // or with "HEAD*TAIL" holding HEAD and ending with
+                      // TAIL; refused, for text "-"
     CHK_FILELINK,     // inline code text, from the shown session's folder,
                       // names a file and is drawn as a link (dx 1), or
                       // was found to name none and is not (dx 0), or
@@ -17466,6 +17511,7 @@ static Str chknames[] = {
     "Open in editor's command is as said",
     "Open in editor is disabled, saying why",
     "the file revealed is the one said",
+    "the file opened in its program is the one said",
     "inline code is a link once its file is found, and only then",
     "the image file is shown at its size, fit or not as said",
     "the Output window is closed",
@@ -17533,6 +17579,7 @@ enum : i32 {
     W_THUMBS,     // the session shown's thumbnails came, and drew
     W_INLINE,     // the inline images drawn lately are read, checked, and
                   // their textures made for the boxes they were drawn in
+    W_LAUNCHED,   // an Open in browser ended since CHK_LAUNCHED last saw
     W_SHOT,       // the Screenshot window's image came, or failed
     W_THINKING,   // the session shown streams reasoning
     W_THINKSTALL, // and has had none for a while
@@ -17615,7 +17662,7 @@ static Str waitnames[] = {
     "the conversation's rewind", "a compaction", "the endpoint's line", "streaming", "the window to go",
     "the window to come back", "a background host", "the remote host",
     "the link to drop", "the remote to close", "the output", "a file",
-    "the includes", "the thumbnails", "the inline images", "the screenshot", "reasoning",
+    "the includes", "the thumbnails", "the inline images", "a file opened", "the screenshot", "reasoning",
     "a pause in reasoning", "a tool to end", "turns", "the editor", "the plan to be read again", "a note",
     "a change to the session", "a compaction card",
     "a named item", "a launch to hand off", "the import", "the export",
@@ -20710,6 +20757,42 @@ static DriveOp m3ops[] = {
     {OP_WAIT, W_INLINE, 0, 0, 10000, ""},
     {OP_CHECK, CHK_INLINE, 60, 20, 0, "files/swap.png"},
     {OP_SHOT, 0, 0, 0, 300, "inline-swapped"},
+    // Open in browser, each time a copy in the state folder
+    // (state/open/HASH/NAME) opened: an inline SVG's, by its note's
+    // button; a page a link names, by the link's menu, and by Files'
+    // toolbar; a link named as a page that leads to a program, refused
+    // (on Windows, missing: no link there)
+    {OP_MOVE, T_NAMED, 0, 0, 300, "inline browser files/shape.svg"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_WAIT, W_LAUNCHED, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_LAUNCHED, 0, 0, 0, "/open/*/shape.svg"},
+    {OP_PROMPT, 0, 0, 0, 1500, "Link the pages."},
+    {OP_WAIT, W_IDLE, 0, 0, 10000, ""},
+    {OP_MOVE, T_NAMED, 0, 0, 300, "link files/page.html"},
+    {OP_RDOWN, 0, 0, 0, 60, ""},
+    {OP_RUP, 0, 0, 0, 500, ""},
+    {OP_MOVE, T_NAMED, 0, 0, 300, "linkmenu browser"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_WAIT, W_LAUNCHED, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_LAUNCHED, 0, 0, 0, "/open/*/page.html"},
+    {OP_MOVE, T_NAMED, 0, 0, 300, "link files/fake.html"},
+    {OP_RDOWN, 0, 0, 0, 60, ""},
+    {OP_RUP, 0, 0, 0, 500, ""},
+    {OP_MOVE, T_NAMED, 0, 0, 300, "linkmenu browser"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_WAIT, W_LAUNCHED, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_LAUNCHED, 0, 0, 0, "-"},
+    {OP_CHECK, CHK_LASTERR, 0, 0, 0, "Cannot open it in a browser: "},
+    {OP_OPENFILE, 0, 0, 0, 300, "files/page.html"},
+    {OP_WAIT, W_FILEREADY, 0, 0, 5000, ""},
+    {OP_MOVE, T_NAMED, 0, 0, 300, "file browser"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_WAIT, W_LAUNCHED, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_LAUNCHED, 0, 0, 0, "/open/*/page.html"},
     // A file here on a file system that stops responding (a test hook
     // stalls its path on the window's file workers): a slow one says
     // "Reading..." and opens; a dead one says so once its worker is
@@ -22884,6 +22967,18 @@ static DriveOp remoteops[] = {
     {OP_WAIT, W_IDLE, 0, 0, 30000, ""},
     {OP_WAIT, W_INLINE, 0, 0, 20000, ""},
     {OP_CHECK, CHK_INLINE, 40, 30, 0, "pixels.png"},
+    // Open in browser on a page there: read there, copied here, and the
+    // copy opened (state/open/HASH/page.html)
+    {OP_PROMPT, 0, 0, 0, 100, "Link the far page."},
+    {OP_WAIT, W_IDLE, 0, 0, 30000, ""},
+    {OP_MOVE, T_NAMED, 0, 0, 300, "link page.html"},
+    {OP_RDOWN, 0, 0, 0, 60, ""},
+    {OP_RUP, 0, 0, 0, 500, ""},
+    {OP_MOVE, T_NAMED, 0, 0, 300, "linkmenu browser"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_WAIT, W_LAUNCHED, 0, 0, 15000, ""},
+    {OP_CHECK, CHK_LAUNCHED, 0, 0, 0, "/open/*/page.html"},
     // Open in editor there: a Terminal tab of its session, where its
     // engine runs the editor its login shell's $VISUAL names (gui.py's
     // fake mg, which far's own .profile sets, here only); once it saves
@@ -29320,6 +29415,18 @@ static b32 drivefilecheck(Gui *g, i32 chk)
         print(&b, g->revealed);
         ok = g->revealed.len && driveendsep(g->revealed, op->text);
         break;
+    case CHK_LAUNCHED:
+        print(&b, "drive: opened ");
+        print(&b, g->launched);
+        {
+            Cut c = cut(op->text, '*');  // "HEAD*TAIL": HEAD in it too
+            b32 no = op->text == "-";
+            ok = g->launches>g->launchseen && (no ? !g->launched.len :
+                 g->launched.len && (!c.ok || find(g->launched, c.head)>=0) &&
+                 driveendsep(g->launched, c.ok ? c.tail : op->text));
+        }
+        g->launchseen = g->launches;
+        break;
     case CHK_FILEFIND: {
         FileFindBar *fb    = &g->ffind;
         Str          count = {fb->shown, fb->shownlen};
@@ -29555,6 +29662,8 @@ static b32 drivewaitdone(Gui *g)
     switch (g->drivewait) {
     case W_INLINE:
         return driveinlinedone(g);
+    case W_LAUNCHED:
+        return g->launches > g->launchseen;
     case W_THUMBS: {
         ImgCount n = imgcount(g);
         return g->sess && !n.waiting && n.ready+n.failed>0 && g->thumbsdrawn>0;
@@ -32464,6 +32573,7 @@ static b32 drivecheck(Gui *g, i32 chk)
     case CHK_FILEHOST:
     case CHK_EDITJUMP:
     case CHK_EDITWHY:
+    case CHK_LAUNCHED:
     case CHK_REVEALED:
     case CHK_FILELINK:
     case CHK_FILEIMAGE:
@@ -35349,6 +35459,7 @@ static i32 gui_main(Os *os, Arena mem, Str *args, i32 nargs)
         g->inipath = statepath(g, "imgui.ini");
         g->logfd   = os_logopen(os, g->frame, statepath(g, "gui.log"));
         g->saver   = newsaver(os, &g->perm, g->inipath);
+        browseprune(g, g->frame);
     }
     {
         Arena a    = g->frame;

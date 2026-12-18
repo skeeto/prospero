@@ -922,6 +922,7 @@ int main()
     test_sandbox(&t);
     test_editjump(&t);
     test_fileref(&t);
+    test_browse(&t);
     test_admit(&t);
     test_plugin(&t);
     test_compact(&t);

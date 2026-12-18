@@ -3776,6 +3776,13 @@ static b32 os_guiopenurl(Os *, Arena scratch, Str url)
     return SDL_OpenURL(cstr(&scratch, url));
 }
 
+// As a file URL: LaunchServices on macOS, the portal's OpenURI, else
+// xdg-open, on Linux.
+static b32 os_guilaunch(Os *, Arena scratch, Str file)
+{
+    return SDL_OpenURL(fileurl(&scratch, file));
+}
+
 #if defined(__APPLE__)
 extern "C" void *objc_autoreleasePoolPush();
 extern "C" void  objc_autoreleasePoolPop(void *);
