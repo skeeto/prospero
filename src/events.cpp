@@ -451,6 +451,8 @@ static Str capnames[] = {
                        // lists them with their logs' latest lines, asks of
                        // kind plugin (no always), the state "plugin",
                        // answers by "plugin", and tool.end's fail "plugin"
+    "plugin.notify",   // notices of kind plugin {plugin} that plugins leave
+                       // (prospero_notify), and turn.begin's via "plugin"
 };
 
 static Str evname(i32 ev)

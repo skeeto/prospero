@@ -1,0 +1,28 @@
+{
+  "name": "watch",
+  "version": "0.1",
+  "description": "Lets the agent watch a background job's output for the lines it cares about, and hear of them as they come.",
+  "records": ["tool.start", "tool.end", "job.out", "job.end", "notice"],
+  "tools": [
+    {
+      "name": "watch",
+      "description": "Watch a background job's output for lines containing any of patterns: plain text, not regular expressions. The output so far is searched too. When lines match, you get a notice listing them, which starts a new turn if yours has ended, so end your turn instead of polling. Lines that match while an earlier notice waits for you go in the next one. The watch ends with the job, after the first match with once, or with stop. For a single event you could also make the command itself exit on it, as `tail -f log | grep -m1 PATTERN`, whose end you are told of anyway.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "job": {"type": "integer", "description": "The background job's number."},
+          "patterns": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "Up to 8 strings; a line matches if it contains any of them."
+          },
+          "ignore_case": {"type": "boolean", "description": "Match ASCII letters in either case."},
+          "once": {"type": "boolean", "description": "End the watch at the first match."},
+          "stop": {"type": "boolean", "description": "Stop watching the job instead; patterns are not needed."}
+        },
+        "required": ["job"]
+      },
+      "readonly": true
+    }
+  ]
+}

@@ -1566,7 +1566,7 @@ static void test_plugin(Test *t)
         expect(t, "sleep.ready", istr(a, p->slots[0].ready), "1");
         expect(t, "sleep.init.slept", ptlogged(a, p, "testplug: init slept, 0"), "1");
         expect(t, "sleep.uses", ptstatus(a, p, "/uses"),
-               "[\"files\",\"sleep\",\"agent_files\"]");
+               "[\"files\",\"sleep\",\"agent_files\",\"notify\",\"jobs\"]");
         plugsubmit(p, PJ_JUDGE, ptjudge(a, "read", "{}", "/w"), 0, "s1", 1);
         plugstep(p, x, os_ticks(os), ptdone, &seen);
         expect(t, "sleep.waits", istr(a, seen.n), "0");

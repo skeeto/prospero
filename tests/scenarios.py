@@ -26942,6 +26942,112 @@ def plugin_github(t):
     t.check(len(webreqs(t)) == before, "nothing sent")
 
 
+def plugnotices(r, name):
+    """The texts of the notices plugin name left, as the agent read them."""
+    return [e.get("text", "") for e in r.all("notice")
+            if e.get("kind") == "plugin" and e.get("plugin") == name]
+
+
+def requested(t, text):
+    """Whether a request to the fake sent a user message of text."""
+    for q in t.requests():
+        for m in q["body"].get("messages", []):
+            if m.get("role") == "user" and m.get("content") == text:
+                return True
+    return False
+
+
+# The run's session outlives each turn while a job runs: a plugin's
+# notice after the last turn, with none running, would find the engine
+# quitting.
+@scenario(bound=20)
+def plugin_notify(t):
+    """prospero_notify: a record's call leaves the agent a notice, which
+    starts a turn of its own in the idle session (via "plugin"), labeled
+    with the plugin's name, its escape sequences left out. Init can't
+    notify, nor can anyone a session that isn't, and job_read of a job
+    that isn't is not found."""
+    plugin(t, "x", "testplug", mode="notify")
+    r = t.run(plugcalls(("shell", {"command": "sleep 3", "background": True})))
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    log = pluglog(t, "x")
+    for want in ("notify in init returned -11", "notify for no session returned -2",
+                 "job_read of no job returned -2", "notify returned 0"):
+        t.check(want in log, f"{want!r} in the log {log!r}")
+    text = "Notice from the plugin x:\ntestplug woke you"
+    t.check(plugnotices(r, "x") == [text], f"notices {plugnotices(r, 'x')}")
+    vias = [e.get("via") for e in r.all("turn")]
+    t.check(vias[:2] == [None, "plugin"], f"turns {vias}")
+    t.check(requested(t, text), "the agent read it")
+
+
+@scenario(conf={"_tools": {"auto_resume": 0}}, bound=20)
+def plugin_notify_spent(t):
+    """A notice that would wake an idle session past [tools] auto_resume
+    starts no turn: the user is told why, and it waits."""
+    plugin(t, "x", "testplug", mode="notify")
+    r = t.run(plugcalls(("shell", {"command": "sleep 2", "background": True})))
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    t.check("notify returned 0" in pluglog(t, "x"), "notified")
+    vias = [e.get("via") for e in r.all("turn")]
+    t.check(vias == [None], f"turns {vias}")
+    notes = [e.get("text", "") for e in r.all("note")]
+    t.check(any(n.startswith("A notice from the plugin x came while this session was "
+                             "idle, and [tools] auto_resume = 0") for n in notes),
+            f"notes {notes}")
+    t.check(not plugnotices(r, "x"), "not read yet")
+
+
+@scenario(bound=20)
+def plugin_notify_limit(t):
+    """A plugin has at most 8 notices waiting in a session: the 9th is
+    refused, PROSPERO_ELIMIT. Notices that don't wake are read at the
+    next request, here the turn a job's end starts."""
+    plugin(t, "x", "testplug", mode="notifymany")
+    r = t.run(plugcalls(("shell", {"command": "sleep 2", "background": True})))
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    got = re.findall(r"quiet notify returned (-?\d+)", pluglog(t, "x"))
+    t.check(got == ["0"]*8 + ["-7"], f"returned {got}")
+    vias = [e.get("via") for e in r.all("turn")]
+    t.check(vias == [None, "job"], f"turns {vias}")
+    want = [f"Notice from the plugin x:\nquiet notice {i}" for i in range(8)]
+    t.check(plugnotices(r, "x") == want, f"notices {plugnotices(r, 'x')}")
+
+
+@scenario(bound=30)
+def plugin_watch(t):
+    """The watch example: a background job's output so far, then as it
+    comes, in whole lines, a line that came in two pieces matched once
+    whole; each match told once, the second waking the idle session; a
+    job that isn't, or no patterns, refused; nothing told at the job's
+    end with nothing new."""
+    plugin(t, "watch", "watch")
+    cmd = ("echo start; echo 'ERROR early'; sleep 1; printf part; sleep 0.5; "
+           "printf 'ial ERROR late\\n'; echo fine; sleep 1")
+    r = t.run(plugcalls(("shell", {"command": cmd, "background": True}),
+                        ("watch", {"job": 1, "patterns": ["ERROR"]}),
+                        ("watch", {"job": 7, "patterns": ["x"]}),
+                        ("watch", {"job": 1})))
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    ends = r.all("tool.end")
+    t.check([e["status"] for e in ends] == ["ok", "ok", "error", "error"],
+            f"statuses {[(e['status'], e['text']) for e in ends]}")
+    if len(ends) == 4:
+        t.check(ends[1]["text"].startswith('Watching job 1 for lines containing "ERROR", '
+                                           'its output so far included.'), f"{ends[1]}")
+        t.check(ends[2]["text"] == "There is no background job 7 in this session.",
+                f"{ends[2]}")
+        t.check(ends[3]["text"] == "Give patterns: the strings a line may contain.",
+                f"{ends[3]}")
+    head = "Notice from the plugin watch:\nJob 1: 1 new line matches, at byte "
+    want = [head + "6 of its output:\n  ERROR early",
+            head + "18 of its output:\n  partial ERROR late"]
+    t.check(plugnotices(r, "watch") == want, f"notices {plugnotices(r, 'watch')}")
+    vias = [e.get("via") for e in r.all("turn")]
+    t.check("plugin" in vias, f"turns {vias}")
+    t.check(requested(t, want[1]), "the agent read the second")
+
+
 def main():
     # No container runtime unless a scenario gives one: the machine's own
     # Docker would change the task tool, and leave its commands running

@@ -9,7 +9,8 @@
 // prospero_tool, prospero_search_encode, prospero_search_decode and
 // prospero_fini, with the imports input, body, reply, reply_body, log,
 // json_text, json_raw, time, random, sleep, the files' (fs_*), HTTP's
-// (http_*) and the agent's (agent_*), and WASI preview 1's (below). A
+// (http_*), the agent's (agent_*), notify, job_read, and WASI preview
+// 1's (below). A
 // module importing anything else doesn't load, its problem naming the
 // import; the other handlers are not called yet, with a log line saying
 // so. The
@@ -593,6 +594,50 @@ int prospero_agent_fs_list(char *path, int pathlen, void *dst, int cap);
 PROSPERO_IMPORT_(agent_http_open)
 int prospero_agent_http_open(void *req, int reqlen, void *body,
                              int bodylen);
+
+
+// Imports: notices for the agent, and jobs' output
+//
+// A record's call (prospero_on_record) may leave the agent of the
+// record's session, or of any other, a notice, and may read any
+// session's background jobs' output, as job_output reads it. A tool's
+// call may read its own session's jobs' output. Other calls get
+// PROSPERO_EBADCALL. A session is named by its id, the "sid" of its
+// records.
+
+// Flags for prospero_notify.
+enum {
+    PROSPERO_WAKE = 1,  // an idle session starts a turn for it
+};
+
+// Leave the agent of session sid a notice: text, 16 KiB of UTF-8 at
+// most, which it reads at its next request, as it reads a background
+// job's end, after "Notice from the plugin NAME:". With PROSPERO_WAKE,
+// a session that is idle starts a turn for it, as for a job's end,
+// within [tools] auto_resume's turns an hour; past them, the user is
+// told, and the agent reads it at the next prompt. A session that was
+// idle long enough to be let go of is loaded again for it. Returns 0;
+// PROSPERO_ENOTFOUND for no such session in the engine;
+// PROSPERO_EDENIED for one nobody reads (read-only, closed, or a
+// subagent that has reported); PROSPERO_ELIMIT while 8 of the plugin's
+// notices wait unread in it, so a plugin that reacts to every record
+// gathers what it has to say, and for text over 16 KiB; PROSPERO_EINVAL
+// for empty text or unknown flags. A notice's record ("notice", kind
+// "plugin", with "plugin" its plugin's name) comes when the agent reads
+// it. Escape sequences are left out of what the agent reads.
+PROSPERO_IMPORT_(notify)
+int prospero_notify(char *sid, int sidlen, void *text, int len, int flags);
+
+// Read the output of session sid's background job number job from
+// offset, as its program wrote it (escape sequences, carriage returns
+// and invalid UTF-8 as they are), into dst: the file job_output reads,
+// which grows while the job runs. Returns the bytes read, 0 at its end
+// so far, or PROSPERO_ENOTFOUND for no such session or job. job.out
+// records say that more has come (their "bytes" its size then), and
+// job.end that no more will; a job's output stays to be read after.
+PROSPERO_IMPORT_(job_read)
+int prospero_job_read(char *sid, int sidlen, long long job,
+                      long long offset, void *dst, int cap);
 
 
 // Handlers: life

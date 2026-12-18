@@ -17898,6 +17898,8 @@ static Str pluguse(Str use)
     return use=="http"        ? Str("the network")
          : use=="agent_files" ? Str("the agent's files")
          : use=="agent_web"   ? Str("the web, as the agent")
+         : use=="notify"      ? Str("notices to the agent")
+         : use=="jobs"        ? Str("background jobs' output")
          : use=="wasi"        ? Str("WASI")
          :                      use;
 }

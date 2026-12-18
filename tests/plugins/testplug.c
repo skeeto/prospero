@@ -21,6 +21,12 @@
 //             returned, and passes
 //     agentinit  tries agent_fs_stat in prospero_init and on its first
 //             record, logging what it returned
+//     notify  tries prospero_notify in init, and at its first turn.end
+//             record a notice for a session that isn't, a job_read of a
+//             job that isn't, then a notice that wakes, logging what
+//             each returned
+//     notifymany  at its first turn.end record, 9 notices that don't
+//             wake, logging what each returned
 //
 // Its manifest offers the search kind testsearch, whose encode POSTs
 // {"query", "max"} to URL/search?key={{key}}, with {{key}} in the
@@ -128,6 +134,9 @@ int prospero_init(int len)
                prospero_agent_fs_stat(prospero_lit("."), &st));
     } else if (equal(mode, modelen, "sleep")) {
         logint(prospero_lit("testplug: init slept, "), prospero_sleep(100));
+    } else if (equal(mode, modelen, "notify")) {
+        logint(prospero_lit("testplug: notify in init returned "),
+               prospero_notify(prospero_lit("x"), prospero_lit("x"), 0));
     }
     return 0;
 }
@@ -306,6 +315,39 @@ int prospero_on_record(int len)
         prospero_Stat st;
         logint(prospero_lit("testplug: agent_fs_stat in a record returned "),
                prospero_agent_fs_stat(prospero_lit("."), &st));
+    }
+    if (equal(mode, modelen, "notify") || equal(mode, modelen, "notifymany")) {
+        static int told;
+        char ev[16], sid[64];
+        int  evn  = prospero_json_text(PROSPERO_INPUT, prospero_lit("/record/ev"),
+                                       ev, (int)sizeof(ev));
+        int  sidn = prospero_json_text(PROSPERO_INPUT, prospero_lit("/record/sid"),
+                                       sid, (int)sizeof(sid));
+        if (told || !equal(ev, evn<0 ? 0 : evn, "turn.end") || sidn<=0 ||
+                sidn>(int)sizeof(sid)) {
+            return 0;
+        }
+        told = 1;
+        if (equal(mode, modelen, "notifymany")) {
+            for (int i = 0; i < 9; i++) {
+                char text[32];
+                int  at = put(text, 0, prospero_lit("quiet notice "));
+                at = putint(text, at, i);
+                logint(prospero_lit("testplug: quiet notify returned "),
+                       prospero_notify(sid, sidn, text, at, 0));
+            }
+            return 0;
+        }
+        logint(prospero_lit("testplug: notify for no session returned "),
+               prospero_notify(prospero_lit("nosuchsession"), prospero_lit("x"),
+                               PROSPERO_WAKE));
+        char b[8];
+        logint(prospero_lit("testplug: job_read of no job returned "),
+               prospero_job_read(sid, sidn, 99, 0, b, (int)sizeof(b)));
+        logint(prospero_lit("testplug: notify returned "),
+               prospero_notify(sid, sidn, prospero_lit("\x1b[1mtestplug woke you\x1b[0m"),
+                               PROSPERO_WAKE));
+        return 0;
     }
     if (!equal(mode, modelen, "records")) {
         return 0;

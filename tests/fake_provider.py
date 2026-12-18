@@ -7982,6 +7982,10 @@ sc_plugin_agent_fetch = sc_command_calls
 sc_plugin_agent_judge = sc_command_calls
 sc_plugin_agent_badcall = sc_command_calls
 sc_plugin_outline = sc_command_calls
+sc_plugin_notify = sc_command_calls
+sc_plugin_notify_spent = sc_command_calls
+sc_plugin_notify_limit = sc_command_calls
+sc_plugin_watch = sc_command_calls
 
 
 SCENARIOS = {name[3:]: fn for name, fn in globals().items()

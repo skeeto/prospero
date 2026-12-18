@@ -3291,6 +3291,12 @@ static b32 viewrecord(View *v, Arena scratch, EvRec *r)
             v->msgs[i].seq        = r->seq;
             v->msgs[i].label      = "Resumed by itself";
             v->msgs[i].startsturn = v->turn;
+        } else if (via == "plugin") {
+            i32 i = addmsg(v, VIEW_NOTE, "A plugin left the agent a notice, so "
+                           "the agent went on without a prompt.");
+            v->msgs[i].seq        = r->seq;
+            v->msgs[i].label      = "Resumed by itself";
+            v->msgs[i].startsturn = v->turn;
         } else if (via == "task") {
             i32 i = addmsg(v, VIEW_NOTE, "A subagent moved to the background "
                            "finished, so the agent went on without a prompt.");
@@ -3805,6 +3811,10 @@ static b32 viewrecord(View *v, Arena scratch, EvRec *r)
             m->from     = clone(&v->aux, kid);
             m->fromkid  = 1;
             m->fromhost = clone(&v->aux, jsonstr(jsonget(j, "host")));
+        } else if (kind == "plugin") {
+            Str name = jsonstr(jsonget(j, "plugin"));
+            m->label = oneline(&v->aux, concat(&scratch, "To the agent: from the plugin ",
+                                               name.len ? name : Str("?")));
         } else if (kind == "mode") {
             // The mode the notice tells, by the names the window gives them
             Str mode = jsonstr(jsonget(j, "mode"));

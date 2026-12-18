@@ -1,8 +1,8 @@
 # Prospero plugins
 
 A plugin is a WebAssembly module that Prospero runs in a sandbox:
-[prospero.h](prospero.h) is its ABI, and [examples](examples) has six
-(`nogrep`, `audit`, `brave`, `github`, `outline`, `ntfy`). This directory is
+[prospero.h](prospero.h) is its ABI, and [examples](examples) has seven
+(`nogrep`, `audit`, `brave`, `github`, `outline`, `ntfy`, `watch`). This directory is
 also a small CMake project for building plugins, which configures
 nothing of Prospero itself, so a plugin's own project can fetch it
 rather than copy the header.
@@ -291,3 +291,19 @@ every such ask and turn's end. It learns each session's name and
 whether it's a subagent's from the records it sees, so a session made
 before it loaded goes as "Prospero" until it's titled again, and
 counts as yours even if it's a subagent's.
+
+`watch` lets the agent watch a background job's output: its tool
+`watch {job, patterns}` names lines to look for (plain text, any of up
+to 8), and when lines that contain one come, the plugin leaves the
+agent a notice listing them (`prospero_notify`), which starts a turn if
+the session is idle, within `[tools] auto_resume`. It reads the job's
+output itself, by offset (`prospero_job_read`), so a line written in
+pieces is matched whole, and a chatty job tells the agent once per
+request at most: while a notice of the plugin's waits unread, the lines
+that match go in the next. Its output so far is searched too, and
+`once` ends the watch at its first match, as `stop` does at once. A
+tool call runs in a worker instance and records in the main one, so it
+learns of each watch from the call's records, and keeps them in memory:
+reloading it forgets them. Turn it on, with nothing to set:
+
+    [plugin watch]

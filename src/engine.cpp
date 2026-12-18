@@ -355,7 +355,7 @@ struct Owed {
 struct Notice {
     Str kind;    // "job", "rewind", "instructions", "skills", "budget",
                  // "mode", "message", "task", "shell", "terminal",
-                 // "grants", "mcp", "mcp.lazy", "sandbox"
+                 // "grants", "mcp", "mcp.lazy", "sandbox", "plugin"
     Str text;
     i64 job;     // for "job"
     i32 mode;    // for "mode": MODE_*, the one it tells
@@ -364,7 +364,7 @@ struct Notice {
     b32 skills;  // its record lists the skills the agent knows now
     b32 lazy;    // its record lists the MCP servers to open (mcp_lazy)
     Str from;    // for "message": the sender's sid and title; for
-    Str ftitle;  // "task": the subagent's
+    Str ftitle;  // "task": the subagent's; for "plugin", from is its name
     Str host;    // and for "task", its host, if another
     i32 hop;     // and its hop count (see "Messages")
     Slice<Str> urls;  // for "task": its report's URLs the subagent saw
@@ -2471,6 +2471,9 @@ static void deliver(Session *s, Arena scratch)
         }
         if (n->kind == "mode") {
             putstrkey(&w.json, "mode", modenames[n->mode]);
+        }
+        if (n->kind == "plugin") {
+            putstrkey(&w.json, "plugin", n->from);
         }
         if (n->kind == "terminal") {
             putintkey(&w.json, "tid", n->tid);
@@ -9103,13 +9106,16 @@ static void autoresume(Session *s, Arena scratch, Str via = "job")
 }
 
 // Why the end of what (a background job) started no turn, and what to
-// do about it.
-static Str resumespent(Session *s, Arena *a, Str what = "a background job")
+// do about it; or what else happened (how).
+static Str resumespent(Session *s, Arena *a, Str what = "a background job",
+                       Str how = "ended")
 {
     i64 cap = resumecap(s->e);
     Buf b(a, 512);
     print(&b, what);
-    print(&b, " ended while this session was idle, ");
+    putbyte(&b, ' ');
+    print(&b, how);
+    print(&b, " while this session was idle, ");
     if (cap == 0) {
         print(&b, "and [tools] auto_resume = 0 keeps it from starting a turn "
                   "by itself");
@@ -20975,6 +20981,117 @@ static void agentfetch(Session *s, PlugSlot *ps, Arena scratch)
     plugagentfetch(ps, scratch, v.url, webfetchheaders, webfetchrelayed(e));
 }
 
+
+// Plugins' notices, and their reads of jobs' output
+//
+// A plugin's record call may leave a notice for a session's agent
+// (prospero_notify), which it reads at its next request as it reads a
+// job's end, labeled with the plugin's name; a notice that wakes starts
+// a turn in an idle session, as a job's end does, within [tools]
+// auto_resume. A plugin has at most PLUG_NOTICES waiting in a session,
+// so that one that reacts to every record gathers what it has to say. A
+// record's call, or a tool's for its own session, may read a background
+// job's output (prospero_job_read), the file job_output reads, as raw
+// as it was written, so that offsets stay the job's.
+
+enum : i32 {
+    PLUG_NOTICES = 8,  // a plugin's notices waiting in a session, at most
+};
+
+static Session *revive(Engine *, Arena, Str sid, Str model, Str which, i64 *firstnew);
+
+static void plugnotice(Session *s, PlugSlot *ps, Arena scratch)
+{
+    Engine    *e = s->e;
+    Plugin    *p = ps->p;
+    PlugAgent *q    = plugagentreq(ps);
+    b32        wake = q->mode & PLUG_WAKE;
+    b32        sub  = (s->pcall.len || s->rparent.len) && !s->intask;
+    if (s->readonly || s->closed || sub || e->quitting) {
+        plugagentdone(ps, PLUG_EDENIED, {});  // nobody to read it
+        return;
+    }
+    i32 waiting = 0;
+    for (iz i = 0; i < s->notices.len; i++) {
+        waiting += s->notices[i].kind=="plugin" && s->notices[i].from==p->name;
+    }
+    if (waiting >= PLUG_NOTICES) {
+        plugagentdone(ps, PLUG_ELIMIT, {});
+        return;
+    }
+    Str text = trim(cleanoutput(&scratch, q->data));
+    if (!text.len) {
+        plugagentdone(ps, PLUG_EINVAL, {});
+        return;
+    }
+    Buf b(&scratch, 64 + p->name.len + text.len);
+    print(&b, "Notice from the plugin ");
+    print(&b, p->name);
+    print(&b, ":\n");
+    print(&b, text);
+    notify(s, "plugin", finish(&b), 0);
+    s->notices[s->notices.len-1].from = clone(&s->perm, p->name);
+    plugagentdone(ps, 0, {});
+
+    if (wake) {
+        s->wake = 1;
+        if (!busy(s) && canresume(s)) {
+            autoresume(s, scratch, "plugin");
+        } else if (!busy(s) && !waiting) {
+            // Told once for the notices that wait, not for each
+            Str why = resumespent(s, &scratch, concat(&scratch, "A notice from the plugin ",
+                                                      p->name), "came");
+            note(s, scratch, "info", why);
+        }
+    }
+}
+
+static void plugjobread(Session *s, PlugSlot *ps, Arena scratch)
+{
+    PlugAgent *q = plugagentreq(ps);
+    Job       *j = jobfind(s, q->job);
+    if (!j) {
+        plugagentdone(ps, PLUG_ENOTFOUND, {});
+        return;
+    }
+    Read rd = os_readat(s->e->os, &scratch, j->spill, q->off, q->cap);
+    if (rd.err == READ_NOTFOUND) {
+        plugagentdone(ps, 0, {});  // no output yet
+    } else if (rd.err) {
+        plugagentdone(ps, PLUG_EIO, {});
+    } else {
+        plugagentdone(ps, (i32)rd.data.len, rd.data);
+    }
+}
+
+// A request for a session that the plugin names (PA_NOTIFY, PA_JOBREAD):
+// any, for a record's call; a tool's own, for a tool's. A notice for a
+// parked session brings it back, as a message does.
+static void plugsessreq(Engine *e, PlugSlot *ps, Arena scratch)
+{
+    PlugAgent *q = plugagentreq(ps);
+    Session   *s = findsession(e, q->sid);
+    if (!s && q->op==PA_NOTIFY) {
+        i64 first = 0;
+        s = revive(e, scratch, q->sid, {}, {}, &first);
+    }
+    if (ps->phase != PH_RECORD) {
+        Session *own = agentsession(e, ps);
+        if (!own) {
+            plugagentdone(ps, PLUG_ECANCELED, {});
+            return;
+        }
+        s = s==own ? s : 0;
+    }
+    if (!s) {
+        plugagentdone(ps, PLUG_ENOTFOUND, {});
+    } else if (q->op == PA_NOTIFY) {
+        plugnotice(s, ps, scratch);
+    } else {
+        plugjobread(s, ps, scratch);
+    }
+}
+
 // Serve the requests for the agent that p's calls made, and those of
 // the plugin loading to replace it, each for the session of its call,
 // within the plugins' walk, so that a write to the configuration loads
@@ -20984,10 +21101,15 @@ static void plugagentserve(Engine *e, Plugin *p, Arena scratch)
     assert(e->plugwalk > 0);
     for (Plugin *q = p; q; q = q->succ) {
         for (PlugSlot *ps; (ps = plugagentnext(q));) {
+            i32 op = plugagentreq(ps)->op;
+            if (op==PA_NOTIFY || op==PA_JOBREAD) {
+                plugsessreq(e, ps, scratch);
+                continue;
+            }
             Session *s = agentsession(e, ps);
             if (!s) {
                 plugagentdone(ps, PLUG_ECANCELED, {});
-            } else if (plugagentreq(ps)->op == PA_FETCH) {
+            } else if (op == PA_FETCH) {
                 agentfetch(s, ps, scratch);
             } else {
                 agentfile(s, ps, scratch);
