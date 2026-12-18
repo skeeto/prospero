@@ -624,4 +624,107 @@ static void test_image(Test *t)
                "000");
     }
 }
+
+// A PNG's chunks through its first image data, with a pHYs of x by y
+// pixels a unit of kind unit (1: a meter) after IHDR, or after IDAT if
+// late; not an image to decode, for imagedensity alone.
+static Str physpng(Arena *a, u32 x, u32 y, u8 unit, b32 late)
+{
+    Buf b(a, 128);
+    print(&b, "\x89PNG\r\n\x1a\n");
+    u8 ihdr[] = {0,0,0,13, 'I','H','D','R', 0,0,0,1, 0,0,0,1, 8,2,0,0,0, 0,0,0,0};
+    u8 idat[] = {0,0,0,0, 'I','D','A','T', 0,0,0,0};
+    u8 phys[] = {
+        0,0,0,9, 'p','H','Y','s',
+        (u8)(x>>24), (u8)(x>>16), (u8)(x>>8), (u8)x,
+        (u8)(y>>24), (u8)(y>>16), (u8)(y>>8), (u8)y,
+        unit, 0,0,0,0,
+    };
+    print(&b, Str{ihdr, countof(ihdr)});
+    if (late) print(&b, Str{idat, countof(idat)});
+    print(&b, Str{phys, countof(phys)});
+    if (!late) print(&b, Str{idat, countof(idat)});
+    return finish(&b);
+}
+
+static Str densitystr(Arena *a, f32 d)
+{
+    Buf b(a, 16);
+    printfloat(&b, d, 2);
+    return finish(&b);
+}
+
+static Str fitstr(Arena *a, ImgFit r)
+{
+    Buf b(a, 64);
+    printfloat(&b, r.w, 2);
+    putbyte(&b, 'x');
+    printfloat(&b, r.h, 2);
+    print(&b, " dev ");
+    print(&b, (i64)r.dw);
+    putbyte(&b, 'x');
+    print(&b, (i64)r.dh);
+    print(&b, " tex ");
+    print(&b, (i64)r.tw);
+    putbyte(&b, 'x');
+    print(&b, (i64)r.th);
+    return finish(&b);
+}
+
+// Inline images' density, from a name or a PNG's pHYs, and their size:
+// natural, fit, snapped, and the texture to draw it with.
+static void test_imagesize(Test *t)
+{
+    Arena *a = &t->perm;
+    struct { Str name; Str data; Str want; } dens[] = {
+        {"none.png",   FIX(fxrgb),                      "1"},
+        {"72dpi.png",  physpng(a, 2835, 2835, 1, 0),    "1"},
+        {"100dpi.png", physpng(a, 3937, 3937, 1, 0),    "1"},
+        {"120dpi.png", physpng(a, 4724, 4724, 1, 0),    "1.25"},
+        {"144dpi.png", physpng(a, 5669, 5669, 1, 0),    "2"},
+        {"144dpi.png", physpng(a, 5670, 5670, 1, 0),    "2"},
+        {"150dpi.png", physpng(a, 5906, 5906, 1, 0),    "1.5"},
+        {"200dpi.png", physpng(a, 7874, 7874, 1, 0),    "2"},
+        {"300dpi.png", physpng(a, 11811, 11811, 1, 0),  "3"},
+        {"huge.png",   physpng(a, ~0u, ~0u, 1, 0),      "8"},
+        {"nounit.png", physpng(a, 7874, 7874, 0, 0),    "1"},
+        {"uneven.png", physpng(a, 7874, 3937, 1, 0),    "1"},
+        {"late.png",   physpng(a, 7874, 7874, 1, 1),    "1"},
+        {"cut.png",    takehead(physpng(a, 7874, 7874, 1, 0), 40), "1"},
+        {"a@2x.png",   physpng(a, 3937, 3937, 1, 0),    "2"},
+        {"a@3X.jpg",   {},                              "3"},
+        {"a@2x",       {},                              "2"},
+        {"a@9x.png",   {},                              "1"},
+        {"d@2x/a.png", {},                              "1"},
+        {"d\\a@2x.png", {},                             "2"},
+    };
+    for (i32 i = 0; i < countof(dens); i++) {
+        expect(t, concat(a, "density ", dens[i].name),
+               densitystr(a, imagedensity(dens[i].name, dens[i].data)), dens[i].want);
+    }
+
+    // The plan's table and more: w, h, d, unit (scale and zoom), fb,
+    // the room's width and height (IMG_INLINEH), and the texture's cap
+    struct { i32 w, h; f32 d, unit, fb, maxw, maxh; Str want; } fits[] = {
+        {640, 480, 1, 1, 2, 800, 600,       "640x480 dev 1280x960 tex 640x480"},
+        {640, 480, 1, 1.5f, 1, 1200, 900,   "960x720 dev 960x720 tex 640x480"},
+        {1280, 960, 2, 1, 2, 800, 600,      "640x480 dev 1280x960 tex 1280x960"},
+        {1280, 960, 2, 1.5f, 1, 1200, 900,  "960x720 dev 960x720 tex 960x720"},
+        {2880, 1800, 2, 1, 2, 800, 600,     "800x500 dev 1600x1000 tex 1600x1000"},
+        {64, 64, 2, 1, 2, 800, 600,         "32x32 dev 64x64 tex 64x64"},
+        {64, 64, 2, 1.5f, 1, 1200, 900,     "48x48 dev 48x48 tex 48x48"},
+        {400, 2000, 1, 1, 1, 800, 600,      "120x600 dev 120x600 tex 120x600"},
+        {640, 480, 1, 2, 2, 800, 1200,      "800x600 dev 1600x1200 tex 640x480"},
+        {3, 1000, 1, 1, 1, 1, 600,          "1x333 dev 1x333 tex 1x333"},
+        {10000, 100, 1, 1, 1, 9000, 600,    "9000x90 dev 9000x90 tex 8192x81"},
+        {1000, 100, 1, 1, 1.5f, 300.7f, 600, "300.67x30 dev 451x45 tex 451x45"},
+        {1600, 1200, 1.25f, 1, 1, 2000, 600, "800x600 dev 800x600 tex 800x600"},
+        {0, 10, 1, 1, 1, 100, 100,          "0x0 dev 0x0 tex 0x0"},
+    };
+    for (i32 i = 0; i < countof(fits); i++) {
+        ImgFit r = imgfit(fits[i].w, fits[i].h, fits[i].d, fits[i].unit, fits[i].fb,
+                          fits[i].maxw, fits[i].maxh, 8192);
+        expect(t, concat(a, "imgfit ", istr(a, i)), fitstr(a, r), fits[i].want);
+    }
+}
 #undef FIX

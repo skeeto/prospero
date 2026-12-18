@@ -443,6 +443,24 @@ when shown 15 seconds later or more, and one on a share that stops
 answering just stays plain text. Code inside a link stays part of
 that link.
 
+An image linked as `![alt](path)`, a PNG, JPEG, GIF, WebP or BMP file,
+shows in place of its alt text, sized as a browser sizes it: a pixel
+of the image to a point of text at 100%, larger as you zoom in. An
+image that says it is denser draws pixel for pixel on a high-density
+display: one named `@2x` or `@3x`, or a PNG whose resolution says so,
+as matplotlib's `dpi=200` and a Retina screenshot do. One wider than
+the column shrinks to fit it, none is taller than 600 points, and none
+is enlarged past its own size. A session started here tells its agent
+that images show this way. An image loads by itself only from the
+folder its text is from, as for links, and never through a link out of
+that folder; any other says "Image outside the working folder", and
+its Show loads it, and the same file anywhere, until Prospero quits. A
+URL never loads, so its alt text shows, and an SVG says it is not
+drawn. A click opens the image in Files; right-click it for Open in
+Files, Copy image or Copy path. When a tool, job or turn ends, each
+image shown is checked, and drawn again if its file changed, so a plot
+the agent writes again shows anew.
+
 ## The session's menu
 
 Right-click a session in the sidebar, or open the Session menu, for:

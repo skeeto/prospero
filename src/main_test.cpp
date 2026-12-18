@@ -945,6 +945,7 @@ int main()
     test_eval(&t);
     test_desktop(&t);
     test_image(&t);
+    test_imagesize(&t);
     test_zip(&t);
     test_pdf(&t);
     test_pdfreader(&t);
@@ -976,6 +977,7 @@ int main()
     test_doc(&t);
     test_docfront(&t);
     test_layout(&t);
+    test_layoutimage(&t);
     test_view(&t);
     test_viewpanels(&t);
     test_viewcuts(&t);

@@ -439,8 +439,37 @@ def pngfixture(w, h):
             chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b""))
 
 
+def flatpng(w, h, rgb, dpi=0):
+    """A PNG, w by h, of one color, small however big, with a pHYs of
+    dpi dots an inch if given."""
+    def chunk(kind, data):
+        return (struct.pack(">I", len(data)) + kind + data +
+                struct.pack(">I", zlib.crc32(kind + data)))
+    ppm = round(dpi/0.0254)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) +
+            (chunk(b"pHYs", struct.pack(">IIB", ppm, ppm, 1)) if dpi else b"") +
+            chunk(b"IDAT", zlib.compress((b"\x00" + bytes(rgb)*w)*h, 9)) + chunk(b"IEND", b""))
+
+
 # A PNG that ends in its header, which Files says it cannot show
 BADPNG = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00"
+
+
+def imagefixtures(host):
+    """Images a message shows inline (fake_provider's GUI_IMAGES), in
+    work/files: plain, denser by name and by a pHYs of 200 dpi, one a tool
+    swaps for another, one too wide for the column, an SVG, and one
+    outside the folder."""
+    d = lambda *p: host.path("work", "files", *p)
+    host.mkdir(d())
+    host.write(d("pixels.png"), pngfixture(40, 30))
+    host.write(d("pixels@2x.png"), pngfixture(40, 30))
+    host.write(d("dense.png"), flatpng(80, 60, (200, 120, 40), dpi=200))
+    host.write(d("swap.png"), pngfixture(40, 30))
+    host.write(d("swap-b.png"), flatpng(60, 20, (40, 160, 200)))
+    host.write(d("wide.png"), flatpng(1600, 90, (90, 90, 160)))
+    host.write(d("shape.svg"), '<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"/>\n')
+    host.write(host.path("outside.png"), flatpng(30, 30, (160, 60, 60)))
 
 
 def filesfixtures(host):
@@ -455,7 +484,7 @@ def filesfixtures(host):
     d = lambda *p: host.path("work", "files", *p)
     for sub in ("a", "b"):
         host.mkdir(d(sub))
-    host.write(d("pixels.png"), pngfixture(40, 30))
+    imagefixtures(host)
     host.write(d("stallslow.txt"), "slow\n")
     host.write(d("stalldead.txt"), "dead\n")
     host.write(d("corrupt.png"), BADPNG)
@@ -2586,6 +2615,7 @@ def main():
         # sidebar has host headings to check whatever this machine has
         # (a container runtime makes one, but not everywhere)
         before = config(curl, model, extra="\n[remote far]\nssh = far.invalid\n")
+        imagefixtures(host)  # an inline image, named by its alt text
     else:
         before = config(curl, model)
     far = None

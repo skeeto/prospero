@@ -894,6 +894,7 @@ static void filesstale(Gui *g, u64 host, i64 ts, b32 lost)
             }
         }
     }
+    inlinestale(g, host, ts);  // and its images in text
 }
 
 // One tab may have changed: checked once shown.
@@ -915,6 +916,7 @@ static void filefetchagain(Gui *g, GuiHost *h)
     if (g->fask.statid && g->fask.host==h->uid) {
         fileaskstat(g);
     }
+    inlineagain(g, h);
     if (h->kind == GH_REMOTE) {
         filesstale(g, h->uid, 0, 1);
     }
@@ -934,6 +936,7 @@ static void filehostend(Gui *g, GuiHost *h)
         g->fask.p.err  = filehostwhy(0);
     }
     codelinkhostend(g, h->uid);
+    inlinehostend(g, h);
     if (h->kind == GH_REMOTE) {
         filesstale(g, h->uid, 0, 1);
     }
@@ -2618,6 +2621,9 @@ static void guifsdone(void *owner, FsJob *job, Arena scratch)
         break;
     case GFS_WALK:
         mentionwalkdone(g, job, back, err);
+        break;
+    case GFS_IMAGE:
+        inlinelocal(g, job, back, err);
         break;
     }
     g->fsmem = keep;

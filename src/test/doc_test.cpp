@@ -3,6 +3,8 @@
 
 // Render a document compactly, one block per line:
 //   TYPE[attrs]: piece|piece|...
+// with " +" for a block that continues text an image split, and an
+// image's source as " src=...",
 // with each piece as "styles:text", styles from "bicslhdk" (bold,
 // italic, code, strike, link, header, dim, key), "~" for synthetic
 // text, "[" and "]" for a <kbd> span's first and last pieces, "/class"
@@ -12,7 +14,7 @@ static Str docshow(Arena *a, Doc *d)
     Buf b(a, 256);
     for (iz i = 0; i < d->blocks.len; i++) {
         DocBlock *k = &d->blocks[i];
-        static char const types[] = "PHCIRTLS";
+        static char const types[] = "PHCIRTLSG";
         putbyte(&b, (u8)types[k->type]);
         if (k->type == DOC_HEADING) print(&b, (i64)k->level);
         if (k->depth) { print(&b, " d"); print(&b, (i64)k->depth); }
@@ -27,6 +29,8 @@ static Str docshow(Arena *a, Doc *d)
             }
         }
         if (k->task) print(&b, k->task==2 ? Str(" [x]") : Str(" [ ]"));
+        if (k->cont) print(&b, " +");
+        if (k->type == DOC_IMAGE) { print(&b, " src="); print(&b, d->links[k->img]); }
         if (k->lang.len) { print(&b, " lang="); print(&b, k->lang); }
         if (k->type == DOC_CELL) {
             print(&b, " t");  print(&b, (i64)k->table);
@@ -315,6 +319,33 @@ static void test_doc(Test *t)
          "P d1 -: x\nC d1: c:y|c~:\\n\n"},
         {"doc.footnote", "a[^1]\n\n[^1]: note",
          "P: a|l~:[1]\nP: note\n"},
+        // An image of a file is a block, splitting the text it is in;
+        // the rest of that text, if any, continues it (+). Breaks
+        // between images go. Other images stay alt text, and one in a
+        // link keeps the link, after it too.
+        {"doc.image", "![a plot](out/p.png)", "G src=out/p.png: id:a plot\n"},
+        {"doc.imagenoalt", "![](dir/p.png)", "G src=dir/p.png: id~:p.png\n"},
+        {"doc.imagetext", "Here: ![p](p.png) and more.",
+         "P: Here: \nG + src=p.png: id:p\nP +:  and more.\n"},
+        {"doc.imagelines", "See:\n![p](p.png)\nThat is all.",
+         "P: See:\nG + src=p.png: id:p\nP +: That is all.\n"},
+        {"doc.images", "![a](a.png)\n![b](b.png)  \n![c](c.png)",
+         "G src=a.png: id:a\nG + src=b.png: id:b\nG + src=c.png: id:c\n"},
+        {"doc.imagestyled", "![a *b* `c`](a.png)",
+         "G src=a.png: id:a |id:b|id: |icd:c\n"},
+        {"doc.imageitem", "- ![a](a.png) x\n- y",
+         "G d1 - src=a.png: id:a\nI d1 +:  x\nI d1 -: y\n"},
+        {"doc.imageloose", "1. ![a](a.png)\n\n2. b",
+         "G d1 1. src=a.png: id:a\nP d1 2.: b\n"},
+        {"doc.imagequote", "> ![a](a.png)", "G q1 src=a.png: id:a\n"},
+        {"doc.imagefile", "![a](file:///tmp/a.png)", "G src=file:///tmp/a.png: id:a\n"},
+        {"doc.imageurl", "![a](https://x.y/a.png) b", "P: il:a| b\n"},
+        {"doc.imagenet", "![a](file://host/a.png)", "P: il:a\n"},
+        {"doc.imagehead", "# ![a](a.png)", "H1: il:a\n"},
+        {"doc.imagecell", "| ![a](a.png) |\n|---|\n| x |",
+         "T t0r0c0: ilh:a\nT t0r1c0: x\n"},
+        {"doc.imagelink", "[![a](a.png) b](https://x.y) c", "P: il:a|l: b| c\n"},
+        {"doc.imagenest", "![a ![b](b.png) c](a.png)", "G src=a.png: id:a |id:b|id: c\n"},
     };
     for (iz i = 0; i < countof(cases); i++) {
         Arena a = perm;

@@ -3815,7 +3815,8 @@ GUI_PROMPTS = ("Ask a plugin", "Use a plugin tool", "Act for the agent", "Stream
                "Cite the files", "Read the cited lines", "Link the far file",
                "Edit the lines", "Edit the far file", "Plan the far change",
                "Remove the lines",
-               "Restore the lines",
+               "Restore the lines", "Show the images", "Swap the image",
+               "Show the far image",
                "Run a command to stop", "Read a long prompt",
                "Run a long command tool", "Run a command tool to stop",
                "Ask to read with a command",
@@ -3823,6 +3824,27 @@ GUI_PROMPTS = ("Ask a plugin", "Use a plugin tool", "Act for the agent", "Stream
                "Start a subagent in a container", "Sleep in a container as a subagent")
 
 GUI_TODO = ["Read the greeting", "Change it", "Check the result"]
+
+# The images "Show the images" shows inline (tests/gui.py's files
+# fixtures): plain, denser by name and by a PNG's pHYs, one "Swap the
+# image" swaps, one too wide for the column; one outside the folder, an
+# SVG, and one missing
+GUI_IMAGES = """The images:
+
+![A test pattern](files/pixels.png)
+
+![Twice as dense](files/pixels@2x.png) and ![Dense by its header](files/dense.png)
+
+![Swapped](files/swap.png)
+
+![Too wide](files/wide.png)
+
+![Outside the folder](../outside.png)
+
+![A shape](files/shape.svg)
+
+![Missing](files/missing.png)
+"""
 
 # The files "Cite the files" writes and links: 300 numbered lines of C,
 # and Markdown linking one of them (from its own folder) and a heading
@@ -4012,6 +4034,18 @@ def sc_gui(model, n, req):
             yield from tool(model, n, "exit_plan_mode", {})
         else:
             yield from answer(model, "Done.")
+    elif "Show the images" in prompt:
+        yield from answer(model, GUI_IMAGES)
+    elif "Show the far image" in prompt:
+        # An image in a remote session's folder, read there (fs.read)
+        yield from answer(model, "Far: ![A far pattern](pixels.png)\n")
+    elif "Swap the image" in prompt:
+        # files/swap.png swapped by a tool for an image of another size:
+        # shown anew in the answer before, and in this one
+        if step == 0:
+            yield from tool(model, n, "shell", {"command": "cp files/swap-b.png files/swap.png"})
+        else:
+            yield from answer(model, "Swapped: ![Swapped](files/swap.png)\n")
     elif "Remove the lines" in prompt or "Restore the lines" in prompt:
         # The file shown (after "Edit the lines") deleted, then written
         # again: the pane says it's gone, then shows it again

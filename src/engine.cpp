@@ -29378,10 +29378,10 @@ static FsPath fspath(FsEnv *v, Arena *a, Str path, FsCall *c = 0)
     return r;
 }
 
-// fs.read {path, off?, max?}: part of any file on this machine, for a
-// frontend showing files on another computer: from off (0), up to max
-// bytes, or FILECMD_MAX, or less where the frontend's mailbox could not
-// take the reply, always in base64 (data), cut anywhere: text cleaned
+// fs.read {path, off?, max?, root?}: part of any file on this machine,
+// for a frontend showing files on another computer: from off (0), up to
+// max bytes, or FILECMD_MAX, or less where the frontend's mailbox could
+// not take the reply, always in base64 (data), cut anywhere: text cleaned
 // here would break a CRLF split between parts, and JSON would mangle
 // bytes that are not UTF-8. The reply has the path as given, real, what
 // it resolves to, links followed, the file's size and mtime (epoch ms),
@@ -29390,7 +29390,11 @@ static FsPath fspath(FsEnv *v, Arena *a, Str path, FsCall *c = 0)
 // network path (Windows). Like dir, it needs no session: the client may
 // list any folder already, and open a shell (term.open). The reply is
 // dated before the stat, so that a write during the read counts as a
-// change.
+// change. With root, a folder, the path must lie below it and reach the
+// file through no link past it (os_haslink), else "through a link out of
+// its folder": the GUI's images in a text from that folder (inline.cpp),
+// as it reads them on its own computer. The reply then says rooted 1, so
+// that the GUI tells this from an older engine's, which ignores root.
 static Str fsdoread(FsCall *c, Json *j)
 {
     FsEnv *v   = (FsEnv *)c->ctx;
@@ -29409,6 +29413,15 @@ static Str fsdoread(FsCall *c, Json *j)
         return replyline(a, {}, os_time(os), id, 0, "not a regular file");
     } else if (p.marked) {
         return replyline(a, {}, os_time(os), id, 0, fsstuck);
+    }
+    Str root = jsonstr(jsonget(j, "root"));
+    if (root.len) {
+        Str rn = normpath(a, root, ".", HOST_WINDOWS);
+        for (; rn.len && rn[rn.len-1]=='/'; rn.len--) {}
+        if ((rn.len && !within(rn, p.path, HOST_WINDOWS)) ||
+                os_haslink(os, *a, p.path, rn.len+1)) {
+            return replyline(a, {}, os_time(os), id, 0, "through a link out of its folder");
+        }
     }
     Str real = os_realpath(os, a, p.path);
     if (real.data && !fsat(c, real)) {
@@ -29443,6 +29456,9 @@ static Str fsdoread(FsCall *c, Json *j)
     putintkey(&w.json, "mtime", st.mtime);
     putintkey(&w.json, "off", f.next);
     putintkey(&w.json, "more", f.more);
+    if (root.len) {
+        putintkey(&w.json, "rooted", 1);
+    }
     putstrkey(&w.json, "data", f.text);
     return evend(&w);
 }
@@ -29716,9 +29732,17 @@ static void fscmd(Engine *e, Arena scratch, i64 id, i32 cmd, Json *j, Str line)
         }
         putstrkey(&o, "path", path);
         if (cmd == CMD_FSREAD) {
+            Str root = jsonstr(jsonget(j, "root"));
+            if (root.len > FS_PATHMAX) {
+                fspost(e, scratch, id, {}, "the root is too long");
+                return;
+            }
             put.kind = FSK_READ;
             putintkey(&o, "off", jsonint(jsonget(j, "off"), 0));
             putintkey(&o, "max", jsonint(jsonget(j, "max"), FILECMD_MAX));
+            if (root.len) {
+                putstrkey(&o, "root", root);
+            }
         } else {
             put.kind  = FSK_LIST;
             put.exact = 1;

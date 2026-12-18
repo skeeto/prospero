@@ -15,6 +15,13 @@
 // is drawn as a key cap (STYLE_KBD), the tags themselves hidden. Not in
 // what the user typed, which is shown as written.
 //
+// An image of a file, ![alt](path), is a block of its own (DOC_IMAGE):
+// the paragraph or list item text it is in ends before it, and what
+// follows continues that text (DocBlock.cont), as a browser puts a
+// large image on a line of its own. Its pieces are its alt text, shown
+// when the image is not, else its file's name. Images elsewhere (in a
+// heading, a table cell or a link) and images from URLs stay alt text.
+//
 // Code blocks go through the highlighter, which splits their pieces at
 // token boundaries. Concatenated, a code block's piece texts are its
 // code exactly, tabs and trailing spaces included, which is what makes
@@ -34,6 +41,7 @@ enum : i32 {
     DOC_CELL,   // a table cell
     DOC_PLAIN,  // a line of plain text, not markdown
     DOC_LINE,   // a line of a source file, highlighted (parsesource)
+    DOC_IMAGE,  // an image of a file, its alt text the pieces
 };
 
 enum : i32 {
@@ -91,6 +99,8 @@ struct DocBlock {
     i32 table;        // cells: table index in the document
     i32 row, col;     // cells: position, header row 0
     u8  keyed;        // cells: a frontmatter's, keys in column 0, no header row
+    u8  cont;         // continues the text an image split: no gap before
+    i32 img;          // image: its source, an index into Doc.links
     u64 hash;         // everything layout depends on: the cache key
 };
 
@@ -140,6 +150,10 @@ struct DocParse {
     i32      bold, italic, code, strike;  // span nesting counts
     i32      link;     // innermost open link, -1 if none
     i32      cand;     // an open code span's first piece, -1 if in a link
+    i32      imgs;     // open image spans, an image's alt text holding more
+    i32      outer;    // the link the open image is in, -1 if none
+    i32      resume;   // after an image block: 1 + the type of the text it
+                       // split, which what follows continues, else 0
     i32      table, row, col;
     u8       align;
     b32      header;
@@ -206,6 +220,7 @@ static i32 openblock(DocParse *p, i32 type)
     b.quote  = clampdepth(p->quote);
     b.number = -1;
     b.table  = -1;
+    b.img    = -1;
     if (p->pending && p->depth>0) {
         // The first leaf of an item shows the item's marker.
         i32 lvl = p->depth<=DOC_MAXDEPTH ? p->depth-1 : DOC_MAXDEPTH-1;
@@ -222,12 +237,35 @@ static i32 openblock(DocParse *p, i32 type)
     return p->cur;
 }
 
+// A line break, or blanks only.
+static b32 blankpiece(Piece *pc)
+{
+    if (pc->flags & (PIECE_SOFT|PIECE_HARD)) {
+        return 1;
+    }
+    for (iz i = 0; i < pc->text.len; i++) {
+        if (pc->text[i]!=' ' && pc->text[i]!='\t') {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 static void addpiece(DocParse *p, Piece pc)
 {
     Doc *d = p->doc;
-    if (p->cur < 0) {
-        // Text outside any leaf: a tight list item's, or stray.
-        openblock(p, p->items ? DOC_ITEM : DOC_PARA);
+    if (p->cur>=0 || !p->resume) {
+        // In the open block, else text outside any leaf: a tight list
+        // item's, or stray.
+        if (p->cur < 0) {
+            openblock(p, p->items ? DOC_ITEM : DOC_PARA);
+        }
+    } else if (blankpiece(&pc)) {
+        return;  // a break or blanks after an image, before what follows
+    } else {
+        // The rest of the text an image split
+        i32 i = openblock(p, p->resume-1);
+        d->blocks[i].cont = 1;
     }
     DocBlock *b = &d->blocks[p->cur];
     if (!b->npiece) {
@@ -379,6 +417,8 @@ static int mdtext(MD_TEXTTYPE type, MD_CHAR const *text, MD_SIZE size, void *ud)
     pc.style = curstyle(p);
     if (p->cur>=0 && p->doc->blocks[p->cur].type==DOC_HEADING) {
         pc.style |= p->doc->blocks[p->cur].level << STYLE_HSHIFT;
+    } else if (p->cur>=0 && p->doc->blocks[p->cur].type==DOC_IMAGE) {
+        pc.style |= STYLE_DIM;  // alt text, shown when its image is not
     }
     pc.link  = p->link;
     pc.text  = {s, (iz)size};
@@ -585,10 +625,14 @@ static void closeblock(DocParse *p)
     Hash64 h = {};
     i64 attrs[] = {
         b->type, b->level, b->depth, b->quote, b->number, b->item, b->task,
-        b->align, b->row, b->col, b->fence, b->keyed,
+        b->align, b->row, b->col, b->fence, b->keyed, b->cont,
     };
     hashbytes(&h, attrs, sizeof(attrs));
     hashbytes(&h, b->lang.data, b->lang.len);
+    if (b->type == DOC_IMAGE) {
+        Str src = d->links[b->img];
+        hashbytes(&h, src.data, src.len);
+    }
     for (i32 i = 0; i < b->npiece; i++) {
         Piece *pc = &d->pieces[b->piece0+i];
         u8  fl = (u8)(pc->flags & ~PIECE_CAND);  // drawn, not laid out
@@ -606,6 +650,7 @@ static int mdenter(MD_BLOCKTYPE type, void *detail, void *ud)
     if (type != MD_BLOCK_DOC) {
         closeblock(p);  // an item's text ends where a nested block begins
     }
+    p->resume = 0;
     switch (type) {
     case MD_BLOCK_DOC:
         break;
@@ -682,6 +727,7 @@ static int mdenter(MD_BLOCKTYPE type, void *detail, void *ud)
 static int mdleave(MD_BLOCKTYPE type, void *, void *ud)
 {
     DocParse *p = (DocParse *)ud;
+    p->resume = 0;
     switch (type) {
     case MD_BLOCK_QUOTE:
     case MD_BLOCK_ADMONITION:
@@ -717,6 +763,79 @@ static int mdleave(MD_BLOCKTYPE type, void *, void *ud)
     return 0;
 }
 
+// Whether an image becomes a block of its own: a file's (not a URL's),
+// in a paragraph's or a list item's text, and not in a link.
+static b32 imageblock(DocParse *p, Str src)
+{
+    i32 type = p->cur>=0 ? p->doc->blocks[p->cur].type : DOC_PARA;
+    if (p->link>=0 || (type!=DOC_PARA && type!=DOC_ITEM)) {
+        return 0;
+    }
+    Arena scratch = *p->perm;
+    return fileref(&scratch, src).kind == FREF_PATH;
+}
+
+// Breaks and blanks that end the open block go: an image after them
+// starts a line of its own.
+static void trimbreaks(DocParse *p)
+{
+    Doc      *d = p->doc;
+    DocBlock *b = &d->blocks[p->cur];
+    for (; b->npiece && blankpiece(&d->pieces[d->pieces.len-1]); b->npiece--) {
+        d->pieces.len--;
+    }
+    if (b->npiece) {
+        Piece *last = &d->pieces[d->pieces.len-1];
+        b->off1 = last->off + last->len;
+    }
+}
+
+// The text an image is in, a paragraph's or an item's, ends before it,
+// and the image is a block of its own, the source link. What follows
+// the image continues that text (resume).
+static void splitimage(DocParse *p, i32 link)
+{
+    Doc *d    = p->doc;
+    i32  type = p->items ? DOC_ITEM : DOC_PARA;  // what text here opens
+    b32  cont = 0;
+    if (p->cur >= 0) {
+        DocBlock *b = &d->blocks[p->cur];
+        type = b->type;
+        cont = b->cont;
+        trimbreaks(p);
+        if (b->npiece) {
+            closeblock(p);
+            cont = 1;
+        }
+    } else if (p->resume) {
+        type = p->resume - 1;
+        cont = 1;
+    }
+    i32 i = p->cur>=0 ? p->cur : openblock(p, DOC_IMAGE);
+    DocBlock *b = &d->blocks[i];
+    b->type   = DOC_IMAGE;
+    b->img    = link;
+    b->cont   = (u8)cont;
+    p->resume = type + 1;
+}
+
+// An image block with no alt text shows its file's name in its place.
+static void imagename(DocParse *p)
+{
+    Doc      *d = p->doc;
+    DocBlock *b = &d->blocks[p->cur];
+    if (b->npiece) {
+        return;
+    }
+    Piece pc = {};
+    pc.off   = p->lastoff;
+    pc.flags = PIECE_SYNTH;
+    pc.style = STYLE_ITALIC | STYLE_DIM;
+    pc.link  = -1;
+    pc.text  = basename(fileref(p->perm, d->links[b->img]).path);
+    addpiece(p, pc);
+}
+
 static int mdenterspan(MD_SPANTYPE type, void *detail, void *ud)
 {
     DocParse *p = (DocParse *)ud;
@@ -725,7 +844,7 @@ static int mdenterspan(MD_SPANTYPE type, void *detail, void *ud)
     case MD_SPAN_STRONG: p->bold++;   break;
     case MD_SPAN_CODE:
         p->code++;
-        p->cand = p->link<0 ? (i32)p->doc->pieces.len : -1;
+        p->cand = p->link<0 && !p->imgs ? (i32)p->doc->pieces.len : -1;
         break;
     case MD_SPAN_DEL:    p->strike++; break;
     case MD_SPAN_A: {
@@ -736,11 +855,22 @@ static int mdenterspan(MD_SPANTYPE type, void *detail, void *ud)
     } break;
     case MD_SPAN_IMG: {
         MD_SPAN_IMG_DETAIL *img = (MD_SPAN_IMG_DETAIL *)detail;
-        Str src = clone(p->perm, {(u8 *)img->src.text, (iz)img->src.size});
-        p->doc->links = push(p->perm, p->doc->links, src);
-        p->link = (i32)p->doc->links.len - 1;
-        p->doc->images = push(p->perm, p->doc->images, p->link);
+        Doc *d   = p->doc;
+        Str  src = clone(p->perm, {(u8 *)img->src.text, (iz)img->src.size});
+        d->links  = push(p->perm, d->links, src);
+        i32  link = (i32)d->links.len - 1;
+        d->images = push(p->perm, d->images, link);
         p->italic++;
+        if (p->imgs++) {
+            break;  // an image in alt text: alt text
+        }
+        p->outer = p->link;
+        if (imageblock(p, src)) {
+            splitimage(p, link);
+            p->link = -1;
+        } else if (p->link < 0) {
+            p->link = link;  // alt text, linked to nothing to follow
+        }
     } break;
     case MD_SPAN_FOOTNOTE_REF: {
         MD_SPAN_FOOTNOTE_REF_DETAIL *f = (MD_SPAN_FOOTNOTE_REF_DETAIL *)detail;
@@ -850,7 +980,17 @@ static int mdleavespan(MD_SPANTYPE type, void *, void *ud)
         break;
     case MD_SPAN_DEL:    p->strike--; break;
     case MD_SPAN_A:      p->link = -1; break;
-    case MD_SPAN_IMG:    p->link = -1; p->italic--; break;
+    case MD_SPAN_IMG:
+        p->italic--;
+        if (--p->imgs) {
+            break;
+        }
+        if (p->cur>=0 && p->doc->blocks[p->cur].type==DOC_IMAGE) {
+            imagename(p);
+            closeblock(p);
+        }
+        p->link = p->outer;  // a link the image is in goes on after it
+        break;
     default: break;
     }
     return 0;
@@ -1192,6 +1332,7 @@ static Doc *parsedoc(Arena *perm, Str src, HlMemo **memo, b32 hardbreaks = 0,
     p.size    = src.len;
     p.cur     = -1;
     p.link    = -1;
+    p.outer   = -1;
     p.cand    = -1;
     p.indent0 = -1;
     p.hardbreaks = hardbreaks;

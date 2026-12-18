@@ -12,6 +12,14 @@
 // refer to pieces relative to the first block's piece0, so a layout
 // stays valid wherever its block lands in a later parse.
 //
+// An image block (DOC_IMAGE) is one line as tall as the box the GUI's
+// image cache gives it at the width (Measure.image), its alt text runs
+// that draw nothing across the box, for selecting, copying and finding.
+// With no box (no hook, an image still unknown, or one not shown) its
+// alt text is laid out as text, maybe with a line under it for a note.
+// The box is part of the block's key, so a box that changes lays the
+// block out again.
+//
 // Wrapping is greedy at spaces, breaking within a word only when the
 // word alone overflows a line. Code wraps at any character. Tabs in
 // code advance to the next multiple of four spaces. A key cap (a <kbd>
@@ -25,10 +33,33 @@ struct FontMetrics {
     f32 ascent;  // baseline below the line's top
 };
 
+// An image's box at a width, from the GUI's image cache: units, 0 by 0
+// for none, when its alt text shows instead.
+struct ImgBox {
+    f32 w, h;
+    b32 note;  // a line under the alt text: why the image is not shown
+    u64 key;   // its state and size, not the width: its layout's key
+};
+
+// Where a document's images are: the host they are on (a uid, 0 for
+// this computer), the folder relative paths are from, inside which
+// they load unasked, and whether its paths are Windows'.
+struct ImgWhere {
+    u64 host;
+    Str base;
+    b32 win;
+};
+
 struct Measure {
     f32         (*advance)(void *ctx, i32 style, i32 cp);
     FontMetrics (*font)(void *ctx, i32 style);
     void         *ctx;
+    // Images: an image's box, null for none, where the document's are,
+    // set per message, and a count the boxes moving changes
+    ImgBox      (*image)(void *imgctx, ImgWhere *at, Str src, f32 width);
+    void         *imgctx;
+    ImgWhere     *at;
+    u32           imggen;
 };
 
 enum : u32 {
@@ -377,6 +408,26 @@ static f32 blockindent(Spacing *sp, DocBlock *b)
     return (f32)b->depth*sp->indent + (f32)b->quote*sp->quote;
 }
 
+// The width a block's text has in a layout's width: past its indent,
+// but 4 em at least, so that deep nesting overflows rather than
+// vanishes.
+static f32 blockroom(Spacing *sp, DocBlock *b, f32 width)
+{
+    f32 w0 = width - blockindent(sp, b);
+    f32 mn = width<4*sp->em ? width : 4*sp->em;
+    return w0<mn ? mn : w0;
+}
+
+// Block bi's image box at a width, from the hook, else none.
+static ImgBox imagebox(Measure *m, Doc *d, i32 bi, f32 width)
+{
+    DocBlock *b = &d->blocks[bi];
+    if (b->type!=DOC_IMAGE || !m->image || !m->at) {
+        return {};
+    }
+    return m->image(m->imgctx, m->at, d->links[b->img], width);
+}
+
 static Wrap newwrap(Arena *perm, Measure *m, BlockLayout *bl, Piece *pieces)
 {
     Wrap w = {};
@@ -403,9 +454,7 @@ static BlockLayout *layoutblock(Arena *perm, Measure *m, Doc *d, i32 bi,
 
     Spacing sp = spacing(m);
     f32     x0 = blockindent(&sp, b);
-    f32     w0 = width - x0;
-    f32     mn = width<4*sp.em ? width : 4*sp.em;
-    w0 = w0<mn ? mn : w0;  // deep nesting overflows rather than vanishes
+    f32     w0 = blockroom(&sp, b, width);
 
     Wrap w = newwrap(perm, m, bl, d->pieces.data+b->piece0);
     w.x0    = x0;
@@ -439,9 +488,34 @@ static BlockLayout *layoutblock(Arena *perm, Measure *m, Doc *d, i32 bi,
         return bl;
     }
 
-    wrappieces(&w, 0, b->npiece);
-    if ((i32)bl->runs.len>w.run0 || !bl->lines.len) {
-        endline(&w);  // the last line, or an empty block's one line
+    ImgBox box = imagebox(m, d, bi, w0);
+    if (box.w>0 && box.h>0) {
+        // The image: its alt text's pieces, runs drawing nothing side by
+        // side across its box, on one line its height
+        f32 pw = box.w / (f32)(b->npiece>0 ? b->npiece : 1);
+        for (i32 i = 0; i < b->npiece; i++) {
+            Run r = {};
+            r.x     = x0 + pw*(f32)i;
+            r.w     = pw;
+            r.piece = i;
+            r.b1    = (i32)w.pieces[i].text.len;
+            r.flags = RUN_NODRAW;
+            bl->runs = push(perm, bl->runs, r);
+        }
+        Line l = {};
+        l.h    = box.h;
+        l.base = w.ascent;  // a list marker beside its top
+        l.nrun = (i32)bl->runs.len;
+        bl->lines = push(perm, bl->lines, l);
+        w.y = box.h;
+    } else {
+        wrappieces(&w, 0, b->npiece);
+        if ((i32)bl->runs.len>w.run0 || !bl->lines.len) {
+            endline(&w);  // the last line, or an empty block's one line
+        }
+        if (box.note) {
+            endline(&w);  // the note's, drawn by the image's code
+        }
     }
 
     f32 h = w.y;
@@ -709,6 +783,10 @@ static BlockLayout *getlayout(LayoutCache **cache, Arena *perm, Measure *m,
 {
     DocBlock *b    = &d->blocks[bi];
     u64    hash = b->type==DOC_CELL ? tableshape(d, bi).hash : b->hash;
+    if (b->type == DOC_IMAGE) {
+        Spacing sp = spacing(m);  // its box as layoutblock asks for it
+        hash ^= imagebox(m, d, bi, blockroom(&sp, b, width)).key * 1111111111111111111u;
+    }
     u64    key  = layoutkey(hash, width, scale);
     LayoutCache **slot = cache;
     for (u64 h = key; *slot; h <<= 2) {
@@ -748,7 +826,9 @@ struct MsgLayout {
 
 static f32 blockgap(Spacing *sp, DocBlock *prev, DocBlock *b)
 {
-    if (prev->type==DOC_PLAIN && b->type==DOC_PLAIN) {
+    if (b->cont) {
+        return sp->tight;  // past an image, in the text it split
+    } else if (prev->type==DOC_PLAIN && b->type==DOC_PLAIN) {
         return 0;
     } else if (prev->type==DOC_LINE && b->type==DOC_LINE) {
         return 0;  // so that a chunk's line k is its Placed k

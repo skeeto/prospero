@@ -1630,6 +1630,25 @@ def fs_cmd(t):
             st["stats"][0].get("size") == len(blob), f"fs.stat: {st}")
     x = c.call("fs.read", path="rel/x")
     t.check(x.get("ok") == 0 and "absolute" in x.get("err", ""), f"relative: {x}")
+    # With root, as the GUI reads a text's images (inline.cpp): read below
+    # it, but not outside it, nor through a link below it
+    inner = os.path.join(t.work, "inner")
+    os.makedirs(inner, exist_ok=True)
+    with open(os.path.join(inner, "in.bin"), "wb") as f:
+        f.write(b"inside")
+    r = c.call("fs.read", path=os.path.join(inner, "in.bin"), root=inner)
+    t.check(r.get("ok") == 1 and base64.b64decode(r.get("data", "")) == b"inside" and
+            r.get("rooted") == 1, f"below root: {r}")
+    r = c.call("fs.read", path=path, root=inner)
+    t.check(r.get("ok") == 0 and r.get("err") == "through a link out of its folder",
+            f"outside root: {r}")
+    if os.name != "nt":
+        os.symlink(t.work, os.path.join(inner, "up"))
+        r = c.call("fs.read", path=os.path.join(inner, "up", "fs.bin"), root=inner)
+        t.check(r.get("ok") == 0 and r.get("err") == "through a link out of its folder",
+                f"through a link below root: {r}")
+        r = c.call("fs.read", path=os.path.join(inner, "up", "fs.bin"))
+        t.check(r.get("ok") == 1, f"through a link, no root: {r.get('err')}")
     s.disconnect()
 
 

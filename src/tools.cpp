@@ -1283,7 +1283,8 @@ static Str tooljson(Arena *a, ToolEnv *te)
 // The system prompt's start. A session in a folder of its own (nofolder)
 // is told that its working directory is no project. One whose replies a
 // frontend shows (filelinks) is asked to link the files it mentions,
-// which the GUI opens in its Files pane (fileref), and, offered
+// which the GUI opens in its Files pane (fileref), told that an image so
+// linked shows inline (the GUI's inline.cpp), and, offered
 // read_terminal, to put commands the user must run in blocks its Run
 // button runs (term.run).
 static Str systemprompt(Arena *a, Str cwd, ToolEnv *te, b32 nofolder = 0,
@@ -1350,7 +1351,8 @@ static Str systemprompt(Arena *a, Str cwd, ToolEnv *te, b32 nofolder = 0,
             "mention of the same file can link just its line, as in "
             "[:88](src/engine.cpp:88). Use an absolute path outside the "
             "working directory, / between folders, and <...> around a path "
-            "with spaces.\n");
+            "with spaces. An image file in the working directory, linked as "
+            "![alt](path), shows inline.\n");
     }
     if (filelinks && tooloffered(te, TOOL_READTERM)) {
         // The GUI's Run button, on a code block tagged with its shell

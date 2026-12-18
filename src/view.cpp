@@ -112,6 +112,10 @@ enum : i32 {
     VIEW_MARK,     // a change to the session, one line: its label, then text
 };
 
+// The longest folder a view's images are from (viewimages), as the
+// image cache's paths are at most INLINE_PATHMAX
+enum : i32 { VIEW_IMGBASE = 1024 };
+
 // How tool rows fold ([ui] tools)
 enum : i32 {
     TOOLS_AUTO,  // by kind and outcome
@@ -608,6 +612,7 @@ struct ViewMsg {
     i32       layoutver;
     i32       layoutgen;
     f32       layoutw;
+    u32       layoutimg;  // the image boxes' count (Measure.imggen) then
 };
 
 struct Pos {
@@ -699,6 +704,15 @@ struct View {
     Str             title;
     Str             cwd;
     b32             nofolder;   // cwd is a folder of the session's own
+    // Where its images are (viewimages): on imghost, its paths Windows'
+    // (imgwin) or not, relative ones from imgbase, or with imgbaselen -1
+    // from each message's folder; with imgson 0 nowhere, their alt text
+    // shown. Kept here, as some views have no arena (filedocview).
+    b32             imgson;
+    b32             imgwin;
+    u64             imghost;
+    i32             imgbaselen;
+    u8              imgbase[VIEW_IMGBASE];
     Str             model;
     Str             endpoint;
     Str             shell;      // the shell commands run in, by name
@@ -2535,6 +2549,45 @@ static Str msgcwd(View *v, i32 i)
         before = v->msgs[i].turn <= v->forkturn;
     }
     return before ? v->movedfrom : v->cwd;
+}
+
+// Where view v's images are (ImgWhere): on host, its paths Windows'
+// (win) or not, relative ones from base, else (null) from each
+// message's folder (msgcwd); with on 0, or a base past VIEW_IMGBASE,
+// nowhere, their alt text shown. Its owner keeps it current, each
+// frame. A change lays out every message again.
+static void viewimages(View *v, b32 on, u64 host, b32 win, Str base)
+{
+    on = on && base.len<=VIEW_IMGBASE;
+    i32 n   = !on ? 0 : base.data ? (i32)base.len : -1;
+    Str was = {v->imgbase, v->imgbaselen>0 ? v->imgbaselen : 0};
+    if (v->imgson==on && (!on || (v->imghost==host && v->imgwin==win &&
+            v->imgbaselen==n && was==base))) {
+        return;
+    }
+    v->imgson     = on;
+    v->imghost    = on ? host : 0;
+    v->imgwin     = on && win;
+    v->imgbaselen = n;
+    if (n > 0) {
+        __builtin_memcpy(v->imgbase, base.data, (uz)n);
+    }
+    for (iz i = 0; i < v->msgs.len; i++) {
+        v->msgs[i].layoutw = -1;
+    }
+}
+
+// Where message i's images are, for its layout, else null for nowhere.
+static ImgWhere *msgimages(View *v, i32 i, ImgWhere *w)
+{
+    if (!v->imgson) {
+        return 0;
+    }
+    w->host = v->imghost;
+    w->win  = v->imgwin;
+    w->base = v->imgbaselen<0 ? msgcwd(v, i) : Str{v->imgbase, v->imgbaselen};
+    // No folder, or none on its host, as a container's /work on Windows
+    return w->base.len && pathroot(w->base, w->win)>0 ? w : 0;
 }
 
 // A markdown code span holding s, whatever backticks it has.
@@ -4618,21 +4671,26 @@ static MsgLayout *msglayout(View *v, i32 i, Measure *ms, f32 width, f32 scale)
         m->tline     = !m->tline;  // the foot it is laid out with (msgfoot)
         v->topsdirty = 1;
     }
+    b32 imgs = m->doc && m->docgen==c->gen && m->doc->images.len;  // as last laid out
     if (m->layoutver!=m->ver || m->layoutgen!=c->gen || m->layoutw!=width ||
-            !m->measured) {
+            !m->measured || (imgs && m->layoutimg!=ms->imggen)) {
         if ((m->collapsed && !m->peek) || msghidden(v, m) ||
                 (m->role==VIEW_ASK && !m->text.len)) {
             // An ask with no text (questions, which their form shows)
             m->layout = {};
             m->layout.width = width;
         } else {
-            Doc *d = msgdoc(v, i);
-            m->layout = layoutmsg(&c->lcache, &c->arena, ms, d, width, scale);
+            Doc     *d  = msgdoc(v, i);
+            ImgWhere at = {};
+            Measure  mm = *ms;
+            mm.at     = msgimages(v, i, &at);
+            m->layout = layoutmsg(&c->lcache, &c->arena, &mm, d, width, scale);
             v->laidout++;
         }
         m->layoutver = m->ver;
         m->layoutgen = c->gen;
         m->layoutw   = width;
+        m->layoutimg = ms->imggen;
         f32 h   = m->layout.h;
         f32 win = peekwin(v, m);
         h = m->collapsed && h>win ? win : h;
@@ -5070,6 +5128,8 @@ static Str blocksep(DocBlock *prev, DocBlock *b)
 {
     if (prev->type==DOC_CELL && b->type==DOC_CELL && prev->table==b->table) {
         return prev->row==b->row ? Str("\t") : Str("\n");
+    } else if (b->cont) {
+        return "\n";  // past an image, in the text it split
     } else if (b->type==DOC_PLAIN && (prev->type==DOC_PLAIN || prev->type==DOC_CODE)) {
         return "\n";  // lines of output, the first under its command
     } else if (b->type==DOC_ITEM && (prev->type==DOC_ITEM || prev->depth)) {

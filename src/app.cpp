@@ -1346,6 +1346,145 @@ struct Images {
     i64       decodeus;
 };
 
+// Inline images (inline.cpp): an image file a text links as
+// ![alt](path), drawn in it (doc.cpp's DOC_IMAGE), sized as a browser
+// sizes it (image.cpp's imgfit). Each is an entry, by host and path,
+// held while there is room, the least recently drawn let go.
+enum : i32 {
+    INLINE_SLOTS   = 96,    // images held
+    INLINE_DIMS    = 256,   // sizes remembered past their images
+    INLINE_ALLOWED = 64,    // images outside their folders shown on a click
+    INLINE_JOBS    = sizeof(void *)==8 ? 2 : 1,  // reads and decodes at once
+    INLINE_PATHMAX = 1024,  // bytes of a path
+    INLINE_ERRMAX  = 160,
+    INLINE_SEEN    = 16,    // image blocks drawn, remembered for the checklist
+    IMG_INLINEH    = 600,   // an image's height at most, units at 100%
+};
+
+enum : iz {
+    INLINE_BUDGET = sizeof(void *)==8 ? (iz)128<<20 : (iz)32<<20,  // files and textures
+    INLINE_MEM    = (iz)1 << 20,  // the hook's scratch, for resolving paths
+};
+
+enum : u8 {
+    INL_FREE,
+    INL_NEW,     // to read, read while id is set
+    INL_READY,   // drawn: its texture made, maybe made again (id set)
+    INL_FAILED,  // err says why; tried again once marked stale
+    INL_ASK,     // its read met a link out of its folder: shown on a click
+};
+
+// The box an inline image's texture is made for: units a pixel at its
+// density 1 (the window's scale and zoom), device pixels a unit, and its
+// room. unit 0 for none.
+struct InlineRoom {
+    f32 unit;
+    f32 fb;
+    f32 maxw;
+    f32 maxh;
+};
+
+// A read and decode on the window's pool (GFS_IMAGE): at the start of
+// its Region, filled in before the job is put, then by its worker.
+struct GfsImage {
+    // In
+    b32        read;     // read the file, the job's path, else data holds it
+    b32        again;    // data is a copy of the window's bytes, made again
+    Str        name;     // its path, for its density's name (imagedensity)
+    iz         rootlen;  // links refused below its first rootlen bytes, -1 none
+    b32        check;    // read only if it changed (filechanged) since:
+    i64        size;
+    i64        mtime;
+    i64        readat;
+    InlineRoom room;     // the texture fit to it
+    u8        *buf;      // where its bytes are read, max at most
+    iz         max;
+    Str        data;     // its bytes, given or as read
+    Arena      work;     // the rest of its Region, the decoder's
+    // Out
+    b32        same;     // checked, and not changed: nothing read
+    b32        link;     // through a link below its folder: not read
+    i32        w, h;     // the image's pixels
+    f32        d;        // and density
+    u8        *rgba;     // the texture's pixels, tw by th
+    i32        tw, th;
+    i64        osize;    // the file as read: size, mtime, and when
+    i64        omtime;
+    i64        oreadat;
+    Str        err;      // why it was not read or decoded, else null
+};
+
+struct InlineImg {
+    u64        key;      // inlinekey of host and path
+    u64        host;     // uid, 0 for this computer
+    u8         path[INLINE_PATHMAX];
+    i32        pathlen;
+    iz         rootlen;  // its folder's bytes: links below refused; -1 none
+    u8         state;    // INL_*
+    b32        stale;    // may have changed: checked once wanted, FILES_GAP apart
+    i64        checked;  // epoch ms of its last read or check
+    i64        used;     // the frame it was last wanted (laid out or drawn)
+    i32        w, h;     // the image, once known
+    f32        d;
+    Region    *raw;      // its file's bytes, to make its texture again and copy
+    Str        data;     // in raw
+    i64        size;     // the file as read, readat on its host's clock
+    i64        mtime;
+    i64        readat;
+    GuiTex    *tex;
+    i32        tw, th;   // the texture's pixels
+    InlineRoom room;     // the largest box drawn this frame
+    u8         err[INLINE_ERRMAX];
+    i32        errlen;
+    // In flight while r is set: a job here, or there fs.read's parts and
+    // then a job on the window's pool (pooled)
+    i64        id;       // the job, or the part asked for, else 0
+    b32        pooled;
+    b32        check;    // a check: the read stops if it has not changed
+    Region    *r;        // the job's, its GfsImage at the start
+    GfsImage  *job;
+    i64        off;      // bytes come from there
+    i64        ts;       // its first part's time, on its host's clock
+    i32        again;    // restarts as it changed
+    i32        lost;     // replies lost, asked again
+};
+
+// An image's size, kept past its entry, so that a text laid out again
+// keeps its height while the image is read again.
+struct InlineDim {
+    u64 key;
+    i32 w, h;
+    f32 d;
+};
+
+// An image block drawn, for the checklist (--drive): what it showed,
+// its box, and the room it was drawn in.
+struct InlineSeen {
+    u64        src;      // its source as written, hashed (inlinekey)
+    i64        frame;
+    i32        kind;     // inline.cpp's InlineShow kind
+    u64        key;      // its entry's, else 0
+    f32        bw, bh;   // its box
+    InlineRoom room;
+};
+
+struct Inlines {
+    InlineImg  imgs[INLINE_SLOTS];
+    InlineDim  dims[INLINE_DIMS];
+    i32        ndims;    // the next to replace, round
+    u64        allowed[INLINE_ALLOWED];  // keys shown on a click, round
+    i32        nallowed;
+    i32        jobs;     // reads and decodes in flight
+    iz         bytes;    // held: files and textures
+    Region    *r;        // the hook's scratch (INLINE_MEM)
+    f32        fb;       // device pixels a unit, as of the last frame
+    b32        missed;   // a text laid out an image as alt text, no slot
+    i64        loads;    // textures made, for the checklist
+    i64        drawn;    // images drawn, likewise
+    InlineSeen seen[INLINE_SEEN];  // likewise, by source, round
+    i32        nseen;
+};
+
 // An export of a session: Markdown made from its view, or its log as
 // it is, events.jsonl, read here or through its host (file, in base64
 // parts). A session not viewed here is opened first. Saved where the
@@ -1451,6 +1590,7 @@ enum : i32 {  // the window's file jobs (FsPut.kind, files.cpp's guifs)
     GFS_LINKS,     // inline code's paths, each with its rootlen (codelinksflush)
     GFS_LIST,      // a folder's entries, for a path typed (dirget)
     GFS_WALK,      // the '@' index's walk (mention.cpp, filewalkrun)
+    GFS_IMAGE,     // an inline image's read and decode (inline.cpp, inlinerun)
 };
 
 // A read on the window's pool (GFS_FILE): where its worker
@@ -2034,6 +2174,7 @@ struct Gui {
                                          // '|' joined, for CHK_SPELL
     CodeLinks          codelinks;  // inline code's files, found or not
     Images             img;        // screenshots
+    Inlines            inl;        // images in text (inline.cpp)
     b32                outopen;
     b32                outfocus;   // brought to the front next frame
 
@@ -7795,6 +7936,7 @@ static Str  filefindwhy(Gui *);
 static Str  fileaskwhy(Gui *);
 static void fileanswer(Gui *, Str);
 static void onfsread(Gui *, Arena, Json *, b32, Str, i64);
+static b32  inlinereply(Gui *, Arena, i64, Json *, b32, Str, i64);
 static void onfsstat(Gui *, Arena, Json *, b32, Str);
 static void onfswatch(Gui *, i64, Json *, b32, Str);
 static b32  codelinkreply(Gui *, i64, Json *, b32);
@@ -7966,6 +8108,8 @@ static void onreply(Gui *g, GuiHost *h, Arena scratch, EvRec *r, Str line)
     case CMD_FSREAD:
         if (id && id==g->ffetch.id) {
             onfsread(g, scratch, j, ok, err, r->ts);
+        } else {
+            inlinereply(g, scratch, id, j, ok, err, r->ts);  // an inline image's
         }
         return;
 
@@ -13896,11 +14040,19 @@ static void setzoom(Gui *, f32);
 static void zoomby(Gui *, i32);
 static void setpane(Gui *, i32, b32);
 
+static void   inlinelocal(Gui *, FsJob *, b32, Str);
+static void   inlinestale(Gui *, u64, i64);
+static void   inlineagain(Gui *, GuiHost *);
+static void   inlinehostend(Gui *, GuiHost *);
+static void   inlinepump(Gui *);
+static ImgBox inlinebox(void *, ImgWhere *, Str, f32);
+
 #include "ime.cpp"
 #include "ui.cpp"
 #include "term.cpp"
 #include "files.cpp"
 #include "navgui.cpp"  // after files.cpp and term.cpp: FileTab, TermTab
+#include "inline.cpp"  // after files.cpp and navgui.cpp: guifsput, navjump
 #include "a11y_imgui.cpp"
 #include "builtin.cpp"
 
@@ -15648,6 +15800,7 @@ static void gui_frame(Gui *g)
     dockwindows(g);
     drawdragover(g);  // over all of it, its places drawn now (dragplace)
     codelinksflush(g);  // what inline code drawn asks, here and of other hosts
+    inlinepump(g);      // and what images drawn need
     guifstick(g);       // and the deadlines of jobs put while drawing
     i64 t2 = os_ticks(g->os);
     ImGui::Render();
@@ -16569,6 +16722,12 @@ enum : i32 {
     CHK_CLIPIMAGE,    // since the last, an image was copied, a PNG dx by
                       // dy pixels, or the Screenshot window's size if 0
     CHK_IMGQUIET,
+    CHK_INLINE,       // the inline image whose source is text, as written
+                      // ("SRC", or "SRC dN" of density N), drawn lately: dx
+                      // by dy pixels, its texture fit to the box drawn
+    CHK_INLINENOTE,   // text "SRC|NOTE": that image drawn lately, a note
+                      // under its alt text starting NOTE
+    CHK_INLINEQUIET,  // no frames while idle, inline images shown
     CHK_THINKFOLD,
     CHK_THINKGREW,
     CHK_THINKQUIET,
@@ -17052,6 +17211,9 @@ static Str chknames[] = {
     "Fit made the screenshot as wide or as tall as its window",
     "Copy image put the image on the clipboard, a PNG of its own size",
     "no frames while screenshots show, once loaded",
+    "an inline image drawn at its size, its texture fit to its box",
+    "an inline image not shown says why",
+    "no frames while inline images show, once loaded",
     "reasoning streams folded to one header with its count and clock",
     "the folded header's count grew as it streamed",
     "a pause in reasoning drew its clock each second, and little more",
@@ -17369,6 +17531,8 @@ enum : i32 {
     W_FILE,       // the file named by text exists in --cwd
     W_REFRESHED,  // a config.get {refresh} was answered
     W_THUMBS,     // the session shown's thumbnails came, and drew
+    W_INLINE,     // the inline images drawn lately are read, checked, and
+                  // their textures made for the boxes they were drawn in
     W_SHOT,       // the Screenshot window's image came, or failed
     W_THINKING,   // the session shown streams reasoning
     W_THINKSTALL, // and has had none for a while
@@ -17451,7 +17615,7 @@ static Str waitnames[] = {
     "the conversation's rewind", "a compaction", "the endpoint's line", "streaming", "the window to go",
     "the window to come back", "a background host", "the remote host",
     "the link to drop", "the remote to close", "the output", "a file",
-    "the includes", "the thumbnails", "the screenshot", "reasoning",
+    "the includes", "the thumbnails", "the inline images", "the screenshot", "reasoning",
     "a pause in reasoning", "a tool to end", "turns", "the editor", "the plan to be read again", "a note",
     "a change to the session", "a compaction card",
     "a named item", "a launch to hand off", "the import", "the export",
@@ -20471,6 +20635,81 @@ static DriveOp m3ops[] = {
     {OP_WAIT, W_FILEREADY, 0, 0, 5000, ""},
     {OP_CHECK, CHK_FILENOTE, 0, 0, 0, "Not an image it can show: "},
     {OP_SHOT, 0, 0, 0, 300, "files-badimage"},
+    // Images a message links show inline (inline.cpp), sized as a
+    // browser sizes them: denser ones (@2x, a PNG's pHYs) pixel for
+    // pixel, one too wide fit to the column and shrunk; one outside the
+    // folder waits for Show; an SVG and a missing one say why
+    {OP_MOVE, T_TRANSCRIPT, 0, 0, 100, ""},
+    {OP_PROMPT, 0, 0, 0, 1500, "Show the images."},
+    {OP_WAIT, W_IDLE, 0, 0, 10000, ""},
+    {OP_WAIT, W_INLINE, 0, 0, 10000, ""},
+    {OP_CHECK, CHK_INLINE, 40, 30, 0, "files/pixels.png"},
+    {OP_CHECK, CHK_INLINE, 40, 30, 0, "files/pixels@2x.png d2"},
+    {OP_CHECK, CHK_INLINE, 80, 60, 0, "files/dense.png d2"},
+    {OP_CHECK, CHK_INLINE, 40, 30, 0, "files/swap.png"},
+    {OP_CHECK, CHK_INLINE, 1600, 90, 0, "files/wide.png"},
+    {OP_CHECK, CHK_INLINENOTE, 0, 0, 0, "../outside.png|Image outside the working folder"},
+    {OP_CHECK, CHK_INLINENOTE, 0, 0, 0, "files/shape.svg|An SVG image"},
+    {OP_CHECK, CHK_INLINENOTE, 0, 0, 0, "files/missing.png|Cannot show the image: "},
+    {OP_SHOT, 0, 0, 0, 300, "inline"},
+    {OP_MOVE, T_EMPTY, 0, 0, 1000, ""},
+    {OP_MARK, 0, 0, 0, 2500, ""},
+    {OP_CHECK, CHK_INLINEQUIET, 0, 0, 0, ""},
+    // Zoomed out and back, those shrunk made again for their boxes
+    {OP_MOVE, T_TRANSCRIPT, 0, 0, 100, ""},
+    {OP_KEYDOWN, 0, GKEY_CMD, KEY_CMD, 50, ""},
+    {OP_KEYDOWN, 0, GKEY_MINUS, KEY_CMD, 50, ""},
+    {OP_KEYUP, 0, GKEY_MINUS, KEY_CMD, 50, ""},
+    {OP_KEYUP, 0, GKEY_CMD, 0, 500, ""},
+    {OP_CHECK, CHK_ZOOM, 0, 0, 0, "90"},
+    {OP_WAIT, W_INLINE, 0, 0, 10000, ""},
+    {OP_CHECK, CHK_INLINE, 40, 30, 0, "files/pixels.png"},
+    {OP_CHECK, CHK_INLINE, 80, 60, 0, "files/dense.png d2"},
+    {OP_CHECK, CHK_INLINE, 1600, 90, 0, "files/wide.png"},
+    {OP_KEYDOWN, 0, GKEY_CMD, KEY_CMD, 50, ""},
+    {OP_KEYDOWN, 0, GKEY_EQUAL, KEY_CMD, 50, ""},
+    {OP_KEYUP, 0, GKEY_EQUAL, KEY_CMD, 50, ""},
+    {OP_KEYUP, 0, GKEY_CMD, 0, 500, ""},
+    {OP_CHECK, CHK_ZOOM, 0, 0, 0, "100"},
+    {OP_WAIT, W_INLINE, 0, 0, 10000, ""},
+    {OP_CHECK, CHK_INLINE, 40, 30, 0, "files/pixels.png"},
+    {OP_CHECK, CHK_INLINE, 80, 60, 0, "files/dense.png d2"},
+    // Show, by one outside the folder, loads it
+    {OP_MOVE, T_NAMED, 0, 0, 300, "inline show ../outside.png"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_WAIT, W_INLINE, 0, 0, 10000, ""},
+    {OP_CHECK, CHK_INLINE, 30, 30, 0, "../outside.png"},
+    // Its menu copies the image, and its path; a click opens it in Files
+    {OP_CLIPTEXT, 0, 0, 0, 100, "not an image"},
+    {OP_MOVE, T_NAMED, 0, 0, 300, "inline files/pixels.png"},
+    {OP_RDOWN, 0, 0, 0, 60, ""},
+    {OP_RUP, 0, 0, 0, 500, ""},
+    {OP_MOVE, T_NAMED, 0, 0, 300, "Copy image"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_CLIPIMAGE, 40, 30, 0, ""},
+    {OP_CLIPBACK, 0, 0, 0, 100, ""},
+    {OP_MOVE, T_NAMED, 0, 0, 300, "inline files/pixels.png"},
+    {OP_RDOWN, 0, 0, 0, 60, ""},
+    {OP_RUP, 0, 0, 0, 500, ""},
+    {OP_MOVE, T_NAMED, 0, 0, 300, "Copy path"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_CLIPEND, 0, 0, 0, "/files/pixels.png"},
+    {OP_MOVE, T_NAMED, 0, 0, 300, "inline files/dense.png"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_WAIT, W_FILEREADY, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_FILEPATH, 0, 0, 0, "/files/dense.png"},
+    {OP_CHECK, CHK_FILEIMAGE, 80, 60, 0, "fit"},
+    // Swapped by a tool for an image of another size: shown anew, in
+    // the answer before and in this one
+    {OP_PROMPT, 0, 0, 0, 1500, "Swap the image."},
+    {OP_WAIT, W_IDLE, 0, 0, 10000, ""},
+    {OP_WAIT, W_INLINE, 0, 0, 10000, ""},
+    {OP_CHECK, CHK_INLINE, 60, 20, 0, "files/swap.png"},
+    {OP_SHOT, 0, 0, 0, 300, "inline-swapped"},
     // A file here on a file system that stops responding (a test hook
     // stalls its path on the window's file workers): a slow one says
     // "Reading..." and opens; a dead one says so once its worker is
@@ -22639,6 +22878,12 @@ static DriveOp remoteops[] = {
     // refused; a link to a file there, and to one not there
     REMOTEFILES(OP_TEXTRCWD, "", "/hello.txt", "/nope.txt"),
     {OP_SHOT, 0, 0, 0, 300, "remote-files"},
+    // An image its answer links, read there (fs.read, its folder the
+    // root no link below may leave), shown inline
+    {OP_PROMPT, 0, 0, 0, 100, "Show the far image."},
+    {OP_WAIT, W_IDLE, 0, 0, 30000, ""},
+    {OP_WAIT, W_INLINE, 0, 0, 20000, ""},
+    {OP_CHECK, CHK_INLINE, 40, 30, 0, "pixels.png"},
     // Open in editor there: a Terminal tab of its session, where its
     // engine runs the editor its login shell's $VISUAL names (gui.py's
     // fake mg, which far's own .profile sets, here only); once it saves
@@ -27471,6 +27716,15 @@ static DriveOp a11yops[] = {
     {OP_A11Y, 0, 0, 0, 0, "ns attr AXExpanded 0 AXDisclosureTriangle shell: sleep 3"},
 #endif
 
+    // An image a message shows inline (inline.cpp), named by its alt text
+    {OP_PROMPT, 0, 0, 0, 100, "Show the images."},
+    {OP_WAIT, W_IDLE, 0, 0, 10000, ""},
+    {OP_WAIT, W_INLINE, 0, 0, 10000, ""},
+    {OP_A11Y, 0, 0, 0, 0, "has image A test pattern"},
+#ifdef __APPLE__
+    {OP_A11Y, 0, 0, 0, 0, "ns has AXImage A test pattern"},
+#endif
+
     // A combo, Settings' pages while it is narrow: pressed, it opens on
     // its choices, the page shown selected
     SHOWPANE("Settings"),
@@ -29158,10 +29412,149 @@ static b32 checkcfgval(Gui *g, Str text)
     return 0;
 }
 
+// The inline image whose source is src, as written, drawn in the last
+// few frames, else null.
+static InlineSeen *driveseen(Gui *g, Str src)
+{
+    u64 h = inlinekey(0, src);
+    for (i32 i = 0; i < INLINE_SEEN; i++) {
+        InlineSeen *s = &g->inl.seen[i];
+        if (s->src==h && s->frame>=g->total.frames-3) {
+            return s;
+        }
+    }
+    return 0;
+}
+
+static InlineImg *driveinlineimg(Gui *g, InlineSeen *s)
+{
+    for (i32 i = 0; s && s->key && i < INLINE_SLOTS; i++) {
+        InlineImg *e = &g->inl.imgs[i];
+        if (e->state && e->key==s->key) {
+            return e;
+        }
+    }
+    return 0;
+}
+
+static ImgFit driveinlinefit(InlineImg *e, InlineSeen *s)
+{
+    InlineRoom *r = &s->room;
+    return imgfit(e->w, e->h, e->d, r->unit, r->fb, r->maxw, r->maxh, IMG_TEXMAX);
+}
+
+// W_INLINE: each image drawn lately with an entry is read, or failed,
+// or waits for Show; not stale; and drawn as a box, its texture made
+// for it.
+static b32 driveinlinedone(Gui *g)
+{
+    if (g->inl.jobs) {
+        return 0;
+    }
+    for (i32 i = 0; i < INLINE_SEEN; i++) {
+        InlineSeen *s = &g->inl.seen[i];
+        InlineImg  *e = s->src && s->frame>=g->total.frames-3 ? driveinlineimg(g, s) : 0;
+        if (!e) {
+            continue;
+        } else if (e->state==INL_NEW || e->stale || e->r) {
+            return 0;
+        } else if (e->state==INL_READY && s->kind==INLS_BOX) {
+            ImgFit f = driveinlinefit(e, s);
+            if (f.tw!=e->tw || f.th!=e->th) {
+                return 0;
+            }
+        }
+    }
+    return 1;
+}
+
+static b32 driveinlinecheck(Gui *g, i32 chk)
+{
+    DriveOp *op = &g->ops[g->drivepc-1];
+    Arena    a  = g->frame;
+    Buf      b(&a, 1024);
+    b32      ok = 0;
+    switch (chk) {
+    case CHK_INLINE: {
+        Cut c   = cut(op->text, ' ');
+        i32 d   = 0;
+        for (iz i = 1; c.ok && i < c.tail.len; i++) {
+            d = d*10 + c.tail[i] - '0';
+        }
+        d = d ? d : 1;
+        InlineSeen *s = driveseen(g, c.head);
+        InlineImg  *e = driveinlineimg(g, s);
+        print(&b, "drive: the inline image ");
+        print(&b, c.head);
+        if (!s) {
+            print(&b, " was not drawn");
+            break;
+        } else if (s->kind!=INLS_BOX || !e) {
+            print(&b, " drew no box: ");
+            print(&b, (i64)s->kind);
+            break;
+        }
+        ImgFit f = driveinlinefit(e, s);
+        print(&b, " is ");
+        print(&b, (i64)e->w);
+        putbyte(&b, 'x');
+        print(&b, (i64)e->h);
+        print(&b, " at ");
+        printfloat(&b, e->d, 2);
+        print(&b, "x, drawn at ");
+        printfloat(&b, s->bw, 2);
+        putbyte(&b, 'x');
+        printfloat(&b, s->bh, 2);
+        print(&b, " in ");
+        printfloat(&b, s->room.maxw, 2);
+        putbyte(&b, 'x');
+        printfloat(&b, s->room.maxh, 2);
+        print(&b, " (");
+        printfloat(&b, s->room.unit, 3);
+        print(&b, " a pixel, ");
+        printfloat(&b, s->room.fb, 2);
+        print(&b, " device pixels a unit), its texture ");
+        print(&b, (i64)e->tw);
+        putbyte(&b, 'x');
+        print(&b, (i64)e->th);
+        if (f.tw!=e->tw || f.th!=e->th || f.w!=s->bw || f.h!=s->bh) {
+            print(&b, ", not ");
+            printfloat(&b, f.w, 2);
+            putbyte(&b, 'x');
+            printfloat(&b, f.h, 2);
+            print(&b, " and ");
+            print(&b, (i64)f.tw);
+            putbyte(&b, 'x');
+            print(&b, (i64)f.th);
+        }
+        ok = e->state==INL_READY && e->tex && e->w==(i32)op->dx && e->h==(i32)op->dy &&
+             e->d==(f32)d && f.tw==e->tw && f.th==e->th && f.w==s->bw && f.h==s->bh;
+    } break;
+    case CHK_INLINENOTE: {
+        Cut         c = cut(op->text, '|');
+        InlineSeen *s = driveseen(g, c.head);
+        InlineShow  sh = {};
+        sh.kind = s ? s->kind : INLS_TEXT;
+        sh.e    = driveinlineimg(g, s);
+        Str note = sh.kind!=INLS_FAILED || sh.e ? inlinenote(&a, &sh) : Str{};
+        print(&b, "drive: the inline image ");
+        print(&b, c.head);
+        print(&b, s ? Str(" says \"") : Str(" was not drawn"));
+        print(&b, s ? note : Str{});
+        print(&b, s ? Str("\"") : Str{});
+        ok = s && note.len && startswith(note, c.tail);
+    } break;
+    }
+    guilog(g, finish(&b));
+    return ok;
+}
+
 static b32 drivewaitdone(Gui *g)
 {
     View *v = g->view;
     switch (g->drivewait) {
+    case W_INLINE:
+        return driveinlinedone(g);
     case W_THUMBS: {
         ImgCount n = imgcount(g);
         return g->sess && !n.waiting && n.ready+n.failed>0 && g->thumbsdrawn>0;
@@ -32077,6 +32470,12 @@ static b32 drivecheck(Gui *g, i32 chk)
     case CHK_FILEFIND:
     case CHK_FILESPOT:
         return drivefilecheck(g, chk);
+    case CHK_INLINE:
+    case CHK_INLINENOTE:
+        return driveinlinecheck(g, chk);
+    case CHK_INLINEQUIET:
+        return drivequiet(g, g->frame, "with inline images shown",
+                          2 + 3*(g->saves - g->marksaves));
     case CHK_TERMQUIET:
         // A file opened before (an editor's) saves the layout up to 5 s
         // later: a save's frame, and a probe after
@@ -34275,6 +34674,8 @@ static void loadfonts(Gui *g)
     g->measure.advance = fontadvance;
     g->measure.font    = fontmetrics;
     g->measure.ctx     = f;
+    g->measure.image   = inlinebox;
+    g->measure.imgctx  = g;
 }
 
 static i64 optint(Str *args, i32 nargs, i32 *i)

@@ -1269,6 +1269,8 @@ static void drawkbd(Gui *g, ImDrawList *dl, f32 x0, f32 x1, f32 ly, f32 lh, f32 
 // null for nowhere) is drawn as a link.
 static void namedrect(Gui *, Str, ImVec2, ImVec2);
 static b32  codelinkdrawn(Gui *, Arena, LinkFrom *, Str);
+static void drawinline(Gui *, Arena, ImDrawList *, ImDrawListSplitter *, GuiSession *,
+                       ImgWhere *, Doc *, i32, Placed *, ImVec2, Range, f32, b32);
 
 static void drawblock(Gui *g, Arena scratch, ImDrawList *dl, ImDrawListSplitter *sp,
                       Doc *d, i32 msg, Placed *p, ImVec2 origin, Range sel,
@@ -5071,12 +5073,18 @@ static void drawmsgtext(Gui *g, Arena scratch, ImDrawList *dl, ImDrawListSplitte
             from = ta->from;
         }
     }
+    ImgWhere    where = {};
+    ImgWhere   *at    = d->images.len ? msgimages(v, i, &where) : 0;
+    GuiSession *s     = ta->permsg ? g->sess : ta->from ? ta->from->s : 0;
     for (iz k = k0; k < ml->blocks.len; k++) {
         Placed *pl = &ml->blocks[k];
         if (origin.y+pl->y > bot) {
             break;
         }
         drawblock(g, scratch, dl, sp, d, i, pl, origin, sel, mk, top, bot, alpha, from);
+        if (at && d->blocks[pl->block].type==DOC_IMAGE) {
+            drawinline(g, scratch, dl, sp, s, at, d, i, pl, origin, sel, alpha, 0);
+        }
     }
     if (v->msgs[i].lines) {
         return;  // no code blocks, no Copy buttons
@@ -5121,6 +5129,11 @@ static f32 drawtail(Gui *g, Arena scratch, ImDrawList *dl, ImDrawListSplitter *s
             break;
         } else if (y+pl->bl->h >= c0) {
             drawblock(g, scratch, dl, sp, d, i, pl, origin, none, &mk, c0, c1, alpha, 0);
+            if (d->blocks[pl->block].type == DOC_IMAGE) {
+                ImgWhere where = {};
+                ImgWhere *at   = msgimages(ta->v, i, &where);
+                drawinline(g, scratch, dl, sp, 0, at, d, i, pl, origin, none, alpha, 1);
+            }
         }
     }
     sp->SetCurrentChannel(dl, CH_TEXT);
@@ -5721,6 +5734,8 @@ static Str drawdoc(Gui *g, Arena scratch, DocView *d, char const *id, Str name, 
     ImVec2      avail = ImGui::GetContentRegionAvail();
     f32         pad   = 4*sc;
     f32         width = fit>0 ? fit - 2*pad : avail.x - st.ScrollbarSize - 2*pad;
+    // Its images, where its links to files are, if anywhere
+    viewimages(v, d->from.opens && d->from.base.len, d->from.host, d->from.win, d->from.base);
     width = (f32)(i32)(width<50*sc ? 50*sc : width);
     FontMetrics fm    = fontmetrics(&g->fonts, 0);
     f32         charw = fontadvance(&g->fonts, 0, 'n');
@@ -6742,6 +6757,12 @@ static void drawtranscript(Gui *g)
     }
     if (g->findopen && ImGui::Shortcut(ImGuiMod_Shift | ImGuiKey_F3)) {
         gui_find_next(g, -1);
+    }
+
+    // Its images, each message's from its own folder, on its host
+    if (g->sess) {
+        GuiHost *h = g->sess->host;
+        viewimages(v, 1, h->kind==GH_REMOTE ? h->uid : 0, hostwin(h), {});
     }
 
     // Layout comes first, before the child window begins, so that its

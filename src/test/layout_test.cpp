@@ -91,6 +91,86 @@ static Str msgshow(Arena *a, Str src, f32 width)
     return finish(&b);
 }
 
+// An image cache for tests: big.png is 300 by 200 units, fit to the
+// width; load.png is not known yet; bad.png is not shown, with a note.
+// The int at ctx, if any, doubles big.png's size, a change of state.
+static ImgBox fakeimage(void *ctx, ImgWhere *, Str src, f32 width)
+{
+    ImgBox r    = {};
+    i32    big  = ctx ? *(i32 *)ctx : 0;
+    if (src == "big.png") {
+        f32 w = big ? 600.0f : 300.0f;
+        r.w   = w<width ? w : width;
+        r.h   = r.w * 2 / 3;
+        r.key = big ? 11 : 1;
+    } else if (src == "bad.png") {
+        r.note = 1;
+        r.key  = 3;
+    } else {
+        r.key = 2;
+    }
+    return r;
+}
+
+static Str imgmsgshow(Arena *a, Str src, f32 width, b32 hook)
+{
+    Measure      m     = fixedmeasure();
+    ImgWhere     where = {};
+    LayoutCache *cache = 0;
+    if (hook) {
+        m.image = fakeimage;
+        m.at    = &where;
+    }
+    Doc      *d  = parsedoc(a, src, 0);
+    MsgLayout ml = layoutmsg(&cache, a, &m, d, width, 1);
+    Buf       b(a, 256);
+    for (iz i = 0; i < ml.blocks.len; i++) {
+        if (i) print(&b, "| ");
+        print(&b, layoutshow(a, d, &ml.blocks[i]));
+    }
+    print(&b, "h=");
+    print(&b, (i64)ml.h);
+    return finish(&b);
+}
+
+static void test_layoutimage(Test *t)
+{
+    Arena perm = t->perm;
+    Arena *a   = &perm;
+
+    // An image's box is one line of runs drawing nothing, its alt
+    // text's; until known, its alt text; not shown, a note's line under
+    expect(t, "layout.image", imgmsgshow(a, "![a b](big.png)", 400, 1), "0:0[/] h=200");
+    expect(t, "layout.imagefit", imgmsgshow(a, "![a](big.png)", 150, 1), "0:0[/] h=100");
+    expect(t, "layout.imageruns", imgmsgshow(a, "![a *b*](big.png)", 400, 1),
+           "0:0[/]150[/] h=200");
+    expect(t, "layout.imageload", imgmsgshow(a, "![alt](load.png)", 400, 1), "0:0[alt] h=20");
+    expect(t, "layout.imagenote", imgmsgshow(a, "![alt](bad.png)", 400, 1), "0:0[alt] 20: h=40");
+    expect(t, "layout.imagenohook", imgmsgshow(a, "![a](big.png)", 400, 0), "0:0[a] h=20");
+    // The text it splits goes on past it with a small gap, 0.15 em
+    expect(t, "layout.imagetext", imgmsgshow(a, "x ![a](big.png) y", 400, 1),
+           "0:0[x ] | 23:0[/] | 226:0[ y] h=246");
+    expect(t, "layout.imageitem", imgmsgshow(a, "- ![a](big.png)", 200, 1), "0:32[/] h=112");
+
+    // The box's state is the layout's key: a change lays it out again
+    {
+        i32          big   = 0;
+        Measure      m     = fixedmeasure();
+        ImgWhere     where = {};
+        LayoutCache *cache = 0;
+        m.image  = fakeimage;
+        m.imgctx = &big;
+        m.at     = &where;
+        Doc      *d  = parsedoc(a, "![a](big.png)", 0);
+        MsgLayout l0 = layoutmsg(&cache, a, &m, d, 1000, 1);
+        MsgLayout l1 = layoutmsg(&cache, a, &m, d, 1000, 1);
+        big = 1;
+        MsgLayout l2 = layoutmsg(&cache, a, &m, d, 1000, 1);
+        expect(t, "layout.imagecached", istr(a, l0.blocks[0].bl==l1.blocks[0].bl), "1");
+        expect(t, "layout.imagekey", istr(a, (i64)l2.h), "400");
+    }
+}
+
 static void test_layout(Test *t)
 {
     Arena perm = t->perm;
