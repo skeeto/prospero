@@ -6860,6 +6860,9 @@ def sc_task_restart_msg(model, n, req):
         yield from answer(model, "Heard: " + said[:300])
 
 
+sc_task_restart_continue = sc_task_restart_msg
+
+
 def sc_task_restart_msg_b(model, n, req):
     # At work until the engine dies; a message after, whose turn ends
     # in a report, saying whether it was told the report goes back
@@ -6870,8 +6873,13 @@ def sc_task_restart_msg_b(model, n, req):
     elif step(req) == 0:
         cmd = "while [ ! -e go.flag ]; do sleep 0.1; done; echo flagged"
         yield from tool(model, n, "shell", {"command": cmd, "timeout": 60})
+    elif (tool_results(req) or [""])[0].startswith("flagged"):
+        yield from answer(model, "Child report: flagged")
     else:
-        yield from answer(model, "Child report: " + tool_results(req)[0].splitlines()[0])
+        yield from answer(model, "Child report: continued")
+
+
+sc_task_restart_continue_b = sc_task_restart_msg_b
 
 
 # The web tools: URLs name the run's nonce, so that the pages and the

@@ -338,6 +338,16 @@ struct Spend {
 
 // A background subagent's spend, by its sid: a rewind delivers its
 // notice again, which must not count twice
+// Why a subagent's report goes to its parent as a notice (bgtask): the
+// user moved it to the background, or its report never reached the
+// parent (its call ended with the harness) and a turn of it began, by
+// the parent's message or by the user (#154).
+enum : i32 {
+    BG_MOVED   = 0,
+    BG_MESSAGE = 1,
+    BG_RESUMED = 2,
+};
+
 struct KidSpend {
     Str   sid;
     Spend sp;
@@ -1151,7 +1161,7 @@ struct Session {
     b32          bgtask;     // or no longer: the user moved it to the
                              // background, and the report goes to psid
                              // as a notice (bgreport)
-    b32          bgmsg;      // that a message from it restarted (#154)
+    i32          bgwhy;      // or (BG_*) its report owed to psid (#154)
     i64          treqs;      // requests made for the task
     i64          tpeak;      // the most context a request of it sent, est.
     i64          tsumms;     // its compactions by summary
@@ -2228,6 +2238,18 @@ static b32 hasheard(Session *s, Str sid)
         }
     }
     return 0;
+}
+
+// A subagent whose report never reached its parent, as a turn of it
+// begins for why (BG_*): what it says last goes to the parent as a
+// background subagent's report would, on a budget of its own (#154).
+static void oweresume(Session *c, i32 why)
+{
+    c->intask = 1;
+    c->bgtask = 1;
+    c->bgwhy  = why;
+    c->treqs  = 0;
+    c->tbegan = os_time(c->e->os);
 }
 
 // The reports in a log, unless rewound out of the conversation, which
@@ -22598,6 +22620,27 @@ static void settitle(Session *s, Arena scratch, Str title, Str by)
 // only work; "continue": the user asked it to go on, as after Stop),
 // else is null.
 static void contnote(Session *, Arena);
+static Session *bgparent(Engine *, Arena, Str psid);
+
+// A turn begins in a subagent here out of its task, which its parent
+// never heard the end of (the harness stopped while it worked): the
+// user resumed it, with Continue or a prompt, so its report is owed
+// still. A message from the parent sets this itself (toolmessage). A
+// compaction's turn is no work of the task's.
+static void owedturn(Session *s, Arena scratch, Str via)
+{
+    if (!s->psid.len || s->rparent.len || s->intask || s->readonly ||
+            via=="compact" || s->e->quitting) {
+        return;
+    }
+    Session *p = bgparent(s->e, scratch, s->psid);
+    if (p && !hasheard(p, s->sid)) {
+        oweresume(s, BG_RESUMED);
+        note(s, scratch, "info", "its parent never got its report, so what "
+             "it says last this turn goes to the parent as its report");
+    }
+}
+
 static void beginturn(Session *s, Arena scratch, Str via)
 {
     asideend(s, scratch);  // the turn has the slot
@@ -22622,6 +22665,7 @@ static void beginturn(Session *s, Arena scratch, Str via)
         ssend(s, &w);
         lastactput(s, a, w.ts);
     }
+    owedturn(s, scratch, via);
     s->steps      = 0;
     s->attempts   = 0;
     s->setrepeat  = 0;
@@ -25884,6 +25928,7 @@ static void taskreport(Session *c, Arena scratch, Str why, Str err, Str wtline =
     t->urls = webvouch(c, &p->perm, scratch, text);  // for the parent's webseen
     t->took = os_ticks(p->e->os) - t->start;
     t->done = 1;
+    heardfrom(p, c->sid);  // as good as heard: taskflush ends its call
     arm(p, T_TASK, 0);
     live(p);  // one fewer at work
 }
@@ -26027,7 +26072,7 @@ static Session *bgparent(Engine *e, Arena scratch, Str psid)
 // a notice of kind task, which starts its turn if it is idle.
 static void bgnotice(Session *p, Arena scratch, Str call, Str sid, Str title,
                      Str host, Str status, Str text, Spend spend,
-                     Slice<Str> urls = {}, Str tail = {}, b32 bymsg = 0)
+                     Slice<Str> urls = {}, Str tail = {}, i32 bgwhy = BG_MOVED)
 {
     Str spill = {};
     i64 bytes = 0;
@@ -26045,9 +26090,11 @@ static void bgnotice(Session *p, Arena scratch, Str call, Str sid, Str title,
         print(&b, " on ");
         print(&b, host);
     }
-    print(&b, bymsg ? Str("), which you messaged as its report had never "
-                          "reached you, ")
-                    : Str("), which the user moved to the background, "));
+    print(&b, bgwhy==BG_MESSAGE ? Str("), which you messaged as its report had "
+                                      "never reached you, ") :
+              bgwhy==BG_RESUMED ? Str("), whose report had never reached you, "
+                                      "was resumed by the user and ") :
+              Str("), which the user moved to the background, "));
     print(&b, status=="ok" ? Str("finished. Its report:\n\n")
                            : Str("ended before it finished:\n\n"));
     print(&b, text);
@@ -26079,9 +26126,9 @@ static void bgnotice(Session *p, Arena scratch, Str call, Str sid, Str title,
 static void bgreport(Session *c, Arena scratch, Str why, Str err, Str wtline)
 {
     Engine *e     = c->e;
-    b32     bymsg = c->bgmsg;
+    i32     bgwhy = c->bgwhy;
     c->bgtask = 0;
-    c->bgmsg  = 0;
+    c->bgwhy  = BG_MOVED;
     if (e->quitting) {
         return;
     }
@@ -26097,7 +26144,7 @@ static void bgreport(Session *c, Arena scratch, Str why, Str err, Str wtline)
     Str tail   = spentline(&scratch, ms, taskspent(&scratch, c));
     tail = wtline.len ? concat(&scratch, concat(&scratch, wtline, "\n\n"), tail) : tail;
     bgnotice(p, scratch, c->pcall, c->sid, c->title, {}, status, text,
-             spendall(c), webvouch(c, &p->perm, scratch, text), tail, bymsg);
+             spendall(c), webvouch(c, &p->perm, scratch, text), tail, bgwhy);
 }
 
 // Whether a subagent's report waits that may start a turn.
@@ -26933,11 +26980,7 @@ static void toolmessage(Session *s, Arena scratch, Args *args)
     n.queued = t->log.seq;
     t->notices = push(&t->perm, t->notices, n);
     if (owed) {
-        t->intask = 1;
-        t->bgtask = 1;
-        t->bgmsg  = 1;
-        t->treqs  = 0;  // a budget of its own
-        t->tbegan = os_time(e->os);
+        oweresume(t, BG_MESSAGE);
     }
     Buf b(&scratch, 512 + t->title.len);
     print(&b, "Sent to ");

@@ -1853,19 +1853,7 @@ def task_restart_msg(t):
     parent's message wakes it, and its report comes back as a notice that
     starts the parent's turn. Once heard, as again after a restart, a
     message to it is an ordinary one."""
-    h = t.headless()
-    try:
-        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
-        h.send("prompt", sid=sid, text="go")
-        kid = h.wait(lambda e: e.get("ev") == "session" and e.get("parent") == sid)["sid"]
-        h.wait(lambda e: e.get("ev") == "tool.start" and e.get("sid") == kid)
-    finally:
-        t.host.killhard(h.p)
-        h.close()
-
-    def tasknotes(h):
-        return [e for e in h.all("notice", sid) if e.get("kind") == "task"]
-
+    sid, kid = killintask(t)
     h = t.headless()
     try:
         t.check(h.call("open", sid=sid).get("ok") == 1, "reopened")
@@ -1879,7 +1867,7 @@ def task_restart_msg(t):
         res = sent(h, sid)
         t.check(len(res) == 1 and res[0]["delivery"] == "woke" and
                 "comes to you as its report" in res[0]["text"], f"sent {res}")
-        n = tasknotes(h)
+        n = tasknotes(h, sid)
         t.check(len(n) == 1 and n[0].get("child") == kid and
                 report(n[0]["text"]) == f"The subagent \"Slow child\" (session {kid}), "
                                         f"which you messaged as its report had never "
@@ -1903,11 +1891,68 @@ def task_restart_msg(t):
         res = sent(h, sid)  # the first, replayed, and this one
         t.check(res and "A reply, if it sends one" in res[-1]["text"],
                 f"an ordinary message: {res[-1:]}")
-        n = list({e["seq"]: e for e in tasknotes(h)}.values())
+        n = tasknotes(h, sid)
         t.check(len(n) == 1, f"no second report: {n}")
         said = [x["text"] for e in h.all("assistant", kid) for x in e["blocks"]
                 if x.get("t") == "text"]
         t.check(said and said[-1] == "Child report: resumed, plain", f"told plainly: {said}")
+    finally:
+        h.call("quit")
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+def killintask(t):
+    """A parent whose subagent is at work, and the engine killed: their
+    sids."""
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        h.send("prompt", sid=sid, text="go")
+        kid = h.wait(lambda e: e.get("ev") == "session" and e.get("parent") == sid)["sid"]
+        h.wait(lambda e: e.get("ev") == "tool.start" and e.get("sid") == kid)
+    finally:
+        t.host.killhard(h.p)
+        h.close()
+    return sid, kid
+
+
+def tasknotes(h, sid):
+    """The task notices of a session, once each (a replay repeats them)."""
+    n = [e for e in h.all("notice", sid) if e.get("kind") == "task"]
+    return list({e["seq"]: e for e in n}.values())
+
+
+@scenario(bound=40, posix=True)
+def task_restart_continue(t):
+    """The engine killed while a subagent works (#154): opened again by
+    itself, the user continues it, and its report goes to its parent,
+    opened for it from its log, as a notice that starts its turn. Its
+    next turn, the report heard, goes nowhere."""
+    sid, kid = killintask(t)
+    h = t.headless()
+    try:
+        t.check(h.call("open", sid=kid).get("ok") == 1, "the subagent reopened")
+        t.check(h.call("continue", sid=kid).get("ok") == 1, "continued")
+        end = h.wait(lambda e: e.get("ev") == "turn.end" and e.get("sid") == kid and
+                     e.get("why") == "done")
+        tn = h.wait(lambda e: e.get("ev") == "turn" and e.get("sid") == sid and
+                    e.get("via") == "task")
+        pend = turnend(h, sid, tn["n"])
+        t.check(pend["why"] == "done", f"the parent's turn: {pend}")
+        note = [e for e in h.all("note", kid) if "never got its report" in e.get("text", "")]
+        t.check(len(note) == 1, f"the subagent's transcript says so: {note}")
+        n = tasknotes(h, sid)
+        t.check(len(n) == 1 and n[0].get("child") == kid and
+                report(n[0]["text"]) == f"The subagent \"Slow child\" (session {kid}), "
+                                        f"whose report had never reached you, was "
+                                        f"resumed by the user and finished. Its "
+                                        f"report:\n\nChild report: continued",
+                f"notice {n}")
+        h.send("prompt", sid=kid, text="anything else?")
+        turnend(h, kid, end["turn"] + 1)
+        quiet(h)
+        t.check(len(tasknotes(h, sid)) == 1, f"no second report: {tasknotes(h, sid)}")
     finally:
         h.call("quit")
         rc = h.close()
