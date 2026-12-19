@@ -818,6 +818,16 @@ def sc_credit_remind(model, n, req):
         yield from answer(model, "Committed.")
 
 
+def sc_credit_reopen(model, n, req):
+    # A commit in a session reopened (its prefix from its record)
+    if n == 1:
+        git = "git -c user.name=T -c user.email=t@example.com "
+        yield from tool(model, n, "shell", {"command": "git init -q && echo a > a && "
+                                            "git add a && " + git + "commit -qm one"})
+    else:
+        yield from answer(model, "Turn %d." % (n + 1))
+
+
 def last_user(req):
     for m in reversed(req.get("messages", [])):
         if m.get("role") == "user":

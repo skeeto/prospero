@@ -1274,6 +1274,19 @@ def credit_remind(t):
             f"how to amend: {ends[0]}")
 
 
+@scenario(bound=10, posix=True)
+def credit_reopen(t):
+    """A session reopened, its prefix read from its record, still has
+    a commit without the trailer pointed out."""
+    r = t.run()
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    sid = r.all("session")[0]["sid"]
+    r2 = t.run("commit", resume=sid)
+    t.check(r2.rc == 0, f"exit {r2.rc}: {r2.stderr}")
+    ends = [e["text"] for e in r2.all("tool.end")]
+    t.check(len(ends) == 1 and "has no Assisted-by trailer" in ends[0], f"result {ends}")
+
+
 @scenario(conf={"_tools": {"job_timeout": 3}}, bound=15)
 def shell_timeout(t):
     """A command still running at its timeout moves to the background as

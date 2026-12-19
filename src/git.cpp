@@ -427,6 +427,12 @@ static b32 gitassisted(Str msg)
     return 0;
 }
 
+// [tools] assisted_by, as the configuration has it now.
+static b32 creditwanted(Engine *e)
+{
+    return cfgbool(trim(cfgget(e->cfg, "tools", "", "assisted_by", 0))) != 0;
+}
+
 // HEAD's commit in a session's folder before a command (startshell),
 // in scratch: null on a branch with no commits yet, or in no repository
 // (which the command may make: git init, then commit).

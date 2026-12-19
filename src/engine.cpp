@@ -588,7 +588,8 @@ struct ShellRun {
     Slice<Str> writes;  // its write values, and the configuration's files
                         // they hold, for cfgwrote
     // HEAD before it ran, for a commit it makes without its Assisted-by
-    // trailer (creditcheck): only with [tools] assisted_by
+    // trailer (creditcheck): only with [tools] assisted_by as it is now,
+    // not as the prefix had it, so a reopened session's commands too
     b32  tipped;
     Str  tip;       // HEAD's commit, null on a branch with none yet
     i64  wall;      // when it started, Unix milliseconds
@@ -3400,6 +3401,7 @@ static void gitquit(Engine *);
 
 // Worktree sessions (worktree.cpp)
 static Str  credittip(Session *, Arena);
+static b32  creditwanted(Engine *);
 static Str  creditcheck(Session *, Arena *);
 static void wtdone(Engine *, Arena, Str);
 static b32  wtbusy(Engine *);
@@ -9857,7 +9859,7 @@ static b32 startshell(Session *s, Arena scratch, Args *args)
     sh.command = clone(&s->perm, args->command);
     sh.desc    = clone(&s->perm, args->desc);
     sh.spill   = spillfile(s, scratch, c->id, &sh.rel);
-    if (s->te.credit) {
+    if (creditwanted(e)) {
         Str tip   = credittip(s, scratch);
         sh.tipped = 1;
         sh.tip    = tip.len ? clone(&s->perm, tip) : Str{};
@@ -24568,7 +24570,7 @@ static void buildprefix(Session *s, Arena scratch)
     // as a new one opens), but not an eval's (projinstr)
     Session *p     = s->parent ? s->parent : s->psid.len ? findsession(e, s->psid) : 0;
     b32      links = (s->attended || attending(p)) && !s->projinstr;
-    s->te.credit = cfgbool(trim(cfgget(e->cfg, "tools", "", "assisted_by", 0))) != 0;
+    s->te.credit = creditwanted(e);
     s->system = systemprompt(&s->perm, s->cwd, &s->te, s->nofolder, links);
     s->system = s->wt.name.len ? concat(&s->perm, s->system, wtpromptline(s, &scratch))
                                : s->system;
