@@ -4,6 +4,41 @@ Each release of Prospero, newest first, with the date it was tagged.
 Numbers such as #147 are issues on GitHub. The version running is in
 Help → About Prospero.
 
+## 0.26.0 (2026-12-18)
+
+- Plugins: WebAssembly modules that Prospero's engine runs in a
+  sandbox, on a budget of fuel, wherever the engine runs, remotes and
+  thin engines included ([#8](https://github.com/skeeto/prospero/issues/8)). A plugin may judge the agent's tool
+  calls before they run, watch what sessions do, offer the agent tools
+  of its own that may show you a display of their own, offer a web
+  search service, and leave the agent notices that wake an idle
+  session. It reaches only the folders and hosts you grant it, and
+  never sees the secrets it uses.
+- Each plugin has a page in Settings, from its manifest; a .wasm file
+  dropped on Settings installs it, and View → Plugins shows each one's
+  state, log and calls. The ABI and seven examples are in the source's
+  plugins folder, and modules built with wasi-libc, Rust, Go or
+  Emscripten load too.
+- Vega-Lite blocks in Markdown draw as charts, with each mark's values
+  on hover, in colors the themes now provide.
+- Images a message links to a file show inline, and the HTML and SVG
+  files an agent makes open in the browser.
+- Every session gets a work folder for files the agent keeps, and the
+  Session menu opens its scratch folder and the configuration folder
+  ([#145](https://github.com/skeeto/prospero/issues/145)).
+- A running task row shows its subagent's progress ([#156](https://github.com/skeeto/prospero/issues/156)), a message to
+  a subagent that never reported brings its report ([#154](https://github.com/skeeto/prospero/issues/154)), and a
+  subagent is asked about background jobs holding its report ([#152](https://github.com/skeeto/prospero/issues/152)).
+- Plan mode lets a turn end in talk, and keeps skipped questions open
+  ([#149](https://github.com/skeeto/prospero/issues/149)).
+- Help → What's New, these notes ([#147](https://github.com/skeeto/prospero/issues/147)).
+- Smaller: the jobs listing shows running jobs and the last ten that
+  ended ([#153](https://github.com/skeeto/prospero/issues/153)), Enter in a question's field goes on to the next
+  ([#155](https://github.com/skeeto/prospero/issues/155)), a side chat starts with no todo list ([#151](https://github.com/skeeto/prospero/issues/151)), a permission
+  ask says when its path does not exist ([#159](https://github.com/skeeto/prospero/issues/159)), queued requests take
+  a change to max_concurrent at once, and Copilot model listings wait
+  for a sign-in's refresh.
+
 ## 0.25.0 (2026-12-12)
 
 - Host shells can run sandboxed, opt-in with [sandbox] mode: Seatbelt
