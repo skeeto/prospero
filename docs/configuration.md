@@ -652,7 +652,9 @@ is set (as "Prospero", or as `client_name`), and uses PKCE. The browser comes ba
 `http://127.0.0.1:PORT/callback`, at a port the system picks, unless
 `redirect_uri` names one (`http://127.0.0.1:PORT/PATH` or
 `localhost`): a client registered beforehand with one fixed address,
-as some servers require, needs it. It keeps the tokens in the state directory's
+as some servers require, needs it. A server that publishes no OAuth
+metadata and has never asked for a token needs no sign-in, and Sign
+in says there is nothing to sign in to. It keeps the tokens in the state directory's
 `mcp/auth`, mode 0600, and refreshes them when the server refuses
 one. `prospero mcp logout NAME`, or Sign out, forgets them.
 

@@ -18359,6 +18359,26 @@ def mcp_oauth_name(t):
 
 
 @scenario(bound=20)
+def mcp_oauth_none(t):
+    """Signing in to a server that asks for no token and publishes no
+    OAuth metadata says there is nothing to sign in to, rather than
+    guessing an authorization server at its origin and failing to
+    register there with a 404 (#160)."""
+    mcpenv(t)
+    srv = McpHttpServer(t)
+    try:
+        addconf(t, f"[mcp web]\nurl = {srv.url}\n")
+        rc, out, err = mcpauth(t, "web", browse=False)
+        t.check(rc == 1 and "nothing to sign in to" in err and "404" not in err,
+                f"refused: {rc} {out} {err}")
+    finally:
+        srv.close()
+    t.check(not authfiles(t), "no tokens kept")
+    asked = [m["_oauth"] for m in mcplog(t) if "_oauth" in m]
+    t.check(not any("register" in p or "token" in p for p in asked), f"asked {asked}")
+
+
+@scenario(bound=20)
 def mcp_oauth_denied(t):
     """A sign-in the user refused, and one never finished elsewhere:
     prospero mcp auth says so; no tokens are kept."""

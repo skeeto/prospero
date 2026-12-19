@@ -17442,6 +17442,7 @@ static Str mcpauthform(Arena *a, McpAuth *x, Str grant)
 static void mcpauthprm(Engine *e, Arena scratch, McpAuth *x, Json *j)
 {
     Str as = j ? jsonstr(jsonget(j, "authorization_servers")->child) : Str{};
+    x->meta   = as.len > 0;
     x->issuer = clone(&x->arena, as.len ? as : urlorigin(x->resource));
     if (!x->scope.len && j) {
         Buf b(&scratch, 256);
@@ -17469,7 +17470,15 @@ static void mcpauthasm(Engine *e, Arena scratch, McpAuth *x)
     }
     Str authz = jsonstr(jsonget(j, "authorization_endpoint"));
     Str token = jsonstr(jsonget(j, "token_endpoint"));
-    if (!authz.len || !token.len) {
+    if ((!authz.len || !token.len) && !x->meta && !x->asked) {
+        // No metadata anywhere, and the server never asked for a token:
+        // guessing endpoints at its origin would only fail, most likely
+        // registering at a /register that isn't there (#160)
+        mcpauthfail(e, scratch, x, "there is nothing to sign in to: the server "
+                                   "publishes no OAuth metadata and has not asked "
+                                   "for a token");
+        return;
+    } else if (!authz.len || !token.len) {
         Str o = urlorigin(x->issuer);
         x->authz    = concat(&x->arena, o, "/authorize");
         x->tokenurl = concat(&x->arena, o, "/token");
@@ -17856,16 +17865,19 @@ static void cmdmcpauth(Engine *e, Arena scratch, i64 id, Json *j)
     Str scope   = own ? trim(cfgget(e->cfg, "mcp", name, "scope", 0)) : Str{};
     Str cname   = own ? trim(cfgget(e->cfg, "mcp", name, "client_name", 0)) : Str{};
     Str said    = {};
+    b32 asked   = client.len > 0;  // a client of its own: it wants one
     for (McpServer *m = e->mcp; m; m = m->next) {
         if (m->name==name && m->url==url) {
             said  = m->prm;
             scope = scope.len ? scope : m->chscope;
+            asked |= m->needauth || m->prm.len || m->bearer.len;
         }
     }
     x->client = clone(&x->arena, client);
     x->secret = clone(&x->arena, secret);
     x->clientname = clone(&x->arena, cname);
     x->scope  = clone(&x->arena, scope);
+    x->asked  = asked;
     x->stage  = MCPAUTH_PRM;
     x->tries  = mcpprmurls(&x->arena, url, clone(&x->arena, said));
     if (!mcpauthtry(e, scratch, x)) {

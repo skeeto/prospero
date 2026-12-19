@@ -900,6 +900,8 @@ struct McpAuth {
     Str        api;
     i64        expires;   // Unix seconds from the device flow, 0 if none
     i32        stage;     // MCPAUTH_*
+    b32        asked;     // a server's: it asked for a token, or has one
+    b32        meta;      // its resource metadata named an authorization server
     Slice<Str> tries;     // metadata URLs to try, in order
     i32        at;
     Str        redirect;
