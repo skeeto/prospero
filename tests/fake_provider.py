@@ -3972,6 +3972,8 @@ Status: ✅ built, ❌ one test, 🚀 shipped, 🐛 fixed, ✔ checked, ★ star
 
 CJK, from the system's fonts: 中文的问候，**日本語のかな**、*한국어 텍스트*, `代码 コード`.
 
+Scripts, of one design: x¹⁰ + y² = r², aₙ₊₁ = aₙ + dₖ, eⁱᶿ, ∑ₙ₌₀^∞ f⁽ⁿ⁾(a)/n!, **xⁿ⁻¹**, *Hₖ²*, `x² aₙ₊₁`.
+
 ```vega-lite
 {"title": "Builds by week", "height": 90,
  "data": {"values": [

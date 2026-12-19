@@ -38,6 +38,29 @@ static void test_fonts(Test *t)
     expect(t, "fonts.symbols.missing", finish(&missing), "");
     expect(t, "fonts.symbols.count", istr(&a, n > 60), "1");
 
+    // Superscripts and subscripts: each in the scripts' subset, which
+    // prose takes them all from (Roboto's ¹²³⁴ⁿ included), so in code's
+    // chain too, after JetBrains Mono
+    Buf noscript(&a, 256);
+    i32 scripts = 0;
+    for (iz i = 0; i < fontscriptsused.len;) {
+        i32 cp = utf8decode(fontscriptsused, &i);
+        if (cp == ' ') {
+            continue;
+        }
+        scripts++;
+        if (!fontcovers(fontscripts(), cp) || !fontprose(cp)) {
+            print(&noscript, "U+");
+            printhex(&noscript, (u64)cp, 4);
+            putbyte(&noscript, ' ');
+        }
+    }
+    expect(t, "fonts.scripts.missing", finish(&noscript), "");
+    expect(t, "fonts.scripts.count", istr(&a, scripts), "106");
+    expect(t, "fonts.scripts.roboto", istr(&a, fontcovers(fontroboto(), 0x2074) &&
+                                                !fontcovers(fontroboto(), 0x2075)), "1");
+    expect(t, "fonts.scripts.letters", istr(&a, fontcovers(fontscripts(), 'a')), "0");
+
     // The GUI's own: the branch, ahead and behind, deletions, a cut
     // (ui.cpp drawbranch, drawchanges)
     i32 const gui[] = {0xe0a0, 0x2191, 0x2193, 0x2212, 0x2026, 0x2192, 0xb7};

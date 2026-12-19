@@ -14,6 +14,12 @@ from Noto Sans Symbols 2 and Noto Sans Math (both SIL OFL 1.1), as
 google/fonts has them at pinned commits, checked by SHA-256, cut down to
 the code points below.
 
+Superscript and subscript letters, digits and signs (x²ⁿ, aₖ₊₁, xⁱ),
+which Roboto and JetBrains Mono mostly lack, come from Noto Sans (SIL
+OFL 1.1), its variable font made static at Roboto Medium's weight:
+all of prose's, Roboto's few included, so that a formula's scripts
+are of one design.
+
 Emoji come from Twemoji as Mozilla builds it, COLRv0 (color layers of
 outlines, which FreeType draws itself), from its v0.7.0 release: whole
 blocks of the common ones, and a pick of the two large pictograph
@@ -31,10 +37,12 @@ import hashlib
 import io
 import os
 import sys
+import urllib.parse
 import urllib.request
 
 from fontTools import subset
 from fontTools.ttLib import TTFont
+from fontTools.varLib import instancer
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 GF = "https://raw.githubusercontent.com/google/fonts"
@@ -57,6 +65,19 @@ FONTS = [
         "text": "↵↳↲↰↱⤷⤶↻↺⟳⟲⇄⇆⇅⟹⟸⟺⁃⊨∝⌀",
     },
     {
+        "url": f"{GF}/2984c575fdce412ee02b2baaba67672b9a9434d8/ofl/"
+               "notosans/NotoSans%5Bwdth,wght%5D.ttf",
+        "sha256": "bfb7bb691513f12e734dc346c03a03f784912432d7e3fa8e56efcf906fe86b3d",
+        "out": "NotoSansScripts-subset.ttf",
+        # Superscripts and subscripts, the modifier letters (Latin capital
+        # and small, Greek) that serve as superscripts, ⱼ and ⱽ; with ¹²³,
+        # as prose takes them all from here (app.cpp, addface)
+        "instance": {"wght": 500, "wdth": 100},
+        "ranges": [(0x2070, 0x209c), (0x02b0, 0x02b8), (0x02e0, 0x02e4),
+                   (0x1d2c, 0x1d6a), (0x1d9b, 0x1dbf), (0x2c7c, 0x2c7d)],
+        "text": "¹²³",
+    },
+    {
         "url": "https://github.com/mozilla/twemoji-colr/releases/download/"
                "v0.7.0/Twemoji.Mozilla.ttf",
         "sha256": "6d90152ee0d29e82fe2a87793af5aa4b7ad13e6538360889e141e81ed299ee8e",
@@ -69,7 +90,8 @@ FONTS = [
                 "📐📝📣📦📱📷🔀🔁🔄🔍🔎🔐🔒🔓🔑🔔🔕🔗🔥🔧🔨🔩🔬🔴🔵🕐🕒🖥🖱🗂🗑🗒🗓🗝"
                 "🤔🤖🤝🤞🤷🥇🥈🥉🦀🦄🧠🧩🧪🧭🧮🧯🧰🧱🧲🧵🧹🧾🫡🫠🪄🪛🪜🪝🪲",
         "skip": ["Roboto-Medium.ttf", "JetBrainsMono-Regular.ttf",
-                 "NotoSansSymbols2-subset.ttf", "NotoSansMath-subset.ttf"],
+                 "NotoSansSymbols2-subset.ttf", "NotoSansMath-subset.ttf",
+                 "NotoSansScripts-subset.ttf"],
         "drop": ["GSUB", "GPOS", "GDEF", "FFTM"],
     },
 ]
@@ -77,7 +99,8 @@ FONTS = [
 
 def fetch(url, sha256, cache=None):
     """The file at url, or its copy of the same name in cache, if there."""
-    path = cache and os.path.join(cache, url.rsplit("/", 1)[-1])
+    name = urllib.parse.unquote(url.rsplit("/", 1)[-1])
+    path = cache and os.path.join(cache, name)
     if path and os.path.exists(path):
         with open(path, "rb") as fp:
             data = fp.read()
@@ -105,6 +128,8 @@ def codepoints(f, font):
 
 def make(data, f):
     font = TTFont(io.BytesIO(data), recalcTimestamp=False)
+    if "instance" in f:
+        instancer.instantiateVariableFont(font, f["instance"], inplace=True)
     opts = subset.Options()
     opts.name_IDs = ["*"]       # the copyright and license stay
     opts.name_languages = ["*"]

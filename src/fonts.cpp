@@ -10,6 +10,11 @@
 // into one ImFont in that order (app.cpp, loadfonts). assets/FONTS says
 // where each comes from; tools/symbols.py makes the subsets.
 //
+// Superscripts and subscripts (x²ⁿ, aₖ₊₁) come from a subset of Noto
+// Sans, merged right after each face's own font: all of prose's, as
+// Roboto's few (¹²³⁴ⁿ) sit lower than the rest and give way, and what
+// JetBrains Mono lacks in code (fontscriptsused).
+//
 // Buttons' icons are Codicons, merged after them all over its private
 // use range alone (U+EA60-F102), so it shadows nothing; ICON_* name the
 // ones used, as UTF-8.
@@ -47,6 +52,9 @@ static u8 const symbolsttf[] = {
 static u8 const mathttf[] = {
     #embed "../assets/NotoSansMath-subset.ttf"
 };
+static u8 const scriptsttf[] = {
+    #embed "../assets/NotoSansScripts-subset.ttf"
+};
 static u8 const codiconttf[] = {
     #embed "../assets/codicon.ttf"
 };
@@ -57,13 +65,14 @@ static u8 const emojittf[] = {
 #  pragma clang diagnostic pop
 #endif
 
-// Prose's fallbacks after Roboto, in order: JetBrains Mono, then the
-// symbol subsets, which are also code's fallbacks.
+// Prose's fallbacks after Roboto, in order: the scripts, JetBrains Mono,
+// then the symbol subsets, which are also code's fallbacks.
 static Str fontroboto()  { return {(u8 *)robotottf, countof(robotottf)}; }
 static Str fontbold()    { return {(u8 *)robotoboldttf, countof(robotoboldttf)}; }
 static Str fontmono()    { return {(u8 *)monottf, countof(monottf)}; }
 static Str fontsymbols() { return {(u8 *)symbolsttf, countof(symbolsttf)}; }
 static Str fontmath()    { return {(u8 *)mathttf, countof(mathttf)}; }
+static Str fontscripts() { return {(u8 *)scriptsttf, countof(scriptsttf)}; }
 static Str fonticons()   { return {(u8 *)codiconttf, countof(codiconttf)}; }
 static Str fontemoji()   { return {(u8 *)emojittf, countof(emojittf)}; }
 
@@ -118,6 +127,13 @@ static Str fontsymbolsused =
     "→ ← ↑ ↓ ↔ ⇒ ⇐ ⇔ ↵ ↳ ↻ ⟶ ✓ ✗ ✔ ✘ • … ≤ ≥ ≠ ≈ × ± ° ∞ √ ≡ ∈ ∅ "
     "▶ ▸ ▾ ▼ ▲ ◀ ● ○ ■ □ ◆ ★ ☆ ☐ ☑ ☒ ⚠ ⏳ ✎ ✂ "
     "⌘ ⇧ ⌥ ⌃ ⏎ ⌫ ⇥ ─ │ ┌ ┐ └ ┘ ├ ┤ ┬ ┴ ┼ ═ ║ — – ‘ ’ “ ” « » ′ ″";
+
+// Superscripts and subscripts models write in formulas, as in
+// ∑ₙ₌₀^∞ f⁽ⁿ⁾(a)/n! and x²ⁱ⁺¹, each of which the scripts' subset must
+// have: digits, signs, parentheses, and the letters Unicode has.
+static Str fontscriptsused =
+    "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁼⁽⁾ⁱⁿ ₀₁₂₃₄₅₆₇₈₉₊₋₌₍₎ ₐₑₒₓₔₕₖₗₘₙₚₛₜᵢᵣᵤᵥⱼ "
+    "ᵃᵇᶜᵈᵉᶠᵍʰʲᵏˡᵐᵒᵖʳˢᵗᵘᵛʷˣʸᶻ ᴬᴮᴰᴱᴳᴴᴵᴶᴷᴸᴹᴺᴼᴾᴿᵀᵁⱽᵂ ᵅᵝᵞᵟᵋᶿᶥᵠᵡ ᵦᵧᵨᵩᵪ";
 
 // Emoji models commonly write, each of which Twemoji's subset must have
 static Str fontemojiused =
@@ -333,7 +349,7 @@ static u32 fontcjkmask(Str file, iz dir)
 // Whether prose shows the code point: Roboto, or one of its fallbacks.
 static b32 fontprose(i32 cp)
 {
-    return fontcovers(fontroboto(), cp) || fontcovers(fontmono(), cp) ||
-           fontcovers(fontsymbols(), cp) || fontcovers(fontmath(), cp) ||
-           fontcovers(fontemoji(), cp);
+    return fontcovers(fontroboto(), cp) || fontcovers(fontscripts(), cp) ||
+           fontcovers(fontmono(), cp) || fontcovers(fontsymbols(), cp) ||
+           fontcovers(fontmath(), cp) || fontcovers(fontemoji(), cp);
 }

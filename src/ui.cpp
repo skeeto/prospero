@@ -19415,7 +19415,7 @@ static void drawfontcredits()
 {
     ImGui::BulletText("Roboto: Copyright 2011 Google (Apache 2.0)");
     ImGui::BulletText("JetBrains Mono: Copyright 2020 JetBrains (OFL 1.1)");
-    ImGui::BulletText("Noto Sans Symbols 2, Noto Sans Math: Copyright 2022 "
+    ImGui::BulletText("Noto Sans, Noto Sans Symbols 2, Noto Sans Math: Copyright 2022 "
                       "The Noto Project Authors, Google (OFL 1.1)");
     ImGui::BulletText("Codicons: Copyright Microsoft Corporation (CC BY 4.0)");
     ImGui::BulletText("Twemoji: Copyright 2020 Twitter, Inc and other contributors "

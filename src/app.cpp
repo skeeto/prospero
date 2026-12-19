@@ -35032,15 +35032,31 @@ static i32 detachgui(Gui *g, Arena scratch, Str *args, i32 nargs, Str here)
 // into the face before it with the face's own flags (synthetic bold and
 // oblique), so that a symbol in bold prose is bold. Glyphs share the
 // first font's baseline, which the loader aligns them on.
-static ImFont *addfont(Str data, i32 flags, b32 merge)
+static ImFont *addfont(Str data, i32 flags, b32 merge, ImWchar const *exclude = 0)
 {
     ImFontConfig cfg;
     cfg.FontDataOwnedByAtlas = 0;
     cfg.FontLoaderFlags      = (u32)flags;
     cfg.MergeMode            = merge != 0;
+    cfg.GlyphExcludeRanges   = exclude;
     return ImGui::GetIO().Fonts->AddFontFromMemoryTTF(
         (void *)data.data, (i32)data.len, 15, &cfg
     );
+}
+
+// Superscripts and subscripts (fonts.cpp), right after a face's own
+// font, its em as large as that font's (ImGui sizes a font by its line
+// height, which differs), so that x²ⁿ is of a piece with the x.
+static void addscripts(Str face, i32 flags)
+{
+    Str data = fontscripts();
+    f32 ems  = fontlineems(face, 0);
+    ImFontConfig cfg;
+    cfg.FontDataOwnedByAtlas = 0;
+    cfg.FontLoaderFlags      = (u32)flags;
+    cfg.MergeMode            = 1;
+    f32 size = ems>0 ? 15*fontlineems(data, 0)/ems : 15;
+    ImGui::GetIO().Fonts->AddFontFromMemoryTTF((void *)data.data, (i32)data.len, size, &cfg);
 }
 
 // Codicons, buttons' icons (fonts.cpp), over their own range alone.
@@ -35079,14 +35095,19 @@ static void addemoji(i32 flags)
 
 // A face's first font gets the flags less what its file already is
 // (Roboto Bold, not Medium made bold), its fallbacks all of them.
+// Roboto's few superscripts (¹²³⁴ⁿ) sit lower than the subset's, so
+// prose takes them all from the subset; code keeps JetBrains Mono's.
 static ImFont *addface(Str data, i32 flags)
 {
+    static ImWchar const scripts[] = {0xb2, 0xb3, 0xb9, 0xb9, 0x2070, 0x209f, 0};
     i32 own = flags;
     if (data.data == fontbold().data) {
         own &= ~ImGuiFreeTypeLoaderFlags_Bold;
     }
-    ImFont *f = addfont(data, own, 0);
-    if (data.data != fontmono().data) {
+    b32     mono = data.data == fontmono().data;
+    ImFont *f    = addfont(data, own, 0, mono ? 0 : scripts);
+    addscripts(data, flags);
+    if (!mono) {
         addfont(fontmono(), flags, 1);
     }
     addfont(fontsymbols(), flags, 1);

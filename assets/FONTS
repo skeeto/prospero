@@ -38,6 +38,19 @@ NotoSansSymbols2-subset.ttf, NotoSansMath-subset.ttf
     SHA-256 7fb88435205f87de14836b5097be625f9e8d31757c0934c3e81c6324ba4d2b46
             NotoSansMath-subset.ttf
 
+NotoSansScripts-subset.ttf
+    A subset of Noto Sans (version 2.015), made by tools/symbols.py from
+    the variable font NotoSans[wdth,wght].ttf of google/fonts at the
+    commit and SHA-256 digest it names, made static at weight 500 and
+    width 100: superscripts and subscripts (digits, signs, and the
+    modifier letters that serve as them), merged right after each face's
+    own font.
+    Copyright 2022 The Noto Project Authors
+    SIL Open Font License, Version 1.1 (no Reserved Font Names)
+    https://openfontlicense.org
+    SHA-256 438ee8c6475fd1fb89b68a9a65f251229faa4dc45cbb699f00f6dba35f59c9c7
+            NotoSansScripts-subset.ttf
+
 codicon.ttf
     Codicons, version 1.15, the icon font of Visual Studio Code,
     decompressed unchanged from dcmake's src/icon_font.hpp: the icons of
