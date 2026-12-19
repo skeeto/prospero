@@ -470,6 +470,27 @@ def imagefixtures(host):
     host.write(d("wide.png"), flatpng(1600, 90, (90, 90, 160)))
     host.write(d("shape.svg"), '<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"/>\n')
     host.write(host.path("outside.png"), flatpng(30, 30, (160, 60, 60)))
+    chartfixtures(host)
+
+
+def chartfixtures(host):
+    """A chart's data file (fake_provider's GUI_CHARTS), in work/files:
+    six months of visits, three that "Swap the data" copies over them, and
+    Markdown whose chart reads it from beside it (data.url data.csv)."""
+    d = lambda *p: host.path("work", "files", *p)
+    host.write(d("data.csv"), "month,visits\n" + "".join(
+        f"2026-{m:02d}-01,{v}\n" for m, v in enumerate((120, 180, 150, 210, 260, 240), 1)))
+    host.write(d("data-b.csv"), "month,visits\n2026-01-01,90\n2026-02-01,140\n2026-03-01,110\n")
+    host.write(d("chart.md"), """# Visits
+
+```vega-lite
+{"title": "Visits here", "height": 120,
+ "data": {"url": "data.csv"},
+ "mark": "line",
+ "encoding": {"x": {"field": "month", "type": "temporal"},
+              "y": {"field": "visits", "type": "quantitative"}}}
+```
+""")
 
 
 def filesfixtures(host):

@@ -38,6 +38,11 @@
 // first part, likewise. An image that failed is read again then, its
 // file maybe made meanwhile. Each answer draws again: nothing polls.
 //
+// A chart's data file (chartui.cpp) is an entry here too (chart set),
+// by its path and its spec's code: read, checked and let go as an image
+// is, its job parsing its spec again and loading the rows it reads
+// (chart.cpp's chartload), which are kept in place of a file's bytes.
+//
 // This is free and unencumbered software released into the public domain.
 
 enum : i32 {  // InlineAt.kind
@@ -61,6 +66,7 @@ struct InlineAt {
     Str path;     // resolved, absolute and normalized
     iz  rootlen;  // inside its folder, the folder's bytes; else -1
     u64 key;
+    b32 toolong;  // INLAT_NONE: its path, resolved, past INLINE_PATHMAX
 };
 
 struct InlineShow {
@@ -182,17 +188,21 @@ static void inlineunload(Gui *g, InlineImg *e)
         g->inl.bytes -= (iz)e->tw * e->th * 4;
         killtex(g, e->tex);
     }
-    e->raw  = 0;
-    e->data = {};
-    e->tex  = 0;
-    e->tw   = 0;
-    e->th   = 0;
+    e->raw   = 0;
+    e->data  = {};
+    e->table = 0;
+    e->tex   = 0;
+    e->tw    = 0;
+    e->th    = 0;
 }
 
 static void inlinefree(Gui *g, InlineImg *e)
 {
     inlineabandon(g, e);
     inlineunload(g, e);
+    if (e->spec) {
+        os_release(g->os, e->spec);
+    }
     *e = {};
 }
 
@@ -278,7 +288,8 @@ static InlineAt inlineat(Gui *g, Arena *a, ImgWhere *at, Str src)
 {
     InlineAt r = {};
     if (src.len>INLINE_PATHMAX || at->base.len>INLINE_PATHMAX) {
-        return r;  // no such path here: its alt text, resolved in no time
+        r.toolong = 1;  // no such path here: its alt text, resolved in no time
+        return r;
     }
     FileRef ref = fileref(a, src);
     if (ref.kind != FREF_PATH) {
@@ -300,6 +311,11 @@ static InlineAt inlineat(Gui *g, Arena *a, ImgWhere *at, Str src)
         }
     }
     Str path = p.path;
+    if (path.len > INLINE_PATHMAX) {
+        // Short parts, long together: no entry holds it (inlinemake)
+        r.toolong = 1;
+        return r;
+    }
     r.path = path;
     r.key  = inlinekey(at->host, path);
     r.kind = fileimgname(path) ? INLAT_IMAGE :
@@ -401,6 +417,9 @@ static ImgBox inlinebox(void *ctx, ImgWhere *at, Str src, f32 width)
 
 // Reading
 
+static Str const chartbigwhy = "too much data";  // a chart's file past its max
+static void chartdatarun(FsCall *, GfsImage *, Arena);
+
 // A worker's read and decode (GFS_IMAGE): the file at c->arg, unless
 // its bytes are given, decoded, its texture's pixels shrunk to its room,
 // all in the job's Region past its GfsImage.
@@ -431,7 +450,7 @@ static void inlinerun(FsCall *c)
             j->err = fswhy(rd.err);
             return;
         } else if (rd.toobig) {
-            j->err = filebigwhy();
+            j->err = j->chart ? chartbigwhy : filebigwhy();
             return;
         }
         j->data    = {j->buf, rd.len};
@@ -439,6 +458,10 @@ static void inlinerun(FsCall *c)
         j->omtime  = rd.mtime;
         j->oreadat = rd.readat;
         fsbeat(c);
+    }
+    if (j->chart) {
+        chartdatarun(c, j, w);
+        return;
     }
     Image p = imgdecode(&w, j->data, IMG_MAXPIXELS);
     fsbeat(c);
@@ -480,6 +503,8 @@ static GfsImage *inlinejob(Gui *g, InlineImg *e)
 }
 
 static void inlinefailed(Gui *, InlineImg *, Str);
+static GfsImage *chartjob(Gui *, InlineImg *);
+static void chartmade(Gui *, InlineImg *, GfsImage *);
 
 // Put the entry's job on the window's pool: its read if read, else its
 // bytes' decode. One the pool refuses fails as an answer would.
@@ -513,7 +538,7 @@ static void inlinerequest(Gui *g, InlineImg *e);
 // texture made again for this frame's box.
 static void inlinestart(Gui *g, InlineImg *e, b32 check, b32 again)
 {
-    GfsImage *j = inlinejob(g, e);
+    GfsImage *j = e->chart ? chartjob(g, e) : inlinejob(g, e);
     if (!j) {
         e->state = INL_FAILED;
         inlinewhy(e, "There is no memory to show it");
@@ -627,6 +652,134 @@ static void inlinemade(Gui *g, InlineImg *e, GfsImage *j)
     scheddirty(&g->sched);
 }
 
+// Charts' data
+
+// A chart's data, read (GFS_IMAGE's worker, on j->chart): its spec
+// parsed again and the rows it reads loaded, in w. The rest of w, past
+// the rows, the window's thread takes as scratch to copy them.
+static void chartdatarun(FsCall *c, GfsImage *j, Arena w)
+{
+    // arenalint: carve ok: parsing and loading check what fits, the
+    // rest "too much data"; no reader is given it
+    Arena      s   = carve(&w, CHART_SCRATCH);
+    Str        why = {};
+    ChartSpec *sp  = chartparse(&w, s, j->code, j->lang, &why);
+    fsbeat(c);
+    ChartTable *t = sp ? chartload(&w, s, sp, j->data, &why) : 0;
+    fsbeat(c);
+    if (!t) {
+        j->err = why.len ? why : chartbigwhy;
+        return;
+    }
+    j->table = t;
+    j->work  = w;
+}
+
+// A Region for a chart's data's read and load, its GfsImage at the
+// start, then the file's buffer, then the worker's room. Null if there
+// is no memory.
+static GfsImage *chartjob(Gui *g, InlineImg *e)
+{
+    Region *r = os_reserve(g->os, CHART_REGION);
+    if (!r) {
+        return 0;
+    }
+    Arena     a = newarena(r);
+    GfsImage *j = alloc<GfsImage>(&a);
+    j->name    = clone(&a, inlinepath(e));
+    j->rootlen = e->rootlen;
+    j->chart   = 1;
+    j->code    = clone(&a, e->code);
+    j->lang    = e->lang;
+    j->max     = CHART_CSVMAX;  // JSON's smaller max is chartload's
+    j->buf     = allocbytes(&a, j->max);
+    j->work    = a;
+    e->r   = r;
+    e->job = j;
+    return j;
+}
+
+// The bytes a copy of t needs at most (charttablecopy): its strings
+// counted each time, though equal ones share their bytes.
+static iz charttablesize(ChartTable *t)
+{
+    iz n = (iz)sizeof(ChartTable) + (iz)t->ncols*(iz)sizeof(ChartCol) + 256;
+    for (i32 i = 0; i < t->ncols; i++) {
+        ChartCol *c = t->cols + i;
+        n += c->num ? t->nrows*(iz)sizeof(f64) + 64 : 0;
+        if (c->str) {
+            n += t->nrows*(iz)sizeof(Str) + 64;
+            for (iz k = 0; k < t->nrows; k++) {
+                n += c->str[k].len;
+            }
+        }
+    }
+    return n;
+}
+
+// A copy of t's rows in perm, equal strings sharing their bytes as in
+// t, which scratch keeps track of.
+static ChartTable *charttablecopy(Arena *perm, Arena scratch, ChartTable *t)
+{
+    ChartTable *r    = alloc<ChartTable>(perm);
+    Map<Str>   *seen = 0;
+    r->ncols = t->ncols;
+    r->nrows = t->nrows;
+    r->cols  = alloc<ChartCol>(perm, t->ncols);
+    for (i32 i = 0; i < t->ncols; i++) {
+        ChartCol *c = t->cols + i;
+        ChartCol *d = r->cols + i;
+        d->type  = c->type;
+        d->found = c->found;
+        if (c->num) {
+            d->num = alloc<f64>(perm, t->nrows);
+            copybytes(d->num, c->num, t->nrows*(iz)sizeof(f64));
+        }
+        if (!c->str) {
+            continue;
+        }
+        d->str = alloc<Str>(perm, t->nrows);
+        for (iz k = 0; k < t->nrows; k++) {
+            Str v = c->str[k];
+            if (!v.data) {
+                continue;  // null
+            } else if (!v.len) {
+                d->str[k] = Str("");
+                continue;
+            }
+            Str *got = upsert(&seen, v, &scratch);
+            if (!got->data) {
+                *got = clone(perm, v);
+            }
+            d->str[k] = *got;
+        }
+    }
+    return r;
+}
+
+// What came of a chart's data's read: its rows, copied out of its job's
+// Region into one of their own, a new version of its table.
+static void chartmade(Gui *g, InlineImg *e, GfsImage *j)
+{
+    iz need = charttablesize(j->table);
+    inlinefit(g, e, need - e->data.len);
+    Region *r = os_reserve(g->os, need + 4096);
+    if (!r) {
+        inlinefailed(g, e, "There is no memory to show it");
+        return;
+    }
+    inlineunload(g, e);
+    Arena k = newarena(r);
+    e->table = charttablecopy(&k, j->work, j->table);
+    e->raw   = r;
+    e->data  = {(u8 *)r->base, k.beg - r->base};  // what it holds, for the budget
+    e->ver   = ++g->chart.vers;
+    e->state = INL_READY;
+    g->inl.bytes += e->data.len;
+    inlinemoved(g);  // a new version: its chart prepared again
+    scheddirty(&g->sched);
+}
+
 // The window's pool answered an entry's job (GFS_IMAGE), back its
 // worker's own answer, else the pool's, err, its Region the pool's then.
 static void inlinelocal(Gui *g, FsJob *job, b32 back, Str err)
@@ -668,7 +821,11 @@ static void inlinelocal(Gui *g, FsJob *job, b32 back, Str err)
             e->mtime  = j->omtime;
             e->readat = j->oreadat;
         }
-        inlinemade(g, e, j);
+        if (e->chart) {
+            chartmade(g, e, j);
+        } else {
+            inlinemade(g, e, j);
+        }
     }
     e->check = 0;
     os_release(g->os, r);
@@ -763,7 +920,7 @@ static b32 inlinereply(Gui *g, Arena scratch, i64 id, Json *jr, b32 ok, Str err,
             return 1;
         } else if (size > j->max) {
             inlineabandon(g, e);
-            inlinefailed(g, e, filebigwhy());
+            inlinefailed(g, e, e->chart ? chartbigwhy : filebigwhy());
             return 1;
         }
         e->ts      = ts;
@@ -863,6 +1020,8 @@ static i32 inlineneeds(Gui *g, InlineImg *e, i64 now, i64 *wake)
     case INL_READY:
         if (due) {
             return INLN_CHECK;
+        } else if (e->chart) {
+            return INLN_NONE;  // rows, no texture
         }
         ImgFit f = inlinefitroom(e, &e->room);
         return f.tw!=e->tw || f.th!=e->th ? INLN_AGAIN : INLN_NONE;
@@ -928,7 +1087,8 @@ static void inlineallow(Gui *g, u64 key)
     }
     for (i32 i = 0; i < INLINE_SLOTS; i++) {
         InlineImg *e = &m->imgs[i];
-        if (e->key==key && e->state==INL_ASK) {
+        u64        k = e->chart ? inlinekey(e->host, inlinepath(e)) : e->key;
+        if (k==key && e->state==INL_ASK) {
             e->state   = INL_NEW;
             e->rootlen = -1;
         }

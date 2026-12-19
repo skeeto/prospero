@@ -341,12 +341,41 @@ target has a dictionary, `tests/pdffuzz.dict`:
     $ afl-clang-fast -O2 -g3 -fsanitize=address,undefined \
           -fsanitize-trap=undefined -I build/_deps/wuffs-src \
           -c -o wuffs.o src/wuffs.c
+    $ afl-clang-fast -std=c11 -O2 -g3 -fsanitize=address,undefined \
+          -fsanitize-trap=undefined -c -o ariel.o ariel/ariel.c
+    $ clang++ -std=c++20 -O2 -fno-exceptions -fno-rtti \
+          -fno-threadsafe-statics -fno-stack-protector -ffp-contract=off \
+          -fno-math-errno -c -o swashm.o build/_deps/swashm-src/src/swashm.cpp
     $ afl-clang-fast++ -std=c++20 -fno-exceptions -fno-rtti -g3 \
           -fsanitize=address,undefined -fsanitize-trap=undefined \
-          -DFUZZ_PDF -o fuzzpdf src/main_fuzz.cpp wuffs.o
+          -I build/_deps/swashm-src -DFUZZ_PDF -o fuzzpdf \
+          src/main_fuzz.cpp wuffs.o ariel.o swashm.o
     $ afl-fuzz -i i -o o -x tests/pdffuzz.dict ./fuzzpdf
 
 A crash too big for the fuzzer's 64 KiB inputs is triaged with
 `prospero --pdf`.
+
+Charts (`src/chart.cpp`) are fuzzed likewise as `FUZZ_CHART`: an input
+is a spec, a NUL byte, a byte that picks the data file's format (its
+low two bits: CSV, TSV, JSON, or as the spec says) and a width, then
+the bytes of its data file. Seeds are in `tests/chartfuzz/`, from the
+unit tests' specs, with a dictionary, `tests/chartfuzz.dict`.
+Each input is parsed, loaded, prepared and laid out at three widths,
+twice and then in a small scratch arena, and checked: reasons short and
+perm as it was on failure, at most 10,000 marks, every coordinate
+finite and inside the chart, text valid UTF-8, hits and picks in range,
+the same scene each time, and "too much data" rather than a trap. Run
+its campaigns on Linux (the Ubuntu VM) under `nice -n 19`, in a folder
+that outlives a reboot; a crashing target can stall macOS with crash
+reports. On a Mac, replay single inputs with a build without AFL++
+(`clang++` in place of `afl-clang-fast++`, the same flags), each on
+standard input.
+
+    $ afl-clang-fast++ -std=c++20 -fno-exceptions -fno-rtti -g3 \
+          -fsanitize=address,undefined -fsanitize-trap=undefined \
+          -I build/_deps/swashm-src -DFUZZ_CHART -o fuzzchart \
+          src/main_fuzz.cpp wuffs.o ariel.o swashm.o
+    $ nice -n 19 afl-fuzz -i tests/chartfuzz -o o \
+          -x tests/chartfuzz.dict ./fuzzchart
 
 [uv]: https://docs.astral.sh/uv/

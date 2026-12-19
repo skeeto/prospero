@@ -840,6 +840,7 @@ static Str istr(Arena *a, i64 v)
 #if PROSPERO_GUI
 #  include "sched.cpp"
 #  include "highlight.cpp"
+#  include "chart.cpp"
 #  include "doc.cpp"
 #  include "layout.cpp"
 #  include "view.cpp"
@@ -860,6 +861,7 @@ static Str istr(Arena *a, i64 v)
 #  include "a11y.cpp"
 #  include "test/sched_test.cpp"
 #  include "test/highlight_test.cpp"
+#  include "test/chart_test.cpp"
 #  include "test/doc_test.cpp"
 #  include "test/layout_test.cpp"
 #  include "test/view_test.cpp"
@@ -975,10 +977,20 @@ int main()
     #if PROSPERO_GUI
     test_sched(&t);
     test_highlight(&t);
+    test_chartvalues(&t);
+    test_chartformats(&t);
+    test_chartparse(&t);
+    test_chartreasons(&t);
+    test_chartdata(&t);
+    test_chartscene(&t);
+    test_chartscene2(&t);
+    test_chartprep(&t);
+    test_chartedges(&t);
     test_doc(&t);
     test_docfront(&t);
     test_layout(&t);
     test_layoutimage(&t);
+    test_layoutchart(&t);
     test_view(&t);
     test_viewpanels(&t);
     test_viewcuts(&t);

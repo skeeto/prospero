@@ -3816,6 +3816,7 @@ GUI_PROMPTS = ("Ask a plugin", "Use a plugin tool", "Show a plugin display", "Ac
                "Edit the lines", "Edit the far file", "Plan the far change",
                "Remove the lines",
                "Restore the lines", "Show the images", "Swap the image",
+               "Show the charts", "Swap the data",
                "Show the far image", "Link the pages", "Link the far page",
                "Run a command to stop", "Read a long prompt",
                "Run a long command tool", "Run a command tool to stop",
@@ -3844,6 +3845,54 @@ GUI_IMAGES = """The images:
 ![A shape](files/shape.svg)
 
 ![Missing](files/missing.png)
+"""
+
+# The charts "Show the charts" draws (chart.cpp): one whose mark isn't
+# drawn and one not JSON, each its code under why; a line from a CSV of
+# tests/gui.py's files fixtures, which "Swap the data" rewrites; and a
+# bar chart of inline data, last, so it is on screen, its spec taller
+# as source than as a chart
+GUI_CHART_LINE = """```vegalite
+{"title": "Visits by month", "height": 120,
+ "data": {"url": "files/data.csv"},
+ "mark": "line",
+ "encoding": {"x": {"field": "month", "type": "temporal"},
+              "y": {"field": "visits", "type": "quantitative"}}}
+```
+"""
+
+GUI_CHARTS = """The charts:
+
+```vega-lite
+{"title": "Boxes", "data": {"values": [{"v": 1}, {"v": 2}]},
+ "mark": "boxplot", "encoding": {"y": {"field": "v", "type": "quantitative"}}}
+```
+
+```vega-lite
+{"mark": bar}
+```
+
+""" + GUI_CHART_LINE + """
+```vega-lite
+{
+  "title": "Sales by region",
+  "description": "Sales by region, a bar chart",
+  "height": 120,
+  "data": {
+    "values": [
+      {"region": "East", "sales": 10},
+      {"region": "West", "sales": 25},
+      {"region": "East", "sales": 5},
+      {"region": "North", "sales": 7}
+    ]
+  },
+  "mark": "bar",
+  "encoding": {
+    "x": {"field": "region", "type": "nominal"},
+    "y": {"aggregate": "sum", "field": "sales"}
+  }
+}
+```
 """
 
 # The files "Cite the files" writes and links: 300 numbered lines of C,
@@ -3880,6 +3929,20 @@ Status: ✅ built, ❌ one test, 🚀 shipped, 🐛 fixed, ✔ checked, ★ star
 
 CJK, from the system's fonts: 中文的问候，**日本語のかな**、*한국어 텍스트*, `代码 コード`.
 
+```vega-lite
+{"title": "Builds by week", "height": 90,
+ "data": {"values": [
+   {"week": "W1", "os": "Linux", "n": 5}, {"week": "W1", "os": "macOS", "n": 3},
+   {"week": "W1", "os": "Windows", "n": 4}, {"week": "W1", "os": "BSD", "n": 1},
+   {"week": "W1", "os": "XP", "n": 2}, {"week": "W2", "os": "Linux", "n": 6},
+   {"week": "W2", "os": "macOS", "n": 2}, {"week": "W2", "os": "Windows", "n": 5},
+   {"week": "W2", "os": "BSD", "n": 2}, {"week": "W2", "os": "XP", "n": 1}]},
+ "mark": "bar",
+ "encoding": {"x": {"field": "week", "type": "ordinal"},
+              "y": {"field": "n", "type": "quantitative"},
+              "color": {"field": "os", "type": "nominal"}}}
+```
+
 """
 
 GUI_FAILED = set()  # (model, messages so far): turns that failed once
@@ -3913,6 +3976,17 @@ static int sum(int *a, int n)
 
 """ + "".join(f"- Note {i}: the transcript scrolls, selects and copies this line.\n"
               for i in range(60)) + """
+The steps, as a chart:
+
+```vega-lite
+{"title": "Steps by tool", "height": 100,
+ "data": {"values": [{"tool": "read", "ms": 12}, {"tool": "edit", "ms": 30},
+                     {"tool": "shell", "ms": 3000}]},
+ "mark": "bar",
+ "encoding": {"x": {"field": "tool", "type": "nominal", "sort": null},
+              "y": {"field": "ms", "type": "quantitative", "title": "Time (ms)"}}}
+```
+
 > That is all, for now.
 """
 
@@ -4054,6 +4128,15 @@ def sc_gui(model, n, req):
             yield from tool(model, n, "shell", {"command": "cp files/swap-b.png files/swap.png"})
         else:
             yield from answer(model, "Swapped: ![Swapped](files/swap.png)\n")
+    elif "Show the charts" in prompt:
+        yield from answer(model, GUI_CHARTS)
+    elif "Swap the data" in prompt:
+        # files/data.csv rewritten by a tool with fewer rows: drawn anew,
+        # in the answer before and in this one
+        if step == 0:
+            yield from tool(model, n, "shell", {"command": "cp files/data-b.csv files/data.csv"})
+        else:
+            yield from answer(model, "Swapped:\n\n" + GUI_CHART_LINE)
     elif "Remove the lines" in prompt or "Restore the lines" in prompt:
         # The file shown (after "Edit the lines") deleted, then written
         # again: the pane says it's gone, then shows it again

@@ -1232,7 +1232,8 @@ static void test_tools(Test *t)
         Str bullet = "- When you mention files in replies, link them in Markdown";
         iz  at     = find(links, bullet);
         expect(t, "file links in the system prompt", istr(a, at>=0 &&
-               find(links, "linked as ![alt](path), shows inline.\n\nWorking directory: /w\n")>at &&
+               find(links, "linked as ![alt](path), shows inline, and a ```vega-lite block of JSON "
+                           "shows as a chart.\n\nWorking directory: /w\n")>at &&
                find(with, bullet)<0 && find(without, bullet)<0), "1");
         re.deny &= ~(u32)TOOL_TERMMASK;
         Str run    = "- When the user must run a command themselves";

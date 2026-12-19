@@ -60,6 +60,14 @@ struct Measure {
     void         *imgctx;
     ImgWhere     *at;
     u32           imggen;
+    // Charts: a closed chart block's box (chartbox), null for none; 0 by
+    // 0 for its code, with note a line above it saying why it is not
+    // drawn. Set per message: its view and index, and whether it streams,
+    // when a fence not closed yet says nothing
+    ImgBox      (*chart)(void *imgctx, Measure *m, Doc *d, i32 bi, f32 width);
+    void         *chartctx;
+    i32           chartmsg;
+    b32           streaming;
 };
 
 enum : u32 {
@@ -92,6 +100,7 @@ enum : i32 {
     DECO_RULE,      // horizontal rule
     DECO_HEADERBG,  // table header row background
     DECO_GRID,      // table cell border line
+    DECO_CHART,     // a chart drawn in place of its code (ui's drawchart)
 };
 
 struct Deco {
@@ -428,6 +437,23 @@ static ImgBox imagebox(Measure *m, Doc *d, i32 bi, f32 width)
     return m->image(m->imgctx, m->at, d->links[b->img], width);
 }
 
+// A chart block's box at a width (DOC_CODE with chart set): the hook's,
+// once its fence is closed; before, none while it streams, else a note
+// that it isn't closed. None without the hook.
+static ImgBox chartbox(Measure *m, Doc *d, i32 bi, f32 width)
+{
+    DocBlock *b = &d->blocks[bi];
+    ImgBox    r = {};
+    if (b->type!=DOC_CODE || !b->chart || !m->chart) {
+        return r;
+    } else if (!b->closed) {
+        r.note = !m->streaming;
+        r.key  = r.note ? 0x9c0a5e11e0f0c105u : 0;
+        return r;
+    }
+    return m->chart(m->imgctx, m, d, bi, width);
+}
+
 static Wrap newwrap(Arena *perm, Measure *m, BlockLayout *bl, Piece *pieces)
 {
     Wrap w = {};
@@ -461,12 +487,25 @@ static BlockLayout *layoutblock(Arena *perm, Measure *m, Doc *d, i32 bi,
     w.x     = x0;
     w.width = w0;
 
-    if (b->type == DOC_CODE) {
+    // A chart: drawn in place of its code, else maybe a note above it
+    ImgBox cb    = chartbox(m, d, bi, w0);
+    b32    drawn = cb.w>0 && cb.h>0;
+    f32    noteh = 0;  // the note's line, and the gap under it
+    if (!drawn && cb.note) {
+        FontMetrics f = m->font(m->ctx, STYLE_DIM);
+        Line l = {};
+        l.h    = f.lineh;
+        l.base = f.ascent;
+        bl->lines = push(perm, bl->lines, l);
+        noteh = f.lineh + sp.tight;
+    }
+
+    if (b->type==DOC_CODE && !drawn) {
         w.code   = 1;
         w.x0    += sp.pad;
         w.x      = w.x0;
         w.width -= 2*sp.pad;
-        w.y      = sp.pad;
+        w.y      = noteh + sp.pad;
         FontMetrics f = m->font(m->ctx, STYLE_CODE);
         w.lineh  = f.lineh;
         w.ascent = f.ascent;
@@ -489,7 +528,28 @@ static BlockLayout *layoutblock(Arena *perm, Measure *m, Doc *d, i32 bi,
     }
 
     ImgBox box = imagebox(m, d, bi, w0);
-    if (box.w>0 && box.h>0) {
+    if (drawn) {
+        // The chart: its code's first and last pieces, runs drawing
+        // nothing across its box, so that a spec of thousands of pieces
+        // has two runs, on one line its height
+        i32 n = b->npiece<2 ? b->npiece : 2;
+        for (i32 i = 0; i < n; i++) {
+            Run r = {};
+            r.piece = i ? b->npiece-1 : 0;
+            r.x     = x0 + cb.w*(f32)i/(f32)n;
+            r.w     = cb.w / (f32)n;
+            r.b1    = (i32)w.pieces[r.piece].text.len;
+            r.flags = RUN_NODRAW;
+            bl->runs = push(perm, bl->runs, r);
+        }
+        Line l = {};
+        l.h    = cb.h;
+        l.base = w.ascent;  // a list marker beside its top
+        l.nrun = (i32)bl->runs.len;
+        bl->lines = push(perm, bl->lines, l);
+        w.y = cb.h;
+        adddeco(&w, DECO_CHART, x0, 0, cb.w, cb.h, "");
+    } else if (box.w>0 && box.h>0) {
         // The image: its alt text's pieces, runs drawing nothing side by
         // side across its box, on one line its height
         f32 pw = box.w / (f32)(b->npiece>0 ? b->npiece : 1);
@@ -510,7 +570,7 @@ static BlockLayout *layoutblock(Arena *perm, Measure *m, Doc *d, i32 bi,
         w.y = box.h;
     } else {
         wrappieces(&w, 0, b->npiece);
-        if ((i32)bl->runs.len>w.run0 || !bl->lines.len) {
+        if ((i32)bl->runs.len>w.run0 || bl->lines.len==(noteh>0 ? 1 : 0)) {
             endline(&w);  // the last line, or an empty block's one line
         }
         if (box.note) {
@@ -519,9 +579,9 @@ static BlockLayout *layoutblock(Arena *perm, Measure *m, Doc *d, i32 bi,
     }
 
     f32 h = w.y;
-    if (b->type == DOC_CODE) {
+    if (b->type==DOC_CODE && !drawn) {
         h += sp.pad;
-        adddeco(&w, DECO_CODEBG, x0, 0, w0, h, "");
+        adddeco(&w, DECO_CODEBG, x0, noteh, w0, h-noteh, "");
     }
     if (b->item && bl->lines.len) {
         Line *l      = &bl->lines[0];
@@ -786,6 +846,9 @@ static BlockLayout *getlayout(LayoutCache **cache, Arena *perm, Measure *m,
     if (b->type == DOC_IMAGE) {
         Spacing sp = spacing(m);  // its box as layoutblock asks for it
         hash ^= imagebox(m, d, bi, blockroom(&sp, b, width)).key * 1111111111111111111u;
+    } else if (b->type==DOC_CODE && b->chart) {
+        Spacing sp = spacing(m);  // likewise a chart's
+        hash ^= chartbox(m, d, bi, blockroom(&sp, b, width)).key * 1111111111111111111u;
     }
     u64    key  = layoutkey(hash, width, scale);
     LayoutCache **slot = cache;

@@ -1272,6 +1272,10 @@ static void namedrect(Gui *, Str, ImVec2, ImVec2);
 static b32  codelinkdrawn(Gui *, Arena, LinkFrom *, Str);
 static void drawinline(Gui *, Arena, ImDrawList *, ImDrawListSplitter *, GuiSession *,
                        ImgWhere *, Doc *, i32, Placed *, ImVec2, Range, f32, b32);
+static void drawchart(Gui *, Arena, ImDrawList *, ImDrawListSplitter *, GuiSession *,
+                      ImgWhere *, View *, Doc *, i32, Placed *, ImVec2, Range, f32, b32);
+static b32  drawchartbuttons(Gui *, Arena, View *, i32, i32, f32, f32, b32);
+static Str  chartitemname(Arena *, View *, i32, i32, Str);
 
 static void drawblock(Gui *g, Arena scratch, ImDrawList *dl, ImDrawListSplitter *sp,
                       Doc *d, i32 msg, Placed *p, ImVec2 origin, Range sel,
@@ -1285,6 +1289,7 @@ static void drawblock(Gui *g, Arena scratch, ImDrawList *dl, ImDrawListSplitter 
     Fonts       *f      = &g->fonts;
     Palette     *pal    = g->pal;
     b32          code   = b->type==DOC_CODE || b->type==DOC_LINE;
+    b32          chart  = 0;  // drawn in place of its runs (drawchart)
 
     for (iz i = 0; i < bl->decos.len; i++) {
         Deco *dc = &bl->decos[i];
@@ -1308,6 +1313,9 @@ static void drawblock(Gui *g, Arena scratch, ImDrawList *dl, ImDrawListSplitter 
             sp->SetCurrentChannel(dl, CH_TEXT);
             dl->AddRectFilled(a, v2(z.x>a.x+1 ? z.x : a.x+1, z.y>a.y+1 ? z.y : a.y+1),
                               fade(pal->rule, alpha));
+            break;
+        case DECO_CHART:
+            chart = 1;
             break;
         case DECO_MARKER: {
             sp->SetCurrentChannel(dl, CH_TEXT);
@@ -1357,7 +1365,7 @@ static void drawblock(Gui *g, Arena scratch, ImDrawList *dl, ImDrawListSplitter 
         if (cap0 >= 0) {
             drawkbd(g, dl, ox+cap0, ox+cap1, ly, l->h, alpha);
         }
-        for (i32 k = 0; k < l->nrun; k++) {
+        for (i32 k = 0; k<l->nrun && !chart; k++) {
             Run   *r  = &bl->runs[l->run0+k];
             Piece *pc = &pieces[r->piece];
             f32    x0 = 0, x1 = 0;  // the run's selected part, if any
@@ -4755,7 +4763,7 @@ static CodeRun coderun(Gui *g, View *v, Arena *a, i32 msg, i32 block)
     DocBlock *k = &d->blocks[block];
     if (k->type!=DOC_CODE || !k->fence || !termrunlang(k->lang)) {
         return r;
-    } else if (blocklines(d, block).end <= lineend(d->src, k->off1)) {
+    } else if (!k->closed) {
         return r;  // its fence not closed yet
     }
     TermRunBlock b = termrunblock(a, k->lang, copyblock(v, a, msg, block));
@@ -4791,11 +4799,14 @@ static void drawcodecopy(Gui *g, Arena scratch, View *v, i32 msg, Placed *pl, Im
     BlockLayout *bl = pl->bl;
     Deco        *bg = 0;
     for (iz i = 0; i<bl->decos.len && !bg; i++) {
-        bg = bl->decos[i].kind==DECO_CODEBG ? &bl->decos[i] : 0;
+        i32 k = bl->decos[i].kind;
+        bg = k==DECO_CODEBG || k==DECO_CHART ? &bl->decos[i] : 0;
     }
     if (!bg) {
         return;
     }
+    b32 chart = bg->kind == DECO_CHART;  // drawn: its spec copied, no Run
+    aim = aim && !chart;
     f32     sc = g->scale;
     ImVec2  a  = v2(origin.x+bg->x, origin.y+pl->y+bg->y);
     ImVec2  z  = v2(a.x+bg->w, a.y+bg->h);
@@ -4829,7 +4840,11 @@ static void drawcodecopy(Gui *g, Arena scratch, View *v, i32 msg, Placed *pl, Im
     b32 go = ImGui::Button(label, v2(bw, 0));
     ImGui::PopStyleVar();
     ImGui::PopID();
-    itemtip("Copy the code");
+    itemtip(chart ? "Copy the chart's spec" : "Copy the code");
+    if (chart) {
+        Arena t = scratch;
+        itemnamed(g, chartitemname(&t, v, msg, pl->block, "chart copy "));
+    }
     if (aimed) {
         itemrect(g, RECT_CODECOPY);
     }
@@ -4843,6 +4858,9 @@ static void drawcodecopy(Gui *g, Arena scratch, View *v, i32 msg, Placed *pl, Im
         g->copiedat   = g->sched.now;
     }
 
+    if (drawchartbuttons(g, scratch, v, msg, pl->block, z.x - bw - 8*sc, by, chart)) {
+        return;  // a chart's Source, or as source its Chart, in Run's place
+    }
     Arena   t  = scratch;
     CodeRun cr = runs ? coderun(g, v, &t, msg, pl->block) : CodeRun{};
     if (!cr.kind) {
@@ -5083,7 +5101,7 @@ static void drawmsgtext(Gui *g, Arena scratch, ImDrawList *dl, ImDrawListSplitte
         }
     }
     ImgWhere    where = {};
-    ImgWhere   *at    = d->images.len ? msgimages(v, i, &where) : 0;
+    ImgWhere   *at    = d->images.len || d->charts ? msgimages(v, i, &where) : 0;
     GuiSession *s     = ta->permsg ? g->sess : ta->from ? ta->from->s : 0;
     for (iz k = k0; k < ml->blocks.len; k++) {
         Placed *pl = &ml->blocks[k];
@@ -5093,6 +5111,8 @@ static void drawmsgtext(Gui *g, Arena scratch, ImDrawList *dl, ImDrawListSplitte
         drawblock(g, scratch, dl, sp, d, i, pl, origin, sel, mk, top, bot, alpha, from);
         if (at && d->blocks[pl->block].type==DOC_IMAGE) {
             drawinline(g, scratch, dl, sp, s, at, d, i, pl, origin, sel, alpha, 0);
+        } else if (d->blocks[pl->block].chart) {
+            drawchart(g, scratch, dl, sp, s, at, v, d, i, pl, origin, sel, alpha, 0);
         }
     }
     if (v->msgs[i].lines) {
@@ -5142,6 +5162,10 @@ static f32 drawtail(Gui *g, Arena scratch, ImDrawList *dl, ImDrawListSplitter *s
                 ImgWhere where = {};
                 ImgWhere *at   = msgimages(ta->v, i, &where);
                 drawinline(g, scratch, dl, sp, 0, at, d, i, pl, origin, none, alpha, 1);
+            } else if (d->blocks[pl->block].chart) {
+                ImgWhere where = {};
+                ImgWhere *at   = msgimages(ta->v, i, &where);
+                drawchart(g, scratch, dl, sp, 0, at, ta->v, d, i, pl, origin, none, alpha, 1);
             }
         }
     }
@@ -7074,14 +7098,17 @@ static void drawtranscript(Gui *g)
         if (ImGui::MenuItem("Copy Message", 0, false, onmsg)) {
             copymessage(g, g->menumsg);
         }
-        // A right-click inside a code block the Run button runs
-        Arena   t  = g->frame;
-        CodeRun cr = {};
+        // A right-click inside a code block: Run, if its Run button
+        // runs it, and a chart's shown as source, its chart again
+        Arena     t  = g->frame;
+        CodeRun   cr = {};
+        DocBlock *cb = 0;
         if (onmsg && g->menuoff>=0 && !v->msgs[g->menumsg].lines) {
             Doc *d = msgdoc(v, g->menumsg);
             i32  b = blockat(d, g->menuoff);
             if (b>=0 && g->menuoff>=d->blocks[b].off0 && g->menuoff<=d->blocks[b].off1) {
                 cr = coderun(g, v, &t, g->menumsg, b);
+                cb = &d->blocks[b];
             }
         }
         if (cr.kind) {
@@ -7089,6 +7116,14 @@ static void drawtranscript(Gui *g)
                 termrun(g, g->sess, cr.lang, cr.text, cr.key);
             }
             itemnamed(g, "text run");
+        }
+        if (cb && cb->type==DOC_CODE && cb->chart && cb->closed &&
+                chartsrcon(v, g->menumsg, cb)) {
+            if (menutip(g, &t, "Show chart", {}, "Show the chart its spec describes", 0)) {
+                chartsrcset(v, g->menumsg, cb, 0);
+                scheddirty(&g->sched);
+            }
+            itemnamed(g, "text show chart");
         }
         b32 forked = forkitem(g, t, onmsg ? &v->msgs[g->menumsg] : 0);
         sideitem(g, t, v, !forked);

@@ -113,8 +113,18 @@ enum : i32 {
 };
 
 // The longest folder a view's images are from (viewimages), as the
-// image cache's paths are at most INLINE_PATHMAX
-enum : i32 { VIEW_IMGBASE = 1024 };
+// image cache's paths are at most INLINE_PATHMAX; the chart blocks a
+// view keeps shown as their source (chartsrcset)
+enum : i32 { VIEW_IMGBASE = 1024, VIEW_CHARTSRC = 16 };
+
+// A chart block shown as its source: its key (chartsrckey), 0 for a free
+// slot, its message, to lay out again when it's let go, and when it was
+// set, the oldest let go first.
+struct ChartSrc {
+    u64 key;
+    i32 msg;
+    i64 seq;
+};
 
 // How tool rows fold ([ui] tools)
 enum : i32 {
@@ -638,6 +648,7 @@ struct Sel {
 };
 
 // Documents and layouts of every view, reset together when full.
+struct ChartMemo;  // chartui.cpp's
 struct ViewCache {
     Arena        arena;
     byte        *base;
@@ -645,6 +656,7 @@ struct ViewCache {
     i32          gen;
     HlMemo      *memo;
     LayoutCache *lcache;
+    ChartMemo   *charts;  // charts parsed and prepared, by their code
 };
 
 struct View {
@@ -716,6 +728,10 @@ struct View {
     u64             imghost;
     i32             imgbaselen;
     u8              imgbase[VIEW_IMGBASE];
+    // Charts shown as their source (Source), by message and code
+    // (chartsrckey), the oldest let go past VIEW_CHARTSRC
+    ChartSrc        chartsrc[VIEW_CHARTSRC];
+    i64             nchartsrc;  // those set so far, for ChartSrc.seq
     Str             model;
     Str             endpoint;
     Str             shell;      // the shell commands run in, by name
@@ -876,6 +892,7 @@ static b32 cachereset(ViewCache *c, b32 force)
         c->gen++;
         c->memo   = 0;
         c->lcache = 0;
+        c->charts = 0;
         return 1;
     }
     return 0;
@@ -2595,6 +2612,75 @@ static ImgWhere *msgimages(View *v, i32 i, ImgWhere *w)
     w->base = v->imgbaselen<0 ? msgcwd(v, i) : Str{v->imgbase, v->imgbaselen};
     // No folder, or none on its host, as a container's /work on Windows
     return w->base.len && pathroot(w->base, w->win)>0 ? w : 0;
+}
+
+// The measure message i is laid out with: where its images are (in at),
+// and for its charts, its view, its index, and whether it streams.
+static Measure msgmeasure(View *v, i32 i, Measure *ms, ImgWhere *at)
+{
+    Measure mm = *ms;
+    mm.at        = msgimages(v, i, at);
+    mm.chartctx  = v;
+    mm.chartmsg  = i;
+    mm.streaming = v->msgs[i].prov;
+    return mm;
+}
+
+// A chart block's key among a view's shown as source: its message, its
+// code (DocBlock.codekey), so that a changed spec is a chart again, and
+// which block of that code it is in the message (codenth), which the
+// blocks after it don't change as the message streams.
+static u64 chartsrckey(i32 msg, DocBlock *b)
+{
+    Hash64 h = {b->codekey};
+    hashword(&h, (u64)(u32)msg);
+    hashword(&h, (u64)(u32)b->codenth);
+    return hashfinal(&h) | 1;
+}
+
+static b32 chartsrcon(View *v, i32 msg, DocBlock *b)
+{
+    u64 key = chartsrckey(msg, b);
+    for (i32 i = 0; i < VIEW_CHARTSRC; i++) {
+        if (v->chartsrc[i].key == key) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void chartsrcrelayout(View *v, i32 msg)
+{
+    if (msg>=0 && msg<v->msgs.len) {
+        v->msgs[msg].layoutw = -1;
+    }
+}
+
+// Show a chart block as its source (on) or as the chart: its message
+// laid out again. It takes a free slot, else the oldest's, whose chart
+// is drawn again.
+static void chartsrcset(View *v, i32 msg, DocBlock *b, b32 on)
+{
+    u64 key = chartsrckey(msg, b);
+    i32 pick = 0;
+    for (i32 i = 0; i < VIEW_CHARTSRC; i++) {
+        ChartSrc *c = v->chartsrc + i;
+        if (c->key == key) {
+            *c = {};
+        }
+        ChartSrc *p = v->chartsrc + pick;
+        if (p->key && (!c->key || c->seq<p->seq)) {
+            pick = i;
+        }
+    }
+    if (on) {
+        ChartSrc *c = v->chartsrc + pick;
+        if (c->key) {
+            chartsrcrelayout(v, c->msg);
+        }
+        *c = {key, msg, ++v->nchartsrc};
+    }
+    chartsrcrelayout(v, msg);
 }
 
 // A markdown code span holding s, whatever backticks it has.
@@ -4685,7 +4771,8 @@ static MsgLayout *msglayout(View *v, i32 i, Measure *ms, f32 width, f32 scale)
         m->tline     = !m->tline;  // the foot it is laid out with (msgfoot)
         v->topsdirty = 1;
     }
-    b32 imgs = m->doc && m->docgen==c->gen && m->doc->images.len;  // as last laid out
+    b32 imgs = m->doc && m->docgen==c->gen &&  // as last laid out
+               (m->doc->images.len || m->doc->charts);
     if (m->layoutver!=m->ver || m->layoutgen!=c->gen || m->layoutw!=width ||
             !m->measured || (imgs && m->layoutimg!=ms->imggen)) {
         if ((m->collapsed && !m->peek) || msghidden(v, m) ||
@@ -4696,8 +4783,7 @@ static MsgLayout *msglayout(View *v, i32 i, Measure *ms, f32 width, f32 scale)
         } else {
             Doc     *d  = msgdoc(v, i);
             ImgWhere at = {};
-            Measure  mm = *ms;
-            mm.at     = msgimages(v, i, &at);
+            Measure  mm = msgmeasure(v, i, ms, &at);
             m->layout = layoutmsg(&c->lcache, &c->arena, &mm, d, width, scale);
             v->laidout++;
         }
@@ -5241,15 +5327,6 @@ static i32 linestart(Str s, i32 off)
     return off;
 }
 
-// Whether a line is a code fence, past any container prefix.
-static b32 fenceline(Str line)
-{
-    iz i = 0;
-    for (; i<line.len && (line[i]==' ' || line[i]=='>' || line[i]=='\t'); i++) {}
-    Str t = cuthead(line, i);
-    return startswith(t, "```") || startswith(t, "~~~");
-}
-
 // The source lines of block i, with a code block's fences.
 static Range32 blocklines(Doc *d, iz i)
 {
@@ -5260,11 +5337,8 @@ static Range32 blocklines(Doc *d, iz i)
         if (k->npiece && r.beg>0) {
             r.beg = linestart(src, r.beg-1);  // the opening fence
         }
-        if (r.end < src.len) {
-            i32 ne = lineend(src, r.end+1);
-            if (fenceline(span(src.data+r.end+1, src.data+ne))) {
-                r.end = ne;  // the closing fence
-            }
+        if (k->closed) {
+            r.end = k->fence1;  // the closing fence, past blank lines
         }
     }
     return r;

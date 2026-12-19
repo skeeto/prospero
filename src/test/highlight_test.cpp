@@ -550,6 +550,8 @@ static void test_highlight(Test *t)
         // Fences take the same aliases
         u8 buf[16];
         expect(t, "hl.alias.toml", hlalias("TOML", buf, countof(buf)), "ini");
+        expect(t, "hl.alias.vegalite", hlalias("Vega-Lite", buf, countof(buf)), "json");
+        expect(t, "hl.alias.vega", hlalias("vega", buf, countof(buf)), "json");
         expect(t, "hl.alias.pl", hlalias("pl", buf, countof(buf)), "perl");
     }
 }

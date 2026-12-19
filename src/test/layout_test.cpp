@@ -171,6 +171,120 @@ static void test_layoutimage(Test *t)
     }
 }
 
+// A chart hook for tests, by its block's code: "bar" is 300 by 200
+// units, fit to the width; "bad" is not drawn, a note above its code;
+// anything else is its code. The int at imgctx, if any, makes "bar"
+// twice the size, a change of state.
+static ImgBox fakechart(void *ctx, Measure *, Doc *d, i32 bi, f32 width)
+{
+    ImgBox r    = {};
+    Str    code = trim(d->blocks[bi].code);
+    i32    big  = ctx ? *(i32 *)ctx : 0;
+    if (code == "bar") {
+        f32 w = big ? 600.0f : 300.0f;
+        r.w   = w<width ? w : width;
+        r.h   = r.w * 2 / 3;
+        r.key = big ? 11 : 1;
+    } else if (code == "bad") {
+        r.note = 1;
+        r.key  = 3;
+    }
+    return r;
+}
+
+// Its layout as layoutshow's, then its decorations: chart@x,y,w,h and
+// bg@y,h for a code block's background.
+static Str chartmsgshow(Arena *a, Str src, f32 width, b32 hook, b32 streaming)
+{
+    Measure      m     = fixedmeasure();
+    LayoutCache *cache = 0;
+    if (hook) {
+        m.chart = fakechart;
+    }
+    m.streaming = streaming;
+    Doc      *d  = parsedoc(a, src, 0);
+    MsgLayout ml = layoutmsg(&cache, a, &m, d, width, 1);
+    Buf       b(a, 256);
+    for (iz i = 0; i < ml.blocks.len; i++) {
+        if (i) print(&b, "| ");
+        print(&b, layoutshow(a, d, &ml.blocks[i]));
+        BlockLayout *bl = ml.blocks[i].bl;
+        for (iz k = 0; k < bl->decos.len; k++) {
+            Deco *dc = &bl->decos[k];
+            if (dc->kind == DECO_CHART) {
+                print(&b, "chart@");
+                print(&b, (i64)dc->x);  putbyte(&b, ',');
+                print(&b, (i64)dc->y);  putbyte(&b, ',');
+                print(&b, (i64)dc->w);  putbyte(&b, ',');
+                print(&b, (i64)dc->h);  putbyte(&b, ' ');
+            } else if (dc->kind == DECO_CODEBG) {
+                print(&b, "bg@");
+                print(&b, (i64)dc->y);  putbyte(&b, ',');
+                print(&b, (i64)dc->h);  putbyte(&b, ' ');
+            }
+        }
+    }
+    print(&b, "h=");
+    print(&b, (i64)ml.h);
+    return finish(&b);
+}
+
+static void test_layoutchart(Test *t)
+{
+    Arena perm = t->perm;
+    Arena *a   = &perm;
+
+    // Drawn: one line its height, the code's first and last pieces as
+    // two runs drawing nothing, no code background
+    expect(t, "layout.chart", chartmsgshow(a, "```vega-lite\nbar\n```", 400, 1, 0),
+           "0:0[/]150[/] chart@0,0,300,200 h=200");
+    expect(t, "layout.chartfit", chartmsgshow(a, "```vega-lite\nbar\n```", 150, 1, 0),
+           "0:0[/]75[/] chart@0,0,150,100 h=100");
+    // Not drawn: a note's line above the code, its background below it
+    expect(t, "layout.chartnote", chartmsgshow(a, "```vega-lite\nbad\n```", 400, 1, 0),
+           "0: 31:8[bad]38[/] bg@23,36 h=59");
+    expect(t, "layout.chartcode", chartmsgshow(a, "```vega-lite\n{}\n```", 400, 1, 0),
+           "8:8[{}]28[/] bg@0,36 h=36");
+    expect(t, "layout.chartnohook", chartmsgshow(a, "```vega-lite\nbar\n```", 400, 0, 0),
+           "8:8[bar]38[/] bg@0,36 h=36");
+    expect(t, "layout.chartjson", chartmsgshow(a, "```json\nbar\n```", 400, 1, 0),
+           "8:8[bar]38[/] bg@0,36 h=36");
+    // An open fence: its code while it streams, else a note
+    expect(t, "layout.chartstream", chartmsgshow(a, "```vega-lite\nbar", 400, 1, 1),
+           "8:8[bar]38[/] bg@0,36 h=36");
+    expect(t, "layout.chartopen", chartmsgshow(a, "```vega-lite\nbar", 400, 1, 0),
+           "0: 31:8[bar]38[/] bg@23,36 h=59");
+    // Indented in a list item, its marker beside it
+    expect(t, "layout.chartitem", chartmsgshow(a, "- x\n\n  ```vega-lite\n  bar\n  ```", 400, 1, 0),
+           "0:32[x] | 32:32[/]182[/] chart@32,0,300,200 h=232");
+
+    // The box's state is the layout's key: a change lays it out again;
+    // the fence closing too, its block's hash changing
+    {
+        i32          big   = 0;
+        Measure      m     = fixedmeasure();
+        LayoutCache *cache = 0;
+        m.chart  = fakechart;
+        m.imgctx = &big;
+        Doc      *d  = parsedoc(a, "```vega-lite\nbar\n```", 0);
+        MsgLayout l0 = layoutmsg(&cache, a, &m, d, 1000, 1);
+        MsgLayout l1 = layoutmsg(&cache, a, &m, d, 1000, 1);
+        big = 1;
+        MsgLayout l2 = layoutmsg(&cache, a, &m, d, 1000, 1);
+        expect(t, "layout.chartcached", istr(a, l0.blocks[0].bl==l1.blocks[0].bl), "1");
+        expect(t, "layout.chartkey", istr(a, (i64)l2.h), "400");
+
+        big = 0;
+        m.streaming = 1;
+        Doc      *o  = parsedoc(a, "```vega-lite\nbar", 0);
+        MsgLayout l3 = layoutmsg(&cache, a, &m, o, 1000, 1);
+        MsgLayout l4 = layoutmsg(&cache, a, &m, d, 1000, 1);
+        expect(t, "layout.chartstreamcode", istr(a, (i64)l3.h), "36");
+        expect(t, "layout.chartclosed", istr(a, (i64)l4.h), "200");
+        expect(t, "layout.chartsame", istr(a, l4.blocks[0].bl==l0.blocks[0].bl), "1");
+    }
+}
+
 static void test_layout(Test *t)
 {
     Arena perm = t->perm;

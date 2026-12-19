@@ -64,6 +64,7 @@
 
 #include "sched.cpp"
 #include "highlight.cpp"
+#include "chart.cpp"   // pure: Vega-Lite specs to scenes (chartui.cpp draws them)
 #include "doc.cpp"
 #include "layout.cpp"
 #include "view.cpp"
@@ -1438,6 +1439,12 @@ struct GfsImage {
     i64        omtime;
     i64        oreadat;
     Str        err;      // why it was not read or decoded, else null
+    // A chart's data (chartui.cpp), not an image: its spec's source,
+    // parsed again here, then the rows its spec reads, in work
+    b32         chart;
+    Str         code;
+    i32         lang;    // chartlang's
+    ChartTable *table;   // Out, the rest of work past it the window's
 };
 
 struct InlineImg {
@@ -1473,6 +1480,16 @@ struct InlineImg {
     i64        ts;       // its first part's time, on its host's clock
     i32        again;    // restarts as it changed
     i32        lost;     // replies lost, asked again
+    // A chart's data, not an image (chartui.cpp), keyed by its path and
+    // its spec's code (chartdatakey): its spec's source, kept to be
+    // parsed again by each read, and the rows read, in raw, data then
+    // spanning what raw holds
+    b32         chart;
+    i32         lang;    // chartlang's
+    Region     *spec;
+    Str         code;    // in spec
+    ChartTable *table;   // in raw, once read
+    u32         ver;     // its table's, new with each (Charts.vers)
 };
 
 // An image's size, kept past its entry, so that a text laid out again
@@ -1509,6 +1526,57 @@ struct Inlines {
     i64        drawn;    // images drawn, likewise
     InlineSeen seen[INLINE_SEEN];  // likewise, by source, round
     i32        nseen;
+};
+
+// Charts (chartui.cpp): a fenced ```vega-lite block drawn as the chart its
+// spec describes (chart.cpp). Each view's cache keeps specs parsed and
+// prepared (ChartMemo); a spec's data file is an entry of the image
+// cache's (InlineImg.chart).
+enum : i32 {
+    CHART_SEEN   = 16,   // chart blocks drawn, remembered for the checklist
+    CHART_TIPMAX = 512,  // bytes of the readout kept for the checklist
+};
+
+enum : iz {
+    // Scratch for parsing (a spec's JSON tree, up to 40 times its 2 MiB)
+    // and preparing, the window's thread's
+    CHART_MEM     = sizeof(void *)==8 ? (iz)192<<20 : (iz)64<<20,
+    // A data file's read: the file, then this much scratch, then its rows
+    CHART_SCRATCH = sizeof(void *)==8 ? (iz)128<<20 : (iz)48<<20,
+    CHART_REGION  = sizeof(void *)==8 ? (iz)768<<20 : (iz)160<<20,
+};
+
+enum : i32 {  // ChartSeen.kind
+    CHS_NONE,
+    CHS_CHART,    // drawn
+    CHS_LOADING,  // its box, a placeholder while its data is read
+    CHS_NOTE,     // its code under "Chart not drawn: why"
+    CHS_SOURCE,   // its code, as the user chose (Source)
+};
+
+// A chart block drawn, for the checklist (--drive): by its title (the
+// spec's first line, else its accessible name), what showed, and where.
+struct ChartSeen {
+    u64   name;      // its title, hashed (inlinekey(0, title))
+    i64   frame;
+    i32   kind;      // CHS_*
+    i32   marks;     // hits the mouse can point at
+    u64   data;      // its data's version (chartdatakey's), 0 inline
+    f32   w, h;      // its box
+    View *v;         // its block, for its spec (copyblock)
+    i32   msg;
+    i32   block;
+    u8    why[96];   // CHS_NOTE's reason
+    i32   whylen;
+};
+
+struct Charts {
+    Region   *r;        // scratch (CHART_MEM), reserved as needed
+    u32       vers;     // data tables read: each its own version
+    u8        tip[CHART_TIPMAX];  // the last readout shown (CHK_CHARTTIP)
+    i32       tiplen;
+    ChartSeen seen[CHART_SEEN];   // by title, round
+    i32       nseen;
 };
 
 // An export of a session: Markdown made from its view, or its log as
@@ -2202,6 +2270,7 @@ struct Gui {
     CodeLinks          codelinks;  // inline code's files, found or not
     Images             img;        // screenshots
     Inlines            inl;        // images in text (inline.cpp)
+    Charts             chart;      // charts in text (chartui.cpp)
     b32                outopen;
     b32                outfocus;   // brought to the front next frame
 
@@ -14098,6 +14167,7 @@ static void   inlineagain(Gui *, GuiHost *);
 static void   inlinehostend(Gui *, GuiHost *);
 static void   inlinepump(Gui *);
 static ImgBox inlinebox(void *, ImgWhere *, Str, f32);
+static ImgBox chartboxhook(void *, Measure *, Doc *, i32, f32);
 
 static void browseopen(Gui *, Arena, u64, Str);
 static Str  browsewhy(Gui *, Arena *, u64, Str, Str *);
@@ -14112,6 +14182,7 @@ static void browseprune(Gui *, Arena);
 #include "files.cpp"
 #include "navgui.cpp"  // after files.cpp and term.cpp: FileTab, TermTab
 #include "inline.cpp"  // after files.cpp and navgui.cpp: guifsput, navjump
+#include "chartui.cpp" // after inline.cpp: its cache holds charts' data
 #include "browse.cpp"  // after files.cpp: guifsput, filelocal, reqheld
 #include "a11y_imgui.cpp"
 #include "builtin.cpp"
@@ -16790,6 +16861,18 @@ enum : i32 {
     CHK_INLINENOTE,   // text "SRC|NOTE": that image drawn lately, a note
                       // under its alt text starting NOTE
     CHK_INLINEQUIET,  // no frames while idle, inline images shown
+    CHK_CHART,        // text "TITLE", or "TITLE|marks N": each chart of that
+                      // title drawn lately is drawn, its data ready, N marks
+                      // the mouse can point at if said; dx 1, from a file
+    CHK_CHARTNOTE,    // text "TITLE|REASON": a chart block of that title
+                      // (empty, none) drawn lately shows its code under
+                      // "Chart not drawn: REASON..."
+    CHK_CHARTTIP,     // the last chart readout shown is text
+    CHK_CHARTSRC,     // the chart text drawn lately shows its source (dx
+                      // 1) or its chart (dx 0)
+    CHK_CHARTCOPY,    // the clipboard holds the spec of the chart text
+                      // drawn lately, as its block's code
+    CHK_CHARTQUIET,   // no frames while idle, charts shown
     CHK_THINKFOLD,
     CHK_THINKGREW,
     CHK_THINKQUIET,
@@ -17281,6 +17364,9 @@ static Str chknames[] = {
     "an inline image drawn at its size, its texture fit to its box",
     "an inline image not shown says why",
     "no frames while inline images show, once loaded",
+    "a chart drawn from its spec", "a chart not drawn says why",
+    "the chart's readout is as said", "the chart shows its source as said",
+    "the chart's spec copied", "no frames while charts show",
     "reasoning streams folded to one header with its count and clock",
     "the folded header's count grew as it streamed",
     "a pause in reasoning drew its clock each second, and little more",
@@ -17601,6 +17687,8 @@ enum : i32 {
     W_THUMBS,     // the session shown's thumbnails came, and drew
     W_INLINE,     // the inline images drawn lately are read, checked, and
                   // their textures made for the boxes they were drawn in
+    W_CHART,      // the charts drawn lately have their data read, checked,
+                  // and none waits for it
     W_LAUNCHED,   // an Open in browser ended since CHK_LAUNCHED last saw
     W_SHOT,       // the Screenshot window's image came, or failed
     W_THINKING,   // the session shown streams reasoning
@@ -17684,7 +17772,7 @@ static Str waitnames[] = {
     "the conversation's rewind", "a compaction", "the endpoint's line", "streaming", "the window to go",
     "the window to come back", "a background host", "the remote host",
     "the link to drop", "the remote to close", "the output", "a file",
-    "the includes", "the thumbnails", "the inline images", "a file opened", "the screenshot", "reasoning",
+    "the includes", "the thumbnails", "the inline images", "the charts", "a file opened", "the screenshot", "reasoning",
     "a pause in reasoning", "a tool to end", "turns", "the editor", "the plan to be read again", "a note",
     "a change to the session", "a compaction card",
     "a named item", "a launch to hand off", "the import", "the export",
@@ -18477,6 +18565,7 @@ static DriveOp m3ops[] = {
     {OP_CHECK, CHK_TOOLROWS, 0, 0, 0, ""},
     {OP_CHECK, CHK_DIFF, 0, 0, 0, ""},
     {OP_CHECK, CHK_LIVETAIL, 0, 0, 0, ""},
+    {OP_CHECK, CHK_CHART, 0, 0, 0, "Steps by tool|marks 3"},  // at its end
     {OP_SHOT, 0, 0, 0, 300, "1-tools"},
     // The liveness strip: amber after 15 s without data, and a retry's
     // countdown, drawn on deadlines alone
@@ -20815,6 +20904,70 @@ static DriveOp m3ops[] = {
     {OP_UP, 0, 0, 0, 300, ""},
     {OP_WAIT, W_LAUNCHED, 0, 0, 5000, ""},
     {OP_CHECK, CHK_LAUNCHED, 0, 0, 0, "/open/*/page.html"},
+    // Charts from vega-lite fences (chartui.cpp): a bar chart of inline
+    // data, at the bottom, and above it a line from a CSV in the folder;
+    // the bar's readout under the mouse, its spec copied, shown as source
+    // and back
+    {OP_MOVE, T_TRANSCRIPT, 0, 0, 100, ""},
+    {OP_PROMPT, 0, 0, 0, 1500, "Show the charts."},
+    {OP_WAIT, W_IDLE, 0, 0, 10000, ""},
+    {OP_WAIT, W_CHART, 0, 0, 10000, ""},
+    {OP_CHECK, CHK_CHART, 0, 0, 0, "Sales by region|marks 3"},
+    {OP_CHECK, CHK_CHART, 1, 0, 0, "Visits by month|marks 6"},
+    {OP_SHOT, 0, 0, 0, 300, "chart"},
+    {OP_MOVE, T_NAMED, 0, 0, 500, "chartmark Sales by region 0"},
+    {OP_CHECK, CHK_TOOLTIP, 0, 0, 0, ""},
+    {OP_CHECK, CHK_CHARTTIP, 0, 0, 0, "region: East\nSum of sales: 15"},
+    {OP_SHOT, 0, 0, 0, 300, "chart-tip"},
+    {OP_CLIPTEXT, 0, 0, 0, 100, "not the spec"},
+    {OP_WAIT, W_NAMED, 0, 0, 2000, "chart copy Sales by region"},
+    {OP_MOVE, T_NAMED, 0, 0, 300, "chart copy Sales by region"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_CHECK, CHK_CHARTCOPY, 0, 0, 0, "Sales by region"},
+    {OP_CLIPBACK, 0, 0, 0, 100, ""},
+    {OP_MOVE, T_NAMED, 0, 0, 300, "chart source Sales by region"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_CHARTSRC, 1, 0, 0, "Sales by region"},
+    {OP_SHOT, 0, 0, 0, 300, "chart-source"},
+    {OP_WAIT, W_NAMED, 0, 0, 2000, "chart show Sales by region"},
+    {OP_MOVE, T_NAMED, 0, 0, 300, "chart show Sales by region"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_CHARTSRC, 0, 0, 0, "Sales by region"},
+    // Its menu opens its data in Files; Markdown there draws its own
+    // chart of it, its data.url beside it
+    {OP_MOVE, T_NAMED, 0, 0, 300, "chart Visits by month"},
+    {OP_RDOWN, 0, 0, 0, 60, ""},
+    {OP_RUP, 0, 0, 0, 500, ""},
+    {OP_MOVE, T_NAMED, 0, 0, 300, "Open data in Files"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_WAIT, W_FILEREADY, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_FILEPATH, 0, 0, 0, "/files/data.csv"},
+    {OP_OPENFILE, 0, 0, 0, 300, "files/chart.md"},
+    {OP_WAIT, W_FILEREADY, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_FILEMODE, FMODE_MARKDOWN, 0, 0, ""},
+    {OP_WAIT, W_CHART, 0, 0, 10000, ""},
+    {OP_CHECK, CHK_CHART, 1, 0, 0, "Visits here|marks 6"},
+    {OP_SHOT, 0, 0, 0, 300, "chart-files"},
+    // Above them, the two not drawn: each its code under why
+    {OP_SHOWUSER, 0, 0, 0, 500, "Show the charts"},
+    {OP_CHECK, CHK_CHARTNOTE, 0, 0, 0, "|the mark boxplot isn't drawn here"},
+    {OP_CHECK, CHK_CHARTNOTE, 0, 0, 0, "|not JSON (unexpected character"},
+    {OP_SHOT, 0, 0, 0, 300, "chart-notes"},
+    // The CSV rewritten by a tool, with fewer rows: drawn anew, in the
+    // answer before, in this one, and in Files
+    {OP_PROMPT, 0, 0, 0, 1500, "Swap the data."},
+    {OP_WAIT, W_IDLE, 0, 0, 10000, ""},
+    {OP_WAIT, W_CHART, 0, 0, 10000, ""},
+    {OP_CHECK, CHK_CHART, 1, 0, 0, "Visits by month|marks 3"},
+    {OP_CHECK, CHK_CHART, 1, 0, 0, "Visits here|marks 3"},
+    {OP_SHOT, 0, 0, 0, 300, "chart-swapped"},
+    {OP_MOVE, T_EMPTY, 0, 0, 1000, ""},
+    {OP_MARK, 0, 0, 0, 2500, ""},
+    {OP_CHECK, CHK_CHARTQUIET, 0, 0, 0, ""},
     // A file here on a file system that stops responding (a test hook
     // stalls its path on the window's file workers): a slow one says
     // "Reading..." and opens; a dead one says so once its worker is
@@ -21320,6 +21473,7 @@ static DriveOp settingsops[] = {
     {OP_WAIT, W_CONFIGSET, 0, 0, 5000, ""},
     {OP_CHECK, CHK_DARK, 0, 0, 0, ""},
     {OP_MOVE, T_EMPTY, 0, 0, 1000, ""},
+    {OP_CHECK, CHK_CHART, 0, 0, 0, "Builds by week|marks 10"},  // in the shots
     {OP_SHOT, 0, 0, 0, 500, "dark"},
     // The session bar's toggles, Shell output on, Tool output off under
     // the mouse, then Shell output on under it, each with its tooltip
@@ -27863,6 +28017,14 @@ static DriveOp a11yops[] = {
 #ifdef __APPLE__
     {OP_A11Y, 0, 0, 0, 0, "ns has AXImage A test pattern"},
 #endif
+    // A chart (chartui.cpp), named by its spec's description
+    {OP_PROMPT, 0, 0, 0, 100, "Show the charts."},
+    {OP_WAIT, W_IDLE, 0, 0, 10000, ""},
+    {OP_WAIT, W_CHART, 0, 0, 10000, ""},
+    {OP_A11Y, 0, 0, 0, 0, "has image Sales by region, a bar chart"},
+#ifdef __APPLE__
+    {OP_A11Y, 0, 0, 0, 0, "ns has AXImage Sales by region, a bar chart"},
+#endif
 
     // A combo, Settings' pages while it is narrow: pressed, it opens on
     // its choices, the page shown selected
@@ -29700,12 +29862,149 @@ static b32 driveinlinecheck(Gui *g, i32 chk)
     return ok;
 }
 
+// The chart blocks of title drawn in the last few frames, into out (at
+// most CHART_SEEN); their count.
+static i32 drivecharts(Gui *g, Str title, ChartSeen **out)
+{
+    u64 h = inlinekey(0, title);
+    i32 n = 0;
+    for (i32 i = 0; i < CHART_SEEN; i++) {
+        ChartSeen *s = &g->chart.seen[i];
+        if (s->name==h && s->frame && s->frame>=g->total.frames-3) {
+            out[n++] = s;
+        }
+    }
+    return n;
+}
+
+// W_CHART: no data file read is in flight, each chart's drawn lately is
+// read and not stale, and no chart drawn lately waits for its data.
+static b32 drivechartdone(Gui *g)
+{
+    if (g->inl.jobs) {
+        return 0;
+    }
+    for (i32 i = 0; i < INLINE_SLOTS; i++) {
+        InlineImg *e = &g->inl.imgs[i];
+        if (e->state && e->chart && e->used>=g->total.frames-3 &&
+                (e->state==INL_NEW || e->stale || e->r)) {
+            return 0;
+        }
+    }
+    for (i32 i = 0; i < CHART_SEEN; i++) {
+        ChartSeen *s = &g->chart.seen[i];
+        if (s->frame>=g->total.frames-3 && s->kind==CHS_LOADING) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static b32 drivechartcheck(Gui *g, i32 chk)
+{
+    DriveOp   *op = &g->ops[g->drivepc-1];
+    Arena      a  = g->frame;
+    Buf        b(&a, 2048);
+    b32        ok = 0;
+    Cut        c  = cut(op->text, '|');
+    ChartSeen *seen[CHART_SEEN];
+    i32        n  = chk==CHK_CHARTTIP ? 0 : drivecharts(g, c.head, seen);
+    if (chk != CHK_CHARTTIP) {
+        print(&b, "drive: the chart \"");
+        print(&b, c.head);
+        print(&b, "\"");
+    }
+    if (chk!=CHK_CHARTTIP && !n) {
+        print(&b, " was not drawn lately");
+        guilog(g, finish(&b));
+        return 0;
+    }
+    static Str const kinds[] = {"none", "chart", "loading", "note", "source"};
+    switch (chk) {
+    case CHK_CHART: {
+        Cut m     = cut(c.tail, ' ');
+        i32 marks = -1;
+        if (c.ok && m.head=="marks") {
+            marks = 0;
+            for (iz i = 0; i < m.tail.len; i++) {
+                marks = marks*10 + m.tail[i] - '0';
+            }
+        }
+        ok = 1;
+        for (i32 i = 0; i < n; i++) {
+            ChartSeen *s = seen[i];
+            print(&b, i ? Str(", ") : Str(": "));
+            print(&b, kinds[s->kind>=0 && s->kind<countof(kinds) ? s->kind : 0]);
+            print(&b, " ");
+            printfloat(&b, s->w, 1);
+            putbyte(&b, 'x');
+            printfloat(&b, s->h, 1);
+            print(&b, " with ");
+            print(&b, (i64)s->marks);
+            print(&b, s->data ? Str(" marks, data from a file") : Str(" marks, data inline"));
+            ok &= s->kind==CHS_CHART && s->w>0 && s->h>0 && s->marks>0 &&
+                  (marks<0 || s->marks==marks) && (op->dx==0 || s->data);
+        }
+    } break;
+    case CHK_CHARTNOTE:
+        for (i32 i = 0; i < n; i++) {
+            ChartSeen *s   = seen[i];
+            Str        why = {s->why, s->whylen};
+            print(&b, i ? Str(", ") : Str(": "));
+            print(&b, kinds[s->kind>=0 && s->kind<countof(kinds) ? s->kind : 0]);
+            if (s->kind == CHS_NOTE) {
+                print(&b, " \"");
+                print(&b, why);
+                print(&b, "\"");
+            }
+            ok |= s->kind==CHS_NOTE && startswith(why, c.tail);
+        }
+        break;
+    case CHK_CHARTTIP: {
+        Str tip = {g->chart.tip, g->chart.tiplen};
+        print(&b, "drive: the chart readout \"");
+        print(&b, tip);
+        print(&b, "\"");
+        ok = tip == op->text;
+    } break;
+    case CHK_CHARTSRC:
+        ok = 1;
+        for (i32 i = 0; i < n; i++) {
+            ChartSeen *s = seen[i];
+            print(&b, i ? Str(", ") : Str(": "));
+            print(&b, kinds[s->kind>=0 && s->kind<countof(kinds) ? s->kind : 0]);
+            ok &= s->kind == (op->dx!=0 ? CHS_SOURCE : CHS_CHART);
+        }
+        break;
+    case CHK_CHARTCOPY: {
+        ChartSeen  *s    = seen[0];
+        Doc        *d    = s->v && s->msg>=0 && s->msg<s->v->msgs.len ? msgdoc(s->v, s->msg) : 0;
+        Str         want = d && s->block>=0 && s->block<d->blocks.len ?
+                           copyblock(s->v, &a, s->msg, s->block) : Str{};
+        char const *t    = ImGui::GetClipboardText();
+        Str         got  = t ? Str{(u8 *)t, (iz)__builtin_strlen(t)} : Str{};
+        print(&b, "'s spec is ");
+        print(&b, (i64)want.len);
+        print(&b, " bytes, the clipboard ");
+        print(&b, (i64)got.len);
+        print(&b, ": \"");
+        print(&b, takehead(got, got.len<80 ? got.len : 80));
+        print(&b, "\"");
+        ok = want.len && want[0]=='{' && got==want;
+    } break;
+    }
+    guilog(g, finish(&b));
+    return ok;
+}
+
 static b32 drivewaitdone(Gui *g)
 {
     View *v = g->view;
     switch (g->drivewait) {
     case W_INLINE:
         return driveinlinedone(g);
+    case W_CHART:
+        return drivechartdone(g);
     case W_LAUNCHED:
         return g->launches > g->launchseen;
     case W_THUMBS: {
@@ -30904,8 +31203,9 @@ static b32 drivecheck(Gui *g, i32 chk)
                 continue;
             }
             LayoutCache *nc    = 0;
-            MsgLayout    fresh = layoutmsg(&nc, &a, &g->measure, msgdoc(v, i),
-                                           v->lastw, g->scale);
+            ImgWhere     at    = {};
+            Measure      mm    = msgmeasure(v, i, &g->measure, &at);
+            MsgLayout    fresh = layoutmsg(&nc, &a, &mm, msgdoc(v, i), v->lastw, g->scale);
             MsgLayout   *ml    = &m->layout;
             b32 same = fresh.h==ml->h && fresh.blocks.len==ml->blocks.len;
             for (iz k = 0; same && k < ml->blocks.len; k++) {
@@ -32629,6 +32929,15 @@ static b32 drivecheck(Gui *g, i32 chk)
         return driveinlinecheck(g, chk);
     case CHK_INLINEQUIET:
         return drivequiet(g, g->frame, "with inline images shown",
+                          2 + 3*(g->saves - g->marksaves));
+    case CHK_CHART:
+    case CHK_CHARTNOTE:
+    case CHK_CHARTTIP:
+    case CHK_CHARTSRC:
+    case CHK_CHARTCOPY:
+        return drivechartcheck(g, chk);
+    case CHK_CHARTQUIET:
+        return drivequiet(g, g->frame, "with charts shown",
                           2 + 3*(g->saves - g->marksaves));
     case CHK_TERMQUIET:
         // A file opened before (an editor's) saves the layout up to 5 s
@@ -34832,6 +35141,7 @@ static void loadfonts(Gui *g)
     g->measure.font    = fontmetrics;
     g->measure.ctx     = f;
     g->measure.image   = inlinebox;
+    g->measure.chart   = chartboxhook;
     g->measure.imgctx  = g;
 }
 

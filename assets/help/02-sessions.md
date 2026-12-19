@@ -461,6 +461,30 @@ Files, Copy image or Copy path. When a tool, job or turn ends, each
 image shown is checked, and drawn again if its file changed, so a plot
 the agent writes again shows anew.
 
+A code block of JSON marked `vega-lite` or `vegalite` (or `vega`, with
+a Vega-Lite `$schema`) shows as the chart its spec describes, drawn
+here, in the theme's colors, from a subset of Vega-Lite: bar, line,
+area, point, rule, text, tick, rect (heatmaps) and arc (pie and donut)
+marks, layers, aggregates, bins, time units, stacking, and filter and
+fold transforms. Selections, tooltips and other interaction in a spec
+are left out. It shows as code until its closing fence comes, then as
+the chart, though its message still streams. Point at a mark for its
+values. Over a chart, Copy copies its spec, and Source shows the spec
+as code, with Chart (or Show chart when right-clicking the code) to go
+back; right-click it for Show source, Copy source or Open data in
+Files. A chart that isn't drawn shows its code under a dim line saying
+why, such as "Chart not drawn: not JSON (unexpected character at
+120)", "the mark boxplot isn't drawn here", or "its fence isn't
+closed". A spec's data is in it, or in a CSV, TSV or JSON file its
+`data.url` names, read as an image is: by itself only from the folder
+its text is from, so one outside says
+"its data is outside the working folder" with a Show button, and never
+from the web. A data file is at most 8 MiB of CSV or TSV, 2 MiB of
+JSON, or 100,000 rows; past that it says "too much data". When a tool,
+job or turn ends, a chart's data file is checked like an image, and
+the chart drawn again if it changed, so a CSV the agent rewrites shows
+anew.
+
 An HTML or SVG file (`.html`, `.htm`, `.xhtml`, `.svg`) has Open in
 browser: in a link's menu, in its Files tab's menu and toolbar, and
 beside an SVG image. HTML opens in your browser; an SVG opens in what

@@ -60,6 +60,17 @@ static Str gitnextstr(Arena *a, GitWatch w, b32 status, b32 have, i64 busy, i64 
     return finish(&b);
 }
 
+// layout_test's fakechart, as the GUI's hook: its code where its view
+// shows it as source.
+static ImgBox fakechartview(void *ctx, Measure *m, Doc *d, i32 bi, f32 width)
+{
+    View *v = (View *)m->chartctx;
+    if (v && chartsrcon(v, m->chartmsg, &d->blocks[bi])) {
+        return {};
+    }
+    return fakechart(ctx, m, d, bi, width);
+}
+
 static void test_view(Test *t)
 {
     Arena perm = t->perm;
@@ -2972,6 +2983,75 @@ static void test_viewtranscript(Test *t)
         i32 c0 = (i32)find(md, "int");
         selbegin(v, {0, c0+2}, SEL_BLOCK);
         expect(t, "copyblock.triple", copysel(v, &a, COPY_TEXT), "int\tx;  \n\ty;");
+    }
+
+    // A chart block: drawn as its hook says, unless its view shows it
+    // as source (chartsrcset), by message and code; its Copy and Copy
+    // as Markdown its spec, the latter with its fences
+    {
+        Arena   a  = perm;
+        View   *v  = testview(&a);
+        Measure m  = fixedmeasure();
+        Str     md = "Look.\n\n```vega-lite\nbar\n```\n";
+        m.chart = fakechartview;
+        addmsg(v, VIEW_ASSISTANT, md);
+        addmsg(v, VIEW_ASSISTANT, md);
+        Doc *d  = msgdoc(v, 0);
+        i32  cb = (i32)d->blocks.len - 1;
+        DocBlock *kb = &d->blocks[cb];
+        expect(t, "chart.drawn", istr(&a, (i64)msglayout(v, 0, &m, 400, 1)->h), "232");
+        chartsrcset(v, 0, kb, 1);
+        expect(t, "chart.srcon", istr(&a, chartsrcon(v, 0, kb)*10 + chartsrcon(v, 1, kb)), "10");
+        expect(t, "chart.source", istr(&a, (i64)msglayout(v, 0, &m, 400, 1)->h), "68");
+        expect(t, "chart.other", istr(&a, (i64)msglayout(v, 1, &m, 400, 1)->h), "232");
+        chartsrcset(v, 0, kb, 0);
+        expect(t, "chart.srcoff", istr(&a, (i64)msglayout(v, 0, &m, 400, 1)->h), "232");
+        expect(t, "chart.copy", copyblock(v, &a, 0, cb), "bar");
+        selset(v, 0, 0, 0, (i32)md.len);
+        expect(t, "chart.markdown", copysel(v, &a, COPY_MARKDOWN), "Look.\n\n```vega-lite\nbar\n```\n");
+        v->sel.active = 0;
+
+        // Its ring keeps VIEW_CHARTSRC: a slot let go is taken before
+        // the oldest's, and when full the oldest goes, its message laid
+        // out again, the chart drawn
+        for (i32 i = 0; i < VIEW_CHARTSRC; i++) {
+            chartsrcset(v, i, kb, 1);
+        }
+        chartsrcset(v, 5, kb, 0);
+        chartsrcset(v, 100, kb, 1);
+        expect(t, "chart.srcfree", istr(&a, chartsrcon(v, 0, kb)*100 + chartsrcon(v, 5, kb)*10 + chartsrcon(v, 100, kb)), "101");
+        expect(t, "chart.srcheld", istr(&a, (i64)msglayout(v, 0, &m, 400, 1)->h), "68");
+        chartsrcset(v, 101, kb, 1);
+        expect(t, "chart.srcring", istr(&a, chartsrcon(v, 0, kb)*100 + chartsrcon(v, 1, kb)*10 + chartsrcon(v, 101, kb)), "11");
+        expect(t, "chart.srcevict", istr(&a, (i64)msglayout(v, 0, &m, 400, 1)->h), "232");
+        for (i32 i = 0; i < VIEW_CHARTSRC; i++) {
+            v->chartsrc[i] = {};
+        }
+
+        // Two blocks of the same spec in one message, each its own
+        {
+            Str two = "```vega-lite\nbar\n```\n\n```vega-lite\nbar\n```\n";
+            i32 q   = addmsg(v, VIEW_ASSISTANT, two);
+            Doc *dq = msgdoc(v, q);
+            DocBlock *b0 = &dq->blocks[0];
+            DocBlock *b1 = &dq->blocks[dq->blocks.len-1];
+            chartsrcset(v, q, b1, 1);
+            expect(t, "chart.srctwice", istr(&a, b1->codekey==b0->codekey && b0!=b1), "1");
+            expect(t, "chart.srcnth", istr(&a, chartsrcon(v, q, b0)*10 + chartsrcon(v, q, b1)), "1");
+            chartsrcset(v, q, b1, 0);
+        }
+
+        // A message that streams: its open fence's code, no note; once
+        // finished, the note
+        i32 p = addmsg(v, VIEW_ASSISTANT, "```vega-lite\nbar");
+        v->msgs[p].prov = 1;
+        expect(t, "chart.streams", istr(&a, (i64)msglayout(v, p, &m, 400, 1)->h), "36");
+        ImgWhere at = {};
+        Measure  mm = msgmeasure(v, p, &m, &at);
+        v->msgs[p].prov = 0;
+        v->msgs[p].ver++;
+        expect(t, "chart.unclosed", istr(&a, (i64)msglayout(v, p, &m, 400, 1)->h), "59");
+        expect(t, "chart.measure", istr(&a, mm.streaming*100 + (mm.chartctx==v)*10 + (mm.chartmsg==p)), "111");
     }
 
     // A new width keeps the top edge's line: the anchor found at one

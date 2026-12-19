@@ -32,6 +32,8 @@ static Str docshow(Arena *a, Doc *d)
         if (k->cont) print(&b, " +");
         if (k->type == DOC_IMAGE) { print(&b, " src="); print(&b, d->links[k->img]); }
         if (k->lang.len) { print(&b, " lang="); print(&b, k->lang); }
+        if (k->type==DOC_CODE && k->fence && !k->closed) print(&b, " open");
+        if (k->chart) { print(&b, " chart"); print(&b, (i64)k->chart); }
         if (k->type == DOC_CELL) {
             print(&b, " t");  print(&b, (i64)k->table);
             print(&b, "r");   print(&b, (i64)k->row);
@@ -314,7 +316,48 @@ static void test_doc(Test *t)
          "C lang=c: c/t:int|c: x;|c~:\\n\n"},
         {"doc.indented", "    plain\n", "C: c:plain|c~:\\n\n"},
         {"doc.unclosed", "text\n```py\nx = 1\n\nmore",
-         "P: text\nC lang=py: c:x = |c/m:1|c~:\\n|c~:\\n|c:more|c~:\\n\n"},
+         "P: text\nC lang=py open: c:x = |c/m:1|c~:\\n|c~:\\n|c:more|c~:\\n\n"},
+        {"doc.blankclosed", "```sh\necho\n\n```\n\nafter",
+         "C lang=sh: c/k:echo|c~:\\n|c~:\\n\nP: after\n"},
+        {"doc.tildes", "~~~sh\necho\n~~~", "C lang=sh: c/k:echo|c~:\\n\n"},
+        {"doc.tildeopen", "```sh\necho\n~~~", "C lang=sh open: c/k:echo|c~:\\n|c:~~~|c~:\\n\n"},
+        {"doc.quoteopen", "> ```sh\n> echo\n\nafter",
+         "C q1 lang=sh open: c/k:echo|c~:\\n\nP: after\n"},
+        {"doc.listclosed", "- x\n\n  ```sh\n  echo\n\n  ```",
+         "P d1 -: x\nC d1 lang=sh: c/k:echo|c~:\\n|c~:\\n\n"},
+        {"doc.emptyclosed", "```sh\n```", "C lang=sh:\n"},
+        // A chart's lang, set on fenced blocks alone (chart.cpp's chartlang)
+        {"doc.chart", "```vega-lite\n1\n```", "C lang=vega-lite chart1: c/m:1|c~:\\n\n"},
+        {"doc.chartcase", "```VegaLite\n1\n```", "C lang=VegaLite chart1: c/m:1|c~:\\n\n"},
+        {"doc.chartvega", "```vega\n1", "C lang=vega open chart2: c/m:1|c~:\\n\n"},
+        {"doc.chartjson", "```json\n1\n```", "C lang=json: c/m:1|c~:\\n\n"},
+        // md4c, closing a fenced block, decides: a line of fence only
+        // after a quote's or list item's code closes it lazily...
+        {"doc.quoteout", "> ```vega-lite\n> 1\n```\nmore",
+         "C q1 lang=vega-lite chart1: c/m:1|c~:\\n\nP: more\n"},
+        {"doc.listout", "- x\n\n  ```vega-lite\n  1\n```\nmore",
+         "P d1 -: x\nC d1 lang=vega-lite chart1: c/m:1|c~:\\n\nP: more\n"},
+        {"doc.listblank", "- ```vega-lite\n  1\n\n```\nmore",
+         "C d1 - lang=vega-lite chart1: c/m:1|c~:\\n|c~:\\n\nP: more\n"},
+        // ...but past a blank line that ends the quote, opens a block of
+        // its own, leaving the quote's open
+        {"doc.quotebreak", "> ```vega-lite\n> 1\n\n> ```",
+         "C q1 lang=vega-lite open chart1: c/m:1|c~:\\n\nC q1 open:\n"},
+        {"doc.quotebreakout", "> ```sh\n> a\n\n```",
+         "C q1 lang=sh open: c:a|c~:\\n\nC open:\n"},
+        {"doc.quotebreaktext", "> ```sh\n> a\n\n> ```\n> b",
+         "C q1 lang=sh open: c:a|c~:\\n\nC q1 open: c:b|c~:\\n\n"},
+        // A close that is one, an empty block or one with text after
+        {"doc.closedthenopen", "```sh\na\n```\n```vega-lite",
+         "C lang=sh: c:a|c~:\\n\nC lang=vega-lite open chart1:\n"},
+        {"doc.closedthenopennl", "```sh\na\n```\n```\n",
+         "C lang=sh: c:a|c~:\\n\nC open:\n"},
+        {"doc.closedthenempty", "```sh\na\n```\n```\n```",
+         "C lang=sh: c:a|c~:\\n\nC:\n"},
+        {"doc.closedthencode", "```sh\na\n```\n```\nb\n```",
+         "C lang=sh: c:a|c~:\\n\nC: c:b|c~:\\n\n"},
+        {"doc.listclosedout", "- ```sh\n  a\n  ```\n```\nb",
+         "C d1 - lang=sh: c:a|c~:\\n\nC open: c:b|c~:\\n\n"},
         {"doc.codeinlist", "- x\n\n  ```\n  y\n  ```",
          "P d1 -: x\nC d1: c:y|c~:\\n\n"},
         {"doc.footnote", "a[^1]\n\n[^1]: note",

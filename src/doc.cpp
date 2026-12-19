@@ -95,7 +95,14 @@ struct DocBlock {
     u8  task;         // 0 none, 1 open, 2 done
     u8  align;        // cells: 0 left, 1 center, 2 right
     u8  fence;        // code: fenced (vs indented)
+    u8  fencech;      // code: its fence's character, '`' or '~'
+    u8  closed;       // code: fenced, and its closing fence came
+    u8  chart;        // code: fenced, its lang a chart's (chartlang: 1, 2)
+    i32 fence1;       // code: closed, the end of its closing fence's line
     Str lang;         // code: the fence's info word
+    Str code;         // code: its text, as highlighted
+    u64 codekey;      // code: its text's and lang's hash (HlMemo's key)
+    i32 codenth;      // code: a chart's, the earlier charts with its codekey
     i32 table;        // cells: table index in the document
     i32 row, col;     // cells: position, header row 0
     u8  keyed;        // cells: a frontmatter's, keys in column 0, no header row
@@ -121,6 +128,7 @@ struct Doc {
     Slice<i32>   images;  // the links that are images' sources
     Slice<DocCand> cands; // in source order
     i32          ntables;
+    i32          charts; // code blocks whose lang is a chart's (DocBlock.chart)
     b32          plain;  // parsed as plain text
 };
 
@@ -207,6 +215,28 @@ static i32 lineend(Str src, i32 off)
     iz i = off;
     for (; i<src.len && src[i]!='\n'; i++) {}
     return (i32)i;
+}
+
+// Where a fenced code block's closing fence ends, or -1 while it's
+// open: the first line from off on that isn't blank (past a container's
+// spaces, tabs and '>'), which md4c keeps as the code's, closes it if it
+// is three or more of the fence's character and nothing else.
+static i32 fenceclose(Str src, i32 off, u8 ch)
+{
+    for (iz i = off; i < src.len;) {
+        iz e = lineend(src, (i32)i);
+        iz j = i;
+        for (; j<e && (src[j]==' ' || src[j]=='>' || src[j]=='\t' || src[j]=='\r'); j++) {}
+        if (j == e) {
+            i = e + 1;  // blank: the code's
+            continue;
+        }
+        iz n = 0;
+        for (; j<e && src[j]==ch; j++, n++) {}
+        for (; j<e && (src[j]==' ' || src[j]=='\t' || src[j]=='\r'); j++) {}
+        return n>=3 && j==e ? (i32)e : -1;
+    }
+    return -1;
 }
 
 static i32 openblock(DocParse *p, i32 type)
@@ -507,6 +537,8 @@ static void highlightblock(DocParse *p, DocBlock *b)
     }
 
     u64 key = hash(code) ^ hash(b->lang)*0x9e3779b97f4a7c15u;
+    b->code    = code;
+    b->codekey = key;
     Slice<HlTok> toks = {};
     HlMemo **m = p->memo;
     if (m) {
@@ -601,31 +633,13 @@ static void boldlines(DocParse *p, DocBlock *b)
     }
 }
 
-static void closeblock(DocParse *p)
+// The layout cache key: what block b shows and how.
+static u64 blockhash(Doc *d, DocBlock *b)
 {
-    if (p->cur < 0) {
-        return;
-    }
-    Doc   *d = p->doc;
-    DocBlock *b = &d->blocks[p->cur];
-    if (b->type==DOC_CODE && b->npiece) {
-        highlightblock(p, b);
-    }
-    boldlines(p, b);
-    p->indent0 = -1;
-    p->kbd     = 0;  // a <kbd> left open ends with its block
-    p->kbd0    = 0;
-    if (!b->npiece && (b->type==DOC_HR || b->type==DOC_CODE)) {
-        b->off0    = nextline({p->base, p->size}, b->off0);
-        b->off1    = lineend({p->base, p->size}, b->off0);
-        p->lastoff = b->off1;
-    }
-
-    // The layout cache key: what the block shows and how.
     Hash64 h = {};
     i64 attrs[] = {
         b->type, b->level, b->depth, b->quote, b->number, b->item, b->task,
-        b->align, b->row, b->col, b->fence, b->keyed, b->cont,
+        b->align, b->row, b->col, b->fence, b->keyed, b->cont, b->closed,
     };
     hashbytes(&h, attrs, sizeof(attrs));
     hashbytes(&h, b->lang.data, b->lang.len);
@@ -640,7 +654,137 @@ static void closeblock(DocParse *p)
         hashword(&h, w);
         hashbytes(&h, pc->text.data, pc->text.len);
     }
-    b->hash = hashfinal(&h);
+    return hashfinal(&h);
+}
+
+// Whether line [s, e) holds only blanks and a container's '>' marks.
+static b32 blankline(Str src, iz s, iz e)
+{
+    for (iz i = s; i < e; i++) {
+        u8 c = src[i];
+        if (c!=' ' && c!='\t' && c!='\r' && c!='>') {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+// The '>' marks opening the line at off, past its blanks.
+static i32 quotemarks(Str src, i32 off)
+{
+    i32 n = 0;
+    for (iz i = off; i<src.len && src[i]!='\n'; i++) {
+        if (src[i] == '>') {
+            n++;
+        } else if (src[i]!=' ' && src[i]!='\t') {
+            break;
+        }
+    }
+    return n;
+}
+
+// md4c, not fenceclose, decides where a fenced block ends. It takes a
+// line of fence only after a quote's or list item's code as its close,
+// even unquoted or outdented, but not once the container has ended, as
+// a blank line without '>' ends a quote: there the line opens a block
+// of its own. So fenced block n right after a fenced block fenceclose
+// took as closed, opened on that closing line, means it wasn't one:
+// the block before is open, its code all it shows. Block n's opener is
+// the line before its text, past blank lines; an empty one's, with no
+// text, is that line too unless it can't be: another follows, the line
+// is in the block before's quote, and n is in no shallower a list.
+static void fencereopen(DocParse *p, i32 n)
+{
+    Doc      *d = p->doc;
+    DocBlock *b = &d->blocks[n];
+    if (n<1 || b->type!=DOC_CODE || !b->fence) {
+        return;
+    }
+    DocBlock *prev = &d->blocks[n-1];
+    if (prev->type!=DOC_CODE || !prev->closed) {
+        return;
+    }
+
+    Str src  = {p->base, p->size};
+    i32 line = prev->fence1;  // the line taken as closing
+    for (; line>0 && src[line-1]!='\n'; line--) {}
+    i32 at   = prev->fence1<src.len ? prev->fence1+1 : (i32)src.len;
+    i32 text = -1;
+    for (i32 i = 0; i < b->npiece; i++) {
+        Piece *pc = &d->pieces[b->piece0+i];
+        if (!(pc->flags & PIECE_SYNTH)) {
+            text = pc->off;
+            break;
+        }
+    }
+
+    b32 opener = 1;
+    if (text >= 0) {
+        i32 end = text;  // the start of its text's line
+        for (; end>0 && src[end-1]!='\n'; end--) {}
+        for (i32 i = at; i < end;) {
+            i32 e = lineend(src, i);
+            if (!blankline(src, i, e)) {
+                opener = 0;
+                break;
+            }
+            i = e + 1;
+        }
+    } else {
+        i32 next  = nextline(src, at);
+        i32 marks = quotemarks(src, line);
+        opener = next>=src.len ||
+                 clampdepth(marks)!=prev->quote ||
+                 b->depth<prev->depth;
+        if (!opener) {
+            b->off0    = next;  // not the line before's, as closeblock took
+            b->off1    = lineend(src, next);
+            p->lastoff = b->off1;
+        }
+    }
+    if (opener) {
+        prev->closed = 0;
+        prev->fence1 = -1;
+        prev->hash   = blockhash(d, prev);
+        if (!b->npiece) {
+            b->off0    = line;
+            b->off1    = lineend(src, line);
+            p->lastoff = b->off1;
+        }
+    }
+}
+
+static void closeblock(DocParse *p)
+{
+    if (p->cur < 0) {
+        return;
+    }
+    Doc   *d = p->doc;
+    DocBlock *b = &d->blocks[p->cur];
+    if (b->type==DOC_CODE && b->npiece) {
+        highlightblock(p, b);
+    }
+    for (i32 i = 0; b->chart && i<p->cur; i++) {
+        DocBlock *k = &d->blocks[i];
+        b->codenth += k->chart && k->codekey==b->codekey;
+    }
+    boldlines(p, b);
+    p->indent0 = -1;
+    p->kbd     = 0;  // a <kbd> left open ends with its block
+    p->kbd0    = 0;
+    if (!b->npiece && (b->type==DOC_HR || b->type==DOC_CODE)) {
+        b->off0    = nextline({p->base, p->size}, b->off0);
+        b->off1    = lineend({p->base, p->size}, b->off0);
+        p->lastoff = b->off1;
+    }
+    fencereopen(p, p->cur);
+    if (b->type==DOC_CODE && b->fence) {
+        Str src = {p->base, p->size};
+        i32 at  = lineend(src, b->off1) + 1;  // an empty one's off1: its opener's
+        b->fence1 = fenceclose(src, at, b->fencech);
+        b->closed = b->fence1 >= 0;
+    }
+    b->hash = blockhash(d, b);
     p->cur  = -1;
 }
 
@@ -690,8 +834,11 @@ static int mdenter(MD_BLOCKTYPE type, void *detail, void *ud)
         MD_BLOCK_CODE_DETAIL *c = (MD_BLOCK_CODE_DETAIL *)detail;
         i32    i = openblock(p, DOC_CODE);
         DocBlock *b = &p->doc->blocks[i];
-        b->fence = c->fence_char != 0;
+        b->fence   = c->fence_char != 0;
+        b->fencech = (u8)c->fence_char;
         b->lang  = clone(p->perm, {(u8 *)c->lang.text, (iz)c->lang.size});
+        b->chart = b->fence ? (u8)chartlang(b->lang) : 0;
+        p->doc->charts += b->chart != 0;
         p->code++;
     } break;
     case MD_BLOCK_P:
