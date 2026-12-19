@@ -1,6 +1,7 @@
 // Theme tests: the setting's names, and every palette's text colors
 // against the backgrounds they are drawn on, by the WCAG's contrast
-// ratio, which must reach 4.5 (AA for normal text).
+// ratio, which must reach 4.5 (AA for normal text), and its chart
+// colors, which must reach 3 (non-text) and differ from each other.
 
 // An sRGB channel as linear light: x^2.4, past the linear toe, as the
 // fifth root of x^12 by Newton's method, which needs no math library.
@@ -31,6 +32,43 @@ static f64 contrast(u32 a, u32 b)
     f64 x = luminance(a) + 0.05;
     f64 y = luminance(b) + 0.05;
     return x>y ? x/y : y/x;
+}
+
+// The cube root of x in [0, 2], by Newton's method from above.
+static f64 cuberoot(f64 x)
+{
+    f64 r = 2;
+    for (i32 i = 0; i < 64; i++) {
+        r = (2*r + x/(r*r)) / 3;
+    }
+    return r;
+}
+
+struct Lab { f64 l, a, b; };
+
+// A color in CIELAB, under D65.
+static Lab cielab(u32 c)
+{
+    f64 r = srgblinear(c&255);
+    f64 g = srgblinear(c>>8&255);
+    f64 b = srgblinear(c>>16&255);
+    f64 v[3] = {
+        (0.4124*r + 0.3576*g + 0.1805*b) / 0.95047,
+        (0.2126*r + 0.7152*g + 0.0722*b),
+        (0.0193*r + 0.1192*g + 0.9505*b) / 1.08883,
+    };
+    for (i32 i = 0; i < 3; i++) {
+        v[i] = v[i]>216.0/24389 ? cuberoot(v[i]) : (24389.0/27*v[i] + 16)/116;
+    }
+    return {116*v[1] - 16, 500*(v[0] - v[1]), 200*(v[1] - v[2])};
+}
+
+// The CIE76 color difference: the distance in CIELAB.
+static f64 deltae(u32 x, u32 y)
+{
+    Lab p = cielab(x);
+    Lab q = cielab(y);
+    return pdfsqrt((p.l-q.l)*(p.l-q.l) + (p.a-q.a)*(p.a-q.a) + (p.b-q.b)*(p.b-q.b));
 }
 
 #ifdef __clang__
@@ -166,6 +204,71 @@ static void test_theme(Test *t)
             print(&n, (i64)i);
             print(&n, " on codebg");
             expect(t, finish(&n), finish(&b), "AA");
+        }
+        // A chart's series and its ramp's ends are graphics, held to 3:1
+        // (WCAG 1.4.11) on what charts are drawn on, the transcript's,
+        // tool rows', user messages' and ask cards' backgrounds, and the
+        // ramp's ends to 3:1 against each other, so a heatmap's extremes
+        // differ
+        {
+            u32 bgs[]     = {pal->panel, pal->toolbg, pal->userbg, pal->askbg};
+            Str bgnames[] = {"panel", "toolbg", "userbg", "askbg"};
+            u32 inks[12];
+            for (iz i = 0; i < 10; i++) {
+                inks[i] = pal->series[i];
+            }
+            inks[10] = pal->ramp[0];
+            inks[11] = pal->ramp[1];
+            for (iz i = 0; i < countof(inks); i++) {
+                for (iz k = 0; k < countof(bgs); k++) {
+                    f64 r = contrast(inks[i], bgs[k]);
+                    Buf b(&a, 16);
+                    if (r < 3) {
+                        printfloat(&b, r, 2);
+                    } else {
+                        print(&b, "3:1");
+                    }
+                    Buf n(&a, 64);
+                    print(&n, name);
+                    if (i < 10) {
+                        print(&n, "chart_");
+                        print(&n, (i64)i+1);
+                    } else {
+                        print(&n, i==10 ? Str("chart_low") : Str("chart_high"));
+                    }
+                    print(&n, " on ");
+                    print(&n, bgnames[k]);
+                    expect(t, finish(&n), finish(&b), "3:1");
+                }
+            }
+            f64 r = contrast(pal->ramp[0], pal->ramp[1]);
+            Buf b(&a, 16);
+            if (r < 3) {
+                printfloat(&b, r, 2);
+            } else {
+                print(&b, "3:1");
+            }
+            expect(t, concat(&a, name, "chart ramp's ends"), finish(&b), "3:1");
+        }
+        // The series apart from each other: a CIE76 difference of 15 or
+        // more, where 2.3 is just noticeable, so that neighbors in a
+        // legend and in a stack read as different series at a glance.
+        // Gruvbox's ten from its own palette reach 16 (two greens).
+        for (iz i = 0; i < 10; i++) {
+            for (iz k = 0; k < i; k++) {
+                f64 d = deltae(pal->series[i], pal->series[k]);
+                if (d < 15) {
+                    Buf n(&a, 64);
+                    print(&n, name);
+                    print(&n, "chart_");
+                    print(&n, (i64)k+1);
+                    print(&n, " near chart_");
+                    print(&n, (i64)i+1);
+                    Buf b(&a, 16);
+                    printfloat(&b, d, 1);
+                    expect(t, finish(&n), finish(&b), "apart");
+                }
+            }
         }
     }
 

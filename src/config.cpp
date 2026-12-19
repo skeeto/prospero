@@ -918,6 +918,18 @@ static CfgKey cfgschema[] = {
     {"theme", "term_text", CFG_COLOR, "", {}, {}, "theme", "The terminal's text"},
     {"theme", "term_background", CFG_COLOR, "", {}, {}, "theme", "The terminal's background"},
     {"theme", "term_cursor", CFG_COLOR, "", {}, {}, "theme", "The terminal's cursor"},
+    {"theme", "chart_1", CFG_COLOR, "", {}, {}, "theme", "A chart's first series color"},
+    {"theme", "chart_2", CFG_COLOR, "", {}, {}, "theme", "A chart's second series color"},
+    {"theme", "chart_3", CFG_COLOR, "", {}, {}, "theme", "A chart's third series color"},
+    {"theme", "chart_4", CFG_COLOR, "", {}, {}, "theme", "A chart's fourth series color"},
+    {"theme", "chart_5", CFG_COLOR, "", {}, {}, "theme", "A chart's fifth series color"},
+    {"theme", "chart_6", CFG_COLOR, "", {}, {}, "theme", "A chart's sixth series color"},
+    {"theme", "chart_7", CFG_COLOR, "", {}, {}, "theme", "A chart's seventh series color"},
+    {"theme", "chart_8", CFG_COLOR, "", {}, {}, "theme", "A chart's eighth series color"},
+    {"theme", "chart_9", CFG_COLOR, "", {}, {}, "theme", "A chart's ninth series color"},
+    {"theme", "chart_10", CFG_COLOR, "", {}, {}, "theme", "A chart's tenth series color"},
+    {"theme", "chart_low", CFG_COLOR, "", {}, {}, "theme", "The low end of a chart's color ramp, for a quantity"},
+    {"theme", "chart_high", CFG_COLOR, "", {}, {}, "theme", "The high end of a chart's color ramp, for a quantity"},
 
     {"terminal", "shell", CFG_STRING, "", {}, {}, "terminal",
      "The program a terminal tab runs, with its arguments, a \"quoted\" "

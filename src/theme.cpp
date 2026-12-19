@@ -5,17 +5,19 @@
 // text, links, code spans and code blocks with their highlight classes
 // (diffs among them), message backgrounds, the selection, the colors of
 // states in tool rows, ask cards, the liveness strip and the sidebar,
-// and the metrics overlay's alarm. It also holds the few of ImGui's own
-// colors that the stock styles get wrong here, which ui.cpp lays over
-// ImGui's dark or light style: the panels' background and text, dimmed
-// text (hints, disabled labels) that still reads on a field, rows
-// selected, hovered and pressed, buttons, and progress bars. Selected
-// text has a color of its own, since no one color of the transcript's
-// reads on every background, the selection's among them. Colors are packed as ImGui packs them (IM_COL32,
-// red in the low byte, alpha in the high), so this file needs no ImGui,
-// and the unit tests check that every text color reads against the
-// backgrounds it is drawn on, by the WCAG's measure: a contrast ratio of
-// at least 4.5 (AA for normal text).
+// the metrics overlay's alarm, and charts' series and ramp. It also
+// holds the few of ImGui's own colors that the stock styles get wrong
+// here, which ui.cpp lays over ImGui's dark or light style: the panels'
+// background and text, dimmed text (hints, disabled labels) that still
+// reads on a field, rows selected, hovered and pressed, buttons, and
+// progress bars. Selected text has a color of its own, since no one
+// color of the transcript's reads on every background, the selection's
+// among them. Colors are packed as ImGui packs them (IM_COL32, red in
+// the low byte, alpha in the high), so this file needs no ImGui, and
+// the unit tests check that every text color reads against the
+// backgrounds it is drawn on, by the WCAG's measure: a contrast ratio
+// of at least 4.5 (AA for normal text), and 3 for a chart's colors
+// (1.4.11, non-text contrast).
 //
 // The setting, [ui] theme, is dark, light, or system, the default, which
 // follows the operating system's preference as the platform reports it,
@@ -101,6 +103,11 @@ struct Palette {
     u32 termfg;
     u32 termbg;
     u32 termcursor;
+    // Charts (chart.cpp's scenes): ten series colors, and a quantitative
+    // scale's ramp, low to high, each at least 3:1 on what charts are
+    // drawn on: panel, toolbg, userbg and askbg
+    u32 series[10];
+    u32 ramp[2];
 };
 
 static constexpr u32 rgb(i32 r, i32 g, i32 b)
@@ -183,6 +190,12 @@ static Palette themedark = {
     .termfg     = rgb(222, 222, 222),
     .termbg     = rgb( 15,  15,  16),
     .termcursor = rgb(230, 230, 230),
+    .series = {
+        rgb( 91, 155, 213), rgb(242, 142,  43), rgb(225,  87,  89), rgb(118, 183, 178),
+        rgb( 89, 161,  79), rgb(237, 201,  72), rgb(176, 122, 161), rgb(255, 157, 167),
+        rgb(156, 117,  95), rgb(186, 176, 172),
+    },
+    .ramp = {rgb( 71, 120, 200), rgb(212, 239, 255)},
 };
 
 static Palette themelight = {
@@ -260,6 +273,12 @@ static Palette themelight = {
     .termfg     = rgb( 32,  33,  36),
     .termbg     = rgb(255, 255, 255),
     .termcursor = rgb( 32,  33,  36),
+    .series = {
+        rgb( 31, 119, 180), rgb(194,  84,   0), rgb(214,  39,  40), rgb( 23, 128, 126),
+        rgb( 47, 138,  47), rgb(143, 116,   0), rgb(138,  79, 191), rgb(214,  51, 127),
+        rgb(140,  86,  75), rgb(107, 107, 107),
+    },
+    .ramp = {rgb( 61, 133, 198), rgb( 13,  43,  90)},
 };
 
 // A [theme NAME] key and the palette color it sets, in config.cpp's
@@ -352,6 +371,18 @@ static ThemeKey themekeys[] = {
     TK("term_text", termfg),
     TK("term_background", termbg),
     TK("term_cursor", termcursor),
+    TKA("chart_1", series, 0),
+    TKA("chart_2", series, 1),
+    TKA("chart_3", series, 2),
+    TKA("chart_4", series, 3),
+    TKA("chart_5", series, 4),
+    TKA("chart_6", series, 5),
+    TKA("chart_7", series, 6),
+    TKA("chart_8", series, 7),
+    TKA("chart_9", series, 8),
+    TKA("chart_10", series, 9),
+    TKA("chart_low", ramp, 0),
+    TKA("chart_high", ramp, 1),
 };
 #undef TK
 #undef TKA

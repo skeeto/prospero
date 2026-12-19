@@ -424,6 +424,21 @@ about Prospero and change its settings. Its replies link Help topics
 user's own named `prospero` replaces it, never a project's, and eval
 sessions do without it.
 
+## Color themes
+
+A `[theme NAME]` section is a color theme of your own, which
+`[ui] theme = NAME` or View → Theme picks. Its colors, `#rgb` or
+`#rrggbb`, are laid over the built-in theme its `base` names, `dark`
+(the default) or `light`, so it sets only those it changes. The
+seed's `[theme NAME]` comment lists every key, by what it colors: the
+panes, the transcript, code blocks, states, the terminal, and charts.
+A chart (a `vega-lite` code block) colors its series in turn with
+`chart_1` through `chart_10`, and a quantity runs from `chart_low` to
+`chart_high`. The built-in themes' chart colors reach 3:1 against
+the backgrounds charts are drawn on, `panel`, `tool_row`,
+`user_message` and `ask_card` (WCAG 1.4.11), and differ from each
+other.
+
 ## The sandbox
 
 `[sandbox]` sets the system's sandbox around the agent's commands, in
