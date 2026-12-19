@@ -360,6 +360,16 @@ computer offers. Haiku 5.5's higher price past 100,000 tokens of
 prompt applies per request, and an Anthropic web search adds $0.01 a
 search.
 
+`assisted_by` is the name the agent credits the model by, in the
+`Assisted-by: Prospero:NAME` trailer it ends its git commits with, and
+in `PROSPERO_MODEL`, which the agent's commands and `[command]` tools
+see beside the session's id in `PROSPERO_SESSION`. Unset, it is the
+model the last response named, else the id sent, either cut after its
+last `/` or `\` and without a `.gguf` suffix (llama.cpp answers with
+its model's path). Set it where a server names the model wrongly, as
+a proxy's alias does. `[tools] assisted_by = false` asks for no
+trailer; the variables stay.
+
 A default `model` that names no endpoint, with no `endpoint` set, goes
 to the first endpoint whose listing has it. When others list it too, a
 new session's note says which it went to; `model = ENDPOINT/MODEL`
