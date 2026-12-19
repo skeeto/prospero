@@ -1758,6 +1758,26 @@ static void test_engine(Test *t)
     testtargets(t);
     Arena *a = &t->perm;
 
+    // The name a model is credited by (Assisted-by, PROSPERO_MODEL)
+    {
+        struct { Str key, served, id, want; } cases[] = {
+            {{}, "qwen4-35b-a3b", "large", "qwen4-35b-a3b"},
+            {{}, {}, "Qwen/Qwen3-8B", "Qwen3-8B"},
+            {{}, "/models/Qwen4-35B-Q8_0.gguf", "q", "Qwen4-35B-Q8_0"},
+            {{}, "C:\\m\\x.GGUF", "q", "x"},
+            {{}, ".gguf", "q", ".gguf"},
+            {{}, "anthropic/claude-opus-5-5", "o", "claude-opus-5-5"},
+            {" Nice/Name ", "served", "id", "Nice/Name"},
+            {{}, "bad\nname\x7f", "id", "badname"},
+            {{}, "dir/", "id", ""},
+            {{}, {}, {}, ""},
+        };
+        for (iz i = 0; i < countof(cases); i++) {
+            expect(t, "creditname", creditname(a, cases[i].key, cases[i].served, cases[i].id),
+                   cases[i].want);
+        }
+    }
+
     // A command that only sleeps, a wait for a job (#32)
     {
         struct { Str cmd; b32 want; } cases[] = {

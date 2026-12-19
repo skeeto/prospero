@@ -326,6 +326,20 @@ repository, without taking git's locks or changing its index. It is
 [Configuration](help:config)). A session on another host has its
 host's git run there.
 
+### Commits credit the model
+
+The agent ends the commits it makes with a trailer naming the model,
+as Linux's do: `Assisted-by: Prospero:qwen4-35b-a3b`. The name is the
+one the model's responses give, else the id sent, either without its
+folders or a `.gguf` suffix, so a llama.cpp server that answers with
+its file's path still gives a short name. Where that is wrong, such as
+a proxy's alias, `[model] assisted_by` names it, as written. `[tools]
+assisted_by = false` asks for no trailer.
+
+The agent's commands, and your `[command]` tools, see that name in
+`PROSPERO_MODEL` and the session's id in `PROSPERO_SESSION`, for
+scripts and git hooks of your own, whether trailers are on or not.
+
 ## Files
 
 The Files pane shows files, each in a tab of the session shown (a

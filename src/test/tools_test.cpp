@@ -1130,6 +1130,20 @@ static void test_tools(Test *t)
         Str sys = systemprompt(a, "/w", &te);
         expect(t, "system prompt for a role", istr(a, find(sys, "grep and glob")<0 &&
                find(sys, "another session")<0), "1");
+        expect(t, "system prompt without credit", istr(a, find(sys, "Assisted-by")), "-1");
+        u32 deny   = te.deny;
+        te.deny    = 0;
+        te.credit  = 1;
+        te.windows = 1;
+        sys = systemprompt(a, "/w", &te);
+        expect(t, "system prompt credits", istr(a, find(sys, "Prospero:$PROSPERO_MODEL\" "
+               "($env:PROSPERO_MODEL in PowerShell, %PROSPERO_MODEL% in cmd)")>0), "1");
+        te.deny |= 1u<<TOOL_SHELL;
+        sys = systemprompt(a, "/w", &te);
+        expect(t, "no credit without the shell", istr(a, find(sys, "Assisted-by")), "-1");
+        te.deny    = deny;
+        te.credit  = 0;
+        te.windows = 0;
     }
 
     // Questions to the user (ask_user)

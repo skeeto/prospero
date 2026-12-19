@@ -689,6 +689,7 @@ struct ModelConf {
     b32          nopdf;      // [model] pdf off: read sends no PDFs
     b32          conf;       // from a [model NAME] section of its name
     Price        price;      // [model] price, PRICE_UNSET if not set
+    Str          credit;     // [model] assisted_by, empty if not set
 };
 
 // Tools that joined a session mid-conversation, after its prefix's: the

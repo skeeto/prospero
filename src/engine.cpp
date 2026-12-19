@@ -913,6 +913,8 @@ struct Session {
     Endpoint     ep;
     ModelConf    mc;
     ModelInfo    info;
+    Str          served;    // the model the last chat response named, and
+    Str          servedid;  //   the id sent for it (creditfor)
     b32          discovered;  // this turn
     Str          system;
     Str          tools;      // the prefix's, then those that joined it
@@ -7926,11 +7928,79 @@ static Slice<Str> shellover(Session *s, Arena *a, Shell *sh, Slice<Str> env, b32
     return env;
 }
 
+// Remember the model a chat response named, and the id it answered,
+// cloned only when it changes.
+static void noteserved(Session *s, Partial *p)
+{
+    if (!p->model.len || (p->model==s->served && s->mc.name==s->servedid)) {
+        return;
+    }
+    s->served   = clone(&s->perm, p->model);
+    s->servedid = clone(&s->perm, s->mc.name);
+}
+
+// The name a model is credited by (Assisted-by, PROSPERO_MODEL): key,
+// its [model] assisted_by, as written; else the model its responses
+// name (served), else the id sent, either cut to its basename by / or
+// \ (llama.cpp answers with its file's path) without a .gguf suffix.
+// Control bytes are dropped; empty if nothing is left.
+static Str creditname(Arena *a, Str key, Str served, Str id)
+{
+    Str name = trim(key);
+    if (!name.len) {
+        name = trim(served.len ? served : id);
+        iz cut = 0;
+        for (iz i = 0; i < name.len; i++) {
+            cut = name[i]=='/' || name[i]=='\\' ? i+1 : cut;
+        }
+        name = cuthead(name, cut);
+        Str ext = ".gguf";
+        if (name.len>ext.len && equalfold(takehead(cuthead(name, name.len-ext.len), ext.len), ext)) {
+            name = takehead(name, name.len-ext.len);
+        }
+    }
+    Buf b(a, name.len);
+    for (iz i = 0; i < name.len; i++) {
+        if (name[i]>=0x20 && name[i]!=0x7f) {
+            putbyte(&b, name[i]);
+        }
+    }
+    return trim(finish(&b));
+}
+
+// The session's credit name: the served model only while the id it
+// answered is still the one sent (a picker switch forgets it).
+static Str creditfor(Session *s, Arena *a)
+{
+    Str served = s->servedid==s->mc.name ? s->served : Str{};
+    return creditname(a, s->mc.credit, served, s->mc.name);
+}
+
+// env with the session's own variables for its agent's commands,
+// PROSPERO_SESSION and PROSPERO_MODEL (creditfor), in place of any
+// inherited (a Prospero run inside one), crossing into WSL by WSLENV.
+static Slice<Str> sessionvars(Session *s, Arena *a, Slice<Str> env, i32 kind)
+{
+    b32 win   = s->te.windows;
+    Str model = creditfor(s, a);
+    env = envset(a, env, "PROSPERO_SESSION", s->sid, win);
+    env = model.len ? envset(a, env, "PROSPERO_MODEL", model, win)
+                    : envdel(a, env, "PROSPERO_MODEL", win);
+    if (kind == SHELL_WSL) {
+        Str wslenv = envget(env, "WSLENV", win);
+        Str names  = model.len ? Str("PROSPERO_SESSION:PROSPERO_MODEL") : Str("PROSPERO_SESSION");
+        wslenv = wslenv.len ? concat(a, concat(a, wslenv, ":"), names) : names;
+        env    = envset(a, env, "WSLENV", wslenv, win);
+    }
+    return env;
+}
+
 // A command's environment in shell sh: engineenv's, with sh's settings
-// (shellover).
+// (shellover) and the session's variables (sessionvars).
 static Slice<Str> shellenvfor(Session *s, Arena *a, Shell *sh)
 {
-    return shellover(s, a, sh, engineenv(s->e, a, s->te.windows), 0);
+    Slice<Str> env = shellover(s, a, sh, engineenv(s->e, a, s->te.windows), 0);
+    return sessionvars(s, a, env, sh->kind);
 }
 
 // The shell a call runs in: the one it names (shellcall), else the
@@ -19218,6 +19288,7 @@ static b32 startcmd(Session *s, Arena scratch, CmdTool *ct, Slice<Str> argv,
     Str        path = cmdpath(s, &scratch);
     Slice<Str> env  = engineenv(e, &scratch, win);
     env = envsetpath(&scratch, env, path, win);
+    env = sessionvars(s, &scratch, env, -1);
     if (win) {
         // Its own launches by bare name (git's of ssh or sh) skip the
         // working directory, which the agent may write
@@ -22470,6 +22541,9 @@ static void finalize(Session *s, Arena scratch)
     if (s->purpose!=REQ_TITLE && s->purpose!=REQ_WARM) {
         attemptcost(s, scratch, s->part);
     }
+    if (s->purpose==REQ_CHAT && s->part) {
+        noteserved(s, s->part);
+    }
     finalstep(s, scratch);
     flushowed(s, scratch);
 }
@@ -23348,6 +23422,7 @@ static void modelconf(Engine *e, Arena *perm, Str which, Str bare, ModelConf *mc
     mc->ctx    = ctx.ok && ctx.val>0 ? ctx.val : 0;
     mc->cfgctx = mc->ctx;
     priceparse(cfgget(cfg, "model", model, "price", 0), &mc->price);
+    mc->credit = clone(perm, trim(cfgget(cfg, "model", model, "assisted_by", 0)));
     Int rb  = parseint(trim(cfgget(cfg, "model", model, "reasoning_budget", 0)));
     mc->thinkmax = rb.ok && rb.val>0 ? rb.val : 0;
     mc->edit     = editformat(cfgget(cfg, "model", model, "edit_format", 0));
@@ -24467,6 +24542,7 @@ static void buildprefix(Session *s, Arena scratch)
     // as a new one opens), but not an eval's (projinstr)
     Session *p     = s->parent ? s->parent : s->psid.len ? findsession(e, s->psid) : 0;
     b32      links = (s->attended || attending(p)) && !s->projinstr;
+    s->te.credit = cfgbool(trim(cfgget(e->cfg, "tools", "", "assisted_by", 0))) != 0;
     s->system = systemprompt(&s->perm, s->cwd, &s->te, s->nofolder, links);
     s->system = s->wt.name.len ? concat(&s->perm, s->system, wtpromptline(s, &scratch))
                                : s->system;

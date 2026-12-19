@@ -1230,6 +1230,36 @@ def length_think(t):
     t.check(r.all("assistant")[0]["finish"] == "length", "the stop is recorded")
 
 
+def credit_run(t):
+    r = t.run()
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    sid = r.all("session")[0]["sid"]
+    system = t.requests()[0]["body"]["messages"][0]["content"]
+    return sid, t.file("credit.txt").split("|", 1), system
+
+
+@scenario(bound=8, posix=True)
+def credit_served(t):
+    """PROSPERO_SESSION and PROSPERO_MODEL in a command's environment, the
+    model by the response's path cut to its basename, without .gguf; the
+    system prompt tells the agent to credit it in commits."""
+    sid, got, system = credit_run(t)
+    t.check(got == [sid, "Credit-7B"], f"environment {got}, session {sid}")
+    t.check('--trailer "Assisted-by: Prospero:$PROSPERO_MODEL"' in system,
+            "the prompt asks for the trailer")
+
+
+@scenario(conf={"_tools": {"assisted_by": "false"},
+                "_extra": "[model {model}]\nassisted_by = Nice Model 2\n"},
+          bound=8, posix=True)
+def credit_named(t):
+    """[model] assisted_by names the model as written, over the response;
+    [tools] assisted_by = false drops the prompt's line, not the variables."""
+    sid, got, system = credit_run(t)
+    t.check(got == [sid, "Nice Model 2"], f"environment {got}, session {sid}")
+    t.check("Assisted-by" not in system, "no trailer asked for")
+
+
 @scenario(conf={"_tools": {"job_timeout": 3}}, bound=15)
 def shell_timeout(t):
     """A command still running at its timeout moves to the background as

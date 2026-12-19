@@ -371,6 +371,10 @@ static CfgKey cfgschema[] = {
      "OUTPUT [CACHE_READ [CACHE_WRITE]] (by default a tenth of input and a "
      "quarter more than input), 0 if free, or none for no price; by "
      "default Anthropic's list prices for its models"},
+    {"model", "assisted_by", CFG_STRING, "", {}, {}, "model",
+     "Name the agent credits the model by in commits' Assisted-by "
+     "trailers and $PROSPERO_MODEL, for a server that names it wrong or "
+     "not at all; by default the model its responses name, else its id"},
     {"model", "compactor", CFG_STRING, "", {}, {}, "model",
      "Model that summarizes long conversations, MODEL or ENDPOINT/MODEL, "
      "or own for this one; by default its endpoint's compactor, else the "
@@ -586,6 +590,9 @@ static CfgKey cfgschema[] = {
     {"tools", "mcp_lazy", CFG_BOOL, "false", {}, {}, "tools",
      "Whether MCP servers are lazy, unless their section says: started only "
      "once the agent opens one (open_mcp_server)"},
+    {"tools", "assisted_by", CFG_BOOL, "true", {}, {}, "tools",
+     "Whether the agent ends its git commits with an Assisted-by trailer "
+     "naming the model ([model] assisted_by)"},
 
     {"shell", "program", CFG_STRING, "", {}, {}, "shell",
      "Its executable, by its path (~/ the home directory) or its name on "

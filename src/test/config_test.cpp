@@ -1640,6 +1640,7 @@ static void testcfgjson(Test *t)
         "model/m/reasoning=reasoning_content*\n"
         "model/m/context=*\n"
         "model/m/price=*\n"
+        "model/m/assisted_by=*\n"
         "model/m/compactor=*\n"
         "model/m/titler=*\n"
         "model/m/fallback=*\n"
@@ -1690,6 +1691,7 @@ static void testcfgjson(Test *t)
         "tools//turn_budget=0*\n"
         "tools//task_budget=200*\n"
         "tools//mcp_lazy=false*\n"
+        "tools//assisted_by=true*\n"
         "instructions//files=AGENTS.md CLAUDE.md*\n"
         "plan//prompt=*\n"
         "plan//prompt_file=*\n"
@@ -3045,12 +3047,15 @@ static void testcfgpath(Test *t)
         expect(t, "defaultshell", concat(&a, sh.name, warn), "zsh");
 
         Session *s = alloc<Session>(&a);
-        s->e = e;
+        s->e       = e;
+        s->sid     = "S1";
+        s->mc.name = "org/m1";
         Slice<Str> env = shellenvfor(s, &a, &sh);
         expect(t, "shellenv.login", istr(&a, sh.login), "1");
         Str all = showlist(&a, env);
         expect(t, "shellenv", istr(&a, startswith(all, "PATH=/opt/bin:/usr/bin|") &&
-               endswith(all, "|FOO=bar|MINE=42") && find(all, "EVIL")<0), "1");
+               endswith(all, "|FOO=bar|MINE=42|PROSPERO_SESSION=S1|PROSPERO_MODEL=m1") &&
+               find(all, "EVIL")<0), "1");
         s->te.windows = 1;
         env = shellenvfor(s, &a, &sh);
         all = showlist(&a, env);
@@ -3075,13 +3080,14 @@ static void testcfgpath(Test *t)
         env = shellenvfor(s, &a, &deb);
         all = showlist(&a, env);
         expect(t, "wsl shellenv", istr(&a, startswith(all, "PATH=/usr/bin|") &&
-               endswith(all, "|FOO=bar|WSLENV=FOO|WSL_UTF8=1")), "1");
+               endswith(all, "|FOO=bar|WSLENV=FOO:PROSPERO_SESSION:PROSPERO_MODEL|WSL_UTF8=1|"
+                        "PROSPERO_SESSION=S1|PROSPERO_MODEL=m1")), "1");
         expect(t, "wsl prelude", deb.prelude,
                "PATH=\"$HOME\"'/bin':'/opt/it'\\''s':\"$PATH\":'/post'; export PATH; ");
         e->env = push(&a, e->env, Str("WSLENV=USERPROFILE/p"));
         env = shellenvfor(s, &a, &deb);
         expect(t, "wsl shellenv, WSLENV kept", istr(&a, find(showlist(&a, env),
-               "|WSLENV=USERPROFILE/p:FOO|")>0), "1");
+               "|WSLENV=USERPROFILE/p:FOO:PROSPERO_SESSION:PROSPERO_MODEL|")>0), "1");
         cfgfree(c);
     }
 

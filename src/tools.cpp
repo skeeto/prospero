@@ -196,6 +196,7 @@ struct ToolEnv {
     i64 jobtimeout;  // seconds a job may run, unless asked otherwise
     i64 jobmax;      // seconds a job may be asked to run
     b32 resume;      // a job's end starts a turn: [tools] auto_resume
+    b32 credit;      // commits credit the model: [tools] assisted_by
     u32 deny;        // tools not offered (a role's), as bits 1<<TOOL_*
     Str roles;       // the roles task may give, a line for each
     Str roleenum;    // their names, as a JSON schema's enum member
@@ -1339,6 +1340,17 @@ static Str systemprompt(Arena *a, Str cwd, ToolEnv *te, b32 nofolder = 0,
         : Str("- Work inside the working directory. Reach files outside it "
               "only with the file tools, which ask the user, never the "
               "shell. A denied path stays denied, by any route.\n"));
+    if (te->credit && tooloffered(te, TOOL_SHELL)) {
+        // The model is in the environment (sessionvars), not here: the
+        // prompt is fixed for the session, and the model may change
+        print(&b, "- When you commit with git, credit yourself with a "
+                  "trailer, as in git commit --trailer \"Assisted-by: "
+                  "Prospero:$PROSPERO_MODEL\"");
+        print(&b, te->windows ? Str(" ($env:PROSPERO_MODEL in PowerShell, "
+                                    "%PROSPERO_MODEL% in cmd)")
+                              : Str(""));
+        print(&b, ", and add no Co-authored-by trailer for yourself.\n");
+    }
     print(&b,
         "- When a tool returns an error, read it, fix the call, and go on. "
         "Never repeat a call that failed in the same way.\n"

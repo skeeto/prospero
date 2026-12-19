@@ -785,6 +785,21 @@ def sc_shell_timeout(model, n, req):
         yield from answer(model, "The job was stopped.")
 
 
+def sc_credit_served(model, n, req):
+    # Answered as llama.cpp does, by its model's path: the command sees
+    # its basename as PROSPERO_MODEL
+    if n == 0:
+        cmd = 'printf "%s|%s" "$PROSPERO_SESSION" "$PROSPERO_MODEL" > credit.txt'
+        yield from tool("C:\\srv/models\\Credit-7B.GGUF", n, "shell", {"command": cmd})
+    else:
+        yield from answer(model, "Credited.")
+
+
+def sc_credit_named(model, n, req):
+    # [model] assisted_by wins over what the response names
+    yield from sc_credit_served(model, n, req)
+
+
 def last_user(req):
     for m in reversed(req.get("messages", [])):
         if m.get("role") == "user":
