@@ -368,7 +368,9 @@ model the last response named, else the id sent, either cut after its
 last `/` or `\` and without a `.gguf` suffix (llama.cpp answers with
 its model's path). Set it where a server names the model wrongly, as
 a proxy's alias does. `[tools] assisted_by = false` asks for no
-trailer; the variables stay.
+trailer; the variables stay. When one of the agent's commands makes a
+commit without the trailer, on the session folder's branch, its result
+tells the agent how to amend it.
 
 A default `model` that names no endpoint, with no `endpoint` set, goes
 to the first endpoint whose listing has it. When others list it too, a

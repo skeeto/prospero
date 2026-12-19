@@ -1260,6 +1260,20 @@ def credit_named(t):
     t.check("Assisted-by" not in system, "no trailer asked for")
 
 
+@scenario(bound=10, posix=True)
+def credit_remind(t):
+    """A commit the agent makes without an Assisted-by trailer gains a
+    note in its result; one with it, an amend, and a checkout don't."""
+    r = t.run()
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    ends = [e["text"] for e in r.all("tool.end")]
+    t.check(len(ends) == 4, f"{len(ends)} commands")
+    said = ["has no Assisted-by trailer" in x for x in ends]
+    t.check(said == [True, False, False, False], f"reminders {said}: {ends}")
+    t.check('--amend --no-edit --trailer "Assisted-by: Prospero:$PROSPERO_MODEL"' in ends[0],
+            f"how to amend: {ends[0]}")
+
+
 @scenario(conf={"_tools": {"job_timeout": 3}}, bound=15)
 def shell_timeout(t):
     """A command still running at its timeout moves to the background as

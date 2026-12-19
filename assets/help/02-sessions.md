@@ -336,6 +336,12 @@ its file's path still gives a short name. Where that is wrong, such as
 a proxy's alias, `[model] assisted_by` names it, as written. `[tools]
 assisted_by = false` asks for no trailer.
 
+A model may forget, as small ones do. When a command of the agent's
+makes a commit without the trailer, its result says so and how to add
+it with `git commit --amend`. Only a new commit on the folder's branch
+counts, not a checkout, pull or reset, and one already packed by git
+is not read.
+
 The agent's commands, and your `[command]` tools, see that name in
 `PROSPERO_MODEL` and the session's id in `PROSPERO_SESSION`, for
 scripts and git hooks of your own, whether trailers are on or not.

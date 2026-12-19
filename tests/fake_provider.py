@@ -800,6 +800,23 @@ def sc_credit_named(model, n, req):
     yield from sc_credit_served(model, n, req)
 
 
+def sc_credit_remind(model, n, req):
+    # A commit without the trailer is pointed out; one with it, an amend,
+    # and a checkout of an older commit are not
+    git = "git -c user.name=T -c user.email=t@example.com "
+    cmds = [
+        "git init -q && echo a > a && git add a && " + git + "commit -qm one",
+        "echo b > b && git add b && " + git +
+        'commit -qm two --trailer "Assisted-by: Prospero:$PROSPERO_MODEL"',
+        git + "commit -q --amend -m two-again",
+        "git checkout -q HEAD~1",
+    ]
+    if n < len(cmds):
+        yield from tool(model, n, "shell", {"command": cmds[n]})
+    else:
+        yield from answer(model, "Committed.")
+
+
 def last_user(req):
     for m in reversed(req.get("messages", [])):
         if m.get("role") == "user":

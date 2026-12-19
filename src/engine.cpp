@@ -587,6 +587,11 @@ struct ShellRun {
     b32  cmd;
     Slice<Str> writes;  // its write values, and the configuration's files
                         // they hold, for cfgwrote
+    // HEAD before it ran, for a commit it makes without its Assisted-by
+    // trailer (creditcheck): only with [tools] assisted_by
+    b32  tipped;
+    Str  tip;       // HEAD's commit, null on a branch with none yet
+    i64  wall;      // when it started, Unix milliseconds
     b32  any;           // its words went as given (an any placeholder)
 };
 
@@ -3394,6 +3399,8 @@ static void gitdone(Engine *, Arena, Str);
 static void gitquit(Engine *);
 
 // Worktree sessions (worktree.cpp)
+static Str  credittip(Session *, Arena);
+static Str  creditcheck(Session *, Arena *);
 static void wtdone(Engine *, Arena, Str);
 static b32  wtbusy(Engine *);
 static void wtquit(Engine *);
@@ -9841,6 +9848,12 @@ static b32 startshell(Session *s, Arena scratch, Args *args)
     sh.command = clone(&s->perm, args->command);
     sh.desc    = clone(&s->perm, args->desc);
     sh.spill   = spillfile(s, scratch, c->id, &sh.rel);
+    if (s->te.credit) {
+        Str tip   = credittip(s, scratch);
+        sh.tipped = 1;
+        sh.tip    = tip.len ? clone(&s->perm, tip) : Str{};
+        sh.wall   = os_time(e->os);
+    }
     b32 marker = sandboxes(s, callshell(s, args)) && sandboxbackend(e, s)==SANDBOX_BWRAP;
     if (marker) {
         // Beside the spill, out/ID.state, none left from before: where
@@ -10054,6 +10067,10 @@ static void finishshell(Session *s, Arena scratch, b32 cancelled, b32 stopped = 
         // Its write values may hold the configuration's files: loaded
         // again if so, and what is wrong in them told
         o.text = cfgwrote(s, &scratch, s->sh.writes, o.text);
+    }
+    if (!cancelled && !stopped && s->sh.tipped) {
+        Arena t = scratch;
+        o.text  = concat(&scratch, o.text, creditcheck(s, &t));
     }
     if (!cancelled && !stopped && !s->sh.cmd && jobsrunning(s) && canresume(s) &&
         onlysleeps(s->sh.command)) {

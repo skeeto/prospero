@@ -34,6 +34,7 @@ enum : i64 {
     GIT_WALKMAX    = 256,        // directories walked up to a repository
     GIT_HEADMAX    = 1 << 10,    // bytes of HEAD and the files beside it
     GIT_PACKEDMAX  = 64 << 20,   // bytes of packed-refs
+    GIT_OBJMAX     = 1 << 20,    // bytes of a loose commit, either way
     GIT_OUTMAX     = 4 << 20,    // bytes of git's output kept
     GIT_FILESMAX   = 100000,     // files taken from it, which bounds memory
     GIT_ERRMAX     = 16 << 10,   // bytes of its standard error read
@@ -310,6 +311,162 @@ static Str gitrefoid(Os *os, Arena *a, Arena scratch, Str common, Str ref)
         }
     }
     return {};
+}
+
+// HEAD's commit in the repository a folder is in, from git's files:
+// repo when it has one whose HEAD and refs are read (not a reftable),
+// with oid null on a branch with no commits yet. In a.
+struct GitTip {
+    b32 repo;
+    Str common;  // the git directory its worktrees share
+    Str oid;
+};
+
+static GitTip gittip(Os *os, Arena *a, Arena scratch, Str cwd, b32 win)
+{
+    GitTip  t = {};
+    GitHead h = githead(os, a, cwd, {}, win);
+    if (!h.repo || h.reftable) {
+        return t;
+    }
+    t.repo   = 1;
+    t.common = gitcommon(os, a, h.gitdir, win);
+    if (h.detached) {
+        t.oid = h.oid;
+    } else {
+        Str ref = startswith(h.branch, "refs/") ? h.branch
+                                                : concat(&scratch, "refs/heads/", h.branch);
+        t.oid = gitrefoid(os, a, scratch, t.common, ref);
+    }
+    return t;
+}
+
+// A commit as its object says: its parents, the first of them, its
+// committer time (Unix seconds), and its message, in a.
+struct GitCommit {
+    b32 ok;
+    i32 parents;
+    Str parent;
+    i64 when;
+    Str msg;
+};
+
+// A commit object's text, "commit LEN\0" and its headers, a blank line,
+// then its message.
+static GitCommit gitparsecommit(Str obj)
+{
+    GitCommit c   = {};
+    Cut       hdr = cut(obj, 0);
+    if (!hdr.ok || !startswith(hdr.head, "commit ")) {
+        return c;
+    }
+    for (Str rest = hdr.tail; rest.len;) {
+        Cut line = cut(rest, '\n');
+        rest = line.tail;
+        if (!line.ok) {
+            return c;  // no message: cut short
+        } else if (!line.head.len) {
+            c.ok  = 1;
+            c.msg = rest;
+            return c;
+        }
+        Cut kv = cut(line.head, ' ');
+        if (kv.head == "parent") {
+            c.parent = c.parents ? c.parent : kv.tail;
+            c.parents++;
+        } else if (kv.head == "committer") {
+            // "NAME <EMAIL> SECONDS ZONE"
+            iz gt = 0;
+            for (iz i = 0; i < kv.tail.len; i++) {
+                gt = kv.tail[i]=='>' ? i+1 : gt;
+            }
+            Int t = parseint(cut(trim(cuthead(kv.tail, gt)), ' ').head);
+            c.when = t.ok ? t.val : 0;
+        }
+    }
+    return c;
+}
+
+// The commit oid in the repository whose shared git directory is
+// common, read as a loose object; not ok if it is packed, too large,
+// or damaged.
+static GitCommit gitcommit(Os *os, Arena *a, Str common, Str oid)
+{
+    if (!gitoid(oid)) {
+        return {};
+    }
+    Str  path = join(a, join(a, join(a, common, "objects"), takehead(oid, 2)), cuthead(oid, 2));
+    Read rd   = os_read(os, a, path, GIT_OBJMAX);
+    Str  z    = rd.err ? Str{} : rd.data;
+    if (z.len<2 || (z[0]&15)!=8 || (z[0]*256 + z[1])%31 || (z[1]&0x20)) {
+        return {};  // no zlib header
+    }
+    iz    n     = wuffsinflatestate();
+    u8   *mem   = alloc<u8>(a, n+15);
+    void *state = (void *)(((uz)mem + 15) & ~(uz)15);
+    u8   *out   = allocbytes(a, GIT_OBJMAX);
+    iz    len   = 0;
+    char const *err = wuffsinflateto(state, out, GIT_OBJMAX, &len, z.data+2, z.len-2);
+    if (err && len==GIT_OBJMAX) {
+        return {};
+    }
+    return gitparsecommit({out, len});
+}
+
+// Whether a commit message has an Assisted-by line, any case.
+static b32 gitassisted(Str msg)
+{
+    for (Str rest = msg; rest.len;) {
+        Cut line = cut(rest, '\n');
+        rest = line.tail;
+        Str key  = "assisted-by:";
+        if (line.head.len>=key.len && equalfold(takehead(line.head, key.len), key)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// HEAD's commit in a session's folder before a command (startshell),
+// in scratch: null on a branch with no commits yet, or in no repository
+// (which the command may make: git init, then commit).
+static Str credittip(Session *s, Arena scratch)
+{
+    Arena  a = carve(&scratch, 256<<10);
+    GitTip t = gittip(s->e->os, &a, scratch, s->cwd, s->te.windows);
+    return t.oid;
+}
+
+// After a command (s->sh): a note for its result when it made a commit
+// without an Assisted-by line, else null. A commit it made is a new
+// HEAD with one parent, the HEAD before, or none on a branch that had no
+// commits, committed no earlier than a second before it started:
+// never a checkout's, pull's or reset's, nor a merge or an amend.
+static Str creditcheck(Session *s, Arena *a)
+{
+    Os    *os = s->e->os;
+    Arena  t  = carve(a, 256<<10);
+    GitTip h  = gittip(os, &t, *a, s->cwd, s->te.windows);
+    if (!h.repo || !h.oid.len || h.oid==s->sh.tip) {
+        return {};
+    }
+    GitCommit c = gitcommit(os, a, h.common, h.oid);
+    b32 made = c.ok && (s->sh.tip.len ? c.parents==1 && c.parent==s->sh.tip : !c.parents) &&
+               c.when >= s->sh.wall/1000 - 1;
+    if (!made || gitassisted(c.msg)) {
+        return {};
+    }
+    Buf b(a, 512);
+    print(&b, "\n[the commit ");
+    print(&b, takehead(h.oid, 10));
+    print(&b, " has no Assisted-by trailer: unless it is pushed already, add "
+              "it with git commit --amend --no-edit --trailer \"Assisted-by: "
+              "Prospero:$PROSPERO_MODEL\"");
+    print(&b, s->te.windows ? Str(" ($env:PROSPERO_MODEL in PowerShell, "
+                                  "%PROSPERO_MODEL% in cmd)")
+                            : Str(""));
+    print(&b, "]");
+    return finish(&b);
 }
 
 // One of git worktree list --porcelain's entries.

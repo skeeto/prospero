@@ -209,6 +209,29 @@ static void testgitparse(Test *t)
 {
     Arena *a = &t->perm;
 
+    // Commit objects, for the Assisted-by reminder (creditcheck)
+    {
+        Str c = Str("commit 210\0"
+                    "tree 0123456789abcdef0123456789abcdef01234567\n"
+                    "parent 1111111111111111111111111111111111111111\n"
+                    "author A <a@x> 1797700000 +0000\n"
+                    "committer C <c> d> 1797700424 -0500\n"
+                    "\n"
+                    "Subject\n\nBody\n\nASSISTED-BY: Prospero:m\n");
+        GitCommit g = gitparsecommit(c);
+        expect(t, "gitparsecommit", concat(a, concat(a, istr(a, g.ok*10 + g.parents), " "),
+               concat(a, concat(a, g.parent, " "), istr(a, g.when))),
+               "11 1111111111111111111111111111111111111111 1797700424");
+        expect(t, "gitparsecommit msg", istr(a, startswith(g.msg, "Subject\n")), "1");
+        expect(t, "gitassisted", istr(a, gitassisted(g.msg)), "1");
+        expect(t, "gitassisted none", istr(a, gitassisted("Subject\n\nCo-authored-by: x\n")), "0");
+        expect(t, "gitassisted inline", istr(a, gitassisted("Mentions Assisted-by: in text")), "0");
+        GitCommit m = gitparsecommit("commit 9\0tree x\nparent a\nparent b\n\nMerge");
+        expect(t, "gitparsecommit merge", istr(a, m.ok*10 + m.parents), "12");
+        expect(t, "gitparsecommit cut", istr(a, gitparsecommit("commit 9\0tree x\n").ok), "0");
+        expect(t, "gitparsecommit not", istr(a, gitparsecommit("blob 3\0abc").ok), "0");
+    }
+
     // Headers and every kind of entry: paths with spaces, a tab, a
     // newline and a byte that is no UTF-8, a rename with where it came
     // from, the ignored left out, and a last record cut off dropped
