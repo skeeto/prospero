@@ -318,3 +318,34 @@ network gets none, refused by the window and by a hostlink too. A
 plugin's `agent_http_open` on a thin engine reads through the client
 as its `web_fetch` does (`fetch`), a redirect on the same host
 followed the same way.
+
+The offer also lists the client's engine's MCP servers (`mcp`, at most
+64): each enabled `[mcp NAME]` of its configuration, by `command` or
+`url`, whose section has no `remote = no` and whose name is of
+`[A-Za-z0-9._-]`, never a project's, nor any from a thin engine, nor to
+a host with no network (the window strips them, as a hostlink offers
+none). Each goes with its `description`, `lazy` if it starts lazily
+there, `trust` if trusted there, and its `timeout` and
+`startup_timeout` in seconds, never its command, URL or secrets. The
+thin engine's layer defines each as `[mcp NAME]` at
+`url = relay://mcp/NAME`, its timeouts 15 seconds longer, so that the
+client's, with its reason, comes first; a section of the thin engine's
+own file that defines the name (`command` or `url`) wins whole, and
+one that defines neither adjusts it. Its client talks to it as to a
+Streamable HTTP server, each JSON-RPC message a call to `mcp/NAME`
+(POST, no endpoint) to the client chosen at its start: the one it ran
+on last if that still offers it, else the newest offer; none gives
+"no computer connected now offers it", and a client gone for good
+fails the servers it ran, to start elsewhere at their next use. Its
+tools' origin is `relay:MACHINE`, so a tool listed from one computer's
+server does not run on another's, and an Always covers that computer's
+alone. The thin engine asks about each call as for its own servers,
+unless the offer said `trust`, or its own file's section does; Sign in
+there says to sign in on the client. The client's engine answers
+`initialize` (its instructions first saying where the tools run),
+`tools/list` (its kept tools, in pages of a MiB) and `ping` itself,
+from its own instance of the server, started as its Settings page
+would and kept up ten minutes past each message; passes `tools/call`
+of a kept, listed tool on to it, with its own `timeout`; takes
+notifications with 202; and refuses other methods (-32601). A cancel
+reaches the server as `notifications/cancelled`.

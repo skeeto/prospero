@@ -44,6 +44,7 @@ enum : i32 {
     RELAY_RETRY   = 5,          // ms between tries while held back
     RELAY_PLUGS   = 64,         // plugins an offer delivers
     RELAY_PLUGBYTES = 1 << 20,  // and bytes of their manifests and configs
+    RELAY_MCPS    = 64,         // MCP servers an offer gives
 };
 
 static iz relaybodymax()
@@ -64,6 +65,14 @@ struct RelayEp {
     b32        warm;    // a builtin endpoint's model prefills ahead (REQ_WARM)
 };
 
+// An MCP server a computer offers (relaymcpput), which its layer defines
+// at relay://mcp/NAME: whether that computer trusts it, which a layer
+// cannot say (cfgownonly), as only the user's own file may.
+struct RelayMcp {
+    Str name;
+    b32 trust;
+};
+
 // A connected computer's offer, kept after it goes, so that the sessions
 // it relayed for keep their settings until another offers them.
 struct RelayPeer {
@@ -79,6 +88,7 @@ struct RelayPeer {
     b32            fetch;    // it reads web pages ([web] fetch)
     Slice<Skill>   skills;   // its user's own that it shares, with no files
     Slice<CfgGift> plugs;    // the plugins it delivers (see "Delivered plugins")
+    Slice<RelayMcp> mcp;     // its MCP servers, which it serves (relaymcp)
     u64            plugsum;  // of all they are, to compare offers by
     Str            own;      // relays only sessions made with this token
     i32            sbrank;   // its [sandbox] mode, by strictness (sbmodes)
@@ -199,10 +209,20 @@ struct RelayServe {
     Slice<Str>  secrets;  //   its response without these, its secrets,
     iz          secrethold; // holding back as many bytes as one could
     iz          pend;     //   begin with: those held of hold's
+    b32         mcp;      // mcp/NAME: a message to an MCP server here
+    McpServer  *mcpsrv;   //   which runs it, once known
+    b32         mcpwait;  //   until it is ready (relaymcpwake)
+    u64         serial;   //   its pending call's (McpPending.serve)
+    i64         mcprpc;   //   that call's id at the server
+    Str         mcpid;    //   the thin engine's id, raw JSON
+    Str         mcpmethod;
+    Str         mcpparams;
+    i64         mcpby;    //   its deadline (ticks), for a call
 };
 
 struct Relay {
     iz          part;     // RELAY_PART, smaller for a test (newengine)
+    u64         serial;   // the last RelayServe.serial
     RelayPeer  *peers;
     i64         seq;
     RelayCall  *calls;    // in order of starting
@@ -228,6 +248,9 @@ static Relay *newrelay(Os *os, Arena *perm)
 
 
 // Peers and offers
+
+static b32  relaymcpoffered(Engine *, Str name);
+static void relaymcpgone(Engine *, Arena, RelayPeer *);
 
 static RelayPeer *relaypeerbynum(Engine *e, i64 peer)
 {
@@ -558,10 +581,64 @@ static void relayparse(RelayPeer *p, Arena *a, Json *o)
             }
         }
     }
+    // Its MCP servers, each once, as sections of the layer whose calls go
+    // to relay://mcp/NAME, its timeouts 15 s longer, so that the
+    // computer's own, with its reason, comes first
+    for (Json *x = jsonget(o, "mcp")->child; x && p->mcp.len<RELAY_MCPS; x = x->next) {
+        Str name = jsonstr(jsonget(x, "name"));
+        b32 dup  = 0;
+        for (iz i = 0; i < p->mcp.len; i++) {
+            dup |= p->mcp[i].name == name;
+        }
+        if (!relayname(name) || dup) {
+            continue;
+        }
+        Str desc = relayskilldesc(a, jsonstr(jsonget(x, "description")));
+        i64 to   = jsonint(jsonget(x, "timeout"), 0);
+        i64 st   = jsonint(jsonget(x, "startup_timeout"), 0);
+        Buf one(a, 256 + 2*desc.len);
+        print(&one, "[mcp ");
+        print(&one, name);
+        print(&one, "]\nurl = relay://mcp/");
+        print(&one, name);
+        putbyte(&one, '\n');
+        if (desc.len && relayvalue(desc)) {
+            print(&one, "description = ");
+            printinivalue(&one, desc);
+            putbyte(&one, '\n');
+        }
+        if (jsonflag(jsonget(x, "lazy"), 0)) {
+            print(&one, "lazy = yes\n");
+        }
+        if (to>0 && to<=(i64)30*86400) {
+            print(&one, "timeout = ");
+            print(&one, to + 15);
+            putbyte(&one, '\n');
+        }
+        if (st>0 && st<=(i64)86400) {
+            print(&one, "startup_timeout = ");
+            print(&one, st + 15);
+            putbyte(&one, '\n');
+        }
+        if (jsonflag(jsonget(x, "trust"), 0)) {
+            print(&one, "# trusted there\n");  // a change of trust changes the layer
+        }
+        Str sec = finish(&one);
+        if (b.len+sec.len > RELAY_LAYER) {
+            break;  // the endpoints and models first
+        }
+        print(&b, sec);
+        RelayMcp m = {};
+        m.name  = clone(a, name);
+        m.trust = jsonflag(jsonget(x, "trust"), 0);
+        p->mcp  = push(a, p->mcp, m);
+    }
+
     p->layer = finish(&b);
     if (p->layer.len > RELAY_LAYER) {
         p->layer = {};  // too much to take: offers nothing
         p->eps   = {};
+        p->mcp   = {};
     }
 
     // Skills by name, each once, never prospero, which this engine has
@@ -1099,8 +1176,9 @@ static RelayCall *relaystart(Engine *e, Endpoint *ep, HttpReq *req,
     Str    path = startswith(req->url, pre) ? cuthead(req->url, pre.len) : Str{};
     b32    skill = !ep && startswith(path, "skill/");
     b32    plug  = !ep && startswith(path, "plugin/");
-    path = ep || skill || plug || path=="search" || path=="fetch" ? path : Str{};
-    i64    peer = skill || plug ? to : !ep ? relaysearcher(e, s, path=="fetch") :
+    b32    mcp   = !ep && startswith(path, "mcp/");
+    path = ep || skill || plug || mcp || path=="search" || path=="fetch" ? path : Str{};
+    i64    peer = skill || plug || mcp ? to : !ep ? relaysearcher(e, s, path=="fetch") :
                   to && relaypeerbynum(e, to) ? to : s ? s->relaypeer : 0;
     Str    body = req->body;
     sid = s ? s->sid : sid;
@@ -1186,14 +1264,14 @@ static RelayCall *relaystart(Engine *e, Endpoint *ep, HttpReq *req,
 
     RelayPeer *p = relaypeerbynum(e, peer);
     if (!p || p->away || p->gone || !path.len || body.len>relaybodymax()) {
-        Str what  = plug ? Str("plugin") : Str("skill");
+        Str what  = plug ? Str("plugin") : mcp ? Str("MCP server") : Str("skill");
         Str whose = p ? concat(&scratch, concat(&scratch, concat(&scratch, p->machine, ", whose "),
                                                 what), " it is, is not connected now")
                       : concat(&scratch, concat(&scratch, "the computer whose ", what),
                                " it is is not connected now");
         relayend(c, HTTP_ELOST, !path.len ? Str("not a relayed URL") :
                  body.len>relaybodymax() ? Str("the request is too large to relay") :
-                 skill || plug ? whose :
+                 skill || plug || mcp ? whose :
                  !ep && path=="fetch" ? Str("no connected computer reads web pages now") :
                  !ep ? Str("no connected computer runs web searches now") :
                  Str("no connected computer relays it"));
@@ -1357,6 +1435,9 @@ static void relaypeernews(Engine *e, Arena scratch, Json *j)
                          Str(", which relayed it, lost its connection"));
         relayfailpeer(e, p, why);
         relaysbcheck(e, scratch);
+        if (p->gone) {
+            relaymcpgone(e, scratch, p);
+        }
     }
 }
 
@@ -1639,9 +1720,14 @@ static RelayServe *relayservebycid(Engine *e, Str origin, i64 cid)
     return 0;
 }
 
+static void relaymcpcancel(Engine *, RelayServe *);
+
 static void relayservecancel(Engine *e, RelayServe *v)
 {
-    if (v->web) {
+    if (v->mcp) {
+        relaymcpcancel(e, v);
+        relayfinish(v, "cancel", "cancelled");
+    } else if (v->web) {
         webfree(e, v->web);
         v->web = 0;
         relayfinish(v, "cancel", "cancelled");
@@ -1985,6 +2071,406 @@ static b32 relayplain(Str s, iz max)
 // Part of a thin engine's call, which its client passed on (relay.call)
 // or a hostlink's host sent (far), or a cancel of one, or of every call
 // of the origin without a cid.
+// MCP servers for thin engines
+//
+// A thin engine's server of this computer's (relaymcpput) is at
+// relay://mcp/NAME, where each call carries one JSON-RPC message, as a
+// Streamable HTTP server's POST does, answered with one JSON body: the
+// thin engine's own client talks to it as to any server over HTTP.
+// This engine answers initialize and tools/list itself, from its own
+// instance of the server, which it starts as its page would
+// (mcpstartlist), and passes tools/call on to it, as MCPREQ_RELAY, the
+// answer going back with the thin engine's id (relaymcpanswer). The
+// thin engine asks about each call, as for its own servers; here only
+// the server's being offered and the tool's being kept are checked.
+
+// The computer to run a relayed server now (the thin side): of those
+// connected that offer it, in scope, the one prefer names, else the
+// newest offer.
+static Str relaymcpwho(Engine *e, Str name, Str own, Str prefer, i64 *peer)
+{
+    RelayPeer *best = 0;
+    for (RelayPeer *p = e->relay->peers; p; p = p->next) {
+        b32 offers = 0;
+        for (iz i = 0; i < p->mcp.len; i++) {
+            offers |= p->mcp[i].name == name;
+        }
+        if (!offers || p->away || p->gone || (p->own.len && !(p->own == own))) {
+            continue;
+        } else if (prefer.len && p->machine==prefer) {
+            best = p;
+            break;
+        }
+        best = !best || p->seq>best->seq ? p : best;
+    }
+    if (peer) {
+        *peer = best ? best->peer : 0;
+    }
+    return best ? best->machine : Str{};
+}
+
+static b32 relaymcptrust(Engine *e, i64 peer, Str name)
+{
+    RelayPeer *p = relaypeerbynum(e, peer);
+    for (iz i = 0; p && i < p->mcp.len; i++) {
+        if (p->mcp[i].name == name) {
+            return p->mcp[i].trust;
+        }
+    }
+    return 0;
+}
+
+// A computer is gone for good: the servers it ran for this engine fail,
+// and the next use starts each where another computer offers it.
+static void relaymcpgone(Engine *e, Arena scratch, RelayPeer *p)
+{
+    Str why = concat(&scratch, p->machine, ", which ran it, disconnected");
+    for (McpServer *m = e->mcp; m; m = m->next) {
+        if (mcprelayed(m->url) && m->relaypeer==p->peer &&
+                m->state!=MCP_STOPPED && m->state!=MCP_FAILED) {
+            mcpfail(e, scratch, m, why);
+            m->retryat = os_ticks(e->os);
+        }
+    }
+}
+
+// This computer's name, as the thin engine shows it.
+static Str relayhere(Engine *e, Arena *a)
+{
+    return relaymachine(a, cut(os_hostname(e->os, a), '.').head);
+}
+
+// A served message's answer: a JSON body, or with no body, 202, as for a
+// notification. One past what a served call holds is an error.
+static void relaymcpbody(RelayServe *v, i32 status, Str body)
+{
+    if (body.len > RELAY_HOLD) {
+        relayfinish(v, "lost", "the MCP server's answer is too large to relay (8 MB at most)");
+        return;
+    }
+    v->status  = status;
+    v->headers = body.len ? Str("Content-Type: application/json\r\n") : Str{};
+    v->head    = 1;
+    copybytes(v->hold, body.data, body.len);
+    v->held    = body.len;
+    v->mcpby   = 0;
+    v->mcpwait = 0;
+    relayfinish(v, "ok", {});
+}
+
+static void relaymcpreply(RelayServe *v, Arena *scratch, Str result, i32 code, Str msg)
+{
+    Str id = v->mcpid.len ? v->mcpid : Str("null");
+    relaymcpbody(v, 200, mcpresponse(scratch, id, result, code, msg));
+}
+
+// A call's end with an error result, as the server's own would be: the
+// thin engine's model reads why.
+static void relaymcperrresult(RelayServe *v, Arena *scratch, Str why)
+{
+    Buf     b(scratch, 128 + 2*why.len);
+    JsonOut w = {&b};
+    putobject(&w);
+    putkey(&w, "content");
+    putarray(&w);
+    putobject(&w);
+    putstrkey(&w, "type", "text");
+    putstrkey(&w, "text", why);
+    putend(&w);
+    putend(&w);
+    putkey(&w, "isError");
+    putbool(&w, 1);
+    putend(&w);
+    relaymcpreply(v, scratch, finish(&b), 0, {});
+}
+
+static RelayServe *relaymcpserve(Engine *e, u64 serial)
+{
+    for (RelayServe *v = e->relay->serves; serial && v; v = v->next) {
+        if (v->mcp && v->serial==serial && !v->done) {
+            return v;
+        }
+    }
+    return 0;
+}
+
+// Its call no longer waits at the server: dropped from its pending, and
+// the server told, as for a session's cancel.
+static void relaymcpdrop(Engine *e, Arena scratch, RelayServe *v, Str reason)
+{
+    McpServer *m = v->mcpsrv;
+    if (!m || !v->mcprpc) {
+        return;
+    }
+    b32 had = 0;
+    for (iz i = 0; i < m->pending.len; i++) {
+        if (m->pending[i].id == v->mcprpc) {
+            m->pending.data[i] = m->pending[m->pending.len-1];
+            m->pending.len--;
+            had = 1;
+            break;
+        }
+    }
+    if (had && m->state==MCP_READY) {
+        Buf     b(&scratch, 128 + reason.len);
+        JsonOut w = {&b};
+        putobject(&w);
+        putintkey(&w, "requestId", v->mcprpc);
+        putstrkey(&w, "reason", reason);
+        putend(&w);
+        mcpsend(e, scratch, m, 0, "notifications/cancelled", finish(&b));
+    }
+    v->mcprpc = 0;
+}
+
+static void relaymcpcancel(Engine *e, RelayServe *v)
+{
+    Arena scratch = v->arena;  // reserved past its use: room enough
+    relaymcpdrop(e, scratch, v, "cancelled");
+    v->mcpwait = 0;
+    v->mcpby   = 0;
+}
+
+static void relaymcptimeout(Engine *e, Arena scratch, RelayServe *v)
+{
+    McpServer *m = v->mcpsrv;
+    relaymcpdrop(e, scratch, v, "timed out");
+    Buf b(&scratch, 256);
+    print(&b, "Timed out: the MCP server ");
+    print(&b, m ? m->name : cuthead(v->path, 4));
+    print(&b, " on ");
+    print(&b, relayhere(e, &scratch));
+    print(&b, " did not answer within ");
+    printduration(&b, m ? m->callms/1000 : 0);
+    print(&b, " (its timeout there)");
+    relaymcperrresult(v, &scratch, finish(&b));
+}
+
+// A served call's answer from the server (mcpline), msg the whole
+// response: its result or error, with the thin engine's id.
+static void relaymcpanswer(Engine *e, Arena scratch, u64 serial, Json *msg)
+{
+    RelayServe *v = relaymcpserve(e, serial);
+    if (!v) {
+        return;  // cancelled, or gone
+    }
+    v->mcprpc = 0;
+    Json *err = jsonget(msg, "error");
+    Json *res = jsonget(msg, "result");
+    if (err->type != JSON_MISSING) {
+        relaymcpreply(v, &scratch, {}, (i32)jsonint(jsonget(err, "code"), -32603),
+                      mcperror(&scratch, err));
+    } else {
+        relaymcpreply(v, &scratch, res->type==JSON_OBJECT ? res->raw : Str("{}"), 0, {});
+    }
+}
+
+// A served call failed at the server (mcpcallfail): it stopped, or
+// failed, while the call waited.
+static void relaymcpfail(Engine *e, Arena scratch, u64 serial, Str why)
+{
+    RelayServe *v = relaymcpserve(e, serial);
+    if (v) {
+        v->mcprpc = 0;
+        relaymcperrresult(v, &scratch, why);
+    }
+}
+
+// Its message, the server ready, or not to be: answered, or a call sent.
+static void relaymcpgo(Engine *e, Arena scratch, RelayServe *v)
+{
+    Str        name = cuthead(v->path, 4);
+    Str        why  = {};
+    McpServer *m    = mcpstartlist(e, &scratch, name, &why);
+    i64        now  = os_ticks(e->os);
+    v->mcpsrv = m;
+    if (m) {
+        // Kept up ten minutes past each message, as this engine cannot
+        // see the thin engine's sessions
+        i64 by = now + 10*e->minute;
+        m->relayuse = m->relayuse>by ? m->relayuse : by;
+    }
+    if (!m || m->state==MCP_FAILED) {
+        Str here = relayhere(e, &scratch);
+        Str msg  = m && m->needauth
+                 ? concat(&scratch, concat(&scratch, concat(&scratch, "sign in to it on ", here),
+                                           ": Settings, at mcp "), name)
+                 : concat(&scratch, concat(&scratch, concat(&scratch, "it can't run on ", here),
+                                           ": "), why.len ? why : m->err);
+        if (!m && why=="it needs you to sign in") {
+            msg = concat(&scratch, concat(&scratch, concat(&scratch, "sign in to it on ", here),
+                                          ": Settings, at mcp "), name);
+        }
+        if (v->mcpmethod == "tools/call") {
+            relaymcperrresult(v, &scratch, concat(&scratch, concat(&scratch,
+                              concat(&scratch, "The MCP server ", name), " failed: "), msg));
+        } else {
+            relaymcpreply(v, &scratch, {}, -32603, msg);
+        }
+        return;
+    } else if (m->state != MCP_READY) {
+        v->mcpwait = 1;  // relaymcpwake
+        return;
+    }
+    v->mcpwait = 0;
+
+    if (v->mcpmethod == "initialize") {
+        Str     here = relayhere(e, &scratch);
+        Buf     ib(&scratch, 256 + m->instr.len);
+        print(&ib, "This server's tools run on ");
+        print(&ib, here);
+        print(&ib, ", the computer relaying this session, not on this machine.");
+        if (m->instr.len) {
+            print(&ib, "\n\n");
+            print(&ib, m->instr);
+        }
+        Buf     b(&scratch, 512 + 2*ib.len);
+        JsonOut w = {&b};
+        putobject(&w);
+        putstrkey(&w, "protocolVersion", m->version);
+        putkey(&w, "capabilities");
+        putobject(&w);
+        putkey(&w, "tools");
+        putobject(&w);
+        putend(&w);
+        putend(&w);
+        putkey(&w, "serverInfo");
+        putobject(&w);
+        putstrkey(&w, "name", name);
+        putstrkey(&w, "version", "relayed");
+        putend(&w);
+        putstrkey(&w, "instructions", finish(&ib));
+        putend(&w);
+        relaymcpreply(v, &scratch, finish(&b), 0, {});
+        return;
+
+    } else if (v->mcpmethod == "tools/list") {
+        // Its kept tools, from the cursor's index, in pages of a MiB
+        Json *params = jsonparse(&scratch, v->mcpparams).root;
+        Int   from   = parseint(jsonstr(jsonget(params, "cursor")));
+        iz    at     = from.ok && from.val>0 ? (iz)from.val : 0;
+        Buf   b(&scratch, 1<<12);
+        JsonOut w = {&b};
+        putobject(&w);
+        putkey(&w, "tools");
+        putarray(&w);
+        iz i = at;
+        for (; i < m->tools.len; i++) {
+            McpTool *t = &m->tools[i];
+            if (b.len > (iz)1<<20) {
+                break;
+            } else if (!mcpkept(e, name, t->tool)) {
+                continue;
+            }
+            putobject(&w);
+            putstrkey(&w, "name", t->tool);
+            if (t->desc.len) {
+                putstrkey(&w, "description", t->desc);
+            }
+            putkey(&w, "inputSchema");
+            putraw(&w, t->schema.len ? t->schema : Str("{\"type\":\"object\"}"));
+            if (t->ro) {
+                putkey(&w, "annotations");
+                putobject(&w);
+                putkey(&w, "readOnlyHint");
+                putbool(&w, 1);
+                putend(&w);
+            }
+            putend(&w);
+        }
+        putend(&w);
+        if (i < m->tools.len) {
+            Buf c(&scratch, 24);
+            print(&c, (i64)i);
+            putstrkey(&w, "nextCursor", finish(&c));
+        }
+        putend(&w);
+        relaymcpreply(v, &scratch, finish(&b), 0, {});
+        return;
+    }
+
+    // tools/call: a kept tool it listed, sent on
+    Json    *params = jsonparse(&scratch, v->mcpparams).root;
+    Str      tool   = jsonstr(jsonget(params, "name"));
+    McpTool *t      = 0;
+    for (iz i = 0; !t && i < m->tools.len; i++) {
+        t = m->tools[i].tool==tool ? &m->tools[i] : 0;
+    }
+    if (!t || !mcpkept(e, name, tool)) {
+        Str why2 = concat(&scratch, concat(&scratch, "no tool named ", tool),
+                          concat(&scratch, " is offered here by ", name));
+        relaymcpreply(v, &scratch, {}, -32602, why2);
+        return;
+    }
+    Json   *args = jsonget(params, "arguments");
+    Buf     b(&scratch, 256 + v->mcpparams.len);
+    JsonOut w = {&b};
+    putobject(&w);
+    putstrkey(&w, "name", tool);
+    putkey(&w, "arguments");
+    putraw(&w, args->type==JSON_OBJECT ? args->raw : Str("{}"));
+    putend(&w);
+    i64 id = mcprequest(e, scratch, m, MCPREQ_RELAY, "tools/call", finish(&b));
+    if (!id) {
+        mcpfail(e, scratch, m, "it stopped taking messages");
+        relaymcperrresult(v, &scratch, concat(&scratch, concat(&scratch, "The MCP server ", name),
+                                             " failed, so the call was not made"));
+        return;
+    }
+    for (iz i = 0; i < m->pending.len; i++) {
+        if (m->pending[i].id == id) {
+            m->pending.data[i].serve = v->serial;
+        }
+    }
+    v->mcprpc = id;
+    v->mcpby  = now + m->callms*MS;
+}
+
+// A server became ready, or failed: the messages waiting on it go on.
+static void relaymcpwake(Engine *e, Arena scratch, McpServer *m)
+{
+    for (RelayServe *v = e->relay->serves; v; v = v->next) {
+        if (v->mcp && v->mcpwait && v->mcpsrv==m && !v->done) {
+            v->mcpwait = 0;
+            relaymcpgo(e, scratch, v);
+        }
+    }
+}
+
+// mcp/NAME: one message, its body, to a server this computer offers.
+static void relaymcp(Engine *e, Arena scratch, RelayServe *v)
+{
+    Str name = cuthead(v->path, 4);
+    v->serial = ++e->relay->serial;
+    if (!relaymcpoffered(e, name)) {
+        relayfinish(v, "connect", concat(&scratch, concat(&scratch, "no MCP server named ", name),
+                                         " is offered here"));
+        return;
+    }
+    Json *j      = jsonparse(&scratch, v->body).root;
+    Json *method = jsonget(j, "method");
+    Json *id     = jsonget(j, "id");
+    if (j->type != JSON_OBJECT) {
+        relaymcpreply(v, &scratch, {}, -32700, "not a JSON-RPC message");
+        return;
+    } else if (method->type!=JSON_STRING || id->type==JSON_MISSING || id->type==JSON_NULL) {
+        relaymcpbody(v, 202, {});  // a notification, or a response: noted
+        return;
+    }
+    Json *params = jsonget(j, "params");
+    v->mcpid     = clone(&v->arena, id->raw);
+    v->mcpmethod = clone(&v->arena, jsonstr(method));
+    v->mcpparams = clone(&v->arena, params->type==JSON_OBJECT ? params->raw : Str("{}"));
+    if (v->mcpmethod == "ping") {
+        relaymcpreply(v, &scratch, "{}", 0, {});
+    } else if (v->mcpmethod!="initialize" && v->mcpmethod!="tools/list" &&
+               v->mcpmethod!="tools/call") {
+        relaymcpreply(v, &scratch, {}, -32601, "method not supported");
+    } else {
+        relaymcpgo(e, scratch, v);
+    }
+}
+
 static void relayserve(Engine *e, Arena scratch, Json *j, i64 cid, Str origin,
                        HostLink *far)
 {
@@ -2092,7 +2578,15 @@ static void relayserve(Engine *e, Arena scratch, Json *j, i64 cid, Str origin,
         v->skill  = startswith(v->path, "skill/");
         v->plughttp = startswith(v->path, "plugin/") && endswith(v->path, "/http");
         v->plugmod  = startswith(v->path, "plugin/") && !v->plughttp;
-        if (v->plugmod || v->plughttp) {
+        v->mcp      = startswith(v->path, "mcp/");
+        if (v->mcp) {
+            if (v->method != "POST") {
+                relayfinish(v, "connect", "not an MCP server's message");
+            } else if (far && !farskills(far)) {
+                relayfinish(v, "connect", "this container has no network, so it reaches "
+                                          "none of this computer's MCP servers");
+            }
+        } else if (v->plugmod || v->plughttp) {
             if (v->method != (v->plugmod ? Str("GET") : Str("POST"))) {
                 relayfinish(v, "connect", "not a plugin's call");
             } else if (v->plughttp && far && !farskills(far)) {
@@ -2165,6 +2659,9 @@ static void relayserve(Engine *e, Arena scratch, Json *j, i64 cid, Str origin,
         return;
     } else if (v->plughttp) {
         relayplughttp(e, scratch, v);
+        return;
+    } else if (v->mcp) {
+        relaymcp(e, scratch, v);
         return;
     }
     Str p = cut(v->path, '?').head;
@@ -2451,6 +2948,9 @@ static void relaytick(Engine *e, Arena scratch)
                               webwaited(&scratch, v->web)), " did not answer in time.");
             relaysearched(e, scratch, v, "timeout", text, 1);
         }
+        if (v->mcp && v->mcpby && !v->done && now>=v->mcpby) {
+            relaymcptimeout(e, scratch, v);
+        }
         if (!r->held || v->far) {
             relayserveout(e, scratch, v);
         }
@@ -2491,6 +2991,7 @@ static i64 relaynext(Engine *e, i64 now)
         work |= v->go || v->queued || v->sent || v->head || v->held ||
                 (v->done && !v->finished) || (v->finished && !v->http && !v->rc && !v->web);
         next  = v->web && v->webby<next ? v->webby : next;
+        next  = v->mcp && v->mcpby && !v->done && v->mcpby<next ? v->mcpby : next;
     }
     if (!work) {
         return next;
@@ -2681,6 +3182,66 @@ static void relayplugsput(Engine *e, JsonOut *w, Arena scratch, b32 net)
 }
 
 
+// Whether thin engines may use an MCP server of this engine's own
+// configuration (relaymcp): one its section defines here, by a command
+// or a url, turned on, and not kept home (remote = no), whose name an
+// offer may carry. None of a thin engine, whose are another's.
+static b32 relaymcpoffered(Engine *e, Str name)
+{
+    Config *c   = e->cfg;
+    Str     url = trim(cfgget(c, "mcp", name, "url", 0));
+    Str     cmd = trim(cfgget(c, "mcp", name, "command", 0));
+    return !c->thin && relayname(name) && (cmd.len || (url.len && !startswith(url, "relay:"))) &&
+           cfgbool(trim(cfgget(c, "mcp", name, "enabled", 0)))!=0 &&
+           cfgbool(trim(cfgget(c, "mcp", name, "remote", 0)))!=0;
+}
+
+// The MCP servers thin engines may use, for their layers (relayparse):
+// each one's description, whether it starts lazily here, whether it is
+// trusted here (at its configured url, approved, as mcptrusts has it),
+// and its timeouts, in seconds. Nothing when there are none.
+static void relaymcpput(Engine *e, JsonOut *w, Arena scratch)
+{
+    Config    *c     = e->cfg;
+    Slice<Str> names = mcpnames(e, &scratch);
+    b32        any   = 0;
+    i32        n     = 0;
+    for (iz i = 0; i<names.len && n<RELAY_MCPS; i++) {
+        Str name = names[i];
+        if (!relaymcpoffered(e, name)) {
+            continue;
+        }
+        if (!any) {
+            putkey(w, "mcp");
+            putarray(w);
+            any = 1;
+        }
+        Str url   = trim(cfgget(c, "mcp", name, "url", 0));
+        b32 trust = cfgtrusts(c, name) &&
+                    (!url.len || !apprpending(e, &scratch, "mcp", name, url).len);
+        Str desc  = trim(cfgget(c, "mcp", name, "description", 0));
+        putobject(w);
+        putstrkey(w, "name", name);
+        if (desc.len) {
+            putstrkey(w, "description", desc);
+        }
+        if (mcplazy(e, name)) {
+            putintkey(w, "lazy", 1);
+        }
+        if (trust) {
+            putintkey(w, "trust", 1);
+        }
+        putintkey(w, "timeout", cfgms(c, "mcp", name, "timeout", 0)/1000);
+        putintkey(w, "startup_timeout", cfgms(c, "mcp", name, "startup_timeout", 0)/1000);
+        putend(w);
+        n++;
+    }
+    if (any) {
+        putend(w);
+    }
+}
+
+
 // An offer, for relay.offer, into w: each endpoint that has a URL of its
 // own, its settings that a thin engine needs, and the models its last
 // listing gave, but never its URL or key; each [model] section flattened
@@ -2732,6 +3293,9 @@ static void relayofferput(Engine *e, JsonOut *w, Arena scratch, Str own, HostLin
     }
 
     relayplugsput(e, w, scratch, !link || farskills(link));
+    if (!link || farskills(link)) {
+        relaymcpput(e, w, scratch);  // none to a container with no network
+    }
 
     b32 named = 0;
     putkey(w, "endpoints");

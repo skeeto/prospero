@@ -1076,6 +1076,11 @@ static CfgKey cfgschema[] = {
     {"mcp", "description", CFG_STRING, "", {}, {}, "mcp",
      "What the server is for, one line, which the agent reads in its list "
      "of servers to open (lazy)"},
+    {"mcp", "remote", CFG_BOOL, "true", {}, {}, "mcp",
+     "Whether the engines this computer serves that have no endpoint of "
+     "their own (a container's, or a WSL or SSH host's) may use it too: "
+     "their calls come here, and it runs here, as for this computer's "
+     "own sessions"},
 
     {"command", "program", CFG_STRING, "", {}, {}, "command",
      "Its executable: a name found on PATH, or an absolute path (~/ the "

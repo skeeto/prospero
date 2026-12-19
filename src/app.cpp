@@ -9982,12 +9982,17 @@ static void guirelayin(Gui *g, GuiHost *h, Arena a, Json *j)
     Str path    = jsonstr(jsonget(j, "path"));
     b32 skill   = part==0 && startswith(path, "skill/");
     b32 plughttp = part==0 && startswith(path, "plugin/") && endswith(path, "/http");
+    b32 mcp     = part==0 && startswith(path, "mcp/");
     b32 invoked = 0;
     if (skill && !hostskills(h)) {
         guirelaylost(g, a, h, rid, "this computer shares no skills with this container");
         return;
     } else if (plughttp && !hostskills(h)) {
         guirelaylost(g, a, h, rid, "this container has no network, so its plugins reach none");
+        return;
+    } else if (mcp && !hostskills(h)) {
+        guirelaylost(g, a, h, rid, "this container has no network, so it reaches none of "
+                                   "this computer's MCP servers");
         return;
     } else if (skill) {
         GuiSession *s = findsess(g, h, jsonstr(jsonget(j, "session")));
@@ -10078,9 +10083,10 @@ static b32 hostctr(GuiHost *h)
     return h->taskexec.len || startswith(h->name, "ctr:");
 }
 
-// The offer as host h may have it: without the skills where it may not
-// have them (hostskills), nor the [sandbox] mode in a container, and
-// there, its plugins reaching no network (net), as the host has none.
+// The offer as host h may have it: without the skills and MCP servers
+// where it may not have them (hostskills), nor the [sandbox] mode in a
+// container, and there, its plugins reaching no network (net), as the
+// host has none.
 static Str offerfor(Arena *a, Str offer, GuiHost *h)
 {
     b32 skills = hostskills(h);
@@ -10108,7 +10114,8 @@ static Str offerfor(Arena *a, Str offer, GuiHost *h)
                 putend(&w);
             }
             putend(&w);
-        } else if (!(!skills && m->key=="skills") && !(!sb && m->key=="sandbox")) {
+        } else if (!(!skills && (m->key=="skills" || m->key=="mcp")) &&
+                   !(!sb && m->key=="sandbox")) {
             putkey(&w, m->key);
             putjson(&w, m);
         }
@@ -23715,8 +23722,10 @@ static b32 thinskill(Gui *g, Arena scratch, Str what)
 // the session bar names, and lists the user's skills here, one of which,
 // the user's alone, /gnotes invokes, r fetching a copy first; its
 // stream's link dropped mid-turn, the call is lost and the turn goes on
-// once r is back. This window's plugin tt is delivered to r: while r's
-// session shows, the Plugins pane lists it there, from this computer.
+// once r is back. This window's MCP server web, trusted here, runs a
+// call of r's session's, unasked (where gui.py runs the window). This
+// window's plugin tt is delivered to r: while r's session shows, the
+// Plugins pane lists it there, from this computer.
 static DriveOp thinops[] = {
     {OP_WAIT, W_ENGINE, 0, 0, 10000, ""},
     {OP_WAIT, W_CONFIG, 0, 0, 10000, ""},
@@ -23793,10 +23802,17 @@ static DriveOp thinops[] = {
     {OP_WAIT, W_IDLE, 0, 0, 90000, ""},
     {OP_MARK, 0, 0, 0, 1000, ""},
     {OP_SHOT, 0, 0, 0, 300, "thin-4-after"},
+    // This window's MCP server, which r's session calls by this computer
+    {OP_IFENV, 0, 5, 0, 0, "PROSPERO_TEST_THIN_MCP"},
+    {OP_PROMPT, 0, 0, 0, 100, "Call the MCP server."},
+    {OP_WAIT, W_SAID, 0, 0, 60000, "Called."},
+    {OP_MARK, 0, 0, 0, 300, ""},
+    {OP_CHECK, CHK_MCPCALL, 0, 0, 0, ""},
+    {OP_SHOT, 0, 0, 0, 300, "thin-5-mcp"},
     SHOWPANE("Plugins"),
     {OP_WAIT, W_PLUGFROM, 0, 0, 30000, "tt"},
     {OP_MARK, 0, 0, 0, 1000, ""},
-    {OP_SHOT, 0, 0, 0, 300, "thin-5-plugin"},
+    {OP_SHOT, 0, 0, 0, 300, "thin-6-plugin"},
     {OP_SUMMARY, 0, 0, 0, 0, ""},
     {OP_QUIT, 0, 0, 0, 0, ""},
 };

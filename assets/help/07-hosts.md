@@ -292,6 +292,14 @@ in a container with no network, they are refused. A plugin of the same
 name in the remote's own configuration wins. View → Plugins, while one
 of its sessions shows, lists them as delivered from this computer.
 
+It can use your MCP servers here too ([MCP servers](help:mcp)), each
+that is on and doesn't say `remote = no`, but none of a project's.
+They run on this computer, signed in here, and the remote's sessions
+call them through it: each call asks there, naming this computer,
+unless the server says `trust = yes` here. A subagent's container with
+no network gets none, and a server of the same name in the remote's
+own configuration wins.
+
 An `[endpoint]` in the remote's own configuration makes it independent:
 its sessions then use only its own models.
 

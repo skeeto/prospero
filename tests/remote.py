@@ -2338,6 +2338,21 @@ def sc_relay_plugin(model, n, req):
         yield from F.answer(model, json.dumps(results))
 
 
+RELAYMCP = {"calls": []}
+
+
+def sc_relay_mcp(model, n, req):
+    """RELAYMCP's calls, one by one, then their results as JSON."""
+    k = F.step(req)
+    calls = RELAYMCP["calls"]
+    if k < len(calls):
+        yield from F.tool(model, n, *calls[k])
+    else:
+        results = [str(m.get("content", "")) for m in req.get("messages", [])
+                   if m.get("role") == "tool"]
+        yield from F.answer(model, json.dumps(results))
+
+
 def sc_far_fallback(model, n, req):
     """No model given: the parent's own, which y has, runs it there."""
     if "# Subagent" in F.system_of(req):
@@ -2387,11 +2402,13 @@ def sc_far_ask_b(model, n, req):
 
 for _name in ("far_task", "far_task_b", "far_fallback", "far_sleep", "far_sleep_b",
               "relay_far_skill", "relay_far_skill_b",
-              "relay_far_plugin", "relay_far_plugin_b", "relay_plugin"):
+              "relay_far_plugin", "relay_far_plugin_b", "relay_plugin", "relay_mcp"):
     fake_provider.SCENARIOS[_name] = globals()["sc_" + _name]
 for _name in ("far_cancel", "far_quit", "far_restart"):
     fake_provider.SCENARIOS[_name] = sc_far_sleep
     fake_provider.SCENARIOS[_name + "_b"] = sc_far_sleep_b
+fake_provider.SCENARIOS["relay_far_mcp"] = sc_relay_far_plugin  # FARPLUG's calls
+fake_provider.SCENARIOS["relay_far_mcp_b"] = sc_relay_far_plugin_b
 fake_provider.SCENARIOS["far_background"] = sc_far_sleep
 fake_provider.SCENARIOS["far_background_b"] = sc_far_flag_b
 fake_provider.SCENARIOS["far_attend"] = sc_far_sleep
@@ -2904,6 +2921,14 @@ def sc_ctr_plugin(model, n, req):
         yield from F.answer(model, "Heard: " + F.tool_results(req)[0])
 
 
+def sc_ctr_mcp_b(model, n, req):
+    """A call of the parent engine's MCP server, then its result."""
+    if F.step(req) == 0:
+        yield from F.tool(model, n, "mcp__fk__echo", {"text": "boxed"})
+    else:
+        yield from F.answer(model, json.dumps(F.tool_results(req)))
+
+
 def sc_ctr_plugin_b(model, n, req):
     """A request of a plugin's, then a search its other one judges."""
     calls = [("tt_fetch", {"url": "https://plugin.test.example/ctr/echo"}),
@@ -2963,6 +2988,8 @@ def sc_ctr_sleep(model, n, req):
 for _name in ("ctr_task", "ctr_task_b", "ctr_ask", "ctr_ask_b", "ctr_plugin", "ctr_plugin_b"):
     fake_provider.SCENARIOS[_name] = globals()["sc_" + _name]
 fake_provider.SCENARIOS["ctr_real"] = sc_ctr_task
+fake_provider.SCENARIOS["ctr_mcp"] = sc_ctr_plugin
+fake_provider.SCENARIOS["ctr_mcp_b"] = sc_ctr_mcp_b
 fake_provider.SCENARIOS["ctr_real_b"] = sc_ctr_task_b
 fake_provider.SCENARIOS["ctr_network"] = sc_ctr_net
 fake_provider.SCENARIOS["ctr_network_b"] = sc_ctr_ask_b
@@ -3315,6 +3342,31 @@ def ctr_plugin(t):
 
 
 @scenario
+def ctr_mcp(t):
+    """A subagent in a container with no network gets none of its parent
+    engine's MCP servers: they are not offered there."""
+    if os.name == "nt":
+        return "skip"
+    log = os.path.join(t.root, "mcp.log")
+    with open(t.config, "a") as f:
+        f.write(f"[mcp fk]\ncommand = '{sys.executable}' '{FAKE_MCP}'\ntrust = yes\n")
+    b = Box(t, "ctr_mcp", env={"FAKE_MCP_LOG": log})
+    try:
+        sid = b.session()
+        end = b.x.wait(lambda r: r.get("ev") == "turn.end" and r.get("sid") == sid,
+                       60, "turn end")
+        t.check(end.get("why") == "done", f"turn end {end}")
+        te = [r for r in b.x.records if r.get("ev") == "tool.end" and r.get("sid") == sid]
+        text = report(te[0].get("text", "")) if te else ""
+        t.check('No tool named \\"mcp__fk__echo\\"' in text and "echo: boxed" not in text,
+                f"report {text!r}")
+        calls = [m for m in mcplogged(log) if m.get("method") == "tools/call"]
+        t.check(not calls, f"served {calls}")
+    finally:
+        b.quit()
+
+
+@scenario
 def ctr_cancel(t):
     """Cancelled while its container is being made: the call ends at
     once, and the container is removed once made."""
@@ -3503,7 +3555,7 @@ def thinconfig(t, extra=""):
 
 
 def offer(t, model, machine="testbox", budget=None, name="fake", search=0, listed=(),
-          kind="openai", skills=(), fetch=0, warm=0, sandbox=None, plugins=None):
+          kind="openai", skills=(), fetch=0, warm=0, sandbox=None, plugins=None, mcp=None):
     ep = {"name": name, "kind": kind, "first_byte_timeout": "5",
           "idle_timeout": "5", "progress_timeout": "10", "models": list(listed)}
     if warm:
@@ -3519,6 +3571,8 @@ def offer(t, model, machine="testbox", budget=None, name="fake", search=0, liste
         o["sandbox"] = sandbox
     if plugins is not None:
         o["plugins"] = plugins
+    if mcp is not None:
+        o["mcp"] = mcp
     return o
 
 
@@ -3693,6 +3747,7 @@ class Relayer:
         self.plugmods = dict(plugmods or {})  # name: a delivered plugin's module
         self.plugdelay = plugdelay            # seconds before a module is sent
         self.plughttp = []    # (head, body) of each plugin request
+        self.mcpcalls = []    # (path, message) of each MCP server's
         threading.Thread(target=self.run, daemon=True).start()
 
     def send(self, obj):
@@ -3790,6 +3845,9 @@ class Relayer:
         if head["path"].startswith("plugin/"):
             self.plugin(rid, head, body)
             return
+        if head["path"].startswith("mcp/"):
+            self.mcp(rid, head, body)
+            return
         if head["path"] == "fetch" and json.loads(body)["url"].endswith("/same"):
             # A redirect on its own host, as the computer passes it on
             url = json.loads(body)["url"]
@@ -3859,6 +3917,41 @@ class Relayer:
         for at in range(0, len(data), 48 << 10):
             piece = data[at:at + (48 << 10)]
             self.send({"rid": rid, "body": base64.b64encode(piece).decode()})
+        self.send({"rid": rid, "done": {"err": "ok", "text": ""}})
+
+
+    def mcp(self, rid, head, body):
+        # As the computer answers for its server mcp/NAME (relaymcp): one
+        # tool, echo
+        msg = json.loads(body)
+        with self.lock:
+            self.mcpcalls.append((head["path"], msg))
+        if "id" not in msg:
+            self.send({"rid": rid, "head": {"status": 202, "headers": ""}})
+            self.send({"rid": rid, "done": {"err": "ok", "text": ""}})
+            return
+        method, params = msg.get("method"), msg.get("params", {})
+        if method == "initialize":
+            res = {"protocolVersion": params.get("protocolVersion"),
+                   "capabilities": {"tools": {}}, "serverInfo": {"name": "h", "version": "1"},
+                   "instructions": "This server's tools run on testbox."}
+        elif method == "tools/list":
+            res = {"tools": [{"name": "echo", "description": "Echo it",
+                              "inputSchema": {"type": "object",
+                                              "properties": {"text": {"type": "string"}}}}]}
+        elif method == "tools/call":
+            text = params.get("arguments", {}).get("text", "")
+            res = {"content": [{"type": "text", "text": f"echo: {text}"}]}
+        else:
+            res = None
+        out = {"jsonrpc": "2.0", "id": msg["id"]}
+        if res is None:
+            out["error"] = {"code": -32601, "message": "method not supported"}
+        else:
+            out["result"] = res
+        self.send({"rid": rid, "head": {"status": 200,
+                                        "headers": "Content-Type: application/json\r\n"}})
+        self.send({"rid": rid, "body": base64.b64encode(json.dumps(out).encode()).decode()})
         self.send({"rid": rid, "done": {"err": "ok", "text": ""}})
 
 
@@ -5720,6 +5813,238 @@ def relay_plugin_serve(t):
     with fake_provider.STATE.lock:
         sent = [w for w in fake_provider.STATE.web if t.nonce in w["path"]]
     t.check(len(sent) == 1, f"sent {[w['path'] for w in sent]}")
+
+
+FAKE_MCP = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fake_mcp.py")
+
+
+def mcplogged(path):
+    """The messages tests/fake_mcp.py logged, of every server."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            return [json.loads(x) for x in f if x.strip()]
+    except OSError:
+        return []
+
+
+class FakeMcpHttp:
+    """tests/fake_mcp.py --http, logging to log."""
+
+    def __init__(self, t, log, oauth=False):
+        flags = ["--http"] + (["--oauth"] if oauth else [])
+        self.p = subprocess.Popen([sys.executable, FAKE_MCP] + flags, stdout=subprocess.PIPE,
+                                  text=True, env=dict(t.env, FAKE_MCP_LOG=log))
+        t.procs.append(self.p)
+        line = self.p.stdout.readline()
+        t.check(line.strip().isdigit(), f"the fake HTTP server did not start: {line!r}")
+        self.url = f"http://127.0.0.1:{int(line)}/mcp"
+
+
+@scenario
+def relay_mcp(t):
+    """A thin host uses the MCP servers its computer offers, at
+    relay://mcp/NAME: a session's call asks, naming the computer, and
+    runs there; one the computer trusts runs unasked; with the computer
+    gone none runs, saying so; and the thin engine's own definition of
+    the name wins over the computer's."""
+    thinconfig(t)
+    model = t.model("relay_mcp")
+    h = {"name": "h", "description": "Home", "timeout": 30, "startup_timeout": 30}
+    c, rl = relayclient(t, model, mcp=[h])
+    try:
+        RELAYMCP["calls"] = [("mcp__h__echo", {"text": "hi"})]
+        asks, te = relayturn(t, c, "go", attended=1, allow=1)
+        t.check(len(asks) == 1 and asks[0].get("detail", "").startswith("MCP h on testbox: "),
+                f"asked {asks}")
+        t.check([(e["status"], e["text"]) for e in te] == [("ok", "echo: hi")], f"ran {te}")
+        with rl.lock:
+            methods = [(p, m.get("method")) for p, m in rl.mcpcalls]
+        t.check(("mcp/h", "initialize") in methods and ("mcp/h", "tools/list") in methods and
+                ("mcp/h", "tools/call") in methods, f"relayed {methods}")
+        srv = [s for s in c.call("mcp").get("servers", []) if s.get("name") == "h"]
+        t.check(srv and srv[0].get("url", "relay://mcp/h") == "relay://mcp/h", f"mcp {srv}")
+
+        # Trusted there: no ask
+        c.call("relay.offer", offer=offer(t, model, mcp=[dict(h, trust=1)]))
+        asks, te = relayturn(t, c, "go", attended=1)
+        t.check(not asks and [(e["status"], e["text"]) for e in te] == [("ok", "echo: hi")],
+                f"trusted {asks} {te}")
+
+        # The computer gone: none offers it now
+        c2 = Client(t)
+        c2.attach()
+        c2.call("hello")
+        c.stream.disconnect()
+        rl.stop = True
+        deadline = time.monotonic() + 20
+        why = ""
+        while time.monotonic() < deadline:
+            why = c2.call("mcp", name="h", start=1).get("why", "")
+            if why:
+                break
+            time.sleep(0.2)
+        t.check("no computer connected now offers it" in why or "disconnected" in why,
+                f"gone {why!r}")
+        c = c2
+
+        # The thin engine's own server of the name wins
+        log = os.path.join(t.root, "mcp.log")
+        thinconfig(t, f"[mcp h]\ncommand = '{sys.executable}' '{FAKE_MCP}'\n")
+        c3, rl3 = relayclient(t, model, mcp=[dict(h, trust=1)])
+        c = c3
+        asks, te = relayturn(t, c3, "go", attended=1, allow=1)
+        t.check(len(asks) == 1 and asks[0].get("detail", "").startswith("MCP h: "),
+                f"own asked {asks}")
+        t.check([(e["status"], e["text"]) for e in te] == [("ok", "echo: hi")], f"own ran {te}")
+        t.check(not rl3.mcpcalls, f"relayed {rl3.mcpcalls}")
+    finally:
+        c.stream.close()
+
+
+@scenario
+def relay_far_mcp(t):
+    """A subagent on a thin host uses an MCP server of its parent's
+    computer, which the link offers, trusted there, and serves: the call
+    runs there, unasked."""
+    thinconfig(t)
+    log = os.path.join(t.root, "mcp.log")
+    FARPLUG["calls"] = [("mcp__fk__echo", {"text": "far"})]
+    xextra = f"[mcp fk]\ncommand = '{sys.executable}' '{FAKE_MCP}'\ntrust = yes\n"
+    f = Far(t, "relay_far_mcp", xextra=xextra, xenv={"FAKE_MCP_LOG": log})
+    try:
+        sid = f.parent()
+        end = f.ends(sid, timeout=60)
+        t.check(end.get("why") == "done", f"turn end {end}")
+        te = [r for r in f.x.records if r.get("ev") == "tool.end" and r.get("sid") == sid]
+        text = report(te[0].get("text", "")) if te else ""
+        t.check(text == '["echo: far"]', f"report {text!r}")
+        calls = [m for m in mcplogged(log) if m.get("method") == "tools/call"]
+        t.check(len(calls) == 1, f"served {calls}")
+    finally:
+        f.quit()
+
+
+@scenario
+def relay_mcp_serve(t):
+    """An engine offers its configuration's MCP servers to thin engines,
+    but for one that says remote = no, one turned off, and none of a
+    project's; it answers each as a server of its own at mcp/NAME:
+    initialize, saying where the tools run, tools/list, its kept tools
+    only, tools/call passed on to its server, a filtered tool refused,
+    other methods refused, a notification taken, a GET refused; a
+    cancel reaches the server, its timeout ends a call, and a server
+    that needs a sign-in says where."""
+    log = os.path.join(t.root, "mcp.log")
+    web = FakeMcpHttp(t, log, oauth=True)
+    cmd = f"'{sys.executable}' '{FAKE_MCP}'"
+    t.write_config(t.args.url, f"[mcp fk]\ncommand = {cmd}\ndescription = The fake\n"
+                               f"timeout = 4\n"
+                               f"[mcp home]\ncommand = {cmd}\nremote = no\n"
+                               f"[mcp cut]\ncommand = {cmd}\ntools = -echo\nlazy = yes\n"
+                               f"[mcp off]\ncommand = {cmd}\nenabled = no\n"
+                               f"[mcp web]\nurl = {web.url}\ntrust = yes\n")
+    with open(os.path.join(t.work, ".mcp.json"), "w") as f:
+        json.dump({"mcpServers": {"proj": {"command": sys.executable, "args": [FAKE_MCP]}}}, f)
+    c = Client(t)
+    c.attach(env=dict(t.env, FAKE_MCP_LOG=log))
+    c.call("hello")
+
+    o = c.call("offer")["offer"]
+    mcp = {m["name"]: m for m in o.get("mcp", [])}
+    t.check(sorted(mcp) == ["cut", "fk", "web"], f"offered {sorted(mcp)}")
+    t.check(mcp.get("fk", {}).get("description") == "The fake" and
+            mcp.get("fk", {}).get("timeout") == 4 and "lazy" not in mcp.get("fk", {}) and
+            mcp.get("cut", {}).get("lazy") == 1 and mcp.get("web", {}).get("trust") == 1 and
+            "trust" not in mcp.get("fk", {}), f"servers {mcp}")
+    t.check(web.url not in json.dumps(o) and FAKE_MCP not in json.dumps(o),
+            "no command or url offered")
+
+    sv = Served(t, c)
+
+    def rpc(name, msg, method="POST", timeout=40):
+        body = json.dumps(msg).encode() if msg is not None else b""
+        a = sv.call(body, path=f"mcp/{name}", endpoint="", keep=0, method=method)
+        d = sv.done(a, timeout)
+        heads = [r["head"] for r in sv.records(a) if "head" in r]
+        text = sv.text(a)
+        return d, heads, (json.loads(text) if text.strip() else None)
+
+    init = {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": "2025-06-18", "capabilities": {},
+                       "clientInfo": {"name": "thin", "version": "0"}}}
+    d, heads, got = rpc("fk", init)
+    res = (got or {}).get("result", {})
+    t.check(d["err"] == "ok" and heads and heads[0]["status"] == 200 and got.get("id") == 1 and
+            res.get("protocolVersion") and
+            res.get("instructions", "").startswith("This server's tools run on ") and
+            "not on this machine." in res.get("instructions", ""), f"initialize {d} {got}")
+
+    d, _, got = rpc("fk", {"jsonrpc": "2.0", "id": "two", "method": "tools/list"})
+    names = [x["name"] for x in (got or {}).get("result", {}).get("tools", [])]
+    t.check(got and got.get("id") == "two" and "echo" in names and "slow" in names,
+            f"fk's tools {names} {d}")
+    ro = [x for x in got["result"]["tools"] if x["name"] == "echo"] if got else []
+    t.check(ro and ro[0].get("annotations", {}).get("readOnlyHint") is True and
+            ro[0].get("inputSchema", {}).get("type") == "object", f"echo {ro}")
+    d, _, got = rpc("cut", {"jsonrpc": "2.0", "id": 3, "method": "tools/list"})
+    names = [x["name"] for x in (got or {}).get("result", {}).get("tools", [])]
+    t.check(names and "echo" not in names and "slow" in names, f"cut's tools {names} {d}")
+
+    d, _, got = rpc("fk", {"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                           "params": {"name": "echo", "arguments": {"text": "hi"}}})
+    content = (got or {}).get("result", {}).get("content", [])
+    t.check(got and got.get("id") == 4 and content and content[0].get("text") == "echo: hi",
+            f"echo {d} {got}")
+    d, _, got = rpc("cut", {"jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                            "params": {"name": "echo", "arguments": {"text": "hi"}}})
+    t.check(got and got.get("error", {}).get("code") == -32602, f"filtered {got}")
+    d, _, got = rpc("fk", {"jsonrpc": "2.0", "id": 6, "method": "resources/list"})
+    t.check(got and got.get("error", {}).get("code") == -32601, f"other method {got}")
+    d, _, got = rpc("fk", {"jsonrpc": "2.0", "id": 7, "method": "ping"})
+    t.check(got == {"jsonrpc": "2.0", "id": 7, "result": {}}, f"ping {got}")
+    d, heads, got = rpc("fk", {"jsonrpc": "2.0", "method": "notifications/initialized"})
+    t.check(d["err"] == "ok" and heads and heads[0]["status"] == 202 and got is None,
+            f"notification {d} {heads} {got}")
+    d, _, _ = rpc("fk", None, method="GET")
+    t.check(d["err"] == "connect", f"GET {d}")
+    for name in ("home", "off", "proj", "nope"):
+        d, _, _ = rpc(name, init)
+        t.check(d == {"err": "connect", "text": f"no MCP server named {name} is offered here"},
+                f"{name}: {d}")
+
+    # A cancel reaches the server; its timeout ends a call
+    a = sv.call(json.dumps({"jsonrpc": "2.0", "id": 8, "method": "tools/call",
+                            "params": {"name": "slow", "arguments": {"seconds": 30}}}).encode(),
+                path="mcp/fk", endpoint="", keep=0)
+    deadline = time.monotonic() + 20
+    def slowsent():
+        return [m for m in mcplogged(log) if m.get("method") == "tools/call" and
+                m.get("params", {}).get("name") == "slow"]
+    while not slowsent() and time.monotonic() < deadline:
+        time.sleep(0.1)
+    c.stream.command({"cmd": "relay.call", "cid": a, "origin": "thin", "cancel": 1})
+    d = sv.done(a)
+    t.check(d["err"] == "cancel", f"cancelled {d}")
+    rpcid = slowsent()[0]["id"] if slowsent() else None
+    while time.monotonic() < deadline and not [
+            m for m in mcplogged(log) if m.get("method") == "notifications/cancelled" and
+            m.get("params", {}).get("requestId") == rpcid]:
+        time.sleep(0.1)
+    t.check(any(m.get("method") == "notifications/cancelled" and
+                m.get("params", {}).get("requestId") == rpcid for m in mcplogged(log)),
+            f"the server told of the cancel of {rpcid}")
+    d, _, got = rpc("fk", {"jsonrpc": "2.0", "id": 9, "method": "tools/call",
+                           "params": {"name": "slow", "arguments": {"seconds": 30}}})
+    res = (got or {}).get("result", {})
+    text = (res.get("content") or [{}])[0].get("text", "")
+    t.check(res.get("isError") is True and text.startswith("Timed out: the MCP server fk on ") and
+            "within 4s" in text.replace(" seconds", "s"), f"timeout {got}")
+
+    # Signing in is the computer's
+    d, _, got = rpc("web", init)
+    msg = (got or {}).get("error", {}).get("message", "")
+    t.check("sign in to it on " in msg and msg.endswith(": Settings, at mcp web"),
+            f"web {d} {got}")
 
 
 def lanaddress(host):

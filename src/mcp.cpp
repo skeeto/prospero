@@ -79,16 +79,19 @@ enum : i32 {
     MCPREQ_INIT,
     MCPREQ_LIST,
     MCPREQ_CALL,
+    MCPREQ_RELAY,  // a thin engine's call, passed on (relaymcp)
 };
 
 // An HTTP request to a server: a message POSTed, its response a JSON
 // body or a stream of events, in a region of its own, released once it
 // is done.
+struct EHttp;
+
 struct McpHttp {
     McpHttp *next;
     Region  *mem;
     Arena    arena;
-    Http    *h;
+    EHttp   *h;        // os_http's, or a relayed server's (relay://mcp/NAME)
     u64      hid;
     i64      rpc;      // the request it carries, 0 for any other message
     Str      body;     // what it sent, for a retry
@@ -107,6 +110,7 @@ struct McpPending {
     i32 kind;    // MCPREQ_*
     Str sid;     // a call's session and call id
     Str call;
+    u64 serve;   // MCPREQ_RELAY: the served call's serial (RelayServe)
 };
 
 struct McpServer {
@@ -161,6 +165,14 @@ struct McpServer {
     b32               refreshed; // its tokens refreshed since it was ready
     Str               prm;       // a 401's resource_metadata, and scope
     Str               chscope;
+    // A thin engine's server of a computer relaying for it (url
+    // relay://mcp/NAME): which computer, by its machine name and peer
+    // number, chosen at each start, and the sessions' relay token whose
+    // offers it may use (one instance a scope: mcpserver)
+    Str               relayby;
+    i64               relaypeer;
+    Str               relayown;
+    i64               relayuse;  // ticks: served to a thin engine then
 };
 
 

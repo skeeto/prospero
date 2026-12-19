@@ -14288,6 +14288,35 @@ static b32 mcpdefines(Engine *e, Str name)
            trim(cfgget(e->cfg, "mcp", name, "url", 0)).len;
 }
 
+// Whether a server's url is a computer's that relays for this thin
+// engine, which runs the server there (relaymcp), as its offer's layer
+// defines it.
+static b32 mcprelayed(Str url)
+{
+    return startswith(url, "relay://mcp/");
+}
+
+// The key of a relayed server's instance for a session: one each for
+// the sessions a hostlink made (its token: its offers are theirs
+// alone), and one for the rest.
+static Str mcprelaykey(Session *s, Arena *a, Str url)
+{
+    return s->rrelay.len ? concat(a, concat(a, url, "#"), s->rrelay) : url;
+}
+
+// The computer to run a relayed server now, by its machine name: of the
+// computers connected that offer it, in scope (own), the one prefer
+// names, else the newest offer, its peer number in peer. Null if none.
+static Str relaymcpwho(Engine *, Str name, Str own, Str prefer, i64 *peer);
+
+// Whether the computer whose peer number that is trusts its server.
+static b32 relaymcptrust(Engine *, i64 peer, Str name);
+
+// A thin engine's call, served here (relay.cpp): answered, or failed.
+static void relaymcpanswer(Engine *, Arena, u64 serial, Json *msg);
+static void relaymcpfail(Engine *, Arena, u64 serial, Str why);
+static void relaymcpwake(Engine *, Arena, McpServer *);
+
 // Where a server runs for a session: its section's cwd, from the
 // session's folder or the home directory, else the session's folder.
 static Str mcpcwd(Session *s, Arena *a, Str name)
@@ -14590,7 +14619,7 @@ static Slice<McpPending> mcphalt(Engine *e, Arena *scratch, McpServer *m)
     Slice<McpPending> pend = {};
     for (iz i = 0; i < m->pending.len; i++) {
         McpPending p = m->pending[i];
-        if (p.kind == MCPREQ_CALL) {
+        if (p.kind==MCPREQ_CALL || p.kind==MCPREQ_RELAY) {
             p.sid  = clone(scratch, p.sid);
             p.call = clone(scratch, p.call);
             pend   = push(scratch, pend, p);
@@ -14605,7 +14634,7 @@ static Slice<McpPending> mcphalt(Engine *e, Arena *scratch, McpServer *m)
     }
     for (McpHttp *q = m->http; q; q = q->next) {
         if (q->rpc) {
-            os_httpcancel(e->os, q->h);
+            ehttpcancel(e, q->h);
         }
     }
     if (m->session.len) {
@@ -14713,7 +14742,7 @@ static b32 mcphttppost(Engine *e, Arena scratch, McpServer *m, i64 rpc, Str body
     r.maxbytes  = 4*MCP_FRAMEMAX;
     r.mbox      = e->in;
     r.id        = q->hid = ++e->nextid;
-    q->h = os_http(e->os, &r, scratch);
+    q->h = ehttp(e, 0, &r, 0, 0, scratch, m->relaypeer);  // relay://mcp/NAME too
     if (!q->h) {
         os_release(e->os, mem);
         return 0;
@@ -14916,7 +14945,10 @@ static Str epheldmsg(Arena *a, Endpoint *ep)
 static b32 mcptrusts(Engine *e, Arena scratch, McpServer *m)
 {
     Config *c = e->cfg;
-    if (m->project.len || !cfgtrusts(c, m->name)) {
+    if (mcprelayed(m->url)) {
+        // As the computer running it says, or this engine's own file
+        return relaymcptrust(e, m->relaypeer, m->name) || cfgtrusts(c, m->name);
+    } else if (m->project.len || !cfgtrusts(c, m->name)) {
         return 0;
     } else if (!m->url.len) {
         return 1;  // a command, which only the user's own file gives
@@ -15013,6 +15045,26 @@ static void mcpstart(Engine *e, Arena scratch, McpServer *m, Session *s)
                 print(&h, "\r\n");
             }
             m->headers = finish(&h);
+        }
+    }
+    if (mcprelayed(m->url)) {
+        // The computer it runs on: the one it ran on last, if that still
+        // offers it, so that its tools stay the ones a session has
+        i64 peer = 0;
+        Str who  = relaymcpwho(e, m->name, m->relayown, m->relayby, &peer);
+        if (!who.len) {
+            m->state   = MCP_FAILED;
+            m->err     = "no computer connected now offers it";
+            m->retryat = now + e->minute/2;
+            return;
+        }
+        if (!(who == m->relayby)) {
+            m->relayby = clone(&e->perm, who);
+        }
+        m->relaypeer = peer;
+        Str origin   = concat(&scratch, "relay:", who);
+        if (!(m->origin == origin)) {
+            m->origin = clone(&e->perm, origin);
         }
     }
     if (m->url.len && !m->project.len &&
@@ -15153,8 +15205,16 @@ static Str mcpprojkey(Arena *, McpDef *);
 static Str mcporigin(Session *s, Arena *a, Str name)
 {
     Engine *e   = s->e;
-    b32     cfg = trim(cfgget(e->cfg, "mcp", name, "url", 0)).len ||
-                  trim(cfgget(e->cfg, "mcp", name, "command", 0)).len;
+    Str     url = trim(cfgget(e->cfg, "mcp", name, "url", 0));
+    b32     cfg = url.len || trim(cfgget(e->cfg, "mcp", name, "command", 0)).len;
+    if (mcprelayed(url)) {
+        // A computer's: the one its instance runs on, else would start on
+        McpServer *m  = mcpfind(e, name, mcprelaykey(s, a, url));
+        b32        up = m && m->state!=MCP_STOPPED && m->state!=MCP_FAILED;
+        Str        who = up ? m->relayby
+                            : relaymcpwho(e, name, s->rrelay, m ? m->relayby : Str{}, 0);
+        return who.len ? concat(a, "relay:", who) : Str{};
+    }
     McpDef *d   = cfg ? 0 : mcpdefof(s, *a, name);
     return cfg ? Str("config") : d ? mcpprojkey(a, d) : Str{};
 }
@@ -15172,12 +15232,14 @@ static McpServer *mcpserver(Session *s, Arena scratch, Str name)
     // An HTTP server is one for every folder, by its url, so that no two
     // urls (two projects', or a project's and the configuration's) share
     Str        cwd = d ? (d->url.len ? d->url : d->dir) :
+                     mcprelayed(url) ? mcprelaykey(s, &scratch, url) :
                      url.len ? url : mcpcwd(s, &scratch, name);
     McpServer *m   = mcpfind(e, name, cwd);
     if (!m) {
         m = alloc<McpServer>(&e->perm);
         m->name = clone(&e->perm, name);
         m->cwd  = clone(&e->perm, cwd);
+        m->relayown = mcprelayed(url) ? clone(&e->perm, s->rrelay) : Str{};
         m->next = e->mcp;
         e->mcp  = m;
     }
@@ -16176,6 +16238,7 @@ static void mcpwake(Engine *e, Arena scratch, McpServer *m)
             mcpcallsend(s, a);
         }
     }
+    relaymcpwake(e, scratch, m);
 }
 
 
@@ -16200,6 +16263,10 @@ static void mcpend(Session *s, Arena scratch, Str status, Str text, b32 inrun = 
 // why.
 static void mcpcallfail(Engine *e, Arena scratch, McpPending *p, Str why)
 {
+    if (p->kind == MCPREQ_RELAY) {
+        relaymcpfail(e, scratch, p->serve, why);
+        return;
+    }
     Session *s = findsession(e, p->sid);
     if (s && s->state==S_TOOL && s->mcpsrv && s->mcpcall==p->id &&
             s->calls[s->callidx].id==p->call) {
@@ -16439,7 +16506,7 @@ static void mcpcancel(Session *s, Arena scratch, Str status, Str text)
     if (m && s->mcpcall > 0) {
         for (McpHttp *q = m->http; q; q = q->next) {
             if (q->rpc == s->mcpcall) {
-                os_httpcancel(s->e->os, q->h);
+                ehttpcancel(s->e, q->h);
             }
         }
         for (iz i = 0; i < m->pending.len; i++) {
@@ -16631,12 +16698,16 @@ static void mcpresolve(Session *s, Arena scratch, b32 allow, i32 by, Str note, i
 
 // What a call would do, for the user who is asked: the server, the
 // tool, and its arguments, cut.
-static Str mcpwhat(Arena *a, McpTool *t, Str args)
+static Str mcpwhat(Arena *a, McpTool *t, Str args, Str on = {})
 {
     Repair r = repairargs(a, args);
     Buf    b(a, 256 + args.len);
     print(&b, "MCP ");
     print(&b, t->server);
+    if (on.len) {
+        print(&b, " on ");  // a computer's, relaying for this engine
+        print(&b, on);
+    }
     print(&b, ": ");
     print(&b, t->tool);
     Str shown = r.root->type==JSON_OBJECT && !r.root->len ? Str{} : trim(args);
@@ -16657,6 +16728,8 @@ static Str mcpurlkey(Arena *a, McpServer *m)
         // A project's, by its definition, so that a grant for it never
         // holds for the configuration's server of the same name
         return concat(a, "project:", m->origin);
+    } else if (mcprelayed(m->url)) {
+        return m->origin;  // relay:MACHINE: an always for that computer's
     }
     return m->url.len ? cfgsha256(a, m->url) : Str{};
 }
@@ -16778,7 +16851,8 @@ static b32 mcpcall(Session *s, Arena scratch, McpTool *t)
         askarm(s, delay);
     }
     {
-        Str   what = mcpwhat(&scratch, t, c->args);
+        Str   on   = m && mcprelayed(m->url) ? m->relayby : Str{};
+        Str   what = mcpwhat(&scratch, t, c->args, on);
         Buf   b(&scratch, 512 + what.len);
         EvOut w = sbegin(s, &b, EV_ASK);
         putstrkey(&w.json, "req", k->req);
@@ -16916,6 +16990,9 @@ static void mcpline(Engine *e, Arena scratch, McpServer *m, Str line)
             mcpanswer(s, scratch, m, j);
         }
     } return;
+    case MCPREQ_RELAY:
+        relaymcpanswer(e, scratch, p.serve, j);
+        return;
     }
 }
 
@@ -16998,13 +17075,13 @@ static void mcphttpdone(Engine *e, Arena scratch, McpServer *m, McpHttp *q, i32 
     if (q->rpc && mcpwaiting(m, q->rpc)) {
         b32 again = !q->retried && !err && (st==408 || st==429 || st>=500);
         if (again && mcphttppost(e, scratch, m, q->rpc, q->body, "POST", 1)) {
-            os_httpfree(e->os, q->h);
+            ehttpfree(e, q->h);
             os_release(e->os, q->mem);
             return;
         }
         if (!err && st==401 && !mcpauthorizes(m)) {
             mcpunauthorized(e, scratch, m, q);
-            os_httpfree(e->os, q->h);
+            ehttpfree(e, q->h);
             os_release(e->os, q->mem);
             return;
         }
@@ -17047,7 +17124,7 @@ static void mcphttpdone(Engine *e, Arena scratch, McpServer *m, McpHttp *q, i32 
                 p = m->pending[i];
             }
         }
-        if (p.kind==MCPREQ_CALL && !forgot) {
+        if ((p.kind==MCPREQ_CALL || p.kind==MCPREQ_RELAY) && !forgot) {
             for (iz i = 0; i < m->pending.len; i++) {
                 if (m->pending[i].id == q->rpc) {
                     m->pending.data[i] = m->pending[m->pending.len-1];
@@ -17065,7 +17142,7 @@ static void mcphttpdone(Engine *e, Arena scratch, McpServer *m, McpHttp *q, i32 
             }
         }
     }
-    os_httpfree(e->os, q->h);
+    ehttpfree(e, q->h);
     os_release(e->os, q->mem);
 }
 
@@ -17104,12 +17181,12 @@ static void mcphttprecord(Engine *e, Arena scratch, McpServer *m, McpHttp *q, Re
                 }
             }
             if (q->events.err) {
-                os_httpcancel(e->os, q->h);
+                ehttpcancel(e, q->h);
             }
         } else if (q->in.len+r.data.len <= (q->status/100==2 ? MCP_FRAMEMAX : (i64)4096)) {
             print(&q->in, r.data);
         } else if (q->status/100 == 2) {
-            os_httpcancel(e->os, q->h);  // too big
+            ehttpcancel(e, q->h);  // too big
         }
         return;
     case HTTP_DONE:
@@ -17120,13 +17197,29 @@ static void mcphttprecord(Engine *e, Arena scratch, McpServer *m, McpHttp *q, Re
 
 // The engine's clock: servers too slow to start fail, stopping ones are
 // killed, and those no session offers stop.
+// When a ready server stops, idle: a minute after its last use by a
+// session, but not before thin engines' use keeps it up (relaymcpgo),
+// nor while a call of theirs waits.
+static i64 mcpidleby(Engine *e, McpServer *m)
+{
+    i64 by = m->lastuse + e->minute;
+    by = m->relayuse>by ? m->relayuse : by;
+    for (iz i = 0; i < m->pending.len; i++) {
+        if (m->pending[i].kind == MCPREQ_RELAY) {
+            i64 at = os_ticks(e->os) + e->minute;
+            by = at>by ? at : by;
+        }
+    }
+    return by;
+}
+
 static i64 mcpnext(Engine *e)
 {
     i64 next = I64MAX;
     for (McpServer *m = e->mcp; m; m = m->next) {
         i64 at = m->stopping ? m->killat :
                  m->state==MCP_STARTING || m->state==MCP_LISTING ? m->readyby :
-                 m->state==MCP_READY ? m->lastuse + e->minute : 0;
+                 m->state==MCP_READY ? mcpidleby(e, m) : 0;
         next = at && at<next ? at : next;
     }
     for (McpAuth *x = e->mcpauths; x; x = x->next) {
@@ -17183,7 +17276,7 @@ static void mcptick(Engine *e, Arena scratch, i64 now)
             printduration(&b, m->startms/1000);
             print(&b, " (its startup_timeout)");
             mcpfail(e, scratch, m, finish(&b));
-        } else if (m->state==MCP_READY && now>=m->lastuse+e->minute) {
+        } else if (m->state==MCP_READY && now>=mcpidleby(e, m)) {
             mcpstop(e, scratch, m, "The MCP server stopped.");
         }
     }
@@ -17200,7 +17293,7 @@ static void mcpquit(Engine *e)
     }
     for (McpServer *m = e->mcp; m; m = m->next) {
         for (McpHttp *q = m->http; q; q = q->next) {
-            os_httpcancel(e->os, q->h);
+            ehttpcancel(e, q->h);
         }
         if (m->proc) {
             os_procwrite(e->os, m->proc, {});
@@ -17839,6 +17932,11 @@ static void cmdmcpauth(Engine *e, Arena scratch, i64 id, Json *j)
     if (!url.len) {
         Str why = concat(&scratch, "no MCP server over HTTP is named ",
                          name.len ? name : Str("\"\""));
+        reply(e, scratch, id, 0, why, {});
+        return;
+    } else if (mcprelayed(url)) {
+        Str why = concat(&scratch, name, " runs on the computer that relays for this "
+                         "one: sign in to it there");
         reply(e, scratch, id, 0, why, {});
         return;
     } else if (!redirect.len) {

@@ -2691,6 +2691,13 @@ def main():
             tt = host.path("tt.wasm")
             host.write(tt, f.read())
         before += f"\n# Delivered to r\n[plugin tt]\npath = {tt}\n"
+        if not (args.host or args.ssh):
+            # An MCP server of this window's, trusted, which r's session
+            # calls through this computer: here only, where the fake runs
+            fake = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fake_mcp.py")
+            before += (f"\n# Served to r, trusted there too\n[mcp web]\n"
+                       f"command = '{sys.executable}' '{fake}'\ntrust = yes\n")
+            os.environ["PROSPERO_TEST_THIN_MCP"] = "1"
         before += far.hostsection().replace("[remote far]", "[remote r]")
     elif args.mode == "containers":
         # The image first in New session's list; its container copies work

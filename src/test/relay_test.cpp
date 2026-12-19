@@ -321,6 +321,73 @@ static void testrelayplugs(Test *t)
     expect(t, "relayplugs.nonesum", istr(&a, none.plugsum!=p.plugsum), "1");
 }
 
+// An offer's MCP servers: each once, named as a relayed name may be, at
+// most RELAY_MCPS, as sections of the layer at relay://mcp/NAME, their
+// timeouts 15 s longer, their descriptions on one line, and whether the
+// computer trusts each kept apart from the layer, which may not say.
+// The user's own definition of a name wins whole; an overlay of the
+// user's adjusts the relayed one.
+static void testrelaymcp(Test *t)
+{
+    Arena a = t->perm;
+    Buf   b(&a, 1<<14);
+    print(&b, "{\"machine\":\"box\",\"mcp\":["
+              "{\"name\":\"ha\",\"description\":\"Home\\nAssistant\",\"lazy\":1,"
+              "\"trust\":1,\"timeout\":120,\"startup_timeout\":30},"
+              "{\"name\":\"ha\",\"description\":\"again\"},"
+              "{\"name\":\"a b\"},{\"name\":\"../x\"},{\"name\":\"\"},"
+              "{\"name\":\"gh\",\"timeout\":-5,\"startup_timeout\":99999999999}");
+    for (i32 i = 0; i < 70; i++) {
+        print(&b, ",{\"name\":\"s");
+        print(&b, istr(&a, i));
+        print(&b, "\"}");
+    }
+    print(&b, "]}");
+    RelayPeer p = {};
+    relayparse(&p, &a, jsonparse(&a, finish(&b)).root);
+    expect(t, "relaymcp.max", istr(&a, p.mcp.len), istr(&a, RELAY_MCPS));
+    expect(t, "relaymcp.first", p.mcp[0].name, "ha");
+    expect(t, "relaymcp.trust", istr(&a, p.mcp[0].trust*10 + p.mcp[1].trust), "10");
+    expect(t, "relaymcp.second", p.mcp[1].name, "gh");
+    iz at = find(p.layer, "[mcp ha]");
+    expect(t, "relaymcp.layer", takehead(cuthead(p.layer, at), find(cuthead(p.layer, at), "[mcp s0]")),
+           "[mcp ha]\n"
+           "url = relay://mcp/ha\n"
+           "description = Home Assistant\n"
+           "lazy = yes\n"
+           "timeout = 135\n"
+           "startup_timeout = 45\n"
+           "# trusted there\n"
+           "[mcp gh]\n"
+           "url = relay://mcp/gh\n");
+    Ini ini = {};
+    iniparse(&ini, &a, "relayed", p.layer);
+    expect(t, "relaymcp.parses", istr(&a, ini.diags.len), "0");
+    RelayPeer none = {};
+    relayparse(&none, &a, jsonparse(&a, "{\"machine\":\"box\"}").root);
+    expect(t, "relaymcp.none", istr(&a, none.mcp.len + (find(none.layer, "[mcp")>=0)), "0");
+
+    // As the thin engine's configuration has it: the layer's server, but
+    // one the user's file defines is the user's, and the user's overlay
+    // adjusts the relayed one
+    CfgEnv v = newcfgenv(&a);
+    Str    layer = "[mcp ha]\nurl = relay://mcp/ha\ntimeout = 135\n"
+                   "[mcp gh]\nurl = relay://mcp/gh\ntrust = yes\n";
+    CfgLayer layers[] = {{"relayed from box", layer}};
+    os_write(v.os, a, "/c/p.ini", "[mcp gh]\ncommand = gh-mcp\n[mcp ha]\ntools = -x\n");
+    Config *c = newconfig(v.os, &a, v.scratch, "/c/p.ini", 0);
+    c->layers = {layers, 1};
+    cfgload(c, v.scratch);
+    expect(t, "relaymcp.cfg.url", cfgget(c, "mcp", "ha", "url", 0), "relay://mcp/ha");
+    expect(t, "relaymcp.cfg.overlay", cfgget(c, "mcp", "ha", "tools", 0), "-x");
+    expect(t, "relaymcp.cfg.timeout", cfgget(c, "mcp", "ha", "timeout", 0), "135");
+    expect(t, "relaymcp.cfg.own", concat(&a, cfgget(c, "mcp", "gh", "command", 0),
+                                         concat(&a, "|", cfgget(c, "mcp", "gh", "url", 0))),
+           "gh-mcp|");
+    expect(t, "relaymcp.cfg.notrust", istr(&a, cfgtrusts(c, "ha")), "0");
+    cfgfree(c);
+}
+
 // The plugins a thin engine's computers deliver (Config.gifts) are its
 // configuration's while it is thin: each parsed from the manifest offered,
 // after its own sections, never in place of one of their names in any
@@ -679,6 +746,7 @@ static void test_relay(Test *t)
     testrelaypath(t);
     testrelayskills(t);
     testrelayplugs(t);
+    testrelaymcp(t);
     testrelaygifts(t);
     testrelayown(t);
     testrelaysandbox(t);

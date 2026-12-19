@@ -658,6 +658,18 @@ in says there is nothing to sign in to. It keeps the tokens in the state directo
 `mcp/auth`, mode 0600, and refreshes them when the server refuses
 one. `prospero mcp logout NAME`, or Sign out, forgets them.
 
+A remote with no endpoint of its own (a thin one: see
+[remote.md](remote.md)) may use the servers of the computer relaying
+for it, and a subagent's on another host or in a container with
+network may use its parent engine's: every enabled server of the
+configuration, by `command` or `url`, unless its section says
+`remote = no`, and never a project's. It runs on that computer, in its
+`cwd` or the home directory, with that computer's tokens, sign-in and
+approvals; the remote asks about each call as for its own servers,
+unless `trust = yes` there. A server of the same name that the
+remote's own file defines wins; a section of the remote's that defines
+none (`tools`, `enabled`, `lazy`, timeouts) adjusts the relayed one.
+
 ## Commands
 
 A `[command NAME]` section makes a program a tool of its own, named

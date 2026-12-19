@@ -149,6 +149,17 @@ and path rather than on one the system picks.
 The page also shows whether a server is running and with how many
 tools, or why it failed; **Restart** starts it again.
 
+## On a remote
+
+A remote with no models of its own, which uses this computer's, can
+use the servers here too
+([Hosts](help:hosts#a-remote-with-no-models-of-its-own)): every one that is on
+and whose section doesn't say `remote = no`, never a project's. Each
+runs here, with the sign-in and approvals here, and the remote's
+sessions call it through this computer, asking about each call there
+("MCP NAME on THIS-COMPUTER"), unless it says `trust = yes` here. To
+sign in to one, do it here: Sign in on the remote says so.
+
 ## Its tools
 
 A server's page in Settings lists its tools, each with whether it is
