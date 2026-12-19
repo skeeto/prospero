@@ -8587,17 +8587,20 @@ static Slice<SbGuardPath> sandboxruntime(Engine *e, Arena *a)
 }
 
 // git's control files for the repository holding dir, which git runs
-// unsandboxed (hooks, config), and a linked worktree's git dir, which
-// sandboxed programs may write when it is Prospero's own worktree, or
-// git's back-link names this one: never on a file's word alone that a
-// command could have written, while a protection may rest on one.
+// unsandboxed (hooks, config), and a git dir sandboxed programs may
+// write: a linked worktree's when it is Prospero's own worktree, or
+// git's back-link names this one, never on a file's word alone that a
+// command could have written, while a protection may rest on one; and
+// the .git folder of a repository dir is below the top of, so that git
+// works from a subfolder as from the top.
 static void sandboxgit(Session *s, Arena *a, SbGuard *bg, Str dir)
 {
-    Engine *e   = s->e;
-    Os     *os  = e->os;
-    b32     win = HOST_WINDOWS;
-    Str     top = sbreal(e, a, dir);
-    Str     g   = {};
+    Engine *e     = s->e;
+    Os     *os    = e->os;
+    b32     win   = HOST_WINDOWS;
+    Str     top   = sbreal(e, a, dir);
+    Str     start = top;
+    Str     g     = {};
     for (i32 n = 0; top.len && n < 64; n++) {
         g = gitdirat(os, a, top, win);
         if (g.len) {
@@ -8651,13 +8654,19 @@ static void sandboxgit(Session *s, Arena *a, SbGuard *bg, Str dir)
     if (os_stat(os, *a, dotgit).type == STAT_FILE) {
         keep(dotgit, GUARDP_FILE);
     }
+    b32 writable = 0;
     if (g == c) {
-        return;
+        // A main checkout: its own .git folder, not a file naming one
+        // elsewhere, which only matters above the top, out of reach
+        writable = top!=start && os_stat(os, *a, dotgit).type==STAT_DIR &&
+                   sbreal(e, a, dotgit)==g;
+    } else {
+        Str back = gitline(os, a, join(a, g, "gitdir"));
+        Str link = back.len ? sbreal(e, a, normpath(a, g, back, win)) : Str{};
+        b32 ours = s->wt.path.len && sbreal(e, a, s->wt.path)==top;
+        writable = ours || (link.len && link==sbreal(e, a, dotgit));
     }
-    Str back = gitline(os, a, join(a, g, "gitdir"));
-    Str link = back.len ? sbreal(e, a, normpath(a, g, back, win)) : Str{};
-    b32 ours = s->wt.path.len && sbreal(e, a, s->wt.path)==top;
-    if (ours || (link.len && link==sbreal(e, a, dotgit))) {
+    if (writable) {
         for (iz i = 0; i < bg->gitdirs.len; i++) {
             if (bg->gitdirs[i] == c) {
                 return;

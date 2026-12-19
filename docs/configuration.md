@@ -459,7 +459,7 @@ Seatbelt on macOS; on Linux bubblewrap if it works, else Landlock (ABI
 2 or later); on Windows 11 (26100.9278 or later, or 26300.9550)
 BaseContainer, and elsewhere on Windows none, so `required` refuses
 every command.
-It is off by default, for now. Only the user's own file may set it,
+It is on (`auto`) by default. Only the user's own file may set it,
 never an included one.
 
 A thin engine (a remote with no endpoint of its own, as deployed into
@@ -477,15 +477,16 @@ too, takes its place, for a machine that cannot sandbox. When the mode
 a session's commands get changes, the agent is told.
 
     [sandbox]
-    mode     = auto          ; off (the default), or required
+    mode     = auto          ; the default, or off, or required
     writable = ~/.ccache     ; more folders programs may write
     services = docker        ; docker, tmux, display, editors, dbus, windows
     bwrap    = /opt/bin/bwrap ; Linux: if not /usr/bin/bwrap or /bin/bwrap
 
 In Build mode programs write the workspace, the write grants, scratch,
 the session's work folder, the temporary folders (unless `[guard] temp
-= ask`), known caches and `writable`'s folders, and a linked worktree's
-git folder; in Plan mode the plan file, scratch, temp and caches; in
+= ask`), known caches and `writable`'s folders, a linked worktree's
+git folder, and the `.git` folder of a repository whose subfolder the
+session works in; in Plan mode the plan file, scratch, temp and caches; in
 Bypass anywhere. They never write denied paths or Prospero's state
 directory (but the session's work folder), and but in
 Bypass never Prospero's configuration files (unless granted), git's

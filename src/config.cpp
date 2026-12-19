@@ -527,9 +527,9 @@ static CfgKey cfgschema[] = {
      "The system's temporary directory: allow the file tools there without "
      "asking, or ask as for any directory outside the roots"},
 
-    {"sandbox", "mode", CFG_ENUM, "off", {}, "off auto required", "sandbox",
-     "Run the agent's commands in the system's sandbox: off (default, for "
-     "now), auto where this system has one, or required, refusing "
+    {"sandbox", "mode", CFG_ENUM, "auto", {}, "off auto required", "sandbox",
+     "Run the agent's commands in the system's sandbox: off, auto "
+     "(default) where this system has one, or required, refusing "
      "commands where there is none. A thin remote that sets none takes "
      "it from the computers relaying its models"},
     {"sandbox", "writable", CFG_PATHS, "", {}, {}, "sandbox",

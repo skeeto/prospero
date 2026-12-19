@@ -219,6 +219,12 @@ def survivor(pid):
     return f"{pid}" if parent is None else f"{pid}, its parent's id {parent}"
 
 
+# For cases whose tools write beside their working directory, which the
+# sandboxed default refuses: the inner harness's state and pid files, or
+# the copy of the harness that "replaced" swaps
+UNBOXED = {"_sandbox": {"mode": "off"}}
+
+
 def nested(t, host):
     """script.sh for a harness run as a tool, whose own tool leaves the
     chain's daemon behind. Returns the files where the outer and inner
@@ -327,7 +333,9 @@ def ends(host, disclaimed, mode, env=None, only=None):
             continue
         hole = None if only is not None else holed if disclaimed else hole
         files = []
-        if name == "nested" or script:
+        if name == "nested":
+            t = scenarios.T(host, "script", UNBOXED)
+        elif script:
             t = scenarios.T(host, "script", None)
         else:
             t = scenarios.T(host, name, None)
@@ -390,7 +398,7 @@ def replaced(host, mode):
     nothing, so it is not disclaimed, and its tool answers to the
     harness instead. Runs a copy of the harness, which its first tool
     replaces with another copy. Returns failures."""
-    t = scenarios.T(host, "script2", None)
+    t = scenarios.T(host, "script2", UNBOXED)
     exe = host.join(t.base, "prospero")
     shutil.copy2(host.prospero, exe)
     t.host = copy.copy(host)

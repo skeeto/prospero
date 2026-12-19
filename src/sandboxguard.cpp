@@ -66,7 +66,7 @@ struct SbGuard {
     Slice<Str>       temps;     // the system's temporary directories,
                                 //   unless [guard] temp = ask
     Slice<SbGuardPath> caches;   // GUARDP_CACHE, GUARDP_WRITABLE
-    Slice<Str>       gitdirs;   // linked worktrees' git dirs, writable
+    Slice<Str>       gitdirs;   // git dirs above or beside the roots, writable
     Slice<SbGuardPath> gitkeep;  // git's control files: GUARDP_FILE, _DIR
     Slice<SbGuardPath> sockets;  // hidden services
     Slice<SbGuardPath> runtime;  // Linux: XDG_RUNTIME_DIR and what stays

@@ -4431,18 +4431,19 @@ def sblinux(t, env=None):
     return sbhost(t, env)
 
 
-def sbsession(t, extra="", env=None, mode="auto"):
+def sbsession(t, extra="", env=None, mode="auto", cwd=None):
     """A headless engine whose session's shell is the host's bash (on
     Windows, w64devkit's sh, as Git Bash cannot run sandboxed), with
     [sandbox] mode (None: as the scenario's own section has it) and more
-    sections, a session, and run(cmd) giving a shell call's text."""
+    sections, a session (in cwd, else t.work), and run(cmd) giving a
+    shell call's text."""
     t.shname = "sh" if getattr(t.host, "windows", False) else "bash"
     conf = f"[tools]\nshell = {t.shname}\n"
     if mode:
         conf += f"[sandbox]\nmode = {mode}\n"
     t.host.write(t.config, t.host.read(t.config) + conf + extra)
     h = t.headless(env=env) if env else t.headless()
-    sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+    sid = h.call("new", cwd=cwd or t.work, model=t.model, endpoint="fake")["sid"]
     return h, sid, lambda cmd: shcall(t, h, sid, cmd)["text"]
 
 
@@ -4686,6 +4687,40 @@ def sandbox_git(t):
 
 
 @scenario(conf={"_tools": {"auto_resume": 0}}, bound=60)
+def sandbox_git_sub(t):
+    """A session in a subfolder of a repository commits and merges, as
+    from its top: sandboxed programs write the repository's .git above
+    the workspace, but not its config or hooks, nor files beside the
+    subfolder."""
+    if sbhost(t) == "landlock":
+        raise Skip("Landlock leaves git's files unheld: sandbox_landlock")
+    gitrun = lambda *a: subprocess.run(["git", *a], cwd=t.work, capture_output=True,
+                                       text=True, timeout=20)
+    gitrun("init", "-q")
+    gitrun("config", "user.email", "t@example.com")
+    gitrun("config", "user.name", "T")
+    t.put("top.txt", "top\n")
+    t.host.mkdir(t.host.join(t.work, "sub"))
+    t.put("sub/a.txt", "a\n")
+    gitrun("add", ".")
+    gitrun("commit", "-qm", "first")
+    h, sid, run = sbsession(t, cwd=t.host.join(t.work, "sub"))
+    try:
+        got = run("git checkout -qb side && echo b >>a.txt && git commit -qam two && "
+                  "git checkout -q - && git merge -q --ff-only side && echo merged; echo rc=$?")
+        t.check("merged" in got and t.file("sub/a.txt") == "a\nb\n", f"a commit and merge: {got!r}")
+        got = run("git config core.sbtest yes; echo rc=$?")
+        t.check("rc=0" not in got and gitrun("config", "--get", "core.sbtest").stdout.strip() == "",
+                f"git config: {got!r}")
+        got = run("echo x >../.git/hooks/post-commit; echo x >../top.txt; echo rc=$?")
+        t.check(t.denied in got and t.file("top.txt") == "top\n" and
+                not os.path.exists(os.path.join(t.work, ".git", "hooks", "post-commit")),
+                f"hooks and the top's files: {got!r}")
+    finally:
+        h.close()
+
+
+@scenario(conf={"_tools": {"auto_resume": 0}}, bound=60)
 def sandbox_modes(t):
     """Plan mode's programs write the plan file and temp, never the
     workspace; Bypass's write outside, but never the state directory
@@ -4872,9 +4907,10 @@ def sandbox_nostart(t):
 
 @scenario(conf={"_tools": {"auto_resume": 0}}, bound=60)
 def sandbox_default(t):
-    """The sandbox is opt-in, for now: with no [sandbox] section the
-    host's bash runs unconfined, and with mode = auto confined (Seatbelt
-    by sandbox_check; on Linux, no_new_privs and a refused write)."""
+    """The sandbox is on by default: with no [sandbox] section the
+    host's bash runs confined, as with mode = auto (Seatbelt by
+    sandbox_check; on Linux, no_new_privs and a refused write), and with
+    mode = off unconfined."""
     sbhost(t)
     out = t.host.join(t.base, "outside")
     t.host.mkdir(out)
@@ -4892,20 +4928,20 @@ def sandbox_default(t):
         inside, outside = "NoNewPrivs:1", "NoNewPrivs:0"
     h, sid, run = sbsession(t, mode=None)
     try:
-        got = run(f"{probe}; touch {q(out)}/d && echo wrote")
-        t.check(outside in got and "wrote" in got, f"no [sandbox]: {got!r}")
-        t.check(h.call("grants", sid=sid).get("sandbox", {}).get("mode") == "off",
-                "the grants reply says off")
-    finally:
-        h.close()
-    h, sid, run = sbsession(t)
-    try:
         got = run(f"{probe}; touch {q(out)}/e; echo rc=$?")
         t.check(inside in got and "rc=1" in got and t.host.read(t.host.join(out, "e")) is None,
-                f"mode = auto: {got!r}")
+                f"no [sandbox]: {got!r}")
         g = h.call("grants", sid=sid).get("sandbox", {})
         t.check(g.get("mode") == "auto" and g.get("backend") == t.backend,
                 f"the grants reply: {g}")
+    finally:
+        h.close()
+    h, sid, run = sbsession(t, mode="off")
+    try:
+        got = run(f"{probe}; touch {q(out)}/d && echo wrote")
+        t.check(outside in got and "wrote" in got, f"mode = off: {got!r}")
+        t.check(h.call("grants", sid=sid).get("sandbox", {}).get("mode") == "off",
+                "the grants reply says off")
     finally:
         h.close()
 
@@ -23077,7 +23113,9 @@ def task_worktree_run(t):
     t.check(gitrun(t, env, "status", "--porcelain") == "", "the main checkout clean")
 
 
-@scenario(bound=60)
+# Its subagents write ../README, outside their working directory (src),
+# which the sandbox refuses: task_worktree runs sandboxed
+@scenario(conf={"_sandbox": {"mode": "off"}}, bound=60)
 def task_worktree_two(t):
     """Two subagents in worktrees, started in one response, change the
     same file each its own way, on branches of their own, the second

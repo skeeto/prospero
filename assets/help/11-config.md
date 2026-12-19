@@ -390,8 +390,8 @@ through this computer, which keeps its secrets
   session bar needs no git. A remote host's engine uses its own
   configuration's.
 - **`[sandbox]`**: the system's sandbox around the agent's commands
-  ([Permissions](help:permissions#the-sandbox)): `mode` (`off`, the
-  default for now, `auto` or `required`), `writable` folders beyond the
+  ([Permissions](help:permissions#the-sandbox)): `mode` (`auto`, the
+  default, `off` or `required`), `writable` folders beyond the
   workspace and caches, and `services` to let through (`docker`,
   `tmux`, `display`, `editors`, `dbus`). Only your own file may set it.
 - **`[command NAME]`**: a program the agent runs as a tool of its own,

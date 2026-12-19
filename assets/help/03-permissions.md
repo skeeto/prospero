@@ -108,11 +108,10 @@ background jobs too, and every program they start, run in the
 system's sandbox, which holds them to these rules: Seatbelt on macOS;
 on Linux bubblewrap (`bwrap`, which most distributions package) or,
 without it, Landlock, which holds less (below); on Windows 11
-BaseContainer (below). For now the sandbox is off unless you turn it
-on:
+BaseContainer (below). This is the default; to turn it off:
 
     [sandbox]
-    mode = auto
+    mode = off
 
 A remote host whose own configuration sets no mode, such as an engine
 deployed into WSL with no file of its own, follows yours: it takes the
@@ -127,7 +126,9 @@ Programs:
   (unless `[guard] temp = ask`), the caches of common tools
   (`~/.cache`, `~/Library/Caches`, `~/.npm`, Cargo's registry, Go's
   module cache, Gradle's and Maven's), the folders `[sandbox]
-  writable` names, and a linked worktree's git folder; in Plan mode
+  writable` names, a linked worktree's git folder, and the `.git`
+  folder of a repository the session works in a subfolder of, so that
+  git commits there as from its top; in Plan mode
   only the plan file, scratch, the temporary folders and caches; in
   Bypass mode anywhere;
 - never write, but in Bypass, Prospero's configuration (unless the
@@ -209,7 +210,7 @@ workspace) cannot be renamed, by you either. There is no sandbox in
 the 32-bit build, on older Windows, or in a session over OpenSSH
 (session 0).
 
-`[sandbox] mode = off`, the default for now, runs commands
+`[sandbox] mode = off` runs commands
 unsandboxed, as on a VM where the agent needs sudo; `mode = required`
 refuses every command where the system has no sandbox (on Windows,
 see above). Terminal tabs and their Run blocks, your commands
