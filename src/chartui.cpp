@@ -105,19 +105,32 @@ static void chartscratchdone(Gui *g)
 }
 
 // Text measured as drawn: the small text of headers and rows for axis
-// labels, the base font for titles, its bold for the chart's.
+// labels and text marks (and its bold), the base font for titles, its
+// bold for the chart's.
 static ImFont *chartfont(Gui *g, i32 font, f32 *size)
 {
-    Fonts *f = &g->fonts;
-    *size = font==CHART_SMALL ? smallsize(f) : stylesize(f, 0);
-    return stylefont(f, font==CHART_BOLD ? STYLE_BOLD : 0);
+    Fonts *f     = &g->fonts;
+    b32    small = font==CHART_SMALL || font==CHART_SMALLBOLD;
+    b32    bold  = font==CHART_BOLD || font==CHART_SMALLBOLD;
+    *size = small ? smallsize(f) : stylesize(f, 0);
+    return stylefont(f, bold ? STYLE_BOLD : 0);
 }
 
+// Text on one line, a newline drawn as a space, as a canvas does: its
+// width line by line, each newline a space.
 static f32 chartwidth(void *ctx, i32 font, Str s)
 {
     f32     size = 0;
     ImFont *f    = chartfont((Gui *)ctx, font, &size);
-    return f->CalcTextSizeA(size, 1e9f, 0, s.cdata, s.cdata+s.len).x;
+    f32     w    = 0;
+    for (Cut c = cut(s, '\n');; c = cut(c.tail, '\n')) {
+        w += f->CalcTextSizeA(size, 1e9f, 0, c.head.cdata, c.head.cdata+c.head.len).x;
+        if (!c.ok) {
+            break;
+        }
+        w += f->CalcTextSizeA(size, 1e9f, 0, " ", 0).x;
+    }
+    return w;
 }
 
 static ChartMeasure chartmeasure(Gui *g)
@@ -409,6 +422,15 @@ static void chartrect(ImDrawList *dl, f32 x0, f32 y0, f32 x1, f32 y1, f32 fb, u3
     dl->AddRectFilled(v2(a, b), v2(z, w), col);
 }
 
+// A rectangle's outline: its strips (chart.cpp's chartframe)
+static void chartoutline(ImDrawList *dl, f32 x0, f32 y0, f32 x1, f32 y1, f32 w, f32 fb, u32 col)
+{
+    ChartFrame f = chartframe(x0, y0, x1, y1, w, fb);
+    for (i32 i = 0; i < f.n; i++) {
+        chartrect(dl, f.x0[i], f.y0[i], f.x1[i], f.y1[i], fb, col);
+    }
+}
+
 // An arc's path, its angles from 12 o'clock clockwise as chart.cpp's.
 static void chartarcpath(ImDrawList *dl, ImVec2 c, f32 r0, f32 r1, f32 a0, f32 a1)
 {
@@ -439,18 +461,48 @@ static void chartarc(ImDrawList *dl, ImVec2 c, ChartItem *it, u32 col)
 }
 
 // A text item's top left: its box of a line's height (as chart.cpp
-// measures it), the glyphs centered in it.
-static void charttext(Gui *g, ImDrawList *dl, ImVec2 p0, ChartItem *it, u32 col, f32 lineh)
+// measures it), the glyphs centered in it, on one line (chartwidth). A
+// scaled item's size is rounded to whole pixels on the display, as
+// smallsize's.
+static void charttext(Gui *g, Arena scratch, ImDrawList *dl, ImVec2 p0, ChartItem *it, u32 col, f32 lineh)
 {
     f32     size = 0;
     ImFont *f    = chartfont(g, it->font, &size);
     Str     s    = it->text;
+    if (find(s, "\n") >= 0) {
+        Str flat = {allocbytes(&scratch, s.len), s.len};
+        for (iz i = 0; i < s.len; i++) {
+            flat.data[i] = s[i]=='\n' ? ' ' : s[i];
+        }
+        s = flat;
+    }
+    if (it->scale>0 && it->scale!=1) {
+        f32 fb = chartfb();
+        size  = roundf(size*it->scale*fb) / fb;
+        size  = size>1 ? size : 1;
+        lineh = lineh*it->scale;
+    }
     f32     w    = f->CalcTextSizeA(size, 1e9f, 0, s.cdata, s.cdata+s.len).x;
     f32     x    = p0.x + it->x0 - (it->align==CA_CENTER ? w/2 : it->align==CA_RIGHT ? w : 0);
     f32     y    = p0.y + it->y0 - (it->baseline==CB_MIDDLE ? lineh/2 :
                                     it->baseline==CB_BOTTOM ? lineh : 0);
     y += (lineh - size)/2;
     dl->AddText(f, size, v2(x, y), col, s.cdata, s.cdata+s.len);
+}
+
+// An arc's outline: a whole ring as its circles, since one path would
+// meet itself.
+static void chartarcline(ImDrawList *dl, ImVec2 c, ChartItem *it, u32 col)
+{
+    if (it->a1-it->a0 > 6.28f) {
+        dl->AddCircle(c, it->r1, col, 0, it->stroke);
+        if (it->r0 > 0) {
+            dl->AddCircle(c, it->r0, col, 0, it->stroke);
+        }
+    } else if (it->a1 > it->a0) {
+        chartarcpath(dl, c, it->r0, it->r1, it->a0, it->a1);
+        dl->PathStroke(col, it->stroke, ImDrawFlags_Closed);
+    }
 }
 
 // A scene drawn from p0, snapped to device pixels (fb a unit).
@@ -478,8 +530,7 @@ static void drawscene(Gui *g, Arena scratch, ImDrawList *dl, ChartScene *s, ImVe
         switch (it->kind) {
         case CI_RECT:
             if (it->stroke > 0) {
-                dl->AddRect(v2(chartsnap(a.x, fb), chartsnap(a.y, fb)),
-                            v2(chartsnap(z.x, fb), chartsnap(z.y, fb)), col, 0, it->stroke);
+                chartoutline(dl, a.x, a.y, z.x, z.y, it->stroke, fb, col);
             } else {
                 chartrect(dl, a.x, a.y, z.x, z.y, fb, col);
             }
@@ -526,7 +577,11 @@ static void drawscene(Gui *g, Arena scratch, ImDrawList *dl, ChartScene *s, ImVe
             dl->PopDrawFlag();
         } break;
         case CI_ARC:
-            chartarc(dl, a, it, col);
+            if (it->stroke > 0) {
+                chartarcline(dl, a, it, col);
+            } else {
+                chartarc(dl, a, it, col);
+            }
             break;
         case CI_CIRCLE:
             if (it->stroke > 0) {
@@ -545,7 +600,7 @@ static void drawscene(Gui *g, Arena scratch, ImDrawList *dl, ChartScene *s, ImVe
         } break;
         case CI_TEXT: {
             i32 font = it->font>=0 && it->font<CHART_FONTS ? it->font : CHART_SMALL;
-            charttext(g, dl, p0, it, col, m.lineh[font]);
+            charttext(g, scratch, dl, p0, it, col, m.lineh[font]);
         } break;
         }
     }

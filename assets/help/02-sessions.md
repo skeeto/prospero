@@ -485,9 +485,12 @@ A code block of JSON marked `vega-lite` or `vegalite` (or `vega`, with
 a Vega-Lite `$schema`) shows as the chart its spec describes, drawn
 here, in the theme's colors, from a subset of Vega-Lite: bar, line,
 area, point, rule, text, tick, rect (heatmaps) and arc (pie and donut)
-marks, layers, aggregates, bins, time units, stacking, and filter and
-fold transforms. Selections, tooltips and other interaction in a spec
-are left out. It shows as code until its closing fence comes, then as
+marks, layers, aggregates, bins, time units, stacking, and filter,
+fold and calculate transforms, whose expressions (`datum.price > 100`)
+are a small subset of Vega's: fields, literals, arithmetic, comparisons,
+`&&`, `||`, `?:` and a few functions such as `isValid`, `round` and
+`year`. Selections, tooltips and other interaction in a spec are left
+out. It shows as code until its closing fence comes, then as
 the chart, though its message still streams. Point at a mark for its
 values. Over a chart, Copy copies its spec, and Source shows the spec
 as code, with Chart (or Show chart when right-clicking the code) to go

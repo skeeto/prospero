@@ -984,8 +984,11 @@ int main()
     test_chartdata(&t);
     test_chartscene(&t);
     test_chartscene2(&t);
+    test_chartmarkstyle(&t);
+    test_chartoutlines(&t);
     test_chartprep(&t);
     test_chartedges(&t);
+    test_chartexpr(&t);
     test_doc(&t);
     test_docfront(&t);
     test_layout(&t);

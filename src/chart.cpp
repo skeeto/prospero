@@ -24,20 +24,25 @@ enum : iz {
     CHART_LAYERMAX = 64,           // layers, nested ones flattened
     CHART_FIELDMAX = 256,          // distinct fields a spec reads
     CHART_WHYMAX   = 160,          // bytes of a reason
+    CHART_EXPRMAX  = 4096,         // bytes of an expression
+    CHART_NESTMAX  = 64,           // an expression's nesting
+    CHART_LINEMAX  = 16,           // a text mark's lines, the rest dropped
 };
 
 
 // The contract with ui.cpp, chart_test.cpp and main_fuzz.cpp
 
 enum : i32 {
-    CHART_SMALL,  // axis labels, legend labels, tick text, text marks
-    CHART_TEXT,   // axis and legend titles, subtitle
-    CHART_BOLD,   // the chart's title
+    CHART_SMALL,      // axis labels, legend labels, tick text, text marks
+    CHART_TEXT,       // axis and legend titles, subtitle
+    CHART_BOLD,       // the chart's title
+    CHART_SMALLBOLD,  // bold text marks
     CHART_FONTS
 };
 
 // Text measured by the caller: ImGui's fonts in ui.cpp, fixed in tests
-// (6 units a code point, line heights 12, 14, 14 at unit 1).
+// (6 units a code point, line heights 12, 14, 14, 12 at unit 1). A text
+// item's scale multiplies both.
 struct ChartMeasure {
     f32  (*width)(void *ctx, i32 font, Str s);
     f32  lineh[CHART_FONTS];
@@ -74,10 +79,12 @@ enum : i32 {
                   // the bottom edge right to left (2n points), drawn as
                   // the quads between consecutive top and bottom points
     CI_ARC,       // center x0,y0, radii r0 (inner) to r1, angles a0 to a1
-                  // in radians, 0 up (12 o'clock), clockwise, filled
+                  // in radians, 0 up (12 o'clock), clockwise, filled, or
+                  // its outline stroked when stroke > 0
     CI_CIRCLE,    // center x0,y0, radius r1, filled or stroked
     CI_SQUARE,    // center x0,y0, half side r1, filled or stroked
-    CI_TEXT,      // text at x0,y0 (see align, baseline), in font
+    CI_TEXT,      // a line of text at x0,y0 (see align, baseline), in
+                  // font at scale times its size
 };
 enum : i32 { CA_LEFT, CA_CENTER, CA_RIGHT };
 enum : i32 { CB_TOP, CB_MIDDLE, CB_BOTTOM };
@@ -93,6 +100,7 @@ struct ChartItem {
     b32        closed;
     Str        text;
     i32        font;
+    f32        scale;     // text's size, of its font's: 0 for 1
     i32        align;
     i32        baseline;
     i32        clip;      // 1: clip to the plot rectangle
@@ -185,11 +193,12 @@ enum : i32 { CK_DEFAULT, CK_ZERO, CK_NORMALIZE, CK_NONE };
 enum : i32 { CL_DEFAULT, CL_LINEAR, CL_LOG };
 enum : i32 { CN_LINEAR, CN_STEP, CN_STEPBEFORE, CN_STEPAFTER, CN_MONOTONE };
 enum : i32 { CO_DEFAULT, CO_RIGHT, CO_BOTTOM };
-enum : i32 { CX_FILTER, CX_FOLD };
+enum : i32 { CX_FILTER, CX_FOLD, CX_CALC };
 enum : i32 {
     CQ_TRUE,    // a selection's filter, ignored: every row
     CQ_EQUAL, CQ_ONEOF, CQ_RANGE, CQ_LT, CQ_LTE, CQ_GT, CQ_GTE, CQ_VALID,
     CQ_AND, CQ_OR, CQ_NOT,
+    CQ_EXPR,    // an expression, true as JavaScript takes it
 };
 
 // A value the spec writes (a datum, a filter's operand, a domain or sort
@@ -258,12 +267,23 @@ struct ChartDef {
 
 struct ChartMark {
     i32 type;         // CM_*
-    u32 rgb;          // color (or fill, or stroke), IM_COL32
+    b32 fills;        // painted by its fill (rgb), else by its stroke
+    u32 rgb;          // color, overridden by fill (fills) or stroke
     b32 hasrgb;
+    u32 stroke;       // the outline of a mark that fills, IM_COL32
+    b32 hasstroke;
+    u32 fill;         // a hollow point's inside, IM_COL32
+    b32 hasfill;
     f64 opacity;      // -1 default, else 0 to 1
+    f64 fillopacity;  // -1 default, else 0 to 1
+    f64 strokeopacity;
     i32 filled;       // -1 default, 0, 1
     f64 size;         // -1 default: points' area, bars' width, text's px
     f64 strokewidth;  // -1 default
+    f64 fontsize;     // -1 default, text's px
+    b32 bold;
+    f64 limit;        // text's width, px, 0 for none
+    Str linebreak;    // splits text into lines, empty for none
     i32 point;        // lines' points: 0 none, 1 filled, 2 hollow
     i32 interp;       // CN_*
     f64 inner;        // arcs' radii, -1 default
@@ -273,6 +293,46 @@ struct ChartMark {
     f64 dx, dy;
     b32 square;       // point's shape
     Str text;         // a text mark's constant text
+};
+
+// An expression: a subset of Vega's (filter and calculate), as a tree.
+// Operands and arguments are kid, kid->next, and so on. Binary operators
+// of one precedence, left to right, are one chain: its first operand,
+// then each joined to the value so far by its join (a CE_ binary
+// operator), so a long a + b - c + ... nests no deeper than its parts.
+enum : i32 {
+    CE_LIT, CE_FIELD, CE_CALL,
+    CE_NOT, CE_NEG, CE_POS,
+    CE_MUL, CE_DIV, CE_MOD, CE_ADD, CE_SUB,
+    CE_LT, CE_LTE, CE_GT, CE_GTE, CE_EQ, CE_NE, CE_SEQ, CE_SNE,
+    CE_AND, CE_OR, CE_COND, CE_CHAIN,
+};
+enum : i32 {
+    CEF_ISVALID, CEF_ISNUMBER, CEF_ISSTRING, CEF_ISBOOLEAN, CEF_TONUMBER,
+    CEF_TOSTRING, CEF_TOBOOLEAN, CEF_ABS, CEF_ROUND, CEF_FLOOR, CEF_CEIL,
+    CEF_SQRT, CEF_MIN, CEF_MAX,
+    CEF_YEAR, CEF_MONTH, CEF_DATE, CEF_DAY, CEF_HOURS, CEF_MINUTES,
+    CEF_SECONDS,  // the time parts, last
+};
+
+// A value as JavaScript has it. Zero is undefined.
+enum : i32 { CV_UNDEF, CV_NULL, CV_NUM, CV_STR, CV_BOOL };
+struct ChartVal {
+    i32 type;  // CV_*
+    f64 num;   // CV_NUM; CV_BOOL: 0 or 1
+    Str str;   // CV_STR
+    b32 time;  // CV_NUM: a Date's (or a temporal column's), epoch ms
+};
+
+struct ChartExpr {
+    i32        op;      // CE_*
+    i32        join;    // a chain's operand after the first: its operator
+    i32        fn;      // CE_CALL: CEF_*
+    i32        field;   // CE_FIELD: index into ChartSpec's fields
+    ChartVal   lit;     // CE_LIT
+    i32        height;  // 1 for a leaf
+    ChartExpr *kid;
+    ChartExpr *next;
 };
 
 // A filter's predicate, a tree
@@ -285,6 +345,7 @@ struct ChartPred {
     b32        valid;     // CQ_VALID: wanted validity
     ChartPred *kids;      // and, or: n; not: 1
     i32        nkids;
+    ChartExpr *expr;      // CQ_EXPR
 };
 
 struct ChartXform {
@@ -294,6 +355,8 @@ struct ChartXform {
     i32        nfold;
     i32        askey;   // CX_FOLD: the output fields, derived
     i32        asval;
+    ChartExpr *expr;    // CX_CALC: its value, into the field as
+    i32        as;
 };
 
 // A field the spec reads, and how: from the first use on, a field's
@@ -304,6 +367,7 @@ struct ChartField {
     i32 want;     // CT_TEMPORAL over CT_QUANT over the rest, as read
     b32 needstr;  // read as text: nominal, ordinal, text, detail, distinct
     b32 derived;  // a fold's output, not the data's
+    b32 exprs;    // read by an expression: its JavaScript values kept
 };
 
 
@@ -323,12 +387,28 @@ struct ChartField {
 // (chartcellnum, chartcellstr). Stage 2's tables (folds, aggregates) take
 // the same shape, so aggregation is a pass over arrays, and scales read
 // num directly.
+//
+// Expressions see values as Vega's datum holds them, not as the column
+// was typed, so a field an expression reads (ChartField's exprs) also
+// keeps, per row, its kind (js: CV_*, or CJ_TIME for a Date), its number
+// (jsnum: CV_NUM's, CV_BOOL's 0 or 1, CJ_TIME's epoch ms) and its text
+// (jsstr: CV_STR's, null data for empty, maybe str itself). Inline JSON
+// gives each value's JSON type. CSV and TSV give each column's values
+// one type, as vega-loader's auto parse that Vega-Lite asks for url data
+// does, from the loader's own inference: numbers, else Dates, else
+// booleans (true and false), else text; an empty cell is "" in a text
+// column, else null.
+
+enum : u8 { CJ_TIME = CV_BOOL + 1 };
 
 struct ChartCol {
     f64 *num;
     Str *str;
     i32  type;   // CT_QUANT, CT_TEMPORAL, CT_NOMINAL; CT_NONE: no values
     b32  found;
+    u8  *js;
+    f64 *jsnum;
+    Str *jsstr;
 };
 
 struct ChartTable {
@@ -375,6 +455,45 @@ static f64 chartcellnum(ChartCol *c, iz row)
 static Str chartcellstr(ChartCol *c, iz row)
 {
     return c->str ? c->str[row] : Str{};
+}
+
+// A row's value as JavaScript has it, from js when kept. Else as the
+// column holds it: text in a text column (true and false as booleans),
+// else its number, a time as epoch ms, null when missing.
+static ChartVal chartjsval(ChartCol *c, iz row)
+{
+    ChartVal r = {};
+    if (!c->found) {
+        return r;
+    } else if (c->js) {
+        r.type = c->js[row]==CJ_TIME ? (i32)CV_NUM : c->js[row];
+        r.num  = c->jsnum[row];
+        r.time = c->js[row] == CJ_TIME;
+        r.str  = r.type!=CV_STR ? Str{} : c->jsstr[row].data ? c->jsstr[row] : Str("");
+        return r;
+    }
+    f64 num = chartcellnum(c, row);
+    Str str = chartcellstr(c, row);
+    if (str.data && (c->type==CT_NOMINAL || num!=num)) {
+        b32 t = str == "true";
+        r.type = t || str=="false" ? CV_BOOL : CV_STR;
+        r.num  = t;
+        r.str  = r.type==CV_STR ? str : Str{};
+    } else if (num == num) {
+        r.type = CV_NUM;
+        r.num  = num;
+        r.time = c->type == CT_TEMPORAL;
+    } else {
+        r.type = CV_NULL;
+    }
+    return r;
+}
+
+static void chartjsput(ChartCol *c, iz row, ChartVal v)
+{
+    c->js[row]    = (u8)(v.type==CV_NUM && v.time ? CJ_TIME : v.type);
+    c->jsnum[row] = v.num;
+    c->jsstr[row] = v.type==CV_STR ? v.str : Str{};
 }
 
 
@@ -569,44 +688,245 @@ static Str whystr(Arena *perm, ChartWhy *w)
 
 // Values
 
+// Exact arithmetic for reading and printing numbers (chartnearest,
+// printjsnum): a natural number in 32-bit limbs, least significant
+// first, room for any f64's scaled bounds (at most about 1200 bits).
+struct ChartBig {
+    u32 w[48];
+    i32 n;
+};
+
+static ChartBig cbnum(u64 v)
+{
+    ChartBig r = {};
+    for (; v; v >>= 32) {
+        r.w[r.n++] = (u32)v;
+    }
+    return r;
+}
+
+static void cbmul(ChartBig *a, u32 m)
+{
+    u64 c = 0;
+    for (i32 i = 0; i < a->n; i++) {
+        u64 t = (u64)a->w[i]*m + c;
+        a->w[i] = (u32)t;
+        c = t >> 32;
+    }
+    if (c) {
+        assert(a->n < countof(a->w));
+        a->w[a->n++] = (u32)c;
+    }
+}
+
+static void cbshl(ChartBig *a, i32 bits)
+{
+    for (; bits >= 31; bits -= 31) {
+        cbmul(a, 1u<<31);
+    }
+    cbmul(a, 1u<<bits);
+}
+
+static void cbpow10(ChartBig *a, i32 e)
+{
+    for (; e >= 9; e -= 9) {
+        cbmul(a, 1000000000);
+    }
+    for (; e > 0; e--) {
+        cbmul(a, 10);
+    }
+}
+
+static ChartBig cbadd(ChartBig *a, ChartBig *b)
+{
+    ChartBig r = {};
+    u64      c = 0;
+    r.n = a->n>b->n ? a->n : b->n;
+    for (i32 i = 0; i < r.n; i++) {
+        u64 t = c + (i<a->n ? a->w[i] : 0) + (i<b->n ? b->w[i] : 0);
+        r.w[i] = (u32)t;
+        c = t >> 32;
+    }
+    if (c) {
+        assert(r.n < countof(r.w));
+        r.w[r.n++] = (u32)c;
+    }
+    return r;
+}
+
+static void cbsub(ChartBig *a, ChartBig *b)  // a >= b
+{
+    i64 c = 0;
+    for (i32 i = 0; i < a->n; i++) {
+        i64 t = (i64)a->w[i] - (i<b->n ? b->w[i] : 0) - c;
+        c = t < 0;
+        a->w[i] = (u32)(t + (c ? (i64)1<<32 : 0));
+    }
+    for (; a->n && !a->w[a->n-1]; a->n--) {}
+}
+
+static i32 cbcmp(ChartBig *a, ChartBig *b)
+{
+    if (a->n != b->n) {
+        return a->n<b->n ? -1 : 1;
+    }
+    for (i32 i = a->n-1; i >= 0; i--) {
+        if (a->w[i] != b->w[i]) return a->w[i]<b->w[i] ? -1 : 1;
+    }
+    return 0;
+}
+
+// The f64 nearest m*10^e (ties to even), from z, an estimate within a
+// few ulps. Sticky: digits dropped past m were not all zero, so the
+// value is a little more than m*10^e. Exact for m of up to 19 digits.
+static f64 chartnearest(u64 m, i32 e, b32 sticky, f64 z)
+{
+    i32 nd = 0;
+    for (u64 t = m; t; t /= 10) {
+        nd++;
+    }
+    if (!m || nd+e<=-324) {
+        return 0;  // under half the least subnormal
+    } else if (nd-1+e >= 309) {
+        return __builtin_inf();
+    }
+    z = chartfinite(z) ? z : 1.7976931348623157e308;
+    z = z>=0 ? z : 0;
+    for (i32 i = 0; i < 64; i++) {
+        u64 bits;
+        __builtin_memcpy(&bits, &z, 8);
+        i32 be = (i32)(bits>>52 & 0x7ff);
+        u64 f  = (bits & (((u64)1<<52) - 1)) | (be ? (u64)1<<52 : 0);
+        i32 k  = be ? be-1075 : -1074;  // z = f*2^k
+
+        // x = m*10^e against z's midpoints, (2f+1)*2^(k-1) above, all
+        // scaled by 10^-e and 2^(1-k) (or 2^(2-k)) to be whole
+        b32      half = be>1 && f==(u64)1<<52;  // the gap below is half
+        i32      sh   = 2 - k;  // x's power of two, k-2 the midpoints'
+        ChartBig x    = cbnum(m);
+        ChartBig up   = cbnum(4*f + 2);
+        ChartBig lo   = cbnum(half ? 4*f-1 : 4*f-2);
+        if (e > 0) {
+            cbpow10(&x, e);
+        } else {
+            cbpow10(&up, -e);
+            cbpow10(&lo, -e);
+        }
+        if (sh > 0) {
+            cbshl(&x, sh);
+        } else {
+            cbshl(&up, -sh);
+            cbshl(&lo, -sh);
+        }
+        i32 c = cbcmp(&x, &up);
+        c = c ? c : sticky;
+        if (c>0 || (c==0 && (f&1))) {
+            bits++;  // up a step, to infinity at most
+        } else if (!f) {
+            return z;  // zero, below its first midpoint
+        } else {
+            c = cbcmp(&x, &lo);
+            c = c ? c : sticky;
+            if (c>0 || (c==0 && !(f&1))) {
+                return z;
+            }
+            bits--;
+        }
+        __builtin_memcpy(&z, &bits, 8);
+        if (!chartfinite(z)) {
+            return z;
+        }
+    }
+    return z;
+}
+
+// A decimal number's text: an optional sign, digits with an optional
+// point (digits on at least one side), an optional exponent. Leading
+// zeros only when zeros is set ("007"), as JavaScript's Number takes
+// them; else as JSON, one zero before the point. The nearest f64 to the
+// value of its first 19 significant digits, infinite past f64's range.
+static Float chartdecimal(Str s, b32 zeros)
+{
+    static f64 const pow10[] = {
+        1e0,  1e1,  1e2,  1e3,  1e4,  1e5,  1e6,  1e7,  1e8,  1e9,  1e10, 1e11,
+        1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
+    };
+
+    Float r      = {};
+    b32   neg    = s.len && s[0]=='-';
+    iz    i      = s.len && (s[0]=='-' || s[0]=='+');
+    u64   m      = 0;  // significant digits
+    i32   n      = 0;  // number of significant digits kept, at most 19
+    i32   e      = 0;  // decimal exponent of m
+    b32   sticky = 0;  // a nonzero digit past them
+    iz    beg    = i;
+    for (; i<s.len && digit(s[i]); i++) {
+        if (n < 19) {
+            m = m*10 + (u64)(s[i] - '0');
+            n += m != 0;  // leading zeros are not significant
+        } else {
+            e++;
+            sticky |= s[i] != '0';
+        }
+    }
+    b32 whole = i > beg;
+    if (whole && !zeros && s[beg]=='0' && i-beg>1) {
+        return r;
+    }
+    b32 frac = 0;
+    if (i<s.len && s[i]=='.') {
+        for (i++; i<s.len && digit(s[i]); i++) {
+            frac = 1;
+            if (n < 19) {
+                m = m*10 + (u64)(s[i] - '0');
+                n += m != 0;
+                e--;
+            } else {
+                sticky |= s[i] != '0';
+            }
+        }
+    }
+    if (!whole && !frac) {
+        return r;
+    }
+
+    if (i<s.len && (s[i]=='e' || s[i]=='E')) {
+        i++;
+        b32 eneg = i<s.len && s[i]=='-';
+        i += i<s.len && (s[i]=='-' || s[i]=='+');
+        if (i==s.len || !digit(s[i])) {
+            return r;
+        }
+        i32 x = 0;
+        for (; i<s.len && digit(s[i]); i++) {
+            x = x<100000 ? x*10 + (s[i] - '0') : x;  // saturate
+        }
+        e += eneg ? -x : x;
+    }
+    if (i != s.len) {
+        return r;
+    }
+
+    f64 v = (f64)m;
+    if (m) {
+        i32 x = e;
+        for (; x >  22; x -= 22) v *= 1e22;
+        for (; x < -22; x += 22) v /= 1e22;
+        v = x<0 ? v/pow10[-x] : v*pow10[x];
+        v = chartnearest(m, e, sticky, v);
+    }
+    r.val = neg ? -v : v;
+    r.ok  = 1;
+    return r;
+}
+
 // A number as a CSV cell or a JSON string writes it: JSON's syntax, with
 // blanks around it, a leading +, and a point lacking digits on one side
 // ("+1", ".5", "-.5", "5.") taken as JavaScript's Number takes them.
 // Infinite and NaN results fail, so they never reach a scale.
 static Float chartnum(Str s)
 {
-    Float r = {};
-    s = trim(s);
-    b32 digits = 0;  // in the significand
-    for (iz i = 0; i<s.len && s[i]!='e' && s[i]!='E'; i++) {
-        digits |= digit(s[i]);
-    }
-    if (!digits) {
-        return r;
-    }
-    u8 buf[64];
-    if (s.len < 60) {
-        iz n = 0;
-        iz i = 0;
-        if (s[0]=='+' || s[0]=='-') {
-            if (s[0] == '-') buf[n++] = '-';
-            i++;
-            if (i<s.len && (s[i]=='+' || s[i]=='-')) {
-                return r;
-            }
-        }
-        if (i<s.len && s[i]=='.') {
-            buf[n++] = '0';
-        }
-        for (b32 exp = 0; i < s.len; i++) {
-            exp |= s[i]=='e' || s[i]=='E';
-            b32 bare = !exp && s[i]=='.' &&
-                       (i+1==s.len || s[i+1]=='e' || s[i+1]=='E');
-            if (!bare) buf[n++] = s[i];
-        }
-        s = {buf, n};
-    }
-    r = parsefloat(s);
+    Float r = chartdecimal(trim(s), 0);
     r.ok = r.ok && chartfinite(r.val);
     return r;
 }
@@ -1637,11 +1957,21 @@ static Str cpcat(ChartParser *p, Str a, Str b, Str c = {})
 }
 
 // A string, or an array of strings joined by newlines (titles' lines).
-// Null data for anything else.
-static Str cplines(ChartParser *p, Json *j)
+// Null data for anything else. When flat, as text marks' lines, a
+// string's own newlines are spaces, as a canvas draws them, so that only
+// an array makes lines.
+static Str cpflat(Str s, b32 flat)
+{
+    for (iz i = 0; flat && i<s.len; i++) {
+        s.data[i] = s[i]=='\n' ? ' ' : s[i];
+    }
+    return s;
+}
+
+static Str cplines(ChartParser *p, Json *j, b32 flat = 0)
 {
     if (j->type == JSON_STRING) {
-        return cpclone(p, j->str);
+        return cpflat(cpclone(p, j->str), flat);
     } else if (j->type != JSON_ARRAY) {
         return {};
     }
@@ -1656,7 +1986,9 @@ static Str cplines(ChartParser *p, Json *j)
     iz n = 0;
     for (Json *e = j->child; e; e = e->next) {
         if (n) d[n++] = '\n';
-        n += chartfixutf8(d+n, jsonstr(e));
+        iz len = chartfixutf8(d+n, jsonstr(e));
+        cpflat({d+n, len}, flat);
+        n += len;
     }
     return {d, n};
 }
@@ -2309,11 +2641,15 @@ static void chartdef(ChartParser *p, Json *j, i32 chan, ChartDef *d)
             d->rgb    = c.rgb;
             d->hasrgb = 1;
         }
-        if (d->kind==CD_VALUE && v->type==JSON_ARRAY && chan==CC_TEXT) {
+        b32 text = v->type==JSON_ARRAY || v->type==JSON_STRING;
+        if (d->kind==CD_VALUE && text && chan==CC_TEXT) {
             d->lit     = chartnull();
-            d->lit.str = cplines(p, v);
+            d->lit.str = cplines(p, v, 1);
         } else {
             d->lit = chartlit(p, v);
+            if (chan==CC_TEXT && v->type==JSON_STRING) {
+                d->lit.str = cplines(p, v, 1);  // one line, as a canvas draws it
+            }
         }
         d->title = cplines(p, jsonget(j, "title"));
     }
@@ -2321,14 +2657,16 @@ static void chartdef(ChartParser *p, Json *j, i32 chan, ChartDef *d)
 
 static void chartmark(ChartParser *p, Json *j, ChartMark *m)
 {
-    m->opacity     = -1;
-    m->filled      = -1;
-    m->size        = -1;
-    m->strokewidth = -1;
-    m->inner       = -1;
-    m->outer       = -1;
-    m->align       = -1;
-    m->baseline    = -1;
+    m->opacity       = -1;
+    m->fillopacity   = -1;
+    m->strokeopacity = -1;
+    m->size          = -1;
+    m->strokewidth   = -1;
+    m->fontsize      = -1;
+    m->inner         = -1;
+    m->outer         = -1;
+    m->align         = -1;
+    m->baseline      = -1;
 
     Json *type = j->type==JSON_OBJECT ? jsonget(j, "type") : j;
     Str   name = jsonstr(type);
@@ -2342,38 +2680,74 @@ static void chartmark(ChartParser *p, Json *j, ChartMark *m)
         cpfail(p, "the mark ", name, " isn't drawn here");
         return;
     }
+    m->filled = jsonbool(jsonget(j, "filled"), -1);
+    i32 t = m->type;
+    if (t==CM_POINT || t==CM_CIRCLE || t==CM_SQUARE) {
+        m->fills = m->filled>=0 ? m->filled : t!=CM_POINT;
+    } else {
+        m->fills = t!=CM_LINE && t!=CM_RULE;
+    }
     if (j->type != JSON_OBJECT) {
         return;
     }
 
-    // color, else fill, else stroke; its other keys are presentation
-    Str colors[] = {"stroke", "fill", "color"};
+    // As Vega-Lite's: color paints a filled mark's fill, else its stroke,
+    // and fill and stroke override it. A filled mark's stroke outlines it,
+    // but a tick's, drawn as a segment. A hollow point stays hollow, its
+    // ring the color's, and a fill paints its inside.
+    b32 hollow = t==CM_POINT && m->filled<0;
+    Str colors[] = {
+        "color", m->fills ? Str("fill") : Str("stroke"), m->fills ? Str("stroke") : Str("fill"),
+    };
     for (i32 i = 0; i < countof(colors); i++) {
         Json *c = jsonget(j, colors[i]);
-        if (c->type == JSON_STRING) {
-            ChartRgb rgb = chartrgb(c->str);
-            if (!rgb.ok) {
-                cpfail(p, "the color ", c->str, " isn't supported");
-                return;
-            }
+        if (c->type != JSON_STRING) {
+            continue;
+        }
+        ChartRgb rgb = chartrgb(c->str);
+        if (!rgb.ok) {
+            cpfail(p, "the color ", c->str, " isn't supported");
+            return;
+        } else if (i < 2) {
             m->rgb    = rgb.rgb;
             m->hasrgb = 1;
+        } else if (m->fills && t!=CM_TEXT && t!=CM_TICK) {
+            m->stroke    = rgb.rgb;
+            m->hasstroke = 1;
+        } else if (hollow) {
+            m->fill    = rgb.rgb;
+            m->hasfill = 1;
         }
     }
     f64 opacity = chartf64(jsonget(j, "opacity"), -1);
-    m->opacity     = opacity<0 ? -1 : opacity>1 ? 1 : opacity;
-    m->filled      = jsonbool(jsonget(j, "filled"), -1);
-    m->size        = chartf64(jsonget(j, "size"), -1);
-    m->strokewidth = chartf64(jsonget(j, "strokeWidth"), -1);
-    m->inner       = chartf64(jsonget(j, "innerRadius"), -1);
-    m->outer       = chartf64(jsonget(j, "outerRadius"), -1);
-    m->outer       = chartf64(jsonget(j, "radius"), m->outer);
-    m->dx          = chartf64(jsonget(j, "dx"), 0);
-    m->dy          = chartf64(jsonget(j, "dy"), 0);
-    m->square      = jsonstr(jsonget(j, "shape")) == "square";
-    m->text        = cplines(p, jsonget(j, "text"));
-    m->size        = m->size<0 ? -1 : m->size;
-    m->strokewidth = m->strokewidth<0 ? -1 : m->strokewidth;
+    m->opacity       = opacity<0 ? -1 : opacity>1 ? 1 : opacity;
+    opacity = chartf64(jsonget(j, "fillOpacity"), -1);
+    m->fillopacity   = opacity<0 ? -1 : opacity>1 ? 1 : opacity;
+    opacity = chartf64(jsonget(j, "strokeOpacity"), -1);
+    m->strokeopacity = opacity<0 ? -1 : opacity>1 ? 1 : opacity;
+    m->size          = chartf64(jsonget(j, "size"), -1);
+    m->strokewidth   = chartf64(jsonget(j, "strokeWidth"), -1);
+    m->inner         = chartf64(jsonget(j, "innerRadius"), -1);
+    m->outer         = chartf64(jsonget(j, "outerRadius"), -1);
+    m->outer         = chartf64(jsonget(j, "radius"), m->outer);
+    m->dx            = chartf64(jsonget(j, "dx"), 0);
+    m->dy            = chartf64(jsonget(j, "dy"), 0);
+    m->square        = jsonstr(jsonget(j, "shape")) == "square";
+    m->text          = cplines(p, jsonget(j, "text"), 1);
+    m->size          = m->size<0 ? -1 : m->size;
+    m->strokewidth   = m->strokewidth<0 ? -1 : m->strokewidth;
+
+    // Text's font, its width, and its lines
+    f64 limit = chartf64(jsonget(j, "limit"), 0);
+    m->fontsize  = chartf64(jsonget(j, "fontSize"), -1);
+    m->fontsize  = m->fontsize<0 ? -1 : m->fontsize;
+    m->limit     = limit>0 ? limit : 0;
+    m->linebreak = cpclone(p, jsonstr(jsonget(j, "lineBreak")));
+    Json *weight = jsonget(j, "fontWeight");
+    Str   wname  = jsonstr(weight);
+    Float wnum   = chartnum(wname);
+    m->bold = wname=="bold" || wname=="bolder" || chartf64(weight, 0)>=600 ||
+              (wnum.ok && wnum.val>=600);
 
     Json *point = jsonget(j, "point");
     if (point->type == JSON_BOOL) {
@@ -2475,22 +2849,548 @@ static void chartunitlit(ChartLit *l, Json *j, i32 unit)
     l->time = (f64)((days*24 + h) * 3600000);
 }
 
+// Expressions: a subset of Vega's, for filter and calculate. Literals,
+// datum.field and datum["field"], the operators ! - + * / % + - < <= >
+// >= == != === !== && || ?: with JavaScript's precedence, and the
+// functions in chartexprfns. Parsed once, into perm, and evaluated per
+// row when prepared (chartevalx).
+
+static Str const chartexprfns[] = {  // by CEF_*
+    "isValid", "isNumber", "isString", "isBoolean", "toNumber",
+    "toString", "toBoolean", "abs", "round", "floor", "ceil", "sqrt",
+    "min", "max", "year", "month", "date", "day", "hours", "minutes",
+    "seconds",
+};
+
+static Str const cebinops[] = {
+    "===", "!==", "==", "!=", "<=", ">=", "&&", "||", "<", ">", "+", "-",
+    "*", "/", "%",
+};
+static i32 const cebinop[] = {
+    CE_SEQ, CE_SNE, CE_EQ, CE_NE, CE_LTE, CE_GTE, CE_AND, CE_OR, CE_LT,
+    CE_GT, CE_ADD, CE_SUB, CE_MUL, CE_DIV, CE_MOD,
+};
+
+struct ChartExprParser {
+    ChartParser *p;
+    Str          s;
+    iz           i;
+    i32          depth;
+    u8          *name;  // room for a field's name: 3*s.len
+};
+
+static b32 chartidstart(u8 c)
+{
+    return (c>='a' && c<='z') || (c>='A' && c<='Z') || c=='_' || c=='$';
+}
+
+static b32 chartidchar(u8 c)
+{
+    return chartidstart(c) || digit(c);
+}
+
+// The reason, with where: "the expression isn't supported (a member at 7)".
+static void cefail(ChartExprParser *e, Str what)
+{
+    u8  tmp[64];
+    Buf b = chartstackbuf(tmp, countof(tmp));
+    print(&b, " (");
+    print(&b, what);
+    print(&b, " at ");
+    print(&b, (i64)e->i);
+    putbyte(&b, ')');
+    cpfail(e->p, "the expression isn't supported", {}, finish(&b));
+}
+
+static void ceunexpected(ChartExprParser *e)
+{
+    b32 end = e->i == e->s.len;
+    cefail(e, end ? Str("unexpected end of input") : Str("unexpected character"));
+}
+
+static void ceskip(ChartExprParser *e)
+{
+    for (; e->i<e->s.len && chartin(" \t\n\r\v\f", e->s[e->i]); e->i++) {}
+}
+
+static u8 cepeek(ChartExprParser *e)  // after blanks; 0 at the end
+{
+    ceskip(e);
+    return e->i<e->s.len ? e->s[e->i] : 0;
+}
+
+static b32 ceeat(ChartExprParser *e, Str tok)
+{
+    ceskip(e);
+    if (!startswith(cuthead(e->s, e->i), tok)) {
+        return 0;
+    }
+    e->i += tok.len;
+    return 1;
+}
+
+// A node over operands a, b, c (or a's list), no higher than CHART_NESTMAX.
+static ChartExpr *cenode(ChartExprParser *e, i32 op, ChartExpr *a = 0, ChartExpr *b = 0, ChartExpr *c = 0)
+{
+    ChartExpr *r = cpalloc<ChartExpr>(e->p, 1);
+    if (!r) {
+        return 0;
+    }
+    if (b) a->next = b;
+    if (c) b->next = c;
+    r->op  = op;
+    r->kid = a;
+    i32 h  = 0;
+    for (ChartExpr *k = a; k; k = k->next) {
+        h = k->height>h ? k->height : h;
+    }
+    r->height = h + 1;
+    if (r->height > CHART_NESTMAX) {
+        cpfail(e->p, "the expression nests too deeply");
+        return 0;
+    }
+    return r;
+}
+
+static i32 cehex(ChartExprParser *e, i32 n)  // n hex digits, or -1
+{
+    i32 v = 0;
+    for (i32 k = 0; k < n; k++) {
+        i32 d = e->i<e->s.len ? charthex(e->s[e->i]) : -1;
+        if (d < 0) {
+            return -1;
+        }
+        v = v<<4 | d;
+        e->i++;
+    }
+    return v;
+}
+
+// The quoted string at i, its escapes as JavaScript's, in perm as valid
+// UTF-8 (lone surrogates as U+FFFD).
+static Str cestring(ChartExprParser *e)
+{
+    Str s   = e->s;
+    u8  q   = s[e->i++];
+    iz  end = e->i;  // the closing quote, or the end
+    for (; end<s.len && s[end]!=q; end++) {
+        end += s[end]=='\\';
+    }
+    end = end<s.len ? end : s.len;
+    u8 *d = cpalloc<u8>(e->p, end - e->i);  // never longer than written
+    if (!d) {
+        return {};
+    }
+    iz n = 0;
+    for (;;) {
+        if (e->i == s.len) {
+            ceunexpected(e);
+            return {};
+        }
+        u8 c = s[e->i++];
+        if (c == q) {
+            break;
+        } else if (c!='\\' || e->i==s.len) {
+            d[n++] = c;  // a backslash at the end: unexpected next time
+            continue;
+        }
+        iz  at = e->i - 1;
+        i32 cp = -1;
+        switch (c = s[e->i++]) {
+        case 'n': cp = '\n'; break;
+        case 't': cp = '\t'; break;
+        case 'r': cp = '\r'; break;
+        case 'b': cp = '\b'; break;
+        case 'f': cp = '\f'; break;
+        case 'v': cp = '\v'; break;
+        case '0': cp = 0;    break;
+        case 'x': cp = cehex(e, 2); break;
+        case 'u':
+            if (e->i<s.len && s[e->i]=='{') {
+                cp = 0;
+                for (e->i++; e->i<s.len && charthex(s[e->i])>=0 && cp<=0x10ffff; e->i++) {
+                    cp = cp<<4 | charthex(s[e->i]);
+                }
+                b32 ok = e->i<s.len && s[e->i]=='}' && cp<=0x10ffff &&
+                         charthex(s[e->i-1])>=0;
+                cp = ok ? cp : -1;
+                e->i += ok;
+            } else {
+                cp = cehex(e, 4);
+                iz save = e->i;
+                if (cp>=0xd800 && cp<=0xdbff && startswith(cuthead(s, e->i), "\\u")) {
+                    e->i += 2;
+                    i32 lo = cehex(e, 4);
+                    if (lo>=0xdc00 && lo<=0xdfff) {
+                        cp = 0x10000 + ((cp - 0xd800)<<10) + (lo - 0xdc00);
+                    } else {
+                        e->i = save;
+                    }
+                }
+            }
+            break;
+        case '\r':
+            e->i += e->i<s.len && s[e->i]=='\n';
+            continue;  // a line continued
+        case '\n':
+            continue;
+        default:
+            d[n++] = c;
+            continue;
+        }
+        if (cp < 0) {
+            e->i = at;
+            cefail(e, "a bad escape");
+            return {};
+        }
+        n += utf8encode(d+n, cp);
+    }
+    Str r = {d, n};
+    return chartvalid(r) ? r : cpclone(e->p, r);
+}
+
+static ChartExpr *cenumber(ChartExprParser *e)
+{
+    Str s  = e->s;
+    iz  at = e->i;
+    for (; e->i<s.len && digit(s[e->i]); e->i++) {}
+    if (e->i<s.len && s[e->i]=='.') {
+        for (e->i++; e->i<s.len && digit(s[e->i]); e->i++) {}
+    }
+    if (e->i<s.len && (s[e->i]=='e' || s[e->i]=='E')) {
+        iz exp = ++e->i;
+        e->i += exp<s.len && (s[exp]=='+' || s[exp]=='-');
+        for (; e->i<s.len && digit(s[e->i]); e->i++) {}
+        e->i = digit(s[e->i-1]) ? e->i : exp-1;
+    }
+    if (e->i<s.len && chartidchar(s[e->i])) {
+        ceunexpected(e);  // 0x1f, 1e, 3px
+        return 0;
+    } else if (s[at]=='0' && at+1<e->i && digit(s[at+1])) {
+        e->i = at;
+        cefail(e, "a leading zero");  // octal, as 007, in Vega
+        return 0;
+    }
+    Float f = chartdecimal(span(s.data+at, s.data+e->i), 0);
+    if (!f.ok) {
+        e->i = at;
+        ceunexpected(e);  // never, as scanned
+        return 0;
+    }
+    ChartExpr *r = cenode(e, CE_LIT);
+    if (r) {
+        r->lit.type = CV_NUM;
+        r->lit.num  = f.val;  // infinite past f64's range
+    }
+    return r;
+}
+
+// datum.a, datum["a"], datum.a.b: a field, nested names as a path (a.b),
+// dots and backslashes in a bracket's name escaped.
+static ChartExpr *cedatum(ChartExprParser *e)
+{
+    iz n = 0;
+    for (;;) {
+        u8 c = cepeek(e);
+        if (c == '.') {
+            e->i++;
+            ceskip(e);
+            iz at = e->i;
+            for (; e->i<e->s.len && chartidchar(e->s[e->i]); e->i++) {}
+            if (e->i==at || digit(e->s[at])) {
+                ceunexpected(e);
+                return 0;
+            }
+            if (n) e->name[n++] = '.';
+            copybytes(e->name+n, e->s.data+at, e->i-at);
+            n += e->i - at;
+        } else if (c == '[') {
+            e->i++;
+            u8 q = cepeek(e);
+            if (q!='"' && q!='\'') {
+                ceunexpected(e);
+                return 0;
+            }
+            Str key = cestring(e);
+            if (!cpok(e->p)) {
+                return 0;
+            } else if (!ceeat(e, "]")) {
+                ceunexpected(e);
+                return 0;
+            }
+            if (n) e->name[n++] = '.';
+            for (iz k = 0; k < key.len; k++) {
+                if (key[k]=='.' || key[k]=='\\') e->name[n++] = '\\';
+                e->name[n++] = key[k];
+            }
+        } else {
+            break;
+        }
+    }
+    if (!n) {
+        cefail(e, "datum without a field");
+        return 0;
+    }
+    i32        f = cpfield(e->p, {e->name, n}, CT_NONE, 0);
+    ChartExpr *r = f<0 ? 0 : cenode(e, CE_FIELD);
+    if (r) {
+        r->field = f;
+        e->p->fields[f].exprs = 1;
+    }
+    return r;
+}
+
+static ChartExpr *cecond(ChartExprParser *e);
+
+static ChartExpr *cecall(ChartExprParser *e, i32 fn)
+{
+    e->i++;  // (
+    ChartExpr *first = 0;
+    ChartExpr *last  = 0;
+    if (!ceeat(e, ")")) {
+        for (;;) {
+            ChartExpr *a = cecond(e);
+            if (!a) {
+                return 0;
+            }
+            if (last) last->next = a;
+            first = first ? first : a;
+            last  = a;
+            if (ceeat(e, ")")) {
+                break;
+            } else if (!ceeat(e, ",")) {
+                ceunexpected(e);
+                return 0;
+            }
+        }
+    }
+    if (fn>=CEF_YEAR && first && first->op==CE_FIELD) {
+        cpfield(e->p, e->p->fields[first->field].name, CT_TEMPORAL, 0);
+    }
+    ChartExpr *r = cenode(e, CE_CALL, first);
+    if (r) {
+        r->fn = fn;
+    }
+    return r;
+}
+
+// A name: datum, a function (or its utc twin), or a constant.
+static ChartExpr *ceident(ChartExprParser *e)
+{
+    iz at = e->i;
+    for (; e->i<e->s.len && chartidchar(e->s[e->i]); e->i++) {}
+    Str id = span(e->s.data+at, e->s.data+e->i);
+    if (id == "datum") {
+        return cedatum(e);
+    } else if (cepeek(e) == '(') {
+        Str base = startswith(id, "utc") ? cuthead(id, 3) : id;
+        i32 fn   = -1;
+        for (i32 k = 0; k < countof(chartexprfns); k++) {
+            fn = id==chartexprfns[k] || (k>=CEF_YEAR && base==chartexprfns[k]) ? k : fn;
+        }
+        if (fn < 0) {
+            cpfail(e->p, "the expression function ", id, " isn't supported");
+            return 0;
+        }
+        return cecall(e, fn);
+    }
+
+    ChartExpr *r = cenode(e, CE_LIT);
+    if (!r) {
+        return 0;
+    }
+    ChartVal *v = &r->lit;
+    v->type = CV_NUM;
+    if (id=="true" || id=="false") {
+        v->type = CV_BOOL;
+        v->num  = id == "true";
+    } else if (id == "null") {
+        v->type = CV_NULL;
+    } else if (id == "NaN") {
+        v->num = chartnan();
+    } else if (id == "Infinity") {
+        v->num = __builtin_inf();
+    } else if (id == "PI") {
+        v->num = 3.141592653589793;
+    } else if (id == "E") {
+        v->num = 2.718281828459045;
+    } else {
+        cpfail(e->p, "the expression name ", id, " isn't supported");
+        return 0;
+    }
+    return r;
+}
+
+static ChartExpr *ceprimary(ChartExprParser *e)
+{
+    u8         c = cepeek(e);
+    ChartExpr *r = 0;
+    if (c == '(') {
+        e->i++;
+        r = cecond(e);
+        if (r && !ceeat(e, ")")) {
+            ceunexpected(e);
+            return 0;
+        }
+    } else if (digit(c) || (c=='.' && e->i+1<e->s.len && digit(e->s[e->i+1]))) {
+        r = cenumber(e);
+    } else if (c=='"' || c=='\'') {
+        Str s = cestring(e);
+        r = cpok(e->p) ? cenode(e, CE_LIT) : 0;
+        if (r) {
+            r->lit.type = CV_STR;
+            r->lit.str  = s;
+        }
+    } else if (chartidstart(c)) {
+        r = ceident(e);
+    } else {
+        ceunexpected(e);  // regular expressions, lists, objects, ...
+        return 0;
+    }
+    c = r ? cepeek(e) : 0;
+    if (c=='.' || c=='[') {
+        cefail(e, "a member");  // "abc".length
+        return 0;
+    } else if (c == '(') {
+        cefail(e, "a call");
+        return 0;
+    }
+    return r;
+}
+
+static ChartExpr *ceunary(ChartExprParser *e)
+{
+    u8  c  = cepeek(e);
+    i32 op = c=='!' ? CE_NOT : c=='-' ? CE_NEG : c=='+' ? CE_POS : -1;
+    if (op < 0) {
+        return ceprimary(e);
+    } else if (++e->depth > CHART_NESTMAX) {
+        cpfail(e->p, "the expression nests too deeply");
+        return 0;
+    }
+    e->i++;
+    ChartExpr *a = ceunary(e);
+    e->depth--;
+    return a ? cenode(e, op, a) : 0;
+}
+
+static i32 ceprec(i32 op)
+{
+    switch (op) {
+    case CE_OR:  return 1;
+    case CE_AND: return 2;
+    case CE_EQ: case CE_NE: case CE_SEQ: case CE_SNE: return 3;
+    case CE_LT: case CE_LTE: case CE_GT: case CE_GTE: return 4;
+    case CE_ADD: case CE_SUB: return 5;
+    }
+    return 6;  // * / %
+}
+
+// Operators of at least min's precedence, left to right, those of one
+// precedence in a row as one chain. Each operator after the first binds
+// no tighter than the one before, else its operand would have taken it.
+static ChartExpr *cebinary(ChartExprParser *e, i32 min)
+{
+    ChartExpr *a     = ceunary(e);
+    ChartExpr *last  = 0;  // a's last operand, when a is the chain here
+    i32        prec  = 0;
+    while (a) {
+        ceskip(e);
+        Str rest = cuthead(e->s, e->i);
+        i32 k    = 0;
+        for (; k<countof(cebinops) && !startswith(rest, cebinops[k]); k++) {}
+        if (k==countof(cebinops) || ceprec(cebinop[k])<min) {
+            break;
+        }
+        e->i += cebinops[k].len;
+        i32        p = ceprec(cebinop[k]);
+        ChartExpr *b = cebinary(e, p+1);
+        if (!b) {
+            return 0;
+        }
+        b->join = cebinop[k];
+        if (last && p==prec) {
+            last->next = b;
+            last       = b;
+            a->height  = b->height+1>a->height ? b->height+1 : a->height;
+            if (a->height > CHART_NESTMAX) {
+                cpfail(e->p, "the expression nests too deeply");
+                return 0;
+            }
+        } else {
+            a    = cenode(e, CE_CHAIN, a, b);
+            last = b;
+            prec = p;
+        }
+    }
+    return a;
+}
+
+static ChartExpr *cecond(ChartExprParser *e)
+{
+    if (++e->depth > CHART_NESTMAX) {
+        cpfail(e->p, "the expression nests too deeply");
+        return 0;
+    }
+    ChartExpr *r = cebinary(e, 1);
+    if (r && ceeat(e, "?")) {
+        ChartExpr *a = cecond(e);
+        ChartExpr *b = a && ceeat(e, ":") ? cecond(e) : 0;
+        if (a && !b) {
+            ceunexpected(e);  // kept only when the first reason
+        }
+        r = b ? cenode(e, CE_COND, r, a, b) : 0;
+    }
+    e->depth--;
+    return r;
+}
+
+// An expression, in perm, or null and the reason.
+static ChartExpr *chartexpr(ChartParser *p, Str s)
+{
+    if (s.len > CHART_EXPRMAX) {
+        cpfail(p, "the expression is too long");
+        return 0;
+    }
+    ChartExprParser e = {};
+    e.p    = p;
+    e.s    = s;
+    e.name = chartalloc<u8>(p->scratch, 3*s.len);
+    if (!e.name) {
+        cpfail(p, "too much data");
+        return 0;
+    }
+    ChartExpr *r = cecond(&e);
+    ceskip(&e);
+    if (r && e.i<s.len) {
+        ceunexpected(&e);
+    }
+    return cpok(p) ? r : 0;
+}
+
 // A filter's predicate. Several comparisons on one field are all
-// required; a selection's filter keeps every row.
+// required; a selection's filter keeps every row. An expression is a
+// string, or (leniently) {"expr": "..."}.
 static ChartPred *chartpred(ChartParser *p, Json *j, i32 depth)
 {
     static Str const ops[] = {
         "", "equal", "oneOf", "range", "lt", "lte", "gt", "gte", "valid",
     };
-    ChartPred *q = cpalloc<ChartPred>(p, 1);
+    ChartPred *q    = cpalloc<ChartPred>(p, 1);
+    Json      *expr = j->type==JSON_STRING ? j : jsonget(j, "expr");
     if (!q) {
         return 0;
     } else if (depth == 16) {
         cpfail(p, "the filter nests too deeply");
         return 0;
-    } else if (j->type == JSON_STRING) {
-        cpfail(p, "a filter expression isn't supported");
-        return 0;
+    } else if (expr->type != JSON_MISSING) {
+        if (expr->type != JSON_STRING) {
+            cpfail(p, "the filter's expr isn't a string");
+            return 0;
+        }
+        q->op   = CQ_EXPR;
+        q->expr = chartexpr(p, expr->str);
+        return q->expr ? q : 0;
     } else if (j->type != JSON_OBJECT) {
         cpfail(p, "the filter isn't an object");
         return 0;
@@ -2596,9 +3496,9 @@ static ChartPred *chartpred(ChartParser *p, Json *j, i32 depth)
 }
 
 static Str const chartxforms[] = {
-    "calculate", "aggregate", "bin", "timeUnit", "window", "joinaggregate",
-    "lookup", "density", "regression", "loess", "pivot", "flatten",
-    "sample", "stack", "impute", "quantile", "extent",
+    "aggregate", "bin", "timeUnit", "window", "joinaggregate", "lookup",
+    "density", "regression", "loess", "pivot", "flatten", "sample", "stack",
+    "impute", "quantile", "extent",
 };
 
 static void chartxform(ChartParser *p, Json *t, ChartXform *x)
@@ -2611,6 +3511,25 @@ static void chartxform(ChartParser *p, Json *t, ChartXform *x)
     if (filter->type != JSON_MISSING) {
         x->kind = CX_FILTER;
         x->pred = chartpred(p, filter, 0);
+        return;
+    }
+
+    Json *calc = jsonget(t, "calculate");
+    if (calc->type != JSON_MISSING) {
+        Str as = jsonstr(jsonget(t, "as"));
+        if (calc->type != JSON_STRING) {
+            cpfail(p, "the calculate isn't an expression");
+            return;
+        } else if (!as.data || !as.len) {
+            cpfail(p, "the calculate has no as");
+            return;
+        }
+        x->kind = CX_CALC;
+        x->expr = chartexpr(p, calc->str);
+        // Not derived, unlike a fold's outputs: the data may hold the
+        // field too, for rows and transforms before this one, and other
+        // layers. Rows after it see the calculated column (cqcalc).
+        x->as   = x->expr ? cpfield(p, as, CT_NONE, 0) : -1;
         return;
     }
 
@@ -2847,6 +3766,7 @@ struct ChartInfer {
     iz nonnull;
     iz nums;
     iz dates;
+    iz bools;  // true and false, for expressions (chartcsvkind)
 };
 
 static void chartclassify(ChartInfer *n, Str text)
@@ -2854,10 +3774,27 @@ static void chartclassify(ChartInfer *n, Str text)
     n->nonnull++;
     if (chartnum(text).ok) {
         n->nums++;
+    } else if (text=="true" || text=="false") {
+        n->bools++;
     } else {
         ChartDate d = isodate(text);
         n->dates += d.ok && d.prec>=CHART_DAY;
     }
+}
+
+// The kind of a CSV column's values for expressions: CV_NUM, CJ_TIME,
+// CV_BOOL or CV_STR, as the loader's inference finds its cells (an empty
+// column numbers, all null).
+static u8 chartcsvkind(ChartInfer *n)
+{
+    if (n->nums == n->nonnull) {
+        return CV_NUM;
+    } else if (n->dates == n->nonnull) {
+        return CJ_TIME;
+    } else if (n->bools == n->nonnull) {
+        return CV_BOOL;
+    }
+    return CV_STR;
 }
 
 // The column's type: as the spec reads it when temporal or
@@ -2917,12 +3854,25 @@ static Str chartintern(ChartLoader *l, Arena *tmp, Map<Str> **seen, Str s)
     return copy;
 }
 
+// A column's arrays of JavaScript values, every row undefined, the text
+// shared with str when share is set.
+static b32 chartjscol(Arena *a, ChartCol *c, iz nrows, b32 share)
+{
+    c->js    = chartalloc<u8>(a, nrows);
+    c->jsnum = chartalloc<f64>(a, nrows);
+    c->jsstr = share && c->str ? c->str : chartalloc<Str>(a, nrows);
+    return c->js && c->jsnum && c->jsstr;
+}
+
 // Allocate a column's arrays: str only when needed.
 static b32 chartcolumn(ChartLoader *l, ChartCol *c, ChartField *f, iz nrows)
 {
     c->num = clalloc<f64>(l, l->perm, nrows);
     if (c->num && (f->needstr || c->type==CT_NOMINAL)) {
         c->str = clalloc<Str>(l, l->perm, nrows);
+    }
+    if (!l->why->set && f->exprs && !chartjscol(l->perm, c, nrows, 1)) {
+        whyset(l->why, "too much data");
     }
     return !l->why->set;
 }
@@ -3044,6 +3994,28 @@ static ChartTable *chartjsonrows(ChartLoader *l, Json *data)
             c->num[r] = num;
             if (c->str && str.data) {
                 c->str[r] = chartintern(l, &tmp, &seen, str);
+                if (l->why->set) {
+                    return 0;
+                }
+            }
+            if (c->js) {
+                // Objects and arrays, which expressions here can't
+                // use, are null
+                u8  kind = CV_NULL;
+                f64 jn   = 0;
+                switch (v->type) {
+                case JSON_MISSING: kind = CV_UNDEF; break;
+                case JSON_NUMBER:  kind = CV_NUM; jn = chartf64(v, chartnan()); break;
+                case JSON_BOOL:    kind = CV_BOOL; jn = v->boolean ? 1 : 0; break;
+                case JSON_STRING:
+                    kind = CV_STR;
+                    if (c->jsstr != c->str) {
+                        c->jsstr[r] = chartintern(l, &tmp, &seen, v->str);
+                    }
+                    break;
+                }
+                c->js[r]    = kind;
+                c->jsnum[r] = jn;
                 if (l->why->set) {
                     return 0;
                 }
@@ -3244,8 +4216,10 @@ static ChartTable *chartcsv(ChartLoader *l, Str src, u8 delim)
             if (!chartcolumn(l, c, l->fields + k - 1, rows)) {
                 return 0;
             }
+            u8 kind = chartcsvkind(inf + k - 1);
             for (iz r = 0; r < rows; r++) {
                 c->num[r] = chartnan();
+                if (c->js) c->js[r] = kind==CV_STR ? CV_STR : CV_NULL;
             }
         }
     }
@@ -3270,6 +4244,19 @@ static ChartTable *chartcsv(ChartLoader *l, Str src, u8 delim)
                 c->num[r] = chartcellval(text, c->type);
                 if (c->str) {
                     c->str[r] = chartintern(l, &tmp, seen + k - 1, text);
+                }
+                if (c->js) {
+                    u8 kind = chartcsvkind(inf + k - 1);
+                    c->js[r] = kind;
+                    switch (kind) {
+                    case CV_NUM:  c->jsnum[r] = chartnum(text).val;     break;
+                    case CJ_TIME: c->jsnum[r] = (f64)isodate(text).ms;  break;
+                    case CV_BOOL: c->jsnum[r] = text == "true";         break;
+                    case CV_STR:
+                        if (c->jsstr != c->str) {
+                            c->jsstr[r] = chartintern(l, &tmp, seen + k - 1, text);
+                        }
+                    }
                 }
             }
             if (l->why->set) {
@@ -3538,6 +4525,7 @@ static void chartfolds(ChartParser *p, ChartLeaves *leaves)
                     f->want = v->want;
                 }
                 f->needstr |= v->needstr;
+                f->exprs   |= v->exprs;
             }
         }
     }
@@ -3858,7 +4846,529 @@ static b32 cqok(ChartPrepper *q)
 }
 
 
-// Filters and folds
+// Filters, folds and calculations
+
+// Expressions evaluated as JavaScript would, a field's value as Vega's
+// datum holds it (chartjsval): undefined when missing from its row or
+// the data. Total: no input traps.
+
+struct ChartEval {
+    ChartTable *t;
+    iz          row;
+    Arena      *a;    // text made
+    ChartWhy   *why;
+};
+
+static ChartVal chartvnum(f64 v)
+{
+    ChartVal r = {};
+    r.type = CV_NUM;
+    r.num  = v;
+    return r;
+}
+
+static ChartVal chartvbool(b32 v)
+{
+    ChartVal r = {};
+    r.type = CV_BOOL;
+    r.num  = v ? 1 : 0;
+    return r;
+}
+
+static ChartVal chartvstr(Str s)
+{
+    ChartVal r = {};
+    r.type = CV_STR;
+    r.str  = s;
+    return r;
+}
+
+static ChartVal chartvnull()
+{
+    ChartVal r = {};
+    r.type = CV_NULL;
+    return r;
+}
+
+// The length of JavaScript's white space or line terminator at s[i]:
+// ASCII's, then U+00A0, U+1680, U+2000 to U+200A, U+2028, U+2029,
+// U+202F, U+205F, U+3000 and U+FEFF. 0 for none.
+static iz chartjsspace(Str s, iz i)
+{
+    iz n = s.len - i;
+    u8 a = n>0 ? s[i]   : 0;
+    u8 b = n>1 ? s[i+1] : 0;
+    u8 c = n>2 ? s[i+2] : 0;
+    if (chartin(" \t\n\r\v\f", a)) {
+        return 1;
+    } else if (a==0xc2 && b==0xa0) {
+        return 2;
+    } else if ((a==0xe1 && b==0x9a && c==0x80) ||
+               (a==0xe2 && b==0x80 && (c<=0x8a || c==0xa8 || c==0xa9 || c==0xaf) && c>=0x80) ||
+               (a==0xe2 && b==0x81 && c==0x9f) ||
+               (a==0xe3 && b==0x80 && c==0x80) ||
+               (a==0xef && b==0xbb && c==0xbf)) {
+        return 3;
+    }
+    return 0;
+}
+
+static Str chartjstrim(Str s)
+{
+    for (iz n; (n = chartjsspace(s, 0));) {
+        s = cuthead(s, n);
+    }
+    for (b32 more = 1; more;) {
+        more = 0;
+        for (iz n = 1; n<=3 && n<=s.len && !more; n++) {
+            if (chartjsspace(s, s.len-n) == n) {
+                s    = takehead(s, s.len-n);
+                more = 1;
+            }
+        }
+    }
+    return s;
+}
+
+// Text as JavaScript's Number reads it: blanks around it, blank is 0,
+// leading zeros decimal, 0x, 0o and 0b integers without a sign, an
+// overflow infinite, junk NaN. Past 2^53 a prefixed integer's last
+// digits may round differently than JavaScript's.
+static f64 chartjsnum(Str s)
+{
+    s = chartjstrim(s);
+    if (!s.len) {
+        return 0;
+    }
+    u8  p    = s.len>2 && s[0]=='0' ? s[1] | 0x20 : 0;
+    i32 base = p=='x' ? 16 : p=='o' ? 8 : p=='b' ? 2 : 0;
+    if (base) {
+        f64 v = 0;
+        for (iz i = 2; i < s.len; i++) {
+            i32 d = charthex(s[i]);
+            if (d<0 || d>=base) {
+                return chartnan();
+            }
+            v = v*base + d;
+        }
+        return v;
+    }
+    b32 neg = s[0] == '-';
+    Str t   = s[0]=='-' || s[0]=='+' ? cuthead(s, 1) : s;
+    if (t == "Infinity") {
+        return neg ? -__builtin_inf() : __builtin_inf();
+    }
+    Float f = chartdecimal(s, 1);
+    return f.ok ? f.val : chartnan();
+}
+
+static f64 charttonum(ChartVal v)
+{
+    switch (v.type) {
+    case CV_NULL: return 0;
+    case CV_NUM:
+    case CV_BOOL: return v.num;
+    case CV_STR:  return chartjsnum(v.str);
+    }
+    return chartnan();
+}
+
+static b32 charttruthy(ChartVal v)
+{
+    switch (v.type) {
+    case CV_NUM:
+    case CV_BOOL: return v.num==v.num && v.num!=0;
+    case CV_STR:  return v.str.len > 0;
+    }
+    return 0;
+}
+
+static Str chartjoin(ChartEval *ev, Str a, Str b)
+{
+    u8 *d = chartalloc<u8>(ev->a, a.len + b.len);
+    if (!d) {
+        whyset(ev->why, "too much data");
+        return "";
+    }
+    copybytes(d, a.data, a.len);
+    copybytes(d+a.len, b.data, b.len);
+    return {d, a.len + b.len};
+}
+
+// A finite number as JavaScript's Number::toString writes it: the
+// fewest digits that read back as v (the nearest, then the even one, on
+// a tie), plain from 1e-6 up to 1e21, else with an exponent (1e+21).
+// Burger and Dybvig's free-format algorithm, in exact arithmetic.
+static void printjsnum(Buf *b, f64 v)
+{
+    if (v == 0) {
+        putbyte(b, '0');  // including negative zero
+        return;
+    } else if (v < 0) {
+        putbyte(b, '-');
+        v = -v;
+    }
+    if (v<9007199254740992.0 && (f64)(u64)v==v) {
+        print(b, (i64)v);  // an integer, all its digits needed
+        return;
+    }
+
+    // v = f*2^e; r/s is v, mp/s and mm/s the half gaps to its neighbors
+    u64 bits;
+    __builtin_memcpy(&bits, &v, 8);
+    i32 be    = (i32)(bits>>52 & 0x7ff);
+    u64 f     = bits & (((u64)1<<52) - 1);
+    i32 e     = be ? be-1075 : -1074;
+    f        |= be ? (u64)1<<52 : 0;
+    b32 even  = !(f & 1);  // a tie reads back as v: the bounds count
+    b32 lower = be>1 && f==(u64)1<<52;  // the gap below is half as wide
+    ChartBig r  = cbnum(f);
+    ChartBig s  = cbnum(1);
+    ChartBig mp = cbnum(1);
+    ChartBig mm = cbnum(1);
+    if (e >= 0) {
+        cbshl(&r, e + 1 + lower);
+        cbshl(&s, 1 + lower);
+        cbshl(&mp, e + lower);
+        cbshl(&mm, e);
+    } else {
+        cbshl(&r, 1 + lower);
+        cbshl(&s, 1 + lower - e);
+        cbshl(&mp, lower);
+    }
+
+    // k: the decimal point's place, v < 10^k, estimated then corrected
+    i32 e2 = be ? be-1023 : -1074+63-__builtin_clzll(bits);
+    i32 k  = ((e2*78913) >> 18) + 1;
+    if (k >= 0) {
+        cbpow10(&s, k);
+    } else {
+        cbpow10(&r, -k);
+        cbpow10(&mp, -k);
+        cbpow10(&mm, -k);
+    }
+    for (;;) {
+        ChartBig hi = cbadd(&r, &mp);
+        i32      c  = cbcmp(&hi, &s);
+        if (c>0 || (c==0 && even)) {
+            cbmul(&s, 10);
+            k++;
+            continue;
+        }
+        cbmul(&hi, 10);
+        c = cbcmp(&hi, &s);
+        if (c<0 || (c==0 && !even)) {
+            cbmul(&r, 10);
+            cbmul(&mp, 10);
+            cbmul(&mm, 10);
+            k--;
+            continue;
+        }
+        break;
+    }
+
+    u8  digits[17];
+    i32 n = 0;
+    for (;;) {
+        cbmul(&r, 10);
+        cbmul(&mp, 10);
+        cbmul(&mm, 10);
+        i32 d = 0;
+        for (; cbcmp(&r, &s) >= 0; d++) {
+            cbsub(&r, &s);
+        }
+        ChartBig hi  = cbadd(&r, &mp);
+        i32      clo = cbcmp(&r, &mm);
+        i32      chi = cbcmp(&hi, &s);
+        b32      low = clo<0 || (clo==0 && even);
+        b32      up  = chi>0 || (chi==0 && even);
+        if (low && up) {
+            ChartBig r2 = cbadd(&r, &r);
+            i32      c  = cbcmp(&r2, &s);
+            d += c>0 || (c==0 && (d&1));
+        } else if (up) {
+            d++;
+        }
+        assert(d<10 && n<countof(digits));
+        digits[n++] = (u8)('0' + d);
+        if (low || up) {
+            break;
+        }
+    }
+
+    Str ds = {digits, n};
+    if (n<=k && k<=21) {
+        print(b, ds);
+        for (i32 i = n; i < k; i++) {
+            putbyte(b, '0');
+        }
+    } else if (k>0 && k<=21) {
+        print(b, takehead(ds, k));
+        putbyte(b, '.');
+        print(b, cuthead(ds, k));
+    } else if (k>-6 && k<=0) {
+        print(b, "0.");
+        for (i32 i = k; i < 0; i++) {
+            putbyte(b, '0');
+        }
+        print(b, ds);
+    } else {
+        putbyte(b, digits[0]);
+        if (n > 1) {
+            putbyte(b, '.');
+            print(b, cuthead(ds, 1));
+        }
+        print(b, k-1<0 ? Str("e-") : Str("e+"));
+        print(b, (i64)(k-1<0 ? 1-k : k-1));
+    }
+}
+
+// v as JavaScript's String makes it.
+static Str charttostr(ChartEval *ev, ChartVal v)
+{
+    switch (v.type) {
+    case CV_UNDEF: return "undefined";
+    case CV_NULL:  return "null";
+    case CV_BOOL:  return v.num!=0 ? Str("true") : Str("false");
+    case CV_STR:   return v.str;
+    }
+    if (v.num != v.num) {
+        return "NaN";
+    } else if (!chartfinite(v.num)) {
+        return v.num>0 ? Str("Infinity") : Str("-Infinity");
+    }
+    u8  tmp[32];
+    Buf b = chartstackbuf(tmp, countof(tmp));  // printjsnum: <= 25 bytes
+    printjsnum(&b, v.num);
+    Str s = finish(&b);
+    u8 *d = chartalloc<u8>(ev->a, s.len);
+    if (!d) {
+        whyset(ev->why, "too much data");
+        return "";
+    }
+    copybytes(d, s.data, s.len);
+    return {d, s.len};
+}
+
+static ChartVal chartfieldval(ChartEval *ev, i32 f)
+{
+    if (f<0 || f>=ev->t->ncols) {
+        return {};
+    }
+    return chartjsval(ev->t->cols + f, ev->row);
+}
+
+static b32 charteqstrict(ChartVal a, ChartVal b)
+{
+    if (a.type != b.type) {
+        return 0;
+    }
+    switch (a.type) {
+    case CV_NUM:
+    case CV_BOOL: return a.num == b.num;
+    case CV_STR:  return a.str == b.str;
+    }
+    return 1;  // undefined, null
+}
+
+// ==: null and undefined equal each other alone, else numbers compare
+static b32 charteqloose(ChartVal a, ChartVal b)
+{
+    if (a.type == b.type) {
+        return charteqstrict(a, b);
+    }
+    b32 an = a.type <= CV_NULL;
+    b32 bn = b.type <= CV_NULL;
+    if (an || bn) {
+        return an && bn;
+    }
+    return charttonum(a) == charttonum(b);
+}
+
+static i32 chartstrcmp(Str a, Str b)  // by bytes, so by code points
+{
+    iz n = a.len<b.len ? a.len : b.len;
+    for (iz i = 0; i < n; i++) {
+        if (a[i] != b[i]) return a[i]<b[i] ? -1 : 1;
+    }
+    return a.len<b.len ? -1 : a.len>b.len;
+}
+
+// a % b as JavaScript's: exact, with a's sign. Long division by b
+// doubled, each subtraction exact.
+static f64 chartfmod(f64 a, f64 b)
+{
+    if (!chartfinite(a) || b!=b || b==0) {
+        return chartnan();
+    } else if (!chartfinite(b) || a==0) {
+        return a;
+    }
+    f64 x = a<0 ? -a : a;
+    f64 y = b<0 ? -b : b;
+    if (x < y) {
+        return a;
+    }
+    f64 t = y;
+    for (; t*2 <= x; t *= 2) {}
+    for (;;) {
+        if (x >= t) x -= t;
+        if (t == y) break;
+        t /= 2;
+    }
+    return a<0 ? -x : x;
+}
+
+static f64 chartround(f64 v)  // Math.round: halves up
+{
+    f64 f = chartfloor(v);
+    return v-f >= 0.5 ? f+1 : f;
+}
+
+// A part of v's time, as new Date(v) takes it (epoch ms, ISO text), on
+// the wall clock as UTC. NaN for an invalid date.
+static f64 charttimepart(i32 fn, ChartVal v)
+{
+    f64 t = chartnan();
+    switch (v.type) {
+    case CV_NULL: t = 0;     break;
+    case CV_NUM:
+    case CV_BOOL: t = v.num; break;
+    case CV_STR: {
+        ChartDate d = isodate(v.str);
+        t = d.ok ? (f64)d.ms : t;
+    } break;
+    }
+    if (!(t>-8.64e15 && t<8.64e15)) {
+        return chartnan();
+    }
+    i64   ms = (i64)t;  // toward zero
+    Civil c  = civil(ms);
+    switch (fn) {
+    case CEF_YEAR:    return (f64)c.year;
+    case CEF_MONTH:   return (f64)(c.month - 1);
+    case CEF_DATE:    return (f64)c.day;
+    case CEF_DAY:     return (f64)chartweekday(chartfloordiv(ms, 86400000));
+    case CEF_HOURS:   return (f64)c.hour;
+    case CEF_MINUTES: return (f64)c.min;
+    }
+    return (f64)c.sec;
+}
+
+static ChartVal chartevalx(ChartEval *ev, ChartExpr *e);
+
+// A function, as Vega's: missing arguments are undefined, extra ones
+// ignored.
+static ChartVal chartcall(ChartEval *ev, ChartExpr *e)
+{
+    ChartVal a     = e->kid ? chartevalx(ev, e->kid) : ChartVal{};
+    f64      x     = charttonum(a);
+    b32      blank = a.type<=CV_NULL || (a.type==CV_STR && !a.str.len);
+    switch (e->fn) {
+    case CEF_ISVALID:   return chartvbool(a.type>CV_NULL && !(a.type==CV_NUM && x!=x));
+    case CEF_ISNUMBER:  return chartvbool(a.type == CV_NUM);
+    case CEF_ISSTRING:  return chartvbool(a.type == CV_STR);
+    case CEF_ISBOOLEAN: return chartvbool(a.type == CV_BOOL);
+    case CEF_TONUMBER:  return blank ? chartvnull() : chartvnum(x);
+    case CEF_TOSTRING:  return blank ? chartvnull() : chartvstr(charttostr(ev, a));
+    case CEF_TOBOOLEAN:
+        if (blank) {
+            return chartvnull();
+        } else if (a.type==CV_STR && (a.str=="false" || a.str=="0")) {
+            return chartvbool(0);
+        }
+        return chartvbool(charttruthy(a));
+    case CEF_ABS:   return chartvnum(x<0 ? -x : x);
+    case CEF_ROUND: return chartvnum(chartround(x));
+    case CEF_FLOOR: return chartvnum(chartfloor(x));
+    case CEF_CEIL:  return chartvnum(chartceil(x));
+    case CEF_SQRT:  return chartvnum(x>=0 ? __builtin_sqrt(x) : chartnan());
+    case CEF_MIN:
+    case CEF_MAX: {
+        b32 min = e->fn == CEF_MIN;
+        f64 r   = min ? __builtin_inf() : -__builtin_inf();
+        for (ChartExpr *k = e->kid; k; k = k->next) {
+            f64 v = k==e->kid ? x : charttonum(chartevalx(ev, k));
+            if (v != v) {
+                r = v;
+            } else if (r==r && (min ? v<r : v>r)) {
+                r = v;
+            }
+        }
+        return chartvnum(r);
+    }
+    }
+    return chartvnum(charttimepart(e->fn, a));
+}
+
+// a op b, for a binary operator but && and ||
+static ChartVal chartbinop(ChartEval *ev, i32 op, ChartVal a, ChartVal b)
+{
+    f64 x = 0;
+    f64 y = 0;
+    switch (op) {
+    case CE_ADD:
+        if (a.type==CV_STR || b.type==CV_STR) {
+            return chartvstr(chartjoin(ev, charttostr(ev, a), charttostr(ev, b)));
+        }
+        return chartvnum(charttonum(a) + charttonum(b));
+    case CE_SUB: return chartvnum(charttonum(a) - charttonum(b));
+    case CE_MUL: return chartvnum(charttonum(a) * charttonum(b));
+    case CE_DIV: return chartvnum(charttonum(a) / charttonum(b));
+    case CE_MOD: return chartvnum(chartfmod(charttonum(a), charttonum(b)));
+    case CE_EQ:  return chartvbool( charteqloose(a, b));
+    case CE_NE:  return chartvbool(!charteqloose(a, b));
+    case CE_SEQ: return chartvbool( charteqstrict(a, b));
+    case CE_SNE: return chartvbool(!charteqstrict(a, b));
+    }
+
+    // Relations: two strings by their text, else as numbers (NaN false)
+    if (a.type==CV_STR && b.type==CV_STR) {
+        x = chartstrcmp(a.str, b.str);
+    } else {
+        x = charttonum(a);
+        y = charttonum(b);
+    }
+    switch (op) {
+    case CE_LT:  return chartvbool(x <  y);
+    case CE_LTE: return chartvbool(x <= y);
+    case CE_GT:  return chartvbool(x >  y);
+    }
+    return chartvbool(x >= y);
+}
+
+static ChartVal chartevalx(ChartEval *ev, ChartExpr *e)
+{
+    switch (e->op) {
+    case CE_LIT:   return e->lit;
+    case CE_FIELD: return chartfieldval(ev, e->field);
+    case CE_CALL:  return chartcall(ev, e);
+    case CE_COND: {
+        ChartExpr *k = e->kid->next;
+        return chartevalx(ev, charttruthy(chartevalx(ev, e->kid)) ? k : k->next);
+    }
+    case CE_CHAIN: {
+        // && and || give an operand, not a boolean, and skip the rest
+        ChartVal v = chartevalx(ev, e->kid);
+        for (ChartExpr *k = e->kid->next; k; k = k->next) {
+            if (k->join==CE_AND || k->join==CE_OR) {
+                if (charttruthy(v) == (k->join==CE_AND)) {
+                    v = chartevalx(ev, k);
+                }
+            } else {
+                v = chartbinop(ev, k->join, v, chartevalx(ev, k));
+            }
+        }
+        return v;
+    }
+    }
+
+    ChartVal a = chartevalx(ev, e->kid);
+    switch (e->op) {
+    case CE_NOT: return chartvbool(!charttruthy(a));
+    case CE_NEG: return chartvnum(-charttonum(a));
+    }
+    return chartvnum(charttonum(a));  // CE_POS
+}
 
 // A literal as a predicate compares it: a time for a temporal field or
 // one under a time unit (whose values are times), else a number.
@@ -3883,23 +5393,28 @@ static b32 charteqlit(ChartPred *q, ChartCol *c, f64 num, Str str, ChartLit *l)
     return chartlitnull(l) && chartisnan(num) && !str.data;
 }
 
-static b32 chartmatch(ChartTable *t, ChartPred *q, iz row)
+// Whether a row passes, with scratch for an expression's text.
+static b32 chartmatch(ChartTable *t, ChartPred *q, iz row, Arena scratch, ChartWhy *why)
 {
     switch (q->op) {
     case CQ_TRUE:
         return 1;
     case CQ_AND:
         for (i32 i = 0; i < q->nkids; i++) {
-            if (!chartmatch(t, q->kids+i, row)) return 0;
+            if (!chartmatch(t, q->kids+i, row, scratch, why)) return 0;
         }
         return 1;
     case CQ_OR:
         for (i32 i = 0; i < q->nkids; i++) {
-            if (chartmatch(t, q->kids+i, row)) return 1;
+            if (chartmatch(t, q->kids+i, row, scratch, why)) return 1;
         }
         return 0;
     case CQ_NOT:
-        return !chartmatch(t, q->kids, row);
+        return !chartmatch(t, q->kids, row, scratch, why);
+    case CQ_EXPR: {
+        ChartEval ev = {t, row, &scratch, why};
+        return charttruthy(chartevalx(&ev, q->expr));
+    }
     }
 
     if (q->field<0 || q->field>=t->ncols) {
@@ -3952,7 +5467,7 @@ static ChartRows cqfilter(ChartPrepper *q, ChartRows in, ChartPred *pred)
     r.n   = 0;
     for (iz i = 0; r.idx && i<in.n; i++) {
         iz row = chartrowat(&in, i);
-        if (chartmatch(in.t, pred, row)) {
+        if (chartmatch(in.t, pred, row, *q->scratch, q->why)) {
             r.idx[r.n++] = row;
         }
     }
@@ -3990,6 +5505,9 @@ static ChartRows cqfold(ChartPrepper *q, ChartRows in, ChartXform *x)
         *dst = *src;
         dst->num = cqalloc<f64>(q, q->scratch, n);
         dst->str = src->str ? cqalloc<Str>(q, q->scratch, n) : 0;
+        if (src->js && cqok(q) && !chartjscol(q->scratch, dst, n, 0)) {
+            whyset(q->why, "too much data");
+        }
         if (!cqok(q)) {
             return r;
         }
@@ -3997,6 +5515,7 @@ static ChartRows cqfold(ChartPrepper *q, ChartRows in, ChartXform *x)
             iz row = chartrowat(&in, i/x->nfold);
             dst->num[i] = src->num[row];
             if (dst->str) dst->str[i] = src->str[row];
+            if (dst->js)  chartjsput(dst, i, chartjsval(src, row));
         }
     }
 
@@ -4035,6 +5554,9 @@ static ChartRows cqfold(ChartPrepper *q, ChartRows in, ChartXform *x)
     val->type  = typ;
     val->num   = cqalloc<f64>(q, q->scratch, n);
     val->str   = str ? cqalloc<Str>(q, q->scratch, n) : 0;
+    if (q->spec->fields[x->asval].exprs && cqok(q) && !chartjscol(q->scratch, val, n, 0)) {
+        whyset(q->why, "too much data");
+    }
     if (!cqok(q)) {
         return r;
     }
@@ -4043,10 +5565,117 @@ static ChartRows cqfold(ChartPrepper *q, ChartRows in, ChartXform *x)
         ChartCol *c   = in.t->cols + x->fold[i%x->nfold];
         val->num[i] = chartcellnum(c, row);
         if (val->str) val->str[i] = chartcellstr(c, row);
+        if (val->js)  chartjsput(val, i, chartjsval(c, row));
     }
     r.t = t;
     r.n = n;
     return r;
+}
+
+
+// A calculate's field: the expression's value in each row, typed as
+// the loader types a column (charttypeby): numbers, else dates (text,
+// or a temporal field's values as they are), else text, with booleans
+// as the text true and false. Text is kept in perm,
+// since marks show it; the other columns are shared.
+static ChartRows cqcalc(ChartPrepper *q, ChartRows in, ChartXform *x)
+{
+    ChartRows   r   = in;
+    iz          nr  = in.t->nrows;
+    i32         nc  = in.t->ncols;
+    ChartTable *t   = cqalloc<ChartTable>(q, q->scratch, 1);
+    ChartCol   *cs  = cqalloc<ChartCol>(q, q->scratch, nc);
+    ChartVal   *vs  = cqalloc<ChartVal>(q, q->scratch, in.n);
+    f64        *num = cqalloc<f64>(q, q->scratch, nr);
+    Str        *str = cqalloc<Str>(q, q->scratch, nr);
+    if (!cqok(q) || x->as<0 || x->as>=nc) {
+        return r;
+    }
+
+    // The text's trie lives in scratch itself, past every column made
+    // here, so later allocations can't overwrite it.
+    ChartLoader l    = {q->perm, q->scratch, 0, 0, q->why};
+    Arena      *tmp  = q->scratch;
+    Map<Str>   *seen = 0;
+    ChartInfer  inf  = {};
+    for (iz i = 0; i<in.n && cqok(q); i++) {
+        Arena     a  = *tmp;  // the row's temporaries
+        ChartEval ev = {in.t, chartrowat(&in, i), &a, q->why};
+        ChartVal  v  = chartevalx(&ev, x->expr);
+        switch (v.type) {
+        case CV_NUM:
+            if (chartfinite(v.num)) {
+                inf.nonnull++;
+                inf.nums  += !v.time;
+                inf.dates += v.time;  // a time kept: temporal still
+            }
+            break;
+        case CV_STR:
+            chartclassify(&inf, v.str);
+            v.str = chartintern(&l, tmp, &seen, v.str);
+            break;
+        case CV_BOOL:
+            inf.nonnull++;
+            v.str = chartintern(&l, tmp, &seen, v.num!=0 ? Str("true") : Str("false"));
+            break;
+        }
+        vs[i] = v;
+    }
+    if (!cqok(q)) {
+        return r;
+    }
+
+    for (i32 k = 0; k < nc; k++) {
+        cs[k] = in.t->cols[k];
+    }
+    ChartField *f = q->spec->fields + x->as;
+    ChartCol   *c = cs + x->as;
+    *c = {};
+    c->found = 1;
+    c->type  = charttypeby(f, &inf);
+    c->num   = num;
+    c->str   = f->needstr || c->type==CT_NOMINAL ? str : 0;
+    if (f->exprs && !chartjscol(q->scratch, c, nr, 0)) {
+        whyset(q->why, "too much data");
+        return r;
+    }
+    for (iz i = 0; i < nr; i++) {
+        num[i] = chartnan();
+    }
+    for (iz i = 0; i<in.n && cqok(q); i++) {
+        iz       row = chartrowat(&in, i);
+        ChartVal v   = vs[i];
+        Str      s   = {};
+        u8       buf[32];  // a number's text, at most 25 bytes
+        if (c->js) {
+            chartjsput(c, row, v);
+        }
+        switch (v.type) {
+        case CV_NUM:
+            if (!chartfinite(v.num)) {
+                break;  // null
+            }
+            num[row] = v.num;
+            if (c->str) {
+                Buf b = chartstackbuf(buf, countof(buf));
+                printjsnum(&b, v.num);
+                s = chartintern(&l, tmp, &seen, finish(&b));
+            }
+            break;
+        case CV_STR:
+            num[row] = chartcellval(v.str, c->type);
+            s = v.str;
+            break;
+        case CV_BOOL:
+            s = v.str;
+            break;
+        }
+        if (c->str) c->str[row] = s;
+    }
+    *t = *in.t;
+    t->cols = cs;
+    r.t = t;
+    return cqok(q) ? r : ChartRows{};
 }
 
 
@@ -5248,7 +6877,8 @@ static ChartPrep *chartprepare(Arena *perm, Arena scratch, ChartSpec *s, ChartTa
         ChartRows r = {t, 0, t->nrows};
         for (i32 x = 0; x<l->nxforms && cqok(&q); x++) {
             ChartXform *f = l->xforms + x;
-            r = f->kind==CX_FILTER ? cqfilter(&q, r, f->pred) : cqfold(&q, r, f);
+            r = f->kind==CX_FILTER ? cqfilter(&q, r, f->pred) :
+                f->kind==CX_FOLD   ? cqfold(&q, r, f) : cqcalc(&q, r, f);
         }
         if (!cqok(&q)) {
             break;
@@ -5904,11 +7534,13 @@ static void csfit(ChartBuild *b, ChartAx *a, ChartSc *sc, f64 len, f64 per)
     a->kind = sc->kind;
     a->lo   = sc->lo;
     a->hi   = sc->hi;
-    a->grid = sc->def && sc->def->guide.grid!=0;
+    // The grid is the axis's: none when it is hidden (axis null)
+    b32 shown = sc->def && !sc->def->guide.hide;
+    a->grid = shown && sc->def->guide.grid!=0;
     i32 count = (i32)chartclampf(len/per, 2, 50);
 
     if (a->kind==CSK_BAND || a->kind==CSK_POINT) {
-        a->grid   = sc->def && sc->def->guide.grid==1;
+        a->grid   = shown && sc->def->guide.grid==1;
         a->nticks = sc->ncats;
         a->labels = sc->cats;
         a->ticks  = chartalloc<f64>(b->perm, sc->ncats);
@@ -6050,6 +7682,22 @@ static void csthin(ChartBuild *b, ChartAx *a, b32 horiz, f32 *w)
     }
 }
 
+// A layer's opacity, times part's (fill or stroke opacity, -1 for none).
+static f32 chartopacity(ChartPL *pl, f64 part)
+{
+    ChartLayer *l = pl->layer;
+    f64         o = l->mark.opacity;
+    if (l->enc[CC_OPACITY].kind == CD_VALUE) {
+        o = l->enc[CC_OPACITY].lit.num;
+    }
+    if (!(o >= 0)) {
+        i32 t = l->mark.type;
+        o = t==CM_POINT || t==CM_CIRCLE || t==CM_SQUARE ? 0.7 : 1;
+    }
+    o *= part>=0 ? part : 1;
+    return (f32)chartclampf(o, 0, 1);
+}
+
 // A mark's paint: its color channel's, else the mark's color, else the
 // first series' (text: the text's).
 static ChartPaint chartmarkpaint(ChartPrep *p, ChartPL *pl, ChartMk *m)
@@ -6075,15 +7723,16 @@ static ChartPaint chartmarkpaint(ChartPrep *p, ChartPL *pl, ChartMk *m)
         r = chartpaint(CP_RGB);
         r.rgb = l->mark.rgb;
     }
-    f64 o = l->mark.opacity;
-    if (l->enc[CC_OPACITY].kind == CD_VALUE) {
-        o = l->enc[CC_OPACITY].lit.num;
-    }
-    if (!(o >= 0)) {
-        i32 t = l->mark.type;
-        o = t==CM_POINT || t==CM_CIRCLE || t==CM_SQUARE ? 0.7 : 1;
-    }
-    r.opacity = (f32)chartclampf(o, 0, 1);
+    r.opacity = chartopacity(pl, l->mark.fills ? l->mark.fillopacity : l->mark.strokeopacity);
+    return r;
+}
+
+// The paint of a filled mark's outline: its stroke
+static ChartPaint chartstrokepaint(ChartPL *pl)
+{
+    ChartPaint r = chartpaint(CP_RGB);
+    r.rgb     = pl->layer->mark.stroke;
+    r.opacity = chartopacity(pl, pl->layer->mark.strokeopacity);
     return r;
 }
 
@@ -6220,7 +7869,28 @@ static f64 csthick(ChartScn *s, ChartPL *pl, Arena scratch, i32 axis)
 static f64 csmin(f64 a, f64 b) { return a<b ? a : b; }
 static f64 csmax(f64 a, f64 b) { return a>b ? a : b; }
 
-// A rect clipped to the plot, with its hit. 0 when nothing is left.
+static f64 chartsizeof(ChartPL *pl, f64 dflt)
+{
+    ChartLayer *l = pl->layer;
+    f64 v = l->enc[CC_SIZE].kind==CD_VALUE ? l->enc[CC_SIZE].lit.num : l->mark.size;
+    return v>=0 && v<1e6 ? v : dflt;
+}
+
+static f32 chartstrokeof(ChartPL *pl, f64 dflt, f32 u)
+{
+    f64 w = pl->layer->mark.strokewidth;
+    w = w>=0 && w<100 ? w : dflt;
+    return chartf32(w*u);
+}
+
+// The width of a filled mark's outline, 0 for none
+static f32 csoutline(ChartScn *s, ChartPL *pl)
+{
+    return pl->layer->mark.hasstroke ? chartstrokeof(pl, 1, s->u) : 0;
+}
+
+// A rect clipped to the plot, with its outline and hit. 0 when nothing
+// is left.
 static b32 csrect(ChartScn *s, ChartPL *pl, ChartMk *m, f64 x0, f64 y0, f64 x1, f64 y1, Str tip)
 {
     ChartBuild *b = s->b;
@@ -6237,8 +7907,22 @@ static b32 csrect(ChartScn *s, ChartPL *pl, ChartMk *m, f64 x0, f64 y0, f64 x1, 
     it->x1   = chartf32(r);
     it->y1   = chartf32(d);
     it->clip = 1;
+    i32 index = csindex(b, it);
+    f32 w     = csoutline(s, pl);
+    if (w > 0) {
+        // The bar's own edges, which the plot clips: a side past the
+        // plot is far enough out that its stroke is all clipped
+        f64 pad = 2*w + 2*s->u;
+        ChartItem *o = csitem(b, CI_RECT, chartstrokepaint(pl));
+        o->x0     = chartf32(chartclampf(csmin(x0, x1), b->px0-pad, b->px1+pad));
+        o->y0     = chartf32(chartclampf(csmin(y0, y1), b->py0-pad, b->py1+pad));
+        o->x1     = chartf32(chartclampf(csmax(x0, x1), b->px0-pad, b->px1+pad));
+        o->y1     = chartf32(chartclampf(csmax(y0, y1), b->py0-pad, b->py1+pad));
+        o->stroke = w;
+        o->clip   = 1;
+    }
     if (tip.len) {
-        ChartHit *h = cshit(b, CH_BOX, csindex(b, it));
+        ChartHit *h = cshit(b, CH_BOX, index);
         h->x0  = it->x0;
         h->y0  = it->y0;
         h->x1  = it->x1;
@@ -6319,20 +8003,6 @@ static Str cstip(ChartScn *s, ChartPL *pl, ChartMk *m)
     return csdone(b, &t);
 }
 
-static f64 chartsizeof(ChartPL *pl, f64 dflt)
-{
-    ChartLayer *l = pl->layer;
-    f64 v = l->enc[CC_SIZE].kind==CD_VALUE ? l->enc[CC_SIZE].lit.num : l->mark.size;
-    return v>=0 && v<1e6 ? v : dflt;
-}
-
-static f32 chartstrokeof(ChartPL *pl, f64 dflt, f32 u)
-{
-    f64 w = pl->layer->mark.strokewidth;
-    w = w>=0 && w<100 ? w : dflt;
-    return chartf32(w*u);
-}
-
 // Points, circles and squares, and the points on lines.
 static i32 cspoint(ChartScn *s, ChartPL *pl, ChartMk *m, f64 x, f64 y, i32 type, b32 filled, Str tip)
 {
@@ -6340,14 +8010,34 @@ static i32 cspoint(ChartScn *s, ChartPL *pl, ChartMk *m, f64 x, f64 y, i32 type,
     f64         size = chartsizeof(pl, 30);
     i32         kind = type==CM_SQUARE ? CI_SQUARE : CI_CIRCLE;
     ChartPaint  p    = chartmarkpaint(s->p, pl, m);
-    ChartItem  *it   = csitem(b, kind, p);
+    ChartMark  *k    = &pl->layer->mark;
     f64 r = kind==CI_SQUARE ? pdfsqrt(size)/2 : pdfsqrt(size/3.141592653589793);
+    if (!filled && k->hasfill && k->fill>>24) {  // transparent: none
+        ChartPaint f = chartpaint(CP_RGB);
+        f.rgb     = k->fill;
+        f.opacity = chartopacity(pl, k->fillopacity);
+        ChartItem *in = csitem(b, kind, f);  // its inside, under its ring
+        in->x0   = chartf32(x);
+        in->y0   = chartf32(y);
+        in->r1   = chartf32(r*s->u);
+        in->clip = 1;
+    }
+    ChartItem *it = csitem(b, kind, p);
     it->x0     = chartf32(x);
     it->y0     = chartf32(y);
     it->r1     = chartf32(r*s->u);
     it->stroke = filled ? 0 : chartstrokeof(pl, 2, s->u);
     it->clip   = 1;
     i32 index = csindex(b, it);
+    f32 w     = filled ? csoutline(s, pl) : 0;
+    if (w > 0) {
+        ChartItem *o = csitem(b, kind, chartstrokepaint(pl));
+        o->x0     = it->x0;
+        o->y0     = it->y0;
+        o->r1     = it->r1;
+        o->stroke = w;
+        o->clip   = 1;
+    }
     if (tip.len) {
         ChartHit *h = cshit(b, CH_POINT, index);
         h->x0  = it->x0;
@@ -6520,6 +8210,15 @@ static void csseries(ChartScn *s, ChartPL *pl, Arena scratch)
             it->pts  = pts;
             it->npts = (i32)(nt + nb);
             it->clip = 1;
+            f32 w = csoutline(s, pl);
+            if (w > 0) {
+                ChartItem *o = csitem(b, CI_PATH, chartstrokepaint(pl));
+                o->pts    = pts;
+                o->npts   = (i32)(nt + nb);
+                o->closed = 1;
+                o->stroke = w;
+                o->clip   = 1;
+            }
         } else if (!area && n>=2) {
             ChartPt *pts = chartalloc<ChartPt>(b->perm, room);
             if (!pts) {
@@ -6615,9 +8314,17 @@ static void csarcs(ChartScn *s, ChartPL *pl)
         it->a0   = chartf32(m->lo*tau);
         it->a1   = chartf32(m->hi*tau);
         it->clip = 1;
+        i32 index = csindex(b, it);
+        f32 w     = csoutline(s, pl);
+        if (w > 0) {
+            ChartItem *o = csitem(b, CI_ARC, it->paint);
+            *o = *it;
+            o->paint  = chartstrokepaint(pl);
+            o->stroke = w;
+        }
         Str tip = cstip(s, pl, m);
         if (tip.len) {
-            ChartHit *h = cshit(b, CH_ARC, csindex(b, it));
+            ChartHit *h = cshit(b, CH_ARC, index);
             h->x0  = it->x0;
             h->y0  = it->y0;
             h->r0  = it->r0;
@@ -6626,6 +8333,138 @@ static void csarcs(ChartScn *s, ChartPL *pl)
             h->a1  = it->a1;
             h->tip = tip;
         }
+    }
+}
+
+// A text mark's next line: to its lineBreak, or a newline when the text
+// is literal (lines), an array's lines (cplines). A field's newlines are
+// spaces, as a canvas draws them (csoneline).
+static Cut chartcutline(Str s, Str brk, b32 lines)
+{
+    Cut r = {};
+    r.head = s;
+    for (iz i = 0; i < s.len; i++) {
+        iz n = lines && s[i]=='\n' ? 1 : 0;
+        if (!n && brk.len && brk.len<=s.len-i && takehead(cuthead(s, i), brk.len)==brk) {
+            n = brk.len;
+        }
+        if (n) {
+            r.head = takehead(s, i);
+            r.tail = cuthead(s, i + n);
+            r.ok   = 1;
+            break;
+        }
+    }
+    return r;
+}
+
+// A text's count of lines, at most CHART_LINEMAX.
+static i32 chartcountlines(Str s, Str brk, b32 lines)
+{
+    i32 n = 1;
+    for (Cut c = chartcutline(s, brk, lines); c.ok && n<CHART_LINEMAX; n++) {
+        c = chartcutline(c.tail, brk, lines);
+    }
+    return n;
+}
+
+// Whether a text mark's text is literal, its newlines lines
+static b32 chartliteral(ChartPL *pl)
+{
+    return pl->layer->enc[CC_TEXT].kind != CD_FIELD;
+}
+
+// At least the lines of a text mark's text, before csmarktext makes it,
+// for the scene's room.
+static i32 cstextlines(ChartPL *pl, ChartMk *m)
+{
+    ChartLayer *l   = pl->layer;
+    ChartDef   *d   = l->enc + CC_TEXT;
+    Str         brk = l->mark.linebreak;
+    i32         any = brk.len ? (i32)CHART_LINEMAX : 1;  // formatted text
+    if (d->kind == CD_FIELD) {
+        b32 plain = !d->format.len && !d->timeunit && !d->aggregate;
+        return plain && m->s[CC_TEXT].data ? chartcountlines(m->s[CC_TEXT], brk, 0) : any;
+    } else if (d->kind) {
+        return d->lit.str.data ? chartcountlines(d->lit.str, brk, 1) : any;
+    }
+    return chartcountlines(l->mark.text, brk, 1);
+}
+
+// s on one line: its newlines spaces, in perm when it has any.
+static Str csoneline(ChartBuild *b, Str s)
+{
+    if (find(s, "\n") < 0) {
+        return s;
+    }
+    u8 *d = chartalloc<u8>(b->perm, s.len);
+    if (!d) {
+        b->full = 1;
+        return "";
+    }
+    for (iz i = 0; i < s.len; i++) {
+        d[i] = s[i]=='\n' ? ' ' : s[i];
+    }
+    return {d, s.len};
+}
+
+// A text mark's font size in px: fontSize, else its size, else 11, as
+// Vega-Lite's.
+static f64 chartfontsize(ChartPL *pl)
+{
+    ChartLayer *l  = pl->layer;
+    f64         px = l->mark.fontsize>=0 ? l->mark.fontsize : chartsizeof(pl, 11);
+    if (l->enc[CC_SIZE].kind == CD_VALUE) {
+        px = chartsizeof(pl, px);
+    }
+    return chartclampf(px, 4, 200);
+}
+
+// A text mark's lines, at most CHART_LINEMAX (the rest dropped), each
+// cut to its limit, stacked as one block that the baseline places, with
+// one hit for the block.
+static void cstextmark(ChartScn *s, ChartPL *pl, ChartMk *m, f64 x, f64 y)
+{
+    ChartBuild *b     = s->b;
+    ChartMark  *k     = &pl->layer->mark;
+    Str         text  = csmarktext(s, pl, m);
+    i32         al    = k->align>=0 ? k->align : CA_CENTER;
+    i32         bl    = k->baseline>=0 ? k->baseline : CB_MIDDLE;
+    i32         font  = k->bold ? CHART_SMALLBOLD : CHART_SMALL;
+    f32         scale = chartf32(chartfontsize(pl)/11);
+    f64         lh    = b->m->lineh[font]*scale;
+    f64         limit = k->limit>0 ? csmin(k->limit, 1e6)*s->u/scale : 0;
+    ChartPaint  p     = chartmarkpaint(s->p, pl, m);
+
+    b32 lines = chartliteral(pl);
+    i32 n     = chartcountlines(text, k->linebreak, lines);
+    y -= bl==CB_MIDDLE ? (n - 1)*lh/2 : bl==CB_BOTTOM ? (n - 1)*lh : 0;
+
+    i32 first = -1;
+    f64 maxw  = 0;
+    Cut c     = {};
+    c.tail = text;
+    for (i32 i = 0; i < n; i++) {
+        c = chartcutline(c.tail, k->linebreak, lines);
+        Str line = csoneline(b, c.head);
+        line = limit>0 ? cscut(b, font, line, chartf32(limit)) : line;
+        ChartItem *it = cstext(b, p, line, font, x, y + i*lh, al, bl);
+        it->scale = scale==1 ? 0 : scale;
+        it->clip  = 1;
+        first = i ? first : csindex(b, it);
+        maxw  = csmax(maxw, cswidth(b, font, line)*scale);
+    }
+
+    Str tip = cstip(s, pl, m);
+    if (tip.len) {
+        f64 x0 = x - (al==CA_CENTER ? maxw/2 : al==CA_RIGHT ? maxw : 0);
+        f64 y0 = y - (bl==CB_MIDDLE ? lh/2 : bl==CB_BOTTOM ? lh : 0);
+        ChartHit *hit = cshit(b, CH_BOX, first);
+        hit->x0  = chartf32(x0);
+        hit->y0  = chartf32(y0);
+        hit->x1  = chartf32(x0 + maxw);
+        hit->y1  = chartf32(y0 + n*lh);
+        hit->tip = tip;
     }
 }
 
@@ -6725,31 +8564,13 @@ static void csmarks(ChartScn *s, ChartPL *pl, Arena scratch)
                 continue;
             }
             if (type != CM_TEXT) {
-                b32 filled = l->mark.filled>=0 ? l->mark.filled : type!=CM_POINT;
-                i32 shape  = type==CM_POINT && l->mark.square ? CM_SQUARE : type;
-                cspoint(s, pl, m, x, y, shape, filled, cstip(s, pl, m));
+                i32 shape = type==CM_POINT && l->mark.square ? CM_SQUARE : type;
+                cspoint(s, pl, m, x, y, shape, l->mark.fills, cstip(s, pl, m));
                 continue;
             }
-            Str        text = csmarktext(s, pl, m);
-            i32        al   = l->mark.align>=0 ? l->mark.align : CA_CENTER;
-            i32        bl   = l->mark.baseline>=0 ? l->mark.baseline : CB_MIDDLE;
-            ChartItem *it   = cstext(b, chartmarkpaint(s->p, pl, m), text, CHART_SMALL,
-                                     x + chartclampf(l->mark.dx, -1e4, 1e4)*u,
-                                     y + chartclampf(l->mark.dy, -1e4, 1e4)*u, al, bl);
-            it->clip = 1;
-            f32 w  = cswidth(b, CHART_SMALL, text);
-            f32 h  = b->m->lineh[CHART_SMALL];
-            f32 x0 = it->x0 - (al==CA_CENTER ? w/2 : al==CA_RIGHT ? w : 0);
-            f32 y0 = it->y0 - (bl==CB_MIDDLE ? h/2 : bl==CB_BOTTOM ? h : 0);
-            Str tip = cstip(s, pl, m);
-            if (tip.len) {
-                ChartHit *hit = cshit(b, CH_BOX, csindex(b, it));
-                hit->x0  = x0;
-                hit->y0  = y0;
-                hit->x1  = x0 + w;
-                hit->y1  = y0 + h;
-                hit->tip = tip;
-            }
+            x += chartclampf(l->mark.dx, -1e4, 1e4)*u;
+            y += chartclampf(l->mark.dy, -1e4, 1e4)*u;
+            cstextmark(s, pl, m, x, y);
         } break;
 
         case CM_RULE:
@@ -7183,7 +9004,14 @@ static ChartScene chartscene(Arena *perm, Arena scratch, ChartPrep *p, f32 width
     for (i32 k = 0; k < CSC_N; k++) {
         cats += p->sc[k].ncats;
     }
-    b.cap   = 4*p->nmarks + 6*cats + 4096;
+    iz lines = 0;  // text marks' lines past their first
+    for (i32 i = 0; i < p->nlayers; i++) {
+        ChartPL *pl = p->layers + i;
+        for (iz k = 0; pl->layer->mark.type==CM_TEXT && k<pl->n; k++) {
+            lines += cstextlines(pl, pl->mk + k) - 1;
+        }
+    }
+    b.cap   = 4*p->nmarks + 6*cats + lines + 4096;
     b.hcap  = p->nmarks + 1;
     b.items = chartalloc<ChartItem>(perm, b.cap);
     b.hits  = chartalloc<ChartHit>(perm, b.hcap);
@@ -7429,6 +9257,49 @@ static iz chartpick(ChartScene *s, f32 x, f32 y, f32 unit)
     return r;
 }
 
+// A stroked rect's outline as drawn at fb device pixels a unit: each
+// side a filled strip of whole device pixels centered on its edge, as
+// hairlines are drawn, so that it meets bars' snapped edges. When the
+// sides would overlap (a rect no wider or taller than the stroke), one
+// rect over the outline's extent, so that no part is blended twice.
+struct ChartFrame {
+    f32 x0[4], y0[4], x1[4], y1[4];
+    i32 n;
+};
+
+static f32 chartpx(f32 v, f32 fb)  // to a device pixel, as chartui snaps
+{
+    return (f32)(i32)(v*fb + (v>=0 ? 0.5f : -0.5f)) / fb;
+}
+
+static ChartFrame chartframe(f32 x0, f32 y0, f32 x1, f32 y1, f32 w, f32 fb)
+{
+    ChartFrame r = {};
+    f32 t = (f32)(i32)(w*fb + 0.5f);
+    t = (t<1 ? 1 : t) / fb;
+    f32 l = chartpx((x0<x1 ? x0 : x1) - t/2, fb), g = chartpx((x0<x1 ? x1 : x0) - t/2, fb);
+    f32 u = chartpx((y0<y1 ? y0 : y1) - t/2, fb), d = chartpx((y0<y1 ? y1 : y0) - t/2, fb);
+    f32 sides[4][4] = {
+        {l, u,   g+t, u+t},  // top
+        {l, d,   g+t, d+t},  // bottom
+        {l, u+t, l+t, d},    // left
+        {g, u+t, g+t, d},    // right
+    };
+    if (g<=l+t || d<=u+t) {
+        sides[0][3] = d + t;
+        r.n = 1;
+    } else {
+        r.n = 4;
+    }
+    for (i32 i = 0; i < r.n; i++) {
+        r.x0[i] = sides[i][0];
+        r.y0[i] = sides[i][1];
+        r.x1[i] = sides[i][2];
+        r.y1[i] = sides[i][3];
+    }
+    return r;
+}
+
 
 // The scene as text
 
@@ -7511,7 +9382,7 @@ static void printscene(Buf *b, ChartScene *s)
     static Str const kinds[] = {
         "rect", "seg", "path", "fill", "arc", "circle", "square", "text",
     };
-    static Str const fonts[]  = {"small", "text", "bold"};
+    static Str const fonts[]  = {"small", "text", "bold", "smallbold"};
     static Str const aligns[] = {"left", "center", "right"};
     static Str const bases[]  = {"top", "middle", "bottom"};
     print(b, "chart ");
@@ -7567,6 +9438,10 @@ static void printscene(Buf *b, ChartScene *s)
             printscenetext(b, it->text);
             putbyte(b, ' ');
             print(b, fonts[it->font]);
+            if (it->scale>0 && it->scale!=1) {
+                print(b, " x");
+                printscenef(b, it->scale);
+            }
             putbyte(b, ' ');
             print(b, aligns[it->align]);
             putbyte(b, ' ');

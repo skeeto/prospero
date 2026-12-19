@@ -875,12 +875,18 @@ static void test_chartreasons(Test *t)
         {R"({"data": {"values": [1]}, "mark": "bar", "encoding": {"row": {"field": "a"}}})",
          "facets and concatenated views aren't drawn here", 1},
         {R"({"layer": [{"vconcat": []}]})", "facets and concatenated views aren't drawn here", 1},
-        {R"({"data": {"values": [1]}, "mark": "bar", "transform": [{"calculate": "datum.a*2", "as": "b"}]})",
-         "the transform calculate isn't supported", 1},
+        {R"({"data": {"values": [1]}, "mark": "bar", "transform": [{"calculate": "datum.a*2"}]})",
+         "the calculate has no as", 1},
+        {R"({"data": {"values": [1]}, "mark": "bar", "transform": [{"calculate": 2, "as": "b"}]})",
+         "the calculate isn't an expression", 1},
         {R"({"data": {"values": [1]}, "mark": "bar", "transform": [{"as": ["x"], "window": []}]})",
          "the transform window isn't supported", 1},
-        {R"({"data": {"values": [1]}, "mark": "bar", "transform": [{"filter": "datum.a > 2"}]})",
-         "a filter expression isn't supported", 1},
+        {R"({"data": {"values": [1]}, "mark": "bar", "transform": [{"filter": "log(datum.a) > 2"}]})",
+         "the expression function log isn't supported", 1},
+        {R"({"data": {"values": [1]}, "mark": "bar", "transform": [{"filter": {"not": "datum.a >"}}]})",
+         "the expression isn't supported (unexpected end of input at 9)", 1},
+        {R"({"data": {"values": [1]}, "mark": "bar", "transform": [{"filter": {"expr": 1}}]})",
+         "the filter's expr isn't a string", 1},
         {R"({"data": {"values": [1]}, "mark": "bar", "transform": [{"filter": {"field": "a", "gt": {"expr": "x"}}}]})",
          "an expression isn't supported", 1},
         {R"({"data": {"values": [1]}, "mark": "bar", "transform": [{"filter": {"field": "a"}}]})",
@@ -1242,7 +1248,7 @@ static void test_chartdata(Test *t)
 
 
 // Scenes, with text measured as 6 units a code point and lines of 12,
-// 14 and 14 units
+// 14, 14 and 12 units
 
 static f32 chartfixedwidth(void *, i32, Str s)
 {
@@ -1256,6 +1262,7 @@ static ChartMeasure chartfixed()
     m.lineh[0] = 12;
     m.lineh[1] = 14;
     m.lineh[2] = 14;
+    m.lineh[3] = 12;
     return m;
 }
 
@@ -2349,4 +2356,927 @@ static void test_chartedges(Test *t)
         print(&b, "}");
         expect(t, "edge fold as", chartprepstr(&a, finish(&b)), folds[i][1]);
     }
+}
+
+// The lines of a scene that start with prefix
+static Str chartgrep(Arena *a, Str scene, Str prefix)
+{
+    Buf b(a, 256);
+    for (Cut c = cut(scene, '\n'); c.head.len || c.ok; c = cut(c.tail, '\n')) {
+        if (startswith(c.head, prefix)) {
+            print(&b, c.head);
+            putbyte(&b, '\n');
+        }
+        if (!c.ok) {
+            break;
+        }
+    }
+    return finish(&b);
+}
+
+// Marks' style as Vega-Lite draws it: no grid under a hidden axis, fill
+// and stroke both, text's font size, weight, limit and lines.
+static void test_chartmarkstyle(Test *t)
+{
+    Arena a = t->perm;
+
+    // Reported: boxes outlined, bold 17 px labels that overflow them, as
+    // Vega-Lite's do, and no grid since every axis is null
+    Str boxes = R"({"$schema":"https://vega.github.io/schema/vega-lite/v5.json","description":"Two adjacent small boxes whose long text labels overflow and flow into one another","data":{"values":[{"cell":"A","label":"Lorem ipsum dolor sit amet, consectetur","x0":0.48,"x1":1.00,"xc":0.74,"y0":0.30,"y1":0.70,"yc":0.50},{"cell":"B","label":"adipiscing elit, sed do eiusmod tempor","x0":1.00,"x1":1.52,"xc":1.26,"y0":0.30,"y1":0.70,"yc":0.50}]},"width":720,"height":150,"layer":[{"mark":{"type":"rect","fill":"#f2f2f2","stroke":"#666666","strokeWidth":1.5},"encoding":{"x":{"field":"x0","type":"quantitative","scale":{"domain":[0,2]},"axis":null},"x2":{"field":"x1","type":"quantitative","scale":{"domain":[0,2]}},"y":{"field":"y0","type":"quantitative","scale":{"domain":[0,1]},"axis":null},"y2":{"field":"y1","type":"quantitative","scale":{"domain":[0,1]}}}},{"mark":{"type":"text","fontSize":17,"fontWeight":"bold","align":"center","baseline":"middle"},"encoding":{"x":{"field":"xc","type":"quantitative","scale":{"domain":[0,2]},"axis":null},"y":{"field":"yc","type":"quantitative","scale":{"domain":[0,1]},"axis":null},"text":{"field":"label","type":"nominal"},"color":{"field":"cell","type":"nominal","scale":{"domain":["A","B"],"range":["#1f4e9c","#c0392b"]},"legend":null}}}]})";
+    expect(t, "style reported", chartscenestr(&a, boxes, 800),
+           "chart 720x150 plot 0,0 720,150\n"
+           "name \"Two adjacent small boxes whose long text labels overflow and flow into one another\"\n"
+           "rect 172.8,45 360,105 #f2f2f2 clip\n"
+           "rect 172.8,45 360,105 w1.5 #666666 clip\n"
+           "rect 360,45 547.2,105 #f2f2f2 clip\n"
+           "rect 360,45 547.2,105 w1.5 #666666 clip\n"
+           "text 266.4,75 \"Lorem ipsum dolor sit amet, consectetur\" smallbold x1.5 center middle #1f4e9c clip\n"
+           "text 453.6,75 \"adipiscing elit, sed do eiusmod tempor\" smallbold x1.5 center middle #c0392b clip\n"
+           "hit box 172.8,45 360,105 item 0 \"x0: 0.48 | y0: 0.3 | x1: 1 | y1: 0.7\"\n"
+           "hit box 360,45 547.2,105 item 2 \"x0: 1 | y0: 0.3 | x1: 1.52 | y1: 0.7\"\n"
+           "hit box 85.6,65.7 447.2,84.3 item 4 \"xc: 0.74 | yc: 0.5 | cell: A | label: Lorem ipsum dolor sit amet, consectetur\"\n"
+           "hit box 277.4,65.7 629.8,84.3 item 5 \"xc: 1.26 | yc: 0.5 | cell: B | label: adipiscing elit, sed do eiusmod tempor\"\n");
+
+    // A hidden axis has no grid; a shown one's grid is drawn, or not
+    // when the spec says so
+    static Str const grids[][2] = {
+        {R"("x": {"field": "a", "type": "quantitative", "axis": null},
+            "y": {"field": "b", "type": "quantitative"})",
+         "seg 14,58 74,58 w1 rule\n"
+         "seg 14,38 74,38 w1 rule\n"
+         "seg 14,18 74,18 w1 rule\n"
+         "seg 14,18 14,58 w1 dim\n"
+         "seg 9,58 14,58 w1 dim\n"
+         "seg 9,38 14,38 w1 dim\n"
+         "seg 9,18 14,18 w1 dim\n"},
+        {R"("x": {"field": "a", "type": "quantitative", "axis": {"grid": true}},
+            "y": {"field": "b", "type": "quantitative", "axis": {"grid": false}})",
+         "seg 14,18 14,58 w1 rule\n"
+         "seg 44,18 44,58 w1 rule\n"
+         "seg 74,18 74,58 w1 rule\n"
+         "seg 14,58 74,58 w1 dim\n"
+         "seg 14,58 14,63 w1 dim\n"
+         "seg 44,58 44,63 w1 dim\n"
+         "seg 74,58 74,63 w1 dim\n"
+         "seg 14,18 14,58 w1 dim\n"
+         "seg 9,58 14,58 w1 dim\n"
+         "seg 9,38 14,38 w1 dim\n"
+         "seg 9,18 14,18 w1 dim\n"},
+        {R"("x": {"field": "a", "type": "quantitative", "axis": null},
+            "y": {"field": "b", "type": "quantitative", "axis": null})", ""},
+        {R"("x": {"field": "c", "type": "nominal", "axis": {"grid": true}},
+            "y": {"field": "b", "type": "quantitative", "axis": null})",
+         "seg 15,0 15,40 w1 rule\n"
+         "seg 45,0 45,40 w1 rule\n"
+         "seg 0,40 60,40 w1 dim\n"
+         "seg 15,40 15,45 w1 dim\n"
+         "seg 45,40 45,45 w1 dim\n"},
+    };
+    for (i32 i = 0; i < countof(grids); i++) {
+        Buf b(&a, 256);
+        print(&b, R"({"data": {"values": [{"a": 1, "b": 2, "c": "p"}, {"a": 3, "b": 4, "c": "q"}]},
+            "mark": "point", "width": 60, "height": 40, "encoding": {)");
+        print(&b, grids[i][0]);
+        print(&b, "}}");
+        Str scene = chartscenestr(&a, finish(&b), 300);
+        expect(t, "style grid", chartgrep(&a, scene, "seg"), grids[i][1]);
+    }
+
+    // Fill and stroke: a filled mark's fill (over color), outlined by
+    // its stroke; an unfilled mark's stroke (over color)
+    static Str const fills[][2] = {
+        {R"({"type": "bar", "stroke": "red"})",
+         "rect 2,10 38,40 s0 clip\n"
+         "rect 2,10 38,40 w1 #ff0000 clip\n"},
+        {R"({"type": "bar", "color": "red", "fill": "blue", "strokeWidth": 3})",
+         "rect 2,10 38,40 #0000ff clip\n"},
+        {R"({"type": "bar", "color": "red", "stroke": "blue", "strokeWidth": 0})",
+         "rect 2,10 38,40 #ff0000 clip\n"},
+        {R"({"type": "bar", "fill": "red", "stroke": "blue", "fillOpacity": 0.5,
+             "strokeOpacity": 0.25, "opacity": 0.8})",
+         "rect 2,10 38,40 #ff0000@0.4 clip\n"
+         "rect 2,10 38,40 w1 #0000ff@0.2 clip\n"},
+        {R"({"type": "point", "color": "red", "stroke": "blue"})",
+         "circle 20,10 r3.1 w2 #0000ff@0.7 clip\n"},
+        {R"({"type": "point", "color": "red", "fill": "green"})",
+         "circle 20,10 r3.1 #008000@0.7 clip\n"
+         "circle 20,10 r3.1 w2 #ff0000@0.7 clip\n"},
+        {R"({"type": "point", "fill": "green", "stroke": "blue", "strokeWidth": 3})",
+         "circle 20,10 r3.1 #008000@0.7 clip\n"
+         "circle 20,10 r3.1 w3 #0000ff@0.7 clip\n"},
+        {R"({"type": "point", "fill": "white"})",
+         "circle 20,10 r3.1 #ffffff@0.7 clip\n"
+         "circle 20,10 r3.1 w2 s0@0.7 clip\n"},
+        {R"({"type": "point", "fill": "transparent"})",
+         "circle 20,10 r3.1 w2 s0@0.7 clip\n"},
+        {R"({"type": "point", "fill": "white", "fillOpacity": 0.5, "strokeOpacity": 0.2})",
+         "circle 20,10 r3.1 #ffffff@0.3 clip\n"
+         "circle 20,10 r3.1 w2 s0@0.1 clip\n"},
+        {R"({"type": "point", "fill": "green", "filled": false})",
+         "circle 20,10 r3.1 w2 s0@0.7 clip\n"},
+        {R"({"type": "circle", "color": "red", "stroke": "blue", "strokeWidth": 2})",
+         "circle 20,10 r3.1 #ff0000@0.7 clip\n"
+         "circle 20,10 r3.1 w2 #0000ff@0.7 clip\n"},
+        {R"({"type": "square", "filled": false, "color": "red", "stroke": "blue"})",
+         "square 20,10 r2.7 w2 #0000ff@0.7 clip\n"},
+        {R"({"type": "tick", "color": "red", "stroke": "blue", "fill": "green"})",
+         "seg 11,10 29,10 w1 #008000 clip\n"},
+        {R"({"type": "tick", "fill": "red", "fillOpacity": 0.5, "strokeOpacity": 0.1})",
+         "seg 11,10 29,10 w1 #ff0000@0.5 clip\n"},
+        {R"({"type": "tick", "color": "red", "stroke": "blue"})",
+         "seg 11,10 29,10 w1 #ff0000 clip\n"},
+        {R"({"type": "text", "color": "red", "stroke": "blue", "fill": "green"})",
+         "text 20,10 \"t\" small center middle #008000 clip\n"},
+    };
+    for (i32 i = 0; i < countof(fills); i++) {
+        Buf b(&a, 256);
+        print(&b, R"({"data": {"values": [{"k": "a", "v": 3}]}, "width": 40, "height": 40,
+            "encoding": {"x": {"field": "k", "type": "nominal", "axis": null},
+                         "y": {"field": "v", "type": "quantitative", "axis": null},
+                         "text": {"value": "t"}}, "mark": )");
+        print(&b, fills[i][0]);
+        print(&b, "}");
+        Str scene = chartscenestr(&a, finish(&b), 300);
+        Buf r(&a, 256);
+        print(&r, chartgrep(&a, scene, "rect"));
+        print(&r, chartgrep(&a, scene, "circle"));
+        print(&r, chartgrep(&a, scene, "square"));
+        print(&r, chartgrep(&a, scene, "seg"));
+        print(&r, chartgrep(&a, scene, "text"));
+        expect(t, "style fill", finish(&r), fills[i][1]);
+    }
+    Str arcs = R"({"data": {"values": [{"c": "a", "n": 1}, {"c": "b", "n": 3}]}, "height": 40,
+      "mark": {"type": "arc", "stroke": "white"},
+      "encoding": {"theta": {"field": "n", "type": "quantitative"},
+                   "color": {"field": "c", "type": "nominal", "legend": null}}})";
+    expect(t, "style arcs", chartgrep(&a, chartscenestr(&a, arcs, 300), "arc"),
+           "arc 20,20 r0-20 a0-1.6 s0 clip\n"
+           "arc 20,20 r0-20 a0-1.6 w1 #ffffff clip\n"
+           "arc 20,20 r0-20 a1.6-6.3 s1 clip\n"
+           "arc 20,20 r0-20 a1.6-6.3 w1 #ffffff clip\n");
+    Str area = R"({"data": {"values": [{"x": 1, "y": 1}, {"x": 2, "y": 3}]},
+      "width": 40, "height": 40, "mark": {"type": "area", "stroke": "black"},
+      "encoding": {"x": {"field": "x", "type": "quantitative", "axis": null},
+                   "y": {"field": "y", "type": "quantitative", "axis": null}}})";
+    Str areas = chartscenestr(&a, area, 300);
+    expect(t, "style area", chartgrep(&a, areas, "fill"),
+           "fill 4 20,30 40,10 40,40 20,40 s0 clip\n");
+    expect(t, "style area outline", chartgrep(&a, areas, "path"),
+           "path 4 20,30 40,10 40,40 20,40 w1 #000000 clip\n");
+
+    // Text's size: fontSize, else size (mark or channel value), over 11
+    // px, clamped; its weight; its width limit; its lines
+    static Str const texts[][2] = {
+        {R"("mark": {"type": "text", "size": 22})",
+         "text 100,50 \"Lorem ipsum dolor\" small x2 center middle text clip\n"
+         "hit box -2,38 202,62 item 0 \"s: Lorem ipsum dolor\"\n"},
+        {R"("mark": {"type": "text", "size": 22, "fontSize": 5.5})",
+         "text 100,50 \"Lorem ipsum dolor\" small x0.5 center middle text clip\n"
+         "hit box 74.5,47 125.5,53 item 0 \"s: Lorem ipsum dolor\"\n"},
+        {R"("mark": {"type": "text", "fontSize": 1000})",
+         "text 100,50 \"Lorem ipsum dolor\" small x18.2 center middle text clip\n"
+         "hit box -827.3,-59.1 1027.3,159.1 item 0 \"s: Lorem ipsum dolor\"\n"},
+        {R"("mark": {"type": "text", "fontSize": 11, "fontWeight": 700})",
+         "text 100,50 \"Lorem ipsum dolor\" smallbold center middle text clip\n"
+         "hit box 49,44 151,56 item 0 \"s: Lorem ipsum dolor\"\n"},
+        {R"("mark": {"type": "text", "fontWeight": "600"})",
+         "text 100,50 \"Lorem ipsum dolor\" smallbold center middle text clip\n"
+         "hit box 49,44 151,56 item 0 \"s: Lorem ipsum dolor\"\n"},
+        {R"("mark": {"type": "text", "fontWeight": "normal"})",
+         "text 100,50 \"Lorem ipsum dolor\" small center middle text clip\n"
+         "hit box 49,44 151,56 item 0 \"s: Lorem ipsum dolor\"\n"},
+        {R"("mark": {"type": "text", "limit": 40})",
+         "text 100,50 \"Lorem…\" small center middle text clip\n"
+         "hit box 82,44 118,56 item 0 \"s: Lorem ipsum dolor\"\n"},
+        {R"("mark": {"type": "text", "lineBreak": " ", "baseline": "top"})",
+         "text 100,50 \"Lorem\" small center top text clip\n"
+         "text 100,62 \"ipsum\" small center top text clip\n"
+         "text 100,74 \"dolor\" small center top text clip\n"
+         "hit box 85,50 115,86 item 0 \"s: Lorem ipsum dolor\"\n"},
+        {R"("mark": {"type": "text", "lineBreak": "ip", "align": "left"})",
+         "text 100,44 \"Lorem \" small left middle text clip\n"
+         "text 100,56 \"sum dolor\" small left middle text clip\n"
+         "hit box 100,38 154,62 item 0 \"s: Lorem ipsum dolor\"\n"},
+        {R"("mark": {"type": "text", "lineBreak": " ", "baseline": "bottom",
+                     "limit": 20, "fontSize": 22})",
+         "text 100,2 \"…\" small x2 center bottom text clip\n"
+         "text 100,26 \"…\" small x2 center bottom text clip\n"
+         "text 100,50 \"…\" small x2 center bottom text clip\n"
+         "hit box 94,-22 106,50 item 0 \"s: Lorem ipsum dolor\"\n"},
+    };
+    for (i32 i = 0; i < countof(texts); i++) {
+        Buf b(&a, 256);
+        print(&b, R"({"data": {"values": [{"s": "Lorem ipsum dolor"}]}, "width": 200, "height": 100,
+            "encoding": {"text": {"field": "s"}}, )");
+        print(&b, texts[i][0]);
+        print(&b, "}");
+        Str scene = chartscenestr(&a, finish(&b), 300);
+        Buf r(&a, 256);
+        print(&r, chartgrep(&a, scene, "text"));
+        print(&r, chartgrep(&a, scene, "hit"));
+        expect(t, "style text", finish(&r), texts[i][1]);
+    }
+    Str lines = R"({"data": {"values": [{"s": "x"}]}, "mark": "text", "width": 200, "height": 100,
+      "encoding": {"text": {"value": ["one", "three"]}}})";
+    expect(t, "style text array", chartgrep(&a, chartscenestr(&a, lines, 300), "text"),
+           "text 100,44 \"one\" small center middle text clip\n"
+           "text 100,56 \"three\" small center middle text clip\n");
+    // A field's newlines are spaces, its lines only its lineBreak's; a
+    // literal's are lines when an array makes them
+    static Str const breaks[][2] = {
+        {R"("encoding": {"text": {"field": "s"}}, "mark": "text")",
+         "text 100,50 \"a b c\" small center middle text clip\n"},
+        {R"("encoding": {"text": {"field": "s"}}, "mark": {"type": "text", "lineBreak": "c"})",
+         "text 100,44 \"a b \" small center middle text clip\n"
+         "text 100,56 \"\" small center middle text clip\n"},
+        {R"("mark": {"type": "text", "text": "x\ny"})",
+         "text 100,50 \"x y\" small center middle text clip\n"},
+        {R"("mark": {"type": "text", "text": ["x\ny", "z"]})",
+         "text 100,44 \"x y\" small center middle text clip\n"
+         "text 100,56 \"z\" small center middle text clip\n"},
+        {R"("encoding": {"text": {"value": "p\nq"}}, "mark": "text")",
+         "text 100,50 \"p q\" small center middle text clip\n"},
+        {R"("encoding": {"text": {"datum": "p\nq"}}, "mark": "text")",
+         "text 100,50 \"p q\" small center middle text clip\n"},
+        {R"("encoding": {"text": {"value": ["p", "q|r"]}}, "mark": {"type": "text", "lineBreak": "|"})",
+         "text 100,38 \"p\" small center middle text clip\n"
+         "text 100,50 \"q\" small center middle text clip\n"
+         "text 100,62 \"r\" small center middle text clip\n"},
+    };
+    for (i32 i = 0; i < countof(breaks); i++) {
+        Arena tmp = a;
+        Buf   b(&tmp, 256);
+        print(&b, R"({"data": {"values": [{"s": "a\nb\nc"}]}, "width": 200, "height": 100, )");
+        print(&b, breaks[i][0]);
+        print(&b, "}");
+        Str scene = chartscenestr(&tmp, finish(&b), 300);
+        expect(t, "style text breaks", chartgrep(&tmp, scene, "text"), breaks[i][1]);
+    }
+
+    // At most 16 lines a mark, and the scene has room for them all
+    {
+        Arena tmp = a;
+        Buf   one(&tmp, 1<<10);
+        print(&one, R"({"data": {"values": [{"s": ")");
+        for (i32 i = 0; i < 20; i++) print(&one, i ? Str("|l") : Str("l"));
+        print(&one, R"("}]}, "mark": {"type": "text", "lineBreak": "|"},
+            "encoding": {"text": {"field": "s"}}})");
+        Str scene = chartscenestr(&tmp, finish(&one), 300);
+        iz  n     = 0;
+        for (Str g = chartgrep(&tmp, scene, "text"); g.len; g = cut(g, '\n').tail) {
+            n++;
+        }
+        expect(t, "style text 16 lines", n==16 ? Str("16") : Str("not 16"), "16");
+
+        tmp = a;
+        Buf many(&tmp, 1<<17);
+        print(&many, R"({"data": {"values": [)");
+        for (i32 i = 0; i < 1200; i++) {
+            print(&many, i ? Str(",") : Str(""));
+            print(&many, R"({"x": )");
+            print(&many, (i64)i);
+            print(&many, R"(, "s": "ab|ab|ab|ab|ab|ab|ab|ab|ab|ab"})");
+        }
+        print(&many, R"(]}, "mark": {"type": "text", "lineBreak": "|"},
+            "encoding": {"x": {"field": "x", "type": "quantitative"},
+                         "text": {"field": "s"}}})");
+        ChartScene sc    = chartscened(&tmp, finish(&many), 300);
+        iz         texts = 0;
+        for (iz i = 0; i < sc.len; i++) {
+            texts += sc.items[i].kind==CI_TEXT && sc.items[i].clip;
+        }
+        expect(t, "style text room", sc.why.data ? sc.why : texts==12000 ? Str("12000") : Str("short"),
+               "12000");
+    }
+
+    Str sized = R"({"data": {"values": [{"s": "Lorem"}]}, "width": 200, "height": 100,
+      "mark": {"type": "text", "fontWeight": "bolder", "fontSize": 20},
+      "encoding": {"text": {"field": "s"}, "size": {"value": 33}}})";
+    expect(t, "style text size channel", chartgrep(&a, chartscenestr(&a, sized, 300), "text"),
+           "text 100,50 \"Lorem\" smallbold x3 center middle text clip\n");
+}
+
+// Outlines: a hollow point's ring by its color field, a bar clamped at
+// the plot without an edge there, and a thick outline as one rect
+static void test_chartoutlines(Test *t)
+{
+    Arena a = t->perm;
+
+    Str hollow = R"({"data": {"values": [{"k": "a", "v": 1}, {"k": "b", "v": 3}]},
+      "width": 40, "height": 40, "mark": {"type": "point", "fill": "red"},
+      "encoding": {"x": {"field": "k", "type": "nominal", "axis": null},
+                   "y": {"field": "v", "type": "quantitative", "axis": null},
+                   "color": {"field": "k", "type": "nominal"}}})";
+    expect(t, "outline hollow color", chartgrep(&a, chartscenestr(&a, hollow, 300), "circle"),
+           "circle 10,30 r3.1 #ff0000@0.7 clip\n"
+           "circle 10,30 r3.1 w2 s0@0.7 clip\n"
+           "circle 30,10 r3.1 #ff0000@0.7 clip\n"
+           "circle 30,10 r3.1 w2 s1@0.7 clip\n"
+           "circle 61,24 r4 w2 s0\n"
+           "circle 61,40 r4 w2 s1\n");
+
+    Str clamped = R"({"data": {"values": [{"k": "a", "v": 9}]}, "width": 40, "height": 40,
+      "mark": {"type": "bar", "stroke": "black", "strokeWidth": 2},
+      "encoding": {"x": {"field": "k", "type": "nominal", "axis": null},
+                   "y": {"field": "v", "type": "quantitative", "axis": null,
+                         "scale": {"domain": [0, 5]}}}})";
+    expect(t, "outline clamped", chartgrep(&a, chartscenestr(&a, clamped, 300), "rect"),
+           "rect 2,0 38,40 s0 clip\n"
+           "rect 2,-6 38,40 w2 #000000 clip\n");
+
+    // Strips 20 wide on a rect 5 wide: one rect, from 10 left of it to
+    // 10 right; a thin stroke on a wide rect: its four sides
+    static f32 const frames[][6] = {
+        {10, 10, 15, 40, 20, 1},
+        {10, 10, 100, 40, 2, 1},
+        {10, 10, 100, 11, 4, 2},
+    };
+    static Str const want[] = {
+        "0,0 25,50\n",
+        "9,9 101,11\n9,39 101,41\n9,11 11,39\n99,11 101,39\n",
+        "8,8 102,13\n",
+    };
+    for (i32 i = 0; i < countof(frames); i++) {
+        f32 const *v = frames[i];
+        ChartFrame f = chartframe(v[0], v[1], v[2], v[3], v[4], v[5]);
+        Buf        b(&a, 256);
+        for (i32 k = 0; k < f.n; k++) {
+            printscenept(&b, f.x0[k], f.y0[k]);
+            putbyte(&b, ' ');
+            printscenept(&b, f.x1[k], f.y1[k]);
+            putbyte(&b, '\n');
+        }
+        expect(t, "outline frame", finish(&b), want[i]);
+    }
+}
+
+// An expression evaluated with no data, as JavaScript would print it,
+// strings in quotes; or the reason it isn't parsed.
+static Str chartexprstr(Arena *a, Str src)
+{
+    Arena       scratch = carve(a, 1<<16);
+    ChartParser p       = {};
+    p.perm    = a;
+    p.scratch = &scratch;
+    p.fields  = chartalloc<ChartField>(&scratch, CHART_FIELDMAX);
+    ChartExpr *e = chartexpr(&p, src);
+    if (!e) {
+        return whystr(a, &p.why);
+    }
+    ChartTable t  = {};
+    ChartWhy   w  = {};
+    ChartEval  ev = {&t, 0, a, &w};
+    ChartVal   v  = chartevalx(&ev, e);
+    Str        s  = charttostr(&ev, v);
+    Buf        b(a, 64);
+    if (v.type == CV_STR) putbyte(&b, '"');
+    print(&b, s);
+    if (v.type == CV_STR) putbyte(&b, '"');
+    return finish(&b);
+}
+
+// A spec's x values, prepared (with CSV data from csv when given): per
+// layer, the x channel's settled type, then each mark's value (text, a
+// number, an ISO time, or null), layers apart by " | "; or the reason it
+// isn't drawn.
+static Str chartxvalues(Arena *a, Str spec, Str csv = {})
+{
+    Buf         b(a, 1<<12);  // the rest given back
+    Arena       perm    = *a;
+    Arena       scratch = carve(&perm, 1<<22);
+    Str         w       = {};
+    ChartSpec  *s       = chartparse(&perm, scratch, spec, 1, &w);
+    ChartTable *t       = s && csv.data ? chartload(&perm, scratch, s, csv, &w) : 0;
+    ChartPrep  *p       = s && (t || !csv.data) ? chartprepare(&perm, scratch, s, t, &w) : 0;
+    if (!p) {
+        print(&b, w);
+        return finish(&b);
+    }
+    for (i32 k = 0; k < p->nlayers; k++) {
+        ChartPL *pl = p->layers + k;
+        if (k) print(&b, " | ");
+        print(&b, charttypeletters[pl->type[CC_X]]);
+        for (iz i = 0; i < pl->n; i++) {
+            ChartMk *m = pl->mk + i;
+            putbyte(&b, ' ');
+            if (m->s[CC_X].data) {
+                print(&b, m->s[CC_X]);
+            } else if (m->v[CC_X] != m->v[CC_X]) {
+                print(&b, "null");
+            } else if (pl->type[CC_X] == CT_TEMPORAL) {
+                printiso(&b, (i64)m->v[CC_X]);
+            } else {
+                printjsonnum(&b, m->v[CC_X]);
+            }
+        }
+    }
+    return finish(&b);
+}
+
+// A spec with values (or CSV data) and transforms, its field r on x, as
+// chartxvalues gives it.
+static Str chartcalcstr(Arena *a, Str values, Str xforms, Str type = {}, Str csv = {})
+{
+    Buf src(a, 1<<10);
+    print(&src, R"({"data": )");
+    if (csv.data) {
+        print(&src, R"({"url": "d.csv"})");
+    } else {
+        print(&src, R"({"values": )");
+        print(&src, values);
+        putbyte(&src, '}');
+    }
+    print(&src, R"(, "transform": )");
+    print(&src, xforms);
+    print(&src, R"(, "mark": "point", "encoding": {"x": {"field": "r")");
+    if (type.len) {
+        print(&src, R"(, "type": ")");
+        print(&src, type);
+        putbyte(&src, '"');
+    }
+    print(&src, "}}}");
+    return chartxvalues(a, finish(&src), csv);
+}
+
+// Expressions: parsing and its reasons, each operator and function as
+// JavaScript's, filters and calculate
+static void test_chartexpr(Test *t)
+{
+    Arena a = t->perm;
+
+    static Str const cases[][2] = {
+        // Literals
+        {"42", "42"},
+        {" 1.5e3 ", "1500"},
+        {".25", "0.25"},
+        {"5.", "5"},
+        {"1e999", "Infinity"},
+        {"'it\\'s'", "\"it's\""},
+        {"\"a\\tb\\\\\"", "\"a\tb\\\""},
+        {"'\\x41\\u00e9\\u{1F600}\\uD83D\\uDE00'", "\"A\xc3\xa9\xf0\x9f\x98\x80\xf0\x9f\x98\x80\""},
+        {"'\\uD800!'", "\"\xef\xbf\xbd!\""},
+        {"true", "true"},
+        {"null", "null"},
+        {"NaN", "NaN"},
+        {"-Infinity", "-Infinity"},
+        {"PI > 3.14 && PI < 3.15", "true"},
+        {"datum.missing", "undefined"},
+
+        // Arithmetic, as JavaScript's
+        {"1 + 2 * 3", "7"},
+        {"(1 + 2) * 3", "9"},
+        {"10 - 4 - 3", "3"},
+        {"2 * 3 % 4", "2"},
+        {"-2 * -3", "6"},
+        {"+'12' + 1", "13"},
+        {"- -1", "1"},
+        {"1 / 0", "Infinity"},
+        {"-1 / 0", "-Infinity"},
+        {"0 / 0", "NaN"},
+        {"7 % 3", "1"},
+        {"-7 % 3", "-1"},
+        {"7 % -3", "1"},
+        {"5.5 % 2", "1.5"},
+        {"1e22 % 7", "4"},
+        {"5 % 0", "NaN"},
+        {"Infinity % 2", "NaN"},
+        {"5 % Infinity", "5"},
+        {"null + 1", "1"},
+        {"true + true", "2"},
+        {"datum.x + 1", "NaN"},
+        {"1e21 * 1", "1e+21"},
+
+        // Strings
+        {"'a' + 1", "\"a1\""},
+        {"1 + 2 + 'a'", "\"3a\""},
+        {"'a' + 1 + 2", "\"a12\""},
+        {"'n' + null + true", "\"nnulltrue\""},
+        {"'' + 0.1 * 3", "\"0.30000000000000004\""},
+        {"'' + 1e-7", "\"1e-7\""},
+        {"'' + 1e21", "\"1e+21\""},
+
+        // Numbers as JavaScript's toString: the fewest digits that read
+        // back, plain from 1e-6 to 1e21
+        {"'' + 1234567890123456", "\"1234567890123456\""},
+        {"'' + 123456789012345680000", "\"123456789012345680000\""},
+        {"'' + 1 / 3", "\"0.3333333333333333\""},
+        {"'' + 2 / 3", "\"0.6666666666666666\""},
+        {"'' + 0.000001", "\"0.000001\""},
+        {"'' + 0.0000012345", "\"0.0000012345\""},
+        {"'' + 1e20", "\"100000000000000000000\""},
+        {"'' + -1.5e300", "\"-1.5e+300\""},
+        {"'' + 5e-324", "\"5e-324\""},
+        {"'' + 1.7976931348623157e308", "\"1.7976931348623157e+308\""},
+        {"'' + 2.2250738585072014e-308", "\"2.2250738585072014e-308\""},
+        {"'' + 9007199254740993", "\"9007199254740992\""},
+        {"'' + 4.35", "\"4.35\""},
+        {"'' + -0", "\"0\""},
+        {"toString(0.1 + 0.2) === '0.30000000000000004'", "true"},
+        {"0.1 + 0.2", "0.30000000000000004"},
+
+        // Literals: leading zeros aren't, long ones are exact
+        {"0", "0"},
+        {"0.5", "0.5"},
+        {"0e5", "0"},
+        {"007", "the expression isn't supported (a leading zero at 0)"},
+        {"1 + 00.5", "the expression isn't supported (a leading zero at 4)"},
+        {"08", "the expression isn't supported (a leading zero at 0)"},
+        {"1000000000000000000000000000000000000000000000000000000000000.",
+         "1e+60"},
+        {".0000000000000000000000000000000000000000000000000000000000005",
+         "5e-61"},
+        {"0.00000000000000000000000000000000000000000000000000000000000001e63",
+         "10"},
+        {"1e400 == Infinity", "true"},
+
+        // Text as JavaScript's Number reads it
+        {"toNumber('007')", "7"},
+        {"+'00012'", "12"},
+        {"toNumber('0x1f')", "31"},
+        {"+'0X1F'", "31"},
+        {"+'0o17'", "15"},
+        {"+'0b101'", "5"},
+        {"+'0b102'", "NaN"},
+        {"+'-0x10'", "NaN"},
+        {"+'0x'", "NaN"},
+        {"+'1e400'", "Infinity"},
+        {"+'-1e400'", "-Infinity"},
+        {"+'+Infinity'", "Infinity"},
+        {"+'-Infinity'", "-Infinity"},
+        {"+'infinity'", "NaN"},
+        {"+' \\t12\\n'", "12"},
+        {"+'\\u00a0\\u2028 12\\u3000\\ufeff'", "12"},
+        {"+''", "0"},
+        {"+'  '", "0"},
+        {"+'.'", "NaN"},
+        {"+'1.'", "1"},
+        {"+'.5e1'", "5"},
+        {"+'1_0'", "NaN"},
+        {"'007' == 7", "true"},
+        {"+'000000000000000000000000000000000000000000000000000000000000001.5'", "1.5"},
+        {"'5' * '2'", "10"},
+        {"'5' - 2", "3"},
+        {"' 12 ' * 1", "12"},
+        {"'' * 1", "0"},
+        {"'x' * 1", "NaN"},
+
+        // Comparisons
+        {"2 < 10", "true"},
+        {"'2' < '10'", "false"},
+        {"'2' < 10", "true"},
+        {"'abc' <= 'abd'", "true"},
+        {"'b' > 'abc'", "true"},
+        {"3 >= 3", "true"},
+        {"NaN < 1 || NaN >= 1", "false"},
+        {"null < 1", "true"},
+        {"1 == '1'", "true"},
+        {"1 === '1'", "false"},
+        {"1 != '1'", "false"},
+        {"1 !== '1'", "true"},
+        {"null == datum.x", "true"},
+        {"null === datum.x", "false"},
+        {"null == 0", "false"},
+        {"true == 1", "true"},
+        {"'true' == true", "false"},
+        {"NaN == NaN", "false"},
+        {"'a' === 'a'", "true"},
+
+        // Logic: operands, short circuits, truthiness
+        {"0 || 'x'", "\"x\""},
+        {"1 && 'x'", "\"x\""},
+        {"'' && 'x'", "\"\""},
+        {"null || 0", "0"},
+        {"!0", "true"},
+        {"!''", "true"},
+        {"!'0'", "false"},
+        {"!NaN", "true"},
+        {"!!null", "false"},
+        {"1 || 1 / 0", "1"},
+        {"1 > 2 ? 'a' : 'b'", "\"b\""},
+        {"0 ? 1 : 2 ? 3 : 4", "3"},
+        {"1 ? 0 ? 'p' : 'q' : 'r'", "\"q\""},
+        {"1 || 0 && 0", "1"},
+        {"1 + 1 == 2 && 3 > 2", "true"},
+
+        // Functions
+        {"isValid(1)", "true"},
+        {"isValid(NaN)", "false"},
+        {"isValid(null)", "false"},
+        {"isValid(datum.x)", "false"},
+        {"isValid('')", "true"},
+        {"isNumber(NaN)", "true"},
+        {"isNumber('1')", "false"},
+        {"isString('1')", "true"},
+        {"isBoolean(1 < 2)", "true"},
+        {"toNumber('3.5') + 1", "4.5"},
+        {"toNumber('')", "null"},
+        {"toString(12) + 3", "\"123\""},
+        {"toString(null)", "null"},
+        {"toBoolean('false')", "false"},
+        {"toBoolean('x')", "true"},
+        {"abs(-3)", "3"},
+        {"round(2.5)", "3"},
+        {"round(-2.5)", "-2"},
+        {"round(0.49999999999999994)", "0"},
+        {"floor(-1.5)", "-2"},
+        {"ceil(1.2)", "2"},
+        {"sqrt(16)", "4"},
+        {"sqrt(-1)", "NaN"},
+        {"min(3, 1, 2)", "1"},
+        {"max(3, '7', 2)", "7"},
+        {"max()", "-Infinity"},
+        {"min(1, NaN)", "NaN"},
+        {"abs()", "NaN"},
+        {"year('2024-03-05T06:07:08Z')", "2024"},
+        {"month('2024-03-05')", "2"},
+        {"date('2024-03-05')", "5"},
+        {"day('2024-03-05')", "2"},
+        {"hours('2024-03-05T06:07:08Z')", "6"},
+        {"minutes('2024-03-05T06:07:08Z')", "7"},
+        {"utcseconds('2024-03-05T06:07:08Z')", "8"},
+        {"year(0)", "1970"},
+        {"year(-1)", "1969"},
+        {"year('soon')", "NaN"},
+        {"year(1e300)", "NaN"},
+
+        // Reasons
+        {"", "the expression isn't supported (unexpected end of input at 0)"},
+        {"1 +", "the expression isn't supported (unexpected end of input at 3)"},
+        {"1 2", "the expression isn't supported (unexpected character at 2)"},
+        {"a = 1", "the expression name a isn't supported"},
+        {"datum.a = 1", "the expression isn't supported (unexpected character at 8)"},
+        {"log(2)", "the expression function log isn't supported"},
+        {"Math.abs(1)", "the expression name Math isn't supported"},
+        {"'abc'.length", "the expression isn't supported (a member at 5)"},
+        {"abs(1)(2)", "the expression isn't supported (a call at 6)"},
+        {"datum.a.toFixed(2)", "the expression isn't supported (a call at 15)"},
+        {"datum", "the expression isn't supported (datum without a field at 5)"},
+        {"datum[0]", "the expression isn't supported (unexpected character at 6)"},
+        {"/a/.test(datum.x)", "the expression isn't supported (unexpected character at 0)"},
+        {"[1, 2]", "the expression isn't supported (unexpected character at 0)"},
+        {"1 & 2", "the expression isn't supported (unexpected character at 2)"},
+        {"1 ? 2", "the expression isn't supported (unexpected end of input at 5)"},
+        {"(1", "the expression isn't supported (unexpected end of input at 2)"},
+        {"'abc", "the expression isn't supported (unexpected end of input at 4)"},
+        {"'\\x4'", "the expression isn't supported (a bad escape at 1)"},
+        {"0x1f", "the expression isn't supported (unexpected character at 1)"},
+        {"1e", "the expression isn't supported (unexpected character at 1)"},
+        {"max(1,)", "the expression isn't supported (unexpected character at 6)"},
+    };
+    for (i32 i = 0; i < countof(cases); i++) {
+        Arena tmp = a;
+        expect(t, cases[i][0], chartexprstr(&tmp, cases[i][0]), cases[i][1]);
+    }
+
+    // Nesting and length past the limits are reasons, not deep stacks
+    {
+        Buf deep(&a, 1<<12);
+        for (i32 i = 0; i < 70; i++) putbyte(&deep, '(');
+        putbyte(&deep, '1');
+        for (i32 i = 0; i < 70; i++) putbyte(&deep, ')');
+        expect(t, "expr parens", chartexprstr(&a, finish(&deep)), "the expression nests too deeply");
+        Buf nots(&a, 1<<12);
+        for (i32 i = 0; i < 70; i++) putbyte(&nots, '!');
+        putbyte(&nots, '1');
+        expect(t, "expr nots", chartexprstr(&a, finish(&nots)), "the expression nests too deeply");
+        Buf sum(&a, 1<<12);
+        print(&sum, "1");
+        for (i32 i = 0; i < 70; i++) print(&sum, "+1");
+        expect(t, "expr long sum", chartexprstr(&a, finish(&sum)), "71");
+        Buf ok(&a, 1<<12);
+        print(&ok, "1");
+        for (i32 i = 0; i < 60; i++) print(&ok, "+1");
+        expect(t, "expr sum", chartexprstr(&a, finish(&ok)), "61");
+        Buf ternary(&a, 1<<12);
+        for (i32 i = 0; i < 70; i++) print(&ternary, "0 ? 1 : ");
+        print(&ternary, "2");
+        expect(t, "expr ternaries", chartexprstr(&a, finish(&ternary)), "the expression nests too deeply");
+        Buf big(&a, 1<<13);
+        print(&big, "1");
+        for (i32 i = 0; i < 4100; i++) print(&big, " ");
+        expect(t, "expr long", chartexprstr(&a, finish(&big)), "the expression is too long");
+
+        // Chains of one precedence are flat, however long: 64 tests in
+        // an ||, 2000 terms, each kind of operator
+        Buf ors(&a, 1<<12);
+        for (i32 i = 0; i < 64; i++) {
+            print(&ors, i ? Str(" || ") : Str(""));
+            print(&ors, "'z' == '");
+            putbyte(&ors, (u8)('A' + i%26));
+            putbyte(&ors, '\'');
+        }
+        expect(t, "expr or chain", chartexprstr(&a, finish(&ors)), "false");
+        Buf terms(&a, 1<<13);
+        print(&terms, "0");
+        for (i32 i = 0; i < 2000; i++) print(&terms, "+1");
+        expect(t, "expr 2000 terms", chartexprstr(&a, finish(&terms)), "2000");
+        static Str const chains[][2] = {
+            {"1 - 2 + 3 - 4", "-2"},
+            {"2 * 3 / 4 % 1", "0.5"},
+            {"1 < 2 == true", "true"},
+            {"3 > 2 > 1", "false"},
+            {"1 == 1 != false === true", "true"},
+            {"0 || '' || 'x' || 1 / 0", "\"x\""},
+            {"1 && 2 && 0 && 3", "0"},
+            {"1 && 2 || 0 && 3", "2"},
+            {"1 + 2 * 3 - 4 / 2", "5"},
+            {"(1 - 2) - (3 - 4)", "0"},
+            {"1 - (2 - (3 - 4))", "-2"},
+        };
+        for (i32 i = 0; i < countof(chains); i++) {
+            Arena tmp = a;
+            expect(t, chains[i][0], chartexprstr(&tmp, chains[i][0]), chains[i][1]);
+        }
+
+        // Nesting is still limited, inside a chain too
+        Buf deepsum(&a, 1<<12);
+        print(&deepsum, "1 + ");
+        for (i32 i = 0; i < 70; i++) putbyte(&deepsum, '(');
+        putbyte(&deepsum, '1');
+        for (i32 i = 0; i < 70; i++) putbyte(&deepsum, ')');
+        print(&deepsum, " + 1");
+        expect(t, "expr deep in a sum", chartexprstr(&a, finish(&deepsum)),
+               "the expression nests too deeply");
+
+        // A string literal takes its own length in perm, not the rest of
+        // the expression's
+        Buf strs(&a, 1<<13);
+        print(&strs, "min(''");
+        for (i32 i = 0; i < 800; i++) print(&strs, ", ''");
+        print(&strs, ")");
+        Str         src     = finish(&strs);
+        Arena       perm    = a;
+        Arena       scratch = carve(&perm, 1<<16);
+        ChartParser p       = {};
+        p.perm    = &perm;
+        p.scratch = &scratch;
+        p.fields  = chartalloc<ChartField>(&scratch, CHART_FIELDMAX);
+        byte      *before = perm.beg;
+        ChartExpr *e      = chartexpr(&p, src);
+        iz         used   = perm.beg - before;
+        Buf        u(&a, 64);
+        print(&u, e ? Str("parsed ") : whystr(&a, &p.why));
+        print(&u, used<(iz)802*(iz)(sizeof(ChartExpr)+32) ? Str("small") : Str("large"));
+        expect(t, "expr strings perm", finish(&u), "parsed small");
+    }
+
+    // Fields: read as the data has them, nested ones and escaped names
+    Str rows = R"~([{"a": 3, "b": "x", "c": true, "d": {"e": 5}, "f.g": 7, "t": "2024-03-05"},
+                   {"a": 1, "b": "", "c": false, "d": {"e": 6}, "f.g": 8, "t": "2023-12-31"},
+                   {"a": null, "b": "y", "c": null, "d": null}])~";
+    expect(t, "calc number", chartcalcstr(&a, rows, R"~([{"calculate": "datum.a * 2", "as": "r"}])~"),
+           "Q 6 2 0");
+    // Text of a calculated field that a later expression reads: its
+    // JavaScript values are made after the text's trie (a fuzz crash)
+    expect(t, "calc text read", chartcalcstr(&a,
+           R"~([{"a": 1}, {"a": 2}, {"a": 1}, {"a": 3}, {"a": 2}])~",
+           R"~([{"calculate": "datum.a * 2", "as": "r"}, {"filter": "datum.r > 2"}])~",
+           "nominal"),
+           "N 4 6 4");
+    expect(t, "calc string", chartcalcstr(&a, rows, R"~([{"calculate": "datum.b + '!'", "as": "r"}])~"),
+           "N x! ! y!");
+    expect(t, "calc boolean", chartcalcstr(&a, rows, R"~([{"calculate": "datum.c ? 'yes' : 'no'", "as": "r"}])~"),
+           "N yes no no");
+    expect(t, "calc valid", chartcalcstr(&a, rows, R"~([{"calculate": "isValid(datum.a)", "as": "r"}])~"),
+           "N true true false");
+    expect(t, "calc nested", chartcalcstr(&a, rows,
+           R"~([{"calculate": "datum.d.e + datum['d']['e'] + datum['f.g']", "as": "r"}])~"),
+           "Q 17 20 null");
+    expect(t, "calc null", chartcalcstr(&a, rows, R"~([{"calculate": "datum.a", "as": "r"}])~"),
+           "Q 3 1 null");
+    expect(t, "calc year", chartcalcstr(&a, rows, R"~([{"calculate": "year(datum.t)", "as": "r"}])~"),
+           "Q 2024 2023 null");
+    expect(t, "calc year as text", chartcalcstr(&a, rows,
+           R"~([{"calculate": "year(datum.t)", "as": "r"}])~", "nominal"),
+           "N 2024 2023 null");
+    expect(t, "calc year of null", chartcalcstr(&a, rows,
+           R"~([{"calculate": "year(datum.c)", "as": "r"}])~"),
+           "Q 1970 1970 1970");
+    expect(t, "calc dates", chartcalcstr(&a, rows,
+           R"~([{"calculate": "datum.t", "as": "r"}, {"filter": "isValid(datum.r)"}])~"),
+           "T 2024-03-05T00:00:00Z 2023-12-31T00:00:00Z");
+
+    // Transforms in order: a filter after a calculate, a calculate of a
+    // calculate, a fold of one, and a calculate replacing a field it reads
+    expect(t, "calc filter", chartcalcstr(&a, rows,
+           R"~([{"calculate": "datum.a * 10", "as": "r"}, {"filter": "datum.r > 15"}])~"), "Q 30");
+    expect(t, "calc chain", chartcalcstr(&a, rows,
+           R"~([{"calculate": "datum.a + 1", "as": "s"}, {"calculate": "datum.s * datum.s", "as": "r"}])~"),
+           "Q 16 4 1");
+    expect(t, "calc fold", chartcalcstr(&a, rows,
+           R"~([{"calculate": "-datum.a", "as": "n"}, {"fold": ["a", "n"], "as": ["k", "r"]}])~"),
+           "Q 3 -3 1 -1 null 0");
+    expect(t, "calc replace", chartcalcstr(&a, R"~([{"r": 2}, {"r": 5}])~",
+           R"~([{"calculate": "datum.r * datum.r", "as": "r"}])~"), "Q 4 25");
+    expect(t, "calc before filter", chartcalcstr(&a, rows,
+           R"~([{"filter": "datum.a >= 1"}, {"calculate": "'#' + datum.a", "as": "r"}])~"), "N #3 #1");
+
+    // A calculate's field is the data's too: for transforms before it,
+    // for rows a filter drops, and for other layers
+    Str xs = R"~([{"x": 1}, {"x": 2}, {"x": 3}])~";
+    expect(t, "calc as read before", chartcalcstr(&a, xs,
+           R"~([{"calculate": "datum.x + 10", "as": "r"}, {"calculate": "0", "as": "x"}])~"),
+           "Q 11 12 13");
+    expect(t, "calc as filtered before", chartcalcstr(&a, xs,
+           R"~([{"filter": "datum.x > 1"}, {"calculate": "7", "as": "x"},
+               {"calculate": "datum.x", "as": "r"}])~"),
+           "Q 7 7");
+    expect(t, "calc as in a parent", chartxvalues(&a, R"~({"data": {"values": [{"x": 1}, {"x": 2}]},
+      "transform": [{"calculate": "datum.x", "as": "r"}],
+      "layer": [{"mark": "point", "encoding": {"x": {"field": "r"}}},
+                {"mark": "point", "transform": [{"calculate": "5", "as": "x"}],
+                 "encoding": {"x": {"field": "r"}}}]})~"),
+           "Q 1 2 | Q 1 2");
+    expect(t, "calc as in another layer", chartxvalues(&a, R"~({"layer": [
+      {"data": {"values": [{"w": 1}]}, "mark": "point",
+       "transform": [{"calculate": "datum.w * 3", "as": "r"}], "encoding": {"x": {"field": "r"}}},
+      {"data": {"values": [{"r": 8}, {"r": 9}]}, "mark": "point",
+       "encoding": {"x": {"field": "r"}}}]})~"),
+           "Q 3 | Q 8 9");
+
+    // Values as Vega's datum holds them: inline JSON's strings stay
+    // strings (dates, numbers, true), its numbers numbers, whatever the
+    // column's type; a field missing in a row is undefined
+    Str dates = R"~([{"d": "2019-05-01"}, {"d": "2021-05-01"}])~";
+    expect(t, "js date strings", chartcalcstr(&a, dates,
+           R"~([{"filter": "datum.d >= '2020-01-01'"}, {"calculate": "datum.d + '!'", "as": "r"}])~"),
+           "N 2021-05-01!");
+    expect(t, "js date equal", chartcalcstr(&a, dates,
+           R"~([{"filter": "datum.d == '2019-05-01'"}, {"calculate": "'Day ' + datum.d", "as": "r"}])~"),
+           "N Day 2019-05-01");
+    expect(t, "js date copied", chartcalcstr(&a, dates, R"~([{"calculate": "datum.d", "as": "r"}])~"),
+           "T 2019-05-01T00:00:00Z 2021-05-01T00:00:00Z");
+    expect(t, "js numeric strings", chartcalcstr(&a, R"~([{"n": "5"}, {"n": "6"}])~",
+           R"~([{"filter": "datum.n === '5'"}, {"calculate": "datum.n + 1", "as": "r"}])~"),
+           "Q 51");
+    expect(t, "js true strings", chartcalcstr(&a, R"~([{"f": "true"}, {"f": "false"}, {"f": "x"}])~",
+           R"~([{"filter": "datum.f"}, {"calculate": "datum.f === 'true' ? 'T' : datum.f", "as": "r"}])~"),
+           "N T false x");
+    expect(t, "js mixed column", chartcalcstr(&a, R"~([{"a": 3}, {"a": "n/a"}, {"a": 10}])~",
+           R"~([{"calculate": "datum.a + 1", "as": "r"}])~", "nominal"),
+           "N 4 n/a1 11");
+    expect(t, "js mixed strict", chartcalcstr(&a, R"~([{"a": 3}, {"a": "n/a"}, {"a": 10}])~",
+           R"~([{"filter": "datum.a === 10 || datum.a === 3"}, {"calculate": "datum.a", "as": "r"}])~"),
+           "Q 3 10");
+    expect(t, "js booleans", chartcalcstr(&a, R"~([{"b": true}, {"b": false}, {"b": "true"}])~",
+           R"~([{"calculate": "datum.b === true ? 'yes' : 'no'", "as": "r"}])~"),
+           "N yes no no");
+    expect(t, "js undefined", chartcalcstr(&a, R"~([{"a": 1}, {"a": null}, {"b": 2}])~",
+           R"~([{"calculate": "datum.a + 1", "as": "r"}])~"),
+           "Q 2 1 null");
+    expect(t, "js after fold", chartcalcstr(&a, R"~([{"p": "7", "q": 2}])~",
+           R"~([{"fold": ["p", "q"], "as": ["k", "v"]}, {"calculate": "datum.v + 1", "as": "r"}])~",
+           "nominal"),
+           "N 71 3");
+
+    // CSV as vega-loader's auto parse reads it: numbers and booleans
+    // by column, a column of dates as Dates, empty cells null but in a
+    // text column, where they're empty text
+    Str csv = "n,b,d,s,z\n5,true,2024-03-05,007,1\n,false,2023-12-31,,x\n";
+    expect(t, "csv number", chartcalcstr(&a, {}, R"~([{"calculate": "datum.n + 1", "as": "r"}])~", {}, csv),
+           "Q 6 1");
+    expect(t, "csv boolean", chartcalcstr(&a, {},
+           R"~([{"calculate": "datum.b === true ? 'y' : 'n'", "as": "r"}])~", {}, csv),
+           "N y n");
+    expect(t, "csv date", chartcalcstr(&a, {}, R"~([{"calculate": "datum.d", "as": "r"}])~", {}, csv),
+           "T 2024-03-05T00:00:00Z 2023-12-31T00:00:00Z");
+    expect(t, "csv date year", chartcalcstr(&a, {},
+           R"~([{"calculate": "year(datum.d) + isNumber(datum.d)", "as": "r"}])~", {}, csv),
+           "Q 2025 2024");
+    expect(t, "csv text", chartcalcstr(&a, {},
+           R"~([{"calculate": "datum.s + '!' + (datum.s === '007')", "as": "r"}])~", {}, csv),
+           "N 007!true !false");
+    expect(t, "csv mixed", chartcalcstr(&a, {},
+           R"~([{"calculate": "datum.z === '1' ? 'text' : 'other'", "as": "r"}])~", {}, csv),
+           "N text other");
+
+    // Filters by expression, alone and in and, or, not
+    expect(t, "filter expr", chartcalcstr(&a, rows,
+           R"~([{"filter": "datum.a > 1"}, {"calculate": "datum.a", "as": "r"}])~"), "Q 3");
+    expect(t, "filter truthy", chartcalcstr(&a, rows,
+           R"~([{"filter": "datum.b"}, {"calculate": "datum.b", "as": "r"}])~"), "N x y");
+    expect(t, "filter bool", chartcalcstr(&a, rows,
+           R"~([{"filter": "datum.c"}, {"calculate": "datum.b", "as": "r"}])~"), "N x");
+    expect(t, "filter and", chartcalcstr(&a, rows,
+           R"~([{"filter": {"and": ["datum.a >= 1", {"field": "b", "equal": ""}]}},
+               {"calculate": "datum.a", "as": "r"}])~"), "Q 1");
+    expect(t, "filter or", chartcalcstr(&a, rows,
+           R"~([{"filter": {"or": ["datum.a === 3", "!isValid(datum.a)"]}},
+               {"calculate": "datum.b", "as": "r"}])~"), "N x y");
+    expect(t, "filter not", chartcalcstr(&a, rows,
+           R"~([{"filter": {"not": "datum.b == 'x'"}}, {"calculate": "datum.b", "as": "r"}])~"), "N  y");
+    expect(t, "filter expr object", chartcalcstr(&a, rows,
+           R"~([{"filter": {"expr": "year(datum.t) == 2024"}}, {"calculate": "datum.b", "as": "r"}])~"), "N x");
+
+    // A calculated field on an encoding: its type, title and tips
+    Str scene = R"~({"data": {"values": [{"p": 2, "q": 4}, {"p": 3, "q": 1}]},
+      "transform": [{"calculate": "datum.p / datum.q", "as": "ratio"},
+                    {"calculate": "datum.q > 2 ? 'big' : 'small'", "as": "size"}],
+      "mark": "bar", "encoding": {"x": {"field": "size"}, "y": {"field": "ratio"}}})~";
+    Str shown = chartscenestr(&a, scene, 300);
+    expect(t, "calc scene name", chartgrep(&a, shown, "name"),
+           "name \"Bar chart of ratio by size\"\n");
+    expect(t, "calc scene hits", chartgrep(&a, shown, "hit"),
+           "hit box 32.8,251.3 156.1,298 item 7 \"size: big | ratio: 0.5\"\n"
+           "hit box 169.9,18 293.1,298 item 8 \"size: small | ratio: 3\"\n");
 }

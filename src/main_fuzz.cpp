@@ -1524,6 +1524,7 @@ static u64 fuzzscene(Arena perm, Arena scratch, u64 h, ChartSpec *spec, ChartPre
     m.lineh[0] = 12;
     m.lineh[1] = 14;
     m.lineh[2] = 15;
+    m.lineh[3] = 12;
     f32 ch = chartheight(spec, width, unit, &m);
     assert(ch>=0 && fuzzfinite(ch));
 
@@ -1553,6 +1554,14 @@ static u64 fuzzscene(Arena perm, Arena scratch, u64 h, ChartSpec *spec, ChartPre
         fuzzinside(&s, it->x0, it->y0, sl);
         switch (it->kind) {
         case CI_RECT:
+            if (it->stroke > 0) {
+                ChartFrame f = chartframe(it->x0, it->y0, it->x1, it->y1, it->stroke, 2);
+                assert(f.n==1 || f.n==4);
+                for (i32 k = 0; k < f.n; k++) {
+                    assert(f.x0[k]<=f.x1[k] && f.y0[k]<=f.y1[k]);
+                }
+            }
+            // fallthrough
         case CI_SEGMENT:
             fuzzinside(&s, it->x1, it->y1, sl);
             break;
@@ -1572,6 +1581,7 @@ static u64 fuzzscene(Arena perm, Arena scratch, u64 h, ChartSpec *spec, ChartPre
         case CI_TEXT:
             assert(fuzzutf8(it->text));
             assert(it->font>=0 && it->font<CHART_FONTS);
+            assert(it->scale==0 || (it->scale>0 && it->scale<=20));
             assert(it->align>=CA_LEFT && it->align<=CA_RIGHT);
             assert(it->baseline>=CB_TOP && it->baseline<=CB_BOTTOM);
             if (!it->clip) {
