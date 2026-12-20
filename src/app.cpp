@@ -17088,6 +17088,8 @@ enum : i32 {
     CHK_CFGEDITED,    // the editor gone, Settings lists [model text], no error
     CHK_SIDECHAT,     // a side chat of the session the checklist made is
                       // shown, idle, under it, its box the selection quoted
+    CHK_QUOTED,       // the box holds the selection quoted dx times, one
+                      // below another (Quote in reply), the caret after
     CHK_BGBTN,        // the running command's row offers Run in background,
                       // and so does the Session menu
     CHK_BGMOVED,      // that row went to the background as a job, its chip
@@ -17567,6 +17569,7 @@ static Str chknames[] = {
     "Open in editor has the configuration file out in the editor",
     "the configuration file as the editor left it is read again, in Settings",
     "the side chat is shown, idle, under its original, the selection quoted",
+    "the box holds the selection quoted as often as said, the caret under it",
     "the running command's row offers Run in background",
     "Cmd+B moved the command to the background as a job, and the agent went on",
     "the task rows at work show their clock and their subagents' progress",
@@ -18664,6 +18667,33 @@ static DriveOp m3ops[] = {
     {OP_DOWN, 0, 0, 0, 60, ""},
     {OP_UP, 0, 0, 0, 800, ""},
     {OP_CHECK, CHK_COPIED, 0, 0, 0, ""},
+    // Quote in reply (#161), from the same menu: the selection quoted at
+    // the end of the box, the caret under it to write; again, the second
+    // below the first. Then the box emptied for what follows
+    {OP_MOVE, T_TRANSCRIPT, 0, 0, 100, ""},
+    {OP_RDOWN, 0, 0, 0, 60, ""},
+    {OP_RUP, 0, 0, 0, 500, ""},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "Quote in reply"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_QUOTED, 1, 0, 0, ""},
+    {OP_MOVE, T_TRANSCRIPT, 0, 0, 100, ""},
+    {OP_RDOWN, 0, 0, 0, 60, ""},
+    {OP_RUP, 0, 0, 0, 500, ""},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "Quote in reply"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_QUOTED, 2, 0, 0, ""},
+    {OP_SHOT, 0, 0, 0, 300, "1-quote"},
+    CMDKEY(GKEY_A, 100),
+    {OP_KEYDOWN, 0, GKEY_BACKSPACE, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_BACKSPACE, 0, 300, ""},
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, ""},
+    // Away from the box, whose caret would blink through the frame
+    // counts that follow
+    {OP_MOVE, T_EMPTY, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
     // Reasoning as [ui] thinking says, changed as a setting would be,
     // for the session already open. Folded, one line whose count goes
     // up as it streams, its clock drawn once a second through a pause
@@ -33507,6 +33537,21 @@ static b32 drivecheck(Gui *g, i32 chk)
         return under && sessside(s)==m->sid && !s->view->busy && m->view->busy &&
                startswith(quote, "> ") && draftstr(s)==quote &&
                endswith(sesstitle(s), "(side chat)");
+    }
+    case CHK_QUOTED: {
+        GuiSession *s = g->sess;
+        if (!s || !s->view) {
+            return 0;
+        }
+        Arena a     = g->frame;
+        Str   quote = sidequote(&a, copysel(s->view, &a, COPY_MARKDOWN));
+        Str   want  = {};
+        for (i32 i = 0; i < (i32)g->ops[g->drivepc-1].dx; i++) {
+            want = quotejoin(&a, want, quote);
+        }
+        ImGuiInputTextState *st = ImGui::GetInputTextState(s->draftid);
+        return startswith(quote, "> ") && draftstr(s)==want &&
+               g->promptactive && st && st->GetCursorPos()==want.len;
     }
     case CHK_BGBTN: {
         ViewMsg *m = lastof(v, VIEW_TOOL);

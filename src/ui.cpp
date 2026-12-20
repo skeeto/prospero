@@ -6199,6 +6199,37 @@ static void sideitem(Gui *g, Arena scratch, View *v, b32 sep)
     }
 }
 
+// The transcript's menu's quote: the selection quoted (sidequote) at the
+// end of this session's draft, a blank line apart from what it has
+// (quotejoin), the box ready under it to write a reply. Again, another
+// quote goes below, for a reply point by point (#161).
+static void quoteitem(Gui *g, Arena scratch, View *v)
+{
+    GuiSession *s   = g->sess;
+    Arena       a   = scratch;
+    Str         why = !s                              ? Str("Open a session first") :
+                      selempty(&v->sel)               ? Str("Select text to quote") :
+                      g->edsess==s && !g->edplan      ? Str("The draft is open in the editor: close it first") :
+                      Str{};
+    if (!menutip(g, &a, "Quote in reply", why,
+                 "Put the selection, quoted, at the end of the box, to write a reply under", 0)) {
+        return;
+    }
+    Str quote = sidequote(&a, copysel(v, &a, COPY_MARKDOWN));
+    if (!quote.len) {
+        return;  // only blank lines selected
+    }
+    Str draft = quotejoin(&a, draftstr(s), quote);
+    if (draft.len > DRAFT_MAX) {
+        setnote(g, s, "The selection is too long to quote in the box: copy it instead", 1);
+        return;
+    }
+    histadopt(s);  // a recalled draft is kept, with its chips
+    setdraft(g, s, draft);
+    g->promptfocus = 1;
+    g->promptend   = 1;  // under the quote, to write
+}
+
 // Messages sent to the turn at work that wait to be taken in: a tail
 // below the last message, of dim user bubbles, oldest first, each with
 // a Withdraw that puts it back in the draft (guiunqueue), unless it was
@@ -7144,6 +7175,7 @@ static void drawtranscript(Gui *g)
             }
             itemnamed(g, "text copy latex");
         }
+        quoteitem(g, g->frame, v);
         // A right-click inside a code block: Run, if its Run button
         // runs it, and a chart's shown as source, its chart again
         Arena     t  = g->frame;

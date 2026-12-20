@@ -171,6 +171,24 @@ static Str sidequote(Arena *a, Str text)
     return finish(&b);
 }
 
+// A draft with a quote (sidequote) added at its end, a blank line apart
+// from what is there, so that quotes and replies build up in turn.
+static Str quotejoin(Arena *a, Str draft, Str quote)
+{
+    if (!draft.len) {
+        return quote;
+    }
+    iz nl = 0;  // newlines the draft ends with
+    for (; nl<2 && nl<draft.len && draft[draft.len-1-nl]=='\n'; nl++) {}
+    Buf b(a, draft.len + 2 + quote.len);
+    print(&b, draft);
+    for (; nl < 2; nl++) {
+        putbyte(&b, '\n');
+    }
+    print(&b, quote);
+    return finish(&b);
+}
+
 // The part of the box the slash popup completes: from its start to the
 // caret, while that is a slash and one word, else empty. Text after the
 // caret is not part of it, so a slash typed in front of a draft offers

@@ -126,6 +126,13 @@ static void test_compose(Test *t)
     expect(t, "side.quote", sidequote(&a, "one\n\ntwo\n"), "> one\n>\n> two\n\n");
     expect(t, "side.crlf", sidequote(&a, "a\r\nb"), "> a\n> b\n\n");
     expect(t, "side.empty", sidequote(&a, "\n"), "");
+
+    // A quote added to the box's draft, a blank line apart
+    expect(t, "quote.alone", quotejoin(&a, "", "> a\n\n"), "> a\n\n");
+    expect(t, "quote.after", quotejoin(&a, "hi", "> a\n\n"), "hi\n\n> a\n\n");
+    expect(t, "quote.afternl", quotejoin(&a, "hi\n", "> a\n\n"), "hi\n\n> a\n\n");
+    expect(t, "quote.again", quotejoin(&a, "> a\n\n", "> b\n\n"), "> a\n\n> b\n\n");
+    expect(t, "quote.manynl", quotejoin(&a, "hi\n\n\n", "> a\n\n"), "hi\n\n\n> a\n\n");
     expect(t, "slash.empty", slashstr(&a, ""), "text|");
 
     // Completion while the first word is typed
