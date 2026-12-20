@@ -746,17 +746,19 @@ static void pluglogf(Plugin *p, i32 level, Str a, Str b = {}, Str c = {}, Str d 
 
 // Imports
 
+// A guest's pointer, of 32 or 64 bits (an i32's slot has its upper bits
+// zero), and a length of 32 bits, as host memory, else a trap.
 static u8 *plugguest(swashm_Call *c, u64 ptr, u64 len, i32 *trap)
 {
     swashm_Memory *m   = c->caller ? swashm_memoryof(c->caller, 0) : 0;
     swashm_Str     mem = m ? swashm_membytes(m) : swashm_Str{};
-    u32 at = (u32)ptr;
-    i32 n  = (i32)(u32)len;
-    if (n<0 || (iz)at>mem.len || n>mem.len-(iz)at) {
+    u64 size = (u64)mem.len;
+    i32 n    = (i32)(u32)len;
+    if (n<0 || ptr>size || (u64)n>size-ptr) {
         *trap = swashm_trap(c, swashm_str("prospero: a pointer and length outside memory"));
         return 0;
     }
-    return mem.data + at;  // a null memory only with n and at 0
+    return mem.data + ptr;  // a null memory only with n and ptr 0
 }
 
 // Copy a result out whole or not at all: its full length.
@@ -3105,37 +3107,38 @@ struct PlugAbi {
 enum : swashm_Type {
     PI = SWASHM_I32,
     PL = SWASHM_I64,
+    PP = 1,           // a pointer: i32, or i64 in a 64-bit memory (wasm64)
 };
 
 static PlugAbi plugabi[] = {
-    {"input",           {PI,PI},          2, PI, plug_input},
-    {"body",            {PI,PI},          2, PI, plug_body},
-    {"reply",           {PI,PI},          2, PI, plug_reply},
-    {"display",         {PI,PI},          2, PI, plug_display},
-    {"reply_body",      {PI,PI},          2, PI, plug_replybody},
-    {"log",             {PI,PI,PI},       3, 0,  plug_log},
-    {"json_text",       {PI,PI,PI,PI,PI,PI}, 6, PI, plug_jsontext},
-    {"json_raw",        {PI,PI,PI,PI,PI,PI}, 6, PI, plug_jsonraw},
+    {"input",           {PP,PI},          2, PI, plug_input},
+    {"body",            {PP,PI},          2, PI, plug_body},
+    {"reply",           {PP,PI},          2, PI, plug_reply},
+    {"display",         {PP,PI},          2, PI, plug_display},
+    {"reply_body",      {PP,PI},          2, PI, plug_replybody},
+    {"log",             {PI,PP,PI},       3, 0,  plug_log},
+    {"json_text",       {PP,PI,PP,PI,PP,PI}, 6, PI, plug_jsontext},
+    {"json_raw",        {PP,PI,PP,PI,PP,PI}, 6, PI, plug_jsonraw},
     {"time",            {},               0, PL, plug_time},
-    {"random",          {PI,PI},          2, 0,  plug_random},
+    {"random",          {PP,PI},          2, 0,  plug_random},
     {"sleep",           {PI},             1, PI, plug_sleep},
-    {"fs_read",         {PI,PI,PL,PI,PI}, 5, PI, plug_fsread},
-    {"fs_write",        {PI,PI,PI,PI,PI}, 5, PI, plug_fswrite},
-    {"fs_stat",         {PI,PI,PI},       3, PI, plug_fsstat},
-    {"fs_list",         {PI,PI,PI,PI},    4, PI, plug_fslist},
-    {"fs_mkdir",        {PI,PI},          2, PI, plug_fsmkdir},
-    {"fs_remove",       {PI,PI},          2, PI, plug_fsremove},
-    {"http_open",       {PI,PI,PI,PI},    4, PI, plug_httpopen},
-    {"http_head",       {PI,PI,PI},       3, PI, plug_httphead},
-    {"http_read",       {PI,PI,PI},       3, PI, plug_httpread},
+    {"fs_read",         {PP,PI,PL,PP,PI}, 5, PI, plug_fsread},
+    {"fs_write",        {PP,PI,PP,PI,PI}, 5, PI, plug_fswrite},
+    {"fs_stat",         {PP,PI,PP},       3, PI, plug_fsstat},
+    {"fs_list",         {PP,PI,PP,PI},    4, PI, plug_fslist},
+    {"fs_mkdir",        {PP,PI},          2, PI, plug_fsmkdir},
+    {"fs_remove",       {PP,PI},          2, PI, plug_fsremove},
+    {"http_open",       {PP,PI,PP,PI},    4, PI, plug_httpopen},
+    {"http_head",       {PI,PP,PI},       3, PI, plug_httphead},
+    {"http_read",       {PI,PP,PI},       3, PI, plug_httpread},
     {"http_close",      {PI},             1, 0,  plug_httpclose},
-    {"agent_fs_read",   {PI,PI,PL,PI,PI}, 5, PI, plug_agentfsread},
-    {"agent_fs_write",  {PI,PI,PI,PI,PI}, 5, PI, plug_agentfswrite},
-    {"agent_fs_stat",   {PI,PI,PI},       3, PI, plug_agentfsstat},
-    {"agent_fs_list",   {PI,PI,PI,PI},    4, PI, plug_agentfslist},
-    {"agent_http_open", {PI,PI,PI,PI},    4, PI, plug_agenthttpopen},
-    {"notify",          {PI,PI,PI,PI,PI}, 5, PI, plug_notify},
-    {"job_read",        {PI,PI,PL,PL,PI,PI}, 6, PI, plug_jobread},
+    {"agent_fs_read",   {PP,PI,PL,PP,PI}, 5, PI, plug_agentfsread},
+    {"agent_fs_write",  {PP,PI,PP,PI,PI}, 5, PI, plug_agentfswrite},
+    {"agent_fs_stat",   {PP,PI,PP},       3, PI, plug_agentfsstat},
+    {"agent_fs_list",   {PP,PI,PP,PI},    4, PI, plug_agentfslist},
+    {"agent_http_open", {PP,PI,PP,PI},    4, PI, plug_agenthttpopen},
+    {"notify",          {PP,PI,PP,PI,PI}, 5, PI, plug_notify},
+    {"job_read",        {PP,PI,PL,PL,PP,PI}, 6, PI, plug_jobread},
 };
 
 // WASI preview 1's, all of them, as wasi_snapshot_preview1 has them.
@@ -3191,7 +3194,7 @@ static PlugAbi plugwasi[] = {
 // Emscripten's, from env, which its libc leaves for JavaScript where
 // WASI has nothing. Its syscalls, __syscall_*, are linked by plugsyscall.
 static PlugAbi plugemsc[] = {
-    {"emscripten_notify_memory_growth", {PI}, 1, 0, emsc_none},
+    {"emscripten_notify_memory_growth", {PP}, 1, 0, emsc_none},  // size_t, unused
 };
 
 // The import that a module's import names, null for none.
@@ -3293,11 +3296,39 @@ static b32 plugsig(swashm_Signature s, swashm_Type *params, i32 n, swashm_Type r
         return 0;
     }
     for (i32 i = 0; i < n; i++) {
-        if (s.params[i] != params[i]) {
+        b32 ptr = params[i]==PP && (s.params[i]==PI || s.params[i]==PL);
+        if (!ptr && s.params[i]!=params[i]) {
             return 0;
         }
     }
     return 1;
+}
+
+// Whether a module's memory has 64-bit addresses (wasm64), as its
+// exported memory says.
+static b32 plugmem64(swashm_Module *m)
+{
+    for (iz i = 0; i < swashm_exportcount(m); i++) {
+        swashm_Port port = swashm_exportinfo(m, i);
+        if (port.type.kind == SWASHM_EXTERN_MEMORY) {
+            return port.type.flags & SWASHM_ADDR64;
+        }
+    }
+    return 0;
+}
+
+// Why an import's type is wrong, from a 64-bit build: pointers may be
+// i64, but sizes are i32, and WASI here is wasm32's.
+static Str plugwrongtype(Str mod, b32 mem64)
+{
+    if (!mem64) {
+        return " with the wrong type";
+    } else if (mod == "prospero") {
+        return " with the wrong type: in wasm64 its pointers are i64, but its sizes "
+               "are still i32 (int), as prospero.h declares them";
+    }
+    return " with the wrong type: Prospero's WASI is wasm32's, with 32-bit pointers "
+           "and sizes, so build for wasm32-wasip1";
 }
 
 
@@ -3523,7 +3554,7 @@ static b32 plugload(Plugin *p, Arena scratch)
         } else if (port.type.kind!=SWASHM_EXTERN_FUNC ||
                 !plugsig(port.type.sig, a->params, a->nparams, a->result)) {
             plugfail(p, concat(&scratch, concat(&scratch, "it imports ", what),
-                               " with the wrong type"));
+                               plugwrongtype(mod, plugmem64(p->module))));
             plugdrop(p);
             return 0;
         } else if (!a->fn) {
@@ -4521,10 +4552,12 @@ static PlugRun plugstart(PlugSlot *s, Arena *scratch, i64 now)
     }
     Slice<swashm_Extern> imps = {};
     for (iz i = 0; i < p->nimports; i++) {
-        PlugAbi         *a  = p->abi[i];
-        swashm_Type      rt = a->result;
-        swashm_FuncType *ft = swashm_newfunctype(s->inst->store, a->params,
-                                                 a->nparams, &rt, rt ? 1 : 0);
+        // Of the module's own type, which plugsig matched to the ABI's:
+        // its pointers i32 or i64 as it has them
+        PlugAbi          *a   = p->abi[i];
+        swashm_Signature  sig = swashm_importinfo(p->module, i).type.sig;
+        swashm_FuncType  *ft  = swashm_newfunctype(s->inst->store, sig.params, sig.nparams,
+                                                   sig.results, sig.nresults);
         swashm_Extern    x  = {};
         x.kind    = SWASHM_EXTERN_FUNC;
         x.as.func = ft ? swashm_newfunc(s->inst->store, ft, a->fn, s) : 0;

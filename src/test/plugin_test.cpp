@@ -59,9 +59,41 @@ static u8 pt_brave[] = {
 static u8 pt_testagent[] = {
     #embed "../../tests/plugins/testagent.wasm"
 };
+static u8 pt_testplug64[] = {
+    #embed "../../tests/plugins/testplug64.wasm"
+};
+static u8 pt_testtool64[] = {
+    #embed "../../tests/plugins/testtool64.wasm"
+};
+static u8 pt_testagent64[] = {
+    #embed "../../tests/plugins/testagent64.wasm"
+};
+static u8 pt_imports[] = {
+    #embed "../../tests/plugins/imports.wasm"
+};
+static u8 pt_imports64[] = {
+    #embed "../../tests/plugins/imports64.wasm"
+};
+static u8 pt_wrongsig64[] = {
+    #embed "../../tests/plugins/refused-wrongsig64.wasm"
+};
+static u8 pt_wasi64[] = {
+    #embed "../../tests/plugins/refused-wasi64.wasm"
+};
+static u8 pt_emsc64[] = {
+    #embed "../../tests/plugins/refused-emsc64.wasm"
+};
+static u8 pt_ptr64[] = {
+    #embed "../../tests/plugins/refused-ptr64.wasm"
+};
 #ifdef __clang__
 #  pragma clang diagnostic pop
 #endif
+
+// The test plugins of the pass under way: wasm32's, then wasm64's
+static Str ptplug;
+static Str pttoolmod;
+static Str ptagentmod;
 
 static Str ptptr(Arena *a, Str doc, Str ptr)
 {
@@ -229,7 +261,7 @@ static void testplugunits(Test *t)
 static Plugin *pttool(Os *os, Arena *a, Arena scratch, PlugNet *net, Str mode, Str token,
                       Str wasm = {})
 {
-    wasm = wasm.len ? wasm : Str{pt_testtool, countof(pt_testtool)};
+    wasm = wasm.len ? wasm : pttoolmod;
     os_write(os, scratch, "/p/x.wasm", wasm);
     Plugin  *p = plugnew(os, "x");
     Str      names[]  = {"token"};
@@ -341,8 +373,8 @@ static void testplugfetching(Test *t)
     Arena  perm = t->perm;  // none of it kept past these tests
     Arena *a    = &perm;
     Arena  x    = carve(a, 4<<20);
-    Str    plug = {pt_testplug, countof(pt_testplug)};
-    Str    tool = {pt_testtool, countof(pt_testtool)};
+    Str    plug = ptplug;
+    Str    tool = pttoolmod;
     Str    in   = ptjudge(a, "shell", "{\"command\":\"ls\"}", "/w");
 
     {
@@ -442,7 +474,7 @@ static void testplugrelay(Test *t)
     Arena  perm = t->perm;
     Arena *a    = &perm;
     Arena  x    = carve(a, 4<<20);
-    Str    tool = {pt_testtool, countof(pt_testtool)};
+    Str    tool = pttoolmod;
     Str    args = "{\"url\":\"https://api.example.com/v1\",\"method\":\"POST\","
                   "\"body\":\"hello\",\"header\":\"Bearer {{token}}\"}";
     for (i32 net = 1; net >= 0; net--) {
@@ -837,8 +869,8 @@ static void testplugagent(Test *t)
     Arena  perm = t->perm;  // none of it kept past these tests
     Arena *a    = &perm;
     Arena  x    = carve(a, 4<<20);  // scratch, apart from results in a
-    Str    ta   = {pt_testagent, countof(pt_testagent)};
-    Str    tp   = {pt_testplug, countof(pt_testplug)};
+    Str    ta   = ptagentmod;
+    Str    tp   = ptplug;
 
     // A tool's read waits for the engine, which takes it once; answered,
     // the call goes on with as much as its room holds. The status says
@@ -1223,7 +1255,7 @@ static void testplugwasi(Test *t)
     }
 }
 
-static void test_plugin(Test *t)
+static void testplugpass(Test *t)
 {
     testplugunits(t);
     testplugtools(t);
@@ -1354,7 +1386,7 @@ static void test_plugin(Test *t)
     // The verdicts
     {
         Os    *os    = ptos;
-        Str    wasm  = {pt_testplug, countof(pt_testplug)};
+        Str    wasm  = ptplug;
         Str    modes[] = {"pass", "allow", "deny", "ask"};
         Str    want[]  = {"", "testplug allows shell", "testplug refuses shell",
                           "testplug asks about shell"};
@@ -1386,7 +1418,7 @@ static void test_plugin(Test *t)
     // init declining fails the plugin, and its jobs ask
     {
         Os     *os   = ptos;
-        Plugin *p    = ptload(os, x, {pt_testplug, countof(pt_testplug)},
+        Plugin *p    = ptload(os, x, ptplug,
                               "{\"mode\":\"initfail\"}");
         PtSeen  seen = {a};
         plugsubmit(p, PJ_JUDGE, ptjudge(a, "read", "{}", "/w"), 0, "s1", 1);
@@ -1403,7 +1435,7 @@ static void test_plugin(Test *t)
     // Calls run in slices, within their budget; out of it, they fail
     {
         Os     *os   = ptos;
-        Plugin *p    = ptload(os, x, {pt_testplug, countof(pt_testplug)},
+        Plugin *p    = ptload(os, x, ptplug,
                               "{\"mode\":\"slow\",\"loops\":\"2000000\"}", 50000000);
         PtSeen  seen = {a};
         ptrun(p, x, &seen);
@@ -1415,7 +1447,7 @@ static void test_plugin(Test *t)
         expect(t, "slow.counted", istr(a, p->judged), "1");
         plugfree(p);
 
-        p = ptload(os, x, {pt_testplug, countof(pt_testplug)}, "{\"mode\":\"spin\"}", 3000000);
+        p = ptload(os, x, ptplug, "{\"mode\":\"spin\"}", 3000000);
         ptrun(p, x, &seen);
         plugsubmit(p, PJ_JUDGE, ptjudge(a, "read", "{}", "/w"), 0, "s1", 2);
         steps = ptrun(p, x, &seen);
@@ -1447,7 +1479,7 @@ static void test_plugin(Test *t)
     // A trap fails the call, with a backtrace in the log
     {
         Os     *os   = ptos;
-        Plugin *p    = ptload(os, x, {pt_testplug, countof(pt_testplug)},
+        Plugin *p    = ptload(os, x, ptplug,
                               "{\"mode\":\"trap\"}");
         PtSeen  seen = {a};
         plugsubmit(p, PJ_JUDGE, ptjudge(a, "read", "{}", "/w"), 0, "s1", 1);
@@ -1462,7 +1494,7 @@ static void test_plugin(Test *t)
     // left, and one that waited too long
     {
         Os     *os   = ptos;
-        Plugin *p    = ptload(os, x, {pt_testplug, countof(pt_testplug)},
+        Plugin *p    = ptload(os, x, ptplug,
                               "{\"mode\":\"slow\",\"loops\":\"100000000000\"}",
                               (i64)1 << 40);
         PtSeen  seen = {a};
@@ -1542,7 +1574,7 @@ static void test_plugin(Test *t)
     // failing, they are dropped, and it goes on, its problem saying so
     {
         Os     *os   = ptos;
-        Plugin *p    = ptload(os, x, {pt_testplug, countof(pt_testplug)},
+        Plugin *p    = ptload(os, x, ptplug,
                               "{\"mode\":\"deny\"}");
         PtSeen  seen = {a};
         ptrun(p, x, &seen);
@@ -1608,7 +1640,7 @@ static void test_plugin(Test *t)
     // Sleeping: a call waits, its plugin due when it wakes, and goes on
     {
         Os     *os   = newos(a, 1<<20);
-        Plugin *p    = ptload(os, x, {pt_testplug, countof(pt_testplug)},
+        Plugin *p    = ptload(os, x, ptplug,
                               "{\"mode\":\"sleep\"}");
         PtSeen  seen = {a};
         i64     now  = os_ticks(os);
@@ -1642,7 +1674,7 @@ static void test_plugin(Test *t)
     // asks about its call
     {
         Os     *os   = newos(a, 1<<20);
-        Plugin *p    = ptload(os, x, {pt_testplug, countof(pt_testplug)},
+        Plugin *p    = ptload(os, x, ptplug,
                               "{\"mode\":\"sleepy\"}");
         PtSeen  seen = {a};
         p->conf.timeout = PLUG_TICKS;
@@ -1681,7 +1713,7 @@ static void test_plugin(Test *t)
     // fini can't wait: sleep there returns PROSPERO_EBADCALL at once
     {
         Os     *os   = newos(a, 1<<20);
-        Plugin *p    = ptload(os, x, {pt_testplug, countof(pt_testplug)},
+        Plugin *p    = ptload(os, x, ptplug,
                               "{\"mode\":\"finiwait\"}");
         PtSeen  seen = {a};
         ptrun(p, x, &seen);
@@ -1786,7 +1818,7 @@ static void test_plugin(Test *t)
         os_mkdirs(os, x, ptpath(a, "/etc"));
         os_write(os, x, ptpath(a, "/etc/passwd"), "secret");
         vlink(os, ptpath(a, "/p/x/out"), ptpath(a, "/etc"));
-        Plugin *p = ptload(os, x, {pt_testplug, countof(pt_testplug)}, "{\"mode\":\"fs\"}");
+        Plugin *p = ptload(os, x, ptplug, "{\"mode\":\"fs\"}");
         p->fs = fs;
         Str list = "[{\"name\":\"a.txt\",\"type\":\"file\",\"size\":11},"
                    "{\"name\":\"b.txt\",\"type\":\"file\",\"size\":3},"
@@ -1855,7 +1887,7 @@ static void test_plugin(Test *t)
         fs->os   = os;
         fs->perm = a;
         os_mkdirs(os, x, ptpath(a, "/p/x"));
-        Plugin *p    = ptload(os, x, {pt_testplug, countof(pt_testplug)},
+        Plugin *p    = ptload(os, x, ptplug,
                               "{\"mode\":\"records\"}");
         PtSeen  seen = {a};
         p->fs = fs;
@@ -1883,7 +1915,7 @@ static void test_plugin(Test *t)
         plugfree(p);
 
         // Past PLUG_RECORDS waiting, dropped
-        p = ptload(os, x, {pt_testplug, countof(pt_testplug)}, "{\"mode\":\"pass\"}");
+        p = ptload(os, x, ptplug, "{\"mode\":\"pass\"}");
         p->fs = fs;
         ptrun(p, x, &seen);
         for (i32 i = 0; i < PLUG_RECORDS+5; i++) {
@@ -1951,7 +1983,7 @@ static void test_plugin(Test *t)
     // counted apart from judgments; forgotten, a job ends unanswered
     {
         Os     *os   = ptos;
-        Str     wasm = {pt_testplug, countof(pt_testplug)};
+        Str     wasm = ptplug;
         Plugin *p    = ptload(os, x, wasm, "{\"mode\":\"searchsleep\"}");
         PtSeen  seen = {a};
         ptrun(p, x, &seen);
@@ -2088,4 +2120,63 @@ static void test_plugin(Test *t)
         expect(t, "brave.max.fuel", istr(a, fuel < 1500000), "1");
         plugfree(p);
     }
+}
+
+// Every test twice: with the test plugins built for wasm32, then for
+// wasm64, whose pointers are i64; and every import, of either width
+static void test_plugin(Test *t)
+{
+    ptplug     = {pt_testplug, countof(pt_testplug)};
+    pttoolmod  = {pt_testtool, countof(pt_testtool)};
+    ptagentmod = {pt_testagent, countof(pt_testagent)};
+    testplugpass(t);
+    i32 failed = t->failed;
+    ptplug     = {pt_testplug64, countof(pt_testplug64)};
+    pttoolmod  = {pt_testtool64, countof(pt_testtool64)};
+    ptagentmod = {pt_testagent64, countof(pt_testagent64)};
+    testplugpass(t);
+    if (t->failed > failed) {
+        fprintf(stderr, "(those plugin tests failed with wasm64's modules)\n");
+    }
+
+    Arena  perm = t->perm;
+    Arena *a    = &perm;
+    Arena  x    = carve(a, 2<<20);
+    Os    *os   = newos(a, 1<<20);
+    struct { Str name; u8 *wasm; iz len; Str want; } cases[] = {
+        {"wasm64.imports32", pt_imports, countof(pt_imports), ""},
+        {"wasm64.imports", pt_imports64, countof(pt_imports64), ""},
+        {"wasm64.emsc", pt_emsc64, countof(pt_emsc64), ""},
+        {"wasm64.wrongsig", pt_wrongsig64, countof(pt_wrongsig64),
+         "it imports prospero.input with the wrong type: in wasm64 its pointers are "
+         "i64, but its sizes are still i32 (int), as prospero.h declares them"},
+        {"wasm64.wasi", pt_wasi64, countof(pt_wasi64),
+         "it imports wasi_snapshot_preview1.fd_write with the wrong type: Prospero's "
+         "WASI is wasm32's, with 32-bit pointers and sizes, so build for wasm32-wasip1"},
+    };
+    for (iz i = 0; i < countof(cases); i++) {
+        Plugin *p = ptload(os, x, {cases[i].wasm, cases[i].len}, "{}");
+        expect(t, cases[i].name, p->problem, cases[i].want);
+        plugfree(p);
+    }
+
+    // A 64-bit pointer is checked whole: the memory's end with nothing
+    // after it is fine, and past it, or 4 GiB past the start, traps
+    // (where a 32-bit one would reach the start)
+    Plugin *p    = ptload(os, x, {pt_ptr64, countof(pt_ptr64)}, "{}");
+    PtSeen  seen = {a};
+    Str     want[] = {"", "it trapped: prospero: a pointer and length outside memory",
+                      "it trapped: prospero: a pointer and length outside memory"};
+    Str     names[] = {"wasm64.ptrend", "wasm64.ptrpast", "wasm64.ptr4g"};
+    for (i32 k = 0; k < 3; k++) {
+        Str in = {};
+        for (Str tool = "t"; in.len%3!=k || !in.len; tool = concat(a, tool, "t")) {
+            in = ptjudge(a, tool, "{}", "/w");
+        }
+        seen = {a};
+        plugsubmit(p, PJ_JUDGE, in, 0, "s1", k+1);
+        ptrun(p, x, &seen);
+        expect(t, names[k], seen.why, want[k]);
+    }
+    plugfree(p);
 }

@@ -3,7 +3,7 @@
 # ///
 """Build the test plugins (tests/plugins/*.wasm), which are committed.
 
-Needs a clang that targets wasm32 and wasm-ld (Homebrew's llvm and lld,
+Needs a clang that targets wasm32 and wasm64, and wasm-ld (Homebrew's llvm and lld,
 or LLVM's own releases): CLANG names it if it's not on PATH. libc.wasm
 also needs wasi-libc (Homebrew's wasi-libc, or WASI_SYSROOT names its
 sysroot), and rust.wasm rustc with its std for wasm32-wasip1 (RUSTC
@@ -38,10 +38,10 @@ def run(cmd, cwd=None):
     print(" ".join(cmd))
     subprocess.run(cmd, check=True, cwd=cwd)
 
-def build(src, out, *flags):
+def build(src, out, *flags, target="wasm32"):
     # -I the source's directory, where prospero_manifest finds its file
     if wanted(out):
-        run([clang(), "--target=wasm32", "-O2", "-nostdlib", "-Wl,--no-entry",
+        run([clang(), f"--target={target}", "-O2", "-nostdlib", "-Wl,--no-entry",
              "-Wl,--strip-debug", "-Wall", "-Wextra", "-I", str(src.parent),
              *flags, "-o", str(out), str(src)])
 
@@ -91,9 +91,11 @@ def buildrust(src, out):
          "-C", "opt-level=2", "-C", "strip=debuginfo", *flags, "-o", str(out), src.name],
         cwd=src.parent)
 
-build(here / "testplug.c", here / "testplug.wasm")
-build(here / "testtool.c", here / "testtool.wasm")
-build(here / "testagent.c", here / "testagent.wasm")
+for name in ["testplug", "testtool", "testagent"]:
+    build(here / f"{name}.c", here / f"{name}.wasm")
+    build(here / f"{name}.c", here / f"{name}64.wasm", target="wasm64")
+build(here / "imports.c", here / "imports.wasm", "-Wl,--export=imports")
+build(here / "imports.c", here / "imports64.wasm", "-Wl,--export=imports", target="wasm64")
 build(here / "testwasi.c", here / "testwasi.wasm")
 build(here / "testemsc.c", here / "testemsc.wasm")
 build(examples / "nogrep.c", here / "nogrep.wasm")
@@ -107,5 +109,8 @@ for macro in ["UNSTABLE", "WASINAME", "ENV", "EMSCJS", "EMSCJMP", "MEMORY", "WRO
     build(here / "refused.c", here / f"refused-{macro.lower()}.wasm",
           f"-D{macro}=1", "-Wl,--export=prospero_on_tool_call",
           *(["-Wl,--import-memory"] if macro=="MEMORY" else []))
+for macro in ["WRONGSIG64", "WASI64", "EMSC64", "PTR64"]:
+    build(here / "refused.c", here / f"refused-{macro.lower()}.wasm",
+          f"-D{macro}=1", "-Wl,--export=prospero_on_tool_call", target="wasm64")
 buildlibc(here / "libc.c", here / "libc.wasm")
 buildrust(here / "rust" / "lib.rs", here / "rust.wasm")

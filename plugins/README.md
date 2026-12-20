@@ -61,7 +61,9 @@ directory.
   source's `prospero_manifest`.
 - `FLAGS`: more arguments for clang, given to both compiling and
   linking, each step ignoring those it doesn't use: `-DDEBUG=1`,
-  `-Wl,--export=NAME`.
+  `-Wl,--export=NAME`, or `--target=wasm64` for a 64-bit module, whose
+  pointers to the imports are 64 bits and sizes still 32 (prospero.h's
+  `int`), and which can't use WASI.
 - `NO_INSTALL`: no install rule.
 
 The target `NAME` has the module's path in its property

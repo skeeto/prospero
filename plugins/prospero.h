@@ -23,13 +23,14 @@
 // prospero.ini (or drop it on Prospero's Settings), set it up from its
 // page there, set what it needs, and turn it on.
 //
-// A plugin is a WebAssembly module (wasm32) that Prospero's engine runs
-// in a sandbox (Swashm): it reaches nothing outside its own memory but
-// through the functions it imports from Prospero, and it runs on fuel,
-// so a stuck loop stops instead of hanging anything. It imports from the
-// module "prospero" any of the functions declared below, and exports
-// handlers under the names declared below, which Prospero calls. A
-// plugin need have only the one handler and the few imports it uses.
+// A plugin is a WebAssembly module (wasm32 or wasm64) that Prospero's
+// engine runs in a sandbox (Swashm): it reaches nothing outside its own
+// memory but through the functions it imports from Prospero, and it
+// runs on fuel, so a stuck loop stops instead of hanging anything. It
+// imports from the module "prospero" any of the functions declared
+// below, and exports handlers under the names declared below, which
+// Prospero calls. A plugin need have only the one handler and the few
+// imports it uses.
 //
 // Build one with clang, freestanding:
 //
@@ -41,6 +42,14 @@
 //
 // Freestanding, memcpy and memset become bulk memory instructions, but
 // memcmp, say, is still a call: define it, or don't use it.
+//
+// Or as wasm64, whose memory may pass 4 GiB, freestanding only:
+//
+//     $ clang --target=wasm64 -O2 -nostdlib -Wl,--no-entry -o x.wasm x.c
+//
+// There the imports' pointers are 64 bits, and their sizes still the
+// 32-bit ints declared here: a size_t in their place doesn't load. WASI
+// preview 1 here is wasm32's alone.
 //
 // Or with CMake: plugins/CMakeLists.txt is a project of its own, which
 // builds nothing of Prospero, so a plugin's project can fetch it,
