@@ -525,6 +525,7 @@ sc_sandbox_git = sc_say
 sc_sandbox_git_sub = sc_say
 sc_sandbox_modes = sc_say
 sc_sandbox_default = sc_say
+sc_sandbox_shell_open = sc_say
 sc_sandbox_off = sc_say
 sc_sandbox_required = sc_say
 sc_sandbox_failed = sc_say

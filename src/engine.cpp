@@ -5942,7 +5942,13 @@ static void shellheed(Session *s, Arena scratch)
     s->notices.len = n;
     if (s->shellheard.path.len && !sameshell(&s->te.shell, &s->shellheard)) {
         Str text = shellnotice(&scratch, &s->te.shell, &s->shellpre,
-                               &s->shellmiss, s->shelluser, s->te.shells);
+                               &s->shellmiss, s->shelluser, s->te.shells, &s->te);
+        if (s->te.sandbox && sameshell(&s->te.shell, &s->shellpre) &&
+            shellboxable(&s->te, &s->te.shell) && !shellboxable(&s->te, &s->shellheard)) {
+            // Back from one that ran unsandboxed, as the agent was told
+            text = concat(&scratch, text, " Its commands run sandboxed again, as the "
+                                          "shell tool says.");
+        }
         notify(s, "shell", text, 0);
         s->notices[s->notices.len-1].shell = s->te.shell;
     }
@@ -8033,7 +8039,7 @@ enum : i32 {
 
 static i32           sandboxmode(Engine *, Session * = 0, Str *from = 0);
 static SandboxProbe *sandboxprobe(Engine *);
-static Str           shellboxless(i32 backend, Shell *);
+static Str           shellboxless(Engine *, i32 backend, Shell *);
 static i32           sandboxbackend(Engine *, Session *);
 static Str           sbfromnote(Arena *, Str from);
 
@@ -8050,7 +8056,7 @@ static Str shellunboxed(Session *s, Arena *a, Shell *sh)
     }
     SandboxProbe *p   = sandboxprobe(e);
     Str           why = p->why;
-    Str           off = shellboxless(p->backend, sh);
+    Str           off = shellboxless(e, p->backend, sh);
     if (p->backend!=SANDBOX_OFF && sh->kind!=SHELL_BUILTIN && sh->path.len &&
                s->e->te.self.len && !off.len) {
         return {};
@@ -8240,12 +8246,23 @@ static i32 sandboxbackend(Engine *e, Session *s)
     return sandboxmode(e, s)==SBMODE_OFF ? SANDBOX_OFF : sandboxprobe(e)->backend;
 }
 
-// Why commands in shell sh cannot run in the system's sandbox, if they
-// cannot: under BaseContainer, MSYS2's and Cygwin's shells (Git Bash),
-// whose runtime dies there, and WSL, whose Linux side it cannot reach.
-static Str shellboxless(i32 backend, Shell *sh)
+// Whether the user's own [shell NAME] for sh says sandbox = no, as the
+// configuration is now: its commands then never run sandboxed.
+static b32 shellsaysoff(Engine *e, Shell *sh)
 {
-    if (backend != SANDBOX_BASECONTAINER) {
+    return sh->name.len && cfgownsection(e->cfg, "shell", sh->name) &&
+           cfgbool(trim(cfgget(e->cfg, "shell", sh->name, "sandbox", 0))) == 0;
+}
+
+// Why commands in shell sh cannot run in the system's sandbox, if they
+// cannot: a shell whose section says sandbox = no; under BaseContainer,
+// MSYS2's and Cygwin's shells (Git Bash), whose runtime dies there, and
+// WSL, whose Linux side it cannot reach.
+static Str shellboxless(Engine *e, i32 backend, Shell *sh)
+{
+    if (shellsaysoff(e, sh)) {
+        return "its [shell] section says sandbox = no";
+    } else if (backend != SANDBOX_BASECONTAINER) {
         return {};
     } else if (sh->kind == SHELL_WSL) {
         return "WSL's Linux side is out of BaseContainer's reach";
@@ -8262,7 +8279,7 @@ static b32 sandboxes(Session *s, Shell *sh)
     Engine *e  = s->e;
     i32     sb = sandboxbackend(e, s);
     return sh->path.len && sh->kind!=SHELL_BUILTIN && e->te.self.len &&
-           sb!=SANDBOX_OFF && !shellboxless(sb, sh).len;
+           sb!=SANDBOX_OFF && !shellboxless(e, sb, sh).len;
 }
 
 // Why commands in shell sh do not run sandboxed though [sandbox] mode
@@ -8280,7 +8297,7 @@ static Str shellnobox(Engine *e, Session *s, Arena *a, Shell *sh)
         return p->why.len ? concat(a, concat(a, "this system has no sandbox (", p->why), ")")
                           : Str("this system has no sandbox");
     }
-    Str off = shellboxless(p->backend, sh);
+    Str off = shellboxless(e, p->backend, sh);
     if (off.len) {
         return off;
     } else if (!sh->path.len || sh->kind==SHELL_BUILTIN) {
@@ -24215,6 +24232,7 @@ static Shell shellnamed(Engine *e, Arena *perm, Arena scratch, Str name,
         sh.name   = clone(perm, name);
         sh.desc   = clone(perm, trim(cfgget(e->cfg, "shell", name, "description", 0)));
         sh.distro = clone(perm, trim(cfgget(e->cfg, "shell", name, "distro", 0)));
+        sh.unboxed = shellsaysoff(e, &sh);
     } else {
         sh.name = clone(perm, sh.name);
     }
@@ -24241,7 +24259,8 @@ static Shell defaultshell(Engine *e, Arena *perm, Arena scratch, b32 win, Str *w
 
 // The shells of [tools] shells that a command may name, first, the
 // session's: none unless another is found. A name not found goes into
-// *warn, with why.
+// *warn, with why, as does one whose section says sandbox = no, which
+// only the user may switch to, never the agent.
 static Slice<Shell> listshells(Engine *e, Arena *perm, Arena scratch, Shell first,
                                b32 win, Str *warn)
 {
@@ -24265,6 +24284,10 @@ static Slice<Shell> listshells(Engine *e, Arena *perm, Arena scratch, Shell firs
         }
         if (dup) {
             continue;
+        } else if (sh.path.len && shellsaysoff(e, &sh)) {
+            print(&miss, miss.len ? Str("; ") : Str("[tools] shells: "));
+            print(&miss, sh.name);
+            print(&miss, " says sandbox = no, which the agent may not pick");
         } else if (sh.path.len) {
             r = push(perm, r, sh);
         } else {
@@ -24321,6 +24344,7 @@ static Shell shellrec(Engine *e, Arena *perm, Arena scratch, Json *j, Str key,
                 Str w     = cfgget(e->cfg, "shell", sh.name, "distro", 0);
                 sh.desc   = clone(perm, trim(d));
                 sh.distro = clone(perm, trim(w));
+                sh.unboxed = shellsaysoff(e, &sh);
             }
         }
     }

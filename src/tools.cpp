@@ -180,6 +180,8 @@ struct Shell {
     Str desc;      // its section's description, for the agent
     Str distro;    // wsl: its section's distribution, empty for the default
     Str prelude;   // wsl: its section's PATH, set before the command
+    b32 unboxed;   // its section says sandbox = no (the engine reads it
+                   // again before each command: shellsaysoff)
 };
 
 
@@ -501,8 +503,15 @@ static b32 sameshell(Shell *a, Shell *b)
 // agent told of another: pre is the one the shell tool describes, gone
 // the one it had if that is not found now, user whether the user
 // switched to now, and listed the shells the tool lists too (shells).
+static b32  shellboxable(ToolEnv *, Shell *);
+static void shellboxed(Buf *, ToolEnv *);
+
+// With te, the session's, the notice also says how its sandbox now
+// holds the commands, when that differs from the shell the prefix
+// describes: a shell whose section says sandbox = no, or one that
+// cannot run in BaseContainer.
 static Str shellnotice(Arena *a, Shell *now, Shell *pre, Shell *gone, b32 user,
-                       Slice<Shell> listed = {})
+                       Slice<Shell> listed = {}, ToolEnv *te = 0)
 {
     b32 named = 0;
     for (iz i = 1; i < listed.len; i++) {
@@ -539,6 +548,12 @@ static Str shellnotice(Arena *a, Shell *now, Shell *pre, Shell *gone, b32 user,
         print(&b, " Each command starts in the working directory: cd "
                   "does not carry over.");
     }
+    if (te && te->sandbox && !sameshell(now, pre) &&
+        shellboxable(te, now)!=shellboxable(te, pre)) {
+        ToolEnv t = *te;
+        t.shell   = *now;
+        shellboxed(&b, &t);
+    }
     return finish(&b);
 }
 
@@ -560,13 +575,15 @@ static Str sandboxrefusal(i32 sandbox)
 static Str const sandboxrefusals4[] = {"Access is denied", "Permission denied",
                                        "Access to the path"};
 
-// Whether a shell's commands can run in the session's sandbox: under
-// BaseContainer, neither MSYS2's and Cygwin's shells (Git Bash), whose
-// programs cannot start there, nor WSL (engine.cpp's shellboxless).
+// Whether a shell's commands can run in the session's sandbox: not one
+// whose section says sandbox = no, and under BaseContainer, neither
+// MSYS2's and Cygwin's shells (Git Bash), whose programs cannot start
+// there, nor WSL (engine.cpp's shellboxless).
 static b32 shellboxable(ToolEnv *te, Shell *sh)
 {
-    return te->sandbox!=4 || (sh->kind!=SHELL_WSL && sh->flavor!=FLAVOR_MSYS &&
-                              sh->flavor!=FLAVOR_CYGWIN);
+    return !sh->unboxed &&
+           (te->sandbox!=4 || (sh->kind!=SHELL_WSL && sh->flavor!=FLAVOR_MSYS &&
+                               sh->flavor!=FLAVOR_CYGWIN));
 }
 
 // What sandboxed commands add to the description, once for all shells,
@@ -580,6 +597,15 @@ static void shellboxed(Buf *b, ToolEnv *te)
                  "call it; tell the user when the task needs a command.");
         return;
     } else if (!te->sandbox) {
+        return;
+    } else if (te->sbrequired && te->shell.unboxed) {
+        print(b, " This shell's commands cannot run: the user's [sandbox] mode = "
+                 "required runs them only sandboxed, and the user set this shell "
+                 "up to run without the sandbox.");
+        return;
+    } else if (te->shell.unboxed) {
+        print(b, " The user set this shell up to run its commands without the "
+                 "sandbox, as on their own: take care with what they change.");
         return;
     } else if (te->sbrequired && !shellboxable(te, &te->shell)) {
         print(b, " This shell's commands cannot run: the user's [sandbox] mode = "

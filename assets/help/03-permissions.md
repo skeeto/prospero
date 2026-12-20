@@ -211,14 +211,17 @@ the 32-bit build, on older Windows, or in a session over OpenSSH
 (session 0).
 
 `[sandbox] mode = off` runs commands
-unsandboxed, as on a VM where the agent needs sudo; `mode = required`
+unsandboxed, as on a VM where the agent needs sudo. To let one session
+out for a while, give a shell of your own `sandbox = no` and switch the
+session to it, then back ([Configuration](help:config)); the agent
+never picks such a shell itself. `mode = required`
 refuses every command where the system has no sandbox (on Windows,
 see above). Terminal tabs and their Run blocks, your commands
 (`[command NAME]`), evals' task commands and searches are never
 sandboxed. Each command starts in the working directory, sandboxed
 or not. The Permissions pane says how commands run, and the session
 bar's shell list shows it: amber where `auto` runs that shell's
-commands unsandboxed, red where `required` refuses them, its tooltip
+commands unsandboxed (one with `sandbox = no` among them), red where `required` refuses them, its tooltip
 saying why.
 
 ## Attended and unattended

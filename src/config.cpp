@@ -616,6 +616,11 @@ static CfgKey cfgschema[] = {
     {"shell", "path_append", CFG_PATHS, "", {}, {}, "shell",
      "Directories to find programs in after PATH and [tools] path_append's, "
      "separated by ;. For wsl, Linux directories after its PATH"},
+    {"shell", "sandbox", CFG_BOOL, "true", {}, {}, "shell",
+     "Run its commands in the system's sandbox as [sandbox] mode says; "
+     "no runs them unsandboxed, for a while when the session needs it: "
+     "refused under mode = required, and never one the agent may pick "
+     "through [tools] shells"},
     {"shell", "description", CFG_STRING, "", {}, {}, "shell",
      "What the agent is told of it, after what Prospero says of its kind: "
      "what it is for, and what it has"},

@@ -1649,5 +1649,40 @@ static void test_tools(Test *t)
         wte.sbrequired = 0;
         wd = shelldesc(a, &wte);
         expect(t, "shelldesc auto none", istr(a, find(wd, "mode = required")<0), "1");
+
+        // A shell whose section says sandbox = no, under any backend
+        ToolEnv ote = {};
+        ote.sandbox     = 1;
+        ote.shell.path  = "/bin/bash";
+        ote.shell.kind  = SHELL_SH;
+        ote.shell.name  = "bash";
+        Shell open      = ote.shell;
+        open.name       = "open";
+        open.unboxed    = 1;
+        expect(t, "shellboxable unboxed", istr(a, shellboxable(&ote, &ote.shell) &&
+               !shellboxable(&ote, &open)), "1");
+        ote.shell = open;
+        Str od = shelldesc(a, &ote);
+        expect(t, "shelldesc unboxed", istr(a, find(od, "without the sandbox")>0 &&
+               find(od, "Commands run sandboxed")<0 && find(od, "mode = required")<0), "1");
+        ote.sbrequired = 1;
+        od = shelldesc(a, &ote);
+        expect(t, "shelldesc unboxed required", istr(a, find(od, "commands cannot run: "
+               "the user's [sandbox] mode = required")>0 && find(od, "set this shell up")>0),
+               "1");
+        ote.sbrequired = 0;
+        Shell none = {};
+        Shell bash = ote.shell;
+        bash.name    = "bash";
+        bash.unboxed = 0;
+        Str on = shellnotice(a, &open, &bash, &none, 1, {}, &ote);
+        expect(t, "shellnotice unboxed", istr(a, find(on, "without the sandbox")>0), "1");
+        on = shellnotice(a, &bash, &open, &none, 1, {}, &ote);
+        expect(t, "shellnotice boxed again", istr(a, find(on, "Commands run sandboxed")>0), "1");
+        on = shellnotice(a, &open, &bash, &none, 1);
+        expect(t, "shellnotice without te", istr(a, find(on, "sandbox")<0), "1");
+        ote.sandbox = 0;
+        on = shellnotice(a, &open, &bash, &none, 1, {}, &ote);
+        expect(t, "shellnotice sandbox off", istr(a, find(on, "sandbox")<0), "1");
     }
 }

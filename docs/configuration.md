@@ -506,13 +506,18 @@ interop (`windows`), through which a Windows program, `cmd.exe` or
 unsandboxed: `/init` is denied and `/run/WSL` hidden, and `wslpath`
 goes with them. setuid
 programs, sudo among them, fail in every mode; `mode = off` is for a
-machine where the agent needs them. A sandbox that fails to start
+machine where the agent needs them, and a `[shell NAME]` with `sandbox
+= no` for a session that needs them a while: its commands run
+unsandboxed under `auto` (refused under `required`), only once the user
+switches the session to it, since `[tools] shells` leaves such a shell
+out with a warning; a subagent starts in its parent's shell, so a
+session in one gives its subagents the same. A sandbox that fails to start
 fails the command (exit 126), in `auto` as in `required`: only the
 configuration chooses to run unsandboxed. `required` refuses every
 command where there is none, and the shell tool's description tells
 the agent so. The session bar's shell list is amber where `auto` runs
-the session's shell unsandboxed (no sandbox here, or a shell that
-cannot run in it), and red where `required` refuses it; in the list
+the session's shell unsandboxed (no sandbox here, a shell that
+cannot run in it, or one whose section says `sandbox = no`), and red where `required` refuses it; in the list
 itself such shells are amber, or disabled, each tooltip saying why, and
 the Permissions pane says the same of the session's shell. A shell runs inside `prospero --sandbox`,
 which confines itself, then execs the shell, so its process is the

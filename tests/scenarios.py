@@ -4973,6 +4973,79 @@ def sandbox_off(t):
         h.close()
 
 
+@scenario(conf={"_tools": {"auto_resume": 0}}, bound=90)
+def sandbox_shell_open(t):
+    """A [shell] with sandbox = no runs its commands unsandboxed, once the
+    user switches a session to it, and the agent is told so, and told of
+    the sandbox again when switched back. [tools] shells leaves it out,
+    with a warning, so the agent cannot pick it. mode = required refuses
+    its commands."""
+    sbhost(t)
+    q = shlex.quote
+    out = t.host.join(t.base, "outside")
+    t.host.mkdir(out)
+    t.shname = "sh" if getattr(t.host, "windows", False) else "bash"
+    base = t.host.read(t.config)
+
+    def told(h, sid):
+        return [e.get("text", "") for e in logged(t, sid)
+                if e.get("ev") == "notice" and e.get("kind") == "shell"]
+
+    def start(mode):
+        t.host.write(t.config, base +
+                     f"[tools]\nshell = {t.shname}\nshells = {t.shname} open\n"
+                     f"[shell open]\nprogram = {t.shname}\nsandbox = no\n"
+                     "description = Unsandboxed\n"
+                     f"[sandbox]\nmode = {mode}\n")
+        h = t.headless()
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        return h, sid, lambda cmd: shcall(t, h, sid, cmd)["text"]
+
+    h, sid, run = start("auto")
+    try:
+        got = run(f"touch {q(out)}/a; echo rc=$?")
+        t.check(t.denied in got and t.host.read(t.host.join(out, "a")) is None,
+                f"the session's shell, sandboxed: {got!r}")
+        warns = [e.get("text", "") for e in h.all("note")]
+        t.check(any("[tools] shells: open says sandbox = no, which the agent may not pick"
+                    in w for w in warns), f"warned: {warns}")
+        sh = next(x["function"] for x in t.requests()[-1]["body"].get("tools")
+                  if x["function"]["name"] == "shell")
+        t.check("shell" not in sh["parameters"]["properties"] and
+                "open" not in sh["description"], f"not offered: {sh['parameters']}")
+
+        shells = {x["name"]: x for x in h.call("shells", sid=sid).get("shells", [])}
+        t.check("sandbox = no" in json.dumps(shells.get("open", {})),
+                f"the picker says why: {shells.get('open')}")
+        r = h.call("shell", sid=sid, shell="open")
+        t.check(r.get("ok") == 1, f"switched: {r}")
+        got = run(f"touch {q(out)}/b && echo open-ok")
+        t.check("open-ok" in got and t.host.read(t.host.join(out, "b")) is not None,
+                f"unsandboxed: {got!r}")
+        n = told(h, sid)
+        t.check(n and "without the sandbox" in n[-1], f"told: {n}")
+
+        r = h.call("shell", sid=sid, shell=t.shname)
+        t.check(r.get("ok") == 1, f"switched back: {r}")
+        got = run(f"touch {q(out)}/c; echo rc=$?")
+        t.check(t.denied in got and t.host.read(t.host.join(out, "c")) is None,
+                f"sandboxed again: {got!r}")
+        n = told(h, sid)
+        t.check(n and "run sandboxed again" in n[-1], f"told again: {n}")
+    finally:
+        h.close()
+
+    h, sid, run = start("required")
+    try:
+        r = h.call("shell", sid=sid, shell="open")
+        t.check(r.get("ok") == 1, f"switched: {r}")
+        got = run(f"touch {q(out)}/d && echo ran")
+        t.check("ran" not in got and "mode = required" in got and
+                t.host.read(t.host.join(out, "d")) is None, f"required refuses it: {got!r}")
+    finally:
+        h.close()
+
+
 @scenario(conf={"_tools": {"auto_resume": 0}, "_sandbox": {"mode": "required"}}, bound=60)
 def sandbox_required(t):
     """mode = required with no sandbox (as on Windows) refuses every

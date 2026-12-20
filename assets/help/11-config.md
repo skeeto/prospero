@@ -355,8 +355,9 @@ through this computer, which keeps its secrets
   in `w64devkit.ini` needs `env.HOME`). `env.NAME` sets a variable for
   its commands, and Open in external terminal's (a value, or `env:VAR` from
   Prospero's own environment). `path_prepend` and
-  `path_append` add directories around `[tools]`'s, and `description`
-  tells the agent what the shell is for:
+  `path_append` add directories around `[tools]`'s, `description`
+  tells the agent what the shell is for, and `sandbox = no` runs its
+  commands outside the sandbox (below):
 
       [shell msys2]
       program = C:/msys64/usr/bin/bash.exe
@@ -378,6 +379,19 @@ through this computer, which keeps its secrets
       distro = Debian
       path_prepend = ~/.local/bin
       description = Debian, with apt to install packages
+
+  A shell with `sandbox = no` lets a session out of the sandbox for a
+  while ([Permissions](help:permissions#the-sandbox)): switch the
+  session to it with the shell picker or `/shell NAME`, and back when
+  it is done. Only you switch to it: `[tools] shells` leaves it out,
+  with a warning, so the agent never picks it, though a subagent starts
+  in its parent's shell. `[sandbox] mode = required` refuses its
+  commands:
+
+      [shell open]
+      program = bash
+      sandbox = no
+      description = Unsandboxed, for sudo and changes to the system
 
 - **[`[tools] shells`](settings:tools#shells)**: shells the agent may pick per command, by name,
   separated by blanks. The shell tool then lists them and takes one by
