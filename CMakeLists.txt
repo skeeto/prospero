@@ -169,6 +169,7 @@ endif()
 # lists as dependencies.
 file(GLOB prospero_help CONFIGURE_DEPENDS ${PROJECT_SOURCE_DIR}/assets/help/*.md)
 file(GLOB prospero_hooks CONFIGURE_DEPENDS ${PROJECT_SOURCE_DIR}/assets/terminal/*)
+file(GLOB prospero_katex CONFIGURE_DEPENDS ${PROJECT_SOURCE_DIR}/assets/katex/*.ttf)
 set_property(SOURCE src/main_posix.cpp src/main_win32.cpp src/main_test.cpp
   APPEND PROPERTY OBJECT_DEPENDS ${prospero_help} ${prospero_hooks}
   ${PROJECT_SOURCE_DIR}/assets/skills/prospero/SKILL.md
@@ -182,6 +183,7 @@ set_property(SOURCE src/main_posix.cpp src/main_win32.cpp src/main_test.cpp
   ${PROJECT_SOURCE_DIR}/assets/NotoSansMath-subset.ttf
   ${PROJECT_SOURCE_DIR}/assets/NotoSansScripts-subset.ttf
   ${PROJECT_SOURCE_DIR}/assets/codicon.ttf
+  ${prospero_katex}
   ${PROJECT_SOURCE_DIR}/assets/prospero.png)
 
 # Every program with the core decodes images (src/wuffs.c)

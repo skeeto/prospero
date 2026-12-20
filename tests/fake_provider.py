@@ -3859,7 +3859,7 @@ GUI_PROMPTS = ("Ask a plugin", "Use a plugin tool", "Show a plugin display", "Ac
                "Edit the lines", "Edit the far file", "Plan the far change",
                "Remove the lines",
                "Restore the lines", "Show the images", "Swap the image",
-               "Show the charts", "Swap the data",
+               "Show the charts", "Swap the data", "Show the math",
                "Show the far image", "Link the pages", "Link the far page",
                "Run a command to stop", "Read a long prompt",
                "Run a long command tool", "Run a command tool to stop",
@@ -3902,6 +3902,20 @@ GUI_CHART_LINE = """```vegalite
  "encoding": {"x": {"field": "month", "type": "temporal"},
               "y": {"field": "visits", "type": "quantitative"}}}
 ```
+"""
+
+# The math "Show the math" shows (math.cpp): inline in each delimiter
+# beside a price that stays text, display in each, and two not drawn,
+# one inline (code) and one display (its code under why)
+GUI_MATH = r"""Inline $x^2 + y^2 = r^2$ and \(\alpha \le \beta\), for $5 or $10.
+
+$$\sum_{n=0}^\infty \frac{f^{(n)}(a)}{n!}(x-a)^n$$
+
+\[\int_a^b f(x)\,dx = F(b) - F(a)\]
+
+Not drawn: $\frac{a}$ inline, and on its own:
+
+$$\foo$$
 """
 
 GUI_CHARTS = """The charts:
@@ -3973,6 +3987,8 @@ Status: ✅ built, ❌ one test, 🚀 shipped, 🐛 fixed, ✔ checked, ★ star
 CJK, from the system's fonts: 中文的问候，**日本語のかな**、*한국어 텍스트*, `代码 コード`.
 
 Scripts, of one design: x¹⁰ + y² = r², aₙ₊₁ = aₙ + dₖ, eⁱᶿ, ∑ₙ₌₀^∞ f⁽ⁿ⁾(a)/n!, **xⁿ⁻¹**, *Hₖ²*, `x² aₙ₊₁`.
+
+Math, in KaTeX's fonts: $e^{i\\pi} + 1 = 0$, $\\sum_{n=0}^\\infty \\frac{f^{(n)}(a)}{n!}(x-a)^n$, $\\color{red}{\\sqrt{x}}$ for $5.
 
 ```vega-lite
 {"title": "Builds by week", "height": 90,
@@ -4175,6 +4191,8 @@ def sc_gui(model, n, req):
             yield from answer(model, "Swapped: ![Swapped](files/swap.png)\n")
     elif "Show the charts" in prompt:
         yield from answer(model, GUI_CHARTS)
+    elif "Show the math" in prompt:
+        yield from answer(model, GUI_MATH)
     elif "Swap the data" in prompt:
         # files/data.csv rewritten by a tool with fewer rows: drawn anew,
         # in the answer before and in this one

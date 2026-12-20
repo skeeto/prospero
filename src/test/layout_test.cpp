@@ -573,3 +573,126 @@ static void test_layout(Test *t)
         expect(t, "layout.rowatempty", rowstr(msgrowat(&m, e, &el, 4)), "28+14@0");
     }
 }
+
+// Math laid out: as "y+h/base:" per line, then its runs, a formula's
+// segment as "x$seg:w;" (whole units), text as "x[text]"; a DOC_MATH
+// run's tag as "@tagx"
+static Str mathmsgshow(Arena *a, Str src, f32 width)
+{
+    Measure      m     = fixedmeasure();
+    LayoutCache *cache = 0;
+    Doc         *d     = parsedoc(a, src, 0);
+    MsgLayout    ml    = layoutmsg(&cache, a, &m, d, width, 1);
+    Buf          b(a, 256);
+    for (iz i = 0; i < ml.blocks.len; i++) {
+        Placed      *p      = &ml.blocks[i];
+        BlockLayout *bl     = p->bl;
+        Piece       *pieces = d->pieces.data + d->blocks[p->block].piece0;
+        if (i) print(&b, "| ");
+        iz mi = 0;
+        for (iz l = 0; l < bl->lines.len; l++) {
+            Line *ln = &bl->lines[l];
+            print(&b, (i64)(ln->y + p->y));
+            putbyte(&b, '+');
+            print(&b, (i64)ln->h);
+            putbyte(&b, '/');
+            print(&b, (i64)ln->base);
+            putbyte(&b, ':');
+            for (i32 k = 0; k < ln->nrun; k++) {
+                i32  ri = ln->run0 + k;
+                Run *r  = &bl->runs[ri];
+                print(&b, (i64)r->x);
+                if (r->flags & RUN_MATH) {
+                    for (; mi<bl->maths.len && bl->maths[mi].run<ri; mi++) {}
+                    MathRun *mr = &bl->maths[mi];
+                    putbyte(&b, '$');
+                    print(&b, (i64)mr->seg);
+                    putbyte(&b, ':');
+                    print(&b, (i64)(r->w + 0.5f));
+                    if (mr->tag) {
+                        putbyte(&b, '@');
+                        print(&b, (i64)mr->tagx);
+                    }
+                    putbyte(&b, ';');
+                } else {
+                    putbyte(&b, '[');
+                    Str t = span(pieces[r->piece].text.data+r->b0,
+                                 pieces[r->piece].text.data+r->b1);
+                    print(&b, r->flags&RUN_NODRAW ? Str("/") : t);
+                    putbyte(&b, ']');
+                }
+            }
+            putbyte(&b, ' ');
+        }
+    }
+    print(&b, "h=");
+    print(&b, (i64)ml.h);
+    return finish(&b);
+}
+
+static void test_layoutmath(Test *t)
+{
+    Arena perm = t->perm;
+    struct { Str name, src; f32 width; Str want; } cases[] = {
+        {"layoutmath.inline", "a $x^2$ b", 400,
+         "0+21/17:0[a ]20$0:18;38[ b] h=21"},
+        {"layoutmath.tall", "a $\\frac{a}{b}$ b", 400,
+         "0+24/16:0[a ]20$0:12;31[ b] h=24"},
+        {"layoutmath.breaks", "$a+b+c+d+e+f$", 60,
+         "0+20/16:0$0:33; 20+20/16:0$1:31;31$2:31; 40+20/16:0$3:33; 60+21/16:0$4:32;32$5:11; h=81"},
+        {"layoutmath.afterword", "aaaa $a+b$", 60,
+         "0+20/16:0[aaaa ] 20+20/16:0$0:33;33$1:8; h=40"},
+        {"layoutmath.shrink", "$abcdefghijklmnopqrstuvwxyz$", 100,
+         "0+20/16:0$0:100; h=20"},
+        {"layoutmath.display", "$$x$$", 400,
+         "0+17/12:194$0:11; h=17"},
+        {"layoutmath.tag", "$$\\tag{1} x$$", 400,
+         "0+28/19:194$0:11@181; h=28"},
+        {"layoutmath.wide", "$$\\tag{1} abcdefghijklmnopqrstuvwxyz$$", 200,
+         "0+19/12:0$0:171@183; h=19"},
+        {"layoutmath.failed", "$$\\foo$$", 400,
+         "0+20/16: 31+20/16:8[$$\\foo$$] h=59"},
+        {"layoutmath.code", "a $\\foo$ b", 400,
+         "0+20/16:0[a ]20[$\\foo$]80[ b] h=20"},
+        {"layoutmath.table", "|a|b|\n|-|-|\n|$\\frac{a}{b}$|c|", 400,
+         "8+20/16:8[a] 8+20/16:68[b] 44+24/16:8$0:12; 44+20/16:68[c] h=76"},
+        {"layoutmath.split", "a $$x$$ b", 400,
+         "0+20/16:0[a ] | 23+17/12:194$0:11; | 43+20/16:0[ b] h=63"},
+        // A display formula laid out inline: its \tag after it
+        {"layoutmath.tagcell", "|a|\n|-|\n|$$x \\tag{1}$$|", 400, "8+20/16:8[a] 44+22/16:8$0:54@29; h=74"},
+        {"layoutmath.tagheading", "# H $$x \\tag{2}$$", 400, "0+40/32:0[H ]40$0:54@29; h=40"},
+        {"layoutmath.taglink", "[$$x \\tag{3}$$](http://e)", 400, "0+22/16:0$0:54@29; h=22"},
+        // A formula refused is text: it wraps at its spaces
+        {"layoutmath.codewrap", "aaaa $\\foo bbbb cccc$", 60,
+         "0+20/16:0[aaaa ] 20+20/16:0[$\\foo ] 40+20/16:0[bbbb ] 60+20/16:0[cccc$] h=80"},
+        // Too narrow a room: the em stays positive
+        {"layoutmath.narrow", "|a|b|c|d|e|f|g|h|i|j|\n|-|-|-|-|-|-|-|-|-|-|\n"
+                              "|$x$|$x$|$x$|$x$|$x$|$x$|$x$|$x$|$x$|$x$|", 100, 
+         "8+20/16:8[a] 8+20/16:18[b] 8+20/16:28[c] 8+20/16:38[d] 8+20/16:48[e] "
+         "8+20/16:58[f] 8+20/16:68[g] 8+20/16:78[h] 8+20/16:88[i] 8+20/16:98[j] "
+         "44+20/16:8$0:1; 44+20/16:18$0:1; 44+20/16:28$0:1; 44+20/16:38$0:1; "
+         "44+20/16:48$0:1; 44+20/16:58$0:1; 44+20/16:68$0:1; 44+20/16:78$0:1; "
+         "44+20/16:88$0:1; 44+20/16:98$0:1; h=72"},
+    };
+    for (iz i = 0; i < countof(cases); i++) {
+        Arena a = perm;
+        expect(t, cases[i].name, mathmsgshow(&a, cases[i].src, cases[i].width), cases[i].want);
+    }
+    // A point right of a formula ending its line is after it, and a
+    // formula's offset is on the line it begins
+    {
+        Arena        a     = perm;
+        Measure      m     = fixedmeasure();
+        LayoutCache *cache = 0;
+        Doc         *d     = parsedoc(&a, "see $x^2$", 0);
+        MsgLayout    ml    = layoutmsg(&cache, &a, &m, d, 400, 1);
+        expect(t, "layoutmath.hitright", istr(&a, msghit(&m, d, &ml, 390, 5)), "9");
+        d  = parsedoc(&a, "a\n\n$$x$$\n", 0);
+        ml = layoutmsg(&cache, &a, &m, d, 400, 1);
+        expect(t, "layoutmath.hitdisplay", istr(&a, msghit(&m, d, &ml, 390, ml.blocks[1].y+5)), "8");
+        d  = parsedoc(&a, "aa $a+b+c+d$", 0);
+        ml = layoutmsg(&cache, &a, &m, d, 60, 1);
+        MsgRow r = msgrowat(&m, d, &ml, 3);
+        expect(t, "layoutmath.rowat", concat(&a, concat(&a, istr(&a, (i32)r.y), ","), istr(&a, (i32)r.x)), "0,30");
+    }
+}

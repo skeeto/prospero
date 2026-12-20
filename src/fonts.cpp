@@ -15,6 +15,9 @@
 // Roboto's few (¹²³⁴ⁿ) sit lower than the rest and give way, and what
 // JetBrains Mono lacks in code (fontscriptsused).
 //
+// Math draws in KaTeX's fonts (assets/katex), the Computer Modern of
+// TeX: fifteen of its twenty, each an ImFont of its own (fontkatex).
+//
 // Buttons' icons are Codicons, merged after them all over its private
 // use range alone (U+EA60-F102), so it shadows nothing; ICON_* name the
 // ones used, as UTF-8.
@@ -61,6 +64,51 @@ static u8 const codiconttf[] = {
 static u8 const emojittf[] = {
     #embed "../assets/TwemojiMozilla-subset.ttf"
 };
+static u8 const katexmainregularttf[] = {
+    #embed "../assets/katex/KaTeX_Main-Regular.ttf"
+};
+static u8 const katexmainboldttf[] = {
+    #embed "../assets/katex/KaTeX_Main-Bold.ttf"
+};
+static u8 const katexmainitalicttf[] = {
+    #embed "../assets/katex/KaTeX_Main-Italic.ttf"
+};
+static u8 const katexmathitalicttf[] = {
+    #embed "../assets/katex/KaTeX_Math-Italic.ttf"
+};
+static u8 const katexmathbolditalicttf[] = {
+    #embed "../assets/katex/KaTeX_Math-BoldItalic.ttf"
+};
+static u8 const katexamsregularttf[] = {
+    #embed "../assets/katex/KaTeX_AMS-Regular.ttf"
+};
+static u8 const katexcaligraphicregularttf[] = {
+    #embed "../assets/katex/KaTeX_Caligraphic-Regular.ttf"
+};
+static u8 const katexfrakturregularttf[] = {
+    #embed "../assets/katex/KaTeX_Fraktur-Regular.ttf"
+};
+static u8 const katexsansserifregularttf[] = {
+    #embed "../assets/katex/KaTeX_SansSerif-Regular.ttf"
+};
+static u8 const katexscriptregularttf[] = {
+    #embed "../assets/katex/KaTeX_Script-Regular.ttf"
+};
+static u8 const katextypewriterregularttf[] = {
+    #embed "../assets/katex/KaTeX_Typewriter-Regular.ttf"
+};
+static u8 const katexsize1regularttf[] = {
+    #embed "../assets/katex/KaTeX_Size1-Regular.ttf"
+};
+static u8 const katexsize2regularttf[] = {
+    #embed "../assets/katex/KaTeX_Size2-Regular.ttf"
+};
+static u8 const katexsize3regularttf[] = {
+    #embed "../assets/katex/KaTeX_Size3-Regular.ttf"
+};
+static u8 const katexsize4regularttf[] = {
+    #embed "../assets/katex/KaTeX_Size4-Regular.ttf"
+};
 #ifdef __clang__
 #  pragma clang diagnostic pop
 #endif
@@ -75,6 +123,30 @@ static Str fontmath()    { return {(u8 *)mathttf, countof(mathttf)}; }
 static Str fontscripts() { return {(u8 *)scriptsttf, countof(scriptsttf)}; }
 static Str fonticons()   { return {(u8 *)codiconttf, countof(codiconttf)}; }
 static Str fontemoji()   { return {(u8 *)emojittf, countof(emojittf)}; }
+
+// Math's fonts (math.cpp, mathui.cpp), KaTeX's own, unchanged, by MF_*
+static Str fontkatex(i32 mf)
+{
+    static Str const fonts[] = {
+        {(u8 *)katexmainregularttf, countof(katexmainregularttf)},
+        {(u8 *)katexmainboldttf, countof(katexmainboldttf)},
+        {(u8 *)katexmainitalicttf, countof(katexmainitalicttf)},
+        {(u8 *)katexmathitalicttf, countof(katexmathitalicttf)},
+        {(u8 *)katexmathbolditalicttf, countof(katexmathbolditalicttf)},
+        {(u8 *)katexamsregularttf, countof(katexamsregularttf)},
+        {(u8 *)katexcaligraphicregularttf, countof(katexcaligraphicregularttf)},
+        {(u8 *)katexfrakturregularttf, countof(katexfrakturregularttf)},
+        {(u8 *)katexsansserifregularttf, countof(katexsansserifregularttf)},
+        {(u8 *)katexscriptregularttf, countof(katexscriptregularttf)},
+        {(u8 *)katextypewriterregularttf, countof(katextypewriterregularttf)},
+        {(u8 *)katexsize1regularttf, countof(katexsize1regularttf)},
+        {(u8 *)katexsize2regularttf, countof(katexsize2regularttf)},
+        {(u8 *)katexsize3regularttf, countof(katexsize3regularttf)},
+        {(u8 *)katexsize4regularttf, countof(katexsize4regularttf)},
+    };
+    static_assert(countof(fonts) == MF_N);
+    return fonts[mf];
+}
 
 // The icons buttons show, by their Codicons names
 #define ICON_ADD        "\xee\xa9\xa0"  // U+EA60

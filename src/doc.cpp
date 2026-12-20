@@ -22,6 +22,18 @@
 // when the image is not, else its file's name. Images elsewhere (in a
 // heading, a table cell or a link) and images from URLs stay alt text.
 //
+// Math is TeX between $ or $$ (md4c's spans, and Pandoc's rule that
+// keeps prices text: no blank just inside a $, no digit after it), or
+// between \( and \) or \[ and \] (escaped brackets to md4c, paired here,
+// in one block). A formula is one piece, PIECE_MATH, its text the TeX
+// with its delimiters as written, joined on one line, and its source
+// range all of it: indivisible, as an entity is. $$ and \[ are display
+// math (PIECE_DISPLAY), which in a paragraph's or list item's text is a
+// block of its own (DOC_MATH), as an image is. math.cpp checks each
+// formula here: one that fails is inline code (STYLE_CODE), and a
+// DOC_MATH block keeps why (DocBlock.why). Until its closing delimiter
+// arrives, a formula is text.
+//
 // Code blocks go through the highlighter, which splits their pieces at
 // token boundaries. Concatenated, a code block's piece texts are its
 // code exactly, tabs and trailing spaces included, which is what makes
@@ -42,6 +54,7 @@ enum : i32 {
     DOC_PLAIN,  // a line of plain text, not markdown
     DOC_LINE,   // a line of a source file, highlighted (parsesource)
     DOC_IMAGE,  // an image of a file, its alt text the pieces
+    DOC_MATH,   // display math, its one piece the formula (PIECE_MATH)
 };
 
 enum : i32 {
@@ -64,6 +77,8 @@ enum : u8 {
     PIECE_CAND  = 1<<3,  // an inline-code span that may name a file
     PIECE_KBD0  = 1<<4,  // the first piece of a <kbd> span
     PIECE_KBD1  = 1<<5,  // and its last
+    PIECE_MATH  = 1<<6,  // a formula, its text its TeX with delimiters
+    PIECE_DISPLAY = 1<<7,  // a formula in display style ($$, \[)
 };
 
 enum : i32 {
@@ -81,6 +96,15 @@ struct Piece {
     u8  flags;  // PIECE_*
     i32 link;   // index into Doc.links, -1 if none
 };
+
+// Whether a piece is one unit, its text not a slice of its source range
+// byte for byte: an entity ("&amp;"), or a formula.
+static b32 pieceatomic(Piece *p)
+{
+    // A formula refused is code, as written: it wraps as text
+    b32 math = p->flags&PIECE_MATH && !(p->style&STYLE_CODE);
+    return math || p->len!=p->text.len;
+}
 
 struct DocBlock {
     i32 off0, off1;   // source range covered by its pieces
@@ -108,6 +132,7 @@ struct DocBlock {
     u8  keyed;        // cells: a frontmatter's, keys in column 0, no header row
     u8  cont;         // continues the text an image split: no gap before
     i32 img;          // image: its source, an index into Doc.links
+    Str why;          // math: why it isn't drawn (math.cpp), else empty
     u64 hash;         // everything layout depends on: the cache key
 };
 
@@ -129,6 +154,7 @@ struct Doc {
     Slice<DocCand> cands; // in source order
     i32          ntables;
     i32          charts; // code blocks whose lang is a chart's (DocBlock.chart)
+    i32          maths;  // formulas (PIECE_MATH)
     b32          plain;  // parsed as plain text
 };
 
@@ -169,6 +195,12 @@ struct DocParse {
     b32      kbdtags;  // <kbd> spans are read (not in what was typed)
     b32      kbd;      // in a <kbd> span
     b32      kbd0;     // its first piece is still to come
+    i32      math;     // in md4c's $ span: its delimiter's length, else 0
+    i32      math0;    // the $ span's first piece, its opener
+    i32      mathopen; // and its opener's source offset, -1 till placed
+    u8       tex;      // a pending \( or \[: '(' or '[', else 0
+    i32      tex0;     // its first piece, its opener's
+    i32      texblock; // the block it is in
 };
 
 static i32 clampdepth(i32 d)
@@ -398,10 +430,189 @@ static i32 kbdtag(Str s, b32 open)
     return s.len>=tag.len && equalfold(takehead(s, tag.len), tag) ? (i32)tag.len : 0;
 }
 
+static void closeblock(DocParse *p);
+static void trimbreaks(DocParse *p);
+
+// The TeX between a formula's delimiters, [beg, end) of the source, on
+// one line: a line break (LF, CRLF or a lone CR, as md4c takes them) is
+// a space, and each line after the first drops its blanks and the
+// quote's '>' marks before its text.
+static Str mathsource(DocParse *p, i32 beg, i32 end)
+{
+    Str src = {p->base, p->size};
+    Str r   = {src.data+beg, (iz)(end-beg)};
+    if (find(r, "\n")<0 && find(r, "\r")<0) {
+        return r;
+    }
+    Buf b(p->perm, end-beg);
+    for (i32 i = beg; i < end;) {
+        u8 c = src[i++];
+        if (c == '\r' && i<end && src[i]=='\n') {
+            continue;
+        } else if (c!='\n' && c!='\r') {
+            putbyte(&b, c);
+            continue;
+        }
+        putbyte(&b, ' ');
+        i32 marks = clampdepth(p->quote);
+        for (; i < end; i++) {
+            if (src[i]=='>' && marks) {
+                marks--;
+            } else if (src[i]!=' ' && src[i]!='\t') {
+                break;
+            }
+        }
+    }
+    return {b.data, b.len};
+}
+
+// Display math in a paragraph's or list item's text, the open block's
+// last piece, goes to a block of its own (DOC_MATH), as an image does
+// (splitimage): what follows continues the text.
+static void splitmath(DocParse *p, Str why)
+{
+    Doc      *d = p->doc;
+    DocBlock *b = &d->blocks[p->cur];
+    Piece     m = d->pieces[d->pieces.len-1];
+    d->pieces.len--;
+    b->npiece--;
+    i32 type = b->type;
+    b32 cont = b->cont;
+    if (b->npiece) {
+        trimbreaks(p);
+    }
+    if (b->npiece) {
+        closeblock(p);
+        cont = 1;
+        openblock(p, DOC_MATH);
+    }
+    b = &d->blocks[p->cur];
+    b->type = DOC_MATH;
+    b->cont = (u8)cont;
+    b->why  = why;
+    addpiece(p, m);
+    closeblock(p);
+    p->resume = type + 1;
+}
+
+// The pieces from first on, the open block's last, are a formula from
+// its opener at open to its closer's end at close, each delimiter dl
+// bytes: made one piece if it holds math. Dollar: its delimiters are $s.
+static void addmath(DocParse *p, i32 first, i32 open, i32 close, i32 dl,
+                    b32 display, b32 dollar)
+{
+    Doc *d = p->doc;
+    if (p->cur<0 || first<d->blocks[p->cur].piece0) {
+        return;  // not all in one block
+    }
+    for (iz i = first; i < d->pieces.len; i++) {
+        Piece *pc = &d->pieces[i];
+        if (pc->flags&(PIECE_CAND|PIECE_KBD0|PIECE_KBD1) || pc->style&(STYLE_CODE|STYLE_KBD)) {
+            return;
+        } else if (pc->link != d->pieces[first].link) {
+            return;  // a link begins or ends inside: "[\(a](u) b\)"
+        }
+    }
+    Str src   = {p->base, p->size};
+    Str inner = mathsource(p, open+dl, close-dl);
+    Str t     = trim(inner);
+    if (!t.len) {
+        return;
+    }
+    if (dollar && !display && (whitespace(inner[0]) || whitespace(inner[inner.len-1]))) {
+        return;  // "costs $5 and earns $": no blank just inside a $
+    }
+    if (!dollar && display) {
+        // "\[1\]" and "\[sic\]" are text that was escaped
+        b32 words = 1;
+        for (iz i = 0; i<t.len && words; i++) {
+            u8 c = t[i];
+            words = c==' ' || digit(c) || (lowercase(c)>='a' && lowercase(c)<='z');
+        }
+        if (words) return;
+    }
+
+    Piece pc = d->pieces[first];
+    pc.off   = open;
+    pc.len   = close - open;
+    pc.hl    = 0;
+    pc.flags = (u8)(PIECE_MATH | (display ? PIECE_DISPLAY : 0));
+    if (inner.data == src.data+open+dl) {
+        pc.text = {src.data+open, (iz)(close-open)};
+    } else {
+        Str o   = {src.data+open, dl};
+        Str c   = {src.data+close-dl, dl};
+        pc.text = concat(p->perm, concat(p->perm, o, inner), c);
+    }
+
+    // Checked here: a formula that fails is code, a block keeps why
+    u8  whybuf[MATH_WHYMAX];
+    Str why = {};
+    {
+        Arena    scratch = *p->perm;
+        MathTree tree    = mathparse(&scratch, inner, display);
+        why.len  = tree.why.len<MATH_WHYMAX ? tree.why.len : MATH_WHYMAX;
+        why.data = whybuf;
+        if (why.len) __builtin_memcpy(whybuf, tree.why.data, (uz)why.len);
+    }
+    if (why.len) {
+        pc.style |= STYLE_CODE;
+        why = clone(p->perm, why);
+    }
+
+    DocBlock *b = &d->blocks[p->cur];
+    b->npiece    -= (i32)(d->pieces.len - first);
+    d->pieces.len = first;
+    d->maths++;
+    addpiece(p, pc);
+    p->lastoff = close;
+    b = &d->blocks[p->cur];
+    if (display && pc.link<0 && (b->type==DOC_PARA || b->type==DOC_ITEM)) {
+        splitmath(p, why);
+    }
+}
+
+// Whether the one byte at s was escaped: an odd run of backslashes
+// before it in the source
+static b32 escaped(DocParse *p, u8 *s)
+{
+    i32 n = 0;
+    for (u8 *c = s; c>p->base && c[-1]=='\\'; c--) {
+        n++;
+    }
+    return n & 1;
+}
+
+// A $ span's opener, before its first text at off: the $s back from it,
+// past only line breaks, blanks and quote marks; as text until its
+// closer comes and holds math
+static void mathopener(DocParse *p, i32 off)
+{
+    Str src = {p->base, p->size};
+    i32 at  = off;
+    for (; at>0 && src[at-1]!='$'; at--) {}
+    at -= p->math;
+    if (at < p->lastoff) {
+        return;  // not found: no math
+    }
+    p->mathopen = at;
+    Piece pc = {};
+    pc.off   = at;
+    pc.len   = p->math;
+    pc.text  = {src.data+at, (iz)pc.len};
+    pc.style = curstyle(p);
+    pc.link  = p->link;
+    addpiece(p, pc);
+    p->lastoff = at + pc.len;
+}
+
 static int mdtext(MD_TEXTTYPE type, MD_CHAR const *text, MD_SIZE size, void *ud)
 {
     DocParse *p = (DocParse *)ud;
     u8       *s = (u8 *)text;
+    if (p->math && p->mathopen<0 && insource(p, s)) {
+        mathopener(p, (i32)(s - p->base));
+    }
 
     // A <kbd> tag in plain text (with raw HTML off, md4c passes it on as
     // text): the text around it goes on as before, and the tag only
@@ -513,7 +724,27 @@ static int mdtext(MD_TEXTTYPE type, MD_CHAR const *text, MD_SIZE size, void *ud)
     if (!(pc.flags & PIECE_SYNTH)) {
         p->lastoff = pc.off + pc.len;
     }
+
+    // \( and \[ open a formula, \) and \] close it (in one block)
+    u8 br = 0;
+    if (type==MD_TEXT_NORMAL && size==1 && !p->code && !p->math && !p->kbd &&
+            !(pc.flags&PIECE_SYNTH) && escaped(p, s)) {
+        br = s[0];
+    }
+    if (br=='(' || br=='[') {
+        p->tex  = br;
+        p->tex0 = (i32)p->doc->pieces.len;
+        addpiece(p, pc);
+        p->texblock = p->cur;
+        return 0;
+    }
     addpiece(p, pc);
+    if (p->tex && p->cur==p->texblock && br==(p->tex=='(' ? ')' : ']')) {
+        Piece *o = &p->doc->pieces[p->tex0];
+        b32    d = p->tex == '[';
+        p->tex = 0;
+        addmath(p, p->tex0, o->off-1, pc.off+1, 2, d, 0);
+    }
     return 0;
 }
 
@@ -772,6 +1003,7 @@ static void closeblock(DocParse *p)
     p->indent0 = -1;
     p->kbd     = 0;  // a <kbd> left open ends with its block
     p->kbd0    = 0;
+    p->tex     = 0;  // a \( or \[ left open is text
     if (!b->npiece && (b->type==DOC_HR || b->type==DOC_CODE)) {
         b->off0    = nextline({p->base, p->size}, b->off0);
         b->off1    = lineend({p->base, p->size}, b->off0);
@@ -1019,6 +1251,14 @@ static int mdenterspan(MD_SPANTYPE type, void *detail, void *ud)
             p->link = link;  // alt text, linked to nothing to follow
         }
     } break;
+    case MD_SPAN_LATEXMATH:
+    case MD_SPAN_LATEXMATH_DISPLAY:
+        // Its opener is placed by its first text (mathopener): a $ in
+        // a link's destination before it was never text
+        p->math     = type==MD_SPAN_LATEXMATH ? 1 : 2;
+        p->math0    = (i32)p->doc->pieces.len;
+        p->mathopen = -1;
+        break;
     case MD_SPAN_FOOTNOTE_REF: {
         MD_SPAN_FOOTNOTE_REF_DETAIL *f = (MD_SPAN_FOOTNOTE_REF_DETAIL *)detail;
         Str label = {(u8 *)f->label.text, (iz)f->label.size};
@@ -1127,6 +1367,26 @@ static int mdleavespan(MD_SPANTYPE type, void *, void *ud)
         break;
     case MD_SPAN_DEL:    p->strike--; break;
     case MD_SPAN_A:      p->link = -1; break;
+    case MD_SPAN_LATEXMATH:
+    case MD_SPAN_LATEXMATH_DISPLAY: {
+        Str src = {p->base, p->size};
+        i32 dl  = p->math;
+        i32 at  = p->lastoff;
+        for (; at<src.len && src[at]!='$'; at++) {}
+        p->math = 0;
+        if (p->mathopen<0 || at+dl>src.len) {
+            break;  // no text in it, or no closer
+        }
+        Piece pc = {};
+        pc.off   = at;
+        pc.len   = dl;
+        pc.text  = {src.data+at, (iz)dl};
+        pc.style = curstyle(p);
+        pc.link  = p->link;
+        addpiece(p, pc);
+        p->lastoff = at + dl;
+        addmath(p, p->math0, p->mathopen, at+dl, dl, dl==2, 1);
+    } break;
     case MD_SPAN_IMG:
         p->italic--;
         if (--p->imgs) {
@@ -1487,7 +1747,7 @@ static Doc *parsedoc(Arena *perm, Str src, HlMemo **memo, b32 hardbreaks = 0,
     d->src    = src;
 
     MD_PARSER parser = {};
-    parser.flags       = MD_DIALECT_GITHUB | MD_FLAG_NOHTML;
+    parser.flags       = MD_DIALECT_GITHUB | MD_FLAG_NOHTML | MD_FLAG_LATEXMATHSPANS;
     parser.enter_block = mdenter;
     parser.leave_block = mdleave;
     parser.enter_span  = mdenterspan;

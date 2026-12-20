@@ -57,12 +57,20 @@ static void test_help(Test *t)
     Arena   a    = t->perm;
     HlMemo *memo = 0;
 
-    // Every link of the pages and the skill
+    // Every link of the pages and the skill; and no math in them, as
+    // their shell examples' $ stay text
     {
         Buf bad(&a, 256);
+        Buf math(&a, 256);
         for (i32 i = 0; i <= HELP_COUNT; i++) {
             Str  md = i<HELP_COUNT ? helptext(i) : helpskillmd();
             Doc *d  = parsedoc(&a, md, &memo);
+            for (iz k = 0; k < d->pieces.len; k++) {
+                if (d->pieces[k].flags & PIECE_MATH) {
+                    print(&math, d->pieces[k].text);
+                    putbyte(&math, ' ');
+                }
+            }
             for (iz k = 0; k < d->links.len; k++) {
                 if (!helpgoes(a, d->links[k])) {
                     print(&bad, d->links[k]);
@@ -82,6 +90,7 @@ static void test_help(Test *t)
             }
         }
         expect(t, "help.links", finish(&bad), "");
+        expect(t, "help.nomath", finish(&math), "");
         expect(t, "help.goes.section", istr(&a, helpgoes(a, "help:config#settings-worth-knowing")), "1");
         expect(t, "help.goes.nosection", istr(&a, helpgoes(a, "help:config#nope")), "0");
         expect(t, "help.goes.key", istr(&a, helpgoes(a, "settings:ui#nope")), "0");

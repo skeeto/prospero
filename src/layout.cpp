@@ -20,6 +20,15 @@
 // The box is part of the block's key, so a box that changes lays the
 // block out again.
 //
+// A formula (PIECE_MATH) is laid out by math.cpp in an em of its own,
+// 1.21 times its text's font size, as KaTeX sizes it, and its scene kept
+// in the layout (BlockLayout.maths). Inline, each of its segments is a
+// run that draws nothing (RUN_MATH), an unbreakable word, with a break
+// allowed between them; a line grows to hold the formulas on it. A
+// DOC_MATH block is one line, its formula centered in the room, a \tag
+// at its right. A formula wider than its room shrinks to fit, as an
+// image does. One math.cpp refuses shows as its code.
+//
 // Wrapping is greedy at spaces, breaking within a word only when the
 // word alone overflows a line. Code wraps at any character. Tabs in
 // code advance to the next multiple of four spaces. A key cap (a <kbd>
@@ -31,6 +40,7 @@
 struct FontMetrics {
     f32 lineh;   // line height
     f32 ascent;  // baseline below the line's top
+    f32 size;    // the font's size, which math's em follows (0: lineh/1.3)
 };
 
 // An image's box at a width, from the GUI's image cache: units, 0 by 0
@@ -74,6 +84,7 @@ enum : u32 {
     RUN_NODRAW = 1u<<0,  // a tab or break: occupies space, draws nothing
     RUN_KBD0   = 1u<<1,  // the room before a key cap (also RUN_NODRAW)
     RUN_KBD1   = 1u<<2,  // and after it
+    RUN_MATH   = 1u<<3,  // a formula's segment (also RUN_NODRAW): a MathRun
 };
 
 // A key cap's room at each end, in ems of the base font: its margin
@@ -109,6 +120,27 @@ struct Deco {
     Str text;   // DECO_MARKER
 };
 
+// A formula's segment drawn at a run: its scene's segment seg, its
+// items moved left by the segment's x, at em units an em, its baseline
+// the run's line's. A display formula's seg is 0, and its tag, if any,
+// is at tagx from the run's x.
+struct MathRun {
+    MathScene *scene;
+    i32        seg;
+    i32        run;
+    f32        em;
+    f32        tagx;   // where its \tag goes, from the run's x
+    b32        tag;    // this run draws the scene's \tag
+    u32        style;  // its piece's, for characters in the prose font
+};
+
+// The room a scene's \tag takes after it laid out inline (a display
+// formula in a heading, cell or link), in ems: an em of space, then it
+static f32 mathtagroom(MathScene *sc)
+{
+    return sc->tagend>sc->tagbeg ? 1 + sc->tagw : 0;
+}
+
 struct BlockLayout {
     u64          hash;
     f32          width;
@@ -119,6 +151,7 @@ struct BlockLayout {
     Slice<Line>  lines;
     Slice<Run>   runs;
     Slice<Deco>  decos;
+    Slice<MathRun> maths;  // in run order
 };
 
 // Spacing in em of the base font, so it scales with it.
@@ -193,6 +226,75 @@ static f32 measure(Measure *m, i32 style, Str s)
 }
 
 
+// Math
+
+static f32 fontsize(Measure *m, i32 style)
+{
+    FontMetrics f = m->font(m->ctx, style);
+    return f.size>0 ? f.size : f.lineh/1.3f;
+}
+
+// Math's em for text in style: KaTeX's 1.21 times its size, whole units
+static f32 mathem(Measure *m, i32 style)
+{
+    f32 em = (f32)(i32)(1.21f*fontsize(m, style) + 0.5f);
+    return em>1 ? em : 1;
+}
+
+// A formula's characters no KaTeX font has, measured in the prose font
+struct MathText {
+    Measure *m;
+    i32      style;
+    f32      size;
+};
+
+static f32 mathtextadvance(void *ctx, i32 cp, i32 variant)
+{
+    MathText *t = (MathText *)ctx;
+    i32 style = t->style & ~(STYLE_BOLD|STYLE_ITALIC);
+    style |= variant==MT_BOLD ? STYLE_BOLD : variant==MT_ITALIC ? STYLE_ITALIC : 0;
+    return t->m->advance(t->m->ctx, style, cp) / t->size;
+}
+
+// A math piece's TeX, its delimiters dropped
+static Str mathtex(Piece *pc)
+{
+    Str t = pc->text;
+    iz  n = startswith(t, "$$") ? 2 : startswith(t, "$") ? 1 : 2;
+    return t.len>=2*n ? takehead(cuthead(t, n), t.len-2*n) : Str{};
+}
+
+// A math piece's scene, laid out in perm, or null if it isn't drawn:
+// not math, refused (as code), or past its room. Parsed twice, so that
+// the scene is all that stays: once to size it, and again, past it, to
+// lay it out from.
+static MathScene *mathscene(Arena *perm, Measure *m, Piece *pc)
+{
+    if (!(pc->flags&PIECE_MATH) || pc->style&STYLE_CODE) {
+        return 0;
+    }
+    Str tex     = mathtex(pc);
+    b32 display = pc->flags & PIECE_DISPLAY;
+    iz  need    = 0;
+    {
+        Arena    probe = *perm;
+        MathTree t     = mathparse(&probe, tex, display);
+        if (t.why.len) {
+            return 0;
+        }
+        need = mathroom(t);
+    }
+    MathScene *sc  = alloc<MathScene>(perm);
+    Arena      dst = carve(perm, need);
+    Arena      tmp = *perm;
+    MathText   mt  = {m, pc->style, fontsize(m, pc->style)};
+    MathMeasure mm = {mathtextadvance, &mt};
+    MathTree   t   = mathparse(&tmp, tex, display);
+    *sc = mathlayout(&dst, t, &mm, tmp);
+    return sc->why.len ? 0 : sc;
+}
+
+
 // Wrapping
 
 struct Wrap {
@@ -216,6 +318,11 @@ struct Wrap {
     i32          bpiece;
     iz           bbyte;
     i32          bruns;   // run count up to and including the break
+    // The math piece laid out last, its scene and em, so that a break
+    // back into it lays it out once
+    i32          mathp;
+    MathScene   *mathsc;
+    f32          mathem;
 };
 
 static void wrapfont(Wrap *w, i32 style)
@@ -223,6 +330,27 @@ static void wrapfont(Wrap *w, i32 style)
     FontMetrics f = w->m->font(w->m->ctx, style);
     if (f.lineh > w->lineh) w->lineh = f.lineh;
     if (f.ascent > w->ascent) w->ascent = f.ascent;
+}
+
+// The current line's height and baseline, grown to hold its formulas:
+// each one's height above the baseline, its depth below, and 0.1 em
+static void mathline(Wrap *w, f32 *h, f32 *base)
+{
+    BlockLayout *bl = w->bl;
+    for (iz i = bl->maths.len-1; i>=0 && bl->maths[i].run>=w->run0; i--) {
+        MathRun *mr  = &bl->maths[i];
+        MathSeg *g   = mr->scene->segs + mr->seg;
+        f32      pad = 0.1f * mr->em;
+        f32      gh  = mr->tag && mr->scene->tagh>g->h ? mr->scene->tagh : g->h;
+        f32      gd  = mr->tag && mr->scene->tagd>g->d ? mr->scene->tagd : g->d;
+        f32      mh  = gh*mr->em + pad;
+        if (mh > *base) {
+            *h   += mh - *base;
+            *base = mh;
+        }
+        f32 md = gd*mr->em + pad;
+        *h = *base+md>*h ? *base+md : *h;
+    }
 }
 
 static void endline(Wrap *w)
@@ -234,8 +362,9 @@ static void endline(Wrap *w)
     l.base = w->ascent;
     l.run0 = w->run0;
     l.nrun = (i32)bl->runs.len - w->run0;
+    mathline(w, &l.h, &l.base);
     bl->lines = push(w->perm, bl->lines, l);
-    w->y       += w->lineh;
+    w->y       += l.h;
     w->x        = w->x0;
     w->run0     = (i32)bl->runs.len;
     w->canbreak = 0;
@@ -269,6 +398,27 @@ static void addrun(Wrap *w, i32 piece, iz b0, iz b1, f32 adv, u32 flags)
     w->x += adv;
 }
 
+// Math piece p's scene, laid out once for the wrap, and its em; null
+// if it isn't drawn, when it wraps as text.
+static MathScene *wrapscene(Wrap *w, i32 p)
+{
+    if (w->mathsc && w->mathp==p) {
+        return w->mathsc;
+    }
+    Piece *pc = &w->pieces[p];
+    w->mathp  = p;
+    w->mathsc = mathscene(w->perm, w->m, pc);
+    w->mathem = mathem(w->m, pc->style);
+    return w->mathsc;
+}
+
+// The units piece p wraps in: a formula's segments, else its bytes
+static iz wrapunits(Wrap *w, i32 p)
+{
+    MathScene *sc = w->pieces[p].flags&PIECE_MATH ? wrapscene(w, p) : 0;
+    return sc ? sc->nsegs : w->pieces[p].text.len;
+}
+
 // Lay out pieces [p0, p1) of the layout's pieces from the current pen.
 static void wrappieces(Wrap *w, i32 p0, i32 p1)
 {
@@ -298,18 +448,37 @@ static void wrappieces(Wrap *w, i32 p0, i32 p1)
             continue;
         }
 
-        Str s = pc->text;
-        for (iz i = 0; i < s.len;) {
+        Str        s  = pc->text;
+        MathScene *sc = pc->flags&PIECE_MATH ? wrapscene(w, p) : 0;
+        iz         n  = sc ? sc->nsegs : s.len;
+        for (iz i = 0; i < n;) {
             iz  start = i;
-            i32 cp    = utf8decode(s, &i);
+            i32 cp    = 'x';  // a formula's segment, as a letter
+            f32 adv   = 0;
+            f32 need  = 0;    // what must fit: a formula's gap need not
+            u32 flags = 0;
+            f32 em    = w->mathem;
+            if (sc) {
+                // Its width and the gap after it, the last's none; one
+                // wider than a line is shrunk to fit
+                // (the last with its \tag, if a display one is here)
+                MathSeg *g    = sc->segs + i++;
+                f32      tag  = i==n ? mathtagroom(sc) : 0;
+                f32      room = w->width>1 ? w->width : 1;
+                adv   = (g->w + tag) * em;
+                em    = adv>room && adv>0 ? em*room/adv : em;
+                need  = (g->w + tag) * em;
+                adv   = (g->w + tag + (i<n ? g->gap : 0)) * em;
+                flags = RUN_NODRAW | RUN_MATH;
+                goto placed;
+            }
+            cp = utf8decode(s, &i);
             if (cp == '\n') {  // a code line ends
                 addrun(w, p, start, i, 0, RUN_NODRAW);
                 endline(w);
                 continue;
             }
 
-            f32 adv   = 0;
-            u32 flags = 0;
             if (cp=='\t' && w->code) {
                 // Stops every 4 of its own font's spaces: code's, not
                 // the prose font's
@@ -322,6 +491,8 @@ static void wrappieces(Wrap *w, i32 p0, i32 p1)
                 adv = m->advance(m->ctx, pc->style, cp);
             }
 
+            need = adv;
+            placed:;
             b32 empty = (i32)w->bl->runs.len == w->run0;
             if (!empty && !w->code && !kbd && cjkbreak(w->prev, cp)) {
                 w->canbreak = 1;  // before this one
@@ -329,12 +500,15 @@ static void wrappieces(Wrap *w, i32 p0, i32 p1)
                 w->bbyte    = start;
                 w->bruns    = (i32)w->bl->runs.len;
             }
-            if (!empty && w->x+adv > w->x0+w->width && !piecespace(cp)) {
+            if (!empty && w->x+need > w->x0+w->width && !piecespace(cp)) {
                 if (w->canbreak && !w->code) {
                     // Move everything after the break to a new line.
                     w->bl->runs.len = w->bruns;
+                    for (; w->bl->maths.len && w->bl->maths[w->bl->maths.len-1].run>=w->bruns;) {
+                        w->bl->maths.len--;
+                    }
                     Run *r = &w->bl->runs[w->bruns-1];
-                    if (r->piece==w->bpiece && r->b1>w->bbyte) {
+                    if (r->piece==w->bpiece && r->b1>w->bbyte && !(r->flags&RUN_MATH)) {
                         r->b1 = (i32)w->bbyte;  // cut within the run
                         r->w  = measure(m, w->pieces[r->piece].style,
                                         {w->pieces[r->piece].text.data+r->b0,
@@ -344,13 +518,15 @@ static void wrappieces(Wrap *w, i32 p0, i32 p1)
                     iz  bb = w->bbyte;
                     endline(w);
                     // Resume from the break.
-                    if (bb == w->pieces[bp].text.len) {
+                    if (bb == wrapunits(w, bp)) {
                         p = bp;  // the loop increments past it
                         goto nextpiece;
                     }
                     p  = bp;
                     pc = &w->pieces[p];
                     s  = pc->text;
+                    sc = pc->flags&PIECE_MATH ? wrapscene(w, p) : 0;
+                    n  = sc ? sc->nsegs : s.len;
                     i  = bb;
                     wrapfont(w, pc->style);
                     continue;
@@ -369,6 +545,27 @@ static void wrappieces(Wrap *w, i32 p0, i32 p1)
                 }
             }
 
+            if (sc) {
+                // The whole formula, as an entity's run is its whole piece
+                addrun(w, p, 0, s.len, adv, flags);
+                MathRun mr = {};
+                mr.scene = sc;
+                mr.seg   = (i32)start;
+                mr.run   = (i32)w->bl->runs.len - 1;
+                mr.em    = em;
+                mr.style = pc->style;
+                mr.tag   = i==n && sc->tagend>sc->tagbeg;
+                mr.tagx  = (sc->segs[start].w + 1) * em;
+                w->bl->maths = push(w->perm, w->bl->maths, mr);
+                w->prev = cp;
+                if (i < n) {
+                    w->canbreak = 1;  // between its segments
+                    w->bpiece   = p;
+                    w->bbyte    = i;
+                    w->bruns    = (i32)w->bl->runs.len;
+                }
+                continue;
+            }
             addrun(w, p, start, i, adv, flags);
             w->prev = cp;
             if (piecespace(cp) && !w->code && !kbd) {
@@ -487,11 +684,17 @@ static BlockLayout *layoutblock(Arena *perm, Measure *m, Doc *d, i32 bi,
     w.x     = x0;
     w.width = w0;
 
-    // A chart: drawn in place of its code, else maybe a note above it
-    ImgBox cb    = chartbox(m, d, bi, w0);
-    b32    drawn = cb.w>0 && cb.h>0;
-    f32    noteh = 0;  // the note's line, and the gap under it
-    if (!drawn && cb.note) {
+    // A chart: drawn in place of its code, else maybe a note above it.
+    // Display math likewise: its code, a note above, if it isn't drawn.
+    ImgBox     cb    = chartbox(m, d, bi, w0);
+    b32        drawn = cb.w>0 && cb.h>0;
+    f32        noteh = 0;  // the note's line, and the gap under it
+    MathScene *msc   = 0;
+    if (b->type==DOC_MATH && b->npiece==1) {
+        msc = mathscene(perm, m, w.pieces);
+    }
+    b32 mathcode = b->type==DOC_MATH && !msc;
+    if ((!drawn && cb.note) || mathcode) {
         FontMetrics f = m->font(m->ctx, STYLE_DIM);
         Line l = {};
         l.h    = f.lineh;
@@ -500,7 +703,7 @@ static BlockLayout *layoutblock(Arena *perm, Measure *m, Doc *d, i32 bi,
         noteh = f.lineh + sp.tight;
     }
 
-    if (b->type==DOC_CODE && !drawn) {
+    if ((b->type==DOC_CODE && !drawn) || mathcode) {
         w.code   = 1;
         w.x0    += sp.pad;
         w.x      = w.x0;
@@ -528,7 +731,46 @@ static BlockLayout *layoutblock(Arena *perm, Measure *m, Doc *d, i32 bi,
     }
 
     ImgBox box = imagebox(m, d, bi, w0);
-    if (drawn) {
+    if (msc) {
+        // Display math: one line, 0.25 em above and below, its formula
+        // centered in the room, else left of its tag at the right; the
+        // two shrunk to fit if they don't
+        f32 em  = mathem(m, w.pieces[0].style);
+        b32 tag = msc->tagend > msc->tagbeg;
+        f32 fw  = msc->w * em;
+        f32 tw  = tag ? msc->tagw*em : 0;
+        f32 gap = tag ? em : 0;
+        if (fw+tw+gap > w0) {
+            f32 k = (w0>1 ? w0 : 1) / (fw+tw+gap);
+            em *= k;  fw *= k;  tw *= k;  gap *= k;
+        }
+        f32 fx = x0 + (w0 - fw)/2;
+        if (tag && fx+fw > x0+w0-tw-gap) {
+            fx = x0 + w0 - tw - gap - fw;
+        }
+        f32 h   = (msc->h>msc->tagh ? msc->h : msc->tagh) * em;
+        f32 dp  = (msc->d>msc->tagd ? msc->d : msc->tagd) * em;
+        f32 pad = 0.25f * em;
+        Run r = {};
+        r.x     = fx;
+        r.w     = fw;
+        r.b1    = (i32)w.pieces[0].text.len;
+        r.flags = RUN_NODRAW | RUN_MATH;
+        bl->runs = push(perm, bl->runs, r);
+        MathRun mr = {};
+        mr.scene = msc;
+        mr.em    = em;
+        mr.tagx  = x0 + w0 - tw - fx;
+        mr.tag   = tag;
+        mr.style = w.pieces[0].style;
+        bl->maths = push(perm, bl->maths, mr);
+        Line l = {};
+        l.h    = pad + h + dp + pad;
+        l.base = pad + h;
+        l.nrun = 1;
+        bl->lines = push(perm, bl->lines, l);
+        w.y = l.h;
+    } else if (drawn) {
         // The chart: its code's first and last pieces, runs drawing
         // nothing across its box, so that a spec of thousands of pieces
         // has two runs, on one line its height
@@ -579,7 +821,7 @@ static BlockLayout *layoutblock(Arena *perm, Measure *m, Doc *d, i32 bi,
     }
 
     f32 h = w.y;
-    if (b->type==DOC_CODE && !drawn) {
+    if ((b->type==DOC_CODE && !drawn) || mathcode) {
         h += sp.pad;
         adddeco(&w, DECO_CODEBG, x0, noteh, w0, h-noteh, "");
     }
@@ -621,9 +863,20 @@ static TableShape tableshape(Doc *d, i32 bi)
     return r;
 }
 
+// A piece's width on one line: a formula's box, else its text's
+static f32 piecewidth(Arena *perm, Measure *m, Piece *pc)
+{
+    if (pc->flags & (PIECE_HARD|PIECE_SOFT)) {
+        return m->advance(m->ctx, pc->style, ' ');
+    }
+    MathScene *sc = pc->flags&PIECE_MATH ? mathscene(perm, m, pc) : 0;
+    return sc ? (sc->w + mathtagroom(sc))*mathem(m, pc->style) : measure(m, pc->style, pc->text);
+}
+
 // The widest word of a cell's pieces, as wrappieces breaks them: at
-// spaces and line breaks, and between CJK characters.
-static f32 cellword(Measure *m, Piece *pieces, i32 npiece)
+// spaces and line breaks, and between CJK characters; a formula's
+// widest segment, joined to the text on either side.
+static f32 cellword(Arena *perm, Measure *m, Piece *pieces, i32 npiece)
 {
     f32 best = 0;
     f32 word = 0;
@@ -633,6 +886,19 @@ static f32 cellword(Measure *m, Piece *pieces, i32 npiece)
         if (pc->flags & (PIECE_HARD|PIECE_SOFT)) {
             word = 0;
             prev = ' ';
+            continue;
+        }
+        MathScene *sc = pc->flags&PIECE_MATH ? mathscene(perm, m, pc) : 0;
+        if (sc) {
+            f32 em = mathem(m, pc->style);
+            f32 last = sc->nsegs ? (sc->segs[sc->nsegs-1].w + mathtagroom(sc))*em : 0;
+            for (iz g = 0; g < sc->nsegs; g++) {
+                word += g==sc->nsegs-1 ? last : sc->segs[g].w*em;
+                best  = word>best ? word : best;
+                word  = 0;
+            }
+            word = last;
+            prev = 'x';
             continue;
         }
         for (iz i = 0; i < pc->text.len;) {
@@ -729,13 +995,10 @@ static BlockLayout *layouttable(Arena *perm, Measure *m, Doc *d, i32 bi,
         DocBlock *c  = &d->blocks[bi+i];
         f32    cw = 2*sp.pad;
         for (i32 k = 0; k < c->npiece; k++) {
-            Piece *pc = &d->pieces[c->piece0+k];
-            cw += pc->flags&(PIECE_HARD|PIECE_SOFT)
-                ? m->advance(m->ctx, pc->style, ' ')
-                : measure(m, pc->style, pc->text);
+            cw += piecewidth(perm, m, &d->pieces[c->piece0+k]);
         }
         natural[c->col] = cw>natural[c->col] ? cw : natural[c->col];
-        f32 lw = 2*sp.pad + cellword(m, d->pieces.data+c->piece0, c->npiece);
+        f32 lw = 2*sp.pad + cellword(perm, m, d->pieces.data+c->piece0, c->npiece);
         least[c->col] = lw>least[c->col] ? lw : least[c->col];
     }
     for (i32 c = 0; c < ncols; c++) {
@@ -932,10 +1195,10 @@ static i32 pieceoff(Piece *p, iz i)
 {
     if (p->flags & PIECE_SYNTH) {
         return p->off;
-    } else if (p->len == p->text.len) {
+    } else if (!pieceatomic(p)) {
         return p->off + (i32)i;
     }
-    return i ? p->off+p->len : p->off;  // an entity is indivisible
+    return i ? p->off+p->len : p->off;  // an entity or formula is indivisible
 }
 
 // Source range of a run.
@@ -978,7 +1241,7 @@ static f32 runx(Measure *m, Piece *pieces, Run *r, i32 off)
         return r->x;
     } else if (off >= runend(pieces, r)) {
         return r->x + r->w;
-    } else if (p->flags&PIECE_SYNTH || p->len!=p->text.len || r->flags) {
+    } else if (p->flags&PIECE_SYNTH || pieceatomic(p) || r->flags) {
         return r->x + r->w;
     }
     f32 pen = r->x;
@@ -1059,7 +1322,7 @@ static i32 blockhit(Measure *m, Doc *d, Placed *p, f32 x, f32 y)
         }
     }
     Run *last = &bl->runs[l->run0+l->nrun-1];
-    if (last->flags & RUN_NODRAW) {
+    if (last->flags&RUN_NODRAW && !(last->flags&RUN_MATH)) {
         return runbeg(pieces, last);  // before the break, not after it
     }
     return runend(pieces, last);
@@ -1078,6 +1341,21 @@ struct MsgRow {
 // of a file at its own offset, else all zero. With m, x is the offset's
 // place on the row, in the last of its runs that begins at or before
 // it, or 0 on an empty row.
+// Whether a line goes on with a formula begun on a line before it, so
+// that it doesn't begin a row at that formula's offset
+static b32 linegoeson(BlockLayout *bl, Line *l)
+{
+    if (!l->nrun || !(bl->runs[l->run0].flags & RUN_MATH)) {
+        return 0;
+    }
+    for (iz i = 0; i < bl->maths.len; i++) {
+        if (bl->maths[i].run == l->run0) {
+            return bl->maths[i].seg > 0;
+        }
+    }
+    return 0;
+}
+
 static MsgRow msgrowat(Measure *m, Doc *d, MsgLayout *ml, i32 off)
 {
     MsgRow  r      = {};
@@ -1093,7 +1371,9 @@ static MsgRow msgrowat(Measure *m, Doc *d, MsgLayout *ml, i32 off)
         for (iz i = 0; i < bl->lines.len; i++) {
             Line *l = &bl->lines[i];
             i32   b = 0;
-            if (l->nrun) {
+            if (linegoeson(bl, l)) {
+                continue;
+            } else if (l->nrun) {
                 b = runbeg(pieces, &bl->runs[l->run0]);
             } else if (blk->type == DOC_LINE) {
                 b = blk->off0;  // an empty line of a file, at its own offset
@@ -1117,7 +1397,9 @@ static MsgRow msgrowat(Measure *m, Doc *d, MsgLayout *ml, i32 off)
         Run *runs = rowp->bl->runs.data + row->run0;
         i32  k    = 0;
         for (i32 j = 1; j < row->nrun; j++) {
-            k = runbeg(rowpcs, &runs[j])<=off ? j : k;
+            // the first of a formula's runs, not its last
+            i32 rb = runbeg(rowpcs, &runs[j]);
+            k = rb<=off && rb>runbeg(rowpcs, &runs[k]) ? j : k;
         }
         r.x = runx(m, rowpcs, &runs[k], off);
     }
@@ -1146,7 +1428,7 @@ static i32 msgrowfrom(Doc *d, MsgLayout *ml, i32 off, i32 end)
         Piece       *pieces = d->pieces.data + blk->piece0;
         for (iz i = 0; i < bl->lines.len; i++) {
             Line *l = &bl->lines[i];
-            i32   b = l->nrun ? runbeg(pieces, &bl->runs[l->run0]) : -1;
+            i32   b = l->nrun && !linegoeson(bl, l) ? runbeg(pieces, &bl->runs[l->run0]) : -1;
             best = b>=off && b<best ? b : best;
         }
     }

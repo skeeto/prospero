@@ -65,6 +65,7 @@
 #include "sched.cpp"
 #include "highlight.cpp"
 #include "chart.cpp"   // pure: Vega-Lite specs to scenes (chartui.cpp draws them)
+#include "math.cpp"    // pure: TeX math to scenes (mathui.cpp draws them)
 #include "doc.cpp"
 #include "layout.cpp"
 #include "view.cpp"
@@ -353,6 +354,9 @@ struct Fonts {
     ImFont   *bolditalic;
     ImFont   *mono;
     ImFont   *monobold;
+    ImFont   *math[MF_N];     // KaTeX's fonts, by MF_* (mathui.cpp)
+    f32       mathems[MF_N];  // each one's line height in ems (fontlineems)
+    f32       proseems;       // and prose's
     f32       size;      // base pixel size, scaled
     BakedSlot baked[32];
     i32       gen;       // bumped each frame: baked fonts may be discarded
@@ -1579,6 +1583,24 @@ struct Charts {
     i32       nseen;
 };
 
+// A formula on screen, for the checklist (--drive): its TeX, as its
+// piece's text (delimiters and all), hashed, and whether it was drawn,
+// else why not (mathui.cpp's mathseen).
+enum : i32 { MATH_SEEN = 16 };
+
+struct MathSeen {
+    u64 tex;
+    i64 frame;
+    b32 drawn;
+    u8  why[96];
+    i32 whylen;
+};
+
+struct Maths {
+    MathSeen seen[MATH_SEEN];  // by TeX, round
+    i32      nseen;
+};
+
 // An export of a session: Markdown made from its view, or its log as
 // it is, events.jsonl, read here or through its host (file, in base64
 // parts). A session not viewed here is opened first. Saved where the
@@ -2271,6 +2293,7 @@ struct Gui {
     Images             img;        // screenshots
     Inlines            inl;        // images in text (inline.cpp)
     Charts             chart;      // charts in text (chartui.cpp)
+    Maths              math;       // formulas seen, for the checklist (mathui.cpp)
     b32                outopen;
     b32                outfocus;   // brought to the front next frame
 
@@ -14190,6 +14213,7 @@ static void browseprune(Gui *, Arena);
 #include "navgui.cpp"  // after files.cpp and term.cpp: FileTab, TermTab
 #include "inline.cpp"  // after files.cpp and navgui.cpp: guifsput, navjump
 #include "chartui.cpp" // after inline.cpp: its cache holds charts' data
+#include "mathui.cpp"
 #include "browse.cpp"  // after files.cpp: guifsput, filelocal, reqheld
 #include "a11y_imgui.cpp"
 #include "builtin.cpp"
@@ -16880,6 +16904,11 @@ enum : i32 {
     CHK_CHARTCOPY,    // the clipboard holds the spec of the chart text
                       // drawn lately, as its block's code
     CHK_CHARTQUIET,   // no frames while idle, charts shown
+    CHK_MATH,         // the formula whose TeX is text (as written, with
+                      // its delimiters) drawn lately
+    CHK_MATHNOTE,     // text "TEX|REASON": that formula on screen lately,
+                      // not drawn, its reason starting REASON
+    CHK_MATHCOPY,     // the clipboard holds text, a formula's TeX
     CHK_THINKFOLD,
     CHK_THINKGREW,
     CHK_THINKQUIET,
@@ -17374,6 +17403,7 @@ static Str chknames[] = {
     "a chart drawn from its spec", "a chart not drawn says why",
     "the chart's readout is as said", "the chart shows its source as said",
     "the chart's spec copied", "no frames while charts show",
+    "a formula drawn", "a formula not drawn says why", "a formula's TeX copied",
     "reasoning streams folded to one header with its count and clock",
     "the folded header's count grew as it streamed",
     "a pause in reasoning drew its clock each second, and little more",
@@ -20975,6 +21005,29 @@ static DriveOp m3ops[] = {
     {OP_MOVE, T_EMPTY, 0, 0, 1000, ""},
     {OP_MARK, 0, 0, 0, 2500, ""},
     {OP_CHECK, CHK_CHARTQUIET, 0, 0, 0, ""},
+    // Math (mathui.cpp): inline in each delimiter, display, beside a
+    // price that stays text; two not drawn, each saying why; a
+    // formula's TeX copied from the text menu
+    {OP_MOVE, T_TRANSCRIPT, 0, 0, 100, ""},
+    {OP_PROMPT, 0, 0, 0, 1500, "Show the math."},
+    {OP_WAIT, W_IDLE, 0, 0, 10000, ""},
+    {OP_WAIT, W_NAMED, 0, 0, 2000, "math \\(\\alpha \\le \\beta\\)"},
+    {OP_CHECK, CHK_MATH, 0, 0, 0, "$x^2 + y^2 = r^2$"},
+    {OP_CHECK, CHK_MATH, 0, 0, 0, "\\(\\alpha \\le \\beta\\)"},
+    {OP_CHECK, CHK_MATH, 0, 0, 0, "$$\\sum_{n=0}^\\infty \\frac{f^{(n)}(a)}{n!}(x-a)^n$$"},
+    {OP_CHECK, CHK_MATH, 0, 0, 0, "\\[\\int_a^b f(x)\\,dx = F(b) - F(a)\\]"},
+    {OP_CHECK, CHK_MATHNOTE, 0, 0, 0, "$$\\foo$$|unknown command \\foo"},
+    {OP_CHECK, CHK_MATHNOTE, 0, 0, 0, "$\\frac{a}$|missing argument"},
+    {OP_SHOT, 0, 0, 0, 300, "math"},
+    {OP_CLIPTEXT, 0, 0, 0, 100, "not the formula"},
+    {OP_MOVE, T_NAMED, 0, 0, 300, "math \\(\\alpha \\le \\beta\\)"},
+    {OP_RDOWN, 0, 0, 0, 60, ""},
+    {OP_RUP, 0, 0, 0, 500, ""},
+    {OP_MOVE, T_NAMED, 0, 0, 300, "text copy latex"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_CHECK, CHK_MATHCOPY, 0, 0, 0, "\\(\\alpha \\le \\beta\\)"},
+    {OP_CLIPBACK, 0, 0, 0, 100, ""},
     // A file here on a file system that stops responding (a test hook
     // stalls its path on the window's file workers): a slow one says
     // "Reading..." and opens; a dead one says so once its worker is
@@ -29916,6 +29969,47 @@ static b32 drivechartdone(Gui *g)
     return 1;
 }
 
+// CHK_MATH, CHK_MATHNOTE, CHK_MATHCOPY (mathui.cpp's mathseen)
+static b32 drivemathcheck(Gui *g, i32 chk)
+{
+    DriveOp *op = &g->ops[g->drivepc-1];
+    Arena    a  = g->frame;
+    Buf      b(&a, 1024);
+    b32      ok = 0;
+    if (chk == CHK_MATHCOPY) {
+        char const *t   = ImGui::GetClipboardText();
+        Str         got = t ? Str{(u8 *)t, (iz)__builtin_strlen(t)} : Str{};
+        print(&b, "drive: the clipboard \"");
+        print(&b, takehead(got, got.len<80 ? got.len : 80));
+        print(&b, "\"");
+        ok = got == op->text;
+        guilog(g, finish(&b));
+        return ok;
+    }
+    Cut       c   = cut(op->text, '|');
+    u64       key = mathkey(c.head);
+    MathSeen *s   = 0;
+    for (i32 i = 0; !s && i < MATH_SEEN; i++) {
+        MathSeen *k = &g->math.seen[i];
+        s = k->tex==key && k->frame && k->frame>=g->total.frames-3 ? k : 0;
+    }
+    print(&b, "drive: the formula ");
+    print(&b, c.head);
+    if (!s) {
+        print(&b, " was not on screen lately");
+    } else if (s->drawn) {
+        print(&b, " was drawn");
+        ok = chk == CHK_MATH;
+    } else {
+        Str why = {s->why, s->whylen};
+        print(&b, " was not drawn: ");
+        print(&b, why);
+        ok = chk==CHK_MATHNOTE && startswith(why, c.tail);
+    }
+    guilog(g, finish(&b));
+    return ok;
+}
+
 static b32 drivechartcheck(Gui *g, i32 chk)
 {
     DriveOp   *op = &g->ops[g->drivepc-1];
@@ -32952,6 +33046,10 @@ static b32 drivecheck(Gui *g, i32 chk)
     case CHK_CHARTSRC:
     case CHK_CHARTCOPY:
         return drivechartcheck(g, chk);
+    case CHK_MATH:
+    case CHK_MATHNOTE:
+    case CHK_MATHCOPY:
+        return drivemathcheck(g, chk);
     case CHK_CHARTQUIET:
         return drivequiet(g, g->frame, "with charts shown",
                           2 + 3*(g->saves - g->marksaves));
@@ -35173,6 +35271,11 @@ static void loadfonts(Gui *g)
     f->bolditalic = addface(fontbold(), bold|italic);
     f->mono       = addface(fontmono(), 0);
     f->monobold   = addface(fontmono(), bold);
+    for (i32 i = 0; i < MF_N; i++) {
+        f->math[i]    = addfont(fontkatex(i), 0, 0);
+        f->mathems[i] = fontlineems(fontkatex(i), 0);
+    }
+    f->proseems   = fontlineems(fontroboto(), 0);
     f->size       = FONT_BASE;
     g->measure.advance = fontadvance;
     g->measure.font    = fontmetrics;

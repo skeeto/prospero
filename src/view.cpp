@@ -5109,10 +5109,18 @@ static b32 wordbyte(u8 c)
 
 // The word around an offset: letters, digits, underscores and non-ASCII;
 // otherwise the single character there.
+static Piece *mathat(Doc *, i32);
+
 static Range wordat(View *v, Pos p)
 {
     Str s = v->msgs[p.msg].text;
     Range r = {{p.msg, p.off}, {p.msg, p.off}};
+    Piece *pc = v->msgs[p.msg].lines ? 0 : mathat(msgdoc(v, p.msg), p.off);
+    if (pc && pieceatomic(pc)) {
+        r.beg.off = pc->off;  // a formula drawn is one word
+        r.end.off = pc->off + pc->len;
+        return r;
+    }
     if (p.off>=s.len || !wordbyte(s[p.off])) {
         if (p.off < s.len) {
             iz i = p.off;
@@ -5147,6 +5155,30 @@ static i32 blockat(Doc *d, i32 off)
         }
     }
     return (i32)lo;
+}
+
+// The formula at source offset off of a document, or null: its piece.
+// A hit on a formula's right half is its end (runhit), so one ending at
+// off counts too, after one beginning there.
+static Piece *mathat(Doc *d, i32 off)
+{
+    i32 b = d->maths ? blockat(d, off) : -1;
+    if (b < 0) {
+        return 0;
+    }
+    DocBlock *k    = &d->blocks[b];
+    Piece    *ends = 0;
+    for (i32 i = 0; i < k->npiece; i++) {
+        Piece *pc = &d->pieces[k->piece0+i];
+        if (!(pc->flags & PIECE_MATH)) {
+            continue;
+        } else if (off>=pc->off && off<pc->off+pc->len) {
+            return pc;
+        } else if (off == pc->off+pc->len) {
+            ends = pc;
+        }
+    }
+    return ends;
 }
 
 static Range blockrange(View *v, Pos p)
@@ -5212,7 +5244,7 @@ static Str piececlip(Piece *p, i32 s, i32 e)
 {
     if (p->flags & PIECE_SYNTH) {
         return p->off>=s && p->off<e ? p->text : Str{};
-    } else if (p->len != p->text.len) {
+    } else if (pieceatomic(p)) {
         return p->off<e && p->off+p->len>s ? p->text : Str{};
     }
     i32 b = p->off>s ? p->off : s;
@@ -5589,7 +5621,7 @@ static FindText findtext(Arena *a, Doc *d)
             for (iz c = 0; c < p->text.len; c++) {
                 if (p->flags & PIECE_SYNTH) {
                     findput(&f, p->text[c], p->off, p->off);
-                } else if (p->len != p->text.len) {
+                } else if (pieceatomic(p)) {
                     findput(&f, p->text[c], p->off, p->off+p->len);
                 } else {
                     findput(&f, p->text[c], p->off+(i32)c, p->off+(i32)c+1);

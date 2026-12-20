@@ -414,6 +414,30 @@ static void test_view(Test *t)
         expect(t, "view.all", istr(&a, r.end.msg*100 + r.end.off), "31");
     }
 
+    // Math: a formula is one word, and copies as its TeX, delimiters
+    // and all; a display one as its own paragraph
+    {
+        Arena a = perm;
+        View *v = testview(&a);
+        Str   md = "Let $x^2$ be.\n\n$$\\frac ab$$\n";
+        addmsg(v, VIEW_ASSISTANT, md);
+        Range w = wordat(v, {0, 6});
+        expect(t, "view.mathword", istr(&a, w.beg.off*100 + w.end.off), "409");
+        w = wordat(v, {0, 9});  // its right half's hit
+        expect(t, "view.mathwordend", istr(&a, w.beg.off*100 + w.end.off), "409");
+        w = wordat(v, {0, 1});
+        expect(t, "view.mathnotword", istr(&a, w.beg.off*100 + w.end.off), "3");
+        selset(v, 0, 0, 0, (i32)md.len);
+        expect(t, "view.mathcopy", copysel(v, &a, COPY_TEXT), "Let $x^2$ be.\n\n$$\\frac ab$$");
+        selset(v, 0, 5, 0, 7);
+        expect(t, "view.mathcopypart", copysel(v, &a, COPY_TEXT), "$x^2$");
+        Piece *pc = mathat(msgdoc(v, 0), 16);
+        expect(t, "view.mathat", pc ? pc->text : Str("none"), "$$\\frac ab$$");
+        expect(t, "view.mathatnone", istr(&a, !mathat(msgdoc(v, 0), 1)), "1");
+        pc = mathat(msgdoc(v, 0), 9);
+        expect(t, "view.mathatend", pc ? pc->text : Str("none"), "$x^2$");
+    }
+
     // Copy as text: piece texts, code byte-exact, list markers, table
     // cells by tabs, and messages and blocks by blank lines
     {

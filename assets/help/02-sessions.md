@@ -508,6 +508,22 @@ job or turn ends, a chart's data file is checked like an image, and
 the chart drawn again if it changed, so a CSV the agent rewrites shows
 anew.
 
+Math written as TeX draws as a typeset formula, as KaTeX draws it and
+in its fonts: inline between `$` and `$`, or `\(` and `\)`, and on
+lines of its own between `$$` and `$$`, or `\[` and `\]`. A `$` opens
+a formula only after a space or punctuation, with no space just
+inside, and closes one only before a space or punctuation, so prices
+such as "$5 and $10" stay text; `\$` is a plain dollar sign. A formula
+is a single unit: a double click selects it, Copy gives its TeX with
+its delimiters, and right-clicking one offers Copy LaTeX. Most of what
+models write draws: fractions, roots, scripts, sums and integrals,
+`\left` and `\right`, accents, matrices, cases, aligned equations,
+`\text`, `\color` and `\tag`. One that doesn't, such as one with a
+`\newcommand` or a command it doesn't know, shows as code, with why in
+its tooltip or, for one on its own lines, a dim line above it, such as
+"Math not drawn: unknown command \foo". A formula still streaming is
+text until its closing delimiter comes.
+
 An HTML or SVG file (`.html`, `.htm`, `.xhtml`, `.svg`) has Open in
 browser: in a link's menu, in its Files tab's menu and toolbar, and
 beside an SVG image. HTML opens in your browser; an SVG opens in what

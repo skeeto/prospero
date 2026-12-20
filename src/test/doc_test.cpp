@@ -14,7 +14,7 @@ static Str docshow(Arena *a, Doc *d)
     Buf b(a, 256);
     for (iz i = 0; i < d->blocks.len; i++) {
         DocBlock *k = &d->blocks[i];
-        static char const types[] = "PHCIRTLSG";
+        static char const types[] = "PHCIRTLSGM";
         putbyte(&b, (u8)types[k->type]);
         if (k->type == DOC_HEADING) print(&b, (i64)k->level);
         if (k->depth) { print(&b, " d"); print(&b, (i64)k->depth); }
@@ -31,6 +31,7 @@ static Str docshow(Arena *a, Doc *d)
         if (k->task) print(&b, k->task==2 ? Str(" [x]") : Str(" [ ]"));
         if (k->cont) print(&b, " +");
         if (k->type == DOC_IMAGE) { print(&b, " src="); print(&b, d->links[k->img]); }
+        if (k->why.len) { print(&b, " why="); print(&b, k->why); }
         if (k->lang.len) { print(&b, " lang="); print(&b, k->lang); }
         if (k->type==DOC_CODE && k->fence && !k->closed) print(&b, " open");
         if (k->chart) { print(&b, " chart"); print(&b, (i64)k->chart); }
@@ -56,6 +57,7 @@ static Str docshow(Arena *a, Doc *d)
             if (p->flags & PIECE_SYNTH) { putbyte(&b, '~'); any = 1; }
             if (p->flags & PIECE_KBD0)  { putbyte(&b, '['); any = 1; }
             if (p->flags & PIECE_KBD1)  { putbyte(&b, ']'); any = 1; }
+            if (p->flags & PIECE_MATH)  { putbyte(&b, p->flags&PIECE_DISPLAY ? '%' : '$'); any = 1; }
             if (p->hl) {
                 putbyte(&b, '/');
                 print(&b, hlclasses[p->hl]);
@@ -108,7 +110,7 @@ static Str doccheck(Arena *a, Doc *d)
             last = p->off;
             if (p->flags & PIECE_SYNTH) {
                 if (p->len) return concat(a, "synthetic len ", istr(a, k->piece0+j));
-            } else if (p->len == p->text.len) {
+            } else if (!pieceatomic(p)) {
                 Str at = takehead(cuthead(src, p->off), p->len);
                 if (!(at == p->text)) {
                     return concat(a, "piece text ", istr(a, k->piece0+j));
@@ -667,4 +669,68 @@ static void test_doc(Test *t)
     }
 
     test_docsource(t);
+}
+
+// Math: each delimiter, prices kept text, formulas that fail as code,
+// and display math split off as an image is
+static void test_docmath(Test *t)
+{
+    Arena perm = t->perm;
+    struct { Str name, src, want; } cases[] = {
+        {"docmath.dollar", "so $x^2$ is", "P: so |$:$x^2$| is\n"},
+        {"docmath.paren", "so \\(x^2\\) is", "P: so |$:\\(x^2\\)| is\n"},
+        {"docmath.display", "a $$x$$ b", "P: a \nM +: %:$$x$$\nP +:  b\n"},
+        {"docmath.bracket", "\\[\nx = \\frac12\n\\]",
+         "M: %:\\[ x = \\frac12 \\]\n"},
+        {"docmath.alone", "$$\nx\n$$\n\nnext", "M: %:$$ x $$\nP: next\n"},
+        {"docmath.item", "- see \\[x^2\\] here",
+         "I d1 -: see \nM d1 +: %:\\[x^2\\]\nI d1 +:  here\n"},
+        {"docmath.prices", "$5 and $10", "P: $5 and $10\n"},
+        // A $ in markup before a formula isn't its opener
+        {"docmath.refdef", "[r]: http://e.com/$5\n\n$x$ b", "P: $:$x$| b\n"},
+        {"docmath.linkdest", "[a](u$v)$x$ b", "P: l:a|$:$x$| b\n"},
+        {"docmath.linkdestnl", "[a](u$)\n$x$ b", "P: l:a|~:\\n|$:$x$| b\n"},
+        {"docmath.imgdest", "![i](p$.png)$x$", "G src=p$.png: id:i\nP +: $:$x$\n"},
+        {"docmath.linktitle", "[a](u \"t$\")$x$", "P: l:a|$:$x$\n"},
+        // A link edge between \( and \): text
+        {"docmath.empty", "$$$$ a", "P: $$$$ a\n"},
+        {"docmath.quotedisplay", "> $$\n> x\n> $$", "M q1: %:$$ x $$\n"},
+        {"docmath.escdollar", "$\\$x$ y", "P: $:$\\$x$| y\n"},
+        {"docmath.inlink", "[$x$](u$)", "P: l$:$x$\n"},
+        {"docmath.parenlink", "[\\(a](u) b\\)", "P: l:(|l:a| b|)\n"},
+        // Classic Mac line endings in a quote
+        {"docmath.quotecr", "> a $x\r> y$ b", "P q1: a |$:$x y$| b\n"},
+        {"docmath.quotecrparen", "> a \\(x\r> y\\) b", "P q1: a |$:\\(x y\\)| b\n"},
+        {"docmath.earns", "costs $5 and earns $", "P: costs |$|5 and earns |$\n"},
+        {"docmath.digit", "$x$5", "P: $x$5\n"},
+        {"docmath.escaped", "\\$x\\$", "P: $|x|$\n"},
+        {"docmath.code", "`$x$` and `\\(y\\)`", "P: c:$x$| and |c:\\(y\\)\n"},
+        {"docmath.notopen", "\\\\(x\\\\)", "P: \\|(x|\\|)\n"},
+        {"docmath.words", "\\[1\\] and \\[sic\\]", "P: [|1|]| and |[|sic|]\n"},
+        {"docmath.unclosed", "\\(x\n\ny\\)", "P: (|x\nP: y|)\n"},
+        {"docmath.fails", "a $\\foo$ b", "P: a |c$:$\\foo$| b\n"},
+        {"docmath.failsblock", "$$\\foo$$",
+         "M why=unknown command \\foo: c%:$$\\foo$$\n"},
+        {"docmath.heading", "# A $$x$$", "H1: A |%:$$x$$\n"},
+        {"docmath.cell", "|a|\n|-|\n|\\[x^2\\]|", "T t0r0c0: h:a\nT t0r1c0: %:\\[x^2\\]\n"},
+        {"docmath.link", "[$$x$$](u)", "P: l%:$$x$$\n"},
+        {"docmath.quote", "> \\[a\n> \\\\ b\\]", "M q1: %:\\[a \\\\ b\\]\n"},
+        {"docmath.escapes", "$a\\\\b \\{c\\}$", "P: $:$a\\\\b \\{c\\}$\n"},
+        {"docmath.styled", "*see $x$*", "P: i:see |i$:$x$\n"},
+        // md4c pairs the inner $s, the formula's are text: \( \) for this
+        {"docmath.text", "$\\text{a $y$ b}$", "P: $\\text{a |$:$y$| b}$\n"},
+        {"docmath.textparen", "\\(\\text{a $y$ b}\\)", "P: $:\\(\\text{a $y$ b}\\)\n"},
+    };
+    for (iz i = 0; i < countof(cases); i++) {
+        Arena a   = perm;
+        Str   bad = {};
+        Doc  *d   = parsedoc(&a, cases[i].src, 0);
+        bad = doccheck(&a, d);
+        expect(t, cases[i].name, bad.len ? bad : docshow(&a, d), cases[i].want);
+    }
+
+    // What the user typed, each line break kept
+    Arena a = perm;
+    Doc  *d = parsedoc(&a, "x\n$y$", 0, 1);
+    expect(t, "docmath.typed", docshow(&a, d), "P: x|~:\\n|$:$y$\n");
 }

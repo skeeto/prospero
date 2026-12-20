@@ -346,6 +346,7 @@ static FontMetrics fontmetrics(void *ctx, i32 style)
     f32 size = stylesize(f, style);
     r.lineh  = (f32)(i32)(size*1.3f + 0.5f);
     r.ascent = (f32)(i32)(stylebaked(f, style)->Ascent + (r.lineh - size)/2 + 0.5f);
+    r.size   = f->proseems>0 ? size/f->proseems : 0;  // its em: ImGui's size is a line
     return r;
 }
 
@@ -1275,6 +1276,8 @@ static void drawinline(Gui *, Arena, ImDrawList *, ImDrawListSplitter *, GuiSess
 static void drawchart(Gui *, Arena, ImDrawList *, ImDrawListSplitter *, GuiSession *,
                       ImgWhere *, View *, Doc *, i32, Placed *, ImVec2, Range, f32, b32);
 static b32  drawchartbuttons(Gui *, Arena, View *, i32, i32, f32, f32, b32);
+static void drawmath(Gui *, ImDrawList *, MathRun *, ImVec2, u32, f32);
+static void mathitems(Gui *, Arena, Doc *, Placed *, ImVec2, b32);
 static Str  chartitemname(Arena *, View *, i32, i32, Str);
 
 static void drawblock(Gui *g, Arena scratch, ImDrawList *dl, ImDrawListSplitter *sp,
@@ -1328,12 +1331,27 @@ static void drawblock(Gui *g, Arena scratch, ImDrawList *dl, ImDrawListSplitter 
         }
     }
 
+    if (b->type==DOC_MATH && !bl->maths.len && bl->lines.len) {
+        // Display math not drawn: its code, under why
+        Arena        a    = scratch;
+        Line        *ln   = &bl->lines[0];
+        ImFontBaked *bk   = stylebaked(f, STYLE_DIM);
+        Str          why  = b->why.len ? b->why : Str("too long");
+        Str          note = concat(&a, "Math not drawn: ", why);
+        Spacing      spc  = spacing(&g->measure);
+        ImVec2       at   = v2(ox + blockindent(&spc, b), oy + ln->y + ln->base - bk->Ascent);
+        sp->SetCurrentChannel(dl, CH_TEXT);
+        dl->AddText(stylefont(f, STYLE_DIM), stylesize(f, STYLE_DIM), at,
+                    fade(pal->dim, alpha), note.cdata, note.cdata+note.len);
+    }
+
     b32 selected = !poseq(sel.beg, sel.end) && sel.beg.msg<=msg && msg<=sel.end.msg;
     i32 candat   = -1;  // the last candidate piece looked up, and whether a link
     b32 candlink = 0;
     Str candref  = {};  // and the reference it is
     i32 s0 = sel.beg.msg<msg ? 0 : sel.beg.off;
     i32 s1 = sel.end.msg>msg ? 0x7fffffff : sel.end.off;
+    iz  mi = 0;  // the formulas' segments, in run order
     for (iz li = 0; li < bl->lines.len; li++) {
         Line *l  = &bl->lines[li];
         f32   ly = oy + l->y;
@@ -1386,6 +1404,17 @@ static void drawblock(Gui *g, Arena scratch, ImDrawList *dl, ImDrawListSplitter 
                     sp->SetCurrentChannel(dl, CH_SEL);
                     dl->AddRectFilled(v2(ox+x0, ly), v2(ox+x1, ly+l->h), pal->sel);
                 }
+            }
+            if (r->flags & RUN_MATH) {
+                i32 ri = l->run0 + k;
+                for (; mi<bl->maths.len && bl->maths[mi].run<ri; mi++) {}
+                if (mi<bl->maths.len && bl->maths[mi].run==ri) {
+                    u32 col = x1>x0 ? pal->seltext : piececolor(pal, pc, 0, d->plain);
+                    sp->SetCurrentChannel(dl, CH_TEXT);
+                    drawmath(g, dl, &bl->maths[mi], v2(ox + r->x, ly + l->base),
+                             fade(col, alpha), alpha);
+                }
+                continue;
             }
             if (r->flags & RUN_NODRAW) {
                 continue;
@@ -5109,6 +5138,11 @@ static void drawmsgtext(Gui *g, Arena scratch, ImDrawList *dl, ImDrawListSplitte
             break;
         }
         drawblock(g, scratch, dl, sp, d, i, pl, origin, sel, mk, top, bot, alpha, from);
+        if (d->maths) {
+            ImGui::PushID(i);
+            mathitems(g, scratch, d, pl, origin, 0);
+            ImGui::PopID();
+        }
         if (at && d->blocks[pl->block].type==DOC_IMAGE) {
             drawinline(g, scratch, dl, sp, s, at, d, i, pl, origin, sel, alpha, 0);
         } else if (d->blocks[pl->block].chart) {
@@ -5158,6 +5192,9 @@ static f32 drawtail(Gui *g, Arena scratch, ImDrawList *dl, ImDrawListSplitter *s
             break;
         } else if (y+pl->bl->h >= c0) {
             drawblock(g, scratch, dl, sp, d, i, pl, origin, none, &mk, c0, c1, alpha, 0);
+            if (d->maths) {
+                mathitems(g, scratch, d, pl, origin, 1);
+            }
             if (d->blocks[pl->block].type == DOC_IMAGE) {
                 ImgWhere where = {};
                 ImgWhere *at   = msgimages(ta->v, i, &where);
@@ -7097,6 +7134,15 @@ static void drawtranscript(Gui *g)
         b32 onmsg = g->menumsg>=0 && g->menumsg<v->msgs.len;
         if (ImGui::MenuItem("Copy Message", 0, false, onmsg)) {
             copymessage(g, g->menumsg);
+        }
+        Piece *mp = onmsg && g->menuoff>=0 && !v->msgs[g->menumsg].lines ?
+                    mathat(msgdoc(v, g->menumsg), g->menuoff) : 0;
+        if (mp) {
+            Arena t = g->frame;
+            if (menutip(g, &t, "Copy LaTeX", {}, "Put the formula's TeX on the clipboard", 0)) {
+                ImGui::SetClipboardText(cstr0(&t, mp->text));
+            }
+            itemnamed(g, "text copy latex");
         }
         // A right-click inside a code block: Run, if its Run button
         // runs it, and a chart's shown as source, its chart again
@@ -19417,6 +19463,8 @@ static void drawfontcredits()
     ImGui::BulletText("JetBrains Mono: Copyright 2020 JetBrains (OFL 1.1)");
     ImGui::BulletText("Noto Sans, Noto Sans Symbols 2, Noto Sans Math: Copyright 2022 "
                       "The Noto Project Authors, Google (OFL 1.1)");
+    ImGui::BulletText("KaTeX fonts: Copyright 2009-2010 Design Science, Inc.; "
+                      "2014-2018 Khan Academy (OFL 1.1)");
     ImGui::BulletText("Codicons: Copyright Microsoft Corporation (CC BY 4.0)");
     ImGui::BulletText("Twemoji: Copyright 2020 Twitter, Inc and other contributors "
                       "(CC BY 4.0)");

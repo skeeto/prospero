@@ -29,7 +29,7 @@
 //
 // Likewise with -DFUZZ_EVENTS, -DFUZZ_PROVIDER, -DFUZZ_FRAMES,
 // -DFUZZ_IMAGE, -DFUZZ_WEB, -DFUZZ_PDF, -DFUZZ_PDFENC, -DFUZZ_PDFIMG,
-// -DFUZZ_TERMSECRET or -DFUZZ_CHART for the other targets. FUZZ_PDFIMG takes its parameters from the first
+// -DFUZZ_TERMSECRET, -DFUZZ_CHART or -DFUZZ_MATH for the other targets. FUZZ_PDFIMG takes its parameters from the first
 // 16 bytes; seeds are test/pdfimage_test.cpp's fax fixtures after 16
 // bytes that pick their kind (byte 0: K+1, then the align and BlackIs1
 // bits; bytes 1 and 2: the columns, little endian; byte 3: twice the
@@ -145,6 +145,14 @@
 // Doing it all again at another offset gives the same tables, text and
 // scenes, and in a scratch too small the same or "too much data",
 // never a trap.
+//
+// Math: TeX, its first byte picking display (odd) or inline (tests/
+// mathfuzz/ has seeds, tests/mathfuzz.dict a dictionary). It parses, or
+// fails with a reason that is short, valid UTF-8 without controls; laid
+// out at two measures of unknown characters, its scene's numbers are all
+// finite, its boxes not negative, its items within MATH_ITEMMAX, each
+// with a size, a known font and a kind, its segments in order and
+// tiling the items before the tag. Again at another offset, the same.
 //
 // Without AFL++ it runs one input from standard input.
 //
@@ -1733,6 +1741,86 @@ static void fuzzchart(Arena a, Str src)
 }
 #endif
 
+#if FUZZ_MATH
+#include "chart.cpp"  // chartrgb, for \color
+#include "math.cpp"
+
+static u64 fuzzmathmix(u64 h, f32 v)
+{
+    assert(v==v && v-v==0);
+    return (h ^ hash({(u8 *)&v, sizeof(v)})) * 1111111111111111111u;
+}
+
+static f32 fuzzadvance(void *ctx, i32 cp, i32)
+{
+    return *(f32 *)ctx * (f32)(1 + cp%3);
+}
+
+static u64 fuzzmathrun(Arena perm, Str tex, b32 display)
+{
+    MathTree t = mathparse(&perm, tex, display);
+    if (t.why.len) {
+        assert(t.why.len <= MATH_WHYMAX);
+        for (iz i = 0; i < t.why.len;) {
+            i32 c = utf8strict(t.why, &i);
+            assert(c>=0x20 && c!=0x7f);
+        }
+        return hash(t.why);
+    }
+    u64 h = 0;
+    for (i32 m = 0; m < 2; m++) {
+        f32         adv   = m ? 1.5f : 0;
+        MathMeasure mm    = {fuzzadvance, &adv};
+        Arena       a     = perm;
+        Arena       sc    = carve(&a, MATH_LAYOUTROOM);
+        MathScene   s     = mathlayout(&a, t, &mm, sc);
+        if (s.why.len) {
+            assert(s.why.len <= MATH_WHYMAX);
+            h = (h ^ hash(s.why)) * 3;
+            continue;
+        }
+        assert(s.len>=0 && s.len<=MATH_ITEMMAX);
+        assert(s.w>=0 && s.h+s.d>=0);
+        h = fuzzmathmix(h, s.w);
+        h = fuzzmathmix(h, s.h);
+        h = fuzzmathmix(h, s.d);
+        h = fuzzmathmix(h, s.tagw + s.tagh + s.tagd);
+        for (iz i = 0; i < s.len; i++) {
+            MathItem *it = s.items + i;
+            assert(it->kind>=MI_GLYPH && it->kind<=MI_LINE);
+            assert(it->size > 0);
+            assert(it->kind==MI_TEXT || (it->font>=0 && it->font<MF_N) ||
+                   it->kind==MI_RULE || it->kind==MI_LINE);
+            h = fuzzmathmix(h, it->x);
+            h = fuzzmathmix(h, it->y);
+            h = fuzzmathmix(h, it->w + it->h + it->size + it->f);
+        }
+        iz end = s.tagend>s.tagbeg ? s.tagbeg : s.len;
+        assert(s.nsegs>=1 && (display ? s.nsegs==1 : 1));
+        iz last = 0;
+        for (iz i = 0; i < s.nsegs; i++) {
+            MathSeg *g = s.segs + i;
+            assert(g->beg==last && g->end>=g->beg && g->end<=end);
+            last = g->end;
+            h = fuzzmathmix(h, g->x + g->w + g->gap);
+        }
+        assert(last == end);
+    }
+    return h;
+}
+
+static void fuzzmath(Arena a, Str src)
+{
+    b32 display = src.len && src[0]&1;
+    Str tex     = cuthead(src, src.len>0);
+    u64 h1      = fuzzmathrun(a, tex, display);
+    Arena p2 = a;
+    alloc<byte>(&p2, 4099);
+    u64 h2 = fuzzmathrun(p2, tex, display);
+    assert(h1 == h2);
+}
+#endif
+
 #if FUZZ_PDFIMG
 // Pixels converted, checked opaque and of the size asked for, else the
 // arena as it was.
@@ -1930,6 +2018,8 @@ int main()
         fuzztermsecret(a, {src, len});
         #elif FUZZ_CHART
         fuzzchart(a, {src, len});
+        #elif FUZZ_MATH
+        fuzzmath(a, {src, len});
         #else
         fuzzjson(a, {src, len});
         #endif

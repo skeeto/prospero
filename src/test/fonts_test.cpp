@@ -38,6 +38,27 @@ static void test_fonts(Test *t)
     expect(t, "fonts.symbols.missing", finish(&missing), "");
     expect(t, "fonts.symbols.count", istr(&a, n > 60), "1");
 
+    // Math: each character KaTeX has metrics for, in its embedded font
+    Buf nomath(&a, 256);
+    i32 mathn = 0;
+    for (i32 f = 0; f < MF_N; f++) {
+        for (i32 i = mathmetricfont[f]; i < mathmetricfont[f+1]; i++) {
+            i32 cp = mathmetrics[i].cp;
+            mathn++;
+            if (f==MF_TT && cp>=0x300 && cp<0x370) {
+                continue;  // metrics without glyphs: math.cpp draws them from Main
+            }
+            if (!fontcovers(fontkatex(f), cp)) {
+                print(&nomath, mathfontnames[f]);
+                print(&nomath, " U+");
+                printhex(&nomath, (u64)cp, 4);
+                putbyte(&nomath, ' ');
+            }
+        }
+    }
+    expect(t, "fonts.math.missing", finish(&nomath), "");
+    expect(t, "fonts.math.count", istr(&a, mathn), "1670");
+
     // Superscripts and subscripts: each in the scripts' subset, which
     // prose takes them all from (Roboto's ¹²³⁴ⁿ included), so in code's
     // chain too, after JetBrains Mono

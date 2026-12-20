@@ -841,6 +841,7 @@ static Str istr(Arena *a, i64 v)
 #  include "sched.cpp"
 #  include "highlight.cpp"
 #  include "chart.cpp"
+#  include "math.cpp"
 #  include "doc.cpp"
 #  include "layout.cpp"
 #  include "view.cpp"
@@ -862,6 +863,7 @@ static Str istr(Arena *a, i64 v)
 #  include "test/sched_test.cpp"
 #  include "test/highlight_test.cpp"
 #  include "test/chart_test.cpp"
+#  include "test/math_test.cpp"
 #  include "test/doc_test.cpp"
 #  include "test/layout_test.cpp"
 #  include "test/view_test.cpp"
@@ -989,11 +991,19 @@ int main()
     test_chartprep(&t);
     test_chartedges(&t);
     test_chartexpr(&t);
+    test_mathlookup(&t);
+    test_mathparse(&t);
+    test_mathreasons(&t);
+    test_mathscene(&t);
+    test_mathsame(&t);
+    test_mathsane(&t);
     test_doc(&t);
     test_docfront(&t);
+    test_docmath(&t);
     test_layout(&t);
     test_layoutimage(&t);
     test_layoutchart(&t);
+    test_layoutmath(&t);
     test_view(&t);
     test_viewpanels(&t);
     test_viewcuts(&t);
