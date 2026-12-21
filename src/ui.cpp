@@ -9069,18 +9069,19 @@ static i32 askwaits(View *v)
 // What Send would make of the Prompt's draft (promptsend), for a plan
 // card's Approve with message: nothing; a message, text or attachments;
 // something else, a command or a skill, which never answers a plan; or
-// a wait, while images go or a skill is fetched.
+// a wait, while images go or a skill is fetched (its attachments with
+// it, as they wait in the box: #163).
 static i32 draftkind(GuiSession *s)
 {
     Str p = trim(draftstr(s));
     if (parseslash(p).cmd) {
         return DRAFT_OTHER;
-    } else if (s->fetchid && p.len) {
+    } else if (s->fetchid && (p.len || (s->att && s->att->len))) {
+        return DRAFT_WAIT;
+    } else if (s->att && s->att->state!=ATT_IDLE) {
         return DRAFT_WAIT;
     } else if (parseskill(p, s->skills).skill.len && hostcap(s->host, "skills")) {
         return DRAFT_OTHER;
-    } else if (s->att && s->att->state!=ATT_IDLE) {
-        return DRAFT_WAIT;
     } else if ((s->att && s->att->len) || p.len) {
         return DRAFT_MSG;
     }
@@ -9101,14 +9102,18 @@ static void promptsend(Gui *g, Arena a, GuiSession *s, Str req, Str decision)
     b32   sent = 0;
     if (sl.cmd) {
         runslash(g, a, s, sl, p);
-    } else if (s->fetchid && p.len) {
+    } else if (s->fetchid && (p.len || (s->att && s->att->len))) {
         setnote(g, s, concat(&a, concat(&a, "wait for ", s->fetchskill), " to be fetched"), 1);
+    } else if (s->att && s->att->state!=ATT_IDLE) {
+        setnote(g, s, "wait for the images being sent", 1);
     } else if (sk.skill.len && hostcap(s->host, "skills")) {
+        // Its attachments go with it (guiskill), as with a message
+        if (s->att && s->att->len) {
+            mentionreconcile(g, a, s, p);
+        }
         draftdone(&s->dclock);
         guiskillgo(g, s, sk.skill, sk.arg, p);
         draftput(g, s, "");
-    } else if (s->att && s->att->state!=ATT_IDLE) {
-        setnote(g, s, "wait for the images being sent", 1);
     } else if (s->att && s->att->len) {
         // A token deleted from the box takes its attachment with it, so
         // the message sent and the box cannot disagree

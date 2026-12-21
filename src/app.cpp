@@ -730,6 +730,7 @@ struct GuiSession {
     Str          fetchskill;  // which, and the prompt that follows it
     Str          fetchargs;
     Str          fetchtext;
+    b32          fetchatt;  // the box's attachments go with it: none join meanwhile
     GitWatch     git;       // its branch, and asking for it (guigit)
     // Desktop notifications (toastpass): its history, as of its open, its
     // records up to histseq (else written by histts) being no news; the
@@ -1944,6 +1945,7 @@ struct AttBox {
     iz       toklen;
     i64      id;         // the command in flight
     Str      text;       // sent with them
+    Str      skill;      // the skill they go with, text its arguments (#163)
     i64      sent;       // messages sent with images, for the checklist
 };
 
@@ -5387,18 +5389,43 @@ static void guiskills(Gui *g, GuiSession *s)
     cmdsend(g, &w, a);
 }
 
+static Str  draftstr(GuiSession *);
+static void setdraft(Gui *, GuiSession *, Str);
+static void setnote(Gui *, GuiSession *, Str, b32, b32);
+static void attachsend(Gui *, GuiSession *, Str text, Str skill = {}, Str args = {});
+
 // Invoke a skill in the current session, with what followed /name: as
 // a prompt, or a steer while its turn runs. A failure puts the text
-// back in the box (onsesscmd).
-static void guiskill(Gui *g, GuiSession *s, Str skill, Str args, Str text)
+// back in the box (onsesscmd). With att, the box's attachments go with
+// it, as with a message (#163); else they wait for the next.
+static void guiskill(Gui *g, GuiSession *s, Str skill, Str args, Str text, b32 att)
 {
-    Arena a = newarena(g->cmdr);
-    Buf   b(&a, 256 + skill.len + args.len);
-    EvOut w = cmdopen(g, &b, s->view->busy ? CMD_STEER : CMD_PROMPT, s);
+    AttBox *x = s->att;
+    if (att && x && x->len && x->state==ATT_IDLE) {
+        // What the box holds goes with it, as with a message (#163),
+        // which answers no plan (promptsend)
+        s->keepreq = {};
+        s->keepans = {};
+        attachsend(g, s, text, skill, args);
+        return;
+    } else if (att && x && x->len) {
+        // Only after a fetch (onskillfetch), and not even then, as no
+        // send starts meanwhile (promptsend): Send waits for these itself
+        setnote(g, s, "not sent: wait for the images being sent", 1, 0);
+        if (!draftstr(s).len) {
+            setdraft(g, s, text);
+        }
+        return;
+    }
+    Arena      a    = newarena(g->cmdr);
+    Slice<Str> refs = mentionrefs(&a, g, s, args);  // before b, which grows
+    Buf        b(&a, 256 + skill.len + args.len + 32*refs.len);
+    EvOut      w = cmdopen(g, &b, s->view->busy ? CMD_STEER : CMD_PROMPT, s);
     putkey(&w.json, "text");
     putstr(&w.json, args);
     putkey(&w.json, "skill");
     putstr(&w.json, skill);
+    mentionputrefs(&w.json, refs);
     s->stick   = 1;
     s->cmdid   = g->nextid;
     s->cmdtext = clone(&g->perm, text);
@@ -5418,8 +5445,9 @@ static void guiskillgo(Gui *g, GuiSession *s, Str skill, Str args, Str text)
     for (iz i = 0; !k && i < s->skills.len; i++) {
         k = s->skills[i].name==skill ? &s->skills[i] : 0;
     }
+    b32 att = s->att && s->att->len;  // as Send found the box
     if (!k || !k->from.len || !hostcap(s->host, "skill.fetch")) {
-        guiskill(g, s, skill, args, text);
+        guiskill(g, s, skill, args, text, att);
         return;
     }
     Arena a    = newarena(g->cmdr);
@@ -5432,6 +5460,7 @@ static void guiskillgo(Gui *g, GuiSession *s, Str skill, Str args, Str text)
     s->fetchskill = clone(&g->perm, skill);
     s->fetchargs  = clone(&g->perm, args);
     s->fetchtext  = clone(&g->perm, text);
+    s->fetchatt   = att;  // and no others join them meanwhile (attachwhy)
     s->stick      = 1;
     setnote(g, s, note, 0, 0);
     cmdsend(g, &w, a);
@@ -6584,6 +6613,9 @@ static Str attachwhy(GuiSession *s)
         return "This model takes no images: [model] vision is off for it";
     } else if (x && x->state!=ATT_IDLE) {
         return "Wait for the attachments being sent";
+    } else if (s->fetchid && s->fetchatt) {
+        // Those in the box go with the skill once it is (#163)
+        return "Wait for the skill being fetched, which the attachments go with";
     } else if (x && attachcount(x)>=ATTACH_MAX) {
         return "At most 10 files go in a message";
     } else if (x && x->len==countof(x->imgs)) {
@@ -7068,9 +7100,12 @@ static void attachnext(Gui *g, GuiSession *s)
         return;
     }
     Slice<Str> refs = mentionrefs(&a, g, s, x->text);  // before b, which grows
-    Buf   b(&a, 256 + 2*x->text.len + 160*x->len + 32*refs.len);
+    Buf   b(&a, 256 + 2*x->text.len + 2*x->skill.len + 160*x->len + 32*refs.len);
     EvOut w = cmdopen(g, &b, s->view->busy ? CMD_STEER : CMD_PROMPT, s);
     putstrkey(&w.json, "text", x->text);
+    if (x->skill.len) {
+        putstrkey(&w.json, "skill", x->skill);  // x->text its arguments
+    }
     mentionputrefs(&w.json, refs);
     // The images, and the text files only if any, which older engines refuse
     b32 files = 0;
@@ -7102,15 +7137,17 @@ static void attachnext(Gui *g, GuiSession *s)
     cmdsend(g, &w, a);  // keepreq: answered once it is taken (ondone)
 }
 
-// Send the draft's text with its images.
-static void attachsend(Gui *g, GuiSession *s, Str text)
+// Send the draft's text with its images: as it is, or with skill, as
+// that skill's invocation, args what followed /name in text (guiskill).
+static void attachsend(Gui *g, GuiSession *s, Str text, Str skill, Str args)
 {
     AttBox *x = s->att;
-    s->cmdtext   = clone(&g->perm, text);
+    s->cmdtext   = clone(&g->perm, text);  // the whole line, put back on a failure
     s->note      = {};  // sent: no note, fixed or not
     s->notefixed = 0;
     s->stick     = 1;  // to see the reply
-    x->text      = s->cmdtext;
+    x->text      = skill.len ? clone(&g->perm, args) : s->cmdtext;
+    x->skill     = skill.len ? clone(&g->perm, skill) : Str{};
     x->off       = 0;
     x->toklen    = 0;
     attachnext(g, s);
@@ -7418,7 +7455,7 @@ static void onskillfetch(Gui *g, GuiSession *s, b32 ok, Str err)
             setdraft(g, s, s->fetchtext);
         }
     } else if (s->view && !s->gone) {
-        guiskill(g, s, s->fetchskill, s->fetchargs, s->fetchtext);
+        guiskill(g, s, s->fetchskill, s->fetchargs, s->fetchtext, s->fetchatt);
     }
 }
 
@@ -26589,6 +26626,20 @@ static DriveOp composeops[] = {
     {OP_CHECK, CHK_ATTCOMPACT, 0, 0, 0, ""},
     {OP_ATTCLEAR, 0, 0, 0, 300, ""},
     {OP_CHECK, CHK_ATTACHED, 0, 0, 0, ""},
+    // E2c: a skill invoked goes with the draft's attachments, as a
+    // message does (#163): its file read with the skill's arguments, the
+    // agent counting E2's lines and these, the box emptied
+    {OP_DROP, 0, 0, 3, 800, "notes.txt"},
+    {OP_CHECK, CHK_ATTACHED, 1, 0, 0, ""},
+    CLICK(T_PROMPT, "", 200),
+    {OP_TEXT, 0, 0, 0, 200, "/zzcheck Describe the files."},
+    KEY(GKEY_ENTER, 0, 300),
+    {OP_WAIT, W_TURNS, 2, 0, 10000, ""},
+    {OP_MOVE, T_EMPTY, 0, 0, 600, ""},
+    {OP_CHECK, CHK_ATTACHED, 0, 0, 0, ""},
+    {OP_CHECK, CHK_LASTUSER, 0, 0, 0, "/zzcheck Describe the files."},
+    {OP_CHECK, CHK_USERIMAGES, 0, 0, 0, "I see 6 lines, as a skill."},
+    {OP_CHECK, CHK_USERFILES, 0, 0, 0, "Attached: notes.txt"},
     // E3: a PDF dropped is attached as a file too, its text extracted by
     // the engine, a line for each page's marker and one for its text
     {OP_NEWSESSION, 0, 0, 0, 0, ""},
@@ -31864,11 +31915,16 @@ static b32 drivecheck(Gui *g, i32 chk)
     }
     case CHK_USERFILES: {
         // bound to the message just sent, so an older note of the same
-        // label cannot pass it without the file
-        ViewMsg *m = lastmsg(g, VIEW_NOTE);
-        ViewMsg *u = lastmsg(g, VIEW_USER);
-        return m && u && m->seq==u->seq && m->fold &&
-               m->label==g->ops[g->drivepc-1].text;
+        // label cannot pass it without the file; any of its notes, as a
+        // skill's instructions fold below its files
+        ViewMsg *u  = lastmsg(g, VIEW_USER);
+        b32      ok = 0;
+        for (iz i = v->msgs.len-1; u && !ok && i >= 0; i--) {
+            ViewMsg *m = &v->msgs[i];
+            ok = m->role==VIEW_NOTE && m->seq==u->seq && m->fold &&
+                 m->label==g->ops[g->drivepc-1].text;
+        }
+        return ok;
     }
     case CHK_QUEUESHOWN: {
         DriveOp *op = &g->ops[g->drivepc-1];

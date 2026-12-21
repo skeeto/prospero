@@ -4080,6 +4080,11 @@ def sc_gui(model, n, req):
         ok = all(base64.b64decode(data).startswith(magic.get(mime, b"?"))
                  for mime, data in images)
         yield from answer(model, f"I see {len(images)} images{'' if ok else ', some broken'}.")
+    elif "Describe the files" in prompt and "<skill name=" in prompt:
+        # Asked by a skill invoked with the files (#163): said so, so that
+        # the line sent as plain text cannot pass for it
+        lines = re.findall(r"(?m)^ +\d+\t", user_text_all(req))
+        yield from answer(model, f"I see {len(lines)} lines, as a skill.")
     elif "Describe the files" in prompt:
         # Attached as text: its numbered lines, as read shows them
         yield from sc_attach_text(model, n, req)
