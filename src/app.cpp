@@ -16946,6 +16946,8 @@ enum : i32 {
     CHK_MATHNOTE,     // text "TEX|REASON": that formula on screen lately,
                       // not drawn, its reason starting REASON
     CHK_MATHCOPY,     // the clipboard holds text, a formula's TeX
+    CHK_COPYID,       // the clipboard holds the seq of the message the
+                      // transcript's menu was last for, a durable one
     CHK_THINKFOLD,
     CHK_THINKGREW,
     CHK_THINKQUIET,
@@ -17445,6 +17447,7 @@ static Str chknames[] = {
     "the chart's readout is as said", "the chart shows its source as said",
     "the chart's spec copied", "no frames while charts show",
     "a formula drawn", "a formula not drawn says why", "a formula's TeX copied",
+    "a message's ID copied",
     "reasoning streams folded to one header with its count and clock",
     "the folded header's count grew as it streamed",
     "a pause in reasoning drew its clock each second, and little more",
@@ -21117,6 +21120,14 @@ static DriveOp m3ops[] = {
     {OP_DOWN, 0, 0, 0, 60, ""},
     {OP_UP, 0, 0, 0, 300, ""},
     {OP_CHECK, CHK_MATHCOPY, 0, 0, 0, "\\(\\alpha \\le \\beta\\)"},
+    // Copy ID (#164), from the same menu: that message's seq
+    {OP_MOVE, T_NAMED, 0, 0, 300, "math \\(\\alpha \\le \\beta\\)"},
+    {OP_RDOWN, 0, 0, 0, 60, ""},
+    {OP_RUP, 0, 0, 0, 500, ""},
+    {OP_MOVE, T_NAMED, 0, 0, 300, "text copy id"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_CHECK, CHK_COPYID, 0, 0, 0, ""},
     {OP_CLIPBACK, 0, 0, 0, 100, ""},
     // A file here on a file system that stops responding (a test hook
     // stalls its path on the window's file workers): a slow one says
@@ -33168,6 +33179,23 @@ static b32 drivecheck(Gui *g, i32 chk)
     case CHK_MATHNOTE:
     case CHK_MATHCOPY:
         return drivemathcheck(g, chk);
+    case CHK_COPYID: {
+        View  *v   = g->view;
+        i64    seq = v && g->menumsg>=0 && g->menumsg<v->msgs.len ? v->msgs[g->menumsg].seq : 0;
+        Arena  a   = g->frame;
+        Buf    b(&a, 256);
+        Buf    w(&a, 24);
+        print(&w, seq);
+        Str    want = finish(&w);
+        char const *t   = ImGui::GetClipboardText();
+        Str         got = t ? Str{(u8 *)t, (iz)__builtin_strlen(t)} : Str{};
+        print(&b, "drive: the clipboard \"");
+        print(&b, takehead(got, got.len<40 ? got.len : 40));
+        print(&b, "\", the message's seq ");
+        print(&b, want);
+        guilog(g, finish(&b));
+        return seq>0 && got==want;
+    }
     case CHK_CHARTQUIET:
         return drivequiet(g, g->frame, "with charts shown",
                           2 + 3*(g->saves - g->marksaves));

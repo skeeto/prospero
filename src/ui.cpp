@@ -6199,6 +6199,25 @@ static void sideitem(Gui *g, Arena scratch, View *v, b32 sep)
     }
 }
 
+// The transcript's menu's Copy ID: the message's seq in the session's
+// log, to name it to the agent or find it there (#164). A seq names one
+// record for good (cuts never reuse one, forks copy them), so it is
+// offered only once the message is durable.
+static void copyiditem(Gui *g, Arena scratch, ViewMsg *m)
+{
+    Arena a   = scratch;
+    Str   why = !m      ? Str("Right-click a message") :
+                !m->seq ? Str("Not in the session's log yet") :
+                Str{};
+    if (menutip(g, &a, "Copy ID", why,
+                "Put the message's ID in the session's log (its seq) on the clipboard", 0)) {
+        Buf b(&a, 24);
+        print(&b, m->seq);
+        ImGui::SetClipboardText(cstr0(&a, finish(&b)));
+    }
+    itemnamed(g, "text copy id");
+}
+
 // The transcript's menu's quote: the selection quoted (sidequote) at the
 // end of this session's draft, a blank line apart from what it has
 // (quotejoin), the box ready under it to write a reply. Again, another
@@ -7166,6 +7185,7 @@ static void drawtranscript(Gui *g)
         if (ImGui::MenuItem("Copy Message", 0, false, onmsg)) {
             copymessage(g, g->menumsg);
         }
+        copyiditem(g, g->frame, onmsg ? &v->msgs[g->menumsg] : 0);
         Piece *mp = onmsg && g->menuoff>=0 && !v->msgs[g->menumsg].lines ?
                     mathat(msgdoc(v, g->menumsg), g->menuoff) : 0;
         if (mp) {
