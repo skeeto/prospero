@@ -24,6 +24,14 @@ for f in "$src"/deps/wuffs/wuffs-*.c; do break; done
 sed -n '/^\/\/ Copyright/,/^\/\/ SPDX-License-Identifier/s|^// \{0,1\}||p' "$f" \
     >"$out/wuffs.txt"
 test -s "$out/wuffs.txt"
+# ariel is public domain, but its Unicode tables derive from the Unicode
+# Character Database, whose notice (Unicode License V3) its README quotes
+{
+    echo "ariel's Unicode tables derive from the Unicode Character Database:"
+    echo
+    sed -n '/^> UNICODE LICENSE V3$/,/^[^>]/s/^> \{0,1\}//p' "$src/deps/ariel/README.md"
+} >"$out/unicode.txt"
+grep -q '^UNICODE LICENSE V3$' "$out/unicode.txt"
 # glibc, and GCC's runtime (its library exception), as Debian and
 # Ubuntu record them
 cp /usr/share/doc/libc6/copyright "$out/glibc.txt"
