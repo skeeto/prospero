@@ -133,6 +133,8 @@ static void test_compose(Test *t)
     expect(t, "quote.afternl", quotejoin(&a, "hi\n", "> a\n\n"), "hi\n\n> a\n\n");
     expect(t, "quote.again", quotejoin(&a, "> a\n\n", "> b\n\n"), "> a\n\n> b\n\n");
     expect(t, "quote.manynl", quotejoin(&a, "hi\n\n\n", "> a\n\n"), "hi\n\n\n> a\n\n");
+    expect(t, "ref.alone", quotejoin(&a, "", refline(&a, 516)), "In reply to message 516: ");
+    expect(t, "ref.after", quotejoin(&a, "> a\n\n", refline(&a, 7)), "> a\n\nIn reply to message 7: ");
     expect(t, "slash.empty", slashstr(&a, ""), "text|");
 
     // Completion while the first word is typed

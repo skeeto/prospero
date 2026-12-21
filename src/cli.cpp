@@ -178,6 +178,9 @@ static void prettyrecord(Cli *c, Arena scratch, EvRec *r)
                        name=="skill" ? jsonstr(jsonget(rp.root, "name")) :
                        name=="open_mcp_server" ? jsonstr(jsonget(rp.root, "server")) :
                        name=="send_message" ? jsonstr(jsonget(rp.root, "to")) :
+                       name=="read_session" ? (jsonstr(jsonget(rp.root, "session")).len
+                                               ? jsonstr(jsonget(rp.root, "session"))
+                                               : Str("this session")) :
                        name=="web_search" ? jsonstr(jsonget(rp.root, "query")) :
                        name=="web_fetch" ? jsonstr(jsonget(rp.root, "url")) :
                        name=="read_terminal" ? jsonget(rp.root, "tab")->raw :

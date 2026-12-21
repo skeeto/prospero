@@ -751,6 +751,7 @@ struct View {
     i32             depth;
     i32             hostcalls;  // task calls with a host, for kidsweep
     Str             tools;      // those offered, if restricted: blank separated
+    b32             readsess;   // its agent has read_session (#164)
     Str             cmds;       // its [command] tools, by the last prefix: blank separated
     Str             roleprompt;
     Str             scratch;    // its scratch directory, if any
@@ -1289,7 +1290,7 @@ static b32 toolauto(ViewMsg *m)
         }
     }
     return t->name=="read" || t->name=="write" || t->name=="todo_write" ||
-           t->name=="grep" || t->name=="glob" ||
+           t->name=="grep" || t->name=="glob" || t->name=="read_session" ||
            t->name=="web_search" || t->name=="web_fetch" || t->name=="read_terminal";
 }
 
@@ -1992,6 +1993,31 @@ static Str toolsummary(Arena *perm, Arena scratch, Str name, Str args, Str cwd,
         // The target as given, until the result names its title
         Str to = jsonstr(jsonget(j, "to"));
         return oneline(perm, concat(&scratch, "Message \xe2\x86\x92 ", to));
+    } else if (name == "read_session") {
+        // Which, and what of it: "A, around 516", "\"stack\" in A"
+        Str  sess   = jsonstr(jsonget(j, "session"));
+        Str  query  = jsonstr(jsonget(j, "query"));
+        i64  around = jsonint(jsonget(j, "around"), 0);
+        i64  from   = jsonint(jsonget(j, "from"), 0);
+        i64  to     = jsonint(jsonget(j, "to"), 0);
+        Buf  b(&scratch, 256 + sess.len + query.len);
+        print(&b, "Read ");
+        if (query.len) {
+            print(&b, "\"");
+            print(&b, query);
+            print(&b, "\" in ");
+        }
+        print(&b, sess.len ? sess : Str("this session"));
+        if (around > 0) {
+            print(&b, ", around ");
+            print(&b, around);
+        } else if (from>0 || to>0) {
+            print(&b, ", ");
+            if (from > 0) print(&b, from);
+            print(&b, "\xe2\x80\x93");  // en dash
+            if (to > 0) print(&b, to);
+        }
+        return oneline(perm, finish(&b));
     } else if (name == "memory") {
         Str act = jsonstr(jsonget(j, "action"));
         Str mem = jsonstr(jsonget(j, "name"));
@@ -3217,6 +3243,7 @@ static b32 viewrecord(View *v, Arena scratch, EvRec *r)
             }
             v->tools = clone(&v->aux, finish(&b));
         }
+        v->readsess = jsonflag(jsonget(j, "read_session"), 0);
         if (v->state == LIVE_CLOSED) {
             v->state = LIVE_IDLE;
         }
@@ -3392,7 +3419,10 @@ static b32 viewrecord(View *v, Arena scratch, EvRec *r)
                 }
                 print(&body, "\n");
             }
-            print(&body, "\nThe agent has each one's id, which send_message takes.");
+            print(&body, v->readsess
+                         ? Str("\nThe agent has each one's id, which send_message "
+                               "takes, and may read their conversations.")
+                         : Str("\nThe agent has each one's id, which send_message takes."));
             i32 k = addmsg(v, VIEW_NOTE, finish(&body));
             v->msgs[k].seq       = r->seq;
             v->msgs[k].fold      = 1;

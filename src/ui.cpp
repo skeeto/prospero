@@ -6249,6 +6249,36 @@ static void quoteitem(Gui *g, Arena scratch, View *v)
     g->promptend   = 1;  // under the quote, to write
 }
 
+// Reference in reply: the box gets "In reply to message N: " at its end,
+// N the message's seq, which the agent looks up with read_session (#164).
+static void refitem(Gui *g, Arena scratch, View *v, ViewMsg *m)
+{
+    GuiSession *s   = g->sess;
+    Arena       a   = scratch;
+    Str         why = !s                         ? Str("Open a session first") :
+                      !m                         ? Str("Right-click a message") :
+                      !m->seq                    ? Str("Not in the session's log yet") :
+                      g->edsess==s && !g->edplan ? Str("The draft is open in the editor: close it first") :
+                      !v->readsess
+                          ? Str("This session's agent has no read_session to look it up: "
+                                "the session began before it, or its tools leave it out") :
+                      Str{};
+    if (menutip(g, &a, "Reference in reply", why,
+                "Name the message by its ID at the end of the box, to write a reply "
+                "after: the agent can read it with read_session", 0)) {
+        Str draft = quotejoin(&a, draftstr(s), refline(&a, m->seq));
+        if (draft.len > DRAFT_MAX) {
+            setnote(g, s, "The box is full: there is no room for a reference", 1);
+        } else {
+            histadopt(s);  // a recalled draft is kept, with its chips
+            setdraft(g, s, draft);
+            g->promptfocus = 1;
+            g->promptend   = 1;  // after the reference, to write
+        }
+    }
+    itemnamed(g, "text reference");
+}
+
 // Messages sent to the turn at work that wait to be taken in: a tail
 // below the last message, of dim user bubbles, oldest first, each with
 // a Withdraw that puts it back in the draft (guiunqueue), unless it was
@@ -7196,6 +7226,7 @@ static void drawtranscript(Gui *g)
             itemnamed(g, "text copy latex");
         }
         quoteitem(g, g->frame, v);
+        refitem(g, g->frame, v, onmsg ? &v->msgs[g->menumsg] : 0);
         // A right-click inside a code block: Run, if its Run button
         // runs it, and a chart's shown as source, its chart again
         Arena     t  = g->frame;

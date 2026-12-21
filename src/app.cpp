@@ -16948,6 +16948,8 @@ enum : i32 {
     CHK_MATHCOPY,     // the clipboard holds text, a formula's TeX
     CHK_COPYID,       // the clipboard holds the seq of the message the
                       // transcript's menu was last for, a durable one
+    CHK_REFERENCED,   // the box ends with the reference to that message,
+                      // below what it held, the caret after it, to write
     CHK_THINKFOLD,
     CHK_THINKGREW,
     CHK_THINKQUIET,
@@ -17448,6 +17450,7 @@ static Str chknames[] = {
     "the chart's spec copied", "no frames while charts show",
     "a formula drawn", "a formula not drawn says why", "a formula's TeX copied",
     "a message's ID copied",
+    "a message referenced in the box",
     "reasoning streams folded to one header with its count and clock",
     "the folded header's count grew as it streamed",
     "a pause in reasoning drew its clock each second, and little more",
@@ -21129,6 +21132,23 @@ static DriveOp m3ops[] = {
     {OP_UP, 0, 0, 0, 300, ""},
     {OP_CHECK, CHK_COPYID, 0, 0, 0, ""},
     {OP_CLIPBACK, 0, 0, 0, 100, ""},
+    // Reference in reply (#164), from the same menu: "In reply to
+    // message N: " in the box, the caret after it. Then the box emptied
+    // and left, as for the quotes
+    {OP_MOVE, T_NAMED, 0, 0, 300, "math \\(\\alpha \\le \\beta\\)"},
+    {OP_RDOWN, 0, 0, 0, 60, ""},
+    {OP_RUP, 0, 0, 0, 500, ""},
+    {OP_MOVE, T_NAMED, 0, 0, 300, "text reference"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_REFERENCED, 0, 0, 0, ""},
+    CMDKEY(GKEY_A, 100),
+    {OP_KEYDOWN, 0, GKEY_BACKSPACE, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_BACKSPACE, 0, 300, ""},
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, ""},
+    {OP_MOVE, T_EMPTY, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
     // A file here on a file system that stops responding (a test hook
     // stalls its path on the window's file workers): a slow one says
     // "Reading..." and opens; a dead one says so once its worker is
@@ -32806,12 +32826,27 @@ static b32 drivecheck(Gui *g, i32 chk)
         return m && !m->collapsed && m->measured && m->h>0;
     }
     case CHK_PRUNE: {
+        // Every pruning's outputs marked: there may be more than one, as
+        // the requests' size decides (one tool more made it two)
         ViewMsg *m = lastof(v, VIEW_COMPACT);
-        i32 elided = 0;
+        i32 elided = 0, listed = 0, cards = 0;
         for (iz i = 0; i < v->msgs.len; i++) {
             elided += v->msgs[i].role==VIEW_TOOL && v->msgs[i].tool->elided;
+            if (v->msgs[i].role==VIEW_COMPACT && v->msgs[i].card->kind=="prune") {
+                listed += v->msgs[i].card->count;
+                cards++;
+            }
         }
-        return m && m->card->kind=="prune" && m->card->count>=3 && elided==m->card->count;
+        Arena a = g->frame;
+        Buf   b(&a, 128);
+        print(&b, "drive: ");
+        print(&b, (i64)cards);
+        print(&b, " pruning cards listing ");
+        print(&b, (i64)listed);
+        print(&b, ", rows elided ");
+        print(&b, (i64)elided);
+        guilog(g, finish(&b));
+        return m && m->card->kind=="prune" && m->card->count>=3 && elided==listed;
     }
     case CHK_INFO:
         return c.OpenPopupStack.Size>0 && g->infoframe>=g->total.frames-1 &&
@@ -33195,6 +33230,26 @@ static b32 drivecheck(Gui *g, i32 chk)
         print(&b, want);
         guilog(g, finish(&b));
         return seq>0 && got==want;
+    }
+    case CHK_REFERENCED: {
+        GuiSession *s   = g->sess;
+        View       *v   = g->view;
+        i64         seq = v && g->menumsg>=0 && g->menumsg<v->msgs.len ? v->msgs[g->menumsg].seq : 0;
+        if (!s || !seq) {
+            return 0;
+        }
+        Arena a    = g->frame;
+        Str   want = refline(&a, seq);
+        Str   got  = draftstr(s);
+        Buf   b(&a, 256);
+        print(&b, "drive: the box \"");
+        print(&b, takehead(got, got.len<60 ? got.len : 60));
+        print(&b, "\", the message's seq ");
+        print(&b, seq);
+        guilog(g, finish(&b));
+        ImGuiInputTextState *st = ImGui::GetInputTextState(s->draftid);
+        b32 after = got==want || endswith(got, concat(&a, "\n\n", want));  // what was there kept
+        return after && g->promptactive && st && st->GetCursorPos()==got.len;
     }
     case CHK_CHARTQUIET:
         return drivequiet(g, g->frame, "with charts shown",

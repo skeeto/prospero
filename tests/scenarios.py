@@ -7123,7 +7123,7 @@ def checkpointed(msgs):
     return len(msgs) > 1 and "<conversation-checkpoint>" in str(msgs[1].get("content"))
 
 
-SMALL = {"_listing": {"meta": {"n_ctx": 25500, "n_ctx_train": 262144}}}
+SMALL = {"_listing": {"meta": {"n_ctx": 26500, "n_ctx_train": 262144}}}
 
 
 @scenario(conf=SMALL, bound=25, alone=True)
@@ -7972,7 +7972,8 @@ def role_words(t):
                 f"roles {list(roles)}")
         default = ["read", "write", "edit", "shell", "grep", "glob", "todo_write", "jobs",
                    "job_output", "job_kill", "task", "skill", "sessions", "send_message",
-                   "memory", "web_search", "web_fetch", "read_terminal", "open_mcp_server"]
+                   "read_session", "memory", "web_search", "web_fetch", "read_terminal",
+                   "open_mcp_server"]
         every = default[:11] + ["desktop"] + default[11:]
         t.check(roles["general"]["tools"] == default, f"general {roles['general']}")
         t.check(roles["every"]["tools"] == every, f"* {roles['every']}")
@@ -11799,12 +11800,12 @@ def gauge(t):
         a.send("prompt", sid=sid, text="measure")
         end = ended(a, sid, 1)
         at = a.all("attempt", sid)[-1]
-        t.check(at.get("ctx") == 25500 and at.get("compact_at") == 21675 and
+        t.check(at.get("ctx") == 26500 and at.get("compact_at") == 22525 and
                 at.get("tokens", 0) > 500, f"attempt {at}")
-        t.check(end.get("ctx") == 25500 and end.get("compact_at") == 21675 and
+        t.check(end.get("ctx") == 26500 and end.get("compact_at") == 22525 and
                 end.get("tokens", 0) > 500, f"turn.end {end}")
         running = [e for e in a.all("live", sid) if e["state"] in ("waiting", "streaming")]
-        t.check(running and all(e.get("tokens") == at["tokens"] and e.get("ctx") == 25500
+        t.check(running and all(e.get("tokens") == at["tokens"] and e.get("ctx") == 26500
                                 for e in running), f"live {running}")
         t.check(a.close() == 0, "the first exits")
         a = None
@@ -11814,7 +11815,7 @@ def gauge(t):
         t.check(o.get("ok") == 1, f"open {o}")
         # live follows open's reply (cmdopen), so wait for it
         live = b.wait(lambda e: e.get("ev") == "live" and e.get("sid") == sid)
-        t.check(live.get("ctx") == 25500 and live.get("compact_at") == 21675 and
+        t.check(live.get("ctx") == 26500 and live.get("compact_at") == 22525 and
                 live.get("tokens", 0) > 500, f"live after open {live}")
     finally:
         if a:
@@ -15174,6 +15175,120 @@ def mention_sessions(t):
         t.check(r.get("ok") == 1, f"imported: {r}")
         users = [e for e in logged(t, imp) if e["ev"] == "user"]
         t.check(users and not any("sessions" in e for e in users), f"stripped: {users}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=30)
+def read_session(t):
+    """read_session: another session's conversation, entry by entry with
+    the seqs Copy ID copies, its rewound turn left out but for the cut.
+    Refused until the user mentions it, then read, searched and one entry
+    shown whole; the agent's own; a subagent reads what was mentioned to
+    its parent, and its parent reads it; a side chat reads its origin
+    unmentioned; the Trash is refused. A session whose record lacks the
+    read_session flag (from before) is not offered it."""
+    h = t.headless()
+
+    def ran(sid, turn):
+        ended(h, sid, turn)
+        ends = [e for e in logged(t, sid) if e["ev"] == "tool.end"]
+        return ends[-1] if ends else {}
+
+    try:
+        a = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        h.call("prompt", sid=a, text="alpha: the parser keeps a Stack")
+        ended(h, a, 1)
+        h.call("prompt", sid=a, text="beta, soon rewound")
+        ended(h, a, 2)
+        r = h.call("cut", sid=a, turn=2)
+        t.check(r.get("ok") == 1, f"cut: {r}")
+        seq = [e for e in logged(t, a) if e["ev"] == "user"][0]["seq"]
+
+        b = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        h.call("prompt", sid=b, text=f"read {a}")
+        end = ran(b, 1)
+        t.check(end.get("status") == "error" and "not yours to read" in end.get("text", "") and
+                "mention it" in end.get("text", ""), f"unmentioned: {end}")
+
+        h.call("prompt", sid=b, text=f"read {a}", sessions=[a])
+        end = ran(b, 2)
+        text = end.get("text", "")
+        t.check(end.get("status") == "ok" and
+                f"[{seq}] user:\nalpha: the parser keeps a Stack" in text and
+                "mentioned to you by the user" in text and
+                "beta" not in text and "] rewind:" in text, f"mentioned: {end}")
+        said = fake_provider.user_text_all(t.requests()[-1]["body"])
+        t.check("read_session reads its conversation" in said, f"the line: {said[:400]}")
+
+        h.call("prompt", sid=b, text=f"find STACK parser in {a}")
+        end = ran(b, 3)
+        t.check(f"1 entry matches" in end.get("text", "") and
+                f"[{seq}] user: alpha" in end.get("text", ""), f"query: {end}")
+
+        h.call("prompt", sid=b, text=f"around {a} {seq}")
+        end = ran(b, 4)
+        t.check(f"[{seq}] user:\nalpha: the parser keeps a Stack" in end.get("text", ""),
+                f"around: {end}")
+
+        h.call("prompt", sid=b, text="read mine")
+        end = ran(b, 5)
+        mine = [e for e in logged(t, b) if e["ev"] == "user"][0]["seq"]
+        t.check("your own" in end.get("text", "") and
+                f"[{mine}] user:\nread {a}" in end.get("text", ""), f"mine: {end}")
+
+        h.call("prompt", sid=b, text=f"delegate read {a}")
+        end = ran(b, 6)
+        child = end.get("child", "")
+        t.check(child, f"the subagent: {end}")
+        kid = [e for e in logged(t, child) if e["ev"] == "tool.end"] if child else []
+        t.check(kid and kid[-1].get("status") == "ok" and
+                "an agent above you" in kid[-1].get("text", "") and
+                f"[{seq}] user:" in kid[-1].get("text", ""), f"the subagent read: {kid}")
+
+        h.call("prompt", sid=b, text=f"read {child}")
+        end = ran(b, 7)
+        t.check(end.get("status") == "ok" and "your subagent" in end.get("text", ""),
+                f"its subagent: {end}")
+
+        r = h.call("fork", sid=a, side=1)
+        side = r.get("sid")
+        t.check(r.get("ok") == 1 and side, f"side: {r}")
+        t.check(h.call("open", sid=side).get("ok") == 1, "the side chat opened")
+        r = h.call("prompt", sid=side, text=f"read {a}")
+        t.check(r.get("ok") == 1, f"side chat's prompt: {r}")
+        end = h.wait(lambda e: e.get("ev") == "tool.end" and e.get("sid") == side)
+        t.check(end.get("status") == "ok" and "the session you began from" in end.get("text", ""),
+                f"side chat: {end}")
+        h.wait(lambda e: e.get("ev") == "turn.end" and e.get("sid") == side and
+               e.get("seq", 0) > end.get("seq", 0))
+
+        gone = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        t.check(h.call("trash", sid=gone).get("ok") == 1, "trashed")
+        h.call("prompt", sid=b, text=f"read {gone}")
+        end = ran(b, 8)
+        t.check(end.get("status") == "error" and "in the Trash" in end.get("text", ""),
+                f"the Trash: {end}")
+
+        # From before the tool: a record without its flag, which says it
+        # has the tool, never its list of tools
+        recs = logged(t, a)
+        for e in recs:
+            if e["ev"] == "session":
+                t.check(e.get("read_session") == 1 and
+                        "read_session" not in e.get("tools", []), f"flagged: {e}")
+                e.pop("read_session", None)
+        raw = "".join(json.dumps(e, separators=(",", ":")) + "\n" for e in recs)
+        r = importlog(t, h, raw, model=t.model, endpoint="fake")
+        old = r.get("sid")
+        t.check(r.get("ok") == 1, f"imported: {r}")
+        t.check(h.call("open", sid=old).get("ok") == 1, "the import opened")
+        r = h.call("prompt", sid=old, text="hello")
+        t.check(r.get("ok") == 1, f"the import's prompt: {r}")
+        ended(h, old, 2)
+        tools = [x["function"]["name"] for x in t.requests()[-1]["body"]["tools"]]
+        t.check("read_session" not in tools and "send_message" in tools, f"offered: {tools}")
     finally:
         rc = h.close()
     t.check(rc == 0, f"headless exit {rc}")

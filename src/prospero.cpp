@@ -954,6 +954,7 @@ static u32     os_guilimits(Os *);
 #include "plugin.cpp"  // after json.cpp
 #include "admit.cpp"
 #include "compact.cpp"
+#include "playback.cpp"  // after events.cpp, provider.cpp, edit.cpp: lineev, findfold, utf8head
 #include "fileref.cpp"  // after guard.cpp and mcp.cpp: normpath, hexval
 #include "help.cpp"   // after config.cpp and mcp.cpp: cfgkinds, hexval
 #include "engine.cpp"

@@ -6924,6 +6924,33 @@ def sc_mention_sessions(model, n, req):
 sc_attach_text_b = sc_attach_text  # its model without vision
 
 
+def sc_read_session(model, n, req):
+    # read_session as the last line of the user's text says: "read SID"
+    # ("read mine", its own), "find WORDS in SID", "around SID SEQ",
+    # "delegate TEXT" (a subagent, told TEXT); after a result, done
+    msgs = req.get("messages", [])
+    if msgs and msgs[-1].get("role") == "tool":
+        yield from answer(model, "done")
+        return
+    lines = (last_user_text(req) or "").strip().splitlines()
+    say = lines[-1] if lines else ""
+    m = re.fullmatch(r"find (.+) in (\S+)", say)
+    a = re.fullmatch(r"around (\S+) (\d+)", say)
+    if say == "read mine":
+        yield from tool(model, n, "read_session", {})
+    elif say.startswith("read "):
+        yield from tool(model, n, "read_session", {"session": say[5:]})
+    elif m:
+        yield from tool(model, n, "read_session", {"session": m.group(2), "query": m.group(1)})
+    elif a:
+        yield from tool(model, n, "read_session", {"session": a.group(1),
+                                                   "around": int(a.group(2))})
+    elif say.startswith("delegate "):
+        yield from tool(model, n, "task", {"description": "Read it", "prompt": say[9:]})
+    else:
+        yield from answer(model, "ok")
+
+
 def sc_attach_pdf(model, n, req):
     # How many PDFs are attached, and how many images the request has
     k = user_text_all(req).count("[Attached PDF ")

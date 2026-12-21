@@ -472,7 +472,7 @@ static void testcfgvalidate(Test *t)
         "ignored\n"
         "/c/prospero.ini:20:9: warning: unknown value \"fly\", expected any "
         "of: read, write, edit, shell, grep, glob, todo_write, jobs, "
-        "job_output, job_kill, task, skill, sessions, send_message, memory, "
+        "job_output, job_kill, task, skill, sessions, send_message, read_session, memory, "
         "web_search, web_fetch, read_terminal, open_mcp_server, desktop, enter_plan_mode, exit_plan_mode, ask_user, *, default\n"
         "/c/prospero.ini:21:2: warning: unknown section kind \"provider\", "
         "expected endpoint, model, role, guard, sandbox, tools, shell, instructions, "
@@ -1761,7 +1761,7 @@ static void testcfgjson(Test *t)
     expect(t, "json.schema.local", jsonstr(jsonget(ft, "local")), "1800");
     iz    ti    = cfgkey("role", "tools") - cfgschema;
     Json *tools = jsonget(jsonat(schema, ti), "choices");
-    expect(t, "json.schema.choices", istr(&a, jsonlen(tools)), "25");
+    expect(t, "json.schema.choices", istr(&a, jsonlen(tools)), "26");
     expect(t, "json.kinds", istr(&a, jsonlen(jsonget(j, "kinds"))),
            istr(&a, countof(cfgkinds)));
     Buf hb(&a, 256);
@@ -3474,7 +3474,7 @@ static void testcfgcommand(Test *t)
         "servers' tools, so the agent is not offered it\n"
         "/c/prospero.ini:25:9: warning: unknown value \"fly\", expected any "
         "of: read, write, edit, shell, grep, glob, todo_write, jobs, "
-        "job_output, job_kill, task, skill, sessions, send_message, memory, "
+        "job_output, job_kill, task, skill, sessions, send_message, read_session, memory, "
         "web_search, web_fetch, read_terminal, open_mcp_server, desktop, "
         "enter_plan_mode, exit_plan_mode, ask_user, *, default, or one of "
         "your commands: rg, lint, bare, rel, mine\n"
@@ -3525,7 +3525,7 @@ static void testcfgcommand(Test *t)
     expect(t, "cmd.none", inidiags(&a, c->ini),
         "/c/nocmd.ini:2:9: warning: unknown value \"rg\", expected any "
         "of: read, write, edit, shell, grep, glob, todo_write, jobs, "
-        "job_output, job_kill, task, skill, sessions, send_message, memory, "
+        "job_output, job_kill, task, skill, sessions, send_message, read_session, memory, "
         "web_search, web_fetch, read_terminal, open_mcp_server, desktop, "
         "enter_plan_mode, exit_plan_mode, ask_user, *, default");
     cfgfree(c);

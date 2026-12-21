@@ -75,12 +75,12 @@ static void testcmdroles(Test *t)
            "- finder: Finds (tools: read, rg)\n"
            "- norg: No rg (tools: read, write, edit, shell, grep, glob, todo_write, "
            "jobs, job_output, job_kill, task, desktop, skill, sessions, "
-           "send_message, memory, web_search, web_fetch, read_terminal, "
+           "send_message, read_session, memory, web_search, web_fetch, read_terminal, "
            "open_mcp_server, ctags)\n"
            "- open: (no description) (every tool)\n"
            "- lean: Lean (tools: read, write, edit, grep, glob, todo_write, "
            "jobs, job_output, job_kill, task, skill, sessions, "
-           "send_message, memory, web_search, web_fetch, read_terminal, "
+           "send_message, read_session, memory, web_search, web_fetch, read_terminal, "
            "open_mcp_server, rg)");
 
     Buf     b(&a, 1024);

@@ -1234,6 +1234,9 @@ struct Session {
     Slice<KidSpend> bgspent; // its background subagents' (spendall)
     Slice<Str>   heard;      // subagents here whose reports reached it,
                              // as its conversation holds them (heardfrom)
+    Slice<Str>   mentioned;  // sessions the user mentioned to it, as its
+                             // conversation holds them: read_session may
+                             // read them, and its subagents may too
 };
 
 // One endpoint's listing for the models command (cmdmodels).
@@ -2097,6 +2100,9 @@ static void adduser(Session *s, Arena scratch, Str text, Str via,
     puturls(&w.json, urls);
     ssend(s, &w);
     lastactput(s, scratch, w.ts);
+    for (iz i = 0; i < refs.len; i++) {
+        s->mentioned = push(&s->perm, s->mentioned, clone(&s->perm, refs[i].sid));
+    }
     Msg m = {};
     m.role   = ROLE_USER;
     m.user   = 1;
@@ -3450,6 +3456,7 @@ static Str  deskdenial(Arena *, i32 by, Str note, i64 wait);
 static Slice<Msg> deskimages(Session *, Arena *);
 static void toolsessions(Session *, Arena);
 static void toolmessage(Session *, Arena, Args *);
+static void toolreadsession(Session *, Arena, Args *);
 static b32  validimage(Str name);
 static b32  validout(Str name);
 static b32  validfile(Str name);
@@ -10840,8 +10847,9 @@ static Str filestext(Session *s, Arena *a, Slice<MsgFile> files)
 
 // The text a request has for the sessions a user message mentioned, in
 // a, before its own and its files': a line for each, giving the id that
-// send_message takes, since the token the user typed is only a title.
-static Str sessrefstext(Arena *a, Slice<MsgSess> refs)
+// send_message takes, since the token the user typed is only a title,
+// and read_session too where the session has it (readable).
+static Str sessrefstext(Arena *a, Slice<MsgSess> refs, b32 readable)
 {
     Buf b(a, 256);
     for (iz i = 0; i < refs.len; i++) {
@@ -10852,8 +10860,11 @@ static Str sessrefstext(Arena *a, Slice<MsgSess> refs)
             print(&b, refs[i].title);
             print(&b, "\")");
         }
-        print(&b, ": send_message reaches it by that id, and the sessions "
-                  "tool lists it]\n");
+        print(&b, readable ? Str(": send_message reaches it by that id, "
+                                 "read_session reads its conversation, and "
+                                 "the sessions tool lists it]\n")
+                           : Str(": send_message reaches it by that id, and "
+                                 "the sessions tool lists it]\n"));
     }
     putbyte(&b, '\n');
     return finish(&b);
@@ -11064,7 +11075,9 @@ static Slice<Msg> deskimages(Session *s, Arena *a)
             m.text = concat(a, filestext(s, a, m.files), m.text);
         }
         if (m.sessions.len) {
-            m.text = concat(a, sessrefstext(a, m.sessions), m.text);
+            m.text = concat(a, sessrefstext(a, m.sessions,
+                                            tooloffered(&s->te, TOOL_READSESS)),
+                            m.text);
         }
         h.data[i] = m;
     }
@@ -21606,6 +21619,7 @@ static b32 runtool(Session *s, Arena scratch)
     case TOOL_SKILL:   return toolskill(s, scratch, &args);
     case TOOL_SESSIONS: toolsessions(s, scratch);      return 1;
     case TOOL_MESSAGE: toolmessage(s, scratch, &args); return 1;
+    case TOOL_READSESS: toolreadsession(s, scratch, &args); return 1;
     case TOOL_MEMORY:  toolmemory(s, scratch, &args);  return 1;
     case TOOL_READTERM: toolreadterm(s, scratch, &args); return 1;
     case TOOL_MCPOPEN: return toolmcpopen(s, scratch, &args);
@@ -25215,17 +25229,18 @@ static void logsession(Session *s, Arena scratch)
         }
     }
     // Plan mode's tools go without saying: a role's only by name. Memory's, by
-    // the memory record; questions to the user, by questions. The web's
-    // and the open tool are listed when offered, so that a session from
-    // before them replays without them.
+    // the memory record; questions to the user, by questions; read_session
+    // by read_session, so that a session from before it replays without
+    // it. The web's and the open tool are listed when offered, for the same.
     u32 plain = TOOL_OFFMASK | TOOL_WEBMASK | TOOL_TERMMASK | TOOL_MCPMASK |
                 (s->role.len ? (u32)TOOL_PLANMASK : 0);
-    u32 aside = TOOL_MEMMASK | TOOL_ASKMASK;
+    u32 aside = TOOL_MEMMASK | TOOL_ASKMASK | TOOL_READSMASK;
     if ((s->te.deny | aside) != (plain | aside)) {
         putkey(&w.json, "tools");
         putarray(&w.json);
         for (i32 t = 0; t < TOOL_COUNT; t++) {
-            if (tooloffered(&s->te, t) && t!=TOOL_MEMORY && t!=TOOL_ASKUSER) {
+            if (tooloffered(&s->te, t) && t!=TOOL_MEMORY && t!=TOOL_ASKUSER &&
+                t!=TOOL_READSESS) {
                 putstr(&w.json, toolnames[t]);
             }
         }
@@ -25233,6 +25248,9 @@ static void logsession(Session *s, Arena scratch)
     }
     if (tooloffered(&s->te, TOOL_ASKUSER)) {
         putintkey(&w.json, "questions", 1);
+    }
+    if (tooloffered(&s->te, TOOL_READSESS)) {
+        putintkey(&w.json, "read_session", 1);
     }
     if (s->rolepr.len) {
         putstrkey(&w.json, "prompt", s->rolepr);
@@ -27083,7 +27101,7 @@ struct MsgTarget {
     Str err;
 };
 
-static MsgTarget msgtarget(Arena *a, SessScan *sc, Str to)
+static MsgTarget msgtarget(Arena *a, SessScan *sc, Str to, Str no = "Not sent")
 {
     MsgTarget r = {};
     iz       *p = upsert(&sc->bysid, to, (Arena *)0);
@@ -27104,11 +27122,13 @@ static MsgTarget msgtarget(Arena *a, SessScan *sc, Str to)
     Buf b(a, 512);
     r.at = -1;
     if (!named.len) {
-        print(&b, "Not sent: no session has the id or title \"");
+        print(&b, no);
+        print(&b, ": no session has the id or title \"");
         print(&b, utf8head(to, 200));
         print(&b, "\". The sessions tool lists them.");
     } else {
-        print(&b, "Not sent: ");
+        print(&b, no);
+        print(&b, ": ");
         print(&b, (i64)named.len);
         print(&b, " sessions have that title: ");
         for (iz i = 0; i < named.len; i++) {
@@ -27285,6 +27305,125 @@ static void toolmessage(Session *s, Arena scratch, Args *args)
         beginturn(t, scratch, "message");
     }
     toolend(s, scratch, "ok", text, 0, 0, {}, 0);
+}
+
+// Why s may read the session at sc->list[at], as a phrase for the
+// header ("your subagent"), or null if it may not (read_session). It
+// may read its own, its subagents' at any depth, the session it began
+// from (a side chat's or worktree session's origin), and those the user
+// mentioned to it or to an agent above it, since a subagent works for
+// the conversation that mentioned them.
+static Str readwhy(Session *s, SessScan *sc, iz at)
+{
+    ListEntry *en = &sc->list[at];
+    if (en->sid == s->sid) {
+        return "your own";
+    }
+    // Its subagents: up the scanned parent chain, which ends
+    Str up = en->parent;
+    for (i32 hops = 0; up.len && hops<64; hops++) {
+        if (up == s->sid) {
+            return hops ? Str("a subagent of your subagent") : Str("your subagent");
+        }
+        iz *p = upsert(&sc->bysid, up, (Arena *)0);
+        up = p ? sc->list[*p].parent : Str{};
+    }
+    iz *me = upsert(&sc->bysid, s->sid, (Arena *)0);
+    if (me && sc->list[*me].sideof==en->sid) {
+        return "the session you began from";
+    }
+    Session *t = s;
+    for (i32 hops = 0; t && hops<64; hops++) {
+        for (iz i = 0; i < t->mentioned.len; i++) {
+            if (t->mentioned[i] == en->sid) {
+                return t==s ? Str("mentioned to you by the user")
+                            : Str("mentioned by the user to an agent above you");
+            }
+        }
+        t = t->psid.len ? findsession(s->e, t->psid) : 0;
+    }
+    return {};
+}
+
+static void toolreadsession(Session *s, Arena scratch, Args *args)
+{
+    Engine    *e  = s->e;
+    SessScan   sc = scansessions(e, &scratch);
+    Str        to = args->session.len ? args->session : s->sid;
+    MsgTarget  mt = msgtarget(&scratch, &sc, to, "Not read");
+    Str        err = mt.err;
+    Str        why = {};
+    ListEntry *en  = mt.at<0 ? 0 : &sc.list[mt.at];
+    if (!en) {
+        // msgtarget said why
+    } else if (en->sid!=s->sid && (scanaside(&sc, mt.at) & ASIDE_TRASHED)) {
+        err = concat(&scratch, concat(&scratch, "Not read: ", en->sid),
+                     " is in the Trash: the user deleted it.");
+    } else if (!(why = readwhy(s, &sc, mt.at)).len) {
+        Buf b(&scratch, 512);
+        print(&b, "Not read: ");
+        print(&b, en->sid);
+        print(&b, " is not yours to read. You may read your own session, "
+                  "your subagents', the session you began from, and those "
+                  "the user mentions to you with @. Ask the user to mention "
+                  "it if you need it.");
+        err = finish(&b);
+    }
+    if (err.len) {
+        s->callfail = "read_session";
+        toolend(s, scratch, "error", err, 0, 0, {}, 0);
+        return;
+    }
+
+    Session *t     = findsession(e, en->sid);
+    Str      path  = t ? join(&scratch, t->dir, "events.jsonl")
+                       : sidecarpath(&scratch, e, en->sid, "events.jsonl");
+    Arena    lines = newarena(e->replay);
+    Replay   rp    = logreplay(e->os, &lines, scratch, path, en->sid, 0, LOG_MAX);
+    if (!rp.ok) {
+        Str why2 = concat(&scratch, concat(&scratch, "Not read: the log of ", en->sid),
+                          " cannot be read.");
+        s->callfail = "read_session";
+        toolend(s, scratch, "error", why2, 0, 0, {}, 0);
+        return;
+    }
+    PbQuery q = {};
+    q.around    = args->around;
+    q.from      = args->seqfrom;
+    q.to        = args->seqto;
+    q.query     = args->query;
+    q.reasoning = args->reasoning;
+    PbOut   r = pbrender(&scratch, lines, rp.lines, &q);
+
+    Buf b(&scratch, 512 + r.text.len);
+    print(&b, "Session ");
+    print(&b, en->sid);
+    if (en->title.len) {
+        print(&b, " (\"");
+        print(&b, en->title);
+        print(&b, "\")");
+    }
+    print(&b, ", ");
+    print(&b, why);
+    print(&b, ". ");
+    print(&b, r.entries);
+    print(&b, r.entries==1 ? Str(" entry") : Str(" entries"));
+    if (r.entries) {
+        print(&b, ", IDs ");
+        print(&b, r.first);
+        print(&b, " to ");
+        print(&b, r.last);
+    }
+    print(&b, ". An ID in brackets is what the user cites as \"message N\"; "
+              "turns the user rewound are left out.");
+    if (t==s) {
+        print(&b, " Your current turn is not all logged yet.");
+    } else if (t && busy(t)) {
+        print(&b, " It is at work now: what it is writing is not logged yet.");
+    }
+    print(&b, "\n\n");
+    print(&b, r.text);
+    toolend(s, scratch, "ok", finish(&b), 0, 0, {}, 0);
 }
 
 
@@ -28192,6 +28331,11 @@ static Session *loadsession(Engine *e, Arena scratch, Str sid, Str model,
             b32 asks    = jsonflag(jsonget(j, "questions"), 0);
             s->te.deny  = asks ? s->te.deny & ~(u32)TOOL_ASKMASK
                                : s->te.deny |  (u32)TOOL_ASKMASK;
+            // read_session as the record says, never for sessions from
+            // before it, whose prompts never offered it
+            b32 reads   = jsonflag(jsonget(j, "read_session"), 0);
+            s->te.deny  = reads ? s->te.deny & ~(u32)TOOL_READSMASK
+                                : s->te.deny |  (u32)TOOL_READSMASK;
             // Forked into another folder: its memory, if it had one, is
             // that folder's, decided as the session opens (memstart)
             s->movedfrom = clone(&s->perm, jsonstr(jsonget(j, "moved_from")));
@@ -28334,6 +28478,9 @@ static Session *loadsession(Engine *e, Arena scratch, Str sid, Str model,
             m.images = getimages(&s->perm, jsonget(j, "images"));
             m.files  = getfiles(&s->perm, jsonget(j, "files"));
             m.sessions = getsessrefs(&s->perm, jsonget(j, "sessions"));
+            for (iz k = 0; k < m.sessions.len; k++) {
+                s->mentioned = push(&s->perm, s->mentioned, m.sessions[k].sid);
+            }
             addmsg(s, m);
             if (r.ev == EV_USER) {
                 Slice<Str> urls = geturls(&t, jsonget(j, "urls"));

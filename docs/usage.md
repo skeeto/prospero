@@ -166,8 +166,12 @@ the rows between. While two or more are picked, a bar at the sidebar's
 foot archives, groups or trashes them all, as do a picked row's
 context menu, its buttons and a drag of it, and Delete (Backspace on
 macOS) moves them to the Trash. Esc or a plain click lets them go. The transcript's
-context menu forks at a message: before a prompt, which then waits in
-the fork's prompt box, or after a turn. Fork into another folder
+context menu copies a message, or its ID (the number its entry in the
+session's log has); quotes the selection into the prompt box (Quote in
+reply); puts "In reply to message N: " there, N that ID (Reference in
+reply), which the agent looks up with `read_session`; and forks at a
+message: before a prompt, which then waits in the fork's prompt box,
+or after a turn. Fork into another folder
 copies the conversation into a new session that works in another
 folder of the same host. Its agent is told it moved, and paths it saw
 before then meant the old folder. The new folder's instructions and
@@ -306,6 +310,17 @@ sent, each session it mentions goes with it by id, and the agent is told
 that id before the message, so `send_message` reaches the session even
 after a rename. A token typed by hand counts as a pick does. The
 transcript shows a folded "Mentioned:" line under the message.
+
+The agent reads a session's conversation with `read_session`: its own,
+its subagents', the session a side chat began from, and those the user
+mentioned to it or to the agent that started it, never one in the
+Trash. It sees the conversation as it stands, without the turns the
+user rewound, as entries each headed by its ID, the one Copy ID copies:
+the latest by default, a span of IDs, one entry whole with those around
+it, or the entries holding every word of a search. So `@"Fix the
+parser" message 516 says the stack is never empty: is it?` lets the
+agent read what was said there. Sessions from before this tool are not
+offered it, so Reference in reply is unavailable in them.
 
 The agent can look at image files on its own, too: `read` shows a PNG,
 JPEG, GIF, WebP or BMP file to a model that takes images, as an image,

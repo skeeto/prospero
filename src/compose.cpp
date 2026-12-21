@@ -189,6 +189,17 @@ static Str quotejoin(Arena *a, Str draft, Str quote)
     return finish(&b);
 }
 
+// What Reference in reply adds to a draft for the message with seq,
+// the ID read_session shows it by, to be followed by the reply (#164).
+static Str refline(Arena *a, i64 seq)
+{
+    Buf b(a, 48);
+    print(&b, "In reply to message ");
+    print(&b, seq);
+    print(&b, ": ");
+    return finish(&b);
+}
+
 // The part of the box the slash popup completes: from its start to the
 // caret, while that is a slash and one word, else empty. Text after the
 // caret is not part of it, so a slash typed in front of a draft offers
