@@ -196,9 +196,14 @@ class Stream:
         self.link = link
         self.p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                   stderr=subprocess.PIPE, env=env)
+        # Lock order: wlock, then lock. A regular frame is numbered and
+        # written under wlock, so frames go out in the order of their
+        # numbers: the host breaks a stream whose frame skips ahead
+        # (frame.cpp), as two threads' commands once did.
         self.lock = threading.Lock()
         self.cond = threading.Condition(self.lock)
-        self.ready = False
+        self.ready = False   # the replay request came: frames may follow
+        self.sending = False # the kept frames went again: commands may follow
         self.bye = False
         self.closed = False
         self.records = []    # parsed records, in order
@@ -213,11 +218,24 @@ class Stream:
 
     def send(self, data):
         with self.wlock:
-            try:
-                self.p.stdin.write(data)
-                self.p.stdin.flush()
-            except (BrokenPipeError, OSError, ValueError):
-                pass
+            self.write(data)
+
+    def write(self, data):
+        """Write under wlock."""
+        try:
+            self.p.stdin.write(data)
+            self.p.stdin.flush()
+        except (BrokenPipeError, OSError, ValueError):
+            pass
+
+    def resend(self):
+        """Every frame kept, again, ahead of any command's."""
+        with self.wlock:
+            with self.lock:
+                link = self.link
+                out = b"".join(link.frame(REGULAR, i, p) for i, p in link.kept)
+                self.sending = True
+            self.write(out)
 
     def keepalive(self):
         while True:
@@ -262,8 +280,7 @@ class Stream:
                     link.events.append("ready")
             link.peer = token
             self.ready = True
-            out = b"".join(link.frame(REGULAR, i, p) for i, p in link.kept)
-            threading.Thread(target=self.send, args=(out,), daemon=True).start()
+            threading.Thread(target=self.resend, daemon=True).start()
             return
         if not self.ready:
             raise Failure("a frame before the replay request")
@@ -291,13 +308,14 @@ class Stream:
 
     def command(self, obj):
         data = (json.dumps(obj) + "\n").encode()
-        with self.lock:
-            fid = self.link.nextid
-            self.link.nextid += 1
-            self.link.kept.append((fid, data))
-            frame = self.link.frame(REGULAR, fid, data) if self.ready else None
-        if frame:
-            self.send(frame)
+        with self.wlock:
+            with self.lock:
+                fid = self.link.nextid
+                self.link.nextid += 1
+                self.link.kept.append((fid, data))
+                frame = self.link.frame(REGULAR, fid, data) if self.sending else None
+            if frame:
+                self.write(frame)
 
     def wait(self, pred, timeout=20, what="a record"):
         deadline = time.monotonic() + timeout
@@ -309,7 +327,16 @@ class Stream:
                 left = deadline - time.monotonic()
                 if left <= 0 or self.closed:
                     names = [r.get("ev") for r in self.records][-12:]
-                    raise Failure(f"no {what} ({'closed' if self.closed else 'timeout'}); "
+                    why = "timeout"
+                    if self.closed:
+                        # attach closes its output a moment before it
+                        # exits: wait for its status and its last words
+                        try:
+                            self.p.wait(2)
+                        except subprocess.TimeoutExpired:
+                            pass
+                        why = f"closed, exit {self.p.poll()}, bye {int(self.bye)}"
+                    raise Failure(f"no {what} ({why}); "
                                   f"last: {names}; stderr: {self.stderr()[:400]!r}")
                 self.cond.wait(min(left, 0.5))
 
