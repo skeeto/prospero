@@ -763,7 +763,7 @@ static void test_events(Test *t)
                "\"cut\",\"approve\",\"files.path\",\"sessions.mention\",\"fork.cwd\",\"endpoint.auth\",\"endpoint.copilot\","
                "\"term\",\"term.host\",\"pdf\",\"fs\",\"pause\",\"skill.fetch\",\"term.edit\",\"term.run\",\"term.marks\","
                "\"grants\",\"effort\",\"plan.clear\",\"command\",\"new.group\",\"plugins\","
-               "\"plugin.notify\"]}");
+               "\"plugin.notify\",\"plugin.compact\"]}");
         b.len = 0;
         w = {&b};
         putobject(&w);

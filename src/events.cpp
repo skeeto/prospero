@@ -453,6 +453,8 @@ static Str capnames[] = {
                        // answers by "plugin", and tool.end's fail "plugin"
     "plugin.notify",   // notices of kind plugin {plugin} that plugins leave
                        // (prospero_notify), and turn.begin's via "plugin"
+    "plugin.compact",  // compact {why: "plugin", plugin, focus?}: a
+                       // compaction a plugin asked for (prospero_compact)
 };
 
 static Str evname(i32 ev)

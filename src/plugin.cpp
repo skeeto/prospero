@@ -41,8 +41,9 @@
 // engine to serve it, as the agent's own tools would (PW_AGENT), which
 // may ask the user first, the call's time stopped while it asks. A
 // record's call may also leave a notice for a session's agent, and it
-// or a tool's call read a session's background job's output: requests
-// the engine serves the same way, for the session they name.
+// or a tool's call read a session's background job's output, or ask for
+// a compaction of the session's context: requests the engine serves the
+// same way, for the session they name.
 //
 // Every import of prospero.h is provided but WASI's: a module importing
 // WASI is refused, its problem naming the import.
@@ -403,6 +404,7 @@ struct Plugin {
     b32            usesagentweb;  // and agent_http_open
     b32            usesnotify;  // and notify
     b32            usesjobs;    // and job_read
+    b32            usescompact; // and compact
     b32            usesdisplay; // and display
     b32            useswasi;    // and WASI
     b32            typed;       // an import's type needs swashm_importtype
@@ -2231,23 +2233,25 @@ enum : i32 {
     PA_FETCH,
     PA_NOTIFY,     // prospero_notify: a notice for a session's agent
     PA_JOBREAD,    // prospero_job_read: a background job's output
+    PA_COMPACT,    // prospero_compact: a compaction of a session's context
 };
 
 enum : i32 {
-    PLUG_WAKE      = 1,        // prospero_notify's flags
+    PLUG_WAKE      = 1,        // prospero_notify's and prospero_compact's flags
     PLUG_NOTICEMAX = 16 << 10, // a notice's bytes
+    PLUG_FOCUSMAX  = 4 << 10,  // a compaction's focus's, as the user's
 };
 
 struct PlugAgent {
     i32 op;        // PA_*
-    i32 mode;      // PA_WRITE's: PF_REPLACE etc.; PA_NOTIFY's flags
+    i32 mode;      // PA_WRITE's: PF_REPLACE etc.; PA_NOTIFY's, PA_COMPACT's flags
     i64 off;       // PA_READ's, PA_JOBREAD's
     i64 job;       // PA_JOBREAD's
-    Str sid;       // PA_NOTIFY's and PA_JOBREAD's session
+    Str sid;       // PA_NOTIFY's, PA_JOBREAD's and PA_COMPACT's session
     iz  cap;       // the room for the answer
     i64 timeout;   // PA_FETCH's, in milliseconds: 0 for the call's time left
     Str path;      // as the plugin gave it, but for PA_FETCH
-    Str data;      // PA_WRITE's, PA_NOTIFY's text
+    Str data;      // PA_WRITE's, PA_NOTIFY's text, PA_COMPACT's focus
     Str url;       // PA_FETCH's, as the plugin gave it
     b32 taken;     // by the engine, to serve
     b32 allowed;   // by the user: served without asking again
@@ -2257,7 +2261,7 @@ struct PlugAgent {
 // Why the call running may not make a request of op for the agent, as
 // the import's error, else 0: only a tool's call may, or a judgment's
 // but for a write, and not once it is cancelled. A notice is a record's
-// call's alone; a job's output, a record's or a tool's.
+// call's alone; a job's output and a compaction, a record's or a tool's.
 static i32 plugagentphase(PlugSlot *s, i32 op)
 {
     i32 err  = plugnowait(s);
@@ -2267,7 +2271,7 @@ static i32 plugagentphase(PlugSlot *s, i32 op)
     if (err) {
         return err;
     } else if (op == PA_NOTIFY ? !rec :
-               op == PA_JOBREAD ? !rec && !tool :
+               op==PA_JOBREAD || op==PA_COMPACT ? !rec && !tool :
                !job || (op==PA_WRITE && s->jobkind==PJ_JUDGE)) {
         return PLUG_EBADCALL;
     } else if (!s->p->net) {
@@ -2510,6 +2514,40 @@ static int plug_notify(swashm_Call *c)
     q.mode = flags;
     q.sid  = {sid, sidlen};
     q.data = {text, len};
+    return plugagentbegin(c, &q);
+}
+
+// A compaction of session sid's context, as JSON names it, before its
+// next request, keeping more detail of focus (empty for none); with
+// PLUG_WAKE, an idle session compacts at once (engine.cpp, plugcompactreq).
+// A record's call, or a tool's for its own session.
+static int plug_compact(swashm_Call *c)
+{
+    i32 t     = 0;
+    u8 *sid   = plugguest(c, 0, c->slots[1], &t);
+    u8 *focus = t ? 0 : plugguest(c, 2, c->slots[3], &t);  // null if empty
+    if (t) {
+        return t;
+    } else if (((PlugSlot *)c->user)->wait.kind) {
+        return plugfsend(c, 0);
+    }
+    i32 sidlen = PLUGARG(c, 1);
+    i32 len    = PLUGARG(c, 3);
+    i32 flags  = PLUGARG(c, 4);
+    if (swashm_charge(c, 64 + len/16)) {
+        return SWASHM_OUTOFFUEL;
+    } else if (len > PLUG_FOCUSMAX) {
+        c->slots[0] = (u32)PLUG_ELIMIT;
+        return SWASHM_OK;
+    } else if (len<0 || !sidlen || sidlen>256 || flags&~PLUG_WAKE) {
+        c->slots[0] = (u32)PLUG_EINVAL;
+        return SWASHM_OK;
+    }
+    PlugAgent q = {};
+    q.op   = PA_COMPACT;
+    q.mode = flags;
+    q.sid  = {sid, sidlen};
+    q.data = {focus, len};
     return plugagentbegin(c, &q);
 }
 
@@ -3168,6 +3206,7 @@ static PlugAbi plugabi[] = {
     {"agent_http_open", {PP,PI,PP,PI},    4, PI, plug_agenthttpopen},
     {"notify",          {PP,PI,PP,PI,PI}, 5, PI, plug_notify},
     {"job_read",        {PP,PI,PL,PL,PP,PI}, 6, PI, plug_jobread},
+    {"compact",         {PP,PI,PP,PI,PI}, 5, PI, plug_compact},
 };
 
 // WASI preview 1's, all of them, as wasi_snapshot_preview1 has them.
@@ -3648,6 +3687,7 @@ static b32 plugload(Plugin *p, Arena scratch)
         p->usesagentweb |= name == "agent_http_open";
         p->usesnotify   |= name == "notify";
         p->usesjobs     |= name == "job_read";
+        p->usescompact  |= name == "compact";
         p->usesdisplay  |= name == "display";
     }
 
@@ -3926,6 +3966,8 @@ static void plugdrop(Plugin *p)
     p->usesagentweb = 0;
     p->usesnotify = 0;
     p->usesjobs   = 0;
+    p->usescompact  = 0;
+    p->usesdisplay  = 0;
     p->useswasi   = 0;
     p->typed      = 0;
     p->storebytes = 0;
@@ -5531,6 +5573,9 @@ static void putplugin(JsonOut *w, Plugin *p, i64 since)
     }
     if (p->usesjobs) {
         putstr(w, "jobs");
+    }
+    if (p->usescompact) {
+        putstr(w, "compact");
     }
     if (p->usesdisplay) {
         putstr(w, "display");

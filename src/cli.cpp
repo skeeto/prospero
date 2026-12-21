@@ -255,6 +255,10 @@ static void prettyrecord(Cli *c, Arena scratch, EvRec *r)
         print(&b, " tokens");
         if (jsonstr(jsonget(j, "why")) == "overflow") {
             print(&b, ", since the server found the prompt too long");
+        } else if (jsonstr(jsonget(j, "why")) == "plugin") {
+            print(&b, ", as the plugin ");
+            print(&b, jsonstr(jsonget(j, "plugin")));
+            print(&b, " asked");
         }
         if (jsonint(jsonget(j, "rebuilt"), 0)) {
             print(&b, "; system prompt rebuilt");

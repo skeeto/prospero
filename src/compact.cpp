@@ -362,12 +362,13 @@ static Str const compactsections =
 
 // The summarizer's prompt: the previous summary to update (if any),
 // then the conversation (transcript). A focus, from a user asking for
-// the compaction, is what to keep in more detail. over is the size in
-// tokens of the summary before, which was too long, 0 if none.
+// the compaction, or the plugin by, is what to keep in more detail. over
+// is the size in tokens of the summary before, which was too long, 0 if
+// none.
 static Str summaryprompt(Arena *a, Str prev, Str convo, i64 words, Str focus,
-                         i64 over)
+                         i64 over, Str by = {})
 {
-    Buf u(a, convo.len + prev.len + focus.len + 4096);
+    Buf u(a, convo.len + prev.len + focus.len + by.len + 4096);
     print(&u, "Summarize the conversation below for the agent that will "
               "continue it. That agent will see only your summary and the "
               "most recent messages, so keep everything it needs to carry "
@@ -379,7 +380,17 @@ static Str summaryprompt(Arena *a, Str prev, Str convo, i64 words, Str focus,
     print(&u, "\nKeep it under ");
     print(&u, words);
     print(&u, " words.\n");
-    if (focus.len) {
+    if (focus.len && by.len) {
+        // Not the user's words: a plugin's, which may pass on the agent's
+        print(&u, "\nThe plugin ");
+        print(&u, by);
+        print(&u, ", which the user installed, asked for this summary, and "
+                  "wants it to keep more detail about the following, in "
+                  "whichever sections it belongs, even where that means less "
+                  "about the rest:\n\n<focus>\n");
+        print(&u, focus);
+        print(&u, "\n</focus>\n");
+    } else if (focus.len) {
         print(&u, "\nThe user asked for this summary, and wants it to keep "
                   "more detail about the following, in whichever sections "
                   "it belongs, even where that means less about the rest:\n"
@@ -419,8 +430,9 @@ static Str summaryprompt(Arena *a, Str prev, Str convo, i64 words, Str focus,
     print(&u, words);
     print(&u, " words");
     if (focus.len) {
-        print(&u, ", keeping more detail about the user's focus:\n\n"
-                  "<focus>\n");
+        print(&u, by.len ? Str(", keeping more detail about the plugin's focus:\n\n")
+                         : Str(", keeping more detail about the user's focus:\n\n"));
+        print(&u, "<focus>\n");
         print(&u, focus);
         print(&u, "\n</focus>\n");
     } else {
@@ -457,9 +469,10 @@ static b32 hasgoal(Str summary)
 // cache_prompt false (the built-in model's): a prompt of its own, whose
 // sequence would be dead once the summary replaces the conversation.
 static Str encodesummary(Arena *a, Arena scratch, ModelConf *mc, Str prev,
-                         Str convo, i64 words, Str focus, i64 over, b32 cache = 1)
+                         Str convo, i64 words, Str focus, i64 over, b32 cache = 1,
+                         Str by = {})
 {
-    Str     u = summaryprompt(&scratch, prev, convo, words, focus, over);
+    Str     u = summaryprompt(&scratch, prev, convo, words, focus, over, by);
     Buf     b(a, u.len + 1024);
     JsonOut w = {&b};
     putobject(&w);
@@ -515,11 +528,11 @@ static Str encodesummary(Arena *a, Arena scratch, ModelConf *mc, Str prev,
 
 // The same request for Anthropic's Messages API (anthropic.cpp).
 static Str ansummary(Arena *a, Arena scratch, ModelConf *mc, Str prev,
-                     Str convo, i64 words, Str focus, i64 over)
+                     Str convo, i64 words, Str focus, i64 over, Str by = {})
 {
     Msg m = {};
     m.role = ROLE_USER;
-    m.text = summaryprompt(&scratch, prev, convo, words, focus, over);
+    m.text = summaryprompt(&scratch, prev, convo, words, focus, over, by);
     ChatReq r = {};
     r.mc      = mc;
     r.system  = compactsystem;
@@ -530,11 +543,12 @@ static Str ansummary(Arena *a, Arena scratch, ModelConf *mc, Str prev,
 // The same request for the Responses API (responses.cpp), for ChatGPT's
 // backend if codex.
 static Str rssummary(Arena *a, Arena scratch, ModelConf *mc, Str prev,
-                     Str convo, i64 words, Str focus, i64 over, b32 codex)
+                     Str convo, i64 words, Str focus, i64 over, b32 codex,
+                     Str by = {})
 {
     Msg m = {};
     m.role = ROLE_USER;
-    m.text = summaryprompt(&scratch, prev, convo, words, focus, over);
+    m.text = summaryprompt(&scratch, prev, convo, words, focus, over, by);
     ChatReq r = {};
     r.mc      = mc;
     r.system  = compactsystem;

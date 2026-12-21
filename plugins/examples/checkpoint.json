@@ -1,0 +1,26 @@
+{
+  "name": "checkpoint",
+  "version": "0.1",
+  "description": "Lets the agent compact its own context at a task boundary it chooses, and reminds it to once its context fills.",
+  "records": ["attempt"],
+  "settings": {
+    "percent": {
+      "type": "int",
+      "default": "60",
+      "description": "How full the context may get, in percent of where Prospero compacts it by itself, before the agent is reminded to checkpoint at its next task boundary; 0 for no reminder."
+    }
+  },
+  "tools": [
+    {
+      "name": "checkpoint",
+      "description": "Compact your own context at a task boundary: once this step's tool calls end, the conversation so far gives way to a summary, which keeps more detail of focus, while your newest messages stay as they are, and you carry on from it. Use it when a part of the work is done and what you learned is written down (in files, a commit or your todo list), before you begin the next, rather than wait for an automatic compaction in the middle of a task. Say in focus what the work ahead needs: the task, open questions, exact names and values. It needs a long enough conversation, and does nothing while a compaction is already on its way.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "focus": {"type": "string", "description": "What the summary should keep in more detail, at most 4 KiB."}
+        }
+      },
+      "readonly": true
+    }
+  ]
+}

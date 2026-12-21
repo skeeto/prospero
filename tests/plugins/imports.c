@@ -39,5 +39,6 @@ int imports(void)
     r += prospero_agent_http_open(0, 0, 0, 0);
     r += prospero_notify(0, 0, 0, 0, 0);
     r += prospero_job_read(0, 0, 0, 0, 0, 0);
+    r += prospero_compact(0, 0, 0, 0, 0);
     return r;
 }

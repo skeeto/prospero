@@ -1830,8 +1830,14 @@ static ImVec2 drawheader(Gui *g, Pen *p, View *v, ViewMsg *m, i64 nowms)
         }
         if (c->why == "overflow") {
             print(&b, ", as the server found it too long");
-        } else if (c->why == "manual") {
-            print(&b, ", as asked");
+        } else if (c->why=="manual" || c->why=="plugin") {
+            if (c->why=="plugin" && c->plugin.len) {
+                print(&b, ", as the plugin ");
+                print(&b, c->plugin);
+                print(&b, " asked");
+            } else {
+                print(&b, c->why=="plugin" ? Str(", as a plugin asked") : Str(", as asked"));
+            }
             if (c->focus.len) {
                 print(&b, ", focused on \xe2\x80\x9c");
                 print(&b, shorten(&a, c->focus, 60));
@@ -18099,6 +18105,7 @@ static Str pluguse(Str use)
          : use=="agent_web"   ? Str("the web, as the agent")
          : use=="notify"      ? Str("notices to the agent")
          : use=="jobs"        ? Str("background jobs' output")
+         : use=="compact"     ? Str("compacting the agent's context")
          : use=="display"     ? Str("displays in its tools' rows")
          : use=="wasi"        ? Str("WASI")
          :                      use;

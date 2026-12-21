@@ -30,6 +30,13 @@
 //     display tries prospero_display in init, in each judgment and at
 //             its first record, logging what it returned (only a tool's
 //             call may display)
+//     compact tries prospero_compact in init and in each judgment; at
+//             its first turn record, while there is too little to
+//             summarize; and at its first turn.end record, for a session
+//             that isn't, with unknown flags, with a focus too long, then
+//             one that wakes, and once more, logging what each returned
+//     compactlater  at its first turn.end record, a compaction that
+//             doesn't wake, logging what it returned
 //
 // Its manifest offers the search kind testsearch, whose encode POSTs
 // {"query", "max"} to URL/search?key={{key}}, with {{key}} in the
@@ -143,6 +150,9 @@ int prospero_init(int len)
     } else if (equal(mode, modelen, "display")) {
         logint(prospero_lit("testplug: display in init returned "),
                prospero_display(prospero_lit("x")));
+    } else if (equal(mode, modelen, "compact")) {
+        logint(prospero_lit("testplug: compact in init returned "),
+               prospero_compact(prospero_lit("x"), 0, 0, 0));
     }
     return 0;
 }
@@ -237,6 +247,11 @@ static int holds(char *s, int len, char *what)
 int prospero_on_tool_call(int len)
 {
     (void)len;
+    if (equal(mode, modelen, "compact")) {
+        logint(prospero_lit("testplug: compact in a judgment returned "),
+               prospero_compact(prospero_lit("x"), 0, 0, 0));
+        return PROSPERO_PASS;
+    }
     char name[64];
     int  n = prospero_json_text(PROSPERO_INPUT, prospero_lit("/name"),
                                 name, (int)sizeof(name));
@@ -329,6 +344,55 @@ int prospero_on_record(int len)
         prospero_Stat st;
         logint(prospero_lit("testplug: agent_fs_stat in a record returned "),
                prospero_agent_fs_stat(prospero_lit("."), &st));
+    }
+    if (equal(mode, modelen, "compactlater")) {
+        static int done;
+        char ev[16], sid[64];
+        int  evn  = prospero_json_text(PROSPERO_INPUT, prospero_lit("/record/ev"),
+                                       ev, (int)sizeof(ev));
+        int  sidn = prospero_json_text(PROSPERO_INPUT, prospero_lit("/record/sid"),
+                                       sid, (int)sizeof(sid));
+        if (!done && equal(ev, evn<0 ? 0 : evn, "turn.end") && sidn>0 &&
+                sidn<=(int)sizeof(sid)) {
+            done = 1;
+            logint(prospero_lit("testplug: compact later returned "),
+                   prospero_compact(sid, sidn, prospero_lit("the later focus"), 0));
+        }
+        return 0;
+    }
+    if (equal(mode, modelen, "compact")) {
+        static int early, late;
+        char ev[16], sid[64];
+        int  evn  = prospero_json_text(PROSPERO_INPUT, prospero_lit("/record/ev"),
+                                       ev, (int)sizeof(ev));
+        int  sidn = prospero_json_text(PROSPERO_INPUT, prospero_lit("/record/sid"),
+                                       sid, (int)sizeof(sid));
+        evn = evn<0 ? 0 : evn;
+        if (sidn<=0 || sidn>(int)sizeof(sid)) {
+            return 0;
+        } else if (!early && equal(ev, evn, "turn")) {
+            early = 1;
+            logint(prospero_lit("testplug: early compact returned "),
+                   prospero_compact(sid, sidn, 0, 0, 0));
+        } else if (!late && equal(ev, evn, "turn.end")) {
+            late = 1;
+            logint(prospero_lit("testplug: compact for no session returned "),
+                   prospero_compact(prospero_lit("nosuchsession"), 0, 0, 0));
+            logint(prospero_lit("testplug: compact with flags returned "),
+                   prospero_compact(sid, sidn, 0, 0, 2));
+            static char longfocus[5000];
+            for (int i = 0; i < (int)sizeof(longfocus); i++) {
+                longfocus[i] = 'x';
+            }
+            logint(prospero_lit("testplug: compact too long returned "),
+                   prospero_compact(sid, sidn, longfocus, (int)sizeof(longfocus), 0));
+            logint(prospero_lit("testplug: compact returned "),
+                   prospero_compact(sid, sidn, prospero_lit("\x1b[1mthe idle focus\x1b[0m"),
+                                    PROSPERO_WAKE));
+            logint(prospero_lit("testplug: compact again returned "),
+                   prospero_compact(sid, sidn, prospero_lit("again"), 0));
+        }
+        return 0;
     }
     if (equal(mode, modelen, "notify") || equal(mode, modelen, "notifymany")) {
         static int told;

@@ -400,11 +400,12 @@ struct ViewTool {
 // files (kind "rewind") or of the conversation (kind "cut").
 struct ViewCard {
     Str  kind;       // summary, prune, rewind, cut
-    Str  why;        // threshold or overflow
+    Str  why;        // threshold, overflow, manual, plan or plugin
     i64  before;     // tokens, estimated
     i64  after;
     Str  model;      // the summary's
-    Str  focus;      // what a /compact asked it to keep, one line
+    Str  focus;      // what a /compact or a plugin asked it to keep, one line
+    Str  plugin;     // the plugin that asked for it (why plugin)
     b32  rebuilt;    // a summary's: the system prompt built again
     Str  changed;    // and what it has new, "instructions, memory"
     i64  ms;
@@ -4034,7 +4035,9 @@ static b32 viewrecord(View *v, Arena scratch, EvRec *r)
         Str why   = jsonstr(jsonget(j, "why"));
         c->why    = why=="overflow" ? Str("overflow") :
                     why=="manual"   ? Str("manual")   :
-                    why=="plan"     ? Str("plan")     : Str("threshold");
+                    why=="plan"     ? Str("plan")     :
+                    why=="plugin"   ? Str("plugin")   : Str("threshold");
+        c->plugin = clone(&v->aux, jsonstr(jsonget(j, "plugin")));
         c->before = jsonint(jsonget(j, "before"), 0);
         c->after  = jsonint(jsonget(j, "after"), 0);
         c->model  = clone(&v->aux, jsonstr(jsonget(j, "model")));
@@ -4060,8 +4063,8 @@ static b32 viewrecord(View *v, Arena scratch, EvRec *r)
             }
             c->changed = finish(&cb);
             text = jsonstr(jsonget(j, "summary"));
-            // A /compact's focus heads the card and its body, so what was
-            // asked stays visible beside what came of it
+            // A /compact's focus, or a plugin's, heads the card and its
+            // body, so what was asked stays visible beside what came of it
             Str focus = trim(jsonstr(jsonget(j, "focus")));
             if (focus.len) {
                 c->focus = oneline(&v->aux, focus);

@@ -27461,6 +27461,147 @@ def plugin_watch(t):
     t.check(requested(t, want[1]), "the agent read the second")
 
 
+@scenario(conf=BIG, bound=40, alone=True)
+def plugin_checkpoint(t):
+    """The checkpoint example: past percent of compact_at, the agent is
+    reminded, once, to checkpoint at a task boundary; its tool asks for a
+    compaction (prospero_compact), which comes once the call ends, before
+    the next request: a summary why "plugin", naming the plugin and the
+    focus, which the summarizer is told is the plugin's; the turn goes on
+    from it, and ends as the agent chose."""
+    bigfiles(t, 8, 256)
+    t.put("after.txt", "after\n")
+    plugin(t, "checkpoint", "checkpoint", percent="8")
+    r = t.run("read them")
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    told = plugnotices(r, "checkpoint")
+    t.check(len(told) == 1 and "call checkpoint" in told[0], f"reminded once {told}")
+    cps = r.all("compact")
+    t.check(len(cps) == 1 and cps[0]["kind"] == "summary" and cps[0]["why"] == "plugin"
+            and cps[0].get("plugin") == "checkpoint"
+            and cps[0].get("focus") == "the numbers in f3.txt"
+            and cps[0]["after"] < cps[0]["before"], f"compacted {cps}")
+    sreq = t.compactions()
+    t.check(len(sreq) == 1, f"one summary {len(sreq)}")
+    user = sreq[0]["body"]["messages"][1]["content"]
+    t.check("The plugin checkpoint, which the user installed, asked for this summary" in user
+            and "<focus>\nthe numbers in f3.txt\n</focus>" in user and
+            "the user's focus" not in user, "the plugin's focus asked for")
+    # The checkpoint call ends, then the summary, then the next step's read
+    evs = [e["ev"] for e in r.events if e.get("ev") in ("tool.end", "compact", "tool.start")]
+    k = evs.index("compact")
+    t.check(evs[k-1] == "tool.end" and evs[k+1:k+2] == ["tool.start"], f"order {evs}")
+    said = [e.get("text", "") for e in r.all("tool.end")]
+    t.check(any("compacted once this step's tool calls end" in x for x in said),
+            f"the tool's result {said[-3:]}")
+    reqs = [chat(x) for x in t.requests()]
+    t.check(checkpointed(reqs[-1]) and checkpointed(reqs[-2]), "went on from the summary")
+    t.check([e.get("via") for e in r.all("turn")] == [None], f"one turn {r.all('turn')}")
+    t.check(r.last("turn.end").get("why") == "done" and
+            r.text().endswith("Checkpointed and done."), f"went on: {r.text()!r}")
+
+
+@scenario(conf=BIG, bound=40, alone=True)
+def plugin_checkpoint_fail(t):
+    """A compaction a plugin asked for whose summary fails (no Goal) lets
+    the turn go on from the conversation as it was, saying so, where a
+    threshold's would end it: nothing needed the room yet."""
+    bigfiles(t, 8, 256)
+    t.put("after.txt", "after\n")
+    plugin(t, "checkpoint", "checkpoint", percent="0")
+    r = t.run("read them")
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    t.check(not r.all("compact"), f"not compacted {r.all('compact')}")
+    notes = [e.get("text", "") for e in r.all("note")]
+    t.check(any("has no Goal" in n and "and the turn goes on without it" in n
+                for n in notes), f"said so {notes}")
+    t.check(not plugnotices(r, "checkpoint"), "percent 0: no reminder")
+    t.check(len(t.compactions()) == 1, f"asked once {len(t.compactions())}")
+    t.check(r.last("turn.end").get("why") == "done" and
+            r.text().endswith("Went on uncompacted."), f"went on: {r.text()!r}")
+    t.check(not checkpointed(chat(t.requests()[-1])), "no checkpoint")
+
+
+@scenario(conf=BIG, bound=30, alone=True)
+def plugin_compact_idle(t):
+    """prospero_compact from a record: refused in init, in a judgment,
+    for a session that isn't, with unknown flags, with a focus too long,
+    and with too little to summarize; with PROSPERO_WAKE an idle session
+    compacts at once, in a turn of its own (via "compact") that ends with
+    it, making no chat request, the plugin's focus without its escape
+    sequences; one more while it's under way is EEXIST. The next prompt
+    carries the checkpoint."""
+    bigfiles(t, 8, 256)
+    plugin(t, "x", "testplug", mode="compact")
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        h.send("prompt", sid=sid, text="read them")
+        t.check(ended(h, sid, 1)["why"] == "done", "the reads")
+        chats = len(t.requests())
+        end = ended(h, sid, 2)
+        t.check(end["why"] == "done", f"its turn ends done {end}")
+        turn = [e for e in h.all("turn", sid) if e.get("n") == 2]
+        t.check(turn and turn[0].get("via") == "compact", f"its turn {turn}")
+        cps = h.all("compact", sid)
+        t.check(len(cps) == 1 and cps[0]["kind"] == "summary" and cps[0]["why"] == "plugin"
+                and cps[0].get("plugin") == "x" and cps[0].get("focus") == "the idle focus",
+                f"compacted {cps}")
+        t.check(len(t.requests()) == chats, "no chat request in its turn")
+        user = t.compactions()[0]["body"]["messages"][1]["content"]
+        t.check("The plugin x, which the user installed" in user and
+                "<focus>\nthe idle focus\n</focus>" in user, "the plugin's focus asked for")
+        h.send("prompt", sid=sid, text="again")
+        ended(h, sid, 3)
+        reqs = t.requests()
+        t.check(len(reqs) == chats + 1 and checkpointed(chat(reqs[-1])),
+                "the next request has the checkpoint")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+    log = pluglog(t, "x")
+    for want in ("compact in init returned -11", "compact in a judgment returned -11",
+                 "early compact returned -7", "compact for no session returned -2",
+                 "compact with flags returned -6", "compact too long returned -7",
+                 "compact returned 0", "compact again returned -3"):
+        t.check(want in log, f"{want!r} in the log {log!r}")
+
+
+@scenario(conf=BIG, bound=30, alone=True)
+def plugin_compact_later(t):
+    """prospero_compact for an idle session, without PROSPERO_WAKE: no
+    turn starts for it; the next prompt's turn compacts first, before
+    its request, and goes on to answer it."""
+    bigfiles(t, 8, 256)
+    plugin(t, "x", "testplug", mode="compactlater")
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        h.send("prompt", sid=sid, text="read them")
+        t.check(ended(h, sid, 1)["why"] == "done", "the reads")
+        deadline = time.time() + 10
+        while "compact later returned" not in pluglog(t, "x") and time.time() < deadline:
+            time.sleep(0.1)
+        t.check("compact later returned 0" in pluglog(t, "x"), f"asked {pluglog(t, 'x')!r}")
+        time.sleep(0.5)
+        t.check(not h.all("compact", sid), "not at once")
+        chats = len(t.requests())
+        h.send("prompt", sid=sid, text="again")
+        end = ended(h, sid, 2)
+        t.check(end["why"] == "done", f"answered {end}")
+        cps = h.all("compact", sid)
+        t.check(len(cps) == 1 and cps[0]["why"] == "plugin" and
+                cps[0].get("focus") == "the later focus", f"compacted {cps}")
+        vias = [e.get("via") for e in h.all("turn", sid)]
+        t.check(vias == [None, None], f"no turn of its own {vias}")
+        reqs = t.requests()
+        t.check(len(reqs) == chats + 1 and checkpointed(chat(reqs[-1])),
+                "the prompt's request has the checkpoint")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
 def main():
     # No container runtime unless a scenario gives one: the machine's own
     # Docker would change the task tool, and leave its commands running

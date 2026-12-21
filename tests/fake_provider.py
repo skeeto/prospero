@@ -8225,6 +8225,52 @@ sc_plugin_notify_limit = sc_command_calls
 sc_plugin_watch = sc_command_calls
 
 
+def sc_plugin_checkpoint(model, n, req):
+    # Reads eight big files, then, reminded, checkpoints; after the
+    # summary (compact_default's mark), reads after.txt and answers.
+    # Without the reminder, it answers at once, which the test sees.
+    seen = json.dumps(req.get("messages", []))
+    if "SUMMARY-" in seen:
+        if "after.txt" not in seen:
+            yield from real_tool(model, req, n, "read", {"path": "after.txt"})
+        else:
+            yield from real_answer(model, req, "Checkpointed and done.")
+        return
+    left = [i for i in range(8) if f"f{i}.txt" not in seen]
+    if left:
+        yield from real_tool(model, req, n, "read", {"path": f"f{left[0]}.txt"})
+    elif "call checkpoint" in seen:  # the reminder; after the call comes the summary
+        yield from real_tool(model, req, n, "checkpoint", {"focus": "the numbers in f3.txt"})
+    else:
+        yield from real_answer(model, req, "No reminder came.")
+
+
+def sc_plugin_checkpoint_fail(model, n, req):
+    # Eight reads, a checkpoint whose summary fails, then after.txt and
+    # an answer, from the conversation as it was
+    seen = json.dumps(req.get("messages", []))
+    left = [i for i in range(8) if f"f{i}.txt" not in seen]
+    if left:
+        yield from real_tool(model, req, n, "read", {"path": f"f{left[0]}.txt"})
+    elif "Your context is compacted once" not in seen:
+        yield from real_tool(model, req, n, "checkpoint", {"focus": "anything"})
+    elif "after.txt" not in seen:
+        yield from real_tool(model, req, n, "read", {"path": "after.txt"})
+    else:
+        yield from real_answer(model, req, "Went on uncompacted.")
+
+
+def sc_plugin_checkpoint_fail_compact(model, n, req):
+    # No Goal section: never taken as a summary
+    yield S.head()
+    yield from text(model, "Here is what happened: the files were read.", 3)
+    yield from finish(model, prompt=ptok(req))
+
+
+sc_plugin_compact_idle = sc_compact_manual
+sc_plugin_compact_later = sc_compact_manual
+
+
 SCENARIOS = {name[3:]: fn for name, fn in globals().items()
              if name.startswith("sc_")}
 

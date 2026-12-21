@@ -1457,6 +1457,21 @@ static void test_viewpanels(Test *t)
         expect(t, "panels.cut", concat(&a, c->card->why, istr(&a, v->cutseq)), "overflow5");
     }
 
+    // A compaction a plugin asked for: its card names the plugin, with
+    // the focus, mid-turn
+    {
+        Arena a = perm;
+        View *v = testview(&a);
+        apply(v, a, R"({"sid":"s","seq":1,"ts":0,"ev":"user","text":"go"})");
+        apply(v, a, R"({"sid":"s","seq":2,"ts":0,"ev":"turn","n":1})");
+        apply(v, a, R"({"sid":"s","seq":3,"ts":0,"ev":"compact","turn":1,"kind":"summary","why":"plugin",)"
+                    R"("before":400,"after":90,"cutseq":3,"summary":"T","model":"m","ms":3,)"
+                    R"("focus":"g","plugin":"checkpoint"})");
+        ViewMsg *c = &v->msgs[v->msgs.len-1];
+        expect(t, "panels.plugin", concat(&a, concat(&a, c->card->why, c->card->plugin),
+               c->card->focus), "plugincheckpointg");
+    }
+
     // A model's title: no mark, and its tokens count with the session's
     {
         Arena a = perm;

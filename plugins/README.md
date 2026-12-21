@@ -3,11 +3,11 @@
 A plugin is a WebAssembly module that Prospero runs in a sandbox:
 [prospero.h](prospero.h) is its ABI, [prospero_util.h](prospero_util.h)
 a small standard library to build a plugin in C on (below), and
-[examples](examples) has seven that use it (`nogrep`, `audit`,
-`brave`, `github`, `outline`, `ntfy`, `watch`). This directory is also
-a small CMake project for building plugins, which configures nothing
-of Prospero itself, so a plugin's own project can fetch it rather than
-copy the headers.
+[examples](examples) has eight that use it (`nogrep`, `audit`,
+`brave`, `github`, `outline`, `ntfy`, `watch`, `checkpoint`). This
+directory is also a small CMake project for building plugins, which
+configures nothing of Prospero itself, so a plugin's own project can
+fetch it rather than copy the headers.
 
 ## prospero_util.h
 
@@ -295,16 +295,16 @@ and `[plugin] memory` caps it as it caps each memory.
 
 ## Building the examples
 
-As a project of its own, this directory builds the seven examples:
+As a project of its own, this directory builds the eight examples:
 
     $ cmake -S plugins -B build
     $ cmake --build build
 
 `-DPROSPERO_PLUGIN_EXAMPLES=OFF` leaves them out. Fetched by another
 project, it builds them only if that option is on. Installing them puts
-all seven into the plugins folder, each to be set up in Settings.
+all eight into the plugins folder, each to be set up in Settings.
 
-All seven work in this version of Prospero: `nogrep`; `audit`, which
+All eight work in this version of Prospero: `nogrep`; `audit`, which
 writes `audit.jsonl` in its own folder, `plugins/data/audit` in the
 state directory; `brave`, a codec that makes web searches into
 requests to Brave's Search API and reads their results, while
@@ -379,3 +379,20 @@ learns of each watch from the call's records, and keeps them in memory:
 reloading it forgets them. Turn it on, with nothing to set:
 
     [plugin watch]
+
+`checkpoint` lets the agent compact its own context at a task boundary
+it chooses, rather than wait for Prospero to compact it when the
+context is nearly full, which often comes in the middle of a task. Its
+tool `checkpoint {focus}` asks for a compaction of the agent's session
+(`prospero_compact`): once the step's calls end, the older messages
+give way to a summary that keeps more detail of the focus, and the
+agent carries on from it. It also reminds the agent, once, with a
+notice (`prospero_notify`), when a request's prompt reaches `percent`
+of the size at which Prospero would compact it, by the gauge of the
+`attempt` records, and again once a request's prompt is below that, as
+after a compaction. The notice goes to every session, so it says to
+call `checkpoint` only if the agent has it: a role's tool list may
+leave it out. `percent = 0` leaves only the tool:
+
+    [plugin checkpoint]
+    setting.percent = 60

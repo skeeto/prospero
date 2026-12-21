@@ -10,8 +10,8 @@
 // prospero_fini, with the imports input, body, reply, reply_body,
 // display, log,
 // json_text, json_raw, time, random, sleep, the files' (fs_*), HTTP's
-// (http_*), the agent's (agent_*), notify, job_read, and WASI preview
-// 1's (below). A
+// (http_*), the agent's (agent_*), notify, job_read, compact, and WASI
+// preview 1's (below). A
 // module importing anything else doesn't load, its problem naming the
 // import; the other handlers are not called yet, with a log line saying
 // so. The
@@ -625,16 +625,17 @@ int prospero_agent_http_open(void *req, int reqlen, void *body,
                              int bodylen);
 
 
-// Imports: notices for the agent, and jobs' output
+// Imports: notices for the agent, jobs' output, and compaction
 //
 // A record's call (prospero_on_record) may leave the agent of the
-// record's session, or of any other, a notice, and may read any
-// session's background jobs' output, as job_output reads it. A tool's
-// call may read its own session's jobs' output. Other calls get
+// record's session, or of any other, a notice, may read any session's
+// background jobs' output, as job_output reads it, and may ask for any
+// session's compaction. A tool's call may read its own session's jobs'
+// output, and ask for its own session's compaction. Other calls get
 // PROSPERO_EBADCALL. A session is named by its id, the "sid" of its
 // records.
 
-// Flags for prospero_notify.
+// Flags for prospero_notify and prospero_compact.
 enum {
     PROSPERO_WAKE = 1,  // an idle session starts a turn for it
 };
@@ -667,6 +668,36 @@ int prospero_notify(char *sid, int sidlen, void *text, int len, int flags);
 PROSPERO_IMPORT_(job_read)
 int prospero_job_read(char *sid, int sidlen, long long job,
                       long long offset, void *dst, int cap);
+
+// Compact session sid's context, as the user's /compact does: its older
+// messages give way to a summary, which keeps more detail of focus (4
+// KiB of UTF-8 at most, or empty for none), while the newest stay as
+// they are. It comes before the session's next request to its model,
+// once the calls before have their results, and the turn goes on from
+// the summary: a tool that calls it for its own session, say at a task
+// boundary the agent chose, ends first, and the agent's next step reads
+// the summary, and the tool's result after it. A session idle when the
+// request comes waits for its next turn, or with PROSPERO_WAKE compacts
+// at once, in a turn of its own that ends with it (not counted against
+// [tools] auto_resume); a subagent waiting in its task for its jobs
+// waits for the turn their end starts, WAKE or not. A session that was
+// idle long enough to be let go of is loaded again for a record's call.
+// Returns 0; PROSPERO_ENOTFOUND for no such session in the engine (or
+// for a tool's call, any but its own); PROSPERO_EDENIED for one nobody
+// reads, as for prospero_notify; PROSPERO_EEXIST while a compaction of
+// it is asked for or under way, by anyone; PROSPERO_ELIMIT while it has
+// too little to summarize (about 4096 tokens past the newest 20000),
+// and for a focus over 4 KiB; PROSPERO_EINVAL for unknown flags. Its
+// record is "compact", with why "plugin", "plugin" its plugin's name,
+// and focus. One that fails, or that finds too little to summarize by
+// then, as after a compaction at the threshold meanwhile, is a "note"
+// instead, and the turn goes on without it; a turn of its own
+// (PROSPERO_WAKE) ends there, done with too little, or else in an
+// error. The request is kept only in memory, until its compaction comes
+// or the subagent it was for reports: a restart of Prospero before then
+// forgets it.
+PROSPERO_IMPORT_(compact)
+int prospero_compact(char *sid, int sidlen, void *focus, int len, int flags);
 
 
 // Handlers: life
@@ -743,7 +774,8 @@ int prospero_on_tool_call(int len);
 // prospero_display gave the row something else to show. Returns 0, or anything else for a failed
 // call, the result saying why. Its deadline is [plugin] tool_timeout,
 // and the user stopping the turn cancels it (see Waiting). It may wait,
-// and may act for the agent (agent_*).
+// may act for the agent (agent_*), and may ask for its session's
+// compaction (prospero_compact).
 PROSPERO_EXPORT_(prospero_tool)
 int prospero_tool(int len);
 
