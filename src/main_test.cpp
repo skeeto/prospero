@@ -131,6 +131,17 @@ static b32 os_commit(Region *r, iz upto)
     return 1;
 }
 
+static b32 os_committop(Region *r, iz n)
+{
+    if (n<=0 || n>r->cap) {
+        return n == 0;
+    } else if (!VirtualAlloc(r->base + r->cap - n, (uz)n, 0x1000, 4)) {
+        return 0;
+    }
+    regioncommitted(r, n>r->committed ? n : r->committed);
+    return 1;
+}
+
 static i64 g_decommits;  // os_decommit calls that gave pages back
 
 static void os_decommit(Region *r, iz keep)
@@ -175,6 +186,15 @@ static Region *os_reserve(Os *, iz cap, char const *file, i32 line)
 static b32 os_commit(Region *r, iz upto)
 {
     regioncommitted(r, upto>r->committed ? upto : r->committed);
+    return 1;
+}
+
+static b32 os_committop(Region *r, iz n)
+{
+    if (n<0 || n>r->cap) {
+        return 0;
+    }
+    regioncommitted(r, n>r->committed ? n : r->committed);
     return 1;
 }
 

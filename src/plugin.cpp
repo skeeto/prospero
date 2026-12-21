@@ -205,6 +205,7 @@ struct PlugInst {
     swashm_Instance *inst;
     Region          *mems[PLUG_MEMS];
     i32              nmems;
+    Region          *cage;    // the GC heap's (plugcage), or null
 };
 
 // What runs in the instance, one at a time.
@@ -404,6 +405,7 @@ struct Plugin {
     b32            usesjobs;    // and job_read
     b32            usesdisplay; // and display
     b32            useswasi;    // and WASI
+    b32            typed;       // an import's type needs swashm_importtype
 
     // Its instances: the main one (slots[0]), then the workers
     PlugSlot       slots[PLUG_SLOTS];
@@ -746,9 +748,10 @@ static void pluglogf(Plugin *p, i32 level, Str a, Str b = {}, Str c = {}, Str d 
 
 // Imports
 
-// A guest's pointer, of 32 or 64 bits (an i32's slot has its upper bits
-// zero), and a length of 32 bits, as host memory, else a trap.
-static u8 *plugguest(swashm_Call *c, u64 ptr, u64 len, i32 *trap)
+// A guest's pointer into its memory, of 32 or 64 bits (an i32's slot
+// has its upper bits zero), and a length of 32 bits, as host memory,
+// else a trap. WASI's pointers are always these.
+static u8 *plugmem(swashm_Call *c, u64 ptr, u64 len, i32 *trap)
 {
     swashm_Memory *m   = c->caller ? swashm_memoryof(c->caller, 0) : 0;
     swashm_Str     mem = m ? swashm_membytes(m) : swashm_Str{};
@@ -761,8 +764,34 @@ static u8 *plugguest(swashm_Call *c, u64 ptr, u64 len, i32 *trap)
     return mem.data + ptr;  // a null memory only with n and ptr 0
 }
 
-// Copy a result out whole or not at all: its full length.
-static i32 plugcopyout(swashm_Call *c, u64 dst, u64 cap, Str s, i32 *trap)
+// The bytes an import's pointer argument names, of a length of 32
+// bits, else a trap: by the argument's type as the module imports it, a
+// pointer into its memory, or the first len bytes of a GC array of
+// mutable i8 (plugbytes). A view of an array lasts until Wasm next runs
+// in the store, so past the import's return nothing keeps it.
+static u8 *plugguest(swashm_Call *c, i32 arg, u64 len, i32 *trap)
+{
+    PlugSlot        *s   = (PlugSlot *)c->user;
+    u64              ptr = c->slots[arg];
+    swashm_Signature sig = swashm_signature(c->type);
+    if (arg>=sig.nparams || !(sig.params[arg] & SWASHM_CONCRETE)) {
+        return plugmem(c, ptr, len, trap);
+    }
+    i32              n = (i32)(u32)len;
+    swashm_ArrayView v = swashm_arrayview(s->inst->store, ptr);
+    if (!v.data) {
+        *trap = swashm_trap(c, swashm_str("prospero: a null array"));
+        return 0;
+    } else if (n<0 || v.size!=1 || !v.mut || (u64)n>(u64)v.len) {
+        *trap = swashm_trap(c, swashm_str("prospero: a length past its array's end"));
+        return 0;
+    }
+    return (u8 *)v.data;
+}
+
+// Copy a result out whole or not at all, to argument dst: its full
+// length.
+static i32 plugcopyout(swashm_Call *c, i32 dst, u64 cap, Str s, i32 *trap)
 {
     u8 *d = plugguest(c, dst, cap, trap);
     if (!d) {
@@ -783,7 +812,7 @@ static int plug_input(swashm_Call *c)
     if (swashm_charge(c, 16 + s->input.len/16)) {
         return SWASHM_OUTOFFUEL;
     }
-    i32 n = plugcopyout(c, c->slots[0], c->slots[1], s->input, &t);
+    i32 n = plugcopyout(c, 0, c->slots[1], s->input, &t);
     c->slots[0] = (u32)n;
     return t;
 }
@@ -795,7 +824,7 @@ static int plug_body(swashm_Call *c)
     if (swashm_charge(c, 16 + s->body.len/16)) {
         return SWASHM_OUTOFFUEL;
     }
-    i32 n = plugcopyout(c, c->slots[0], c->slots[1], s->body, &t);
+    i32 n = plugcopyout(c, 0, c->slots[1], s->body, &t);
     c->slots[0] = (u32)n;
     return t;
 }
@@ -804,7 +833,7 @@ static int plug_reply(swashm_Call *c)
 {
     PlugSlot *s   = (PlugSlot *)c->user;
     i32       t   = 0;
-    u8       *src = plugguest(c, c->slots[0], c->slots[1], &t);
+    u8       *src = plugguest(c, 0, c->slots[1], &t);
     if (!src) {
         return t;
     }
@@ -827,7 +856,7 @@ static int plug_display(swashm_Call *c)
 {
     PlugSlot *s   = (PlugSlot *)c->user;
     i32       t   = 0;
-    u8       *src = plugguest(c, c->slots[0], c->slots[1], &t);
+    u8       *src = plugguest(c, 0, c->slots[1], &t);
     if (!src) {
         return t;
     }
@@ -853,7 +882,7 @@ static int plug_replybody(swashm_Call *c)
 {
     PlugSlot *s   = (PlugSlot *)c->user;
     i32       t   = 0;
-    u8       *src = plugguest(c, c->slots[0], c->slots[1], &t);
+    u8       *src = plugguest(c, 0, c->slots[1], &t);
     if (!src) {
         return t;
     }
@@ -878,7 +907,7 @@ static int plug_log(swashm_Call *c)
 {
     PlugSlot *s   = (PlugSlot *)c->user;
     i32       t   = 0;
-    u8       *msg = plugguest(c, c->slots[1], c->slots[2], &t);
+    u8       *msg = plugguest(c, 1, c->slots[2], &t);
     if (!msg) {
         return t;
     }
@@ -900,9 +929,9 @@ static int plugjson(swashm_Call *c, b32 text)
     PlugSlot *s     = (PlugSlot *)c->user;
     i32       t     = 0;
     b32       input = c->slots[0]==0 && PLUGARG(c, 1)==-1;
-    u8       *doc   = input ? (u8 *)"" : plugguest(c, c->slots[0], c->slots[1], &t);
-    u8       *ptr   = doc ? plugguest(c, c->slots[2], c->slots[3], &t) : 0;
-    if (!ptr || !plugguest(c, c->slots[4], c->slots[5], &t)) {
+    u8       *doc   = input ? (u8 *)"" : plugguest(c, 0, c->slots[1], &t);
+    u8       *ptr   = doc ? plugguest(c, 2, c->slots[3], &t) : 0;
+    if (!ptr || !plugguest(c, 4, c->slots[5], &t)) {
         return t;
     }
     Str d = input ? s->input : Str{doc, PLUGARG(c, 1)};
@@ -925,7 +954,7 @@ static int plugjson(swashm_Call *c, b32 text)
             return SWASHM_OK;
         }
     }
-    i32 n = plugcopyout(c, c->slots[4], c->slots[5], out, &t);
+    i32 n = plugcopyout(c, 4, c->slots[5], out, &t);
     c->slots[0] = (u32)n;
     return t;
 }
@@ -947,7 +976,7 @@ static int plug_random(swashm_Call *c)
 {
     PlugSlot *s   = (PlugSlot *)c->user;
     i32       t   = 0;
-    u8       *dst = plugguest(c, c->slots[0], c->slots[1], &t);
+    u8       *dst = plugguest(c, 0, c->slots[1], &t);
     if (!dst) {
         return t;
     }
@@ -1497,8 +1526,8 @@ static Str plugfspath(swashm_Call *c, u8 *path)
 static int plug_fsread(swashm_Call *c)
 {
     i32 t    = 0;
-    u8 *path = plugguest(c, c->slots[0], c->slots[1], &t);
-    u8 *dst  = path ? plugguest(c, c->slots[3], c->slots[4], &t) : 0;
+    u8 *path = plugguest(c, 0, c->slots[1], &t);
+    u8 *dst  = path ? plugguest(c, 3, c->slots[4], &t) : 0;
     if (!dst) {
         return t;
     } else if (((PlugSlot *)c->user)->wait.kind) {
@@ -1518,8 +1547,8 @@ static int plug_fsread(swashm_Call *c)
 static int plug_fswrite(swashm_Call *c)
 {
     i32 t    = 0;
-    u8 *path = plugguest(c, c->slots[0], c->slots[1], &t);
-    u8 *src  = path ? plugguest(c, c->slots[2], c->slots[3], &t) : 0;
+    u8 *path = plugguest(c, 0, c->slots[1], &t);
+    u8 *src  = path ? plugguest(c, 2, c->slots[3], &t) : 0;
     if (!src) {
         return t;
     } else if (((PlugSlot *)c->user)->wait.kind) {
@@ -1539,8 +1568,8 @@ static int plug_fswrite(swashm_Call *c)
 static int plug_fsstat(swashm_Call *c)
 {
     i32 t    = 0;
-    u8 *path = plugguest(c, c->slots[0], c->slots[1], &t);
-    u8 *st   = path ? plugguest(c, c->slots[2], 24, &t) : 0;
+    u8 *path = plugguest(c, 0, c->slots[1], &t);
+    u8 *st   = path ? plugguest(c, 2, 24, &t) : 0;
     if (!st) {
         return t;
     } else if (((PlugSlot *)c->user)->wait.kind) {
@@ -1554,8 +1583,8 @@ static int plug_fsstat(swashm_Call *c)
 static int plug_fslist(swashm_Call *c)
 {
     i32 t    = 0;
-    u8 *path = plugguest(c, c->slots[0], c->slots[1], &t);
-    u8 *dst  = path ? plugguest(c, c->slots[2], c->slots[3], &t) : 0;
+    u8 *path = plugguest(c, 0, c->slots[1], &t);
+    u8 *dst  = path ? plugguest(c, 2, c->slots[3], &t) : 0;
     if (!dst) {
         return t;
     } else if (((PlugSlot *)c->user)->wait.kind) {
@@ -1571,7 +1600,7 @@ static int plug_fslist(swashm_Call *c)
 static int plugfsop(swashm_Call *c, i32 op)
 {
     i32 t    = 0;
-    u8 *path = plugguest(c, c->slots[0], c->slots[1], &t);
+    u8 *path = plugguest(c, 0, c->slots[1], &t);
     if (!path) {
         return t;
     } else if (((PlugSlot *)c->user)->wait.kind) {
@@ -2031,8 +2060,8 @@ static int plug_httpopen(swashm_Call *c)
         return plughttpopened(c);  // called again: its wait is over
     }
     i32 t    = 0;
-    u8 *req  = plugguest(c, c->slots[0], c->slots[1], &t);
-    u8 *body = req ? plugguest(c, c->slots[2], c->slots[3], &t) : 0;
+    u8 *req  = plugguest(c, 0, c->slots[1], &t);
+    u8 *body = req ? plugguest(c, 2, c->slots[3], &t) : 0;
     if (!body) {
         return t;
     }
@@ -2106,7 +2135,7 @@ static int plug_httphead(swashm_Call *c)
         c->slots[0] = (u32)PLUG_EINVAL;
         return SWASHM_OK;
     }
-    i32 n = plugcopyout(c, c->slots[1], c->slots[2], h->head, &t);
+    i32 n = plugcopyout(c, 1, c->slots[2], h->head, &t);
     c->slots[0] = (u32)n;
     return t;
 }
@@ -2118,7 +2147,7 @@ static int plug_httpread(swashm_Call *c)
     PlugSlot *s   = (PlugSlot *)c->user;
     PlugWait *w   = &s->wait;
     i32       t   = 0;
-    u8       *dst = plugguest(c, c->slots[1], c->slots[2], &t);
+    u8       *dst = plugguest(c, 1, c->slots[2], &t);
     if (!dst && t) {
         return t;
     } else if (w->kind) {
@@ -2296,8 +2325,8 @@ static int plugagentbegin(swashm_Call *c, PlugAgent *q)
 static int plug_agentfsread(swashm_Call *c)
 {
     i32 t    = 0;
-    u8 *path = plugguest(c, c->slots[0], c->slots[1], &t);
-    u8 *dst  = path ? plugguest(c, c->slots[3], c->slots[4], &t) : 0;
+    u8 *path = plugguest(c, 0, c->slots[1], &t);
+    u8 *dst  = path ? plugguest(c, 3, c->slots[4], &t) : 0;
     if (!dst) {
         return t;
     } else if (((PlugSlot *)c->user)->wait.kind) {
@@ -2322,8 +2351,8 @@ static int plug_agentfsread(swashm_Call *c)
 static int plug_agentfswrite(swashm_Call *c)
 {
     i32 t    = 0;
-    u8 *path = plugguest(c, c->slots[0], c->slots[1], &t);
-    u8 *src  = path ? plugguest(c, c->slots[2], c->slots[3], &t) : 0;
+    u8 *path = plugguest(c, 0, c->slots[1], &t);
+    u8 *src  = path ? plugguest(c, 2, c->slots[3], &t) : 0;
     if (!src) {
         return t;
     } else if (((PlugSlot *)c->user)->wait.kind) {
@@ -2348,8 +2377,8 @@ static int plug_agentfswrite(swashm_Call *c)
 static int plug_agentfsstat(swashm_Call *c)
 {
     i32 t    = 0;
-    u8 *path = plugguest(c, c->slots[0], c->slots[1], &t);
-    u8 *st   = path ? plugguest(c, c->slots[2], 24, &t) : 0;
+    u8 *path = plugguest(c, 0, c->slots[1], &t);
+    u8 *st   = path ? plugguest(c, 2, 24, &t) : 0;
     if (!st) {
         return t;
     } else if (((PlugSlot *)c->user)->wait.kind) {
@@ -2367,8 +2396,8 @@ static int plug_agentfsstat(swashm_Call *c)
 static int plug_agentfslist(swashm_Call *c)
 {
     i32 t    = 0;
-    u8 *path = plugguest(c, c->slots[0], c->slots[1], &t);
-    u8 *dst  = path ? plugguest(c, c->slots[2], c->slots[3], &t) : 0;
+    u8 *path = plugguest(c, 0, c->slots[1], &t);
+    u8 *dst  = path ? plugguest(c, 2, c->slots[3], &t) : 0;
     if (!dst) {
         return t;
     } else if (((PlugSlot *)c->user)->wait.kind) {
@@ -2398,8 +2427,8 @@ static int plug_agenthttpopen(swashm_Call *c)
         return plughttpopened(c);
     }
     i32 t    = 0;
-    u8 *req  = plugguest(c, c->slots[0], c->slots[1], &t);
-    u8 *body = req ? plugguest(c, c->slots[2], c->slots[3], &t) : 0;
+    u8 *req  = plugguest(c, 0, c->slots[1], &t);
+    u8 *body = req ? plugguest(c, 2, c->slots[3], &t) : 0;
     if (!body) {
         return t;
     }
@@ -2457,8 +2486,8 @@ static int plug_agenthttpopen(swashm_Call *c)
 static int plug_notify(swashm_Call *c)
 {
     i32 t    = 0;
-    u8 *sid  = plugguest(c, c->slots[0], c->slots[1], &t);
-    u8 *text = sid ? plugguest(c, c->slots[2], c->slots[3], &t) : 0;
+    u8 *sid  = plugguest(c, 0, c->slots[1], &t);
+    u8 *text = sid ? plugguest(c, 2, c->slots[3], &t) : 0;
     if (!text) {
         return t;
     } else if (((PlugSlot *)c->user)->wait.kind) {
@@ -2489,8 +2518,8 @@ static int plug_notify(swashm_Call *c)
 static int plug_jobread(swashm_Call *c)
 {
     i32 t   = 0;
-    u8 *sid = plugguest(c, c->slots[0], c->slots[1], &t);
-    u8 *dst = sid ? plugguest(c, c->slots[4], c->slots[5], &t) : 0;
+    u8 *sid = plugguest(c, 0, c->slots[1], &t);
+    u8 *dst = sid ? plugguest(c, 4, c->slots[5], &t) : 0;
     if (!dst) {
         return t;
     } else if (((PlugSlot *)c->user)->wait.kind) {
@@ -2737,7 +2766,7 @@ static void plugput32(u8 *d, u32 v)
 static u8 *plugguestn(swashm_Call *c, u64 ptr, u64 n, iz size, i32 *trap)
 {
     u64 len = (u64)(u32)n * (u64)size;
-    return plugguest(c, ptr, len>0x7fffffff ? 0xffffffff : len, trap);
+    return plugmem(c, ptr, len>0x7fffffff ? 0xffffffff : len, trap);
 }
 
 static b32 wasistdio(i32 fd)
@@ -2791,8 +2820,8 @@ static int wasi_fdseek(swashm_Call *c)
 static int wasi_sizes(swashm_Call *c)
 {
     i32 t = 0;
-    u8 *n = plugguest(c, c->slots[0], 4, &t);
-    u8 *b = n ? plugguest(c, c->slots[1], 4, &t) : 0;
+    u8 *n = plugmem(c, c->slots[0], 4, &t);
+    u8 *b = n ? plugmem(c, c->slots[1], 4, &t) : 0;
     if (!b) {
         return t;
     } else if (swashm_charge(c, 16)) {
@@ -2809,7 +2838,7 @@ static int wasi_sizes(swashm_Call *c)
 static int wasi_clockres(swashm_Call *c)
 {
     i32 t   = 0;
-    u8 *out = plugguest(c, c->slots[1], 8, &t);
+    u8 *out = plugmem(c, c->slots[1], 8, &t);
     i32 id  = PLUGARG(c, 0);
     if (!out) {
         return t;
@@ -2827,7 +2856,7 @@ static int wasi_clocktime(swashm_Call *c)
 {
     PlugSlot *s   = (PlugSlot *)c->user;
     i32       t   = 0;
-    u8       *out = plugguest(c, c->slots[2], 8, &t);
+    u8       *out = plugmem(c, c->slots[2], 8, &t);
     i32       id  = PLUGARG(c, 0);
     if (!out) {
         return t;
@@ -2848,7 +2877,7 @@ static int wasi_clocktime(swashm_Call *c)
 static int wasi_fdstat(swashm_Call *c)
 {
     i32 t   = 0;
-    u8 *out = plugguest(c, c->slots[1], WASI_FDSTAT, &t);
+    u8 *out = plugmem(c, c->slots[1], WASI_FDSTAT, &t);
     i32 fd  = PLUGARG(c, 0);
     if (!out) {
         return t;
@@ -2869,7 +2898,7 @@ static int wasi_fdstat(swashm_Call *c)
 static int wasi_filestat(swashm_Call *c)
 {
     i32 t   = 0;
-    u8 *out = plugguest(c, c->slots[1], WASI_FILESTAT, &t);
+    u8 *out = plugmem(c, c->slots[1], WASI_FILESTAT, &t);
     i32 fd  = PLUGARG(c, 0);
     if (!out) {
         return t;
@@ -2890,7 +2919,7 @@ static int wasi_filestat(swashm_Call *c)
 static int wasi_fdread(swashm_Call *c)
 {
     i32 t   = 0;
-    u8 *out = plugguest(c, c->slots[3], 4, &t);
+    u8 *out = plugmem(c, c->slots[3], 4, &t);
     if (!out) {
         return t;
     } else if (PLUGARG(c, 0) != 0) {
@@ -2950,7 +2979,7 @@ static int wasi_fdwrite(swashm_Call *c)
     if (fd!=1 && fd!=2) {
         return wasierr(c, WASI_EBADF);
     }
-    u8 *out = plugguest(c, c->slots[3], 4, &t);
+    u8 *out = plugmem(c, c->slots[3], 4, &t);
     u8 *iov = out ? plugguestn(c, c->slots[1], c->slots[2], 8, &t) : 0;
     if (t) {
         return t;
@@ -2959,7 +2988,7 @@ static int wasi_fdwrite(swashm_Call *c)
     i64 total = 0;
     for (i32 i = 0; i < n; i++) {
         u32 len = plugget32(iov + 8*i + 4);
-        if (!plugguest(c, plugget32(iov + 8*i), len, &t) && t) {
+        if (!plugmem(c, plugget32(iov + 8*i), len, &t) && t) {
             return t;
         } else if (len > 0x7fffffff-total) {
             n = i;  // a short write: the buffers before
@@ -2972,7 +3001,7 @@ static int wasi_fdwrite(swashm_Call *c)
     }
     for (i32 i = 0; i < n; i++) {
         u32 len = plugget32(iov + 8*i + 4);
-        plugstdio(s, fd, plugguest(c, plugget32(iov + 8*i), len, &t), len);
+        plugstdio(s, fd, plugmem(c, plugget32(iov + 8*i), len, &t), len);
     }
     plugput32(out, (u32)total);
     c->slots[0] = 0;
@@ -3020,7 +3049,7 @@ static int wasi_poll(swashm_Call *c)
         return SWASHM_OK;
     }
     i32 t   = 0;
-    u8 *nev = plugguest(c, c->slots[3], 4, &t);
+    u8 *nev = plugmem(c, c->slots[3], 4, &t);
     u8 *in  = nev ? plugguestn(c, c->slots[0], c->slots[2], WASI_SUBSIZE, &t) : 0;
     u8 *out = in ? plugguestn(c, c->slots[1], c->slots[2], WASI_EVSIZE, &t) : 0;
     i32 n   = PLUGARG(c, 2);
@@ -3289,19 +3318,59 @@ static Str plugstr(swashm_Str s)
     return {s.data, s.len};
 }
 
-// Whether a signature is (params) -> (result), 0 for none.
-static b32 plugsig(swashm_Signature s, swashm_Type *params, i32 n, swashm_Type result)
+// Whether a module's type is a GC array of mutable i8, the one way
+// bytes pass as a reference, nullable or not.
+static b32 plugbytes(swashm_Module *m, swashm_Type t)
+{
+    if (!(t & SWASHM_CONCRETE)) {
+        return 0;
+    }
+    swashm_TypeInfo ti = swashm_moduletype(m, (swashm_Size)(t >> 32));
+    return ti.kind==SWASHM_DEF_ARRAY && ti.mut && ti.elem==SWASHM_I8;
+}
+
+// Whether a module's signature is (params) -> (result), 0 for none. A
+// pointer (PP) may be an i32 or i64 into memory, or a GC byte array,
+// each argument as it is.
+static b32 plugsig(swashm_Module *m, swashm_Signature s, swashm_Type *params, i32 n,
+                   swashm_Type result)
 {
     if (s.nparams!=n || s.nresults!=(result ? 1 : 0) || (result && s.results[0]!=result)) {
         return 0;
     }
     for (i32 i = 0; i < n; i++) {
-        b32 ptr = params[i]==PP && (s.params[i]==PI || s.params[i]==PL);
+        b32 mem = s.params[i]==PI || s.params[i]==PL;
+        b32 ptr = params[i]==PP && (mem || plugbytes(m, s.params[i]));
         if (!ptr && s.params[i]!=params[i]) {
             return 0;
         }
     }
     return 1;
+}
+
+// Whether a signature takes or gives a reference to one of its module's
+// own types.
+static b32 plugconcrete(swashm_Signature s)
+{
+    b32 r = 0;
+    for (i32 i = 0; i < s.nparams; i++) {
+        r |= (s.params[i] & SWASHM_CONCRETE) != 0;
+    }
+    for (i32 i = 0; i < s.nresults; i++) {
+        r |= (s.results[i] & SWASHM_CONCRETE) != 0;
+    }
+    return r;
+}
+
+// Whether swashm_newfunctype makes an import's type from its signature:
+// final, alone in its rec group, with no supertype, and naming none of
+// the module's types (a signature's concrete indexes are the module's,
+// not the store's). Any other needs swashm_importtype.
+static b32 plugplain(swashm_Module *m, swashm_Port port)
+{
+    swashm_TypeInfo t = swashm_moduletype(m, port.typeidx);
+    return t.kind==SWASHM_DEF_FUNC && t.final && t.ngroup==1 && t.super<0 &&
+           !plugconcrete(port.type.sig);
 }
 
 // Whether a module's memory has 64-bit addresses (wasm64), as its
@@ -3317,11 +3386,15 @@ static b32 plugmem64(swashm_Module *m)
     return 0;
 }
 
-// Why an import's type is wrong, from a 64-bit build: pointers may be
-// i64, but sizes are i32, and WASI here is wasm32's.
-static Str plugwrongtype(Str mod, b32 mem64)
+// Why an import's type is wrong: from a GC build, bytes pass as arrays
+// of mutable i8; from a 64-bit build, pointers may be i64, but sizes
+// are i32, and WASI here is wasm32's.
+static Str plugwrongtype(Str mod, b32 mem64, b32 refs)
 {
-    if (!mem64) {
+    if (refs && mod=="prospero") {
+        return " with the wrong type: its bytes may pass as GC arrays, but only of "
+               "mutable i8, (array (mut i8)), and its sizes are still i32";
+    } else if (!mem64) {
         return " with the wrong type";
     } else if (mod == "prospero") {
         return " with the wrong type: in wasm64 its pointers are i64, but its sizes "
@@ -3377,7 +3450,8 @@ static iz plugsize(Plugin *p)
         swashm_Port port = swashm_importinfo(p->module, i);
         n += swashm_externbytes(&port.type, &sc);
     }
-    return n;
+    n += p->typed ? in : 0;  // all its swashm_importtype calls, as one
+    return n;  // the GC heap apart, in its own reservation (plugcage)
 }
 
 static void plugfail(Plugin *p, Str problem)
@@ -3552,9 +3626,10 @@ static b32 plugload(Plugin *p, Arena scratch)
             plugdrop(p);
             return 0;
         } else if (port.type.kind!=SWASHM_EXTERN_FUNC ||
-                !plugsig(port.type.sig, a->params, a->nparams, a->result)) {
+                !plugsig(p->module, port.type.sig, a->params, a->nparams, a->result)) {
+            b32 refs = port.type.kind==SWASHM_EXTERN_FUNC && plugconcrete(port.type.sig);
             plugfail(p, concat(&scratch, concat(&scratch, "it imports ", what),
-                               plugwrongtype(mod, plugmem64(p->module))));
+                               plugwrongtype(mod, plugmem64(p->module), refs)));
             plugdrop(p);
             return 0;
         } else if (!a->fn) {
@@ -3563,6 +3638,7 @@ static b32 plugload(Plugin *p, Arena scratch)
             plugdrop(p);
             return 0;
         }
+        p->typed |= !plugplain(p->module, port);
         p->abi[i] = a;
         p->useswasi     |= mod == "wasi_snapshot_preview1";
         p->usesfiles    |= startswith(name, "fs_");
@@ -3592,7 +3668,7 @@ static b32 plugload(Plugin *p, Arena scratch)
         handlers += startswith(x->name, "prospero_");
         swashm_Port port = swashm_exportinfo(p->module, at);
         if (port.type.kind!=SWASHM_EXTERN_FUNC ||
-                !plugsig(port.type.sig, x->params, x->nparams, x->result)) {
+                !plugsig(p->module, port.type.sig, x->params, x->nparams, x->result)) {
             plugfail(p, concat(&scratch, concat(&scratch, "it exports ", x->name),
                                " with the wrong type"));
             plugdrop(p);
@@ -3735,13 +3811,49 @@ static void *plugalloc(void *ctx, void *ptr, swashm_Size old, swashm_Size size,
     return os_commit(in->mems[i], size) ? ptr : 0;
 }
 
+// The GC heap's cage for Swashm (swashm_Config.gcalloc): a reservation
+// of its own, the block at its end, committed from there down as the
+// cage grows. Reserved as a module that defines struct or array types
+// instantiates, and never for one without.
+static void *plugcage(void *ctx, void *ptr, swashm_Size old, swashm_Size size,
+                      swashm_Size max)
+{
+    PlugInst *in = (PlugInst *)ctx;
+    (void)old;
+    if (!ptr) {
+        Region *r = in->cage ? 0 : os_reserve(in->os, max + 4096);
+        if (!r) {
+            return 0;
+        }
+        byte *block = r->base + r->cap - max;
+        if (!os_committop(r, size)) {
+            os_release(in->os, r);
+            return 0;
+        }
+        in->cage = r;
+        return block;
+    } else if (!in->cage) {
+        return 0;
+    } else if (!size) {
+        os_release(in->os, in->cage);
+        in->cage = 0;
+        return 0;
+    }
+    return os_committop(in->cage, size) ? ptr : 0;
+}
+
 static swashm_Config plugconfig(Plugin *p, PlugInst *in)
 {
     swashm_Config c = {};
     i64 pages = p->conf.memory >> 16;
-    c.mempages = (unsigned long long)(pages>0 ? pages : 1);
-    c.alloc    = plugalloc;
-    c.allocctx = in;
+    i64 heap  = p->conf.memory>0 ? p->conf.memory : 1<<16;
+    heap = sizeof(void *)==4 && heap>(1<<30) ? 1<<30 : heap;
+    c.mempages   = (unsigned long long)(pages>0 ? pages : 1);
+    c.alloc      = plugalloc;
+    c.allocctx   = in;
+    c.gcmax      = (unsigned long long)heap;  // as one memory may grow
+    c.gcalloc    = plugcage;
+    c.gcallocctx = in;
     return c;
 }
 
@@ -3767,6 +3879,9 @@ static void plugdiscard(PlugSlot *s)
         }
         for (i32 i = 0; i < in->nmems; i++) {
             os_release(in->os, in->mems[i]);  // should it not have
+        }
+        if (in->cage) {
+            os_release(in->os, in->cage);
         }
         os_release(p->os, in->region);  // the PlugInst with it
         s->inst  = 0;
@@ -3812,6 +3927,7 @@ static void plugdrop(Plugin *p)
     p->usesnotify = 0;
     p->usesjobs   = 0;
     p->useswasi   = 0;
+    p->typed      = 0;
     p->storebytes = 0;
 }
 
@@ -4553,11 +4669,16 @@ static PlugRun plugstart(PlugSlot *s, Arena *scratch, i64 now)
     Slice<swashm_Extern> imps = {};
     for (iz i = 0; i < p->nimports; i++) {
         // Of the module's own type, which plugsig matched to the ABI's:
-        // its pointers i32 or i64 as it has them
-        PlugAbi          *a   = p->abi[i];
-        swashm_Signature  sig = swashm_importinfo(p->module, i).type.sig;
-        swashm_FuncType  *ft  = swashm_newfunctype(s->inst->store, sig.params, sig.nparams,
-                                                   sig.results, sig.nresults);
+        // its pointers i32, i64 or GC arrays as it has them. One in a rec
+        // group, with a supertype or naming the module's types only
+        // swashm_importtype makes (plugplain).
+        PlugAbi          *a    = p->abi[i];
+        swashm_Port       port = swashm_importinfo(p->module, i);
+        swashm_Signature  sig  = port.type.sig;
+        swashm_FuncType  *ft   = !plugplain(p->module, port) ?
+                                 swashm_importtype(s->inst->store, p->module, i) :
+                                 swashm_newfunctype(s->inst->store, sig.params, sig.nparams,
+                                                    sig.results, sig.nresults);
         swashm_Extern    x  = {};
         x.kind    = SWASHM_EXTERN_FUNC;
         x.as.func = ft ? swashm_newfunc(s->inst->store, ft, a->fn, s) : 0;

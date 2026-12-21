@@ -339,6 +339,25 @@ static b32 os_commit(Region *r, iz upto)
     return 1;
 }
 
+static b32 os_committop(Region *r, iz n)
+{
+    uz    page = (uz)pagesize();
+    byte *hi   = r->base + r->cap;  // a page boundary (os_reserve)
+    byte *lo   = (byte *)((uz)(hi - n) & -page);
+    if (n<=0 || n>r->cap) {
+        return n == 0;
+    } else if (mprotect(lo, (uz)(hi - lo), PROT_READ|PROT_WRITE)) {
+        return 0;
+    }
+#ifdef __APPLE__
+    madvise(lo, (uz)(hi - lo), MADV_FREE_REUSE);
+#endif
+    iz head = (iz)page - (r->base - (byte *)r);  // the header's page's
+    iz have = (hi - lo) + head;
+    regioncommitted(r, have>r->committed ? have : r->committed);
+    return 1;
+}
+
 static void os_decommit(Region *r, iz keep)
 {
     if (keep >= r->committed) {

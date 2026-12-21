@@ -563,6 +563,19 @@ static b32 os_commit(Region *r, iz upto)
     return 1;
 }
 
+static b32 os_committop(Region *r, iz n)
+{
+    if (n<=0 || n>r->cap) {
+        return n == 0;
+    } else if (!VirtualAlloc((uz)(r->base + r->cap - n), n, MEM_COMMIT, PAGE_READWRITE)) {
+        return 0;
+    }
+    iz head = (1<<12) - (r->base - (byte *)r);  // the header's page's
+    iz have = (n + head + (1<<12) - 1) & -(iz)(1<<12);
+    regioncommitted(r, have>r->committed ? have : r->committed);
+    return 1;
+}
+
 static void os_decommit(Region *r, iz keep)
 {
     if (keep >= r->committed) {

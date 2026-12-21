@@ -172,6 +172,13 @@
 // out whole or not at all: the import returns the full length, and
 // writes the result only if it fits in cap, so call again with room.
 //
+// A module built for Wasm GC (MoonBit's wasm-gc, for one) may pass any
+// pointer instead as a GC array of mutable i8, (array (mut i8)), each
+// pointer either way as its import declares it, the length still beside
+// it: the bytes are the array's first length, which may not pass its
+// end. A null array traps, but as PROSPERO_INPUT's doc, with length -1.
+// Its GC heap is capped as one more memory is, by [plugin] memory.
+//
 // Manifest. An optional custom section named "prospero" holds a JSON
 // object that describes the plugin without running it (prospero_manifest
 // below embeds one). Every member is optional:

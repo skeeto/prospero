@@ -223,6 +223,33 @@ and its syscalls come from `env`, which Prospero links:
            -sSTACK_SIZE=1MB '-Dl_system(cmd)=((cmd) ? -1 : 0)' \
            -o myplug.wasm myplug.c
 
+## Wasm GC: MoonBit
+
+A language that compiles to Wasm GC keeps its byte arrays on the GC
+heap, not in a memory, and passes them by reference. Prospero takes a
+GC array of mutable i8, `(array (mut i8))`, wherever prospero.h has a
+pointer, with the length beside it as before, so such a plugin needs
+no memory of its own. MoonBit's `Bytes` and `FixedArray[Byte]` are that
+array under `moon build --target wasm-gc`, and its imports declare
+them in a pointer's place:
+
+    #unsafe_skip_stub_check
+    #borrow(src)
+    fn reply_body(src : Bytes, len : Int32) -> Int32 = "prospero" "reply_body"
+
+    #unsafe_skip_stub_check
+    #borrow(path, dst)
+    fn json_raw(doc : Int32, len : Int32, path : Bytes, pathlen : Int32,
+                dst : FixedArray[Byte], cap : Int32) -> Int32 = "prospero" "json_raw"
+
+`doc` stays an `Int32` there: 0, with length -1, is `PROSPERO_INPUT`.
+MoonBit emits no custom sections, so the manifest is appended after the
+build, as a section named `prospero`. Strings as UTF-16 arrays
+(`(array (mut i16))`), and immutable arrays, don't load: bytes only.
+
+The GC heap grows in a reservation of its own, committed as it grows,
+and `[plugin] memory` caps it as it caps each memory.
+
 ## Building the examples
 
 As a project of its own, this directory builds the six examples:

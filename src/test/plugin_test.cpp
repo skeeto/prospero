@@ -83,6 +83,18 @@ static u8 pt_wasi64[] = {
 static u8 pt_emsc64[] = {
     #embed "../../tests/plugins/refused-emsc64.wasm"
 };
+static u8 pt_gcbytes[] = {
+    #embed "../../tests/plugins/gcbytes.wasm"
+};
+static u8 pt_recimport[] = {
+    #embed "../../tests/plugins/recimport.wasm"
+};
+static u8 pt_gcimm[] = {
+    #embed "../../tests/plugins/refused-gcimm.wasm"
+};
+static u8 pt_gci16[] = {
+    #embed "../../tests/plugins/refused-gci16.wasm"
+};
 static u8 pt_ptr64[] = {
     #embed "../../tests/plugins/refused-ptr64.wasm"
 };
@@ -2122,8 +2134,128 @@ static void testplugpass(Test *t)
     }
 }
 
+// Whether a region is still reserved.
+static b32 ptreserved(Region *r)
+{
+    for (Region *e = regions.head; e; e = e->next) {
+        if (e == r) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// A Wasm GC plugin (tests/plugins/gcbytes.wat), whose imports take its
+// bytes as GC arrays of mutable i8, beside an i32 where it has one; its
+// heap in a reservation of its own, committed as it grows, which a
+// plugin without GC never makes.
+static void testgcplug(Test *t)
+{
+    Arena    perm = t->perm;
+    Arena   *a   = &perm;
+    Arena    x   = carve(a, 4<<20);
+    Os      *os  = newos(a, 1<<20);
+    PlugNet  net = {};
+    Plugin  *p   = pttool(os, a, x, &net, "", "t", {pt_gcbytes, countof(pt_gcbytes)});
+    PtSeen   seen = {a};
+    expect(t, "gc.loaded", p->problem, "");
+    expect(t, "gc.typed", istr(a, p->typed), "1");
+    expect(t, "gc.region", istr(a, p->storebytes < 4<<20), "1");  // no heap
+
+    struct { Str name, args, reply, why; } cases[] = {
+        {"gc.heap",  "{\"mode\":\"heap\"}",  "heap ok",  ""},
+        {"gc.short", "{\"mode\":\"short\"}", "short ok", ""},
+        {"gc.raw",   "{\"mode\":\"raw\",\"x\":[1, 2]}", "[1, 2]", ""},
+        {"gc.null",  "{\"mode\":\"null\"}",  "", "it trapped: prospero: a null array"},
+        {"gc.past",  "{\"mode\":\"past\"}",  "",
+         "it trapped: prospero: a length past its array's end"},
+    };
+    i32     serial = 1;
+    Region *worker = 0;
+    Str     echo   = pttoolin(a, "gc", "{\"mode\":\"echo\"}");
+    plugsubmit(p, PJ_TOOL, echo, 0, "s1", serial++);
+    ptrunnet(p, x, &seen, &net);
+    expect(t, "gc.echo", seen.reply, echo);
+    PlugInst *in = p->slots[1].inst;
+    expect(t, "gc.small", istr(a, in && in->cage && in->cage->committed<1<<20), "1");
+    for (iz i = 0; i < countof(cases); i++) {
+        seen = {a};
+        plugsubmit(p, PJ_TOOL, pttoolin(a, "gc", cases[i].args), 0, "s1", serial++);
+        ptrunnet(p, x, &seen, &net);
+        expect(t, cases[i].name, concat(a, concat(a, seen.reply, "|"), seen.why),
+               concat(a, concat(a, cases[i].reply, "|"), cases[i].why));
+        if (i == 0) {
+            in = p->slots[1].inst;
+            expect(t, "gc.cage", istr(a, in && in->cage && in->cage->committed>=64<<20), "1");
+        } else if (i == 2) {
+            in     = p->slots[1].inst;
+            worker = in ? in->cage : 0;  // the null case's trap discards it
+        } else if (i == 3) {
+            expect(t, "gc.trapfree", concat(a, istr(a, p->slots[1].inst!=0), istr(a,
+                   worker && ptreserved(worker))), "00");
+        }
+    }
+    Region *cages[PLUG_SLOTS] = {};
+    i32     ncages = 0;
+    for (i32 i = 0; i < PLUG_SLOTS; i++) {
+        if (p->slots[i].inst && p->slots[i].inst->cage) {
+            cages[ncages++] = p->slots[i].inst->cage;
+        }
+    }
+    plugfree(p);
+    i32 kept = 0;
+    for (i32 i = 0; i < ncages; i++) {
+        kept += ptreserved(cages[i]);
+    }
+    expect(t, "gc.released", concat(a, concat(a, istr(a, ncages), "|"), istr(a, kept)),
+           "1|0");  // the main instance's
+
+    // [plugin] memory caps the heap as it does each memory
+    seen = {a};
+    p = pttool(os, a, x, &net, "", "t", {pt_gcbytes, countof(pt_gcbytes)});
+    p->conf.memory = 16 << 20;
+    plugsubmit(p, PJ_TOOL, pttoolin(a, "gc", "{\"mode\":\"heap\"}"), 0, "s1", 1);
+    ptrunnet(p, x, &seen, &net);
+    expect(t, "gc.capped", seen.why, "it ran out of memory: out of memory");
+    plugfree(p);
+
+    // Only an array of mutable i8 passes bytes: Prospero writes them, and
+    // a string of UTF-16 isn't bytes
+    Str gcwhy = "it imports prospero.reply with the wrong type: its bytes may pass as "
+                "GC arrays, but only of mutable i8, (array (mut i8)), and its sizes "
+                "are still i32";
+    Plugin *q = ptload(os, x, {pt_gcimm, countof(pt_gcimm)}, "{}");
+    expect(t, "gc.immutable", q->problem, gcwhy);
+    plugfree(q);
+    q = ptload(os, x, {pt_gci16, countof(pt_gci16)}, "{}");
+    expect(t, "gc.i16", q->problem, gcwhy);
+    plugfree(q);
+
+    // A plugin without GC types reserves no heap
+    seen = {a};
+    p = pttool(os, a, x, &net, "", "t");
+    plugsubmit(p, PJ_TOOL, pttoolin(a, "tt_echo", "{}"), 0, "s1", 1);
+    ptrunnet(p, x, &seen, &net);
+    expect(t, "nogc.typed", istr(a, p->typed), "0");
+    expect(t, "nogc.cage", istr(a, p->slots[1].inst && !p->slots[1].inst->cage), "1");
+    plugfree(p);
+
+    // Nor does one whose imports' types, in a rec group or not final,
+    // only swashm_importtype makes, which then link
+    seen = {a};
+    p = pttool(os, a, x, &net, "", "t", {pt_recimport, countof(pt_recimport)});
+    expect(t, "rec.loaded", p->problem, "");
+    expect(t, "rec.typed", istr(a, p->typed), "1");
+    plugsubmit(p, PJ_TOOL, pttoolin(a, "t", "{}"), 0, "s1", 1);
+    ptrunnet(p, x, &seen, &net);
+    expect(t, "rec.reply", seen.reply, "rec ok");
+    expect(t, "rec.cage", istr(a, p->slots[1].inst && !p->slots[1].inst->cage), "1");
+    plugfree(p);
+}
+
 // Every test twice: with the test plugins built for wasm32, then for
-// wasm64, whose pointers are i64; and every import, of either width
+// wasm64, whose pointers are i64; and every import, of either width;
+// and a Wasm GC plugin's
 static void test_plugin(Test *t)
 {
     ptplug     = {pt_testplug, countof(pt_testplug)};
@@ -2138,6 +2270,10 @@ static void test_plugin(Test *t)
     if (t->failed > failed) {
         fprintf(stderr, "(those plugin tests failed with wasm64's modules)\n");
     }
+    ptplug     = {pt_testplug, countof(pt_testplug)};
+    pttoolmod  = {pt_testtool, countof(pt_testtool)};
+    ptagentmod = {pt_testagent, countof(pt_testagent)};
+    testgcplug(t);
 
     Arena  perm = t->perm;
     Arena *a    = &perm;

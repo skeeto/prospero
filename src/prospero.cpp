@@ -112,6 +112,11 @@ static Region *os_reserve(Os *, iz cap, char const *file = __builtin_FILE(),
                           i32 line = __builtin_LINE());
 // Release a reservation and everything allocated in it.
 static void    os_release(Os *, Region *);
+// Commit the last n bytes of a reservation, [cap-n, cap), for one that
+// grows down from its end (a plugin's GC heap), and count them, with its
+// header's page, as its committed bytes. Returns 0 on failure. Such a region is released
+// whole, never decommitted, and nothing commits it from its base.
+static b32     os_committop(Region *, iz n);
 // The process's memory, for the memory report: its commit charge
 // (Windows only), and the private bytes it holds in memory (Task
 // Manager's Memory, Linux's RssAnon, macOS's footprint). Either is -1

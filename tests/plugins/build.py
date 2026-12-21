@@ -6,9 +6,10 @@
 Needs a clang that targets wasm32 and wasm64, and wasm-ld (Homebrew's llvm and lld,
 or LLVM's own releases): CLANG names it if it's not on PATH. libc.wasm
 also needs wasi-libc (Homebrew's wasi-libc, or WASI_SYSROOT names its
-sysroot), and rust.wasm rustc with its std for wasm32-wasip1 (RUSTC
-names it): without them, those stay as they are. Names given build only
-those plugins.
+sysroot), rust.wasm rustc with its std for wasm32-wasip1 (RUSTC
+names it), and the Wasm GC ones written as text (*.wat) wasm-tools:
+without them, those stay as they are. Names given build only those
+plugins.
 
     $ uv run tests/plugins/build.py
     $ uv run tests/plugins/build.py rust
@@ -113,4 +114,7 @@ for macro in ["WRONGSIG64", "WASI64", "EMSC64", "PTR64"]:
     build(here / "refused.c", here / f"refused-{macro.lower()}.wasm",
           f"-D{macro}=1", "-Wl,--export=prospero_on_tool_call", target="wasm64")
 buildlibc(here / "libc.c", here / "libc.wasm")
+for name in ["gcbytes", "recimport", "refused-gcimm", "refused-gci16"]:
+    if wanted(here / f"{name}.wasm") and shutil.which("wasm-tools"):
+        run(["wasm-tools", "parse", str(here / f"{name}.wat"), "-o", str(here / f"{name}.wasm")])
 buildrust(here / "rust" / "lib.rs", here / "rust.wasm")
