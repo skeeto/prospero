@@ -1,11 +1,54 @@
 # Prospero plugins
 
 A plugin is a WebAssembly module that Prospero runs in a sandbox:
-[prospero.h](prospero.h) is its ABI, and [examples](examples) has seven
-(`nogrep`, `audit`, `brave`, `github`, `outline`, `ntfy`, `watch`). This directory is
-also a small CMake project for building plugins, which configures
-nothing of Prospero itself, so a plugin's own project can fetch it
-rather than copy the header.
+[prospero.h](prospero.h) is its ABI, [prospero_util.h](prospero_util.h)
+a small standard library to build a plugin in C on (below), and
+[examples](examples) has seven that use it (`nogrep`, `audit`,
+`brave`, `github`, `outline`, `ntfy`, `watch`). This directory is also
+a small CMake project for building plugins, which configures nothing
+of Prospero itself, so a plugin's own project can fetch it rather than
+copy the headers.
+
+## prospero_util.h
+
+A plugin in C without a libc needs a few basics, and this header has
+them, in the examples' style: short integer types (`i32`, `u8`, `iz`,
+...), an arena that owns all memory, counted strings (`Str`, with `S`
+for literals), output to a buffer that notes when it ran out of room,
+and wrappers for the imports that copy out a result whole or not at
+all, taking `Str` and returning a `Str` allocated in an arena:
+`jsontext`, `jsonraw`, `jsonint`, `jsonbool`, `httphead` and
+`httpread`, with `INPUT` for the handler's input, read in place.
+Everything is `static inline`, so a plugin gets only what it uses.
+Include it in place of `prospero.h`, which it includes:
+
+    #include "prospero_util.h"
+
+    static Arena perm;  // settings, for the life of the instance
+    static Str   hint;
+
+    int prospero_init(int len)
+    {
+        (void)len;  // read in place (INPUT)
+        perm = newarena();
+        hint = jsontext(&perm, INPUT, S("/config/hint"));
+        return 0;
+    }
+
+    int prospero_on_tool_call(int len)
+    {
+        (void)len;
+        Arena scratch = perm;  // freed when the call returns
+        Str   cmd     = jsontext(&scratch, INPUT, S("/input/command"));
+        if (!contains(cmd, S("grep -r"))) {
+            return PROSPERO_PASS;
+        }
+        return reply(hint, PROSPERO_DENY);
+    }
+
+`newarena()` grows the instance's memory as it's used, up to `[plugin]
+memory`, so a plugin sizes things by what they hold rather than by a
+guessed maximum. The header's opening comment says how to use it.
 
 ## Use from a plugin's project
 
@@ -47,11 +90,11 @@ default target, from one or more C sources, with:
     clang --target=wasm32 -O2 -nostdlib -Wl,--no-entry -Wl,--strip-debug
           -Wall -Wextra -I...
 
-The `-I` directories are prospero.h's (so `#include "prospero.h"`), the
-current source directory, and the directory of each source and of the
-manifest. `prospero_manifest("file.json")` embeds the manifest with the
-assembler's `.incbin`, which searches those, so the build works from any
-directory.
+The `-I` directories are prospero.h's (so `#include "prospero.h"`, or
+`"prospero_util.h"`), the current source directory, and the directory
+of each source and of the manifest. `prospero_manifest("file.json")`
+embeds the manifest with the assembler's `.incbin`, which searches
+those, so the build works from any directory.
 
 - `SOURCES`: C files, relative to the current source directory. Each is
   compiled on its own, and a change to one, or to a header it includes,
@@ -252,16 +295,16 @@ and `[plugin] memory` caps it as it caps each memory.
 
 ## Building the examples
 
-As a project of its own, this directory builds the six examples:
+As a project of its own, this directory builds the seven examples:
 
     $ cmake -S plugins -B build
     $ cmake --build build
 
 `-DPROSPERO_PLUGIN_EXAMPLES=OFF` leaves them out. Fetched by another
 project, it builds them only if that option is on. Installing them puts
-all six into the plugins folder, each to be set up in Settings.
+all seven into the plugins folder, each to be set up in Settings.
 
-All six work in this version of Prospero: `nogrep`; `audit`, which
+All seven work in this version of Prospero: `nogrep`; `audit`, which
 writes `audit.jsonl` in its own folder, `plugins/data/audit` in the
 state directory; `brave`, a codec that makes web searches into
 requests to Brave's Search API and reads their results, while

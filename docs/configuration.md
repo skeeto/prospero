@@ -910,9 +910,10 @@ sessions' records, its settings, the time, random bytes, a log, files
 in its own folder and the folders you grant it, the hosts you grant
 it, for a call about a session, what that session's agent may do,
 asked about as the agent's own tools are, and for a record, notices
-for an agent and its background jobs' output. The plugin ABI and seven
-examples are in `plugins/` of the source (`prospero.h`, and
-`plugins/examples`, where `nogrep` refuses recursive greps of a huge
+for an agent and its background jobs' output. The plugin ABI, a small
+library to write one in C on, and seven examples are in `plugins/` of
+the source (`prospero.h`, `prospero_util.h`, and `plugins/examples`,
+where `nogrep` refuses recursive greps of a huge
 tree, with a hint to use its index instead, `audit` writes each tool
 call, and each question about one, to a file, `brave` searches with
 Brave's Search API (see [Web search](#web-search)), `github` offers a

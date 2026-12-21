@@ -30,19 +30,7 @@
 // $ clang --target=wasm32 -O2 -nostdlib -Wl,--no-entry -o outline.wasm outline.c
 //
 // This is free and unencumbered software released into the public domain.
-#include "../prospero.h"
-
-typedef unsigned char       u8;
-typedef int                 i32;
-typedef long long           i64;
-typedef int                 b32;
-typedef char                byte;
-typedef __PTRDIFF_TYPE__    iz;
-typedef __SIZE_TYPE__       uz;
-
-#define S(s)            (Str){(u8 *)s, sizeof(s)-1}
-#define W(s)            {(u8 *)s, sizeof(s)-1}  // S, in a table
-#define countof(a)      (iz)(sizeof(a) / sizeof(*(a)))
+#include "../prospero_util.h"
 
 prospero_manifest("outline.json");
 
@@ -56,94 +44,7 @@ enum {
 };
 
 
-// Memory and strings
-
-typedef struct {
-    byte *beg;
-    byte *end;
-} Arena;
-
-// Room for count bytes, not zeroed: each use fills its own.
-static u8 *allocbytes(Arena *a, iz count)
-{
-    if (count > a->end - a->beg) {
-        __builtin_trap();  // out of memory: the call fails
-    }
-    u8 *r = (u8 *)a->beg;
-    a->beg += count;
-    return r;
-}
-
-typedef struct {
-    u8 *data;
-    iz  len;
-} Str;
-
-static b32 equals(Str a, Str b)
-{
-    if (a.len != b.len) {
-        return 0;
-    }
-    for (iz i = 0; i < a.len; i++) {
-        if (a.data[i] != b.data[i]) {
-            return 0;
-        }
-    }
-    return 1;
-}
-
-static b32 startswith(Str s, Str prefix)
-{
-    return s.len>=prefix.len && equals((Str){s.data, prefix.len}, prefix);
-}
-
-static Str cuthead(Str s, iz n)
-{
-    n = n<s.len ? n : s.len;
-    s.data += n;
-    s.len  -= n;
-    return s;
-}
-
-static Str trimleft(Str s)
-{
-    iz i = 0;
-    for (; i<s.len && (s.data[i]==' ' || s.data[i]=='\t'); i++) {}
-    return cuthead(s, i);
-}
-
-static Str trimright(Str s)
-{
-    for (; s.len && (s.data[s.len-1]==' ' || s.data[s.len-1]=='\t' ||
-                     s.data[s.len-1]=='\r'); s.len--) {}
-    return s;
-}
-
-// A decimal integer, or dflt if s is not one.
-static i64 parseint(Str s, i64 dflt)
-{
-    i64 r = 0;
-    if (!s.len || s.len>18) {
-        return dflt;
-    }
-    for (iz i = 0; i < s.len; i++) {
-        if (s.data[i]<'0' || s.data[i]>'9') {
-            return dflt;
-        }
-        r = r*10 + (s.data[i] - '0');
-    }
-    return r;
-}
-
-// s cut to at most max bytes, at a UTF-8 boundary.
-static Str cututf8(Str s, iz max)
-{
-    if (s.len > max) {
-        s.len = max;
-        for (; s.len && (s.data[s.len]&0xc0)==0x80; s.len--) {}
-    }
-    return s;
-}
+// Strings
 
 static b32 identbyte(u8 c)
 {
@@ -176,66 +77,12 @@ static Str skipword(Str s)
     return trimleft(cuthead(s, i));
 }
 
-// Whether s holds sub.
-static b32 contains(Str s, Str sub)
-{
-    for (; s.len >= sub.len; s = cuthead(s, 1)) {
-        if (startswith(s, sub)) {
-            return 1;
-        }
-    }
-    return 0;
-}
-
 // s past the first c, and the blanks after it, or empty without one.
 static Str skippast(Str s, u8 c)
 {
     iz i = 0;
     for (; i<s.len && s.data[i]!=c; i++) {}
     return trimleft(cuthead(s, i+1));
-}
-
-
-// Output
-
-typedef struct {
-    u8 *buf;
-    iz  len;
-    iz  cap;
-    b32 err;  // ran out of room
-} Out;
-
-static Out newout(Arena *a, iz cap)
-{
-    Out o = {};
-    o.buf = allocbytes(a, cap);
-    o.cap = cap;
-    return o;
-}
-
-static void print(Out *o, Str s)
-{
-    if (o->err || s.len>o->cap-o->len) {
-        o->err = 1;
-        return;
-    }
-    if (s.len) __builtin_memcpy(o->buf+o->len, s.data, (uz)s.len);
-    o->len += s.len;
-}
-
-static void printi64(Out *o, i64 x)
-{
-    u8  tmp[24];
-    u8 *end = tmp + sizeof(tmp);
-    u8 *beg = end;
-    i64 t   = x<0 ? x : -x;  // negative, to reach the minimum
-    do {
-        *--beg = (u8)('0' - t%10);
-    } while (t /= 10);
-    if (x < 0) {
-        *--beg = '-';
-    }
-    print(o, (Str){beg, end-beg});
 }
 
 
@@ -258,14 +105,14 @@ static i32 language(Str path)
         Str ext;
         i32 lang;
     } exts[] = {
-        {W("c"),   LANG_C},      {W("h"),   LANG_C},      {W("cc"),  LANG_C},
-        {W("cpp"), LANG_C},      {W("cxx"), LANG_C},      {W("hh"),  LANG_C},
-        {W("hpp"), LANG_C},      {W("hxx"), LANG_C},      {W("py"),  LANG_PYTHON},
-        {W("pyi"), LANG_PYTHON}, {W("go"),  LANG_GO},     {W("rs"),  LANG_RUST},
-        {W("js"),  LANG_JS},     {W("mjs"), LANG_JS},     {W("cjs"), LANG_JS},
-        {W("jsx"), LANG_JS},     {W("ts"),  LANG_JS},     {W("mts"), LANG_JS},
-        {W("cts"), LANG_JS},     {W("tsx"), LANG_JS},     {W("md"),  LANG_MARKDOWN},
-        {W("markdown"), LANG_MARKDOWN},
+        {STR("c"),   LANG_C},      {STR("h"),   LANG_C},      {STR("cc"),  LANG_C},
+        {STR("cpp"), LANG_C},      {STR("cxx"), LANG_C},      {STR("hh"),  LANG_C},
+        {STR("hpp"), LANG_C},      {STR("hxx"), LANG_C},      {STR("py"),  LANG_PYTHON},
+        {STR("pyi"), LANG_PYTHON}, {STR("go"),  LANG_GO},     {STR("rs"),  LANG_RUST},
+        {STR("js"),  LANG_JS},     {STR("mjs"), LANG_JS},     {STR("cjs"), LANG_JS},
+        {STR("jsx"), LANG_JS},     {STR("ts"),  LANG_JS},     {STR("mts"), LANG_JS},
+        {STR("cts"), LANG_JS},     {STR("tsx"), LANG_JS},     {STR("md"),  LANG_MARKDOWN},
+        {STR("markdown"), LANG_MARKDOWN},
     };
     iz dot = path.len;
     for (; dot && path.data[dot-1]!='.' && path.data[dot-1]!='/' &&
@@ -279,8 +126,7 @@ static i32 language(Str path)
         return LANG_NONE;
     }
     for (iz i = 0; i < ext.len; i++) {
-        u8 c = ext.data[i];
-        low[i] = c>='A' && c<='Z' ? (u8)(c + 'a' - 'A') : c;
+        low[i] = lower(ext.data[i]);
     }
     ext.data = low;
     for (iz i = 0; i < countof(exts); i++) {
@@ -326,7 +172,7 @@ static b32 comment(Str line, b32 in)
 static b32 cdef(Str line, Str text)
 {
     static Str words[] = {
-        W("struct"), W("union"), W("enum"), W("class"), W("namespace"), W("typedef"),
+        STR("struct"), STR("union"), STR("enum"), STR("class"), STR("namespace"), STR("typedef"),
     };
     if (line.len && line.data[0]=='#') {
         return isword(trimleft(cuthead(line, 1)), S("define"));
@@ -379,9 +225,9 @@ static b32 godef(Str line)
 // const and extern "C".
 static b32 rustdef(Str line)
 {
-    static Str words[] = {W("fn"), W("struct"), W("enum"), W("trait"), W("impl"), W("mod")};
+    static Str words[] = {STR("fn"), STR("struct"), STR("enum"), STR("trait"), STR("impl"), STR("mod")};
     static Str mods[]  = {
-        W("pub"), W("async"), W("unsafe"), W("const"), W("default"), W("extern"),
+        STR("pub"), STR("async"), STR("unsafe"), STR("const"), STR("default"), STR("extern"),
     };
     for (Str s = trimleft(line);;) {
         if (anyword(s, words, countof(words))) {
@@ -405,10 +251,10 @@ static b32 rustdef(Str line)
 static b32 jsdef(Str line)
 {
     static Str words[] = {
-        W("function"), W("async"), W("class"), W("export"), W("interface"), W("type"),
-        W("enum"), W("namespace"), W("declare"), W("abstract"),
+        STR("function"), STR("async"), STR("class"), STR("export"), STR("interface"), STR("type"),
+        STR("enum"), STR("namespace"), STR("declare"), STR("abstract"),
     };
-    static Str vars[] = {W("const"), W("let"), W("var")};
+    static Str vars[] = {STR("const"), STR("let"), STR("var")};
     if (anyword(line, words, countof(words))) {
         return 1;
     } else if (!anyword(line, vars, countof(vars))) {
@@ -443,46 +289,6 @@ static u8 mdfence(Str line)
 }
 
 
-// Prospero
-
-static Str input(Arena *a, i32 len)
-{
-    Str r = {};
-    r.data = allocbytes(a, len);
-    r.len  = prospero_input(r.data, len);
-    return r;
-}
-
-// The string at JSON Pointer ptr in doc, null if there is none.
-static Str jsontext(Arena *a, Str doc, Str ptr)
-{
-    Str r   = {};
-    i32 len = prospero_json_text(doc.data, (i32)doc.len, (char *)ptr.data,
-                                 (i32)ptr.len, 0, 0);
-    if (len < 0) {
-        return r;
-    }
-    r.data = allocbytes(a, len);
-    r.len  = prospero_json_text(doc.data, (i32)doc.len, (char *)ptr.data,
-                                (i32)ptr.len, r.data, len);
-    return r;
-}
-
-// The JSON text of the value at JSON Pointer ptr in doc, null if none.
-static Str jsonraw(Arena *a, Str doc, Str ptr)
-{
-    Str r   = {};
-    i32 len = prospero_json_raw(doc.data, (i32)doc.len, (char *)ptr.data,
-                                (i32)ptr.len, 0, 0);
-    if (len < 0) {
-        return r;
-    }
-    r.data = allocbytes(a, len);
-    r.len  = prospero_json_raw(doc.data, (i32)doc.len, (char *)ptr.data,
-                               (i32)ptr.len, r.data, len);
-    return r;
-}
-
 // Fail the call: path, then why.
 static i32 fail(Arena scratch, Str path, Str why)
 {
@@ -490,22 +296,20 @@ static i32 fail(Arena scratch, Str path, Str why)
     print(&o, path);
     print(&o, S(": "));
     print(&o, why);
-    prospero_reply(o.buf, (i32)o.len);
-    return 1;
+    return reply(outstr(&o), 1);
 }
 
 
 // The outline
 
-static i32 outline(Arena scratch, Str in)
+static i32 outline(Arena scratch)
 {
-    Str path = jsontext(&scratch, in, S("/input/path"));
-    i64 max  = parseint(jsonraw(&scratch, in, S("/input/max")), LIST_DEF);
+    Str path = jsontext(&scratch, INPUT, S("/input/path"));
+    i64 max  = jsonint(scratch, INPUT, S("/input/max"), LIST_DEF);
     i32 lang = language(path);
     max = max<1 ? 1 : max>LIST_MAX ? LIST_MAX : max;
     if (!path.len) {
-        prospero_reply(prospero_lit("path must name a file"));
-        return 1;
+        return reply(S("path must name a file"), 1);
     } else if (!lang) {
         return fail(scratch, path, S("outline knows C and C++, Python, Go, Rust, "
                                      "JavaScript, TypeScript and Markdown, by their "
@@ -535,7 +339,7 @@ static i32 outline(Arena scratch, Str in)
     while (text.len) {
         iz eol = 0;
         for (; eol<text.len && text.data[eol]!='\n'; eol++) {}
-        Str line = trimright((Str){text.data, eol});
+        Str line = trimright(takehead(text, eol));
         b32 def  = 0;
         num++;
         switch (lang) {
@@ -573,19 +377,16 @@ static i32 outline(Arena scratch, Str in)
     } else {
         o.len--;  // its last newline
     }
-    prospero_reply_body(o.buf, (i32)o.len);
-    return 0;
+    return replybody(outstr(&o), 0);
 }
 
 int prospero_tool(int len)
 {
-    static byte heap[FILE_MAX + OUT_MAX + (1<<16)];
-    Arena scratch = {heap, heap+sizeof(heap)};
-    Str   in      = input(&scratch, len);
-    Str   tool    = jsontext(&scratch, in, S("/name"));
+    (void)len;  // read in place (INPUT)
+    Arena scratch = newarena();
+    Str   tool    = jsontext(&scratch, INPUT, S("/name"));
     if (!equals(tool, S("outline"))) {
-        prospero_reply(prospero_lit("this plugin has no such tool"));
-        return 1;
+        return reply(S("this plugin has no such tool"), 1);
     }
-    return outline(scratch, in);
+    return outline(scratch);
 }

@@ -16,17 +16,7 @@
 // $ clang --target=wasm32 -O2 -nostdlib -Wl,--no-entry -o github.wasm github.c
 //
 // This is free and unencumbered software released into the public domain.
-#include "../prospero.h"
-
-typedef unsigned char       u8;
-typedef int                 i32;
-typedef long long           i64;
-typedef int                 b32;
-typedef char                byte;
-typedef __PTRDIFF_TYPE__    iz;
-typedef __SIZE_TYPE__       uz;
-
-#define S(s)            (Str){(u8 *)s, sizeof(s)-1}
+#include "../prospero_util.h"
 
 prospero_manifest("github.json");
 
@@ -34,84 +24,12 @@ enum {
     COMMENTS_MAX = 30,        // comments shown, one page of GitHub's
     DOC_MAX      = 4 << 20,   // a response's bytes
     ERROR_MAX    = 1 << 14,   // and an error response's
-    HEAD_MAX     = 1 << 14,   // a response head's JSON
     TEXT_MAX     = 8 << 10,   // a description's or comment's bytes shown
     OUT_MAX      = 1 << 20,   // the result's bytes
 };
 
 
-// Memory and strings
-
-typedef struct {
-    byte *beg;
-    byte *end;
-} Arena;
-
-// Room for count bytes, not zeroed: each use fills its own.
-static u8 *allocbytes(Arena *a, iz count)
-{
-    if (count > a->end - a->beg) {
-        __builtin_trap();  // out of memory: the call fails
-    }
-    u8 *r = (u8 *)a->beg;
-    a->beg += count;
-    return r;
-}
-
-typedef struct {
-    u8 *data;
-    iz  len;
-} Str;
-
-static b32 equals(Str a, Str b)
-{
-    if (a.len != b.len) {
-        return 0;
-    }
-    for (iz i = 0; i < a.len; i++) {
-        if (a.data[i] != b.data[i]) {
-            return 0;
-        }
-    }
-    return 1;
-}
-
-static b32 startswith(Str s, Str prefix)
-{
-    return s.len>=prefix.len && equals((Str){s.data, prefix.len}, prefix);
-}
-
-static Str takehead(Str s, iz len)
-{
-    s.len = len<s.len ? len : s.len;
-    return s;
-}
-
-// A decimal integer, or dflt if s is not one.
-static i64 parseint(Str s, i64 dflt)
-{
-    i64 r = 0;
-    if (!s.len || s.len>18) {
-        return dflt;
-    }
-    for (iz i = 0; i < s.len; i++) {
-        if (s.data[i]<'0' || s.data[i]>'9') {
-            return dflt;
-        }
-        r = r*10 + (s.data[i] - '0');
-    }
-    return r;
-}
-
-// s cut to at most max bytes, at a UTF-8 boundary.
-static Str cututf8(Str s, iz max)
-{
-    if (s.len > max) {
-        s.len = max;
-        for (; s.len && (s.data[s.len]&0xc0)==0x80; s.len--) {}
-    }
-    return s;
-}
+// Strings
 
 // Whether s is a repository's owner or name: letters, digits, -, _
 // and ., but not . or .. alone.
@@ -130,83 +48,6 @@ static b32 repoword(Str s)
     return 1;
 }
 
-
-// Output
-
-typedef struct {
-    u8 *buf;
-    iz  len;
-    iz  cap;
-    b32 err;  // ran out of room
-} Out;
-
-static Out newout(Arena *a, iz cap)
-{
-    Out o = {};
-    o.buf = allocbytes(a, cap);
-    o.cap = cap;
-    return o;
-}
-
-static Str outstr(Out *o)
-{
-    Str r = {o->buf, o->len};
-    return r;
-}
-
-static void print(Out *o, Str s)
-{
-    if (o->err || s.len>o->cap-o->len) {
-        o->err = 1;
-        return;
-    }
-    if (s.len) __builtin_memcpy(o->buf+o->len, s.data, (uz)s.len);
-    o->len += s.len;
-}
-
-static void printbyte(Out *o, u8 c)
-{
-    Str s = {&c, 1};
-    print(o, s);
-}
-
-static void printi64(Out *o, i64 x)
-{
-    u8  tmp[24];
-    u8 *end = tmp + sizeof(tmp);
-    u8 *beg = end;
-    i64 t   = x<0 ? x : -x;  // negative, to reach the minimum
-    do {
-        *--beg = (u8)('0' - t%10);
-    } while (t /= 10);
-    if (x < 0) {
-        *--beg = '-';
-    }
-    Str s = {beg, end-beg};
-    print(o, s);
-}
-
-// s as a JSON string, quoted and escaped.
-static void printjson(Out *o, Str s)
-{
-    static u8 hex[] = "0123456789abcdef";
-    printbyte(o, '"');
-    for (iz i = 0; i < s.len; i++) {
-        u8 c = s.data[i];
-        if (c=='"' || c=='\\') {
-            printbyte(o, '\\');
-            printbyte(o, c);
-        } else if (c < 0x20) {
-            print(o, S("\\u00"));
-            printbyte(o, hex[c>>4]);
-            printbyte(o, hex[c&15]);
-        } else {
-            printbyte(o, c);
-        }
-    }
-    printbyte(o, '"');
-}
-
 // A text for the model, at most TEXT_MAX bytes of it, saying so if cut.
 static void printtext(Out *o, Str s)
 {
@@ -219,85 +60,28 @@ static void printtext(Out *o, Str s)
     }
 }
 
-
-// Prospero
-
-static Str input(Arena *a, i32 len)
+// "/I/FIELD", a JSON Pointer to a field of an array's element.
+static Str elemfield(Arena *a, i64 i, Str field)
 {
-    Str r = {};
-    r.data = allocbytes(a, len);
-    r.len  = prospero_input(r.data, len);
-    return r;
-}
-
-// The string at JSON Pointer ptr in doc, null if there is none.
-static Str jsontext(Arena *a, Str doc, Str ptr)
-{
-    Str r   = {};
-    i32 len = prospero_json_text(doc.data, (i32)doc.len, (char *)ptr.data,
-                                 (i32)ptr.len, 0, 0);
-    if (len < 0) {
-        return r;
-    }
-    r.data = allocbytes(a, len);
-    r.len  = prospero_json_text(doc.data, (i32)doc.len, (char *)ptr.data,
-                                (i32)ptr.len, r.data, len);
-    return r;
-}
-
-// The JSON text of the value at JSON Pointer ptr in doc, null if none.
-static Str jsonraw(Arena *a, Str doc, Str ptr)
-{
-    Str r   = {};
-    i32 len = prospero_json_raw(doc.data, (i32)doc.len, (char *)ptr.data,
-                                (i32)ptr.len, 0, 0);
-    if (len < 0) {
-        return r;
-    }
-    r.data = allocbytes(a, len);
-    r.len  = prospero_json_raw(doc.data, (i32)doc.len, (char *)ptr.data,
-                               (i32)ptr.len, r.data, len);
-    return r;
-}
-
-// "/I" or "/I/FIELD", a JSON Pointer into an array's element.
-static Str elemptr(Arena *a, i32 i, Str field)
-{
-    Out o = newout(a, 16 + field.len);
-    printbyte(&o, '/');
+    Out o = newout(a, 32 + field.len);
+    printu8(&o, '/');
     printi64(&o, i);
-    if (field.len) {
-        printbyte(&o, '/');
-        print(&o, field);
-    }
+    printu8(&o, '/');
+    print(&o, field);
     return outstr(&o);
-}
-
-static i32 fail(Str why)
-{
-    prospero_reply(why.data, (i32)why.len);
-    return 1;
 }
 
 
 // GitHub
 
-static b32 hastoken;  // setting.token is set, so requests may name it
+static Arena perm;      // for the life of the instance
+static b32   hastoken;  // setting.token is set, so requests may name it
 
 int prospero_init(int len)
 {
-    static byte heap[1<<16];
-    Arena a       = {heap, heap+sizeof(heap)};
-    Str   in      = input(&a, len);
-    Str   secrets = jsonraw(&a, in, S("/secrets"));
-    for (i32 i = 0;; i++) {
-        Arena tmp  = a;
-        Str   name = jsontext(&tmp, secrets, elemptr(&tmp, i, S("")));
-        if (!name.data) {
-            break;
-        }
-        hastoken |= equals(name, S("token"));
-    }
+    (void)len;
+    perm     = newarena();
+    hastoken = hassecret(perm, S("token"));
     return 0;
 }
 
@@ -323,7 +107,7 @@ static Response get(Arena *a, Str url, iz max)
             print(&q, S(", \"authorization\": \"Bearer {{token}}\""));
         }
         print(&q, S("}}"));
-        i32 h = prospero_http_open(q.buf, (i32)q.len, 0, 0);
+        i32 h = prospero_http_open(q.data, (i32)q.len, 0, 0);
         switch (h) {
         case PROSPERO_EDENIED:
             r.why = S("this plugin may not reach api.github.com: add hosts = "
@@ -338,10 +122,8 @@ static Response get(Arena *a, Str url, iz max)
             return r;
         }
 
-        u8 *hbuf = allocbytes(a, HEAD_MAX);
-        i32 hlen = prospero_http_head(h, hbuf, HEAD_MAX);
-        Str head = {hbuf, hlen>0 && hlen<=HEAD_MAX ? hlen : 0};
-        r.status = (i32)parseint(jsonraw(a, head, S("/status")), 0);
+        Str head = httphead(a, h);
+        r.status = (i32)jsonint(*a, head, S("/status"), 0);
         Str to   = jsontext(a, head, S("/headers/location"));
         if (!r.status) {
             prospero_http_close(h);
@@ -355,29 +137,15 @@ static Response get(Arena *a, Str url, iz max)
         }
 
         iz  cap  = r.status==200 ? max : ERROR_MAX;
-        Str body = {allocbytes(a, cap), 0};
-        for (;;) {
-            i32 n = prospero_http_read(h, body.data+body.len, (i32)(cap - body.len));
-            if (n < 0) {
-                prospero_http_close(h);
-                r.why = S("GitHub's response was cut off");
-                return r;
-            } else if (!n) {
-                break;
-            }
-            body.len += n;
-            if (body.len == cap) {
-                u8 more;
-                if (r.status==200 && prospero_http_read(h, &more, 1)>0) {
-                    prospero_http_close(h);
-                    r.why = S("GitHub's response is too long");
-                    return r;
-                }
-                break;  // an error's message is at its start
-            }
-        }
+        Str body = httpread(a, h, cap+1);
         prospero_http_close(h);
-        r.doc = body;
+        if (!body.data) {
+            r.why = S("GitHub's response was cut off");
+        } else if (body.len>cap && r.status==200) {
+            r.why = S("GitHub's response is too long");
+        } else {
+            r.doc = takehead(body, cap);  // an error's message is at its start
+        }
         return r;
     }
 }
@@ -402,20 +170,17 @@ static Str failure(Arena *a, Response *r)
 // The issue or pull request, then its comments, each document taken
 // apart from small pieces of it, since a lookup costs fuel by the size
 // of the document it looks in.
-static i32 issue(Arena scratch, Str in)
+static i32 issue(Arena scratch)
 {
-    Str repo = jsontext(&scratch, in, S("/input/repo"));
-    i64 num  = parseint(jsonraw(&scratch, in, S("/input/number")), 0);
-    b32 more = !equals(jsonraw(&scratch, in, S("/input/comments")), S("false"));
-    iz  cut  = 0;
-    for (; cut<repo.len && repo.data[cut]!='/'; cut++) {}
-    Str owner = takehead(repo, cut);
-    Str name  = {repo.data+cut+1, repo.len-cut-1};
-    if (cut==repo.len || !repoword(owner) || !repoword(name)) {
-        return fail(S("repo must be a repository as owner/name, such as "
-                      "octocat/hello-world"));
+    Str repo = jsontext(&scratch, INPUT, S("/input/repo"));
+    i64 num  = jsonint(scratch, INPUT, S("/input/number"), 0);
+    b32 more = jsonbool(scratch, INPUT, S("/input/comments"), 1);
+    Cut c    = cut(repo, '/');
+    if (!c.ok || !repoword(c.head) || !repoword(c.tail)) {
+        return reply(S("repo must be a repository as owner/name, such as "
+                       "octocat/hello-world"), 1);
     } else if (num<1 || num>1000000000) {
-        return fail(S("number must be an issue's or pull request's number"));
+        return reply(S("number must be an issue's or pull request's number"), 1);
     }
 
     Out o = newout(&scratch, OUT_MAX);  // the result, below the rest
@@ -429,7 +194,7 @@ static i32 issue(Arena scratch, Str in)
     Arena    tmp = scratch;  // the issue, let go once shown
     Response r   = get(&tmp, url, DOC_MAX);
     if (r.status != 200) {
-        return fail(failure(&tmp, &r));
+        return reply(failure(&tmp, &r), 1);
     }
     Str doc     = r.doc;
     Str title   = jsontext(&tmp, doc, S("/title"));
@@ -442,10 +207,10 @@ static i32 issue(Arena scratch, Str in)
     Str labels  = jsonraw(&tmp, doc, S("/labels"));
     Str pull    = jsonraw(&tmp, doc, S("/pull_request"));
     Str merged  = pull.data ? jsontext(&tmp, pull, S("/merged_at")) : pull;
-    i64 count   = parseint(jsonraw(&tmp, doc, S("/comments")), 0);
+    i64 count   = jsonint(tmp, doc, S("/comments"), 0);
 
     print(&o, repo);
-    printbyte(&o, '#');
+    printu8(&o, '#');
     printi64(&o, num);
     print(&o, S(": "));
     print(&o, title);
@@ -469,7 +234,7 @@ static i32 issue(Arena scratch, Str in)
     }
     for (i32 i = 0;; i++) {
         Arena t     = tmp;
-        Str   label = jsontext(&t, labels, elemptr(&t, i, S("name")));
+        Str   label = jsontext(&t, labels, elemfield(&t, i, S("name")));
         if (!label.data) {
             break;
         }
@@ -477,7 +242,7 @@ static i32 issue(Arena scratch, Str in)
         print(&o, label);
     }
     if (link.len) {
-        printbyte(&o, '\n');
+        printu8(&o, '\n');
         print(&o, link);
     }
     print(&o, S("\n\n"));
@@ -509,7 +274,7 @@ static i32 issue(Arena scratch, Str in)
             print(&o, S(" ---"));
             for (i32 i = 0; i < COMMENTS_MAX; i++) {
                 Arena t    = tmp;
-                Str   one  = jsonraw(&t, k.doc, elemptr(&t, i, S("")));
+                Str   one  = jsonraw(&t, k.doc, jsonelem(&t, S(""), i));
                 if (!one.data) {
                     break;
                 }
@@ -527,18 +292,16 @@ static i32 issue(Arena scratch, Str in)
             }
         }
     }
-    prospero_reply_body(o.buf, (i32)o.len);  // all that fit, if not all
-    return 0;
+    return replybody(outstr(&o), 0);  // all that fit, if not all
 }
 
 int prospero_tool(int len)
 {
-    static byte heap[OUT_MAX + DOC_MAX + (1<<20)];
-    Arena scratch = {heap, heap+sizeof(heap)};
-    Str   in      = input(&scratch, len);
-    Str   tool    = jsontext(&scratch, in, S("/name"));
+    (void)len;  // read in place (INPUT)
+    Arena scratch = perm;
+    Str   tool    = jsontext(&scratch, INPUT, S("/name"));
     if (!equals(tool, S("github_issue"))) {
-        return fail(S("this plugin has no such tool"));
+        return reply(S("this plugin has no such tool"), 1);
     }
-    return issue(scratch, in);
+    return issue(scratch);
 }

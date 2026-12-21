@@ -42,6 +42,9 @@
 //
 // Freestanding, memcpy and memset become bulk memory instructions, but
 // memcmp, say, is still a call: define it, or don't use it.
+// prospero_util.h, beside this header, has what a freestanding plugin
+// in C builds on: an arena over the memory, counted strings, and these
+// imports wrapped to take and return them. The examples use it.
 //
 // Or as wasm64, whose memory may pass 4 GiB, freestanding only:
 //

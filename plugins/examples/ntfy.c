@@ -28,18 +28,7 @@
 // $ clang --target=wasm32 -O2 -nostdlib -Wl,--no-entry -o ntfy.wasm ntfy.c
 //
 // This is free and unencumbered software released into the public domain.
-#include "../prospero.h"
-
-typedef unsigned char       u8;
-typedef int                 i32;
-typedef long long           i64;
-typedef int                 b32;
-typedef char                byte;
-typedef __PTRDIFF_TYPE__    iz;
-typedef __SIZE_TYPE__       uz;
-
-#define countof(a)      (iz)(sizeof(a) / sizeof(*(a)))
-#define S(s)            (Str){(u8 *)s, sizeof(s)-1}
+#include "../prospero_util.h"
 
 prospero_manifest("ntfy.json");
 
@@ -48,70 +37,12 @@ enum {
     SID_MAX      = 64,        // a session id's bytes
     NAME_MAX     = 120,       // a session's name's bytes, as shown
     DETAIL_MAX   = 400,       // an ask's detail's bytes, as shown
-    HEAD_MAX     = 1 << 14,   // a response head's JSON
     ERROR_MAX    = 1 << 10,   // an error response's bytes logged
     TIMEOUT_MS   = 10000,     // a notification's request
 };
 
 
-// Memory and strings
-
-typedef struct {
-    byte *beg;
-    byte *end;
-} Arena;
-
-// Room for count bytes, not zeroed: each use fills its own.
-static u8 *allocbytes(Arena *a, iz count)
-{
-    if (count > a->end - a->beg) {
-        __builtin_trap();  // out of memory: the call fails
-    }
-    u8 *r = (u8 *)a->beg;
-    a->beg += count;
-    return r;
-}
-
-typedef struct {
-    u8 *data;
-    iz  len;
-} Str;
-
-static b32 equals(Str a, Str b)
-{
-    if (a.len != b.len) {
-        return 0;
-    }
-    for (iz i = 0; i < a.len; i++) {
-        if (a.data[i] != b.data[i]) {
-            return 0;
-        }
-    }
-    return 1;
-}
-
-static b32 startswith(Str s, Str prefix)
-{
-    return s.len>=prefix.len && equals((Str){s.data, prefix.len}, prefix);
-}
-
-static Str clone(Arena *a, Str s)
-{
-    Str r = s;
-    r.data = allocbytes(a, s.len);
-    if (r.len) __builtin_memcpy(r.data, s.data, (uz)r.len);
-    return r;
-}
-
-// s cut to at most max bytes, at a UTF-8 boundary.
-static Str cututf8(Str s, iz max)
-{
-    if (s.len > max) {
-        s.len = max;
-        for (; s.len && (s.data[s.len]&0xc0)==0x80; s.len--) {}
-    }
-    return s;
-}
+// Strings
 
 // The last part of a path, either separator.
 static Str basename(Str s)
@@ -119,36 +50,19 @@ static Str basename(Str s)
     for (; s.len && (s.data[s.len-1]=='/' || s.data[s.len-1]=='\\'); s.len--) {}
     iz i = s.len;
     for (; i && s.data[i-1]!='/' && s.data[i-1]!='\\'; i--) {}
-    Str r = {s.data+i, s.len-i};
-    return r;
+    return cuthead(s, i);
 }
 
 // A setting's bool, as Prospero's own are written, else dflt.
 static b32 parsebool(Str s, b32 dflt)
 {
-    static Str yes[] = {S("true"), S("yes"), S("on"), S("1")};
-    static Str no[]  = {S("false"), S("no"), S("off"), S("0")};
+    static Str yes[] = {STR("true"), STR("yes"), STR("on"), STR("1")};
+    static Str no[]  = {STR("false"), STR("no"), STR("off"), STR("0")};
     for (iz i = 0; i < countof(yes); i++) {
         if (equals(s, yes[i])) return 1;
         if (equals(s, no[i]))  return 0;
     }
     return dflt;
-}
-
-// A decimal integer, or 0 if s is not one.
-static i64 parseint(Str s)
-{
-    i64 r = 0;
-    if (!s.len || s.len>18) {
-        return 0;
-    }
-    for (iz i = 0; i < s.len; i++) {
-        if (s.data[i]<'0' || s.data[i]>'9') {
-            return 0;
-        }
-        r = r*10 + (s.data[i] - '0');
-    }
-    return r;
 }
 
 // Whether s is an ntfy topic: 1 to 64 letters, digits, - and _.
@@ -167,83 +81,6 @@ static b32 topicword(Str s)
     return 1;
 }
 
-
-// Output
-
-typedef struct {
-    u8 *buf;
-    iz  len;
-    iz  cap;
-    b32 err;  // ran out of room
-} Out;
-
-static Out newout(Arena *a, iz cap)
-{
-    Out o = {};
-    o.buf = allocbytes(a, cap);
-    o.cap = cap;
-    return o;
-}
-
-static Str outstr(Out *o)
-{
-    Str r = {o->buf, o->len};
-    return r;
-}
-
-static void print(Out *o, Str s)
-{
-    if (o->err || s.len>o->cap-o->len) {
-        o->err = 1;
-        return;
-    }
-    if (s.len) __builtin_memcpy(o->buf+o->len, s.data, (uz)s.len);
-    o->len += s.len;
-}
-
-static void printbyte(Out *o, u8 c)
-{
-    Str s = {&c, 1};
-    print(o, s);
-}
-
-static void printi64(Out *o, i64 x)
-{
-    u8  tmp[24];
-    u8 *end = tmp + sizeof(tmp);
-    u8 *beg = end;
-    i64 t   = x<0 ? x : -x;  // negative, to reach the minimum
-    do {
-        *--beg = (u8)('0' - t%10);
-    } while (t /= 10);
-    if (x < 0) {
-        *--beg = '-';
-    }
-    Str s = {beg, end-beg};
-    print(o, s);
-}
-
-// s as a JSON string, quoted and escaped.
-static void printjson(Out *o, Str s)
-{
-    static u8 hex[] = "0123456789abcdef";
-    printbyte(o, '"');
-    for (iz i = 0; i < s.len; i++) {
-        u8 c = s.data[i];
-        if (c=='"' || c=='\\') {
-            printbyte(o, '\\');
-            printbyte(o, c);
-        } else if (c < 0x20) {
-            print(o, S("\\u00"));
-            printbyte(o, hex[c>>4]);
-            printbyte(o, hex[c&15]);
-        } else {
-            printbyte(o, c);
-        }
-    }
-    printbyte(o, '"');
-}
-
 // s, at most max bytes of it, with an ellipsis if cut.
 static void printcut(Out *o, Str s, iz max)
 {
@@ -255,54 +92,9 @@ static void printcut(Out *o, Str s, iz max)
 }
 
 
-// Prospero
-
-static Str input(Arena *a, i32 len)
-{
-    Str r = {};
-    r.data = allocbytes(a, len);
-    r.len  = prospero_input(r.data, len);
-    return r;
-}
-
-// The string at JSON Pointer ptr in doc, null if there is none.
-static Str jsontext(Arena *a, Str doc, Str ptr)
-{
-    Str r   = {};
-    i32 len = prospero_json_text(doc.data, (i32)doc.len, (char *)ptr.data,
-                                 (i32)ptr.len, 0, 0);
-    if (len < 0) {
-        return r;
-    }
-    r.data = allocbytes(a, len);
-    r.len  = prospero_json_text(doc.data, (i32)doc.len, (char *)ptr.data,
-                                (i32)ptr.len, r.data, len);
-    return r;
-}
-
-// The JSON text of the value at JSON Pointer ptr in doc, null if none.
-static Str jsonraw(Arena *a, Str doc, Str ptr)
-{
-    Str r   = {};
-    i32 len = prospero_json_raw(doc.data, (i32)doc.len, (char *)ptr.data,
-                                (i32)ptr.len, 0, 0);
-    if (len < 0) {
-        return r;
-    }
-    r.data = allocbytes(a, len);
-    r.len  = prospero_json_raw(doc.data, (i32)doc.len, (char *)ptr.data,
-                               (i32)ptr.len, r.data, len);
-    return r;
-}
-
-static void logstr(i32 level, Str s)
-{
-    prospero_log(level, s.data, (i32)s.len);
-}
-
-
 // Settings
 
+static Arena perm;  // conf's strings, for the life of the instance
 static struct {
     Str server;     // without a trailing /
     Str topic;
@@ -313,46 +105,26 @@ static struct {
 
 int prospero_init(int len)
 {
-    static byte heap[1<<16];
-    static byte keep[1<<10];  // conf's strings, for the instance's life
-    Arena a    = {heap, heap+sizeof(heap)};
-    Arena perm = {keep, keep+sizeof(keep)};
-    Str   in   = input(&a, len);
-
-    Str server = jsontext(&a, in, S("/config/server"));
+    (void)len;  // read in place (INPUT)
+    perm = newarena();
+    Str server = jsontext(&perm, INPUT, S("/config/server"));
     for (; server.len && server.data[server.len-1]=='/'; server.len--) {}
     server = server.len ? server : S("https://ntfy.sh");
     if (server.len>200 ||
             (!startswith(server, S("https://")) && !startswith(server, S("http://")))) {
-        static byte why[] = "setting.server must be an ntfy server's address, "
-                            "as https://ntfy.sh";
-        prospero_reply(why, sizeof(why)-1);
-        return 1;
+        return reply(S("setting.server must be an ntfy server's address, "
+                       "as https://ntfy.sh"), 1);
     }
-    Str topic = jsontext(&a, in, S("/config/topic"));
+    Str topic = jsontext(&perm, INPUT, S("/config/topic"));
     if (!topicword(topic)) {
-        static byte why[] = "setting.topic must be an ntfy topic: 1 to 64 letters, "
-                            "digits, - and _";
-        prospero_reply(why, sizeof(why)-1);
-        return 1;
+        return reply(S("setting.topic must be an ntfy topic: 1 to 64 letters, "
+                       "digits, - and _"), 1);
     }
-    conf.server    = clone(&perm, server);
-    conf.topic     = clone(&perm, topic);
-    conf.turns     = parsebool(jsontext(&a, in, S("/config/turns")), 1);
-    conf.subagents = parsebool(jsontext(&a, in, S("/config/subagents")), 0);
-
-    Str secrets = jsonraw(&a, in, S("/secrets"));
-    for (i32 i = 0;; i++) {
-        Arena t   = a;
-        Out   ptr = newout(&t, 16);
-        printbyte(&ptr, '/');
-        printi64(&ptr, i);
-        Str   name = jsontext(&t, secrets, outstr(&ptr));
-        if (!name.data) {
-            break;
-        }
-        conf.hastoken |= equals(name, S("token"));
-    }
+    conf.server    = server;
+    conf.topic     = topic;
+    conf.turns     = parsebool(jsontext(&perm, INPUT, S("/config/turns")), 1);
+    conf.subagents = parsebool(jsontext(&perm, INPUT, S("/config/subagents")), 0);
+    conf.hastoken  = hassecret(perm, S("token"));
     return 0;
 }
 
@@ -412,7 +184,7 @@ static void publish(Arena scratch, Str title, Str message, i32 priority, Str tag
 {
     Out u = newout(&scratch, conf.server.len + 2);
     print(&u, conf.server);
-    printbyte(&u, '/');
+    printu8(&u, '/');
 
     Out q = newout(&scratch, 512 + 6*u.len);
     print(&q, S("{\"method\": \"POST\", \"url\": "));
@@ -423,7 +195,7 @@ static void publish(Arena scratch, Str title, Str message, i32 priority, Str tag
     }
     print(&q, S("}, \"timeout\": "));
     printi64(&q, TIMEOUT_MS);
-    printbyte(&q, '}');
+    printu8(&q, '}');
 
     Out b = newout(&scratch, 256 + 6*(title.len + message.len + conf.topic.len));
     print(&b, S("{\"topic\": "));
@@ -438,7 +210,7 @@ static void publish(Arena scratch, Str title, Str message, i32 priority, Str tag
     printjson(&b, tag);
     print(&b, S("]}"));
 
-    i32 h = prospero_http_open(q.buf, (i32)q.len, b.buf, (i32)b.len);
+    i32 h = prospero_http_open(q.data, (i32)q.len, b.data, (i32)b.len);
     if (h == PROSPERO_EDENIED) {
         Out o = newout(&scratch, 256 + conf.server.len);
         print(&o, S("the request to "));
@@ -452,19 +224,15 @@ static void publish(Arena scratch, Str title, Str message, i32 priority, Str tag
         return;
     }
 
-    u8 *hbuf   = allocbytes(&scratch, HEAD_MAX);
-    i32 hlen   = prospero_http_head(h, hbuf, HEAD_MAX);
-    Str head   = {hbuf, hlen>0 && hlen<=HEAD_MAX ? hlen : 0};
-    Str status = jsonraw(&scratch, head, S("/status"));
+    Str status = jsonraw(&scratch, httphead(&scratch, h), S("/status"));
     if (!equals(status, S("200"))) {
         Out o = newout(&scratch, 64 + ERROR_MAX);
         print(&o, S("ntfy answered "));
         print(&o, status.len ? status : S("nothing"));
-        u8 *body = allocbytes(&scratch, ERROR_MAX);
-        i32 n    = status.len ? prospero_http_read(h, body, ERROR_MAX) : 0;
-        if (n > 0) {
+        Str body = status.len ? httpread(&scratch, h, ERROR_MAX) : status;
+        if (body.len) {
             print(&o, S(": "));
-            print(&o, cututf8((Str){body, n}, ERROR_MAX/2));
+            print(&o, cututf8(body, ERROR_MAX/2));
         }
         logstr(PROSPERO_WARN, outstr(&o));
     }
@@ -476,8 +244,8 @@ static void publish(Arena scratch, Str title, Str message, i32 priority, Str tag
 // it's made, and refused.
 static void onask(Arena scratch, Str rec, Str name)
 {
-    i64 ts       = parseint(jsonraw(&scratch, rec, S("/ts")));
-    i64 deadline = parseint(jsonraw(&scratch, rec, S("/deadline")));
+    i64 ts       = jsonint(scratch, rec, S("/ts"), 0);
+    i64 deadline = jsonint(scratch, rec, S("/deadline"), 0);
     if (deadline && deadline<=ts) {
         return;
     }
@@ -528,14 +296,12 @@ static void onturnend(Arena scratch, Str rec, Str name)
     publish(scratch, name, outstr(&m), 4, S("warning"));
 }
 
-static byte heap[1<<20];  // each call's scratch, from empty
-
 int prospero_on_record(int len)
 {
-    Arena scratch = {heap, heap+sizeof(heap)};
-    Str   in      = input(&scratch, len);
+    (void)len;  // read in place (INPUT)
+    Arena scratch = perm;
 
-    Str dropped = jsonraw(&scratch, in, S("/dropped"));
+    Str dropped = jsonraw(&scratch, INPUT, S("/dropped"));
     if (dropped.len && !equals(dropped, S("0"))) {
         Out o = newout(&scratch, 64);
         print(&o, S("records dropped, their notifications with them: "));
@@ -543,7 +309,7 @@ int prospero_on_record(int len)
         logstr(PROSPERO_WARN, outstr(&o));
     }
 
-    Str      rec = jsonraw(&scratch, in, S("/record"));
+    Str      rec = jsonraw(&scratch, INPUT, S("/record"));
     Str      ev  = jsontext(&scratch, rec, S("/ev"));
     Session *s   = session(jsontext(&scratch, rec, S("/sid")));
     if (!s) {

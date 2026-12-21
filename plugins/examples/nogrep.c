@@ -17,65 +17,12 @@
 // $ clang --target=wasm32 -O2 -nostdlib -Wl,--no-entry -I. -o nogrep.wasm nogrep.c
 //
 // This is free and unencumbered software released into the public domain.
-#include "../prospero.h"
-
-typedef unsigned char       u8;
-typedef int                 i32;
-typedef int                 b32;
-typedef char                byte;
-typedef __PTRDIFF_TYPE__    iz;
-typedef __SIZE_TYPE__       uz;
-
-#define new(a, n, t)    (t *)alloc(a, n, sizeof(t), _Alignof(t))
-#define S(s)            (Str){(u8 *)s, sizeof(s)-1}
+#include "../prospero_util.h"
 
 prospero_manifest("nogrep.json");
 
 
-// Memory
-
-typedef struct {
-    byte *beg;
-    byte *end;
-} Arena;
-
-static void *alloc(Arena *a, iz count, iz size, iz align)
-{
-    iz pad = -(uz)a->beg & (align - 1);
-    if (count >= (a->end - a->beg - pad)/size) {
-        __builtin_trap();  // out of memory: the call fails
-    }
-    byte *r = a->beg + pad;
-    a->beg += pad + count*size;
-    return __builtin_memset(r, 0, (uz)(count*size));
-}
-
-
-// Strings
-
-typedef struct {
-    u8 *data;
-    iz  len;
-} Str;
-
-static b32 equals(Str a, Str b)
-{
-    if (a.len != b.len) {
-        return 0;
-    }
-    for (iz i = 0; i < a.len; i++) {
-        if (a.data[i] != b.data[i]) {
-            return 0;
-        }
-    }
-    return 1;
-}
-
-static b32 endswith(Str s, Str suffix)
-{
-    return s.len>=suffix.len &&
-           equals((Str){s.data+s.len-suffix.len, suffix.len}, suffix);
-}
+// Paths
 
 static b32 windows;  // paths as Windows has them: '\\' a separator, any case
 
@@ -96,8 +43,8 @@ static b32 samepath(Str a, Str b)
         u8 x = a.data[i];
         u8 y = b.data[i];
         if (windows) {
-            x = x=='\\' ? '/' : x>='A' && x<='Z' ? (u8)(x + 32) : x;
-            y = y=='\\' ? '/' : y>='A' && y<='Z' ? (u8)(y + 32) : y;
+            x = x=='\\' ? '/' : lower(x);
+            y = y=='\\' ? '/' : lower(y);
         }
         if (x != y) {
             return 0;
@@ -106,53 +53,21 @@ static b32 samepath(Str a, Str b)
     return 1;
 }
 
-static Str clone(Arena *a, Str s)
-{
-    Str r = s;
-    r.data = new(a, s.len, u8);
-    if (r.len) __builtin_memcpy(r.data, s.data, (uz)r.len);
-    return r;
-}
-
-
-// Prospero
-
-// The string at JSON Pointer ptr in the handler's input, read where
-// Prospero holds it, null if there is none.
-static Str inputtext(Arena *a, Str ptr)
-{
-    Str r   = {};
-    i32 len = prospero_json_text(PROSPERO_INPUT, (char *)ptr.data,
-                                 (i32)ptr.len, 0, 0);
-    if (len < 0) {
-        return r;
-    }
-    r.data = new(a, len, u8);
-    r.len  = prospero_json_text(PROSPERO_INPUT, (char *)ptr.data,
-                                (i32)ptr.len, r.data, len);
-    return r;
-}
-
 
 // Policy
 
-static byte  permmem[1<<12];  // settings, for the life of the instance
-static byte  heap[1<<20];     // each call's scratch, from empty
-static Str   root;            // empty: every directory
+static Arena perm;  // settings, for the life of the instance
+static Str   root;  // empty: every directory
 static Str   hint;
-
-static Arena newscratch(void)
-{
-    Arena a = {heap, heap+sizeof(heap)};
-    return a;
-}
 
 static b32 separator(u8 c)
 {
     return c=='|' || c==';' || c=='&' || c=='(' || c==')' || c=='\n';
 }
 
-static b32 whitespace(u8 c)
+// A blank between words: unlike whitespace, not a newline, which ends
+// a command.
+static b32 blank(u8 c)
 {
     return c==' ' || c=='\t' || c=='\r';
 }
@@ -198,7 +113,7 @@ static b32 recursivegrep(Str cmd)
             piped  = pipe;
             first  = 1;
             continue;
-        } else if (whitespace(c)) {
+        } else if (blank(c)) {
             i++;
             continue;
         }
@@ -210,7 +125,7 @@ static b32 recursivegrep(Str cmd)
                 quote = c==quote ? 0 : quote;
             } else if (c=='\'' || c=='"') {
                 quote = c;
-            } else if (separator(c) || whitespace(c)) {
+            } else if (separator(c) || blank(c)) {
                 break;
             }
         }
@@ -219,7 +134,7 @@ static b32 recursivegrep(Str cmd)
         first = 0;
 
         if (lead && equals(word, S("cd"))) {
-            for (; i<cmd.len && whitespace(cmd.data[i]); i++) {}
+            for (; i<cmd.len && blank(cmd.data[i]); i++) {}
             u8 d = i<cmd.len ? cmd.data[i] : 0;
             b32 down = d && d!='/' && d!='~' && d!='.' && d!='$' &&
                        !separator(d);
@@ -241,21 +156,18 @@ static b32 recursivegrep(Str cmd)
 
 int prospero_init(int len)
 {
-    (void)len;  // read in place (PROSPERO_INPUT)
-    Arena perm    = {permmem, permmem+sizeof(permmem)};
-    Arena scratch = newscratch();
-    windows = equals(inputtext(&scratch, S("/os")), S("windows"));
-    root = clone(&perm, trimslash(inputtext(&scratch, S("/config/root"))));
-    hint = clone(&perm, inputtext(&scratch, S("/config/hint")));
+    (void)len;  // read in place (INPUT)
+    perm    = newarena();
+    windows = equals(jsontext(&perm, INPUT, S("/os")), S("windows"));
+    root    = trimslash(jsontext(&perm, INPUT, S("/config/root")));
+    hint    = jsontext(&perm, INPUT, S("/config/hint"));
     if (!hint.len) {
         hint = S("Not run: searching this whole tree takes too long. "
                  "Search a narrower directory, or use an index.");
     }
     if (root.len) {
-        Str msg = S("judging searches of ");
-        Str log = clone(&scratch, msg);
-        log.len += clone(&scratch, root).len;  // in place, at the front
-        prospero_log(PROSPERO_INFO, log.data, (i32)log.len);
+        Arena scratch = perm;
+        logstr(PROSPERO_INFO, concat(&scratch, S("judging searches of "), root));
     }
     return 0;
 }
@@ -263,24 +175,20 @@ int prospero_init(int len)
 int prospero_on_tool_call(int len)
 {
     (void)len;
-    Arena scratch = newscratch();
-    Str   name    = inputtext(&scratch, S("/name"));
-    Str   cwd     = trimslash(inputtext(&scratch, S("/cwd")));
+    Arena scratch = perm;
+    Str   name    = jsontext(&scratch, INPUT, S("/name"));
+    Str   cwd     = trimslash(jsontext(&scratch, INPUT, S("/cwd")));
     if (root.len && !samepath(cwd, root)) {
         return PROSPERO_PASS;  // in a subtree, where searching is fine
     }
 
     b32 refuse = 0;
     if (equals(name, S("shell"))) {
-        refuse = recursivegrep(inputtext(&scratch, S("/input/command")));
+        refuse = recursivegrep(jsontext(&scratch, INPUT, S("/input/command")));
     } else if (equals(name, S("grep"))) {
-        Str path = trimslash(inputtext(&scratch, S("/input/path")));
+        Str path = trimslash(jsontext(&scratch, INPUT, S("/input/path")));
         refuse = !path.len || equals(path, S(".")) ||
                  (root.len && samepath(path, root));
     }
-    if (!refuse) {
-        return PROSPERO_PASS;
-    }
-    prospero_reply(hint.data, (i32)hint.len);
-    return PROSPERO_DENY;
+    return refuse ? reply(hint, PROSPERO_DENY) : PROSPERO_PASS;
 }

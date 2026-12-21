@@ -28,17 +28,7 @@
 // $ clang --target=wasm32 -O2 -nostdlib -Wl,--no-entry -o watch.wasm watch.c
 //
 // This is free and unencumbered software released into the public domain.
-#include "../prospero.h"
-
-typedef unsigned char       u8;
-typedef int                 i32;
-typedef long long           i64;
-typedef int                 b32;
-typedef __PTRDIFF_TYPE__    iz;
-typedef __SIZE_TYPE__       uz;
-
-#define countof(a)      (iz)(sizeof(a) / sizeof(*(a)))
-#define S(s)            (Str){(u8 *)s, sizeof(s)-1}
+#include "../prospero_util.h"
 
 prospero_manifest("watch.json");
 
@@ -61,33 +51,10 @@ enum {
 };
 
 
-// Strings and output
-
-typedef struct {
-    u8 *data;
-    iz  len;
-} Str;
-
-static b32 equals(Str a, Str b)
-{
-    if (a.len != b.len) {
-        return 0;
-    }
-    for (iz i = 0; i < a.len; i++) {
-        if (a.data[i] != b.data[i]) {
-            return 0;
-        }
-    }
-    return 1;
-}
-
-static u8 lower(u8 c)
-{
-    return c>='A' && c<='Z' ? c + ('a' - 'A') : c;
-}
+// Strings
 
 // Whether s contains pat, with ASCII letters in either case if icase.
-static b32 contains(Str s, Str pat, b32 icase)
+static b32 matches(Str s, Str pat, b32 icase)
 {
     for (iz i = 0; i+pat.len <= s.len; i++) {
         iz k = 0;
@@ -105,133 +72,8 @@ static b32 contains(Str s, Str pat, b32 icase)
     return 0;
 }
 
-// s cut to at most max bytes, at a UTF-8 boundary.
-static Str cututf8(Str s, iz max)
-{
-    if (s.len > max) {
-        s.len = max;
-        for (; s.len && (s.data[s.len]&0xc0)==0x80; s.len--) {}
-    }
-    return s;
-}
-
-// A decimal integer from JSON text, or -1 if it is not one.
-static i64 parseint(Str s)
-{
-    i64 r = 0;
-    if (!s.len || s.len>18) {
-        return -1;
-    }
-    for (iz i = 0; i < s.len; i++) {
-        if (s.data[i]<'0' || s.data[i]>'9') {
-            return -1;
-        }
-        r = r*10 + (s.data[i] - '0');
-    }
-    return r;
-}
-
-typedef struct {
-    u8 *buf;
-    iz  len;
-    iz  cap;
-    b32 err;  // ran out of room
-} Out;
-
-static void print(Out *o, Str s)
-{
-    if (o->err || s.len>o->cap-o->len) {
-        o->err = 1;
-        return;
-    }
-    if (s.len) __builtin_memcpy(o->buf+o->len, s.data, (uz)s.len);
-    o->len += s.len;
-}
-
-static void printi64(Out *o, i64 x)
-{
-    u8  tmp[24];
-    u8 *end = tmp + sizeof(tmp);
-    u8 *beg = end;
-    i64 t   = x<0 ? x : -x;  // negative, to reach the minimum
-    do {
-        *--beg = (u8)('0' - t%10);
-    } while (t /= 10);
-    if (x < 0) {
-        *--beg = '-';
-    }
-    Str s = {beg, end-beg};
-    print(o, s);
-}
-
-static Str outstr(Out *o)
-{
-    Str r = {o->buf, o->len};
-    return r;
-}
-
-static void logstr(i32 level, Str s)
-{
-    prospero_log(level, s.data, (i32)s.len);
-}
-
-
-// JSON, from the handler's input or a document of the plugin's
-
-// prospero_json_text's result for ptr, in doc, or the input if doc is
-// null: the string's length, though it is copied only if it fits.
-static i32 jtext(Str doc, Str ptr, u8 *dst, i32 cap)
-{
-    return doc.data
-        ? prospero_json_text(doc.data, (i32)doc.len, (char *)ptr.data, (i32)ptr.len, dst, cap)
-        : prospero_json_text(PROSPERO_INPUT, (char *)ptr.data, (i32)ptr.len, dst, cap);
-}
-
-// The string at ptr, copied to dst (cap bytes): its length, or -1 if
-// none fits there.
-static i32 text(Str doc, Str ptr, u8 *dst, i32 cap)
-{
-    i32 n = jtext(doc, ptr, dst, cap);
-    return n>=0 && n<=cap ? n : -1;
-}
-
-// The JSON text of the value at ptr, as text does it.
-static i32 raw(Str doc, Str ptr, u8 *dst, i32 cap)
-{
-    i32 n = doc.data
-        ? prospero_json_raw(doc.data, (i32)doc.len, (char *)ptr.data, (i32)ptr.len, dst, cap)
-        : prospero_json_raw(PROSPERO_INPUT, (char *)ptr.data, (i32)ptr.len, dst, cap);
-    return n>=0 && n<=cap ? n : -1;
-}
-
-// The integer at ptr, or -1.
-static i64 rawint(Str doc, Str ptr)
-{
-    u8  b[24];
-    i32 n = raw(doc, ptr, b, (i32)sizeof(b));
-    Str s = {b, n<0 ? 0 : n};
-    return parseint(s);
-}
-
-static b32 rawtrue(Str doc, Str ptr)
-{
-    u8  b[8];
-    i32 n = raw(doc, ptr, b, (i32)sizeof(b));
-    Str s = {b, n<0 ? 0 : n};
-    return equals(s, S("true"));
-}
-
-// "/patterns/I" in ptr's room.
-static Str patternptr(u8 *room, Str prefix, i32 i)
-{
-    Out o = {room, 0, 64, 0};
-    print(&o, prefix);
-    printi64(&o, i);
-    return outstr(&o);
-}
-
-// A call's patterns, from prefix ("/patterns/") on: their count, else
-// a negative count to say why not (PAT_*).
+// A call's patterns, the array at ptr: their count, else a negative
+// count to say why not (PAT_*).
 enum {
     PAT_NONE  = -1,  // none given
     PAT_MANY  = -2,  // more than PATTERNS_MAX
@@ -245,27 +87,26 @@ typedef struct {
     i32 len;
 } Pattern;
 
-static i32 patterns(Str doc, Str prefix, Pattern *pats)
+static i32 patterns(Arena scratch, Str doc, Str ptr, Pattern *pats)
 {
     i32 n = 0;
     for (;; n++) {
-        u8  room[64];
-        Str ptr = patternptr(room, prefix, n);
-        u8  tmp[PATTERN_MAX];
-        i32 len = jtext(doc, ptr, tmp, PATTERN_MAX);
-        if (len == PROSPERO_ENOTFOUND) {
+        Arena tmp = scratch;
+        Str   at  = jsonelem(&tmp, ptr, n);
+        Str   pat = jsontext(&tmp, doc, at);
+        if (!pat.data && !jsonraw(&tmp, doc, at).data) {
             break;
         } else if (n == PATTERNS_MAX) {
             return PAT_MANY;
-        } else if (len < 0) {
+        } else if (!pat.data) {
             return PAT_TYPE;
-        } else if (len > PATTERN_MAX) {
+        } else if (pat.len > PATTERN_MAX) {
             return PAT_LONG;
-        } else if (!len) {
+        } else if (!pat.len) {
             return PAT_EMPTY;
         }
-        __builtin_memcpy(pats[n].data, tmp, (uz)len);
-        pats[n].len = len;
+        __builtin_memcpy(pats[n].data, pat.data, (uz)pat.len);
+        pats[n].len = (i32)pat.len;
     }
     return n ? n : PAT_NONE;
 }
@@ -324,8 +165,8 @@ static Session sessions[SESSIONS_MAX];
 static Ended   ended[ENDED_MAX];
 static i32     nended;
 static i64     nrecords;
-static u8      myname[64];  // as Prospero names it, in notices' records
-static i32     mynamelen;
+static Arena   perm;    // for the life of the instance
+static Str     myname;  // as Prospero names it, in notices' records
 static u8      chunk[READ_CHUNK];
 
 static Str sidof(u8 *sid, i32 len)
@@ -422,7 +263,7 @@ static void endline(Watch *w, i64 next)
     b32 match = 0;
     for (i32 k = 0; k<w->npats && !match; k++) {
         Str pat = {w->pats[k].data, w->pats[k].len};
-        match = contains(line, pat, w->icase);
+        match = matches(line, pat, w->icase);
     }
     if (!match) {
         return;
@@ -510,15 +351,14 @@ static void tell(Out *o, Watch *w)
 // Tell session sid what its watches have found, in one notice, unless
 // one waits unread: then it is gathered for the next. A watch that is
 // over goes once told, or at once with nothing to tell.
-static void flush(Str sid)
+static void flush(Arena scratch, Str sid)
 {
     Session *s = session(sid);
     if (!s || s->waiting) {
         return;
     }
-    static u8 buf[NOTICE_MAX];
-    static u8 part[NOTICE_MAX];
-    Out o = {buf, 0, NOTICE_MAX, 0};
+    Out o    = newout(&scratch, NOTICE_MAX);
+    Out part = newout(&scratch, NOTICE_MAX);
     b32 told[WATCHES_MAX] = {0};
     for (i32 i = 0; i < WATCHES_MAX; i++) {
         Watch *w = watches + i;
@@ -528,7 +368,7 @@ static void flush(Str sid)
             w->used = !w->ended && !w->hit;  // over, with nothing to tell
             continue;
         }
-        Out p = {part, 0, NOTICE_MAX, 0};
+        Out p = part;
         print(&p, o.len ? S("\n") : S(""));
         tell(&p, w);
         print(&o, outstr(&p));
@@ -542,7 +382,7 @@ static void flush(Str sid)
     if (!o.len) {
         return;
     }
-    i32 r = prospero_notify((char *)sid.data, (i32)sid.len, o.buf, (i32)o.len,
+    i32 r = prospero_notify((char *)sid.data, (i32)sid.len, o.data, (i32)o.len,
                             PROSPERO_WAKE);
     if (r == PROSPERO_ENOTFOUND || r == PROSPERO_EDENIED) {
         // Nobody to tell: the session's watches go
@@ -570,16 +410,16 @@ static void flush(Str sid)
 // The calls, as their records tell them
 
 // A watch call ended well: its watch begun, or stopped.
-static void apply(Call *c)
+static void apply(Arena scratch, Call *c)
 {
     Str sid  = sidof(c->sid, c->sidlen);
     Str args = {c->args, c->argslen};
-    i64 job  = rawint(args, S("/job"));
+    i64 job  = jsonint(scratch, args, S("/job"), -1);
     if (job <= 0) {
         return;
     }
     Watch *w = findwatch(sid, job);
-    if (rawtrue(args, S("/stop"))) {
+    if (jsonbool(scratch, args, S("/stop"), 0)) {
         if (w) {
             w->used = 0;
         }
@@ -595,7 +435,7 @@ static void apply(Call *c)
         return;
     }
     __builtin_memset(w, 0, sizeof(*w));
-    w->npats = patterns(args, S("/patterns/"), w->pats);
+    w->npats = patterns(scratch, args, S("/patterns"), w->pats);
     if (w->npats <= 0) {
         return;  // the worker refused it, so the call didn't end well
     }
@@ -603,12 +443,12 @@ static void apply(Call *c)
     __builtin_memcpy(w->sid, sid.data, (uz)sid.len);
     w->sidlen = (i32)sid.len;
     w->job    = job;
-    w->icase  = rawtrue(args, S("/ignore_case"));
-    w->once   = rawtrue(args, S("/once"));
+    w->icase  = jsonbool(scratch, args, S("/ignore_case"), 0);
+    w->once   = jsonbool(scratch, args, S("/once"), 0);
     b32 over  = hasended(sid, job);
     scan(w, over);
     w->ended |= over;
-    flush(sid);
+    flush(scratch, sid);
 }
 
 static Call *findcall(Str sid, Str call)
@@ -625,18 +465,30 @@ static Call *findcall(Str sid, Str call)
 
 int prospero_init(int len)
 {
-    (void)len;
-    i32 n = text((Str){0}, S("/plugin"), myname, (i32)sizeof(myname));
-    mynamelen = n<0 ? 0 : n;
+    (void)len;  // read in place (INPUT)
+    perm   = newarena();
+    myname = jsontext(&perm, INPUT, S("/plugin"));
     return 0;
+}
+
+// Copy the string at ptr in the input to dst, cap bytes: its length, or
+// 0 if it isn't there or doesn't fit.
+static i32 inputto(Arena scratch, Str ptr, u8 *dst, i32 cap)
+{
+    Str s = jsontext(&scratch, INPUT, ptr);
+    if (s.len > cap) {
+        return 0;
+    }
+    if (s.len) __builtin_memcpy(dst, s.data, (uz)s.len);
+    return (i32)s.len;
 }
 
 int prospero_on_record(int len)
 {
-    (void)len;
-    Str none = {0};
+    (void)len;  // read in place (INPUT)
+    Arena scratch = perm;
     nrecords++;
-    if (rawint(none, S("/dropped")) > 0) {
+    if (jsonint(scratch, INPUT, S("/dropped"), 0) > 0) {
         // A notice's record may be among those dropped: none is taken
         // to wait, rather than one forever
         for (i32 i = 0; i < SESSIONS_MAX; i++) {
@@ -644,20 +496,14 @@ int prospero_on_record(int len)
         }
     }
 
-    u8  evb[32], sidb[SID_MAX], callb[CALL_MAX];
-    i32 evn  = text(none, S("/record/ev"), evb, (i32)sizeof(evb));
-    i32 sidn = text(none, S("/record/sid"), sidb, (i32)sizeof(sidb));
-    if (evn<0 || sidn<=0) {
+    Str ev  = jsontext(&scratch, INPUT, S("/record/ev"));
+    Str sid = jsontext(&scratch, INPUT, S("/record/sid"));
+    if (!sid.len || sid.len>SID_MAX) {
         return 0;
     }
-    Str ev  = {evb, evn};
-    Str sid = {sidb, sidn};
 
     if (equals(ev, S("tool.start"))) {
-        u8  name[16];
-        i32 n = text(none, S("/record/name"), name, (i32)sizeof(name));
-        Str nm = {name, n<0 ? 0 : n};
-        if (!equals(nm, S("watch"))) {
+        if (!equals(jsontext(&scratch, INPUT, S("/record/name")), S("watch"))) {
             return 0;
         }
         Call *c = 0;
@@ -665,29 +511,25 @@ int prospero_on_record(int len)
             c = calls[i].used ? 0 : calls+i;
         }
         c = c ? c : calls;  // all taken: one long gone, surely
-        c->calllen = text(none, S("/record/call"), c->call, CALL_MAX);
-        c->argslen = text(none, S("/record/args"), c->args, ARGS_MAX);
+        c->calllen = inputto(scratch, S("/record/call"), c->call, CALL_MAX);
+        c->argslen = inputto(scratch, S("/record/args"), c->args, ARGS_MAX);
         c->used    = c->calllen>0 && c->argslen>0;
         __builtin_memcpy(c->sid, sid.data, (uz)sid.len);
         c->sidlen = (i32)sid.len;
 
     } else if (equals(ev, S("tool.end"))) {
-        i32 n = text(none, S("/record/call"), callb, (i32)sizeof(callb));
-        Str call = {callb, n<0 ? 0 : n};
-        Call *c = n>0 ? findcall(sid, call) : 0;
+        Str   call = jsontext(&scratch, INPUT, S("/record/call"));
+        Call *c    = call.len ? findcall(sid, call) : 0;
         if (c) {
-            u8  st[16];
-            i32 k = text(none, S("/record/status"), st, (i32)sizeof(st));
-            Str status = {st, k<0 ? 0 : k};
             c->used = 0;
-            if (equals(status, S("ok"))) {
-                apply(c);
+            if (equals(jsontext(&scratch, INPUT, S("/record/status")), S("ok"))) {
+                apply(scratch, c);
             }
         }
 
     } else if (equals(ev, S("job.out")) || equals(ev, S("job.end"))) {
         b32 end = equals(ev, S("job.end"));
-        i64 job = rawint(none, S("/record/job"));
+        i64 job = jsonint(scratch, INPUT, S("/record/job"), -1);
         if (end) {
             markended(sid, job);
         }
@@ -695,17 +537,15 @@ int prospero_on_record(int len)
         if (w) {
             scan(w, end);
             w->ended |= end;
-            flush(sid);
+            flush(scratch, sid);
         }
 
     } else if (equals(ev, S("notice"))) {
-        u8  who[64];
-        i32 n = text(none, S("/record/plugin"), who, (i32)sizeof(who));
-        Str from = {who, n<0 ? 0 : n};
-        Session *s = n>0 && equals(from, sidof(myname, mynamelen)) ? session(sid) : 0;
+        Str      from = jsontext(&scratch, INPUT, S("/record/plugin"));
+        Session *s    = from.len && equals(from, myname) ? session(sid) : 0;
         if (s && s->waiting) {
             s->waiting--;
-            flush(sid);
+            flush(scratch, sid);
         }
     }
     return 0;
@@ -715,28 +555,20 @@ int prospero_on_record(int len)
 // The tool: the call checked and answered here, in a worker; the main
 // instance does the watching
 
-static int reply(Str s, int code)
-{
-    prospero_reply(s.data, (i32)s.len);
-    return code;
-}
-
 int prospero_tool(int len)
 {
-    (void)len;
-    static u8 buf[1 << 12];
-    Out o    = {buf, 0, sizeof(buf), 0};
-    Str none = {0};
-    u8  sidb[SID_MAX];
-    i32 sidn = text(none, S("/sid"), sidb, (i32)sizeof(sidb));
-    i64 job  = rawint(none, S("/input/job"));
-    if (sidn <= 0) {
+    (void)len;  // read in place (INPUT)
+    Arena scratch = perm;
+    Out   o       = newout(&scratch, 1<<12);
+    Str   sid     = jsontext(&scratch, INPUT, S("/sid"));
+    i64   job     = jsonint(scratch, INPUT, S("/input/job"), -1);
+    if (!sid.len) {
         return reply(S("watch: no session to watch for"), 1);
     } else if (job <= 0) {
         return reply(S("Give job, the background job's number."), 1);
     }
     u8  probe[1];
-    i32 r = prospero_job_read((char *)sidb, sidn, job, 0, probe, 0);
+    i32 r = prospero_job_read((char *)sid.data, (i32)sid.len, job, 0, probe, 0);
     if (r == PROSPERO_ENOTFOUND) {
         print(&o, S("There is no background job "));
         printi64(&o, job);
@@ -745,15 +577,15 @@ int prospero_tool(int len)
     } else if (r < 0) {
         return reply(S("watch: couldn't read the job's output"), 1);
     }
-    if (rawtrue(none, S("/input/stop"))) {
+    if (jsonbool(scratch, INPUT, S("/input/stop"), 0)) {
         print(&o, S("Job "));
         printi64(&o, job);
         print(&o, S(" is no longer watched."));
         return reply(outstr(&o), 0);
     }
 
-    static Pattern pats[PATTERNS_MAX];
-    i32 n = patterns(none, S("/input/patterns/"), pats);
+    Pattern *pats = new(&scratch, PATTERNS_MAX, Pattern);
+    i32      n    = patterns(scratch, INPUT, S("/input/patterns"), pats);
     switch (n) {
     case PAT_NONE:
         return reply(S("Give patterns: the strings a line may contain."), 1);
@@ -775,9 +607,9 @@ int prospero_tool(int len)
         print(&o, pat);
         print(&o, S("\""));
     }
-    print(&o, rawtrue(none, S("/input/ignore_case")) ? S(", in either case") : S(""));
+    print(&o, jsonbool(scratch, INPUT, S("/input/ignore_case"), 0) ? S(", in either case") : S(""));
     print(&o, S(", its output so far included. "));
-    print(&o, rawtrue(none, S("/input/once")) ? S("At the first match") : S("When lines match"));
+    print(&o, jsonbool(scratch, INPUT, S("/input/once"), 0) ? S("At the first match") : S("When lines match"));
     print(&o, S(", you get a notice listing them, which starts a new turn if yours "
                 "has ended: if there is nothing else to do, end your turn now."));
     return reply(outstr(&o), 0);
