@@ -21,11 +21,8 @@
 prospero_manifest("github.json");
 
 enum {
-    COMMENTS_MAX = 30,        // comments shown, one page of GitHub's
-    DOC_MAX      = 4 << 20,   // a response's bytes
-    ERROR_MAX    = 1 << 14,   // and an error response's
-    TEXT_MAX     = 8 << 10,   // a description's or comment's bytes shown
-    OUT_MAX      = 1 << 20,   // the result's bytes
+    COMMENTS_PAGE = 30,       // comments shown, one page of GitHub's
+    TEXT_CUT      = 8 << 10,  // a description's or comment's bytes shown
 };
 
 
@@ -48,10 +45,10 @@ static b32 repoword(Str s)
     return 1;
 }
 
-// A text for the model, at most TEXT_MAX bytes of it, saying so if cut.
+// A text for the model, at most TEXT_CUT bytes of it, saying so if cut.
 static void printtext(Out *o, Str s)
 {
-    Str head = cututf8(s, TEXT_MAX);
+    Str head = cututf8(s, TEXT_CUT);
     print(o, head);
     if (head.len < s.len) {
         print(o, S("\n[cut: "));
@@ -63,7 +60,7 @@ static void printtext(Out *o, Str s)
 // "/I/FIELD", a JSON Pointer to a field of an array's element.
 static Str elemfield(Arena *a, i64 i, Str field)
 {
-    Out o = newout(a, 32 + field.len);
+    Out o = newout(a);
     printu8(&o, '/');
     printi64(&o, i);
     printu8(&o, '/');
@@ -91,14 +88,13 @@ typedef struct {
     Str why;     // why there's none
 } Response;
 
-// GET url of GitHub's API, its body read whole: up to max bytes of it
-// for a status of 200, ERROR_MAX of an error's. A redirect within the
+// GET url of GitHub's API, its body read whole. A redirect within the
 // API, as for a renamed repository, is followed once.
-static Response get(Arena *a, Str url, iz max)
+static Response get(Arena *a, Str url)
 {
     Response r = {};
     for (i32 hop = 0;; hop++) {
-        Out q = newout(a, 512 + 6*url.len);
+        Out q = newout(a);
         print(&q, S("{\"url\": "));
         printjson(&q, url);
         print(&q, S(", \"headers\": {\"accept\": \"application/vnd.github+json\", "
@@ -136,15 +132,10 @@ static Response get(Arena *a, Str url, iz max)
             continue;
         }
 
-        iz  cap  = r.status==200 ? max : ERROR_MAX;
-        Str body = httpread(a, h, cap+1);
+        r.doc = httpread(a, h);
         prospero_http_close(h);
-        if (!body.data) {
-            r.why = S("GitHub's response was cut off");
-        } else if (body.len>cap && r.status==200) {
-            r.why = S("GitHub's response is too long");
-        } else {
-            r.doc = takehead(body, cap);  // an error's message is at its start
+        if (!r.doc.data) {
+            r.why = S("GitHub's response didn't come whole");
         }
         return r;
     }
@@ -156,7 +147,7 @@ static Str failure(Arena *a, Response *r)
     if (r->why.len) {
         return r->why;
     }
-    Out o = newout(a, 1024);
+    Out o = newout(a);
     print(&o, S("GitHub answered "));
     printi64(&o, r->status);
     Str msg = cututf8(jsontext(a, r->doc, S("/message")), 512);
@@ -169,7 +160,8 @@ static Str failure(Arena *a, Response *r)
 
 // The issue or pull request, then its comments, each document taken
 // apart from small pieces of it, since a lookup costs fuel by the size
-// of the document it looks in.
+// of the document it looks in. Everything goes in scratch, with no
+// copy of it to free a document once shown, as the result grows there.
 static i32 issue(Arena scratch)
 {
     Str repo = jsontext(&scratch, INPUT, S("/input/repo"));
@@ -183,31 +175,30 @@ static i32 issue(Arena scratch)
         return reply(S("number must be an issue's or pull request's number"), 1);
     }
 
-    Out o = newout(&scratch, OUT_MAX);  // the result, below the rest
-    Out u = newout(&scratch, 512);
+    Out o = newout(&scratch);
+    Out u = newout(&scratch);
     print(&u, S("https://api.github.com/repos/"));
     print(&u, repo);
     print(&u, S("/issues/"));
     printi64(&u, num);
     Str url = outstr(&u);
 
-    Arena    tmp = scratch;  // the issue, let go once shown
-    Response r   = get(&tmp, url, DOC_MAX);
+    Response r = get(&scratch, url);
     if (r.status != 200) {
-        return reply(failure(&tmp, &r), 1);
+        return reply(failure(&scratch, &r), 1);
     }
     Str doc     = r.doc;
-    Str title   = jsontext(&tmp, doc, S("/title"));
-    Str state   = jsontext(&tmp, doc, S("/state"));
-    Str reason  = jsontext(&tmp, doc, S("/state_reason"));
-    Str author  = jsontext(&tmp, doc, S("/user/login"));
-    Str created = takehead(jsontext(&tmp, doc, S("/created_at")), 10);
-    Str link    = jsontext(&tmp, doc, S("/html_url"));
-    Str text    = jsontext(&tmp, doc, S("/body"));
-    Str labels  = jsonraw(&tmp, doc, S("/labels"));
-    Str pull    = jsonraw(&tmp, doc, S("/pull_request"));
-    Str merged  = pull.data ? jsontext(&tmp, pull, S("/merged_at")) : pull;
-    i64 count   = jsonint(tmp, doc, S("/comments"), 0);
+    Str title   = jsontext(&scratch, doc, S("/title"));
+    Str state   = jsontext(&scratch, doc, S("/state"));
+    Str reason  = jsontext(&scratch, doc, S("/state_reason"));
+    Str author  = jsontext(&scratch, doc, S("/user/login"));
+    Str created = takehead(jsontext(&scratch, doc, S("/created_at")), 10);
+    Str link    = jsontext(&scratch, doc, S("/html_url"));
+    Str text    = jsontext(&scratch, doc, S("/body"));
+    Str labels  = jsonraw(&scratch, doc, S("/labels"));
+    Str pull    = jsonraw(&scratch, doc, S("/pull_request"));
+    Str merged  = pull.data ? jsontext(&scratch, pull, S("/merged_at")) : pull;
+    i64 count   = jsonint(scratch, doc, S("/comments"), 0);
 
     print(&o, repo);
     printu8(&o, '#');
@@ -233,8 +224,7 @@ static i32 issue(Arena scratch)
         print(&o, created);
     }
     for (i32 i = 0;; i++) {
-        Arena t     = tmp;
-        Str   label = jsontext(&t, labels, elemfield(&t, i, S("name")));
+        Str   label = jsontext(&scratch, labels, elemfield(&scratch, i, S("name")));
         if (!label.data) {
             break;
         }
@@ -255,32 +245,30 @@ static i32 issue(Arena scratch)
         printi64(&o, count);
         print(&o, count==1 ? S(" comment, not shown.") : S(" comments, not shown."));
     } else {
-        tmp = scratch;
-        Out c = newout(&tmp, 512);
+        Out c = newout(&scratch);
         print(&c, url);
         print(&c, S("/comments?per_page=30"));
-        Response k = get(&tmp, outstr(&c), DOC_MAX);
+        Response k = get(&scratch, outstr(&c));
         if (k.status != 200) {
             print(&o, S("\n\nIts comments didn't come: "));
-            print(&o, failure(&tmp, &k));
+            print(&o, failure(&scratch, &k));
         } else {
             print(&o, S("\n\n--- "));
             printi64(&o, count);
             print(&o, count==1 ? S(" comment") : S(" comments"));
-            if (count > COMMENTS_MAX) {
+            if (count > COMMENTS_PAGE) {
                 print(&o, S(", the first "));
-                printi64(&o, COMMENTS_MAX);
+                printi64(&o, COMMENTS_PAGE);
             }
             print(&o, S(" ---"));
-            for (i32 i = 0; i < COMMENTS_MAX; i++) {
-                Arena t    = tmp;
-                Str   one  = jsonraw(&t, k.doc, jsonelem(&t, S(""), i));
+            for (i32 i = 0; i < COMMENTS_PAGE; i++) {
+                Str   one  = jsonraw(&scratch, k.doc, jsonelem(&scratch, S(""), i));
                 if (!one.data) {
                     break;
                 }
-                Str   who  = jsontext(&t, one, S("/user/login"));
-                Str   when = takehead(jsontext(&t, one, S("/created_at")), 10);
-                Str   body = jsontext(&t, one, S("/body"));
+                Str   who  = jsontext(&scratch, one, S("/user/login"));
+                Str   when = takehead(jsontext(&scratch, one, S("/created_at")), 10);
+                Str   body = jsontext(&scratch, one, S("/body"));
                 print(&o, S("\n\n"));
                 print(&o, who.len ? who : S("(unknown)"));
                 if (when.len) {
@@ -292,7 +280,7 @@ static i32 issue(Arena scratch)
             }
         }
     }
-    return replybody(outstr(&o), 0);  // all that fit, if not all
+    return replybody(outstr(&o), 0);
 }
 
 int prospero_tool(int len)

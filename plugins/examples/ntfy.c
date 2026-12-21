@@ -33,12 +33,10 @@
 prospero_manifest("ntfy.json");
 
 enum {
-    SESSIONS_MAX = 256,       // sessions remembered, the least recent forgotten
-    SID_MAX      = 64,        // a session id's bytes
-    NAME_MAX     = 120,       // a session's name's bytes, as shown
-    DETAIL_MAX   = 400,       // an ask's detail's bytes, as shown
-    ERROR_MAX    = 1 << 10,   // an error response's bytes logged
-    TIMEOUT_MS   = 10000,     // a notification's request
+    NAME_CUT   = 120,     // a session's name's bytes, as shown
+    DETAIL_CUT = 400,     // an ask's detail's bytes, as shown
+    ERROR_CUT  = 512,     // an error response's bytes logged
+    TIMEOUT_MS = 10000,   // a notification's request
 };
 
 
@@ -129,49 +127,34 @@ int prospero_init(int len)
 }
 
 
-// Sessions, as their records describe them
+// Sessions, as their records describe them, remembered for the life of
+// the instance
 
-typedef struct {
-    u8  sid[SID_MAX];
-    i32 sidlen;
-    u8  name[NAME_MAX];
-    i32 namelen;
-    b32 sub;    // a subagent's
-    i64 used;   // when its last record came, in records
-} Session;
+typedef struct Session Session;
+struct Session {
+    Session *child[4];
+    Str      sid;
+    Str      name;
+    b32      sub;   // a subagent's
+};
 
-static Session sessions[SESSIONS_MAX];
-static i64     nrecords;
+static Session *sessions;
 
-// The session sid, made if new (forgetting the one whose last record is
-// the oldest), or null if its id is too long to keep.
-static Session *session(Str sid)
+// The session sid, made in a if new and a isn't null.
+static Session *session(Str sid, Arena *a)
 {
-    if (!sid.len || sid.len>SID_MAX) {
-        return 0;
-    }
-    Session *s = sessions;
-    for (i32 i = 0; i < SESSIONS_MAX; i++) {
-        Session *c = sessions + i;
-        if (c->sidlen && equals((Str){c->sid, c->sidlen}, sid)) {
-            c->used = ++nrecords;
-            return c;
-        } else if (c->used < s->used) {
-            s = c;  // free, or the least recent so far
+    Session **m = &sessions;
+    for (u64 h = hash64(sid); *m; h <<= 2) {
+        if (equals(sid, (*m)->sid)) {
+            return *m;
         }
+        m = &(*m)->child[h>>62];
     }
-    __builtin_memset(s, 0, sizeof(*s));
-    s->used = ++nrecords;
-    __builtin_memcpy(s->sid, sid.data, (uz)sid.len);
-    s->sidlen = (i32)sid.len;
-    return s;
-}
-
-static void setname(Session *s, Str name)
-{
-    name = cututf8(name, NAME_MAX);
-    if (name.len) __builtin_memcpy(s->name, name.data, (uz)name.len);
-    s->namelen = (i32)name.len;
+    if (a) {
+        *m = new(a, 1, Session);
+        (*m)->sid = sid;
+    }
+    return *m;
 }
 
 
@@ -182,11 +165,11 @@ static void setname(Session *s, Str name)
 // to tell.
 static void publish(Arena scratch, Str title, Str message, i32 priority, Str tag)
 {
-    Out u = newout(&scratch, conf.server.len + 2);
+    Out u = newout(&scratch);
     print(&u, conf.server);
     printu8(&u, '/');
 
-    Out q = newout(&scratch, 512 + 6*u.len);
+    Out q = newout(&scratch);
     print(&q, S("{\"method\": \"POST\", \"url\": "));
     printjson(&q, outstr(&u));
     print(&q, S(", \"headers\": {\"content-type\": \"application/json\""));
@@ -197,11 +180,11 @@ static void publish(Arena scratch, Str title, Str message, i32 priority, Str tag
     printi64(&q, TIMEOUT_MS);
     printu8(&q, '}');
 
-    Out b = newout(&scratch, 256 + 6*(title.len + message.len + conf.topic.len));
+    Out b = newout(&scratch);
     print(&b, S("{\"topic\": "));
     printjson(&b, conf.topic);
     print(&b, S(", \"title\": "));
-    printjson(&b, title);
+    printjson(&b, cututf8(title, NAME_CUT));
     print(&b, S(", \"message\": "));
     printjson(&b, message);
     print(&b, S(", \"priority\": "));
@@ -212,7 +195,7 @@ static void publish(Arena scratch, Str title, Str message, i32 priority, Str tag
 
     i32 h = prospero_http_open(q.data, (i32)q.len, b.data, (i32)b.len);
     if (h == PROSPERO_EDENIED) {
-        Out o = newout(&scratch, 256 + conf.server.len);
+        Out o = newout(&scratch);
         print(&o, S("the request to "));
         print(&o, conf.server);
         print(&o, S(" was refused: grant its host in hosts, in this plugin's "
@@ -226,13 +209,13 @@ static void publish(Arena scratch, Str title, Str message, i32 priority, Str tag
 
     Str status = jsonraw(&scratch, httphead(&scratch, h), S("/status"));
     if (!equals(status, S("200"))) {
-        Out o = newout(&scratch, 64 + ERROR_MAX);
+        Out o = newout(&scratch);
         print(&o, S("ntfy answered "));
         print(&o, status.len ? status : S("nothing"));
-        Str body = status.len ? httpread(&scratch, h, ERROR_MAX) : status;
+        Str body = status.len ? httpread(&scratch, h) : status;
         if (body.len) {
             print(&o, S(": "));
-            print(&o, cututf8(body, ERROR_MAX/2));
+            print(&o, cututf8(body, ERROR_CUT));
         }
         logstr(PROSPERO_WARN, outstr(&o));
     }
@@ -264,11 +247,11 @@ static void onask(Arena scratch, Str rec, Str name)
         what = S("Has a question for you");
         tag  = S("question");
     }
-    Out m = newout(&scratch, 256 + DETAIL_MAX);
+    Out m = newout(&scratch);
     print(&m, what);
     if (detail.len || tool.len) {
         print(&m, S(": "));
-        printcut(&m, detail.len ? detail : tool, DETAIL_MAX);
+        printcut(&m, detail.len ? detail : tool, DETAIL_CUT);
     }
     publish(scratch, name, outstr(&m), 4, tag);
 }
@@ -290,50 +273,62 @@ static void onturnend(Arena scratch, Str rec, Str name)
         publish(scratch, name, S("Finished its turn"), 3, S("white_check_mark"));
         return;
     }
-    Out m = newout(&scratch, 256 + DETAIL_MAX);
+    Out m = newout(&scratch);
     print(&m, S("Its turn ended: "));
-    printcut(&m, err.len ? err : why, DETAIL_MAX);
+    printcut(&m, err.len ? err : why, DETAIL_CUT);
     publish(scratch, name, outstr(&m), 4, S("warning"));
 }
 
+// A session's records keep what they say of it in perm: whatever is
+// allocated before that is kept too, so it's little, and the record
+// itself is copied only after, for an ask or a turn's end.
 int prospero_on_record(int len)
 {
     (void)len;  // read in place (INPUT)
     Arena scratch = perm;
-
     Str dropped = jsonraw(&scratch, INPUT, S("/dropped"));
     if (dropped.len && !equals(dropped, S("0"))) {
-        Out o = newout(&scratch, 64);
+        Out o = newout(&scratch);
         print(&o, S("records dropped, their notifications with them: "));
         print(&o, dropped);
         logstr(PROSPERO_WARN, outstr(&o));
     }
 
-    Str      rec = jsonraw(&scratch, INPUT, S("/record"));
-    Str      ev  = jsontext(&scratch, rec, S("/ev"));
-    Session *s   = session(jsontext(&scratch, rec, S("/sid")));
-    if (!s) {
+    Str sid = jsontext(&scratch, INPUT, S("/record/sid"));
+    if (!sid.len) {
         return 0;
     }
+    Session *s = session(sid, 0);
+    if (!s) {
+        s = session(sid, &scratch);
+        perm.beg = scratch.beg;  // kept, sid too
+    }
+
+    Str ev = jsontext(&scratch, INPUT, S("/record/ev"));
     if (equals(ev, S("session"))) {
-        Str parent = jsontext(&scratch, rec, S("/parent"));
-        Str depth  = jsonraw(&scratch, rec, S("/depth"));
-        s->sub = parent.len || (depth.len && !equals(depth, S("0")));
-        if (!s->namelen) {
-            setname(s, basename(jsontext(&scratch, rec, S("/cwd"))));
+        Str parent = jsontext(&scratch, INPUT, S("/record/parent"));
+        i64 depth  = jsonint(scratch, INPUT, S("/record/depth"), 0);
+        s->sub = parent.len || depth;
+        if (!s->name.len) {
+            s->name  = basename(jsontext(&scratch, INPUT, S("/record/cwd")));
+            perm.beg = scratch.beg;
         }
         return 0;
     } else if (equals(ev, S("title"))) {
-        Str title = jsontext(&scratch, rec, S("/text"));
+        Str title = jsontext(&scratch, INPUT, S("/record/text"));
         if (title.len) {
-            setname(s, title);
+            s->name  = title;
+            perm.beg = scratch.beg;
         }
-        return 0;
-    } else if (s->sub && !conf.subagents) {
         return 0;
     }
 
-    Str name = s->namelen ? (Str){s->name, s->namelen} : S("Prospero");
+    if (s->sub && !conf.subagents) {
+        return 0;
+    }
+
+    Str rec  = jsonraw(&scratch, INPUT, S("/record"));
+    Str name = s->name.len ? s->name : S("Prospero");
     if (equals(ev, S("ask"))) {
         onask(scratch, rec, name);
     } else if (equals(ev, S("turn.end"))) {

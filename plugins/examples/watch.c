@@ -33,21 +33,13 @@
 prospero_manifest("watch.json");
 
 enum {
-    WATCHES_MAX  = 32,        // watches at once, in every session
-    PATTERNS_MAX = 8,         // a watch's patterns
-    PATTERN_MAX  = 200,       // a pattern's bytes
-    SID_MAX      = 64,        // a session id's bytes
-    CALL_MAX     = 128,       // a call id's bytes
-    ARGS_MAX     = 1 << 13,   // a watch call's arguments, as JSON
-    CALLS_MAX    = 16,        // watch calls started, not yet ended
-    SESSIONS_MAX = 64,        // sessions whose notices are counted
-    ENDED_MAX    = 64,        // jobs remembered as ended
-    LINE_KEEP    = 4096,      // a line's bytes matched, the rest skipped
-    SHOW_LINES   = 8,         // matching lines a notice shows, per job
-    SHOW_MAX     = 300,       // and the bytes of each
-    READ_CHUNK   = 1 << 16,   // bytes asked of prospero_job_read at once
-    READ_BUDGET  = 1 << 20,   // read for a record, the rest at the next
-    NOTICE_MAX   = 1 << 14,   // a notice's bytes, as Prospero takes them
+    PATTERNS_LIMIT = 8,         // a watch's patterns, as the tool says
+    PATTERN_LIMIT  = 200,       // a pattern's bytes, as it says too
+    SHOW_LINES     = 8,         // matching lines a notice shows, per job
+    SHOW_CUT       = 300,       // and the bytes shown of each
+    READ_CHUNK     = 1 << 16,   // bytes asked of prospero_job_read at once
+    READ_BUDGET    = 1 << 20,   // read for a record, the rest at the next
+    NOTICE_LIMIT   = 1 << 14,   // Prospero's limit on a notice's bytes
 };
 
 
@@ -72,198 +64,213 @@ static b32 matches(Str s, Str pat, b32 icase)
     return 0;
 }
 
-// A call's patterns, the array at ptr: their count, else a negative
-// count to say why not (PAT_*).
+// A call's patterns: their count in len, else a negative len to say why
+// not (PAT_*).
 enum {
     PAT_NONE  = -1,  // none given
-    PAT_MANY  = -2,  // more than PATTERNS_MAX
-    PAT_LONG  = -3,  // one past PATTERN_MAX bytes
+    PAT_MANY  = -2,  // more than PATTERNS_LIMIT
+    PAT_LONG  = -3,  // one past PATTERN_LIMIT bytes
     PAT_EMPTY = -4,  // an empty one
     PAT_TYPE  = -5,  // one not a string
 };
 
 typedef struct {
-    u8  data[PATTERN_MAX];
-    i32 len;
-} Pattern;
+    Str *data;
+    i32  len;
+} Patterns;
 
-static i32 patterns(Arena scratch, Str doc, Str ptr, Pattern *pats)
+// The patterns of the array at ptr in doc, made in a.
+static Patterns patterns(Arena *a, Str doc, Str ptr)
 {
-    i32 n = 0;
-    for (;; n++) {
-        Arena tmp = scratch;
-        Str   at  = jsonelem(&tmp, ptr, n);
-        Str   pat = jsontext(&tmp, doc, at);
-        if (!pat.data && !jsonraw(&tmp, doc, at).data) {
+    Patterns r = {};
+    r.data = new(a, PATTERNS_LIMIT, Str);
+    for (;; r.len++) {
+        Str at  = jsonelem(a, ptr, r.len);
+        Str pat = jsontext(a, doc, at);
+        if (!pat.data && !jsonraw(a, doc, at).data) {
             break;
-        } else if (n == PATTERNS_MAX) {
-            return PAT_MANY;
+        } else if (r.len == PATTERNS_LIMIT) {
+            r.len = PAT_MANY;
+            return r;
         } else if (!pat.data) {
-            return PAT_TYPE;
-        } else if (pat.len > PATTERN_MAX) {
-            return PAT_LONG;
+            r.len = PAT_TYPE;
+            return r;
+        } else if (pat.len > PATTERN_LIMIT) {
+            r.len = PAT_LONG;
+            return r;
         } else if (!pat.len) {
-            return PAT_EMPTY;
+            r.len = PAT_EMPTY;
+            return r;
         }
-        __builtin_memcpy(pats[n].data, pat.data, (uz)pat.len);
-        pats[n].len = (i32)pat.len;
+        r.data[r.len] = pat;
     }
-    return n ? n : PAT_NONE;
+    r.len = r.len ? r.len : PAT_NONE;
+    return r;
 }
 
 
-// Watches, and what the main instance knows of sessions and jobs
+// What the main instance knows of watches, calls, sessions and jobs,
+// for its life: what a call keeps goes in perm, by keep. Nothing kept
+// is freed: a watch or a call that's over is unlinked from its list,
+// and its memory stays used.
 
-typedef struct {
-    b32     used;
-    u8      sid[SID_MAX];
-    i32     sidlen;
-    i64     job;
-    Pattern pats[PATTERNS_MAX];
-    i32     npats;
-    b32     icase;
-    b32     once;
-    i64     off;        // the job's output read so far
-    u8      line[LINE_KEEP];
-    i32     linelen;    // the line so far, past which its bytes are skipped
-    i64     lineoff;    // where it began in the output
-    u8      shown[SHOW_LINES][SHOW_MAX];  // the matches not yet told
-    i32     shownlen[SHOW_LINES];
-    i32     nshown;
-    i64     more;       // past those
-    i64     firstoff;   // where the first of them began
-    b32     ended;      // the job ended: no more comes
-    b32     hit;        // once, and it matched: no more is read
-} Watch;
+typedef struct Watch Watch;
+struct Watch {
+    Watch   *next;
+    Str      sid;
+    i64      job;
+    Patterns pats;
+    b32      icase;
+    b32      once;
+    i64      off;       // the job's output read so far
+    u8      *line;      // the line so far, then room to read into
+    iz       linelen;
+    iz       linecap;
+    i64      lineoff;   // where it began in the output
+    Str      shown[SHOW_LINES];  // the matches not yet told, each with room
+    i32      nshown;    //  for SHOW_CUT bytes
+    i64      more;      // past those
+    i64      firstoff;  // where the first of them began
+    b32      ended;     // the job ended: no more comes
+    b32      hit;       // once, and it matched: no more is read
+    b32      told;      // in the notice being sent
+};
 
-typedef struct {
-    b32 used;
-    u8  call[CALL_MAX];
-    i32 calllen;
-    u8  sid[SID_MAX];
-    i32 sidlen;
-    u8  args[ARGS_MAX];
-    i32 argslen;
-} Call;
+typedef struct Call Call;
+struct Call {
+    Call *next;
+    Str   sid;
+    Str   call;
+    Str   args;     // as JSON
+};
 
-typedef struct {
-    u8  sid[SID_MAX];
-    i32 sidlen;
-    i32 waiting;    // its notices not yet read
-    i64 used;       // when last needed, in records
-} Session;
+typedef struct Session Session;
+struct Session {
+    Session *child[4];
+    Str      sid;
+    i32      waiting;   // its notices not yet read
+};
 
-typedef struct {
-    u8  sid[SID_MAX];
-    i32 sidlen;
-    i64 job;
-} Ended;
+typedef struct Ended Ended;
+struct Ended {
+    Ended *next;
+    Str    sid;
+    i64    job;
+};
 
-static Watch   watches[WATCHES_MAX];
-static Call    calls[CALLS_MAX];
-static Session sessions[SESSIONS_MAX];
-static Ended   ended[ENDED_MAX];
-static i32     nended;
-static i64     nrecords;
-static Arena   perm;    // for the life of the instance
-static Str     myname;  // as Prospero names it, in notices' records
-static u8      chunk[READ_CHUNK];
+static Arena    perm;
+static Str      myname;     // as Prospero names it, in notices' records
+static Watch   *watches;
+static Call    *calls;      // watch calls started, not yet ended
+static Session *sessions;   // those notified
+static Ended   *ended;      // jobs that have ended
 
-static Str sidof(u8 *sid, i32 len)
+// Keep what's allocated in scratch so far, a copy of perm taken when
+// the call began, for the life of the instance.
+static void keep(Arena *scratch)
 {
-    Str s = {sid, len};
-    return s;
+    perm.beg = scratch->beg;
 }
 
 static Watch *findwatch(Str sid, i64 job)
 {
-    for (i32 i = 0; i < WATCHES_MAX; i++) {
-        Watch *w = watches + i;
-        if (w->used && w->job==job && equals(sidof(w->sid, w->sidlen), sid)) {
+    for (Watch *w = watches; w; w = w->next) {
+        if (w->job==job && equals(w->sid, sid)) {
             return w;
         }
     }
     return 0;
 }
 
-// The session sid's count of notices, made if new (forgetting the one
-// least recently needed), or null if its id is too long.
-static Session *session(Str sid)
+static void unwatch(Watch *w)
 {
-    if (!sid.len || sid.len>SID_MAX) {
-        return 0;
-    }
-    Session *s = sessions;
-    for (i32 i = 0; i < SESSIONS_MAX; i++) {
-        Session *c = sessions + i;
-        if (c->sidlen && equals(sidof(c->sid, c->sidlen), sid)) {
-            c->used = nrecords;
-            return c;
-        } else if (c->used < s->used) {
-            s = c;
+    for (Watch **p = &watches; *p; p = &(*p)->next) {
+        if (*p == w) {
+            *p = w->next;
+            return;
         }
     }
-    __builtin_memset(s, 0, sizeof(*s));
-    s->used = nrecords;
-    __builtin_memcpy(s->sid, sid.data, (uz)sid.len);
-    s->sidlen = (i32)sid.len;
-    return s;
+}
+
+// The session sid, made in a if new and a isn't null.
+static Session *session(Str sid, Arena *a)
+{
+    Session **m = &sessions;
+    for (u64 h = hash64(sid); *m; h <<= 2) {
+        if (equals(sid, (*m)->sid)) {
+            return *m;
+        }
+        m = &(*m)->child[h>>62];
+    }
+    if (a) {
+        *m = new(a, 1, Session);
+        (*m)->sid = sid;
+    }
+    return *m;
+}
+
+// No notice is taken to wait, in any session.
+static void unwait(Session *s)
+{
+    if (s) {
+        s->waiting = 0;
+        for (i32 i = 0; i < 4; i++) {
+            unwait(s->child[i]);
+        }
+    }
 }
 
 static b32 hasended(Str sid, i64 job)
 {
-    for (i32 i = 0; i < ENDED_MAX && i < nended; i++) {
-        Ended *e = ended + i;
-        if (e->job==job && equals(sidof(e->sid, e->sidlen), sid)) {
+    for (Ended *e = ended; e; e = e->next) {
+        if (e->job==job && equals(e->sid, sid)) {
             return 1;
         }
     }
     return 0;
 }
 
-static void markended(Str sid, i64 job)
+// Note that session sid's job ended, sid allocated in scratch.
+static void markended(Arena *scratch, Str sid, i64 job)
 {
-    if (sid.len > SID_MAX) {
-        return;
-    }
-    Ended *e = ended + nended++%ENDED_MAX;
-    __builtin_memcpy(e->sid, sid.data, (uz)sid.len);
-    e->sidlen = (i32)sid.len;
-    e->job    = job;
+    Ended *e = new(scratch, 1, Ended);
+    e->sid  = sid;
+    e->job  = job;
+    e->next = ended;
+    ended   = e;
+    keep(scratch);
 }
 
 
 // Reading a job's output
 
-// A line of w's output ended: matched, with escape sequences left out
-// and a carriage return's line as a terminal shows it.
-static void endline(Watch *w, i64 next)
+// A line of w's output ended, next its end's offset: matched, with
+// escape sequences left out and a carriage return's line as a terminal
+// shows it.
+static void endline(Arena scratch, Watch *w, Str raw, i64 next)
 {
-    static u8 clean[LINE_KEEP];
-    iz n = 0;
-    for (i32 i = 0; i < w->linelen; i++) {
-        u8 c = w->line[i];
+    Str line = {};
+    line.data = allocbytes(&scratch, raw.len);
+    for (iz i = 0; i < raw.len; i++) {
+        u8 c = raw.data[i];
         if (c == 0x1b) {
-            if (i+1<w->linelen && w->line[i+1]=='[') {
-                for (i += 2; i<w->linelen && (w->line[i]<0x40 || w->line[i]>0x7e); i++) {}
+            if (i+1<raw.len && raw.data[i+1]=='[') {
+                for (i += 2; i<raw.len && (raw.data[i]<0x40 || raw.data[i]>0x7e); i++) {}
             } else {
                 i++;
             }
         } else if (c == '\r') {
-            n = i+1<w->linelen ? 0 : n;  // what follows writes over it
+            line.len = i+1<raw.len ? 0 : line.len;  // what follows writes over it
         } else {
-            clean[n++] = c;
+            line.data[line.len++] = c;
         }
     }
-    Str line = {clean, n};
-    w->linelen = 0;
     i64 at = w->lineoff;
     w->lineoff = next;
 
     b32 match = 0;
-    for (i32 k = 0; k<w->npats && !match; k++) {
-        Str pat = {w->pats[k].data, w->pats[k].len};
-        match = matches(line, pat, w->icase);
+    for (i32 k = 0; k<w->pats.len && !match; k++) {
+        match = matches(line, w->pats.data[k], w->icase);
     }
     if (!match) {
         return;
@@ -272,9 +279,10 @@ static void endline(Watch *w, i64 next)
         w->firstoff = at;
     }
     if (w->nshown < SHOW_LINES) {
-        Str shown = cututf8(line, SHOW_MAX);
-        __builtin_memcpy(w->shown[w->nshown], shown.data, (uz)shown.len);
-        w->shownlen[w->nshown++] = (i32)shown.len;
+        Str  shown = cututf8(line, SHOW_CUT);
+        Str *dst   = w->shown + w->nshown++;
+        if (shown.len) __builtin_memcpy(dst->data, shown.data, (uz)shown.len);
+        dst->len = shown.len;
     } else {
         w->more++;
     }
@@ -282,14 +290,24 @@ static void endline(Watch *w, i64 next)
 }
 
 // Read what more of w's job's output there is, a READ_BUDGET of it at
-// most; with final, it ended, so a last line without its newline is a
-// line too.
-static void scan(Watch *w, b32 final)
+// most, into the line so far, whose room grows, kept, as it needs; with
+// final, it ended, so a last line without its newline is a line too.
+// What a carriage return writes over is let go of as it comes, so that
+// a progress line that never ends doesn't pile up.
+static void scan(Arena *scratch, Watch *w, b32 final)
 {
     i64 read = 0;
     while (!w->hit && read<READ_BUDGET) {
-        i32 n = prospero_job_read((char *)w->sid, w->sidlen, w->job, w->off,
-                                  chunk, (i32)sizeof(chunk));
+        if (w->linecap-w->linelen < READ_CHUNK) {
+            iz  cap  = w->linecap + (w->linecap>READ_CHUNK ? w->linecap : READ_CHUNK);
+            u8 *line = allocbytes(scratch, cap);
+            if (w->linelen) __builtin_memcpy(line, w->line, (uz)w->linelen);
+            w->line    = line;
+            w->linecap = cap;
+            keep(scratch);
+        }
+        i32 n = prospero_job_read((char *)w->sid.data, (i32)w->sid.len, w->job,
+                                  w->off, w->line+w->linelen, READ_CHUNK);
         if (n == PROSPERO_ENOTFOUND) {
             w->ended = 1;  // its session is gone, or the job
             return;
@@ -299,18 +317,34 @@ static void scan(Watch *w, b32 final)
             }
             break;
         }
-        for (i32 i = 0; i<n && !w->hit; i++) {
-            if (chunk[i] == '\n') {
-                endline(w, w->off + i + 1);
-            } else if (w->linelen < LINE_KEEP) {
-                w->line[w->linelen++] = chunk[i];
+
+        i64 base = w->off - w->linelen;  // line[0]'s offset in the output
+        iz  beg  = 0;
+        iz  end  = w->linelen + n;
+        for (iz i = w->linelen; i<end && !w->hit; i++) {
+            if (w->line[i] == '\n') {
+                Str line = {w->line+beg, i-beg};
+                endline(*scratch, w, line, base+i+1);
+                beg = i + 1;
             }
+        }
+        for (iz i = end-2; i >= beg; i--) {
+            if (w->line[i] == '\r') {
+                beg = i + 1;  // written over
+                break;
+            }
+        }
+        w->linelen = end - beg;
+        if (beg && w->linelen) {
+            __builtin_memmove(w->line, w->line+beg, (uz)w->linelen);
         }
         w->off += n;
         read   += n;
     }
     if (final && !w->hit && w->linelen) {
-        endline(w, w->off);
+        Str line = {w->line, w->linelen};
+        endline(*scratch, w, line, w->off);
+        w->linelen = 0;
     }
 }
 
@@ -328,9 +362,8 @@ static void tell(Out *o, Watch *w)
         printi64(o, w->firstoff);
         print(o, S(" of its output:\n"));
         for (i32 i = 0; i < w->nshown; i++) {
-            Str line = {w->shown[i], w->shownlen[i]};
             print(o, S("  "));
-            print(o, line);
+            print(o, w->shown[i]);
             print(o, S("\n"));
         }
         if (w->more) {
@@ -351,57 +384,67 @@ static void tell(Out *o, Watch *w)
 // Tell session sid what its watches have found, in one notice, unless
 // one waits unread: then it is gathered for the next. A watch that is
 // over goes once told, or at once with nothing to tell.
-static void flush(Arena scratch, Str sid)
+static void flush(Arena *scratch, Str sid)
 {
-    Session *s = session(sid);
-    if (!s || s->waiting) {
+    Session *s = session(sid, 0);
+    if (!s) {
+        s = session(sid, scratch);
+        keep(scratch);
+    }
+    if (s->waiting) {
         return;
     }
-    Out o    = newout(&scratch, NOTICE_MAX);
-    Out part = newout(&scratch, NOTICE_MAX);
-    b32 told[WATCHES_MAX] = {0};
-    for (i32 i = 0; i < WATCHES_MAX; i++) {
-        Watch *w = watches + i;
-        if (!w->used || !equals(sidof(w->sid, w->sidlen), sid)) {
+
+    Out o = newout(scratch);
+    for (Watch **p = &watches; *p;) {
+        Watch *w = *p;
+        if (!equals(w->sid, sid)) {
+            p = &w->next;
             continue;
         } else if (!w->nshown && !w->more) {
-            w->used = !w->ended && !w->hit;  // over, with nothing to tell
+            if (w->ended || w->hit) {
+                *p = w->next;  // over, with nothing to tell
+            } else {
+                p = &w->next;
+            }
             continue;
         }
-        Out p = part;
-        print(&p, o.len ? S("\n") : S(""));
-        tell(&p, w);
-        print(&o, outstr(&p));
-        if (o.err) {
-            o.len -= p.len;  // no room: in the next notice
-            o.err  = 0;
+        iz mark = o.len;
+        print(&o, o.len ? S("\n") : S(""));
+        tell(&o, w);
+        if (o.len > NOTICE_LIMIT) {
+            o.len = mark;  // no room: in the next notice
             break;
         }
-        told[i] = 1;
+        w->told = 1;
+        p = &w->next;
     }
     if (!o.len) {
         return;
     }
+
     i32 r = prospero_notify((char *)sid.data, (i32)sid.len, o.data, (i32)o.len,
                             PROSPERO_WAKE);
-    if (r == PROSPERO_ENOTFOUND || r == PROSPERO_EDENIED) {
-        // Nobody to tell: the session's watches go
-        for (i32 i = 0; i < WATCHES_MAX; i++) {
-            Watch *w = watches + i;
-            w->used = w->used && !equals(sidof(w->sid, w->sidlen), sid);
-        }
-        return;
-    } else if (r) {
+    b32 gone = r==PROSPERO_ENOTFOUND || r==PROSPERO_EDENIED;  // nobody to tell
+    if (!r) {
+        s->waiting++;
+    } else if (!gone) {
         logstr(PROSPERO_WARN, S("watch: prospero_notify failed; told at the next record"));
-        return;
     }
-    s->waiting++;
-    for (i32 i = 0; i < WATCHES_MAX; i++) {
-        Watch *w = watches + i;
-        if (told[i]) {
-            w->nshown = 0;
-            w->more   = 0;
-            w->used   = !w->ended && !w->hit;
+    for (Watch **p = &watches; *p;) {
+        Watch *w    = *p;
+        b32    told = w->told && !r;
+        w->told = 0;
+        if (!equals(w->sid, sid)) {
+            p = &w->next;
+        } else if (gone || (told && (w->ended || w->hit))) {
+            *p = w->next;  // the session's watches go, or this one is over
+        } else {
+            if (told) {
+                w->nshown = 0;
+                w->more   = 0;
+            }
+            p = &w->next;
         }
     }
 }
@@ -410,57 +453,42 @@ static void flush(Arena scratch, Str sid)
 // The calls, as their records tell them
 
 // A watch call ended well: its watch begun, or stopped.
-static void apply(Arena scratch, Call *c)
+static void apply(Arena *scratch, Call *c)
 {
-    Str sid  = sidof(c->sid, c->sidlen);
-    Str args = {c->args, c->argslen};
-    i64 job  = jsonint(scratch, args, S("/job"), -1);
+    i64 job = jsonint(*scratch, c->args, S("/job"), -1);
     if (job <= 0) {
         return;
     }
-    Watch *w = findwatch(sid, job);
-    if (jsonbool(scratch, args, S("/stop"), 0)) {
-        if (w) {
-            w->used = 0;
-        }
+    Watch *old = findwatch(c->sid, job);
+    if (old) {
+        unwatch(old);  // stopped, or begun again
+    }
+    if (jsonbool(*scratch, c->args, S("/stop"), 0)) {
         return;
     }
-    if (!w) {
-        for (i32 i = 0; !w && i<WATCHES_MAX; i++) {
-            w = watches[i].used ? 0 : watches+i;
-        }
-    }
-    if (!w) {
-        logstr(PROSPERO_WARN, S("watch: too many watches; this one is left out"));
-        return;
-    }
-    __builtin_memset(w, 0, sizeof(*w));
-    w->npats = patterns(scratch, args, S("/patterns"), w->pats);
-    if (w->npats <= 0) {
+    Patterns pats = patterns(scratch, c->args, S("/patterns"));
+    if (pats.len <= 0) {
         return;  // the worker refused it, so the call didn't end well
     }
-    w->used = 1;
-    __builtin_memcpy(w->sid, sid.data, (uz)sid.len);
-    w->sidlen = (i32)sid.len;
-    w->job    = job;
-    w->icase  = jsonbool(scratch, args, S("/ignore_case"), 0);
-    w->once   = jsonbool(scratch, args, S("/once"), 0);
-    b32 over  = hasended(sid, job);
-    scan(w, over);
-    w->ended |= over;
-    flush(scratch, sid);
-}
 
-static Call *findcall(Str sid, Str call)
-{
-    for (i32 i = 0; i < CALLS_MAX; i++) {
-        Call *c = calls + i;
-        if (c->used && equals(sidof(c->call, c->calllen), call) &&
-                equals(sidof(c->sid, c->sidlen), sid)) {
-            return c;
-        }
+    Watch *w = new(scratch, 1, Watch);
+    w->sid   = c->sid;
+    w->job   = job;
+    w->pats  = pats;
+    w->icase = jsonbool(*scratch, c->args, S("/ignore_case"), 0);
+    w->once  = jsonbool(*scratch, c->args, S("/once"), 0);
+    for (i32 i = 0; i < SHOW_LINES; i++) {
+        w->shown[i].data = allocbytes(scratch, SHOW_CUT);
     }
-    return 0;
+    Watch **tail = &watches;
+    for (; *tail; tail = &(*tail)->next) {}
+    *tail = w;
+    keep(scratch);
+
+    b32 over = hasended(c->sid, job);
+    scan(scratch, w, over);
+    w->ended |= over;
+    flush(scratch, c->sid);
 }
 
 int prospero_init(int len)
@@ -471,34 +499,21 @@ int prospero_init(int len)
     return 0;
 }
 
-// Copy the string at ptr in the input to dst, cap bytes: its length, or
-// 0 if it isn't there or doesn't fit.
-static i32 inputto(Arena scratch, Str ptr, u8 *dst, i32 cap)
-{
-    Str s = jsontext(&scratch, INPUT, ptr);
-    if (s.len > cap) {
-        return 0;
-    }
-    if (s.len) __builtin_memcpy(dst, s.data, (uz)s.len);
-    return (i32)s.len;
-}
-
+// Each record's call keeps, in perm, what it learns for later ones, and
+// the little allocated before that, as ev and sid, along with it.
 int prospero_on_record(int len)
 {
     (void)len;  // read in place (INPUT)
     Arena scratch = perm;
-    nrecords++;
     if (jsonint(scratch, INPUT, S("/dropped"), 0) > 0) {
         // A notice's record may be among those dropped: none is taken
         // to wait, rather than one forever
-        for (i32 i = 0; i < SESSIONS_MAX; i++) {
-            sessions[i].waiting = 0;
-        }
+        unwait(sessions);
     }
 
     Str ev  = jsontext(&scratch, INPUT, S("/record/ev"));
     Str sid = jsontext(&scratch, INPUT, S("/record/sid"));
-    if (!sid.len || sid.len>SID_MAX) {
+    if (!sid.len) {
         return 0;
     }
 
@@ -506,24 +521,26 @@ int prospero_on_record(int len)
         if (!equals(jsontext(&scratch, INPUT, S("/record/name")), S("watch"))) {
             return 0;
         }
-        Call *c = 0;
-        for (i32 i = 0; !c && i<CALLS_MAX; i++) {
-            c = calls[i].used ? 0 : calls+i;
+        Call *c = new(&scratch, 1, Call);
+        c->sid  = sid;
+        c->call = jsontext(&scratch, INPUT, S("/record/call"));
+        c->args = jsontext(&scratch, INPUT, S("/record/args"));
+        if (c->call.len && c->args.len) {
+            c->next = calls;
+            calls   = c;
+            keep(&scratch);
         }
-        c = c ? c : calls;  // all taken: one long gone, surely
-        c->calllen = inputto(scratch, S("/record/call"), c->call, CALL_MAX);
-        c->argslen = inputto(scratch, S("/record/args"), c->args, ARGS_MAX);
-        c->used    = c->calllen>0 && c->argslen>0;
-        __builtin_memcpy(c->sid, sid.data, (uz)sid.len);
-        c->sidlen = (i32)sid.len;
 
     } else if (equals(ev, S("tool.end"))) {
-        Str   call = jsontext(&scratch, INPUT, S("/record/call"));
-        Call *c    = call.len ? findcall(sid, call) : 0;
-        if (c) {
-            c->used = 0;
-            if (equals(jsontext(&scratch, INPUT, S("/record/status")), S("ok"))) {
-                apply(scratch, c);
+        Str call = jsontext(&scratch, INPUT, S("/record/call"));
+        for (Call **p = &calls; *p; p = &(*p)->next) {
+            Call *c = *p;
+            if (equals(c->call, call) && equals(c->sid, sid)) {
+                *p = c->next;
+                if (equals(jsontext(&scratch, INPUT, S("/record/status")), S("ok"))) {
+                    apply(&scratch, c);
+                }
+                break;
             }
         }
 
@@ -531,21 +548,21 @@ int prospero_on_record(int len)
         b32 end = equals(ev, S("job.end"));
         i64 job = jsonint(scratch, INPUT, S("/record/job"), -1);
         if (end) {
-            markended(sid, job);
+            markended(&scratch, sid, job);
         }
         Watch *w = findwatch(sid, job);
         if (w) {
-            scan(w, end);
+            scan(&scratch, w, end);
             w->ended |= end;
-            flush(scratch, sid);
+            flush(&scratch, sid);
         }
 
     } else if (equals(ev, S("notice"))) {
         Str      from = jsontext(&scratch, INPUT, S("/record/plugin"));
-        Session *s    = from.len && equals(from, myname) ? session(sid) : 0;
+        Session *s    = from.len && equals(from, myname) ? session(sid, 0) : 0;
         if (s && s->waiting) {
             s->waiting--;
-            flush(scratch, sid);
+            flush(&scratch, sid);
         }
     }
     return 0;
@@ -559,7 +576,7 @@ int prospero_tool(int len)
 {
     (void)len;  // read in place (INPUT)
     Arena scratch = perm;
-    Out   o       = newout(&scratch, 1<<12);
+    Out   o       = newout(&scratch);
     Str   sid     = jsontext(&scratch, INPUT, S("/sid"));
     i64   job     = jsonint(scratch, INPUT, S("/input/job"), -1);
     if (!sid.len) {
@@ -584,9 +601,8 @@ int prospero_tool(int len)
         return reply(outstr(&o), 0);
     }
 
-    Pattern *pats = new(&scratch, PATTERNS_MAX, Pattern);
-    i32      n    = patterns(scratch, INPUT, S("/input/patterns"), pats);
-    switch (n) {
+    Patterns pats = patterns(&scratch, INPUT, S("/input/patterns"));
+    switch (pats.len) {
     case PAT_NONE:
         return reply(S("Give patterns: the strings a line may contain."), 1);
     case PAT_MANY:
@@ -601,10 +617,9 @@ int prospero_tool(int len)
     print(&o, S("Watching job "));
     printi64(&o, job);
     print(&o, S(" for lines containing "));
-    for (i32 i = 0; i < n; i++) {
-        Str pat = {pats[i].data, pats[i].len};
-        print(&o, i==0 ? S("\"") : i+1==n ? S(" or \"") : S(", \""));
-        print(&o, pat);
+    for (i32 i = 0; i < pats.len; i++) {
+        print(&o, i==0 ? S("\"") : i+1==pats.len ? S(" or \"") : S(", \""));
+        print(&o, pats.data[i]);
         print(&o, S("\""));
     }
     print(&o, jsonbool(scratch, INPUT, S("/input/ignore_case"), 0) ? S(", in either case") : S(""));

@@ -1,8 +1,8 @@
 // prospero_util.h: a small standard library for Prospero plugins in C
 //
 // What a plugin builds on, in the examples' style: short integer types,
-// an arena that owns all memory, counted strings, output to a buffer,
-// and the imports of prospero.h that copy a result out whole or not at
+// an arena that owns all memory, counted strings, output to a buffer
+// that grows in it, and the imports of prospero.h that copy a result out whole or not at
 // all, wrapped to take Str and return a Str allocated in an arena.
 // Everything is static inline, so a plugin gets what it uses, with no
 // warnings about the rest. Include it in place of prospero.h:
@@ -41,6 +41,13 @@
 // copy of an arena is in use, allocate nothing in the arena itself:
 // they share memory. alloc zeroes, and allocbytes doesn't, for a buffer
 // about to be filled: zeroing costs fuel by its length.
+//
+// State that a call adds to for later calls, such as a table of the
+// sessions an observer has seen, is allocated in scratch, then kept:
+// perm.beg = scratch.beg makes everything allocated in scratch so far
+// last, the call's temporaries before it too, so a call that keeps
+// something allocates little before it. What's kept is never freed:
+// a thing let go of is unlinked, and its memory stays used.
 //
 // Strings. Str is a pointer and a length, passed by value, never null-
 // terminated. A null data means absent, as for a JSON Pointer with
@@ -217,6 +224,18 @@ static inline Str trim(Str s)
     return trimleft(trimright(s));
 }
 
+// For a hash trie: for (u64 h = hash64(key); *m; h <<= 2) {...
+// m = &(*m)->child[h>>62]; }, a new node made where it ends.
+static inline u64 hash64(Str s)
+{
+    u64 h = 0x100;
+    for (iz i = 0; i < s.len; i++) {
+        h ^= s.data[i];
+        h *= 1111111111111111111u;
+    }
+    return h;
+}
+
 // s cut to at most max bytes, at a UTF-8 boundary.
 static inline Str cututf8(Str s, iz max)
 {
@@ -282,22 +301,42 @@ static inline Str concat(Arena *a, Str head, Str tail)
 }
 
 
-// Output: to a buffer of fixed size, which notes when it ran out of
-// room, so that a caller checks err once, at the end
+// Output: to a buffer that grows in its arena as it's written, in
+// place while it's the last thing allocated there, else by moving to
+// twice its size. So don't print to it while anything allocated in a
+// copy of its arena (Arena tmp = ...) is in use: growing in place would
+// write over that. Allocate such things in its arena itself.
 
 typedef struct {
-    u8 *data;
-    iz  len;
-    iz  cap;
-    b32 err;  // ran out of room: what didn't fit was dropped
+    Arena *a;
+    u8    *data;
+    iz     len;
+    iz     cap;
 } Out;
 
-static inline Out newout(Arena *a, iz cap)
+static inline Out newout(Arena *a)
 {
     Out o = {};
-    o.data = allocbytes(a, cap);
-    o.cap  = cap;
+    o.a = a;
     return o;
+}
+
+// Room for need more bytes.
+static inline void outgrow_(Out *o, iz need)
+{
+    Arena *a = o->a;
+    if (o->data && (byte *)(o->data+o->cap)==a->beg) {
+        iz extend = o->cap>need ? o->cap : need;
+        allocbytes(a, extend);  // in place
+        o->cap += extend;
+    } else {
+        iz cap  = o->cap>need ? 2*o->cap : o->cap+need;
+        cap     = cap<64 ? 64 : cap;
+        u8 *data = allocbytes(a, cap);
+        if (o->len) __builtin_memcpy(data, o->data, (uz)o->len);
+        o->data = data;
+        o->cap  = cap;
+    }
 }
 
 static inline Str outstr(Out *o)
@@ -308,9 +347,8 @@ static inline Str outstr(Out *o)
 
 static inline void print(Out *o, Str s)
 {
-    if (o->err || s.len>o->cap-o->len) {
-        o->err = 1;
-        return;
+    if (s.len > o->cap-o->len) {
+        outgrow_(o, s.len);
     }
     if (s.len) __builtin_memcpy(o->data+o->len, s.data, (uz)s.len);
     o->len += s.len;
@@ -412,7 +450,7 @@ static inline b32 jsonbool(Arena scratch, Str doc, Str ptr, b32 dflt)
 // make "/items/3", and "" and 3 make "/3".
 static inline Str jsonelem(Arena *a, Str ptr, i64 i)
 {
-    Out o = newout(a, ptr.len + 24);
+    Out o = newout(a);
     print(&o, ptr);
     printu8(&o, '/');
     printi64(&o, i);
@@ -467,15 +505,14 @@ static inline Str httphead(Arena *a, i32 h)
     return r;
 }
 
-// The response body of HTTP handle h, read to its end or to max bytes,
-// whichever comes first: ask for one more than you take, to learn
-// whether there was more. Null if reading it failed.
-static inline Str httpread(Arena *a, i32 h, iz max)
+// The response body of HTTP handle h, read whole: null if reading it
+// failed, as past the 16 MiB Prospero holds for it.
+static inline Str httpread(Arena *a, i32 h)
 {
     Str r = {};
     r.data = allocbytes(a, 0);
-    while (r.len < max) {
-        iz  want = max-r.len<(1<<16) ? max-r.len : 1<<16;
+    for (;;) {
+        iz  want = r.len<(1<<16) ? 1<<16 : r.len;  // doubling the whole
         u8 *dst  = allocbytes(a, want);  // just past what's read so far
         i32 n    = prospero_http_read(h, dst, (i32)want);
         a->beg   = (byte *)dst + (n>0 ? n : 0);  // the rest given back

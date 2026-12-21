@@ -17,9 +17,9 @@
 prospero_manifest("brave.json");
 
 enum {
-    BRAVE_MAX = 20,       // the API's limit on results
-    REPLY_MAX = 64 << 10, // a reply's bytes
-    TEXT_MAX  = 1000,     // a hit's url, title or excerpt, past which it's cut
+    BRAVE_COUNT = 20,       // the most results the API gives at once
+    REPLY_LIMIT = 64 << 10, // Prospero's limit on a codec's reply
+    TEXT_CUT    = 1000,     // a hit's url, title or excerpt, past which it's cut
 };
 
 
@@ -66,8 +66,8 @@ static void printquery(Out *o, Str s)
 // The number of hits wanted, from the input's max.
 static i64 maxhits(Arena scratch)
 {
-    i64 max = jsonint(scratch, INPUT, S("/max"), BRAVE_MAX);
-    return max<1 ? 1 : max>BRAVE_MAX ? BRAVE_MAX : max;
+    i64 max = jsonint(scratch, INPUT, S("/max"), BRAVE_COUNT);
+    return max<1 ? 1 : max>BRAVE_COUNT ? BRAVE_COUNT : max;
 }
 
 
@@ -83,28 +83,26 @@ int prospero_search_encode(int len)
         return reply(S("the query is empty"), -1);
     }
 
-    Out u = newout(&scratch, 1<<14);
+    Out u = newout(&scratch);
     print(&u, url);
     print(&u, S("/res/v1/web/search?q="));
     printquery(&u, query);
     print(&u, S("&count="));
     printi64(&u, maxhits(scratch));
 
-    Out r = newout(&scratch, 1<<15);
+    Out r = newout(&scratch);
     print(&r, S("{\"method\": \"GET\", \"url\": "));
     printjson(&r, outstr(&u));
     print(&r, S(", \"headers\": {\"accept\": \"application/json\", "
                 "\"x-subscription-token\": \"{{key}}\"}}"));
-    if (u.err || r.err) {
-        return reply(S("the query is too long"), -1);
-    }
     return reply(outstr(&r), 0);
 }
 
 // Each result is taken from the response once, and its fields from that
 // alone, since a lookup costs fuel by the size of the document it looks
 // in; and texts are cut before their tags are stripped. Up to max hits
-// are kept, as many as fit in a reply, which is 64 KiB at most.
+// are kept, as many as fit in a reply. Everything goes in scratch, with
+// no copy of it to free each round's, as r grows there.
 int prospero_search_decode(int len)
 {
     (void)len;  // the status Prospero checked, and max
@@ -115,45 +113,44 @@ int prospero_search_decode(int len)
     doc.data = allocbytes(&scratch, doc.len);
     prospero_body(doc.data, (i32)doc.len);
 
-    Out r = newout(&scratch, REPLY_MAX);
+    Out r = newout(&scratch);
     print(&r, S("{\"hits\": ["));
     i32 n = 0;
-    for (i32 i = 0; i<BRAVE_MAX && n<max; i++) {
-        Arena tmp = scratch;  // after r: freed each round
-        Str   res = jsonraw(&tmp, doc, jsonelem(&tmp, S("/web/results"), i));
-        Str   url = jsontext(&tmp, res, S("/url"));
+    for (i32 i = 0; i<BRAVE_COUNT && n<max; i++) {
+        Str res = jsonraw(&scratch, doc, jsonelem(&scratch, S("/web/results"), i));
+        Str url = jsontext(&scratch, res, S("/url"));
         if (!res.data) {
             break;
         } else if (!url.data) {
             continue;
         }
-        Str title   = jsontext(&tmp, res, S("/title"));
-        Str excerpt = jsontext(&tmp, res, S("/description"));
-        Str date    = jsontext(&tmp, res, S("/page_age"));
+        Str title   = jsontext(&scratch, res, S("/title"));
+        Str excerpt = jsontext(&scratch, res, S("/description"));
+        Str date    = jsontext(&scratch, res, S("/page_age"));
         if (!date.data) {
-            date = jsontext(&tmp, res, S("/age"));
+            date = jsontext(&scratch, res, S("/age"));
         }
 
-        Out h = newout(&tmp, 1<<13);
-        print(&h, n ? S(", {\"url\": ") : S("{\"url\": "));
-        printjson(&h, cututf8(url, TEXT_MAX));
+        iz mark = r.len;
+        print(&r, n ? S(", {\"url\": ") : S("{\"url\": "));
+        printjson(&r, cututf8(url, TEXT_CUT));
         if (title.len) {
-            print(&h, S(", \"title\": "));
-            printjson(&h, cututf8(striptags(&tmp, cututf8(title, 2*TEXT_MAX)), TEXT_MAX));
+            print(&r, S(", \"title\": "));
+            printjson(&r, cututf8(striptags(&scratch, cututf8(title, 2*TEXT_CUT)), TEXT_CUT));
         }
         if (date.len) {
-            print(&h, S(", \"date\": "));
-            printjson(&h, cututf8(date, 64));
+            print(&r, S(", \"date\": "));
+            printjson(&r, cututf8(date, 64));
         }
         if (excerpt.len) {
-            print(&h, S(", \"excerpt\": "));
-            printjson(&h, cututf8(striptags(&tmp, cututf8(excerpt, 2*TEXT_MAX)), TEXT_MAX));
+            print(&r, S(", \"excerpt\": "));
+            printjson(&r, cututf8(striptags(&scratch, cututf8(excerpt, 2*TEXT_CUT)), TEXT_CUT));
         }
-        printu8(&h, '}');
-        if (h.err || h.len>r.cap-r.len-2) {
-            break;  // no room for it and the end
+        printu8(&r, '}');
+        if (r.len > REPLY_LIMIT-2) {
+            r.len = mark;  // no room for it and the end
+            break;
         }
-        print(&r, outstr(&h));
         n++;
     }
     print(&r, S("]}"));

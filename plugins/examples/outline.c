@@ -35,12 +35,10 @@
 prospero_manifest("outline.json");
 
 enum {
-    FILE_MAX = 8 << 20,   // a file's bytes
-    SHOW_MAX = 160,       // a line's bytes shown
-    LIST_DEF = 300,       // lines listed, by default
-    LIST_MAX = 5000,      // and at most
-    HEAD_MAX = 4096,      // bytes searched for a C function's brace
-    OUT_MAX  = 1 << 20,   // the result's bytes
+    SHOW_CUT   = 160,     // a line's bytes shown
+    LIST_DEF   = 300,     // lines listed, by default
+    LIST_LIMIT = 5000,    // and at most
+    HEAD_SCAN  = 4096,    // bytes searched for a C function's brace
 };
 
 
@@ -98,6 +96,20 @@ enum {
     LANG_MARKDOWN,
 };
 
+// Whether s, in any case, is low, in lower case.
+static b32 lowerequals(Str s, Str low)
+{
+    if (s.len != low.len) {
+        return 0;
+    }
+    for (iz i = 0; i < s.len; i++) {
+        if (lower(s.data[i]) != low.data[i]) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 // The language of the file at path, by its extension, in any case.
 static i32 language(Str path)
 {
@@ -120,17 +132,9 @@ static i32 language(Str path)
     if (!dot || path.data[dot-1]!='.') {
         return LANG_NONE;
     }
-    u8  low[16];
     Str ext = cuthead(path, dot);
-    if (ext.len > countof(low)) {
-        return LANG_NONE;
-    }
-    for (iz i = 0; i < ext.len; i++) {
-        low[i] = lower(ext.data[i]);
-    }
-    ext.data = low;
     for (iz i = 0; i < countof(exts); i++) {
-        if (equals(ext, exts[i].ext)) {
+        if (lowerequals(ext, exts[i].ext)) {
             return exts[i].lang;
         }
     }
@@ -187,7 +191,7 @@ static b32 cdef(Str line, Str text)
     if (i==line.len || line.data[i]!='(') {
         return 0;
     }
-    iz end = text.len-i<HEAD_MAX ? text.len : i+HEAD_MAX;
+    iz end = text.len-i<HEAD_SCAN ? text.len : i+HEAD_SCAN;
     for (; i < end; i++) {
         u8 c = text.data[i];
         u8 d = i+1<end ? text.data[i+1] : 0;
@@ -289,10 +293,38 @@ static u8 mdfence(Str line)
 }
 
 
+typedef struct {
+    Str text;
+    i32 err;    // an error of agent_fs_read's, else 0
+} Read;
+
+// The file at path, read whole as the agent's read tool reads: in one
+// read when it's under 1 MiB, else in reads that double what's read.
+static Read readfile(Arena *a, Str path)
+{
+    Read r = {};
+    r.text.data = allocbytes(a, 0);
+    for (;;) {
+        iz  want = r.text.len<(1<<20) ? 1<<20 : r.text.len;
+        u8 *dst  = allocbytes(a, want);  // just past what's read so far
+        i32 n    = prospero_agent_fs_read((char *)path.data, (i32)path.len,
+                                          r.text.len, dst, (i32)want);
+        a->beg = (byte *)dst + (n>0 ? n : 0);  // the rest given back
+        if (n < 0) {
+            r.err = n;
+            return r;
+        }
+        r.text.len += n;
+        if (n < want) {
+            return r;  // its end
+        }
+    }
+}
+
 // Fail the call: path, then why.
 static i32 fail(Arena scratch, Str path, Str why)
 {
-    Out o = newout(&scratch, 512 + path.len);
+    Out o = newout(&scratch);
     print(&o, path);
     print(&o, S(": "));
     print(&o, why);
@@ -307,7 +339,7 @@ static i32 outline(Arena scratch)
     Str path = jsontext(&scratch, INPUT, S("/input/path"));
     i64 max  = jsonint(scratch, INPUT, S("/input/max"), LIST_DEF);
     i32 lang = language(path);
-    max = max<1 ? 1 : max>LIST_MAX ? LIST_MAX : max;
+    max = max<1 ? 1 : max>LIST_LIMIT ? LIST_LIMIT : max;
     if (!path.len) {
         return reply(S("path must name a file"), 1);
     } else if (!lang) {
@@ -316,8 +348,8 @@ static i32 outline(Arena scratch)
                                      "files' extensions: read other files instead"));
     }
 
-    u8 *buf = allocbytes(&scratch, FILE_MAX+1);
-    i32 len = prospero_agent_fs_read((char *)path.data, (i32)path.len, 0, buf, FILE_MAX+1);
+    Read f   = readfile(&scratch, path);
+    i32  len = f.err;
     switch (len) {
     case PROSPERO_ENOTFOUND: return fail(scratch, path, S("there is no such file"));
     case PROSPERO_ETYPE:     return fail(scratch, path, S("it isn't a file"));
@@ -326,12 +358,10 @@ static i32 outline(Arena scratch)
     }
     if (len < 0) {
         return fail(scratch, path, S("it could not be read"));
-    } else if (len > FILE_MAX) {
-        return fail(scratch, path, S("it is over 8 MiB, too large to outline"));
     }
 
-    Out o     = newout(&scratch, OUT_MAX);
-    Str text  = {buf, len};
+    Out o     = newout(&scratch);
+    Str text  = f.text;
     b32 incom = 0;  // in a /* comment
     u8  fence = 0;  // Markdown's fenced code, ``` or ~~~
     i64 found = 0;
@@ -357,7 +387,7 @@ static i32 outline(Arena scratch)
             incom = comment(line, incom);
         }
         if (def && ++found<=max) {
-            Str show = cututf8(line, SHOW_MAX);
+            Str show = cututf8(line, SHOW_CUT);
             printi64(&o, num);
             print(&o, S(": "));
             print(&o, show);

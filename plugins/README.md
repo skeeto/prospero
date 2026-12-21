@@ -14,8 +14,8 @@ fetch it rather than copy the headers.
 A plugin in C without a libc needs a few basics, and this header has
 them, in the examples' style: short integer types (`i32`, `u8`, `iz`,
 ...), an arena that owns all memory, counted strings (`Str`, with `S`
-for literals), output to a buffer that notes when it ran out of room,
-and wrappers for the imports that copy out a result whole or not at
+for literals), output to a buffer that grows in its arena, and
+wrappers for the imports that copy out a result whole or not at
 all, taking `Str` and returning a `Str` allocated in an arena:
 `jsontext`, `jsonraw`, `jsonint`, `jsonbool`, `httphead` and
 `httpread`, with `INPUT` for the handler's input, read in place.
@@ -47,8 +47,11 @@ Include it in place of `prospero.h`, which it includes:
     }
 
 `newarena()` grows the instance's memory as it's used, up to `[plugin]
-memory`, so a plugin sizes things by what they hold rather than by a
-guessed maximum. The header's opening comment says how to use it.
+memory`, so nothing needs a capacity: a plugin allocates what a thing
+holds as it comes, and a constant is only for a real limit, as of
+Prospero's on a reply or of a tool's on its arguments. What lasts past
+a call, as an observer's table of sessions, is kept in the arena too
+(`ntfy` and `watch` do it). The header's opening comment says how.
 
 ## Use from a plugin's project
 

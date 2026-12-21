@@ -2112,7 +2112,7 @@ static void testplugpass(Test *t)
         fuel = p->ranfuel - fuel;
         expect(t, "brave.dec.why", seen.why, "");
         expect(t, "brave.dec.bytes", istr(a, big.len > 200000), "1");
-        expect(t, "brave.dec.fuel", istr(a, fuel < 5000000), "1");  // 4.5 M, of 10 M by default
+        expect(t, "brave.dec.fuel", istr(a, fuel < 6000000), "1");  // 5.2 M, of 10 M by default
         WebHits h = webcodechits(a, seen.reply, 20);
         expect(t, "brave.dec.err", webshow(h.err), "(null)");
         expect(t, "brave.dec.hits", istr(a, h.hits.len), "20");

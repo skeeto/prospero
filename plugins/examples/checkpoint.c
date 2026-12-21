@@ -31,47 +31,40 @@
 prospero_manifest("checkpoint.json");
 
 enum {
-    SID_MAX      = 64,        // a session id's bytes
-    SESSIONS_MAX = 64,        // sessions whose reminders are kept
-    FOCUS_MAX    = 4 << 10,   // a focus's bytes, as Prospero takes them
+    FOCUS_LIMIT = 4 << 10,    // a focus's bytes, as Prospero takes them
 };
 
 static Arena perm;  // for the life of the instance
 
 
-// The reminders, in the main instance
+// The reminders, in the main instance, kept in perm for its life
 
-typedef struct {
-    u8  sid[SID_MAX];
-    i32 sidlen;
-    i64 at;        // compact_at, from its latest attempt
-    b32 reminded;  // since its prompt was last below percent
-    i64 used;      // when last seen, to let the oldest go
-} Session;
+typedef struct Session Session;
+struct Session {
+    Session *child[4];
+    Str      sid;
+    i64      at;        // compact_at, from its latest attempt
+    b32      reminded;  // since its prompt was last below percent
+};
 
-static Session sessions[SESSIONS_MAX];
-static i64     clock;
-static i64     percent = 60;
+static Session *sessions;
+static i64      percent = 60;
 
-// The session sid's reminder, made if new (forgetting the one least
-// recently seen); sid has 1 to SID_MAX bytes.
-static Session *session(Str sid)
+// The session sid's reminder, made in a if new and a isn't null.
+static Session *session(Str sid, Arena *a)
 {
-    Session *oldest = sessions;
-    for (i32 i = 0; i < SESSIONS_MAX; i++) {
-        Session *s = sessions + i;
-        Str      x = {s->sid, s->sidlen};
-        if (s->sidlen && equals(x, sid)) {
-            s->used = ++clock;
-            return s;
+    Session **m = &sessions;
+    for (u64 h = hash64(sid); *m; h <<= 2) {
+        if (equals(sid, (*m)->sid)) {
+            return *m;
         }
-        oldest = s->used<oldest->used ? s : oldest;
+        m = &(*m)->child[h>>62];
     }
-    __builtin_memset(oldest, 0, sizeof(*oldest));
-    __builtin_memcpy(oldest->sid, sid.data, (uz)sid.len);
-    oldest->sidlen = (i32)sid.len;
-    oldest->used   = ++clock;
-    return oldest;
+    if (a) {
+        *m = new(a, 1, Session);
+        (*m)->sid = sid;
+    }
+    return *m;
 }
 
 // Whether tokens are past percent of at.
@@ -82,7 +75,7 @@ static b32 full(i64 tokens, i64 at)
 
 static void remind(Arena scratch, Session *s, i64 tokens)
 {
-    Out o = newout(&scratch, 1<<10);
+    Out o = newout(&scratch);
     print(&o, S("Your context is "));
     printi64(&o, tokens*100/s->at);
     print(&o, S("% of the way to where Prospero compacts it by itself, which "
@@ -92,7 +85,7 @@ static void remind(Arena scratch, Session *s, i64 tokens)
                 "with a focus that says what the work ahead needs, then carry "
                 "on from its summary."));
     Str t = outstr(&o);
-    i32 r = prospero_notify((char *)s->sid, s->sidlen, t.data, (i32)t.len, 0);
+    i32 r = prospero_notify((char *)s->sid.data, (i32)s->sid.len, t.data, (i32)t.len, 0);
     if (r==0 || r==PROSPERO_ENOTFOUND || r==PROSPERO_EDENIED) {
         s->reminded = 1;  // told, or nobody to tell
     } else if (r != PROSPERO_ELIMIT) {
@@ -118,11 +111,15 @@ int prospero_on_record(int len)
     Arena scratch = perm;
     Str   ev      = jsontext(&scratch, INPUT, S("/record/ev"));
     Str   sid     = jsontext(&scratch, INPUT, S("/record/sid"));
-    if (!sid.len || sid.len>SID_MAX || !equals(ev, S("attempt"))) {
+    if (!sid.len || !equals(ev, S("attempt"))) {
         return 0;
     }
-    Session *s      = session(sid);
-    i64      tokens = jsonint(scratch, INPUT, S("/record/tokens"), -1);
+    Session *s = session(sid, 0);
+    if (!s) {
+        s = session(sid, &scratch);
+        perm.beg = scratch.beg;  // kept, with sid and ev
+    }
+    i64 tokens = jsonint(scratch, INPUT, S("/record/tokens"), -1);
     s->at = jsonint(scratch, INPUT, S("/record/compact_at"), -1);
     if (!full(tokens, s->at)) {
         s->reminded = 0;
@@ -143,7 +140,7 @@ int prospero_tool(int len)
     Str   focus   = jsontext(&scratch, INPUT, S("/input/focus"));
     if (!sid.len) {
         return reply(S("checkpoint: no session to compact"), 1);
-    } else if (focus.len > FOCUS_MAX) {
+    } else if (focus.len > FOCUS_LIMIT) {
         return reply(S("The focus may have at most 4 KiB: say it more briefly."), 1);
     }
     Str raw = jsonraw(&scratch, INPUT, S("/input/focus"));
@@ -164,7 +161,7 @@ int prospero_tool(int len)
         return reply(S("The conversation is still too short to be worth "
                        "summarizing: carry on without it."), 0);
     }
-    Out o = newout(&scratch, 128);
+    Out o = newout(&scratch);
     print(&o, S("checkpoint: Prospero refused the compaction ("));
     printi64(&o, r);
     print(&o, S(")"));
