@@ -81,9 +81,28 @@ enum : u8 {
     PIECE_DISPLAY = 1<<7,  // a formula in display style ($$, \[)
 };
 
+// What a parse may allocate, past which it stops, gives it all back,
+// and the message is shown as plain text (#162). Per byte of source,
+// measured: plain prose about 6 bytes, prose with a span or a link a
+// line 20 to 30, nested lists and tables of short cells 90 to 180, and
+// wide tables of empty cells over 1000. Plain text, the fallback, costs
+// 90 to 180 a byte for short lines. This is enough for every message up
+// to the old 1 MiB cap but the last kind, which no cache could hold.
+// Layout is mostly small beside the parse, but for a formula: about 1.5
+// KiB laid out whatever the width (MathRun's glyphs), and up to about
+// 220 bytes a byte of its TeX (relations), three times over in a table
+// cell, whose widths lay it out and keep it (layout.cpp's piecewidth,
+// cellword). The budget counts that (Doc.mathcost), so that formulas,
+// cheap to parse, are never laid out past it.
+enum : iz {
+    DOC_MAXCOST  = (iz)256 << 20,
+    DOC_MATHCOST = (iz)2 << 10,  // a formula's layout, counted as parsed
+    DOC_MATHBYTE = 256,          // and a byte of its TeX's
+};
+
 enum : i32 {
     DOC_MAXDEPTH = 32,        // list and quote nesting tracked
-    DOC_MAXSIZE  = 1 << 20,   // larger messages are shown as plain text
+    DOC_MAXSIZE  = 2 << 20,   // larger messages are shown as plain text
     DOC_HLMAX    = 2 << 20,   // source text past this is not highlighted
 };
 
@@ -155,6 +174,7 @@ struct Doc {
     i32          ntables;
     i32          charts; // code blocks whose lang is a chart's (DocBlock.chart)
     i32          maths;  // formulas (PIECE_MATH)
+    iz           mathcost;  // their layout, as the budget counts it (DOC_MATHCOST)
     b32          plain;  // parsed as plain text
 };
 
@@ -201,6 +221,10 @@ struct DocParse {
     u8       tex;      // a pending \( or \[: '(' or '[', else 0
     i32      tex0;     // its first piece, its opener's
     i32      texblock; // the block it is in
+    byte    *start;    // perm's frontier when the parse began
+    iz       budget;   // bytes it may allocate past start
+    b32      over;     // stopped past its budget
+    Slice<HlMemo **> memoset;  // memo slots filled, emptied if it stops
 };
 
 static i32 clampdepth(i32 d)
@@ -564,6 +588,7 @@ static void addmath(DocParse *p, i32 first, i32 open, i32 close, i32 dl,
     b->npiece    -= (i32)(d->pieces.len - first);
     d->pieces.len = first;
     d->maths++;
+    d->mathcost += (DOC_MATHCOST + inner.len*DOC_MATHBYTE) * (b->type==DOC_CELL ? 3 : 1);
     addpiece(p, pc);
     p->lastoff = close;
     b = &d->blocks[p->cur];
@@ -786,6 +811,7 @@ static void highlightblock(DocParse *p, DocBlock *b)
             *m = alloc<HlMemo>(p->perm);
             (*m)->key  = key;
             (*m)->toks = toks;
+            p->memoset = push(p->perm, p->memoset, m);
         }
     }
 
@@ -1607,12 +1633,14 @@ struct FrontKey {
     i32 more1;
 };
 
+static b32 mdover(DocParse *);
+
 // Frontmatter's keys, in order, else none: a line at the top that is no
-// key: value, or no key at all.
-static Slice<FrontKey> frontkeys(Arena *perm, Str src, DocFront f)
+// key: value, or no key at all. Those so far, past the parse's budget.
+static Slice<FrontKey> frontkeys(DocParse *p, Str src, DocFront f)
 {
     Slice<FrontKey> r = {};
-    for (i32 at = f.beg, nx; at < f.end;) {
+    for (i32 at = f.beg, nx; at<f.end && !mdover(p);) {
         Str line = frontline(src, at, &nx);
         Str t    = trim(line);
         if (!t.len || t[0]=='#') {
@@ -1637,7 +1665,7 @@ static Slice<FrontKey> frontkeys(Arena *perm, Str src, DocFront f)
             }
         }
         k.more1 = at;
-        r = push(perm, r, k);
+        r = push(p->perm, r, k);
     }
     return r;
 }
@@ -1679,7 +1707,7 @@ static void opencell(DocParse *p, i32 table, i32 row, i32 col)
 static void addfront(DocParse *p, Str src, Slice<FrontKey> keys)
 {
     i32 table = p->doc->ntables++;
-    for (i32 r = 0; r < (i32)keys.len; r++) {
+    for (i32 r = 0; r<(i32)keys.len && !mdover(p); r++) {
         FrontKey *k = &keys[r];
         opencell(p, table, r, 0);
         addslice(p, k->key, STYLE_BOLD);
@@ -1694,7 +1722,7 @@ static void addfront(DocParse *p, Str src, Slice<FrontKey> keys)
             addslice(p, quoted ? Str{v.data+1, v.len-2} : v, 0);
         }
         i32 blanks = 0;
-        for (i32 at = k->more0, nx; at < k->more1; at = nx) {
+        for (i32 at = k->more0, nx; at<k->more1 && !mdover(p); at = nx) {
             Str l = frontline(src, at, &nx);
             Str t = trim(l);
             if (!t.len) {
@@ -1717,21 +1745,59 @@ static void addfront(DocParse *p, Str src, Slice<FrontKey> keys)
     }
 }
 
-// Parse markdown into a document in perm, referring into src. Messages
-// past DOC_MAXSIZE are shown as plain text. The memo, if given, keeps
-// highlighted code across parses of a growing message. With hardbreaks,
-// every line break stays one, as in what a person typed, where markdown
-// would join a paragraph's lines. With front, a file's Markdown, its
-// frontmatter is a table (addfront).
-static Doc *parsedoc(Arena *perm, Str src, HlMemo **memo, b32 hardbreaks = 0,
-                     b32 front = 0)
+// md4c's callbacks that allocate, each first checking the budget: one
+// past it stops the parse (a nonzero return), as the frontmatter's
+// loops stop. Each step allocates little but for a slice's doubling or
+// a code block's highlighting, so a parse overshoots its budget by at
+// most about twice its largest slice, or its largest code block's
+// highlighting.
+static b32 mdover(DocParse *p)
+{
+    iz cost = (byte *)p->perm->beg - p->start + p->doc->mathcost;
+    p->over = p->over || cost>p->budget;
+    return p->over;
+}
+
+// What a parse in perm since start costs: its bytes, its formulas' layout.
+static iz doccost(Doc *d, Arena *perm, byte *start)
+{
+    return (byte *)perm->beg - start + d->mathcost;
+}
+
+static int mdenterbudget(MD_BLOCKTYPE type, void *detail, void *ud)
+{
+    return mdover((DocParse *)ud) ? 1 : mdenter(type, detail, ud);
+}
+
+static int mdenterspanbudget(MD_SPANTYPE type, void *detail, void *ud)
+{
+    return mdover((DocParse *)ud) ? 1 : mdenterspan(type, detail, ud);
+}
+
+static int mdtextbudget(MD_TEXTTYPE type, MD_CHAR const *text, MD_SIZE size, void *ud)
+{
+    return mdover((DocParse *)ud) ? 1 : mdtext(type, text, size, ud);
+}
+
+// Parse markdown into a document in perm, referring into src, else
+// null: past DOC_MAXSIZE, or when the parse would allocate more than
+// budget bytes, all of which it then gives back, memo slots it filled
+// emptied. The memo, if given, keeps highlighted code across parses of
+// a growing message. With hardbreaks, every line break stays one, as
+// in what a person typed, where markdown would join a paragraph's
+// lines. With front, a file's Markdown, its frontmatter is a table
+// (addfront).
+static Doc *parsemd(Arena *perm, Str src, HlMemo **memo, b32 hardbreaks, b32 front,
+                    iz budget)
 {
     if (src.len > DOC_MAXSIZE) {
-        return parseplain(perm, src, 0);
+        return 0;
     }
 
-    Doc     *d = alloc<Doc>(perm);
     DocParse p = {};
+    p.start   = (byte *)perm->beg;
+    p.budget  = budget;
+    Doc     *d = alloc<Doc>(perm);
     p.perm = perm;
     p.doc  = d;
     p.memo = memo;
@@ -1748,26 +1814,44 @@ static Doc *parsedoc(Arena *perm, Str src, HlMemo **memo, b32 hardbreaks = 0,
 
     MD_PARSER parser = {};
     parser.flags       = MD_DIALECT_GITHUB | MD_FLAG_NOHTML | MD_FLAG_LATEXMATHSPANS;
-    parser.enter_block = mdenter;
+    parser.enter_block = mdenterbudget;
     parser.leave_block = mdleave;
-    parser.enter_span  = mdenterspan;
+    parser.enter_span  = mdenterspanbudget;
     parser.leave_span  = mdleavespan;
-    parser.text        = mdtext;
+    parser.text        = mdtextbudget;
     i32 at = 0;
     if (front) {
         DocFront        f    = docfront(src);
-        Slice<FrontKey> keys = f.past ? frontkeys(perm, src, f) : Slice<FrontKey>{};
-        if (keys.len) {
+        Slice<FrontKey> keys = f.past ? frontkeys(&p, src, f) : Slice<FrontKey>{};
+        if (keys.len && !mdover(&p)) {
             addfront(&p, src, keys);
             at        = f.past;
             p.lastoff = at;
         }
     }
-    if (src.len > at) {
+    if (src.len>at && !mdover(&p)) {
         md_parse((MD_CHAR *)src.data+at, (MD_SIZE)(src.len-at), &parser, &p);
+    }
+    if (mdover(&p)) {
+        // Newest first, so that a slot in a node made here, emptied, is
+        // only ever written before the memory goes
+        for (iz i = p.memoset.len-1; i >= 0; i--) {
+            *p.memoset[i] = 0;
+        }
+        perm->beg = p.start;
+        return 0;
     }
     closeblock(&p);
     return d;
+}
+
+// Markdown into a document in perm, referring into src, as parsemd
+// makes it, else, too big or too costly, plain text.
+static Doc *parsedoc(Arena *perm, Str src, HlMemo **memo, b32 hardbreaks = 0,
+                     b32 front = 0, iz budget = DOC_MAXCOST)
+{
+    Doc *d = parsemd(perm, src, memo, hardbreaks, front, budget);
+    return d ? d : parseplain(perm, src, 0);
 }
 
 // The destination of the link at source offset off, empty if none. An

@@ -17217,7 +17217,9 @@ enum : i32 {
     CHK_FILEROWS,     // line dx takes dy rows (0: more than one), "hbar"
                       // with a horizontal scrollbar, "nohbar" without
     CHK_FILETABS,     // the shown root's file tab labels, '|' between, '*' front
-    CHK_FILEMODE,     // the front file is drawn in mode dx (FMODE_*)
+    CHK_FILEMODE,     // the front file is drawn in mode dx (FMODE_*), and
+                      // its Markdown toggle says why it is off with text;
+                      // dy 1: its cache never reset since it was read
     CHK_FILENOTE,     // the pane's notes have text, or none for ""; or
                       // with dx 1, they do not have text
     CHK_FILEASKERR,   // Open file is up, saying text
@@ -20446,6 +20448,27 @@ static DriveOp m3ops[] = {
     {OP_UP, 0, 0, 0, 500, ""},
     {OP_CHECK, CHK_FILETABS, 0, 0, 0, ""},
     {OP_SHOT, 0, 0, 0, 300, "files-empty"},
+    // Markdown past the old 1 MiB cap shows as Markdown, scrolled through
+    // with no cache reset (its cache sized for it at load); markup too
+    // dense to lay out shows as text, saying why (#162); both closed
+    {OP_OPENFILE, 0, 0, 0, 300, "files/big.md"},
+    {OP_WAIT, W_FILEREADY, 0, 0, 10000, ""},
+    {OP_CHECK, CHK_FILEMODE, FMODE_MARKDOWN, 1, 0, ""},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "file text"},
+    {OP_WHEEL, 0, 0, -10, 50, ""},
+    {OP_WHEEL, 0, 0, -10, 50, ""},
+    {OP_WHEEL, 0, 0, -10, 800, ""},
+    {OP_CHECK, CHK_FILEMODE, FMODE_MARKDOWN, 1, 0, ""},
+    {OP_OPENFILE, 0, 0, 0, 300, "files/dense.md"},
+    {OP_WAIT, W_FILEREADY, 0, 0, 10000, ""},
+    {OP_CHECK, CHK_FILEMODE, FMODE_TEXT, 0, 0, "too dense"},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "file tab 1"},
+    {OP_MDOWN, 0, 0, 0, 60, ""},
+    {OP_MUP, 0, 0, 0, 500, ""},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "file tab 1"},
+    {OP_MDOWN, 0, 0, 0, 60, ""},
+    {OP_MUP, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_FILETABS, 0, 0, 0, ""},
     {OP_MAIN, 0, 0, 0, 500, ""},
     {OP_CHECK, CHK_FILETABS, 0, 0, 0,
      "long.txt|a/x.c|b/x.c|notes.md|crlf.txt|blob.bin|huge.txt|*hello.txt"},
@@ -29523,10 +29546,19 @@ static b32 drivefilecheck(Gui *g, i32 chk)
         ok = got == op->text;
     } break;
     case CHK_FILEMODE:
+    {
+        FileBody *fb = ft ? ft->body : 0;
         print(&b, "drive: the front file is in mode ");
         print(&b, ft ? (i64)ft->mode : -1);
-        ok = ft && g->fshowing==ft && ft->mode==(i32)op->dx;
-        break;
+        print(&b, ", Markdown off for \"");
+        print(&b, fb ? fb->mdwhy : Str{});
+        print(&b, "\", cache reset ");
+        print(&b, fb && fb->c ? (i64)fb->c->gen : -1);
+        print(&b, " times");
+        ok = ft && g->fshowing==ft && ft->mode==(i32)op->dx &&
+             (!op->text.len || (fb && find(fb->mdwhy, op->text)>=0)) &&
+             (op->dy!=1 || (fb && fb->c && !fb->c->gen));
+    } break;
     case CHK_FILENOTE: {
         Str notes = {g->fnotes, g->fnoteslen};
         print(&b, "drive: the file's notes: ");

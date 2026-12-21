@@ -493,15 +493,25 @@ def chartfixtures(host):
 """)
 
 
+# Markdown past the old 1 MiB cap: 1.5 MiB of prose, and 1 MiB of a
+# table of one-letter cells, markup too dense to show (#162). The table's
+# lines, cut at FILES_LINES (100000), still cost too much.
+BIGPARA  = "Some *prose*, with `code` and a [link](notes.md)."
+BIGMD    = (3 << 19) // (len(BIGPARA) + 2)
+DENSEROW = "|a|b|c|d|"
+DENSEMD  = (1 << 20) // (len(DENSEROW) + 1)
+
+
 def filesfixtures(host):
     """The Files pane's files, in work/files: numbered lines, with a blank
     one each 50 (lines 6, 56, ..., 256 among them, at a chunk's end); a
     400-column line among short ones (long.txt, and wide.txt the same);
     two files of one name; Markdown, guide.md and manual.md with "##
-    Middle" at line 203; a BOM and CRLF; a binary file; and more lines
-    than are kept; an image (CHK_FILEIMAGE's 40 by 30) and a PNG cut
-    short; and two the window's file workers stall (FSSTALL), a slow one
-    and a dead one."""
+    Middle" at line 203, big.md past the old 1 MiB cap and dense.md
+    too dense to show as Markdown; a BOM and CRLF; a binary file; and
+    more lines than are kept; an image (CHK_FILEIMAGE's 40 by 30) and a
+    PNG cut short; and two the window's file workers stall (FSSTALL), a
+    slow one and a dead one."""
     d = lambda *p: host.path("work", "files", *p)
     for sub in ("a", "b"):
         host.mkdir(d(sub))
@@ -532,13 +542,19 @@ def filesfixtures(host):
             f" > {d('long.txt')}\n"
             f"awk 'BEGIN {{ for (n = 1; n <= 100100; n++) print \"huge \" n }}'"
             f" > {d('huge.txt')}\n"
-            f"printf '\\357\\273\\277first\\r\\nsecond\\r\\nthird\\r\\n' > {d('crlf.txt')}\n")
+            f"printf '\\357\\273\\277first\\r\\nsecond\\r\\nthird\\r\\n' > {d('crlf.txt')}\n"
+            f"awk 'BEGIN {{ print \"# Big\\n\"; for (n = 0; n < {BIGMD}; n++) "
+            f"print \"{BIGPARA}\\n\" }}' > {d('big.md')}\n"
+            f"awk 'BEGIN {{ print \"|h|i|j|k|\\n|-|-|-|-|\"; for (n = 0; n < {DENSEMD}; n++) "
+            f"print \"{DENSEROW}\" }}' > {d('dense.md')}\n")
         return
     host.write(d("lines.txt"), "".join("\n" if n%50 == 6 else f"line {n}\n"
                                        for n in range(1, 3001)))
     host.write(d("long.txt"), "".join(
         ("long" + " abcdefghi"*40 if n == 100 else f"short {n}") + "\n" for n in range(1, 301)))
     host.write(d("huge.txt"), "".join(f"huge {n}\n" for n in range(1, 100101)))
+    host.write(d("big.md"), "# Big\n\n" + f"{BIGPARA}\n\n"*BIGMD)
+    host.write(d("dense.md"), "|h|i|j|k|\n|-|-|-|-|\n" + f"{DENSEROW}\n"*DENSEMD)
     with open(d("crlf.txt"), "wb") as f:
         f.write(b"\xef\xbb\xbffirst\r\nsecond\r\nthird\r\n")
     if os.name != "nt":

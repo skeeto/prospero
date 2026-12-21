@@ -599,6 +599,129 @@ static void test_doc(Test *t)
         expect(t, "doc.huge", istr(&a, d->plain), "1");
     }
 
+    // Prose with a span and a link a line, as a README has, nearly at
+    // the cap: Markdown, here and in the Files tab's budget (#162)
+    {
+        Arena a    = perm;
+        Str   para = "Some *prose*, with `code` and a [link](x.md).\n\n";
+        iz    len  = DOC_MAXSIZE - para.len;
+        Buf   b(&a, len + para.len);
+        while (b.len < len) print(&b, para);
+        Str   src = finish(&b);
+        Arena c   = a;
+        Doc  *d   = parsedoc(&c, src, 0);
+        expect(t, "doc.big", istr(&c, d->plain), "0");
+        c = a;
+        expect(t, "doc.big.files", istr(&c, !!parsemd(&c, src, 0, 0, 1, FILES_MDCOST)), "1");
+    }
+
+    // A table of one-letter cells, as gui.py's dense.md is, as Files
+    // keeps it (FILES_LINES): too dense for the Files tab's budget. And
+    // a paragraph of formulas, cheap to parse, its layout counted (#162)
+    {
+        Arena a = perm;
+        Buf   b(&a, (iz)1<<20);
+        print(&b, "|h|i|j|k|\n|-|-|-|-|\n");
+        for (i32 n = 2; n < FILES_LINES; n++) print(&b, "|a|b|c|d|\n");
+        Str   src = finish(&b);
+        Arena c   = a;
+        expect(t, "doc.dense.files", istr(&c, !parsemd(&c, src, 0, 0, 1, FILES_MDCOST)), "1");
+
+        Buf m(&a, (iz)1<<16);
+        for (i32 n = 0; n < 4000; n++) print(&m, "$a+b$ ");
+        src = finish(&m);
+        c   = a;
+        Doc *d = parsemd(&c, src, 0, 0, 0, DOC_MAXCOST);
+        expect(t, "doc.math.count", istr(&c, d ? d->maths : -1), "4000");
+        c = a;
+        expect(t, "doc.math.cost", istr(&c, !parsemd(&c, src, 0, 0, 0, 4000*DOC_MATHCOST)), "1");
+
+        // A long formula costs by its TeX, three times over in a cell
+        Buf e(&a, 1<<14);
+        print(&e, "$");
+        for (i32 n = 0; n < 1000; n++) print(&e, "=");
+        print(&e, "a$");
+        Str f = finish(&e);
+        c = a;
+        d = parsemd(&c, f, 0, 0, 0, DOC_MAXCOST);
+        expect(t, "doc.math.long", istr(&c, d ? d->mathcost : -1),
+               istr(&c, DOC_MATHCOST + 1001*DOC_MATHBYTE));
+        c = a;
+        d = parsemd(&c, concat(&c, "|h|\n|-|\n|", concat(&c, f, "|\n")), 0, 0, 0, DOC_MAXCOST);
+        expect(t, "doc.math.cell", istr(&c, d ? d->mathcost : -1),
+               istr(&c, 3*(DOC_MATHCOST + 1001*DOC_MATHBYTE)));
+    }
+
+    // Past its budget, a parse stops and gives back all it took, and the
+    // message is plain text, no matter how small; within it, Markdown. At
+    // its peak it overshot its budget by a bounded amount, as committed
+    // in a Region shows. A nested list, a table, spans, each dense, and
+    // frontmatter, which md4c never sees.
+    {
+        Os   *os      = newos(&perm, 1<<12);
+        Str   units[] = {"- item\n  - sub *x*\n", "| **a** | `b` |\n",
+                         "*a* **b** `c` [d](e) ", "k: v\n"};
+        Str   heads[] = {"", "| h | i |\n|---|---|\n", "", "---\n"};
+        for (i32 i = 0; i < countof(units); i++) {
+            Arena a = perm;
+            Buf   b(&a, (iz)1<<18);
+            print(&b, heads[i]);
+            while (b.len < ((iz)1<<18) - units[i].len - 4) print(&b, units[i]);
+            if (heads[i].len) print(&b, heads[i]=="---\n" ? Str("---\n") : Str(""));
+            Str   src    = finish(&b);
+            iz    budget = (iz)1 << 18;
+            b32   front  = heads[i] == "---\n";
+
+            Region *r = os_reserve(os, (iz)64<<20);
+            Arena   c = newarena(r);
+            byte   *b0 = (byte *)c.beg;
+            Doc    *d  = parsemd(&c, src, 0, 0, front, budget);
+            expect(t, "doc.costly", istr(&a, !d), "1");
+            expect(t, "doc.costly.back", istr(&a, (byte *)c.beg - b0), "0");
+            expect(t, "doc.costly.bound", istr(&a, r->committed < 3*budget), "1");
+            os_release(os, r);
+
+            c = a;
+            d = parsedoc(&c, src, 0, 0, front, budget);
+            expect(t, "doc.costly.plain", istr(&c, d->plain), "1");
+
+            c = a;
+            d = parsedoc(&c, takehead(src, 4096), 0, 0, front, budget);
+            expect(t, "doc.costly.small", istr(&c, d->plain), "0");
+
+            c = a;
+            d = parsedoc(&c, src, 0, 0, front);
+            expect(t, "doc.costly.default", istr(&c, d->plain), "0");
+        }
+    }
+
+    // A parse that stops empties the memo slots it filled: a code block
+    // highlighted before keeps its entry, and the stopped parse's are gone
+    {
+        Arena   a    = perm;
+        HlMemo *memo = 0;
+        Str     one  = "```c\nint x;\n```\n";
+        parsedoc(&a, one, &memo);
+        expect(t, "doc.memo.kept", istr(&a, memo && memo->toks.len>0), "1");
+        HlMemo  was  = *memo;
+
+        Buf b(&a, (iz)1<<18);
+        for (i32 n = 0; b.len < ((iz)1<<18) - 64; n++) {
+            print(&b, "```c\nint y");
+            print(&b, (i64)n);
+            print(&b, ";\n```\n- a\n  - b\n");
+        }
+        Str   src = finish(&b);
+        Arena c   = a;
+        Doc  *d   = parsemd(&c, src, &memo, 0, 0, (iz)1<<18);
+        expect(t, "doc.memo.stopped", istr(&a, !d), "1");
+        b32 same = memo->key==was.key;
+        for (i32 k = 0; k < 4; k++) {
+            same &= memo->child[k] == was.child[k];
+        }
+        expect(t, "doc.memo.emptied", istr(&a, same), "1");
+    }
+
     // Inline code that may name a file: a candidate, never a link; a
     // span inside a link is the link's, and the layout is the same
     {

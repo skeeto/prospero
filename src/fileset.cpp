@@ -24,7 +24,10 @@ enum : i32 {
 
 enum : iz {
     FILES_MAX    = (iz)4 << 20,   // bytes of text kept, normalized
-    FILES_CACHE  = (iz)8 << 20,   // a body's own layout cache
+    FILES_CACHE  = (iz)8 << 20,   // a body's own layout cache, past its Markdown's
+    FILES_MDCOST = (iz)64 << 20,  // a Markdown body's parse, past which it is text
+    FILES_MDMAX  = (iz)160 << 20, // its cache grown to, laid out narrow, at most:
+                                  // full, and two layouts more, it fits FILES_REGION
     FILES_BUDGET = (iz)64 << 20,  // all bodies, image textures included
     FILES_HITMEM = (iz)4 << 20,   // find hits' Region, FILES_HITS of them
 };

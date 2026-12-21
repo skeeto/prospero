@@ -10,7 +10,13 @@
 // it, a lines view whose messages are chunks of FILES_CHUNK lines
 // slicing the text, a Markdown view over the same text for a Markdown
 // file, and a layout cache of its own, reset past FILES_CACHE as the
-// transcripts' is, so that a big file never empties theirs. Bodies
+// transcripts' is, so that a big file never empties theirs. A Markdown
+// file's whole document is parsed and laid out at once, so its cache
+// has room for that too, twice what a trial parse at load takes; past
+// FILES_MDCOST, or DOC_MAXSIZE, it is shown only as text. Laid out
+// narrow it may take more: a cache that resets two frames running is
+// doubled, up to FILES_MDMAX, past which it is text too (filesframe)
+// (#162). Bodies
 // together are kept within FILES_BUDGET: the least recently drawn goes
 // first, at frame start, never the one shown, its tab kept to be read
 // again when shown.
@@ -56,6 +62,8 @@ struct FileBody {
     ViewCache   *c;        // its views' documents and layouts
     DocView     *text;     // a chunk message per FILES_CHUNK lines
     DocView     *md;       // the whole text as Markdown, if a Markdown file
+    Str          mdwhy;    // why md cannot be shown (filemdok), else empty
+    i64          resetat;  // total.frames when its cache last reset, else -1
     Str          body;     // normalized, as shown
     Slice<HlTok> toks;     // over body, as far as it is highlighted
     i32          lines;
@@ -73,6 +81,19 @@ struct FileBody {
     i32          h;
     Str          raw;      // an image's file, as read, to copy (imgcopy)
 };
+
+// Why a Markdown file shows as text, its markup too much to show.
+static Str filedense()
+{
+    return "Its markup is too dense to show as Markdown";
+}
+
+// Whether a body's Markdown can be shown: a Markdown file not too big,
+// nor too dense, to parse and lay out whole. Not yet read: maybe.
+static b32 filemdok(FileBody *b)
+{
+    return !b || (b->md && !b->mdwhy.len);
+}
 
 // Whether a file's name says an image, shown as one.
 static b32 fileimgname(Str path)
@@ -282,6 +303,22 @@ static FileBody *filemake(Gui *g, FileTab *ft, Region *sr, Arena s, Str raw, i64
     // Its own Region, sized from what it holds, then the cache after
     iz chunks = ((iz)ftx.lines + FILES_CHUNK - 1) / FILES_CHUNK;
     b32 md    = !binary && filemdname(ft->path);
+
+    // Markdown is parsed whole, into the cache, as the view will parse
+    // it: what that takes, in scratch, sizes the cache, or is too much
+    Str mdwhy  = {};
+    iz  mdcost = 0;
+    if (md && ftx.text.len>DOC_MAXSIZE) {
+        mdwhy = "Over 2 MiB, it is too big to show as Markdown";
+    } else if (md) {
+        Arena t = s;
+        Doc  *d = parsemd(&t, ftx.text, 0, 0, 1, FILES_MDCOST);
+        if (d) {
+            mdcost = doccost(d, &t, (byte *)s.beg);
+        } else {
+            mdwhy = filedense();
+        }
+    }
     iz  need  = ftx.text.len + toks.len*(iz)sizeof(HlTok) + (chunks+2)*(iz)sizeof(ViewMsg) +
                 4*(iz)(sizeof(View) + sizeof(DocView)) + (iz)sizeof(FileBody) +
                 (iz)sizeof(ViewCache) + ((iz)64<<10);
@@ -312,6 +349,8 @@ static FileBody *filemake(Gui *g, FileTab *ft, Region *sr, Arena s, Str raw, i64
     b->flags = ftx.flags;
     b->changed = changed;
     b->lang  = clone(&mem, lang);
+    b->mdwhy = mdwhy;
+    b->resetat = -1;
     b->drawn = g->total.frames;
     b->c     = alloc<ViewCache>(&mem);
 
@@ -346,7 +385,7 @@ static FileBody *filemake(Gui *g, FileTab *ft, Region *sr, Arena s, Str raw, i64
     // The rest of the Region is the cache's, growing at its top
     b->c->arena = mem;
     b->c->base  = mem.beg;
-    b->c->max   = FILES_CACHE;
+    b->c->max   = FILES_CACHE + 2*mdcost;  // its layout, at a width or two
     os_release(g->os, sr);
     return b;
 }
@@ -430,7 +469,7 @@ static b32 fileswap(Gui *g, FileTab *ft, FileBody *nb, Str why)
     ft->body  = nb;
     ft->state = FTAB_READ;
     ft->err   = {};
-    if (ft->mode==FMODE_MARKDOWN && (!nb->md || nb->body.len>DOC_MAXSIZE)) {
+    if (ft->mode==FMODE_MARKDOWN && !filemdok(nb)) {
         ft->mode = FMODE_TEXT;  // too big to render, or binary shown as text
     }
     if (ft->top >= nb->lines) {
@@ -1224,17 +1263,31 @@ static void filewatchlocal(Gui *g, FsJob *job, b32 back, Str err)
 
 // Each frame, at its start: the bodies' caches reset when past their
 // size, then bodies let go, least recently drawn first, until all fit
-// in FILES_BUDGET, but never the one shown.
+// in FILES_BUDGET, but never the one shown. A Markdown body whose cache
+// resets two frames running is more than its cache holds, parsed and
+// laid out again each frame: its cache doubles, and past FILES_MDMAX it
+// is shown as text from then on.
 static void filesframe(Gui *g)
 {
     GuiSession *roots[] = {&g->nosession, g->sessions};
     iz          total   = 0;
+    i64         now     = g->total.frames;
     for (i32 k = 0; k < countof(roots); k++) {
         for (GuiSession *s = roots[k]; s; s = k ? s->next : 0) {
             for (i32 i = 0; i < s->files.n; i++) {
-                FileBody *b = s->files.tabs[i]->body;
-                if (b && b->c) {
-                    cachereset(b->c, 0);
+                FileTab  *ft = s->files.tabs[i];
+                FileBody *b  = ft->body;
+                if (b && b->c && cachereset(b->c, 0)) {
+                    b32 again = b->resetat>=0 && b->resetat==now-1;
+                    if (ft->mode==FMODE_MARKDOWN && again && b->c->max<FILES_MDMAX) {
+                        b->c->max = 2*b->c->max<FILES_MDMAX ? 2*b->c->max : FILES_MDMAX;
+                    } else if (ft->mode==FMODE_MARKDOWN && again) {
+                        b->mdwhy = "Too much to lay out as Markdown";
+                        ft->mode = FMODE_TEXT;
+                        ft->dy   = 0;
+                        filesdirty(g);
+                    }
+                    b->resetat = now;
                 }
                 total += b ? filebodybytes(b) : 0;
             }
@@ -1361,9 +1414,7 @@ static FileTab *filesopen(Gui *g, GuiSession *s, u64 host, Str path, i32 line0, 
         ft->gocol  = 0;
     } else if (section.len && filemdname(path)) {
         // A heading is the Markdown's, where it can show
-        FileBody *b = ft->body;
-        b32 mdok = !b || (b->md && b->body.len<=DOC_MAXSIZE);
-        ft->mode = mdok ? FMODE_MARKDOWN : ft->mode;
+        ft->mode = filemdok(ft->body) ? FMODE_MARKDOWN : ft->mode;
     }
     iz n = section.len<FILES_SECTION ? section.len : (iz)FILES_SECTION;
     copybytes(ft->section, section.data, n);
@@ -3608,8 +3659,7 @@ static void drawfiles(Gui *g)
     b32 mdok = b && b->md;
     if (mdok) {
         b32 on  = ft->mode == FMODE_MARKDOWN;
-        Str why = b->body.len>DOC_MAXSIZE ? Str("Over 1 MiB, it is too big to show as Markdown")
-                                          : Str{};
+        Str why = b->mdwhy;
         ImGui::BeginDisabled(why.len > 0);
         if (checkbox("Markdown", &on)) {
             // The line at the top stays there, at its top

@@ -184,7 +184,7 @@ static void navapply(Gui *g, NavSpot *s)
         // Its tab again, opened by path if closed since
         FileTab *ft = filesopen(g, g->sess, s->host, navtext(s), 0, 0, {});
         FileBody *b = ft->body;
-        b32 mdok    = !b || (b->md && b->body.len<=DOC_MAXSIZE);
+        b32 mdok    = filemdok(b);
         b32 placed  = s->mode==FMODE_TEXT || (s->mode==FMODE_MARKDOWN && mdok);
         if (placed) {
             ft->mode = s->mode;
