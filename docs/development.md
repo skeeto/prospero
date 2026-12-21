@@ -342,13 +342,15 @@ target has a dictionary, `tests/pdffuzz.dict`:
           -fsanitize-trap=undefined -I build/_deps/wuffs-src \
           -c -o wuffs.o src/wuffs.c
     $ afl-clang-fast -std=c11 -O2 -g3 -fsanitize=address,undefined \
-          -fsanitize-trap=undefined -c -o ariel.o ariel/ariel.c
+          -fsanitize-trap=undefined -c -o ariel.o \
+          build/_deps/ariel-src/ariel.c
     $ clang++ -std=c++20 -O2 -fno-exceptions -fno-rtti \
           -fno-threadsafe-statics -fno-stack-protector -ffp-contract=off \
           -fno-math-errno -c -o swashm.o build/_deps/swashm-src/src/swashm.cpp
     $ afl-clang-fast++ -std=c++20 -fno-exceptions -fno-rtti -g3 \
           -fsanitize=address,undefined -fsanitize-trap=undefined \
-          -I build/_deps/swashm-src -DFUZZ_PDF -o fuzzpdf \
+          -I build/_deps/swashm-src -I build/_deps/ariel-src \
+          -DFUZZ_PDF -o fuzzpdf \
           src/main_fuzz.cpp wuffs.o ariel.o swashm.o
     $ afl-fuzz -i i -o o -x tests/pdffuzz.dict ./fuzzpdf
 
@@ -373,7 +375,8 @@ standard input.
 
     $ afl-clang-fast++ -std=c++20 -fno-exceptions -fno-rtti -g3 \
           -fsanitize=address,undefined -fsanitize-trap=undefined \
-          -I build/_deps/swashm-src -DFUZZ_CHART -o fuzzchart \
+          -I build/_deps/swashm-src -I build/_deps/ariel-src \
+          -DFUZZ_CHART -o fuzzchart \
           src/main_fuzz.cpp wuffs.o ariel.o swashm.o
     $ nice -n 19 afl-fuzz -i tests/chartfuzz -o o \
           -x tests/chartfuzz.dict ./fuzzchart
@@ -392,7 +395,8 @@ charts' are.
 
     $ afl-clang-fast++ -std=c++20 -fno-exceptions -fno-rtti -g3 \
           -fsanitize=address,undefined -fsanitize-trap=undefined \
-          -I build/_deps/swashm-src -DFUZZ_MATH -o fuzzmath \
+          -I build/_deps/swashm-src -I build/_deps/ariel-src \
+          -DFUZZ_MATH -o fuzzmath \
           src/main_fuzz.cpp wuffs.o ariel.o swashm.o
     $ nice -n 19 afl-fuzz -i tests/mathfuzz -o o \
           -x tests/mathfuzz.dict ./fuzzmath

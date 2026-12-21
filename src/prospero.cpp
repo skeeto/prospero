@@ -958,7 +958,7 @@ static u32     os_guilimits(Os *);
 #include "help.cpp"   // after config.cpp and mcp.cpp: cfgkinds, hexval
 #include "engine.cpp"
 #include "relay.cpp"
-#include "../ariel/ariel.h"
+#include "ariel.h"
 #include "termset.cpp"
 #include "termsecret.cpp"
 #include "termcmd.cpp"   // after edit.cpp and mcp.cpp: utf8head, hexval

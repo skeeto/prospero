@@ -196,17 +196,13 @@ if(PROSPERO_GUI)
   include(FetchGui)
 endif()
 
-# ariel, the terminal emulator behind the Terminal pane (ariel/), a C
-# library kept self-contained so it can move out of this repository.
+# ariel, the terminal emulator behind the Terminal pane, a C library
+# that grew up here and now lives at github.com/skeeto/ariel.
 # Every program links it: the GUI emulates its terminals with it, and
 # every engine keeps a screen of each terminal it runs, for the agent's
 # read_terminal (ptyhost.cpp). Its assertions trap in every build, since
 # it parses untrusted bytes in the process holding every session.
-if(NOT CMAKE_CROSSCOMPILING OR PROSPERO_CROSS_TESTS)
-  set(ARIEL_TESTS ON CACHE BOOL "" FORCE)
-endif()
-set(ARIEL_TOOLS OFF CACHE BOOL "")
-add_subdirectory(ariel)
+include(FetchAriel)
 target_compile_definitions(ariel PRIVATE ARIEL_TRAP)
 
 if(WIN32 AND PROSPERO_GUI)

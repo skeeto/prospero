@@ -41,7 +41,7 @@
 //
 // This is free and unencumbered software released into the public domain.
 
-#include "../ariel/ariel.h"
+#include "ariel.h"
 
 enum : i32 {
     TT_NONE,      // not started

@@ -16,13 +16,15 @@
 //         -fsanitize-trap=undefined -I build/_deps/wuffs-src \
 //         -c -o wuffs.o src/wuffs.c
 //   $ afl-clang-fast -std=c11 -O2 -g3 -fsanitize=address,undefined \
-//         -fsanitize-trap=undefined -c -o ariel.o ariel/ariel.c
+//         -fsanitize-trap=undefined -c -o ariel.o \
+//         build/_deps/ariel-src/ariel.c
 //   $ clang++ -std=c++20 -O2 -fno-exceptions -fno-rtti \
 //         -fno-threadsafe-statics -fno-stack-protector -ffp-contract=off \
 //         -fno-math-errno -c -o swashm.o build/_deps/swashm-src/src/swashm.cpp
 //   $ afl-clang-fast++ -std=c++20 -fno-exceptions -fno-rtti -g3 \
 //         -fsanitize=address,undefined -fsanitize-trap=undefined \
-//         -I build/_deps/swashm-src -o fuzzjson src/main_fuzz.cpp \
+//         -I build/_deps/swashm-src -I build/_deps/ariel-src \
+//         -o fuzzjson src/main_fuzz.cpp \
 //         wuffs.o ariel.o swashm.o
 //   $ mkdir i && printf '{"a":[1,"\\u00e9",null]}' >i/doc
 //   $ afl-fuzz -i i -o o ./fuzzjson
