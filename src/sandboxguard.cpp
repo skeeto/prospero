@@ -14,6 +14,7 @@
 // landlock or basecontainer), a detail for it and a test's fail flag (0 or 1), "temps",
 // "caches", "gitdirs", "gitkeep", "sockets" and "runtime", each a
 // count of paths and kinds, "netsockets" and "namesockets" likewise,
+// "xpc" whether [sandbox] services names it (0 or 1),
 // "peers" the scratch directories' base, "cache" the repository's cache
 // folder (sandboxcacheenv), and "end". Roots and holes travel resolved,
 // so reading one needs no look at the file system.
@@ -76,6 +77,8 @@ struct SbGuard {
     Slice<SbGuardPath> namesockets; // and those that only look names up, from
                                  //   one with nothing beyond this computer
     Slice<SbGuardPath> runtime;  // Linux: XDG_RUNTIME_DIR and what stays
+    b32              xpc;       // macOS: what launchd starts for a program,
+                                //   outside the sandbox, is let through
     Str              peers;     // where all sessions' scratch goes
     Str              cachedir;  // the repository's own caches, in the state
                                 //   directory: tools' variables lead there
@@ -87,7 +90,7 @@ struct SbGuard {
 
 // Bump it with any change to the format, so that a binary replaced
 // under a running engine says so (sbguardwhy) rather than "bad".
-static Str const sbguardmagic = "prospero-guard 8";
+static Str const sbguardmagic = "prospero-guard 9";
 
 static Str const sandboxnames[] = {"off", "seatbelt", "bwrap", "landlock", "basecontainer"};
 
@@ -169,6 +172,8 @@ static Str sbguardencode(Arena *a, SbGuard *bg)
     sbguardpaths(&b, "netsockets", bg->netsockets);
     sbguardpaths(&b, "namesockets", bg->namesockets);
     sbguardpaths(&b, "runtime", bg->runtime);
+    sbfield(&b, "xpc");
+    sbfield(&b, bg->xpc ? Str("1") : Str("0"));
     sbfield(&b, "peers");
     sbfield(&b, bg->peers);
     sbfield(&b, "cache");
@@ -301,6 +306,10 @@ static SbGuard sbguarddecode(Arena *a, Str data)
     g.netsockets = sbguardpathsof(a, &in, &bad, "netsockets");
     g.namesockets = sbguardpathsof(a, &in, &bad, "namesockets");
     g.runtime = sbguardpathsof(a, &in, &bad, "runtime");
+    if (bad || sbnext(&in, &bad) != "xpc") return r;
+    Str xpc = sbnext(&in, &bad);
+    if (xpc!="0" && xpc!="1") return r;
+    g.xpc = xpc == "1";
     if (bad || sbnext(&in, &bad) != "peers") return r;
     g.peers   = sbnext(&in, &bad);
     if (bad || sbnext(&in, &bad) != "cache") return r;

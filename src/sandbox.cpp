@@ -81,6 +81,7 @@ struct SandboxPlan {
     Slice<SandboxRule>   reads;
     Slice<SbGuardPath> sockets;  // hidden services
     i32                  net;      // SBNET_*: what is denied, a bit each
+    b32                  xpc;      // macOS: XPC services may start (sbstarters)
     Slice<SbGuardPath> gitkeep;  // git's control files, as the guard has them
     Slice<Str>           pins;     // writable folders that hold protected
                                    //   paths, which must not move
@@ -370,6 +371,7 @@ static SandboxPlan sandboxplan(Arena *a, SbGuard *bg, i32 platform)
         sbrule(&r, bg->keys[i], 0, SBR_DENY, 3);
     }
     p.net = bg->net;
+    p.xpc = bg->xpc && !bg->net;  // one outside would have the whole network
     for (iz i = 0; i < bg->sockets.len; i++) {
         p.sockets = push(a, p.sockets, bg->sockets[i]);
     }
@@ -1034,14 +1036,25 @@ static Str const sbhereip =
 static Str const sboutip =
     "(deny network* (remote ip4 \"localhost:*\") (remote ip6 \"*:*\"))\n";
 
-// What would use the network for a run, as it is outside its sandbox.
-// First what starts programs there: launchd, the XPC services of any app
-// or framework a program brings, under any name, so that none is let
+// What starts programs outside the sandbox for one inside, with the
+// user's files and network: launchd, the XPC services of any app or
+// framework a program brings, under any name, so that none is let
 // through by its own, not Metal's compiler; smd and its kin, an app's
-// agents; pkd, its extensions; and Xcode's simulators. Then services for
-// URL sessions, proxy scripts and directories (opendirectoryd asks any
-// server it is given, by its address; users and groups are another name
-// of its), WebKit's network process being an XPC service; and the
+// agents; pkd, its extensions; and Xcode's simulators. [sandbox]
+// services = xpc lets them, but where the network is limited.
+static Str const sbstarters =
+    "(deny mach-lookup\n"
+    "  (xpc-service-name-regex #\".\")\n"
+    "  (global-name \"com.apple.xpc.smd\")\n"
+    "  (global-name \"com.apple.xpc.loginitemregisterd\")\n"
+    "  (global-name \"com.apple.pluginkit.pkd\")\n"
+    "  (global-name-regex #\"^com\\.apple\\.CoreSimulator\\.\"))\n";
+
+// What would use the network for a run, as it is outside its sandbox:
+// services for URL sessions, proxy scripts and directories
+// (opendirectoryd asks any server it is given, by its address; users and
+// groups are another name of its); WebKit's network process is an XPC
+// service (sbstarters); and the
 // kernel's own SMB client, which connects where its device is told. And
 // but for external, those for names (mDNSResponder's socket and dnssd),
 // and for certificates, which fetch the URLs in one, and which https
@@ -1049,11 +1062,6 @@ static Str const sboutip =
 // mDNSResponder a server here to ask by https. Not every service there is.
 static Str const sbfetchers =
     "(deny mach-lookup\n"
-    "  (xpc-service-name-regex #\".\")\n"
-    "  (global-name \"com.apple.xpc.smd\")\n"
-    "  (global-name \"com.apple.xpc.loginitemregisterd\")\n"
-    "  (global-name \"com.apple.pluginkit.pkd\")\n"
-    "  (global-name-regex #\"^com\\.apple\\.CoreSimulator\\.\")\n"
     "  (global-name \"com.apple.nsurlsessiond\")\n"
     "  (global-name \"com.apple.nsurlsessiond-launchondemand\")\n"
     "  (global-name \"com.apple.cfnetwork.cfnetworkagent\")\n"
@@ -1221,7 +1229,11 @@ static Str sandboxsbpl(Arena *a, SandboxPlan *p, Slice<Str> firmlinks, Str *err)
         "(deny appleevent-send)\n"
         "(deny mach-lookup (global-name \"com.apple.coreservices.appleevents\"))\n"
         "(deny lsopen)\n"
-        "(deny job-creation)\n"
+        "(deny job-creation)\n");
+    if (!p->xpc) {
+        print(&b, sbstarters);
+    }
+    print(&b,
         "(deny file-mount file-unmount)\n"
         "(deny mach-priv-task-port mach-task-read mach-task-inspect\n"
         "  (require-not (target same-sandbox)))\n");

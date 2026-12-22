@@ -259,7 +259,8 @@ static void test_sandbox(Test *t)
         struct {
             i32 net;
             Str ip, open, shut, ssh;
-            Str fetch, names;  // the services' own rules, and sockets
+            Str fetch, names;  // the services' own rules, and sockets; what
+                               // starts programs outside is shut in each
         } cases[] = {
             {SBNET_FULL,      "", "", "", "1", "0", "0"},
             {SBNET_EXTERNAL,  "(deny network* (remote ip4 \"localhost:*\") "
@@ -315,10 +316,20 @@ static void test_sandbox(Test *t)
                    cases[c].fetch);
             expect(t, concat(a, "sbpl simulators", what),
                    istr(a, sbhas(prof, "(global-name-regex #\"^com\\.apple\\.CoreSimulator\\.\")")),
-                   cases[c].fetch);
+                   "1");
             // Under any name: a bundle may give its service one of Apple's
             expect(t, concat(a, "sbpl XPC services", what),
-                   istr(a, sbhas(prof, "(xpc-service-name-regex #\".\")")), cases[c].fetch);
+                   istr(a, sbhas(prof, "(xpc-service-name-regex #\".\")")), "1");
+            // But by services = xpc, with the whole network
+            mg.xpc = 1;
+            SbGuard  let   = sbguarddecode(a, sbguardencode(a, &mg));
+            let.net        = mg.net;
+            SandboxPlan lp = sandboxplan(a, &let, 0);
+            Str         lx = sandboxsbpl(a, &lp, {}, &err);
+            expect(t, concat(a, "sbpl services = xpc", what),
+                   istr(a, sbhas(lx, "xpc-service-name-regex") || sbhas(lx, "CoreSimulator")),
+                   istr(a, cases[c].net!=SBNET_FULL));
+            mg.xpc = 0;
             expect(t, concat(a, "sbpl XPC services, none let through", what),
                    istr(a, sbhas(prof, "(allow mach-lookup")), "0");
             expect(t, concat(a, "sbpl SMB", what),

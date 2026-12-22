@@ -8757,20 +8757,30 @@ static Str shellnobox(Engine *e, Session *s, Arena *a, Shell *sh)
 // (shellboxed): 1 + 2*backend + required, as jobconf has it, then its
 // shell's network, none as 1 (as it was before there were others), and
 // whether nothing holds its commands to that, so that they cannot run.
-enum : i32 { SBT_NET = 32, SBT_STUCK = 4*SBT_NET };
+// And on macOS with the whole network, whether they get no XPC services
+// (sbstarters), as they did before that was so.
+enum : i32 { SBT_NET = 32, SBT_STUCK = 4*SBT_NET, SBT_NOXPC = 8*SBT_NET };
 
 static i32 sbtold(ToolEnv *te)
 {
     i32 net = te->shell.net;
     i32 n   = net==SBNET_NONE ? 1 : net ? net+1 : 0;
     return 1 + 2*te->sandbox + (te->sbrequired!=0) + SBT_NET*n +
-           (shellstuck(te, &te->shell) ? SBT_STUCK : 0);
+           (shellstuck(te, &te->shell) ? SBT_STUCK : 0) +
+           (te->sandbox==SANDBOX_SEATBELT && !net && !te->sbxpc ? SBT_NOXPC : 0);
 }
 
 static i32 sbtoldnet(i32 told)
 {
     i32 n = (told-1) / SBT_NET % 4;
     return n==1 ? (i32)SBNET_NONE : n ? n-1 : (i32)SBNET_FULL;
+}
+
+// Whether [sandbox] services lets macOS start programs outside the
+// sandbox for a command (sbstarters).
+static b32 sandboxxpc(Engine *e)
+{
+    return cfghasword(cfgget(e->cfg, "sandbox", "", "services", 0), "xpc");
 }
 
 // The session's tools with its sandbox, and its shells', as they are now.
@@ -8781,6 +8791,7 @@ static ToolEnv sandboxenv(Session *s)
     te.sandbox    = e->te.self.len ? sandboxbackend(e, s) : SANDBOX_OFF;
     te.sbrequired = sandboxmode(e, s) == SBMODE_REQUIRED;
     te.sbunheld   = te.sandbox ? sandboxunheld(sandboxprobe(e)) : 0;
+    te.sbxpc      = sandboxxpc(e);
     te.shell.net  = shellnet(e, s, &te.shell);
     te.shell.unboxed = shellsaysoff(e, &te.shell);
     for (iz i = 1; i < te.shells.len; i++) {
@@ -9488,6 +9499,7 @@ static void sandboxguard(Session *s, Arena *a, SbGuard *bg, i32 sb)
     bg->netsockets = sandboxnetsockets(e, a);
     bg->namesockets = sandboxnamesockets(e, a);
     bg->runtime = sandboxruntime(e, a);
+    bg->xpc     = sandboxxpc(e);
     if (s->scratch.len) {
         Str base = parentdir(normpath(a, s->scratch, ".", HOST_WINDOWS));
         bg->peers = base.len ? sbreal(e, a, base) : Str{};
@@ -10080,6 +10092,7 @@ static Str jobnotice(Session *s, Arena *a, Job *j, i64 bytes)
         end.sandbox = j->sandbox;
         end.sbmode  = j->sbmode;
         end.net     = j->net;
+        end.xpc     = sandboxxpc(s->e);
         end.sbtold  = s->sbtold;
         end.command = j->command;
         iz at = b.len;
@@ -10843,6 +10856,7 @@ static void finishshell(Session *s, Arena scratch, b32 cancelled, b32 stopped = 
     end.sandbox   = s->sh.sandbox;
     end.sbmode    = s->sh.sbmode;
     end.net       = s->sh.net;
+    end.xpc       = sandboxxpc(e);
     end.sbtold    = s->sbtold;
     end.command   = s->sh.command;
     ToolOut o = shellresult(e->os, &scratch, s->sh.spill, &end);
@@ -25783,6 +25797,7 @@ static void buildprefix(Session *s, Arena scratch)
     s->shellpre     = s->te.shell;
     s->shellheard   = s->te.shell;
     s->te.shell.net = shellnet(e, s, &s->te.shell);
+    s->te.sbxpc     = sandboxxpc(e);
     s->sbheard      = sbtold(&s->te);
     s->te.shells    = listshells(e, s, &s->perm, scratch, s->te.shell, s->te.windows,
                                  &s->shellwarn);

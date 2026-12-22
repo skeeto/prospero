@@ -142,8 +142,14 @@ Programs:
   `editors`), nor on Linux the session bus and the rest of
   `$XDG_RUNTIME_DIR` (`dbus`), through which `systemd-run` would start
   a program outside, nor in WSL a Windows program, which would run
-  outside the sandbox (`windows`; `wslpath` goes with it); on macOS send no Apple Events, `open` no app, add
-  no launchd job, and in Build and Plan, `defaults write` fails;
+  outside the sandbox (`windows`; `wslpath` goes with it);
+- on macOS, send no Apple Events, `open` no app, add no launchd job, nor
+  have the system start a helper outside the sandbox, with your files
+  and network: Metal programs (many that use the GPU), hardware video,
+  WebKit and Xcode's simulators need one and fail, and `say -o` writes an
+  empty file. If your work needs them, `[sandbox] services = xpc` lets
+  them, but then a command that means to can leave the sandbox. And in
+  Build and Plan, `defaults write` fails;
 - run no sudo, su or other setuid program, in any mode.
 
 A refused write fails with the system's error ("Operation not
@@ -185,12 +191,9 @@ Landlock holds less, and why bubblewrap was not used.
 It leaves gaps: a repository a command creates is not protected;
 services on TCP ports (databases, dev servers) are reachable, unless
 `network` says otherwise ([Network](help:permissions#network)); a folder
-you add to `[sandbox] writable` is shared with your own runs; in Bypass
-mode a program can change your shell's startup files or LaunchAgents;
-and on macOS, unless `network` is limited, a command can have the system
-start a program outside the sandbox, with your files and the network: a
-helper (XPC service) in an app it made, or by Xcode's simulators
-(`simctl spawn`).
+you add to `[sandbox] writable` is shared with your own runs; and in
+Bypass mode a program can change your shell's startup files or
+LaunchAgents.
 
 ### Network
 
@@ -239,11 +242,9 @@ How each system holds them differs a little:
   programs that have the system connect for them (Swift's URLSession)
   must say 127.0.0.1, not `localhost`. With both, a server that a command
   starts on every address can be reached from your local network, as one
-  of yours can. With neither, nor with `none`, does the system start
-  programs outside the sandbox for a command, so Xcode's simulators and
-  Metal programs (many that use the GPU) fail, as do hardware video
-  encoding and decoding, `dscl` and `smbutil`, and `say -o` writes an
-  empty file.
+  of yours can. With both, and with `none`, `dscl` and `smbutil` fail, and
+  `services = xpc` ([The sandbox](help:permissions#the-sandbox)) counts
+  for nothing.
 - **On Linux**, `localhost` is TCP alone, and a server must listen on a
   loopback address or on every one. `external` leaves out multicast and
   broadcast, so a program that looks for devices on your local network

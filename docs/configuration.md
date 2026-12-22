@@ -484,7 +484,8 @@ commands get changes, the agent is told.
     mode     = auto          ; the default, or off, or required
     network  = full          ; the default, or external, localhost, none
     writable = ~/.ccache     ; more folders programs may write, shared
-    services = docker        ; docker, tmux, display, editors, dbus, windows
+    services = docker        ; docker, tmux, display, editors, dbus,
+                             ; windows, xpc
     bwrap    = /opt/bin/bwrap ; Linux: if not /usr/bin/bwrap or /bin/bwrap
 
 In Build mode programs write the workspace, the write grants, scratch,
@@ -511,10 +512,20 @@ kitty, wezterm) are hidden unless `services` names them; so is WSL's
 interop (`windows`), through which a Windows program, `cmd.exe` or
 `powershell.exe` or a copy of one, would start on the Windows side,
 unsandboxed: `/init` is denied and `/run/WSL` hidden, and `wslpath`
-goes with them. setuid
-programs, sudo among them, fail in every mode; `mode = off` is for a
-machine where the agent needs them, and a `[shell NAME]` with `sandbox
-= no` for a session that needs them a while: its commands run
+goes with them. On macOS so is what the system starts outside the
+sandbox for a program that asks (`xpc`): an app's agents and extensions,
+Xcode's simulators (`simctl`), and every XPC service, since one in an
+app a command made could be named as any of Apple's, and it runs with
+your files and network. Metal's compiler is one, so programs that
+compile shaders as they run fail, as does what uses WebKit, hardware
+video (VideoToolbox: ffmpeg's software codecs work) and AVFoundation's
+decoding, and `say -o` writes an empty file. `services = xpc` lets them
+all, and with them a command that means to get out; it counts only where
+`network` is `full`.
+
+setuid programs, sudo among them, fail in every mode; `mode = off` is
+for a machine where the agent needs them, and a `[shell NAME]` with
+`sandbox = no` for a session that needs them a while: its commands run
 unsandboxed under `auto` (refused under `required`), only once the user
 switches the session to it, since `[tools] shells` leaves such a shell
 out with a warning; a subagent starts in its parent's shell, so a
@@ -582,15 +593,10 @@ listening on every address answers the LAN and this computer's other
 programs. In all three it denies CUPS's socket and GnuPG's dirmngr's,
 the kernel's SMB client (`smbutil`), and services of the system's that
 use the network for a program outside its sandbox: nsurlsessiond,
-CFNetwork's proxy agent, and opendirectoryd's searches (`dscl`). It
-denies what starts programs there too: an app's agents and extensions,
-Xcode's simulators (`simctl`), and every XPC service, since one in an
-app a command made could be named as any of Apple's. Metal's compiler is
-one, so programs that compile shaders as they run fail, as does what
-uses WebKit, hardware video (VideoToolbox: ffmpeg's software codecs
-work) and AVFoundation's decoding, and `say -o` writes an empty file.
-Under `localhost` and `none` it also denies mDNSResponder's socket,
-dnssd and trustd, so certificates are then not checked by the system.
+CFNetwork's proxy agent, and opendirectoryd's searches (`dscl`); and XPC
+services and Xcode's simulators, whatever `services` says. Under
+`localhost` and `none` it also denies mDNSResponder's socket, dnssd and
+trustd, so certificates are then not checked by the system.
 
 Linux gives each command a network namespace of its own. Under
 `localhost` a keeper beside the command relays TCP between the two
@@ -645,12 +651,10 @@ Not sandboxed: Terminal tabs and their Run blocks, commands (`[command
 NAME]`), evals' task commands, grep and glob, the reaper and the engine.
 Gaps: repositories a command creates, services on TCP ports (but as
 `network` says), `writable` folders (shared with your own runs),
-persistence in Bypass (shell startup files, LaunchAgents), on macOS
-where `network` is `full` what starts a program outside the sandbox,
-with the user's files and network (an XPC service in an app a command
-made, or Xcode's `simctl spawn`), and hard links made before the sandbox
-(an install that links files from a shared cache, as uv and pnpm do on
-Linux and Windows, links them into the workspace).
+persistence in Bypass (shell startup files, LaunchAgents), and hard
+links made before the sandbox (an install that links files from a shared
+cache, as uv and pnpm do on Linux and Windows, links them into the
+workspace).
 
 Programs write none of the user's tools' caches, which the user's own
 builds trust (uv, ccache, Go, Cargo and npm check no cached entry

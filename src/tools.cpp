@@ -281,6 +281,7 @@ struct ToolEnv {
     b32 sbrequired;  // [sandbox] mode = required: else refused
     i32 sbunheld;    // the networks it cannot hold commands to, a bit each,
                      // 1<<SBNET_* (sandboxunheld)
+    b32 sbxpc;       // [sandbox] services has xpc (sbstarters)
 };
 
 static i32 toolfind(Str name)
@@ -749,10 +750,14 @@ static void shellboxed(Buf *b, ToolEnv *te)
         print(b, ". Do not install or download with a command, nor try to get "
                  "around it: when the task needs it, tell the user.");
     }
-    if (mac && te->shell.net) {
-        print(b, " Nor do XPC services start for them: Metal programs, hardware video "
-                 "(VideoToolbox), AVFoundation's decoding, dscl, smbutil and Xcode's "
-                 "simulators fail, and say -o writes an empty file.");
+    if (mac && (te->shell.net || !te->sbxpc)) {
+        print(b, te->shell.net ? Str(" Nor do") : Str(" No"));
+        print(b, " XPC services start for them: Metal programs, hardware video "
+                 "(VideoToolbox), AVFoundation's decoding, WebKit");
+        print(b, te->shell.net ? Str(", dscl, smbutil") : Str{});
+        print(b, " and Xcode's simulators fail, and say -o writes an empty file.");
+        print(b, te->shell.net ? Str{} : Str(" When the task needs one, tell the user, who "
+                                             "can add xpc to [sandbox] services."));
     }
 }
 
@@ -4295,6 +4300,7 @@ struct ShellEnd {
     i32  sandbox;   // SANDBOX_*: the OS sandbox held it
     i32  sbmode;    // GUARD_*: in this mode
     i32  net;       // and with this network, SBNET_*
+    b32  xpc;       // macOS: XPC services start for it (sbstarters)
     Str  command;   // what ran, for the sudo note
     b32  sbtold;    // the session knows what it lets programs write: set
                     // once a result says
@@ -4544,6 +4550,18 @@ static void shellboxnote(Buf *b, Str head, Str tail, ShellEnd *e)
         print(b, sbnetnames[e->net]);
         print(b, "): do not try it another way; if the task needs it, tell the "
                  "user]");
+    }
+    // Metal's compiler, which its programs may do without, and only where
+    // the command failed, simctl and ffmpeg: xcodebuild says that it has
+    // no simulators as it succeeds too
+    b32 xpc = has("MTLCompilerService") ||
+              (e->code && (has("Unable to locate device set") || has("h264_videotoolbox") ||
+                           has("hevc_videotoolbox")));
+    if (e->sandbox==1 && xpc && (e->net || !e->xpc)) {  // SANDBOX_SEATBELT
+        print(b, "\n[that may take an XPC service or Xcode's simulators, which macOS "
+                 "starts outside the sandbox, so that commands get none: if the task "
+                 "needs it, tell the user");
+        print(b, e->net ? Str("]") : Str(", who can add xpc to [sandbox] services]"));
     }
     Str refused = sandboxrefusal(e->sandbox);
     if (e->sandbox == 4) {  // SANDBOX_BASECONTAINER: whichever it printed

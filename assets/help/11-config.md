@@ -420,7 +420,7 @@ through this computer, which keeps its secrets
   `external`, `localhost` or `none`), `writable` folders beyond the
   workspace (such as a tool's cache you share with the sandbox), and
   `services` to let through (`docker`,
-  `tmux`, `display`, `editors`, `dbus`). Only your own file may set it.
+  `tmux`, `display`, `editors`, `dbus`, `windows`, `xpc`). Only your own file may set it.
 - **`[command NAME]`**: a program the agent runs as a tool of its own,
   named NAME, with no shell. `usage` is a form in a man page's synopsis
   notation, and `usage.NAME` another, which the agent's words must

@@ -150,6 +150,7 @@ static void testcfgschema(Test *t)
         {"ui", "notify", "done bell", CFG_ODD, 0},
         {"ui", "notify", "allow done -done", CFG_OK, 1},
         {"sandbox", "services", "docker, windows", CFG_OK, 0},
+        {"sandbox", "services", "xpc", CFG_OK, 0},
         {"sandbox", "services", "windows wsl", CFG_ODD, 0},
         {"sandbox", "network", "none", CFG_OK, 0},
         {"sandbox", "network", "localhost", CFG_OK, 0},

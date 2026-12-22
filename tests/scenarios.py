@@ -5741,9 +5741,10 @@ int main(void) { return open(MADE, O_CREAT|O_WRONLY, 0600) < 0; }
 @scenario(conf={"_tools": {"auto_resume": 0}}, bound=90)
 def sandbox_network_xpc(t):
     """On macOS launchd starts the XPC services in an app's bundle, and
-    outside the sandbox: a command whose network is limited gets none of
-    them, whether the bundle a command could have made names its own as
-    it likes or as one of Apple's."""
+    outside the sandbox: a command gets none of them, whether the bundle
+    a command could have made names its own as it likes or as one of
+    Apple's. [sandbox] services = xpc lets them start, where the network
+    is not limited, and the agent is told so."""
     if sys.platform != "darwin" or not isinstance(t.host, LocalHost):
         raise Skip("macOS's")
     if not shutil.which("cc") or not shutil.which("codesign"):
@@ -5767,10 +5768,10 @@ def sandbox_network_xpc(t):
             subprocess.run(["codesign", "-f", "-s", "-", top], check=True, capture_output=True)
         apps.append((os.path.join(app, "Contents", "MacOS", "app"), name))
 
-    nets = ("none", "localhost", "external")
-    t.host.write(t.config, t.host.read(t.config) + "[tools]\nshell = none\n" +
-                 "".join(f"[shell {net}]\nprogram = bash\nnetwork = {net}\n" for net in nets) +
-                 "[sandbox]\nmode = auto\n")
+    nets = ("none", "localhost", "external", "full")
+    base = t.host.read(t.config) + "[tools]\nshell = full\n" + "".join(
+        f"[shell {net}]\nprogram = bash\nnetwork = {net}\n" for net in nets)
+    t.host.write(t.config, base + "[sandbox]\nmode = auto\n")
     h = t.headless()
     try:
         for app, name in apps:
@@ -5786,6 +5787,24 @@ def sandbox_network_xpc(t):
                 t.check("asked" in got, f"{net}, {name}: {got!r}")
                 time.sleep(0.2)
                 t.check(not os.path.exists(made), f"{net}, {name}: ran outside the sandbox")
+        t.check("add xpc to [sandbox] services" in h.all("prefix", sid)[-1]["tools"], "told")
+
+        # Let through: not with a limited network
+        t.host.write(t.config, base + "[sandbox]\nmode = auto\nservices = xpc\n")
+        h.call("config.get")
+        for net in ("full", "none"):
+            t.check(h.call("shell", sid=sid, shell=net).get("ok") == 1, net)
+            for app, name in apps:
+                shcall(t, h, sid, f"'{app}' {name}")
+                end = time.monotonic() + (5 if net == "full" else 0.2)
+                while not os.path.exists(made) and time.monotonic() < end:
+                    time.sleep(0.05)
+                t.check(os.path.exists(made) == (net == "full"), f"services = xpc, {net}, {name}")
+                if net == "full":
+                    os.remove(made)
+        said = [e["text"] for e in logged(t, sid)
+                if e["ev"] == "notice" and e.get("kind") == "sandbox"]
+        t.check(any("XPC" not in s for s in said) and "Nor do XPC" in said[-1], f"told: {said}")
     finally:
         h.close()
 

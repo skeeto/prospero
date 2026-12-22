@@ -546,12 +546,15 @@ static CfgKey cfgschema[] = {
      "More directories that sandboxed programs may write in Build and "
      "Plan mode, separated by ;, such as a tool's cache to share with "
      "your own runs, which then trust what is there"},
-    {"sandbox", "services", CFG_LIST, "", {}, "docker tmux display editors dbus windows",
+    {"sandbox", "services", CFG_LIST, "", {}, "docker tmux display editors dbus windows xpc",
      "sandbox",
      "Local services that sandboxed programs may reach, hidden otherwise: "
      "docker (and colima, lima, orbstack, podman), tmux (and screen, "
      "zellij), display (X11, Wayland), editors (their remote control), "
-     "dbus (Linux's session bus), windows (WSL's interop: Windows programs)"},
+     "dbus (Linux's session bus), windows (WSL's interop: Windows programs), "
+     "xpc (macOS's XPC services and Xcode's simulators, where network = full: "
+     "Metal, hardware video and WebKit need them, but through them a command "
+     "can run a program outside the sandbox)"},
     {"sandbox", "bwrap", CFG_PATHS, "", {}, {}, "sandbox",
      "Linux: the bubblewrap program, if not /usr/bin/bwrap; it and its "
      "folders must be root's and writable by no one else"},

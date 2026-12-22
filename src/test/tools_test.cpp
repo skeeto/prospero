@@ -1571,8 +1571,18 @@ static void test_tools(Test *t)
             expect(t, "shelldesc external, Seatbelt", istr(a, find(d, "(localhost), their own "
                    "too, as the user chose.")>0 && find(d, "Metal programs")>0), "1");
             te.shell.net = SBNET_FULL;
-            expect(t, "shelldesc full, Seatbelt", istr(a, find(shelldesc(a, &te), "Metal")<0),
-                   "1");
+            d = shelldesc(a, &te);
+            expect(t, "shelldesc full, Seatbelt", istr(a, find(d, "No XPC services start for "
+                   "them: Metal programs")>0 && find(d, "add xpc to [sandbox] services")>0 &&
+                   find(d, "dscl")<0), "1");
+            te.sbxpc = 1;
+            expect(t, "shelldesc full, services = xpc", istr(a, find(shelldesc(a, &te),
+                   "Metal")<0), "1");
+            te.shell.net = SBNET_NONE;
+            d = shelldesc(a, &te);
+            expect(t, "shelldesc none, services = xpc", istr(a, find(d, "Nor do XPC services "
+                   "start")>0 && find(d, "[sandbox] services")<0), "1");
+            te.sbxpc = 0;
             te.shell.net = SBNET_LOCALHOST;
             expect(t, "shelldesc localhost, Seatbelt", istr(a, find(shelldesc(a, &te),
                    "but 127.0.0.1 for programs that ask the system")>0), "1");
@@ -1587,6 +1597,20 @@ static void test_tools(Test *t)
                 shellboxnote(&nb, out, {}, &e);
                 return finish(&nb);
             };
+            Str metal = "Unable to reach MTLCompilerService. The process is unavailable";
+            Str sims  = "Unable to locate device set: Error Domain=NSPOSIXErrorDomain Code=61";
+            expect(t, "shellboxnote XPC, none", istr(a, find(note(metal), "so that commands get "
+                   "none: if the task needs it, tell the user]")>0), "1");
+            e.net = SBNET_FULL;
+            expect(t, "shellboxnote XPC", istr(a, find(note(metal), "add xpc to [sandbox] "
+                   "services]")>0 && find(note(sims), "add xpc to [sandbox] services]")>0), "1");
+            e.xpc = 1;
+            expect(t, "shellboxnote XPC, let through", note(metal), "");
+            e.xpc  = 0;
+            e.code = 0;
+            expect(t, "shellboxnote XPC, it succeeded", note(sims), "");
+            e.code = 1;
+            e.net  = SBNET_NONE;
             expect(t, "shellboxnote no name", istr(a, find(note("curl: (6) Could not "
                    "resolve host: x"), "commands here have no network")>0), "1");
             expect(t, "shellboxnote a word", note("a.c: getaddrinfo(x)"), "");
