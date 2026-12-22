@@ -166,8 +166,12 @@ class LocalHost:
         return P.alive(pid)
 
     def killhard(self, proc, pid=None):
-        # Here proc is the harness itself, whatever pid a file gives
+        # Here proc is the harness itself, whatever pid a file gives.
+        # Dead before the caller closes its stdin: under load the kill can
+        # take effect later than that, and the engine meanwhile quits as
+        # told, its turns cancelled in its logs
         proc.kill()
+        proc.wait(10)
 
     def killpid(self, pid):
         """Kill a leftover process by a pid from a file, if it is ours."""
