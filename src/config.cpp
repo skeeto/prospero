@@ -146,7 +146,9 @@
 // setting also has "fetched", when its cached copy was fetched (Unix
 // epoch ms). A model's setting that it takes from another by like has
 // "like" naming that model, whose file and line it has, and a model
-// with no id has the id it is sent as for its default. After a model's
+// with no id has the id it is sent as for its default. A built-in
+// role's setting whose default is the role's own, not the schema's, has
+// it as "builtin", set or not. After a model's
 // schema keys come its template.NAME keys, its own then those it
 // inherits, each value as written, quotes included, and "valid":0 for
 // a NAME no template can read; the schema has the family as one key,
@@ -3777,11 +3779,60 @@ static b32 cfgnotoverlay(Str key)
            startswith(key, "env.");
 }
 
-// Whether a role by this name exists: a [role NAME] section, or one
-// of the engine's built-in roles (builtinroles).
+// The built-in roles, what each is where a [role NAME] section over it
+// leaves a key out (findrole, in engine.cpp).
+static struct {
+    Str name;
+    Str desc;
+    Str prompt;
+    Str tools;     // null for every tool
+} builtinroles[] = {
+    {
+        "explore",
+        "Finds and reads code to answer a question, and reports what it "
+        "found; it cannot change files or use the shell",
+        "Explore the code to answer the question you were given: find what "
+        "is relevant with grep and glob, read it, and report what you "
+        "found, with file paths and line numbers. You can only read: you "
+        "cannot change files or use the shell.",
+        "read grep glob skill",
+    },
+    {
+        "general",
+        "Does any task, with every tool",
+        "",
+        {},
+    },
+};
+
+// A built-in role by name, its index, else -1.
+static i32 cfgbuiltinrole(Str name)
+{
+    for (i32 i = 0; i < countof(builtinroles); i++) {
+        if (builtinroles[i].name == name) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+// What a built-in role has for a setting its section leaves out, null
+// where that is only the schema's default, as for any other role.
+static Str cfgroledflt(Str kind, Str name, Str key)
+{
+    i32 b = kind=="role" ? cfgbuiltinrole(name) : -1;
+    Str r = b<0                ? Str{}
+          : key=="description" ? builtinroles[b].desc
+          : key=="prompt"      ? builtinroles[b].prompt
+          : key=="tools"       ? builtinroles[b].tools : Str{};
+    return r.len ? r : Str{};
+}
+
+// Whether a role by this name exists: a [role NAME] section, or a
+// built-in one.
 static b32 cfgisrole(Ini *ini, Str name)
 {
-    return name=="explore" || name=="general" || inisection(ini, "role", name);
+    return cfgbuiltinrole(name)>=0 || inisection(ini, "role", name);
 }
 
 // The default role for a new session you start, trimmed, else empty,
@@ -5690,12 +5741,14 @@ static void putcfgdiags(JsonOut *w, Config *c)
 
 // One setting's row: as defined by e, or by default when e is null or
 // empty. A model's setting may come from another model, like, along its
-// chain of like.
+// chain of like. A built-in role's default is its own, not the schema's.
 static void putcfgrow(JsonOut *w, Config *c, CfgKey *k, Str kind, Str name,
                       Str key, IniEntry *e, Str like, b32 local,
                       CfgPlugSet *ps = 0, b32 undeclared = 0)
 {
-    Str value  = local && k->local.data ? k->local : ps ? ps->dflt : k->dflt;
+    Str rdflt  = cfgroledflt(kind, name, key);
+    Str value  = local && k->local.data ? k->local : ps ? ps->dflt :
+                 rdflt.data ? rdflt : k->dflt;
     b32 valid  = 1;
     b32 isdflt = 1;  // unset, or set empty
     if (ps && ps->type=="secret") {
@@ -5730,6 +5783,9 @@ static void putcfgrow(JsonOut *w, Config *c, CfgKey *k, Str kind, Str name,
     putintkey(w, "valid", (i64)valid);
     if (like.len) {
         putstrkey(w, "like", like);
+    }
+    if (rdflt.data) {
+        putstrkey(w, "builtin", rdflt);
     }
     CfgUrl *u = e && iniurl(e->file->path) ? cfgurl(c, e->file->path, 0) : 0;
     if (u) {

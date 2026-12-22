@@ -6352,6 +6352,9 @@ static void loadcfg(Gui *g, Arena scratch, Str line)
                 }
             }
         }
+        // A built-in role's own default, over the schema's
+        Str own = jsonstr(jsonget(s, "builtin"));
+        r.dflt  = own.len ? own : r.dflt;
         // A plugin's setting as its manifest declares it, over the schema
         Json *dc = jsonget(s, "declared");
         if (dc->type == JSON_OBJECT) {

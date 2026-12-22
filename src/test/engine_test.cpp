@@ -32,6 +32,39 @@ static void testroles(Test *t)
     expect(t, "no such role", istr(&a, findrole(e, &a, "nope").ok), "0");
     expect(t, "no empty role", istr(&a, findrole(e, &a, "").ok), "0");
 
+    // Settings has a built-in role's own defaults, not the schema's
+    // (#168): the value where unset, and "builtin" either way
+    {
+        Buf     jb(&a, 1<<16);
+        JsonOut w = {};
+        w.b = &jb;
+        putobject(&w);
+        putkey(&w, "s");
+        putarray(&w);
+        putcfgsection(&w, e->cfg, "role", "explore");
+        putcfgsection(&w, e->cfg, "role", "reader");
+        putend(&w);
+        putend(&w);
+        JsonDoc d = jsonparse(&a, finish(&jb));
+        Buf     got(&a, 1024);
+        for (Json *r = jsonget(d.root, "s")->child; r; r = r->next) {
+            Str key = jsonstr(jsonget(r, "key"));
+            Str val = jsonstr(jsonget(r, "value"));
+            Str own = jsonstr(jsonget(r, "builtin"));
+            if (own.len || key=="model") {
+                print(&got, jsonstr(jsonget(r, "name")));
+                putbyte(&got, ' ');
+                print(&got, key);
+                print(&got, jsonint(jsonget(r, "default"), -1) ? Str(" unset") : Str(" set"));
+                print(&got, own.len && val==own ? Str(" own\n") : Str("\n"));
+            }
+        }
+        expect(t, "built-in role defaults", finish(&got),
+               "explore description unset own\nexplore prompt unset own\n"
+               "explore model set\nexplore tools unset own\nreader model unset\n");
+        expect(t, "general's prompt has none", cfgroledflt("role", "general", "prompt"), "");
+    }
+
     ToolEnv te = {};
     taskroles(e, &a, v.scratch, &te);
     expect(t, "task roles", te.roles,

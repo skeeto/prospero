@@ -26073,31 +26073,6 @@ struct Role {
     b32 ok;
 };
 
-// Their names are cfgisrole's too
-static struct {
-    Str name;
-    Str desc;
-    Str prompt;
-    Str tools;     // null for every tool
-} builtinroles[] = {
-    {
-        "explore",
-        "Finds and reads code to answer a question, and reports what it "
-        "found; it cannot change files or use the shell",
-        "Explore the code to answer the question you were given: find what "
-        "is relevant with grep and glob, read it, and report what you "
-        "found, with file paths and line numbers. You can only read: you "
-        "cannot change files or use the shell.",
-        "read grep glob skill",
-    },
-    {
-        "general",
-        "Does any task, with every tool",
-        "",
-        {},
-    },
-};
-
 // A role by name: a [role NAME] section's settings, over a built-in
 // role's for the keys the section leaves out. Not ok if there is no
 // such role. The strings may be the configuration's, until it reloads,
@@ -26107,10 +26082,7 @@ static struct {
 static Role findrole(Engine *e, Arena *a, Str name)
 {
     Role r = {};
-    i32  b = -1;
-    for (i32 i = 0; i < countof(builtinroles); i++) {
-        b = builtinroles[i].name==name ? i : b;
-    }
+    i32  b = cfgbuiltinrole(name);
     if (!name.len || (b<0 && !inisection(e->ini, "role", name))) {
         return r;
     }
