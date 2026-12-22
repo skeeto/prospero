@@ -101,10 +101,12 @@ records, a No folder working directory, memory, plan files).
 
 The sandbox's fields, which `src/sandbox.cpp` turns into a plan, are
 the backend the engine chose (`seatbelt`, `bwrap`, `landlock`, or
-`off`) and a test's fail flag, the temporary directories, caches and
+`off`) and a test's fail flag, the temporary directories,
 `[sandbox] writable`, linked worktrees' git dirs (writable), git's
 control files (never), the hidden services' sockets, Linux's runtime
-dir, and the scratch directories' base. `sandboxplan` works from the
+dir, the scratch directories' base, and the repository's cache folder
+(`STATE/cache/KEY`), where the hosts point tools' cache variables
+(`sandboxcacheenv`). `sandboxplan` works from the
 file alone, never from the run's environment, which the agent's
 commands could steer: rules for writes and reads, matched last to
 first in three tiers (the mode's allows and the soft denies by depth;

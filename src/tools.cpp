@@ -634,7 +634,9 @@ static void shellboxed(Buf *b, ToolEnv *te)
     print(b, " Commands run sandboxed: their programs write only where the "
              "file tools write without asking (in plan mode, only the plan "
              "file; in Bypass mode, anywhere), in temporary folders and "
-             "caches, but never git's config or hooks; they cannot read "
+             "the repository's own caches (tools' cache variables, such as "
+             "UV_CACHE_DIR and XDG_CACHE_HOME, lead there: keep them), but "
+             "never git's config or hooks; they cannot read "
              "Prospero's own state, nor ");
     print(b, win ? Str("run elevated") : Str("use sudo"));
     print(b, ". A write elsewhere fails with the system's \"");
@@ -4309,7 +4311,7 @@ static void shellboxnote(Buf *b, Str head, Str tail, ShellEnd *e)
         switch (e->sbmode) {
         case 1:  // GUARD_PLAN
             print(b, "In plan mode they write only the plan file, your scratch "
-                     "files, temporary folders and caches");
+                     "files, temporary folders and the repository's own caches");
             break;
         case 2:  // GUARD_BYPASS
             print(b, "In Bypass mode they write anywhere but paths the user "
@@ -4317,7 +4319,8 @@ static void shellboxnote(Buf *b, Str head, Str tail, ShellEnd *e)
             break;
         default:
             print(b, "They write only your workspace, the user's write grants, "
-                     "your scratch files, temporary folders and caches, never "
+                     "your scratch files, temporary folders and the repository's "
+                     "own caches (not the user's, such as ~/.cache), never "
                      "git's config or hooks");
         }
         print(b, "; they read anything but Prospero's state, denied paths and "

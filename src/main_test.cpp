@@ -52,6 +52,7 @@ struct Os {
     u64        rng;
     i32        syncs;     // os_logsync calls
     i32        realpaths; // os_realpath calls
+    b32        winreal;   // os_realpath spells drive paths as Windows' does
     Slice<Str> farmounts; // os_farmount's mounts, the longest holding a path
     i32        writes;    // os_logwrite calls left while failwrites is set
     b32        failwrites;
@@ -580,7 +581,14 @@ static Str os_realpath(Os *os, Arena *a, Str path)
         }
         if (!l) {
             VFile *f = vfind(os, path, 0);
-            return f && f->exists ? clone(a, path) : Str{};
+            if (!f || !f->exists) {
+                return {};
+            }
+            Str r = clone(a, path);
+            for (iz i = 0; os->winreal && r.len>1 && r[1]==':' && i < r.len; i++) {
+                r.data[i] = r[i]=='/' ? '\\' : r[i];
+            }
+            return r;
         }
         path = concat(a, l->to, cuthead(path, l->from.len));
     }
@@ -945,6 +953,7 @@ int main()
     test_guard(&t);
     test_sandboxguard(&t);
     test_sandbox(&t);
+    test_sandboxcache(&t);
     test_editjump(&t);
     test_fileref(&t);
     test_browse(&t);

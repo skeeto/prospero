@@ -5038,7 +5038,7 @@ static SandboxProbe os_sandboxprobe(Os *os, Arena *a, Str)
     for (i32 k = 0; k < 3; k++) {
         Str v = envget(env, names[k], 1);
         if (k < 2 && p.tmpdir.len) {
-            Str real = v.len ? os_realpath(os, &a, v) : Str{};
+            Str real = v.len ? sbresolve(os, &a, v, 1) : Str{};  // the plan's spelling
             if (!real.len || !sandboxallows(&p, real, 1)) {
                 v   = psecslashes(&a, p.tmpdir);
                 env = envset(&a, env, names[k], v, 1);
@@ -5048,6 +5048,9 @@ static SandboxProbe os_sandboxprobe(Os *os, Arena *a, Str)
             vars = push(&a, vars, concat(&a, concat(&a, names[k], "="), v));
         }
     }
+    // Tools' caches into the repository's own: in the block, which PSEC
+    // keeps but for the three above
+    env = sbcachesfor(os, &a, &p, env, SBC_WIN, {});
 
     // The program by its full path, so that nothing is searched for
     Slice<Str> words = splitcmdline(&a, clone(&a, inner));

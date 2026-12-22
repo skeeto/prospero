@@ -4733,6 +4733,105 @@ def sandbox_git_sub(t):
         h.close()
 
 
+@scenario(conf={"_tools": {"auto_resume": 0}}, bound=120)
+def sandbox_cache(t):
+    """Tools' caches are the repository's own: in a sandboxed run, uv's,
+    XDG's and Go's variables lead into STATE/cache/KEY, which it writes,
+    marked used beside it, while the user's own ~/.cache refuses it; a
+    linked worktree of the repository gets the same folder, another
+    repository its own, and so does a folder where a command wrote a
+    .git naming the repository; Plan mode's runs a folder in it of
+    their own, beside it; and one unused 30 days goes as the engine starts."""
+    sbhost(t)
+    if getattr(t.host, "windows", False):
+        raise Skip("sandbox_windows checks Windows' variables")
+
+    def git(cwd, *a):
+        return subprocess.run(["git", *a], cwd=cwd, capture_output=True, text=True, timeout=20)
+    for d in (t.work, t.host.join(t.base, "other")):
+        os.makedirs(d, exist_ok=True)
+        git(d, "init", "-q")
+        git(d, "config", "user.email", "t@example.com")
+        git(d, "config", "user.name", "T")
+        with open(os.path.join(d, "a.txt"), "w") as f:
+            f.write("a\n")
+        git(d, "add", ".")
+        git(d, "commit", "-qm", "first")
+    wt = t.host.join(t.base, "wt")
+    git(t.work, "worktree", "add", "-q", wt)
+    os.makedirs(os.path.join(t.home, ".cache"), exist_ok=True)
+
+    # An old one, unused 30 days, and a fresh one beside it
+    caches = os.path.join(t.state, "cache")
+    old = os.path.join(caches, "0000000000000000-old")
+    new = os.path.join(caches, "0000000000000001-new")
+    for d in (old, new):
+        os.makedirs(os.path.join(d, "uv"))
+        open(d + ".used", "w").close()
+    then = time.time() - 40*86400
+    os.utime(old + ".used", (then, then))
+
+    h, sid, run = sbsession(t)
+    try:
+        state = os.path.realpath(t.state)
+        show = "echo U=$UV_CACHE_DIR; echo X=$XDG_CACHE_HOME; echo G=$GOMODCACHE"
+        got = run(show + '; echo hi >"$UV_CACHE_DIR.probe"; mkdir -p "$UV_CACHE_DIR" && '
+                  'echo hi >"$UV_CACHE_DIR/p" && echo uv-ok; echo x >~/.cache/probe; echo rc=$?')
+        env = dict(x.split("=", 1) for x in got.splitlines() if x[:2] in ("U=", "X=", "G="))
+        uv = env.get("U", "")
+        folder = os.path.dirname(uv)
+        t.check(os.path.dirname(folder) == os.path.join(state, "cache") and
+                uv == os.path.join(folder, "uv") and
+                env.get("X") == os.path.join(folder, "xdg") and
+                env.get("G") == os.path.join(folder, "go", "mod"), f"the variables: {got!r}")
+        t.check("uv-ok" in got and os.path.exists(os.path.join(uv, "p")),
+                f"the repository's cache takes writes: {got!r}")
+        t.check(t.denied in got and not os.path.exists(os.path.join(t.home, ".cache", "probe")),
+                f"the user's cache refuses them: {got!r}")
+        t.check(os.path.exists(folder + ".used"), "marked used")
+
+        # The same repository's linked worktree: the same folder
+        h.call("close", sid=sid)
+        wsid = h.call("new", cwd=wt, model=t.model, endpoint="fake")["sid"]
+        got = shcall(t, h, wsid, show)["text"]
+        t.check(f"U={uv}" in got, f"a linked worktree's: {got!r}")
+        osid = h.call("new", cwd=t.host.join(t.base, "other"), model=t.model,
+                      endpoint="fake")["sid"]
+        got = shcall(t, h, osid, show)["text"]
+        t.check("U=" + os.path.join(state, "cache") in got and f"U={uv}" not in got,
+                f"another repository's: {got!r}")
+
+        # A .git a command writes cannot name the repository
+        plain = t.host.join(t.base, "plain")
+        os.makedirs(plain)
+        psid = h.call("new", cwd=plain, model=t.model, endpoint="fake")["sid"]
+        dotgit = os.path.join(t.work, ".git")
+        got = shcall(t, h, psid, f"printf 'gitdir: {dotgit}\\n' >.git; " + show)["text"]
+        got2 = shcall(t, h, psid, show)["text"]
+        t.check(os.path.exists(os.path.join(plain, ".git")) and f"U={uv}" not in got2 and
+                "U=" + os.path.join(state, "cache") in got2, f"a planted .git: {got2!r}")
+
+        # Plan mode: a folder of its own beside Build's, which it may not
+        # write
+        t.check(h.call("mode", sid=osid, mode="plan").get("ok") == 1, "plan mode")
+        got = shcall(t, h, osid, show + '; mkdir -p "$UV_CACHE_DIR" && echo plan-ok')["text"]
+        pu = next((x[2:] for x in got.splitlines() if x.startswith("U=")), "")
+        bu = os.path.dirname(pu.replace(".plan" + os.sep, os.sep))  # KEY
+        t.check("plan-ok" in got and os.path.basename(os.path.dirname(pu)).endswith(".plan"),
+                f"plan's: {got!r}")
+        got = shcall(t, h, osid, f"echo x >'{bu}/p2'")["text"]
+        t.check((t.denied in got or t.hidden in got) and not os.path.exists(os.path.join(bu, "p2")),
+                f"plan wrote build's: {got!r}")
+
+        deadline = time.time() + 10
+        while os.path.exists(old) and time.time() < deadline:
+            time.sleep(0.2)
+        t.check(not os.path.exists(old) and not os.path.exists(old + ".used") and
+                os.path.exists(new), "an old cache pruned, a fresh one kept")
+    finally:
+        h.close()
+
+
 @scenario(conf={"_tools": {"auto_resume": 0}}, bound=60)
 def sandbox_modes(t):
     """Plan mode's programs write the plan file and temp, never the
@@ -5189,7 +5288,8 @@ def sandbox_windows(t):
     """Windows: BaseContainer puts its own TMP, TEMP and LOCALAPPDATA in
     the environment, and the launcher puts the run's back, as a child of
     the shell sees them (TMP in the session's scratch under [guard] temp
-    = ask); a cache under LOCALAPPDATA takes writes; cmd's refused write
+    = ask); uv's cache is the repository's own, which takes writes,
+    and uv's own under LOCALAPPDATA refuses them; cmd's refused write
     says "Access is denied"; a loopback listener outside is reached; git
     over ssh uses Windows' own ssh, through GIT_SSH. Git
     Bash, where there is one (MSYS2, which cannot start in it), runs
@@ -5226,11 +5326,17 @@ def sandbox_windows(t):
                 (not isinstance(t.host, LocalHost) or
                  local == os.environ.get("LOCALAPPDATA", local)), f"LOCALAPPDATA: {got!r}")
 
+        got = run('sh -c \'echo "U=$UV_CACHE_DIR"; mkdir -p "$UV_CACHE_DIR" && '
+                  'echo c >"$UV_CACHE_DIR/p" && echo cache-ok\'')
+        uv = next((x[2:] for x in got.splitlines() if x.startswith("U=")), "")
+        t.check("cache-ok" in got and "\\cache\\" in uv and uv.endswith("\\uv") and
+                uv.replace("\\", "/").lower().startswith(t.state.replace("\\", "/").lower()),
+                f"uv's cache, the repository's own: {got!r}")
         cache = t.host.join(local.replace("\\", "/"), "uv", "cache")
         if local and isdir(t, cache):
             probe = t.host.join(cache, f".prospero-sbtest-{sid}")
             got = run(f"echo c > {shlex.quote(probe)} && echo cache-ok; rm -f {shlex.quote(probe)}")
-            t.check("cache-ok" in got, f"a cache write: {got!r}")
+            t.check("cache-ok" not in got, f"uv's own cache refuses a write: {got!r}")
 
         target = t.host.join(out, "c.txt").replace("/", "\\")
         got = run(f'cmd /d /c "echo x>{target}"; echo rc=$?')

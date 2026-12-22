@@ -24,7 +24,7 @@ told of the change at its next step. Subagents running then follow.
 - The agent is told to run only commands that change nothing. With
   [the sandbox](help:permissions#the-sandbox) on, the programs they
   run can write only the plan file, scratch, the temporary folders and
-  caches.
+  the repository's own caches.
 - Your own commands (`[command NAME]`) are offered too. Paths they
   write are held as the file tools' are, to the plan file and the
   scratch folder, but a program that runs your project's code (`make`,

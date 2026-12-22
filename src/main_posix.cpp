@@ -5856,12 +5856,31 @@ static Str sbapplylinux(Os *os, Arena *a, SandboxPlan *p)
 }
 #endif
 
+// The tools' cache variables (sandboxcacheenv) set in *env for plan sp.
+static void sbcaches(Os *os, Arena *a, SandboxPlan *sp, Slice<Str> *env)
+{
+    #ifdef __APPLE__
+    Str    darwin = {};
+    char   buf[1024];
+    size_t n = confstr(_CS_DARWIN_USER_CACHE_DIR, buf, sizeof(buf));
+    if (n>1 && n<=sizeof(buf)) {
+        Str dir = {(u8 *)buf, (iz)n-1};
+        for (; dir.len>1 && dir[dir.len-1]=='/'; dir.len--) {}
+        darwin = clone(a, dir);
+    }
+    *env = sbcachesfor(os, a, sp, *env, SBC_MAC, darwin);
+    #else
+    *env = sbcachesfor(os, a, sp, *env, SBC_LINUX, {});
+    #endif
+}
+
 // Confine this process, and all it will start, by the guard's sandbox,
 // with this the only thread: Seatbelt or Landlock in place; or under
 // bwrap, this host started again inside it (sbbwrap: --confined,
 // statefd, then rest), with the environment outer, which holds nothing
 // that steers the loader; or inside bwrap (confined), the fence. First
-// a TMPDIR programs could not write moves into scratch, in *env. A
+// a TMPDIR programs could not write moves into scratch, and tools'
+// caches into the repository's own (sbcaches), in *env. A
 // failure after a good probe means a bug or a crafted path: the caller
 // must never run unconfined, as only the engine chooses to (mode = off).
 // Returns why not, or empty once confined.
@@ -5878,6 +5897,7 @@ static Str sbconfine(Os *os, Arena *a, SbGuard *guard, Slice<Str> *env, b32 conf
     if (sp.tmpdir.len && (!real.len || !sandboxallows(&sp, real, 1))) {
         *env = envset(a, *env, "TMPDIR", sp.tmpdir, 0);
     }
+    sbcaches(os, a, &sp, env);
 
     Str why = {};
     if (guard->sbfail) {

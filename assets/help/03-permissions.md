@@ -123,14 +123,12 @@ Programs:
 
 - write, in Build mode, the working directory, the roots and the
   write grants, the session's scratch and work folders, the temporary folders
-  (unless `[guard] temp = ask`), the caches of common tools
-  (`~/.cache`, `~/Library/Caches`, `~/.npm`, Cargo's registry, Go's
-  module cache, Gradle's and Maven's), the folders `[sandbox]
-  writable` names, a linked worktree's git folder, and the `.git`
-  folder of a repository the session works in a subfolder of, so that
-  git commits there as from its top; in Plan mode
-  only the plan file, scratch, the temporary folders and caches; in
-  Bypass mode anywhere;
+  (unless `[guard] temp = ask`), the repository's own caches (below),
+  the folders `[sandbox] writable` names, a linked worktree's git
+  folder, and the `.git` folder of a repository the session works in a
+  subfolder of, so that git commits there as from its top; in Plan
+  mode only the plan file, scratch, the temporary folders and the
+  repository's caches; in Bypass mode anywhere;
 - never write, but in Bypass, Prospero's configuration (unless the
   file is granted for writes), git's own config and hooks
   (`.git/config`, `.git/hooks`, `.git/info`), nor other sessions'
@@ -186,8 +184,42 @@ Landlock holds less, and why bubblewrap was not used.
 
 It leaves gaps: a repository a command creates is not protected;
 services on TCP ports (databases, dev servers) are reachable; a
-writable cache can hold what your own builds later use; and in Bypass
-mode a program can change your shell's startup files or LaunchAgents.
+folder you add to `[sandbox] writable` is shared with your own runs;
+and in Bypass mode a program can change your shell's startup files or
+LaunchAgents.
+
+### Tools' caches
+
+Programs never write your own tools' caches (`~/.cache`,
+`~/Library/Caches`, uv's, ccache's, Go's, Cargo's, npm's and the
+rest): your own builds trust what is there without checking it again,
+so a command could leave something in one that runs later outside the
+sandbox. Each repository gets caches of its own instead, in the state
+directory's `cache` folder, shared by its sessions and their
+worktrees, and by no other repository; Plan mode's commands get
+another of their own, since they may not change what Build mode's
+run. Commands find them through the tools' own variables, which the sandbox sets where your value, or the
+tool's default, is not writable: `XDG_CACHE_HOME`, `UV_CACHE_DIR`,
+`PIP_CACHE_DIR`, `PRE_COMMIT_HOME`, Hugging Face's `HF_HUB_CACHE` and
+the like (its `HF_HOME`, with your token, stays where it is),
+`CCACHE_DIR`, `CLANG_MODULE_CACHE_PATH`, `GOCACHE`, `GOMODCACHE`,
+`CARGO_HOME`, `npm_config_cache`, Yarn's global folder, Bun's and
+Deno's,
+`GRADLE_USER_HOME`, NuGet's, `HOMEBREW_CACHE`, and Playwright's and
+Cypress's browsers where none are installed yet.
+
+So each repository's first build downloads and compiles afresh.
+NuGet and Maven (its repository moved through `MAVEN_OPTS`) still read
+your own packages, without writing them (Maven from 3.9). Cargo and Gradle keep their
+settings in the same folder as their caches, so sandboxed runs go
+without `~/.cargo/credentials.toml` and `~/.gradle/gradle.properties`.
+A folder no command has used for 30 days is deleted. To share a cache
+with your own runs anyway, knowing what that allows, add it to
+`[sandbox] writable`: its variable then stays as it is.
+
+Programs still cannot install a Python for uv, nor other tools' own
+programs (`uv python install`, `uv tool install`): those are not
+caches, so do it outside the sandbox.
 
 On Windows the sandbox is BaseContainer, which Windows 11 has from
 build 26100.9278 (26300.9550 on that branch). Programs read each fixed

@@ -9,8 +9,9 @@
 // The policy, as the file tools hold their paths: programs write the
 // workspace and write grants in Build, the plan file in Plan, anywhere
 // in Bypass; in Build and Plan also scratch, the temporary directories
-// (unless [guard] temp = ask), caches, devices, and in Build a linked
-// worktree's git dir; never the user's denies, and in Build and Plan
+// (unless [guard] temp = ask), the repository's own caches (in Bypass
+// too), the folders of [sandbox] writable, devices, and in Build a
+// linked worktree's git dir; never the user's denies, and in Build and Plan
 // never Prospero's configuration, git's control files, other sessions'
 // worktrees or scratch. They read anywhere but the denies, Prospero's
 // state (but what the session may reach there) and the files of file:
@@ -60,6 +61,7 @@ struct SandboxPlan {
     Slice<Str>           pins;     // writable folders that hold protected
                                    //   paths, which must not move
     Str                  tmpdir;   // TMPDIR where the run's is not writable
+    Str                  cachedir; // tools' caches (sandboxcacheenv)
     Slice<Str>           mkdirs;   // to make before the sandbox applies
     Str                  detail;   // the probe's (SbGuard sbdetail)
     Str                  state;    // the state directory, real
@@ -269,6 +271,10 @@ static SandboxPlan sandboxplan(Arena *a, SbGuard *bg, i32 platform)
     if (state.len) {
         sbrule(&w, state, 1, SBR_DENY, 1);
     }
+    if (bg->cachedir.len) {
+        // In the state directory, deeper, so that it opens again there
+        sbrule(&w, bg->cachedir, 1, SBR_ALLOW, 1);
+    }
     if ((plan || bypass) && bg->planfile.len) {
         sbrule(&w, bg->planfile, 0, SBR_ALLOW, 1);
     }
@@ -288,6 +294,9 @@ static SandboxPlan sandboxplan(Arena *a, SbGuard *bg, i32 platform)
             sbrule(&r, bg->planfile, 0, SBR_ALLOW, 1);
         }
     }
+    if (bg->cachedir.len) {
+        sbrule(&r, bg->cachedir, 1, SBR_ALLOW, 1);
+    }
 
     // The user's denies, and the roots inside them, which open them again
     for (iz i = 0; i < bg->g.holes.len; i++) {
@@ -305,6 +314,12 @@ static SandboxPlan sandboxplan(Arena *a, SbGuard *bg, i32 platform)
                     sbrule(&w, t->real, 1, SBR_ALLOW, 2);
                 }
             }
+        }
+        // The repository's caches, Prospero's own as the session's roots
+        // there are, where the variables lead
+        if (bg->cachedir.len && bg->cachedir!=h->real && within(h->real, bg->cachedir, win)) {
+            sbrule(&r, bg->cachedir, 1, SBR_ALLOW, 2);
+            sbrule(&w, bg->cachedir, 1, SBR_ALLOW, 2);
         }
     }
 
@@ -385,6 +400,10 @@ static SandboxPlan sandboxplan(Arena *a, SbGuard *bg, i32 platform)
         p.tmpdir = bg->scratchreal;
         p.mkdirs = push(a, p.mkdirs, bg->scratchreal);
     }
+    if (bg->cachedir.len) {
+        p.cachedir = bg->cachedir;
+        p.mkdirs   = push(a, p.mkdirs, bg->cachedir);
+    }
     p.detail  = bg->sbdetail;
     p.state   = state;
     p.cwd     = bg->g.cwd;
@@ -392,6 +411,418 @@ static SandboxPlan sandboxplan(Arena *a, SbGuard *bg, i32 platform)
     return p;
 }
 
+
+// Tools' caches
+//
+// A cache a sandboxed program writes, the user's own runs later trust:
+// none of uv, ccache, Go, Cargo or npm checks a cached entry against
+// its source again, so a shared cache is a way out of the sandbox. Its
+// programs write none of the user's caches; each tool's variable leads
+// instead into the repository's own folder (cachedir), which only runs
+// in that repository write, which write the repository itself anyway.
+// The host sets them from the plan, where the run's value, or the
+// tool's default, is not writable: one the user made so ([sandbox]
+// writable) stays shared, by the user's choice. A few are pinned where
+// they are, read in place (Hugging Face's home with its token, browsers
+// installed for tests), so that XDG_CACHE_HOME's move does not hide
+// them; and two read the user's own cache as a fallback they never
+// write (NuGet's fallback folders, Maven's tail).
+
+enum : i32 {
+    SBC_LINUX = 1,
+    SBC_MAC   = 2,
+    SBC_WIN   = 4,
+    SBC_POSIX = SBC_LINUX | SBC_MAC,
+    SBC_ALL   = SBC_LINUX | SBC_MAC | SBC_WIN,
+};
+
+enum : i32 {
+    SBC_MOVE,  // into the folder, unless writable where it is
+    SBC_PIN,   // where it is
+    SBC_HAVE,  // where it is if it exists or is writable, else moved
+};
+
+struct SbCacheVar {
+    Str name;
+    Str sub;   // in cachedir
+    i32 how;   // SBC_MOVE, _PIN, _HAVE
+    i32 on;    // SBC_LINUX, _MAC, _WIN
+};
+
+// In this order: XDG_CACHE_HOME first, as others follow it, and
+// HF_HOME before the caches inside it
+static SbCacheVar const sbcachevars[] = {
+    {"XDG_CACHE_HOME",           "xdg",                  SBC_MOVE, SBC_ALL},
+    {"UV_CACHE_DIR",             "uv",                   SBC_MOVE, SBC_ALL},
+    {"PIP_CACHE_DIR",            "pip",                  SBC_MOVE, SBC_ALL},
+    {"PRE_COMMIT_HOME",          "pre-commit",           SBC_MOVE, SBC_ALL},
+    {"HF_HOME",                  "",                     SBC_PIN,  SBC_ALL},
+    {"HF_HUB_CACHE",             "huggingface/hub",      SBC_MOVE, SBC_ALL},
+    {"HF_XET_CACHE",             "huggingface/xet",      SBC_MOVE, SBC_ALL},
+    {"HF_ASSETS_CACHE",          "huggingface/assets",   SBC_MOVE, SBC_ALL},
+    {"HF_DATASETS_CACHE",        "huggingface/datasets", SBC_MOVE, SBC_ALL},
+    {"HF_MODULES_CACHE",         "huggingface/modules",  SBC_MOVE, SBC_ALL},
+    {"CCACHE_DIR",               "ccache",               SBC_MOVE, SBC_ALL},
+    {"CLANG_MODULE_CACHE_PATH",  "clang/ModuleCache",    SBC_MOVE, SBC_ALL},
+    {"GOCACHE",                  "go/build",             SBC_MOVE, SBC_ALL},
+    {"GOMODCACHE",               "go/mod",               SBC_MOVE, SBC_ALL},
+    {"CARGO_HOME",               "cargo",                SBC_MOVE, SBC_ALL},
+    {"npm_config_cache",         "npm",                  SBC_MOVE, SBC_ALL},
+    // Not YARN_CACHE_FOLDER: Yarn 2+ takes it over a project's own
+    // .yarn/cache, and Yarn 1 follows XDG_CACHE_HOME, else falls back to
+    // a temporary folder when its own is not writable
+    {"YARN_GLOBAL_FOLDER",       "yarn/global",          SBC_MOVE, SBC_ALL},
+    {"BUN_INSTALL_CACHE_DIR",    "bun",                  SBC_MOVE, SBC_ALL},
+    {"DENO_DIR",                 "deno",                 SBC_MOVE, SBC_ALL},
+    {"GRADLE_USER_HOME",         "gradle",               SBC_MOVE, SBC_ALL},
+    {"NUGET_PACKAGES",           "nuget/packages",       SBC_MOVE, SBC_ALL},
+    {"NUGET_HTTP_CACHE_PATH",    "nuget/http",           SBC_MOVE, SBC_ALL},
+    {"NUGET_PLUGINS_CACHE_PATH", "nuget/plugins",        SBC_MOVE, SBC_ALL},
+    {"HOMEBREW_CACHE",           "homebrew",             SBC_MOVE, SBC_POSIX},
+    {"PLAYWRIGHT_BROWSERS_PATH", "ms-playwright",        SBC_HAVE, SBC_ALL},
+    {"CYPRESS_CACHE_FOLDER",     "cypress",              SBC_HAVE, SBC_ALL},
+};
+
+// The run's environment as a tool sees it, for its defaults.
+struct SbCacheSys {
+    Arena *a;
+    i32    on;      // SBC_LINUX, _MAC or _WIN
+    Str    darwin;  // macOS: DARWIN_USER_CACHE_DIR
+    b32  (*exists)(void *ctx, Str path);
+    void  *ctx;
+};
+
+static Str sbcget(SbCacheSys *c, Slice<Str> env, Str name)
+{
+    return envget(env, name, c->on==SBC_WIN);
+}
+
+static Str sbcat(SbCacheSys *c, Str dir, Str rest)
+{
+    return dir.len ? join(c->a, dir, rest) : Str{};
+}
+
+// Where a tool keeps what name names, by env as the tool works it out,
+// or empty where unknown, or a value that is no absolute path (such as
+// PLAYWRIGHT_BROWSERS_PATH=0), which the host leaves alone.
+static Str sbcwhere(SbCacheSys *c, Slice<Str> env, Str name)
+{
+    Str v = sbcget(c, env, name);
+    if (v.len) {
+        return pathroot(v, c->on==SBC_WIN) ? v : Str{};
+    }
+    b32 mac    = c->on == SBC_MAC;
+    b32 win    = c->on == SBC_WIN;
+    Str home   = sbcget(c, env, win ? Str("USERPROFILE") : Str("HOME"));
+    Str xdgset = sbcget(c, env, "XDG_CACHE_HOME");
+    Str xdg    = xdgset.len ? xdgset : sbcat(c, home, ".cache");
+    Str local  = win ? sbcget(c, env, "LOCALAPPDATA") : Str{};
+    Str lib    = mac ? sbcat(c, home, "Library/Caches") : Str{};
+    Str user   = win ? local : mac ? lib : xdg;  // the system's: Go's UserCacheDir
+    Str datas  = sbcget(c, env, "XDG_DATA_HOME");
+    Str data   = datas.len ? datas : sbcat(c, home, ".local/share");
+    auto at = [&](Str dir, Str rest) { return sbcat(c, dir, rest); };
+
+    if (name == "XDG_CACHE_HOME") {
+        return xdg;
+    } else if (name == "UV_CACHE_DIR") {
+        return win ? at(local, "uv/cache") : at(xdg, "uv");
+    } else if (name == "PIP_CACHE_DIR") {
+        // pip on macOS follows XDG_CACHE_HOME only when it is set
+        return win ? at(local, "pip/Cache") : mac && !xdgset.len ? at(lib, "pip") : at(xdg, "pip");
+    } else if (name == "PRE_COMMIT_HOME") {
+        return at(xdg, "pre-commit");
+    } else if (name == "HF_HOME") {
+        return at(xdg, "huggingface");
+    } else if (name == "HF_HUB_CACHE") {
+        return at(sbcwhere(c, env, "HF_HOME"), "hub");
+    } else if (name == "HF_XET_CACHE") {
+        return at(sbcwhere(c, env, "HF_HOME"), "xet");
+    } else if (name == "HF_ASSETS_CACHE") {
+        return at(sbcwhere(c, env, "HF_HOME"), "assets");
+    } else if (name == "HF_DATASETS_CACHE") {
+        return at(sbcwhere(c, env, "HF_HOME"), "datasets");
+    } else if (name == "HF_MODULES_CACHE") {
+        return at(sbcwhere(c, env, "HF_HOME"), "modules");
+    } else if (name == "CCACHE_DIR") {
+        Str legacy = at(home, ".ccache");
+        if (legacy.len && c->exists(c->ctx, legacy)) {
+            return legacy;
+        }
+        return win ? at(local, "ccache") : mac && !xdgset.len ? at(lib, "ccache") : at(xdg, "ccache");
+    } else if (name == "CLANG_MODULE_CACHE_PATH") {
+        return at(mac ? c->darwin : user, "clang/ModuleCache");
+    } else if (name == "GOCACHE") {
+        return at(user, "go-build");
+    } else if (name == "GOMODCACHE") {
+        Str gopath = cut(sbcget(c, env, "GOPATH"), win ? ';' : ':').head;
+        return at(gopath.len ? gopath : at(home, "go"), "pkg/mod");
+    } else if (name == "CARGO_HOME") {
+        return at(home, ".cargo");
+    } else if (name == "npm_config_cache") {
+        return win ? at(local, "npm-cache") : at(home, ".npm");
+    } else if (name == "YARN_GLOBAL_FOLDER") {
+        return at(home, ".yarn/berry");
+    } else if (name == "BUN_INSTALL_CACHE_DIR") {
+        Str bun = sbcget(c, env, "BUN_INSTALL");
+        return at(bun.len ? bun : at(home, ".bun"), "install/cache");
+    } else if (name == "DENO_DIR") {
+        return at(user, "deno");
+    } else if (name == "GRADLE_USER_HOME") {
+        return at(home, ".gradle");
+    } else if (name == "NUGET_PACKAGES") {
+        return at(home, ".nuget/packages");
+    } else if (name == "NUGET_HTTP_CACHE_PATH") {
+        return win ? at(local, "NuGet/v3-cache") : at(data, "NuGet/v3-cache");
+    } else if (name == "NUGET_PLUGINS_CACHE_PATH") {
+        return win ? at(local, "NuGet/plugins-cache") : at(data, "NuGet/plugins-cache");
+    } else if (name == "HOMEBREW_CACHE") {
+        return mac ? at(lib, "Homebrew") : at(xdg, "Homebrew");
+    } else if (name == "PLAYWRIGHT_BROWSERS_PATH") {
+        return at(user, "ms-playwright");
+    } else if (name == "CYPRESS_CACHE_FOLDER") {
+        return win ? at(local, "Cypress/Cache") : mac ? at(lib, "Cypress") : at(xdg, "Cypress");
+    }
+    return {};
+}
+
+// Whether two paths are one, by their spelling: on Windows either slash,
+// any case.
+static b32 sbcsame(Str x, Str y, b32 win)
+{
+    if (!win) {
+        return x == y;
+    } else if (x.len != y.len) {
+        return 0;
+    }
+    for (iz i = 0; i < x.len; i++) {
+        u8 p = x[i]=='\\' ? '/' : x[i];
+        u8 q = y[i]=='\\' ? '/' : y[i];
+        p = p>='A' && p<='Z' ? (u8)(p + 32) : p;
+        q = q>='A' && q<='Z' ? (u8)(q + 32) : q;
+        if (p != q) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+// A path of the folder's, in the system's spelling (backslashes on
+// Windows).
+static Str sbcpath(SbCacheSys *c, Str dir, Str sub)
+{
+    Str r = sub.len ? join(c->a, dir, sub) : clone(c->a, dir);
+    if (c->on == SBC_WIN) {
+        for (iz i = 0; i < r.len; i++) {
+            r.data[i] = r[i]=='/' ? '\\' : r[i];
+        }
+    }
+    return r;
+}
+
+static b32 sbcspace(Str s)
+{
+    for (iz i = 0; i < s.len; i++) {
+        if (s[i]==' ' || s[i]=='\t' || s[i]=='"' || s[i]=='\'') {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static b32 sbcfind(Str hay, Str needle)
+{
+    for (iz i = 0; i+needle.len <= hay.len; i++) {
+        if (takehead(cuthead(hay, i), needle.len) == needle) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// The run's environment env with the tools' cache variables set for
+// plan p (sandboxcacheenv's comment above), each a change only where a
+// tool would otherwise use a cache the run may not write, or one that
+// XDG_CACHE_HOME's move would hide. writable(path) says whether the
+// plan lets programs write path, resolved as the host resolves it.
+template<typename W>
+static Slice<Str> sandboxcacheenv(SbCacheSys *c, SandboxPlan *p, Slice<Str> env, W writable)
+{
+    Str dir = p->cachedir;
+    if (!dir.len) {
+        return env;
+    }
+    b32        win   = c->on == SBC_WIN;
+    Slice<Str> run   = env;  // as changed so far
+    auto       moved = [&](Str name, Str sub) {
+        Str now = sbcget(c, run, name);
+        return now.len && sbcsame(now, sbcpath(c, dir, sub), win);
+    };
+
+    for (iz i = 0; i < countof(sbcachevars); i++) {
+        SbCacheVar const *v = &sbcachevars[i];
+        if (!(v->on & c->on)) {
+            continue;
+        }
+        Str set  = sbcget(c, env, v->name);
+        Str orig = sbcwhere(c, env, v->name);
+        if (set.len && !orig.len) {
+            continue;  // not a path: the tool's own meaning
+        }
+        Str  now = sbcwhere(c, run, v->name);  // where it goes as things are
+        Str  to  = orig.len ? sbcpath(c, orig, {}) : orig;
+        b32  ok  = orig.len && writable(orig);
+        if (v->how==SBC_MOVE && !ok) {
+            to = sbcpath(c, dir, v->sub);
+        } else if (v->how==SBC_HAVE && !ok && !(orig.len && c->exists(c->ctx, orig))) {
+            to = sbcpath(c, dir, v->sub);
+        }
+        if (to.len && !(now.len && sbcsame(now, to, win))) {
+            run = envset(c->a, run, v->name, to, win);
+        }
+    }
+
+    // ccache: its configuration, which CCACHE_DIR moves along with the
+    // cache, and its temporary files, by default in XDG_RUNTIME_DIR
+    if (moved("CCACHE_DIR", "ccache")) {
+        // As ccache finds it: in its cache folder when CCACHE_DIR names
+        // one, on Windows, or the legacy ~/.ccache; else in XDG's
+        Str  cdir   = sbcwhere(c, env, "CCACHE_DIR");
+        Str  home   = sbcget(c, env, win ? Str("USERPROFILE") : Str("HOME"));
+        Str  legacy = sbcat(c, home, ".ccache");
+        Str  conf   = {};
+        if (sbcget(c, env, "CCACHE_DIR").len || win || (legacy.len && cdir==legacy)) {
+            conf = join(c->a, cdir, "ccache.conf");
+        } else {
+            Str cfgs = sbcget(c, env, "XDG_CONFIG_HOME");
+            conf = cfgs.len ? join(c->a, cfgs, "ccache/ccache.conf") :
+                   c->on==SBC_MAC ? sbcat(c, home, "Library/Preferences/ccache/ccache.conf") :
+                   sbcat(c, home, ".config/ccache/ccache.conf");
+        }
+        if (!sbcget(c, env, "CCACHE_CONFIGPATH").len && conf.len && c->exists(c->ctx, conf)) {
+            run = envset(c->a, run, "CCACHE_CONFIGPATH", sbcpath(c, conf, {}), win);
+        }
+        if (!sbcget(c, env, "CCACHE_TEMPDIR").len) {
+            run = envset(c->a, run, "CCACHE_TEMPDIR", sbcpath(c, dir, "ccache/tmp"), win);
+        }
+    }
+
+    // NuGet: the user's packages as a fallback folder, which it reads in
+    // place and never writes, and its scratch, where it keeps the locks
+    // on the packages: one for all the repository's runs, whose TMP each
+    // differs
+    if (moved("NUGET_PACKAGES", "nuget/packages")) {
+        Str pkgs = sbcwhere(c, env, "NUGET_PACKAGES");
+        if (!sbcget(c, env, "NUGET_FALLBACK_PACKAGES").len && pkgs.len &&
+                c->exists(c->ctx, pkgs)) {
+            run = envset(c->a, run, "NUGET_FALLBACK_PACKAGES", sbcpath(c, pkgs, {}), win);
+        }
+        if (!sbcget(c, env, "NUGET_SCRATCH").len) {
+            run = envset(c->a, run, "NUGET_SCRATCH", sbcpath(c, dir, "nuget/scratch"), win);
+        }
+    }
+
+    // Maven: its local repository moved, and the user's read as its tail
+    // (3.9 and later), unless the user names one, as system properties
+    // in MAVEN_OPTS, which every version passes to Java. mvn splits it
+    // into words, and mvn.cmd gives it to cmd.exe as it is: on Windows
+    // quoted, elsewhere none with a space
+    Str args = sbcget(c, env, "MAVEN_ARGS");
+    Str opts = sbcget(c, env, "MAVEN_OPTS");
+    Str m2   = sbcat(c, sbcget(c, env, win ? Str("USERPROFILE") : Str("HOME")), ".m2/repository");
+    Str mine = sbcpath(c, dir, "maven");
+    auto prop = [&](Buf *b, Str name, Str path) {
+        b32 q = win;  // mvn.cmd's cmd.exe parses &, |, ^, ( and spaces
+        print(b, b->len ? Str(" ") : Str{});
+        print(b, q ? Str("\"-D") : Str("-D"));
+        print(b, name);
+        putbyte(b, '=');
+        print(b, path);
+        print(b, q ? Str("\"") : Str{});
+    };
+    if (m2.len && !sbcfind(args, "maven.repo.local") && !sbcfind(opts, "maven.repo.local") &&
+            !writable(m2) && (win || !sbcspace(mine))) {
+        Buf b(c->a, opts.len + mine.len + m2.len + 64);
+        print(&b, opts);
+        prop(&b, "maven.repo.local", mine);
+        if (c->exists(c->ctx, m2) && (win || !sbcspace(m2))) {
+            prop(&b, "maven.repo.local.tail", sbcpath(c, m2, {}));
+        }
+        run = envset(c->a, run, "MAVEN_OPTS", finish(&b), win);
+    }
+    return run;
+}
+
+
+// A path as the plan matches it: real, or for a missing one, its
+// nearest folder's real path and the rest, as a program would make it.
+// Empty for one that is not absolute.
+static Str sbresolve(Os *os, Arena *a, Str path, b32 win)
+{
+    if (!path.len || !pathroot(path, win)) {
+        return {};
+    }
+    Str at   = normpath(a, path, path, win);
+    Str rest = {};
+    for (i32 n = 0; n < 256; n++) {
+        Str real = os_realpath(os, a, at);
+        if (real.len) {
+            // In the plan's spelling (Windows' realpath gives backslashes)
+            Str full = rest.len ? join(a, real, rest) : real;
+            return normpath(a, full, full, win);
+        }
+        if (at.len <= pathroot(at, win)) {
+            break;  // never above a root ("C:/", "//host/share/")
+        }
+        Str up = parentdir(at);
+        if (win && up.len==2 && up[1]==':') {
+            up = concat(a, up, "/");  // "C:" alone is that drive's cwd
+        } else if (win && pathroot(at, win) > up.len) {
+            up = takehead(at, pathroot(at, win));  // a share's root
+        }
+        if (!up.len || up==at) {
+            break;
+        }
+        rest = rest.len ? join(a, basename(at), rest) : basename(at);
+        at   = up;
+    }
+    return {};
+}
+
+struct SbExists {
+    Os    *os;
+    Arena *a;
+    b32    win;
+};
+
+static b32 sbexists(void *ctx, Str path)
+{
+    SbExists *x = (SbExists *)ctx;
+    if (!path.len || !pathroot(path, x->win)) {
+        return 0;
+    }
+    Str at = normpath(x->a, path, path, x->win);  // either slash
+    return os_stat(x->os, *x->a, at).type != STAT_MISSING;
+}
+
+// A host's run environment env with the tools' cache variables set for
+// plan p (sandboxcacheenv), on system on (SBC_LINUX, _MAC or _WIN).
+static Slice<Str> sbcachesfor(Os *os, Arena *a, SandboxPlan *p, Slice<Str> env,
+                              i32 on, Str darwin)
+{
+    SbExists   x = {os, a, on==SBC_WIN};
+    SbCacheSys c = {};
+    c.a      = a;
+    c.on     = on;
+    c.darwin = darwin;
+    c.exists = sbexists;
+    c.ctx    = &x;
+    b32 win  = on == SBC_WIN;
+    return sandboxcacheenv(&c, p, env, [&](Str path) {
+        Str real = sbresolve(os, a, path, win);
+        return real.len && sandboxallows(p, real, 1);
+    });
+}
 
 // Seatbelt (macOS): the plan as a profile for sandbox_init_with_parameters
 

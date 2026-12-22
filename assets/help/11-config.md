@@ -406,7 +406,8 @@ through this computer, which keeps its secrets
 - **`[sandbox]`**: the system's sandbox around the agent's commands
   ([Permissions](help:permissions#the-sandbox)): `mode` (`auto`, the
   default, `off` or `required`), `writable` folders beyond the
-  workspace and caches, and `services` to let through (`docker`,
+  workspace (such as a tool's cache you share with the sandbox), and
+  `services` to let through (`docker`,
   `tmux`, `display`, `editors`, `dbus`). Only your own file may set it.
 - **`[command NAME]`**: a program the agent runs as a tool of its own,
   named NAME, with no shell. `usage` is a form in a man page's synopsis

@@ -534,7 +534,8 @@ static CfgKey cfgschema[] = {
      "it from the computers relaying its models"},
     {"sandbox", "writable", CFG_PATHS, "", {}, {}, "sandbox",
      "More directories that sandboxed programs may write in Build and "
-     "Plan mode, such as a cache, separated by ;"},
+     "Plan mode, separated by ;, such as a tool's cache to share with "
+     "your own runs, which then trust what is there"},
     {"sandbox", "services", CFG_LIST, "", {}, "docker tmux display editors dbus windows",
      "sandbox",
      "Local services that sandboxed programs may reach, hidden otherwise: "

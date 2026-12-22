@@ -53,7 +53,8 @@ static void test_sandbox(Test *t)
     Str dirs[] = {"/w", "/w/.git", "/w/.git/hooks", "/w/.git/objects", "/w/sec",
                   "/w/sec/open", "/w/wt", "/w/src", "/grant", "/rgrant", "/state",
                   "/state/sess", "/state/run", "/tmp", "/tmp/p", "/tmp/p/me",
-                  "/tmp/p/other", "/cache", "/gd", "/cfg", "/out"};
+                  "/tmp/p/other", "/cache", "/gd", "/cfg", "/out", "/state/cache/k1",
+                  "/state/cache/k2"};
     for (iz i = 0; i < countof(dirs); i++) {
         os_mkdirs(os, *a, dirs[i]);
     }
@@ -84,7 +85,8 @@ static void test_sandbox(Test *t)
     bg.configdirs  = push(a, bg.configdirs, Str("/w/plugins"));  // a file in the workspace's
     bg.sandbox     = SANDBOX_SEATBELT;
     bg.temps       = push(a, bg.temps, Str("/tmp"));
-    bg.caches      = push(a, bg.caches, SbGuardPath{"/cache", GUARDP_CACHE});
+    bg.caches      = push(a, bg.caches, SbGuardPath{"/cache", GUARDP_WRITABLE});
+    bg.cachedir    = "/state/cache/k1";
     bg.gitdirs     = push(a, bg.gitdirs, Str("/gd"));
     bg.gitkeep     = push(a, bg.gitkeep, SbGuardPath{"/w/.git/config", GUARDP_FILE});
     bg.gitkeep     = push(a, bg.gitkeep, SbGuardPath{"/w/.git/hooks", GUARDP_DIR});
@@ -99,6 +101,7 @@ static void test_sandbox(Test *t)
         SbGuard back = sbguarddecode(a, data);
         expect(t, "sandbox guard round trip", istr(a, back.ok), "1");
         expect(t, "sandbox guard round trip again", sbguardencode(a, &back), data);
+        expect(t, "sandbox guard cachedir", back.cachedir, "/state/cache/k1");
         expect(t, "sandbox guard backend", istr(a, back.sandbox), istr(a, SANDBOX_SEATBELT));
         expect(t, "sandbox guard socket kind", istr(a, back.sockets[2].kind),
                istr(a, GUARDP_PREFIX));
@@ -138,6 +141,9 @@ static void test_sandbox(Test *t)
         {"/tmp/p/me/x",              "1", "1", "1"},
         {"/tmp/p/other/x",           "0", "0", "1"},
         {"/cache/x",                 "1", "1", "1"},
+        {"/state/cache/k1/uv/x",     "1", "1", "1"},  // the repository's caches
+        {"/state/cache/k2/uv/x",     "0", "0", "0"},  // another's
+        {"/state/cache/k1.used",     "0", "0", "0"},
         {"/gd/x",                    "1", "0", "1"},
         {"/cfg/prospero.ini",        "0", "0", "1"},
         {"/w/plugins/x.wasm",        "0", "0", "1"},
@@ -165,6 +171,7 @@ static void test_sandbox(Test *t)
             {"/state/other", "0"}, {"/state/sess/events.jsonl", "1"},
             {"/state/sess/plan.md", "1"}, {"/cfg/api.key", "0"},
             {"/cfg/prospero.ini", "1"}, {"/w/wt/x", "1"},
+            {"/state/cache/k1/uv/x", "1"}, {"/state/cache/k2/uv/x", "0"},
         };
         for (iz i = 0; i < countof(reads); i++) {
             Str name = concat(a, concat(a, concat(a, "sandbox read ", mnames[m]), " "),
@@ -541,7 +548,7 @@ static void test_sandbox(Test *t)
         wb.scratchreal = "C:/state/scratch/s1";
         wb.sandbox     = SANDBOX_BASECONTAINER;
         wb.caches      = push(a, wb.caches,
-                              SbGuardPath{"C:/Users/u/AppData/Local/uv/cache", GUARDP_CACHE});
+                              SbGuardPath{"C:/Users/u/AppData/Local/uv/cache", GUARDP_WRITABLE});
         wb.gitkeep     = push(a, wb.gitkeep, SbGuardPath{"C:/w/.git/config", GUARDP_FILE});
         wb.gitkeep     = push(a, wb.gitkeep, SbGuardPath{"C:/w/.git/hooks", GUARDP_DIR});
         wb.gitkeep     = push(a, wb.gitkeep, SbGuardPath{"C:/w/.git/commondir", GUARDP_FILE});
@@ -678,5 +685,248 @@ static void test_sandbox(Test *t)
             "\x00\x00\x00\x00\x00\x00\x00\x00\x10\x00\x00\x00\x01\x00\x00\x00";
         Str lenc = psecencode(a, &lp);
         expect(t, "psecencode listed", istr(a, lenc==Str{(u8 *)gold2, countof(gold2)-1}), "1");
+    }
+}
+
+// Tools' caches (sandboxcacheenv): each variable leads into the
+// repository's own folder, unless the run's value or the tool's default
+// is writable; Hugging Face's home and installed browsers pinned; NuGet
+// and Maven read the user's own as a fallback.
+static void test_sandboxcache(Test *t)
+{
+    Arena *a  = &t->perm;
+    Os    *os = newos(a, 1<<20);
+    Str dirs[] = {"/w", "/home/u", "/home/u/.cache", "/home/u/.cache/ms-playwright",
+                  "/home/u/.cache/uvshared", "/home/u/.m2/repository",
+                  "/home/u/.nuget/packages", "/home/u/.ccache", "/state/sess",
+                  "/state/cache/k1", "/xdgconf/ccache"};
+    for (iz i = 0; i < countof(dirs); i++) {
+        os_mkdirs(os, *a, dirs[i]);
+    }
+    os_write(os, *a, "/home/u/.ccache/ccache.conf", "max_size = 1G\n");
+    os_write(os, *a, "/xdgconf/ccache/ccache.conf", "max_size = 2G\n");
+
+    SbGuard bg = {};
+    bg.g         = newguard(os, a, "/w", "/home/u", {}, "/state/sess", 0);
+    bg.statereal = "/state";
+    bg.sandbox   = SANDBOX_SEATBELT;
+    bg.caches    = push(a, bg.caches, SbGuardPath{"/home/u/.cache/uvshared", GUARDP_WRITABLE});
+    bg.cachedir  = "/state/cache/k1";
+    SandboxPlan p = sandboxplan(a, &bg, 0);
+
+    auto envof = [&](Slice<Str> vars) { return vars; };
+    Slice<Str> base = {};
+    base = push(a, base, Str("HOME=/home/u"));
+    base = push(a, base, Str("PATH=/usr/bin"));
+    auto run = [&](Slice<Str> env, i32 on, SandboxPlan *pp) {
+        return sbcachesfor(os, a, pp, env, on, on==SBC_MAC ? Str("/var/folders/x/C") : Str{});
+    };
+    auto get = [&](Slice<Str> env, Str name) { return envget(env, name, 0); };
+
+    // Linux, nothing set: every cache moves, but what is read in place
+    {
+        Slice<Str> got = run(envof(base), SBC_LINUX, &p);
+        expect(t, "sbcache xdg", get(got, "XDG_CACHE_HOME"), "/state/cache/k1/xdg");
+        expect(t, "sbcache uv", get(got, "UV_CACHE_DIR"), "/state/cache/k1/uv");
+        expect(t, "sbcache pip", get(got, "PIP_CACHE_DIR"), "/state/cache/k1/pip");
+        expect(t, "sbcache go build", get(got, "GOCACHE"), "/state/cache/k1/go/build");
+        expect(t, "sbcache go mod", get(got, "GOMODCACHE"), "/state/cache/k1/go/mod");
+        expect(t, "sbcache cargo", get(got, "CARGO_HOME"), "/state/cache/k1/cargo");
+        expect(t, "sbcache gradle", get(got, "GRADLE_USER_HOME"), "/state/cache/k1/gradle");
+        expect(t, "sbcache clang", get(got, "CLANG_MODULE_CACHE_PATH"),
+               "/state/cache/k1/clang/ModuleCache");
+        expect(t, "sbcache hf home pinned", get(got, "HF_HOME"), "/home/u/.cache/huggingface");
+        expect(t, "sbcache hf hub", get(got, "HF_HUB_CACHE"), "/state/cache/k1/huggingface/hub");
+        expect(t, "sbcache playwright pinned", get(got, "PLAYWRIGHT_BROWSERS_PATH"),
+               "/home/u/.cache/ms-playwright");
+        expect(t, "sbcache cypress moved", get(got, "CYPRESS_CACHE_FOLDER"),
+               "/state/cache/k1/cypress");
+        // ccache: the legacy ~/.ccache, with its configuration kept
+        expect(t, "sbcache ccache", get(got, "CCACHE_DIR"), "/state/cache/k1/ccache");
+        expect(t, "sbcache ccache conf", get(got, "CCACHE_CONFIGPATH"),
+               "/home/u/.ccache/ccache.conf");
+        expect(t, "sbcache ccache tmp", get(got, "CCACHE_TEMPDIR"),
+               "/state/cache/k1/ccache/tmp");
+        expect(t, "sbcache nuget fallback", get(got, "NUGET_FALLBACK_PACKAGES"),
+               "/home/u/.nuget/packages");
+        expect(t, "sbcache nuget scratch", get(got, "NUGET_SCRATCH"),
+               "/state/cache/k1/nuget/scratch");
+        expect(t, "sbcache hf modules", get(got, "HF_MODULES_CACHE"),
+               "/state/cache/k1/huggingface/modules");
+        expect(t, "sbcache yarn", get(got, "YARN_CACHE_FOLDER"), "");
+        expect(t, "sbcache maven", get(got, "MAVEN_OPTS"),
+               "-Dmaven.repo.local=/state/cache/k1/maven "
+               "-Dmaven.repo.local.tail=/home/u/.m2/repository");
+        expect(t, "sbcache path kept", get(got, "PATH"), "/usr/bin");
+    }
+
+    // What the run names: kept if writable (the workspace, a writable
+    // folder), else moved; a value that is no path left alone
+    {
+        Slice<Str> env = envof(base);
+        env = push(a, env, Str("UV_CACHE_DIR=/w/.uvc"));
+        env = push(a, env, Str("GOCACHE=/home/u/gob"));
+        env = push(a, env, Str("PIP_CACHE_DIR=/home/u/.cache/uvshared/pip"));
+        env = push(a, env, Str("PLAYWRIGHT_BROWSERS_PATH=0"));
+        env = push(a, env, Str("MAVEN_ARGS=-B -Dmaven.repo.local=/m2"));
+        env = push(a, env, Str("XDG_CONFIG_HOME=/xdgconf"));
+        env = push(a, env, Str("CCACHE_DIR=/home/u/cc"));
+        Slice<Str> got = run(env, SBC_LINUX, &p);
+        expect(t, "sbcache kept workspace", get(got, "UV_CACHE_DIR"), "/w/.uvc");
+        expect(t, "sbcache kept writable", get(got, "PIP_CACHE_DIR"),
+               "/home/u/.cache/uvshared/pip");
+        expect(t, "sbcache moved", get(got, "GOCACHE"), "/state/cache/k1/go/build");
+        expect(t, "sbcache not a path", get(got, "PLAYWRIGHT_BROWSERS_PATH"), "0");
+        expect(t, "sbcache maven named", get(got, "MAVEN_OPTS"), "");
+        // A CCACHE_DIR set names its configuration, missing: none
+        expect(t, "sbcache ccache named", get(got, "CCACHE_DIR"), "/state/cache/k1/ccache");
+        expect(t, "sbcache ccache named conf", get(got, "CCACHE_CONFIGPATH"), "");
+    }
+
+    // A writable XDG_CACHE_HOME stays, and so then does all that follows
+    // it, with nothing set; a writable default pinned as XDG moves
+    {
+        SbGuard wg = bg;
+        wg.caches = push(a, wg.caches, SbGuardPath{"/home/u/.cache", GUARDP_WRITABLE});
+        SandboxPlan wp = sandboxplan(a, &wg, 0);
+        Slice<Str> got = run(envof(base), SBC_LINUX, &wp);
+        expect(t, "sbcache xdg writable", get(got, "XDG_CACHE_HOME"), "");
+        expect(t, "sbcache uv follows", get(got, "UV_CACHE_DIR"), "");
+        expect(t, "sbcache hf follows", get(got, "HF_HOME"), "");
+        expect(t, "sbcache gomod still", get(got, "GOMODCACHE"), "/state/cache/k1/go/mod");
+
+        Slice<Str> env = envof(base);
+        env = push(a, env, Str("UV_CACHE_DIR=/home/u/.cache/uvshared"));
+        got = run(env, SBC_LINUX, &p);
+        expect(t, "sbcache writable default", get(got, "UV_CACHE_DIR"),
+               "/home/u/.cache/uvshared");
+    }
+
+    // ccache's configuration in XDG's, as it reads it with no ~/.ccache
+    {
+        Os *o2 = newos(a, 1<<16);
+        os_mkdirs(o2, *a, "/home/v/.config/ccache");
+        os_mkdirs(o2, *a, "/state/cache/k1");
+        os_mkdirs(o2, *a, "/w");
+        os_write(o2, *a, "/home/v/.config/ccache/ccache.conf", "x");
+        SbGuard vg = bg;
+        vg.g = newguard(o2, a, "/w", "/home/v", {}, "/state/sess", 0);
+        SandboxPlan vp = sandboxplan(a, &vg, 0);
+        Slice<Str> env = {};
+        env = push(a, env, Str("HOME=/home/v"));
+        Slice<Str> got = sbcachesfor(o2, a, &vp, env, SBC_LINUX, {});
+        expect(t, "sbcache ccache xdg conf", get(got, "CCACHE_CONFIGPATH"),
+               "/home/v/.config/ccache/ccache.conf");
+        expect(t, "sbcache no m2 tail", get(got, "MAVEN_OPTS"),
+               "-Dmaven.repo.local=/state/cache/k1/maven");
+        expect(t, "sbcache no nuget fallback", get(got, "NUGET_FALLBACK_PACKAGES"), "");
+    }
+
+    // MAVEN_OPTS added to
+    {
+        Slice<Str> env = envof(base);
+        env = push(a, env, Str("MAVEN_OPTS=-Xmx1g"));
+        Slice<Str> got = run(env, SBC_LINUX, &p);
+        expect(t, "sbcache maven opts", get(got, "MAVEN_OPTS"),
+               "-Xmx1g -Dmaven.repo.local=/state/cache/k1/maven "
+               "-Dmaven.repo.local.tail=/home/u/.m2/repository");
+    }
+
+    // A user's deny over the state directory leaves the repository's
+    // caches open, as the session's own folders there
+    {
+        SbGuard dg = bg;
+        guarddeny(os, a, &dg.g, "/state");
+        SandboxPlan dp = sandboxplan(a, &dg, 0);
+        expect(t, "sbcache denied state", istr(a, sandboxallows(&dp, "/state/cache/k1/uv/x", 1) &&
+               sandboxallows(&dp, "/state/cache/k1/uv/x", 0) &&
+               !sandboxallows(&dp, "/state/cache/k2/x", 1)), "1");
+    }
+
+    // macOS: the system's caches, and clang's in DARWIN_USER_CACHE_DIR
+    {
+        Slice<Str> got = run(envof(base), SBC_MAC, &p);
+        expect(t, "sbcache mac clang", get(got, "CLANG_MODULE_CACHE_PATH"),
+               "/state/cache/k1/clang/ModuleCache");
+        expect(t, "sbcache mac go", get(got, "GOCACHE"), "/state/cache/k1/go/build");
+        expect(t, "sbcache mac brew", get(got, "HOMEBREW_CACHE"), "/state/cache/k1/homebrew");
+    }
+
+    // Bypass: everything writable, nothing changed; no folder, likewise
+    {
+        SbGuard yg = bg;
+        yg.mode = GUARD_BYPASS;
+        SandboxPlan yp = sandboxplan(a, &yg, 0);
+        Slice<Str> got = run(envof(base), SBC_LINUX, &yp);
+        expect(t, "sbcache bypass", istr(a, got.len), istr(a, base.len));
+        SbGuard ng = bg;
+        ng.cachedir = {};
+        SandboxPlan np = sandboxplan(a, &ng, 0);
+        got = run(envof(base), SBC_LINUX, &np);
+        expect(t, "sbcache none", istr(a, got.len), istr(a, base.len));
+        expect(t, "sbcache mkdirs", istr(a, p.mkdirs.len && p.mkdirs[p.mkdirs.len-1]=="/state/cache/k1"), "1");
+    }
+
+    // Windows: backslashes, LOCALAPPDATA's defaults, names in any case
+    {
+        Str wdirs[] = {"C:/w", "C:/Users/u/AppData/Local", "C:/state/sess",
+                       "C:/state/cache/k1", "C:/Users/u/.nuget/packages"};
+        for (iz i = 0; i < countof(wdirs); i++) {
+            os_mkdirs(os, *a, wdirs[i]);
+        }
+        SbGuard wb = {};
+        wb.g         = newguard(os, a, "C:/w", "C:/Users/u", {}, "C:/state/sess", 1);
+        wb.statereal = "C:/state";
+        wb.sandbox   = SANDBOX_BASECONTAINER;
+        wb.cachedir  = "C:/state/cache/k1";
+        SandboxPlan wp = sandboxplan(a, &wb, 0);
+        Slice<Str> env = {};
+        env = push(a, env, Str("USERPROFILE=C:\\Users\\u"));
+        env = push(a, env, Str("LOCALAPPDATA=C:\\Users\\u\\AppData\\Local"));
+        env = push(a, env, Str("uv_cache_dir=C:\\w\\uvc"));
+        Slice<Str> got = sbcachesfor(os, a, &wp, env, SBC_WIN, {});
+        auto wget = [&](Str name) { return envget(got, name, 1); };
+        expect(t, "sbcache win xdg", wget("XDG_CACHE_HOME"), "C:\\state\\cache\\k1\\xdg");
+        expect(t, "sbcache win uv kept", wget("UV_CACHE_DIR"), "C:\\w\\uvc");
+        expect(t, "sbcache win pip", wget("PIP_CACHE_DIR"), "C:\\state\\cache\\k1\\pip");
+        expect(t, "sbcache win nuget", wget("NUGET_PACKAGES"),
+               "C:\\state\\cache\\k1\\nuget\\packages");
+        expect(t, "sbcache win nuget fallback", wget("NUGET_FALLBACK_PACKAGES"),
+               "C:\\Users\\u\\.nuget\\packages");
+        expect(t, "sbcache win brew", wget("HOMEBREW_CACHE"), "");
+        expect(t, "sbcache win maven", wget("MAVEN_OPTS"),
+               "\"-Dmaven.repo.local=C:\\state\\cache\\k1\\maven\"");
+
+        // sbresolve: Windows' realpath spelling made the plan's, a missing
+        // path under a drive's root or a share's never resolved above it
+        os->winreal = 1;
+        os_mkdirs(os, *a, "C:/");
+        expect(t, "sbresolve win drive", sbresolve(os, a, "C:\\missing\\x", 1),
+               "C:/missing/x");
+        expect(t, "sbresolve win real", sbresolve(os, a, "C:\\w\\uvc\\y", 1),
+               "C:/w/uvc/y");
+        expect(t, "sbresolve win share", sbresolve(os, a, "\\\\h\\s\\x", 1), "");
+        got = sbcachesfor(os, a, &wp, env, SBC_WIN, {});
+        expect(t, "sbcache win real uv kept", wget("UV_CACHE_DIR"), "C:\\w\\uvc");
+        os->winreal = 0;
+
+        // Maven, its folder's path with a space: quoted, as mvn.cmd
+        // passes it whole
+        os_mkdirs(os, *a, "C:/st ate/cache/k1");
+        SbGuard sb = wb;
+        sb.statereal = "C:/st ate";
+        sb.cachedir  = "C:/st ate/cache/k1";
+        SandboxPlan sp = sandboxplan(a, &sb, 0);
+        got = sbcachesfor(os, a, &sp, env, SBC_WIN, {});
+        expect(t, "sbcache win maven space", wget("MAVEN_OPTS"),
+               "\"-Dmaven.repo.local=C:\\st ate\\cache\\k1\\maven\"");
+        // ... and elsewhere none, which mvn would split
+        SbGuard pb = bg;
+        os_mkdirs(os, *a, "/st ate/cache/k1");
+        pb.statereal = "/st ate";
+        pb.cachedir  = "/st ate/cache/k1";
+        SandboxPlan pp = sandboxplan(a, &pb, 0);
+        expect(t, "sbcache posix maven space",
+               get(run(envof(base), SBC_LINUX, &pp), "MAVEN_OPTS"), "");
     }
 }

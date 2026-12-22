@@ -16101,8 +16101,9 @@ static void drawperms(Gui *g)
                    p->sandbox=="basecontainer" ? Str("BaseContainer") : p->sandbox;
         Str line = concat(&a, concat(&a, "Commands run sandboxed (", name),
                           "): their programs write only where the agent writes "
-                          "without asking, and in temporary folders and caches, "
-                          "never git's config or hooks; they read anything but "
+                          "without asking, and in temporary folders and the "
+                          "repository's own caches, never your tools' caches, "
+                          "git's config or hooks; they read anything but "
                           "denied paths and Prospero's own state.");
         ImGui::TextDisabled("%.*s", (int)line.len, (char *)line.data);
         if (p->sandbox == "landlock") {

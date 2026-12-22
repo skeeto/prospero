@@ -478,15 +478,16 @@ a session's commands get changes, the agent is told.
 
     [sandbox]
     mode     = auto          ; the default, or off, or required
-    writable = ~/.ccache     ; more folders programs may write
+    writable = ~/.ccache     ; more folders programs may write, shared
     services = docker        ; docker, tmux, display, editors, dbus, windows
     bwrap    = /opt/bin/bwrap ; Linux: if not /usr/bin/bwrap or /bin/bwrap
 
 In Build mode programs write the workspace, the write grants, scratch,
 the session's work folder, the temporary folders (unless `[guard] temp
-= ask`), known caches and `writable`'s folders, a linked worktree's
-git folder, and the `.git` folder of a repository whose subfolder the
-session works in; in Plan mode the plan file, scratch, temp and caches; in
+= ask`), the repository's caches and `writable`'s folders, a linked
+worktree's git folder, and the `.git` folder of a repository whose
+subfolder the session works in; in Plan mode the plan file, scratch,
+temp and the repository's caches; in
 Bypass anywhere. They never write denied paths or Prospero's state
 directory (but the session's work folder), and but in
 Bypass never Prospero's configuration files (unless granted), git's
@@ -530,8 +531,43 @@ fail with every command (a login profile, fish's `fish_variables`).
 Not sandboxed: Terminal tabs and their Run blocks, commands
 (`[command NAME]`), evals' task commands, grep and glob, the reaper and
 the engine. Gaps: repositories a command creates, services on TCP
-ports, caches your own builds read later, persistence in Bypass (shell
-startup files, LaunchAgents), and hard links made before the sandbox.
+ports, `writable` folders (shared with your own runs), persistence in
+Bypass (shell startup files, LaunchAgents), and hard links made before
+the sandbox (an install that links files from a shared cache, as uv
+and pnpm do on Linux and Windows, links them into the workspace).
+
+Programs write none of the user's tools' caches, which the user's own
+builds trust (uv, ccache, Go, Cargo and npm check no cached entry
+against its source again). Each repository has caches of its own,
+`STATE/cache/KEY`, keyed by its common git folder (so its linked
+worktrees share them; outside git, the working directory), written
+only by sandboxed runs in that repository (Plan mode's in
+`KEY.plan` beside it, which Build's runs never read) and deleted
+after 30 days unused. A `.git` a command could have written never
+names another repository: a `.git` folder counts by its own place,
+and a `.git` file by its common folder only when git's records there
+(its `worktrees/NAME`) name it back. The sandbox sets each tool's
+variable there where the run's value, or the tool's default, is not
+writable: `XDG_CACHE_HOME`,
+`UV_CACHE_DIR`, `PIP_CACHE_DIR`, `PRE_COMMIT_HOME`, `HF_HUB_CACHE`,
+`HF_XET_CACHE`, `HF_ASSETS_CACHE`, `HF_DATASETS_CACHE`,
+`HF_MODULES_CACHE`, `CCACHE_DIR`
+(with `CCACHE_CONFIGPATH` for the user's configuration and
+`CCACHE_TEMPDIR`), `CLANG_MODULE_CACHE_PATH`, `GOCACHE`, `GOMODCACHE`,
+`CARGO_HOME`, `npm_config_cache`, `YARN_GLOBAL_FOLDER` (not
+`YARN_CACHE_FOLDER`, which Yarn 2+ would take over a project's own
+`.yarn/cache`: Yarn 1 follows `XDG_CACHE_HOME`, or falls back to a
+temporary folder), `BUN_INSTALL_CACHE_DIR`, `DENO_DIR`,
+`GRADLE_USER_HOME`, `NUGET_PACKAGES` (with the user's as
+`NUGET_FALLBACK_PACKAGES`, and `NUGET_SCRATCH`),
+`NUGET_HTTP_CACHE_PATH`, `NUGET_PLUGINS_CACHE_PATH` and
+`HOMEBREW_CACHE`; Maven gets `-Dmaven.repo.local` in `MAVEN_OPTS`,
+with the user's repository as its read-only tail (Maven 3.9+), quoted
+on Windows, where cmd.exe reads it, and none on other systems for a
+path with a space, which mvn splits. `HF_HOME` (the token),
+and Playwright's and Cypress's installed browsers, stay where they
+are as `XDG_CACHE_HOME` moves. A folder in `writable` keeps its
+variable, shared.
 Under bwrap, a stop in a run's first few milliseconds waits for the
 kill at the end of `stop_grace`.
 
@@ -571,11 +607,11 @@ folders; a protected path that doesn't exist yet is denied, so nothing
 makes it. A hidden folder that holds one programs reach, as the state
 directory holds a session's own folder, shows its names and attributes
 but not its files' contents, as on macOS, since git stats every folder
-above a repository. Its caches are uv's, pip's, npm's, Go's build cache, ccache
-and NuGet's. Programs reach the internet, the local network and
+above a repository. Tools' caches move as on the other systems.
+Programs reach the internet, the local network and
 loopback, so a local sshd, with the user's keys readable, is a way
 out, as on Linux. Windows sets its own TMP, TEMP and LOCALAPPDATA in a
-container; the run's are put back. While a command runs the folders
+container; the run's are put back, and the caches' variables set. While a command runs the folders
 above git's control files in the workspace (`.git`, `.git/modules/M`)
 are held open and cannot be renamed, by the user either. MSYS2 and
 Cygwin programs fail to start in it, refused the folder their runtime

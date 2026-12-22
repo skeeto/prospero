@@ -8455,53 +8455,14 @@ static void sbprefix(Engine *e, Arena *a, Slice<SbGuardPath> *ps, Str dir, Str p
     }
 }
 
-// Where tools keep caches, which sandboxed programs may write in Build
-// and Plan, from the engine's own environment (never a run's), then the
-// folders of [sandbox] writable. Never where programs are installed.
-static Slice<SbGuardPath> sandboxcaches(Engine *e, Arena *a)
+// The folders of [sandbox] writable, which sandboxed programs may write
+// in Build and Plan, the user's own choice: a tool's shared cache there
+// is shared with the user's own runs, which trust it. Tools' caches are
+// otherwise the repository's own (sandboxcachedir).
+static Slice<SbGuardPath> sandboxwritable(Engine *e, Arena *a)
 {
     Slice<SbGuardPath> r    = {};
-    b32                  win  = HOST_WINDOWS;
-    Str                  home = e->home;
-    auto env = [&](Str name) { return envget(e->env, name, win); };
-    auto at  = [&](Str dir, Str name) { return dir.len ? join(a, dir, name) : Str{}; };
-
-    Str xdg = env("XDG_CACHE_HOME");
-    sbpath(e, a, &r, xdg.len ? xdg : at(home, ".cache"), GUARDP_CACHE);
-    #ifdef __APPLE__
-    sbpath(e, a, &r, at(home, "Library/Caches"), GUARDP_CACHE);
-    // DARWIN_USER_CACHE_DIR, beside DARWIN_USER_TEMP_DIR: .../T -> .../C
-    for (iz i = 0; i < e->tempdirs.len; i++) {
-        Str tmp = e->tempdirs[i];
-        if (startswith(tmp, "/var/folders/") && endswith(tmp, "/T")) {
-            sbpath(e, a, &r, concat(a, takehead(tmp, tmp.len-1), "C"), GUARDP_CACHE);
-        }
-    }
-    #endif
-    sbpath(e, a, &r, at(home, ".npm"), GUARDP_CACHE);
-    Str cargo = env("CARGO_HOME");
-    cargo = cargo.len ? cargo : at(home, ".cargo");
-    sbpath(e, a, &r, at(cargo, "registry"), GUARDP_CACHE);
-    sbpath(e, a, &r, at(cargo, "git"), GUARDP_CACHE);
-    Str gomod = env("GOMODCACHE");
-    if (!gomod.len) {
-        Str gopath = cut(env("GOPATH"), win ? ';' : ':').head;
-        gomod = at(gopath.len ? gopath : at(home, "go"), "pkg/mod");
-    }
-    sbpath(e, a, &r, gomod, GUARDP_CACHE);
-    sbpath(e, a, &r, env("GOCACHE"), GUARDP_CACHE);
-    sbpath(e, a, &r, at(home, ".gradle/caches"), GUARDP_CACHE);
-    sbpath(e, a, &r, at(home, ".m2/repository"), GUARDP_CACHE);
-    if (win) {
-        Str local = env("LOCALAPPDATA");
-        sbpath(e, a, &r, at(local, "uv/cache"), GUARDP_CACHE);
-        sbpath(e, a, &r, at(local, "pip/Cache"), GUARDP_CACHE);
-        sbpath(e, a, &r, at(local, "npm-cache"), GUARDP_CACHE);
-        sbpath(e, a, &r, at(local, "go-build"), GUARDP_CACHE);
-        sbpath(e, a, &r, at(local, "ccache"), GUARDP_CACHE);
-        sbpath(e, a, &r, at(home, ".nuget/packages"), GUARDP_CACHE);
-    }
-    Slice<Str> more = cfgpaths(e->cfg, a, "sandbox", "", "writable", home);
+    Slice<Str>         more = cfgpaths(e->cfg, a, "sandbox", "", "writable", e->home);
     for (iz i = 0; i < more.len; i++) {
         sbpath(e, a, &r, more[i], GUARDP_WRITABLE);
     }
@@ -8784,6 +8745,94 @@ static void sandboxgits(Session *s, Arena *a, SbGuard *bg)
     }
 }
 
+// Sandboxed programs' caches (sandboxcacheenv): a folder of the
+// repository's own in the state directory, STATE/cache/KEY, keyed by its
+// .git folder, so that sessions in its subfolders share it (they write
+// that .git already: sandboxgit), as do its linked worktrees
+// (subagents') by their common dir; outside git by the working
+// directory. Only runs in that repository write it, and never the
+// user's own runs. A command can write a .git where the session works,
+// so nothing it could have written names another repository: the .git
+// folder by its own place, never through a link or a commondir, and a
+// .git file's common dir only when git's own records there point back
+// to it (worktrees/NAME, which only its repository writes, naming this
+// .git). Else the .git file's own place. In Plan mode, a folder of its
+// own beside it, KEY.plan: Plan's runs may not write what Build's run,
+// and inside KEY a Build run could put a link in its place. Each has a
+// .used beside it is touched at most every CACHE_TOUCH, as
+// cacheprune goes by it. Empty without a state directory.
+enum : i64 {
+    CACHE_TOUCH = (i64)60*60*1000,     // ms
+    CACHE_DAYS  = 30,                  // unused this long, a cache goes
+};
+
+static Str sandboxcachedir(Session *s, Arena *a, Str statereal, b32 plan)
+{
+    Engine *e   = s->e;
+    Os     *os  = e->os;
+    b32     win = HOST_WINDOWS;
+    Str     cwd = sbreal(e, a, s->cwd);
+    if (!statereal.len || !cwd.len) {
+        return {};
+    }
+    Str id  = cwd;  // what names the repository
+    Str top = cwd;  // real, as are its parents
+    for (i32 n = 0; top.len && n < 64; n++) {
+        Str  dotgit = join(a, top, ".git");
+        Stat st     = os_stat(os, *a, dotgit);
+        if (st.type == STAT_DIR) {
+            id = dotgit;  // by its place, not where a link leads
+            break;
+        } else if (st.type == STAT_FILE) {
+            id = dotgit;
+            Str g      = gitdirat(os, a, top, win);
+            Str greal  = g.len ? sbreal(e, a, g) : Str{};
+            Str common = greal.len ? gitline(os, a, join(a, greal, "commondir")) : Str{};
+            Str c      = common.len ? sbreal(e, a, normpath(a, greal, common, win)) : Str{};
+            Str back   = greal.len ? gitline(os, a, join(a, greal, "gitdir")) : Str{};
+            Str link   = back.len ? normpath(a, greal, back, win) : Str{};
+            b32 linked = c.len && parentdir(greal)==join(a, c, "worktrees") &&
+                         basename(link)==".git" && sbreal(e, a, parentdir(link))==top;
+            id = linked ? c : dotgit;
+            break;
+        }
+        Str up = parentdir(top);
+        if (!up.len || up==top) {
+            break;
+        }
+        top = up;
+    }
+
+    // A hash of it for the name, readable by its last name, the top's for
+    // a repository's .git folder
+    Str  name = basename(id)==".git" ? basename(parentdir(id)) : basename(id);
+    Str  fold = clone(a, id);
+    for (iz i = 0; win && i < fold.len; i++) {
+        fold.data[i] = lowercase(fold[i]);
+    }
+    Buf  b(a, 64);
+    printhex(&b, hash(fold), 16);
+    putbyte(&b, '-');
+    iz n = 0;
+    for (iz i = 0; i < name.len && n < 40; i++, n++) {
+        u8  c  = name[i];
+        b32 ok = (c>='a' && c<='z') || (c>='A' && c<='Z') || (c>='0' && c<='9') ||
+                 c=='.' || c=='_' || c=='-';
+        putbyte(&b, ok ? c : '-');
+    }
+    Str key = finish(&b);
+    Str dir = join(a, join(a, statereal, "cache"), key);
+
+    Str  run  = plan ? concat(a, dir, ".plan") : dir;
+    os_mkdirs(os, *a, run);
+    Str  used = concat(a, run, ".used");
+    Stat st   = os_stat(os, *a, used);
+    if (st.type==STAT_MISSING || os_time(os)-st.mtime >= CACHE_TOUCH) {
+        os_write(os, *a, used, "");
+    }
+    return run;
+}
+
 // Whether the file tools' write of path reaches git's control files,
 // which git runs outside any sandbox: asked about every time, as the
 // configuration is (Build and Plan; Bypass asks about nothing).
@@ -8821,7 +8870,7 @@ static void sandboxguard(Session *s, Arena *a, SbGuard *bg, i32 sb)
             }
         }
     }
-    bg->caches  = sandboxcaches(e, a);
+    bg->caches  = sandboxwritable(e, a);
     bg->sockets = sandboxsockets(e, a);
     bg->runtime = sandboxruntime(e, a);
     if (s->scratch.len) {
@@ -8829,6 +8878,7 @@ static void sandboxguard(Session *s, Arena *a, SbGuard *bg, i32 sb)
         bg->peers = base.len ? sbreal(e, a, base) : Str{};
     }
     sandboxgits(s, a, bg);
+    bg->cachedir = sandboxcachedir(s, a, bg->statereal, bg->mode==GUARD_PLAN);
 }
 
 static i32 jobsrunning(Session *);
@@ -31735,6 +31785,46 @@ static Str trashpurge(Engine *e, Arena *a, i64 olderms, Slice<Str> *deleted)
     return first;
 }
 
+// Sandboxed programs' caches (sandboxcachedir) unused CACHE_DAYS, by
+// their KEY.used (else the folder's own time), removed as trees are
+// (toremove), with stray marks. A run that starts meanwhile makes its
+// folder again, empty.
+static void cacheprune(Engine *e, Arena scratch)
+{
+    if (!e->statedir.len) {
+        return;
+    }
+    Str        dir  = join(&scratch, e->statedir, "cache");
+    i64        now  = os_time(e->os);
+    Slice<Str> gone  = {};
+    Slice<Str> useds = {};
+    Slice<Str> sids  = {};
+    for (Dirent *d = os_list(e->os, &scratch, dir); d; d = d->next) {
+        Str path = join(&scratch, dir, d->name);
+        if (!d->isdir) {
+            Str owner = endswith(path, ".used") ? cuttail(path, 5) : Str{};
+            if (owner.len && os_stat(e->os, scratch, owner).type==STAT_MISSING) {
+                os_remove(e->os, scratch, path);
+            }
+            continue;
+        }
+        Str  used = concat(&scratch, path, ".used");
+        Stat st   = os_stat(e->os, scratch, used);
+        st = st.type==STAT_MISSING ? os_stat(e->os, scratch, path) : st;
+        if (st.type==STAT_MISSING || now-st.mtime >= (i64)CACHE_DAYS*DAY_MS) {
+            gone  = push(&scratch, gone, path);
+            useds = push(&scratch, useds, used);
+            sids  = push(&scratch, sids, concat(&scratch, "cache-", d->name));
+        }
+    }
+    // Past all that scratch holds, each in turn
+    for (iz i = 0; i < gone.len; i++) {
+        if (toremove(e, scratch, gone[i], sids[i])) {
+            os_remove(e->os, scratch, useds[i]);
+        }
+    }
+}
+
 // trash.empty: every session in the Trash, for good, as trashpurge
 // can. The reply lists the sessions deleted, and why one stayed.
 static void cmdtrashempty(Engine *e, Arena scratch, i64 id)
@@ -34990,6 +35080,7 @@ static void enginethread(void *arg)
             Arena      t    = newarena(e->scratch);
             Slice<Str> gone = {};
             trashpurge(e, &t, trashdays(e)*DAY_MS, &gone);
+            cacheprune(e, t);
             e->trashat = os_ticks(e->os) + TRASH_EVERY*(i64)MS;
         }
         b32 ends = e->wtends.len && os_ticks(e->os)>=e->wtendsat;
