@@ -2611,15 +2611,14 @@ static Args parseargs(Arena *a, i32 tool, Str raw, i32 edit)
         r.background = argbool(a, &r, j, "background");
         r.shell      = trim(argstr(a, &r, j, "shell", 0));
         r.desc       = jobdesc(a, argstr(a, &r, j, "description", 0));
-        i64 max = r.background ? JOB_MAX : SHELL_MAX;
         if (r.command.data && !trim(r.command).len) {
             issue(a, &r, "command", "must not be empty");
         }
         if (r.timeout == 0) {
             issue(a, &r, "timeout", "0 is not allowed: give 1 to 600 seconds, "
                                     "or leave it out for the default of 120");
-        } else if (r.timeout > max) {
-            r.timeout = max;  // clamped, not refused
+        } else if (r.timeout>SHELL_MAX && !r.background) {
+            r.timeout = SHELL_MAX;  // clamped, not refused; a job's by startjob
         } else if (r.timeout < -1) {
             issue(a, &r, "timeout", "must be 1 to 600 seconds");
         }

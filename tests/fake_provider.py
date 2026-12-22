@@ -869,6 +869,17 @@ def sc_job_tools(model, n, req):
         yield from answer(model, "Killed the job.")
 
 
+def sc_job_limit(model, n, req):
+    # Under the configured limit, over it, and none asked for
+    if n == 0:
+        yield from calls(model, n, [
+            ("shell", {"command": "echo hi", "background": True, **more})
+            for more in ({"timeout": 9000}, {"timeout": 99999}, {})
+        ])
+    else:
+        yield from answer(model, "Started.")
+
+
 def sc_job_list_cap(model, n, req):
     # More ended jobs than jobs lists: the rest are in a file (#153)
     if n == 0:

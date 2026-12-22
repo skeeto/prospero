@@ -1373,6 +1373,18 @@ def job_tools(t):
     t.check(t.gone(t.pids("jobpid")), "the job's process is gone")
 
 
+@scenario(conf={"_tools": {"job_timeout_max": 10800}}, bound=10)
+def job_limit(t):
+    """The configuration's job_timeout_max is the most a job may ask to
+    run, past the default of two hours too."""
+    r = t.run()
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    ends = [e["text"] for e in r.all("tool.end")]
+    t.check(len(ends) == 3, f"three jobs: {ends}")
+    for text, limit in zip(ends, ("150 minutes", "180 minutes", "30 minutes")):
+        t.check(f"It may run for {limit}. " in text, f"{limit}: {text!r}")
+
+
 @scenario(bound=10)
 def job_list_cap(t):
     """jobs lists those running and the last ten that ended; the whole

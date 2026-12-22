@@ -118,8 +118,9 @@ static void test_tools(Test *t)
                "ls 600");
         expect(t, "job timeout", argsshow(a, TOOL_SHELL, "{\"command\":\"ls\",\"timeout\":7200,"
                                                           "\"background\":true}"), "ls 7200");
-        expect(t, "job clamped", argsshow(a, TOOL_SHELL, "{\"command\":\"ls\",\"timeout\":9999,"
-                                                          "\"background\":\"yes\"}"), "ls 7200");
+        // Its limit is the configuration's, which startjob applies
+        expect(t, "job not clamped", argsshow(a, TOOL_SHELL, "{\"command\":\"ls\",\"timeout\":9999,"
+                                                              "\"background\":\"yes\"}"), "ls 9999");
         // A description is a job's name: one line, spaces collapsed,
         // cut on a UTF-8 boundary, nothing if only space
         expect(t, "shell desc", argsshow(a, TOOL_SHELL, "{\"command\":\"ls\","
