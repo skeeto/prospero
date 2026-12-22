@@ -5098,8 +5098,8 @@ def sandbox_shell_open(t):
     """A [shell] with sandbox = no runs its commands unsandboxed, once the
     user switches a session to it, and the agent is told so, and told of
     the sandbox again when switched back. [tools] shells leaves it out,
-    with a warning, so the agent cannot pick it. mode = required refuses
-    its commands."""
+    with a warning, so the agent cannot pick it, nor one offered it that
+    says so since. mode = required refuses its commands."""
     sbhost(t)
     q = shlex.quote
     out = t.host.join(t.base, "outside")
@@ -5111,12 +5111,15 @@ def sandbox_shell_open(t):
         return [e.get("text", "") for e in logged(t, sid)
                 if e.get("ev") == "notice" and e.get("kind") == "shell"]
 
-    def start(mode):
+    def conf(mode, box="no"):
         t.host.write(t.config, base +
                      f"[tools]\nshell = {t.shname}\nshells = {t.shname} open\n"
-                     f"[shell open]\nprogram = {t.shname}\nsandbox = no\n"
+                     f"[shell open]\nprogram = {t.shname}\nsandbox = {box}\n"
                      "description = Unsandboxed\n"
                      f"[sandbox]\nmode = {mode}\n")
+
+    def start(mode, box="no"):
+        conf(mode, box)
         h = t.headless()
         sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
         return h, sid, lambda cmd: shcall(t, h, sid, cmd)["text"]
@@ -5152,6 +5155,19 @@ def sandbox_shell_open(t):
                 f"sandboxed again: {got!r}")
         n = told(h, sid)
         t.check(n and "run sandboxed again" in n[-1], f"told again: {n}")
+    finally:
+        h.close()
+
+    h, sid, run = start("auto", "yes")
+    try:
+        call = {"command": f"touch {q(out)}/e; echo rc=$?", "shell": "open"}
+        got = run(call)
+        t.check(t.denied in got, f"one the agent may pick, sandboxed: {got!r}")
+        conf("auto")
+        h.call("config.get")  # reads it again
+        got = run(call)
+        t.check("only the user may switch to it" in got and
+                t.host.read(t.host.join(out, "e")) is None, f"not since it says no: {got!r}")
     finally:
         h.close()
 

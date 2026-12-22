@@ -8191,6 +8191,7 @@ static i32           sandboxbackend(Engine *, Session *);
 static Str           sbfromnote(Arena *, Str from, Str key = "mode");
 static i32           shellnet(Engine *, Session *, Shell *);
 static i32           shellnetown(Engine *, Session *, Shell *);
+static b32           shellsaysoff(Engine *, Shell *);
 static Str           shellnobox(Engine *, Session *, Arena *, Shell *);
 static Str           shellnonet(Engine *, Session *, Arena *, Shell *);
 static Str           shellnetsay(Engine *, Session *, Arena *, Shell *);
@@ -8254,11 +8255,18 @@ static b32 shellcall(Session *s, Arena scratch, Args *args)
 {
     Shell *sh = callshell(s, args);
     upfresh(s, scratch);
-    if (sh!=&s->te.shell && !(sh->name==s->te.shell.name) &&
-        shellnet(s->e, s, &s->te.shell)==SBNET_NONE &&
-        shellnetown(s->e, s, sh)!=SBNET_NONE) {
-        // The prefix's list is from when the session began: the user has
-        // since switched its shell, or changed the configuration
+    // The prefix's list is from when the session began: the user has since
+    // switched its shell, or changed the configuration (listshells)
+    b32 other = sh!=&s->te.shell && !(sh->name==s->te.shell.name);
+    if (other && shellsaysoff(s->e, sh)) {
+        Str text = concat(&scratch, "The user set shell \"", sh->name);
+        text = concat(&scratch, text, "\" up to run its commands without the sandbox: "
+                      "only the user may switch to it. Leave shell out, and tell the "
+                      "user if the task needs that.");
+        toolend(s, scratch, "error", text, 0, 0, {}, 0);
+        return 0;
+    } else if (other && shellnet(s->e, s, &s->te.shell)==SBNET_NONE &&
+               shellnetown(s->e, s, sh)!=SBNET_NONE) {
         Str text = concat(&scratch, "The user allows this session's commands no "
                           "network, and shell \"", sh->name);
         text = concat(&scratch, text, "\" has it: only the user may switch to it. "
