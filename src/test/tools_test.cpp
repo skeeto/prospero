@@ -1507,6 +1507,61 @@ static void test_tools(Test *t)
         w = sandboxargv(a, "/p", "g", {}, {}, argv);
         expect(t, "sandboxargv no state", istr(a, w.len==8 && w[4]=="--" && w[5]=="/bin/bash"),
                "1");
+        w = sandboxargv(a, "/p", "g", {}, {}, argv, 1);
+        expect(t, "sandboxargv no network", istr(a, w.len==10 && w[4]=="--network" &&
+               w[5]=="none" && w[6]=="--"), "1");
+
+        // No network: said once, and what else to do where it cannot be held
+        {
+            ToolEnv te = {};
+            te.shell.name = "bash";
+            te.shell.path = "/bin/bash";
+            te.sandbox    = 1;
+            expect(t, "shelldesc network", istr(a, find(shelldesc(a, &te), "network")<0), "1");
+            te.shell.nonet = 1;
+            expect(t, "shelldesc no network", istr(a, find(shelldesc(a, &te),
+                   "They have no network either")>0), "1");
+            te.sandbox = 0;
+            expect(t, "shelldesc no network, no sandbox", istr(a, find(shelldesc(a, &te),
+                   "Do not call it")>0), "1");
+            te.sandbox       = 1;
+            te.shell.unboxed = 1;
+            Shell other   = te.shell;
+            other.name    = "offline";
+            other.unboxed = 0;
+            te.shells = push(a, te.shells, te.shell);
+            te.shells = push(a, te.shells, other);
+            Str d = shelldesc(a, &te);
+            expect(t, "shelldesc no network, another shell", istr(a,
+                   find(d, "Do not call it")<0 && find(d, "Give shell another")>0 &&
+                   find(d, "Its commands run sandboxed, with no network")>0), "1");
+            te.shell.nonet   = te.shells[0].nonet   = 0;
+            te.shell.unboxed = te.shells[0].unboxed = 0;
+            te.sandbox = 3;
+            expect(t, "shelldesc listed, not held", istr(a, find(shelldesc(a, &te),
+                   "Its commands cannot run here")>0), "1");
+
+            ShellEnd e = {};
+            e.sandbox  = 1;
+            e.nonet    = 1;
+            e.code     = 1;
+            e.command  = "x";
+            auto note = [&](Str out) {
+                Buf nb(a, 2048);
+                shellboxnote(&nb, out, {}, &e);
+                return finish(&nb);
+            };
+            expect(t, "shellboxnote no name", istr(a, find(note("curl: (6) Could not "
+                   "resolve host: x"), "commands here have no network")>0), "1");
+            expect(t, "shellboxnote a word", note("a.c: getaddrinfo(x)"), "");
+            expect(t, "shellboxnote both", istr(a, find(note("Could not resolve host: x\n"
+                   "touch: /y: Operation not permitted"), "Write elsewhere")>0), "1");
+            expect(t, "shellboxnote socket", istr(a, find(note("bind: Operation not permitted"),
+                   "for a socket, commands have no network")>0), "1");
+            e.nonet = 0;
+            expect(t, "shellboxnote network", istr(a, find(note("bind: Operation not "
+                   "permitted"), "network")<0), "1");
+        }
 
         expect(t, "shellsudo", istr(a, shellsudo("sudo ls")=="sudo" &&
                shellsudo("x && sudo -n y").len && shellsudo("cd /; su -c id")=="su" &&

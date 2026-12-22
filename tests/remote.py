@@ -3020,6 +3020,8 @@ fake_provider.SCENARIOS["ctr_mcp_b"] = sc_ctr_mcp_b
 fake_provider.SCENARIOS["ctr_real_b"] = sc_ctr_task_b
 fake_provider.SCENARIOS["ctr_network"] = sc_ctr_net
 fake_provider.SCENARIOS["ctr_network_b"] = sc_ctr_ask_b
+fake_provider.SCENARIOS["ctr_network_none"] = sc_ctr_net
+fake_provider.SCENARIOS["ctr_network_none_b"] = sc_ctr_ask_b
 for _name in ("ctr_cancel", "ctr_leftover"):
     fake_provider.SCENARIOS[_name] = sc_ctr_sleep
     fake_provider.SCENARIOS[_name + "_b"] = sc_ctr_ask_b
@@ -3070,9 +3072,9 @@ class Box:
         t.procs.append(p)
         self.x = Lines(p)
 
-    def session(self, prompt="go"):
-        """A session: the first finds the runtime, for the second, which
-        is the one returned."""
+    def session(self, prompt="go", mode=None):
+        """A session, in a mode: the first finds the runtime, for the
+        second, which is the one returned."""
         for i in range(2):
             r = self.x.call("new", cwd=self.t.work, model=self.model, endpoint="fake",
                             attended=1)
@@ -3083,6 +3085,8 @@ class Box:
                         os.path.join(self.t.state, "containers", "runtime")):
                     time.sleep(0.1)
                 time.sleep(0.3)  # its mail taken
+        if mode:
+            self.x.call("mode", sid=r["sid"], mode=mode)
         self.x.send("prompt", sid=r["sid"], text=prompt)
         return r["sid"]
 
@@ -3291,6 +3295,37 @@ def ctr_ask(t):
         t.check(len(b.ran("create")) == 2, f"two made {b.ran('create')}")
         grants = [r for r in b.x.records if r.get("ev") == "grant" and r.get("sid") == sid]
         t.check(len(grants) == 1 and grants[0].get("image") == "busybox", f"grant {grants}")
+    finally:
+        b.quit()
+
+
+@scenario
+def ctr_network_none(t):
+    """[sandbox] network = none: a container with the network asks in
+    Bypass mode too, being more than the session's own commands get, and
+    waits still when Bypass mode is turned on meanwhile."""
+    if os.name == "nt":
+        return "skip"
+
+    def none(b):
+        with open(t.config, "a") as f:
+            f.write("[sandbox]\nmode = auto\nnetwork = none\n")
+    b = Box(t, "ctr_network_none", before=none)
+    try:
+        for mode in ("bypass", None):
+            sid = b.session(mode=mode)
+            ask = b.x.wait(lambda r: r.get("ev") == "ask" and r.get("sid") == sid, 20, "ask")
+            t.check(ask.get("kind") == "container" and
+                    "with network access" in ask.get("detail", ""), f"ask {ask}")
+            if not mode:  # turned on as it waits, it waits on
+                t.check(b.x.call("mode", sid=sid, mode="bypass").get("ok") == 1, "bypass")
+                time.sleep(0.5)
+                t.check(not [r for r in b.x.records if r.get("ev") == "answer" and
+                             r.get("sid") == sid], "Bypass mode answered it")
+            r = b.x.call("answer", sid=sid, req=ask["req"], decision="deny")
+            t.check(r.get("ok") == 1, f"answer: {r}")
+            b.x.wait(lambda r: r.get("ev") == "turn.end" and r.get("sid") == sid, 60, "turn end")
+        t.check(not b.ran("create"), f"none made: {b.ran('create')}")
     finally:
         b.quit()
 
@@ -3582,7 +3617,8 @@ def thinconfig(t, extra=""):
 
 
 def offer(t, model, machine="testbox", budget=None, name="fake", search=0, listed=(),
-          kind="openai", skills=(), fetch=0, warm=0, sandbox=None, plugins=None, mcp=None):
+          kind="openai", skills=(), fetch=0, warm=0, sandbox=None, plugins=None, mcp=None,
+          network=None):
     ep = {"name": name, "kind": kind, "first_byte_timeout": "5",
           "idle_timeout": "5", "progress_timeout": "10", "models": list(listed)}
     if warm:
@@ -3596,6 +3632,8 @@ def offer(t, model, machine="testbox", budget=None, name="fake", search=0, liste
         o["skills"] = list(skills)
     if sandbox is not None:
         o["sandbox"] = sandbox
+    if network is not None:
+        o["network"] = network
     if plugins is not None:
         o["plugins"] = plugins
     if mcp is not None:
@@ -4307,6 +4345,61 @@ def relay_sandbox(t):
         rla.stop = True
         if rlb:
             rlb.stop = True
+
+
+@scenario
+def relay_network(t):
+    """A thin host with no [sandbox] network of its own gives its commands
+    none if a computer connected offers none, naming it, with a config
+    record; a session's keep it once that computer goes; the host's own
+    takes the place of any relayed."""
+    thinconfig(t)
+    model = t.model("remote_tool")
+    env = dict(t.env, PROSPERO_TEST_SANDBOX="none")  # none is refused
+    c = Client(t)
+    c.attach(env=env)
+    c.call("hello")
+
+    def give(**kw):
+        r = c.call("relay.offer", offer=offer(t, model, sandbox="auto", **kw))
+        t.check(r.get("ok") == 1 and r.get("thin") == 1, f"relay.offer: {r}")
+
+    def shells():
+        return [x for x in c.call("shells").get("shells", []) if x.get("path")]
+
+    give()
+    rl = Relayer(t, c)
+    try:
+        got = shells()
+        t.check(got and all(x.get("ok") and x.get("network") == "full" for x in got),
+                f"an older client's: {got}")
+        configs = len([x for x in c.all() if x.get("ev") == "config"])
+        give(network="none")
+        got = shells()
+        t.check(got and all(not x.get("ok") and "relayed from testbox" in x.get("error", "")
+                            and x["sandbox"].get("netfrom") == "testbox" for x in got),
+                f"none: {got}")
+        t.check(len([x for x in c.all() if x.get("ev") == "config"]) > configs,
+                "a config record for the network alone")
+        sid = c.call("new", cwd=t.work, prompt="go")["sid"]
+        c.stream.wait(lambda r: r.get("ev") == "turn.end" and r.get("sid") == sid,
+                      timeout=40, what="turn.end")
+        ends = [x.get("text", "") for x in c.all() if x.get("ev") == "tool.end"
+                and x.get("sid") == sid]
+        t.check(ends and "[sandbox] network = none (relayed from testbox" in ends[0],
+                f"refused: {ends}")
+        give(network="full")
+        t.check(all(x.get("ok") for x in shells()), "full again, for the host")
+        g = c.call("grants", sid=sid)
+        t.check(g.get("network") == "none" and g["sandbox"].get("netfrom") == "testbox",
+                f"the session keeps its last call's: {g.get('network')} {g['sandbox']}")
+        r = c.call("config.set", kind="sandbox", key="network", value="full")
+        t.check(r.get("ok") == 1, f"config.set: {r}")
+        g = c.call("grants", sid=sid)
+        t.check(g.get("network") == "full" and not g["sandbox"].get("netfrom"),
+                f"its own: {g.get('network')} {g['sandbox']}")
+    finally:
+        rl.stop = True
 
 
 @scenario

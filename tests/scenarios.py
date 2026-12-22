@@ -4896,14 +4896,19 @@ def sandbox_systemd(t):
         raise Skip("no user systemd here")
     out = t.host.join(t.base, "outside")
     t.host.mkdir(out)
-    h, sid, run = sbsession(t)
-    try:
-        got = run(f"systemd-run --user --wait --quiet /usr/bin/touch {shlex.quote(out)}/s; "
-                  "echo rc=$?")
-        t.check("rc=0" not in got and t.host.read(t.host.join(out, "s")) is None,
-                f"systemd-run: {got!r}")
-    finally:
-        h.close()
+    # Nor where the engine's environment does not name the folder, as from
+    # cron, but a command does
+    rundir = f"/run/user/{os.getuid()}"
+    named  = f"XDG_RUNTIME_DIR={rundir} DBUS_SESSION_BUS_ADDRESS=unix:path={rundir}/bus "
+    for env, pre in ((None, ""), ({"XDG_RUNTIME_DIR": "", "DBUS_SESSION_BUS_ADDRESS": ""}, named)):
+        h, sid, run = sbsession(t, env=env)
+        try:
+            got = run(f"{pre}systemd-run --user --wait --quiet /usr/bin/touch "
+                      f"{shlex.quote(out)}/s; echo rc=$?")
+            t.check("rc=" in got and "rc=0" not in got and
+                    t.host.read(t.host.join(out, "s")) is None, f"systemd-run, {env}: {got!r}")
+        finally:
+            h.close()
 
 
 @scenario(conf={"_tools": {"auto_resume": 0}}, bound=90)
@@ -5143,6 +5148,582 @@ def sandbox_shell_open(t):
                 t.host.read(t.host.join(out, "d")) is None, f"required refuses it: {got!r}")
     finally:
         h.close()
+
+
+NETCON = ("/usr/bin/python3 -c 'import socket,sys; "
+          "s=socket.create_connection((sys.argv[1], int(sys.argv[2])), 5); "
+          "print(s.recv(9).decode())' ")
+
+
+NETHITS = []  # the port of each connection a netserver took
+
+
+def netserver(t):
+    """A server that greets, and the command that asks it from the host:
+    on its loopback, or for a host elsewhere, on this computer's address
+    on its network."""
+    addr = "127.0.0.1" if isinstance(t.host, LocalHost) else lanaddress(t.host.host)
+    srv = socket.socket()
+    srv.bind((addr, 0))
+    srv.listen(8)
+
+    def serve():
+        while True:
+            try:
+                c, _ = srv.accept()
+            except OSError:
+                return
+            NETHITS.append(srv.getsockname()[1] if srv.fileno() >= 0 else 0)
+            c.sendall(b"loop-ok\n")
+            c.close()
+    threading.Thread(target=serve, daemon=True).start()
+    port = srv.getsockname()[1]
+    if getattr(t.host, "windows", False):
+        return srv, f"nc {addr} {port} </dev/null", port
+    return srv, f"{NETCON} {addr} {port}", port
+
+
+@scenario(conf={"_tools": {"auto_resume": 0}}, bound=90)
+def sandbox_network(t):
+    """[sandbox] network = none: commands, in the background and in Bypass
+    mode too, reach no server on this computer, nor the system's services
+    that use the network for them (names, URL sessions), while a Unix
+    socket of their own works, and but on macOS a server of their own. The
+    shell tool says so, as does the result of one that failed for it."""
+    if sbhost(t) == "landlock":
+        raise Skip("Landlock cannot hold it: sandbox_network_refused")
+    win = getattr(t.host, "windows", False)
+    srv, con, port = netserver(t)
+    h, sid, run = sbsession(t, extra="network = none\n")
+    try:
+        got = run(con + "; echo rc=$?")
+        t.check("loop-ok" not in got and "rc=0" not in got, f"loopback: {got!r}")
+        tools = h.all("prefix", sid)[-1].get("tools", "")
+        t.check("They have no network either" in tools, "the shell tool's description")
+        g = h.call("grants", sid=sid)
+        t.check(g.get("network") == "none" and not g.get("refused") and
+                g["sandbox"].get("network") == "none", f"grants: {g.get('network')} {g['sandbox']}")
+
+        job = shcall(t, h, sid, {"command": f"{con} >job.txt 2>&1; echo rc=$? >>job.txt",
+                                 "background": True})
+        t.check("Started background job" in job["text"], f"a job: {job['text']!r}")
+        end = time.monotonic() + 15
+        while time.monotonic() < end and "rc=" not in (t.file("job.txt") or ""):
+            time.sleep(0.05)
+        out = t.file("job.txt") or ""
+        t.check("rc=" in out and "rc=0" not in out and "loop-ok" not in out, f"the job: {out!r}")
+
+        if win:
+            # Its own server answers it, but no name resolves
+            ps = ("$l = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0); "
+                  "$l.Start(); try { $c = [Net.Sockets.TcpClient]::new(); "
+                  "$c.Connect([Net.IPAddress]::Loopback, $l.LocalEndpoint.Port); "
+                  "\"own\" + \"-ok\" } catch { \"own\" + \"-refused\" }; "
+                  "try { [Net.Dns]::GetHostAddresses(\"example.com\") | Out-Null; "
+                  "\"dns\" + \"-ok\" } catch { \"dns\" + \"-refused\" }")
+            got = run(f"powershell -NoProfile -Command {shlex.quote(ps)}")
+            t.check("own-ok" in got and "dns-refused" in got,
+                    f"its own server, and a name: {got!r}")
+        else:
+            got = run("/usr/bin/python3 -c 'import socket; "
+                      "socket.getaddrinfo(\"prospero-test.example.com\", 80)'; echo rc=$?")
+            t.check("rc=0" not in got and "commands here have no network" in got,
+                    f"the note of a name that does not resolve: {got!r}")
+            got = run("echo getaddrinfo; echo rc=$?")
+            t.check("no network" not in got, f"no note of a word in a file: {got!r}")
+            # This Mac's own name, which mDNSResponder alone answers for,
+            # where it resolves at all
+            name = socket.gethostname()
+            look = f"/usr/bin/python3 -c 'import socket; socket.getaddrinfo(\"{name}\", 80)'"
+            if t.backend == "seatbelt" and not subprocess.run(
+                    ["sh", "-c", look], capture_output=True).returncode:
+                got = run(look + "; echo rc=$?")
+                t.check("rc=0" not in got, f"this computer's name: {got!r}")
+            got = run("/usr/bin/python3 -c 'import socket,os; "
+                      "p=\"sbnet-%d\" % os.getpid(); s=socket.socket(socket.AF_UNIX); s.bind(p); "
+                      "s.listen(1); c=socket.socket(socket.AF_UNIX); c.connect(p); os.remove(p); "
+                      "print(\"unix\" + \"-ok\")'")
+            t.check("unix-ok" in got, f"a Unix socket of its own: {got!r}")
+            got = run("/usr/bin/python3 -c 'import socket; s=socket.socket(); "
+                      "s.bind((\"127.0.0.1\", 0)); s.listen(1); "
+                      "socket.create_connection(s.getsockname(), 5); print(\"own\" + \"-ok\")'")
+            t.check(("own-ok" in got) == (t.backend == "bwrap"), f"its own server: {got!r}")
+            socks = (["/run/systemd/resolve/io.systemd.Resolve", "/run/dbus/system_bus_socket",
+                      "/run/avahi-daemon/socket", "/run/cups/cups.sock"]
+                     if t.backend == "bwrap" else ["/var/run/mDNSResponder", "/var/run/cupsd"])
+            for path in [x for x in socks if os.path.exists(x)]:
+                got = run("/usr/bin/python3 -c 'import socket,sys; "
+                          "s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); "
+                          f"print(\"con\" + \"nected\")' {path}; echo rc=$?")
+                t.check("connected" not in got and "rc=1" in got, f"{path}: {got!r}")
+        if t.backend == "bwrap":
+            # The kernel looks a name up for request_key, by a program
+            # outside the namespace: refused, not "no such key" (ENOKEY)
+            key = ("/usr/bin/python3 -c 'import ctypes,platform; "
+                   "c=ctypes.CDLL(None, use_errno=True); "
+                   "n={\"x86_64\": 249, \"aarch64\": 218}[platform.machine()]; "
+                   "r=c.syscall(n, b\"user\", b\"prospero-none\", b\"\", 0); "
+                   "print(\"key\", r, ctypes.get_errno())'")
+            out = subprocess.run(["sh", "-c", key], capture_output=True, text=True).stdout
+            t.check("key -1 126" in out, f"request_key outside: {out!r}")
+            got = run(key)
+            t.check("key -1 1\n" in got, f"request_key: {got!r}")
+            if os.environ.get("PROSPERO_TEST_SANDBOX") == "bwrap:pidns":
+                # bwrap's own pid 1, which a program there could trace
+                got = run("grep ^Seccomp: /proc/1/status")
+                t.check(re.search(r"Seccomp:\s+2", got), f"pid 1's filter: {got!r}")
+        if t.backend == "seatbelt":
+            got = run("nc -l 127.0.0.1 0; echo rc=$?")
+            t.check("for a socket, commands have no network" in got or
+                    "Or it was a socket" in got, f"the note of a socket: {got!r}")
+            # A URL session's download is another process's: it reaches the
+            # server from a sandbox that holds sockets alone
+            js = ("ObjC.import(\"Foundation\"); "
+                  "var c = $.NSClassFromString(\"NSURLSessionConfiguration\")."
+                  "backgroundSessionConfigurationWithIdentifier(\"prospero.sbtest\" + "
+                  "$.NSProcessInfo.processInfo.processIdentifier); "
+                  "var s = $.NSClassFromString(\"NSURLSession\").sessionWithConfiguration(c); "
+                  f"var k = s.downloadTaskWithURL($.NSURL.URLWithString(\"http://127.0.0.1:{port}/\"));"
+                  "k.resume; for (var i = 0; i < 6 && k.state != 3; i++) "
+                  "$.NSRunLoop.currentRunLoop.runUntilDate($.NSDate.dateWithTimeIntervalSinceNow(0.5));"
+                  "k.cancel; s.invalidateAndCancel; \"asked\"")
+            fetch = f"osascript -l JavaScript -e {shlex.quote(js)}"
+            n = NETHITS.count(port)
+            got = run(fetch)
+            t.check("asked" in got and NETHITS.count(port) == n, f"a URL session: {got!r}")
+            out = subprocess.run(["sh", "-c", fetch], capture_output=True, text=True)
+            t.check("asked" in out.stdout and NETHITS.count(port) > n,
+                    f"it asks the server, unsandboxed: {out}")
+
+        r = h.call("mode", sid=sid, mode="bypass")
+        t.check(r.get("ok") == 1, f"bypass: {r}")
+        got = run(con + "; echo rc=$?")
+        t.check("loop-ok" not in got and "rc=0" not in got, f"in Bypass: {got!r}")
+    finally:
+        srv.close()
+        h.close()
+
+
+@scenario(conf={"_tools": {"auto_resume": 0}}, bound=90)
+def sandbox_network_shell(t):
+    """A [shell]'s network takes the place of [sandbox] network. The agent
+    may pick a shell with less than the session's, never more: one with
+    more is left out with a warning, or refused once the user switched
+    the session to one with none. It is told as the network changes."""
+    if sbhost(t) == "landlock":
+        raise Skip("Landlock cannot hold it: sandbox_network_refused")
+    win = getattr(t.host, "windows", False)
+    prog = "sh" if win else "bash"
+    srv, con, port = netserver(t)
+    base = t.host.read(t.config)
+
+    def start(shell):
+        t.host.write(t.config, base +
+                     f"[tools]\nshell = {shell}\nshells = online offline\n"
+                     f"[shell online]\nprogram = {prog}\nnetwork = full\n"
+                     f"[shell offline]\nprogram = {prog}\n"
+                     "[sandbox]\nmode = auto\nnetwork = none\n")
+        h = t.headless()
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        return h, sid, lambda **kw: shcall(t, h, sid, dict(kw, command=con))["text"]
+
+    def told(sid):
+        return [e.get("text", "") for e in logged(t, sid)
+                if e.get("ev") == "notice" and e.get("kind") == "sandbox"]
+
+    try:
+        h, sid, run = start("online")
+        try:
+            t.check("loop-ok" in run(), "the session's shell has the network")
+            got = run(shell="offline")
+            t.check("loop-ok" not in got, f"the agent picks one with none: {got!r}")
+            shells = {x["name"]: x for x in h.call("shells").get("shells", [])}
+            t.check(shells["online"].get("network") == "full" and
+                    shells["offline"].get("network") == "none" and shells["offline"].get("ok"),
+                    f"the shells reply: {shells}")
+
+            t.check(h.call("shell", sid=sid, shell="offline").get("ok") == 1, "switched")
+            got = run()
+            t.check("loop-ok" not in got, f"the session's shell has none: {got!r}")
+            n = told(sid)
+            t.check(n and "They have no network either" in n[-1], f"told: {n}")
+            got = run(shell="online")
+            t.check("loop-ok" not in got and "only the user may switch to it" in got,
+                    f"the agent may not go back: {got!r}")
+
+            t.check(h.call("shell", sid=sid, shell="online").get("ok") == 1, "switched back")
+            t.check("loop-ok" in run(), "the network again")
+            n = told(sid)
+            t.check("They have the network again" in n[-1], f"told again: {n}")
+        finally:
+            h.close()
+
+        h, sid, run = start("offline")
+        try:
+            t.check("loop-ok" not in run(), "a session begun with none")
+            warns = [e.get("text", "") for e in h.all("note")]
+            t.check(any("online has the network, which offline does not" in w for w in warns),
+                    f"warned: {warns}")
+            got = run(shell="online")
+            t.check("loop-ok" not in got and "There is no shell" in got, f"not offered: {got!r}")
+        finally:
+            h.close()
+    finally:
+        srv.close()
+
+
+@scenario(conf={"_tools": {"auto_resume": 0}}, bound=90)
+def sandbox_network_held(t):
+    """What the user chose for a session holds past its shell: a shell
+    with network = none not found, in [tools] shell or gone as a session
+    is opened again, leaves the shell that stands in for it none either;
+    a subagent started before the user switched its parent to such a
+    shell has none from then on, and the network again as the parent
+    does."""
+    if sbhost(t) == "landlock":
+        raise Skip("Landlock cannot hold it: sandbox_network_refused")
+    if not isinstance(t.host, LocalHost) or getattr(t.host, "windows", False):
+        raise Skip("the same in every engine: run on POSIX")
+    srv, con, port = netserver(t)
+    base = t.host.read(t.config)
+    prog = os.path.join(t.base, "myshell", "bash")
+    os.makedirs(os.path.dirname(prog))
+    bash = shutil.which("bash")
+
+    def conf(shell):
+        t.host.write(t.config, base + f"[tools]\nshell = {shell}\n"
+                     "[shell online]\nprogram = bash\nnetwork = full\n"
+                     f"[shell offline]\nprogram = {prog}\nnetwork = none\n"
+                     "[sandbox]\nmode = auto\n")
+
+    def one(h, sid, cmd=con):
+        done = len(h.all("turn.end", sid))
+        ran = len(h.all("tool.end", sid))
+        h.send("prompt", sid=sid, text=do(("shell", {"command": cmd})))
+        h.wait(lambda e: len(h.all("turn.end", sid)) > done, 30)
+        return h.all("tool.end", sid)[ran]["text"]
+
+    try:
+        # Not found as the session begins, nor as it is opened again
+        conf("offline")
+        h = t.headless()
+        try:
+            sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+            got = one(h, sid)
+            t.check("loop-ok" not in got, f"[tools] shell not found: {got!r}")
+            warns = [e.get("text", "") for e in h.all("note")]
+            t.check(any("with no network either" in w for w in warns), f"warned: {warns}")
+        finally:
+            h.close()
+        h = t.headless()
+        try:
+            t.check(h.call("open", sid=sid).get("ok") == 1, "opened again")
+            got = one(h, sid)
+            t.check("loop-ok" not in got, f"that session, opened again: {got!r}")
+        finally:
+            h.close()
+
+        # Gone since the user switched to it
+        os.symlink(bash, prog)
+        conf("online")
+        h = t.headless()
+        try:
+            sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+            t.check("loop-ok" in one(h, sid), "online has the network")
+            t.check(h.call("shell", sid=sid, shell="offline").get("ok") == 1, "switched")
+            t.check("loop-ok" not in one(h, sid), "offline has none")
+        finally:
+            h.close()
+        os.remove(prog)
+        h = t.headless()
+        try:
+            t.check(h.call("open", sid=sid).get("ok") == 1, "opened again")
+            got = one(h, sid)
+            t.check("loop-ok" not in got and "[exit code" in got, f"offline gone: {got!r}")
+            g = h.call("grants", sid=sid)
+            t.check(g.get("network") == "none" and not g.get("refused"), f"grants: {g}")
+            t.check(h.call("shell", sid=sid, shell="online").get("ok") == 1, "the user's pick")
+            t.check("loop-ok" in one(h, sid), "the network, as the user picked it")
+        finally:
+            h.close()
+
+        # A subagent from before the switch
+        os.symlink(bash, prog)
+        h = t.headless()
+        try:
+            sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+            task = {"description": "Ask", "model": t.model2,
+                    "prompt": do(("shell", {"command": con}))}
+            h.send("prompt", sid=sid, text=do(("task", task)))
+            ended(h, sid, 1)
+            kid = [e["sid"] for e in h.all("session") if e.get("parent") == sid][0]
+            t.check("loop-ok" in h.all("tool.end", kid)[-1]["text"], "a subagent, online")
+            for n, (shell, net) in enumerate((("offline", False), ("online", True))):
+                t.check(h.call("shell", sid=sid, shell=shell).get("ok") == 1, shell)
+                msg = do(("shell", {"command": con}))
+                h.send("prompt", sid=sid, text=do(("send_message", {"to": kid, "text": msg})))
+                h.wait(lambda e: len(h.all("tool.end", kid)) > n + 1, 30)
+                got = h.all("tool.end", kid)[-1]["text"]
+                t.check(("loop-ok" in got) == net, f"woken, its parent {shell}: {got!r}")
+                turnend(h, kid, n + 2)
+        finally:
+            h.close()
+    finally:
+        srv.close()
+
+
+@scenario(conf={"_tools": {"auto_resume": 0}}, bound=120)
+def sandbox_network_kept(t):
+    """And past what is in memory: a session forked into another folder,
+    or switched as its worktree is made, keeps the shell with no network
+    the user gave it; a subagent keeps to its parent's as that is parked,
+    and to its grandparent's, opened alone after a restart. A [tools]
+    shell given by its path, not found, is known by its section."""
+    if sbhost(t) == "landlock":
+        raise Skip("Landlock cannot hold it: sandbox_network_refused")
+    if not isinstance(t.host, LocalHost) or getattr(t.host, "windows", False):
+        raise Skip("the same in every engine: run on POSIX")
+    srv, con, port = netserver(t)
+    base = t.host.read(t.config)
+    gone = os.path.join(t.base, "gone", "mysh")
+
+    def conf(shell):
+        t.host.write(t.config, base + f"[tools]\nshell = {shell}\n"
+                     "[shell online]\nprogram = bash\nnetwork = full\n"
+                     "[shell offline]\nprogram = bash\nnetwork = none\n"
+                     f"[shell mysh]\nprogram = {gone}\nnetwork = none\n"
+                     "[sandbox]\nmode = auto\n")
+
+    def one(h, sid, cmd=con):
+        done, ran = len(h.all("turn.end", sid)), len(h.all("tool.end", sid))
+        h.send("prompt", sid=sid, text=do(("shell", {"command": cmd})))
+        h.wait(lambda e: len(h.all("turn.end", sid)) > done, 30)
+        return h.all("tool.end", sid)[ran]["text"]
+
+    def new(h, **kw):
+        return h.call("new", cwd=t.work, model=t.model, endpoint="fake", **kw)["sid"]
+
+    try:
+        conf(gone)
+        h = t.headless()
+        try:
+            got = one(h, new(h))
+            t.check("loop-ok" not in got and "[exit code" in got, f"a path not found: {got!r}")
+        finally:
+            h.close()
+
+        conf("online")
+        other = os.path.join(t.base, "other")
+        os.makedirs(other)
+        h = t.headless()
+        try:
+            sid = new(h)
+            t.check("loop-ok" in one(h, sid), "online has the network")
+            t.check(h.call("shell", sid=sid, shell="offline").get("ok") == 1, "switched")
+            t.check("loop-ok" not in one(h, sid), "offline has none")
+            r = h.call("fork", sid=sid, cwd=other)
+            t.check(r.get("ok") == 1 and r.get("sid") != sid, f"fork: {r}")
+            fork = r["sid"]
+            t.check(h.call("open", sid=fork).get("ok") == 1, "the fork opened")
+            g = h.call("grants", sid=fork)
+            t.check(fork != sid and g.get("shell") == "offline" and g.get("network") == "none",
+                    f"the fork, in another folder: {g.get('shell')} {g.get('network')}")
+            got = one(h, fork)
+            t.check("loop-ok" not in got, f"the fork's command: {got!r}")
+
+            # A child, and its own, from before the switch
+            sid = new(h)
+            grand = {"description": "Deep", "model": t.model2,
+                     "prompt": do(("shell", {"command": con}))}
+            task = {"description": "Ask", "model": t.model2, "prompt": do(("task", grand))}
+            h.send("prompt", sid=sid, text=do(("task", task)))
+            ended(h, sid, 1)
+            kid = [e["sid"] for e in h.all("session") if e.get("parent") == sid][0]
+            deep = [e["sid"] for e in h.all("session") if e.get("parent") == kid][0]
+            t.check("loop-ok" in h.all("tool.end", deep)[-1]["text"], "a grandchild, online")
+            t.check(h.call("shell", sid=sid, shell="offline").get("ok") == 1, "switched")
+        finally:
+            h.close()
+        h = t.headless()
+        try:
+            t.check(h.call("open", sid=deep).get("ok") == 1, "opened alone")
+            g = h.call("grants", sid=deep)
+            t.check(g.get("network") == "none", f"the grandchild's grants: {g.get('network')}")
+            got = one(h, deep)
+            t.check("loop-ok" not in got, f"the grandchild alone: {got!r}")
+        finally:
+            h.close()
+
+        # The parent switched, then parked, while its subagent works on
+        h = t.headless(env={"PROSPERO_TEST_MINUTE_MS": "300"})  # after 2 s idle
+        try:
+            sid = new(h)
+            wait = {"command": f"sleep 6; {con}", "timeout": 30}
+            task = {"description": "Slow", "model": t.model2, "prompt": do(("shell", wait))}
+            h.send("prompt", sid=sid, text=do(("task", task)))
+            h.wait(lambda e: e.get("ev") == "tool.start" and e.get("sid") != sid and
+                   e.get("name", "shell") == "shell")
+            kid = [e["sid"] for e in h.all("session") if e.get("parent") == sid][0]
+            t.check(h.call("background", sid=sid).get("ok") == 1, "in the background")
+            ended(h, sid, 1)
+            t.check(h.call("shell", sid=sid, shell="offline").get("ok") == 1, "switched")
+
+            def parked():
+                h.call("list")
+                rows = h.all("sessions")[-1]["list"]
+                return any(x.get("sid") == sid and x.get("parked") for x in rows)
+            end = time.monotonic() + 20
+            while time.monotonic() < end and not parked():
+                time.sleep(0.2)
+            t.check(parked(), "the parent is parked")
+            g = h.call("grants", sid=kid)
+            t.check(g.get("network") == "none", f"its subagent, then: {g.get('network')}")
+        finally:
+            h.close()
+    finally:
+        srv.close()
+
+
+@scenario(conf={"_tools": {"auto_resume": 0}}, bound=120)
+def sandbox_network_lost(t):
+    """And where what says so is gone: a session switched to a shell with
+    no network keeps to that when the shell's section is removed, and so
+    does its subagent, opened alone, until the user switches it; a
+    subagent open in one process heeds its parent's switch in another; and
+    one whose parent's log cannot be read has none, if any shell has."""
+    if sbhost(t) == "landlock":
+        raise Skip("Landlock cannot hold it: sandbox_network_refused")
+    if not isinstance(t.host, LocalHost) or getattr(t.host, "windows", False):
+        raise Skip("the same in every engine: run on POSIX")
+    srv, con, port = netserver(t)
+    base = t.host.read(t.config)
+
+    def conf(offline, sandbox="full"):
+        t.host.write(t.config, base + "[tools]\nshell = online\n"
+                     "[shell online]\nprogram = bash\nnetwork = full\n" +
+                     ("[shell offline]\nprogram = bash\nnetwork = none\n" if offline else "") +
+                     f"[sandbox]\nmode = auto\nnetwork = {sandbox}\n")
+
+    def one(h, sid):
+        done, ran = len(h.all("turn.end", sid)), len(h.all("tool.end", sid))
+        h.send("prompt", sid=sid, text=do(("shell", {"command": con})))
+        h.wait(lambda e: len(h.all("turn.end", sid)) > done, 30)
+        return h.all("tool.end", sid)[ran]["text"]
+
+    def family(h):
+        """A session and its subagent, both online."""
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        task = {"description": "Ask", "model": t.model2, "prompt": do(("shell", {"command": con}))}
+        h.send("prompt", sid=sid, text=do(("task", task)))
+        ended(h, sid, 1)
+        kid = [e["sid"] for e in h.all("session") if e.get("parent") == sid][0]
+        t.check("loop-ok" in h.all("tool.end", kid)[-1]["text"], "the subagent, online")
+        return sid, kid
+
+    def switch(h, sid, name):
+        t.check(h.call("shell", sid=sid, shell=name).get("ok") == 1, f"switched to {name}")
+
+    def net(h, sid):
+        g = h.call("grants", sid=sid)
+        return g.get("network"), g.get("netfrom", "")
+
+    try:
+        conf(True)
+        h = t.headless()
+        try:
+            sid, kid   = family(h)
+            sid2, kid2 = family(h)
+            switch(h, sid, "offline")
+        finally:
+            h.close()
+
+        conf(False)
+        h = t.headless()
+        try:
+            t.check(h.call("open", sid=kid).get("ok") == 1, "the subagent alone")
+            t.check(net(h, kid)[0] == "none", f"with the section gone: {net(h, kid)}")
+            t.check(h.call("open", sid=sid).get("ok") == 1, "its parent")
+            t.check(net(h, sid)[0] == "none", f"the session's own: {net(h, sid)}")
+            t.check("loop-ok" not in one(h, sid), "and its command")
+            switch(h, sid, "online")
+            t.check("loop-ok" in one(h, sid), "switched, it has the network")
+            t.check("loop-ok" in one(h, kid), "and its subagent")
+        finally:
+            h.close()
+
+        conf(True)
+        h, other = t.headless(), t.headless()
+        try:
+            t.check(h.call("open", sid=sid2).get("ok") == 1, "one here")
+            t.check(other.call("open", sid=kid2).get("ok") == 1, "its subagent there")
+            t.check("loop-ok" in one(other, kid2), "online, both")
+            switch(h, sid2, "offline")
+            got = one(other, kid2)
+            t.check("loop-ok" not in got, f"switched in another process: {got!r}")
+            switch(h, sid2, "online")
+            t.check("loop-ok" in one(other, kid2), "and back")
+        finally:
+            h.close()
+            other.close()
+
+        log = os.path.join(t.state, "sessions", sid2, "events.jsonl")
+        if os.getuid() == 0:
+            return
+        os.chmod(log, 0)
+        try:
+            for offline, sandbox, want in ((True, "full", "none"), (False, "full", "full"),
+                                           (False, "none", "none")):
+                conf(offline, sandbox)
+                h = t.headless()
+                try:
+                    t.check(h.call("open", sid=kid2).get("ok") == 1, "the subagent")
+                    t.check(net(h, kid2)[0] == want,
+                            f"a log unread, {offline} {sandbox}: {net(h, kid2)}")
+                finally:
+                    h.close()
+        finally:
+            os.chmod(log, 0o600)
+    finally:
+        srv.close()
+
+
+@scenario(conf={"_tools": {"auto_resume": 0}}, bound=90)
+def sandbox_network_refused(t):
+    """network = none where the sandbox cannot hold it refuses the
+    commands, saying why, whatever [sandbox] mode says: with mode = off,
+    in a shell with sandbox = no, with no sandbox on this system, and on
+    Linux under Landlock and as root. An unknown value is none, never full."""
+    sbhost(t)
+    prog = "sh" if getattr(t.host, "windows", False) else "bash"
+    base = t.host.read(t.config)
+    cases = [("off", "mode = off\nnetwork = none\n", "", {}, "mode = off"),
+             ("open", "network = none\n", "sandbox = no\n", {}, "sandbox = no"),
+             ("nobox", "network = none\n", "", {"PROSPERO_TEST_SANDBOX": "none"}, "no sandbox"),
+             ("odd", "mode = off\nnetwork = nnoe\n", "", {}, "mode = off")]
+    if sys.platform.startswith("linux") and sbhost(t) == "bwrap":
+        cases.append(("root", "network = none\n", "",
+                      {"PROSPERO_TEST_SANDBOX": "root"}, "cannot hold root"))
+    if sys.platform.startswith("linux") and getattr(t, "llabi", 0) >= 2:
+        cases.append(("landlock", "network = none\n", "",
+                      {"PROSPERO_TEST_SANDBOX": "landlock"}, "Landlock"))
+    for name, sb, sh, env, why in cases:
+        t.host.write(t.config, base + f"[tools]\nshell = mine\n[shell mine]\nprogram = {prog}\n"
+                     f"{sh}[sandbox]\n{sb}")
+        h = t.headless(env=env) if env else t.headless()
+        try:
+            x = next(x for x in h.call("shells").get("shells", []) if x["name"] == "mine")
+            t.check(not x.get("ok") and why in x.get("error", ""), f"{name}: the shells reply: {x}")
+            sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+            got = shcall(t, h, sid, f"echo made > {name}.txt")["text"]
+            t.check("allows them no network" in got and why in got and
+                    t.file(f"{name}.txt") is None, f"{name}: refused: {got!r}")
+            g = h.call("grants", sid=sid)
+            t.check(why in g.get("refused", ""), f"{name}: grants: {g.get('refused')!r}")
+            tools = h.all("prefix", sid)[-1].get("tools", "")
+            t.check("allows them no network" in tools or "cannot run: the user allows" in tools,
+                    f"{name}: the shell tool's description")
+        finally:
+            h.close()
 
 
 @scenario(conf={"_tools": {"auto_resume": 0}, "_sandbox": {"mode": "required"}}, bound=60)

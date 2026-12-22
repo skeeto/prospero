@@ -151,6 +151,9 @@ static void testcfgschema(Test *t)
         {"ui", "notify", "allow done -done", CFG_OK, 1},
         {"sandbox", "services", "docker, windows", CFG_OK, 0},
         {"sandbox", "services", "windows wsl", CFG_ODD, 0},
+        {"sandbox", "network", "none", CFG_OK, 0},
+        {"sandbox", "network", "localhost", CFG_ODD, 0},
+        {"shell", "network", "full", CFG_OK, 0},
     };
     for (iz i = 0; i < countof(judge); i++) {
         CfgKey *k = cfgkey(judge[i].kind, judge[i].key);
@@ -1675,6 +1678,7 @@ static void testcfgjson(Test *t)
         "guard//question_timeout=300*\n"
         "guard//temp=allow*\n"
         "sandbox//mode=auto*\n"
+        "sandbox//network=full*\n"
         "sandbox//writable=*\n"
         "sandbox//services=*\n"
         "sandbox//bwrap=*\n"
@@ -3142,7 +3146,7 @@ static void testcfgpath(Test *t)
 
         // Dropped from the shells, with why, however it is named
         warn = {};
-        Slice<Shell> list = listshells(e, &a, v.scratch, sh, 0, &warn);
+        Slice<Shell> list = listshells(e, 0, &a, v.scratch, sh, 0, &warn);
         Buf lb(&a, 256);
         for (iz i = 0; i < list.len; i++) {
             print(&lb, list[i].name);

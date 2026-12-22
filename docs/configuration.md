@@ -478,6 +478,7 @@ a session's commands get changes, the agent is told.
 
     [sandbox]
     mode     = auto          ; the default, or off, or required
+    network  = full          ; the default, or none
     writable = ~/.ccache     ; more folders programs may write, shared
     services = docker        ; docker, tmux, display, editors, dbus, windows
     bwrap    = /opt/bin/bwrap ; Linux: if not /usr/bin/bwrap or /bin/bwrap
@@ -528,10 +529,49 @@ set once it is confined. Each command starts in the working
 directory. A shell's startup files that write outside the workspace
 fail with every command (a login profile, fish's `fish_variables`).
 
+`network = none` leaves commands no network, in every mode: no
+internet, no names, and no servers on this computer. A `[shell NAME]`'s
+own `network` takes its place, so a session's network follows its
+shell. `[tools] shells` leaves out, with a warning, a shell with the
+network where the session's has none, and naming one is refused once
+the user has switched the session to a shell with none; the other way,
+the agent may pick one with none. A subagent has no more than its parent
+has now, whatever shell it started in (to give it the network, switch
+the session at the top), and a shell that stands in for
+one not found has no network if that one had none. Nor does a shell whose
+section is removed or renamed, until the user switches the session's. A
+subagent whose parent's records cannot be read has none if
+`[sandbox]` or any `[shell]` section says `none`. A task's container with `network` asks in Bypass
+mode too, also when that is turned on as it waits. Only the sandbox holds commands to
+it, so they are refused where it cannot, under `auto` as under
+`required`: `mode = off`, a shell with `sandbox = no` that does not say
+`network = full`, no sandbox on this system, Landlock (TCP ports alone,
+by number), Prospero running as root on Linux (bubblewrap leaves root its
+capabilities, and systemd obeys it), and on Windows Git Bash and WSL. A value Prospero does not
+know counts as `none`, with a warning. On a thin engine with no
+`network` of its own, `none` comes from any computer connected that
+says so, as `mode` does; an older engine ignores it.
+
+macOS denies IP sockets, mDNSResponder's socket, CUPS's and GnuPG's
+dirmngr's, and the system services that fetch for a program, outside
+its sandbox (dnssd, nsurlsessiond, trustd, CFNetwork's proxy agent,
+WebKit's network process); certificates are then not checked by the
+system. Linux gives each command a network namespace of its own, whose
+loopback no other command shares, and hides the sockets of
+systemd-resolved, nscd, avahi, CUPS, the system bus, a session bus that
+`DBUS_SESSION_BUS_ADDRESS` puts outside the runtime folder, snapd,
+dirmngr and systemd's local sshd; a seccomp filter refuses `request_key`, which the
+kernel may answer by looking a name up from outside. Windows gives each command's container no network
+capabilities, so it reaches its own loopback servers alone. macOS has no
+such thing, and refuses those too. Gaps: a program of the user's that
+listens on another Unix socket and uses the network (an SSH
+ControlMaster's, what `services` names), macOS services not listed, and
+vsock on Linux.
+
 Not sandboxed: Terminal tabs and their Run blocks, commands
 (`[command NAME]`), evals' task commands, grep and glob, the reaper and
 the engine. Gaps: repositories a command creates, services on TCP
-ports, `writable` folders (shared with your own runs), persistence in
+ports (but under `network = none`), `writable` folders (shared with your own runs), persistence in
 Bypass (shell startup files, LaunchAgents), and hard links made before
 the sandbox (an install that links files from a shared cache, as uv
 and pnpm do on Linux and Windows, links them into the workspace).
@@ -577,8 +617,8 @@ owned by root, in folders only root may write, version 0.5 or later,
 and run a test of itself (an empty /tmp, a hidden file). `bwrap` is
 never looked up on PATH. Each run then starts again inside bwrap, with
 the system read-only, its writable folders bound back, hidden folders
-covered by empty read-only ones, and `$XDG_RUNTIME_DIR` emptied but
-for the SSH and GPG agents and the named services. A configuration or
+covered by empty read-only ones, and `$XDG_RUNTIME_DIR` and
+`/run/user/UID` (often the same) emptied but for the SSH and GPG agents and the named services. A configuration or
 key file missing inside a writable folder is held as an empty file,
 which stays behind. Processes outside are kept out of reach through
 `/proc` by Landlock's scopes (a kernel of 6.12 or later, which also

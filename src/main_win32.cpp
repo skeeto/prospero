@@ -4959,12 +4959,12 @@ static SandboxProbe os_sandboxprobe(Os *os, Arena *a, Str)
     ExitProcess(code);
 }
 
-[[noreturn]] static void psecfail(Os *os, Arena *a, Str why)
+[[noreturn]] static void psecfail(Os *os, Arena *a, Str why, b32 nonet = 0)
 {
     Buf b(a, 128 + why.len);
     print(&b, "prospero: the sandbox did not start: ");
     print(&b, why);
-    print(&b, "; [sandbox] mode = off runs commands unsandboxed\n");
+    print(&b, nonet ? Str("\n") : Str("; [sandbox] mode = off runs commands unsandboxed\n"));
     psecexit(os, finish(&b), 126);
 }
 
@@ -4985,7 +4985,8 @@ static SandboxProbe os_sandboxprobe(Os *os, Arena *a, Str)
     if (!sa.ok) {
         psecexit(os, concat(&a, concat(&a, "prospero: --sandbox: ", sa.err), "\n"), 2);
     }
-    Str inner = sandboxtail(line, sa.rest - 1);
+    Str  inner = sandboxtail(line, sa.rest - 1);
+    auto fail  = [&](Str why) { psecfail(os, &a, why, sa.nonet); };
 
     // Its console goes, so that it may attach to the command's
     FreeConsole();
@@ -5000,19 +5001,20 @@ static SandboxProbe os_sandboxprobe(Os *os, Arena *a, Str)
     Read    rd    = os_read(os, &a, sa.guard, 1<<24);
     SbGuard guard = rd.err ? SbGuard{} : sbguarddecode(&a, rd.data);
     if (!guard.ok) {
-        psecfail(os, &a, sbguardwhy(rd.err ? Str{} : rd.data));
+        fail(sbguardwhy(rd.err ? Str{} : rd.data));
     } else if (guard.sandbox != SANDBOX_BASECONTAINER) {
-        psecfail(os, &a, "its guard file names no sandbox for Windows");
+        fail("its guard file names no sandbox for Windows");
     } else if (guard.sbfail) {
-        psecfail(os, &a, "the test asked it to fail (PROSPERO_TEST_SANDBOX)");
+        fail("the test asked it to fail (PROSPERO_TEST_SANDBOX)");
     } else if (sizeof(uz) != 8) {
-        psecfail(os, &a, "the 32-bit build has no sandbox");
+        fail("the 32-bit build has no sandbox");
     }
     Psec ps = pseload();
     if (ps.why.len) {
-        psecfail(os, &a, ps.why);
+        fail(ps.why);
     }
 
+    guard.net = sa.nonet ? SBNET_NONE : SBNET_FULL;
     SandboxPlan p = sandboxplan(&a, &guard, 0);
     for (iz i = 0; i < p.mkdirs.len; i++) {
         os_mkdirs(os, a, p.mkdirs[i]);
@@ -5023,8 +5025,8 @@ static SandboxProbe os_sandboxprobe(Os *os, Arena *a, Str)
         fixed |= pathroot(p.cwd, 1)==3 && equalfold(takehead(p.cwd, 3), drives[i]);
     }
     if (p.cwd.len && !fixed) {
-        psecfail(os, &a, "its working directory is not on a fixed drive, and a "
-                        "network or removable one is out of BaseContainer's reach");
+        fail("its working directory is not on a fixed drive, and a "
+             "network or removable one is out of BaseContainer's reach");
     }
     PsecPolicy pol  = sandboxpsec(&a, os, &p, drives);
     psecfit(&ps, &a, &pol);
@@ -5074,7 +5076,7 @@ static SandboxProbe os_sandboxprobe(Os *os, Arena *a, Str)
         if (err && err!=ERROR_FILE_NOT_FOUND && err!=ERROR_PATH_NOT_FOUND) {
             Str msg = concat(&a, concat(&a, "a protected folder could not be held (",
                                         pol.pins[i]), "): ");
-            psecfail(os, &a, concat(&a, msg, os_lasterr(os, &a)));
+            fail(concat(&a, msg, os_lasterr(os, &a)));
         }
     }
 
@@ -5087,7 +5089,7 @@ static SandboxProbe os_sandboxprobe(Os *os, Arena *a, Str)
         psecexit(os, concat(&a, concat(&a, concat(&a, "prospero: ", prog), ": "),
                             concat(&a, os_lasterr(os, &a), "\n")), 127);
     } else if (c.why.len) {
-        psecfail(os, &a, c.why);
+        fail(c.why);
     }
     uz         job = CreateJobObjectW(0, 0);
     JobLimits  lim = {};
@@ -5105,7 +5107,7 @@ static SandboxProbe os_sandboxprobe(Os *os, Arena *a, Str)
     }
     if (why.len) {
         TerminateProcess(c.process, 126);
-        psecfail(os, &a, why);
+        fail(why);
     }
     ResumeThread(c.thread);
     CloseHandle(c.thread);
@@ -5138,8 +5140,9 @@ static SandboxProbe os_sandboxprobe(Os *os, Arena *a, Str)
 }
 
 // `prospero --sandbox-probe`: what os_sandboxprobe finds, one line.
-// `prospero --sandbox-profile GUARD`: the environment a run with that
-// guard file would get (psecprofile). For tests and debugging.
+// `prospero --sandbox-profile GUARD [none]`: the environment a run with
+// that guard file, and no network with none, would get (psecprofile).
+// For tests and debugging.
 [[noreturn]] static void sandboxmain(Os *os, Arena a, Slice<Str> args)
 {
     if (args[1] == "--sandbox-probe") {
@@ -5158,8 +5161,9 @@ static SandboxProbe os_sandboxprobe(Os *os, Arena *a, Str)
         os_print(os, 1, finish(&b));
         ExitProcess(p.backend==SANDBOX_OFF ? 1 : 0);
     }
-    if (args.len != 3) {
-        psecexit(os, "usage: prospero --sandbox-profile GUARDFILE\n", 2);
+    b32 nonet = args.len==4 && args[3]=="none";
+    if (args.len!=3 && !nonet) {
+        psecexit(os, "usage: prospero --sandbox-profile GUARDFILE [none]\n", 2);
     }
     Read    rd = os_read(os, &a, args[2], 1<<24);
     SbGuard bg = rd.err ? SbGuard{} : sbguarddecode(&a, rd.data);
@@ -5171,6 +5175,7 @@ static SandboxProbe os_sandboxprobe(Os *os, Arena *a, Str)
     } else if (bg.sandbox != SANDBOX_BASECONTAINER) {
         psecexit(os, "prospero: --sandbox-profile: not this system's backend\n", 1);
     }
+    bg.net = nonet ? SBNET_NONE : SBNET_FULL;
     SandboxPlan p   = sandboxplan(&a, &bg, 0);
     PsecPolicy  pol = sandboxpsec(&a, os, &p, psecdrives(&a));
     Psec        ps  = pseload();

@@ -183,10 +183,50 @@ reads as denied until the next command. The Permissions pane says
 Landlock holds less, and why bubblewrap was not used.
 
 It leaves gaps: a repository a command creates is not protected;
-services on TCP ports (databases, dev servers) are reachable; a
+services on TCP ports (databases, dev servers) are reachable, unless
+`network = none` ([No network](help:permissions#no-network)); a
 folder you add to `[sandbox] writable` is shared with your own runs;
 and in Bypass mode a program can change your shell's startup files or
 LaunchAgents.
+
+### No network
+
+`[sandbox] network = none` leaves commands no network: no internet, no
+names resolved, and no servers on this computer, such as a database or
+a dev server. On Linux and Windows a command still reaches a server it
+starts itself, but no other command does; on macOS not even that, so
+tests that start a server fail there. Unix sockets still work.
+
+To choose for one session, give a shell of your own a `network`, which
+takes the place of `[sandbox]`'s, and switch the session to it with the
+shell picker or `/shell NAME`:
+
+    [shell offline]
+    program = bash
+    network = none
+
+The other way too: `network = full` in a shell where `[sandbox]` says
+`none`. The agent never picks a shell with more than the session's has,
+and its subagents get no more than it does, also those started before
+you switched. If the shell you chose is not found, the one that commands
+run in instead has no network either, and if you remove or rename its
+section, the session still has none until you switch its shell.
+
+Only the sandbox holds commands to it, so where they cannot run in one
+that does, they are refused, even under `mode = auto`: with `mode =
+off`, in a shell with `sandbox = no` (unless it says `network = full`
+too), on Linux without bubblewrap or as root, and on Windows in Git Bash and WSL.
+
+It holds commands alone. Web search and fetch, MCP servers, plugins and
+your own `[command NAME]` programs keep the network, and a subagent on
+another host goes by that host's configuration. One in a container has
+the network only if you allow it when asked, in Bypass mode too. Nor is it airtight: a
+program can still ask one of yours that listens on a Unix socket and
+uses the network, such as a shared SSH connection (`ControlMaster`) or
+a service that `services` names (docker). On macOS the system's own
+services for names, downloads, certificates and web pages are refused,
+but not every one there is, and on Linux a virtual machine's own
+sockets to its host (vsock) stay.
 
 ### Tools' caches
 

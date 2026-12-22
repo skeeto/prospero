@@ -195,6 +195,11 @@ struct Shell {
     Str prelude;   // wsl: its section's PATH, set before the command
     b32 unboxed;   // its section says sandbox = no (the engine reads it
                    // again before each command: shellsaysoff)
+    b32 nonet;     // its commands get no network, likewise (shellnet)
+    Str standin;   // the name of the shell not found that it runs in place
+                   // of, whose network = none holds it too (shellnone)
+    Str netsec;    // the section that allowed it no network when picked,
+                   // which holds it still should the section go
 };
 
 
@@ -227,6 +232,8 @@ struct ToolEnv {
     b32 cmds;        // commands ([command]) are offered too
     i32 sandbox;     // SANDBOX_*: the agent's commands are sandboxed so
     b32 sbrequired;  // [sandbox] mode = required: else refused
+    b32 sbroot;      // and it cannot hold no network, as Prospero is root
+                     // (SandboxProbe.root)
 };
 
 static i32 toolfind(Str name)
@@ -599,11 +606,33 @@ static b32 shellboxable(ToolEnv *te, Shell *sh)
                                sh->flavor!=FLAVOR_CYGWIN));
 }
 
+// Whether a shell's commands may have no network where nothing holds
+// them to that, so that none runs (engine.cpp's shellnonet).
+static b32 shellstuck(ToolEnv *te, Shell *sh)
+{
+    return sh->nonet && (!te->sandbox || te->sbroot || te->sandbox==3 ||  // SANDBOX_LANDLOCK
+                         !shellboxable(te, sh));
+}
+
 // What sandboxed commands add to the description, once for all shells,
 // the same in every mode, so that the prefix stays as it is when the
 // mode changes.
 static void shellboxed(Buf *b, ToolEnv *te)
 {
+    if (shellstuck(te, &te->shell)) {
+        b32 other = 0;
+        for (iz i = 1; i < te->shells.len; i++) {
+            // Only one with no network may be picked instead (shellcall)
+            other |= te->shells[i].nonet && !shellstuck(te, &te->shells[i]);
+        }
+        print(b, " This shell's commands cannot run: the user allows them no "
+                 "network (network = none), which only the sandbox holds them to, "
+                 "and they cannot run in one that does here. ");
+        print(b, other ? Str("Give shell another, below, that can.")
+                       : Str("Do not call it; tell the user when the task needs "
+                             "a command."));
+        return;
+    }
     if (te->sbrequired && !te->sandbox) {
         print(b, " Its commands cannot run: the user's [sandbox] mode = required "
                  "runs them only sandboxed, and there is no sandbox here. Do not "
@@ -643,6 +672,14 @@ static void shellboxed(Buf *b, ToolEnv *te)
     print(b, sandboxrefusal(te->sandbox));
     print(b, win ? Str("\" (or \"Permission denied\")") : Str("\""));
     print(b, ": write such a file with the file tools, which ask the user.");
+    if (te->shell.nonet) {
+        print(b, " They have no network either, as the user chose: no internet, "
+                 "no names resolved, no servers on this computer");
+        print(b, te->sandbox==1  // SANDBOX_SEATBELT
+                 ? Str(", its own too") : Str(" but one the same command starts"));
+        print(b, ". Do not install or download with a command, nor try to get "
+                 "around it: when the task needs it, tell the user.");
+    }
 }
 
 static Str shelldesc(Arena *a, ToolEnv *te)
@@ -685,8 +722,15 @@ static Str shelldesc(Arena *a, ToolEnv *te)
             print(&b, ": ");
             shellintro(&b, &te->shells[i]);
             shellabout(&b, &te->shells[i]);
-            if (te->sandbox && !shellboxable(te, &te->shells[i])) {
+            if (shellstuck(te, &te->shells[i])) {
+                print(&b, " Its commands cannot run here: the user allows them no "
+                          "network, which no sandbox here holds them to.");
+            } else if (te->sandbox && !shellboxable(te, &te->shells[i])) {
                 print(&b, " Its commands cannot run sandboxed.");
+            } else if (te->shells[i].nonet && shellstuck(te, &te->shell)) {
+                print(&b, " Its commands run sandboxed, with no network.");
+            } else if (te->shells[i].nonet && !te->shell.nonet) {
+                print(&b, " Its commands have no network.");
             }
         }
     }
@@ -4103,17 +4147,22 @@ static ShellCmd shellcmd(Arena *a, Shell *sh, b32 windows, Str command)
 // A host shell's command as `prospero --sandbox` runs it (sandboxargs.cpp):
 // self the executable, guard the session's guard file, state where
 // bwrap's marker goes (none but under bwrap), loader the run's loader
-// variables (NAME=VALUE), which it sets once confined. On Windows argv
+// variables (NAME=VALUE), which it sets once confined, nonet for no
+// network. On Windows argv
 // is empty, for the launcher's words alone (ShellCmd.wrap), before the
 // shell's own command line, which it passes on as written.
 static Slice<Str> sandboxargv(Arena *a, Str self, Str guard, Str state, Slice<Str> loader,
-                              Slice<Str> argv)
+                              Slice<Str> argv, b32 nonet = 0)
 {
     Slice<Str> r = {};
     r = push(a, r, self);
     r = push(a, r, Str("--sandbox"));
     r = push(a, r, Str("--guard"));
     r = push(a, r, guard);
+    if (nonet) {
+        r = push(a, r, Str("--network"));
+        r = push(a, r, Str("none"));
+    }
     if (state.len) {
         r = push(a, r, Str("--state"));
         r = push(a, r, state);
@@ -4164,6 +4213,7 @@ struct ShellEnd {
     b32  nojobtools;  // the session has no job_output and job_kill
     i32  sandbox;   // SANDBOX_*: the OS sandbox held it
     i32  sbmode;    // GUARD_*: in this mode
+    b32  nonet;     // and with no network
     Str  command;   // what ran, for the sudo note
     b32  sbtold;    // the session knows what it lets programs write: set
                     // once a result says
@@ -4237,6 +4287,25 @@ static b32 sandboxmsys(Str head, Str tail)
     return shellhas(head, sig) || shellhas(tail, sig);
 }
 
+// Whether output shows a program that wanted the network: names that did
+// not resolve, or no way there, as the tools word them.
+static b32 shellnetfail(Str head, Str tail)
+{
+    static Str const signs[] = {
+        "resolve host", "name resolution", "Name or service not known",
+        "nodename nor servname", "No such host is known", "no such host",
+        "ENOTFOUND", "EAI_AGAIN", "etwork is unreachable",
+        "ENETUNREACH", "dns error", "failed to lookup address",
+        "could not be resolved",
+    };
+    for (iz i = 0; i < countof(signs); i++) {
+        if (shellhas(head, signs[i]) || shellhas(tail, signs[i])) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 // What a sandboxed run's result adds: why a run never started, why a
 // program's own sandbox failed, that an MSYS2 program cannot start
 // (BaseContainer), that sudo cannot run, and for a
@@ -4247,8 +4316,10 @@ static void shellboxnote(Buf *b, Str head, Str tail, ShellEnd *e)
     auto has = [&](Str s) { return shellhas(head, s) || shellhas(tail, s); };
     if (e->code==126 && has("the sandbox did not start")) {
         print(b, "\n[the sandbox did not start, so the command did not run: "
-                 "tell the user, whose [sandbox] mode = off would run commands "
-                 "unsandboxed]");
+                 "tell the user");
+        print(b, e->nonet ? Str(", whose network = none needs it]")
+                          : Str(", whose [sandbox] mode = off would run commands "
+                                "unsandboxed]"));
     } else if (has("sandbox_apply") || has("sandbox_init") ||
                has("Failed to move to new namespace") ||
                has("No usable sandbox")) {
@@ -4266,6 +4337,10 @@ static void shellboxnote(Buf *b, Str head, Str tail, ShellEnd *e)
                  "alone, overrides both). For a hook or a local clone, tell the "
                  "user, who can run that git command]");
         return;
+    } else if (e->nonet && shellnetfail(head, tail)) {
+        print(b, "\n[commands here have no network, as the user chose "
+                 "(network = none): do not try it another way; if the task "
+                 "needs it, tell the user]");
     }
     Str refused = sandboxrefusal(e->sandbox);
     if (e->sandbox == 4) {  // SANDBOX_BASECONTAINER: whichever it printed
@@ -4298,10 +4373,13 @@ static void shellboxnote(Buf *b, Str head, Str tail, ShellEnd *e)
                  "ask the user to run it]");
         return;
     } else if (refused.len && has(refused)) {
+        // Seatbelt refuses a socket in the words it refuses a file
+        b32 sock = e->nonet && e->sandbox==1;  // SANDBOX_SEATBELT
         if (e->sbtold) {
             print(b, "\n[\"");
             print(b, refused);
-            print(b, "\" may be the sandbox: write such a file with the file tools]");
+            print(b, "\" may be the sandbox: write such a file with the file tools");
+            print(b, sock ? Str("; for a socket, commands have no network]") : Str("]"));
             return;
         }
         e->sbtold = 1;
@@ -4325,8 +4403,13 @@ static void shellboxnote(Buf *b, Str head, Str tail, ShellEnd *e)
         }
         print(b, "; they read anything but Prospero's state, denied paths and "
                  "secrets, and cannot use sudo or reach the user's services. "
-                 "Write elsewhere with the file tools, which ask the user. "
-                 "Do not try to get around it]");
+                 "Write elsewhere with the file tools, which ask the user. ");
+        if (sock) {
+            print(b, "Or it was a socket: they have no network, as the user chose "
+                     "(network = none), not even servers of their own; if the task "
+                     "needs it, tell the user. ");
+        }
+        print(b, "Do not try to get around it]");
     }
 }
 

@@ -92,6 +92,7 @@ struct RelayPeer {
     u64            plugsum;  // of all they are, to compare offers by
     Str            own;      // relays only sessions made with this token
     i32            sbrank;   // its [sandbox] mode, by strictness (sbmodes)
+    i32            sbnet;    // its [sandbox] network (SBNET_*)
     b32            away;     // no stream now: chosen by none
     b32            gone;
 };
@@ -491,6 +492,7 @@ static void relayparse(RelayPeer *p, Arena *a, Json *o)
     p->search  = jsonflag(jsonget(o, "search"), 0);
     p->fetch   = jsonflag(jsonget(o, "fetch"), 0);
     p->sbrank  = sbrankof(jsonstr(jsonget(o, "sandbox")));
+    p->sbnet   = sbnetof(jsonstr(jsonget(o, "network")));  // none: older
     Str own    = jsonstr(jsonget(o, "own"));
     p->own     = relaytoken(own) ? clone(a, own) : Str{};
 
@@ -756,6 +758,27 @@ static i32 relaysbrank(Engine *e, Str *machine)
     return best ? best->sbrank : 0;
 }
 
+// Likewise the [sandbox] network they offer: none if any does.
+static i32 relaysbnet(Engine *e, Str *machine)
+{
+    RelayPeer *best = 0;
+    for (RelayPeer *p = e->relay ? e->relay->peers : 0; p; p = p->next) {
+        if (!p->gone && p->sbnet!=SBNET_FULL && (!best || p->seq>best->seq)) {
+            best = p;
+        }
+    }
+    if (machine) {
+        *machine = best ? best->machine : Str{};
+    }
+    return best ? best->sbnet : (i32)SBNET_FULL;
+}
+
+// What of the relayed sandbox was last told, as sbrelayed keeps it.
+static i32 relaysbnow(Engine *e)
+{
+    return relaysbrank(e, 0) + 4*relaysbnet(e, 0);
+}
+
 // Tell the window of a change to the relayed [sandbox] mode, which its
 // Permissions pane and shell picker show: a config event, as cfgapply's.
 static void relaysbtell(Engine *e, Arena scratch)
@@ -766,10 +789,10 @@ static void relaysbtell(Engine *e, Arena scratch)
     emit(e, evend(&w));
 }
 
-// After the computers changed: told if the relayed mode did.
+// After the computers changed: told if the relayed mode or network did.
 static void relaysbcheck(Engine *e, Arena scratch)
 {
-    i32 r = relaysbrank(e, 0);
+    i32 r = relaysbnow(e);
     if (r != e->sbrelayed) {
         e->sbrelayed = r;
         relaysbtell(e, scratch);
@@ -846,7 +869,7 @@ static void relayoffer(Engine *e, Arena scratch, i64 id, Json *j)
     p->seq  = ++r->seq;
     if (changed) {
         relayload(e, scratch);  // told, with the relayed mode as it is now
-        e->sbrelayed = relaysbrank(e, 0);
+        e->sbrelayed = relaysbnow(e);
     } else {
         relaylayers(e);  // the same text, but in the new offer's memory
         relaysbcheck(e, scratch);
@@ -1130,9 +1153,11 @@ static b32 relaychoose(Session *s, Arena scratch, Endpoint *ep)
     }
     // The session's commands keep the mode of the computer that relayed
     // its latest call, even once it is gone (sandboxmode)
-    b32 told = s->relaysb==best->sbrank && Str(s->relayby, s->relaybylen)==best->machine;
+    b32 told = s->relaysb==best->sbrank && s->relaynet==best->sbnet &&
+               Str(s->relayby, s->relaybylen)==best->machine;
     s->relaypeer  = best->peer;
     s->relaysb    = best->sbrank;
+    s->relaynet   = best->sbnet;
     s->relaybylen = (i32)best->machine.len;
     copybytes(s->relayby, best->machine.data, best->machine.len);
     if (!told) {
@@ -3269,6 +3294,8 @@ static void relayofferput(Engine *e, JsonOut *w, Arena scratch, Str own, HostLin
     if (!link || !farctr(link)) {
         Str m = trim(cfgget(cfg, "sandbox", "", "mode", 0));
         putstrkey(w, "sandbox", sbmodenames[sbrankof(m)]);
+        putstrkey(w, "network",
+                  sbnetnames[sbnetof(cfgget(cfg, "sandbox", "", "network", 0))]);
     }
 
     // None for a container with no network (farskills), and for any

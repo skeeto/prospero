@@ -24,6 +24,17 @@ static void test_sandboxargs(Test *t)
         expect(t, "sandbox args confined no fd",
                istr(a, sandboxargs(a, conf2, countof(conf2), 1).ok), "1");
 
+        Str nonet[] = {"prospero", "--sandbox", "--guard", "g", "--network", "none", "--",
+                       "sh"};
+        r = sandboxargs(a, nonet, countof(nonet), 1);
+        expect(t, "sandbox args no network", istr(a, r.ok && r.nonet && r.rest==7), "1");
+        nonet[5] = "full";
+        r = sandboxargs(a, nonet, countof(nonet), 1);
+        expect(t, "sandbox args network", istr(a, r.ok && !r.nonet), "1");
+        nonet[5] = "localhost";  // a later version's: refused, never full
+        expect(t, "sandbox args odd network",
+               istr(a, sandboxargs(a, nonet, countof(nonet), 1).ok), "0");
+
         Str noguard[] = {"prospero", "--sandbox", "--", "/bin/sh"};
         r = sandboxargs(a, noguard, countof(noguard), 1);
         expect(t, "sandbox args no guard", r.err, "--guard is required");

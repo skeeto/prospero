@@ -146,6 +146,11 @@ static SandboxProbe os_sandboxprobe(Os *os, Arena *a, Str bwrap)
     }
     #elif SB_LINUX
     r = sbprobelinux(os, a, bwrap);
+    r.root = geteuid() == 0;
+    Buf dir(a, 32);
+    print(&dir, "/run/user/");
+    print(&dir, (i64)geteuid());
+    r.rundir = finish(&dir);
     #else
     (void)os; (void)a; (void)bwrap;
     r.why = "no sandbox for commands on this system";
@@ -5486,6 +5491,52 @@ static Str llfence(Arena scratch, Str fence)
     return "no fence for this kernel";
 }
 
+// The filter of a run with no network, for bwrap to install (--seccomp)
+// on all in it, its own pid 1 too, for good: it refuses request_key,
+// which the kernel answers with a program it starts outside every
+// namespace (/sbin/request-key), and for the type dns_resolver (with
+// keyutils installed) that looks a name up on the host's network. By
+// each architecture's number of it that may run here; a program of any
+// other is killed at its first call. A descriptor that bwrap inherits,
+// else -1.
+static i32 sbnokeysfd()
+{
+    // AUDIT_ARCH_* and request_key's number: linux/audit.h, unistd.h
+    static struct { u32 arch, nr; } const archs[] = {
+        {0xc000003e, 249},  // x86-64, x32 too (its bit is masked)
+        {0x40000003, 287},  // i386
+        {0xc00000b7, 218},  // aarch64
+        {0x40000028, 310},  // arm
+        {0xc0000015, 270},  // ppc64le
+        {0x80000015, 270},  // ppc64
+        {0x00000014, 270},  // ppc
+        {0xc00000f3, 218},  // riscv64
+        {0x80000016, 279},  // s390x
+        {0xc0000102, 218},  // loongarch64
+    };
+    struct Insn { u16 code; u8 jt, jf; u32 k; };  // sock_filter
+    enum : u16 { LDW = 0x20, JEQ = 0x15, AND = 0x54, RET = 0x06 };
+    enum : u32 { ALLOW = 0x7fff0000, ERRNO = 0x00050000, KILL = 0x80000000 };
+    Insn f[1 + 5*countof(archs) + 2];
+    i32  n = 0;
+    f[n++] = {LDW, 0, 0, 4};  // seccomp_data.arch
+    for (iz i = 0; i < countof(archs); i++) {
+        f[n++] = {JEQ, 0, 4, archs[i].arch};
+        f[n++] = {LDW, 0, 0, 0};  // seccomp_data.nr
+        f[n++] = {AND, 0, 0, ~(u32)0x40000000};
+        f[n++] = {JEQ, 0, (u8)(5*(countof(archs)-1-i) + 2), archs[i].nr};
+        f[n++] = {RET, 0, 0, ERRNO | EPERM};
+    }
+    f[n++] = {RET, 0, 0, KILL};
+    f[n++] = {RET, 0, 0, ALLOW};
+    i32 fd = (i32)syscall(SYS_memfd_create, "no-request-key", 0u);
+    if (fd>=0 && (write(fd, f, sizeof(f))!=(ssize_t)sizeof(f) || lseek(fd, 0, SEEK_SET))) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
 // Whether a bwrap may be trusted to confine: it and every folder above
 // it root's, and written by root alone. Never one found on PATH.
 static Str sbtrusted(Arena scratch, Str real)
@@ -5765,6 +5816,17 @@ static Str sbbwrap(Os *os, Arena *a, SandboxPlan *p, Slice<char const *> rest,
             av = push(a, av, (char const *)cstr(a, args[i]));
         }
     }
+    i32 keyfd = -1;
+    if (p->net != SBNET_FULL) {
+        keyfd = sbnokeysfd();
+        if (keyfd < 0) {
+            close(exe);
+            if (memfd >= 0) close(memfd);
+            return "no room for the filter of a run with no network";
+        }
+        av = push(a, av, (char const *)"--seccomp");
+        av = push(a, av, (char const *)num(keyfd));
+    }
     av = push(a, av, (char const *)"--");
     av = push(a, av, (char const *)cstr(a, concat(a, "/proc/self/fd/", sbcstr(num(exe)))));
     av = push(a, av, (char const *)"--sandbox");
@@ -5798,6 +5860,9 @@ static Str sbbwrap(Os *os, Arena *a, SandboxPlan *p, Slice<char const *> rest,
     close(exe);
     if (memfd >= 0) {
         close(memfd);
+    }
+    if (keyfd >= 0) {
+        close(keyfd);
     }
     char ebuf[128] = {};
     return concat(a, "bwrap would not start: ",
@@ -5906,6 +5971,10 @@ static Str sbconfine(Os *os, Arena *a, SbGuard *guard, Slice<Str> *env, b32 conf
         // Inside bwrap, which the outer host started: the fence
         #ifdef __linux__
         why = llfence(*a, sbdetail(guard->sbdetail).fence);
+        if (!why.len && guard->net!=SBNET_FULL &&
+            (syscall(SYS_request_key, "user", "prospero", "", 0)!=-1 || errno!=EPERM)) {
+            why = "request_key, which reaches the network, is not refused";
+        }
         #else
         why = "--confined is for Linux";
         #endif
@@ -5989,10 +6058,11 @@ static char const **sbenvp(Arena *a, Slice<Str> env)
         i32 fl = fcntl(fd, F_GETFD);
         if (fl >= 0) fcntl(fd, F_SETFD, fl|FD_CLOEXEC);
     }
-    auto fail = [](Str why) {
+    auto fail = [&](Str why) {
         writeall(2, "prospero: the sandbox did not start: ");
         writeall(2, why);
-        writeall(2, "; [sandbox] mode = off runs commands unsandboxed\n");
+        writeall(2, sa.nonet ? Str("\n")
+                             : Str("; [sandbox] mode = off runs commands unsandboxed\n"));
         _exit(126);
     };
 
@@ -6014,6 +6084,7 @@ static char const **sbenvp(Arena *a, Slice<Str> env)
     } else if (guard.sandbox == SANDBOX_OFF) {
         fail("its guard file names no sandbox");
     }
+    guard.net = sa.nonet ? SBNET_NONE : SBNET_FULL;
 #if defined(__linux__)
     if (gfd>=0 && guard.sandbox==SANDBOX_BWRAP && !sa.confined) {
         fcntl(gfd, F_SETFD, 0);  // into bwrap, closed at the shell's exec
@@ -6037,6 +6108,10 @@ static char const **sbenvp(Arena *a, Slice<Str> env)
     Slice<char const *> rest = {};
     rest = push(&a, rest, (char const *)"--guard");
     rest = push(&a, rest, (char const *)cstr(&a, sa.guard));
+    if (sa.nonet) {
+        rest = push(&a, rest, (char const *)"--network");
+        rest = push(&a, rest, (char const *)"none");
+    }
     for (iz i = 0; i < sa.loader.len; i++) {
         rest = push(&a, rest, (char const *)"--loader");
         rest = push(&a, rest, (char const *)cstr(&a, sa.loader[i]));
@@ -6077,8 +6152,8 @@ static char const **sbenvp(Arena *a, Slice<Str> env)
 
 // `prospero --sandbox-probe [BWRAP]`: what os_sandboxprobe finds, one
 // line, with [sandbox] bwrap's path if given.
-// `prospero --sandbox-profile GUARD`: the sandbox a run with that guard
-// file would get, as its backend renders it (sandbox.cpp). For tests
+// `prospero --sandbox-profile GUARD [none]`: the sandbox a run with that
+// guard file, and no network with none, would get, as its backend renders it (sandbox.cpp). For tests
 // and debugging.
 [[noreturn]] static void sandboxmain(i32 argc, char **argv)
 {
@@ -6106,8 +6181,9 @@ static char const **sbenvp(Arena *a, Slice<Str> env)
         writeall(1, finish(&b));
         _exit(p.backend==SANDBOX_OFF ? 1 : 0);
     }
-    if (argc != 3) {
-        writeall(2, "usage: prospero --sandbox-profile GUARDFILE\n");
+    b32 nonet = argc==4 && !__builtin_strcmp(argv[3], "none");
+    if (argc!=3 && !nonet) {
+        writeall(2, "usage: prospero --sandbox-profile GUARDFILE [none]\n");
         _exit(2);
     }
     Read      rd = os_read(&os, &a, Str{(u8 *)argv[2], (iz)__builtin_strlen(argv[2])}, 1<<24);
@@ -6120,6 +6196,7 @@ static char const **sbenvp(Arena *a, Slice<Str> env)
         writeall(1, "off\n");
         _exit(0);
     }
+    bg.net = nonet ? SBNET_NONE : SBNET_FULL;
     SandboxPlan p   = sandboxplan(&a, &bg, 0);
     Str         err = {};
     Str         out = {};

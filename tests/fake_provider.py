@@ -527,6 +527,9 @@ sc_sandbox_cache = sc_say
 sc_sandbox_modes = sc_say
 sc_sandbox_default = sc_say
 sc_sandbox_shell_open = sc_say
+sc_sandbox_network = sc_say
+sc_sandbox_network_shell = sc_say
+sc_sandbox_network_refused = sc_say
 sc_sandbox_off = sc_say
 sc_sandbox_required = sc_say
 sc_sandbox_failed = sc_say
@@ -2868,6 +2871,9 @@ def sc_bypass(model, n, req):
 sc_bypass_mode = sc_bypass_ask = sc_bypass_unattended = sc_bypass_desktop = sc_bypass
 sc_bypass_state = sc_bypass_fork = sc_bypass_task = sc_bypass_task_b = sc_bypass
 sc_bypass_plan = sc_plan
+sc_sandbox_network_held = sc_sandbox_network_held_b = sc_bypass
+sc_sandbox_network_kept = sc_sandbox_network_kept_b = sc_bypass
+sc_sandbox_network_lost = sc_sandbox_network_lost_b = sc_bypass
 
 
 # ask_user: "Ask me." asks three questions, a single-select one whose

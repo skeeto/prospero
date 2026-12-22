@@ -33,6 +33,10 @@ struct SandboxProbe {
     i32 backend;
     Str detail;
     Str why;
+    b32 root;    // Linux: Prospero runs as root, whom network = none cannot
+                 // hold: bwrap leaves it its capabilities, and root's
+                 // sockets reach services that start programs outside
+    Str rundir;  // Linux: /run/user/UID, there or not
 };
 
 enum : i32 {
@@ -57,6 +61,7 @@ struct SandboxPlan {
     Slice<SandboxRule>   writes;   // in order: the last match decides
     Slice<SandboxRule>   reads;
     Slice<SbGuardPath> sockets;  // hidden services
+    i32                  net;      // SBNET_*
     Slice<SbGuardPath> gitkeep;  // git's control files, as the guard has them
     Slice<Str>           pins;     // writable folders that hold protected
                                    //   paths, which must not move
@@ -66,7 +71,7 @@ struct SandboxPlan {
     Str                  detail;   // the probe's (SbGuard sbdetail)
     Str                  state;    // the state directory, real
     Str                  cwd;      // where the run starts
-    Slice<SbGuardPath> runtime;  // Linux: XDG_RUNTIME_DIR (GUARDP_RUNDIR)
+    Slice<SbGuardPath> runtime;  // Linux: the runtime folders (GUARDP_RUNDIR)
                                    //   and what stays in it (GUARDP_KEEP)
 };
 
@@ -345,15 +350,25 @@ static SandboxPlan sandboxplan(Arena *a, SbGuard *bg, i32 platform)
         sbrule(&w, bg->keys[i], 0, SBR_DENY, 3);
         sbrule(&r, bg->keys[i], 0, SBR_DENY, 3);
     }
-    for (iz i = 0; i < bg->sockets.len; i++) {
-        SbGuardPath *s = &bg->sockets[i];
+    p.net     = bg->net;
+    p.sockets = bg->sockets;
+    if (p.net == SBNET_NONE) {
+        p.sockets = {};
+        for (iz i = 0; i < bg->sockets.len; i++) {
+            p.sockets = push(a, p.sockets, bg->sockets[i]);
+        }
+        for (iz i = 0; i < bg->netsockets.len; i++) {
+            p.sockets = push(a, p.sockets, bg->netsockets[i]);
+        }
+    }
+    for (iz i = 0; i < p.sockets.len; i++) {
+        SbGuardPath *s = &p.sockets[i];
         if (s->kind==GUARDP_DIR || s->kind==GUARDP_FILE) {
             sbrule(&w, s->path, s->kind==GUARDP_DIR, SBR_DENY, 3, 0, 1);
         }
     }
     p.writes  = sbsorted(&w, *a);
     p.reads   = sbsorted(&r, *a);
-    p.sockets = bg->sockets;
     p.gitkeep = bg->gitkeep;
 
     // Pins: each writable folder above a protected path, which a rename
@@ -956,6 +971,27 @@ static b32 sbrules(Buf *b, Arena scratch, Slice<SandboxRule> rs, Str ops, b32 sk
     return 1;
 }
 
+// What a run with no network is refused (macOS): every IP socket, and
+// the system's services that would use the network for it, as they are
+// outside its sandbox: names (mDNSResponder's socket and dnssd), URL
+// sessions, proxy scripts, certificate checks, which fetch the URLs in a
+// certificate, and WebKit's network process. Not every service there
+// is. Its own Unix sockets stay.
+static Str const sbnonet =
+    "(deny network* (local ip) (remote ip))\n"
+    "(deny network-outbound (remote unix-socket\n"
+    "  (path-literal \"/private/var/run/mDNSResponder\")))\n"
+    "(deny mach-lookup\n"
+    "  (global-name \"com.apple.dnssd.service\")\n"
+    "  (global-name \"com.apple.nsurlsessiond\")\n"
+    "  (global-name \"com.apple.nsurlsessiond-launchondemand\")\n"
+    "  (global-name \"com.apple.cfnetwork.cfnetworkagent\")\n"
+    "  (global-name \"com.apple.networkserviceproxy\")\n"
+    "  (global-name \"com.apple.trustd\")\n"
+    "  (global-name \"com.apple.trustd.agent\")\n"
+    "  (global-name \"com.apple.ocspd\")\n"
+    "  (xpc-service-name \"com.apple.WebKit.Networking\"))\n";
+
 // The profile, or null with why in *err.
 static Str sandboxsbpl(Arena *a, SandboxPlan *p, Slice<Str> firmlinks, Str *err)
 {
@@ -1071,6 +1107,10 @@ static Str sandboxsbpl(Arena *a, SandboxPlan *p, Slice<Str> firmlinks, Str *err)
             }
         }
         print(&b, "\")))\n");
+    }
+
+    if (p->net == SBNET_NONE) {
+        print(&b, sbnonet);
     }
 
     // Everything outside the files: other apps, launchd, mounts, other
@@ -1262,6 +1302,11 @@ static Slice<Str> sandboxbwrap(Arena *a, Os *os, SandboxPlan *p, b32 pidns, Slic
         arg("--bind");
         arg("/proc");
         arg("/proc");
+    }
+    if (p->net == SBNET_NONE) {
+        // A namespace with a loopback of its own and nothing else, which
+        // abstract sockets outside are not in either
+        arg("--unshare-net");
     }
 
     Slice<Str> remount = {};
@@ -1483,6 +1528,11 @@ static SandboxLandlock sandboxlandlock(Arena *a, Os *os, SandboxPlan *p, i32 abi
     SandboxLandlock ll = {};
     if (abi < 2) {
         ll.err = "Landlock is older than ABI 2";
+        return ll;
+    } else if (p->net != SBNET_FULL) {
+        // It holds TCP ports alone, and no socket by its path: the
+        // engine refuses the command before this (shellnonet)
+        ll.err = "Landlock cannot hold a command to no network";
         return ll;
     }
     b32 bypass = p->mode == GUARD_BYPASS;
@@ -1738,8 +1788,8 @@ static PsecPolicy sandboxpsec(Arena *a, Os *os, SandboxPlan *p, Slice<Str> drive
     for (iz i = 0; i < p->pins.len; i++) {
         r.pins = push(a, r.pins, psecpath(a, p->pins[i]));
     }
-    r.caps   = psecnetcaps;
-    r.egress = 1;
+    r.egress = p->net == SBNET_FULL;
+    r.caps   = r.egress ? psecnetcaps : Str{};
     return r;
 }
 

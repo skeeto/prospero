@@ -477,6 +477,7 @@ struct GuiShell {
     b32 ok;
     Str err;      // why not, if not
     Str unboxed;  // why its commands run unsandboxed though [sandbox] asks
+    b32 nonet;    // they get no network
 };
 
 // A [model NAME] section of a host's configuration, and the id it
@@ -1174,6 +1175,9 @@ struct Perms {
     Str            sbfrom;   // the computer a relayed mode comes from
     Str            shell;    // the session's shell, and why its commands
     Str            unboxed;  //   are not sandboxed though mode asks it
+    b32            nonet;    // they get no network, and why they are
+    Str            refused;  //   refused where that cannot be held
+    Str            netfrom;  // the computer a relayed network comes from
     Arena          mem;
     byte          *base;
     char           add[1024];  // the add row's path, and its access:
@@ -3576,6 +3580,7 @@ static void onhostshells(Gui *g, GuiHost *h, Json *j, b32 ok)
         sh.ok   = jsonflag(jsonget(k, "ok"), 0);
         sh.err  = clone(&g->perm, jsonstr(jsonget(k, "error")));
         sh.unboxed = clone(&g->perm, jsonstr(jsonget(k, "unsandboxed")));
+        sh.nonet   = jsonstr(jsonget(k, "network")) == "none";
         if (sh.name.len) {
             list = push(&g->perm, list, sh);
         }
@@ -7740,6 +7745,9 @@ static void onperms(Gui *g, GuiSession *s, Json *j, b32 ok, Str err)
     p->sbfrom  = clone(m, jsonstr(jsonget(sb, "from")));
     p->shell   = clone(m, jsonstr(jsonget(j, "shell")));
     p->unboxed = clone(m, jsonstr(jsonget(j, "unsandboxed")));
+    p->nonet   = jsonstr(jsonget(j, "network")) == "none";
+    p->refused = clone(m, jsonstr(jsonget(j, "refused")));
+    p->netfrom = clone(m, jsonstr(jsonget(sb, "netfrom")));
     for (Json *k = jsonget(j, "roots")->child; k; k = k->next) {
         PermRow r = {};
         r.kind   = "root";
@@ -10176,7 +10184,7 @@ static Str offerfor(Arena *a, Str offer, GuiHost *h)
             }
             putend(&w);
         } else if (!(!skills && (m->key=="skills" || m->key=="mcp")) &&
-                   !(!sb && m->key=="sandbox")) {
+                   !(!sb && (m->key=="sandbox" || m->key=="network"))) {
             putkey(&w, m->key);
             putjson(&w, m);
         }

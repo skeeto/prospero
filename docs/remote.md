@@ -209,7 +209,8 @@ that knows the `relay` cap sends `relay.offer` with its offer, the
 settings of its endpoints (kind, timeouts, retry budget, the model ids
 it knows) and `[model]` sections (each flattened through `like`, with
 the id it sends), its defaults, whether it searches,
-its `[sandbox] mode` (but to a container) and its machine name, but
+its `[sandbox] mode` and `network` (but to a container) and its machine
+name, but
 never a URL, key or `max_*` setting. The
 thin engine keeps up to eight offers, a gone client's too, as layers
 of its configuration under the user's file, each endpoint at
@@ -242,7 +243,8 @@ thin engine's `web_search` goes the same way, as a call to the path
 no `[sandbox] mode` of its own, a thin engine sandboxes its commands
 as strictly as the clients connected now ask, and a session's as its
 last relaying client asked too (`docs/configuration.md`, "The
-sandbox"); a change is a `config` record. A thin
+sandbox"), and with no `network` of its own gives them none if any of
+those does; a change is a `config` record. A thin
 engine offers nothing, so relays never chain, and `prospero connect`
 does not relay.
 

@@ -93,6 +93,7 @@ static void test_sandbox(Test *t)
     bg.sockets     = push(a, bg.sockets, SbGuardPath{"/state/run", GUARDP_DIR});
     bg.sockets     = push(a, bg.sockets, SbGuardPath{"22", GUARDP_TCP});
     bg.sockets     = push(a, bg.sockets, SbGuardPath{"/tmp/prospero-501-", GUARDP_PREFIX});
+    bg.netsockets  = push(a, bg.netsockets, SbGuardPath{"/run/resolve", GUARDP_FILE});
     bg.peers       = "/tmp/p";
 
     // The guard file carries the sandbox's fields
@@ -237,6 +238,51 @@ static void test_sandbox(Test *t)
             if (startswith(at, "(deny file-write* file-link (literal \"/w/.git/config\")")) deny = i;
         }
         expect(t, "sbpl git after workspace", istr(a, allow && deny>allow), "1");
+    }
+
+    // No network: the run's, never from the file its session shares
+    {
+        SbGuard mg   = bg;
+        mg.net       = SBNET_NONE;
+        SbGuard back = sbguarddecode(a, sbguardencode(a, &mg));
+        expect(t, "sandbox guard network", istr(a, back.ok && back.net==SBNET_FULL &&
+               back.netsockets.len==1), "1");
+        expect(t, "sbnetof", istr(a, sbnetof("")==SBNET_FULL && sbnetof(" full ")==SBNET_FULL &&
+               sbnetof("none")==SBNET_NONE && sbnetof("localhost")==SBNET_NONE), "1");
+
+        Str ip   = "(deny network* (local ip) (remote ip))\n";
+        Str sock = "(path-literal \"/run/resolve\")";
+        for (i32 none = 0; none < 2; none++) {
+            Str what = none ? Str(" none") : Str(" full");
+            Str is   = none ? Str("1") : Str("0");
+            mg.net = none ? SBNET_NONE : SBNET_FULL;
+            SandboxPlan p = sandboxplan(a, &mg, 0);
+            Str err  = {};
+            Str prof = sandboxsbpl(a, &p, {}, &err);
+            expect(t, concat(a, "sbpl network", what), istr(a, sbhas(prof, ip)), is);
+            expect(t, concat(a, "sbpl services", what),
+                   istr(a, sbhas(prof, "(global-name \"com.apple.nsurlsessiond\")")), is);
+            expect(t, concat(a, "sbpl resolver", what), istr(a, sbhas(prof, sock)), is);
+            // Nothing after opens it again
+            b32 seen = 0, again = 0;
+            for (iz i = 0; i < prof.len; i++) {
+                Str at = cuthead(prof, i);
+                seen  |= startswith(at, ip);
+                again |= seen && startswith(at, "(allow network");
+            }
+            expect(t, concat(a, "sbpl network last", what), istr(a, again), "0");
+
+            Slice<Str> gaps = {};
+            Slice<Str> args = sandboxbwrap(a, os, &p, 0, &gaps);
+            b32 unshare = 0;
+            for (iz i = 0; i < args.len; i++) {
+                unshare |= args[i] == "--unshare-net";
+            }
+            expect(t, concat(a, "bwrap network", what), istr(a, unshare), is);
+            expect(t, concat(a, "landlock network", what),
+                   sandboxlandlock(a, os, &p, 8).err,
+                   none ? Str("Landlock cannot hold a command to no network") : Str{});
+        }
     }
 
     // Paths as Seatbelt matches them, and those it cannot take
@@ -616,6 +662,14 @@ static void test_sandbox(Test *t)
             }
             PsecPolicy pol = sandboxpsec(a, os, &p, {drives, countof(drives)});
             expect(t, concat(a, "sandbox psec ", mnames2[m]), psecprofile(a, &pol), want[m]);
+        }
+
+        {
+            SbGuard mg = wb;
+            mg.net = SBNET_NONE;
+            SandboxPlan p   = sandboxplan(a, &mg, 0);
+            PsecPolicy  pol = sandboxpsec(a, os, &p, {drives, countof(drives)});
+            expect(t, "sandbox psec no network", istr(a, !pol.caps.len && !pol.egress), "1");
         }
 
         // Paths as PSEC takes them: past 247 characters, the extended form

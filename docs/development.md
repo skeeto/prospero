@@ -85,7 +85,7 @@ inside `prospero` itself, which confines itself and then execs the
 shell's own argv (`sandboxargv`, through the reaper as any command), so
 the shell keeps the pid the reaper knows:
 
-    prospero --sandbox --guard G [--state S] [--loader NAME=VALUE]... -- PROG ARG...
+    prospero --sandbox --guard G [--network full|none] [--state S] [--loader NAME=VALUE]... -- PROG ARG...
 
 The guard file is the engine's `out/shell.guard`, written for each of
 the agent's runs, foreground and background, and replaced whole each

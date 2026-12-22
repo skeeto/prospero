@@ -13,7 +13,7 @@
 // count of real paths, "sandbox" its backend (off, seatbelt, bwrap,
 // landlock or basecontainer), a detail for it and a test's fail flag (0 or 1), "temps",
 // "caches", "gitdirs", "gitkeep", "sockets" and "runtime", each a
-// count of paths and kinds, "peers" the scratch directories' base,
+// count of paths and kinds, "netsockets" likewise, "peers" the scratch directories' base,
 // "cache" the repository's cache folder (sandboxcacheenv), and "end". Roots and holes travel resolved, so reading one needs no look
 // at the file system.
 
@@ -48,6 +48,22 @@ struct SbGuardPath {
     i32 kind;
 };
 
+// The network a run may use ([sandbox] network, [shell NAME] network).
+enum : i32 {
+    SBNET_FULL,
+    SBNET_NONE,
+};
+
+static Str const sbnetnames[] = {"full", "none"};
+
+// A network setting's value: unset is full, and one this version does
+// not know, a typo or a later version's, is none, never more than meant.
+static i32 sbnetof(Str v)
+{
+    v = trim(v);
+    return !v.len || v=="full" ? SBNET_FULL : SBNET_NONE;
+}
+
 struct SbGuard {
     Guard      g;
     i32        mode;
@@ -69,16 +85,21 @@ struct SbGuard {
     Slice<Str>       gitdirs;   // git dirs above or beside the roots, writable
     Slice<SbGuardPath> gitkeep;  // git's control files: GUARDP_FILE, _DIR
     Slice<SbGuardPath> sockets;  // hidden services
+    Slice<SbGuardPath> netsockets;  // hidden too from a run with no network:
+                                 //   services that use it for whoever asks
     Slice<SbGuardPath> runtime;  // Linux: XDG_RUNTIME_DIR and what stays
     Str              peers;     // where all sessions' scratch goes
     Str              cachedir;  // the repository's own caches, in the state
                                 //   directory: tools' variables lead there
+    i32              net;       // SBNET_*: from the host's own arguments, not
+                                //   the file, which the session's runs share
+                                //   whatever shell each is in
     b32              ok;
 };
 
 // Bump it with any change to the format, so that a binary replaced
 // under a running engine says so (sbguardwhy) rather than "bad".
-static Str const sbguardmagic = "prospero-guard 6";
+static Str const sbguardmagic = "prospero-guard 7";
 
 static Str const sandboxnames[] = {"off", "seatbelt", "bwrap", "landlock", "basecontainer"};
 
@@ -157,6 +178,7 @@ static Str sbguardencode(Arena *a, SbGuard *bg)
     sbguardstrs(&b, "gitdirs", bg->gitdirs);
     sbguardpaths(&b, "gitkeep", bg->gitkeep);
     sbguardpaths(&b, "sockets", bg->sockets);
+    sbguardpaths(&b, "netsockets", bg->netsockets);
     sbguardpaths(&b, "runtime", bg->runtime);
     sbfield(&b, "peers");
     sbfield(&b, bg->peers);
@@ -287,6 +309,7 @@ static SbGuard sbguarddecode(Arena *a, Str data)
     g.gitdirs = sbguardstrsof(a, &in, &bad, "gitdirs");
     g.gitkeep = sbguardpathsof(a, &in, &bad, "gitkeep");
     g.sockets = sbguardpathsof(a, &in, &bad, "sockets");
+    g.netsockets = sbguardpathsof(a, &in, &bad, "netsockets");
     g.runtime = sbguardpathsof(a, &in, &bad, "runtime");
     if (bad || sbnext(&in, &bad) != "peers") return r;
     g.peers   = sbnext(&in, &bad);

@@ -393,6 +393,15 @@ through this computer, which keeps its secrets
       sandbox = no
       description = Unsandboxed, for sudo and changes to the system
 
+  `network` (`full` or `none`) takes the place of `[sandbox] network`
+  for a shell's commands, so you choose a session's network by its shell
+  ([Permissions](help:permissions#no-network)). The agent may pick a
+  shell with less than the session's, never one with more:
+
+      [shell offline]
+      program = bash
+      network = none
+
 - **[`[tools] shells`](settings:tools#shells)**: shells the agent may pick per command, by name,
   separated by blanks. The shell tool then lists them and takes one by
   name. A name not found is left out, with a warning.
@@ -405,7 +414,8 @@ through this computer, which keeps its secrets
   configuration's.
 - **`[sandbox]`**: the system's sandbox around the agent's commands
   ([Permissions](help:permissions#the-sandbox)): `mode` (`auto`, the
-  default, `off` or `required`), `writable` folders beyond the
+  default, `off` or `required`), `network` (`full`, the default, or
+  `none`), `writable` folders beyond the
   workspace (such as a tool's cache you share with the sandbox), and
   `services` to let through (`docker`,
   `tmux`, `display`, `editors`, `dbus`). Only your own file may set it.

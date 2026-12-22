@@ -38,7 +38,8 @@ static b32 sandboxloader(Str name)
 // `prospero --sandbox`: one of the agent's commands, in a host shell,
 // confined by the guard's sandbox before the shell starts.
 //
-//   prospero --sandbox --guard G [--state S] [--loader NAME=VALUE]... -- PROG ARG...
+//   prospero --sandbox --guard G [--network full|none] [--state S]
+//            [--loader NAME=VALUE]... -- PROG ARG...
 //   prospero --sandbox --confined --guard G [--state-fd N] [--loader ...] -- PROG ARG...
 //
 // The host confines itself (sbconfine, main_posix.cpp), sets the
@@ -47,7 +48,10 @@ static b32 sandboxloader(Str name)
 // execs PROG. Each names what sandboxloader does. --state names the file
 // where bwrap's outer host leaves its "sandbox-pending" marker, which
 // the inner one, --confined inside bwrap, clears through descriptor N
-// once its fence is on.
+// once its fence is on. --network is the run's, full unless given: not
+// the guard file's, which another run may have written again by the time
+// this one reads it. bwrap's inner host needs none, being in the
+// namespace the outer asked for.
 struct SandboxArgs {
     Str        guard;
     Str        state;
@@ -55,6 +59,7 @@ struct SandboxArgs {
     Str err;      // why not ok
     i32 rest;     // index of PROG, after the --
     i32 statefd;  // --state-fd, else -1
+    b32 nonet;    // --network none
     b32 confined;
     b32 ok;
 };
@@ -83,6 +88,14 @@ static SandboxArgs sandboxargs(Arena *a, Str *args, i32 argc, i32 at)
                 return r;
             }
             r.loader = push(a, r.loader, args[i+1]);
+            i++;
+        } else if (args[i] == "--network") {
+            Str v = i+1<argc ? args[i+1] : Str{};
+            if (v!="full" && v!="none") {
+                r.err = "--network takes full or none";
+                return r;
+            }
+            r.nonet = v == "none";
             i++;
         } else if (args[i]=="--guard" || args[i]=="--state") {
             if (i+1>=argc || !args[i+1].len) {
