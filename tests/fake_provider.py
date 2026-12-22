@@ -6313,6 +6313,21 @@ def sc_compact_manual(model, n, req):
         yield from real_answer(model, req, "All files read.")
 
 
+def sc_compact_soon(model, n, req):
+    # Big reads, eight for "read them" and two for "two more", then an
+    # answer; any other prompt, at once. Notices are user messages too,
+    # so the reads are counted from the prompt.
+    msgs = req.get("messages", [])
+    want = {"read them": 8, "two more": 2, "again": 0}
+    at = max(i for i, m in enumerate(msgs) if m.get("role") == "user" and
+             m.get("content") in want)
+    k = sum(m.get("role") == "tool" for m in msgs[at+1:])
+    if k < want[msgs[at]["content"]]:
+        yield from real_tool(model, req, n, "read", {"path": f"f{k}.txt"})
+    else:
+        yield from real_answer(model, req, "All files read.")
+
+
 sc_compact_cancel = sc_compact_manual
 sc_compact_manual_cut = sc_compact_manual
 sc_compact_manual_park = sc_compact_manual

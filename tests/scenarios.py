@@ -12848,6 +12848,48 @@ def compact_manual_cut(t):
 
 
 @scenario(conf=BIG, bound=40, alone=True)
+def compact_soon(t):
+    """compact, and again two reads later, where the newest messages kept
+    begin among those the first compaction kept, whose records are older
+    than its own: its checkpoint gives way to the second's all the same,
+    which stands alone, also once the session is opened again."""
+    bigfiles(t, 8, 256)
+
+    def checkpoints(req):
+        return [str(m.get("content")) for m in chat(req)
+                if "<conversation-checkpoint>" in str(m.get("content"))]
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        for turn, text in ((1, "read them"), (3, "two more")):
+            h.send("prompt", sid=sid, text=text)
+            t.check(ended(h, sid, turn)["why"] == "done", text)
+            r = h.call("compact", sid=sid)
+            t.check(r.get("ok") == 1, f"compact {r}")
+            t.check(ended(h, sid, turn+1)["why"] == "done", "compacted")
+        first, second = h.all("compact", sid)
+        t.check(second["cutseq"] < first["seq"], "the second cut is among what "
+                f"the first kept: {second['cutseq']} {first['seq']}")
+        h.send("prompt", sid=sid, text="again")
+        ended(h, sid, 5)
+        cps = checkpoints(t.requests()[-1])
+        t.check(len(cps) == 1 and "SUMMARY-1" in cps[0],
+                f"one checkpoint, the second's: {[c[-300:] for c in cps]}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+    h = t.headless()
+    try:
+        t.check(h.call("open", sid=sid).get("ok") == 1, "reopened")
+        h.send("prompt", sid=sid, text="again")
+        ended(h, sid, 6)
+        t.check(checkpoints(t.requests()[-1]) == cps, "the same one, opened again")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(conf=BIG, bound=40, alone=True)
 def compact_chat(t):
     """compact twice over chat alone, no files to list: the second
     summarizer is given the first summary to update, as it was written,

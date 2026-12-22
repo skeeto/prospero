@@ -22262,7 +22262,9 @@ static void countbytes(Session *s)
 }
 
 // Replace the history before cutseq by a checkpoint with the summary,
-// numbered seq, as compacting does, and replaying its record.
+// numbered seq, as compacting does, and replaying its record. An earlier
+// checkpoint always goes: messages its compaction kept have older
+// records than its own, so the cut may be among them.
 static void summarize(Session *s, Str summary, i64 cutseq, i64 seq)
 {
     Msg ck = {};
@@ -22271,7 +22273,7 @@ static void summarize(Session *s, Str summary, i64 cutseq, i64 seq)
     ck.seq  = seq;
     Slice<Msg> h = {};
     h = push(&s->perm, h, ck);
-    for (iz i = 0; i < s->history.len; i++) {
+    for (iz i = s->summary.len ? 1 : 0; i < s->history.len; i++) {
         if (s->history[i].seq >= cutseq) {
             h = push(&s->perm, h, s->history[i]);
         }
