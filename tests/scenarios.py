@@ -8566,7 +8566,7 @@ def steer_tool(t):
     t.check(rc == 0, f"headless exit {rc}")
 
 
-@scenario(bound=20)
+@scenario(conf={"_sandbox": {"mode": "off"}}, bound=20)
 def crash_ask(t):
     """The harness dies while asking: the next open closes the call in
     the order a live session would, answer, tool.start, tool.end, and
@@ -8577,10 +8577,14 @@ def crash_ask(t):
         a.send("prompt", sid=sid, text="go")
         a.wait(lambda e: e.get("ev") == "ask" and e.get("sid") == sid)
         if t.host.windows:
-            t.host.killhard(a.p, t.pids("prosperopid")[0])
+            # The shell's parent, which with a sandbox would be
+            # prospero --sandbox
+            pids = t.pids("prosperopid")
+            t.check(len(pids) == 1, f"the harness's pid: {pids}")
+            t.host.killhard(a.p, pids[0])
         else:
             t.host.killhard(a.p)
-        a.p.wait()
+        a.p.wait(20)  # not forever, had the kill been refused
     finally:
         a.close()
     b = t.headless()
