@@ -2253,6 +2253,28 @@ static void testgcplug(Test *t)
     plugfree(p);
 }
 
+// Its log's lines, of parts of any length: cut, where they once exited
+static void testpluglog(Test *t)
+{
+    Arena   perm = t->perm;
+    Arena  *a    = &perm;
+    Arena   x    = carve(a, 2<<20);
+    Os     *os   = newos(a, 1<<20);
+    Plugin *p    = ptload(os, x, ptplug, "{}");
+    Str     many = {allocbytes(a, 5000), 5000};
+    for (iz i = 0; i < many.len; i++) {
+        many[i] = 'n';
+    }
+    pluglogf(p, PLOG_HOST, "a ", many, "b", "c");
+    PlugLine *l = &p->lines[p->seq % PLUG_LINES];
+    expect(t, "log.long", istr(a, l->len), istr(a, PLUG_LINEMAX));
+    pluglogf(p, PLOG_HOST, takehead(many, PLUG_LINEMAX-3), "b", "cde", "f");
+    l = &p->lines[p->seq % PLUG_LINES];
+    expect(t, "log.last", cuthead(Str{l->text, l->len}, PLUG_LINEMAX-4), "nbcd");
+    plugfree(p);
+}
+
+
 // Every test twice: with the test plugins built for wasm32, then for
 // wasm64, whose pointers are i64; and every import, of either width;
 // and a Wasm GC plugin's
@@ -2274,6 +2296,7 @@ static void test_plugin(Test *t)
     pttoolmod  = {pt_testtool, countof(pt_testtool)};
     ptagentmod = {pt_testagent, countof(pt_testagent)};
     testgcplug(t);
+    testpluglog(t);
 
     Arena  perm = t->perm;
     Arena *a    = &perm;

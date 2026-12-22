@@ -739,12 +739,13 @@ static void pluglog(Plugin *p, i32 level, Str text)
 static void pluglogf(Plugin *p, i32 level, Str a, Str b = {}, Str c = {}, Str d = {})
 {
     u8    buf[PLUG_LINEMAX];
-    Arena m = {(byte *)buf, (byte *)buf + sizeof(buf)};
-    Str   s = concat(&m, a, b);
-    if (s.len+c.len+d.len < PLUG_LINEMAX-1) {
-        s = concat(&m, concat(&m, s, c), d);
+    Arena m       = {(byte *)buf, (byte *)buf + sizeof(buf)};
+    Str   parts[] = {a, b, c, d};
+    Buf   s(&m, sizeof(buf));
+    for (iz i = 0; i < countof(parts); i++) {
+        print(&s, utf8head(parts[i], (iz)sizeof(buf)-s.len));
     }
-    pluglog(p, level, s);
+    pluglog(p, level, finish(&s));
 }
 
 
