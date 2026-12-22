@@ -8145,6 +8145,10 @@ def sc_plugin_fail(model, n, req):
         "Done."])
 
 
+def sc_plugin_trace(model, n, req):
+    yield from mcp_steps(model, n, req, [("read", {"path": "hello.txt"}), "Done."])
+
+
 def sc_plugin_unloaded(model, n, req):
     yield from mcp_steps(model, n, req, [("read", {"path": "hello.txt"}), "Done."])
 

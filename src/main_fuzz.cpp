@@ -10,7 +10,8 @@
 // samples to RGBA, and showing one as a PNG or a JPEG, or with
 // -DFUZZ_TERMSECRET the typed lines and masking of terminal secrets
 // (termsecret.cpp), or with -DFUZZ_CHART a chart's spec and its data
-// (chart.cpp). Every target links Wuffs and Swashm, from the release
+// (chart.cpp), or with -DFUZZ_LINEINFO a plugin's line info
+// (lineinfo.cpp). Every target links Wuffs and Swashm, from the release
 // files CMake fetched, and ariel:
 //   $ afl-clang-fast -O2 -g3 -fsanitize=address,undefined \
 //         -fsanitize-trap=undefined -I build/_deps/wuffs-src \
@@ -31,7 +32,8 @@
 //
 // Likewise with -DFUZZ_EVENTS, -DFUZZ_PROVIDER, -DFUZZ_FRAMES,
 // -DFUZZ_IMAGE, -DFUZZ_WEB, -DFUZZ_PDF, -DFUZZ_PDFENC, -DFUZZ_PDFIMG,
-// -DFUZZ_TERMSECRET, -DFUZZ_CHART or -DFUZZ_MATH for the other targets. FUZZ_PDFIMG takes its parameters from the first
+// -DFUZZ_TERMSECRET, -DFUZZ_CHART, -DFUZZ_MATH or -DFUZZ_LINEINFO for
+// the other targets. FUZZ_PDFIMG takes its parameters from the first
 // 16 bytes; seeds are test/pdfimage_test.cpp's fax fixtures after 16
 // bytes that pick their kind (byte 0: K+1, then the align and BlackIs1
 // bits; bytes 1 and 2: the columns, little endian; byte 3: twice the
@@ -155,6 +157,14 @@
 // finite, its boxes not negative, its items within MATH_ITEMMAX, each
 // with a size, a known font and a kind, its segments in order and
 // tiling the items before the tag. Again at another offset, the same.
+//
+// Line info: a module, a source map, or a module's sections apart
+// (fuzzlineinfo; tests/linefuzz/ has seeds, tests/linefuzz.dict a
+// dictionary). It has rows, in order, inside the code, of files in the
+// list, a line table's up to an end; or it has a reason, and perm is as
+// it was. Each file is there once, and what the lookups say of an offset
+// is what a search of every row does. Read again it is the same, and in
+// little memory the same or "too large", never an exit.
 //
 // Without AFL++ it runs one input from standard input.
 //
@@ -1978,6 +1988,152 @@ static void fuzzpdfimg(Arena a, Str src)
 }
 #endif
 
+#if FUZZ_LINEINFO
+// What the lookups say of an offset, against a search of every function
+// and row.
+static void fuzzlineat(LineInfo *li, iz off)
+{
+    iz f = -1;
+    for (iz i = 0; i < li->funcs.len; i++) {
+        f = li->funcs[i].beg<=off && off<li->funcs[i].end ? i : f;
+    }
+    LineRow *want = 0;
+    for (iz i = 0; f>=0 && i<li->rows.len && li->rows[i].at<=off; i++) {
+        LineRow *r = &li->rows[i];
+        want = r->at>=li->funcs[f].beg && !(r->flags & LINE_END) ? r : 0;
+    }
+    assert(linefunc(li, off) == f);
+    assert(linerowat(li, off) == want);
+}
+
+static void fuzzlinecheck(LineInfo *li, LineInput *in)
+{
+    assert(!li->err.len == !!li->rows.len);
+    assert(!li->err.len || !li->files.len);
+    for (iz i = 0; i < li->files.len; i++) {
+        Str path = li->files[i].path;
+        assert(path.len>0 && path.len<=LINE_PATHMAX+8);
+        assert(li->files[i].own == lineown(path));
+        assert(i>=1000 || linesource(li, path)==i);
+    }
+    for (iz i = 0; i < li->rows.len; i++) {
+        LineRow *r = &li->rows[i];
+        assert(r->at>=in->code && r->at<=in->code+in->codelen);
+        assert(!i || r[-1].at<=r->at);
+        assert(r->line>=0 && r->file>=-1 && r->file<li->files.len);
+        assert(!(r->flags & LINE_END) || r->flags==LINE_END);
+    }
+    if (li->rows.len && !li->map) {
+        assert(li->rows[li->rows.len-1].flags == LINE_END);
+    }
+    for (i32 i = 0; i < 16; i++) {
+        fuzzlineat(li, in->code + in->codelen*i/15);
+        if (li->rows.len) {
+            fuzzlineat(li, li->rows[(li->rows.len-1)*i/15].at);
+        }
+        if (li->funcs.len) {
+            iz  f  = (li->funcs.len-1)*i/15;
+            iz  at = lineprologue(li, f);
+            b32 is = at == -1;
+            for (iz k = is ? 0 : linefirst(li, at);
+                    !is && k<li->rows.len && li->rows[k].at==at; k++) {
+                is = !(li->rows[k].flags & LINE_END);
+            }
+            assert(is && (at==-1 || (at>=li->funcs[f].beg && at<li->funcs[f].end)));
+        }
+    }
+}
+
+// Read twice, the same each time, then in memory too small or not.
+static void fuzzlines(Arena a, LineInput *in, u64 seed)
+{
+    LineSize need  = linesize(in->line.len, in->map.len);
+    Arena    roomy = carve(&a, need.scratch);
+    Arena    tight = carve(&a, (iz)(seed % (1<<18)));
+    LineInfo r[3]  = {};
+    for (i32 i = 0; i < countof(r); i++) {
+        Arena p   = carve(&a, i<2 ? need.perm : (iz)(seed>>32 & 0xffff));
+        byte *was = p.beg;
+        r[i] = lineinfo(&p, i<2 ? roomy : tight, in);
+        assert(!r[i].err.len || p.beg==was);
+        fuzzlinecheck(&r[i], in);
+        if (i==2 && endswith(r[i].err, " is too large")) {
+            break;
+        }
+        assert(r[i].err==r[0].err && r[i].rows.len==r[0].rows.len);
+        assert(r[i].files.len==r[0].files.len && r[i].map==r[0].map);
+        iz size = r[0].rows.len*(iz)sizeof(LineRow);
+        assert(!size || !memcmp(r[i].rows.data, r[0].rows.data, (uz)size));
+        for (iz k = 0; k < r[0].files.len; k++) {
+            assert(r[i].files[k].path == r[0].files[k].path);
+        }
+    }
+}
+
+// A module; or a source map, which begins with a '{'; or else a module's
+// sections apart, after seven lengths of two bytes each: of its code,
+// which is only made up, then .debug_line, _info, _abbrev, _line_str,
+// _str and _str_offsets.
+static void fuzzlineinfo(Arena a, Str in)
+{
+    LineInput li   = {};
+    u64       seed = hash(in);
+    li.mapdir = seed&1 ? Str("/maps") : Str("maps");
+    if (startswith(in, Str{(u8 *)"\0asm", 4})) {
+        LineCode code = linewalk(in);
+        assert(code.off>=0 && code.len>=0 && code.off+code.len<=in.len);
+        assert(code.count>=0 && code.count<=code.len && code.largest<=code.len);
+        li.code    = code.off;
+        li.codelen = code.len;
+        li.funcs   = linefuncs(&a, in, code);
+        for (DwCur c = {in, 8}; !c.bad && c.at<in.len;) {
+            u64 id   = dwint(&c, 1);
+            Str body = dwbytes(&c, dwuleb(&c));
+            if (!id) {
+                DwCur s    = {body};
+                Str   name = dwbytes(&s, dwuleb(&s));
+                linesection(&li, name, cuthead(body, s.at));
+            }
+        }
+        Arena t    = a;
+        Str   data = linemapdata(&t, li.url);
+        Str   name = linemapname(li.url);
+        assert(!data.len || !name.len);
+        assert(find(name, "/")<0 && find(name, "\\")<0 && name!="..");
+        li.map = data;
+        fuzzlines(t, &li, seed);
+        return;
+    }
+
+    li.code    = 1000;
+    li.codelen = 4000;
+    if (startswith(in, "{")) {
+        li.map = in;
+    } else if (in.len >= 14) {
+        Str *to[] = {&li.line, &li.info, &li.abbrev, &li.linestr, &li.str, &li.stroff};
+        li.codelen = in[0] | in[1]<<8;
+        Str rest   = cuthead(in, 14);
+        for (iz i = 0; i < countof(to); i++) {
+            iz n = in[2*i+2] | in[2*i+3]<<8;
+            n = n<rest.len ? n : rest.len;
+            *to[i] = takehead(rest, n);
+            rest   = cuthead(rest, n);
+        }
+    }
+    li.funcs.cap  = li.codelen/16;
+    li.funcs.data = alloc<LineFunc>(&a, li.funcs.cap);
+    for (iz at = 1; li.funcs.len<li.funcs.cap && at+3<=li.codelen;) {
+        iz       len = 3 + (iz)(seed>>(li.funcs.len%50) & 255);
+        LineFunc f   = {};
+        f.beg = (u32)(li.code + at);
+        f.end = (u32)(li.code + (at+len<li.codelen ? at+len : li.codelen));
+        li.funcs.data[li.funcs.len++] = f;
+        at += len;
+    }
+    fuzzlines(a, &li, seed);
+}
+#endif
+
 __AFL_FUZZ_INIT();
 
 int main()
@@ -2023,6 +2179,8 @@ int main()
         fuzzchart(a, {src, len});
         #elif FUZZ_MATH
         fuzzmath(a, {src, len});
+        #elif FUZZ_LINEINFO
+        fuzzlineinfo(a, {src, len});
         #else
         fuzzjson(a, {src, len});
         #endif

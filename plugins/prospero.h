@@ -139,7 +139,8 @@
 // A call that traps, runs out of fuel, or exits (WASI proc_exit) fails,
 // and so does its instance, whose memory may be left inconsistent: the
 // next call gets a new instance, initialized again. The plugin's log
-// says why, with a backtrace when the module has names.
+// says why, with a backtrace unless it exited. The backtrace names source
+// lines if the module has line info (README.md, "Source lines").
 //
 // Capabilities. The imports a module uses are what it asks to do, and
 // Prospero shows them on the plugin's page and in the Plugins pane. The

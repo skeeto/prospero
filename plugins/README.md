@@ -69,8 +69,8 @@ a call, as an observer's table of sessions, is kept in the arena too
 Name a release tag in the URL, as `vX.Y.Z` above, so that the header
 matches the Prospero that runs the module. `SOURCE_SUBDIR plugins` is
 required: the top of the archive is Prospero itself, whose project
-fetches and builds the whole application. The project's own languages
-don't matter, since plugins are built by a separate compiler (below):
+fetches and builds the whole application. Plugins are built by a
+separate compiler (below), whatever the project's own languages are:
 `LANGUAGES NONE` suits a project of plugins alone.
 
 Then:
@@ -116,6 +116,35 @@ The target `NAME` has the module's path in its property
 `PROSPERO_WASM_FILE`. The target `prospero::plugin_headers`, and the
 variable `PROSPERO_PLUGIN_INCLUDE_DIR`, name prospero.h's directory, for
 builds of one's own.
+
+## Build types
+
+`CMAKE_BUILD_TYPE` picks how the plugins are compiled:
+
+    $ cmake -B build -DCMAKE_BUILD_TYPE=Debug
+
+- `Debug`: `-O0 -g`, and the module keeps its debug info, so that when
+  a call fails, the backtrace in the plugin's log names source lines. A
+  failed `affirm` (prospero_util.h) traps at its line, where an
+  optimized build assumes that it holds.
+- `RelWithDebInfo`: `-O2 -g`, keeping it too. The lines are less exact,
+  since the compiler moves and merges code, and a function compiled
+  into its caller has no frame of its own.
+- Any other, or none: `-O2`, without debug info, as above. With Visual
+  Studio's compiler under Ninja or NMake, CMake itself makes none
+  `Debug` in a project that enables C or C++: give `Release` there.
+
+In a Debug build, a failed `affirm` is logged so:
+
+    a tool call failed: it trapped: unreachable
+      at cdef, outline.c:191 (function 19, byte 0x16fd)
+      at outline, outline.c:377 (function 10, byte 0x9be)
+      at prospero_tool, outline.c:422 (function 5, byte 0x235)
+
+A Debug build computes for longer and spends more fuel, for `outline`
+two and a half times as much: if its calls run out, raise `fuel` in the
+plugin's section. Under a generator with configurations of its own, such
+as Visual Studio's, only this variable picks the type, for all of them.
 
 ## The plugins folder
 
@@ -289,12 +318,44 @@ them in a pointer's place:
                 dst : FixedArray[Byte], cap : Int32) -> Int32 = "prospero" "json_raw"
 
 `doc` stays an `Int32` there: 0, with length -1, is `PROSPERO_INPUT`.
-MoonBit emits no custom sections, so the manifest is appended after the
-build, as a section named `prospero`. Strings as UTF-16 arrays
-(`(array (mut i16))`), and immutable arrays, don't load: bytes only.
+MoonBit can't put a custom section in a module, so the manifest is
+appended after the build, as one named `prospero`. Strings as UTF-16
+arrays (`(array (mut i16))`), and immutable arrays, don't load: bytes
+only.
 
 The GC heap grows in a reservation of its own, committed as it grows,
 and `[plugin] memory` caps it as it caps each memory.
+
+## Source lines
+
+When a call fails, by a trap or by running out of fuel, the plugin's log
+has a backtrace. It names the source lines of a module with line info,
+which is DWARF in the module itself or a source map beside it, and
+otherwise says why it can't. A frame that says `no line` is in code
+built without `-g`, as a libc's is, or at an instruction of the
+compiler's own, as an optimized build may have. What gives a module line
+info:
+
+- C with `prospero_add_plugin`: a Debug or RelWithDebInfo build, above.
+- C by hand, freestanding or with wasi-libc: `-g`, and `--no-wasm-opt`
+  with any `-O` (clang 19 or later). Clang runs wasm-opt on an optimized
+  module where it finds it, which drops the lines.
+- Rust: `-g`, or cargo's dev profile. Without it only the standard
+  library's frames may have lines.
+- Emscripten: `-g`, or `-gsource-map` for a source map.
+- MoonBit: a debug build (`moon build --target wasm-gc` without
+  `--release`), which writes a source map.
+- AssemblyScript: `--sourceMap`.
+
+Go writes none for Wasm.
+
+A source map is read only from the module's own folder: the file that
+the module names, whatever folder it gives, or else the one with the
+module's name and `.map`. So copy the map into the plugins folder with
+the module, or set `path` in the plugin's section to the module where
+it's built. Two modules may name one file, as those built by the same
+steps do: there, name each one's map after its module, `NAME.wasm.map`.
+A module delivered to another computer goes without its map.
 
 ## Building the examples
 

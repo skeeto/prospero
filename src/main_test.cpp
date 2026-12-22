@@ -834,6 +834,7 @@ static Str istr(Arena *a, i64 v)
 #include "test/editjump_test.cpp"
 #include "test/fileref_test.cpp"
 #include "test/admit_test.cpp"
+#include "test/lineinfo_test.cpp"
 #include "test/plugin_test.cpp"
 #include "test/compact_test.cpp"
 #include "test/playback_test.cpp"
@@ -958,6 +959,7 @@ int main()
     test_fileref(&t);
     test_browse(&t);
     test_admit(&t);
+    test_lineinfo(&t);
     test_plugin(&t);
     test_compact(&t);
     test_playback(&t);

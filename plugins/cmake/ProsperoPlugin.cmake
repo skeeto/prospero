@@ -5,7 +5,8 @@
 #                       [FLAGS flag...] [NO_INSTALL])
 #
 # builds NAME.wasm in the current binary directory, as part of "all",
-# and installs it into PROSPERO_PLUGINS_DIR unless NO_INSTALL.
+# and installs it into PROSPERO_PLUGINS_DIR unless NO_INSTALL. With
+# CMAKE_BUILD_TYPE Debug or RelWithDebInfo it keeps its debug info.
 #
 # Cache variables:
 #   PROSPERO_WASM_CC      clang that targets wasm32 (env PROSPERO_WASM_CC)
@@ -101,12 +102,24 @@ if(NOT DEFINED PROSPERO_PLUGINS_DIR)
 endif()
 
 
-# The flags, set in the caller's scope: the functions run in the scope
-# of whoever calls them, which needn't see this file's variables.
+# The flags, by build type, set in the caller's scope: the functions run
+# in the scope of whoever calls them, which needn't see this file's
+# variables. With debug info, linking ends with -O0: with any other -O,
+# clang runs wasm-opt afterwards, if it finds it, which drops the line
+# info. It changes nothing else, as what's linked is compiled already.
 macro(_prospero_flags)
-    set(_PROSPERO_CFLAGS --target=wasm32 -O2 -Wall -Wextra)
-    set(_PROSPERO_LDFLAGS --target=wasm32 -O2 -nostdlib
-        -Wl,--no-entry -Wl,--strip-debug)
+    string(TOUPPER "${CMAKE_BUILD_TYPE}" _PROSPERO_TYPE)
+    set(_PROSPERO_CFLAGS  --target=wasm32 -O2 -Wall -Wextra)
+    set(_PROSPERO_LDFLAGS --target=wasm32 -nostdlib -Wl,--no-entry)
+    set(_PROSPERO_LDLAST  -O0)
+    if(_PROSPERO_TYPE STREQUAL "DEBUG")
+        set(_PROSPERO_CFLAGS --target=wasm32 -O0 -g -Wall -Wextra)
+    elseif(_PROSPERO_TYPE STREQUAL "RELWITHDEBINFO")
+        set(_PROSPERO_CFLAGS --target=wasm32 -O2 -g -Wall -Wextra)
+    else()
+        list(APPEND _PROSPERO_LDFLAGS -O2 -Wl,--strip-debug)
+        set(_PROSPERO_LDLAST "")
+    endif()
 endmacro()
 
 # Check once per compiler that it builds a module, or stop with a hint.
@@ -144,7 +157,7 @@ function(_prospero_check_cc)
     file(REMOVE "${dir}/check.wasm")
     execute_process(
         COMMAND "${PROSPERO_WASM_CC}" ${_PROSPERO_CFLAGS} ${_PROSPERO_LDFLAGS}
-                ${ld} -o "${dir}/check.wasm" "${dir}/check.c"
+                ${ld} ${_PROSPERO_LDLAST} -o "${dir}/check.wasm" "${dir}/check.c"
         WORKING_DIRECTORY "${dir}"
         RESULT_VARIABLE rc
         OUTPUT_VARIABLE log
@@ -206,6 +219,20 @@ function(prospero_add_plugin name)
     endif()
 
     set(objdir "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/${name}.wasm.dir")
+
+    # Make goes by files alone, so the flags are in one, written only as
+    # they change: another build type builds anew
+    set(flags "${objdir}/flags.txt")
+    set(now "${PROSPERO_WASM_CC};${_PROSPERO_CFLAGS};${incs};${extra}")
+    string(APPEND now ";${_PROSPERO_LDFLAGS};${ld};${_PROSPERO_LDLAST}")
+    set(was "")
+    if(EXISTS "${flags}")
+        file(READ "${flags}" was)
+    endif()
+    if(NOT "${was}" STREQUAL "${now}")
+        file(WRITE "${flags}" "${now}")
+    endif()
+
     set(objs "")
     set(i 0)
     foreach(src IN LISTS srcs)
@@ -216,7 +243,7 @@ function(prospero_add_plugin name)
             COMMAND "${CMAKE_COMMAND}" -E make_directory "${objdir}"
             COMMAND "${PROSPERO_WASM_CC}" ${_PROSPERO_CFLAGS} ${incs} ${extra}
                     -MD -MF "${obj}.d" -c -o "${obj}" "${src}"
-            DEPENDS "${src}" ${deps}
+            DEPENDS "${src}" ${deps} "${flags}"
             DEPFILE "${obj}.d"
             COMMENT "Compiling ${base} for Prospero plugin ${name}"
             VERBATIM)
@@ -228,8 +255,8 @@ function(prospero_add_plugin name)
     add_custom_command(
         OUTPUT  "${out}"
         COMMAND "${PROSPERO_WASM_CC}" ${_PROSPERO_LDFLAGS} ${ld} ${extra}
-                -o "${out}" ${objs}
-        DEPENDS ${objs}
+                ${_PROSPERO_LDLAST} -o "${out}" ${objs}
+        DEPENDS ${objs} "${flags}"
         COMMENT "Linking Prospero plugin ${name}.wasm"
         VERBATIM)
     add_custom_target(${name} ALL DEPENDS "${out}" SOURCES ${srcs} ${deps})

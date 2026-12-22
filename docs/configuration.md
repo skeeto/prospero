@@ -1167,9 +1167,11 @@ agent, its records delivered, failed and
 dropped, its tool calls running and its workers, and what its call
 waits for; Show its folder opens its own folder. The log is also kept
 in the state directory, in `plugins/logs/NAME.log`, started over at
-each load. A plugin's Settings page says whether it is loaded, the
-search kinds its manifest offers, the one in use marked, the tools it
-offers, and the hosts it may reach.
+each load. When a call traps or runs out of fuel, it has a backtrace,
+with the source lines of a module built with its debug info
+(`plugins/README.md`, "Source lines"). A plugin's Settings page says
+whether it is loaded, the search kinds its manifest offers, the one in
+use marked, the tools it offers, and the hosts it may reach.
 
 Only your own file's plugins count, never an included file's. Its
 module, and the whole plugins folder, are guarded as the file is: the

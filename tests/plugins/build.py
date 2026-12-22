@@ -46,6 +46,16 @@ def build(src, out, *flags, target="wasm32"):
              "-Wl,--strip-debug", "-Wall", "-Wextra", "-I", str(src.parent),
              *flags, "-o", str(out), str(src)])
 
+# With its debug info, whose paths are as if this repository were /prospero,
+# so that they don't say where it was built
+def builddebug(src, out, *flags, target="wasm32"):
+    if wanted(out):
+        root = here.parent.parent
+        run([clang(), f"--target={target}", "-g", "-nostdlib", "-Wl,--no-entry",
+             "--no-wasm-opt", "-Wall", "-Wextra", f"-ffile-prefix-map={root}=/prospero",
+             "-fdebug-compilation-dir=/prospero", *flags,
+             "-o", str(out), str(src.relative_to(root))], cwd=root)
+
 def sysroot():
     for s in [os.environ.get("WASI_SYSROOT"), "/opt/homebrew/share/wasi-sysroot",
               "/usr/local/share/wasi-sysroot", "/usr/share/wasi-sysroot"]:
@@ -95,6 +105,10 @@ def buildrust(src, out):
 for name in ["testplug", "testtool", "testagent"]:
     build(here / f"{name}.c", here / f"{name}.wasm")
     build(here / f"{name}.c", here / f"{name}64.wasm", target="wasm64")
+builddebug(here / "lines.c", here / "lines.wasm", "-O0", "-gdwarf-4")
+builddebug(here / "lines.c", here / "lineso.wasm", "-O2", "-gdwarf-5")
+builddebug(here / "lines.c", here / "lines64.wasm", "-O0", "-gdwarf-5", target="wasm64")
+builddebug(here / "lines.c", here / "lineso64.wasm", "-O2", "-gdwarf-4", target="wasm64")
 build(here / "imports.c", here / "imports.wasm", "-Wl,--export=imports")
 build(here / "imports.c", here / "imports64.wasm", "-Wl,--export=imports", target="wasm64")
 build(here / "testwasi.c", here / "testwasi.wasm")
@@ -115,7 +129,7 @@ for macro in ["WRONGSIG64", "WASI64", "EMSC64", "PTR64"]:
     build(here / "refused.c", here / f"refused-{macro.lower()}.wasm",
           f"-D{macro}=1", "-Wl,--export=prospero_on_tool_call", target="wasm64")
 buildlibc(here / "libc.c", here / "libc.wasm")
-for name in ["gcbytes", "recimport", "refused-gcimm", "refused-gci16"]:
+for name in ["deep", "gcbytes", "recimport", "refused-gcimm", "refused-gci16"]:
     if wanted(here / f"{name}.wasm") and shutil.which("wasm-tools"):
         run(["wasm-tools", "parse", str(here / f"{name}.wat"), "-o", str(here / f"{name}.wasm")])
 buildrust(here / "rust" / "lib.rs", here / "rust.wasm")

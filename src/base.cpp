@@ -709,6 +709,13 @@ static void printhex(Buf *b, u64 v, i32 digits)
     }
 }
 
+static i32 hexdigits(u64 v)  // of a number without leading zeroes
+{
+    i32 n = 1;
+    for (; v >>= 4; n++) {}
+    return n;
+}
+
 // A moment in UTC, from epoch milliseconds: the proleptic Gregorian
 // calendar's date, and the time of day.
 struct Civil {

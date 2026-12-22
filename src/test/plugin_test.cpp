@@ -83,6 +83,9 @@ static u8 pt_wasi64[] = {
 static u8 pt_emsc64[] = {
     #embed "../../tests/plugins/refused-emsc64.wasm"
 };
+static u8 pt_deep[] = {
+    #embed "../../tests/plugins/deep.wasm"
+};
 static u8 pt_gcbytes[] = {
     #embed "../../tests/plugins/gcbytes.wasm"
 };
@@ -687,6 +690,7 @@ static void testplugtools(Test *t)
         ptrunnet(p, x, &seen, &net);
         expect(t, "decline.why", seen.why, "its prospero_init declined as a worker: "
                "testtool declines as a worker, as asked");
+        expect(t, "decline.trace", ptlogged(a, p, "no source lines"), "0");  // nor any line
         expect(t, "decline.on", istr(a, p->state), istr(a, PLUGIN_ON));
         expect(t, "decline.main", istr(a, p->slots[0].ready), "1");
         expect(t, "decline.gone", istr(a, p->slots[1].inst!=0), "0");
@@ -2253,6 +2257,328 @@ static void testgcplug(Test *t)
     plugfree(p);
 }
 
+// The frames in its log, as "NAME, FILE:LINE", less each one's function
+// and place, innermost first.
+static Str pttrace(Arena *a, Plugin *p)
+{
+    Buf b(a, 256);
+    for (i64 s = 1; s <= p->seq; s++) {
+        PlugLine *l    = &p->lines[s % PLUG_LINES];
+        Str       line = {l->text, l->len};
+        iz        end  = find(line, " (function ");
+        if (startswith(line, "  at ") && end>=5) {
+            print(&b, b.len ? Str(" < ") : Str(""));
+            print(&b, takehead(cuthead(line, 5), end-5));
+        }
+    }
+    return finish(&b);
+}
+
+static void ptleb(Buf *b, iz v)
+{
+    for (; v > 127; v >>= 7) {
+        putbyte(b, (u8)(v | 128));
+    }
+    putbyte(b, (u8)v);
+}
+
+// A module with a name for one function in place of all its names.
+static Str ptrename(Arena *a, Str wasm, iz func, Str name)
+{
+    Buf r(a, wasm.len + name.len + 64);
+    print(&r, takehead(wasm, 8));
+    for (DwCur c = {wasm, 8}; c.at < wasm.len;) {
+        iz    beg  = c.at;
+        u64   id   = dwint(&c, 1);
+        DwCur sect = {dwbytes(&c, dwuleb(&c))};
+        if (id || dwbytes(&sect, dwuleb(&sect))!="name") {
+            print(&r, cuthead(takehead(wasm, c.at), beg));
+        }
+    }
+    Buf one(a, name.len + 16);
+    ptleb(&one, 1);
+    ptleb(&one, func);
+    ptleb(&one, name.len);
+    print(&one, name);
+    Str map = finish(&one);
+    Buf sect(a, map.len + 16);
+    print(&sect, "\4name\1");
+    ptleb(&sect, map.len);
+    print(&sect, map);
+    putbyte(&r, 0);
+    ptleb(&r, sect.len);
+    print(&r, finish(&sect));
+    return finish(&r);
+}
+
+static i64 ptregions()  // reserved now
+{
+    i64 n = 0;
+    for (Region *e = regions.head; e; e = e->next) {
+        n++;
+    }
+    return n;
+}
+
+// A judgment's failure in a module with line info, and what its trace
+// says without any
+static void testplugtraces(Test *t)
+{
+    Arena  perm = t->perm;
+    Arena *a    = &perm;
+    Arena  x    = carve(a, 2<<20);
+    Os    *os   = newos(a, 1<<20);
+
+    struct { Str name; Str wasm; b32 opt; } mods[] = {
+        {"trace.lines",    {li_lines,    countof(li_lines)},    0},
+        {"trace.lines64",  {li_lines64,  countof(li_lines64)},  0},
+        {"trace.lineso",   {li_lineso,   countof(li_lineso)},   1},
+        {"trace.lineso64", {li_lineso64, countof(li_lineso64)}, 1},
+    };
+    Buf b(a, 256);
+    print(&b, "die, lines.h:");
+    print(&b, liline(x, 1, "trap"));
+    print(&b, " < down, lines.c:");
+    print(&b, liline(x, 0, "die"));
+    for (i32 i = 0; i < 2; i++) {
+        print(&b, " < down, lines.c:");
+        print(&b, liline(x, 0, "down"));
+    }
+    Str last = concat(a, " < prospero_on_tool_call, lines.c:", istr(a, liline(x, 0, "call")));
+    print(&b, last);
+    Str deep = finish(&b);
+    Str opt  = concat(a, concat(a, "down, lines.h:", istr(a, liline(x, 1, "trap"))), last);
+    Str far  = concat(a, "prospero_on_tool_call, lines.c:", istr(a, liline(x, 0, "long")));
+    u8  pad[400];
+    __builtin_memset(pad, 'x', sizeof(pad));
+    Str big = concat(a, concat(a, "{\"a\":\"", Str{pad, sizeof(pad)}), "\"}");
+    for (iz i = 0; i < countof(mods); i++) {
+        for (i32 k = 0; k < 2; k++) {
+            Plugin *p    = ptload(os, x, mods[i].wasm, "{}");
+            PtSeen  seen = {a};
+            plugsubmit(p, PJ_JUDGE, ptjudge(a, "read", k ? big : Str("{}"), "/w"), 0, "s1", 1);
+            ptrun(p, x, &seen);
+            expect(t, concat(a, mods[i].name, k ? Str(".far") : Str("")), pttrace(a, p),
+                   mods[i].opt ? (k ? Str("prospero_on_tool_call, no line") : opt)
+                               : (k ? far : deep));
+            expect(t, concat(a, mods[i].name, ".reason"), ptlogged(a, p, "no source lines"), "0");
+            plugfree(p);
+        }
+    }
+
+    // Loaded again, its lines are read again, and nothing is left behind
+    i64 was = ptregions();
+    {
+        Plugin *p    = ptload(os, x, mods[0].wasm, "{}");
+        PtSeen  seen = {a};
+        for (i32 i = 0; i < 2; i++) {
+            if (i) {
+                plugload(p, x);
+            }
+            plugsubmit(p, PJ_JUDGE, ptjudge(a, "read", "{}", "/w"), 0, "s1", 1);
+            ptrun(p, x, &seen);
+        }
+        expect(t, "trace.again", pttrace(a, p), concat(a, concat(a, deep, " < "), deep));
+        plugfree(p);
+    }
+    expect(t, "trace.regions", istr(a, ptregions()-was), "0");
+
+    // Where a frame is: the byte named is the trap's, unreachable
+    Str       wasm = mods[0].wasm;
+    Plugin   *p    = ptload(os, x, wasm, "{}");
+    PtSeen    seen = {a};
+    plugsubmit(p, PJ_JUDGE, ptjudge(a, "read", "{}", "/w"), 0, "s1", 1);
+    ptrun(p, x, &seen);
+    i64 off = 0;
+    for (i64 s = 1; s<=p->seq && !off; s++) {
+        PlugLine *l  = &p->lines[s % PLUG_LINES];
+        iz        at = find(Str{l->text, l->len}, ", byte 0x");
+        Str       h  = at<0 ? Str{} : Str{l->text+at+9, l->len-at-9};
+        for (iz i = 0; i<h.len && h[i]!=')'; i++) {
+            off = off*16 + (h[i]<='9' ? h[i]-'0' : h[i]-'a'+10);
+        }
+    }
+    LineRow *row = linerowat(&p->src, (iz)off);
+    expect(t, "trace.byte", istr(a, row && row->line==liline(x, 1, "trap") && !wasm[(iz)off]), "1");
+
+    // A name too long for its line leaves room for where it is, and takes
+    // no more of a step's memory than that
+    u8 *n = allocbytes(a, 300<<10);
+    __builtin_memset(n, 'n', 300<<10);
+    iz func = 0;
+    for (i64 s = 1; s<=p->seq && !func; s++) {
+        PlugLine *l  = &p->lines[s % PLUG_LINES];
+        iz        at = find(Str{l->text, l->len}, "(function ");
+        for (iz i = at+10; at>=0 && i<l->len && digit(l->text[i]); i++) {
+            func = func*10 + l->text[i]-'0';
+        }
+    }
+    plugfree(p);
+    p = ptload(os, x, ptrename(a, wasm, func, {n, 300<<10}), "{}");
+    plugsubmit(p, PJ_JUDGE, ptjudge(a, "read", "{}", "/w"), 0, "s1", 1);
+    Arena small = carve(a, 128<<10);
+    ptrun(p, small, &seen);
+    Str first = pttrace(a, p);
+    first = takehead(first, find(first, " < "));
+    expect(t, "trace.longname", takehead(first, PLUG_LINEMAX/2)==Str{n, PLUG_LINEMAX/2} ?
+           cuthead(first, PLUG_LINEMAX/2) : first,
+           concat(a, "..., lines.h:", istr(a, liline(x, 1, "trap"))));
+    plugfree(p);
+
+    // Without line info: why, once a load, however many failures
+    p = ptload(os, x, ptplug, "{\"mode\":\"trap\"}");
+    for (i32 i = 0; i < 2; i++) {
+        plugsubmit(p, PJ_JUDGE, ptjudge(a, "read", "{}", "/w"), 0, "s1", 1);
+        ptrun(p, x, &seen);
+    }
+    Str plain = "prospero_on_tool_call < prospero_on_tool_call";
+    Str none  = "  no source lines: it has no line info, as built without -g or stripped";
+    expect(t, "trace.plain", pttrace(a, p), plain);
+    expect(t, "trace.plain.why", istr(a, ptcount(p, none)), "1");
+    plugfree(p);
+
+    // prospero_fini has one as any call does
+    p = ptload(os, x, ptplug, "{\"mode\":\"finitrap\"}");
+    ptrun(p, x, &seen);
+    plugunload(p, x, ptdone, &seen);
+    expect(t, "trace.fini", pttrace(a, p), "prospero_fini");
+    expect(t, "trace.fini.why",
+           istr(a, ptcount(p, "its prospero_fini failed: it trapped: unreachable")), "1");
+    plugfree(p);
+
+    // By a source map beside it, by the name it gives, or by its own;
+    // here one with a function's number for its line
+    u8  sect[] = "\0\x1b\x10sourceMappingURL\x09" "m/one.map";
+    Str named  = concat(a, ptplug, Str{sect, sizeof(sect)-1});
+    struct { Str name; Str wasm; Str map; Str why; } maps[] = {
+        {"trace.map.named", named,  "/p/one.map",    ""},
+        {"trace.map.own",   ptplug, "/p/x.wasm.map", ""},
+        {"trace.map.both",  named,  "/p/x.wasm.map", ""},
+        {"trace.map.gone",  named,  "/q/one.map",    "its source map isn't beside it"},
+        {"trace.map.bad",   named,  "/p/one.map",    "its source map is damaged"},
+        {"trace.map.late",  named,  "/p/one.map",    ""},
+        {"trace.map.other", named,  "/p/one.map",    "its module's file has changed since it was "
+                                                     "loaded, and so may have its source map"},
+        {"trace.map.empty", named,  "/p/one.map",    "its source map can't be read"},
+        {"trace.map.big",   named,  "/p/one.map",    "its source map is too large"},
+    };
+    for (iz i = 0; i < countof(maps); i++) {
+        os = newos(a, 1<<20);
+        p  = ptload(os, x, maps[i].wasm, "{\"mode\":\"trap\"}");
+        Buf m(a, 4096);
+        for (iz k = 0; k < p->funcs.len; k++) {
+            printhex(&m, p->funcs[k].beg + 2, 8);
+            print(&m, ":0:");
+            print(&m, (i64)(p->nimports + k - 1));
+            print(&m, ":0 ");
+        }
+        Str map  = i==7 ? Str("") : i==4 ? Str("{}")
+                   : limap(a, "\"sources\":[\"src/plug.ts\"]", finish(&m));
+        Str skip = {};
+        if (i == 5) {
+            // Put there after a first failure, which said why it has none
+            plugsubmit(p, PJ_JUDGE, ptjudge(a, "read", "{}", "/w"), 0, "s1", 1);
+            ptrun(p, x, &seen);
+            skip = concat(a, pttrace(a, p), " < ");
+            expect(t, "trace.map.late.first",
+                   istr(a, ptcount(p, "  no source lines: its source map isn't beside it")), "1");
+        } else if (i == 6) {
+            os_write(os, x, "/p/x.wasm", ptplug);  // a new build, and its map
+        }
+        os_write(os, x, maps[i].map, map);
+        if (i == 0) {
+            os_write(os, x, "/p/x.wasm.map", "{}");  // the named one goes first
+        } else if (i == 8) {
+            vfind(os, maps[i].map, 0)->data.len = LINE_MAPMAX + 1;  // not read
+        }
+        plugsubmit(p, PJ_JUDGE, ptjudge(a, "read", "{}", "/w"), 0, "s1", 1);
+        ptrun(p, x, &seen);
+        Str why   = maps[i].why;
+        Str trace = pttrace(a, p);
+        trace = startswith(trace, skip) ? cuthead(trace, skip.len) : trace;
+        Cut c     = cut(trace, ':');
+        Str n     = concat(a, concat(a, "(function ", c.tail), ",");
+        expect(t, maps[i].name, c.head,
+               why.len ? Str("prospero_on_tool_call") : Str("prospero_on_tool_call, plug.ts"));
+        expect(t, concat(a, maps[i].name, ".line"), ptlogged(a, p, n), why.len ? Str("0") : Str("1"));
+        expect(t, concat(a, maps[i].name, ".why"),
+               istr(a, ptcount(p, concat(a, "  no source lines: ", why))), why.len ? Str("1") : Str("0"));
+        expect(t, concat(a, maps[i].name, ".reason"), ptlogged(a, p, "no source lines"),
+               why.len || i==5 ? Str("1") : Str("0"));
+        plugfree(p);
+    }
+
+    // A map in a data: URL, and one there whose source is null: a line of
+    // no file's
+    Buf             at(a, 4096);
+    Slice<LineFunc> fs = linefuncs(a, ptplug, linewalk(ptplug));
+    for (iz k = 0; k < fs.len; k++) {
+        printhex(&at, fs[k].beg + 2, 8);
+        print(&at, ":0:6:0 ");
+    }
+    Str places = finish(&at);
+    for (i32 i = 0; i < 2; i++) {
+        Str map = limap(a, i ? Str("\"sources\":[null]") : Str("\"sources\":[\"plug.ts\"]"), places);
+        Str url = concat(a, "data:application/json;base64,", base64(a, map));
+        Buf w(a, ptplug.len + url.len + 64);
+        print(&w, ptplug);
+        putbyte(&w, 0);
+        ptleb(&w, 17 + 2 + url.len);
+        print(&w, "\x10sourceMappingURL");
+        putbyte(&w, (u8)((url.len & 0x7f) | 0x80));
+        putbyte(&w, (u8)(url.len >> 7));
+        print(&w, url);
+        p = ptload(os, x, finish(&w), "{\"mode\":\"trap\"}");
+        plugsubmit(p, PJ_JUDGE, ptjudge(a, "read", "{}", "/w"), 0, "s1", 1);
+        ptrun(p, x, &seen);
+        expect(t, i ? Str("trace.data.null") : Str("trace.data"), pttrace(a, p),
+               i ? Str("prospero_on_tool_call, no line") : Str("prospero_on_tool_call, plug.ts:7"));
+        plugfree(p);
+    }
+
+    // A host function's frame has no place nor line, and past 16 frames
+    // the rest are counted
+    Str             dm = {pt_deep, countof(pt_deep)};
+    Slice<LineFunc> df = linefuncs(a, dm, linewalk(dm));
+    Buf             ds(a, 256);
+    for (iz k = 0; k < df.len; k++) {
+        printhex(&ds, df[k].beg + 1, 8);
+        print(&ds, ":0:6:0 ");
+    }
+    os_write(os, x, "/p/x.wasm.map", limap(a, "\"sources\":[\"deep.ts\"]", finish(&ds)));
+    for (i32 k = 0; k < 2; k++) {
+        p = ptload(os, x, dm, "{}");
+        plugsubmit(p, PJ_JUDGE, ptjudge(a, "read", k ? big : Str("{}"), "/w"), 0, "s1", 1);
+        ptrun(p, x, &seen);
+        expect(t, "trace.host", istr(a, ptcount(p, "  at (a host function)")), "1");
+        expect(t, "trace.more", concat(a, ptlogged(a, p, "  and "), istr(a, ptcount(p, "  and 1 more"))),
+               k ? Str("11") : Str("00"));
+        plugfree(p);
+    }
+
+    // The scratch to compile in is by the largest function, wherever it
+    // is: one of blocks in blocks needs it all
+    Buf f(a, 1<<19);
+    putbyte(&f, 0);
+    for (i32 i = 0; i < 1<<17; i++) {
+        print(&f, "\x02\x40");
+    }
+    for (i32 i = 0; i <= 1<<17; i++) {
+        putbyte(&f, 0x0b);
+    }
+    Str fn = finish(&f);
+    Buf w(a, 1<<19);
+    print(&w, "\0asm\1\0\0\0" "\1\4\1\x60\0\0" "\3\4\3\0\0\0" "\x0a");
+    ptleb(&w, 1 + 3 + 3 + fn.len + 3);
+    print(&w, "\3" "\2\0\x0b");
+    ptleb(&w, fn.len);
+    print(&w, fn);
+    print(&w, "\2\0\x0b");
+    p = ptload(os, x, finish(&w), "{}");
+    expect(t, "load.largest", p->problem, "");
+    plugfree(p);
+}
+
 // Its log's lines, of parts of any length: cut, where they once exited
 static void testpluglog(Test *t)
 {
@@ -2297,6 +2623,7 @@ static void test_plugin(Test *t)
     ptagentmod = {pt_testagent, countof(pt_testagent)};
     testgcplug(t);
     testpluglog(t);
+    testplugtraces(t);
 
     Arena  perm = t->perm;
     Arena *a    = &perm;

@@ -14,6 +14,7 @@
 //     records appends each record it gets to records.jsonl in its own
 //             directory, logging its kind and the count dropped before it
 //     finiwait  sleeps in prospero_fini, logging what sleep returned
+//     finitrap  traps in prospero_fini
 //     peek    reads the file the call names (its path) as the agent
 //             would, logging what agent_fs_read returned, and refuses
 //             the call if the file says "DO NOT EDIT"
@@ -530,5 +531,7 @@ void prospero_fini(void)
     prospero_log(PROSPERO_INFO, prospero_lit("testplug: fini"));
     if (equal(mode, modelen, "finiwait")) {
         logint(prospero_lit("testplug: fini sleep returned "), prospero_sleep(1));
+    } else if (equal(mode, modelen, "finitrap")) {
+        __builtin_trap();
     }
 }

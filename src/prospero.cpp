@@ -951,7 +951,8 @@ static u32     os_guilimits(Os *);
 #include "config.cpp"
 #include "mcp.cpp"
 #include "swashm.h"
-#include "plugin.cpp"  // after json.cpp
+#include "lineinfo.cpp"  // after json.cpp, desktop.cpp, guard.cpp and tools.cpp
+#include "plugin.cpp"  // after json.cpp and lineinfo.cpp
 #include "admit.cpp"
 #include "compact.cpp"
 #include "playback.cpp"  // after events.cpp, provider.cpp, edit.cpp: lineev, findfold, utf8head

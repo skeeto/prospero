@@ -389,7 +389,7 @@ struct Plugin {
     iz             storebytes;  // an instance's region
     Slice<Str>     tools;       // the manifest's tool_calls, in modperm
     b32            alltools;    // it had none: every tool
-    Arena          modperm;     // the rest of its region, for the manifest
+    Arena          modperm;     // the rest of its region, as it loads
     Slice<Str>     kinds;       // the manifest's search kinds, in modperm
     Slice<Str>     toolnames;   // the manifest's tools, in modperm
     b32            hasjudge;
@@ -408,6 +408,16 @@ struct Plugin {
     b32            usesdisplay; // and display
     b32            useswasi;    // and WASI
     b32            typed;       // an import's type needs swashm_importtype
+
+    // Its code, and the source lines of it (lineinfo.cpp): read as first
+    // asked for after a load (pluglines), in a region of their own
+    Stat            file;       // the module's, as it was loaded
+    LineCode        code;
+    Slice<LineFunc> funcs;      // in modperm
+    Region         *lineregion;
+    LineInfo        src;
+    b32             srcread;
+    Str             srcsaid;    // why there are none, as its log last said
 
     // Its instances: the main one (slots[0]), then the workers
     PlugSlot       slots[PLUG_SLOTS];
@@ -3593,6 +3603,7 @@ static b32 plugload(Plugin *p, Arena scratch)
     p->loads++;
     pluglogf(p, PLOG_HOST, "loading ", p->conf.path);
 
+    p->file = os_stat(p->os, scratch, p->conf.path);
     Read rd = os_read(p->os, &scratch, p->conf.path, PLUG_WASMMAX);
     if (rd.err) {
         Str why = rd.err==READ_NOTFOUND ? Str("its module is missing: ")
@@ -3609,10 +3620,15 @@ static b32 plugload(Plugin *p, Arena scratch)
     }
 
     // Loading takes at most PERM_PER_BYTE a byte, and its scratch at
-    // most SCRATCH_PER_BYTE, both committed: the scratch goes after
+    // most SCRATCH_PER_BYTE a byte of the largest function, or a little
+    // more where its stack is very deep, both committed: the scratch
+    // goes after, and what is left of the rest
+    LineCode code = linewalk(rd.data);
     iz len  = rd.data.len;
-    iz perm = len*SWASHM_LOAD_PERM_PER_BYTE + SWASHM_LOAD_PERM_FIXED + (64<<10);
-    iz work = len*SWASHM_LOAD_SCRATCH_PER_BYTE + SWASHM_LOAD_SCRATCH_FIXED;
+    iz most = code.ok ? code.largest : len;
+    iz perm = len*SWASHM_LOAD_PERM_PER_BYTE + SWASHM_LOAD_PERM_FIXED + (64<<10) +
+              code.count*(iz)sizeof(LineFunc);
+    iz work = most*SWASHM_LOAD_SCRATCH_PER_BYTE + SWASHM_LOAD_SCRATCH_FIXED + (256<<10);
     Region *r = os_reserve(p->os, perm + 4096);
     Region *w = os_reserve(p->os, work + 4096);
     if (!r || !w || !os_commit(r, perm) || !os_commit(w, work)) {
@@ -3639,6 +3655,8 @@ static b32 plugload(Plugin *p, Arena scratch)
     p->modregion = r;
     p->module    = ld.module;
     p->modperm   = {(byte *)pa.beg, (byte *)pa.end};
+    p->code      = code;
+    p->funcs     = linefuncs(&p->modperm, rd.data, code);
 
     // Each import one of the ABI's or WASI's, provided and of its type
     p->nimports = swashm_importcount(p->module);
@@ -3754,6 +3772,8 @@ static b32 plugload(Plugin *p, Arena scratch)
     if (!p->hasjudge) {
         pluglog(p, PLOG_HOST, "it exports no prospero_on_tool_call, so it judges no calls");
     }
+    regiondecommit(r, p->modperm.beg - r->base);
+    p->modperm = {};
     p->state = PLUGIN_ON;
     p->eager = 1;
     return 1;
@@ -3947,7 +3967,17 @@ static void plugdrop(Plugin *p)
     if (p->modregion) {
         os_release(p->os, p->modregion);
     }
+    if (p->lineregion) {
+        os_release(p->os, p->lineregion);
+    }
     p->modregion  = 0;
+    p->modperm    = {};
+    p->code       = {};
+    p->funcs      = {};
+    p->lineregion = 0;
+    p->src        = {};
+    p->srcread    = 0;
+    p->srcsaid    = {};
     p->module     = 0;
     p->abi        = 0;
     p->nimports   = 0;
@@ -4041,31 +4071,153 @@ struct PlugRun {
     Str why;
 };
 
+// The file of a module's source map, and its size: the one beside it
+// that it names by a URL, whatever folder the URL has, else the one with
+// the module's own name and ".map".
+struct PlugMap {
+    Str path;  // null if there is none
+    i64 size;
+};
+
+static PlugMap plugmap(Os *os, Arena *a, Str module, Str url)
+{
+    PlugMap r       = {};
+    Str     names[] = {linemapname(url), concat(a, basename(module), ".map")};
+    for (iz i = 0; i<countof(names) && !r.path.len; i++) {
+        Str path = join(a, parentdir(module), names[i]);
+        if (names[i].len && !devicepath(path, HOST_WINDOWS)) {
+            Stat st = os_stat(os, *a, path);
+            r.path = st.type==STAT_FILE ? path : Str{};
+            r.size = st.size;
+        }
+    }
+    return r;
+}
+
+// The source lines of its code, or why there are none (LineInfo.err), by
+// its debug sections, else by a source map. Reading them takes more
+// memory than a step has, so it has regions of its own.
+static LineInfo *pluglines(Plugin *p, Arena scratch)
+{
+    if (p->srcread) {
+        return &p->src;
+    }
+    p->srcread = 1;
+
+    LineInput in = {};
+    in.code    = p->code.off;
+    in.codelen = p->code.len;
+    in.funcs   = p->funcs;
+    in.mapdir  = parentdir(p->conf.path);
+    iz n = swashm_customcount(p->module);
+    for (iz i = 0; i < n; i++) {
+        swashm_Custom c = swashm_customat(p->module, i);
+        linesection(&in, plugstr(c.name), plugstr(c.data));
+    }
+
+    PlugMap map  = {};
+    b32     data = !in.line.len && startswith(in.url, "data:");
+    if (data) {
+        map.size = in.url.len;
+    } else if (!in.line.len) {
+        map = plugmap(p->os, &scratch, p->conf.path, in.url);
+        if (!map.path.len) {
+            p->srcread = 0;  // one put there later is found at the next failure
+            p->src     = lineinfo(0, {}, &in);
+            p->src.err = in.url.len ? Str("its source map isn't beside it") : p->src.err;
+            return &p->src;
+        }
+        Stat now = os_stat(p->os, scratch, p->conf.path);
+        if (now.type!=p->file.type || now.size!=p->file.size || now.mtime!=p->file.mtime) {
+            p->src.err = "its module's file has changed since it was loaded, "
+                         "and so may have its source map";
+            return &p->src;
+        }
+    }
+    if (map.size > LINE_MAPMAX) {
+        p->src.err = "its source map is too large";
+        return &p->src;
+    }
+
+    LineSize need = linesize(in.line.len, (iz)map.size);
+    Region  *r    = os_reserve(p->os, need.perm);
+    Region  *w    = os_reserve(p->os, need.scratch);
+    if (!r || !w) {
+        p->src.err = "there isn't the memory for its line info";
+    } else {
+        Arena perm = newarena(r);
+        Arena work = newarena(w);
+        if (data) {
+            in.map = linemapdata(&work, in.url);
+        } else if (map.path.len) {
+            in.map = os_read(p->os, &work, map.path, (iz)map.size).data;
+        }
+        p->src = lineinfo(&perm, work, &in);
+        if (!in.line.len && !in.map.len) {
+            p->src.err = "its source map can't be read";
+        }
+    }
+    if (w) {
+        os_release(p->os, w);
+    }
+    if (r && p->src.err.len) {
+        os_release(p->os, r);
+        r = 0;
+    }
+    p->lineregion = r;
+    return &p->src;
+}
+
+// The frames of the call that failed, if its own code did, each with its
+// line, where known, and why there are none, once for each reason.
 static void plugtrace(PlugSlot *s, Arena scratch)
 {
+    Plugin      *p = s->p;
     swashm_Frame f[16];
     iz           n = swashm_backtrace(s->inst->exec, f, countof(f));
+    if (!n) {
+        return;
+    }
+    LineInfo *src = pluglines(p, scratch);
     for (iz i = 0; i<n && i<countof(f); i++) {
+        Str name = plugstr(f[i].name);
+        Str head = utf8head(name, PLUG_LINEMAX/2);  // leave room for the rest
         Buf b(&scratch, 256);
         print(&b, "  at ");
-        print(&b, f[i].name.len ? plugstr(f[i].name)
+        print(&b, name.len ? head
                   : f[i].funcidx<0 ? Str("(a host function)") : Str("(unnamed)"));
+        print(&b, head.len<name.len ? Str("...") : Str(""));
+        LineRow *row = f[i].offset<0 ? 0 : linerowat(src, f[i].offset);
+        if (row && row->line && row->file>=0) {
+            print(&b, ", ");
+            print(&b, basename(src->files[row->file].path));
+            putbyte(&b, ':');
+            print(&b, (i64)row->line);
+        } else if (!src->err.len && f[i].offset>=0) {
+            print(&b, ", no line");
+        }
         if (f[i].funcidx >= 0) {
-            print(&b, ", function ");
+            print(&b, " (function ");
             print(&b, (i64)f[i].funcidx);
+            if (f[i].offset >= 0) {
+                u64 off = (u64)f[i].offset;
+                print(&b, ", byte 0x");
+                printhex(&b, off, hexdigits(off));
+            }
+            putbyte(&b, ')');
         }
-        if (f[i].offset >= 0) {
-            print(&b, ", byte 0x");
-            printhex(&b, (u64)f[i].offset, 0);
-        }
-        pluglog(s->p, PLOG_HOST, finish(&b));
+        pluglog(p, PLOG_HOST, finish(&b));
     }
     if (n > countof(f)) {
         Buf b(&scratch, 64);
         print(&b, "  and ");
         print(&b, (i64)(n - countof(f)));
         print(&b, " more");
-        pluglog(s->p, PLOG_HOST, finish(&b));
+        pluglog(p, PLOG_HOST, finish(&b));
+    }
+    if (src->err.len && src->err!=p->srcsaid) {
+        p->srcsaid = src->err;
+        pluglogf(p, PLOG_HOST, "  no source lines: ", src->err);
     }
 }
 
@@ -5250,7 +5402,8 @@ static void plugfini(PlugSlot *s, Arena scratch)
             run = plugresume(s, &scratch, s->need);
         }
         if (run.status < 0) {
-            pluglogf(s->p, PLOG_HOST, "its prospero_fini failed: ", run.why);
+            Str why = concat(&scratch, "its prospero_fini failed: ", run.why);
+            plugcrash(s, scratch, why);
         }
     }
     plugdiscard(s);

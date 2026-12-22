@@ -26638,6 +26638,38 @@ def plugin_fail(t):
 
 
 @scenario(bound=15)
+def plugin_trace(t):
+    """A plugin that traps judging a call: its log has a backtrace, which
+    names the source lines of a module built with its line info, and says
+    why it has none for one built without."""
+    t.put("hello.txt", "hi\n")
+    plugin(t, "x", "lines")
+    plugin(t, "y", "testplug", mode="trap")
+    r = t.run()
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    end = r.last("tool.end")
+    t.check(end.get("status") == "denied" and
+            "plugin x failed (it trapped: unreachable" in end.get("text", ""), f"refused: {end}")
+    at = {}
+    for name in ("lines.c", "lines.h"):
+        with open(os.path.join(PLUGINS, name)) as f:
+            for i, line in enumerate(f, 1):
+                m = re.search(r"//@(\w+)$", line)
+                if m:
+                    at[m.group(1)] = f"{name}:{i}"
+    log    = pluglog(t, "x")
+    frames = re.findall(r"  at (.*) \(function \d+, byte 0x[0-9a-f]+\)", log)
+    want   = [f"die, {at['trap']}", f"down, {at['die']}", f"down, {at['down']}",
+              f"down, {at['down']}", f"prospero_on_tool_call, {at['call']}"]
+    t.check(frames == want, f"frames {frames}, not {want}: {log!r}")
+    t.check("no source lines" not in log, f"x's log: {log!r}")
+    log = pluglog(t, "y")
+    t.check(re.search(r"  at prospero_on_tool_call \(function \d+, byte 0x[0-9a-f]+\)", log) and
+            log.count("no source lines: it has no line info, as built without -g or stripped") == 1,
+            f"y's log: {log!r}")
+
+
+@scenario(bound=15)
 def plugin_unloaded(t):
     """A plugin configured but not loaded fails closed: each call it might
     judge is asked about, refused unattended, with its problem; turned
