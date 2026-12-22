@@ -502,7 +502,7 @@ static CfgKey cfgschema[] = {
      "else the parent's own"},
     {"role", "tools", CFG_LIST, TOOLS_DEFAULT, {}, TOOLS_DEFAULT " desktop enter_plan_mode exit_plan_mode ask_user * default",
      "role", "Tools the role may use, read left to right: * is every tool, "
-     "default those a role has unless it says, and -NAME takes one away, "
+     "default the built-in ones but desktop, and -NAME takes one away, "
      "as in \"default desktop\" or \"* -shell\"; a list that begins "
      "with +NAME or -NAME changes the tools the role has without one, as "
      "\"+rg\" for explore's and rg; desktop also needs "

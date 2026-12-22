@@ -18124,6 +18124,36 @@ static Str plugtoolsline(Gui *g, Arena *a, Str name)
     return finish(&k);
 }
 
+// The roles whose lists leave out a plugin's tools, as its page says,
+// each with the tools where it leaves out only some: null for none.
+static Str plugrolesline(Gui *g, Arena *a, Str name)
+{
+    Buf k(a, 256);
+    for (Json *r = jsonget(g->cfg, "roles")->child; r; r = r->next) {
+        for (Json *p = jsonget(r, "plugins_out")->child; p; p = p->next) {
+            if (jsonstr(jsonget(p, "plugin")) != name) {
+                continue;
+            }
+            print(&k, k.len ? Str(", ") : Str("Roles whose tools leave them out: "));
+            print(&k, jsonstr(jsonget(r, "name")));
+            if (jsonint(jsonget(p, "all"), 0)) {
+                continue;
+            }
+            Json *first = jsonget(p, "tools")->child;
+            for (Json *t = first; t; t = t->next) {
+                print(&k, t==first ? Str(" (only ") : Str(", "));
+                print(&k, jsonstr(t));
+            }
+            print(&k, ")");
+        }
+    }
+    if (!k.len) {
+        return {};
+    }
+    print(&k, ". Add +NAME to a role's tools to offer it one.");
+    return finish(&k);
+}
+
 // What a plugin's status says it uses, in words.
 static Str pluguse(Str use)
 {
@@ -18205,7 +18235,7 @@ static void drawplugpage(Gui *g, Arena a, Str name)
         ImGui::PopTextWrapPos();
     }
     Str lines[] = {plugoffers(g, &a, name), plugtoolsline(g, &a, name),
-                   plughostsline(g, &a, name)};
+                   plugrolesline(g, &a, name), plughostsline(g, &a, name)};
     for (i32 i = 0; i < countof(lines); i++) {
         if (lines[i].len) {
             ImGui::PushTextWrapPos(0);

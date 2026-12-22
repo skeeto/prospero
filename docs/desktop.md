@@ -19,8 +19,11 @@ in its tools, or turn it off with `offer = none`:
     tools = default desktop
 
 A role's `tools` are read left to right: `*` is every tool, `default`
-those of a role that names none (every tool but desktop), and `-NAME`
-takes one away, as in `* -shell`. The New session dialog's Role starts
+the built-in ones but desktop, and `-NAME` takes one away, as in
+`* -shell`. `default` has none of your commands, or of your plugins' and
+MCP servers' tools, which a role with no list has: to keep those, begin
+the list with `+NAME` or `-NAME`, which changes what the role has without
+one, as in `tools = +desktop`. The New session dialog's Role starts
 a session in a role, as `-r ROLE` does on the command line.
 
 An ask may instead allow its action's class for the rest of the session

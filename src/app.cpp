@@ -17856,8 +17856,8 @@ enum : i32 {
     W_PLUGIN,     // text "NAME|STATE|LINE": the Plugins pane's NAME is in
                   // STATE, with a log line containing LINE (empty: any)
     W_PLUGTEXT,   // text "NAME|TEXT": TEXT within what the Plugins pane
-                  // says NAME does (plugwhat) or its page's search line
-                  // (plugoffers)
+                  // says NAME does (plugwhat) or its page's lines
+                  // (plugoffers and those after it)
     W_PLUGFROM,   // the Plugins pane's plugin text is on, delivered by
                   // this computer
 };
@@ -25722,6 +25722,7 @@ static DriveOp pluginsops[] = {
     {OP_WAIT, W_PLUGTEXT, 0, 0, 5000, "tools|It offers tools: tt_echo (reads only), tt_fetch, "
                                       "tt_wait (reads only), tt_fail (reads only), "
                                       "tt_trap (reads only), tt_display (reads only)"},
+    {OP_WAIT, W_PLUGTEXT, 0, 0, 5000, "tools|Roles whose tools leave them out: explore. Add"},
     {OP_WAIT, W_PLUGTEXT, 0, 0, 5000, "tools|It may reach example.com"},
     {OP_SHOT, 0, 0, 0, 300, "plugins-tools"},
     // A call it asks about: the ask card, allowed, and the call runs
@@ -30427,6 +30428,7 @@ static b32 drivewaitdone(Gui *g)
         }
         return find(plugoffers(g, &g->frame, name.head), name.tail)>=0 ||
                find(plugtoolsline(g, &g->frame, name.head), name.tail)>=0 ||
+               find(plugrolesline(g, &g->frame, name.head), name.tail)>=0 ||
                find(plughostsline(g, &g->frame, name.head), name.tail)>=0;
     }
     case W_PLUGFROM:

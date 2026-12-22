@@ -26361,12 +26361,46 @@ static Slice<Str> rolenames(Engine *e, Arena *a)
     return names;
 }
 
+// The tools of a plugin that a role's list leaves out, as an item of its
+// plugins_out, or nothing if there are none. Tools no session is
+// offered from the plugin (plugoffer) do not count.
+static void putplugout(Config *c, JsonOut *w, Role r, CfgPlug *p)
+{
+    Slice<Str> out = {};
+    b32        all = 1;
+    for (iz i = 0; !p->found && i < p->tools.len; i++) {
+        Str name = p->tools[i].name;
+        if (cfgtoolof(c, *w->b->a, name).plug != p) {
+            continue;
+        } else if (cmdallowed(r.mcp, name)) {
+            all = 0;
+        } else {
+            out = push(w->b->a, out, name);
+        }
+    }
+    if (!out.len) {
+        return;
+    }
+    putobject(w);
+    putstrkey(w, "plugin", p->name);
+    putkey(w, "tools");
+    putarray(w);
+    for (iz i = 0; i < out.len; i++) {
+        putstr(w, out[i]);
+    }
+    putend(w);
+    putintkey(w, "all", all);
+    putend(w);
+}
+
 // The roles, for config.get's reply, which the GUI offers for a new
-// session: roles [{name, description, tools: [...], commands: [...]}],
-// the tools a session in it would have (but the desktop's offer and the
-// skills'), and the user's own commands it may have. Its names go in
-// the output's own arena, not a copy of it, which the output would grow
-// over.
+// session: roles [{name, description, tools: [...], commands: [...],
+// plugins_out: [{plugin, tools: [...], all}]}], the tools a session in
+// it would have (but the desktop's offer and the skills'), the user's
+// own commands it may have, and the plugins with tools that its list
+// leaves out: those tools, and whether they are all the plugin offers.
+// Its names go in the output's own arena, not a copy of it, which the
+// output would grow over.
 static void putroles(Engine *e, JsonOut *w)
 {
     Slice<Str>  names = rolenames(e, w->b->a);
@@ -26396,6 +26430,12 @@ static void putroles(Engine *e, JsonOut *w)
             if (cmdallowed(r.mcp, cmds[k])) {
                 putstr(w, cmds[k]);
             }
+        }
+        putend(w);
+        putkey(w, "plugins_out");
+        putarray(w);
+        for (iz k = 0; k < e->cfg->plugs.len; k++) {
+            putplugout(e->cfg, w, r, &e->cfg->plugs[k]);
         }
         putend(w);
         putend(w);

@@ -27594,10 +27594,12 @@ def plugin_tool_role(t):
     """Plugin tools come with roles as commands do: a role naming one
     has it alone, * -NAME takes one away, and a built-in model's session
     with no role has none, though a role gives it its tools; the task
-    tool lists each role's."""
+    tool lists each role's, and config.get what each leaves out:
+    "default" does, and a list that begins with -NAME does not."""
     plugin(t, "x", "testtool")
     addconfig(t, "[role reader]\ndescription = Reader\ntools = read tt_echo\n"
                  "[role nofetch]\ndescription = No fetch\ntools = * -tt_fetch\n"
+                 "[role listed]\ntools = default -edit\n[role edited]\ntools = -edit\n"
                  "[endpoint g]\nkind = builtin\n")
     h = t.headless()
     try:
@@ -27627,6 +27629,15 @@ def plugin_tool_role(t):
         nofetch = lines.get("- nofetch", "")
         t.check(nofetch.endswith(", tt_echo, tt_wait, tt_fail, tt_trap, tt_display)"),
                 f"no fetch {nofetch!r}")
+        out = {x["name"]: x["plugins_out"] for x in h.call("config.get")["roles"]}
+        every = ["tt_echo", "tt_fetch", "tt_wait", "tt_fail", "tt_trap", "tt_display"]
+        want = {"explore": [{"plugin": "x", "tools": every, "all": 1}],
+                "general": [],
+                "reader": [{"plugin": "x", "tools": every[1:], "all": 0}],
+                "nofetch": [{"plugin": "x", "tools": ["tt_fetch"], "all": 0}],
+                "listed": [{"plugin": "x", "tools": every, "all": 1}],
+                "edited": []}
+        t.check(out == want, f"left out: {out}")
     finally:
         rc = h.close()
     t.check(rc == 0, f"headless exit {rc}")

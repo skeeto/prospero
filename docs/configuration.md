@@ -1096,16 +1096,21 @@ and 8 MiB; past that, they are dropped, and the next one says how many.
 When Prospero stops, it waits for plugins to finish the records they
 have, as long as it waits for turns to end (5 seconds).
 
-A plugin's manifest may offer the agent tools of its own, as
-`github` offers `github_issue`. A session is offered the tools of your
-plugins that aren't turned off as it is offered your `[command]`
-tools: by the names the manifest gives, as its role allows (a role's
-`tools` may name them), and not in a built-in model's session with no
-role or tools. A `[command]` of that name wins, as does the first plugin in
-the file to offer it, with a warning. A plugin that isn't working
-keeps its tools offered, and their calls fail saying why. A session
-has the tools of its plugins as they were when it began; a new one, or
-a compaction, has them as they are now.
+A plugin's manifest may offer the agent tools of its own, as `github`
+offers `github_issue`. A session is offered the tools of your plugins
+that aren't turned off as it is offered your `[command]` tools: by the
+names the manifest gives, as its role allows (a role's `tools` may name
+them), and not in a built-in model's session with no role or tools. A
+list that begins with `default` or a plain name has only the plugin
+tools it names, so a plugin you add later is not offered there; one that
+begins with `+NAME` or `-NAME`, as `tools = -edit`, has every plugin's,
+but for `explore`, which has only those named. A plugin's page in
+Settings names the roles that leave its tools out. A `[command]` of that
+name wins, as does the first plugin in the file to offer it, with a
+warning. A plugin that isn't working keeps its tools offered, and their
+calls fail saying why. A session has the tools of its plugins as they
+were when it began; a new one, or a compaction, has them as they are
+now.
 
 A call of a plugin's tool runs without asking: the plugin's grants are
 its permission, and the plugins that judge calls judge it as any
