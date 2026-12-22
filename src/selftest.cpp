@@ -611,6 +611,10 @@ static void testfiles(Selftest *t, Arena scratch, Str dir)
           "os_read of a directory");
     check(t, os_read(os, &a, join(&a, fa, "x"), 99).err==READ_NOTFOUND,
           "os_read under a file");
+    check(t, os_readat(os, &a, dir, 0, 99).err==READ_NOTFILE,
+          "os_readat of a directory");
+    check(t, os_readat(os, &a, gone, 0, 99).err==READ_NOTFOUND,
+          "os_readat of a missing file");
 
     // A null byte would cut a path short at the system call, so that it
     // named a.txt, or the directory: it names nothing instead.

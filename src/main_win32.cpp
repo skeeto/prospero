@@ -762,6 +762,20 @@ static Stat statwide(c16 *p)
     return statattr(fd.attr, fd.mtime, fd.sizehi, fd.sizelo);
 }
 
+// Why a file did not open for reading, with that error: opening a
+// directory fails with ERROR_ACCESS_DENIED, and so does a directory link
+// with a missing target.
+static i32 openerr(c16 *p, i32 err)
+{
+    i32 type = statwide(p).type;
+    if (type == STAT_DIR) {
+        return READ_NOTFILE;
+    } else if (type==STAT_MISSING || notfound(err)) {
+        return READ_NOTFOUND;
+    }
+    return READ_IO;
+}
+
 static Read os_read(Os *, Arena *a, Str path, iz max)
 {
     Read r = {};
@@ -777,17 +791,7 @@ static Read os_read(Os *, Arena *a, Str path, iz max)
         FILE_ATTRIBUTE_NORMAL, 0
     );
     if (h == INVALID_HANDLE_VALUE) {
-        // Opening a directory fails with ERROR_ACCESS_DENIED, and so does
-        // a directory link with a missing target.
-        i32 err  = GetLastError();
-        i32 type = statwide(p).type;
-        if (type == STAT_DIR) {
-            r.err = READ_NOTFILE;
-        } else if (type==STAT_MISSING || notfound(err)) {
-            r.err = READ_NOTFOUND;
-        } else {
-            r.err = READ_IO;
-        }
+        r.err = openerr(p, GetLastError());
         return r;
     }
 
@@ -1348,12 +1352,13 @@ static Read os_readat(Os *, Arena *a, Str path, i64 off, iz max)
         return r;
     }
     Arena tmp = *a;
+    c16  *p   = widepath(&tmp, path).data;
     uz    h   = CreateFileW(
-        widepath(&tmp, path).data, GENERIC_READ, FILE_SHARE_ALL, 0,
-        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0
+        p, GENERIC_READ, FILE_SHARE_ALL, 0, OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL, 0
     );
     if (h == INVALID_HANDLE_VALUE) {
-        r.err = notfound(GetLastError()) ? READ_NOTFOUND : READ_IO;
+        r.err = openerr(p, GetLastError());
         return r;
     }
     i64 size = 0;

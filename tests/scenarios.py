@@ -14074,6 +14074,7 @@ def waiting_plugin(t):
     t.check(rc == 0, f"headless exit {rc}")
     path = t.host.join(t.state, "sessions", sid, "waiting")
     kept = t.host.read(path)
+    t.check(kept, f"nothing kept: {kept!r}")
     for turn in (2, 3):
         h = t.headless()
         try:
@@ -14086,8 +14087,7 @@ def waiting_plugin(t):
         got = [e.get("plugin") for e in logged(t, sid)
                if e.get("ev") == "notice" and "quiet notice 0" in e.get("text", "")]
         t.check(got == ["x"], f"told {got} by turn {turn}, kept {kept}")
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(kept)  # as if killed before it went
+        t.host.write(path, kept)  # as if killed before it went
 
 
 @scenario(bound=30)
@@ -28005,7 +28005,14 @@ def plugin_deny(t):
     searches nothing runs, and a read isn't judged at all."""
     t.put("hello.txt", "hi\n")
     # The root as the session's cwd gives it: real, as the engine makes it
-    root = os.path.realpath(t.work) if isinstance(t.host, LocalHost) else t.work
+    # (on XP, whose TMP is C:/DOCUME~1/..., the long path)
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        root = sessioncwd(h, sid).replace("\\", "/")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
     plugin(t, "nogrep", "nogrep", root=root, hint="Use the index: csearch PATTERN")
     r = t.run()
     t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
@@ -29164,7 +29171,7 @@ def plugin_agent_pause(t):
     t.check(t.host.read(a) == "a\n", "written")
 
 
-@scenario(bound=30)
+@scenario(conf={"_sandbox": {"mode": "off"}}, bound=30)
 def plugin_agent_crash(t):
     """The harness dies while a plugin tool's request for the agent is
     asked about: the next open answers the ask, then ends the call as of
@@ -29174,13 +29181,19 @@ def plugin_agent_crash(t):
     h = t.headless()
     try:
         sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake", attended=1)["sid"]
+        # The harness's pid: on Windows the shell's parent, which with a
+        # sandbox would be prospero --sandbox
+        cmdgo(h, sid, ["shell", {"command": "echo $PPID > prosperopid"}])
+        ended(h, sid, 1)
         cmdgo(h, sid, ["ag_write", {"path": a, "text": "a\n"}])
         nextask(h, sid)
         if t.host.windows:
-            t.host.killhard(h.p, t.pids("prosperopid")[0])
+            pids = t.pids("prosperopid")
+            t.check(len(pids) == 1, f"the harness's pid: {pids}")
+            t.host.killhard(h.p, pids[0])
         else:
             t.host.killhard(h.p)
-        h.p.wait()
+        h.p.wait(20)  # not forever, had the kill been refused
     finally:
         h.close()
     b = t.headless()
