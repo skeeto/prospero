@@ -74,6 +74,7 @@ struct Stat {
     i64 mtime;  // Unix epoch milliseconds
     i32 type;
     b32 exec;   // POSIX: a file any may execute (git runs only those)
+    i64 ctime;  // POSIX: as mtime, but also of its owner and mode
 };
 
 struct Dirent {

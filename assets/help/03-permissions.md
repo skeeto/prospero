@@ -184,18 +184,25 @@ Landlock holds less, and why bubblewrap was not used.
 
 It leaves gaps: a repository a command creates is not protected;
 services on TCP ports (databases, dev servers) are reachable, unless
-`network = none` ([No network](help:permissions#no-network)); a
-folder you add to `[sandbox] writable` is shared with your own runs;
-and in Bypass mode a program can change your shell's startup files or
-LaunchAgents.
+`network` says otherwise ([Network](help:permissions#network)); a folder
+you add to `[sandbox] writable` is shared with your own runs; in Bypass
+mode a program can change your shell's startup files or LaunchAgents;
+and on macOS, unless `network` is limited, a command can have the system
+start a program outside the sandbox, with your files and the network: a
+helper (XPC service) in an app it made, or by Xcode's simulators
+(`simctl spawn`).
 
-### No network
+### Network
 
-`[sandbox] network = none` leaves commands no network: no internet, no
-names resolved, and no servers on this computer, such as a database or
-a dev server. On Linux and Windows a command still reaches a server it
-starts itself, but no other command does; on macOS not even that, so
-tests that start a server fail there. Unix sockets still work.
+`[sandbox] network` says what commands may reach:
+
+- **`full`**, the default: everything.
+- **`external`**: the internet and your local network, but no server on
+  this computer, such as a database or a dev server. A container or a
+  virtual machine with an address of its own counts as another computer.
+- **`localhost`**: this computer's own servers, by `localhost`, and
+  nothing beyond it: no internet, and no names resolved.
+- **`none`**: neither.
 
 To choose for one session, give a shell of your own a `network`, which
 takes the place of `[sandbox]`'s, and switch the session to it with the
@@ -206,27 +213,64 @@ shell picker or `/shell NAME`:
     network = none
 
 The other way too: `network = full` in a shell where `[sandbox]` says
-`none`. The agent never picks a shell with more than the session's has,
-and its subagents get no more than it does, also those started before
-you switched. If the shell you chose is not found, the one that commands
-run in instead has no network either, and if you remove or rename its
-section, the session still has none until you switch its shell.
+`none`. The agent never picks a shell that allows what the session's
+denies, and its subagents get no more than it does, also those started
+before you switched. A job that is already running keeps the network it
+started with: stop it if it should not. If the shell you chose is not
+found, the one that commands run in instead is held to its network too,
+and if you remove or rename its section, the session still is, as it was
+when last open, until you pick its shell again (`/shell NAME`, for the
+same one too).
 
 Only the sandbox holds commands to it, so where they cannot run in one
 that does, they are refused, even under `mode = auto`: with `mode =
 off`, in a shell with `sandbox = no` (unless it says `network = full`
-too), on Linux without bubblewrap or as root, and on Windows in Git Bash and WSL.
+too), on Linux without bubblewrap or as root, and on Windows in Git
+Bash and WSL. On Linux `external` also takes the package `passt`.
+
+How each system holds them differs a little:
+
+- **A command's own servers**, as a test starts one, work with
+  `localhost`, and other commands and your browser reach them. With
+  `external` or `none` a command reaches only its own on Linux and
+  Windows, and not even that on macOS, where such tests fail.
+- **On macOS**, `external` leaves only IPv4. Java may need
+  `-Djava.net.preferIPv4Stack=true` with it and with `localhost`, where
+  programs that have the system connect for them (Swift's URLSession)
+  must say 127.0.0.1, not `localhost`. With both, a server that a command
+  starts on every address can be reached from your local network, as one
+  of yours can. With neither, nor with `none`, does the system start
+  programs outside the sandbox for a command, so Xcode's simulators and
+  Metal programs (many that use the GPU) fail, as do hardware video
+  encoding and decoding, `dscl` and `smbutil`, and `say -o` writes an
+  empty file.
+- **On Linux**, `localhost` is TCP alone, and a server must listen on a
+  loopback address or on every one. `external` leaves out multicast and
+  broadcast, so a program that looks for devices on your local network
+  may find none. A 32-bit x86 program gets no sockets, unless `network`
+  is `full`.
+- **sshd, mail, names and printing** (ports 22, 25, 53 and 631) stay
+  out of reach with `localhost`, as they lead beyond this computer, but
+  on Windows, which cannot tell ports apart.
+
+Unix sockets work with each.
 
 It holds commands alone. Web search and fetch, MCP servers, plugins and
-your own `[command NAME]` programs keep the network, and a subagent on
-another host goes by that host's configuration. One in a container has
-the network only if you allow it when asked, in Bypass mode too. Nor is it airtight: a
-program can still ask one of yours that listens on a Unix socket and
-uses the network, such as a shared SSH connection (`ControlMaster`) or
-a service that `services` names (docker). On macOS the system's own
-services for names, downloads, certificates and web pages are refused,
-but not every one there is, and on Linux a virtual machine's own
-sockets to its host (vsock) stay.
+your own `[command NAME]` programs keep the whole network, and a subagent
+on another host goes by that host's configuration. Where the session's
+network is limited, one in a container has it only if you allow it when
+asked, in Bypass mode too.
+
+Nor is it airtight. A program can still ask one of yours that uses the
+network for others: a proxy or a remote desktop on a port of this
+computer (with `localhost`), or on a Unix socket, a shared SSH connection
+(`ControlMaster`) or a service that `services` names (docker). On macOS
+the system's own services that download for a program are refused, and
+with `localhost` and `none` those for names and certificates too, but not
+every one there is. On Windows a program can have the system's proxy
+service fetch an address, and so look up its name, whatever `network`
+says. On both, with `external`, what a program broadcasts to your local
+network is heard by this computer's own programs too.
 
 ### Tools' caches
 

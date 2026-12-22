@@ -180,6 +180,40 @@ static void testlogcopy(Test *t)
         expect(t, "logcopy bypass imported", logseqs(&a, c.log), "1 2 3 4");
     }
 
+    // What holds its shell's network, as last seen past the cut, by a
+    // record of a shell or by a shell.net, comes along
+    {
+        Str nets[] = {
+            src[0],
+            "{\"sid\":\"A\",\"seq\":2,\"ts\":6,\"ev\":\"shell\",\"name\":\"safe\","
+            "\"path\":\"/bin/bash\",\"kind\":\"bash\",\"by\":\"user\","
+            "\"nets\":[{\"shell\":\"safe\",\"was\":\"localhost\"}]}\n",
+            "{\"sid\":\"A\",\"seq\":3,\"ts\":7,\"ev\":\"turn\",\"n\":1}\n",
+            "{\"sid\":\"A\",\"seq\":4,\"ts\":7,\"ev\":\"turn.end\",\"turn\":1,\"why\":\"done\"}\n",
+            "{\"sid\":\"A\",\"seq\":5,\"ts\":7,\"ev\":\"turn\",\"n\":2}\n",
+            "{\"sid\":\"A\",\"seq\":6,\"ts\":7,\"ev\":\"shell.net\","
+            "\"nets\":[{\"shell\":\"safe\",\"was\":\"full\"},{\"shell\":\"bash\",\"was\":\"full\"}]}\n",
+            "{\"sid\":\"A\",\"seq\":7,\"ts\":7,\"ev\":\"shell.net\","
+            "\"nets\":[{\"shell\":\"safe\",\"was\":\"none\"}]}\n",
+            "{\"sid\":\"A\",\"seq\":8,\"ts\":7,\"ev\":\"turn.end\",\"turn\":2,\"why\":\"done\"}\n",
+            "{\"sid\":\"A\",\"seq\":9,\"ts\":7,\"ev\":\"shell\",\"name\":\"other\","
+            "\"path\":\"/bin/zsh\",\"kind\":\"zsh\",\"by\":\"user\","
+            "\"nets\":[{\"shell\":\"other\",\"was\":\"external\"}]}\n",
+        };
+        Slice<Str> nl = {nets, countof(nets), countof(nets)};
+        c    = logcopy(&a, scratch, nl, "A", "B", posix, posixnew, 1, 100, 0);
+        rest = cuthead(c.log, find(c.log, "{\"sid\":\"B\",\"seq\":5,"));
+        expect(t, "logcopy nets", cut(rest, '\n').head,
+               "{\"sid\":\"B\",\"seq\":5,\"ts\":100,\"ev\":\"shell.net\","
+               "\"nets\":[{\"shell\":\"safe\",\"was\":\"none\"},{\"shell\":\"bash\",\"was\":\"full\"},"
+               "{\"shell\":\"other\",\"was\":\"external\"}]}");
+        c = logcopy(&a, scratch, nl, "A", "B", posix, posixnew, -1, 100, 0);
+        expect(t, "logcopy nets, whole", logseqs(&a, c.log), "1 2 3 4 5 6 7 8 9 10");
+        nl.len = 4;
+        c = logcopy(&a, scratch, nl, "A", "B", posix, posixnew, 1, 100, 0);
+        expect(t, "logcopy nets, none since", logseqs(&a, c.log), "1 2 3 4 5");
+    }
+
     // Refused: a subagent's log, a turn not ended, a turn not there
     Str kid[] = {"{\"sid\":\"A\",\"seq\":1,\"ts\":5,\"ev\":\"session\",\"parent\":\"P\"}\n"};
     c = logcopy(&a, scratch, {kid, 1, 1}, "A", "B", posix, posixnew, -1, 100, 0);
@@ -720,9 +754,10 @@ static void test_events(Test *t)
                "tool.end ask answer retry nudge turn.end note compact job.start "
                "job.end todo snap rewind instructions notice prefix model grant mode "
                "task.host task.report memory shell ask.deadline cut uncut pause revoke deny effort "
-               "usage tools ");
+               "usage tools shell.net ");
         expect(t, "synced events", finish(&sync),
-               "tool.start ask answer turn.end rewind task.report cut uncut pause revoke deny ");
+               "tool.start ask answer turn.end rewind task.report cut uncut pause revoke deny "
+               "shell.net ");
         expect(t, "unknown event", istr(a, evfind("tool")), istr(a, EV_NONE));
         expect(t, "empty event", istr(a, evfind("")), istr(a, EV_NONE));
         for (i32 cmd = 1; cmd < CMD_COUNT; cmd++) {
@@ -1374,7 +1409,7 @@ static void test_events(Test *t)
                "turn.end=1 note=0 compact=0 job.start=0 job.end=0 todo=0 snap=0 "
                "rewind=1 instructions=0 notice=0 prefix=0 model=0 grant=0 mode=0 "
                "task.host=0 task.report=1 memory=0 shell=0 ask.deadline=0 cut=1 uncut=1 pause=1 "
-               "revoke=1 deny=1 effort=0 usage=0 tools=0 ");
+               "revoke=1 deny=1 effort=0 usage=0 tools=0 shell.net=1 ");
         logclose(&log);
 
         Str start = "{\"sid\":\"s13\",\"seq\":1,\"ts\":0,\"ev\":\"tool.start\",\"call\":\"a\"}\n";

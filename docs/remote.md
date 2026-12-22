@@ -243,7 +243,7 @@ thin engine's `web_search` goes the same way, as a call to the path
 no `[sandbox] mode` of its own, a thin engine sandboxes its commands
 as strictly as the clients connected now ask, and a session's as its
 last relaying client asked too (`docs/configuration.md`, "The
-sandbox"), and with no `network` of its own gives them none if any of
+sandbox"), and with no `network` of its own denies them what any of
 those does; a change is a `config` record. A thin
 engine offers nothing, so relays never chain, and `prospero connect`
 does not relay.

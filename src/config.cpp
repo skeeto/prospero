@@ -534,12 +534,14 @@ static CfgKey cfgschema[] = {
      "(default) where this system has one, or required, refusing "
      "commands where there is none. A thin remote that sets none takes "
      "it from the computers relaying its models"},
-    {"sandbox", "network", CFG_ENUM, "full", {}, "full none", "sandbox",
-     "The network the agent's commands may use: full (default), or none, "
-     "not even this computer's own servers (localhost). none takes the "
-     "sandbox: where commands cannot run in it (mode = off too), they are "
-     "refused. A [shell] may say otherwise for its own. A thin remote "
-     "that sets none takes it as it takes mode"},
+    {"sandbox", "network", CFG_ENUM, "full", {}, "full external localhost none", "sandbox",
+     "The network the agent's commands may use: full (default); external, "
+     "all but this computer's own servers (localhost); localhost, those "
+     "alone; or none. All but full take the sandbox (external on Linux "
+     "the package passt too): where commands cannot be held to it (mode = "
+     "off too), they are refused. A [shell] may say otherwise for its "
+     "own. A thin remote with no network of its own takes it as it takes "
+     "mode"},
     {"sandbox", "writable", CFG_PATHS, "", {}, {}, "sandbox",
      "More directories that sandboxed programs may write in Build and "
      "Plan mode, separated by ;, such as a tool's cache to share with "
@@ -630,9 +632,9 @@ static CfgKey cfgschema[] = {
      "no runs them unsandboxed, for a while when the session needs it: "
      "refused under mode = required, and never one the agent may pick "
      "through [tools] shells"},
-    {"shell", "network", CFG_ENUM, "", {}, "full none", "shell",
-     "The network its commands may use, full or none, in place of "
-     "[sandbox] network. The agent may not pick a shell with more "
+    {"shell", "network", CFG_ENUM, "", {}, "full external localhost none", "shell",
+     "The network its commands may use, as [sandbox] network has it, in "
+     "place of that one. The agent may not pick a shell with more "
      "through [tools] shells than the session's has"},
     {"shell", "description", CFG_STRING, "", {}, {}, "shell",
      "What the agent is told of it, after what Prospero says of its kind: "

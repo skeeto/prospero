@@ -1509,7 +1509,7 @@ static void test_tools(Test *t)
         w = sandboxargv(a, "/p", "g", {}, {}, argv);
         expect(t, "sandboxargv no state", istr(a, w.len==8 && w[4]=="--" && w[5]=="/bin/bash"),
                "1");
-        w = sandboxargv(a, "/p", "g", {}, {}, argv, 1);
+        w = sandboxargv(a, "/p", "g", {}, {}, argv, SBNET_NONE);
         expect(t, "sandboxargv no network", istr(a, w.len==10 && w[4]=="--network" &&
                w[5]=="none" && w[6]=="--"), "1");
 
@@ -1520,7 +1520,7 @@ static void test_tools(Test *t)
             te.shell.path = "/bin/bash";
             te.sandbox    = 1;
             expect(t, "shelldesc network", istr(a, find(shelldesc(a, &te), "network")<0), "1");
-            te.shell.nonet = 1;
+            te.shell.net = SBNET_NONE;
             expect(t, "shelldesc no network", istr(a, find(shelldesc(a, &te),
                    "They have no network either")>0), "1");
             te.sandbox = 0;
@@ -1537,15 +1537,49 @@ static void test_tools(Test *t)
             expect(t, "shelldesc no network, another shell", istr(a,
                    find(d, "Do not call it")<0 && find(d, "Give shell another")>0 &&
                    find(d, "Its commands run sandboxed, with no network")>0), "1");
-            te.shell.nonet   = te.shells[0].nonet   = 0;
+            te.shell.net     = te.shells[0].net     = SBNET_FULL;
             te.shell.unboxed = te.shells[0].unboxed = 0;
-            te.sandbox = 3;
+            te.sandbox  = 3;
+            te.sbunheld = 1<<SBNET_NONE;
             expect(t, "shelldesc listed, not held", istr(a, find(shelldesc(a, &te),
                    "Its commands cannot run here")>0), "1");
 
+            // The two between: each says what is left, and only a shell
+            // with no more is offered for one that cannot be held
+            te.sandbox      = 2;
+            te.sbunheld     = 0;
+            te.shell.net    = SBNET_LOCALHOST;
+            te.shells[0].net = SBNET_LOCALHOST;
+            d = shelldesc(a, &te);
+            expect(t, "shelldesc localhost", istr(a, find(d, "Their only network is this "
+                   "computer's own servers")>0 && find(d, "Its commands have no network.")>0),
+                   "1");
+            te.sbunheld = 1<<SBNET_LOCALHOST | 1<<SBNET_EXTERNAL;
+            expect(t, "shelldesc localhost not held", istr(a, find(shelldesc(a, &te),
+                   "Give shell another")>0), "1");
+            te.shells[1].net = SBNET_EXTERNAL;
+            expect(t, "shelldesc no other has less", istr(a, find(shelldesc(a, &te),
+                   "Do not call it")>0), "1");
+            te.sbunheld  = 0;
+            te.shell.net = SBNET_EXTERNAL;
+            d = shelldesc(a, &te);
+            expect(t, "shelldesc external", istr(a, find(d, "no servers on this computer "
+                   "(localhost), only one the same command starts, as the user chose.")>0 &&
+                   find(d, "Metal")<0), "1");
+            te.sandbox = 1;
+            d = shelldesc(a, &te);
+            expect(t, "shelldesc external, Seatbelt", istr(a, find(d, "(localhost), their own "
+                   "too, as the user chose.")>0 && find(d, "Metal programs")>0), "1");
+            te.shell.net = SBNET_FULL;
+            expect(t, "shelldesc full, Seatbelt", istr(a, find(shelldesc(a, &te), "Metal")<0),
+                   "1");
+            te.shell.net = SBNET_LOCALHOST;
+            expect(t, "shelldesc localhost, Seatbelt", istr(a, find(shelldesc(a, &te),
+                   "but 127.0.0.1 for programs that ask the system")>0), "1");
+
             ShellEnd e = {};
             e.sandbox  = 1;
-            e.nonet    = 1;
+            e.net      = SBNET_NONE;
             e.code     = 1;
             e.command  = "x";
             auto note = [&](Str out) {
@@ -1556,11 +1590,111 @@ static void test_tools(Test *t)
             expect(t, "shellboxnote no name", istr(a, find(note("curl: (6) Could not "
                    "resolve host: x"), "commands here have no network")>0), "1");
             expect(t, "shellboxnote a word", note("a.c: getaddrinfo(x)"), "");
+            expect(t, "shellboxnote no name, Windows", istr(a, find(note("socket.gaierror: "
+                   "[Errno 11001] getaddrinfo failed"), "commands here have no network")>0), "1");
+            Str forbidden = "An attempt was made to access a socket in a way forbidden by its "
+                            "access permissions";
+            expect(t, "shellboxnote forbidden", istr(a, find(note(forbidden),
+                   "commands here have no network")>0), "1");
+            expect(t, "shellboxnote a reserved port", note(concat(a, "listen tcp :80: bind: ",
+                   forbidden)), "");
             expect(t, "shellboxnote both", istr(a, find(note("Could not resolve host: x\n"
                    "touch: /y: Operation not permitted"), "Write elsewhere")>0), "1");
             expect(t, "shellboxnote socket", istr(a, find(note("bind: Operation not permitted"),
                    "for a socket, commands have no network")>0), "1");
-            e.nonet = 0;
+            // Go's words for it, and Node's, which it has for files too
+            Str node = "Local: http://localhost:56211/\n"
+                       "Error: EPERM: operation not permitted, mkdir '/u/.dev-cache'";
+            e.sbtold = 0;
+            expect(t, "shellboxnote socket, Go", istr(a, find(note("dial tcp 127.0.0.1:80: "
+                   "connect: operation not permitted"), "Or it was a socket: they have no "
+                   "network")>0), "1");
+            e.sbtold = 0;
+            Str said = note(node);
+            expect(t, "shellboxnote file, Node", istr(a, find(said, "\"operation not "
+                   "permitted\" is likely the sandbox")>0 && find(said, "commands here have")<0),
+                   "1");
+            Str refused7 = "curl: (7) Failed to connect to localhost port 80 after 0 ms: "
+                           "Couldn't connect to server";
+            expect(t, "shellboxnote none, this computer", istr(a, find(note(refused7),
+                   "commands here have no network, as")>0), "1");
+            expect(t, "shellboxnote none, an address", istr(a, find(note("connect to 192.0.2.1 "
+                   "port 80 failed: Connection refused"), "commands here have no network")>0),
+                   "1");
+            expect(t, "shellboxnote none, a test's time", note("FAIL http://localhost:80/\n"
+                   "panic: test timed out after 1s"), "");
+            e.sandbox = SANDBOX_BWRAP;
+            expect(t, "shellboxnote none, but their own", istr(a, find(note(refused7),
+                   "no network but servers the same command starts, as")>0), "1");
+            e.sandbox = 1;
+            e.code    = 0;
+            expect(t, "shellboxnote none, a file's text", note("a: Connection refused\n"
+                   "b: http://localhost/"), "");
+            e.code = 1;
+            e.net  = SBNET_LOCALHOST;
+            expect(t, "shellboxnote localhost, not up", note(refused7), "");
+            expect(t, "shellboxnote localhost, not up, its address", note("curl: (7) Failed to "
+                   "connect to 127.0.0.1 port 1 after 0 ms: Couldn't connect to server\n"
+                   "curl: (7) Failed to connect to 0.0.0.0 port 1 after 0 ms: Couldn't"), "");
+            expect(t, "shellboxnote localhost, beyond", istr(a, find(note("curl: (7) Failed to "
+                   "connect to 192.0.2.1 port 80 after 1 ms: Couldn't connect to server"),
+                   "(network = localhost)")>0), "1");
+            expect(t, "shellboxnote localhost, beyond, Node", istr(a, find(note("Error: connect "
+                   "EPERM 192.0.2.1:80 - Local (0.0.0.0:0)"), "(network = localhost)")>0), "1");
+            expect(t, "shellboxnote localhost, beyond by IPv6", istr(a, find(note("curl: (7) "
+                   "Failed to connect to fd00::1 port 80 after 1 ms: Couldn't"),
+                   "(network = localhost)")>0), "1");
+            expect(t, "shellboxnote localhost, no address", note("failed to connect to 3 of 5 "
+                   "replicas\nfailed to connect to db::pool\nfailed to connect to 0 port\n"
+                   "connect EPERM ::1:80\nconnect EPERM :::80"), "");
+            expect(t, "shellboxnote localhost, a hidden socket", note("Error: connect EPERM "
+                   "/tmp/x.sock"), "");
+            expect(t, "shellboxnote localhost", istr(a, find(note("curl: (6) Could not "
+                   "resolve host: x"), "(network = localhost)")>0), "1");
+            expect(t, "shellboxnote localhost by name, macOS", istr(a, find(note("Error: A server "
+                   "with the specified hostname could not be found."), "(network = localhost)")>0),
+                   "1");
+            expect(t, "shellboxnote localhost, itself by name, macOS", note("Error: A server with "
+                   "the specified hostname could not be found. NSErrorFailingURLStringKey="
+                   "http://localhost:80/"), "\n[programs that have the system look names up, as "
+                   "Swift's do, find none here, not even localhost: give this one 127.0.0.1]");
+            e.net = SBNET_EXTERNAL;
+            e.sbtold = 0;
+            said = note(node);
+            expect(t, "shellboxnote external, a file's refusal", istr(a, find(said, "is likely "
+                   "the sandbox")>0 && find(said, "commands here have")<0), "1");
+            expect(t, "shellboxnote external, a test's time", note("config: api=http://"
+                   "localhost:8080\npanic: test timed out after 1s"), "");
+            expect(t, "shellboxnote external, Node", istr(a, find(note("Error: connect EPERM "
+                   "::1:80 - Local (:::0)"), "(network = external)")>0), "1");
+            expect(t, "shellboxnote external", istr(a, find(note("connect to 127.0.0.1 port "
+                   "80 failed: Connection refused"), "(network = external)")>0), "1");
+            expect(t, "shellboxnote external, elsewhere", note("connect to 192.0.2.1 port 80 "
+                   "failed: Connection refused"), "");
+            expect(t, "shellboxnote external, their own too", istr(a, find(note("connect to ::1 "
+                   "port 80: Connection refused"), "or one the same command starts")<0), "1");
+            e.sandbox = SANDBOX_BWRAP;
+            expect(t, "shellboxnote external, but their own", istr(a, find(note("connect to ::1 "
+                   "port 80: Connection refused"), "or one the same command starts, as")>0), "1");
+            e.sandbox = 1;
+            // Of a command that failed, not of what one printed
+            Str apart = "urlopen(\"http://localhost:80/\")\nConnectionRefusedError: [Errno 61] "
+                        "Connection refused";
+            expect(t, "shellboxnote external, a traceback", istr(a, find(note(apart),
+                   "(network = external)")>0), "1");
+            e.code = 0;
+            expect(t, "shellboxnote external, a file's text", note(apart), "");
+            expect(t, "shellboxnote external, a pipe's end", istr(a, find(note("curl: (7) Failed "
+                   "to connect to 127.0.0.1 port 80"), "(network = external)")>0), "1");
+            e.code = 1;
+            expect(t, "shellboxnote external, a longer address", note("fe80::1 127.0.0.12 ::10 "
+                   "2001::1: Connection refused"), "");
+            expect(t, "shellboxnote external, no answer", istr(a, find(note("connect to localhost "
+                   "port 80: Connection timed out"), "(network = external)")>0), "1");
+            expect(t, "shellboxnote external, Windows", istr(a, find(note("127.0.0.1:80: "
+                   "[WinError 10060] A connection attempt failed because the connected party "
+                   "did not properly respond"), "(network = external)")>0), "1");
+            e.net = SBNET_FULL;
             expect(t, "shellboxnote network", istr(a, find(note("bind: Operation not "
                    "permitted"), "network")<0), "1");
         }

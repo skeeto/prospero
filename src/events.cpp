@@ -59,6 +59,7 @@ enum : i32 {
     EV_EFFORT,      // the session's effort from here on, and its choices
     EV_USAGE,       // a billed request's usage, which no other record carries
     EV_TOOLS,       // tools that joined mid-conversation, after the prefix's
+    EV_SHELLNET,    // what the sections that hold its shell's network say now
     // Transient: sent, never logged
     EV_DELTA,
     EV_PROGRESS,
@@ -134,6 +135,7 @@ static EvInfo evinfo[] = {
     {"effort",     1, 0},
     {"usage",      1, 0},
     {"tools",      1, 0},
+    {"shell.net",  1, 1},  // lost, it would leave the network open
     {"delta",      0, 0},
     {"progress",   0, 0},
     {"tool.out",   0, 0},
@@ -1370,9 +1372,12 @@ static b32 cutdrops(i32 ev, Json *root)
 // in Bypass mode. Background jobs still running at the cut go on in the
 // original alone: the copy ends each with a job.end of status "forked"
 // and no notice (notice:0), so that the fork's agent never hears of
-// their end. It is pure, so that an import can make use of it too: an import
-// (logimport) is a copy of the whole log, whose session record says
-// imported_from instead, and whose title is "TITLE (imported)".
+// their end. What the settings that hold its shell's network said since
+// the cut holds the fork too (shell.net), but not one into another folder
+// of a session in its default shell, which starts in the default of now
+// (movedrops). It is pure, so that an import can make use of it too: an import (logimport) is a copy of the whole
+// log, whose session record says imported_from instead, and whose title
+// is "TITLE (imported)".
 //
 // A side chat (COPY_SIDE) is a fork of the whole log while the original
 // may be at work: its session record says side_of too, and the copy
@@ -1676,6 +1681,46 @@ static b32 movedrops(Arena scratch, EvRec *rec, CopyWt *wt, b32 win)
     }
     }
     return 0;
+}
+
+// What the sections that hold its shells' network said last in a log's
+// lines from beg on, for a copy cut there to be held to as well, as the
+// original is: a shell.net's nets, else null.
+static Str copynets(Arena *a, Slice<Str> lines, iz beg)
+{
+    Slice<Str> names = {};
+    Slice<Str> was   = {};
+    for (iz i = beg; i < lines.len; i++) {
+        Str ev = lineev(lines[i]);
+        if (ev!="shell" && ev!="shell.net") {
+            continue;
+        }
+        Json *nets = jsonget(evparse(a, lines[i]).root, "nets");
+        for (Json *x = nets->child; x; x = x->next) {
+            Str name = jsonstr(jsonget(x, "shell"));
+            iz  n    = 0;
+            for (; n<names.len && names[n]!=name; n++) {}
+            if (n == names.len) {
+                names = push(a, names, name);
+                was   = push(a, was, Str{});
+            }
+            was[n] = jsonstr(jsonget(x, "was"));
+        }
+    }
+    if (!names.len) {
+        return {};
+    }
+    Buf     b(a, 256);
+    JsonOut w = {&b};
+    putarray(&w);
+    for (iz i = 0; i < names.len; i++) {
+        putobject(&w);
+        putstrkey(&w, "shell", names[i]);
+        putstrkey(&w, "was", was[i]);
+        putend(&w);
+    }
+    putend(&w);
+    return finish(&b);
 }
 
 // An id and the call it goes with, as raw JSON text, while copying.
@@ -2100,6 +2145,14 @@ static LogCopy logcopy(Arena *a, Arena scratch, Slice<Str> lines, Str from,
         EvOut w = evbegin(&b, to, ++last, now, EV_PAUSE);
         putintkey(&w.json, "on", 0);
         printreplaced(&out, evend(&w), o, n);
+    }
+    Str nets = copynets(&scratch, lines, end);
+    if (nets.len) {
+        Buf   b(&scratch, 256 + nets.len);
+        EvOut w = evbegin(&b, to, ++last, now, EV_SHELLNET);
+        putkey(&w.json, "nets");
+        putraw(&w.json, nets);
+        print(&out, evend(&w));
     }
     if (bypass && !imported) {
         // Bypass was the user's pick for that session alone

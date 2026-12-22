@@ -477,7 +477,7 @@ struct GuiShell {
     b32 ok;
     Str err;      // why not, if not
     Str unboxed;  // why its commands run unsandboxed though [sandbox] asks
-    b32 nonet;    // they get no network
+    i32 net;      // the network they get, SBNET_*
 };
 
 // A [model NAME] section of a host's configuration, and the id it
@@ -1175,9 +1175,11 @@ struct Perms {
     Str            sbfrom;   // the computer a relayed mode comes from
     Str            shell;    // the session's shell, and why its commands
     Str            unboxed;  //   are not sandboxed though mode asks it
-    b32            nonet;    // they get no network, and why they are
+    i32            net;      // the network they get, SBNET_*, and why they are
     Str            refused;  //   refused where that cannot be held
-    Str            netfrom;  // the computer a relayed network comes from
+    Str            netwhy;   // the settings that limit it
+    Str            netfrom;  // the computer a relayed network comes from,
+    i32            netall;   //   [sandbox] network, SBNET_*
     Arena          mem;
     byte          *base;
     char           add[1024];  // the add row's path, and its access:
@@ -3580,7 +3582,7 @@ static void onhostshells(Gui *g, GuiHost *h, Json *j, b32 ok)
         sh.ok   = jsonflag(jsonget(k, "ok"), 0);
         sh.err  = clone(&g->perm, jsonstr(jsonget(k, "error")));
         sh.unboxed = clone(&g->perm, jsonstr(jsonget(k, "unsandboxed")));
-        sh.nonet   = jsonstr(jsonget(k, "network")) == "none";
+        sh.net     = sbnetof(jsonstr(jsonget(k, "network")));
         if (sh.name.len) {
             list = push(&g->perm, list, sh);
         }
@@ -7748,9 +7750,11 @@ static void onperms(Gui *g, GuiSession *s, Json *j, b32 ok, Str err)
     p->sbfrom  = clone(m, jsonstr(jsonget(sb, "from")));
     p->shell   = clone(m, jsonstr(jsonget(j, "shell")));
     p->unboxed = clone(m, jsonstr(jsonget(j, "unsandboxed")));
-    p->nonet   = jsonstr(jsonget(j, "network")) == "none";
+    p->net     = sbnetof(jsonstr(jsonget(j, "network")));
     p->refused = clone(m, jsonstr(jsonget(j, "refused")));
+    p->netwhy  = clone(m, jsonstr(jsonget(j, "netwhy")));
     p->netfrom = clone(m, jsonstr(jsonget(sb, "netfrom")));
+    p->netall  = sbnetof(jsonstr(jsonget(sb, "network")));
     for (Json *k = jsonget(j, "roots")->child; k; k = k->next) {
         PermRow r = {};
         r.kind   = "root";

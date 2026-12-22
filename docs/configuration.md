@@ -467,18 +467,19 @@ WSL or over ssh) whose own file sets no `mode` takes it from the
 computers relaying its models (`docs/remote.md`): the strictest that
 those connected now offer, and for a session's commands, also that of
 the one that relayed its latest model call, even after it disconnects,
-until a call goes through another. Only `mode` travels: `writable`,
-`services` and `bwrap` stay the thin engine's own. Containers get none
-(a window's or a subagent's), so a window container that mounts a
-folder of yours can still write that repository's git hooks, unless
-its own file sets a mode. The Permissions pane and the shells' errors
-name the computer a mode comes from; the host's own `mode`, `off`
-too, takes its place, for a machine that cannot sandbox. When the mode
-a session's commands get changes, the agent is told.
+until a call goes through another. `network` travels too, limits added
+up, and nothing else: `writable`, `services` and `bwrap` stay the thin
+engine's own. Containers get none (a window's or a subagent's), so a
+window container that mounts a folder of yours can still write that
+repository's git hooks, unless its own file sets a mode. The Permissions
+pane and the shells' errors name the computer a setting comes from; the
+host's own `mode`, `off` too, takes its place, for a machine that cannot
+sandbox, as its own `network` does, `full` too. When what a session's
+commands get changes, the agent is told.
 
     [sandbox]
     mode     = auto          ; the default, or off, or required
-    network  = full          ; the default, or none
+    network  = full          ; the default, or external, localhost, none
     writable = ~/.ccache     ; more folders programs may write, shared
     services = docker        ; docker, tmux, display, editors, dbus, windows
     bwrap    = /opt/bin/bwrap ; Linux: if not /usr/bin/bwrap or /bin/bwrap
@@ -499,7 +500,8 @@ file), nor other sessions' worktrees and scratch;
 renaming a folder that holds one is refused too. They read anything
 but denied paths, the state directory (but the session's own records,
 plan files and memory) and `file:` secrets' files. Prospero's sockets,
-and ssh on localhost (macOS), are hidden in every mode; docker
+and ssh to this computer (macOS, though not by its IPv4 address written
+as IPv6, `::ffff:192.0.2.1`), are hidden in every mode; docker
 (colima, lima, orbstack, podman), tmux (screen, zellij), the display
 (X11, Wayland) and editors' remote control (VS Code, nvim, emacs,
 kitty, wezterm) are hidden unless `services` names them; so is WSL's
@@ -529,52 +531,123 @@ set once it is confined. Each command starts in the working
 directory. A shell's startup files that write outside the workspace
 fail with every command (a login profile, fish's `fish_variables`).
 
-`network = none` leaves commands no network, in every mode: no
-internet, no names, and no servers on this computer. A `[shell NAME]`'s
-own `network` takes its place, so a session's network follows its
-shell. `[tools] shells` leaves out, with a warning, a shell with the
-network where the session's has none, and naming one is refused once
-the user has switched the session to a shell with none; the other way,
-the agent may pick one with none. A subagent has no more than its parent
-has now, whatever shell it started in (to give it the network, switch
-the session at the top), and a shell that stands in for
-one not found has no network if that one had none. Nor does a shell whose
-section is removed or renamed, until the user switches the session's. A
-subagent whose parent's records cannot be read has none if
-`[sandbox]` or any `[shell]` section says `none`. A task's container with `network` asks in Bypass
-mode too, also when that is turned on as it waits. Only the sandbox holds commands to
-it, so they are refused where it cannot, under `auto` as under
-`required`: `mode = off`, a shell with `sandbox = no` that does not say
-`network = full`, no sandbox on this system, Landlock (TCP ports alone,
-by number), Prospero running as root on Linux (bubblewrap leaves root its
-capabilities, and systemd obeys it), and on Windows Git Bash and WSL. A value Prospero does not
-know counts as `none`, with a warning. On a thin engine with no
-`network` of its own, `none` comes from any computer connected that
-says so, as `mode` does; an older engine ignores it.
+`network` says what commands may reach, in every mode: `full`, the
+default; `external`, all but this computer's own servers; `localhost`,
+those alone, with no internet and no names; or `none`, neither. Each is
+what it denies, so limits add up: `external` and `localhost` together
+leave nothing. A `[shell NAME]`'s own `network` takes the place of
+`[sandbox]`'s, so a session's network follows its shell. `[tools]
+shells` leaves out, with a warning, a shell that allows what the
+session's denies (of `external` and `localhost`, each allows what the
+other denies), and naming one is refused once the user has switched the
+session to a shell that denies it; one that only denies more the agent
+may pick. A subagent has no more than its parent has now, whatever shell
+it started in (to give it more, switch the session at the top), and a
+shell that stands in for one not found is held to that one's network
+too. So is a shell whose section is removed or renamed, to what Prospero
+last saw there with the session open, until the user picks the
+session's shell again (`/shell NAME`, for the same one too). A subagent
+whose parent's records cannot be read is denied all that `[sandbox]` or
+any `[shell]` section denies. Where a session's network is limited, a
+task's container with `network` asks in Bypass mode too, also when that
+is turned on as it waits. A job that is running keeps the network it
+started with. Only the sandbox holds commands to less than `full`, so
+they are refused where it cannot, under `auto` as under `required`:
+`mode = off`, a shell with `sandbox = no` that does not say `network =
+full`, no sandbox on this system, Landlock (TCP ports alone, by number),
+Prospero running as root on Linux (bubblewrap leaves root its
+capabilities, and systemd obeys it), and on Windows Git Bash and WSL. On
+Linux `external` also takes `pasta` (the package `passt`), beside the
+`bwrap` that is set or in `/usr/bin`, and neither it nor `localhost`
+works with a bubblewrap installed setuid root. A value Prospero does not
+know counts as `none`, with a warning. A thin engine with no `network`
+of its own denies what any computer connected does, as with `mode`; an
+older engine ignores it.
 
-macOS denies IP sockets, mDNSResponder's socket, CUPS's and GnuPG's
-dirmngr's, and the system services that fetch for a program, outside
-its sandbox (dnssd, nsurlsessiond, trustd, CFNetwork's proxy agent,
-WebKit's network process); certificates are then not checked by the
-system. Linux gives each command a network namespace of its own, whose
-loopback no other command shares, and hides the sockets of
-systemd-resolved, nscd, avahi, CUPS, the system bus, a session bus that
-`DBUS_SESSION_BUS_ADDRESS` puts outside the runtime folder, snapd,
-dirmngr and systemd's local sshd; a seccomp filter refuses `request_key`, which the
-kernel may answer by looking a name up from outside. Windows gives each command's container no network
-capabilities, so it reaches its own loopback servers alone. macOS has no
-such thing, and refuses those too. Gaps: a program of the user's that
-listens on another Unix socket and uses the network (an SSH
-ControlMaster's, what `services` names), macOS services not listed, and
-vsock on Linux.
+macOS holds IP sockets by address. Under `external` a program connects
+to no address of this computer, those on its LAN too, and to nothing by
+IPv6, since Seatbelt takes `::ffff:0.0.0.0`, which leads to this
+computer, for another's. Under `localhost` it connects to those
+addresses alone. There a program that has the system connect for it
+(URLSession, Network.framework) must say 127.0.0.1, not `localhost`, and
+one that writes IPv4 addresses as IPv6, as Java does without
+`-Djava.net.preferIPv4Stack=true`, reaches 127.0.0.1 but not 0.0.0.0 or
+this computer's LAN addresses. A command under `external` can start a
+server but connect to none on this computer, its own included, and under
+`none` it cannot even listen. Under `external` and `localhost` a server
+listening on every address answers the LAN and this computer's other
+programs. In all three it denies CUPS's socket and GnuPG's dirmngr's,
+the kernel's SMB client (`smbutil`), and services of the system's that
+use the network for a program outside its sandbox: nsurlsessiond,
+CFNetwork's proxy agent, and opendirectoryd's searches (`dscl`). It
+denies what starts programs there too: an app's agents and extensions,
+Xcode's simulators (`simctl`), and every XPC service, since one in an
+app a command made could be named as any of Apple's. Metal's compiler is
+one, so programs that compile shaders as they run fail, as does what
+uses WebKit, hardware video (VideoToolbox: ffmpeg's software codecs
+work) and AVFoundation's decoding, and `say -o` writes an empty file.
+Under `localhost` and `none` it also denies mDNSResponder's socket,
+dnssd and trustd, so certificates are then not checked by the system.
 
-Not sandboxed: Terminal tabs and their Run blocks, commands
-(`[command NAME]`), evals' task commands, grep and glob, the reaper and
-the engine. Gaps: repositories a command creates, services on TCP
-ports (but under `network = none`), `writable` folders (shared with your own runs), persistence in
-Bypass (shell startup files, LaunchAgents), and hard links made before
-the sandbox (an install that links files from a shared cache, as uv
-and pnpm do on Linux and Windows, links them into the workspace).
+Linux gives each command a network namespace of its own. Under
+`localhost` a keeper beside the command relays TCP between the two
+loopbacks: each server of this computer's that its loopback leads to
+answers at the same address and port inside, and each that the command
+starts, outside, on the loopback alone, for the browser and other
+commands (at most a quarter of a second after it listens; 1024 at most
+each way). UDP is not relayed, nor a server on a LAN address alone, nor
+a port that only the firewall redirects (a container's, where Docker
+runs no docker-proxy). Under `external` passt's `pasta` brings in the
+network beyond (TCP, UDP and ping, but no multicast or broadcast), and
+every address of this computer's, one it gains while the command runs
+too, is the command's own: what is sent there never leaves the
+namespace. Only the name servers of `/etc/resolv.conf` that are this
+computer's answer at their address. Containers and virtual machines with
+addresses of their own count as beyond. With an old passt (Debian 12's,
+Ubuntu 24.04's) a command started with this computer offline stays so. A
+command's own servers are there on its own loopback in each. The sockets
+of CUPS, the system bus, a session bus that `DBUS_SESSION_BUS_ADDRESS`
+puts outside the runtime folder, snapd, dirmngr and systemd's local sshd
+are hidden, and, except under `external`, those of systemd-resolved,
+nscd and avahi. A seccomp filter refuses what leads out of a network
+namespace: `request_key`, which the kernel may answer by looking a name
+up from outside, sockets of other families than Unix, IP, netlink and
+the kernel's crypto (vsock, between virtual machines and their hosts, is
+in no namespace), and io_uring, whose sockets it could not see. Nor can
+it see the family where a 32-bit x86 program's C library asks for a
+socket (`socketcall`), so such a program gets none under any of the
+three, not even a Unix one.
+
+Windows gives each command's container the network capabilities that
+leaves (`internetClient` and `privateNetworkClientServer`, or
+`networkLoopback`), and its own loopback servers in each.
+
+Under `localhost`, macOS and Linux leave out ports 22, 25, 53 and 631
+(ssh, mail, names, printing), whose servers here go beyond for whoever
+asks; Windows cannot tell ports apart. Gaps: a program of the user's
+that uses the network for others, on another port (a proxy, a remote
+desktop; under `localhost`) or a Unix socket (an SSH ControlMaster's,
+what `services` names); on macOS and Windows, under `external`,
+broadcasts and multicasts, which this computer's own UDP servers hear
+where they listen on every address; on macOS, services not listed, and
+under `external` the resolver, which a program can have ask a server
+here by DNS over HTTPS, and under `localhost` fe80::1, which Seatbelt
+takes for this computer and may be another on its LAN; on Linux a
+command that stops the keeper (`kill -STOP`), as it may any process of
+the user's, and then finds an address that this computer gained since;
+and on Windows the system's proxy service, which fetches a proxy script
+from any address a program gives it.
+
+Not sandboxed: Terminal tabs and their Run blocks, commands (`[command
+NAME]`), evals' task commands, grep and glob, the reaper and the engine.
+Gaps: repositories a command creates, services on TCP ports (but as
+`network` says), `writable` folders (shared with your own runs),
+persistence in Bypass (shell startup files, LaunchAgents), on macOS
+where `network` is `full` what starts a program outside the sandbox,
+with the user's files and network (an XPC service in an app a command
+made, or Xcode's `simctl spawn`), and hard links made before the sandbox
+(an install that links files from a shared cache, as uv and pnpm do on
+Linux and Windows, links them into the workspace).
 
 Programs write none of the user's tools' caches, which the user's own
 builds trust (uv, ccache, Go, Cargo and npm check no cached entry
@@ -612,33 +685,35 @@ Under bwrap, a stop in a run's first few milliseconds waits for the
 kill at the end of `stop_grace`.
 
 On Linux, Prospero checks bubblewrap once per engine (and again when
-`[sandbox] bwrap` changes or a run's sandbox did not start): it must be
-owned by root, in folders only root may write, version 0.5 or later,
-and run a test of itself (an empty /tmp, a hidden file). `bwrap` is
-never looked up on PATH. Each run then starts again inside bwrap, with
-the system read-only, its writable folders bound back, hidden folders
+`[sandbox] bwrap` changes, a run's sandbox did not start, or a
+bubblewrap or `pasta` that it could not use is installed or replaced;
+start Prospero again once a folder's owner is put right): it must be
+owned by root, in folders only root may write, version 0.5 or later, and
+run a test of itself (an empty /tmp, a hidden file). `bwrap` is never
+looked up on PATH. Each run then starts again inside bwrap, with the
+system read-only, its writable folders bound back, hidden folders
 covered by empty read-only ones, and `$XDG_RUNTIME_DIR` and
-`/run/user/UID` (often the same) emptied but for the SSH and GPG agents and the named services. A configuration or
-key file missing inside a writable folder is held as an empty file,
-which stays behind. Processes outside are kept out of reach through
-`/proc` by Landlock's scopes (a kernel of 6.12 or later, which also
-closes abstract unix sockets), else by Landlock's rename rights (5.19
-or later; nested bubblewrap then fails), else by a pid namespace of
-the run's own; before 6.12, X11 and buses on abstract sockets stay
-reachable. If bwrap then fails to start, the command does not run,
-and Prospero checks again. It costs about 15 ms a run. Without a
-working bubblewrap, Landlock applies in place, holding less: denies,
-holes and git's control files inside writable folders are not held
-(a change to git's is reported), sockets
-stay reachable by path, Prospero's own among them and WSL's interop (a program that speaks its
-protocol can still start a Windows program), the names inside
-hidden folders show, files made during a run right beside Prospero's
-state or a key file read denied until the next run, and in Bypass
-only reads are held; before ABI 3 (kernel 6.2) `truncate` by path is
-not held, and past 4096 rules a run is refused. Install bubblewrap
-where you can. Both set no_new_privs, so setuid programs
-fail; `dbus` lets programs reach the session bus, and with it
-`systemd-run --user`, which starts programs outside the sandbox.
+`/run/user/UID` (often the same) emptied but for the SSH and GPG agents
+and the named services. A configuration or key file missing inside a
+writable folder is held as an empty file, which stays behind. Processes
+outside are kept out of reach through `/proc` by Landlock's scopes (a
+kernel of 6.12 or later, which also closes abstract unix sockets), else
+by Landlock's rename rights (5.19 or later; nested bubblewrap then
+fails), else by a pid namespace of the run's own; before 6.12, X11 and
+buses on abstract sockets stay reachable. If bwrap then fails to start,
+the command does not run, and Prospero checks again. It costs about 15
+ms a run. Without a working bubblewrap, Landlock applies in place,
+holding less: denies, holes and git's control files inside writable
+folders are not held (a change to git's is reported), sockets stay
+reachable by path, Prospero's own among them and WSL's interop (a
+program that speaks its protocol can still start a Windows program), the
+names inside hidden folders show, files made during a run right beside
+Prospero's state or a key file read denied until the next run, and in
+Bypass only reads are held; before ABI 3 (kernel 6.2) `truncate` by path
+is not held, and past 4096 rules a run is refused. Install bubblewrap
+where you can. Both set no_new_privs, so setuid programs fail; `dbus`
+lets programs reach the session bus, and with it `systemd-run --user`,
+which starts programs outside the sandbox.
 
 On Windows each command runs in a BaseContainer of its own, a fresh
 AppContainer that reads each fixed drive (network and removable drives

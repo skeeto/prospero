@@ -4075,8 +4075,9 @@ static void shellitems(Gui *g, Arena a, GuiSession *s, b32 opened)
         if (amber) {
             tip = concat(&a, concat(&a, concat(&a, "Its commands run unsandboxed: ",
                                                sh->unboxed), ".\n"), tip);
-        } else if (sh->ok && sh->nonet) {
-            tip = concat(&a, "Its commands have no network.\n", tip);
+        } else if (sh->ok && sh->net) {
+            tip = concat(&a, concat(&a, concat(&a, "Its commands have ", sbnetleft(sh->net)),
+                                    ".\n"), tip);
         }
         if (tip.len) {
             itemtip("%s", cstr0(&a, tip));
@@ -16093,7 +16094,7 @@ static void drawperms(Gui *g)
         ImGui::PopStyleColor();
     };
     if (p->refused.len) {
-        // No network, which nothing here can hold them to
+        // Its limited network, which nothing here can hold them to
         Str who = p->shell.len ? concat(&a, concat(&a, "Commands in ", p->shell), " are ")
                                : Str("Commands are ");
         amber(concat(&a, concat(&a, concat(&a, who, "refused: "), p->refused), "."));
@@ -16126,22 +16127,32 @@ static void drawperms(Gui *g)
                              "stay reachable. ",
                          p->sbwhy));
         } else if (p->sandbox == "basecontainer") {
-            amber(p->nonet
-                  ? Str("BaseContainer leaves three of Windows Error Reporting's folders "
-                        "writable. Git Bash, other MSYS2 and Cygwin shells, and WSL "
-                        "cannot run in it, so with no network they are refused.")
-                  : Str("BaseContainer leaves local services reachable (a local sshd among "
-                        "them), and three of Windows Error Reporting's folders writable. "
-                        "Git Bash, other MSYS2 and Cygwin shells, and WSL run unsandboxed "
-                        "under [sandbox] mode = auto, and are refused under required."));
+            Str here = p->net & SBNET_EXTERNAL
+                     ? Str{} : Str("local services reachable (a local sshd among them), and ");
+            Str left = concat(&a, concat(&a, "BaseContainer leaves ", here),
+                              "three of Windows Error Reporting's folders writable. Git "
+                              "Bash, other MSYS2 and Cygwin shells, and WSL ");
+            amber(concat(&a, left, p->net
+                  ? Str("cannot run in it, so with their network limited they are refused.")
+                  : Str("run unsandboxed under [sandbox] mode = auto, and are refused "
+                        "under required.")));
         } else if (p->sbwhy.len) {
             // bwrap on an older kernel: what it leaves open
             amber(p->sbwhy);
         }
-        if (p->nonet) {
-            ImGui::TextDisabled("They have no network (network = none): not this "
-                                "computer's own servers either. Web tools, MCP servers "
-                                "and your commands ([command]) keep theirs.");
+        if (p->net) {
+            Str left = p->net==SBNET_NONE
+                     ? Str("no network (network = none): not this computer's own servers "
+                           "either")
+                     : concat(&a, concat(&a, concat(&a, sbnetleft(p->net), " (network = "),
+                                             sbnetnames[p->net]), ")");
+            ImGui::TextDisabled("They have %.*s. Web tools, MCP servers and your commands "
+                                "([command]) keep the whole network.",
+                                (int)left.len, (char *)left.data);
+            if (p->netwhy.len) {
+                ImGui::TextDisabled("That is by %.*s.", (int)p->netwhy.len,
+                                    (char *)p->netwhy.data);
+            }
         }
     } else if (p->sbmode == "required") {
         amber(concat(&a, concat(&a, "Commands are refused: [sandbox] mode = required, "
@@ -16160,9 +16171,13 @@ static void drawperms(Gui *g)
         ImGui::TextDisabled("%.*s", (int)line.len, (char *)line.data);
     }
     if (p->netfrom.len) {
-        Str line = concat(&a, concat(&a, "[sandbox] network = none comes from ", p->netfrom),
-                          ", which relays this host's models: its own configuration "
-                          "sets none, and one it sets takes its place.");
+        // From two computers, maybe: "alpha (external) and beta (localhost)"
+        Str line = concat(&a, concat(&a, concat(&a, "[sandbox] network = ",
+                                                sbnetnames[p->netall]),
+                                     concat(&a, " comes with this host's models, from ",
+                                            p->netfrom)),
+                          ": its own configuration sets none, and one it sets takes "
+                          "its place.");
         ImGui::TextDisabled("%.*s", (int)line.len, (char *)line.data);
     }
     if (v && v->bypass) {

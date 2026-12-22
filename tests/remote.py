@@ -4351,7 +4351,8 @@ def relay_sandbox(t):
 def relay_network(t):
     """A thin host with no [sandbox] network of its own gives its commands
     none if a computer connected offers none, naming it, with a config
-    record; a session's keep it once that computer goes; the host's own
+    record; and if two deny half of it each, external and localhost, both
+    named; a session's keep it once that computer goes; the host's own
     takes the place of any relayed."""
     thinconfig(t)
     model = t.model("remote_tool")
@@ -4381,6 +4382,30 @@ def relay_network(t):
                 f"none: {got}")
         t.check(len([x for x in c.all() if x.get("ev") == "config"]) > configs,
                 "a config record for the network alone")
+        give(network="external")
+        b = Client(t)
+        b.attach(env=env)
+        b.call("hello")
+        r = b.call("relay.offer", offer=offer(t, model, machine="otherbox", sandbox="auto",
+                                              network="localhost"))
+        t.check(r.get("ok") == 1, f"another's relay.offer: {r}")
+        both = ("testbox (external) and otherbox (localhost)",
+                "otherbox (localhost) and testbox (external)")
+        got = shells()
+        t.check(got and all(x.get("network") == "none" and x["sandbox"].get("netfrom") in both
+                            for x in got), f"half each: {got}")
+        r = b.call("relay.offer", offer=offer(t, model, machine="otherbox", sandbox="auto",
+                                              network="external"))
+        got = shells()
+        t.check(got[0]["sandbox"].get("netfrom") == "otherbox", f"the latest of two alike: {got[0]}")
+        b.stream.disconnect()
+        end = time.monotonic() + 10
+        while time.monotonic() < end and shells()[0]["sandbox"].get("netfrom") != "testbox":
+            time.sleep(0.1)
+        got = shells()
+        t.check(got[0].get("network") == "external" and
+                got[0]["sandbox"].get("netfrom") == "testbox", f"one gone: {got[0]}")
+        give(network="none")
         sid = c.call("new", cwd=t.work, prompt="go")["sid"]
         c.stream.wait(lambda r: r.get("ev") == "turn.end" and r.get("sid") == sid,
                       timeout=40, what="turn.end")

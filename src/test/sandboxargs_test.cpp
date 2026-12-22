@@ -27,11 +27,14 @@ static void test_sandboxargs(Test *t)
         Str nonet[] = {"prospero", "--sandbox", "--guard", "g", "--network", "none", "--",
                        "sh"};
         r = sandboxargs(a, nonet, countof(nonet), 1);
-        expect(t, "sandbox args no network", istr(a, r.ok && r.nonet && r.rest==7), "1");
+        expect(t, "sandbox args no network", istr(a, r.ok && r.net==SBNET_NONE && r.rest==7), "1");
         nonet[5] = "full";
         r = sandboxargs(a, nonet, countof(nonet), 1);
-        expect(t, "sandbox args network", istr(a, r.ok && !r.nonet), "1");
-        nonet[5] = "localhost";  // a later version's: refused, never full
+        expect(t, "sandbox args network", istr(a, r.ok && r.net==SBNET_FULL), "1");
+        nonet[5] = "localhost";
+        r = sandboxargs(a, nonet, countof(nonet), 1);
+        expect(t, "sandbox args localhost", istr(a, r.ok && r.net==SBNET_LOCALHOST), "1");
+        nonet[5] = "lan";  // a later version's: refused, never full
         expect(t, "sandbox args odd network",
                istr(a, sandboxargs(a, nonet, countof(nonet), 1).ok), "0");
 
@@ -50,6 +53,19 @@ static void test_sandboxargs(Test *t)
                            "g", "--", "sh"};
         expect(t, "sandbox args confined state",
                istr(a, sandboxargs(a, confstate, countof(confstate), 1).ok), "0");
+        Str nfalone[] = {"prospero", "--sandbox", "--net-fd", "8", "--guard", "g", "--", "sh"};
+        expect(t, "sandbox args net-fd alone",
+               sandboxargs(a, nfalone, countof(nfalone), 1).err, "--net-fd goes with --confined");
+        Str nflow[] = {"prospero", "--sandbox", "--confined", "--net-fd", "2", "--guard",
+                       "g", "--", "sh"};
+        expect(t, "sandbox args net-fd stdio",
+               sandboxargs(a, nflow, countof(nflow), 1).err,
+               "--net-fd needs a descriptor past stdio");
+        Str nfok[] = {"prospero", "--sandbox", "--confined", "--state-fd", "7", "--net-fd", "8",
+                      "--network", "localhost", "--guard", "g", "--", "sh"};
+        SandboxArgs nf = sandboxargs(a, nfok, countof(nfok), 1);
+        expect(t, "sandbox args net-fd", istr(a, nf.ok && nf.netfd==8 && nf.statefd==7 &&
+               nf.net==SBNET_LOCALHOST), "1");
         Str fdlow[] = {"prospero", "--sandbox", "--confined", "--state-fd", "1", "--guard",
                        "g", "--", "sh"};
         expect(t, "sandbox args state-fd stdio",

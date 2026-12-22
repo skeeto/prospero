@@ -33,11 +33,30 @@ struct SandboxProbe {
     i32 backend;
     Str detail;
     Str why;
-    b32 root;    // Linux: Prospero runs as root, whom network = none cannot
-                 // hold: bwrap leaves it its capabilities, and root's
+    b32 root;    // Linux: Prospero runs as root, whom no limit on the network
+                 // holds: bwrap leaves it its capabilities, and root's
                  // sockets reach services that start programs outside
     Str rundir;  // Linux: /run/user/UID, there or not
+    b32 setuid;  // Linux: bwrap runs as root, so the network it gives a run
+                 // is root's, and nothing can be brought into it
+    Str pasta;   // Linux: passt's pasta, its path, which external takes
+                 // (netkeep.cpp), or empty with why not in nopasta
+    Str nopasta;
+    Slice<Str> lacks;  // Linux: the programs it would use and could not, by
+                       // path: once one changes, it is worth asking again
 };
+
+// The networks (SBNET_*) a sandbox cannot hold commands to, a bit each,
+// 1<<SBNET_*: those are refused, never run with more.
+static i32 sandboxunheld(SandboxProbe *p)
+{
+    if (p->backend==SANDBOX_OFF || p->backend==SANDBOX_LANDLOCK || p->root) {
+        return 1<<SBNET_EXTERNAL | 1<<SBNET_LOCALHOST | 1<<SBNET_NONE;
+    } else if (p->setuid) {
+        return 1<<SBNET_EXTERNAL | 1<<SBNET_LOCALHOST;
+    }
+    return p->backend==SANDBOX_BWRAP && !p->pasta.len ? 1<<SBNET_EXTERNAL : 0;
+}
 
 enum : i32 {
     SBR_ALLOW,
@@ -61,7 +80,7 @@ struct SandboxPlan {
     Slice<SandboxRule>   writes;   // in order: the last match decides
     Slice<SandboxRule>   reads;
     Slice<SbGuardPath> sockets;  // hidden services
-    i32                  net;      // SBNET_*
+    i32                  net;      // SBNET_*: what is denied, a bit each
     Slice<SbGuardPath> gitkeep;  // git's control files, as the guard has them
     Slice<Str>           pins;     // writable folders that hold protected
                                    //   paths, which must not move
@@ -350,16 +369,15 @@ static SandboxPlan sandboxplan(Arena *a, SbGuard *bg, i32 platform)
         sbrule(&w, bg->keys[i], 0, SBR_DENY, 3);
         sbrule(&r, bg->keys[i], 0, SBR_DENY, 3);
     }
-    p.net     = bg->net;
-    p.sockets = bg->sockets;
-    if (p.net == SBNET_NONE) {
-        p.sockets = {};
-        for (iz i = 0; i < bg->sockets.len; i++) {
-            p.sockets = push(a, p.sockets, bg->sockets[i]);
-        }
-        for (iz i = 0; i < bg->netsockets.len; i++) {
-            p.sockets = push(a, p.sockets, bg->netsockets[i]);
-        }
+    p.net = bg->net;
+    for (iz i = 0; i < bg->sockets.len; i++) {
+        p.sockets = push(a, p.sockets, bg->sockets[i]);
+    }
+    for (iz i = 0; p.net && i < bg->netsockets.len; i++) {
+        p.sockets = push(a, p.sockets, bg->netsockets[i]);
+    }
+    for (iz i = 0; p.net&SBNET_LOCALHOST && i < bg->namesockets.len; i++) {
+        p.sockets = push(a, p.sockets, bg->namesockets[i]);
     }
     for (iz i = 0; i < p.sockets.len; i++) {
         SbGuardPath *s = &p.sockets[i];
@@ -971,26 +989,110 @@ static b32 sbrules(Buf *b, Arena scratch, Slice<SandboxRule> rs, Str ops, b32 sk
     return 1;
 }
 
-// What a run with no network is refused (macOS): every IP socket, and
-// the system's services that would use the network for it, as they are
-// outside its sandbox: names (mDNSResponder's socket and dnssd), URL
-// sessions, proxy scripts, certificate checks, which fetch the URLs in a
-// certificate, and WebKit's network process. Not every service there
-// is. Its own Unix sockets stay.
-static Str const sbnonet =
-    "(deny network* (local ip) (remote ip))\n"
-    "(deny network-outbound (remote unix-socket\n"
-    "  (path-literal \"/private/var/run/mDNSResponder\")))\n"
+// This computer's servers that go beyond it for whoever asks, by their
+// ports, which a run left localhost alone does not reach: ssh, mail,
+// names, printing.
+static i32 const sbbeyond[] = {22, 25, 53, 631};
+
+// Those, and the plan's own hidden ports.
+static Slice<i32> sbportshut(Arena *a, SandboxPlan *p)
+{
+    Slice<i32> r = {};
+    for (iz i = 0; i < countof(sbbeyond); i++) {
+        r = push(a, r, sbbeyond[i]);
+    }
+    for (iz i = 0; i < p->sockets.len; i++) {
+        Int port = p->sockets[i].kind==GUARDP_TCP ? parseint(p->sockets[i].path) : Int{};
+        if (port.ok && port.val>0 && port.val<65536) {
+            r = push(a, r, (i32)port.val);
+        }
+    }
+    return r;
+}
+
+// A limited network's rules (macOS). Seatbelt names no address but
+// "localhost", any of this computer's, those on its LAN too, and "*".
+// (It takes fe80::1 for localhost on every interface, where that may be
+// another computer's: a gap.) Its own Unix sockets stay in each.
+//
+// With localhost, a socket's rule goes by the far address where it
+// sends: one not bound yet has a local address that counts as localhost,
+// so that allowing it all by that would open everything. A server on
+// every address (0.0.0.0) answers the LAN too: no rule keeps that out
+// that still lets it listen.
+//
+// With external, IPv6 goes as a whole: an IPv4 address as IPv6
+// (::ffff:0.0.0.0) is one, not localhost, and leads here. And in "ip4"
+// and "ip6", never "ip" beside them: a profile with (remote ip
+// "localhost:*") and any ip6 rule lets 127.0.0.1 through.
+static Str const sbnoip =
+    "(deny network* (local ip) (remote ip))\n";
+static Str const sbhereip =
+    "(allow network-outbound (remote ip \"localhost:*\"))\n"
+    "(allow network-bind (local ip \"localhost:*\"))\n"
+    "(allow network-inbound (local ip \"localhost:*\"))\n";
+static Str const sboutip =
+    "(deny network* (remote ip4 \"localhost:*\") (remote ip6 \"*:*\"))\n";
+
+// What would use the network for a run, as it is outside its sandbox.
+// First what starts programs there: launchd, the XPC services of any app
+// or framework a program brings, under any name, so that none is let
+// through by its own, not Metal's compiler; smd and its kin, an app's
+// agents; pkd, its extensions; and Xcode's simulators. Then services for
+// URL sessions, proxy scripts and directories (opendirectoryd asks any
+// server it is given, by its address; users and groups are another name
+// of its), WebKit's network process being an XPC service; and the
+// kernel's own SMB client, which connects where its device is told. And
+// but for external, those for names (mDNSResponder's socket and dnssd),
+// and for certificates, which fetch the URLs in one, and which https
+// needs: both go beyond this computer, unless a program gives
+// mDNSResponder a server here to ask by https. Not every service there is.
+static Str const sbfetchers =
     "(deny mach-lookup\n"
-    "  (global-name \"com.apple.dnssd.service\")\n"
+    "  (xpc-service-name-regex #\".\")\n"
+    "  (global-name \"com.apple.xpc.smd\")\n"
+    "  (global-name \"com.apple.xpc.loginitemregisterd\")\n"
+    "  (global-name \"com.apple.pluginkit.pkd\")\n"
+    "  (global-name-regex #\"^com\\.apple\\.CoreSimulator\\.\")\n"
     "  (global-name \"com.apple.nsurlsessiond\")\n"
     "  (global-name \"com.apple.nsurlsessiond-launchondemand\")\n"
     "  (global-name \"com.apple.cfnetwork.cfnetworkagent\")\n"
     "  (global-name \"com.apple.networkserviceproxy\")\n"
+    "  (global-name \"com.apple.system.opendirectoryd.api\"))\n"
+    "(deny file-read-data file-write-data file-ioctl (regex #\"^/dev/nsmb\"))\n";
+static Str const sbnames =
+    "(deny network-outbound (remote unix-socket\n"
+    "  (path-literal \"/private/var/run/mDNSResponder\")))\n"
+    "(deny mach-lookup\n"
+    "  (global-name \"com.apple.dnssd.service\")\n"
     "  (global-name \"com.apple.trustd\")\n"
     "  (global-name \"com.apple.trustd.agent\")\n"
-    "  (global-name \"com.apple.ocspd\")\n"
-    "  (xpc-service-name \"com.apple.WebKit.Networking\"))\n";
+    "  (global-name \"com.apple.ocspd\"))\n";
+
+static void sbnetrules(Buf *b, i32 net)
+{
+    if (!net) {
+        return;
+    } else if (net == SBNET_EXTERNAL) {
+        print(b, sboutip);
+    } else {
+        print(b, sbnoip);
+    }
+    if (net == SBNET_LOCALHOST) {
+        print(b, sbhereip);
+        print(b, "(deny network-outbound");
+        for (iz i = 0; i < countof(sbbeyond); i++) {
+            print(b, " (remote ip \"localhost:");
+            print(b, (i64)sbbeyond[i]);
+            print(b, "\")");
+        }
+        print(b, ")\n");
+    }
+    print(b, sbfetchers);
+    if (net & SBNET_LOCALHOST) {
+        print(b, sbnames);
+    }
+}
 
 // The profile, or null with why in *err.
 static Str sandboxsbpl(Arena *a, SandboxPlan *p, Slice<Str> firmlinks, Str *err)
@@ -1015,14 +1117,18 @@ static Str sandboxsbpl(Arena *a, SandboxPlan *p, Slice<Str> firmlinks, Str *err)
         return {};
     }
 
+    // Before the hidden services, which localhost's rules would open
+    sbnetrules(&b, p->net);
+
     // Hidden services: a socket by its path, as connect resolves it, a
     // name pattern in a folder, a port on localhost
     b32 any = 0;
     for (iz i = 0; i < p->sockets.len; i++) {
         SbGuardPath *s = &p->sockets[i];
         if (s->kind == GUARDP_TCP) {
+            // One denied localhost has no port of it to hide (sboutip)
             Int port = parseint(s->path);
-            if (port.ok && port.val>0 && port.val<65536) {
+            if (!(p->net & SBNET_EXTERNAL) && port.ok && port.val>0 && port.val<65536) {
                 if (!any) {
                     print(&b, "(deny network-outbound");
                     any = 1;
@@ -1107,10 +1213,6 @@ static Str sandboxsbpl(Arena *a, SandboxPlan *p, Slice<Str> firmlinks, Str *err)
             }
         }
         print(&b, "\")))\n");
-    }
-
-    if (p->net == SBNET_NONE) {
-        print(&b, sbnonet);
     }
 
     // Everything outside the files: other apps, launchd, mounts, other
@@ -1303,24 +1405,16 @@ static Slice<Str> sandboxbwrap(Arena *a, Os *os, SandboxPlan *p, b32 pidns, Slic
         arg("/proc");
         arg("/proc");
     }
-    if (p->net == SBNET_NONE) {
+    if (p->net) {
         // A namespace with a loopback of its own and nothing else, which
-        // abstract sockets outside are not in either
+        // abstract sockets outside are not in either. What a run is left
+        // of the network, the host brings in (netkeep.cpp)
         arg("--unshare-net");
     }
 
     Slice<Str> remount = {};
     for (iz i = 0; i < ps.len; i++) {
         SbPoint *q = &ps[i];
-        if (within("/dev", q->path, 0) || within("/proc", q->path, 0)) {
-            q->state = SBM_RW;
-            continue;  // as the base left them
-        }
-        Stat st     = os_stat(os, *a, q->path);
-        b32  exists = st.type != STAT_MISSING;
-        b32  isdir  = exists ? st.type==STAT_DIR : q->dir;
-        q->state = q->forced>=0 ? q->forced : sbmstate(p, *a, q->path, isdir);
-
         i32 parent = base;
         for (iz j = i-1; j >= 0; j--) {
             if (within(ps[j].path, q->path, 0)) {
@@ -1328,6 +1422,15 @@ static Slice<Str> sandboxbwrap(Arena *a, Os *os, SandboxPlan *p, b32 pidns, Slic
                 break;
             }
         }
+        if ((within("/dev", q->path, 0) || within("/proc", q->path, 0)) &&
+            q->forced!=SBM_HIDE && parent!=SBM_HIDE) {
+            q->state = SBM_RW;
+            continue;  // as the base left them, but for what is hidden
+        }
+        Stat st     = os_stat(os, *a, q->path);
+        b32  exists = st.type != STAT_MISSING;
+        b32  isdir  = exists ? st.type==STAT_DIR : q->dir;
+        q->state = q->forced>=0 ? q->forced : sbmstate(p, *a, q->path, isdir);
         if (q->state==parent && !q->pin && !q->rundir) {
             continue;
         }
@@ -1531,8 +1634,8 @@ static SandboxLandlock sandboxlandlock(Arena *a, Os *os, SandboxPlan *p, i32 abi
         return ll;
     } else if (p->net != SBNET_FULL) {
         // It holds TCP ports alone, and no socket by its path: the
-        // engine refuses the command before this (shellnonet)
-        ll.err = "Landlock cannot hold a command to no network";
+        // engine refuses the command before this (shellunheld)
+        ll.err = "Landlock cannot limit a command's network";
         return ll;
     }
     b32 bypass = p->mode == GUARD_BYPASS;
@@ -1628,7 +1731,7 @@ struct PsecPolicy {
     Slice<Str> listed;  // fs_enumerate: names and attributes, no contents
     Slice<Str> pins;
     Str        caps;    // the capabilities, comma-separated
-    b32        egress;  // outbound connections allowed
+    b32        egress;  // connections beyond this computer allowed
 };
 
 // A plan's path ("C:/x", "//h/s/x") as PSEC takes it: backslashes, and
@@ -1648,7 +1751,17 @@ static Str psecpath(Arena *a, Str p)
     return finish(&b);
 }
 
-static Str const psecnetcaps = "internetClient,privateNetworkClientServer,networkLoopback";
+// The capabilities for each network (SBNET_*), and none for none. Of
+// localhost, the loopback alone, both ways: with either of the others
+// names would resolve, though nothing beyond answered. Of external, the
+// two without it: this computer's own servers time out, by its LAN
+// address too, and a run reaches those of its own.
+static Str const psecnetcaps[] = {
+    "internetClient,privateNetworkClientServer,networkLoopback",
+    "internetClient,privateNetworkClientServer",
+    "networkLoopback",
+    "",
+};
 
 // The outermost missing folder above path, missing too, else path.
 static Str psecmissing(Arena *a, Os *os, Str path, b32 win)
@@ -1788,8 +1901,8 @@ static PsecPolicy sandboxpsec(Arena *a, Os *os, SandboxPlan *p, Slice<Str> drive
     for (iz i = 0; i < p->pins.len; i++) {
         r.pins = push(a, r.pins, psecpath(a, p->pins[i]));
     }
-    r.egress = p->net == SBNET_FULL;
-    r.caps   = r.egress ? psecnetcaps : Str{};
+    r.egress = !(p->net & SBNET_LOCALHOST);
+    r.caps   = psecnetcaps[p->net & 3];
     return r;
 }
 

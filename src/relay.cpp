@@ -758,25 +758,53 @@ static i32 relaysbrank(Engine *e, Str *machine)
     return best ? best->sbrank : 0;
 }
 
-// Likewise the [sandbox] network they offer: none if any does.
-static i32 relaysbnet(Engine *e, Str *machine)
+// The latest of those computers whose own [sandbox] network denies all
+// of net, else one that may be gone since (hadby), whose is had, if that
+// does. is gets what it has, or full if none does.
+static Str relaynetby(Engine *e, i32 had, Str hadby, i32 net, i32 *is)
 {
     RelayPeer *best = 0;
     for (RelayPeer *p = e->relay ? e->relay->peers : 0; p; p = p->next) {
-        if (!p->gone && p->sbnet!=SBNET_FULL && (!best || p->seq>best->seq)) {
+        if (!p->gone && (p->sbnet&net)==net && (!best || p->seq>best->seq)) {
             best = p;
         }
     }
-    if (machine) {
-        *machine = best ? best->machine : Str{};
+    *is = best ? best->sbnet : (had&net)==net ? had : (i32)SBNET_FULL;
+    return best ? best->machine : *is ? hadby : Str{};
+}
+
+// All that the networks of those computers deny, with that of one gone
+// since. who, in a, gets the one it comes from, or if it takes two, both,
+// each with its own.
+static i32 relaysbnet(Engine *e, i32 had, Str hadby, Arena *a, Str *who)
+{
+    i32 r = had;
+    for (RelayPeer *p = e->relay ? e->relay->peers : 0; p; p = p->next) {
+        r |= p->gone ? 0 : p->sbnet;
     }
-    return best ? best->sbnet : (i32)SBNET_FULL;
+    if (!who || !r) {
+        return r;
+    }
+    i32 is = 0;
+    *who = relaynetby(e, had, hadby, r, &is);
+    if (is != r) {
+        Buf b(a, 128);
+        for (i32 bit = SBNET_EXTERNAL; bit <= SBNET_LOCALHOST; bit++) {
+            print(&b, bit==SBNET_EXTERNAL ? Str{} : Str(" and "));
+            print(&b, relaynetby(e, had, hadby, bit, &is));
+            print(&b, " (");
+            print(&b, sbnetnames[is]);
+            print(&b, ")");
+        }
+        *who = finish(&b);
+    }
+    return r;
 }
 
 // What of the relayed sandbox was last told, as sbrelayed keeps it.
 static i32 relaysbnow(Engine *e)
 {
-    return relaysbrank(e, 0) + 4*relaysbnet(e, 0);
+    return relaysbrank(e, 0) + 4*relaysbnet(e, 0, {}, 0, 0);
 }
 
 // Tell the window of a change to the relayed [sandbox] mode, which its

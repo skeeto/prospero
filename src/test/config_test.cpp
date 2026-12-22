@@ -152,7 +152,8 @@ static void testcfgschema(Test *t)
         {"sandbox", "services", "docker, windows", CFG_OK, 0},
         {"sandbox", "services", "windows wsl", CFG_ODD, 0},
         {"sandbox", "network", "none", CFG_OK, 0},
-        {"sandbox", "network", "localhost", CFG_ODD, 0},
+        {"sandbox", "network", "localhost", CFG_OK, 0},
+        {"sandbox", "network", "local", CFG_ODD, 0},
         {"shell", "network", "full", CFG_OK, 0},
     };
     for (iz i = 0; i < countof(judge); i++) {

@@ -94,6 +94,7 @@ static void test_sandbox(Test *t)
     bg.sockets     = push(a, bg.sockets, SbGuardPath{"22", GUARDP_TCP});
     bg.sockets     = push(a, bg.sockets, SbGuardPath{"/tmp/prospero-501-", GUARDP_PREFIX});
     bg.netsockets  = push(a, bg.netsockets, SbGuardPath{"/run/resolve", GUARDP_FILE});
+    bg.namesockets = push(a, bg.namesockets, SbGuardPath{"/run/names", GUARDP_FILE});
     bg.peers       = "/tmp/p";
 
     // The guard file carries the sandbox's fields
@@ -240,37 +241,99 @@ static void test_sandbox(Test *t)
         expect(t, "sbpl git after workspace", istr(a, allow && deny>allow), "1");
     }
 
-    // No network: the run's, never from the file its session shares
+    // A limited network: the run's, never from the file its session shares
     {
         SbGuard mg   = bg;
         mg.net       = SBNET_NONE;
         SbGuard back = sbguarddecode(a, sbguardencode(a, &mg));
         expect(t, "sandbox guard network", istr(a, back.ok && back.net==SBNET_FULL &&
-               back.netsockets.len==1), "1");
+               back.netsockets.len==1 && back.namesockets.len==1 &&
+               back.namesockets[0].path=="/run/names"), "1");
         expect(t, "sbnetof", istr(a, sbnetof("")==SBNET_FULL && sbnetof(" full ")==SBNET_FULL &&
-               sbnetof("none")==SBNET_NONE && sbnetof("localhost")==SBNET_NONE), "1");
+               sbnetof("none")==SBNET_NONE && sbnetof("localhost")==SBNET_LOCALHOST &&
+               sbnetof("external")==SBNET_EXTERNAL && sbnetof("local")==SBNET_NONE), "1");
 
-        Str ip   = "(deny network* (local ip) (remote ip))\n";
-        Str sock = "(path-literal \"/run/resolve\")";
-        for (i32 none = 0; none < 2; none++) {
-            Str what = none ? Str(" none") : Str(" full");
-            Str is   = none ? Str("1") : Str("0");
-            mg.net = none ? SBNET_NONE : SBNET_FULL;
+        // The profile's rules for each, in their order, "" for none: IP,
+        // then what localhost opens again, and what stays shut of that,
+        // sshd's port last, which the guard hides on its own
+        struct {
+            i32 net;
+            Str ip, open, shut, ssh;
+            Str fetch, names;  // the services' own rules, and sockets
+        } cases[] = {
+            {SBNET_FULL,      "", "", "", "1", "0", "0"},
+            {SBNET_EXTERNAL,  "(deny network* (remote ip4 \"localhost:*\") "
+                              "(remote ip6 \"*:*\"))\n", "", "", "0", "1", "0"},
+            {SBNET_LOCALHOST, "(deny network* (local ip) (remote ip))\n",
+                              "(allow network-outbound (remote ip \"localhost:*\"))\n"
+                              "(allow network-bind (local ip \"localhost:*\"))\n"
+                              "(allow network-inbound (local ip \"localhost:*\"))\n",
+                              "(deny network-outbound (remote ip \"localhost:22\") "
+                              "(remote ip \"localhost:25\") (remote ip \"localhost:53\") "
+                              "(remote ip \"localhost:631\"))\n", "1", "1", "1"},
+            {SBNET_NONE,      "(deny network* (local ip) (remote ip))\n", "", "",
+                              "0", "1", "1"},
+        };
+        for (iz c = 0; c < countof(cases); c++) {
+            Str what = concat(a, " ", sbnetnames[cases[c].net]);
+            mg.net = cases[c].net;
             SandboxPlan p = sandboxplan(a, &mg, 0);
             Str err  = {};
             Str prof = sandboxsbpl(a, &p, {}, &err);
-            expect(t, concat(a, "sbpl network", what), istr(a, sbhas(prof, ip)), is);
-            expect(t, concat(a, "sbpl services", what),
-                   istr(a, sbhas(prof, "(global-name \"com.apple.nsurlsessiond\")")), is);
-            expect(t, concat(a, "sbpl resolver", what), istr(a, sbhas(prof, sock)), is);
-            // Nothing after opens it again
-            b32 seen = 0, again = 0;
-            for (iz i = 0; i < prof.len; i++) {
-                Str at = cuthead(prof, i);
-                seen  |= startswith(at, ip);
-                again |= seen && startswith(at, "(allow network");
+            Str nets[] = {cases[c].ip, cases[c].open, cases[c].shut};
+            iz  at     = 0;
+            b32 order  = 1;
+            for (iz i = 0; i < countof(nets); i++) {
+                iz k   = nets[i].len ? find(cuthead(prof, at), nets[i]) : 0;
+                order &= k >= 0;
+                at    += k<0 ? 0 : k + nets[i].len;
             }
-            expect(t, concat(a, "sbpl network last", what), istr(a, again), "0");
+            expect(t, concat(a, "sbpl network", what), istr(a, order), "1");
+            // Nothing after those opens any of it again, and no other
+            // rule names an address: "ip" beside "ip4" lets localhost
+            // through (sboutip)
+            Str rest = cuthead(prof, at);
+            expect(t, concat(a, "sbpl network last", what),
+                   istr(a, find(rest, "(allow network")<0), "1");
+            iz ips = 0, want = 0;
+            for (iz i = 0; i < prof.len; i++) {
+                ips += startswith(cuthead(prof, i), "(remote ip");
+            }
+            for (iz k = 0; k < countof(nets); k++) {
+                for (iz i = 0; i < nets[k].len; i++) {
+                    want += startswith(cuthead(nets[k], i), "(remote ip");
+                }
+            }
+            expect(t, concat(a, "sbpl addresses", what), istr(a, ips), istr(a, want));
+            expect(t, concat(a, "sbpl sshd", what),
+                   istr(a, sbhas(rest, "(remote tcp \"localhost:22\")")), cases[c].ssh);
+            expect(t, concat(a, "sbpl services", what),
+                   istr(a, sbhas(prof, "(global-name \"com.apple.nsurlsessiond\")")),
+                   cases[c].fetch);
+            expect(t, concat(a, "sbpl directories", what),
+                   istr(a, sbhas(prof, "(global-name \"com.apple.system.opendirectoryd.api\")")),
+                   cases[c].fetch);
+            expect(t, concat(a, "sbpl simulators", what),
+                   istr(a, sbhas(prof, "(global-name-regex #\"^com\\.apple\\.CoreSimulator\\.\")")),
+                   cases[c].fetch);
+            // Under any name: a bundle may give its service one of Apple's
+            expect(t, concat(a, "sbpl XPC services", what),
+                   istr(a, sbhas(prof, "(xpc-service-name-regex #\".\")")), cases[c].fetch);
+            expect(t, concat(a, "sbpl XPC services, none let through", what),
+                   istr(a, sbhas(prof, "(allow mach-lookup")), "0");
+            expect(t, concat(a, "sbpl SMB", what),
+                   istr(a, sbhas(rest, "(deny file-read-data file-write-data file-ioctl "
+                                       "(regex #\"^/dev/nsmb\"))")), cases[c].fetch);
+            expect(t, concat(a, "sbpl service", what),
+                   istr(a, sbhas(prof, "(path-literal \"/run/resolve\")")), cases[c].fetch);
+            expect(t, concat(a, "sbpl resolver", what),
+                   istr(a, sbhas(prof, "(path-literal \"/private/var/run/mDNSResponder\")")),
+                   cases[c].names);
+            expect(t, concat(a, "sbpl certificates", what),
+                   istr(a, sbhas(prof, "(global-name \"com.apple.trustd.agent\")")),
+                   cases[c].names);
+            expect(t, concat(a, "sbpl names", what),
+                   istr(a, sbhas(prof, "(path-literal \"/run/names\")")), cases[c].names);
 
             Slice<Str> gaps = {};
             Slice<Str> args = sandboxbwrap(a, os, &p, 0, &gaps);
@@ -278,11 +341,39 @@ static void test_sandbox(Test *t)
             for (iz i = 0; i < args.len; i++) {
                 unshare |= args[i] == "--unshare-net";
             }
-            expect(t, concat(a, "bwrap network", what), istr(a, unshare), is);
+            expect(t, concat(a, "bwrap network", what), istr(a, unshare),
+                   istr(a, cases[c].net!=SBNET_FULL));
             expect(t, concat(a, "landlock network", what),
                    sandboxlandlock(a, os, &p, 8).err,
-                   none ? Str("Landlock cannot hold a command to no network") : Str{});
+                   cases[c].net ? Str("Landlock cannot limit a command's network") : Str{});
         }
+
+        // A guard that hides no service of its own keeps its list as it was
+        expect(t, "sandbox plan sockets", istr(a, bg.sockets.len), "3");
+
+        // The networks each sandbox cannot hold, a bit each
+        SandboxProbe pr = {};
+        auto unheld = [&](i32 backend, b32 root, Str pasta) {
+            pr.backend = backend;
+            pr.root    = root;
+            pr.pasta   = pasta;
+            Buf b(a, 64);
+            for (i32 i = 1; i < 4; i++) {
+                if (sandboxunheld(&pr)>>i & 1) {
+                    print(&b, sbnetnames[i]);
+                    putbyte(&b, ' ');
+                }
+            }
+            return finish(&b);
+        };
+        Str all = "external localhost none ";
+        expect(t, "sandboxunheld off",       unheld(SANDBOX_OFF, 0, {}), all);
+        expect(t, "sandboxunheld seatbelt",  unheld(SANDBOX_SEATBELT, 0, {}), "");
+        expect(t, "sandboxunheld windows",   unheld(SANDBOX_BASECONTAINER, 0, {}), "");
+        expect(t, "sandboxunheld landlock",  unheld(SANDBOX_LANDLOCK, 0, "/usr/bin/pasta"), all);
+        expect(t, "sandboxunheld bwrap",     unheld(SANDBOX_BWRAP, 0, "/usr/bin/pasta"), "");
+        expect(t, "sandboxunheld no pasta",  unheld(SANDBOX_BWRAP, 0, {}), "external ");
+        expect(t, "sandboxunheld root",      unheld(SANDBOX_BWRAP, 1, "/usr/bin/pasta"), all);
     }
 
     // Paths as Seatbelt matches them, and those it cannot take
@@ -390,6 +481,9 @@ static void test_sandbox(Test *t)
     os_mkdirs(os, *a, "/run/user/501");
     os_mkdirs(os, *a, "/run/user/501/gnupg");
     os_write(os, *a, "/run/user/501/bus", "b");
+    os_write(os, *a, "/dev/host", "d");
+    os_mkdirs(os, *a, "/dev/shm/run");
+    os_mkdirs(os, *a, "/dev/shm/run/agent");
     for (i32 m = 0; m < 3; m++) {
         SbGuard mg = bg;
         mg.mode     = modes[m];
@@ -401,6 +495,12 @@ static void test_sandbox(Test *t)
         // which bwrap could not make under a read-only mount, and would
         // leave behind under a writable one
         mg.sockets  = push(a, mg.sockets, SbGuardPath{"/home/.colima", GUARDP_DIR});
+        // In /dev, which is the system's: a device, one that is not
+        // there, and a runtime folder
+        mg.sockets  = push(a, mg.sockets, SbGuardPath{"/dev/host", GUARDP_FILE});
+        mg.sockets  = push(a, mg.sockets, SbGuardPath{"/dev/not-there", GUARDP_FILE});
+        mg.runtime  = push(a, mg.runtime, SbGuardPath{"/dev/shm/run", GUARDP_RUNDIR});
+        mg.runtime  = push(a, mg.runtime, SbGuardPath{"/dev/shm/run/agent", GUARDP_KEEP});
         // A config include not there yet, in the workspace: held, as an
         // empty file, so no program makes it
         mg.config   = push(a, mg.config, Str("/w/inc.ini"));
@@ -460,6 +560,17 @@ static void test_sandbox(Test *t)
             absent = absent && args[i]!="/home/.colima";
         }
         expect(t, concat(a, name, " missing socket"), istr(a, absent), "1");
+        b32 made = 0;
+        for (iz i = 0; i < args.len; i++) {
+            made |= args[i] == "/dev/not-there";
+        }
+        expect(t, concat(a, name, " missing device"), istr(a, made), "0");
+        expect(t, concat(a, name, " device"), istr(a, em("/dev/host")), istr(a, SBM_HIDE));
+        expect(t, concat(a, name, " other devices"), istr(a, em("/dev/null")), istr(a, SBM_RW));
+        expect(t, concat(a, name, " rundir in /dev"), istr(a, em("/dev/shm/run/bus")),
+               istr(a, SBM_HIDE));
+        expect(t, concat(a, name, " rundir in /dev keeps"), istr(a, em("/dev/shm/run/agent/s")),
+               istr(a, SBM_RW));
         b32 held = 0;
         for (iz i = 2; i < args.len; i++) {
             held |= args[i]=="/w/inc.ini" && args[i-1]=="/dev/null" && args[i-2]=="--ro-bind";
@@ -478,7 +589,7 @@ static void test_sandbox(Test *t)
         for (VFile *f = os->files; f && !bad.len; f = f->next) {
             Str q = f->path;
             if (!f->exists || within("/run/user/501", q, 0) || within("/state/run", q, 0) ||
-                startswith(q, "/tmp/prospero-")) {
+                within("/dev", q, 0) || startswith(q, "/tmp/prospero-")) {
                 continue;
             }
             i32 want = sbmstate(&p, *a, q, f->isdir);
@@ -517,7 +628,7 @@ static void test_sandbox(Test *t)
         for (VFile *f = os->files; f && !lbad.len; f = f->next) {
             Str q = f->path;
             if (!f->exists || within("/run/user/501", q, 0) || startswith(q, "/tmp/prospero-") ||
-                within("/proc", q, 0)) {
+                within("/dev", q, 0) || within("/proc", q, 0)) {
                 continue;
             }
             u64 r = rights(q, !f->isdir);
@@ -664,12 +775,19 @@ static void test_sandbox(Test *t)
             expect(t, concat(a, "sandbox psec ", mnames2[m]), psecprofile(a, &pol), want[m]);
         }
 
-        {
+        Str const nets[] = {
+            "caps internetClient,privateNetworkClientServer,networkLoopback\negress allow\n",
+            "caps internetClient,privateNetworkClientServer\negress allow\n",
+            "caps networkLoopback\negress deny\n",
+            "caps \negress deny\n",
+        };
+        for (i32 n = 0; n < countof(nets); n++) {
             SbGuard mg = wb;
-            mg.net = SBNET_NONE;
+            mg.net = n;
             SandboxPlan p   = sandboxplan(a, &mg, 0);
             PsecPolicy  pol = sandboxpsec(a, os, &p, {drives, countof(drives)});
-            expect(t, "sandbox psec no network", istr(a, !pol.caps.len && !pol.egress), "1");
+            expect(t, concat(a, "sandbox psec network ", sbnetnames[n]),
+                   istr(a, endswith(psecprofile(a, &pol), nets[n])), "1");
         }
 
         // Paths as PSEC takes them: past 247 characters, the extended form
@@ -692,7 +810,7 @@ static void test_sandbox(Test *t)
         gp.rw     = {grw, countof(grw)};
         gp.ro     = {gro, countof(gro)};
         gp.deny   = {gdeny, countof(gdeny)};
-        gp.caps   = psecnetcaps;
+        gp.caps   = psecnetcaps[SBNET_FULL];
         gp.egress = 1;
         static u8 const gold[] =
             "\x20\x00\x00\x00\x50\x53\x45\x43\x16\x00\x2c\x00\x04\x00\x10\x00"

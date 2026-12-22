@@ -10,6 +10,7 @@
 #include "prospero.cpp"
 #include "wide.cpp"
 #include "reap.cpp"
+#include "netns.cpp"
 
 struct VFile {
     VFile *next;
@@ -813,6 +814,7 @@ static Str istr(Arena *a, i64 v)
 #include "test/memreport_test.cpp"
 #include "test/wide_test.cpp"
 #include "test/reap_test.cpp"
+#include "test/netns_test.cpp"
 #include "test/json_test.cpp"
 #include "test/sse_test.cpp"
 #include "test/ini_test.cpp"
@@ -933,6 +935,9 @@ int main()
     test_memreport(&t);
     test_wide(&t);
     test_reap(&t);
+    test_netns(&t);
+    test_netroutes(&t);
+    test_netfilter(&t);
     test_json(&t);
     test_sse(&t);
     test_ini(&t);

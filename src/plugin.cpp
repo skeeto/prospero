@@ -3518,8 +3518,13 @@ static void plugfail(Plugin *p, Str problem)
 // Release the module, and its instance with it.
 static void plugdrop(Plugin *p);
 
-// The record kinds a mask can name, by EV kind.
-static_assert(EV_COUNT <= 64);
+// A record kind's bit in a plugin's mask of them (recmask).
+static_assert(EV_COUNT-1 <= 64);
+
+static u64 recbit(i32 ev)
+{
+    return (u64)1 << (ev-1);  // EV_NONE has none
+}
 
 // The manifest's tool_calls: the tools judged, or every one without;
 // its records: the kinds of record it takes, or the durable ones
@@ -3534,7 +3539,7 @@ static void plugmanifest(Plugin *p, Arena scratch)
     p->toolnames = {};
     p->recmask   = 0;
     for (i32 k = 1; k < EV_COUNT; k++) {
-        p->recmask |= (u64)evinfo[k].durable << k;
+        p->recmask |= evinfo[k].durable ? recbit(k) : 0;
     }
     iz n = swashm_customcount(p->module);
     for (iz i = 0; i < n; i++) {
@@ -3573,7 +3578,7 @@ static void plugmanifestin(Plugin *p, Arena *perm, Arena scratch, Str text)
                 i32 k    = 1;
                 for (; k<EV_COUNT && evinfo[k].name!=name; k++) {}
                 if (k < EV_COUNT) {
-                    p->recmask |= (u64)1 << k;
+                    p->recmask |= recbit(k);
                 } else {
                     pluglogf(p, PLOG_HOST, "its manifest names a record Prospero doesn't "
                                            "have, which it won't get: ", name);
@@ -3830,7 +3835,7 @@ static void plugfetching(Plugin *p, Arena scratch)
     p->alltools = 1;
     p->recmask  = 0;
     for (i32 k = 1; k < EV_COUNT; k++) {
-        p->recmask |= (u64)evinfo[k].durable << k;
+        p->recmask |= evinfo[k].durable ? recbit(k) : 0;
     }
     if (p->conf.manifest.data) {
         plugmanifestin(p, &p->perm, scratch, p->conf.manifest);
@@ -4625,7 +4630,7 @@ static void plugforget(Plugin *p, Str who, i64 serial)
 static b32 plugtakesrec(Plugin *p, i32 ev)
 {
     b32 on = p->state==PLUGIN_ON || p->state==PLUGIN_FETCHING;
-    return on && ev>0 && ev<EV_COUNT && (p->recmask>>ev & 1);
+    return on && ev>0 && ev<EV_COUNT && (p->recmask & recbit(ev));
 }
 
 // Whether it begins its next record: there is one, and no successor is

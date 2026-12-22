@@ -85,7 +85,7 @@ inside `prospero` itself, which confines itself and then execs the
 shell's own argv (`sandboxargv`, through the reaper as any command), so
 the shell keeps the pid the reaper knows:
 
-    prospero --sandbox --guard G [--network full|none] [--state S] [--loader NAME=VALUE]... -- PROG ARG...
+    prospero --sandbox --guard G [--network NET] [--state S] [--loader NAME=VALUE]... -- PROG ARG...
 
 The guard file is the engine's `out/shell.guard`, written for each of
 the agent's runs, foreground and background, and replaced whole each
@@ -170,6 +170,26 @@ in place, which the engine would not know held less. A TERM that
 comes after the outer host blocks it and before bwrap forks stays
 pending in bwrap's own process, so that stop waits for the kill.
 
+A run whose network is limited has `--network NET`, not a field of the
+guard file, which a session's runs share. Seatbelt gets rules for it
+(`sbnetrules`) and PSEC capabilities (`psecnetcaps`). bwrap gets
+`--unshare-net` and a seccomp filter (`sbnetfilterfd`), and what the run
+is left comes from outside (`src/netkeep.cpp`): before the outer host
+becomes bwrap it forks a keeper, which stays in this computer's network.
+The inner host sends it the run's namespace (`--net-fd`, `netask`)
+before its fence, and execs the shell only once the keeper answers
+"ok"; any other answer, or none, is why the run did not start. The
+keeper's own child joins the namespace and only makes sockets there, and
+passes them back. For `localhost` the keeper lists both sides' TCP
+servers (sock_diag) and relays between them. For `external` it starts
+pasta, makes this computer's addresses the run's by routes in its local
+table, as rtnetlink announces new ones too, refuses multicast and
+broadcast by xfrm policies, since a socket bound to an interface sends
+those past every route, and then asks the run's kernel where each would
+go: a run that could still send one out does not start. `src/netns.cpp`
+has the messages and choices, which `test_netns` and `test_netroutes`
+check on every system.
+
 `sandboxlandlock` walks the plan into Landlock rules: a folder whose
 verdict is the same throughout gets one rule; otherwise only READ_DIR
 (names show) and each entry is walked. Writes are taken apart only
@@ -187,7 +207,7 @@ refused.
     $ build/prospero --sandbox-probe
     seatbelt
     $ build/prospero --sandbox-probe        # Linux
-    bwrap /usr/bin/bwrap 0.11.1 fence=scope landlock=8
+    bwrap /usr/bin/bwrap 0.11.1 fence=scope landlock=8 pasta=/usr/bin/pasta
     $ build/prospero --sandbox-profile st/sessions/SID/out/shell.guard
 
 The engine asks `os_sandboxprobe` once, in place (macOS: Seatbelt's
@@ -198,9 +218,11 @@ arguments one per line, or Landlock's rules and the gaps.
 `PROSPERO_TEST_SANDBOX` in the engine's environment steers it for the
 tests: `none` for no sandbox, `fail` for one whose every run fails to
 apply it (the guard's fail flag), `landlock[:ABI]` for Landlock in
-place of bwrap, `bwrap:pidns` for the pid namespace fence, and
-`bwrap:false` for a bwrap that ends before the run starts. Only the
-engine reads it.
+place of bwrap, `bwrap:pidns` for the pid namespace fence,
+`bwrap:false` for a bwrap that ends before the run starts,
+`bwrap:nopasta` for one with no pasta (`bwrap:nopasta:FILE`: until FILE
+is there, as if installed since), and `bwrap:setuid` for one that runs as
+root. Only the engine reads it.
 
 On Windows the sandbox is BaseContainer: processmodel.dll's process
 security environments (PSEC), loaded with `LOAD_LIBRARY_SEARCH_SYSTEM32`

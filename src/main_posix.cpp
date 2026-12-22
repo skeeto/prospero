@@ -47,6 +47,12 @@
 #  include <sys/sysctl.h>  // KERN_PROC_UID
 #endif
 #ifdef __linux__
+#  include <linux/netlink.h>
+#  include <linux/nsfs.h>  // NS_GET_USERNS
+#  include <linux/rtnetlink.h>
+#  include <linux/xfrm.h>
+#  include <netinet/tcp.h> // TCP_NODELAY
+#  include <sched.h>       // setns
 #  include <sys/prctl.h>   // PR_SET_CHILD_SUBREAPER
 #endif
 #if PROSPERO_GUI
@@ -60,6 +66,7 @@
 #endif
 #include "prospero.cpp"
 #include "reap.cpp"
+#include "netns.cpp"
 
 #ifdef __APPLE__
 extern "C" int _NSGetExecutablePath(char *, u32 *);
@@ -501,6 +508,16 @@ static u64 os_random(Os *os)
 
 // Files
 
+static i64 ctimems(struct stat *st)
+{
+    #ifdef __APPLE__
+    struct timespec t = st->st_ctimespec;
+    #else
+    struct timespec t = st->st_ctim;
+    #endif
+    return (i64)t.tv_sec*1000 + t.tv_nsec/1000000;
+}
+
 static i64 mtimems(struct stat *st)
 {
     #ifdef __APPLE__
@@ -761,6 +778,7 @@ static Stat os_stat(Os *, Arena scratch, Str path)
     }
     r.size  = (i64)st.st_size;
     r.mtime = mtimems(&st);
+    r.ctime = ctimems(&st);
     r.type  = S_ISREG(st.st_mode) ? STAT_FILE :
               S_ISDIR(st.st_mode) ? STAT_DIR  :
               STAT_OTHER;
@@ -5448,11 +5466,13 @@ static Str llapply(Arena scratch, u64 handled, u64 scoped, Slice<SandboxLLRule> 
 }
 
 // What the probe found, from the guard's detail: "PATH VERSION
-// fence=KIND landlock=ABI" for bwrap, "landlock=ABI" for Landlock.
+// fence=KIND landlock=ABI pasta=PATH" for bwrap, the last where there is
+// one, "landlock=ABI" for Landlock.
 struct SbDetail {
     Str bwrap;
     Str fence;  // scope, refer or pidns
     i32 abi;
+    Str pasta;
 };
 
 static SbDetail sbdetail(Str d)
@@ -5468,6 +5488,8 @@ static SbDetail sbdetail(Str d)
         } else if (startswith(c.head, "landlock=")) {
             Int n = parseint(cuthead(c.head, 9));
             r.abi = n.ok && n.val>0 && n.val<1000 ? (i32)n.val : 0;
+        } else if (startswith(c.head, "pasta=")) {
+            r.pasta = cuthead(c.head, 6);
         }
     }
     return r;
@@ -5491,54 +5513,46 @@ static Str llfence(Arena scratch, Str fence)
     return "no fence for this kernel";
 }
 
-// The filter of a run with no network, for bwrap to install (--seccomp)
-// on all in it, its own pid 1 too, for good: it refuses request_key,
-// which the kernel answers with a program it starts outside every
-// namespace (/sbin/request-key), and for the type dns_resolver (with
-// keyutils installed) that looks a name up on the host's network. By
-// each architecture's number of it that may run here; a program of any
-// other is killed at its first call. A descriptor that bwrap inherits,
-// else -1.
-static i32 sbnokeysfd()
+// The filter of a run whose network is limited (netfilter), for bwrap to
+// install (--seccomp) on all in it, its own pid 1 too, for good. A
+// descriptor that bwrap inherits, else -1.
+static i32 sbnetfilterfd(Arena scratch)
 {
-    // AUDIT_ARCH_* and request_key's number: linux/audit.h, unistd.h
-    static struct { u32 arch, nr; } const archs[] = {
-        {0xc000003e, 249},  // x86-64, x32 too (its bit is masked)
-        {0x40000003, 287},  // i386
-        {0xc00000b7, 218},  // aarch64
-        {0x40000028, 310},  // arm
-        {0xc0000015, 270},  // ppc64le
-        {0x80000015, 270},  // ppc64
-        {0x00000014, 270},  // ppc
-        {0xc00000f3, 218},  // riscv64
-        {0x80000016, 279},  // s390x
-        {0xc0000102, 218},  // loongarch64
-    };
-    struct Insn { u16 code; u8 jt, jf; u32 k; };  // sock_filter
-    enum : u16 { LDW = 0x20, JEQ = 0x15, AND = 0x54, RET = 0x06 };
-    enum : u32 { ALLOW = 0x7fff0000, ERRNO = 0x00050000, KILL = 0x80000000 };
-    Insn f[1 + 5*countof(archs) + 2];
-    i32  n = 0;
-    f[n++] = {LDW, 0, 0, 4};  // seccomp_data.arch
-    for (iz i = 0; i < countof(archs); i++) {
-        f[n++] = {JEQ, 0, 4, archs[i].arch};
-        f[n++] = {LDW, 0, 0, 0};  // seccomp_data.nr
-        f[n++] = {AND, 0, 0, ~(u32)0x40000000};
-        f[n++] = {JEQ, 0, (u8)(5*(countof(archs)-1-i) + 2), archs[i].nr};
-        f[n++] = {RET, 0, 0, ERRNO | EPERM};
-    }
-    f[n++] = {RET, 0, 0, KILL};
-    f[n++] = {RET, 0, 0, ALLOW};
-    i32 fd = (i32)syscall(SYS_memfd_create, "no-request-key", 0u);
-    if (fd>=0 && (write(fd, f, sizeof(f))!=(ssize_t)sizeof(f) || lseek(fd, 0, SEEK_SET))) {
+    // Which kind of socket a socketcall makes is in memory, that no filter
+    // reads, so it makes none: a 32-bit x86 program's C library makes all
+    // of its by it. (No /dev/vsock says little: the kernel loads vsock as
+    // one asks for it.) But for a system whose own C library does
+    b32 calls = 0;
+    #if defined(__i386__) || defined(__s390x__)
+    calls = 1;
+    #endif
+    Slice<NetInsn> f    = netfilter(&scratch, calls);
+    ssize_t        size = (ssize_t)(f.len*(iz)sizeof(NetInsn));
+    i32            fd   = (i32)syscall(SYS_memfd_create, "network-filter", 0u);
+    if (fd>=0 && (write(fd, f.data, (uz)size)!=size || lseek(fd, 0, SEEK_SET))) {
         close(fd);
         return -1;
     }
     return fd;
 }
 
-// Whether a bwrap may be trusted to confine: it and every folder above
-// it root's, and written by root alone. Never one found on PATH.
+// Whether that filter holds this process: what it lets through that leads
+// around the run's network, or empty.
+static Str sbunfiltered()
+{
+    if (syscall(SYS_request_key, "user", "prospero", "", 0)!=-1 || errno!=EPERM) {
+        return "request_key, which reaches the network, is not refused";
+    } else if (socket(AF_VSOCK, SOCK_STREAM, 0)!=-1 || errno!=EAFNOSUPPORT) {
+        return "vsock, which no network namespace holds, is not refused";
+    } else if (syscall(NETNR_URING, 0u, (void *)0)!=-1 || errno!=EPERM) {
+        return "io_uring, which no filter sees, is not refused";
+    }
+    return {};
+}
+
+// Whether a bwrap may be trusted to confine, or pasta to hold a network:
+// it and every folder above it root's, and written by root alone. Never
+// one found on PATH.
 static Str sbtrusted(Arena scratch, Str real)
 {
     Str at = real;
@@ -5669,6 +5683,7 @@ static SandboxProbe sbprobelinux(Os *os, Arena *a, Str want)
     if (!bwrap.len && !why.len) {
         why = "bubblewrap is not installed (/usr/bin/bwrap)";
     }
+    r.lacks = push(a, r.lacks, want.len ? want : Str("/usr/bin/bwrap"));
 
     Str version = {};
     if (bwrap.len && exe.len) {
@@ -5728,6 +5743,27 @@ static SandboxProbe sbprobelinux(Os *os, Arena *a, Str want)
         }
         if (rc==0 && trim(out)=="ok") {
             r.backend = SANDBOX_BWRAP;
+            // A run's network is joined from outside by whom its user
+            // namespace is of, and this one's bwrap makes none
+            r.setuid = !stat(cstr(&t, bwrap), &st) && st.st_mode&S_ISUID;
+            // Beside the bwrap that is set, or the system's. As bwrap, by
+            // the path it really has, whose folders were looked at
+            Str beside   = want.len ? concat(a, parentdir(want), "/pasta") : Str{};
+            Str pastas[] = {beside, "/usr/bin/pasta"};
+            r.nopasta = "it is not installed (/usr/bin/pasta)";
+            r.lacks   = {};
+            for (iz i = 0; i<countof(pastas) && !r.pasta.len; i++) {
+                Str real = pastas[i].len ? os_realpath(os, a, pastas[i]) : Str{};
+                Str bad  = real.len ? sbtrusted(*a, real) : Str{};
+                if (bad.len) {
+                    r.nopasta = concat(a, concat(a, pastas[i], " is "), bad);
+                } else if (real.len) {
+                    r.pasta = real;
+                }
+                r.lacks = pastas[i].len ? push(a, r.lacks, pastas[i]) : r.lacks;
+            }
+            r.lacks = r.pasta.len ? Slice<Str>{} : r.lacks;
+            r.lacks = r.setuid ? push(a, r.lacks, bwrap) : r.lacks;
             Buf b(a, 128);
             print(&b, bwrap);
             putbyte(&b, ' ');
@@ -5736,6 +5772,10 @@ static SandboxProbe sbprobelinux(Os *os, Arena *a, Str want)
             print(&b, fence);
             print(&b, " landlock=");
             print(&b, (i64)abi);
+            if (r.pasta.len) {
+                print(&b, " pasta=");
+                print(&b, r.pasta);
+            }
             r.detail = finish(&b);
             return r;
         }
@@ -5756,6 +5796,8 @@ static SandboxProbe sbprobelinux(Os *os, Arena *a, Str want)
     r.why = concat(a, concat(a, why, "; "), ll);
     return r;
 }
+
+#include "netkeep.cpp"
 
 // Run this host again inside bwrap, confined by the plan's mounts:
 // never returns but to say why not. The inner host, --sandbox
@@ -5816,16 +5858,26 @@ static Str sbbwrap(Os *os, Arena *a, SandboxPlan *p, Slice<char const *> rest,
             av = push(a, av, (char const *)cstr(a, args[i]));
         }
     }
-    i32 keyfd = -1;
-    if (p->net != SBNET_FULL) {
-        keyfd = sbnokeysfd();
-        if (keyfd < 0) {
+    i32 netfd = -1;
+    if (p->net==SBNET_LOCALHOST || p->net==SBNET_EXTERNAL) {
+        Str why = netstart(p, *a, &netfd);
+        if (why.len) {
             close(exe);
             if (memfd >= 0) close(memfd);
-            return "no room for the filter of a run with no network";
+            return why;
+        }
+    }
+    i32 filterfd = -1;
+    if (p->net != SBNET_FULL) {
+        filterfd = sbnetfilterfd(*a);
+        if (filterfd < 0) {
+            close(exe);
+            if (memfd >= 0) close(memfd);
+            if (netfd >= 0) close(netfd);
+            return "no room for the filter of a run whose network is limited";
         }
         av = push(a, av, (char const *)"--seccomp");
-        av = push(a, av, (char const *)num(keyfd));
+        av = push(a, av, (char const *)num(filterfd));
     }
     av = push(a, av, (char const *)"--");
     av = push(a, av, (char const *)cstr(a, concat(a, "/proc/self/fd/", sbcstr(num(exe)))));
@@ -5834,6 +5886,11 @@ static Str sbbwrap(Os *os, Arena *a, SandboxPlan *p, Slice<char const *> rest,
     if (statefd >= 0) {
         av = push(a, av, (char const *)"--state-fd");
         av = push(a, av, (char const *)num(statefd));
+    }
+    if (netfd >= 0) {
+        fcntl(netfd, F_SETFD, 0);
+        av = push(a, av, (char const *)"--net-fd");
+        av = push(a, av, (char const *)num(netfd));
     }
     for (iz i = 0; i < rest.len; i++) {
         av = push(a, av, rest[i]);
@@ -5861,8 +5918,11 @@ static Str sbbwrap(Os *os, Arena *a, SandboxPlan *p, Slice<char const *> rest,
     if (memfd >= 0) {
         close(memfd);
     }
-    if (keyfd >= 0) {
-        close(keyfd);
+    if (filterfd >= 0) {
+        close(filterfd);
+    }
+    if (netfd >= 0) {
+        close(netfd);  // and its keeper ends
     }
     char ebuf[128] = {};
     return concat(a, "bwrap would not start: ",
@@ -5942,15 +6002,15 @@ static void sbcaches(Os *os, Arena *a, SandboxPlan *sp, Slice<Str> *env)
 // Confine this process, and all it will start, by the guard's sandbox,
 // with this the only thread: Seatbelt or Landlock in place; or under
 // bwrap, this host started again inside it (sbbwrap: --confined,
-// statefd, then rest), with the environment outer, which holds nothing
-// that steers the loader; or inside bwrap (confined), the fence. First
-// a TMPDIR programs could not write moves into scratch, and tools'
-// caches into the repository's own (sbcaches), in *env. A
-// failure after a good probe means a bug or a crafted path: the caller
-// must never run unconfined, as only the engine chooses to (mode = off).
-// Returns why not, or empty once confined.
+// statefd, netfd, then rest), with the environment outer, which holds
+// nothing that steers the loader; or inside bwrap (confined), the fence.
+// First a TMPDIR programs could not write moves into scratch, and tools'
+// caches into the repository's own (sbcaches), in *env. A failure after
+// a good probe means a bug or a crafted path: the caller must never run
+// unconfined, as only the engine chooses to (mode = off). Returns why
+// not, or empty once confined.
 static Str sbconfine(Os *os, Arena *a, SbGuard *guard, Slice<Str> *env, b32 confined,
-                     i32 statefd, Slice<char const *> rest,
+                     i32 statefd, i32 netfd, Slice<char const *> rest,
                      char const **outer)
 {
     SandboxPlan sp = sandboxplan(a, guard, 0);
@@ -5968,14 +6028,23 @@ static Str sbconfine(Os *os, Arena *a, SbGuard *guard, Slice<Str> *env, b32 conf
     if (guard->sbfail) {
         why = "the test asked it to fail (PROSPERO_TEST_SANDBOX)";
     } else if (confined) {
-        // Inside bwrap, which the outer host started: the fence
+        // Inside bwrap, which the outer host started: what is left of
+        // the network, then the fence
         #ifdef __linux__
-        why = llfence(*a, sbdetail(guard->sbdetail).fence);
-        if (!why.len && guard->net!=SBNET_FULL &&
-            (syscall(SYS_request_key, "user", "prospero", "", 0)!=-1 || errno!=EPERM)) {
-            why = "request_key, which reaches the network, is not refused";
+        if (netfd >= 0) {
+            why = netask(a, netfd);
+            close(netfd);
+        } else if (guard->net==SBNET_LOCALHOST || guard->net==SBNET_EXTERNAL) {
+            why = "--network needs --net-fd";
+        }
+        if (!why.len) {
+            why = llfence(*a, sbdetail(guard->sbdetail).fence);
+        }
+        if (!why.len && guard->net!=SBNET_FULL) {
+            why = sbunfiltered();
         }
         #else
+        (void)netfd;
         why = "--confined is for Linux";
         #endif
     #ifdef __linux__
@@ -6061,7 +6130,7 @@ static char const **sbenvp(Arena *a, Slice<Str> env)
     auto fail = [&](Str why) {
         writeall(2, "prospero: the sandbox did not start: ");
         writeall(2, why);
-        writeall(2, sa.nonet ? Str("\n")
+        writeall(2, sa.net ? Str("\n")
                              : Str("; [sandbox] mode = off runs commands unsandboxed\n"));
         _exit(126);
     };
@@ -6084,7 +6153,7 @@ static char const **sbenvp(Arena *a, Slice<Str> env)
     } else if (guard.sandbox == SANDBOX_OFF) {
         fail("its guard file names no sandbox");
     }
-    guard.net = sa.nonet ? SBNET_NONE : SBNET_FULL;
+    guard.net = sa.net;
 #if defined(__linux__)
     if (gfd>=0 && guard.sandbox==SANDBOX_BWRAP && !sa.confined) {
         fcntl(gfd, F_SETFD, 0);  // into bwrap, closed at the shell's exec
@@ -6108,9 +6177,9 @@ static char const **sbenvp(Arena *a, Slice<Str> env)
     Slice<char const *> rest = {};
     rest = push(&a, rest, (char const *)"--guard");
     rest = push(&a, rest, (char const *)cstr(&a, sa.guard));
-    if (sa.nonet) {
+    if (sa.net) {
         rest = push(&a, rest, (char const *)"--network");
-        rest = push(&a, rest, (char const *)"none");
+        rest = push(&a, rest, (char const *)cstr(&a, sbnetnames[sa.net]));
     }
     for (iz i = 0; i < sa.loader.len; i++) {
         rest = push(&a, rest, (char const *)"--loader");
@@ -6120,7 +6189,7 @@ static char const **sbenvp(Arena *a, Slice<Str> env)
     for (i32 i = sa.rest; i < argc; i++) {
         rest = push(&a, rest, (char const *)argv[i]);
     }
-    Str why = sbconfine(&os, &a, &guard, &env, sa.confined, statefd, rest, outer);
+    Str why = sbconfine(&os, &a, &guard, &env, sa.confined, statefd, sa.netfd, rest, outer);
     if (why.len) {
         fail(why);
     }
@@ -6152,8 +6221,8 @@ static char const **sbenvp(Arena *a, Slice<Str> env)
 
 // `prospero --sandbox-probe [BWRAP]`: what os_sandboxprobe finds, one
 // line, with [sandbox] bwrap's path if given.
-// `prospero --sandbox-profile GUARD [none]`: the sandbox a run with that
-// guard file, and no network with none, would get, as its backend renders it (sandbox.cpp). For tests
+// `prospero --sandbox-profile GUARD [NETWORK]`: the sandbox a run with that
+// guard file, and the network named, would get, as its backend renders it (sandbox.cpp). For tests
 // and debugging.
 [[noreturn]] static void sandboxmain(i32 argc, char **argv)
 {
@@ -6181,9 +6250,10 @@ static char const **sbenvp(Arena *a, Slice<Str> env)
         writeall(1, finish(&b));
         _exit(p.backend==SANDBOX_OFF ? 1 : 0);
     }
-    b32 nonet = argc==4 && !__builtin_strcmp(argv[3], "none");
-    if (argc!=3 && !nonet) {
-        writeall(2, "usage: prospero --sandbox-profile GUARDFILE [none]\n");
+    Str netname = argc==4 ? sbcstr(argv[3]) : Str("full");
+    i32 net     = sbnetof(netname);
+    if ((argc!=3 && argc!=4) || netname!=sbnetnames[net]) {
+        writeall(2, "usage: prospero --sandbox-profile GUARDFILE [NETWORK]\n");
         _exit(2);
     }
     Read      rd = os_read(&os, &a, Str{(u8 *)argv[2], (iz)__builtin_strlen(argv[2])}, 1<<24);
@@ -6196,7 +6266,7 @@ static char const **sbenvp(Arena *a, Slice<Str> env)
         writeall(1, "off\n");
         _exit(0);
     }
-    bg.net = nonet ? SBNET_NONE : SBNET_FULL;
+    bg.net = net;
     SandboxPlan p   = sandboxplan(&a, &bg, 0);
     Str         err = {};
     Str         out = {};

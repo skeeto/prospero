@@ -182,6 +182,54 @@ enum : i32 {
     FLAVOR_ZSH,      // zsh, which models take for bash
 };
 
+// The network a run may use ([sandbox] network, [shell NAME] network), as
+// what it is denied, a bit each: this computer's own servers, on its
+// loopback, and all beyond it, names with it. So what two settings leave
+// is both, ORed, and zero is no limit.
+enum : i32 {
+    SBNET_FULL      = 0,
+    SBNET_EXTERNAL  = 1,  // all but localhost
+    SBNET_LOCALHOST = 2,  // localhost alone
+    SBNET_NONE      = 3,
+};
+
+static Str const sbnetnames[] = {"full", "external", "localhost", "none"};
+
+// A network setting's value: unset is full, and one this version does
+// not know, a typo or a later version's, is none, never more than meant.
+static i32 sbnetof(Str v)
+{
+    v = trim(v);
+    for (i32 i = 0; i < countof(sbnetnames); i++) {
+        if (v == sbnetnames[i]) {
+            return i;
+        }
+    }
+    return v.len ? SBNET_NONE : SBNET_FULL;
+}
+
+// What a run is left by its network, for a text: "The user allows
+// commands ...".
+static Str sbnetleft(i32 net)
+{
+    static Str const left[] = {
+        "the network",
+        "no servers on this computer (localhost), only those beyond it",
+        "only servers on this computer (localhost), nothing beyond it",
+        "no network",
+    };
+    return left[net & 3];
+}
+
+// A [shell NAME] whose network setting holds a shell's commands: the
+// shell's own, or that of one not found, which it runs in place of.
+struct NetHold {
+    Str name;
+    i32 was;   // SBNET_*, its section's when last seen, which holds them
+               // still should the section go
+    i32 kept;  // and as the session's log has that
+};
+
 // A shell the agent's commands run in.
 struct Shell {
     Str name;      // a [shell] section's, a keyword, or a program's base name
@@ -195,11 +243,10 @@ struct Shell {
     Str prelude;   // wsl: its section's PATH, set before the command
     b32 unboxed;   // its section says sandbox = no (the engine reads it
                    // again before each command: shellsaysoff)
-    b32 nonet;     // its commands get no network, likewise (shellnet)
-    Str standin;   // the name of the shell not found that it runs in place
-                   // of, whose network = none holds it too (shellnone)
-    Str netsec;    // the section that allowed it no network when picked,
-                   // which holds it still should the section go
+    i32 net;       // SBNET_*: the network its commands get, likewise
+                   // (shellnet)
+    Slice<NetHold> holds;  // whose settings limit that, its own first
+                           // (shellnets1)
 };
 
 
@@ -232,8 +279,8 @@ struct ToolEnv {
     b32 cmds;        // commands ([command]) are offered too
     i32 sandbox;     // SANDBOX_*: the agent's commands are sandboxed so
     b32 sbrequired;  // [sandbox] mode = required: else refused
-    b32 sbroot;      // and it cannot hold no network, as Prospero is root
-                     // (SandboxProbe.root)
+    i32 sbunheld;    // the networks it cannot hold commands to, a bit each,
+                     // 1<<SBNET_* (sandboxunheld)
 };
 
 static i32 toolfind(Str name)
@@ -606,12 +653,12 @@ static b32 shellboxable(ToolEnv *te, Shell *sh)
                                sh->flavor!=FLAVOR_CYGWIN));
 }
 
-// Whether a shell's commands may have no network where nothing holds
-// them to that, so that none runs (engine.cpp's shellnonet).
+// Whether a shell's commands have a limited network where nothing holds
+// them to that, so that none runs (engine.cpp's shellunheld).
 static b32 shellstuck(ToolEnv *te, Shell *sh)
 {
-    return sh->nonet && (!te->sandbox || te->sbroot || te->sandbox==3 ||  // SANDBOX_LANDLOCK
-                         !shellboxable(te, sh));
+    return sh->net && (!te->sandbox || (te->sbunheld>>sh->net & 1) ||
+                       !shellboxable(te, sh));
 }
 
 // What sandboxed commands add to the description, once for all shells,
@@ -622,12 +669,16 @@ static void shellboxed(Buf *b, ToolEnv *te)
     if (shellstuck(te, &te->shell)) {
         b32 other = 0;
         for (iz i = 1; i < te->shells.len; i++) {
-            // Only one with no network may be picked instead (shellcall)
-            other |= te->shells[i].nonet && !shellstuck(te, &te->shells[i]);
+            // Only one with no more may be picked instead (shellcall)
+            Shell *sh = &te->shells[i];
+            other |= !(te->shell.net & ~sh->net) && !shellstuck(te, sh);
         }
-        print(b, " This shell's commands cannot run: the user allows them no "
-                 "network (network = none), which only the sandbox holds them to, "
-                 "and they cannot run in one that does here. ");
+        print(b, " This shell's commands cannot run: the user allows them ");
+        print(b, sbnetleft(te->shell.net));
+        print(b, " (network = ");
+        print(b, sbnetnames[te->shell.net]);
+        print(b, "), which only the sandbox holds them to, and they cannot run in "
+                 "one that does here. ");
         print(b, other ? Str("Give shell another, below, that can.")
                        : Str("Do not call it; tell the user when the task needs "
                              "a command."));
@@ -672,13 +723,36 @@ static void shellboxed(Buf *b, ToolEnv *te)
     print(b, sandboxrefusal(te->sandbox));
     print(b, win ? Str("\" (or \"Permission denied\")") : Str("\""));
     print(b, ": write such a file with the file tools, which ask the user.");
-    if (te->shell.nonet) {
+    b32 mac = te->sandbox == 1;  // SANDBOX_SEATBELT
+    if (te->shell.net == SBNET_LOCALHOST) {
+        print(b, " Their only network is this computer's own servers (localhost");
+        print(b, te->sandbox==2 ? Str(", TCP alone), ")  // SANDBOX_BWRAP
+                 : mac ? Str(", but 127.0.0.1 for programs that ask the system for "
+                             "names, as Swift's do; Java may need "
+                             "-Djava.net.preferIPv4Stack=true), ")
+                       : Str("), "));
+        print(b, "as the user chose: no internet or local network, and no names "
+                 "resolved. Do not install or download with a command, nor try to "
+                 "get around it: when the task needs it, tell the user.");
+    } else if (te->shell.net == SBNET_EXTERNAL) {
+        print(b, " They reach the internet");
+        print(b, mac ? Str(", by IPv4 alone (Java: -Djava.net.preferIPv4Stack=true), but no "
+                           "servers on this computer (localhost), their own too")
+                     : Str(", but no servers on this computer (localhost), only one the "
+                           "same command starts"));
+        print(b, ", as the user chose. Do not try to get around it: when the task "
+                 "needs one, tell the user.");
+    } else if (te->shell.net) {
         print(b, " They have no network either, as the user chose: no internet, "
                  "no names resolved, no servers on this computer");
-        print(b, te->sandbox==1  // SANDBOX_SEATBELT
-                 ? Str(", its own too") : Str(" but one the same command starts"));
+        print(b, mac ? Str(", its own too") : Str(" but one the same command starts"));
         print(b, ". Do not install or download with a command, nor try to get "
                  "around it: when the task needs it, tell the user.");
+    }
+    if (mac && te->shell.net) {
+        print(b, " Nor do XPC services start for them: Metal programs, hardware video "
+                 "(VideoToolbox), AVFoundation's decoding, dscl, smbutil and Xcode's "
+                 "simulators fail, and say -o writes an empty file.");
     }
 }
 
@@ -726,14 +800,19 @@ static Str shelldesc(Arena *a, ToolEnv *te)
             shellintro(&b, &te->shells[i]);
             shellabout(&b, &te->shells[i]);
             if (shellstuck(te, &te->shells[i])) {
-                print(&b, " Its commands cannot run here: the user allows them no "
-                          "network, which no sandbox here holds them to.");
+                print(&b, " Its commands cannot run here: the user allows them ");
+                print(&b, sbnetleft(te->shells[i].net));
+                print(&b, ", which no sandbox here holds them to.");
             } else if (te->sandbox && !shellboxable(te, &te->shells[i])) {
                 print(&b, " Its commands cannot run sandboxed.");
-            } else if (te->shells[i].nonet && shellstuck(te, &te->shell)) {
-                print(&b, " Its commands run sandboxed, with no network.");
-            } else if (te->shells[i].nonet && !te->shell.nonet) {
-                print(&b, " Its commands have no network.");
+            } else if (te->shells[i].net && shellstuck(te, &te->shell)) {
+                print(&b, " Its commands run sandboxed, with ");
+                print(&b, sbnetleft(te->shells[i].net));
+                print(&b, ".");
+            } else if (te->shells[i].net != te->shell.net) {
+                print(&b, " Its commands have ");
+                print(&b, sbnetleft(te->shells[i].net));
+                print(&b, ".");
             }
         }
     }
@@ -4149,21 +4228,21 @@ static ShellCmd shellcmd(Arena *a, Shell *sh, b32 windows, Str command)
 // A host shell's command as `prospero --sandbox` runs it (sandboxargs.cpp):
 // self the executable, guard the session's guard file, state where
 // bwrap's marker goes (none but under bwrap), loader the run's loader
-// variables (NAME=VALUE), which it sets once confined, nonet for no
-// network. On Windows argv
+// variables (NAME=VALUE), which it sets once confined, net its network
+// (SBNET_*). On Windows argv
 // is empty, for the launcher's words alone (ShellCmd.wrap), before the
 // shell's own command line, which it passes on as written.
 static Slice<Str> sandboxargv(Arena *a, Str self, Str guard, Str state, Slice<Str> loader,
-                              Slice<Str> argv, b32 nonet = 0)
+                              Slice<Str> argv, i32 net = SBNET_FULL)
 {
     Slice<Str> r = {};
     r = push(a, r, self);
     r = push(a, r, Str("--sandbox"));
     r = push(a, r, Str("--guard"));
     r = push(a, r, guard);
-    if (nonet) {
+    if (net) {
         r = push(a, r, Str("--network"));
-        r = push(a, r, Str("none"));
+        r = push(a, r, sbnetnames[net]);
     }
     if (state.len) {
         r = push(a, r, Str("--state"));
@@ -4215,7 +4294,7 @@ struct ShellEnd {
     b32  nojobtools;  // the session has no job_output and job_kill
     i32  sandbox;   // SANDBOX_*: the OS sandbox held it
     i32  sbmode;    // GUARD_*: in this mode
-    b32  nonet;     // and with no network
+    i32  net;       // and with this network, SBNET_*
     Str  command;   // what ran, for the sudo note
     b32  sbtold;    // the session knows what it lets programs write: set
                     // once a result says
@@ -4289,19 +4368,129 @@ static b32 sandboxmsys(Str head, Str tail)
     return shellhas(head, sig) || shellhas(tail, sig);
 }
 
-// Whether output shows a program that wanted the network: names that did
-// not resolve, or no way there, as the tools word them.
-static b32 shellnetfail(Str head, Str tail)
+// Whether s names this computer: localhost, 127.0.0.1 or ::1, but not as
+// a part of another address (fe80::1).
+static b32 shellhere(Str s)
 {
+    static Str const names[] = {"localhost", "127.0.0.1", "::1"};
+    auto digit = [](u8 c) {
+        return (c>='0' && c<='9') || (c>='a' && c<='f') || (c>='A' && c<='F');
+    };
+    for (iz i = 0; i < s.len; i++) {
+        for (i32 k = 0; k < countof(names); k++) {
+            if (startswith(cuthead(s, i), names[k])) {
+                iz end  = i + names[k].len;
+                b32 more = (i && (digit(s[i-1]) || (k==2 && s[i-1]==':'))) ||
+                           (end<s.len && digit(s[end]));
+                if (!k || !more) {
+                    return 1;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+// Whether s begins with the address of another computer: IPv4's four
+// parts, or IPv6's with two colons at least, in brackets or not.
+static b32 shellbeyond(Str s)
+{
+    s = startswith(s, "[") ? cuthead(s, 1) : s;
+    iz  n      = 0;
+    i32 dots   = 0;
+    i32 colons = 0;
+    b32 hex    = 0;
+    for (; n < s.len; n++) {
+        b32 letter = (s[n]>='a' && s[n]<='f') || (s[n]>='A' && s[n]<='F');
+        if (!letter && !(s[n]>='0' && s[n]<='9') && s[n]!='.' && s[n]!=':') {
+            break;
+        }
+        dots   += s[n] == '.';
+        colons += s[n] == ':';
+        hex    |= letter;
+    }
+    Str addr = takehead(s, n);
+    if (n<s.len && ((s[n]>='a' && s[n]<='z') || (s[n]>='A' && s[n]<='Z') || s[n]=='_')) {
+        return 0;  // a word
+    } else if (colons<2 && (dots!=3 || hex)) {
+        return 0;
+    }
+    return !startswith(addr, "127.") && !startswith(addr, "0.0.0.0") &&
+           !(addr=="::") && !startswith(addr, ":::") && !shellhere(addr);
+}
+
+// Whether output shows a program that wanted the network: names that did
+// not resolve, or no way there, as the tools word them; or, where net
+// denies this computer's too, a server on it: named with the failure on
+// one line, or in the output of a command that failed (code), as in a
+// traceback. With none at all, that one failed to connect says enough,
+// and with this computer's alone, that it did to another's address.
+static b32 shellnetfail(Str head, Str tail, i32 net, i32 code)
+{
+    auto has = [&](Str s) { return shellhas(head, s) || shellhas(tail, s); };
+    if (net & SBNET_EXTERNAL) {
+        static Str const fails[] = {
+            "onnection refused", "ECONNREFUSED", "ould not connect", "ouldn't connect",
+            "ailed to connect", "connect EPERM",
+            "connection attempt failed",  // Windows, which lets it wait
+        };
+        static Str const waits[] = {"timed out", "ETIMEDOUT"};  // so do tests, builds
+        Str parts[] = {head, tail};
+        b32 here    = 0;
+        b32 failed  = 0;
+        for (iz p = 0; p < countof(parts); p++) {
+            for (Str rest = parts[p]; rest.len;) {
+                Cut c = cut(rest, '\n');
+                b32 h = shellhere(c.head);
+                b32 f = 0;
+                b32 w = 0;
+                for (iz i = 0; i < countof(fails); i++) {
+                    f |= shellhas(c.head, fails[i]);
+                }
+                for (iz i = 0; i < countof(waits); i++) {
+                    w |= shellhas(c.head, waits[i]);
+                }
+                if (h && (f || w)) {
+                    return 1;
+                }
+                here   |= h;
+                failed |= f;
+                rest    = c.tail;
+            }
+        }
+        if (code && failed && (here || net==SBNET_NONE)) {
+            return 1;
+        } else if (net == SBNET_EXTERNAL) {
+            return 0;
+        }
+    } else if (code) {
+        static Str const tos[] = {"ailed to connect to ", "connect EPERM "};  // curl, Node
+        Str parts[] = {head, tail};
+        for (iz p = 0; p < countof(parts); p++) {
+            for (Str rest = parts[p]; rest.len;) {
+                Cut c = cut(rest, '\n');
+                for (iz i = 0; i < countof(tos); i++) {
+                    iz at = find(c.head, tos[i]);
+                    if (at>=0 && shellbeyond(cuthead(c.head, at+tos[i].len))) {
+                        return 1;
+                    }
+                }
+                rest = c.tail;
+            }
+        }
+    }
+    if (has("forbidden by its access permissions") && !has("bind")) {
+        return 1;  // Windows: as it says too of a port that is reserved
+    }
     static Str const signs[] = {
         "resolve host", "name resolution", "Name or service not known",
         "nodename nor servname", "No such host is known", "no such host",
         "ENOTFOUND", "EAI_AGAIN", "etwork is unreachable",
         "ENETUNREACH", "dns error", "failed to lookup address",
-        "could not be resolved",
+        "could not be resolved", "getaddrinfo failed", "hostname could not be found",
     };
     for (iz i = 0; i < countof(signs); i++) {
-        if (shellhas(head, signs[i]) || shellhas(tail, signs[i])) {
+        if (has(signs[i])) {
             return 1;
         }
     }
@@ -4319,9 +4508,10 @@ static void shellboxnote(Buf *b, Str head, Str tail, ShellEnd *e)
     if (e->code==126 && has("the sandbox did not start")) {
         print(b, "\n[the sandbox did not start, so the command did not run: "
                  "tell the user");
-        print(b, e->nonet ? Str(", whose network = none needs it]")
-                          : Str(", whose [sandbox] mode = off would run commands "
-                                "unsandboxed]"));
+        print(b, e->net ? Str(", whose limit on commands' network (network in "
+                              "[sandbox] or [shell]) needs it]")
+                        : Str(", whose [sandbox] mode = off would run commands "
+                              "unsandboxed]"));
     } else if (has("sandbox_apply") || has("sandbox_init") ||
                has("Failed to move to new namespace") ||
                has("No usable sandbox")) {
@@ -4339,10 +4529,21 @@ static void shellboxnote(Buf *b, Str head, Str tail, ShellEnd *e)
                  "alone, overrides both). For a hook or a local clone, tell the "
                  "user, who can run that git command]");
         return;
-    } else if (e->nonet && shellnetfail(head, tail)) {
-        print(b, "\n[commands here have no network, as the user chose "
-                 "(network = none): do not try it another way; if the task "
-                 "needs it, tell the user]");
+    } else if (e->net==SBNET_LOCALHOST && e->sandbox==1 &&  // SANDBOX_SEATBELT
+               has("hostname could not be found") && has("://localhost")) {
+        print(b, "\n[programs that have the system look names up, as Swift's do, find "
+                 "none here, not even localhost: give this one 127.0.0.1]");
+    } else if (e->net && shellnetfail(head, tail, e->net, e->code)) {
+        print(b, "\n[commands here have ");
+        print(b, sbnetleft(e->net));
+        if ((e->net & SBNET_EXTERNAL) && e->sandbox!=1) {
+            print(b, e->net==SBNET_NONE ? Str(" but servers the same command starts")
+                                        : Str(", or one the same command starts"));
+        }
+        print(b, ", as the user chose (network = ");
+        print(b, sbnetnames[e->net]);
+        print(b, "): do not try it another way; if the task needs it, tell the "
+                 "user]");
     }
     Str refused = sandboxrefusal(e->sandbox);
     if (e->sandbox == 4) {  // SANDBOX_BASECONTAINER: whichever it printed
@@ -4352,6 +4553,8 @@ static void shellboxnote(Buf *b, Str head, Str tail, ShellEnd *e)
                 break;
             }
         }
+    } else if (e->sandbox==1 && !has(refused)) {
+        refused = "operation not permitted";  // as Go and Node have it
     }
     if (e->code==126 && has("the sandbox did not start")) {
         return;
@@ -4376,12 +4579,16 @@ static void shellboxnote(Buf *b, Str head, Str tail, ShellEnd *e)
         return;
     } else if (refused.len && has(refused)) {
         // Seatbelt refuses a socket in the words it refuses a file
-        b32 sock = e->nonet && e->sandbox==1;  // SANDBOX_SEATBELT
+        b32 sock = e->net && e->sandbox==1;  // SANDBOX_SEATBELT
         if (e->sbtold) {
             print(b, "\n[\"");
             print(b, refused);
             print(b, "\" may be the sandbox: write such a file with the file tools");
-            print(b, sock ? Str("; for a socket, commands have no network]") : Str("]"));
+            if (sock) {
+                print(b, "; for a socket, commands have ");
+                print(b, sbnetleft(e->net));
+            }
+            print(b, "]");
             return;
         }
         e->sbtold = 1;
@@ -4407,9 +4614,12 @@ static void shellboxnote(Buf *b, Str head, Str tail, ShellEnd *e)
                  "secrets, and cannot use sudo or reach the user's services. "
                  "Write elsewhere with the file tools, which ask the user. ");
         if (sock) {
-            print(b, "Or it was a socket: they have no network, as the user chose "
-                     "(network = none), not even servers of their own; if the task "
-                     "needs it, tell the user. ");
+            print(b, "Or it was a socket: they have ");
+            print(b, sbnetleft(e->net));
+            print(b, ", as the user chose (network = ");
+            print(b, sbnetnames[e->net]);
+            print(b, e->net & SBNET_EXTERNAL ? Str("), not even servers of their own") : Str(")"));
+            print(b, "; if the task needs it, tell the user. ");
         }
         print(b, "Do not try to get around it]");
     }

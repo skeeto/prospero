@@ -38,9 +38,10 @@ static b32 sandboxloader(Str name)
 // `prospero --sandbox`: one of the agent's commands, in a host shell,
 // confined by the guard's sandbox before the shell starts.
 //
-//   prospero --sandbox --guard G [--network full|none] [--state S]
+//   prospero --sandbox --guard G [--network NET] [--state S]
 //            [--loader NAME=VALUE]... -- PROG ARG...
-//   prospero --sandbox --confined --guard G [--state-fd N] [--loader ...] -- PROG ARG...
+//   prospero --sandbox --confined --guard G [--network NET] [--state-fd N]
+//            [--net-fd N] [--loader NAME=VALUE]... -- PROG ARG...
 //
 // The host confines itself (sbconfine, main_posix.cpp), sets the
 // --loader variables, which the engine took out of the run's
@@ -48,10 +49,10 @@ static b32 sandboxloader(Str name)
 // execs PROG. Each names what sandboxloader does. --state names the file
 // where bwrap's outer host leaves its "sandbox-pending" marker, which
 // the inner one, --confined inside bwrap, clears through descriptor N
-// once its fence is on. --network is the run's, full unless given: not
-// the guard file's, which another run may have written again by the time
-// this one reads it. bwrap's inner host needs none, being in the
-// namespace the outer asked for.
+// once its fence is on. --network is the run's (sbnetnames), full unless
+// given: not the guard file's, which another run may have written again
+// by the time this one reads it. --net-fd leads bwrap's inner host to
+// what brings a limited network in (netkeep.cpp), which it waits for.
 struct SandboxArgs {
     Str        guard;
     Str        state;
@@ -59,7 +60,8 @@ struct SandboxArgs {
     Str err;      // why not ok
     i32 rest;     // index of PROG, after the --
     i32 statefd;  // --state-fd, else -1
-    b32 nonet;    // --network none
+    i32 netfd;    // --net-fd, else -1
+    i32 net;      // --network: SBNET_*
     b32 confined;
     b32 ok;
 };
@@ -69,17 +71,20 @@ static SandboxArgs sandboxargs(Arena *a, Str *args, i32 argc, i32 at)
 {
     SandboxArgs r = {};
     r.statefd = -1;
+    r.netfd   = -1;
     i32 i = at + 1;
     for (; i<argc && args[i]!="--"; i++) {
         if (args[i] == "--confined") {
             r.confined = 1;
-        } else if (args[i] == "--state-fd") {
-            Int fd = i+1<argc ? parseint(args[i+1]) : Int{};
+        } else if (args[i]=="--state-fd" || args[i]=="--net-fd") {
+            b32 state = args[i] == "--state-fd";
+            Int fd    = i+1<argc ? parseint(args[i+1]) : Int{};
             if (!fd.ok || fd.val<3 || fd.val>1<<20) {
-                r.err = "--state-fd needs a descriptor past stdio";
+                r.err = state ? Str("--state-fd needs a descriptor past stdio")
+                              : Str("--net-fd needs a descriptor past stdio");
                 return r;
             }
-            r.statefd = (i32)fd.val;
+            (state ? r.statefd : r.netfd) = (i32)fd.val;
             i++;
         } else if (args[i] == "--loader") {
             Cut c = i+1<argc ? cut(args[i+1], '=') : Cut{};
@@ -91,11 +96,11 @@ static SandboxArgs sandboxargs(Arena *a, Str *args, i32 argc, i32 at)
             i++;
         } else if (args[i] == "--network") {
             Str v = i+1<argc ? args[i+1] : Str{};
-            if (v!="full" && v!="none") {
-                r.err = "--network takes full or none";
+            r.net = sbnetof(v);
+            if (v != sbnetnames[r.net]) {
+                r.err = "--network takes full, external, localhost or none";
                 return r;
             }
-            r.nonet = v == "none";
             i++;
         } else if (args[i]=="--guard" || args[i]=="--state") {
             if (i+1>=argc || !args[i+1].len) {
@@ -117,6 +122,9 @@ static SandboxArgs sandboxargs(Arena *a, Str *args, i32 argc, i32 at)
         return r;
     } else if (r.statefd>=0 && !r.confined) {
         r.err = "--state-fd goes with --confined";
+        return r;
+    } else if (r.netfd>=0 && !r.confined) {
+        r.err = "--net-fd goes with --confined";
         return r;
     } else if (i+1 >= argc) {
         r.err = "needs -- and a program";

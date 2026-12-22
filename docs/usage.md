@@ -179,10 +179,12 @@ copies the conversation into a new session that works in another
 folder of the same host. Its agent is told it moved, and paths it saw
 before then meant the old folder. The new folder's instructions and
 memory apply. The old folder's file snapshots, and "always allow"
-answers for paths there, stay behind. A side chat, from that menu,
-the Session menu or `/side`, is a fork made even while the agent
-works, nested under its session, the selection quoted in its box; its
-agent is told to leave files alone. A worktree session, from the New
+answers for paths there, stay behind. Unless the session's shell was
+switched, the fork starts in the default shell as it is now, with that
+shell's network. A side chat, from that menu, the Session menu or
+`/side`, is a fork made even while the agent works, nested under its
+session, the selection quoted in its box; its agent is told to leave
+files alone. A worktree session, from the New
 session dialog's New worktree, that menu, or `/worktree`, works in a
 git worktree Prospero makes in `.prospero/worktrees`, on a branch of
 its own, and removes once its sessions are archived or in the Trash,
