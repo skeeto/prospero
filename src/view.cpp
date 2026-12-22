@@ -754,6 +754,7 @@ struct View {
     Str             tools;      // those offered, if restricted: blank separated
     b32             readsess;   // its agent has read_session (#164)
     Str             cmds;       // its [command] tools, by the last prefix: blank separated
+    Str             plugtools;  // its plugins' tools, likewise: A B (PLUGIN), C (PLUGIN)
     Str             roleprompt;
     Str             scratch;    // its scratch directory, if any
     Str             workdir;    // its work folder, if any
@@ -3275,8 +3276,8 @@ static b32 viewrecord(View *v, Arena scratch, EvRec *r)
     case EV_PREFIX:
         // The shell it began in, until a shell record: a prefix record
         // written again later (MCP tools) names that one still. Its
-        // commands, as the last prefix has them (compaction resolves them
-        // again).
+        // commands and plugins' tools, as the last prefix has them
+        // (compaction resolves them again).
         v->permrev++;
         {
             Buf b(&scratch, 256);
@@ -3285,6 +3286,27 @@ static b32 viewrecord(View *v, Arena scratch, EvRec *r)
                 print(&b, jsonstr(jsonget(c, "name")));
             }
             v->cmds = clone(&v->aux, finish(&b));
+        }
+        {
+            Buf b(&scratch, 256);
+            Str plugin = {};
+            for (Json *t = jsonget(j, "plugin_tools")->child; t; t = t->next) {
+                Str from = jsonstr(jsonget(t, "plugin"));
+                if (b.len && from!=plugin) {
+                    print(&b, " (");
+                    print(&b, plugin);
+                    print(&b, "),");
+                }
+                if (b.len) putbyte(&b, ' ');
+                print(&b, jsonstr(jsonget(t, "name")));
+                plugin = from;
+            }
+            if (b.len) {
+                print(&b, " (");
+                print(&b, plugin);
+                putbyte(&b, ')');
+            }
+            v->plugtools = clone(&v->aux, finish(&b));
         }
         if (!v->shellset) {
             Str path = jsonstr(jsonget(j, "shell"));

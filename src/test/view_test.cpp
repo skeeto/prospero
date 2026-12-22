@@ -1275,10 +1275,14 @@ static void test_viewpanels(Test *t)
         expect(t, "panels.tools", v->tools, "read grep");
         apply(v, a, R"({"sid":"k","seq":2,"ts":0,"ev":"prefix","system":"","tools":"[]",)"
                     R"("commands":[{"name":"ripwire","program":"/bin/rw","forms":["ripwire"]},)"
-                    R"({"name":"rg","program":"/bin/rg","forms":["rg <p>"]}]})");
+                    R"({"name":"rg","program":"/bin/rg","forms":["rg <p>"]}],)"
+                    R"("plugin_tools":[{"name":"look","plugin":"x","ro":1},)"
+                    R"({"name":"make","plugin":"x"},{"name":"find","plugin":"y"}]})");
         expect(t, "panels.cmds", v->cmds, "ripwire rg");
+        expect(t, "panels.plugtools", v->plugtools, "look make (x), find (y)");
         apply(v, a, R"({"sid":"k","seq":3,"ts":0,"ev":"prefix","system":"","tools":"[]"})");
         expect(t, "panels.cmdsgone", v->cmds, "");
+        expect(t, "panels.plugtoolsgone", v->plugtools, "");
         expect(t, "panels.depth", istr(&a, v->depth), "1");
         apply(v, a, R"({"sid":"k","seq":4,"ts":0,"ev":"assistant","turn":1,"attempt":1,)"
                     R"("blocks":[{"t":"call","id":"c1","name":"todo_write","args":)"

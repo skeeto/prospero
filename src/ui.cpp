@@ -3494,7 +3494,11 @@ static void drawinfo(Gui *g, Arena scratch, GuiSession *s, View *v)
         if (v->cmds.len) {
             inforow("Commands", v->cmds);
         }
+        if (v->plugtools.len) {
+            inforow("Plugin tools", v->plugtools);
+        }
         g->infocmds = find(v->cmds, "nap")>=0 && find(v->cmds, "lister")>=0;
+        g->infoplugs = find(v->plugtools, "tt_echo ")>=0 && find(v->plugtools, "(tools)")>=0;
         if (v->parent.len) {
             GuiSession *p = sessup(g, s);
             inforow("Parent", p ? sesstitle(p) : v->remote ? concat(&a, v->parent, " (on another host)")

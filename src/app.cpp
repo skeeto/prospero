@@ -2790,6 +2790,7 @@ struct Gui {
     i32                infomems;     // memories the info listed
     b32                infowork;     // the info had the work's rows
     b32                infocmds;     // its Commands row named nap and lister
+    b32                infoplugs;    // its Plugin tools row named tt_echo, of tools
     i64                infoframe;    // the frame the info last drew
     i32                bgbadge;      // the session shown was badged background
     b32                outshown;     // the Output window showed text
@@ -16891,6 +16892,7 @@ enum : i32 {
     CHK_COMPACTOPEN,
     CHK_PRUNE,
     CHK_INFO,
+    CHK_INFOPLUGS,
     CHK_QUEUED,
     CHK_FALLBACK,
     CHK_JOBSTAB,
@@ -17411,6 +17413,7 @@ static Str chknames[] = {
     "the compaction card opened to its summary",
     "a pruning's card listed the elided outputs, their rows marked",
     "the session's info listed its instruction file and its commands",
+    "the session's info listed its plugins' tools",
     "a session queued behind another model, with its place in line",
     "a retry's countdown named the fallback model",
     "a new layout shows the Jobs tab",
@@ -25734,6 +25737,16 @@ static DriveOp pluginsops[] = {
     {OP_WAIT, W_SAID, 0, 0, 10000, "Echoed."},
     {OP_WAIT, W_PLUGIN, 0, 0, 10000, "tools|on|testtool: called tt_echo"},
     {OP_SHOT, 0, 0, 0, 300, "plugins-tool"},
+    // The session's info lists the plugins' tools (#167)
+    {OP_MOVE, T_INFOBTN, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 600, ""},
+    {OP_CHECK, CHK_INFOPLUGS, 0, 0, 0, ""},
+    {OP_SHOT, 0, 0, 0, 300, "plugins-info"},
+    {OP_MOVE, T_EMPTY, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 400, ""},
+    {OP_CHECK, CHK_NOPOPUP, 0, 0, 0, ""},
     // A plugin tool's display: its row shows the image it wrote in its
     // own folder, and Output what the agent read, the reply
     {OP_PROMPT, 0, 0, 0, 100, "Show a plugin display."},
@@ -32852,6 +32865,8 @@ static b32 drivecheck(Gui *g, i32 chk)
         return c.OpenPopupStack.Size>0 && g->infoframe>=g->total.frames-1 &&
                g->infoshown>=1 && g->infoagents>=1 && g->infomems>=1 &&
                g->infowork && g->infocmds;
+    case CHK_INFOPLUGS:
+        return c.OpenPopupStack.Size>0 && g->infoframe>=g->total.frames-1 && g->infoplugs;
     case CHK_QUEUED:
         return g->queuedshown && v->state==LIVE_QUEUED && v->queuepos==1;
     case CHK_FALLBACK:
