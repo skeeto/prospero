@@ -22345,6 +22345,8 @@ static void clearforplan(Session *s, Arena scratch)
     pc.plan     = s->planctext;
     pc.planfile = s->planfile;
     pc.todo     = tooloffered(&s->te, TOOL_TODO);
+    pc.skills    = sessskills(s, &scratch).list;
+    pc.skilltool = tooloffered(&s->te, TOOL_SKILL);
     s->planctext = {};
     Str text = planclearsummary(&scratch, s->history, &pc);
 

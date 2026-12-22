@@ -576,7 +576,8 @@ static Str checkpoint(Arena *a, Str summary)
 //
 // The conversation that planned it gives way to a checkpoint the harness
 // writes itself, with no summarizer: the user's own messages (Msg.user)
-// verbatim, long ones cut, as much of the newest as PLANCLEAR_USER
+// verbatim (a skill invoked as /NAME and its arguments, planclearsaid),
+// long ones cut, as much of the newest as PLANCLEAR_USER
 // holds; what the summary before had of the goal and constraints, if
 // one did; then the plan, or where it is, and what to do next. Its
 // sections are a summary's, so that a later compaction updates it as
@@ -593,6 +594,8 @@ struct PlanClear {
     Str  plan;      // the plan as approved, or null for "read it there"
     Str  planfile;
     b32  todo;      // the agent has todo_write
+    Slice<Skill> skills;  // the session's (sessskills), by name
+    b32  skilltool;  // the agent has the skill tool
 };
 
 static Str const planclearintro =
@@ -620,6 +623,50 @@ static Str planclearprev(Arena *a, Str prev)
     return clip(a, prev, PLANCLEAR_PREV);
 }
 
+// A user message as the checkpoint keeps it, cut to PLANCLEAR_MSG. A
+// prompt invoking a skill (skillprompt) is what the user typed, /NAME
+// and its arguments, not the skill's instructions that came with it,
+// which are not the user's words and which a cut would leave garbled.
+// Its note says where they are again: the skill tool for one the agent
+// can load, else the skill's directory as the session has it now,
+// which invoking it granted for reading (skillgrant). A skill with
+// neither (built in without the skill tool, relayed, or gone) keeps its
+// block, cut, rather than lose it.
+static Str planclearsaid(Arena *a, Str text, PlanClear *pc)
+{
+    SkillCall sc = skillcalled(text);
+    if (!sc.ok) {
+        return clip(a, trim(text), PLANCLEAR_MSG);
+    }
+    Skill *k    = skillbyname(pc->skills, sc.name);
+    b32    load = pc->skilltool && k && !k->hidden;
+    Str    dir  = !load && k ? k->dir : Str{};
+    if (!load && !dir.len) {
+        return clip(a, trim(text), PLANCLEAR_MSG);
+    }
+    Str args = clip(a, sc.args, PLANCLEAR_MSG);
+    Buf b(a, 512 + sc.name.len + args.len + dir.len);
+    putbyte(&b, '/');
+    print(&b, sc.name);
+    if (args.len) {
+        putbyte(&b, ' ');
+        print(&b, args);
+    }
+    print(&b, "\n\n(The skill ");
+    print(&b, sc.name);
+    print(&b, "'s instructions came with this message and are left out "
+              "here: ");
+    if (load) {
+        print(&b, "load it with the skill tool if the work still needs "
+                  "them.)");
+    } else {
+        print(&b, "read its SKILL.md in ");
+        print(&b, dir);
+        print(&b, " if the work still needs them.)");
+    }
+    return finish(&b);
+}
+
 static Str planclearsummary(Arena *a, Slice<Msg> h, PlanClear *pc)
 {
     // The newest user messages that fit, each cut, oldest first
@@ -631,7 +678,7 @@ static Str planclearsummary(Arena *a, Slice<Msg> h, PlanClear *pc)
         if (!m->user || m->role!=ROLE_USER) {
             continue;
         }
-        Str text = clip(a, trim(m->text), PLANCLEAR_MSG);
+        Str text = planclearsaid(a, m->text, pc);
         if (text.len > left) {
             break;
         }

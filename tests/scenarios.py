@@ -15685,6 +15685,44 @@ def plan_clear(t):
 
 
 @scenario(bound=15)
+def plan_clear_skill(t):
+    """A clean-context checkpoint keeps a skill the user invoked as what
+    they typed, /NAME and its arguments, not the skill's instructions;
+    its note says where the instructions are: the skill tool, or for a
+    hidden one, which the agent cannot load, its directory, which it can
+    still read."""
+    env = skillhome(t)
+    t.host.mkdir(t.host.join(t.work, ".git"))
+    proj = t.host.join(t.work, ".claude", "skills")
+    skillput(t, proj, "review", "---\nname: review\ndescription: Review a change\n"
+             "disable-model-invocation: true\n---\nREVIEW-BODY\n")
+    skillput(t, proj, "guide", "---\ndescription: Guide the work\n---\nGUIDE-BODY\n")
+    h = t.headless(env)
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake", attended=1)["sid"]
+        h.send("prompt", sid=sid, text="Write inside.", skill="guide")
+        ended(h, sid, 1)
+        h.call("mode", sid=sid, mode="plan")
+        h.send("prompt", sid=sid, text="Write inside again.", skill="review")
+        ask = planask(h, sid)
+        h.call("answer", sid=sid, req=ask["req"], decision="clear")
+        end = ended(h, sid, 2)
+        t.check(end["why"] == "done", f"done: {end}")
+        cps = h.all("compact", sid)
+        summary = cps[-1]["summary"] if cps else ""
+        t.check("<user-message>\n/guide Write inside.\n\n(The skill guide's" in summary and
+                "load it with the skill tool" in summary and
+                "<user-message>\n/review Write inside again.\n\n(The skill review's" in summary and
+                "read its SKILL.md in " in summary and  # the directory as resolved
+                t.host.join(".claude", "skills", "review") + " if the work" in summary and
+                "GUIDE-BODY" not in summary and "REVIEW-BODY" not in summary and
+                "<skill name=" not in summary, f"the checkpoint: {summary}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=15)
 def plan_long(t):
     """A plan past what is repeated to the agent (64 KiB) is put to the
     user whole, and approved, the result names the file rather than

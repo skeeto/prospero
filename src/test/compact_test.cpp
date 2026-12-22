@@ -396,6 +396,46 @@ static void test_compact(Test *t)
         expect(t, "planclear again sections", n2("## Approved plan"), "1");
         expect(t, "planclear again next", n2("## Next steps"), "1");
 
+        // A skill the user invoked: what was typed, not its instructions
+        Slice<Msg> sk = {};
+        mine.text = "<skill name=\"guide\" dir=\"/d/guide\">\nGUIDE-BODY\n</skill>\n\nGo slow.";
+        sk = push(a, sk, mine);
+        mine.text = "<skill name=\"mine\" dir=\"/d/mine\">\nMINE-BODY\n</skill>";
+        sk = push(a, sk, mine);
+        mine.text = "<skill name=\"nodir\">\nNODIR-BODY\n</skill>";
+        sk = push(a, sk, mine);
+        mine.text = "<skill name=\"bad\">\nNOT CLOSED";  // not a skill's: as is
+        sk = push(a, sk, mine);
+        mine.text = "<skill name=\"zz\" dir=\">\nTAG-ODD\n</skill>";  // typed, unknown
+        sk = push(a, sk, mine);
+        PlanClear pc3 = {};
+        pc3.planfile = "/s/plan.md";
+        Skill k = {};
+        k.name = "guide";
+        k.dir  = "/d/guide";
+        pc3.skills = push(a, pc3.skills, k);
+        k.name   = "mine";
+        k.dir    = "/d/mine";
+        k.hidden = 1;
+        pc3.skills = push(a, pc3.skills, k);
+        k = {};
+        k.name   = "nodir";  // relayed and hidden: no tool, no directory
+        k.peer   = 1;
+        k.hidden = 1;
+        pc3.skills = push(a, pc3.skills, k);
+        pc3.skilltool = 1;
+        Str  s3  = planclearsummary(a, sk, &pc3);
+        auto in3 = [&](Str x) { return find(s3, x)>=0 ? Str("in") : Str("out"); };
+        expect(t, "planclear skill typed", in3("<user-message>\n/guide Go slow.\n\n(The skill guide's"), "in");
+        expect(t, "planclear skill body", in3("GUIDE-BODY"), "out");
+        expect(t, "planclear skill loadable", in3("load it with the skill tool"), "in");
+        expect(t, "planclear skill no args", in3("<user-message>\n/mine\n\n(The skill mine's"), "in");
+        expect(t, "planclear skill hidden body", in3("MINE-BODY"), "out");
+        expect(t, "planclear skill hidden", in3("read its SKILL.md in /d/mine if the work"), "in");
+        expect(t, "planclear skill unknown", in3("TAG-ODD"), "in");
+        expect(t, "planclear skill nowhere", in3("<user-message>\n<skill name=\"nodir\">\nNODIR-BODY\n</skill>\n</user-message>"), "in");
+        expect(t, "planclear skill malformed", in3("<skill name=\"bad\">\nNOT CLOSED"), "in");
+
         // Too long to repeat, many messages: the file named, the oldest left out
         Slice<Msg> many = {};
         mine.text = testmsg(a, ROLE_USER, 6000, {}).text;

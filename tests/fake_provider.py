@@ -2765,7 +2765,7 @@ def sc_plan_midturn(model, n, req):
 sc_plan_model = sc_plan_model_b = sc_plan_revised = sc_plan
 # The plan GUI checklist approves with a message (Approve with message)
 sc_plan_gui = sc_plan_gui_b = sc_plan_note
-sc_plan_long = sc_plan_clear = sc_plan
+sc_plan_long = sc_plan_clear = sc_plan_clear_skill = sc_plan
 
 
 def sc_plan_patch(model, n, req):
