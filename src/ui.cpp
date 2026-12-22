@@ -1832,9 +1832,9 @@ static ImVec2 drawheader(Gui *g, Pen *p, View *v, ViewMsg *m, i64 nowms)
             print(&b, ", as the server found it too long");
         } else if (c->why=="manual" || c->why=="plugin") {
             if (c->why=="plugin" && c->plugin.len) {
-                print(&b, ", as the plugin ");
+                print(&b, c->given ? Str(", given by the plugin ") : Str(", as the plugin "));
                 print(&b, c->plugin);
-                print(&b, " asked");
+                print(&b, c->given ? Str("") : Str(" asked"));
             } else {
                 print(&b, c->why=="plugin" ? Str(", as a plugin asked") : Str(", as asked"));
             }

@@ -235,13 +235,17 @@ static void prettyrecord(Cli *c, Arena scratch, EvRec *r)
         print(&b, "]\n");
     } break;
     case EV_COMPACT: {
+        // With no model, the plugin gave the summary itself
+        b32 gave = jsonstr(jsonget(j, "why"))=="plugin" &&
+                   jsonget(j, "model")->type!=JSON_STRING;
         prettyline(c);
         print(&b, "[compacted: ");
         if (jsonstr(jsonget(j, "why")) == "plan") {
             print(&b, "context cleared for the approved plan");
         } else if (jsonstr(jsonget(j, "kind")) == "summary") {
-            print(&b, "older messages summarized by ");
-            print(&b, jsonstr(jsonget(j, "model")));
+            print(&b, gave ? Str("a summary given by the plugin ")
+                           : Str("older messages summarized by "));
+            print(&b, jsonstr(jsonget(j, gave ? Str("plugin") : Str("model"))));
         } else {
             i64 n = jsonlen(jsonget(j, "elided"));
             print(&b, n);
@@ -255,7 +259,7 @@ static void prettyrecord(Cli *c, Arena scratch, EvRec *r)
         print(&b, " tokens");
         if (jsonstr(jsonget(j, "why")) == "overflow") {
             print(&b, ", since the server found the prompt too long");
-        } else if (jsonstr(jsonget(j, "why")) == "plugin") {
+        } else if (jsonstr(jsonget(j, "why"))=="plugin" && !gave) {
             print(&b, ", as the plugin ");
             print(&b, jsonstr(jsonget(j, "plugin")));
             print(&b, " asked");

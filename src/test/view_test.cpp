@@ -1476,6 +1476,33 @@ static void test_viewpanels(Test *t)
                c->card->focus), "plugincheckpointg");
     }
 
+    // One whose summary the plugin gave: no model, and the user's message
+    // that stays isn't counted until a later summary stands for it too
+    {
+        Arena a = perm;
+        View *v = testview(&a);
+        apply(v, a, R"({"sid":"s","seq":1,"ts":0,"ev":"user","text":"done before"})");
+        apply(v, a, R"({"sid":"s","seq":2,"ts":0,"ev":"user","text":"go"})");
+        apply(v, a, R"({"sid":"s","seq":3,"ts":0,"ev":"turn","n":1})");
+        apply(v, a, R"({"sid":"s","seq":4,"ts":0,"ev":"assistant","turn":1,"attempt":1,)"
+                    R"("blocks":[{"t":"text","text":"On it."}]})");
+        apply(v, a, R"({"sid":"s","seq":5,"ts":0,"ev":"compact","turn":1,"kind":"summary","why":"plugin",)"
+                    R"("before":400,"after":90,"cutseq":5,"kept":[2],"summary":"T","plugin":"p"})");
+        ViewCard *c = v->msgs[v->msgs.len-1].card;
+        expect(t, "panels.given", concat(&a, concat(&a, c->plugin, istr(&a, c->given)),
+               istr(&a, c->count)), "p12");
+        apply(v, a, R"({"sid":"s","seq":6,"ts":0,"ev":"assistant","turn":1,"attempt":2,)"
+                    R"("blocks":[{"t":"text","text":"More."}]})");
+        apply(v, a, R"({"sid":"s","seq":7,"ts":0,"ev":"compact","turn":1,"kind":"summary","why":"plugin",)"
+                    R"("before":300,"after":90,"cutseq":7,"kept":[2],"summary":"T","plugin":"p"})");
+        c = v->msgs[v->msgs.len-1].card;
+        expect(t, "panels.given again", istr(&a, c->count), "1");
+        apply(v, a, R"({"sid":"s","seq":8,"ts":0,"ev":"compact","turn":1,"kind":"summary","why":"threshold",)"
+                    R"("before":300,"after":90,"cutseq":8,"summary":"T","model":"m"})");
+        c = v->msgs[v->msgs.len-1].card;
+        expect(t, "panels.given at last", istr(&a, c->count + 10*c->given), "1");
+    }
+
     // A model's title: no mark, and its tokens count with the session's
     {
         Arena a = perm;

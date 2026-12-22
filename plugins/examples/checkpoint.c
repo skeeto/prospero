@@ -1,12 +1,18 @@
 // checkpoint: the agent compacts its own context at a task boundary
 //
-// It offers the tool checkpoint {focus?}, which asks Prospero to compact
-// the calling session (prospero_compact): once the step's calls end, the
-// older messages give way to a summary that keeps more detail of focus,
-// and the agent carries on from it. A compaction Prospero makes by
+// It offers the tool checkpoint {summary?, focus?}, which compacts the
+// calling session (prospero_compact) once the step's calls end, and the
+// agent carries on from the summary. A compaction Prospero makes by
 // itself comes when the context is nearly full, often in the middle of
 // a task; one the agent asks for comes where the work has a natural
-// break, with what the next part needs named.
+// break, with what the next part needs written down.
+//
+// With summary, the agent writes that itself (PROSPERO_SUMMARY), as the
+// one who knows what comes next, and it takes the place of all before
+// the step. No other request is made for it, where a summarizer's would
+// read the conversation anew, without the prompt cache. With no summary,
+// Prospero's own summarizer writes one, which keeps more detail of
+// focus, and the newest messages stay as they are.
 //
 // It also reminds the agent: when a request's prompt reaches percent
 // of the size at which Prospero would compact it (the attempt record's
@@ -31,7 +37,8 @@
 prospero_manifest("checkpoint.json");
 
 enum {
-    FOCUS_LIMIT = 4 << 10,    // a focus's bytes, as Prospero takes them
+    FOCUS_LIMIT   = 4 << 10,   // a focus's bytes, as Prospero takes them
+    SUMMARY_LIMIT = 64 << 10,  // and a summary's
 };
 
 static Arena perm;  // for the life of the instance
@@ -80,10 +87,9 @@ static void remind(Arena scratch, Session *s, i64 tokens)
     printi64(&o, tokens*100/s->at);
     print(&o, S("% of the way to where Prospero compacts it by itself, which "
                 "may come in the middle of a task. If you have the checkpoint "
-                "tool: at your next task boundary, once what you have learned "
-                "is written down, call checkpoint "
-                "with a focus that says what the work ahead needs, then carry "
-                "on from its summary."));
+                "tool: at your next task boundary, call checkpoint with a "
+                "summary of all that the work ahead needs, then carry on "
+                "from it."));
     Str t = outstr(&o);
     i32 r = prospero_notify((char *)s->sid.data, (i32)s->sid.len, t.data, (i32)t.len, 0);
     if (r==0 || r==PROSPERO_ENOTFOUND || r==PROSPERO_EDENIED) {
@@ -132,34 +138,53 @@ int prospero_on_record(int len)
 
 // The tool, in a worker
 
+// An argument, a string: empty if absent, null or blank, and null data
+// with *bad set if it is something else.
+static Str argument(Arena *a, Str ptr, b32 *bad)
+{
+    Str s   = jsontext(a, INPUT, ptr);
+    Str raw = jsonraw(a, INPUT, ptr);
+    *bad = *bad || (!s.data && raw.data && !equals(raw, S("null")));
+    return trim(s);
+}
+
 int prospero_tool(int len)
 {
     (void)len;  // read in place (INPUT)
     Arena scratch = perm;
+    b32   bad     = 0;
     Str   sid     = jsontext(&scratch, INPUT, S("/sid"));
-    Str   focus   = jsontext(&scratch, INPUT, S("/input/focus"));
+    Str   summary = argument(&scratch, S("/input/summary"), &bad);
+    Str   focus   = argument(&scratch, S("/input/focus"), &bad);
+    b32   own     = summary.len > 0;  // then focus has nothing to do
     if (!sid.len) {
         return reply(S("checkpoint: no session to compact"), 1);
-    } else if (focus.len > FOCUS_LIMIT) {
+    } else if (bad) {
+        return reply(S("Give summary and focus as strings."), 1);
+    } else if (summary.len > SUMMARY_LIMIT) {
+        return reply(S("The summary may have at most 64 KiB: say it more briefly."), 1);
+    } else if (!own && focus.len>FOCUS_LIMIT) {
         return reply(S("The focus may have at most 4 KiB: say it more briefly."), 1);
     }
-    Str raw = jsonraw(&scratch, INPUT, S("/input/focus"));
-    if (!focus.data && raw.data && !equals(raw, S("null"))) {
-        return reply(S("Give focus as a string."), 1);  // null is none
-    }
 
-    i32 r = prospero_compact((char *)sid.data, (i32)sid.len, focus.data,
-                             (i32)focus.len, 0);
+    Str text = own ? summary : focus;
+    i32 r    = prospero_compact((char *)sid.data, (i32)sid.len, text.data,
+                                (i32)text.len, own ? PROSPERO_SUMMARY : 0);
     switch (r) {
     case 0:
-        return reply(S("Your context is compacted once this step's tool calls "
-                       "end: the conversation so far gives way to a summary, "
-                       "and you carry on from it."), 0);
+        return reply(own ? S("Your summary takes the place of the conversation "
+                             "before this step once its tool calls end: carry "
+                             "on from it.")
+                         : S("Your context is compacted once this step's tool "
+                             "calls end: the conversation so far gives way to a "
+                             "summary, and you carry on from it."), 0);
     case PROSPERO_EEXIST:
         return reply(S("A compaction is already on its way: carry on."), 0);
     case PROSPERO_ELIMIT:
-        return reply(S("The conversation is still too short to be worth "
-                       "summarizing: carry on without it."), 0);
+        return reply(own ? S("The summary would save too little yet to be worth "
+                             "it: carry on without it.")
+                         : S("The conversation is still too short to be worth "
+                             "summarizing: carry on without it."), 0);
     }
     Out o = newout(&scratch);
     print(&o, S("checkpoint: Prospero refused the compaction ("));

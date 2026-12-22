@@ -239,7 +239,8 @@ static void testlogwt(Test *t)
         "{\"sid\":\"B\",\"seq\":7,\"ts\":6,\"ev\":\"user\",\"text\":\"edit /r/sub/a.c\"}\n"
         "{\"sid\":\"B\",\"seq\":8,\"ts\":100,\"ev\":\"notice\",\"kind\":\"worktree\","
         "\"text\":\"Here.\"}\n"
-        "{\"sid\":\"B\",\"seq\":9,\"ts\":100,\"ev\":\"title\",\"text\":\"\",\"by\":\"auto\",\"copy_of\":\"A\"}\n");
+        "{\"sid\":\"B\",\"seq\":9,\"ts\":100,\"ev\":\"title\",\"text\":\"\",\"by\":\"auto\","
+        "\"copy_of\":\"A\",\"side\":1}\n");
 
     expect(t, "remap win", copyremap(&a, "c:\\R\\Sub\\a.c", "C:/r", "C:/r/.p/w", 1),
            "C:\\r\\.p\\w\\Sub\\a.c");
@@ -367,7 +368,7 @@ static void testlogside(Test *t)
         "where the main agent may still be working. Do not change files unless the "
         "user asks you to.\"}\n"
         "{\"sid\":\"B\",\"seq\":21,\"ts\":100,\"ev\":\"title\",\"text\":\"Work (side chat)\","
-        "\"by\":\"auto\",\"copy_of\":\"A\"}\n");
+        "\"by\":\"auto\",\"copy_of\":\"A\",\"side\":1}\n");
 
     // Opened as it is: nothing left to close
     Os *os = newos(&a, 1<<20);

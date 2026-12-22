@@ -2248,9 +2248,11 @@ enum : i32 {
 };
 
 enum : i32 {
-    PLUG_WAKE      = 1,        // prospero_notify's and prospero_compact's flags
-    PLUG_NOTICEMAX = 16 << 10, // a notice's bytes
-    PLUG_FOCUSMAX  = 4 << 10,  // a compaction's focus's, as the user's
+    PLUG_WAKE       = 1,        // prospero_notify's and prospero_compact's flags
+    PLUG_SUMMARY    = 2,        // prospero_compact's: its text is the summary
+    PLUG_NOTICEMAX  = 16 << 10, // a notice's bytes
+    PLUG_FOCUSMAX   = 4 << 10,  // a compaction's focus's, as the user's
+    PLUG_SUMMARYMAX = 64 << 10, // and its summary's, given by the plugin
 };
 
 struct PlugAgent {
@@ -2262,7 +2264,7 @@ struct PlugAgent {
     iz  cap;       // the room for the answer
     i64 timeout;   // PA_FETCH's, in milliseconds: 0 for the call's time left
     Str path;      // as the plugin gave it, but for PA_FETCH
-    Str data;      // PA_WRITE's, PA_NOTIFY's text, PA_COMPACT's focus
+    Str data;      // PA_WRITE's, PA_NOTIFY's text, PA_COMPACT's focus or summary
     Str url;       // PA_FETCH's, as the plugin gave it
     b32 taken;     // by the engine, to serve
     b32 allowed;   // by the user: served without asking again
@@ -2529,14 +2531,15 @@ static int plug_notify(swashm_Call *c)
 }
 
 // A compaction of session sid's context, as JSON names it, before its
-// next request, keeping more detail of focus (empty for none); with
-// PLUG_WAKE, an idle session compacts at once (engine.cpp, plugcompactreq).
-// A record's call, or a tool's for its own session.
+// next request, keeping more detail of text, a focus (empty for none);
+// with PLUG_SUMMARY, text is the summary itself; with PLUG_WAKE, an idle
+// session compacts at once (engine.cpp, plugcompactreq). A record's
+// call, or a tool's for its own session.
 static int plug_compact(swashm_Call *c)
 {
-    i32 t     = 0;
-    u8 *sid   = plugguest(c, 0, c->slots[1], &t);
-    u8 *focus = t ? 0 : plugguest(c, 2, c->slots[3], &t);  // null if empty
+    i32 t    = 0;
+    u8 *sid  = plugguest(c, 0, c->slots[1], &t);
+    u8 *text = t ? 0 : plugguest(c, 2, c->slots[3], &t);  // null if empty
     if (t) {
         return t;
     } else if (((PlugSlot *)c->user)->wait.kind) {
@@ -2545,12 +2548,13 @@ static int plug_compact(swashm_Call *c)
     i32 sidlen = PLUGARG(c, 1);
     i32 len    = PLUGARG(c, 3);
     i32 flags  = PLUGARG(c, 4);
+    b32 given  = flags & PLUG_SUMMARY;
     if (swashm_charge(c, 64 + len/16)) {
         return SWASHM_OUTOFFUEL;
-    } else if (len > PLUG_FOCUSMAX) {
+    } else if (len > (given ? PLUG_SUMMARYMAX : PLUG_FOCUSMAX)) {
         c->slots[0] = (u32)PLUG_ELIMIT;
         return SWASHM_OK;
-    } else if (len<0 || !sidlen || sidlen>256 || flags&~PLUG_WAKE) {
+    } else if (len<0 || !sidlen || sidlen>256 || flags&~(PLUG_WAKE|PLUG_SUMMARY)) {
         c->slots[0] = (u32)PLUG_EINVAL;
         return SWASHM_OK;
     }
@@ -2558,7 +2562,7 @@ static int plug_compact(swashm_Call *c)
     q.op   = PA_COMPACT;
     q.mode = flags;
     q.sid  = {sid, sidlen};
-    q.data = {focus, len};
+    q.data = {text, len};
     return plugagentbegin(c, &q);
 }
 

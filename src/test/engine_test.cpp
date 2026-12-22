@@ -1627,6 +1627,179 @@ static void testdeskkeep2(Test *t)
     }
 }
 
+// The history as its messages' records, those that a turn ended with
+// marked, then the first that no compaction's summary stands for, and
+// whether the todo list went with one.
+static Str histmarks(Arena *a, Session *s)
+{
+    Buf b(a, 256);
+    for (iz i = 0; i < s->history.len; i++) {
+        print(&b, s->history[i].seq);
+        print(&b, s->history[i].ended ? Str(". ") : Str(" "));
+    }
+    print(&b, "from ");
+    print(&b, s->cutseq);
+    print(&b, todoforgot(s) ? Str(", list gone") : Str(""));
+    return finish(&b);
+}
+
+// Checkpoints in place of what came before (summarize), as compacting
+// and replaying make them, and the marks of turns' ends (turnended).
+static void testsummarize(Test *t)
+{
+    Arena    a = t->perm;
+    Session *s = alloc<Session>(&a);
+    s->perm = carve(&a, 1<<16);
+    turnended(s);  // no message yet
+    i32 roles[] = {ROLE_USER, ROLE_ASSISTANT, ROLE_USER, ROLE_ASSISTANT, ROLE_TOOL,
+                   ROLE_ASSISTANT, ROLE_USER, ROLE_ASSISTANT};
+    for (iz i = 0; i < countof(roles); i++) {
+        Msg m = {};
+        m.role = roles[i];
+        m.user = roles[i] == ROLE_USER;
+        m.seq  = 10 + i;
+        s->history = push(&s->perm, s->history, m);
+        // The first turn is cut short, the next ends with its answer,
+        // and a compaction's own has none
+        s->endcut      = i == 1;
+        s->turncompact = i == 7;
+        if (i==1 || i==5 || i==7) {
+            turnended(s);
+        }
+    }
+    s->turncompact = 0;
+    s->todoseq     = 13;
+    expect(t, "turns' ends", histmarks(&a, s), "10 11 12 13 14 15. 16 17 from 0");
+
+    i64 kept[] = {10, 12};
+    summarize(s, "S", 15, 20, {kept, countof(kept), countof(kept)}, "p");
+    expect(t, "summarize", histmarks(&a, s), "20 10 12 15. 16 17 from 15, list gone");
+    expect(t, "summarize says so", istr(&a, find(s->history[0].text, "latest messages") > 0), "1");
+
+    // The next one cuts at a message kept, older than what the last took
+    summarize(s, "T", 12, 21);
+    expect(t, "summarize again", histmarks(&a, s), "21 12 15. 16 17 from 15, list gone");
+    expect(t, "summarize alone", istr(&a, find(s->history[0].text, "latest messages") > 0), "0");
+    summarize(s, "U", 17, 22);
+    expect(t, "summarize on", histmarks(&a, s), "22 17 from 17, list gone");
+}
+
+// A summary given for all of s's history before from, numbered seq
+// (plugsummary), and what it keeps of the user's.
+static Slice<i64> givenext(Arena *a, Session *s, i64 from, i64 seq, b32 going)
+{
+    Given g   = givencut(a, s->history, s->summary.len ? 1 : 0, from, going, {}, {});
+    i64   cut = g.cut<s->history.len ? s->history[g.cut].seq : seq;
+    summarize(s, "S", cut, seq, g.kept, "p");
+    return g.kept;
+}
+
+// Summaries given one after another keep what each would if it had the
+// whole conversation before it, though the answers that tell are gone.
+static void testgiven(Test *t)
+{
+    // u the user's messages, n notices, a the agent's, t results, capital
+    // where a turn ended; | a summary of all before, ! one after which
+    // the agent doesn't go on by itself. All are numbered from 10
+    struct { Str ops; Str want; } at[] = {
+        {"uA|uA|uA|",       "10; 13; 16;"},  // as while a server runs on
+        {"uA!uA|u!",        "; 13; 16;"},
+        {"uA|!",            "10; ;"},
+        {"uA|nat|natA|uA|", "10; 10; 10; 22;"},
+        {"uat|uA|u|at|",    "10; 10 14; 17; 17;"},
+        {"Uau|u|",          "10 12; 10 12 14;"},
+    };
+    for (iz i = 0; i < countof(at); i++) {
+        Arena    a = t->perm;
+        Session *s = alloc<Session>(&a);
+        s->perm = carve(&a, 1<<18);
+        Buf b(&a, 256);
+        for (iz k = 0; k < at[i].ops.len; k++) {
+            u8 c = at[i].ops[k];
+            if (c=='|' || c=='!') {
+                Slice<i64> kept = givenext(&a, s, 10+k, 10+k, c=='|');
+                for (iz j = 0; j < kept.len; j++) {
+                    print(&b, j ? Str(" ") : Str(""));
+                    print(&b, kept[j]);
+                }
+                print(&b, k+1<at[i].ops.len ? Str("; ") : Str(";"));
+                continue;
+            }
+            Msg m = {};
+            m.role  = c=='a' || c=='A' ? ROLE_ASSISTANT : c=='t' ? ROLE_TOOL : ROLE_USER;
+            m.user  = c=='u' || c=='U';
+            m.ended = c=='A' || c=='U';
+            m.seq   = 10 + k;
+            s->history = push(&s->perm, s->history, m);
+        }
+        expect(t, concat(&a, "given ", at[i].ops), finish(&b), at[i].want);
+    }
+
+    // And at random, against the whole of it, of which what is left stays.
+    // Each may also have seen less than all (from), and now and then all
+    // before is a side chat's copy (N)
+    u64 rng = 1;
+    Str bad = "none";
+    for (i32 round = 0; round<2000 && bad=="none"; round++) {
+        Arena      a   = t->perm;
+        Session   *s   = alloc<Session>(&a);
+        Slice<Msg> all = {};
+        Buf        ops(&a, 256);
+        s->perm = carve(&a, 1<<18);
+        i64 last = 0;  // the last checkpoint
+        i64 seq  = 1;
+        while (seq < 40) {
+            rng = rng*0x9e3779b97f4a7c15u + 1;
+            i32 r = (i32)(rng >> 56);
+            if (r < 48) {
+                i64 from = seq - (r & 3);
+                from = from>last ? from : last+1;
+                b32 going = r>>2 & 1;
+                putbyte(&ops, going ? '|' : '!');
+                print(&ops, seq - from);
+                Slice<i64> want = givencut(&a, all, 0, from, going, {}, {}).kept;
+                Slice<Msg> had  = s->history;
+                Slice<i64> kept = givenext(&a, s, from, seq, going);
+                last = seq++;
+                iz k = 0;
+                for (iz i = 0; i < want.len; i++) {
+                    b32 here = 0;
+                    for (iz j = 0; j < had.len; j++) {
+                        here |= had[j].seq == want[i];
+                    }
+                    if (here && (k==kept.len || kept[k++]!=want[i])) {
+                        k = -1;
+                        break;
+                    }
+                }
+                if (k != kept.len) {
+                    bad = finish(&ops);
+                    break;
+                }
+                continue;
+            }
+            // A step's results come with its calls
+            iz results = r>=128 && r<192 ? r&3 : 0;
+            for (iz i = 0; i <= results; i++) {
+                Msg m = {};
+                m.role  = i ? ROLE_TOOL : r>=128 ? ROLE_ASSISTANT : ROLE_USER;
+                m.user  = r < 96;
+                m.ended = !i && (r>=192 || r==48);
+                m.copied = r == 96;
+                m.seq   = seq++;
+                all        = push(&a, all, m);
+                s->history = push(&s->perm, s->history, m);
+                putbyte(&ops, i ? 't' : r>=192 ? 'A' : r>=128 ? 'a' : r>96 ? 'n' :
+                              r==96 ? 'N' : r==48 ? 'U' : 'u');
+            }
+        }
+        if (bad != "none") {
+            bad = clone(&t->perm, bad);
+        }
+    }
+    expect(t, "given at random", bad, "none");
+}
+
 // What a subagent spent, as its parent reads it after the report
 // (issue #40): its context's peak against the window, its compactions,
 // its requests; and the line it goes in.
@@ -1772,6 +1945,8 @@ static void testfscmd(Test *t)
 static void test_engine(Test *t)
 {
     testfscmd(t);
+    testsummarize(t);
+    testgiven(t);
     testtaskspent(t);
     testcallimages(t);
     testdeskkeepset(t);

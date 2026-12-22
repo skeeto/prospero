@@ -10,7 +10,8 @@
                   "searchorigin", "searchother", "searchsleep", "searchtrap",
                   "searchjunk", "peek", "peekwrite", "agentinit", "notify",
                   "notifymany", "display", "compact",
-                  "compactlater"],
+                  "compactlater", "summary", "summarystep", "summarygo",
+                  "summarytitle"],
       "default": "pass",
       "description": "What it does with each call."
     },

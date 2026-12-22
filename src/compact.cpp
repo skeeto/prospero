@@ -27,8 +27,9 @@
 //
 // The transcript then becomes [system][a checkpoint user message with
 // the summary][the messages kept]. This is the one deliberate break of
-// the prompt cache: nothing else rewrites history. Everything here is
-// pure; the engine sends the request and logs the result.
+// the prompt cache: nothing else rewrites history. A plugin may also give
+// the summary itself (givencut). Everything here is pure; the engine
+// sends the request and logs the result.
 //
 // This is free and unencumbered software released into the public domain.
 
@@ -556,19 +557,101 @@ static Str rssummary(Arena *a, Arena scratch, ModelConf *mc, Str prev,
     return rsencode(a, scratch, &r, codex);
 }
 
-// The user message that stands for the compacted messages.
-static Str checkpoint(Arena *a, Str summary)
+// The user message that stands for the compacted messages. by is the
+// plugin that gave the summary, null for a model's or the harness's own,
+// and kept whether messages of the user's from before it follow it
+// (givencut).
+static Str checkpoint(Arena *a, Str summary, Str by = {}, b32 kept = 0)
 {
-    Buf b(a, summary.len + 512);
+    Buf b(a, summary.len + by.len + 1024);
     print(&b, "<conversation-checkpoint>\n"
               "The earlier part of this conversation was compacted into the "
-              "summary below. It records the work so far and is not a new "
+              "summary below");
+    if (by.len) {
+        print(&b, ", which the plugin ");
+        print(&b, by);
+        print(&b, " gave");
+    }
+    print(&b, ". It records the work so far and is not a new "
               "request: carry on from the messages that follow it, or from "
-              "its next steps if none do.\n"
-              "<summary>\n");
+              "its next steps if none do.");
+    if (kept) {
+        print(&b, " The user's latest messages follow it as they were: some of "
+                  "the work they ask for may be done already, as it says, or "
+                  "stopped by the user.");
+    }
+    print(&b, "\n<summary>\n");
     print(&b, summary);
     print(&b, "\n</summary>\n</conversation-checkpoint>");
     return finish(&b);
+}
+
+
+// A summary given (prospero_compact with PROSPERO_SUMMARY)
+//
+// A plugin may give the summary itself, its own or one that its tool had
+// the agent write, and then no model is asked for one. It stands for what
+// its writer had seen, so all that came since stays as it is. So do the
+// user's latest messages before it, whole and with what is attached to
+// them: the agent is at work on them, or has yet to begin, and a
+// summary's words for them are not the user's.
+//
+// Those are the user's messages since the latest answer that the user
+// spoke after. A turn's end alone doesn't tell: the agent may have ended
+// it to wait, for a job, a subagent or a message, and then goes on with
+// the same request in a turn that nobody's words began. One cut short,
+// as by Stop, answers nothing.
+
+// Whether after the message m a turn has ended, and neither the agent nor
+// the user has spoken since: ended says so of before it.
+static b32 endedpast(Msg *m, b32 ended)
+{
+    return m->ended || (ended && !m->user && m->role!=ROLE_ASSISTANT);
+}
+
+struct Given {
+    iz         cut;    // history[cut..] stays,
+    Slice<i64> kept;   // and the user's messages before it, by their seqs
+    i64        freed;  // tokens the prompt then has less, about
+};
+
+// What a summary for h[start..] does, given by one who had seen the
+// records before from. The cut is never between a call and its results.
+// going is whether the agent goes on after h with no word from the user.
+// An earlier checkpoint, before start, goes too.
+static Given givencut(Arena *a, Slice<Msg> h, iz start, i64 from, b32 going,
+                      Rate rate, Str summary)
+{
+    Given r = {};
+    r.cut = h.len;
+    for (; r.cut>start && h[r.cut-1].seq>=from; r.cut--) {}
+    for (; r.cut>start && r.cut<h.len && h[r.cut].role==ROLE_TOOL; r.cut--) {}
+
+    // The user's latest messages begin at open
+    iz  open  = start;
+    b32 ended = 0;
+    for (iz i = start; i < r.cut; i++) {
+        open  = h[i].copied ? i+1 : ended && h[i].user ? i : open;
+        ended = endedpast(&h[i], ended);
+    }
+    if (ended) {
+        // Then they are answered, unless the agent is next to speak
+        iz i = r.cut;
+        for (; i<h.len && !h[i].user && h[i].role!=ROLE_ASSISTANT; i++) {}
+        going = i<h.len ? !h[i].user : going;
+        open  = going ? open : r.cut;
+    }
+
+    i64 bytes = 0;
+    for (iz i = 0; i < r.cut; i++) {
+        if (i>=open && h[i].user) {
+            r.kept = push(a, r.kept, h[i].seq);
+        } else {
+            bytes += msgbytes(&h[i]);
+        }
+    }
+    r.freed = tokensof(rate, bytes) - tokensof(rate, summary.len);
+    return r;
 }
 
 
@@ -754,6 +837,30 @@ static Str summarytext(Str summary)
 {
     iz at = find(summary, filesheading);
     return at<0 ? summary : takehead(summary, at);
+}
+
+// A summary given, as it is but for its ends and its line endings, and
+// without the harness's sections it copied from the checkpoint its
+// writer saw: it gets its own (withfiles). What comes after one stays,
+// where summarytext would take it for more files.
+static Str givensummary(Arena *a, Str text)
+{
+    Str heading = trim(filesheading);
+    Buf b(a, text.len + 1);
+    b32 files = 0;  // in such a section
+    b32 gap   = 0;  // just past one: the blank line before it is enough
+    while (text.len) {
+        Cut c = cut(text, '\n');
+        Str l = endswith(c.head, "\r") ? cuttail(c.head, 1) : c.head;
+        text  = c.tail;
+        files = l==heading || (files && (startswith(l, "- read ") || startswith(l, "- wrote ")));
+        gap   = files || (gap && !l.len);
+        if (!gap) {
+            print(&b, l);
+            putbyte(&b, '\n');
+        }
+    }
+    return trim(finish(&b));
 }
 
 // Move or add a path to the end of a list, keeping the newest few.

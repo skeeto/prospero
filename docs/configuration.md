@@ -987,7 +987,8 @@ in its own folder and the folders you grant it, the hosts you grant
 it, for a call about a session, what that session's agent may do,
 asked about as the agent's own tools are, for a record, notices for an
 agent and its background jobs' output, and for both, a compaction of
-the session's context before its next request. The plugin ABI, a small
+the session's context before its next request, by Prospero's
+summarizer or with a summary the plugin gives. The plugin ABI, a small
 library to write one in C on, and eight examples are in `plugins/` of
 the source (`prospero.h`, `prospero_util.h`, and `plugins/examples`,
 where `nogrep` refuses recursive greps of a huge
@@ -999,7 +1000,7 @@ definitions in one of the agent's files, `ntfy` notifies you
 through ntfy when a session asks you something or ends its turn,
 `watch` tells the agent when a background job's output has the lines
 it's waiting for, and `checkpoint` lets the agent compact its own
-context at a task boundary it chooses). A
+context at a task boundary it chooses, with a summary it writes). A
 plugin may also be built with wasi-libc, Rust's std, Go or Emscripten,
 for WASI preview 1, whose output goes to its log: `plugins/README.md`
 says how, with a recipe for embedding an interpreter such as Lua.

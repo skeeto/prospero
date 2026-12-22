@@ -28417,6 +28417,535 @@ def plugin_compact_later(t):
     t.check(rc == 0, f"headless exit {rc}")
 
 
+def filesread(n):
+    """The harness's section of a summary, for reads of f0.txt.. to n."""
+    return "\n\n## Files (kept by the harness)" + "".join(f"\n- read f{i}.txt" for i in range(n))
+
+
+@scenario(conf=BIG, bound=40, alone=True)
+def plugin_summary(t):
+    """The checkpoint example with a summary of the agent's own
+    (PROSPERO_SUMMARY): it takes the place of all before the step that
+    gave it, whose calls and results stay whole, once they end, with no
+    summarizer asked; what the user asked stays, with its image, until
+    its turn ends with the answer; the next summary replaces this one.
+    One that would save too little is refused. A session opened again
+    sends the same, and knows what was answered."""
+    bigfiles(t, 8, 256)
+    t.put("after.txt", "after\n")
+    plugin(t, "checkpoint", "checkpoint", percent="0")
+
+    def roles(msgs):
+        return " ".join(m["role"] for m in msgs)
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        h.call("prompt", sid=sid, text="read them", images=[attached(t, h, sid, PNG)])
+        t.check(ended(h, sid, 1)["why"] == "done", "the first turn")
+        rec, = h.all("compact", sid)
+        user, = h.all("user", sid)
+        step = [e for e in h.all("assistant", sid)
+                if any(b.get("name") == "checkpoint" for b in e["blocks"])]
+        t.check(rec["kind"] == "summary" and rec["why"] == "plugin" and
+                rec["plugin"] == "checkpoint" and rec["after"] < rec["before"] and
+                not {"model", "endpoint", "ms", "usage", "focus"} & set(rec), f"the record {rec}")
+        t.check(rec["cutseq"] == step[0]["seq"] and rec.get("kept") == [user["seq"]],
+                f"what stays {rec['cutseq']} {rec['kept']}")
+        t.check(rec["summary"] == "## Goal\nMARK read them" + filesread(8),
+                f"the summary {rec['summary']!r}")
+        t.check(not t.compactions(), "no summarizer")
+        msgs = chat(t.requests()[-1])
+        t.check(roles(msgs) == "system user user assistant tool tool user", f"sent {roles(msgs)}")
+        t.check("which the plugin checkpoint gave." in msgs[1]["content"] and
+                "The user's latest messages follow it as they were" in msgs[1]["content"] and
+                "MARK read them" in msgs[1]["content"], f"the checkpoint {msgs[1]}")
+        t.check([b["type"] for b in msgs[2]["content"]] == ["text", "image_url"] and
+                msgs[2]["content"][0]["text"] == "read them", f"the prompt {str(msgs[2])[:300]}")
+        t.check("Your summary takes the place" in msgs[4]["content"] and
+                "after" in msgs[5]["content"], f"the results {msgs[4:6]}")
+        t.check("just summarized" in msgs[6]["content"], f"told {msgs[6]}")
+        t.check(lastsaid(h, sid) == "Done: read them", "went on")
+
+        h.send("prompt", sid=sid, text="two more")
+        t.check(ended(h, sid, 2)["why"] == "done", "the second turn")
+        rec = h.all("compact", sid)[-1]
+        user = h.all("user", sid)[-1]
+        t.check(rec.get("kept") == [user["seq"]] and "MARK read them" not in rec["summary"],
+                f"the second record {rec}")
+        msgs = chat(t.requests()[-1])
+        t.check(roles(msgs) == "system user user assistant tool tool user" and
+                msgs[2]["content"] == "two more" and "read them" not in json.dumps(msgs[1:]),
+                f"the second alone {json.dumps(msgs[1:])[:900]}")
+
+        h.send("prompt", sid=sid, text="too soon")
+        t.check(ended(h, sid, 3)["why"] == "done", "the third turn")
+        t.check(len(h.all("compact", sid)) == 2, "too little to save")
+        t.check(any("would save too little yet" in str(m["content"])
+                    for m in chat(t.requests()[-1])), "told so")
+        sent = chat(t.requests()[-1])[1:]
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+    h = t.headless()
+    try:
+        t.check(h.call("open", sid=sid).get("ok") == 1, "reopened")
+        n = len(t.requests())
+        h.send("prompt", sid=sid, text="read them")
+        t.check(ended(h, sid, 4)["why"] == "done", "the turn after")
+        again = chat(t.requests()[n])[1:]
+        t.check(again[:len(sent)] == sent, f"the same, opened again {json.dumps(again)[:900]}")
+        rec, user = h.all("compact", sid)[-1], h.all("user", sid)[-1]
+        t.check(rec["turn"] == 4 and rec.get("kept") == [user["seq"]],
+                f"the ones before are answered {rec} {user['seq']}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(conf=BIG, bound=30, alone=True)
+def plugin_summary_idle(t):
+    """A plugin's summary for a record (PROSPERO_SUMMARY) is refused when
+    it would save too little, is blank, or is over 64 KiB, and the flag
+    is no notice's. With PROSPERO_WAKE an idle session compacts at once,
+    in a turn of its own that makes no request: the whole conversation,
+    every turn of it answered, gives way to the summary, as it is but for
+    its line endings and the files it claimed."""
+    bigfiles(t, 8, 256)
+    plugin(t, "x", "testplug", mode="summary")
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        h.send("prompt", sid=sid, text="read them")
+        t.check(ended(h, sid, 1)["why"] == "done", "the reads")
+        chats = len(t.requests())
+        t.check(ended(h, sid, 2)["why"] == "done", "its turn ends done")
+        turn = [e for e in h.all("turn", sid) if e.get("n") == 2]
+        t.check(turn[0].get("via") == "compact", f"its turn {turn}")
+        rec, = h.all("compact", sid)
+        t.check(rec["why"] == "plugin" and rec["plugin"] == "x" and "kept" not in rec and
+                "model" not in rec and rec["cutseq"] > turn[0]["seq"], f"the record {rec}")
+        t.check(rec["summary"] == "## Goal\nIDLE-SUMMARY \x1b]0;kept\n\n## Next steps\n"
+                "Wait for the user." + filesread(8), f"the summary {rec['summary']!r}")
+        t.check(len(t.requests()) == chats and not t.compactions(), "no request")
+        h.send("prompt", sid=sid, text="again")
+        ended(h, sid, 3)
+        msgs = chat(t.requests()[-1])
+        said = [m["content"] for m in msgs[1:]]
+        t.check(len(said) == 3 and "which the plugin x gave." in said[0] and
+                "latest messages" not in said[0] and "IDLE-SUMMARY" in said[0] and
+                "again" in said[1:] and "just summarized" in "".join(said[1:]) and
+                {m["role"] for m in msgs[1:]} == {"user"}, f"the next request {said}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+    log = pluglog(t, "x")
+    for want in ("early summary returned -7", "blank summary returned -6",
+                 "no summary returned -6", "notify with a summary's flag returned -6",
+                 "summary too long returned -7", ": summary returned 0",
+                 "summary again returned -3"):
+        t.check(want in log, f"{want!r} in the log {log!r}")
+
+
+@scenario(conf=BIG, bound=30, alone=True)
+def plugin_summary_step(t):
+    """A plugin's summary for a record of a turn at work stands for all up
+    to that record: what came after it stays, and what the user asked,
+    and the turn goes on, told that the summary may cover work on that."""
+    bigfiles(t, 8, 256)
+    plugin(t, "x", "testplug", mode="summarystep")
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        h.send("prompt", sid=sid, text="read them")
+        deadline = time.time() + 10
+        while "summary for a step" not in pluglog(t, "x") and time.time() < deadline:
+            time.sleep(0.05)
+        t.put("go.flag", "")
+        end = ended(h, sid, 1)
+        t.check("summary for a step returned 0" in pluglog(t, "x"), f"asked {pluglog(t, 'x')!r}")
+        rec, = h.all("compact", sid)
+        ends = h.all("tool.end", sid)
+        t.check(ends[5]["seq"] < rec["cutseq"] < ends[6]["seq"] and
+                rec.get("kept") == [h.all("user", sid)[0]["seq"]], f"what stays {rec} {ends[5]['seq']}")
+        t.check(end["why"] == "done" and len(h.all("turn", sid)) == 1 and
+                "All files read." in json.dumps(h.all("assistant", sid)[-1]), f"went on: {end}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+    msgs = next(chat(q) for q in t.requests() if checkpointed(chat(q)))
+    t.check([m["role"] for m in msgs[1:5]] == ["user", "user", "assistant", "tool"] and
+            "STEP-SUMMARY" in msgs[1]["content"] and
+            "may be done already, as it says" in msgs[1]["content"] and
+            msgs[2]["content"] == "read them", f"sent {json.dumps(msgs[1:3])}")
+    results = "".join(m["content"] for m in msgs if m["role"] == "tool")
+    t.check("flagged" in results and "line" not in results, f"the results after it {results!r}")
+    t.check(not t.compactions(), "no summarizer")
+
+
+@scenario(conf=BIG, bound=30, alone=True)
+def plugin_summary_answer(t):
+    """A plugin's summary for a record of a step whose request, already
+    made, brought the answer: it comes at the next prompt, and the answer,
+    which its writer hadn't seen, stays, with the question before it."""
+    bigfiles(t, 8, 256)
+    plugin(t, "x", "testplug", mode="summarystep")
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        h.send("prompt", sid=sid, text="read them")
+        t.check(ended(h, sid, 1)["why"] == "done", "the first turn")
+        deadline = time.time() + 10
+        while "summary for a step" not in pluglog(t, "x") and time.time() < deadline:
+            time.sleep(0.05)
+        t.check("summary for a step returned 0" in pluglog(t, "x"), f"asked {pluglog(t, 'x')!r}")
+        t.check(not h.all("compact", sid), "waits for the next turn")
+        h.send("prompt", sid=sid, text="again")
+        t.check(ended(h, sid, 2)["why"] == "done", "the second turn")
+        rec, = h.all("compact", sid)
+        first, second = h.all("user", sid)
+        answer = h.all("assistant", sid)[-2]
+        t.check(rec.get("kept") == [first["seq"]] and rec["cutseq"] == answer["seq"],
+                f"what stays {rec} {answer['seq']}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+    msgs = chat(t.requests()[-1])
+    t.check([m["role"] for m in msgs[1:5]] == ["user", "user", "assistant", "user"] and
+            "STEP-SUMMARY" in msgs[1]["content"] and
+            [m["content"] for m in msgs[2:5]] == ["read them", "Answer to: read them", "again"],
+            f"sent {json.dumps(msgs[1:])[:900]}")
+
+
+@scenario(conf=BIG, bound=30, alone=True)
+def plugin_summary_wait(t):
+    """A turn that ended only to wait for a background job didn't answer
+    the user: in the turn that the job's end starts, a summary leaves
+    what they asked where it is. Once that turn has ended and they speak
+    again, it goes with the next."""
+    bigfiles(t, 8, 256)
+    plugin(t, "checkpoint", "checkpoint", percent="0")
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        h.send("prompt", sid=sid, text="read them")
+        t.check(ended(h, sid, 1)["why"] == "done", "the turn that waits")
+        t.put("go.flag", "")
+        t.check(ended(h, sid, 2)["why"] == "done", "the job's turn")
+        h.send("prompt", sid=sid, text="two more")
+        t.check(ended(h, sid, 3)["why"] == "done", "the next")
+        first, second = h.all("user", sid)
+        recs = h.all("compact", sid)
+        t.check([e.get("via") for e in h.all("turn", sid)] == [None, "job", None] and
+                [(e["turn"], e.get("kept")) for e in recs] ==
+                [(2, [first["seq"]]), (3, [second["seq"]])], f"what stays {recs}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+    msgs = next(chat(q) for q in t.requests() if checkpointed(chat(q)))
+    t.check([m["role"] for m in msgs[1:5]] == ["user", "user", "assistant", "tool"] and
+            msgs[2]["content"] == "read them", f"sent {json.dumps(msgs[1:])[:900]}")
+
+
+def renamed(t, h, sid, want):
+    """Name session sid, for which the plugin x, a testplug of the mode
+    summarytitle, gives a summary; its call returns want."""
+    said = f"summary at a title returned {want}\n"
+    t.check(h.call("rename", sid=sid, title="Mine").get("ok") == 1, "renamed")
+    deadline = time.time() + 10
+    while said not in pluglog(t, "x") and time.time() < deadline:
+        time.sleep(0.05)
+    t.check(said in pluglog(t, "x"), f"{said!r} in {pluglog(t, 'x')!r}")
+
+
+@scenario(conf=BIG, bound=30, alone=True)
+def plugin_summary_waiting(t):
+    """A session that is idle while it waits for a background job goes on
+    with what the user asked once that ends: a summary given meanwhile
+    leaves it where it is."""
+    bigfiles(t, 8, 256)
+    plugin(t, "x", "testplug", mode="summarytitle")
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        h.send("prompt", sid=sid, text="read them")
+        t.check(ended(h, sid, 1)["why"] == "done", "the turn that waits")
+        renamed(t, h, sid, 0)
+        t.check(ended(h, sid, 2)["why"] == "done", "the summary's own turn")
+        rec, = h.all("compact", sid)
+        t.check(rec.get("kept") == [h.all("user", sid)[0]["seq"]], f"what stays {rec}")
+        t.put("go.flag", "")
+        t.check(ended(h, sid, 3)["why"] == "done", "the job's turn")
+        t.check([e.get("via") for e in h.all("turn", sid)] == [None, "compact", "job"],
+                f"the turns {h.all('turn', sid)}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+    said = [m["content"] for m in chat(t.requests()[-1])[1:]]
+    t.check("TITLE-SUMMARY" in said[0] and said[1] == "read them" and
+            any("Background job 1" in x for x in said[2:]), f"sent {said}")
+
+
+@scenario(conf=BIG, bound=30, alone=True)
+def plugin_summary_jobturn(t):
+    """A summary given at the end of a turn that waits for a background
+    job, for the next turn, is used as the job's end starts that one: the
+    agent goes on there with what the user asked, so that stays."""
+    bigfiles(t, 8, 256)
+    plugin(t, "x", "testplug", mode="summarygo")
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        h.send("prompt", sid=sid, text="read them")
+        t.check(ended(h, sid, 1)["why"] == "done", "the turn that waits")
+        t.host.write(plugdata(t, "x", "go1"), "")
+        deadline = time.time() + 10
+        while "summary 1 returned 0\n" not in pluglog(t, "x") and time.time() < deadline:
+            time.sleep(0.05)
+        t.check("summary 1 returned 0\n" in pluglog(t, "x"), f"asked {pluglog(t, 'x')!r}")
+        t.check(not h.all("compact", sid), "it waits for the next turn")
+        t.put("go.flag", "")
+        t.check(ended(h, sid, 2)["why"] == "done", "the job's turn")
+        t.host.write(plugdata(t, "x", "no2"), "")
+        rec, = h.all("compact", sid)
+        t.check([e.get("via") for e in h.all("turn", sid)] == [None, "job"] and
+                rec.get("kept") == [h.all("user", sid)[0]["seq"]], f"what stays {rec}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+    said = [m["content"] for m in chat(t.requests()[-1])[1:]]
+    t.check("LATE-SUMMARY" in said[0] and said[1] == "read them" and
+            any("Background job 1" in x for x in said[2:]), f"sent {said}")
+
+
+@scenario(conf=BIG, bound=30, alone=True)
+def plugin_summary_subagent(t):
+    """A subagent that waits for its background job has no turn of a
+    summary's own, PROSPERO_WAKE or not: it is used as the job's end
+    starts the next, where the subagent goes on with its task."""
+    bigfiles(t, 8, 256)
+    plugin(t, "x", "testplug", mode="summarytitle")
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        h.send("prompt", sid=sid, text="go")
+        kid = h.wait(lambda e: e.get("ev") == "session" and e.get("parent") == sid)["sid"]
+        t.check(ended(h, kid, 1)["why"] == "done", "the turn that waits")
+        renamed(t, h, kid, 0)
+        t.check(not h.all("compact", kid), "it waits for the next turn")
+        t.put("go.flag", "")
+        t.check(ended(h, sid, 1)["why"] == "done", "the report")
+        rec, = h.all("compact", kid)
+        t.check([e.get("via") for e in h.all("turn", kid)][1:] == ["job"] and
+                rec.get("kept") == [h.all("user", kid)[0]["seq"]], f"what stays {rec}")
+        end, = h.all("tool.end", sid)
+        t.check("Done: read them" in end["text"], f"its report {end}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(conf=BIG, bound=30, alone=True)
+def plugin_summary_side(t):
+    """In a side chat, a summary leaves only what the user asked there:
+    the main session's request isn't the side chat's to go on with, even
+    if its turn was stopped, which answers nothing, nor if a message
+    begins the side chat's first turn. Nor is it a fork's of the side
+    chat. It is once the user continues it there."""
+    bigfiles(t, 8, 256)
+    plugin(t, "checkpoint", "checkpoint", percent="0")
+    h = t.headless()
+
+    def copied(of, **how):
+        r = h.call("fork", sid=of, **how)
+        t.check(r.get("ok") == 1, f"a copy {r}")
+        t.check(h.call("open", sid=r["sid"]).get("ok") == 1, "opened")
+        return r["sid"]
+
+    def stays(side, texts):
+        t.check(ended(h, side, 2)["why"] == "done", "its turn")
+        rec, = h.all("compact", side)
+        said = {e["seq"]: e["text"] for s in (sid, side) for e in h.all("user", s)}
+        kept = [said.get(seq) for seq in rec.get("kept", [])]
+        t.check(kept == texts, f"what stays {kept}, not {texts}: {rec}")
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        h.send("prompt", sid=sid, text="read them")
+        h.wait(lambda e: e.get("ev") == "tool.start" and e.get("sid") == sid and
+               e.get("name") == "shell")
+        t.check(h.call("cancel", sid=sid).get("ok") == 1, "stopped")
+        t.check(ended(h, sid, 1)["why"] == "cancel", "the main session's turn")
+        side = copied(sid, side=1)
+        for s in (side, copied(side)):
+            h.send("prompt", sid=s, text="why?")
+            stays(s, ["why?"])
+        side  = copied(sid, side=1)
+        other = h.call("new", cwd=t.work, model=t.model2, endpoint="fake")["sid"]
+        h.send("prompt", sid=other, text=f"send to {side}")
+        stays(side, [])
+        side = copied(sid, side=1)
+        t.check(h.call("continue", sid=side).get("ok") == 1, "continued")
+        stays(side, ["read them"])
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(conf=BIG, bound=30, alone=True)
+def plugin_summary_offline(t):
+    """A summary given to a session just opened again, whose endpoint
+    never answers: nothing is asked of it, not even the model's listing,
+    and with every turn answered before, nothing of them stays."""
+    bigfiles(t, 8, 256)
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        h.send("prompt", sid=sid, text="read them")
+        t.check(ended(h, sid, 1)["why"] == "done", "the reads")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+    conf = t.host.read(t.config)
+    at = f"[endpoint fake]\nurl = {t.host.url}/"
+    t.check(conf.count(at) == 1, f"the endpoint {conf!r}")
+    t.host.write(t.config, conf.replace(at, at + "silent/"))
+    plugin(t, "x", "testplug", mode="summarytitle")
+    h = t.headless()
+    try:
+        r = h.call("open", sid=sid, endpoint="fake")
+        t.check(r.get("ok") == 1, f"reopened {r}")
+        renamed(t, h, sid, 0)
+        end = ended(h, sid, 2)
+        rec, = h.all("compact", sid)
+        t.check(end["why"] == "done" and "TITLE-SUMMARY" in rec["summary"] and
+                "kept" not in rec, f"compacted {rec}, {end}")
+        t.check(not h.all("note", sid) and not h.all("retry", sid) and
+                not fake_provider.STATE.silent, "with nothing amiss, and nothing asked: "
+                f"{fake_provider.STATE.silent}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(conf=BIG, bound=30, alone=True)
+def plugin_summary_pretty(t):
+    """--pretty names the plugin that gave a summary, and no model."""
+    bigfiles(t, 8, 256)
+    t.put("after.txt", "AFTER\n")
+    plugin(t, "x", "checkpoint")
+    r = t.run("read them", extra=("--pretty",))
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    cps = [x for x in rawlines(r) if x.startswith("[compacted: ")]
+    t.check(len(cps) == 1 and cps[0].startswith("[compacted: a summary given by the plugin x, "
+            "about ") and "asked" not in cps[0], f"the compaction: {cps}")
+
+
+@scenario(conf=BIG, bound=40, alone=True)
+def plugin_summary_late(t):
+    """A plugin's summary whose record the conversation has left behind: a
+    compaction since then, whose summary its writer can't have seen, is
+    EEXIST; a rewind of the record, EINVAL, as is another session's
+    record. One that waits for the next turn is let go, with a note, when
+    the user compacts first."""
+    bigfiles(t, 8, 256)
+    plugin(t, "x", "testplug", mode="summarygo")
+    h = t.headless()
+
+    def go(turn, want=None):
+        t.host.write(plugdata(t, "x", f"{'no' if want is None else 'go'}{turn}"), "")
+        said = f"summary {turn} returned "
+        deadline = time.time() + 10
+        while want is not None and said not in pluglog(t, "x") and time.time() < deadline:
+            time.sleep(0.05)
+        t.check(want is None or f"{said}{want}\n" in pluglog(t, "x"),
+                f"{said}{want}: {pluglog(t, 'x')!r}")
+
+    def turn(n, text=None):
+        if text:
+            h.send("prompt", sid=sid, text=text)
+        else:
+            r = h.call("compact", sid=sid)
+            t.check(r.get("ok") == 1, f"compact {r}")
+        t.check(ended(h, sid, n)["why"] == "done", f"turn {n}")
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        turn(1, "read them")
+        turn(2)
+        go(1, -3)
+        go(2)
+        turn(3, "again")
+        r = h.call("cut", sid=sid, turn=3)
+        t.check(r.get("ok") == 1, f"cut {r}")
+        go(3, -6)
+        turn(4, "read them")
+        go(4, 0)
+        turn(5)
+        go(5)
+        notes = [e["text"] for e in h.all("note", sid)]
+        t.check(notes == ["the summary the plugin x gave was let go: the conversation "
+                          "was compacted before it came"], f"let go {notes}")
+        cps = h.all("compact", sid)
+        t.check([c["why"] for c in cps] == ["manual", "manual"], f"the user's alone {cps}")
+        turn(6, "again")
+        t.check(not any("LATE-SUMMARY" in str(chat(q)) for q in t.requests()), "never sent")
+        go(6)
+        other = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        h.send("prompt", sid=other, text="again")
+        ended(h, other, 1)
+        go("for another", -6)
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(conf=BIG, bound=30, alone=True)
+def plugin_summary_cancel(t):
+    """A turn cancelled in the step that gave a summary: it waits for the
+    next turn, whose request it comes before, and what the user asked in
+    the turn cut short stays, never answered."""
+    bigfiles(t, 8, 256)
+    plugin(t, "checkpoint", "checkpoint", percent="0")
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        h.send("prompt", sid=sid, text="read them")
+        h.wait(lambda e: e.get("ev") == "tool.start" and e.get("sid") == sid and
+               e.get("name") == "shell")
+        h.call("cancel", sid=sid)
+        t.check(ended(h, sid, 1)["why"] == "cancel", "cancelled")
+        t.check(not h.all("compact", sid), "not in the turn cut short")
+        h.send("prompt", sid=sid, text="again")
+        t.check(ended(h, sid, 2)["why"] == "done", "the next turn")
+        rec, = h.all("compact", sid)
+        first, second = h.all("user", sid)
+        t.check(rec.get("kept") == [first["seq"]] and rec["cutseq"] < second["seq"] < rec["seq"],
+                f"the record {rec}")
+        msgs = chat(t.requests()[-1])
+        t.check([m["role"] for m in msgs[:7]] ==
+                ["system", "user", "user", "assistant", "tool", "tool", "user"] and
+                "CANCEL-SUMMARY" in msgs[1]["content"] and
+                "or stopped by the user" in msgs[1]["content"] and
+                msgs[2]["content"] == "read them" and
+                msgs[6]["content"] == "again", f"sent {json.dumps(msgs[1:])[:900]}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(conf=BIG, bound=30, alone=True)
+def plugin_summary_todo(t):
+    """After a summary that took the todo list's calls, the end-of-turn
+    nudge lists the open items, though the user's message that stays is
+    older than the list."""
+    bigfiles(t, 8, 256)
+    plugin(t, "checkpoint", "checkpoint", percent="0")
+    r = t.run("read them")
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    t.check(len(r.all("compact")) == 1, f"compacted {r.all('compact')}")
+    texts = [e["text"] for e in r.all("nudge")]
+    t.check(texts and "not done:\n[>] sum them\n" in texts[0], f"listed {texts}")
+    t.check(all("in progress: sum them." in x for x in texts[1:]), f"then one line {texts}")
+
+
 def main():
     # No container runtime unless a scenario gives one: the machine's own
     # Docker would change the task tool, and leave its commands running

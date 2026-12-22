@@ -406,6 +406,7 @@ struct ViewCard {
     Str  model;      // the summary's
     Str  focus;      // what a /compact or a plugin asked it to keep, one line
     Str  plugin;     // the plugin that asked for it (why plugin)
+    b32  given;      //   or that gave the summary itself: no model
     b32  rebuilt;    // a summary's: the system prompt built again
     Str  changed;    // and what it has new, "instructions, memory"
     i64  ms;
@@ -588,6 +589,7 @@ struct ViewMsg {
     b32       fold;       // its header shows and hides the rest
     i32       cuts;       // cuts in force that hide it: rewound away
     b32       md;         // markdown, not plain text
+    b32       incontext;  // the user's, left as it is by a summary (kept)
     b32       front;      // a file's Markdown: its frontmatter a table
     b32       lines;      // a chunk of a file's lines (addlines)
     i32       line0;      //   and its first line's number
@@ -4063,18 +4065,28 @@ static b32 viewrecord(View *v, Arena scratch, EvRec *r)
         c->before = jsonint(jsonget(j, "before"), 0);
         c->after  = jsonint(jsonget(j, "after"), 0);
         c->model  = clone(&v->aux, jsonstr(jsonget(j, "model")));
+        c->given  = why=="plugin" && jsonget(j, "model")->type!=JSON_STRING;
         c->ms     = jsonint(jsonget(j, "ms"), 0);
         workflush(v);
         v->work.compact += c->ms>0 ? c->ms : 0;
         v->turnwork     += c->ms>0 ? c->ms : 0;
         Str text  = {};
         if (kind == "summary") {
-            i64 cut = jsonint(jsonget(j, "cutseq"), v->cutseq);
+            // It stands for the messages the agent still had, up to its
+            // cut, but for the user's it left as they were (kept)
+            i64   cut  = jsonint(jsonget(j, "cutseq"), v->cutseq);
+            Json *kept = jsonget(j, "kept")->child;
             for (iz i = 0; i < v->msgs.len; i++) {
                 ViewMsg *m    = &v->msgs[i];
                 b32      talk = m->role==VIEW_USER || m->role==VIEW_ASSISTANT ||
                                 m->role==VIEW_THINK || m->role==VIEW_TOOL;
-                c->count += talk && m->seq>=v->cutseq && m->seq<cut && m->seq;
+                b32      had  = m->seq>=v->cutseq || m->incontext;
+                if (!talk || !m->seq || m->seq>=cut || !had) {
+                    continue;
+                }
+                for (; kept && jsonint(kept, 0)<m->seq; kept = kept->next) {}
+                m->incontext = kept && jsonint(kept, 0)==m->seq;
+                c->count += !m->incontext;
             }
             v->cutseq = cut>v->cutseq ? cut : v->cutseq;
             c->rebuilt = jsonint(jsonget(j, "rebuilt"), 0) != 0;

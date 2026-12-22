@@ -103,6 +103,7 @@ class State:
         self.redacted = set()  # Anthropic: redacted data given out
         self.caches = {}    # Anthropic: model -> {prefix hash: tokens}
         self.listings = []  # Anthropic: headers of /v1/models requests
+        self.silent = []    # what was asked of an endpoint that never answers
         self.web = []       # web tools: requests to /web/ and /searxng/
         self.encs = {}      # Responses: encrypted_content -> its reasoning
         self.cg = {"n": 0, "codes": {}, "access": set(), "refresh": set(),
@@ -6313,6 +6314,31 @@ def sc_compact_manual(model, n, req):
         yield from real_answer(model, req, "All files read.")
 
 
+def sc_plugin_summary_side(model, n, req):
+    # "read them": four big reads, then a command that the test stops; in
+    # a side chat, after those, also for "why?": two more, a checkpoint
+    # and an answer
+    said, k = prompted(req, ("read them", "why?"))
+    k += 5 if said == "why?" else 0
+    if "SIDE-SUMMARY" in json.dumps(req["messages"][1:]):
+        yield from real_answer(model, req, "Because.")
+    elif k == 4:
+        yield from real_tool(model, req, n, "shell", {"command": "sleep 30"})
+    elif k < 7:
+        yield from real_tool(model, req, n, "read", {"path": f"f{k}.txt"})
+    else:
+        yield from real_tool(model, req, n, "checkpoint", {"summary": "SIDE-SUMMARY"})
+
+
+def sc_plugin_summary_side_b(model, n, req):
+    # Another session, which sends the one its prompt names a message
+    if n == 0:
+        to = last_user_text(req).split()[-1]
+        yield from real_tool(model, req, n, "send_message", {"to": to, "text": "the answer is 7"})
+    else:
+        yield from real_answer(model, req, "Sent.")
+
+
 def sc_compact_soon(model, n, req):
     # Big reads, eight for "read them" and two for "two more", then an
     # answer; any other prompt, at once. Notices are user messages too,
@@ -8290,7 +8316,7 @@ def sc_plugin_checkpoint_fail(model, n, req):
     if left:
         yield from real_tool(model, req, n, "read", {"path": f"f{left[0]}.txt"})
     elif "Your context is compacted once" not in seen:
-        yield from real_tool(model, req, n, "checkpoint", {"focus": "anything"})
+        yield from real_tool(model, req, n, "checkpoint", {"summary": " ", "focus": "anything"})
     elif "after.txt" not in seen:
         yield from real_tool(model, req, n, "read", {"path": "after.txt"})
     else:
@@ -8306,6 +8332,148 @@ def sc_plugin_checkpoint_fail_compact(model, n, req):
 
 sc_plugin_compact_idle = sc_compact_manual
 sc_plugin_compact_later = sc_compact_manual
+sc_plugin_summary_idle = sc_compact_manual
+
+
+def prompted(req, prompts):
+    """The latest of prompts in a request, and how many tool results
+    came since: notices are user messages too. Without one, the system
+    prompt, and all results."""
+    msgs = req.get("messages", [])
+
+    def said(m):
+        c = m.get("content")
+        return c if isinstance(c, str) else "".join(b.get("text", "") for b in c or [])
+    at = max((i for i, m in enumerate(msgs) if m.get("role") == "user" and said(m) in prompts),
+             default=0)
+    return said(msgs[at]), sum(m.get("role") == "tool" for m in msgs[at+1:])
+
+
+def real_tools(model, req, n, items):
+    yield S.head()
+    for i, (name, args) in enumerate(items):
+        yield from call(model, i, f"call_{n}_{i}", name, args, 2)
+    yield from real_finish(model, req, "tool_calls")
+
+
+def sc_plugin_summary(model, n, req):
+    # Big reads, then a checkpoint with a summary of the agent's own,
+    # beside another call, and an answer: "read them" eight reads, "two
+    # more" two; "too soon" checkpoints at once, "again" answers
+    reads = {"read them": 8, "two more": 2, "too soon": 0, "again": 0}
+    said, k = prompted(req, reads)
+    mark = "MARK " + said
+    if said == "again" or mark in json.dumps([m.get("tool_calls") for m in req["messages"]]):
+        yield from real_answer(model, req, "Done: " + said)
+    elif k < reads[said]:
+        yield from real_tool(model, req, n, "read", {"path": f"f{k}.txt"})
+    else:
+        yield from real_tools(model, req, n, [
+            ("checkpoint", {"summary": f"## Goal\n{mark}", "focus": "not used"}),
+            ("read", {"path": "after.txt"})])
+
+
+def sc_plugin_summary_late(model, n, req):
+    # "read them": eight big reads, then an answer; "again" answers
+    said, k = prompted(req, ("read them", "again"))
+    if said == "read them" and k < 8:
+        yield from real_tool(model, req, n, "read", {"path": f"f{k}.txt"})
+    else:
+        yield from real_answer(model, req, "Done.")
+
+
+sc_plugin_summary_pretty = sc_plugin_summary
+
+
+def sc_plugin_summary_answer(model, n, req):
+    # "read them": six big reads, then an answer; "again" answers
+    said, k = prompted(req, ("read them", "again"))
+    if said == "read them" and k < 6:
+        yield from real_tool(model, req, n, "read", {"path": f"f{k}.txt"})
+    else:
+        yield from real_answer(model, req, "Answer to: " + said)
+
+
+def sc_plugin_summary_wait(model, n, req):
+    # "read them": eight big reads, a command in the background until the
+    # test says, and an answer that waits for it, whose end starts a turn;
+    # "two more": two big reads. Then for each, unless a plugin gave a
+    # summary meanwhile, a checkpoint, and an answer
+    said, k = prompted(req, ("read them", "two more"))
+    text = json.dumps(req["messages"][1:])
+    first = said == "read them"
+    mark = "FIRST-SUMMARY" if first else "SECOND-SUMMARY"
+    if mark in text or "TITLE-SUMMARY" in text or "LATE-SUMMARY" in text:
+        yield from real_answer(model, req, "Done: " + said)
+    elif k < (8 if first else 2):
+        yield from real_tool(model, req, n, "read", {"path": f"f{k}.txt"})
+    elif first and k == 8:
+        cmd = "while [ ! -e go.flag ]; do sleep 0.05; done; echo built"
+        yield from real_tool(model, req, n, "shell", {"command": cmd, "background": True})
+    elif first and "once it is built" not in text:
+        yield from real_answer(model, req, "I'll report once it is built.")
+    else:
+        yield from real_tool(model, req, n, "checkpoint", {"summary": mark})
+
+
+sc_plugin_summary_waiting = sc_plugin_summary_wait
+sc_plugin_summary_jobturn = sc_plugin_summary_wait
+sc_plugin_summary_subagent_b = sc_plugin_summary_wait
+
+
+def sc_plugin_summary_subagent(model, n, req):
+    # A subagent told to "read them", and an answer
+    if step(req) == 0:
+        yield from real_tool(model, req, n, "task", {
+            "description": "Child", "model": second(model), "prompt": "read them"})
+    else:
+        yield from real_answer(model, req, "Heard.")
+
+
+sc_plugin_summary_offline = sc_plugin_summary_answer
+
+
+def sc_plugin_summary_step(model, n, req):
+    # Six big reads, a command that waits until the test has seen the
+    # plugin give its summary, two more reads, and an answer
+    calls = json.dumps([m.get("tool_calls") for m in req["messages"]])
+    waited = "go.flag" in calls
+    k = max(map(int, re.findall(r"f(\d)\.txt", calls)), default=5 if waited else -1) + 1
+    if k == 6 and not waited:
+        cmd = "while [ ! -e go.flag ]; do sleep 0.1; done; echo flagged"
+        yield from real_tool(model, req, n, "shell", {"command": cmd})
+    elif k < 8:
+        yield from real_tool(model, req, n, "read", {"path": f"f{k}.txt"})
+    else:
+        yield from real_answer(model, req, "All files read.")
+
+
+def sc_plugin_summary_cancel(model, n, req):
+    # "read them": eight big reads, then a checkpoint beside a command
+    # that the test cancels; "again" answers
+    said, k = prompted(req, ("read them", "again"))
+    if said == "again":
+        yield from real_answer(model, req, "Again.")
+    elif k < 8:
+        yield from real_tool(model, req, n, "read", {"path": f"f{k}.txt"})
+    else:
+        yield from real_tools(model, req, n, [
+            ("checkpoint", {"summary": "CANCEL-SUMMARY"}),
+            ("shell", {"command": "sleep 30"})])
+
+
+def sc_plugin_summary_todo(model, n, req):
+    # A list, eight big reads, a checkpoint, and answers with it undone
+    said, k = prompted(req, ("read them",))
+    if "TODO-SUMMARY" in json.dumps(req["messages"]):
+        yield from real_answer(model, req, "Not yet.")
+    elif k == 0:
+        yield from real_tool(model, req, n, "todo_write",
+                             {"todos": [{"content": "sum them", "status": "in_progress"}]})
+    elif k < 9:
+        yield from real_tool(model, req, n, "read", {"path": f"f{k-1}.txt"})
+    else:
+        yield from real_tool(model, req, n, "checkpoint", {"summary": "TODO-SUMMARY"})
 
 
 SCENARIOS = {name[3:]: fn for name, fn in globals().items()
@@ -8359,6 +8527,11 @@ class Handler(BaseHTTPRequestHandler):
         q = urllib.parse.parse_qs(url.query)
         if path.startswith("/copilot-gh/") or path.startswith("/copilot/"):
             cp_get(self, url, path)
+            return
+        if path.startswith("/silent/"):
+            with STATE.lock:
+                STATE.silent.append(path)
+            self.wait(60)  # an endpoint that never answers
             return
         if path.startswith("/chatgpt/"):
             cg_get(self, url, path)

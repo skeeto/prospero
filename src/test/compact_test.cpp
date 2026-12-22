@@ -309,6 +309,107 @@ static void test_compact(Test *t)
         expect(t, "compactable all kept", istr(a, compactable(h, 3, none)), "0");
     }
 
+    // A summary given: it replaces what its writer had seen, never part
+    // of a step, but for the user's latest messages. Of each history,
+    // numbered from 10, u is the user's, n a notice, a and t the agent's
+    // calls and their results, and A and T one that a turn ended with
+    {
+        Rate none = {};
+        struct { Str msgs; iz start; i64 from; b32 going; Str want; } at[] = {
+            {"uatAunattat", 0, 19, 1, "9 14"},   // a tool's, called in the step of 19
+            {"uatAunattat", 0, 21, 1, "11 14"},  // a record's, all of it seen
+            {"uatAunattat", 0, 18, 1, "6 14"},   // a step half seen stays whole
+            {"uatAunattat", 0, 17, 1, "6 14"},
+            {"uatAunattat", 0, 16, 1, "6 14"},
+            {"uatAunattat", 0, 14, 1, "4"},      // seen before the user went on
+            {"uatAunattat", 0, 10, 1, "0"},
+            {"natAunattat", 1, 10, 1, "1"},      // the checkpoint alone,
+            {"natatuat",    1, 18, 1, "8 15"},   // never one of the user's
+
+            // Answered, as nobody goes on; but not while the agent waits
+            {"uatA",     0, 14, 0, "4"},
+            {"uatA",     0, 14, 1, "4 10"},
+            {"uatAn",    0, 14, 1, "4 10"},
+            {"uatAn",    0, 15, 1, "5 10"},
+            {"uatAnat",  0, 15, 0, "5 10"},      // nor if it went on since
+            {"uatAnat",  0, 17, 1, "7 10"},
+            {"uAnAnA",   0, 16, 1, "6 10"},
+            {"uAnAnA",   0, 16, 0, "6"},
+            {"uAnAnAu",  0, 16, 1, "6"},
+            {"uAnAnAu",  0, 17, 1, "7 16"},
+            {"uAna",     0, 14, 0, "4 10"},      // cut short there
+            {"uAnatu",   0, 16, 1, "6 10 15"},   // steered there
+
+            // Only the latest answered turn counts, and all said since
+            {"uAuAu",    0, 15, 1, "5 14"},
+            {"uAuuat",   0, 16, 1, "6 12 13"},
+
+            // Its writer hadn't seen the answer, which stays after it
+            {"uatA",     0, 12, 0, "1 10"},
+            {"uatAu",    0, 12, 1, "1 10"},
+            {"uatA",     0, 11, 0, "1 10"},
+
+            // Nor who spoke after it, past the notices
+            {"uatAnu",   0, 14, 1, "4"},
+            {"uatAnat",  0, 14, 0, "4 10"},
+            {"uatAn",    0, 14, 0, "4"},
+
+            // Cut short, before the agent said anything or after
+            {"uuat",     0, 12, 1, "2 10 11"},
+            {"uatuat",   0, 14, 1, "4 10 13"},
+            {"uAuatuA",  0, 17, 0, "7"},
+            {"uAuatuA",  0, 17, 1, "7 12 15"},
+
+            // A side chat's log, cut into the main session's turn
+            {"uatTnuat", 0, 16, 1, "6 15"},
+            {"Tnuat",    0, 13, 1, "3 12"},
+
+            // Nothing before the end of its copy (N), whoever speaks next
+            {"uatNuat",  0, 15, 1, "5 14"},
+            {"uatNat",   0, 14, 1, "4"},
+            {"uatNatuat", 0, 17, 1, "7 16"},
+            {"uANat",    0, 13, 0, "3"},
+            {"uatN",     0, 14, 1, "4"},
+        };
+        for (iz i = 0; i < countof(at); i++) {
+            Arena      r   = *a;
+            Slice<Msg> h   = {};
+            i64        all = 0;
+            for (iz k = 0; k < at[i].msgs.len; k++) {
+                u8  c = at[i].msgs[k];
+                Msg m = testmsg(&r, c=='a' || c=='A' ? ROLE_ASSISTANT :
+                                    c=='t' || c=='T' ? ROLE_TOOL      :
+                                                       ROLE_USER, 4000, "read");
+                m.seq   = 10 + k;
+                m.user  = c == 'u';
+                m.ended = c=='A' || c=='T';
+                m.copied = c == 'N';
+                h    = push(&r, h, m);
+                all += msgbytes(&m);
+            }
+            Given g = givencut(&r, h, at[i].start, at[i].from, at[i].going, none, {});
+            Buf b(&r, 64);
+            print(&b, (i64)g.cut);
+            i64 left = 0;
+            for (iz k = 0; k < g.kept.len; k++) {
+                print(&b, " ");
+                print(&b, g.kept[k]);
+                left += msgbytes(&h[(iz)g.kept[k]-10]);
+            }
+            for (iz k = g.cut; k < h.len; k++) {
+                left += msgbytes(&h[k]);
+            }
+            Str name = concat(&r, istr(&r, i), concat(&r, " ", at[i].msgs));
+            expect(t, concat(&r, "givencut ", name), finish(&b), at[i].want);
+            expect(t, concat(&r, "givencut freed ", name), istr(&r, g.freed),
+                   istr(&r, tokensof(none, all - left)));
+            g = givencut(&r, h, at[i].start, at[i].from, at[i].going, none,
+                         takehead(h[0].text, 400));
+            expect(t, concat(&r, "givencut less its own ", name), istr(&r, g.freed),
+                   istr(&r, tokensof(none, all - left) - 100));
+        }
+    }
+
     // Checkpoints and files
     {
         expect(t, "checkpoint", checkpoint(a, "S"),
@@ -317,12 +418,38 @@ static void test_compact(Test *t)
                "the work so far and is not a new request: carry on from the "
                "messages that follow it, or from its next steps if none do.\n"
                "<summary>\nS\n</summary>\n</conversation-checkpoint>");
+        expect(t, "checkpoint given", checkpoint(a, "S", "p", 1),
+               "<conversation-checkpoint>\nThe earlier part of this "
+               "conversation was compacted into the summary below, which the "
+               "plugin p gave. It records the work so far and is not a new "
+               "request: carry on from the messages that follow it, or from "
+               "its next steps if none do. The user's latest messages follow "
+               "it as they were: some of the work they ask for may be done "
+               "already, as it says, or stopped by the user.\n"
+               "<summary>\nS\n</summary>\n</conversation-checkpoint>");
         Slice<Msg> h = {};
         h = push(a, h, testmsg(a, ROLE_ASSISTANT, 0, "read"));
         h = push(a, h, testmsg(a, ROLE_ASSISTANT, 0, "edit"));
         h = push(a, h, testmsg(a, ROLE_ASSISTANT, 0, "shell"));
         Str prev = "## Goal\nG\n\n## Files (kept by the harness)\n- wrote y.c\n- read x.c";
         expect(t, "summarytext", summarytext(prev), "## Goal\nG");
+
+        // One given leaves out the harness's sections it copied, only
+        expect(t, "givensummary", givensummary(a, prev), "## Goal\nG");
+        expect(t, "givensummary none", givensummary(a, " G\n\n## Files\n- read x.c\n"),
+               "G\n\n## Files\n- read x.c");
+        Str twice = concat(a, prev, concat(a, "\n\n## Next\n- read on",
+                                           "\n\n## Files (kept by the harness)\n"));
+        expect(t, "givensummary twice", givensummary(a, twice),
+               "## Goal\nG\n\n## Next\n- read on");
+        expect(t, "givensummary all", istr(a, givensummary(a, cuthead(prev, 9)).len), "0");
+        expect(t, "givensummary next to it", givensummary(a, concat(a, prev, "\nand more")),
+               "## Goal\nG\n\nand more");
+        expect(t, "givensummary CR LF", givensummary(a, "\r\n## Goal\r\nG\r\n\r\n"
+               "## Files (kept by the harness)\r\n- read x.c\r\n- wrote y.c\r\n\r\nmore\r\n"),
+               "## Goal\nG\n\nmore");
+        expect(t, "givensummary as it is", givensummary(a, "a \x1b]0;b\rc\x1b[1m\n\td "),
+               "a \x1b]0;b\rc\x1b[1m\n\td");
         Files f = summaryfiles(a, prev);
         f = addfiles(a, f, h, 0, h.len);
         expect(t, "withfiles", withfiles(a, "T", f),

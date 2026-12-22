@@ -638,7 +638,8 @@ int prospero_agent_http_open(void *req, int reqlen, void *body,
 
 // Flags for prospero_notify and prospero_compact.
 enum {
-    PROSPERO_WAKE = 1,  // an idle session starts a turn for it
+    PROSPERO_WAKE    = 1,  // an idle session starts a turn for it
+    PROSPERO_SUMMARY = 2,  // prospero_compact's: text is the summary itself
 };
 
 // Leave the agent of session sid a notice: text, 16 KiB of UTF-8 at
@@ -671,9 +672,10 @@ int prospero_job_read(char *sid, int sidlen, long long job,
                       long long offset, void *dst, int cap);
 
 // Compact session sid's context, as the user's /compact does: its older
-// messages give way to a summary, which keeps more detail of focus (4
-// KiB of UTF-8 at most, or empty for none), while the newest stay as
-// they are. It comes before the session's next request to its model,
+// messages give way to a summary, which keeps more detail of text, its
+// focus (4 KiB of UTF-8 at most, or empty for none), while the newest
+// stay as they are. With PROSPERO_SUMMARY, text is the summary itself
+// (see below). It comes before the session's next request to its model,
 // once the calls before have their results, and the turn goes on from
 // the summary: a tool that calls it for its own session, say at a task
 // boundary the agent chose, ends first, and the agent's next step reads
@@ -695,10 +697,46 @@ int prospero_job_read(char *sid, int sidlen, long long job,
 // instead, and the turn goes on without it; a turn of its own
 // (PROSPERO_WAKE) ends there, done with too little, or else in an
 // error. The request is kept only in memory, until its compaction comes
-// or the subagent it was for reports: a restart of Prospero before then
-// forgets it.
+// or the subagent it was for reports: a restart of Prospero before then,
+// or the user's rewind of the session, forgets it.
+//
+// With PROSPERO_SUMMARY, text is the summary (64 KiB of UTF-8 at most),
+// the plugin's own, or one its tool had the agent write, and no model
+// is asked for one: when the time comes, it takes the place of the
+// conversation it stands for at once. That is all its writer can have
+// seen: for a tool's call, the conversation before the step that made
+// the call, a step being one response with its calls and their results,
+// which stay; for a record's call, all up to the record it handles,
+// which must be the session's own, from its log (its "seq" above 0).
+// Nothing more is kept of it, however new, so the summary must hold
+// what the work ahead needs, and what still holds of the summary before
+// it. Three things it needn't hold: what came after, which stays as it
+// is; the user's messages since the agent last ended a turn, which stay
+// too, word for word, with what is attached to them, unless an earlier
+// compaction summarized them, or, in a side chat, they came before it
+// began; and the last 40 files read and 40 written with the read, write
+// and edit tools, which Prospero lists after every summary. But it must
+// hold an earlier request that the agent is still at work on, such as
+// one it ended a turn on to ask the user something; what the user said
+// in a call's result, such as ask_user's; and the files that commands
+// changed, where they matter. The text goes in as it is, but that its
+// lines end in LF alone, and that a list of files it copied from an
+// earlier summary, under "## Files (kept by the harness)", is left out
+// for the new one. The agent is told that the plugin gave the summary.
+//
+// PROSPERO_ELIMIT then means that it would save less than about 4096
+// tokens, or is over 64 KiB; PROSPERO_EEXIST also that another
+// compaction came after the record handled, whose summary its writer
+// can't have seen; and PROSPERO_EINVAL also that it is blank, or that
+// the record handled is another session's, not from a log, or rewound by
+// the user since. Another compaction that comes first, or too little
+// left to save by then, lets it go, with a "note". Its "compact" record
+// has no model or endpoint, and lists the user's messages that stayed
+// from before "cutseq", by their seq, as "kept": those above, and where
+// the agent goes on after a turn's end with no word from the user, as
+// when a background job it waited for ends, those of that turn too.
 PROSPERO_IMPORT_(compact)
-int prospero_compact(char *sid, int sidlen, void *focus, int len, int flags);
+int prospero_compact(char *sid, int sidlen, void *text, int len, int flags);
 
 
 // Handlers: life

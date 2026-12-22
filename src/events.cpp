@@ -454,7 +454,9 @@ static Str capnames[] = {
     "plugin.notify",   // notices of kind plugin {plugin} that plugins leave
                        // (prospero_notify), and turn.begin's via "plugin"
     "plugin.compact",  // compact {why: "plugin", plugin, focus?}: a
-                       // compaction a plugin asked for (prospero_compact)
+                       // compaction a plugin asked for (prospero_compact),
+                       // or, without a model, whose summary it gave, with
+                       // kept the user's messages before cutseq that stay
 };
 
 static Str evname(i32 ev)
@@ -1382,7 +1384,9 @@ static b32 cutdrops(i32 ev, Json *root)
 // with no items), so that its open items draw no nudge here.
 // Records not yet committed there (a reply still streaming) are not in
 // the log, and so not in the copy. A notice of kind "side" tells its
-// agent what it is, just before the title "TITLE (side chat)".
+// agent what it is, just before the title "TITLE (side chat)", whose
+// record says side:1, in copies of this log as well: what the user asked
+// before it is the main session's to do (Msg.copied).
 
 enum : i32 {
     COPY_FORK,
@@ -2136,6 +2140,9 @@ static LogCopy logcopy(Arena *a, Arena scratch, Slice<Str> lines, Str from,
         // The copy ends here: the records before it are from, whose
         // cost its own view counts, not this one's (copyusd)
         putstrkey(&w.json, "copy_of", from);
+        if (side) {
+            putintkey(&w.json, "side", 1);
+        }
         print(&out, evend(&w));
     }
     r.log   = finish(&out);

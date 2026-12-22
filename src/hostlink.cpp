@@ -1099,6 +1099,18 @@ static i64 farcount(Engine *e)
     return n;
 }
 
+// Whether a subagent of s's there works in the background.
+static b32 farwaits(Session *s)
+{
+    b32 r = 0;
+    for (HostLink *l = s->e->links; l; l = l->next) {
+        for (HostKid *k = l->kids; k; k = k->next) {
+            r |= k->bg && !k->cancel && k->psid==s->sid;
+        }
+    }
+    return r;
+}
+
 // Ticks at which fartick has work, I64MAX if none.
 static i64 farnext(Engine *e)
 {

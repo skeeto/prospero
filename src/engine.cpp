@@ -820,15 +820,27 @@ struct Ask {
     Str       agenturl; // and a fetch's URL
 };
 
-// A summary compaction under way (REQ_COMPACT).
+// A compaction a plugin asked for (prospero_compact), before the next
+// request: kept across turns, but not across restarts.
+struct PlugCp {
+    Str plugin;   // which, null if none asked
+    Str focus;    // what to keep in more detail
+    Str summary;  // or the summary itself, given (PLUG_SUMMARY), and the
+    i64 from;     // first record that its writer can't have seen
+};
+
+// A summary compaction under way (REQ_COMPACT), or made without a model.
 struct Compact {
     Endpoint  ep;        // the compactor
     Str       model;
     ModelConf mc;
     i64       goal;      // tokens the prompt must come to, at most
     i32       why;       // CW_*: the progress guard is a threshold's alone
+    b32       nomodel;   // the summary is a plugin's own (PLUG_SUMMARY), or
+                         // the harness's (CW_PLAN), so no model wrote it
     Str       focus;     // what to keep in more detail (CW_MANUAL, CW_PLUGIN)
-    Str       plugin;    // the plugin that asked for it (CW_PLUGIN)
+    Str       plugin;    // the plugin that asked for it, or gave the
+                         // summary (CW_PLUGIN)
     i64       before;    // tokens, estimated
     iz        start;     // history[start, cut) is summarized
     iz        cut;
@@ -996,6 +1008,8 @@ struct Session {
                              // continue, nor a prompt to it while idle
     b32          endcut;     // its last turn ended cut short (not done):
                              // continue goes on from it
+    LogCuts      cuts;       // the rewinds in force: each builds the
+                             // session again from its log (reload)
     b32          turncompact;// this turn is /compact's: never cut short
     b32          asis;       // the history ends with a pause_turn response,
                              // sent back as it is: no note after it
@@ -1052,6 +1066,7 @@ struct Session {
     i64          sentbytes;  // of the prompt of the chat request sent
     i64          sentest;    // its tokens, estimated
     Str          summary;    // the latest compaction's, empty if none
+    i64          cutseq;     // the first record no compaction's stands for
     i64          thinkfrom;  // seq of the latest compaction, which leaves
                              // older reasoning bound to what it changed
     Compact      cp;         // with REQ_COMPACT
@@ -1065,11 +1080,7 @@ struct Session {
     i32          titletries; // in this process
     b32          compactnext;  // the turn compacts, as asked (compact)
     Str          cpfocus;    // and what to keep of it
-    b32          plugcp;     // a plugin asked for a compaction before the
-                             // next request (prospero_compact): kept
-                             // across turns, but not across restarts
-    Str          plugcpfocus;  // and what to keep of it
-    Str          plugcpname;   // and which plugin
+    PlugCp       plugcp;     // a plugin asked for one, or gave its summary
     b32          planclear;  // the plan approved with a clean context:
                              // cleared once the step's calls end
     Str          planctext;  // the plan as approved, null for its file
@@ -3389,8 +3400,9 @@ static void finalize(Session *, Arena);
 static void finalstep(Session *, Arena);
 static void nexttool(Session *, Arena);
 static void sendcompact(Session *, Arena);
-static void compact(Session *, Arena, i64 enough, i64 goal, i32 why);
+static void compact(Session *, Arena, i64 enough, i64 goal, i32 why, PlugCp = {});
 static b32  plugcompactnow(Session *, Arena);
+static b32  plugsummary(Session *, Arena);
 static void beginturn(Session *, Arena, Str via);
 static void turnready(Session *, Arena);
 static void mcplazycheck(Session *, Arena);
@@ -3412,6 +3424,7 @@ static void farcancel(Session *, Arena);
 static b32  farbg(Session *, Arena *, Str);
 static void farstop(Engine *, Arena, b32);
 static i64  farcount(Engine *);
+static b32  farwaits(Session *);
 static b32  farbusy(Engine *);
 static i64  farnext(Engine *);
 static void fartick(Engine *, Arena, i64);
@@ -3734,6 +3747,10 @@ static void proceed(Session *s, Arena scratch)
         holdstep(s, scratch);  // after a compaction, say: continue goes on
         return;
     }
+    if (s->purpose==REQ_CHAT && s->plugcp.summary.len && !s->compactnext &&
+            plugsummary(s, scratch)) {
+        return;  // before discovery, as it needs no model
+    }
     if (!s->discovered) {
         if (relaygate(s, scratch, &s->ep) && authgate(s, scratch, &s->ep)) {
             discover(s, scratch);
@@ -3748,7 +3765,7 @@ static void proceed(Session *s, Arena scratch)
         compact(s, scratch, 0, goal, CW_MANUAL);
         return;
     }
-    if (s->purpose==REQ_CHAT && s->plugcp && plugcompactnow(s, scratch)) {
+    if (s->purpose==REQ_CHAT && s->plugcp.plugin.len && plugcompactnow(s, scratch)) {
         return;
     }
     if (s->purpose==REQ_CHAT && s->mc.ctx) {
@@ -4154,9 +4171,6 @@ static void overflowed(Session *s, Arena scratch, Str msg)
     compact(s, scratch, goal, goal, CW_OVERFLOW);
 }
 
-// A summary request failed: transient failures retry as any request
-// does, quickly then slowly; a summarizer that finds its input too long
-// gets the newest 70%, then 50%, then 35% of it; the rest end the turn.
 // Whether a compaction under way gives up by going on rather than ending
 // the turn: a plugin's (prospero_compact), which nothing needed yet, in a
 // turn that has other work than it.
@@ -4198,6 +4212,9 @@ static void cpfail(Session *s, Arena scratch, Str why)
     plugcpfailed(s, scratch);
 }
 
+// A summary request failed: transient failures retry as any request
+// does, quickly then slowly; a summarizer that finds its input too long
+// gets the newest 70%, then 50%, then 35% of it; the rest end the turn.
 static void failcompact(Session *s, Arena scratch, i32 cls, i32 status,
                         Str msg, i64 retryms)
 {
@@ -10663,14 +10680,11 @@ static void tooltodo(Session *s, Arena scratch, Args *args)
 }
 
 // Whether a compaction summarized away every message that gave the
-// agent the list: the checkpoint, then messages all after it. Then its
-// names may be gone, as a summary need not keep them word for word.
+// agent the list. Then its names may be gone, as a summary need not keep
+// them word for word.
 static b32 todoforgot(Session *s)
 {
-    if (!s->summary.len) {
-        return 0;
-    }
-    return s->history.len<2 || s->history[1].seq>s->todoseq;
+    return s->summary.len && s->cutseq>s->todoseq;
 }
 
 // At the end of a turn: items left undone are a reason to go on. Returns
@@ -21816,6 +21830,38 @@ static void plugjobread(Session *s, PlugSlot *ps, Arena scratch)
     }
 }
 
+// The first record that the writer of a summary for s can't have seen,
+// or 0 if there is no telling. A tool's call was written in the step at
+// hand, which stays, calls and results. A record's call may have seen
+// all up to the record it handles, if that is s's own, in its log, and
+// not rewound since.
+static i64 plugsaw(Session *s, PlugSlot *ps, Arena scratch)
+{
+    if (ps->phase != PH_RECORD) {
+        iz i = s->history.len - 1;
+        for (; i>=0 && s->history[i].role!=ROLE_ASSISTANT; i--) {}
+        return i<0 ? 0 : s->history[i].seq;
+    }
+    Json *r   = jsonget(jsonparse(&scratch, ps->input).root, "record");
+    i64   seq = jsonint(jsonget(r, "seq"), 0);
+    b32   own = jsonstr(jsonget(r, "sid")) == s->sid;
+    return own && seq>0 && seq<=s->log.seq && !incut(&s->cuts, seq) ? seq+1 : 0;
+}
+
+// Whether the agent goes on after its latest answer with no word from the
+// user: in a turn under way, but for a compaction's own, or in the one
+// that starts when a job, a terminal's command or a subagent that works
+// in the background ends.
+static b32 goeson(Session *s)
+{
+    b32 r = (busy(s) && !s->turncompact) || jobsrunning(s) || termwaiting(s) ||
+            farwaits(s);
+    for (Session *c = s->e->sessions; c; c = c->next) {
+        r |= c->bgtask && c->psid==s->sid;
+    }
+    return r;
+}
+
 // A compaction of session s that a plugin asks for (prospero_compact):
 // before its next request (plugcp, proceed), the turn going on from the
 // summary; with PLUG_WAKE, an idle session compacts at once, in a turn
@@ -21825,6 +21871,12 @@ static void plugjobread(Session *s, PlugSlot *ps, Arena scratch)
 // for long. Refused for a session nobody reads, as a notice is; with one
 // already asked for or under way (EEXIST); with too little to summarize
 // (ELIMIT, as the user's is refused).
+//
+// With PLUG_SUMMARY the plugin gives the summary itself, for what its
+// writer can have seen (plugsaw), and no model is asked (plugsummary).
+// That must be the latest summary too: another's since then got there
+// first (EEXIST). Too little is what it would save, not what is past the
+// newest COMPACT_KEEP, which it may replace: its writer chose the point.
 static void plugcompactreq(Session *s, PlugSlot *ps, Arena scratch)
 {
     Engine    *e   = s->e;
@@ -21833,18 +21885,37 @@ static void plugcompactreq(Session *s, PlugSlot *ps, Arena scratch)
     if (s->readonly || s->closed || sub || e->quitting) {
         plugagentdone(ps, PLUG_EDENIED, {});
         return;
-    } else if (s->plugcp || s->compactnext || s->purpose==REQ_COMPACT) {
+    } else if (s->plugcp.plugin.len || s->compactnext || s->purpose==REQ_COMPACT) {
         plugagentdone(ps, PLUG_EEXIST, {});
         return;
     }
-    i64 older = compactable(s->history, s->summary.len ? 1 : 0, s->rate);
+    PlugCp cp    = {};
+    iz     start = s->summary.len ? 1 : 0;
+    i64    older = 0;
+    if (q->mode & PLUG_SUMMARY) {
+        cp.summary = givensummary(&scratch, q->data);
+        cp.from    = plugsaw(s, ps, scratch);
+        if (!cp.summary.len || !cp.from) {
+            plugagentdone(ps, PLUG_EINVAL, {});
+            return;
+        } else if (start && s->history[0].seq>=cp.from) {
+            plugagentdone(ps, PLUG_EEXIST, {});
+            return;
+        }
+        older = givencut(&scratch, s->history, start, cp.from, goeson(s),
+                         s->rate, cp.summary).freed;
+    } else {
+        cp.focus = trim(cleanoutput(&scratch, q->data));
+        older    = compactable(s->history, start, s->rate);
+    }
     if (older < COMPACT_MINUSER) {
         plugagentdone(ps, PLUG_ELIMIT, {});
         return;
     }
-    s->plugcp      = 1;
-    s->plugcpfocus = clone(&s->perm, trim(cleanoutput(&scratch, q->data)));
-    s->plugcpname  = clone(&s->perm, ps->p->name);
+    cp.plugin  = clone(&s->perm, ps->p->name);
+    cp.focus   = clone(&s->perm, cp.focus);
+    cp.summary = clone(&s->perm, cp.summary);
+    s->plugcp  = cp;
     plugagentdone(ps, 0, {});
     if (q->mode&PLUG_WAKE && !busy(s) && !s->intask) {
         // Not in a task's subagent waiting for its jobs, whose turn ended
@@ -22264,22 +22335,39 @@ static void countbytes(Session *s)
 // Replace the history before cutseq by a checkpoint with the summary,
 // numbered seq, as compacting does, and replaying its record. An earlier
 // checkpoint always goes: messages its compaction kept have older
-// records than its own, so the cut may be among them.
-static void summarize(Session *s, Str summary, i64 cutseq, i64 seq)
+// records than its own, so the cut may be among them, and before the last
+// one's. One a plugin gave, by, may keep messages before cutseq too:
+// kept, ascending (givencut). The last of those then tells whether the
+// turn had ended there, as the answers that told it are gone.
+static void summarize(Session *s, Str summary, i64 cutseq, i64 seq,
+                      Slice<i64> kept = {}, Str by = {})
 {
     Msg ck = {};
     ck.role = ROLE_USER;
-    ck.text = checkpoint(&s->perm, summary);
+    ck.text = checkpoint(&s->perm, summary, by, kept.len>0);
     ck.seq  = seq;
     Slice<Msg> h = {};
     h = push(&s->perm, h, ck);
+    iz  k     = 0;
+    iz  last  = 0;
+    b32 ended = 0;
     for (iz i = s->summary.len ? 1 : 0; i < s->history.len; i++) {
-        if (s->history[i].seq >= cutseq) {
-            h = push(&s->perm, h, s->history[i]);
+        Msg m = s->history[i];
+        if (m.seq < cutseq) {
+            ended   = endedpast(&m, ended);
+            m.ended = 0;
+            for (; k<kept.len && kept[k]<m.seq; k++) {}
+            if (k==kept.len || kept[k]!=m.seq) {
+                continue;
+            }
+            last = h.len;
         }
+        h = push(&s->perm, h, m);
     }
+    h[last].ended = last && ended;
     s->history = h;
     s->summary = summary;
+    s->cutseq  = cutseq>s->cutseq ? cutseq : s->cutseq;
     countbytes(s);
 }
 
@@ -22413,8 +22501,9 @@ static void compactor(Session *s, Arena scratch, Compact *cp)
 // that the room lasts), summarize the older messages so that it comes
 // to goal. The step goes on (proceed) once there is room,
 // or else the turn ends saying why. A compaction the user or a plugin
-// asked for summarizes, without pruning first.
-static void compact(Session *s, Arena scratch, i64 enough, i64 goal, i32 why)
+// asked for summarizes, without pruning first; ask is the plugin's.
+static void compact(Session *s, Arena scratch, i64 enough, i64 goal, i32 why,
+                    PlugCp ask)
 {
     Engine *e = s->e;
     b32     asked = why==CW_MANUAL || why==CW_PLUGIN;
@@ -22456,9 +22545,8 @@ static void compact(Session *s, Arena scratch, i64 enough, i64 goal, i32 why)
     compactor(s, scratch, &cp);
     cp.goal     = goal;
     cp.why      = why;
-    cp.focus    = why==CW_MANUAL ? s->cpfocus :
-                  why==CW_PLUGIN ? s->plugcpfocus : Str{};
-    cp.plugin   = why==CW_PLUGIN ? s->plugcpname : Str{};
+    cp.focus    = why==CW_MANUAL ? s->cpfocus : ask.focus;
+    cp.plugin   = ask.plugin;
     cp.before   = before;
     cp.start    = start;
     cp.cut      = kept;
@@ -22469,6 +22557,24 @@ static void compact(Session *s, Arena scratch, i64 enough, i64 goal, i32 why)
     request(s, scratch);
 }
 
+// Note that a compaction a plugin asked for, or gave the summary of,
+// isn't made, why, with a number of tokens after it unless negative.
+static void plugletgo(Session *s, Arena scratch, PlugCp ask, Str why, i64 tokens = -1,
+                      Str rest = {})
+{
+    b32 given = ask.summary.len > 0;
+    Buf b(&scratch, 256 + ask.plugin.len + why.len + rest.len);
+    print(&b, given ? Str("the summary the plugin ") : Str("the compaction the plugin "));
+    print(&b, ask.plugin);
+    print(&b, given ? Str(" gave was let go: ") : Str(" asked for was let go: "));
+    print(&b, why);
+    if (tokens >= 0) {
+        print(&b, tokens);
+    }
+    print(&b, rest);
+    note(s, scratch, "info", finish(&b));
+}
+
 // The compaction a plugin asked for (prospero_compact, plugcp), at the
 // start of the step it comes before (proceed): the calls before it have
 // their results, and the request waits for the summary, which the turn
@@ -22477,19 +22583,12 @@ static void compact(Session *s, Arena scratch, i64 enough, i64 goal, i32 why)
 // step goes no further here: compacting, or its own turn's work done.
 static b32 plugcompactnow(Session *s, Arena scratch)
 {
-    Str name  = s->plugcpname;
-    s->plugcp = 0;
+    PlugCp ask = s->plugcp;
+    s->plugcp  = {};
     i64 older = compactable(s->history, s->summary.len ? 1 : 0, s->rate);
     if (older < COMPACT_MINUSER) {
-        s->plugcpfocus = {};
-        s->plugcpname  = {};
-        Buf b(&scratch, 256 + name.len);
-        print(&b, "the compaction the plugin ");
-        print(&b, name);
-        print(&b, " asked for was let go: only about ");
-        print(&b, older);
-        print(&b, " tokens of older messages were left to summarize");
-        note(s, scratch, "info", finish(&b));
+        plugletgo(s, scratch, ask, "only about ", older,
+                  " tokens of older messages were left to summarize");
         if (s->turncompact) {
             endturn(s, scratch, "done", {});
             return 1;
@@ -22497,9 +22596,7 @@ static b32 plugcompactnow(Session *s, Arena scratch)
         return 0;
     }
     i64 goal = s->mc.ctx ? compactat(s->mc.ctx)*4/5 : (i64)1<<40;
-    compact(s, scratch, 0, goal, CW_PLUGIN);  // takes the focus and name
-    s->plugcpfocus = {};
-    s->plugcpname  = {};
+    compact(s, scratch, 0, goal, CW_PLUGIN, ask);
     return 1;
 }
 
@@ -22593,6 +22690,98 @@ static void reheed(Session *s, Arena scratch)
     compactheed(s, scratch);  // and what it was told of its instructions
 }
 
+// Put a summary, text, in place of history[start, cut), but for the
+// messages kept (givencut), and log it: the harness adds the files, and
+// the prefix is built anew. The record has the compactor and its usage
+// if a model wrote it. A summary that a plugin gave before this one, and
+// that waits (plugcp), is let go: its writer hadn't seen this one.
+static void putsummary(Session *s, Arena scratch, Compact *cp, Str text,
+                       Slice<i64> kept = {})
+{
+    i32   pre = reprefix(s, scratch);
+    Files f   = summaryfiles(&scratch, s->summary);
+    f = addfiles(&scratch, f, s->history, cp->start, cp->cut);
+    Str summary = withfiles(&s->perm, text, f);
+    i64 cutseq  = cp->cut<s->history.len ? s->history[cp->cut].seq : s->log.seq+1;
+    summarize(s, summary, cutseq, s->log.seq+1, kept, cp->nomodel ? cp->plugin : Str{});
+    s->tsumms += cp->why != CW_PLAN;
+
+    Buf   b(&scratch, 512 + summary.len*2);
+    EvOut w = sbegin(s, &b, EV_COMPACT);
+    compactevent(s, &w, "summary", cp->why, cp->before);
+    if (!cp->nomodel) {
+        takeowed(s, &w.json, 0);  // the summary request's
+    }
+    putintkey(&w.json, "cutseq", cutseq);
+    if (kept.len) {
+        putkey(&w.json, "kept");
+        putarray(&w.json);
+        for (iz i = 0; i < kept.len; i++) {
+            putint(&w.json, kept[i]);
+        }
+        putend(&w.json);
+    }
+    putstrkey(&w.json, "summary", summary);
+    if (!cp->nomodel) {
+        putstrkey(&w.json, "endpoint", cp->ep.url);
+        putstrkey(&w.json, "model", cp->model);
+        putintkey(&w.json, "ms", (os_ticks(s->e->os) - cp->began)/MS);
+    }
+    if (cp->focus.len) {
+        putstrkey(&w.json, "focus", cp->focus);
+    }
+    if (cp->plugin.len) {
+        putstrkey(&w.json, "plugin", cp->plugin);
+    }
+    putrebuilt(&w.json, pre);
+    ssend(s, &w);
+    s->thinkfrom = s->log.seq;
+
+    if (s->plugcp.summary.len) {
+        PlugCp ask = s->plugcp;
+        s->plugcp  = {};
+        plugletgo(s, scratch, ask, "the conversation was compacted before it came");
+    }
+}
+
+// The summary a plugin gave (PLUG_SUMMARY), at the start of the step it
+// comes before (proceed), as plugcompactnow, but with no request to make:
+// the history gives way to it at once. If it would save too little by
+// now, as after old outputs were elided, it is let go with a note.
+// Returns 1 if its own turn's work is done, else the step goes on.
+static b32 plugsummary(Session *s, Arena scratch)
+{
+    PlugCp ask = s->plugcp;
+    s->plugcp  = {};
+    iz     start = s->summary.len ? 1 : 0;
+    b32    going = !s->turncompact || goeson(s);  // not busy yet in a first step
+    Given  g     = givencut(&scratch, s->history, start, ask.from, going,
+                            s->rate, ask.summary);
+    if (g.freed < COMPACT_MINUSER) {
+        plugletgo(s, scratch, ask, "it would have saved only about ",
+                  g.freed<0 ? 0 : g.freed, " tokens");
+    } else {
+        Compact cp = {};
+        cp.why     = CW_PLUGIN;
+        cp.nomodel = 1;
+        cp.plugin  = ask.plugin;
+        cp.before  = estimate(s);
+        cp.start   = start;
+        cp.cut     = g.cut;
+        putsummary(s, scratch, &cp, ask.summary, g.kept);
+        reheed(s, scratch);
+        notifycompacted(s);  // last, as compacted has it
+        if (!s->turncompact) {
+            deliver(s, scratch);
+        }
+    }
+    if (s->turncompact) {
+        endturn(s, scratch, "done", {});
+        return 1;
+    }
+    return 0;
+}
+
 // The summary arrived: rebuild the history around it, log it, and carry
 // on with the step, unless the prompt is still above the goal after a
 // compaction at the threshold (the progress guard): compacting again
@@ -22604,7 +22793,6 @@ static void reheed(Session *s, Arena scratch)
 // told how long it was; the others would most likely end alike.
 static void compacted(Session *s, Arena scratch, Partial *p)
 {
-    Engine *e    = s->e;
     Compact cp   = s->cp;
     Str     text = trim(summarytext(trim(finish(&p->text))));
     if (p->finish=="refusal" || p->finish=="length") {
@@ -22690,34 +22878,9 @@ static void compacted(Session *s, Arena scratch, Partial *p)
         failcompact(s, scratch, CLASS_DETERMINISTIC, 0, why, -1);
         return;
     }
-    i32   pre = reprefix(s, scratch);
-    Files f = summaryfiles(&scratch, s->summary);
-    f = addfiles(&scratch, f, s->history, cp.start, cp.cut);
-    Str summary = withfiles(&s->perm, text, f);
-    i64 cutseq  = cp.cut<s->history.len ? s->history[cp.cut].seq : s->log.seq+1;
-    summarize(s, summary, cutseq, s->log.seq+1);
-
-    s->tsumms++;
-    Buf   b(&scratch, 512 + summary.len*2);
-    EvOut w = sbegin(s, &b, EV_COMPACT);
-    compactevent(s, &w, "summary", cp.why, cp.before);
-    takeowed(s, &w.json, 0);  // the summary request's
-    putintkey(&w.json, "cutseq", cutseq);
-    putstrkey(&w.json, "summary", summary);
-    putstrkey(&w.json, "endpoint", cp.ep.url);
-    putstrkey(&w.json, "model", cp.model);
-    putintkey(&w.json, "ms", (os_ticks(e->os) - cp.began)/MS);
-    if (cp.focus.len) {
-        putstrkey(&w.json, "focus", cp.focus);
-    }
-    if (cp.plugin.len) {
-        putstrkey(&w.json, "plugin", cp.plugin);
-    }
-    putrebuilt(&w.json, pre);
-    ssend(s, &w);
-    s->thinkfrom = s->log.seq;
-    s->purpose   = REQ_CHAT;
-    s->cp        = {};
+    putsummary(s, scratch, &cp, text);
+    s->purpose = REQ_CHAT;
+    s->cp      = {};
     setstate(s, S_IDLE);
     reheed(s, scratch);
     // Last, so the newest message: a step the instructions ask for after
@@ -22761,8 +22924,7 @@ static void compacted(Session *s, Arena scratch, Partial *p)
 static void clearforplan(Session *s, Arena scratch)
 {
     s->planclear = 0;
-    i64       before = estimate(s);
-    PlanClear pc     = {};
+    PlanClear pc = {};
     pc.prev     = summarytext(s->summary);
     pc.plan     = s->planctext;
     pc.planfile = s->planfile;
@@ -22770,23 +22932,13 @@ static void clearforplan(Session *s, Arena scratch)
     pc.skills    = sessskills(s, &scratch).list;
     pc.skilltool = tooloffered(&s->te, TOOL_SKILL);
     s->planctext = {};
-    Str text = planclearsummary(&scratch, s->history, &pc);
-
-    i32   pre = reprefix(s, scratch);
-    Files f   = summaryfiles(&scratch, s->summary);
-    f = addfiles(&scratch, f, s->history, 0, s->history.len);
-    Str summary = withfiles(&s->perm, text, f);
-    i64 cutseq  = s->log.seq + 1;  // nothing kept
-    summarize(s, summary, cutseq, s->log.seq+1);
-
-    Buf   b(&scratch, 512 + summary.len*2);
-    EvOut w = sbegin(s, &b, EV_COMPACT);
-    compactevent(s, &w, "summary", CW_PLAN, before);
-    putintkey(&w.json, "cutseq", cutseq);
-    putstrkey(&w.json, "summary", summary);
-    putrebuilt(&w.json, pre);
-    ssend(s, &w);
-    s->thinkfrom = s->log.seq;
+    Str     text = planclearsummary(&scratch, s->history, &pc);
+    Compact cp   = {};
+    cp.why     = CW_PLAN;
+    cp.nomodel = 1;
+    cp.before  = estimate(s);
+    cp.cut     = s->history.len;  // nothing kept
+    putsummary(s, scratch, &cp, text);
     reheed(s, scratch);
     notify(s, "cleared", "Your conversation was just cleared for the plan the "
            "user approved: the checkpoint has the plan, and the user's own "
@@ -23065,7 +23217,8 @@ static void warmstart(Session *s, Arena scratch, Str draft)
     } else if (!epwindow(e, &s->ep) || !relaychoose(s, scratch, &s->ep) ||
                !relaywarm(s, &s->ep)) {
         return;  // not this window's own model, or one that can't warm
-    } else if (s->compactnext || s->plugcp || !ctx || estimate(s)>=compactat(ctx)) {
+    } else if (s->compactnext || s->plugcp.plugin.len || !ctx ||
+               estimate(s)>=compactat(ctx)) {
         return;  // the turn compacts first
     }
     i64 was = s->warmseq;
@@ -23481,6 +23634,17 @@ static void owedturn(Session *s, Arena scratch, Str via)
     }
 }
 
+// What began a turn (via), noted as it begins, and as its record is read
+// again: the user's Continue takes up what was asked before, also where
+// a side chat copied it all.
+static void turnvia(Session *s, Str via)
+{
+    s->turncompact = via == "compact";
+    if (via=="continue" && s->history.len) {
+        s->history[s->history.len-1].copied = 0;
+    }
+}
+
 static void beginturn(Session *s, Arena scratch, Str via)
 {
     asideend(s, scratch);  // the turn has the slot
@@ -23489,7 +23653,7 @@ static void beginturn(Session *s, Arena scratch, Str via)
     s->authretried = 0;
     s->msgsent   = 0;
     s->heldreport = {};  // a new turn reports anew (heldnudge)
-    s->turncompact = via=="compact";
+    turnvia(s, via);
     s->turn++;
     {
         Arena a = scratch;
@@ -23570,6 +23734,15 @@ static void cool(Session *s)
     pump(s->e, s->point);
 }
 
+// A turn's end marks the latest message (Msg.ended), its answer as a
+// rule, unless it was cut short (endcut) or was a compaction's own.
+static void turnended(Session *s)
+{
+    if (!s->endcut && !s->turncompact && s->history.len) {
+        s->history[s->history.len-1].ended = 1;
+    }
+}
+
 static void endturn(Session *s, Arena scratch, Str why, Str err)
 {
     if (why=="cancel" && s->paused) {
@@ -23619,6 +23792,7 @@ static void endturn(Session *s, Arena scratch, Str why, Str err)
         }
         putgauge(s, &w.json, estimate(s));  // as it rests
         ssend(s, &w);
+        turnended(s);
         lastactput(s, a, w.ts);
     }
     setstate(s, S_IDLE);
@@ -26901,9 +27075,8 @@ static void bgreport(Session *, Arena, Str why, Str err, Str wtline);
 static void taskreport(Session *c, Arena scratch, Str why, Str err, Str wtline = {})
 {
     c->intask  = 0;
-    c->plugcp  = 0;  // a plugin's compaction of it: nobody reads it now,
-    c->plugcpfocus = {};  // and it would keep it from parking
-    c->plugcpname  = {};
+    c->plugcp  = {};  // a plugin's compaction of it: nobody reads it now,
+                      // and it would keep it from parking
     if (!c->e->quitting) {
         live(c);  // for the parent's row: no longer at work (task.live)
     }
@@ -27304,7 +27477,7 @@ static b32 parkable(Session *s)
     }
     return !busy(s) && !s->intask && parknotices(s) && !s->queued.len &&
            !s->steers.len && !s->http && !s->ctl && s->slot==SLOT_NONE &&
-           !s->plugcp &&  // a plugin's compaction, which waits for the next turn
+           !s->plugcp.plugin.len &&  // it waits for the next turn
            !skillfetching(s) && !s->tailing && !s->e->quitting;
 }
 
@@ -29000,6 +29173,7 @@ static Session *loadsession(Engine *e, Arena scratch, Str sid, Str model,
     b32     prefixed    = 0;
     b32     reported    = 0;  // a task.report, by a subagent of another host's
     LogCuts cuts        = logcuts(&s->perm, scratch, rp.lines);
+    s->cuts             = cuts;
     for (iz i = 0; i < rp.lines.len; i++) {
         Arena t = scratch;
         EvRec r = evparse(&t, rp.lines[i]);
@@ -29087,6 +29261,9 @@ static Session *loadsession(Engine *e, Arena scratch, Str sid, Str model,
             }
         } break;
         case EV_TITLE:
+            if (jsonflag(jsonget(j, "side"), 0) && s->history.len) {
+                s->history[s->history.len-1].copied = 1;  // logcopy's, COPY_SIDE
+            }
             s->title     = clone(&s->perm, jsonstr(jsonget(j, "text")));
             s->usertitle = jsonstr(jsonget(j, "by")) == "user";
             s->titled    = s->usertitle || jsonstr(jsonget(j, "by"))=="model";
@@ -29113,6 +29290,7 @@ static Session *loadsession(Engine *e, Arena scratch, Str sid, Str model,
             if (r.ev == EV_TURNEND) {
                 Str why   = jsonstr(jsonget(j, "why"));
                 s->endcut = why!="done" && why!="side" && !s->turncompact;
+                turnended(s);
             }
             break;
         case EV_MODE: {
@@ -29209,8 +29387,8 @@ static Session *loadsession(Engine *e, Arena scratch, Str sid, Str model,
             s->paused = jsonint(jsonget(j, "on"), 0) != 0;
             break;
         case EV_TURN:
-            s->turn        = jsonint(jsonget(j, "n"), s->turn);
-            s->turncompact = jsonstr(jsonget(j, "via")) == "compact";
+            s->turn = jsonint(jsonget(j, "n"), s->turn);
+            turnvia(s, jsonstr(jsonget(j, "via")));
             break;
         case EV_USER:
         case EV_NUDGE:
@@ -29243,7 +29421,13 @@ static Session *loadsession(Engine *e, Arena scratch, Str sid, Str model,
             Json *sum = jsonget(j, "summary");
             if (sum->type == JSON_STRING) {
                 Str summary = clone(&s->perm, jsonstr(sum));
-                summarize(s, summary, jsonint(jsonget(j, "cutseq"), 0), r.seq);
+                b32 nomodel = jsonget(j, "model")->type != JSON_STRING;
+                Str by      = nomodel ? jsonstr(jsonget(j, "plugin")) : Str{};
+                Slice<i64> kept = {};
+                for (Json *k = jsonget(j, "kept")->child; k; k = k->next) {
+                    kept = push(&t, kept, jsonint(k, 0));
+                }
+                summarize(s, summary, jsonint(jsonget(j, "cutseq"), 0), r.seq, kept, by);
                 s->tsumms += jsonstr(jsonget(j, "why")) != "plan";
             }
             countbytes(s);

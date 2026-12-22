@@ -38,6 +38,17 @@
 //             one that wakes, and once more, logging what each returned
 //     compactlater  at its first turn.end record, a compaction that
 //             doesn't wake, logging what it returned
+//     summary tries PROSPERO_SUMMARY at its first turn record, while it
+//             would save too little; and at its first turn.end record,
+//             a blank one, none, the flag on a notice, one too long,
+//             then one that wakes, and once more, logging what each
+//             returned
+//     summarystep  at its sixth tool.end record, a summary for the turn
+//             at work, logging what it returned
+//     summarygo  at each turn.end record, once the test says so, a
+//             summary for the first session, logging what it returned
+//     summarytitle  at each title record, a summary that wakes, logging
+//             what it returned
 //
 // Its manifest offers the search kind testsearch, whose encode POSTs
 // {"query", "max"} to URL/search?key={{key}}, with {{key}} in the
@@ -332,6 +343,113 @@ int prospero_on_tool_call(int len)
     return PROSPERO_PASS;
 }
 
+static int same(char *a, int alen, char *b, int blen)
+{
+    int i = 0;
+    for (; i<alen && i<blen && a[i]==b[i]; i++) {}
+    return i==alen && i==blen;
+}
+
+// Give a session's summary, for the record at hand, in modes: summary,
+// at the first turn's end, to an idle session, after those refused;
+// summarystep, at the sixth tool.end, as its turn goes on; summarygo, at
+// each turn's end, once the test makes the file goN in the plugin's
+// folder, N the turn's number, but not if it makes noN, and for a
+// session other than the first seen, the first's; summarytitle, as the
+// test names the session, with PROSPERO_WAKE.
+static void summarize(void)
+{
+    static int  early, late, tools, firstn;
+    static char first[64];
+    char ev[16], sid[64], num[24];
+    int  evn  = prospero_json_text(PROSPERO_INPUT, prospero_lit("/record/ev"),
+                                   ev, (int)sizeof(ev));
+    int  sidn = prospero_json_text(PROSPERO_INPUT, prospero_lit("/record/sid"),
+                                   sid, (int)sizeof(sid));
+    int  numn = prospero_json_raw(PROSPERO_INPUT, prospero_lit("/record/turn"),
+                                  num, (int)sizeof(num));
+    evn = evn<0 || evn>(int)sizeof(ev) ? 0 : evn;
+    if (sidn<=0 || sidn>(int)sizeof(sid)) {
+        return;
+    }
+    if (equal(mode, modelen, "summarystep")) {
+        tools += equal(ev, evn, "tool.end");
+        if (tools==6 && !late) {
+            late = 1;
+            logint(prospero_lit("testplug: summary for a step returned "),
+                   prospero_compact(sid, sidn, prospero_lit("STEP-SUMMARY"),
+                                    PROSPERO_SUMMARY));
+        }
+        return;
+    }
+    if (equal(mode, modelen, "summarytitle")) {
+        if (equal(ev, evn, "title")) {
+            logint(prospero_lit("testplug: summary at a title returned "),
+                   prospero_compact(sid, sidn, prospero_lit("TITLE-SUMMARY"),
+                                    PROSPERO_SUMMARY|PROSPERO_WAKE));
+        }
+        return;
+    }
+    if (equal(mode, modelen, "summarygo")) {
+        if (!equal(ev, evn, "turn.end") || numn<=0 || numn>(int)sizeof(num)) {
+            return;
+        } else if (!firstn) {
+            firstn = put(first, 0, sid, sidn);
+        }
+        char line[96];
+        int  at = put(line, 0, prospero_lit("go"));
+        at = put(line, at, num, numn);
+        int other = !same(sid, sidn, first, firstn);
+        char no[96];
+        int  noat = put(no, 0, prospero_lit("no"));
+        noat = put(no, noat, num, numn);
+        prospero_Stat st;
+        while (!other && prospero_fs_stat(line, at, &st)) {
+            if (!prospero_fs_stat(no, noat, &st) || prospero_sleep(20)) {
+                return;  // or out of time
+            }
+        }
+        at = put(line, 0, prospero_lit("testplug: summary "));
+        at = other ? put(line, at, prospero_lit("for another"))
+                   : put(line, at, num, numn);
+        at = put(line, at, prospero_lit(" returned "));
+        logint(line, at, prospero_compact(first, firstn, prospero_lit("LATE-SUMMARY"),
+                                          PROSPERO_SUMMARY));
+        return;
+    }
+    if (!early && equal(ev, evn, "turn")) {
+        early = 1;
+        logint(prospero_lit("testplug: early summary returned "),
+               prospero_compact(sid, sidn, prospero_lit("too soon"), PROSPERO_SUMMARY));
+    } else if (!late && equal(ev, evn, "turn.end")) {
+        late = 1;
+        logint(prospero_lit("testplug: blank summary returned "),
+               prospero_compact(sid, sidn, prospero_lit(
+                                " \r\n\n## Files (kept by the harness)\r\n"
+                                "- read notread.txt\r\n"),
+                                PROSPERO_SUMMARY));
+        logint(prospero_lit("testplug: no summary returned "),
+               prospero_compact(sid, sidn, 0, 0, PROSPERO_SUMMARY));
+        logint(prospero_lit("testplug: notify with a summary's flag returned "),
+               prospero_notify(sid, sidn, prospero_lit("x"), PROSPERO_SUMMARY));
+        static char big[(64<<10) + 1];
+        for (int i = 0; i < (int)sizeof(big); i++) {
+            big[i] = 'x';
+        }
+        logint(prospero_lit("testplug: summary too long returned "),
+               prospero_compact(sid, sidn, big, (int)sizeof(big), PROSPERO_SUMMARY));
+        logint(prospero_lit("testplug: summary returned "),
+               prospero_compact(sid, sidn, prospero_lit(
+                                "## Goal\r\nIDLE-SUMMARY \x1b]0;kept\r\n\r\n"
+                                "## Files (kept by the harness)\r\n"
+                                "- read notread.txt\r\n\r\n"
+                                "## Next steps\r\nWait for the user.\r\n"),
+                                PROSPERO_SUMMARY|PROSPERO_WAKE));
+        logint(prospero_lit("testplug: summary again returned "),
+               prospero_compact(sid, sidn, prospero_lit("again"), PROSPERO_SUMMARY));
+    }
+}
+
 // Each record, a line of records.jsonl, in the records mode.
 int prospero_on_record(int len)
 {
@@ -380,7 +498,7 @@ int prospero_on_record(int len)
             logint(prospero_lit("testplug: compact for no session returned "),
                    prospero_compact(prospero_lit("nosuchsession"), 0, 0, 0));
             logint(prospero_lit("testplug: compact with flags returned "),
-                   prospero_compact(sid, sidn, 0, 0, 2));
+                   prospero_compact(sid, sidn, 0, 0, 4));
             static char longfocus[5000];
             for (int i = 0; i < (int)sizeof(longfocus); i++) {
                 longfocus[i] = 'x';
@@ -393,6 +511,11 @@ int prospero_on_record(int len)
             logint(prospero_lit("testplug: compact again returned "),
                    prospero_compact(sid, sidn, prospero_lit("again"), 0));
         }
+        return 0;
+    }
+    if (equal(mode, modelen, "summary") || equal(mode, modelen, "summarystep") ||
+            equal(mode, modelen, "summarygo") || equal(mode, modelen, "summarytitle")) {
+        summarize();
         return 0;
     }
     if (equal(mode, modelen, "notify") || equal(mode, modelen, "notifymany")) {

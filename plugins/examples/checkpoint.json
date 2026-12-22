@@ -13,11 +13,12 @@
   "tools": [
     {
       "name": "checkpoint",
-      "description": "Compact your own context at a task boundary: once this step's tool calls end, the conversation so far gives way to a summary, which keeps more detail of focus, while your newest messages stay as they are, and you carry on from it. Use it when a part of the work is done and what you learned is written down (in files, a commit or your todo list), before you begin the next, rather than wait for an automatic compaction in the middle of a task. Say in focus what the work ahead needs: the task, open questions, exact names and values. It needs a long enough conversation, and does nothing while a compaction is already on its way.",
+      "description": "Compact your own context at a task boundary: once this step's tool calls end, a summary takes the place of the conversation before it, and you carry on from there. Write the summary yourself, since you know what the work ahead needs; without one, a summarizer writes it, with more detail of focus. Use this when a part of the work is done, before you begin the next, rather than wait for an automatic compaction in the middle of a task; but not after every step, as the request after it can't reuse the prompt cache. It needs a long enough conversation, and does nothing while a compaction is already on its way.",
       "parameters": {
         "type": "object",
         "properties": {
-          "focus": {"type": "string", "description": "What the summary should keep in more detail, at most 4 KiB."}
+          "summary": {"type": "string", "description": "Your hand-off to yourself, at most 64 KiB, all you will have of the conversation before this step: the goal; what the user asked for, prefers and ruled out; decisions, and why; what is done, its results, and the files changed; what failed, so you don't try it again; open problems and next steps; exact names, paths, commands and values; and what still holds of an earlier summary. Restate any request you are still working on, with its limits, and say what the user stopped. Leave out only the user's messages since you last ended a turn, which stay word for word (but restate those that an earlier summary or plan holds, in a side chat those from before it began, and what the user answered in a tool result), and the files you read, wrote or edited with those tools, the last 40 of which are listed for you (name those that your commands changed, but not in that list, which is made anew)."},
+          "focus": {"type": "string", "description": "Without summary: what the summarizer should keep in more detail, at most 4 KiB."}
         }
       },
       "readonly": true

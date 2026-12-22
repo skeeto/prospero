@@ -427,6 +427,12 @@ struct Msg {
     Str          text;    // user and tool messages
     b32          user;    // a user message the user wrote (adduser), not
                           // a nudge or notice
+    b32          ended;   // the latest when a turn ended that was not cut
+                          // short (turnended): its answer, as a rule, or
+                          // what a summary left of that turn (summarize)
+    b32          copied;  // the end of what a side chat copied: what the
+                          // user asked before is not its to do, unless
+                          // continued there (turnvia)
     Slice<Block> blocks;  // assistant messages
     Str          callid;  // tool messages
     Str          spill;   // tool messages: the full output, relative to

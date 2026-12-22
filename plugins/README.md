@@ -447,16 +447,22 @@ reloading it forgets them. Turn it on, with nothing to set:
 `checkpoint` lets the agent compact its own context at a task boundary
 it chooses, rather than wait for Prospero to compact it when the
 context is nearly full, which often comes in the middle of a task. Its
-tool `checkpoint {focus}` asks for a compaction of the agent's session
-(`prospero_compact`): once the step's calls end, the older messages
-give way to a summary that keeps more detail of the focus, and the
-agent carries on from it. It also reminds the agent, once, with a
-notice (`prospero_notify`), when a request's prompt reaches `percent`
-of the size at which Prospero would compact it, by the gauge of the
-`attempt` records, and again once a request's prompt is below that, as
-after a compaction. The notice goes to every session, so it says to
-call `checkpoint` only if the agent has it: a role's tool list may
-leave it out. `percent = 0` leaves only the tool:
+tool `checkpoint {summary, focus}` compacts the agent's session
+(`prospero_compact`) once the step's calls end, and the agent carries
+on from the summary. The agent may write that itself, as `summary`, a
+hand-off with all that the work ahead needs (`PROSPERO_SUMMARY`): it
+takes the place of the conversation before that step, but for the
+user's messages since the agent last ended a turn, which stay word for
+word unless an earlier compaction summarized them, and no other request
+is made for it. Without one, Prospero's summarizer writes it, from a
+request of its own, with more detail of `focus`, and the newest messages
+stay too. It also reminds the agent, once, with a notice
+(`prospero_notify`), when a request's prompt reaches `percent` of the
+size at which Prospero would compact it, by the gauge of the `attempt`
+records, and again once a request's prompt is below that, as after a
+compaction. The notice goes to every session, so it says to call
+`checkpoint` only if the agent has it: a role's tool list may leave it
+out. `percent = 0` leaves only the tool:
 
     [plugin checkpoint]
     setting.percent = 60
