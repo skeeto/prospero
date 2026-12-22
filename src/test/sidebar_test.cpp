@@ -4,7 +4,7 @@
 
 // The rows, one a line: indentation, then G group, H host, S sid, A
 // for Archived or T for the Trash, with + folded, ! open regardless, @ away, and the count
-// of a heading.
+// of a heading, as sidecount has it.
 static Str siderows(Arena *a, SideIn *in, Slice<SideRow> rows)
 {
     Buf b(a, 512);
@@ -42,7 +42,11 @@ static Str siderows(Arena *a, SideIn *in, Slice<SideRow> rows)
         }
         if (r->kind != SROW_SESSION) {
             putbyte(&b, ' ');
-            print(&b, (i64)r->count);
+            if (r->kind == SROW_DONE) {
+                print(&b, (i64)r->count);
+            } else {
+                sidecount(&b, r);
+            }
         }
         print(&b, r->folded ? Str("+") : Str(""));
         print(&b, r->forced ? Str("!") : Str(""));
@@ -215,8 +219,8 @@ static void test_sidebar(Test *t)
     two.sess   = push(&a, two.sess, sidesess(0, "a0", {}, "work", 1));
     expect(t, "sidebar.hosts", siderows(&a, &two, sidetree(&a, &two)),
            "G empty 0\n"
-           "G work 4\n"
-           " H this 3\n"
+           "G work 3 (4)\n"
+           " H this 2 (3)\n"
            "  S a3\n"
            "  S a1\n"
            "   S a1k\n"
@@ -226,7 +230,7 @@ static void test_sidebar(Test *t)
            " S a2\n"
            "H remote:vm 0\n"
            "H remote:pi 0\n"
-           "A 3+\n");
+           "A 2 (3)+\n");
 
     // The Archived heading opened, by host; a group and a host folded
     *upsert(&two.folds, "a", &a)              = 0;
@@ -234,15 +238,15 @@ static void test_sidebar(Test *t)
     *upsert(&two.folds, "h:remote:vm", &a)    = 1;
     expect(t, "sidebar.archived", siderows(&a, &two, sidetree(&a, &two)),
            "G empty 0\n"
-           "G work 4+\n"
+           "G work 3 (4)+\n"
            "H this 1\n"
            " S a2\n"
            "H remote:vm 0+\n"
            "H remote:pi 0\n"
-           "A 3\n"
+           "A 2 (3)\n"
            " H this 1\n"
            "  S a0\n"
-           " H remote:vm 2\n"
+           " H remote:vm 1 (2)\n"
            "  S b1\n"
            "   S b1k\n");
 
@@ -253,8 +257,8 @@ static void test_sidebar(Test *t)
     *upsert(&two.folds, "g:work|h:remote:vm", &a) = 1;
     expect(t, "sidebar.askgroup", siderows(&a, &two, sidetree(&a, &two)),
            "G empty 0\n"
-           "G work 4!\n"
-           " H this 3!\n"
+           "G work 3 (4)!\n"
+           " H this 2 (3)!\n"
            "  S a3\n"
            "  S a1!\n"
            "   S a1k\n"
@@ -263,10 +267,10 @@ static void test_sidebar(Test *t)
            " S a2\n"
            "H remote:vm 0+\n"
            "H remote:pi 0\n"
-           "A 3\n"
+           "A 2 (3)\n"
            " H this 1\n"
            "  S a0\n"
-           " H remote:vm 2\n"
+           " H remote:vm 1 (2)\n"
            "  S b1\n"
            "   S b1k\n");
     two.sess[2].asks = 0;
@@ -290,8 +294,8 @@ static void test_sidebar(Test *t)
            " S a2\n"
            "H remote:vm 0+\n"
            "H remote:pi 0\n"
-           "A 2+\n"
-           "T 3+\n");
+           "A 1 (2)+\n"
+           "T 2 (3)+\n");
     *upsert(&two.folds, "t", &a) = 0;
     Slice<SideRow> trows = sidetree(&a, &two);
     expect(t, "sidebar.trashopen", siderows(&a, &two, trows),
@@ -305,9 +309,9 @@ static void test_sidebar(Test *t)
            " S a2\n"
            "H remote:vm 0+\n"
            "H remote:pi 0\n"
-           "A 2+\n"
-           "T 3\n"
-           " H this 3\n"
+           "A 1 (2)+\n"
+           "T 2 (3)\n"
+           " H this 2 (3)\n"
            "  S a1\n"
            "   S a1k\n"
            "  S a0\n");
@@ -325,9 +329,9 @@ static void test_sidebar(Test *t)
            " S a2\n"
            "H remote:vm 0+\n"
            "H remote:pi 0\n"
-           "A 2+\n"
-           "T 5\n"
-           " H this 4\n"
+           "A 1 (2)+\n"
+           "T 4 (5)\n"
+           " H this 3 (4)\n"
            "  S a3\n"
            "  S a1\n"
            "   S a1k\n"
@@ -355,13 +359,13 @@ static void test_sidebar(Test *t)
     far.sess[2].phost = 1;
     Slice<SideRow> frows = sidetree(&a, &far);
     expect(t, "sidebar.away", siderows(&a, &far, frows),
-           "G work 3\n"
-           " H this 3\n"
+           "G work 1 (3)\n"
+           " H this 1 (3)\n"
            "  S p\n"
            "   S k1@\n"
            "   S k2@\n"
            "H this 0\n"
-           "H remote:r 3\n"
+           "H remote:r 2 (3)\n"
            " S o\n"
            " S p\n"
            "  S q\n");
@@ -370,23 +374,23 @@ static void test_sidebar(Test *t)
     // Folded under its parent, unless one asks
     *upsert(&far.folds, "s:this:p", &a) = 1;
     expect(t, "sidebar.awayfold", siderows(&a, &far, sidetree(&a, &far)),
-           "G work 3\n"
-           " H this 3\n"
+           "G work 1 (3)\n"
+           " H this 1 (3)\n"
            "  S p+\n"
            "H this 0\n"
-           "H remote:r 3\n"
+           "H remote:r 2 (3)\n"
            " S o\n"
            " S p\n"
            "  S q\n");
     far.sess[1].asks = 1;
     expect(t, "sidebar.awayask", siderows(&a, &far, sidetree(&a, &far)),
-           "G work 3!\n"
-           " H this 3!\n"
+           "G work 1 (3)!\n"
+           " H this 1 (3)!\n"
            "  S p!\n"
            "   S k1@\n"
            "   S k2@\n"
            "H this 0\n"
-           "H remote:r 3\n"
+           "H remote:r 2 (3)\n"
            " S o\n"
            " S p\n"
            "  S q\n");
@@ -509,7 +513,7 @@ static void test_sidebar(Test *t)
         r.sess[5].folder = "/src/z";
         r.byfolder = 1;
         expect(t, "sidebar.folders", siderows(&a, &r, sidetree(&a, &r)),
-               "F p 3\n S p3\n  S k\n S p1\nF q 1\n S q2\nF - 1\n S n\nA 1+\n");
+               "F p 2 (3)\n S p3\n  S k\n S p1\nF q 1\n S q2\nF - 1\n S n\nA 1+\n");
 
         // With byat, a folder ranks by its newest root
         i64 at[] = {1, 2, 3, 9, 4, 0};
@@ -518,15 +522,15 @@ static void test_sidebar(Test *t)
         }
         r.byat = 1;
         expect(t, "sidebar.foldersat", siderows(&a, &r, sidetree(&a, &r)),
-               "F - 1\n S n\nF p 3\n S p1\n S p3\n  S k\nF q 1\n S q2\nA 1+\n");
+               "F - 1\n S n\nF p 2 (3)\n S p1\n S p3\n  S k\nF q 1\n S q2\nA 1+\n");
 
         // Folded, and open while something under it asks
         *upsert(&r.folds, "f:this:/src/p", &a) = 1;
         expect(t, "sidebar.foldersfold", siderows(&a, &r, sidetree(&a, &r)),
-               "F - 1\n S n\nF p 3+\nF q 1\n S q2\nA 1+\n");
+               "F - 1\n S n\nF p 2 (3)+\nF q 1\n S q2\nA 1+\n");
         r.sess[1].asks = 1;
         expect(t, "sidebar.foldersasks", siderows(&a, &r, sidetree(&a, &r)),
-               "F - 1\n S n\nF p 3!\n S p1\n S p3!\n  S k\nF q 1\n S q2\nA 1+\n");
+               "F - 1\n S n\nF p 2 (3)!\n S p1\n S p3!\n  S k\nF q 1\n S q2\nA 1+\n");
     }
 
     // Held (#95): a folder whose newest session goes to the Trash keeps

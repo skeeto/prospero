@@ -135,7 +135,10 @@ icon) does the same. A folder dropped on the window fills the New
 session dialog with it.
 
 The sidebar is a tree: groups, then hosts, then sessions with their
-subagents, and archived sessions folded away at the end. Three or more
+subagents, and archived sessions folded away at the end. A heading
+counts its top-level sessions, then in parentheses, if others are
+nested under them (subagents, side chats), all of them together, as in
+"5 (23)". Three or more
 finished subagents under one parent fold into a "finished" row of
 their own, after those still at work, asking, or in view. Sessions
 come by recent activity, the latest message sent or turn begun or

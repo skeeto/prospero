@@ -11591,7 +11591,7 @@ static void drawheading(Gui *g, Arena a, SideRow *r, GuiHost *h, Str remote, i64
     Buf c(&a, 32);
     if (r->count || r->kind!=SROW_HOST) {
         print(&c, "  ");
-        print(&c, (i64)r->count);
+        sidecount(&c, r);
     }
     switch (r->kind) {
     case SROW_GROUP:

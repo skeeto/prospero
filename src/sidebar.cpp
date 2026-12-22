@@ -144,7 +144,8 @@ struct SideRow {
     b32 forced;   // open whatever the user chose
     b32 kids;     // a session with subagents
     b32 away;     // SROW_SESSION: on another host than its root
-    i32 count;    // sessions under it, subagents included (headings)
+    i32 roots;    // top-level sessions under it (headings but SROW_DONE)
+    i32 count;    // and with those nested under them
     b32 asks;     // something under it asks (headings)
 };
 
@@ -367,7 +368,8 @@ static Str sidelabel(Arena *a, Slice<Str> folders, iz i)
 // A section's roots of one host (host >= 0) or of all, and what they
 // hold.
 struct SideSum {
-    i32 count;
+    i32 roots;
+    i32 count;  // those nested under them included
     b32 asks;
     b32 any;
 };
@@ -379,6 +381,7 @@ static SideSum sidesum(SideTree *t, Slice<i32> roots, i32 host, i32 aside, Str g
         SideSess *s = &t->in->sess[roots[n]];
         if ((host<0 || s->host==host) && sidein(t->in, s, aside, group)) {
             r.any    = 1;
+            r.roots++;
             r.count += t->size[roots[n]];
             r.asks  |= t->asks[roots[n]];
         }
@@ -395,6 +398,7 @@ static SideSum sidesums(SideTree *t, Slice<i32> roots, i32 h, i32 aside, Str gro
         if (t->in->hosts[k].under == h+1) {
             SideSum c = sidesums(t, roots, k, aside, group);
             r.any   |= c.any;
+            r.roots += c.roots;
             r.count += c.count;
             r.asks  |= c.asks;
         }
@@ -473,6 +477,7 @@ static void sidefolders(SideTree *t, Slice<i32> roots, i32 h, i32 depth)
         for (iz n = 0; n < roots.len; n++) {
             SideSess *s = &in->sess[roots[n]];
             if (s->host==h && sidein(in, s, SIDE_LIVE, {}) && s->folder==folders[f]) {
+                r.roots++;
                 r.count += t->size[roots[n]];
                 r.asks  |= t->asks[roots[n]];
             }
@@ -522,6 +527,7 @@ static void sidehost(SideTree *t, Slice<i32> roots, i32 h, i32 depth, i32 aside,
             r.archived = aside == SIDE_ARCHIVED;
             r.trashed  = aside == SIDE_TRASH;
             r.key      = sidekey(t->a, prefix, sidekey(t->a, "h:", in->hosts[h].key));
+            r.roots  = sum.roots;
             r.count  = sum.count;
             r.asks   = sum.asks;
             r.forced = sum.asks;
@@ -658,6 +664,7 @@ static Slice<SideRow> sidetree(Arena *a, SideIn *in)
         r.sess   = -1;
         r.group  = groups[i];
         r.key    = sidekey(a, "g:", groups[i]);
+        r.roots  = sum.roots;
         r.count  = sum.count;
         r.asks   = sum.asks;
         r.forced = sum.asks;
@@ -679,6 +686,7 @@ static Slice<SideRow> sidetree(Arena *a, SideIn *in)
         r.archived = 1;
         r.sess   = -1;
         r.key    = "a";
+        r.roots  = sum.roots;
         r.count  = sum.count;
         r.asks   = sum.asks;
         r.forced = sum.asks;
@@ -697,6 +705,7 @@ static Slice<SideRow> sidetree(Arena *a, SideIn *in)
         r.trashed = 1;
         r.sess    = -1;
         r.key     = "t";
+        r.roots   = sum.roots;
         r.count   = sum.count;
         r.asks    = sum.asks;
         r.forced  = sum.asks;
@@ -707,6 +716,19 @@ static Slice<SideRow> sidetree(Arena *a, SideIn *in)
         }
     }
     return t.rows;
+}
+
+// A heading's count: its top-level sessions, then with those nested
+// under them (subagents, side chats) too, in parentheses, if there are
+// any: "5" or "5 (23)".
+static void sidecount(Buf *b, SideRow *r)
+{
+    print(b, (i64)r->roots);
+    if (r->count != r->roots) {
+        print(b, " (");
+        print(b, (i64)r->count);
+        putbyte(b, ')');
+    }
 }
 
 // A Shift-click's picks: the rows from the anchor's (from) to the
