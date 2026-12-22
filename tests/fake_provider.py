@@ -6405,7 +6405,26 @@ def sc_rewind_job_told(model, n, req):
         yield from real_answer(model, req, f"Answer {n}.")
 
 
-sc_rewind_plugin_name = sc_steer_listing = sc_close_open = sc_plain
+def sc_waiting_quit(model, n, req):
+    # "work": a command that the test stops; else an answer
+    if last_user_text(req) == "work":
+        yield from real_tool(model, req, n, "shell", {"command": "sleep 60"})
+    else:
+        yield from real_answer(model, req, f"Answer {n}.")
+
+
+def sc_stop_job(model, n, req):
+    # A job until the test says, beside a command that it stops
+    if n == 0:
+        cmd = "while [ ! -e go.flag ]; do sleep 0.05; done; echo built"
+        yield from real_tools(model, req, n, [
+            ("shell", {"command": cmd, "background": True}),
+            ("shell", {"command": "sleep 60"})])
+    else:
+        yield from real_answer(model, req, f"Answer {n}.")
+
+
+sc_waiting_plugin = sc_rewind_plugin_name = sc_steer_listing = sc_close_open = sc_plain
 
 
 def sc_plugin_summary_side_b(model, n, req):
@@ -6418,6 +6437,12 @@ def sc_plugin_summary_side_b(model, n, req):
 
 
 sc_compact_paused_message_b = sc_compact_waiting_b = sc_plugin_summary_side_b
+
+
+sc_waiting_kill = sc_waiting_rewind = sc_waiting_quit
+sc_waiting_compacted = sc_compact_paused
+sc_waiting_quit_b = sc_waiting_kill_b = sc_plugin_summary_side_b
+sc_waiting_rewind_b = sc_plugin_summary_side_b
 
 
 def sc_steer_listing_b(model, n, req):

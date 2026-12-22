@@ -43,6 +43,8 @@ agent is told.
   starts a turn by itself to report it, at most this many
   times an hour (30 by default; 0 for never, -1 for no limit). Past
   that, the job's end waits for your next message, and a note says so.
+  So does the end of a job that came during a turn you stopped: a Stop
+  starts nothing.
 
 While it may resume, the agent is told so, and that it may end its turn
 to wait for a job rather than check on it. One that reads a running
@@ -205,4 +207,5 @@ default), and stopped at half as many again.
 The agent can list the other sessions on its host and send one a
 message, which it reads at its next step, or which starts a turn if it
 is idle. Such a message shows as from that session, never as yours,
-and never counts as your permission.
+and never counts as your permission. One that comes during a turn you
+stop waits for your next message, and is kept if you quit meanwhile.

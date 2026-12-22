@@ -12990,6 +12990,171 @@ def rewind_job_told(t):
     t.check(rc == 0, f"headless exit {rc}")
 
 
+def waitingleft(t, how):
+    """Leave a session another's message for its next prompt, stop
+    Prospero, and see that the prompt tells it, once."""
+    waiting = lambda: t.host.read(t.host.join(t.state, "sessions", sid, "waiting"))
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        other = h.call("new", cwd=t.work, model=t.model2, endpoint="fake")["sid"]
+        turn = 1
+        if how == "rewind":
+            h.send("prompt", sid=sid, text="hello")
+            ended(h, sid, 1)
+            turn = 2
+        else:
+            h.send("prompt", sid=sid, text="work")
+            h.wait(lambda e: e.get("ev") == "tool.start" and e.get("sid") == sid)
+        h.send("prompt", sid=other, text=f"send to {sid}")
+        t.check(ended(h, other, 1)["why"] == "done", "sent")
+        if how == "rewind":
+            t.check(ended(h, sid, 2)["why"] == "done", "its turn")
+            r = h.call("cut", sid=sid, turn=2)
+            t.check(r.get("ok") == 1, f"rewound {r}")
+        else:
+            h.send("cancel", sid=sid)
+            t.check(ended(h, sid, 1)["why"] == "cancel", "stopped")
+        h.call("open", sid=other)  # past the loop's writes
+        t.check("the answer is 7" in (waiting() or ""), f"kept: {waiting()}")
+        if how == "kill":
+            t.host.killhard(h.p)
+    finally:
+        rc = h.close()
+    t.check(how == "kill" or rc == 0, f"headless exit {rc}")
+    for again in range(2):
+        h = t.headless()
+        try:
+            t.check(h.call("open", sid=sid).get("ok") == 1, "opened")
+            t.check(len(h.all("turn", sid)) == turn, "starts no turn")
+            if again:
+                h.send("prompt", sid=sid, text="and now?")
+                t.check(ended(h, sid, turn+1)["why"] == "done", "answered")
+                told = json.dumps(t.requests()[-1]).count("the answer is 7")
+                t.check(told == 1, f"told {told} times")
+                h.call("open", sid=sid)
+                t.check(waiting() is None, f"nothing waits: {waiting()}")
+        finally:
+            rc = h.close()
+        t.check(rc == 0, f"headless exit {rc}")
+    h = t.headless()
+    try:
+        h.call("open", sid=sid)
+        h.send("prompt", sid=sid, text="hello again")
+        ended(h, sid, turn+2)
+        told = json.dumps(t.requests()[-1]).count("the answer is 7")
+        t.check(told == 1, f"told {told} times in the end")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=30)
+def waiting_quit(t):
+    """What a Stop left waiting outlives the harness."""
+    waitingleft(t, "quit")
+
+
+@scenario(bound=30)
+def waiting_kill(t):
+    """And the harness killed."""
+    waitingleft(t, "kill")
+
+
+@scenario(conf=BIG, bound=30, alone=True)
+def waiting_compacted(t):
+    """That the conversation was summarized, too, by an idle compact."""
+    bigfiles(t, 8, 256)
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        h.send("prompt", sid=sid, text="read them")
+        ended(h, sid, 1)
+        t.check(h.call("compact", sid=sid).get("ok") == 1, "compact")
+        ended(h, sid, 2)
+        t.check(len(h.all("compact", sid)) == 1, "compacted")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+    h = t.headless()
+    try:
+        h.call("open", sid=sid)
+        h.send("prompt", sid=sid, text="and now?")
+        ended(h, sid, 3)
+        told = json.dumps(t.requests()[-1]).count("was just summarized")
+        t.check(told == 1, f"told {told} times")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=30)
+def waiting_rewind(t):
+    """And so does what a rewind gave back."""
+    waitingleft(t, "rewind")
+
+
+@scenario(bound=30)
+def waiting_plugin(t):
+    """A plugin's notices that wait outlive the harness, as from it, and
+    one told just before the harness was killed, its file still there,
+    isn't told again."""
+    plugin(t, "x", "testplug", mode="notifymany")
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        h.send("prompt", sid=sid, text="first")
+        ended(h, sid, 1)
+        end = time.time() + 10
+        while "quiet notify returned -7" not in pluglog(t, "x") and time.time() < end:
+            time.sleep(0.02)
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+    path = t.host.join(t.state, "sessions", sid, "waiting")
+    kept = t.host.read(path)
+    for turn in (2, 3):
+        h = t.headless()
+        try:
+            h.call("open", sid=sid)
+            h.send("prompt", sid=sid, text="again")
+            ended(h, sid, turn)
+        finally:
+            rc = h.close()
+        t.check(rc == 0, f"headless exit {rc}")
+        got = [e.get("plugin") for e in logged(t, sid)
+               if e.get("ev") == "notice" and "quiet notice 0" in e.get("text", "")]
+        t.check(got == ["x"], f"told {got} by turn {turn}, kept {kept}")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(kept)  # as if killed before it went
+
+
+@scenario(bound=30)
+def stop_job(t):
+    """A job's end that comes during a turn the user stops starts none:
+    the next prompt's turn tells it."""
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        h.send("prompt", sid=sid, text="start it")
+        h.wait(lambda e: e.get("ev") == "job.start" and e.get("sid") == sid)
+        h.wait(lambda e: e.get("ev") == "tool.start" and "sleep 60" in str(e.get("args")))
+        t.put("go.flag", "")
+        h.wait(lambda e: e.get("ev") == "job.end" and e.get("sid") == sid)
+        h.send("cancel", sid=sid)
+        end = ended(h, sid, 1)
+        t.check(end["why"] == "cancel" and not end.get("resume"), f"stopped {end}")
+        time.sleep(0.3)
+        t.check(len(h.all("turn", sid)) == 1, f"turns {h.all('turn', sid)}")
+        h.send("prompt", sid=sid, text="and now?")
+        ended(h, sid, 2)
+        told = json.dumps(t.requests()[-1]).count("Background job 1 ended")
+        t.check(told == 1, f"told {told} times")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
 @scenario(bound=30)
 def rewind_plugin_name(t):
     """A plugin's notice that a rewind gives back is still the plugin's."""

@@ -1147,6 +1147,8 @@ struct Session {
     i64          njobs;      // numbers given so far
     Slice<i64>   resumed;    // ticks of turns started for jobs, for the cap
     b32          wake;       // a job ended: start a turn if idle
+    u64          waitsig;    // of the notices in its waiting sidecar, 0 for
+                             // no such file (keepwaiting)
     b32          closed;     // the frontend closed it: no jobs, no resumes
     Slice<Notice> notices;   // delivered at the next request
     // Messages between sessions
@@ -2506,6 +2508,39 @@ static b32 noticewakes(Str kind)
            kind=="message" || kind=="task";
 }
 
+// The fields of a notice's record that its kind alone doesn't tell, but
+// for its text and URLs, and for what the session's own setting has to
+// add (deliver). getnotice reads them all again.
+static void putnotice(JsonOut *w, Notice *n)
+{
+    putstrkey(w, "kind", n->kind);
+    putintkey(w, "queued", n->queued);
+    if (n->job) {
+        putintkey(w, "job", n->job);
+    }
+    if (n->kind == "message") {
+        putstrkey(w, "from", n->from);
+        putstrkey(w, "from_title", n->ftitle);
+        putintkey(w, "hop", n->hop);
+    }
+    if (n->kind == "task") {
+        putstrkey(w, "child", n->from);
+        putstrkey(w, "child_title", n->ftitle);
+        if (n->host.len) {
+            putstrkey(w, "host", n->host);
+        }
+        putspend(w, &n->spend);
+    }
+    if (n->kind == "plugin") {
+        putstrkey(w, "plugin", n->from);
+    }
+    if (n->kind == "terminal") {
+        putintkey(w, "tid", n->tid);
+        putintkey(w, "code", n->code);
+        putintkey(w, "ms", n->ms);
+    }
+}
+
 // Give the agent the notices queued since its last request, each a
 // message of its own and a durable record, so that a session opened
 // again sends the same history. The mode is looked at anew, as a
@@ -2548,34 +2583,12 @@ static void deliver(Session *s, Arena scratch)
         }
         Buf     b(&a, size);
         EvOut   w = sbegin(s, &b, EV_NOTICE);
-        putstrkey(&w.json, "kind", n->kind);
-        putintkey(&w.json, "queued", n->queued);
-        if (n->job) {
-            putintkey(&w.json, "job", n->job);
-        }
+        putnotice(&w.json, n);
         if (n->kind == "message") {
-            putstrkey(&w.json, "from", n->from);
-            putstrkey(&w.json, "from_title", n->ftitle);
-            putintkey(&w.json, "hop", n->hop);
             s->hop = n->hop>s->hop ? n->hop : s->hop;
-        }
-        if (n->kind == "task") {
-            putstrkey(&w.json, "child", n->from);
-            putstrkey(&w.json, "child_title", n->ftitle);
-            if (n->host.len) {
-                putstrkey(&w.json, "host", n->host);
-            }
         }
         if (n->kind == "mode") {
             putstrkey(&w.json, "mode", modenames[n->mode]);
-        }
-        if (n->kind == "plugin") {
-            putstrkey(&w.json, "plugin", n->from);
-        }
-        if (n->kind == "terminal") {
-            putintkey(&w.json, "tid", n->tid);
-            putintkey(&w.json, "code", n->code);
-            putintkey(&w.json, "ms", n->ms);
         }
         if (n->kind == "shell") {
             putstrkey(&w.json, "shell", n->shell.name);
@@ -2609,7 +2622,6 @@ static void deliver(Session *s, Arena scratch)
         }
         puturls(&w.json, n->urls);
         if (n->kind == "task") {
-            putspend(&w.json, &n->spend);
             bgspend(s, n->from, n->spend);
         }
         ssend(s, &w);
@@ -23816,11 +23828,12 @@ static void endturn(Session *s, Arena scratch, Str why, Str err)
     s->slown       = 0;
     // A job that ended after the turn's last request starts the next,
     // and so does a message, even to a closed session, but not right
-    // after the user cancelled
+    // after the user cancelled: a Stop starts nothing, so it waits for
+    // the next prompt, or for what else starts a turn
     b32 input  = s->steers.len || s->queued.len;
     i32 mhop   = !input && why!="cancel" ? msgwake(s) : 0;
     b32 twake  = !input && why!="cancel" && taskwake(s);
-    b32 resume = mhop || twake || (!input && jobwake(s));
+    b32 resume = mhop || twake || (!input && why!="cancel" && jobwake(s));
     {
         Arena a = scratch;
         Buf   b(&a, 256 + err.len);
@@ -27637,6 +27650,15 @@ static iz parkedat(Engine *e, Str sid)
     return -1;
 }
 
+// As compacted told them: what follows a summary, then that it happened.
+static void toldagain(Session *s, Arena scratch, i64 queued, i64 recut)
+{
+    reheed(s, scratch);
+    notifycompacted(s);
+    s->notices[s->notices.len-1].queued = queued;
+    s->notices[s->notices.len-1].recut  = recut;
+}
+
 // Bring a parked session back from its log, as it was, or with another
 // model or endpoint if given. Null if it is not parked, or its log is
 // gone. *firstnew is as loadsession has it.
@@ -27661,11 +27683,7 @@ static Session *revive(Engine *e, Arena scratch, Str sid, Str model,
         s->blwhich  = k.blwhich;
         s->blpeer   = k.blpeer;
         if (k.compacted) {
-            // As compacted told them: what follows a summary, then it
-            reheed(s, scratch);
-            notifycompacted(s);
-            s->notices[s->notices.len-1].queued = k.cqueued;
-            s->notices[s->notices.len-1].recut  = k.crecut;
+            toldagain(s, scratch, k.cqueued, k.crecut);
         }
     }
     return s;
@@ -29215,6 +29233,9 @@ static void replayjobs(Session *s, Arena scratch)
     }
 }
 
+static Slice<Notice> getwaiting(Engine *, Arena *, Arena, Str sid);
+static void waitagain(Session *, Arena, Slice<Notice>);
+
 // Rebuild a session from its log: the history, the turn count, and the
 // closing of anything a crash left open (logopen), including results for
 // calls that never started. *firstnew is the seq before any repairs.
@@ -29266,6 +29287,11 @@ static Session *loadsession(Engine *e, Arena scratch, Str sid, Str model,
     b32     reported    = 0;  // a task.report, by a subagent of another host's
     LogCuts cuts        = logcuts(&s->perm, scratch, rp.lines);
     s->cuts             = cuts;
+    s->waitsig          = ~(u64)0;  // what its sidecar has: not known
+    Slice<Notice> waiting = {};     // a parked one's are in memory
+    if (held<0 && !s->readonly) {
+        waiting = getwaiting(e, &s->perm, scratch, s->sid);
+    }
     for (iz i = 0; i < rp.lines.len; i++) {
         Arena t = scratch;
         EvRec r = evparse(&t, rp.lines[i]);
@@ -29395,6 +29421,15 @@ static Session *loadsession(Engine *e, Arena scratch, Str sid, Str model,
             }
         } break;
         case EV_NOTICE:
+            for (iz k = 0; k < waiting.len; k++) {
+                Notice *n = &waiting[k];
+                if (n->queued==jsonint(jsonget(j, "queued"), 0) &&
+                        n->kind==jsonstr(jsonget(j, "kind")) &&
+                        n->text==jsonstr(jsonget(j, "text"))) {
+                    n->kind = {};  // told
+                    break;
+                }
+            }
             if (jsonstr(jsonget(j, "kind")) == "mode") {
                 // The mode it told, else (an older record) the mode then
                 i32 told = modefind(jsonstr(jsonget(j, "mode")));
@@ -29680,6 +29715,7 @@ static Session *loadsession(Engine *e, Arena scratch, Str sid, Str model,
         // Its engine stopped before it reported: its parent waits still
         logtaskreport(s, scratch, "interrupted", {});
     }
+    waitagain(s, scratch, waiting);
     return s;
 }
 
@@ -30202,6 +30238,146 @@ static Notice noticecopy(Arena *a, Notice n)
     return n;
 }
 
+// A notice from its record, or from the waiting sidecar.
+static Notice getnotice(Arena *a, Json *j)
+{
+    Str kind = jsonstr(jsonget(j, "kind"));
+    Notice n = {};
+    n.kind   = clone(a, kind);
+    n.text   = clone(a, jsonstr(jsonget(j, "text")));
+    n.job    = jsonint(jsonget(j, "job"), 0);
+    n.skills = jsonget(j, "skills")->type == JSON_ARRAY;
+    n.lazy   = jsonget(j, "mcp_lazy")->type == JSON_STRING;
+    n.urls   = geturls(a, jsonget(j, "urls"));
+    n.queued = jsonint(jsonget(j, "queued"), 0);
+    if (kind == "plugin") {
+        n.from   = clone(a, jsonstr(jsonget(j, "plugin")));
+    } else if (kind == "message") {
+        n.from   = clone(a, jsonstr(jsonget(j, "from")));
+        n.ftitle = clone(a, jsonstr(jsonget(j, "from_title")));
+        n.hop    = (i32)jsonint(jsonget(j, "hop"), 0);
+    } else if (kind == "task") {
+        n.from   = clone(a, jsonstr(jsonget(j, "child")));
+        n.ftitle = clone(a, jsonstr(jsonget(j, "child_title")));
+        n.host   = clone(a, jsonstr(jsonget(j, "host")));
+        n.spend  = getspend(j);
+    } else if (kind == "terminal") {
+        n.tid  = jsonint(jsonget(j, "tid"), 0);
+        n.code = (i32)jsonint(jsonget(j, "code"), 0);
+        n.ms   = jsonint(jsonget(j, "ms"), 0);
+    }
+    return n;
+}
+
+
+// Waiting notices, kept
+//
+// A session's notices wait in memory for its next request, which may be
+// the user's next prompt, days on. The sidecar "waiting" has those that
+// nothing would make again once Prospero stops: a message, a subagent's
+// report, a plugin's notice, a terminal's end, and that the conversation
+// was summarized or cleared or the files rewound. A job's end is made
+// again from the log (replayjobs), unless a rewind gave it back. The
+// engine's loop writes it when they change (keepwaiting), and removes it
+// with the last. As the log then has those told, one that both have, as
+// after a crash in between, was told.
+
+enum {
+    WAITING_MAX = 64 << 20,  // bytes, more than its notices ever are
+};
+
+static b32 noticekept(Str kind)
+{
+    return noticewakes(kind) || kind=="compacted" || kind=="cleared" || kind=="rewind";
+}
+
+static void keepwaiting(Session *s, Arena scratch)
+{
+    u64 sig  = 0;
+    iz  size = 64;
+    for (iz i = 0; i < s->notices.len; i++) {
+        Notice *n = &s->notices[i];
+        if (noticekept(n->kind)) {
+            u64 v[] = {hash(n->kind), (u64)n->queued, (u64)n->recut, (u64)n->hop,
+                       (u64)n->job, n->key, (u64)n->text.len};
+            sig  = (sig ^ hash(Str{(u8 *)v, (iz)sizeof(v)}))*1111111111111111111u | 1;
+            size += 512 + n->text.len + n->text.len/8;
+        }
+    }
+    if (s->readonly || sig==s->waitsig) {
+        return;
+    }
+    s->waitsig = sig;
+    if (!sig) {
+        sidecarwrite(s->e, scratch, s->sid, "waiting", {});
+        return;
+    }
+    Buf     b(&scratch, size);
+    JsonOut w(&b);
+    putobject(&w);
+    putkey(&w, "notices");
+    putarray(&w);
+    for (iz i = 0; i < s->notices.len; i++) {
+        Notice *n = &s->notices[i];
+        if (noticekept(n->kind)) {
+            putobject(&w);
+            putnotice(&w, n);
+            if (n->recut) {
+                putintkey(&w, "recut", n->recut);
+            }
+            if (n->key) {
+                putintkey(&w, "key", (i64)n->key);
+            }
+            putstrkey(&w, "text", n->text);
+            puturls(&w, n->urls);
+            putend(&w);
+        }
+    }
+    putend(&w);
+    putend(&w);
+    sidecarwrite(s->e, scratch, s->sid, "waiting", finish(&b));
+}
+
+// What the sidecar has, in a.
+static Slice<Notice> getwaiting(Engine *e, Arena *a, Arena scratch, Str sid)
+{
+    Slice<Notice> r = {};
+    Str     text = sidecarget(e, &scratch, sid, "waiting", WAITING_MAX);
+    JsonDoc doc  = jsonparse(&scratch, text);
+    Json   *list = jsonget(doc.root, "notices");
+    for (Json *j = list->type==JSON_ARRAY ? list->child : 0; j; j = j->next) {
+        Notice n = getnotice(a, j);
+        n.recut  = jsonint(jsonget(j, "recut"), 0);
+        n.key    = (u64)jsonint(jsonget(j, "key"), 0);
+        if (noticekept(n.kind)) {
+            r = push(a, r, n);
+        }
+    }
+    return r;
+}
+
+// Those that waited when the session was last open wait again, but for
+// the told, and a job's end that the log made anew.
+static void waitagain(Session *s, Arena scratch, Slice<Notice> waiting)
+{
+    for (iz i = 0; i < waiting.len; i++) {
+        Notice n   = waiting[i];
+        b32    dup = !n.kind.len;  // told
+        for (iz k = 0; k<s->notices.len && n.kind=="job"; k++) {
+            dup |= s->notices[k].kind=="job" && s->notices[k].job==n.job;
+        }
+        if (dup) {
+            continue;
+        } else if (n.kind == "compacted") {
+            toldagain(s, scratch, n.queued, n.recut);
+            continue;
+        } else if (n.kind=="task" && !n.host.len) {
+            heardfrom(s, n.from);
+        }
+        s->notices = push(&s->perm, s->notices, n);
+    }
+}
+
 // The notices a cut gives back (cmdcut): those the turns it rewinds
 // were told that had been queued before the first of them began, at
 // from, such as the one that a summary happened (#85). They were
@@ -30228,30 +30404,7 @@ static Slice<Notice> cutnotices(Arena *a, Arena scratch, Slice<Str> lines,
                 kind=="mode" || kind=="shell" || kind=="grants") {
             continue;
         }
-        Notice n = {};
-        n.kind   = clone(a, kind);
-        n.text   = clone(a, jsonstr(jsonget(j, "text")));
-        n.job    = jsonint(jsonget(j, "job"), 0);
-        n.skills = jsonget(j, "skills")->type == JSON_ARRAY;
-        n.lazy   = jsonget(j, "mcp_lazy")->type == JSON_STRING;
-        n.urls   = geturls(a, jsonget(j, "urls"));
-        n.queued = jsonint(jsonget(j, "queued"), 0);
-        if (kind == "plugin") {
-            n.from   = clone(a, jsonstr(jsonget(j, "plugin")));
-        } else if (kind == "message") {
-            n.from   = clone(a, jsonstr(jsonget(j, "from")));
-            n.ftitle = clone(a, jsonstr(jsonget(j, "from_title")));
-            n.hop    = (i32)jsonint(jsonget(j, "hop"), 0);
-        } else if (kind == "task") {
-            n.from   = clone(a, jsonstr(jsonget(j, "child")));
-            n.ftitle = clone(a, jsonstr(jsonget(j, "child_title")));
-            n.host   = clone(a, jsonstr(jsonget(j, "host")));
-            n.spend  = getspend(j);
-        } else if (kind == "terminal") {
-            n.tid  = jsonint(jsonget(j, "tid"), 0);
-            n.code = (i32)jsonint(jsonget(j, "code"), 0);
-            n.ms   = jsonint(jsonget(j, "ms"), 0);
-        }
+        Notice n = getnotice(a, j);
         r = push(a, r, n);
     }
     return r;
@@ -35915,6 +36068,7 @@ static void enginethread(void *arg)
         }
         for (Session **p = &e->sessions; *p;) {
             Session *s = *p;
+            keepwaiting(s, newarena(e->scratch));
             if (s->closed && s->blwhich.len && forgettable(s) && !taskowed(s)) {
                 blforget(s, newarena(e->scratch));  // once its turn is over
             }
