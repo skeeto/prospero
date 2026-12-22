@@ -935,8 +935,9 @@ static void test_tools(Test *t)
         // (builtin), removed, as a record names it: the default in its
         // place, and the cd rule as it now is
         {
-            Str same = " Each command runs in the working directory, in a fresh "
-                       "shell (cd does not carry over). There is no input or "
+            Str same = " Each command starts in the working directory, in a fresh "
+                       "shell: do not cd there first. A cd elsewhere lasts only "
+                       "for its own command. There is no input or "
                        "terminal: use non-interactive flags. GIT_EDITOR is true.";
             Shell sv[3] = {};
             sv[0].name = "sh";  sv[0].path = "/bin/sh";  sv[0].kind = SHELL_SH;

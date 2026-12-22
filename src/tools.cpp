@@ -690,8 +690,11 @@ static Str shelldesc(Arena *a, ToolEnv *te)
     shellintro(&b, &te->shell);
     shellabout(&b, &te->shell);
     shellboxed(&b, te);
-    print(&b, " Each command runs in the working directory, in a fresh "
-              "shell (cd does not carry over).");
+    // Said outright, as models fall into beginning every command with a
+    // cd to where it already is (#168)
+    print(&b, " Each command starts in the working directory, in a fresh "
+              "shell: do not cd there first. A cd elsewhere lasts only for "
+              "its own command.");
     print(&b, " There is no input or "
               "terminal: use non-interactive flags. GIT_EDITOR is true. "
               "Output is cut to "
