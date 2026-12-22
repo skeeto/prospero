@@ -534,6 +534,7 @@ sc_sandbox_network_localhost = sc_say
 sc_sandbox_network_external = sc_say
 sc_sandbox_network_shell = sc_say
 sc_sandbox_network_xpc = sc_say
+sc_sandbox_xcode = sc_say
 sc_sandbox_network_refused = sc_say
 sc_sandbox_off = sc_say
 sc_sandbox_required = sc_say

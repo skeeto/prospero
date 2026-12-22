@@ -902,7 +902,8 @@ static void test_sandboxcache(Test *t)
     base = push(a, base, Str("HOME=/home/u"));
     base = push(a, base, Str("PATH=/usr/bin"));
     auto run = [&](Slice<Str> env, i32 on, SandboxPlan *pp) {
-        return sbcachesfor(os, a, pp, env, on, on==SBC_MAC ? Str("/var/folders/x/C") : Str{});
+        return sbcachesfor(os, a, pp, env, on, on==SBC_MAC ? Str("/var/folders/x/C") : Str{},
+                           "/Users/u");
     };
     auto get = [&](Slice<Str> env, Str name) { return envget(env, name, 0); };
 
@@ -997,7 +998,7 @@ static void test_sandboxcache(Test *t)
         SandboxPlan vp = sandboxplan(a, &vg, 0);
         Slice<Str> env = {};
         env = push(a, env, Str("HOME=/home/v"));
-        Slice<Str> got = sbcachesfor(o2, a, &vp, env, SBC_LINUX, {});
+        Slice<Str> got = sbcachesfor(o2, a, &vp, env, SBC_LINUX, {}, {});
         expect(t, "sbcache ccache xdg conf", get(got, "CCACHE_CONFIGPATH"),
                "/home/v/.config/ccache/ccache.conf");
         expect(t, "sbcache no m2 tail", get(got, "MAVEN_OPTS"),
@@ -1033,6 +1034,86 @@ static void test_sandboxcache(Test *t)
                "/state/cache/k1/clang/ModuleCache");
         expect(t, "sbcache mac go", get(got, "GOCACHE"), "/state/cache/k1/go/build");
         expect(t, "sbcache mac brew", get(got, "HOMEBREW_CACHE"), "/state/cache/k1/homebrew");
+        expect(t, "sbcache mac swiftpm", get(got, "SWIFTPM_MODULECACHE_OVERRIDE"),
+               "/state/cache/k1/clang/ModuleCache");
+        expect(t, "sbcache linux no swiftpm",
+               get(run(envof(base), SBC_LINUX, &p), "SWIFTPM_MODULECACHE_OVERRIDE"), "");
+    }
+
+    // Xcode's two files (sbxcode), by the account's home, not HOME
+    {
+        SandboxPlan xp  = sandboxplan(a, &bg, 0);
+        Slice<Str>  got = run(envof(base), SBC_MAC, &xp);
+        expect(t, "sbxcode files", istr(a, xp.files.len), "2");
+        Str plist = xp.files[0].data, conf = xp.files[1].data;
+        expect(t, "sbxcode names", istr(a, xp.files[0].path==get(got, "XCODE_USER_DEFAULTS_FILE") &&
+               xp.files[1].path==get(got, "XCODE_XCCONFIG_FILE") &&
+               within("/state/cache/k1/xcode", xp.files[0].path, 0)), "1");
+        expect(t, "sbxcode defaults", istr(a, find(plist, "<key>IDECustomDerivedDataLocation</key>"
+               "<string>/state/cache/k1/xcode/DerivedData</string>")>0 &&
+               find(plist, "<string>/state/cache/k1/xcode/swiftpm</string>")>0 &&
+               find(plist, "<key>IDEPackageSupportDisableManifestSandbox</key><true/>")>0), "1");
+        expect(t, "sbxcode settings", conf,
+               "SDK_STAT_CACHE_DIR = /state/cache/k1/xcode\n"
+               "COMPILATION_CACHE_CAS_PATH = /state/cache/k1/xcode/CompilationCache.noindex\n"
+               "ENABLE_USER_SCRIPT_SANDBOXING = NO\n"
+               "SWIFTC_DISABLE_SANDBOX = YES\n");
+
+        // Linux has none
+        SandboxPlan lp = sandboxplan(a, &bg, 0);
+        got = run(envof(base), SBC_LINUX, &lp);
+        expect(t, "sbxcode linux", istr(a, lp.files.len + get(got, "XCODE_XCCONFIG_FILE").len), "0");
+
+        // The user's own: settings inside ours, defaults theirs
+        Slice<Str> env = envof(base);
+        env = push(a, env, Str("XCODE_XCCONFIG_FILE=/home/u/my.xcconfig"));
+        env = push(a, env, Str("XCODE_USER_DEFAULTS_FILE=/home/u/d.plist"));
+        SandboxPlan op = sandboxplan(a, &bg, 0);
+        got = run(env, SBC_MAC, &op);
+        expect(t, "sbxcode the user's", istr(a, op.files.len==1 &&
+               startswith(op.files[0].data, "#include \"/home/u/my.xcconfig\"\nSDK_STAT") &&
+               get(got, "XCODE_XCCONFIG_FILE")==op.files[0].path &&
+               get(got, "XCODE_USER_DEFAULTS_FILE")=="/home/u/d.plist"), "1");
+        env = envof(base);
+        env = push(a, env, Str("XCODE_XCCONFIG_FILE=/home/u/$(A).xcconfig"));
+        SandboxPlan qp = sandboxplan(a, &bg, 0);
+        got = run(env, SBC_MAC, &qp);
+        expect(t, "sbxcode odd path", get(got, "XCODE_XCCONFIG_FILE"), "/home/u/$(A).xcconfig");
+
+        // Where the user lets programs write DerivedData, and in Bypass,
+        // it stays; no sandbox starts in this one either way
+        SbGuard dg = bg;
+        os_mkdirs(os, *a, "/Users/u/Library/Developer/Xcode/DerivedData");
+        dg.caches = push(a, dg.caches, SbGuardPath{"/Users/u/Library/Developer/Xcode/DerivedData",
+                                                   GUARDP_WRITABLE});
+        SandboxPlan dp = sandboxplan(a, &dg, 0);
+        run(envof(base), SBC_MAC, &dp);
+        expect(t, "sbxcode writable", istr(a, find(dp.files[0].data, "DerivedData")<0 &&
+               find(dp.files[0].data, "swiftpm<")>0 && find(dp.files[1].data, "CompilationC")<0 &&
+               find(dp.files[1].data, "SDK_STAT")>=0), "1");
+        SbGuard yg = bg;
+        yg.mode = GUARD_BYPASS;
+        os_mkdirs(os, *a, "/var/folders/x/C");
+        SandboxPlan yp = sandboxplan(a, &yg, 0);
+        run(envof(base), SBC_MAC, &yp);
+        expect(t, "sbxcode bypass", yp.files[1].data,
+               "ENABLE_USER_SCRIPT_SANDBOXING = NO\nSWIFTC_DISABLE_SANDBOX = YES\n");
+
+        // The two places among the user's caches
+        Str err = {};
+        xp.xcdia   = "/Users/\xc3\xbc/C/m/L";
+        xp.xcstamp = "/var/M/S";
+        Str prof = sandboxsbpl(a, &xp, {}, &err);
+        expect(t, "sbxcwrites", istr(a, sbhas(prof,
+               "(allow file-write-create file-write-data file-write-times\n"
+               "  (require-all (vnode-type REGULAR-FILE) (subpath \"/Users/\xc3\xbc/C/m/L\") "
+               "(regex #\"^............../[^/]+\\.dia$\")))") &&
+               sbhas(prof, "(require-all (vnode-type REGULAR-FILE) (literal \"/var/M/S\"))") &&
+               sbhas(prof, "(require-all (vnode-type DIRECTORY) (literal \"/Users/\xc3\xbc/C\"))")), "1");
+        SandboxPlan zp = sandboxplan(a, &bg, 0);
+        expect(t, "sbxcwrites none", istr(a, sbhas(sandboxsbpl(a, &zp, {}, &err), "vnode-type")), "0");
+        zp.xcstamp = "/var/M\n/S";
+        expect(t, "sbxcwrites control", istr(a, sandboxsbpl(a, &zp, {}, &err).len), "0");
     }
 
     // Bypass: everything writable, nothing changed; no folder, likewise
@@ -1067,7 +1148,7 @@ static void test_sandboxcache(Test *t)
         env = push(a, env, Str("USERPROFILE=C:\\Users\\u"));
         env = push(a, env, Str("LOCALAPPDATA=C:\\Users\\u\\AppData\\Local"));
         env = push(a, env, Str("uv_cache_dir=C:\\w\\uvc"));
-        Slice<Str> got = sbcachesfor(os, a, &wp, env, SBC_WIN, {});
+        Slice<Str> got = sbcachesfor(os, a, &wp, env, SBC_WIN, {}, {});
         auto wget = [&](Str name) { return envget(got, name, 1); };
         expect(t, "sbcache win xdg", wget("XDG_CACHE_HOME"), "C:\\state\\cache\\k1\\xdg");
         expect(t, "sbcache win uv kept", wget("UV_CACHE_DIR"), "C:\\w\\uvc");
@@ -1089,7 +1170,7 @@ static void test_sandboxcache(Test *t)
         expect(t, "sbresolve win real", sbresolve(os, a, "C:\\w\\uvc\\y", 1),
                "C:/w/uvc/y");
         expect(t, "sbresolve win share", sbresolve(os, a, "\\\\h\\s\\x", 1), "");
-        got = sbcachesfor(os, a, &wp, env, SBC_WIN, {});
+        got = sbcachesfor(os, a, &wp, env, SBC_WIN, {}, {});
         expect(t, "sbcache win real uv kept", wget("UV_CACHE_DIR"), "C:\\w\\uvc");
         os->winreal = 0;
 
@@ -1100,7 +1181,7 @@ static void test_sandboxcache(Test *t)
         sb.statereal = "C:/st ate";
         sb.cachedir  = "C:/st ate/cache/k1";
         SandboxPlan sp = sandboxplan(a, &sb, 0);
-        got = sbcachesfor(os, a, &sp, env, SBC_WIN, {});
+        got = sbcachesfor(os, a, &sp, env, SBC_WIN, {}, {});
         expect(t, "sbcache win maven space", wget("MAVEN_OPTS"),
                "\"-Dmaven.repo.local=C:\\st ate\\cache\\k1\\maven\"");
         // ... and elsewhere none, which mvn would split

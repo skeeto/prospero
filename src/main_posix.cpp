@@ -5993,9 +5993,22 @@ static void sbcaches(Os *os, Arena *a, SandboxPlan *sp, Slice<Str> *env)
         for (; dir.len>1 && dir[dir.len-1]=='/'; dir.len--) {}
         darwin = clone(a, dir);
     }
-    *env = sbcachesfor(os, a, sp, *env, SBC_MAC, darwin);
+    struct passwd *pw   = getpwuid(getuid());
+    Str            home = pw && pw->pw_dir ? clone(a, sbcstr(pw->pw_dir)) : Str{};
+    *env = sbcachesfor(os, a, sp, *env, SBC_MAC, darwin, home);
+
+    // Xcode's two places (sbxcwrites), but none that programs may not
+    // even read
+    if (sp->cachedir.len && home.len) {
+        Str dia   = sbresolve(os, a, join(a, home, "Library/Caches/org.swift.swiftpm/"
+                                          "manifests/ManifestLoading"), 0);
+        Str stamp = !darwin.len ? Str{} : sbresolve(os, a, join(a, darwin, "org.llvm.clang/"
+                                          "ModuleCache.noindex/Session.modulevalidation"), 0);
+        sp->xcdia   = dia.len && sandboxallows(sp, dia, 0) ? dia : Str{};
+        sp->xcstamp = stamp.len && sandboxallows(sp, stamp, 0) ? stamp : Str{};
+    }
     #else
-    *env = sbcachesfor(os, a, sp, *env, SBC_LINUX, {});
+    *env = sbcachesfor(os, a, sp, *env, SBC_LINUX, {}, {});
     #endif
 }
 
@@ -6057,6 +6070,14 @@ static Str sbconfine(Os *os, Arena *a, SbGuard *guard, Slice<Str> *env, b32 conf
     } else {
         (void)rest; (void)outer;
         why = os_sandbox(os, a, &sp);
+        // Confined, as a program may have put a link where one goes
+        for (iz i = 0; !why.len && i < sp.files.len; i++) {
+            SandboxFile f = sp.files[i];
+            if (os_read(os, a, f.path, f.data.len+1).data != f.data) {
+                os_mkdirs(os, *a, parentdir(f.path));
+                os_write(os, *a, f.path, f.data);
+            }
+        }
     }
     if (why.len) {
         return why;

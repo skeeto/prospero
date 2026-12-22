@@ -73,6 +73,11 @@ struct SandboxRule {
                 //   folders: git's, holes, the user's, peers, sockets
 };
 
+struct SandboxFile {
+    Str path;
+    Str data;
+};
+
 struct SandboxPlan {
     i32                  backend;  // SANDBOX_*
     i32                  mode;     // GUARD_*
@@ -88,6 +93,10 @@ struct SandboxPlan {
     Str                  tmpdir;   // TMPDIR where the run's is not writable
     Str                  cachedir; // tools' caches (sandboxcacheenv)
     Slice<Str>           mkdirs;   // to make before the sandbox applies
+    Slice<SandboxFile>   files;    // macOS: to write once confined, as in a
+                                   //   folder programs write (sbxcode)
+    Str                  xcdia;    // macOS: a folder whose *.dia files, and
+    Str                  xcstamp;  //   a file, that Xcode must write there
     Str                  detail;   // the probe's (SbGuard sbdetail)
     Str                  state;    // the state directory, real
     Str                  cwd;      // where the run starts
@@ -499,6 +508,9 @@ static SbCacheVar const sbcachevars[] = {
     {"HF_MODULES_CACHE",         "huggingface/modules",  SBC_MOVE, SBC_ALL},
     {"CCACHE_DIR",               "ccache",               SBC_MOVE, SBC_ALL},
     {"CLANG_MODULE_CACHE_PATH",  "clang/ModuleCache",    SBC_MOVE, SBC_ALL},
+    // SwiftPM's for a package's manifest, which in xcodebuild leaves out
+    // clang's
+    {"SWIFTPM_MODULECACHE_OVERRIDE", "clang/ModuleCache", SBC_MOVE, SBC_MAC},
     {"GOCACHE",                  "go/build",             SBC_MOVE, SBC_ALL},
     {"GOMODCACHE",               "go/mod",               SBC_MOVE, SBC_ALL},
     {"CARGO_HOME",               "cargo",                SBC_MOVE, SBC_ALL},
@@ -523,6 +535,7 @@ struct SbCacheSys {
     Arena *a;
     i32    on;      // SBC_LINUX, _MAC or _WIN
     Str    darwin;  // macOS: DARWIN_USER_CACHE_DIR
+    Str    account; // macOS: the account's home, Xcode's whatever HOME says
     b32  (*exists)(void *ctx, Str path);
     void  *ctx;
 };
@@ -585,7 +598,7 @@ static Str sbcwhere(SbCacheSys *c, Slice<Str> env, Str name)
             return legacy;
         }
         return win ? at(local, "ccache") : mac && !xdgset.len ? at(lib, "ccache") : at(xdg, "ccache");
-    } else if (name == "CLANG_MODULE_CACHE_PATH") {
+    } else if (name=="CLANG_MODULE_CACHE_PATH" || name=="SWIFTPM_MODULECACHE_OVERRIDE") {
         return at(mac ? c->darwin : user, "clang/ModuleCache");
     } else if (name == "GOCACHE") {
         return at(user, "go-build");
@@ -673,6 +686,117 @@ static b32 sbcfind(Str hay, Str needle)
         }
     }
     return 0;
+}
+
+// Xcode (macOS). xcodebuild reads two files that the environment names:
+// user defaults for this run alone, over the user's own, and build
+// settings over the project's. They move its caches into the
+// repository's folder: DerivedData, SwiftPM's repositories, the
+// compiler's cache and the SDKs' stat caches, each unless writable where
+// it is; and turn off the sandboxes that it runs parts of a build in (a
+// package's manifest and plugins, script phases, Swift's macros), as
+// none can start in this one. The files go by their contents, as two
+// runs in a repository may differ (Bypass). One the user set stays: the
+// build settings inside ours. Two more places no setting moves
+// (sbxcwrites).
+static void sbxmlkey(Buf *b, Str key, Str path)
+{
+    print(b, "<key>");
+    print(b, key);
+    print(b, "</key>");
+    if (!path.len) {
+        print(b, "<true/>\n");
+        return;
+    }
+    print(b, "<string>");
+    for (iz i = 0; i < path.len; i++) {
+        switch (path[i]) {
+        case '&': print(b, "&amp;"); break;
+        case '<': print(b, "&lt;");  break;
+        case '>': print(b, "&gt;");  break;
+        default : putbyte(b, path[i]);
+        }
+    }
+    print(b, "</string>\n");
+}
+
+// Whether an .xcconfig can hold a path as it is: no variable, quote,
+// comment or end of line.
+static b32 sbxcplain(Str path)
+{
+    for (iz i = 0; i < path.len; i++) {
+        u8 c = path[i];
+        if (c<0x20 || c=='$' || c=='"' || c=='\\' || c==';' ||
+                (c=='/' && i+1<path.len && path[i+1]=='/')) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+template<typename W>
+static Slice<Str> sbxcode(SbCacheSys *c, SandboxPlan *p, Slice<Str> env, W writable)
+{
+    Arena *a    = c->a;
+    Str    dir  = join(a, p->cachedir, "xcode");
+    Str    home = c->account;
+    Str    xc   = sbcat(c, home, "Library/Developer/Xcode/DerivedData");
+    Str    spm  = sbcat(c, home, "Library/Caches/org.swift.swiftpm");
+    Str    tool = sbcat(c, c->darwin, "com.apple.DeveloperTools");
+    auto   moves = [&](Str path) { return !path.len || !writable(path); };
+    auto   put   = [&](Str name, Str ext, Buf *b) {
+        Str data = finish(b);
+        Buf n(a, dir.len + 64);
+        print(&n, dir);
+        putbyte(&n, '/');
+        printhex(&n, hash(data), 16);
+        print(&n, ext);
+        Str path = finish(&n);
+        p->files = push(a, p->files, SandboxFile{path, data});
+        env = envset(a, env, name, path, 0);
+    };
+
+    if (!sbcget(c, env, "XCODE_USER_DEFAULTS_FILE").len) {
+        Buf b(a, 12*dir.len + 1024);  // "&amp;" for each byte at most, twice
+        print(&b, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>\n");
+        if (moves(xc)) {
+            sbxmlkey(&b, "IDECustomDerivedDataLocation", join(a, dir, "DerivedData"));
+        }
+        if (moves(spm)) {
+            sbxmlkey(&b, "IDEPackageCacheDirPath", join(a, dir, "swiftpm"));
+        }
+        sbxmlkey(&b, "IDEPackageSupportDisableManifestSandbox", {});
+        sbxmlkey(&b, "IDEPackageSupportDisablePluginExecutionSandbox", {});
+        print(&b, "</dict></plist>\n");
+        put("XCODE_USER_DEFAULTS_FILE", ".plist", &b);
+    }
+
+    Str mine = sbcget(c, env, "XCODE_XCCONFIG_FILE");
+    if ((!mine.len || pathroot(mine, 0)) && sbxcplain(mine) && sbxcplain(dir)) {
+        Buf b(a, mine.len + 4*dir.len + 1024);
+        if (mine.len) {
+            print(&b, "#include \"");
+            print(&b, mine);
+            print(&b, "\"\n");
+        }
+        auto set = [&](Str name, Str sub) {
+            print(&b, name);
+            print(&b, " = ");
+            print(&b, dir);
+            print(&b, sub);
+            print(&b, "\n");
+        };
+        if (moves(tool)) {
+            set("SDK_STAT_CACHE_DIR", {});
+        }
+        if (moves(xc)) {
+            set("COMPILATION_CACHE_CAS_PATH", "/CompilationCache.noindex");
+        }
+        print(&b, "ENABLE_USER_SCRIPT_SANDBOXING = NO\n"
+                  "SWIFTC_DISABLE_SANDBOX = YES\n");
+        put("XCODE_XCCONFIG_FILE", ".xcconfig", &b);
+    }
+    return env;
 }
 
 // The run's environment env with the tools' cache variables set for
@@ -785,7 +909,7 @@ static Slice<Str> sandboxcacheenv(SbCacheSys *c, SandboxPlan *p, Slice<Str> env,
         }
         run = envset(c->a, run, "MAVEN_OPTS", finish(&b), win);
     }
-    return run;
+    return c->on==SBC_MAC ? sbxcode(c, p, run, writable) : run;
 }
 
 
@@ -843,7 +967,7 @@ static b32 sbexists(void *ctx, Str path)
 // A host's run environment env with the tools' cache variables set for
 // plan p (sandboxcacheenv), on system on (SBC_LINUX, _MAC or _WIN).
 static Slice<Str> sbcachesfor(Os *os, Arena *a, SandboxPlan *p, Slice<Str> env,
-                              i32 on, Str darwin)
+                              i32 on, Str darwin, Str account)
 {
     SbExists   x = {os, a, on==SBC_WIN};
     SbCacheSys c = {};
@@ -851,6 +975,7 @@ static Slice<Str> sbcachesfor(Os *os, Arena *a, SandboxPlan *p, Slice<Str> env,
     c.on     = on;
     c.darwin = darwin;
     c.exists = sbexists;
+    c.account = account;
     c.ctx    = &x;
     b32 win  = on == SBC_WIN;
     return sandboxcacheenv(&c, p, env, [&](Str path) {
@@ -1102,6 +1227,49 @@ static void sbnetrules(Buf *b, i32 net)
     }
 }
 
+// What xcodebuild cannot do without, in fixed places among the user's
+// caches: the compiler's diagnostics for a package's manifest, which it
+// writes anew before it reads them; and an empty file whose time says
+// when a build began. Neither is anything that a later build runs. Plain
+// files alone, by name, so that none is a link to another file, and the
+// folders that lead there, but not a removal.
+static b32 sbxcwrites(Buf *b, SandboxPlan *p)
+{
+    static Str const ops = "file-write-create file-write-data file-write-times\n"
+                           "  (require-all (vnode-type REGULAR-FILE) ";
+    if (!sbquotable(p->xcdia) || !sbquotable(p->xcstamp)) {
+        return 0;
+    }
+    if (p->xcdia.len) {
+        print(b, "(allow ");
+        print(b, ops);
+        print(b, "(subpath ");
+        sbstr(b, p->xcdia);
+        print(b, ") (regex #\"^");
+        for (iz k = sbchars(p->xcdia); k > 0; k--) {
+            putbyte(b, '.');
+        }
+        print(b, "/[^/]+\\.dia$\")))\n");
+    }
+    if (p->xcstamp.len) {
+        print(b, "(allow ");
+        print(b, ops);
+        print(b, "(literal ");
+        sbstr(b, p->xcstamp);
+        print(b, ")))\n");
+    }
+    Str dirs[] = {p->xcdia, parentdir(p->xcdia), parentdir(parentdir(p->xcdia)),
+                  parentdir(p->xcstamp), parentdir(parentdir(p->xcstamp))};
+    for (iz i = 0; i < countof(dirs); i++) {
+        if (dirs[i].len > 1) {
+            print(b, "(allow file-write-create (require-all (vnode-type DIRECTORY) (literal ");
+            sbstr(b, dirs[i]);
+            print(b, ")))\n");
+        }
+    }
+    return 1;
+}
+
 // The profile, or null with why in *err.
 static Str sandboxsbpl(Arena *a, SandboxPlan *p, Slice<Str> firmlinks, Str *err)
 {
@@ -1112,7 +1280,7 @@ static Str sandboxsbpl(Arena *a, SandboxPlan *p, Slice<Str> firmlinks, Str *err)
     b32 bypass = p->mode == GUARD_BYPASS;
     Buf b(a, 4096);
     print(&b, "(version 1)\n(allow default)\n");
-    b32 ok = sbrules(&b, *a, p->writes, sbwrites, bypass, firmlinks);
+    b32 ok = sbrules(&b, *a, p->writes, sbwrites, bypass, firmlinks) && sbxcwrites(&b, p);
     for (iz i = 0; ok && i < p->pins.len; i++) {
         SandboxRule r = {p->pins[i], 0, SBR_DENY, 0, 0, 0};
         print(&b, "(deny file-write-unlink");

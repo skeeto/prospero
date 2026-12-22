@@ -5738,6 +5738,127 @@ int main(void) { return open(MADE, O_CREAT|O_WRONLY, 0600) < 0; }
 """
 
 
+def xcodeproj(d):
+    """A Mac app of one Swift file, with a script phase, as P.xcodeproj."""
+    objs = {
+        "P": {"isa": "PBXProject", "buildConfigurationList": "PL", "mainGroup": "G",
+              "compatibilityVersion": "Xcode 14.0", "targets": ["T"], "attributes": {}},
+        "PL": {"isa": "XCConfigurationList", "buildConfigurations": ["PC"]},
+        "PC": {"isa": "XCBuildConfiguration", "name": "Debug", "buildSettings": {
+            "SDKROOT": "macosx", "ENABLE_USER_SCRIPT_SANDBOXING": "YES"}},
+        "G": {"isa": "PBXGroup", "children": ["F"], "sourceTree": "<group>"},
+        "F": {"isa": "PBXFileReference", "lastKnownFileType": "sourcecode.swift",
+              "path": "main.swift", "sourceTree": "<group>"},
+        "O": {"isa": "PBXFileReference", "explicitFileType": "wrapper.application",
+              "path": "P.app", "sourceTree": "BUILT_PRODUCTS_DIR"},
+        "T": {"isa": "PBXNativeTarget", "name": "P", "productName": "P", "productReference": "O",
+              "productType": "com.apple.product-type.application", "buildRules": [],
+              "dependencies": [], "buildPhases": ["S", "C"], "buildConfigurationList": "TL"},
+        "TL": {"isa": "XCConfigurationList", "buildConfigurations": ["TC"]},
+        "TC": {"isa": "XCBuildConfiguration", "name": "Debug", "buildSettings": {
+            "PRODUCT_NAME": "P", "PRODUCT_BUNDLE_IDENTIFIER": "org.example.prospero-test",
+            "GENERATE_INFOPLIST_FILE": "YES", "CODE_SIGN_IDENTITY": "-", "SWIFT_VERSION": "5.0",
+            "MACOSX_DEPLOYMENT_TARGET": "14.0"}},
+        "C": {"isa": "PBXSourcesBuildPhase", "files": ["B"], "buildActionMask": "2147483647"},
+        "B": {"isa": "PBXBuildFile", "fileRef": "F"},
+        "S": {"isa": "PBXShellScriptBuildPhase", "files": [], "inputPaths": [],
+              "outputPaths": ["$(DERIVED_FILE_DIR)/o"], "shellPath": "/bin/sh",
+              "shellScript": 'echo script-ran > "$DERIVED_FILE_DIR/o"\n',
+              "buildActionMask": "2147483647"},
+    }
+    names = {k: f"AA{i:022d}" for i, k in enumerate(objs)}  # as Xcode's: 24 hex digits
+    refs = {"buildConfigurationList", "mainGroup", "productReference", "fileRef"}
+    lists = {"targets", "buildConfigurations", "children", "buildPhases", "files"}
+    out = {names[k]: {f: names[v] if f in refs else [names[x] for x in v] if f in lists else v
+                      for f, v in o.items()} for k, o in objs.items()}
+    os.makedirs(os.path.join(d, "P.xcodeproj"))
+    with open(os.path.join(d, "P.xcodeproj", "project.pbxproj"), "wb") as f:
+        plistlib.dump({"archiveVersion": "1", "objectVersion": "56", "classes": {},
+                       "objects": out, "rootObject": names["P"]}, f)
+    with open(os.path.join(d, "main.swift"), "w") as f:
+        f.write("import Observation\n@Observable final class M { var n = 1 }\nprint(M().n)\n")
+
+
+@scenario(conf={"_tools": {"auto_resume": 0}}, bound=170)
+def sandbox_xcode(t):
+    """xcodebuild as it is, on macOS: an app by its scheme and by its
+    target, with a macro and a script phase, and a Swift package with a
+    dependency, tested; its caches the repository's own, and of the
+    user's, no more than what sbxcwrites lets it write."""
+    if sys.platform != "darwin" or not isinstance(t.host, LocalHost):
+        raise Skip("macOS's")
+    dev = "/Applications/Xcode.app/Contents/Developer"
+    env = dict(os.environ, DEVELOPER_DIR=dev)
+    if subprocess.run(["/usr/bin/xcodebuild", "-version"], env=env, capture_output=True).returncode:
+        raise Skip("no Xcode")
+    import pwd  # not on Windows
+    sbhost(t)
+    # Xcode uses its temporary folder whatever TMPDIR says
+    t.host.write(t.config, t.host.read(t.config).replace("temp = ask", "temp = allow") +
+                 "[sandbox]\nmode = auto\n")
+    xcodeproj(t.work)
+    dep = os.path.join(t.base, "prospero-dep")
+    pkg = os.path.join(t.work, "prospero-test")
+    head = "// swift-tools-version:5.9\nimport PackageDescription\nlet package = Package("
+    for path, text in {
+        f"{dep}/Package.swift": head + 'name: "dep", products: [.library(name: "Dep", '
+            'targets: ["Dep"])], targets: [.target(name: "Dep")])\n',
+        f"{dep}/Sources/Dep/d.swift": "public let seven = 7\n",
+        f"{pkg}/Package.swift": head + f'name: "prospero-test", products: [.library(name: '
+            f'"Use", targets: ["Use"])], dependencies: [.package(url: "file://{dep}", '
+            'from: "1.0.0")], targets: [.target(name: "Use", dependencies: [.product(name: '
+            '"Dep", package: "prospero-dep")]), .testTarget(name: "UseTests", dependencies: ["Use"])])\n',
+        f"{pkg}/Sources/Use/u.swift": "import Dep\npublic let eight = seven + 1\n",
+        f"{pkg}/Tests/UseTests/t.swift": "import XCTest\nimport Use\nfinal class U: XCTestCase "
+            "{ func testEight() { XCTAssertEqual(eight, 8) } }\n",
+    }.items():
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write(text)
+    for a in (["init", "-q"], ["add", "."], ["commit", "-qm", "x"], ["tag", "1.0.0"]):
+        subprocess.run(["git", "-c", "user.name=T", "-c", "user.email=t@example.com", *a],
+                       cwd=dep, check=True, capture_output=True, timeout=20)
+
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        run = f"export DEVELOPER_DIR={dev}; xcodebuild "
+        mac = "-destination platform=macOS "
+        got = shcall(t, h, sid,
+                     f"({run} -scheme P {mac} build >s.log 2>&1; echo scheme=$?; "
+                     f"{run} -target P build >t.log 2>&1; echo target=$?) & "
+                     f"(cd prospero-test && {run} -scheme prospero-test {mac} test >../p.log 2>&1; "
+                     "echo package=$?) & wait", 150)["text"]
+        logs = "".join(t.host.read(os.path.join(t.work, f))[-1500:] for f in ("s.log", "t.log", "p.log")
+                       if f"{dict(s='scheme', t='target', p='package')[f[0]]}=0" not in got)
+        for name in ("scheme", "target", "package"):
+            t.check(f"{name}=0" in got, f"{name}: {got!r} {logs}")
+        got = shcall(t, h, sid, 'cd "$(dirname "$XCODE_XCCONFIG_FILE")"; ls; ls DerivedData; '
+                     'ls ../clang/ModuleCache')["text"]
+        for name in ("SDKStatCaches.noindex", "swiftpm", "P-", "prospero-test-"):
+            t.check(name in got, f"{name} is the repository's: {got!r}")
+
+        # The user's: a diagnostics file's name alone, and never a link
+        home = os.path.realpath(pwd.getpwuid(os.getuid()).pw_dir)
+        user = os.path.join(home, "Library/Caches/org.swift.swiftpm/manifests")
+        mark = f"prospero-test-{os.getpid()}"
+        bad = [os.path.join(user, "ManifestLoading", mark + ".dia"),
+               os.path.join(user, "ManifestLoading", mark + ".txt"), os.path.join(user, mark + ".dia")]
+        try:
+            got = shcall(t, h, sid, f"ln -s '{t.work}/main.swift' '{bad[0]}'; echo rc=$?; "
+                         f"echo x >'{bad[1]}'; echo rc=$?; echo x >'{bad[2]}'; echo rc=$?; "
+                         f"rm -f '{user}/ManifestLoading/prospero-test.dia'; echo rc=$?")["text"]
+            t.check(got.count("rc=1") == 4 and
+                    os.path.exists(os.path.join(user, "ManifestLoading", "prospero-test.dia")) and not any(os.path.lexists(p) for p in bad), f"{got!r}")
+        finally:
+            for p in bad + [os.path.join(user, "ManifestLoading", n + ".dia")
+                            for n in ("prospero-test", "prospero-dep")]:
+                if os.path.lexists(p):
+                    os.remove(p)
+    finally:
+        h.close()
+
+
 @scenario(conf={"_tools": {"auto_resume": 0}}, bound=90)
 def sandbox_network_xpc(t):
     """On macOS launchd starts the XPC services in an app's bundle, and

@@ -673,7 +673,8 @@ writable: `XDG_CACHE_HOME`,
 `HF_XET_CACHE`, `HF_ASSETS_CACHE`, `HF_DATASETS_CACHE`,
 `HF_MODULES_CACHE`, `CCACHE_DIR`
 (with `CCACHE_CONFIGPATH` for the user's configuration and
-`CCACHE_TEMPDIR`), `CLANG_MODULE_CACHE_PATH`, `GOCACHE`, `GOMODCACHE`,
+`CCACHE_TEMPDIR`), `CLANG_MODULE_CACHE_PATH`,
+`SWIFTPM_MODULECACHE_OVERRIDE` (macOS), `GOCACHE`, `GOMODCACHE`,
 `CARGO_HOME`, `npm_config_cache`, `YARN_GLOBAL_FOLDER` (not
 `YARN_CACHE_FOLDER`, which Yarn 2+ would take over a project's own
 `.yarn/cache`: Yarn 1 follows `XDG_CACHE_HOME`, or falls back to a
@@ -688,6 +689,23 @@ path with a space, which mvn splits. `HF_HOME` (the token),
 and Playwright's and Cypress's installed browsers, stay where they
 are as `XDG_CACHE_HOME` moves. A folder in `writable` keeps its
 variable, shared.
+
+On macOS `xcodebuild` finds its caches by two files that the sandbox
+writes and names. `XCODE_USER_DEFAULTS_FILE` (settings over the user's
+own, for the run) moves DerivedData, so the products of a scheme are in
+`STATE/cache/KEY/xcode/DerivedData`, and SwiftPM's repositories;
+`XCODE_XCCONFIG_FILE` (build settings over the project's) moves the
+compilation and stat caches. A `writable` that holds
+`~/Library/Developer/Xcode/DerivedData` keeps that one shared. They also
+turn off the sandboxes in which Xcode runs a package's manifest and
+plugins, script phases and Swift macros, as none starts inside
+Prospero's. The user's own `XCODE_XCCONFIG_FILE` is included in ours,
+and their `XCODE_USER_DEFAULTS_FILE` taken instead of it. Two places no
+setting moves, and programs may write just these among the user's
+caches, as plain files and never links: SwiftPM's
+`manifests/ManifestLoading/*.dia` (a manifest's compiler messages) and
+clang's `Session.modulevalidation` (an empty file, for its time).
+`swift build` and `swift test` still need `--disable-sandbox`.
 Under bwrap, a stop in a run's first few milliseconds waits for the
 kill at the end of `stop_grace`.
 

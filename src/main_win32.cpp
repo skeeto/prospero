@@ -5052,7 +5052,7 @@ static SandboxProbe os_sandboxprobe(Os *os, Arena *a, Str)
     }
     // Tools' caches into the repository's own: in the block, which PSEC
     // keeps but for the three above
-    env = sbcachesfor(os, &a, &p, env, SBC_WIN, {});
+    env = sbcachesfor(os, &a, &p, env, SBC_WIN, {}, {});
 
     // The program by its full path, so that nothing is searched for
     Slice<Str> words = splitcmdline(&a, clone(&a, inner));

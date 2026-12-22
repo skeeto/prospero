@@ -287,7 +287,8 @@ run. Commands find them through the tools' own variables, which the sandbox sets
 tool's default, is not writable: `XDG_CACHE_HOME`, `UV_CACHE_DIR`,
 `PIP_CACHE_DIR`, `PRE_COMMIT_HOME`, Hugging Face's `HF_HUB_CACHE` and
 the like (its `HF_HOME`, with your token, stays where it is),
-`CCACHE_DIR`, `CLANG_MODULE_CACHE_PATH`, `GOCACHE`, `GOMODCACHE`,
+`CCACHE_DIR`, `CLANG_MODULE_CACHE_PATH`, SwiftPM's module cache,
+`GOCACHE`, `GOMODCACHE`,
 `CARGO_HOME`, `npm_config_cache`, Yarn's global folder, Bun's and
 Deno's,
 `GRADLE_USER_HOME`, NuGet's, `HOMEBREW_CACHE`, and Playwright's and
@@ -298,6 +299,14 @@ NuGet and Maven (its repository moved through `MAVEN_OPTS`) still read
 your own packages, without writing them (Maven from 3.9). Cargo and Gradle keep their
 settings in the same folder as their caches, so sandboxed runs go
 without `~/.cargo/credentials.toml` and `~/.gradle/gradle.properties`.
+
+On macOS `xcodebuild` works as it is, with its DerivedData there too
+(`xcode/DerivedData` in the repository's folder), so what a command
+builds is not where your Xcode looks. To share yours, add
+`~/Library/Developer/Xcode/DerivedData` to `[sandbox] writable`. A
+build's own sandboxes, for Swift packages, macros and script phases, are
+off, since none can start inside Prospero's. `swift build` and `swift
+test` need `--disable-sandbox` for the same reason.
 A folder no command has used for 30 days is deleted. To share a cache
 with your own runs anyway, knowing what that allows, add it to
 `[sandbox] writable`: its variable then stays as it is.
