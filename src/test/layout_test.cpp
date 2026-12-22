@@ -238,6 +238,8 @@ static void test_layoutchart(Test *t)
     // two runs drawing nothing, no code background
     expect(t, "layout.chart", chartmsgshow(a, "```vega-lite\nbar\n```", 400, 1, 0),
            "0:0[/]150[/] chart@0,0,300,200 h=200");
+    expect(t, "layout.diagram", chartmsgshow(a, "```mermaid\nbar\n```", 400, 1, 0),
+           "0:0[/]150[/] chart@0,0,300,200 h=200");
     expect(t, "layout.chartfit", chartmsgshow(a, "```vega-lite\nbar\n```", 150, 1, 0),
            "0:0[/]75[/] chart@0,0,150,100 h=100");
     // Not drawn: a note's line above the code, its background below it

@@ -65,6 +65,7 @@
 #include "sched.cpp"
 #include "highlight.cpp"
 #include "chart.cpp"   // pure: Vega-Lite specs to scenes (chartui.cpp draws them)
+#include "diagram.cpp" // pure: Mermaid's diagrams, to the same scenes
 #include "math.cpp"    // pure: TeX math to scenes (mathui.cpp draws them)
 #include "doc.cpp"
 #include "layout.cpp"
@@ -1540,9 +1541,10 @@ struct Inlines {
 };
 
 // Charts (chartui.cpp): a fenced ```vega-lite block drawn as the chart its
-// spec describes (chart.cpp). Each view's cache keeps specs parsed and
-// prepared (ChartMemo); a spec's data file is an entry of the image
-// cache's (InlineImg.chart).
+// spec describes (chart.cpp), a ```mermaid block as its diagram
+// (diagram.cpp). Each view's cache keeps specs parsed and prepared, and
+// diagrams parsed (ChartMemo); a spec's data file is an entry of the
+// image cache's (InlineImg.chart).
 enum : i32 {
     CHART_SEEN   = 16,   // chart blocks drawn, remembered for the checklist
     CHART_TIPMAX = 512,  // bytes of the readout kept for the checklist
@@ -1574,6 +1576,7 @@ struct ChartSeen {
     i32   marks;     // hits the mouse can point at
     u64   data;      // its data's version (chartdatakey's), 0 inline
     f32   w, h;      // its box
+    i32   found;     // Find's hits in its code: 1, 2 with the current one
     View *v;         // its block, for its spec (copyblock)
     i32   msg;
     i32   block;
@@ -1581,9 +1584,12 @@ struct ChartSeen {
     i32   whylen;
 };
 
+struct ChartHue { u32 rgb, seen; };  // a color, and it on this theme (charthue)
+
 struct Charts {
     Region   *r;        // scratch (CHART_MEM), reserved as needed
     u32       vers;     // data tables read: each its own version
+    ChartHue  hues[64]; // the diagrams' colors, by hash
     u8        tip[CHART_TIPMAX];  // the last readout shown (CHK_CHARTTIP)
     i32       tiplen;
     ChartSeen seen[CHART_SEEN];   // by title, round
@@ -16948,13 +16954,16 @@ enum : i32 {
     CHK_INLINEQUIET,  // no frames while idle, inline images shown
     CHK_CHART,        // text "TITLE", or "TITLE|marks N": each chart of that
                       // title drawn lately is drawn, its data ready, N marks
-                      // the mouse can point at if said; dx 1, from a file
+                      // the mouse can point at if said, else some; dx 1,
+                      // from a file
     CHK_CHARTNOTE,    // text "TITLE|REASON": a chart block of that title
                       // (empty, none) drawn lately shows its code under
-                      // "Chart not drawn: REASON..."
+                      // "Chart not drawn: REASON...", or a diagram's
     CHK_CHARTTIP,     // the last chart readout shown is text
     CHK_CHARTSRC,     // the chart text drawn lately shows its source (dx
                       // 1) or its chart (dx 0)
+    CHK_CHARTFOUND,   // the chart text drawn lately has Find's current hit
+                      // in its source (dx 2), another (1) or none (0)
     CHK_CHARTCOPY,    // the clipboard holds the spec of the chart text
                       // drawn lately, as its block's code
     CHK_CHARTQUIET,   // no frames while idle, charts shown
@@ -17465,7 +17474,8 @@ static Str chknames[] = {
     "no frames while inline images show, once loaded",
     "a chart drawn from its spec", "a chart not drawn says why",
     "the chart's readout is as said", "the chart shows its source as said",
-    "the chart's spec copied", "no frames while charts show",
+    "the chart is outlined if found", "the chart's spec copied",
+    "no frames while charts show",
     "a formula drawn", "a formula not drawn says why", "a formula's TeX copied",
     "a message's ID copied",
     "a message referenced in the box",
@@ -21119,6 +21129,48 @@ static DriveOp m3ops[] = {
     {OP_MOVE, T_EMPTY, 0, 0, 1000, ""},
     {OP_MARK, 0, 0, 0, 2500, ""},
     {OP_CHECK, CHK_CHARTQUIET, 0, 0, 0, ""},
+    // Diagrams from mermaid fences (diagram.cpp), by the same code: a
+    // sequence, its source copied, and shown and back; above it, a
+    // flowchart, its code under why
+    {OP_MOVE, T_TRANSCRIPT, 0, 0, 100, ""},
+    {OP_PROMPT, 0, 0, 0, 1500, "Show the diagrams."},
+    {OP_WAIT, W_IDLE, 0, 0, 10000, ""},
+    {OP_WAIT, W_NAMED, 0, 0, 2000, "chart Signing in"},
+    {OP_CHECK, CHK_CHART, 0, 0, 0, "Signing in|marks 0"},
+    {OP_SHOT, 0, 0, 0, 300, "diagram"},
+    {OP_MOVE, T_NAMED, 0, 0, 300, "chart Signing in"},
+    {OP_CLIPTEXT, 0, 0, 0, 100, "not the source"},
+    {OP_WAIT, W_NAMED, 0, 0, 2000, "chart copy Signing in"},
+    {OP_MOVE, T_NAMED, 0, 0, 300, "chart copy Signing in"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_CHECK, CHK_CHARTCOPY, 0, 0, 0, "Signing in"},
+    {OP_CLIPBACK, 0, 0, 0, 100, ""},
+    {OP_MOVE, T_NAMED, 0, 0, 300, "chart source Signing in"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_CHARTSRC, 1, 0, 0, "Signing in"},
+    {OP_SHOT, 0, 0, 0, 300, "diagram-source"},
+    {OP_WAIT, W_NAMED, 0, 0, 2000, "chart show Signing in"},
+    {OP_MOVE, T_NAMED, 0, 0, 300, "chart show Signing in"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_CHARTSRC, 0, 0, 0, "Signing in"},
+    // Found in its source, it is outlined
+    {OP_CHECK, CHK_CHARTFOUND, 0, 0, 0, "Signing in"},
+    {OP_KEYDOWN, 0, GKEY_CMD, KEY_CMD, 50, ""},
+    {OP_KEYDOWN, 0, GKEY_F, KEY_CMD, 50, ""},
+    {OP_KEYUP, 0, GKEY_F, KEY_CMD, 50, ""},
+    {OP_KEYUP, 0, GKEY_CMD, 0, 300, ""},
+    {OP_TEXT, 0, 0, 0, 800, "asks for a password"},
+    {OP_CHECK, CHK_CHARTFOUND, 2, 0, 0, "Signing in"},
+    {OP_SHOT, 0, 0, 0, 300, "diagram-found"},
+    {OP_KEYDOWN, 0, GKEY_ESCAPE, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_ESCAPE, 0, 300, ""},
+    {OP_CHECK, CHK_CHARTFOUND, 0, 0, 0, "Signing in"},
+    {OP_SHOWUSER, 0, 0, 0, 500, "Show the diagrams"},
+    {OP_CHECK, CHK_CHARTNOTE, 0, 0, 0, "|flowchart isn't drawn here yet"},
+    {OP_SHOT, 0, 0, 0, 300, "diagram-note"},
     // Math (mathui.cpp): inline in each delimiter, display, beside a
     // price that stays text; two not drawn, each saying why; a
     // formula's TeX copied from the text menu
@@ -28254,9 +28306,18 @@ static DriveOp a11yops[] = {
     {OP_PROMPT, 0, 0, 0, 100, "Show the charts."},
     {OP_WAIT, W_IDLE, 0, 0, 10000, ""},
     {OP_WAIT, W_CHART, 0, 0, 10000, ""},
+    {OP_WAIT, W_NAMED, 0, 0, 2000, "chart Sales by region"},
     {OP_A11Y, 0, 0, 0, 0, "has image Sales by region, a bar chart"},
 #ifdef __APPLE__
     {OP_A11Y, 0, 0, 0, 0, "ns has AXImage Sales by region, a bar chart"},
+#endif
+    // A diagram, by its title and description
+    {OP_PROMPT, 0, 0, 0, 100, "Show the diagrams."},
+    {OP_WAIT, W_IDLE, 0, 0, 10000, ""},
+    {OP_WAIT, W_NAMED, 0, 0, 2000, "chart Signing in"},
+    {OP_A11Y, 0, 0, 0, 0, "has image Signing in. The app asks who it is"},
+#ifdef __APPLE__
+    {OP_A11Y, 0, 0, 0, 0, "ns has AXImage Signing in. The app asks who it is"},
 #endif
 
     // A combo, Settings' pages while it is narrow: pressed, it opens on
@@ -30225,8 +30286,8 @@ static b32 drivechartcheck(Gui *g, i32 chk)
             print(&b, " with ");
             print(&b, (i64)s->marks);
             print(&b, s->data ? Str(" marks, data from a file") : Str(" marks, data inline"));
-            ok &= s->kind==CHS_CHART && s->w>0 && s->h>0 && s->marks>0 &&
-                  (marks<0 || s->marks==marks) && (op->dx==0 || s->data);
+            ok &= s->kind==CHS_CHART && s->w>0 && s->h>0 &&
+                  (marks<0 ? s->marks>0 : s->marks==marks) && (op->dx==0 || s->data);
         }
     } break;
     case CHK_CHARTNOTE:
@@ -30259,6 +30320,14 @@ static b32 drivechartcheck(Gui *g, i32 chk)
             ok &= s->kind == (op->dx!=0 ? CHS_SOURCE : CHS_CHART);
         }
         break;
+    case CHK_CHARTFOUND:
+        ok = 1;
+        for (i32 i = 0; i < n; i++) {
+            print(&b, i ? Str(", ") : Str(": found "));
+            print(&b, (i64)seen[i]->found);
+            ok &= seen[i]->found == (i32)op->dx;
+        }
+        break;
     case CHK_CHARTCOPY: {
         ChartSeen  *s    = seen[0];
         Doc        *d    = s->v && s->msg>=0 && s->msg<s->v->msgs.len ? msgdoc(s->v, s->msg) : 0;
@@ -30273,7 +30342,7 @@ static b32 drivechartcheck(Gui *g, i32 chk)
         print(&b, ": \"");
         print(&b, takehead(got, got.len<80 ? got.len : 80));
         print(&b, "\"");
-        ok = want.len && want[0]=='{' && got==want;
+        ok = want.len && want[0]!='`' && got==want;  // what is in its fence
     } break;
     }
     guilog(g, finish(&b));
@@ -33240,6 +33309,7 @@ static b32 drivecheck(Gui *g, i32 chk)
     case CHK_CHARTNOTE:
     case CHK_CHARTTIP:
     case CHK_CHARTSRC:
+    case CHK_CHARTFOUND:
     case CHK_CHARTCOPY:
         return drivechartcheck(g, chk);
     case CHK_MATH:

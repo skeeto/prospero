@@ -163,7 +163,8 @@ Only what shows is searched, not folded tool output or reasoning:
 <kbd>Ctrl+Shift+T</kbd> or <kbd>Ctrl+Shift+R</kbd> opens them all to search them too. The
 search is in the text as shown, not its Markdown, ignoring case and how
 spaces and line breaks fall, so text copied from the transcript finds
-itself. <kbd>Esc</kbd> closes the bar.
+itself. A chart or a diagram is searched by its source, and outlined
+where that matches. <kbd>Esc</kbd> closes the bar.
 
 The Files pane has a find bar of its own: <kbd>Ctrl+F</kbd> while the pane has
 the focus, or Edit → Find in file.... It searches the file's text, or a

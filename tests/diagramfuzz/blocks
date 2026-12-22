@@ -1,0 +1,29 @@
+sequenceDiagram
+loop every minute
+A->>B: a
+opt b
+B-->>A: c
+end
+end
+par d
+A->>B: e
+and f
+A->>C: g
+end
+critical h
+A->>B: i
+option j
+break k
+A-xB: l
+end
+end
+rect rgb(200, 220, 255)
+alt m
+A->>B: n
+else
+else o
+B->>C: p
+end
+rect hsl(120, 50%, 80%)
+C->>C: q
+end

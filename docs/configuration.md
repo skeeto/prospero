@@ -449,7 +449,10 @@ A chart (a `vega-lite` code block) colors its series in turn with
 `chart_high`. The built-in themes' chart colors reach 3:1 against
 the backgrounds charts are drawn on, `panel`, `tool_row`,
 `user_message` and `ask_card` (WCAG 1.4.11), and differ from each
-other.
+other. A diagram (a `mermaid` code block) is drawn in `text`,
+`text_dim` and `panel`, its notes in yellow, and a color its author asks
+for is a tint behind text. As outlines, that color and the yellow are
+mixed toward `text` until they reach 3:1 there too.
 
 ## The sandbox
 

@@ -1,0 +1,20 @@
+sequenceDiagram
+A->B: a
+B-->A: b
+A->>B: c
+B-->>A: d
+A<<->>B: e
+A<<-->>B: f
+A-xB: g
+A--xB: h
+A-)B: i
+A--)B: j
+A-|\B: k
+A--|/B: l
+B/|-A: m
+B\|--A: n
+A-\\B: o
+A--//B: p
+B\\-A: q
+B//--A: r
+A->>A: s

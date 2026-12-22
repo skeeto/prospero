@@ -475,3 +475,89 @@ static Palette *themepalette(i32 setting, b32 sysdark)
     }
     return sysdark ? &themedark : &themelight;
 }
+
+
+// Contrast, by the WCAG's measure
+
+// An sRGB channel as linear light: x^2.4, past the linear toe, as the
+// fifth root of x^12 by Newton's method, which needs no math library.
+static f64 srgblinear(u32 c)
+{
+    f64 x = (f64)c / 255;
+    if (x <= 0.04045) {
+        return x / 12.92;
+    }
+    f64 y  = (x + 0.055) / 1.055;
+    f64 y4 = y*y*y*y;
+    f64 a  = y4*y4*y4;
+    f64 r  = y;  // above the root, so the iteration descends to it
+    for (f64 next; (next = (4*r + a/(r*r*r*r))/5) < r; r = next) {}
+    return r;
+}
+
+static f64 luminance(u32 c)
+{
+    return 0.2126*srgblinear(c&255) + 0.7152*srgblinear(c>>8&255) +
+           0.0722*srgblinear(c>>16&255);
+}
+
+static f64 contrastof(f64 a, f64 b)  // of two luminances
+{
+    return a>b ? (a + 0.05)/(b + 0.05) : (b + 0.05)/(a + 0.05);
+}
+
+static f64 contrast(u32 a, u32 b)
+{
+    return contrastof(luminance(a), luminance(b));
+}
+
+// Color b over a at opacity t.
+static u32 thememix(u32 a, u32 b, f64 t)
+{
+    u32 r = 0xff000000u;
+    for (i32 i = 0; i < 24; i += 8) {
+        f64 x = a>>i & 255;
+        f64 y = b>>i & 255;
+        r |= (u32)(x + (y - x)*t + 0.5) << i;
+    }
+    return r;
+}
+
+// What a diagram's lines may be on (diagram.cpp): all a message may be,
+// each as it is, in a group, whose fill is dim at 5%, and in two. Not a
+// diagram's own colored areas, on which a line may have less.
+enum : i32 { THEME_GROUNDS = 12 };
+
+struct ThemeGrounds { u32 c[THEME_GROUNDS]; };
+
+static ThemeGrounds themegrounds(Palette *p)
+{
+    ThemeGrounds r = {};
+    u32 on[THEME_GROUNDS/3] = {p->panel, p->toolbg, p->userbg, p->askbg};
+    for (i32 i = 0; i < THEME_GROUNDS; i++) {
+        r.c[i] = i%3 ? thememix(r.c[i-1], p->dim, 0.05) : on[i/3];
+    }
+    return r;
+}
+
+// An author's color as a line on any of those: mixed toward text's, by
+// tenths, no more than it takes to reach a contrast of 3 there.
+static u32 themehue(Palette *p, u32 rgb)
+{
+    ThemeGrounds g = themegrounds(p);
+    f64          on[THEME_GROUNDS];
+    for (i32 i = 0; i < THEME_GROUNDS; i++) {
+        on[i] = luminance(g.c[i]);
+    }
+    u32 r  = rgb;
+    b32 ok = 0;
+    for (i32 k = 0; k<=10 && !ok; k++) {
+        r = thememix(rgb, p->text, k/10.0);
+        f64 y = luminance(r);
+        ok = 1;
+        for (i32 i = 0; i < THEME_GROUNDS; i++) {
+            ok &= contrastof(y, on[i]) >= 3;
+        }
+    }
+    return r;
+}

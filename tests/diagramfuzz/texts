@@ -1,0 +1,20 @@
+sequenceDiagram
+    accDescr {
+        All of it
+    }
+    participant A@{
+        "type": "actor",
+        "alias": "Someone"
+    }
+    participant B as 服务器
+    A->>B：你好
+    Note over A，B：一起
+    A<->>B: one\ntwo in C:\new; three
+    activate B
+    B--->>A: wrap: `x; y`; end
+    deactivate B
+    # a comment
+    Link Service()->>B: "later\nthan that"
+    loop again; and again
+        #general->>B: $$x\neq y$$
+    end; B->>B: done

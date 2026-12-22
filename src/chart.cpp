@@ -42,16 +42,17 @@ enum : i32 {
 
 // Text measured by the caller: ImGui's fonts in ui.cpp, fixed in tests
 // (6 units a code point, line heights 12, 14, 14, 12 at unit 1). A text
-// item's scale multiplies both.
+// item's scale multiplies both, a width only nearly: it is as drawn, at a
+// size in whole pixels.
 struct ChartMeasure {
-    f32  (*width)(void *ctx, i32 font, Str s);
+    f32  (*width)(void *ctx, i32 font, f32 scale, Str s);
     f32  lineh[CHART_FONTS];
     void *ctx;
 };
 
 // What paints an item: a theme role, a series color, a point on the
 // quantitative ramp, or a color the spec wrote (#rgb, #rrggbb, or one of
-// CSS's named colors: chartrgb).
+// CSS's named colors: chartrgb), as it is or made to read on the theme.
 enum : i32 {
     CP_TEXT,      // text, the title
     CP_DIM,       // axis lines, ticks, labels' second tone
@@ -60,6 +61,8 @@ enum : i32 {
     CP_SERIES,    // series[index % 10]
     CP_RAMP,      // ramp[0] to ramp[1] at t in [0, 1]
     CP_RGB,       // rgb, as IM_COL32 packs it (red in the low byte)
+    CP_HUE,       // rgb as a line on the theme's backgrounds, its hue
+                  // kept (theme.cpp's themehue)
 };
 struct ChartPaint {
     i32 kind;
@@ -72,9 +75,11 @@ struct ChartPaint {
 struct ChartPt { f32 x, y; };
 
 enum : i32 {
-    CI_RECT,      // x0,y0 to x1,y1, filled, or stroked when stroke > 0
-    CI_SEGMENT,   // x0,y0 to x1,y1, width stroke
-    CI_PATH,      // pts, a polyline of width stroke, closed if closed
+    CI_RECT,      // x0,y0 to x1,y1, filled, or stroked when stroke > 0,
+                  // its corners rounded by r1
+    CI_SEGMENT,   // x0,y0 to x1,y1, width stroke, dashed by dash
+    CI_PATH,      // pts, a polyline of width stroke, closed if closed,
+                  // dashed by dash
     CI_FILL,      // pts, a polygon filled: the top edge left to right, then
                   // the bottom edge right to left (2n points), drawn as
                   // the quads between consecutive top and bottom points
@@ -85,6 +90,8 @@ enum : i32 {
     CI_SQUARE,    // center x0,y0, half side r1, filled or stroked
     CI_TEXT,      // a line of text at x0,y0 (see align, baseline), in
                   // font at scale times its size
+    CI_POLY,      // pts, a convex polygon, clockwise on the screen,
+                  // filled, or stroked when stroke > 0
 };
 enum : i32 { CA_LEFT, CA_CENTER, CA_RIGHT };
 enum : i32 { CB_TOP, CB_MIDDLE, CB_BOTTOM };
@@ -95,6 +102,8 @@ struct ChartItem {
     f32        x0, y0, x1, y1;
     f32        r0, r1, a0, a1;
     f32        stroke;    // 0 for filled
+    f32        dash;      // a dash's length, each with a gap of 3/4 of it
+                          // after; 0 for a solid line
     ChartPt   *pts;
     i32        npts;
     b32        closed;
@@ -123,6 +132,7 @@ struct ChartScene {
     iz         nhits;
     f32        w, h;      // the whole chart, units
     f32        px0, py0, px1, py1;  // the plot rectangle
+    b32        any;       // the same at any greater width (diagram.cpp)
     Str        name;      // accessible name: description, title, or made
     Str        why;       // set (and len 0) when it can't be drawn
 };
@@ -4569,9 +4579,16 @@ static void charttop(ChartParser *p, Json *root, ChartSpec *s)
     chartsize(p, jsonget(root, "height"), "height", &s->height, &s->hcontainer, &s->hstep);
 }
 
-// Whether a fenced block's info string names a chart: 1 for vega-lite and
-// vegalite, 2 for vega (a chart only if its $schema names Vega-Lite), 0
-// otherwise. Case-insensitive; only the first word of the info string.
+// What a fenced block's info string names, if it is drawn here
+enum : i32 {
+    CHL_NONE,
+    CHL_VEGALITE,  // vega-lite, vegalite
+    CHL_VEGA,      // vega: a chart only if its $schema names Vega-Lite
+    CHL_MERMAID,   // mermaid: a diagram (diagram.cpp)
+};
+
+// The CHL_* of a fenced block's info string, by its first word, in any
+// case.
 static i32 chartlang(Str lang)
 {
     lang = trimleft(lang);
@@ -4579,11 +4596,13 @@ static i32 chartlang(Str lang)
     for (; i<lang.len && !whitespace(lang[i]); i++) {}
     Str word = takehead(lang, i);
     if (equalfold(word, "vega-lite") || equalfold(word, "vegalite")) {
-        return 1;
+        return CHL_VEGALITE;
     } else if (equalfold(word, "vega")) {
-        return 2;
+        return CHL_VEGA;
+    } else if (equalfold(word, "mermaid")) {
+        return CHL_MERMAID;
     }
-    return 0;
+    return CHL_NONE;
 }
 
 static b32 chartfold(Str s, Str needle)  // a case-insensitive find
@@ -4637,7 +4656,7 @@ static ChartSpec *chartparse(Arena *perm, Arena scratch, Str src, i32 lang, Str 
         Str  schema = jsonstr(jsonget(root, "$schema"));
         b32  lite   = chartfold(schema, "vega-lite");
         b32  vega   = !lite && chartfold(schema, "vega");
-        if ((lang==2 && !lite) || vega || jsonget(root, "data")->type==JSON_ARRAY) {
+        if ((lang==CHL_VEGA && !lite) || vega || jsonget(root, "data")->type==JSON_ARRAY) {
             cpfail(&p, "a Vega spec, not Vega-Lite");
         }
     }
@@ -7375,9 +7394,9 @@ static ChartItem *cssegment(ChartBuild *b, ChartPaint p, f64 x0, f64 y0, f64 x1,
     return it;
 }
 
-static f32 cswidth(ChartBuild *b, i32 font, Str s)
+static f32 cswidth(ChartBuild *b, i32 font, Str s, f32 scale = 1)
 {
-    f32 w = s.len ? b->m->width(b->m->ctx, font, s) : 0;
+    f32 w = s.len ? b->m->width(b->m->ctx, font, scale, s) : 0;
     return w>0 && w<1e7f ? w : 0;
 }
 
@@ -8452,7 +8471,7 @@ static void cstextmark(ChartScn *s, ChartPL *pl, ChartMk *m, f64 x, f64 y)
         it->scale = scale==1 ? 0 : scale;
         it->clip  = 1;
         first = i ? first : csindex(b, it);
-        maxw  = csmax(maxw, cswidth(b, font, line)*scale);
+        maxw  = csmax(maxw, cswidth(b, font, line, scale));
     }
 
     Str tip = cstip(s, pl, m);
@@ -9357,7 +9376,8 @@ static void printpaint(Buf *b, ChartPaint p)
     case CP_SERIES: putbyte(b, 's'); print(b, (i64)p.index); break;
     case CP_RAMP:   print(b, "ramp"); printscenef(b, p.t); break;
     case CP_RGB:
-        putbyte(b, '#');
+    case CP_HUE:
+        print(b, p.kind==CP_HUE ? Str("hue#") : Str("#"));
         printhex(b, p.rgb & 255, 2);
         printhex(b, p.rgb>>8 & 255, 2);
         printhex(b, p.rgb>>16 & 255, 2);
@@ -9365,12 +9385,12 @@ static void printpaint(Buf *b, ChartPaint p)
     }
     if (p.opacity < 1) {
         putbyte(b, '@');
-        printscenef(b, p.opacity);
+        printfloat(b, p.opacity, 2);
     }
 }
 
-// The scene as text, one item a line, numbers to one decimal, for golden
-// tests and the fuzzer's determinism check.
+// The scene as text, one item a line, numbers to one decimal, opacity
+// and scale to two, for golden tests and the fuzzer's determinism check.
 static void printscene(Buf *b, ChartScene *s)
 {
     if (s->why.data) {
@@ -9381,6 +9401,7 @@ static void printscene(Buf *b, ChartScene *s)
     }
     static Str const kinds[] = {
         "rect", "seg", "path", "fill", "arc", "circle", "square", "text",
+        "poly",
     };
     static Str const fonts[]  = {"small", "text", "bold", "smallbold"};
     static Str const aligns[] = {"left", "center", "right"};
@@ -9393,6 +9414,7 @@ static void printscene(Buf *b, ChartScene *s)
     printscenept(b, s->px0, s->py0);
     putbyte(b, ' ');
     printscenept(b, s->px1, s->py1);
+    print(b, s->any ? Str(" any") : Str(""));
     print(b, "\nname ");
     printscenetext(b, s->name);
     putbyte(b, '\n');
@@ -9406,9 +9428,14 @@ static void printscene(Buf *b, ChartScene *s)
             printscenept(b, it->x0, it->y0);
             putbyte(b, ' ');
             printscenept(b, it->x1, it->y1);
+            if (it->r1 > 0) {
+                print(b, " r");
+                printscenef(b, it->r1);
+            }
             break;
         case CI_PATH:
         case CI_FILL:
+        case CI_POLY:
             print(b, (i64)it->npts);
             for (i32 k = 0; k < it->npts; k++) {
                 putbyte(b, ' ');
@@ -9440,7 +9467,7 @@ static void printscene(Buf *b, ChartScene *s)
             print(b, fonts[it->font]);
             if (it->scale>0 && it->scale!=1) {
                 print(b, " x");
-                printscenef(b, it->scale);
+                printfloat(b, it->scale, 2);
             }
             putbyte(b, ' ');
             print(b, aligns[it->align]);
@@ -9451,6 +9478,10 @@ static void printscene(Buf *b, ChartScene *s)
         if (it->stroke > 0) {
             print(b, " w");
             printscenef(b, it->stroke);
+        }
+        if (it->dash > 0) {
+            print(b, " dash");
+            printscenef(b, it->dash);
         }
         putbyte(b, ' ');
         printpaint(b, it->paint);

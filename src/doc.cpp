@@ -102,6 +102,7 @@ enum : iz {
 
 enum : i32 {
     DOC_MAXDEPTH = 32,        // list and quote nesting tracked
+    DOC_DIAGRAMS = 50,        // a message's diagrams that are drawn
     DOC_MAXSIZE  = 2 << 20,   // larger messages are shown as plain text
     DOC_HLMAX    = 2 << 20,   // source text past this is not highlighted
 };
@@ -140,7 +141,8 @@ struct DocBlock {
     u8  fence;        // code: fenced (vs indented)
     u8  fencech;      // code: its fence's character, '`' or '~'
     u8  closed;       // code: fenced, and its closing fence came
-    u8  chart;        // code: fenced, its lang a chart's (chartlang: 1, 2)
+    u8  chart;        // code: fenced, its lang a chart's or a diagram's
+                      // (chartlang's CHL_*), drawn as one
     i32 fence1;       // code: closed, the end of its closing fence's line
     Str lang;         // code: the fence's info word
     Str code;         // code: its text, as highlighted
@@ -172,7 +174,8 @@ struct Doc {
     Slice<i32>   images;  // the links that are images' sources
     Slice<DocCand> cands; // in source order
     i32          ntables;
-    i32          charts; // code blocks whose lang is a chart's (DocBlock.chart)
+    i32          charts; // code blocks drawn as charts or diagrams (DocBlock.chart)
+    i32          diagrams; // diagrams seen, those past DOC_DIAGRAMS left as code
     i32          maths;  // formulas (PIECE_MATH)
     iz           mathcost;  // their layout, as the budget counts it (DOC_MATHCOST)
     b32          plain;  // parsed as plain text
@@ -1096,6 +1099,9 @@ static int mdenter(MD_BLOCKTYPE type, void *detail, void *ud)
         b->fencech = (u8)c->fence_char;
         b->lang  = clone(p->perm, {(u8 *)c->lang.text, (iz)c->lang.size});
         b->chart = b->fence ? (u8)chartlang(b->lang) : 0;
+        if (b->chart==CHL_MERMAID && ++p->doc->diagrams>DOC_DIAGRAMS) {
+            b->chart = 0;
+        }
         p->doc->charts += b->chart != 0;
         p->code++;
     } break;

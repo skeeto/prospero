@@ -10,9 +10,10 @@
 // samples to RGBA, and showing one as a PNG or a JPEG, or with
 // -DFUZZ_TERMSECRET the typed lines and masking of terminal secrets
 // (termsecret.cpp), or with -DFUZZ_CHART a chart's spec and its data
-// (chart.cpp), or with -DFUZZ_LINEINFO a plugin's line info
-// (lineinfo.cpp). Every target links Wuffs and Swashm, from the release
-// files CMake fetched, and ariel:
+// (chart.cpp), or with -DFUZZ_DIAGRAM a diagram's source (diagram.cpp),
+// or with -DFUZZ_LINEINFO a plugin's line info (lineinfo.cpp). Every
+// target links Wuffs and Swashm, from the release files CMake fetched,
+// and ariel:
 //   $ afl-clang-fast -O2 -g3 -fsanitize=address,undefined \
 //         -fsanitize-trap=undefined -I build/_deps/wuffs-src \
 //         -c -o wuffs.o src/wuffs.c
@@ -32,13 +33,13 @@
 //
 // Likewise with -DFUZZ_EVENTS, -DFUZZ_PROVIDER, -DFUZZ_FRAMES,
 // -DFUZZ_IMAGE, -DFUZZ_WEB, -DFUZZ_PDF, -DFUZZ_PDFENC, -DFUZZ_PDFIMG,
-// -DFUZZ_TERMSECRET, -DFUZZ_CHART, -DFUZZ_MATH or -DFUZZ_LINEINFO for
-// the other targets. FUZZ_PDFIMG takes its parameters from the first
-// 16 bytes; seeds are test/pdfimage_test.cpp's fax fixtures after 16
-// bytes that pick their kind (byte 0: K+1, then the align and BlackIs1
-// bits; bytes 1 and 2: the columns, little endian; byte 3: twice the
-// rows, odd to count). The PDF target has a dictionary, used with
-// AFL++'s own:
+// -DFUZZ_TERMSECRET, -DFUZZ_CHART, -DFUZZ_DIAGRAM, -DFUZZ_MATH or
+// -DFUZZ_LINEINFO for the other targets. FUZZ_PDFIMG takes its
+// parameters from the first 16 bytes; seeds are test/pdfimage_test.cpp's
+// fax fixtures after 16 bytes that pick their kind (byte 0: K+1, then the
+// align and BlackIs1 bits; bytes 1 and 2: the columns, little endian;
+// byte 3: twice the rows, odd to count). The PDF target has a dictionary,
+// used with AFL++'s own:
 //   $ afl-fuzz -i i -o o -x tests/pdffuzz.dict \
 //         -x /opt/homebrew/share/afl/dictionaries/pdf.dict ./fuzzpdf
 // With -DPROSPERO_ARENACHECK=1 the arena is checked for aliasing, and
@@ -149,6 +150,15 @@
 // Doing it all again at another offset gives the same tables, text and
 // scenes, and in a scratch too small the same or "too much data",
 // never a trap.
+//
+// Diagrams: Mermaid source (tests/diagramfuzz/ has seeds,
+// tests/diagramfuzz.dict a dictionary). It parses into a diagram within
+// its limits, whose events name participants and blocks it has, or fails
+// as a spec does. It lays out at three widths into scenes no wider than
+// asked, whose items keep a chart's rules, and a small one's those of
+// test/diagramcheck.cpp, or is "too large to draw"; one said to be the
+// same at any greater width is. At another offset it is all the same, and
+// in a scratch too small the same or too large.
 //
 // Math: TeX, its first byte picking display (odd) or inline (tests/
 // mathfuzz/ has seeds, tests/mathfuzz.dict a dictionary). It parses, or
@@ -1453,7 +1463,7 @@ static void fuzztermsecret(Arena a, Str in)
 }
 #endif
 
-#if FUZZ_CHART
+#if FUZZ_CHART || FUZZ_DIAGRAM
 #include "chart.cpp"
 
 static u64 fuzzmix(u64 h, Str s)
@@ -1475,6 +1485,104 @@ static void fuzzwhy(Str why)
     }
 }
 
+static f32 fuzzmeasure(void *, i32 font, f32 scale, Str s)
+{
+    i32 w = (i32)((f32)(6 + font)*scale + 0.5f);  // whole pixels, as hinted
+    return (f32)(w>1 ? w : 1) * (f32)chartcount(s);
+}
+
+static b32 fuzzfinite(f32 v)
+{
+    return v>=-1e7f && v<=1e7f;
+}
+
+// A point of an item not clipped to the plot lies inside the chart, but
+// for its half of a stroke or a line of text.
+static void fuzzinside(ChartScene *s, f32 x, f32 y, f32 slack)
+{
+    assert(fuzzfinite(x) && fuzzfinite(y));
+    assert(x>=-slack && x<=s->w+slack && y>=-slack && y<=s->h+slack);
+}
+
+static ChartMeasure fuzzmeasures()
+{
+    ChartMeasure m = {};
+    m.width    = fuzzmeasure;
+    m.lineh[0] = 12;
+    m.lineh[1] = 14;
+    m.lineh[2] = 15;
+    m.lineh[3] = 12;
+    return m;
+}
+
+// A scene drawn: every number finite, each item well formed and, unless
+// clipped to the plot, inside the chart but for slack.
+static void fuzzitems(ChartScene *s, f32 slack)
+{
+    assert(s->name.len > 0);
+    assert(fuzzutf8(s->name));
+    assert(fuzzfinite(s->w) && fuzzfinite(s->h) && s->w>=0 && s->h>=0);
+    assert(s->px0<=s->px1 && s->py0<=s->py1);
+    fuzzinside(s, s->px0, s->py0, 0);
+    fuzzinside(s, s->px1, s->py1, 0);
+    for (iz i = 0; i < s->len; i++) {
+        ChartItem *it = s->items + i;
+        assert(it->kind>=CI_RECT && it->kind<=CI_POLY);
+        assert(it->paint.kind>=CP_TEXT && it->paint.kind<=CP_HUE);
+        assert(it->paint.opacity>=0 && it->paint.opacity<=1);
+        assert(it->paint.t>=0 && it->paint.t<=1 && it->paint.index>=0);
+        assert(fuzzfinite(it->r0) && fuzzfinite(it->r1));
+        assert(fuzzfinite(it->a0) && fuzzfinite(it->a1));
+        assert(it->stroke>=0 && fuzzfinite(it->stroke));
+        assert(it->dash>=0 && fuzzfinite(it->dash));
+        f32 sl = it->clip ? 1e7f : slack + it->stroke + it->r1;
+        fuzzinside(s, it->x0, it->y0, sl);
+        switch (it->kind) {
+        case CI_RECT:
+            if (it->stroke > 0) {
+                ChartFrame f = chartframe(it->x0, it->y0, it->x1, it->y1, it->stroke, 2);
+                assert(f.n==1 || f.n==4);
+                for (i32 k = 0; k < f.n; k++) {
+                    assert(f.x0[k]<=f.x1[k] && f.y0[k]<=f.y1[k]);
+                }
+            }
+            // fallthrough
+        case CI_SEGMENT:
+            fuzzinside(s, it->x1, it->y1, sl);
+            break;
+        case CI_FILL:
+            assert(it->npts>=4 && it->npts%2==0);
+            // fallthrough
+        case CI_PATH:
+        case CI_POLY:
+            assert(it->npts>=(it->kind==CI_POLY ? 3 : 2) && it->pts);
+            for (i32 k = 0; k < it->npts; k++) {
+                fuzzinside(s, it->pts[k].x, it->pts[k].y, sl);
+            }
+            break;
+        case CI_ARC:
+            assert(it->r0>=0 && it->r0<=it->r1 && it->a0<=it->a1);
+            assert(it->a0>=0 && it->a1<=6.3f);
+            break;
+        case CI_TEXT:
+            assert(fuzzutf8(it->text));
+            assert(it->font>=0 && it->font<CHART_FONTS);
+            assert(it->scale==0 || (it->scale>0 && it->scale<=20));
+            assert(it->align>=CA_LEFT && it->align<=CA_RIGHT);
+            assert(it->baseline>=CB_TOP && it->baseline<=CB_BOTTOM);
+            if (!it->clip) {
+                f32 w = fuzzmeasure(0, it->font, it->scale>0 ? it->scale : 1, it->text);
+                f32 x = it->align==CA_LEFT ? it->x0 : it->align==CA_CENTER ? it->x0-w/2 : it->x0-w;
+                fuzzinside(s, x, it->y0, slack);
+                fuzzinside(s, x+w, it->y0, slack);
+            }
+            break;
+        }
+    }
+}
+#endif
+
+#if FUZZ_CHART
 // Format v every way a definition asks, into the digest.
 static u64 fuzzformat(Arena a, u64 h, ChartDef *d, f64 v)
 {
@@ -1517,36 +1625,12 @@ static u64 fuzztable(u64 h, ChartSpec *s, ChartTable *t)
     return h;
 }
 
-static f32 fuzzmeasure(void *, i32 font, Str s)
-{
-    return (f32)(6 + font) * (f32)chartcount(s);
-}
-
-static b32 fuzzfinite(f32 v)
-{
-    return v>=-1e7f && v<=1e7f;
-}
-
-// A point of an item not clipped to the plot lies inside the chart, but
-// for its half of a stroke or a line of text.
-static void fuzzinside(ChartScene *s, f32 x, f32 y, f32 slack)
-{
-    assert(fuzzfinite(x) && fuzzfinite(y));
-    assert(x>=-slack && x<=s->w+slack && y>=-slack && y<=s->h+slack);
-}
-
-// The scene at a width: every number finite, each item inside the chart
-// unless clipped to the plot, hits naming items, picks naming hits, and
-// a digest of its text.
+// The scene at a width: its items as fuzzitems has them, hits naming
+// items, picks naming hits, and a digest of its text.
 static u64 fuzzscene(Arena perm, Arena scratch, u64 h, ChartSpec *spec, ChartPrep *p, f32 width, f32 unit, b32 *short_)
 {
-    ChartMeasure m = {};
-    m.width    = fuzzmeasure;
-    m.lineh[0] = 12;
-    m.lineh[1] = 14;
-    m.lineh[2] = 15;
-    m.lineh[3] = 12;
-    f32 ch = chartheight(spec, width, unit, &m);
+    ChartMeasure m  = fuzzmeasures();
+    f32          ch = chartheight(spec, width, unit, &m);
     assert(ch>=0 && fuzzfinite(ch));
 
     ChartScene s = chartscene(&perm, scratch, p, width, unit, &m);
@@ -1555,65 +1639,7 @@ static u64 fuzzscene(Arena perm, Arena scratch, u64 h, ChartSpec *spec, ChartPre
         *short_ |= s.why == "too much data";
         return fuzzmix(h, s.why);
     }
-    assert(s.name.len > 0);
-    assert(fuzzutf8(s.name));
-    assert(fuzzfinite(s.w) && fuzzfinite(s.h) && s.w>=0 && s.h>=0);
-    assert(s.px0<=s.px1 && s.py0<=s.py1);
-    fuzzinside(&s, s.px0, s.py0, 0);
-    fuzzinside(&s, s.px1, s.py1, 0);
-    f32 slack = 16*unit;
-    for (iz i = 0; i < s.len; i++) {
-        ChartItem *it = s.items + i;
-        assert(it->kind>=CI_RECT && it->kind<=CI_TEXT);
-        assert(it->paint.kind>=CP_TEXT && it->paint.kind<=CP_RGB);
-        assert(it->paint.opacity>=0 && it->paint.opacity<=1);
-        assert(it->paint.t>=0 && it->paint.t<=1 && it->paint.index>=0);
-        assert(fuzzfinite(it->r0) && fuzzfinite(it->r1));
-        assert(fuzzfinite(it->a0) && fuzzfinite(it->a1));
-        assert(it->stroke>=0 && fuzzfinite(it->stroke));
-        f32 sl = it->clip ? 1e7f : slack + it->stroke + it->r1;
-        fuzzinside(&s, it->x0, it->y0, sl);
-        switch (it->kind) {
-        case CI_RECT:
-            if (it->stroke > 0) {
-                ChartFrame f = chartframe(it->x0, it->y0, it->x1, it->y1, it->stroke, 2);
-                assert(f.n==1 || f.n==4);
-                for (i32 k = 0; k < f.n; k++) {
-                    assert(f.x0[k]<=f.x1[k] && f.y0[k]<=f.y1[k]);
-                }
-            }
-            // fallthrough
-        case CI_SEGMENT:
-            fuzzinside(&s, it->x1, it->y1, sl);
-            break;
-        case CI_FILL:
-            assert(it->npts>=4 && it->npts%2==0);
-            // fallthrough
-        case CI_PATH:
-            assert(it->npts>=2 && it->pts);
-            for (i32 k = 0; k < it->npts; k++) {
-                fuzzinside(&s, it->pts[k].x, it->pts[k].y, sl);
-            }
-            break;
-        case CI_ARC:
-            assert(it->r0>=0 && it->r0<=it->r1 && it->a0<=it->a1);
-            assert(it->a0>=0 && it->a1<=6.3f);
-            break;
-        case CI_TEXT:
-            assert(fuzzutf8(it->text));
-            assert(it->font>=0 && it->font<CHART_FONTS);
-            assert(it->scale==0 || (it->scale>0 && it->scale<=20));
-            assert(it->align>=CA_LEFT && it->align<=CA_RIGHT);
-            assert(it->baseline>=CB_TOP && it->baseline<=CB_BOTTOM);
-            if (!it->clip) {
-                f32 w = fuzzmeasure(0, it->font, it->text);
-                f32 x = it->align==CA_LEFT ? it->x0 : it->align==CA_CENTER ? it->x0-w/2 : it->x0-w;
-                fuzzinside(&s, x, it->y0, slack);
-                fuzzinside(&s, x+w, it->y0, slack);
-            }
-            break;
-        }
-    }
+    fuzzitems(&s, 16*unit);
     for (iz i = 0; i < s.nhits; i++) {
         ChartHit *t = s.hits + i;
         assert(t->kind>=CH_BOX && t->kind<=CH_ARC);
@@ -1750,6 +1776,100 @@ static void fuzzchart(Arena a, Str src)
     Arena s3     = carve(&a, (iz)1 << (8 + src.len%16));
     b32   short3 = 0;
     u64   h3     = fuzzchartrun(a, s3, spec, data, pick, &short3);
+    assert(h3==h1 || short3);
+}
+#endif
+
+#if FUZZ_DIAGRAM
+#include "diagram.cpp"
+#include "test/diagramcheck.cpp"
+
+// The scene at a width, and a digest of its text.
+static u64 fuzzdiagramscene(Arena perm, Arena scratch, u64 h, Diagram *d, f32 width, f32 unit, b32 *short_)
+{
+    enum { SMALL = 300 };  // items: diagramcheck.cpp compares every two texts
+    ChartMeasure m = fuzzmeasures();
+    ChartScene   s = diagramscene(&perm, scratch, d, width, unit, &m);
+    if (s.why.data) {
+        assert(!s.len && s.why=="too large to draw");
+        *short_ = 1;
+        return fuzzmix(h, s.why);
+    }
+    assert(s.len>0 && s.len<=DG_ITEMMAX && !s.nhits && s.w<=width+0.1f);
+    fuzzitems(&s, 0.5f*unit);
+    if (s.len <= SMALL) {
+        Arena t   = perm;
+        Str   bad = dgcheck(&t, &s, &m);
+        assert(!bad.len && !dgcblocks(perm, d, &m, width).len);
+    }
+    Buf b(&perm, 1<<12);
+    printscene(&b, &s);
+    Str text = finish(&b);
+    if (s.any) {
+        ChartScene more = diagramscene(&perm, scratch, d, width + 777, unit, &m);
+        Buf c(&perm, 1<<12);
+        printscene(&c, &more);
+        assert(more.why.data || finish(&c)==text);
+        *short_ |= !!more.why.data;
+    }
+    return fuzzmix(h, text);
+}
+
+// Parse and lay out: a digest of all of it, or of the reason.
+static u64 fuzzdiagramrun(Arena perm, Arena scratch, Str src, b32 *short_)
+{
+    byte    *save = perm.beg;
+    Str      why  = {};
+    Diagram *d    = diagramparse(&perm, scratch, src, &why);
+    if (!d) {
+        fuzzwhy(why);
+        assert(perm.beg-save <= CHART_WHYMAX);
+        *short_ = why == "too large to draw";
+        return hash(why);
+    }
+    assert(d->name.len>0 && d->name.len<=DG_NAMEMAX+3 && fuzzutf8(d->name) && fuzzutf8(d->title));
+    assert(d->nparts>0 && d->nparts<=DG_PARTMAX && d->nboxes>=0 && d->nboxes<=DG_PARTMAX);
+    assert(d->nevents>=0 && d->nevents<=2*DG_ROWMAX && d->textlen>=0);
+    for (i32 i = 0; i < d->nboxes; i++) {
+        SeqBox *b = d->boxes + i;
+        assert(b->first>=0 && b->first<=b->last && b->last<d->nparts);
+        assert(!i || b[-1].last<b->first);
+    }
+    for (i32 i = 0; i < d->nevents; i++) {
+        SeqEvent *e = d->events + i;
+        assert(e->kind>=SQ_MSG && e->kind<=SQ_OFF);
+        assert(e->a>=0 && e->a<d->nparts && e->b>=0 && e->b<d->nparts);
+        assert(e->kind!=SQ_NOTE || e->a<=e->b);
+        assert(e->kind!=SQ_OPEN || (e->block>=SQB_RECT && e->block<=SQB_BREAK));
+        assert((e->kind!=SQ_ELSE && e->kind!=SQ_END) ||
+               (e->open>=0 && e->open<i && d->events[e->open].kind==SQ_OPEN));
+    }
+    f32 const widths[] = {50, (f32)(100 + 25*(src.len%64)), 4000};
+    u64       h        = 0;
+    for (i32 i = 0; i < countof(widths); i++) {
+        h = fuzzdiagramscene(perm, scratch, h, d, widths[i], i ? 1.0f : 1.5f, short_);
+    }
+    return h;
+}
+
+static void fuzzdiagram(Arena a, Str src)
+{
+    Arena s1     = carve(&a, 1<<24);
+    b32   short1 = 0;
+    u64   h1     = fuzzdiagramrun(a, s1, src, &short1);
+
+    // Again, at another offset, then in a scratch the input sizes
+    Arena p2 = a;
+    alloc<byte>(&p2, 4099);
+    Arena s2 = carve(&p2, 1<<24);
+    alloc<byte>(&s2, 333);
+    b32   short2 = 0;
+    u64   h2     = fuzzdiagramrun(p2, s2, src, &short2);
+    assert(h1==h2 && short1==short2);
+
+    Arena s3     = carve(&a, (iz)1 << (8 + src.len%16));
+    b32   short3 = 0;
+    u64   h3     = fuzzdiagramrun(a, s3, src, &short3);
     assert(h3==h1 || short3);
 }
 #endif
@@ -2177,6 +2297,8 @@ int main()
         fuzztermsecret(a, {src, len});
         #elif FUZZ_CHART
         fuzzchart(a, {src, len});
+        #elif FUZZ_DIAGRAM
+        fuzzdiagram(a, {src, len});
         #elif FUZZ_MATH
         fuzzmath(a, {src, len});
         #elif FUZZ_LINEINFO

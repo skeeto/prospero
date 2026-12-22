@@ -1,0 +1,11 @@
+sequenceDiagram
+autonumber 10 2.5
+A->>+B: a
+B->>+B: b
+B-->>-A: c
+autonumber off
+A->>B: d
+autonumber
+B<<->>-A: e
+autonumber 999999
+A->>A: f

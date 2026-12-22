@@ -190,6 +190,8 @@ static void test_chartvalues(Test *t)
     expect(t, "chartlang json", istr(&a, chartlang("json")), "0");
     expect(t, "chartlang empty", istr(&a, chartlang("")), "0");
     expect(t, "chartlang prefix", istr(&a, chartlang("vega-lite5")), "0");
+    expect(t, "chartlang mermaid", istr(&a, chartlang("Mermaid {theme: dark}")), "3");
+    expect(t, "chartlang mmd", istr(&a, chartlang("mmd")), "0");
 
     struct { Str in, want; } nums[] = {
         {"1", "1"}, {"+1", "1"}, {".5", "0.5"}, {"-.5", "-0.5"},
@@ -1252,9 +1254,9 @@ static void test_chartdata(Test *t)
 // Scenes, with text measured as 6 units a code point and lines of 12,
 // 14, 14 and 12 units
 
-static f32 chartfixedwidth(void *, i32, Str s)
+static f32 chartfixedwidth(void *, i32, f32 scale, Str s)
 {
-    return 6.0f * (f32)chartcount(s);
+    return 6*scale * (f32)chartcount(s);
 }
 
 static ChartMeasure chartfixed()
@@ -2283,7 +2285,7 @@ static Str chartoutside(Arena *a, Str spec, f32 width)
         if (it->kind!=CI_TEXT || it->clip) {
             continue;
         }
-        f32 w  = chartfixedwidth(0, it->font, it->text);
+        f32 w  = chartfixedwidth(0, it->font, 1, it->text);
         f32 x0 = it->align==CA_LEFT ? it->x0 : it->align==CA_CENTER ? it->x0-w/2 : it->x0-w;
         if (x0<0 || x0+w>s.w) {
             print(&b, it->text);
@@ -2392,8 +2394,8 @@ static void test_chartmarkstyle(Test *t)
            "rect 172.8,45 360,105 w1.5 #666666 clip\n"
            "rect 360,45 547.2,105 #f2f2f2 clip\n"
            "rect 360,45 547.2,105 w1.5 #666666 clip\n"
-           "text 266.4,75 \"Lorem ipsum dolor sit amet, consectetur\" smallbold x1.5 center middle #1f4e9c clip\n"
-           "text 453.6,75 \"adipiscing elit, sed do eiusmod tempor\" smallbold x1.5 center middle #c0392b clip\n"
+           "text 266.4,75 \"Lorem ipsum dolor sit amet, consectetur\" smallbold x1.55 center middle #1f4e9c clip\n"
+           "text 453.6,75 \"adipiscing elit, sed do eiusmod tempor\" smallbold x1.55 center middle #c0392b clip\n"
            "hit box 172.8,45 360,105 item 0 \"x0: 0.48 | y0: 0.3 | x1: 1 | y1: 0.7\"\n"
            "hit box 360,45 547.2,105 item 2 \"x0: 1 | y0: 0.3 | x1: 1.52 | y1: 0.7\"\n"
            "hit box 85.6,65.7 447.2,84.3 item 4 \"xc: 0.74 | yc: 0.5 | cell: A | label: Lorem ipsum dolor sit amet, consectetur\"\n"
@@ -2472,8 +2474,8 @@ static void test_chartmarkstyle(Test *t)
         {R"({"type": "point", "fill": "transparent"})",
          "circle 20,10 r3.1 w2 s0@0.7 clip\n"},
         {R"({"type": "point", "fill": "white", "fillOpacity": 0.5, "strokeOpacity": 0.2})",
-         "circle 20,10 r3.1 #ffffff@0.3 clip\n"
-         "circle 20,10 r3.1 w2 s0@0.1 clip\n"},
+         "circle 20,10 r3.1 #ffffff@0.35 clip\n"
+         "circle 20,10 r3.1 w2 s0@0.14 clip\n"},
         {R"({"type": "point", "fill": "green", "filled": false})",
          "circle 20,10 r3.1 w2 s0@0.7 clip\n"},
         {R"({"type": "circle", "color": "red", "stroke": "blue", "strokeWidth": 2})",
@@ -2536,7 +2538,7 @@ static void test_chartmarkstyle(Test *t)
          "text 100,50 \"Lorem ipsum dolor\" small x0.5 center middle text clip\n"
          "hit box 74.5,47 125.5,53 item 0 \"s: Lorem ipsum dolor\"\n"},
         {R"("mark": {"type": "text", "fontSize": 1000})",
-         "text 100,50 \"Lorem ipsum dolor\" small x18.2 center middle text clip\n"
+         "text 100,50 \"Lorem ipsum dolor\" small x18.18 center middle text clip\n"
          "hit box -827.3,-59.1 1027.3,159.1 item 0 \"s: Lorem ipsum dolor\"\n"},
         {R"("mark": {"type": "text", "fontSize": 11, "fontWeight": 700})",
          "text 100,50 \"Lorem ipsum dolor\" smallbold center middle text clip\n"

@@ -1272,6 +1272,90 @@ static void lexini(Hl *x, HlLang *)
     }
 }
 
+// Whether word is one of those in words, a space between, in any case.
+static b32 hlamong(Str words, Str word)
+{
+    Cut c = cut(words, ' ');
+    for (; c.ok && !equalfold(c.head, word); c = cut(c.tail, ' ')) {}
+    return word.len && equalfold(c.head, word);
+}
+
+// The words of the table's entry for word, which a kind's may go on
+// after: "flowchart-elk". Null for none.
+static Str hlafter(HlAfter *t, iz n, Str word, b32 kind)
+{
+    for (iz i = 0; i < n; i++) {
+        iz len = t[i].word.len;
+        if ((word.len==len || (kind && word.len>len && word[len]=='-')) &&
+                equalfold(takehead(word, len), t[i].word)) {
+            return t[i].next;
+        }
+    }
+    return {};
+}
+
+// Mermaid: the kind of diagram, the words its lines begin with, those
+// that may come after one of them, comments and strings. Names, arrows
+// and text stay plain, though they be words of some kind.
+static void lexmermaid(Hl *x, HlLang *)
+{
+    Str s     = x->s;
+    Str words = {};  // a line may begin with
+    b32 kind  = 0;   // known, or known not to be one
+    b32 front = 0;   // in front matter, between lines of ---
+    b32 last  = 0;   // no directive ends below: %%{ is just a comment
+    while (x->i < s.len) {
+        iz  eol   = hleol(s, x->i);
+        b32 first = 1;
+        x->i = hlblank(s, x->i);
+        if (!last && hlhas(s, x->i, "%%{")) {  // over lines, maybe
+            iz len = find(cuthead(s, x->i), "}%%");
+            last = len < 0;
+            if (!last) {
+                hltoken(x, HL_COMMENT, x->i+len+3);
+                continue;
+            }
+        }
+        if (hlhas(s, x->i, "%%")) {
+            hltoken(x, HL_COMMENT, eol);
+        } else if (!kind && (front || hlhas(s, x->i, "---"))) {
+            front = front != hlhas(s, x->i, "---");
+            x->i  = eol;
+        }
+        Str next = words;  // that may come now, up to a colon
+        while (x->i < eol) {
+            u8 c   = s.data[x->i];
+            iz end = x->i;
+            for (; end<eol && (hlidchar(s.data[end]) ||
+                               (s.data[end]=='-' && hlidchar(hlat(s, end+1)))); end++) {}
+            Str word  = span(s.data+x->i, s.data+end);
+            b32 whole = end==eol || hlin(s.data[end], " \t\r:;{");
+            b32 key   = whole && (hlamong(next, word) || (first && hlamong("acctitle accdescr", word)));
+            if (!kind) {
+                words = hlafter(mermaidkinds, countof(mermaidkinds), word, 1);
+                key   = whole && words.data;
+                kind  = 1;
+            }
+            if (key) {
+                next = hlafter(mermaidnext, countof(mermaidnext), word, 0);
+                hltoken(x, HL_KEYWORD, end);
+            } else if (word.len) {
+                next = first ? Str{} : next;
+                x->i = end;
+            } else if (c == '"') {
+                iz close = x->i + 1;
+                for (; close<eol && s.data[close]!='"'; close++) {}
+                hltoken(x, HL_STRING, close<eol ? close+1 : eol);
+            } else {
+                next = first || c==':' ? Str{} : next;
+                x->i++;
+            }
+            first = 0;
+        }
+        x->i = eol + (eol < s.len);
+    }
+}
+
 // pkg-config: "name=value" variables and "Field: value" keywords
 static void lexpc(Hl *x, HlLang *)
 {
@@ -1737,6 +1821,8 @@ static HlLang hllang(Str tag)
         l.lex = lexyaml;
     } else if (tag == "ini") {
         l.lex = lexini;
+    } else if (tag == "mermaid") {
+        l.lex = lexmermaid;
     } else if (tag == "pc") {
         l.lex = lexpc;
     } else if (tag == "obj") {
@@ -1783,6 +1869,7 @@ static Str hlalias(Str tag, u8 *buf, iz cap)
         {"mak",         "make"},
         {"mjs",         "javascript"},
         {"mk",          "make"},
+        {"mmd",         "mermaid"},
         {"patch",       "diff"},
         {"pl",          "perl"},
         {"pm",          "perl"},

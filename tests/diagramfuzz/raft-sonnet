@@ -1,0 +1,30 @@
+sequenceDiagram
+    participant C as Client
+    participant L as Leader
+    participant F1 as Follower 1
+    participant F2 as Follower 2
+
+    C->>L: Write x=5
+    L->>L: Append to log (uncommitted)
+    par Replicate
+        L->>F1: AppendEntries(term, prevIndex, entry)
+    and
+        L--xF2: AppendEntries (F2 is down)
+    end
+    F1->>F1: Consistency check, append
+    F1-->>L: Success
+    Note over L: 2 of 3 have the entry = majority
+    L->>L: Commit and apply to state machine
+    L-->>C: OK
+    L->>F1: Heartbeat (leaderCommit)
+    F1->>F1: Apply entry
+
+    Note over F2: F2 comes back
+    L->>F2: AppendEntries(prevIndex, prevTerm)
+    F2-->>L: Reject (log mismatch)
+    loop Until logs match
+        L->>F2: AppendEntries with earlier nextIndex
+    end
+    F2-->>L: Success
+    L->>F2: leaderCommit
+    F2->>F2: Apply missing entries

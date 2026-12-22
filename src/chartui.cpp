@@ -1,6 +1,11 @@
-// Charts in text: a fenced ```vega-lite block of JSON (doc.cpp's
-// DocBlock.chart) drawn as the chart its spec describes (chart.cpp), in
+// Charts and diagrams in text: a fenced ```vega-lite block of JSON
+// (doc.cpp's DocBlock.chart) drawn as the chart its spec describes
+// (chart.cpp), or a ```mermaid block as its diagram (diagram.cpp), in
 // place of its code, once its fence is closed
+//
+// Here a diagram is a chart without data: its node in the memo holds it
+// parsed in place of a spec, and its scene, menu, buttons and note are a
+// chart's, in words of its own.
 //
 // Layout asks for a chart block's box through Measure.chart
 // (chartboxhook) as it lays a text out: the chart's size at the
@@ -11,12 +16,12 @@
 // closed.
 //
 // Each view's cache (ViewCache.charts, a ChartMemo trie) keeps a spec
-// parsed, by its block's code (DocBlock.codekey), and the chart
-// prepared from it, and from a data file's version, with its scene at
-// the widths last drawn: a failure too, so that nothing is tried again
-// each frame. They go with the cache's documents (cachereset). Parsing
-// and preparing take scratch of their own (Charts.r): a spec's JSON
-// tree is up to 40 times its 2 MiB.
+// parsed, by its block's code (chartkey), and the chart prepared from
+// it, and from a data file's version, with its scene at the widths last
+// drawn: a failure too, so that nothing is tried again each frame. They
+// go with the cache's documents (cachereset). Parsing and preparing
+// take scratch of their own (Charts.r): a spec's JSON tree is up to 40
+// times its 2 MiB.
 //
 // A spec's data file (data.url) is an entry of the image cache's
 // (inline.cpp), by its path and the spec's code: it loads by itself
@@ -45,13 +50,14 @@ struct ChartFit {
     f32        width, unit, font, fb;
 };
 
-// A spec parsed (key: its block's codekey), or a chart prepared from a
-// data file (key: that with the data's version): a 4-ary hash trie, as
-// HlMemo is. A spec with its data inline is prepared in its own node.
+// A block parsed (key: chartkey's), or a chart prepared from a data file
+// (key: that with the data's version): a 4-ary hash trie, as HlMemo is.
+// A spec with its data inline is prepared in its own node.
 struct ChartMemo {
     ChartMemo *child[4];
     u64        key;
     ChartSpec *spec;     // a spec's node: parsed, else why
+    Diagram   *diagram;  // a diagram's: likewise
     ChartPrep *prep;     // prepared, else why
     Str        why;
     b32        tried;    // prepared or failed: prep or why
@@ -60,6 +66,13 @@ struct ChartMemo {
     ChartFit   fits[CHART_FITS];
     i32        nextfit;
 };
+
+// A block's key: its code's, and what it is drawn as, since an empty
+// block's code has the same key in any language.
+static u64 chartkey(DocBlock *b)
+{
+    return b->codekey ^ (u64)b->chart*0x9e3779b97f4a7c15u;
+}
 
 // The node of key, null if none.
 static ChartMemo *chartmemofind(ViewCache *c, u64 key)
@@ -116,13 +129,31 @@ static ImFont *chartfont(Gui *g, i32 font, f32 *size)
     return stylefont(f, bold ? STYLE_BOLD : 0);
 }
 
+static f32 chartfb()
+{
+    f32 fb = ImGui::GetIO().DisplayFramebufferScale.x;
+    return fb>0 ? fb : 1;
+}
+
+// A font's size at a scale: to whole pixels on the display, as smallsize's.
+static f32 chartscaled(f32 size, f32 scale)
+{
+    if (scale>0 && scale!=1) {
+        f32 fb = chartfb();
+        size = roundf(size*scale*fb) / fb;
+        size = size>1 ? size : 1;
+    }
+    return size;
+}
+
 // Text on one line, a newline drawn as a space, as a canvas does: its
-// width line by line, each newline a space.
-static f32 chartwidth(void *ctx, i32 font, Str s)
+// width line by line, each newline a space, at the size it is drawn at.
+static f32 chartwidth(void *ctx, i32 font, f32 scale, Str s)
 {
     f32     size = 0;
     ImFont *f    = chartfont((Gui *)ctx, font, &size);
     f32     w    = 0;
+    size = chartscaled(size, scale);
     for (Cut c = cut(s, '\n');; c = cut(c.tail, '\n')) {
         w += f->CalcTextSizeA(size, 1e9f, 0, c.head.cdata, c.head.cdata+c.head.len).x;
         if (!c.ok) {
@@ -151,28 +182,27 @@ static f32 chartzoom(Gui *g)
     return g->scale * g->zoom;
 }
 
-static f32 chartfb()
-{
-    f32 fb = ImGui::GetIO().DisplayFramebufferScale.x;
-    return fb>0 ? fb : 1;
-}
-
-// A spec's node parsed, and prepared if its data is inline.
+// A block's node parsed, and a chart prepared if its data is inline.
 static void chartparsed(Gui *g, ViewCache *c, ChartMemo *n, DocBlock *b)
 {
     Arena s = chartscratch(g);
-    n->spec = chartparse(&c->arena, s, b->code, b->chart, &n->why);
-    if (n->spec && !charturl(n->spec).url.len) {
-        n->prep  = chartprepare(&c->arena, s, n->spec, 0, &n->why);
-        n->tried = 1;
+    if (b->chart == CHL_MERMAID) {
+        n->diagram = diagramparse(&c->arena, s, b->code, &n->why);
+    } else {
+        n->spec = chartparse(&c->arena, s, b->code, b->chart, &n->why);
+        if (n->spec && !charturl(n->spec).url.len) {
+            n->prep  = chartprepare(&c->arena, s, n->spec, 0, &n->why);
+            n->tried = 1;
+        }
     }
-    if (!n->spec && !n->why.len) {
-        n->why = "too much data";
+    if (!n->spec && !n->diagram && !n->why.len) {
+        n->why = b->chart==CHL_MERMAID ? Str("too large to draw") : "too much data";
     }
     chartscratchdone(g);
 }
 
-// A node's scene at a width, made if not kept.
+// A node's scene at a width, made if not kept. One that is the same at
+// any greater width is made once for them all.
 static ChartScene *chartfit(Gui *g, ViewCache *c, ChartMemo *n, f32 width)
 {
     f32 unit = chartzoom(g);
@@ -180,14 +210,16 @@ static ChartScene *chartfit(Gui *g, ViewCache *c, ChartMemo *n, f32 width)
     f32 fb   = chartfb();
     for (i32 k = 0; k < CHART_FITS; k++) {
         ChartFit *f = &n->fits[k];
-        if (f->made && f->width==width && f->unit==unit && f->font==font && f->fb==fb) {
+        if (f->made && f->unit==unit && f->font==font && f->fb==fb &&
+                (f->width==width || (f->scene.any && f->scene.w<=width))) {
             return &f->scene;
         }
     }
     ChartFit *f = &n->fits[n->nextfit];
     n->nextfit = (n->nextfit + 1) % CHART_FITS;
     ChartMeasure m = chartmeasure(g);
-    f->scene = chartscene(&c->arena, chartscratch(g), n->prep, width, unit, &m);
+    f->scene = n->diagram ? diagramscene(&c->arena, chartscratch(g), n->diagram, width, unit, &m)
+                          : chartscene(&c->arena, chartscratch(g), n->prep, width, unit, &m);
     f->made  = 1;
     f->width = width;
     f->unit  = unit;
@@ -223,7 +255,7 @@ static b32 chartentry(Gui *g, InlineImg *e, DocBlock *b)
 // while its data is read, or a note (why) above its code.
 struct ChartShow {
     i32         kind;     // CHS_*
-    ChartMemo  *spec;     // its spec's node
+    ChartMemo  *spec;     // its block's node
     ChartMemo  *node;     // its prepared chart's
     ChartScene *scene;    // CHS_CHART's
     InlineImg  *e;        // its data file's entry, if any
@@ -252,19 +284,19 @@ static Str chartwhyof(Arena *a, Str why)
 static ChartShow chartshow(Gui *g, ViewCache *c, Arena *a, ImgWhere *at, DocBlock *b, f32 width)
 {
     ChartShow  r  = {};
-    ChartMemo *sn = chartmemo(c, b->codekey);
+    ChartMemo *sn = chartmemo(c, chartkey(b));
     r.spec = sn;
     r.kind = CHS_NOTE;
-    if (!sn->spec && !sn->why.len) {
+    if (!sn->spec && !sn->diagram && !sn->why.len) {
         chartparsed(g, c, sn, b);
     }
-    if (!sn->spec) {
+    if (!sn->spec && !sn->diagram) {
         r.why = sn->why;
         return r;
     }
 
     ChartMemo *pn = sn;
-    ChartUrl   u  = charturl(sn->spec);
+    ChartUrl   u  = sn->spec ? charturl(sn->spec) : ChartUrl{};
     if (u.url.len) {
         if (!at) {
             r.why = "its data file is in no folder here";
@@ -316,7 +348,7 @@ static ChartShow chartshow(Gui *g, ViewCache *c, Arena *a, ImgWhere *at, DocBloc
             return r;
         }
         r.data = chartdatakey(e->key, e->ver);
-        pn     = chartmemo(c, b->codekey ^ (r.data*0xd6e8feb86659fd93u | 2));
+        pn     = chartmemo(c, chartkey(b) ^ (r.data*0xd6e8feb86659fd93u | 2));
         if (!pn->tried) {
             pn->prep  = chartprepare(&c->arena, chartscratch(g), sn->spec, e->table, &pn->why);
             pn->tried = 1;
@@ -325,7 +357,7 @@ static ChartShow chartshow(Gui *g, ViewCache *c, Arena *a, ImgWhere *at, DocBloc
     }
 
     r.node = pn;
-    if (!pn->prep) {
+    if (!pn->prep && !pn->diagram) {
         r.why = pn->why.len ? pn->why : Str("no data");
         return r;
     }
@@ -380,6 +412,20 @@ static ImgBox chartboxhook(void *ctx, Measure *m, Doc *d, i32 bi, f32 width)
 
 // Drawing
 
+// An author's color as a line on this theme (themehue), which takes some
+// thousands of divisions: kept by color until the theme changes
+// (applytheme).
+static u32 charthue(Gui *g, u32 rgb)
+{
+    ChartHue *h = &g->chart.hues[(rgb*0x9e3779b1u) >> 26];
+    static_assert(countof(g->chart.hues) == 64);
+    if (h->rgb != rgb) {
+        h->rgb  = rgb;
+        h->seen = themehue(g->pal, rgb);
+    }
+    return h->seen;
+}
+
 // A paint's color now, in the theme's palette, at alpha.
 static u32 chartcolor(Gui *g, ChartPaint p, f32 alpha)
 {
@@ -392,6 +438,7 @@ static u32 chartcolor(Gui *g, ChartPaint p, f32 alpha)
     case CP_BG:     c = pal->panel; break;
     case CP_SERIES: c = pal->series[(p.index%10 + 10) % 10]; break;
     case CP_RGB:    c = p.rgb;      break;
+    case CP_HUE:    c = charthue(g, p.rgb); break;
     case CP_RAMP: {
         f32 t = p.t<0 ? 0 : p.t>1 ? 1 : p.t;
         u32 lo = pal->ramp[0], hi = pal->ramp[1];
@@ -411,23 +458,130 @@ static f32 chartsnap(f32 v, f32 fb)
     return inlinesnap(v, fb);
 }
 
+// The far corner of a clip rectangle, up to a whole device pixel: the
+// OpenGL renderer rounds a clip rectangle's size down, off its top.
+static ImVec2 chartclip(ImVec2 z, f32 fb)
+{
+    ImVec2 r = v2(chartsnap(z.x, fb), chartsnap(z.y, fb));
+    return v2(r.x<z.x ? r.x + 1/fb : r.x, r.y<z.y ? r.y + 1/fb : r.y);
+}
+
 // A filled rectangle snapped to device pixels, a pixel at least where
-// it has any size.
-static void chartrect(ImDrawList *dl, f32 x0, f32 y0, f32 x1, f32 y1, f32 fb, u32 col)
+// it has any size, its corners rounded by round.
+static void chartrect(ImDrawList *dl, f32 x0, f32 y0, f32 x1, f32 y1, f32 fb, u32 col, f32 round = 0)
 {
     f32 a = chartsnap(x0<x1 ? x0 : x1, fb), z = chartsnap(x0<x1 ? x1 : x0, fb);
     f32 b = chartsnap(y0<y1 ? y0 : y1, fb), w = chartsnap(y0<y1 ? y1 : y0, fb);
     z = z>a ? z : a + 1/fb;
     w = w>b ? w : b + 1/fb;
-    dl->AddRectFilled(v2(a, b), v2(z, w), col);
+    dl->AddRectFilled(v2(a, b), v2(z, w), col, round);
 }
 
-// A rectangle's outline: its strips (chart.cpp's chartframe)
-static void chartoutline(ImDrawList *dl, f32 x0, f32 y0, f32 x1, f32 y1, f32 w, f32 fb, u32 col)
+// A rectangle's outline: its strips (chart.cpp's chartframe), or with
+// its corners rounded, one stroke on the same pixels.
+static void chartoutline(ImDrawList *dl, f32 x0, f32 y0, f32 x1, f32 y1, f32 w, f32 fb, u32 col,
+                         f32 round)
 {
     ChartFrame f = chartframe(x0, y0, x1, y1, w, fb);
+    if (round>0 && f.n==4) {
+        f32 t = f.y1[0] - f.y0[0];
+        dl->AddRect(v2(f.x0[0], f.y0[0]), v2(f.x1[1], f.y1[1]), col, round + t/2, t);
+        return;
+    }
     for (i32 i = 0; i < f.n; i++) {
         chartrect(dl, f.x0[i], f.y0[i], f.x1[i], f.y1[i], fb, col);
+    }
+}
+
+// Whether any of a box w wider and taller each way is in sight.
+static b32 chartinsight(ImDrawList *dl, ImVec2 a, ImVec2 z, f32 w)
+{
+    ImVec2 c0 = dl->GetClipRectMin();
+    ImVec2 c1 = dl->GetClipRectMax();
+    return a.x-w<c1.x && z.x+w>c0.x && a.y-w<c1.y && z.y+w>c0.y;
+}
+
+// A line across or down in whole device pixels, crisp. Dashed, the
+// dashes in sight.
+static void charthair(ImDrawList *dl, ImVec2 a, ImVec2 z, f32 w, f32 dash, f32 fb, u32 col)
+{
+    b32 across = a.y == z.y;
+    f32 t      = (f32)(i32)(w*fb + 0.5f);
+    t = (t<1 ? 1 : t) / fb;
+    f32 side = chartsnap((across ? a.y : a.x) - t/2, fb);
+    f32 beg  = across ? a.x : a.y;
+    f32 end  = across ? z.x : z.y;
+    if (dash <= 0) {
+        if (across) {
+            chartrect(dl, beg, side, end, side+t, fb, col);
+        } else {
+            chartrect(dl, side, beg, side+t, end, fb, col);
+        }
+        return;
+    }
+    ImVec2 lo = v2(a.x<z.x ? a.x : z.x, a.y<z.y ? a.y : z.y);
+    ImVec2 hi = v2(a.x<z.x ? z.x : a.x, a.y<z.y ? z.y : a.y);
+    if (!chartinsight(dl, lo, hi, t)) {
+        return;
+    }
+    f32 step = dash * 1.75f;
+    f32 from = across ? lo.x : lo.y;
+    f32 to   = across ? hi.x : hi.y;
+    f32 c0   = across ? dl->GetClipRectMin().x : dl->GetClipRectMin().y;
+    f32 c1   = across ? dl->GetClipRectMax().x : dl->GetClipRectMax().y;
+    i32 k    = c0>from ? (i32)((c0 - from)/step) : 0;
+    for (f32 v; (v = from + (f32)k*step)<to && v<c1; k++) {
+        f32 e = v+dash<to ? v+dash : to;
+        if (across) {
+            chartrect(dl, v, side, e, side+t, fb, col);
+        } else {
+            chartrect(dl, side, v, side+t, e, fb, col);
+        }
+    }
+}
+
+// A dashed line through n points, its dashes bent around its corners.
+static void chartdashes(Arena scratch, ImDrawList *dl, ImVec2 *pts, i32 n, f32 w, f32 dash, u32 col)
+{
+    ImVec2 lo = pts[0];
+    ImVec2 hi = pts[0];
+    for (i32 i = 1; i < n; i++) {
+        lo = v2(pts[i].x<lo.x ? pts[i].x : lo.x, pts[i].y<lo.y ? pts[i].y : lo.y);
+        hi = v2(pts[i].x>hi.x ? pts[i].x : hi.x, pts[i].y>hi.y ? pts[i].y : hi.y);
+    }
+    if (!chartinsight(dl, lo, hi, w)) {
+        return;
+    }
+    ImVec2 *run  = alloc<ImVec2>(&scratch, n + 1);  // the dash so far
+    i32     len  = 0;
+    b32     on   = 1;     // in a dash, not a gap
+    f32     left = dash;  // of it
+    run[len++] = pts[0];
+    for (i32 i = 1; i < n; i++) {
+        ImVec2 a = pts[i-1];
+        f32    x = pts[i].x - a.x;
+        f32    y = pts[i].y - a.y;
+        f32    d = (f32)pdfsqrt(x*x + y*y);
+        f32    s = 0;  // how far along
+        for (; d-s > left; left = on ? dash : dash*0.75f) {
+            s += left;
+            ImVec2 p = v2(a.x + x*s/d, a.y + y*s/d);
+            if (on) {
+                run[len++] = p;
+                dl->AddPolyline(run, len, col, w);
+                len = 0;
+            } else {
+                run[len++] = p;
+            }
+            on = !on;
+        }
+        left -= d - s;
+        if (on) {
+            run[len++] = pts[i];
+        }
+    }
+    if (on && len>1) {
+        dl->AddPolyline(run, len, col, w);
     }
 }
 
@@ -461,14 +615,15 @@ static void chartarc(ImDrawList *dl, ImVec2 c, ChartItem *it, u32 col)
 }
 
 // A text item's top left: its box of a line's height (as chart.cpp
-// measures it), the glyphs centered in it, on one line (chartwidth). A
-// scaled item's size is rounded to whole pixels on the display, as
-// smallsize's.
+// measures it), the glyphs centered in it, on one line (chartwidth).
 static void charttext(Gui *g, Arena scratch, ImDrawList *dl, ImVec2 p0, ChartItem *it, u32 col, f32 lineh)
 {
     f32     size = 0;
     ImFont *f    = chartfont(g, it->font, &size);
     Str     s    = it->text;
+    if (!s.len) {
+        return;
+    }
     if (find(s, "\n") >= 0) {
         Str flat = {allocbytes(&scratch, s.len), s.len};
         for (iz i = 0; i < s.len; i++) {
@@ -476,12 +631,8 @@ static void charttext(Gui *g, Arena scratch, ImDrawList *dl, ImVec2 p0, ChartIte
         }
         s = flat;
     }
-    if (it->scale>0 && it->scale!=1) {
-        f32 fb = chartfb();
-        size  = roundf(size*it->scale*fb) / fb;
-        size  = size>1 ? size : 1;
-        lineh = lineh*it->scale;
-    }
+    size   = chartscaled(size, it->scale);
+    lineh *= it->scale>0 ? it->scale : 1;
     f32     w    = f->CalcTextSizeA(size, 1e9f, 0, s.cdata, s.cdata+s.len).x;
     f32     x    = p0.x + it->x0 - (it->align==CA_CENTER ? w/2 : it->align==CA_RIGHT ? w : 0);
     f32     y    = p0.y + it->y0 - (it->baseline==CB_MIDDLE ? lineh/2 :
@@ -525,32 +676,28 @@ static void drawscene(Gui *g, Arena scratch, ImDrawList *dl, ChartScene *s, ImVe
             }
             clip = it->clip;
         }
-        ImVec2 a = v2(p0.x + it->x0, p0.y + it->y0);
-        ImVec2 z = v2(p0.x + it->x1, p0.y + it->y1);
+        ImVec2 a    = v2(p0.x + it->x0, p0.y + it->y0);
+        ImVec2 z    = v2(p0.x + it->x1, p0.y + it->y1);
+        f32    dash = it->dash*fb<2 ? 0 : it->dash;  // solid if too fine to see
         switch (it->kind) {
         case CI_RECT:
             if (it->stroke > 0) {
-                chartoutline(dl, a.x, a.y, z.x, z.y, it->stroke, fb, col);
+                chartoutline(dl, a.x, a.y, z.x, z.y, it->stroke, fb, col, it->r1);
             } else {
-                chartrect(dl, a.x, a.y, z.x, z.y, fb, col);
+                chartrect(dl, a.x, a.y, z.x, z.y, fb, col, it->r1);
             }
             break;
         case CI_SEGMENT:
             if ((a.x==z.x || a.y==z.y) && it->stroke<=1.5f*unit) {
-                // A hairline: whole device pixels, crisp
-                f32 t = (f32)(i32)(it->stroke*fb + 0.5f);
-                t = (t<1 ? 1 : t) / fb;
-                if (a.y == z.y) {
-                    f32 y = chartsnap(a.y - t/2, fb);
-                    chartrect(dl, a.x, y, z.x, y+t, fb, col);
-                } else {
-                    f32 x = chartsnap(a.x - t/2, fb);
-                    chartrect(dl, x, a.y, x+t, z.y, fb, col);
-                }
+                charthair(dl, a, z, it->stroke, dash, fb, col);
+            } else if (dash > 0) {
+                ImVec2 ends[] = {a, z};
+                chartdashes(scratch, dl, ends, 2, it->stroke, dash, col);
             } else {
                 dl->AddLine(a, z, col, it->stroke);
             }
             break;
+        case CI_POLY:
         case CI_PATH: {
             if (it->npts < 2) {
                 break;
@@ -560,8 +707,15 @@ static void drawscene(Gui *g, Arena scratch, ImDrawList *dl, ChartScene *s, ImVe
             for (i32 k = 0; k < it->npts; k++) {
                 pts[k] = v2(p0.x + it->pts[k].x, p0.y + it->pts[k].y);
             }
-            dl->AddPolyline(pts, it->npts, col, it->stroke>0 ? it->stroke : unit,
-                            it->closed ? ImDrawFlags_Closed : 0);
+            f32 w      = it->stroke>0 ? it->stroke : unit;
+            b32 closed = it->closed || it->kind==CI_POLY;
+            if (it->kind==CI_POLY && it->stroke<=0) {
+                dl->AddConvexPolyFilled(pts, it->npts, col);
+            } else if (dash>0 && !closed) {
+                chartdashes(t, dl, pts, it->npts, w, dash, col);
+            } else {
+                dl->AddPolyline(pts, it->npts, col, w, closed ? ImDrawFlags_Closed : 0);
+            }
         } break;
         case CI_FILL: {
             // Quads between the top edge and the bottom, unblended at
@@ -646,10 +800,10 @@ static void charttipnow(Gui *g, Arena *a, Str tip)
 }
 
 // A chart's title, for the checklist's names: its spec's first line,
-// else its accessible name.
+// else its accessible name. Likewise a diagram's.
 static Str chartname(ChartMemo *sn, ChartScene *s)
 {
-    Str t = sn && sn->spec ? sn->spec->title : Str{};
+    Str t = !sn ? Str{} : sn->spec ? sn->spec->title : sn->diagram ? sn->diagram->title : Str{};
     iz  i = 0;
     for (; i<t.len && t[i]!='\n'; i++) {}
     t = takehead(t, i);
@@ -662,14 +816,14 @@ static Str chartitemname(Arena *a, View *v, i32 msg, i32 block, Str prefix)
 {
     Doc       *d  = msgdoc(v, msg);
     DocBlock  *b  = block>=0 && block<d->blocks.len ? &d->blocks[block] : 0;
-    ChartMemo *sn = b ? chartmemofind(v->c, b->codekey) : 0;
+    ChartMemo *sn = b ? chartmemofind(v->c, chartkey(b)) : 0;
     return concat(a, prefix, chartname(sn, 0));
 }
 
 // A chart block drawn, recorded for the checklist (ChartSeen), by title
 // and block: blocks of one title (or none) each their own.
 static void chartseen(Gui *g, Str title, i32 kind, ChartShow *sh, View *v, i32 msg,
-                      i32 block, f32 w, f32 h)
+                      i32 block, f32 w, f32 h, i32 found = 0)
 {
     if (!g->drive) {
         return;
@@ -694,6 +848,7 @@ static void chartseen(Gui *g, Str title, i32 kind, ChartShow *sh, View *v, i32 m
     s->data   = sh ? sh->data : 0;
     s->w      = w;
     s->h      = h;
+    s->found  = found;
     s->v      = v;
     s->msg    = msg;
     s->block  = block;
@@ -718,17 +873,18 @@ static ImVec2 charthitat(ChartHit *h)
     return v2(h->x0, h->y0);
 }
 
-// The note line above a chart block's code (its layout's first line):
+// The note line above chart block b's code (its layout's first line):
 // "Chart not drawn: why", and Show for data outside its folder.
 static void drawchartnote(Gui *g, Arena a, ImDrawList *dl, ImDrawListSplitter *sp, BlockLayout *bl,
-                          ImVec2 at0, ChartShow *sh, i32 msg, i32 block, f32 alpha, b32 still,
-                          Str title)
+                          ImVec2 at0, ChartShow *sh, DocBlock *b, i32 msg, i32 block, f32 alpha,
+                          b32 still, Str title)
 {
     Line        *ln   = &bl->lines[0];
     ImFontBaked *bk   = stylebaked(&g->fonts, STYLE_DIM);
     ImFont      *font = stylefont(&g->fonts, STYLE_DIM);
     f32          size = stylesize(&g->fonts, STYLE_DIM);
-    Str          note = concat(&a, "Chart not drawn: ", sh->why);
+    Str          what = b->chart==CHL_MERMAID ? Str("Diagram") : Str("Chart");
+    Str          note = concat(&a, concat(&a, what, " not drawn: "), sh->why);
     ImVec2       p    = v2(at0.x, at0.y + ln->y + ln->base - bk->Ascent);
     sp->SetCurrentChannel(dl, CH_TEXT);
     dl->AddText(font, size, p, fade(g->pal->dim, alpha), note.cdata, note.cdata+note.len);
@@ -754,16 +910,17 @@ static void drawchartnote(Gui *g, Arena a, ImDrawList *dl, ImDrawListSplitter *s
 
 // Chart block pl of message msg of view v (DocBlock.chart), placed in a
 // text from origin, as chartshow says now: its chart, or a placeholder
-// while its data is read, tinted if selected; or above its code, why it
-// isn't drawn. Unless still (a tail's), the mark under the mouse is
-// outlined with its readout, a right click opens its menu (Show source,
-// Copy source, Open data in Files), and it is an image named by its
-// spec. Drawn only as laid out: a box laid out at another size is left
-// for the frame its change asked for. Session s is the root its data
-// opens in Files of (null for the window's).
+// while its data is read, tinted if selected, outlined if one of mk's
+// hits is in its code; or above its code, why it isn't drawn. Unless
+// still (a tail's), the mark under the mouse is outlined with its
+// readout, a right click opens its menu (Show source, Copy source, a
+// chart's Open data in Files), and it is an image named by its source.
+// Drawn only as laid out: a box laid out at another size is left for the
+// frame its change asked for. Session s is the root its data opens in
+// Files of (null for the window's).
 static void drawchart(Gui *g, Arena scratch, ImDrawList *dl, ImDrawListSplitter *sp,
                       GuiSession *s, ImgWhere *at, View *v, Doc *d, i32 msg, Placed *pl,
-                      ImVec2 origin, Range sel, f32 alpha, b32 still)
+                      ImVec2 origin, Range sel, Marks *mk, f32 alpha, b32 still)
 {
     DocBlock    *b  = &d->blocks[pl->block];
     BlockLayout *bl = pl->bl;
@@ -788,13 +945,13 @@ static void drawchart(Gui *g, Arena scratch, ImDrawList *dl, ImDrawListSplitter 
             ChartShow sh = {};
             sh.kind = CHS_NOTE;
             sh.why  = "its fence isn't closed";
-            drawchartnote(g, a, dl, sp, bl, v2(origin.x + x0, origin.y + pl->y), &sh, msg,
+            drawchartnote(g, a, dl, sp, bl, v2(origin.x + x0, origin.y + pl->y), &sh, b, msg,
                           pl->block, alpha, still, {});
             chartseen(g, {}, CHS_NOTE, &sh, v, msg, pl->block, 0, 0);
         }
         return;
     } else if (chartsrcon(v, msg, b)) {
-        ChartMemo *sn = chartmemofind(v->c, b->codekey);
+        ChartMemo *sn = chartmemofind(v->c, chartkey(b));
         chartseen(g, chartname(sn, 0), CHS_SOURCE, 0, v, msg, pl->block, 0, 0);
         return;
     }
@@ -802,7 +959,7 @@ static void drawchart(Gui *g, Arena scratch, ImDrawList *dl, ImDrawListSplitter 
     Str       title = chartname(sh.spec, sh.scene);
     if (sh.kind == CHS_NOTE) {
         if (noteline) {
-            drawchartnote(g, a, dl, sp, bl, v2(origin.x + x0, origin.y + pl->y), &sh, msg,
+            drawchartnote(g, a, dl, sp, bl, v2(origin.x + x0, origin.y + pl->y), &sh, b, msg,
                           pl->block, alpha, still, title);
             chartseen(g, title, CHS_NOTE, &sh, v, msg, pl->block, 0, 0);
         }
@@ -814,7 +971,7 @@ static void drawchart(Gui *g, Arena scratch, ImDrawList *dl, ImDrawListSplitter 
     ImVec2   p1  = v2(p0.x + sh.w, p0.y + sh.h);
     Palette *pal = g->pal;
     sp->SetCurrentChannel(dl, CH_TEXT);
-    dl->PushClipRect(p0, p1, true);
+    dl->PushClipRect(p0, chartclip(p1, fb), true);
     if (sh.kind == CHS_CHART) {
         drawscene(g, a, dl, sh.scene, p0, fb, alpha);
     } else {
@@ -831,7 +988,16 @@ static void drawchart(Gui *g, Arena scratch, ImDrawList *dl, ImDrawListSplitter 
         dl->AddRectFilled(p0, p1, fade(pal->sel, 0.45f*alpha));
     }
     dl->PopClipRect();
-    chartseen(g, title, sh.kind, &sh, v, msg, pl->block, sh.w, sh.h);
+    i32 found = 0;
+    for (iz i = markfrom(mk, b->off0); i<mk->n && mk->h[i].off<b->off1; i++) {
+        found = i==mk->cur ? 2 : found ? found : 1;
+    }
+    if (found) {
+        f32 o = 5*g->scale;
+        dl->AddRect(v2(p0.x-o, p0.y-o), v2(p1.x+o, p1.y+o),
+                    fade(pal->amber, (found==2 ? 0.9f : 0.45f)*alpha), o, 2*g->scale);
+    }
+    chartseen(g, title, sh.kind, &sh, v, msg, pl->block, sh.w, sh.h, found);
     if (g->drive && sh.scene) {
         namedrect(g, concat(&a, "chart ", title), p0, p1);
         for (iz i = 0; i < sh.scene->nhits && i < 4; i++) {
@@ -861,7 +1027,7 @@ static void drawchart(Gui *g, Arena scratch, ImDrawList *dl, ImDrawListSplitter 
         iz     hit = chartpick(sh.scene, mp.x-p0.x, mp.y-p0.y, chartzoom(g));
         if (hit >= 0) {
             ChartHit *h = sh.scene->hits + hit;
-            dl->PushClipRect(p0, p1, true);
+            dl->PushClipRect(p0, chartclip(p1, fb), true);
             chartoutline(g, dl, sh.scene, h, p0, alpha);
             dl->PopClipRect();
             if (h->tip.len) {
@@ -874,15 +1040,19 @@ static void drawchart(Gui *g, Arena scratch, ImDrawList *dl, ImDrawListSplitter 
     }
     if (ImGui::BeginPopup("##chartmenu", ImGuiWindowFlags_AlwaysAutoResize|
                           ImGuiWindowFlags_NoTitleBar|ImGuiWindowFlags_NoSavedSettings)) {
-        if (menutip(g, &a, "Show source", {}, "Show the chart's spec as code")) {
+        b32 diagram = b->chart == CHL_MERMAID;
+        if (menutip(g, &a, "Show source", {}, diagram ? Str("Show the diagram's source as code")
+                                                      : Str("Show the chart's spec as code"))) {
             chartsrcset(v, msg, b, 1);
             scheddirty(&g->sched);
         }
-        if (menutip(g, &a, "Copy source", {}, "Put the chart's spec on the clipboard")) {
+        if (menutip(g, &a, "Copy source", {}, diagram ? Str("Put the diagram's source on the clipboard")
+                                                      : Str("Put the chart's spec on the clipboard"))) {
             ImGui::SetClipboardText(cstr0(&a, copyblock(v, &a, msg, pl->block)));
         }
         Str why = sh.at.path.len ? Str{} : Str("Its data is in its spec");
-        if (menutip(g, &a, "Open data in Files", why, "Show the chart's data file in the Files pane")) {
+        if (!diagram && menutip(g, &a, "Open data in Files", why,
+                                "Show the chart's data file in the Files pane")) {
             navjump(g);
             filelinkgo(g, s, at ? at->host : 0, sh.at.path, at && at->win, 0, 0, {});
         }
@@ -893,8 +1063,8 @@ static void drawchart(Gui *g, Arena scratch, ImDrawList *dl, ImDrawListSplitter 
 }
 
 // A chart block's buttons while the mouse is over it (drawcodecopy's):
-// drawn, Source beside its Copy; shown as source, Chart. x is the slot's
-// right edge, at y. Returns whether it drew one.
+// drawn, Source beside its Copy; shown as source, Chart or Diagram. x is
+// the slot's right edge, at y. Returns whether it drew one.
 static b32 drawchartbuttons(Gui *g, Arena scratch, View *v, i32 msg, i32 block, f32 x, f32 y,
                             b32 drawn)
 {
@@ -907,17 +1077,19 @@ static b32 drawchartbuttons(Gui *g, Arena scratch, View *v, i32 msg, i32 block, 
     if (!drawn && !src) {
         return 0;  // its code under a note: nothing to switch to
     }
-    Arena       a     = scratch;
-    char const *label = drawn ? "Source###chartsrc" : "Chart###chartsrc";
-    ImGuiStyle &st    = ImGui::GetStyle();
-    f32         bw    = ImGui::CalcTextSize(drawn ? "Source" : "Chart").x + 2*st.FramePadding.x;
+    Arena       a       = scratch;
+    b32         diagram = b->chart == CHL_MERMAID;
+    char const *label   = drawn ? "Source###chartsrc" : diagram ? "Diagram###chartsrc" : "Chart###chartsrc";
+    ImGuiStyle &st      = ImGui::GetStyle();
+    f32         bw      = ImGui::CalcTextSize(label, 0, true).x + 2*st.FramePadding.x;
     ImGui::SetCursorScreenPos(v2(x - bw, y));
     ImGui::PushID(block);
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, v2(st.FramePadding.x, 0));
     b32 go = ImGui::Button(label);
     ImGui::PopStyleVar();
     ImGui::PopID();
-    itemtip(drawn ? "Show the chart's spec as code" : "Show the chart its spec describes");
+    itemtip(drawn ? diagram ? "Show the diagram's source as code" : "Show the chart's spec as code"
+                  : diagram ? "Show the diagram its source describes" : "Show the chart its spec describes");
     itemnamed(g, chartitemname(&a, v, msg, block, drawn ? Str("chart source ") : Str("chart show ")));
     if (go) {
         chartsrcset(v, msg, b, drawn);

@@ -1,0 +1,8 @@
+sequenceDiagram
+Note left of A: one
+note right of A: two<br/>lines
+Note over A: three
+Note over A,C: over three of them, a text long enough to be wrapped where it stands
+A->>C: past B
+note over C,A: backwards
+Note right of C: averyveryverylongwordthathasnowheretobreakandsoiscutwhereitmust

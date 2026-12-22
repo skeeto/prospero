@@ -854,6 +854,7 @@ static void applytheme(Gui *g)
     }
     g->palnow = p;
     g->pal    = &g->palnow;
+    __builtin_memset(g->chart.hues, 0, sizeof(g->chart.hues));  // the old palette's
     themestyle(&g->basestyle, g->pal);  // where a new DPI scale starts
     ImGuiStyle &st = ImGui::GetStyle();
     for (i32 i = 0; i < ImGuiCol_COUNT; i++) {
@@ -1225,6 +1226,21 @@ enum : i32 {
     CH_COUNT,
 };
 
+// The first of a message's hits to end past an offset into its text.
+static iz markfrom(Marks *mk, i32 off)
+{
+    iz lo = 0, hi = mk->n;
+    while (lo < hi) {
+        iz mid = lo + (hi - lo)/2;
+        if (mk->h[mid].off+mk->h[mid].len <= off) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
 // The part of a run a message's hits cover, highlighted behind its text:
 // the current hit stronger.
 static void drawmarks(Gui *g, ImDrawList *dl, Marks *mk, Piece *pieces, Run *r,
@@ -1234,16 +1250,7 @@ static void drawmarks(Gui *g, ImDrawList *dl, Marks *mk, Piece *pieces, Run *r,
     if (rb == re) {
         return;
     }
-    iz lo = 0, hi = mk->n;
-    while (lo < hi) {
-        iz mid = lo + (hi - lo)/2;
-        if (mk->h[mid].off+mk->h[mid].len <= rb) {
-            lo = mid + 1;
-        } else {
-            hi = mid;
-        }
-    }
-    for (iz i = lo; i<mk->n && mk->h[i].off<re; i++) {
+    for (iz i = markfrom(mk, rb); i<mk->n && mk->h[i].off<re; i++) {
         FindHit *h  = &mk->h[i];
         f32      x0 = runx(&g->measure, pieces, r, h->off>rb ? h->off : rb);
         f32      x1 = runx(&g->measure, pieces, r, h->off+h->len);
@@ -1274,7 +1281,7 @@ static b32  codelinkdrawn(Gui *, Arena, LinkFrom *, Str);
 static void drawinline(Gui *, Arena, ImDrawList *, ImDrawListSplitter *, GuiSession *,
                        ImgWhere *, Doc *, i32, Placed *, ImVec2, Range, f32, b32);
 static void drawchart(Gui *, Arena, ImDrawList *, ImDrawListSplitter *, GuiSession *,
-                      ImgWhere *, View *, Doc *, i32, Placed *, ImVec2, Range, f32, b32);
+                      ImgWhere *, View *, Doc *, i32, Placed *, ImVec2, Range, Marks *, f32, b32);
 static b32  drawchartbuttons(Gui *, Arena, View *, i32, i32, f32, f32, b32);
 static void drawmath(Gui *, ImDrawList *, MathRun *, ImVec2, u32, f32);
 static void mathitems(Gui *, Arena, Doc *, Placed *, ImVec2, b32);
@@ -4847,11 +4854,20 @@ static void drawcodecopy(Gui *g, Arena scratch, View *v, i32 msg, Placed *pl, Im
     if (!bg) {
         return;
     }
-    b32 chart = bg->kind == DECO_CHART;  // drawn: its spec copied, no Run
+    DocBlock *b       = &msgdoc(v, msg)->blocks[pl->block];
+    b32       chart   = bg->kind == DECO_CHART;  // drawn: its spec copied, no Run
+    b32       diagram = chart && b->chart==CHL_MERMAID;
     aim = aim && !chart;
     f32     sc = g->scale;
     ImVec2  a  = v2(origin.x+bg->x, origin.y+pl->y+bg->y);
     ImVec2  z  = v2(a.x+bg->w, a.y+bg->h);
+    if (diagram) {  // its corner is its last name: beside it, if there is room
+        Spacing spc = spacing(&g->measure);
+        f32     end = a.x + blockroom(&spc, b, bl->width);
+        f32     x   = z.x + iconw() + 16*sc + ImGui::CalcTextSize("Source").x +
+                      2*ImGui::GetStyle().FramePadding.x;
+        z.x = x<end ? x : z.x<end ? end : z.x;
+    }
     ImVec2  mp = ImGui::GetIO().MousePos;
     b32     aimed = aim && (g->drivecodemsg<0 ||
                             (msg==g->drivecodemsg && pl->block==g->drivecodeblk));
@@ -4882,7 +4898,7 @@ static void drawcodecopy(Gui *g, Arena scratch, View *v, i32 msg, Placed *pl, Im
     b32 go = ImGui::Button(label, v2(bw, 0));
     ImGui::PopStyleVar();
     ImGui::PopID();
-    itemtip(chart ? "Copy the chart's spec" : "Copy the code");
+    itemtip(diagram ? "Copy the diagram's source" : chart ? "Copy the chart's spec" : "Copy the code");
     if (chart) {
         Arena t = scratch;
         itemnamed(g, chartitemname(&t, v, msg, pl->block, "chart copy "));
@@ -4901,7 +4917,7 @@ static void drawcodecopy(Gui *g, Arena scratch, View *v, i32 msg, Placed *pl, Im
     }
 
     if (drawchartbuttons(g, scratch, v, msg, pl->block, z.x - bw - 8*sc, by, chart)) {
-        return;  // a chart's Source, or as source its Chart, in Run's place
+        return;  // a chart's Source, or as source its Chart or Diagram, in Run's place
     }
     Arena   t  = scratch;
     CodeRun cr = runs ? coderun(g, v, &t, msg, pl->block) : CodeRun{};
@@ -5159,7 +5175,7 @@ static void drawmsgtext(Gui *g, Arena scratch, ImDrawList *dl, ImDrawListSplitte
         if (at && d->blocks[pl->block].type==DOC_IMAGE) {
             drawinline(g, scratch, dl, sp, s, at, d, i, pl, origin, sel, alpha, 0);
         } else if (d->blocks[pl->block].chart) {
-            drawchart(g, scratch, dl, sp, s, at, v, d, i, pl, origin, sel, alpha, 0);
+            drawchart(g, scratch, dl, sp, s, at, v, d, i, pl, origin, sel, mk, alpha, 0);
         }
     }
     if (v->msgs[i].lines) {
@@ -5215,7 +5231,7 @@ static f32 drawtail(Gui *g, Arena scratch, ImDrawList *dl, ImDrawListSplitter *s
             } else if (d->blocks[pl->block].chart) {
                 ImgWhere where = {};
                 ImgWhere *at   = msgimages(ta->v, i, &where);
-                drawchart(g, scratch, dl, sp, 0, at, ta->v, d, i, pl, origin, none, alpha, 1);
+                drawchart(g, scratch, dl, sp, 0, at, ta->v, d, i, pl, origin, none, &mk, alpha, 1);
             }
         }
     }
@@ -7261,7 +7277,10 @@ static void drawtranscript(Gui *g)
         }
         if (cb && cb->type==DOC_CODE && cb->chart && cb->closed &&
                 chartsrcon(v, g->menumsg, cb)) {
-            if (menutip(g, &t, "Show chart", {}, "Show the chart its spec describes", 0)) {
+            b32 diagram = cb->chart == CHL_MERMAID;
+            if (menutip(g, &t, diagram ? Str("Show diagram") : Str("Show chart"), {},
+                        diagram ? Str("Show the diagram its source describes")
+                                : Str("Show the chart its spec describes"), 0)) {
                 chartsrcset(v, g->menumsg, cb, 0);
                 scheddirty(&g->sched);
             }

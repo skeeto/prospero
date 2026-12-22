@@ -3899,7 +3899,7 @@ GUI_PROMPTS = ("Ask a plugin", "Use a plugin tool", "Show a plugin display", "Ac
                "Edit the lines", "Edit the far file", "Plan the far change",
                "Remove the lines",
                "Restore the lines", "Show the images", "Swap the image",
-               "Show the charts", "Swap the data", "Show the math",
+               "Show the charts", "Show the diagrams", "Swap the data", "Show the math",
                "Show the far image", "Link the pages", "Link the far page",
                "Run a command to stop", "Read a long prompt",
                "Run a long command tool", "Run a command tool to stop",
@@ -3989,6 +3989,44 @@ GUI_CHARTS = """The charts:
     "y": {"aggregate": "sum", "field": "sales"}
   }
 }
+```
+"""
+
+# The diagrams "Show the diagrams" draws (diagram.cpp): one of a kind not
+# drawn, its code under why, and a sequence, last, so it is on screen,
+# taller as source than as a diagram, as the charts' last is
+GUI_DIAGRAMS = """The diagrams:
+
+```mermaid
+flowchart LR
+    A[Start] --> B{Ready?}
+```
+
+```mermaid
+%% Blank lines and comments, so that
+%% it is taller as source
+
+sequenceDiagram
+    title Signing in
+    accDescr: The app asks who it is
+    autonumber
+
+    actor U as User
+    participant A as App
+    participant S as Server
+
+    U->>A: Open the page
+    A->>+S: GET /session
+
+    alt signed in
+        S-->>A: Their name
+
+    else not yet
+        S-->>-A: 401
+
+    end
+
+    Note over U,A: Asks for a password
 ```
 """
 
@@ -4236,6 +4274,8 @@ def sc_gui(model, n, req):
             yield from answer(model, "Swapped: ![Swapped](files/swap.png)\n")
     elif "Show the charts" in prompt:
         yield from answer(model, GUI_CHARTS)
+    elif "Show the diagrams" in prompt:
+        yield from answer(model, GUI_DIAGRAMS)
     elif "Show the math" in prompt:
         yield from answer(model, GUI_MATH)
     elif "Swap the data" in prompt:

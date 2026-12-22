@@ -659,7 +659,7 @@ struct ViewCache {
     i32          gen;
     HlMemo      *memo;
     LayoutCache *lcache;
-    ChartMemo   *charts;  // charts parsed and prepared, by their code
+    ChartMemo   *charts;  // charts and diagrams, by their code (chartkey)
 };
 
 struct View {

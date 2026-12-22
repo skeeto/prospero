@@ -178,43 +178,6 @@ static Spacing spacing(Measure *m)
     return s;
 }
 
-static b32 piecespace(i32 c)
-{
-    return c==' ' || c=='\t';
-}
-
-static b32 cpin(Str set, i32 cp)
-{
-    for (iz i = 0; i < set.len;) {
-        if (utf8decode(set, &i) == cp) {
-            return 1;
-        }
-    }
-    return 0;
-}
-
-// Chinese, Japanese and Korean, written without spaces between words: a
-// line may break before or after any of these characters (roughly UAX
-// #14's ideographic class), unless the punctuation on either side
-// forbids it (kinsoku): a closing mark, small kana or a prolonged sound
-// mark never starts a line, and an opening mark never ends one.
-static b32 cjkchar(i32 cp)
-{
-    return (cp>=0x2e80 && cp<=0x9fff) || (cp>=0xac00 && cp<=0xd7af) ||
-           (cp>=0xf900 && cp<=0xfaff) || (cp>=0xff00 && cp<=0xffef) ||
-           (cp>=0x20000 && cp<=0x3ffff);
-}
-
-static b32 cjkbreak(i32 before, i32 after)
-{
-    static Str const nostart =
-        "、。，．：；？！）」』】〕〉》〗〙〟’”ー々〻ぁぃぅぇぉっゃゅょゎゕゖ"
-        "ァィゥェォッャュョヮヵヶ・…‥゛゜ヽヾゝゞ〜～％］｝｡｣､･ｰ,.;:!?)]}%";
-    static Str const noend = "（「『【〔〈《〖〘〝‘“［｛｢([{";
-    return (cjkchar(before) || cjkchar(after)) && !piecespace(before) &&
-           !piecespace(after) && !cpin(nostart, after) && !cpin(noend, before);
-}
-
 // Measure a byte range of text in one style.
 static f32 measure(Measure *m, i32 style, Str s)
 {

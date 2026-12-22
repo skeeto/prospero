@@ -1,0 +1,48 @@
+sequenceDiagram
+    autonumber
+    participant C as Client
+    participant L as Leader
+    participant F1 as Follower 1
+    participant F2 as Follower 2
+
+    Note over C,F2: Normal write
+    C->>L: Write x=1
+    L->>L: Append entry to log (uncommitted)
+    par Replicate
+        L->>F1: AppendEntries(x=1)
+        F1-->>L: Success
+    and
+        L->>F2: AppendEntries(x=1)
+        F2-->>L: Success
+    end
+    Note over L: Majority (2 of 3) reached: commit
+    L->>L: Apply to state machine
+    L-->>C: OK
+    L->>F1: Heartbeat (leaderCommit updated)
+    L->>F2: Heartbeat (leaderCommit updated)
+    Note over F1,F2: Followers apply entry
+
+    Note over C,F2: Write while Follower 2 is down
+    F2-xF2: Crash
+    C->>L: Write x=2
+    L->>L: Append entry to log
+    L->>F1: AppendEntries(x=2)
+    F1-->>L: Success
+    L-xF2: AppendEntries(x=2), no response
+    Note over L: Leader + Follower 1 = 2 of 3: commit
+    L-->>C: OK
+    loop Until Follower 2 responds
+        L-xF2: Retry AppendEntries
+    end
+
+    Note over C,F2: Follower 2 recovers
+    L->>F2: AppendEntries(prevLogIndex, x=2)
+    alt Log matches at prevLogIndex
+        F2-->>L: Success
+    else Log is behind
+        F2-->>L: Reject
+        L->>L: Decrement nextIndex for Follower 2
+        L->>F2: AppendEntries with earlier entries
+        F2-->>L: Success
+    end
+    Note over F2: Caught up

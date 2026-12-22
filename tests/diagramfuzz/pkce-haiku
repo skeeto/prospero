@@ -1,0 +1,23 @@
+sequenceDiagram
+    autonumber
+    actor User
+    participant SPA as SPA (Browser)
+    participant Auth as Auth Server
+    participant API as Resource API
+
+    User->>SPA: Click "Log in"
+    SPA->>SPA: Generate code_verifier (random 43-128 chars)
+    SPA->>SPA: code_challenge = BASE64URL(SHA256(code_verifier))
+    SPA->>Auth: GET /authorize?response_type=code&client_id&redirect_uri&scope&state&code_challenge&code_challenge_method=S256
+    Auth->>User: Show login and consent
+    User->>Auth: Credentials and consent
+    Auth-->>SPA: Redirect to redirect_uri?code=AUTH_CODE&state
+    SPA->>SPA: Verify state matches
+    SPA->>Auth: POST /token (code, code_verifier, client_id, redirect_uri)
+    Auth->>Auth: Check SHA256(code_verifier) == code_challenge
+    Auth-->>SPA: access_token (+ refresh_token, id_token)
+    SPA->>API: GET /resource with Authorization: Bearer access_token
+    API->>API: Validate token signature, audience and expiry
+    API-->>SPA: 200 OK with data
+
+    Note over SPA,Auth: No client secret is stored in the SPA.<br/>PKCE binds the code to this client.

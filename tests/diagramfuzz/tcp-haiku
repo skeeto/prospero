@@ -1,0 +1,26 @@
+sequenceDiagram
+    autonumber
+    participant C as Client
+    participant S as Server
+
+    Note over C,S: Connection establishment (three-way handshake)
+    C->>S: SYN, seq=x
+    S-->>C: SYN-ACK, seq=y, ack=x+1
+    C->>S: ACK, ack=y+1
+    Note over C,S: ESTABLISHED
+
+    Note over C,S: Data transfer
+    C->>S: DATA seq=x+1, len=N
+    S-->>C: ACK ack=x+1+N
+    S->>C: DATA seq=y+1, len=M
+    C-->>S: ACK ack=y+1+M
+    Note over C: Flow control via receive window (rwnd)<br/>Congestion control via cwnd
+
+    Note over C,S: Connection teardown (client closes first)
+    C->>S: FIN, seq=u
+    S-->>C: ACK ack=u+1
+    Note over S: Server may still send data (half-close)
+    S->>C: FIN, seq=v
+    C-->>S: ACK ack=v+1
+    Note over C: TIME_WAIT for 2*MSL (e.g. 60 s)
+    Note over C,S: CLOSED

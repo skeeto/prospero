@@ -1,0 +1,40 @@
+sequenceDiagram
+    autonumber
+    participant App as Application
+    participant Cache as Cache (Redis)
+    participant Lock as Lock key
+    participant DB as Database
+
+    rect rgb(230, 245, 230)
+    Note over App,DB: Case 1: cache hit
+    App->>Cache: GET user:42
+    Cache-->>App: value (hit)
+    Note over App: return value, no DB call
+    end
+
+    rect rgb(255, 244, 214)
+    Note over App,DB: Case 2: cache miss (no stampede)
+    App->>Cache: GET user:42
+    Cache-->>App: nil (miss)
+    App->>Lock: SET lock:user:42 NX PX 5000
+    Lock-->>App: OK (lock acquired)
+    App->>DB: SELECT * FROM users WHERE id=42
+    DB-->>App: row
+    App->>Cache: SET user:42 row EX 300
+    App->>Lock: DEL lock:user:42
+    App-->>App: return row
+    end
+
+    rect rgb(253, 226, 226)
+    Note over App,DB: Case 3: miss with stampede lock held by another request
+    App->>Cache: GET user:42
+    Cache-->>App: nil (miss)
+    App->>Lock: SET lock:user:42 NX PX 5000
+    Lock-->>App: nil (already held)
+    loop poll up to 50 ms
+        App->>Cache: GET user:42
+        Cache-->>App: value (populated by lock holder)
+    end
+    Note over App: return value, DB hit only once
+    Note over App: if still nil after retries, read DB directly<br/>or return a stale value
+    end

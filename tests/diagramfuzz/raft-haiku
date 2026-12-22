@@ -1,0 +1,27 @@
+sequenceDiagram
+    autonumber
+    participant C as Client
+    participant L as Leader (term 5)
+    participant F1 as Follower A
+    participant F2 as Follower B (down)
+
+    C->>L: write x=1
+    L->>L: append entry (idx 8, term 5) to log
+    par replicate to followers
+        L->>F1: AppendEntries(term 5, idx 8, entries)
+        F1-->>L: success (matchIndex 8)
+    and
+        L--xF2: AppendEntries (no response, follower down)
+    end
+    Note over L: Majority = 2 of 3 (leader + A)<br/>entry is committed
+    L->>L: commit index = 8, apply x=1 to state machine
+    L-->>C: OK
+    Note over L,F2: Leader keeps retrying B with backoff
+    L->>F1: next heartbeat carries commitIndex 8
+    F1->>F1: apply x=1
+    Note over F2: B rejoins later
+    L->>F2: AppendEntries (retry, log is behind)
+    F2-->>L: reject, conflict at idx 6
+    L->>F2: send missing entries 7..8
+    F2-->>L: success (matchIndex 8)
+    Note over F2: B catches up and applies x=1

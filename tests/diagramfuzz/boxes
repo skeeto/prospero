@@ -1,0 +1,12 @@
+sequenceDiagram
+box Aqua Front end
+participant A
+actor B as Someone<br>else
+end
+box rgba(255, 0, 0, 0.5)
+participant C@{ "type": "database", "alias": "Store" }
+end
+box transparent Rest
+participant D
+end
+A->>D: across

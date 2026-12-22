@@ -333,6 +333,7 @@ static void test_doc(Test *t)
         {"doc.chartcase", "```VegaLite\n1\n```", "C lang=VegaLite chart1: c/m:1|c~:\\n\n"},
         {"doc.chartvega", "```vega\n1", "C lang=vega open chart2: c/m:1|c~:\\n\n"},
         {"doc.chartjson", "```json\n1\n```", "C lang=json: c/m:1|c~:\\n\n"},
+        {"doc.diagram", "```mermaid\npie\n```", "C lang=mermaid chart3: c/k:pie|c~:\\n\n"},
         // md4c, closing a fenced block, decides: a line of fence only
         // after a quote's or list item's code closes it lazily...
         {"doc.quoteout", "> ```vega-lite\n> 1\n```\nmore",
@@ -613,6 +614,21 @@ static void test_doc(Test *t)
         expect(t, "doc.big", istr(&c, d->plain), "0");
         c = a;
         expect(t, "doc.big.files", istr(&c, !!parsemd(&c, src, 0, 0, 1, FILES_MDCOST)), "1");
+    }
+
+    // Diagrams past DOC_DIAGRAMS stay code, and a chart after them is one
+    {
+        Arena a = perm;
+        Buf   b(&a, 1<<12);
+        for (i32 n = 0; n < DOC_DIAGRAMS + 2; n++) print(&b, "```mermaid\npie\n```\n\n");
+        print(&b, "```vega-lite\n1\n```\n");
+        Doc *d = parsedoc(&a, finish(&b), 0);
+        Str  s = {};
+        for (i32 k = DOC_DIAGRAMS-1; k < d->blocks.len; k++) {
+            s = concat(&a, s, istr(&a, d->blocks[k].chart));
+        }
+        expect(t, "doc.diagrams", s, "3001");
+        expect(t, "doc.diagrams.charts", istr(&a, d->charts), istr(&a, DOC_DIAGRAMS + 1));
     }
 
     // A table of one-letter cells, as gui.py's dense.md is, as Files

@@ -1,0 +1,36 @@
+sequenceDiagram
+    autonumber
+    participant A as Request A
+    participant B as Request B
+    participant R as Cache (Redis)
+    participant DB as Database
+
+    Note over A,DB: Cache hit
+    A->>R: GET user:42
+    R-->>A: value
+
+    Note over A,DB: Cache miss with stampede lock
+    A->>R: GET user:42
+    R-->>A: nil
+    B->>R: GET user:42
+    R-->>B: nil
+
+    A->>R: SET lock:user:42 tokenA NX PX 5000
+    R-->>A: OK (lock acquired)
+    B->>R: SET lock:user:42 tokenB NX PX 5000
+    R-->>B: nil (lock held)
+
+    par A rebuilds the value
+        A->>DB: SELECT * FROM users WHERE id = 42
+        DB-->>A: row
+        A->>R: SET user:42 value EX 300
+        A->>R: Release lock (only if token matches)
+    and B waits
+        loop Until value appears or timeout
+            B->>B: Sleep with jitter
+            B->>R: GET user:42
+        end
+        R-->>B: value
+    end
+
+    Note over B,DB: On timeout, B retries the lock or reads the DB directly

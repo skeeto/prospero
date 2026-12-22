@@ -1,0 +1,41 @@
+sequenceDiagram
+    participant C as Client
+    participant S as Server
+
+    Note over C: CLOSED
+    Note over S: LISTEN
+
+    rect rgb(230, 242, 255)
+        Note over C,S: Three-way handshake
+        C->>S: SYN, seq=x
+        Note over C: SYN_SENT
+        S->>C: SYN-ACK, seq=y, ack=x+1
+        Note over S: SYN_RECEIVED
+        C->>S: ACK, ack=y+1
+        Note over C,S: ESTABLISHED
+    end
+
+    rect rgb(232, 248, 232)
+        Note over C,S: Data transfer
+        C->>S: Data (100 bytes), seq=x+1
+        S->>C: ACK, ack=x+101
+        S->>C: Data (200 bytes), seq=y+1
+        C->>S: ACK, ack=y+201
+    end
+
+    rect rgb(255, 240, 230)
+        Note over C,S: Four-way close
+        C->>S: FIN, seq=x+101
+        Note over C: FIN_WAIT_1
+        S->>C: ACK, ack=x+102
+        Note over S: CLOSE_WAIT
+        Note over C: FIN_WAIT_2
+        Note over S: Application finishes and closes
+        S->>C: FIN, seq=y+201
+        Note over S: LAST_ACK
+        C->>S: ACK, ack=y+202
+        Note over C: TIME_WAIT (2 x MSL)
+        Note over S: CLOSED
+    end
+
+    Note over C: CLOSED

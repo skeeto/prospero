@@ -1,38 +1,8 @@
 // Theme tests: the setting's names, and every palette's text colors
 // against the backgrounds they are drawn on, by the WCAG's contrast
-// ratio, which must reach 4.5 (AA for normal text), and its chart
-// colors, which must reach 3 (non-text) and differ from each other.
-
-// An sRGB channel as linear light: x^2.4, past the linear toe, as the
-// fifth root of x^12 by Newton's method, which needs no math library.
-static f64 srgblinear(u32 c)
-{
-    f64 x = (f64)c / 255;
-    if (x <= 0.04045) {
-        return x / 12.92;
-    }
-    f64 y  = (x + 0.055) / 1.055;
-    f64 y4 = y*y*y*y;
-    f64 a  = y4*y4*y4;
-    f64 r  = y;  // above the root, so the iteration descends to it
-    for (i32 i = 0; i < 64; i++) {
-        r = (4*r + a/(r*r*r*r)) / 5;
-    }
-    return r;
-}
-
-static f64 luminance(u32 c)
-{
-    return 0.2126*srgblinear(c&255) + 0.7152*srgblinear(c>>8&255) +
-           0.0722*srgblinear(c>>16&255);
-}
-
-static f64 contrast(u32 a, u32 b)
-{
-    f64 x = luminance(a) + 0.05;
-    f64 y = luminance(b) + 0.05;
-    return x>y ? x/y : y/x;
-}
+// ratio, which must reach 4.5 (AA for normal text), its chart colors,
+// which must reach 3 (non-text) and differ from each other, and whatever
+// color a diagram's author asks for, as its lines and behind its text.
 
 // The cube root of x in [0, 2], by Newton's method from above.
 static f64 cuberoot(f64 x)
@@ -249,6 +219,56 @@ static void test_theme(Test *t)
                 print(&b, "3:1");
             }
             expect(t, concat(&a, name, "chart ramp's ends"), finish(&b), "3:1");
+        }
+        // A diagram in every color dgtint makes of an author's: one
+        // channel 0, one 200 and one between. As a line it reaches 3:1
+        // on what it may stand on; behind text, at the opacity of an
+        // area and of a note, it leaves text and lines readable.
+        {
+            // The backgrounds, each plain, in a group (dim at 5%), and in two
+            u32 on[THEME_GROUNDS];
+            u32 plain[] = {pal->panel, pal->toolbg, pal->userbg, pal->askbg};
+            for (i32 q = 0; q < THEME_GROUNDS; q++) {
+                on[q] = q%3 ? thememix(on[q-1], pal->dim, 0.05) : plain[q/3];
+            }
+            f64 line = 21, text = 21, dim = 21;
+            i32 fit = 0, kept = 0;  // hues that reach it as they are, and are left so
+            for (i32 k = 0; k < 6*201; k++) {
+                static i32 const at[6][3] = {
+                    {0, 8, 16}, {0, 16, 8}, {8, 0, 16}, {8, 16, 0}, {16, 0, 8}, {16, 8, 0},
+                };
+                i32 const *c = at[k/201];
+                u32 hue  = 0xff000000u | 200u<<c[0] | (u32)(k%201)<<c[1];
+                u32 seen = themehue(pal, hue);
+                f64 bare = 21;
+                for (i32 q = 0; q < THEME_GROUNDS; q++) {
+                    u32 area = thememix(on[q], hue, 0.12);
+                    u32 note = thememix(on[q], hue, 0.18);
+                    f64 r[] = {
+                        contrast(seen, on[q]), contrast(pal->text, note), contrast(pal->dim, area),
+                        contrast(hue, on[q]),
+                    };
+                    line = r[0]<line ? r[0] : line;
+                    text = r[1]<text ? r[1] : text;
+                    dim  = r[2]<dim  ? r[2] : dim;
+                    bare = r[3]<bare ? r[3] : bare;
+                }
+                fit  += bare >= 3;
+                kept += bare>=3 && seen==hue;
+            }
+            Buf b(&a, 64);
+            if (line<3 || text<4.5 || dim<3) {
+                printfloat(&b, line, 2);
+                print(&b, ", ");
+                printfloat(&b, text, 2);
+                print(&b, ", ");
+                printfloat(&b, dim, 2);
+            } else {
+                print(&b, "3:1, AA, 3:1");
+            }
+            expect(t, concat(&a, name, "diagram colors"), finish(&b), "3:1, AA, 3:1");
+            expect(t, concat(&a, name, "diagram colors kept"), istr(&a, kept), istr(&a, fit));
+            expect(t, concat(&a, name, "diagram colors to keep"), fit>400 ? Str("many") : Str("few"), "many");
         }
         // The series apart from each other: a CIE76 difference of 15 or
         // more, where 2.3 is just noticeable, so that neighbors in a

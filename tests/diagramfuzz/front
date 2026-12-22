@@ -1,0 +1,16 @@
+---
+title: "Front #amp; center"
+config:
+  theme: dark
+---
+%%{init: {'theme': 'forest',
+  'sequence': {'mirrorActors': false}}}%%
+sequenceDiagram
+%% a comment
+accTitle: A name
+accDescr {
+  more than
+  one line
+}
+A->>B: a; B->>A: b #quot;c#quot; #9829; <i>d</i>
+links A: {"x": "https://example.com"}

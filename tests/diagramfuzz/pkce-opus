@@ -1,0 +1,30 @@
+sequenceDiagram
+    autonumber
+    actor User
+    participant SPA as SPA (Browser)
+    participant Auth as Authorization Server
+    participant API as Resource API
+
+    User->>SPA: Click "Log in"
+    SPA->>SPA: Generate code_verifier (random)<br/>code_challenge = BASE64URL(SHA256(verifier))
+    SPA->>Auth: GET /authorize?response_type=code<br/>&client_id&redirect_uri&scope&state<br/>&code_challenge&code_challenge_method=S256
+    Auth->>User: Login and consent page
+    User->>Auth: Credentials + consent
+    Auth-->>SPA: 302 redirect_uri?code=...&state=...
+    SPA->>SPA: Verify state matches
+
+    SPA->>Auth: POST /token<br/>grant_type=authorization_code, code, code_verifier
+    Auth->>Auth: SHA256(code_verifier) == code_challenge?
+    alt Verifier matches
+        Auth-->>SPA: access_token, refresh_token, id_token
+    else Mismatch or expired code
+        Auth-->>SPA: 400 invalid_grant
+    end
+
+    SPA->>API: GET /resource<br/>Authorization: Bearer access_token
+    API->>API: Validate signature, iss, aud, exp, scope
+    API-->>SPA: 200 OK + data
+
+    Note over SPA,Auth: When the access token expires
+    SPA->>Auth: POST /token (grant_type=refresh_token)
+    Auth-->>SPA: New access_token (and rotated refresh_token)

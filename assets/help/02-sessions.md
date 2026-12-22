@@ -508,6 +508,18 @@ job or turn ends, a chart's data file is checked like an image, and
 the chart drawn again if it changed, so a CSV the agent rewrites shows
 anew.
 
+A code block marked `mermaid` shows as the diagram it describes, drawn
+here in the theme's colors. So far that means sequence diagrams:
+participants and actors, those created or destroyed on the way, every
+arrow, activations, notes, blocks such as `loop` and `alt`, boxes
+around participants, and message numbers. One wider than the column
+wraps its text sooner, and past that is drawn smaller. A color in the
+source keeps its hue, made to suit the theme; fonts, themes and links
+in it are left out. Copy, Source and Diagram (or Show diagram) work as
+a chart's do. Any other kind shows its code under a dim line saying so,
+"Diagram not drawn: flowchart isn't drawn here yet", and source that
+can't be read says where, "Diagram not drawn: line 4: can't read ...".
+
 Math written as TeX draws as a typeset formula, as KaTeX draws it and
 in its fonts: inline between `$` and `$`, or `\(` and `\)`, and on
 lines of its own between `$$` and `$$`, or `\[` and `\]`. A `$` opens

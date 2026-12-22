@@ -355,3 +355,58 @@ static Str batkeywords[] = {
 static Str yamlkeywords[] = {"false", "null", "true"};
 
 static Str basicrem[] = {"rem"};  // also for batch files
+
+// Mermaid's kinds of diagram, a -beta or -v2 aside, each with the words
+// its lines begin with; and after one of those, the words that may come
+// next.
+struct HlAfter { Str word, next; };
+static HlAfter mermaidkinds[] = {
+    {"architecture",       "group junction service"},
+    {"block",              "block class classdef columns end space style"},
+    {"c4component",        "title"},
+    {"c4container",        "title"},
+    {"c4context",          "title"},
+    {"c4deployment",       "title"},
+    {"c4dynamic",          "title"},
+    {"classdiagram",       "callback class classdef click direction link namespace note style"},
+    {"erdiagram",          "class classdef direction style title"},
+    {"eventmodeling",      ""},
+    {"flowchart",          "class classdef click direction end linkstyle style subgraph"},
+    {"gantt",              "axisformat click dateformat excludes includes section tickinterval "
+                           "title todaymarker weekday weekend"},
+    {"gitgraph",           "branch checkout cherry-pick commit merge switch"},
+    {"graph",              "class classdef click direction end linkstyle style subgraph"},
+    {"info",               ""},
+    {"ishikawa",           ""},
+    {"journey",            "section title"},
+    {"kanban",             ""},
+    {"mindmap",            ""},
+    {"packet",             "title"},
+    {"pie",                "title"},
+    {"quadrantchart",      "class classdef quadrant-1 quadrant-2 quadrant-3 quadrant-4 title "
+                           "x-axis y-axis"},
+    {"radar",              "axis curve graticule max min showlegend ticks title"},
+    {"requirement",        "class classdef designconstraint direction element "
+                           "functionalrequirement interfacerequirement performancerequirement "
+                           "physicalrequirement requirement style"},
+    {"requirementdiagram", "class classdef designconstraint direction element "
+                           "functionalrequirement interfacerequirement performancerequirement "
+                           "physicalrequirement requirement style"},
+    {"sankey",             ""},
+    {"sequencediagram",    "activate actor alt and autonumber box break create critical "
+                           "deactivate destroy details else end link links loop note opt option "
+                           "par par_over participant properties rect title"},
+    {"statediagram",       "class classdef direction end hide note scale state style"},
+    {"timeline",           "section title"},
+    {"treemap",            "classdef title"},
+    {"treeview",           ""},
+    {"venn",               "title"},
+    {"wardley",            "title"},
+    {"xychart",            "bar line title x-axis y-axis"},
+    {"zenuml",             "title"},
+};
+static HlAfter mermaidnext[] = {
+    {"actor", "as"}, {"create", "actor participant"}, {"end", "note"}, {"left", "of"},
+    {"note", "for left over right"}, {"participant", "as"}, {"pie", "showdata title"},
+    {"right", "of"}, {"showdata", "title"}, {"state", "as"},
+};

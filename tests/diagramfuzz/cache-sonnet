@@ -1,0 +1,32 @@
+sequenceDiagram
+    participant A as Request A
+    participant B as Request B
+    participant C as Cache
+    participant DB as Database
+
+    rect rgb(230, 250, 230)
+    Note over A,DB: Cache hit
+    A->>C: GET key
+    C-->>A: value
+    end
+
+    rect rgb(255, 240, 225)
+    Note over A,DB: Miss with stampede protection
+    A->>C: GET key
+    C-->>A: nil
+    A->>C: SET lock:key token NX PX 5000
+    C-->>A: OK (lock acquired)
+    B->>C: GET key
+    C-->>B: nil
+    B->>C: SET lock:key token NX PX 5000
+    C-->>B: nil (lock held)
+    A->>DB: SELECT ...
+    loop Until value appears or timeout
+        B->>B: sleep with jitter
+        B->>C: GET key
+    end
+    DB-->>A: row
+    A->>C: SET key value EX ttl
+    A->>C: Release lock (only if token matches)
+    C-->>B: value
+    end

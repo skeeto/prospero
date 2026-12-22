@@ -1,0 +1,15 @@
+sequenceDiagram
+A->>B: a
+create participant C as A new one
+B->>C: b
+activate C
+C->>+B: c
+B-->>-C: d
+deactivate C
+destroy C
+B-xC: e
+create actor D
+A->>D: f
+destroy D
+D->>A: g
+destroy A
