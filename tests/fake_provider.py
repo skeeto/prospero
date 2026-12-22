@@ -7854,7 +7854,8 @@ def cg_get(handler, url, path):
         handler.send_header("Content-Length", "0")
         handler.end_headers()
     elif path == "/chatgpt/backend-api/codex/models":
-        cg_log({"_models": url.query, "auth": cg_authorized(handler)})
+        cg_log({"_models": url.query, "auth": cg_authorized(handler),
+                "bearer": handler.headers.get("Authorization", "")})
         if cg_authorized(handler):
             handler.send_json(401, {"error": {"message": cg_authorized(handler)}})
             return

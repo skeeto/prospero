@@ -11583,7 +11583,8 @@ def cg_signin(t):
     t.check("max_output_tokens" not in body and "chat_template_kwargs" not in body and
             body.get("store") is False, f"the Codex request {str(body)[:300]}")
     with fake_provider.STATE.lock:
-        listed = [e for e in fake_provider.STATE.cg["log"] if "_models" in e]
+        listed = [e for e in fake_provider.STATE.cg["log"]  # not another scenario's
+                  if "_models" in e and e["bearer"] == "Bearer " + keep["access_token"]]
     t.check(listed and "client_version=" in listed[-1]["_models"] and
             listed[-1]["auth"] is None, f"listed {listed[-1:]}")
 
