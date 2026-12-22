@@ -771,7 +771,7 @@ static PbOut pbrender(Arena *a, Arena scratch, Slice<Str> lines, PbQuery *q)
             pbmissing(&b, &x, q->around);
         }
         iz lim0 = at>RS_AROUND ? at-RS_AROUND : 0;  // as far as neighbors go
-        iz lim1 = at + RS_AROUND + (whole>=0);
+        iz lim1 = at + (iz)RS_AROUND + (whole>=0);
         lim1 = lim1<x.shown.len ? lim1 : x.shown.len;
         // Neighbors as room allows, nearest first, around the one whole
         iz room = RS_SHOW - b.len;
