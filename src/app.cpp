@@ -1184,7 +1184,7 @@ struct Perms {
     i32            addas;      // 0 read, 1 write, 2 deny
     char           host[256];  // a fetch host to add
     char           image[256]; // an image to add
-    char           fail[512];  // why the latest change was refused
+    char           fail[FIELD_MAX];  // why the latest change was refused
 };
 
 // A folder probed for a worktree session (guiwtprobe): whether one can
