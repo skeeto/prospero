@@ -77,7 +77,7 @@ static iz pathroot(Str p, b32 win)
 // such prefix to strip.
 static Str dosform(Arena *a, Str p)
 {
-    for (;;) {
+    for (b32 own = 0;;) {
         if (p.len<4 || !issep(p[0], 1) || !issep(p[1], 1) || p[2]!='?' ||
                 !issep(p[3], 1)) {
             return p;
@@ -87,7 +87,10 @@ static Str dosform(Arena *a, Str p)
             p = rest;
         } else if (rest.len>=4 && equalfold(takehead(rest, 3), "UNC") &&
                    issep(rest[3], 1)) {
-            p = concat(a, "//", cuthead(rest, 4));
+            // Copied once however many there are, "C/" becoming "//"
+            p   = cuthead(own ? rest : clone(a, rest), 2);
+            own = 1;
+            p[0] = p[1] = '/';
         } else {
             return p;
         }

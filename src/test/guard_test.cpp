@@ -66,6 +66,20 @@ static void test_guard(Test *t)
         expect(t, concat(a, "windows idempotent ", win[i].path), again, got);
     }
 
+    // Extended-length prefixes in one another: copied once, not once each
+    {
+        Arena tmp = *a;
+        Buf   b(&tmp, 1<<12);
+        print(&b, "\\\\");
+        for (i32 i = 0; i < 600; i++) {
+            print(&b, "?\\UNC\\");
+        }
+        print(&b, "srv\\share\\d");
+        Str   path = finish(&b);
+        Arena few  = carve(&tmp, 1<<16);
+        expect(t, "windows prefixes", normpath(&few, "C:/w", path, 1), "//srv/share/d");
+    }
+
     // A working directory that is no Windows path, as a Linux
     // container's session's is, and a rooted path: no drive to borrow,
     // and no crash (a session on biron, 2026-11-20)
