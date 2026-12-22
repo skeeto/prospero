@@ -12847,6 +12847,158 @@ def compact_manual_cut(t):
     t.check(rc == 0, f"headless exit {rc}")
 
 
+def pausedidle(t, h, sid):
+    """Prompt session sid, and pause it as its answer streams: its turn
+    ends with the answer, and the pause stays."""
+    h.send("prompt", sid=sid, text="read them")
+    h.wait(lambda e: e.get("ev") == "delta" and e.get("sid") == sid and
+           "read0" in e.get("text", ""))
+    t.check(h.call("pause", sid=sid).get("ok") == 1, "paused")
+    t.check(ended(h, sid, 1)["why"] == "done", "the answer, whole")
+
+
+def pausedturn(h, sid):
+    """Wait until the pause holds a turn of session sid."""
+    h.wait(lambda e: e.get("ev") == "live" and e.get("sid") == sid and
+           e.get("state") == "paused")
+
+
+@scenario(conf=BIG, bound=30, alone=True)
+def compact_paused(t):
+    """compact while idle and paused: the pause holds its turn, which a
+    steer lets go, as it ends the pause. That turn answers nobody, so the
+    steer is the next prompt after it, rather than lost in it, and the
+    agent isn't told that its last answer was cut off."""
+    bigfiles(t, 8, 256)
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        pausedidle(t, h, sid)
+        r = h.call("compact", sid=sid)
+        t.check(r.get("ok") == 1, f"compact {r}")
+        pausedturn(h, sid)
+        t.check(not h.all("compact", sid), "held by the pause")
+        t.check(h.call("steer", sid=sid, text="and now?").get("ok") == 1, "steered")
+        t.check(ended(h, sid, 2)["why"] == "done" and len(h.all("compact", sid)) == 1,
+                "then compacted")
+        t.check(ended(h, sid, 3)["why"] == "done", "and the message's turn")
+        t.check(lastsaid(h, sid) == "Answer to: and now?", f"answered {lastsaid(h, sid)!r}")
+        t.check(not h.all("nudge", sid), f"nothing was cut off {h.all('nudge', sid)}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(conf=BIG, bound=30, alone=True)
+def compact_paused_message(t):
+    """Another session's message, sent while the pause holds the turn of a
+    compact, starts a turn after it, as after any other."""
+    bigfiles(t, 8, 256)
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        pausedidle(t, h, sid)
+        r = h.call("compact", sid=sid)
+        t.check(r.get("ok") == 1, f"compact {r}")
+        pausedturn(h, sid)
+        other = h.call("new", cwd=t.work, model=t.model2, endpoint="fake")["sid"]
+        h.send("prompt", sid=other, text=f"send to {sid}")
+        t.check(ended(h, other, 1)["why"] == "done", "sent")
+        t.check(h.call("continue", sid=sid).get("ok") == 1, "continued")
+        t.check(ended(h, sid, 2)["why"] == "done" and len(h.all("compact", sid)) == 1,
+                "then compacted")
+        t.check(ended(h, sid, 3)["why"] == "done", "and the message's turn")
+        t.check([e.get("via") for e in h.all("turn", sid)] == [None, "compact", "message"] and
+                lastsaid(h, sid) == "Answer to: the answer is 7",
+                f"turns {h.all('turn', sid)}, answered {lastsaid(h, sid)!r}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(conf=BIG, bound=30, alone=True)
+def compact_paused_notice(t):
+    """A plugin's notice that comes while the pause holds the turn of a
+    compact starts a turn after it too, which says what it is for."""
+    bigfiles(t, 8, 256)
+    plugin(t, "watch", "watch")
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        pausedidle(t, h, sid)
+        r = h.call("compact", sid=sid)
+        t.check(r.get("ok") == 1, f"compact {r}")
+        pausedturn(h, sid)
+        t.put("go.flag", "")
+        h.wait(lambda e: e.get("ev") == "job.out" and e.get("sid") == sid)
+        time.sleep(0.3)  # the plugin reads it, and tells the agent
+        t.check(h.call("continue", sid=sid).get("ok") == 1, "continued")
+        t.check(ended(h, sid, 3)["why"] == "done" and len(h.all("compact", sid)) == 1,
+                "compacted, then the notice's turn")
+        t.check([e.get("via") for e in h.all("turn", sid)] == [None, "compact", "plugin"] and
+                lastsaid(h, sid) == "Told: True",
+                f"turns {h.all('turn', sid)}, answered {lastsaid(h, sid)!r}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=20, alone=True)
+def pause_held_turn(t):
+    """A turn that a job's end starts while the session is paused waits
+    for the pause to end before its first request. The answer before it
+    was whole, so the agent isn't told then that it was cut off."""
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        pausedidle(t, h, sid)
+        t.put("go.flag", "")
+        pausedturn(h, sid)
+        t.check(h.call("continue", sid=sid).get("ok") == 1, "continued")
+        t.check(ended(h, sid, 2)["why"] == "done", "the job's turn")
+        t.check([e.get("via") for e in h.all("turn", sid)] == [None, "job"] and
+                lastsaid(h, sid) == "Answer to: Background job 1 ended",
+                f"turns {h.all('turn', sid)}, answered {lastsaid(h, sid)!r}")
+        t.check(not h.all("nudge", sid), f"nothing was cut off {h.all('nudge', sid)}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(conf=BIG, bound=30, alone=True)
+def compact_waiting(t):
+    """What waited for the user before a compact, here another session's
+    message that a Stop left, starts no turn after it: its turn tells it,
+    in the log for good, and the next prompt's answers it."""
+    bigfiles(t, 8, 256)
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        h.send("prompt", sid=sid, text="read them")
+        h.wait(lambda e: e.get("ev") == "tool.start" and e.get("sid") == sid and
+               e.get("name") == "shell")
+        other = h.call("new", cwd=t.work, model=t.model2, endpoint="fake")["sid"]
+        h.send("prompt", sid=other, text=f"send to {sid}")
+        t.check(ended(h, other, 1)["why"] == "done", "sent")
+        h.send("cancel", sid=sid)
+        t.check(ended(h, sid, 1)["why"] == "cancel", "stopped")
+        r = h.call("compact", sid=sid)
+        t.check(r.get("ok") == 1, f"compact {r}")
+        end = ended(h, sid, 2)
+        t.check(end["why"] == "done" and not end.get("resume") and
+                len(h.all("compact", sid)) == 1, f"compacted, and nothing more {end}")
+        t.check([e["kind"] for e in h.all("notice", sid)].count("message") == 1,
+                f"told {h.all('notice', sid)}")
+        h.send("prompt", sid=sid, text="and now?")
+        t.check(ended(h, sid, 3)["why"] == "done", "the next prompt's turn")
+        t.check([e.get("via") for e in h.all("turn", sid)] == [None, "compact", None] and
+                lastsaid(h, sid) == "Answer to: and now?, the answer is 7",
+                f"turns {h.all('turn', sid)}, answered {lastsaid(h, sid)!r}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
 @scenario(conf=BIG, bound=40, alone=True)
 def compact_soon(t):
     """compact, and again two reads later, where the newest messages kept
@@ -28816,6 +28968,35 @@ def plugin_summary_side(t):
         side = copied(sid, side=1)
         t.check(h.call("continue", sid=side).get("ok") == 1, "continued")
         stays(side, ["read them"])
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(conf=BIG, bound=30, alone=True)
+def plugin_summary_paused(t):
+    """A job that ends while the pause holds the turn of a plugin's
+    summary starts a turn after it, where the agent goes on with what the
+    user asked: the summary leaves that where it is."""
+    bigfiles(t, 8, 256)
+    plugin(t, "x", "testplug", mode="summarytitle")
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        pausedidle(t, h, sid)
+        renamed(t, h, sid, 0)
+        pausedturn(h, sid)
+        t.put("go.flag", "")
+        h.wait(lambda e: e.get("ev") == "job.end" and e.get("sid") == sid)
+        t.check(not h.all("compact", sid), "held by the pause")
+        t.check(h.call("continue", sid=sid).get("ok") == 1, "continued")
+        t.check(ended(h, sid, 2)["why"] == "done", "the summary's own turn")
+        rec, = h.all("compact", sid)
+        t.check(rec.get("kept") == [h.all("user", sid)[0]["seq"]], f"what stays {rec}")
+        t.check(ended(h, sid, 3)["why"] == "done", "the job's turn")
+        t.check([e.get("via") for e in h.all("turn", sid)] == [None, "compact", "job"] and
+                lastsaid(h, sid) == "Answer to: Background job 1 ended",
+                f"turns {h.all('turn', sid)}, answered {lastsaid(h, sid)!r}")
     finally:
         rc = h.close()
     t.check(rc == 0, f"headless exit {rc}")

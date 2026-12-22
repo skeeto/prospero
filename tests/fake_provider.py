@@ -6328,6 +6328,57 @@ def sc_compact_manual(model, n, req):
         yield from real_answer(model, req, "All files read.")
 
 
+def sc_compact_paused(model, n, req):
+    # Eight big reads, then a slow answer, paused as it streams; then an
+    # answer at once, to what is new
+    if n < 8:
+        yield from real_tool(model, req, n, "read", {"path": f"f{n}.txt"})
+    elif n == 8:
+        yield S.head()
+        for i in range(10):
+            yield from text(model, f"read{i} ")
+            yield S.sleep(0.1)
+        yield from real_finish(model, req)
+    else:
+        text_ = json.dumps(req["messages"])
+        news  = ("and now?", "the answer is 7", "Background job 1 ended")
+        yield from real_answer(model, req, "Answer to: " +
+                               ", ".join(x for x in news if x in text_))
+
+
+sc_compact_paused_message = sc_compact_paused
+
+
+def sc_compact_waiting(model, n, req):
+    # Eight big reads and a command that the test stops; then as
+    # compact_paused
+    if n == 8:
+        yield from real_tool(model, req, n, "shell", {"command": "sleep 60"})
+    else:
+        yield from sc_compact_paused(model, n, req)
+
+
+def sc_compact_paused_notice(model, n, req):
+    # Eight big reads, a job in the background that the plugin watches, a
+    # slow answer, and one to what the plugin told
+    if n < 8:
+        yield from real_tool(model, req, n, "read", {"path": f"f{n}.txt"})
+    elif n == 8:
+        cmd = "while [ ! -e go.flag ]; do sleep 0.05; done; echo ERROR; sleep 60"
+        yield from real_tools(model, req, n, [
+            ("shell", {"command": cmd, "background": True}),
+            ("watch", {"job": 1, "patterns": ["ERROR"]})])
+    elif n == 9:
+        yield S.head()
+        for i in range(10):
+            yield from text(model, f"read{i} ")
+            yield S.sleep(0.1)
+        yield from real_finish(model, req)
+    else:
+        told = "Notice from the plugin watch" in json.dumps(req["messages"][1:])
+        yield from real_answer(model, req, f"Told: {told}")
+
+
 def sc_plugin_summary_side(model, n, req):
     # "read them": four big reads, then a command that the test stops; in
     # a side chat, after those, also for "why?": two more, a checkpoint
@@ -6351,6 +6402,24 @@ def sc_plugin_summary_side_b(model, n, req):
         yield from real_tool(model, req, n, "send_message", {"to": to, "text": "the answer is 7"})
     else:
         yield from real_answer(model, req, "Sent.")
+
+
+sc_compact_paused_message_b = sc_compact_waiting_b = sc_plugin_summary_side_b
+
+
+def sc_pause_held_turn(model, n, req):
+    # As plugin_summary_paused, without the reads
+    yield from sc_plugin_summary_paused(model, n + 8, req)
+
+
+def sc_plugin_summary_paused(model, n, req):
+    # As compact_paused, with a command in the background until the test
+    # says
+    if n == 8:
+        cmd = "while [ ! -e go.flag ]; do sleep 0.05; done; echo built"
+        yield from real_tool(model, req, n, "shell", {"command": cmd, "background": True})
+    else:
+        yield from sc_compact_paused(model, n - (n > 8), req)
 
 
 def sc_compact_soon(model, n, req):

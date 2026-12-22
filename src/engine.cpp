@@ -2498,10 +2498,23 @@ static void userinput(Session *s)
     }
 }
 
+// Whether a notice of this kind may start a turn: news from outside the
+// session, where the others tell what changed of its own setting.
+static b32 noticewakes(Str kind)
+{
+    return kind=="job" || kind=="terminal" || kind=="plugin" ||
+           kind=="message" || kind=="task";
+}
+
 // Give the agent the notices queued since its last request, each a
 // message of its own and a durable record, so that a session opened
 // again sends the same history. The mode is looked at anew, as a
-// subagent's follows its parent's.
+// subagent's follows its parent's. A compaction's own turn asks the
+// agent nothing, so what came during it and starts a turn after it
+// (endturn) is left for that one.
+static i32  msgwake(Session *);
+static b32  taskwake(Session *);
+static b32  jobwake(Session *);
 static void planheed(Session *, Arena);
 static void shellheed(Session *, Arena);
 static void sandboxheed(Session *, Arena);
@@ -2517,8 +2530,14 @@ static void deliver(Session *s, Arena scratch)
     sandboxheed(s, scratch);
     termheed(s, scratch);
     grantheed(s, scratch);
+    b32 next = s->turncompact && (jobwake(s) || msgwake(s) || taskwake(s));
+    iz  left = 0;
     for (iz i = 0; i < s->notices.len; i++) {
         Notice *n = &s->notices[i];
+        if (next && n->queued>=s->turnfrom && noticewakes(n->kind)) {
+            s->notices[left++] = *n;
+            continue;
+        }
         Arena   a = scratch;
         iz      size = 256 + n->text.len;
         for (iz k = 0; k < n->grants.len; k++) {
@@ -2617,7 +2636,8 @@ static void deliver(Session *s, Arena scratch)
             s->grantsagain = 0;
         }
     }
-    s->notices = {};
+    s->notices.len = left;
+    s->wake        = s->wake && left;
 }
 
 
@@ -3728,8 +3748,13 @@ static void request(Session *s, Arena scratch)
 static void discover(Session *, Arena);
 
 // Take the steers waiting into the conversation, for the request at hand.
+// Not in a compaction's own turn, which answers nobody: sent while it was
+// held, as by a pause, they are the next prompt at its end (endturn).
 static void takesteers(Session *s, Arena scratch)
 {
+    if (s->turncompact) {
+        return;
+    }
     for (iz i = 0; i < s->steers.len; i++) {
         adduser(s, scratch, s->steers[i].text, "steer", s->steers[i].images,
                 s->steers[i].files, s->steers[i].sessions);
@@ -9718,6 +9743,13 @@ static i32 msgwake(Session *s)
     return s->readonly || s->e->quitting ? 0 : hop;
 }
 
+// Whether a job's end waits that may start a turn, or a terminal's
+// command's, or a plugin's notice (s->wake).
+static b32 jobwake(Session *s)
+{
+    return s->wake && s->notices.len && canresume(s);
+}
+
 // A job begun in this turn still runs, and its end may start the next:
 // the agent may end its turn to wait for it, and is not nudged on.
 static b32 jobwaiting(Session *s)
@@ -9734,11 +9766,10 @@ static b32 jobwaiting(Session *s)
 }
 
 // Start a turn to give the agent its notices, a session left idle: via
-// "job", or "terminal" for a terminal's command it waited for.
+// "job", "terminal" for a terminal's command it waited for, or "plugin".
 static void autoresume(Session *s, Arena scratch, Str via = "job")
 {
     s->resumed = push(&s->perm, s->resumed, os_ticks(s->e->os));
-    s->wake    = 0;
     beginturn(s, scratch, via);
 }
 
@@ -22761,7 +22792,9 @@ static b32 plugsummary(Session *s, Arena scratch)
     PlugCp ask = s->plugcp;
     s->plugcp  = {};
     iz     start = s->summary.len ? 1 : 0;
-    b32    going = !s->turncompact || goeson(s);  // not busy yet in a first step
+    // Not busy yet in a first step. What came during a compaction's own
+    // turn starts one after it (endturn)
+    b32    going = !s->turncompact || goeson(s) || jobwake(s) || msgwake(s) || taskwake(s);
     Given  g     = givencut(&scratch, s->history, start, ask.from, going,
                             s->rate, ask.summary);
     if (g.freed < COMPACT_MINUSER) {
@@ -23519,7 +23552,6 @@ static void prepare(Session *s, Arena scratch)
         return;  // its MCP servers are starting: mcpwake goes on
     }
     deliver(s, scratch);
-    s->wake = 0;
 
     s->steps++;
     s->retries = 0;
@@ -23661,6 +23693,7 @@ static void beginturn(Session *s, Arena scratch, Str via)
     s->msgsent   = 0;
     s->heldreport = {};  // a new turn reports anew (heldnudge)
     turnvia(s, via);
+    s->wake = 0;  // set again by what comes from here on
     s->turn++;
     {
         Arena a = scratch;
@@ -23782,8 +23815,7 @@ static void endturn(Session *s, Arena scratch, Str why, Str err)
     b32 input  = s->steers.len || s->queued.len;
     i32 mhop   = !input && why!="cancel" ? msgwake(s) : 0;
     b32 twake  = !input && why!="cancel" && taskwake(s);
-    b32 resume = mhop || twake ||
-                 (!input && !s->closed && s->wake && s->notices.len && canresume(s));
+    b32 resume = mhop || twake || (!input && jobwake(s));
     {
         Arena a = scratch;
         Buf   b(&a, 256 + err.len);
@@ -23841,10 +23873,12 @@ static void endturn(Session *s, Arena scratch, Str why, Str err)
     } else if (s->closed) {
         stopjobs(s, scratch, 0);  // started after the session closed
     } else if (resume) {
-        // For a terminal's command when no job's end is among them
-        Str via = "terminal";
+        // For a job's end, else a terminal's command's, else a plugin's
+        // notice: others wait too, as after a compaction's own turn
+        Str via = "plugin";
         for (iz i = 0; i < s->notices.len; i++) {
-            via = s->notices[i].kind!="terminal" ? Str("job") : via;
+            Str k = s->notices[i].queued>=s->turnfrom ? s->notices[i].kind : Str{};
+            via = k=="job" || (k=="terminal" && !(via=="job")) ? k : via;
         }
         autoresume(s, scratch, via);
     }
@@ -23988,10 +24022,13 @@ static b32 pausehold(Session *s)
 // cut short (a pause, Stop, a harness stopped): told to go on, as a
 // nudge, since a request cannot end with its own message (Anthropic
 // takes no prefill with reasoning). Uncounted: the user asked for it.
+// Not after an answer that ended its turn, the next held by a pause, nor
+// in a compaction's own turn, which has no such request.
 static void contnote(Session *s, Arena scratch)
 {
     iz n = s->history.len;
-    if (!n || s->history[n-1].role!=ROLE_ASSISTANT || s->asis) {
+    if (!n || s->history[n-1].role!=ROLE_ASSISTANT || s->history[n-1].ended ||
+            s->asis || s->turncompact) {
         return;
     }
     Str   text = "Your previous response was cut off before it finished. "
