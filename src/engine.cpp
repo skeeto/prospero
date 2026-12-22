@@ -991,6 +991,8 @@ struct Session {
     Prefill      pf;         // the prompt's processing
     // The turn
     i64          turn;
+    i64          turnfrom;   // the log's seq as it began: a notice queued
+                             // before starts no turn at its end (msgwake)
     i64          steps;
     i64          attempts;
     i32          retries;    // for the current step
@@ -9698,13 +9700,18 @@ static b32 canresume(Session *s)
 }
 
 // The hop of the messages waiting that may wake the session, the most
-// of them, or 0 if none may (see "Messages").
+// of them, or 0 if none may (see "Messages"). Of those only what came
+// during the turn starts another at its end. One from before waits for
+// the user's next prompt: a Stop or a rewind left it to that, or it began
+// this turn, which ended before the agent was told it, as when the user
+// refuses the endpoint, and the next would end so too, without end.
 static i32 msgwake(Session *s)
 {
     i32 hop = 0;
     for (iz i = 0; i < s->notices.len; i++) {
         Notice *n = &s->notices[i];
-        if (n->kind=="message" && n->hop<HOP_MAX && n->hop>hop) {
+        if (n->kind=="message" && n->queued>=s->turnfrom &&
+                n->hop<HOP_MAX && n->hop>hop) {
             hop = n->hop;
         }
     }
@@ -23669,6 +23676,7 @@ static void beginturn(Session *s, Arena scratch, Str via)
         ssend(s, &w);
         lastactput(s, a, w.ts);
     }
+    s->turnfrom = s->log.seq;
     owedturn(s, scratch, via);
     s->steps      = 0;
     s->attempts   = 0;
@@ -27330,11 +27338,13 @@ static void bgreport(Session *c, Arena scratch, Str why, Str err, Str wtline)
              spendall(c), webvouch(c, &p->perm, scratch, text), tail, bgwhy);
 }
 
-// Whether a subagent's report waits that may start a turn.
+// Whether a subagent's report waits that may start a turn, as a message
+// does (msgwake).
 static b32 taskwake(Session *s)
 {
     for (iz i = 0; i < s->notices.len; i++) {
-        if (s->notices[i].kind == "task") {
+        Notice *n = &s->notices[i];
+        if (n->kind=="task" && n->queued>=s->turnfrom) {
             return !s->readonly && !s->e->quitting;
         }
     }

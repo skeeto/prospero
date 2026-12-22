@@ -3840,6 +3840,20 @@ sc_approve_mcp = sc_mcp_http_auth
 sc_approve_endpoint = sc_plain
 
 
+def sc_approve_message(model, n, req):
+    yield from real_answer(model, req, f"Told: {'the answer is 7' in json.dumps(req['messages'])}")
+
+
+def sc_approve_message_b(model, n, req):
+    # Another session, which sends a message to each of two
+    if n == 0:
+        yield from real_tools(model, req, n, [
+            ("send_message", {"to": to, "text": "the answer is 7"})
+            for to in last_user_text(req).split()[-2:]])
+    else:
+        yield from real_answer(model, req, "Sent.")
+
+
 def sc_mcp_oauth(model, n, req):
     yield from mcp_steps(model, n, req, [
         ("mcp__web__echo", {"text": "one"}),

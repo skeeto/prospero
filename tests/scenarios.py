@@ -19611,6 +19611,37 @@ def approve_endpoint(t):
     t.check(rc == 0, f"headless exit {rc}")
 
 
+@scenario(bound=30)
+def approve_message(t):
+    """Another session's message to one whose endpoint waits for approval:
+    refused, by the user or as nobody is there to ask, it ends the turn
+    that the message started, and no other starts for it. The message
+    waits for the next prompt, whose turn asks again."""
+    webinclude(t, "team.ini", f"[endpoint team]\nurl = {t.epurl}\nkey = env:TEAM_KEY\n")
+    h = t.headless(env={"TEAM_KEY": "k3y"})
+    try:
+        a = h.call("new", cwd=t.work, model=t.model, endpoint="team", attended=1)["sid"]
+        b = h.call("new", cwd=t.work, model=t.model, endpoint="team")["sid"]
+        c = h.call("new", cwd=t.work, model=t.model2, endpoint="fake")["sid"]
+        h.send("prompt", sid=c, text=f"send to {a} {b}")
+        ask = nextask(h, a)
+        h.call("answer", sid=a, req=ask["req"], decision="deny")
+        t.check(ended(h, c, 1)["why"] == "done", "sent")
+        for sid, who in ((a, "the user"), (b, "nobody there")):
+            end = ended(h, sid, 1)
+            t.check(end["why"] == "error" and not end.get("resume"), f"{who}: {end}")
+        h.send("prompt", sid=a, text="go on")
+        ask = nextask(h, a, ask["seq"])
+        h.call("answer", sid=a, req=ask["req"], decision="allow")
+        t.check(ended(h, a, 2)["why"] == "done" and lastsaid(h, a) == "Told: True",
+                f"told with the next prompt: {lastsaid(h, a)!r}")
+        vias = [[e.get("via") for e in h.all("turn", x)] for x in (a, b)]
+        t.check(vias == [["message", None], ["message"]], f"turns {vias}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
 @scenario(bound=15)
 def mcp_http_timeout(t):
     """A call over HTTP past its timeout: its request given up, the
