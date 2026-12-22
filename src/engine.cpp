@@ -3806,7 +3806,12 @@ static void proceed(Session *s, Arena scratch)
         // Steers sent since the step began (prepare), during a
         // compaction, say, which can take many minutes: else this
         // request goes without them, and they wait for the next (#76)
-        takesteers(s, scratch);
+        if (s->steers.len) {
+            takesteers(s, scratch);
+            // With what came since, as another session's message: the
+            // user's turn takes it in, so it starts none after
+            deliver(s, scratch);
+        }
     }
     request(s, scratch);
 }
@@ -29837,6 +29842,7 @@ static void cmdopen(Engine *e, Arena scratch, i64 id, Json *j)
     }
     sendsnapshot(s, scratch);
     s->closed = 0;
+    s->forget = 0;  // closed with it just now, and not gone yet
 
     // With the unsent prompt kept (draft), unless the reply would then
     // be too long for the frontend's mailbox
@@ -30230,7 +30236,9 @@ static Slice<Notice> cutnotices(Arena *a, Arena scratch, Slice<Str> lines,
         n.lazy   = jsonget(j, "mcp_lazy")->type == JSON_STRING;
         n.urls   = geturls(a, jsonget(j, "urls"));
         n.queued = jsonint(jsonget(j, "queued"), 0);
-        if (kind == "message") {
+        if (kind == "plugin") {
+            n.from   = clone(a, jsonstr(jsonget(j, "plugin")));
+        } else if (kind == "message") {
             n.from   = clone(a, jsonstr(jsonget(j, "from")));
             n.ftitle = clone(a, jsonstr(jsonget(j, "from_title")));
             n.hop    = (i32)jsonint(jsonget(j, "hop"), 0);
@@ -30277,6 +30285,21 @@ static Session *reload(Engine *e, Arena scratch, Session *s,
     park(e, s);
     i64 first = 0;
     s = revive(e, scratch, sid, {}, {}, &first);
+    // Jobs' ends that the log doesn't have told (replayjobs) are among
+    // those kept already
+    iz n = 0;
+    for (iz i = 0; s && i<s->notices.len; i++) {
+        b32 dup = 0;
+        for (iz k = 0; k<keep.len && s->notices[i].kind=="job"; k++) {
+            dup |= keep[k].kind=="job" && keep[k].job==s->notices[i].job;
+        }
+        if (!dup) {
+            s->notices[n++] = s->notices[i];
+        }
+    }
+    if (s) {
+        s->notices.len = n;
+    }
     for (iz i = 0; s && i<keep.len; i++) {
         s->notices = push(&s->perm, s->notices, noticecopy(&s->perm, keep[i]));
     }

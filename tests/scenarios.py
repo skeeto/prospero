@@ -12966,6 +12966,103 @@ def pause_held_turn(t):
     t.check(rc == 0, f"headless exit {rc}")
 
 
+@scenario(conf={"_tools": {"auto_resume": 0}}, bound=30)
+def rewind_job_told(t):
+    """A job's end that waits for the next prompt is told in it once,
+    also after a rewind, and after the rewind's undo."""
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        for turn, text in ((1, "start it"), (2, "second")):
+            h.send("prompt", sid=sid, text=text)
+            t.check(ended(h, sid, turn)["why"] == "done", text)
+        t.put("go.flag", "")
+        h.wait(lambda e: e.get("ev") == "job.end" and e.get("sid") == sid)
+        for cmd, args in (("cut", {"turn": 2}), ("uncut", {})):
+            r = h.call(cmd, sid=sid, **args)
+            t.check(r.get("ok") == 1, f"{cmd} {r}")
+        h.send("prompt", sid=sid, text="third")
+        t.check(ended(h, sid, 3)["why"] == "done", "third")
+        told = json.dumps(t.requests()[-1]).count("Background job 1 ended")
+        t.check(told == 1, f"told {told} times")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=30)
+def rewind_plugin_name(t):
+    """A plugin's notice that a rewind gives back is still the plugin's."""
+    plugin(t, "x", "testplug", mode="notifymany")
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        h.send("prompt", sid=sid, text="first")
+        ended(h, sid, 1)
+        end = time.time() + 10
+        while "quiet notify returned -7" not in pluglog(t, "x") and time.time() < end:
+            time.sleep(0.02)
+        h.send("prompt", sid=sid, text="second")
+        ended(h, sid, 2)
+        t.check(h.call("cut", sid=sid, turn=2).get("ok") == 1, "rewound")
+        h.send("prompt", sid=sid, text="third")
+        ended(h, sid, 3)
+        names = [e.get("plugin") for e in h.all("notice", sid) if e.get("kind") == "plugin"]
+        t.check(names == ["x"]*16, f"told, and told again, as from {names}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=30, alone=True)
+def steer_listing(t):
+    """A steer sent while the turn waits for the model's listing takes
+    along the message that another session sent meanwhile."""
+    asked, go = threading.Event(), threading.Event()
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        other = h.call("new", cwd=t.work, model=t.model2, endpoint="fake")["sid"]
+        h.send("prompt", sid=other, text="hello")
+        ended(h, other, 1)
+        fake_provider.STATE.listhold = asked, go
+        h.send("prompt", sid=sid, text="begin")
+        t.check(asked.wait(10), "the listing asked for")
+        h.send("prompt", sid=other, text=f"send to {sid}")
+        t.check(ended(h, other, 2)["why"] == "done", "sent")
+        t.check(h.call("steer", sid=sid, text="STEERED").get("ok") == 1, "steered")
+        go.set()
+        end = ended(h, sid, 1)
+        t.check(end["why"] == "done" and not end.get("resume"), f"one turn {end}")
+        req = json.dumps(t.requests()[-1])
+        t.check("STEERED" in req and "the answer is 7" in req, f"both told {req[-600:]}")
+    finally:
+        fake_provider.STATE.listhold = None
+        go.set()
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=30)
+def close_open(t):
+    """A session closed with forget and opened again at once stays."""
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        h.send("prompt", sid=sid, text="first")
+        ended(h, sid, 1)
+        for i in range(5):
+            h.send("close", sid=sid, forget=1)
+            t.check(h.call("open", sid=sid).get("ok") == 1, "opened")
+            time.sleep(0.05)
+            r = h.call("prompt", sid=sid, text="again")
+            t.check(r.get("ok") == 1, f"prompt {r}")
+            t.check(ended(h, sid, i+2)["why"] == "done", "answered")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
 @scenario(conf=BIG, bound=30, alone=True)
 def compact_waiting(t):
     """What waited for the user before a compact, here another session's

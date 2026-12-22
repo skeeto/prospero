@@ -103,6 +103,7 @@ class State:
         self.redacted = set()  # Anthropic: redacted data given out
         self.caches = {}    # Anthropic: model -> {prefix hash: tokens}
         self.listings = []  # Anthropic: headers of /v1/models requests
+        self.listhold = None  # (asked, go): events, /v1/models waits for go
         self.silent = []    # what was asked of an endpoint that never answers
         self.web = []       # web tools: requests to /web/ and /searxng/
         self.encs = {}      # Responses: encrypted_content -> its reasoning
@@ -6395,6 +6396,18 @@ def sc_plugin_summary_side(model, n, req):
         yield from real_tool(model, req, n, "checkpoint", {"summary": "SIDE-SUMMARY"})
 
 
+def sc_rewind_job_told(model, n, req):
+    # A job in the background until the test says, then answers
+    if n == 0:
+        cmd = "while [ ! -e go.flag ]; do sleep 0.05; done; echo built"
+        yield from real_tool(model, req, n, "shell", {"command": cmd, "background": True})
+    else:
+        yield from real_answer(model, req, f"Answer {n}.")
+
+
+sc_rewind_plugin_name = sc_steer_listing = sc_close_open = sc_plain
+
+
 def sc_plugin_summary_side_b(model, n, req):
     # Another session, which sends the one its prompt names a message
     if n == 0:
@@ -6405,6 +6418,14 @@ def sc_plugin_summary_side_b(model, n, req):
 
 
 sc_compact_paused_message_b = sc_compact_waiting_b = sc_plugin_summary_side_b
+
+
+def sc_steer_listing_b(model, n, req):
+    # Answers once, for its listing, then sends a message as asked
+    if n == 0:
+        yield from real_answer(model, req, "Ready.")
+    else:
+        yield from sc_plugin_summary_side_b(model, n-1, req)
 
 
 def sc_pause_held_turn(model, n, req):
@@ -8630,6 +8651,10 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self.send_json(200, an_models())
         elif path in ("/v1/models", "/models"):
+            hold = STATE.listhold
+            if hold:
+                hold[0].set()
+                hold[1].wait(20)
             self.send_json(200, models())
         elif path == "/props" and prefix.endswith("-flaky") and \
                 not STATE.probed(prefix):
