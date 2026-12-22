@@ -1208,10 +1208,12 @@ static void test_chartdata(Test *t)
         Str jsonrows = R"({"data": {"url": "d.json"}, "mark": "point",
             "encoding": {"x": {"field": "data"}}})";
         Str closed = concat(&a, finish(&json), "]");
-        ok = chartloaded(&a, jsonrows, closed, (iz)1<<26);
+        Str past   = concat(&a, cuttail(closed, 1), ",1]");
+        Arena tmp  = a;  // given back in between, as it takes 64 MiB
+        ok = chartloaded(&tmp, jsonrows, closed, (iz)1<<26);
         expect(t, "json rows at the limit", takehead(ok, 12), "100000 rows ");
-        Str past = concat(&a, cuttail(closed, 1), ",1]");
-        expect(t, "json rows past the limit", chartloaded(&a, jsonrows, past, (iz)1<<26),
+        tmp = a;
+        expect(t, "json rows past the limit", chartloaded(&tmp, jsonrows, past, (iz)1<<26),
                "too much data");
     }
 
