@@ -19,7 +19,13 @@ after the checks pass, so nothing is ever undone:
 4. vm.py's preflight: if the VM is unavailable, exit 75, nothing changed.
 5. The Mac build in this checkout's build/, with no warnings, then
    ctest -j16 beside "vm.py --default --tracked" (--serial: one after
-   the other).
+   the other). From the start, beside all of that, the i686 unit tests,
+   as the XP engine is built: prospero_test cross-built in build-i686/
+   (Release, mingw-w64), with no warnings, then run on a Windows host:
+   biron.local, or where that is unreachable the ARM64 VM, whose x87
+   rounds to 64 bits, not 80, so that it misses some rounding failures.
+   With neither reachable the build still counts, the tests are skipped,
+   and the last lines say so.
 6. Passed: git push origin HEAD:master, never forced, then the local
    master fast-forwards, in whichever worktree has it checked out. If it
    can't (it diverged, or local changes are in the way), it says so and
@@ -88,11 +94,15 @@ def take(path, holder):
 
 def stream(cmd, cwd, log, prefix=None, env=None):
     """Run cmd, its output to log (and, with prefix, here). Returns its
-    exit status; a Popen kept in PROCS so a signal can end it."""
+    exit status; a Popen kept in PROCS so a signal can end it. Once
+    ending, it starts nothing."""
     with open(log, "w") as f:
-        p = subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                             stderr=subprocess.STDOUT, text=True, errors="replace", env=env)
-        PROCS.append(p)
+        with LOCK:
+            if ENDING.is_set():
+                return 130
+            p = subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                 stderr=subprocess.STDOUT, text=True, errors="replace", env=env)
+            PROCS.append(p)
         for line in p.stdout:
             f.write(line)
             f.flush()
@@ -103,6 +113,37 @@ def stream(cmd, cwd, log, prefix=None, env=None):
 
 
 PROCS = []
+LOCK = threading.Lock()
+ENDING = threading.Event()
+
+# Where the i686 unit tests run, in order of preference: the ssh host, the
+# command around the .exe in its shell (cmd.exe on biron, w64devkit's sh
+# on the VM), the path separator there, and what a pass there leaves out.
+# busybox's timeout ends a hung test on the host itself: its default signal
+# leaves a 32-bit program running.
+I686_HOSTS = [
+    ("biron.local", "w64devkit\\bin\\busybox.exe timeout -s KILL {s} {exe}", "\\", None),
+    ("192.168.64.6", "busybox timeout -s KILL {s} {exe}", "/",
+     "its x87 rounds to 64 bits, not 80: some rounding failures don't show there"),
+]
+I686_TIMEOUT = 300  # it takes about 25 s
+SSH = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
+       "-o", "ServerAliveInterval=10", "-o", "ServerAliveCountMax=3"]
+
+
+def buildproblems(who, rc, log):
+    """What went wrong in a build, for the report: errors, warnings"""
+    with open(log, errors="replace") as f:
+        lines = f.read().splitlines()
+    warnings = [l for l in lines if "warning:" in l and "_deps/" not in l]
+    problems = []
+    if rc:
+        errs = [l for l in lines if "error:" in l][:20] or lines[-20:]
+        problems.append(f"{who}: the build failed ({log}):\n  " + "\n  ".join(errs))
+    if warnings:
+        problems.append(f"{who}: {len(warnings)} build warnings ({log}):\n  "
+                        + "\n  ".join(warnings[:20]))
+    return problems
 
 
 def macbuild(top, logdir):
@@ -115,19 +156,102 @@ def macbuild(top, logdir):
     log = os.path.join(logdir, "build.log")
     t0 = time.monotonic()
     rc = stream(["cmake", "--build", "build", "-j", str(os.cpu_count() or 8)], top, log)
-    with open(log, errors="replace") as f:
-        lines = f.read().splitlines()
-    warnings = [l for l in lines if "warning:" in l and "_deps/" not in l]
-    problems = []
-    if rc:
-        errs = [l for l in lines if "error:" in l][:20] or lines[-20:]
-        problems.append(f"mac: the build failed ({log}):\n  " + "\n  ".join(errs))
-    if warnings:
-        problems.append(f"mac: {len(warnings)} build warnings ({log}):\n  "
-                        + "\n  ".join(warnings[:20]))
+    problems = buildproblems("mac", rc, log)
     if not problems:
         say(f"mac: built in {time.monotonic() - t0:.0f} s, no warnings")
     return problems
+
+
+def i686build(top, logdir):
+    """Cross-build the i686 prospero_test. Returns its problems."""
+    log = os.path.join(logdir, "i686-configure.log")
+    if stream(["cmake", "-B", "build-i686",
+               "-DCMAKE_TOOLCHAIN_FILE=cmake/Toolchain-Mingw32.cmake",
+               "-DPROSPERO_CROSS_TESTS=ON", "-DCMAKE_BUILD_TYPE=Release"], top, log):
+        return ["i686: configuring failed (it needs mingw-w64): " + log]
+    # The test is one source file, and a warning shows only when it is
+    # compiled: always anew, so that an earlier landing's still counts
+    exe = os.path.join(top, "build-i686", "prospero_test.exe")
+    obj = os.path.join(top, "build-i686", "CMakeFiles", "prospero_test.dir", "src",
+                       "main_test.cpp.obj")
+    for path in (exe, obj):
+        if os.path.exists(path):
+            os.remove(path)
+    log = os.path.join(logdir, "i686-build.log")
+    t0 = time.monotonic()
+    rc = stream(["cmake", "--build", "build-i686", "--target", "prospero_test",
+                 "-j", str(os.cpu_count() or 8)], top, log)
+    problems = buildproblems("i686", rc, log)
+    if not problems:
+        say(f"i686: built in {time.monotonic() - t0:.0f} s, no warnings")
+    return problems
+
+
+def i686run(exe, logdir, report, notes):
+    """Run the i686 prospero_test on the first of I686_HOSTS that can. A
+    host that can't be reached, or is lost midway, is passed over; a
+    failure on one that ran it is final."""
+    name = f"prospero-land-{os.getpid()}-{os.path.basename(logdir)}.exe"
+    missed = []
+    for host, command, sep, lacks in I686_HOSTS:
+        log = os.path.join(logdir, f"i686-{host}.log")
+        remote = "AppData/Local/Temp/" + name
+        rc = stream(["scp", *SSH, exe, f"{host}:{remote}"], logdir, log)
+        if ENDING.is_set():
+            return
+        if rc:
+            with open(log, errors="replace") as f:
+                why = (f.read().strip().splitlines() or [f"scp: exit {rc}"])[0]
+            say(f"i686: {host} can't run the tests: {why}")
+            missed.append(f"{host}: {why}")
+            continue
+        path = remote.replace("/", sep)
+        t0 = time.monotonic()
+        rc = stream(["ssh", *SSH, host, command.format(s=I686_TIMEOUT, exe=path)], logdir, log)
+        dt = time.monotonic() - t0
+        if ENDING.is_set():
+            return
+        for _ in range(3):  # Windows may hold a program that just ended
+            if not stream(["ssh", *SSH, host, ("del " if sep == "\\" else "rm -f ") + path],
+                          logdir, os.path.join(logdir, f"i686-{host}-rm.log")):
+                break
+            time.sleep(1)
+        with open(log, errors="replace") as f:
+            lines = f.read().splitlines()
+        # Windows' exit codes lose their high bits on the way here, so a
+        # pass is the summary too
+        m = next((m for l in reversed(lines)
+                  if (m := re.fullmatch(r"(\d+) tests, (\d+) failed", l.strip()))), None)
+        if rc == 255 and not m:
+            why = f"the connection was lost after {dt:.0f} s"
+            say(f"i686: {host}: {why}")
+            missed.append(f"{host}: {why}")
+            continue
+        if rc == 0 and m and int(m[1]) and not int(m[2]):
+            notes.append(f"i686: {m[1]} unit tests passed on {host} in {dt:.0f} s"
+                         + (f" ({'; '.join(missed)}; {lacks})" if lacks else ""))
+            say(notes[-1])
+            return
+        what = (f"timed out after {I686_TIMEOUT} s" if rc in (124, 137) and not m
+                else m[0] if m else "ended without a summary")
+        say(f"i686: the unit tests failed on {host}: {what}, exit {rc} ({log})")
+        report.append(f"i686: the unit tests failed on {host}: {what}, exit {rc} ({log}):\n  "
+                      + "\n  ".join(lines[-30:]))
+        return
+    notes.append("i686: UNIT TESTS SKIPPED, no Windows host ran them, only the build was "
+                 "checked:\n  " + "\n  ".join(missed))
+    say(notes[-1])
+
+
+def i686check(top, logdir, report, notes):
+    problems = i686build(top, logdir)
+    if ENDING.is_set():
+        return
+    if problems:
+        say(problems[0].splitlines()[0])
+        report += problems
+        return
+    i686run(os.path.join(top, "build-i686", "prospero_test.exe"), logdir, report, notes)
 
 
 def ctest(top, logdir, report):
@@ -232,6 +356,8 @@ def main():
     os.makedirs(base, exist_ok=True)
     logdir = tempfile.mkdtemp(prefix=time.strftime("%Y%m%d-%H%M%S-"), dir=base)
     report = []
+    i686report = []
+    notes = []
     t0 = time.monotonic()
     try:
         if args.checks:
@@ -253,6 +379,9 @@ def main():
             if rc:
                 say(f"land.py: vm.py --preflight failed, exit {rc}; nothing changed")
                 return 1
+            i686 = threading.Thread(target=i686check, args=(top, logdir, i686report, notes),
+                                    daemon=True)  # a failed Mac build does not wait for it
+            i686.start()
             report += macbuild(top, logdir)
             if not report:
                 vmrc = [None]
@@ -265,10 +394,14 @@ def main():
                     t.start()
                     ctest(top, logdir, report)
                     t.join()
-                if vmrc[0] == 75 and len(report) == 1:
+                i686.join()
+                if vmrc[0] == 75 and len(report) == 1 and not i686report:
                     say("land.py: the VM became unavailable; nothing changed")
                     return 75
+            report += i686report
     finally:
+        with LOCK:
+            ENDING.set()
         for p in PROCS:
             if p.poll() is None:  # our own child, unreaped: still its pid
                 p.terminate()
@@ -284,6 +417,8 @@ def main():
             say(item)
         return 1
     say(f"land.py: the checks passed in {dt:.0f} s")
+    for note in notes:
+        say(note)
     r = git(top, "push", "-q", "origin", f"{head}:refs/heads/master", check=False)
     if r.returncode:
         say("land.py: the push was refused, origin/master unchanged by this landing "

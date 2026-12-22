@@ -65,6 +65,20 @@ against what XP exports (CTest runs it in those builds). The scenario
 `desktop_xp`, run by name with `--xp` and `PROSPERO_TEST_XP_DESKTOP=1`,
 drives Notepad on XP's desktop with the real helper. Each script's header says how to run it.
 
+The unit tests also run as 32-bit x86 code, as the Windows XP engine is
+built, where memory is short and the x87 rounds differently. They
+cross-build with mingw-w64, and the program runs on any Windows machine:
+
+    $ cmake -B build-i686 -DCMAKE_TOOLCHAIN_FILE=cmake/Toolchain-Mingw32.cmake -DPROSPERO_CROSS_TESTS=ON
+    $ cmake --build build-i686 --target prospero_test
+
+`tests/land.py`, the check before anything lands on master, does this
+beside the suites here and the GUI checklists on Linux. A warning or a
+failed test stops the landing. Where neither of its Windows hosts can be
+reached, it skips the run, not the build, and says so at the end.
+Prefer a real x86 processor: Windows on ARM emulates the x87 with 64
+bits rather than 80, which hides some rounding failures.
+
 `tools/showcase.py` makes the state behind the README's screenshot: a
 small C project and four sessions, with subagents, a plan, a todo list
 and images, recorded against the fake provider. It then opens the GUI
