@@ -1132,7 +1132,10 @@ one WebAssembly instruction (10 by default, ten times that to
 initialize); `timeout` is how many seconds a call into it may take
 (10, and ten times that to initialize), and `tool_timeout` how many a
 call of one of its tools may (120); `memory` is how many megabytes of
-memory it may grow to (256).
+memory it may grow to (256). A 32-bit build, as the Windows XP one,
+sets all of that aside at once, and again for a tool call that runs,
+out of the 2 GB it has for everything, so there it is 64 by default,
+and 512 at most.
 
 A plugin has a folder of its own, `plugins/data/NAME` in the state
 directory, where it may read and write; its paths are relative to it.

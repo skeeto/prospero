@@ -162,7 +162,7 @@ static Plugin *ptload(Os *os, Arena scratch, Str wasm, Str config, i64 fuel = 10
     c.logpath = "/p/x.log";
     c.fuel    = fuel;
     c.timeout = 10*PLUG_TICKS;
-    c.memory  = (i64)256 << 20;
+    c.memory  = PLUG_MEMORY;
     c.enabled = 1;
     plugconfigure(p, scratch, &c);
     plugload(p, scratch);
@@ -290,7 +290,7 @@ static Plugin *pttool(Os *os, Arena *a, Arena scratch, PlugNet *net, Str mode, S
     c.fuel         = 10000000;
     c.timeout      = 10*PLUG_TICKS;
     c.tooltimeout  = 120*PLUG_TICKS;
-    c.memory       = (i64)256 << 20;
+    c.memory       = PLUG_MEMORY;
     c.enabled      = 1;
     c.hosts        = {hosts, 2, 2};
     c.secretnames  = {names, 1, 1};
@@ -368,7 +368,7 @@ static Plugin *ptgift(Os *os, Arena scratch, Str wasm, Str config, b32 judge)
     c.fuel        = 10000000;
     c.timeout     = 10*PLUG_TICKS;
     c.tooltimeout = 120*PLUG_TICKS;
-    c.memory      = (i64)256 << 20;
+    c.memory      = PLUG_MEMORY;
     c.enabled     = 1;
     c.sha         = cfgsha256(&scratch, wasm);
     c.from        = "box";
@@ -508,7 +508,7 @@ static void testplugrelay(Test *t)
         c.fuel         = 10000000;
         c.timeout      = 10*PLUG_TICKS;
         c.tooltimeout  = 120*PLUG_TICKS;
-        c.memory       = (i64)256 << 20;
+        c.memory       = PLUG_MEMORY;
         c.enabled      = 1;
         c.hosts        = {hosts, 1, 1};
         c.secretnames  = {names, 1, 1};
@@ -590,7 +590,11 @@ static void testplugtools(Test *t)
         plugsubmit(p, PJ_TOOL, pttoolin(a, "tt_echo", "{}"), 0, "s1", 2);
         ptrunnet(p, x, &seen, &net);
         expect(t, "tool.reused", istr(a, ptcount(p, "testtool: initialized as worker")), "1");
-        expect(t, "tool.second", istr(a, p->slots[2].inst!=0), "0");
+        i32 workers = 0;
+        for (i32 i = 1; i < PLUG_SLOTS; i++) {
+            workers += p->slots[i].inst != 0;
+        }
+        expect(t, "tool.one", istr(a, workers), "1");
 
         plugsubmit(p, PJ_TOOL, pttoolin(a, "tt_fail", "{}"), 0, "s1", 3);
         ptrunnet(p, x, &seen, &net);
@@ -2149,6 +2153,193 @@ static b32 ptreserved(Region *r)
     return 0;
 }
 
+// The address space reserved now, in MiB, rounded up.
+static i64 ptspace()
+{
+    i64 n = 0;
+    for (Region *e = regions.head; e; e = e->next) {
+        n += e->cap;
+    }
+    return (n + (1<<20)-1) >> 20;
+}
+
+// The address space plugins take, which a 32-bit engine has 2 GiB of for
+// everything, and what doesn't fit, which fails a call at most: none of
+// it may end the engine.
+static void testplugroom(Test *t)
+{
+    Arena  perm = t->perm;  // none of it kept past these tests
+    Arena *a    = &perm;
+    Arena  x    = carve(a, 8<<20);
+
+    // One that's off takes its own arena, one loaded an instance as well,
+    // and one more for a worker, each its memory and its work region
+    {
+        Os     *os   = newos(a, 1<<20);
+        i64     was  = ptspace();
+        i64     each = (PLUG_WORK + PLUG_MEMORY) >> 20;
+        PlugNet net  = {};
+        Plugin *p    = plugnew(os, "x");
+        expect(t, "room.off", istr(a, ptspace() - was), istr(a, PLUG_PERM>>20));
+        plugfree(p);
+        expect(t, "room.freed", istr(a, ptspace() - was), "0");
+        p = pttool(os, a, x, &net, "", "t");
+        PtSeen seen = {a};
+        ptrunnet(p, x, &seen, &net);
+        i64 one = ptspace() - was;
+        plugsubmit(p, PJ_TOOL, pttoolin(a, "tt_echo", "{}"), 0, "s1", 1);
+        ptrunnet(p, x, &seen, &net);
+        i64 two = ptspace() - was;
+        i64 min = (PLUG_PERM>>20) + each;
+        expect(t, "room.one", istr(a, one>=min && one<min+8), "1");
+        expect(t, "room.worker", istr(a, two>=one+each && two<one+each+4), "1");
+        expect(t, "room.narrow", istr(a, sizeof(void *)==8 || two<=256), "1");
+        plugunload(p, x, ptdone, &seen);
+        expect(t, "room.unloaded", istr(a, ptspace() - was), istr(a, PLUG_PERM>>20));
+
+        // Calls waiting or running as it goes, each in a region
+        p->state = PLUGIN_ON;
+        plugsubmit(p, PJ_JUDGE, ptjudge(a, "shell", "{}", "/w"), 0, "s1", 2);
+        plugsubmit(p, PJ_TOOL, pttoolin(a, "tt_echo", "{}"), 0, "s1", 3);
+        plugfree(p);
+        expect(t, "room.waiting", istr(a, ptspace() - was), "0");
+    }
+
+    // Why a call isn't taken
+    {
+        Os     *os   = newos(a, 1<<20);
+        PlugNet net  = {};
+        Plugin *p    = pttool(os, a, x, &net, "", "t");
+        Str     huge = {(u8 *)a->beg, PLUG_WORK/2 + 1};  // never read
+        i32     took = 0;
+        expect(t, "refuse.input", plugsubmit(p, PJ_TOOL, huge, 0, "s1", 1),
+               "can't take a call with this much input");
+        os->failreserve = 1;
+        expect(t, "refuse.memory", plugsubmit(p, PJ_JUDGE, "{}", 0, "s1", 1),
+               "has no memory left for another call");
+        os->failreserve = 0;
+        for (; took<2*PLUG_JOBSMAX && !plugsubmit(p, PJ_JUDGE, "{}", 0, "s1", 1).len; took++) {}
+        expect(t, "refuse.many", istr(a, took), istr(a, PLUG_JOBSMAX));
+        expect(t, "refuse.many.why", plugsubmit(p, PJ_JUDGE, "{}", 0, "s1", 1),
+               "has too many calls waiting");
+        plugfree(p);
+    }
+
+    // No room for a worker, or for its memory: its call fails, saying so,
+    // and the next, with room again, is answered
+    {
+        Os     *os   = newos(a, 1<<20);
+        PlugNet net  = {};
+        Plugin *p    = pttool(os, a, x, &net, "", "t");
+        PtSeen  seen = {a};
+        ptrunnet(p, x, &seen, &net);
+        Str echo   = pttoolin(a, "tt_echo", "{}");
+        Str want[] = {
+            "a worker failed to start: there isn't the memory for an instance",
+            "a worker failed to start: there isn't the memory for an instance",
+            concat(a, concat(a, "a worker's start function failed: Prospero has no room left "
+                                "for a memory that may grow to ", istr(a, PLUG_MEMORY>>20)),
+                   " MB ([plugin] memory)"),
+        };
+        for (i32 i = 0; i < countof(want); i++) {
+            seen = {a};
+            plugsubmit(p, PJ_TOOL, echo, 0, "s1", 1);
+            os->failreserve = 1;
+            os->reserves    = i;
+            ptrunnet(p, x, &seen, &net);
+            os->failreserve = 0;
+            expect(t, "noroom.why", seen.why, want[i]);
+            expect(t, "noroom.on", istr(a, p->state), istr(a, PLUGIN_ON));
+        }
+        seen = {a};
+        plugsubmit(p, PJ_TOOL, echo, 0, "s1", 2);
+        ptrunnet(p, x, &seen, &net);
+        expect(t, "noroom.after", seen.reply, "tt_echo worker: {}");
+
+        // Nor for a new module or settings: it goes on with those it has
+        PlugConf c = p->conf;
+        os->failreserve = 1;
+        plugtry(p, x, &c);
+        os->failreserve = 0;
+        expect(t, "notry.problem", p->problem,
+               "there isn't the memory to load its new module or settings; still running "
+               "the previous ones");
+        expect(t, "notry.succ", istr(a, plugsuccdue(p)), "-1");
+        seen = {a};
+        plugsubmit(p, PJ_TOOL, echo, 0, "s1", 3);
+        ptrunnet(p, x, &seen, &net);
+        expect(t, "notry.on", seen.reply, "tt_echo worker: {}");
+        plugfree(p);
+    }
+
+    // A reply's body set again and again, each longer: one buffer, as
+    // together they are more than a work region holds
+    {
+        Os     *os   = newos(a, 1<<20);
+        PlugNet net  = {};
+        Plugin *p    = pttool(os, a, x, &net, "", "t");
+        PtSeen  seen = {a};
+        i64     n    = PLUG_WORK >> 23;
+        Str     args = concat(a, concat(a, "{\"n\":", istr(a, n)),
+                              concat(a, concat(a, ",\"step\":", istr(a, PLUG_BODYMAX/n)), "}"));
+        p->conf.fuel = 1000000000;
+        plugsubmit(p, PJ_TOOL, pttoolin(a, "tt_body", args), 0, "s1", 1);
+        ptrunnet(p, x, &seen, &net);
+        expect(t, "body.reply", seen.reply, "tt_body: 0");
+        expect(t, "body.len", istr(a, seen.body.len), istr(a, PLUG_BODYMAX/n*n));
+        plugfree(p);
+    }
+
+    // What an import is asked for that the work region hasn't room for:
+    // a body, a request, and a field of the input
+    {
+        Os     *os   = newos(a, 1<<20);
+        PlugNet net  = {};
+        Plugin *p    = pttool(os, a, x, &net, "", "t");
+        PtSeen  seen = {a};
+        p->slots[1].workregion = os_reserve(os, 2<<20);
+        plugsubmit(p, PJ_TOOL, pttoolin(a, "tt_body", "{\"n\":2,\"step\":1500000}"), 0, "s1", 1);
+        ptrunnet(p, x, &seen, &net);
+        expect(t, "small.body", concat(a, concat(a, seen.reply, "|"), istr(a, seen.body.len)),
+               concat(a, concat(a, "tt_body: ", istr(a, PLUG_ELIMIT)), "|1500000"));
+        seen = {a};
+        plugsubmit(p, PJ_TOOL, pttoolin(a, "tt_fetch", "{\"url\":\"https://api.example.com/\"}"),
+                   0, "s1", 2);
+        ptrunnet(p, x, &seen, &net);
+        expect(t, "small.http", seen.reply, concat(a, "error ", istr(a, PLUG_ELIMIT)));
+        expect(t, "small.http.logged", ptlogged(a, p, "http_open refused a request: this machine "
+               "hasn't the memory for one so large"), "1");
+
+        // Escaped, so decoded: 700 KB of it, given twice (args and input)
+        Buf b(a, 1<<20);
+        print(&b, "{\"text\":\"");
+        for (i32 i = 0; i < 350000; i++) {
+            print(&b, "\\n");
+        }
+        print(&b, "\"}");
+        seen = {a};
+        plugsubmit(p, PJ_TOOL, pttoolin(a, "tt_echo", finish(&b)), 0, "s1", 3);
+        ptrunnet(p, x, &seen, &net);
+        expect(t, "small.json", seen.reply, "tt_echo worker: ");
+        expect(t, "small.on", istr(a, p->slots[1].inst!=0), "1");
+        plugfree(p);
+
+        // A request that has room until its secret is put in
+        Str token = {alloc<u8>(a, 200000), 200000};
+        for (iz i = 0; i < token.len; i++) {
+            token[i] = 'k';
+        }
+        p = pttool(os, a, x, &net, "", token);
+        p->slots[1].workregion = os_reserve(os, 4<<20);
+        Str args = "{\"url\":\"https://api.example.com/\",\"header\":\"{{token}}\"}";
+        expect(t, "small.secret", ptfetch(p, a, x, &net, args, 4),
+               concat(a, "error ", istr(a, PLUG_ELIMIT)));
+        expect(t, "small.secret.logged", ptlogged(a, p, "http_open refused a request that is "
+               "too large with its secrets"), "1");
+        plugfree(p);
+    }
+}
+
 // A Wasm GC plugin (tests/plugins/gcbytes.wat), whose imports take its
 // bytes as GC arrays of mutable i8, beside an i32 where it has one; its
 // heap in a reservation of its own, committed as it grows, which a
@@ -2162,6 +2353,7 @@ static void testgcplug(Test *t)
     PlugNet  net = {};
     Plugin  *p   = pttool(os, a, x, &net, "", "t", {pt_gcbytes, countof(pt_gcbytes)});
     PtSeen   seen = {a};
+    p->conf.memory = 256 << 20;  // gc.heap fills 64 MiB of it
     expect(t, "gc.loaded", p->problem, "");
     expect(t, "gc.typed", istr(a, p->typed), "1");
     expect(t, "gc.region", istr(a, p->storebytes < 4<<20), "1");  // no heap
@@ -2610,11 +2802,13 @@ static void test_plugin(Test *t)
     pttoolmod  = {pt_testtool, countof(pt_testtool)};
     ptagentmod = {pt_testagent, countof(pt_testagent)};
     testplugpass(t);
+    testplugroom(t);
     i32 failed = t->failed;
     ptplug     = {pt_testplug64, countof(pt_testplug64)};
     pttoolmod  = {pt_testtool64, countof(pt_testtool64)};
     ptagentmod = {pt_testagent64, countof(pt_testagent64)};
     testplugpass(t);
+    testplugroom(t);
     if (t->failed > failed) {
         fprintf(stderr, "(those plugin tests failed with wasm64's modules)\n");
     }

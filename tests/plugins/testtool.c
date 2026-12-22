@@ -7,6 +7,9 @@
 //               body read to its end in reads of 1000 bytes, args.keep
 //               bytes of it at most (64 KiB); or "error N" for an
 //               import's error N
+//     tt_body   replies with a body args.n times, each args.step bytes
+//               longer than the last, until one fails, replying
+//               "tt_body: N" for what the last returned
 //     tt_wait   waits args.ms, replying "waited: N", what sleep returned
 //     tt_fail   returns 1, replying "tt_fail failed, as asked"
 //     tt_trap   traps
@@ -187,6 +190,23 @@ static int fetch(void)
     return 0;
 }
 
+// tt_body: its bodies, from zeros past the module's own memory.
+static int bodies(void)
+{
+    char      num[24];
+    long long n     = number(num, raw(prospero_lit("/input/n"), num, (int)sizeof(num)));
+    long long step  = number(num, raw(prospero_lit("/input/step"), num, (int)sizeof(num)));
+    long long pages = (n*step + 65535) >> 16;
+    char     *zeros = (char *)(__builtin_wasm_memory_grow(0, (unsigned long)pages) << 16);
+    int       r     = 0;
+    for (long long i = 1; i<=n && !r; i++) {
+        r = prospero_reply_body(zeros, (int)(i*step));
+    }
+    int at = put(out, 0, "tt_body: ", 9);
+    prospero_reply(out, putint(out, at, r));
+    return 0;
+}
+
 // dot.png, a 40 by 30 gradient, as tests/gui.py's pngfixture makes it
 static unsigned char dotpng[] = {
     137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82,0,0,0,40,0,0,0,30,8,2,0,0,0,
@@ -364,6 +384,8 @@ int prospero_tool(int len)
         return 0;
     } else if (equal(name, nl, "tt_fetch")) {
         return fetch();
+    } else if (equal(name, nl, "tt_body")) {
+        return bodies();
     } else if (equal(name, nl, "tt_wait")) {
         char num[24];
         int  ml = raw(prospero_lit("/input/ms"), num, (int)sizeof(num));

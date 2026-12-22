@@ -127,6 +127,16 @@ enum : i64 {
     PLUG_SECRETS   = 32,        // secret settings, at most
     PLUG_GIFTMAX   = 8 << 20,   // a delivered module's bytes, as a relayed
                                 // response holds them (RELAY_HOLD)
+
+    // Address space, of which a 32-bit process has little: Windows XP
+    // gives it 2 GiB, for its sessions too (96 MiB each) and in pieces.
+    // There a plugin takes about 130 MiB, and 115 more while a worker
+    // runs, or each half as much again with a GC heap; one turned off
+    // takes PLUG_PERM alone.
+    PLUG_PERM      = (sizeof(void *)==8 ? 64 : 16) << 20,    // its own arena
+    PLUG_WORK      = (sizeof(void *)==8 ? 1024 : 48) << 20,  // an instance's (work)
+    PLUG_MEMORY    = (sizeof(void *)==8 ? 256 : 64) << 20,   // [plugin] memory unset,
+    PLUG_MEMORYMAX = (i64)(sizeof(void *)==8 ? 4096 : 512) << 20,  // and at most
 };
 
 // Configuration, as the engine reads it from [plugin NAME].
@@ -184,7 +194,7 @@ struct PlugJob {
     Str      body;      // the submitter's, kept until the job ends or is forgotten
     Str      who;
     i64      serial;
-    Region  *region;    // a tool call's own, which it lives in
+    Region  *region;    // its own, which it lives in
 };
 
 struct PlugResult {
@@ -207,6 +217,7 @@ struct PlugInst {
     Region          *mems[PLUG_MEMS];
     i32              nmems;
     Region          *cage;    // the GC heap's (plugcage), or null
+    i64              noroom;  // a memory's or the cage's bytes, not to be had
 };
 
 // What runs in the instance, one at a time.
@@ -425,14 +436,12 @@ struct Plugin {
     PlugNet       *net;         // and for HTTP's
     b32            eager;       // make an instance now, not at a job
 
-    // The judgments waiting, in their own region, emptied as they drain
-    Region        *jobregion;
-    Arena          jobs;
+    // The judgments and codec calls waiting
     PlugJob       *head;
     PlugJob       *tail;
     i32            njobs;
 
-    // The tool calls waiting for a worker, each in a region of its own
+    // The tool calls waiting for a worker
     PlugJob       *thead;
     PlugJob       *ttail;
     i32            ntjobs;
@@ -890,7 +899,10 @@ static int plug_display(swashm_Call *c)
 }
 
 // A reply's body, in the work arena, its buffer grown only when too
-// small for the latest.
+// small for the latest: in place, as the last thing there, since a plugin
+// may set its reply again each time it has some more. As in the other
+// imports whose arguments size what they allocate, one that doesn't fit
+// is refused: running out would end the engine.
 static int plug_replybody(swashm_Call *c)
 {
     PlugSlot *s   = (PlugSlot *)c->user;
@@ -907,7 +919,12 @@ static int plug_replybody(swashm_Call *c)
         return SWASHM_OK;
     }
     if (len > s->rbodycap) {
-        s->rbody    = allocbytes(&s->work, len);
+        if (!fits(&s->work, len - s->rbodycap)) {
+            c->slots[0] = (u32)PLUG_ELIMIT;
+            return SWASHM_OK;
+        }
+        u8 *more    = allocbytes(&s->work, len - s->rbodycap);
+        s->rbody    = s->rbody ? s->rbody : more;
         s->rbodycap = len;
     }
     copybytes(s->rbody, src, len);
@@ -950,6 +967,9 @@ static int plugjson(swashm_Call *c, b32 text)
     Str d = input ? s->input : Str{doc, PLUGARG(c, 1)};
     if (swashm_charge(c, 16 + d.len/4 + PLUGARG(c, 3))) {
         return SWASHM_OUTOFFUEL;
+    } else if (!fits(&s->work, (iz)PLUGARG(c, 3) + 4096)) {
+        c->slots[0] = (u32)PLUG_ELIMIT;  // the pointer, decoded
+        return SWASHM_OK;
     }
     Arena   a = s->work;
     JsonPtr v = jsonptr(a, d, {ptr, PLUGARG(c, 3)});
@@ -959,6 +979,9 @@ static int plugjson(swashm_Call *c, b32 text)
         return SWASHM_OK;
     } else if (text && out[0]!='"') {
         c->slots[0] = (u32)PLUG_ETYPE;
+        return SWASHM_OK;
+    } else if (text && !fits(&a, out.len + 4096)) {
+        c->slots[0] = (u32)PLUG_ELIMIT;
         return SWASHM_OK;
     } else if (text) {
         out = jpdecode(&a, out.data, out.data+out.len);
@@ -2047,6 +2070,27 @@ static void plugreqfill(PlugReq *r, Arena *a, PlugConf *c)
     r->url     = webfill(a, r->q.url, names, values, 1);
 }
 
+// What filling a checked request's secrets, and sending it, may take:
+// its URL and headers some times over, with the longest secret, percent-
+// encoded, wherever they may name one.
+static i64 plugfillsize(PlugReq *r, PlugConf *c)
+{
+    i64 most = 0;
+    for (iz i = 0; i < c->secretvalues.len; i++) {
+        i64 n = 3*(i64)c->secretvalues[i].len;
+        most  = n>most ? n : most;
+    }
+    i64 n       = 1024;
+    Str parts[] = {r->q.url, r->q.headers};
+    for (i32 k = 0; k < countof(parts); k++) {
+        n += parts[k].len;
+        for (iz i = 1; i < parts[k].len; i++) {
+            n += parts[k][i-1]=='{' && parts[k][i]=='{' ? most : 0;
+        }
+    }
+    return 6*n;
+}
+
 // A delivered plugin's request as its computer takes it (relay.cpp,
 // relayplughttp): its JSON as a string on the first line, then its body.
 static Str plugrelaybody(Arena *a, Str req, Str body)
@@ -2103,6 +2147,10 @@ static int plug_httpopen(swashm_Call *c)
     } else if (!err && k==PLUG_HANDLES) {
         err = PLUG_ELIMIT;
         pluglog(p, PLOG_HOST, "http_open refused a request: a call may have 8 open at once");
+    } else if (!err && !fits(&s->work, (iz)(2<<20) + 16*(iz)reqlen + (gift ? 4 : 1)*(iz)bodylen)) {
+        err = PLUG_ELIMIT;  // read, checked and copied, more often to be relayed
+        pluglog(p, PLOG_HOST, "http_open refused a request: this machine hasn't the memory "
+                              "for one so large");
     }
     if (err) {
         c->slots[0] = (u32)err;
@@ -2118,11 +2166,16 @@ static int plug_httpopen(swashm_Call *c)
         return SWASHM_OK;
     }
     i32 handle = 0;
+    i64 fill   = gift ? 0 : plugfillsize(&q, &p->conf);
     if (gift) {
         Str url = concat(&a, concat(&a, "relay://plugin/", p->name), "/http");
         Str rb  = plugrelaybody(&a, {req, reqlen}, {body, bodylen});
         handle  = plughttpstart(s, a, k, "POST", url, "Content-Type: application/json\r\n",
                                 rb, q.show, q.q.timeout, 0, PH_PLUGIN);
+    } else if (fill>PLUG_WORK || !fits(&a, (iz)fill)) {
+        handle = PLUG_ELIMIT;
+        pluglog(p, PLOG_HOST, "http_open refused a request that is too large with its "
+                              "secrets");
     } else {
         plugreqfill(&q, &a, &p->conf);
         handle = plughttpstart(s, a, k, q.q.method, q.url, q.headers, q.q.body, q.show,
@@ -3863,6 +3916,7 @@ static void *plugalloc(void *ctx, void *ptr, swashm_Size old, swashm_Size size,
         Region *r = os_reserve(in->os, max + 4096);
         if (!r || !os_commit(r, size)) {
             if (r) os_release(in->os, r);
+            in->noroom = max;
             return 0;
         }
         in->mems[in->nmems++] = r;
@@ -3893,11 +3947,13 @@ static void *plugcage(void *ctx, void *ptr, swashm_Size old, swashm_Size size,
     if (!ptr) {
         Region *r = in->cage ? 0 : os_reserve(in->os, max + 4096);
         if (!r) {
+            in->noroom = max;
             return 0;
         }
         byte *block = r->base + r->cap - max;
         if (!os_committop(r, size)) {
             os_release(in->os, r);
+            in->noroom = max;
             return 0;
         }
         in->cage = r;
@@ -3929,8 +3985,8 @@ static swashm_Config plugconfig(Plugin *p, PlugInst *in)
 
 static void plugwaitgiveup(PlugSlot *s);
 
-// The instance let go, and the call in it with its wait. A worker's
-// work region goes with it.
+// The instance let go, and the call in it with its wait, and the work
+// region with it.
 static void plugdiscard(PlugSlot *s)
 {
     Plugin *p = s->p;
@@ -3958,7 +4014,7 @@ static void plugdiscard(PlugSlot *s)
         s->ready = 0;
         s->phase = PH_NONE;
     }
-    if (s->role==PR_WORKER && s->workregion) {
+    if (s->workregion) {
         os_release(p->os, s->workregion);
         s->workregion = 0;
         s->work     = {};
@@ -4272,6 +4328,13 @@ static PlugRun plugafter(PlugSlot *s, Arena *a, swashm_Result r, i64 given)
         print(&b, " (WASI proc_exit)");
         out.why = finish(&b);
         return out;
+    } else if (r.status==SWASHM_OOM && s->inst->noroom) {
+        Buf b(a, 160);
+        print(&b, "Prospero has no room left for a memory that may grow to ");
+        print(&b, (s->inst->noroom + (1<<20)-1) >> 20);
+        print(&b, " MB ([plugin] memory)");
+        out.why = finish(&b);
+        return out;
     }
     Buf b(a, 128 + r.message.len);
     print(&b, r.status==SWASHM_TRAP ? Str("it trapped: ")
@@ -4405,8 +4468,7 @@ static PlugResult plugfailure(Str why)
     return r;
 }
 
-// A job ends: its result to the engine, and the job gone, a tool
-// call's region with it.
+// A job ends: its result to the engine, and the job gone.
 static void plugfinish(Plugin *p, PlugJob *j, PlugResult *r, PlugDone *done, void *ctx)
 {
     if (j->kind == PJ_JUDGE) {
@@ -4420,9 +4482,7 @@ static void plugfinish(Plugin *p, PlugJob *j, PlugResult *r, PlugDone *done, voi
         p->codedfailed += r->why.data || r->code;
     }
     done(ctx, p, j, r);
-    if (j->kind == PJ_TOOL) {
-        os_release(p->os, j->region);  // j with it
-    }
+    os_release(p->os, j->region);  // j with it
 }
 
 static PlugJob *plugpop(Plugin *p)
@@ -4488,7 +4548,6 @@ static void plugflush(Plugin *p, Str why, PlugDone *done, void *ctx)
         PlugResult r = plugfailure(why);
         plugfinish(p, j, &r, done, ctx);
     }
-    p->jobs = newarena(p->jobregion);
 }
 
 // The instance failed: discarded, with why logged, and its trace.
@@ -4503,48 +4562,36 @@ static void plugcrash(PlugSlot *s, Arena scratch, Str why)
 }
 
 // Ask a judgment, a codec call or a tool call, with a body the
-// submitter keeps until the job ends or it forgets the job. A tool call
-// lives in a region of its own, which goes as it ends: tool calls last,
-// and an arena of them all might never drain. Returns 0 if too many wait
-// already.
-static b32 plugsubmit(Plugin *p, i32 kind, Str input, i64 deadline, Str who, i64 serial,
+// submitter keeps until the job ends or it forgets the job. Each lives
+// in a region of its own, which goes as it ends: a tool call lasts, and
+// an arena of them all might never drain. Null if asked, else why not,
+// to say after its name.
+static Str plugsubmit(Plugin *p, i32 kind, Str input, i64 deadline, Str who, i64 serial,
                       Str body = {})
 {
-    if (kind == PJ_TOOL) {
-        if (p->ntjobs >= PLUG_JOBSMAX) {
-            return 0;
-        }
-        iz      size = (iz)sizeof(PlugJob) + input.len + who.len + 256;
-        Region *r    = os_reserve(p->os, size + 4096);
-        if (!r) {
-            return 0;
-        }
-        Arena    a = newarena(r);
-        PlugJob *j = alloc<PlugJob>(&a);
-        j->region   = r;
-        j->kind     = kind;
-        j->deadline = deadline;
-        j->input    = clone(&a, input);
-        j->body     = body;
-        j->who      = clone(&a, who);
-        j->serial   = serial;
-        plugtoolpush(p, j);
-        return 1;
+    if ((kind==PJ_TOOL ? p->ntjobs : p->njobs) >= PLUG_JOBSMAX) {
+        return "has too many calls waiting";
+    } else if (input.len+body.len > PLUG_WORK/2) {
+        return "can't take a call with this much input";
     }
-
-    if (p->njobs >= PLUG_JOBSMAX) {
-        return 0;
+    iz      size = (iz)sizeof(PlugJob) + input.len + who.len + 256;
+    Region *r    = os_reserve(p->os, size + 4096);
+    if (!r) {
+        return "has no memory left for another call";
     }
-    if (!p->head && !p->slots[0].job) {
-        p->jobs = newarena(p->jobregion);  // all drained: begin again
-    }
-    PlugJob *j = alloc<PlugJob>(&p->jobs);
+    Arena    a = newarena(r);
+    PlugJob *j = alloc<PlugJob>(&a);
+    j->region   = r;
     j->kind     = kind;
     j->deadline = deadline;
-    j->input    = clone(&p->jobs, input);
+    j->input    = clone(&a, input);
     j->body     = body;
-    j->who      = clone(&p->jobs, who);
+    j->who      = clone(&a, who);
     j->serial   = serial;
+    if (kind == PJ_TOOL) {
+        plugtoolpush(p, j);
+        return {};
+    }
     if (p->tail) {
         p->tail->next = j;
     } else {
@@ -4552,7 +4599,7 @@ static b32 plugsubmit(Plugin *p, i32 kind, Str input, i64 deadline, Str who, i64
     }
     p->tail = j;
     p->njobs++;
-    return 1;
+    return {};
 }
 
 // Cancel the call running, why logged: its imports return
@@ -4584,6 +4631,7 @@ static void plugforget(Plugin *p, Str who, i64 serial)
         if (j->who==who && j->serial==serial) {
             *pp = j->next;
             p->njobs--;
+            os_release(p->os, j->region);
         } else {
             pp = &j->next;
         }
@@ -4617,9 +4665,7 @@ static void plugforget(Plugin *p, Str who, i64 serial)
                 ? Str("a tool call is no longer wanted, so it is cancelled")
                 : Str("a search it coded for is no longer wanted, so it is cancelled"));
         }
-        if (j->kind == PJ_TOOL) {
-            os_release(p->os, j->region);
-        }
+        os_release(p->os, j->region);
     }
 }
 
@@ -4711,6 +4757,8 @@ static void plugrecinput(PlugSlot *m)
     m->input    = finish(&b);
     m->body     = {};
     m->replylen = 0;
+    m->rbody    = 0;
+    m->rbodylen = m->rbodycap = 0;
     p->rfirst   = (i32)((p->rfirst + 1) % PLUG_RECORDS);
     p->rcount--;
 }
@@ -4841,12 +4889,6 @@ static void pluglate(PlugSlot *s, PlugDone *done, void *ctx)
     s->late = 1;
 }
 
-// A work region's reservation, smaller in a 32-bit address space.
-static iz plugworkbytes()
-{
-    return (iz)(sizeof(void *)==8 ? 1024 : 128) << 20;
-}
-
 // A new instance, its imports made and its start function begun. Not
 // begun, without an instance, its run says why.
 static PlugRun plugstart(PlugSlot *s, Arena *scratch, i64 now)
@@ -4854,7 +4896,7 @@ static PlugRun plugstart(PlugSlot *s, Arena *scratch, i64 now)
     Plugin *p   = s->p;
     PlugRun run = {-1, {}};
     if (!s->workregion) {
-        s->workregion = os_reserve(p->os, plugworkbytes());
+        s->workregion = os_reserve(p->os, PLUG_WORK);
         if (!s->workregion) {
             run.why = "there isn't the memory for an instance";
             return run;
@@ -5305,32 +5347,25 @@ static void plugdrain(Plugin *p, Arena scratch, PlugDone *done, void *ctx)
 
 // Life
 
-// A plugin by name, with nothing loaded. Its regions are reservations,
-// committed as they're used, smaller in a 32-bit address space.
+// A plugin by name, with nothing loaded, or null if there isn't the
+// memory. All it has until it loads is its own arena.
 static Plugin *plugnew(Os *os, Str name)
 {
-    b32     wide = sizeof(void *) == 8;
-    Region *r = os_reserve(os, (iz)64 << 20);
-    Region *w = os_reserve(os, plugworkbytes());
-    Region *j = os_reserve(os, (iz)(wide ? 256 : 32) << 20);
-    if (!r || !w || !j) {
-        os_oom();
+    Region *r = os_reserve(os, PLUG_PERM);
+    if (!r) {
+        return 0;
     }
     Arena   a = newarena(r);
     Plugin *p = alloc<Plugin>(&a);
     p->os         = os;
     p->region     = r;
-    p->jobregion  = j;
-    p->jobs       = newarena(j);
     p->name       = clone(&a, name);
     p->lines      = alloc<PlugLine>(&a, PLUG_LINES);
     for (i32 i = 0; i < PLUG_SLOTS; i++) {
         p->slots[i].p    = p;
         p->slots[i].role = i ? PR_WORKER : PR_MAIN;
     }
-    p->slots[0].workregion = w;
-    p->slots[0].work       = newarena(w);
-    p->slots[0].reply      = allocbytes(&a, PLUG_REPLYMAX);
+    p->slots[0].reply = allocbytes(&a, PLUG_REPLYMAX);
     p->logfd      = -1;
     p->perm       = a;
     return p;
@@ -5451,11 +5486,17 @@ static void plugfree(Plugin *p)
     if (p->ringregion) {
         os_release(os, p->ringregion);
     }
+    for (i32 i = 0; i < PLUG_SLOTS; i++) {
+        if (p->slots[i].job) {
+            os_release(os, p->slots[i].job->region);
+        }
+    }
+    while (p->head) {
+        os_release(os, plugpop(p)->region);
+    }
     while (p->thead) {
         os_release(os, plugtoolpop(p)->region);
     }
-    os_release(os, p->slots[0].workregion);
-    os_release(os, p->jobregion);
     os_release(os, p->region);  // p with it
 }
 
@@ -5469,8 +5510,15 @@ static void plugtry(Plugin *p, Arena scratch, PlugConf *c)
         pluglog(p, PLOG_HOST, "the new module loading before is let go");
         plugdrop(p->succ);
         plugfree(p->succ);
+        p->succ = 0;
     }
-    Plugin  *s  = plugnew(p->os, p->name);
+    Plugin *s = plugnew(p->os, p->name);
+    if (!s) {
+        p->problem = "there isn't the memory to load its new module or settings; still "
+                     "running the previous ones";
+        pluglog(p, PLOG_HOST, p->problem);
+        return;
+    }
     PlugConf sc = *c;
     s->fs  = p->fs;
     s->net = p->net;

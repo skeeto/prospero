@@ -908,6 +908,29 @@ static void test_pdfimage(Test *t)
         expect(t, "pngfit huge", c.err, "the image has no pixels, or too many");
     }
 
+    // The scale is inexact, 161*(100.0/161) a hair less than 100, but the
+    // longest side still comes to its edge, and never to more pixels
+    // than it may have
+    {
+        Arena s       = *a;
+        i32   edges[] = {1, 99, 100, 1024, 1568, 2000, 2048, 8000};
+        i32   bad     = 0;
+        for (i32 i = 0; i < countof(edges); i++) {
+            for (i32 w = edges[i]; w <= 1<<16; w++) {
+                bad += fitside(w, fitscale(w, 1, edges[i], (i64)1<<40)) != edges[i];
+            }
+        }
+        expect(t, "fitside edge", istr(&s, bad), "0");
+        bad = 0;
+        for (i32 w = 1; w < 3000; w += 7) {
+            for (i32 h = 1; h < 3000; h += 11) {
+                f64 z = fitscale(w, h, 2000, 1000*1000);
+                bad  += (i64)fitside(w, z)*fitside(h, z) > 1000*1000;
+            }
+        }
+        expect(t, "fitside pixels", istr(&s, bad), "0");
+    }
+
     // pngfit over scratch of every size: out of memory, or exactly the
     // full result, never a smaller image passed off as the answer.
     {

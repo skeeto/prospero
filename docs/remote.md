@@ -289,10 +289,11 @@ and settings in all): each with its name, its module's `sha256` and
 `size`, its manifest's text, whether it exports a judge (`judge`) and
 takes records (`observe`), its non-secret settings as init's `config`,
 the names of its secret settings that are set (`secrets`), never their
-values, its `fuel`, `timeout`, `tool_timeout` (microseconds), `memory`
-and `hosts`, and `net`, 0 for a host with no network (a container
-without one: the window's offer says so, and a hostlink's). A module
-the client's engine can't read, or one past 8 MiB, goes with
+values, its `fuel`, `timeout`, `tool_timeout` (microseconds) and
+`hosts`, its `memory` if that is set (else it has the default of the
+engine that runs it), and `net`, 0 for a host with no network (a
+container without one: the window's offer says so, and a hostlink's).
+A module the client's engine can't read, or one past 8 MiB, goes with
 `problem` instead of its hash, and fails closed there. A thin engine
 takes one plugin of each name, ignoring case, and none of a name its
 own file's sections have: of the clients connected, the first to

@@ -908,10 +908,8 @@ static PdfSize pdffit(i32 w, i32 h, i64 edge, i64 pixels)
 {
     PdfSize r = {};
     f64     s = fitscale(w, h, edge, pixels);
-    r.w = (i32)(w*s);
-    r.h = (i32)(h*s);
-    r.w = r.w<1 ? 1 : r.w;
-    r.h = r.h<1 ? 1 : r.h;
+    r.w = fitside(w, s);
+    r.h = fitside(h, s);
     return r;
 }
 

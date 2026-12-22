@@ -1161,9 +1161,11 @@ static CfgKey cfgschema[] = {
      "Folders it may read, besides its own, separated by ;"},
     {"plugin", "write", CFG_PATHS, "", {}, {}, "plugin",
      "Folders it may read and change, besides its own, separated by ;"},
-    {"plugin", "memory", CFG_INT, "256", {}, {}, "plugin",
-     "Megabytes of memory it may grow to, at most 4096 (512 for a 32-bit "
-     "engine, as the Windows XP one)"},
+    {"plugin", "memory", CFG_INT, sizeof(void *)==8 ? Str("256") : Str("64"),
+     {}, {}, "plugin",
+     "Megabytes of memory it may grow to, at most 4096. A 32-bit engine, "
+     "as the Windows XP one, sets them all aside at once, out of 2 GB for "
+     "everything it does, so there the default is 64 and the most 512"},
     {"plugin", "hosts", CFG_STRING, "", {}, {}, "plugin",
      "Hosts its requests may reach, separated by ;: a host name or IP "
      "address, *.example.com for that domain's subdomains, :PORT after "

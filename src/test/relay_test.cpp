@@ -292,7 +292,7 @@ static void testrelayplugs(Test *t)
     expect(t, "relayplugs.fuel", istr(&a, p.plugs[0].fuel), "10000000");
     expect(t, "relayplugs.timeout", istr(&a, p.plugs[0].timeout), "1000");
     expect(t, "relayplugs.tooltimeout", istr(&a, p.plugs[0].tooltimeout), "120000000");
-    expect(t, "relayplugs.memory", istr(&a, p.plugs[0].memory), istr(&a, (i64)256<<20));
+    expect(t, "relayplugs.memory", istr(&a, p.plugs[0].memory), istr(&a, PLUG_MEMORY));
     expect(t, "relayplugs.bad", p.plugs[1].name, "bad");
     expect(t, "relayplugs.problem", p.plugs[1].problem, "its module can't be read");
     expect(t, "relayplugs.nosha", istr(&a, p.plugs[1].sha.len + p.plugs[1].size), "0");
@@ -455,9 +455,11 @@ static void testrelayown(Test *t)
     os_write(v.os, a, "/c/a.wasm", m);
     os_write(v.os, a, "/c/b.wasm", m);
     os_write(v.os, a, "/c/c.wasm", m);
+    os_write(v.os, a, "/c/m.wasm", m);
     os_write(v.os, a, "/c/p.ini",
              "[endpoint e]\nurl = http://h/\n"
              "[plugin a]\npath = /c/a.wasm\n"
+             "[plugin m]\npath = /c/m.wasm\nmemory = 128\n"
              "[plugin b]\npath = /c/b.wasm\nremote = no\n"
              "[plugin c]\npath = /c/c.wasm\nenabled = no\n"
              "[plugin d]\npath = /c/none.wasm\n");
@@ -475,6 +477,35 @@ static void testrelayown(Test *t)
     expect(t, "own.off", istr(&a, cfgplugremote(c->ini, c->user, "c")), "0");
     expect(t, "own.unread", pd ? pd->sha : Str("?"), "");
     expect(t, "own.problem", istr(&a, pd && pd->problem.len), "1");
+
+    // Its memory goes only where it is set: else that engine's default,
+    // which is less in a 32-bit build. Here it is the schema's
+    Engine *e = alloc<Engine>(&a);
+    e->os       = v.os;
+    e->cfg      = c;
+    e->ini      = c->ini;
+    e->home     = "/h";
+    e->statedir = "/s";
+    expect(t, "own.memory", istr(&a, plugread(e, &a, "a").memory), istr(&a, PLUG_MEMORY));
+    expect(t, "own.memory.schema", cfgkey("plugin", "memory")->dflt, istr(&a, PLUG_MEMORY>>20));
+    Buf     b(&a, 4096);
+    JsonOut w = {&b};
+    putobject(&w);
+    putstrkey(&w, "machine", "box");
+    relayplugsput(e, &w, v.scratch, 1);
+    putend(&w);
+    JsonDoc   d = jsonparse(&a, finish(&b));
+    RelayPeer p = {};
+    relayparse(&p, &a, d.root);
+    Buf got(&a, 256);
+    Json *x = jsonget(d.root, "plugins")->child;
+    for (iz i = 0; i<p.plugs.len && x; i++, x = x->next) {
+        print(&got, p.plugs[i].name);
+        print(&got, jsonget(x, "memory")->type==JSON_MISSING ? Str(" unset") : Str(" set"));
+        print(&got, p.plugs[i].memory==PLUG_MEMORY           ? Str(" default\n") :
+                    p.plugs[i].memory==(i64)128<<20          ? Str(" 128\n") : Str(" ?\n"));
+    }
+    expect(t, "own.memory.offered", finish(&got), "a unset default\nm set 128\nd unset default\n");
     cfgfree(c);
 }
 

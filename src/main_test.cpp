@@ -59,6 +59,8 @@ struct Os {
     b32        failwrites;
     b32        failtrunc;
     b32        failsync;
+    i32        reserves;  // os_reserve calls left while failreserve is set
+    b32        failreserve;
     Str        growpath;  // os_readat of it appends growby after every
     Str        growby;    //   growevery-th read, growtimes times
     i32        growevery;
@@ -94,10 +96,36 @@ static void os_arenafault(Str msg)
 
 // Reservations come from the C heap, with commits only bookkeeping.
 // On Windows, whose heap commits all it gives, they are reserved and
-// committed as os_commit asks instead, as the platform layer does: the
-// suite's reservations, many never released, would otherwise add up
-// past the commit limit.
+// committed as os_commit asks instead, as the platform layer does, or a
+// test's could add up past the commit limit. Each knows the platform it
+// was made for, and goes with it (newos).
 static i64 g_reserves;  // os_reserve calls, for tests that count them
+
+struct OsRegion {
+    Region r;
+    Os    *os;
+};
+static_assert(sizeof(OsRegion) <= 64);
+
+static Region *osregion(byte *p, Os *os, iz cap, char const *file, i32 line)
+{
+    OsRegion *r = (OsRegion *)p;
+    *r = {};
+    r->os     = os;
+    r->r.base = p + 64;
+    r->r.cap  = cap - 64;
+    regionlink(&r->r, file, line);
+    return &r->r;
+}
+
+// Null, which most tests take for granted won't be, saying where: past
+// what a 32-bit process can address, say.
+static Region *osnoroom(iz cap, char const *file, i32 line)
+{
+    fprintf(stderr, "%s:%d: no room for a region of %lld bytes\n", file, (int)line,
+            (long long)cap);
+    return 0;
+}
 
 #ifdef _WIN32
 extern "C" __declspec(dllimport) void *__stdcall
@@ -105,21 +133,18 @@ extern "C" __declspec(dllimport) void *__stdcall
 extern "C" __declspec(dllimport) int __stdcall
     VirtualFree(void *, size_t, unsigned long) noexcept;
 
-static Region *os_reserve(Os *, iz cap, char const *file, i32 line)
+static Region *os_reserve(Os *os, iz cap, char const *file, i32 line)
 {
     g_reserves++;
+    if (os && os->failreserve && os->reserves--<=0) {
+        return 0;
+    }
     byte *p = (byte *)VirtualAlloc(0, (uz)cap, 0x2000, 1);  // MEM_RESERVE
     if (!p || !VirtualAlloc(p, 64, 0x1000, 4)) {            // MEM_COMMIT
         if (p) VirtualFree(p, 0, 0x8000);
-        return 0;
+        return osnoroom(cap, file, line);
     }
-    Region *r = (Region *)p;
-    *r = {};
-    r->base      = p + 64;
-    r->cap       = cap - 64;
-    r->committed = 0;
-    regionlink(r, file, line);
-    return r;
+    return osregion(p, os, cap, file, line);
 }
 
 static b32 os_commit(Region *r, iz upto)
@@ -169,20 +194,14 @@ static void os_release(Os *, Region *r)
     VirtualFree(r, 0, 0x8000);  // MEM_RELEASE
 }
 #else
-static Region *os_reserve(Os *, iz cap, char const *file, i32 line)
+static Region *os_reserve(Os *os, iz cap, char const *file, i32 line)
 {
     g_reserves++;
-    byte *p = (byte *)calloc(1, (uz)cap);  // zeroed, as the platforms' are
-    if (!p) {
+    if (os && os->failreserve && os->reserves--<=0) {
         return 0;
     }
-    Region *r = (Region *)p;
-    *r = {};
-    r->base      = p + 64;
-    r->cap       = cap - 64;
-    r->committed = 0;
-    regionlink(r, file, line);
-    return r;
+    byte *p = (byte *)calloc(1, (uz)cap);  // zeroed, as the platforms' are
+    return p ? osregion(p, os, cap, file, line) : osnoroom(cap, file, line);
 }
 
 static b32 os_commit(Region *r, iz upto)
@@ -763,9 +782,19 @@ static VRoute *vroute(Os *os, Str url, i32 status, Str headers, Str body)
     return v;
 }
 
-// A fresh test platform with its own storage carved from the arena.
+// A fresh test platform with its own storage carved from the arena. The
+// platforms made there before, in what is the arena's free space again,
+// are gone, as the tests that made them are done. What those reserved
+// and left goes too: all the suite's is more than a 32-bit process has.
 static Os *newos(Arena *a, iz cap)
 {
+    for (Region *r = regions.head, *next = 0; r; r = next) {
+        byte *os = (byte *)((OsRegion *)r)->os;
+        next = r->next;
+        if (os>=a->beg && os<a->end) {
+            os_release(0, r);
+        }
+    }
     Os *os = alloc<Os>(a);
     os->mem = carve(a, cap);
     return os;

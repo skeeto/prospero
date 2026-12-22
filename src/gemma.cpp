@@ -255,11 +255,12 @@ static u16 gmtohalf(f32 f)
 }
 
 // The nearest integer, ties to even, as rintf does in the default
-// rounding mode, for |x| below 2^22, without a library call.
+// rounding mode, for |x| below 2^22, without a library call. The casts
+// are for the x87, whose wider sums would keep the fraction.
 static f32 gmrint(f32 x)
 {
     f32 big = 12582912.0f;  // 1.5 * 2^23
-    return x<0 ? (x - big) + big : (x + big) - big;
+    return x<0 ? (f32)(x - big) + big : (f32)(x + big) - big;
 }
 
 static f32 gmabs(f32 x)

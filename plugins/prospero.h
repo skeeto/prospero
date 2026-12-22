@@ -423,9 +423,10 @@ void prospero_log(int level, void *msg, int len);
 // Look up a JSON Pointer (RFC 6901: "/input/command", "/hits/0/url", ""
 // for the whole) in the JSON document doc, and copy out the string there,
 // decoded, whole or not at all. Returns its length, PROSPERO_ENOTFOUND if
-// nothing is there, PROSPERO_ETYPE if it's not a string, or
-// PROSPERO_EINVAL if doc isn't JSON. PROSPERO_INPUT (below) looks in
-// the handler's input instead.
+// nothing is there, PROSPERO_ETYPE if it's not a string, PROSPERO_EINVAL
+// if doc isn't JSON, or PROSPERO_ELIMIT if it's too long to decode here
+// (tens of megabytes). PROSPERO_INPUT (below) looks in the handler's
+// input instead.
 PROSPERO_IMPORT_(json_text)
 int prospero_json_text(void *doc, int len, char *ptr, int ptrlen,
                        void *dst, int cap);

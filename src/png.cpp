@@ -401,6 +401,15 @@ static f64 fitscale(i32 w, i32 h, i64 edge, i64 pixels)
     return s;
 }
 
+// A side of n pixels at fitscale's scale s. That is inexact, so the
+// longest side times it may come to a hair less than its edge: cut
+// there, it would be a pixel short.
+static i32 fitside(i32 n, f64 s)
+{
+    i32 r = (i32)(n*s + 1e-6);
+    return r<1 ? 1 : r;
+}
+
 // An image converted for a request: its PNG and its size.
 struct Converted {
     Str png;  // null on failure
@@ -426,10 +435,8 @@ static Converted pngfit(Arena *a, Arena mem, u8 *rgba, i32 w, i32 h,
     f64 s = fitscale(w, h, edge, pixels);
     for (i32 tries = 0; tries<8 && !r.png.data; tries++, s *= 0.75) {
         Arena t  = mem;
-        i32   tw = (i32)(w*s);
-        i32   th = (i32)(h*s);
-        tw = tw<1 ? 1 : tw;
-        th = th<1 ? 1 : th;
+        i32   tw = fitside(w, s);
+        i32   th = fitside(h, s);
         b32 same = tw==w && th==h;
         i64 cost = pngcost(tw, th) + (same ? 0 : (i64)tw*th*4 + (i64)tw*32 + 64);
         if (!fitsi64(&t, cost)) {

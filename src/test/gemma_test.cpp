@@ -244,6 +244,7 @@ static void test_gemmaattend(Test *t)
     u64   rng = 7;
     Gemma *g  = alloc<Gemma>(&a);
     g->k      = gmkern(gmisa(1));
+    f32    tol = gmisa(1)==GM_SCALAR ? 5e-5f : 1e-5f;  // plain: sums in one float
     GmWork w  = {};
     w.n       = 1;
     w.scratch = alloc<f32>(&a, GM_SCRATCH);
@@ -323,7 +324,7 @@ static void test_gemmaattend(Test *t)
         Buf b(&a, 32);
         print(&b, "gemma.attend.");
         print(&b, full ? Str("full") : Str("sliding"));
-        expect(t, finish(&b), istr(&a, same && gmtclose(ref, g->hidden, (iz)n*qw, 1e-5f)), "1");
+        expect(t, finish(&b), istr(&a, same && gmtclose(ref, g->hidden, (iz)n*qw, tol)), "1");
 
         // Each token's keys split in uneven parts, some outside its
         // window, all heads at once, then joined, as decode does
@@ -345,7 +346,7 @@ static void test_gemmaattend(Test *t)
         b = Buf(&a, 32);
         print(&b, "gemma.attend.split.");
         print(&b, full ? Str("full") : Str("sliding"));
-        expect(t, finish(&b), istr(&a, gmtclose(ref, split, (iz)n*qw, 1e-5f)), "1");
+        expect(t, finish(&b), istr(&a, gmtclose(ref, split, (iz)n*qw, tol)), "1");
     }
 }
 

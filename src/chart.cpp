@@ -612,7 +612,8 @@ static T *chartalloc(Arena *a, iz n)
 {
     iz size = (iz)sizeof(T);
     n = n<1 ? 1 : n;
-    if (n>((iz)1<<40)/size || !fits(a, (n+1)*size + (iz)alignof(T))) {
+    iz most = (iz)1 << (sizeof(iz)==8 ? 40 : 30);  // its product fits too
+    if (n>most/size || !fits(a, (n+1)*size + (iz)alignof(T))) {
         return 0;
     }
     return alloc<T>(a, n);

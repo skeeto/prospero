@@ -13201,9 +13201,10 @@ static Str webcodec(Engine *e, WebRun *w, Arena *a, i32 kind)
     Str in   = finish(&b);
     Str body = kind==PJ_SEARCHDEC ? w->resp : Str{};
     w->job = (i64)++e->nextid;
-    if (!plugsubmit(p, kind, in, os_ticks(e->os) + p->conf.timeout, "web", w->job, body)) {
+    Str why = plugsubmit(p, kind, in, os_ticks(e->os) + p->conf.timeout, "web", w->job, body);
+    if (why.len) {
         w->job = 0;
-        return concat(a, concat(a, "the plugin ", w->plug), Str(" has too many calls waiting"));
+        return concat(a, concat(a, "the plugin ", w->plug), concat(a, " ", why));
     }
     return {};
 }
@@ -14052,7 +14053,7 @@ static WebRun *webbyjob(Engine *e, i64 job)
 static void webcoded(Engine *e, Arena scratch, Plugin *p, PlugJob *j, PlugResult *r)
 {
     WebRun *w    = webbyjob(e, j->serial);
-    i32     kind = j->kind;  // read first: j goes once another job is asked
+    i32     kind = j->kind;
     if (!w || w->job!=j->serial) {
         return;  // a search no longer wanted
     }
@@ -20704,9 +20705,10 @@ static b32 plugcheck(Session *s, Arena scratch)
             continue;
         }
         input = input.data ? input : pluginput(s, &scratch, c);
-        if (!plugsubmit(p, PJ_JUDGE, input, now + p->conf.timeout, s->sid, s->plugserial)) {
-            Str why = concat(&scratch, concat(&scratch, "plugin ", p->name),
-                             " has too many calls waiting");
+        Str why = plugsubmit(p, PJ_JUDGE, input, now + p->conf.timeout, s->sid, s->plugserial);
+        if (why.len) {
+            Str who = concat(&scratch, concat(&scratch, "plugin ", p->name), " ");
+            why = concat(&scratch, who, why);
             plugsay(s, scratch, p, PLUG_ASK, why);
             continue;
         }
@@ -20770,11 +20772,10 @@ static PlugConf plugreadgift(Engine *e, Arena *a, CfgPlug *cp)
     os_mkdirs(e->os, *a, logs);
     r.datadir = dir;
     r.logpath = join(a, logs, concat(a, id, ".log"));
-    i64 most  = (i64)(sizeof(void *)==8 ? 4096 : 512) << 20;
     r.fuel    = g->fuel;
     r.timeout = g->timeout;
     r.tooltimeout = g->tooltimeout;
-    r.memory  = g->memory<most ? g->memory : most;
+    r.memory  = g->memory<PLUG_MEMORYMAX ? g->memory : (i64)PLUG_MEMORYMAX;
     r.hosts   = g->hosts;
     for (iz i = 0; i < cp->settings.len; i++) {
         if (cp->settings[i].type=="secret" && r.secretnames.len<PLUG_SECRETS) {
@@ -21093,8 +21094,8 @@ static PlugConf plugread(Engine *e, Arena *a, Str name)
 
     Float fuel = parsefloat(trim(cfgget(c, "plugin", name, "fuel", 0)));  // millions
     Int mem   = parseint(trim(cfgget(c, "plugin", name, "memory", 0)));
-    i64 most  = sizeof(void *)==8 ? 4096 : 512;  // MiB, as address space allows
-    i64 mib   = mem.ok && mem.val>0 ? mem.val : 256;
+    i64 most  = PLUG_MEMORYMAX >> 20;
+    i64 mib   = mem.ok && mem.val>0 ? mem.val : PLUG_MEMORY>>20;
     mib       = mib<most ? mib : most;
     f64 mfuel = fuel.ok && fuel.val>0 ? fuel.val : 10;
     mfuel     = mfuel<1e9 ? mfuel : 1e9;  // in range of i64, with init's ten times
@@ -21246,6 +21247,9 @@ static void plugsync(Engine *e, Arena scratch)
         }
         if (!p) {
             p = *pp = plugnew(e->os, names[i]);
+            if (!p) {
+                os_oom();  // without it, the calls it judges would run unasked
+            }
             p->fs  = &e->plugfs;
             p->net = &e->plugnet;
         } else if (p->sum == sum) {
@@ -21634,9 +21638,9 @@ static b32 plugtoolcall(Session *s, Arena scratch, PlugTool *pt)
     i64 serial = ++s->plugserial;
     s->agentnotes = {};
     s->agentmore  = 0;
-    if (!why.len && !plugsubmit(p, PJ_TOOL, pluginput(s, &scratch, c, r.root),
-                                os_ticks(e->os) + p->conf.tooltimeout, s->sid, serial)) {
-        why = "has too many calls waiting";
+    if (!why.len) {
+        why = plugsubmit(p, PJ_TOOL, pluginput(s, &scratch, c, r.root),
+                         os_ticks(e->os) + p->conf.tooltimeout, s->sid, serial);
     }
     if (why.len) {
         Buf b(&scratch, 128 + pt->plugin.len + why.len);
