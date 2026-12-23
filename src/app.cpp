@@ -497,6 +497,8 @@ struct GuiRole {
     b32 plans;  // whether they include exit_plan_mode, so plan mode
 };
 
+struct GuiDebug;
+
 struct GuiHost {
     GuiHost *next;
     i32      kind;
@@ -571,6 +573,7 @@ struct GuiHost {
     b32        shellsgot;  // shells is an answer
     b32        shellsold;  // to ask again: its configuration changed
     Str        shellserr;  // why the latest asking failed
+    GuiDebug  *debug;      // what it debugs, null until asked (guidebugask)
     // A thin engine's (relay.offer): what it was offered, and its calls'
     // relay.data lines waiting for room in its link, in order
     b32        offered;    // the main engine's offer as it is now
@@ -687,6 +690,7 @@ struct GuiSession {
     i64          openid;    // the open in flight, 0 if none
     i32          depth;     // under its parent in the sidebar, this frame
     b32          kidask;    // a subagent below it needs an answer, this frame
+    i32          haltshown; // the frame its row said it is stopped in the debugger
     // Its compose box (compose.cpp): the draft, in a reservation of its
     // own made as it is first needed, committed as its text needs
     Region      *dregion;
@@ -744,6 +748,9 @@ struct GuiSession {
     i32          toastid;   // its toasts' id, given as the first is shown
     i32          toastkind; // TOAST_*: what the one out tells of
     GuiSession  *toastsel;  // what a click on it selects, under it
+    u64          toasthost; // of a stop in the debugger: its host's uid,
+    Str          toastplug; //   the plugin's name,
+    i64          toaststop; //   and the stop
     QForm       *qform;     // the answers to the agent's questions, null
                             // until it first asks
     TermSet      terms;     // a root's terminal tabs (term.cpp)
@@ -1152,6 +1159,136 @@ struct GuiPlugins {
     DocView      *doc;
     Arena         mem;
     byte         *base;
+};
+
+// Debugging plugins (debugui.cpp), as an engine's debug state has it: a
+// frame of a call that is stopped, a breakpoint, and a plugin
+struct DebugFrame {
+    Str func;
+    Str source;  // as its line info names it, empty if it has none
+    i32 line;    // else 0
+    b32 own;     // the plugin's own code, not its toolchain's
+};
+
+struct DebugBreak {
+    i64 id;
+    Str source;
+    Str file;    // it was set in, empty if not known
+    Str text;    // its line's
+    i32 line;
+    i32 at;      // the line it stops at, 0 for none, -1 if not known
+    b32 off;
+};
+
+struct DebugRow {
+    Str  name;
+    Str  from;      // the computer that delivered it, where its sources are
+    Str  problem;
+    Str  why;       // it can't be debugged, else empty
+    b32  failed;    // problem is why it doesn't work
+    b32  on;
+    b32  debugged;  // and the build that runs is one for it
+    b32  loading;
+    b32  next;      // its next call is to stop
+    Slice<DebugBreak> breaks;
+    i64  stop;      // a stop's number, else 0, and of the stop:
+    Str  kind;      //   breakpoint, line, step, pause, entry or trap
+    Str  said;      //   how it failed
+    Str  call;      //   what was called
+    Str  tool;      //   for which tool
+    Str  sid;       //   and which session, if for one
+    b32  again;     //   which had stopped before
+    i64  depth;
+    Slice<DebugFrame> frames;  // innermost first
+    // The window's own, kept from one answer to the next
+    i32  frame;     // the one picked
+    i64  seen;      // the stop that Files was brought to
+    i64  told;      // and one that the user knows of
+    i64  sent;      // and one it was told to go on from
+};
+
+struct GuiDebug {  // a host's
+    i64             id;       // the debug state in flight, else 0
+    b32             stale;    // to be asked again
+    b32             got;      // an answer since the host came up
+    i64             again;    // when to ask again, one having been lost, else 0
+    i64             loads;    // as of which find's and source's answers hold
+    i64             followed; // and delivered plugins' breakpoints do
+    Slice<DebugRow> rows;
+    Arena           mem[2];   // the answer's, and the one's before
+    byte           *base[2];
+    i32             half;
+};
+
+// A plugin that a file is a source of (debug find)
+struct DebugSource {
+    Str        plugin;
+    Str        source;  // what its line info calls the file
+    b32        on;
+    i64        built;   // its module's time, if on the file's computer
+    b32        lined;   // it is being debugged: lines are those with code,
+    Slice<i32> lines;   //   the first and the last of each run of them
+};
+
+struct DebugFile {  // the answer for a file
+    u64                engine;  // its host's uid, 0 if this is free
+    u64                host;    // the file's, 0 for this computer
+    Str                path;
+    Str                cwd;     // the session's
+    i64                loads;   // as of the answer, -1 before one
+    i64                id;      // in flight, else 0
+    i64                again;   // when to ask again, one having been lost
+    i32                tries;   // so far
+    b32                got;
+    i64                used;    // the frame it was last wanted in
+    Slice<DebugSource> found;
+    Arena              mem;
+    byte              *base;
+    byte              *keep;    // past the paths, where an answer goes
+};
+
+struct DebugPlace {  // where a plugin's source is (debug source)
+    u64 engine;
+    i64 loads;
+    Str plugin;
+    Str source;
+    Str cwd;
+    Str file;
+};
+
+// A line of a source to show in Files, once it is known where it is
+struct DebugGoto {
+    i64          id;      // the command asking so, else 0
+    u64          engine;
+    i64          loads;
+    GuiSession  *s;       // for whose tabs
+    i32          line;
+    b32          asked;   // by the user, who is told if it isn't found
+    Str          plugin;
+    Str          source;
+    Str          cwd;
+};
+
+enum : i32 { DEBUG_PLACES = 32 };  // kept, the oldest going first
+
+struct DebugPane {
+    Str        sel;        // the plugin picked
+    char       fail[FIELD_MAX];  // why the last command failed, until another
+    DebugFile  files[FILES_TABS];
+    DebugGoto  go;
+    DebugPlace places[DEBUG_PLACES];
+    i32        nplaces;    // ever kept
+    Str        openfor;    // one whose debugging a button began, until one of
+    u64        openhost;   //   its sources shows, and its engine's host
+    // The sources of a plugin, listed
+    i64        srcid;      // in flight, else 0
+    u64        srchost;    // whose they are
+    i64        srcloads;   // -1 to ask again, from srcagain on
+    i64        srcagain;
+    Str        srcof;
+    Slice<Str> sources;
+    Arena      srcmem;
+    byte      *srcbase;
 };
 
 struct Perms {
@@ -1730,6 +1867,7 @@ enum : i32 {  // the window's file jobs (FsPut.kind, files.cpp's guifs)
     GFS_WALK,      // the '@' index's walk (mention.cpp, filewalkrun)
     GFS_IMAGE,     // an inline image's read and decode (inline.cpp, inlinerun)
     GFS_LAUNCH,    // Open in browser's check of a file (browse.cpp, browserun)
+    GFS_FOLLOW,    // a delivered plugin's source (debugui.cpp, guidebugfollow)
 };
 
 // A read on the window's pool (GFS_FILE): where its worker
@@ -1739,6 +1877,16 @@ struct GfsFile {
     u8 *buf;
     iz  max;
     b32 image;  // read whole, or not at all past max
+};
+
+// A source of a plugin that this computer delivered to another host,
+// read for its breakpoints (GFS_FOLLOW), at the start of its own Region.
+struct GfsFollow {
+    u64 engine;  // the host's uid
+    Str plugin;
+    Str file;
+    u8 *buf;
+    iz  max;
 };
 
 // A file read into a tab, for the front tab shown only: here on the
@@ -1772,6 +1920,20 @@ struct FileFetch {
 // A file's text view as drawdoc draws it (DocView of chunk messages, a
 // line a block): what to show, where to go, and where it is. The caller
 // keeps it across frames, filling in the inputs each frame.
+enum : u32 {  // LineMark.flags
+    LM_BREAK  = 1<<0,  // a breakpoint
+    LM_OFF    = 1<<1,  //   switched off
+    LM_LOST   = 1<<2,  //   that stops nothing: there is no code there
+    LM_STOP   = 1<<3,  // where a call is stopped
+    LM_CALLER = 1<<4,  // where one of its callers is
+    LM_PICKED = 1<<5,  //   and the frame picked is there
+};
+
+struct LineMark {
+    i32 line;
+    u32 flags;
+};
+
 struct DocLines {
     // In
     b32 wrap;     // at the pane's width, else at FILES_COLS columns
@@ -1790,7 +1952,18 @@ struct DocLines {
     i32 top;      // the line at the view's top, 0-based
     f32 dy;       // how far past its top
     f32 scrollx;
+    i32 peek;     // a line brought into view if out of it, 1-based, else 0
+    // A plugin's source while that is debugged (debugui.cpp): marked in a
+    // column beside the numbers, which takes clicks
+    b32 marked;
+    Slice<i32>      code;   // lines with code: runs' first and last
+    Slice<LineMark> marks;
+    i32             mark;   // the line F9 acts on, else 0
     // Out
+    i32 press;    // the line pressed in the text, else 0
+    b32 peeked;   // the peek was seen to
+    i32 toggle;   // the line whose numbers were clicked, else 0
+    i32 menu;     // the line the text's menu was opened on, else 0, kept
     b32 jumped;   // the jump landed, or the reveal
     b32 restored; // and the restore
     b32 recorded; // top, dy and scrollx are as drawn
@@ -1806,6 +1979,9 @@ struct FileShown {
     f32    winh;
     f32    pad;     // text's origin from wpos, unscrolled
     f32    gutter;
+    f32    column;  // of it, the breakpoints'
+    i32    stopat;  // the lines drawn with the arrow, else 0: where a call
+    i32    pickat;  //   is stopped, and the frame picked's
     f32    scrolly;
     f32    scrollx;
     f32    width;   // laid out at
@@ -2263,6 +2439,8 @@ struct Gui {
     GuiPlugins         plugs;      // the Plugins pane's, and whether
     b32                plugsshown; //   it drew, or a plugin's Settings
     b32                plugspage;  //   page did
+    DebugPane          dbg;        // the Debug pane's, and whether it
+    b32                dbgshown;   //   drew this frame
     i32                helppage;   // the Help window's topic (HELP_*)
     Str                iniversion; // the version that last saved the
                                    // layout file, empty if none said
@@ -2614,6 +2792,8 @@ struct Gui {
     // Undo, in the Sessions pane or else Hosts, above any deploy toast
     TrashToast         trashtoast;
     i32                panefocus;  // PANE_*+1 to bring to the front, else 0
+    u8                 raise[PANE_COUNT];  // panes to bring forward, but not
+                                   // with the focus: frames left (paneraise)
     i32                floatpane;  // PANE_*+1 to float or dock back (OP_FLOAT)
     i32                dockpane;   // PANE_*+1 to dock beside dockwith (OP_DOCKWITH)
     i32                dockwith;
@@ -2861,6 +3041,7 @@ struct Gui {
     b32                held;         // a wake came during the hold
     Str                cfgsnap;      // the config file before an edit
     GuiSession        *drivesess;    // the session OP_MARKSESS remembered
+    i64                debugloads;   // the debugger's loads as of OP_REBUILD
     NavSpot            navmark;      // the transcript's place CHK_NAVPLACE remembered
     i32                navmarkback;  // and Back's and Forward's reach CHK_NAVDEPTH did
     i32                navmarkfwd;
@@ -8154,14 +8335,33 @@ static void updatestatus(Gui *, GuiHost *, b32 idle);
 static void cfgeditrun(Gui *, Arena, Str path);
 static Str  cfgfile(Gui *, Arena *);
 static void setpane(Gui *, i32, b32);
+static void paneraise(Gui *, i32);
 
 static void guiofferask(Gui *);
 static void onoffer(Gui *, Arena, Json *, b32);
+static void guidebugask(Gui *, GuiHost *);
+static void guidebugup(Gui *, GuiHost *, b32);
+static void guidebugreply(Gui *, GuiHost *, Arena, i64, Json *, b32, Str, iz);
+static void guidebugpass(Gui *);
+static void guidebuganew(Gui *, GuiHost *);
+static b32  guidebugstopped(GuiSession *);
+static b32  guidebugbelow(Gui *, GuiSession *);
+static void guidebugclose(Gui *);
+static void guidebugfollowed(Gui *, FsJob *, b32);
+static void guidebugbutton(Gui *, Arena, GuiHost *, Str);
+static b32  guidebugover(Gui *, GuiSession *);
 static void ontermenv(Gui *, Arena, Json *, b32);
 static void termopened(Gui *, GuiSession *, i64, Json *, b32, Str);
 static b32  termapply(Gui *, GuiHost *, Arena, EvRec *);
 static void termcloseall(Gui *);
 static void drawfiles(Gui *);
+static void drawdebug(Gui *);
+static void guidebugitems(Gui *, Arena, DocLines *);
+static void guidebugkeys(Gui *);
+static void guidebugtool(Gui *, Arena, FileTab *);
+static void guidebugmarks(Gui *, Arena *, FileTab *, DocLines *);
+static void guidebugtoggle(Gui *, FileTab *, i32);
+static b32  guidebugnewer(Gui *, FileTab *);
 static void filesweep(Gui *);
 static void filesrelease(Gui *);
 static void filesframe(Gui *);
@@ -8285,6 +8485,10 @@ static void onreply(Gui *g, GuiHost *h, Arena scratch, EvRec *r, Str line)
             g->plugs.id = 0;
             onplugins(g, j, ok, err);
         }
+        return;
+
+    case CMD_DEBUG:
+        guidebugreply(g, h, scratch, id, j, ok, err, line.len);
         return;
 
     case CMD_GRANTS:
@@ -10318,6 +10522,9 @@ static b32 guiapply(Gui *g, GuiHost *h, Arena a, EvRec *r, Str line)
         if (h==g->main && !h->listgot) {
             hostlist(g, h);  // for the new session dialog, and first runs
         }
+        if (h->kind == GH_ENGINE) {
+            guidebugup(g, h, 1);
+        }
         if (h == g->main) {
             blhello(g);
         }
@@ -10348,6 +10555,9 @@ static b32 guiapply(Gui *g, GuiHost *h, Arena a, EvRec *r, Str line)
         if (h == g->main) {
             guiofferask(g);  // its models for thin hosts, as they are now
         }
+        return 1;
+    case EV_DEBUG:
+        guidebugask(g, h);
         return 1;
     case EV_REMOTE:
         onremote(g, h, a, r);
@@ -10697,6 +10907,7 @@ static void reissue(Gui *g)
         case CMD_MCP:
         case CMD_APPROVE:
         case CMD_PLUGINS:
+        case CMD_DEBUG:
             // Each holds an id that its reply clears, until which no
             // other is asked for
             lostreply(g, e, q);
@@ -10704,8 +10915,10 @@ static void reissue(Gui *g)
         }
     }
     // The list again in any case, with sessions begun in what was lost,
-    // so that their subagents' records make views (guirecord)
+    // so that their subagents' records make views (guirecord); and what
+    // is debugged, whose record may have been lost
     guilist(g, e);
+    guidebugask(g, e);
 }
 
 
@@ -10732,9 +10945,12 @@ static GuiHost *addhost(Gui *g, i32 kind, Str name)
     if (kind!=GH_ENGINE && g->spare) {
         h = g->spare;
         g->spare = h->next;
-        Mailbox *inbox = h->inbox;
+        Mailbox  *inbox = h->inbox;
+        GuiDebug *debug = h->debug;
         *h = {};
         h->inbox = inbox;
+        h->debug = debug;
+        guidebuganew(g, h);
     } else {
         h = alloc<GuiHost>(&g->perm);
     }
@@ -11662,6 +11878,7 @@ static void onremote(Gui *g, GuiHost *h, Arena a, EvRec *r)
             guiupdate(g, h);
         }
         guilist(g, h);
+        guidebugup(g, h, jsonflag(jsonget(r->root, "anew"), 0));
         ImgFetch *f = &g->img.fetch;
         if (f->s && f->s->host==h && f->id) {
             imgrequest(g);  // its reply may have gone with the link
@@ -13604,6 +13821,7 @@ enum {
     TOAST_NONE,
     TOAST_ASK,
     TOAST_DONE,
+    TOAST_STOP,  // a call of a plugin's, in the debugger (guidebugtoast)
 };
 
 static void gui_tray(Gui *, Arena, i32);
@@ -13716,8 +13934,8 @@ static void toastshow(Gui *g, Arena scratch, GuiSession *root, i32 kind, Str tit
     }
     if (!os_guitoast(g->os, scratch, root->toastid, title, body)) {
         g->toastsflash++;
-        os_guiflash(g->os, kind==TOAST_ASK ? FLASH_UNTILFOCUSED : FLASH_BRIEFLY);
-    } else if (HOST_WINDOWS && kind==TOAST_ASK) {
+        os_guiflash(g->os, kind==TOAST_DONE ? FLASH_BRIEFLY : FLASH_UNTILFOCUSED);
+    } else if (HOST_WINDOWS && kind!=TOAST_DONE) {
         // Windows 11 keeps no balloon once it goes: the taskbar's button
         // tells of the ask until it is answered
         os_guiflash(g->os, FLASH_UNTILFOCUSED);
@@ -13769,6 +13987,8 @@ static void toastpass(Gui *g)
         b32 moot = r->gone || toastlooking(g, r);
         if (r->toastkind == TOAST_ASK) {
             moot |= !(g->notify & NOTIFY_ALLOW) || !toastasks(g, r, now, 0, 0);
+        } else if (r->toastkind == TOAST_STOP) {
+            moot |= !(g->notify & NOTIFY_ALLOW) || guidebugover(g, r);
         } else {
             moot |= !(g->notify & NOTIFY_DONE) || (r->view && r->view->busy);
         }
@@ -13840,7 +14060,7 @@ static b32 sessworking(Gui *g, GuiSession *s)
     GuiHost *h    = s->host;
     b32      live = h->kind==GH_ENGINE ? !g->enginegone : h->up && !h->closing;
     return v && live && !s->gone && !s->readonly && v->busy && !v->asks &&
-           v->state!=LIVE_PAUSED && v->state!=LIVE_TASK;
+           v->state!=LIVE_PAUSED && v->state!=LIVE_TASK && !guidebugstopped(s);
 }
 
 // The platform could not hold the system awake, why a literal: said in
@@ -13947,6 +14167,8 @@ static void gui_toasted(Gui *g, i32 id)
         if (toastasks(g, root, os_time(g->os), &who, 0)) {
             sel = who;
         }
+    } else if (root->toastkind==TOAST_STOP && root->toastsel) {
+        sel = root->toastsel;
     }
     toastgone(g, root);
     g->toastclicks++;
@@ -13967,7 +14189,7 @@ static void gui_toastfail(Gui *g, i32 id, Str why)
     for (GuiSession *s = g->sessions; s && id>0; s = s->next) {
         if (s->toastid==id && s->toastkind) {
             g->toastsflash++;
-            os_guiflash(g->os, s->toastkind==TOAST_ASK ? FLASH_UNTILFOCUSED : FLASH_BRIEFLY);
+            os_guiflash(g->os, s->toastkind==TOAST_DONE ? FLASH_BRIEFLY : FLASH_UNTILFOCUSED);
         }
     }
 }
@@ -14064,6 +14286,7 @@ static b32 gobackground(Gui *g)
         termcloseall(g);
         filesrelease(g);     // the files, read again when shown
         termcloseengine(g);  // and those whose term.open is still in flight
+        guidebugclose(g);    // what is stopped in the debugger goes on
         Arena hp = newarena(os_reserve(g->os, (iz)1<<30));
         g->host  = hp.beg ? newhost(g->os, &hp, g->frame, &hc, &why) : 0;
         why      = g->host ? Str{} : why.len ? why : Str("out of memory");
@@ -14306,6 +14529,7 @@ static void browseprune(Gui *, Arena);
 #include "term.cpp"
 #include "files.cpp"
 #include "navgui.cpp"  // after files.cpp and term.cpp: FileTab, TermTab
+#include "debugui.cpp" // after files.cpp and navgui.cpp: filesopen, navjump
 #include "inline.cpp"  // after files.cpp and navgui.cpp: guifsput, navjump
 #include "chartui.cpp" // after inline.cpp: its cache holds charts' data
 #include "mathui.cpp"
@@ -14990,6 +15214,7 @@ static void drainmail(Gui *g, i64 now)
         enginestopped(g);
     }
     kidsweep(g);  // subagents on other hosts, as the records name them
+    guidebugpass(g);
     toastpass(g);
     awakepass(g);
     if (g->drive && g->drivewait && drivewaitdone(g)) {
@@ -15719,6 +15944,20 @@ static void setpane(Gui *g, i32 pane, b32 show)
         g->panefocus   = pane + 1;
         g->layoutfocus = 0;
     }
+}
+
+// Show a pane, its tab in front in its place, but leave the focus where
+// it is, for the user may be typing: a call stopped in the debugger, say
+// (paneraised). It takes a few frames, should it have had no place.
+enum : u8 { RAISE_FRAMES = 12 };
+static void paneraise(Gui *g, i32 pane)
+{
+    if (!g->panes[pane]) {
+        g->panes[pane] = 1;
+        ImGui::MarkIniSettingsDirty();
+    }
+    g->raise[pane] = RAISE_FRAMES;
+    scheddirty(&g->sched);
 }
 
 static void snapshot(Gui *g)
@@ -16690,6 +16929,8 @@ enum : i32 {
                   // drivedragfx (GEV_DRAG)
     OP_IFDRAGLOAD,// unless the platform says what a drag holds before its
                   // drop (no GUI_NODRAGLOAD), skip dx ops
+    OP_REBUILD,   // write a file in --cwd again as it is, as a build would
+    OP_MARKLINE,  // bring the front file's line //@text into view
     OP_IFFARMG,   // unless the remote host's login shell has gui.py's fake
                   // mg as $VISUAL (PROSPERO_TEST_FARMG), skip dx ops
     OP_IFFARGVIM, // unless gui.py's fake gvim, which reaches the remote
@@ -16852,6 +17093,8 @@ enum : i32 {
     T_PRESSED,     // T_NAMED's item, where it was at the drag's OP_DOWN
     T_POINTER,     // where the pointer was last moved, for a drag on
     T_PROMPTSPLIT, // the dock splitter above the Prompt, at its middle
+    T_MARKDOT,     // the front file's line //@text: its breakpoint column
+    T_MARKTEXT,    // and its text
 };
 
 enum : i32 {
@@ -17913,6 +18156,15 @@ enum : i32 {
                   // (plugoffers and those after it)
     W_PLUGFROM,   // the Plugins pane's plugin text is on, delivered by
                   // this computer
+    W_DEBUG,      // text "NAME|STATE|MARK": the plugin NAME, in the
+                  // debugger, is as STATE says (drivedebug)
+    W_DEBUGMARKS, // Files shows a source, with its breakpoint column (dx 1)
+                  // or without
+    W_DEBUGLINE,  // Files shows the source, its line //@text in view with
+                  // the arrow of what is stopped (dx 0), or of the frame
+                  // picked (dx 1)
+    W_DEBUGROW,   // the shown session's row (dx 0), or the row of the one
+                  // OP_MARKSESS remembered (dx 1), says it is stopped
 };
 
 static Str waitnames[] = {
@@ -17945,8 +18197,10 @@ static Str waitnames[] = {
     "a setting's value", "an external terminal", "the named item to settle",
     "the subagents' progress",
     "a plugin's state", "a plugin's line", "a plugin delivered from here",
+    "the debugger", "the source's breakpoint column", "the source's line",
+    "the row of a session stopped",
 };
-static_assert(countof(waitnames) == W_PLUGFROM+1);
+static_assert(countof(waitnames) == W_DEBUGROW+1);
 
 enum : i32 {
     KEY_CTRL  = 1,
@@ -25984,6 +26238,162 @@ static DriveOp pluginsops[] = {
     {OP_CLOSE, 0, 0, 0, 0, ""},
 };
 
+// --debug: a plugin debugged. [plugin stops] is tests/plugins/stops.c,
+// built where that isn't, a copy of which is below --cwd by the same
+// trailing part of its path. The checklist names its lines by their
+// comments. bare has no line info, and stuck, the same module set to trap
+// as it starts, is off at first.
+#define MOVEDOWN(t, text) {OP_MOVE, t, 0, 0, 100, text}, {OP_DOWN, 0, 0, 0, 60, ""}
+#define PRESS(t, text, ms) MOVEDOWN(t, text), {OP_UP, 0, 0, 0, ms, ""}
+#define STROKE(k, ms) {OP_KEYDOWN, 0, k, 0, 50, ""}, {OP_KEYUP, 0, k, 0, ms, ""}
+#define DEBUG(text) {OP_WAIT, W_DEBUG, 0, 0, 10000, text}
+#define STOPPED(line) {OP_WAIT, W_DEBUGLINE, 0, 0, 5000, line}
+static DriveOp debugops[] = {
+    {OP_WAIT, W_ENGINE, 0, 0, 10000, ""},
+    {OP_WAIT, W_CONFIG, 0, 0, 10000, ""},
+    {OP_MARK, 0, 0, 0, 1000, ""},
+    FIRSTRUN(0),
+    {OP_NEWSESSION, 0, 0, 0, 0, ""},
+    {OP_WAIT, W_SESSION, 0, 0, 10000, ""},
+    {OP_MARKSESS, 0, 0, 0, 0, ""},
+    // The Debug pane lists the plugins, each with Debug, or why not
+    {OP_CHECK, CHK_PANECLOSED, 0, 0, 0, "Debug"},
+    SHOWPANE("Debug"),
+    {OP_WAIT, W_NAMED, 0, 0, 10000, "debug start stops"},
+    {OP_WAIT, W_NAMED, 0, 0, 5000, "debug start bare"},
+    {OP_SHOT, 0, 0, 0, 300, "debug-plugins"},
+    // Debug, in the Plugins pane: it loads for debugging, the Debug pane
+    // comes forward with the focus, and its source opens in Files
+    SHOWPANE("Plugins"),
+    {OP_WAIT, W_PLUGIN, 0, 0, 10000, "stops|on|"},
+    PRESS(T_NAMED, "plugin stops", 300),
+    {OP_WAIT, W_NAMED, 0, 0, 5000, "plugin debug stops"},
+    PRESS(T_NAMED, "plugin debug stops", 300),
+    DEBUG("stops|on|"),
+    {OP_WAIT, W_FILEREADY, 0, 0, 10000, ""},
+    {OP_CHECK, CHK_FILETABS, 0, 0, 0, "*stops.c"},
+    {OP_WAIT, W_DEBUGMARKS, 1, 0, 5000, ""},
+    {OP_CHECK, CHK_PANEFOCUS, 0, 0, 0, "Debug"},
+    // A click beside a line sets a breakpoint. A call stops there, shown
+    // in Files, and the Prompt keeps the keyboard
+    {OP_MARKLINE, 0, 0, 0, 500, "recurse"},
+    {OP_MOVE, T_MARKDOT, 0, 0, 500, "recurse"},
+    {OP_SHOT, 0, 0, 0, 300, "debug-hover"},
+    PRESS(T_MARKDOT, "recurse", 300),
+    DEBUG("stops|break|recurse"),
+    PRESS(T_PROMPT, "", 300),
+    {OP_PROMPT, 0, 0, 0, 100, "Debug a plugin's tool: recurse"},
+    DEBUG("stops|breakpoint|recurse"),
+    STOPPED("recurse"),
+    {OP_WAIT, W_DEBUGROW, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_PANEFOCUS, 0, 0, 0, "Prompt"},
+    {OP_SHOT, 0, 0, 0, 300, "debug-stopped"},
+    // Into the call, by its key, which works from the Prompt; the
+    // breakpoint off, by its box, out, and over
+    STROKE(GKEY_F11, 100),
+    DEBUG("stops|step|least"),
+    STOPPED("least"),
+    PRESS(T_NAMED, "debug break on stops.c", 300),
+    DEBUG("stops|breakoff|recurse"),
+    SHIFTKEY(GKEY_F11, 100),
+    DEBUG("stops|step|recurse"),
+    STROKE(GKEY_F10, 100),
+    DEBUG("stops|step|add"),
+    STOPPED("add"),
+    // The caller's line, by its frame; its line shows, as does the stop's
+    PRESS(T_NAMED, "debug frame 1", 300),
+    {OP_WAIT, W_DEBUGLINE, 1, 0, 5000, "torecurse"},
+    {OP_SHOT, 0, 0, 0, 300, "debug-caller"},
+    // F9, on the line last clicked in Files, sets one and removes it
+    {OP_MARKLINE, 0, 0, 0, 500, "add"},
+    PRESS(T_MARKTEXT, "add", 300),
+    STROKE(GKEY_F9, 100),
+    DEBUG("stops|break|add"),
+    STROKE(GKEY_F9, 100),
+    DEBUG("stops|nobreak|add"),
+    // To a line, by its menu; then to the call's end
+    {OP_MARKLINE, 0, 0, 0, 500, "digit"},
+    {OP_MOVE, T_MARKTEXT, 0, 0, 100, "digit"},
+    {OP_RDOWN, 0, 0, 0, 60, ""},
+    {OP_RUP, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_POPUP, 0, 0, 0, ""},
+    {OP_SHOT, 0, 0, 0, 300, "debug-menu"},
+    PRESS(T_NAMED, "Run to this line", 300),
+    DEBUG("stops|line|digit"),
+    STOPPED("digit"),
+    STROKE(GKEY_F5, 100),
+    {OP_WAIT, W_SAID, 0, 0, 10000, "Debugged recurse."},
+    DEBUG("stops|on|"),
+    // A trap stops, saying why, and only goes on to its end
+    {OP_PROMPT, 0, 0, 0, 100, "Debug a plugin's tool: trap"},
+    DEBUG("stops|trap|trap"),
+    STOPPED("trap"),
+    {OP_WAIT, W_NAMED, 0, 0, 5000, "debug why"},
+    {OP_SHOT, 0, 0, 0, 300, "debug-trap"},
+    PRESS(T_NAMED, "debug continue", 300),
+    {OP_WAIT, W_SAID, 0, 0, 10000, "Debugged trap."},
+    // Its source newer than its module, Files says so, until a build,
+    // which loads for debugging too, with the breakpoint there was
+    {OP_REBUILD, 0, 0, 0, 1500, "tests/plugins/stops.c"},
+    PRESS(T_MARKTEXT, "trap", 1500),
+    {OP_CHECK, CHK_FILENOTE, 0, 0, 0, "It has changed since the plugin was built"},
+    {OP_REBUILD, 0, 0, 0, 100, "stops.wasm"},
+    DEBUG("stops|again|"),
+    DEBUG("stops|breakoff|recurse"),
+    // 6 s: the layout is saved up to 5 s after the last file opened
+    {OP_MOVE, T_EMPTY, 0, 0, 6000, ""},
+    {OP_MARK, 0, 0, 0, 3000, ""},
+    {OP_CHECK, CHK_FILEQUIET, 0, 0, 0, ""},
+    {OP_CHECK, CHK_FILENOTE, 1, 0, 0, "It has changed since the plugin was built"},
+    // A call of another session's stops: its row says so, and a toast,
+    // whose click goes there
+    PRESS(T_NAMED, "debug break on stops.c", 300),
+    DEBUG("stops|break|recurse"),
+    {OP_PROMPT, 0, 0, 0, 100, "Debug a plugin's tool later: recurse"},
+    {OP_NEWSESSION, 0, 0, 0, 0, ""},
+    {OP_WAIT, W_SESSION, 0, 0, 10000, ""},
+    {OP_TOASTMARK, 0, 0, 0, 0, ""},
+    DEBUG("stops|breakpoint|recurse"),
+    {OP_WAIT, W_DEBUGROW, 1, 0, 5000, ""},
+    {OP_WAIT, W_TOAST, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_TOAST, 0, 0, 0, "stops: Stopped at a breakpoint, in its tool recurse"},
+    {OP_CHECK, CHK_FILETABS, 0, 0, 0, ""},
+    {OP_SHOT, 0, 0, 0, 300, "debug-elsewhere"},
+    {OP_TOASTCLICK, 0, 0, 0, 500, ""},
+    STOPPED("recurse"),
+    {OP_CHECK, CHK_MARKSHOWN, 0, 0, 0, ""},
+    // Stop debugging, by its key: the call goes on, and the column goes
+    SHIFTKEY(GKEY_F5, 100),
+    DEBUG("stops|off|"),
+    {OP_WAIT, W_SAID, 0, 0, 10000, "Debugged recurse."},
+    {OP_WAIT, W_DEBUGMARKS, 0, 0, 5000, ""},
+    // Files' button, on while it is debugged; the focus stays there
+    PRESS(T_NAMED, "file debug", 300),
+    DEBUG("stops|on|"),
+    {OP_CHECK, CHK_PANEFOCUS, 0, 0, 0, "Files"},
+    {OP_WAIT, W_NAMED, 0, 0, 5000, "debug state"},
+    {OP_WAIT, W_DEBUGMARKS, 1, 0, 5000, ""},
+    {OP_SHOT, 0, 0, 0, 300, "debug-files"},
+    PRESS(T_NAMED, "file debug", 300),
+    DEBUG("stops|off|"),
+    // One that traps as it starts stops at its first line, and there,
+    // for no session, so in the one shown. A pause waits for a call
+    {OP_CFGSET, 0, 0, 0, 0, "plugin stuck enabled PROSPERO_TEST_YES"},
+    DEBUG("stuck|failed|"),
+    {OP_WAIT, W_NAMED, 0, 0, 5000, "debug start stuck"},
+    PRESS(T_NAMED, "debug start stuck", 300),
+    DEBUG("stuck|entry|initialize"),
+    STOPPED("initialize"),
+    {OP_SHOT, 0, 0, 0, 300, "debug-entry"},
+    PRESS(T_NAMED, "debug continue", 300),
+    DEBUG("stuck|trap|inittrap"),
+    STOPPED("inittrap"),
+    PRESS(T_NAMED, "debug stop", 300),
+    DEBUG("stuck|off|"),
+    {OP_SUMMARY, 0, 0, 0, 0, ""},
+    {OP_CLOSE, 0, 0, 0, 0, ""},
+};
+
 static DriveOp changesops[] = {
     {OP_WAIT, W_ENGINE, 0, 0, 10000, ""},
     {OP_WAIT, W_CONFIG, 0, 0, 10000, ""},
@@ -28587,6 +28997,61 @@ static ImGuiDockNode *rootsplit(Gui *g)
 // One drawn last frame wins over one gone since (its rect left as it
 // was), then an exact name over a longer one: "connect r" is not the
 // stale "connect rw", nor the Hosts pane's after it was hidden.
+// The line of the debugger's fixture, tests/plugins/stops.c below --cwd,
+// whose comment is //@MARK, by which its tests name its lines, else 0.
+static i32 drivemark(Gui *g, Arena a, Str mark)
+{
+    Str path = join(&a, g->drivecwd, "tests/plugins/stops.c");
+    Str rest = os_read(g->os, &a, path, 1<<20).data;
+    for (i32 n = 1; rest.len; n++) {
+        Cut c = cut(rest, '\n');
+        rest = c.tail;
+        iz at = find(c.head, "//@");
+        if (at>=0 && trim(cuthead(c.head, at+3))==mark) {
+            return n;
+        }
+    }
+    return 0;
+}
+
+// Whether a plugin is, in the debugger, as "NAME|STATE|MARK" says. STATE:
+//
+//     off, on     it isn't being debugged; it is, its build for that
+//                 runs, and nothing is stopped
+//     again       and has loaded since OP_REBUILD
+//     break       it has a breakpoint at the line //@MARK, switched on,
+//     breakoff      or off,
+//     nobreak       or none
+//     a stop's kind, its frame shown at the line //@MARK
+static b32 drivedebug(Gui *g, Arena scratch, Str text)
+{
+    Cut       name = cut(text, '|');
+    Cut       want = cut(name.tail, '|');
+    Str       s    = want.head;
+    GuiDebug *d    = guidebugof(plughost(g));
+    DebugRow *r    = guidebugrow(d, name.head);
+    i32       line = want.tail.len ? drivemark(g, scratch, want.tail) : 0;
+    if (!r) {
+        return 0;
+    } else if (s == "off") {
+        return !r->on && !r->debugged && !r->loading;
+    } else if (s == "failed") {
+        return !r->on && r->failed && !r->loading;
+    } else if (s=="on" || s=="again") {
+        return r->on && r->debugged && !r->loading && !r->stop &&
+               (s=="on" || d->loads>g->debugloads);
+    } else if (s=="break" || s=="breakoff" || s=="nobreak") {
+        for (iz i = 0; i < r->breaks.len; i++) {
+            if (guidebugat(&r->breaks[i]) == line) {
+                return s == (r->breaks[i].off ? Str("breakoff") : Str("break"));
+            }
+        }
+        return s == "nobreak";
+    }
+    return r->stop && r->kind==s && line && r->frame<r->frames.len &&
+           r->frames[r->frame].line==line;
+}
+
 static ImVec2 namedpos(Gui *g, Str text)
 {
     i32    now  = ImGui::GetFrameCount();
@@ -28745,6 +29210,12 @@ static ImVec2 targetpos(Gui *g, Arena scratch, i32 t)
         Int n = parseint(g->ops[g->drivepc-1].text);
         return n.ok ? filelineat(g, (i32)n.val, 2*g->scale) : v2(-1, -1);
     }
+    case T_MARKDOT: {
+        ImVec2 p = filelineat(g, drivemark(g, scratch, g->ops[g->drivepc-1].text), 0);
+        return p.x<0 ? p : v2(g->fshown.wpos.x + g->fshown.pad + g->fshown.column/2, p.y);
+    }
+    case T_MARKTEXT:
+        return filelineat(g, drivemark(g, scratch, g->ops[g->drivepc-1].text), 2*g->scale);
     case T_SIDELINK:      return rectcenter(g->rects[RECT_SIDELINK]);
     case T_CODEBLOCK:     return rectcenter(g->rects[RECT_CODEBLOCK]);
     case T_CODECOPY:      return rectcenter(g->rects[RECT_CODECOPY]);
@@ -30592,6 +31063,24 @@ static b32 drivewaitdone(Gui *g)
                find(plugtoolsline(g, &g->frame, name.head), name.tail)>=0 ||
                find(plugrolesline(g, &g->frame, name.head), name.tail)>=0 ||
                find(plughostsline(g, &g->frame, name.head), name.tail)>=0;
+    }
+    case W_DEBUG:
+        return drivedebug(g, g->frame, g->ops[g->drivepc-1].text);
+    case W_DEBUGMARKS:
+        return g->filesdrawn && g->fshown.v &&
+               (g->fshown.column>0) == (g->ops[g->drivepc-1].dx!=0);
+    case W_DEBUGLINE: {
+        DriveOp   *op = &g->ops[g->drivepc-1];
+        FileShown *fs = &g->fshown;
+        i32        n  = drivemark(g, g->frame, op->text);
+        f32        y  = filelineat(g, n, 0).y;
+        return n && g->filesdrawn && fs->v && fs->column>0 &&
+               (op->dx!=0 ? fs->pickat : fs->stopat)==n &&
+               y>=fs->wpos.y && y<=fs->wpos.y+fs->winh;
+    }
+    case W_DEBUGROW: {
+        GuiSession *s = g->ops[g->drivepc-1].dx!=0 ? g->drivesess : g->sess;
+        return s && s->haltshown && s->haltshown>=ImGui::GetFrameCount()-1;
     }
     case W_PLUGFROM:
         for (iz i = 0; i < g->plugs.rows.len; i++) {
@@ -34647,6 +35136,24 @@ static void drivestep(Gui *g)
             g->drivefails++;
         }
     } break;
+    case OP_REBUILD: {
+        Arena     a    = g->frame;
+        Str       path = join(&a, g->drivecwd, op->text);
+        Read      r    = os_read(g->os, &a, path, 1<<24);
+        GuiDebug *d    = guidebugof(plughost(g));
+        g->debugloads = d ? d->loads : 0;
+        if (r.err || !os_write(g->os, a, path, r.data)) {
+            guilog(g, "drive: FAIL could not write the file again");
+            g->drivechecks++;
+            g->drivefails++;
+        }
+    } break;
+    case OP_MARKLINE:
+        if (filefront(g)) {
+            filefront(g)->peek = drivemark(g, g->frame, op->text);
+            scheddirty(&g->sched);
+        }
+        break;
     case OP_PROMPT:
         guiprompt(g, op->text);
         break;
@@ -35752,6 +36259,8 @@ static Str guiusage =
 "                 Plan window, the toggle and /plan\n"
 "  --changes      the branch on the session bar and the Changes pane, in a\n"
 "                 --cwd that is a git repository\n"
+"  --debug        a plugin debugged: breakpoints in Files, stops, steps, a\n"
+"                 trap, a build, a stop of another session's call\n"
 "  --terminal     the Terminal pane: Ctrl+`, typing, a resize, exit\n"
 "  --a11y         accessibility: the tree a tool sees, its names, focus\n"
 "  --a11y-off     with [ui] accessibility = off: nothing installed for tools\n"
@@ -35992,7 +36501,7 @@ static i32 gui_main(Os *os, Arena mem, Str *args, i32 nargs)
     b32 background = 0, attach = 0, remote = 0, compose = 0, sidebar = 0, plan = 0;
     b32 launch = 0, first = 0, mcp = 0, hosttask = 0, changes = 0, thin = 0;
     b32 terminal = 0, a11y = 0;
-    b32 containers = 0, builtin = 0, memsoak = 0, plugins = 0;
+    b32 containers = 0, builtin = 0, memsoak = 0, plugins = 0, debug = 0;
     i64 history = 0;
     Str opendir = {};  // prospero DIR, as given
     i32 bench   = 0;
@@ -36047,6 +36556,8 @@ static i32 gui_main(Os *os, Arena mem, Str *args, i32 nargs)
             changes = probe = 1;
         } else if (a == "--plugins") {
             plugins = probe = 1;
+        } else if (a == "--debug") {
+            debug = probe = 1;
         } else if (a == "--terminal") {
             terminal = probe = 1;
         } else if (a == "--a11y") {
@@ -36141,7 +36652,7 @@ static i32 gui_main(Os *os, Arena mem, Str *args, i32 nargs)
     if (drive || idle || streamtest || e2e || settings || enginestop ||
             background || attach || remote || compose || sidebar || plan || launch ||
             first || mcp || hosttask || changes || plugins || thin || containers || terminal || a11y ||
-            builtin || memsoak) {
+            builtin || memsoak || debug) {
         g->drive = 1;
         if (memsoak) {
             g->ops  = memsoakops;
@@ -36185,6 +36696,9 @@ static i32 gui_main(Os *os, Arena mem, Str *args, i32 nargs)
         } else if (plugins) {
             g->ops  = pluginsops;
             g->nops = countof(pluginsops);
+        } else if (debug) {
+            g->ops  = debugops;
+            g->nops = countof(debugops);
         } else if (compose) {
             g->ops  = compose==1 ? composeops : compose2ops;
             g->nops = compose==1 ? countof(composeops) : countof(compose2ops);

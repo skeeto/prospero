@@ -1781,6 +1781,7 @@ extern "C" void w32gui_inject(void *p, int kind, float x, float y,
             'R', VK_UP, VK_DOWN, 'V', 'B', '2', VK_OEM_COMMA, 'S', VK_OEM_3,
             VK_BACK, VK_LEFT, 'D', 'K', 'O', 'W', VK_F3, VK_F10, 'Z',
             VK_RIGHT, VK_OEM_4, VK_OEM_6, 'L', VK_F1, VK_DELETE,
+            VK_F5, VK_F6, VK_F9, VK_F11,
         };
         BYTE state[256];
         GetKeyboardState(state);

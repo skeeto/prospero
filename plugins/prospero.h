@@ -413,10 +413,11 @@ int prospero_display(void *src, int len);
 
 // Add a message to the plugin's log, which the user can read in the
 // Plugins pane, and in the state directory's plugins/logs/NAME.log,
-// started over at each load; it is the way to debug a plugin, and has
-// Prospero's own lines too, on loading and failing. Long messages
-// are cut, and a plugin that logs too much has messages dropped, with a
-// count of them in their place.
+// started over at each load. It has Prospero's own lines too, on loading
+// and failing. Long messages are cut, and a plugin that logs too much
+// has messages dropped, with a count of them in their place. To stop a
+// call at a line and step through it, see README.md, "Debugging a
+// plugin".
 PROSPERO_IMPORT_(log)
 void prospero_log(int level, void *msg, int len);
 

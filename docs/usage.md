@@ -71,7 +71,11 @@ subagents, which the agent is told of. It also turns the session's sandbox
 on or off and limits its commands' network, over the configuration.
 View → Plugins shows the Plugins pane: the plugins that judge the agent's
 tool calls ([configuration](configuration.md), "Plugins"), each with its
-state and what is wrong, and the picked one's log.
+state and what is wrong, and the picked one's log. Its Debug button, or
+the one that the Files pane has over a plugin's source, debugs a plugin:
+breakpoints are set beside the source's lines in Files, which shows
+where a call has stopped, and View → Debug steps it and shows its stack
+([plugins](../plugins/README.md), "Debugging a plugin").
 Session → Open file... (Ctrl+O, Cmd+O) shows a file on the session's host
 (this computer, or another whose engine reads it for the window) in the
 Files pane, hidden until then: in a tab of the session shown, its lines

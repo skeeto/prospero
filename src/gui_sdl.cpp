@@ -2603,6 +2603,10 @@ static void os_guiinject(Os *os, GuiEvent *ge)
             {SDLK_L,      SDL_SCANCODE_L},
             {SDLK_F1,     SDL_SCANCODE_F1},
             {SDLK_DELETE, SDL_SCANCODE_DELETE},
+            {SDLK_F5,     SDL_SCANCODE_F5},
+            {SDLK_F6,     SDL_SCANCODE_F6},
+            {SDLK_F9,     SDL_SCANCODE_F9},
+            {SDLK_F11,    SDL_SCANCODE_F11},
         };
         e.type         = ge->down ? SDL_EVENT_KEY_DOWN : SDL_EVENT_KEY_UP;
         e.key.windowID = id;

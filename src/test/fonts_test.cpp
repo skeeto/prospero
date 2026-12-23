@@ -122,7 +122,7 @@ static void test_fonts(Test *t)
         }
     }
     expect(t, "fonts.invisible.drawn", istr(&a, drawn), "0");
-    expect(t, "fonts.icons.count", istr(&a, icons), "33");
+    expect(t, "fonts.icons.count", istr(&a, icons), "36");
 
     // Emoji: those models write in Twemoji's subset, and what a font
     // ahead of it has left out of it, to stay text

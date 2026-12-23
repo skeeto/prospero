@@ -5541,10 +5541,10 @@ static Str blocktext(Arena *a, Doc *d, DocBlock *b)
 // is asked for), or to where the view was, and wrapped at the
 // pane's width or else at FILES_COLS columns, scrolled sideways. Find
 // hits (dl->find) are marked, and one revealed is scrolled to only if
-// it is out of view, or under the bar covering the view's top. Until
-// the pane has settled its size (its first frame, a layout applied, a
-// height that changed) a jump or a restore is made again each frame,
-// and not reported done, nor the place recorded.
+// it is out of view, or under the bar covering the view's top, as is
+// the line to peek at. Until the pane has settled its size (its first
+// frame, a layout applied, a height that changed) a jump or a restore is
+// made again each frame, and not reported done, nor the place recorded.
 static f32 linesy(View *v, Gui *g, f32 width, f32 pad, i32 line)
 {
     i32 ci = line / FILES_CHUNK;
@@ -5566,6 +5566,88 @@ static f32 linesh(View *v, Gui *g, f32 width, i32 line)
     MsgLayout *ml = msglayout(v, ci, &g->measure, width, g->scale);
     i32        k  = line % FILES_CHUNK;
     return k<ml->blocks.len ? ml->blocks[k].bl->h : 0;
+}
+
+// The line at y from the top of the first, 1-based, 0 for none.
+static i32 linesat(View *v, Gui *g, f32 width, f64 y)
+{
+    i32 ci = viewfind(v, y<0 ? 0 : y);
+    if (ci < 0) {
+        return 0;
+    }
+    ViewMsg   *m  = &v->msgs[ci];
+    MsgLayout *ml = msglayout(v, ci, &g->measure, width, g->scale);
+    f32        ry = (f32)(y - m->top);
+    iz         lo = 0, hi = ml->blocks.len;
+    while (hi-lo > 1) {
+        iz mid = lo + (hi - lo)/2;
+        if (ml->blocks[mid].y <= ry) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    return m->line0 + (i32)lo;
+}
+
+// The line under the mouse in a view of lines at wpos, scrolled to
+// scrolly, else 0.
+static i32 linesunder(View *v, Gui *g, f32 width, f32 pad, ImVec2 wpos, f64 scrolly)
+{
+    f64 y = ImGui::GetIO().MousePos.y - wpos.y + scrolly;
+    i32 n = v->msgs.len ? linesat(v, g, width, y - pad) : 0;
+    return n && y<=linesy(v, g, width, pad, n-1)+linesh(v, g, width, n-1) ? n : 0;
+}
+
+// What the column by a source's line numbers shows of a line, from x,
+// its first row's middle at y (guidebugmarks): a breakpoint's dot, a
+// ring if it is off or no code is there, faint where a click would set
+// one; and an arrow where a call is stopped, or a caller of what is.
+static void drawlinemark(Gui *g, ImDrawList *dr, f32 x, f32 y, f32 adv, u32 flags, b32 faint)
+{
+    Palette *pal = g->pal;
+    f32      r   = 0.5f*adv;
+    ImVec2   c   = v2(x + 0.9f*adv, y);
+    if (flags&LM_BREAK && !(flags&(LM_OFF|LM_LOST))) {
+        dr->AddCircleFilled(c, r, pal->bad);
+    } else if (flags & LM_BREAK) {
+        u32 col = flags&LM_LOST ? pal->paneldim : pal->bad;
+        dr->AddCircle(c, r - 0.5f*g->scale, col, 0, 1.5f*g->scale);
+    } else if (faint) {
+        dr->AddCircleFilled(c, r, fade(pal->bad, 0.4f));
+    }
+    if (flags & (LM_STOP|LM_CALLER)) {
+        f32 x0  = x + 1.75f*adv;
+        f32 x1  = x0 + 0.95f*adv;
+        u32 col = flags&(LM_STOP|LM_PICKED) ? pal->amber : fade(pal->amber, 0.5f);
+        dr->AddTriangleFilled(v2(x0, y-r), v2(x1, y), v2(x0, y+r), col);
+    }
+}
+
+// The flags of all that a line's marks say: a breakpoint there that can
+// stop a call counts over one that can't.
+static u32 linemarks(DocLines *dl, i32 line)
+{
+    u32 flags = 0;
+    b32 live  = 0;
+    for (iz i = 0; i < dl->marks.len; i++) {
+        if (dl->marks[i].line == line) {
+            u32 f = dl->marks[i].flags;
+            flags |= f;
+            live  |= f&LM_BREAK && !(f&(LM_OFF|LM_LOST));
+        }
+    }
+    return live ? flags & ~(u32)(LM_OFF|LM_LOST) : flags;
+}
+
+static b32 linecoded(DocLines *dl, i32 line)
+{
+    for (iz i = 0; i+1 < dl->code.len; i += 2) {
+        if (line>=dl->code[i] && line<=dl->code[i+1]) {
+            return 1;
+        }
+    }
+    return 0;
 }
 
 // Lay out the chunks from y0 to y1, then the tops again.
@@ -5595,7 +5677,8 @@ static Str drawlines(Gui *g, Arena scratch, DocView *d, char const *id, Str name
     for (i32 n = dl->lines; n >= 10; n /= 10) {
         digits++;
     }
-    f32 gutter = (f32)(digits + 2)*adv;
+    f32 column = dl->marked ? 3*adv : 0;
+    f32 gutter = column + (f32)(digits + 2)*adv;
     f32 width  = 0;
     if (dl->wrap) {
         width = (f32)(i32)(avail.x - st.ScrollbarSize - 2*pad - gutter);
@@ -5608,6 +5691,7 @@ static Str drawlines(Gui *g, Arena scratch, DocView *d, char const *id, Str name
                   winh!=dl->lasth;
     dl->lasth    = winh;
     dl->jumped   = 0;
+    dl->peeked   = 0;
     dl->restored = 0;
     dl->recorded = 0;
 
@@ -5712,6 +5796,20 @@ static Str drawlines(Gui *g, Arena scratch, DocView *d, char const *id, Str name
         wantx = dl->wrap ? 0 : dl->scrollx;
         dl->restored = !pending;
     }
+    if (dl->peek>0 && v->msgs.len) {
+        i32 line = dl->peek<=dl->lines ? dl->peek-1 : dl->lines-1;
+        f64 from = want>=0 ? want : cur;
+        f64 y    = linesy(v, g, width, pad, line);
+        lineslay(v, g, width, adv, fm.lineh, y-winh, y+winh);
+        y = linesy(v, g, width, pad, line);
+        f32 h = linesh(v, g, width, line);
+        if (y<from+dl->covered || y+h>from+vish) {
+            want  = y + h/2 - vish/2;
+            want  = want<0 ? 0 : want;
+            wantx = 0;
+        }
+        dl->peeked = !pending;
+    }
 
     // What is shown, and a screen each way, laid out, the top kept on
     // the line it is on as heights above it settle
@@ -5750,9 +5848,43 @@ static Str drawlines(Gui *g, Arena scratch, DocView *d, char const *id, Str name
     f32    sx   = dl->wrap ? 0 : ImGui::GetScrollX();
     TextArea ta = {v, wpos, wh, width, pad, pad, ImGui::GetScrollY(), &d->dragging,
                    &d->scrollto, gutter, sx, 1, 0, 0};
-    TextHit hit  = textmouse(g, &ta, name);
-    Str     link = textlink(g, scratch, v, hit, &d->press, &d->pressmsg, &d->from);
-    if (begintextmenu(g, scratch, v, -1)) {
+    TextHit hit   = textmouse(g, &ta, name);
+    Str     link  = textlink(g, scratch, v, hit, &d->press, &d->pressmsg, &d->from);
+    i32     under = ImGui::IsItemHovered() ? linesunder(v, g, width, pad, wpos, ta.scrolly) : 0;
+    // a11y: only notes the line that F9 is for, as Go to line does
+    dl->press  = ImGui::IsItemClicked(ImGuiMouseButton_Left) ? under : 0;
+    dl->toggle = 0;
+    b32 asked  = uirclicked(g);
+    b32 faint  = 0;  // the line under the mouse may have a breakpoint set
+    i32 stopat = 0;  // the lines drawn with the arrow
+    i32 pickat = 0;
+    if (asked) {
+        dl->menu = under ? under : dl->mark;
+    }
+    if (dl->marked) {
+        // Over the column and the numbers: a click sets a breakpoint, or
+        // removes it. A tool's press is for the line that F9 is for
+        ImGui::SetCursorScreenPos(wpos);
+        b32 press = ImGui::InvisibleButton("##marks", v2(pad + gutter - adv, wh));
+        axname(g, "Breakpoints");
+        b32 over = ImGui::IsItemHovered();
+        under = over ? linesunder(v, g, width, pad, wpos, ta.scrolly) : 0;
+        faint = under && linecoded(dl, under);
+        if (faint || (under && linemarks(dl, under)&LM_BREAK)) {
+            ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        }
+        i32 line = over ? under : dl->mark;
+        b32 can  = line && (linecoded(dl, line) || linemarks(dl, line)&LM_BREAK);
+        dl->toggle = press && can ? line : 0;
+        if (uirclicked(g)) {
+            asked    = 1;
+            dl->menu = line;
+        }
+    }
+    if (begintextmenu(g, scratch, v, -1, asked)) {
+        if (dl->marked) {
+            guidebugitems(g, scratch, dl);
+        }
         endtextmenu(g, v);
     }
 
@@ -5799,20 +5931,26 @@ static Str drawlines(Gui *g, Arena scratch, DocView *d, char const *id, Str name
                     seen = r->x+r->w>seen ? r->x+r->w : seen;
                 }
             }
-            i32 n = m->line0 + (i32)k;
-            if (band && n>=dl->band0 && n<=dl->band1) {
+            i32 n     = m->line0 + (i32)k;
+            b32 cited = band && n>=dl->band0 && n<=dl->band1;
+            u32 flags = dl->marked ? linemarks(dl, n) : 0;
+            u32 back  = flags&LM_STOP                  ? fade(pal->amber, 0.18f)    :
+                        flags&LM_PICKED                ? fade(pal->amber, 0.1f)     :
+                        cited                          ? fade(pal->codetext, 0.08f) :
+                        dl->marked && n==dl->mark      ? fade(pal->codetext, 0.05f) : 0;
+            if (back) {
                 sp->SetCurrentChannel(dr, CH_BG);
                 dr->PushClipRect(v2(wpos.x, wpos.y), v2(wpos.x + ww, wpos.y + wh), 0);
-                dr->AddRectFilled(v2(wpos.x, ly), v2(wpos.x + ww, ly + pl->bl->h),
-                                  fade(pal->codetext, 0.08f));
+                dr->AddRectFilled(v2(wpos.x, ly), v2(wpos.x + ww, ly + pl->bl->h), back);
                 dr->PopClipRect();
-                drew = 1;
+                drew |= cited;
             }
         }
     }
     dr->PopClipRect();
 
-    // The line numbers, right-aligned in the gutter, on the band brighter
+    // The line numbers, right-aligned in the gutter, on the band brighter,
+    // and a source's marks before them
     sp->SetCurrentChannel(dr, CH_TEXT);
     for (i32 i = first; i>=0 && i<v->msgs.len; i++) {
         ViewMsg *m = &v->msgs[i];
@@ -5834,9 +5972,16 @@ static Str drawlines(Gui *g, Arena scratch, DocView *d, char const *id, Str name
             print(&b, (i64)n);
             Str num = finish(&b);
             Line *l  = &pl->bl->lines[0];
-            f32   nx = wpos.x + pad + (f32)(digits - num.len)*adv;
+            f32   nx = wpos.x + pad + column + (f32)(digits - num.len)*adv;
             ImFontBaked *bk = stylebaked(&g->fonts, STYLE_CODE);
-            b32 on = band && n>=dl->band0 && n<=dl->band1;
+            u32 flags = dl->marked ? linemarks(dl, n) : 0;
+            b32 on    = (band && n>=dl->band0 && n<=dl->band1) || flags&(LM_STOP|LM_PICKED);
+            stopat = flags&LM_STOP   ? n : stopat;
+            pickat = flags&LM_PICKED ? n : pickat;
+            if (flags || (faint && n==under)) {
+                drawlinemark(g, dr, wpos.x + pad, ly + fm.lineh/2, adv, flags,
+                             faint && n==under);
+            }
             dr->AddText(font, size, v2(nx, ly + l->base - bk->Ascent),
                         on ? pal->codetext : pal->paneldim, num.cdata, num.cdata+num.len);
         }
@@ -5847,22 +5992,9 @@ static Str drawlines(Gui *g, Arena scratch, DocView *d, char const *id, Str name
     // Where the view is, by its top line
     f32 sy = ImGui::GetScrollY();
     if (!pending && want<0 && v->msgs.len) {
-        f64 y  = sy - pad;
-        i32 ci = viewfind(v, y<0 ? 0 : y);
-        if (ci >= 0) {
-            ViewMsg   *m  = &v->msgs[ci];
-            MsgLayout *ml = msglayout(v, ci, &g->measure, width, sc);
-            f32        ry = (f32)(y - m->top);
-            iz         lo = 0, hi = ml->blocks.len;
-            while (hi-lo > 1) {
-                iz mid = lo + (hi - lo)/2;
-                if (ml->blocks[mid].y <= ry) {
-                    lo = mid;
-                } else {
-                    hi = mid;
-                }
-            }
-            dl->top      = m->line0 - 1 + (i32)lo;
+        i32 line = linesat(v, g, width, sy - pad);
+        if (line) {
+            dl->top      = line - 1;
             dl->dy       = sy - linesy(v, g, width, pad, dl->top);
             dl->scrollx  = sx;
             dl->recorded = 1;
@@ -5875,6 +6007,9 @@ static Str drawlines(Gui *g, Arena scratch, DocView *d, char const *id, Str name
     fs->winh    = wh;
     fs->pad     = pad;
     fs->gutter  = gutter;
+    fs->column  = column;
+    fs->stopat  = stopat;
+    fs->pickat  = pickat;
     fs->scrolly = sy;
     fs->scrollx = sx;
     fs->width   = width;
@@ -7876,9 +8011,11 @@ static void drawstrip(Gui *g, Arena scratch)
     if (picks) {
         drawsesspicks(g, a, g->sess, v);
     }
-    Strip st = {};
-    stripadd(&st, livelabel(v, v->state), {},
-             v->paused && !v->busy ? g->pal->amber : livecolor(g->pal, v->state));
+    Strip st   = {};
+    b32   halt = v->busy && !v->asks && guidebugstopped(g->sess);
+    stripadd(&st, halt ? Str("stopped in the debugger") : livelabel(v, v->state),
+             halt ? Str("stopped") : Str{},
+             halt || (v->paused && !v->busy) ? g->pal->amber : livecolor(g->pal, v->state));
     if (v->paused && v->busy && v->state!=LIVE_PAUSED) {
         StripItem *it = stripadd(&st, "pausing before its next request", "pausing",
                                  g->pal->amber);
@@ -11749,7 +11886,7 @@ static void drawheading(Gui *g, Arena a, SideRow *r, GuiHost *h, Str remote, i64
     } break;
     }
     if (r->asks && r->folded) {
-        pen(&t, "  needs an answer", STYLE_BOLD, g->pal->amber);
+        pen(&t, "  needs you", STYLE_BOLD, g->pal->amber);
     }
 
     if (r->kind == SROW_HOST) {
@@ -12238,8 +12375,10 @@ static void drawsessrow(Gui *g, Arena a, SideRow *r, GuiSession *s, b32 *other, 
     // below it, waits for the user
     b32 ro    = s->readonly || (!v && s->locked);
     b32 asks  = v && v->asks;
-    s->kidask = r->asks && !asks;
-    u32 color = ro || asks || s->kidask ? g->pal->amber : livecolor(g->pal, state);
+    b32 halt  = !asks && guidebugstopped(s);
+    b32 below = !asks && !halt && r->asks;
+    s->kidask = below && !guidebugbelow(g, s);
+    u32 color = ro || asks || halt || below ? g->pal->amber : livecolor(g->pal, state);
     folddot(g, dl, v2(dx, p.y + 2*sc + lineh/2), color, r->kids && r->folded);
     f32 x = dx + 11*sc;
 
@@ -12286,6 +12425,11 @@ static void drawsessrow(Gui *g, Arena a, SideRow *r, GuiSession *s, b32 *other, 
     } else if (s->kidask) {
         pen(&b, "a subagent needs an answer", STYLE_BOLD, g->pal->amber);
         g->kidaskshown |= s == g->sess;
+    } else if (halt) {
+        pen(&b, "stopped in the debugger", STYLE_BOLD, g->pal->amber);
+        s->haltshown = ImGui::GetFrameCount();
+    } else if (below) {
+        pen(&b, "a subagent is stopped in the debugger", STYLE_BOLD, g->pal->amber);
     } else {
         pen(&b, livelabel(v, state), STYLE_BOLD, livecolor(g->pal, state));
         if (v && state==LIVE_QUEUED && v->queuepos) {
@@ -13138,7 +13282,7 @@ static void drawsessions(Gui *g)
             e.folder   = sessfolder(s);
             e.archived = s->archived;
             e.trashed  = s->trashed != 0;
-            e.asks     = v && v->asks && !s->readonly;
+            e.asks     = (v && v->asks && !s->readonly) || guidebugstopped(s);
             e.active   = v ? v->busy && !s->readonly
                            : s->state!=LIVE_IDLE && s->state!=LIVE_CLOSED;
             e.jobs     = (v ? v->jobsrun : s->jobs) > 0;
@@ -19764,6 +19908,7 @@ static void drawplugins(Gui *g)
     itemtip("Load its module again, as when it is replaced: one that doesn't "
             "load leaves the one loaded now working");
     ImGui::SameLine();
+    guidebugbutton(g, a, h, cur->name);
     b32 far = !p->h || p->h->kind==GH_REMOTE;
     ImGui::BeginDisabled(far || !cur->folder.len);
     if (ImGui::SmallButton("Show its folder")) {
@@ -20301,7 +20446,8 @@ static b32 palrow(Gui *g, Arena a, i32 i, b32 sel, i64 nowms)
     f32 x     = at.x + 6*sc;
     b32 down  = s->host->kind!=GH_ENGINE && !s->host->up;
     b32 asks  = v && v->asks;
-    u32 color = asks || s->readonly ? g->pal->amber : livecolor(g->pal, state);
+    b32 halt  = !asks && guidebugstopped(s);
+    u32 color = asks || halt || s->readonly ? g->pal->amber : livecolor(g->pal, state);
     drawdot(dl, v2(x + 4*sc, at.y + 2*sc + lineh/2), 3.5f*sc, color);
     x += 13*sc;
     Pen t = {dl, &g->fonts, x, at.y + 2*sc, at.x + w, g->fonts.size};
@@ -20324,6 +20470,8 @@ static b32 palrow(Gui *g, Arena a, i32 i, b32 sel, i64 nowms)
         pen(&b, "read-only", STYLE_BOLD, g->pal->amber);
     } else if (asks) {
         pen(&b, "needs an answer", STYLE_BOLD, g->pal->amber);
+    } else if (halt) {
+        pen(&b, "stopped in the debugger", STYLE_BOLD, g->pal->amber);
     } else {
         pen(&b, livelabel(v, state), STYLE_BOLD, livecolor(g->pal, state));
     }
@@ -20729,6 +20877,7 @@ static void menukeys(Gui *g)
             ImGui::ClearActiveID();  // a field takes no arrow key too
         }
     }
+    guidebugkeys(g);
     if (ImGui::Shortcut(ctrl|ImGuiMod_Shift|ImGuiKey_S, keep)) {
         setsessionshell(g, 0, !sessionshell(g));
     }
@@ -20887,10 +21036,12 @@ static void applylayout(Gui *g, ImGuiID id, ImVec2 pos, ImVec2 size)
     b32 term  = !g->panes[PANE_TERMINAL] || !dockaddterm(l);
     b32 files = !dockaddfiles(l);
     b32 plugs = !dockaddplugins(l);
+    b32 debug = !dockadddebug(l);
     g->homeless  = 0;
     g->homeless |= term && !(dockplaced(l)>>PANE_TERMINAL & 1) ? 1u<<PANE_TERMINAL : 0;
     g->homeless |= files && !(dockplaced(l)>>PANE_FILES & 1) ? 1u<<PANE_FILES : 0;
     g->homeless |= plugs && !(dockplaced(l)>>PANE_PLUGINS & 1) ? 1u<<PANE_PLUGINS : 0;
+    g->homeless |= debug && !(dockplaced(l)>>PANE_DEBUG & 1) ? 1u<<PANE_DEBUG : 0;
     i32     at     = 0;
     ImGuiID center = id;
     applypart(l, &at, id, shown, &center, g->scale);
@@ -21717,11 +21868,58 @@ static b32 paneunread(Gui *g, i32 pane, u64 *sig)
     return *sig != s->paneseen[pane];
 }
 
+// A window that floats, over the others.
+static void windowfront(ImGuiWindow *w)
+{
+    w = w->RootWindowDockTree;
+    if (!(w->Flags & ImGuiWindowFlags_NoBringToFrontOnFocus)) {
+        ImGui::BringWindowToDisplayFront(w);
+    }
+}
+
+// Bring a pane forward without the focus (paneraise), once it is in its
+// place. It stays behind the pane with the focus, if that is in the same
+// place, as a dock node selects the tab of the window focused: but for
+// Debug, whose keys work from the source it brings as well.
+static void paneraised(Gui *g, i32 pane)
+{
+    ImGuiWindow   *w    = ImGui::FindWindowByName(panenames[pane]);
+    ImGuiWindow   *nav  = GImGui->NavWindow ? GImGui->NavWindow->RootWindow : 0;
+    ImGuiDockNode *node = w ? w->DockNode : 0;
+    scheddirty(&g->sched);
+    if (g->layoutpending || g->layoutnow || g->layoutquiet || g->layoutfocus>0) {
+        return;  // a layout is being applied, which may well give it a place
+    }
+    g->raise[pane]--;
+    if (g->panefocus == pane+1) {
+        g->raise[pane] = 0;  // it gets the focus too
+    } else if (w && w->WasActive && (node ? node->TabBar!=0 : !w->DockId)) {
+        g->raise[pane] = 0;
+        if (w == nav) {
+            return;
+        } else if (node && nav && nav->DockNode==node) {
+            b32 debug = nav == ImGui::FindWindowByName(panenames[PANE_DEBUG]);
+            g->panefocus = debug ? pane+1 : g->panefocus;
+            return;
+        } else if (node) {
+            node->TabBar->NextSelectedTabId = w->TabId;
+        }
+        windowfront(w);
+        if (nav) {
+            windowfront(nav);
+        }
+    }
+}
+
 // Begin a pane shown: its tab's close button hides it, until the View
 // menu shows it again. Returns whether its contents are visible. End
 // it with ImGui::End.
 static b32 beginpane(Gui *g, i32 pane)
 {
+    b32 raising = g->raise[pane] != 0;
+    if (raising) {
+        paneraised(g, pane);
+    }
     if (g->panefocus == pane+1) {
         g->panefocus = 0;
         ImGui::SetNextWindowFocus();
@@ -21799,7 +21997,7 @@ static b32 beginpane(Gui *g, i32 pane)
     // panes appearing together would otherwise take from each other, the
     // last one winning
     ImGuiWindowFlags flags = 0;
-    if ((g->restored && ImGui::GetFrameCount()<=1) || g->layoutquiet) {
+    if ((g->restored && ImGui::GetFrameCount()<=1) || g->layoutquiet || raising) {
         flags |= ImGuiWindowFlags_NoFocusOnAppearing;
     }
     // Its tab's dot, unless it is in front: the tab its dock node selected
@@ -21858,7 +22056,7 @@ static b32 beginpane(Gui *g, i32 pane)
     return vis;
 }
 
-// A pane shown with no home in the dock space, the Terminal or Files:
+// A pane shown with no home in the dock space, the Terminal, say, or Files:
 // its first showing, or after a layout left it none (homeless). The
 // layout as it is, with the pane given its home (dockaddterm,
 // dockaddfiles), is applied the next frame.
@@ -21880,12 +22078,13 @@ static void panehome(Gui *g, i32 pane)
         l.floats &= ~(1u << pane);
     }
     b32 added = pane==PANE_TERMINAL ? dockaddterm(&l) :
-                pane==PANE_PLUGINS  ? dockaddplugins(&l) : dockaddfiles(&l);
+                pane==PANE_PLUGINS  ? dockaddplugins(&l) :
+                pane==PANE_DEBUG    ? dockadddebug(&l) : dockaddfiles(&l);
     if (ok && added) {
         l.name = g->layout.name;
         l.keep = ~(u32)0;
         picklayout(g, &l);
-        g->panefocus = pane + 1;
+        g->panefocus = g->raise[pane] ? 0 : pane + 1;
     }
 }
 
@@ -22185,6 +22384,15 @@ static void dockwindows(Gui *g)
         g->plugsshown = beginpane(g, PANE_PLUGINS);
         if (g->plugsshown) {
             drawplugins(g);
+        }
+        ImGui::End();
+    }
+    g->dbgshown = 0;
+    if (show[PANE_DEBUG]) {
+        panehome(g, PANE_DEBUG);
+        g->dbgshown = beginpane(g, PANE_DEBUG);
+        if (g->dbgshown) {
+            drawdebug(g);
         }
         ImGui::End();
     }

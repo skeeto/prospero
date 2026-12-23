@@ -538,7 +538,7 @@ struct GfsList {
     Str     err;
 };
 
-// A worker's job: c->arg the path (GFS_FILE, GFS_STAT); or (GFS_LIST)
+// A worker's job: c->arg the path (GFS_FILE, GFS_STAT, GFS_FOLLOW); or (GFS_LIST)
 // 'f' with files, else 'd', then the folder; else (GFS_LINKS) each
 // path's rootlen, in order, its paths c->paths; its answer in c->res,
 // from its own arena, or c->err for a path under a mark.
@@ -546,6 +546,12 @@ static void guifsrun(FsCall *c)
 {
     Arena *a = c->mem;
     switch (c->kind) {
+    case GFS_FOLLOW: {
+        GfsFollow *f = (GfsFollow *)c->ctx;
+        FileRead  *r = alloc<FileRead>(a);
+        *r = filereadall(c, c->os, *a, c->arg, f->buf, f->max, 0);
+        c->res = r;
+    } break;
     case GFS_FILE: {
         GfsFile  *h = (GfsFile *)c->ctx;
         FileRead *r = alloc<FileRead>(a);
@@ -1412,10 +1418,12 @@ static FileTab *filesopen(Gui *g, GuiSession *s, u64 host, Str path, i32 line0, 
         ft->jumped = 0;
         ft->goline = line0;
         ft->gocol  = 0;
+        ft->mark   = line0;
     } else if (section.len && filemdname(path)) {
         // A heading is the Markdown's, where it can show
         ft->mode = filemdok(ft->body) ? FMODE_MARKDOWN : ft->mode;
     }
+    ft->lent = 0;
     iz n = section.len<FILES_SECTION ? section.len : (iz)FILES_SECTION;
     copybytes(ft->section, section.data, n);
     ft->sectionlen = (i32)n;
@@ -2692,6 +2700,9 @@ static void guifsdone(void *owner, FsJob *job, Arena scratch)
     case GFS_LAUNCH:
         browselocal(g, job, back, err);
         break;
+    case GFS_FOLLOW:
+        guidebugfollowed(g, job, back);
+        break;
     }
     g->fsmem = keep;
 }
@@ -3007,7 +3018,8 @@ static FileBar filetabs(Gui *g, Arena scratch, GuiSession *root)
         for (i32 i = 0; i < set->n; i++) {
             if (set->tabs[i] == selected) {
                 filesetshow(set, i);  // picked: as opened, and checked
-                set->frontset = 0;
+                set->frontset     = 0;
+                set->tabs[i]->lent = 0;
                 filetabstale(g, set->tabs[i]);
             }
         }
@@ -3241,6 +3253,8 @@ static void filegoto(Gui *g, FileTab *ft, FrefLines l)
     ft->gocol  = l.col;
     ft->jump   = l.line0;
     ft->jumped = 0;
+    ft->mark   = l.line0;
+    ft->lent   = 0;
     scheddirty(&g->sched);
     filesdirty(g);
 }
@@ -3741,6 +3755,7 @@ static void drawfiles(Gui *g)
             ImGui::SameLine();
         }
     }
+    guidebugtool(g, a, ft);
     {
         Measure m = {};
         m.advance = widgetadvance;
@@ -3836,6 +3851,9 @@ static void drawfiles(Gui *g)
         filenote(g, a, "This file is empty.", 0);
         g->fshowing = 0;
         return;
+    }
+    if (guidebugnewer(g, ft)) {
+        filenote(g, a, "It has changed since the plugin was built: its lines may be others.", 0);
     }
     if (b->flags & FTEXT_CUT) {
         Buf nb(&a, 64);
@@ -3949,6 +3967,8 @@ static void drawfiles(Gui *g)
     dl->find    = fon ? ff : 0;
     dl->reveal  = fon && fb->reveal && ff->cur>=0 ? ff->hits[ff->cur] : FindHit{};
     dl->covered = fb->barh;
+    dl->peek    = ft->peek;
+    guidebugmarks(g, &a, ft, dl);
     drawdoc(g, a, b->text, "##filetext", "File", 0, dl);
     itemnamed(g, "file text");
     if (dl->jumped && dl->reveal.len) {
@@ -3966,6 +3986,15 @@ static void drawfiles(Gui *g)
         ft->top     = dl->top;
         ft->dy      = dl->dy;
         ft->scrollx = dl->scrollx;
+    }
+    ft->peek = dl->peeked ? 0 : ft->peek;
+    if (dl->press) {
+        ft->mark = dl->press;
+        ft->lent = 0;
+    }
+    if (dl->toggle) {
+        ft->lent = 0;
+        guidebugtoggle(g, ft, dl->toggle);
     }
 }
 

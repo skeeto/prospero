@@ -288,6 +288,17 @@ writes to prospero.ini do. The plugin ABI and examples are in the
 source's `plugins` folder. A plugin built with wasi-libc, Rust's std,
 Go or Emscripten (for WASI) works too, what it prints going to its log.
 
+A plugin that you write, built with its debug info, can be debugged.
+Debug, in the Plugins pane or in the Files pane over its source, loads
+it for that and shows View → Debug. A click beside a line of the source
+sets a breakpoint, and a call of the plugin stops there: Files shows the
+line, and the Debug pane the stack, with buttons to step, continue or
+end the call ([the keys](help:keys#debugging-a-plugin)). A call that
+fails stops too, where it failed. While a call is stopped, every session
+that needs the plugin waits, and a plugin being debugged has no limits
+of fuel or time, so stop debugging once you're done. Build it again, and
+the new module takes over with the breakpoints in place.
+
 A remote, WSL distro or container with no models of its own, which
 uses this computer's, runs your plugins too, unless a plugin's section
 says `remote = no`: its module goes there, and its requests come back

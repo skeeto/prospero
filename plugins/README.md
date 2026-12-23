@@ -357,6 +357,67 @@ it's built. Two modules may name one file, as those built by the same
 steps do: there, name each one's map after its module, `NAME.wasm.map`.
 A module delivered to another computer goes without its map.
 
+## Debugging a plugin
+
+Prospero can stop a plugin's calls at breakpoints in its source and step
+through them line by line. The module needs line info: configure with
+`-DCMAKE_BUILD_TYPE=Debug` and build, or see "Source lines" for what
+other languages' compilers take. Then:
+
+1. In the Plugins pane (View → Plugins), pick the plugin and click
+   Debug. It loads again for debugging, and the Debug pane shows. In
+   Files, Debug NAME above one of the plugin's sources does the same.
+2. Click beside a line of a source, left of its number in Files, to set
+   a breakpoint. The Debug pane lists the sources, to open from there.
+3. Have an agent do what calls the plugin. The call stops at the
+   breakpoint: Files shows the line, and the Debug pane what stopped,
+   for which session, and the stack, where a click on a function shows
+   its line.
+4. Step from there, continue, or end the call.
+5. After an edit, build again. The new module takes over as soon as the
+   call being debugged ends, its breakpoints moved with their lines.
+6. Stop debugging. A call that is stopped goes on, and the plugin loads
+   plainly again.
+
+| Key | |
+|---|---|
+| F5 | continue, to the next breakpoint |
+| F10 | step over: to the next line, past what this one calls |
+| F11 | step into what the line calls |
+| Shift+F11 | step out, to the function's caller |
+| F6 | pause: stop the call that runs, or the next one as it begins |
+| F9 | set or remove a breakpoint at the line last clicked in Files |
+| Shift+F5 | stop debugging |
+
+On macOS, where F11 shows the desktop, Cmd+; steps into and Cmd+Shift+;
+out as well. The text's right-click menu in Files has Run to this line.
+
+What to know:
+
+- **A call that fails** stops where it failed, saying why, before the
+  plugin loses its instance. It can only continue to its end from there.
+  In a Debug build, that goes for a failed `affirm` too.
+- **A plugin that failed to start** stops at the first line that it
+  runs, so that a `prospero_init` that declines can be stepped through.
+  Reload, in the Debug pane, runs `prospero_init` again.
+- **There are no limits** while a plugin is debugged: not of fuel, nor
+  of time. Its tool calls run one at a time, and while one of its calls
+  is stopped, every session that needs the plugin waits.
+- **Steps stay in your own code.** A toolchain's, such as Rust's std or
+  Emscripten's libc, is run through even where it has lines. Stepping
+  in still stops in a function of yours that it calls, as a closure.
+- **Breakpoints are kept** when Prospero closes. Set on a line without
+  code, one goes to the next line of its function with some.
+- **An optimized build** (RelWithDebInfo) has its code moved and
+  merged, so steps may skip lines or go back, and a function compiled
+  into its caller has no place in the stack.
+- **A source is found** at the path that the line info gives it. For a
+  plugin built on another computer, a file below the session's folder
+  whose path ends the same is taken for it. The sources of a plugin that
+  this computer delivers to a remote host are looked for on this one.
+- **Variables** aren't shown yet: `prospero_log` still shows those.
+- Debugging ends with the last window on the plugin's engine.
+
 ## Building the examples
 
 As a project of its own, this directory builds the eight examples:

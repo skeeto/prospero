@@ -101,7 +101,7 @@ struct SideSess {
     b32  archived;  // only a root's counts
     b32  trashed;   // in the Trash: only a root's counts
     b32  active;    // runs a turn
-    b32  asks;      // waits for the user
+    b32  asks;      // waits for the user, or is stopped in the debugger
     b32  jobs;      // has background jobs running, whose ends start turns
     b32  shown;     // the session in view
     b32  pick;      // the GUI lets it be picked (a root of its own)

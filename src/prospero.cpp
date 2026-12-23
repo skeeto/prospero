@@ -808,6 +808,10 @@ enum {
     GKEY_L,
     GKEY_F1,     // Help
     GKEY_DELETE, // forward delete (the Sessions pane's picks to the Trash)
+    GKEY_F5,     // F5 to F11, but F10: the debugger's
+    GKEY_F6,
+    GKEY_F9,
+    GKEY_F11,
 };
 struct GuiEvent {
     i32 kind;

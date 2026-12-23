@@ -28,6 +28,7 @@ by quitting are gone, with no engine process left behind.
   uv run tests/gui.py --prospero build/prospero --mode firstrun [--shots DIR]
   uv run tests/gui.py --prospero build/prospero --mode changes [--shots DIR]
   uv run tests/gui.py --prospero build/prospero --mode builtin [--shots DIR]
+  uv run tests/gui.py --prospero build/prospero --mode debug [--shots DIR]
   uv run tests/gui.py --prospero build/prospero --mode containers [--image IMAGE]
       (a real Docker or Podman, running, with IMAGE, a Linux one, already
       pulled; a Linux engine for it in the engines directory)
@@ -2261,6 +2262,7 @@ MODES = {
     "a11y":       dict(timeout=600,  default=True,  whole=False),
     "builtin":    dict(timeout=600,  default=True,  whole=False),
     "plugins":    dict(timeout=600,  default=True,  whole=False),
+    "debug":      dict(timeout=600,  default=True,  whole=False),
 }
 
 
@@ -2561,6 +2563,32 @@ def main():
         with open(os.path.join(plugdir, "testplug.wasm"), "rb") as f:
             host.write(host.path("plugins", "spare.wasm"), f.read())
         before = config(curl, model, 60, extra)
+    elif args.mode == "debug":
+        # The debugger's fixture (tests/plugins/stops.c), its module in the
+        # working directory and its two sources below it, by the trailing
+        # parts of the paths that its line info has. bare has none, and
+        # stuck, off until the checklist turns it on, traps as it starts
+        plugdir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "plugins")
+        host.mkdir(host.path("work", "tests"))
+        host.mkdir(host.path("work", "tests", "plugins"))
+        for name, to in (("stops.c", ("tests", "plugins", "stops.c")),
+                         ("stops.c", ("tests", "plugins", "other.c")),
+                         ("stops.wasm", ("stops.wasm",)), ("testplug.wasm", ("bare.wasm",))):
+            with open(os.path.join(plugdir, name), "rb") as f:
+                host.write(host.path("work", *to), f.read())
+        os.environ["PROSPERO_TEST_YES"] = "yes"
+        before = config(curl, model, 60, f"""
+[plugin stops]
+path = {host.path("work", "stops.wasm")}
+
+[plugin bare]
+path = {host.path("work", "bare.wasm")}
+
+[plugin stuck]
+path = {host.path("work", "stops.wasm")}
+enabled = no
+setting.mode = trap
+""")
     elif args.mode in ("terminal", "background"):
         # bash without the user's rc files, for its line editing (Ubuntu's
         # /bin/sh, dash, has none), with a known prompt; else a plain sh
@@ -2941,7 +2969,7 @@ def main():
             print(f"copilot: signed in by the device flow, polled {len(cp) - 1} times")
     if args.mode in ("drive", "e2e", "settings", "enginestop", "sessions", "plan",
                      "firstrun", "mcp", "hosttask", "changes", "thin", "containers",
-                     "terminal", "a11y", "builtin", "plugins"):
+                     "terminal", "a11y", "builtin", "plugins", "debug"):
         summary = [l for l in lines if "drive:" in l and " checks, " in l]
         if not summary:
             problems.append("no checklist summary")

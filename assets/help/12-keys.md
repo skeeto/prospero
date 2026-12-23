@@ -177,6 +177,23 @@ scrolls only to bring one into view. <kbd>Esc</kbd> closes it, in the bar or
 the text. It stays with the pane, searching each file shown from the
 top of the view.
 
+## Debugging a plugin
+
+These work while a plugin is debugged ([Plugins](help:config#plugins)),
+but not in a Terminal tab, whose program gets them.
+
+- <kbd>F5</kbd> continues the call that is stopped, to the next breakpoint.
+- <kbd>F10</kbd> steps over, to the next line, <kbd>F11</kbd> into what the line
+  calls, and <kbd>Shift+F11</kbd> out to the function's caller. On macOS, where
+  F11 shows the desktop, <kbd>Cmd+;</kbd> steps into and <kbd>Cmd+Shift+;</kbd> out
+  too.
+- <kbd>F6</kbd> pauses: it stops the call that runs, or else the next one as
+  it begins.
+- <kbd>F9</kbd> sets a breakpoint, or removes it, at the line last clicked or
+  gone to in the Files pane, which is marked. So does a click beside the
+  line, left of its number.
+- <kbd>Shift+F5</kbd> stops debugging. A call that is stopped goes on.
+
 ## Dialogs
 
 <kbd>Enter</kbd> takes a dialog's default button, such as Create, and <kbd>Esc</kbd>

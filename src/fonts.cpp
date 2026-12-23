@@ -166,6 +166,9 @@ static Str fontkatex(i32 mf)
 #define ICON_STOP       "\xee\xab\x97"  // U+EAD7, debug-stop
 #define ICON_PAUSE      "\xee\xab\x91"  // U+EAD1, debug-pause
 #define ICON_CONTINUE   "\xee\xab\x8f"  // U+EACF, debug-continue
+#define ICON_STEPINTO   "\xee\xab\x94"  // U+EAD4, debug-step-into
+#define ICON_STEPOUT    "\xee\xab\x95"  // U+EAD5, debug-step-out
+#define ICON_STEPOVER   "\xee\xab\x96"  // U+EAD6, debug-step-over
 #define ICON_FOLDER     "\xee\xab\xb7"  // U+EAF7, folder-opened
 #define ICON_PLUG       "\xee\xac\xad"  // U+EB2D
 #define ICON_REFRESH    "\xee\xac\xb7"  // U+EB37
@@ -190,7 +193,8 @@ static Str fonticonsused =
     ICON_ADD ICON_TRASH ICON_HISTORY ICON_CHECK ICON_DISCARD ICON_EXTERNAL ICON_LIGHTBULB ICON_INFO ICON_CLOSE ICON_FILE ICON_REPLY
     ICON_TERMINAL ICON_DISCONNECT ICON_STOP ICON_PAUSE ICON_CONTINUE ICON_FOLDER ICON_PLUG
     ICON_REFRESH ICON_TOOLS ICON_COPY ICON_SEND ICON_ATTACH ICON_UP ICON_SESSION ICON_SORT ICON_TREE
-    ICON_ARCHIVE ICON_UNARCHIVE ICON_GRIPPER ICON_NEWFOLDER ICON_PLAY ICON_SHIELD;
+    ICON_ARCHIVE ICON_UNARCHIVE ICON_GRIPPER ICON_NEWFOLDER ICON_PLAY ICON_SHIELD
+    ICON_STEPINTO ICON_STEPOUT ICON_STEPOVER;
 
 // Symbols models commonly write in prose: arrows, check marks and
 // crosses, bullets, math, shapes, ballot boxes, keyboard symbols, box

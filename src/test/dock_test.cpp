@@ -51,7 +51,7 @@ static void test_dock(Test *t)
            "Center=*Transcript,Settings\n"
            "Tabs=Prompt\n"
            "Split=Y,0.5\n"
-           "Tabs=*Jobs,Log,Plugins,Help,Hosts\n"
+           "Tabs=*Jobs,Log,Plugins,Debug,Help,Hosts\n"
            "Tabs=*Plan,Terminal,Changes,Files,Permissions\n");
 
     // Compact keeps the left column's width, with no right column, and
@@ -62,7 +62,7 @@ static void test_dock(Test *t)
            "Split=X,0.33\n"
            "Split=Y,0.75\n"
            "Tabs=Sessions\n"
-           "Tabs=*Todo,Jobs,Log,Plugins\n"
+           "Tabs=*Todo,Jobs,Log,Plugins,Debug\n"
            "Split=Y,0.72\n"
            "Center=*Transcript,Plan,Changes,Files,Permissions,Help,Settings,Hosts\n"
            "Tabs=*Prompt,Terminal\n");
@@ -72,7 +72,7 @@ static void test_dock(Test *t)
     expect(t, "dock.focus", dockstr(&a, &focus),
            "Shown=Transcript,Prompt,Todo,Plan\n"
            "Split=Y,0.72\n"
-           "Center=*Transcript,Todo,Plan,Changes,Files,Permissions,Sessions,Jobs,Log,Plugins,Help,Settings,Hosts\n"
+           "Center=*Transcript,Todo,Plan,Changes,Files,Permissions,Sessions,Jobs,Log,Plugins,Debug,Help,Settings,Hosts\n"
            "Tabs=Prompt\n"
            "TabBar=Hidden\n");
 
@@ -153,7 +153,7 @@ static void test_dock(Test *t)
            "Shown=Transcript,Prompt,Todo,Plan\n"
            "Split=Y,0.6\n"
            "Split=Y,0.72\n"
-           "Center=*Transcript,Todo,Plan,Changes,Files,Permissions,Sessions,Jobs,Log,Plugins,Help,Settings,Hosts\n"
+           "Center=*Transcript,Todo,Plan,Changes,Files,Permissions,Sessions,Jobs,Log,Plugins,Debug,Help,Settings,Hosts\n"
            "Tabs=Prompt\n"
            "TabBar=Hidden\n"
            "Tabs=Terminal\n");
@@ -199,10 +199,25 @@ static void test_dock(Test *t)
                "Shown=Log\nSplit=X,0.7\nCenter=Transcript\nTabs=*Jobs,Log,Plugins\n");
         expect(t, "dock.addplugins.again", istr(&a, dockaddplugins(&l)), "0");
         expect(t, "dock.plugins.hidden", istr(&a, panehidden(PANE_PLUGINS)), "1");
+
+        // Debug, newer still, goes beside Plugins, else beside Log
+        expect(t, "dock.adddebug", istr(&a, dockadddebug(&l)), "1");
+        expect(t, "dock.adddebug.beside", dockstr(&a, &l),
+               "Shown=Log\nSplit=X,0.7\nCenter=Transcript\nTabs=*Jobs,Log,Plugins,Debug\n");
+        expect(t, "dock.adddebug.again", istr(&a, dockadddebug(&l)), "0");
+        l = dockread("Shown=Log\nSplit=X,0.7\nCenter=Transcript,Plugins\nTabs=*Jobs,Log\n", &ok);
+        dockadddebug(&l);
+        expect(t, "dock.adddebug.plugins", dockstr(&a, &l),
+               "Shown=Log\nSplit=X,0.7\nCenter=Transcript,Plugins,Debug\nTabs=*Jobs,Log\n");
+        l = dockread("Shown=Log\nSplit=X,0.7\nCenter=Transcript\nTabs=*Jobs,Log\n", &ok);
+        dockadddebug(&l);
+        expect(t, "dock.adddebug.log", dockstr(&a, &l),
+               "Shown=Log\nSplit=X,0.7\nCenter=Transcript\nTabs=*Jobs,Log,Debug\n");
+        expect(t, "dock.debug.hidden", istr(&a, panehidden(PANE_DEBUG)), "1");
     }
     // Files comes after Terminal in the panes' order, and the layout
     // file names them all
-    expect(t, "dock.panes", istr(&a, PANE_COUNT), "16");
+    expect(t, "dock.panes", istr(&a, PANE_COUNT), "17");
     expect(t, "dock.filesname", panestr(PANE_FILES), "Files");
     expect(t, "dock.filesafter", istr(&a, PANE_FILES == PANE_TERMINAL+1), "1");
 

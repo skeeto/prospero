@@ -174,8 +174,9 @@ this version's engine there and reconnects to it once nothing runs.
 Its sessions' model picker lists the models of the remote's own
 configuration, and its own `[plugin]` sections judge its sessions'
 tool calls, with modules on that machine (the Plugins pane shows them
-while one of its sessions is shown); a thin one also runs the plugins
-this computer delivers (below). `list = connected` leaves a remote
+while one of its sessions is shown, and the Debug pane debugs them
+there); a thin one also runs the plugins this computer delivers
+(below). `list = connected` leaves a remote
 out of the sidebar until it is connected.
 
 The agent's task tool may start a subagent on a remote (one reached by
