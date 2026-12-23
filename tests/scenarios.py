@@ -1538,7 +1538,7 @@ def stop_grace(t):
     t.check(rc == 0, f"headless exit {rc}")
 
 
-@scenario(bound=25)
+@scenario(conf={"_sandbox": {"mode": "off"}}, bound=25)  # as crash_ask
 def crash_job(t):
     """A job dies with the harness; opening the session again closes it
     as unknown, and the agent hears of it at the next prompt."""
@@ -7301,7 +7301,7 @@ def outside(t):
     t.check(t.file("x.txt") == "yes\n", "the corrected call succeeds")
 
 
-@scenario(bound=25)
+@scenario(conf={"_sandbox": {"mode": "off"}}, bound=25)  # as crash_ask
 def crash(t):
     state = {}
 
