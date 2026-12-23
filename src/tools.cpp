@@ -2774,6 +2774,8 @@ static Args parseargs(Arena *a, i32 tool, Str raw, i32 edit)
         r.desc   = trim(argstr(a, &r, j, "description", 0));
         r.prompt = argstr(a, &r, j, "prompt", 1);
         r.role   = trim(argstr(a, &r, j, "role", 0));
+        // Under the name other harnesses use for it too
+        r.role   = r.role.len ? r.role : trim(argstr(a, &r, j, "subagent_type", 0));
         r.model  = trim(argstr(a, &r, j, "model", 0));
         r.role   = r.role.len ? r.role : Str{};
         r.model  = r.model.len ? r.model : Str{};

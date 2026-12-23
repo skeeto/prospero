@@ -275,6 +275,22 @@ static void test_tools(Test *t)
                concat(a, concat(a, "|", ta.role), concat(a, "|", istr(a, !ta.model.data)))),
                "Find it|Find the parser|explore|1");
         expect(t, "task no issues", istr(a, ta.issues.len), "0");
+        // role under other harnesses' name for it, when absent or blank
+        Args ts = parseargs(a, TOOL_TASK, "{\"prompt\":\"p\","
+                            "\"subagent_type\":\" explore \"}", EDIT_REPLACE);
+        expect(t, "task subagent_type", concat(a, ts.role, concat(a, "|",
+               istr(a, ts.issues.len))), "explore|0");
+        Args tt = parseargs(a, TOOL_TASK, "{\"prompt\":\"p\","
+                            "\"role\":\"coder\",\"subagent_type\":\"explore\"}",
+                            EDIT_REPLACE);
+        expect(t, "task role wins", tt.role, "coder");
+        Args tu = parseargs(a, TOOL_TASK, "{\"prompt\":\"p\",\"role\":\"  \","
+                            "\"subagent_type\":\"explore\"}", EDIT_REPLACE);
+        expect(t, "task blank role", tu.role, "explore");
+        Args tv = parseargs(a, TOOL_TASK, "{\"prompt\":\"p\","
+                            "\"subagent_type\":{}}", EDIT_REPLACE);
+        expect(t, "task bad subagent_type", tv.issues.len ? tv.issues[0] : Str{},
+               "subagent_type: must be a string");
         Args tb = parseargs(a, TOOL_TASK, "{\"prompt\":\"  \"}", EDIT_REPLACE);
         expect(t, "task empty prompt", istr(a, tb.issues.len), "1");
         Args tc = parseargs(a, TOOL_TASK, "{\"description\":\"x\"}", EDIT_REPLACE);
