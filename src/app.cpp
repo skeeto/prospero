@@ -1168,6 +1168,12 @@ struct DebugFrame {
     Str source;  // as its line info names it, empty if it has none
     i32 line;    // else 0
     b32 own;     // the plugin's own code, not its toolchain's
+    b32 inlined; // the compiler put its code in its caller's
+};
+
+struct DebugWatch {
+    i64 id;
+    Str path;
 };
 
 struct DebugBreak {
@@ -1191,6 +1197,7 @@ struct DebugRow {
     b32  loading;
     b32  next;      // its next call is to stop
     Slice<DebugBreak> breaks;
+    Slice<DebugWatch> watches;
     i64  stop;      // a stop's number, else 0, and of the stop:
     Str  kind;      //   breakpoint, line, step, pause, entry or trap
     Str  said;      //   how it failed
@@ -1217,6 +1224,7 @@ struct GuiDebug {  // a host's
     b32             stale;    // to be asked again
     b32             got;      // an answer since the host came up
     i64             again;    // when to ask again, one having been lost, else 0
+    i64             born;     // which engine it is, by when it began
     i64             loads;    // as of which find's and source's answers hold
     i64             followed; // and delivered plugins' breakpoints do
     Slice<DebugRow> rows;
@@ -1277,6 +1285,60 @@ struct DebugGoto {
 enum : i32 {
     DEBUG_PLACES = 32,  // kept, the oldest going first
     DEBUG_DRAFTS = 16,  // likewise
+    DEBUG_OPENED = 64,  // likewise
+};
+
+struct DebugVar {       // a row of a frame's variables, or of a watch's
+    i32 depth;          // it is in the last one before it with a lesser one
+    Str name;
+    Str path;           // to open, watch or copy it, empty if it has none
+    Str type;
+    Str value;
+    b32 none;           // it has none, and value says why
+    b32 kids;           // it can be opened
+    b32 more;           // no row: there are more than those of path, or if
+                        //   that is empty, than can be shown
+    b32 news;           // it has changed since the stop before
+};
+
+struct DebugVars {      // what one watch is there (id), or the variables
+    i64             id;
+    Slice<DebugVar> rows;
+};
+
+struct DebugView {      // which frame's
+    u64 engine;         // its host's uid, 0 for none
+    Str plugin;
+    i64 stop;
+    i32 frame;
+    i64 up;             // its callers, and its function's name's hash, by
+    u64 func;           //   which its call is known at the next stop
+};
+
+struct DebugValues {    // the variables of the frame picked, and the watches
+    i64              id;       // in flight, else 0
+    i64              again;    // when to ask, one having been lost
+    i64              failed;   //   at this stop
+    DebugView        asked;    // what for, last
+    b32              later;    //   in a call that had stopped before
+    i64              rev;      //   and as of which of DebugPane's
+    DebugView        at;       // what is here
+    b32              wasm;     // by WebAssembly's own names
+    DebugVars        vars;
+    Slice<DebugVars> watches;
+    Arena            mem[2];   // those, and those before
+    byte            *base[2];
+    i32              half;
+};
+
+struct DebugOpened {    // a variable whose own rows show, of a plugin
+    u64 engine;         // its host's uid, 0 if this is free
+    Str plugin;
+    i64 watch;          // or one of a watch's, by its id
+    i32 most;           // rows, 0 for as many as are shown at first
+    i64 used;           // when, the oldest going first
+    Str path;           // in text
+    u8  text[DBG_PATH];
 };
 
 // What a call of a plugin is to be run with: as its latest call was, or
@@ -1337,6 +1399,8 @@ struct DebugRan {       // how the latest run of the plugin shown went
 struct DebugPane {
     Str        sel;        // the plugin picked
     char       fail[FIELD_MAX];  // why the last command failed, until another
+    i64        cmds[8];    // the latest, whose failures are told of
+    i32        ncmds;      // ever sent
     DebugFile  files[FILES_TABS];
     DebugGoto  go;
     DebugPlace places[DEBUG_PLACES];
@@ -1357,7 +1421,25 @@ struct DebugPane {
     DebugDraft drafts[DEBUG_DRAFTS];
     i64        drafted;    // moves on as one shows or is filled
     i64        runid;      // the command, in flight
+    u64        runhost;
     DebugRan   ran;
+    // Variables
+    DebugValues  values;
+    DebugOpened *opened;    // DEBUG_OPENED of them, null for none yet
+    i64          rev;       // moves on as those do, or the watches
+    i64          copyid;    // a value's to copy, in flight
+    i64          editid;    // the watch being edited, else 0
+    u64          edithost;  //   of which host's plugin,
+    Str          editplug;
+    b32          editnew;   // its field has yet to take the focus
+    char         edit[DBG_PATH+1];
+    char         add[DBG_PATH+1];  // one to add,
+    u64          addhost;   //   to which host's plugin,
+    Str          addplug;
+    i64          addid;     //   the command, in flight,
+    u64          addsent;   //   and the hash of its path
+    char         addnew[DBG_PATH+1];  // the field of any other plugin, empty
+    f32          split[2];  // the tables' columns, once the user sized one's
 };
 
 struct Perms {
@@ -8412,6 +8494,7 @@ static void guidebugask(Gui *, GuiHost *);
 static void guidebugup(Gui *, GuiHost *, b32);
 static void guidebugreply(Gui *, GuiHost *, Arena, i64, Json *, b32, Str, iz);
 static void guidebugpass(Gui *);
+static void guidebugdue(Gui *);
 static void guidebuganew(Gui *, GuiHost *);
 static b32  guidebugstopped(GuiSession *);
 static b32  guidebugbelow(Gui *, GuiSession *);
@@ -8425,7 +8508,7 @@ static b32  termapply(Gui *, GuiHost *, Arena, EvRec *);
 static void termcloseall(Gui *);
 static void drawfiles(Gui *);
 static void drawdebug(Gui *);
-static void guidebugitems(Gui *, Arena, DocLines *);
+static void guidebugitems(Gui *, Arena, DocLines *, View *);
 static void guidebugkeys(Gui *);
 static void guidebugtool(Gui *, Arena, FileTab *);
 static void guidebugmarks(Gui *, Arena *, FileTab *, DocLines *);
@@ -16402,6 +16485,7 @@ static void gui_frame(Gui *g)
     if (guirelayflush(g) | blflush(g)) {
         schedat(s, s->now + 5000, DUE_APP);  // retried until there is room
     }
+    guidebugdue(g);
     if (g->quitat) {
         schedat(s, g->quitat, DUE_APP);
     }
@@ -16998,7 +17082,8 @@ enum : i32 {
                   // drivedragfx (GEV_DRAG)
     OP_IFDRAGLOAD,// unless the platform says what a drag holds before its
                   // drop (no GUI_NODRAGLOAD), skip dx ops
-    OP_REBUILD,   // write a file in --cwd again as it is, as a build would
+    OP_REBUILD,   // write a file in --cwd again as it is, as a build would;
+                  // with no text, only note the debugger's loads
     OP_MARKLINE,  // bring the front file's line //@text into view
     OP_IFFARMG,   // unless the remote host's login shell has gui.py's fake
                   // mg as $VISUAL (PROSPERO_TEST_FARMG), skip dx ops
@@ -17164,6 +17249,7 @@ enum : i32 {
     T_PROMPTSPLIT, // the dock splitter above the Prompt, at its middle
     T_MARKDOT,     // the front file's line //@text: its breakpoint column
     T_MARKTEXT,    // and its text
+    T_MARKWORD,    // and a word of it: text "MARK|WORD"
 };
 
 enum : i32 {
@@ -18238,6 +18324,10 @@ enum : i32 {
                   // NAME's last run went, as HOW says: failed, a verdict
                   // or what its tool returned, with TEXT in why or in its
                   // reply
+    W_DEBUGVAR,   // text "PATH|VALUE": the pane has PATH among the variables
+                  // of the frame picked (dx 0), or the watches (dx 1), its
+                  // value or why it has none beginning as VALUE, and marked
+                  // as changed (dy 1); "!PATH" that it hasn't
 };
 
 static Str waitnames[] = {
@@ -18271,9 +18361,9 @@ static Str waitnames[] = {
     "the subagents' progress",
     "a plugin's state", "a plugin's line", "a plugin delivered from here",
     "the debugger", "the source's breakpoint column", "the source's line",
-    "the row of a session stopped", "a call's run",
+    "the row of a session stopped", "a call's run", "a variable's value",
 };
-static_assert(countof(waitnames) == W_DEBUGRAN+1);
+static_assert(countof(waitnames) == W_DEBUGVAR+1);
 
 enum : i32 {
     KEY_CTRL  = 1,
@@ -26360,12 +26450,14 @@ static DriveOp debugops[] = {
     STOPPED("recurse"),
     {OP_WAIT, W_DEBUGROW, 0, 0, 5000, ""},
     {OP_CHECK, CHK_PANEFOCUS, 0, 0, 0, "Prompt"},
+    {OP_WAIT, W_DEBUGVAR, 0, 0, 5000, "n|3"},
     {OP_SHOT, 0, 0, 0, 300, "debug-stopped"},
     // Into the call, by its key, which works from the Prompt; the
     // breakpoint off, by its box, out, and over
     STROKE(GKEY_F11, 100),
     DEBUG("stops|step|least"),
     STOPPED("least"),
+    {OP_WAIT, W_DEBUGVAR, 0, 0, 5000, "n|2"},
     PRESS(T_NAMED, "debug break on stops.c", 300),
     DEBUG("stops|breakoff|recurse"),
     SHIFTKEY(GKEY_F11, 100),
@@ -26373,10 +26465,62 @@ static DriveOp debugops[] = {
     STROKE(GKEY_F10, 100),
     DEBUG("stops|step|add"),
     STOPPED("add"),
+    {OP_WAIT, W_DEBUGVAR, 0, 1, 5000, "below|3"},  // its line's, just now
     // The caller's line, by its frame; its line shows, as does the stop's
     PRESS(T_NAMED, "debug frame 1", 300),
     {OP_WAIT, W_DEBUGLINE, 1, 0, 5000, "torecurse"},
+    {OP_WAIT, W_DEBUGVAR, 0, 0, 5000, "r|0"},
     {OP_SHOT, 0, 0, 0, 300, "debug-caller"},
+    // A watch, typed, and opened by a click; another, of a word in Files
+    PRESS(T_NAMED, "debug watch add", 300),
+    {OP_TEXT, 0, 0, 0, 300, "in"},
+    STROKE(GKEY_ENTER, 100),
+    {OP_WAIT, W_DEBUGVAR, 1, 0, 5000, "in|\"{\\\"sid\\\":"},
+    PRESS(T_NAMED, "debug watch in", 100),
+    {OP_WAIT, W_DEBUGVAR, 1, 0, 5000, "in[1]|34 '\"'"},
+    {OP_SHOT, 0, 0, 0, 300, "debug-watch"},
+    // The rest of it, by the row at its end
+    {OP_WAIT, W_DEBUGVAR, 1, 0, 5000, "!in[199]"},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "debug watch in"},
+    {OP_WHEEL, 0, 0, -100, 500, ""},
+    PRESS(T_NAMED, "debug more in", 100),
+    {OP_WAIT, W_DEBUGVAR, 1, 0, 5000, "in[199]|"},
+    {OP_WHEEL, 0, 0, 400, 500, ""},
+    PRESS(T_NAMED, "debug watch in", 100),
+    {OP_WAIT, W_DEBUGVAR, 1, 0, 5000, "!in[1]"},
+    // What a variable holds, copied
+    PRESS(T_NAMED, "debug frame 0", 300),
+    {OP_WAIT, W_DEBUGVAR, 0, 0, 5000, "below|3"},
+    {OP_CLIPTEXT, 0, 0, 0, 100, "not the value"},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "debug var below"},
+    {OP_RDOWN, 0, 0, 0, 60, ""},
+    {OP_RUP, 0, 0, 0, 500, ""},
+    PRESS(T_NAMED, "Copy value", 1000),
+    {OP_CHECK, CHK_CLIPBOARD, 0, 0, 0, "3"},
+    {OP_CLIPBACK, 0, 0, 0, 100, ""},
+    {OP_MARKLINE, 0, 0, 0, 500, "add"},
+    {OP_CHECK, CHK_DCLICKTIME, 1, 0, 0, ""},
+    {OP_MOVE, T_MARKWORD, 0, 0, 100, "add|below"},
+    {OP_DOWN, 0, 0, 0, 30, ""}, {OP_UP, 0, 0, 0, 30, ""},
+    {OP_DOWN, 0, 0, 0, 30, ""}, {OP_UP, 0, 0, 0, 300, ""},
+    {OP_CHECK, CHK_DCLICKTIME, 0.3f, 0, 0, ""},
+    {OP_RDOWN, 0, 0, 0, 60, ""},
+    {OP_RUP, 0, 0, 0, 500, ""},
+    PRESS(T_NAMED, "Add to watches", 300),
+    {OP_WAIT, W_DEBUGVAR, 1, 0, 5000, "below|3"},
+    // One edited, and one removed
+    {OP_MOVE, T_NAMED, 0, 0, 100, "debug watch in"},
+    {OP_RDOWN, 0, 0, 0, 60, ""},
+    {OP_RUP, 0, 0, 0, 500, ""},
+    {OP_SHOT, 0, 0, 0, 300, "debug-watch-menu"},
+    PRESS(T_NAMED, "Edit", 500),
+    {OP_TEXT, 0, 0, 0, 300, "hits[1]"},
+    {OP_SHOT, 0, 0, 0, 300, "debug-watch-edit"},
+    STROKE(GKEY_ENTER, 100),
+    {OP_WAIT, W_DEBUGVAR, 1, 0, 5000, "hits[1]|34 '\"'"},
+    PRESS(T_NAMED, "debug watch remove hits", 300),
+    {OP_WAIT, W_DEBUGVAR, 1, 0, 5000, "!hits[1]"},
+    {OP_SHOT, 0, 0, 0, 300, "debug-watched"},
     // F9, on the line last clicked in Files, sets one and removes it
     {OP_MARKLINE, 0, 0, 0, 500, "add"},
     PRESS(T_MARKTEXT, "add", 300),
@@ -26406,11 +26550,21 @@ static DriveOp debugops[] = {
     PRESS(T_NAMED, "debug continue", 300),
     {OP_WAIT, W_SAID, 0, 0, 10000, "Debugged trap."},
     // A call of the user's own: one picked, its arguments typed, those
-    // that aren't JSON saying so, and run by the field's key
+    // that aren't JSON saying so, and run by the field's key. On a small
+    // display the pane is scrolled to it, and back for a breakpoint.
+    {OP_MOVE, T_NAMED, 0, 0, 100, "debug break on stops.c"},
+    {OP_WHEEL, 0, 0, -20, 500, ""},
     PRESS(T_NAMED, "debug run call", 500),
     {OP_SHOT, 0, 0, 0, 300, "debug-calls"},
     PRESS(T_NAMED, "debug run pick args", 300),
     {OP_WAIT, W_NAMED, 0, 0, 5000, "debug run more"},
+    // An edit undone by Reset
+    PRESS(T_NAMED, "debug run input", 300),
+    CMDKEY(GKEY_A, 100),
+    {OP_TEXT, 0, 0, 0, 300, "{\"text\": \"undone\"}"},
+    PRESS(T_NAMED, "debug run reset", 1000),
+    PRESS(T_NAMED, "debug run", 300),
+    {OP_WAIT, W_DEBUGRAN, 0, 0, 10000, "stops|0|\"input\":{\"text\":\"as made\"}"},
     PRESS(T_NAMED, "debug run input", 300),
     CMDKEY(GKEY_A, 100),
     {OP_TEXT, 0, 0, 0, 300, "{\"text\": "},
@@ -26421,6 +26575,8 @@ static DriveOp debugops[] = {
     {OP_WAIT, W_NAMED, 0, 0, 5000, "debug run reply"},
     {OP_SHOT, 0, 0, 0, 300, "debug-ran"},
     // One that stops shows as any call does, and ends by its button
+    {OP_MOVE, T_NAMED, 0, 0, 100, "debug run call"},
+    {OP_WHEEL, 0, 0, 20, 500, ""},
     PRESS(T_NAMED, "debug break on stops.c", 300),
     DEBUG("stops|break|recurse"),
     PRESS(T_NAMED, "debug run call", 500),
@@ -26431,11 +26587,29 @@ static DriveOp debugops[] = {
     {OP_SHOT, 0, 0, 0, 300, "debug-run-stopped"},
     PRESS(T_NAMED, "debug end", 300),
     {OP_WAIT, W_DEBUGRAN, 0, 0, 10000, "stops|failed|debugger"},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "debug run call"},
+    {OP_WHEEL, 0, 0, 20, 500, ""},
     PRESS(T_NAMED, "debug break on stops.c", 300),
     DEBUG("stops|breakoff|recurse"),
+    // Pause, by its key, with nothing running: the next call stops at its
+    // first line
+    STROKE(GKEY_F6, 300),
+    {OP_WHEEL, 0, 0, -20, 500, ""},
+    PRESS(T_NAMED, "debug run", 300),
+    DEBUG("stops|pause|tool"),
+    STOPPED("tool"),
+    STROKE(GKEY_F5, 100),
+    {OP_WAIT, W_DEBUGRAN, 0, 0, 10000, "stops|0|6"},
+    // Reload, by its button
+    {OP_MOVE, T_NAMED, 0, 0, 100, "debug run call"},
+    {OP_WHEEL, 0, 0, 20, 500, ""},
+    {OP_REBUILD, 0, 0, 0, 0, ""},
+    PRESS(T_NAMED, "debug reload", 100),
+    DEBUG("stops|again|"),
     // Its source newer than its module, Files says so, until a build,
     // which loads for debugging too, with the breakpoint there was
     {OP_REBUILD, 0, 0, 0, 1500, "tests/plugins/stops.c"},
+    {OP_MARKLINE, 0, 0, 0, 500, "recurse"},
     PRESS(T_MARKTEXT, "recurse", 1500),
     {OP_CHECK, CHK_FILENOTE, 0, 0, 0, "It has changed since the plugin was built"},
     {OP_REBUILD, 0, 0, 0, 100, "stops.wasm"},
@@ -29153,6 +29327,28 @@ static b32 drivedebug(Gui *g, Arena scratch, Str text)
            r->frames[r->frame].line==line;
 }
 
+// Whether the pane has of the variables, or the watches, what W_DEBUGVAR
+// waits for, as of the stop there is.
+static b32 drivedebugvar(Gui *g, DriveOp *op)
+{
+    DebugValues *v    = &g->dbg.values;
+    DebugRow    *r    = guidebugcur(g);
+    b32          gone = startswith(op->text, "!");
+    Cut          want = cut(cuthead(op->text, gone), '|');
+    b32          hit  = 0;
+    if (!r || !r->stop || v->at.stop!=r->stop || v->at.frame!=r->frame || v->rev!=g->dbg.rev) {
+        return 0;
+    }
+    for (iz i = op->dx!=0 ? 0 : -1; i < (op->dx!=0 ? v->watches.len : 0); i++) {
+        Slice<DebugVar> rows = i<0 ? v->vars.rows : v->watches[i].rows;
+        for (iz k = 0; k < rows.len; k++) {
+            hit |= rows[k].path==want.head && !rows[k].more && startswith(rows[k].value, want.tail) &&
+                   (op->dy==0 || rows[k].news);
+        }
+    }
+    return gone ? !hit : hit;
+}
+
 // Whether the pane tells of a run what W_DEBUGRAN waits for.
 static b32 drivedebugran(Gui *g, Arena a, Str text)
 {
@@ -29338,6 +29534,17 @@ static ImVec2 targetpos(Gui *g, Arena scratch, i32 t)
     }
     case T_MARKTEXT:
         return filelineat(g, drivemark(g, scratch, g->ops[g->drivepc-1].text), 2*g->scale);
+    case T_MARKWORD: {
+        Cut      c    = cut(g->ops[g->drivepc-1].text, '|');
+        i32      n    = drivemark(g, scratch, c.head);
+        FileTab *ft   = filefront(g);
+        Str      line = ft && ft->body ? guidebugtext(ft->body, n) : Str{};
+        iz       at   = find(line, c.tail);
+        ImGui::PushFont(g->fonts.mono, 0);
+        f32 x = textw(takehead(line, at<0 ? 0 : at)) + 2*g->scale;
+        ImGui::PopFont();
+        return filelineat(g, at<0 ? 0 : n, x);
+    }
     case T_SIDELINK:      return rectcenter(g->rects[RECT_SIDELINK]);
     case T_CODEBLOCK:     return rectcenter(g->rects[RECT_CODEBLOCK]);
     case T_CODECOPY:      return rectcenter(g->rects[RECT_CODECOPY]);
@@ -31193,6 +31400,8 @@ static b32 drivewaitdone(Gui *g)
                (g->fshown.column>0) == (g->ops[g->drivepc-1].dx!=0);
     case W_DEBUGRAN:
         return drivedebugran(g, g->frame, g->ops[g->drivepc-1].text);
+    case W_DEBUGVAR:
+        return drivedebugvar(g, &g->ops[g->drivepc-1]);
     case W_DEBUGLINE: {
         DriveOp   *op = &g->ops[g->drivepc-1];
         FileShown *fs = &g->fshown;
@@ -35263,10 +35472,12 @@ static void drivestep(Gui *g)
     case OP_REBUILD: {
         Arena     a    = g->frame;
         Str       path = join(&a, g->drivecwd, op->text);
-        Read      r    = os_read(g->os, &a, path, 1<<24);
+        Read      r    = op->text.len ? os_read(g->os, &a, path, 1<<24) : Read{};
         GuiDebug *d    = guidebugof(plughost(g));
         g->debugloads = d ? d->loads : 0;
-        if (r.err || !os_write(g->os, a, path, r.data)) {
+        if (!op->text.len) {
+            break;
+        } else if (r.err || !os_write(g->os, a, path, r.data)) {
             guilog(g, "drive: FAIL could not write the file again");
             g->drivechecks++;
             g->drivefails++;

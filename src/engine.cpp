@@ -3124,7 +3124,7 @@ static void termstatus(Engine *, JsonOut *);
 static b32  termagent(Engine *);
 static void toolreadterm(Session *, Arena, Args *);
 static Terms *newterms(Arena *);
-static DebugHost *newdebughost(Arena *);
+static DebugHost *newdebughost(Arena *, i64 now);
 static PlugDebug *debugof(Engine *, Str name);
 static b32  debugging(Engine *, Str name);
 static i64  debugnext(Engine *);
@@ -3132,6 +3132,7 @@ static void debugmaps(Engine *, Arena);
 static void debugread(Engine *, Arena);
 static void debugtick(Engine *, Arena);
 static void debugoffall(Engine *, Arena);
+static b32  debugactsfor(Engine *, Str sid);
 static i32  debugcount(Engine *);
 static void cmddebug(Engine *, Arena, i64 id, Json *);
 static Str  fsdofind(FsCall *, Json *);
@@ -28208,7 +28209,8 @@ static b32 parkable(Session *s)
     return !busy(s) && !s->intask && parknotices(s) && !s->queued.len &&
            !s->steers.len && !s->http && !s->ctl && s->slot==SLOT_NONE &&
            !s->plugcp.plugin.len &&  // it waits for the next turn
-           !skillfetching(s) && !s->tailing && !s->e->quitting;
+           !skillfetching(s) && !s->tailing && !s->e->quitting &&
+           !debugactsfor(s->e, s->sid);
 }
 
 static void park(Engine *e, Session *s)
@@ -37023,7 +37025,7 @@ static Engine *newengine(Os *os, Arena *perm, Config *cfg, Str statedir,
     e->plugnet.free  = plugrelayfree;
     e->relay    = newrelay(os, &e->perm);
     e->terms    = newterms(&e->perm);
-    e->debug    = newdebughost(&e->perm);
+    e->debug    = newdebughost(&e->perm, os_time(e->os));
     Str exe     = os_exepath(os, &e->perm);
     e->exedir   = parentdir(exe);
     e->env      = os_environ(os, &e->perm);

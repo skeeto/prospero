@@ -1,0 +1,13 @@
+{
+  "name": "inlines",
+  "version": "1",
+  "description": "A plugin for the tests of Prospero's debugger, whose calls are put inline.",
+  "tools": [
+    {"name": "inlines", "readonly": true, "description": "Calls each function to step through."},
+    {"name": "sleep", "readonly": true, "description": "Sleeps a minute."},
+    {"name": "get", "readonly": true, "description": "Fetches as the agent.",
+     "parameters": {"type": "object",
+                    "properties": {"request": {"type": "object"}},
+                    "required": ["request"]}}
+  ]
+}

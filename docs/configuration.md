@@ -1187,7 +1187,8 @@ default 10 is a few milliseconds of computing, plenty for a policy
 that looks at a command or a path. The Plugins pane shows the fuel and
 time a plugin's calls take on average, on its engine's machine, its
 log what initializing took, and a call that runs out says how long it
-ran. None of these limits holds while the plugin is debugged (below).
+ran. Fuel and time have no limit while the plugin is debugged (below);
+`memory` still holds.
 
 For each call of a tool it judges (the module's manifest names them;
 without one, every tool), the plugin says one of:
@@ -1311,14 +1312,17 @@ use marked, the tools it offers, and the hosts it may reach.
 Debug, in the Plugins pane, loads a plugin built with its debug info for
 debugging, and shows the Debug pane (View → Debug): its calls stop at
 the breakpoints set beside the lines of its source in the Files pane,
-and are stepped through from there (`plugins/README.md`, "Debugging a
-plugin"). The pane also runs a call of the plugin with arguments of your
-own, without an agent. Until Stop debugging, or until the last window on
-its engine closes, its calls have no limit of fuel or time and its tool
-calls run one at a time. A stopped call holds the plugin, so each session that
-needs it waits, unattended ones too: what it judges is not asked about
-meanwhile, and no call of its tools times out. The breakpoints are kept
-in the state directory's `plugins/breakpoints.json`.
+and are stepped through from there, their variables shown
+(`plugins/README.md`, "Debugging a plugin"). The pane also runs a call
+of the plugin with arguments of your own, without an agent. Until Stop
+debugging, or until the last window on its engine closes, its calls have
+no limit of fuel or time and its tool calls run one at a time. A stopped
+call holds the plugin, so each session that needs it waits, unattended
+ones too: what it judges is not asked about meanwhile, and no call of
+its tools times out. A window whose connection to a remote host broke
+counts as open until it is back, or for three hours (`[host] grace`),
+and a stopped call waits as long. The breakpoints and the watches are
+kept in the state directory's `plugins/breakpoints.json`.
 
 Only your own file's plugins count, never an included file's. Its
 module, and the whole plugins folder, are guarded as the file is: the

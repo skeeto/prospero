@@ -877,6 +877,8 @@ static Str istr(Arena *a, i64 v)
 #include "test/lineinfo_test.cpp"
 #include "test/plugin_test.cpp"
 #include "test/debug_test.cpp"
+#include "test/dwarfvars_test.cpp"
+#include "test/wasmvars_test.cpp"
 #include "test/compact_test.cpp"
 #include "test/playback_test.cpp"
 #include "test/search_test.cpp"
@@ -1010,6 +1012,8 @@ int main()
     test_lineinfo(&t);
     test_plugin(&t);
     test_debug(&t);
+    test_dwarfvars(&t);
+    test_wasmvars(&t);
     test_compact(&t);
     test_playback(&t);
     test_search(&t);

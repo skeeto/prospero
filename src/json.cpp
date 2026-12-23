@@ -682,11 +682,38 @@ static f64 jsonscale(f64 v, i32 e)
     return e<0 ? v/pow10[-e] : v*pow10[e];
 }
 
+// Print a number by its digits, the first of them for 10^e10. Like
+// JavaScript, plain notation from 1e-6 up to 1e21, else an exponent.
+static void printdigits(Buf *b, u8 *digits, i32 n, i32 e10)
+{
+    if (e10<-6 || e10>20) {
+        putbyte(b, digits[0]);
+        if (n > 1) {
+            putbyte(b, '.');
+            print(b, Str{digits+1, n-1});
+        }
+        putbyte(b, 'e');
+        print(b, (i64)e10);
+    } else if (e10 < 0) {
+        print(b, "0.");
+        for (i32 i = -1; i > e10; i--) {
+            putbyte(b, '0');
+        }
+        print(b, Str{digits, n});
+    } else {
+        for (i32 i = 0; i <= e10 || i < n; i++) {
+            if (i == e10+1) {
+                putbyte(b, '.');
+            }
+            putbyte(b, i<n ? digits[i] : '0');
+        }
+    }
+}
+
 // Print a finite number in its shortest form of at most 15 significant
 // digits. From 1e-8 up to 1e37 the scaling is a single rounding, so any
 // value written with 15 or fewer digits comes back exactly; beyond that
-// the last digit may be off. Like JavaScript, plain notation from 1e-6
-// up to 1e21, else an exponent.
+// the last digit may be off.
 static void printjsonnum(Buf *b, f64 v)
 {
     if (v == 0) {
@@ -728,29 +755,7 @@ static void printjsonnum(Buf *b, f64 v)
         digits[i] = (u8)('0' + m%10);
         m /= 10;
     }
-
-    if (e10<-6 || e10>20) {
-        putbyte(b, digits[0]);
-        if (n > 1) {
-            putbyte(b, '.');
-            print(b, Str{digits+1, n-1});
-        }
-        putbyte(b, 'e');
-        print(b, (i64)e10);
-    } else if (e10 < 0) {
-        print(b, "0.");
-        for (i32 i = -1; i > e10; i--) {
-            putbyte(b, '0');
-        }
-        print(b, Str{digits, n});
-    } else {
-        for (i32 i = 0; i <= e10 || i < n; i++) {
-            if (i == e10+1) {
-                putbyte(b, '.');
-            }
-            putbyte(b, i<n ? digits[i] : '0');
-        }
-    }
+    printdigits(b, digits, n, e10);
 }
 
 // Separator bookkeeping before a value.

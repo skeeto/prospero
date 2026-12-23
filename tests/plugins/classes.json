@@ -1,0 +1,8 @@
+{
+  "name": "classes",
+  "version": "1",
+  "description": "A plugin for the tests of Prospero's debugger, in C++.",
+  "tools": [
+    {"name": "classes", "readonly": true, "description": "Calls each function with variables to look at."}
+  ]
+}

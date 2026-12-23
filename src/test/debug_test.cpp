@@ -70,6 +70,8 @@ struct DbRig {
     PlugNet    net;
     b32        far;   // no answer comes from the network
     PtSeen     seen;
+    Str        source;  // of the plugin, where its tests name lines, and
+    Str        file;    // its path (dwarfvars_test.cpp)
 };
 
 static Str const DB_TURNEND = "{\"ev\":\"turn.end\"}";
@@ -180,7 +182,7 @@ static Str dbwhere(DbRig *r)
     Plugin   *p = h ? h->slot->p : 0;
     for (iz i = 0; h && i < h->nframes; i++) {
         i64 at = h->frames[i].frame.offset;
-        if (at>=0 && dbgmine(&p->src, p->places, at)) {
+        if (at>=0 && dbgmine(&p->src, &p->vars, p->places, at)) {
             LineRow *row = dbgwhere(&p->src, (iz)at);
             return row ? dbrow(r->a, &p->src, row) : Str("?");
         }
@@ -204,7 +206,7 @@ static Str dbstack(DbRig *r)
     for (iz i = 0; h && i < h->nframes; i++) {
         swashm_Frame *f = &h->frames[i].frame;
         LineRow      *w = f->offset<0 ? 0 : dbgwhere(&p->src, (iz)f->offset);
-        b32           o = f->offset>=0 && dbgmine(&p->src, p->places, f->offset);
+        b32           o = f->offset>=0 && dbgmine(&p->src, &p->vars, p->places, f->offset);
         print(&b, i ? Str(" < ") : Str(""));
         print(&b, o ? Str("") : Str("("));
         print(&b, plugstr(f->name));
@@ -378,7 +380,7 @@ static void testdebugplaces(Test *t, Arena *a, Str wasm)
     };
     for (iz i = 0; i < countof(goes); i++) {
         i32 line = dbnumber(goes[i].line) + goes[i].past;
-        i32 to   = dbgsettle(&p->src, p->places, file, line, trim(dbline(line)));
+        i32 to   = dbgsettle(p->scopes, p->places, file, line, trim(dbline(line)));
         expect(t, concat(a, concat(a, "debug.settle.", goes[i].line), istr(a, goes[i].past)),
                to ? dbmark(dbline(to)) : Str("(none)"), goes[i].want);
     }
@@ -401,7 +403,7 @@ static void testdebuginlined(Test *t, Arena *a)
         print(&b, p->places[i].flags&PLACE_BREAK ? Str("") : Str("*"));
     }
     expect(t, "debug.inlined", finish(&b), "lines.c:27 lines.c:29 lines.c:32 lines.c:32* "
-           "lines.h:7 lines.c:23");
+           "lines.c:22 lines.h:7 lines.c:23");
     plugfree(p);
 }
 
@@ -409,11 +411,12 @@ static void testdebuginlined(Test *t, Arena *a)
 // load gives them and no more.
 static Slice<DbgPlace> dbplaces(Arena *a, LineInfo *li, swashm_Module *m)
 {
-    iz      most = dbgmost(li, dbgbytes(m));
-    DbgSize need = dbgsize(most);
+    DwInfo  none = {};
+    iz      most = dbgmost(li, &none, dbgbytes(m));
+    DbgSize need = dbgsize(most, li, &none);
     Arena   perm = carve(a, need.perm);
     Arena   work = carve(a, need.scratch);
-    return dbgplaces(&perm, work, li, m, most);
+    return dbgplaces(&perm, work, li, &none, m, most);
 }
 
 // Made-up rows over the module's code: a site of each instruction that
@@ -597,7 +600,7 @@ static void testdebugshapes(Test *t, Arena *a)
         {"0:4.1 10:5.1 13:0.0x 14:5.9x", "0:4 5:4* 14:5"},
         {"0:4.1 10:5.1 14:5.1x 25:5.9",  "0:4 5:4* 25:5"},
         {"0:4.1 10:5.1 14:5.9f",         "0:4 5:4* 10:5! 14:5f"},
-        {"0:4.1 10:5.1 14:6.1 25:5.9",   "0:4 5:4* 10:5! 14:6 25:5*"},
+        {"0:4.1 10:5.1 14:6.1 25:5.9",   "0:4 5:4* 10:5*! 14:6 25:5"},
         // else at the statement before, if that does more
         {"0:5.9 10:5.1 14:6.1",          "0:5 5:5* 14:6"},
         {"0:5.9x 10:5.1 14:6.1",         "5:5* 10:5! 14:6"},
@@ -693,6 +696,7 @@ static void testdebugsettle(Test *t, Arena *a)
     for (iz i = 0; i < countof(rows); i++) {
         at[i].at    = rows[i].at;
         at[i].line  = rows[i].line;
+        at[i].call  = -1;
         at[i].flags = rows[i].line==8 ? 0 : (u32)PLACE_BREAK;
         at[i].flags = rows[i].line==42 ? (u32)PLACE_BREAK|(u32)PLACE_JUMP : at[i].flags;
     }
@@ -717,8 +721,12 @@ static void testdebugsettle(Test *t, Arena *a)
         {61, "x;",            65},
         {66, "x;",            0},
     };
+    DwInfo          none   = {};
+    Slice<DbgPlace> places = {at, countof(at), countof(at)};
+    Arena           work   = carve(a, 1<<16);
+    Slice<DbgScope> scopes = dbgscopes(a, work, &li, &none, places);
     for (iz i = 0; i < countof(goes); i++) {
-        i32 got = dbgsettle(&li, {at, countof(at), countof(at)}, 0, goes[i].line, goes[i].text);
+        i32 got = dbgsettle(scopes, places, 0, goes[i].line, goes[i].text);
         expect(t, concat(a, concat(a, concat(a, "debug.goes.", istr(a, goes[i].line)), ", "),
                          goes[i].text), istr(a, got), istr(a, goes[i].want));
     }
@@ -761,21 +769,98 @@ static void testdebugmove(Test *t, Arena *a)
         {"out to the caller",   SWASHM_STEP_OUT,  2, 9, 0, 0,  0, SWASHM_STEP_NONE},
         {"a caller past it",    SWASHM_STEP_OUT,  1, 9, 0, 30, 0, SWASHM_STEP_NONE},
     };
+    DwInfo none = {};
     for (iz i = 0; i < countof(moves); i++) {
         DbgStep  s = {};
         DbgPlace p = {};
-        s.how      = moves[i].how;
-        s.in.func  = 7;
-        s.in.depth = 6;
-        s.in.line  = 10;
-        s.up.depth = 2;
-        p.at       = 1;
-        p.file     = moves[i].file;
-        p.line     = moves[i].line;
+        s.how       = moves[i].how;
+        s.in.func   = 7;
+        s.in.depth  = 6;
+        s.in.line   = 10;
+        s.in.call   = -1;
+        s.out.func  = 9;
+        s.out.depth = 2;
+        s.out.call  = -1;
+        p.at        = 1;
+        p.call      = -1;
+        p.file      = moves[i].file;
+        p.line      = moves[i].line;
         DbgPlace *place = p.line ? &p : 0;
-        b32       more  = dbgmore(&s, moves[i].depth, moves[i].func, place);
-        i32 got = dbgmove(&s, moves[i].depth, moves[i].func, place, more, moves[i].first);
+        dbgsited(&s, moves[i].depth, moves[i].func, moves[i].first);
+        b32 more = dbgmore(&s, moves[i].depth, moves[i].func, place);
+        i32 got  = dbgmove(&s, &none, moves[i].depth, moves[i].func, -1, place, more);
         expect(t, concat(a, "debug.move, ", moves[i].name), istr(a, got), istr(a, moves[i].want));
+    }
+
+    // The same from an inlined call, 2, which 1 made on line 20, itself
+    // inlined in the function; 3 is one that 2 makes, 4 another of 1's, 5
+    // one of the function's. The site is one of line 10 but for the last
+    // digit of line
+    static struct {
+        Str name;
+        i32 how;
+        iz  depth;
+        i32 func;
+        i32 call;
+        i32 line;
+        i32 want;
+        i32 then;  // and at line 11 of 2, after it
+    } inlines[] = {
+        {"its own line",      SWASHM_STEP_OVER, 6, 7, 2, 10, SWASHM_STEP_OVER, SWASHM_STEP_NONE},
+        {"another line",      SWASHM_STEP_OVER, 6, 7, 2, 11, SWASHM_STEP_NONE, SWASHM_STEP_NONE},
+        {"out, another line", SWASHM_STEP_OUT,  6, 7, 2, 11, SWASHM_STEP_OVER, SWASHM_STEP_OVER},
+        {"over a call",       SWASHM_STEP_OVER, 6, 7, 3, 30, SWASHM_STEP_OVER, SWASHM_STEP_NONE},
+        {"into a call",       SWASHM_STEP_INTO, 6, 7, 3, 30, SWASHM_STEP_NONE, SWASHM_STEP_NONE},
+        {"into its line",     SWASHM_STEP_INTO, 6, 7, 3, 10, SWASHM_STEP_NONE, SWASHM_STEP_NONE},
+        {"the caller",        SWASHM_STEP_OVER, 6, 7, 1, 20, SWASHM_STEP_NONE, SWASHM_STEP_NONE},
+        {"out to the caller", SWASHM_STEP_OUT,  6, 7, 1, 20, SWASHM_STEP_NONE, SWASHM_STEP_OVER},
+        {"a caller past it",  SWASHM_STEP_OVER, 6, 7, 0, 40, SWASHM_STEP_NONE, SWASHM_STEP_NONE},
+        {"over the next",     SWASHM_STEP_OVER, 6, 7, 4, 50, SWASHM_STEP_OVER, SWASHM_STEP_OVER},
+        {"into the next",     SWASHM_STEP_INTO, 6, 7, 4, 50, SWASHM_STEP_NONE, SWASHM_STEP_NONE},
+        {"out, the next",     SWASHM_STEP_OUT,  6, 7, 4, 50, SWASHM_STEP_OVER, SWASHM_STEP_OVER},
+        {"over one further",  SWASHM_STEP_OVER, 6, 7, 5, 50, SWASHM_STEP_OVER, SWASHM_STEP_OVER},
+        {"over a real call",  SWASHM_STEP_OVER, 7, 7, 2, 11, SWASHM_STEP_OUT,  SWASHM_STEP_NONE},
+        {"out, a real call",  SWASHM_STEP_OUT,  7, 7, 2, 11, SWASHM_STEP_OUT,  SWASHM_STEP_OVER},
+        {"into a real call",  SWASHM_STEP_INTO, 7, 8, 9, 11, SWASHM_STEP_NONE, SWASHM_STEP_NONE},
+        {"one in its place",  SWASHM_STEP_OVER, 6, 8, 9, 20, SWASHM_STEP_OUT,  SWASHM_STEP_OUT},
+        {"out of all",        SWASHM_STEP_OVER, 2, 9, 8, 60, SWASHM_STEP_NONE, SWASHM_STEP_OUT},
+    };
+    DwCall calls[10] = {};
+    static i32 ups[] = {-1, 0, 1, 2, 1, 0, -1, -1, -1, -1};
+    for (i32 i = 0; i < countof(calls); i++) {
+        calls[i].up = ups[i];
+    }
+    DwInfo d = {};
+    d.calls = {calls, countof(calls), countof(calls)};
+    for (iz i = 0; i < countof(inlines); i++) {
+        DbgStep  s = {};
+        DbgPlace p = {};
+        s.how       = inlines[i].how;
+        s.in.func   = s.up.func  = 7;
+        s.in.depth  = s.up.depth = 6;
+        s.in.line   = 10;
+        s.in.call   = 2;
+        s.up.line   = 20;
+        s.up.call   = 1;
+        s.out.func  = 9;
+        s.out.depth = 2;
+        s.out.call  = 8;
+        p.at        = 1;
+        p.line      = inlines[i].line;
+        p.call      = inlines[i].call;
+        dbgsited(&s, inlines[i].depth, inlines[i].func, 0);
+        b32 more = dbgmore(&s, inlines[i].depth, inlines[i].func, &p);
+        i32 got  = dbgmove(&s, &d, inlines[i].depth, inlines[i].func, p.call, &p, more);
+        expect(t, concat(a, "debug.move.inline, ", inlines[i].name), istr(a, got),
+               istr(a, inlines[i].want));
+        p.at   = 2;
+        p.line = 11;
+        p.call = 2;
+        dbgsited(&s, 6, 7, 0);
+        more = dbgmore(&s, 6, 7, &p);
+        got  = dbgmove(&s, &d, 6, 7, 2, &p, more);
+        expect(t, concat(a, "debug.move.then, ", inlines[i].name), istr(a, got),
+               istr(a, inlines[i].then));
     }
 
     // The places that a call amid line 10 at byte 100 comes to, one after
@@ -798,10 +883,10 @@ static void testdebugmove(Test *t, Arena *a)
     s.in.depth = 6;
     s.in.line  = 10;
     s.in.at    = 100;
-    s.up.func  = 9;
-    s.up.depth = 2;
-    s.up.line  = 20;
-    s.up.at    = 50;
+    s.out.func  = 9;
+    s.out.depth = 2;
+    s.out.line  = 20;
+    s.out.at    = 50;
     for (iz i = 0; i < countof(pieces); i++) {
         DbgPlace p = {};
         p.at   = pieces[i].at;
@@ -817,7 +902,7 @@ static void testdebugmove(Test *t, Arena *a)
     p.at    = 110;
     p.line  = 10;
     s.in.at = 100;
-    s.gone  = 1;
+    s.left  = 1;
     expect(t, "debug.more.gone", istr(a, dbgmore(&s, 6, 7, &p)), "0");
 }
 
@@ -2514,7 +2599,7 @@ static Engine *dbengine(Arena *a, Os *os)
     e->perm  = carve(a, 4<<20);
     e->in    = newmailbox(a, 8<<20, 0, 0);
     e->out   = newmailbox(a, 8<<20, 0, 0);
-    e->debug = newdebughost(&e->perm);
+    e->debug = newdebughost(&e->perm, 1);
     return e;
 }
 
@@ -2815,6 +2900,7 @@ static void testdebugstate(Test *t, Arena *a, Str wasm)
     Engine *e = dbengine(a, r->os);
     e->plugins      = r->p;
     e->debug->plugs = &r->d;
+    r->p->vars = {};  // whose names would go before these
     Str name = {};
     for (i32 i = 0; i < 1000; i++) {
         name = concat(a, name, "\"\"\"\"\"\"\"\"\"\"");
@@ -2852,15 +2938,21 @@ static void testdebugstate(Test *t, Arena *a, Str wasm)
     plugfree(r->p);
 }
 
-// The breakpoints that a file has, as PLUGIN:LINE.
-static Str dbkept(Arena *a, Os *os)
+// The breakpoints that a file has, as PLUGIN:LINE, or the watches, as
+// PLUGIN:PATH.
+static Str dbkept(Arena *a, Os *os, Str list = "breakpoints")
 {
     Buf   b(a, 256);
     Json *j = dbjson(a, os_read(os, a, "/s/plugins/breakpoints.json", 1<<20).data);
-    for (Json *x = jsonget(j, "breakpoints")->child; x; x = x->next) {
+    for (Json *x = jsonget(j, list)->child; x; x = x->next) {
+        Str path = jsonstr(jsonget(x, "path"));
         print(&b, jsonstr(jsonget(x, "plugin")));
         putbyte(&b, ':');
-        print(&b, jsonint(jsonget(x, "line"), 0));
+        if (path.len) {
+            print(&b, path);
+        } else {
+            print(&b, jsonint(jsonget(x, "line"), 0));
+        }
         putbyte(&b, ' ');
     }
     return finish(&b);
@@ -2886,9 +2978,9 @@ static void dbkeeps(Engine *e, Arena scratch, Str name, i32 line, b32 remove = 0
     debugtick(e, scratch);
 }
 
-// The breakpoints kept: each of two engines, as a window's and a host's
-// that goes on without it, keeps those of the other; and none writes over
-// a file it can't read.
+// The breakpoints and watches kept: each of two engines, as a window's
+// and a host's that goes on without it, keeps those of the other; and
+// none writes over a file it can't read.
 static void testdebugkept(Test *t, Arena *a)
 {
     Os     *os   = newos(a, 1<<20);
@@ -2900,7 +2992,7 @@ static void testdebugkept(Test *t, Arena *a)
         e[i]->perm     = carve(a, 1<<20);
         e[i]->statedir = "/s";
         e[i]->out      = newmailbox(a, 1<<16, 0, 0);
-        e[i]->debug    = newdebughost(&e[i]->perm);
+        e[i]->debug    = newdebughost(&e[i]->perm, 1);
         debugread(e[i], *a);
     }
     dbkeeps(e[0], *a, "p", 1);
@@ -2917,12 +3009,26 @@ static void testdebugkept(Test *t, Arena *a)
     expect(t, "debug.kept.theirs", dbkept(a, os), "q:4 p:3 ");
     dbkeeps(e[1], *a, "q", 2);
 
+    // Their watches so too, and each other's kinds
+    debugaddwatch(e[0], *a, debugof(e[0], "p"), "s.len");
+    os->now += CFG_POLL;
+    debugtick(e[0], *a);
+    debugaddwatch(e[1], *a, debugof(e[1], "p"), "*n");
+    os->now += CFG_POLL;
+    debugtick(e[1], *a);
+    expect(t, "debug.kept.watches", dbkept(a, os, "watches"), "p:*n p:s.len ");
+    dbgwatch(os, debugof(e[0], "p"), {}, *a);
+    os->now += CFG_POLL;
+    debugtick(e[0], *a);
+    expect(t, "debug.kept.unwatched", dbkept(a, os, "watches"), "p:*n ");
+    expect(t, "debug.kept.watched", dbkept(a, os), "p:3 q:4 q:2 ");
+
     // A new one has them all, and ids of their own
     Engine *n = alloc<Engine>(a);
     n->os       = os;
     n->perm     = carve(a, 1<<20);
     n->statedir = "/s";
-    n->debug    = newdebughost(&n->perm);
+    n->debug    = newdebughost(&n->perm, 1);
     debugread(n, *a);
     Slice<DbgBreak> q = debugof(n, "q")->breaks;
     expect(t, "debug.kept.read", istr(a, q.len==2 && q[0].line==4 && q[1].line==2), "1");
@@ -2930,7 +3036,8 @@ static void testdebugkept(Test *t, Arena *a)
     expect(t, "debug.kept.text", q[0].text, "x;");
     n->out = newmailbox(a, 1<<16, 0, 0);
     dbkeeps(n, *a, "q", 4, 1);
-    expect(t, "debug.kept.read.gone", dbkept(a, os), "q:2 p:3 ");
+    expect(t, "debug.kept.read.gone", dbkept(a, os), "p:3 q:2 ");
+    expect(t, "debug.kept.read.watch", istr(a, debugof(n, "p")->watches.len), "1");
 
     // Damaged, it stays so, until it is mended, for which it is tried again
     os_write(os, *a, file, "{\"breakpoints\": [");

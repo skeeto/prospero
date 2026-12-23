@@ -292,8 +292,10 @@ A plugin that you write, built with its debug info, can be debugged.
 Debug, in the Plugins pane or in the Files pane over its source, loads
 it for that and shows View → Debug. A click beside a line of the source
 sets a breakpoint, and a call of the plugin stops there: Files shows the
-line, and the Debug pane the stack, with buttons to step, continue or
-end the call ([the keys](help:keys#debugging-a-plugin)). A call that
+line, and the Debug pane the stack and the variables, with buttons to
+step, continue or end the call ([the
+keys](help:keys#debugging-a-plugin)). Under Watches, add what to see at
+every stop, such as `list->next` or `words[2]`. A call that
 fails stops too, where it failed. Run a call, in that pane, calls one of
 the plugin's tools without an agent, with the arguments that you give,
 and shows its reply. While a call is stopped, every session

@@ -5883,7 +5883,7 @@ static Str drawlines(Gui *g, Arena scratch, DocView *d, char const *id, Str name
     }
     if (begintextmenu(g, scratch, v, -1, asked)) {
         if (dl->marked) {
-            guidebugitems(g, scratch, dl);
+            guidebugitems(g, scratch, dl, v);
         }
         endtextmenu(g, v);
     }

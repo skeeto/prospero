@@ -1,0 +1,13 @@
+{
+  "name": "moon",
+  "version": "1",
+  "description": "A plugin for Prospero's tests written in MoonBit, for wasm-gc.",
+  "tools": [
+    {"name": "values",
+     "description": "Has a value of each kind, and replies with some of them.",
+     "parameters": {"type": "object", "properties": {}}},
+    {"name": "crash",
+     "description": "Does the same, then reads past an array's end, which traps.",
+     "parameters": {"type": "object", "properties": {}}}
+  ]
+}

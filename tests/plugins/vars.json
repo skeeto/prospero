@@ -1,0 +1,9 @@
+{
+  "name": "vars",
+  "version": "1",
+  "description": "A plugin for the tests of Prospero's debugger, with variables.",
+  "tools": [
+    {"name": "vars", "readonly": true, "description": "Calls each function with variables to look at."},
+    {"name": "crash", "readonly": true, "description": "Traps three calls down."}
+  ]
+}

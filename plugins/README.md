@@ -371,8 +371,9 @@ other languages' compilers take. Then:
    a breakpoint. The Debug pane lists the sources, to open from there.
 3. Have an agent do what calls the plugin, or run a call yourself
    (below). The call stops at the breakpoint: Files shows the line, and
-   the Debug pane what stopped, for which session, and the stack, where
-   a click on a function shows its line.
+   the Debug pane what stopped, for which session, the stack, and the
+   variables. A click on a function in the stack shows its line and its
+   variables.
 4. Step from there, continue, or end the call.
 5. After an edit, build again. The new module takes over as soon as the
    call being debugged ends, its breakpoints moved with their lines.
@@ -406,6 +407,20 @@ the rules allow that. What would ask is refused, and so are writes and
 compaction, since the call isn't part of the session. The plugin's log
 says what was refused.
 
+Variables, in the Debug pane, has the parameters and variables in scope
+where the call stopped, or in the function picked in the stack. Click
+one to see its members, its elements, or what it points to. A pointer
+to text shows the text, and so does a struct of a pointer and a length.
+Right-click one to copy its value or to add it to the watches.
+
+Watches are kept with the plugin, and each shows its value wherever a
+call stops. A watch is a path from a variable, or from a global, as C
+writes it: `s.len`, `list->next`, `words[2]`, `*p`, `(*p).x`. It isn't
+an expression: it can't add, compare or call. Of variables with one name
+in blocks within one another, `x` is the innermost, and `x#2` the one
+around it. One of C++'s goes by its whole name, `app::count`, and
+`::count` is the global where a variable hides it.
+
 What to know:
 
 - **A call that fails** stops where it failed, saying why, before the
@@ -414,23 +429,33 @@ What to know:
 - **A plugin that failed to start** stops at the first line that it
   runs, so that a `prospero_init` that declines can be stepped through.
   Reload, in the Debug pane, runs `prospero_init` again.
-- **There are no limits** while a plugin is debugged: not of fuel, nor
-  of time. Its tool calls run one at a time, and while one of its calls
-  is stopped, every session that needs the plugin waits.
+- **There is no limit of fuel or time** while a plugin is debugged. Its
+  tool calls run one at a time, and while one of its calls is stopped,
+  every session that needs the plugin waits.
 - **Steps stay in your own code.** A toolchain's, such as Rust's std or
   Emscripten's libc, is run through even where it has lines. Stepping
   in still stops in a function of yours that it calls, as a closure.
 - **Breakpoints are kept** when Prospero closes. Set on a line without
   code, one goes to the next line of its function with some.
 - **An optimized build** (RelWithDebInfo) has its code moved and
-  merged, so steps may skip lines or go back, and a function compiled
-  into its caller has no place in the stack.
+  merged, so steps may skip lines or go back. Many variables have no
+  value there, "optimized away", and a few may show an old one or a
+  wrong one, as the compiler says where they are. Trust only a Debug
+  build's. A function compiled into its caller still shows in the
+  stack, and is stepped into and out of as if it were called.
 - **A source is found** at the path that the line info gives it. For a
   plugin built on another computer, a file below the session's folder
   whose path ends the same is taken for it. The sources of a plugin that
   this computer delivers to a remote host are looked for on this one.
-- **Variables** aren't shown yet: `prospero_log` still shows those.
-- Debugging ends with the last window on the plugin's engine.
+- **Without DWARF**, as with a source map, the variables are the
+  function's WebAssembly locals: by name where the module names them,
+  else as `$0`, `$1` and on. Objects of its garbage collector open field
+  by field. MoonBit's debug builds name them all, though WebAssembly
+  can't tell two of its types apart that have the same fields, so for
+  some enums each constructor that it may be is named.
+- Debugging ends with the last window on the plugin's engine. One whose
+  connection to a remote host broke counts as open until it is back, or
+  for three hours (`[host] grace`), and a stopped call waits as long.
 
 ## Building the examples
 

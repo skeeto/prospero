@@ -11,9 +11,9 @@
 // -DFUZZ_TERMSECRET the typed lines and masking of terminal secrets
 // (termsecret.cpp), or with -DFUZZ_CHART a chart's spec and its data
 // (chart.cpp), or with -DFUZZ_DIAGRAM a diagram's source (diagram.cpp),
-// or with -DFUZZ_LINEINFO a plugin's line info (lineinfo.cpp). Every
-// target links Wuffs and Swashm, from the release files CMake fetched,
-// and ariel:
+// or with -DFUZZ_LINEINFO a plugin's debug info (lineinfo.cpp,
+// dwarfvars.cpp, wasmvars.cpp, plugdebug.cpp). Every target links Wuffs
+// and Swashm, from the release files CMake fetched, and ariel:
 //   $ afl-clang-fast -O2 -g3 -fsanitize=address,undefined \
 //         -fsanitize-trap=undefined -I build/_deps/wuffs-src \
 //         -c -o wuffs.o src/wuffs.c
@@ -2193,6 +2193,155 @@ static void fuzzlines(Arena a, LineInput *in, u64 seed)
     }
 }
 
+// A frame made up: any word, most of them small enough for addresses.
+struct FuzzFrame {
+    u64 seed;
+    iz  mem;
+};
+
+static DwWord fuzzword(void *ctx, i32 kind, u64 i)
+{
+    FuzzFrame *f = (FuzzFrame *)ctx;
+    u64        h = (f->seed ^ (i*4 + (u64)kind)) * 0x9e3779b97f4a7c15;
+    DwWord     r = {};
+    r.ok   = (h>>60) != 0;
+    r.size = h>>59&1 ? 8 : 4;
+    r.u    = h>>56&7 ? (h>>16) % (u64)(f->mem+1) : h;
+    r.u    = r.size==4 ? (u32)r.u : r.u;
+    return r;
+}
+
+static Str fuzznamed(void *, u64 i)
+{
+    return i&1 ? Str("f") : Str{};
+}
+
+static void fuzzrows(Slice<DwRow> rows)
+{
+    for (iz i = 0; i < rows.len; i++) {
+        DwRow *r = &rows[i];
+        assert(r->depth>=0 && r->depth<=DW_DEEP && (!i || r->depth<=r[-1].depth+1));
+        assert(!i || r->depth<=r[-1].depth || r[-1].open);
+        assert(!r->value.len || !r->why.len);
+        assert(!r->open || r->kids);
+        assert(r->name.len<=DW_VALUE && r->value.len<=4*DW_VALUE);
+    }
+    assert(rows.len <= DW_ROWS+DW_DEEP);
+}
+
+// The variables of a call at some places, opened two levels deep. Each
+// value is the same by its path, as long as there is work left for it,
+// but for members', two of which may have one name here.
+static void fuzzvars(Arena a, DwInfo *d, LineInfo *li, LineInput *in, Str mem, u64 seed)
+{
+    FuzzFrame f    = {seed, mem.len};
+    Arena     rows = carve(&a, 1<<20);
+    Arena     tmp  = carve(&a, 2<<20);
+    for (i32 i = 0; i < 4; i++) {
+        iz     n   = (iz)(seed>>(8*i) & 0xffff);
+        DwSpan *s  = d->spans.len ? &d->spans[n % d->spans.len] : 0;
+        iz     at  = s && i%2 ? s->at : li->rows[n % li->rows.len].at;
+        Arena  perm = rows;
+        Arena  x    = tmp;
+        DwView v    = {};
+        v.d     = d;
+        v.mem   = mem;
+        v.read  = fuzzword;
+        v.namer = fuzznamed;
+        v.ctx   = &f;
+        v.pc    = (u64)(at - in->code);
+        v.call  = dwcallat(d, at);
+        v.early = seed>>(40+i) & 1;
+        dwview(&v, &x);
+        d->work = DW_LOOK/8;
+        Slice<DwRow>  all  = dwlistvars(&v, &perm, x, {});
+        Slice<DwOpen> open = {};
+        fuzzrows(all);
+        for (i32 level = 0; level < 2; level++) {
+            for (iz k = 0; k<all.len && open.len<8; k++) {
+                if (all[k].kids && !all[k].open) {
+                    DwOpen o = {};
+                    o.path = all[k].path;
+                    o.most = (i32)(seed>>(k%60) & 7);
+                    open = push(&perm, open, o);
+                }
+            }
+            d->work = DW_LOOK/8;
+            all = dwlistvars(&v, &perm, x, open);
+            fuzzrows(all);
+        }
+        for (iz k = 0; k<all.len && k<24; k++) {
+            if (all[k].more || !all[k].path.len || all[k].path.len>1000 || d->work<=0) {
+                continue;
+            }
+            Arena t   = x;
+            DwObj o   = dwfind(&v, &t, all[k].path);
+            Str   why = dwunread(&v, &o);
+            Arena out = perm;  // apart from t, which dwvalue has a copy of
+            Buf   b(&out, 256);
+            if (!why.len) {
+                dwvalue(&v, t, &b, &o);
+            }
+            b32 same = why==all[k].why && finish(&b)==all[k].value;
+            assert(same || d->work<=0 || find(all[k].path, ".")>=0 || find(all[k].path, "->")>=0);
+            static Str tails[] = {"->x", "[3]", ".a.b", "[-1]", "[99999999999999999999]", "#2"};
+            Str path = concat(&t, all[k].path, tails[(seed+(u64)k) % countof(tails)]);
+            fuzzrows(dwlistpath(&v, &perm, t, path, open));
+        }
+    }
+}
+
+// The locals of some functions of a module that Swashm takes, by its
+// name section, and names as MoonBit makes them.
+static void fuzzlocals(Arena a, swashm_Module *m, Str wasm, u64 seed)
+{
+    for (Str rest = wasm; rest.len;) {  // names wherever they are
+        iz  at = find(rest, "_M0");
+        Str s  = at<0 ? Str{} : cuthead(rest, at);
+        rest = cuthead(s, s.len<3 ? s.len : 3);
+        Arena t  = a;
+        Str   is = mbtname(&t, takehead(s, s.len<300 ? s.len : 300));
+        assert(!s.len || is.len);
+        assert(is.len <= 4*300+64);
+    }
+    Arena          mem   = carve(&a, 1<<20);
+    swashm_Arena   sa    = {(char *)mem.beg, (char *)mem.end};
+    swashm_Config  sc    = {};
+    swashm_Store  *store = swashm_newstore(&sa, &sc);
+    LineCode       code  = linewalk(wasm);
+    for (i32 i = 0; i<3 && store && code.count; i++) {
+        Arena            t = a;
+        iz               n = (iz)(seed>>(16*i) & 0xffff) % (code.count+8);
+        swashm_DebugFunc f = swashm_debugfunc(m, (i32)n);
+        if (f.funcidx<0 || f.nlocals>5000) {
+            continue;
+        }
+        Arena    rows = carve(&t, 1<<20);
+        WasmView v    = {};
+        v.store  = store;
+        v.module = m;
+        v.wasm   = wasm;
+        v.func   = f.funcidx;
+        v.pc     = (i64)f.body + (i64)(seed>>20 & 63);
+        v.nvals  = (iz)f.nlocals;
+        v.vals   = alloc<swashm_Val>(&t, v.nvals);
+        for (iz k = 0; k < v.nvals; k++) {
+            static swashm_Type types[] = {SWASHM_I32, SWASHM_I64, SWASHM_F32, SWASHM_F64};
+            i32 which = (i32)(seed>>(k%60) & 7);
+            v.vals[k].type = which<4 ? types[which] : (swashm_Type)SWASHM_ANYREF;
+            v.vals[k].as.i64 = which<4 ? (i64)seed : 0;
+        }
+        wasmview(&v, &t, carve(&t, 16<<20));
+        Slice<DwRow> all = wasmlistvars(&v, &rows, t, {});
+        fuzzrows(all);
+        for (iz k = 0; k<all.len && k<16; k++) {
+            if (all[k].path.len) {
+                fuzzrows(wasmlistpath(&v, &rows, t, all[k].path, {}));
+            }
+        }
+    }
+}
+
 // The debugger's places in a module that Swashm takes: sites of its
 // functions, in order, on lines of its own files, as are those that
 // breakpoints go to.
@@ -2210,28 +2359,43 @@ static void fuzzplaces(Arena a, Str wasm, LineInput *in, u64 seed)
         Arena t = carve(&a, linesize(in->line.len, in->map.len).scratch);
         li = lineinfo(&a, t, in);
     }
+    DwInfo d = {};
+    if (li.rows.len) {
+        DwSize need = dwsize(in);
+        Arena  p    = carve(&a, need.perm);
+        d = dwindex(&p, carve(&a, need.scratch), in, &li);
+    }
+    if (m) {
+        assert(dbgbytes(m) == wasm);
+        fuzzlocals(a, m, wasm, seed);
+    }
     if (!li.rows.len) {
         return;
     }
+    fuzzvars(a, &d, &li, in, wasm, seed);
 
-    assert(dbgbytes(m) == wasm);
-    iz      most = dbgmost(&li, wasm);
-    DbgSize size = dbgsize(most);
+    iz      most = dbgmost(&li, &d, wasm);
+    DbgSize size = dbgsize(most, &li, &d);
     Arena   p    = carve(&a, size.perm);
     Arena   s    = carve(&a, size.scratch);
-    Slice<DbgPlace> all = dbgplaces(&p, s, &li, m, most);
+    Slice<DbgPlace> all    = dbgplaces(&p, s, &li, &d, m, most);
+    Slice<DbgScope> scopes = dbgscopes(&p, s, &li, &d, all);
     for (iz i = 0; i < all.len; i++) {
-        DbgPlace *e = &all[i];
-        assert(!i || e[-1].at<e->at);
+        DbgPlace *e    = &all[i];
+        b32       same = i && e[-1].at==e->at;
+        assert(!i || same || e[-1].at<e->at);
+        assert(!same || (dwinlined(&d, e->call) && e[-1].call!=e->call &&
+                         dwwithin(&d, e->call, e[-1].call)));
+        assert(e->call>=-1 && e->call<d.calls.len && e->scope>=0 && e->scope<scopes.len);
         assert((iz)swashm_debugsite(m, e->at)==e->at && linefunc(&li, e->at)>=0);
         assert(e->line>0 && e->file>=0 && li.files[e->file].own);
-        assert(dbgplaceat(all, e->at)==e && dbgmine(&li, all, e->at));
+        assert((same || dbgplaceat(all, e->at)==e) && dbgmine(&li, &d, all, e->at));
     }
     static Str texts[] = {"", "} else {", "for (;;) {", "int f(void)", "x = y;"};
     for (i32 i = 0; i < 16; i++) {
         LineRow *r  = &li.rows[(li.rows.len-1)*i/15];
         i32      at = r->line + (i32)(seed>>(2*i) & 3) - 1;
-        i32      to = dbgsettle(&li, all, r->file, at, texts[i % countof(texts)]);
+        i32      to = dbgsettle(scopes, all, r->file, at, texts[i % countof(texts)]);
         b32      is = !to;
         for (iz k = 0; k<all.len && !is; k++) {
             is = all[k].file==r->file && all[k].line==to && all[k].flags&PLACE_BREAK;

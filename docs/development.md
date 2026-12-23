@@ -461,14 +461,18 @@ charts' are.
     $ nice -n 19 afl-fuzz -i tests/mathfuzz -o o \
           -x tests/mathfuzz.dict ./fuzzmath
 
-Plugins' line info (`src/lineinfo.cpp`) is fuzzed as `FUZZ_LINEINFO`: an
+Plugins' debug info (`src/lineinfo.cpp`, `src/dwarfvars.cpp`, and the
+names that `src/wasmvars.cpp` reads) is fuzzed as `FUZZ_LINEINFO`: an
 input is a module, a source map, or a module's debug sections apart,
 their lengths first, so that a change inside one leaves the others as
 they were. Seeds are in `tests/linefuzz/`, with a dictionary,
 `tests/linefuzz.dict`. Each is read twice, and again in little memory,
 and checked: rows in order and inside the code, lookups the same as a
 search of every row, and a reason, never an exit, for what can't be
-read. Run its campaigns as the charts' are.
+read. Of a module that loads, so are the places where the debugger
+stops, and the variables that calls made up have at some of them, each
+the same by its path as in its listing. Run its campaigns as the
+charts' are.
 
     $ afl-clang-fast++ -std=c++20 -fno-exceptions -fno-rtti -g3 \
           -fsanitize=address,undefined -fsanitize-trap=undefined \

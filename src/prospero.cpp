@@ -957,6 +957,8 @@ static u32     os_guilimits(Os *);
 #include "mcp.cpp"
 #include "swashm.h"
 #include "lineinfo.cpp"  // after json.cpp, desktop.cpp, guard.cpp and tools.cpp
+#include "dwarfvars.cpp"  // after lineinfo.cpp
+#include "wasmvars.cpp"  // after dwarfvars.cpp
 #include "plugdebug.cpp"  // after lineinfo.cpp
 #include "plugin.cpp"  // after json.cpp and plugdebug.cpp
 #include "admit.cpp"

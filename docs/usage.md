@@ -74,8 +74,8 @@ tool calls ([configuration](configuration.md), "Plugins"), each with its
 state and what is wrong, and the picked one's log. Its Debug button, or
 the one that the Files pane has over a plugin's source, debugs a plugin:
 breakpoints are set beside the source's lines in Files, which shows
-where a call has stopped, and View → Debug steps it, shows its stack, and
-runs a call with arguments of your own
+where a call has stopped, and View → Debug steps it, shows its stack and
+its variables, and runs a call with arguments of your own
 ([plugins](../plugins/README.md), "Debugging a plugin").
 Session → Open file... (Ctrl+O, Cmd+O) shows a file on the session's host
 (this computer, or another whose engine reads it for the window) in the

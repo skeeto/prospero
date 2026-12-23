@@ -387,6 +387,9 @@ struct PlugSlot {
     b32            overlimit;   // it spent more, as its log says once
     DbgStep        step;        // its step under way,
     i64            stepsites[2];  // the sites marked for it, 0 for none
+    i32            stephow;       // how it goes on (SWASHM_STEP_*)
+    b32            stepleft;      // it is to leave an inlined call, whose
+                                  // places aren't marked any more
     DbgPoint       once;        // the line it is to run to
     b32            starting;    // its instance is to be marked at its first site
     b32            ended;       // it trapped: it ends as it goes on, and why
@@ -487,6 +490,9 @@ struct Plugin {
     PlugDebug      *dbg;
     Region         *placeregion;
     Slice<DbgPlace> places;
+    Slice<DbgScope> scopes;
+    Region         *varregion;
+    DwInfo          vars;       // its functions and variables (dwarfvars.cpp)
     DbgPoint       *points;     // DBG_BREAKS, and as many to replace them
     i32             npoints;
     i64             pointsat;   // dbg->changes that they heed
@@ -3682,7 +3688,9 @@ static void plugdrop(Plugin *p);
 
 // Loaded for debugging: where it may stop, and its breakpoints' sources
 // to be read.
+static LineInfo *pluglines(Plugin *p, Arena scratch);
 static void plugplaces(Plugin *p, Arena scratch);
+static void plugvars(Plugin *p);
 static void plugfollow(Plugin *p, Arena scratch);
 
 // The manifest's tool_calls: the tools judged, or every one without;
@@ -3950,6 +3958,8 @@ static b32 plugload(Plugin *p, Arena scratch)
     p->state = PLUGIN_ON;
     p->eager = 1;
     if (debug) {
+        pluglines(p, scratch);
+        plugvars(p);
         plugplaces(p, scratch);
         plugfollow(p, scratch);
     }
@@ -4164,8 +4174,13 @@ static void plugdrop(Plugin *p)
     if (p->placeregion) {
         os_release(p->os, p->placeregion);
     }
+    if (p->varregion) {
+        os_release(p->os, p->varregion);
+    }
     p->placeregion = 0;
     p->places     = {};
+    p->varregion  = 0;
+    p->vars       = {};
     p->npoints    = 0;
     p->pointsat   = 0;
     p->modregion  = 0;
@@ -4301,16 +4316,9 @@ static b32 samefile(Stat a, Stat b)  // as it was, by its stamp
     return a.type==b.type && a.size==b.size && a.mtime==b.mtime;
 }
 
-// The source lines of its code, or why there are none (LineInfo.err), by
-// its debug sections, else by a source map. Reading them takes more
-// memory than a step has, so it has regions of its own.
-static LineInfo *pluglines(Plugin *p, Arena scratch)
+// Where its code is, and its debug info's sections.
+static LineInput plugsections(Plugin *p)
 {
-    if (p->srcread) {
-        return &p->src;
-    }
-    p->srcread = 1;
-
     LineInput in = {};
     in.code    = p->code.off;
     in.codelen = p->code.len;
@@ -4321,9 +4329,22 @@ static LineInfo *pluglines(Plugin *p, Arena scratch)
         swashm_Custom c = swashm_customat(p->module, i);
         linesection(&in, plugstr(c.name), plugstr(c.data));
     }
+    return in;
+}
 
-    PlugMap map  = {};
-    b32     data = !in.line.len && startswith(in.url, "data:");
+// The source lines of its code, or why there are none (LineInfo.err), by
+// its debug sections, else by a source map. Reading them takes more
+// memory than a step has, so it has regions of its own.
+static LineInfo *pluglines(Plugin *p, Arena scratch)
+{
+    if (p->srcread) {
+        return &p->src;
+    }
+    p->srcread = 1;
+
+    LineInput in   = plugsections(p);
+    PlugMap   map  = {};
+    b32       data = !in.line.len && startswith(in.url, "data:");
     if (data) {
         map.file.size = in.url.len;
     } else if (!in.line.len) {
@@ -4392,7 +4413,7 @@ static void plugtrace(PlugSlot *s, Arena scratch)
     }
     LineInfo *src = pluglines(p, scratch);
     for (iz i = 0; i<n && i<countof(f); i++) {
-        Str name = plugstr(f[i].name);
+        Str name = mbtname(&scratch, plugstr(f[i].name));
         Str head = utf8head(name, PLUG_LINEMAX/2);  // leave room for the rest
         Buf b(&scratch, 256);
         print(&b, "  at ");
@@ -4481,6 +4502,7 @@ static b32 plugmaygive(Plugin *p)
     return r;
 }
 
+// Where its lines begin, by its lines and calls (plugvars).
 static void plugplaces(Plugin *p, Arena scratch)
 {
     LineInfo *src = pluglines(p, scratch);
@@ -4490,18 +4512,38 @@ static void plugplaces(Plugin *p, Arena scratch)
     if (src->err.len) {
         return;
     }
-    iz      most = dbgmost(src, dbgbytes(p->module));
-    DbgSize need = dbgsize(most);
+    DwInfo *d    = &p->vars;
+    iz      most = dbgmost(src, d, dbgbytes(p->module));
+    DbgSize need = dbgsize(most, src, d);
     Region *r    = os_reserve(p->os, need.perm);
     Region *w    = os_reserve(p->os, need.scratch);
     if (r && w) {
         Arena perm = newarena(r);
-        p->places = dbgplaces(&perm, newarena(w), src, p->module, most);
+        p->places = dbgplaces(&perm, newarena(w), src, d, p->module, most);
+        p->scopes = dbgscopes(&perm, newarena(w), src, d, p->places);
     }
     if (w) {
         os_release(p->os, w);
     }
     p->placeregion = r;
+}
+
+// Its functions, with the calls put inline in them, and variables.
+static void plugvars(Plugin *p)
+{
+    LineInput in   = plugsections(p);
+    DwSize    need = dwsize(&in);
+    Region   *r    = os_reserve(p->os, need.perm);
+    Region   *w    = os_reserve(p->os, need.scratch);
+    p->vars.err = "there isn't the memory for its debug info";
+    if (r && w) {
+        Arena perm = newarena(r);
+        p->vars = dwindex(&perm, newarena(w), &in, &p->src);
+    }
+    if (w) {
+        os_release(p->os, w);
+    }
+    p->varregion = r;
 }
 
 // Look for the lines of a plugin's breakpoints, which an edit may have
@@ -4533,14 +4575,66 @@ static void plugfollow(Plugin *p, Arena scratch)
 
 // Mark the sites where a step may stop or learn that its frame is gone
 // that are no places, or unmark them.
+//
+// So are the places of the function it is in, but for a step into those
+// of the calls inlined there that it is to go over: a hook at each would
+// slow them down.
 static void plugstepmark(PlugSlot *s, b32 on)
 {
-    for (i32 i = 0; i < countof(s->stepsites); i++) {
+    Plugin          *p    = s->p;
+    DwInfo          *d    = &p->vars;
+    swashm_Instance *inst = s->inst->inst;
+    for (i32 i = 0; i<countof(s->stepsites) && inst; i++) {
         i64 at = s->stepsites[i];
-        if (at && s->inst->inst && !dbgplaceat(s->p->places, at)) {
-            swashm_debugmark(s->inst->inst, (iz)at, on ? (i32)SWASHM_MARK_STMT : 0);
+        if (at) {
+            i32 had = dbgplaceat(p->places, at) ? swashm_debugmark(inst, (iz)at, -1) : 0;
+            i32 to  = on ? had | SWASHM_MARK_STMT | MARK_STEP : had & ~MARK_STEP;
+            swashm_debugmark(inst, (iz)at, to);
         }
     }
+    iz        f   = s->stepsites[0] && inst ? linefunc(&p->src, (iz)s->stepsites[0]) : -1;
+    DbgPlace *l   = f<0 ? 0 : dbgplacefrom(p->places, p->src.funcs[f].beg);
+    DbgPlace *end = p->places.data + p->places.len;
+    for (; l && l<end && l->at<p->src.funcs[f].end;) {
+        u32 at   = l->at;
+        b32 some = 0;
+        for (; l<end && l->at==at; l++) {
+            b32 in = dwwithin(d, l->call, s->step.in.call);
+            some |= !in || (l->call==s->step.in.call && !s->stepleft);
+        }
+        i32 had = swashm_debugmark(inst, at, -1);
+        i32 to  = on && some ? had | MARK_STEP : had & ~MARK_STEP;
+        if (to!=had && at!=s->stepsites[0] && at!=s->stepsites[1]) {
+            swashm_debugmark(inst, at, to);
+        }
+    }
+}
+
+// Have the step under way go on (SWASHM_STEP_*) from the site at hand.
+static void plugstepgo(PlugSlot *s, i32 how)
+{
+    b32 few = s->step.how && s->step.how!=SWASHM_STEP_INTO;
+    if (few && !s->stepleft && s->step.up.depth && s->step.how==SWASHM_STEP_OUT &&
+            s->step.in.at==I64MAX) {
+        s->stepleft = 1;  // its line is done, so the rest of the call is nothing to it
+        plugstepmark(s, 1);
+    }
+    s->stephow = how;
+    swashm_debugstep(s->inst->exec, how, few ? (i32)MARK_STEP : (i32)SWASHM_MARK_STMT);
+}
+
+// Which breakpoints a place is of: MARK_POINT for one of the user's,
+// MARK_ONCE for the line that the slot's call is to run to.
+static i32 plugbreaks(PlugSlot *s, DbgPlace *l)
+{
+    Plugin *p = s->p;
+    i32     r = 0;
+    for (i32 k = 0; k<p->npoints && l->flags&PLACE_BREAK; k++) {
+        DbgPoint *b = &p->points[k];
+        r |= !b->off && b->line==l->line && b->file==l->file ? (i32)MARK_POINT : 0;
+    }
+    b32 once = l->flags&PLACE_BREAK && s->once.line==l->line && s->once.file==l->file;
+    return r | (once ? (i32)MARK_ONCE : 0);
 }
 
 // Mark an instance's sites, for its breakpoints, the line its call is to
@@ -4551,17 +4645,17 @@ static void plugmark(PlugSlot *s)
     if (!s->inst || !s->inst->inst) {
         return;
     }
-    for (iz i = 0; i < p->places.len; i++) {
-        DbgPlace *l = &p->places[i];
-        i32       m = 0;
-        for (i32 k = 0; k<p->npoints && l->flags&PLACE_BREAK; k++) {
-            DbgPoint *b = &p->points[k];
-            m |= !b->off && b->line==l->line && b->file==l->file ? (i32)MARK_POINT : 0;
+    for (iz i = 0; i < p->places.len;) {
+        u32 at = p->places[i].at;
+        i32 m  = SWASHM_MARK_STMT;
+        for (; i<p->places.len && p->places[i].at==at; i++) {
+            m |= plugbreaks(s, &p->places[i]);
         }
-        b32 once = l->flags&PLACE_BREAK && s->once.line==l->line && s->once.file==l->file;
-        m |= once ? (i32)MARK_ONCE : 0;
-        m |= m ? (i32)SWASHM_MARK_BREAK : 0;
-        swashm_debugmark(s->inst->inst, l->at, m | SWASHM_MARK_STMT);
+        m |= m & (MARK_POINT|MARK_ONCE) ? (i32)SWASHM_MARK_BREAK : 0;
+        swashm_debugmark(s->inst->inst, at, m);
+    }
+    if (s->step.how) {
+        plugstepmark(s, 1);
     }
 }
 
@@ -4589,7 +4683,7 @@ static void plugpoints(Plugin *p)
         if (k == n) {
             r.id   = b->id;
             r.file = linesource(&p->src, b->source);
-            r.line = r.file<0 ? 0 : dbgsettle(&p->src, p->places, r.file, b->line, b->text);
+            r.line = r.file<0 ? 0 : dbgsettle(p->scopes, p->places, r.file, b->line, b->text);
         }
         r.off = b->off;
         p->points[p->npoints++] = r;
@@ -4607,6 +4701,7 @@ static void plugstepend(PlugSlot *s)
         swashm_debugstep(s->inst->exec, SWASHM_STEP_NONE, 0);
         s->step = {};
         s->stepsites[0] = s->stepsites[1] = 0;
+        s->stepleft = 0;
     }
     if (s->once.line) {
         s->once = {};
@@ -4614,9 +4709,62 @@ static void plugstepend(PlugSlot *s)
     }
 }
 
+// Read the operands of a frame of the stop's, the first ones up to cap:
+// how many. That reads the frame's whole function again, in memory of its
+// own, so none if it is of too many bytes for what is left of them.
+static iz plugoperands(Plugin *p, swashm_Exec *x, iz frame, swashm_Val *r, iz cap, iz *left)
+{
+    swashm_DebugFrame *f    = &p->halt.frames[frame];
+    iz                 size = f->nlocals<0 ? 0 : swashm_debugfunc(p->module, f->frame.funcidx).size;
+    if (!size || size>*left || size>DBG_BODY) {
+        return 0;
+    }
+    cap = cap<DBG_STACK ? cap : (iz)DBG_STACK;
+    iz need = size * (SWASHM_LOAD_PERM_PER_BYTE_DEBUG + SWASHM_LOAD_SCRATCH_PER_BYTE)
+            + SWASHM_LOAD_SCRATCH_FIXED + (256<<10);
+    Region *w = os_reserve(p->os, need + (256<<10));
+    iz      n = 0;
+    if (w) {
+        Arena a = newarena(w);
+        Arena s = carve(&a, need);
+        n = swashm_debugstack(x, frame, r, cap, {s.beg, s.end});
+        os_release(p->os, w);
+    }
+    *left -= size;
+    return n<0 ? 0 : n<cap ? n : cap;
+}
+
+// Keep what the frames of a call that fails held, up to DBG_VALUES: they
+// end with it. Its memory stays as it is.
+static void plugkeepvals(Plugin *p, swashm_Exec *x)
+{
+    PlugHalt *h = &p->halt;
+    iz        n = 0;
+    for (iz i = 0; i < h->nframes; i++) {
+        n += h->frames[i].nlocals<0 ? 0 : h->frames[i].nlocals+(iz)DBG_STACK;
+    }
+    n = n<DBG_VALUES ? n : (iz)DBG_VALUES;
+    iz need = n*(iz)sizeof(swashm_Val) + (2*h->nframes + 1)*(iz)sizeof(iz) + 4096;
+    h->valregion = os_reserve(p->os, need);
+    if (!h->valregion) {
+        return;
+    }
+    Arena a    = newarena(h->valregion);
+    iz    left = DBG_REPLAY;
+    h->valsat = alloc<iz>(&a, 2*h->nframes+1);
+    h->vals   = alloc<swashm_Val>(&a, n);
+    for (iz i = 0; i < h->nframes; i++) {
+        iz at  = h->valsat[2*i];
+        iz got = swashm_debuglocals(x, i, h->vals+at, n-at);
+        at += got<0 || got>n-at ? 0 : got;
+        h->valsat[2*i+1] = at;
+        h->valsat[2*i+2] = at + plugoperands(p, x, i, h->vals+at, n-at, &left);
+    }
+}
+
 // A slot's call stops for the user, its frames kept. The steps under way
 // are over, those of calls it holds too.
-static void plughalt(PlugSlot *s, i32 kind)
+static void plughalt(PlugSlot *s, i32 kind, i32 call = DBG_INNER)
 {
     Plugin    *p = s->p;
     PlugDebug *d = p->dbg;
@@ -4632,6 +4780,11 @@ static void plughalt(PlugSlot *s, i32 kind)
     s->halted  = 1;
     h->depth   = swashm_debugframes(s->inst->exec, h->frames, DBG_FRAMES);
     h->nframes = h->depth<DBG_FRAMES ? h->depth : (iz)DBG_FRAMES;
+    i64 at     = h->nframes ? h->frames[0].frame.offset : -1;
+    h->call    = call==DBG_INNER ? at<0 ? -1 : dwcallat(&p->vars, (iz)at) : call;
+    if (kind == HALT_TRAP) {
+        plugkeepvals(p, s->inst->exec);
+    }
     d->stopnext = d->entry = 0;
     d->serial++;
     for (Plugin *q = p->logto ? p->logto : p; q; q = q->succ) {
@@ -4648,6 +4801,12 @@ static void plugunhalt(Plugin *p, i64 now)
 {
     i64 d = now>p->halt.at ? now - p->halt.at : 0;
     p->halt.slot = 0;
+    if (p->halt.valregion) {
+        os_release(p->os, p->halt.valregion);
+        p->halt.valregion = 0;
+        p->halt.vals      = 0;
+        p->halt.valsat    = 0;
+    }
     p->dbg->serial++;
     for (Plugin *q = p->logto ? p->logto : p; q; q = q->succ) {
         for (i32 i = 0; i<PLUG_SLOTS && (q==p || q->conf.debug); i++) {
@@ -4670,68 +4829,301 @@ static void plugended(PlugSlot *s, Str why)
     s->ended  = 1;
 }
 
-// The nearest frame, from one out, of a function of the plugin's own, or
-// -1.
+// The nearest frame, from one out, in code of the plugin's own, or -1.
 static iz plugownframe(Plugin *p, swashm_DebugFrame *f, iz n, iz i)
 {
-    for (; i<n && !dbgmine(&p->src, p->places, f[i].frame.offset); i++) {}
+    for (; i<n && !dbgmine(&p->src, &p->vars, p->places, f[i].frame.offset); i++) {}
     return i<n ? i : -1;
 }
 
-// The frame of a function at a depth, amid the line of an offset in it.
-static DbgLine plugamid(Plugin *p, swashm_DebugFrame *f, iz depth, i64 at)
+// A frame at a depth, amid the line of an offset in it, for one of the
+// calls there (dbgamid).
+static DbgLine plugamid(Plugin *p, swashm_DebugFrame *f, iz depth, i64 at, i32 call = DBG_INNER)
 {
-    LineRow *l = dbgwhere(&p->src, (iz)at);
-    DbgLine  r = {};
+    DbgLine r = dbgamid(&p->src, &p->vars, p->places, (iz)at, call);
     r.depth = depth;
     r.func  = f->frame.funcidx;
-    r.file  = l ? l->file : -1;
-    r.line  = l ? l->line : 0;
-    r.at    = at;
     return r;
 }
 
-// A step (SWASHM_STEP_*) in the first of these frames, one of the plugin's
-// own at a depth, from the line of an offset in it. Returns how it goes
-// on (dbgmove).
-static i32 plugstepin(PlugSlot *s, i32 how, b32 rest, swashm_DebugFrame *f, iz n, iz depth, i64 at)
+// A step (SWASHM_STEP_*) from a line of the first of these frames, one of
+// the plugin's own. Returns how it goes on (dbgmove).
+static i32 plugstepin(PlugSlot *s, i32 how, b32 rest, swashm_DebugFrame *f, iz n, DbgLine in)
 {
     Plugin *p = s->p;
     iz      c = plugownframe(p, f, n, 1);
     s->step = {};
     s->step.how  = how;
     s->step.rest = rest;
-    s->step.in   = plugamid(p, f, depth, at);
-    s->step.up   = c<0 ? DbgLine{} : plugamid(p, f+c, depth-c, f[c].frame.offset);
-    s->stepsites[0] = swashm_debugfunc(p->module, s->step.in.func).start;
-    s->stepsites[1] = c<0 ? 0 : dbgafter(&p->src, p->module, s->step.up.at);
+    s->step.in   = in;
+    s->step.up   = dbgcaller(&p->src, &p->vars, in);
+    s->step.out  = c<0 ? DbgLine{} : plugamid(p, f+c, in.depth-c, f[c].frame.offset);
+    s->stepsites[0] = swashm_debugfunc(p->module, in.func).start;
+    s->stepsites[1] = c<0 ? 0 : dbgafter(&p->src, p->module, s->step.out.at);
+    s->stepleft = 0;
     plugstepmark(s, 1);
     return how==SWASHM_STEP_OUT ? (i32)SWASHM_STEP_OVER : how;
 }
 
-// A step that is back in a caller, at a site, goes on in that, from the
-// line of its call. Returns how, as plugstepin.
-static i32 plugstepup(PlugSlot *s, i32 how, iz depth, i64 at)
+// A step that is back in a caller, at a site in one of the calls there,
+// goes on in that, from the line of its call. If that caller has called
+// another inline since, the step is in the caller still. Returns how, as
+// plugstepin.
+static i32 plugstepup(PlugSlot *s, i32 how, iz depth, i64 at, i32 call)
 {
-    swashm_DebugFrame *f  = s->p->halt.frames;  // no call's, as none is stopped
-    iz                 n  = swashm_debugframes(s->inst->exec, f, DBG_FRAMES);
-    DbgLine            up = s->step.up;
-    i64 from = depth==up.depth && f->frame.funcidx==up.func ? up.at : at;
+    Plugin            *p   = s->p;
+    swashm_DebugFrame *f   = p->halt.frames;  // no call's, as none is stopped
+    iz                 n   = swashm_debugframes(s->inst->exec, f, DBG_FRAMES);
+    DbgStep           *t   = &s->step;
+    b32                out = depth==t->out.depth && f->frame.funcidx==t->out.func;
+    DbgLine            in  = {};
+    if (out) {
+        b32 back = dwwithin(&p->vars, t->out.call, call);
+        in = plugamid(p, f, depth, t->out.at, back ? call : t->out.call);
+    } else {
+        b32 up = depth == t->up.depth;
+        in = plugamid(p, f, depth, up ? t->up.at : at, up ? call : (i32)DBG_INNER);
+    }
     plugstepmark(s, 0);
-    return plugstepin(s, how, s->step.rest, f, n<DBG_FRAMES ? n : (iz)DBG_FRAMES, depth, from);
+    return plugstepin(s, how, t->rest, f, n<DBG_FRAMES ? n : (iz)DBG_FRAMES, in);
 }
 
 // What a step does as it comes back to a caller where no line begins, as
 // dbgmove: it stops in the middle of the call's line, or if the call was
 // the last of that goes on from it, to the next.
-static i32 plugstepback(PlugSlot *s, iz depth, i64 at)
+static i32 plugstepback(PlugSlot *s, iz depth, i64 at, i32 call)
 {
-    LineRow *now = dbgwhere(&s->p->src, (iz)at);
-    if (now && now->line==s->step.up.line && now->file==s->step.up.file) {
+    Plugin *p   = s->p;
+    DbgLine now = dbgamid(&p->src, &p->vars, p->places, (iz)at, s->step.out.call);
+    if (now.line && now.line==s->step.out.line && now.file==s->step.out.file) {
         return SWASHM_STEP_NONE;
     }
     i32 how = s->step.how;
-    return plugstepup(s, how==SWASHM_STEP_OUT ? (i32)SWASHM_STEP_OVER : how, depth, at);
+    return plugstepup(s, how==SWASHM_STEP_OUT ? (i32)SWASHM_STEP_OVER : how, depth, at, call);
+}
+
+// A frame of a stop's as its source has it: a call of Wasm's, or one that
+// the compiler put inline there, in the frame after it.
+struct PlugFrame {
+    iz  frame;  // in PlugHalt.frames
+    i32 call;   // in DwInfo.calls, -1 if it isn't known
+    Str name;
+    i32 file;   // where it is, in LineInfo.files, or -1,
+    i32 line;   // and 0
+    b32 own;    // in the plugin's own code
+};
+
+// The frames of p's stop, the innermost first, up to DBG_FRAMES.
+static Slice<PlugFrame> plugframes(Plugin *p, Arena *a)
+{
+    Slice<PlugFrame> r = {};
+    PlugHalt        *h = &p->halt;
+    DwInfo          *d = &p->vars;
+    d->work = DW_LOOK;
+    for (iz i = 0; i<h->nframes && r.len<DBG_FRAMES; i++) {
+        swashm_Frame *f    = &h->frames[i].frame;
+        DbgLine       at   = {};
+        if (f->offset >= 0) {
+            at = dbgline(&p->src, d, p->places, f->offset);
+        }
+        i32       call = f->offset<0 ? -1 : at.call;
+        PlugFrame t    = {};
+        t.frame = i;
+        t.file  = f->offset<0 ? -1 : at.file;
+        t.line  = at.line;
+        t.own   = f->offset>=0 && dbgmine(&p->src, d, p->places, f->offset);
+        for (; !i && call!=h->call && dwinlined(d, call); call = d->calls[call].up) {
+            t.file = d->calls[call].file;  // not yet begun, for the user
+            t.line = d->calls[call].line;
+        }
+        for (; dwinlined(d, call) && r.len<DBG_FRAMES-1;) {
+            DwCall *c = &d->calls[call];
+            t.call = call;
+            t.name = dwname(d, dwcalldie(d, call));
+            t.own  = t.file>=0 && p->src.files[t.file].own;
+            r = push(a, r, t);
+            t.file = c->file;
+            t.line = c->line;
+            t.own  = t.file>=0 && p->src.files[t.file].own;
+            call   = c->up;
+        }
+        t.call = call;
+        t.name = call<0 ? Str{} : dwname(d, dwcalldie(d, call));
+        t.name = t.name.len ? t.name : mbtname(a, plugstr(f->name));  // the linker's
+        r = push(a, r, t);
+    }
+    return r;
+}
+
+// What a frame's variables are read from (DwView): all but its operands
+// at once, which are only read (plugoperands) as one is asked for.
+struct PlugView {
+    Plugin          *p;
+    iz               frame;   // in PlugHalt.frames
+    swashm_Instance *inst;
+    swashm_Val      *vals;    // its locals
+    iz               nvals;
+    swashm_Val      *stack;   // DBG_STACK
+    iz               nstack;  // -1 until then
+};
+
+static DwWord plugword(swashm_Val v)
+{
+    DwWord r = {};
+    switch (v.type) {
+    case SWASHM_I32:  r.size =  4; r.u = (u32)v.as.i32; break;
+    case SWASHM_F32:  r.size =  4; r.u = v.as.f32;      break;
+    case SWASHM_I64:  r.size =  8; r.u = (u64)v.as.i64; break;
+    case SWASHM_F64:  r.size =  8; r.u = v.as.f64;      break;
+    case SWASHM_V128: r.size = 16;
+        copybytes(&r.u,  v.as.v128.bytes,   8);
+        copybytes(&r.hi, v.as.v128.bytes+8, 8);
+    }
+    r.ok = r.size != 0;
+    return r;
+}
+
+static DwWord plugread(void *ctx, i32 kind, u64 i)
+{
+    PlugView *v = (PlugView *)ctx;
+    if (i > 0x7fffffff) {
+        return {};
+    } else if (kind == DW_GLOBAL) {
+        swashm_Global *g = swashm_globalof(v->inst, (i32)i);
+        return g ? plugword(swashm_globalget(g)) : DwWord{};
+    } else if (kind == DW_LOCAL) {
+        return (iz)i<v->nvals ? plugword(v->vals[i]) : DwWord{};
+    }
+    if (v->nstack < 0) {
+        iz left = DBG_BODY;
+        v->nstack = plugoperands(v->p, v->p->halt.slot->inst->exec, v->frame, v->stack,
+                                 DBG_STACK, &left);
+    }
+    return (iz)i<v->nstack ? plugword(v->stack[i]) : DwWord{};
+}
+
+// The function that a C function pointer is to: a place in the instance's
+// first table, as that is now.
+static Str plugpointed(void *ctx, u64 i)
+{
+    PlugView     *v  = (PlugView *)ctx;
+    swashm_Table *t  = swashm_tableof(v->inst, 0);
+    swashm_Val    at = t ? swashm_tableget(t, i) : swashm_Val{};
+    return at.type==SWASHM_FUNCREF && at.as.func ? plugstr(swashm_funcinfo(at.as.func).name) :
+                                                   Str{};
+}
+
+// A frame's parameters and locals, of which a trap left copies.
+static Slice<swashm_Val> pluglocals(Plugin *p, Arena *a, iz frame)
+{
+    PlugHalt          *h = &p->halt;
+    Slice<swashm_Val>  r = {};
+    if (h->kind != HALT_TRAP) {
+        iz n = h->frames[frame].nlocals>0 ? h->frames[frame].nlocals : 0;
+        r.data = alloc<swashm_Val>(a, n);
+        n      = swashm_debuglocals(h->slot->inst->exec, frame, r.data, n);
+        r.len  = n<0 ? 0 : n;
+    } else if (h->vals) {
+        iz *k = h->valsat + 2*frame;
+        r = {h->vals+k[0], k[1]-k[0]};
+    }
+    return r;
+}
+
+// Look at a frame's variables, whose function has debug info (call). The
+// arena is to have 2 MiB.
+static DwView plugview(Plugin *p, Arena *a, PlugFrame *f)
+{
+    PlugHalt          *h    = &p->halt;
+    swashm_DebugFrame *at   = &h->frames[f->frame];
+    Slice<swashm_Val>  vals = pluglocals(p, a, f->frame);
+    PlugView          *v    = alloc<PlugView>(a);
+    v->p      = p;
+    v->frame  = f->frame;
+    v->inst   = at->frame.instance;
+    v->vals   = vals.data;
+    v->nvals  = vals.len;
+    v->nstack = h->kind==HALT_TRAP ? 0 : -1;
+    if (h->kind==HALT_TRAP && h->vals) {
+        iz *k = h->valsat + 2*f->frame;
+        v->stack  = h->vals + k[1];
+        v->nstack = k[2] - k[1];
+    } else {
+        v->stack = alloc<swashm_Val>(a, DBG_STACK);
+    }
+    DwView         r = {};
+    iz             k = linefunc(&p->src, at->frame.offset);
+    swashm_Memory *m = swashm_memoryof(v->inst, 0);
+    r.d     = &p->vars;
+    r.mem   = m ? plugstr(swashm_membytes(m)) : Str{};
+    r.read  = plugread;
+    r.namer = plugpointed;
+    r.ctx   = v;
+    r.pc    = (u64)(at->frame.offset - p->code.off);
+    r.call  = f->call;
+    r.early = !f->frame && k>=0 && at->frame.offset<lineprologue(&p->src, k);
+    dwview(&r, a);
+    return r;
+}
+
+// The same of a function without debug info, by Wasm's own names. Each
+// arena is to have 2 MiB.
+static WasmView plugwasm(Plugin *p, Arena *a, Arena scratch, PlugFrame *f)
+{
+    PlugHalt          *h    = &p->halt;
+    swashm_Frame      *at   = &h->frames[f->frame].frame;
+    Slice<swashm_Val>  vals = pluglocals(p, a, f->frame);
+    WasmView           r    = {};
+    r.store  = h->slot->inst->store;
+    r.inst   = at->instance;
+    r.module = p->module;
+    r.wasm   = dbgbytes(p->module);
+    r.func   = at->funcidx;
+    r.pc     = at->offset;
+    r.vals   = vals.data;
+    r.nvals  = vals.len;
+    wasmview(&r, a, scratch);
+    return r;
+}
+
+// What a call does at a site it came to.
+struct PlugCome {
+    i32 kind;  // HALT_* if it stops, and which of the calls there it is in
+    i32 call;
+    i32 how;   // else how a step goes on, SWASHM_STEP_*
+};
+
+// That, by its marks and the first of its places at hand, null if it is
+// none. A line that calls another function inline is come to first, then
+// the first of that one's own.
+static PlugCome plugcome(PlugSlot *s, iz depth, i32 func, i64 at, i32 marks, DbgPlace *place)
+{
+    Plugin  *p = s->p;
+    DwInfo  *d = &p->vars;
+    DbgStep *t = &s->step;
+    PlugCome r = {};
+    do {
+        r.call = place ? place->call : dwcallat(d, (iz)at);
+        b32 back = dbgback(t, d, depth, func, r.call);
+        b32 amid = depth==t->out.depth && !back;
+        if (amid || (t->rest && back)) {
+            i32 how = !t->rest && t->how==SWASHM_STEP_OUT ? (i32)SWASHM_STEP_OVER : t->how;
+            plugstepup(s, how, depth, at, r.call);
+            t->back = amid && !t->rest;
+        }
+        b32 more = dbgmore(t, depth, func, place);
+        i32 here = more || !place || !(marks & (MARK_POINT|MARK_ONCE)) ? 0 : plugbreaks(s, place);
+        r.kind = here&MARK_POINT ? HALT_BREAK : here&MARK_ONCE ? HALT_LINE : HALT_NONE;
+        if (!r.kind && t->how) {
+            r.how  = dbgmove(t, d, depth, func, r.call, place, more);
+            r.how  = r.how || place ? r.how : plugstepback(s, depth, at, r.call);
+            r.kind = r.how             ? HALT_NONE
+                   : !p->dbg->stopnext ? HALT_STEP
+                   : p->dbg->entry     ? HALT_ENTRY : HALT_PAUSE;
+        }
+        place = place ? dbgdeeper(p->places, place) : 0;
+    } while (!r.kind && place);
+    return r;
 }
 
 // What a slot's exec calls as it comes to a marked site, or as its call
@@ -4747,6 +5139,10 @@ static int plughook(void *ctx, swashm_DebugEvent *e)
             plughalt(s, HALT_TRAP);  // its frames, as they go now (plugended)
         }
         return SWASHM_DEBUG_CONTINUE;
+    } else if (e->event==SWASHM_EV_THROW && s->step.how) {
+        // Any frame may catch it, not only those that the step knows
+        swashm_debugstep(e->exec, s->stephow, SWASHM_MARK_STMT);
+        return SWASHM_DEBUG_CONTINUE;
     } else if (!e->suspendable) {
         return SWASHM_DEBUG_CONTINUE;  // no site
     }
@@ -4760,28 +5156,15 @@ static int plughook(void *ctx, swashm_DebugEvent *e)
         plugmark(s);
         marks = swashm_debugmark(s->inst->inst, at, -1);
     }
-    if (s->step.rest && depth<=s->step.up.depth) {
-        plugstepup(s, s->step.how, depth, at);
+    dbgsited(&s->step, depth, f.frame.funcidx,
+             at == swashm_debugfunc(p->module, f.frame.funcidx).start);
+    PlugCome r = plugcome(s, depth, f.frame.funcidx, at, marks, dbgplaceat(p->places, at));
+    if (s->step.how && !r.kind) {
+        plugstepgo(s, r.how);
+    } else if (r.kind) {
+        plughalt(s, r.kind, r.call);
     }
-    DbgPlace *place = dbgplaceat(p->places, at);
-    b32       more  = dbgmore(&s->step, depth, f.frame.funcidx, place);
-    i32       kind  = more             ? HALT_NONE
-                    : marks&MARK_POINT ? HALT_BREAK
-                    : marks&MARK_ONCE  ? HALT_LINE : HALT_NONE;
-    if (!kind && s->step.how) {
-        b32 first = at == swashm_debugfunc(p->module, f.frame.funcidx).start;
-        i32 how   = dbgmove(&s->step, depth, f.frame.funcidx, place, more, first);
-        how = how || place ? how : plugstepback(s, depth, at);
-        swashm_debugstep(e->exec, how, SWASHM_MARK_STMT);
-        kind = how               ? HALT_NONE
-             : !p->dbg->stopnext ? HALT_STEP
-             : p->dbg->entry     ? HALT_ENTRY : HALT_PAUSE;
-    }
-    if (!kind) {
-        return SWASHM_DEBUG_CONTINUE;
-    }
-    plughalt(s, kind);
-    return SWASHM_DEBUG_SUSPEND;
+    return r.kind ? SWASHM_DEBUG_SUSPEND : SWASHM_DEBUG_CONTINUE;
 }
 
 // Whether the call about to begin is to stop at its first line.
@@ -4795,23 +5178,38 @@ static void plugstopnext(PlugSlot *s)
 
 // Begin a step (SWASHM_STEP_*) of the call stopped in a slot: from the
 // nearest frame of the plugin's own, else into the first it comes to.
-// With rest it only goes on, past what is left of the lines it is amid.
-static void plugstepbegin(PlugSlot *s, Arena scratch, i32 how, b32 rest = 0)
+// With rest it only goes on, past what is left of the lines it is amid. If
+// it stopped at the line of an inlined call, it may stop at once, at the
+// first in that.
+static PlugCome plugstepbegin(PlugSlot *s, Arena scratch, i32 how, b32 rest = 0)
 {
     Plugin            *p = s->p;
     swashm_Exec       *x = s->inst->exec;
     iz                 n = swashm_debugframes(x, 0, 0);
     swashm_DebugFrame *f = alloc<swashm_DebugFrame>(&scratch, n);
     swashm_debugframes(x, f, n);
-    iz  b  = plugownframe(p, f, n, 0);
-    i32 on = rest ? (i32)SWASHM_STEP_NONE : SWASHM_STEP_INTO;
+    iz       b = plugownframe(p, f, n, 0);
+    PlugCome r = {};
+    r.how   = rest ? (i32)SWASHM_STEP_NONE : SWASHM_STEP_INTO;
     s->step = {};
     if (b >= 0) {
-        on = plugstepin(s, how, rest, f+b, n-b, n-b, f[b].frame.offset);
+        i64       at = f[b].frame.offset;
+        DbgPlace *l  = b ? 0 : dbgplaceat(p->places, at);
+        for (; l && l->call!=p->halt.call; l = dbgdeeper(p->places, l)) {}
+        DbgLine in = plugamid(p, f+b, n-b, at, l ? l->call : (i32)DBG_INNER);
+        r.how = plugstepin(s, how, rest, f+b, n-b, in);
+        l     = l ? dbgdeeper(p->places, l) : 0;
+        if (l) {
+            i32 marks = swashm_debugmark(s->inst->inst, (iz)at, -1);
+            r = plugcome(s, n, f->frame.funcidx, at, marks, l);
+        }
     } else {
-        s->step.how = on;
+        s->step.how = r.how;
     }
-    swashm_debugstep(x, on, SWASHM_MARK_STMT);
+    if (!r.kind) {
+        plugstepgo(s, r.how);
+    }
+    return r;
 }
 
 enum : i32 {   // how a call stopped goes on (pluggo)
@@ -4828,6 +5226,8 @@ static void pluggo(Plugin *p, Arena scratch, i32 how, i32 file = 0, i32 line = 0
 {
     PlugSlot *s    = p->halt.slot;
     b32       rest = how==GO_ON || how==GO_LINE;
+    PlugCome  r    = {};
+    plugpoints(p);
     if (how == GO_END) {
         s->toend = 1;
     } else if (p->halt.kind != HALT_TRAP) {
@@ -4836,10 +5236,13 @@ static void pluggo(Plugin *p, Arena scratch, i32 how, i32 file = 0, i32 line = 0
             s->once.line = line;
             plugmark(s);
         }
-        plugstepbegin(s, scratch, how==GO_OVER ? SWASHM_STEP_OVER
-                                : how==GO_INTO ? SWASHM_STEP_INTO : SWASHM_STEP_OUT, rest);
+        r = plugstepbegin(s, scratch, how==GO_OVER ? SWASHM_STEP_OVER
+                                    : how==GO_INTO ? SWASHM_STEP_INTO : SWASHM_STEP_OUT, rest);
     }
     plugunhalt(p, os_ticks(p->os));
+    if (r.kind) {
+        plughalt(s, r.kind, r.call);
+    }
 }
 
 // Stop its call where it is, a tool's first, else the next as it begins.

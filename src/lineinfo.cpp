@@ -56,17 +56,27 @@ struct LineFunc {
     u32 end;
 };
 
+// A line table's files, as the units whose code it has number them.
+struct LineTable {
+    u64 off;    // in .debug_line
+    iz  first;  // of its files, in LineInfo.names
+    iz  count;
+};
+
 struct LineInfo {
-    Slice<LineRow>  rows;   // by offset
-    Slice<LineFile> files;
-    Slice<LineFunc> funcs;  // as given
-    b32             map;    // by a source map, which marks no prologues
-    Str             err;    // why there are no rows
+    Slice<LineRow>   rows;    // by offset
+    Slice<LineFile>  files;
+    Slice<LineFunc>  funcs;   // as given
+    Slice<LineTable> tables;  // by offset, none by a map
+    Slice<i32>       names;   // places in files, -1 for none
+    b32              map;     // by a source map, which marks no prologues
+    Str              err;     // why there are no rows
 };
 
 struct LineInput {
     // The module's custom sections (linesection), null for those it hasn't
     Str info, abbrev, line, str, linestr, stroff;  // .debug_*
+    Str addr, ranges, rnglists, loc, loclists;     // for dwarfvars.cpp
     b32 apart;  // they are in another file (external_debug_info)
     Str url;    // where its source map is (sourceMappingURL)
     // Its source map, for one without line tables, and the map's folder
@@ -168,6 +178,9 @@ static void linesection(LineInput *in, Str name, Str data)
         {".debug_info", &in->info}, {".debug_abbrev",      &in->abbrev},
         {".debug_line", &in->line}, {".debug_line_str",    &in->linestr},
         {".debug_str",  &in->str},  {".debug_str_offsets", &in->stroff},
+        {".debug_addr", &in->addr}, {".debug_ranges",      &in->ranges},
+        {".debug_loc",  &in->loc},  {".debug_rnglists",    &in->rnglists},
+        {".debug_loclists", &in->loclists},
     };
     for (iz i = 0; i < countof(is); i++) {
         *is[i].to = name==is[i].name ? data : *is[i].to;
@@ -252,6 +265,8 @@ struct LineCtx {
     Slice<LineFile> files = {};
     Map<i32>       *paths = {};  // each file's place in files, and one
     Slice<LineRow>  rows  = {};  // room for all, in scratch
+    Slice<LineTable> tables = {};
+    Slice<i32>       names  = {};
     i64             work  = LINE_WORK;
     Str             err   = {};
     b32             bad   = 0;   // a table was damaged
@@ -627,8 +642,9 @@ static Slice<DwEntry> dwentries(LineCtx *x, Arena *a, DwCur *c, i32 asz)
     return r;
 }
 
-// The rows of one line table, its length passed: folder is its unit's.
-static void dwtable(LineCtx *x, Arena scratch, Str table, Str folder)
+// The rows of one line table, its length passed, and its files: off is
+// where it is, and folder its unit's.
+static void dwtable(LineCtx *x, Arena scratch, Str table, u64 off, Str folder)
 {
     DwCur c       = {table};
     i32   version = (i32)dwint(&c, 2);
@@ -682,6 +698,10 @@ static void dwtable(LineCtx *x, Arena scratch, Str table, Str folder)
     if (c.bad || x->err.len) {
         x->bad |= c.bad;
         return;
+    }
+    x->tables = linepush(x, x->perm, x->tables, LineTable{off, x->names.len, files.len});
+    for (iz i = 0; i < files.len; i++) {
+        x->names = linepush(x, x->perm, x->names, files[i]);
     }
 
     // Its program. A sequence of rows is a function's. The linker gives
@@ -770,7 +790,7 @@ static void dwlines(LineCtx *x, Arena scratch)
         }
         for (; at<dirs.len && dirs[at].lines<off; at++) {}
         Str dir = at<dirs.len && dirs[at].lines==off ? dirs[at].dir : Str{};
-        dwtable(x, scratch, table, dir);
+        dwtable(x, scratch, table, off, dir);
     }
 }
 
@@ -980,6 +1000,8 @@ static LineInfo lineinfo(Arena *perm, Arena scratch, LineInput *in)
             perm->beg  = save;  // and without the tables' files
             x.files    = {};
             x.paths    = {};
+            x.tables   = {};
+            x.names    = {};
             x.rows.len = 0;
             r.map      = 1;
             r.rows     = maplines(&x, scratch);
@@ -995,7 +1017,9 @@ static LineInfo lineinfo(Arena *perm, Arena scratch, LineInput *in)
         perm->beg = save;
         r.rows = {};
     } else {
-        r.files = x.files;
+        r.files  = x.files;
+        r.tables = x.tables;
+        r.names  = x.names;
     }
     return r;
 }

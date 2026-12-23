@@ -18,6 +18,10 @@
 // user types in (paneraise). One of another session waits for the user to
 // go there: a toast, its row in Sessions and the pane say so.
 //
+// Of the frame picked in the stack, the pane shows the variables, and what
+// the watches are there. What is open of them is the window's to know, by
+// their paths, and so stays open from stop to stop.
+//
 // The pane also runs a call of the user's own, of one of the plugin's
 // tools or its judging, with the arguments that its latest call had until
 // the user edits them. What it stops at shows as any call's does.
@@ -37,6 +41,7 @@ enum : iz {
 enum : i32 {
     GUIDEBUG_ROWS  = 256,  // plugins read of an answer
     GUIDEBUG_FOUND = 16,   // plugins that a file is a source of
+    GUIDEBUG_SOURCES = 1 << 16,  // sources of a plugin
     GUIDEBUG_TRIES = 3,    // asking of a file, should the answer be lost
 };
 
@@ -117,17 +122,70 @@ static void guidebugask(Gui *g, GuiHost *h)
     cmdsend(g, &w, a);
 }
 
+// Whether to wait before asking again, one answer having been lost: a
+// frame is to come then, whatever other frames do before.
+static b32 guidebugwait(Gui *g, i64 again)
+{
+    if (g->sched.now < again) {
+        schedat(&g->sched, again, DUE_APP);
+        return 1;
+    }
+    return 0;
+}
+
+// What a host was asked is no longer waited for: its answers may have gone
+// with the link.
+static void guidebuglost(Gui *g, GuiHost *h)
+{
+    DebugPane *p = &g->dbg;
+    GuiDebug  *d = h->debug;
+    if (d) {
+        d->id = 0;
+    }
+    for (iz i = 0; d && i<d->rows.len; i++) {
+        d->rows[i].sent = 0;
+        d->rows[i].want = 0;
+    }
+    for (i32 i = 0; i < countof(p->files); i++) {
+        DebugFile *f = &p->files[i];
+        f->id = f->engine==h->uid ? 0 : f->id;
+    }
+    if (p->go.engine == h->uid) {
+        p->go.id = 0;
+    }
+    if (p->srchost == h->uid) {
+        p->srcid    = 0;
+        p->srcloads = -1;
+    }
+    if (p->calls.engine == h->uid) {
+        p->calls.id     = 0;
+        p->calls.engine = 0;
+    }
+    if (p->ran.engine == h->uid) {
+        p->ran.id = 0;
+    }
+    if (p->values.asked.engine == h->uid) {
+        p->values.id           = 0;
+        p->values.asked.engine = 0;
+    }
+    p->runid = p->runhost==h->uid ? 0 : p->runid;
+    p->addid = p->addhost==h->uid ? 0 : p->addid;
+}
+
 // Forget what a host debugged: it is another now, whose stops and loads
 // count from one again.
 static void guidebuganew(Gui *g, GuiHost *h)
 {
+    guidebuglost(g, h);
     if (h->debug) {
-        h->debug->id    = 0;
-        h->debug->stale = 0;
-        h->debug->got   = 0;
-        h->debug->again = 0;
-        h->debug->rows  = {};
+        h->debug->stale    = 0;
+        h->debug->got      = 0;
+        h->debug->again    = 0;
+        h->debug->born     = 0;
+        h->debug->followed = 0;
+        h->debug->rows     = {};
     }
+    g->dbg.srchost = g->dbg.srchost==h->uid ? 0 : g->dbg.srchost;
     for (i32 i = 0; i < countof(g->dbg.files); i++) {
         DebugFile *f = &g->dbg.files[i];
         f->engine = f->engine==h->uid ? 0 : f->engine;
@@ -136,8 +194,15 @@ static void guidebuganew(Gui *g, GuiHost *h)
         DebugPlace *p = &g->dbg.places[i];
         p->engine = p->engine==h->uid ? 0 : p->engine;
     }
+    for (i32 i = 0; g->dbg.opened && i<DEBUG_OPENED; i++) {
+        DebugOpened *o = &g->dbg.opened[i];
+        o->engine = o->engine==h->uid ? 0 : o->engine;
+    }
+    DebugValues *v = &g->dbg.values;
     g->dbg.calls.engine = g->dbg.calls.engine==h->uid ? 0 : g->dbg.calls.engine;
     g->dbg.ran.engine   = g->dbg.ran.engine==h->uid   ? 0 : g->dbg.ran.engine;
+    v->asked.engine     = v->asked.engine==h->uid     ? 0 : v->asked.engine;
+    v->at.engine        = v->at.engine==h->uid        ? 0 : v->at.engine;
 }
 
 // A host is up, or up again, maybe as another process (anew).
@@ -145,8 +210,8 @@ static void guidebugup(Gui *g, GuiHost *h, b32 anew)
 {
     if (anew) {
         guidebuganew(g, h);
-    } else if (h->debug) {
-        h->debug->id = 0;  // its answer may have gone with the link
+    } else {
+        guidebuglost(g, h);
     }
     guidebugask(g, h);
 }
@@ -193,6 +258,15 @@ static void guidebugread(Arena *m, DebugRow *r, Json *k)
         b->off    = jsonflag(jsonget(x, "off"), 0);
     }
 
+    list = jsonget(k, "watches");
+    n    = guidebuglen(list, DBG_WATCH);
+    r->watches = {alloc<DebugWatch>(m, n), n, n};
+    x = list->child;
+    for (iz i = 0; i < n; i++, x = x->next) {
+        r->watches[i].id   = jsonint(jsonget(x, "id"), 0);
+        r->watches[i].path = clone(m, utf8head(jsonstr(jsonget(x, "path")), DBG_PATH));
+    }
+
     Json *s = jsonget(k, "stop");
     r->stop  = jsonint(jsonget(s, "id"), 0);
     r->kind  = clone(m, jsonstr(jsonget(s, "kind")));
@@ -209,11 +283,21 @@ static void guidebugread(Arena *m, DebugRow *r, Json *k)
     x = list->child;
     for (iz i = 0; i < n; i++, x = x->next) {
         DebugFrame *f = &r->frames[i];
-        f->func   = clone(m, jsonstr(jsonget(x, "func")));
-        f->source = clone(m, jsonstr(jsonget(x, "source")));
-        f->line   = guidebugint(jsonget(x, "line"), 0);
-        f->own    = jsonflag(jsonget(x, "own"), 0);
+        f->func    = clone(m, jsonstr(jsonget(x, "func")));
+        f->source  = clone(m, jsonstr(jsonget(x, "source")));
+        f->line    = guidebugint(jsonget(x, "line"), 0);
+        f->own     = jsonflag(jsonget(x, "own"), 0);
+        f->inlined = jsonflag(jsonget(x, "inline"), 0);
     }
+}
+
+static b32 guidebugsamewatches(Slice<DebugWatch> a, Slice<DebugWatch> b)
+{
+    b32 r = a.len == b.len;
+    for (iz i = 0; r && i<a.len; i++) {
+        r = a[i].id==b[i].id && a[i].path==b[i].path;
+    }
+    return r;
 }
 
 // The frame that a stop shows first: the first of the plugin's own code
@@ -248,6 +332,11 @@ static void guidebugstate(Gui *g, GuiHost *h, Json *j, b32 ok)
         schedat(&g->sched, d->again, DUE_APP);
         return;
     }
+    i64 born = jsonint(jsonget(j, "engine"), 0);
+    if (d->got && d->born!=born) {
+        guidebuganew(g, h);  // one begun since, reached as the last was
+    }
+    d->born = born;
     Arena *m    = &d->mem[half];
     Json  *list = jsonget(j, "plugins");
     m->beg = d->base[half];
@@ -265,6 +354,7 @@ static void guidebugstate(Gui *g, GuiHost *h, Json *j, b32 ok)
             r->sent  = was->sent;
             r->want  = was->want;
             r->frame = was->stop==r->stop && was->frame<r->frames.len ? was->frame : r->frame;
+            g->dbg.rev += !guidebugsamewatches(was->watches, r->watches);
         }
     }
     d->rows  = rows;
@@ -319,6 +409,7 @@ static EvOut guidebugcmd(Gui *g, Buf *b, GuiHost *h, Str op, Str plugin)
     putstrkey(&w.json, "op", op);
     putstrkey(&w.json, "plugin", plugin);
     g->dbg.fail[0] = 0;
+    g->dbg.cmds[g->dbg.ncmds++ % countof(g->dbg.cmds)] = g->nextid;
     scheddirty(&g->sched);
     return w;
 }
@@ -460,7 +551,7 @@ static DebugFile *guidebugfile(Gui *g, FileTab *ft)
     }
     f->used = g->total.frames + 1;
     f->id   = awaiting(g, f->id) ? f->id : 0;
-    if (!f->id && f->loads!=d->loads && g->sched.now>=f->again) {
+    if (!f->id && f->loads!=d->loads && !guidebugwait(g, f->again)) {
         Arena a = newarena(g->cmdr);
         Buf   b(&a, 256 + 6*(f->path.len + f->cwd.len));
         EvOut w = cmdopen(g, &b, CMD_DEBUG, 0, h);
@@ -542,15 +633,21 @@ static i32 guidebugat(DebugBreak *b)  // the line that a breakpoint shows at
     return b->at>0 ? b->at : b->line;
 }
 
+// The breakpoint that shows at a line, else one that was set there, and
+// went to the next line with code.
 static DebugBreak *guidebugbreak(DebugShown *d, i32 line)
 {
+    DebugBreak *set = 0;
     for (iz i = 0; d->r && i<d->r->breaks.len; i++) {
         DebugBreak *b = &d->r->breaks[i];
-        if (b->source==d->s->source && guidebugat(b)==line) {
+        if (b->source != d->s->source) {
+            continue;
+        } else if (guidebugat(b) == line) {
             return b;
         }
+        set = b->line==line ? b : set;
     }
-    return 0;
+    return set;
 }
 
 // What the column of a tab's text shows (drawlines).
@@ -594,6 +691,8 @@ static Str guidebugtext(FileBody *b, i32 line)
     return cut(cuthead(chunk, filelineoff(chunk, (line - 1)%FILES_CHUNK)), '\n').head;
 }
 
+static i64 guidebugwatch(Gui *, GuiHost *, Str, i64, Str);
+
 // Set a breakpoint on a line of a tab's file, or remove the one there. A
 // line without code has the engine move it to the next that has some.
 static void guidebugtoggle(Gui *g, FileTab *ft, i32 line)
@@ -628,8 +727,8 @@ static void guidebugline(Gui *g, FileTab *ft, i32 line)  // run to it
 }
 
 // The items of the text's menu over a source being debugged, for the line
-// it was opened on.
-static void guidebugitems(Gui *g, Arena a, DocLines *dl)
+// it was opened on, and for what is selected.
+static void guidebugitems(Gui *g, Arena a, DocLines *dl, View *v)
 {
     FileTab    *ft   = filefront(g);
     i32         line = dl->menu;
@@ -647,6 +746,15 @@ static void guidebugitems(Gui *g, Arena a, DocLines *dl)
     }
     if (menuitem(g, a, "Run to this line", guidebugwhynot(g, d.h, d.r, 1))) {
         guidebugline(g, ft, line);
+    }
+    Range at  = selrange(&v->sel);
+    Str   sel = at.beg.msg==at.end.msg && at.beg.off!=at.end.off ? copysel(v, &a, COPY_TEXT)
+                                                                 : Str{};
+    sel = trim(sel);
+    if (sel.len && sel.len<=DBG_PATH && find(sel, "\n")<0 &&
+            menuitem(g, a, "Add to watches", {})) {
+        guidebugwatch(g, d.h, d.r->name, 0, sel);
+        paneraise(g, PANE_DEBUG);
     }
 }
 
@@ -861,8 +969,13 @@ static void guidebugframe(Gui *g, GuiHost *h, DebugRow *r, i32 frame, b32 asked)
 static void guidebugsources(Gui *g, GuiHost *h, DebugRow *r)
 {
     DebugPane *p = &g->dbg;
-    if (awaiting(g, p->srcid) || !guidebugable(g, h) || g->sched.now<p->srcagain ||
-            (p->srchost==h->uid && p->srcof==r->name && p->srcloads==h->debug->loads)) {
+    if (p->srcid && (p->srchost!=h->uid || !awaiting(g, p->srcid))) {
+        p->srcid    = 0;  // another host's, or lost
+        p->srcloads = -1;
+    }
+    if (p->srcid || !guidebugable(g, h) ||
+            (p->srchost==h->uid && p->srcof==r->name && p->srcloads==h->debug->loads) ||
+            guidebugwait(g, p->srcagain)) {
         return;
     }
     Arena a = newarena(g->cmdr);
@@ -912,7 +1025,7 @@ static void guidebuglisted(Gui *g, GuiHost *h, Json *j, b32 ok)
     }
     Arena *m    = &p->srcmem;
     Json  *list = jsonget(j, "sources");
-    iz     n    = jsonlen(list);
+    iz     n    = guidebuglen(list, GUIDEBUG_SOURCES);
     Json  *k    = list->child;
     m->beg     = p->srcbase;
     p->sources = {alloc<Str>(m, n), n, n};
@@ -1036,15 +1149,15 @@ static DebugCall guidebugcallkept(DebugDraft *t)
 static void guidebugcalls(Gui *g, GuiHost *h, DebugRow *r)
 {
     DebugCalls *p = &g->dbg.calls;
-    if (p->id && !awaiting(g, p->id)) {
-        p->id     = 0;  // lost
+    if (p->id && (p->engine!=h->uid || !awaiting(g, p->id))) {
+        p->id     = 0;  // another host's, or lost
         p->engine = 0;
     }
     DebugCall pick = guidebugcallkept(guidebugdraft(g, h->uid, r->name));
     Str       sid  = g->sess && g->sess->host==h ? g->sess->sid : Str{};
     b32       same = p->engine==h->uid && p->plugin==r->name && p->loads==h->debug->loads &&
                      p->called==r->called && p->sid==sid && guidebugcallsame(p->pick, pick);
-    if (same || p->id || g->sched.now<p->again || !guidebugable(g, h)) {
+    if (same || p->id || !guidebugable(g, h) || guidebugwait(g, p->again)) {
         return;
     }
     Arena a = newarena(g->cmdr);
@@ -1072,7 +1185,8 @@ static void guidebugcalls(Gui *g, GuiHost *h, DebugRow *r)
 
 static DebugCall guidebugcall(Arena *m, Json *j)
 {
-    return {clone(m, jsonstr(jsonget(j, "name"))), jsonflag(jsonget(j, "judge"), 0)};
+    Str name = utf8head(jsonstr(jsonget(j, "name")), DBG_NAME);
+    return {clone(m, name), jsonflag(jsonget(j, "judge"), 0)};
 }
 
 // The answer to calls. An input that the user edited stays as it is, and
@@ -1139,8 +1253,9 @@ static void guidebugrun(Gui *g, GuiHost *h, DebugRow *r, DebugDraft *t)
     if (g->sess && g->sess->host==h) {
         putstrkey(&w.json, "sid", g->sess->sid);
     }
-    r->want      = r->run + 1;
-    g->dbg.runid = g->nextid;
+    r->want        = r->run + 1;
+    g->dbg.runid   = g->nextid;
+    g->dbg.runhost = h->uid;
     cmdsend(g, &w, a);
 }
 
@@ -1154,8 +1269,10 @@ static b32 guidebugrunning(DebugRow *r)
 static void guidebugranask(Gui *g, GuiHost *h, DebugRow *r)
 {
     DebugRan *p = &g->dbg.ran;
-    if (!r->run || guidebugrunning(r) || awaiting(g, p->id) || g->sched.now<p->again ||
-            (p->engine==h->uid && p->plugin==r->name && p->run==r->run) || !guidebugable(g, h)) {
+    b32       here = p->engine == h->uid;
+    if (!r->run || guidebugrunning(r) || (here && awaiting(g, p->id)) ||
+            (here && p->plugin==r->name && p->run==r->run) || !guidebugable(g, h) ||
+            guidebugwait(g, p->again)) {
         return;
     }
     Arena a = newarena(g->cmdr);
@@ -1188,8 +1305,8 @@ static void guidebugran(Gui *g, Json *j, b32 ok)
     Arena *m = &p->mem;
     m->beg = p->base;
     p->call    = guidebugcall(m, j);
-    p->why     = clone(m, jsonstr(jsonget(j, "why")));
-    p->verdict = clone(m, jsonstr(jsonget(j, "verdict")));
+    p->why     = clone(m, utf8head(jsonstr(jsonget(j, "why")), DBG_RUNWHY));
+    p->verdict = clone(m, utf8head(jsonstr(jsonget(j, "verdict")), DBG_NAME));
     p->code    = jsonint(jsonget(j, "code"), 0);
     p->replied = jsonint(jsonget(j, "replied"), 0);
     p->fuel    = jsonint(jsonget(j, "fuel"), 0);
@@ -1202,6 +1319,248 @@ static void guidebugran(Gui *g, Json *j, b32 ok)
         *texts[i] = {(u8 *)cstr0(m, s), s.len};
     }
     scheddirty(&g->sched);
+}
+
+
+// Variables
+
+enum : iz {
+    GUIDEBUG_VARS    = 1 << 24,  // memory for what a frame's are,
+    GUIDEBUG_VARLINE = 1 << 21,  // for an answer of so many bytes at most,
+    GUIDEBUG_VARROWS = 1 << 15,  // and so many rows
+};
+
+// Whether the variable at a path is open, one of a watch's or, for none,
+// of a frame's: null if it isn't.
+static DebugOpened *guidebugopened(Gui *g, u64 engine, Str plugin, i64 watch, Str path)
+{
+    for (i32 i = 0; g->dbg.opened && i<DEBUG_OPENED; i++) {
+        DebugOpened *o = &g->dbg.opened[i];
+        if (o->engine==engine && o->watch==watch && o->plugin==plugin && o->path==path) {
+            return o;
+        }
+    }
+    return 0;
+}
+
+// Open one, or close it; or else show more of its rows.
+static void guidebugexpand(Gui *g, u64 engine, Str plugin, i64 watch, Str path, b32 more)
+{
+    DebugPane *p = &g->dbg;
+    if (path.len > DBG_PATH) {
+        return;
+    }
+    if (!p->opened) {
+        p->opened = alloc<DebugOpened>(&g->perm, DEBUG_OPENED);
+    }
+    DebugOpened *o = guidebugopened(g, engine, plugin, watch, path);
+    p->rev++;
+    scheddirty(&g->sched);
+    if (o && !more) {
+        o->engine = 0;
+        return;
+    } else if (!o) {
+        o = p->opened;
+        for (i32 i = 1; i < DEBUG_OPENED; i++) {
+            DebugOpened *x = &p->opened[i];
+            o = (x->engine ? x->used : 0)<(o->engine ? o->used : 0) ? x : o;
+        }
+        o->engine = engine;
+        o->plugin = guidebugkeep(g, o->plugin, plugin);
+        o->watch  = watch;
+        o->most   = 0;
+        o->path   = {o->text, path.len};
+        copybytes(o->text, path.data, path.len);
+    }
+    o->used = p->rev;
+    if (more) {
+        i32 now = o->most ? o->most : (i32)DW_LEVEL;
+        o->most = now<DW_ROWS/4 ? 4*now : (i32)DW_ROWS;
+    }
+}
+
+// Ask what the variables of the frame picked are, and the watches there:
+// at each stop, and as another frame is picked, or more is opened. What
+// was here stays until the answer is.
+static void guidebugvalues(Gui *g, GuiHost *h, DebugRow *r)
+{
+    DebugPane   *p = &g->dbg;
+    DebugValues *v = &p->values;
+    DebugView   *q = &v->asked;
+    if (v->id && (q->engine!=h->uid || !awaiting(g, v->id))) {
+        v->id     = 0;  // another host's, or lost
+        q->engine = 0;
+    }
+    b32 same = q->engine==h->uid && q->plugin==r->name && q->stop==r->stop &&
+               q->frame==r->frame && v->rev==p->rev;
+    if (same || v->id || !r->stop || r->sent==r->stop || r->frame>=r->frames.len ||
+            !guidebugable(g, h) || (v->failed==r->stop && guidebugwait(g, v->again))) {
+        return;
+    }
+    Arena a = newarena(g->cmdr);
+    Buf   b(&a, 1024);
+    EvOut w = cmdopen(g, &b, CMD_DEBUG, 0, h);
+    putstrkey(&w.json, "op", "vars");
+    putstrkey(&w.json, "plugin", r->name);
+    putintkey(&w.json, "stop", r->stop);
+    putintkey(&w.json, "frame", r->frame);
+    putkey(&w.json, "open");
+    putarray(&w.json);
+    for (i32 i = 0; p->opened && i<DEBUG_OPENED; i++) {
+        DebugOpened *o = &p->opened[i];
+        if (o->engine==h->uid && o->plugin==r->name) {
+            putobject(&w.json);
+            putstrkey(&w.json, "path", o->path);
+            putintkey(&w.json, "watch", o->watch);
+            putintkey(&w.json, "most", o->most);
+            putend(&w.json);
+        }
+    }
+    putend(&w.json);
+    v->id     = g->nextid;
+    v->rev    = p->rev;
+    v->later  = r->again;
+    q->engine = h->uid;
+    q->plugin = guidebugkeep(g, q->plugin, r->name);
+    q->stop   = r->stop;
+    q->frame  = r->frame;
+    q->up     = r->depth - r->frame;
+    q->func   = hash(r->frames[r->frame].func);
+    cmdsend(g, &w, a);
+}
+
+// Of an answer's rows, left is how many more are read.
+static Slice<DebugVar> guidebugvars(Arena *m, Json *list, iz *left)
+{
+    iz              n = guidebuglen(list, *left);
+    Slice<DebugVar> r = {alloc<DebugVar>(m, n), n, n};
+    Json           *k = list->child;
+    *left -= n;
+    for (iz i = 0; i < n; i++, k = k->next) {
+        DebugVar *v     = &r[i];
+        Str       path  = jsonstr(jsonget(k, "path"));
+        Str       why   = jsonstr(jsonget(k, "why"));
+        i32       depth = guidebugint(jsonget(k, "depth"), 0);
+        v->depth = depth<0 ? 0 : depth;
+        v->name  = clone(m, jsonstr(jsonget(k, "name")));
+        v->path  = path.len<=DBG_PATH ? clone(m, path) : Str{};
+        v->type  = clone(m, jsonstr(jsonget(k, "type")));
+        v->value = clone(m, why.len ? why : jsonstr(jsonget(k, "value")));
+        v->none  = why.len != 0;
+        v->more  = jsonflag(jsonget(k, "more"), 0);
+        v->kids  = jsonflag(jsonget(k, "kids"), 0) && v->path.len;
+    }
+    return r;
+}
+
+// Mark the values that aren't what they were at the stop before (was), or
+// if that is this same stop, asked about again, those that it had marked.
+static void guidebugnews(Gui *g, Slice<DebugVar> rows, Slice<DebugVar> was, b32 same)
+{
+    Arena    t   = newarena(g->cmdr);
+    Map<iz> *all = 0;
+    for (iz i = 0; i < was.len; i++) {
+        if (was[i].path.len && !was[i].more) {
+            *upsert(&all, was[i].path, &t) = i + 1;
+        }
+    }
+    for (iz i = 0; i < rows.len; i++) {
+        DebugVar *v = &rows[i];
+        iz       *k = v->path.len && !v->more ? upsert(&all, v->path, (Arena *)0) : 0;
+        if (k) {
+            DebugVar *o = &was[*k - 1];
+            v->news = same ? o->news : o->value!=v->value;
+        }
+    }
+}
+
+// The answer to vars. A call is known at its next stop by its function,
+// and its callers, as many as before: then what has changed is marked.
+static void guidebugvalued(Gui *g, Json *j, b32 ok)
+{
+    DebugValues *v    = &g->dbg.values;
+    i32          half = !v->half;
+    v->id = 0;
+    if (ok && !v->base[half]) {
+        v->mem[half]  = newarena(os_reserve(g->os, GUIDEBUG_VARS));
+        v->base[half] = v->mem[half].beg;
+    }
+    if (!ok || !v->base[half]) {
+        v->failed       = v->asked.stop;  // it may have gone on since
+        v->asked.engine = 0;
+        v->again        = g->sched.now + GUIDEBUG_AGAIN;
+        schedat(&g->sched, v->again, DUE_APP);
+        return;
+    }
+    DebugView was   = v->at;
+    DebugView at    = v->asked;
+    b32       here  = was.engine==at.engine && was.plugin==at.plugin && was.up==at.up &&
+                      was.func==at.func;
+    b32       same  = here && was.stop==at.stop;
+    b32       after = here && (same || v->later);
+    Arena    *m     = &v->mem[half];
+    m->beg = v->base[half];
+    DebugVars vars = {};
+    iz        left = GUIDEBUG_VARROWS;
+    vars.rows = guidebugvars(m, jsonget(j, "rows"), &left);
+    guidebugnews(g, vars.rows, after ? v->vars.rows : Slice<DebugVar>{}, same);
+    Json            *list = jsonget(j, "watches");
+    iz               n    = guidebuglen(list, DBG_WATCH);
+    Slice<DebugVars> all  = {alloc<DebugVars>(m, n), n, n};
+    Json            *k    = list->child;
+    for (iz i = 0; i < n; i++, k = k->next) {
+        Slice<DebugVar> old = {};
+        all[i].id   = jsonint(jsonget(k, "id"), 0);
+        all[i].rows = guidebugvars(m, jsonget(k, "rows"), &left);
+        for (iz x = 0; after && x<v->watches.len; x++) {
+            old = v->watches[x].id==all[i].id ? v->watches[x].rows : old;
+        }
+        guidebugnews(g, all[i].rows, old, same);
+    }
+    v->vars    = vars;
+    v->watches = all;
+    v->wasm    = jsonflag(jsonget(j, "wasm"), 0);
+    v->at      = at;
+    v->half    = half;
+    scheddirty(&g->sched);
+}
+
+// Add a watch (0), change what one is of, or, of nothing, remove it.
+// Returns the command's id, 0 if none could be sent.
+static i64 guidebugwatch(Gui *g, GuiHost *h, Str plugin, i64 watch, Str path)
+{
+    i64 id = 0;
+    if (guidebugable(g, h)) {
+        Arena a = newarena(g->cmdr);
+        Buf   b(&a, 256 + 2*path.len);
+        EvOut w = guidebugcmd(g, &b, h, "watch", plugin);
+        if (watch) {
+            putintkey(&w.json, "watch", watch);
+        }
+        if (path.len) {
+            putstrkey(&w.json, "path", path);
+        } else {
+            putintkey(&w.json, "remove", 1);
+        }
+        id = g->nextid;
+        cmdsend(g, &w, a);
+    }
+    return id;
+}
+
+// Copy a value, all of it, which the answer brings (guidebugreply).
+static void guidebugcopy(Gui *g, GuiHost *h, DebugRow *r, Str path)
+{
+    if (guidebugable(g, h)) {
+        Arena a = newarena(g->cmdr);
+        Buf   b(&a, 256 + 2*path.len);
+        EvOut w = guidebugcmd(g, &b, h, "value", r->name);
+        putintkey(&w.json, "stop", r->stop);
+        putintkey(&w.json, "frame", r->frame);
+        putstrkey(&w.json, "path", path);
+        g->dbg.copyid = g->nextid;
+        cmdsend(g, &w, a);
+    }
 }
 
 
@@ -1226,6 +1585,18 @@ static void guidebugreply(Gui *g, GuiHost *h, Arena a, i64 id, Json *j, b32 ok, 
     } else if (p->ran.id == id) {
         guidebugran(g, j, ok);
         return;
+    } else if (p->values.id == id) {
+        guidebugvalued(g, j, ok && len<=GUIDEBUG_VARLINE);
+        return;
+    } else if (ok && p->addid==id) {
+        Str added = trim({(u8 *)p->add, (iz)__builtin_strlen(p->add)});
+        p->add[0] = hash(added)==p->addsent ? 0 : p->add[0];  // unless edited since
+        p->addid  = 0;
+        return;
+    } else if (ok && p->copyid==id) {
+        p->copyid = 0;
+        ImGui::SetClipboardText(cstr0(&a, jsonstr(jsonget(j, "value"))));
+        return;
     }
     for (i32 i = 0; i < countof(p->files); i++) {
         if (p->files[i].engine==h->uid && p->files[i].id==id) {
@@ -1233,7 +1604,11 @@ static void guidebugreply(Gui *g, GuiHost *h, Arena a, i64 id, Json *j, b32 ok, 
             return;
         }
     }
-    if (!ok && err.len) {
+    b32 told = 0;  // else it answers what isn't asked any more
+    for (i32 i = 0; i < countof(p->cmds); i++) {
+        told |= p->cmds[i] == id;
+    }
+    if (!ok && err.len && told) {
         Str first = clone(&a, err);
         first[0] = (u8)(first[0]>='a' && first[0]<='z' ? first[0]-0x20 : first[0]);
         fieldput(p->fail, first);
@@ -1448,6 +1823,8 @@ static void guidebugpass(Gui *g)
         } else if ((d->again && g->sched.now>=d->again) || (d->id && !awaiting(g, d->id))) {
             d->id = 0;
             guidebugask(g, h);
+        } else if (d->again) {
+            guidebugwait(g, d->again);
         }
         guidebugfollow(g, h);
         for (iz i = 0; i < d->rows.len; i++) {
@@ -1464,6 +1841,17 @@ static void guidebugpass(Gui *g)
             if (r->stop && r->told!=r->stop) {
                 guidebugtoast(g, h, r);
             }
+        }
+    }
+}
+
+
+// Each frame, whose start forgot what was due: when to ask a host again.
+static void guidebugdue(Gui *g)
+{
+    for (GuiHost *h = g->hosts; h; h = h->next) {
+        if (h->debug && h->up && h->debug->again) {
+            schedat(&g->sched, h->debug->again, DUE_APP);
         }
     }
 }
@@ -1555,6 +1943,25 @@ static void guidebugsaid(Gui *g, Arena a, Str s, u32 color)  // wrapped
     ImGui::TextUnformatted(cstr0(&a, s));
     ImGui::PopStyleColor();
     ImGui::PopTextWrapPos();
+}
+
+// Text of any kind as a link: a label would end at a ## of its own.
+static b32 guidebuglink(Gui *g, char const *id, Arena a, Str s)
+{
+    ImVec2 at    = ImGui::GetCursorScreenPos();
+    ImVec2 size  = v2(textw(s), ImGui::GetTextLineHeight());
+    b32    click = ImGui::InvisibleButton(id, size, ImGuiButtonFlags_EnableNav);
+    axname(g, s);
+    u32 color = ImGui::GetColorU32(ImGuiCol_TextLink);
+    f32 y     = at.y + size.y - 1;
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+    }
+    ImGui::RenderNavCursor(ImRect(at, v2(at.x + size.x, at.y + size.y)), ImGui::GetItemID());
+    ImDrawList *dl = ImGui::GetWindowDrawList();
+    dl->AddText(at, color, cstr0(&a, s));
+    dl->AddLine(v2(at.x, y), v2(at.x + size.x, y), color);
+    return click;
 }
 
 // A plugin's Debug button, greyed if it can't be debugged, saying why.
@@ -1770,7 +2177,7 @@ static void drawdebugsays(Gui *g, Arena a, GuiHost *h, DebugRow *r)
     if (s && s!=g->sess) {
         Str title = shorten(&a, sesstitle(s), 60);
         samelineif(textw(title));
-        if (ImGui::TextLink(cstr0(&a, concat(&a, title, "##debugsess")))) {
+        if (guidebuglink(g, "##debugsess", a, title)) {
             navjump(g);
             guiselect(g, s);
         }
@@ -1814,7 +2221,8 @@ static void drawdebugstack(Gui *g, Arena a, GuiHost *h, DebugRow *r)
         ImGui::PushID((i32)i);
         b32 click = ImGui::Selectable("##frame", i==r->frame, sf);
         ImGui::PopID();
-        axname(g, concat(&a, concat(&a, func, ", "), place));
+        Str name = concat(&a, func, f->inlined ? Str(", inlined, ") : Str(", "));
+        axname(g, concat(&a, name, place));
         itemnamed(g, guidebugnth(&a, "debug frame ", i));
         if (f->line) {
             itemtip("%s", cstr0(&a, f->source));
@@ -1827,6 +2235,12 @@ static void drawdebugstack(Gui *g, Arena a, GuiHost *h, DebugRow *r)
         ImGui::SetCursorPosX(x0);
         ImGui::PushStyleColor(ImGuiCol_Text, f->own ? g->pal->paneltext : g->pal->paneldim);
         text(elidewidth(&a, func, ImGui::GetContentRegionAvail().x));
+        if (f->inlined) {
+            ImGui::SameLine();
+            ImGui::PushStyleColor(ImGuiCol_Text, g->pal->paneldim);
+            text(elidewidth(&a, "inlined", ImGui::GetContentRegionAvail().x));
+            ImGui::PopStyleColor();
+        }
         ImGui::TableNextColumn();
         text(elidewidth(&a, place, ImGui::GetContentRegionAvail().x));
         ImGui::PopStyleColor();
@@ -2016,7 +2430,7 @@ static void drawdebugrun(Gui *g, Arena a, GuiHost *h, DebugRow *r)
     }
 
     b32 able = guidebugable(g, h) && !t->bad.len && !guidebugrunning(r) &&
-               !awaiting(g, g->dbg.runid);
+               !(g->dbg.runhost==h->uid && awaiting(g, g->dbg.runid));
     ImGui::BeginDisabled(!able);
     b32 click = ImGui::Button("Run");
     ImGui::EndDisabled();
@@ -2050,6 +2464,303 @@ static void drawdebugrun(Gui *g, Arena a, GuiHost *h, DebugRow *r)
         itemnamed(g, "debug run more");
     }
     drawdebugran(g, a, h, r);
+}
+
+// The variables' table, or the watches'. One width of their columns is
+// both's, though each has a name of its own: with one name for both, all
+// that is in the second would be known by other IDs as the first goes.
+static b32 begindebugvars(Gui *g, char const *name)
+{
+    if (!ImGui::BeginTable(name, 2, ImGuiTableFlags_Resizable |
+                           ImGuiTableFlags_NoSavedSettings | ImGuiTableFlags_BordersInnerV |
+                           ImGuiTableFlags_SizingStretchProp)) {
+        return 0;
+    }
+    ImGui::TableSetupColumn("##name", ImGuiTableColumnFlags_WidthStretch, 2);
+    ImGui::TableSetupColumn("##value", ImGuiTableColumnFlags_WidthStretch, 3);
+    ImGuiTable *t     = ImGui::GetCurrentTable();
+    f32        *split = g->dbg.split;
+    for (i32 i = 0; i < countof(g->dbg.split); i++) {
+        f32 *weight = &t->Columns[i].StretchWeight;
+        split[i] = t->LastResizedColumn>=0 ? *weight : split[i];
+        *weight  = split[i]>0 ? split[i] : *weight;
+    }
+    return 1;
+}
+
+static f32 debugvarheight(Gui *g)  // a row's, whatever is in it
+{
+    f32 h = ImGui::GetTextLineHeight();
+    ImGui::PushFont(g->fonts.mono, 0);
+    f32 m = ImGui::GetTextLineHeight();
+    ImGui::PopFont();
+    return (h>m ? h : m) + 2*ImGui::GetStyle().CellPadding.y;
+}
+
+// The field of a watch being edited, in place of its name.
+static void drawdebugedit(Gui *g, Arena a, GuiHost *h, DebugRow *r, DebugVar *v, i64 watch)
+{
+    DebugPane *p = &g->dbg;
+    ImGui::SetNextItemWidth(-FLT_MIN);
+    if (p->editnew) {
+        ImGui::SetKeyboardFocusHere();
+    }
+    b32 enter = ImGui::InputText("##watchedit", p->edit, sizeof(p->edit),
+                                 ImGuiInputTextFlags_EnterReturnsTrue |
+                                 ImGuiInputTextFlags_AutoSelectAll);
+    b32 left  = ImGui::IsItemDeactivated();
+    axname(g, "Watch");
+    itemnamed(g, "debug watch field");
+    fieldmenu(g, a, p->edit);
+    Str path = trim({(u8 *)p->edit, (iz)__builtin_strlen(p->edit)});
+    if (enter && path.len && path!=v->path) {
+        guidebugwatch(g, h, r->name, watch, path);
+    }
+    if (enter || (left && !p->editnew)) {
+        p->editid = 0;
+        scheddirty(&g->sched);
+    }
+    p->editnew = 0;
+}
+
+static void debugvaritems(Gui *g, Arena a, GuiHost *h, DebugRow *r, DebugVar *v, i64 watch)
+{
+    b32 own  = watch && !v->depth;  // the watch itself
+    Str gone = guidebugwhynot(g, h, r, 0);
+    Str why  = gone.len ? gone : v->none ? Str("It has no value here") : Str{};
+    if (menuitem(g, a, "Copy value", why)) {
+        guidebugcopy(g, h, r, v->path);
+    }
+    if (menuitem(g, a, "Copy name", {})) {
+        ImGui::SetClipboardText(cstr0(&a, v->path));
+    }
+    if (own) {
+        if (menuitem(g, a, "Edit", {})) {
+            g->dbg.editid   = watch;
+            g->dbg.edithost = h->uid;
+            g->dbg.editplug = guidebugkeep(g, g->dbg.editplug, r->name);
+            g->dbg.editnew  = 1;
+            fieldput(g->dbg.edit, v->path);
+        }
+        if (menuitem(g, a, "Remove", {})) {
+            guidebugwatch(g, h, r->name, watch, {});
+        }
+    } else if (menuitem(g, a, "Add to watches", {})) {
+        guidebugwatch(g, h, r->name, 0, v->path);
+    }
+}
+
+// A row of the variables, or of a watch's: its name, further in as it is
+// deeper, and what it holds. A click opens it, or closes it.
+static void drawdebugvar(Gui *g, Arena a, GuiHost *h, DebugRow *r, DebugVar *v, i64 watch, iz i,
+                         f32 rowh)
+{
+    Palette     *pal  = g->pal;
+    ImGuiStyle  &st   = ImGui::GetStyle();
+    f32          em   = ImGui::GetFontSize();
+    DebugOpened *o    = v->path.len ? guidebugopened(g, h->uid, r->name, watch, v->path) : 0;
+    Str          item = watch ? Str("debug watch ") : Str("debug var ");
+    b32          own  = watch && !v->depth && !v->more;
+    ImGui::TableNextRow(ImGuiTableRowFlags_None, rowh);
+    ImGui::TableNextColumn();
+    if (own && g->dbg.editid==watch) {
+        drawdebugedit(g, a, h, r, v, watch);
+        ImGui::TableNextColumn();
+        return;
+    }
+    ImGui::PushID((i32)i);
+    ImVec2 at = ImGui::GetCursorScreenPos();
+    f32    x0 = ImGui::GetCursorPosX() + (f32)v->depth*em*0.8f;
+    b32    on = v->more ? v->path.len && (!o || o->most<DW_ROWS) : 1;
+    ImGuiSelectableFlags sf = ImGuiSelectableFlags_SpanAllColumns |
+                              ImGuiSelectableFlags_AllowOverlap;
+    sf |= on ? 0 : ImGuiSelectableFlags_Disabled;
+    b32 click = ImGui::Selectable("##var", false, sf);
+    if (v->more) {
+        Str says = on ? Str("Show more") : Str("There are more than can be shown");
+        axname(g, says);
+        itemnamed(g, concat(&a, "debug more ", v->path));
+        if (click) {
+            guidebugexpand(g, h->uid, r->name, watch, v->path, 1);
+        }
+        ImGui::SameLine(0, 0);
+        ImGui::SetCursorPosX(x0 + em);
+        ImGui::PushStyleColor(ImGuiCol_Text, pal->paneldim);
+        text(elidewidth(&a, says, ImGui::GetContentRegionAvail().x));
+        ImGui::PopStyleColor();
+        ImGui::PopID();
+        return;
+    }
+
+    // One that a later one of its name hides goes by its path, as x#2
+    Str name = !v->depth && startswith(v->path, v->name) && v->path.len>v->name.len &&
+               v->path[v->name.len]=='#' ? v->path : v->name;
+    Buf tip(&a, 256);
+    print(&tip, v->type);
+    print(&tip, v->type.len && v->value.len ? Str("\n") : Str{});
+    print(&tip, v->value);
+    print(&tip, name==v->name ? Str{} : Str("\nAnother of its name hides it here"));
+    print(&tip, r->stop || !own ? Str{} : Str("Shown as a call stops"));
+    char const *says = cstr0(&a, finish(&tip));
+    Str label = concat(&a, name, v->none ? Str(", ") : Str(" = "));
+    label = concat(&a, label, v->value);
+    axname(g, concat(&a, label, v->news ? Str(", changed") : Str{}));
+    if (v->kids) {
+        axexpanded(g, o != 0);
+    }
+    itemnamed(g, concat(&a, item, v->path.len ? v->path : v->name));
+    itemtip("%s", says);
+    if (click && v->kids) {
+        guidebugexpand(g, h->uid, r->name, watch, v->path, 0);
+    }
+    if (v->path.len && v->path!="$") {
+        if (uirclicked(g)) {
+            ImGui::OpenPopup("##varmenu");
+        }
+        if (ImGui::BeginPopup("##varmenu")) {
+            debugvaritems(g, a, h, r, v, watch);
+            ImGui::EndPopup();
+        }
+    }
+    if (v->kids) {
+        f32 arrow = 0.7f;
+        f32 dy    = (ImGui::GetTextLineHeight() - em)/2;
+        ImGui::RenderArrow(ImGui::GetWindowDrawList(),
+                           v2(at.x + (f32)v->depth*em*0.8f, at.y + dy), pal->paneltext,
+                           o ? ImGuiDir_Down : ImGuiDir_Right, arrow);
+    }
+    ImGui::SameLine(0, 0);
+    ImGui::SetCursorPosX(x0 + em);
+    text(elidewidth(&a, name, ImGui::GetContentRegionAvail().x));
+
+    ImGui::TableNextColumn();
+    f32 bw   = own ? ImGui::CalcTextSize(ICON_CLOSE).x + 2*st.FramePadding.x : 0;
+    f32 left = ImGui::GetContentRegionAvail().x - (own ? bw + st.ItemSpacing.x : 0);
+    f32 x1   = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x - bw;
+    if (!v->none) {
+        ImGui::PushFont(g->fonts.mono, 0);
+    }
+    ImGui::PushStyleColor(ImGuiCol_Text, v->none ? pal->paneldim :
+                                         v->news ? pal->active : pal->paneltext);
+    text(elidewidth(&a, v->value, left));
+    ImGui::PopStyleColor();
+    if (!v->none) {
+        ImGui::PopFont();
+    }
+    if (own) {
+        ImGui::SameLine();
+        ImGui::SetCursorPosX(x1);
+        ImGui::BeginDisabled(!guidebugable(g, h));
+        if (ImGui::SmallButton(ICON_CLOSE "##remove")) {
+            guidebugwatch(g, h, r->name, watch, {});
+        }
+        ImGui::EndDisabled();
+        axname(g, concat(&a, "Remove the watch of ", v->path));
+        itemnamed(g, concat(&a, "debug watch remove ", v->path));
+        itemtip("Remove it");
+    }
+    ImGui::PopID();
+}
+
+static void drawdebugrows(Gui *g, Arena a, GuiHost *h, DebugRow *r, Slice<DebugVar> rows,
+                          i64 watch, i32 first)
+{
+    f32              rowh = debugvarheight(g);
+    i32              n    = (i32)rows.len - first;
+    ImGuiListClipper clip;
+    clip.Begin(n>0 ? n : 0, rowh);
+    while (clip.Step()) {
+        for (i32 i = clip.DisplayStart; i < clip.DisplayEnd; i++) {
+            drawdebugvar(g, a, h, r, &rows[first + i], watch, first + i, rowh);
+        }
+    }
+}
+
+// The variables of the frame picked in the stack. Returns whether they
+// show.
+static b32 drawdebugvars(Gui *g, Arena a, GuiHost *h, DebugRow *r)
+{
+    if (!r->frames.len || !ImGui::CollapsingHeader("Variables", ImGuiTreeNodeFlags_DefaultOpen)) {
+        return 0;
+    }
+    DebugValues *v = &g->dbg.values;
+    if (v->at.engine!=h->uid || v->at.plugin!=r->name) {
+        ImGui::TextDisabled("Reading\xe2\x80\xa6");
+        return 1;
+    }
+    if (v->wasm) {
+        guidebugsaid(g, a, "By WebAssembly's own names: no debug info tells of them.",
+                     g->pal->paneldim);
+        itemnamed(g, "debug var note");
+    }
+    if (!v->vars.rows.len) {
+        ImGui::TextDisabled("None");
+    } else if (begindebugvars(g, "##debugvars")) {
+        drawdebugrows(g, a, h, r, v->vars.rows, 0, 0);
+        ImGui::EndTable();
+    }
+    return 1;
+}
+
+// The watches, with what they are in the frame picked while a call is
+// stopped, and a field to add one. Returns whether they show.
+static b32 drawdebugwatches(Gui *g, Arena a, GuiHost *h, DebugRow *r)
+{
+    if (!ImGui::CollapsingHeader("Watches", ImGuiTreeNodeFlags_DefaultOpen)) {
+        return 0;
+    }
+    DebugPane   *p    = &g->dbg;
+    DebugValues *v    = &p->values;
+    b32          here = r->stop && v->at.engine==h->uid && v->at.plugin==r->name;
+    if (p->edithost!=h->uid || p->editplug!=r->name) {
+        p->editid = 0;  // of a plugin that no longer shows
+    }
+    if (r->watches.len && begindebugvars(g, "##debugwatches")) {
+        f32 rowh = debugvarheight(g);
+        for (iz i = 0; i < r->watches.len; i++) {
+            DebugWatch      w    = r->watches[i];
+            DebugVar        none = {};
+            Slice<DebugVar> rows = {};
+            for (iz k = 0; here && k<v->watches.len; k++) {
+                rows = v->watches[k].id==w.id ? v->watches[k].rows : rows;
+            }
+            none.name = w.path;
+            none.path = w.path;
+            ImGui::PushID((i32)w.id);
+            drawdebugvar(g, a, h, r, rows.len && rows[0].path==w.path ? &rows[0] : &none, w.id, 0,
+                         rowh);
+            drawdebugrows(g, a, h, r, rows, w.id, 1);
+            ImGui::PopID();
+        }
+        ImGui::EndTable();
+    }
+
+    // What is typed is of the plugin that it was typed for, and waits for
+    // that as another shows, until something is typed for the other
+    b32   mine = p->addhost==h->uid && p->addplug==r->name;
+    char *add  = mine ? p->add : p->addnew;
+    ImGui::PushID((i32)(u32)(hash(r->name) ^ h->uid));
+    ImGui::SetNextItemWidth(-FLT_MIN);
+    b32 enter = ImGui::InputTextWithHint("##watchadd", "Add a watch: list->next, words[2], *p",
+                                         add, sizeof(p->add),
+                                         ImGuiInputTextFlags_EnterReturnsTrue);
+    ImGui::PopID();
+    axname(g, "Watch to add");
+    itemnamed(g, "debug watch add");
+    fieldmenu(g, a, add);
+    if (!mine && add[0]) {
+        fieldput(p->add, {(u8 *)add, (iz)__builtin_strlen(add)});
+        add[0]     = 0;
+        p->addhost = h->uid;
+        p->addplug = guidebugkeep(g, p->addplug, r->name);
+        p->addid   = 0;
+    }
+    Str path = trim({(u8 *)p->add, (iz)__builtin_strlen(p->add)});
+    if (enter && path.len && !awaiting(g, p->addid)) {
+        p->addid   = guidebugwatch(g, h, r->name, 0, path);
+        p->addsent = hash(path);
+    }
+    return 1;
 }
 
 static void drawdebugbreaks(Gui *g, Arena a, GuiHost *h, DebugRow *r)
@@ -2185,6 +2896,11 @@ static void drawdebug(Gui *g)
     drawdebugsays(g, a, h, r);
     if (ImGui::BeginChild("##debuglists")) {
         drawdebugstack(g, a, h, r);
+        b32 vars    = drawdebugvars(g, a, h, r);
+        b32 watches = drawdebugwatches(g, a, h, r);
+        if (vars || (watches && r->watches.len)) {
+            guidebugvalues(g, h, r);
+        }
         drawdebugbreaks(g, a, h, r);
         drawdebugrun(g, a, h, r);
         drawdebugsources(g, a, h, r);

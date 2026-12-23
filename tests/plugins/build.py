@@ -7,18 +7,20 @@ Needs a clang that targets wasm32 and wasm64, and wasm-ld (Homebrew's llvm and l
 or LLVM's own releases): CLANG names it if it's not on PATH. libc.wasm
 also needs wasi-libc (Homebrew's wasi-libc, or WASI_SYSROOT names its
 sysroot), rust.wasm rustc with its std for wasm32-wasip1 (RUSTC
-names it), and the Wasm GC ones written as text (*.wat) wasm-tools:
-without them, those stay as they are. Names given build only those
-plugins.
+names it), moon.wasm MoonBit's moon, and the Wasm GC ones written as
+text (*.wat) wasm-tools: without them, those stay as they are. Names
+given build only those plugins.
 
     $ uv run tests/plugins/build.py
     $ uv run tests/plugins/build.py rust
 """
+import json
 import os
 import pathlib
 import shutil
 import subprocess
 import sys
+import tempfile
 
 here = pathlib.Path(__file__).resolve().parent
 examples = here.parent.parent / "plugins" / "examples"
@@ -102,6 +104,31 @@ def buildrust(src, out):
          "-C", "opt-level=2", "-C", "strip=debuginfo", *flags, "-o", str(out), src.name],
         cwd=src.parent)
 
+def leb(n):
+    return bytes([n & 0x7f]) if n < 0x80 else bytes([n & 0x7f | 0x80]) + leb(n >> 7)
+
+# A debug build, with its manifest, and its source map less the sources'
+# text and where they were
+def buildmoon(src, out):
+    if not wanted(out):
+        return
+    elif not shutil.which("moon"):
+        print(f"build.py: no moon, so {out.name} stays")
+        return
+    with tempfile.TemporaryDirectory() as tmp:
+        run(["moon", "build", "--target", "wasm-gc", "--target-dir", tmp], cwd=src)
+        built = pathlib.Path(tmp) / "wasm-gc" / "debug" / "build" / out.name
+        body  = leb(8) + b"prospero" + (src / f"{out.stem}.json").read_bytes()
+        out.write_bytes(built.read_bytes() + b"\0" + leb(len(body)) + body)
+        m = json.loads(built.with_name(out.name + ".map").read_text(encoding="utf-8"))
+    del m["sourcesContent"]
+    for i, path in enumerate(m["sources"]):
+        path = path.replace("\\", "/")
+        core = path.find("/.moon/")
+        m["sources"][i] = ("/home/me" + path[core:] if core>=0 else
+                           f"/prospero/tests/plugins/{src.name}/{path.split('/')[-1]}")
+    out.with_name(out.name + ".map").write_text(json.dumps(m, separators=(",", ":")))
+
 for name in ["testplug", "testtool", "testagent"]:
     build(here / f"{name}.c", here / f"{name}.wasm")
     build(here / f"{name}.c", here / f"{name}64.wasm", target="wasm64")
@@ -112,6 +139,15 @@ builddebug(here / "lines.c", here / "lineso64.wasm", "-O2", "-gdwarf-4", target=
 for name, dwarf, target in [("stops", 4, "wasm32"), ("stops64", 5, "wasm64")]:
     builddebug(here / "stops.c", here / f"{name}.wasm", "-O0", f"-gdwarf-{dwarf}",
                "-mtail-call", target=target)
+for name, opt, dwarf, target in [("vars", "-O0", 4, "wasm32"), ("vars64", "-O0", 5, "wasm64"),
+                                 ("varso", "-O2", 5, "wasm32"), ("varso64", "-O2", 4, "wasm64")]:
+    builddebug(here / "vars.c", here / f"{name}.wasm", opt, f"-gdwarf-{dwarf}", target=target)
+for name, dwarf, target in [("classes", 4, "wasm32"), ("classes64", 5, "wasm64")]:
+    builddebug(here / "classes.cpp", here / f"{name}.wasm", "-O0", f"-gdwarf-{dwarf}",
+               "-std=c++20", "-fno-exceptions", "-fno-rtti", target=target)
+for name, opt, dwarf in [("inlines", "-O0", 4), ("inlineso", "-O2", 5)]:
+    builddebug(here / "inlines.cpp", here / f"{name}.wasm", opt, f"-gdwarf-{dwarf}",
+               "-std=c++20", "-fno-exceptions", "-fno-rtti", "-fno-builtin")
 build(here / "imports.c", here / "imports.wasm", "-Wl,--export=imports")
 build(here / "imports.c", here / "imports64.wasm", "-Wl,--export=imports", target="wasm64")
 build(here / "testwasi.c", here / "testwasi.wasm")
@@ -137,3 +173,4 @@ for name in ["deep", "gcbytes", "recimport", "refused-gcimm", "refused-gci16", "
     if wanted(here / f"{name}.wasm") and shutil.which("wasm-tools"):
         run(["wasm-tools", "parse", str(here / f"{name}.wat"), "-o", str(here / f"{name}.wasm")])
 buildrust(here / "rust" / "lib.rs", here / "rust.wasm")
+buildmoon(here / "moon", here / "moon.wasm")

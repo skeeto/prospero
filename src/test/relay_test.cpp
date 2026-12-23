@@ -487,7 +487,7 @@ static void testrelayown(Test *t)
     e->ini      = c->ini;
     e->home     = "/h";
     e->statedir = "/s";
-    e->debug    = newdebughost(&a);
+    e->debug    = newdebughost(&a, 1);
     expect(t, "own.memory", istr(&a, plugread(e, &a, "a").memory), istr(&a, PLUG_MEMORY));
     expect(t, "own.memory.schema", cfgkey("plugin", "memory")->dflt, istr(&a, PLUG_MEMORY>>20));
     Buf     b(&a, 4096);

@@ -17,6 +17,12 @@
 //   break {plugin, source, line, text, file?, off?}   sets a breakpoint,
 //   break {plugin, break, line?, text?, off?}   changes one, by its id,
 //   break {plugin, break, remove}               and removes it
+//   vars {plugin, stop, frame, open?}   the variables in one of the
+//                               stop's frames, and what the watches are there
+//   value {plugin, stop, frame, path}   all of one of them
+//   watch {plugin, path}        adds a watch,
+//   watch {plugin, watch, path}   changes one, by its id,
+//   watch {plugin, watch, remove}   and removes it
 //   go {plugin, how, stop?, source?, line?}   how is "pause", or of the
 //                               stop: "continue", "over", "into", "out",
 //                               "line" (to source's line) or "end"
@@ -34,13 +40,26 @@
 // for it; loading, that another build is; problem; why it can't be
 // debugged; next, that its next call is to stop; breaks, each {id,
 // source, file, line, text, off, at}, at where it stops, 0 for nowhere,
-// if a build for debugging is here; and stop, {id, kind, why, call, tool,
-// sid, worker, again, depth, frames}: again, that the call had stopped
-// before, and the frames innermost first, each {func, source, line, own}.
-// A build may stop as it loads, before it runs. And run, the last call
-// that was run, {id, name, judge, over}; a stop of it has run for its sid.
-// called is how many calls were seen whose arguments a run may have, which
-// a frontend asks for again (calls) as it moves.
+// if a build for debugging is here; watches, each {id, path}; and stop,
+// {id, kind, why, call, tool, sid, worker, again, depth, frames}: again,
+// that the call had stopped before, and the frames innermost first, each
+// {func, source, line, own, inline}, inline where the compiler put the
+// call in the code of the next. A build may stop as it loads, before it
+// runs. And run, the last call that was run, {id, name, judge, over}; a
+// stop of it has run for its sid. called is how many calls were seen whose
+// arguments a run may have, which a frontend asks for again (calls) as it
+// moves.
+//
+// vars has rows, those of the variables, and watches, each {id, rows}. A
+// row is {depth, name, path, type, value or why, kids, open}: why it has no
+// value; path, by which it can be opened (kids), watched, or asked for
+// whole, if it has one. Those in one that is open come after it, deeper.
+// One with more in place of these says that there are more in path than
+// were shown, or without a path, that there was no room for more. What is
+// open is the frontend's to know: open lists it, {path, most, watch}, most
+// how many rows of it to show, and watch the watch whose row it is. Where
+// no debug info tells the frame's variables, wasm says that these are the
+// function's locals by WebAssembly's own names (wasmvars.cpp).
 //
 // A source is known by its path in the plugin's line info. The file that
 // a frontend shows is one if that is its path, or it has its name and is
@@ -71,20 +90,28 @@ enum : i64 {
                             // thrice, and a frontend's inbox its reply
     DEBUG_CALLS = 256,      // calls told of that can be run
     DEBUG_MORE  = 1 << 10,  // bytes told of a tool's other parameters
+    DEBUG_OPEN  = 256,      // paths open in a listing of variables
+    DEBUG_SHOWN = 512 << 10,  // bytes of listings, then none has rows opened:
+                              // a window takes a line of 2 MiB (INBOX_CAP)
+    DEBUG_VALUE = 64 << 10, // bytes told of one of them
+    DEBUG_VARS  = 8 << 20,  // and those that reading them takes
 };
 
 struct DebugHost {
     PlugDebug *plugs;  // of every plugin there has been, by name
+    i64        born;   // when this engine began, by which a window knows it
     i64        rev;    // told of
     i64        saved;  // the breakpoints' changes kept
     i64        again;  // when to try that again, as it failed (os_ticks)
-    Str        kept;   // the breakpoints of this engine as last kept: what
-    Region    *region; // the file has beyond them is another engine's
+    Str        kept;   // this engine's breakpoints and watches as last kept:
+    Region    *region; // what the file has beyond them is another engine's
 };
 
-static DebugHost *newdebughost(Arena *perm)
+static DebugHost *newdebughost(Arena *perm, i64 now)
 {
-    return alloc<DebugHost>(perm);
+    DebugHost *d = alloc<DebugHost>(perm);
+    d->born = now;
+    return d;
 }
 
 // A plugin's debugging, by its name, made if it has none yet.
@@ -141,6 +168,18 @@ static i64 debugchanges(Engine *e)
     return n;
 }
 
+static void debugaddwatch(Engine *e, Arena scratch, PlugDebug *d, Str path)
+{
+    Slice<DbgWatch> all = {};
+    for (iz i = 0; i < d->watches.len; i++) {
+        all = push(&scratch, all, d->watches[i]);
+    }
+    all = push(&scratch, all, {++d->ids, path});
+    dbgwatch(e->os, d, all, scratch);
+}
+
+static Str debuglists[] = {"breakpoints", "watches"};  // that the file has
+
 // Note those that this engine has kept, now that it read or wrote them.
 static void debugkept(Engine *e, Str ours)
 {
@@ -152,13 +191,15 @@ static void debugkept(Engine *e, Str ours)
     h->kept = ours.len<=DEBUG_KEPT ? clone(&a, ours) : Str{};
 }
 
-// Whether a list of those kept has one, by whose it is and where.
+// Whether a list of those kept has one, by whose it is, and where or of
+// what.
 static b32 debughas(Json *list, Json *b)
 {
     b32 r = 0;
     for (Json *x = list->child; x && !r; x = x->next) {
         r = jsonstr(jsonget(x, "plugin"))==jsonstr(jsonget(b, "plugin")) &&
             jsonstr(jsonget(x, "source"))==jsonstr(jsonget(b, "source")) &&
+            jsonstr(jsonget(x, "path"))==jsonstr(jsonget(b, "path")) &&
             jsonint(jsonget(x, "line"), 0)==jsonint(jsonget(b, "line"), 0);
     }
     return r;
@@ -169,6 +210,8 @@ static Str debugours(Engine *e, Arena *a)
 {
     Buf     b(a, 1<<14);
     JsonOut w = {&b};
+    putobject(&w);
+    putkey(&w, "breakpoints");
     putarray(&w);
     for (PlugDebug *d = e->debug->plugs; d; d = d->next) {
         for (iz i = 0; i < d->breaks.len; i++) {
@@ -187,6 +230,18 @@ static Str debugours(Engine *e, Arena *a)
             putend(&w);
         }
     }
+    putend(&w);
+    putkey(&w, "watches");
+    putarray(&w);
+    for (PlugDebug *d = e->debug->plugs; d; d = d->next) {
+        for (iz i = 0; i < d->watches.len; i++) {
+            putobject(&w);
+            putstrkey(&w, "plugin", d->name);
+            putstrkey(&w, "path", d->watches[i].path);
+            putend(&w);
+        }
+    }
+    putend(&w);
     putend(&w);
     return finish(&b);
 }
@@ -217,6 +272,14 @@ static void debugread(Engine *e, Arena scratch)
             dbgkeep(e->os, d, all, a);
         }
     }
+    for (Json *x = jsonget(j, "watches")->child; x; x = x->next) {
+        Str        name = jsonstr(jsonget(x, "plugin"));
+        Str        path = jsonstr(jsonget(x, "path"));
+        PlugDebug *d    = name.len && path.len && path.len<=DBG_PATH ? debugof(e, name) : 0;
+        if (d && d->watches.len<DBG_WATCH) {
+            debugaddwatch(e, scratch, d, path);
+        }
+    }
     e->debug->saved = debugchanges(e);
     debugkept(e, debugours(e, &scratch));
 }
@@ -238,17 +301,21 @@ static b32 debugsave(Engine *e, Arena scratch)
     Buf     b(&scratch, 1<<14);
     JsonOut w = {&b};
     putobject(&w);
-    putkey(&w, "breakpoints");
-    putarray(&w);
-    for (Json *x = ours->child; x; x = x->next) {
-        putjson(&w, x);
-    }
-    for (Json *x = jsonget(now.root, "breakpoints")->child; x; x = x->next) {
-        if (!debughas(ours, x) && !debughas(was, x)) {
+    for (iz i = 0; i < countof(debuglists); i++) {
+        Json *mine = jsonget(ours, debuglists[i]);
+        Json *had  = jsonget(was, debuglists[i]);
+        putkey(&w, debuglists[i]);
+        putarray(&w);
+        for (Json *x = mine->child; x; x = x->next) {
             putjson(&w, x);
         }
+        for (Json *x = jsonget(now.root, debuglists[i])->child; x; x = x->next) {
+            if (!debughas(mine, x) && !debughas(had, x)) {
+                putjson(&w, x);
+            }
+        }
+        putend(&w);
     }
-    putend(&w);
     putend(&w);
     putbyte(&b, '\n');
     Str out = finish(&b);
@@ -398,9 +465,30 @@ static void debugoff(Engine *e, PlugDebug *d, Arena scratch)
     }
 }
 
+// Whether a call that was run from the debugger, and hasn't ended, acts for
+// a session. It may be stopped for hours.
+static b32 debugactsfor(Engine *e, Str sid)
+{
+    for (PlugDebug *d = e->debug->plugs; d; d = d->next) {
+        if (d->run.id && !d->run.over && d->run.sid==sid) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static void debugoffall(Engine *e, Arena scratch)
 {
     for (PlugDebug *d = e->debug->plugs; d; d = d->next) {
+        Plugin *p = plugnamed(e, d->name);
+        DbgRun *x = &d->run;
+        if (e->quitting && x->id && !x->over) {
+            if (p && !x->waits) {
+                plugforget(p, x->sid, -x->id);  // no turn's, so none ends it
+            }
+            x->over  = 1;
+            x->waits = 0;
+        }
         debugoff(e, d, scratch);
     }
 }
@@ -763,20 +851,23 @@ static void debugputstop(Engine *e, JsonOut *w, Plugin *p, Arena *a)
     if (h->again) {
         putintkey(w, "again", 1);
     }
-    putintkey(w, "depth", h->depth);
+    Slice<PlugFrame> frames = plugframes(p, a);
+    putintkey(w, "depth", h->depth + frames.len - h->nframes);
     putkey(w, "frames");
     putarray(w);
-    for (iz i = 0; i < h->nframes; i++) {
-        swashm_Frame *f = &h->frames[i].frame;
-        LineRow      *r = f->offset<0 ? 0 : dbgwhere(&p->src, f->offset);
+    for (iz i = 0; i < frames.len; i++) {
+        PlugFrame *f = &frames[i];
         putobject(w);
-        putstrkey(w, "func", webclean(a, utf8head(plugstr(f->name), DBG_NAME)));
-        if (r && r->file>=0) {
-            putstrkey(w, "source", p->src.files[r->file].path);
-            putintkey(w, "line", r->line);
+        putstrkey(w, "func", webclean(a, utf8head(f->name, DBG_NAME)));
+        if (f->file>=0 && f->line) {
+            putstrkey(w, "source", p->src.files[f->file].path);
+            putintkey(w, "line", f->line);
         }
-        if (f->offset>=0 && dbgmine(&p->src, p->places, f->offset)) {
+        if (f->own) {
             putintkey(w, "own", 1);
+        }
+        if (f->call>=0 && p->vars.calls[f->call].up>=0) {
+            putintkey(w, "inline", 1);
         }
         putend(w);
     }
@@ -835,6 +926,15 @@ static void debugputplugin(Engine *e, JsonOut *w, Plugin *p, Arena *a)
         putend(w);
     }
     putend(w);
+    putkey(w, "watches");
+    putarray(w);
+    for (iz i = 0; i < d->watches.len; i++) {
+        putobject(w);
+        putintkey(w, "id", d->watches[i].id);
+        putstrkey(w, "path", d->watches[i].path);
+        putend(w);
+    }
+    putend(w);
     putintkey(w, "called", d->called);
     if (d->run.id) {
         putkey(w, "run");
@@ -873,6 +973,7 @@ static void debugstate(Engine *e, Arena scratch, i64 id)
     putintkey(&w.json, "ok", 1);
     putintkey(&w.json, "rev", rev);
     putintkey(&w.json, "loads", loads);
+    putintkey(&w.json, "engine", e->debug->born);
     putkey(&w.json, "plugins");
     putarray(&w.json);
     for (Plugin *p = e->plugins; p; p = p->next) {
@@ -881,6 +982,226 @@ static void debugstate(Engine *e, Arena scratch, i64 id)
     putend(&w.json);
     Str line = evend(&w);
     fspost(e, scratch, id, line, {});
+}
+
+
+// Variables
+
+// Text of a module's for one line of a window.
+static Str debugtext(Arena *a, Str s)
+{
+    Str r = clone(a, webclean(a, s));
+    for (iz i = 0; i < r.len; i++) {
+        r[i] = r[i]<0x20 ? (u8)' ' : r[i];
+    }
+    return r;
+}
+
+static void debugputrows(JsonOut *w, Slice<DwRow> rows, Arena scratch)
+{
+    putkey(w, "rows");
+    putarray(w);
+    for (iz i = 0; i < rows.len; i++) {
+        Arena  a = scratch;
+        DwRow *r = &rows[i];
+        putobject(w);
+        putintkey(w, "depth", r->depth);
+        if (r->path.len) {
+            putstrkey(w, "path", r->path);
+        }
+        if (r->more) {
+            putintkey(w, "more", 1);
+            putend(w);
+            continue;
+        }
+        putstrkey(w, "name", debugtext(&a, r->name));
+        if (r->type.len) {
+            putstrkey(w, "type", debugtext(&a, r->type));
+        }
+        putstrkey(w, r->why.len ? Str("why") : Str("value"),
+                  debugtext(&a, r->why.len ? r->why : r->value));
+        if (r->kids) {
+            putintkey(w, "kids", 1);
+            putintkey(w, "open", r->open);
+        }
+        putend(w);
+    }
+    putend(w);
+}
+
+// The paths open of the variables (0), or of a watch.
+static Slice<DwOpen> debugopen(Arena *a, Json *open, i64 watch)
+{
+    Slice<DwOpen> r = {};
+    for (Json *x = open->child; x && r.len<DEBUG_OPEN; x = x->next) {
+        i64 most = jsonint(jsonget(x, "most"), 0);
+        Str path = jsonstr(jsonget(x, "path"));
+        if (path.len && jsonint(jsonget(x, "watch"), 0)==watch) {
+            r = push(a, r, {path, most<0 || most>DW_ROWS ? (iz)DW_ROWS : (iz)most});
+        }
+    }
+    return r;
+}
+
+// The frame of a plugin's stop that a command names.
+struct DebugAt {
+    Str       why;   // there is none
+    Plugin   *p;     // the build that stopped
+    PlugFrame at;
+    DwView    view;  // its variables, or
+    b32       wasm;  // it is of a function without debug info, so its
+    WasmView  own;   // values are by Wasm's own names
+};
+
+static DebugAt debugframe(Plugin *p, Arena *a, Json *j)
+{
+    DebugAt r = {};
+    i64     n = jsonint(jsonget(j, "frame"), 0);
+    r.p = debugbuild(p);
+    if (!r.p->halt.slot || r.p->halt.number!=jsonint(jsonget(j, "stop"), 0)) {
+        r.why = "it has gone on since";
+        return r;
+    }
+    Slice<PlugFrame> all = plugframes(r.p, a);
+    if (n<0 || n>=all.len) {
+        r.why = "there is no such frame";
+        return r;
+    }
+    r.at   = all[(iz)n];
+    r.wasm = r.at.call < 0;
+    if (r.wasm) {
+        Arena tmp = carve(a, DEBUG_VARS/2);
+        r.own = plugwasm(r.p, a, tmp, &r.at);
+    } else {
+        r.view = plugview(r.p, a, &r.at);
+    }
+    return r;
+}
+
+// Its variables, or what a watch is there.
+static Slice<DwRow> debugrows(DebugAt *f, Arena *perm, Arena scratch, Str watch,
+                              Slice<DwOpen> open)
+{
+    if (f->wasm) {
+        return watch.data ? wasmlistpath(&f->own, perm, scratch, watch, open)
+                          : wasmlistvars(&f->own, perm, scratch, open);
+    }
+    return watch.data ? dwlistpath(&f->view, perm, scratch, watch, open)
+                      : dwlistvars(&f->view, perm, scratch, open);
+}
+
+static void debugvars(Engine *e, Arena scratch, i64 id, Plugin *p, Json *j)
+{
+    PlugDebug *d = p->dbg;
+    DebugAt    f = debugframe(p, &scratch, j);
+    if (f.why.len) {
+        debugreply(e, scratch, id, f.why);
+        return;
+    }
+    Arena  mem = carve(&scratch, DEBUG_VARS);
+    Buf    b(&scratch, 1<<16);
+    EvOut  w    = evbegin(&b, {}, 0, os_time(e->os), EV_REPLY);
+    Json  *open = jsonget(j, "open");
+    putintkey(&w.json, "id", id);
+    putintkey(&w.json, "ok", 1);
+    if (f.wasm) {
+        putintkey(&w.json, "wasm", 1);
+    }
+    i64 *work = f.wasm ? &f.own.work : &f.p->vars.work;
+    i64  look = f.wasm ? (i64)WASM_LOOK : (i64)DW_LOOK;  // for the variables, and
+    i64  left = 2*look;                        // for the watches together
+    for (iz i = -1; i < d->watches.len; i++) {
+        Arena         t    = mem;
+        Arena         rows = carve(&t, DEBUG_VARS/4);
+        i64           n    = i<0 ? 0 : d->watches[i].id;
+        Str           path = i<0 ? Str{} : d->watches[i].path;
+        Slice<DwOpen> o    = b.len<DEBUG_SHOWN ? debugopen(&t, open, n) : Slice<DwOpen>{};
+        i64           had  = i<0 ? look : look/4<left ? look/4 : left;
+        if (i >= 0) {
+            putobject(&w.json);
+            putintkey(&w.json, "id", n);
+        }
+        *work = had;
+        debugputrows(&w.json, debugrows(&f, &rows, t, path, o), t);
+        left -= i<0 ? 0 : had - *work;
+        if (i < 0) {
+            putkey(&w.json, "watches");
+            putarray(&w.json);
+        } else {
+            putend(&w.json);
+        }
+    }
+    putend(&w.json);
+    Str line = evend(&w);
+    fspost(e, scratch, id, line, {});
+}
+
+// All of what a path is to, but a very long one's.
+static void debugvalue(Engine *e, Arena scratch, i64 id, Plugin *p, Json *j)
+{
+    Str     path = jsonstr(jsonget(j, "path"));
+    DebugAt f    = debugframe(p, &scratch, j);
+    if (f.why.len) {
+        debugreply(e, scratch, id, f.why);
+        return;
+    }
+    Arena t   = carve(&scratch, DEBUG_VARS);
+    Str   why = {};
+    Buf   val(&scratch, DEBUG_VALUE);
+    if (f.wasm) {
+        WasmObj o = wasmfind(&f.own, &t, path);
+        why        = o.why.len ? o.why : wasmunset(&o) ? Str("it isn't set yet") : Str{};
+        f.own.most = DEBUG_VALUE;
+        wasmvalue(&f.own, t, &val, &o);
+    } else {
+        DwObj o = dwfind(&f.view, &t, path);
+        why         = dwunread(&f.view, &o);
+        f.view.most = DEBUG_VALUE;
+        dwvalue(&f.view, t, &val, &o);
+        why = f.p->vars.work<0 ? dwspent : why;
+    }
+    if (why.len) {
+        debugreply(e, scratch, id, why);
+        return;
+    }
+    Str   is = webclean(&scratch, finish(&val));
+    Buf   b(&scratch, 256 + 2*is.len);
+    EvOut w = evbegin(&b, {}, 0, os_time(e->os), EV_REPLY);
+    putintkey(&w.json, "id", id);
+    putintkey(&w.json, "ok", 1);
+    putstrkey(&w.json, "value", is);
+    Str line = evend(&w);
+    fspost(e, scratch, id, line, {});
+}
+
+// Add a watch, change it or remove it: returns why not, else null.
+static Str debugwatch(Engine *e, Arena scratch, PlugDebug *d, Json *j)
+{
+    i64             id   = jsonint(jsonget(j, "watch"), 0);
+    Str             path = trim(jsonstr(jsonget(j, "path")));
+    b32             gone = jsonflag(jsonget(j, "remove"), 0);
+    Slice<DbgWatch> all  = {};
+    b32             hit  = 0;
+    if (!gone && (!path.len || path.len>DBG_PATH)) {
+        return path.len ? Str("it is too long") : Str("path is required");
+    } else if (!id && d->watches.len==DBG_WATCH) {
+        return "it has as many watches as a plugin may have (32)";
+    } else if (!id) {
+        debugaddwatch(e, scratch, d, path);
+        return {};
+    }
+    for (iz i = 0; i < d->watches.len; i++) {
+        DbgWatch w  = d->watches[i];
+        b32      is = w.id == id;
+        hit   |= is;
+        w.path = is ? path : w.path;
+        all    = is && gone ? all : push(&scratch, all, w);
+    }
+    if (!hit) {
+        return "there is no such watch";
+    }
+    dbgwatch(e->os, d, all, scratch);
+    return {};
 }
 
 
@@ -1281,7 +1602,7 @@ static Str debuggo(Arena scratch, Plugin *p, Json *j)
         i64 want = jsonint(jsonget(j, "line"), 0);
         file = linesource(&q->src, jsonstr(jsonget(j, "source")));
         line = file<0 || want<1 || want>0x7fffffff ? 0 :
-               dbgsettle(&q->src, q->places, file, (i32)want, jsonstr(jsonget(j, "text")));
+               dbgsettle(q->scopes, q->places, file, (i32)want, jsonstr(jsonget(j, "text")));
         if (!line) {
             return "there is no code there";
         }
@@ -1316,6 +1637,12 @@ static void cmddebug(Engine *e, Arena scratch, i64 id, Json *j)
         debugreply(e, scratch, id, {});
     } else if (op == "break") {
         debugreply(e, scratch, id, debugbreak(e, scratch, p->dbg, j));
+    } else if (op == "watch") {
+        debugreply(e, scratch, id, debugwatch(e, scratch, p->dbg, j));
+    } else if (op == "vars") {
+        debugvars(e, scratch, id, p, j);
+    } else if (op == "value") {
+        debugvalue(e, scratch, id, p, j);
     } else if (op == "go") {
         debugreply(e, scratch, id, debuggo(scratch, p, j));
     } else if (op == "sources") {

@@ -30981,17 +30981,17 @@ def plugin_summary_todo(t):
 STOPS = "/prospero/tests/plugins/stops.c"
 
 
-def stopstext():
-    with open(os.path.join(PLUGINS, "stops.c"), encoding="utf-8", newline="") as f:
+def stopstext(src="stops.c"):
+    with open(os.path.join(PLUGINS, src), encoding="utf-8", newline="") as f:
         return f.read()
 
 
-def stopsline(name):
-    """The number of stops.c's line with a name, and its text."""
-    for i, line in enumerate(stopstext().splitlines()):
+def stopsline(name, src="stops.c"):
+    """The number of the source's line with a name, and its text."""
+    for i, line in enumerate(stopstext(src).splitlines()):
         if line.endswith(f"//@{name}"):
             return i + 1, line.strip()
-    raise Failure(f"no line {name} in stops.c")
+    raise Failure(f"no line {name} in {src}")
 
 
 def stopsname(line):
@@ -31286,7 +31286,7 @@ def plugin_debug_build(t):
                 stopstack(s) == ["prospero_init:ready"] and
                 [b.get("at") for b in p["breaks"]] == [b["line"] for b in p["breaks"]],
                 f"stopped as it loads: {p}")
-        found = h.call("debug", op="find", path=STOPS)["plugins"]
+        found = h.call("debug", op="find", path=putstops(t), cwd=t.work)["plugins"]
         t.check(len(found) == 1 and found[0].get("lines"), f"its lines: {found}")
         cmdgo(h, sid, ["loop", {}])
         ended(h, sid, 1)
@@ -31328,6 +31328,195 @@ def plugin_debug_build(t):
     t.check(rc == 0, f"headless exit {rc}")
 
 
+def varrows(rows):
+    """Rows of variables as text: NAME = VALUE, or its why in <>, each
+    deeper than the one that it is in, and an address as 0x*."""
+    r = []
+    for x in rows:
+        text = "..." if x.get("more") else \
+            f"{x['name']} <{x['why']}>" if "why" in x else f"{x['name']} = {x['value']}"
+        r.append("  " * x["depth"] + re.sub(r"\b0x[1-9a-f][0-9a-f]*", "0x*", text))
+    return r
+
+
+@scenario(bound=30)
+def plugin_debug_vars(t):
+    """What a stopped call's variables hold, in each frame of its stack, a
+    call that the compiler put inline too: opened as asked, some rows of
+    one, and one of them whole. Watches, added, changed and removed, tell
+    theirs at each stop, or why they can't, and stay across a restart."""
+    plugin(t, "x", "vars")
+    src = "/prospero/tests/plugins/vars.c"
+    h   = t.headless()
+    try:
+        d = Debug(h, "x")
+        d.on()
+        for name in ["structs", "doubled", "crash"]:
+            line, text = stopsline(name, "vars.c")
+            d.do("break", source=src, line=line, text=text)
+        d.do("run", name="vars", args="{}")
+        s = d.stop()
+        at = dict(stop=s["id"], frame=0)
+        r = d.do("vars", **at)
+        got = varrows(r["rows"])
+        t.check(got[0] == 'given = {next=0x0, value=20, name="twenty"}' and len(got) == 20 and
+                'word = "hello"' in got and "call = 0x* triple" in got and r["watches"] == [],
+                f"its variables: {got}")
+        row, = [x for x in r["rows"] if x["name"] == "list"]
+        t.check(row["type"] == "Node *" and row["path"] == "list" and row["kids"] == 1 and
+                row["open"] == 0 and row["depth"] == 0, f"one of them: {row}")
+        r = d.do("vars", open=[{"path": "list"}, {"path": "list->next"}, {"path": "word", "most": 2},
+                               {"path": "nowhere"}], **at)
+        got = varrows(r["rows"])
+        i, k = got.index('list = 0x* {next=0x*, value=1, name="first"}'), got.index('word = "hello"')
+        t.check(got[i+1:i+7] == ['  next = 0x* {next=0x0, value=3, name="last"}', "    next = 0x0",
+                                 "    value = 3", '    name = "last"', "  value = 1",
+                                 '  name = "first"'] and
+                got[k+1:k+4] == ["  [0] = 104 'h'", "  [1] = 101 'e'", "  ..."] and
+                r["rows"][k+3]["path"] == "word" and r["rows"][i+3]["path"] == "list->next->value",
+                f"opened: {got}")
+        got = varrows(d.do("vars", stop=s["id"], frame=1)["rows"])
+        t.check(got[1:] == ['name = "vars"'], f"its caller's: {got}")
+
+        def refused(want, op, **fields):
+            r = d.call(op, **fields)
+            t.check(r.get("ok") == 0 and r.get("err") == want, f"{op} {fields}: {r}")
+
+        refused("there is no such frame", "vars", stop=s["id"], frame=2)
+        refused("there is no such frame", "value", stop=s["id"], frame=-1, path="list")
+        refused("it has gone on since", "vars", stop=s["id"]+1, frame=0)
+        r = d.do("value", path="text", **at)
+        t.check(r["value"] == '"a \\"quote\\"\\n\\x01\\xff \u03c0"', f"whole: {r}")
+        refused("there is no texts here", "value", path="texts", **at)
+
+        # Watches
+        for path in ["  list->name ", "nothing", "grid[1]", "n"]:
+            d.do("watch", path=path)
+        w = d.state()["watches"]
+        t.check([x["path"] for x in w] == ["list->name", "nothing", "grid[1]", "n"],
+                f"added: {w}")
+        r = d.do("vars", open=[{"path": "grid[1]", "watch": w[2]["id"]}, {"path": "grid[1]"}], **at)
+        t.check([x["id"] for x in r["watches"]] == [x["id"] for x in w] and
+                [varrows(x["rows"]) for x in r["watches"]] == [
+                    ['list->name = "first"'], ["nothing <there is no nothing here>"],
+                    ["grid[1] = {4, 5, 6}", "  [0] = 4", "  [1] = 5", "  [2] = 6"],
+                    ["n <there is no n here>"]] and
+                "grid = {{1, 2, 3}, {4, 5, 6}}" in varrows(r["rows"]) and len(r["rows"]) == 20,
+                f"watched: {r}")
+        d.do("watch", watch=w[1]["id"], path="hidden")
+        d.do("watch", watch=w[2]["id"], remove=1)
+        refused("there is no such watch", "watch", watch=w[2]["id"], path="grid")
+        refused("path is required", "watch", path=" ")
+        refused("it is too long", "watch", path="x" * 1025)
+        for i in range(29):
+            d.do("watch", path=f"n#{i+2}")
+        refused("it has as many watches as a plugin may have (32)", "watch", path="n")
+        for x in d.state()["watches"][3:]:
+            d.do("watch", watch=x["id"], remove=1)
+
+        # A call put inline, and those it is in
+        s = d.to("continue")
+        t.check([(f["func"], f.get("inline", 0)) for f in s["frames"]] ==
+                [("twice", 1), ("fourfold", 1), ("inlines", 0), ("prospero_tool", 0)] and
+                s["depth"] == 4, f"inline: {s}")
+        refused("it has gone on since", "vars", **at)
+        r = d.do("vars", stop=s["id"], frame=0)
+        t.check(varrows(r["rows"]) == ["n = 5", "r = 10"] and
+                [varrows(x["rows"]) for x in r["watches"]] == [
+                    ["list->name <there is no list here>"], ["hidden = 42"], ["n = 5"]],
+                f"twice's: {r}")
+        r = d.do("vars", stop=s["id"], frame=2)
+        t.check(varrows(r["rows"])[0] == "n = 5" and [x["name"] for x in r["rows"]] ==
+                ["n", "a", "b"], f"inlines's: {r}")
+        d.do("off")
+        got = d.until(lambda p: p["run"]["over"], "end of its run")
+        kept = json.loads(t.host.read(t.host.join(t.state, "plugins", "breakpoints.json")))
+        t.check([x["path"] for x in kept["watches"]] == ["list->name", "hidden", "n"],
+                f"kept: {kept}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+    # Read again, for a call that fails, whose frames are gone by then
+    h = t.headless()
+    try:
+        d = Debug(h, "x")
+        p = d.state()
+        t.check([x["path"] for x in p["watches"]] == ["list->name", "hidden", "n"] and
+                len(p["breaks"]) == 3, f"read: {p}")
+        d.do("watch", watch=p["watches"][0]["id"], path="lost->value")
+        d.on()
+        d.do("run", name="crash", args="{}")
+        s = d.stop()
+        t.check(s["kind"] == "breakpoint", f"before it fails: {s}")
+        s = d.to("continue")
+        r = d.do("vars", stop=s["id"], frame=1)
+        t.check(s["kind"] == "trap" and varrows(r["rows"]) ==
+                ['at = 0x* {next=0x0, value=20, name="twenty"}', "depth = 1", "here = 10"],
+                f"failed: {s} {r}")
+        r = d.do("vars", stop=s["id"], frame=0)
+        t.check([varrows(x["rows"]) for x in r["watches"]] == [
+                    ["lost->value <its address is outside of memory>"], ["hidden = 42"],
+                    ["n <there is no n here>"]] and
+                "lost = 0x* (outside of memory)" in varrows(r["rows"]), f"why: {r}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=30)
+def plugin_debug_moon(t):
+    """A plugin in MoonBit, which has a source map and no more debug info:
+    its calls stop on their lines, and their variables, and watches, are
+    those of WebAssembly's own names, with what they hold on its heap."""
+    path = plugin(t, "x", "moon")
+    with open(os.path.join(PLUGINS, "moon.wasm.map"), "rb") as f:
+        t.host.write(t.host.join(t.base, "plugins", "moon.wasm.map"), f.read())
+    src = "/prospero/tests/plugins/moon/vars.mbt"
+    h   = t.headless()
+    try:
+        d = Debug(h, "x")
+        d.on()
+        line, text = stopsline("sum", "moon/vars.mbt")
+        d.do("break", source=src, line=line, text=text)
+        d.do("watch", path="xs[total]")
+        d.do("run", name="values", args=json.dumps({"text": "long" * 300}))
+        s = d.stop()
+        t.check([f["func"] for f in s["frames"]] == ["sum", "tool"] and s["frames"][0]["line"] == line,
+                f"where: {s}")
+        at = dict(stop=s["id"], frame=0)
+        r = d.do("vars", open=[{"path": "xs"}, {"path": "$"}], **at)
+        got = varrows(r["rows"])
+        t.check(r["wasm"] == 1 and got == [
+                    "xs = {1, 2, 3}", "  [0] = 1", "  [1] = 2", "  [2] = 3",
+                    "f = {tool::add, {1}, -42}", "total = 0", "i = 0", "x = 1", "y = -41", "last = 0",
+                    "other locals = 2", "  *bind = 3", "  *bind = {1, 2, 3}"] and
+                [varrows(x["rows"]) for x in r["watches"]] == [["xs[total] = 1"]],
+                f"its variables: {r}")
+        row, = [x for x in r["rows"] if x["name"] == "other locals"]
+        t.check(row["path"] == "$" and "type" not in row and row["open"] == 1, f"the others: {row}")
+        got = varrows(d.do("vars", stop=s["id"], frame=1)["rows"])
+        t.check('text = "h\u00e9llo \U0001f3b2"' in got and "nopoint = null" in got and
+                'person = {"Ann", 30, {"x", "y"}, {1, "here"}}' in got and
+                not any(x.startswith("total") for x in got), f"its caller's: {got}")
+        r = d.do("value", stop=s["id"], frame=1, path="call")
+        t.check('\\"name\\":\\"values\\"' in r["value"] and "long" * 300 in r["value"],
+                f"whole: {r}")
+        r = d.call("value", stop=s["id"], frame=1, path="out")
+        t.check(r.get("err") == "it isn't set yet", f"not yet: {r}")
+        s = d.to("continue")
+        r = d.do("vars", stop=s["id"], frame=0)
+        t.check([varrows(x["rows"]) for x in r["watches"]] == [["xs[total] <it is past the end>"]],
+                f"at its next turn: {r}")
+        d.do("off")
+        d.until(lambda p: p["run"]["over"], "end of its run")
+        r = d.do("ran", run=1)
+        t.check(r["code"] == 0 and r["reply"].startswith("-351 123 Ann 2 3\u00e9llx"), f"it replied: {r}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
 @scenario(bound=30)
 def plugin_debug_run(t):
     """A plugin's call run from the debugger with arguments of the user's
@@ -31337,8 +31526,7 @@ def plugin_debug_run(t):
     call does, reads for the session what needs no asking, and changes
     nothing. One run after a build waits for that."""
     path = plugin(t, "x", "stops")
-    with open(path, "rb") as f:
-        wasm = f.read()
+    wasm = stopswasm()
     t.put("stops.txt", "as it was\n")
     h = t.headless()
     try:
@@ -31418,6 +31606,10 @@ def plugin_debug_run(t):
         end, = h.all("tool.end", sid)
         t.check(end["status"] == "ok" and end["text"].startswith("slept\n[exit code 0") and
                 end["text"].count("\n") == 1, f"untouched: {end}")
+        pick = d.do("calls", sid=sid)["pick"]
+        t.check(pick["name"] == "shell" and pick.get("judge") == 1 and pick["last"] == 1 and
+                json.loads(pick["args"]) == {"command": "sleep 2; echo slept"},
+                f"the last call it judged: {pick}")
         t.check(t.host.read(t.host.join(t.work, "stops.txt")) == "as it was\n", "nothing written")
 
         seen = d.state()["called"]
@@ -31449,6 +31641,116 @@ def plugin_debug_run(t):
         t.host.write(path, wasm[:100])
         got = d.ran("args", {})
         t.check("isn't valid WebAssembly" in got.get("why", ""), f"a bad build: {got}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=60)
+def plugin_debug_run_web(t):
+    """A call run from the debugger that would fetch what needs asking is
+    refused, unasked, and ends; and one for a session that is parked acts
+    for it, and keeps it from being parked as long as it is stopped."""
+    webconf(t)
+    plugin(t, "ag", "inlines")
+    plugin(t, "x", "stops")
+    t.put("stops.txt", "as it was\n")
+    url = f"https://agent.example/{t.nonce}/page"
+    h = t.headless(env=dict(webenv(t), **PARK))
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake", attended=1)["sid"]
+        h.send("prompt", sid=sid, text=json.dumps([["shell", {"command": f"echo {url}"}]]))
+        ended(h, sid, 1)
+        d = Debug(h, "ag")
+        d.on()
+        got = d.ran("get", {"request": {"url": url}}, sid=sid)
+        t.check(got["reply"] == "n" and not h.all("ask", sid), f"refused: {got}")
+        log = pluglog(t, "ag")
+        t.check("agent_http_open refused, for a call run from the debugger, which never asks" in
+                log, f"told of: {log}")
+        d.do("off")
+
+        def parked():
+            h.call("list")
+            return any(x["sid"] == sid and x.get("parked") for x in h.all("sessions")[-1]["list"])
+
+        def wait(want):
+            deadline = time.monotonic() + 10
+            while parked() != want and time.monotonic() < deadline:
+                time.sleep(0.05)
+            t.check(parked() == want, f"parked: {want}")
+
+        d = Debug(h, "x")
+        d.on()
+        wait(True)
+        got = json.loads(d.ran("args", {"text": "hi"}, sid=sid)["reply"])
+        t.check(got["sid"] == sid and got["cwd"], f"for one parked: {got}")
+        d.breaks("sid")
+        d.do("run", name="agent", args="{}", sid=sid)
+        d.stop()
+        time.sleep(1.5)
+        t.check(not parked(), "it isn't parked while a call for it is stopped")
+        d.go("continue")
+        p = d.until(lambda p: p["run"]["over"], "end of its run")
+        got = d.do("ran", run=p["run"]["id"])
+        t.check(got["reply"] == "yddd", f"it still acts for it: {got}")
+        wait(True)
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=60)
+def plugin_debug_big(t):
+    """What is too long to show comes cut, and says so: a call's reply,
+    beside its display; a listing, however many rows are asked for; and a
+    value, whole where it is asked for alone. A plugin that judges every
+    tool can be given a call of each; and what is run from the debugger
+    isn't in the plugin's averages."""
+    plugin(t, "x", "inlines")
+    src = "/prospero/tests/plugins/inlines.cpp"
+    h   = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        d = Debug(h, "x")
+        d.on()
+        for of in (dict(sid=sid), {}):
+            r = d.do("calls", **of)
+            own = [c["name"] for c in r["calls"] if not c.get("judge")]
+            got = {c["name"] for c in r["calls"] if c.get("judge")}
+            t.check(r["pick"]["name"] == "inlines" and own == ["inlines", "sleep", "get"] and
+                    {"read", "write", "edit", "shell"} <= got,
+                    f"what can be run, {of}: {r['calls']}")
+
+        def average():
+            x, = h.call("plugins")["plugins"]
+            return {k: x[k] for k in ("ran", "fuel", "busy")}
+
+        was = average()
+        got = d.ran("shell", {"command": "ls"}, judge=1)
+        t.check(got["verdict"] == "pass" and got["fuel"] > 0, f"judged: {got}")
+        t.check(average() == was, f"its averages: {average()} {was}")
+        got = d.ran("inlines", {})
+        t.check(got["display"] == "**shown**" and got["reply"] == "x" * 65536 and
+                got["replied"] == 100000,
+                f"it ran: {got.get('display')} {len(got['reply'])} {got['replied']}")
+
+        for i in range(32):
+            d.do("watch", path="big")
+        ids = [x["id"] for x in d.state()["watches"]]
+        line, text = stopsline("reply", "inlines.cpp")
+        d.do("break", source=src, line=line, text=text)
+        d.do("run", name="inlines", args="{}")
+        at = dict(stop=d.stop()["id"], frame=0)
+        r = d.do("vars", open=[{"path": "big", "watch": i, "most": 2000} for i in ids], **at)
+        n = len(json.dumps(r))
+        rows = [len(x["rows"]) for x in r["watches"]]
+        t.check(len(rows) == 32 and min(rows) >= 1 and 1000 < sum(rows) and n < 2 << 20,
+                f"{n} bytes for {rows}")
+        got = d.do("value", path="big", **at)["value"]
+        t.check(got.startswith('"xxx') and got.count("x") == 65536, f"whole: {len(got)} {got[-20:]}")
+        d.go("continue")
+        d.until(lambda p: p["run"]["over"], "end of its run")
     finally:
         rc = h.close()
     t.check(rc == 0, f"headless exit {rc}")
@@ -31591,6 +31893,23 @@ def plugin_debug_quit(t):
         t.check(rc == 0 and took < 4, f"exit {rc} after {took:.1f} s")
         log = pluglog(t, "x")
         t.check(log.count("loading ") == loads, f"nothing loaded: {log}")
+    finally:
+        h.close()
+
+    # Nor does it wait for one that is run from the debugger
+    plugin(t, "y", "inlines")
+    h = t.headless()
+    try:
+        d = Debug(h, "y")
+        d.on()
+        d.do("run", name="sleep", args="{}")
+        time.sleep(0.5)
+        t.check(not d.state()["run"]["over"], "it runs")
+        t0 = time.monotonic()
+        h.send("quit")
+        rc = h.exit()
+        took = time.monotonic() - t0
+        t.check(rc == 0 and took < 4, f"exit {rc} after {took:.1f} s, as one ran")
     finally:
         h.close()
 
