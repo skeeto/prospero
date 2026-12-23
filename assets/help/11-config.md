@@ -251,7 +251,10 @@ rows of its page, each described in its tooltip, with its default.
 
 A plugin's tools are offered to sessions as your commands are, as
 their roles allow, and run without asking: what you grant the plugin is
-their permission. A tool may also act for the agent, reading and
+their permission. `offer = roles` in its section keeps them to roles
+that name them, as `tools = +NAME`: a session with no role doesn't have
+them, nor does a subagent unless its own role names them. The plugin's
+page says which roles have them. A tool may also act for the agent, reading and
 writing its files and fetching pages as its own tools would, with no
 grant: what those tools would ask about is asked about as the call
 runs, naming the plugin, and Always covers the agent's own tools too.
@@ -431,7 +434,8 @@ through this computer, which keeps its secrets
   `usage = cymbal [<args:any>...]`, in a form with no options;
   `readonly = yes` lets plan mode run such a form, on your word. `program` defaults to NAME, and one in a
   directory the agent may write to is refused. Only your own file's
-  count; a role's tools list names them as it names tools. It is not a
+  count; a role's tools list names them as it names tools, and
+  `offer = roles` keeps one to the roles that name it. It is not a
   sandbox: a program does as it likes with what it is given. A
   command's page in Settings shows whether sessions are offered it and
   why not:

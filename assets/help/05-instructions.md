@@ -29,7 +29,8 @@ and each loaded later, along with its memory index and the skills
 where they changed.
 
 The session bar's Info button (the circled i), or View → Session info,
-lists the instruction files the agent was given, and its copy icon, Copy what the agent was
+lists the instruction files the agent was given, each a link that shows
+it in the Files pane, and its copy icon, Copy what the agent was
 given, copies their text.
 
 ## Memory
@@ -56,8 +57,9 @@ machine, ask it to remember it "on this machine": it adds it to your
 own `AGENTS.md`, asking you first, as for any file outside the
 project.
 
-The Info button lists the session's memories, with Reveal to open
-the index. You may edit or delete the files yourself. Only top-level
+The Info button lists the session's memories, each a link that shows its
+file in the Files pane, as the index's path is, with Reveal to show the
+index in the file manager. You may edit or delete the files yourself. Only top-level
 sessions in a folder have memory, not subagents or No folder
 sessions.
 
