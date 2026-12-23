@@ -47,10 +47,6 @@
 #  include <sys/sysctl.h>  // KERN_PROC_UID
 #endif
 #ifdef __linux__
-#  include <linux/netlink.h>
-#  include <linux/nsfs.h>  // NS_GET_USERNS
-#  include <linux/rtnetlink.h>
-#  include <linux/xfrm.h>
 #  include <netinet/tcp.h> // TCP_NODELAY
 #  include <sched.h>       // setns
 #  include <sys/prctl.h>   // PR_SET_CHILD_SUBREAPER

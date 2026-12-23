@@ -51,6 +51,66 @@ enum : i32 {
     NET_CHUNK = 1<<18,  // bytes passed on at once
 };
 
+// The kernel's own, written out as netns.cpp's are: the release engines'
+// toolchain, musl's, has no linux/ headers.
+enum : i32 {
+    NLP_ROUTE = 0,  // netlink's protocols (linux/netlink.h)
+    NLP_DIAG  = 4,
+    NLP_XFRM  = 6,
+
+    NLG_ADDR4  = 0x010,  // rtnetlink's groups (linux/rtnetlink.h)
+    NLG_ROUTE4 = 0x040,
+    NLG_ADDR6  = 0x100,
+    NLG_ROUTE6 = 0x400,
+
+    NSFS_USERNS = 0xb701,  // NS_GET_USERNS (linux/nsfs.h)
+
+    XFRM_NEWPOLICY = 0x13,  // linux/xfrm.h
+    XFRM_OUT       = 1,
+    XFRM_BLOCK     = 1,
+};
+
+#ifndef SO_BINDTOIFINDEX  // Linux 5.0
+#  define SO_BINDTOIFINDEX 62
+#endif
+#ifndef SYS_pidfd_send_signal  // 5.1
+#  define SYS_pidfd_send_signal 424
+#endif
+#ifndef SYS_pidfd_open  // 5.3
+#  define SYS_pidfd_open 434
+#endif
+
+struct NlAddr {  // struct sockaddr_nl
+    u16 family;
+    u16 pad;
+    u32 pid;
+    u32 groups;
+};
+static_assert(sizeof(NlAddr) == 12);
+
+struct XfrmPolicy {  // struct xfrm_userpolicy_info
+    u8  daddr[16];   // its selector
+    u8  saddr[16];
+    u16 dport, dportmask;
+    u16 sport, sportmask;
+    u16 family;
+    u8  dbits, sbits;
+    u8  proto;
+    i32 ifindex;
+    u32 user;
+    u64 softbytes, hardbytes;  // its limits, ~0 for none
+    u64 softpackets, hardpackets;
+    u64 times[4];
+    u64 used[4];
+    u32 priority;
+    u32 index;
+    u8  dir;
+    u8  action;
+    u8  flags;
+    u8  share;       // 0: any
+};
+static_assert(sizeof(XfrmPolicy) == 164 + (alignof(XfrmPolicy)==8)*4);
+
 struct NetHeld {
     NetListen on;
     i32       fd;
@@ -128,11 +188,11 @@ static b32 netsend(i32 s, Str data, i32 *fds, i32 nfds)
     msg.msg_iovlen = 1;
     if (nfds) {
         msg.msg_control    = ctl.buf;
-        msg.msg_controllen = CMSG_SPACE((uz)nfds*sizeof(i32));
+        msg.msg_controllen = (socklen_t)CMSG_SPACE((uz)nfds*sizeof(i32));  // musl's type
         struct cmsghdr *c = CMSG_FIRSTHDR(&msg);
         c->cmsg_level = SOL_SOCKET;
         c->cmsg_type  = SCM_RIGHTS;
-        c->cmsg_len   = CMSG_LEN((uz)nfds*sizeof(i32));
+        c->cmsg_len   = (socklen_t)CMSG_LEN((uz)nfds*sizeof(i32));
         copybytes(CMSG_DATA(c), fds, nfds*(iz)sizeof(i32));
     }
     ssize_t n;
@@ -209,7 +269,7 @@ static i32 netmakeall(NetMake m, i32 *fds)
 // a process to end then, with no answer.
 [[noreturn]] static void netmake(i32 s, i32 netns)
 {
-    i32 userns = ioctl(netns, NS_GET_USERNS);
+    i32 userns = ioctl(netns, NSFS_USERNS);
     i32 err    = userns<0 || setns(userns, CLONE_NEWUSER) || setns(netns, CLONE_NEWNET) ? errno : 0;
     prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);  // still, whatever joining them did
     prctl(PR_SET_PDEATHSIG, SIGCONT, 0, 0, 0);  // to end with the keeper though stopped
@@ -690,20 +750,19 @@ static i32 nettap(NetKeep *k, Arena scratch)
 // socket bound to an interface sends that past every route.
 static void netrefuse(NetKeep *k, Arena scratch, NetRoute *r)
 {
-    struct xfrm_userpolicy_info p = {};
-    copybytes(&p.sel.daddr, r->ip, r->v6 ? 16 : 4);
-    p.sel.family            = r->v6 ? AF_INET6 : AF_INET;
-    p.sel.prefixlen_d       = (u8)r->bits;
-    p.sel.proto             = r->v6 ? IPPROTO_UDP : 0;  // neighbors are found by ICMPv6
-    p.lft.soft_byte_limit   = XFRM_INF;
-    p.lft.hard_byte_limit   = XFRM_INF;
-    p.lft.soft_packet_limit = XFRM_INF;
-    p.lft.hard_packet_limit = XFRM_INF;
-    p.dir                   = XFRM_POLICY_OUT;
-    p.action                = XFRM_POLICY_BLOCK;
-    p.share                 = XFRM_SHARE_ANY;
+    XfrmPolicy p = {};
+    copybytes(p.daddr, r->ip, r->v6 ? 16 : 4);
+    p.family      = r->v6 ? AF_INET6 : AF_INET;
+    p.dbits       = (u8)r->bits;
+    p.proto       = r->v6 ? IPPROTO_UDP : 0;  // neighbors are found by ICMPv6
+    p.softbytes   = ~(u64)0;
+    p.hardbytes   = ~(u64)0;
+    p.softpackets = ~(u64)0;
+    p.hardpackets = ~(u64)0;
+    p.dir         = XFRM_OUT;
+    p.action      = XFRM_BLOCK;
     u32 seq = ++k->seq;
-    Str ask = netwrite(&scratch, XFRM_MSG_NEWPOLICY, NLF_ASK|NLF_ACK|NLF_ADD, seq,
+    Str ask = netwrite(&scratch, XFRM_NEWPOLICY, NLF_ASK|NLF_ACK|NLF_ADD, seq,
                        Str{(u8 *)&p, sizeof(p)});
     nettell(k->policy, &scratch, ask, seq);  // netheld finds whether it worked
 }
@@ -989,7 +1048,7 @@ static void netrelay(NetKeep *k, Arena *perm, Arena scratch)
 static Str netlocal(NetKeep *k, Arena scratch)
 {
     for (i32 side = 0; side < 2; side++) {
-        if (!netsockets(k, side, {AF_NETLINK, SOCK_DGRAM, NETLINK_SOCK_DIAG, 1}, &k->route[side])) {
+        if (!netsockets(k, side, {AF_NETLINK, SOCK_DGRAM, NLP_DIAG, 1}, &k->route[side])) {
             return "the kernel has no sock_diag";
         }
     }
@@ -1005,11 +1064,11 @@ static Str netbeyond(NetKeep *k, Arena *a, Arena scratch, Str path, i32 pid)
     }
 
     // Heard of before they are listed, so that none is missed
-    struct sockaddr_nl sa = {};
-    sa.nl_family = AF_NETLINK;
-    sa.nl_groups = RTMGRP_IPV4_IFADDR | RTMGRP_IPV4_ROUTE | RTMGRP_IPV6_IFADDR | RTMGRP_IPV6_ROUTE;
+    NlAddr sa = {};
+    sa.family = AF_NETLINK;
+    sa.groups = NLG_ADDR4 | NLG_ROUTE4 | NLG_ADDR6 | NLG_ROUTE6;
     Slice<NetRoute> rs = {};
-    NetMake         m  = {AF_NETLINK, SOCK_DGRAM, NETLINK_ROUTE, 1};
+    NetMake         m  = {AF_NETLINK, SOCK_DGRAM, NLP_ROUTE, 1};
     if (!netsockets(k, NETSIDE_HERE, m, &k->events) ||
         bind(k->events, (struct sockaddr *)&sa, sizeof(sa)) ||
         !netsockets(k, NETSIDE_HERE, m, &k->route[NETSIDE_HERE]) ||
@@ -1031,7 +1090,7 @@ static Str netbeyond(NetKeep *k, Arena *a, Arena scratch, Str path, i32 pid)
         netpastaend(k);
         return online || nettap(k, scratch) ? why : Str{};
     }
-    m.protocol = NETLINK_XFRM;
+    m.protocol = NLP_XFRM;
     if (!netsockets(k, NETSIDE_RUN, m, &k->policy)) {
         return "the kernel has no xfrm policies (xfrm_user)";
     }
