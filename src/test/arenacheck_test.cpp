@@ -314,6 +314,46 @@ static void test_arenacheck(Test *t)
         expect(t, "arenacheck.forgotten", istr(&a, !!arenarec(aid)), "0");
     }
 
+    // A slot cleared, then given its arena back, holds from where that
+    // began, not all below it too: another arena lower down, whose
+    // granules share their hints with it, is apart
+    {
+        struct Slot {
+            i32   n   = 0;
+            Arena mem = {};
+        };
+        iz      far = (iz)ARENA_HINTS*16;
+        Os     *os  = newos(&a, 1<<12);
+        Region *r   = os_reserve(os, 2*far);
+        os_commit(r, far + (1<<16));
+        Arena   low = {};
+        Slot    slot;
+        low.beg      = r->base;
+        low.end      = r->base + (1<<12);
+        slot.mem.beg = r->base + far;
+        slot.mem.end = slot.mem.beg + (1<<12);
+        byte *base = slot.mem.beg;
+        allocbytes(&slot.mem, 64);
+        {
+            Arena mem = slot.mem;
+            slot         = {};
+            slot.mem     = mem;
+            slot.mem.beg = base;
+        }
+        allocbytes(&slot.mem, 64);
+        allocbytes(&low, 64);
+        allocbytes(&slot.mem, 8);
+        expect(t, "arenacheck.cleared", istr(&a, arenafaults()), "0");
+        // What it holds is still watched
+        Arena over = {};
+        over.beg = base + 64;  // past the hints that low took
+        over.end = base + (1<<12);
+        allocbytes(&over, 8);
+        allocbytes(&slot.mem, 8);
+        expect(t, "arenacheck.cleared holds", istr(&a, arenafaults()), "1");
+        os_release(os, r);
+    }
+
     #if ARENA_ASAN
     // Memory no arena holds is poisoned: a copy's once it ends or is
     // re-pointed, what a restore gives back, and a region's fresh space

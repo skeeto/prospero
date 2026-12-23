@@ -592,8 +592,10 @@ inline Arena &Arena::operator=(Arena const &a)
     if (d && a.parent==aid) {
         // A copy of this one given back: a commit or a restore. This
         // claim now ends where the copy's did, and the copy's bytes
-        // are this one's.
+        // are this one's. One cleared meanwhile (*x = {}) begins where
+        // the copy did, not at null, below everything.
         arenabury(d, a.beg, d->beg);
+        d->lo  = d->lo ? d->lo : s ? s->lo : a.beg;
         d->beg = a.beg;
         d->lo  = a.beg<d->lo ? a.beg : d->lo;
         if (s) {
