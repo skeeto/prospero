@@ -2749,10 +2749,10 @@ def file_links(t):
     # Then the Run blocks' bullet, read_terminal being offered: not on
     # XP, which has no terminals (no ConPTY before Windows 10 1809)
     if isinstance(t.host, XpHost):
-        t.check(bullet in shown and "shows as a chart.\n\nWorking directory: " in shown,
+        t.check(bullet in shown and "block as a diagram.\n\nWorking directory: " in shown,
                 f"attended, no terminals: {shown[:1200]!r}")
     else:
-        t.check(bullet in shown and "shows as a chart.\n- When the user must run" in shown
+        t.check(bullet in shown and "block as a diagram.\n- When the user must run" in shown
                 and "Run everything else yourself.\n\nWorking directory: " in shown,
                 f"attended: {shown[:1200]!r}")
     kid = fake_provider.system_of(t.requests(t.model2)[0]["body"])

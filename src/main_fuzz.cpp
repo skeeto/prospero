@@ -1790,31 +1790,36 @@ static void fuzzchart(Arena a, Str src)
 #include "test/graphcheck.cpp"
 #include "test/diagramcheck.cpp"
 
-// The scene at a width, and a digest of its text.
-static u64 fuzzdiagramscene(Arena perm, Arena scratch, u64 h, Diagram *d, f32 width, f32 unit, b32 *short_)
+// The scene at a width, or fit in it by a height, and a digest of its
+// text.
+static u64 fuzzdiagramscene(Arena perm, Arena scratch, u64 h, Diagram *d, f32 width, f32 height,
+                            f32 unit, b32 *short_)
 {
     enum { SMALL = 300 };  // items: diagramcheck.cpp compares every two texts
     ChartMeasure m = fuzzmeasures();
-    ChartScene   s = diagramscene(&perm, scratch, d, width, unit, &m);
+    ChartScene   s = diagramscene(&perm, scratch, d, width, unit, &m, height);
     if (s.why.data) {
         assert(!s.len && s.why=="too large to draw");
         *short_ = 1;
         return fuzzmix(h, s.why);
     }
     assert(s.len>0 && s.len<=DG_ITEMMAX && !s.nhits && s.w<=width+0.1f);
+    assert(height<=0 || s.h<=height+0.1f);
     fuzzitems(&s, 0.5f*unit);
     if (s.len <= SMALL) {
         Arena t   = perm;
         Str   bad = dgcheck(&t, &s, &m, d->nnodes>0);
         assert(!bad.len);
-        bad = d->nnodes ? dgcboxes(perm, d, &m, width) : dgcblocks(perm, d, &m, width);
+        f32 room = height>0 ? 0 : width;
+        bad = d->nnodes ? dgcboxes(perm, d, &m, room) : dgcblocks(perm, d, &m, width);
         assert(!bad.len);
     }
     Buf b(&perm, 1<<12);
     printscene(&b, &s);
     Str text = finish(&b);
     if (s.any) {
-        ChartScene more = diagramscene(&perm, scratch, d, width + 777, unit, &m);
+        f32        tall = height>0 ? height + 777 : 0;
+        ChartScene more = diagramscene(&perm, scratch, d, width + 777, unit, &m, tall);
         Buf c(&perm, 1<<12);
         printscene(&c, &more);
         assert(more.why.data || finish(&c)==text);
@@ -1901,9 +1906,9 @@ static u64 fuzzdiagramrun(Arena perm, Arena scratch, Str src, b32 *short_)
     f32 const widths[] = {50, (f32)(100 + 25*(src.len%64)), 4000};
     u64       h        = 0;
     for (i32 i = 0; i < countof(widths); i++) {
-        h = fuzzdiagramscene(perm, scratch, h, d, widths[i], i ? 1.0f : 1.5f, short_);
+        h = fuzzdiagramscene(perm, scratch, h, d, widths[i], 0, i ? 1.0f : 1.5f, short_);
     }
-    return h;
+    return fuzzdiagramscene(perm, scratch, h, d, 300, 200, 1, short_);
 }
 
 static void fuzzdiagram(Arena a, Str src)

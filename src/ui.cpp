@@ -1289,6 +1289,8 @@ static void drawinline(Gui *, Arena, ImDrawList *, ImDrawListSplitter *, GuiSess
 static void drawchart(Gui *, Arena, ImDrawList *, ImDrawListSplitter *, GuiSession *,
                       ImgWhere *, View *, Doc *, i32, Placed *, ImVec2, Range, Marks *, f32, b32);
 static b32  drawchartbuttons(Gui *, Arena, View *, i32, i32, f32, f32, b32);
+static void drawdiagram(Gui *);
+static void diagramclose(Gui *);
 static void drawmath(Gui *, ImDrawList *, MathRun *, ImVec2, u32, f32);
 static void mathitems(Gui *, Arena, Doc *, Placed *, ImVec2, b32);
 static Str  chartitemname(Arena *, View *, i32, i32, Str);
@@ -16049,6 +16051,23 @@ static ImgDrawn drawimage(Gui *g, Arena scratch, GuiTex *tex, i32 w, i32 h, b32 
     return r;
 }
 
+// Where the current window's title bar has its X, for the scripted
+// checklist: none while docked, as a tab's X is elsewhere.
+static Rect titleclose(void)
+{
+    ImGuiWindow *win = ImGui::GetCurrentWindow();
+    Rect         r   = {};
+    if (!win->DockIsActive && !(win->Flags & ImGuiWindowFlags_NoTitleBar)) {
+        ImGuiStyle &st = ImGui::GetStyle();
+        ImRect      t  = win->TitleBarRect();
+        f32         sz = ImGui::GetFontSize();
+        f32         x  = t.Max.x - st.FramePadding.x - sz;
+        f32         y  = t.Min.y + st.FramePadding.y;
+        r = {x, y, x+sz, y+sz};
+    }
+    return r;
+}
+
 // The Screenshot window: a screenshot whole (drawimage). The window's
 // own X closes it, as Esc does.
 static void drawshot(Gui *g)
@@ -16059,18 +16078,7 @@ static void drawshot(Gui *g)
     if (!v->s) {
         return;
     }
-    // Where the title bar's X is, for the scripted checklist: none
-    // while docked, as a tab's X is elsewhere
-    ImGuiWindow *win = ImGui::GetCurrentWindow();
-    g->rects[RECT_SHOTCLOSE] = {};
-    if (!win->DockIsActive && !(win->Flags & ImGuiWindowFlags_NoTitleBar)) {
-        ImGuiStyle &st = ImGui::GetStyle();
-        ImRect      t  = win->TitleBarRect();
-        f32         sz = ImGui::GetFontSize();
-        f32         x  = t.Max.x - st.FramePadding.x - sz;
-        f32         y  = t.Min.y + st.FramePadding.y;
-        g->rects[RECT_SHOTCLOSE] = {x, y, x+sz, y+sz};
-    }
+    g->rects[RECT_SHOTCLOSE] = titleclose();
     b32 close = ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) &&
                 ImGui::IsKeyPressed(ImGuiKey_Escape, false);
 
@@ -21004,7 +21012,7 @@ static void applypart(DockLayout *l, i32 *i, ImGuiID id, u32 shown, ImGuiID *cen
 
 // Windows other than panes, which stay in the dock space if docked
 // there when a layout is applied, in its center
-static char const *dockguests[] = {"Output", "Screenshot"};
+static char const *dockguests[] = {"Output", "Screenshot", "Diagram"};
 
 // Apply the layout picked (g->layout) in the dock space id, of a size
 // at pos: its tree, each pane's home in it, shown or not, and each
@@ -22354,6 +22362,21 @@ static void dockwindows(Gui *g)
         ImGui::End();
         if (!open) {
             imgclose(g);
+        }
+    }
+    if (g->chart.view.r) {
+        bool open = 1;
+        if (g->chart.view.focus) {
+            g->chart.view.focus = 0;
+            ImGui::SetNextWindowFocus();
+        }
+        ImGui::SetNextWindowSize(v2(900*g->scale, 600*g->scale), ImGuiCond_FirstUseEver);
+        if (ImGui::Begin("Diagram", &open)) {
+            drawdiagram(g);
+        }
+        ImGui::End();
+        if (!open) {
+            diagramclose(g);
         }
     }
     // Windows that a layout saved before them lacks join a neighbor

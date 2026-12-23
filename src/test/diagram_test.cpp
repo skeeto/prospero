@@ -1655,11 +1655,35 @@ static b32 dgsame(Arena a, ChartScene *x, ChartScene *y)
     return finish(&b) == finish(&c);
 }
 
+// What is wrong with a diagram's scenes for a width by a height: each
+// must be full, the one for no width, as large as fits there.
+static Str dgfitted(Arena a, Arena scratch, Diagram *d, ChartScene *full, ChartMeasure *m, b32 flow)
+{
+    static struct { f32 width, height; } const rooms[] = {{900, 600}, {250, 4000}, {4000, 130}};
+    Str bad = {};
+    for (i32 i = 0; i<countof(rooms) && !bad.len; i++) {
+        Arena      p = a;
+        f32        w = rooms[i].width;
+        f32        h = rooms[i].height;
+        f32        k = dgmin(1, dgmin(w/full->w, h/full->h));
+        ChartScene r = diagramscene(&p, scratch, d, w, 1, m, h);
+        f32        x = r.w - k*full->w;
+        f32        y = r.h - k*full->h;
+        bad = r.why.len ? r.why : dgcheck(&p, &r, m, flow);
+        if (!bad.len && (x*x>0.01f || y*y>0.01f)) {
+            bad = "not as large as fits";
+        } else if (!bad.len && (r.any!=(k>=1) || (r.any && !dgsame(p, &r, full)))) {
+            bad = "not the same where it needn't be smaller";
+        }
+    }
+    return bad;
+}
+
 // What must hold of random diagram seed's scenes (diagramcheck.cpp), a
 // sequence's or a flowchart's, in little room, in some and in all it
 // wants, with text as wide as its scale says and as fonts have it; that
-// at twice the zoom each is the same but twice as large; and that one
-// said to be the same in more room is.
+// at twice the zoom each is the same but twice as large; that one said
+// to be the same in more room is; and that one fits a height too.
 static b32 dgrules(Test *t, u64 seed, b32 flow)
 {
     static f32 const widths[] = {140, 420, 700, 0};
@@ -1699,6 +1723,10 @@ static b32 dgrules(Test *t, u64 seed, b32 flow)
         }
         ChartScene r3 = diagramscene(&p, s, d, widths[i], 1, &m3);
         bad = bad.len ? bad : r3.why.len ? r3.why : dgcheck(&p, &r3, &m3, flow);
+        if (!bad.len && widths[i]<=0) {
+            bad = dgfitted(p, s, d, &r, &m, flow);
+            bad = bad.len ? bad : dgfitted(p, s, d, &r3, &m3, flow);
+        }
         Buf n(&p, 64);
         print(&n, flow ? Str("flowchart random ") : Str("diagram random "));
         print(&n, (i64)seed);

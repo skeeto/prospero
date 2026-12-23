@@ -1569,8 +1569,8 @@ static Str systemprompt(Arena *a, Str cwd, ToolEnv *te, b32 nofolder = 0,
             "[:88](src/engine.cpp:88). Use an absolute path outside the "
             "working directory, / between folders, and <...> around a path "
             "with spaces. An image file in the working directory, linked as "
-            "![alt](path), shows inline, and a ```vega-lite block of JSON "
-            "shows as a chart.\n");
+            "![alt](path), shows inline, a ```vega-lite block of JSON shows "
+            "as a chart, and a ```mermaid block as a diagram.\n");
     }
     if (filelinks && tooloffered(te, TOOL_READTERM)) {
         // The GUI's Run button, on a code block tagged with its shell

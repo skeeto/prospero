@@ -5662,10 +5662,12 @@ static void dgdraw(DgDraw *w, Diagram *d, DgPlan *p)
 }
 
 // A diagram laid out to be at most width wide, or as wide as it would be
-// with room to spare if width is 0, at unit pixels a unit. When it takes
-// more time, memory or items than it may, why is set and len is 0.
+// with room to spare if width is 0, at unit pixels a unit. With a height,
+// it is laid out for room to spare, then made smaller to fit in width by
+// height. When it takes more time, memory or items than it may, why is
+// set and len is 0.
 static ChartScene diagramscene(Arena *perm, Arena scratch, Diagram *d, f32 width, f32 unit,
-                               ChartMeasure *m)
+                               ChartMeasure *m, f32 height = 0)
 {
     ChartScene r    = {};
     byte      *save = perm->beg;
@@ -5674,8 +5676,12 @@ static ChartScene diagramscene(Arena *perm, Arena scratch, Diagram *d, f32 width
     DgFont     f    = {};
     if (fits(&scratch, DGF_ROOM)) {
         width = width>0 && width<1e6f ? width : 0;
-        f     = dgfont(&scratch, m, u, 1);
-        p     = d->nnodes ? boxplan(&scratch, &f, d, width) : seqplan(&scratch, &f, d, width);
+        f32 room = height>0 ? 0 : width;
+        f = dgfont(&scratch, m, u, 1);
+        p = d->nnodes ? boxplan(&scratch, &f, d, room) : seqplan(&scratch, &f, d, room);
+    }
+    if (p.ok && height>0) {
+        p.k = dgmin(p.k, dgmin(dgmax(width, 1)/((p.x1 - p.x0)*p.px), height/((p.y1 - p.y0)*p.px)));
     }
     f32    k = p.k;
     DgDraw w = {};
@@ -5726,6 +5732,6 @@ static ChartScene diagramscene(Arena *perm, Arena scratch, Diagram *d, f32 width
     r.h     = chartf32((p.y1 - p.y0)*w.at);
     r.px1   = r.w;
     r.py1   = r.h;
-    r.any   = p.any;
+    r.any   = p.any && k>=1;
     return r;
 }

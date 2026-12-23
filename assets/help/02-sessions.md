@@ -521,13 +521,16 @@ here in the theme's colors. So far that means two kinds:
   blocks such as `loop` and `alt`, boxes around participants, and
   message numbers. One wider than the column wraps its text sooner.
 
-A diagram that still doesn't fit is drawn smaller. A box's color in the
-source keeps its hue, made to suit the theme; the colors of text and of
-links (`linkStyle`), fonts, themes, icons and `click` are left out. Copy,
-Source and Diagram (or Show diagram) work as a chart's do. Any other kind
-shows its code under a dim line saying so, "Diagram not drawn: gitGraph
-isn't drawn here", and source that can't be read says where, "Diagram not
-drawn: line 4: can't read ...".
+A diagram that still doesn't fit is drawn smaller. Click one, or
+right-click it for Open larger, and the Diagram window shows it as its
+source has it and at full size, or, with Fit, no larger than the window
+has room for; Esc closes it. A box's color in the source keeps its hue,
+made to suit the theme; the colors of text and of links (`linkStyle`),
+fonts, themes, icons and `click` are left out. Copy, Source and Diagram
+(or Show diagram) work as a chart's do. Any other kind shows its code
+under a dim line saying so, "Diagram not drawn: gitGraph isn't drawn
+here", and source that can't be read says where, "Diagram not drawn:
+line 4: can't read ...".
 
 Math written as TeX draws as a typeset formula, as KaTeX draws it and
 in its fonts: inline between `$` and `$`, or `\(` and `\)`, and on

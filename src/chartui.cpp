@@ -39,6 +39,10 @@
 // again, with a Chart button beside its Copy and Show chart in the
 // transcript's menu when right-clicked (ui.cpp).
 //
+// A click on a diagram shows it whole in the Diagram window
+// (drawdiagram), as its source has it: a narrow column may have turned
+// it, or made it small.
+//
 // This is free and unencumbered software released into the public domain.
 
 enum : i32 { CHART_FITS = 2 };  // scenes kept per chart, by width
@@ -47,7 +51,7 @@ enum : i32 { CHART_FITS = 2 };  // scenes kept per chart, by width
 struct ChartFit {
     ChartScene scene;
     b32        made;
-    f32        width, unit, font, fb;
+    f32        width, height, unit, font, fb;
 };
 
 // A block parsed (key: chartkey's), or a chart prepared from a data file
@@ -202,29 +206,33 @@ static void chartparsed(Gui *g, ViewCache *c, ChartMemo *n, DocBlock *b)
 }
 
 // A node's scene at a width, made if not kept. One that is the same at
-// any greater width is made once for them all.
-static ChartScene *chartfit(Gui *g, ViewCache *c, ChartMemo *n, f32 width)
+// any greater width is made once for them all. A diagram's may be for a
+// height too, or for no width in particular (diagramscene).
+static ChartScene *chartfit(Gui *g, ViewCache *c, ChartMemo *n, f32 width, f32 height)
 {
     f32 unit = chartzoom(g);
     f32 font = g->fonts.size;
     f32 fb   = chartfb();
     for (i32 k = 0; k < CHART_FITS; k++) {
-        ChartFit *f = &n->fits[k];
-        if (f->made && f->unit==unit && f->font==font && f->fb==fb &&
-                (f->width==width || (f->scene.any && f->scene.w<=width))) {
+        ChartFit *f    = &n->fits[k];
+        b32       same = f->width==width && f->height==height;
+        b32       any  = f->scene.any && (width<=0 || f->scene.w<=width) &&
+                         (height<=0 || f->scene.h<=height);
+        if (f->made && f->unit==unit && f->font==font && f->fb==fb && (same || any)) {
             return &f->scene;
         }
     }
     ChartFit *f = &n->fits[n->nextfit];
     n->nextfit = (n->nextfit + 1) % CHART_FITS;
     ChartMeasure m = chartmeasure(g);
-    f->scene = n->diagram ? diagramscene(&c->arena, chartscratch(g), n->diagram, width, unit, &m)
+    f->scene = n->diagram ? diagramscene(&c->arena, chartscratch(g), n->diagram, width, unit, &m, height)
                           : chartscene(&c->arena, chartscratch(g), n->prep, width, unit, &m);
-    f->made  = 1;
-    f->width = width;
-    f->unit  = unit;
-    f->font  = font;
-    f->fb    = fb;
+    f->made   = 1;
+    f->width  = width;
+    f->height = height;
+    f->unit   = unit;
+    f->font   = font;
+    f->fb     = fb;
     chartscratchdone(g);
     return &f->scene;
 }
@@ -361,7 +369,7 @@ static ChartShow chartshow(Gui *g, ViewCache *c, Arena *a, ImgWhere *at, DocBloc
         r.why = pn->why.len ? pn->why : Str("no data");
         return r;
     }
-    ChartScene *s = chartfit(g, c, pn, width);
+    ChartScene *s = chartfit(g, c, pn, width, 0);
     if (!s->len || s->why.len) {
         r.why = s->why.len ? s->why : Str("nothing to draw");
         return r;
@@ -873,6 +881,116 @@ static ImVec2 charthitat(ChartHit *h)
     return v2(h->x0, h->y0);
 }
 
+static void diagramclose(Gui *g)
+{
+    ChartView *v   = &g->chart.view;
+    b32        fit = v->fit;
+    if (v->r) {
+        os_release(g->os, v->r);
+    }
+    *v     = {};
+    v->fit = fit;
+}
+
+// Show a block's diagram in the Diagram window.
+static void diagramopen(Gui *g, DocBlock *b)
+{
+    ChartView *v = &g->chart.view;
+    scheddirty(&g->sched);
+    if (!v->r || chartkey(&v->b)!=chartkey(b)) {
+        diagramclose(g);
+        v->r = os_reserve(g->os, DIAGRAM_REGION);
+        if (!v->r) {
+            guilog(g, "cannot show the diagram: out of memory");
+            return;
+        }
+        Arena a = newarena(v->r);
+        v->b.type    = DOC_CODE;
+        v->b.chart   = b->chart;
+        v->b.codekey = b->codekey;
+        v->b.code    = clone(&a, b->code);
+        v->c         = alloc<ViewCache>(&a);
+        v->c->arena  = a;
+        v->c->base   = a.beg;
+        v->c->max    = DIAGRAM_CACHE;
+    }
+    v->focus = 1;
+}
+
+// The Diagram window: a diagram laid out as its source has it, for no
+// width in particular, at its own size or made smaller to fit. The
+// window's own X closes it, as Esc does.
+static void drawdiagram(Gui *g)
+{
+    Arena     *a = &g->frame;
+    ChartView *v = &g->chart.view;
+    b32 focused = ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows);
+    b32 close   = focused && ImGui::Shortcut(ImGuiKey_Escape);  // the menu's first, over it
+    b32 copy    = focused && ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_C);
+    g->rects[RECT_DIAGRAMCLOSE] = titleclose();
+
+    ChartMemo *n = chartmemo(v->c, chartkey(&v->b));
+    if (!n->diagram && !n->why.len) {
+        chartparsed(g, v->c, n, &v->b);
+    }
+    Str name = n->diagram ? clone(a, n->diagram->name) : Str("No diagram");
+    checkbox("Fit", &v->fit);
+    itemnamed(g, "diagram fit");
+    itemtip("Make it smaller, if it is larger, to fit the window");
+    ImGui::SameLine();
+    textfit(*a, name, ImGui::GetContentRegionAvail().x, ImGui::GetColorU32(ImGuiCol_TextDisabled));
+
+    if (!v->frame) {  // from its start, wherever the last one was
+        ImGui::SetNextWindowScroll(v2(0, 0));
+    }
+    ImGui::BeginChild("##diagram", v2(0, 0), ImGuiChildFlags_Borders,
+                      ImGuiWindowFlags_HorizontalScrollbar);
+    ImVec2      room = ImGui::GetContentRegionAvail();
+    ChartScene *s    = 0;
+    if (n->diagram) {
+        s = chartfit(g, v->c, n, v->fit ? room.x : 0, v->fit ? dgmax(room.y, 1) : 0);
+    }
+    if (g->drive) {  // where a click scrolls to its right end
+        ImRect bar = ImGui::GetWindowScrollbarRect(ImGui::GetCurrentWindow(), ImGuiAxis_X);
+        namedrect(g, "diagram scrollbar", v2(bar.Max.x-16*g->scale, bar.Min.y), bar.Max);
+    }
+    if (s && s->len) {
+        f32    fb = chartfb();
+        ImVec2 p0 = ImGui::GetCursorScreenPos();
+        ImGui::InvisibleButton("##image", v2(s->w, s->h));
+        drawscene(g, *a, ImGui::GetWindowDrawList(), s, v2(chartsnap(p0.x, fb), chartsnap(p0.y, fb)), fb, 1);
+        axrole(g, AX_IMAGE);
+        axname(g, name);
+        itemnamed(g, "diagram");
+        if (uirclicked(g)) {
+            ImGui::OpenPopup("##diagrammenu");
+        }
+        if (ImGui::BeginPopup("##diagrammenu", ImGuiWindowFlags_AlwaysAutoResize|
+                              ImGuiWindowFlags_NoTitleBar|ImGuiWindowFlags_NoSavedSettings)) {
+            copy |= menutip(g, a, "Copy source", {}, "Put the diagram's source on the clipboard",
+                            g->mac ? "Cmd+C" : "Ctrl+C");
+            ImGui::EndPopup();
+        }
+        v->frame = g->total.frames;
+        v->w     = s->w;
+        v->h     = s->h;
+        v->roomw = room.x;
+        v->roomh = room.y;
+        v->moved = ImGui::GetScrollX()>0 || ImGui::GetScrollY()>0;
+    } else {
+        Str why = s ? s->why : n->why;
+        ImGui::TextWrapped("%s", cstr0(a, concat(a, "Diagram not drawn: ", why)));
+    }
+    ImGui::EndChild();
+    if (copy) {  // what is between its fence's lines, as elsewhere
+        Str code = v->b.code;
+        ImGui::SetClipboardText(cstr0(a, cuttail(code, endswith(code, "\n"))));
+    }
+    if (close) {
+        diagramclose(g);
+    }
+}
+
 // The note line above chart block b's code (its layout's first line):
 // "Chart not drawn: why", and Show for data outside its folder.
 static void drawchartnote(Gui *g, Arena a, ImDrawList *dl, ImDrawListSplitter *sp, BlockLayout *bl,
@@ -913,8 +1031,9 @@ static void drawchartnote(Gui *g, Arena a, ImDrawList *dl, ImDrawListSplitter *s
 // while its data is read, tinted if selected, outlined if one of mk's
 // hits is in its code; or above its code, why it isn't drawn. Unless
 // still (a tail's), the mark under the mouse is outlined with its
-// readout, a right click opens its menu (Show source, Copy source, a
-// chart's Open data in Files), and it is an image named by its source.
+// readout, a click on a diagram opens it larger, a right click opens its
+// menu (Open larger, Show source, Copy source, a chart's Open data in
+// Files), and it is an image named by its source.
 // Drawn only as laid out: a box laid out at another size is left for the
 // frame its change asked for. Session s is the root its data opens in
 // Files of (null for the window's).
@@ -1019,9 +1138,19 @@ static void drawchart(Gui *g, Arena scratch, ImDrawList *dl, ImDrawListSplitter 
     ImGui::PushID(pl->block);
     ImGui::SetCursorScreenPos(p0);
     ImGui::SetNextItemAllowOverlap();  // Copy and Source over it take the mouse
-    ImGui::InvisibleButton("##chart", v2(sh.w, sh.h));
+    b32 click   = ImGui::InvisibleButton("##chart", v2(sh.w, sh.h));
+    b32 diagram = b->chart == CHL_MERMAID;
     axrole(g, AX_IMAGE);
     axname(g, sh.scene ? sh.scene->name : Str("A chart, its data loading"));
+    if (diagram && click) {
+        diagramopen(g, b);
+    }
+    if (diagram && ImGui::IsItemHovered()) {
+        ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+    }
+    if (diagram) {
+        itemtip("Open it larger");
+    }
     if (sh.scene && ImGui::IsItemHovered() && !ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
         ImVec2 mp  = ImGui::GetIO().MousePos;
         iz     hit = chartpick(sh.scene, mp.x-p0.x, mp.y-p0.y, chartzoom(g));
@@ -1040,7 +1169,10 @@ static void drawchart(Gui *g, Arena scratch, ImDrawList *dl, ImDrawListSplitter 
     }
     if (ImGui::BeginPopup("##chartmenu", ImGuiWindowFlags_AlwaysAutoResize|
                           ImGuiWindowFlags_NoTitleBar|ImGuiWindowFlags_NoSavedSettings)) {
-        b32 diagram = b->chart == CHL_MERMAID;
+        if (diagram && menutip(g, &a, "Open larger", {},
+                               "Show the diagram whole in a window, as its source has it")) {
+            diagramopen(g, b);
+        }
         if (menutip(g, &a, "Show source", {}, diagram ? Str("Show the diagram's source as code")
                                                       : Str("Show the chart's spec as code"))) {
             chartsrcset(v, msg, b, 1);

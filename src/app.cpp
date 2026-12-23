@@ -272,6 +272,7 @@ enum : i32 {
     RECT_OUTPUT,     // the latest tool row's Output
     RECT_THUMB,      // the latest screenshot's thumbnail drawn
     RECT_SHOTCLOSE,  // the Screenshot window's title bar X, floating
+    RECT_DIAGRAMCLOSE,  // the Diagram window's
     RECT_REFRESHINC, // the settings window's Refresh includes
     RECT_CODEBLOCK,  // the code block aimed at (selectcode), else the latest
     RECT_CODECOPY,   // and its Copy button, while shown
@@ -1859,6 +1860,10 @@ enum : iz {
     // A data file's read: the file, then this much scratch, then its rows
     CHART_SCRATCH = sizeof(void *)==8 ? (iz)128<<20 : (iz)48<<20,
     CHART_REGION  = sizeof(void *)==8 ? (iz)768<<20 : (iz)160<<20,
+    // The Diagram window's: its cache starts over past so much, more than
+    // any one diagram's scene, and has room for what a frame adds to it
+    DIAGRAM_CACHE  = (iz)16<<20,
+    DIAGRAM_REGION = (iz)64<<20,
 };
 
 enum : i32 {  // ChartSeen.kind
@@ -1888,6 +1893,22 @@ struct ChartSeen {
 
 struct ChartHue { u32 rgb, seen; };  // a color, and it on this theme (charthue)
 
+// The Diagram window: a block's diagram whole. What it was opened from
+// may go meanwhile, so it has a copy of the block's code, and a cache of
+// its own.
+struct ChartView {
+    Region    *r;       // holds both, null while the window is closed
+    ViewCache *c;
+    DocBlock   b;       // only its code, codekey and chart
+    b32        focus;   // brought to the front next frame
+    b32        fit;     // made smaller to fit the window
+    i64        frame;   // it was last drawn in (CHK_DIAGRAM)
+    f32        w, h;    //   this big
+    f32        roomw;   //   with this much room
+    f32        roomh;
+    b32        moved;   //   scrolled from its start
+};
+
 struct Charts {
     Region   *r;        // scratch (CHART_MEM), reserved as needed
     u32       vers;     // data tables read: each its own version
@@ -1896,6 +1917,7 @@ struct Charts {
     i32       tiplen;
     ChartSeen seen[CHART_SEEN];   // by title, round
     i32       nseen;
+    ChartView view;               // the Diagram window
 };
 
 // A formula on screen, for the checklist (--drive): its TeX, as its
@@ -15565,6 +15587,9 @@ static void fontsize(Gui *g)
     g->nosession.view->topsdirty = 1;
     cachereset(g->vcache, 1);  // layouts for the old font size
     filesfont(g);
+    if (g->chart.view.r) {
+        cachereset(g->chart.view.c, 1);
+    }
     schedforce(&g->sched);
 }
 
@@ -16393,6 +16418,9 @@ static void gui_frame(Gui *g)
         }
     }
     filesframe(g);
+    if (g->chart.view.r) {
+        cachereset(g->chart.view.c, 0);
+    }
     guifstick(g);  // its deadline consumed by schedbegin
     if (g->held && s->now>=g->holduntil) {
         gui_wake(g);  // the hold is over: take what piled up
@@ -17201,6 +17229,7 @@ enum : i32 {
     T_REFRESHINC,  // the settings' Refresh includes
     T_THUMB,       // the latest screenshot thumbnail drawn
     T_SHOTCLOSE,   // the Screenshot window's title bar X
+    T_DIAGRAMCLOSE,  // the Diagram window's
     T_THINKHDR,    // the latest reasoning's header drawn
     T_RAIL,        // the latest fold rail drawn
     T_CODEBLOCK,   // the code block selectcode chose, as drawn
@@ -17408,6 +17437,10 @@ enum : i32 {
     CHK_CHARTCOPY,    // the clipboard holds the spec of the chart text
                       // drawn lately, as its block's code
     CHK_CHARTQUIET,   // no frames while idle, charts shown
+    CHK_DIAGRAM,      // the Diagram window shows the diagram named text, at
+                      // its own size, larger than its room, or made to
+                      // fit it (dx 1), scrolled (dy 1) or not; without
+                      // text, the window is closed
     CHK_MATH,         // the formula whose TeX is text (as written, with
                       // its delimiters) drawn lately
     CHK_MATHNOTE,     // text "TEX|REASON": that formula on screen lately,
@@ -17918,7 +17951,7 @@ static Str chknames[] = {
     "a chart drawn from its spec", "a chart not drawn says why",
     "the chart's readout is as said", "the chart shows its source as said",
     "the chart is outlined if found", "the chart's spec copied",
-    "no frames while charts show",
+    "no frames while charts show", "the Diagram window as said",
     "a formula drawn", "a formula not drawn says why", "a formula's TeX copied",
     "a message's ID copied",
     "a message referenced in the box",
@@ -21686,6 +21719,62 @@ static DriveOp m3ops[] = {
     {OP_CHECK, CHK_CHARTNOTE, 0, 0, 0, "|gitGraph isn't drawn here"},
     {OP_CHECK, CHK_CHART, 0, 0, 0, "Getting ready|marks 0"},
     {OP_SHOT, 0, 0, 0, 300, "diagram-note"},
+    // A click shows it whole in the Diagram window, wider than that as
+    // its source has it, or made to fit; its text larger and back; its
+    // source copied; no frames meanwhile. Esc closes it, but its menu
+    // first, and so does its X, once opened from the menu
+    {OP_MOVE, T_NAMED, 0, 0, 300, "chart Getting ready"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_DIAGRAM, 0, 0, 0, "Getting ready"},
+    {OP_SHOT, 0, 0, 0, 300, "diagram-window"},
+    // Another time from its start, however far it was scrolled
+    {OP_MOVE, T_NAMED, 0, 0, 300, "diagram scrollbar"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_DIAGRAM, 0, 1, 0, "Getting ready"},
+    {OP_MOVE, T_NAMED, 0, 0, 300, "diagram"},
+    {OP_RDOWN, 0, 0, 0, 60, ""},
+    {OP_RUP, 0, 0, 0, 500, ""},
+    {OP_KEYDOWN, 0, GKEY_ESCAPE, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_ESCAPE, 0, 500, ""},
+    {OP_CHECK, CHK_DIAGRAM, 0, 1, 0, "Getting ready"},
+    {OP_KEYDOWN, 0, GKEY_ESCAPE, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_ESCAPE, 0, 500, ""},
+    {OP_CHECK, CHK_DIAGRAM, 0, 0, 0, ""},
+    {OP_MOVE, T_NAMED, 0, 0, 300, "chart Getting ready"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_DIAGRAM, 0, 0, 0, "Getting ready"},
+    {OP_MOVE, T_NAMED, 0, 0, 300, "diagram fit"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_DIAGRAM, 1, 0, 0, "Getting ready"},
+    {OP_SHOT, 0, 0, 0, 300, "diagram-fit"},
+    CMDKEY(GKEY_EQUAL, 500),
+    {OP_CHECK, CHK_DIAGRAM, 1, 0, 0, "Getting ready"},
+    CMDKEY(GKEY_MINUS, 500),
+    {OP_CHECK, CHK_DIAGRAM, 1, 0, 0, "Getting ready"},
+    {OP_CLIPTEXT, 0, 0, 0, 100, "not the source"},
+    CMDKEY(GKEY_C, 300),
+    {OP_CHECK, CHK_CHARTCOPY, 0, 0, 0, "Getting ready"},
+    {OP_CLIPBACK, 0, 0, 0, 2000, ""},  // the window's place is saved meanwhile
+    {OP_MARK, 0, 0, 0, 2500, ""},
+    {OP_CHECK, CHK_CHARTQUIET, 0, 0, 0, ""},
+    {OP_KEYDOWN, 0, GKEY_ESCAPE, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_ESCAPE, 0, 500, ""},
+    {OP_CHECK, CHK_DIAGRAM, 0, 0, 0, ""},
+    {OP_MOVE, T_NAMED, 0, 0, 300, "chart Getting ready"},
+    {OP_RDOWN, 0, 0, 0, 60, ""},
+    {OP_RUP, 0, 0, 0, 500, ""},
+    {OP_MOVE, T_NAMED, 0, 0, 300, "Open larger"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_DIAGRAM, 1, 0, 0, "Getting ready"},
+    {OP_MOVE, T_DIAGRAMCLOSE, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_DIAGRAM, 0, 0, 0, ""},
     // Math (mathui.cpp): inline in each delimiter, display, beside a
     // price that stays text; two not drawn, each saying why; a
     // formula's TeX copied from the text menu
@@ -29552,6 +29641,7 @@ static ImVec2 targetpos(Gui *g, Arena scratch, i32 t)
     case T_REFRESHINC:    return rectcenter(g->rects[RECT_REFRESHINC]);
     case T_THUMB:         return rectcenter(g->rects[RECT_THUMB]);
     case T_SHOTCLOSE:     return rectcenter(g->rects[RECT_SHOTCLOSE]);
+    case T_DIAGRAMCLOSE:  return rectcenter(g->rects[RECT_DIAGRAMCLOSE]);
     case T_OUTCLOSE:      return rectcenter(g->rects[RECT_OUTCLOSE]);
     case T_THINKHDR:      return rectcenter(g->rects[RECT_THINKHDR]);
     case T_RAIL:          return rectcenter(g->rects[RECT_RAIL]);
@@ -34305,6 +34395,35 @@ static b32 drivecheck(Gui *g, i32 chk)
     case CHK_CHARTQUIET:
         return drivequiet(g, g->frame, "with charts shown",
                           2 + 3*(g->saves - g->marksaves));
+    case CHK_DIAGRAM: {
+        DriveOp     *op  = &g->ops[g->drivepc-1];
+        ChartView   *c   = &g->chart.view;
+        ImGuiWindow *w   = ImGui::FindWindowByName("Diagram");
+        ChartMemo   *n   = c->r ? chartmemofind(c->c, chartkey(&c->b)) : 0;
+        b32          now = n && n->diagram && w && w->Active && c->frame>=g->total.frames-3;
+        Arena        a   = g->frame;
+        Buf          b(&a, 512);
+        print(&b, "drive: the Diagram window shows ");
+        print(&b, now ? n->diagram->name : Str("nothing"));
+        if (now) {
+            putbyte(&b, ' ');
+            printfloat(&b, c->w, 1);
+            putbyte(&b, 'x');
+            printfloat(&b, c->h, 1);
+            print(&b, " in ");
+            printfloat(&b, c->roomw, 1);
+            putbyte(&b, 'x');
+            printfloat(&b, c->roomh, 1);
+            print(&b, c->moved ? Str(", scrolled") : "");
+        }
+        guilog(g, finish(&b));
+        f32 dx = c->w - c->roomw;
+        f32 dy = c->h - c->roomh;
+        b32 in = dx<1 && dy<1 && (dx>-1 || dy>-1);
+        return !op->text.len ? !c->r && (!w || !w->Active) :
+               now && n->diagram->name==op->text && c->fit==(op->dx!=0) &&
+               c->moved==(op->dy!=0) && (op->dx!=0 ? in : dx>1 || dy>1);
+    }
     case CHK_TERMQUIET:
         // A file opened before (an editor's) saves the layout up to 5 s
         // later: a save's frame, and a probe after
@@ -35451,7 +35570,8 @@ static void drivestep(Gui *g)
         for (i32 i = 0; i < DUE_COUNT; i++) g->markdue[i] = 0;
         for (i32 i = 0; i < BUSY_COUNT; i++) g->markbusy[i] = 0;
         g->markat      = g->sched.now;
-        g->marksaves   = g->saves;
+        // One just before still has its probe's frame to come
+        g->marksaves   = g->saves - (g->sched.now-g->lastsave < 500000);
         if (op->text.len) {
             // For a measurement outside, by the operating system
             Arena a = g->frame;
