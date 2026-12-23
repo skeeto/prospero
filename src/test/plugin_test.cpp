@@ -109,6 +109,7 @@ static u8 pt_ptr64[] = {
 static Str ptplug;
 static Str pttoolmod;
 static Str ptagentmod;
+static b32 ptdebug;  // and whether each is loaded for debugging, as none is debugged
 
 static Str ptptr(Arena *a, Str doc, Str ptr)
 {
@@ -156,6 +157,7 @@ static Plugin *ptload(Os *os, Arena scratch, Str wasm, Str config, i64 fuel = 10
     os_write(os, scratch, "/p/x.wasm", wasm);
     Plugin  *p = plugnew(os, "x");
     PlugConf c = {};
+    c.debug = ptdebug;
     c.path    = "/p/x.wasm";
     c.config  = config;
     c.datadir = ptpath(&scratch, "/p/x");
@@ -283,6 +285,7 @@ static Plugin *pttool(Os *os, Arena *a, Arena scratch, PlugNet *net, Str mode, S
     Str      values[] = {token};
     Str      hosts[]  = {"api.example.com", "http://localhost:8080"};
     PlugConf c = {};
+    c.debug = ptdebug;
     c.path         = "/p/x.wasm";
     c.config       = concat(&scratch, concat(&scratch, "{\"mode\":\"", mode), "\"}");
     c.datadir      = ptpath(&scratch, "/p/x");
@@ -361,6 +364,7 @@ static Plugin *ptgift(Os *os, Arena scratch, Str wasm, Str config, b32 judge)
 {
     Plugin  *p = plugnew(os, "x");
     PlugConf c = {};
+    c.debug = ptdebug;
     c.path        = "/p/d/x.wasm";
     c.config      = config;
     c.datadir     = ptpath(&scratch, "/p/x@box");
@@ -501,6 +505,7 @@ static void testplugrelay(Test *t)
         Str     hosts[] = {"api.example.com"};
         Plugin *p   = plugnew(os, "x");
         PlugConf c  = {};
+        c.debug = ptdebug;
         c.path         = "/p/d/x.wasm";
         c.config       = "{\"mode\":\"\"}";
         c.datadir      = ptpath(&x, "/p/x@box");
@@ -1389,6 +1394,7 @@ static void testplugpass(Test *t)
 
         p = plugnew(os, "y");
         PlugConf c = {};
+        c.debug = ptdebug;
         c.path = "/p/none.wasm";
         c.fuel = 1;
         plugconfigure(p, x, &c);
@@ -1748,6 +1754,7 @@ static void testplugpass(Test *t)
         Os      *os  = newos(a, 1<<20);
         Plugin  *p   = plugnew(os, "x");
         PlugConf c   = {};
+        c.debug = ptdebug;
         Str      rd[] = {ptpath(a, "/r/"), "rel"};
         Str      wr[] = {ptpath(a, "/w/sub/..")};
         c.datadir = ptpath(a, "/d/x/");
@@ -2812,9 +2819,19 @@ static void test_plugin(Test *t)
     if (t->failed > failed) {
         fprintf(stderr, "(those plugin tests failed with wasm64's modules)\n");
     }
+    failed  = t->failed;
+    ptdebug = 1;
+    testplugpass(t);
     ptplug     = {pt_testplug, countof(pt_testplug)};
     pttoolmod  = {pt_testtool, countof(pt_testtool)};
     ptagentmod = {pt_testagent, countof(pt_testagent)};
+    testplugpass(t);
+    testgcplug(t);
+    testplugtraces(t);
+    ptdebug = 0;
+    if (t->failed > failed) {
+        fprintf(stderr, "(those plugin tests failed with modules loaded for debugging)\n");
+    }
     testgcplug(t);
     testpluglog(t);
     testplugtraces(t);

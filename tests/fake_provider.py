@@ -8691,6 +8691,18 @@ sc_plugin_display = sc_command_calls
 sc_plugin_wasi = sc_command_calls
 sc_plugin_tool_http = sc_command_calls
 sc_plugin_tool_cancel = sc_command_calls
+sc_plugin_debug = sc_command_calls
+sc_plugin_debug_breaks = sc_command_calls
+sc_plugin_debug_build = sc_command_calls
+sc_plugin_debug_calls = sc_command_calls
+sc_plugin_debug_dropped = sc_command_calls
+sc_plugin_debug_held = sc_command_calls
+sc_plugin_debug_kept = sc_command_calls
+sc_plugin_debug_news = sc_command_calls
+sc_plugin_debug_quit = sc_command_calls
+sc_plugin_debug_search = sc_command_calls
+sc_plugin_debug_search_off = sc_command_calls
+sc_plugin_debug_tool_off = sc_command_calls
 sc_plugin_tool_timeout = sc_command_calls
 sc_plugin_tool_plan = sc_command_calls
 sc_plugin_tool_failed = sc_command_calls
@@ -9062,7 +9074,8 @@ class Handler(BaseHTTPRequestHandler):
     # and .../search/public, Brave's (for the brave plugin) at
     # /web/api.search.brave.com/res/v1/web/search, testplug's search kind
     # at /web/search.test.example/search, testtool's requests at
-    # /web/plugin.test.example/NONCE/NAME, testagent's at
+    # /web/plugin.test.example/NONCE/NAME, stops' searches at
+    # /web/localhost/, or later at .../later, testagent's at
     # /web/agent.example/NONCE/NAME, the github example's at
     # /web/api.github.com/repos/octo/NONCE/..., and SearXNG at
     # /searxng/search
@@ -9096,6 +9109,11 @@ class Handler(BaseHTTPRequestHandler):
             self.brave(q)
         elif url.path == "/web/search.test.example/search":
             self.testsearch(raw)
+        elif url.path == "/web/localhost/":
+            self.send_json(200, {})
+        elif url.path == "/web/localhost/later":
+            time.sleep(3)
+            self.send_json(200, {})
         elif url.path.startswith("/web/plugin.test.example/"):
             self.plugtest(url.path, method, raw)
         elif url.path.startswith("/web/agent.example/"):

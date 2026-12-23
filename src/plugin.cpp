@@ -45,6 +45,13 @@
 // a compaction of the session's context: requests the engine serves the
 // same way, for the session they name.
 //
+// Debugging. A plugin loaded for debugging (PlugConf.debug) stops at its
+// breakpoints, steps and traps (plughook, by plugdebug.cpp's rules): its
+// call suspends as it does in an import that waits, and none of its
+// instances runs until it goes on (plugheld, plugunhalt). Meanwhile, and
+// for as long as it is debugged, no call of its has a limit but those
+// cancelled, and its tool calls run one at a time (plugmaygive).
+//
 // Every import of prospero.h is provided but WASI's: a module importing
 // WASI is refused, its problem naming the import.
 //
@@ -111,6 +118,7 @@ enum : i64 {
     PLUG_MEMS      = 8,         // an instance's linear memories
     PLUG_TICKS     = 1000000,   // os_ticks in a second
     PLUG_CANCELFUEL = 1 << 20,  // fuel a cancelled call has left at most
+    PLUG_NOLIMIT   = (i64)1 << 62,  // fuel of a call being debugged
     PLUG_FSMAX     = 16 << 20,  // bytes a file import reads or writes a call
     PLUG_LISTMAX   = 16384,     // entries fs_list gives
     PLUG_RECRING   = 8 << 20,   // bytes of records waiting
@@ -157,6 +165,7 @@ struct PlugConf {
     u32        secretset;     // which are set, secretnames[i] as bit i
     iz         secrethold;    // body bytes held back, as a secret may begin there
     b32        enabled;
+    b32        debug;         // to be loaded for debugging, which is no setting
 
     // A delivered plugin's, a connected computer's: null sha for one of
     // the user's own. Its secrets' values stay with the computer, which
@@ -368,6 +377,19 @@ struct PlugSlot {
     i32            stdiolen[2];
     b32            exited;      // the call ended in WASI's proc_exit
     u32            exitcode;    // with this code
+
+    // Debugged
+    i64            limit;       // the call's fuel between waits, were it not
+    b32            overlimit;   // it spent more, as its log says once
+    DbgStep        step;        // its step under way,
+    i64            stepsites[2];  // the sites marked for it, 0 for none
+    DbgPoint       once;        // the line it is to run to
+    b32            starting;    // its instance is to be marked at its first site
+    b32            ended;       // it trapped: it ends as it goes on, and why
+    iz             whylen;
+    u8             why[DBG_WHY];
+    b32            halted;      // it has stopped before
+    b32            toend;       // to be ended, as asked (plugend)
 };
 
 // A record waiting, in the ring.
@@ -450,6 +472,21 @@ struct Plugin {
     LineInfo        src;
     b32             srcread;
     Str             srcsaid;    // why there are none, as its log last said
+    b32             mapped;     // they are a source map's, and which one's:
+    Str             mapurl;     // what the module says of it, in modperm
+    Stat            mapfile;    // the file read, if any
+    b32             srcown;     // some of it are its own code's
+
+    // Loaded for debugging: where its statements begin, in a region of
+    // their own, its breakpoints, and its stop. Its debugging's state is
+    // the engine's, null if it has never been
+    PlugDebug      *dbg;
+    Region         *placeregion;
+    Slice<DbgPlace> places;
+    DbgPoint       *points;     // DBG_BREAKS, and as many to replace them
+    i32             npoints;
+    i64             pointsat;   // dbg->changes that they heed
+    PlugHalt        halt;
 
     // Its instances: the main one (slots[0]), then the workers
     PlugSlot       slots[PLUG_SLOTS];
@@ -1114,6 +1151,7 @@ enum : i32 {
     PF_LIST,
     PF_MKDIR,
     PF_REMOVE,
+    PF_SOURCE,   // no import's: one of its sources, for its breakpoints (plugfollow)
 };
 
 enum : i32 {
@@ -1214,7 +1252,8 @@ static b32 plugisroot(Plugin *p, Str path, b32 win)
 // arena of its own. Answered, the region is the plugin's again; given
 // up, it is the pool's, which lets it go once the worker is done.
 struct PlugFsJob {
-    PlugSlot *s;       // waiting for it, unless it was given up
+    PlugSlot  *s;      // waiting for it, unless it was given up
+    PlugDebug *dbg;    // PF_SOURCE's
     i32       op;
     i32       mode;    // PF_WRITE's
     i64       off;     // PF_READ's
@@ -1312,9 +1351,10 @@ static i32 plugfsdo(FsCall *c, PlugFsJob *j, Arena a)
     if (!fsat(c, j->path, 1)) {
         return PLUG_ETIMEOUT;  // on a file system that stopped responding
     }
+    b32 free = j->op == PF_SOURCE;  // the user's, wherever it is
     Str real = realpathof(os, &a, j->path, win);
-    Str root = realpathof(os, &a, j->root, win);
-    if (!real.data || !root.data || !within(root, real, win)) {
+    Str root = free ? real : realpathof(os, &a, j->root, win);
+    if (!real.data || !root.data || (!free && !within(root, real, win))) {
         return PLUG_EDENIED;
     } else if (!fsat(c, real)) {
         return PLUG_ETIMEOUT;
@@ -1324,6 +1364,7 @@ static i32 plugfsdo(FsCall *c, PlugFsJob *j, Arena a)
 
     Stat st = os_stat(os, a, real);
     switch (j->op) {
+    case PF_SOURCE:
     case PF_READ: {
         if (st.type != STAT_FILE) {
             return st.type==STAT_MISSING ? PLUG_ENOTFOUND : PLUG_ETYPE;
@@ -1426,6 +1467,19 @@ static void plugfsdrop(Os *os, void *own)
     os_release(os, (Region *)own);
 }
 
+// A source read, or not, for the breakpoints to follow (plugfollow).
+static void plugfollowed(PlugFs *fs, FsJob *job, b32 back)
+{
+    if (!back) {
+        return;  // with its region, the pool's
+    }
+    PlugFsJob *j = (PlugFsJob *)job->put.ctx;
+    if (j->result>0 && j->result<DBG_SOURCE) {  // else cut, with lines past that
+        dbgfollowed(j->dbg, j->path, {j->out.data, j->result});
+    }
+    os_release(fs->os, (Region *)job->put.own);
+}
+
 // A file job ended (FsPool's finish), on the engine's thread: back from
 // its worker, its answer to the plugin waiting, with its region; given
 // up (its file system not responding, the pool busy or stopping), the
@@ -1434,7 +1488,13 @@ static void plugfsdone(void *owner, FsJob *job, Arena)
 {
     PlugFs    *fs   = (PlugFs *)owner;
     PlugFsJob *j    = (PlugFsJob *)job->put.ctx;
+    PlugDebug *d    = j->dbg;
     b32        back = !fsabandon(fs->pool, job->put.id);
+    if (d) {
+        d->reads--;
+        plugfollowed(fs, job, back);
+        return;
+    }
     PlugSlot  *s    = j->s;
     PlugWait  *w    = &s->wait;
     if (w->kind!=PW_FILE || w->job!=job->put.id || w->done) {
@@ -1471,6 +1531,47 @@ static void plugwaitgiveup(PlugSlot *s)
     w->out    = {};
 }
 
+// A file job for the pool, in a region of its own with its strings and
+// room for an answer of cap bytes: own is null if there isn't the memory.
+static FsPut plugfsput(PlugFs *fs, i32 op, Str path, Str root, Str data, iz cap)
+{
+    FsPut   put  = {};
+    iz      head = ((iz)sizeof(PlugFsJob) + 15) & ~(iz)15;
+    iz      size = head + path.len + root.len + data.len + cap;
+    Region *r    = os_reserve(fs->os, size + 4096);
+    if (!r || !os_commit(r, size)) {
+        if (r) os_release(fs->os, r);
+        return put;
+    }
+    PlugFsJob *j  = (PlugFsJob *)r->base;
+    u8        *at = (u8 *)r->base + head;
+    *j = {};
+    j->op  = op;
+    j->cap = cap;
+    j->win = HOST_WINDOWS;
+    Str *parts[] = {&j->path, &j->root, &j->data};
+    Str  from[]  = {path, root, data};
+    for (i32 i = 0; i < countof(parts); i++) {
+        copybytes(at, from[i].data, from[i].len);
+        *parts[i] = {at, from[i].len};
+        at += from[i].len;
+    }
+    j->out = {at, 0};
+
+    if (!fs->pool) {
+        fs->pool = fsnew(fs->os, fs->perm, fs->done, fs->type, fs, plugfsdone);
+    }
+    put.id    = ++fs->serial;
+    put.kind  = op;
+    put.run   = plugfsrun;
+    put.ctx   = j;
+    put.paths = {&j->path, 1, 1};
+    put.exact = op == PF_LIST;
+    put.own   = r;
+    put.drop  = plugfsdrop;
+    return put;
+}
+
 // Begin a file job for an import: its path checked, then a region made
 // for the job, with data and room for an answer of cap bytes, and the
 // job put to the pool. Returns what the import returns: SWASHM_YIELDED
@@ -1493,51 +1594,20 @@ static int plugfsbegin(swashm_Call *c, i32 op, Str raw, Str data, iz cap, i64 of
     } else if (!err && !fs) {
         err = PLUG_EFAIL;  // no pool
     }
-    Region *r    = 0;
-    iz      head = ((iz)sizeof(PlugFsJob) + 15) & ~(iz)15;
-    iz      size = head + pp.path.len + pp.root.len + data.len + cap;
+    FsPut put = {};
     if (!err) {
-        r = os_reserve(p->os, size + 4096);
-        if (!r || !os_commit(r, size)) {
-            if (r) os_release(p->os, r);
-            err = PLUG_EFAIL;  // no memory for it
-        }
+        put = plugfsput(fs, op, pp.path, pp.root, data, cap);
+        err = put.own ? 0 : PLUG_EFAIL;  // no memory for it
     }
     if (err) {
         c->slots[0] = (u32)err;
         return SWASHM_OK;
     }
-
-    PlugFsJob *j  = (PlugFsJob *)r->base;
-    u8        *at = (u8 *)r->base + head;
-    *j = {};
+    PlugFsJob *j = (PlugFsJob *)put.ctx;
+    Region    *r = (Region *)put.own;
     j->s    = s;
-    j->op   = op;
     j->mode = mode;
     j->off  = off;
-    j->cap  = cap;
-    j->win  = HOST_WINDOWS;
-    Str *parts[] = {&j->path, &j->root, &j->data};
-    Str  from[]  = {pp.path, pp.root, data};
-    for (i32 i = 0; i < countof(parts); i++) {
-        copybytes(at, from[i].data, from[i].len);
-        *parts[i] = {at, from[i].len};
-        at += from[i].len;
-    }
-    j->out = {at, 0};
-
-    if (!fs->pool) {
-        fs->pool = fsnew(fs->os, fs->perm, fs->done, fs->type, fs, plugfsdone);
-    }
-    FsPut put = {};
-    put.id    = ++fs->serial;
-    put.kind  = op;
-    put.run   = plugfsrun;
-    put.ctx   = j;
-    put.paths = {&j->path, 1, 1};
-    put.exact = op == PF_LIST;
-    put.own   = r;
-    put.drop  = plugfsdrop;
 
     // The wait first: a job may run inline, answered before fsput returns
     PlugWait *w = &s->wait;
@@ -2811,6 +2881,8 @@ static i32 plugagentfetch(PlugSlot *s, Arena scratch, Str url, Str headers, b32 
 // The user is asked about the call's request for the agent: its time
 // stops, as do its handles', until the answer (plugunpause), when their
 // deadlines move on by the time it was asked.
+static PlugHalt *plugheld(Plugin *p);
+
 static void plugpause(PlugSlot *s, i64 now)
 {
     if (!s->paused) {
@@ -2824,7 +2896,9 @@ static void plugunpause(PlugSlot *s, i64 now)
     if (!s->paused) {
         return;
     }
-    i64 d = now>s->pausedat ? now - s->pausedat : 0;
+    PlugHalt *h = plugheld(s->p);
+    i64       t = h && h->at<now ? h->at : now;  // the rest is the stop's
+    i64       d = t>s->pausedat ? t - s->pausedat : 0;
     s->paused   = 0;
     s->deadline = s->deadline ? s->deadline + d : 0;
     for (i32 k = 0; k < PLUG_HANDLES; k++) {
@@ -3582,15 +3656,30 @@ static iz plugsize(Plugin *p)
     return n;  // the GC heap apart, in its own reservation (plugcage)
 }
 
+// Its build came, went or got ready, which a window debugging shows.
+static void plugnews(Plugin *p)
+{
+    if (p->dbg) {
+        p->dbg->loads++;
+        p->dbg->serial++;
+    }
+}
+
 static void plugfail(Plugin *p, Str problem)
 {
     p->state   = PLUGIN_FAILED;
     p->problem = clone(&p->perm, problem);
     pluglog(p, PLOG_HOST, problem);
+    plugnews(p);
 }
 
 // Release the module, and its instance with it.
 static void plugdrop(Plugin *p);
+
+// Loaded for debugging: where it may stop, and its breakpoints' sources
+// to be read.
+static void plugplaces(Plugin *p, Arena scratch);
+static void plugfollow(Plugin *p, Arena scratch);
 
 // The manifest's tool_calls: the tools judged, or every one without;
 // its records: the kinds of record it takes, or the durable ones
@@ -3694,16 +3783,20 @@ static b32 plugload(Plugin *p, Arena scratch)
         return 0;
     }
 
-    // Loading takes at most PERM_PER_BYTE a byte, and its scratch at
-    // most SCRATCH_PER_BYTE a byte of the largest function, or a little
-    // more where its stack is very deep, both committed: the scratch
-    // goes after, and what is left of the rest
-    LineCode code = linewalk(rd.data);
-    iz len  = rd.data.len;
-    iz most = code.ok ? code.largest : len;
-    iz perm = len*SWASHM_LOAD_PERM_PER_BYTE + SWASHM_LOAD_PERM_FIXED + (64<<10) +
-              code.count*(iz)sizeof(LineFunc);
-    iz work = most*SWASHM_LOAD_SCRATCH_PER_BYTE + SWASHM_LOAD_SCRATCH_FIXED + (256<<10);
+    // Loading takes at most PERM_PER_BYTE a byte, less for custom
+    // sections, as debug info is, and its scratch at most SCRATCH_PER_BYTE
+    // a byte of the largest function, or a little more where its stack is
+    // very deep, both committed: the scratch goes after, and what is left
+    // of the rest
+    b32      debug = p->conf.debug;
+    LineCode code  = linewalk(rd.data);
+    iz rate = debug ? SWASHM_LOAD_PERM_PER_BYTE_DEBUG : SWASHM_LOAD_PERM_PER_BYTE;
+    iz each = debug ? SWASHM_LOAD_SCRATCH_PER_BYTE_DEBUG : SWASHM_LOAD_SCRATCH_PER_BYTE;
+    iz rest = code.ok ? code.custom : 0;
+    iz most = code.ok ? code.largest : rd.data.len;
+    iz perm = (rd.data.len - rest)*rate + rest*SWASHM_LOAD_PERM_PER_CUSTOM_BYTE +
+              SWASHM_LOAD_PERM_FIXED + (64<<10) + code.count*(iz)sizeof(LineFunc);
+    iz work = most*each + SWASHM_LOAD_SCRATCH_FIXED + (256<<10);
     Region *r = os_reserve(p->os, perm + 4096);
     Region *w = os_reserve(p->os, work + 4096);
     if (!r || !w || !os_commit(r, perm) || !os_commit(w, work)) {
@@ -3715,6 +3808,7 @@ static b32 plugload(Plugin *p, Arena scratch)
     swashm_Arena      pa = {r->base, r->base + perm};
     swashm_Arena      wa = {w->base, w->base + work};
     swashm_LoadConfig lc = {0, SWASHM_LOAD_NAMES | SWASHM_LOAD_CUSTOM};
+    lc.flags |= debug ? SWASHM_LOAD_DEBUG : 0;
     swashm_Load       ld = swashm_load(&pa, wa, {rd.data.data, rd.data.len}, &lc);
     os_release(p->os, w);
     if (!ld.module) {
@@ -3851,6 +3945,11 @@ static b32 plugload(Plugin *p, Arena scratch)
     p->modperm = {};
     p->state = PLUGIN_ON;
     p->eager = 1;
+    if (debug) {
+        plugplaces(p, scratch);
+        plugfollow(p, scratch);
+    }
+    plugnews(p);
     return 1;
 }
 
@@ -3997,6 +4096,7 @@ static swashm_Config plugconfig(Plugin *p, PlugInst *in)
 }
 
 static void plugwaitgiveup(PlugSlot *s);
+static void plugunhalt(Plugin *p, i64 now);
 
 // The instance let go, and the call in it with its wait, and the work
 // region with it.
@@ -4011,6 +4111,15 @@ static void plugdiscard(PlugSlot *s)
     s->deadline = 0;
     s->cancel   = 0;
     s->late     = 0;
+    if (p->halt.slot == s) {
+        plugunhalt(p, os_ticks(p->os));
+    }
+    s->step     = {};
+    s->once     = {};
+    s->starting = 0;
+    s->ended    = 0;
+    s->toend    = 0;
+    s->stepsites[0] = s->stepsites[1] = 0;
     PlugInst *in = s->inst;
     if (in) {
         if (in->store) {
@@ -4048,6 +4157,13 @@ static void plugdrop(Plugin *p)
     if (p->lineregion) {
         os_release(p->os, p->lineregion);
     }
+    if (p->placeregion) {
+        os_release(p->os, p->placeregion);
+    }
+    p->placeregion = 0;
+    p->places     = {};
+    p->npoints    = 0;
+    p->pointsat   = 0;
     p->modregion  = 0;
     p->modperm    = {};
     p->code       = {};
@@ -4056,6 +4172,10 @@ static void plugdrop(Plugin *p)
     p->src        = {};
     p->srcread    = 0;
     p->srcsaid    = {};
+    p->mapped     = 0;
+    p->mapurl     = {};
+    p->mapfile    = {};
+    p->srcown     = 0;
     p->module     = 0;
     p->abi        = 0;
     p->nimports   = 0;
@@ -4149,12 +4269,12 @@ struct PlugRun {
     Str why;
 };
 
-// The file of a module's source map, and its size: the one beside it
-// that it names by a URL, whatever folder the URL has, else the one with
-// the module's own name and ".map".
+// The file of a module's source map: the one beside it that it names by
+// a URL, whatever folder the URL has, else the one with the module's own
+// name and ".map".
 struct PlugMap {
-    Str path;  // null if there is none
-    i64 size;
+    Str  path;  // null if there is none
+    Stat file;
 };
 
 static PlugMap plugmap(Os *os, Arena *a, Str module, Str url)
@@ -4166,10 +4286,15 @@ static PlugMap plugmap(Os *os, Arena *a, Str module, Str url)
         if (names[i].len && !devicepath(path, HOST_WINDOWS)) {
             Stat st = os_stat(os, *a, path);
             r.path = st.type==STAT_FILE ? path : Str{};
-            r.size = st.size;
+            r.file = st.type==STAT_FILE ? st : Stat{};
         }
     }
     return r;
+}
+
+static b32 samefile(Stat a, Stat b)  // as it was, by its stamp
+{
+    return a.type==b.type && a.size==b.size && a.mtime==b.mtime;
 }
 
 // The source lines of its code, or why there are none (LineInfo.err), by
@@ -4196,28 +4321,30 @@ static LineInfo *pluglines(Plugin *p, Arena scratch)
     PlugMap map  = {};
     b32     data = !in.line.len && startswith(in.url, "data:");
     if (data) {
-        map.size = in.url.len;
+        map.file.size = in.url.len;
     } else if (!in.line.len) {
         map = plugmap(p->os, &scratch, p->conf.path, in.url);
+        p->mapped  = 1;
+        p->mapurl  = in.url;
+        p->mapfile = map.file;
         if (!map.path.len) {
             p->srcread = 0;  // one put there later is found at the next failure
             p->src     = lineinfo(0, {}, &in);
             p->src.err = in.url.len ? Str("its source map isn't beside it") : p->src.err;
             return &p->src;
         }
-        Stat now = os_stat(p->os, scratch, p->conf.path);
-        if (now.type!=p->file.type || now.size!=p->file.size || now.mtime!=p->file.mtime) {
+        if (!samefile(os_stat(p->os, scratch, p->conf.path), p->file)) {
             p->src.err = "its module's file has changed since it was loaded, "
                          "and so may have its source map";
             return &p->src;
         }
     }
-    if (map.size > LINE_MAPMAX) {
+    if (map.file.size > LINE_MAPMAX) {
         p->src.err = "its source map is too large";
         return &p->src;
     }
 
-    LineSize need = linesize(in.line.len, (iz)map.size);
+    LineSize need = linesize(in.line.len, (iz)map.file.size);
     Region  *r    = os_reserve(p->os, need.perm);
     Region  *w    = os_reserve(p->os, need.scratch);
     if (!r || !w) {
@@ -4228,7 +4355,7 @@ static LineInfo *pluglines(Plugin *p, Arena scratch)
         if (data) {
             in.map = linemapdata(&work, in.url);
         } else if (map.path.len) {
-            in.map = os_read(p->os, &work, map.path, (iz)map.size).data;
+            in.map = os_read(p->os, &work, map.path, (iz)map.file.size).data;
         }
         p->src = lineinfo(&perm, work, &in);
         if (!in.line.len && !in.map.len) {
@@ -4243,6 +4370,9 @@ static LineInfo *pluglines(Plugin *p, Arena scratch)
         r = 0;
     }
     p->lineregion = r;
+    for (iz i = 0; i<p->src.rows.len && !p->srcown; i++) {
+        p->srcown = dbgown(&p->src, &p->src.rows[i]);
+    }
     return &p->src;
 }
 
@@ -4299,6 +4429,490 @@ static void plugtrace(PlugSlot *s, Arena scratch)
     }
 }
 
+
+// Debugging
+//
+// A module loaded for debugging has a site at each of its instructions,
+// where a call of its may stop. An instance has its sites marked where
+// its own statements begin, for steps, and at its breakpoints
+// (plugmark), and its exec calls plughook as it comes to one. Where that
+// stops it, the call suspends as at an import that waits, and p->halt
+// has the stop until it goes on (pluggo).
+
+// Whether its calls are debugged now: they stop, and have no limits.
+static b32 plugdebugged(Plugin *p)
+{
+    return p->conf.debug && p->dbg && p->dbg->on;
+}
+
+// The stop that holds p, or null: its own or, as it may stop too, that of
+// the build to replace it, or of the one it is to replace.
+static PlugHalt *plugheld(Plugin *p)
+{
+    Plugin *by = p->halt.slot ? p
+               : p->conf.debug && p->succ && p->succ->halt.slot ? p->succ
+               : p->conf.debug && p->logto && p->logto->halt.slot ? p->logto : 0;
+    return by ? &by->halt : 0;
+}
+
+// Whether it waits, to begin, for its breakpoints' sources (plugfollow).
+static b32 plugreading(Plugin *p)
+{
+    return plugdebugged(p) && p->dbg->reads>0;
+}
+
+// Whether a tool call waiting may begin: debugged, one at a time, so that
+// no other runs amid a step; and none once a build that is to replace it
+// is ready, if either is for debugging, as that one waits for them all.
+static b32 plugmaygive(Plugin *p)
+{
+    Plugin *s = p->succ;
+    if (s && (s->conf.debug || p->conf.debug) && s->state==PLUGIN_ON && s->slots[0].ready) {
+        return 0;
+    }
+    b32 r = 1;
+    for (i32 i = 1; i<PLUG_SLOTS && plugdebugged(p); i++) {
+        r &= !p->slots[i].job && p->slots[i].phase==PH_NONE;
+    }
+    return r;
+}
+
+static void plugplaces(Plugin *p, Arena scratch)
+{
+    LineInfo *src = pluglines(p, scratch);
+    if (p->dbg) {
+        p->dbg->map = p->mapfile;
+    }
+    if (src->err.len) {
+        return;
+    }
+    iz      most = dbgmost(src, dbgbytes(p->module));
+    DbgSize need = dbgsize(most);
+    Region *r    = os_reserve(p->os, need.perm);
+    Region *w    = os_reserve(p->os, need.scratch);
+    if (r && w) {
+        Arena perm = newarena(r);
+        p->places = dbgplaces(&perm, newarena(w), src, p->module, most);
+    }
+    if (w) {
+        os_release(p->os, w);
+    }
+    p->placeregion = r;
+}
+
+// Look for the lines of a plugin's breakpoints, which an edit may have
+// moved. Of one delivered, the files are on the computer that did so,
+// whose window looks for them.
+static void plugfollow(Plugin *p, Arena scratch)
+{
+    PlugDebug *d = p->dbg;
+    for (iz i = 0; d && p->fs && !p->conf.sha.len && i<d->breaks.len; i++) {
+        Str file = d->breaks[i].file;
+        b32 seen = !file.len;
+        for (iz k = 0; k<i && !seen; k++) {
+            seen = d->breaks[k].file == file;
+        }
+        FsPut put = seen ? FsPut{} : plugfsput(p->fs, PF_SOURCE, file, {}, {}, DBG_SOURCE);
+        if (!put.own) {
+            continue;
+        }
+        ((PlugFsJob *)put.ctx)->dbg = d;
+        d->reads++;
+        d->readby = os_ticks(p->os) + DBG_WAIT;
+        Str why = {};
+        if (!fsput(p->fs->pool, &put, &why, scratch)) {
+            d->reads--;
+            os_release(p->os, (Region *)put.own);
+        }
+    }
+}
+
+// Mark the sites where a step may stop or learn that its frame is gone
+// that are no places, or unmark them.
+static void plugstepmark(PlugSlot *s, b32 on)
+{
+    for (i32 i = 0; i < countof(s->stepsites); i++) {
+        i64 at = s->stepsites[i];
+        if (at && s->inst->inst && !dbgplaceat(s->p->places, at)) {
+            swashm_debugmark(s->inst->inst, (iz)at, on ? (i32)SWASHM_MARK_STMT : 0);
+        }
+    }
+}
+
+// Mark an instance's sites, for its breakpoints, the line its call is to
+// run to, and steps.
+static void plugmark(PlugSlot *s)
+{
+    Plugin *p = s->p;
+    if (!s->inst || !s->inst->inst) {
+        return;
+    }
+    for (iz i = 0; i < p->places.len; i++) {
+        DbgPlace *l = &p->places[i];
+        i32       m = 0;
+        for (i32 k = 0; k<p->npoints && l->flags&PLACE_BREAK; k++) {
+            DbgPoint *b = &p->points[k];
+            m |= !b->off && b->line==l->line && b->file==l->file ? (i32)MARK_POINT : 0;
+        }
+        b32 once = l->flags&PLACE_BREAK && s->once.line==l->line && s->once.file==l->file;
+        m |= once ? (i32)MARK_ONCE : 0;
+        m |= m ? (i32)SWASHM_MARK_BREAK : 0;
+        swashm_debugmark(s->inst->inst, l->at, m | SWASHM_MARK_STMT);
+    }
+}
+
+// Its breakpoints as they are now, found in this build's lines. One
+// already here stays where it is while another build loads to replace
+// this one, whose source it follows.
+static void plugpoints(Plugin *p)
+{
+    PlugDebug *d = p->dbg;
+    if (!p->conf.debug || !d || p->pointsat==d->changes) {
+        return;
+    } else if (!p->points) {
+        p->points = alloc<DbgPoint>(&p->perm, 2*(iz)DBG_BREAKS);
+    }
+    DbgPoint *had = p->points + (iz)DBG_BREAKS;
+    i32       n   = p->npoints;
+    copybytes(had, p->points, n*(iz)sizeof(DbgPoint));
+    p->npoints  = 0;
+    p->pointsat = d->changes;
+    for (iz i = 0; i<d->breaks.len && i<DBG_BREAKS; i++) {
+        DbgBreak *b = &d->breaks[i];
+        i32       k = p->succ ? 0 : n;
+        for (; k<n && had[k].id!=b->id; k++) {}
+        DbgPoint r = k<n ? had[k] : DbgPoint{};
+        if (k == n) {
+            r.id   = b->id;
+            r.file = linesource(&p->src, b->source);
+            r.line = r.file<0 ? 0 : dbgsettle(&p->src, p->places, r.file, b->line, b->text);
+        }
+        r.off = b->off;
+        p->points[p->npoints++] = r;
+    }
+    for (i32 i = 0; i < PLUG_SLOTS; i++) {
+        plugmark(&p->slots[i]);
+    }
+}
+
+// A slot's step is over, and so is its run to a line.
+static void plugstepend(PlugSlot *s)
+{
+    if (s->step.how) {
+        plugstepmark(s, 0);
+        swashm_debugstep(s->inst->exec, SWASHM_STEP_NONE, 0);
+        s->step = {};
+        s->stepsites[0] = s->stepsites[1] = 0;
+    }
+    if (s->once.line) {
+        s->once = {};
+        plugmark(s);
+    }
+}
+
+// A slot's call stops for the user, its frames kept. The steps under way
+// are over, those of calls it holds too.
+static void plughalt(PlugSlot *s, i32 kind)
+{
+    Plugin    *p = s->p;
+    PlugDebug *d = p->dbg;
+    PlugHalt  *h = &p->halt;
+    if (!h->frames) {
+        h->frames = alloc<swashm_DebugFrame>(&p->perm, DBG_FRAMES);
+    }
+    h->slot    = s;
+    h->kind    = kind;
+    h->number  = ++d->stops;
+    h->at      = os_ticks(p->os);
+    h->again   = s->halted;
+    s->halted  = 1;
+    h->depth   = swashm_debugframes(s->inst->exec, h->frames, DBG_FRAMES);
+    h->nframes = h->depth<DBG_FRAMES ? h->depth : (iz)DBG_FRAMES;
+    d->stopnext = d->entry = 0;
+    d->serial++;
+    for (Plugin *q = p->logto ? p->logto : p; q; q = q->succ) {
+        for (i32 i = 0; i < PLUG_SLOTS; i++) {
+            plugstepend(&q->slots[i]);
+        }
+    }
+}
+
+// The stop is over. The time it took is none of the HTTP requests' of
+// the calls it held, but of one paused as the user is asked, which all
+// of it is (plugunpause).
+static void plugunhalt(Plugin *p, i64 now)
+{
+    i64 d = now>p->halt.at ? now - p->halt.at : 0;
+    p->halt.slot = 0;
+    p->dbg->serial++;
+    for (Plugin *q = p->logto ? p->logto : p; q; q = q->succ) {
+        for (i32 i = 0; i<PLUG_SLOTS && (q==p || q->conf.debug); i++) {
+            PlugSlot *s = &q->slots[i];
+            for (i32 k = 0; k<PLUG_HANDLES && !s->paused; k++) {
+                PlugHttp *t = &s->http[k];
+                t->deadline = t->id && t->deadline ? t->deadline + d : t->deadline;
+            }
+        }
+    }
+}
+
+// The call that stopped as it trapped has ended, and why, which it ends
+// with as it goes on.
+static void plugended(PlugSlot *s, Str why)
+{
+    why = utf8head(why, DBG_WHY);
+    copybytes(s->why, why.data, why.len);
+    s->whylen = why.len;
+    s->ended  = 1;
+}
+
+// The nearest frame, from one out, of a function of the plugin's own, or
+// -1.
+static iz plugownframe(Plugin *p, swashm_DebugFrame *f, iz n, iz i)
+{
+    for (; i<n && !dbgmine(&p->src, p->places, f[i].frame.offset); i++) {}
+    return i<n ? i : -1;
+}
+
+// The frame of a function at a depth, amid the line of an offset in it.
+static DbgLine plugamid(Plugin *p, swashm_DebugFrame *f, iz depth, i64 at)
+{
+    LineRow *l = dbgwhere(&p->src, (iz)at);
+    DbgLine  r = {};
+    r.depth = depth;
+    r.func  = f->frame.funcidx;
+    r.file  = l ? l->file : -1;
+    r.line  = l ? l->line : 0;
+    r.at    = at;
+    return r;
+}
+
+// A step (SWASHM_STEP_*) in the first of these frames, one of the plugin's
+// own at a depth, from the line of an offset in it. Returns how it goes
+// on (dbgmove).
+static i32 plugstepin(PlugSlot *s, i32 how, b32 rest, swashm_DebugFrame *f, iz n, iz depth, i64 at)
+{
+    Plugin *p = s->p;
+    iz      c = plugownframe(p, f, n, 1);
+    s->step = {};
+    s->step.how  = how;
+    s->step.rest = rest;
+    s->step.in   = plugamid(p, f, depth, at);
+    s->step.up   = c<0 ? DbgLine{} : plugamid(p, f+c, depth-c, f[c].frame.offset);
+    s->stepsites[0] = swashm_debugfunc(p->module, s->step.in.func).start;
+    s->stepsites[1] = c<0 ? 0 : dbgafter(&p->src, p->module, s->step.up.at);
+    plugstepmark(s, 1);
+    return how==SWASHM_STEP_OUT ? (i32)SWASHM_STEP_OVER : how;
+}
+
+// A step that is back in a caller, at a site, goes on in that, from the
+// line of its call. Returns how, as plugstepin.
+static i32 plugstepup(PlugSlot *s, i32 how, iz depth, i64 at)
+{
+    swashm_DebugFrame *f  = s->p->halt.frames;  // no call's, as none is stopped
+    iz                 n  = swashm_debugframes(s->inst->exec, f, DBG_FRAMES);
+    DbgLine            up = s->step.up;
+    i64 from = depth==up.depth && f->frame.funcidx==up.func ? up.at : at;
+    plugstepmark(s, 0);
+    return plugstepin(s, how, s->step.rest, f, n<DBG_FRAMES ? n : (iz)DBG_FRAMES, depth, from);
+}
+
+// What a step does as it comes back to a caller where no line begins, as
+// dbgmove: it stops in the middle of the call's line, or if the call was
+// the last of that goes on from it, to the next.
+static i32 plugstepback(PlugSlot *s, iz depth, i64 at)
+{
+    LineRow *now = dbgwhere(&s->p->src, (iz)at);
+    if (now && now->line==s->step.up.line && now->file==s->step.up.file) {
+        return SWASHM_STEP_NONE;
+    }
+    i32 how = s->step.how;
+    return plugstepup(s, how==SWASHM_STEP_OUT ? (i32)SWASHM_STEP_OVER : how, depth, at);
+}
+
+// What a slot's exec calls as it comes to a marked site, or as its call
+// fails: whether the call stops there for the user.
+static int plughook(void *ctx, swashm_DebugEvent *e)
+{
+    PlugSlot *s = (PlugSlot *)ctx;
+    Plugin   *p = s->p;
+    if (!plugdebugged(p) || s->cancel || s->phase==PH_FINI) {
+        return SWASHM_DEBUG_CONTINUE;
+    } else if (e->event==SWASHM_EV_FAULT || (e->event==SWASHM_EV_THROW && !e->caught)) {
+        if (!s->exited) {
+            plughalt(s, HALT_TRAP);  // its frames, as they go now (plugended)
+        }
+        return SWASHM_DEBUG_CONTINUE;
+    } else if (!e->suspendable) {
+        return SWASHM_DEBUG_CONTINUE;  // no site
+    }
+    swashm_DebugFrame f     = {};
+    iz                depth = swashm_debugframes(e->exec, &f, 1);
+    iz                at    = f.frame.offset;
+    i32               marks = e->marks;
+    if (s->starting) {
+        s->starting   = 0;
+        s->inst->inst = f.frame.instance;
+        plugmark(s);
+        marks = swashm_debugmark(s->inst->inst, at, -1);
+    }
+    if (s->step.rest && depth<=s->step.up.depth) {
+        plugstepup(s, s->step.how, depth, at);
+    }
+    DbgPlace *place = dbgplaceat(p->places, at);
+    b32       more  = dbgmore(&s->step, depth, f.frame.funcidx, place);
+    i32       kind  = more             ? HALT_NONE
+                    : marks&MARK_POINT ? HALT_BREAK
+                    : marks&MARK_ONCE  ? HALT_LINE : HALT_NONE;
+    if (!kind && s->step.how) {
+        b32 first = at == swashm_debugfunc(p->module, f.frame.funcidx).start;
+        i32 how   = dbgmove(&s->step, depth, f.frame.funcidx, place, more, first);
+        how = how || place ? how : plugstepback(s, depth, at);
+        swashm_debugstep(e->exec, how, SWASHM_MARK_STMT);
+        kind = how               ? HALT_NONE
+             : !p->dbg->stopnext ? HALT_STEP
+             : p->dbg->entry     ? HALT_ENTRY : HALT_PAUSE;
+    }
+    if (!kind) {
+        return SWASHM_DEBUG_CONTINUE;
+    }
+    plughalt(s, kind);
+    return SWASHM_DEBUG_SUSPEND;
+}
+
+// Whether the call about to begin is to stop at its first line.
+static void plugstopnext(PlugSlot *s)
+{
+    if (plugdebugged(s->p) && s->p->dbg->stopnext) {
+        s->step.how = SWASHM_STEP_INTO;  // from no frame
+        swashm_debugstep(s->inst->exec, SWASHM_STEP_INTO, SWASHM_MARK_STMT);
+    }
+}
+
+// Begin a step (SWASHM_STEP_*) of the call stopped in a slot: from the
+// nearest frame of the plugin's own, else into the first it comes to.
+// With rest it only goes on, past what is left of the lines it is amid.
+static void plugstepbegin(PlugSlot *s, Arena scratch, i32 how, b32 rest = 0)
+{
+    Plugin            *p = s->p;
+    swashm_Exec       *x = s->inst->exec;
+    iz                 n = swashm_debugframes(x, 0, 0);
+    swashm_DebugFrame *f = alloc<swashm_DebugFrame>(&scratch, n);
+    swashm_debugframes(x, f, n);
+    iz  b  = plugownframe(p, f, n, 0);
+    i32 on = rest ? (i32)SWASHM_STEP_NONE : SWASHM_STEP_INTO;
+    s->step = {};
+    if (b >= 0) {
+        on = plugstepin(s, how, rest, f+b, n-b, n-b, f[b].frame.offset);
+    } else {
+        s->step.how = on;
+    }
+    swashm_debugstep(x, on, SWASHM_MARK_STMT);
+}
+
+enum : i32 {   // how a call stopped goes on (pluggo)
+    GO_ON,
+    GO_OVER,
+    GO_INTO,
+    GO_OUT,
+    GO_LINE,   // to a line
+    GO_END,    // to its end, at once
+};
+
+// Go on from p's stop. A call that trapped only ends, however it goes on.
+static void pluggo(Plugin *p, Arena scratch, i32 how, i32 file = 0, i32 line = 0)
+{
+    PlugSlot *s    = p->halt.slot;
+    b32       rest = how==GO_ON || how==GO_LINE;
+    if (how == GO_END) {
+        s->toend = 1;
+    } else if (p->halt.kind != HALT_TRAP) {
+        if (how == GO_LINE) {
+            s->once.file = file;
+            s->once.line = line;
+            plugmark(s);
+        }
+        plugstepbegin(s, scratch, how==GO_OVER ? SWASHM_STEP_OVER
+                                : how==GO_INTO ? SWASHM_STEP_INTO : SWASHM_STEP_OUT, rest);
+    }
+    plugunhalt(p, os_ticks(p->os));
+}
+
+// Stop its call where it is, a tool's first, else the next as it begins.
+static void plugstop(Plugin *p)
+{
+    for (i32 i = PLUG_SLOTS-1; i >= 0; i--) {
+        PlugSlot *s = &p->slots[i];
+        if (p->conf.debug && s->inst && s->phase!=PH_NONE && !s->cancel && !s->ended) {
+            plughalt(s, HALT_PAUSE);
+            return;
+        }
+    }
+    p->dbg->stopnext = 1;
+    p->dbg->serial++;
+}
+
+// A slot's call's time, as its phase has it.
+static i64 plugcalltime(PlugSlot *s)
+{
+    PlugConf *c = &s->p->conf;
+    switch (s->phase) {
+    case PH_START:
+    case PH_INITIALIZE:
+    case PH_INIT:       return c->timeout * PLUG_INITTIMES;
+    case PH_JOB:        return s->jobkind==PJ_TOOL ? c->tooltimeout : c->timeout;
+    }
+    return c->timeout;
+}
+
+// p is to be debugged no more: what stopped goes on, and each call,
+// running or waiting, has its limits from now.
+static void plugundebug(Plugin *p, i64 now)
+{
+    p->dbg->on       = 0;
+    p->dbg->stopnext = p->dbg->entry = 0;
+    p->dbg->serial++;
+    for (Plugin *q = p; q; q = q->succ) {
+        if (q->halt.slot) {
+            plugunhalt(q, now);
+        }
+        for (i32 i = 0; i<PLUG_SLOTS && q->conf.debug; i++) {
+            PlugSlot *s = &q->slots[i];
+            plugstepend(s);
+            if (s->inst && s->phase!=PH_NONE && s->limit && !s->cancel) {
+                s->callbudget = s->budget = s->limit;
+                s->spent      = 0;
+                s->deadline   = now + plugcalltime(s);
+            }
+            s->limit = 0;
+            if (s->job) {
+                b32 tool = s->job->kind == PJ_TOOL;  // which may not have begun
+                s->job->deadline = now + (tool ? q->conf.tooltimeout : q->conf.timeout);
+            }
+        }
+        for (PlugJob *j = q->head; j && q->conf.debug; j = j->next) {
+            j->deadline = now + q->conf.timeout;
+        }
+        for (PlugJob *j = q->thead; j && q->conf.debug; j = j->next) {
+            j->deadline = now + q->conf.tooltimeout;
+        }
+    }
+}
+
+// p is to be debugged again, having not been for a while: its calls that
+// got limits meanwhile have none.
+static void plugredebug(Plugin *p)
+{
+    for (i32 i = 0; i<PLUG_SLOTS && p->conf.debug; i++) {
+        PlugSlot *s = &p->slots[i];
+        if (s->inst && s->phase!=PH_NONE && !s->limit && !s->cancel) {
+            s->limit      = s->callbudget;
+            s->callbudget = s->budget = PLUG_NOLIMIT;
+            s->deadline   = 0;
+        }
+    }
+}
+
 static PlugRun plugafter(PlugSlot *s, Arena *a, swashm_Result r, i64 given)
 {
     PlugRun out  = {};
@@ -4306,12 +4920,22 @@ static PlugRun plugafter(PlugSlot *s, Arena *a, swashm_Result r, i64 given)
     s->spent    += used;
     s->callfuel += used;
     s->need      = r.need;
+    if (s->limit && s->spent>s->limit && !s->overlimit && !s->cancel) {
+        s->overlimit = 1;
+        Buf b(a, 128);
+        print(&b, "a call spent more than its fuel (");
+        printmfuel(&b, s->limit);
+        print(&b, "), and goes on, since it is being debugged");
+        pluglog(s->p, PLOG_HOST, finish(&b));
+    }
     if (r.status == SWASHM_OK) {
         plugstdioflush(s);
         out.status = 1;
         return out;
     } else if (r.status==SWASHM_YIELDED && r.resumable && s->phase!=PH_FINI) {
         return out;  // it waits: resumed when its wait is over
+    } else if (r.status==SWASHM_DEBUGSTOP && r.resumable) {
+        return out;  // it stopped for the user (plughook)
     } else if (r.status==SWASHM_OUTOFFUEL && r.resumable) {
         i64 left = s->budget - s->spent;
         if (left>0 && left>=r.need) {
@@ -4374,10 +4998,20 @@ static b32 plughas(PlugSlot *s, Str name)
 }
 
 // A call's state as it begins: budget its fuel between waits, and
-// deadline its time, 0 for none.
+// deadline its time, 0 for none. Debugged, it has neither limit, but as
+// its instance goes.
 static void plugbegin(PlugSlot *s, i64 budget, i64 deadline)
 {
     plughttpend(s);  // a call's handles end with it
+    plugstepend(s);  // and its step
+    s->limit     = 0;
+    s->overlimit = 0;
+    s->halted    = 0;
+    if (plugdebugged(s->p) && s->phase!=PH_FINI) {
+        s->limit = budget;
+        budget   = PLUG_NOLIMIT;
+        deadline = 0;
+    }
     s->budget     = budget;
     s->callbudget = budget;
     s->spent      = 0;
@@ -4397,6 +5031,7 @@ static PlugRun plugcall(PlugSlot *s, Arena *a, Str name, b32 arg, i64 budget, i6
 {
     swashm_Extern f = swashm_export(s->inst->inst, {name.data, name.len});
     plugbegin(s, budget, deadline);
+    plugstopnext(s);
     swashm_Val v = {SWASHM_I32, {}};
     v.as.i32 = (i32)s->input.len;
     i64 given = plugfuel(s, 0);
@@ -4625,6 +5260,9 @@ static void plugcancel(PlugSlot *s, Str why)
     }
     pluglog(s->p, PLOG_HOST, why);
     s->cancel = 1;
+    if (s->p->halt.slot == s) {
+        plugunhalt(s->p, os_ticks(s->p->os));
+    }
     if (s->wait.kind && !s->wait.done) {
         plugwaitgiveup(s);
         plugwaitdone(s, PLUG_ECANCELED);
@@ -4792,7 +5430,7 @@ static i64 plugcalldue(PlugSlot *s)
 {
     if (s->phase == PH_NONE) {
         return -1;
-    } else if (!s->wait.kind || s->wait.done) {
+    } else if (!s->wait.kind || s->wait.done || s->toend) {
         return 0;
     } else if (s->wait.kind==PW_AGENT && !((PlugAgent *)s->wait.region->base)->taken) {
         return 0;  // for the engine to serve (plugagentnext)
@@ -4813,13 +5451,14 @@ static i64 plugcalldue(PlugSlot *s)
 // queued, and an idle worker's time to go; else -1.
 static i64 plugdue(Plugin *p)
 {
+    b32 timed = !plugdebugged(p);  // its jobs' deadlines count
     if (p->state == PLUGIN_FETCHING) {
         i64 due = -1;
-        for (PlugJob *j = p->head; j; j = j->next) {
-            due = j->deadline ? plugsooner(due, j->deadline) : due;
+        for (PlugJob *j = p->head; j && timed; j = j->next) {
+            due = plugsooner(due, j->deadline);
         }
-        for (PlugJob *j = p->thead; j; j = j->next) {
-            due = j->deadline ? plugsooner(due, j->deadline) : due;
+        for (PlugJob *j = p->thead; j && timed; j = j->next) {
+            due = plugsooner(due, j->deadline);
         }
         return due;
     } else if (p->state != PLUGIN_ON) {
@@ -4829,17 +5468,24 @@ static i64 plugdue(Plugin *p)
         }
         return any ? 0 : -1;  // all to end at once
     }
+    if (plugheld(p)) {
+        return -1;  // until it goes on
+    }
     PlugSlot *m   = &p->slots[0];
     i64       due = plugcalldue(m);
     if (!due) {
         return 0;
     } else if (m->phase==PH_NONE && (!m->inst || m->ready) &&
                (p->eager || p->head || plugrecnext(p))) {
-        return 0;
+        if (m->inst || !plugreading(p)) {
+            return 0;
+        }
+        due = p->dbg->readby;  // the workers need not wait for that
     }
-    for (PlugJob *j = p->head; j; j = j->next) {
+    for (PlugJob *j = p->head; j && timed; j = j->next) {
         due = plugsooner(due, j->deadline);
     }
+    b32 give = p->thead && plugmaygive(p);
 
     for (i32 i = 1; i < PLUG_SLOTS; i++) {
         PlugSlot *w = &p->slots[i];
@@ -4847,18 +5493,18 @@ static i64 plugdue(Plugin *p)
         if (!d) {
             return 0;
         } else if (w->phase == PH_NONE) {
-            if (w->job || p->thead) {
+            if (w->job || give) {
                 return 0;  // a call to begin, or an instance to make for it
             } else if (w->ready) {
                 due = plugsooner(due, w->idle + PLUG_IDLE);
             }
         }
         due = plugsooner(due, d);
-        if (w->job && w->phase!=PH_JOB) {
+        if (w->job && w->phase!=PH_JOB && timed) {
             due = plugsooner(due, w->job->deadline);  // as its worker starts
         }
     }
-    for (PlugJob *j = p->thead; j; j = j->next) {
+    for (PlugJob *j = p->thead; j && timed; j = j->next) {
         due = plugsooner(due, j->deadline);
     }
     return due;
@@ -4900,6 +5546,20 @@ static void pluglate(PlugSlot *s, PlugDone *done, void *ctx)
     plugcancel(s, tool ? Str("a tool call took too long, so it is cancelled")
                        : Str("a call took too long, so it is cancelled"));
     s->late = 1;
+}
+
+// The call is to end, as the user asked where it stopped: its job fails at
+// once, whatever it would return, and it is cancelled.
+static void plugendcall(PlugSlot *s, PlugDone *done, void *ctx)
+{
+    s->toend = 0;
+    if (s->phase==PH_JOB && s->job) {
+        PlugJob   *j = s->job;
+        PlugResult r = plugfailure("it was ended in the debugger");
+        s->job = 0;
+        plugfinish(s->p, j, &r, done, ctx);
+    }
+    plugcancel(s, "a call is ended, as asked in the debugger");
 }
 
 // A new instance, its imports made and its start function begun. Not
@@ -4951,11 +5611,21 @@ static PlugRun plugstart(PlugSlot *s, Arena *scratch, i64 now)
     s->phase    = PH_START;
     s->initfuel = s->initbusy = 0;
     plugbegin(s, p->conf.fuel*PLUG_INITTIMES, now + p->conf.timeout*PLUG_INITTIMES);
+    if (p->conf.debug) {
+        plugstopnext(s);
+        s->starting = 1;  // marked before any of its code runs (plughook)
+        swashm_debughook(s->inst->exec, plughook, s);
+        swashm_debugstep(s->inst->exec, SWASHM_STEP_INTO, 0);
+    }
     i64 given = plugfuel(s, 0);
     i64 began = os_ticks(p->os);
     swashm_Result r = swashm_instantiate(s->inst->exec, p->module, imps.data, imps.len);
     s->busy += os_ticks(p->os) - began;
     s->inst->inst = r.instance;
+    if (s->starting && r.instance) {
+        s->starting = 0;  // it has no start function, or none of its own
+        plugmark(s);
+    }
     return plugafter(s, scratch, r, given);
 }
 
@@ -5014,6 +5684,13 @@ static void plugslotstep(PlugSlot *s, Arena scratch, i64 now, b32 drain,
 {
     Plugin *p    = s->p;
     b32     main = s->role == PR_MAIN;
+    if (plugheld(p)) {
+        return;  // a call stopped for the user holds it
+    }
+    plugpoints(p);
+    if (s->toend) {
+        plugendcall(s, done, ctx);
+    }
 
     // The call running: past its deadline, cancelled; asleep, awoken.
     // None of its time passes while the user is asked (plugpause).
@@ -5036,7 +5713,7 @@ static void plugslotstep(PlugSlot *s, Arena scratch, i64 now, b32 drain,
     PlugRun run = {};
     if (!s->inst) {
         b32 work = main ? p->eager || p->head || plugrecnext(p) : s->job!=0;
-        if (drain || !work) {
+        if (drain || !work || (main && plugreading(p) && now<p->dbg->readby)) {
             return;  // made when work comes
         }
         p->eager = main ? 0 : p->eager;
@@ -5049,6 +5726,9 @@ static void plugslotstep(PlugSlot *s, Arena scratch, i64 now, b32 drain,
             plugworkerbroke(s, scratch, why, done, ctx);
             return;
         }
+    } else if (s->ended) {
+        s->ended = 0;  // the user saw it trap
+        run = {-1, clone(&scratch, Str{s->why, s->whylen})};
     } else if (s->phase != PH_NONE) {
         if (s->wait.kind && !s->wait.done) {
             return;  // it waits
@@ -5063,6 +5743,9 @@ static void plugslotstep(PlugSlot *s, Arena scratch, i64 now, b32 drain,
     for (;;) {
         if (!run.status) {
             return;  // goes on at a later step
+        } else if (p->halt.slot == s) {
+            plugended(s, run.why);  // it trapped: over once the user goes on
+            return;
         }
         switch (s->phase) {
         case PH_START:
@@ -5122,6 +5805,7 @@ static void plugslotstep(PlugSlot *s, Arena scratch, i64 now, b32 drain,
             if (!s->ready) {
                 s->ready = 1;
                 s->idle  = now;
+                plugnews(p);
                 Buf b(&scratch, 96);
                 print(&b, main ? Str("ready: initializing spent ")
                                : Str("a worker for tool calls is ready: initializing spent "));
@@ -5248,9 +5932,13 @@ static void plugstepx(Plugin *p, Arena scratch, i64 now, b32 drain, PlugDone *do
     }
 
     // Jobs whose time passed while they waited end at once
+    if (plugheld(p)) {
+        return;
+    }
+    b32 timed = !plugdebugged(p);
     for (PlugJob **pp = &p->head; *pp;) {
         PlugJob *j = *pp;
-        if (!j->deadline || now<j->deadline) {
+        if (!timed || !j->deadline || now<j->deadline) {
             pp = &j->next;
             continue;
         }
@@ -5265,7 +5953,7 @@ static void plugstepx(Plugin *p, Arena scratch, i64 now, b32 drain, PlugDone *do
     }
     for (PlugJob **pp = &p->thead; *pp;) {
         PlugJob *j = *pp;
-        if (!j->deadline || now<j->deadline) {
+        if (!timed || !j->deadline || now<j->deadline) {
             pp = &j->next;
             continue;
         }
@@ -5287,7 +5975,7 @@ static void plugstepx(Plugin *p, Arena scratch, i64 now, b32 drain, PlugDone *do
     for (i32 i = 1; i < PLUG_SLOTS; i++) {
         PlugSlot *w = &p->slots[i];
         PlugJob  *j = w->job;
-        if (j && w->phase!=PH_JOB && j->deadline && now>=j->deadline) {
+        if (j && w->phase!=PH_JOB && timed && j->deadline && now>=j->deadline) {
             PlugResult r = plugfailure("it didn't start in time: its worker was "
                                        "still initializing");
             r.late = 1;
@@ -5304,7 +5992,8 @@ static void plugstepx(Plugin *p, Arena scratch, i64 now, b32 drain, PlugDone *do
     for (i32 pass = 0; !drain && pass<2; pass++) {
         for (i32 i = 1; i<PLUG_SLOTS && p->thead; i++) {
             PlugSlot *w = &p->slots[i];
-            if (!w->job && w->phase==PH_NONE && (pass ? !w->inst : w->ready)) {
+            if (!w->job && w->phase==PH_NONE && (pass ? !w->inst : w->ready) &&
+                    plugmaygive(p)) {
                 w->job = plugtoolpop(p);
             }
         }
@@ -5312,7 +6001,8 @@ static void plugstepx(Plugin *p, Arena scratch, i64 now, b32 drain, PlugDone *do
     for (i32 i = 1; i < PLUG_SLOTS; i++) {
         PlugSlot *w = &p->slots[i];
         plugslotstep(w, scratch, now, drain, done, ctx);
-        if (!drain && w->ready && w->phase==PH_NONE && !w->job && now-w->idle>=PLUG_IDLE) {
+        if (!drain && w->ready && w->phase==PH_NONE && !w->job && now-w->idle>=PLUG_IDLE &&
+                !plugheld(p)) {
             pluglog(p, PLOG_HOST, "a worker idle for a minute is let go");
             plugfini(w, scratch);
         }
@@ -5432,6 +6122,7 @@ static void plugconfigure(Plugin *p, Arena scratch, PlugConf *c)
     p->conf.tooltimeout = c->tooltimeout>0 ? c->tooltimeout : 120*(i64)PLUG_TICKS;
     p->conf.memory  = c->memory;
     p->conf.enabled = c->enabled;
+    p->conf.debug   = c->debug;
     if (p->logfd >= 0) {
         os_logclose(p->os, p->logfd);
         p->logfd = -1;
@@ -5466,10 +6157,17 @@ static void plugfini(PlugSlot *s, Arena scratch)
     plugdiscard(s);
 }
 
+static void plugfree(Plugin *p);
+
 // Unload: the calls running cancelled and ended, fini in each instance,
-// every job failed and record dropped, the module let go.
+// every job failed and record dropped, the module let go, and before it
+// one loading to replace it.
 static void plugunload(Plugin *p, Arena scratch, PlugDone *done, void *ctx)
 {
+    if (p->succ) {
+        plugfree(p->succ);  // first, lest its stop hold p
+        p->succ = 0;
+    }
     if (p->module) {
         plugdrain(p, scratch, done, ctx);
         for (i32 i = 0; i < PLUG_SLOTS; i++) {
@@ -5535,6 +6233,7 @@ static void plugtry(Plugin *p, Arena scratch, PlugConf *c)
     PlugConf sc = *c;
     s->fs  = p->fs;
     s->net = p->net;
+    s->dbg = p->dbg;
     sc.logpath = {};  // p's
     s->logto   = p;
     p->succ    = s;
@@ -5573,6 +6272,17 @@ static b32 plugfetched(Plugin *p, Arena scratch, PlugDone *done, void *ctx)
     return 1;
 }
 
+// Whether p is idle, for its successor to take its place. Debugged, it
+// is let finish its tool calls too.
+static b32 plugyields(Plugin *p)
+{
+    b32 r = !p->head && p->slots[0].phase==PH_NONE;
+    for (i32 i = 1; i<PLUG_SLOTS && (p->conf.debug || p->succ->conf.debug); i++) {
+        r &= p->slots[i].phase != PH_JOB;
+    }
+    return r;
+}
+
 // When p's successor next needs a step: as plugdue, and once it is
 // ready, at once when p is idle, to take p's place.
 static i64 plugsuccdue(Plugin *p)
@@ -5582,10 +6292,12 @@ static i64 plugsuccdue(Plugin *p)
         return -1;
     } else if (s->state != PLUGIN_ON) {
         return 0;  // failed: dropped at once
+    } else if (plugheld(p) || plugheld(s)) {
+        return -1;
     } else if (!s->slots[0].ready || s->slots[0].phase!=PH_NONE) {
         return plugdue(s);
     }
-    return !p->head && p->slots[0].phase==PH_NONE ? 0 : -1;
+    return plugyields(p) ? 0 : -1;
 }
 
 // The records waiting for p, queued for its successor s instead, as s
@@ -5627,9 +6339,10 @@ static Plugin *plugsucceed(Plugin *p, Arena scratch, i64 now, PlugDone *done, vo
         p->succ = 0;
         plugdrop(s);
         plugfree(s);
+        plugnews(p);
         return p;
-    } else if (!s->slots[0].ready || s->slots[0].phase!=PH_NONE || p->head ||
-               p->slots[0].phase!=PH_NONE) {
+    } else if (!s->slots[0].ready || s->slots[0].phase!=PH_NONE || !plugyields(p) ||
+               plugheld(p)) {
         return p;
     }
 
@@ -5685,6 +6398,7 @@ static Plugin *plugsucceed(Plugin *p, Arena scratch, i64 now, PlugDone *done, vo
     plugunload(p, scratch, done, ctx);
     p->logto = 0;
     plugfree(p);
+    plugnews(s);
     return s;
 }
 

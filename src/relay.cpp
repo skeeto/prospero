@@ -1846,7 +1846,12 @@ static void relaysearch(Engine *e, Arena scratch, RelayServe *v)
         return;
     }
     v->web   = w;
-    v->webby = os_ticks(e->os) + (w->service==WEBS_ANTHROPIC ? 2*e->minute : e->minute/2);
+    v->webby = os_ticks(e->os) + webtime(e, w);
+}
+
+static void relaywebagain(WebRun *w, i64 by)
+{
+    w->v->webby = by;
 }
 
 // A relayed web call's id, which its endpoint may route and cache by.
@@ -2997,7 +3002,9 @@ static void relaytick(Engine *e, Arena scratch)
         if (v->go) {
             relaysend(e, scratch, v);
         }
-        if (v->web && now>=v->webby) {
+        if (v->web && now>=v->webby && webdebugged(e, v->web)) {
+            webagain(e, v->web);
+        } else if (v->web && now>=v->webby) {
             Str text = concat(&scratch, concat(&scratch, "Timed out: ",
                               webwaited(&scratch, v->web)), " did not answer in time.");
             relaysearched(e, scratch, v, "timeout", text, 1);

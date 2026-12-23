@@ -953,7 +953,8 @@ static u32     os_guilimits(Os *);
 #include "mcp.cpp"
 #include "swashm.h"
 #include "lineinfo.cpp"  // after json.cpp, desktop.cpp, guard.cpp and tools.cpp
-#include "plugin.cpp"  // after json.cpp and lineinfo.cpp
+#include "plugdebug.cpp"  // after lineinfo.cpp
+#include "plugin.cpp"  // after json.cpp and plugdebug.cpp
 #include "admit.cpp"
 #include "compact.cpp"
 #include "playback.cpp"  // after events.cpp, provider.cpp, edit.cpp: lineev, findfold, utf8head
@@ -966,6 +967,7 @@ static u32     os_guilimits(Os *);
 #include "termsecret.cpp"
 #include "termcmd.cpp"   // after edit.cpp and mcp.cpp: utf8head, hexval
 #include "ptyhost.cpp"  // after relay.cpp
+#include "debughost.cpp"
 #include "git.cpp"
 #include "worktree.cpp"
 #include "cli.cpp"

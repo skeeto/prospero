@@ -185,6 +185,7 @@ struct LineCode {
     iz  len;
     iz  count;    // its functions
     iz  largest;  // the largest one's body, in bytes
+    iz  custom;   // bytes of custom sections, but for "name" and "prospero"
     b32 ok;       // its sections and functions could be told apart
 };
 
@@ -193,10 +194,16 @@ static LineCode linewalk(Str wasm)
     LineCode r = {};
     DwCur    c = {wasm, 8};
     while (c.at < wasm.len) {
+        iz  beg  = c.at;
         u64 id   = dwint(&c, 1);
         u64 len  = dwuleb(&c);
         iz  off  = c.at;
         Str body = dwbytes(&c, len);
+        if (!id) {
+            DwCur s = {body};
+            Str name = dwbytes(&s, dwuleb(&s));  // these two take more a byte
+            r.custom += name=="name" || name=="prospero" ? 0 : c.at - beg;
+        }
         if (c.bad) {
             return r;
         } else if (id!=10 || r.off) {
@@ -320,16 +327,19 @@ static Str linepath(Arena *a, Str p)
 }
 
 // Whether a source is the plugin's own, by its path alone, so that it is
-// the same on every computer: not as Rust's, Emscripten's and wasi-sdk's
-// releases, AssemblyScript and MoonBit name their libraries', nor among
-// the headers of clang, a C++ library or a sysroot.
+// the same on every computer: not as the releases of Rust (or std's source
+// installed beside it), Emscripten and wasi-sdk, Debian's packages of
+// them, AssemblyScript and MoonBit name their libraries', nor among the
+// headers of clang, a C++ library or a sysroot.
 static b32 lineown(Str path)
 {
     static Str at[] = {
         "/rustc/", "/rust/deps/", "/cargo/registry/", "/emsdk/", "wasisdk://", "~lib/",
+        "/usr/src/rustc-", "/usr/src/wasi-libc-", "/usr/src/llvm-toolchain-",
     };
     static Str in[] = {
-        "/.moon/lib/core/", "/include/c++/", "/lib/clang/", "sysroot/include/",
+        "/rustlib/src/rust/library/", "/.moon/lib/core/", "/include/c++/", "/lib/clang/",
+        "sysroot/include/",
     };
     b32 own = 1;
     for (iz i = 0; i < countof(at); i++) {

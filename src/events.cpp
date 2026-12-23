@@ -86,6 +86,7 @@ enum : i32 {
     EV_TERMBUSY,  // a job of the shell's has the terminal, or no longer
     EV_RELEASED,  // a session open read-only: its holder let go of it
     EV_TASKLIVE,  // a task call's subagent: how far it has come (#156)
+    EV_DEBUG,     // plugins being debugged have news: ask for it (debug)
     EV_COUNT,
 };
 
@@ -162,6 +163,7 @@ static EvInfo evinfo[] = {
     {"term.busy",  0, 0},
     {"released",   0, 0},
     {"task.live",  0, 0},
+    {"debug",      0, 0},
 };
 static_assert(countof(evinfo) == EV_COUNT);
 
@@ -239,6 +241,7 @@ enum : i32 {
     CMD_GRANT,       // one of them given, changed or taken back (the pane)
     CMD_EFFORT,      // the session's effort from here on, or its model's own
     CMD_PLUGINS,     // the plugins, their states, and their logs' latest lines
+    CMD_DEBUG,       // debugging them: begun, stopped, stepped (debughost.cpp), late
     CMD_COUNT,
 };
 
@@ -255,7 +258,7 @@ static Str cmdnames[] = {
     "uncut", "approve", "endpoint.auth", "endpoint.logout", "term.open",
     "term.input", "term.resize", "term.ack", "term.close", "fs.read", "fs.stat",
     "pause", "continue",
-    "skill.fetch", "grants", "grant", "effort", "plugins",
+    "skill.fetch", "grants", "grant", "effort", "plugins", "debug",
 };
 static_assert(countof(cmdnames) == CMD_COUNT);
 
@@ -466,6 +469,8 @@ static Str capnames[] = {
                        // pane, "" for the configuration's; the sandbox
                        // record and a shell record's picked say it, and
                        // grants' picks, with what each choice left would do
+    "debug",           // debug {op, ...} and the debug record: plugins
+                       // debugged by their source lines (debughost.cpp)
 };
 
 static Str evname(i32 ev)

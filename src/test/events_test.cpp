@@ -754,6 +754,24 @@ static void testolder(Test *t)
     expect(t, "older.newer", istr(&a, engineolder("999.0.0", none)), "0");
 }
 
+// A set of kinds of records holds each kind there is and no other.
+static void testrecmask(Test *t)
+{
+    Arena   a     = t->perm;
+    i32     wrong = 0;
+    RecMask none  = {};
+    for (i32 ev = 1; ev < EV_COUNT; ev++) {
+        RecMask one = {};
+        recadd(&one, ev);
+        wrong += !recany(&one);
+        for (i32 k = 1; k < EV_COUNT; k++) {
+            wrong += rechas(&one, k) != (k == ev);
+        }
+    }
+    expect(t, "recmask", istr(&a, wrong), "0");
+    expect(t, "recmask.none", istr(&a, recany(&none)), "0");
+}
+
 static void test_events(Test *t)
 {
     Arena perm    = t->perm;
@@ -816,7 +834,7 @@ static void test_events(Test *t)
                "\"cut\",\"uncut\",\"approve\",\"endpoint.auth\",\"endpoint.logout\","
                "\"term.open\",\"term.input\",\"term.resize\",\"term.ack\",\"term.close\","
                "\"fs.read\",\"fs.stat\",\"pause\",\"continue\",\"skill.fetch\","
-               "\"grants\",\"grant\",\"effort\",\"plugins\"],"
+               "\"grants\",\"grant\",\"effort\",\"plugins\",\"debug\"],"
                "\"caps\":[\"close.forget\",\"config.refresh\",\"file.base64\",\"desktop\","
                "\"subagents\",\"rename\",\"title.by\",\"archive\",\"group\",\"draft\","
                "\"compact\",\"model\",\"gauge\",\"answer.always\",\"scratch\","
@@ -827,7 +845,7 @@ static void test_events(Test *t)
                "\"cut\",\"approve\",\"files.path\",\"sessions.mention\",\"fork.cwd\",\"endpoint.auth\",\"endpoint.copilot\","
                "\"term\",\"term.host\",\"pdf\",\"fs\",\"pause\",\"skill.fetch\",\"term.edit\",\"term.run\",\"term.marks\","
                "\"grants\",\"effort\",\"plan.clear\",\"command\",\"new.group\",\"plugins\","
-               "\"plugin.notify\",\"plugin.compact\",\"grants.sandbox\"]}");
+               "\"plugin.notify\",\"plugin.compact\",\"grants.sandbox\",\"debug\"]}");
         b.len = 0;
         w = {&b};
         putobject(&w);
@@ -1487,4 +1505,5 @@ static void test_events(Test *t)
     testlogimport(t);
     testlogcuts(t);
     testolder(t);
+    testrecmask(t);
 }

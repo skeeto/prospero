@@ -53,7 +53,7 @@ def builddebug(src, out, *flags, target="wasm32"):
         root = here.parent.parent
         run([clang(), f"--target={target}", "-g", "-nostdlib", "-Wl,--no-entry",
              "--no-wasm-opt", "-Wall", "-Wextra", f"-ffile-prefix-map={root}=/prospero",
-             "-fdebug-compilation-dir=/prospero", *flags,
+             "-fdebug-compilation-dir=/prospero", "-I", str(src.parent), *flags,
              "-o", str(out), str(src.relative_to(root))], cwd=root)
 
 def sysroot():
@@ -109,6 +109,9 @@ builddebug(here / "lines.c", here / "lines.wasm", "-O0", "-gdwarf-4")
 builddebug(here / "lines.c", here / "lineso.wasm", "-O2", "-gdwarf-5")
 builddebug(here / "lines.c", here / "lines64.wasm", "-O0", "-gdwarf-5", target="wasm64")
 builddebug(here / "lines.c", here / "lineso64.wasm", "-O2", "-gdwarf-4", target="wasm64")
+for name, dwarf, target in [("stops", 4, "wasm32"), ("stops64", 5, "wasm64")]:
+    builddebug(here / "stops.c", here / f"{name}.wasm", "-O0", f"-gdwarf-{dwarf}",
+               "-mtail-call", target=target)
 build(here / "imports.c", here / "imports.wasm", "-Wl,--export=imports")
 build(here / "imports.c", here / "imports64.wasm", "-Wl,--export=imports", target="wasm64")
 build(here / "testwasi.c", here / "testwasi.wasm")
@@ -129,7 +132,8 @@ for macro in ["WRONGSIG64", "WASI64", "EMSC64", "PTR64"]:
     build(here / "refused.c", here / f"refused-{macro.lower()}.wasm",
           f"-D{macro}=1", "-Wl,--export=prospero_on_tool_call", target="wasm64")
 buildlibc(here / "libc.c", here / "libc.wasm")
-for name in ["deep", "gcbytes", "recimport", "refused-gcimm", "refused-gci16"]:
+for name in ["deep", "gcbytes", "recimport", "refused-gcimm", "refused-gci16", "throws",
+             "shapes"]:
     if wanted(here / f"{name}.wasm") and shutil.which("wasm-tools"):
         run(["wasm-tools", "parse", str(here / f"{name}.wat"), "-o", str(here / f"{name}.wasm")])
 buildrust(here / "rust" / "lib.rs", here / "rust.wasm")

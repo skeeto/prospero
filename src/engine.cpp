@@ -1383,6 +1383,7 @@ struct WtWait {
 // Engine functions take scratch by value, so that whatever a caller has
 // allocated in its own scratch stays intact below them.
 struct Terms;  // ptyhost.cpp
+struct DebugHost;
 
 // What fs.read, fs.stat and dir read of the engine, on a worker: set
 // once, before the first (enginefs), and never changed.
@@ -1460,6 +1461,7 @@ struct Engine {
     PlugFetch  *plugfetches;   // and delivered plugins' modules
     b32         plugrefetch;   // one failed: tried again at the next offer
     Terms      *terms;    // terminals' shells (ptyhost.cpp)
+    DebugHost  *debug;    // the plugins' debugging (debughost.cpp)
     b32         gui;      // the GUI's own engine, in its process
     Slice<Str>  distros;  // the WSL distros installed, as last listed
     Str         ctrname;  // the container runtime, docker or podman, for
@@ -3122,6 +3124,18 @@ static void termstatus(Engine *, JsonOut *);
 static b32  termagent(Engine *);
 static void toolreadterm(Session *, Arena, Args *);
 static Terms *newterms(Arena *);
+static DebugHost *newdebughost(Arena *);
+static PlugDebug *debugof(Engine *, Str name);
+static b32  debugging(Engine *, Str name);
+static i64  debugnext(Engine *);
+static void debugmaps(Engine *, Arena);
+static void debugread(Engine *, Arena);
+static void debugtick(Engine *, Arena);
+static void debugoffall(Engine *, Arena);
+static i32  debugcount(Engine *);
+static void cmddebug(Engine *, Arena, i64 id, Json *);
+static Str  fsdofind(FsCall *, Json *);
+static Str  fsdosource(FsCall *, Json *);
 
 // Start a request to an endpoint, its records to req->mbox with its id,
 // for a session (s) or not; with no endpoint, a plain request, or at
@@ -13423,6 +13437,31 @@ static Str websend(Engine *e, WebRun *w, Arena *sa)
     return {};
 }
 
+// How long a web call may take, by who runs it.
+static i64 webtime(Engine *e, WebRun *w)
+{
+    return w->service==WEBS_ANTHROPIC ? 2*e->minute :
+           w->service==WEBS_RELAY     ? 3*e->minute : e->minute/2;
+}
+
+// Whether it waits for a plugin being debugged, for as long as that takes.
+static b32 webdebugged(Engine *e, WebRun *w)
+{
+    return w->job && debugging(e, w->plug);
+}
+
+static void relaywebagain(WebRun *, i64 by);
+
+// Give it all of its time from now on.
+static void webagain(Engine *e, WebRun *w)
+{
+    if (w->s) {
+        arm(w->s, T_TOOL, webtime(e, w));
+    } else {
+        relaywebagain(w, os_ticks(e->os) + webtime(e, w));
+    }
+}
+
 // Ask the search's plugin to encode its request or decode its response
 // (w->resp), which stays w's until the call ends or webfree forgets it.
 // Null if asked, else why not.
@@ -13519,8 +13558,7 @@ static b32 webrun(Session *s, Arena scratch, i32 tool, Args *args)
         treeroot(s)->websearches++;
     }
     setstate(s, S_TOOL);
-    arm(s, T_TOOL, w->service==WEBS_ANTHROPIC ? 2*e->minute :
-                   w->service==WEBS_RELAY     ? 3*e->minute : e->minute/2);
+    arm(s, T_TOOL, webtime(e, w));
     return 0;
 }
 
@@ -13778,6 +13816,10 @@ static Str webwaited(Arena *a, WebRun *w)
 static void webtimeout(Session *s, Arena scratch)
 {
     WebRun *w = s->web;
+    if (webdebugged(s->e, w)) {
+        webagain(s->e, w);
+        return;
+    }
     Buf     b(&scratch, 256);
     print(&b, "Timed out: ");
     print(&b, webwaited(&scratch, w));
@@ -14302,6 +14344,9 @@ static void webcoded(Engine *e, Arena scratch, Plugin *p, PlugJob *j, PlugResult
     i32     kind = j->kind;
     if (!w || w->job!=j->serial) {
         return;  // a search no longer wanted
+    }
+    if (webdebugged(e, w)) {
+        webagain(e, w);  // the time that took is none of the search's
     }
     w->job = 0;
     Buf b(&scratch, 1024);
@@ -21044,6 +21089,7 @@ static PlugConf plugreadgift(Engine *e, Arena *a, CfgPlug *cp)
         }
     }
     r.enabled  = 1;
+    r.debug    = debugging(e, cp->name);
     r.sha      = g->sha;
     r.from     = g->from;
     r.manifest = g->manifest;
@@ -21365,6 +21411,7 @@ static PlugConf plugread(Engine *e, Arena *a, Str name)
         }
     }
     r.enabled = cfgbool(trim(cfgget(c, "plugin", name, "enabled", 0))) != 0;
+    r.debug   = debugging(e, name);
     return r;
 }
 
@@ -21387,6 +21434,7 @@ static u64 plugsum(Engine *e, Arena scratch, PlugConf *c)
     print(&b, c->memory);
     putbyte(&b, ' ');
     print(&b, (i64)c->enabled);
+    print(&b, (i64)c->debug);
     for (iz i = 0; i < c->hosts.len; i++) {
         putbyte(&b, 0);
         putbyte(&b, 'h');
@@ -21464,6 +21512,10 @@ static void plugsync(Engine *e, Arena scratch)
             pp = &p->next;
             continue;
         }
+        if (p->dbg->on) {
+            plugundebug(p, os_ticks(e->os));
+        }
+        plugnews(p);  // find no longer names it
         plugunload(p, t, plugdone, &ctx);
         *pp = p->next;
         plugfree(p);
@@ -21506,6 +21558,7 @@ static void plugsync(Engine *e, Arena scratch)
             }
             p->fs  = &e->plugfs;
             p->net = &e->plugnet;
+            p->dbg = debugof(e, names[i]);
         } else if (p->sum == sum) {
             continue;
         } else if (conf.enabled && p->state==PLUGIN_ON && p->module) {
@@ -21515,11 +21568,6 @@ static void plugsync(Engine *e, Arena scratch)
             plugtry(p, b, &conf);
             continue;
         } else {
-            if (p->succ) {
-                plugdrop(p->succ);
-                plugfree(p->succ);
-                p->succ = 0;
-            }
             plugunload(p, t, plugdone, &ctx);
         }
         p->sum = sum;
@@ -21528,6 +21576,7 @@ static void plugsync(Engine *e, Arena scratch)
             p->state   = PLUGIN_OFF;
             p->problem = {};
             pluglog(p, PLOG_HOST, "off: enabled = no");
+            plugnews(p);
             continue;
         } else if (g && g->problem.len) {
             pluglogf(p, PLOG_HOST, "delivered from ", g->from);
@@ -31757,20 +31806,28 @@ enum : i32 {
     FSK_READ = 1,
     FSK_STAT,
     FSK_LIST,
+    FSK_FIND,    // debug's (debughost.cpp)
+    FSK_SOURCE,
 };
 
 // A worker's entry: the command as fscmd made it, parsed and run.
 static void fsengine(FsCall *c)
 {
     JsonDoc d = jsonparse(c->mem, c->arg);
+    if (!d.ok) {
+        c->err = "the command cannot be read";
+        return;
+    }
     switch (c->kind) {
     case FSK_READ: c->out = fsdoread(c, d.root); break;
     case FSK_STAT: c->out = fsdostat(c, d.root); break;
     case FSK_LIST: c->out = fsdolist(c, d.root); break;
+    case FSK_FIND: c->out = fsdofind(c, d.root); break;
+    case FSK_SOURCE: c->out = fsdosource(c, d.root); break;
     }
 }
 
-// Every reply to fs.read, fs.stat or dir, from the engine thread.
+// Every reply to fs.read, fs.stat, dir or debug, from the engine thread.
 // Unlike other replies, which come in order with a status that flushes
 // out those that went missing, one dropped from a full mailbox would
 // leave its frontend waiting, so its id is kept for fsresend to fail
@@ -35915,6 +35972,7 @@ static void command(Engine *e, Arena scratch, Str line)
         case CMD_DIR:
         case CMD_FSREAD:
         case CMD_FSSTAT:
+        case CMD_DEBUG:
             fspost(e, scratch, id, {}, "the engine is stopping");
             return;
         }
@@ -35961,6 +36019,7 @@ static void command(Engine *e, Arena scratch, Str line)
         }
         farstop(e, scratch, 1);
         termhangupall(e, -1, {});
+        debugoffall(e, scratch);  // what is stopped in it goes on, to its end
         wtquitting(e);  // a job under way is asked to stop, but removals
         reply(e, scratch, id, 1, {}, {});
     } return;
@@ -35990,6 +36049,7 @@ static void command(Engine *e, Arena scratch, Str line)
         putintkey(&w.json, "turns", turns);
         putintkey(&w.json, "jobs", jobs);
         putintkey(&w.json, "terms", termcount(e, -1));
+        putintkey(&w.json, "debugs", debugcount(e));
         termstatus(e, &w.json);
         emit(e, evend(&w));
     } return;
@@ -36085,6 +36145,9 @@ static void command(Engine *e, Arena scratch, Str line)
         return;
     case CMD_PLUGINS:
         cmdplugins(e, scratch, id, j);
+        return;
+    case CMD_DEBUG:
+        cmddebug(e, scratch, id, j);  // late, some by a worker
         return;
     case CMD_MCPAUTH:
         cmdmcpauth(e, scratch, id, j);
@@ -36623,6 +36686,9 @@ static void ontimer(Session *s, Arena scratch, i32 t)
         } else if (s->mcpsrv) {
             mcptimeout(s, scratch);
             return;
+        } else if (s->plugtool && debugging(e, s->plugtool->plugin)) {
+            arm(s, T_TOOL, e->minute);  // until debugging ends (debugoff)
+            return;
         } else if (s->plugtool) {
             Str text = plugtoollate(s, &scratch);
             plugtoolend(s, scratch, "timeout", text);
@@ -36716,6 +36782,7 @@ static void enginethread(void *arg)
     sweepuploads(e, newarena(e->scratch));
     e->trashat = os_ticks(e->os);  // the Trash purged as it starts
     farinit(e, newarena(e->scratch));
+    debugread(e, newarena(e->scratch));
     plugsync(e, newarena(e->scratch));
     e->wtdue = push(&e->perm, e->wtdue, Str{});  // left by an engine before
     wtend(e, {});  // and subagents' merged since
@@ -36734,6 +36801,7 @@ static void enginethread(void *arg)
         next = termnext(e, now)<next ? termnext(e, now) : next;
         next = skillfetchnext(e)<next ? skillfetchnext(e) : next;
         next = plugfetchnext(e)<next ? plugfetchnext(e) : next;
+        next = debugnext(e)<next ? debugnext(e) : next;
         next = e->fs && fsnext(e->fs)<next ? fsnext(e->fs) : next;
         next = e->plugfs.pool && fsnext(e->plugfs.pool)<next ? fsnext(e->plugfs.pool) : next;
         next = e->nfslost && now+20*MS<next ? now+20*MS : next;  // fsresend
@@ -36757,10 +36825,14 @@ static void enginethread(void *arg)
             mailwait(e->in, ms);
         }
 
-        // Records mean work: catch up with configuration edits first
-        Mail m = mailtake(e->in);
-        if (m.len && cfgpoll(e->cfg, newarena(e->scratch), 0)) {
+        // Records mean work: catch up with configuration edits first, and
+        // with the builds of a plugin being debugged as they come
+        Mail m   = mailtake(e->in);
+        b32  due = debugnext(e) <= os_ticks(e->os);
+        if ((m.len || due) && cfgpoll(e->cfg, newarena(e->scratch), 0)) {
             cfgapply(e, newarena(e->scratch));
+        } else if (due) {
+            debugmaps(e, newarena(e->scratch));
         }
         for (Record r; (r = mailnext(&m)).ok;) {
             onrecord(e, newarena(e->scratch), r);
@@ -36817,6 +36889,7 @@ static void enginethread(void *arg)
             }
             configwaiters(e, newarena(e->scratch));
         }
+        debugtick(e, newarena(e->scratch));
         for (Session **p = &e->sessions; *p;) {
             Session *s = *p;
             keepwaiting(s, newarena(e->scratch));
@@ -36915,6 +36988,7 @@ static Engine *newengine(Os *os, Arena *perm, Config *cfg, Str statedir,
     e->plugnet.free  = plugrelayfree;
     e->relay    = newrelay(os, &e->perm);
     e->terms    = newterms(&e->perm);
+    e->debug    = newdebughost(&e->perm);
     Str exe     = os_exepath(os, &e->perm);
     e->exedir   = parentdir(exe);
     e->env      = os_environ(os, &e->perm);

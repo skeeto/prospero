@@ -35,6 +35,7 @@ import argparse
 import base64
 import calendar
 import concurrent.futures
+import contextlib
 import hashlib
 import json
 import os
@@ -8602,7 +8603,7 @@ def hello_caps(t):
                                                    "fs.read", "fs.stat",
                                                    "pause", "continue", "skill.fetch",
                                                    "grants", "grant", "effort",
-                                                   "plugins"]
+                                                   "plugins", "debug"]
         t.check(cmds == want, f"cmds: {cmds}")
         caps = hello.get("caps", [])
         t.check(isinstance(caps, list) and all(isinstance(c, str) for c in caps) and
@@ -8615,7 +8616,7 @@ def hello_caps(t):
                  "git", "answer.trust", "trash", "cut", "endpoint.auth",
                  "endpoint.copilot", "term", "ask.hold", "fs", "pause", "skill.fetch",
                  "term.edit", "term.run", "grants", "effort", "new.group",
-                 "grants.sandbox"} <= set(caps)
+                 "grants.sandbox", "debug"} <= set(caps)
                 and "host" not in caps,
                 f"caps: {caps}")
         want = 0 if isinstance(t.host, XpHost) else 1  # ConPTY, from 10 1809
@@ -30972,6 +30973,950 @@ def plugin_summary_todo(t):
     texts = [e["text"] for e in r.all("nudge")]
     t.check(texts and "not done:\n[>] sum them\n" in texts[0], f"listed {texts}")
     t.check(all("in progress: sum them." in x for x in texts[1:]), f"then one line {texts}")
+
+
+# Debugging plugins (src/debughost.cpp): stops's lines, each known by the
+# comment //@NAME that ends it, and its source's path as its build has it
+
+STOPS = "/prospero/tests/plugins/stops.c"
+
+
+def stopstext():
+    with open(os.path.join(PLUGINS, "stops.c"), encoding="utf-8", newline="") as f:
+        return f.read()
+
+
+def stopsline(name):
+    """The number of stops.c's line with a name, and its text."""
+    for i, line in enumerate(stopstext().splitlines()):
+        if line.endswith(f"//@{name}"):
+            return i + 1, line.strip()
+    raise Failure(f"no line {name} in stops.c")
+
+
+def stopsname(line):
+    """The name of a line of stops.c, or its number."""
+    text = stopstext().splitlines()[line - 1]
+    return text.partition("//@")[2] or line
+
+
+class Debug:
+    """The debugging of plugin NAME as a window has it: its state asked
+    for once, then again only as the record comes."""
+
+    def __init__(self, h, name):
+        self.h, self.name = h, name
+        self.heard = 0  # records before the last state
+
+    def call(self, op, **fields):
+        return self.h.call("debug", op=op, plugin=self.name, **fields)
+
+    def do(self, op, **fields):
+        r = self.call(op, **fields)
+        if r.get("ok") != 1:
+            raise Failure(f"debug {op} {fields}: {r}")
+        return r
+
+    def state(self):
+        self.heard = len(self.h.all("debug"))
+        r = self.h.call("debug", op="state")
+        ps = [p for p in r.get("plugins", []) if p["name"] == self.name]
+        if r.get("ok") != 1 or len(ps) != 1:
+            raise Failure(f"debug state: {r}")
+        return ps[0]
+
+    def until(self, pred, what, timeout=15):
+        """Its state once pred holds of it."""
+        deadline = time.monotonic() + timeout
+        while True:
+            p = self.state()
+            if pred(p):
+                return p
+            with self.h.cond:
+                while sum(e.get("ev") == "debug" for e in self.h.events) <= self.heard:
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        raise Failure(f"no {what}, and no news: {p}")
+                    self.h.cond.wait(left)
+
+    def asked(self, pred, what, timeout=10):
+        """The same, but asked for again and again: with nothing debugged,
+        the engine looks at its files only as it has mail."""
+        deadline = time.monotonic() + timeout
+        while not pred(p := self.state()):
+            if time.monotonic() > deadline:
+                raise Failure(f"no {what}: {p}")
+            time.sleep(0.1)
+        return p
+
+    def on(self):
+        self.do("on")
+        return self.until(lambda p: p["debugged"], "build for debugging")
+
+    def stop(self):
+        return self.until(lambda p: p.get("stop"), "stop")["stop"]
+
+    def go(self, how, **fields):
+        """Go on from the stop there is."""
+        at = self.state().get("stop") or {}
+        self.do("go", how=how, stop=at.get("id", 0), **fields)
+
+    def to(self, how, **fields):
+        """Where going on so stops next."""
+        at = self.state().get("stop") or {}
+        self.do("go", how=how, stop=at.get("id", 0), **fields)
+        return self.until(lambda p: p.get("stop") and p["stop"]["id"] != at.get("id"),
+                          f"stop after {how}")["stop"]
+
+    def breaks(self, name, **fields):
+        line, text = stopsline(name)
+        self.do("break", source=STOPS, line=line, text=text, **fields)
+
+
+def stopstack(stop):
+    """A stop's frames in its own code, as FUNCTION:NAME."""
+    return [f"{f['func']}:{stopsname(f['line'])}" for f in stop["frames"] if f.get("own")]
+
+
+def putstops(t, *folder):
+    """stops's two sources in a folder below the session's, which must be
+    there: returns the path of stops.c."""
+    for name in ("stops.c", "other.c"):
+        t.host.write(t.host.join(t.work, *folder, name), stopstext())
+    return t.host.join(t.work, *folder, "stops.c")
+
+
+def stopswasm(n=0):
+    """stops's module, built once more for each n: by a custom section."""
+    with open(os.path.join(PLUGINS, "stops.wasm"), "rb") as f:
+        return f.read() + (bytes([0, 2 + n, 1, 0x78]) + bytes(n) if n else b"")
+
+
+@contextlib.contextmanager
+def headless(t, **env):
+    """A headless engine, which exits well after what is done with it."""
+    h = t.headless(env=env)
+    try:
+        yield h
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=30)
+def plugin_debug(t):
+    """A plugin debugged by its source: loaded for it, a file below the
+    session's folder found to be its source, with its lines of code; a
+    breakpoint stops an agent's call, which says whose it is and where;
+    steps, into, over and out; one that names a stop gone by refused;
+    and the call, going on, replies as ever. A pause stops the next, which
+    is ended; and with debugging off nothing stops."""
+    plugin(t, "x", "stops")
+    t.host.mkdir(t.host.join(t.work, "tests", "plugins"))
+    here = putstops(t, "tests", "plugins")
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        d = Debug(h, "x")
+        p = d.state()
+        t.check(not p["on"] and not p["debugged"] and "why" not in p and not p["breaks"],
+                f"it can be debugged: {p}")
+        find = dict(path=here, cwd=t.work)
+        r = h.call("debug", op="find", **find)
+        got = r.get("plugins", [])
+        t.check(len(got) == 1 and got[0]["name"] == "x" and got[0]["source"] == STOPS and
+                not got[0]["on"] and "lines" not in got[0], f"found: {r}")
+        loads = r["loads"]
+        p = d.on()
+        t.check(not p.get("problem") and not p.get("stop"), f"debugged: {p}")
+        r = h.call("debug", op="find", **find)
+        lines = (r.get("plugins") or [{}])[0].get("lines") or []
+        code = {n for a, b in zip(lines[::2], lines[1::2]) for n in range(a, b + 1)}
+        want = {i + 1 for i, s in enumerate(stopstext().splitlines()) if "//@" in s and
+                not s.startswith("//")}
+        t.check(code == want and r["loads"] > loads, f"its lines: {sorted(code ^ want)} {r}")
+        r = d.do("source", source=STOPS, cwd=t.work)
+        t.check(r.get("file", "").replace("\\", "/").endswith("tests/plugins/stops.c") and
+                t.host.read(r["file"]) == stopstext(), f"where its source is: {r}")
+        r = d.do("sources")
+        t.check(sorted(r.get("sources")) == [STOPS.replace("stops.c", "other.c"), STOPS],
+                f"its sources: {r}")
+
+        d.breaks("recurse")
+        b = d.state()["breaks"]
+        t.check(len(b) == 1 and b[0]["at"] == b[0]["line"] == stopsline("recurse")[0],
+                f"breakpoint: {b}")
+        cmdgo(h, sid, ["recurse", {}])
+        s = d.stop()
+        t.check(s["kind"] == "breakpoint" and s["call"] == "prospero_tool" and
+                s["tool"] == "recurse" and s["sid"] == sid and s.get("worker") == 1 and
+                s["depth"] == len(s["frames"]) and "again" not in s, f"stopped: {s}")
+        t.check(stopstack(s) == ["triangle:recurse", "prospero_tool:torecurse"],
+                f"its stack: {s}")
+        d.do("break", **{"break": b[0]["id"], "remove": 1})
+        t.check(d.state()["breaks"] == [], "removed")
+        one = d.to("into")
+        t.check(stopstack(one)[0] == "triangle:least" and one["depth"] == s["depth"] + 1 and
+                one["kind"] == "step" and one.get("again") == 1, f"into: {one}")
+        two = d.to("out")
+        t.check(stopstack(two)[0] == "triangle:recurse" and two["depth"] == s["depth"],
+                f"out: {two}")
+        r = d.call("go", how="over", stop=one["id"])
+        t.check(r.get("ok") == 0 and r.get("err") == "it has gone on since", f"stale: {r}")
+        two = d.to("over")
+        t.check(stopstack(two)[0] == "triangle:add", f"over: {two}")
+        line, text = stopsline("reply")
+        two = d.to("line", source=STOPS, line=line, text=text)
+        t.check(stopstack(two) == ["prospero_tool:reply"], f"to a line: {two}")
+        t.check(not h.all("tool.end", sid), "the call waits")
+        d.go("continue")
+        end = h.wait(lambda e: e.get("ev") == "tool.end" and e.get("sid") == sid)
+        t.check(end["status"] == "ok" and end["text"] == "6", f"its result: {end}")
+        ended(h, sid, 1)
+
+        d.do("go", how="pause")
+        t.check(d.state()["next"] == 1, "to stop at its next call")
+        cmdgo(h, sid, ["loop", {}])
+        s = d.stop()
+        t.check(s["kind"] == "pause" and stopstack(s) == ["prospero_tool:tool"] and
+                "again" not in s and d.state()["next"] == 0, f"its first line: {s}")
+        d.go("end")
+        ended(h, sid, 2)
+        end = h.all("tool.end", sid)[-1]
+        t.check(end["status"] == "error" and "it was ended in the debugger" in end["text"],
+                f"ended: {end}")
+
+        d.breaks("toloop")
+        d.do("off")
+        p = d.until(lambda p: not p["debugged"] and not p["loading"], "plain build")
+        t.check(not p["on"] and len(p["breaks"]) == 1 and "at" not in p["breaks"][0],
+                f"off: {p}")
+        cmdgo(h, sid, ["loop", {}])
+        ended(h, sid, 3)
+        end = h.all("tool.end", sid)[-1]
+        t.check(end["status"] == "ok" and end["text"] == "1", f"plainly: {end}")
+        r = h.call("debug", op="on", plugin="nosuch")
+        t.check(r.get("ok") == 0 and r.get("err") == "there is no such plugin", f"{r}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=30)
+def plugin_debug_failed(t):
+    """A plugin whose prospero_init declines, debugged: loaded again, it
+    stops at the first line that it runs, and a breakpoint in its init
+    shows why it declines; then it has failed as before, and loads once
+    more as asked. One whose init traps stops there, with the trap's
+    reason."""
+    plugin(t, "x", "stops", mode="decline")
+    h = t.headless()
+    try:
+        d = Debug(h, "x")
+        p = d.until(lambda p: p.get("problem"), "problem")
+        t.check(p.get("failed") == 1 and "as asked" in p["problem"] and "why" not in p,
+                f"declined: {p}")
+        d.breaks("decline")
+        d.do("on")
+        s = d.stop()
+        t.check(s["kind"] == "entry" and s["call"] == "_initialize" and
+                stopstack(s) == ["initialize:initialize"] and "sid" not in s, f"first: {s}")
+        s = d.to("continue")
+        t.check(s["kind"] == "breakpoint" and s["call"] == "prospero_init" and
+                stopstack(s) == ["prospero_init:decline"], f"its reason: {s}")
+        d.go("continue")
+        p = d.until(lambda p: not p.get("stop") and p.get("problem"), "problem")
+        t.check(p.get("failed") == 1 and "as asked" in p["problem"] and p["on"] == 1 and
+                not p["debugged"], f"declined again: {p}")
+        d.do("on")
+        s = d.stop()
+        t.check(s["kind"] == "entry" and stopstack(s) == ["initialize:initialize"],
+                f"once more: {s}")
+        d.to("continue")
+        d.go("continue")
+        d.until(lambda p: not p.get("stop") and p.get("problem"), "problem")
+
+        # Its settings changed, in one write, it loads again, still debugged
+        t.host.write(t.config, t.host.read(t.config).replace("mode = decline", "mode = trap"))
+        s = d.stop()
+        t.check(s["kind"] == "trap" and "unreachable" in s.get("why", "") and
+                stopstack(s) == ["prospero_init:inittrap"], f"its trap: {s}")
+        r = d.call("go", how="over", stop=s["id"])
+        t.check(r.get("ok") == 0 and r.get("err") == "it has failed, so it can't step" and
+                d.state().get("stop", {}).get("id") == s["id"], f"no step from a trap: {r}")
+        d.go("continue")
+        p = d.until(lambda p: not p.get("stop") and p.get("problem"), "problem")
+        t.check("unreachable" in p["problem"], f"trapped: {p}")
+        log = pluglog(t, "x")
+        t.check(f"at prospero_init, stops.c:{stopsline('inittrap')[0]} " in log, f"log: {log}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=40)
+def plugin_debug_build(t):
+    """A build loading for debugging that stops in its prospero_init, its
+    breakpoints and its source's lines known, while the plain one goes
+    on: a call of it ends, no stop its. One built again while it is
+    debugged loads by itself, with no mail to the engine, its breakpoints
+    in place, in its prospero_init too; while a call of it is stopped,
+    the new build waits for the call, which goes on in the old one."""
+    path = plugin(t, "x", "stops")
+
+    def build(n):
+        t.host.write(path, stopswasm(n))
+
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        d = Debug(h, "x")
+        d.breaks("toloop")
+        d.breaks("ready")
+        d.do("on")
+        s = d.stop()
+        p = d.state()
+        t.check(not p["debugged"] and p["loading"] and s["call"] == "prospero_init" and
+                stopstack(s) == ["prospero_init:ready"] and
+                [b.get("at") for b in p["breaks"]] == [b["line"] for b in p["breaks"]],
+                f"stopped as it loads: {p}")
+        found = h.call("debug", op="find", path=STOPS)["plugins"]
+        t.check(len(found) == 1 and found[0].get("lines"), f"its lines: {found}")
+        cmdgo(h, sid, ["loop", {}])
+        ended(h, sid, 1)
+        t.check(h.all("tool.end", sid)[-1]["text"] == "1" and
+                d.state()["stop"]["id"] == s["id"], "the plain build goes on")
+        d.do("break", **{"break": p["breaks"][1]["id"], "remove": 1})
+        d.go("continue")
+        d.until(lambda p: p["debugged"] and not p["loading"], "build for debugging")
+        log = lambda: pluglog(t, "x").count("ready: ")
+        n = log()
+        build(1)
+        p = d.until(lambda p: log() > n and p["debugged"] and not p["loading"], "new build")
+        t.check(p["breaks"][0].get("at") == stopsline("toloop")[0], f"its breakpoint: {p}")
+        cmdgo(h, sid, ["loop", {}])
+        s = d.stop()
+        build(2)
+        p = d.until(lambda p: p["loading"], "newer build")
+        time.sleep(1.5)
+        p = d.state()
+        t.check(p["loading"] and p["stop"]["id"] == s["id"], f"it waits: {p}")
+        d.go("continue")
+        ended(h, sid, 2)
+        t.check(h.all("tool.end", sid)[-1]["text"] == "1", "the call's result")
+        p = d.until(lambda p: p["debugged"] and not p["loading"], "newest build")
+        cmdgo(h, sid, ["loop", {}])
+        t.check(stopstack(d.stop()) == ["prospero_tool:toloop"], "it stops too")
+        d.go("continue")
+        ended(h, sid, 3)
+        d.breaks("ready")
+        build(3)
+        s = d.stop()
+        p = d.state()
+        t.check(stopstack(s) == ["prospero_init:ready"] and p["loading"] and p["debugged"],
+                f"stopped as it is built again: {p}")
+        d.go("continue")
+        d.until(lambda p: not p["loading"], "the last build")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=60)
+def plugin_debug_held(t):
+    """A stop outlasts the limits that would end its call: a web search's
+    30 s (1 s here), as its plugin encodes the request, and a tool's
+    timeout. Both, going on, end as ever. As debugging ends, a call still
+    held has its time anew, not the time it was held."""
+    plugin(t, "x", "stops", _tool_timeout=1)
+    webconf(t, search="stops", url=None, ask="false")
+    h = t.headless(env=webenv(t, PROSPERO_TEST_MINUTE_MS="2000"))
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        d = Debug(h, "x")
+        d.breaks("encoded")
+        d.breaks("wait")
+        d.on()
+        cmdgo(h, sid, ["web_search", {"query": f"stops {t.nonce}"}])
+        s = d.stop()
+        t.check(s["kind"] == "breakpoint" and s["call"] == "prospero_search_encode" and
+                s.get("sid") == sid and stopstack(s) == ["prospero_search_encode:encoded"],
+                f"a search stopped: {s}")
+        time.sleep(2.5)
+        t.check(not h.all("tool.end", sid), "the search waits")
+        d.go("continue")
+        ended(h, sid, 1)
+        end = h.all("tool.end", sid)[-1]
+        t.check(end["status"] == "ok" and "https://example.com/" in end["text"],
+                f"its hits: {end}")
+
+        cmdgo(h, sid, ["wait", {}])
+        s = d.stop()
+        t.check(s["tool"] == "wait", f"a tool stopped: {s}")
+        time.sleep(12.5)  # its session waits 10 s more than its timeout
+        t.check(not h.all("tool.end", sid)[1:], "the tool waits")
+        d.do("off")
+        ended(h, sid, 2)
+        end = h.all("tool.end", sid)[-1]
+        t.check(end["status"] == "ok" and end["text"] == "0", f"its result: {end}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=30)
+def plugin_debug_kept(t):
+    """Breakpoints stay across a restart, without debugging, each with
+    its file, its line's text and whether it is off; and as the plugin
+    loads for debugging, one whose line has moved in its file since goes
+    where its text is. A plugin taken out of the configuration is
+    debugged no more, its call failing; put back, its breakpoints are
+    there. One in its prospero_init is moved before that runs."""
+    conf = t.host.read(t.config)
+    plugin(t, "x", "stops")
+    with_x = t.host.read(t.config)
+    file = putstops(t)
+    h = t.headless()
+    try:
+        d = Debug(h, "x")
+        d.state()
+        d.breaks("toloop", file=file)
+        d.breaks("reply", file=file, off=1)
+        was = d.state()["breaks"]
+        t.check([b.get("off") for b in was] == [0, 1] and was[0]["file"] == file,
+                f"set: {was}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+    kept = json.loads(t.host.read(t.host.join(t.state, "plugins", "breakpoints.json")))
+    t.check([b["line"] for b in kept["breakpoints"]] == [b["line"] for b in was],
+            f"kept: {kept}")
+    t.put("stops.c", "// Another line\n" + stopstext())
+    h = t.headless()
+    try:
+        d = Debug(h, "x")
+        p = d.state()
+        same = lambda b: {k: b.get(k) for k in ("source", "file", "line", "text", "off")}
+        t.check(not p["on"] and [same(b) for b in p["breaks"]] == [same(b) for b in was],
+                f"read: {p}")
+        p = d.on()
+        t.check([b["line"] for b in p["breaks"]] == [b["line"] + 1 for b in was],
+                f"followed: {p}")
+
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        d.do("go", how="pause")
+        cmdgo(h, sid, ["loop", {}])
+        d.stop()
+        t.host.write(t.config, conf)  # which is looked at once a second
+        ended(h, sid, 1)
+        end = h.all("tool.end", sid)[-1]
+        t.check(end["status"] == "error", f"its call: {end}")
+        t.check(h.call("debug", op="state")["plugins"] == [], "taken out")
+        t.host.write(t.config, with_x)
+        deadline = time.monotonic() + 10
+        while not h.call("debug", op="state")["plugins"] and time.monotonic() < deadline:
+            time.sleep(0.1)
+        p = d.state()
+        t.check(not p["on"] and len(p["breaks"]) == 2, f"put back: {p}")
+
+        t.host.write(file, stopstext())
+        one, two = p["breaks"]
+        t.check(one["id"] != two["id"], f"ids of their own: {p}")
+        d.do("break", **{"break": one["id"], "remove": 1})
+        t.check([b["id"] for b in d.state()["breaks"]] == [two["id"]], "removed")
+        d.do("break", source=STOPS, file=file, line=stopsline("ifdecline")[0],
+             text=stopsline("ready")[1])
+        d.do("on")
+        s = d.stop()
+        t.check(stopstack(s) == ["prospero_init:ready"], f"moved: {s}")
+        d.go("continue")
+        d.until(lambda p: p["debugged"], "build for debugging")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=30)
+def plugin_debug_quit(t):
+    """The engine quits with a call stopped: at once, the call going on,
+    and nothing stops again, nor loads."""
+    plugin(t, "x", "stops")
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        d = Debug(h, "x")
+        for name in ("tool", "reply", "record", "fini"):
+            d.breaks(name)
+        d.on()
+        loads = pluglog(t, "x").count("loading ")
+        cmdgo(h, sid, ["loop", {}])
+        t.check(stopstack(d.stop()) == ["prospero_tool:tool"], "stopped")
+        t0 = time.monotonic()
+        h.send("quit")
+        rc = h.exit()
+        took = time.monotonic() - t0
+        t.check(rc == 0 and took < 4, f"exit {rc} after {took:.1f} s")
+        log = pluglog(t, "x")
+        t.check(log.count("loading ") == loads, f"nothing loaded: {log}")
+    finally:
+        h.close()
+
+
+@scenario(bound=40)
+def plugin_debug_breaks(t):
+    """Breakpoints: set twice, one is one; changed by its id, by its line
+    and whether it is off; and no more than a plugin may have. A pause
+    while a call is stopped changes nothing, and one to come is undone by
+    going on. What can't be is refused, with the reason, a stop as it
+    was."""
+    plugin(t, "x", "stops")
+    with headless(t) as h:
+        d = Debug(h, "x")
+
+        def refused(why, op, **fields):
+            r = d.call(op, **fields)
+            t.check(r.get("ok") == 0 and why in r.get("err", ""), f"{op} {fields}: {r}")
+
+        refused("it isn't being debugged", "go", how="pause")
+        refused("source and line are required", "break", source=STOPS)
+        refused("source and line are required", "break", line=3)
+        refused("there is no such line", "break", source=STOPS, line=-1)
+        refused("there is no such breakpoint", "break", **{"break": 99, "off": 1})
+        refused("op is unknown", "nosuch")
+        d.breaks("less")
+        d.breaks("less")
+        b = d.state()["breaks"]
+        t.check(len(b) == 1 and "at" not in b[0], f"set twice: {b}")
+        one = b[0]["id"]
+        line, text = stopsline("reply")
+        d.do("break", **{"break": one, "line": line, "text": text})
+        d.do("break", **{"break": one, "off": 1})
+        p = d.on()
+        b = p["breaks"][0]
+        t.check((b["id"], b["line"], b["text"], b["off"], b["at"]) == (one, line, text, 1, line),
+                f"moved, and off: {b}")
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        cmdgo(h, sid, ["loop", {}])
+        ended(h, sid, 1)
+        d.do("break", **{"break": one, "off": 0})
+        cmdgo(h, sid, ["loop", {}])
+        s = d.stop()
+        t.check(stopstack(s) == ["prospero_tool:reply"], f"on again: {s}")
+        d.do("go", how="pause")
+        p = d.state()
+        t.check(p["stop"]["id"] == s["id"] and p["next"] == 0, f"it is stopped already: {p}")
+        last = len(stopstext().splitlines())
+        refused("there is no code there", "go", how="line", stop=s["id"], source=STOPS,
+                line=last, text="")
+        refused("how is unknown", "go", how="sideways", stop=s["id"])
+        t.check(d.state()["stop"]["id"] == s["id"], "it stays")
+        d.go("continue")
+        ended(h, sid, 2)
+        d.do("go", how="pause")
+        d.do("go", how="continue")
+        t.check(d.state()["next"] == 0, "the pause to come is undone")
+        for i in range(127):
+            d.do("break", source=STOPS, line=1000 + i, text="x")
+        refused("as many breakpoints", "break", source=STOPS, line=5000, text="x")
+
+
+@scenario(bound=40)
+def plugin_debug_news(t):
+    """The record that something has changed has the state's own numbers,
+    of which loads moves as a plugin loads or is no more. It comes for a
+    pause to come, and for its undoing; as a newer build takes over once
+    the call that it waited for has ended; and as the configuration turns
+    the plugin off."""
+    conf = t.host.read(t.config)
+    path = plugin(t, "x", "stops")
+    withx = t.host.read(t.config)
+    with headless(t) as h:
+        d = Debug(h, "x")
+
+        def told():
+            r = h.call("debug", op="state")
+            h.wait(lambda e: e.get("ev") == "debug" and
+                   (e["rev"], e["loads"]) == (r["rev"], r["loads"]))
+            return r
+
+        def news(how):
+            rev = told()["rev"]
+            d.do("go", how=how)
+            h.wait(lambda e: e.get("ev") == "debug" and e["rev"] > rev)
+
+        d.breaks("wait")
+        d.on()
+        loads = told()["loads"]
+        d.do("on")  # Reload
+        t.check(told()["loads"] > loads, "a load more")
+        d.until(lambda p: p["debugged"] and not p["loading"], "the build loaded again")
+        news("pause")
+        news("continue")
+
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        cmdgo(h, sid, ["wait", {}])
+        d.stop()
+        t.host.write(path, stopswasm(1))
+        d.until(lambda p: p["loading"], "newer build")
+        d.go("continue")
+        d.until(lambda p: not p["loading"], "newer build in its place", 5)
+        ended(h, sid, 1)
+
+        t.host.write(t.config, withx.replace("[plugin x]\n", "[plugin x]\nenabled = no\n"))
+        d.until(lambda p: p.get("why") == "it is off (enabled = no)", "why it is off", 6)
+        loads = told()["loads"]
+        t.host.write(t.config, conf)
+        h.wait(lambda e: e.get("ev") == "debug" and e["loads"] > loads)
+
+
+@scenario(bound=30)
+def plugin_debug_calls(t):
+    """Of which call a stop is, and whose: a judgment's names the tool
+    judged, and that of a record its session. A turn cancelled while its
+    call is stopped ends the stop, and the next call stops as ever."""
+    plugin(t, "x", "stops")
+    with headless(t) as h:
+        d = Debug(h, "x")
+        d.breaks("toloop")
+        d.on()
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        cmdgo(h, sid, ["loop", {}])
+        d.stop()
+        h.call("cancel", sid=sid)
+        ended(h, sid, 1)
+        d.until(lambda p: not p.get("stop"), "end of the stop", 5)
+        cmdgo(h, sid, ["loop", {}])
+        t.check(stopstack(d.stop()) == ["prospero_tool:toloop"], "the next one stops")
+        d.go("continue")
+        ended(h, sid, 2)
+
+        d.breaks("judge")
+        cmdgo(h, sid, ["shell", {"command": "echo hi"}])
+        s = d.stop()
+        t.check(s["call"] == "prospero_on_tool_call" and s.get("tool") == "shell" and
+                s.get("sid") == sid and "worker" not in s, f"a judgment: {s}")
+        d.breaks("record")
+        s = d.to("continue")
+        t.check(s["call"] == "prospero_on_record" and s.get("sid") == sid and
+                "tool" not in s and "worker" not in s, f"a record: {s}")
+        d.do("off")
+        ended(h, sid, 3)
+
+
+@scenario(bound=30)
+def plugin_debug_sources(t):
+    """Which file is a plugin's source, among others of its name: below the
+    session's folder, the one that its path's end names, by a link too;
+    and for a module built here, whose sources are where its line info
+    has them, those alone."""
+    path = plugin(t, "x", "stops")
+    t.host.mkdir(t.host.join(t.work, "tests", "plugins"))
+    t.host.mkdir(t.host.join(t.work, "other"))
+    here = putstops(t, "tests", "plugins")
+    with headless(t) as h:
+        d = Debug(h, "x")
+
+        def find(path, cwd=t.work):
+            return h.call("debug", op="find", path=path, cwd=cwd).get("plugins")
+
+        got = find(here)
+        t.check([p["name"] for p in got] == ["x"] and
+                abs(got[0]["built"] / 1000 - time.time()) < 600, f"found: {got}")
+        for other in (putstops(t), putstops(t, "other")):
+            t.check(find(other) == [], f"{other} isn't it: {find(other)}")
+        r = h.call("debug", op="find")
+        t.check(r.get("err") == "path is required", f"no path: {r}")
+        if t.host.windows or not isinstance(t.host, LocalHost):
+            return
+        link = os.path.join(t.base, "link")
+        os.symlink(t.work, link)
+        for cwd in (t.work, link):
+            got = find(os.path.join(link, "tests", "plugins", "stops.c"), cwd)
+            t.check([p["name"] for p in got] == ["x"], f"by a link: {got}")
+
+        own = "/tmp/" + base64.b32encode(os.urandom(5)).decode()[:4].lower()  # as long
+        os.mkdir(own)
+        try:
+            os.makedirs(own + "/tests/plugins")
+            src = own + "/tests/plugins/stops.c"
+            shutil.copy(os.path.join(PLUGINS, "stops.c"), src)
+            t.host.write(path, stopswasm().replace(b"/prospero", own.encode()))
+            d.asked(lambda p: src in d.do("sources")["sources"], "build of its own path")
+            r = d.do("source", source=src, cwd=t.work)
+            t.check(r.get("file") == src, f"where it is: {r}")
+            t.check([p["name"] for p in find(src)] == ["x"], f"found there: {find(src)}")
+            t.check(find(here) == [], f"and not below the session's folder: {find(here)}")
+        finally:
+            shutil.rmtree(own)
+
+
+def leb(d, i):
+    """The LEB128 number at d[i], and where it ends."""
+    r = s = 0
+    while True:
+        r |= (d[i] & 127) << s
+        s += 7
+        i += 1
+        if d[i - 1] < 128:
+            return r, i
+
+
+def stopsplain():
+    """stops's module without its line info, and where the code of each of
+    its functions begins in it, by their names, in order."""
+    d = stopswasm()
+    out, at, names, i = d[:8], [], [], 8
+    while i < len(d):
+        n, k = leb(d, i + 1)
+        end = k + n
+        if d[i] == 0:
+            n, k = leb(d, k)
+            name, k = d[k:k + n], k + n
+            if name.startswith(b".debug"):
+                i = end
+                continue
+            elif name == b"name":
+                while d[k] != 1:  # to the functions' names
+                    n, k = leb(d, k + 1)
+                    k += n
+                _, k = leb(d, k + 1)
+                n, k = leb(d, k)
+                for _ in range(n):
+                    _, k = leb(d, k)
+                    n, k = leb(d, k)
+                    names.append(d[k:k + n].decode())
+                    k += n
+        elif d[i] == 10:
+            n, k = leb(d, k)
+            for _ in range(n):
+                size, k = leb(d, k)
+                locs, c = leb(d, k)
+                for _ in range(locs):
+                    c = leb(d, c)[1] + 1
+                at.append(c - i + len(out))
+                k += size
+        out += d[i:end]
+        i = end
+    return out, dict(zip(names[-len(at):], at))  # past the imports'
+
+
+def linemap(at, first, source="a.c"):
+    """A source map that has each of those functions on a line of its own,
+    the first of them on line first."""
+    def vlq(n):
+        n = 2 * n if n >= 0 else 1 - 2 * n
+        out = ""
+        while n > 31:
+            out += B64[n & 31 | 32]
+            n >>= 5
+        return out + B64[n]
+
+    segs, col, line = [], 0, 0
+    for i, c in enumerate(at.values()):
+        segs.append(vlq(c - col) + "A" + vlq(first - 1 + i - line) + "A")
+        col, line = c, first - 1 + i
+    return json.dumps({"version": 3, "sources": [source], "names": [], "mappings": ",".join(segs)})
+
+
+B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+
+@scenario(bound=60)
+def plugin_debug_map(t):
+    """A plugin debugged by its source map, which is looked at anew too:
+    where it alone has changed; where it comes after its module, what
+    is asked in between notwithstanding; where the new build stops in its
+    prospero_init, the stop staying; and where the module doesn't load,
+    which is tried but once."""
+    path     = plugin(t, "x", "stops")
+    wasm, at = stopsplain()
+    init     = list(at).index("prospero_init")
+
+    def build(n, line):  # written as a build does, the module first
+        t.host.write(path, wasm + bytes([0, 2 + n, 1, 0x78]) + bytes(n))
+        t.host.write(path + ".map", linemap(at, line))
+
+    build(0, 1)
+    with headless(t) as h:
+        d = Debug(h, "x")
+        p = d.on()
+        t.check("why" not in p, f"by its map: {p}")
+        src = d.do("sources")["sources"]
+        t.check(len(src) == 1 and src[0].replace("\\", "/").endswith("/a.c"), f"its source: {src}")
+
+        def first():  # of its lines, as find has them
+            got = h.call("debug", op="find", path=src[0], cwd=t.work)["plugins"]
+            return (got[0].get("lines") or [0])[0] if got else None
+
+        t.check(first() == 1, f"its first line: {first()}")
+        time.sleep(1.1)  # for a file system that knows only seconds
+        t.host.write(path + ".map", linemap(at, 101))
+        d.until(lambda p: p["debugged"] and first() == 101, "the map changed", 6)
+
+        rmfile(t, path + ".map")
+        t.host.write(path, wasm + bytes([0, 3, 1, 0x78, 0]))
+        d.until(lambda p: p.get("why") and not p["loading"], "a build without its map", 6)
+        t.host.write(path + ".map", linemap(at, 201))
+        d.state()
+        d.until(lambda p: "why" not in p and first() == 201, "its map, later", 6)
+
+        loads = lambda: pluglog(t, "x").count("loading ")
+        d.do("break", source=src[0], line=301 + init, text="")
+        build(2, 301)
+        s = d.until(lambda p: p.get("stop"), "stop in its init", 6)["stop"]
+        t.check(s["call"] == "prospero_init" and s["frames"][0]["line"] == 301 + init, f"{s}")
+        time.sleep(1.5)  # the map may have come between two looks
+        s, n = d.stop(), loads()
+        time.sleep(2.5)
+        t.check(d.stop()["id"] == s["id"] and loads() == n, f"the stop stays: {d.state()}")
+        d.go("continue")
+        d.until(lambda p: not p["loading"], "build")
+
+        t.host.write(path, b"\0asm no more")
+        t.host.write(path + ".map", linemap(at, 401))
+        d.until(lambda p: p.get("problem"), "problem", 6)
+        time.sleep(1.5)
+        n = loads()
+        time.sleep(2.5)
+        t.check(loads() == n, f"tried but once: {pluglog(t, 'x')}")
+        build(3, 501)
+        d.until(lambda p: not p.get("problem") and first() == 501, "build that loads", 6)
+
+
+@scenario(bound=30)
+def plugin_debug_whynot(t):
+    """Plugins that can't be debugged say why, aren't, and are not found by
+    their sources: one without line info, one turned off, and one with
+    line info for its toolchain's code alone."""
+    plugin(t, "x", "testplug")
+    plugin(t, "y", "stops", _enabled="no")
+    path     = plugin(t, "z", "stops")
+    wasm, at = stopsplain()
+    core     = "/rustc/0123456789abcdef/library/core/src/a.rs"
+    t.host.write(path, wasm)
+    t.host.write(path + ".map", linemap(at, 1, core))
+    with headless(t) as h:
+        for name, why in (("x", "it has no line info"), ("y", "it is off (enabled = no)"),
+                          ("z", "its own code has no line info, only its toolchain's")):
+            d = Debug(h, name)
+            p = d.state()
+            t.check(why in p.get("why", ""), f"why {name} can't be: {p}")
+            r = d.call("on")
+            t.check(r.get("ok") == 0 and r.get("err") == p["why"] and not d.state()["on"],
+                    f"on: {r}")
+        for path in (STOPS, core):
+            r = h.call("debug", op="find", path=path, cwd=t.work)
+            t.check(r.get("plugins") == [], f"found: {r}")
+
+
+@scenario(bound=30)
+def plugin_debug_dropped(t):
+    """A build for debugging that declines is dropped, and the state says
+    why: the plain one goes on, which nothing stops, nor a pause, until
+    one for debugging takes its place."""
+    plugin(t, "x", "stops", mode="fine")
+    conf = t.host.read(t.config)
+    with headless(t) as h:
+        d = Debug(h, "x")
+        d.until(lambda p: not p["loading"], "plain build")
+        t.host.write(t.config, conf.replace("mode = fine", "mode = decline"))
+        d.asked(lambda p: p.get("problem"), "problem")
+        d.breaks("decline")
+        d.breaks("toloop")
+        d.do("on")
+        s = d.stop()
+        t.check(stopstack(s) == ["prospero_init:decline"] and s["kind"] == "breakpoint", f"{s}")
+        d.go("continue")
+        p = d.until(lambda p: not p.get("stop") and not p["loading"], "its end", 5)
+        t.check(p["on"] == 1 and not p["debugged"] and "as asked" in p.get("problem", "") and
+                not p.get("failed"), f"dropped: {p}")
+        r = d.call("go", how="pause")
+        t.check(r.get("ok") == 0 and "isn't one for debugging" in r.get("err", "") and
+                not d.state()["next"], f"no pause: {r}")
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        cmdgo(h, sid, ["loop", {}])
+        ended(h, sid, 1)
+        t.host.write(t.config, conf)
+        d.until(lambda p: p["debugged"] and not p.get("problem"), "build for debugging", 6)
+        cmdgo(h, sid, ["loop", {}])
+        t.check(stopstack(d.stop()) == ["prospero_tool:toloop"], "it stops")
+        d.go("continue")
+        ended(h, sid, 2)
+
+
+@scenario(bound=30)
+def plugin_debug_slow(t):
+    """A plugin whose prospero_init takes a while is loading until it has
+    ended, which is news, and only then debugged."""
+    plugin(t, "x", "stops", mode="slow")
+    with headless(t) as h:
+        d = Debug(h, "x")
+        # The first init may be over by now, on a busy computer
+        d.until(lambda p: not p["loading"], "end of its init")
+        d.do("on")
+        p = d.state()
+        t.check(p["loading"] == 1 and not p["debugged"], f"loading for debugging: {p}")
+        d.until(lambda p: p["debugged"] and not p["loading"], "build for debugging")
+        d.do("off")
+        p = d.state()
+        t.check(p["loading"] == 1, f"loading plainly: {p}")
+        d.until(lambda p: not p["debugged"] and not p["loading"], "plain build")
+
+
+def debugsearch(t, off):
+    """A search held for 6 s of the 4 s that it may take here, and then
+    answered in 3 s."""
+    plugin(t, "x", "stops")
+    webconf(t, search="stops", url="http://localhost/later", ask="false")
+    with headless(t, **webenv(t, PROSPERO_TEST_MINUTE_MS="8000")) as h:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        d = Debug(h, "x")
+        d.breaks("encoded")
+        d.on()
+        cmdgo(h, sid, ["web_search", {"query": f"stops {t.nonce}"}])
+        d.stop()
+        time.sleep(6)
+        if off:
+            d.do("off")
+        else:
+            d.go("continue")
+        ended(h, sid, 1)
+        end = h.all("tool.end", sid)[-1]
+        t.check(end["status"] == "ok" and "https://example.com/" in end["text"], f"its hits: {end}")
+
+
+@scenario(bound=40)
+def plugin_debug_search(t):
+    """The time for which a stop held a search is none of the search's."""
+    debugsearch(t, 0)
+
+
+@scenario(bound=40)
+def plugin_debug_search_off(t):
+    """Nor is it as debugging ends, which lets the search go on."""
+    debugsearch(t, 1)
+
+
+@scenario(bound=40)
+def plugin_debug_tool_off(t):
+    """As debugging ends, a session waits as long for the tool held as for a
+    new call: not the minute, 60 ms here, for which it waited at a time
+    until then."""
+    plugin(t, "x", "stops", _tool_timeout=1)
+    with headless(t, PROSPERO_TEST_MINUTE_MS="60") as h:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        d = Debug(h, "x")
+        d.breaks("wait")
+        d.on()
+        cmdgo(h, sid, ["wait", {}])
+        d.stop()
+        time.sleep(11.5)
+        t.check(not h.all("tool.end", sid), "the tool waits")
+        d.do("off")
+        ended(h, sid, 1)
+        end = h.all("tool.end", sid)[-1]
+        t.check(end["status"] == "ok" and end["text"] == "0", f"its result: {end}")
 
 
 def main():

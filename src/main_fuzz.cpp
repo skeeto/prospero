@@ -174,7 +174,10 @@
 // list, a line table's up to an end; or it has a reason, and perm is as
 // it was. Each file is there once, and what the lookups say of an offset
 // is what a search of every row does. Read again it is the same, and in
-// little memory the same or "too large", never an exit.
+// little memory the same or "too large", never an exit. The debugger's
+// places in a module (plugdebug.cpp) are sites of its functions, each
+// once and in order, on lines of its own files, and a line's breakpoint
+// goes to one of them at that line or a later one.
 //
 // Without AFL++ it runs one input from standard input.
 //
@@ -2190,6 +2193,55 @@ static void fuzzlines(Arena a, LineInput *in, u64 seed)
     }
 }
 
+// The debugger's places in a module that Swashm takes: sites of its
+// functions, in order, on lines of its own files, as are those that
+// breakpoints go to.
+static void fuzzplaces(Arena a, Str wasm, LineInput *in, u64 seed)
+{
+    Arena perm = carve(&a, wasm.len*SWASHM_LOAD_PERM_PER_BYTE_DEBUG + SWASHM_LOAD_PERM_FIXED);
+    Arena work = carve(&a, wasm.len*SWASHM_LOAD_SCRATCH_PER_BYTE_DEBUG +
+                           SWASHM_LOAD_SCRATCH_FIXED + (1<<18));
+    swashm_Arena      pa = {(char *)perm.beg, (char *)perm.end};
+    swashm_Arena      wa = {(char *)work.beg, (char *)work.end};
+    swashm_LoadConfig lc = {0, SWASHM_LOAD_DEBUG};
+    swashm_Module    *m  = swashm_load(&pa, wa, {wasm.data, wasm.len}, &lc).module;
+    LineInfo          li = {};
+    if (m) {
+        Arena t = carve(&a, linesize(in->line.len, in->map.len).scratch);
+        li = lineinfo(&a, t, in);
+    }
+    if (!li.rows.len) {
+        return;
+    }
+
+    assert(dbgbytes(m) == wasm);
+    iz      most = dbgmost(&li, wasm);
+    DbgSize size = dbgsize(most);
+    Arena   p    = carve(&a, size.perm);
+    Arena   s    = carve(&a, size.scratch);
+    Slice<DbgPlace> all = dbgplaces(&p, s, &li, m, most);
+    for (iz i = 0; i < all.len; i++) {
+        DbgPlace *e = &all[i];
+        assert(!i || e[-1].at<e->at);
+        assert((iz)swashm_debugsite(m, e->at)==e->at && linefunc(&li, e->at)>=0);
+        assert(e->line>0 && e->file>=0 && li.files[e->file].own);
+        assert(dbgplaceat(all, e->at)==e && dbgmine(&li, all, e->at));
+    }
+    static Str texts[] = {"", "} else {", "for (;;) {", "int f(void)", "x = y;"};
+    for (i32 i = 0; i < 16; i++) {
+        LineRow *r  = &li.rows[(li.rows.len-1)*i/15];
+        i32      at = r->line + (i32)(seed>>(2*i) & 3) - 1;
+        i32      to = dbgsettle(&li, all, r->file, at, texts[i % countof(texts)]);
+        b32      is = !to;
+        for (iz k = 0; k<all.len && !is; k++) {
+            is = all[k].file==r->file && all[k].line==to && all[k].flags&PLACE_BREAK;
+        }
+        assert(is && (!to || to>=at));
+        LineRow *w = dbgwhere(&li, r->at);
+        assert(!w || (w->line && w->at<=r->at));
+    }
+}
+
 // A module; or a source map, which begins with a '{'; or else a module's
 // sections apart, after seven lengths of two bytes each: of its code,
 // which is only made up, then .debug_line, _info, _abbrev, _line_str,
@@ -2222,6 +2274,7 @@ static void fuzzlineinfo(Arena a, Str in)
         assert(find(name, "/")<0 && find(name, "\\")<0 && name!="..");
         li.map = data;
         fuzzlines(t, &li, seed);
+        fuzzplaces(t, in, &li, seed);
         return;
     }
 

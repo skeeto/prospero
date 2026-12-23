@@ -1,0 +1,32 @@
+{
+  "name": "stops",
+  "version": "1",
+  "description": "A plugin for the tests of Prospero's debugger.",
+  "settings": {
+    "mode": {
+      "type": "enum",
+      "choices": ["", "decline", "slow", "trap"],
+      "default": "",
+      "description": "What prospero_init does: starts it, declines, takes a while or traps."
+    }
+  },
+  "tool_calls": ["shell"],
+  "records": ["turn.end"],
+  "searches": [{"kind": "stops", "label": "Stops", "url": "http://localhost/"}],
+  "tools": [
+    {"name": "recurse", "readonly": true, "description": "Goes down three calls."},
+    {"name": "tail", "readonly": true, "description": "Goes on by three tail calls."},
+    {"name": "loop", "readonly": true, "description": "Loops."},
+    {"name": "library", "readonly": true, "description": "Calls a library."},
+    {"name": "deep", "readonly": true, "description": "Down and back."},
+    {"name": "forever", "readonly": true, "description": "Round and round."},
+    {"name": "leave", "readonly": true, "description": "A loop to leave."},
+    {"name": "both", "readonly": true, "description": "One line."},
+    {"name": "after", "readonly": true, "description": "After a call."},
+    {"name": "other", "readonly": true, "description": "Another file's."},
+    {"name": "trap", "readonly": true, "description": "Traps."},
+    {"name": "libtrap", "readonly": true, "description": "Traps in a library."},
+    {"name": "wait", "readonly": true, "description": "Waits 100 ms."},
+    {"name": "spin", "readonly": true, "description": "Spends fuel."}
+  ]
+}

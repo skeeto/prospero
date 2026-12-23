@@ -565,7 +565,16 @@ static void vlink(Os *os, Str from, Str to)
 // covers a leading part of the path. Windows paths in tests use '/'.
 static Str os_hostids(Os *, Arena *a) { return clone(a, Str("1000:1000")); }
 
-static b32 os_linkfar(Os *, Arena, Str) { return 0; }
+// A link on the way that goes to a network's path, on any host here.
+static b32 os_linkfar(Os *os, Arena, Str path)
+{
+    b32 r = 0;
+    for (VLink *l = os->links; l; l = l->next) {
+        r |= startswith(l->to, "//") && fsunder(l->from, 0, path, 0);
+    }
+    return r;
+}
+
 static b32 os_haslink(Os *, Arena, Str, iz) { return 0; }
 
 static Str os_farmount(Os *os, Arena *, Str path)
@@ -867,6 +876,7 @@ static Str istr(Arena *a, i64 v)
 #include "test/admit_test.cpp"
 #include "test/lineinfo_test.cpp"
 #include "test/plugin_test.cpp"
+#include "test/debug_test.cpp"
 #include "test/compact_test.cpp"
 #include "test/playback_test.cpp"
 #include "test/search_test.cpp"
@@ -999,6 +1009,7 @@ int main()
     test_admit(&t);
     test_lineinfo(&t);
     test_plugin(&t);
+    test_debug(&t);
     test_compact(&t);
     test_playback(&t);
     test_search(&t);

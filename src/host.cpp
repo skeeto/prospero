@@ -268,6 +268,9 @@ struct HostClient {
     b32         away;      // and the engine was told it has no stream
     b32         termed;    // it opened a terminal: the engine hears of its
                            // link too (relay.peer)
+    b32         debugs;    // it has asked for the plugins' debugging, so it
+                           // is told of the news there, and it lasts for it
+    b32         news;      // and is owed that, which it had no room for
 };
 
 struct HostConn {
@@ -505,12 +508,12 @@ static void hostreply(Host *, HostClient *, Arena, i64, b32, Str, Str);
 // it: models once its endpoints answer, mcp.auth and mcp.code once their
 // servers do, git with status once git is done, config.get with refresh
 // once its includes are fetched, skill.fetch once its skill is, and
-// fs.read, fs.stat and dir once a worker answers (fswork.cpp).
+// fs.read, fs.stat, dir and debug's once a worker answers (fswork.cpp).
 static b32 hostlate(i32 cmd)
 {
     return cmd==CMD_MODELS || cmd==CMD_MCPAUTH || cmd==CMD_MCPCODE || cmd==CMD_GIT ||
            cmd==CMD_EPAUTH || cmd==CMD_CONFIGGET || cmd==CMD_SKILLFETCH ||
-           cmd==CMD_FSREAD || cmd==CMD_FSSTAT || cmd==CMD_DIR;
+           cmd==CMD_FSREAD || cmd==CMD_FSSTAT || cmd==CMD_DIR || cmd==CMD_DEBUG;
 }
 
 // Send a command to the engine under a fresh id, the line as a parsed
@@ -718,6 +721,13 @@ static void hostdrop(Host *h, HostClient *c, Arena scratch)
     }
     if (c->offered || c->termed) {
         hostrelaypeer(h, scratch, c, "gone");  // its calls lost, terminals hung up
+    }
+    b32 debugs = 0;
+    for (HostClient *o = h->clients; o; o = o->next) {
+        debugs |= o->debugs && !o->gone;
+    }
+    if (c->debugs && !debugs) {
+        enginecmd(h->e, "{\"cmd\":\"debug\",\"op\":\"off\",\"all\":1}");  // the last of them
     }
     for (i32 i = 0; i < HOST_RELAYS; i++) {
         if (h->relays[i].client == c) {
@@ -1179,6 +1189,10 @@ static void hostcommand(Host *h, HostClient *c, Arena scratch, Str line)
         }
         q = hostforward(h, scratch, j, cmd, HOSTCMD_CLIENT, -1, -1);
         break;
+    case CMD_DEBUG:
+        c->debugs = 1;
+        q = hostforward(h, scratch, j, cmd, HOSTCMD_CLIENT, -1, -1);
+        break;
     default:
         q = hostforward(h, scratch, j, cmd, HOSTCMD_CLIENT, -1, -1);
     }
@@ -1277,7 +1291,8 @@ static void hostreplied(Host *h, Arena scratch, EvRec *r, Str line)
             i64 turns = jsonint(jsonget(r->root, "turns"), 0);
             i64 jobs  = jsonint(jsonget(r->root, "jobs"), 0);
             i64 terms = jsonint(jsonget(r->root, "terms"), 0);  // away clients'
-            if (turns || jobs || terms) {
+            i64 debugs = jsonint(jsonget(r->root, "debugs"), 0);  // for them too
+            if (turns || jobs || terms || debugs) {
                 h->busyat = now;
             }
             hostquiet(h, scratch, now, 1);
@@ -1429,6 +1444,11 @@ static void hostrecord(Host *h, Arena scratch, Str line)
             if (!c->gone) {
                 hostput(c, line, hostreserve(c));
             }
+        }
+        return;
+    } else if (r.ev == EV_DEBUG) {
+        for (HostClient *c = h->clients; c; c = c->next) {
+            c->news |= c->debugs && !c->gone && !hostput(c, line, hostreserve(c));
         }
         return;
     } else if (r.ev==EV_TERM || r.ev==EV_TERMEND || r.ev==EV_TERMBUSY) {
@@ -1761,6 +1781,18 @@ static void hostbye(Host *h)
     }
 }
 
+// Tell the clients that missed news of the plugins being debugged that
+// there is some, once there is room for it: a stop would else go unseen.
+static void hostnews(Host *h, Arena scratch)
+{
+    Buf   b(&scratch, 128);
+    EvOut w    = evbegin(&b, {}, 0, os_time(h->os), EV_DEBUG);
+    Str   line = evend(&w);
+    for (HostClient *c = h->clients; c; c = c->next) {
+        c->news = c->news && !hostput(c, line, hostreserve(c));
+    }
+}
+
 static i32 hostloop(Host *h)
 {
     Os *os = h->os;
@@ -1785,6 +1817,7 @@ static i32 hostloop(Host *h)
                 for (HostSub *s = c->subs; s; s = s->next) {
                     s->catchup = 1;
                 }
+                c->news = c->debugs;
             }
             hostown(h, newarena(h->scratch), CMD_STATUS, HOSTCMD_QUIET, {}, -1, -1);
         }
@@ -1855,6 +1888,7 @@ static i32 hostloop(Host *h)
             }
         }
         hostrelaymore(h, newarena(h->scratch));
+        hostnews(h, newarena(h->scratch));
         for (HostClient *c = h->clients; c; c = c->next) {
             for (HostSub *s = c->subs; s && c->conn; s = s->next) {
                 if (s->catchup) {

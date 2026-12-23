@@ -393,6 +393,7 @@ class Client:
         self.stream = None
         self.records = []
         self.lines = []
+        self.lock = threading.Lock()  # of nextcmd: a test's threads may each call
         self.nextcmd = 0
 
     def attach(self, reconnect=False, extra=(), env=None):
@@ -412,13 +413,19 @@ class Client:
         return self.lines + (self.stream.lines if self.stream else [])
 
     def call(self, cmd, timeout=20, **fields):
-        self.nextcmd += 1
-        i = self.nextcmd
+        i = self.send(cmd, **fields)
+        return self.stream.wait(lambda r: r.get("ev") == "reply" and r.get("id") == i,
+                                timeout, f"reply to {cmd}")
+
+    def send(self, cmd, **fields):
+        """A command, its reply not waited for: returns its id."""
+        with self.lock:
+            self.nextcmd += 1
+            i = self.nextcmd
         obj = {"cmd": cmd, "id": i}
         obj.update(fields)
         self.stream.command(obj)
-        return self.stream.wait(lambda r: r.get("ev") == "reply" and r.get("id") == i,
-                                timeout, f"reply to {cmd}")
+        return i
 
 
 # Scenarios
@@ -1787,8 +1794,10 @@ def fs_burst(t):
     their replies far more than the host's inbox (PROSPERO_TEST_HOSTINBOX,
     1 MiB) holds: each is answered exactly once, with its own part or
     lost (the reply was lost: try again, which the engine sends for a
-    reply it could not post), and the host still answers after. Whether
-    the inbox overflows depends on scheduling, so the count is shown."""
+    reply it could not post), and the host still answers after. A client
+    that debugs plugins is told of news, in case that was lost too.
+    Whether the inbox overflows depends on scheduling, so the count is
+    shown."""
     env = dict(t.env, PROSPERO_TEST_HOSTINBOX=str(1 << 20))
     blob = os.urandom(4 << 20)
     path = os.path.join(t.work, "big.bin")
@@ -1797,6 +1806,7 @@ def fs_burst(t):
     c = Client(t)
     s = c.attach(env=env)
     t.check(c.call("hello").get("ok") == 1, "hello")
+    t.check(c.call("debug", op="state").get("ok") == 1, "debug state")
     ids = []
     offs = {}
     for k in range(16):
@@ -1821,6 +1831,7 @@ def fs_burst(t):
     counts = [sum(1 for x in s.records if x.get("ev") == "reply" and x.get("id") == i)
               for i in ids]
     t.check(counts == [1] * 16, f"each answered once: {counts}")
+    t.check(not lost or any(x.get("ev") == "debug" for x in s.records), "news of debugging")
     print(f"  fs_burst: {oks} read, {lost} lost", flush=True)
     s.disconnect()
 
@@ -5877,6 +5888,271 @@ def relay_plugin(t):
         log = open(os.path.join(t.state, "plugins", "logs", "tt@testbox.log"),
                    encoding="utf-8").read()
         t.check("this machine has no network, so its plugins reach none" in log, f"log {log!r}")
+    finally:
+        rl.stop = True
+
+
+# Debugging plugins (src/debughost.cpp): stops's lines, by the comment
+# //@NAME that ends each, and its source's path as its build has it
+
+STOPS = "/prospero/tests/plugins/stops.c"
+
+
+def stopsline(name):
+    """The number of stops.c's line with a name, and its text."""
+    with open(os.path.join(PLUGINS, "stops.c"), encoding="utf-8", newline="") as f:
+        for i, line in enumerate(f.read().splitlines()):
+            if line.endswith(f"//@{name}"):
+                return i + 1, line.strip()
+    raise Failure(f"no line {name} in stops.c")
+
+
+def debugstate(c, name="x"):
+    r = c.call("debug", op="state")
+    if r.get("ok") != 1:
+        raise Failure(f"debug state: {r}")
+    return next((p for p in r["plugins"] if p["name"] == name), {})
+
+
+def debugbreak(c, at, name="x"):
+    line, text = stopsline(at)
+    r = c.call("debug", op="break", plugin=name, source=STOPS, line=line, text=text)
+    if r.get("ok") != 1:
+        raise Failure(f"debug break: {r}")
+
+
+def debugheard(c):
+    return sum(r.get("ev") == "debug" for r in c.stream.records)
+
+
+def debuguntil(c, pred, what, name="x", timeout=15):
+    """A plugin's debugging once pred holds of it, asked for only as the
+    record comes."""
+    deadline = time.monotonic() + timeout
+    while True:
+        n = debugheard(c)
+        p = debugstate(c, name)
+        if pred(p):
+            return p
+        while debugheard(c) <= n:
+            if time.monotonic() > deadline:
+                raise Failure(f"no {what}, and no news: {p}")
+            time.sleep(0.02)
+
+
+def stopsplugin(t, *more, conf=""):
+    path = os.path.join(PLUGINS, "stops.wasm").replace("\\", "/")
+    t.write_config(t.args.url, conf + "".join(f"[plugin {name}]\npath = {path}\n"
+                                              for name in ("x", *more)))
+
+
+@scenario
+def debug_clients(t):
+    """A plugin being debugged is so for every client: a stop is heard of
+    by each that has asked about debugging, and by no other. It lasts
+    while one of them is there or only cut off; as the last goes for
+    good, the call goes on, and each plugin debugged loads plainly."""
+    stopsplugin(t, "y")
+    a, b, other = Client(t), Client(t), Client(t)
+    for c in (a, b, other):
+        c.attach()
+        t.check(c.call("hello").get("ok") == 1, "hello")
+    sid = other.call("new", cwd=t.work, model=t.model("command_calls"))["sid"]
+    t.check(debugstate(a)["on"] == 0 and debugstate(b)["on"] == 0, "not yet")
+    for name in ("x", "y"):
+        r = a.call("debug", op="on", plugin=name)
+        t.check(r.get("ok") == 1, f"on: {r}")
+        for c in (a, b):
+            debuguntil(c, lambda p: p["debugged"], "build for debugging", name)
+    debugbreak(a, "tool")
+    other.call("prompt", sid=sid, text=json.dumps([["loop", {}]]))
+    stops = [debuguntil(c, lambda p: p.get("stop"), "stop")["stop"] for c in (a, b)]
+    t.check(stops[0] == stops[1] and stops[0]["sid"] == sid and
+            stops[0]["frames"][0]["line"] == stopsline("tool")[0], f"both see it: {stops}")
+    t.check(debugheard(other) == 0, "one that never asked hears nothing")
+
+    a.stream.disconnect()
+    time.sleep(0.5)
+    t.check(debugstate(b).get("stop") == stops[0], "one is left: it stays")
+    b.stream.kill()
+    time.sleep(1.5)
+    b.attach(reconnect=True)
+    t.check(debugstate(b).get("stop") == stops[0], "the last only cut off: it stays")
+    ends = lambda: [r for r in other.all() if r.get("ev") == "tool.end"]
+    t.check(not ends(), "the call waits")
+    b.stream.disconnect()
+    other.stream.wait(lambda r: r.get("ev") == "turn.end" and r.get("sid") == sid,
+                      what="turn.end")
+    t.check([(e["status"], e["text"]) for e in ends()] == [("ok", "1")], f"went on: {ends()}")
+    p = debuguntil(other, lambda p: not p["debugged"] and not p["loading"], "plain build")
+    t.check(not p["on"] and len(p["breaks"]) == 1, f"off, its breakpoint kept: {p}")
+    p = debuguntil(other, lambda p: not p["debugged"] and not p["loading"], "plain build", "y")
+    t.check(not p["on"], f"off too: {p}")
+    other.stream.disconnect()
+
+
+@scenario
+def debug_idle(t):
+    """A host whose only client is cut off as it debugs a plugin doesn't
+    exit for want of work: what is being debugged stays so."""
+    stopsplugin(t)
+    c = Client(t)
+    c.attach(extra=("--idle", "1"))
+    c.call("hello")
+    c.call("debug", op="on", plugin="x")
+    debuguntil(c, lambda p: p["debugged"], "build for debugging")
+    pids = t.hostpids()
+    c.stream.kill()
+    time.sleep(4)
+    t.check(pids and t.hostpids() == pids, f"the host stays: {pids} {t.hostpids()}")
+    c.attach(reconnect=True)
+    t.check(debugstate(c)["on"] == 1, "still debugged")
+    c.stream.disconnect()
+
+
+@scenario
+def debug_late(t):
+    """What a file worker finds comes after later commands' replies, and
+    isn't given up for lost at them."""
+    stopsplugin(t)
+    c = Client(t)
+    s = c.attach()
+    c.call("hello")
+    debuguntil(c, lambda p: not p["loading"], "its module")
+    ids = [c.send("debug", op="find", path=STOPS, cwd=t.work) for _ in range(20)]
+    c.call("status")
+    got = [s.wait(lambda r: r.get("ev") == "reply" and r.get("id") == i, 20, f"reply {i}")
+           for i in ids]
+    bad = [r for r in got if r.get("ok") != 1 or not r.get("plugins")]
+    t.check(not bad, f"{len(bad)} of 20: {bad[:2]}")
+    c.stream.disconnect()
+
+
+@scenario
+def debug_news(t):
+    """News of the plugins being debugged that a client had no room for,
+    its link behind, comes once there is room, so that it asks: a stop is
+    never left unseen."""
+    stopsplugin(t)
+    keep = 8192
+    env = dict(t.env, PROSPERO_TEST_KEEPMAX=str(keep))
+    r = Raw(t, env)
+    try:
+        r.write(r.regular({"cmd": "hello", "id": 1, "proto": 0}))
+        r.write(r.regular({"cmd": "debug", "id": 2, "op": "state"}))
+        regs = r.wait(3)
+        t.check(len(regs) == 3 and json.loads(regs[2]).get("plugins"), f"its state: {regs}")
+        cid, room, news = 2, keep - sum(13 + len(d) for d in regs), 300
+        base = 0
+        while room >= news:
+            k = max(1, min(room - news - base, 200)) if base else 1
+            cid += 1
+            r.write(r.regular({"cmd": "close", "id": cid, "sid": "a" * k}))
+            regs = r.wait(len(regs) + 1)
+            base = 13 + len(regs[-1]) - k
+            room = keep - sum(13 + len(d) for d in regs)
+            if room - base <= 0:
+                break
+        t.check(0 < room < news, f"room left {room}")
+        c = Client(t)
+        c.attach(reconnect=True, env=env)
+        c.call("hello")
+        c.call("debug", op="on", plugin="x")
+        debuguntil(c, lambda p: p["debugged"], "build for debugging")
+        time.sleep(0.5)
+        n = len(r.wait(0, 0))
+        t.check(n == len(regs), f"no room for the news: {r.wait(0, 0)[len(regs):]}")
+        r.write(HEAD.pack(ACK, 0, n, 0))
+        regs = r.wait(n + 1)
+        t.check(len(regs) == n + 1 and json.loads(regs[-1]).get("ev") == "debug",
+                f"the news: {regs[n:]}")
+        c.stream.disconnect()
+    finally:
+        r.close()
+
+
+def servedsearch(t, minute, held, off, url):
+    """A search run here for a thin engine, its plugin stopped for so many
+    seconds as it encodes the request, then let go on, or debugging ended."""
+    stopsplugin(t, conf=f"[web]\nsearch = stops\nurl = {url}\n")
+    c = Client(t)
+    c.attach(env=dict(t.env, PROSPERO_TEST_WEB=t.args.url, PROSPERO_TEST_MINUTE_MS=minute))
+    c.call("hello")
+    c.call("debug", op="on", plugin="x")
+    debuguntil(c, lambda p: p["debugged"], "build for debugging")
+    debugbreak(c, "encoded")
+    sv  = Served(t, c)
+    cid = sv.call(json.dumps({"query": f"stops {t.nonce}"}).encode(), path="search",
+                  endpoint="", keep=0)
+    s = debuguntil(c, lambda p: p.get("stop"), "stop")["stop"]
+    t.check(s["call"] == "prospero_search_encode", f"stopped: {s}")
+    time.sleep(held)
+    t.check(not [r for r in sv.records(cid) if "done" in r], f"it waits: {sv.records(cid)}")
+    if off:
+        c.call("debug", op="off", plugin="x")
+    else:
+        c.call("debug", op="go", plugin="x", how="continue", stop=s["id"])
+    d = sv.done(cid)
+    t.check(d["err"] == "ok" and "https://example.com/" in sv.text(cid),
+            f"its hits: {d} {sv.text(cid)[:300]}")
+    c.stream.disconnect()
+
+
+@scenario
+def relay_debug_search(t):
+    """A search run for a thin engine outlasts a stop longer than all the
+    time it may take, 1 s here."""
+    servedsearch(t, "2000", 2.5, 0, "http://localhost/")
+
+
+@scenario
+def relay_debug_search_off(t):
+    """One has its time anew as debugging ends: 4 s here, of which its
+    answer takes 3, after a stop of 6."""
+    servedsearch(t, "8000", 6, 1, "http://localhost/later")
+
+
+@scenario
+def relay_plugin_debug(t):
+    """A delivered plugin debugged where it runs: its sources are on the
+    computer that delivered it, so a file there is one by its path alone,
+    and none is looked for here; its tool stops at a breakpoint, and
+    goes on."""
+    thinconfig(t)
+    model = t.model("relay_plugin")
+    st, mod = plugoffer("st", "stops")
+    c, rl = relayclient(t, model, plugins=[st], plugmods={"st": mod})
+    try:
+        name = c.call("plugins")["plugins"][0]["name"]
+        p = debuguntil(c, lambda p: p and "why" not in p, "its module", name)
+        t.check(p.get("from") == "testbox", f"delivered: {p}")
+        c.call("debug", op="on", plugin=name)
+        debuguntil(c, lambda p: p["debugged"], "build for debugging", name)
+
+        def find(path, **kw):
+            r = c.call("debug", op="find", path=path, cwd=t.work, **kw)
+            return [(p["name"], p["source"], bool(p.get("lines"))) for p in r["plugins"]]
+
+        t.check(find(STOPS, away=1) == [(name, STOPS, True)], f"there: {find(STOPS, away=1)}")
+        shutil.copy(os.path.join(PLUGINS, "stops.c"), t.work)
+        here = os.path.join(t.work, "stops.c").replace("\\", "/")
+        t.check(find(STOPS) == [] and find(here) == [] and find(here, away=1) == [],
+                f"not here: {find(STOPS)} {find(here)} {find(here, away=1)}")
+        r = c.call("debug", op="source", plugin=name, source=STOPS, cwd=t.work)
+        t.check(r.get("ok") == 0 and "on the computer that delivered it" in r.get("err", ""),
+                f"where: {r}")
+        debugbreak(c, "reply", name)
+        RELAYPLUG["calls"] = [("loop", {})]
+        ends = []
+        turn = threading.Thread(target=lambda: ends.append(relayturn(t, c, "go")))
+        turn.start()
+        s = debuguntil(c, lambda p: p.get("stop"), "stop", name)["stop"]
+        t.check(s["tool"] == "loop" and s["frames"][0]["line"] == stopsline("reply")[0],
+                f"stopped: {s}")
+        c.call("debug", op="go", plugin=name, how="continue", stop=s["id"])
+        turn.join(20)
+        te = ends[0][1] if ends else []
+        t.check([(e["status"], e["text"]) for e in te] == [("ok", "1")], f"its result: {te}")
     finally:
         rl.stop = True
 
