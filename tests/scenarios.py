@@ -281,7 +281,13 @@ class SshHost:
         if isinstance(data, str):
             data = data.encode()
         b = base64.b64encode(data).decode()
-        self.sh(f"echo {b} | base64 -d > {shlex.quote(path)}")
+        q = shlex.quote(path)
+        if path.endswith("prospero.ini"):
+            # In one step: an engine that looks just then (once a second
+            # as it debugs a plugin) would find the file still empty
+            self.sh(f"echo {b} | base64 -d > {q}.new && mv -f {q}.new {q}")
+        else:
+            self.sh(f"echo {b} | base64 -d > {q}")
 
     def read(self, path):
         out = self.sh(f"if [ -f {shlex.quote(path)} ]; then base64 {shlex.quote(path)}; "
@@ -32095,6 +32101,13 @@ def plugin_debug_sources(t):
             got = find(os.path.join(link, "tests", "plugins", "stops.c"), cwd)
             t.check([p["name"] for p in got] == ["x"], f"by a link: {got}")
 
+        # Where a tab has it by another path, that one; else its own
+        other = putstops(t, "other")
+        tab   = os.path.join(link, "tests", "plugins", "stops.c")
+        for tabs, want in (([], here), ([other], here), ([other, "/none/stops.c", tab], tab)):
+            r = d.do("source", source=STOPS, cwd=t.work, tabs=tabs)
+            t.check(r.get("file") == want, f"where it is, of {tabs}: {r}")
+
         own = "/tmp/" + base64.b32encode(os.urandom(5)).decode()[:4].lower()  # as long
         os.mkdir(own)
         try:
@@ -32180,6 +32193,41 @@ def linemap(at, first, source="a.c"):
 
 
 B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+
+@scenario(bound=30)
+def plugin_debug_case(t):
+    """A source of Windows' that a new build spells in another case, as a
+    folder's name was typed in PowerShell, is the same one: its breakpoint
+    stops there, and goes by the build's spelling, as find and a stop do."""
+    path     = plugin(t, "x", "stops")
+    wasm, at = stopsplain()
+    line     = 1 + list(at).index("prospero_tool")
+    one, two = "C:\\work\\Plug\\A.c", "c:\\Work\\plug\\a.c"
+
+    def build(n, source):
+        t.host.write(path + ".map", linemap(at, 1, source))
+        t.host.write(path, wasm + bytes([0, 2 + n, 1, 0x78]) + bytes(n))
+
+    build(0, one)
+    with headless(t) as h:
+        d = Debug(h, "x")
+        d.on()
+        src, = d.do("sources")["sources"]
+        t.check(src == "C:/work/Plug/A.c", f"its source: {src}")
+        d.do("break", source=src, line=line, text="")
+        time.sleep(1.1)  # for a file system that knows only seconds
+        build(1, two)
+        p = d.until(lambda p: p["debugged"] and not p["loading"] and
+                    [b["source"] for b in p["breaks"]] == ["C:/Work/plug/a.c"], "new build", 8)
+        t.check([b["at"] for b in p["breaks"]] == [line], f"its breakpoint: {p}")
+        d.do("break", source=src, line=line, text="")
+        t.check(len(d.state()["breaks"]) == 1, f"one still: {d.state()}")
+        d.do("run", name="recurse", args="{}")
+        s = d.stop()
+        t.check(s["frames"][0]["source"] == "C:/Work/plug/a.c" and
+                s["frames"][0]["line"] == line, f"it stops: {s}")
+        d.go("continue")
 
 
 @scenario(bound=60)

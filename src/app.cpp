@@ -17086,8 +17086,10 @@ enum : i32 {
                   // drivedragfx (GEV_DRAG)
     OP_IFDRAGLOAD,// unless the platform says what a drag holds before its
                   // drop (no GUI_NODRAGLOAD), skip dx ops
-    OP_REBUILD,   // write a file in --cwd again as it is, as a build would;
-                  // with no text, only note the debugger's loads
+    OP_REBUILD,   // write a file in --cwd again as it is, as a build would,
+                  // or with dx 1, a line "// again" before it, and with -1,
+                  // its first line gone; with no text, only note the
+                  // debugger's loads
     OP_MARKLINE,  // bring the front file's line //@text into view
     OP_IFFARMG,   // unless the remote host's login shell has gui.py's fake
                   // mg as $VISUAL (PROSPERO_TEST_FARMG), skip dx ops
@@ -26634,6 +26636,19 @@ static DriveOp debugops[] = {
     {OP_MARK, 0, 0, 0, 3000, ""},
     {OP_CHECK, CHK_FILEQUIET, 0, 0, 0, ""},
     {OP_CHECK, CHK_FILENOTE, 1, 0, 0, "It has changed since the plugin was built"},
+    // Edited and built with the window in front all along, it shows as it
+    // is now, beside its breakpoints; and so again as that is undone
+    {OP_REBUILD, 0, 1, 0, 100, "tests/plugins/stops.c"},
+    {OP_REBUILD, 0, 0, 0, 100, "stops.wasm"},
+    DEBUG("stops|again|"),
+    {OP_MOVE, T_EMPTY, 0, 0, 1500, ""},
+    {OP_CHECK, CHK_FILETEXT, 0, 0, 0, "// again\n"},
+    DEBUG("stops|breakoff|recurse"),
+    {OP_REBUILD, 0, -1, 0, 100, "tests/plugins/stops.c"},
+    {OP_REBUILD, 0, 0, 0, 100, "stops.wasm"},
+    DEBUG("stops|again|"),
+    {OP_MOVE, T_EMPTY, 0, 0, 1500, ""},
+    DEBUG("stops|breakoff|recurse"),
     // A call of another session's stops: its row says so, and a toast,
     // whose click goes there
     PRESS(T_NAMED, "debug break on stops.c", 300),
@@ -35490,9 +35505,11 @@ static void drivestep(Gui *g)
         Read      r    = op->text.len ? os_read(g->os, &a, path, 1<<24) : Read{};
         GuiDebug *d    = guidebugof(plughost(g));
         g->debugloads = d ? d->loads : 0;
+        Str       data = op->dx>0 ? concat(&a, "// again\n", r.data) :
+                         op->dx<0 ? cut(r.data, '\n').tail : r.data;
         if (!op->text.len) {
             break;
-        } else if (r.err || !os_write(g->os, a, path, r.data)) {
+        } else if (r.err || !os_write(g->os, a, path, data)) {
             guilog(g, "drive: FAIL could not write the file again");
             g->drivechecks++;
             g->drivefails++;

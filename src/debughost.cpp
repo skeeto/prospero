@@ -12,7 +12,8 @@
 //                               at the first line that it runs
 //   off {plugin} or {all}       it goes on, and loads plainly
 //   find {path, cwd, away?}     the plugins that a file is a source of
-//   source {plugin, source, cwd}   where a source is on this computer
+//   source {plugin, source, cwd, tabs?}   where a source is on this
+//                               computer: as one of tabs, if that is the file
 //   sources {plugin}            its own sources, those with code
 //   break {plugin, source, line, text, file?, off?}   sets a breakpoint,
 //   break {plugin, break, line?, text?, off?}   changes one, by its id,
@@ -85,6 +86,7 @@ enum : i64 {
     DEBUG_PARTS = 64,       // trailing parts of a path that are looked for
     DEBUG_MAYBE = 256,      // sources that may be a file, looked for so
     DEBUG_NEAR  = 8,        // others of a plugin's that tell where it was built
+    DEBUG_TABS  = 16,       // a frontend's tabs that may be a source
     DEBUG_LIST  = 1 << 20,  // bytes, about, told of its sources' paths
     DEBUG_ARG   = 3 << 19,  // bytes for a worker, whose region holds them
                             // thrice, and a frontend's inbox its reply
@@ -198,7 +200,7 @@ static b32 debughas(Json *list, Json *b)
     b32 r = 0;
     for (Json *x = list->child; x && !r; x = x->next) {
         r = jsonstr(jsonget(x, "plugin"))==jsonstr(jsonget(b, "plugin")) &&
-            jsonstr(jsonget(x, "source"))==jsonstr(jsonget(b, "source")) &&
+            linesame(jsonstr(jsonget(x, "source")), jsonstr(jsonget(b, "source"))) &&
             jsonstr(jsonget(x, "path"))==jsonstr(jsonget(b, "path")) &&
             jsonint(jsonget(x, "line"), 0)==jsonint(jsonget(b, "line"), 0);
     }
@@ -261,7 +263,11 @@ static void debugread(Engine *e, Arena scratch)
         b.line   = line>0 && line<=0x7fffffff ? (i32)line : 0;
         b.off    = jsonflag(jsonget(x, "off"), 0);
         PlugDebug *d = name.len && b.source.len && b.line ? debugof(e, name) : 0;
-        if (d && d->breaks.len<DBG_BREAKS) {
+        b32 twice = 0;  // as by two spellings, from before those were one
+        for (iz i = 0; d && i<d->breaks.len; i++) {
+            twice |= d->breaks[i].line==b.line && linesame(d->breaks[i].source, b.source);
+        }
+        if (d && !twice && d->breaks.len<DBG_BREAKS) {
             Arena a = scratch;
             b.id = ++d->ids;
             Slice<DbgBreak> all = {};
@@ -605,6 +611,15 @@ static Str fsdosource(FsCall *c, Json *j)
     Str    source = jsonstr(jsonget(j, "source"));
     Str    cwd    = debughere(c, *c->mem, jsonget(j, "near")) ? Str{} : jsonstr(jsonget(j, "cwd"));
     Str    file   = debuglocate(c, c->mem, source, jsonget(j, "beside"), cwd);
+    Json  *tab    = file.len ? jsonget(j, "tabs")->child : 0;
+    for (i32 i = 0; tab && i<DEBUG_TABS; i++, tab = tab->next) {
+        Arena  a = *c->mem;
+        FsPath p = fspath(v, &a, jsonstr(tab), c);
+        if (p.path.len && !p.bad && !p.marked && debugsamefile(c, a, file, p.path)) {
+            file = jsonstr(tab);
+            break;
+        }
+    }
     Buf    b(c->mem, 1024 + 6*source.len + 6*file.len);
     EvOut  w = evbegin(&b, {}, 0, os_time(v->os), EV_REPLY);
     putintkey(&w.json, "id", c->id);
@@ -687,7 +702,7 @@ static void debugputnear(JsonOut *w, LineInfo *li, b32 *used, Str of)
     putarray(w);
     for (iz i = 0, n = 0; i<li->files.len && n<DEBUG_NEAR; i++) {
         Str f = li->files[i].path;
-        if (used[i] && (!of.len || (f!=of && parentdir(f)==parentdir(of)))) {
+        if (used[i] && (!of.len || (!linesame(f, of) && linesame(parentdir(f), parentdir(of))))) {
             putstr(w, of.len ? basename(f) : f);
             n++;
         }
@@ -730,7 +745,8 @@ static void debugfind(Engine *e, Arena scratch, i64 id, Json *j)
     for (PlugDebug *d = e->debug->plugs; d; d = d->next) {
         loads += d->loads;
     }
-    b32  win   = away ? path[0]!='/' : (b32)HOST_WINDOWS;  // that computer's
+    b32  win   = away ? path[0]!='/' || startswith(path, "//")
+                      : (b32)HOST_WINDOWS;  // that computer's
     Str  norm  = normpath(&scratch, path, ".", win);
     Str  name  = basename(norm);
     Buf  b(&scratch, 1<<16);
@@ -908,20 +924,23 @@ static void debugputplugin(Engine *e, JsonOut *w, Plugin *p, Arena *a)
     putarray(w);
     plugpoints(q);
     for (iz i = 0; i < d->breaks.len; i++) {
-        DbgBreak *b = &d->breaks[i];
+        DbgBreak *b  = &d->breaks[i];
+        DbgPoint *at = 0;
+        for (i32 k = 0; k<q->npoints && q->conf.debug; k++) {
+            at = q->points[k].id==b->id ? &q->points[k] : at;
+        }
         putobject(w);
         putintkey(w, "id", b->id);
-        putstrkey(w, "source", b->source);
+        // As this build spells it, as find and a stop's frames do
+        putstrkey(w, "source", at && at->file>=0 ? q->src.files[at->file].path : b->source);
         if (b->file.len) {
             putstrkey(w, "file", b->file);
         }
         putintkey(w, "line", b->line);
         putstrkey(w, "text", b->text);
         putintkey(w, "off", b->off);
-        for (i32 k = 0; k<q->npoints && q->conf.debug; k++) {
-            if (q->points[k].id == b->id) {
-                putintkey(w, "at", q->points[k].line);
-            }
+        if (at) {
+            putintkey(w, "at", at->line);
         }
         putend(w);
     }
@@ -1560,7 +1579,7 @@ static Str debugbreak(Engine *e, Arena scratch, PlugDebug *d, Json *j)
             return "it has as many breakpoints as a plugin may have (128)";
         }
         for (iz i = 0; i < all.len; i++) {
-            if (all[i].source==b.source && all[i].line==b.line) {
+            if (linesame(all[i].source, b.source) && all[i].line==b.line) {
                 return {};  // another window was first
             }
         }
@@ -1677,6 +1696,15 @@ static void cmddebug(Engine *e, Arena scratch, i64 id, Json *j)
         i32       file = linesource(li, source);
         putobject(&w);
         putstrkey(&w, "source", source);
+        putkey(&w, "tabs");
+        putarray(&w);
+        Json *tab = jsonget(j, "tabs")->child;
+        for (i32 i = 0; tab && i<DEBUG_TABS; i++, tab = tab->next) {
+            if (jsonstr(tab).len <= FS_PATHMAX) {
+                putstr(&w, jsonstr(tab));
+            }
+        }
+        putend(&w);
         if (file>=0 && li->files[file].own) {  // else it is only at its path
             b32 *used = debugused(&scratch, li);
             putstrkey(&w, "cwd", cwd);

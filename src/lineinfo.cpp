@@ -324,9 +324,25 @@ static b32 lineabs(Str p)
                      lineurl(p));
 }
 
+// Whether a path, normalized, is of Windows' form, whose names are the
+// same in either case, as those in WSL are not.
+static b32 linewin(Str p)
+{
+    return isdrive(p) || netpath(p, 1);
+}
+
+// Whether two normalized paths name one file, as far as they tell. A
+// compiler has a folder as its shell spelled it, and a header as its
+// #include did, so on Windows one file may go by several.
+static b32 linesame(Str a, Str b)
+{
+    return linewin(a) ? equalfold(a, b) : a==b;
+}
+
 // A path normalized by its own form, whatever this runs on: Windows' if
-// it begins with a drive or a '\', or has a '\' and isn't absolute. One
-// that is no file's path is as it is, and a relative one stays so.
+// it begins with a drive, a '\' or a WSL share, or has a '\' and isn't
+// absolute. One that is no file's path is as it is, and a relative one
+// stays so.
 static Str linepath(Arena *a, Str p)
 {
     if (startswith(p, "file://")) {
@@ -336,7 +352,8 @@ static Str linepath(Arena *a, Str p)
         return p;
     }
     b32 abs = lineabs(p);
-    b32 win = isdrive(p) || (p.len && p[0]!='/' && find(p, "\\")>=0);
+    b32 win = isdrive(p) || (p.len && p[0]!='/' && find(p, "\\")>=0) ||
+              (startswith(p, "//") && !netpath(p, 1));
     Str r   = normpath(a, {}, p, win);
     return !abs && r.len && r[0]=='/' ? cuthead(r, 1) : r;
 }
@@ -382,8 +399,15 @@ static i32 linefile(LineCtx *x, Arena scratch, Str base, Str dir, Str name)
     if (!p.len) {
         return -1;
     }
+    Str key = p;
+    if (linewin(p)) {
+        key = clone(&scratch, p);
+        for (iz i = 0; i < key.len; i++) {
+            key.data[i] = lowercase(key[i]);
+        }
+    }
     Map<i32> *m = x->paths;
-    for (u64 h = hash(p); m && !(m->key==p); h <<= 2) {
+    for (u64 h = hash(key); m && !(m->key==key); h <<= 2) {
         if (!linework(x, 8+p.len/16)) {
             return -1;  // names may be made to have one hash
         }
@@ -391,13 +415,14 @@ static i32 linefile(LineCtx *x, Arena scratch, Str base, Str dir, Str name)
     }
     i32 *place = m ? &m->val : 0;
     if (!place) {
-        if (!lineroom(x, x->perm, p.len+2*(iz)sizeof(Map<i32>)+16)) {
+        if (!lineroom(x, x->perm, 2*p.len+2*(iz)sizeof(Map<i32>)+16)) {
             return -1;
         }
         LineFile f = {};
         f.path = clone(x->perm, p);
         f.own  = lineown(p);
-        place  = upsert(&x->paths, f.path, x->perm);
+        key    = linewin(p) ? clone(x->perm, key) : f.path;
+        place  = upsert(&x->paths, key, x->perm);
         *place = (i32)x->files.len;
         x->files = linepush(x, x->perm, x->files, f);
     }
@@ -1088,7 +1113,7 @@ static iz lineprologue(LineInfo *li, iz func)
 static i32 linesource(LineInfo *li, Str path)
 {
     for (iz i = 0; i < li->files.len; i++) {
-        if (li->files[i].path == path) {
+        if (linesame(li->files[i].path, path)) {
             return (i32)i;
         }
     }

@@ -206,6 +206,24 @@ static void test_wide(Test *t)
                                  ? Str("ok") : Str("bad"), "ok");
     }
 
+    // The distribution of WSL's own shares, and no other's
+    struct { Str16 path; b32 want; } shares[] = {
+        {wide(&a, u"\\\\?\\UNC\\wsl.localhost\\De\\x"), 1},
+        {wide(&a, u"\\\\?\\UNC\\WSL$\\De"),            1},
+        {wide(&a, u"\\\\?\\UNC\\wsl.localhost"),       0},
+        {wide(&a, u"\\\\?\\UNC\\wsl.localhost\\"),     0},
+        {wide(&a, u"\\\\?\\UNC\\wsl$\\\\x"),           0},
+        {wide(&a, u"\\\\?\\UNC\\wsl.localhost.h\\x"),  0},
+        {wide(&a, u"\\\\?\\UNC\\h\\wsl$\\x"),          0},
+        {wide(&a, u"\\\\wsl$\\De"),                    0},
+        {wide(&a, u"\\\\?\\C:\\wsl$\\x"),              0},
+    };
+    for (iz i = 0; i < countof(shares); i++) {
+        Str16 d = wsldistro(shares[i].path);
+        expect(t, hex16(&a, shares[i].path), fromwide(&a, d.data, d.len),
+               shares[i].want ? Str("De") : Str());
+    }
+
     // Following a link to the path to walk on, or null when it leaves
     // this computer's disks
     struct { Str16 link, name; b32 relative; Str16 rest, want; } links[] = {

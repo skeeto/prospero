@@ -774,27 +774,66 @@ static Str dbgtext(Str line)
     return trim(utf8head(trim(line), DBG_TEXT));
 }
 
+// Whether a line of a file that isn't UTF-8 is a breakpoint's text but for
+// its bytes beyond ASCII, any run of which is as good as another: the text
+// is as Files shows it, with windows-1252 and what isn't UTF-8 decoded.
+static b32 dbglike(Str line, Str text)
+{
+    b32 odd = 0;
+    for (iz i = 0; i<line.len && !odd;) {
+        odd = utf8strict(line, &i) < 0;
+    }
+    iz i = 0;
+    iz k = 0;
+    line = trim(line);
+    while (odd && i<line.len && k<text.len) {
+        if (line[i]>=0x80 && text[k]>=0x80) {
+            for (; i<line.len && line[i]>=0x80; i++) {}
+            for (; k<text.len && text[k]>=0x80; k++) {}
+        } else if (line[i++] != text[k++]) {
+            return 0;
+        }
+    }
+    // Its end may have been cut, where a character didn't fit, and then
+    // the space there trimmed
+    iz end = i;
+    for (; end<line.len && whitespace(line[end]); end++) {}
+    b32 cut = text.len+end-i > DBG_TEXT-4;
+    return odd && k==text.len && (i==line.len || cut);
+}
+
 // The line nearest to a line whose text, as a breakpoint keeps it, is
-// text: where a breakpoint set there is once the file has been edited. 0
-// if none is, or for no text.
-static i32 dbgfollow(Str file, i32 line, Str text)
+// text, or with like, is like it. 0 if none is.
+static i32 dbgnearest(Str file, i32 line, Str text, b32 like)
 {
     i32 best = 0;
     i32 n    = 0;
-    text = dbgtext(text);
     for (Str rest = file; rest.len && text.len;) {
         Cut c = cut(rest, '\n');
         rest = c.tail;
         n++;
         i32 d = n<line ? line - n : n - line;
         i32 b = best<line ? line - best : best - line;
-        if ((!best || d<b) && dbgtext(c.head)==text) {
+        if ((!best || d<b) && (like ? dbglike(c.head, text) : dbgtext(c.head)==text)) {
             best = n;
         } else if (best && n>line && d>=b) {
             break;
         }
     }
     return best;
+}
+
+// Where a breakpoint set at a line of that text is once the file has been
+// edited. 0 if nowhere, or for no text.
+static i32 dbgfollow(Str file, i32 line, Str text)
+{
+    text = dbgtext(text);
+    b32 plain = 1;
+    for (iz i = 0; i < text.len; i++) {
+        plain &= text[i] < 0x80;
+    }
+    i32 r = dbgnearest(file, line, text, 0);
+    return r || plain ? r : dbgnearest(file, line, text, 1);
 }
 
 

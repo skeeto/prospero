@@ -359,7 +359,14 @@ static void guidebugstate(Gui *g, GuiHost *h, Json *j, b32 ok)
     }
     d->rows  = rows;
     d->half  = half;
-    d->loads = jsonint(jsonget(j, "loads"), 0);
+    i64 loads = jsonint(jsonget(j, "loads"), 0);
+    if (d->got && loads!=d->loads) {
+        // A build of sources edited, perhaps, where breakpoints have moved:
+        // Files is to show their lines as they are now
+        filesstale(g, fileuid(h), 0, 0);
+        filesstale(g, 0, 0, 0);  // a delivered plugin's
+    }
+    d->loads = loads;
     d->got   = 1;
     scheddirty(&g->sched);
     if (d->stale) {
@@ -919,6 +926,19 @@ static void guidebugshow(Gui *g, GuiHost *h, DebugRow *r, Str source, i32 line, 
     putstrkey(&w.json, "plugin", r->name);
     putstrkey(&w.json, "source", source);
     putstrkey(&w.json, "cwd", cwd);
+    // The tabs that may be it under another path, as through a link or a
+    // subst drive: answered with one of these, it isn't opened twice
+    FileSet *set = g->sess ? &termroot(g, g->sess)->files : &g->nosession.files;
+    putkey(&w.json, "tabs");
+    putarray(&w.json);
+    for (i32 i = 0; i < set->n; i++) {
+        FileTab *ft = set->tabs[i];
+        if (ft->host==fileuid(at) && ft->path.len<=FS_PATHMAX &&
+                equalfold(basename(ft->path), basename(source))) {
+            putstr(&w.json, ft->path);
+        }
+    }
+    putend(&w.json);
     p->go.id     = g->nextid;
     p->go.engine = at->uid;
     p->go.loads  = loads;

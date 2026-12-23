@@ -2259,6 +2259,14 @@ static void testdebugfollow(Test *t, Arena *a, Str wasm)
         {"a\r\nb\r\n",            1, "b", 2},
         {"bb\nab\n b\t\n",        1, "b", 3},
         {"b\na\na\na\nx\na\nb\n", 5, "b", 7},   // nearer than the one before
+        // In windows-1252, which Files decodes, or not quite UTF-8
+        {"new\r\nn++; // Z\xe4hl\r\n",        1, "n++; // Z\xc3\xa4hl", 2},
+        {"new\nn++; // \xe4\xf6\n",            1, "n++; // \xc3\xa4\xc3\xb6", 2},
+        {"\xc3\xa4\n\xe4 \xff\n",             1, "\xc3\xa4 \xef\xbf\xbd", 2},
+        {"\xe4\n\xc3\xb6\n\xc3\xa4\n",        1, "\xc3\xa4", 3},  // the same first
+        {"n++; // Zahl\nn++; // Z\xe4h\n",     1, "n++; // Z\xc3\xa4hl", 0},
+        {"n++; // Z\xe4hler\n",                1, "n++; // Z\xc3\xa4hl", 0},
+        {"a\ncase '\xc3\xa8': n++;\n",          1, "case '\xc3\xa9': n++;", 0},  // UTF-8
     };
     for (iz i = 0; i < countof(moves); i++) {
         i32 got = dbgfollow(moves[i].file, moves[i].line, moves[i].text);
@@ -2278,6 +2286,18 @@ static void testdebugfollow(Test *t, Arena *a, Str wasm)
            takehead(big, DBG_TEXT-2));
     Str most = concat(a, takehead(big, DBG_TEXT-2), "z");  // and half a character
     expect(t, "debug.follow.whole", dbgtext(concat(a, most, "\xc3\xa9")), most);
+
+    Str ansi = concat(a, concat(a, "x\n\xe4", big), "\n");
+    kept = dbgtext(concat(a, "\xc3\xa4", big));
+    expect(t, "debug.follow.ansi", istr(a, dbgfollow(ansi, 9, kept)), "2");
+    Str gap = {};
+    for (i32 i = 0; i < DBG_TEXT/8; i++) {
+        gap = concat(a, gap, " ");
+    }
+    Str head = takehead(big, DBG_TEXT-10);  // cut in the space, which goes too
+    ansi = concat(a, concat(a, concat(a, "x\n\xe4", head), gap), "\\\n");
+    kept = dbgtext(concat(a, concat(a, concat(a, "\xc3\xa4", head), gap), "\\"));
+    expect(t, "debug.follow.gap", istr(a, dbgfollow(ansi, 9, kept)), "2");
 
     // One that moves is told of, and heeded by the builds
     DbgBreak  one   = {1, "/x.c", "/x.c", "b", 2, 0};

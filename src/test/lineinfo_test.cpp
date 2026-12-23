@@ -744,6 +744,12 @@ static void test_linepaths(Test *t)
         {"/x",   "",             "file:///home/u/a.ts", "/home/u/a.ts"},
         {"/x",   "",             "file:///C:/u/a.ts",   "C:/u/a.ts"},
         {"/x",   "http://h/p",   "a.ts",        "http://h/p/a.ts"},
+        // WSL's shares, as CMake writes them too; another's are POSIX'
+        // unless written with a backslash
+        {"C:/b", "//wsl.localhost/Debian/p", "a.c",    "//wsl.localhost/Debian/p/a.c"},
+        {"//wsl$/Debian/p", "s\\t", "..\\a.c",         "//wsl$/Debian/p/s/a.c"},
+        {"\\\\wsl.localhost\\Debian\\p", "", "a.c",   "//wsl.localhost/Debian/p/a.c"},
+        {"/x",   "",             "//usr/include/a.h",  "/usr/include/a.h"},
         {"/home/u/.cargo/registry/src/x", "src", "lib.rs",
          "/home/u/.cargo/registry/src/x/src/lib.rs"},
         // Toolchains'
@@ -775,6 +781,31 @@ static void test_linepaths(Test *t)
         b32       own  = c.files.len==1 && c.files[0].own;
         expect(t, concat(&x, "path ", cases[i].want), concat(&x, got, own ? Str("") : Str("?")),
                cases[i].want);
+    }
+
+    // One file by either case where it is Windows', as its first path
+    static struct { Str one, two; i32 want; } twice[] = {
+        {"C:\\p\\Util.h", "c:/P/util.H",  0},
+        {"\\\\h\\s\\p\\A.h", "\\\\H\\s\\p\\a.h", 0},
+        {"//wsl$/D/p/A.h", "//wsl$/D/p/a.h", 1},  // Linux's
+        {"C:/p/a.h",       "C:/p/b.h",     1},
+        {"C:/p/a.h",       "D:/p/a.h",     1},
+        {"/p/Util.h",      "/p/util.h",    1},
+    };
+    for (iz i = 0; i < countof(twice); i++) {
+        Arena     a  = t->perm;
+        Arena     x  = carve(&a, 1<<16);
+        LineInput in = {};
+        LineCtx   c  = {&in, &a};
+        linefile(&c, x, {}, {}, twice[i].one);
+        expect(t, concat(&x, "path.twice ", twice[i].two),
+               istr(&x, linefile(&c, x, {}, {}, twice[i].two)), istr(&x, twice[i].want));
+        LineInfo li = {};
+        li.files = c.files;
+        Str two  = linepath(&x, twice[i].two);
+        expect(t, concat(&x, "path.source ", twice[i].two), istr(&x, linesource(&li, two)),
+               istr(&x, twice[i].want));
+        expect(t, "path.first", c.files[0].path, linepath(&x, twice[i].one));
     }
 
     // Prefixes within prefixes, in the memory that a path is checked for

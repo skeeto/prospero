@@ -278,6 +278,30 @@ static b32 diskpath(Str16 p)
     return 1;
 }
 
+// The distribution whose share an extended-length path is in, one of WSL's
+// own, which are this computer's (netpath): \\?\UNC\wsl.localhost\NAME\ or
+// \\?\UNC\wsl$\NAME\. Null for any other path.
+static Str16 wsldistro(Str16 p)
+{
+    static Str shares[] = {"\\\\?\\unc\\wsl.localhost\\", "\\\\?\\unc\\wsl$\\"};
+    for (iz i = 0; i < countof(shares); i++) {
+        Str s = shares[i];
+        iz  k = 0;
+        for (; k<s.len && k<p.len; k++) {
+            c16 c = p.data[k];
+            if ((c>='A' && c<='Z' ? c+32 : c) != s[k]) {
+                break;
+            }
+        }
+        iz end = k;
+        for (; k==s.len && end<p.len && p.data[end]!='\\'; end++) {}
+        if (end > k) {
+            return {p.data+k, end-k};
+        }
+    }
+    return {};
+}
+
 // Append path components to out (len units, its root the first root,
 // ending in a backslash), resolving . and .. as the system does.
 static void pushpath16(c16 *out, iz *len, iz root, Str16 s)

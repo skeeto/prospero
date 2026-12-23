@@ -308,6 +308,10 @@ W32(b32,    RemoveDirectoryW(c16 *));
 W32(b32,    SetEndOfFile(uz));
 W32(b32,    SetEvent(uz));
 W32(b32,    SetFilePointerEx(uz, i64, i64 *, i32));
+W32(i32,    RegCloseKey(uz));
+W32(i32,    RegEnumKeyExW(uz, i32, c16 *, i32 *, uz, uz, uz, uz));
+W32(i32,    RegOpenKeyExW(uz, c16 const *, i32, i32, uz *));
+W32(i32,    RegQueryValueExW(uz, c16 const *, uz, i32 *, void *, i32 *));
 W32(void,   SetLastError(i32));
 W32(u8,     SystemFunction036(void *, i32));  // RtlGenRandom (advapi32)
 W32(b32,    SystemTimeToFileTime(Systemtime *, Filetime *));
@@ -1433,6 +1437,43 @@ static iz os_stdin(Os *os, u8 *buf, iz len)
 // the \\?\ prefix: "C:\x", "\\h\s\x".
 static Str os_hostids(Os *, Arena *) { return {}; }
 
+// Whether this user has a distribution of WSL of that name. Without one,
+// a path in its share is looked for on the network, as any other host's.
+static b32 wslhas(Arena scratch, Str16 name)
+{
+    enum { KEY_READ_ = 0x20019, REG_SZ_ = 1, WSL_NAME = 256 };
+    uz  user = (uz)(iz)(i32)0x80000001;  // HKEY_CURRENT_USER
+    uz  all  = 0;
+    b32 r    = 0;
+    Str want = fromwide(&scratch, name.data, name.len);
+    if (RegOpenKeyExW(user, (c16 *)u"Software\\Microsoft\\Windows\\CurrentVersion\\Lxss", 0,
+                      KEY_READ_, &all)) {
+        return 0;
+    }
+    for (i32 i = 0; !r; i++) {
+        Arena tmp = scratch;
+        c16  *key = alloc<c16>(&tmp, WSL_NAME);
+        c16  *val = alloc<c16>(&tmp, WSL_NAME);
+        i32   len = WSL_NAME;
+        i32   cap = (WSL_NAME-1) * (i32)sizeof(c16);
+        i32   typ = 0;
+        uz    one = 0;
+        if (RegEnumKeyExW(all, i, key, &len, 0, 0, 0, 0)) {
+            break;  // no more
+        } else if (RegOpenKeyExW(all, key, 0, KEY_READ_, &one)) {
+            continue;
+        }
+        if (!RegQueryValueExW(one, (c16 *)u"DistributionName", 0, &typ, val, &cap) && typ==REG_SZ_) {
+            iz n = 0;
+            for (; val[n]; n++) {}
+            r = equalfold(fromwide(&tmp, val, n), want);
+        }
+        RegCloseKey(one);
+    }
+    RegCloseKey(all);
+    return r;
+}
+
 // Walk the path a component at a time, opening each as itself, never
 // what it links to, and through each symlink or junction to its target,
 // as the system would, at most LINKFAR_HOPS of them.
@@ -1448,7 +1489,10 @@ static b32 os_linkfar(Os *, Arena scratch, Str path)
     for (b32 again = 1; again;) {
         again = 0;
         if (!diskpath(p)) {
-            return 1;  // \\?\UNC\, \\.\: off the disks
+            Str16 distro = wsldistro(p);
+            if (!distro.len || !wslhas(scratch, distro)) {
+                return 1;  // \\?\UNC\, \\.\: off the disks
+            }
         }
         for (iz i = rootlen(p); i < p.len;) {
             iz end = i;
