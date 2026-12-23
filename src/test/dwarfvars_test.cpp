@@ -1013,6 +1013,30 @@ static void testvarinlines(Test *t, Arena *a, Str name, Str wasm, b32 opt)
 // A complex type of one byte, whose parts have none, as no compiler makes.
 static void testvarodd(Test *t, Arena *a)
 {
+    // What precedes a global's name, as debug info may have it: a ':' alone
+    // is no scope's, and at the outermost, only :: is one
+    static struct {
+        Str  in;
+        Str  want;
+    } scopes[] = {
+        {"",      "-1"},
+        {"::",    "-1"},
+        {":",     "-2"},
+        {":::",   "-2"},
+        {"a:",    "-2"},
+        {"a::",   "-2"},
+        {":a::",  "-2"},
+        {"::a:",  "-2"},
+    };
+    for (iz i = 0; i < countof(scopes); i++) {
+        Arena  x = *a;
+        DwInfo d = {};
+        Str    is = concat(&x, "dwisin ", scopes[i].in);
+        Buf    b(&x, 16);
+        print(&b, dwisin(&d, -1, scopes[i].in));
+        expect(t, is, finish(&b), scopes[i].want);
+    }
+
     Str wasm = clone(a, Str{vr_vars, countof(vr_vars)});
     iz  info = find(wasm, ".debug_info");
     i32 n    = 0;

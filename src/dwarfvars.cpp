@@ -2688,6 +2688,9 @@ static i32 dwisin(DwInfo *d, i32 nest, Str in)
     b32 whole = startswith(in, "::");
     in = cuthead(in, 2*whole);
     while (in.len) {
+        if (!endswith(in, "::")) {
+            return DW_NOWHERE;  // a ':' alone
+        }
         in = cuttail(in, 2);
         iz beg = in.len;
         for (; beg && in[beg-1]!=':'; beg--) {}

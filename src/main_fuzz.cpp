@@ -2257,6 +2257,7 @@ static void fuzzvars(Arena a, DwInfo *d, LineInfo *li, LineInput *in, Str mem, u
         Slice<DwRow>  all  = dwlistvars(&v, &perm, x, {});
         Slice<DwOpen> open = {};
         fuzzrows(all);
+        b32 spent = 0;  // the rows' own work, so that some may not tell
         for (i32 level = 0; level < 2; level++) {
             for (iz k = 0; k<all.len && open.len<8; k++) {
                 if (all[k].kids && !all[k].open) {
@@ -2268,6 +2269,7 @@ static void fuzzvars(Arena a, DwInfo *d, LineInfo *li, LineInput *in, Str mem, u
             }
             d->work = DW_LOOK/8;
             all = dwlistvars(&v, &perm, x, open);
+            spent = d->work <= 0;
             fuzzrows(all);
         }
         // A global's path, where it has one, is to it
@@ -2296,7 +2298,7 @@ static void fuzzvars(Arena a, DwInfo *d, LineInfo *li, LineInput *in, Str mem, u
                 dwvalue(&v, t, &b, &o);
             }
             b32 same = why==all[k].why && finish(&b)==all[k].value;
-            assert(same || d->work<=0 || find(all[k].path, ".")>=0 || find(all[k].path, "->")>=0);
+            assert(same || spent || d->work<=0 || find(all[k].path, ".")>=0 || find(all[k].path, "->")>=0);
             static Str tails[] = {"->x", "[3]", ".a.b", "[-1]", "[99999999999999999999]", "#2"};
             Str path = concat(&t, all[k].path, tails[(seed+(u64)k) % countof(tails)]);
             fuzzrows(dwlistpath(&v, &perm, t, path, open));
