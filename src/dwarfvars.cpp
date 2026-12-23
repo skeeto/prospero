@@ -11,7 +11,8 @@
 // them, by their code, and its global variables. What a call holds is then
 // read as it is asked for (DwView). A variable, or what is in one, has a
 // path, as the user's watches do: s.len, p->next, a[3], *p. A listing of
-// all (dwlistvars), or of a path's (dwlistpath), opens those it is told to.
+// all (dwlistvars), of a source's globals (dwlistglobals), or of a path's
+// (dwlistpath), opens those it is told to.
 //
 // Free of os_*, as lineinfo.cpp is, whose readers it uses, and as wary:
 // what it reads came with a module, and may lie. So entries are read by
@@ -120,6 +121,7 @@ struct DwGlobal {
     i32 off;
     i32 unit;
     u32 name;         // its name's hash
+    b32 own;          // declared in a source of the plugin's own
 };
 
 // A namespace, or a class, which has names of its own.
@@ -609,7 +611,7 @@ static void dwreadcalls(DwBuild *x, Arena *a, iz unit)
         DW_AT_callcolumn, DW_AT_origin,
     };
     static u64 const wantvar[] = {
-        DW_AT_name, DW_AT_spec, DW_AT_declared, DW_AT_size,
+        DW_AT_name, DW_AT_spec, DW_AT_declared, DW_AT_size, DW_AT_declfile,
     };
     DwInfo *d           = &x->d;
     DwUnit *u           = &d->units[unit];
@@ -679,7 +681,11 @@ static void dwreadcalls(DwBuild *x, Arena *a, iz unit)
                 x->x.err = dwtoobig;
             }
         } else if (var && (v[0].form || v[1].form) && !v[2].form) {
-            DwGlobal g = {(i32)e.off, (i32)unit, dwhash(dwname(d, e))};
+            DwDie    of  = v[4].form ? DwDie{} : dwref(d, u, v[1]);
+            DwVal    at  = of.tag ? dwattr(d, &of, DW_AT_declfile) : v[4];
+            i32      f   = dwfile(x->li, u, dwnum(at, -1));
+            b32      own = f>=0 && x->li->files[f].own;
+            DwGlobal g   = {(i32)e.off, (i32)unit, dwhash(dwname(d, e)), own};
             d->globals = linepush(&x->x, a, d->globals, g);
         } else if (scope) {
             i64    size = v[2].u ? -1 : dwnum(v[3], -1);
@@ -2699,17 +2705,21 @@ static i32 dwisin(DwInfo *d, i32 nest, Str in)
 // A global by its name, as the function would have it: of those in scopes
 // that it is in too, the innermost's, else one that is alone. Those of its
 // own source file come first, and of the others' those that it could be
-// linked with.
-static DwObj dwglobal(DwView *v, Arena *a, Str whole)
+// linked with. None if several are as good.
+struct DwFound {
+    DwDie e;
+    b32   many;
+};
+
+static DwFound dwglobalof(DwView *v, Str whole)
 {
     DwInfo *d    = v->d;
     iz      cut  = whole.len;
     for (; cut && whole[cut-1]!=':'; cut--) {}
     Str     in   = takehead(whole, cut);
     u32     name = dwhash(cuthead(whole, cut));
-    DwDie   best = {};
+    DwFound r    = {};
     i32     most = -1;
-    b32     many = 0;
     for (iz i = 0; i<d->globals.len && d->work>=0; i++) {
         DwGlobal *g = &d->globals[i];
         d->work -= !(i & 63);
@@ -2728,16 +2738,24 @@ static DwObj dwglobal(DwView *v, Arena *a, Str whole)
         if (nest == DW_NOWHERE) {
             continue;
         }
-        many = k>most ? 0 : many | (k==most && !seen);
-        best = k>most ? e : best;
-        most = k>most ? k : most;
+        r.many = k>most ? 0 : r.many | (k==most && !seen);
+        r.e    = k>most ? e : r.e;
+        most   = k>most ? k : most;
     }
-    if (d->work<0 || (!best.tag && v->part)) {
+    return r;
+}
+
+static DwObj dwglobal(DwView *v, Arena *a, Str whole)
+{
+    DwFound f = dwglobalof(v, whole);
+    if (v->d->work<0 || (!f.e.tag && v->part)) {
         return dwnone({}, dwspent);
-    } else if (many) {
+    } else if (f.many) {
+        iz cut = whole.len;
+        for (; cut && whole[cut-1]!=':'; cut--) {}
         return dwbad(a, "there are several: name its scope too, as in a::", cuthead(whole, cut), {});
     }
-    return best.tag ? dwvariable(v, a, best) : dwbad(a, "there is no ", whole, " here");
+    return f.e.tag ? dwvariable(v, a, f.e) : dwbad(a, "there is no ", whole, " here");
 }
 
 // A variable by its name, the nth of it from the innermost out: one in
@@ -3104,6 +3122,107 @@ static Slice<DwRow> dwlistvars(DwView *v, Arena *perm, Arena scratch, Slice<DwOp
         dwlistat(&l, t, name, path, &o, 0);
     }
     if (dwfull(&l) || v->part) {
+        dwlistmore(&l, {}, 0);
+    }
+    return l.rows;
+}
+
+// A global's name after those of the scopes that it is in: a::b::name.
+static Str dwwhole(DwInfo *d, Arena *a, DwDie e)
+{
+    i32 in[DW_DEEP];
+    i32 n = 0;
+    Buf b(a, 64);
+    for (i32 k = dwnestof(d, (i32)dworigin(d, e).off); k>=0 && n<DW_DEEP; k = d->nests[k].up) {
+        in[n] = k;
+        n    += d->nests[k].name != 0;
+    }
+    while (n) {
+        print(&b, utf8head(dwname(d, dwentry(d, d->nests[in[--n]].off)), DW_NAME));
+        print(&b, "::");
+    }
+    print(&b, utf8head(dwname(d, e), DW_NAME));
+    return finish(&b);
+}
+
+// The path that a global has in the function: its name, but where that is
+// another's, or a variable's in scope, from the outermost scope on. Null
+// if neither is to it.
+static Str dwglobalpath(DwView *v, Arena *a, DwDie e, Str name)
+{
+    b32 is     = name.len && !digit(name[0]);
+    b32 scoped = find(name, "::") >= 0;
+    b32 hidden = 0;
+    for (iz i = 0; i < name.len; i++) {
+        is &= dwnamebyte(name[i]) || name[i]==':';
+    }
+    for (iz i = 0; i<v->vars.len && !scoped; i++) {
+        hidden |= v->vars[i].name==name || v->vars[i].name=="this";
+    }
+    for (i32 i = hidden; i<2 && is; i++) {
+        Str     path = i ? concat(a, "::", name) : name;
+        DwFound f    = dwglobalof(v, path);
+        if (f.e.tag && !f.many && f.e.off==e.off) {
+            return path;
+        }
+    }
+    return {};
+}
+
+struct DwDeclared {
+    DwDie e;
+    i64   file;
+    i64   line;
+};
+
+static b32 dwdeclaredless(DwDeclared *a, DwDeclared *b)
+{
+    return a->file!=b->file ? a->file<b->file : a->line<b->line;
+}
+
+// The globals of the source that the call looked at is compiled from, and
+// of what that includes, a toolchain's aside: in the order they are
+// declared, each with what is open of it.
+static Slice<DwRow> dwlistglobals(DwView *v, Arena *perm, Arena scratch, Slice<DwOpen> open)
+{
+    DwInfo           *d    = v->d;
+    Slice<DwDeclared> all  = {};
+    b32               part = 0;
+    DwListing l = {};
+    l.v    = v;
+    l.work = &d->work;
+    l.perm = perm;
+    l.open = open;
+    for (iz i = 0; i<d->globals.len && v->unit && d->work>=0; i++) {
+        DwGlobal *g = &d->globals[i];
+        d->work -= !(i & 63);
+        if (!g->own || !g->name || &d->units[g->unit]!=v->unit) {
+            continue;
+        } else if (all.len == DW_VARS) {
+            part = 1;
+            break;
+        }
+        DwDie      e = dwdie(d, v->unit, g->off);
+        DwDeclared x = {e, 0, 0};
+        for (i32 k = 0; k<2 && e.tag && !x.line; k++) {  // its own word, or
+            static u64 const want[] = {DW_AT_declfile, DW_AT_declline, DW_AT_spec};
+            DwVal at[3] = {};                            // its class's
+            dwattrs(d, &e, want, at, 3);
+            x.file = dwnum(at[0], x.file);
+            x.line = dwnum(at[1], 0);
+            e      = dwref(d, e.u, at[2]);
+        }
+        all = push(&scratch, all, x);
+    }
+    sort(all.data, all.len, dwdeclaredless, scratch);
+    for (iz i = 0; i<all.len && !dwfull(&l); i++) {
+        Arena t    = scratch;
+        Str   name = dwwhole(d, &t, all[i].e);
+        Str   path = clone(perm, dwglobalpath(v, &t, all[i].e, name));
+        DwObj o    = dwvariable(v, &t, all[i].e);
+        dwlistat(&l, t, name, path.len ? path : Str{}, &o, 0);
+    }
+    if (dwfull(&l) || part) {
         dwlistmore(&l, {}, 0);
     }
     return l.rows;

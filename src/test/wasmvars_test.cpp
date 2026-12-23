@@ -369,6 +369,21 @@ static void testwasmpaths(Test *t, Arena *a)
     }
 }
 
+// A module's globals: the program's own, by their names.
+static void testwasmglobals(Test *t, Arena *a)
+{
+    DbRig *r = wmrig(a, "values");
+    if (expect(t, "wasm.globals.stops", vrgo(r, "summed") ? "1" : "0", "1")) {
+        expect(t, "wasm.globals", vrlist(r, 1, "primes", {}, 1),
+               "- primes: FixedArray or array_i32 = {2, 3, 5, 7}\n"
+               "  [0]: i32 = 2\n"
+               "  [1]: i32 = 3\n"
+               "  [2]: i32 = 5\n"
+               "  [3]: i32 = 7\n");
+    }
+    plugfree(r->p);
+}
+
 // MoonBit's names as its programs have them, and others as they are.
 static void testwasmnames(Test *t, Arena *a)
 {
@@ -464,6 +479,8 @@ static void test_wasmvars(Test *t)
     testwasmlists(t, &a);
     a = t->perm;
     testwasmpaths(t, &a);
+    a = t->perm;
+    testwasmglobals(t, &a);
     a = t->perm;
     testwasmnames(t, &a);
     a = t->perm;

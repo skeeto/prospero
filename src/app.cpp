@@ -1322,9 +1322,11 @@ struct DebugValues {    // the variables of the frame picked, and the watches
     DebugView        asked;    // what for, last
     b32              later;    //   in a call that had stopped before
     i64              rev;      //   and as of which of DebugPane's
+    b32              wide;     //   with the globals
     DebugView        at;       // what is here
     b32              wasm;     // by WebAssembly's own names
     DebugVars        vars;
+    DebugVars        globals;  // by id, whether they were asked for
     Slice<DebugVars> watches;
     Arena            mem[2];   // those, and those before
     byte            *base[2];
@@ -1334,7 +1336,8 @@ struct DebugValues {    // the variables of the frame picked, and the watches
 struct DebugOpened {    // a variable whose own rows show, of a plugin
     u64 engine;         // its host's uid, 0 if this is free
     Str plugin;
-    i64 watch;          // or one of a watch's, by its id
+    i64 watch;          // or one of a watch's, by its id, or of the globals
+                        // (DBG_GLOBALS)
     i32 most;           // rows, 0 for as many as are shown at first
     i64 used;           // when, the oldest going first
     Str path;           // in text
@@ -1427,6 +1430,7 @@ struct DebugPane {
     DebugValues  values;
     DebugOpened *opened;    // DEBUG_OPENED of them, null for none yet
     i64          rev;       // moves on as those do, or the watches
+    b32          wide;      // the globals show too
     i64          copyid;    // a value's to copy, in flight
     i64          editid;    // the watch being edited, else 0
     u64          edithost;  //   of which host's plugin,
@@ -18325,9 +18329,10 @@ enum : i32 {
                   // or what its tool returned, with TEXT in why or in its
                   // reply
     W_DEBUGVAR,   // text "PATH|VALUE": the pane has PATH among the variables
-                  // of the frame picked (dx 0), or the watches (dx 1), its
-                  // value or why it has none beginning as VALUE, and marked
-                  // as changed (dy 1); "!PATH" that it hasn't
+                  // of the frame picked (dx 0), the watches (dx 1), or the
+                  // globals (dx 2), its value or why it has none beginning
+                  // as VALUE, and marked as changed (dy 1); "!PATH" that it
+                  // hasn't
 };
 
 static Str waitnames[] = {
@@ -26471,6 +26476,15 @@ static DriveOp debugops[] = {
     {OP_WAIT, W_DEBUGLINE, 1, 0, 5000, "torecurse"},
     {OP_WAIT, W_DEBUGVAR, 0, 0, 5000, "r|0"},
     {OP_SHOT, 0, 0, 0, 300, "debug-caller"},
+    // The source's globals, once they are asked to show, one of them opened
+    PRESS(T_NAMED, "debug globals", 100),
+    {OP_WAIT, W_DEBUGVAR, 2, 0, 5000, "hits|\"{\\\"hits\\\":"},
+    PRESS(T_NAMED, "debug global hits", 100),
+    {OP_WAIT, W_DEBUGVAR, 2, 0, 5000, "hits[1]|34 '\"'"},
+    {OP_SHOT, 0, 0, 0, 300, "debug-globals"},
+    PRESS(T_NAMED, "debug global hits", 100),
+    {OP_WAIT, W_DEBUGVAR, 2, 0, 5000, "!hits[1]"},
+    PRESS(T_NAMED, "debug globals", 300),
     // A watch, typed, and opened by a click; another, of a word in Files
     PRESS(T_NAMED, "debug watch add", 300),
     {OP_TEXT, 0, 0, 0, 300, "in"},
@@ -29327,8 +29341,8 @@ static b32 drivedebug(Gui *g, Arena scratch, Str text)
            r->frames[r->frame].line==line;
 }
 
-// Whether the pane has of the variables, or the watches, what W_DEBUGVAR
-// waits for, as of the stop there is.
+// Whether the pane has of the variables, the watches or the globals what
+// W_DEBUGVAR waits for, as of the stop there is.
 static b32 drivedebugvar(Gui *g, DriveOp *op)
 {
     DebugValues *v    = &g->dbg.values;
@@ -29339,8 +29353,9 @@ static b32 drivedebugvar(Gui *g, DriveOp *op)
     if (!r || !r->stop || v->at.stop!=r->stop || v->at.frame!=r->frame || v->rev!=g->dbg.rev) {
         return 0;
     }
-    for (iz i = op->dx!=0 ? 0 : -1; i < (op->dx!=0 ? v->watches.len : 0); i++) {
-        Slice<DebugVar> rows = i<0 ? v->vars.rows : v->watches[i].rows;
+    for (iz i = op->dx==1 ? 0 : -1; i < (op->dx==1 ? v->watches.len : 0); i++) {
+        Slice<DebugVar> rows = i>=0     ? v->watches[i].rows :
+                               op->dx>1 ? v->globals.rows    : v->vars.rows;
         for (iz k = 0; k < rows.len; k++) {
             hit |= rows[k].path==want.head && !rows[k].more && startswith(rows[k].value, want.tail) &&
                    (op->dy==0 || rows[k].news);

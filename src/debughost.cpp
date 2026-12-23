@@ -997,9 +997,9 @@ static Str debugtext(Arena *a, Str s)
     return r;
 }
 
-static void debugputrows(JsonOut *w, Slice<DwRow> rows, Arena scratch)
+static void debugputrows(JsonOut *w, Str key, Slice<DwRow> rows, Arena scratch)
 {
-    putkey(w, "rows");
+    putkey(w, key);
     putarray(w);
     for (iz i = 0; i < rows.len; i++) {
         Arena  a = scratch;
@@ -1029,7 +1029,8 @@ static void debugputrows(JsonOut *w, Slice<DwRow> rows, Arena scratch)
     putend(w);
 }
 
-// The paths open of the variables (0), or of a watch.
+// The paths open of the variables (0), of the globals (DBG_GLOBALS), or of
+// a watch.
 static Slice<DwOpen> debugopen(Arena *a, Json *open, i64 watch)
 {
     Slice<DwOpen> r = {};
@@ -1078,11 +1079,15 @@ static DebugAt debugframe(Plugin *p, Arena *a, Json *j)
     return r;
 }
 
-// Its variables, or what a watch is there.
-static Slice<DwRow> debugrows(DebugAt *f, Arena *perm, Arena scratch, Str watch,
+// Its variables (0), its source's globals (DBG_GLOBALS), or what a watch is
+// there.
+static Slice<DwRow> debugrows(DebugAt *f, Arena *perm, Arena scratch, i64 of, Str watch,
                               Slice<DwOpen> open)
 {
-    if (f->wasm) {
+    if (of == DBG_GLOBALS) {
+        return f->wasm ? wasmlistglobals(&f->own, perm, scratch, open)
+                       : dwlistglobals(&f->view, perm, scratch, open);
+    } else if (f->wasm) {
         return watch.data ? wasmlistpath(&f->own, perm, scratch, watch, open)
                           : wasmlistvars(&f->own, perm, scratch, open);
     }
@@ -1108,12 +1113,13 @@ static void debugvars(Engine *e, Arena scratch, i64 id, Plugin *p, Json *j)
         putintkey(&w.json, "wasm", 1);
     }
     i64 *work = f.wasm ? &f.own.work : &f.p->vars.work;
-    i64  look = f.wasm ? (i64)WASM_LOOK : (i64)DW_LOOK;  // for the variables, and
-    i64  left = 2*look;                        // for the watches together
-    for (iz i = -1; i < d->watches.len; i++) {
+    b32  wide = jsonflag(jsonget(j, "globals"), 0);
+    i64  look = f.wasm ? (i64)WASM_LOOK : (i64)DW_LOOK;  // for the variables, as
+    i64  left = 2*look;             // much for the globals, and for the watches
+    for (iz i = wide ? -2 : -1; i < d->watches.len; i++) {   // together
         Arena         t    = mem;
         Arena         rows = carve(&t, DEBUG_VARS/4);
-        i64           n    = i<0 ? 0 : d->watches[i].id;
+        i64           n    = i<-1 ? (i64)DBG_GLOBALS : i<0 ? 0 : d->watches[i].id;
         Str           path = i<0 ? Str{} : d->watches[i].path;
         Slice<DwOpen> o    = b.len<DEBUG_SHOWN ? debugopen(&t, open, n) : Slice<DwOpen>{};
         i64           had  = i<0 ? look : look/4<left ? look/4 : left;
@@ -1122,12 +1128,13 @@ static void debugvars(Engine *e, Arena scratch, i64 id, Plugin *p, Json *j)
             putintkey(&w.json, "id", n);
         }
         *work = had;
-        debugputrows(&w.json, debugrows(&f, &rows, t, path, o), t);
+        debugputrows(&w.json, i<-1 ? Str("globals") : Str("rows"),
+                     debugrows(&f, &rows, t, n, path, o), t);
         left -= i<0 ? 0 : had - *work;
-        if (i < 0) {
+        if (i == -1) {
             putkey(&w.json, "watches");
             putarray(&w.json);
-        } else {
+        } else if (i >= 0) {
             putend(&w.json);
         }
     }

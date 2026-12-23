@@ -930,7 +930,7 @@ static WasmObj wasmlocal(WasmView *v, Arena a, iz i)
     return is.lib && g.len==1 && is.name=="MutLocal" ? wasmmember(v, &is, g, r.v.as.ref, 0) : r;
 }
 
-// A global by its name, or its own number.
+// A global by its name, as the program has it or as the module does.
 static WasmObj wasmglobal(WasmView *v, Arena a, Str name)
 {
     WasmObj r = wasmnone("");
@@ -1171,6 +1171,66 @@ static Slice<DwRow> wasmlistvars(WasmView *v, Arena *perm, Arena scratch, Slice<
         }
     }
     if (dwfull(&l) || v->nvals>v->vars.len) {
+        dwlistmore(&l, {}, 0);
+    }
+    return l.rows;
+}
+
+// Whether a global with a name is the program's own: not the compiler's,
+// or of a library.
+static b32 wasmowned(Str name)
+{
+    return startswith(name, "_M0")
+        ? startswith(name, "_M0FP") && !startswith(name, "_M0FPB") && !startswith(name, "_M0FPC")
+        : name.len && !startswith(name, "moonbit.") && !startswith(name, "~lib/");
+}
+
+// The module's globals that have names, the program's own. The path of one
+// is its name, but where that is a local's, or an earlier one's: then the
+// name that the module has, or else none.
+static Slice<DwRow> wasmlistglobals(WasmView *v, Arena *perm, Arena scratch, Slice<DwOpen> open)
+{
+    DwListing l = {};
+    l.work = &v->work;
+    l.perm = perm;
+    l.open = open;
+    Map<u64> *first = 0;  // of each name: which global it is to, and one
+    for (i32 pass = 0; pass < 2; pass++) {
+        DwCur c = {v->names.globals};
+        for (u64 n = dwuleb(&c); n && !c.bad && v->work>=0 && !dwfull(&l); n--) {
+            Arena t = scratch;
+            u64   i = 0;
+            Str   s = wasmnext(&c, &i, &v->work);
+            if (!s.len || s.len>1000 || i>0x7fffffff || (pass && !wasmowned(s))) {
+                continue;
+            } else if (!fits(&scratch, 128<<10)) {
+                break;
+            }
+            v->work -= startswith(s, "_M0") ? 4*s.len : 0;
+            if (!pass) {
+                Str name = mbtname(&scratch, s);
+                for (i32 k = 0; k < 2; k++) {
+                    u64 *at = upsert(&first, k ? s : name, &scratch);
+                    *at = *at ? *at : i+1;
+                }
+                continue;
+            }
+            Str            name = mbtname(&t, s);
+            Str            path = {};
+            swashm_Global *g    = v->inst ? swashm_globalof(v->inst, (i32)i) : 0;
+            for (i32 k = 0; k<2 && !path.len; k++) {
+                Str  is = k ? s : name;
+                u64 *at = upsert(&first, is, (Arena *)0);
+                path = dwisname(is) && at && *at==i+1 && wasmnamed(v, is)<0 ? is : Str{};
+            }
+            if (g) {
+                WasmObj o = {};
+                o.v = swashm_globalget(g);
+                wasmlistat(v, &l, t, name, path.len ? clone(perm, path) : Str{}, &o, 0);
+            }
+        }
+    }
+    if (dwfull(&l)) {
         dwlistmore(&l, {}, 0);
     }
     return l.rows;

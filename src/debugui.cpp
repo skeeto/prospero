@@ -18,9 +18,9 @@
 // user types in (paneraise). One of another session waits for the user to
 // go there: a toast, its row in Sessions and the pane say so.
 //
-// Of the frame picked in the stack, the pane shows the variables, and what
-// the watches are there. What is open of them is the window's to know, by
-// their paths, and so stays open from stop to stop.
+// Of the frame picked in the stack, the pane shows the variables, its
+// source's globals, and what the watches are there. What is open of them is
+// the window's to know, by their paths, and so stays open from stop to stop.
 //
 // The pane also runs a call of the user's own, of one of the plugin's
 // tools or its judging, with the arguments that its latest call had until
@@ -1392,7 +1392,7 @@ static void guidebugvalues(Gui *g, GuiHost *h, DebugRow *r)
         q->engine = 0;
     }
     b32 same = q->engine==h->uid && q->plugin==r->name && q->stop==r->stop &&
-               q->frame==r->frame && v->rev==p->rev;
+               q->frame==r->frame && v->rev==p->rev && (v->wide || !p->wide);
     if (same || v->id || !r->stop || r->sent==r->stop || r->frame>=r->frames.len ||
             !guidebugable(g, h) || (v->failed==r->stop && guidebugwait(g, v->again))) {
         return;
@@ -1404,6 +1404,9 @@ static void guidebugvalues(Gui *g, GuiHost *h, DebugRow *r)
     putstrkey(&w.json, "plugin", r->name);
     putintkey(&w.json, "stop", r->stop);
     putintkey(&w.json, "frame", r->frame);
+    if (p->wide) {
+        putintkey(&w.json, "globals", 1);
+    }
     putkey(&w.json, "open");
     putarray(&w.json);
     for (i32 i = 0; p->opened && i<DEBUG_OPENED; i++) {
@@ -1419,6 +1422,7 @@ static void guidebugvalues(Gui *g, GuiHost *h, DebugRow *r)
     putend(&w.json);
     v->id     = g->nextid;
     v->rev    = p->rev;
+    v->wide   = p->wide;
     v->later  = r->again;
     q->engine = h->uid;
     q->plugin = guidebugkeep(g, q->plugin, r->name);
@@ -1504,6 +1508,10 @@ static void guidebugvalued(Gui *g, Json *j, b32 ok)
     iz        left = GUIDEBUG_VARROWS;
     vars.rows = guidebugvars(m, jsonget(j, "rows"), &left);
     guidebugnews(g, vars.rows, after ? v->vars.rows : Slice<DebugVar>{}, same);
+    DebugVars globals = {};
+    globals.id   = v->wide;
+    globals.rows = guidebugvars(m, jsonget(j, "globals"), &left);
+    guidebugnews(g, globals.rows, after ? v->globals.rows : Slice<DebugVar>{}, same);
     Json            *list = jsonget(j, "watches");
     iz               n    = guidebuglen(list, DBG_WATCH);
     Slice<DebugVars> all  = {alloc<DebugVars>(m, n), n, n};
@@ -1518,6 +1526,7 @@ static void guidebugvalued(Gui *g, Json *j, b32 ok)
         guidebugnews(g, all[i].rows, old, same);
     }
     v->vars    = vars;
+    v->globals = globals;
     v->watches = all;
     v->wasm    = jsonflag(jsonget(j, "wasm"), 0);
     v->at      = at;
@@ -2466,9 +2475,10 @@ static void drawdebugrun(Gui *g, Arena a, GuiHost *h, DebugRow *r)
     drawdebugran(g, a, h, r);
 }
 
-// The variables' table, or the watches'. One width of their columns is
-// both's, though each has a name of its own: with one name for both, all
-// that is in the second would be known by other IDs as the first goes.
+// The variables' table, the globals', or the watches'. One width of their
+// columns is all three's, though each has a name of its own: with one name
+// for all, what is in a later one would be known by other IDs as an earlier
+// one goes.
 static b32 begindebugvars(Gui *g, char const *name)
 {
     if (!ImGui::BeginTable(name, 2, ImGuiTableFlags_Resizable |
@@ -2525,7 +2535,7 @@ static void drawdebugedit(Gui *g, Arena a, GuiHost *h, DebugRow *r, DebugVar *v,
 
 static void debugvaritems(Gui *g, Arena a, GuiHost *h, DebugRow *r, DebugVar *v, i64 watch)
 {
-    b32 own  = watch && !v->depth;  // the watch itself
+    b32 own  = watch>0 && !v->depth;  // the watch itself
     Str gone = guidebugwhynot(g, h, r, 0);
     Str why  = gone.len ? gone : v->none ? Str("It has no value here") : Str{};
     if (menuitem(g, a, "Copy value", why)) {
@@ -2559,8 +2569,9 @@ static void drawdebugvar(Gui *g, Arena a, GuiHost *h, DebugRow *r, DebugVar *v, 
     ImGuiStyle  &st   = ImGui::GetStyle();
     f32          em   = ImGui::GetFontSize();
     DebugOpened *o    = v->path.len ? guidebugopened(g, h->uid, r->name, watch, v->path) : 0;
-    Str          item = watch ? Str("debug watch ") : Str("debug var ");
-    b32          own  = watch && !v->depth && !v->more;
+    Str          item = watch>0             ? Str("debug watch ")  :
+                        watch==DBG_GLOBALS ? Str("debug global ") : Str("debug var ");
+    b32          own  = watch>0 && !v->depth && !v->more;
     ImGui::TableNextRow(ImGuiTableRowFlags_None, rowh);
     ImGui::TableNextColumn();
     if (own && g->dbg.editid==watch) {
@@ -2702,6 +2713,31 @@ static b32 drawdebugvars(Gui *g, Arena a, GuiHost *h, DebugRow *r)
     return 1;
 }
 
+// The globals of the picked frame's source, which are asked for only while
+// they show. Returns whether they do.
+static b32 drawdebugglobals(Gui *g, Arena a, GuiHost *h, DebugRow *r)
+{
+    b32 show = r->frames.len && ImGui::CollapsingHeader("Globals");
+    if (r->frames.len) {
+        itemnamed(g, "debug globals");
+        itemtip("Those of the source of the function picked in the stack");
+    }
+    g->dbg.wide = show;
+    if (!show) {
+        return 0;
+    }
+    DebugValues *v = &g->dbg.values;
+    if (v->at.engine!=h->uid || v->at.plugin!=r->name || !v->globals.id) {
+        ImGui::TextDisabled("Reading\xe2\x80\xa6");
+    } else if (!v->globals.rows.len) {
+        ImGui::TextDisabled("None");
+    } else if (begindebugvars(g, "##debugglobals")) {
+        drawdebugrows(g, a, h, r, v->globals.rows, DBG_GLOBALS, 0);
+        ImGui::EndTable();
+    }
+    return 1;
+}
+
 // The watches, with what they are in the frame picked while a call is
 // stopped, and a field to add one. Returns whether they show.
 static b32 drawdebugwatches(Gui *g, Arena a, GuiHost *h, DebugRow *r)
@@ -2741,7 +2777,7 @@ static b32 drawdebugwatches(Gui *g, Arena a, GuiHost *h, DebugRow *r)
     char *add  = mine ? p->add : p->addnew;
     ImGui::PushID((i32)(u32)(hash(r->name) ^ h->uid));
     ImGui::SetNextItemWidth(-FLT_MIN);
-    b32 enter = ImGui::InputTextWithHint("##watchadd", "Add a watch: list->next, words[2], *p",
+    b32 enter = ImGui::InputTextWithHint("##watchadd", "Add a watch: list->next, words[2], a global",
                                          add, sizeof(p->add),
                                          ImGuiInputTextFlags_EnterReturnsTrue);
     ImGui::PopID();
@@ -2897,8 +2933,9 @@ static void drawdebug(Gui *g)
     if (ImGui::BeginChild("##debuglists")) {
         drawdebugstack(g, a, h, r);
         b32 vars    = drawdebugvars(g, a, h, r);
+        b32 globals = drawdebugglobals(g, a, h, r);
         b32 watches = drawdebugwatches(g, a, h, r);
-        if (vars || (watches && r->watches.len)) {
+        if (vars || globals || (watches && r->watches.len)) {
             guidebugvalues(g, h, r);
         }
         drawdebugbreaks(g, a, h, r);

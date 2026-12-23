@@ -2270,6 +2270,19 @@ static void fuzzvars(Arena a, DwInfo *d, LineInfo *li, LineInput *in, Str mem, u
             all = dwlistvars(&v, &perm, x, open);
             fuzzrows(all);
         }
+        // A global's path, where it has one, is to it
+        Arena part = perm;
+        d->work = DW_LOOK/8;
+        Slice<DwRow> globals = dwlistglobals(&v, &part, x, open);
+        fuzzrows(globals);
+        for (iz k = 0; k<globals.len && k<16; k++) {
+            if (!globals[k].depth && globals[k].path.len && d->work>0) {
+                Slice<DwRow> is = dwlistpath(&v, &part, x, globals[k].path, {});
+                fuzzrows(is);
+                assert(d->work<=0 || !is.len || is[0].more || is[0].value==globals[k].value);
+            }
+        }
+        d->work = DW_LOOK/8;
         for (iz k = 0; k<all.len && k<24; k++) {
             if (all[k].more || !all[k].path.len || all[k].path.len>1000 || d->work<=0) {
                 continue;
@@ -2334,6 +2347,7 @@ static void fuzzlocals(Arena a, swashm_Module *m, Str wasm, u64 seed)
         wasmview(&v, &t, carve(&t, 16<<20));
         Slice<DwRow> all = wasmlistvars(&v, &rows, t, {});
         fuzzrows(all);
+        fuzzrows(wasmlistglobals(&v, &rows, t, {}));
         for (iz k = 0; k<all.len && k<16; k++) {
             if (all[k].path.len) {
                 fuzzrows(wasmlistpath(&v, &rows, t, all[k].path, {}));

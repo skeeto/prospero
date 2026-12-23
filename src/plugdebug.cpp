@@ -1085,6 +1085,7 @@ static DbgInput dbginput(Arena *a, Json *schema)
 // new build takes its place. A stop is its build's (PlugHalt).
 
 enum : i64 {
+    DBG_GLOBALS = -1,          // in place of a watch's id: a source's globals
     DBG_BREAKS = 128,          // a plugin's breakpoints, at most,
     DBG_WATCH  = 32,           // and its watches,
     DBG_PATH   = 1 << 10,      // of so many bytes

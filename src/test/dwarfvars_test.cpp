@@ -176,7 +176,7 @@ static Slice<DwOpen> vropen(Arena *a, Str s)
     return r;
 }
 
-static Str vrlist(DbRig *r, iz frame, Str open, Str path = {})
+static Str vrlist(DbRig *r, iz frame, Str open, Str path = {}, b32 globals = 0)
 {
     Slice<PlugFrame> f = plugframes(r->p, r->a);
     if (frame >= f.len) {
@@ -188,12 +188,14 @@ static Str vrlist(DbRig *r, iz frame, Str open, Str path = {})
     if (f[frame].call < 0) {  // no debug info has it
         Arena    y = carve(r->a, 2<<20);
         WasmView v = plugwasm(r->p, &x, y, &f[frame]);
-        return vrrows(r->a, path.len ? wasmlistpath(&v, &rows, x, path, o)
-                                     : wasmlistvars(&v, &rows, x, o));
+        return vrrows(r->a, globals  ? wasmlistglobals(&v, &rows, x, o)    :
+                            path.len ? wasmlistpath(&v, &rows, x, path, o) :
+                                       wasmlistvars(&v, &rows, x, o));
     }
     DwView v = plugview(r->p, &x, &f[frame]);
-    return vrrows(r->a, path.len ? dwlistpath(&v, &rows, x, path, o)
-                                 : dwlistvars(&v, &rows, x, o));
+    return vrrows(r->a, globals  ? dwlistglobals(&v, &rows, x, o)    :
+                        path.len ? dwlistpath(&v, &rows, x, path, o) :
+                                   dwlistvars(&v, &rows, x, o));
 }
 
 // Where the builds have the variables of each scope, and their values. A
@@ -599,6 +601,35 @@ static void testvarclasses(Test *t, Arena *a, Str name, Str wasm)
         }
         plugfree(r->p);
     }
+}
+
+// The globals of a source, by paths that are to them where the call is, and
+// so are watches of them.
+static void testvarglobals(Test *t, Arena *a, Str name, Str wasm, Str tool, Str mark, Str open,
+                           Str want)
+{
+    DbRig *r = tool=="classes"
+        ? vrcall(dbrig(a, wasm), {vr_cxxsource, countof(vr_cxxsource)},
+                 "/prospero/tests/plugins/classes.cpp", "classes")
+        : vrrig(a, wasm, tool);
+    name = concat(a, concat(a, name, ".globals."), mark);
+    if (!expect(t, name, vrgo(r, mark) ? "1" : "0", "1")) {
+        return;
+    }
+    expect(t, name, vrlist(r, 0, open, {}, 1), want);
+
+    Slice<PlugFrame> f    = plugframes(r->p, a);
+    Arena            rows = carve(a, 1<<20);
+    Arena            x    = carve(a, 4<<20);
+    DwView           v    = plugview(r->p, &x, &f[0]);
+    Slice<DwRow>     all  = dwlistglobals(&v, &rows, x, {});
+    for (iz i = 0; i < all.len; i++) {
+        Slice<DwRow> got = all[i].path.len ? dwlistpath(&v, &rows, x, all[i].path, {})
+                                           : Slice<DwRow>{};
+        expect(t, concat(a, concat(a, name, " watched "), all[i].name),
+               got.len ? got[0].value : Str("no path"), all[i].value);
+    }
+    plugfree(r->p);
 }
 
 // Rows past those shown of a level, how a string is cut, and all of it.
@@ -1251,6 +1282,58 @@ static void test_dwarfvars(Test *t)
     testvarinlines(t, &a, "inlines",  {vr_inlines,  countof(vr_inlines)},  0);
     testvarinlines(t, &a, "inlineso", {vr_inlineso, countof(vr_inlineso)}, 1);
     testvarclasses(t, &a, "classes", {vr_classes, countof(vr_classes)});
+    a = t->perm;
+    static struct {
+        Str name;
+        Str wasm;
+        Str tool;
+        Str mark;
+        Str open;
+        Str want;
+    } globals[] = {
+        {"vars",    {vr_vars,    countof(vr_vars)},    "vars",    "structs", "nodes nodes[0]",
+            "total: volatile int = 116\n"
+            "- nodes: Node[2] = {{next=0x*, value=10, name=\"ten\"}, {next=0x0, value=20, name=\"twenty\"}}\n"
+            "  - [0]: Node = {next=0x*, value=10, name=\"ten\"}\n"
+            "    + next: Node * = 0x* {next=0x0, value=20, name=\"twenty\"}\n"
+            "    value: i32 = 10\n"
+            "    + name: Str = \"ten\"\n"
+            "  + [1]: Node = {next=0x0, value=20, name=\"twenty\"}\n"
+            "hidden: int = 42\n"
+            "astray: Node *volatile = 0x* (outside of memory)\n"},
+        {"varso64", {vr_varso64, countof(vr_varso64)}, "vars",    "structs", "",
+            "total: volatile int = 116\n"
+            "+ nodes: Node[2] = {{next=0x*, value=10, name=\"ten\"}, {next=0x0, value=20, name=\"twenty\"}}\n"
+            "hidden: int = 42\n"
+            "astray: Node *volatile = 0x* (outside of memory)\n"},
+        {"classes", {vr_classes, countof(vr_classes)}, "classes", "one",     "",
+            "state (::state): volatile int = 1\n"
+            "one::state: volatile int = 111\n"
+            "one::deep::level: volatile int = 5\n"
+            "one::Limits::most: int = 333\n"
+            "two::state: volatile int = 222\n"
+            "two::Limits::most: int = 444\n"},
+        {"classes", {vr_classes, countof(vr_classes)}, "classes", "two",     "",
+            "state (::state): volatile int = 1\n"
+            "one::state: volatile int = 111\n"
+            "one::deep::level: volatile int = 5\n"
+            "one::Limits::most: int = 333\n"
+            "two::state: volatile int = 222\n"
+            "two::Limits::most: int = 444\n"},
+        {"classes", {vr_classes, countof(vr_classes)}, "classes", "members", "",
+            "state: volatile int = 1\n"
+            "one::state: volatile int = 111\n"
+            "one::deep::level: volatile int = 5\n"
+            "one::Limits::most: int = 333\n"
+            "two::state: volatile int = 222\n"
+            "two::Limits::most: int = 444\n"},
+    };
+    for (iz i = 0; i < countof(globals); i++) {
+        a = t->perm;
+        testvarglobals(t, &a, globals[i].name, globals[i].wasm, globals[i].tool, globals[i].mark,
+                       globals[i].open, globals[i].want);
+    }
+    a = t->perm;
     a = t->perm;
     testvarclasses(t, &a, "classes64", {vr_classes64, countof(vr_classes64)});
     a = t->perm;

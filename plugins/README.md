@@ -411,7 +411,10 @@ Variables, in the Debug pane, has the parameters and variables in scope
 where the call stopped, or in the function picked in the stack. Click
 one to see its members, its elements, or what it points to. A pointer
 to text shows the text, and so does a struct of a pointer and a length.
-Right-click one to copy its value or to add it to the watches.
+Right-click one to copy its value or to add it to the watches. Globals,
+below them and closed at first, has the global variables of that
+function's source, and of the headers it includes. For one of another
+source, add a watch.
 
 Watches are kept with the plugin, and each shows its value wherever a
 call stops. A watch is a path from a variable, or from a global, as C
@@ -452,7 +455,8 @@ What to know:
   else as `$0`, `$1` and on. Objects of its garbage collector open field
   by field. MoonBit's debug builds name them all, though WebAssembly
   can't tell two of its types apart that have the same fields, so for
-  some enums each constructor that it may be is named.
+  some enums each constructor that it may be is named. Globals has the
+  whole program's, where the module names them, and not its libraries'.
 - Debugging ends with the last window on the plugin's engine. One whose
   connection to a remote host broke counts as open until it is back, or
   for three hours (`[host] grace`), and a stopped call waits as long.

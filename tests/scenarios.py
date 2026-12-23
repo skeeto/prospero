@@ -31389,6 +31389,15 @@ def plugin_debug_vars(t):
         t.check(r["value"] == '"a \\"quote\\"\\n\\x01\\xff \u03c0"', f"whole: {r}")
         refused("there is no texts here", "value", path="texts", **at)
 
+        # The globals, for the asking
+        t.check("globals" not in r and "globals" not in d.do("vars", **at), "globals, unasked")
+        r = d.do("vars", globals=1, open=[{"path": "nodes", "watch": -1}, {"path": "nodes"}], **at)
+        got = varrows(r["globals"])
+        t.check([x.split(" ")[0] for x in got if x[0] != " "] == ["total", "nodes", "hidden", "astray"] and
+                got[2:5] == ['  [0] = {next=0x*, value=10, name="ten"}',
+                             '  [1] = {next=0x0, value=20, name="twenty"}', "hidden = 42"] and
+                len(r["rows"]) == 20, f"its source's globals: {got}")
+
         # Watches
         for path in ["  list->name ", "nothing", "grid[1]", "n"]:
             d.do("watch", path=path)
