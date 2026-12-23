@@ -27,6 +27,12 @@
     {"name": "trap", "readonly": true, "description": "Traps."},
     {"name": "libtrap", "readonly": true, "description": "Traps in a library."},
     {"name": "wait", "readonly": true, "description": "Waits 100 ms."},
-    {"name": "spin", "readonly": true, "description": "Spends fuel."}
+    {"name": "spin", "readonly": true, "description": "Spends fuel."},
+    {"name": "args", "readonly": true, "description": "Replies with its input.",
+     "parameters": {"type": "object",
+                    "properties": {"text": {"type": "string", "default": "as made"},
+                                   "max": {"type": "integer"}},
+                    "required": ["text"]}},
+    {"name": "agent", "description": "Acts for the agent."}
   ]
 }

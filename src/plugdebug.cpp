@@ -521,6 +521,108 @@ static i32 dbgmove(DbgStep *s, iz depth, i32 func, DbgPlace *place, b32 more, b3
 }
 
 
+// The arguments of a run, a call of the user's own (DbgRun)
+
+// An object for a person to edit, each of its members on a line. Null if
+// it is none.
+static Str dbgspread(Arena *a, Json *obj)
+{
+    if (obj->type != JSON_OBJECT) {
+        return {};
+    } else if (!obj->child) {
+        return "{}";
+    }
+    Buf b(a, 1<<10);
+    putbyte(&b, '{');
+    for (Json *m = obj->child; m; m = m->next) {
+        JsonOut w = {&b};
+        print(&b, "\n  ");
+        printjsonstr(&b, m->key);
+        print(&b, ": ");
+        putjson(&w, m);
+        print(&b, m->next ? Str(",") : Str("\n}"));
+    }
+    return finish(&b);
+}
+
+static Str dbgtype(Json *param)  // a parameter's, the first if it may be several
+{
+    Json *t = jsonget(param, "type");
+    return jsonstr(t->type==JSON_ARRAY ? jsonat(t, 0) : t);
+}
+
+static b32 dbgneeds(Json *schema, Str param)
+{
+    Json *k = jsonget(schema, "required")->child;
+    for (; k && !(k->type==JSON_STRING && k->str==param); k = k->next) {}
+    return k != 0;
+}
+
+// What a tool may be called with, by its parameters' JSON Schema: an
+// object of those it must have, each with its default, else the first
+// value that the schema has of it, else an empty one of its type; and the
+// names and types of the rest.
+struct DbgInput {
+    Str args;
+    Str more;
+};
+
+enum : i32 { DBG_PARAMS = 256 };  // looked at, of a tool's
+
+static DbgInput dbginput(Arena *a, Json *schema)
+{
+    DbgInput r    = {};
+    Json    *all  = jsonget(schema, "properties");
+    Json    *head = all->type==JSON_OBJECT ? all->child : 0;
+    b32      any  = 0;
+    i32      n    = 0;
+    Buf      b(a, 1<<10);
+    for (Json *p = head; p && n<DBG_PARAMS; p = p->next, n++) {
+        if (!dbgneeds(schema, p->key)) {
+            continue;
+        }
+        print(&b, any ? Str(",\n  ") : Str("{\n  "));
+        printjsonstr(&b, p->key);
+        print(&b, ": ");
+        any = 1;
+
+        JsonOut w = {&b};
+        Str     t = dbgtype(p);
+        Json   *v = jsonget(p, "default");
+        v = v->type==JSON_MISSING ? jsonat(jsonget(p, "enum"), 0) : v;
+        v = v->type==JSON_MISSING ? jsonat(jsonget(p, "examples"), 0) : v;
+        if (v->type != JSON_MISSING) {
+            putjson(&w, v);
+        } else if (t=="integer" || t=="number") {
+            putint(&w, 0);
+        } else if (t == "boolean") {
+            putbool(&w, 0);
+        } else if (t=="array" || t=="object") {
+            t=="array" ? putarray(&w) : putobject(&w);
+            putend(&w);
+        } else {
+            putstr(&w, "");
+        }
+    }
+    print(&b, any ? Str("\n}") : Str("{}"));
+    r.args = finish(&b);
+
+    Buf m(a, 256);
+    n = 0;
+    for (Json *p = head; p && n<DBG_PARAMS; p = p->next, n++) {
+        if (!dbgneeds(schema, p->key)) {
+            print(&m, m.len ? Str(", ") : Str{});
+            print(&m, p->key);
+            print(&m, dbgtype(p).len ? Str(" (") : Str{});
+            print(&m, dbgtype(p));
+            print(&m, dbgtype(p).len ? Str(")") : Str{});
+        }
+    }
+    r.more = finish(&m);
+    return r;
+}
+
+
 // The state of debugging a plugin
 //
 // Kept by the engine by the plugin's name, since a Plugin goes as its
@@ -529,6 +631,11 @@ static i32 dbgmove(DbgStep *s, iz depth, i32 func, DbgPlace *place, b32 more, b3
 enum : i64 {
     DBG_BREAKS = 128,          // a plugin's breakpoints, at most
     DBG_NAME   = 256,          // bytes told of a function's name
+    DBG_CALLS  = 32,           // calls whose arguments are kept,
+    DBG_ARGS   = 64 << 10,     // of so many bytes at most,
+    DBG_INPUT  = 2*DBG_ARGS,   // and a run's, which may be those spread
+    DBG_SHOWN  = 64 << 10,     // bytes kept of a run's reply,
+    DBG_RUNWHY = 8 << 10,      // and of why it failed
     DBG_FRAMES = 128,          // a stop's frames kept, the innermost
     DBG_WHY    = 512,          // bytes kept of why a call failed
     DBG_SOURCE = 4 << 20,      // bytes read of a source, for breakpoints to follow
@@ -570,6 +677,38 @@ struct DbgPoint {
     b32 off;
 };
 
+// The latest arguments of a call of one of its tools, or of a call that it
+// judged, in a region of its own.
+struct DbgCall {
+    DbgCall *next;
+    b32      judge;
+    Str      name;    // the tool, or that of the call judged
+    Str      args;    // as JSON; null if they were too long to keep
+    Region  *region;  // which this is in
+};
+
+// A call of the user's own, one at a time: of a tool, or its judging of a
+// call. Once it is over, how that went.
+struct DbgRun {
+    i64     id;       // 0 for none yet
+    b32     judge;
+    b32     waits;    // for a build that loads
+    b32     over;
+    Str     name;
+    Str     args;
+    Str     sid;      // the session that it acts for, null for none
+    i32     verdict;  // a judgment's: PLUG_*
+    i32     code;     // a tool's return
+    Str     why;      // it failed: why, else null
+    Str     reply;    // DBG_SHOWN bytes of it at most,
+    i64     replied;  // of so many
+    Str     display;  // a tool's, likewise
+    i64     fuel;     // spent
+    i64     busy;     // and the µs it ran
+    Region *region;   // the strings',
+    Arena   mem;      // and the rest of it
+};
+
 struct PlugDebug {
     PlugDebug      *next;
     Str             name;
@@ -586,6 +725,9 @@ struct PlugDebug {
     i64             readby;    // for which no build waits past this
     Slice<DbgBreak> breaks;
     Region         *region;    // the breakpoints'
+    DbgCall        *calls;     // the latest first,
+    i64             called;    // of so many seen
+    DbgRun          run;
 };
 
 struct PlugSlot;
@@ -602,6 +744,37 @@ struct PlugHalt {
     iz                 nframes;  // and those kept
     swashm_DebugFrame *frames;   // DBG_FRAMES
 };
+
+// Keep a call's arguments, for the user to run it again.
+static void dbgcalled(Os *os, PlugDebug *d, b32 judge, Str name, Str args)
+{
+    if (!d || name.len>DBG_NAME) {
+        return;
+    }
+    DbgCall **at = &d->calls;
+    for (i32 n = 1; *at && !((*at)->judge==judge && (*at)->name==name); n++) {
+        if (n==DBG_CALLS && !(*at)->next) {
+            break;  // the one longest ago makes room
+        }
+        at = &(*at)->next;
+    }
+    DbgCall *c = *at;
+    Region  *r = c ? c->region : os_reserve(os, DBG_ARGS + (4<<10));
+    if (!r) {
+        return;  // as if it weren't seen
+    }
+    *at = c ? c->next : 0;
+    Arena a = newarena(r);
+    c = alloc<DbgCall>(&a);
+    c->region = r;
+    c->judge  = judge;
+    c->name   = clone(&a, name);
+    c->args   = args.len<=DBG_ARGS ? clone(&a, args) : Str{};
+    c->next   = d->calls;
+    d->calls  = c;
+    d->called++;
+    d->serial += d->on != 0;
+}
 
 // Replace its breakpoints, copied to a region of their own.
 static void dbgkeep(Os *os, PlugDebug *d, Slice<DbgBreak> breaks, Arena scratch)

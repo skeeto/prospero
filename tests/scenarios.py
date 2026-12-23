@@ -31072,6 +31072,12 @@ class Debug:
         line, text = stopsline(name)
         self.do("break", source=STOPS, line=line, text=text, **fields)
 
+    def ran(self, name, args, **fields):
+        """How a call of the user's own went, run to its end."""
+        self.do("run", name=name, args=json.dumps(args), **fields)
+        p = self.until(lambda p: p["run"]["over"], "end of its run")
+        return self.do("ran", run=p["run"]["id"])
+
 
 def stopstack(stop):
     """A stop's frames in its own code, as FUNCTION:NAME."""
@@ -31317,6 +31323,132 @@ def plugin_debug_build(t):
                 f"stopped as it is built again: {p}")
         d.go("continue")
         d.until(lambda p: not p["loading"], "the last build")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=30)
+def plugin_debug_run(t):
+    """A plugin's call run from the debugger with arguments of the user's
+    own: a tool, whose arguments begin as its parameters or its last call
+    have them, and a judgment, for a session that is idle and one that
+    works, whose turn it leaves alone. It stops at a breakpoint as any
+    call does, reads for the session what needs no asking, and changes
+    nothing. One run after a build waits for that."""
+    path = plugin(t, "x", "stops")
+    with open(path, "rb") as f:
+        wasm = f.read()
+    t.put("stops.txt", "as it was\n")
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        d = Debug(h, "x")
+
+        def refused(want, **fields):
+            r = d.call("run", **fields)
+            t.check(r.get("ok") == 0 and r.get("err", "").startswith(want), f"{fields}: {r}")
+
+        refused("it isn't being debugged", name="args", args="{}")
+        d.on()
+        r = d.do("calls", sid=sid)
+        names = [("judge " if c.get("judge") else "") + c["name"] for c in r["calls"]]
+        t.check(names == ["recurse", "tail", "loop", "library", "deep", "forever", "leave", "both",
+                          "after", "other", "trap", "libtrap", "wait", "spin", "args", "agent",
+                          "judge shell"], f"what can be run: {r}")
+        t.check(r["pick"] == {"name": "recurse", "args": "{}", "last": 0, "more": ""},
+                f"the first: {r}")
+        r = d.do("calls", sid=sid, name="args")
+        t.check(r["pick"] == {"name": "args", "args": '{\n  "text": "as made"\n}', "last": 0,
+                              "more": "max (integer)"}, f"by its parameters: {r}")
+        r = d.do("calls", sid=sid, name="shell", judge=1)
+        t.check(json.loads(r["pick"]["args"]) == {"command": ""} and r["pick"]["judge"] == 1 and
+                "timeout" in r["pick"]["more"], f"by the shell's: {r}")
+
+        got = d.ran("args", {"text": "hi", "max": 3}, sid=sid)
+        sent = json.loads(got["reply"])
+        t.check(got["code"] == 0 and "why" not in got and "verdict" not in got and
+                got["replied"] == len(got["reply"]) and got["fuel"] > 0 and got["us"] >= 0,
+                f"it ran: {got}")
+        t.check(sent["sid"] == sid and sent["call"] == "debug-1" and sent["name"] == "args" and
+                sent["input"] == {"text": "hi", "max": 3} and
+                json.loads(sent["args"]) == sent["input"] and sent["cwd"], f"its input: {sent}")
+        got = d.ran("shell", {"command": "ls"}, sid=sid, judge=1)
+        t.check(got["verdict"] == "allow" and "code" not in got and got["judge"] == 1,
+                f"it judged: {got}")
+
+        # A stop of one, and what can't be run meanwhile
+        d.breaks("torecurse")
+        d.do("run", name="recurse", args="{}", sid=sid)
+        s = d.stop()
+        p = d.state()
+        t.check(s.get("run") == 1 and "sid" not in s and s["tool"] == "recurse" and
+                stopstack(s) == ["prospero_tool:torecurse"] and
+                p["run"] == {"name": "recurse", "id": 3, "over": 0}, f"stopped: {p}")
+        refused("the last call that was run hasn't ended", name="args", args="{}")
+        r = d.call("ran", run=3)
+        t.check(r.get("ok") == 0 and "hasn't ended" in r.get("err", ""), f"not over: {r}")
+        d.go("continue")
+        p = d.until(lambda p: p["run"]["over"], "end of its run")
+        got = d.do("ran", run=3)
+        t.check(got["reply"] == "6" and not p.get("stop"), f"went on: {got}")
+        refused("the arguments aren't JSON: ", name="args", args="{")
+        refused("the arguments aren't a JSON object", name="args", args="[]")
+        refused("name is required", args="{}")
+
+        # For its session, idle; for none; and as that works
+        got = d.ran("agent", {}, sid=sid)
+        t.check(got["reply"] == "yddd", f"read, asked for, written, compacted: {got}")
+        log = pluglog(t, "x")
+        for want in ["agent_fs_read refused, for a call run from the debugger, which never asks: ",
+                     "agent_fs_write refused, for a call run from the debugger: it changes ",
+                     "compact refused, for a call run from the debugger: it changes "]:
+            t.check(want in log, f"no {want!r} in {log}")
+        got = d.ran("agent", {})
+        t.check(got["reply"] == "jjjf", f"for no session, whose id is empty: {got}")
+        t.check(not h.all("tool.start", sid) and not h.all("ask", sid) and
+                not h.all("compact", sid), "nothing of the session's")
+        cmdgo(h, sid, ["shell", {"command": "sleep 2; echo slept"}])
+        h.wait(lambda e: e.get("ev") == "tool.start" and e.get("sid") == sid)
+        got = d.ran("agent", {}, sid=sid)
+        t.check(got["reply"] == "yddd", f"as it works: {got}")
+        got = d.ran("shell", {"command": "ls"}, sid=sid, judge=1)
+        t.check(got["verdict"] == "allow" and not h.all("tool.end", sid), f"meanwhile: {got}")
+        ended(h, sid, 1)
+        end, = h.all("tool.end", sid)
+        t.check(end["status"] == "ok" and end["text"].startswith("slept\n[exit code 0") and
+                end["text"].count("\n") == 1, f"untouched: {end}")
+        t.check(t.host.read(t.host.join(t.work, "stops.txt")) == "as it was\n", "nothing written")
+
+        seen = d.state()["called"]
+        cmdgo(h, sid, ["args", {"text": "theirs"}])
+        ended(h, sid, 2)
+        d.until(lambda p: p["called"] == seen + 1, "call told of")
+        r = d.do("calls", sid=sid)
+        t.check(r["pick"]["name"] == "args" and r["pick"]["last"] == 1 and
+                json.loads(r["pick"]["args"]) == {"text": "theirs"}, f"its last call: {r}")
+
+        # A build made just before: it runs that, or fails as that does
+        t.host.write(path, wasm + bytes([0, 2, 1, 0x78]))
+        got = d.ran("args", {})
+        log = pluglog(t, "x")
+        t.check(got["code"] == 0 and log.count("ready: they replace") == 2 and
+                log.rindex("ready: they replace") < log.rindex("the debugger: its tool args"),
+                f"by the new build: {got} {log}")
+        d.breaks("ready")
+        t.host.write(path, wasm + bytes([0, 3, 1, 0x78, 0]))
+        d.do("run", name="args", args="{}")
+        s = d.stop()
+        t.check(s["call"] == "prospero_init" and not d.state()["run"]["over"], f"it waits: {s}")
+        d.do("off")
+        p = d.until(lambda p: p["run"]["over"], "end of its run")
+        got = d.do("ran", run=p["run"]["id"])
+        t.check(got.get("why") == "debugging ended before it began", f"given up: {got}")
+        d.do("break", **{"break": p["breaks"][-1]["id"], "remove": 1})
+        d.on()
+        t.host.write(path, wasm[:100])
+        got = d.ran("args", {})
+        t.check("isn't valid WebAssembly" in got.get("why", ""), f"a bad build: {got}")
     finally:
         rc = h.close()
     t.check(rc == 0, f"headless exit {rc}")

@@ -2960,6 +2960,130 @@ static void testdebugkept(Test *t, Arena *a)
     expect(t, "debug.kept.toolarge", dbkept(a, os), "p:3 p:5 ");
 }
 
+// The arguments that a run begins with: made of a tool's parameters, or
+// those of a call before, an object's members a line each.
+static void testdebuginputs(Test *t, Arena *a)
+{
+    static struct { Str name; Str schema; Str args; Str more; } inputs[] = {
+        {"none",  "null", "{}", ""},
+        {"empty", R"({"type":"object","properties":{}})", "{}", ""},
+        {"types", R"({"properties":{"s":{"type":"string"},"i":{"type":"integer"},)"
+                  R"("n":{"type":"number"},"b":{"type":"boolean"},"a":{"type":"array"},)"
+                  R"("o":{"type":"object"},"m":{"type":["integer","null"]},"x":{}},)"
+                  R"("required":["s","i","n","b","a","o","m","x"]})",
+                  "{\n  \"s\": \"\",\n  \"i\": 0,\n  \"n\": 0,\n  \"b\": false,\n  \"a\": [],\n"
+                  "  \"o\": {},\n  \"m\": 0,\n  \"x\": \"\"\n}", ""},
+        {"given", R"({"properties":{"d":{"type":"integer","default":7,"enum":[1]},)"
+                  R"("e":{"enum":["b","a"],"examples":["c"]},"x":{"examples":[["y z"],2]}},)"
+                  R"("required":["x","e","d"]})",
+                  "{\n  \"d\": 7,\n  \"e\": \"b\",\n  \"x\": [\"y z\"]\n}", ""},
+        {"more",  R"({"properties":{"p":{"type":"string"},"max":{"type":"integer"},)"
+                  R"("any":{},"k":{"type":["string","null"]}},"required":["p","gone",3]})",
+                  "{\n  \"p\": \"\"\n}", "max (integer), any, k (string)"},
+        {"key",   R"({"properties":{"a\"b\n":{}},"required":["a\"b\n"]})",
+                  "{\n  \"a\\\"b\\n\": \"\"\n}", ""},
+        {"wrong", R"({"properties":[1,2],"required":"p"})", "{}", ""},
+    };
+    for (iz i = 0; i < countof(inputs); i++) {
+        Arena    b    = *a;
+        Str      name = concat(&b, "debug.input.", inputs[i].name);
+        DbgInput got  = dbginput(&b, jsonparse(&b, inputs[i].schema).root);
+        expect(t, name, got.args, inputs[i].args);
+        expect(t, concat(&b, name, ".more"), got.more, inputs[i].more);
+        expect(t, concat(&b, name, ".parses"), istr(&b, jsonparse(&b, got.args).ok), "1");
+    }
+
+    static struct { Str json; Str want; } spreads[] = {
+        {R"({"a":1,"b":{"c":[1, 2]},"d":"x\ny"})",
+         "{\n  \"a\": 1,\n  \"b\": {\"c\":[1,2]},\n  \"d\": \"x\\ny\"\n}"},
+        {"{}", "{}"},
+        {"[1]", "(none)"},
+        {"", "(none)"},
+    };
+    for (iz i = 0; i < countof(spreads); i++) {
+        Arena b   = *a;
+        Str   got = dbgspread(&b, jsonparse(&b, spreads[i].json).root);
+        expect(t, concat(&b, "debug.spread.", spreads[i].json), got.data ? got : Str("(none)"),
+               spreads[i].want);
+    }
+}
+
+// The calls whose arguments are kept: each once, the latest first, and
+// the one longest ago given up for a new one.
+static void testdebugcalled(Test *t, Arena *a)
+{
+    Os       *os = newos(a, 1<<20);
+    PlugDebug d  = {};
+    dbgcalled(os, 0, 0, "x", "{}");  // a plugin that no one could debug
+    dbgcalled(os, &d, 0, "read", "{\"a\":1}");
+    dbgcalled(os, &d, 1, "read", "{\"b\":1}");
+    dbgcalled(os, &d, 0, "edit", "{\"c\":1}");
+    dbgcalled(os, &d, 0, "read", "{\"a\":2}");
+    dbgcalled(os, &d, 0, "edit", {allocbytes(a, DBG_ARGS+1), DBG_ARGS+1});
+    dbgcalled(os, &d, 0, {allocbytes(a, DBG_NAME+1), DBG_NAME+1}, "{}");
+    Buf b(a, 256);
+    for (DbgCall *c = d.calls; c; c = c->next) {
+        print(&b, c->judge ? Str("judge ") : Str("tool "));
+        print(&b, c->name);
+        putbyte(&b, ' ');
+        print(&b, c->args.data ? c->args : Str("(too long)"));
+        print(&b, "; ");
+    }
+    expect(t, "debug.called", finish(&b),
+           "tool edit (too long); tool read {\"a\":2}; judge read {\"b\":1}; ");
+
+    for (i32 i = 0; i < 2*DBG_CALLS; i++) {
+        dbgcalled(os, &d, 0, istr(a, i), "{}");
+    }
+    i32 n    = 0;
+    Str last = {};
+    for (DbgCall *c = d.calls; c; c = c->next, n++) {
+        last = c->name;
+    }
+    expect(t, "debug.called.most", istr(a, n), istr(a, DBG_CALLS));
+    expect(t, "debug.called.first", d.calls->name, istr(a, 2*DBG_CALLS-1));
+    expect(t, "debug.called.last", last, istr(a, DBG_CALLS));
+}
+
+// Calls of the user's own: each ends with what it spent, and none counts
+// as a session's.
+static void testdebugown(Test *t, Arena *a, Str wasm)
+{
+    DbRig *r = dbrig(a, wasm);
+    dbload(r);
+    dbrun(r);
+    Str in = R"({"name":"args","input":{"text":"hi"}})";
+    plugsubmit(r->p, PJ_TOOL, in, 0, "s1", -7, {}, 1);
+    expect(t, "debug.own.run", dbrun(r), "");
+    expect(t, "debug.own.reply", r->seen.reply, in);
+    expect(t, "debug.own.serial", istr(a, r->seen.serial), "-7");
+    expect(t, "debug.own.fuel", istr(a, r->seen.fuel>100 && r->seen.fuel<100000), "1");
+    dbbreak(r, "judge");
+    plugsubmit(r->p, PJ_JUDGE, ptjudge(a, "shell", "{}", "/w"), 0, {}, -8, {}, 1);
+    expect(t, "debug.own.stop", dbrun(r), "breakpoint judge");
+    dbgo(r, GO_ON);
+    expect(t, "debug.own.judge", dbrun(r), "");
+    expect(t, "debug.own.verdict", istr(a, r->seen.verdict), istr(a, PLUG_ALLOW));
+    plugsubmit(r->p, PJ_TOOL, pttoolin(a, "trap", "{}"), 0, {}, -9, {}, 1);
+    expect(t, "debug.own.trap", dbrun(r), "trap trap");
+    dbgo(r, GO_ON);
+    dbrun(r);
+    expect(t, "debug.own.why", r->seen.why, "it trapped: unreachable");
+    Buf b(a, 64);
+    print(&b, r->p->tooled);
+    putbyte(&b, ' ');
+    print(&b, r->p->toolfailed);
+    putbyte(&b, ' ');
+    print(&b, r->p->judged);
+    putbyte(&b, ' ');
+    print(&b, r->p->failed);
+    expect(t, "debug.own.counted", finish(&b), "0 0 0 0");
+    dbtool(r, "args");
+    dbrun(r);
+    expect(t, "debug.own.others", istr(a, r->p->tooled), "1");
+    plugfree(r->p);
+}
+
 static void test_debug(Test *t)
 {
     Arena perm = t->perm;
@@ -2989,6 +3113,8 @@ static void test_debug(Test *t)
         testdebugbuilds(t, &a, mods[i]);
         a = perm;
         testdebugfollow(t, &a, mods[i]);
+        a = perm;
+        testdebugown(t, &a, mods[i]);
         if (i && t->failed>failed) {
             fprintf(stderr, "(those debugger tests failed with wasm64's module)\n");
         }
@@ -3017,4 +3143,8 @@ static void test_debug(Test *t)
     testdebugsettle(t, &a);
     a = perm;
     testdebugmove(t, &a);
+    a = perm;
+    testdebuginputs(t, &a);
+    a = perm;
+    testdebugcalled(t, &a);
 }

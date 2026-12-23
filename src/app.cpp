@@ -1198,13 +1198,18 @@ struct DebugRow {
     Str  tool;      //   for which tool
     Str  sid;       //   and which session, if for one
     b32  again;     //   which had stopped before
+    b32  own;       //   which is the user's, run from a pane
     i64  depth;
     Slice<DebugFrame> frames;  // innermost first
+    i64  run;       // the latest call run from a pane, 0 for none
+    b32  runover;   // and it has ended
+    i64  called;    // calls seen whose arguments one may have
     // The window's own, kept from one answer to the next
     i32  frame;     // the one picked
     i64  seen;      // the stop that Files was brought to
     i64  told;      // and one that the user knows of
     i64  sent;      // and one it was told to go on from
+    i64  want;      // the run that was asked for, maybe not told of yet
 };
 
 struct GuiDebug {  // a host's
@@ -1269,7 +1274,65 @@ struct DebugGoto {
     Str          cwd;
 };
 
-enum : i32 { DEBUG_PLACES = 32 };  // kept, the oldest going first
+enum : i32 {
+    DEBUG_PLACES = 32,  // kept, the oldest going first
+    DEBUG_DRAFTS = 16,  // likewise
+};
+
+// What a call of a plugin is to be run with: as its latest call was, or
+// made up of its parameters, until the user edits it.
+struct DebugDraft {
+    u64       engine;   // its host's uid
+    Str       plugin;
+    DebugCall call;
+    i64       used;     // the latest of a plugin's is the one shown, 0 if free
+    b32       filled;   // text is an input, else one is on its way
+    b32       edited;
+    b32       kept;     // the call was picked, or its input edited: else
+                        //   that of the plugin's latest call shows
+    b32       held;     // its field has the focus
+    i64       gen;      // of its text, by which ImGui knows the field
+    Str       bad;      // why it is no input, else empty,
+    i32       badline;  //   and at which line
+    Str       more;     // parameters it may have besides, in moremem
+    u8       *moremem;  // DEBUG_MORE bytes
+    char     *text;     // DBG_INPUT and its terminator
+    Arena     mem;
+    byte     *base;
+};
+
+struct DebugCalls {     // what can be run of the plugin shown
+    i64              id;      // in flight, else 0
+    i64              again;   // when to ask, one having been lost
+    u64              engine;  // whose, 0 to ask anew
+    Str              plugin;
+    i64              loads;   // as of which that holds
+    i64              called;
+    Str              sid;     // the session shown
+    DebugCall        pick;    // the call that was asked about, or none
+    Slice<DebugCall> all;
+    Arena            mem;
+    byte            *base;
+};
+
+struct DebugRan {       // how the latest run of the plugin shown went
+    i64       id;       // in flight, else 0
+    i64       again;
+    u64       engine;   // whose, 0 for none told yet
+    Str       plugin;
+    i64       run;
+    DebugCall call;
+    Str       why;      // it failed: why, else empty
+    Str       verdict;  // a judgment's
+    i64       code;     // a tool's
+    Str       reply;    // null-terminated, as is display
+    i64       replied;  // bytes, of which reply may be the first
+    Str       display;
+    i64       fuel;
+    i64       us;
+    Arena     mem;
+    byte     *base;
+};
 
 struct DebugPane {
     Str        sel;        // the plugin picked
@@ -1289,6 +1352,12 @@ struct DebugPane {
     Slice<Str> sources;
     Arena      srcmem;
     byte      *srcbase;
+    // Running a call
+    DebugCalls calls;
+    DebugDraft drafts[DEBUG_DRAFTS];
+    i64        drafted;    // moves on as one shows or is filled
+    i64        runid;      // the command, in flight
+    DebugRan   ran;
 };
 
 struct Perms {
@@ -18165,6 +18234,10 @@ enum : i32 {
                   // picked (dx 1)
     W_DEBUGROW,   // the shown session's row (dx 0), or the row of the one
                   // OP_MARKSESS remembered (dx 1), says it is stopped
+    W_DEBUGRAN,   // text "NAME|HOW|TEXT": the pane tells how the plugin
+                  // NAME's last run went, as HOW says: failed, a verdict
+                  // or what its tool returned, with TEXT in why or in its
+                  // reply
 };
 
 static Str waitnames[] = {
@@ -18198,9 +18271,9 @@ static Str waitnames[] = {
     "the subagents' progress",
     "a plugin's state", "a plugin's line", "a plugin delivered from here",
     "the debugger", "the source's breakpoint column", "the source's line",
-    "the row of a session stopped",
+    "the row of a session stopped", "a call's run",
 };
-static_assert(countof(waitnames) == W_DEBUGROW+1);
+static_assert(countof(waitnames) == W_DEBUGRAN+1);
 
 enum : i32 {
     KEY_CTRL  = 1,
@@ -26332,10 +26405,38 @@ static DriveOp debugops[] = {
     {OP_SHOT, 0, 0, 0, 300, "debug-trap"},
     PRESS(T_NAMED, "debug continue", 300),
     {OP_WAIT, W_SAID, 0, 0, 10000, "Debugged trap."},
+    // A call of the user's own: one picked, its arguments typed, those
+    // that aren't JSON saying so, and run by the field's key
+    PRESS(T_NAMED, "debug run call", 500),
+    {OP_SHOT, 0, 0, 0, 300, "debug-calls"},
+    PRESS(T_NAMED, "debug run pick args", 300),
+    {OP_WAIT, W_NAMED, 0, 0, 5000, "debug run more"},
+    PRESS(T_NAMED, "debug run input", 300),
+    CMDKEY(GKEY_A, 100),
+    {OP_TEXT, 0, 0, 0, 300, "{\"text\": "},
+    {OP_WAIT, W_NAMED, 0, 0, 5000, "debug run bad"},
+    {OP_TEXT, 0, 0, 0, 300, "\"typed\"}"},
+    CMDKEY(GKEY_ENTER, 100),
+    {OP_WAIT, W_DEBUGRAN, 0, 0, 10000, "stops|0|\"input\":{\"text\":\"typed\"}"},
+    {OP_WAIT, W_NAMED, 0, 0, 5000, "debug run reply"},
+    {OP_SHOT, 0, 0, 0, 300, "debug-ran"},
+    // One that stops shows as any call does, and ends by its button
+    PRESS(T_NAMED, "debug break on stops.c", 300),
+    DEBUG("stops|break|recurse"),
+    PRESS(T_NAMED, "debug run call", 500),
+    PRESS(T_NAMED, "debug run pick recurse", 500),
+    PRESS(T_NAMED, "debug run", 300),
+    DEBUG("stops|breakpoint|recurse"),
+    STOPPED("recurse"),
+    {OP_SHOT, 0, 0, 0, 300, "debug-run-stopped"},
+    PRESS(T_NAMED, "debug end", 300),
+    {OP_WAIT, W_DEBUGRAN, 0, 0, 10000, "stops|failed|debugger"},
+    PRESS(T_NAMED, "debug break on stops.c", 300),
+    DEBUG("stops|breakoff|recurse"),
     // Its source newer than its module, Files says so, until a build,
     // which loads for debugging too, with the breakpoint there was
     {OP_REBUILD, 0, 0, 0, 1500, "tests/plugins/stops.c"},
-    PRESS(T_MARKTEXT, "trap", 1500),
+    PRESS(T_MARKTEXT, "recurse", 1500),
     {OP_CHECK, CHK_FILENOTE, 0, 0, 0, "It has changed since the plugin was built"},
     {OP_REBUILD, 0, 0, 0, 100, "stops.wasm"},
     DEBUG("stops|again|"),
@@ -29052,6 +29153,27 @@ static b32 drivedebug(Gui *g, Arena scratch, Str text)
            r->frames[r->frame].line==line;
 }
 
+// Whether the pane tells of a run what W_DEBUGRAN waits for.
+static b32 drivedebugran(Gui *g, Arena a, Str text)
+{
+    Cut       name = cut(text, '|');
+    Cut       how  = cut(name.tail, '|');
+    DebugRan *p    = &g->dbg.ran;
+    GuiHost  *h    = plughost(g);
+    DebugRow *r    = guidebugrow(guidebugof(h), name.head);
+    if (!r || !r->runover || guidebugrunning(r) || p->engine!=h->uid || p->plugin!=r->name ||
+            p->run!=r->run) {
+        return 0;
+    }
+    Buf b(&a, 32);
+    if (p->why.len || p->call.judge) {
+        print(&b, p->why.len ? Str("failed") : p->verdict);
+    } else {
+        print(&b, p->code);
+    }
+    return finish(&b)==how.head && contains(p->why.len ? p->why : p->reply, how.tail);
+}
+
 static ImVec2 namedpos(Gui *g, Str text)
 {
     i32    now  = ImGui::GetFrameCount();
@@ -31069,6 +31191,8 @@ static b32 drivewaitdone(Gui *g)
     case W_DEBUGMARKS:
         return g->filesdrawn && g->fshown.v &&
                (g->fshown.column>0) == (g->ops[g->drivepc-1].dx!=0);
+    case W_DEBUGRAN:
+        return drivedebugran(g, g->frame, g->ops[g->drivepc-1].text);
     case W_DEBUGLINE: {
         DriveOp   *op = &g->ops[g->drivepc-1];
         FileShown *fs = &g->fshown;

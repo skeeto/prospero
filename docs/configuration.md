@@ -1312,9 +1312,10 @@ Debug, in the Plugins pane, loads a plugin built with its debug info for
 debugging, and shows the Debug pane (View → Debug): its calls stop at
 the breakpoints set beside the lines of its source in the Files pane,
 and are stepped through from there (`plugins/README.md`, "Debugging a
-plugin"). Until Stop debugging, or until the last window on its engine
-closes, its calls have no limit of fuel or time and its tool calls run
-one at a time. A stopped call holds the plugin, so each session that
+plugin"). The pane also runs a call of the plugin with arguments of your
+own, without an agent. Until Stop debugging, or until the last window on
+its engine closes, its calls have no limit of fuel or time and its tool
+calls run one at a time. A stopped call holds the plugin, so each session that
 needs it waits, unattended ones too: what it judges is not asked about
 meanwhile, and no call of its tools times out. The breakpoints are kept
 in the state directory's `plugins/breakpoints.json`.

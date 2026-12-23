@@ -20,6 +20,11 @@
 //   go {plugin, how, stop?, source?, line?}   how is "pause", or of the
 //                               stop: "continue", "over", "into", "out",
 //                               "line" (to source's line) or "end"
+//   calls {plugin, sid?, name?, judge?}   what of it can be run, and what
+//                               the call named might have for arguments
+//   run {plugin, name, judge?, args, sid?}   runs a call of its tool name,
+//                               or its judging of a call of name
+//   ran {plugin, run}           how that went, once it is over
 //
 //   debug {rev, loads}          the record. loads moves only with what
 //                               find answers: a load, or debugging begun
@@ -32,7 +37,10 @@
 // if a build for debugging is here; and stop, {id, kind, why, call, tool,
 // sid, worker, again, depth, frames}: again, that the call had stopped
 // before, and the frames innermost first, each {func, source, line, own}.
-// A build may stop as it loads, before it runs.
+// A build may stop as it loads, before it runs. And run, the last call
+// that was run, {id, name, judge, over}; a stop of it has run for its sid.
+// called is how many calls were seen whose arguments a run may have, which
+// a frontend asks for again (calls) as it moves.
 //
 // A source is known by its path in the plugin's line info. The file that
 // a frontend shows is one if that is its path, or it has its name and is
@@ -61,6 +69,8 @@ enum : i64 {
     DEBUG_LIST  = 1 << 20,  // bytes, about, told of its sources' paths
     DEBUG_ARG   = 3 << 19,  // bytes for a worker, whose region holds them
                             // thrice, and a frontend's inbox its reply
+    DEBUG_CALLS = 256,      // calls told of that can be run
+    DEBUG_MORE  = 1 << 10,  // bytes told of a tool's other parameters
 };
 
 struct DebugHost {
@@ -278,6 +288,8 @@ static void debugmaps(Engine *e, Arena scratch)
     }
 }
 
+static void debugrunnext(Engine *, Arena, PlugDebug *);
+
 // After each round of the engine's loop: tell the frontends of what
 // changed, and keep the breakpoints that did.
 static void debugtick(Engine *e, Arena scratch)
@@ -285,6 +297,7 @@ static void debugtick(Engine *e, Arena scratch)
     i64 rev   = 0;
     i64 loads = 0;
     for (PlugDebug *d = e->debug->plugs; d; d = d->next) {
+        debugrunnext(e, scratch, d);
         rev   += d->serial;
         loads += d->loads;
     }
@@ -707,6 +720,7 @@ static void debugputstop(Engine *e, JsonOut *w, Plugin *p, Arena *a)
     Str       call = "the start function";
     Str       tool = {};
     Str       sid  = {};
+    b32       own  = 0;
     switch (s->phase) {
     case PH_INITIALIZE: call = "_initialize";   break;
     case PH_INIT:       call = "prospero_init"; break;
@@ -714,7 +728,8 @@ static void debugputstop(Engine *e, JsonOut *w, Plugin *p, Arena *a)
         call = plugjobfn(s->jobkind);
         if (s->job && (s->jobkind==PJ_JUDGE || s->jobkind==PJ_TOOL)) {
             tool = debugtool(s->job->input, a);
-            sid  = s->job->who;
+            own  = s->job->own;
+            sid  = own ? Str{} : s->job->who;
         }
         for (Session *k = e->sessions; k && s->job && !sid.len; k = k->next) {
             sid = k->web && k->web->job==s->job->serial ? k->sid : Str{};
@@ -738,6 +753,9 @@ static void debugputstop(Engine *e, JsonOut *w, Plugin *p, Arena *a)
     }
     if (sid.len) {
         putstrkey(w, "sid", sid);
+    }
+    if (own) {
+        putintkey(w, "run", 1);
     }
     if (s->role == PR_WORKER) {
         putintkey(w, "worker", 1);
@@ -764,6 +782,14 @@ static void debugputstop(Engine *e, JsonOut *w, Plugin *p, Arena *a)
     }
     putend(w);
     putend(w);
+}
+
+static void debugputcall(JsonOut *w, Str name, b32 judge)
+{
+    putstrkey(w, "name", name);
+    if (judge) {
+        putintkey(w, "judge", 1);
+    }
 }
 
 static void debugputplugin(Engine *e, JsonOut *w, Plugin *p, Arena *a)
@@ -809,11 +835,28 @@ static void debugputplugin(Engine *e, JsonOut *w, Plugin *p, Arena *a)
         putend(w);
     }
     putend(w);
+    putintkey(w, "called", d->called);
+    if (d->run.id) {
+        putkey(w, "run");
+        putobject(w);
+        debugputcall(w, d->run.name, d->run.judge);
+        putintkey(w, "id", d->run.id);
+        putintkey(w, "over", d->run.over);
+        putend(w);
+    }
     if (q->halt.slot) {
         putkey(w, "stop");
         debugputstop(e, w, q, a);
     }
     putend(w);
+}
+
+static void debugreply(Engine *e, Arena scratch, i64 id, Str err)
+{
+    Str line = err.len ? Str{} : replyline(&scratch, {}, os_time(e->os), id, 1, {});
+    if (id) {  // the host's own has none (hostdrop)
+        fspost(e, scratch, id, line, err);
+    }
 }
 
 static void debugstate(Engine *e, Arena scratch, i64 id)
@@ -841,15 +884,287 @@ static void debugstate(Engine *e, Arena scratch, i64 id)
 }
 
 
-// The command
+// The user's own calls
+//
+// Of one of a plugin's tools, or its judging of a call, with arguments
+// that the user gave: one at a time, of a plugin being debugged. It waits
+// for a build that loads, which the user may have just made, and fails if
+// that one doesn't. It acts for the session shown as far as a judgment
+// may (engine.cpp, "Acting for the agent"), and no session waits for it.
 
-static void debugreply(Engine *e, Arena scratch, i64 id, Str err)
+static Str debugshown(Arena *a, Arena scratch, Str reply)
 {
-    Str line = err.len ? Str{} : replyline(&scratch, {}, os_time(e->os), id, 1, {});
-    if (id) {  // the host's own has none (hostdrop)
-        fspost(e, scratch, id, line, err);
+    Str clean = webclean(&scratch, utf8head(reply, DBG_SHOWN));
+    return clone(a, utf8head(clean, DBG_SHOWN));
+}
+
+// A run is over: how it went, kept until the next.
+static void debugran(Engine *e, Arena scratch, Plugin *p, i64 id, PlugResult *r)
+{
+    DbgRun *x     = &p->dbg->run;
+    Str     reply = r->body.len ? r->body : r->reply;
+    if (x->id!=-id || x->over) {
+        return;
+    }
+    x->over    = 1;
+    x->waits   = 0;
+    x->verdict = r->verdict;
+    x->code    = r->code;
+    x->why     = r->why.data ? clone(&x->mem, utf8head(r->why, DBG_RUNWHY)) : Str{};
+    x->reply   = debugshown(&x->mem, scratch, reply);
+    x->replied = reply.len;
+    x->display = debugshown(&x->mem, scratch, r->display);
+    x->fuel    = r->fuel;
+    x->busy    = r->busy;
+    p->dbg->serial++;
+}
+
+// Hand the run that waits to its plugin, once no build of it is loading.
+static void debugrunnext(Engine *e, Arena scratch, PlugDebug *d)
+{
+    DbgRun *x = &d->run;
+    Plugin *p = x->waits ? plugnamed(e, d->name) : 0;
+    if (!x->waits || (p && d->on && (p->succ || p->state==PLUGIN_FETCHING))) {
+        return;
+    }
+    Str why = {};
+    if (!p || !d->on) {
+        why = "debugging ended before it began";
+    } else if (p->problem.len) {
+        why = p->problem;  // of a new build that doesn't load, too
+    } else if (!plugdebugged(p) || p->state!=PLUGIN_ON) {
+        why = "the build that runs isn't one for debugging";
+    } else if (x->judge ? !p->hasjudge : !p->hastool) {
+        why = x->judge ? Str("it judges no calls") : Str("it runs no tools");
+    }
+    if (!why.len) {
+        Session *s     = findsession(e, x->sid);
+        Json    *input = jsonparse(&scratch, x->args).root;
+        Buf      b(&scratch, 32);
+        print(&b, "debug-");
+        print(&b, x->id);
+        Str      in = pluginputof(s, &scratch, finish(&b), x->name, x->args, input);
+        why = plugsubmit(p, x->judge ? PJ_JUDGE : PJ_TOOL, in, 0, x->sid, -x->id, {}, 1);
+        if (!why.len) {
+            pluglogf(p, PLOG_HOST, "a call is run from the debugger: ",
+                     x->judge ? Str("it judges ") : Str("its tool "), x->name);
+            x->waits = 0;
+            d->serial++;
+            return;
+        }
+        why = concat(&scratch, "it ", why);
+    }
+    PlugResult r = plugfailure(why);
+    if (p) {
+        debugran(e, scratch, p, -x->id, &r);
+    } else {
+        x->over  = 1;
+        x->waits = 0;
+        x->why   = clone(&x->mem, why);
+        d->serial++;
     }
 }
+
+// Run a call of a plugin. Returns why it can't, null once it is to run.
+static Str debugrun(Engine *e, Arena *a, Str plugin, Json *j)
+{
+    plugsync(e, *a);  // a build made just now is to run
+    Plugin    *p    = plugnamed(e, plugin);
+    PlugDebug *d    = p ? p->dbg : 0;
+    Str        name = jsonstr(jsonget(j, "name"));
+    Str        args = jsonstr(jsonget(j, "args"));
+    Str        sid  = jsonstr(jsonget(j, "sid"));
+    if (!d) {
+        return "there is no such plugin";
+    } else if (!d->on) {
+        return "it isn't being debugged";
+    } else if (d->run.id && !d->run.over) {
+        return "the last call that was run hasn't ended";
+    } else if (!name.len || name.len>DBG_NAME) {
+        return "name is required";
+    } else if (args.len > DBG_INPUT) {
+        return "the arguments are too long: 128 KiB is the most";
+    }
+    JsonDoc doc = jsonparse(a, args);
+    if (!doc.ok) {
+        return concat(a, "the arguments aren't JSON: ", doc.err);
+    } else if (doc.root->type != JSON_OBJECT) {
+        return "the arguments aren't a JSON object";
+    }
+    i64      first = 0;
+    Session *s     = validsid(sid) ? findsession(e, sid) : 0;
+    if (!s && validsid(sid)) {
+        s = revive(e, *a, sid, {}, {}, &first);  // parked: as a message does
+    }
+
+    DbgRun  *x = &d->run;
+    Region  *r = x->region;
+    i64      n = x->id;
+    if (!r && !(r = os_reserve(e->os, DBG_INPUT + 2*DBG_SHOWN + (32<<10)))) {
+        os_oom();
+    }
+    *x = {};
+    x->region = r;
+    x->mem    = newarena(r);
+    x->id     = n + 1;
+    x->judge  = jsonflag(jsonget(j, "judge"), 0);
+    x->waits  = 1;
+    x->name   = clone(&x->mem, name);
+    x->args   = clone(&x->mem, args);
+    x->sid    = s ? clone(&x->mem, sid) : Str{};
+    d->serial++;
+    debugrunnext(e, *a, d);
+    return {};
+}
+
+static void debugputran(Engine *e, Arena scratch, i64 id, PlugDebug *d, Json *j)
+{
+    static Str verdicts[] = {"pass", "allow", "deny", "ask"};
+    static_assert(PLUG_PASS==0 && PLUG_ALLOW==1 && PLUG_DENY==2 && PLUG_ASK==3);
+    DbgRun *x = &d->run;
+    if (!x->over || x->id!=jsonint(jsonget(j, "run"), 0)) {
+        debugreply(e, scratch, id, "there is no such run, or it hasn't ended");
+        return;
+    }
+    Buf   b(&scratch, 1024 + 2*(x->reply.len + x->display.len));
+    EvOut w = evbegin(&b, {}, 0, os_time(e->os), EV_REPLY);
+    putintkey(&w.json, "id", id);
+    putintkey(&w.json, "ok", 1);
+    putintkey(&w.json, "run", x->id);
+    debugputcall(&w.json, x->name, x->judge);
+    if (x->why.len) {
+        putstrkey(&w.json, "why", x->why);
+    } else if (x->judge) {
+        putstrkey(&w.json, "verdict", verdicts[x->verdict & 3]);
+    } else {
+        putintkey(&w.json, "code", x->code);
+    }
+    putstrkey(&w.json, "reply", x->reply);
+    putintkey(&w.json, "replied", x->replied);
+    if (x->display.len) {
+        putstrkey(&w.json, "display", x->display);
+    }
+    putintkey(&w.json, "fuel", x->fuel);
+    putintkey(&w.json, "us", x->busy);
+    Str line = evend(&w);
+    fspost(e, scratch, id, line, {});
+}
+
+// A call that can be run.
+struct DebugCall {
+    Str name;
+    b32 judge;
+};
+
+static Slice<DebugCall> debugaddcall(Arena *a, Slice<DebugCall> all, Str name, b32 judge)
+{
+    b32 seen = !name.len || name.len>DBG_NAME || all.len==DEBUG_CALLS;
+    for (iz i = 0; i<all.len && !seen; i++) {
+        seen = all[i].name==name && all[i].judge==judge;
+    }
+    return seen ? all : push(a, all, {name, judge});
+}
+
+static iz debugcallat(Slice<DebugCall> all, Str name, b32 judge)
+{
+    for (iz i = 0; i < all.len; i++) {
+        if (all[i].name==name && all[i].judge==judge) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static Str debugtoolname(Json *tool)  // of one as a provider takes it
+{
+    return jsonstr(jsonget(jsonget(tool, "function"), "name"));
+}
+
+// The parameters of a call's tool, as its JSON Schema: from the plugin's
+// manifest for its own, else from tools.
+static Json *debugparams(Engine *e, Arena *a, Plugin *p, DebugCall c, Json *tools)
+{
+    CfgPlug *own = c.judge ? 0 : cfgplug(e->cfg, p->name);
+    for (iz i = 0; own && i<own->tools.len; i++) {
+        if (own->tools[i].name == c.name) {
+            return jsonparse(a, own->tools[i].params).root;
+        }
+    }
+    Json *t = c.judge ? tools->child : 0;
+    for (; t && !(debugtoolname(t)==c.name); t = t->next) {}
+    return jsonget(jsonget(t, "function"), "parameters");
+}
+
+// What can be run of a plugin: its tools, and its judging of each call
+// that its manifest names, or else of those that the session sid may
+// make. And of one of them, that named, else the latest made, else the
+// first: its latest arguments, else some made of its parameters.
+static void debugcalls(Engine *e, Arena scratch, i64 id, Plugin *p, Json *j)
+{
+    Plugin           *q     = debugbuild(p);
+    DbgCall          *seen  = p->dbg->calls;
+    Str               sid   = jsonstr(jsonget(j, "sid"));
+    Session          *s     = validsid(sid) ? findsession(e, sid) : 0;
+    ToolEnv           te    = {};
+    Json             *tools = jsonparse(&scratch, s ? s->tools : tooljson(&scratch, &te)).root;
+    Slice<DebugCall>  all   = {};
+    for (iz i = 0; i<q->toolnames.len && q->hastool; i++) {
+        all = debugaddcall(&scratch, all, q->toolnames[i], 0);
+    }
+    for (iz i = 0; i<q->tools.len && q->hasjudge; i++) {
+        all = debugaddcall(&scratch, all, q->tools[i], 1);
+    }
+    for (DbgCall *c = seen; c && q->hasjudge && q->alltools; c = c->next) {
+        all = c->judge ? debugaddcall(&scratch, all, c->name, 1) : all;
+    }
+    for (Json *t = tools->child; t && q->hasjudge && q->alltools; t = t->next) {
+        all = debugaddcall(&scratch, all, debugtoolname(t), 1);
+    }
+
+    iz at = debugcallat(all, jsonstr(jsonget(j, "name")), jsonflag(jsonget(j, "judge"), 0));
+    for (DbgCall *c = seen; c && at<0; c = c->next) {
+        at = debugcallat(all, c->name, c->judge);
+    }
+    DebugCall pick = {};
+    DbgInput  made = {};
+    Str       last = {};
+    if (all.len) {
+        pick = all[at<0 ? 0 : at];
+        made = dbginput(&scratch, debugparams(e, &scratch, p, pick, tools));
+        for (DbgCall *c = seen; c && !last.len; c = c->next) {
+            if (c->name==pick.name && c->judge==pick.judge) {
+                last = dbgspread(&scratch, jsonparse(&scratch, c->args).root);
+            }
+        }
+    }
+
+    Buf   b(&scratch, 1<<12);
+    EvOut w = evbegin(&b, {}, 0, os_time(e->os), EV_REPLY);
+    putintkey(&w.json, "id", id);
+    putintkey(&w.json, "ok", 1);
+    putkey(&w.json, "calls");
+    putarray(&w.json);
+    for (iz i = 0; i < all.len; i++) {
+        putobject(&w.json);
+        debugputcall(&w.json, all[i].name, all[i].judge);
+        putend(&w.json);
+    }
+    putend(&w.json);
+    if (all.len) {
+        putkey(&w.json, "pick");
+        putobject(&w.json);
+        debugputcall(&w.json, pick.name, pick.judge);
+        putstrkey(&w.json, "args", last.len ? last : made.args);
+        putintkey(&w.json, "last", last.len!=0);
+        putstrkey(&w.json, "more", utf8head(made.more, DEBUG_MORE));
+        putend(&w.json);
+    }
+    Str line = evend(&w);
+    fspost(e, scratch, id, line, {});
+}
+
+
+// The command
 
 static void debugsources(Engine *e, Arena scratch, i64 id, Plugin *p)
 {
@@ -1005,6 +1320,13 @@ static void cmddebug(Engine *e, Arena scratch, i64 id, Json *j)
         debugreply(e, scratch, id, debuggo(scratch, p, j));
     } else if (op == "sources") {
         debugsources(e, scratch, id, p);
+    } else if (op == "calls") {
+        debugcalls(e, scratch, id, p, j);
+    } else if (op == "run") {
+        Str err = debugrun(e, &scratch, name, j);
+        debugreply(e, scratch, id, err);
+    } else if (op == "ran") {
+        debugputran(e, scratch, id, p->dbg, j);
     } else if (op == "source") {
         Str     source = jsonstr(jsonget(j, "source"));
         Str     cwd    = jsonstr(jsonget(j, "cwd"));

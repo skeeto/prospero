@@ -20807,13 +20807,16 @@ static void plugjudged(PlugCtx *c, Plugin *p, PlugJob *j, PlugResult *r)
 }
 
 static void plugtooled(PlugCtx *, Plugin *, PlugJob *, PlugResult *);
+static void debugran(Engine *, Arena, Plugin *, i64 id, PlugResult *);
 
 // A plugin's call for the engine ended: a judgment's, a tool's, or a
-// search's codec's.
+// search's codec's, or the user's own.
 static void plugdone(void *ctx, Plugin *p, PlugJob *j, PlugResult *r)
 {
     PlugCtx *c = (PlugCtx *)ctx;
-    if (j->kind == PJ_JUDGE) {
+    if (j->own) {
+        debugran(c->e, c->scratch, p, j->serial, r);
+    } else if (j->kind == PJ_JUDGE) {
         plugjudged(c, p, j, r);
     } else if (j->kind == PJ_TOOL) {
         plugtooled(c, p, j, r);
@@ -20923,30 +20926,38 @@ static Str plugallowed(Session *s)
 }
 
 // The judgment of a call's input, as prospero_on_tool_call takes it,
-// and prospero_tool: input the arguments parsed, as given, or as they
-// parse if not.
+// and prospero_tool: input the arguments parsed, null if they don't
+// parse, and s null for a call of the user's own that acts for no session
+// (debughost.cpp).
+static Str pluginputof(Session *s, Arena *a, Str id, Str name, Str args, Json *input)
+{
+    Str     cwd = s ? s->cwd : Str("");
+    Buf     b(a, 256 + 2*args.len + cwd.len);
+    JsonOut w = {&b};
+    putobject(&w);
+    putstrkey(&w, "sid", s ? s->sid : Str(""));
+    putstrkey(&w, "call", id);
+    putstrkey(&w, "name", name);
+    putstrkey(&w, "args", args);
+    if (input) {
+        putkey(&w, "input");
+        putjson(&w, input);
+    }
+    putstrkey(&w, "cwd", cwd);
+    putkey(&w, "attended");
+    putbool(&w, s && attending(s));
+    putend(&w);
+    return finish(&b);
+}
+
+// Of a session's call: input as given, or as its arguments parse if not.
 static Str pluginput(Session *s, Arena *a, Block *c, Json *input = 0)
 {
     if (!input) {
         JsonDoc d = jsonparse(a, c->args);  // scratch, as the result is
         input = d.ok ? d.root : 0;
     }
-    Buf     b(a, 256 + 2*c->args.len + s->cwd.len);
-    JsonOut w = {&b};
-    putobject(&w);
-    putstrkey(&w, "sid", s->sid);
-    putstrkey(&w, "call", c->id);
-    putstrkey(&w, "name", c->name);
-    putstrkey(&w, "args", c->args);
-    if (input) {
-        putkey(&w, "input");
-        putjson(&w, input);
-    }
-    putstrkey(&w, "cwd", s->cwd);
-    putkey(&w, "attended");
-    putbool(&w, attending(s));
-    putend(&w);
-    return finish(&b);
+    return pluginputof(s, a, c->id, c->name, c->args, input);
 }
 
 // Before the current call runs: 1 if it may (no plugin judges it, they
@@ -21011,6 +21022,7 @@ static b32 plugcheck(Session *s, Arena scratch)
             plugsay(s, scratch, p, PLUG_ASK, why);
             continue;
         }
+        dbgcalled(e->os, p->dbg, 1, c->name, c->args);
         s->plugwait++;
     }
     if (!s->plugwait) {
@@ -21956,6 +21968,7 @@ static b32 plugtoolcall(Session *s, Arena scratch, PlugTool *pt)
         toolend(s, scratch, "error", finish(&b), 0, 0, {}, 0);
         return 1;
     }
+    dbgcalled(e->os, p->dbg, 0, c->name, c->args);
     s->plugtool    = pt;
     s->plugtooljob = serial;
     setstate(s, S_TOOL);
@@ -22014,7 +22027,9 @@ static void plugtooled(PlugCtx *c, Plugin *p, PlugJob *j, PlugResult *r)
 // tool.start and its tool.end, and the request served once allowed. An
 // "always" is the agent's grant, which its own tools use too. A
 // judgment never asks, and never writes: what would be asked about is
-// refused, in its plugin's log. A write is the agent's change, its
+// refused, in its plugin's log. So it is for a call of the user's own,
+// run from the debugger, which acts for the session shown whatever that
+// does meanwhile (agentmute). A write is the agent's change, its
 // snapshots the call's, which rewind and Undo put back, and what it
 // changes (instructions, the configuration) is taken up again as for
 // the agent's own. What is refused or denied is noted on the call's
@@ -22025,7 +22040,9 @@ enum : i32 {
 };
 
 static Str agentops[] = {"", "agent_fs_read", "agent_fs_write", "agent_fs_stat",
-                         "agent_fs_list", "agent_http_open"};
+                         "agent_fs_list", "agent_http_open", "notify", "job_read", "compact"};
+
+#define AGENT_CHANGES "it changes nothing of the session's"
 
 // The session a slot's request for the agent acts for: its call's,
 // while that call is still waited for, else null.
@@ -22035,6 +22052,8 @@ static Session *agentsession(Engine *e, PlugSlot *ps)
     Session *s = j ? findsession(e, j->who) : 0;
     if (!s) {
         return 0;
+    } else if (j->own) {
+        return s;
     } else if (ps->jobkind == PJ_JUDGE) {
         return s->state==S_PLUGIN && s->plugserial==j->serial ? s : 0;
     }
@@ -22088,27 +22107,37 @@ static Str agentwho(Arena *a, Plugin *p, Str use)
     return finish(&b);
 }
 
+// What makes a request, if it is no call of the session's, whose result
+// could tell what was not done, nor may it ask or change anything. Null
+// for a tool's call.
+static Str agentmute(PlugSlot *ps)
+{
+    return ps->job && ps->job->own ? Str("a call run from the debugger") :
+           ps->jobkind == PJ_JUDGE  ? Str("a judgment") : Str{};
+}
+
 // A request for the agent refused, why noted on its call's result, or
-// in its plugin's log for a judgment, which has no result.
+// in its plugin's log if that has none.
 static void agentrefuse(Session *s, PlugSlot *ps, Str why)
 {
-    PlugAgent *q = plugagentreq(ps);
-    if (ps->jobkind == PJ_JUDGE) {
-        pluglogf(ps->p, PLOG_HOST, agentops[q->op], " refused, for a judgment: ",
-                 utf8head(why, 600));
+    PlugAgent *q    = plugagentreq(ps);
+    Str        mute = agentmute(ps);
+    if (mute.len) {
+        pluglogf(ps->p, PLOG_HOST, agentops[q->op], " refused, for ", mute,
+                 ": ", utf8head(why, 600));
     } else {
         agentnote(s, why);
     }
     plugagentdone(ps, PLUG_EDENIED, {});
 }
 
-// A request a judgment may not make, as it would ask: refused, saying
-// why in its plugin's log.
+// A request that may not be made, as it would ask: refused, saying why
+// in its plugin's log.
 static void agentunasked(PlugSlot *ps, Str why)
 {
     PlugAgent *q = plugagentreq(ps);
-    pluglogf(ps->p, PLOG_HOST, agentops[q->op], " refused, for a judgment, which "
-             "never asks: ", utf8head(why, 600));
+    pluglogf(ps->p, PLOG_HOST, agentops[q->op], " refused, for ", agentmute(ps),
+             ", which never asks: ", utf8head(why, 600));
     plugagentdone(ps, PLUG_EDENIED, {});
 }
 
@@ -22211,15 +22240,18 @@ static void agentwrite(Session *s, PlugSlot *ps, Arena scratch, Str path)
 // A file request for the agent: read, stat, list or write.
 static void agentfile(Session *s, PlugSlot *ps, Arena scratch)
 {
-    Engine    *e     = s->e;
-    PlugAgent *q     = plugagentreq(ps);
-    b32        judge = ps->jobkind == PJ_JUDGE;
-    b32        read  = q->op != PA_WRITE;
-    Str        who   = agentwho(&scratch, ps->p, read ? Str("read") : Str("write"));
-    b32        has   = read ? tooloffered(&s->te, TOOL_READ)
-                            : tooloffered(&s->te, TOOL_WRITE) ||
-                              tooloffered(&s->te, TOOL_EDIT);
-    if (!has) {
+    Engine    *e    = s->e;
+    PlugAgent *q    = plugagentreq(ps);
+    b32        mute = agentmute(ps).len != 0;
+    b32        read = q->op != PA_WRITE;
+    Str        who  = agentwho(&scratch, ps->p, read ? Str("read") : Str("write"));
+    b32        has  = read ? tooloffered(&s->te, TOOL_READ)
+                           : tooloffered(&s->te, TOOL_WRITE) ||
+                             tooloffered(&s->te, TOOL_EDIT);
+    if (mute && !read) {
+        agentrefuse(s, ps, AGENT_CHANGES);
+        return;
+    } else if (!has) {
         Buf b(&scratch, 256 + who.len + q->path.len);
         print(&b, "Not done: ");
         print(&b, who);
@@ -22236,7 +22268,7 @@ static void agentfile(Session *s, PlugSlot *ps, Arena scratch)
     if (v.how == PV_REFUSE) {
         agentrefuse(s, ps, v.why);
         return;
-    } else if (v.how==PV_ASK && !q->allowed && judge) {
+    } else if (v.how==PV_ASK && !q->allowed && mute) {
         agentunasked(ps, guardwhy(&scratch, who, &v.gp, s->guard.cwd));
         return;
     } else if (v.how==PV_ASK && !q->allowed) {
@@ -22257,7 +22289,7 @@ static void agentfile(Session *s, PlugSlot *ps, Arena scratch)
         if (rd.err) {
             plugagentdone(ps, plugreaderr(rd.err), {});
             return;
-        } else if (!judge) {
+        } else if (!mute) {
             instrlazy(s, scratch, path);
         }
         plugagentdone(ps, (i32)rd.data.len, rd.data);
@@ -22273,7 +22305,7 @@ static void agentfile(Session *s, PlugSlot *ps, Arena scratch)
         if (st.type != STAT_DIR) {
             plugagentdone(ps, st.type==STAT_MISSING ? PLUG_ENOTFOUND : PLUG_ETYPE, {});
             return;
-        } else if (!judge) {
+        } else if (!mute) {
             instrlazy(s, scratch, path);
         }
         Dirent *head = os_list(e->os, &scratch, path);
@@ -22311,7 +22343,7 @@ static void agentfetch(Session *s, PlugSlot *ps, Arena scratch)
     if (v.how == PV_REFUSE) {
         agentrefuse(s, ps, fetchrefusal(&scratch, &v, q->url));
         return;
-    } else if (v.how==PV_ASK && !q->allowed && ps->jobkind==PJ_JUDGE) {
+    } else if (v.how==PV_ASK && !q->allowed && agentmute(ps).len) {
         Str why = concat(&scratch, concat(&scratch, who, " of "), v.url);
         agentunasked(ps, concat(&scratch, why, " needs the user's approval"));
         return;
@@ -22511,6 +22543,9 @@ static void plugsessreq(Engine *e, PlugSlot *ps, Arena scratch)
         Session *own = agentsession(e, ps);
         if (!own) {
             plugagentdone(ps, PLUG_ECANCELED, {});
+            return;
+        } else if (q->op==PA_COMPACT && agentmute(ps).len) {
+            agentrefuse(own, ps, AGENT_CHANGES);
             return;
         }
         s = s==own ? s : 0;

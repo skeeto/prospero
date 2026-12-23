@@ -204,6 +204,8 @@ struct PlugJob {
     Str      who;
     i64      serial;
     Region  *region;    // its own, which it lives in
+    b32      own;       // the user's own, run from the debugger (debughost.cpp):
+                        // no session waits for it, though it acts for who
 };
 
 struct PlugResult {
@@ -214,6 +216,8 @@ struct PlugResult {
     i32 code;       // a codec's or a tool's: the handler's return
     Str body;       // and the reply's body, for the done callback only
     Str display;    // a tool's: what the user sees in its row (Markdown)
+    i64 fuel;       // what the call spent,
+    i64 busy;       // and the µs it ran
 };
 
 // An instance, in a store of its own.
@@ -813,11 +817,11 @@ static void pluglog(Plugin *p, i32 level, Str text)
     os_logwrite(p->os, p->logfd, line);
 }
 
-static void pluglogf(Plugin *p, i32 level, Str a, Str b = {}, Str c = {}, Str d = {})
+static void pluglogf(Plugin *p, i32 level, Str a, Str b = {}, Str c = {}, Str d = {}, Str e = {})
 {
     u8    buf[PLUG_LINEMAX];
     Arena m       = {(byte *)buf, (byte *)buf + sizeof(buf)};
-    Str   parts[] = {a, b, c, d};
+    Str   parts[] = {a, b, c, d, e};
     Buf   s(&m, sizeof(buf));
     for (iz i = 0; i < countof(parts); i++) {
         print(&s, utf8head(parts[i], (iz)sizeof(buf)-s.len));
@@ -5119,7 +5123,9 @@ static PlugResult plugfailure(Str why)
 // A job ends: its result to the engine, and the job gone.
 static void plugfinish(Plugin *p, PlugJob *j, PlugResult *r, PlugDone *done, void *ctx)
 {
-    if (j->kind == PJ_JUDGE) {
+    if (j->own) {
+        // counted as none of the sessions'
+    } else if (j->kind == PJ_JUDGE) {
         p->judged++;
         p->failed += r->why.data != 0;
     } else if (j->kind == PJ_TOOL) {
@@ -5215,7 +5221,7 @@ static void plugcrash(PlugSlot *s, Arena scratch, Str why)
 // an arena of them all might never drain. Null if asked, else why not,
 // to say after its name.
 static Str plugsubmit(Plugin *p, i32 kind, Str input, i64 deadline, Str who, i64 serial,
-                      Str body = {})
+                      Str body = {}, b32 own = 0)
 {
     if ((kind==PJ_TOOL ? p->ntjobs : p->njobs) >= PLUG_JOBSMAX) {
         return "has too many calls waiting";
@@ -5236,6 +5242,7 @@ static Str plugsubmit(Plugin *p, i32 kind, Str input, i64 deadline, Str who, i64
     j->body     = body;
     j->who      = clone(&a, who);
     j->serial   = serial;
+    j->own      = own;
     if (kind == PJ_TOOL) {
         plugtoolpush(p, j);
         return {};
@@ -5868,13 +5875,15 @@ static void plugslotstep(PlugSlot *s, Arena scratch, i64 now, b32 drain,
             s->phase    = PH_NONE;
             s->deadline = 0;
             plughttpend(s);
-            if (main) {
+            if (main && !(j && j->own)) {
                 p->ran     += 1;
                 p->ranfuel += s->callfuel;
                 p->ranbusy += s->busy;
-            } else {
+            } else if (!main) {
                 s->idle = now;
             }
+            i64 fuel = s->callfuel;
+            i64 busy = s->busy;
             if (run.status < 0) {
                 Str why = concat(&scratch, main ? Str("a call failed: ")
                                                 : Str("a tool call failed: "), run.why);
@@ -5887,6 +5896,8 @@ static void plugslotstep(PlugSlot *s, Arena scratch, i64 now, b32 drain,
                 r = plugcoded(s, &scratch);
             }
             s->cancel = s->late = 0;
+            r.fuel = fuel;
+            r.busy = busy;
             if (j) {
                 plugfinish(p, j, &r, done, ctx);
             }

@@ -130,6 +130,7 @@ struct PtSeen {
     Str    body    = {};
     b32    late    = {};
     Str    display = {};
+    i64    fuel    = {};
 };
 
 static void ptdone(void *ctx, Plugin *, PlugJob *j, PlugResult *r)
@@ -144,6 +145,7 @@ static void ptdone(void *ctx, Plugin *, PlugJob *j, PlugResult *r)
     s->code    = r->code;
     s->body    = clone(s->a, r->body);
     s->display = clone(s->a, r->display);
+    s->fuel    = r->fuel;
 }
 
 // An absolute path in tests: on Windows, with a drive.

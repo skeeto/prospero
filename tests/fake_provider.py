@@ -8711,6 +8711,7 @@ sc_plugin_debug_held = sc_command_calls
 sc_plugin_debug_kept = sc_command_calls
 sc_plugin_debug_news = sc_command_calls
 sc_plugin_debug_quit = sc_command_calls
+sc_plugin_debug_run = sc_command_calls
 sc_plugin_debug_search = sc_command_calls
 sc_plugin_debug_search_off = sc_command_calls
 sc_plugin_debug_tool_off = sc_command_calls

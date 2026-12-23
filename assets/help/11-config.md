@@ -294,7 +294,9 @@ it for that and shows View → Debug. A click beside a line of the source
 sets a breakpoint, and a call of the plugin stops there: Files shows the
 line, and the Debug pane the stack, with buttons to step, continue or
 end the call ([the keys](help:keys#debugging-a-plugin)). A call that
-fails stops too, where it failed. While a call is stopped, every session
+fails stops too, where it failed. Run a call, in that pane, calls one of
+the plugin's tools without an agent, with the arguments that you give,
+and shows its reply. While a call is stopped, every session
 that needs the plugin waits, and a plugin being debugged has no limits
 of fuel or time, so stop debugging once you're done. Build it again, and
 the new module takes over with the breakpoints in place.

@@ -369,10 +369,10 @@ other languages' compilers take. Then:
    Files, Debug NAME above one of the plugin's sources does the same.
 2. Click beside a line of a source, left of its number in Files, to set
    a breakpoint. The Debug pane lists the sources, to open from there.
-3. Have an agent do what calls the plugin. The call stops at the
-   breakpoint: Files shows the line, and the Debug pane what stopped,
-   for which session, and the stack, where a click on a function shows
-   its line.
+3. Have an agent do what calls the plugin, or run a call yourself
+   (below). The call stops at the breakpoint: Files shows the line, and
+   the Debug pane what stopped, for which session, and the stack, where
+   a click on a function shows its line.
 4. Step from there, continue, or end the call.
 5. After an edit, build again. The new module takes over as soon as the
    call being debugged ends, its breakpoints moved with their lines.
@@ -391,6 +391,20 @@ other languages' compilers take. Then:
 
 On macOS, where F11 shows the desktop, Cmd+; steps into and Cmd+Shift+;
 out as well. The text's right-click menu in Files has Run to this line.
+
+A call needs no agent. Under Run a call, in the Debug pane, pick one of
+the plugin's tools, or its judging of a tool's calls, edit the arguments,
+and click Run, or press Ctrl+Enter there (Cmd+Enter on macOS). The
+arguments begin as those of the latest such call, or else as the
+parameters that the tool requires. The call stops at breakpoints as any
+does, and then what it returned and replied shows, with the time and the
+fuel it took. Run after a build, it waits for the new module.
+
+It acts for the session shown, whose folder is its `cwd`, but only as
+far as nobody has to be asked. It may read a file or fetch a page where
+the rules allow that. What would ask is refused, and so are writes and
+compaction, since the call isn't part of the session. The plugin's log
+says what was refused.
 
 What to know:
 

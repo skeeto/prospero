@@ -193,6 +193,7 @@ but not in a Terminal tab, whose program gets them.
   gone to in the Files pane, which is marked. So does a click beside the
   line, left of its number.
 - <kbd>Shift+F5</kbd> stops debugging. A call that is stopped goes on.
+- <kbd>Ctrl+Enter</kbd>, in the arguments under Run a call, runs it.
 
 ## Dialogs
 

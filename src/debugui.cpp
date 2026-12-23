@@ -18,6 +18,10 @@
 // user types in (paneraise). One of another session waits for the user to
 // go there: a toast, its row in Sessions and the pane say so.
 //
+// The pane also runs a call of the user's own, of one of the plugin's
+// tools or its judging, with the arguments that its latest call had until
+// the user edits them. What it stops at shows as any call's does.
+//
 // A plugin delivered to a remote engine has its sources here. The window
 // then finds them by this computer's engine, and moves their breakpoints
 // itself as they are built again, which the engine there can't.
@@ -132,6 +136,8 @@ static void guidebuganew(Gui *g, GuiHost *h)
         DebugPlace *p = &g->dbg.places[i];
         p->engine = p->engine==h->uid ? 0 : p->engine;
     }
+    g->dbg.calls.engine = g->dbg.calls.engine==h->uid ? 0 : g->dbg.calls.engine;
+    g->dbg.ran.engine   = g->dbg.ran.engine==h->uid   ? 0 : g->dbg.ran.engine;
 }
 
 // A host is up, or up again, maybe as another process (anew).
@@ -168,6 +174,9 @@ static void guidebugread(Arena *m, DebugRow *r, Json *k)
     r->debugged = jsonflag(jsonget(k, "debugged"), 0);
     r->loading  = jsonflag(jsonget(k, "loading"), 0);
     r->next     = jsonflag(jsonget(k, "next"), 0);
+    r->called   = jsonint(jsonget(k, "called"), 0);
+    r->run      = jsonint(jsonget(jsonget(k, "run"), "id"), 0);
+    r->runover  = jsonflag(jsonget(jsonget(k, "run"), "over"), 0);
 
     Json *list = jsonget(k, "breaks");
     iz    n    = guidebuglen(list, DBG_BREAKS);
@@ -192,6 +201,7 @@ static void guidebugread(Arena *m, DebugRow *r, Json *k)
     r->tool  = clone(m, jsonstr(jsonget(s, "tool")));
     r->sid   = clone(m, jsonstr(jsonget(s, "sid")));
     r->again = jsonflag(jsonget(s, "again"), 0);
+    r->own   = jsonflag(jsonget(s, "run"), 0);
     r->depth = jsonint(jsonget(s, "depth"), 0);
     list = jsonget(s, "frames");
     n    = guidebuglen(list, DBG_FRAMES);
@@ -253,6 +263,7 @@ static void guidebugstate(Gui *g, GuiHost *h, Json *j, b32 ok)
             r->seen  = was->seen;
             r->told  = was->told;
             r->sent  = was->sent;
+            r->want  = was->want;
             r->frame = was->stop==r->stop && was->frame<r->frames.len ? was->frame : r->frame;
         }
     }
@@ -930,6 +941,270 @@ static void guidebuglisted(Gui *g, GuiHost *h, Json *j, b32 ok)
     }
 }
 
+
+// Running a call
+
+enum : iz {
+    GUIDEBUG_CALLS = 1 << 20,  // memory for what can be run,
+    GUIDEBUG_RAN   = 1 << 20,  // for how a run went,
+    GUIDEBUG_DRAFT = DBG_INPUT + (16<<10),  // and for an input
+};
+
+static b32 guidebugcallsame(DebugCall a, DebugCall b)
+{
+    return a.name==b.name && a.judge==b.judge;
+}
+
+// The input shown of a plugin's, null for none yet.
+static DebugDraft *guidebugdraft(Gui *g, u64 engine, Str plugin)
+{
+    DebugDraft *r = 0;
+    for (i32 i = 0; i < countof(g->dbg.drafts); i++) {
+        DebugDraft *t = &g->dbg.drafts[i];
+        if (t->used && t->engine==engine && t->plugin==plugin && (!r || t->used>r->used)) {
+            r = t;
+        }
+    }
+    return r;
+}
+
+// That of one of its calls, to be shown now, made if there is none: then
+// one that the user didn't edit goes, else the one longest unseen. Null
+// if there is no memory for it.
+static DebugDraft *guidebugdraftof(Gui *g, u64 engine, Str plugin, DebugCall call)
+{
+    DebugDraft *r   = 0;
+    DebugDraft *old = &g->dbg.drafts[0];
+    for (i32 i = 0; i<countof(g->dbg.drafts) && !r; i++) {
+        DebugDraft *t = &g->dbg.drafts[i];
+        b32 is   = t->used && t->engine==engine && t->plugin==plugin &&
+                   guidebugcallsame(t->call, call);
+        b32 less = t->edited!=old->edited ? !t->edited : t->used<old->used;
+        r   = is ? t : 0;
+        old = less ? t : old;
+    }
+    if (!r) {
+        r = old;
+        if (!r->base) {
+            r->mem  = newarena(os_reserve(g->os, GUIDEBUG_DRAFT));
+            r->base = r->mem.beg;
+            if (!r->base) {
+                return 0;
+            }
+        }
+        Arena m    = r->mem;
+        byte *base = r->base;
+        m.beg = base;
+        *r = {};
+        r->base    = base;
+        r->text    = alloc<char>(&m, DBG_INPUT+1);
+        r->moremem = allocbytes(&m, DEBUG_MORE);
+        r->plugin  = clone(&m, plugin);
+        r->call    = {clone(&m, call.name), call.judge};
+        r->engine  = engine;
+        r->mem     = m;
+    }
+    r->used = ++g->dbg.drafted;
+    return r;
+}
+
+// Whether an input can be sent, and why not.
+static void guidebugcheck(Gui *g, DebugDraft *t)
+{
+    Arena   a   = newarena(g->cmdr);
+    Str     s   = {(u8 *)t->text, (iz)__builtin_strlen(t->text)};
+    JsonDoc doc = jsonparse(&a, s);
+    t->bad      = !doc.ok ? doc.err : Str{};
+    t->badline  = 1;
+    for (iz i = 0; i<doc.off && i<s.len && !doc.ok; i++) {
+        t->badline += s[i] == '\n';
+    }
+    if (doc.ok && doc.root->type!=JSON_OBJECT) {
+        t->bad = "it isn't an object";
+    }
+}
+
+// The call whose input shows, if it is to stay: the user picked it, or is
+// at its input. None if whichever was the last is to show.
+static DebugCall guidebugcallkept(DebugDraft *t)
+{
+    return t && (t->kept || t->held) ? t->call : DebugCall{};
+}
+
+// Ask what can be run of the plugin shown, and the input of the call that
+// shows, again as another call of it was seen.
+static void guidebugcalls(Gui *g, GuiHost *h, DebugRow *r)
+{
+    DebugCalls *p = &g->dbg.calls;
+    if (p->id && !awaiting(g, p->id)) {
+        p->id     = 0;  // lost
+        p->engine = 0;
+    }
+    DebugCall pick = guidebugcallkept(guidebugdraft(g, h->uid, r->name));
+    Str       sid  = g->sess && g->sess->host==h ? g->sess->sid : Str{};
+    b32       same = p->engine==h->uid && p->plugin==r->name && p->loads==h->debug->loads &&
+                     p->called==r->called && p->sid==sid && guidebugcallsame(p->pick, pick);
+    if (same || p->id || g->sched.now<p->again || !guidebugable(g, h)) {
+        return;
+    }
+    Arena a = newarena(g->cmdr);
+    Buf   b(&a, 1024);
+    EvOut w = cmdopen(g, &b, CMD_DEBUG, 0, h);
+    putstrkey(&w.json, "op", "calls");
+    putstrkey(&w.json, "plugin", r->name);
+    if (sid.len) {
+        putstrkey(&w.json, "sid", sid);
+    }
+    if (pick.name.len) {
+        debugputcall(&w.json, pick.name, pick.judge);
+    }
+    p->all        = p->engine==h->uid && p->plugin==r->name ? p->all : Slice<DebugCall>{};
+    p->id         = g->nextid;
+    p->engine     = h->uid;
+    p->plugin     = guidebugkeep(g, p->plugin, r->name);
+    p->loads      = h->debug->loads;
+    p->called     = r->called;
+    p->sid        = guidebugkeep(g, p->sid, sid);
+    p->pick.name  = guidebugkeep(g, p->pick.name, pick.name);
+    p->pick.judge = pick.judge;
+    cmdsend(g, &w, a);
+}
+
+static DebugCall guidebugcall(Arena *m, Json *j)
+{
+    return {clone(m, jsonstr(jsonget(j, "name"))), jsonflag(jsonget(j, "judge"), 0)};
+}
+
+// The answer to calls. An input that the user edited stays as it is, and
+// so does one whose field has the focus, until it has not.
+static void guidebugcalled(Gui *g, GuiHost *h, Json *j, b32 ok)
+{
+    DebugCalls *p = &g->dbg.calls;
+    p->id = 0;
+    if (ok && !p->base) {
+        p->mem  = newarena(os_reserve(g->os, GUIDEBUG_CALLS));
+        p->base = p->mem.beg;
+    }
+    // Its pick is no news if the user has gone to another meanwhile
+    Json       *pick = jsonget(j, "pick");
+    DebugCall   kept = guidebugcallkept(guidebugdraft(g, h->uid, p->plugin));
+    b32         news = pick->type==JSON_OBJECT &&
+                       (!kept.name.len || guidebugcallsame(kept, p->pick));
+    DebugDraft *d    = 0;
+    if (ok && p->base && news) {
+        Arena t = newarena(g->cmdr);
+        d = guidebugdraftof(g, h->uid, p->plugin, guidebugcall(&t, pick));
+    }
+    if (!ok || !p->base || (news && !d)) {
+        p->engine = 0;  // lost, or it was asked too soon, as it loads
+        p->again  = g->sched.now + GUIDEBUG_AGAIN;
+        schedat(&g->sched, p->again, DUE_APP);
+        return;
+    }
+    Json *list = jsonget(j, "calls");
+    iz    n    = guidebuglen(list, DEBUG_CALLS);
+    Json *k    = list->child;
+    p->mem.beg = p->base;
+    p->all     = {alloc<DebugCall>(&p->mem, n), n, n};
+    for (iz i = 0; i < n; i++, k = k->next) {
+        p->all[i] = guidebugcall(&p->mem, k);
+    }
+    scheddirty(&g->sched);
+    if (!d) {
+        return;
+    }
+    Str more = utf8head(jsonstr(jsonget(pick, "more")), DEBUG_MORE);
+    copybytes(d->moremem, more.data, more.len);
+    d->more = {d->moremem, more.len};
+    if (!d->edited && !d->held) {
+        Str args = jsonstr(jsonget(pick, "args"));
+        args = args.len<=DBG_INPUT ? args : Str("{}");
+        copybytes(d->text, args.data, args.len);
+        d->text[args.len] = 0;
+        d->filled = 1;
+        d->gen    = ++g->dbg.drafted;
+        guidebugcheck(g, d);
+    }
+}
+
+// Run a call of a plugin as its input has it, for the session shown.
+static void guidebugrun(Gui *g, GuiHost *h, DebugRow *r, DebugDraft *t)
+{
+    Str   args = {(u8 *)t->text, (iz)__builtin_strlen(t->text)};
+    Arena a    = newarena(g->cmdr);
+    Buf   b(&a, 1024 + 2*args.len);
+    EvOut w    = guidebugcmd(g, &b, h, "run", r->name);
+    debugputcall(&w.json, t->call.name, t->call.judge);
+    putstrkey(&w.json, "args", args);
+    if (g->sess && g->sess->host==h) {
+        putstrkey(&w.json, "sid", g->sess->sid);
+    }
+    r->want      = r->run + 1;
+    g->dbg.runid = g->nextid;
+    cmdsend(g, &w, a);
+}
+
+// Whether a run of a plugin has yet to end, or to be told of.
+static b32 guidebugrunning(DebugRow *r)
+{
+    return (r->run && !r->runover) || r->want>r->run;
+}
+
+// Ask how the latest run of the plugin shown went.
+static void guidebugranask(Gui *g, GuiHost *h, DebugRow *r)
+{
+    DebugRan *p = &g->dbg.ran;
+    if (!r->run || guidebugrunning(r) || awaiting(g, p->id) || g->sched.now<p->again ||
+            (p->engine==h->uid && p->plugin==r->name && p->run==r->run) || !guidebugable(g, h)) {
+        return;
+    }
+    Arena a = newarena(g->cmdr);
+    Buf   b(&a, 256);
+    EvOut w = cmdopen(g, &b, CMD_DEBUG, 0, h);
+    putstrkey(&w.json, "op", "ran");
+    putstrkey(&w.json, "plugin", r->name);
+    putintkey(&w.json, "run", r->run);
+    p->id     = g->nextid;
+    p->engine = h->uid;
+    p->plugin = guidebugkeep(g, p->plugin, r->name);
+    p->run    = 0;  // until it is here
+    cmdsend(g, &w, a);
+}
+
+// The answer to ran.
+static void guidebugran(Gui *g, Json *j, b32 ok)
+{
+    DebugRan *p = &g->dbg.ran;
+    p->id = 0;
+    if (ok && !p->base) {
+        p->mem  = newarena(os_reserve(g->os, GUIDEBUG_RAN));
+        p->base = p->mem.beg;
+    }
+    if (!ok || !p->base) {
+        p->again = g->sched.now + GUIDEBUG_AGAIN;
+        schedat(&g->sched, p->again, DUE_APP);
+        return;
+    }
+    Arena *m = &p->mem;
+    m->beg = p->base;
+    p->call    = guidebugcall(m, j);
+    p->why     = clone(m, jsonstr(jsonget(j, "why")));
+    p->verdict = clone(m, jsonstr(jsonget(j, "verdict")));
+    p->code    = jsonint(jsonget(j, "code"), 0);
+    p->replied = jsonint(jsonget(j, "replied"), 0);
+    p->fuel    = jsonint(jsonget(j, "fuel"), 0);
+    p->us      = jsonint(jsonget(j, "us"), 0);
+    p->run     = jsonint(jsonget(j, "run"), 0);
+    Str *texts[] = {&p->reply, &p->display};
+    Str  keys[]  = {"reply", "display"};
+    for (i32 i = 0; i < countof(texts); i++) {
+        Str s = utf8head(jsonstr(jsonget(j, keys[i])), DBG_SHOWN);
+        *texts[i] = {(u8 *)cstr0(m, s), s.len};
+    }
+    scheddirty(&g->sched);
+}
+
+
 // The reply to a command: of those that ask, for the one it answers; of
 // the rest, why it failed, said in the pane.
 static void guidebugreply(Gui *g, GuiHost *h, Arena a, i64 id, Json *j, b32 ok, Str err, iz len)
@@ -945,6 +1220,12 @@ static void guidebugreply(Gui *g, GuiHost *h, Arena a, i64 id, Json *j, b32 ok, 
     } else if (p->srcid == id) {
         guidebuglisted(g, h, j, ok);
         return;
+    } else if (p->calls.id == id) {
+        guidebugcalled(g, h, j, ok);
+        return;
+    } else if (p->ran.id == id) {
+        guidebugran(g, j, ok);
+        return;
     }
     for (i32 i = 0; i < countof(p->files); i++) {
         if (p->files[i].engine==h->uid && p->files[i].id==id) {
@@ -958,6 +1239,7 @@ static void guidebugreply(Gui *g, GuiHost *h, Arena a, i64 id, Json *j, b32 ok, 
         fieldput(p->fail, first);
         for (iz i = 0; h->debug && i<h->debug->rows.len; i++) {
             h->debug->rows[i].sent = 0;  // its buttons again
+            h->debug->rows[i].want = 0;
         }
         guidebugask(g, h);
         scheddirty(&g->sched);
@@ -1104,6 +1386,7 @@ static Str guidebugsays(Arena *a, DebugRow *r)
         print(&b, r->call=="prospero_on_tool_call" ? Str(" of ") : Str(" "));
         print(&b, r->tool);
     }
+    print(&b, r->own ? Str(", run from here") : Str{});
     return finish(&b);
 }
 
@@ -1558,6 +1841,217 @@ static void drawdebugstack(Gui *g, Arena a, GuiHost *h, DebugRow *r)
     }
 }
 
+static Str guidebugcallname(Arena *a, DebugCall c)
+{
+    return c.judge ? concat(a, "Judge ", c.name) : c.name;
+}
+
+// Which call to run, as its button and as the list of them.
+static void drawdebugcalls(Gui *g, Arena a, u64 engine, Str plugin, DebugDraft *t)
+{
+    DebugCalls *p    = &g->dbg.calls;
+    Str         name = guidebugcallname(&a, t->call);
+    b32         open = ImGui::BeginCombo("##debugcall", cstr0(&a, shorten(&a, name, 40)),
+                                         ImGuiComboFlags_WidthFitPreview |
+                                         ImGuiComboFlags_HeightLargest);
+    axname(g, "Call");
+    itemnamed(g, "debug run call");
+    if (!open) {
+        itemtip("What to run: one of its tools, or its judging of a call");
+        return;
+    }
+    for (iz i = 0; i < p->all.len; i++) {
+        DebugCall c  = p->all[i];
+        b32       is = guidebugcallsame(c, t->call);
+        Str       s  = guidebugcallname(&a, c);
+        if (ImGui::Selectable(cstr0(&a, s), is)) {
+            DebugDraft *now = guidebugdraftof(g, engine, plugin, c);
+            if (now) {
+                now->kept = 1;
+            }
+            scheddirty(&g->sched);
+        }
+        axselected(g, is);
+        itemnamed(g, concat(&a, "debug run pick ", s));
+    }
+    ImGui::EndCombo();
+}
+
+// A reply, to read and to copy from: as tall as it needs, to a dozen lines.
+static void drawdebugreply(Gui *g, Arena a, char const *id, Str name, Str item, Str s)
+{
+    ImGuiStyle &st   = ImGui::GetStyle();
+    Str         head = utf8head(s, 4<<10);
+    ImGui::PushFont(g->fonts.mono, 0);
+    f32 lh   = ImGui::GetTextLineHeight();
+    f32 most = 12*lh;
+    f32 w    = ImGui::GetContentRegionAvail().x - 2*st.FramePadding.x - st.ScrollbarSize;
+    f32 h    = head.len<s.len ? most :
+               ImGui::CalcTextSize(head.cdata, head.cdata+head.len, false, w>1 ? w : 1).y;
+    h = h<lh ? lh : h>most ? most : h;
+    ImGui::InputTextMultiline(id, (char *)s.data, (uz)s.len + 1,
+                              v2(-FLT_MIN, h + 2*st.FramePadding.y),
+                              ImGuiInputTextFlags_ReadOnly | ImGuiInputTextFlags_WordWrap);
+    ImGui::PopFont();
+    axname(g, name);
+    itemnamed(g, item);
+    fieldmenu(g, a, (char const *)s.data, 1);
+}
+
+// How the last run went, or what it waits for.
+static void drawdebugran(Gui *g, Arena a, GuiHost *h, DebugRow *r)
+{
+    Palette  *pal = g->pal;
+    DebugRan *p   = &g->dbg.ran;
+    if (guidebugrunning(r)) {
+        Str says = r->stop && r->own ? Str("It is stopped.") :
+                   r->stop           ? Str("It waits for the call that is stopped.") :
+                   r->loading        ? Str("It waits for the build that is loading.") :
+                                       Str("Running\xe2\x80\xa6");
+        guidebugsaid(g, a, says, pal->paneldim);
+        itemnamed(g, "debug run state");
+        return;
+    } else if (!r->run || p->engine!=h->uid || p->plugin!=r->name || p->run!=r->run) {
+        return;
+    }
+    Buf b(&a, 256 + p->why.len);
+    if (p->why.len) {
+        print(&b, p->call.judge ? Str("Its judging of ") : Str{});
+        print(&b, p->call.name);
+        print(&b, " failed: ");
+        print(&b, p->why);
+    } else if (p->call.judge) {
+        print(&b, "Its verdict on ");
+        print(&b, p->call.name);
+        print(&b, ": ");
+        print(&b, p->verdict);
+    } else {
+        print(&b, p->call.name);
+        print(&b, " returned ");
+        print(&b, p->code);
+    }
+    guidebugsaid(g, a, finish(&b), p->why.len || p->code ? pal->bad : pal->paneltext);
+    itemnamed(g, "debug run result");
+
+    Buf f(&a, 128);
+    printms(&f, p->us);
+    print(&f, " \xc2\xb7 ");
+    printmfuel(&f, p->fuel);
+    print(&f, " of fuel");
+    if (p->replied > p->reply.len) {
+        print(&f, " \xc2\xb7 The first of ");
+        print(&f, p->replied);
+        print(&f, " bytes");
+    }
+    if (p->fuel || p->us) {
+        ImGui::TextDisabled("%s", cstr0(&a, finish(&f)));
+    }
+    if (p->reply.len) {
+        copyallbutton(g, a, p->reply, "debug run copy", "Copy the reply");
+        drawdebugreply(g, a, "##debugreply", "Reply", "debug run reply", p->reply);
+    } else if (!p->why.len && !p->call.judge) {
+        ImGui::TextDisabled("Its reply is empty");
+    }
+    if (p->display.len) {
+        ImGui::TextDisabled("What the user sees of it");
+        drawdebugreply(g, a, "##debugdisplay", "What the user sees", "debug run display",
+                       p->display);
+    }
+}
+
+// A call of the user's own.
+static void drawdebugrun(Gui *g, Arena a, GuiHost *h, DebugRow *r)
+{
+    if (!ImGui::CollapsingHeader("Run a call", ImGuiTreeNodeFlags_DefaultOpen)) {
+        return;
+    }
+    guidebugcalls(g, h, r);
+    guidebugranask(g, h, r);
+    DebugCalls *p = &g->dbg.calls;
+    DebugDraft *t = guidebugdraft(g, h->uid, r->name);
+    if (t) {
+        drawdebugcalls(g, a, h->uid, r->name, t);
+    }
+    if (!t || !t->filled) {
+        b32 none = !t && !r->loading && p->engine==h->uid && p->plugin==r->name && !p->id;
+        ImGui::TextDisabled("%s", none ? "It has no tools, and judges no calls"
+                                       : "Reading\xe2\x80\xa6");
+        return;
+    }
+
+    // Its input
+    i32 n = 1;
+    for (char *c = t->text; *c && n<10; c++) {
+        n += *c == '\n';
+    }
+    n = n<3 ? 3 : n;
+    ImGui::PushFont(g->fonts.mono, 0);
+    ImGui::PushID((i32)t->gen);
+    f32 fh    = (f32)n*ImGui::GetTextLineHeight() + 2*ImGui::GetStyle().FramePadding.y;
+    b32 enter = ImGui::InputTextMultiline("##debuginput", t->text, DBG_INPUT+1, v2(-FLT_MIN, fh),
+                                          ImGuiInputTextFlags_WordWrap |
+                                          ImGuiInputTextFlags_EnterReturnsTrue);
+    ImGui::PopID();
+    ImGui::PopFont();
+    b32 held = ImGui::IsItemActive();
+    if (ImGui::IsItemEdited()) {
+        t->edited = 1;
+        t->kept   = 1;
+        guidebugcheck(g, t);
+    } else if (t->held && !held && !t->edited) {
+        p->engine = 0;  // another call may have come meanwhile
+    }
+    t->held = held;
+    axname(g, "Arguments");
+    itemnamed(g, "debug run input");
+    fieldmenu(g, a, t->text);
+    if (t->bad.len) {
+        Buf b(&a, 128);
+        print(&b, "Line ");
+        print(&b, t->badline);
+        print(&b, ": ");
+        print(&b, t->bad);
+        guidebugsaid(g, a, finish(&b), g->pal->amber);
+        itemnamed(g, "debug run bad");
+    }
+
+    b32 able = guidebugable(g, h) && !t->bad.len && !guidebugrunning(r) &&
+               !awaiting(g, g->dbg.runid);
+    ImGui::BeginDisabled(!able);
+    b32 click = ImGui::Button("Run");
+    ImGui::EndDisabled();
+    itemnamed(g, "debug run");
+    if (t->bad.len) {
+        whytip("Its arguments aren't a JSON object");
+    } else if (guidebugrunning(r)) {
+        whytip("The last one hasn't ended");
+    } else {
+        b32 acts = g->sess && g->sess->host==h;
+        itemtip("Run it%s (%s)", acts ? ", acting for the session shown as far as the rules "
+                                        "allow it without asking" : ", for no session",
+                cmdkey(g, &a, "Enter"));
+    }
+    if (able && (click || enter)) {
+        guidebugrun(g, h, r, t);
+    }
+    ImGui::SameLine();
+    ImGui::BeginDisabled(!t->edited);
+    if (ImGui::Button("Reset")) {
+        t->edited = 0;
+        p->engine = 0;  // asked for, and replaced as it is here
+        scheddirty(&g->sched);
+    }
+    ImGui::EndDisabled();
+    itemnamed(g, "debug run reset");
+    itemtip("Its latest call's arguments again, or else those that it must have");
+    if (t->more.len) {
+        Str more = concat(&a, "Optional: ", t->more);
+        guidebugsaid(g, a, more, g->pal->paneldim);
+        itemnamed(g, "debug run more");
+    }
+    drawdebugran(g, a, h, r);
+}
+
 static void drawdebugbreaks(Gui *g, Arena a, GuiHost *h, DebugRow *r)
 {
     if (!ImGui::CollapsingHeader("Breakpoints", ImGuiTreeNodeFlags_DefaultOpen)) {
@@ -1692,6 +2186,7 @@ static void drawdebug(Gui *g)
     if (ImGui::BeginChild("##debuglists")) {
         drawdebugstack(g, a, h, r);
         drawdebugbreaks(g, a, h, r);
+        drawdebugrun(g, a, h, r);
         drawdebugsources(g, a, h, r);
     }
     ImGui::EndChild();

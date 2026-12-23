@@ -20,6 +20,11 @@
 //     wait      sleeps for 100 ms
 //     spin      spends about 40 M of fuel
 //
+// and two that don't: args, with its whole input, and agent, with a
+// letter for each of what it asks for on behalf of its session, y if it
+// may, else its error's, a for -1, so d if denied: to read stops.txt, to
+// read ../away.txt, to write stops.txt, and to compact.
+//
 // It allows each call that it judges, after 100 ms if its input has "nap".
 // Its search's request is its input, which has the url. setting.mode has
 // prospero_init decline, trap, or be slow. The export named starts is for
@@ -136,6 +141,30 @@ static int forever(int n) {
     }
 }
 
+static int args(int len)
+{
+    prospero_reply(in, len);           //@args
+    return -1;                         //@answered
+}
+
+static char mark(int n)
+{
+    return (char)(n<0 ? 'a' - 1 - n : 'y');  //@mark
+}
+
+static int agent(void)
+{
+    static char sid[64], seen[64];
+    char r[4];
+    int  n = prospero_json_text(PROSPERO_INPUT, "/sid", 4, sid, sizeof(sid));     //@sid
+    r[0] = mark(prospero_agent_fs_read("stops.txt", 9, 0, seen, sizeof(seen)));     //@read
+    r[1] = mark(prospero_agent_fs_read("../away.txt", 11, 0, seen, sizeof(seen)));  //@away
+    r[2] = mark(prospero_agent_fs_write("stops.txt", 9, "x", 1, PROSPERO_REPLACE)); //@write
+    r[3] = mark(prospero_compact(sid, n, 0, 0, 0));                                 //@compact
+    prospero_reply(r, 4);              //@acted
+    return -1;                         //@agent
+}
+
 __attribute((export_name("starts")))
 void starts(void)
 {
@@ -229,9 +258,13 @@ int prospero_tool(int len)
         spin(2000000);                 //@tospin
     } else if (TOOL("wait")) {         //@ifwait
         r = prospero_sleep(100);       //@wait
+    } else if (TOOL("args")) {         //@ifargs
+        r = args(len);                 //@toargs
+    } else if (TOOL("agent")) {        //@ifagent
+        r = agent();                   //@toagent
     }
     char digit = (char)('0' + r);      //@digit
-    prospero_reply(&digit, 1);         //@reply
+    if (r >= 0) prospero_reply(&digit, 1);  //@reply
     return 0;                          //@done
 }
 
