@@ -1,0 +1,41 @@
+flowchart TD
+    Driver[Linker driver]
+    subgraph Frontend
+        Lexer
+        Parser
+        AST
+        TC[Type checker]
+    end
+    subgraph Middle["Middle end"]
+        IR
+        Opt[Optimizer]
+    end
+    subgraph Backend
+        X86[Codegen x86-64]
+        ARM[Codegen ARM64]
+    end
+    subgraph Shared
+        Diag[Diagnostics]
+        SM[Source manager]
+    end
+
+    Driver --> Parser
+    Driver --> TC
+    Driver --> Opt
+    Driver --> X86
+    Driver --> ARM
+    Parser --> Lexer
+    Parser --> AST
+    TC --> AST
+    IR --> AST
+    IR --> TC
+    Opt --> IR
+    X86 --> IR
+    ARM --> IR
+    Lexer --> SM
+    Lexer --> Diag
+    Parser --> Diag
+    TC --> Diag
+    Driver --> Diag
+    Diag --> SM
+    AST --> SM

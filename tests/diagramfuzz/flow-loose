@@ -1,0 +1,12 @@
+Graph top-down
+Start -> Is it ready? : check
+Is it ready? => Done; Done → End
+A --yes--> B, C
+B --|no| D
+"In quotes" --> [no name]
+class --> end
+end --> style[say "hi" (now)]
+F[f(x) [y]] --o G: text
+E -.> F %% trailing
+subgraph g (Round title)
+H

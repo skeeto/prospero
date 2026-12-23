@@ -1,0 +1,38 @@
+flowchart TD
+    Users([Users]) --> GLB["Global Load Balancer<br/>(geo / latency routing)"]
+
+    subgraph R1["Region A (primary)"]
+        subgraph K1["Kubernetes cluster"]
+            I1[Ingress]
+            A1[Service A]
+            B1[Service B]
+            C1[Service C]
+            Cache1[(Cache)]
+        end
+        DB1[(Primary DB)]
+    end
+
+    subgraph R2["Region B (secondary)"]
+        subgraph K2["Kubernetes cluster"]
+            I2[Ingress]
+            A2[Service A]
+            B2[Service B]
+            C2[Service C]
+            Cache2[(Cache)]
+        end
+        DB2[(Replica DB)]
+    end
+
+    GLB --> I1
+    GLB --> I2
+
+    I1 --> A1 & B1 & C1
+    A1 & B1 & C1 --> Cache1
+    A1 & B1 & C1 --> DB1
+
+    I2 --> A2 & B2 & C2
+    A2 & B2 & C2 --> Cache2
+    A2 & B2 & C2 -->|reads| DB2
+
+    DB1 ==>|async replication| DB2
+    K2 -.->|writes| DB1

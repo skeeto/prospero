@@ -1,0 +1,9 @@
+flowchart TB
+A[box] --> B(round) --> C([stadium])
+D[[framed]] --> E[(cylinder)] --> F((circle)) --> G(((ring)))
+H{is it?} --> I{{hexagon}} --> J[/right/] --> K[\left\]
+L[/foot\] --> M[\head/] --> N>flag]
+O@{ shape: diamond, label: "By name" } --> P@{ shape: fork }
+P --> Q@{ shape: sm-circ } & R@{ shape: framed-circle } & S@{ shape: text, label: "bare" }
+T["quoted (a) [b] {c}<br/>two lines"] --> U["`**bold** text`"]
+V[a #35; &amp; b] --> W[" "]

@@ -4066,13 +4066,25 @@ GUI_CHARTS = """The charts:
 """
 
 # The diagrams "Show the diagrams" draws (diagram.cpp): one of a kind not
-# drawn, its code under why, and a sequence, last, so it is on screen,
-# taller as source than as a diagram, as the charts' last is
+# drawn, its code under why, a flowchart, and a sequence, last, so it is
+# on screen, taller as source than as a diagram, as the charts' last is
 GUI_DIAGRAMS = """The diagrams:
 
 ```mermaid
+gitGraph
+    commit
+```
+
+```mermaid
 flowchart LR
+    accTitle: Getting ready
     A[Start] --> B{Ready?}
+    subgraph later [Later]
+        C([Go])
+    end
+    B -->|yes| C
+    B -.->|no| A
+    style C fill:#9f9
 ```
 
 ```mermaid

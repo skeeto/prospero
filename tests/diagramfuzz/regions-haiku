@@ -1,0 +1,50 @@
+flowchart TB
+    Users(["Users"]) --> GLB{{"Global Load Balancer<br/>(anycast, health-checked)"}}
+
+    GLB -->|"primary: lowest latency"| R1
+    GLB -->|"failover"| R2
+
+    subgraph R1["Region A (primary)"]
+        direction TB
+        ING1["Ingress controller<br/>(TLS termination)"]
+        subgraph K8sA["Kubernetes cluster A"]
+            SvcA1["Service: web"]
+            SvcA2["Service: api"]
+            SvcA3["Service: worker"]
+        end
+        CacheA[("Redis cache")]
+        DBA[("PostgreSQL primary<br/>read/write")]
+        ING1 --> SvcA1
+        ING1 --> SvcA2
+        SvcA2 --> CacheA
+        SvcA3 --> CacheA
+        SvcA1 --> DBA
+        SvcA2 --> DBA
+        SvcA3 --> DBA
+    end
+
+    subgraph R2["Region B (secondary)"]
+        direction TB
+        ING2["Ingress controller<br/>(TLS termination)"]
+        subgraph K8sB["Kubernetes cluster B"]
+            SvcB1["Service: web"]
+            SvcB2["Service: api"]
+            SvcB3["Service: worker"]
+        end
+        CacheB[("Redis cache")]
+        DBB[("PostgreSQL replica<br/>read-only")]
+        ING2 --> SvcB1
+        ING2 --> SvcB2
+        SvcB2 --> CacheB
+        SvcB3 --> CacheB
+        SvcB1 --> DBB
+        SvcB2 --> DBB
+        SvcB3 --> DBB
+    end
+
+    DBA ==>|"async replication"| DBB
+
+    classDef primary fill:#e8f1ff,stroke:#3b6fb6
+    classDef standby fill:#f4f4f4,stroke:#777,stroke-dasharray: 4 2
+    class R1 primary
+    class R2 standby

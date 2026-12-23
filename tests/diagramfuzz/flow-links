@@ -1,0 +1,17 @@
+flowchart LR
+A --> B --- C ==> D === E -.-> F -.- G
+A ----> C & D
+B -- some text --> C
+B -->|"in | quotes"| D
+C == thick ==> E
+D -. dotted .-> F
+E <--> F
+F o--o G
+G x--x A
+A ~~~ G
+A --o B
+B --x C
+D -...-> G
+G --> G
+E e1@--> A
+e1@{ animate: true }

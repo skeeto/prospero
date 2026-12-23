@@ -153,10 +153,11 @@
 //
 // Diagrams: Mermaid source (tests/diagramfuzz/ has seeds,
 // tests/diagramfuzz.dict a dictionary). It parses into a diagram within
-// its limits, whose events name participants and blocks it has, or fails
-// as a spec does. It lays out at three widths into scenes no wider than
-// asked, whose items keep a chart's rules, and a small one's those of
-// test/diagramcheck.cpp, or is "too large to draw"; one said to be the
+// its limits, whose events name participants and blocks it has, or whose
+// boxes, groups and links name groups and boxes, or fails as a spec does.
+// It lays out at three widths into scenes no wider than asked, whose items
+// keep a chart's rules, and a small one's those of test/diagramcheck.cpp
+// and test/graphcheck.cpp, or is "too large to draw"; one said to be the
 // same at any greater width is. At another offset it is all the same, and
 // in a scratch too small the same or too large.
 //
@@ -1784,7 +1785,9 @@ static void fuzzchart(Arena a, Str src)
 #endif
 
 #if FUZZ_DIAGRAM
+#include "graph.cpp"
 #include "diagram.cpp"
+#include "test/graphcheck.cpp"
 #include "test/diagramcheck.cpp"
 
 // The scene at a width, and a digest of its text.
@@ -1802,8 +1805,10 @@ static u64 fuzzdiagramscene(Arena perm, Arena scratch, u64 h, Diagram *d, f32 wi
     fuzzitems(&s, 0.5f*unit);
     if (s.len <= SMALL) {
         Arena t   = perm;
-        Str   bad = dgcheck(&t, &s, &m);
-        assert(!bad.len && !dgcblocks(perm, d, &m, width).len);
+        Str   bad = dgcheck(&t, &s, &m, d->nnodes>0);
+        assert(!bad.len);
+        bad = d->nnodes ? dgcboxes(perm, d, &m, width) : dgcblocks(perm, d, &m, width);
+        assert(!bad.len);
     }
     Buf b(&perm, 1<<12);
     printscene(&b, &s);
@@ -1816,6 +1821,61 @@ static u64 fuzzdiagramscene(Arena perm, Arena scratch, u64 h, Diagram *d, f32 wi
         *short_ |= !!more.why.data;
     }
     return fuzzmix(h, text);
+}
+
+static void fuzzsequence(Diagram *d)
+{
+    assert(d->nparts>0 && d->nparts<=DG_PARTMAX && d->nboxes>=0 && d->nboxes<=DG_PARTMAX);
+    assert(d->nevents>=0 && d->nevents<=2*DG_ROWMAX && !d->nnodes && !d->ngroups && !d->nlinks);
+    for (i32 i = 0; i < d->nboxes; i++) {
+        SeqBox *b = d->boxes + i;
+        assert(b->first>=0 && b->first<=b->last && b->last<d->nparts);
+        assert(!i || b[-1].last<b->first);
+    }
+    for (i32 i = 0; i < d->nevents; i++) {
+        SeqEvent *e = d->events + i;
+        assert(e->kind>=SQ_MSG && e->kind<=SQ_OFF);
+        assert(e->a>=0 && e->a<d->nparts && e->b>=0 && e->b<d->nparts);
+        assert(e->kind!=SQ_NOTE || e->a<=e->b);
+        assert(e->kind!=SQ_OPEN || (e->block>=SQB_RECT && e->block<=SQB_BREAK));
+        assert((e->kind!=SQ_ELSE && e->kind!=SQ_END) ||
+               (e->open>=0 && e->open<i && d->events[e->open].kind==SQ_OPEN));
+    }
+}
+
+static void fuzzflow(Arena scratch, Diagram *d)
+{
+    assert(d->nnodes>0 && d->nnodes<=DG_BOXMAX && d->ngroups>=0 && d->ngroups<=DG_GRPMAX);
+    assert(d->nlinks>=0 && d->nlinks<=DG_LINKMAX && !d->nparts && !d->nboxes && !d->nevents);
+    assert(d->dir>=GD_TB && d->dir<=GD_RL);
+    b32 *full = alloc<b32>(&scratch, d->ngroups);
+    for (i32 i = 0; i < d->ngroups; i++) {
+        BoxGroup *g = d->groups + i;
+        assert(g->parent>=-1 && g->parent<i && g->dir>=GD_SAME && g->dir<=GD_RL && fuzzutf8(g->label));
+        if (g->parent >= 0) {
+            full[g->parent] = 1;
+        }
+    }
+    for (i32 i = 0; i < d->nnodes; i++) {
+        BoxNode *n = d->nodes + i;
+        assert(n->group>=-1 && n->group<d->ngroups && n->shape>=BXS_RECT && n->shape<=BXS_STOP);
+        assert(fuzzutf8(n->label));
+        if (n->group >= 0) {
+            full[n->group] = 1;
+        }
+    }
+    for (i32 i = 0; i < d->ngroups; i++) {
+        assert(full[i]);  // the layout asks for that
+    }
+    for (i32 i = 0; i < d->nlinks; i++) {
+        BoxLink *l = d->links + i;
+        assert(l->from>=-d->ngroups && l->from<d->nnodes && l->to>=-d->ngroups && l->to<d->nnodes);
+        assert(l->line>=BXL_SOLID && l->line<=BXL_HIDDEN && l->minlen>=1 && l->minlen<DG_SRCMAX);
+        assert(l->head0>=BXH_NONE && l->head0<=BXH_CIRCLE && l->head1>=BXH_NONE && l->head1<=BXH_CIRCLE);
+        assert(l->from>=0 || !boxinside(d->nodes, d->groups, l->to, ~l->from));
+        assert(l->to>=0 || !boxinside(d->nodes, d->groups, l->from, ~l->to));
+        assert(fuzzutf8(l->label));
+    }
 }
 
 // Parse and lay out: a digest of all of it, or of the reason.
@@ -1831,21 +1891,12 @@ static u64 fuzzdiagramrun(Arena perm, Arena scratch, Str src, b32 *short_)
         return hash(why);
     }
     assert(d->name.len>0 && d->name.len<=DG_NAMEMAX+3 && fuzzutf8(d->name) && fuzzutf8(d->title));
-    assert(d->nparts>0 && d->nparts<=DG_PARTMAX && d->nboxes>=0 && d->nboxes<=DG_PARTMAX);
-    assert(d->nevents>=0 && d->nevents<=2*DG_ROWMAX && d->textlen>=0);
-    for (i32 i = 0; i < d->nboxes; i++) {
-        SeqBox *b = d->boxes + i;
-        assert(b->first>=0 && b->first<=b->last && b->last<d->nparts);
-        assert(!i || b[-1].last<b->first);
-    }
-    for (i32 i = 0; i < d->nevents; i++) {
-        SeqEvent *e = d->events + i;
-        assert(e->kind>=SQ_MSG && e->kind<=SQ_OFF);
-        assert(e->a>=0 && e->a<d->nparts && e->b>=0 && e->b<d->nparts);
-        assert(e->kind!=SQ_NOTE || e->a<=e->b);
-        assert(e->kind!=SQ_OPEN || (e->block>=SQB_RECT && e->block<=SQB_BREAK));
-        assert((e->kind!=SQ_ELSE && e->kind!=SQ_END) ||
-               (e->open>=0 && e->open<i && d->events[e->open].kind==SQ_OPEN));
+    assert(d->textlen >= 0);
+    if (d->nnodes) {
+        Arena t = perm;
+        fuzzflow(t, d);
+    } else {
+        fuzzsequence(d);
     }
     f32 const widths[] = {50, (f32)(100 + 25*(src.len%64)), 4000};
     u64       h        = 0;

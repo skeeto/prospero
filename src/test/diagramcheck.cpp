@@ -1,15 +1,18 @@
-// Diagram checks shared by the unit tests and the fuzzer: a writer of
-// random sequence diagrams, and what must hold of any sequence's scene
-// and of its blocks' sides
+// Diagram checks shared by the unit tests and the fuzzer: writers of
+// random sequence diagrams and flowcharts, and what must hold of any
+// diagram's scene, of a sequence's blocks' sides, and of a flowchart's
+// layout
 //
 // The scene is checked as drawn (diagram.cpp's items), not as laid out:
 // all of it is inside the scene; no two texts overlap, nor a text and
 // another's number, which is inside its pill; a message's text is no
 // wider than its line; and no line runs through a text, neither a
-// lifeline, a bar or a box's side, which are cut there, nor an arrow, a
-// block's outline or the lines between its parts. Nor does a path stay
-// where it is, which would blot it, and a polygon goes clockwise around,
-// turning only right, as ImGui fills one.
+// lifeline, a bar, a box's side or a link, which are cut there, nor an
+// arrow, a block's outline, the lines between its parts or the outline of
+// the shape a text is in: but in a flowchart one may above and below its
+// letters, as a diamond's sides do. Nor does a path stay where it is, which
+// would blot it, and a polygon that is filled goes clockwise around its
+// first point, from which ImGui fills it.
 // What touches by less than half a pixel, or half a unit of a diagram
 // drawn smaller, doesn't.
 //
@@ -37,10 +40,23 @@ static DgcBox dgctextbox(ChartMeasure *m, ChartItem *it)
     return r;
 }
 
+// Whether a slanted line runs through box t, less e of it all around.
+static b32 dgcslant(f32 x0, f32 y0, f32 x1, f32 y1, DgcBox t, f32 e)
+{
+    f32 a = dgmin((t.x0+e - x0)/(x1 - x0), (t.x1-e - x0)/(x1 - x0));
+    f32 b = dgmax((t.x0+e - x0)/(x1 - x0), (t.x1-e - x0)/(x1 - x0));
+    f32 c = dgmin((t.y0+e - y0)/(y1 - y0), (t.y1-e - y0)/(y1 - y0));
+    f32 d = dgmax((t.y0+e - y0)/(y1 - y0), (t.y1-e - y0)/(y1 - y0));
+    return t.x1-t.x0>2*e && t.y1-t.y0>2*e && dgmax(dgmax(a, c), 0)<dgmin(dgmin(b, d), 1);
+}
+
 // Whether a line runs through box t. Only widened across itself, one that
 // ends at the box doesn't.
 static b32 dgcline(f32 x0, f32 y0, f32 x1, f32 y1, DgcBox t, f32 e)
 {
+    if (x0!=x1 && y0!=y1) {
+        return dgcslant(x0, y0, x1, y1, t, e);
+    }
     f32    w = 1.2f*e;
     DgcBox b = {dgmin(x0, x1), dgmin(y0, y1), dgmax(x0, x1), dgmax(y0, y1)};
     b.x0 -= x0==x1 ? w : 0;
@@ -51,20 +67,37 @@ static b32 dgcline(f32 x0, f32 y0, f32 x1, f32 y1, DgcBox t, f32 e)
 }
 
 // Whether an item's lines run through box t: a segment, a rectangle's
-// outline, a path, or a filled shape's bounds.
+// outline with its round corners, a circle's, a path, or around a polygon.
 static b32 dgcthrough(ChartItem *it, DgcBox t, f32 e)
 {
     b32 r = 0;
     if (it->kind == CI_SEGMENT) {
         r = dgcline(it->x0, it->y0, it->x1, it->y1, t, e);
     } else if (it->kind == CI_RECT) {
-        r = dgcline(it->x0, it->y0, it->x0, it->y1, t, e) ||
-            dgcline(it->x1, it->y0, it->x1, it->y1, t, e) ||
-            dgcline(it->x0, it->y0, it->x1, it->y0, t, e) ||
-            dgcline(it->x0, it->y1, it->x1, it->y1, t, e);
+        ChartPt p[4*17];
+        BoxPts  o = {p, 0};
+        f32     c = dgmin(it->r1, dgmin(it->x1 - it->x0, it->y1 - it->y0)/2);
+        for (i32 i = 0; i < 4; i++) {  // its corners, from the upper right on
+            f32 x = i<2 ? it->x1 - c : it->x0 + c;
+            f32 y = i==1 || i==2 ? it->y1 - c : it->y0 + c;
+            boxarc(&o, x, y, c, c, i, 1, 16);
+        }
+        for (i32 i = 0; i < o.n; i++) {
+            ChartPt q = p[(i + 1)%o.n];
+            r |= dgcline(p[i].x, p[i].y, q.x, q.y, t, e);
+        }
+    } else if (it->kind == CI_CIRCLE) {  // some of the box is inside, some isn't
+        f32 dx  = dgmax(dgmax(t.x0+e - it->x0, it->x0 - t.x1+e), 0);
+        f32 dy  = dgmax(dgmax(t.y0+e - it->y0, it->y0 - t.y1+e), 0);
+        f32 fx  = dgmax(it->x0 - t.x0-e, t.x1-e - it->x0);
+        f32 fy  = dgmax(it->y0 - t.y0-e, t.y1-e - it->y0);
+        f32 far = fx*fx + fy*fy;
+        r = dx*dx + dy*dy<it->r1*it->r1 && (far>it->r1*it->r1 || it->stroke<=0);
     }
-    for (i32 k = 1; k < it->npts; k++) {
-        r |= dgcline(it->pts[k-1].x, it->pts[k-1].y, it->pts[k].x, it->pts[k].y, t, e);
+    for (i32 k = 0; k+1 < it->npts + (it->kind==CI_POLY); k++) {
+        ChartPt p = it->pts[k];
+        ChartPt q = it->pts[(k + 1)%it->npts];
+        r |= dgcline(p.x, p.y, q.x, q.y, t, e);
     }
     return r;
 }
@@ -74,9 +107,9 @@ static Str dgcbad(Arena *a, Str what, Str text)
     return concat(a, concat(a, what, ": "), text);
 }
 
-// What is wrong with a sequence's scene, in a few words and the text it
-// is about, else empty.
-static Str dgcheck(Arena *a, ChartScene *s, ChartMeasure *m)
+// What is wrong with a sequence's scene, or a flowchart's, in a few words
+// and the text it is about, else empty.
+static Str dgcheck(Arena *a, ChartScene *s, ChartMeasure *m, b32 flow)
 {
     Slice<DgcBox> texts = {};
     Slice<Str>    says  = {};
@@ -91,7 +124,9 @@ static Str dgcheck(Arena *a, ChartScene *s, ChartMeasure *m)
     for (i32 i = 0; i < s->len; i++) {
         ChartItem *it = s->items + i;
         DgcBox     b  = {it->x0, it->y0, it->x1, it->y1};
-        if (it->kind == CI_TEXT) {
+        if (it->npts < (it->kind==CI_PATH ? 2 : it->kind==CI_POLY ? 3 : 0)) {
+            return "a path has too few points";
+        } else if (it->kind == CI_TEXT) {
             b = dgctextbox(m, it);
             if (it->paint.kind != CP_BG) {
                 texts.data[texts.len++] = b;
@@ -110,14 +145,16 @@ static Str dgcheck(Arena *a, ChartScene *s, ChartMeasure *m)
                 b.x1 = dgmax(b.x1, it->pts[k].x);
                 b.y1 = dgmax(b.y1, it->pts[k].y);
             }
-            for (i32 k = 0; it->kind==CI_POLY && k<it->npts; k++) {
-                ChartPt p = it->pts[k];
-                ChartPt q = it->pts[(k + 1)%it->npts];
-                ChartPt r = it->pts[(k + 2)%it->npts];
+            for (i32 k = 2; it->kind==CI_POLY && it->stroke<=0 && k<it->npts; k++) {
+                ChartPt p = it->pts[0];
+                ChartPt q = it->pts[k-1];
+                ChartPt r = it->pts[k];
                 if ((q.x-p.x)*(r.y-q.y) - (q.y-p.y)*(r.x-q.x) < -1e-3f) {
                     return "a polygon turns left";
                 }
             }
+        } else if (it->kind == CI_CIRCLE) {
+            b = {it->x0 - it->r1, it->y0 - it->r1, it->x0 + it->r1, it->y0 + it->r1};
         }
         if (!(b.x0>=-e && b.x1>=-e && b.y0>=-e && b.y1>=-e && b.x0<=s->w+e && b.x1<=s->w+e &&
               b.y0<=s->h+e && b.y1<=s->h+e)) {
@@ -127,8 +164,9 @@ static Str dgcheck(Arena *a, ChartScene *s, ChartMeasure *m)
     iz n = 0;  // texts before item i
     for (i32 i = 0; i < s->len; i++) {
         ChartItem *it = s->items + i;
-        b32 msg = it->kind==CI_SEGMENT && it->y0==it->y1 && it->paint.kind==CP_DIM && it->paint.opacity>=1 &&
-                  i+1<s->len && it[1].kind==CI_TEXT && it[1].align==CA_CENTER && it[1].paint.kind==CP_TEXT;
+        b32 msg = !flow && it->kind==CI_SEGMENT && it->y0==it->y1 && it->paint.kind==CP_DIM &&
+                  it->paint.opacity>=1 && i+1<s->len && it[1].kind==CI_TEXT && it[1].align==CA_CENTER &&
+                  it[1].paint.kind==CP_TEXT;
         for (iz k = n; msg && k<texts.len && i+1+k-n<s->len && it[1+k-n].kind==CI_TEXT &&
                        it[1+k-n].paint.kind==CP_TEXT; k++) {
             if (texts[k].x0<dgmin(it->x0, it->x1) || texts[k].x1>dgmax(it->x0, it->x1)) {
@@ -148,7 +186,7 @@ static Str dgcheck(Arena *a, ChartScene *s, ChartMeasure *m)
         ChartItem *it   = s->items + i;
         b32        rect = it->kind == CI_RECT;
         b32        pill = rect && i+1<s->len && it[1].kind==CI_TEXT && it[1].paint.kind==CP_BG;
-        b32        line = it->kind==CI_SEGMENT || it->npts || (rect && it->stroke>0);
+        b32        line = it->kind==CI_SEGMENT || it->npts || ((rect || it->kind==CI_CIRCLE) && it->stroke>0);
         if (pill) {
             DgcBox n = dgctextbox(m, it + 1);
             if (n.x0<it->x0 || n.x1>it->x1 || n.y0<it->y0-e || n.y1>it->y1+e) {
@@ -156,10 +194,19 @@ static Str dgcheck(Arena *a, ChartScene *s, ChartMeasure *m)
             }
         }
         for (iz k = 0; k<texts.len && (pill || line); k++) {
-            DgcBox b = {it->x0, it->y0, it->x1, it->y1};
-            if (pill && dgcover(b, texts[k], e)) {
+            DgcBox b    = {it->x0, it->y0, it->x1, it->y1};
+            DgcBox t    = texts[k];
+            b32    head = flow && (it->npts==3 || (it->kind==CI_SEGMENT && it->x0!=it->x1 &&
+                                                   it->y0!=it->y1));
+            f32    h    = flow && (it->npts || head) ? 0.21f*(t.y1 - t.y0) : 0;
+            t.y0 += h;                // where its letters are
+            t.y1 -= h;
+            f32 over = head ? 8*e + 0.05f*(t.x1 - t.x0) : 0;
+            t.x0 += over;             // one may be over the edge it is at,
+            t.x1 -= over;             //   by more along a flat diamond's
+            if (pill && dgcover(b, t, e)) {
                 return dgcbad(a, "a number over", says[k]);
-            } else if (!pill && dgcthrough(it, texts[k], e)) {
+            } else if (!pill && dgcthrough(it, t, e)) {
                 return dgcbad(a, rect ? Str("an outline through") : Str("a line through"), says[k]);
             }
         }
@@ -191,6 +238,34 @@ static Str dgcblocks(Arena a, Diagram *d, ChartMeasure *m, f32 wrap)
         }
     }
     return {};
+}
+
+// What is wrong with a flowchart laid out for a room so wide, by the rules
+// of its boxes and links (graphcheck.cpp), or else with its links as they
+// are drawn: nothing is left of one's line. Empty if nothing is, or if
+// there is no room to tell.
+static Str dgcboxes(Arena a, Diagram *d, ChartMeasure *m, f32 width)
+{
+    if (!fits(&a, DGF_N*128*(iz)sizeof(f32) + 1024)) {
+        return {};
+    }
+    DgFont f = dgfont(&a, m, 1, 1);
+    DgPlan p = boxplan(&a, &f, d, width);
+    Str    r = p.ok ? grcheck(&a, &p.box.g) : Str{};
+    DgDraw w = {};
+    w.f  = &f;
+    w.k  = 1;
+    w.s  = 1;
+    w.at = 1;
+    for (i32 i = 0; i<d->nlinks && p.ok && !r.len; i++) {
+        BoxLink b = d->links[i];
+        w.n = 0;
+        b.head0 = BXH_NONE;
+        b.head1 = BXH_NONE;
+        boxdrawlink(&w, &b, p.box.g.links + i, p.box.covers, d->ngroups);
+        r = w.n || b.line==BXL_HIDDEN ? r : Str("a link isn't drawn");
+    }
+    return r;
 }
 
 
@@ -369,6 +444,122 @@ static Str dgcrandom(Arena *a, u64 seed)
     }
     for (i32 i = 0; i<depth && seed%5; i++) {
         print(b, "end\n");
+    }
+    return finish(b);
+}
+
+// A valid flowchart: up to 16 boxes of every shape, some in groups, which
+// may be in others, and up to 24 links between boxes and groups, of every
+// kind.
+static Str dgcflow(Arena *a, u64 seed)
+{
+    static Str const heads[]    = {"flowchart TD\n", "flowchart LR\n", "graph BT\n", "graph RL\n"};
+    static Str const dirs[]     = {"TB", "BT", "LR", "RL"};
+    static Str const brackets[] = {
+        "[\"", "\"]", "[\"", "\"]", "[\"", "\"]", "(\"", "\")", "([\"", "\"])", "[[\"", "\"]]",
+        "[(\"", "\")]", "((\"", "\"))", "(((\"", "\")))", "{\"", "\"}", "{\"", "\"}", "{{\"", "\"}}",
+        "[/\"", "\"/]", "[\\\"", "\"\\]", "[/\"", "\"\\]", "[\\\"", "\"/]", ">\"", "\"]",
+        "@{ shape: text, label: \"", "\" }", "@{ shape: fork, label: \"", "\" }",
+        "@{ shape: start, label: \"", "\" }", "@{ shape: stop, label: \"", "\" }",
+    };
+    static Str const arrows[] = {
+        "-->", "-->", "-->", "---", "-.->", "==>", "--->", "---->", "--o", "--x", "<-->", "o--o",
+        "~~~", "-..-", "x==x", "<-.->",
+    };
+    static Str const styles[] = {
+        "fill:#f99", "fill:#dfd,stroke:#090,stroke-width:4px", "stroke-dasharray: 5 5",
+        "fill:#eee,stroke-width:3px,stroke-dasharray: 2",
+    };
+    enum : i32 { BOXES = 16, GROUPS = 6 };
+    DgcGen  gen = {};
+    DgcGen *g   = &gen;
+    Buf    *b   = &g->b;
+    *b     = Buf(a, 1<<12);
+    g->rng = hash({(u8 *)&seed, sizeof(seed)});
+    if (!dgcpick(g, 4)) {
+        print(b, "---\ntitle: ");
+        dgcwords(g, 12);
+        print(b, "\n---\n");
+    }
+    print(b, heads[dgcpick(g, countof(heads))]);
+
+    i32 in[BOXES + GROUPS];  // the group each is in: boxes, then groups
+    i32 n      = 1 + dgcpick(g, BOXES);
+    i32 ngroup = 0;
+    i32 at     = -1;
+    for (i32 i = 0; i < n;) {
+        i32 k = dgcpick(g, 10);
+        if (k==0 && ngroup<GROUPS) {
+            in[BOXES + ngroup] = at;
+            at = ngroup++;
+            print(b, "subgraph g");
+            print(b, (i64)at);
+            print(b, " [\"");
+            dgcwords(g, 1 + dgcpick(g, 9));
+            print(b, "\"]\n");
+            if (!dgcpick(g, 3)) {
+                print(b, "direction ");
+                print(b, dirs[dgcpick(g, 4)]);
+                putbyte(b, '\n');
+            }
+        } else if (k==1 && at>=0) {
+            print(b, "end\n");
+            at = in[BOXES + at];
+        } else if (k > 1) {
+            i32 shape = dgcpick(g, countof(brackets)/2);
+            in[i] = at;
+            dgcname(g, i++);
+            print(b, brackets[2*shape]);
+            dgcwords(g, dgcpick(g, 6) ? 3 : 12);
+            for (i32 line = dgcpick(g, 12) ? 0 : dgcpick(g, 12); line; line--) {
+                print(b, "<br>");
+                dgcwords(g, 2);
+            }
+            print(b, brackets[2*shape+1]);
+            putbyte(b, '\n');
+        }
+    }
+    for (; at >= 0; at = in[BOXES + at]) {
+        print(b, "end\n");
+    }
+
+    i32 links = dgcpick(g, 25);
+    for (i32 i = 0; i < links; i++) {
+        i32 ends[2];
+        for (i32 k = 0; k < 2; k++) {
+            b32 near = k && dgcpick(g, 3);
+            i32 to   = ends[0] + 1 + dgcpick(g, 3);  // mostly forward, not far
+            ends[k] = near && to<n ? to : dgcpick(g, n);
+            ends[k] = ngroup && !dgcpick(g, 6) ? BOXES + dgcpick(g, ngroup) : ends[k];
+        }
+        b32 inside = 0;  // one is in the other
+        for (i32 k = 0; k < 2; k++) {
+            for (i32 up = in[ends[k]]; up >= 0; up = in[BOXES + up]) {
+                inside |= BOXES+up == ends[!k];
+            }
+        }
+        for (i32 k = 0; k<2 && !inside; k++) {
+            putbyte(b, ends[k]<BOXES ? 'p' : 'g');
+            print(b, (i64)(ends[k]%BOXES));
+            if (!k) {
+                putbyte(b, ' ');
+                print(b, arrows[dgcpick(g, countof(arrows))]);
+                if (!dgcpick(g, 3)) {
+                    print(b, "|\"");
+                    dgcwords(g, 6);
+                    print(b, "\"|");
+                }
+            }
+        }
+        putbyte(b, '\n');
+    }
+    for (i32 i = dgcpick(g, 4); i; i--) {
+        b32 group = ngroup && dgcpick(g, 2);
+        print(b, group ? Str("style g") : Str("style p"));
+        print(b, (i64)dgcpick(g, group ? ngroup : n));
+        putbyte(b, ' ');
+        print(b, styles[dgcpick(g, countof(styles))]);
+        putbyte(b, '\n');
     }
     return finish(b);
 }

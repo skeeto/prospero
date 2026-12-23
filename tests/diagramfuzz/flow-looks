@@ -1,0 +1,20 @@
+---
+title: Looks
+---
+flowchart TD
+%%{init: {"theme": "dark"}}%%
+accTitle: A name
+accDescr: What it is
+A:::hot --> B:::cold & C
+subgraph g [Group]
+D
+end
+C --> D
+classDef hot fill:#f96,stroke:#333,stroke-width:4px
+classDef cold,other fill:#bbf,stroke-dasharray: 5 5
+classDef default fill:#eee
+class C,D other
+style g fill:#efe,stroke:#0a0
+linkStyle 0 stroke:#f00,stroke-width:2px
+click A "https://example.com/a;b" "tip"
+%% the end

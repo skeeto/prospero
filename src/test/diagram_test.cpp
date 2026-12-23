@@ -19,11 +19,93 @@ static void dgshowtext(Buf *b, Str s)
     putbyte(b, '"');
 }
 
+static void dgshowlook(Buf *b, BoxLook l)
+{
+    dgshowtint(b, l.tint);
+    print(b, l.heavy ? Str(" heavy") : Str(""));
+    print(b, l.dashed ? Str(" dashed") : Str(""));
+}
+
+static void dgshowend(Buf *b, i32 end)  // of a link: a box, or ~ a group
+{
+    print(b, end<0 ? Str("~") : Str(""));
+    print(b, (i64)(end<0 ? ~end : end));
+}
+
+// Boxes and links as text: the way they go; a line to a group (its title,
+// the one it is in, its own way), a box (its label in the brackets of its
+// shape, the group it is in) and a link, as "0 --> 1" with its heads < x o
+// and > x o. Then how each is to look.
+static void dgshowboxes(Buf *b, Diagram *d)
+{
+    static Str const dirs[]     = {"TB", "BT", "LR", "RL"};
+    static Str const brackets[] = {
+        "[", "]", "(", ")", "([", "])", "[[", "]]", "[(", ")]", "((", "))", "(((", ")))",
+        "{", "}", "{{", "}}", "[/", "/]", "[\\", "\\]", "[/", "\\]", "[\\", "/]", ">", "]",
+        "text ", "", "bar ", "", "dot ", "", "stop ", "",
+    };
+    static Str const lines[] = {"--", "==", "-.-", "~~~"};
+    static Str const tails[] = {"", "<", "x", "o"};
+    static Str const heads[] = {"", ">", "x", "o"};
+    print(b, dirs[d->dir]);
+    putbyte(b, '\n');
+    for (i32 i = 0; i < d->ngroups; i++) {
+        BoxGroup *g = d->groups + i;
+        print(b, "group ");
+        print(b, (i64)i);
+        dgshowtext(b, g->label);
+        if (g->parent >= 0) {
+            print(b, " in ");
+            print(b, (i64)g->parent);
+        }
+        if (g->dir != GD_SAME) {
+            putbyte(b, ' ');
+            print(b, dirs[g->dir]);
+        }
+        dgshowlook(b, g->look);
+        putbyte(b, '\n');
+    }
+    for (i32 i = 0; i < d->nnodes; i++) {
+        BoxNode *n = d->nodes + i;
+        print(b, (i64)i);
+        putbyte(b, ' ');
+        print(b, brackets[2*n->shape]);
+        for (iz k = 0; k < n->label.len; k++) {
+            putbyte(b, n->label[k]=='\n' ? '|' : n->label[k]);
+        }
+        print(b, brackets[2*n->shape+1]);
+        if (n->group >= 0) {
+            print(b, " in ");
+            print(b, (i64)n->group);
+        }
+        dgshowlook(b, n->look);
+        putbyte(b, '\n');
+    }
+    for (i32 i = 0; i < d->nlinks; i++) {
+        BoxLink *l = d->links + i;
+        dgshowend(b, l->from);
+        putbyte(b, ' ');
+        print(b, tails[l->head0]);
+        print(b, lines[l->line]);
+        print(b, heads[l->head1]);
+        if (l->minlen > 1) {
+            putbyte(b, '*');
+            print(b, (i64)l->minlen);
+        }
+        putbyte(b, ' ');
+        dgshowend(b, l->to);
+        if (l->label.len) {
+            dgshowtext(b, l->label);
+        }
+        putbyte(b, '\n');
+    }
+}
+
 // A diagram as text: its title, a line to a participant ("part" or
 // "actor", its label), a box (its first and last participants, title,
 // color) and an event; a message as "0 --> 1", its heads < > ( ) x, then
 // + or -, its number, new, and x for each end destroyed. Lines of a
-// label part at |.
+// label part at |. Or as dgshowboxes has it.
 static Str dgshow(Arena *a, Diagram *d)
 {
     static Str const blocks[] = {"rect", "loop", "alt", "opt", "par", "critical", "break"};
@@ -35,6 +117,9 @@ static Str dgshow(Arena *a, Diagram *d)
         print(&b, "title");
         dgshowtext(&b, d->title);
         putbyte(&b, '\n');
+    }
+    if (d->nnodes) {
+        dgshowboxes(&b, d);
     }
     for (i32 i = 0; i < d->nparts; i++) {
         print(&b, d->parts[i].actor ? Str("actor") : Str("part"));
@@ -341,6 +426,10 @@ static void test_diagramparse(Test *t)
          "0 -> 1 \"$$\\nabla x$$|$$\\nu$$\"\n0 -> 1 \"add \\n\"\n"},
         {"tags", SEQ "A->>B: <b>bold</b> <i>it</i> <span style='x'>s</span> List<T> <id> <b> a<b",
          "part \"A\"\npart \"B\"\n0 -> 1 \"bold it s List<T> <id> <b> a<b\"\n"},
+        {"tags a message is about", SEQ "A->>B: GET <img src=\"logo.png\">\nA->>B: <a href=\"/x\">X</a> <li>1</li>\n"
+                                        "B->>A: <h1>a</h1> <del>b</del>\nnote over A: an <hr> there",
+         "part \"A\"\npart \"B\"\n0 -> 1 \"GET <img src=\"logo.png\">\"\n0 -> 1 \"<a href=\"/x\">X</a> <li>1</li>\"\n"
+         "1 -> 0 \"<h1>a</h1> <del>b</del>\"\nover 0 \"an <hr> there\"\n"},
         {"tags alone", SEQ "A->>B: a</i> b<u>", "part \"A\"\npart \"B\"\n0 -> 1 \"a</i> b<u>\"\n"},
         {"quotes stay in text", SEQ "A->>B: \"quoted\"\nnote over A: \"q\"\nloop \"r\"\nend",
          "part \"A\"\npart \"B\"\n0 -> 1 \"\"quoted\"\"\nover 0 \"\"q\"\"\nloop \"\"r\"\"\nend loop\n"},
@@ -599,12 +688,11 @@ static void test_diagramparse(Test *t)
         {"why empty", "", "why: nothing to draw"},
         {"why blank", "\n %% only a comment\n", "why: nothing to draw"},
         {"why no one", SEQ "title x\nloop y\nend", "why: nothing to draw"},
-        {"why later", "flowchart LR\nA-->B", "why: flowchart isn't drawn here yet"},
-        {"why later too", "stateDiagram-v2\n[*] --> A", "why: stateDiagram-v2 isn't drawn here yet"},
+        {"why later", "stateDiagram-v2\n[*] --> A", "why: stateDiagram-v2 isn't drawn here yet"},
         {"why pie", "pie title Pets", "why: pie isn't drawn here yet"},
         {"why mindmap", "mindmap\nroot", "why: mindmap isn't drawn here yet"},
         {"why never", "gitGraph:\ncommit", "why: gitGraph isn't drawn here"},
-        {"why any case", "GRAPH TD;", "why: graph isn't drawn here yet"},
+        {"why any case", "GITGRAPH LR:", "why: gitGraph isn't drawn here"},
         {"why unknown", "sequence\nA->>B: x", "why: no kind of diagram is called sequence"},
         {"why no word", ": x", "why: no kind of diagram is called : x"},
         {"why unclosed", "---\ntitle: x\nsequenceDiagram", "why: no kind of diagram is called ---"},
@@ -682,6 +770,15 @@ static Str dgmany(Arena *a, Str line, i32 n, Str end = {})
     }
     print(&b, end);
     return finish(&b);
+}
+
+static f32 dgwide(void *, i32, f32 scale, Str s)  // an M is wider than any wrap
+{
+    f32 w = 0;
+    for (iz i = 0; i < s.len; i++) {
+        w += s[i]=='M' ? 600 : 6;
+    }
+    return w*scale;
 }
 
 static void test_diagramlimits(Test *t)
@@ -786,6 +883,39 @@ static void test_diagramlimits(Test *t)
         drawn += r.len > 0;
     }
     expect(t, "diagram small scratches", istr(&a, drawn>4 && drawn<10), "1");
+
+    // The title of a box in 50 pieces, as others are between them, with a
+    // line for each of its bytes in each
+    a = t->perm;
+    b = Buf(&a, 1<<14);
+    print(&b, "sequenceDiagram\n");
+    for (i32 i = 0; i < 100; i++) {
+        print(&b, "participant p");
+        print(&b, (i64)i);
+        print(&b, " as i\n");
+    }
+    print(&b, "box ");
+    for (i32 i = 0; i < 360; i++) {
+        putbyte(&b, 'M');
+    }
+    for (i32 i = 0; i < 100; i += 2) {
+        print(&b, "\nparticipant p");
+        print(&b, (i64)i);
+    }
+    Str      why  = {};
+    Diagram *d    = diagramparse(&a, carve(&a, 1<<20), finish(&b), &why);
+    i32      none = 0;
+    drawn = 0;
+    for (iz n = 1<<16; n < 1<<23; n += n/4) {
+        Arena        p  = a;
+        Arena        s1 = carve(&p, n);
+        ChartMeasure m  = chartfixed();
+        m.width = dgwide;
+        ChartScene r = diagramscene(&p, s1, d, 0, 1, &m);
+        drawn += r.len > 0;
+        none  += !r.len;
+    }
+    expect(t, "diagram small scratches, a title in pieces", istr(&a, drawn>1 && none>4), "1");
 }
 
 static void test_diagramscene(Test *t)
@@ -1356,14 +1486,15 @@ static void test_diagramlayout(Test *t)
 }
 
 // Text wrapped to a width, 6 units a glyph, but words as wide as word
-// kept whole: its lines parted at |, then how wide it is.
-static Str dgwrapped(Arena *a, Str s, f32 width, f32 word)
+// kept whole, and its lines made even: they are parted at |, then how wide
+// it is.
+static Str dgwrapped(Arena *a, Str s, f32 width, f32 word, b32 even = 0)
 {
     ChartMeasure m = chartfixed();
     Arena        t = carve(a, 1<<16);
     DgFont       f = dgfont(&t, &m, 1, 1);
     f.word = word;
-    DgLines      l = dgwrap(&t, &f, s, CHART_SMALL, width);
+    DgLines      l = dgwrap(&t, &f, s, CHART_SMALL, width, even);
     Buf b(a, 256);
     for (i32 i = 0; i < l.n; i++) {
         print(&b, i ? Str("|") : Str(""));
@@ -1450,6 +1581,24 @@ static void test_diagramwrap(Test *t)
         expect(t, concat(&a, "diagram wrap ", cases[i].s),
                dgwrapped(&a, cases[i].s, cases[i].width, cases[i].word), cases[i].want);
     }
+
+    // As even as may be, but in no more lines, and no other word broken
+    static struct { Str s; f32 width; Str want; } const evens[] = {
+        {"aa bb cc dd ee", 72, "aa bb cc|dd ee 48"},
+        {"one\naa bb cc dd ee", 72, "one|aa bb cc|dd ee 48"},
+        {"one two three four five six seven eight nine", 120,
+         "one two three|four five six|seven eight nine 96"},
+        {"aa bb", 72, "aa bb 30"},
+        {"aaaa/bbbb cc", 60, "aaaa/bbbb|cc 54"},
+        {"aaaaaaaaa cc", 60, "aaaaaaaaa|cc 54"},
+        {"abcdefghijklmnop qr", 60, "abcdefghij|klmnop qr 60"},
+        {"", 60, " 0"},
+    };
+    for (iz i = 0; i < countof(evens); i++) {
+        Arena a = t->perm;
+        expect(t, concat(&a, "diagram wrap, even ", evens[i].s),
+               dgwrapped(&a, evens[i].s, evens[i].width, 0, 1), evens[i].want);
+    }
 }
 
 static b32 dgtwiceof(f32 a, f32 b)  // b is
@@ -1497,30 +1646,45 @@ static f32 dghinted(void *, i32 font, f32 scale, Str s)
     return w;
 }
 
-// What must hold of random diagram seed's scenes (diagramcheck.cpp), in
-// little room, in some and in all it wants, with text as wide as its
-// scale says and as fonts have it, and that at twice the zoom each is the
-// same but twice as large.
-static b32 dgrules(Test *t, u64 seed)
+static b32 dgsame(Arena a, ChartScene *x, ChartScene *y)
+{
+    Buf b(&a, 1<<12);
+    Buf c(&a, 1<<12);
+    printscene(&b, x);
+    printscene(&c, y);
+    return finish(&b) == finish(&c);
+}
+
+// What must hold of random diagram seed's scenes (diagramcheck.cpp), a
+// sequence's or a flowchart's, in little room, in some and in all it
+// wants, with text as wide as its scale says and as fonts have it; that
+// at twice the zoom each is the same but twice as large; and that one
+// said to be the same in more room is.
+static b32 dgrules(Test *t, u64 seed, b32 flow)
 {
     static f32 const widths[] = {140, 420, 700, 0};
     Arena        a   = t->perm;
     Arena        s   = carve(&a, 1<<22);
     ChartMeasure m   = chartfixed();
-    Str          src = dgcrandom(&a, seed);
+    Str          src = flow ? dgcflow(&a, seed) : dgcrandom(&a, seed);
     Str          why = {};
     Diagram     *d   = diagramparse(&a, s, src, &why);
     b32          ok  = expect(t, "diagram random parses", why, "");
     for (i32 i = 0; ok && i<countof(widths); i++) {
         Arena      p   = a;
         ChartScene r   = diagramscene(&p, s, d, widths[i], 1, &m);
-        Str        bad = r.why.len ? r.why : dgcheck(&p, &r, &m);
+        Str        bad = r.why.len ? r.why : dgcheck(&p, &r, &m, flow);
         if (!bad.len && widths[i]>0 && r.w>widths[i]+0.5f) {
             bad = "wider than its room";
         } else if (!bad.len && i==3 && !r.any) {
             bad = "not all the room it wants";
         }
-        bad = bad.len ? bad : dgcblocks(p, d, &m, i==3 ? (f32)DG_WRAPMAX : widths[i]/3);
+        bad = bad.len ? bad : flow ? dgcboxes(p, d, &m, widths[i]) :
+              dgcblocks(p, d, &m, i==3 ? (f32)DG_WRAPMAX : widths[i]/3);
+        if (!bad.len && r.any && widths[i]>0) {
+            ChartScene more = diagramscene(&p, s, d, widths[i] + 90, 1, &m);
+            bad = dgsame(p, &r, &more) ? bad : Str("not the same in more room");
+        }
         ChartMeasure m2 = m;
         m2.width = dgwidth2;
         for (i32 k = 0; k < countof(m2.lineh); k++) {
@@ -1534,9 +1698,9 @@ static b32 dgrules(Test *t, u64 seed)
             m3.lineh[k] = m.lineh[k]>12 ? 22 : 20;
         }
         ChartScene r3 = diagramscene(&p, s, d, widths[i], 1, &m3);
-        bad = bad.len ? bad : r3.why.len ? r3.why : dgcheck(&p, &r3, &m3);
+        bad = bad.len ? bad : r3.why.len ? r3.why : dgcheck(&p, &r3, &m3, flow);
         Buf n(&p, 64);
-        print(&n, "diagram random ");
+        print(&n, flow ? Str("flowchart random ") : Str("diagram random "));
         print(&n, (i64)seed);
         print(&n, " at ");
         print(&n, (i64)widths[i]);
@@ -1550,7 +1714,9 @@ static b32 dgrules(Test *t, u64 seed)
 
 static void test_diagramrules(Test *t)
 {
-    for (u64 seed = 0; seed<1000 && dgrules(t, seed); seed++) {}
+    // Fewer flowcharts, whose layouts are slow in a Debug build
+    for (u64 seed = 0; seed<1000 && dgrules(t, seed, 0); seed++) {}
+    for (u64 seed = 0; seed<150 && dgrules(t, seed, 1); seed++) {}
 
     // Text that would be too small to read isn't drawn
     static struct { f32 width; Str want; } const cases[] = {
@@ -1570,6 +1736,6 @@ static void test_diagramrules(Test *t)
             n += r.items[i].text.len > 0;
         }
         expect(t, "diagram small text", istr(&a, n), cases[k].want);
-        expect(t, "diagram small text's place", dgcheck(&a, &r, &m), "");
+        expect(t, "diagram small text's place", dgcheck(&a, &r, &m, 0), "");
     }
 }

@@ -1,0 +1,48 @@
+flowchart TD
+    subgraph Front["Front end"]
+        Lexer["lexer"]
+        Parser["parser"]
+        AST["ast"]
+        Sema["typeck"]
+    end
+
+    subgraph Middle["Middle end"]
+        IR["ir"]
+        Opt["optimizer"]
+    end
+
+    subgraph Back["Back end"]
+        X86["codegen_x86_64"]
+        A64["codegen_arm64"]
+    end
+
+    Driver["linker_driver"]
+
+    subgraph Shared["Shared"]
+        Diag["diagnostics"]
+        SM["source_manager"]
+    end
+
+    Lexer --> Parser
+    Parser --> AST
+    AST --> Sema
+    Sema --> IR
+    IR --> Opt
+    Opt --> X86
+    Opt --> A64
+    X86 --> Driver
+    A64 --> Driver
+
+    Lexer -.-> SM
+    Parser -.-> Diag
+    Sema -.-> Diag
+    Opt -.-> Diag
+    X86 -.-> Diag
+    A64 -.-> Diag
+    Driver -.-> Diag
+    Lexer -.-> SM
+    Parser -.-> SM
+    Diag --> SM
+
+    classDef shared fill:#fff4d6,stroke:#b58900
+    class Diag,SM shared

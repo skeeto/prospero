@@ -509,16 +509,25 @@ the chart drawn again if it changed, so a CSV the agent rewrites shows
 anew.
 
 A code block marked `mermaid` shows as the diagram it describes, drawn
-here in the theme's colors. So far that means sequence diagrams:
-participants and actors, those created or destroyed on the way, every
-arrow, activations, notes, blocks such as `loop` and `alt`, boxes
-around participants, and message numbers. One wider than the column
-wraps its text sooner, and past that is drawn smaller. A color in the
-source keeps its hue, made to suit the theme; fonts, themes and links
-in it are left out. Copy, Source and Diagram (or Show diagram) work as
-a chart's do. Any other kind shows its code under a dim line saying so,
-"Diagram not drawn: flowchart isn't drawn here yet", and source that
-can't be read says where, "Diagram not drawn: line 4: can't read ...".
+here in the theme's colors. So far that means two kinds:
+
+- Flowcharts (`flowchart` or `graph`): boxes of every shape in brackets
+  and the usual ones by name, subgraphs, each running its own way if it
+  likes, every link and its text, and styles. One wider than the column
+  is laid out again to fit: in more rows, with its text wrapped sooner,
+  or turned to run down the page.
+- Sequence diagrams (`sequenceDiagram`): participants and actors, those
+  created or destroyed on the way, every arrow, activations, notes,
+  blocks such as `loop` and `alt`, boxes around participants, and
+  message numbers. One wider than the column wraps its text sooner.
+
+A diagram that still doesn't fit is drawn smaller. A box's color in the
+source keeps its hue, made to suit the theme; the colors of text and of
+links (`linkStyle`), fonts, themes, icons and `click` are left out. Copy,
+Source and Diagram (or Show diagram) work as a chart's do. Any other kind
+shows its code under a dim line saying so, "Diagram not drawn: gitGraph
+isn't drawn here", and source that can't be read says where, "Diagram not
+drawn: line 4: can't read ...".
 
 Math written as TeX draws as a typeset formula, as KaTeX draws it and
 in its fonts: inline between `$` and `$`, or `\(` and `\)`, and on

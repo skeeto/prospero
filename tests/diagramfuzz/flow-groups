@@ -1,0 +1,23 @@
+graph TD
+x --> y
+subgraph one [Title one]
+direction LR
+a --> b
+subgraph two
+b --> c
+end
+end
+subgraph three["A title of more words than fit in one line of its group"]
+d
+end
+subgraph four
+end
+one --> three
+c --> d
+two --> two
+four -->|label| one
+three
+subgraph
+e
+end
+x --> e

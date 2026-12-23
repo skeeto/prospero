@@ -1,0 +1,22 @@
+flowchart TD
+    Start{"What kind of<br/>Python workload?"} -->|"Waiting on network or disk<br/>(many I/O-bound tasks)"| IO{"Many concurrent<br/>connections (hundreds+)?"}
+    Start -->|"CPU-bound<br/>(number crunching)"| CPU{"Can the work<br/>be vectorized or use C extensions?"}
+    Start -->|"Mixed or unclear"| Profile["Profile first<br/>(cProfile, py-spy)"]
+
+    IO -->|"yes, and libraries are async"| Async["asyncio<br/>single thread, event loop"]
+    IO -->|"no, a few dozen tasks"| Threads1["threading / ThreadPoolExecutor"]
+    IO -->|"yes, but blocking libs only"| Threads2["ThreadPoolExecutor<br/>(bounded workers)"]
+
+    CPU -->|"yes (NumPy, Numba, Cython)"| Native["Use the native library<br/>threads often fine (GIL released)"]
+    CPU -->|"no, pure Python"| Shared{"Need to share<br/>large in-memory data?"}
+    Shared -->|"no"| Proc["multiprocessing / ProcessPoolExecutor"]
+    Shared -->|"yes"| ProcShm["ProcessPool + shared_memory<br/>or split data by chunk"]
+
+    Profile --> Start
+
+    Free{"Python 3.13t<br/>free-threaded build?"}
+    CPU -.->|"considering threads"| Free
+    Free -.->|"yes, test thoroughly"| Threads3["threading (true parallel)"]
+
+    Async --> Note1(["Avoid blocking calls<br/>inside coroutines"])
+    Proc --> Note2(["Pickling cost:<br/>keep messages small"])

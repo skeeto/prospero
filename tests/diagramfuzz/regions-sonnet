@@ -1,0 +1,31 @@
+flowchart TB
+    Users((Users)) --> GLB[Global load balancer]
+
+    subgraph R1["Region A (primary)"]
+        I1[Ingress]
+        S1A[Service A]
+        S1B[Service B]
+        S1C[Service C]
+        C1[(Cache)]
+        DB1[(Primary DB)]
+        I1 --> S1A & S1B & S1C
+        S1A & S1B & S1C --> C1
+        S1A & S1B & S1C --> DB1
+    end
+
+    subgraph R2["Region B (secondary)"]
+        I2[Ingress]
+        S2A[Service A]
+        S2B[Service B]
+        S2C[Service C]
+        C2[(Cache)]
+        DB2[(Replica DB)]
+        I2 --> S2A & S2B & S2C
+        S2A & S2B & S2C --> C2
+        S2A & S2B & S2C -->|reads| DB2
+    end
+
+    GLB --> I1
+    GLB --> I2
+    DB1 -.->|async replication| DB2
+    S2A & S2B & S2C -.->|writes| DB1

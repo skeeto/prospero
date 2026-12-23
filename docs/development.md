@@ -422,16 +422,19 @@ standard input.
     $ nice -n 19 afl-fuzz -i tests/chartfuzz -o o \
           -x tests/chartfuzz.dict ./fuzzchart
 
-Diagrams (`src/diagram.cpp`) are fuzzed as `FUZZ_DIAGRAM`: an input is
-Mermaid source. Seeds are in `tests/diagramfuzz/`, a dozen of them
-sequence diagrams that models wrote, with a dictionary,
-`tests/diagramfuzz.dict`. Each is parsed and laid out as a chart's spec
-is, at three widths, and its scene checked as a chart's is. A small
-scene must also pass `src/test/diagramcheck.cpp`, as the unit tests'
-random diagrams do: nothing outside it, no two texts overlapping, no
-line through a text, no message's text wider than its line, and no
-block's side against a lifeline or a bar. Run its campaigns as the
-charts' are.
+Diagrams (`src/diagram.cpp`, and `src/graph.cpp`, which places boxes and
+links) are fuzzed as `FUZZ_DIAGRAM`: an input is Mermaid source. Seeds
+are in `tests/diagramfuzz/`, a score of them diagrams that models wrote,
+with a dictionary, `tests/diagramfuzz.dict`. Each is parsed and laid out
+as a chart's spec is, at three widths, and its scene checked as a
+chart's is. A small scene must also pass `src/test/diagramcheck.cpp`, as
+the unit tests' random diagrams do: nothing outside it, no two texts
+overlapping, no line through a text; in a sequence no message's text
+wider than its line, and no block's side against a lifeline or a bar;
+and a flowchart's layout `src/test/graphcheck.cpp`, as random graphs do:
+no two boxes overlapping, each group around what is in it, and no link
+over a box or a group it doesn't join, or over another's label. Run its
+campaigns as the charts' are.
 
     $ afl-clang-fast++ -std=c++20 -fno-exceptions -fno-rtti -g3 \
           -fsanitize=address,undefined -fsanitize-trap=undefined \

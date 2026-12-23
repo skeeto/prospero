@@ -915,6 +915,7 @@ static Str istr(Arena *a, i64 v)
 #  include "sched.cpp"
 #  include "highlight.cpp"
 #  include "chart.cpp"
+#  include "graph.cpp"
 #  include "diagram.cpp"
 #  include "math.cpp"
 #  include "doc.cpp"
@@ -938,8 +939,11 @@ static Str istr(Arena *a, i64 v)
 #  include "test/sched_test.cpp"
 #  include "test/highlight_test.cpp"
 #  include "test/chart_test.cpp"
+#  include "test/graphcheck.cpp"
 #  include "test/diagramcheck.cpp"
+#  include "test/graph_test.cpp"
 #  include "test/diagram_test.cpp"
+#  include "test/flow_test.cpp"
 #  include "test/math_test.cpp"
 #  include "test/doc_test.cpp"
 #  include "test/layout_test.cpp"
@@ -1078,12 +1082,26 @@ int main()
     test_chartprep(&t);
     test_chartedges(&t);
     test_chartexpr(&t);
+    test_graphsolve(&t);
+    test_graphborder(&t);
+    test_graphplaces(&t);
+    test_graphrules(&t);
+    test_graphgroups(&t);
+    test_graphtangles(&t);
+    test_graphlimits(&t);
     test_diagramparse(&t);
     test_diagramlimits(&t);
     test_diagramscene(&t);
     test_diagramwrap(&t);
     test_diagramlayout(&t);
     test_diagramrules(&t);
+    test_flowparse(&t);
+    test_flowlimits(&t);
+    test_flowlayout(&t);
+    test_flowhubs(&t);
+    test_flowtip(&t);
+    test_flowcuts(&t);
+    test_flowscene(&t);
     test_mathlookup(&t);
     test_mathparse(&t);
     test_mathreasons(&t);

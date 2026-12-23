@@ -65,6 +65,7 @@
 #include "sched.cpp"
 #include "highlight.cpp"
 #include "chart.cpp"   // pure: Vega-Lite specs to scenes (chartui.cpp draws them)
+#include "graph.cpp"   // pure: places boxes and the links between them
 #include "diagram.cpp" // pure: Mermaid's diagrams, to the same scenes
 #include "math.cpp"    // pure: TeX math to scenes (mathui.cpp draws them)
 #include "doc.cpp"
@@ -21644,7 +21645,7 @@ static DriveOp m3ops[] = {
     {OP_CHECK, CHK_CHARTQUIET, 0, 0, 0, ""},
     // Diagrams from mermaid fences (diagram.cpp), by the same code: a
     // sequence, its source copied, and shown and back; above it, a
-    // flowchart, its code under why
+    // flowchart, and one of a kind not drawn, its code under why
     {OP_MOVE, T_TRANSCRIPT, 0, 0, 100, ""},
     {OP_PROMPT, 0, 0, 0, 1500, "Show the diagrams."},
     {OP_WAIT, W_IDLE, 0, 0, 10000, ""},
@@ -21682,7 +21683,8 @@ static DriveOp m3ops[] = {
     {OP_KEYUP, 0, GKEY_ESCAPE, 0, 300, ""},
     {OP_CHECK, CHK_CHARTFOUND, 0, 0, 0, "Signing in"},
     {OP_SHOWUSER, 0, 0, 0, 500, "Show the diagrams"},
-    {OP_CHECK, CHK_CHARTNOTE, 0, 0, 0, "|flowchart isn't drawn here yet"},
+    {OP_CHECK, CHK_CHARTNOTE, 0, 0, 0, "|gitGraph isn't drawn here"},
+    {OP_CHECK, CHK_CHART, 0, 0, 0, "Getting ready|marks 0"},
     {OP_SHOT, 0, 0, 0, 300, "diagram-note"},
     // Math (mathui.cpp): inline in each delimiter, display, beside a
     // price that stays text; two not drawn, each saying why; a

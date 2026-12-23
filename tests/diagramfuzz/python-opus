@@ -1,0 +1,22 @@
+flowchart TD
+    A{Is the workload<br/>CPU-bound or I/O-bound?}
+    A -->|CPU-bound| B{Is the heavy work in a library<br/>that releases the GIL?<br/>e.g. NumPy, hashlib, zlib}
+    A -->|I/O-bound| C{How many concurrent<br/>operations?}
+    A -->|Both| M["asyncio + ProcessPoolExecutor<br/>(run_in_executor)"]
+
+    B -->|Yes| T1["Threads<br/>ThreadPoolExecutor"]
+    B -->|No, pure Python| D{Is data cheap to<br/>pickle between workers?}
+    D -->|Yes| P["Processes<br/>ProcessPoolExecutor"]
+    D -->|No| S["Processes + shared_memory,<br/>native code, or<br/>free-threaded Python"]
+
+    C -->|Hundreds or more| E{Do your libraries<br/>support async?}
+    C -->|A few dozen| T2["Threads<br/>ThreadPoolExecutor"]
+    E -->|Yes| F["asyncio"]
+    E -->|No| G["Threads, or<br/>asyncio.to_thread"]
+
+    classDef thread fill:#dbeafe,stroke:#2563eb,color:#111
+    classDef proc fill:#fde68a,stroke:#b45309,color:#111
+    classDef async fill:#d1fae5,stroke:#059669,color:#111
+    class T1,T2,G thread
+    class P,S proc
+    class F,M async

@@ -1,0 +1,15 @@
+flowchart TD
+    A([Python workload]) --> B{Mostly waiting on I/O<br/>or burning CPU?}
+    B -->|CPU-bound| C{Heavy work in C extensions<br/>that release the GIL?<br/>e.g. NumPy}
+    C -->|Yes| T1[Threads<br/>ThreadPoolExecutor]
+    C -->|No| D{Free-threaded Python 3.13+<br/>and compatible libraries?}
+    D -->|Yes| T2[Threads]
+    D -->|No| P[Processes<br/>ProcessPoolExecutor / multiprocessing]
+    B -->|I/O-bound| E{Async libraries available?<br/>httpx, asyncpg, etc.}
+    E -->|No| T3[Threads]
+    E -->|Yes| F{Thousands of concurrent<br/>connections?}
+    F -->|Yes| AS[asyncio]
+    F -->|No| G{Existing codebase synchronous?}
+    G -->|Yes| T3
+    G -->|No| AS
+    B -->|Both| H[asyncio + ProcessPoolExecutor<br/>via run_in_executor]
