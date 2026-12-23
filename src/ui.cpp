@@ -60,17 +60,14 @@ static void text(Str s)
     ImGui::TextUnformatted(s.cdata, s.cdata+s.len);
 }
 
-// A bullet's text, then a note in gray: on the same line where all of it
-// fits in what the text left of that line, else on a line of its own
-// under the text (#106). ImGui wraps a SameLine text in the width left
-// after the item before it, on every line it takes, and a text that
-// wrapped puts it beside its widest line, at its first line's height:
-// after a long path the note became a column of single letters.
-static void bulletnote(Str s, Str note)
+// A note in gray after the last item, a bullet's text at x: on the same
+// line where all of it fits in what the text left of that line, else on
+// a line of its own under the text (#106). ImGui wraps a SameLine text in
+// the width left after the item before it, on every line it takes, and a
+// text that wrapped puts it beside its widest line, at its first line's
+// height: after a long path the note became a column of single letters.
+static void besidenote(f32 x, Str note)
 {
-    ImGui::Bullet();
-    f32 x = ImGui::GetCursorPosX();
-    text(s);
     if (!note.len) {
         return;
     }
@@ -91,6 +88,15 @@ static void bulletnote(Str s, Str note)
     ImGui::PushStyleColor(ImGuiCol_Text, st.Colors[ImGuiCol_TextDisabled]);
     text(note);
     ImGui::PopStyleColor();
+}
+
+// A bullet's text, then a note (besidenote).
+static void bulletnote(Str s, Str note)
+{
+    ImGui::Bullet();
+    f32 x = ImGui::GetCursorPosX();
+    text(s);
+    besidenote(x, note);
 }
 
 // Tooltips, as ImGui's SetItemTooltip and SetTooltip, but wrapped at
@@ -3471,6 +3477,48 @@ static Str skillwhere(Arena *a, GuiSession *s, View *v, SkillItem *k)
            k->path.len ? infopath(a, s, v, parentdir(parentdir(k->path))) : Str("Elsewhere");
 }
 
+// Show a file of the info's in Files, the popup gone.
+static void infofile(Gui *g, GuiSession *s, Str path)
+{
+    u64 uid = s->host->kind==GH_REMOTE ? s->host->uid : 0;
+    navjump(g);
+    filelinkgo(g, s, uid, path, hostwin(s->host), 0, 0, {});
+    ImGui::CloseCurrentPopup();
+}
+
+// A file's name in the info, a link that shows it in Files (#168).
+// ImGui's TextLink never wraps, as a long path must (#106), nor takes a
+// "##".
+static void infolink(Gui *g, Arena a, GuiSession *s, View *v, Str name, Str path)
+{
+    ImGuiWindow *w    = ImGui::GetCurrentWindow();
+    ImVec2       p    = ImGui::GetCursorScreenPos();
+    f32          wrap = ImGui::CalcWrapWidthForPos(p, w->DC.TextWrapPos);
+    ImVec2       size = ImGui::CalcTextSize(name.cdata, name.cdata+name.len, 0, wrap);
+    if (!name.len) {
+        return;
+    }
+    pushstr(path);
+    b32 click = ImGui::InvisibleButton("##infolink", size, ImGuiButtonFlags_EnableNav);
+    ImGui::PopID();
+    b32    hot = ImGui::IsItemHovered();
+    u32    col = ImGui::GetColorU32(ImGuiCol_TextLink);
+    axrole(g, AX_LINK);
+    axname(g, name);
+    itemnamed(g, concat(&a, "info file ", name));
+    itemtip("%s", cstr0(&a, concat(&a, concat(&a, "Show ", infopath(&a, s, v, path)), " in Files")));
+    w->DrawList->AddText(0, 0, p, col, name.cdata, name.cdata+name.len, wrap);
+    if (hot) {
+        ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+    }
+    if (size.y <= ImGui::GetTextLineHeight()) {
+        w->DrawList->AddLine(v2(p.x, p.y+size.y), v2(p.x+size.x, p.y+size.y), col, g->scale);
+    }
+    if (click) {
+        infofile(g, s, path);
+    }
+}
+
 // The session's details: what it is, where it works, which model and
 // role, and the instruction files the agent was given.
 static void drawinfo(Gui *g, Arena scratch, GuiSession *s, View *v)
@@ -3534,11 +3582,18 @@ static void drawinfo(Gui *g, Arena scratch, GuiSession *s, View *v)
             print(&b, ", imported by ");
             print(&b, infopath(&a, s, v, in->importer));
         }
-        bulletnote(infopath(&a, s, v, in->path), finish(&b));
+        Str shown = infopath(&a, s, v, in->path);
+        ImGui::Bullet();
+        f32 x = ImGui::GetCursorPosX();
+        infolink(g, a, s, v, shown, in->path);
+        besidenote(x, finish(&b));
         agents += endswith(in->path, "AGENTS.md");
     }
     for (iz i = 0; i < v->skipped.len; i++) {
-        ImGui::TextDisabled("Not loaded: %s", cstr0(&a, infopath(&a, s, v, v->skipped[i])));
+        Str shown = infopath(&a, s, v, v->skipped[i]);
+        ImGui::TextDisabled("Not loaded:");
+        ImGui::SameLine();
+        infolink(g, a, s, v, shown, v->skipped[i]);
     }
     if (v->instrtext.len) {
         if (iconbutton(ICON_COPY "##instrcopy")) {
@@ -3608,10 +3663,7 @@ static void drawinfo(Gui *g, Arena scratch, GuiSession *s, View *v)
                 itemnamed(g, concat(&a, "skill ", k->name));
                 itemtip("%s", cstr0(&a, finish(&tip)));
                 if (click) {
-                    u64 uid = s->host->kind==GH_REMOTE ? s->host->uid : 0;
-                    navjump(g);
-                    filelinkgo(g, s, uid, k->path, hostwin(s->host), 0, 0, {});
-                    ImGui::CloseCurrentPopup();
+                    infofile(g, s, k->path);
                 }
             } else if (k->hidden) {
                 ImGui::TextDisabled("%s", cstr0(&a, name));
@@ -3639,7 +3691,14 @@ static void drawinfo(Gui *g, Arena scratch, GuiSession *s, View *v)
         ImGui::TextDisabled("None: memory is for your own sessions in a project, "
                             "while [memory] is on.");
     } else {
-        text(homeshow(&a, s->host, v->memdir));
+        // Its index a link once there is one, and each memory's file
+        Str index = normpath(&a, v->memdir, "MEMORY.md", hostwin(s->host));
+        if (v->mems.len) {
+            Str shown = homeshow(&a, s->host, index);
+            infolink(g, a, s, v, shown, index);
+        } else {
+            text(homeshow(&a, s->host, v->memdir));
+        }
         ImGui::SameLine();
         Str why = s->host->kind==GH_REMOTE
                 ? concat(&a, "The memory is on ", concat(&a, s->host->name,
@@ -3647,8 +3706,7 @@ static void drawinfo(Gui *g, Arena scratch, GuiSession *s, View *v)
                 : !v->mems.len ? Str("Nothing is saved yet") : Str{};
         ImGui::BeginDisabled(why.len != 0);
         if (iconbutton(ICON_FOLDER "##memreveal")) {
-            Str path = join(&a, v->memdir, "MEMORY.md");
-            guishow(g, a, path);
+            guishow(g, a, index);
         }
         ImGui::EndDisabled();
         itemnamed(g, "memory reveal");
@@ -3661,7 +3719,21 @@ static void drawinfo(Gui *g, Arena scratch, GuiSession *s, View *v)
         }
         for (iz i = 0; i < v->mems.len; i++) {
             ViewMem *m = &v->mems[i];
-            bulletnote(m->name, m->desc);
+            b32      in = 1;  // the index is the agent's to write, so
+                              // only a file beside it
+            for (iz k = 0; k < m->name.len; k++) {
+                in &= m->name[k]!='/' && m->name[k]!='\\' && m->name[k]!=':';
+            }
+            if (!in || !m->name.len) {
+                bulletnote(m->name, m->desc);
+                continue;
+            }
+            Str file = concat(&a, m->name, ".md");
+            file = normpath(&a, v->memdir, file, hostwin(s->host));
+            ImGui::Bullet();
+            f32 x = ImGui::GetCursorPosX();
+            infolink(g, a, s, v, m->name, file);
+            besidenote(x, m->desc);
         }
     }
     ImGui::PopTextWrapPos();
