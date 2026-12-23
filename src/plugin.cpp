@@ -378,6 +378,27 @@ struct PlugRec {
     i64 dropped;    // dropped just before it
 };
 
+// A plugin's set of record kinds, a bit for each EV_*.
+struct RecMask {
+    u64 bits[2];
+};
+static_assert(EV_COUNT <= 128);
+
+static void recadd(RecMask *m, i32 ev)
+{
+    m->bits[ev>>6] |= (u64)1 << (ev & 63);
+}
+
+static b32 rechas(RecMask *m, i32 ev)
+{
+    return m->bits[ev>>6]>>(ev & 63) & 1;
+}
+
+static b32 recany(RecMask *m)
+{
+    return (m->bits[0] | m->bits[1]) != 0;
+}
+
 struct Plugin {
     Plugin        *next;
     Plugin        *succ;        // a new module or settings loading to replace it
@@ -407,7 +428,7 @@ struct Plugin {
     b32            hasrecord;   // it exports prospero_on_record
     b32            hassearch;   // and both search codec handlers
     b32            hastool;     // and prospero_tool
-    u64            recmask;     // the records it takes, by EV kind
+    RecMask        recmask;     // the records it takes, by EV kind
     b32            usesfiles;   // it imports fs_*
     b32            usessleep;   // and sleep
     b32            usesnet;     // and http_open
@@ -3571,14 +3592,6 @@ static void plugfail(Plugin *p, Str problem)
 // Release the module, and its instance with it.
 static void plugdrop(Plugin *p);
 
-// A record kind's bit in a plugin's mask of them (recmask).
-static_assert(EV_COUNT-1 <= 64);
-
-static u64 recbit(i32 ev)
-{
-    return (u64)1 << (ev-1);  // EV_NONE has none
-}
-
 // The manifest's tool_calls: the tools judged, or every one without;
 // its records: the kinds of record it takes, or the durable ones
 // without; and the kinds of its searches.
@@ -3590,9 +3603,9 @@ static void plugmanifest(Plugin *p, Arena scratch)
     p->tools     = {};
     p->kinds     = {};
     p->toolnames = {};
-    p->recmask   = 0;
+    p->recmask   = {};
     for (i32 k = 1; k < EV_COUNT; k++) {
-        p->recmask |= evinfo[k].durable ? recbit(k) : 0;
+        if (evinfo[k].durable) recadd(&p->recmask, k);
     }
     iz n = swashm_customcount(p->module);
     for (iz i = 0; i < n; i++) {
@@ -3625,13 +3638,13 @@ static void plugmanifestin(Plugin *p, Arena *perm, Arena scratch, Str text)
         }
         Json *rs = jsonget(d.root, "records");
         if (rs->type == JSON_ARRAY) {
-            p->recmask = 0;
+            p->recmask = {};
             for (Json *r = rs->child; r; r = r->next) {
                 Str name = jsonstr(r);
                 i32 k    = 1;
                 for (; k<EV_COUNT && evinfo[k].name!=name; k++) {}
                 if (k < EV_COUNT) {
-                    p->recmask |= recbit(k);
+                    recadd(&p->recmask, k);
                 } else {
                     pluglogf(p, PLOG_HOST, "its manifest names a record Prospero doesn't "
                                            "have, which it won't get: ", name);
@@ -3823,7 +3836,7 @@ static b32 plugload(Plugin *p, Arena scratch)
     }
 
     plugmanifest(p, scratch);
-    p->recmask = p->hasrecord ? p->recmask : 0;
+    p->recmask = p->hasrecord ? p->recmask : RecMask{};
     p->storebytes = plugsize(p);
     if (p->storebytes < 0) {
         plugfail(p, "its memory or tables start larger than its limits allow "
@@ -3886,9 +3899,9 @@ static void plugfetching(Plugin *p, Arena scratch)
     p->state    = PLUGIN_FETCHING;
     p->problem  = {};
     p->alltools = 1;
-    p->recmask  = 0;
+    p->recmask  = {};
     for (i32 k = 1; k < EV_COUNT; k++) {
-        p->recmask |= evinfo[k].durable ? recbit(k) : 0;
+        if (evinfo[k].durable) recadd(&p->recmask, k);
     }
     if (p->conf.manifest.data) {
         plugmanifestin(p, &p->perm, scratch, p->conf.manifest);
@@ -3896,7 +3909,7 @@ static void plugfetching(Plugin *p, Arena scratch)
     p->hasjudge  = p->conf.judge;
     p->hasrecord = p->conf.observe;
     p->hastool   = p->toolnames.len > 0;  // as offered, until it loads
-    p->recmask   = p->hasrecord ? p->recmask : 0;
+    p->recmask   = p->hasrecord ? p->recmask : RecMask{};
     pluglogf(p, PLOG_HOST, "fetching its module from ", p->conf.from);
 }
 
@@ -4054,7 +4067,7 @@ static void plugdrop(Plugin *p)
     p->hasrecord  = 0;
     p->hassearch  = 0;
     p->hastool    = 0;
-    p->recmask    = 0;
+    p->recmask    = {};
     p->usesfiles  = 0;
     p->usessleep  = 0;
     p->usesnet    = 0;
@@ -4676,7 +4689,7 @@ static void plugforget(Plugin *p, Str who, i64 serial)
 static b32 plugtakesrec(Plugin *p, i32 ev)
 {
     b32 on = p->state==PLUGIN_ON || p->state==PLUGIN_FETCHING;
-    return on && ev>0 && ev<EV_COUNT && (p->recmask & recbit(ev));
+    return on && ev>0 && ev<EV_COUNT && rechas(&p->recmask, ev);
 }
 
 // Whether it begins its next record: there is one, and no successor is
@@ -5796,7 +5809,7 @@ static void putplugin(JsonOut *w, Plugin *p, i64 since)
     }
     putend(w);
     putkey(w, "records");
-    if (p->recmask) {
+    if (recany(&p->recmask)) {
         putobject(w);
         putintkey(w, "delivered", p->recsgot);
         putintkey(w, "failed", p->recsfailed);

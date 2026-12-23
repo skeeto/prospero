@@ -6703,6 +6703,267 @@ def sandbox_network_refused(t):
             h.close()
 
 
+def picktold(t, sid):
+    return [e.get("text", "") for e in logged(t, sid)
+            if e.get("ev") == "notice" and e.get("kind") == "sandbox"]
+
+
+@scenario(conf={"_tools": {"auto_resume": 0}}, bound=90)
+def sandbox_pick(t):
+    """The sandbox picked for a session in the Permissions pane (grant
+    {sandbox}) takes the place of the configuration's and its shell's:
+    off, a command writes outside; on, it does not under mode = off nor
+    in a shell with sandbox = no, and the agent is told each time. It is
+    in the log, for the session opened again. A shell the user then
+    switches to has its section's word instead, but keeps the pick where
+    it says nothing. mode = required refuses off."""
+    sbhost(t)
+    q = shlex.quote
+    out = t.host.join(t.base, "outside")
+    t.host.mkdir(out)
+    prog = "sh" if getattr(t.host, "windows", False) else "bash"
+    base = t.host.read(t.config)
+    made = 0
+
+    def start(mode):
+        t.host.write(t.config, base + "[tools]\nshell = plain\n"
+                     f"[shell plain]\nprogram = {prog}\n[shell other]\nprogram = {prog}\n"
+                     f"[shell open]\nprogram = {prog}\nsandbox = no\n[sandbox]\nmode = {mode}\n")
+        return t.headless()
+
+    def writes(h, sid):
+        """Whether a command writes outside the workspace."""
+        nonlocal made
+        made += 1
+        name = t.host.join(out, f"f{made}")
+        got = shcall(t, h, sid, f"touch {q(name)}; echo rc=$?")["text"]
+        there = t.host.read(name) is not None
+        t.check(there or t.denied in got, f"a write outside: {got!r}")
+        return there
+
+    def pick(h, sid, v):
+        r = h.call("grant", sid=sid, sandbox=v)
+        t.check(r.get("ok") == 1, f"picked {v!r}: {r}")
+
+    def picks(h, sid):
+        return h.call("grants", sid=sid).get("picks", {})
+
+    h = start("auto")
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        t.check(not writes(h, sid), "sandboxed by the configuration")
+        p = picks(h, sid)
+        t.check(p.get("sandbox") == "" and p["default"].get("sandbox") == "on" and
+                p["default"].get("sandbox_by") == "[sandbox] mode = auto" and
+                not p.get("refused", {}).get("off"), f"nothing picked: {p}")
+        pick(h, sid, "off")
+        t.check(writes(h, sid), "off: not sandboxed")
+        n = picktold(t, sid)
+        t.check(len(n) == 1 and "now run without a sandbox" in n[0], f"told: {n}")
+        g = h.call("grants", sid=sid)
+        t.check(g["sandbox"].get("mode") == "off" and g["picks"].get("sandbox") == "off" and
+                g["picks"]["default"].get("sandbox") == "on", f"off, as the pane has it: {g}")
+        r = h.call("shell", sid=sid, shell="other")
+        t.check(r.get("ok") == 1 and writes(h, sid), "kept in a shell that says nothing")
+        r = h.call("grant", sid=sid, sandbox="maybe")
+        t.check(not r.get("ok") and "on, off or empty" in r.get("err", ""), f"no such: {r}")
+    finally:
+        h.close()
+
+    h = start("auto")
+    try:
+        t.check(h.call("open", sid=sid).get("ok") == 1, "opened again")
+        t.check(writes(h, sid) and len(picktold(t, sid)) == 1, "off still, and not told again")
+        t.check(h.call("shell", sid=sid, shell="open").get("ok") == 1, "switched")
+        p = picks(h, sid)
+        t.check(p.get("sandbox") == "" and
+                p["default"].get("sandbox_by") == "[shell open] sandbox = no",
+                f"the shell's word in its place: {p}")
+        t.check(writes(h, sid), "a shell that says no")
+        pick(h, sid, "on")
+        t.check(not writes(h, sid), "on, over that shell")
+        n = picktold(t, sid)
+        t.check("Commands run sandboxed" in n[-1], f"told: {n}")
+        pick(h, sid, "")
+        t.check(writes(h, sid), "as the shell says again")
+        n = picktold(t, sid)
+        t.check("set this shell up to run its commands without" in n[-1], f"told: {n}")
+    finally:
+        h.close()
+
+    h = start("off")
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        t.check(writes(h, sid), "mode = off")
+        pick(h, sid, "on")
+        t.check(not writes(h, sid), "on, over mode = off")
+        # And told as things are now, not as they were when it began
+        pick(h, sid, "")
+        t.host.write(t.config, t.host.read(t.config).replace("mode = off", "mode = auto"))
+        h.call("config.get")
+        for shell, there in (("open", True), ("plain", False)):
+            t.check(h.call("shell", sid=sid, shell=shell).get("ok") == 1, "switched")
+            t.check(writes(h, sid) == there, f"in {shell}, the mode auto since")
+        n = [e.get("text", "") for e in logged(t, sid)
+             if e.get("ev") == "notice" and e.get("kind") == "shell"]
+        t.check("without the sandbox" in n[0] and "run sandboxed again" in n[-1], f"told: {n}")
+    finally:
+        h.close()
+
+    h = start("required")
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        r = h.call("grant", sid=sid, sandbox="off")
+        t.check(not r.get("ok") and "mode = required" in r.get("err", ""), f"refused: {r}")
+        t.check("mode = required" in picks(h, sid).get("refused", {}).get("off", ""),
+                "and the pane says so")
+        t.check(not writes(h, sid), "sandboxed")
+    finally:
+        h.close()
+
+
+@scenario(conf={"_tools": {"auto_resume": 0}}, bound=90)
+def sandbox_pick_network(t):
+    """The network picked for a session in the Permissions pane (grant
+    {network}): it takes the place of its shell's, wider or narrower, and
+    is what the agent's other shells have that say nothing, while one
+    that says less still has less. A shell the user then switches to has
+    its own section's. A limit and no sandbox cannot be picked together."""
+    if sbhost(t) == "landlock":
+        raise Skip("Landlock cannot hold it: sandbox_network_refused")
+    prog = "sh" if getattr(t.host, "windows", False) else "bash"
+    srv, con, port = netserver(t)
+    base = t.host.read(t.config)
+    h = None
+
+    def net(sid, **kw):
+        return "loop-ok" in shcall(t, h, sid, dict(kw, command=con))["text"]
+
+    def pick(sid, v):
+        r = h.call("grant", sid=sid, network=v)
+        t.check(r.get("ok") == 1, f"picked {v!r}: {r}")
+
+    try:
+        t.host.write(t.config, base + "[tools]\nshell = offline\nshells = plain offline\n"
+                     f"[shell plain]\nprogram = {prog}\n"
+                     f"[shell offline]\nprogram = {prog}\nnetwork = none\n"
+                     "[sandbox]\nmode = auto\nnetwork = none\n")
+        h = t.headless()
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        t.check(not net(sid), "none, by its shell")
+        g = h.call("grants", sid=sid)
+        t.check(g["picks"]["default"].get("network") == "none" and
+                "[shell offline]" in g["picks"]["default"].get("network_by", ""),
+                f"by what: {g['picks']}")
+        r = h.call("grant", sid=sid, sandbox="off")
+        t.check(not r.get("ok") and "set the network to full first" in r.get("err", ""),
+                f"off refused while it is limited: {r}")
+
+        pick(sid, "full")
+        t.check(net(sid), "full, over its shell")
+        t.check(net(sid, shell="plain"), "and in a shell that says nothing")
+        n = picktold(t, sid)
+        t.check(len(n) == 1 and "They have the network again" in n[0], f"told: {n}")
+        t.check(h.call("shell", sid=sid, shell="offline").get("ok") == 1, "switched to it anew")
+        t.check(not net(sid), "its section's in place of the pick")
+
+        pick(sid, "full")
+        t.check(h.call("shell", sid=sid, shell="plain").get("ok") == 1, "switched")
+        t.check(net(sid), "kept in a shell that says nothing")
+        t.check(not net(sid, shell="offline"), "a shell the agent picks has less still")
+        r = h.call("grant", sid=sid, sandbox="off")
+        t.check(r.get("ok") == 1 and net(sid), f"off, with the whole network: {r}")
+        r = h.call("grant", sid=sid, network="none")
+        t.check(not r.get("ok") and "Permissions pane turns it off" in r.get("err", ""),
+                f"none refused while it is off: {r}")
+        t.check(h.call("shell", sid=sid, shell="offline").get("ok") == 1, "switched")
+        got = shcall(t, h, sid, con)["text"]
+        t.check("loop-ok" not in got and "cannot run" not in got,
+                f"a limited shell brings the sandbox back: {got!r}")
+
+        # Narrower than the shell, and in a fork at an earlier turn too
+        t.check(h.call("shell", sid=sid, shell="plain").get("ok") == 1, "switched")
+        pick(sid, "none")
+        t.host.write(t.config, t.host.read(t.config).replace("mode = auto\nnetwork = none",
+                                                             "mode = auto"))
+        h.call("config.get")
+        t.check(not net(sid), "none picked, where nothing else says so")
+        why = h.call("grants", sid=sid).get("netwhy", "")
+        t.check(why == "network = none in the Permissions pane", f"why: {why!r}")
+        r = h.call("fork", sid=sid, turn=1)
+        t.check(r.get("ok") == 1, f"fork: {r}")
+        t.check(h.call("open", sid=r["sid"]).get("ok") == 1, "the fork opened")
+        g = h.call("grants", sid=r["sid"])
+        t.check(g.get("network") == "none", f"a fork of an earlier turn: {g.get('network')}")
+    finally:
+        srv.close()
+        if h:
+            h.close()
+
+
+@scenario(conf={"_tools": {"auto_resume": 0}}, bound=60)
+def sandbox_pick_sub(t):
+    """A subagent, begun before too, follows what is picked for its
+    parent, and may be given less, never more: neither the network nor
+    the sandbox off. So too opened alone, by its parent's log."""
+    if sbhost(t) == "landlock":
+        raise Skip("Landlock cannot hold it: sandbox_network_refused")
+    if not isinstance(t.host, LocalHost) or getattr(t.host, "windows", False):
+        raise Skip("the same in every engine: run on POSIX")
+    base = t.host.read(t.config)
+    t.host.write(t.config, base + "[tools]\nshell = bash\n[sandbox]\nmode = auto\n")
+
+    def state(sid):
+        g = h.call("grants", sid=sid)
+        return g["sandbox"].get("mode"), g.get("network")
+
+    def pick(sid, **kw):
+        return h.call("grant", sid=sid, **kw)
+
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        grand = {"description": "Deep", "model": t.model2, "prompt": "Say ok."}
+        task = {"description": "Ask", "model": t.model2, "prompt": do(("task", grand))}
+        h.send("prompt", sid=sid, text=do(("task", task)))
+        ended(h, sid, 1)
+        kid  = [e["sid"] for e in h.all("session") if e.get("parent") == sid][0]
+        deep = [e["sid"] for e in h.all("session") if e.get("parent") == kid][0]
+        for s in (kid, deep):
+            t.check(h.call("open", sid=s).get("ok") == 1, "opened")
+
+        r = pick(kid, sandbox="off")
+        t.check(not r.get("ok") and "works for runs its commands sandboxed" in r.get("err", ""),
+                f"a subagent's, off: {r}")
+        t.check(pick(sid, sandbox="off").get("ok") == 1, "the parent's, off")
+        t.check([state(s) for s in (sid, kid, deep)] == [("off", "full")] * 3,
+                f"which they follow: {[state(s) for s in (sid, kid, deep)]}")
+        by = h.call("grants", sid=deep)["picks"]["default"].get("sandbox_by")
+        t.check(by == "the session this one works for", f"by what: {by!r}")
+        t.check(pick(kid, sandbox="on").get("ok") == 1, "one of them, on")
+        t.check([state(s)[0] for s in (sid, kid, deep)] == ["off", "auto", "auto"],
+                "and those below it")
+        t.check(pick(kid, sandbox="off").get("ok") == 1 and state(kid)[0] == "off", "off again")
+        t.check(pick(sid, sandbox="").get("ok") == 1, "the parent's as configured")
+        t.check([state(s)[0] for s in (sid, kid, deep)] == ["auto"] * 3,
+                f"no longer off where its parent is not: {[state(s) for s in (sid, kid, deep)]}")
+
+        t.check(pick(sid, network="none").get("ok") == 1, "the parent's network")
+        t.check([state(s)[1] for s in (sid, kid, deep)] == ["none"] * 3, "none for each")
+        r = pick(deep, network="full")
+        t.check(not r.get("ok") and "more than allowed by network = none in the Permissions pane "
+                "of a session this one works for" in r.get("err", ""), f"a subagent's: {r}")
+    finally:
+        h.close()
+
+    h = t.headless()
+    try:
+        t.check(h.call("open", sid=deep).get("ok") == 1, "opened alone")
+        t.check(state(deep) == ("auto", "none"), f"by its parents' logs: {state(deep)}")
+    finally:
+        h.close()
+
+
 @scenario(conf={"_tools": {"auto_resume": 0}, "_sandbox": {"mode": "required"}}, bound=60)
 def sandbox_required(t):
     """mode = required with no sandbox (as on Windows) refuses every
@@ -8167,7 +8428,8 @@ def hello_caps(t):
                  "mcp", "mcp.auth", "task.remote", "task.host", "memory", "shell",
                  "git", "answer.trust", "trash", "cut", "endpoint.auth",
                  "endpoint.copilot", "term", "ask.hold", "fs", "pause", "skill.fetch",
-                 "term.edit", "term.run", "grants", "effort", "new.group"} <= set(caps)
+                 "term.edit", "term.run", "grants", "effort", "new.group",
+                 "grants.sandbox"} <= set(caps)
                 and "host" not in caps,
                 f"caps: {caps}")
         want = 0 if isinstance(t.host, XpHost) else 1  # ConPTY, from 10 1809

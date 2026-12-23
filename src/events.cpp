@@ -60,6 +60,7 @@ enum : i32 {
     EV_USAGE,       // a billed request's usage, which no other record carries
     EV_TOOLS,       // tools that joined mid-conversation, after the prefix's
     EV_SHELLNET,    // what the sections that hold its shell's network say now
+    EV_SANDBOX,     // its sandbox and network, picked in the Permissions pane
     // Transient: sent, never logged
     EV_DELTA,
     EV_PROGRESS,
@@ -136,6 +137,7 @@ static EvInfo evinfo[] = {
     {"usage",      1, 0},
     {"tools",      1, 0},
     {"shell.net",  1, 1},  // lost, it would leave the network open
+    {"sandbox",    1, 1},  // likewise
     {"delta",      0, 0},
     {"progress",   0, 0},
     {"tool.out",   0, 0},
@@ -459,6 +461,11 @@ static Str capnames[] = {
                        // compaction a plugin asked for (prospero_compact),
                        // or, without a model, whose summary it gave, with
                        // kept the user's messages before cutseq that stay
+    "grants.sandbox",  // grant {sid, sandbox} or {sid, network}: how the
+                       // session's commands run, picked in the Permissions
+                       // pane, "" for the configuration's; the sandbox
+                       // record and a shell record's picked say it, and
+                       // grants' picks, with what each choice left would do
 };
 
 static Str evname(i32 ev)
@@ -1375,9 +1382,11 @@ static b32 cutdrops(i32 ev, Json *root)
 // their end. What the settings that hold its shell's network said since
 // the cut holds the fork too (shell.net), but not one into another folder
 // of a session in its default shell, which starts in the default of now
-// (movedrops). It is pure, so that an import can make use of it too: an import (logimport) is a copy of the whole
-// log, whose session record says imported_from instead, and whose title
-// is "TITLE (imported)".
+// (movedrops). What was picked of its sandbox and network in the
+// Permissions pane since the cut holds the fork too (copypicks). It is
+// pure, so that an import can make use of it too: an import (logimport)
+// is a copy of the whole log, whose session record says imported_from
+// instead, and whose title is "TITLE (imported)".
 //
 // A side chat (COPY_SIDE) is a fork of the whole log while the original
 // may be at work: its session record says side_of too, and the copy
@@ -1719,6 +1728,37 @@ static Str copynets(Arena *a, Slice<Str> lines, iz beg)
         putstrkey(&w, "was", was[i]);
         putend(&w);
     }
+    putend(&w);
+    return finish(&b);
+}
+
+// A session's sandbox and network as last picked in the Permissions pane
+// in a log's lines from beg on, for a copy cut there: a sandbox record's
+// picked, else null. One not picked then stays as it was at the cut, so
+// that a limit is not lost with the shell that took its place since.
+static Str copypicks(Arena *a, Slice<Str> lines, iz beg)
+{
+    Str box[2] = {};  // as it was at the cut, then as last picked since
+    Str net[2] = {};
+    for (iz i = 0; i < lines.len; i++) {
+        Str ev = lineev(lines[i]);
+        if (ev!="shell" && ev!="sandbox") {
+            continue;
+        }
+        Json *p = jsonget(evparse(a, lines[i]).root, "picked");
+        if (p->type == JSON_OBJECT) {
+            box[i>=beg] = jsonstr(jsonget(p, "sandbox"));
+            net[i>=beg] = jsonstr(jsonget(p, "network"));
+        }
+    }
+    if (!box[1].len && !net[1].len) {
+        return {};
+    }
+    Buf     b(a, 128);
+    JsonOut w = {&b};
+    putobject(&w);
+    putstrkey(&w, "sandbox", box[1].len ? box[1] : box[0]);
+    putstrkey(&w, "network", net[1].len ? net[1] : net[0]);
     putend(&w);
     return finish(&b);
 }
@@ -2152,6 +2192,15 @@ static LogCopy logcopy(Arena *a, Arena scratch, Slice<Str> lines, Str from,
         EvOut w = evbegin(&b, to, ++last, now, EV_SHELLNET);
         putkey(&w.json, "nets");
         putraw(&w.json, nets);
+        print(&out, evend(&w));
+    }
+    Str picks = copypicks(&scratch, lines, end);
+    if (picks.len) {
+        Buf   b(&scratch, 256 + picks.len);
+        EvOut w = evbegin(&b, to, ++last, now, EV_SANDBOX);
+        putkey(&w.json, "picked");
+        putraw(&w.json, picks);
+        putstrkey(&w.json, "by", "fork");
         print(&out, evend(&w));
     }
     if (bypass && !imported) {

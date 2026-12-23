@@ -2298,10 +2298,10 @@ static b32 iconbutton(char const *label, b32 on = 0)
 // with a bright one while on, and still filled under the mouse, so its
 // state shows in either theme, hovered or not. Off, the mouse brings a
 // row's faint fill, not a button's, which would look on.
-static b32 togglebutton(Gui *g, char const *label, b32 on)
+static b32 togglebutton(Gui *g, char const *label, b32 on, b32 amber = 0)
 {
     Palette *p = g->pal;
-    ImGui::PushStyleColor(ImGuiCol_Text, on ? p->paneltext : p->paneldim);
+    ImGui::PushStyleColor(ImGuiCol_Text, amber ? p->amber : on ? p->paneltext : p->paneldim);
     ImGui::PushStyleColor(ImGuiCol_Button, on ? p->btnon : 0);
     ImGui::PushStyleColor(ImGuiCol_ButtonHovered, on ? p->btnonhover : p->rowhover);
     ImGui::PushStyleColor(ImGuiCol_ButtonActive, on ? p->btnonhover : p->rowpress);
@@ -4617,7 +4617,8 @@ static void drawsessbar(Gui *g)
     Str  why  = hostwhy(g, s, "grants");
     b32  open = g->panes[PANE_PERMISSIONS];
     ImGui::BeginDisabled(why.len > 0);
-    b32 click = togglebutton(g, ICON_SHIELD "##perms", open);
+    b32 unboxed = v->boxpick == "off";
+    b32 click   = togglebutton(g, ICON_SHIELD "##perms", open, unboxed);
     ImGui::EndDisabled();
     itemrect(g, RECT_PERMSBTN);
     itemnamed(g, "permissions");
@@ -4625,7 +4626,8 @@ static void drawsessbar(Gui *g)
         whytip(why);
     } else {
         itemtip("Permissions: what the agent may reach without asking, in this "
-                "session and its subagents");
+                "session and its subagents%s",
+                unboxed ? "\n\nThe sandbox is turned off here" : "");
     }
     if (click) {
         if (!open) {
@@ -16063,6 +16065,51 @@ static b32 permcheck(Gui *g, char const *label, b32 on, Str name)
     return r;
 }
 
+// One of the pane's two choices of how commands run, key sandbox or
+// network: as the configuration and the shell say (dflt, by by), or one
+// of names in their place, each with what it does, and disabled where it
+// may not be picked, saying why.
+static void permpick(Gui *g, GuiSession *s, Arena a, Str label, Str key, Str now,
+                     Str dflt, Str by, Slice<Str> names, Str const *tips, Str *why)
+{
+    Str own   = concat(&a, concat(&a, "Default (", dflt), ")");
+    Str shown = now.len ? now : own;
+    ImGui::AlignTextToFramePadding();
+    text(label);
+    ImGui::SameLine(ImGui::CalcTextSize("Network").x + 2*ImGui::GetStyle().ItemSpacing.x);
+    ImGui::SetNextItemWidth(-1);
+    ImGui::PushID(cstr0(&a, key));
+    axnextname(g, label);
+    if (ImGui::BeginCombo("##pick", cstr0(&a, shown))) {
+        if (ImGui::Selectable(cstr0(&a, own), !now.len) && now.len) {
+            guigrantpick(g, s, key, {});
+        }
+        axselected(g, !now.len);
+        itemnamed(g, concat(&a, concat(&a, "perm ", key), " default"));
+        Str tip = by.len ? concat(&a, "As the configuration and the session's shell say: ", by)
+                         : Str("As the configuration and the session's shell say");
+        itemtip("%s", cstr0(&a, tip));
+        for (iz i = 0; i < names.len; i++) {
+            b32 is = now == names[i];
+            ImGui::BeginDisabled(why[i].len && !is);
+            if (ImGui::Selectable(cstr0(&a, names[i]), is) && !is) {
+                guigrantpick(g, s, key, names[i]);
+            }
+            ImGui::EndDisabled();
+            axselected(g, is);
+            itemnamed(g, concat(&a, concat(&a, concat(&a, "perm ", key), " "), names[i]));
+            if (why[i].len) {
+                whytip(concat(&a, "Not here: ", why[i]));
+            } else {
+                itemtip("%s", cstr0(&a, tips[i]));
+            }
+        }
+        ImGui::EndCombo();
+    }
+    itemnamed(g, concat(&a, "perm ", key));
+    ImGui::PopID();
+}
+
 // The Permissions pane: what the agent of the session shown may reach
 // without asking, in it and its subagents, each a toggle (onperms).
 // The paths' rows set read, write or deny; the other kinds' grant or
@@ -16178,6 +16225,10 @@ static void drawperms(Gui *g)
                                     "and this system has no sandbox (", p->sbwhy), ")."));
     } else if (p->sbmode == "auto") {
         amber(concat(&a, concat(&a, "Commands are not sandboxed: ", p->sbwhy), "."));
+    } else if (p->sbmode.len && p->box=="off") {
+        amber("Commands are not sandboxed, as picked below.");
+    } else if (p->sbmode.len && p->picks && p->boxby.len) {
+        ImGui::TextDisabled("Commands are not sandboxed (%s).", cstr0(&a, p->boxby));
     } else if (p->sbmode.len) {
         ImGui::TextDisabled("Commands are not sandboxed ([sandbox] mode = off).");
     }
@@ -16215,6 +16266,29 @@ static void drawperms(Gui *g)
     }
     ImGui::PopTextWrapPos();
     ImGui::BeginDisabled(busy || ro);
+
+    // How commands run, over what the configuration and the shell say
+    if (p->picks) {
+        static Str const boxtips[] = {
+            "Commands run in the system's sandbox, whatever the configuration and the "
+            "session's shell say",
+            "Commands run without the sandbox, with all that you may do, until you "
+            "change it back or switch to a shell that says otherwise",
+        };
+        static Str const nettips[] = {
+            "The whole network",
+            "The internet and your local network, but no servers on this computer",
+            "This computer's own servers, and nothing beyond it",
+            "No network",
+        };
+        Str boxes[] = {"on", "off"};
+        Str nets[]  = {"full", "external", "localhost", "none"};
+        ImGui::SeparatorText("Commands");
+        permpick(g, s, a, "Sandbox", "sandbox", p->box, p->boxdef, p->boxby,
+                 {boxes, 2, 2}, boxtips, p->boxno);
+        permpick(g, s, a, "Network", "network", p->netpick, p->netdef, p->netby,
+                 {nets, 4, 4}, nettips, p->netno);
+    }
 
     // Paths: the workspace, fixed, then each grant and deny
     ImGui::SeparatorText("Folders and files");

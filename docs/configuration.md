@@ -545,6 +545,18 @@ set once it is confined. Each command starts in the working
 directory. A shell's startup files that write outside the workspace
 fail with every command (a login profile, fish's `fish_variables`).
 
+The Permissions pane sets both for one session, over its shell's section
+and `[sandbox]`: Sandbox on (`auto`, where `mode` is `off` or the shell
+says `sandbox = no`) or off (but not under `required`), and Network, each
+in the session's log (a `sandbox` record). The user's latest word counts:
+switching to a shell whose section sets `sandbox` or `network` drops the
+pane's choice of it, and one with a limited `network` drops a sandbox
+turned off. A shell that sets neither keeps the choices, and the agent's
+other shells that set no `network` get the pane's, while theirs still adds
+its limit. Subagents take their parent's choices, and may be given less in
+their own pane, never more. An engine before 0.27.0 that opens the session
+ignores them.
+
 `network` says what commands may reach, in every mode: `full`, the
 default; `external`, all but this computer's own servers; `localhost`,
 those alone, with no internet and no names; or `none`, neither. Each is

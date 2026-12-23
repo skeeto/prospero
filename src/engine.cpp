@@ -508,12 +508,29 @@ struct TaskRun {
 
 // A session parked while idle (park): what its log does not hold, for
 // its revival.
+// What the user picked in the Permissions pane of how a session's
+// commands run, in place of what the configuration and the session's
+// shell say (boxpick, netpick).
+enum : i32 {
+    BOX_DEFAULT,  // not picked
+    BOX_ON,
+    BOX_OFF,
+};
+
+struct SbPick {
+    i32 box;  // BOX_*
+    i32 net;  // 1 + SBNET_*, 0 if not picked
+};
+
+static Str const boxnames[] = {"", "on", "off"};
+
 // An ancestor of a subagent, and the shell its log leaves it in, for when
 // it is not in memory to ask, or is another process's (upfresh).
 struct UpShell {
     Str   sid;
     Str   psid;     // its own parent here, or null
     Shell sh;
+    SbPick pick;    // and what was picked of its sandbox
     b32   pre;      // it is the prefix's, which a shell record replaces
     i64   off;      // the log is read up to here
     b32   unknown;  // it could not be read
@@ -971,6 +988,7 @@ struct Session {
     b32          shellset;   // a shell record replayed (loadsession), or
                              // made since (cmdshell)
     b32          shelluser;  // the user switched it, untold
+    SbPick       pick;       // its sandbox, picked in the Permissions pane
     Str          shnote;     // what the call's result says of it
     Guard        guard;
     EventLog     log;
@@ -6081,6 +6099,8 @@ static void setmode(Session *s, Arena scratch, i32 mode, Str by)
 
 // Queue the notice of the shell, unless the agent knows it as it is: a
 // notice of it queued before goes, as the shell changed since.
+static ToolEnv sandboxenv(Session *);
+
 static void shellheed(Session *s, Arena scratch)
 {
     iz n = 0;
@@ -6091,10 +6111,11 @@ static void shellheed(Session *s, Arena scratch)
     }
     s->notices.len = n;
     if (s->shellheard.path.len && !sameshell(&s->te.shell, &s->shellheard)) {
+        ToolEnv te = sandboxenv(s);  // the prefix's may be of another time
         Str text = shellnotice(&scratch, &s->te.shell, &s->shellpre,
-                               &s->shellmiss, s->shelluser, s->te.shells, &s->te);
-        if (s->te.sandbox && sameshell(&s->te.shell, &s->shellpre) &&
-            shellboxable(&s->te, &s->te.shell) && !shellboxable(&s->te, &s->shellheard)) {
+                               &s->shellmiss, s->shelluser, s->te.shells, &te);
+        if (te.sandbox && sameshell(&s->te.shell, &s->shellpre) &&
+            shellboxable(&te, &te.shell) && !shellboxable(&te, &s->shellheard)) {
             // Back from one that ran unsandboxed, as the agent was told
             text = concat(&scratch, text, " Its commands run sandboxed again, as the "
                                           "shell tool says.");
@@ -8195,13 +8216,15 @@ enum : i32 {
 };
 
 static i32           sandboxmode(Engine *, Session * = 0, Str *from = 0);
+static i32           sandboxconf(Engine *, Session *, Str *from = 0);
 static SandboxProbe *sandboxprobe(Engine *);
-static Str           shellboxless(Engine *, i32 backend, Shell *);
+static Str           shellboxless(Engine *, Session *, i32 backend, Shell *);
 static i32           sandboxbackend(Engine *, Session *);
 static Str           sbfromnote(Arena *, Str from, Str key = "mode");
 static i32           shellnet(Engine *, Session *, Shell *);
 static i32           shellnetown(Engine *, Session *, Shell *);
 static b32           shellsaysoff(Engine *, Shell *);
+static b32           shellsoff(Engine *, Session *, Shell *);
 static Str           shellnobox(Engine *, Session *, Arena *, Shell *);
 static Str           shellunheld(Engine *, Session *, Arena *, Shell *);
 static Str           shellnetsay(Engine *, Session *, Arena *, Shell *);
@@ -8235,7 +8258,7 @@ static Str shellunboxed(Session *s, Arena *a, Shell *sh)
     }
     SandboxProbe *p   = sandboxprobe(e);
     Str           why = p->why;
-    Str           off = shellboxless(e, p->backend, sh);
+    Str           off = shellboxless(e, s, p->backend, sh);
     if (p->backend!=SANDBOX_OFF && sh->kind!=SHELL_BUILTIN && sh->path.len &&
                s->e->te.self.len && !off.len) {
         return {};
@@ -8337,7 +8360,7 @@ static i32 sbrankof(Str m)
 // connected now offer, and for session s's commands, the one that relayed
 // its latest model call too (relaychoose), connected or not. from gets
 // the computer a relayed mode other than off comes from, else null.
-static i32 sandboxmode(Engine *e, Session *s, Str *from)
+static i32 sandboxconf(Engine *e, Session *s, Str *from)
 {
     if (from) {
         *from = {};
@@ -8356,6 +8379,69 @@ static i32 sandboxmode(Engine *e, Session *s, Str *from)
         *from = machine;
     }
     return sbmodes[r];
+}
+
+// Session s (at -1), or its ancestor s->ups[i], for what the user said of
+// how its commands run: as it is now if it is in memory and not another
+// process's, else by its log as upfresh read it.
+struct UpLevel {
+    Session *s;
+    Shell   *sh;
+    SbPick   pick;
+    b32      set;  // the user switched to that shell, not begun in it
+};
+
+static UpLevel uplevel(Engine *e, Session *s, iz i)
+{
+    if (i < 0) {
+        return {s, &s->te.shell, s->pick, s->shellset};
+    }
+    UpShell *u = &s->ups[i];
+    Session *p = findsession(e, u->sid);
+    if (p && !p->readonly) {
+        return {p, &p->te.shell, p->pick, p->shellset};
+    }
+    return {s, &u->sh, u->pick, u->sh.path.len && !u->pre};
+}
+
+// Whether a shell is the session's own, which what is picked for the
+// session is for: one of a record or a list by its name.
+static b32 ownshell(Session *s, Shell *sh)
+{
+    return s && (sh==&s->te.shell || sh->name==s->te.shell.name);
+}
+
+// The sandbox picked for session s's commands (BOX_*): its own pick, else
+// the nearest ancestor's. A subagent's is never off where its parent's
+// commands run sandboxed, whichever came first. conf is the mode without
+// it (sandboxconf).
+static i32 boxpick(Engine *e, Session *s, i32 conf)
+{
+    i32 r   = BOX_DEFAULT;
+    b32 out = 1;  // the parent's run unsandboxed
+    for (iz i = s ? s->ups.len-1 : -2; i >= -1; i--) {
+        UpLevel l    = uplevel(e, s, i);
+        i32     pick = l.pick.box==BOX_OFF && !out ? (i32)BOX_DEFAULT : l.pick.box;
+        r   = pick ? pick : r;
+        out = r==BOX_OFF ||
+              (r==BOX_DEFAULT && (conf==SBMODE_OFF || shellsaysoff(e, l.sh)));
+    }
+    return r;
+}
+
+// The mode that session s's commands get: [sandbox] mode (sandboxconf),
+// or as picked in the Permissions pane, where off gives way to required,
+// and on is auto where the configuration says off.
+static i32 sandboxmode(Engine *e, Session *s, Str *from)
+{
+    i32 r    = sandboxconf(e, s, from);
+    i32 pick = boxpick(e, s, r);
+    i32 now  = pick==BOX_OFF && r==SBMODE_AUTO ? (i32)SBMODE_OFF  :
+               pick==BOX_ON && r==SBMODE_OFF   ? (i32)SBMODE_AUTO : r;
+    if (from && now!=r) {
+        *from = {};
+    }
+    return now;
 }
 
 // [sandbox] network (SBNET_*), found as the mode is: this engine's own
@@ -8391,6 +8477,8 @@ struct NetSays {
     i32      net;
     b32      gone;  // its section is no longer there (NetHold)
     Str      lost;  // or an ancestor, by its id, whose log cannot be read
+    i32      pick;  // or picked in the Permissions pane, for s 1, or for an
+                    // ancestor 2
 };
 
 // All that do, each for what those before it do not deny.
@@ -8445,10 +8533,11 @@ static void shellholds(Arena *perm, Shell *sh, Slice<NetHold> from)
 }
 
 // Add to w what limits shell sh of itself: for each whose setting holds
-// it, that of its section as the configuration is now, else [sandbox]
-// network. A section that limited it and is gone since, or renamed,
-// holds it as it last was, until the user switches the shell.
-static void shellnets1(Engine *e, Session *s, Shell *sh, NetWhy *w)
+// it, that of its section as the configuration is now, else pick, what
+// is picked for the session (netpick), else [sandbox] network. A
+// section that limited it and is gone since, or renamed, holds it as it
+// last was, until the user switches the shell.
+static void shellnets1(Engine *e, Session *s, Shell *sh, i32 pick, NetWhy *w)
 {
     NetHold        own   = {sh->name, 0, 0};
     Slice<NetHold> holds = {&own, 1, 1};
@@ -8458,47 +8547,92 @@ static void shellnets1(Engine *e, Session *s, Shell *sh, NetWhy *w)
     for (iz i = 0; i < holds.len; i++) {
         NetHold *h   = &holds[i];
         Str      set = shellownnet(e, h->name);
-        i32      net = set.len ? sbnetof(set) : sandboxnet(e, s, 0, 0);
-        netsays(w, {s, h->name, net, 0, {}});
+        i32      net = set.len ? sbnetof(set) : pick ? pick-1 : sandboxnet(e, s, 0, 0);
+        netsays(w, {s, h->name, net, 0, {}, !pick || set.len ? 0 : s->pick.net ? 1 : 2});
         if (h->name.len && cfgownsection(e->cfg, "shell", h->name)) {
             h->was = sbnetof(set);
         } else {
-            netsays(w, {s, h->name, h->was, 1, {}});
+            netsays(w, {s, h->name, h->was, 1, {}, 0});
         }
+    }
+}
+
+// Whether the setting of a section says what a shell's network is, or
+// did when last seen.
+static b32 shellsaysnet(Engine *e, Shell *sh)
+{
+    b32 r = shellownnet(e, sh->name).len > 0;
+    for (iz i = 0; i < sh->holds.len; i++) {
+        r |= sh->holds[i].was!=SBNET_FULL || shellownnet(e, sh->holds[i].name).len;
+    }
+    return r;
+}
+
+// The network picked for the commands of s->ups[i], or s's at -1, as
+// SbPick.net has it: its own pick, else the nearest ancestor's, unless
+// the user switched it, or one between, to a shell with a setting of its
+// own.
+static i32 netpick(Engine *e, Session *s, iz i)
+{
+    for (; s && i < s->ups.len; i++) {
+        UpLevel l = uplevel(e, s, i);
+        if (l.pick.net) {
+            return l.pick.net;
+        } else if (l.set && shellsaysnet(e, l.sh)) {
+            return 0;
+        }
+    }
+    return 0;
+}
+
+// What limits s->ups[i], or s at -1: what was picked for it, else its
+// shell. That is looked at either way, for what is kept of it
+// (NetHold.was).
+static void levelnets(Engine *e, Session *s, iz i, NetWhy *w)
+{
+    UpLevel l    = uplevel(e, s, i);
+    i32     pick = netpick(e, s, i);
+    NetWhy  none = {};
+    shellnets1(e, l.s, l.sh, pick, pick ? &none : w);
+    if (pick) {
+        netsays(w, {l.s, {}, pick-1, 0, {}, i<0 && l.pick.net ? 1 : 2});
     }
 }
 
 static i32 shellnetown(Engine *e, Session *s, Shell *sh)
 {
-    NetWhy w = {};
-    shellnets1(e, s, sh, &w);
+    NetWhy w    = {};
+    i32    pick = netpick(e, s, -1);
+    if (pick && ownshell(s, sh)) {
+        return pick-1;
+    }
+    shellnets1(e, s, sh, pick, &w);
     return w.net;
 }
 
 // What limits the network of commands in shell sh: of itself, and as
-// session s's own shell is limited, and every ancestor's, as it is now,
-// or by its log as upfresh read it, where it is not in memory or another
-// process's. One whose log cannot be read may have had any shell: all
-// that any is denied. So no shell the agent names, nor a subagent it
-// started before the user switched its shell, has more than the user
-// allows the agent.
+// session s's own shell is limited, or what is picked for the session
+// in its place, and every ancestor's, as it is now, or by its log as
+// upfresh read it, where it is not in memory or another process's. One
+// whose log cannot be read may have had any shell: all that any is
+// denied. So no shell the agent names, nor a subagent it started before
+// the user switched its shell, has more than the user allows the agent.
 static NetWhy shellnets(Engine *e, Session *s, Shell *sh)
 {
-    NetWhy w = {};
-    shellnets1(e, s, sh, &w);
+    NetWhy w    = {};
+    i32    pick = netpick(e, s, -1);
+    if (!pick || !ownshell(s, sh)) {
+        shellnets1(e, s, sh, pick, &w);
+    }
     if (s) {
-        shellnets1(e, s, &s->te.shell, &w);
+        levelnets(e, s, -1, &w);
     }
     for (iz i = 0; s && i < s->ups.len; i++) {
         UpShell *u = &s->ups[i];
-        Session *p = findsession(e, u->sid);
-        if (p && !p->readonly) {
-            shellnets1(e, p, &p->te.shell, &w);
-            continue;
-        }
-        shellnets1(e, s, &u->sh, &w);  // if unknown, as read before
-        if (u->unknown) {
-            netsays(&w, {s, {}, shellanynet(e, s, s->perm), 0, u->sid});
+        levelnets(e, s, i, &w);  // if unknown, as read before
+        Session *p = u->unknown ? findsession(e, u->sid) : 0;
+        if (u->unknown && !(p && !p->readonly)) {
+            netsays(&w, {s, {}, shellanynet(e, s, s->perm), 0, u->sid, 0});
         }
     }
     return w;
@@ -8523,6 +8657,12 @@ static Str shellnetsay(Engine *e, Session *s, Arena *a, Shell *sh)
             print(&b, x->lost);
             print(&b, " (which this one works for, and whose log cannot be read to "
                       "see its shell)");
+        } else if (x->pick) {
+            print(&b, "network = ");
+            print(&b, sbnetnames[x->net]);
+            print(&b, x->pick==1 ? Str(" in the Permissions pane")
+                                 : Str(" in the Permissions pane of a session this one "
+                                       "works for"));
         } else if (x->gone || shellownnet(e, x->name).len) {
             print(&b, "[shell ");
             print(&b, x->name);
@@ -8550,7 +8690,9 @@ static Str shellunheld(Engine *e, Session *s, Arena *a, Shell *sh)
     if (shellnet(e, s, sh) == SBNET_FULL) {
         return {};
     } else if (sandboxmode(e, s) == SBMODE_OFF) {
-        return "[sandbox] mode = off runs commands without it";
+        return boxpick(e, s, sandboxconf(e, s))==BOX_OFF
+             ? Str("the Permissions pane turns it off for this session")
+             : Str("[sandbox] mode = off runs commands without it");
     }
     Str why = shellnobox(e, s, a, sh);
     if (why.len) {
@@ -8699,13 +8841,21 @@ static b32 shellsaysoff(Engine *e, Shell *sh)
            cfgbool(trim(cfgget(e->cfg, "shell", sh->name, "sandbox", 0))) == 0;
 }
 
+// The same for a command in session s, whose own shell runs sandboxed
+// all the same where that is picked in the Permissions pane.
+static b32 shellsoff(Engine *e, Session *s, Shell *sh)
+{
+    return shellsaysoff(e, sh) &&
+           !(ownshell(s, sh) && boxpick(e, s, sandboxconf(e, s))==BOX_ON);
+}
+
 // Why commands in shell sh cannot run in the system's sandbox, if they
 // cannot: a shell whose section says sandbox = no; under BaseContainer,
 // MSYS2's and Cygwin's shells (Git Bash), whose runtime dies there, and
 // WSL, whose Linux side it cannot reach.
-static Str shellboxless(Engine *e, i32 backend, Shell *sh)
+static Str shellboxless(Engine *e, Session *s, i32 backend, Shell *sh)
 {
-    if (shellsaysoff(e, sh)) {
+    if (shellsoff(e, s, sh)) {
         return "its [shell] section says sandbox = no";
     } else if (backend != SANDBOX_BASECONTAINER) {
         return {};
@@ -8724,7 +8874,7 @@ static b32 sandboxes(Session *s, Shell *sh)
     Engine *e  = s->e;
     i32     sb = sandboxbackend(e, s);
     return sh->path.len && sh->kind!=SHELL_BUILTIN && e->te.self.len &&
-           sb!=SANDBOX_OFF && !shellboxless(e, sb, sh).len;
+           sb!=SANDBOX_OFF && !shellboxless(e, s, sb, sh).len;
 }
 
 // Why commands in shell sh do not run sandboxed though [sandbox] mode
@@ -8742,7 +8892,7 @@ static Str shellnobox(Engine *e, Session *s, Arena *a, Shell *sh)
         return p->why.len ? concat(a, concat(a, "this system has no sandbox (", p->why), ")")
                           : Str("this system has no sandbox");
     }
-    Str off = shellboxless(e, p->backend, sh);
+    Str off = shellboxless(e, s, p->backend, sh);
     if (off.len) {
         return off;
     } else if (!sh->path.len || sh->kind==SHELL_BUILTIN) {
@@ -8759,7 +8909,14 @@ static Str shellnobox(Engine *e, Session *s, Arena *a, Shell *sh)
 // whether nothing holds its commands to that, so that they cannot run.
 // And on macOS with the whole network, whether they get no XPC services
 // (sbstarters), as they did before that was so.
-enum : i32 { SBT_NET = 32, SBT_STUCK = 4*SBT_NET, SBT_NOXPC = 8*SBT_NET };
+// And whether they run in it though the shell's section says not to, as
+// picked in the Permissions pane.
+enum : i32 {
+    SBT_NET    = 32,
+    SBT_STUCK  = 4*SBT_NET,
+    SBT_NOXPC  = 8*SBT_NET,
+    SBT_PICKED = 16*SBT_NET,
+};
 
 static i32 sbtold(ToolEnv *te)
 {
@@ -8767,7 +8924,8 @@ static i32 sbtold(ToolEnv *te)
     i32 n   = net==SBNET_NONE ? 1 : net ? net+1 : 0;
     return 1 + 2*te->sandbox + (te->sbrequired!=0) + SBT_NET*n +
            (shellstuck(te, &te->shell) ? SBT_STUCK : 0) +
-           (te->sandbox==SANDBOX_SEATBELT && !net && !te->sbxpc ? SBT_NOXPC : 0);
+           (te->sandbox==SANDBOX_SEATBELT && !net && !te->sbxpc ? SBT_NOXPC : 0) +
+           (te->sandbox && te->sbpicked ? SBT_PICKED : 0);
 }
 
 static i32 sbtoldnet(i32 told)
@@ -8793,12 +8951,42 @@ static ToolEnv sandboxenv(Session *s)
     te.sbunheld   = te.sandbox ? sandboxunheld(sandboxprobe(e)) : 0;
     te.sbxpc      = sandboxxpc(e);
     te.shell.net  = shellnet(e, s, &te.shell);
-    te.shell.unboxed = shellsaysoff(e, &te.shell);
+    te.shell.unboxed = shellsoff(e, s, &te.shell);
+    te.sbpicked   = shellsaysoff(e, &te.shell) && !te.shell.unboxed;
     for (iz i = 1; i < te.shells.len; i++) {
         te.shells[i].net     = shellnetown(e, s, &te.shells[i]);
-        te.shells[i].unboxed = shellsaysoff(e, &te.shells[i]);
+        te.shells[i].unboxed = shellsoff(e, s, &te.shells[i]);
     }
     return te;
+}
+
+// What is picked for a session in the Permissions pane, all of it, in its
+// log: in a sandbox record as it is picked, and in a shell record, as a
+// shell may take its place (cmdshell).
+static void putpicks(JsonOut *w, SbPick p)
+{
+    putkey(w, "picked");
+    putobject(w);
+    if (p.box) {
+        putstrkey(w, "sandbox", boxnames[p.box]);
+    }
+    if (p.net) {
+        putstrkey(w, "network", sbnetnames[p.net-1]);
+    }
+    putend(w);
+}
+
+// As a record j has it, if it does. A value unknown here is a later
+// version's: on, or no network.
+static void getpicks(SbPick *p, Json *j)
+{
+    Json *x = jsonget(j, "picked");
+    if (x->type == JSON_OBJECT) {
+        Str box = jsonstr(jsonget(x, "sandbox"));
+        Str net = jsonstr(jsonget(x, "network"));
+        p->box = !box.len ? BOX_DEFAULT : box=="off" ? BOX_OFF : BOX_ON;
+        p->net = net.len ? 1 + sbnetof(net) : 0;
+    }
 }
 
 // Whose settings hold a shell's network, and to what when last seen, in
@@ -25511,6 +25699,7 @@ static void upread(Session *s, Arena scratch, UpShell *u)
     b32   head  = 0;
     b32   pre   = u->pre;
     Shell got   = {};  // its strings in mem
+    SbPick pick = first ? SbPick{} : u->pick;
     b32   picked = u->sh.path.len && !u->pre;
     b32   ok    = rd.err == READ_OK;
     for (Cut c = cut(ok ? rd.data : Str{}, '\n'); c.ok; c = cut(c.tail, '\n')) {
@@ -25525,6 +25714,9 @@ static void upread(Session *s, Arena scratch, UpShell *u)
         } else if (ev == "shell.net") {
             Arena tmp = scratch;
             renets(got.path.len ? &got : &u->sh, evparse(&tmp, c.head).root);
+        } else if (ev == "sandbox") {
+            Arena tmp = scratch;
+            getpicks(&pick, evparse(&tmp, c.head).root);
         } else if (ev=="shell" || (ev=="prefix" && !picked)) {
             Arena tmp = scratch;
             Json *j   = evparse(&tmp, c.head).root;
@@ -25536,7 +25728,11 @@ static void upread(Session *s, Arena scratch, UpShell *u)
                 pre    = p;
                 picked = !p;
             }
+            getpicks(&pick, j);
         }
+    }
+    if (ok) {
+        u->pick = pick;
     }
     if (got.path.len) {
         u->sh  = shellclone(&s->perm, got);
@@ -25802,6 +25998,8 @@ static void buildprefix(Session *s, Arena scratch)
     s->shellheard   = s->te.shell;
     s->te.shell.net = shellnet(e, s, &s->te.shell);
     s->te.sbxpc     = sandboxxpc(e);
+    s->te.shell.unboxed = shellsoff(e, s, &s->te.shell);
+    s->te.sbpicked  = shellsaysoff(e, &s->te.shell) && !s->te.shell.unboxed;
     s->sbheard      = sbtold(&s->te);
     s->te.shells    = listshells(e, s, &s->perm, scratch, s->te.shell, s->te.windows,
                                  &s->shellwarn);
@@ -29697,9 +29895,13 @@ static Session *loadsession(Engine *e, Arena scratch, Str sid, Str model,
                 s->shelluser = jsonstr(jsonget(j, "by")) == "user";
                 useshell(s, t, sh);
             }
+            getpicks(&s->pick, j);
         } break;
         case EV_SHELLNET:
             renets(&s->te.shell, j);
+            break;
+        case EV_SANDBOX:
+            getpicks(&s->pick, j);
             break;
         case EV_GRANT: {
             // "Always allow", as the guard has it from then on, or a
@@ -32092,6 +32294,27 @@ static void cmdeffort(Engine *e, Arena scratch, i64 id, Json *j)
     emit(e, line);
 }
 
+// The user switched the session to a shell: what its section says of the
+// sandbox and the network takes the place of what was picked for them in
+// the Permissions pane, as the user's latest word, and so does the sandbox
+// where it is to limit the network. Of what it does not say, the pick stays.
+static void shellpicks(Session *s)
+{
+    Config *c    = s->e->cfg;
+    Str     name = s->te.shell.name;
+    Str     net  = shellownnet(s->e, name);
+    if (net.len) {
+        s->pick.net = 0;
+    }
+    if (name.len && cfgownsection(c, "shell", name)) {
+        IniEntry *x = cfgfind(c, "shell", name, "sandbox").e;
+        if ((x && trim(x->value).len) ||
+                (s->pick.box==BOX_OFF && sbnetof(net)!=SBNET_FULL)) {
+            s->pick.box = BOX_DEFAULT;
+        }
+    }
+}
+
 // shell {sid, shell}: the shell the agent's commands run in from here
 // on, by name as shellnamed takes one, but no bare program: when the
 // session could switch its model (cmdmodel). The shell record keeps it,
@@ -32137,6 +32360,7 @@ static void cmdshell(Engine *e, Arena scratch, i64 id, Json *j)
     s->shellset  = 1;
     s->shellmiss = {};
     s->shelluser = 1;
+    shellpicks(s);
     {
         Arena a = scratch;
         Buf   b(&a, 256 + 2*sh.name.len + sh.path.len);
@@ -32146,6 +32370,7 @@ static void cmdshell(Engine *e, Arena scratch, i64 id, Json *j)
         putstrkey(&w.json, "kind", shellkinds[sh.kind]);
         putstrkey(&w.json, "by", "user");
         putnets(&w.json, &s->te.shell);
+        putpicks(&w.json, s->pick);
         ssend(s, &w);
     }
     shellheed(s, scratch);
@@ -32357,6 +32582,149 @@ static b32 grantholdscfg(Session *s, Arena scratch, Str path)
     return 0;
 }
 
+// Why the pane may not have what p picks, one thing of the two, or null:
+// where it would not hold, or have the commands refused. What they get
+// now is looked up as if it were picked already.
+static Str pickwhy(Session *s, Arena *a, SbPick p, b32 box)
+{
+    Engine *e    = s->e;
+    Shell  *sh   = &s->te.shell;
+    SbPick  was  = s->pick;
+    Str     why  = {};
+    s->pick = p;
+    i32 mode = sandboxmode(e, s);
+    if (box && p.box==BOX_ON) {
+        why = shellnobox(e, s, a, sh);
+    } else if (box && p.box==BOX_OFF) {
+        if (mode == SBMODE_REQUIRED) {
+            why = "[sandbox] mode = required runs them only sandboxed";
+        } else if (mode != SBMODE_OFF) {
+            why = "the session this one works for runs its commands sandboxed";
+        } else if (shellnet(e, s, sh)) {
+            why = concat(a, "only the sandbox holds them to ", shellnetsay(e, s, a, sh));
+            why = concat(a, why, ": set the network to full first");
+        }
+    } else if (!box && p.net) {
+        i32 net = shellnet(e, s, sh);
+        why = net==p.net-1 ? shellunheld(e, s, a, sh)
+                           : concat(a, "it is more than allowed by ", shellnetsay(e, s, a, sh));
+    }
+    s->pick = was;
+    return why;
+}
+
+// picks {sandbox, network, default, refused}, for the pane: what is
+// picked for the session, empty where nothing is; what its commands get
+// where nothing is, and by what; and of what may be picked, what may not
+// and why. With mode off nothing asks for the system's sandbox, so
+// whether there is one is then left for on to find out.
+static void putgrantpicks(Session *s, Arena tmp, JsonOut *w)
+{
+    Engine *e   = s->e;
+    Shell  *sh  = &s->te.shell;
+    SbPick  was = s->pick;
+    putkey(w, "picks");
+    putobject(w);
+    putstrkey(w, "sandbox", boxnames[was.box]);
+    putstrkey(w, "network", was.net ? sbnetnames[was.net-1] : Str{});
+
+    putkey(w, "default");
+    putobject(w);
+    {
+        Arena a    = tmp;
+        Str   from = {};
+        s->pick.box = BOX_DEFAULT;
+        i32 conf = sandboxconf(e, s, &from);
+        i32 up   = boxpick(e, s, conf);
+        b32 off  = shellsoff(e, s, sh);
+        putstrkey(w, "sandbox", sandboxmode(e, s)==SBMODE_OFF || off ? Str("off") : Str("on"));
+        putstrkey(w, "sandbox_by",
+                  up && !(up==BOX_OFF && conf==SBMODE_REQUIRED)
+                      ? Str("the session this one works for") :
+                  off ? concat(&a, concat(&a, "[shell ", sh->name), "] sandbox = no") :
+                  concat(&a, concat(&a, "[sandbox] mode = ",
+                                    conf==SBMODE_OFF ? Str("off") :
+                                    conf==SBMODE_REQUIRED ? Str("required") : Str("auto")),
+                         sbfromnote(&a, from)));
+        s->pick     = was;
+        s->pick.net = 0;
+        i32 net = shellnet(e, s, sh);
+        putstrkey(w, "network", sbnetnames[net]);
+        putstrkey(w, "network_by", net ? shellnetsay(e, s, &a, sh) : Str{});
+        s->pick = was;
+    }
+    putend(w);
+
+    putkey(w, "refused");
+    putobject(w);
+    for (i32 i = BOX_ON; i <= BOX_OFF; i++) {
+        Arena  a = tmp;
+        SbPick p = was;
+        p.box = i;
+        b32 ask = i==BOX_ON && !e->sbprobed && sandboxconf(e, s)==SBMODE_OFF;
+        Str why = ask ? Str{} : pickwhy(s, &a, p, 1);
+        if (why.len) {
+            putstrkey(w, boxnames[i], why);
+        }
+    }
+    for (i32 i = 0; i < countof(sbnetnames); i++) {
+        Arena  a = tmp;
+        SbPick p = was;
+        p.net = 1 + i;
+        Str why = pickwhy(s, &a, p, 0);
+        if (why.len) {
+            putstrkey(w, sbnetnames[i], why);
+        }
+    }
+    putend(w);
+    putend(w);
+}
+
+// grant {sid, sandbox} or {sid, network}: how the session's commands run
+// from the next on, on or off, and one of [sandbox] network's values, or
+// empty as the configuration and its shell say. The agent hears of it
+// before its next request (sandboxheed), as do its subagents'.
+static void cmdgrantpick(Engine *e, Session *s, Arena scratch, i64 id, Json *j)
+{
+    upfresh(s, scratch);
+    Json  *b   = jsonget(j, "sandbox");
+    b32    box = b->type != JSON_MISSING;
+    Str    v   = trim(jsonstr(box ? b : jsonget(j, "network")));
+    SbPick p   = s->pick;
+    i32    n   = -1;
+    for (i32 i = 0; box && i < countof(boxnames); i++) {
+        n = v==boxnames[i] ? i : n;
+    }
+    for (i32 i = 0; !box && i < countof(sbnetnames); i++) {
+        n = v==sbnetnames[i] ? 1+i : n;
+    }
+    n = v.len ? n : 0;
+    if (n < 0) {
+        reply(e, scratch, id, 0, box ? Str("sandbox must be on, off or empty")
+                                     : Str("network must be full, external, localhost, "
+                                           "none or empty"), s->sid);
+        return;
+    }
+    (box ? p.box : p.net) = n;
+    Str why = n ? pickwhy(s, &scratch, p, box) : Str{};
+    if (why.len) {
+        Str err = concat(&scratch, box ? Str("sandbox = ") : Str("network = "), v);
+        err = concat(&scratch, concat(&scratch, err, " cannot be: "), why);
+        reply(e, scratch, id, 0, err, s->sid);
+        return;
+    }
+    if (p.box!=s->pick.box || p.net!=s->pick.net) {
+        s->pick = p;
+        Arena a = scratch;
+        Buf   o(&a, 256);
+        EvOut w = sbegin(s, &o, EV_SANDBOX);
+        putpicks(&w.json, p);
+        putstrkey(&w.json, "by", "user");
+        ssend(s, &w);
+    }
+    reply(e, scratch, id, 1, {}, s->sid);
+}
+
 // grants {sid}: the session's permissions, as the pane lists them.
 static void cmdgrants(Engine *e, Session *s, Arena scratch, i64 id)
 {
@@ -32388,6 +32756,9 @@ static void cmdgrants(Engine *e, Session *s, Arena scratch, i64 id)
                                           ", which takes the sandbox, but "), net));
         }
     }
+
+    // Apart, as the reply's buffer may grow in scratch
+    putgrantpicks(s, carve(&scratch, 1<<15), &w.json);
 
     putkey(&w.json, "roots");
     putarray(&w.json);
@@ -32518,7 +32889,8 @@ static Str granthost(Arena *a, Str raw)
 // grant {sid, path, access}: the path's state set to access, one of
 // none, read, write or deny, in place of what it had; or grant {sid,
 // desktop|mcp|web|image, host?, on}: one of the other kinds given, or
-// with on false taken back. By "user", as given in the pane.
+// with on false taken back; or its sandbox or network (cmdgrantpick). By
+// "user", as given in the pane.
 static void cmdgrant(Engine *e, Session *s, Arena scratch, i64 id, Json *j)
 {
     Json *path  = jsonget(j, "path");
@@ -32530,6 +32902,11 @@ static void cmdgrant(Engine *e, Session *s, Arena scratch, i64 id, Json *j)
     Grant g     = {};
     g.pane = 1;
 
+    if (jsonget(j, "sandbox")->type!=JSON_MISSING ||
+            jsonget(j, "network")->type!=JSON_MISSING) {
+        cmdgrantpick(e, s, scratch, id, j);
+        return;
+    }
     if (path->type != JSON_MISSING) {
         Str err = {};
         Str p   = grantpath(s, &scratch, jsonstr(path), &err);

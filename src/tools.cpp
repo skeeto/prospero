@@ -282,6 +282,8 @@ struct ToolEnv {
     i32 sbunheld;    // the networks it cannot hold commands to, a bit each,
                      // 1<<SBNET_* (sandboxunheld)
     b32 sbxpc;       // [sandbox] services has xpc (sbstarters)
+    b32 sbpicked;    // sandboxed as picked in the Permissions pane, though
+                     // the shell's section says sandbox = no
 };
 
 static i32 toolfind(Str name)

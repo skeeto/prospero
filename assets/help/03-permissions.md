@@ -72,6 +72,26 @@ commands, and with [the sandbox](help:permissions#the-sandbox) on, every
 command's programs; otherwise commands the agent is told to keep to
 them.
 
+Under **Commands**, choose how the session's commands run, in place of
+what the configuration and the session's shell say:
+
+- **Sandbox**: on or off ([The sandbox](help:permissions#the-sandbox)).
+  Turn it off to let one session out for a while, as for sudo; the shield
+  is amber while it is.
+- **Network**: `full`, `external`, `localhost` or `none`
+  ([Network](help:permissions#network)).
+
+**Default** follows the configuration and the shell, and says what that
+gives; its tooltip says which setting. A choice is for the next command
+on, and stays with the session, and with a fork of it. Your latest word
+counts: switch to a shell whose section has a `sandbox` or `network` of
+its own, and that takes the choice's place. What cannot be had is
+disabled, its tooltip saying why: off under `[sandbox] mode = required`
+or while the network is limited, which only the sandbox can do, or a
+limit this system cannot hold. Subagents follow the choice, those already
+running too; in a subagent's own pane you can give it less than its
+parent has, never more.
+
 Under **Folders and files**, the workspace comes first: the session's
 folder, the roots and the temporary directories, which you cannot
 change here. Then each path granted or denied, with three boxes:
@@ -207,9 +227,11 @@ LaunchAgents.
   nothing beyond it: no internet, and no names resolved.
 - **`none`**: neither.
 
-To choose for one session, give a shell of your own a `network`, which
-takes the place of `[sandbox]`'s, and switch the session to it with the
-shell picker or `/shell NAME`:
+To choose for one session, pick its **Network** in
+[the Permissions pane](help:permissions#the-permissions-pane). Or, for a
+choice you make often, give a shell of your own a `network`, which takes
+the place of `[sandbox]`'s, and switch the session to it with the shell
+picker or `/shell NAME`:
 
     [shell offline]
     program = bash
@@ -338,9 +360,11 @@ the 32-bit build, on older Windows, or in a session over OpenSSH
 
 `[sandbox] mode = off` runs commands
 unsandboxed, as on a VM where the agent needs sudo. To let one session
-out for a while, give a shell of your own `sandbox = no` and switch the
-session to it, then back ([Configuration](help:config)); the agent
-never picks such a shell itself. `mode = required`
+out for a while, turn **Sandbox** off in
+[the Permissions pane](help:permissions#the-permissions-pane), then back.
+Or give a shell of your own `sandbox = no` and switch the session to it
+([Configuration](help:config)); the agent never picks such a shell
+itself. `mode = required`
 refuses every command where the system has no sandbox (on Windows,
 see above). Terminal tabs and their Run blocks, your commands
 (`[command NAME]`), evals' task commands and searches are never

@@ -67,7 +67,8 @@ Session → Permissions... (or the shield at the session bar's right end)
 shows the Permissions pane: the paths the agent's file tools may read or
 write without asking, or never, and its desktop, MCP, web and container
 grants, each granted ahead or taken back for the session and its
-subagents, which the agent is told of.
+subagents, which the agent is told of. It also turns the session's sandbox
+on or off and limits its commands' network, over the configuration.
 View → Plugins shows the Plugins pane: the plugins that judge the agent's
 tool calls ([configuration](configuration.md), "Plugins"), each with its
 state and what is wrong, and the picked one's log.

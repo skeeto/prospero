@@ -214,6 +214,34 @@ static void testlogcopy(Test *t)
         expect(t, "logcopy nets, none since", logseqs(&a, c.log), "1 2 3 4 5");
     }
 
+    // So does what was picked in the Permissions pane since, over what was
+    // at the cut, but for what a shell or the user then let go
+    {
+        Str const at   = "{\"sid\":\"A\",\"seq\":2,\"ts\":6,\"ev\":\"sandbox\",\"picked\":";
+        Str const then = "{\"sid\":\"A\",\"seq\":4,\"ts\":7,\"ev\":\"sandbox\",\"picked\":";
+        Str const last = "{\"sid\":\"A\",\"seq\":5,\"ts\":7,\"ev\":\"shell\",\"name\":\"x\",\"picked\":";
+        struct { Str name, at, then, last, want; } picks[] = {
+            {"limited since", "{}", "{\"network\":\"none\"}", "{\"network\":\"none\"}",
+             "{\"sandbox\":\"\",\"network\":\"none\"}"},
+            {"let go since", "{\"network\":\"none\"}", "{\"sandbox\":\"off\"}", "{}", ""},
+            {"one of two", "{\"network\":\"none\"}", "{}", "{\"sandbox\":\"on\"}",
+             "{\"sandbox\":\"on\",\"network\":\"none\"}"},
+            {"the last", "{}", "{\"network\":\"none\"}", "{\"network\":\"localhost\"}",
+             "{\"sandbox\":\"\",\"network\":\"localhost\"}"},
+        };
+        for (i32 i = 0; i < countof(picks); i++) {
+            Str lines[] = {
+                src[0],
+                concat(&a, concat(&a, at, picks[i].at), "}\n"),
+                "{\"sid\":\"A\",\"seq\":3,\"ts\":7,\"ev\":\"note\"}\n",
+                concat(&a, concat(&a, then, picks[i].then), "}\n"),
+                concat(&a, concat(&a, last, picks[i].last), "}\n"),
+            };
+            expect(t, concat(&a, "copypicks ", picks[i].name),
+                   copypicks(&a, {lines, countof(lines), countof(lines)}, 3), picks[i].want);
+        }
+    }
+
     // Refused: a subagent's log, a turn not ended, a turn not there
     Str kid[] = {"{\"sid\":\"A\",\"seq\":1,\"ts\":5,\"ev\":\"session\",\"parent\":\"P\"}\n"};
     c = logcopy(&a, scratch, {kid, 1, 1}, "A", "B", posix, posixnew, -1, 100, 0);
@@ -754,10 +782,10 @@ static void test_events(Test *t)
                "tool.end ask answer retry nudge turn.end note compact job.start "
                "job.end todo snap rewind instructions notice prefix model grant mode "
                "task.host task.report memory shell ask.deadline cut uncut pause revoke deny effort "
-               "usage tools shell.net ");
+               "usage tools shell.net sandbox ");
         expect(t, "synced events", finish(&sync),
                "tool.start ask answer turn.end rewind task.report cut uncut pause revoke deny "
-               "shell.net ");
+               "shell.net sandbox ");
         expect(t, "unknown event", istr(a, evfind("tool")), istr(a, EV_NONE));
         expect(t, "empty event", istr(a, evfind("")), istr(a, EV_NONE));
         for (i32 cmd = 1; cmd < CMD_COUNT; cmd++) {
@@ -799,7 +827,7 @@ static void test_events(Test *t)
                "\"cut\",\"approve\",\"files.path\",\"sessions.mention\",\"fork.cwd\",\"endpoint.auth\",\"endpoint.copilot\","
                "\"term\",\"term.host\",\"pdf\",\"fs\",\"pause\",\"skill.fetch\",\"term.edit\",\"term.run\",\"term.marks\","
                "\"grants\",\"effort\",\"plan.clear\",\"command\",\"new.group\",\"plugins\","
-               "\"plugin.notify\",\"plugin.compact\"]}");
+               "\"plugin.notify\",\"plugin.compact\",\"grants.sandbox\"]}");
         b.len = 0;
         w = {&b};
         putobject(&w);
@@ -1409,7 +1437,7 @@ static void test_events(Test *t)
                "turn.end=1 note=0 compact=0 job.start=0 job.end=0 todo=0 snap=0 "
                "rewind=1 instructions=0 notice=0 prefix=0 model=0 grant=0 mode=0 "
                "task.host=0 task.report=1 memory=0 shell=0 ask.deadline=0 cut=1 uncut=1 pause=1 "
-               "revoke=1 deny=1 effort=0 usage=0 tools=0 shell.net=1 ");
+               "revoke=1 deny=1 effort=0 usage=0 tools=0 shell.net=1 sandbox=1 ");
         logclose(&log);
 
         Str start = "{\"sid\":\"s13\",\"seq\":1,\"ts\":0,\"ev\":\"tool.start\",\"call\":\"a\"}\n";

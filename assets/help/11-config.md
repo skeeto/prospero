@@ -381,7 +381,8 @@ through this computer, which keeps its secrets
       description = Debian, with apt to install packages
 
   A shell with `sandbox = no` lets a session out of the sandbox for a
-  while ([Permissions](help:permissions#the-sandbox)): switch the
+  while ([Permissions](help:permissions#the-sandbox)), as the Permissions
+  pane does with no shell of its own: switch the
   session to it with the shell picker or `/shell NAME`, and back when
   it is done. Only you switch to it: `[tools] shells` leaves it out,
   with a warning, so the agent never picks it, though a subagent starts
@@ -395,7 +396,7 @@ through this computer, which keeps its secrets
 
   `network` (`full`, `external`, `localhost` or `none`) takes the place
   of `[sandbox] network` for a shell's commands, so you choose a
-  session's network by its shell
+  session's network by its shell, or in the Permissions pane
   ([Permissions](help:permissions#network)). The agent may pick a
   shell that denies more than the session's, never one that allows what
   the session's denies:

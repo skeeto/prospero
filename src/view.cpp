@@ -849,6 +849,8 @@ struct View {
                                  // records, and prefix records (MCP
                                  // servers): the Permissions pane's
                                  // cue to list them again
+    Str             boxpick;     // its sandbox and network as picked in
+    Str             netpick;     // the Permissions pane, else empty
     i32             contmsg;     // 1 + the note of a turn cut short, which
                                  // offers Continue while idle; 0 if none
     b32             turncompact; // the running turn is one
@@ -1507,6 +1509,26 @@ static i32 switchmark(View *v, i64 seq, Str label, Str text)
     m->from  = {};
     settext(v, m, text, 0);
     return (i32)n - 1;
+}
+
+// The sandbox and network picked in the Permissions pane, as a record has
+// them, marked where the user picked them.
+static void viewpicks(View *v, i64 seq, Json *j, b32 mark)
+{
+    Json *p = jsonget(j, "picked");
+    if (p->type != JSON_OBJECT) {
+        return;
+    }
+    Str box = jsonstr(jsonget(p, "sandbox"));
+    Str net = jsonstr(jsonget(p, "network"));
+    if (mark && box!=v->boxpick) {
+        switchmark(v, seq, "Sandbox", box.len ? box : Str("as configured"));
+    }
+    if (mark && net!=v->netpick) {
+        switchmark(v, seq, "Sandbox network", net.len ? net : Str("as configured"));
+    }
+    v->boxpick = clone(&v->aux, box);
+    v->netpick = clone(&v->aux, net);
 }
 
 // Begin a provisional message, the first of a run if none is open.
@@ -3343,7 +3365,15 @@ static b32 viewrecord(View *v, Arena scratch, EvRec *r)
         v->shellset  = 1;
         i32 i = switchmark(v, r->seq, "Shell", v->shell);
         v->msgs[i].from = v->shellpath;
+        v->permrev++;
+        viewpicks(v, r->seq, j, 0);  // its section's in place of the picks
     } return 1;
+
+    case EV_SANDBOX:
+        // Picked in the Permissions pane
+        v->permrev++;
+        viewpicks(v, r->seq, j, jsonstr(jsonget(j, "by"))=="user");
+        return 1;
 
     case EV_MODE: {
         Str path   = jsonstr(jsonget(j, "path"));

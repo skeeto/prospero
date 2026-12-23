@@ -1181,6 +1181,15 @@ struct Perms {
     Str            netwhy;   // the settings that limit it
     Str            netfrom;  // the computer a relayed network comes from,
     i32            netall;   //   [sandbox] network, SBNET_*
+    b32            picks;    // whether the engine takes these:
+    Str            box;      // the sandbox and network picked here, else empty
+    Str            netpick;
+    Str            boxdef;   // what they are where not picked, and by what
+    Str            boxby;
+    Str            netdef;
+    Str            netby;
+    Str            boxno[2]; // why on and off may not be picked, else empty
+    Str            netno[4]; // and each SBNET_*
     Arena          mem;
     byte          *base;
     char           add[1024];  // the add row's path, and its access:
@@ -7761,6 +7770,21 @@ static void onperms(Gui *g, GuiSession *s, Json *j, b32 ok, Str err)
     p->netwhy  = clone(m, jsonstr(jsonget(j, "netwhy")));
     p->netfrom = clone(m, jsonstr(jsonget(sb, "netfrom")));
     p->netall  = sbnetof(jsonstr(jsonget(sb, "network")));
+    Json *pk   = jsonget(j, "picks");
+    Json *df   = jsonget(pk, "default");
+    Json *no   = jsonget(pk, "refused");
+    p->picks   = pk->type == JSON_OBJECT;
+    p->box     = clone(m, jsonstr(jsonget(pk, "sandbox")));
+    p->netpick = clone(m, jsonstr(jsonget(pk, "network")));
+    p->boxdef  = clone(m, jsonstr(jsonget(df, "sandbox")));
+    p->boxby   = clone(m, jsonstr(jsonget(df, "sandbox_by")));
+    p->netdef  = clone(m, jsonstr(jsonget(df, "network")));
+    p->netby   = clone(m, jsonstr(jsonget(df, "network_by")));
+    p->boxno[0] = clone(m, jsonstr(jsonget(no, "on")));
+    p->boxno[1] = clone(m, jsonstr(jsonget(no, "off")));
+    for (i32 i = 0; i < countof(p->netno); i++) {
+        p->netno[i] = clone(m, jsonstr(jsonget(no, sbnetnames[i])));
+    }
     for (Json *k = jsonget(j, "roots")->child; k; k = k->next) {
         PermRow r = {};
         r.kind   = "root";
@@ -8086,6 +8110,18 @@ static void guigrantpath(Gui *g, GuiSession *s, Str path, Str access)
     EvOut w = cmdopen(g, &b, CMD_GRANT, s);
     putstrkey(&w.json, "path", path);
     putstrkey(&w.json, "access", access);
+    g->perms.sending = g->nextid;
+    cmdsend(g, &w, a);
+}
+
+// The session's sandbox or network picked in the pane, key which, empty
+// for as the configuration and its shell say.
+static void guigrantpick(Gui *g, GuiSession *s, Str key, Str v)
+{
+    Arena a = newarena(g->cmdr);
+    Buf   b(&a, 256);
+    EvOut w = cmdopen(g, &b, CMD_GRANT, s);
+    putstrkey(&w.json, key, v);
     g->perms.sending = g->nextid;
     cmdsend(g, &w, a);
 }
@@ -17083,6 +17119,8 @@ enum : i32 {
     CHK_GUILOCK,      // this process holds the state directory's window lock
     CHK_ALWAYSBTN,
     CHK_ALWAYSPATH,
+    CHK_BOXPICK,      // the sandbox picked in the Permissions pane is text, as the
+                      // pane has it too, and its commands sandboxed or not
     CHK_DESKALWAYSBTN,
     CHK_KIDALWAYS,
     CHK_IMPORTCWD,
@@ -17584,6 +17622,7 @@ static Str chknames[] = {
     "the window lock is held, and by this process",
     "the ask offers Always for its directory, apart from Allow",
     "allowed always: the second write was not asked about",
+    "the sandbox as picked in the pane",
     "the subagent's desktop ask offers Always for input",
     "the subagent typed for good, asked once",
     "the import dialog holds the directory there",
@@ -19143,6 +19182,25 @@ static DriveOp m3ops[] = {
     {OP_DOWN, 0, 0, 0, 60, ""},
     {OP_UP, 0, 0, 0, 300, ""},
     {OP_WAIT, W_SAID, 0, 0, 10000, "Not written"},
+    // The sandbox turned off there, from its list, and back
+    {OP_MOVE, T_NAMED, 0, 0, 100, "perm sandbox"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_WAIT, W_NAMED, 0, 0, 10000, "perm sandbox off"},
+    {OP_SHOT, 0, 0, 0, 300, "2-sandboxpick"},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "perm sandbox off"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 1000, ""},
+    {OP_CHECK, CHK_BOXPICK, 0, 0, 0, "off"},
+    {OP_SHOT, 0, 0, 0, 300, "2-sandboxoff"},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "perm sandbox"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_WAIT, W_NAMED, 0, 0, 10000, "perm sandbox default"},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "perm sandbox default"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 1000, ""},
+    {OP_CHECK, CHK_BOXPICK, 0, 0, 0, ""},
     {OP_MOVE, T_NAMED, 0, 0, 100, "permissions"},
     {OP_DOWN, 0, 0, 0, 60, ""},
     {OP_UP, 0, 0, 0, 500, ""},
@@ -32784,6 +32842,12 @@ static b32 drivecheck(Gui *g, i32 chk)
                k->tool->by=="user" && n==1 && g->rects[RECT_ALWAYS].x1<=0 &&
                m && find(m->text, "Written twice")>=0 &&
                os_stat(g->os, a, f).type==STAT_FILE;
+    }
+    case CHK_BOXPICK: {
+        Perms *p    = &g->perms;
+        Str    want = g->ops[g->drivepc-1].text;
+        return v->boxpick==want && p->s==g->sess && p->picks && p->box==want &&
+               (!(want=="off") || p->sbmode=="off");
     }
     case CHK_DESKALWAYSBTN: {
         ViewMsg *m = lastmsg(g, VIEW_ASK);
