@@ -50,6 +50,9 @@ XFAIL_OCR = {
                       "(deferred, plan step 16)",
     "scan-image/q2": "tesseract reads the table's 9914 as 'go1d' at the 1 MP the "
                      "page is shown at, though it is legible there",
+    "scan-ccitt/q2": "tesseract 5.5.6 reads the ligature in 'waffle' as 'wafile' "
+                     "at the 1 MP the page is shown at",
+    "scan-ccitt-g3/q2": "as scan-ccitt/q2",
 }
 
 IMAGE = re.compile(r"^\[image (\d+): (\d+)x(\d+)([^\]]*)\]$", re.M)
