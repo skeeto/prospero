@@ -1001,6 +1001,19 @@ role with no list has its parent's commands and MCP tools, so such a
 list edits those. A subagent has its role's commands, or else its
 parent's.
 
+`offer = roles` in a `[command]` keeps it to the roles that name it:
+`tools = +NAME` gives it to one, and `*` is not enough. A session with no
+role doesn't have it, nor does a subagent have it from its parent, only
+from a role of its own that names it. `[plugin]` has the same setting,
+for all the tools the plugin offers, as for one that only your own
+sessions should have:
+
+    [plugin checkpoint]
+    offer = roles
+
+    [role main]
+    tools = +checkpoint
+
 Only your own file's `[command]` sections count: anything an included
 file sets for one is ignored, as an included form would widen what may
 run. A change reaches only sessions started after it, and those that
@@ -1219,13 +1232,14 @@ them), and not in a built-in model's session with no role or tools. A
 list that begins with `default` or a plain name has only the plugin
 tools it names, so a plugin you add later is not offered there; one that
 begins with `+NAME` or `-NAME`, as `tools = -edit`, has every plugin's,
-but for `explore`, which has only those named. A plugin's page in
-Settings names the roles that leave its tools out. A `[command]` of that
-name wins, as does the first plugin in the file to offer it, with a
-warning. A plugin that isn't working keeps its tools offered, and their
-calls fail saying why. A session has the tools of its plugins as they
-were when it began; a new one, or a compaction, has them as they are
-now.
+but for `explore`, which has only those named. With `offer = roles` in
+its section, only roles that name them have a plugin's tools (above, for
+commands). A plugin's page in Settings says which roles have or lack
+them. A `[command]` of that name wins, as does the first plugin in the
+file to offer it, with a warning. A plugin that isn't working keeps its
+tools offered, and their calls fail saying why. A session has the tools
+of its plugins as they were when it began; a new one, or a compaction,
+has them as they are now.
 
 A call of a plugin's tool runs without asking: the plugin's grants are
 its permission, and the plugins that judge calls judge it as any

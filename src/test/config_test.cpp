@@ -1848,7 +1848,7 @@ static void testcfgjson(Test *t)
         }
     }
     expect(t, "json.command", finish(&cb),
-           "program=;description=;usage=rg <p>;readonly=;timeout=120;"
+           "program=;description=;usage=rg <p>;readonly=;timeout=120;offer=all;"
            "usage.files=rg --files;usage.list=rg -l <p>;");
     cfgfree(c);
 }

@@ -155,6 +155,18 @@ static void test_command(Test *t)
             expect(t, concat(&a, "allowed ", rows[i].list), istr(&a, cmdallowed(list, "rg")),
                    istr(&a, rows[i].want));
         }
+
+        // One offered only by name
+        struct { Str list; b32 null; i32 want; } named[] = {
+            {{}, 1, 0}, {"", 0, 0}, {"*", 0, 0}, {"rg", 0, 1}, {"* rg", 0, 1},
+            {"rg *", 0, 1}, {"* -desktop  rg", 0, 1}, {"rg -rg", 0, 0},
+            {"rg -*", 0, 0}, {"-rg rg", 0, 1},
+        };
+        for (iz i = 0; i < countof(named); i++) {
+            Str list = named[i].null ? Str{} : named[i].list;
+            expect(t, concat(&a, "named ", named[i].list), istr(&a, cmdallowed(list, "rg", 1)),
+                   istr(&a, named[i].want));
+        }
     }
 
     // What the model is shown

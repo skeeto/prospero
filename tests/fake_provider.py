@@ -3668,6 +3668,28 @@ def sc_command_roles(model, n, req):
         yield from answer(model, "Heard them.")
 
 
+def sc_offer_roles(model, n, req):
+    # Each subagent says which of lister and tt_echo it is offered;
+    # "nested" asks one of its own in the role named
+    def have():
+        return " ".join(x for x in ("lister", "tt_echo") if x in tool_names(req)) or "neither"
+    if "# Subagent" in system_of(req):
+        if "nested" in last_user_text(req) and step(req) == 0:
+            yield from tool(model, n, "task",
+                            {"description": "Deep", "prompt": "deep", "role": "nolist"})
+        elif step(req):
+            yield from answer(model, "deep " + tool_results(req)[0][:600])
+        else:
+            yield from answer(model, "has " + have())
+    elif step(req) == 0:
+        yield from calls(model, n, [
+            ("task", {"description": r, "prompt": p, "role": r}) for r, p in (
+                ("nolist", "go"), ("general", "go"), ("edit", "go"), ("star", "go"),
+                ("named", "go"), ("main", "go"), ("main", "nested"))])
+    else:
+        yield from answer(model, "has " + have())
+
+
 def sc_command_resolve(model, n, req):
     # Three runs of one session, by their prompts: calls in the first two,
     # then reads until it compacts, each file read once (the summary

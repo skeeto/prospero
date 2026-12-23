@@ -141,6 +141,40 @@ static void testcmdroles(Test *t)
     Str same = "read rg";
     expect(t, "a plain list as is", istr(&a, roletools(&a, "x", same).data==same.data), "1");
     expect(t, "a lone + is a word", roletools(&a, "x", "read +"), "read +");
+
+    // offer = roles: ctags only for the role that names it, "*" not
+    // enough, and no role's subagents have it from it (#168)
+    os_write(v.os, a, "/r/h.ini",
+             "[command rg]\nusage = rg <pattern>\n"
+             "[command ctags]\nusage = ctags -x <src:read>...\noffer = roles\n"
+             "[role main]\ndescription = Main\ntools = +ctags\n"
+             "[role star]\ndescription = Star\ntools = *\n");
+    e->cfg = newconfig(v.os, &a, v.scratch, "/r/h.ini", 0);
+    e->ini = e->cfg->ini;
+    b.len = 0;
+    w = {&b};
+    putobject(&w);
+    putroles(e, &w);
+    putend(&w);
+    d = jsonparse(&a, finish(&b));
+    got.len = 0;
+    for (Json *r = jsonget(d.root, "roles")->child; r; r = r->next) {
+        print(&got, jsonstr(jsonget(r, "name")));
+        print(&got, "=");
+        print(&got, jsonget(r, "commands")->raw);
+        print(&got, " ");
+    }
+    expect(t, "a command for roles", finish(&got),
+           "explore=[] general=[\"rg\"] main=[\"rg\",\"ctags\"] star=[\"rg\"] ");
+    te = {};
+    taskroles(e, &a, v.scratch, &te);
+    expect(t, "general has every tool still",
+           istr(&a, find(te.roles, "- general: Does any task, with every tool (every tool)")>=0), "1");
+    expect(t, "passed on", passedtools(e->cfg, &a, "* -desktop  ctags"),
+           "* -desktop  ctags -ctags");
+    expect(t, "passed on as is", passedtools(e->cfg, &a, "read rg"), "read rg");
+    expect(t, "no list passed on", istr(&a, !passedtools(e->cfg, &a, Str{}).data), "1");
+    expect(t, "an empty list passed on", istr(&a, !!passedtools(e->cfg, &a, "").data), "1");
 }
 
 // Settings' view of the user's commands (config.get's commands): the

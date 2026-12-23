@@ -250,7 +250,7 @@ static void testrelayplugs(Test *t)
     Str   one =
         "{\"machine\":\"box\",\"plugins\":["
         "{\"name\":\"tt\",\"sha256\":\"SHA\",\"size\":100,\"manifest\":\"{}\","
-        "\"judge\":1,\"observe\":1,\"net\":1,"
+        "\"judge\":1,\"observe\":1,\"net\":1,\"offer\":\"roles\","
         "\"config\":{\"mode\":\"x\",\"mode\":\"y\",\"n\":5,\"a b\":\"no\",\"#c\":\"no\"},"
         "\"secrets\":[\"token\",\"a b\",7],\"hosts\":[\"example.com\",\"a;b\",\"\"],"
         "\"fuel\":-1,\"timeout\":1000,\"tool_timeout\":999999999999999,\"memory\":1},"
@@ -304,8 +304,9 @@ static void testrelayplugs(Test *t)
     RelayPeer q = {};
     relayparse(&q, &a, jsonparse(&a, text).root);
     expect(t, "relayplugs.same", istr(&a, p.plugsum==q.plugsum), "1");
-    Str changes[] = {"example.com", "\"judge\":1", "\"timeout\":1000,", "\"mode\":\"x\""};
-    Str instead[] = {"example.org", "\"judge\":0", "\"timeout\":1001,", "\"mode\":\"z\""};
+    expect(t, "relayplugs.named", istr(&a, p.plugs[0].named + 2*p.plugs[1].named), "1");
+    Str changes[] = {"\"offer\":\"roles\"", "example.com", "\"judge\":1", "\"timeout\":1000,", "\"mode\":\"x\""};
+    Str instead[] = {"\"offer\":\"all\"", "example.org", "\"judge\":0", "\"timeout\":1001,", "\"mode\":\"z\""};
     for (i32 i = 0; i < countof(changes); i++) {
         iz        at = find(text, changes[i]);
         Str       ch = concat(&a, concat(&a, takehead(text, at), instead[i]),

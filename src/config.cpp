@@ -1135,6 +1135,10 @@ static CfgKey cfgschema[] = {
     {"command", "timeout", CFG_SECONDS, "120", {}, {}, "command",
      "Seconds a call may run: then it becomes a background job where the "
      "session has the job tools, and is killed where it has not"},
+    {"command", "offer", CFG_ENUM, "all", {}, "roles all", "command",
+     "Which sessions get it: all that their role allows it, or roles, "
+     "those alone whose role names it in its tools (+NAME; * is not "
+     "enough), which their subagents don't take from them"},
 
     {"plugin", "path", CFG_STRING, "", {}, {}, "plugin",
      "Its module, a .wasm file: an absolute path, ~/ the home directory, "
@@ -1143,6 +1147,11 @@ static CfgKey cfgschema[] = {
     {"plugin", "enabled", CFG_BOOL, "true", {}, {}, "plugin",
      "Whether it runs. A plugin that fails to load asks about the calls "
      "it would judge, so turn it off here to run them unjudged"},
+    {"plugin", "offer", CFG_ENUM, "all", {}, "roles all", "plugin",
+     "Which sessions get the tools it offers the agent: all that their "
+     "role allows them, or roles, those alone whose role names them in "
+     "its tools (+NAME; * is not enough), which their subagents don't "
+     "take from them. It judges calls and takes records in every session"},
     {"plugin", "setting.", CFG_STRING, "", {}, {}, "plugin",
      "setting.NAME = a value the plugin reads (its config at init): "
      "what each means is the plugin's own"},
@@ -1321,6 +1330,7 @@ struct CfgGift {
     i64        memory;
     Slice<Str> hosts;
     b32        net;        // its requests may go out there
+    b32        named;      // its tools are for roles that name them
     i64        since;      // the relay's seq of the offer first naming it
 };
 
@@ -3221,6 +3231,21 @@ static Slice<Str> cfgcommands(Arena *, IniFile *);
 static CfgToolOf cfgtoolof(Config *c, Arena scratch, Str name)
 {
     return cfgtoolin(c->ini, c->user, c->plugs, cfgcommands(&scratch, c->user), name);
+}
+
+// Whether a command or a plugin's tool is offered only to roles that
+// name it, by the offer of the user's own [command] or [plugin].
+static b32 cfgnamed(Config *c, Arena scratch, Str name)
+{
+    Slice<Str> cmds = cfgcommands(&scratch, c->user);
+    for (iz i = 0; i < cmds.len; i++) {
+        if (cmds[i] == name) {
+            return trim(cfgown(c, "command", name, "offer")) == "roles";
+        }
+    }
+    CfgPlug *p = cfgtoolin(c->ini, c->user, c->plugs, cmds, name).plug;
+    return !p ? 0 : p->gift ? p->gift->named
+                            : trim(cfgown(c, "plugin", p->name, "offer")) == "roles";
 }
 
 // The names of the tools the user's plugins' manifests offer, turned

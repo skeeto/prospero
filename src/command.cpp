@@ -204,10 +204,11 @@ static b32 cmdishead(Str word, Str name, Str base, b32 win)
 // Whether a role's list of tools offers a command, by mcpallowed's
 // rules: every command unless it names tools at all (null), else by "*"
 // or its name, read left to right, a leading "-" taking it away again.
-static b32 cmdallowed(Str list, Str name)
+// For one offered only by name (named), neither no list nor "*" will do.
+static b32 cmdallowed(Str list, Str name, b32 named = 0)
 {
     if (!list.data) {
-        return 1;
+        return !named;
     }
     b32 have = 0;
     for (Str rest = list; rest.len;) {
@@ -219,7 +220,7 @@ static b32 cmdallowed(Str list, Str name)
         rest     = cuthead(rest, i);
         b32 less = word.len>1 && word[0]=='-';
         Str w    = less ? cuthead(word, 1) : word;
-        if (w=="*" || w==name) {
+        if (w==name || (w=="*" && (less || !named))) {
             have = !less;
         }
     }

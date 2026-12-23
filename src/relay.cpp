@@ -413,6 +413,7 @@ static void relayparseplugs(RelayPeer *p, Arena *a, Json *list)
         g.judge    = jsonflag(jsonget(x, "judge"), 0);
         g.observe  = jsonflag(jsonget(x, "observe"), 0);
         g.net      = jsonflag(jsonget(x, "net"), 0);
+        g.named    = jsonstr(jsonget(x, "offer")) == "roles";  // none: older
         {
             // Settings as init takes them: strings, by keys an INI file
             // can hold, each once
@@ -460,7 +461,7 @@ static void relayparseplugs(RelayPeer *p, Arena *a, Json *list)
         print(&sum, g.problem);
         putbyte(&sum, 0);
         print(&sum, (i64)hash(g.manifest));
-        print(&sum, (i64)(g.judge | g.observe<<1 | g.net<<2));
+        print(&sum, (i64)(g.judge | g.observe<<1 | g.net<<2 | g.named<<3));
         putbyte(&sum, 0);
         print(&sum, g.config);
         for (iz i = 0; i < g.secrets.len; i++) {
@@ -3207,6 +3208,7 @@ static void relayplugsput(Engine *e, JsonOut *w, Arena scratch, b32 net)
         }
         putintkey(w, "judge", p->judge);
         putintkey(w, "observe", p->observe);
+        putstrkey(w, "offer", trim(cfgget(c, "plugin", p->name, "offer", 0)));
         putkey(w, "config");
         putraw(w, conf.config.len ? conf.config : Str("{}"));
         putkey(w, "secrets");

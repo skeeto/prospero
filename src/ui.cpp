@@ -18304,33 +18304,41 @@ static Str plugtoolsline(Gui *g, Arena *a, Str name)
     return finish(&k);
 }
 
-// The roles whose lists leave out a plugin's tools, as its page says,
-// each with the tools where it leaves out only some: null for none.
+// Which roles have a plugin's tools, as its page says: those whose
+// lists leave them out, or where its offer is roles, those that name
+// them; each with the tools it lacks where that is only some. Null for
+// none to tell of.
 static Str plugrolesline(Gui *g, Arena *a, Str name)
 {
+    b32 named = trim(cfgrowval(g, "plugin", name, "offer")) == "roles";
+    b32 any   = 0;
     Buf k(a, 256);
     for (Json *r = jsonget(g->cfg, "roles")->child; r; r = r->next) {
-        for (Json *p = jsonget(r, "plugins_out")->child; p; p = p->next) {
-            if (jsonstr(jsonget(p, "plugin")) != name) {
+        for (Json *p = jsonget(r, "plugins")->child; p; p = p->next) {
+            Json *has   = jsonget(p, "has")->child;
+            Json *lacks = jsonget(p, "lacks")->child;
+            if (jsonstr(jsonget(p, "name")) != name) {
                 continue;
             }
-            print(&k, k.len ? Str(", ") : Str("Roles whose tools leave them out: "));
+            any = 1;
+            if (named ? !has : !lacks) {
+                continue;
+            }
+            print(&k, k.len ? Str(", ") : named ? Str("Offered only to roles that name them: ")
+                                                : Str("Roles whose tools leave them out: "));
             print(&k, jsonstr(jsonget(r, "name")));
-            if (jsonint(jsonget(p, "all"), 0)) {
-                continue;
-            }
-            Json *first = jsonget(p, "tools")->child;
-            for (Json *t = first; t; t = t->next) {
-                print(&k, t==first ? Str(" (only ") : Str(", "));
+            for (Json *t = has ? lacks : 0; t; t = t->next) {
+                print(&k, t!=lacks ? Str(", ") : named ? Str(" (but not ") : Str(" (only "));
                 print(&k, jsonstr(t));
             }
-            print(&k, ")");
+            print(&k, has && lacks ? Str(")") : Str{});
         }
     }
-    if (!k.len) {
+    if (!k.len && !(named && any)) {
         return {};
     }
-    print(&k, ". Add +NAME to a role's tools to offer it one.");
+    print(&k, k.len ? Str(". ") : Str("Offered only to roles that name them, and none does. "));
+    print(&k, "Add +NAME to a role's tools to offer it one.");
     return finish(&k);
 }
 
@@ -18549,7 +18557,9 @@ static void drawcmdpage(Gui *g, Arena a, Str name)
         print(&b, problem);
         dot = g->pal->amber;
     } else {
-        print(&b, "Offered to sessions whose role allows it. It runs ");
+        b32 named = trim(cfgrowval(g, "command", name, "offer")) == "roles";
+        print(&b, named ? Str("Offered to sessions whose role names it. It runs ")
+                        : Str("Offered to sessions whose role allows it. It runs "));
         print(&b, program);
         print(&b, ", with no shell, unless that is in a directory the session's "
                   "agent may write to.");
@@ -18567,8 +18577,8 @@ static void drawcmdpage(Gui *g, Arena a, Str name)
     text(finish(&b));
     itemnamed(g, concat(&a, "command state ", name));
 
-    // The roles that have it; a session with none has every command,
-    // but on the built-in model
+    // The roles that have it; a session with none has every command
+    // but those for roles, except on the built-in model
     Buf r(&a, 256);
     for (Json *k = jsonget(g->cfg, "roles")->child; k; k = k->next) {
         for (Json *n = jsonget(k, "commands")->child; n; n = n->next) {

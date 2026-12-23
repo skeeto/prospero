@@ -20163,6 +20163,13 @@ static void cmdnotoffered(Session *s, Arena scratch, Str name, Str why)
     cmdaddwarn(s, scratch, finish(&b));
 }
 
+// Whether a list of tools gives a session a command or a plugin's tool,
+// as their offer has it (cfgnamed).
+static b32 toolgiven(Config *c, Arena scratch, Str list, Str name)
+{
+    return cmdallowed(list, name, cfgnamed(c, scratch, name));
+}
+
 // The commands the session offers, as its prefix is built: s->cmds, and
 // their tools' JSON array in a, or null for none. Those of the user's
 // own [command] sections that its role allows (a built-in model's
@@ -20186,7 +20193,8 @@ static Str cmdoffer(Session *s, Arena *a)
     Slice<Str> tools  = {};
     for (iz i = 0; i < names.len; i++) {
         Str        name  = names[i];
-        Slice<Str> forms = cmdallowed(filter, name) ? cmdforms(a, c, name) : Slice<Str>{};
+        Slice<Str> forms = toolgiven(c, tmp, filter, name) ? cmdforms(a, c, name)
+                                                          : Slice<Str>{};
         if (!forms.len) {
             continue;  // the configuration warns of a section with none
         } else if (s->cmds.len == CMD_TOOLS) {
@@ -21730,7 +21738,8 @@ static Str plugoffer(Session *s, Arena *a)
         CfgPlug *p = &c->plugs[i];
         for (iz j = 0; !p->found && j<p->tools.len; j++) {
             CfgPlugTool *t = &p->tools[j];
-            if (!cmdallowed(s->mcpfilter, t->name) || cfgtoolof(c, *a, t->name).plug!=p) {
+            if (cfgtoolof(c, *a, t->name).plug!=p ||
+                    !toolgiven(c, *a, s->mcpfilter, t->name)) {
                 continue;
             } else if (s->ptools.len == PLUG_TOOLS) {
                 Buf b(a, 128 + p->name.len + t->name.len);
@@ -26861,46 +26870,51 @@ static Slice<Str> rolenames(Engine *e, Arena *a)
     return names;
 }
 
-// The tools of a plugin that a role's list leaves out, as an item of its
-// plugins_out, or nothing if there are none. Tools no session is
+// A plugin's tools by whether a role has them, as an item of its
+// plugins, or nothing for a plugin with none. Tools no session is
 // offered from the plugin (plugoffer) do not count.
-static void putplugout(Config *c, JsonOut *w, Role r, CfgPlug *p)
+static void putroleplug(Config *c, JsonOut *w, Role r, CfgPlug *p)
 {
-    Slice<Str> out = {};
-    b32        all = 1;
+    Arena     *a     = w->b->a;
+    Slice<Str> has   = {};
+    Slice<Str> lacks = {};
     for (iz i = 0; !p->found && i < p->tools.len; i++) {
         Str name = p->tools[i].name;
-        if (cfgtoolof(c, *w->b->a, name).plug != p) {
+        if (cfgtoolof(c, *a, name).plug != p) {
             continue;
-        } else if (cmdallowed(r.mcp, name)) {
-            all = 0;
+        } else if (toolgiven(c, *a, r.mcp, name)) {
+            has = push(a, has, name);
         } else {
-            out = push(w->b->a, out, name);
+            lacks = push(a, lacks, name);
         }
     }
-    if (!out.len) {
+    if (!has.len && !lacks.len) {
         return;
     }
     putobject(w);
-    putstrkey(w, "plugin", p->name);
-    putkey(w, "tools");
+    putstrkey(w, "name", p->name);
+    putkey(w, "has");
     putarray(w);
-    for (iz i = 0; i < out.len; i++) {
-        putstr(w, out[i]);
+    for (iz i = 0; i < has.len; i++) {
+        putstr(w, has[i]);
     }
     putend(w);
-    putintkey(w, "all", all);
+    putkey(w, "lacks");
+    putarray(w);
+    for (iz i = 0; i < lacks.len; i++) {
+        putstr(w, lacks[i]);
+    }
+    putend(w);
     putend(w);
 }
 
 // The roles, for config.get's reply, which the GUI offers for a new
 // session: roles [{name, description, tools: [...], commands: [...],
-// plugins_out: [{plugin, tools: [...], all}]}], the tools a session in
+// plugins: [{name, has: [...], lacks: [...]}]}], the tools a session in
 // it would have (but the desktop's offer and the skills'), the user's
-// own commands it may have, and the plugins with tools that its list
-// leaves out: those tools, and whether they are all the plugin offers.
-// Its names go in the output's own arena, not a copy of it, which the
-// output would grow over.
+// own commands it may have, and each plugin's tools that it has and
+// lacks. Its names go in the output's own arena, not a copy of it,
+// which the output would grow over.
 static void putroles(Engine *e, JsonOut *w)
 {
     Slice<Str>  names = rolenames(e, w->b->a);
@@ -26927,15 +26941,15 @@ static void putroles(Engine *e, JsonOut *w)
         putkey(w, "commands");
         putarray(w);
         for (iz k = 0; k < cmds.len; k++) {
-            if (cmdallowed(r.mcp, cmds[k])) {
+            if (toolgiven(e->cfg, *w->b->a, r.mcp, cmds[k])) {
                 putstr(w, cmds[k]);
             }
         }
         putend(w);
-        putkey(w, "plugins_out");
+        putkey(w, "plugins");
         putarray(w);
         for (iz k = 0; k < e->cfg->plugs.len; k++) {
-            putplugout(e->cfg, w, r, &e->cfg->plugs[k]);
+            putroleplug(e->cfg, w, r, &e->cfg->plugs[k]);
         }
         putend(w);
         putend(w);
@@ -26965,7 +26979,7 @@ static void taskroles(Engine *e, Arena *perm, Arena scratch, ToolEnv *te)
         print(&text, r.desc.len ? utf8head(r.desc, 300) : Str("(no description)"));
         b32 every = 1;  // of the user's own commands and plugin tools too
         for (iz k = 0; k < cmds.len; k++) {
-            every &= cmdallowed(r.mcp, cmds[k]);
+            every &= cmdallowed(r.mcp, cmds[k]) || cfgnamed(e->cfg, scratch, cmds[k]);
         }
         if (every && !(r.deny & ~(TOOL_OFFMASK|TOOL_PLANMASK|TOOL_ASKMASK))) {
             print(&text, " (every tool)");
@@ -26981,7 +26995,7 @@ static void taskroles(Engine *e, Arena *perm, Arena scratch, ToolEnv *te)
             }
         }
         for (iz k = 0; k < cmds.len; k++) {
-            if (cmdallowed(r.mcp, cmds[k])) {
+            if (toolgiven(e->cfg, scratch, r.mcp, cmds[k])) {
                 print(&text, any ? Str(", ") : Str(" "));
                 print(&text, cmds[k]);
                 any = 1;
@@ -27061,6 +27075,28 @@ static Str submodel(Engine *e, Arena *perm, Arena scratch, Str model, Str which,
     }
     print(&b, names.len>40 ? Str(", ...") : Str(""));
     print(&b, names.len ? Str(".") : Str("(none)."));
+    return finish(&b);
+}
+
+// A parent's list of tools as its subagents take it, in a: without the
+// commands and plugins' tools for roles that name them (cfgnamed), as
+// the parent's role did, not theirs.
+static Str passedtools(Config *c, Arena *a, Str list)
+{
+    if (!list.data) {
+        return list;
+    }
+    Slice<Str> cmds  = cfgcommands(a, c->user);
+    Slice<Str> plugs = cfgplugtoolnames(a, c->plugs);
+    Buf        b(a, list.len + 256);
+    print(&b, list);
+    for (iz i = 0; i < cmds.len+plugs.len; i++) {
+        Str name = i<cmds.len ? cmds[i] : plugs[i-cmds.len];
+        if (cmdallowed(list, name, 1) && cfgnamed(c, *a, name)) {
+            print(&b, " -");
+            print(&b, name);
+        }
+    }
     return finish(&b);
 }
 
@@ -27165,11 +27201,10 @@ static Session *newchild(Session *p, Arena scratch, iz k, Args *args, Str *err,
                  deskdeny(e, scratch, 1) | skilldeny(e) | webdeny(e) |
                  (p->te.deny & TOOL_TERMMASK) | termdeny(e, 1) |
                  TOOL_PLANMASK | TOOL_ASKMASK;
-    Str filter   = r.edits.data && p->mcpfilter.data
-                   ? roletools(&scratch, p->mcpfilter, r.edits)  // as below, edited
-                   : r.mcp;
-    s->mcpfilter = filter.data ? clone(&s->perm, filter) :
-                   p->mcpfilter.data ? clone(&s->perm, p->mcpfilter) : Str{};
+    Str from1    = passedtools(e->cfg, &scratch, p->mcpfilter);
+    Str filter   = !r.mcp.data ? from1 :
+                   r.edits.data && from1.data ? roletools(&scratch, from1, r.edits) : r.mcp;
+    s->mcpfilter = filter.data ? clone(&s->perm, filter) : Str{};
     s->te.deny  |= lazydeny(e, s->mcpfilter);
     for (iz i = 0; i < p->mcpopen.len; i++) {
         // Those its parent opened, as far as its own filter allows

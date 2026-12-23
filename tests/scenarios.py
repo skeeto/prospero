@@ -29354,7 +29354,7 @@ def plugin_tool_role(t):
     """Plugin tools come with roles as commands do: a role naming one
     has it alone, * -NAME takes one away, and a built-in model's session
     with no role has none, though a role gives it its tools; the task
-    tool lists each role's, and config.get what each leaves out:
+    tool lists each role's, and config.get what each has and lacks:
     "default" does, and a list that begins with -NAME does not."""
     plugin(t, "x", "testtool")
     addconfig(t, "[role reader]\ndescription = Reader\ntools = read tt_echo\n"
@@ -29389,15 +29389,54 @@ def plugin_tool_role(t):
         nofetch = lines.get("- nofetch", "")
         t.check(nofetch.endswith(", tt_echo, tt_wait, tt_fail, tt_trap, tt_display)"),
                 f"no fetch {nofetch!r}")
-        out = {x["name"]: x["plugins_out"] for x in h.call("config.get")["roles"]}
+        out = {x["name"]: x["plugins"] for x in h.call("config.get")["roles"]}
         every = ["tt_echo", "tt_fetch", "tt_wait", "tt_fail", "tt_trap", "tt_display"]
-        want = {"explore": [{"plugin": "x", "tools": every, "all": 1}],
-                "general": [],
-                "reader": [{"plugin": "x", "tools": every[1:], "all": 0}],
-                "nofetch": [{"plugin": "x", "tools": ["tt_fetch"], "all": 0}],
-                "listed": [{"plugin": "x", "tools": every, "all": 1}],
-                "edited": []}
-        t.check(out == want, f"left out: {out}")
+
+        def row(has):
+            return [{"name": "x", "has": has, "lacks": [n for n in every if n not in has]}]
+        want = {"explore": row([]), "general": row(every), "reader": row(["tt_echo"]),
+                "nofetch": row([n for n in every if n != "tt_fetch"]),
+                "listed": row([]), "edited": row(every)}
+        t.check(out == want, f"each role's: {out}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=40)
+def offer_roles(t):
+    """With offer = roles a command and a plugin's tools go only to roles
+    that name them (#168): not to a session with no role, nor to one with
+    "*". A subagent doesn't take them from its parent, at any depth, but
+    has those its own role names."""
+    plugin(t, "x", "testtool", _offer="roles")
+    P = argvprog(t, t.host.join(t.base, "bin"), "printargs")
+    addconfig(t, f"[command lister]\nprogram = {P.program}\nusage = lister {P.hidden}<word>\n"
+                 "offer = roles\n"
+                 "[role main]\ndescription = Main\ntools = +lister +tt_echo\n"
+                 "[role nolist]\ndescription = No list\n"
+                 "[role edit]\ndescription = Edits\ntools = -edit\n"
+                 "[role star]\ndescription = Star\ntools = *\n"
+                 "[role named]\ndescription = Named\ntools = read tt_echo\n")
+    h = t.headless()
+    try:
+        def offered(**kw):
+            sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake", **kw)["sid"]
+            pre = prefixes(t, sid)[0]
+            return [x["name"] for x in pre.get("commands", []) + pre.get("plugin_tools", [])]
+        t.check(offered() == [], "no role: neither")
+        for role, want in (("nolist", []), ("general", []), ("explore", []), ("edit", []),
+                           ("star", []), ("named", ["tt_echo"]), ("main", ["lister", "tt_echo"])):
+            got = offered(role=role)
+            t.check(got == want, f"{role}: {got}")
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake", role="main")["sid"]
+        h.send("prompt", sid=sid, text="go")
+        t.check(ended(h, sid, 1)["why"] == "done", "the turn")
+        said = [report(e["text"]) for e in h.all("tool.end", sid)]
+        t.check(len(said) == 7 and said[:6] == ["has neither"]*4 + ["has tt_echo",
+                                                                    "has lister tt_echo"],
+                f"subagents: {said}")
+        t.check(len(said) == 7 and "has neither" in said[6], f"nested: {said[6:]}")
     finally:
         rc = h.close()
     t.check(rc == 0, f"headless exit {rc}")
