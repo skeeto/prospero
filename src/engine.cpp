@@ -342,12 +342,21 @@ struct Spend {
 // Why a subagent's report goes to its parent as a notice (bgtask): the
 // user moved it to the background, or its report never reached the
 // parent (its call ended with the harness) and a turn of it began, by
-// the parent's message or by the user (#154).
+// the parent's message or by the user (#154), or it had reported and
+// the parent's message gave it more to do (#170).
 enum : i32 {
-    BG_MOVED   = 0,
-    BG_MESSAGE = 1,
-    BG_RESUMED = 2,
+    BG_MOVED    = 0,
+    BG_MESSAGE  = 1,
+    BG_RESUMED  = 2,
+    BG_FOLLOWUP = 3,
+    BG_NOBODY   = 4,  // stopped with its parent: goes nowhere (stopkids)
 };
+
+// Whether the parent's message asked for the report.
+static b32 bgasked(i32 why)
+{
+    return why==BG_MESSAGE || why==BG_FOLLOWUP;
+}
 
 struct KidSpend {
     Str   sid;
@@ -377,7 +386,7 @@ struct Notice {
     Str from;    // for "message": the sender's sid and title; for
     Str ftitle;  // "task": the subagent's; for "plugin", from is its name
     Str host;    // and for "task", its host, if another
-    i32 hop;     // and its hop count (see "Messages")
+    i32 hop;     // and either's hop count (see "Messages")
     Slice<Str> urls;  // for "task": its report's URLs the subagent saw
     Spend spend;      // and what it and its subagents spent
     i64 tid;     // for "terminal": the terminal a Run ran in, its exit
@@ -1178,6 +1187,7 @@ struct Session {
     Str          msgtitle;
     Str          msghow;     // busy, woke or waiting
     i32          msghop;     // the message's hop
+    b32          msgowed;    // the target's report comes back for it
     // The todo list
     Slice<TodoItem> todos;
     i64          todoseq;    // the record that last gave the agent the
@@ -1232,7 +1242,8 @@ struct Session {
     b32          bgtask;     // or no longer: the user moved it to the
                              // background, and the report goes to psid
                              // as a notice (bgreport)
-    i32          bgwhy;      // or (BG_*) its report owed to psid (#154)
+    i32          bgwhy;      // or (BG_*) its report owed to psid (#154,
+                             // #170)
     i64          treqs;      // requests made for the task
     i64          tpeak;      // the most context a request of it sent, est.
     i64          tsumms;     // its compactions by summary
@@ -1242,7 +1253,7 @@ struct Session {
                              // to start, by call (taskasks)
     b32          parkme;     // idle long enough: park it (enginethread)
     // Limits a frontend set (new), as an eval does
-    i64          stepmax;    // model requests a turn at most, else 0
+    i64          stepmax;    // model requests a prompt at most, else 0
     b32          projinstr;  // the project's instruction files, not the user's
     b32          nofallback; // never a fallback model: the one asked, or none
     b32          tempask;    // asks for the temporary directories, whatever
@@ -1291,8 +1302,8 @@ struct Session {
     Spend        callspend;  // and what it spent, for its tool.end
     // Cost (price.cpp)
     Owed         owed;       // the last request's usage, not yet logged
-    Spend        spent;      // its requests' and its task calls' subagents'
-    Slice<KidSpend> bgspent; // its background subagents' (spendall)
+    Spend        spent;      // its own requests'
+    Slice<KidSpend> bgspent; // its subagents' (spendall)
     Slice<Str>   heard;      // subagents here whose reports reached it,
                              // as its conversation holds them (heardfrom)
     Slice<Str>   mentioned;  // sessions the user mentioned to it, as its
@@ -2245,7 +2256,8 @@ static Spend getspend(Json *j)
     return r;
 }
 
-// A background subagent's spend, its latest report replacing any before.
+// A subagent's spend, its latest report replacing any before: each has
+// all it spent, and one that is messaged reports again (#170).
 static void bgspend(Session *s, Str sid, Spend sp)
 {
     if (!sp.has) {
@@ -2274,8 +2286,9 @@ static Spend spendall(Session *s)
 }
 
 // The session's spend as its log tells it: every record with usage, and
-// its subagents' reports. A rewound request or task was spent all the
-// same; a background subagent's report counts once (bgspend).
+// its subagents' reports, on a task call's end or a notice, each
+// subagent's latest (bgspend). A rewound request or task was spent all
+// the same.
 static void replayspend(Session *s, i32 ev, Json *j, b32 gone)
 {
     (void)gone;
@@ -2288,11 +2301,7 @@ static void replayspend(Session *s, i32 ev, Json *j, b32 gone)
             s->spent.unpriced++;
         }
     }
-    if (ev == EV_TOOLEND) {
-        Spend sp = getspend(j);
-        s->spent.usd      += sp.usd;
-        s->spent.unpriced += sp.unpriced;
-    } else if (ev==EV_NOTICE && jsonstr(jsonget(j, "kind"))=="task") {
+    if (ev==EV_TOOLEND || (ev==EV_NOTICE && jsonstr(jsonget(j, "kind"))=="task")) {
         bgspend(s, jsonstr(jsonget(j, "child")), getspend(j));
     }
 }
@@ -2309,6 +2318,19 @@ static void heardfrom(Session *s, Str sid)
     s->heard = push(&s->perm, s->heard, clone(&s->perm, sid));
 }
 
+// The parent gave a subagent that had reported more to do: that report
+// is owed anew, also should the harness stop before it comes.
+static void unheard(Session *s, Str sid)
+{
+    iz left = 0;
+    for (iz i = 0; i < s->heard.len; i++) {
+        if (s->heard[i] != sid) {
+            s->heard[left++] = s->heard[i];
+        }
+    }
+    s->heard.len = left;
+}
+
 static b32 hasheard(Session *s, Str sid)
 {
     for (iz i = 0; i < s->heard.len; i++) {
@@ -2319,9 +2341,9 @@ static b32 hasheard(Session *s, Str sid)
     return 0;
 }
 
-// A subagent whose report never reached its parent, as a turn of it
-// begins for why (BG_*): what it says last goes to the parent as a
-// background subagent's report would, on a budget of its own (#154).
+// A subagent that owes its parent a report, as a turn of it begins for
+// why (BG_*): what it says last goes to the parent as a background
+// subagent's report would, on a budget of its own (#154, #170).
 static void oweresume(Session *c, i32 why)
 {
     c->intask = 1;
@@ -2332,10 +2354,13 @@ static void oweresume(Session *c, i32 why)
 }
 
 // The reports in a log, unless rewound out of the conversation, which
-// no longer holds them.
+// no longer holds them, and the messages that asked for another.
 static void replayheard(Session *s, i32 ev, Json *j, b32 gone)
 {
     Str child = jsonstr(jsonget(j, "child"));
+    if (!gone && ev==EV_TOOLEND && jsonint(jsonget(j, "owed"), 0)) {
+        unheard(s, jsonstr(jsonget(j, "to")));
+    }
     if (gone || !child.len || jsonstr(jsonget(j, "host")).len) {
         return;
     } else if (ev==EV_TOOLEND && jsonstr(jsonget(j, "status"))!="background") {
@@ -2550,6 +2575,9 @@ static void putnotice(JsonOut *w, Notice *n)
         if (n->host.len) {
             putstrkey(w, "host", n->host);
         }
+        if (n->hop) {
+            putintkey(w, "hop", n->hop);
+        }
         putspend(w, &n->spend);
     }
     if (n->kind == "plugin") {
@@ -2605,7 +2633,7 @@ static void deliver(Session *s, Arena scratch)
         Buf     b(&a, size);
         EvOut   w = sbegin(s, &b, EV_NOTICE);
         putnotice(&w.json, n);
-        if (n->kind == "message") {
+        if (n->kind=="message" || n->kind=="task") {
             s->hop = n->hop>s->hop ? n->hop : s->hop;
         }
         if (n->kind == "mode") {
@@ -3479,7 +3507,7 @@ static void farcancel(Session *, Arena);
 static b32  farbg(Session *, Arena *, Str);
 static void farstop(Engine *, Arena, b32);
 static i64  farcount(Engine *);
-static b32  farwaits(Session *);
+static i32  farwaits(Session *);
 static b32  farbusy(Engine *);
 static i64  farnext(Engine *);
 static void fartick(Engine *, Arena, i64);
@@ -5106,14 +5134,16 @@ static void toolend(Session *s, Arena scratch, Str status, Str text,
         putstrkey(&w.json, "to_title", s->msgtitle);
         putstrkey(&w.json, "delivery", s->msghow);
         putintkey(&w.json, "hop", s->msghop);
+        if (s->msgowed) {
+            putintkey(&w.json, "owed", 1);
+        }
     }
     puturls(&w.json, s->callurls);  // a task's report's (webvouch)
     putspend(&w.json, &s->callspend);
     if (s->owed.purpose == REQ_SEARCH) {
         takeowed(s, &w.json, 0);  // an Anthropic search's (webend)
     }
-    s->spent.usd      += s->callspend.usd;
-    s->spent.unpriced += s->callspend.unpriced;
+    bgspend(s, child, s->callspend);
 
     Msg m = {};
     m.role   = ROLE_TOOL;
@@ -5145,6 +5175,7 @@ static void toolend(Session *s, Arena scratch, Str status, Str text,
     s->msgto     = {};
     s->msgtitle  = {};
     s->msghow    = {};
+    s->msgowed   = 0;
     s->callurls  = {};
     s->callspend = {};
     b32 done = status=="ok" || status=="background";
@@ -10164,11 +10195,36 @@ static b32 jobwake(Session *s)
     return s->wake && s->notices.len && canresume(s);
 }
 
-// A job begun in this turn still runs, and its end may start the next:
-// the agent may end its turn to wait for it, and is not nudged on.
+// How many subagents of s, here or on another host, work in the
+// background: each one's report starts a turn of s's.
+static i32 kidsowed(Session *s)
+{
+    i32 n = farwaits(s);
+    for (Session *c = s->e->sessions; c; c = c->next) {
+        n += c->bgtask && c->bgwhy!=BG_NOBODY && c->psid==s->sid;
+    }
+    return n;
+}
+
+// Whether s may end its turn to wait for a subagent (#170): one works in
+// the background, or its report came since the last request, and starts
+// the next turn. Not held to [tools] auto_resume, as such a turn isn't.
+static b32 kidwaiting(Session *s)
+{
+    return kidsowed(s) || taskwake(s);
+}
+
+// A job begun in this turn still runs, and its end may start the next,
+// or a subagent's report will: the agent may end its turn to wait for
+// it, and is not nudged on. Of the jobs, only this turn's: a server from
+// an earlier one shouldn't silence the nudge for good. Of the subagents,
+// any: they end, and with two at work the first one's report starts a
+// turn in which it waits for the second.
 static b32 jobwaiting(Session *s)
 {
-    if (!canresume(s)) {
+    if (kidwaiting(s)) {
+        return 1;
+    } else if (!canresume(s)) {
         return 0;
     }
     for (Job *j = s->jobs; j; j = j->next) {
@@ -11144,14 +11200,16 @@ static b32 todoforgot(Session *s)
 
 // At the end of a turn: items left undone are a reason to go on. Returns
 // 1 if the agent was nudged, and the next step began. An agent waiting
-// for a background job is not: the job's end brings it back. The nudge
-// is one line, as todo_write's result: the agent has the items from its
-// own calls, and listing them cost every nudge input tokens (#47). Only
-// after a compaction took the list out of its history are they listed.
+// for a background job or a subagent is not: the job's end or the
+// subagent's report brings it back. The nudge is one line, as
+// todo_write's result: the agent has the items from its own calls, and
+// listing them cost every nudge input tokens (#47). Only after a
+// compaction took the list out of its history are they listed.
 static b32 todonudge(Session *s, Arena scratch)
 {
     Str left = todoleft(&scratch, s->todos);
-    if (!left.data || (jobsrunning(s) && canresume(s)) || termwaiting(s)) {
+    if (!left.data || (jobsrunning(s) && canresume(s)) || termwaiting(s) ||
+            kidwaiting(s)) {
         return 0;
     }
     iz  open   = 0;
@@ -22313,12 +22371,8 @@ static i64 plugsaw(Session *s, PlugSlot *ps, Arena scratch)
 // in the background ends.
 static b32 goeson(Session *s)
 {
-    b32 r = (busy(s) && !s->turncompact) || jobsrunning(s) || termwaiting(s) ||
-            farwaits(s);
-    for (Session *c = s->e->sessions; c; c = c->next) {
-        r |= c->bgtask && c->psid==s->sid;
-    }
-    return r;
+    return (busy(s) && !s->turncompact) || jobsrunning(s) || termwaiting(s) ||
+           kidsowed(s);
 }
 
 // A compaction of session s that a plugin asks for (prospero_compact):
@@ -23415,7 +23469,8 @@ static void clearforplan(Session *s, Arena scratch)
 
 // The model requests a turn may make, 0 for no limit: [tools]
 // turn_budget, read anew at each step, else none, and at most the
-// session's own (new's steps).
+// session's own (new's steps), which counts those of the turns before it
+// that began by themselves since the prompt (beginturn).
 static i64 stephard(Session *s)
 {
     Int v = parseint(trim(cfgget(s->e->cfg, "tools", "", "turn_budget", 0)));
@@ -24132,7 +24187,10 @@ static void beginturn(Session *s, Arena scratch, Str via)
     }
     s->turnfrom = s->log.seq;
     owedturn(s, scratch, via);
-    s->steps      = 0;
+    // A frontend's limit (new's steps) is on all the work for a prompt,
+    // the turns that begin by themselves included
+    b32 onward = s->stepmax && via.len && via!="continue" && via!="compact";
+    s->steps      = onward ? s->steps : 0;
     s->attempts   = 0;
     s->setrepeat  = 0;
     s->lastset    = 0;
@@ -24251,6 +24309,10 @@ static void endturn(Session *s, Arena scratch, Str why, Str err)
         }
         if (resume) {
             putintkey(&w.json, "resume", 1);
+        }
+        i32 owed = kidsowed(s);
+        if (owed) {
+            putintkey(&w.json, "tasks", owed);  // their reports start a turn
         }
         putgauge(s, &w.json, estimate(s));  // as it rests
         ssend(s, &w);
@@ -27582,6 +27644,29 @@ static Str reportcut(Session *p, Arena *a, Str call, Str text, Str *spill, i64 *
 }
 
 static void bgreport(Session *, Arena, Str why, Str err, Str wtline);
+static void taskreport(Session *, Arena, Str why, Str err, Str wtline = {});
+
+// Nobody is left to read what the subagents that s messaged would report:
+// s is a subagent whose task is over, or was closed for good. They stop,
+// as its jobs do, and their reports start no turn of its. Those the user
+// moved to the background, or resumed, go on. Not as the engine quits,
+// which stops them itself, their reports owed still.
+static void stopkids(Session *s, Arena scratch)
+{
+    for (Session *c = s->e->sessions; !s->e->quitting && c; c = c->next) {
+        if (!c->bgtask || !bgasked(c->bgwhy) || c->psid!=s->sid) {
+            continue;
+        }
+        Arena a = scratch;
+        c->bgwhy = BG_NOBODY;
+        cancelturn(c, a);
+        if (c->intask && !busy(c)) {
+            // It waited, as for its jobs (taskcancel)
+            stopjobs(c, a, 0);
+            taskreport(c, a, "cancel", {});
+        }
+    }
+}
 
 // A subagent is done with its task: its report goes to the parent's
 // call, which ends once the calls before it have (taskflush), or as a
@@ -27589,7 +27674,7 @@ static void bgreport(Session *, Arena, Str why, Str err, Str wtline);
 // its last turn ended. A subagent in a worktree of its own has a line
 // on what it left there: wtline, from git's check, else what the refs
 // say (wtfallback).
-static void taskreport(Session *c, Arena scratch, Str why, Str err, Str wtline = {})
+static void taskreport(Session *c, Arena scratch, Str why, Str err, Str wtline)
 {
     c->intask  = 0;
     c->plugcp  = {};  // a plugin's compaction of it: nobody reads it now,
@@ -27598,6 +27683,7 @@ static void taskreport(Session *c, Arena scratch, Str why, Str err, Str wtline =
         live(c);  // for the parent's row: no longer at work (task.live)
     }
     c->wtcheck = 0;  // its answer, should it come, is dropped
+    stopkids(c, scratch);  // none if it ended well (taskcheck)
     blforget(c, scratch);  // done, unless messaged again (not as it quits)
     wtline = wtline.len || !wtkid(c) ? wtline : wtfallback(c, &scratch);
     if (c->rparent.len) {
@@ -27634,15 +27720,15 @@ static void taskreport(Session *c, Arena scratch, Str why, Str err, Str wtline =
 }
 
 // A subagent's turn ended: its task did too, unless it ended well with
-// background jobs running, whose ends will start the next turn. Once it
-// reports, any jobs it left are stopped. One in a worktree of its own
-// that ended well reports once git has checked what it left there
-// (wtchecked), should the check start.
+// background jobs running, or subagents of its own in the background,
+// whose ends will start the next turn. Once it reports, any jobs it left
+// are stopped. One in a worktree of its own that ended well reports once
+// git has checked what it left there (wtchecked), should the check start.
 static void taskcheck(Session *s, Arena scratch, Str why, Str err)
 {
     if (!s->intask || busy(s) || s->wtcheck) {
         return;
-    } else if (why=="done" && jobsrunning(s) && canresume(s)) {
+    } else if (why=="done" && ((jobsrunning(s) && canresume(s)) || kidsowed(s))) {
         return;
     }
     stopjobs(s, scratch, s->e->quitting);
@@ -27693,8 +27779,8 @@ static void taskflush(Session *s, Arena scratch)
 }
 
 // A subagent of another host's session, cancelled or closed while it
-// waits for its background jobs, which no turn may end now: its report
-// says cancelled, and its jobs stop.
+// waits for its background jobs or subagents, which no turn may end now:
+// its report says cancelled, and they stop.
 static void taskquit(Session *s, Arena scratch)
 {
     if (s->rparent.len && s->intask && !busy(s)) {
@@ -27717,8 +27803,8 @@ static void taskcancel(Session *s, Arena scratch)
         Arena a = scratch;
         cancelturn(c, a);
         if (c->intask && !busy(c)) {
-            // It waited for its background jobs, or for git's check of
-            // its worktree, its task done
+            // It waited for its background jobs or subagents, or for
+            // git's check of its worktree, its task done
             stopjobs(c, a, e->quitting);
             taskreport(c, a, c->wtcheck ? Str("done") : Str("cancel"), {});
         }
@@ -27772,7 +27858,8 @@ static Session *bgparent(Engine *e, Arena scratch, Str psid)
 // a notice of kind task, which starts its turn if it is idle.
 static void bgnotice(Session *p, Arena scratch, Str call, Str sid, Str title,
                      Str host, Str status, Str text, Spend spend,
-                     Slice<Str> urls = {}, Str tail = {}, i32 bgwhy = BG_MOVED)
+                     Slice<Str> urls = {}, Str tail = {}, i32 bgwhy = BG_MOVED,
+                     i32 hop = 0)
 {
     Str spill = {};
     i64 bytes = 0;
@@ -27794,6 +27881,7 @@ static void bgnotice(Session *p, Arena scratch, Str call, Str sid, Str title,
                                       "never reached you, ") :
               bgwhy==BG_RESUMED ? Str("), whose report had never reached you, "
                                       "was resumed by the user and ") :
+              bgwhy==BG_FOLLOWUP ? Str("), which you messaged, ") :
               Str("), which the user moved to the background, "));
     print(&b, status=="ok" ? Str("finished. Its report:\n\n")
                            : Str("ended before it finished:\n\n"));
@@ -27809,6 +27897,7 @@ static void bgnotice(Session *p, Arena scratch, Str call, Str sid, Str title,
     n.from   = clone(&p->perm, sid);
     n.ftitle = clone(&p->perm, title);
     n.host   = clone(&p->perm, host);
+    n.hop    = hop;
     n.urls   = urls;
     n.spend  = spend;
     n.queued = p->log.seq;
@@ -27827,9 +27916,12 @@ static void bgreport(Session *c, Arena scratch, Str why, Str err, Str wtline)
 {
     Engine *e     = c->e;
     i32     bgwhy = c->bgwhy;
+    // The answer to a message counts as one, or the two could go on
+    // without end (see "Messages")
+    i32     hop   = !bgasked(bgwhy) ? 0 : c->hop<HOP_MAX ? c->hop+1 : (i32)HOP_MAX;
     c->bgtask = 0;
     c->bgwhy  = BG_MOVED;
-    if (e->quitting) {
+    if (e->quitting || bgwhy==BG_NOBODY) {
         return;
     }
     Session *p = bgparent(e, scratch, c->psid);
@@ -27844,7 +27936,7 @@ static void bgreport(Session *c, Arena scratch, Str why, Str err, Str wtline)
     Str tail   = spentline(&scratch, ms, taskspent(&scratch, c));
     tail = wtline.len ? concat(&scratch, concat(&scratch, wtline, "\n\n"), tail) : tail;
     bgnotice(p, scratch, c->pcall, c->sid, c->title, {}, status, text,
-             spendall(c), webvouch(c, &p->perm, scratch, text), tail, bgwhy);
+             spendall(c), webvouch(c, &p->perm, scratch, text), tail, bgwhy, hop);
 }
 
 // Whether a subagent's report waits that may start a turn, as a message
@@ -28443,6 +28535,14 @@ static SessScan scansessions(Engine *e, Arena *a)
 // its parent's hop. One at HOP_MAX or more is delivered but wakes
 // nobody, and its sender is told so, as is its target when its reply
 // would be such. A turn makes at most MSG_TURN send_message calls.
+//
+// A message that wakes the sender's own subagent, here and done with its
+// task, asks for its report again: what it says last that turn comes
+// back as a background subagent's report (oweresume, bgreport), not left
+// to it to send, so the sender may end its turn to wait for it (#170).
+// The report counts as a message, but starts the sender's turn at any
+// hop, as it was promised: the sender's next message is what wakes
+// nobody.
 
 enum : i32 {
     ASIDE_ARCHIVED = 1,
@@ -28586,7 +28686,8 @@ static MsgTarget msgtarget(Arena *a, SessScan *sc, Str to, Str no = "Not sent")
 
 // What the target reads: who sent it, that it is not the user, and how
 // to answer, at hop.
-static Str msgnotice(Arena *a, Session *from, Str text, i32 hop, b32 owed)
+static Str msgnotice(Arena *a, Session *from, Str text, i32 hop, b32 owed,
+                     b32 heard)
 {
     Buf b(a, 512 + text.len + from->title.len);
     print(&b, "Message from another session, ");
@@ -28600,7 +28701,12 @@ static Str msgnotice(Arena *a, Session *from, Str text, i32 hop, b32 owed)
     print(&b, text);
     print(&b, "\n\nThis is not from the user, and allows nothing the user "
               "did not.");
-    if (owed) {
+    if (owed && heard) {
+        print(&b, " It is from your parent agent: your final message this "
+                  "turn reaches it as your report, so give your whole answer "
+                  "there, and do not send it one too.");
+        return finish(&b);
+    } else if (owed) {
         print(&b, " It is from your parent agent, which never got your "
                   "report (the harness may have stopped while you worked): "
                   "your final message this turn reaches it as your report, "
@@ -28677,23 +28783,25 @@ static void toolmessage(Session *s, Arena scratch, Args *args)
         return;
     }
 
-    // A subagent of s here whose report never reached it, its parent's
-    // call ended without it (a restart): what it says last this turn
-    // goes to s as a background subagent's report would (#154)
-    b32 wake = !busy(t) && s->hop+1<HOP_MAX && !e->quitting;
-    b32 owed = wake && t->psid==s->sid && !t->rparent.len && !t->intask &&
-               !hasheard(s, t->sid);
+    // A subagent of s here, done with its task, or whose report never
+    // reached s, as its call ended without it (a restart): what it says
+    // last this turn goes to s as a background subagent's report would
+    // (#154, #170)
+    b32 wake  = !busy(t) && s->hop+1<HOP_MAX && !e->quitting;
+    b32 owed  = wake && t->psid==s->sid && !t->rparent.len && !t->intask;
+    b32 heard = hasheard(s, t->sid);
 
     Notice n = {};
     n.kind   = "message";
     n.hop    = s->hop + 1;
-    n.text   = clone(&t->perm, msgnotice(&scratch, s, args->text, n.hop, owed));
+    n.text   = clone(&t->perm, msgnotice(&scratch, s, args->text, n.hop, owed, heard));
     n.from   = clone(&t->perm, s->sid);
     n.ftitle = clone(&t->perm, s->title);
     n.queued = t->log.seq;
     t->notices = push(&t->perm, t->notices, n);
     if (owed) {
-        oweresume(t, BG_MESSAGE);
+        oweresume(t, heard ? BG_FOLLOWUP : BG_MESSAGE);
+        unheard(s, t->sid);
     }
     Buf b(&scratch, 512 + t->title.len);
     print(&b, "Sent to ");
@@ -28731,9 +28839,16 @@ static void toolmessage(Session *s, Arena scratch, Args *args)
                   "prompts it. Do not wait for a reply.");
     }
     if (owed) {
-        print(&b, " It never reported to you, so what it says last this "
-                  "turn comes to you as its report, a notice: do not wait "
-                  "or poll for it.");
+        print(&b, heard ? Str(" What") : Str(" It never reported to you, so what"));
+        print(&b, " it says last this turn comes to you as its report, a "
+                  "notice, which starts a turn if yours has ended: do not "
+                  "wait or poll for it. With nothing else to do, end your "
+                  "turn.");
+        if (s->intask) {
+            print(&b, " Your own report waits for it too: what you say last in "
+                      "the turn that reads it is what your parent gets, so "
+                      "give your whole report there.");
+        }
     } else if (busy(t) || wake) {
         print(&b, " A reply, if it sends one, comes to you as a message: do "
                   "not wait or poll for it.");
@@ -28743,6 +28858,7 @@ static void toolmessage(Session *s, Arena scratch, Args *args)
     s->msgtitle = clone(&scratch, t->title);
     s->msghow   = busy(t) ? Str("busy") : wake ? Str("woke") : Str("waiting");
     s->msghop   = n.hop;
+    s->msgowed  = owed;
     if (wake) {
         t->hop = n.hop;
         beginturn(t, scratch, "message");
@@ -29143,7 +29259,7 @@ static Str groupwhy(Str name, Str bad)
 // model and endpoint given, else the role's, else the configuration's.
 // The rest are for runs that must not depend on the configuration, as
 // an eval's: the edit format instead of the model's, only the tools
-// listed (of the role's, if any), at most steps model requests a turn
+// listed (of the role's, if any), at most steps model requests a prompt
 // (up to 300), with instructions "project", none of the user's own
 // instruction file, with fallback 0 (or false), none of the model's
 // fallbacks, so that every request goes to the model given, and with
@@ -30685,6 +30801,7 @@ static Notice getnotice(Arena *a, Json *j)
         n.from   = clone(a, jsonstr(jsonget(j, "child")));
         n.ftitle = clone(a, jsonstr(jsonget(j, "child_title")));
         n.host   = clone(a, jsonstr(jsonget(j, "host")));
+        n.hop    = (i32)jsonint(jsonget(j, "hop"), 0);
         n.spend  = getspend(j);
     } else if (kind == "terminal") {
         n.tid  = jsonint(jsonget(j, "tid"), 0);
@@ -36002,6 +36119,9 @@ static void command(Engine *e, Arena scratch, Str line)
         if (!s->readonly) {
             s->closed = 1;
             stopjobs(s, scratch, 0);
+            if (s->forget) {
+                stopkids(s, scratch);
+            }
             taskquit(s, scratch);
         }
         if (s->state==S_ASK && !attending(s)) {

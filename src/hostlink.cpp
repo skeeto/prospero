@@ -1099,13 +1099,13 @@ static i64 farcount(Engine *e)
     return n;
 }
 
-// Whether a subagent of s's there works in the background.
-static b32 farwaits(Session *s)
+// How many subagents of s's there work in the background.
+static i32 farwaits(Session *s)
 {
-    b32 r = 0;
+    i32 r = 0;
     for (HostLink *l = s->e->links; l; l = l->next) {
         for (HostKid *k = l->kids; k; k = k->next) {
-            r |= k->bg && !k->cancel && k->psid==s->sid;
+            r += k->bg && !k->cancel && k->psid==s->sid;
         }
     }
     return r;

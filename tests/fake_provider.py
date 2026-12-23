@@ -3113,6 +3113,54 @@ def sc_eval_busy(model, n, req):
                                              "offset": 1, "limit": step(req) + 1})
 
 
+def sc_eval_review(model, n, req):
+    """As eval_good, but its edit waits for a subagent it messages again,
+    and comes in the turn that report starts: 7 steps, and the
+    subagent's 2."""
+    k = step(req)
+    if k == 0:
+        yield from eval_reply(model, n, "read", {"path": eval_task(req)[2]})
+    elif k == 1:
+        yield from eval_reply(model, n, "task", {"description": "Reviewer",
+                                                 "prompt": "Review it.",
+                                                 "model": second(model)})
+    elif k == 2:
+        yield from eval_reply(model, n, "sessions", {})
+    elif k == 3:
+        yield from eval_reply(model, n, "send_message", {"to": child_sid(req),
+                                                         "text": "Look again."})
+    elif k == 4:
+        yield from eval_answer(model, "The reviewer has it.")
+    elif k == 5:
+        yield from eval_reply(model, n, "edit", eval_edit(req))
+    else:
+        yield from eval_answer(model, "Done.")
+
+
+def sc_eval_review_b(model, n, req):
+    yield from eval_answer(model, "Fix it.")
+
+
+def sc_eval_review_busy(model, n, req):
+    """As eval_review, but it goes on reading once it heard."""
+    if step(req) < 5:
+        yield from sc_eval_review(model, n, req)
+    else:
+        yield from sc_eval_busy(model, n, req)
+
+
+sc_eval_review_busy_b = sc_eval_review_b
+sc_eval_review_slow = sc_eval_review
+
+
+def sc_eval_review_slow_b(model, n, req):
+    """Its second look never ends."""
+    if step(req):
+        yield S.stall(60)
+    else:
+        yield from sc_eval_review_b(model, n, req)
+
+
 def sc_eval_badpatch(model, n, req):
     """Its first edit fails as each format's typically do, then the second
     is right: 4 steps, passed, with one failed edit. With patch, the patch
@@ -7343,6 +7391,187 @@ def sc_task_restart_msg_b(model, n, req):
 
 
 sc_task_restart_continue_b = sc_task_restart_msg_b
+
+
+def child_sids(req):
+    """The caller's subagents, from the sessions tool's result."""
+    return [l.split()[0] for m in req["messages"] if m.get("role") == "tool"
+            for l in str(m.get("content", "")).splitlines() if "  child  " in l]
+
+
+def child_sid(req):
+    return child_sids(req)[0]
+
+
+def sc_task_review(model, n, req):
+    # A todo list, a reviewer, then a message to it for a second look,
+    # and the turn's end to wait for that, in words that announce work
+    if n == 0:
+        yield from tool(model, n, "todo_write", {"todos": [
+            {"content": "address the review", "status": "in_progress"}]})
+    elif n == 1:
+        yield from tool(model, n, "task", {"description": "Reviewer", "prompt": "Review it.",
+                                           "model": second(model)})
+    elif n == 2:
+        yield from tool(model, n, "sessions", {})
+    elif n == 3:
+        yield from tool(model, n, "send_message", {"to": child_sid(req),
+                                                   "text": "Fixed: look again."})
+    elif n == 4:
+        yield from answer(model, "Let me wait for the reviewer to finish.")
+    elif n == 5:
+        yield from tool(model, n, "todo_write", {"done": ["address the review"]})
+    else:
+        yield from answer(model, "Heard: " + last_user(req)[:300])
+
+
+def sc_task_review_b(model, n, req):
+    # The second look takes a command, and never sends a message back
+    if n == 0:
+        yield from answer(model, "Review: one bug.")
+    elif n == 1:
+        yield from tool(model, n, "shell", {"command": "sleep 1"})
+    else:
+        yield from answer(model, "Review: all good.")
+
+
+sc_task_review_restart = sc_task_review
+
+
+def sc_task_review_restart_b(model, n, req):
+    # The engine dies during the second look
+    if n == 1:
+        yield from tool(model, n, "shell", {"command": "sleep 60"})
+    else:
+        yield from sc_task_review_b(model, n, req)
+
+
+def sc_task_review_loop(model, n, req):
+    # Sends the reviewer back to work each time it reports, up to a cap
+    # well past the hop limit
+    if n == 0:
+        yield from tool(model, n, "task", {"description": "Reviewer", "prompt": "Review it.",
+                                           "model": second(model)})
+    elif n == 1:
+        yield from tool(model, n, "sessions", {})
+    elif n < 32 and (n == 2 or req["messages"][-1]["role"] == "user"):
+        yield from tool(model, n, "send_message", {"to": child_sid(req), "text": "Look again."})
+    else:
+        yield from answer(model, "Sent back.")
+
+
+def sc_task_review_loop_b(model, n, req):
+    yield from answer(model, "Review: still a bug.")
+
+
+def sc_task_review_nested(model, n, req):
+    if n == 0:
+        yield from tool(model, n, "task", {"description": "Lead", "prompt": "Lead it.",
+                                           "model": second(model)})
+    else:
+        yield from answer(model, "Top heard: " + tool_results(req)[0])
+
+
+def sc_task_review_nested_b(model, n, req):
+    # A subagent with a reviewer of its own, whose second look it waits
+    # for, and that reviewer, on the same model
+    k = step(req)
+    if "Lead it." not in task_prompt(req):
+        yield from sc_task_review_b(model, k, req)
+    elif k == 0:
+        yield from tool(model, n, "task", {"description": "Reviewer", "prompt": "Review it.",
+                                           "model": model})
+    elif k == 1:
+        yield from tool(model, n, "sessions", {})
+    elif k == 2:
+        yield from tool(model, n, "send_message", {"to": child_sid(req),
+                                                   "text": "Fixed: look again."})
+    elif k == 3:
+        yield from answer(model, "The reviewer has it.")
+    else:
+        good = "Review: all good." in last_user(req)
+        yield from answer(model, "Lead report: " + ("all good" if good else "not heard"))
+
+
+def sc_task_review_two(model, n, req):
+    # Two reviewers sent back in one turn: the first one's report starts
+    # a turn that waits for the second, in words that announce work
+    if n == 0:
+        yield from tool(model, n, "todo_write", {"todos": [
+            {"content": "address the reviews", "status": "in_progress"}]})
+    elif n < 3:
+        yield from tool(model, n, "task", {"description": f"Reviewer {n}",
+                                           "prompt": f"Review part {n}.",
+                                           "model": second(model)})
+    elif n == 3:
+        yield from tool(model, n, "sessions", {})
+    elif n < 6:
+        yield from tool(model, n, "send_message", {"to": child_sids(req)[n - 4],
+                                                   "text": "Fixed: look again."})
+    elif n < 8:
+        yield from answer(model, "Let me wait for the reviewer to finish.")
+    elif n == 8:
+        yield from tool(model, n, "todo_write", {"done": ["address the reviews"]})
+    else:
+        yield from answer(model, "Heard both.")
+
+
+def sc_task_review_two_b(model, n, req):
+    # Each second look lasts until the test puts its part's flag
+    part = task_prompt(req).split("part ")[1][0]
+    if step(req) == 1:
+        cmd = f"while [ ! -e {part}.flag ]; do sleep 0.1; done"
+        yield from tool(model, n, "shell", {"command": cmd, "timeout": 60})
+    else:
+        yield from answer(model, f"Review of part {part}.")
+
+
+sc_task_review_cancel = sc_task_review_nested
+
+
+def sc_task_review_cancel_b(model, n, req):
+    # As nested, but the second look lasts until it is stopped
+    if "Lead it." not in task_prompt(req) and step(req) == 1:
+        yield from tool(model, n, "shell", {"command": "echo $$ >> tree.pids; exec sleep 60",
+                                            "timeout": 90})
+    else:
+        yield from sc_task_review_nested_b(model, n, req)
+
+
+def sc_cost_review(model, n, req):
+    # As nested, then once more, the lead messaged by its parent
+    if n < 2:
+        yield from sc_task_review_nested(model, n, req)
+    elif n == 2:
+        yield from tool(model, n, "sessions", {})
+    elif n == 3:
+        yield from tool(model, n, "send_message", {"to": child_sid(req), "text": "Any more?"})
+    else:
+        yield from answer(model, "Top is done.")
+
+
+sc_cost_review_b = sc_task_review_nested_b
+
+
+def sc_todo_bgtask(model, n, req):
+    # Items left while a subagent the user moved works: no nudge, since
+    # its report brings the agent back
+    if n == 0:
+        yield from tool(model, n, "todo_write", {"todos": [
+            {"content": "use the report", "status": "in_progress"}]})
+    elif n == 1:
+        yield from tool(model, n, "task", {"description": "Slow child",
+                                           "prompt": "Wait for the flag.",
+                                           "model": second(model)})
+    elif n == 2:
+        yield from answer(model, "Let me wait for the subagent to finish.")
+    elif n == 3:
+        yield from tool(model, n, "todo_write", {"done": ["use the report"]})
+    else:
+        yield from answer(model, "Used it.")
+
+
+sc_todo_bgtask_b = sc_bg_task_b
 
 
 # The web tools: URLs name the run's nonce, so that the pages and the

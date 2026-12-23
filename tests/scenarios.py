@@ -1926,7 +1926,7 @@ def task_restart_msg(t):
     """The engine killed while a subagent works (#154): opened again, its
     parent's message wakes it, and its report comes back as a notice that
     starts the parent's turn. Once heard, as again after a restart, a
-    message to it is an ordinary one."""
+    message to it has it report again, told as a follow-up (#170)."""
     sid, kid = killintask(t)
     h = t.headless()
     try:
@@ -1963,13 +1963,167 @@ def task_restart_msg(t):
         turnend(h, sid)
         quiet(h)
         res = sent(h, sid)  # the first, replayed, and this one
-        t.check(res and "A reply, if it sends one" in res[-1]["text"],
-                f"an ordinary message: {res[-1:]}")
+        t.check(res and "What it says last this turn comes to you as its report" in
+                res[-1]["text"] and "never reported" not in res[-1]["text"],
+                f"a follow-up: {res[-1:]}")
         n = tasknotes(h, sid)
-        t.check(len(n) == 1, f"no second report: {n}")
-        said = [x["text"] for e in h.all("assistant", kid) for x in e["blocks"]
-                if x.get("t") == "text"]
-        t.check(said and said[-1] == "Child report: resumed, plain", f"told plainly: {said}")
+        t.check(len(n) == 2 and "which you messaged, finished." in n[-1]["text"],
+                f"a second report: {n}")
+        msgs = [e["text"] for e in h.all("notice", kid) if e.get("kind") == "message"]
+        t.check(msgs and "never got your report" not in msgs[-1] and
+                "reaches it as your report" in msgs[-1], f"told so: {msgs}")
+    finally:
+        h.call("quit")
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=15)
+def task_review(t):
+    """A message to a subagent that has reported brings its next report
+    (#170): the parent, items left on its list, ends its turn to wait
+    with no nudge, and the report, never sent as a message, starts its
+    next turn. A one-shot run waits for that too."""
+    r = t.run()
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    own, kids = r.sessions()
+    t.check(not r.all("nudge", own), f"no nudges: {r.all('nudge', own)}")
+    kid = kids[0]["sid"]
+    send = [e for e in r.all("tool.end", own) if e.get("to")]
+    t.check(len(send) == 1 and send[0]["delivery"] == "woke" and send[0].get("owed") == 1 and
+            "which was idle and started a turn to read it. What it says last this turn "
+            "comes to you as its report" in send[0]["text"], f"sent {send}")
+    turns = r.all("turn", own)
+    ends = r.all("turn.end", own)
+    t.check(len(turns) == 2 and turns[1].get("via") == "task", f"turns {turns}")
+    t.check(ends[0].get("tasks") == 1 and "tasks" not in ends[1], f"ends {ends}")
+    n = r.all("notice", own)
+    t.check(len(n) == 1 and n[0]["kind"] == "task" and n[0].get("hop") == 2 and
+            report(n[0]["text"]) == f"The subagent \"Reviewer\" (session {kid}), which you "
+                                    f"messaged, finished. Its report:\n\nReview: all good.",
+            f"notice {n}")
+    got = r.all("notice", kid)
+    t.check(len(got) == 1 and "reaches it as your report" in got[0]["text"] and
+            "never got" not in got[0]["text"] and
+            "reply with send_message" not in got[0]["text"], f"the subagent's: {got}")
+    t.check("Review: all good." in r.text(), f"text {r.text()!r}")
+
+
+@scenario(bound=20)
+def task_review_loop(t):
+    """A parent that sends its subagent back at each report stops as two
+    sessions' messages do: the reports count as hops."""
+    h = t.headless()
+    try:
+        sid = msgnew(t, h)
+        h.send("prompt", sid=sid, text="go")
+        turnend(h, sid, 1)
+        quiet(h)
+        res = [(e["delivery"], e["hop"], e.get("owed", 0)) for e in sent(h, sid)]
+        t.check(res == [("woke", 1, 1), ("woke", 3, 1), ("woke", 5, 1), ("woke", 7, 1),
+                        ("waiting", 9, 0)], f"sent {res}")
+        t.check([n.get("hop") for n in tasknotes(h, sid)] == [2, 4, 6, 8],
+                f"reports {tasknotes(h, sid)}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=20)
+def task_review_nested(t):
+    """A subagent that waits for its own subagent's second look reports
+    only after it has heard it."""
+    r = t.run()
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    t.check("Lead report: all good" in r.text(), f"text {r.text()!r}")
+    own, kids = r.sessions()
+    lead = [k["sid"] for k in kids if k["parent"] == own][0]
+    t.check([e.get("via") for e in r.all("turn", lead)] == [None, "task"],
+            f"the lead's turns {r.all('turn', lead)}")
+
+
+@scenario(bound=25)
+def task_review_two(t):
+    """Two subagents messaged in one turn: the first one's report starts
+    a turn that may end to wait for the second, with no nudge, though
+    that turn sent it nothing."""
+    h = t.headless()
+    try:
+        sid = msgnew(t, h)
+        h.send("prompt", sid=sid, text="go")
+        t.check(turnend(h, sid, 1).get("tasks") == 2, f"both work: {h.all('turn.end', sid)}")
+        t.put("1.flag", "")
+        t.check(turnend(h, sid, 2).get("tasks") == 1, f"one does: {h.all('turn.end', sid)}")
+        t.put("2.flag", "")
+        t.check("tasks" not in turnend(h, sid, 3), f"none does: {h.all('turn.end', sid)}")
+        t.check([e.get("via") for e in h.all("turn", sid)] == [None, "task", "task"],
+                f"turns {h.all('turn', sid)}")
+        t.check(["part 1" in tasknotes(h, sid)[0]["text"], "part 2" in tasknotes(h, sid)[1]["text"]]
+                == [True, True], f"reports {tasknotes(h, sid)}")
+        t.check(not h.all("nudge", sid), f"no nudges: {h.all('nudge', sid)}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=25)
+def task_review_cancel(t):
+    """Cancelling the parent of a subagent that waits for its own
+    subagent's second look stops both: the parent's call ends cancelled,
+    the second look's command is killed, and its report, which nobody is
+    left to read, starts no turn."""
+    h = t.headless()
+    try:
+        sid = msgnew(t, h)
+        h.send("prompt", sid=sid, text="go")
+        pids = waitpids(t, "tree.pids", within=15)
+        t.check(pids, "the second look's command started")
+        kids = [e for e in h.all("session") if e.get("parent")]
+        lead = [e["sid"] for e in kids if e["parent"] == sid][0]
+        rev = [e["sid"] for e in kids if e["parent"] == lead][0]
+        end = turnend(h, lead, 1)
+        t.check(end["why"] == "done" and end.get("tasks") == 1, f"the lead waits: {end}")
+        h.call("cancel", sid=sid)
+        end = turnend(h, sid, 1)
+        t.check(end["why"] == "cancel", f"the parent's turn {end}")
+        te = h.all("tool.end", sid)
+        t.check(len(te) == 1 and te[0]["status"] == "cancelled", f"the call {te}")
+        end = turnend(h, rev, 2)
+        t.check(end["why"] == "cancel", f"the second look's turn {end}")
+        t.check(t.gone(pids), f"its command is gone: {pids}")
+        quiet(h)
+        t.check(len(h.all("turn", lead)) == 1 and not h.all("notice", lead),
+                f"the lead stays as it was: {h.all('turn', lead)} {h.all('notice', lead)}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=40, posix=True)
+def task_review_restart(t):
+    """The engine killed during a second look: the report is owed still,
+    and comes once the user has the subagent go on."""
+    h = t.headless()
+    try:
+        sid = msgnew(t, h)
+        h.send("prompt", sid=sid, text="go")
+        turnend(h, sid, 1)
+        kid = h.wait(lambda e: e.get("ev") == "session" and e.get("parent") == sid)["sid"]
+        h.wait(lambda e: e.get("ev") == "tool.start" and e.get("sid") == kid)
+    finally:
+        t.host.killhard(h.p)
+        h.close()
+
+    h = t.headless()
+    try:
+        t.check(h.call("open", sid=sid).get("ok") == 1, "reopened")
+        t.check(h.call("open", sid=kid).get("ok") == 1, "the subagent too")
+        h.send("prompt", sid=kid, text="go on")
+        h.wait(lambda e: e.get("ev") == "turn" and e.get("sid") == sid and
+               e.get("via") == "task")
+        quiet(h)
+        n = tasknotes(h, sid)
+        t.check(len(n) == 1 and "Review: all good." in n[0]["text"], f"notice {n}")
     finally:
         h.call("quit")
         rc = h.close()
@@ -1995,6 +2149,14 @@ def tasknotes(h, sid):
     """The task notices of a session, once each (a replay repeats them)."""
     n = [e for e in h.all("notice", sid) if e.get("kind") == "task"]
     return list({e["seq"]: e for e in n}.values())
+
+
+def taskread(h, sid, n):
+    """Wait until a session's nth task notice has been read, and the turn
+    that read it, one of its own or not, has ended."""
+    h.wait(lambda e: len(tasknotes(h, sid)) >= n)
+    seq = tasknotes(h, sid)[n - 1]["seq"]
+    h.wait(lambda e: e.get("ev") == "turn.end" and e.get("sid") == sid and e["seq"] > seq)
 
 
 @scenario(bound=40, posix=True)
@@ -2840,6 +3002,29 @@ def todo_job(t):
     turns = r.all("turn")
     t.check(len(turns) == 2 and turns[1].get("via") == "job", f"turns {turns}")
     t.check(r.text().endswith("It ran."), f"text {r.text()!r}")
+
+
+@scenario(bound=25)
+def todo_bgtask(t):
+    """Ending a turn while a subagent moved to the background works is
+    not nudged, neither about the todo list nor for words that announce
+    work (#170): its report starts the next turn."""
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        h.send("prompt", sid=sid, text="go")
+        kid = h.wait(lambda e: e.get("ev") == "session" and e.get("parent") == sid)["sid"]
+        h.wait(lambda e: e.get("ev") == "tool.start" and e.get("sid") == kid)
+        t.check(h.call("background", sid=sid).get("ok") == 1, "moved")
+        end = turnend(h, sid, 1)
+        t.check(end["why"] == "done" and end.get("tasks") == 1, f"the turn waits: {end}")
+        t.put("go.flag", "")
+        turnend(h, sid, 2)
+        t.check(h.all("turn", sid)[-1].get("via") == "task", "the report began it")
+        t.check(not h.all("nudge", sid), f"no nudges: {h.all('nudge', sid)}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
 
 
 @scenario(bound=10)
@@ -6093,6 +6278,7 @@ def sandbox_network_held(t):
                 got = h.all("tool.end", kid)[-1]["text"]
                 t.check(("loop-ok" in got) == net, f"woken, its parent {shell}: {got!r}")
                 turnend(h, kid, n + 2)
+                taskread(h, sid, n + 1)  # else its turn holds the next switch
         finally:
             h.close()
     finally:
@@ -11788,6 +11974,47 @@ def cost_task(t):
             end0[0].get("child_unpriced") == 0, f"the parent heard {s1} + {s2}: {end0}")
 
 
+@scenario(conf=priceconf(models=("{model}", "{model2}")), bound=40)
+def cost_review(t):
+    """A subagent messaged again reports all it spent, its first look
+    included: its parent counts the latest report, not one on top of the
+    other, also as it reads its log again."""
+    def spent(*sids):
+        return sum(e["usage"]["microusd"] for s in sids for e in logged(t, s)
+                   if isinstance(e.get("usage"), dict))
+
+    h = t.headless()
+    try:
+        sid = msgnew(t, h)
+        h.send("prompt", sid=sid, text="go")
+        turnend(h, sid, 1)
+        kids = [e for e in h.all("session") if e.get("parent")]
+        lead = [e["sid"] for e in kids if e["parent"] == sid][0]
+        rev = [e["sid"] for e in kids if e["parent"] == lead][0]
+        first = [e["child_microusd"] for e in h.all("tool.end", lead) if e.get("child") == rev]
+        again = [e["child_microusd"] for e in tasknotes(h, lead)]
+        t.check(len(first) == len(again) == 1 and 0 < first[0] < again[0] == spent(rev),
+                f"the lead heard {first}, then {again} of {spent(rev)}")
+        end = [e for e in h.all("tool.end", sid) if e.get("child") == lead]
+        t.check(len(end) == 1 and end[0]["child_microusd"] == spent(lead, rev),
+                f"the parent heard {spent(lead)} + {spent(rev)}: {end}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+    h = t.headless()
+    try:
+        t.check(h.call("open", sid=sid).get("ok") == 1, "reopened")
+        h.send("prompt", sid=sid, text="ask the lead")
+        taskread(h, sid, 1)
+        got = tasknotes(h, sid)
+        t.check(len(got) == 1 and got[0]["child_microusd"] == spent(lead, rev),
+                f"from its log {spent(lead)} + {spent(rev)}: {got}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
 @scenario(conf=priceconf(SMALL), bound=20, alone=True)
 def cost_compaction(t):
     """The summary request's cost, on its compact record."""
@@ -12315,6 +12542,42 @@ def eval_limits(t):
     t.check(f"- {mixed} replace: repaired 1 x arguments were a JSON string holding "
             "the object, 1 x matched ignoring trailing whitespace; retried 1 x "
             "transient\n" in out, f"repairs:\n{out}")
+
+
+@scenario(bound=40)
+def eval_review(t):
+    """A run goes on while its agent waits for a subagent it messaged
+    again, and through the turn that report starts, in the limits of one:
+    its steps count on, and its time, once up in the wait, ends it there,
+    the subagent's work with it."""
+    suite = {"typo.ini": "prompt = Change wrold to world in greet.txt.\nfixture = base\n"
+                         "patch = typo.patch\nexpect = base\ntimeout = 5\nsteps = 8\n",
+             "base/greet.txt": EVAL_SUITE["base/greet.txt"],
+             "typo.patch": EVAL_SUITE["typo.patch"]}
+    slow, good, busy = [evalmodel(t, a) for a in
+                        ("eval_review_slow", "eval_review", "eval_review_busy")]
+    for a in ("eval_review_slow_b", "eval_review_b", "eval_review_busy_b"):
+        evalmodel(t, a)
+    rc, recs, out, err = evalrun(t, ("rev", suite), [slow, good, busy],
+                                 ["-f", "replace", "-j", "1"])
+    t.check(rc == 0 and len(recs) == 3, f"exit {rc}, {len(recs)} records: {err[-2000:]}")
+    by = {r["model"]: r for r in recs}
+    g = by[good]
+    t.check(g.get("pass") and g["why"] == "done" and g["steps"] == 7 + 2 and
+            not g["nudges"], f"good: {g}")
+    b = by[busy]
+    t.check(not b.get("pass") and b.get("why") == "budget" and b["steps"] == 8 + 2 and
+            b["err"] == "the turn reached its limit of 8 model requests", f"busy: {b}")
+    s = by[slow]
+    t.check(s.get("why") == "timeout" and not s["pass"] and s["steps"] == 5 + 1 and
+            "longer than its limit of 5 s" in s["err"] and 4900 <= s["wall_ms"] < 9000,
+            f"slow: {s}")
+    own = logged(t, s["sid"])
+    t.check([e["ev"] for e in own].count("turn") == 1, "no turn began after its time")
+    kid = [e["child"] for e in own if e.get("child")][0]
+    end = [e for e in logged(t, kid) if e["ev"] == "turn.end"][-1]
+    t.check(end["why"] == "cancel" and end["ts"] <= logged(t, g["sid"])[0]["ts"],
+            f"its subagent stopped before the next run began: {end}")
 
 
 @scenario(conf={"max_concurrent": 1}, bound=40, alone=True)

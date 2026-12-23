@@ -134,10 +134,17 @@ parent's if it is idle, even if it was closed meanwhile. The task row
 says the subagent is still at work, and the subagent's own session
 bar that it reports in the background.
 
+A message from the parent to a subagent that has reported, as to have
+a reviewer look again, brings another report the same way: what the
+subagent says last goes to the parent, whose turn may end meanwhile.
+While a subagent works in the background, the parent is not reminded
+of todo items left, as its report will bring it back.
+
 Cancelling the parent leaves a subagent in the background at work, as
-it does jobs: stop it from its own session. Quitting or restarting
-Prospero stops it as it stops any turn, and then its parent is not
-told.
+it does jobs: stop it from its own session. A subagent that is stopped
+or fails, though, stops those it messaged for more, as nobody is left
+to read their reports. Quitting or restarting Prospero stops one as it
+stops any turn, and then its parent is not told.
 
 ### Subagents in worktrees
 

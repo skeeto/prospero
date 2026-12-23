@@ -880,6 +880,7 @@ static Str istr(Arena *a, i64 v)
 #include "test/git_test.cpp"     // after engine's: makesessions
 #include "test/worktree_test.cpp"
 #include "test/deploy_test.cpp"
+#include "test/host_test.cpp"
 #include "test/hostlink_test.cpp"
 #include "test/container_test.cpp"
 #include "test/eval_test.cpp"
@@ -1015,6 +1016,7 @@ int main()
     test_deploy(&t);
     test_deploywsl(&t);
     test_deploywslsaid(&t);
+    test_host(&t);
     test_hostlink(&t);
     test_container(&t);
     test_eval(&t);

@@ -944,6 +944,7 @@ struct EvalRun {
     i64        queued;    // ticks waiting at the endpoint
     i64        queuedat;  // ticks: waiting since then, 0 if not
     i64        cancelat;  // ticks: cancelled at its time limit, 0 if not
+    b32        waits;     // its turn ended, but another follows
     Str        why;       // how its turn ended
     Str        err;
     Str        error;     // why it could not be made, null if it could
@@ -1306,20 +1307,21 @@ static void evalstart(Eval *ev, Arena scratch, Arena *perm, EvalRun *run)
     evalbegin(ev, scratch, perm, run);
 }
 
-// Its turn ended: close its sessions, then check what it left.
-static void evalturnend(Eval *ev, Arena scratch, Arena *perm, EvalRun *run, Json *j)
+// Its last turn ended, for why and err: close its sessions, then check
+// what it left.
+static void evalturnend(Eval *ev, Arena scratch, Arena *perm, EvalRun *run,
+                        Str why, Str err)
 {
     Os       *os  = ev->os;
     EvalTask *t   = run->task;
     i64       now = os_ticks(os);
-    Str       why = jsonstr(jsonget(j, "why"));
     run->ended = now;
     if (run->queuedat) {
         run->queued  += now - run->queuedat;
         run->queuedat = 0;
     }
     run->why = run->cancelat && why=="cancel" ? Str("timeout") : clone(perm, why);
-    run->err = clone(perm, jsonstr(jsonget(j, "err")));
+    run->err = clone(perm, err);
     if (run->cancelat && why=="cancel") {
         Buf b(perm, 128);
         print(&b, "the run took longer than its limit of ");
@@ -1447,8 +1449,20 @@ static void evalrecord(Eval *ev, Arena scratch, Arena *perm, Str line)
             run->queued  += now - run->queuedat;
             run->queuedat = 0;
         }
+    } else if (r.ev == EV_TURN) {
+        run->waits = 0;
     } else if (r.ev == EV_TURNEND) {
-        evalturnend(ev, t, perm, run, j);
+        // Not over when another turn follows, now or once a subagent in
+        // the background reports, unless its time was up as this one
+        // ended: then it goes no further, as if cancelled in the turn
+        Str why = jsonstr(jsonget(j, "why"));
+        run->waits = why=="done" && (jsonflag(jsonget(j, "resume"), 0) ||
+                                     jsonint(jsonget(j, "tasks"), 0)>0);
+        if (run->waits && !run->cancelat) {
+            return;
+        }
+        evalturnend(ev, t, perm, run, run->waits ? Str("cancel") : why,
+                    jsonstr(jsonget(j, "err")));
     }
 }
 
@@ -1510,7 +1524,12 @@ static i64 evaltick(Eval *ev, Arena scratch, Arena *perm)
             }
         } else if (run->state==RUN_TURN && run->sid.data && !run->queuedat) {
             at = run->began + run->queued + run->task->timeout*SEC;
-            if (now >= at) {
+            if (now>=at && run->waits) {
+                // No turn to cancel: it is over as it is
+                run->cancelat = now;
+                evalturnend(ev, scratch, perm, run, "cancel", {});
+                at = now;  // its check command, if any, has a limit too
+            } else if (now >= at) {
                 evalsend(ev, scratch, CMD_CANCEL, run->sid, 0);
                 run->cancelat = now;
                 at = now + (i64)EVAL_CANCEL*SEC;

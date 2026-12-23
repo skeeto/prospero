@@ -1311,7 +1311,9 @@ static void hostreplied(Host *h, Arena scratch, EvRec *r, Str line)
 
 // What a desktop notification needs of a record: a root's turn ended
 // by itself, live (not replayed for an open), then the reply's first
-// line; a new turn, or a turn's compaction, makes it moot.
+// line; a new turn, or a turn's compaction, makes it moot. One that
+// another follows, now or once a subagent in the background reports, is
+// no news: the last one's is.
 static void hostnoted(Host *h, HostSess *ss, EvRec *r)
 {
     switch (r->ev) {
@@ -1343,7 +1345,8 @@ static void hostnoted(Host *h, HostSess *ss, EvRec *r)
             ss->textlen = (i32)n;
         }
         b32 news = why.len && !ss->parent.len && !ss->compact && r->ts>=h->toastsince &&
-                   !jsonflag(jsonget(r->root, "resume"), 0);
+                   !jsonflag(jsonget(r->root, "resume"), 0) &&
+                   jsonint(jsonget(r->root, "tasks"), 0)<=0;
         ss->why = news ? why : Str{};
         ss->seq = r->seq;
         if (news && !ss->queued) {

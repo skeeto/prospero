@@ -12,7 +12,8 @@
 // While background jobs run after a turn that is done, it waits for
 // them, through the turns the engine starts by itself to report them,
 // and exits with the last turn's code once no job runs and no turn
-// follows; quitting kills any job left.
+// follows; quitting kills any job left. It waits likewise for subagents
+// in the background, whose reports start a turn.
 // Nobody answers asks in a run, so they are denied by policy. Over
 // --headless, a frontend that answers them opens sessions attended
 // (attended:1 on new and open), as the GUI's --engine=subprocess will;
@@ -489,10 +490,12 @@ static void clirecord(Cli *c, Arena scratch, Str line)
         }
     } else if (r.ev == EV_TURNEND) {
         // After a turn that went well, a turn the engine starts next to
-        // report jobs is waited for, as are jobs still running
+        // report jobs is waited for, as are jobs still running, and
+        // the turn that a subagent's report will start
         Str why = jsonstr(jsonget(j, "why"));
         c->exitcode = exitcodefor(why);
-        c->turning  = jsonflag(jsonget(j, "resume"), 0);
+        c->turning  = jsonflag(jsonget(j, "resume"), 0) ||
+                      jsonint(jsonget(j, "tasks"), 0)>0;
         if (why!="done" || (!c->jobs && !c->turning)) {
             cliquit(c, t);
         }

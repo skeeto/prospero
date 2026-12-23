@@ -293,14 +293,17 @@ task files, `NAME.ini`, with settings for all of them in `suite.ini`:
 `setup` runs a command before the agent starts, `prompt_file` reads the
 prompt from a file (a task's own `prompt` or `prompt_file` wins over
 `suite.ini`'s), `role` names a configured role, and `check_timeout`
-limits setup and check commands. Each run works on its own copy in a
-temporary directory, so no repository is ever touched: a fixture may
-hold a `.git` directory, but not a `.git` file (a worktree's or a
-submodule's), which would have the copy share another repository. The
-session is unattended, so asks are denied, gets the project's
-instruction files but not the user's own, and never moves to a
-fallback model; commands run without the variables that endpoints'
-keys come from.
+limits setup and check commands. A run goes on past a turn that another
+follows by itself, as when a subagent the agent sent back to work
+reports: `timeout` and `steps` are for all its turns together.
+
+Each run works on its own copy in a temporary directory, so no
+repository is ever touched: a fixture may hold a `.git` directory, but
+not a `.git` file (a worktree's or a submodule's), which would have the
+copy share another repository. The session is unattended, so asks are
+denied, gets the project's instruction files but not the user's own, and
+never moves to a fallback model; commands run without the variables that
+endpoints' keys come from.
 
     prospero eval -m MODEL,... [-e ENDPOINT] [-f FORMAT,...|all] [-n N]
                   [-j N] [-t TASK,...] [-o FILE] [-c FILE] SUITE...
