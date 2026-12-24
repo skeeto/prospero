@@ -2392,6 +2392,16 @@ static Str chartgrep(Arena *a, Str scene, Str prefix)
     return finish(&b);
 }
 
+static Str charttexts(Arena *a, Str scene)  // a | b |
+{
+    Buf b(a, 256);
+    for (Cut c = cut(chartgrep(a, scene, "text"), '\n'); c.head.len; c = cut(c.tail, '\n')) {
+        print(&b, cut(cut(c.head, '"').tail, '"').head);
+        print(&b, " | ");
+    }
+    return finish(&b);
+}
+
 // The ticks of a time axis from lo to hi, about count of them, for values
 // of a time unit (CU_*).
 static Str charttimetickstr(Arena *a, Str lo, Str hi, i32 count, i32 unit)
@@ -2471,11 +2481,10 @@ static void test_charttimes(Test *t)
       "encoding": {"y": {"field": "k", "type": "nominal", "title": null},
                    "x": {"field": "from", "type": "temporal", "title": null}, "x2": {"field": "to"}}})";
     expect(t, "time range", chartgrep(&a, chartscenestr(&a, range, 300), "rect"),
-           "rect 14,11 74,21 s0 clip\n"
-           "rect 74,31 114,41 s0 clip\n");
+           "rect 14,11 73,21 s0 clip\nrect 74,31 113,41 s0 clip\n");
     expect(t, "time range tips", chartgrep(&a, chartscenestr(&a, range, 300), "hit"),
-           "hit box 14,11 74,21 item 3 \"k: a | from: Jan 05, 2026 | to: Jan 08, 2026\"\n"
-           "hit box 74,31 114,41 item 4 \"k: b | from: Jan 08, 2026 | to: Jan 10, 2026\"\n");
+           "hit box 14,11 73,21 item 3 \"k: a | from: Jan 05, 2026 | to: Jan 08, 2026\"\n"
+           "hit box 74,31 113,41 item 4 \"k: b | from: Jan 08, 2026 | to: Jan 10, 2026\"\n");
 
     // None finer than the axis's format shows, or than all its values are
     static struct { Str values, axis; f32 width; Str want; } const axes[] = {
@@ -2505,6 +2514,9 @@ static void test_charttimes(Test *t)
         // Two at least, if they are no finer than that
         {"2026-01-12 2026-02-20", "{}", 200, "Jan 18 | Feb 01 | Feb 15 | "},
         {"2026-01-12 2026-02-20", R"({"format": "%b"})", 200, "Feb | "},
+        {"2024-01-01 2024-01-13", R"({"format": "%-m/%-d"})", 200, "1/2 | 1/4 | 1/6 | 1/8 | 1/10 | 1/12 | "},
+        {"1955-01-01 1990-01-01 2024-01-01", "{}", 200, "1960 | 1980 | 2000 | 2020 | "},
+        {"2024-01-01 2024-01-20", R"({"format": "week %V"})", 640, "week 01 | week 02 | "},
     };
     for (i32 i = 0; i < countof(axes); i++) {
         Arena one = a;
@@ -2519,13 +2531,7 @@ static void test_charttimes(Test *t)
           "x": {"field": "t", "type": "temporal", "title": null, "axis": )");
         print(&b, axes[i].axis);
         print(&b, "}}}");
-        Buf r(&one, 256);
-        for (Cut c = cut(chartgrep(&one, chartscenestr(&one, finish(&b), axes[i].width), "text"), '\n'); c.head.len;
-                c = cut(c.tail, '\n')) {
-            print(&r, cut(cut(c.head, '"').tail, '"').head);
-            print(&r, " | ");
-        }
-        expect(t, "time axis", finish(&r), axes[i].want);
+        expect(t, "time axis", charttexts(&one, chartscenestr(&one, finish(&b), axes[i].width)), axes[i].want);
     }
 
     // A range's end is a time as its beginning is, however it is written;
@@ -2539,14 +2545,12 @@ static void test_charttimes(Test *t)
                    "x": {"field": "from", "type": "temporal", "title": null}, "x2": {"field": "to"}}})";
     Str scene = chartscenestr(&a, ends, 300);
     expect(t, "time range ends", concat(&a, chartgrep(&a, scene, "rect"), chartgrep(&a, scene, "hit")),
-           "rect 100.1,7 114,25 s0 clip\n"
-           "rect 108.4,27 114,45 s0 clip\n"
-           "rect 108.4,47 114,65 s0 clip\n"
-           "rect 14,67 100.1,85 s0 clip\n"
-           "hit box 100.1,7 114,25 item 3 \"k: a | from: Jan 01, 2026 | to: Mar 01, 2026\"\n"
+           "rect 100.1,7 113,25 s0 clip\nrect 108.4,27 114,45 s0 clip\n"
+           "rect 108.4,47 114,65 s0 clip\nrect 14,67 99.1,85 s0 clip\n"
+           "hit box 100.1,7 113,25 item 3 \"k: a | from: Jan 01, 2026 | to: Mar 01, 2026\"\n"
            "hit box 108.4,27 114,45 item 4 \"k: b | from: Mar 01, 2026 | to: null\"\n"
            "hit box 108.4,47 114,65 item 5 \"k: c | from: Mar 01, 2026 | to: null\"\n"
-           "hit box 14,67 100.1,85 item 6 \"k: d | from: Jan 01, 2025 | to: Jan 01, 2026\"\n"
+           "hit box 14,67 99.1,85 item 6 \"k: d | from: Jan 01, 2025 | to: Jan 01, 2026\"\n"
            "hit box 97.1,13 117,19 item 7 \"k: a | from: Jan 01, 2026 | to: Mar 01, 2026\"\n"
            "hit box 111,24 117,48 item 8 \"k: b | from: Mar 01, 2026 | to: null\"\n"
            "hit box 111,44 117,68 item 9 \"k: c | from: Mar 01, 2026 | to: null\"\n"
@@ -2579,6 +2583,102 @@ static void test_charttimes(Test *t)
         expect(t, "thin bar picked", istr(&a, chartpick(&thin, picks[i].x, picks[i].y, 1)), picks[i].want);
     }
 
+    // Bars have a unit between them however thin they are, or half their own
+    static struct { i32 n; Str want; } const many[] = {{60, "1"}, {150, "1"}, {300, "0.5"}};
+    for (i32 i = 0; i < 2*countof(many); i++) {
+        Arena one   = a;
+        b32   bins  = i % 2;
+        i32   n     = many[i/2].n;
+        Buf   b(&one, 1<<14);
+        print(&b, R"({"width": 300, "height": 20, "mark": "bar", "data": {"values": [)");
+        for (i32 k = 0; k < n; k++) {
+            print(&b, k ? Str(R"(, {"a": )") : Str(R"({"a": )"));
+            print(&b, (i64)k);
+            print(&b, bins ? Str(R"(.5, "b": )") : Str(R"(, "b": )"));
+            print(&b, (i64)k + 1);
+            putbyte(&b, '}');
+        }
+        print(&b, bins ? Str(R"(]}, "encoding": {"x": {"field": "a", "axis": null, "bin": {"maxbins": )") :
+                         Str(R"(]}, "encoding": {"x2": {"field": "b"}, "x": {"field": "a", "type": "quantitative",
+                              "axis": null, "scale": {"nice": false, "domainMax": )"));
+        print(&b, (i64)n);
+        print(&b, "}}}}");
+        ChartScene s   = chartscened(&one, finish(&b), 400);
+        f32        gap = s.len==n ? 0 : -1;
+        for (iz k = 1; k < s.len; k++) {
+            f32 to = s.items[k].x0 - s.items[k-1].x1;
+            gap = k==1 || to<gap ? to : gap;
+        }
+        Buf r(&one, 32);
+        printfloat(&r, gap, 2);
+        expect(t, bins ? Str("gap between bins") : Str("gap between ranges"), finish(&r), many[i/2].want);
+    }
+
+    // Points over a span across the plot are picked if they are near, else
+    // the span, which is hit 0; over any other box it is
+    static Str const along[] = {
+        R"("x": {"field": "from", "type": "quantitative", "axis": null}, "x2": {"field": "to"})",
+        R"("y": {"field": "low", "type": "quantitative", "axis": null}, "y2": {"field": "high"})",
+        R"("y": {"field": "none", "type": "quantitative", "axis": null}, "y2": {"field": "high"})",
+    };
+    static struct { i32 axes; f32 x, y; Str want; } const spots[] = {  // 1: x, 2: y, 4: y from the bottom
+        {1, 50, 25, "1"}, {1, 54, 25, "2"}, {1, 50, 36, "1"}, {1, 50, 40, "0"}, {1, 78, 3, "0"}, {1, 90, 25, "-1"},
+        {2, 50, 25, "1"}, {2, 5, 25, "0"}, {2, 5, 5, "-1"}, {3, 50, 25, "0"}, {3, 50, 5, "-1"}, {5, 50, 25, "0"},
+    };
+    for (i32 i = 0; i < countof(spots); i++) {
+        Arena one = a;
+        Str   src = concat(&one, R"({"width": 100, "height": 50, "data": {"values": [{"x": 50, "y": 5}, {"x": 55, "y": 5}]},
+          "layer": [{"data": {"values": [{"from": 0, "to": 80, "low": 2, "high": 8, "none": 0}]}, "mark": "rect", "encoding": {)",
+                               spots[i].axes&1 ? along[0] : Str(""));
+        src = concat(&one, src, spots[i].axes>2 ? Str(", ") : Str(""));
+        src = concat(&one, src, spots[i].axes&2 ? along[1] : spots[i].axes&4 ? along[2] : Str(""));
+        src = concat(&one, src, R"(}},
+          {"mark": "point",
+           "encoding": {"x": {"field": "x", "type": "quantitative", "axis": null, "scale": {"domain": [0, 100]}},
+                        "y": {"field": "y", "type": "quantitative", "axis": null, "scale": {"domain": [0, 10]}}}}]})");
+        ChartScene s = chartscened(&one, src, 300);
+        expect(t, "point over a span", istr(&one, chartpick(&s, spots[i].x, spots[i].y, 1)), spots[i].want);
+    }
+
+    // A rule aslant, hit 2, is pointed at along all its length: near it, over
+    // the bar below it only right beside it, and never far from it
+    static struct { f32 x, y; Str want; } const beside[] = {
+        {50, 50, "2"}, {50, 54, "2"}, {50, 58, "2"}, {50, 60, "-1"}, {16, 18, "2"}, {12, 16, "-1"}, {101, 102, "2"},
+        {106, 106, "-1"}, {20, 80, "0"}, {26, 86, "0"}, {80, 82, "2"}, {80, 86, "1"}, {80, 99, "1"},
+    };
+    ChartScene slope = chartscened(&a, R"({"width": 100, "height": 100, "data": {"values": [{"x": 20, "y": 2}]}, "layer": [
+      {"mark": "point", "encoding": {"x": {"field": "x", "type": "quantitative", "axis": null, "scale": {"domain": [0, 100]}},
+                                     "y": {"field": "y", "type": "quantitative", "axis": null, "scale": {"domain": [0, 10]}}}},
+      {"data": {"values": [{"x": 80, "y": 6}]}, "mark": "bar", "encoding": {"x": {"field": "x", "type": "quantitative"},
+                                     "y": {"field": "y", "type": "quantitative"}}},
+      {"data": {"values": [{"a": 8, "b": 0}]}, "mark": "rule", "encoding": {"x": {"value": 20}, "x2": {"value": "width"},
+                                     "y": {"field": "a", "type": "quantitative"}, "y2": {"field": "b"}}}]})", 300);
+    for (i32 i = 0; i < countof(beside); i++) {
+        expect(t, "beside a rule aslant", istr(&a, chartpick(&slope, beside[i].x, beside[i].y, 1)), beside[i].want);
+    }
+
+    // Points go before a span also at zooms at which its sides are rounded,
+    // but not before a rule across the plot
+    i32 picked[2] = {};
+    for (i32 i = 0; i < 40; i++) {
+        Arena one  = a;
+        f32   unit = 0.5f + (f32)(i/2)*0.1f;
+        Str   src  = concat(&one, R"({"width": 100, "height": 80, "data": {"values": [{"x": 50, "y": 5}]}, "layer": [
+          {"data": {"values": [{"from": 20, "to": 80}]}, )",
+                            i%2 ? Str(R"("mark": "rule", "encoding": {"y": {"datum": 5, "type": "quantitative"},
+                                         "x": {"value": 0}, "x2": {"value": 100}, "detail": {"field": "from"}}},)") :
+                                  Str(R"("mark": "rect", "encoding": {"y": {"value": 0}, "y2": {"value": 80},
+                                         "x": {"field": "from", "type": "quantitative"}, "x2": {"field": "to"}}},)"));
+        src = concat(&one, src, R"(
+          {"mark": "point",
+           "encoding": {"x": {"field": "x", "type": "quantitative", "axis": null, "scale": {"domain": [0, 100]}},
+                        "y": {"field": "y", "type": "quantitative", "scale": {"domain": [0, 10]}}}}]})");
+        ChartScene s = chartscened(&one, src, 400, {}, unit);
+        picked[i%2] += s.nhits==2 && chartpick(&s, s.hits[1].x0 + 4*unit, s.hits[1].y0, unit)==1;
+    }
+    expect(t, "points over spans, zoomed", istr(&a, picked[0]), "20");
+    expect(t, "points over a line", istr(&a, picked[1]), "0");
+
     // Lines over categories, and an area from the one end to the other
     Str ranks = R"({"data": {"values": [{"m": "Jan", "team": "A", "rank": 1}, {"m": "Feb", "team": "A", "rank": 2},
         {"m": "Jan", "team": "B", "rank": 2}, {"m": "Feb", "team": "B", "rank": 1}]},
@@ -2593,12 +2693,12 @@ static void test_charttimes(Test *t)
       "encoding": {"x": {"field": "m", "type": "quantitative"}, "y": {"field": "lo", "type": "quantitative"},
                    "y2": {"field": "hi"}}})";
     expect(t, "area from y to y2", chartgrep(&a, chartscenestr(&a, band, 300), "fill"),
-           "fill 4 51,58 76,52 76,76 51,78 s0 clip\n");
+           "fill 4 51,78 76,76 76,52 51,58 s0 clip\n");
 
     // Rows as high as asked for, or more for a larger text, if they have
-    // names
-    static struct { Str axis; f32 lineh, want; } const rows[] = {
-        {"{}", 10, 60}, {"{}", 18, 60}, {"{}", 38, 120}, {"null", 38, 60},
+    // names, and all of those (and their title)
+    static struct { Str axis; f32 lineh, want; i32 texts; } const rows[] = {
+        {"{}", 10, 60, 4}, {"{}", 18, 60, 4}, {"{}", 19, 63, 4}, {"{}", 38, 120, 4}, {"null", 38, 60, 0},
     };
     for (i32 i = 0; i < countof(rows); i++) {
         Arena one = a;
@@ -2612,7 +2712,12 @@ static void test_charttimes(Test *t)
         ChartSpec *spec = chartparse(&one, tmp, src, 1, &why);
         ChartPrep *prep = chartprepare(&one, tmp, spec, 0, &why);
         ChartScene r    = chartscene(&one, tmp, prep, 300, 1, &m);
-        expect(t, "rows for names", istr(&one, (i64)(r.py1 - r.py0)), istr(&one, (i64)rows[i].want));
+        i32 texts = 0;
+        for (iz k = 0; k < r.len; k++) {
+            texts += r.items[k].kind == CI_TEXT;
+        }
+        expect(t, "rows for names", istr(&one, (i64)(r.py1 - r.py0 + 0.5)), istr(&one, (i64)rows[i].want));
+        expect(t, "rows' texts", istr(&one, texts), istr(&one, rows[i].texts));
     }
 
     // Room at both ends of a scale, for points there
@@ -2633,6 +2738,177 @@ static void test_charttimes(Test *t)
         expect(t, concat(&one, "scale's padding ", pads[i].scale), takehead(scene, pads[i].want.len), pads[i].want);
     }
 
+    // on a time axis too, where 0 is no base of bars
+    Str first = R"({"data": {"values": [{"k": "a", "from": 0, "to": 40}]}, "mark": "bar", "width": 100, "height": 20,
+      "encoding": {"y": {"field": "k", "type": "nominal", "axis": null}, "x2": {"field": "to"},
+        "x": {"field": "from", "type": "temporal", "axis": null, "scale": {"domain": [0, 80], "padding": 10}}}})";
+    expect(t, "padding before the first time", chartgrep(&a, chartscenestr(&a, first, 300), "rect"),
+           "rect 10,1 49,19 s0 clip\n");
+
+    // Values have that room, but neither the zero that bars stand on nor
+    // ends that are only asked for
+    static struct { Str mark, values, scale, want; } const zeros[] = {  // from the top to the bottom, 100
+        {"bar",    "3 7",   R"({"padding": 10, "nice": false})", "61.4-100 10-100 "},
+        {"bar",    "0 7",   R"({"padding": 10, "nice": false})", "100-100 10-100 "},
+        {"area",   "0 7",   R"({"padding": 10, "nice": false})", "10-100 "},
+        {"bar",    "-3 -7", R"({"padding": 10, "nice": false})", "0-38.6 0-90 "},
+        {"bar",    "-3 0",  R"({"padding": 10, "nice": false})", "0-90 0-0 "},
+        {"bar",    "-7 7",  R"({"padding": 10, "nice": false})", "50-90 10-50 "},
+        {"bar",    "0 7",   R"({"padding": 10, "domain": [0, 7]})", "100-100 10-100 "},
+        {"circle", "3 7",   R"({"padding": 10, "nice": false})", "61.4-61.4 10-10 "},
+        {"circle", "0 7",   R"({"padding": 10, "nice": false})", "90-90 10-10 "},
+        {"circle", "-3 -7", R"({"padding": 10, "nice": false})", "38.6-38.6 90-90 "},
+        {"circle", "3 7",   R"({"padding": 10, "domainMin": 3})", "100-100 10-10 "},
+        {"circle", "3 7",   R"({"padding": 10, "domainMax": 7})", "90-90 0-0 "},
+        {"circle", "3 7",   R"({"padding": 10, "domainMin": 3, "domainMax": 7})", "100-100 0-0 "},
+    };
+    for (i32 i = 0; i < countof(zeros); i++) {
+        Arena one = a;
+        Cut   v   = cut(zeros[i].values, ' ');
+        Str   src = concat(&one, R"({"width": 100, "height": 100, "mark": ")", zeros[i].mark);
+        src = concat(&one, concat(&one, src, R"(", "data": {"values": [{"k": 1, "v": )"), v.head);
+        src = concat(&one, concat(&one, src, R"(}, {"k": 2, "v": )"), v.tail);
+        src = concat(&one, src, R"(}]}, "encoding": {"x": {"field": "k", "type": "ordinal", "axis": null},
+          "y": {"field": "v", "type": "quantitative", "axis": null, "scale": )");
+        ChartScene s = chartscened(&one, concat(&one, concat(&one, src, zeros[i].scale), "}}}"), 300);
+        Buf r(&one, 64);
+        for (iz k = 0; k < s.len; k++) {
+            ChartItem *it = s.items + k;
+            f32 y0 = it->y0;
+            f32 y1 = it->kind==CI_RECT ? it->y1 : it->y0;
+            for (i32 n = 0; n < it->npts; n++) {
+                y0 = n && y0<it->pts[n].y ? y0 : it->pts[n].y;
+                y1 = n && y1>it->pts[n].y ? y1 : it->pts[n].y;
+            }
+            printfloat(&r, y0, 1);
+            print(&r, "-");
+            printfloat(&r, y1, 1);
+            print(&r, " ");
+        }
+        expect(t, concat(&one, "padding and zero ", concat(&one, zeros[i].values, zeros[i].scale)), finish(&r),
+               zeros[i].want);
+    }
+
+    // Ends that are constants: no range's, but a span between two of them
+    static struct { Str name, spec, what, want; } const ends2[] = {
+        {"bar", R"("mark": "bar", "encoding": {"y": {"field": "k", "type": "nominal", "axis": null},
+          "x": {"field": "v", "type": "quantitative", "axis": null}, "x2": {"value": 0}})", "rect",
+         "rect 0,2.5 50,47.5 s0 clip\nrect 0,52.5 100,97.5 s0 clip\n"},
+        {"rule", R"("mark": "rule", "encoding": {"x": {"field": "k", "type": "nominal", "axis": null},
+          "y": {"field": "v", "type": "quantitative", "axis": null}, "y2": {"value": 100}})", "seg",
+         "seg 25,100 25,50 w1 s0 clip\nseg 75,100 75,0 w1 s0 clip\n"},
+        {"stem lying", R"("mark": "rule", "encoding": {"y": {"field": "k", "type": "nominal", "axis": null},
+          "x": {"field": "v", "type": "quantitative", "axis": null}})", "seg",
+         "seg 0,25 50,25 w1 s0 clip\nseg 0,75 100,75 w1 s0 clip\n"},
+        {"across a band", R"("layer": [{"mark": "bar"}, {"mark": "rule"}], "encoding": {
+          "x": {"field": "k", "type": "nominal", "axis": null}, "y": {"field": "v", "type": "quantitative", "axis": null}})",
+         "seg", "seg 2.5,50 47.5,50 w1 s0 clip\nseg 52.5,0 97.5,0 w1 s0 clip\n"},
+        {"area", R"("mark": "area", "encoding": {"x": {"field": "v", "type": "quantitative", "axis": null},
+          "y": {"field": "v", "type": "quantitative", "axis": null}, "y2": {"value": 100}})", "fill",
+         "fill 4 50,50 100,0 100,100 50,100 s0 clip\n"},
+        {"line down", R"("mark": "rule", "encoding": {"x": {"datum": 5, "type": "quantitative", "axis": null},
+          "y": {"value": 10}, "y2": {"value": 90}})", "seg", "seg 83.3,10 83.3,90 w1 s0 clip\nseg 83.3,10 83.3,90 w1 s0 clip\n"},
+        {"span", R"("mark": "rect", "encoding": {"x": {"datum": 5, "type": "quantitative", "axis": null},
+          "x2": {"datum": 0}, "y": {"value": 10}, "y2": {"value": 90}})", "rect", "rect 0,10 83.3,90 s0 clip\nrect 0,10 83.3,90 s0 clip\n"},
+        {"down a band", R"("mark": "rule", "encoding": {"x": {"field": "k", "type": "nominal", "axis": null},
+          "y": {"value": 0}, "y2": {"value": 90}})", "seg", "seg 25,0 25,90 w1 s0 clip\nseg 75,0 75,90 w1 s0 clip\n"},
+        {"along a row", R"("mark": "rule", "encoding": {"y": {"field": "k", "type": "nominal", "axis": null},
+          "x": {"value": 0}, "x2": {"value": "width"}})", "seg",
+         "seg 0,25 100,25 w1 s0 clip\nseg 0,75 100,75 w1 s0 clip\n"},
+        {"text beside it", R"("mark": "text", "encoding": {"x": {"field": "k", "type": "nominal", "axis": null},
+          "y": {"value": 0}, "y2": {"value": 90}, "text": {"field": "k"}})", "text",
+         "text 25,0 \"a\" small center middle text clip\ntext 75,0 \"b\" small center middle text clip\n"},
+        {"aslant", R"("mark": "rule", "encoding": {"x": {"value": 0}, "x2": {"value": "width"},
+          "y": {"value": "height"}, "y2": {"value": 0}})", "seg", "seg 0,100 100,0 w1 s0 clip\nseg 0,100 100,0 w1 s0 clip\n"},
+        {"aslant from a value", R"("mark": "rule", "encoding": {"x": {"value": 0}, "x2": {"value": "width"},
+          "y": {"field": "v", "type": "quantitative", "axis": null}, "y2": {"datum": 0}})", "seg",
+         "seg 0,50 100,100 w1 s0 clip\nseg 0,0 100,100 w1 s0 clip\n"},
+        {"aslant, its readout", R"("mark": "rule", "encoding": {"x": {"value": 0}, "x2": {"value": "width"},
+          "y": {"field": "v", "type": "quantitative", "axis": null}, "y2": {"datum": 0}})", "hit",
+         "hit line 0,50 100,100 item 0 \"v: 5\"\nhit line 0,0 100,100 item 1 \"v: 10\"\n"},
+        {"track", R"("mark": "bar", "encoding": {"y": {"field": "k", "type": "nominal", "axis": null},
+          "x": {"value": 0}, "x2": {"value": "width"}})", "rect",
+         "rect 0,2.5 100,47.5 s0 clip\nrect 0,52.5 100,97.5 s0 clip\n"},
+        {"aslant, out of the plot", R"("mark": "rule", "encoding": {"x2": {"datum": 10}, "y2": {"datum": 10},
+          "x": {"datum": 0, "type": "quantitative", "axis": null, "scale": {"domain": [2, 8]}},
+          "y": {"datum": 0, "type": "quantitative", "axis": null}})", "seg",
+         "seg 0,80 100,20 w1 s0 clip\nseg 0,80 100,20 w1 s0 clip\n"},
+        {"aslant, beside the plot", R"("mark": "rule", "encoding": {"x2": {"datum": 10}, "y2": {"datum": 10},
+          "x": {"datum": 0, "type": "quantitative", "axis": null, "scale": {"domain": [20, 80]}},
+          "y": {"datum": 0, "type": "quantitative", "axis": null}})", "seg", ""},
+        {"aslant to a constant too far", R"("mark": "rule", "encoding": {"x": {"value": 0}, "x2": {"value": 150},
+          "y": {"value": 100}, "y2": {"value": 0}})", "seg", "seg 0,100 100,0 w1 s0 clip\nseg 0,100 100,0 w1 s0 clip\n"},
+        {"track as high as said", R"("mark": {"type": "bar", "size": 20}, "encoding": {
+          "y": {"field": "k", "type": "nominal", "axis": null}, "x": {"value": 0}, "x2": {"value": "width"}})", "rect",
+         "rect 0,15 100,35 s0 clip\nrect 0,65 100,85 s0 clip\n"},
+        {"marker at a number", R"("mark": "bar", "encoding": {"x": {"field": "v", "type": "quantitative",
+          "axis": null}, "y": {"value": 0}, "y2": {"value": "height"}})", "rect",
+         "rect 40,0 60,100 s0 clip\nrect 90,0 100,100 s0 clip\n"},
+        {"area behind numbers", R"("mark": "area", "encoding": {"x": {"field": "v", "type": "quantitative",
+          "axis": null}, "y": {"value": 0}, "y2": {"value": "height"}})", "fill",
+         "fill 4 50,0 100,0 100,100 50,100 s0 clip\n"},
+        {"from the side to a value", R"("mark": "rect", "encoding": {"x": {"value": 0}, "y": {"value": 10},
+          "x2": {"field": "v", "type": "quantitative", "axis": null}, "y2": {"value": "height"}})", "rect",
+         "rect 0,10 50,100 s0 clip\nrect 0,10 100,100 s0 clip\n"},
+        {"from a value to the side", R"("mark": "rect", "encoding": {"x": {"field": "v", "type": "quantitative",
+          "axis": null}, "x2": {"value": "width"}, "y": {"value": 10}, "y2": {"value": "height"}})", "rect",
+         "rect 50,10 100,100 s0 clip\nrect 100,10 100,100 s0 clip\n"},
+        {"up to a value", R"("mark": "bar", "encoding": {"x": {"field": "k", "type": "nominal", "axis": null},
+          "y": {"datum": 2, "type": "quantitative", "axis": null}, "y2": {"field": "v"}})", "rect",
+         "rect 2.5,50 47.5,80 s0 clip\nrect 52.5,0 97.5,80 s0 clip\n"},
+        {"as far as a value", R"("mark": "bar", "encoding": {"y": {"field": "k", "type": "nominal", "axis": null},
+          "x": {"datum": 2, "type": "quantitative", "axis": null}, "x2": {"field": "v"}})", "rect",
+         "rect 20,2.5 49,47.5 s0 clip\nrect 20,52.5 99,97.5 s0 clip\n"},
+    };
+    for (i32 i = 0; i < countof(ends2); i++) {
+        Arena one = a;
+        Str   src = concat(&one, R"({"data": {"values": [{"k": "a", "v": 5}, {"k": "b", "v": 10}]}, "width": 100,
+          "height": 100, )", concat(&one, ends2[i].spec, "}"));
+        Str got = chartgrep(&one, chartscenestr(&one, src, 300), ends2[i].what);
+        expect(t, concat(&one, "constant ends: ", ends2[i].name), got, ends2[i].want);
+    }
+
+    // The points of an area to y2 are at y, and one end that isn't there or
+    // is a number costs no other its own
+    Str plan = R"({"data": {"values": [{"m": 1, "p": 40}, {"m": 2, "p": 60}]}, "width": 100, "height": 100,
+      "mark": {"type": "area", "point": true}, "encoding": {"x": {"field": "m", "type": "quantitative"},
+       "y": {"field": "p", "type": "quantitative"}, "y2": {"datum": 0}}})";
+    expect(t, "points of an area", chartgrep(&a, chartscenestr(&a, plan, 300), "hit"),
+           "hit point 70,51.3 item 8 \"m: 1 | p: 40\"\nhit point 120,18 item 9 \"m: 2 | p: 60\"\n");
+    Str spans = R"({"data": {"values": [
+        {"k": "a", "from": "2026-01-01", "to": "2026-02-01"}, {"k": "b", "from": "2026-01-01", "to": null}]},
+      "mark": "rule", "width": 100, "height": 40,
+      "encoding": {"y": {"field": "k", "type": "nominal", "axis": null},
+                   "x": {"field": "from", "type": "temporal", "axis": null}, "x2": {"field": "to"}}})";
+    expect(t, "rule without an end", chartgrep(&a, chartscenestr(&a, spans, 300), "seg"),
+           "seg 0,10 100,10 w1 s0 clip\n");
+    Str upright = R"({"data": {"values": [{"k": "a", "from": "2026-01", "to": "2026-04"}]},
+      "mark": "bar", "width": 40, "height": 100,
+      "encoding": {"x": {"field": "k", "type": "nominal", "axis": null},
+                   "y": {"field": "from", "type": "temporal", "axis": null}, "y2": {"field": "to"}}})";
+    expect(t, "upright time range", chartgrep(&a, chartscenestr(&a, upright, 300), "rect"),
+           "rect 2,1 38,100 s0 clip\n");
+    Str number = R"({"data": {"values": [{"k": "a", "from": "2026-01-01", "to": 1775001600000}]},
+      "mark": "bar", "width": 100, "height": 20,
+      "encoding": {"y": {"field": "k", "type": "nominal", "axis": null},
+                   "x": {"field": "from", "type": "temporal", "axis": null},
+                   "x2": {"field": "to", "type": "quantitative"}}})";
+    expect(t, "a time's end in numbers", chartgrep(&a, chartscenestr(&a, number, 300), "hit"),
+           "hit box 0,1 99,19 item 0 \"k: a | from: Jan 01, 2026 | to: Apr 01, 2026\"\n");
+    // Of texts around a pie that would overlap the larger slice's stays, and
+    // the last label of an axis, flush with the chart's side, makes room too
+    Str around = R"({"data": {"values": [{"k": "one", "v": 1}, {"k": "two", "v": 2}, {"k": "rest", "v": 97}]},
+      "width": 200, "height": 200, "encoding": {"theta": {"field": "v", "type": "quantitative", "stack": true}},
+      "layer": [{"mark": {"type": "arc", "outerRadius": 60},
+                 "encoding": {"color": {"field": "k", "type": "nominal", "legend": null}}},
+                {"mark": {"type": "text", "radius": 80}, "encoding": {"text": {"field": "k"}}}]})";
+    Str kept = chartgrep(&a, chartscenestr(&a, around, 300), "text");
+    expect(t, "crowded texts", concat(&a, istr(&a, find(kept, "\"one\"")>=0), istr(&a, find(kept, "\"two\"")>=0)), "01");
+    Str flush = R"({"data": {"values": [{"v": 0}, {"v": 100}]}, "mark": "point", "width": 58, "height": 20,
+      "encoding": {"x": {"field": "v", "type": "quantitative", "title": null}}})";
+    expect(t, "last label", chartgrep(&a, chartscenestr(&a, flush, 300), "text"),
+           "text 0,27 \"0\" small left top dim\ntext 58,27 \"100\" small right top dim\n");
+
     // Slices have outlines, but for those that one would hide
     Str thin2 = R"({"data": {"values": [{"k": "a", "v": 600}, {"k": "b", "v": 1}, {"k": "c", "v": 399}]},
       "mark": {"type": "arc", "stroke": "canvas"}, "width": 100, "height": 100,
@@ -2640,8 +2916,8 @@ static void test_charttimes(Test *t)
                    "color": {"field": "k", "type": "nominal", "legend": null}}})";
     expect(t, "thin slice", chartgrep(&a, chartscenestr(&a, thin2, 300), "arc"),
            "arc 50,50 r0-50 a0-3.8 s0 clip\narc 50,50 r0-50 a0-3.8 w1 bg clip\n"
-           "arc 50,50 r0-50 a3.8-3.8 s1 clip\n"
-           "arc 50,50 r0-50 a3.8-6.3 s2 clip\narc 50,50 r0-50 a3.8-6.3 w1 bg clip\n");
+           "arc 50,50 r0-50 a3.8-6.3 s2 clip\narc 50,50 r0-50 a3.8-6.3 w1 bg clip\n"
+           "arc 50,50 r0-50 a3.8-3.8 s1 clip\n");
 
     // A legend's labels as wide as it says and as the chart, and the whole
     // title though a pie is narrower
@@ -2686,18 +2962,12 @@ static void test_charttimes(Test *t)
                 {"mark": {"type": "bar", "stroke": "Canvas"}}, {"mark": {"type": "bar", "stroke": "black"}}],
       "encoding": {"x": {"field": "from", "type": "temporal", "axis": null}, "x2": {"field": "to"}}})";
     expect(t, "time bands", chartscenestr(&a, bands, 300),
-           "chart 100x20 plot 0,0 100,20\n"
-           "name \"Heatmap\"\n"
-           "rect 0,0 100,20 #808080@0.2 clip\n"
-           "rect 0,1 100,19 s0 clip\n"
-           "rect 0,1 100,19 w2 text clip\n"
-           "rect 0,1 100,19 s0 clip\n"
-           "rect 0,1 100,19 w1 bg clip\n"
-           "rect 0,1 100,19 s0 clip\n"
-           "rect 0,1 100,19 w1 #000000 clip\n"
-           "hit box 0,1 100,19 item 1 \"from: Jan 05, 2026 | to: Jan 08, 2026\"\n"
-           "hit box 0,1 100,19 item 3 \"from: Jan 05, 2026 | to: Jan 08, 2026\"\n"
-           "hit box 0,1 100,19 item 5 \"from: Jan 05, 2026 | to: Jan 08, 2026\"\n");
+           "chart 100x20 plot 0,0 100,20\nname \"Heatmap\"\nrect 0,0 100,20 #808080@0.2 clip\n"
+           "rect 0,1 99,19 s0 clip\nrect 0,1 99,19 w2 text clip\nrect 0,1 99,19 s0 clip\n"
+           "rect 0,1 99,19 w1 bg clip\nrect 0,1 99,19 s0 clip\nrect 0,1 99,19 w1 #000000 clip\n"
+           "hit box 0,1 99,19 item 1 \"from: Jan 05, 2026 | to: Jan 08, 2026\"\n"
+           "hit box 0,1 99,19 item 3 \"from: Jan 05, 2026 | to: Jan 08, 2026\"\n"
+           "hit box 0,1 99,19 item 5 \"from: Jan 05, 2026 | to: Jan 08, 2026\"\n");
     expect(t, "canvastext elsewhere", chartwhyof(&a, R"({"data": {"values": [{"a": 1}]},
       "mark": {"type": "bar", "color": "canvastext"}, "encoding": {"x": {"field": "a"}}})"),
            "the color canvastext isn't supported");

@@ -1647,7 +1647,7 @@ static u64 fuzzscene(Arena perm, Arena scratch, u64 h, ChartSpec *spec, ChartPre
     fuzzitems(&s, 16*unit);
     for (iz i = 0; i < s.nhits; i++) {
         ChartHit *t = s.hits + i;
-        assert(t->kind>=CH_BOX && t->kind<=CH_ARC);
+        assert(t->kind>=CH_BOX && t->kind<=CH_LINE);
         assert(t->item>=-1 && t->item<s.len);
         assert(fuzzfinite(t->x0) && fuzzfinite(t->y0));
         assert(fuzzfinite(t->x1) && fuzzfinite(t->y1));
@@ -1660,8 +1660,8 @@ static u64 fuzzscene(Arena perm, Arena scratch, u64 h, ChartSpec *spec, ChartPre
         iz  k = chartpick(&s, x, y, unit);
         assert(k>=-1 && k<s.nhits);
         if (s.nhits) {
-            // A point of the hit itself picks one: a box's corner, the
-            // point, or an arc's middle (a sliver may round to nothing)
+            // A point of the hit itself picks one: a box's corner, a line's
+            // end, the point, or an arc's middle (a sliver may round to nothing)
             ChartHit *t = s.hits + i%s.nhits;
             f32       x = t->x0;
             f32       y = t->y0;

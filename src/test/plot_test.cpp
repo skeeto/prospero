@@ -139,6 +139,40 @@ static void test_plotparse(Test *t)
          "task \"Build: phase 2\" 2026-01-15T11:00 2026-01-18T11:00\n"
          "task \"Task one: part 3\" 2026-01-18T11:00 2026-01-18T11:30\n"
          "task \"10:00 Standup: after x\" 2026-01-15T10:00 2026-01-15T10:15\n"},
+        {"tags without their commas", GANTT "Plan :crit 2026-01-05, 3d\n"
+         "Done early :done, 2026-01-06, 1d\nBuild :b, active  2026-01-12, 2026-01-14\n"
+         "Ship :milestone 2026-01-15",
+         "task \"Plan\" 2026-01-05 2026-01-08 critical\n"
+         "task \"Done early\" 2026-01-06 2026-01-07 done\n"
+         "task \"Build\" 2026-01-12 2026-01-14 active\ntask \"Ship\" 2026-01-15 stone\n"},
+        {"ids that begin as tags", "gantt\nLaunch :milestone 2026, 2026-03-01, 5d\n"
+         "Then :crit, done 1, after milestone 2026, 1d",
+         "task \"Launch\" 2026-03-01 2026-03-06\ntask \"Then\" 2026-03-06 2026-03-07 critical\n"},
+        {"and before clock times", "gantt\ndateFormat HH:mm:ss\n"
+         "Alert fires :milestone 09:05:30, 0s\nPage sent :crit, 09:05:40, 20s\n"
+         "Restart :active 09:06:00, 90s",
+         "axis \"%H:%M:%S\"\nreadout \"%H:%M:%S\"\n"
+         "task \"Alert fires\" 1970-01-01T09:05:30 stone\n"
+         "task \"Page sent\" 1970-01-01T09:05:40 1970-01-01T09:06 critical\n"
+         "task \"Restart\" 1970-01-01T09:06 1970-01-01T09:07:30 active\n"},
+        {"a name that ends in a number before a date", "gantt\ndateFormat DD/MM/YYYY\n"
+         "Phase 1: Step 1:08/01/2026, 3d\nPhase 1: Step 2:15/01/2026, 3d",
+         "task \"Phase 1: Step 1\" 2026-01-08 2026-01-11\n"
+         "task \"Phase 1: Step 2\" 2026-01-15 2026-01-18\n"},
+        {"and before a clock time", "gantt\ndateFormat HH:mm\nDay 1: Step 12:09:30, 30m\n"
+         "Day 1: Café 12:10:30, 30m\nDay 1: B 12:11:30, 30m\nDay 1: Lunch 12:15:4:05, 45m\n"
+         "Step 12:13:30, 30m\nStep 9:30, 45m\nPhase 1: Step 2: 10, 3m",
+         "axis \"%H:%M\"\nreadout \"%H:%M\"\n"
+         "task \"Day 1: Step 12\" 1970-01-01T09:30 1970-01-01T10:00\n"
+         "task \"Day 1: Café 12\" 1970-01-01T10:30 1970-01-01T11:00\n"
+         "task \"Day 1: B 12\" 1970-01-01T11:30 1970-01-01T12:00\n"
+         "task \"Day 1: Lunch 12:15\" 1970-01-01T04:05 1970-01-01T04:50\n"
+         "task \"Step 12\" 1970-01-01T13:30 1970-01-01T14:00\n"
+         "task \"Step 9\" 1970-01-01T14:00 1970-01-01T14:45\n"
+         "task \"Phase 1: Step 2\" 1970-01-01T14:45 1970-01-01T14:48\n"},
+        {"and before a number", "gantt\ndateFormat X\naxisFormat %s\nCore 1: Job 2:10, 20",
+         "axis \"%s\"\nreadout \"%s\"\n"
+         "task \"Core 1: Job 2\" 1970-01-01T00:00:10 1970-01-01T00:00:20\n"},
         {"why every day off", GANTT "excludes monday tuesday wednesday thursday friday saturday sunday\n"
          "A :a, 2026-01-06, 1d",
          "why: line 4: all days are off for A"},
@@ -229,6 +263,27 @@ static void test_plotparse(Test *t)
         {"counted milliseconds, without a format", "gantt\ndateFormat x\nA :0, 120\nB :120, 1500",
          "readout \"%H:%M:%S.%L\"\ntask \"A\" 1970-01-01 1970-01-01T00:00:00.120\n"
          "task \"B\" 1970-01-01T00:00:00.120 1970-01-01T00:00:01.500\n"},
+        {"counted milliseconds on an axis that begins again", "gantt\ndateFormat x\n"
+         "axisFormat %L ms\nWait :140, 1350\nLoad :1350, 2100",
+         "axis \"%L ms\"\nreadout \"%H:%M:%S.%L\"\n"
+         "task \"Wait\" 1970-01-01T00:00:00.140 1970-01-01T00:00:01.350\n"
+         "task \"Load\" 1970-01-01T00:00:01.350 1970-01-01T00:00:02.100\n"},
+        {"and on one that doesn't", "gantt\ndateFormat x\naxisFormat %L ms\nWait :20, 140\n"
+         "Load :140, 999",
+         "axis \"%L ms\"\nreadout \"%L ms\"\n"
+         "task \"Wait\" 1970-01-01T00:00:00.020 1970-01-01T00:00:00.140\n"
+         "task \"Load\" 1970-01-01T00:00:00.140 1970-01-01T00:00:00.999\n"},
+        {"counted seconds on an axis that begins again", "gantt\ndateFormat X\naxisFormat %S\n"
+         "A :0, 40\nB :40, 130",
+         "axis \"%S\"\nreadout \"%H:%M:%S\"\ntask \"A\" 1970-01-01 1970-01-01T00:00:40\n"
+         "task \"B\" 1970-01-01T00:00:40 1970-01-01T00:02:10\n"},
+        {"counted milliseconds on an axis too coarse for them", "gantt\ndateFormat x\n"
+         "axisFormat %s\nA :0, 20\nB :20, 2000",
+         "axis \"%s\"\nreadout \"%H:%M:%S.%L\"\ntask \"A\" 1970-01-01 1970-01-01T00:00:00.020\n"
+         "task \"B\" 1970-01-01T00:00:00.020 1970-01-01T00:00:02\n"},
+        {"counted days", "gantt\ndateFormat X\naxisFormat Day %j\nA :0, 86400\nB :86400, 259200",
+         "axis \"Day %j\"\nreadout \"Day %j\"\ntask \"A\" 1970-01-01 1970-01-02\n"
+         "task \"B\" 1970-01-02 1970-01-04\n"},
         {"more seconds than a day has", "gantt\ndateFormat X\nA :0, 90000",
          "task \"A\" 1970-01-01 1970-01-02T01:00\n"},
         {"numbers that are dates, by the day", "gantt\ndateFormat X\naxisFormat %m-%d\n"
@@ -260,6 +315,10 @@ static void test_plotparse(Test *t)
          "task \"A\" 2026-02-01 2026-02-02\ntask \"B\" 2026-02-03T12:00 2026-02-04T12:00\n"
          "task \"C\" 2026-02-05T12:00 2026-02-06T12:00\ntask \"D\" 2026-02-07 2026-02-08\n"
          "task \"E\" 2026-02-09 2026-02-10\n"},
+        {"days with clock times of another form", GANTT "A :2026-01-15 9:00, 1h\n"
+         "B :2026-01-15 2:05 PM, 1h\nC :16-Jan-26, 1d",
+         "task \"A\" 2026-01-15T09:00 2026-01-15T10:00\n"
+         "task \"B\" 2026-01-15T14:05 2026-01-15T15:05\ntask \"C\" 2026-01-16 2026-01-17\n"},
         {"a format the dates aren't in", "gantt\ndateFormat DD-MM-YYYY\nA :2026-02-03, 1d\n"
          "B :02/28/2026, 1d\nC :3 Feb 2026, 1d\nD :Feb 3 2026, 1d\nE :2026-02, 2026-03",
          "task \"A\" 2026-02-03 2026-02-04\ntask \"B\" 2026-02-28 2026-03-01\n"
@@ -354,6 +413,22 @@ static void test_plotparse(Test *t)
          "why: line 3: can't read when it is: 2026-01-01 25:00, 1h"},
         {"why it ends at 24:00", "gantt\ndateFormat YYYY-MM-DD HH:mm\nA :2026-01-01 24:01, 1h",
          "why: line 3: can't read when it is: 2026-01-01 24:01, 1h"},
+        {"why a time of three parts isn't one", "gantt\ndateFormat HH:mm\nA :09:00, 1h\n"
+         "Page :b, 9:05:30 PM, 30m",
+         "why: line 4: can't read when it is: b, 9:05:30 PM, 30m"},
+        {"why a time after a name without its comma", "gantt\ndateFormat HH:mm:ss\n"
+         "A :a1, 09:00:00, 1h\nRestart :b 09:05:30, 90s",
+         "why: line 4: can't read when it is: b 09:05:30, 90s"},
+        {"why a time without the colon before it", "gantt\ndateFormat HH:mm:ss\n"
+         "A :a1, 09:00:00, 1h\nRestart 09:05:30, 90s",
+         "why: line 4: can't read Restart 09:05:30, 90s"},
+        {"why a time alone", "gantt\ndateFormat HH:mm:ss\nA :a1, 09:00:00, 1h\n9:05:30, 90s",
+         "why: line 4: can't read 9:05:30, 90s"},
+        {"why a time at the end", "gantt\ndateFormat HH:mm\nA :a1, 09:00, 1h\nDay 1: Lunch 12:15",
+         "why: line 4: can't read when it is: Lunch 12:15"},
+        {"why a time as the chart has it doesn't end a name", "gantt\ndateFormat HH:mm:ss\n"
+         "A :a1, 09:00:00, 1h\nPhase 1: Step 2:09:30, 30m",
+         "why: line 4: can't read when it is: Step 2:09:30, 30m"},
         {"why a time isn't a name's end", "gantt\ndateFormat YYYY-MM-DD HH:mm\n"
          "A :2026-01-01 09:00, 1h\nLunch :9:60am, 30m",
          "why: line 4: can't read when it is: 9:60am, 30m"},
@@ -399,9 +474,26 @@ static void test_plotparse(Test *t)
          "((Notes))\n  fork() and exec()\n  fork()\n  O(1) vs O(n)\n  O(n log n)\n"
          "  dp[i][j] and dp[i+1][j]\n  (a, max(b, c))\n  f{x} or g{x}\n  (a) or b)\n"
          "  (a) and (b)\n  [quoted]\n  ([over (a) cloud])\n"},
+        {"an O that is a label's", MIND "  root((O(n)))\n    O(Opportunities)\n"
+         "    O[Open/Closed]\n    O((Objective))\n    O{{Observe}}\n    O)Openness(\n    O(Own)\n"
+         "    O(size)\n    O(机会)\n    O(Возможности)\n    O(\"n\")",
+         "((O(n)))\n  (Opportunities)\n  [Open/Closed]\n  ((Objective))\n  {{Observe}}\n"
+         "  ([Openness])\n  (Own)\n  (size)\n  (机会)\n  (Возможности)\n  (n)\n"},
+        {"an O that is how fast it grows", MIND "  root\n    O(1)\n    O(n)\n    O(nlogn)\n"
+         "    O(n log n)\n    O((V+E) log V)\n    O(sqrt n)\n    O(√n)\n    O(α(n))\n"
+         "    O(n²·m)\n    O(2^n)\n    O(n×m)\n    O(1/ε)",
+         "root\n  O(1)\n  O(n)\n  O(nlogn)\n  O(n log n)\n  O((V+E) log V)\n  O(sqrt n)\n"
+         "  O(√n)\n  O(α(n))\n  O(n²·m)\n  O(2^n)\n  O(n×m)\n  O(1/ε)\n"},
+        {"one bracket around two", MIND "  Costs((Fixed) and (Variable))\n    d{{x} {y}}\n"
+         "    e((OS (2026)))",
+         "((Fixed) and (Variable))\n  d{{x} {y}}\n  ((OS (2026)))\n"},
         {"brackets around quotes, and beside them", MIND "  root\n    f(\"a\") and g(\"b\")\n"
          "    id(\"a\" )\n    id(\"a\") b\n    id(\"\")\n    id[\"one\ntwo\" ]\n    after",
          "root\n  f(\"a\") and g(\"b\")\n  (a)\n  id(\"a\") b\n  id(\"\")\n  [one|two]\n  after\n"},
+        {"brackets in quotes", MIND "  a((\":) or :(\"))\n  b(\"x) or (y\")\n  b(\"x) or (yz\")\n"
+         "  c[\"i] and [j\"]\n  (\"a\") and (\"b\")\n  (5\") and (6\")",
+         "((:) or :())\n(x) or (y)\n(x) or (yz)\n[i] and [j]\n(\"a\") and (\"b\")\n"
+         "(5\") and (6\")\n"},
         {"quotes", MIND "  root[\"A (quoted) one\"]\n    a(\"with ] and )\")\n"
          "    b[\"`**Bold** and\n    a second line`\"]\n    \"just quotes\"\n    c[\"not closed]",
          "[A (quoted) one]\n  (with ] and ))\n  [Bold and|a second line]\n  just quotes\n"
@@ -484,8 +576,8 @@ static void test_plotscene(Test *t)
          "chart 420x167 plot 14,28 372,148\nname \"Plan\"\nseg 70.9,28 70.9,148 w1 rule\n"
          "seg 168.6,28 168.6,148 w1 rule\nseg 266.3,28 266.3,148 w1 rule\n"
          "seg 364,28 364,148 w1 rule\nrect 119.7,28 217.4,148 #808080@0.15 clip\n"
-         "rect 22,33 266.3,47 s0@0.45 clip\nrect 266.3,57 364,71 s0 clip\n"
-         "rect 266.3,57 364,71 w2 text clip\nrect 22,81 70.9,95 s1 clip\n"
+         "rect 22,33 265.3,47 s0@0.45 clip\nrect 266.3,57 363,71 s0 clip\n"
+         "rect 266.3,57 363,71 w2 text clip\nrect 22,81 69.9,95 s1 clip\n"
          "circle 266.3,112 r5.4 s1 clip\ncircle 266.3,112 r5.4 w2 text clip\n"
          "circle 217.4,136 r5.4 s1 clip\nseg 217.4,28 217.4,148 w1 s1 clip\n"
          "seg 14,148 372,148 w1 dim\nseg 70.9,148 70.9,153 w1 dim\n"
@@ -500,9 +592,9 @@ static void test_plotscene(Test *t)
          "text 6,136 \"E\" small right middle dim\nrect 388,29 398,39 s0\n"
          "text 402,34 \"One\" small left middle dim\nrect 388,45 398,55 s1\n"
          "text 402,50 \"Two\" small left middle dim\ntext 0,0 \"Plan\" bold left top text\nhit "
-         "box 22,33 266.3,47 item 5 \"Task: A | Start: Jan 08, 2026 | End: Jan 13, 2026 | "
-         "Section: One | State: done\"\nhit box 266.3,57 364,71 item 6 \"Task: B | Start: Jan "
-         "13, 2026 | End: Jan 15, 2026 | Section: One | State: critical\"\nhit box 22,81 70.9,95 "
+         "box 22,33 265.3,47 item 5 \"Task: A | Start: Jan 08, 2026 | End: Jan 13, 2026 | "
+         "Section: One | State: done\"\nhit box 266.3,57 363,71 item 6 \"Task: B | Start: Jan "
+         "13, 2026 | End: Jan 15, 2026 | Section: One | State: critical\"\nhit box 22,81 69.9,95 "
          "item 8 \"Task: C | Start: Jan 08, 2026 | End: Jan 09, 2026 | Section: Two | State: "
          "active\"\nhit point 266.3,112 item 9 \"Task: D | Start: Jan 13, 2026 | Section: Two | "
          "State: critical\"\n"
@@ -511,7 +603,7 @@ static void test_plotscene(Test *t)
         {"tasks in no section, by the clock", 300, "gantt\ndateFormat HH:mm\nA :09:00, 30m\nB :1h",
          "chart 300x73 plot 14,6 300,54\nname \"Gantt chart, 2 tasks: A, B\"\n"
          "seg 22,6 22,54 w1 rule\nseg 112,6 112,54 w1 rule\nseg 202,6 202,54 w1 rule\n"
-         "seg 292,6 292,54 w1 rule\nrect 22,11 112,25 s0 clip\nrect 112,35 292,49 s0 clip\n"
+         "seg 292,6 292,54 w1 rule\nrect 22,11 111,25 s0 clip\nrect 112,35 291,49 s0 clip\n"
          "seg 14,54 300,54 w1 dim\nseg 22,54 22,59 w1 dim\n"
          "text 22,61 \"09:00\" small center top dim\nseg 112,54 112,59 w1 dim\n"
          "text 112,61 \"09:30\" small center top dim\nseg 202,54 202,59 w1 dim\n"
@@ -519,23 +611,36 @@ static void test_plotscene(Test *t)
          "text 292,61 \"10:30\" small right top dim\nseg 14,6 14,54 w1 dim\n"
          "seg 9,18 14,18 w1 dim\ntext 6,18 \"A\" small right middle dim\nseg 9,42 14,42 w1 dim\n"
          "text 6,42 \"B\" small right middle dim\n"
-         "hit box 22,11 112,25 item 4 \"Task: A | Start: 09:00 | End: 09:30\"\n"
-         "hit box 112,35 292,49 item 5 \"Task: B | Start: 09:30 | End: 10:30\"\n"},
+         "hit box 22,11 111,25 item 4 \"Task: A | Start: 09:00 | End: 09:30\"\n"
+         "hit box 112,35 291,49 item 5 \"Task: B | Start: 09:30 | End: 10:30\"\n"},
+        {"the first task at midnight", 300, "gantt\ndateFormat HH:mm\n"
+         "Opens :milestone, 00:00, 0m\nBackup :00:00, 2h",
+         "chart 300x73 plot 44,6 300,54\nname \"Gantt chart, 2 tasks: Opens, Backup\"\n"
+         "seg 52,6 52,54 w1 rule\nseg 172,6 172,54 w1 rule\nseg 292,6 292,54 w1 rule\n"
+         "rect 52,35 291,49 s0 clip\ncircle 52,18 r5.4 s0 clip\nseg 44,54 300,54 w1 dim\n"
+         "seg 52,54 52,59 w1 dim\ntext 52,61 \"00:00\" small center top dim\n"
+         "seg 172,54 172,59 w1 dim\ntext 172,61 \"01:00\" small center top dim\n"
+         "seg 292,54 292,59 w1 dim\ntext 292,61 \"02:00\" small right top dim\n"
+         "seg 44,6 44,54 w1 dim\nseg 39,18 44,18 w1 dim\n"
+         "text 36,18 \"Opens\" small right middle dim\nseg 39,42 44,42 w1 dim\n"
+         "text 36,42 \"Backup\" small right middle dim\n"
+         "hit box 52,35 291,49 item 3 \"Task: Backup | Start: 00:00 | End: 02:00\"\n"
+         "hit point 52,18 item 4 \"Task: Opens | Start: 00:00\"\n"},
         {"tasks in the order given, one in no section", 300, "gantt\nZeta :crit, 2026-01-05, 1d\n"
          "section One\nAlpha :done, 1d\nMid :1d",
          "chart 300x97 plot 38,6 252,78\nname \"Gantt chart, 3 tasks: Zeta, Alpha, Mid\"\n"
-         "seg 46,6 46,78 w1 rule\nseg 178,6 178,78 w1 rule\nrect 178,59 244,73 s0 clip\n"
-         "rect 112,35 178,49 s0@0.45 clip\nrect 46,11 112,25 #808080 clip\n"
-         "rect 46,11 112,25 w2 text clip\nseg 38,78 252,78 w1 dim\nseg 46,78 46,83 w1 dim\n"
+         "seg 46,6 46,78 w1 rule\nseg 178,6 178,78 w1 rule\nrect 178,59 243,73 s0 clip\n"
+         "rect 112,35 177,49 s0@0.45 clip\nrect 46,11 111,25 #808080 clip\n"
+         "rect 46,11 111,25 w2 text clip\nseg 38,78 252,78 w1 dim\nseg 46,78 46,83 w1 dim\n"
          "text 46,85 \"Jan 05\" small center top dim\nseg 178,78 178,83 w1 dim\n"
          "text 178,85 \"Jan 07\" small center top dim\nseg 38,6 38,78 w1 dim\n"
          "seg 33,18 38,18 w1 dim\ntext 30,18 \"Zeta\" small right middle dim\n"
          "seg 33,42 38,42 w1 dim\ntext 30,42 \"Alpha\" small right middle dim\n"
          "seg 33,66 38,66 w1 dim\ntext 30,66 \"Mid\" small right middle dim\n"
-         "rect 268,7 278,17 s0\ntext 282,12 \"One\" small left middle dim\nhit box 178,59 244,73 "
+         "rect 268,7 278,17 s0\ntext 282,12 \"One\" small left middle dim\nhit box 178,59 243,73 "
          "item 2 \"Task: Mid | Start: Jan 07, 2026 | End: Jan 08, 2026 | Section: One\"\nhit box "
-         "112,35 178,49 item 3 \"Task: Alpha | Start: Jan 06, 2026 | End: Jan 07, 2026 | "
-         "Section: One | State: done\"\nhit box 46,11 112,25 item 4 \"Task: Zeta | Start: Jan "
+         "112,35 177,49 item 3 \"Task: Alpha | Start: Jan 06, 2026 | End: Jan 07, 2026 | "
+         "Section: One | State: done\"\nhit box 46,11 111,25 item 4 \"Task: Zeta | Start: Jan "
          "05, 2026 | End: Jan 06, 2026 | State: critical\"\n"},
         {"topics", 0, "mindmap\n  root((A topic))\n    sq[Square]\n      leaf\n      )cloud(\n"
          "    ro(Round)\n      {{hex}}\n      more\n        most",
@@ -608,6 +713,29 @@ static void test_plotscene(Test *t)
          "text 183,127 \"more words\" text center middle text\n"
          "text 126,152 \"words that are\" text left middle text\n"
          "text 126,164 \"in no box at all\" text left middle text\n"},
+        {"topics in a map drawn smaller", 220, "mindmap\n  root((Some topic))\n"
+         "    Internationalization\n      One of them\n        A few more of these words\n"
+         "    A few more of these words\n    Another",
+         "chart 220x39.9 plot 0,0 220,39.9\nname \"Mindmap, 6 topics: Some topic, "
+         "Internationalization, One of them, A few more of these words, A few more of these "
+         "words, Another\"\npath 12 28.1,22 31.2,22 32.4,21.8 33.4,21.1 34,20.1 34.3,18.9 "
+         "34.3,11.8 34.5,10.6 35.2,9.6 36.2,8.9 37.3,8.7 42.5,8.7 w0.6 dim\n"
+         "path 2 113.1,8.7 127.4,8.7 w0.6 s0\npath 2 170.4,8.7 184.7,8.7 w0.6 s0\npath 11 "
+         "28.1,22 32,22 32.9,22.2 33.6,22.7 34.1,23.4 34.3,24.3 34.5,25.2 35,25.9 35.7,26.4 "
+         "36.6,26.6 42.5,26.6 w0.6 dim\npath 12 28.1,22 31.2,22 32.4,22.2 33.4,22.9 34,23.9 "
+         "34.3,25.1 34.3,32.7 34.5,33.9 35.2,34.9 36.2,35.6 37.3,35.8 42.5,35.8 w0.6 dim\n"
+         "circle 14.3,22 r13.8 dim@0.12\ncircle 14.3,22 r13.8 w0.5 dim\n"
+         "text 14.3,18.9 \"Some\" bold x0.51 center middle text\n"
+         "text 14.3,25.1 \"topic\" bold x0.51 center middle text\n"
+         "rect 42.5,3.6 113.1,13.8 r3.6 s0@0.18\n"
+         "text 77.8,8.7 \"Internationalization\" text x0.51 center middle text\n"
+         "rect 127.4,4.1 170.4,13.3 r3.6 s0@0.18\n"
+         "text 148.9,8.7 \"One of them\" small x0.51 center middle text\n"
+         "text 187.3,3.6 \"A few more\" small x0.51 left middle text\n"
+         "text 187.3,8.7 \"of these\" small x0.51 left middle text\n"
+         "text 187.3,13.8 \"words\" small x0.51 left middle text\n"
+         "text 45,26.6 \"A few more of these words\" text x0.51 left middle text\n"
+         "text 45,35.8 \"Another\" text x0.51 left middle text\n"},
         {"the reason", 300, "gantt\nA :soon",
          "not drawn: line 2: can't read when it is: soon\n"},
     };

@@ -181,6 +181,34 @@ static void test_boxesparse(Test *t)
         {"directives after one another", "%%{init: {}}%%%%{a}%% %%{b\n}%%stateDiagram-v2\n"
          "%%{c}%%a --> b\nb --> c : %%{d}%%",
          "TB\n0 (a)\n1 (b)\n2 (c)\n0 --> 1\n1 --> 2\n"},
+        {"the keyword with a capital", STATE "[*] --> Idle\nState Idle : waiting for input\n"
+         "State Busy:::hot\nIdle --> Busy : start\nClass started : at nine\n"
+         "Note saved : on disk\nNote right of Busy : a note\nclass Idle hot\nScale up:::hot",
+         "TB\n0 dot \n1 (waiting for input)\n2 (Busy)\n3 (at nine)\n4 (on disk)\n0 --> 1\n"
+         "1 --> 2 \"start\"\nnote right of 2 \"a note\"\n"},
+        {"names with that word", STATE "a --> State B\nState B : waits\nState A : reads",
+         "TB\n0 (a)\n1 (waits)\n2 (reads)\n0 --> 1\n"},
+        {"names with that word, whatever the link", STATE "State A ==> State B\nState A : waits\n"
+         "State B : works",
+         "TB\n0 (waits)\n1 (works)\n0 ==> 1\n"},
+        {"that word in one link's name", STATE "Idle --> Running\nRunning --> State Done\n"
+         "State Idle : waits\nState Running : works\nState Done : rests\nDone --> Idle",
+         "TB\n0 (waits)\n1 (works)\n2 (rests)\n3 (Done)\n0 --> 1\n1 --> 2\n3 --> 0\n"},
+        {"nothing but that word", STATE "State Idle : waits\n"
+         "State Busy : works; State Done : rests; or so\nState Idle : and waits\nstate Outer {\n"
+         "  State In : x\n}",
+         "TB\ngroup 0 \"Outer\" TB\n0 table waits\n    and waits\n1 (works)\n2 (rests; or so)\n"
+         "3 (x) in 0\n"},
+        {"that word where no link is", STATE "accDescr {\nState changes -> log\n}\n[*] --> Idle\n"
+         "Idle --> Busy : on job -> State Busy\nState \"Red -> Green\" as RG\n"
+         "State Outer { A --> B }\nState RG %% was Idle -> Busy\nState RG # was Idle -> Busy\n"
+         "note right of RG\nState left -> State right\nend note\nBusy : {a} State b -> c\n"
+         "State Idle:::hot --> RG\nState Idle : PDF -> text",
+         "TB\ngroup 0 \"Outer\" TB\n0 dot \n1 (PDF -> text)\n2 ({a} State b -> c)\n"
+         "3 (Red -> Green)\n4 (A) in 0\n5 (B) in 0\n0 --> 1\n1 --> 2 \"on job -> State Busy\"\n"
+         "4 --> 5\n1 --> 3\nnote right of 3 \"State left -> State right\"\n"},
+        {"a described link's text", STATE "accDescr { From a --> b }\na --> b",
+         "TB\n0 (a)\n1 (b)\n0 --> 1\n"},
 
         // Classes
         {"classes", CLASS "class Animal\nVehicle <|-- Car\nclass Empty {\n}\nclass None{}",
@@ -509,6 +537,22 @@ static void test_boxesparse(Test *t)
         {"why an entity has no end", ER "CUSTOMER {\n  int id PK\nORDER {\n  int id PK\n}\n"
          "CUSTOMER ||--o{ ORDER : places",
          "why: line 2: no } for its {"},
+        {"what begins with to", ER "accDescr { To show how customers place orders }\n"
+         "USER ||--o{ TO_DO : has\nstyle TO_DO fill:#f9f\nclass TO_DO hot\n"
+         "style TO_ADDRESS fill:#f9f",
+         "TB\n0 table USER\n1 table TO_DO #c800c8\n0 ||--o{ 1 \"has\"\n"},
+        {"a type with its size after a blank", ER "A {\n    character varying (255) name\n"
+         "    int (11) id PK\n    decimal (10, 2) price second (3) other\n}",
+         "TB\n0 table A\n    name | character varying (255)\n    id | int (11) | PK\n"
+         "    price | decimal (10, 2)\n    other | second (3)\n"},
+        {"why an entity has no end, without a blank", ER "CUSTOMER{\n  int id PK\nORDER{\n"
+         "  int id PK\n}",
+         "why: line 2: no } for its {"},
+        {"why values in braces", ER "ORDER {\n  int id PK\n  enum status { active, inactive }\n"
+         "}\nORDER ||--o{ ITEM : has",
+         "why: line 4: can't read { active, inactive }"},
+        {"why values in braces before the name", ER "ORDER {\n  enum {active,inactive} status\n}",
+         "why: line 3: can't read {active,inactive} status"},
     };
     for (iz i = 0; i < countof(cases); i++) {
         Arena a = t->perm;
@@ -603,6 +647,14 @@ static void test_boxeslayout(Test *t)
          "296x85 any\n0 44,11 88x20\n1 44,73 30x20\n0-1 44,21 44,63 first at 85,29\n0-0 88,4 "
          "134,4 136.1,4.2 137.9,4.8 139.3,5.8 140.2,7.1 140.8,8.9 141,11 141,11 140.8,13.1 "
          "140.2,14.9 139.3,16.3 137.9,17.2 136.1,17.8 134,18 88,18 at 218,11"},
+        {"a name as wide as the links ask for", CLASS "OrganizationRepositoryOfRepositories \"one and only one of them\" <-- A\n"
+         "OrganizationRepositoryOfRepositories \"one and only one of them\" <-- B\n"
+         "OrganizationRepositoryOfRepositories \"one and only one of them\" <-- C",
+         "292x84 any\n0 145,10 290x20\n1 90,72 30x20\n2 145,72 30x20\n3 200,72 30x20\n0-1 8,20 "
+         "8,46 8.1,47.2 8.4,48.3 9,49.1 9.8,49.8 10.8,50.3 12,50.5 99,62 first at 52,33\n0-2 "
+         "104,20 104,46 104.1,47.3 104.4,48.3 105,49.3 105.7,50.1 106.7,50.7 107.8,51.1 145,62 "
+         "first at 148,33\n0-3 284,20 284,46 283.9,47.2 283.6,48.3 283,49.1 282.2,49.8 "
+         "281.2,50.2 280,50.5 191,62 first at 240,33"},
     };
     for (iz i = 0; i < countof(cases); i++) {
         Arena a = t->perm;
@@ -811,6 +863,24 @@ static void test_boxeslimits(Test *t)
         expect(t, concat(&a, name, ", laid out"), !d || r.len || r.why==big ? Str("") : r.why, "");
     }
 
+    // As many states as may be, all called State and a number
+    {
+        Arena a   = t->perm;
+        Arena s   = carve(&a, 1<<26);
+        Str   why = {};
+        Buf   b(&a, 1<<14);
+        print(&b, STATE);
+        for (i64 i = 1; i < DG_BOXMAX; i++) {
+            print(&b, "State ");
+            print(&b, i);
+            print(&b, " : x\nState ");
+            print(&b, i);
+            print(&b, " --> z\n");
+        }
+        Diagram *d = diagramparse(&a, s, finish(&b), &why);
+        expect(t, "boxes' limit: State and a number", d ? istr(&a, d->nnodes) : why, istr(&a, DG_BOXMAX));
+    }
+
     // Texts of all sorts, long ones and ones as long as the source may be,
     // which make some boxes higher than one may be (tall is 0)
     static struct { Str name, beg, end; b32 tall; } const texts[] = {
@@ -856,6 +926,7 @@ static void test_boxeslimits(Test *t)
 
     flowsmall(t, "state diagram", STATE "title x\n[*] --> a : t\na : b\na : c\nstate d {\ne\n--\nf\n}\nd --> [*]\n"
                                   "note left of a : n\nnote right of d : o\nclassDef g fill:#f00\nclass a g");
+    flowsmall(t, "states read twice", STATE "State a : b\nState a : c\nd --> State a : t\nnote left of d : n");
     flowsmall(t, "class diagram", CLASS "title x\nclass A[\"L\"] {\n<<i>>\n+int x\n+f()* int\n}\nnamespace N.M {\n"
                                   "class B~T~\n}\nA \"1\" <|--o \"2\" B : t\nnote \"n\"\nnote for B \"o\"");
     flowsmall(t, "entities", ER "title x\na[\"L\"] {\nint x PK, FK \"c\"\nlong long y\n}\na ||--o{ b : t\nb }|..|{ b : u\n"

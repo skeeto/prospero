@@ -117,10 +117,10 @@ struct ChartItem {
 };
 
 // A mark the mouse can point at, and what its tooltip says
-enum : i32 { CH_BOX, CH_POINT, CH_ARC };
+enum : i32 { CH_BOX, CH_POINT, CH_ARC, CH_LINE };
 struct ChartHit {
     i32  kind;
-    f32  x0, y0, x1, y1;  // CH_BOX; CH_POINT: x0,y0 the point
+    f32  x0, y0, x1, y1;  // CH_BOX; CH_LINE: its ends; CH_POINT: x0,y0 the point
     f32  r0, r1, a0, a1;  // CH_ARC, center x0,y0
     i32  item;            // the item to outline, or -1
     Str  tip;             // "field: value" lines, \n between, formatted
@@ -4814,6 +4814,7 @@ struct ChartSc {
     i32       kind;    // CSK_*
     i32       type;    // CT_*
     f64       lo, hi;  // continuous: the domain, before nice
+    b32       kept[2]; // its ends that padding leaves where they are
     b32       nice;
     Str      *cats;    // discrete: the domain, in order
     f64      *catnum;  // its values as numbers, NaN for text
@@ -6561,6 +6562,21 @@ static void cqcats(ChartPrepper *q, ChartPrep *p, i32 s, ChartRows *rows, ChartB
     }
 }
 
+// Whether a layer's marks each have an end of their own on X2 or Y2. One
+// that is a constant is no range's end.
+static b32 chartends(ChartLayer *l, i32 c2)
+{
+    return l->enc[c2].kind==CD_FIELD || l->enc[c2].kind==CD_DATUM;
+}
+
+// Whether both of a layer's ends on an axis (0 x, 1 y) are constants, and
+// it has one place at most on the other.
+static b32 chartbetween(ChartLayer *l, i32 axis)
+{
+    return l->enc[axis ? CC_Y : CC_X].kind==CD_VALUE && l->enc[axis ? CC_Y2 : CC_X2].kind==CD_VALUE &&
+           !l->enc[axis ? CC_X2 : CC_Y2].kind;
+}
+
 // A layer's measure: the continuous axis bars and areas extend along,
 // and whether, and how, it stacks.
 static void cqorient(ChartPrep *p, ChartPL *pl)
@@ -6568,14 +6584,16 @@ static void cqorient(ChartPrep *p, ChartPL *pl)
     ChartLayer *l  = pl->layer;
     b32 cx = l->enc[CC_X].kind && pl->type[CC_X]==CT_QUANT && !l->enc[CC_X].bin;
     b32 cy = l->enc[CC_Y].kind && pl->type[CC_Y]==CT_QUANT && !l->enc[CC_Y].bin;
-    if (cy && !cx) {
+    if (chartbetween(l, 0) || chartbetween(l, 1)) {
+        pl->measure = chartbetween(l, 0) ? CC_X : CC_Y;  // whatever is on the other axis
+    } else if (cy && !cx) {
         pl->measure = CC_Y;
     } else if (cx && !cy) {
         pl->measure = CC_X;
     } else if (cx && cy) {
         b32 xagg = l->enc[CC_X].aggregate && !l->enc[CC_Y].aggregate;
         pl->measure = xagg ? CC_X : CC_Y;
-    } else if (l->enc[CC_X2].kind && !l->enc[CC_Y2].kind) {
+    } else if (chartends(l, CC_X2) && !chartends(l, CC_Y2)) {
         pl->measure = CC_X;  // from a time to another: bars lie
     } else {
         pl->measure = CC_Y;  // nothing to measure: bars fill the height
@@ -6813,7 +6831,8 @@ static i32 charttimewhole(f64 ms)
 }
 
 // A continuous scale's extent over its layers' marks, the spec's domain
-// over it, and zero in it, as Vega-Lite includes it.
+// over it, and zero in it, as Vega-Lite includes it. Padding is for marks at
+// the ends: it leaves those where none are, and the zero that bars stand on.
 static void cqextent(ChartPrep *p, i32 s)
 {
     ChartSc  *sc = p->sc + s;
@@ -6824,8 +6843,10 @@ static void cqextent(ChartPrep *p, i32 s)
     f64       hi = chartnan();
     f64       lim = sc->kind==CSK_TIME ? 8.64e15 : 1e300;
     i32       whole = CTI_YEAR;
+    b32       base  = 0;  // bars or areas stand on zero
     for (i32 i = 0; i < p->nlayers; i++) {
-        ChartPL *pl = p->layers + i;
+        ChartPL *pl   = p->layers + i;
+        i32      type = pl->layer->mark.type;
         for (i32 k = 0; k < nc; k++) {
             i32 c    = chans[k];
             b32 span = k==1 && pl->span[s==CSC_Y];
@@ -6833,6 +6854,7 @@ static void cqextent(ChartPrep *p, i32 s)
                 continue;
             }
             b32 stacked = pl->stack!=CK_NONE && c==pl->measure;
+            base |= sc->kind==CSK_LINEAR && c==pl->measure && (type==CM_BAR || type==CM_AREA);
             for (iz j = 0; j < pl->n; j++) {
                 ChartMk *m    = pl->mk + j;
                 f64      v[2] = {m->v[c], m->v[c]};
@@ -6875,20 +6897,26 @@ static void cqextent(ChartPrep *p, i32 s)
         lo    = dmin;
         hi    = chartisnan(hi) || hi<lo ? lo : hi;
         fixed = 1;
+        sc->kept[0] = 1;
     }
     if (dmax>-lim && dmax<lim) {
         hi    = dmax;
         lo    = chartisnan(lo) || lo>hi ? hi : lo;
         fixed = 1;
+        sc->kept[1] = 1;
     }
 
     b32 pos  = s==CSC_X || s==CSC_Y;
     b32 zero = sc->kind==CSK_LINEAR && sc->type==CT_QUANT && d->scale.zero!=0 &&
                (d->scale.zero==1 || (pos && !fixed && !d->bin));
     if (zero && !chartisnan(lo)) {
+        sc->kept[0] |= lo > 0;
+        sc->kept[1] |= hi < 0;
         lo = lo<0 ? lo : 0;
         hi = hi>0 ? hi : 0;
     }
+    sc->kept[0] |= base && lo==0;
+    sc->kept[1] |= base && hi==0;
     if (chartisnan(lo)) {
         lo = sc->kind==CSK_LOG ? 1 : 0;
         hi = sc->kind==CSK_LOG ? 10 : sc->kind==CSK_TIME ? 86400000 : 1;
@@ -7389,6 +7417,9 @@ static i32 charttimeticks(ChartAx *a, i32 count, f64 *ticks, i32 max)
     k -= !k || (k<end && want*want<iv[k-1].ms*iv[k].ms);
     k  = k<least ? least : k;
     i32 n = charttimestep(a, k, count, ticks, max);
+    for (i32 i = 2; n<2 && k==end && i<=8; i *= 2) {  // many years, but a rounder number of them
+        n = charttimestep(a, k, count*i, ticks, max);
+    }
     for (; n<2 && k>least;) {
         n = charttimestep(a, --k, count, ticks, max);
     }
@@ -7682,9 +7713,9 @@ static void csfit(ChartBuild *b, ChartAx *a, ChartSc *sc, f64 len, f64 per)
 
     b32 pads = sc->def && a->kind!=CSK_LOG;
     f64 pad  = pads ? chartclampf(sc->def->scale.padding*b->u, 0, len/4) : 0;
-    f64 end  = (a->hi - a->lo)*pad/(len - 2*pad);
-    a->lo -= end;
-    a->hi += end;
+    f64 more = (a->hi - a->lo)*pad/(len - pad*(!sc->kept[0] + !sc->kept[1]));
+    a->lo -= sc->kept[0] ? 0 : more;
+    a->hi += sc->kept[1] ? 0 : more;
 
     a->ticks  = chartalloc<f64>(b->perm, MAXTICKS);
     a->labels = chartalloc<Str>(b->perm, MAXTICKS);
@@ -7795,7 +7826,8 @@ static void csthin(ChartBuild *b, ChartAx *a, b32 horiz, f32 *w)
             f64 x  = chartickpos(a, i);
             i32 al = horiz ? chartxalign(a, x, w[i]) : CA_CENTER;
             f64 lo = al==CA_LEFT ? x : al==CA_RIGHT ? x - w[i] : x - w[i]/2;
-            if (last>=0 && (horiz ? lo < prev + gap : __builtin_fabs(x - prev) < tall + gap)) {
+            f64 far = __builtin_fabs(x - prev) + 0.01*b->u;  // rows as high as that may be a bit less
+            if (last>=0 && (horiz ? lo < prev + gap : far < tall + gap)) {
                 ok = 0;
                 break;
             }
@@ -7891,13 +7923,24 @@ struct ChartPlace {
     b32 ok;
 };
 
+// The place of a constant: units from the plot's left or top, or else its
+// other side, "width" or "height".
+static f64 csconstant(ChartScn *s, ChartLit l, i32 axis)
+{
+    f64 beg = axis ? s->b->py0 : s->b->px0;
+    f64 end = axis ? s->b->py1 : s->b->px1;
+    return l.str==(axis ? Str("height") : Str("width")) ? end : beg + l.num*s->u;
+}
+
 static ChartPlace csplace(ChartScn *s, ChartPL *pl, ChartMk *m, i32 axis)
 {
-    ChartPlace r  = {};
-    ChartAx   *a  = s->ax + axis;
-    i32        c  = axis ? CC_Y : CC_X;
-    i32        c2 = axis ? CC_Y2 : CC_X2;
-    ChartDef  *d  = pl->layer->enc + c;
+    ChartPlace r    = {};
+    ChartAx   *a    = s->ax + axis;
+    i32        c    = axis ? CC_Y : CC_X;
+    i32        c2   = axis ? CC_Y2 : CC_X2;
+    ChartDef  *d    = pl->layer->enc + c;
+    ChartDef  *e    = pl->layer->enc + c2;
+    i32        type = pl->layer->mark.type;
     if (!d->kind) {
         r.a     = a->r0;
         r.b     = a->r1;
@@ -7905,13 +7948,13 @@ static ChartPlace csplace(ChartScn *s, ChartPL *pl, ChartMk *m, i32 axis)
         r.ok    = 1;
         return r;
     } else if (d->kind == CD_VALUE) {
-        f64 v = d->lit.num;
-        if (!chartfinite(v)) {
-            return r;
-        }
-        r.a  = axis ? s->b->py0 + v*s->u : s->b->px0 + v*s->u;
-        r.b  = r.a;
-        r.ok = 1;
+        b32 ends = type==CM_BAR || type==CM_RECT || type==CM_RULE || type==CM_AREA;
+        b32 cont = a->kind==CSK_LINEAR || a->kind==CSK_LOG || a->kind==CSK_TIME;
+        b32 to   = type==CM_RECT && cont && chartfinite(m->v[c2]);  // a value
+        r.band = to || (ends && e->kind==CD_VALUE);  // or a constant
+        r.a    = csconstant(s, d->lit, axis);
+        r.b    = to ? chartmap(a, m->v[c2]) : r.band ? csconstant(s, e->lit, axis) : r.a;
+        r.ok   = chartfinite(r.a) && chartfinite(r.b);
         return r;
     }
 
@@ -7943,7 +7986,10 @@ static ChartPlace csplace(ChartScn *s, ChartPL *pl, ChartMk *m, i32 axis)
     r.a = chartmap(a, v);
     r.b = r.a;
     f64 v2 = m->v[c2];
-    if (chartfinite(v2) && pl->layer->mark.type!=CM_RULE) {
+    if (type==CM_RECT && e->kind==CD_VALUE) {  // bars have a base for that
+        r.b    = csconstant(s, e->lit, axis);
+        r.band = 1;
+    } else if (chartfinite(v2) && type!=CM_RULE) {
         r.b    = chartmap(a, v2);
         r.band = 1;
     }
@@ -8309,15 +8355,16 @@ static void csseries(ChartScn *s, ChartPL *pl, Arena scratch)
             f64 y = (py.a + py.b)/2;
             f64 base = csbase(s->ax + !vert);
             ChartPlace *q = vert ? &px : &py;
+            i32 c2 = vert ? CC_X2 : CC_Y2;
             if (pl->stack != CK_NONE) {
                 if (!chartfinite(m->lo)) continue;
                 f64 lo = csmeasure(s, pl, m->lo);
                 f64 hi = csmeasure(s, pl, m->hi);
                 if (vert) { x = hi; base = lo; } else { y = hi; base = lo; }
-            } else if (area && l->enc[vert ? CC_X2 : CC_Y2].kind) {  // from the one to the other
-                if (!q->band) continue;
-                if (vert) { x = q->b; } else { y = q->b; }
-                base = q->a;
+            } else if (area && (chartends(l, c2) || (q->band && l->enc[c2].kind))) {
+                if (!q->band) continue;  // from the one to the other
+                if (vert) { x = q->a; } else { y = q->a; }
+                base = q->b;
             }
             if (!csnear(b, x, y) || (area && !chartfinite(base))) {
                 continue;
@@ -8449,9 +8496,12 @@ static void csarcs(ChartScn *s, ChartPL *pl)
     f64         r0  = 0;
     f64         r1  = 0;
     csradii(s, pl, &r0, &r1);
-    for (iz i = 0; i<pl->n && r1>0; i++) {
-        ChartMk *m = pl->mk + i;
-        if (!(m->hi > m->lo)) {
+    f32 w = csoutline(s, pl);
+    for (iz i = 0; i<2*pl->n && r1>0; i++) {  // those that an outline would hide after the others
+        ChartMk *m    = pl->mk + i%pl->n;
+        f64      far  = m->hi - m->lo;
+        b32      thin = w>0 && far*tau*r1<=3*w;
+        if (!(far>0) || thin!=(i>=pl->n)) {
             continue;
         }
         ChartItem *it = csitem(b, CI_ARC, chartmarkpaint(s->p, pl, m));
@@ -8463,8 +8513,7 @@ static void csarcs(ChartScn *s, ChartPL *pl)
         it->a1   = chartf32(m->hi*tau);
         it->clip = 1;
         i32 index = csindex(b, it);
-        f32 w     = csoutline(s, pl);
-        if (w>0 && (m->hi - m->lo)*tau*r1>3*w) {  // it would hide a thin one
+        if (w>0 && !thin && far<1) {
             ChartItem *o = csitem(b, CI_ARC, it->paint);
             *o = *it;
             o->paint  = chartstrokepaint(pl);
@@ -8782,9 +8831,12 @@ static void csmarks(ChartScn *s, ChartPL *pl, Arena scratch)
                         lo[a] += pad;
                         hi[a] -= pad;
                     }
-                    if (type==CM_BAR && q->band && !q->whole && s->ax[a].kind!=CSK_BAND &&
-                            !l->enc[a ? CC_Y2 : CC_X2].kind) {
-                        hi[a] -= hi[a]>lo[a] ? u : -u;  // a bin's spacing
+                    // Nothing follows one up to a value, or between constants
+                    b32 alone = (a && vert && !pl->span[a] && s->ax[a].kind!=CSK_TIME) ||
+                                l->enc[a ? CC_Y : CC_X].kind==CD_VALUE;
+                    if (type==CM_BAR && q->band && !q->whole && s->ax[a].kind!=CSK_BAND && !alone) {
+                        f64 gap = csmin(u, __builtin_fabs(hi[a] - lo[a])/2);
+                        hi[a] -= hi[a]>lo[a] ? gap : -gap;  // to the next bin or range
                     }
                 } else {
                     lo[a] = q->a - thick[a]/2;
@@ -8803,7 +8855,7 @@ static void csmarks(ChartScn *s, ChartPL *pl, Arena scratch)
                 if (pl->stack != CK_NONE) {
                     lo[a] = csmeasure(s, pl, m->lo);
                     hi[a] = csmeasure(s, pl, m->hi);
-                } else if (!q->band && !q->whole && !l->enc[a ? CC_Y2 : CC_X2].kind) {
+                } else if (!q->band && !q->whole && !chartends(l, a ? CC_Y2 : CC_X2)) {
                     lo[a] = csbase(s->ax + a);  // but one of a range has no end
                     hi[a] = q->a;
                 }
@@ -8846,6 +8898,10 @@ static void csmarks(ChartScn *s, ChartPL *pl, Arena scratch)
             f64 x0 = (pc[0].a + pc[0].b)/2, x1 = x0;
             f64 y0 = (pc[1].a + pc[1].b)/2, y1 = y0;
             f32 w  = chartstrokeof(pl, 1, u);
+            b32 set[2] = {  // from a constant to another
+                pc[0].band && l->enc[CC_X].kind==CD_VALUE,
+                pc[1].band && l->enc[CC_Y].kind==CD_VALUE,
+            };
             if (type == CM_TICK) {
                 b32 across = s->ax[0].kind==CSK_LINEAR || s->ax[0].kind==CSK_LOG ||
                              s->ax[0].kind==CSK_TIME;  // a vertical tick
@@ -8858,19 +8914,37 @@ static void csmarks(ChartScn *s, ChartPL *pl, Arena scratch)
             } else if (pc[0].whole || pc[1].whole) {
                 if (pc[0].whole) { x0 = pc[0].a; x1 = pc[0].b; }
                 if (pc[1].whole) { y0 = pc[1].a; y1 = pc[1].b; }
-            } else if (chartfinite(m->v[CC_X2]) || chartfinite(m->v[CC_Y2])) {
+            } else if (chartfinite(m->v[CC_X2]) || chartfinite(m->v[CC_Y2]) || set[0] || set[1]) {
                 if (chartfinite(m->v[CC_X2])) x1 = chartmap(s->ax+0, m->v[CC_X2]);
                 if (chartfinite(m->v[CC_Y2])) y1 = chartmap(s->ax+1, m->v[CC_Y2]);
+                if (set[0]) { x0 = chartclampf(pc[0].a, b->px0, b->px1); x1 = chartclampf(pc[0].b, b->px0, b->px1); }
+                if (set[1]) { y0 = chartclampf(pc[1].a, b->py0, b->py1); y1 = chartclampf(pc[1].b, b->py0, b->py1); }
             } else if (pc[0].band || pc[1].band) {
                 i32 a = pc[0].band ? 0 : 1;  // across a band
                 if (a) { y0 = pc[1].a; y1 = pc[1].b; }
                 else   { x0 = pc[0].a; x1 = pc[0].b; }
-            } else if (l->enc[CC_X2].kind || l->enc[CC_Y2].kind) {
+            } else if (chartends(l, CC_X2) || chartends(l, CC_Y2)) {
                 continue;  // a range without an end
             } else if (vert) {
                 y0 = csbase(s->ax+1);
             } else {
                 x0 = csbase(s->ax+0);
+            }
+            b32 aslant = x0!=x1 && y0!=y1;
+            if (aslant) {  // cut where it leaves the plot, which keeps its slope
+                f64 dx  = x1 - x0;
+                f64 dy  = y1 - y0;
+                f64 tx0 = (b->px0 - x0)/dx, tx1 = (b->px1 - x0)/dx;
+                f64 ty0 = (b->py0 - y0)/dy, ty1 = (b->py1 - y0)/dy;
+                f64 beg = csmax(0, csmax(csmin(tx0, tx1), csmin(ty0, ty1)));
+                f64 end = csmin(1, csmin(csmax(tx0, tx1), csmax(ty0, ty1)));
+                if (!(beg < end)) {
+                    continue;
+                }
+                x1  = x0 + end*dx;
+                y1  = y0 + end*dy;
+                x0 += beg*dx;
+                y0 += beg*dy;
             }
             if (!chartfinite(x0+x1+y0+y1)) {
                 continue;
@@ -8883,7 +8957,14 @@ static void csmarks(ChartScn *s, ChartPL *pl, Arena scratch)
             it->clip = 1;
             f64 pad = 3*u;
             Str tip = cstip(s, pl, m);
-            if (tip.len) {
+            if (tip.len && aslant) {  // a box would hold all beside it
+                ChartHit *hit = cshit(b, CH_LINE, csindex(b, it));
+                hit->x0  = it->x0;
+                hit->y0  = it->y0;
+                hit->x1  = it->x1;
+                hit->y1  = it->y1;
+                hit->tip = tip;
+            } else if (tip.len) {
                 ChartHit *hit = cshit(b, CH_BOX, csindex(b, it));
                 hit->x0  = chartf32(csmin(x0, x1) - pad);
                 hit->y0  = chartf32(csmin(y0, y1) - pad);
@@ -9516,24 +9597,54 @@ static f64 chartatan2(f64 y, f64 x)
     return y<0 ? -r : r;
 }
 
-// The hit under (x, y): the last box or arc holding it, else the nearest
-// box within 3 units, as one may be too thin to hold any, or point within
-// 12. -1 for none.
+// The square of the distance from (x, y) to a hit: 0 in a box. To an arc's
+// center.
+static f64 charthitfar(ChartHit *h, f64 x, f64 y)
+{
+    f64 px = h->x0;  // the nearest place of it
+    f64 py = h->y0;
+    if (h->kind == CH_BOX) {
+        px = chartclampf(x, h->x0, h->x1);
+        py = chartclampf(y, h->y0, h->y1);
+    } else if (h->kind == CH_LINE) {
+        f64 dx  = (f64)h->x1 - h->x0;
+        f64 dy  = (f64)h->y1 - h->y0;
+        f64 len = dx*dx + dy*dy;
+        f64 t   = len>0 ? chartclampf(((x - px)*dx + (y - py)*dy)/len, 0, 1) : 0;
+        px += t*dx;
+        py += t*dy;
+    }
+    return (x - px)*(x - px) + (y - py)*(y - py);
+}
+
+// The hit under (x, y): the last box or arc holding it, or line within 3
+// units, else the nearest box within 3, as one may be too thin to hold any,
+// line within 6 or point within 12. Points that near go before a box they
+// are drawn over if it is a span that goes across the plot, and no rule's.
+// -1 for none.
 static iz chartpick(ChartScene *s, f32 x, f32 y, f32 unit)
 {
-    for (iz i = s->nhits-1; i >= 0; i--) {
-        ChartHit *h = s->hits + i;
-        if (h->kind==CH_BOX && x>=h->x0 && x<=h->x1 && y>=h->y0 && y<=h->y1) {
+    f64 u    = unit>0 ? unit : 1;
+    iz  span = -1;
+    for (iz i = s->nhits-1; i>=0 && span<0; i--) {
+        ChartHit *h   = s->hits + i;
+        f64       far = charthitfar(h, x, y);
+        if (h->kind==CH_LINE && far<=9*u*u) {
             return i;
+        } else if (h->kind==CH_BOX && far==0) {
+            f64 e      = u/2;  // a zoomed plot's sides are rounded
+            b32 rule   = h->item>=0 && s->items[h->item].kind==CI_SEGMENT;
+            b32 across = (h->x0<=s->px0+e && h->x1>=s->px1-e) || (h->y0<=s->py0+e && h->y1>=s->py1-e);
+            if (rule || !across) {
+                return i;
+            }
+            span = i;
         } else if (h->kind == CH_ARC) {
-            f64 dx = x - h->x0;
-            f64 dy = y - h->y0;
-            f64 d2 = dx*dx + dy*dy;
-            if (d2<(f64)h->r0*h->r0 || d2>(f64)h->r1*h->r1) {
+            if (far<(f64)h->r0*h->r0 || far>(f64)h->r1*h->r1) {
                 continue;
             }
             f64 tau = 2*3.141592653589793;
-            f64 a   = chartatan2(dx, -dy);  // from 12 o'clock, clockwise
+            f64 a   = chartatan2(x - h->x0, h->y0 - y);  // from 12 o'clock, clockwise
             a = a<0 ? a+tau : a;
             f64 a0 = h->a0 - chartfloor(h->a0/tau)*tau;
             f64 a1 = a0 + (h->a1 - h->a0);
@@ -9542,17 +9653,16 @@ static iz chartpick(ChartScene *s, f32 x, f32 y, f32 unit)
             }
         }
     }
-    f64 u    = unit>0 ? unit : 1;
     f64 best = 144*u*u;
-    iz  r    = -1;
-    for (iz i = 0; i < s->nhits; i++) {
-        ChartHit *h   = s->hits + i;
-        b32       box = h->kind == CH_BOX;
-        f64       dx  = box ? x - chartclampf(x, h->x0, h->x1) : x - h->x0;
-        f64       dy  = box ? y - chartclampf(y, h->y0, h->y1) : y - h->y0;
-        f64       d2  = dx*dx + dy*dy;
-        if (h->kind!=CH_ARC && d2<=best && (!box || d2<=9*u*u)) {
-            best = d2;
+    iz  r    = span;
+    for (iz i = span+1; i < s->nhits; i++) {
+        ChartHit *h    = s->hits + i;
+        f64       far  = charthitfar(h, x, y);
+        f64       most = h->kind==CH_POINT          ? 144 :
+                         h->kind==CH_ARC || span>=0 ? -1  :
+                         h->kind==CH_LINE           ? 36  : 9;
+        if (far<=best && far<=most*u*u) {
+            best = far;
             r    = i;
         }
     }
@@ -9778,7 +9888,8 @@ static void printscene(Buf *b, ChartScene *s)
         print(b, "hit ");
         switch (h->kind) {
         case CH_BOX:
-            print(b, "box ");
+        case CH_LINE:
+            print(b, h->kind==CH_BOX ? Str("box ") : Str("line "));
             printscenept(b, h->x0, h->y0);
             putbyte(b, ' ');
             printscenept(b, h->x1, h->y1);

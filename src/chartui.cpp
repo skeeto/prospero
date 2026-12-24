@@ -808,6 +808,8 @@ static void chartoutline(Gui *g, ImDrawList *dl, ChartScene *s, ChartHit *h, ImV
         dl->PathStroke(col, 1.5f*sc, ImDrawFlags_Closed);
     } else if (h->kind == CH_POINT) {
         dl->AddCircle(a, 4*chartzoom(g), col, 0, 1.5f*sc);
+    } else if (h->kind == CH_LINE) {
+        dl->AddLine(a, v2(p0.x + h->x1, p0.y + h->y1), col, (it ? it->stroke : 0) + 1.5f*sc);
     } else if (h->kind == CH_BOX) {
         dl->AddRect(a, v2(p0.x + h->x1, p0.y + h->y1), col, 0, 1.5f*sc);
     }
@@ -903,12 +905,13 @@ static void chartseen(Gui *g, Str title, i32 kind, ChartShow *sh, View *v, i32 m
     copybytes(s->why, why.data, n);
 }
 
-// Where a hit is, for the checklist to point at: a box's middle, a
-// point, an arc's middle.
+// Where a hit is, for the checklist to point at: a box's or a line's
+// middle, a point, an arc's middle.
 static ImVec2 charthitat(ChartHit *h)
 {
     switch (h->kind) {
     case CH_BOX:
+    case CH_LINE:
         return v2((h->x0 + h->x1)/2, (h->y0 + h->y1)/2);
     case CH_ARC: {
         f64         a  = (h->a0 + h->a1)/2;

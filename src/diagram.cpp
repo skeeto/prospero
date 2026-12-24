@@ -1977,7 +1977,6 @@ static void namecount(DgName *r, Str kind, i32 n, Str one, Str many)
     nameput(r, finish(&b));
 }
 
-// The name in perm, with a description after it. Null data without room.
 // The kind, how many of its things there are, and the label of each: Pie
 // chart, 2 slices: a, b. A label is so many bytes after the one before.
 static void nameall(DgName *r, Str kind, Str one, Str many, Str *label, iz stride, i32 n)
@@ -1989,6 +1988,7 @@ static void nameall(DgName *r, Str kind, Str one, Str many, Str *label, iz strid
     }
 }
 
+// The name in perm, with a description after it. Null data without room.
 static Str namekeep(Arena *perm, DgName *r, Str descr)
 {
     if (descr.len) {
@@ -2182,7 +2182,7 @@ struct FlowName {        // what an id names, maybe several things
     i32       group;     // a group: likewise
     i32       listed;    //   and the group in which it stands by itself
     b32       own;       // the box is in the group of that name
-    b32       link;      // a link
+    b32       link;      // a link; of a state: one has it for an end
     FlowCss   css;       // a class: what that asks for
     FlowCss   style;     // what is asked for the box or group alone
     FlowUse  *first;     //   and the classes it is of, in order
@@ -2247,6 +2247,8 @@ struct FlowParse {
     Str        acctitle;
     Str        accdescr;
     iz         textlen;
+    FlowName  *known;    // of states: the names of the reading before this one
+    iz         asked;    //   without those: the last State A : text, after its :
     iz         tail;     // for flowtail: the last in a line of what only a
     iz         tailend;  //   statement would have, and where that line ends
 };
@@ -2287,7 +2289,7 @@ static void flowuncomment(Str s)
         if (start && startswith(rest, "%%")) {
             b32 dir   = startswith(rest, "%%{");
             iz  close = dir && !open ? find(rest, "}%%") : -1;
-            iz  line  = find(rest, "\n");
+            iz  line  = close<0 ? find(rest, "\n") : -1;
             iz  end   = close>=0 ? i+close+3 : line>=0 ? i+line : s.len;
             open |= dir && close<0;
             for (; i < end; i++) {
@@ -3667,6 +3669,8 @@ static void statechain(FlowParse *p)
         }
         if (n) {
             flowaddlink(p, at, l.b, from, name->node-1);
+            p->nodes[from].name->link = 1;
+            name->link = 1;
         }
         from = name->node - 1;
         if (p->why->set) {
@@ -4425,6 +4429,20 @@ static void erbody(FlowParse *p, FlowNode *n)
             if (w.end==k || (w.key && words) || (words>1 && ersql(w.s))) {
                 break;
             }
+            iz brace = find(w.s, "{");
+            if (brace >= 0) {  // another entity begins, so this has no end, or it is no name
+                b32 opens = words<2 && flowover(s, flowskip(s, k+brace+1, 0));
+                flowfail(p, opens ? open : k, opens ? Str("no } for its {") : Str("can't read "),
+                         opens ? Str{} : flowrest(s, k));
+                return;
+            }
+            if (words && startswith(w.s, "(")) {  // of the word before: varying (255)
+                name.s   = span(name.s.data, w.s.data+w.s.len);
+                name.end = w.end;
+                second   = words==2 ? name : second;
+                k        = flowskip(s, w.end, 0);
+                continue;
+            }
             type   = words ? name.end : beg;
             name   = w;
             second = ++words==2 ? w : second;
@@ -4437,10 +4455,6 @@ static void erbody(FlowParse *p, FlowNode *n)
         } else if (words>2 && words%2==0) {
             name = second;
             type = first;
-        }
-        if (startswith(name.s, "{")) {  // likewise
-            flowfail(p, open, "no } for its {");
-            return;
         }
         p->i = name.end;
         BoxRow r    = {};
@@ -4528,26 +4542,52 @@ static void erline(FlowParse *p)
 
 // Any statement
 
-// Whether a link or a relation is after the name at i that begins with a
-// keyword, or is one, up to rest. A state's name may have more words, which
-// a text may follow too. After title only signs begin a relation: One to
-// Many is a title.
+// Whether a link has an end of that name, as far as is known.
+static b32 stateknown(FlowParse *p, Str id)
+{
+    FlowName *n = p->known;
+    for (u64 h = hash(id); n && !(n->id==id); h <<= 2) {
+        n = n->child[h>>62];
+    }
+    return n && n->link;
+}
+
+// Whether the statement at i, that begins with a keyword up to rest, is
+// about something of that name, as a link or a relation follows it. A
+// state's name may have more words, and a text after it if nothing else has
+// one there.
 static b32 flowlinked(FlowParse *p, i32 word, iz i, iz rest)
 {
     Str s = p->s;
-    if (p->kind == BXK_STATE) {
+    u8  c = rest<s.len ? lowercase(s[rest]) : ' ';
+    if (word==FLW_ACCTITLE || word==FLW_ACCDESCR) {
+        return 0;
+    } else if (p->kind == BXK_STATE) {
+        static Str const sides[] = {"left", "right", "over", "for", "top", "bottom"};
         FlowId id   = stateid(s, i);
         iz     k    = flowskip(s, id.end, 0);
-        b32    said = id.several && (word==FLW_STATE || word==FLW_NOTHING);
-        return flowarrow(s, k).end || (said && k<s.len && s[k]==':');
+        b32    text = id.several && k<s.len && s[k]==':' && !startswith(cuthead(s, k), ":::");
+        b32    own  = word==FLW_CLASS || word==FLW_NOTHING || word==FLW_NOTE;
+        for (i32 n = 0; n<countof(sides) && word==FLW_NOTE; n++) {
+            own &= !equalfold(sides[n], flowletters(s, rest));
+        }
+        own      = word==FLW_STATE ? stateknown(p, id.s) : own;
+        p->asked = word==FLW_STATE && text && !p->known ? k+1 : p->asked;
+        return flowarrow(s, k).end || (text && own);
+    } else if (p->kind == BXK_CLASS) {
+        u8  next = rest+1<s.len ? s[rest+1] : ' ';
+        b32 sign = cpin("|<>*\"-.", c) || (c=='o' && cpin("-.", next));
+        return (sign || word!=FLW_TITLE) && classjoins(s, rest);
     }
-    u8  c    = rest<s.len ? lowercase(s[rest]) : ' ';
-    u8  next = rest+1<s.len ? s[rest+1] : ' ';
-    b32 sign = cpin("|{}<>*\"-.", c) || (c=='o' && cpin("|{}-.", next));
-    if (word==FLW_TITLE && !sign) {
-        return 0;
+
+    // One to Many is a title, and TO_DO an entity
+    ErMany a    = ermany(s, rest);
+    iz     k    = flowskip(s, a.end ? a.end : rest, 0);
+    b32    line = k+1<s.len && cpin("-.", s[k]) && cpin("-.", s[k+1]);
+    if (word == FLW_TITLE) {
+        return line && a.end && a.end<=rest+2 && cpin("|o{}", c);
     }
-    return p->kind==BXK_CLASS ? classjoins(s, rest) : errelation(p, rest).end>0;
+    return line || (a.end && errelation(p, rest).end);
 }
 
 static void flowstatement(FlowParse *p)
@@ -4583,7 +4623,11 @@ static void flowstatement(FlowParse *p)
         }
         break;
     case FLW_STATE:
-        statechain(p);
+        if (p->asked > p->i) {  // this one: it is for the next reading
+            p->i = flowtail(p, p->asked);
+        } else {
+            statechain(p);
+        }
         break;
     case FLW_NOTE:
         flownote(p);
@@ -4968,11 +5012,16 @@ static Diagram *flowfinish(FlowParse *p)
 }
 
 // The diagram of that kind (BXK_*) that follows in x after the first word
-// of its first line, up to rest of it; null with why set.
+// of its first line, up to rest of it; null with why set. State A : text
+// is about A, unless a link names State A. As that shows only at the end,
+// such a source is read without those first, then once more with the names
+// known by then.
 static Diagram *flowparse(Arena *perm, Arena scratch, DgScan *x, Str rest, Str title, i32 kind,
-                          ChartWhy *why)
+                          FlowName *known, ChartWhy *why)
 {
-    FlowParse p = {};
+    Arena     start = *perm;
+    FlowParse p     = {};
+    p.known   = known;
     p.kind    = kind;
     p.perm    = perm;
     p.scratch = &scratch;
@@ -5016,6 +5065,11 @@ static Diagram *flowparse(Arena *perm, Arena scratch, DgScan *x, Str rest, Str t
             flowstatement(&p);
             p.title = titled ? was : p.title;
         }
+    }
+    if (p.asked && !why->set) {
+        *perm = start;
+        known = p.names ? p.names : &p.spare;
+        return flowparse(perm, scratch, x, rest, title, kind, known, why);
     }
     return why->set ? 0 : flowfinish(&p);
 }
@@ -5493,9 +5547,9 @@ static GanttTime gantttime(Str s, Str fmt)
 static GanttTime ganttdate(GanttParse *g, Str s)
 {
     static Str const others[] = {
-        "HH:mm", "HH:mm:ss", "h:mm A", "YYYY/MM/DD", "YYYY/MM/DD HH:mm", "YYYY.MM.DD",
-        "MM/DD/YYYY", "MM/DD/YYYY HH:mm", "MM/DD/YY", "D MMM YYYY", "D-MMM-YYYY", "D MMM YY",
-        "MMM D YYYY", "MMM YYYY",
+        "HH:mm", "HH:mm:ss", "h:mm A", "YYYY-MM-DD HH:mm", "YYYY-MM-DD h:mm A", "YYYY/MM/DD",
+        "YYYY/MM/DD HH:mm", "YYYY.MM.DD", "MM/DD/YYYY", "MM/DD/YYYY HH:mm", "MM/DD/YY",
+        "D MMM YYYY", "D-MMM-YYYY", "D MMM YY", "D-MMM-YY", "MMM D YYYY", "MMM YYYY",
     };
     GanttTime r = gantttime(s, g->format);
     if (!r.ok) {
@@ -5584,12 +5638,28 @@ static b32 ganttown(Str s)
 }
 
 // Whether the colon at i is one of a time of day, 9:30, and not before a
-// length, 2:30m.
-static b32 ganttclock(Str s, iz i)
+// length, 2:30m, or before a date, or a time as the chart has them if a
+// word is before the number: Step 2:15/01/2026, Step 2:09:30. The first
+// one ends the name, unless only with what is before it is there a time
+// as the chart has them: Alert 09:05:30.
+static b32 ganttclock(GanttParse *g, Str s, iz i, b32 first)
 {
     b32 clock = i>0 && i+2<s.len && digit(s[i-1]) && digit(s[i+1]) && digit(s[i+2]);
-    b32 more  = i+3<s.len && digit(s[i+3]);
-    return clock && !more && !gantttook(trim(cut(cuthead(s, i+1), ',').head)).ok;
+    if (!clock || (i+3<s.len && digit(s[i+3]))) {
+        return 0;
+    }
+    iz k = i;
+    for (; k>0 && digit(s[k-1]); k--) {}
+    Str whole = trim(cut(cuthead(s, k), ',').head);
+    for (; k>0 && whitespace(s[k-1]); k--) {}
+    Str       next = trim(cut(cuthead(s, i+1), ',').head);
+    GanttTime t    = ganttdate(g, next);
+    b32       own  = gantttime(next, g->format).ok;
+    b32       word = k>0 && (letter(s[k-1]) || s[k-1]>=0x80);
+    if (first) {
+        return t.ok && !own && gantttime(whole, g->format).ok;
+    }
+    return !gantttook(next).ok && !(t.ok && (t.day || (word && own)));
 }
 
 // Reads tags, a task's own name, when it begins (else that is when the one
@@ -5606,13 +5676,17 @@ static GanttData ganttdata(GanttParse *g, Str s)
     i32 n       = 0;
     for (Cut c = {{}, s, 1}; c.ok;) {
         c = cut(c.tail, ',');
-        Str t = trim(c.head);
-        i32 k = 0;
-        for (; k<countof(tags) && !equalfold(tags[k].name, t); k++) {}
-        if (k < countof(tags)) {
-            r.how |= tags[k].how;
-        } else if (!t.len && !c.ok && n) {
-            // A comma too many
+        Str t    = trim(c.head);
+        Str w    = dgword(t);
+        Str rest = trimleft(cuthead(t, w.len));  // a comma may be missing: done 2026-01-05
+        b32 id   = c.ok && cut(c.tail, ',').ok;  // two more follow, so this is a name
+        i32 k    = 0;
+        for (; k<countof(tags) && !equalfold(tags[k].name, w); k++) {}
+        b32 tag = k<countof(tags) && (!rest.len || (!id && ganttdate(g, rest).ok));
+        r.how |= tag ? tags[k].how : 0;
+        t      = tag ? rest : t;
+        if (!t.len && (tag || (!c.ok && n))) {
+            // Only a tag, or a comma too many
         } else if (n == countof(part)) {
             return r;
         } else {
@@ -5800,7 +5874,7 @@ static void gantttask(GanttParse *g, Str s, i32 section, b32 must)
             break;
         }
         i   += wide ? m : n;
-        if (k && !wide && ganttclock(s, i)) {
+        if (!wide && ganttclock(g, s, i, !k)) {
             i++;
             continue;
         }
@@ -5909,9 +5983,38 @@ static void ganttformats(GanttParse *g, DgScan x, DgLine l)
     g->axis = charttimebad(g->axis)<0 ? g->axis : Str("");
 }
 
+// Whether a format tells apart all times that tasks begin and end at, from
+// 1970 on up to end: it doesn't begin again before that, as %S does each
+// minute, and is as fine as they are.
+static b32 gantttells(GanttParse *g, Str fmt, i64 end)
+{
+    static struct { Str dirs; i64 ms; } const again[] = {  // after so long
+        {"Lf", 1000}, {"S", 60000}, {"M", 3600000}, {"I", 12*3600000}, {"HpX", GT_DAY},
+        {"aAuw", 7*(i64)GT_DAY}, {"de", 31*(i64)GT_DAY}, {"bBmjqUVW", 365*(i64)GT_DAY},
+        {"yYcxsQ", (i64)1<<62},
+    };
+    i64 most = 0;
+    for (iz i = 0; i+1 < fmt.len; i++) {
+        if (fmt[i] == '%') {
+            i++;
+            i += i+1<fmt.len && chartin("-_0", fmt[i]);
+            for (i32 k = 0; k < countof(again); k++) {
+                most = chartin(again[k].dirs, fmt[i]) && again[k].ms>most ? again[k].ms : most;
+            }
+        }
+    }
+    i64 fine = (i64)chartfmtfloor(fmt);
+    b32 r    = end < most;
+    for (i32 i = 0; i<g->ntasks && r; i++) {
+        r = g->tasks[i].beg%fine==0 && g->tasks[i].shown%fine==0;
+    }
+    return r;
+}
+
 // How a readout shows times, the last of them being end: by the clock if
 // none says what day it is, and numbers from 0 on, which aren't dates, as
-// the axis does. Empty for the day, and the time if it has one.
+// the axis does if that can tell them. Empty for the day, and the time if
+// it has one.
 static Str ganttclocks(GanttParse *g, i64 end)
 {
     b32 number = g->format=="X" || g->format=="x";
@@ -5923,7 +6026,7 @@ static Str ganttclocks(GanttParse *g, i64 end)
     }
     Str clock = ms ? Str("%H:%M:%S.%L") : sec ? Str("%H:%M:%S") : Str("%H:%M");
     if (number && end<=365*(i64)GT_DAY) {
-        return g->axis.len ? g->axis : end<=GT_DAY ? clock : Str("");
+        return gantttells(g, g->axis, end) ? g->axis : end<=GT_DAY ? clock : Str("");
     }
     return g->days ? Str("") : clock;
 }
@@ -6209,16 +6312,48 @@ static Diagram *ganttparse(Arena *perm, Arena scratch, DgScan *x, Str rest, Str 
     return plotdone(p, &b, &name);
 }
 
+// Whether what follows an O in brackets is how fast something grows, not a
+// label: (n log n), but not (Opportunities). It has no word then but log.
+static b32 mindgrows(Str s)
+{
+    static Str const known[] = {"log", "sqrt"};
+    i32 row = 0;  // letters
+    for (iz i = 0; i<s.len && s[0]=='(';) {
+        iz past = 0;
+        for (i32 k = 0; k < countof(known); k++) {
+            past = startswith(cuthead(s, i), known[k]) ? known[k].len : past;
+        }
+        if (past) {
+            i  += past;
+            row = 0;
+            continue;
+        }
+        iz  at  = i;
+        i32 c   = utf8decode(s, &i);
+        b32 abc = c<0x80 ? letter(s[at]) : c>=0xc0 && c<0x2000 && c!=0xd7;  // no sign for times
+        b32 own = row==1 && letter(s[at]) && s[at]>='a' && s[at-1]<'a';     // as in Own
+        row = abc ? row + 1 : 0;
+        if (row>3 || c>=0x2e80 || (own && abc)) {
+            return 0;
+        }
+    }
+    return s.len && s[0]=='(';
+}
+
 // Whether a text's first bracket has its partner before the end, and the
-// rest is a text with brackets of its own: () and exec(), [i][j].
+// rest is a text with brackets of its own: () and exec(), [i][j]. Those in
+// quotes that begin right after it don't count: ("a) b").
 static b32 mindcalls(Str s)
 {
     u8  open   = s.len ? s[0] : 0;
     u8  shut   = open=='(' ? ')' : open=='[' ? ']' : '}';
+    b32 says   = s.len>1 && s[1]=='"';
+    b32 quoted = 0;
     i32 depth  = 0;
     b32 before = 0;
     for (iz i = 0; i<s.len && open!=')'; i++) {
-        depth  += (s[i]==open) - (s[i]==shut);
+        quoted ^= says && s[i]=='"';
+        depth  += quoted ? 0 : (s[i]==open) - (s[i]==shut);
         before |= !depth && i+1<s.len;
     }
     return before && !depth;
@@ -6252,10 +6387,13 @@ static MindNode mindnode(MindParse *p, Str s)
     iz at = 0;
     for (; at<s.len && !cpin("([{)", s[at]); at++) {}
     Str rest = cuthead(s, at);
-    b32 text = mindcalls(rest) || takehead(s, at)=="O";  // O(n) isn't a box named O
+    b32 text = mindcalls(rest) || (takehead(s, at)=="O" && mindgrows(rest));
     for (i32 k = 0; k<countof(kinds) && r.shape==BXS_BARE; k++) {
         if (!startswith(rest, kinds[k].open) || (at && whitespace(s[at-1]))) {
             continue;
+        } else if (kinds[k].open.len==2 && rest.len>2 &&
+                   mindcalls(span(rest.data+1, rest.data+rest.len-1))) {
+            continue;  // ((a) and (b)) has one around two
         }
         Str in = cuthead(rest, kinds[k].open.len);
         if (startswith(in, "\"") && find(cuthead(in, 1), "\"")<0) {
@@ -6451,7 +6589,7 @@ static Diagram *diagramparse(Arena *perm, Arena scratch, Str src, Str *why)
         } else if (equalfold(word, "mindmap")) {
             r = mindparse(perm, scratch, &x, rest, title, &w);
         } else if (kind) {
-            r = flowparse(perm, scratch, &x, rest, title, kind, &w);
+            r = flowparse(perm, scratch, &x, rest, title, kind, 0, &w);
         } else {
             dgotherkind(&w, word.len ? word : l.s);
         }
@@ -7806,7 +7944,10 @@ static BoxLayout boxlayout(Arena *a, Arena scratch, DgFont *f, Diagram *d, BoxFi
         if (b->shape == BXS_TABLE) {
             BoxTable *q = r.tables + i;
             *q = boxrows(a, &t, b, wrap*1.8f);
-            f32 room = dgmax(wrap, (q->w - BX_PADX)*u);  // its name takes what the rows do anyway
+            BoxSize ends = boxgrow(b->shape, grmax(n->ends[0], n->ends[1]), !down, {});
+            i32     side = grmax(ends.w, down ? 0 : n->loops);
+            f32     room = dgmax(q->w, (f32)side) - BX_PADX;  // what its rows and links take anyway
+            room = dgmax(wrap, room*u);
             r.nodes[i] = dgwrap(a, &t, b->label, font, room, 1);
             r.above[i] = dgwrap(a, &t, b->above, CHART_SMALL, room, 1);
             *q = boxhead(*q, b->nrows, r.nodes + i, r.above + i, u);
@@ -8959,8 +9100,9 @@ static MindLayout mindlayout(Arena *a, DgFont *f, Diagram *d, DgLines *round, i3
     return r;
 }
 
-// With text as wide as lets it fit in width, or the narrowest; any width if
-// that is 0.
+// With text as wide as lets it fit in width; any width if that is 0. If it
+// is wider even with the narrowest it is drawn smaller, and the topics with
+// none under them are as wide as it leaves them room.
 static MindLayout mindbest(Arena *a, DgFont *f, Diagram *d, f32 width)
 {
     static i32 const wraps[] = {MD_WRAP, 170, 135, 110, 90, 70};
@@ -8975,6 +9117,10 @@ static MindLayout mindbest(Arena *a, DgFont *f, Diagram *d, f32 width)
         a->beg = save;
         r      = mindlayout(a, f, d, round, wraps[i], width);
         r.any  = !i;
+    }
+    if (r.ok && width>0 && (f32)r.w>width) {  // drawn smaller, it is as wide as that
+        a->beg = save;
+        r      = mindlayout(a, f, d, round, wraps[countof(wraps)-1], (f32)r.w);
     }
     return r;
 }
