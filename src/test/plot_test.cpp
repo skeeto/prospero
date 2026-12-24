@@ -769,20 +769,19 @@ static Str plotmany(Arena *a, Str head, Str line, i32 n, Str end = {}, f32 width
     return startswith(r, "not drawn: ") ? r : Str("");
 }
 
-// The scene of a source, or why there is none, with so much room to keep
-// it and to work in.
-static Str plotroomed(Arena a, Str src, iz perm, iz scratch)
+// Why there is no scene of a source with that much room, else empty. One
+// that doesn't say why is a fault.
+static Str plotroomed(Arena *perm, Arena scratch, Str src)
 {
-    Arena        p   = carve(&a, perm);
-    Arena        s   = carve(&a, scratch);
     Str          why = {};
     ChartMeasure m   = chartfixed();
-    Diagram     *d   = diagramparse(&p, s, src, &why);
+    Diagram     *d   = diagramparse(perm, scratch, src, &why);
     if (!d) {
-        return why;
+        return why.len ? why : Str("no reason");
     }
-    ChartScene r = d->spec.len ? dgplotscene(&p, s, d, 300, 1, &m) : diagramscene(&p, s, d, 300, 1, &m);
-    return r.len ? Str("") : r.why;
+    ChartScene r = d->spec.len ? dgplotscene(perm, scratch, d, 300, 1, &m)
+                               : diagramscene(perm, scratch, d, 300, 1, &m);
+    return r.len ? Str("") : r.why.len ? r.why : Str("no reason");
 }
 
 // In too little room it has a reason, whichever allocation it is.
@@ -793,8 +792,12 @@ static void plotsmall(Test *t, Str name, Str src)
     Str   bad  = {};
     for (i32 k = 0; k < 2; k++) {
         for (iz size = 0; size < 1<<21; size += k ? size/16 + 64 : 24 + size/64) {
-            Str why = plotroomed(a, src, k ? 1<<22 : size, k ? size : 1<<22);
-            bad = why.len && !(why=="too large to draw") && !(why=="too much data") && !bad.len ? why : bad;
+            Arena one   = a;
+            Arena small = carve(&one, size);
+            Arena room  = t->room;
+            Str   why   = k ? plotroomed(&room, small, src) : plotroomed(&small, room, src);
+            b32   known = !why.len || why=="too large to draw" || why=="too much data";
+            bad = known || bad.len ? bad : clone(&a, why);
             n[!why.len]++;
         }
     }

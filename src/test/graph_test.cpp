@@ -477,7 +477,7 @@ static void test_graphrules(Test *t)
     GrtSums r = {};
     for (u64 seed = 0; seed < 600; seed++) {
         Arena a   = t->perm;
-        Arena s   = carve(&a, 1<<23);
+        Arena s   = t->room;
         Graph g   = grcrandom(&a, seed);
         Graph h   = grcrandom(&a, seed);
         b32   ok  = graphlayout(&a, s, &g) && graphlayout(&a, s, &h);
@@ -567,7 +567,7 @@ static void test_graphgroups(Test *t)
         GrtSums r[2] = {};
         for (i32 i = 0; i < 2*400; i++) {
             Arena a = t->perm;
-            Arena s = carve(&a, 1<<23);
+            Arena s = t->room;
             Graph g = grttwo(&a, (u64)i/2, i&1, labels);
             if (graphlayout(&a, s, &g)) {
                 grtsum(r+(i&1), &g);
@@ -623,7 +623,7 @@ static void test_graphtangles(Test *t)
     };
     for (iz i = 0; i < countof(cases); i++) {
         Arena a    = t->perm;
-        Arena s    = carve(&a, 1<<25);
+        Arena s    = t->room;
         Graph g    = grttangle(&a, cases[i].nodes, cases[i].links, cases[i].groups);
         i64   all  = 12000000;
         g.steps = all;

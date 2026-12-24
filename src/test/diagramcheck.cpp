@@ -76,6 +76,13 @@ static b32 dgcthrough(ChartItem *it, DgcBox t, f32 e)
         ChartPt p[4*17];
         BoxPts  o = {p, 0};
         f32     c = dgmin(it->r1, dgmin(it->x1 - it->x0, it->y1 - it->y0)/2);
+        f32     w = 1.3f*e;  // a bit more than dgcline has them wide
+        DgcBox  b = {it->x0 - w, it->y0 - w, it->x1 + w, it->y1 + w};
+        b32     in = t.x0>=it->x0+c+w && t.x1<=it->x1-c-w &&
+                     t.y0>=it->y0+c+w && t.y1<=it->y1-c-w;
+        if (it->x0<=it->x1 && it->y0<=it->y1 && (in || !dgcover(b, t, e))) {
+            return 0;  // well within it, or beside it: most are
+        }
         for (i32 i = 0; i < 4; i++) {  // its corners, from the upper right on
             f32 x = i<2 ? it->x1 - c : it->x0 + c;
             f32 y = i==1 || i==2 ? it->y1 - c : it->y0 + c;

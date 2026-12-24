@@ -1820,7 +1820,7 @@ static b32 dgrules(Test *t, i32 kind, u64 seed)
     };
     b32          flow = kind != DGC_SEQUENCE;
     Arena        a   = t->perm;
-    Arena        s   = carve(&a, 1<<22);
+    Arena        s   = t->room;
     ChartMeasure m   = chartfixed();
     Str          src = dgcsource(&a, kind, seed);
     Str          why = {};
@@ -1881,7 +1881,7 @@ static b32 dgplotrules(Test *t, i32 kind, u64 seed)
 {
     static struct { f32 width, height; } const rooms[] = {{700, 0}, {380, 0}, {240, 0}, {1300, 900}};
     Arena    a   = t->perm;
-    Arena    s   = carve(&a, 1<<22);
+    Arena    s   = t->room;
     Str      src = dgcsource(&a, kind, seed);
     Str      why = {};
     Diagram *d   = diagramparse(&a, s, src, &why);

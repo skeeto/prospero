@@ -804,7 +804,7 @@ static void test_boxesends(Test *t)
         i32 twice = 0;
         for (u64 seed = 0; seed < 300; seed++) {
             Arena        a   = t->perm;
-            Arena        s   = carve(&a, 1<<26);
+            Arena        s   = t->room;
             Str          why = {};
             ChartMeasure m   = chartfixed();
             Diagram     *d   = diagramparse(&a, s, dgcsource(&a, kinds[i].kind, seed), &why);
@@ -851,7 +851,7 @@ static void test_boxeslimits(Test *t)
     };
     for (iz i = 0; i < countof(cases); i++) {
         Arena        a    = t->perm;
-        Arena        s    = carve(&a, 1<<26);
+        Arena        s    = t->room;
         Str          name = concat(&a, "boxes' limit: ", cases[i].name);
         Str          why  = {};
         Str          big  = "too large to draw";
@@ -866,7 +866,7 @@ static void test_boxeslimits(Test *t)
     // As many states as may be, all called State and a number
     {
         Arena a   = t->perm;
-        Arena s   = carve(&a, 1<<26);
+        Arena s   = t->room;
         Str   why = {};
         Buf   b(&a, 1<<14);
         print(&b, STATE);
@@ -913,7 +913,7 @@ static void test_boxeslimits(Test *t)
         Str          many = finish(&c);
         Str          why  = {};
         ChartMeasure m    = chartfixed();
-        Arena        room = carve(&a, 1<<26);
+        Arena        room = t->room;
         Diagram     *d    = diagramparse(&a, room, many, &why);
         ChartScene   thin = d ? diagramscene(&a, room, d, 60, 1, &m) : ChartScene{};  // in many lines
         ChartScene   r    = d ? diagramscene(&a, room, d, 700, 1, &m) : ChartScene{};

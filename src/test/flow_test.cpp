@@ -668,7 +668,7 @@ static void test_flowlimits(Test *t)
         Str          many = finish(&c);
         Str          why  = {};
         ChartMeasure m    = chartfixed();
-        Arena        room = carve(&a, 1<<26);
+        Arena        room = t->room;
         Diagram     *d    = diagramparse(&a, room, many, &why);
         ChartScene   r    = diagramscene(&a, room, d, 600, 1, &m);
         expect(t, "flowchart limit scene", r.len>DG_BOXMAX ? Str("drawn") : r.why,
@@ -701,7 +701,7 @@ static void test_flowlimits(Test *t)
     Str          deep = finish(&g);
     Str          no   = {};
     ChartMeasure mg   = chartfixed();
-    Arena        sg   = carve(&a, 1<<26);
+    Arena        sg   = t->room;
     Diagram     *dg   = diagramparse(&a, sg, deep, &no);
     ChartScene   rg   = diagramscene(&a, sg, dg, 320, 1, &mg);
     expect(t, "flowchart limit nested groups", rg.len>DG_GRPMAX ? Str("drawn") : rg.why, "drawn");
@@ -731,7 +731,7 @@ static void test_flowlimits(Test *t)
         Str          many = finish(&c);
         Str          why  = {};
         ChartMeasure m    = chartfixed();
-        Arena        room = carve(&a, 1<<26);
+        Arena        room = t->room;
         Diagram     *d    = diagramparse(&a, room, many, &why);
         Str          name = concat(&a, "flowchart limit shared text ", istr(&a, k));
         expect(t, name, why, k%2 ? large.data ? cuthead(large, 5) : Str{} : Str{});
@@ -759,7 +759,7 @@ static void test_flowlimits(Test *t)
         Str          many = finish(&c);
         Str          why  = {};
         ChartMeasure m    = chartfixed();
-        Arena        room = carve(&a, 1<<26);
+        Arena        room = t->room;
         Diagram     *d    = diagramparse(&a, room, many, &why);
         ChartScene   r    = d ? diagramscene(&a, room, d, 0, 1, &m) : ChartScene{};
         Str          name = concat(&a, "flowchart limit a long ", texts[i].name);
@@ -806,7 +806,7 @@ static void test_flowhubs(Test *t)
         Str          src  = finish(&b);
         Str          why  = {};
         ChartMeasure m    = chartfixed();
-        Arena        s    = carve(&a, 1<<23);
+        Arena        s    = t->room;
         Diagram     *d    = diagramparse(&a, s, src, &why);
         DgFont       f    = dgfont(&a, &m, 1, 1);
         BoxLayout    l    = boxbest(&a, s, &f, d, 0);

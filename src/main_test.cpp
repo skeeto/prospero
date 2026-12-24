@@ -810,8 +810,13 @@ static Os *newos(Arena *a, iz cap)
 }
 
 
+// Cases that need much scratch work in copies of the room, which is as large
+// as the app's for a chart (CHART_MEM, where that is least): with ASan and
+// the arena checker, carving one for each case would take longer than most
+// tests do.
 struct Test {
     Arena perm;
+    Arena room;
     i32   run;
     i32   failed;
 };
@@ -975,11 +980,15 @@ static Str istr(Arena *a, i64 v)
 
 int main()
 {
-    iz    cap = (iz)1<<28;
-    byte *mem = (byte *)malloc((uz)cap);
-    Test  t   = {};
+    iz    cap  = (iz)1<<28;
+    iz    big  = (iz)1<<26;
+    byte *mem  = (byte *)malloc((uz)cap);
+    byte *room = (byte *)malloc((uz)big);
+    Test  t    = {};
     t.perm = {mem, mem+cap};
+    t.room = {room, room+big};
     arenablank(mem, mem+cap);
+    arenablank(room, room+big);
 
     test_base(&t);
     test_arenacheck(&t);
