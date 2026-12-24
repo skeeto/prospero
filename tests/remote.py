@@ -2096,7 +2096,10 @@ def connect_slowstart(t):
 
 THROTTLE = r'''
 # A fake ssh: runs the command here, passing its output on at RATE
-# bytes a second, its input straight through.
+# bytes a second, its input straight through. What it didn't carry while
+# it was idle it doesn't make up for, but for a quarter second of a sleep
+# that took too long: on a busy machine what comes before a transfer takes
+# seconds, and the transfer would be that much shorter.
 import subprocess, sys, time
 args = sys.argv[1:]
 while len(args) > 1:
@@ -2117,8 +2120,10 @@ while True:
         break
     for i in range(0, len(data), 1024):
         piece = data[i:i+1024]
+        now = time.monotonic()
+        t0 = max(t0, now - sent/RATE - 0.25)
         sent += len(piece)
-        wait = t0 + sent/RATE - time.monotonic()
+        wait = t0 + sent/RATE - now
         if wait > 0:
             time.sleep(wait)
         try:
