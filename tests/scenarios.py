@@ -25959,7 +25959,8 @@ def task_worktree(t):
     and the main checkout is untouched. The worktree stays until a turn
     of its parent's in which the branch got merged, after which it and
     the branch go. Opening the subagent leaves it gone, and a message
-    to it makes it again, from the branch's last commit."""
+    to it makes it again, from the branch's last commit, for that turn:
+    after it, being merged, it goes once more."""
     env = gitrepo(t)
     oid = gitrun(t, env, "rev-parse", "HEAD")
     main = os.path.realpath(t.work)
@@ -26009,14 +26010,19 @@ def task_worktree(t):
         t.check(not os.path.exists(path) and
                 "prospero/fix-the-parser" not in gitrun(t, env, "branch"), "gone")
 
-        # Opened, it is not made again; a message to it makes it
+        # Opened, it is not made again; a message to it makes it. Where that
+        # is only its own turn can say: it may be gone right after
         h.call("open", sid=kid)
         time.sleep(0.5)
         t.check(not os.path.exists(path) and len(wtnews(h, path, "made")) == 1,
                 f"not made as it opens: {wtnews(h, path)}")
-        wtturn(t, h, kid, "hi", timeout=60)
+        wtturn(t, h, kid, "run git rev-parse --show-toplevel HEAD", timeout=60)
         t.check(len(wtnews(h, path, "made")) == 2, f"made for its turn: {wtnews(h, path)}")
-        t.check(gitrun(t, env, "rev-parse", "HEAD", cwd=path) == tip, "at its last commit")
+        said = h.all("tool.end", kid)[-1]["text"]
+        t.check([os.path.normpath(x) for x in said.splitlines()[:2]] == [path, tip],
+                f"at its last commit: {said!r}")  # git has / on Windows too
+        h.wait(lambda e: len(wtnews(h, path, "removed")) == 2, 30)
+        t.check(not os.path.exists(path), "gone again")
     finally:
         rc = h.close()
     t.check(rc == 0, f"headless exit {rc}")
