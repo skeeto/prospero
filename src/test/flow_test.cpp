@@ -657,8 +657,8 @@ static void test_flowlimits(Test *t)
         print(&c, "graph TD\n");
         for (i32 i = 0; i < DG_LINKMAX; i++) {
             i32 half = DG_BOXMAX / 2;
-            i32 k    = i % DG_BOXMAX;
-            i32 more = i / DG_BOXMAX;
+            i32 k    = (i32)(i % DG_BOXMAX);
+            i32 more = (i32)(i / DG_BOXMAX);
             print(&c, "b");
             print(&c, (i64)(tangle ? i%half : k/(2 + more)));
             print(&c, " --> b");
@@ -783,7 +783,7 @@ static void test_flowhubs(Test *t)
     for (i32 seed = 0; seed < 40*countof(shapes); seed++) {
         Arena  a     = t->perm;
         GrcGen gen   = {(u64)seed*0x9e3779b97f4a7c15u + 3};
-        i32    shape = seed % countof(shapes);
+        i32    shape = (i32)(seed % countof(shapes));
         b32    both  = seed >= 20*countof(shapes);
         i32    n     = 2 + grcpick(&gen, both ? 16 : 9);
         i32    words = 1 + grcpick(&gen, 4);

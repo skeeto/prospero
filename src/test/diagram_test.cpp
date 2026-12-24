@@ -903,7 +903,7 @@ static f32 dgwide(void *, i32, f32 scale, Str s)  // an M is wider than any wrap
 {
     f32 w = 0;
     for (iz i = 0; i < s.len; i++) {
-        w += s[i]=='M' ? 600 : 6;
+        w += s[i]=='M' ? 600.0f : 6.0f;
     }
     return w*scale;
 }
