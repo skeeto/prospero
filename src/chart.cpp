@@ -231,6 +231,7 @@ struct ChartGuide {
     i32 formattype;   // CT_NONE, CT_QUANT (number) or CT_TEMPORAL (time)
     i32 orient;       // a legend's: CO_*
     f64 tickminstep;  // 0 for none
+    f64 labellimit;   // the widest label, 0 default, -1 any
 };
 
 struct ChartScale {
@@ -239,6 +240,7 @@ struct ChartScale {
     i32       zero;      // -1 default, 0, 1
     i32       nice;      // -1 default, 0, 1
     b32       reverse;
+    f64       padding;   // units left at both ends of a linear one or a time's
     ChartLit *domain;    // explicit, in order: a pair or a list
     i32       ndomain;
     ChartLit  dmin;      // domainMin, domainMax: null when not given
@@ -283,6 +285,7 @@ struct ChartMark {
     b32 hasrgb;
     u32 stroke;       // the outline of a mark that fills, IM_COL32
     b32 hasstroke;
+    i32 strokekind;   //   in that color, CP_RGB, else the theme's: CP_TEXT, CP_BG
     u32 fill;         // a hollow point's inside, IM_COL32
     b32 hasfill;
     f64 opacity;      // -1 default, else 0 to 1
@@ -303,6 +306,7 @@ struct ChartMark {
     i32 baseline;     // -1 default, CB_*
     f64 dx, dy;
     b32 square;       // point's shape
+    b32 notip;        // its tooltip is null
     Str text;         // a text mark's constant text
 };
 
@@ -1741,7 +1745,7 @@ static b32 chartin(Str set, u8 c)
     return 0;
 }
 
-static Str const charttimedirs = "aAbBcdefHIjLmMpqQsSuwxXyYZ%";
+static Str const charttimedirs = "aAbBcdefHIjLmMpqQsSuUVwWxXyYZ%";
 
 // The offset of the first directive in fmt that chartfmttime doesn't
 // know, or -1.
@@ -1790,6 +1794,9 @@ static void chartfmtdir(Buf *b, u8 c, u8 pad, i64 t)
     i64   days = chartfloordiv(t, 86400000);
     i64   msec = t - chartfloordiv(t, 1000)*1000;
     i64   wd   = chartweekday(days);
+    i64   mon  = (wd + 6)%7;                         // 0 for Monday
+    i64   year = days - epochdays(civ.year, 1, 1);   // since its first day
+    i64   thu  = days + 3 - mon;                     // whose year an ISO week is of
     switch (c) {
     case 'a': print(b, takehead(chartdaynames[wd], 3));             break;
     case 'A': print(b, chartdaynames[wd]);                           break;
@@ -1801,7 +1808,7 @@ static void chartfmtdir(Buf *b, u8 c, u8 pad, i64 t)
     case 'f': chartpad(b, msec*1000, 6, pad?pad:'0');                break;
     case 'H': chartpad(b, civ.hour, 2, pad?pad:'0');                 break;
     case 'I': chartpad(b, (civ.hour+11)%12 + 1, 2, pad?pad:'0');     break;
-    case 'j': chartpad(b, days - epochdays(civ.year, 1, 1) + 1, 3, pad?pad:'0'); break;
+    case 'j': chartpad(b, year + 1, 3, pad?pad:'0');                 break;
     case 'L': chartpad(b, msec, 3, pad?pad:'0');                     break;
     case 'm': chartpad(b, civ.month, 2, pad?pad:'0');                break;
     case 'M': chartpad(b, civ.min, 2, pad?pad:'0');                  break;
@@ -1811,7 +1818,13 @@ static void chartfmtdir(Buf *b, u8 c, u8 pad, i64 t)
     case 's': print(b, chartfloordiv(t, 1000));                      break;
     case 'S': chartpad(b, civ.sec, 2, pad?pad:'0');                  break;
     case 'u': print(b, wd ? wd : 7);                                 break;
+    case 'U': chartpad(b, (year + 7 - wd)/7, 2, pad?pad:'0');        break;
+    case 'V': {
+        i64 first = epochdays(civil(thu*86400000).year, 1, 1);
+        chartpad(b, (thu - first)/7 + 1, 2, pad?pad:'0');
+    } break;
     case 'w': print(b, wd);                                          break;
+    case 'W': chartpad(b, (year + 7 - mon)/7, 2, pad?pad:'0');       break;
     case 'x': chartfmttime(b, "%-m/%-d/%Y", (f64)t);                 break;
     case 'X': chartfmttime(b, "%-I:%M:%S %p", (f64)t);               break;
     case 'y': chartpad(b, (civ.year%100 + 100)%100, 2, pad?pad:'0'); break;
@@ -1822,8 +1835,8 @@ static void chartfmtdir(Buf *b, u8 c, u8 pad, i64 t)
 }
 
 // Epoch ms as d3's utcFormat formats it: %Y %y %m %d %e %H %I %M %S %L
-// %f %p %b %B %a %A %j %q %u %w %Q %s %Z %c %x %X %%, with the padding
-// modifiers - _ 0. Unknown directives print as written; times past
+// %f %p %b %B %a %A %j %q %u %U %V %w %W %Q %s %Z %c %x %X %%, with the
+// padding modifiers - _ 0. Unknown directives print as written; times past
 // JavaScript's range as its Invalid Date.
 static void chartfmttime(Buf *b, Str fmt, f64 ms)
 {
@@ -2245,6 +2258,8 @@ static void chartguide(ChartParser *p, Json *g, i32 type, ChartGuide *r)
     }
     f64 step = chartf64(jsonget(g, "tickMinStep"), 0);
     r->tickminstep = step>0 ? step : 0;
+    f64 limit = chartf64(jsonget(g, "labelLimit"), -1);
+    r->labellimit = limit>0 ? chartclampf(limit, 0, 1e6) : limit==0 ? -1 : 0;
 }
 
 static void chartscale(ChartParser *p, Json *s, i32 chan, ChartScale *r)
@@ -2289,6 +2304,7 @@ static void chartscale(ChartParser *p, Json *s, i32 chan, ChartScale *r)
         r->nice = 1;
     }
     r->reverse = jsonbool(jsonget(s, "reverse"), 0);
+    r->padding = chartclampf(chartf64(jsonget(s, "padding"), 0), 0, 1e6);
 
     Json *range = jsonget(s, "range");
     if (range->type==JSON_MISSING || range->type==JSON_STRING) {
@@ -2502,7 +2518,9 @@ static Str const chartdefkeys[] = {
 // the whole definition, since with no interaction the selection is empty,
 // and empty selects everything (unless empty is false: the definition
 // without it then).
-static void chartdef(ChartParser *p, Json *j, i32 chan, ChartDef *d)
+// like is the type of one that doesn't say its own: an end's is its
+// beginning's.
+static void chartdef(ChartParser *p, Json *j, i32 chan, i32 like, ChartDef *d)
 {
     Str cname = chartchans[chan];
     d->field      = -1;
@@ -2571,6 +2589,7 @@ static void chartdef(ChartParser *p, Json *j, i32 chan, ChartDef *d)
     }
 
     d->type = charttypeof(p, jsonget(j, "type"));
+    d->type = !d->type && d->kind==CD_FIELD ? like : d->type;
     if (agg.data) {
         d->aggregate = chartaggregate(agg);
         if (d->aggregate < 0) {
@@ -2717,15 +2736,19 @@ static void chartmark(ChartParser *p, Json *j, ChartMark *m)
             continue;
         }
         ChartRgb rgb = chartrgb(c->str);
-        if (!rgb.ok) {
+        b32      out = i==2 && m->fills;  // an outline may be in the theme's colors, by CSS's names
+        i32      ink = out && equalfold(c->str, "canvastext") ? (i32)CP_TEXT :
+                       out && equalfold(c->str, "canvas")     ? (i32)CP_BG   : (i32)CP_RGB;
+        if (!rgb.ok && ink==CP_RGB) {
             cpfail(p, "the color ", c->str, " isn't supported");
             return;
         } else if (i < 2) {
             m->rgb    = rgb.rgb;
             m->hasrgb = 1;
         } else if (m->fills && t!=CM_TEXT && t!=CM_TICK) {
-            m->stroke    = rgb.rgb;
-            m->hasstroke = 1;
+            m->stroke     = rgb.rgb;
+            m->hasstroke  = 1;
+            m->strokekind = ink;
         } else if (hollow) {
             m->fill    = rgb.rgb;
             m->hasfill = 1;
@@ -2745,6 +2768,7 @@ static void chartmark(ChartParser *p, Json *j, ChartMark *m)
     m->dx            = chartf64(jsonget(j, "dx"), 0);
     m->dy            = chartf64(jsonget(j, "dy"), 0);
     m->square        = jsonstr(jsonget(j, "shape")) == "square";
+    m->notip         = jsonget(j, "tooltip")->type==JSON_NULL;
     m->text          = cplines(p, jsonget(j, "text"), 1);
     m->size          = m->size<0 ? -1 : m->size;
     m->strokewidth   = m->strokewidth<0 ? -1 : m->strokewidth;
@@ -3721,7 +3745,8 @@ static void chartunit(ChartParser *p, Json *node, ChartScope *up, ChartLeaves *o
     chartmark(p, mark, &l->mark);
     for (i32 c = 0; c<CC_N && cpok(p); c++) {
         if (s.enc[c]) {
-            chartdef(p, s.enc[c], c, l->enc + c);
+            i32 like = c==CC_X2 ? l->enc[CC_X].type : c==CC_Y2 ? l->enc[CC_Y].type : (i32)CT_NONE;
+            chartdef(p, s.enc[c], c, like, l->enc + c);
         } else {
             l->enc[c].field     = -1;
             l->enc[c].sortchan  = -1;
@@ -4781,6 +4806,10 @@ struct ChartPL {
                              // are the mark's share of the circle, 0 to 1
 };
 
+enum : i32 {  // intervals of time
+    CTI_MS, CTI_SECOND, CTI_MINUTE, CTI_HOUR, CTI_DAY, CTI_MONTH, CTI_YEAR,
+};
+
 struct ChartSc {
     i32       kind;    // CSK_*
     i32       type;    // CT_*
@@ -4795,6 +4824,8 @@ struct ChartSc {
     b32       percent; // normalized: shares, labeled as percentages
     b32       tight;   // a band for rects alone: bands that touch
     f64       binstep; // binned: the bins' step, where ticks go
+    i32       whole;   // CTI_YEAR if all of a time scale's values are the
+                       //   first of one, or CTI_MONTH, CTI_DAY, else CTI_MS
 };
 
 struct ChartPrep {
@@ -6544,6 +6575,8 @@ static void cqorient(ChartPrep *p, ChartPL *pl)
     } else if (cx && cy) {
         b32 xagg = l->enc[CC_X].aggregate && !l->enc[CC_Y].aggregate;
         pl->measure = xagg ? CC_X : CC_Y;
+    } else if (l->enc[CC_X2].kind && !l->enc[CC_Y2].kind) {
+        pl->measure = CC_X;  // from a time to another: bars lie
     } else {
         pl->measure = CC_Y;  // nothing to measure: bars fill the height
     }
@@ -6768,6 +6801,17 @@ static void cqtheta(ChartPrepper *q, ChartPL *pl)
     }
 }
 
+// The longest interval that a time is the first of: a year, a month, a day,
+// else none.
+static i32 charttimewhole(f64 ms)
+{
+    if (ms != chartfloor(ms/86400000)*86400000) {
+        return CTI_MS;
+    }
+    Civil c = civil((i64)ms);
+    return c.day!=1 ? CTI_DAY : c.month!=1 ? CTI_MONTH : CTI_YEAR;
+}
+
 // A continuous scale's extent over its layers' marks, the spec's domain
 // over it, and zero in it, as Vega-Lite includes it.
 static void cqextent(ChartPrep *p, i32 s)
@@ -6779,6 +6823,7 @@ static void cqextent(ChartPrep *p, i32 s)
     f64       lo = chartnan();
     f64       hi = chartnan();
     f64       lim = sc->kind==CSK_TIME ? 8.64e15 : 1e300;
+    i32       whole = CTI_YEAR;
     for (i32 i = 0; i < p->nlayers; i++) {
         ChartPL *pl = p->layers + i;
         for (i32 k = 0; k < nc; k++) {
@@ -6800,12 +6845,17 @@ static void cqextent(ChartPrep *p, i32 s)
                     if (!(x>-lim && x<lim) || (sc->kind==CSK_LOG && !(x>1e-300))) {
                         continue;
                     }
+                    if (sc->kind == CSK_TIME) {
+                        i32 w = charttimewhole(x);
+                        whole = w<whole ? w : whole;
+                    }
                     lo = chartisnan(lo) || x<lo ? x : lo;
                     hi = chartisnan(hi) || x>hi ? x : hi;
                 }
             }
         }
     }
+    sc->whole = sc->kind==CSK_TIME && !chartisnan(lo) ? whole : (i32)CTI_MS;
 
     b32 fixed = 0;
     if (d->scale.ndomain >= 2) {
@@ -6907,6 +6957,12 @@ static ChartPrep *chartprepare(Arena *perm, Arena scratch, ChartSpec *s, ChartTa
         rows[i] = r;
         for (i32 c = 0; c < CC_N; c++) {
             pl->type[c] = chartsettle(l->enc + c, r.t);
+        }
+        static i32 const ends[2][2] = {{CC_X, CC_X2}, {CC_Y, CC_Y2}};
+        for (i32 k = 0; k < 2; k++) {  // a time's end in numbers is a time too
+            i32 *end = pl->type + ends[k][1];
+            b32  num = l->enc[ends[k][1]].kind && *end==CT_QUANT;
+            *end = num && pl->type[ends[k][0]]==CT_TEMPORAL ? (i32)CT_TEMPORAL : *end;
         }
         cqmarks(&q, pl, rows+i, bins + i*CC_N, &total);
     }
@@ -7190,10 +7246,6 @@ static f64 charttickstep(f64 lo, f64 hi, i32 count)
     return mul * base;
 }
 
-enum : i32 {
-    CTI_MS, CTI_SECOND, CTI_MINUTE, CTI_HOUR, CTI_DAY, CTI_MONTH, CTI_YEAR,
-};
-
 struct ChartInterval {
     i32 unit;
     i64 n;
@@ -7208,10 +7260,32 @@ static ChartInterval const chartintervals[] = {
     {CTI_HOUR,   1,  3.6e6},  {CTI_HOUR,   3,  1.08e7},
     {CTI_HOUR,   6,  2.16e7}, {CTI_HOUR,   12, 4.32e7},
     {CTI_DAY,    1,  8.64e7}, {CTI_DAY,    2,  1.728e8},
-    {CTI_DAY,    7,  6.048e8},
+    {CTI_DAY,    7,  6.048e8}, {CTI_DAY,   14, 1.2096e9},
     {CTI_MONTH,  1,  2.592e9}, {CTI_MONTH, 3,  7.776e9},
+    {CTI_MONTH,  6,  1.5552e10},
     {CTI_YEAR,   1,  3.1536e10},
 };
+
+// The finest interval whose ticks a time format tells apart, in ms: a
+// month's for %b %Y.
+static f64 chartfmtfloor(Str fmt)
+{
+    static struct { Str dirs; f64 ms; } const units[] = {
+        {"yYZ%", 3.1536e10}, {"q", 7.776e9}, {"bBm", 2.592e9}, {"UVW", 6.048e8}, {"aAdejuwx", 8.64e7},
+        {"p", 4.32e7}, {"HI", 3.6e6}, {"M", 6e4}, {"csSX", 1e3}, {"fLQ", 1},
+    };
+    f64 r = fmt.len ? units[0].ms : 1;
+    for (iz i = 0; i+1 < fmt.len; i++) {
+        if (fmt[i] == '%') {
+            i++;
+            i += i+1<fmt.len && chartin("-_0", fmt[i]);
+            for (i32 k = 0; k < countof(units); k++) {
+                r = chartin(units[k].dirs, fmt[i]) && units[k].ms<r ? units[k].ms : r;
+            }
+        }
+    }
+    return r;
+}
 
 // The least of a time unit's intervals: a time axis never ticks finer
 // than its values.
@@ -7230,54 +7304,48 @@ static i32 chartunitfloor(i32 unit)
     return CTI_MS;
 }
 
-// Ticks along a time axis: by an interval of seconds to years, or of
-// milliseconds when the span is shorter, into ticks (at most max).
-static i32 charttimeticks(ChartAx *a, i32 count, f64 *ticks, i32 max)
+// Ticks along a time axis by the kth of those intervals, or before the
+// first by milliseconds, and past the last by a nice number of years: about
+// count of them. Into ticks, at most max.
+static i32 charttimestep(ChartAx *a, i32 k, i32 count, f64 *ticks, i32 max)
 {
     f64 lo   = a->lo;
     f64 hi   = a->hi;
-    f64 span = hi - lo;
-    i32 floor = chartunitfloor(a->sc->unit);
-    i32 pick  = -1;
-    for (i32 i = 0; i < countof(chartintervals); i++) {
-        if (chartintervals[i].unit>=floor && span/chartintervals[i].ms <= count) {
-            pick = i;
-            break;
-        }
-    }
-    i32 n = 0;
-    if (pick<0 && (floor>=CTI_SECOND || span>=1e3*count)) {
-        // Years: a nice number of them
-        f64 years = charttickstep(0, span/3.15576e10, count);
-        i64 k     = years<1 ? 1 : years>1e6 ? 1000000 : (i64)years;
-        a->tunit = CTI_YEAR;
-        a->tstep = (f64)k * 3.15576e10;
-        Civil c  = civil((i64)lo);
-        i64   y  = chartfloordiv(c.year, k) * k;
-        for (; n < max; y += k) {
-            f64 t = (f64)(epochdays(y, 1, 1) * 86400000);
-            if (t > hi) break;
-            if (t >= lo) ticks[n++] = t;
-        }
-        return n;
-    } else if (pick < 0) {
+    b32 past = k == countof(chartintervals);
+    i32 n    = 0;
+    if (k < 0) {
         a->tunit = CTI_MS;
         a->tstep = charttickstep(lo, hi, count);
+        a->tstep = a->tstep>1 ? a->tstep : 1;
         f64 k0 = chartceil(lo/a->tstep);
         for (i32 i = 0; n<max && (k0+i)*a->tstep<=hi; i++) {
             ticks[n++] = (k0 + i) * a->tstep;
         }
         return n;
+    } else if (past) {
+        f64 years = charttickstep(0, (hi - lo)/3.15576e10, count);
+        i64 by    = years<1 ? 1 : years>1e6 ? 1000000 : (i64)years;
+        a->tunit = CTI_YEAR;
+        a->tstep = (f64)by * 3.15576e10;
+        i64 y = civil((i64)lo).year;
+        y = (i64)chartceil((f64)y/(f64)by) * by;
+        for (; n < max; y += by) {
+            f64 t = (f64)(epochdays(y, 1, 1) * 86400000);
+            if (t > hi) break;
+            if (t >= lo) ticks[n++] = t;
+        }
+        return n;
     }
 
-    ChartInterval iv = chartintervals[pick];
+    ChartInterval iv = chartintervals[k];
     a->tunit = iv.unit;
     a->tstep = iv.ms;
     if (iv.unit < CTI_MONTH) {
         f64 step = iv.ms;
-        f64 k0   = chartceil(lo/step);
-        for (i32 i = 0; n<max && (k0+i)*step<=hi; i++) {
-            ticks[n++] = (k0 + i) * step;
+        f64 off  = iv.unit==CTI_DAY && iv.n%7==0 ? 3*8.64e7 : 0;  // 1970's first Sunday
+        f64 k0   = chartceil((lo - off)/step);
+        for (i32 i = 0; n<max && (k0+i)*step+off<=hi; i++) {
+            ticks[n++] = (k0 + i)*step + off;
         }
         return n;
     }
@@ -7295,6 +7363,37 @@ static i32 charttimeticks(ChartAx *a, i32 count, f64 *ticks, i32 max)
             y += (m - 1)/12;
             m  = (m - 1)%12 + 1;
         }
+    }
+    return n;
+}
+
+// Ticks along a time axis, about count of them, but two at least if there
+// can be. None are finer than the axis's format shows, or than all of its
+// values are: months' firsts have a tick each, not every two weeks. One is
+// where the format can't tell any two apart.
+static i32 charttimeticks(ChartAx *a, i32 count, f64 *ticks, i32 max)
+{
+    ChartInterval const *iv = chartintervals;
+    i32 end   = countof(chartintervals);
+    f64 want  = (a->hi - a->lo)/count;
+    f64 shown = a->sc->def ? chartfmtfloor(a->sc->def->guide.format) : 1;
+    i32 unit  = chartunitfloor(a->sc->unit);
+    unit = a->sc->whole>unit ? a->sc->whole : unit;
+    i32 least = unit==CTI_MS && shown<iv[0].ms ? -1 : 0;
+    for (; least>=0 && (iv[least].unit<unit || iv[least].ms<shown); least++) {}
+
+    // Of the intervals around the one wanted the nearer by its ratio to
+    // it, as d3 has it, so that a few ticks more than count are possible
+    i32 k = 0;
+    for (; k<end && iv[k].ms<=want; k++) {}
+    k -= !k || (k<end && want*want<iv[k-1].ms*iv[k].ms);
+    k  = k<least ? least : k;
+    i32 n = charttimestep(a, k, count, ticks, max);
+    for (; n<2 && k>least;) {
+        n = charttimestep(a, --k, count, ticks, max);
+    }
+    for (; !n && k>=0;) {
+        n = charttimestep(a, --k, count, ticks, max) > 0;
     }
     return n;
 }
@@ -7453,8 +7552,10 @@ static iz chartvalbound(Str fmt)
 
 static Str chartdayfmt(f64 v)
 {
-    f64 day = v - chartfloor(v/86400000)*86400000;
-    return day!=0 ? Str("%b %d, %Y %H:%M") : Str("%b %d, %Y");
+    f64 ms = v - chartfloor(v/86400000)*86400000;
+    return ms == 0                          ? Str("%b %d, %Y")          :
+           ms - chartfloor(ms/60000)*60000 == 0 ? Str("%b %d, %Y %H:%M")    :
+           ms - chartfloor(ms/1000)*1000 == 0   ? Str("%b %d, %Y %H:%M:%S") : Str("%b %d, %Y %H:%M:%S.%L");
 }
 
 // v in a format the spec gave (fmt, as a time or a number by ftype, else
@@ -7547,7 +7648,8 @@ static Str cslabel(ChartBuild *b, ChartAx *a, f64 v)
 }
 
 // A continuous scale's ticks for a range of len units, about one per
-// per units: its domain made nice, the ticks, and their labels.
+// per units: its domain made longer for its padding, and nice, the ticks,
+// and their labels.
 static void csfit(ChartBuild *b, ChartAx *a, ChartSc *sc, f64 len, f64 per)
 {
     i32 const MAXTICKS = 200;
@@ -7577,6 +7679,12 @@ static void csfit(ChartBuild *b, ChartAx *a, ChartSc *sc, f64 len, f64 per)
         }
         return;
     }
+
+    b32 pads = sc->def && a->kind!=CSK_LOG;
+    f64 pad  = pads ? chartclampf(sc->def->scale.padding*b->u, 0, len/4) : 0;
+    f64 end  = (a->hi - a->lo)*pad/(len - 2*pad);
+    a->lo -= end;
+    a->hi += end;
 
     a->ticks  = chartalloc<f64>(b->perm, MAXTICKS);
     a->labels = chartalloc<Str>(b->perm, MAXTICKS);
@@ -7679,7 +7787,7 @@ static void csthin(ChartBuild *b, ChartAx *a, b32 horiz, f32 *w)
 {
     f32 gap  = horiz ? 6*b->u : 2*b->u;
     f32 tall = b->m->lineh[CHART_SMALL];
-    for (i32 k = 1; k < a->nticks; k *= 2) {
+    for (i32 k = 1;; k *= 2) {  // to the first one alone
         b32 ok   = 1;
         f64 prev = 0;
         i32 last = -1;
@@ -7751,7 +7859,7 @@ static ChartPaint chartmarkpaint(ChartPrep *p, ChartPL *pl, ChartMk *m)
 // The paint of a filled mark's outline: its stroke
 static ChartPaint chartstrokepaint(ChartPL *pl)
 {
-    ChartPaint r = chartpaint(CP_RGB);
+    ChartPaint r = chartpaint(pl->layer->mark.strokekind);
     r.rgb     = pl->layer->mark.stroke;
     r.opacity = chartopacity(pl, pl->layer->mark.strokeopacity);
     return r;
@@ -7769,7 +7877,8 @@ struct ChartScn {
     f64         cx, cy;   // arcs' center: the plot's
     f64         rad;      // the most an arc's radius may be
     f64         ring;     // where text by theta goes by default
-    f64         shrink;   // what the arcs' radii were scaled by to fit
+    f64         outer;    // the arcs' largest radius, as the spec has it
+    f64         scale;    // what radii are scaled by, to fit the plot or fill it
 };
 
 // Where a mark lies along an axis (0 x, 1 y): from a to b (equal for a
@@ -7953,9 +8062,13 @@ static b32 csrect(ChartScn *s, ChartPL *pl, ChartMk *m, f64 x0, f64 y0, f64 x1, 
     return 1;
 }
 
-// The channels a tip lists, in order
-static i32 const charttipchans[] = {
-    CC_X, CC_Y, CC_X2, CC_Y2, CC_XOFFSET, CC_COLOR, CC_THETA, CC_TEXT, CC_DETAIL,
+enum : i32 { CHART_TIPS = 9 };
+
+// The channels a tip lists, in order: a category before what it has, so
+// either from left to right or from the top down
+static i32 const charttipchans[2][CHART_TIPS] = {
+    {CC_X, CC_Y, CC_X2, CC_Y2, CC_XOFFSET, CC_COLOR, CC_THETA, CC_TEXT, CC_DETAIL},
+    {CC_Y, CC_X, CC_Y2, CC_X2, CC_XOFFSET, CC_COLOR, CC_THETA, CC_TEXT, CC_DETAIL},
 };
 
 static b32 chartsamedef(ChartDef *a, ChartDef *b)
@@ -7969,18 +8082,20 @@ static Str cstip(ChartScn *s, ChartPL *pl, ChartMk *m)
 {
     ChartBuild *b = s->b;
     ChartLayer *l = pl->layer;
+    b32 down = chartdiscrete(pl->type[CC_Y]) && !chartdiscrete(pl->type[CC_X]);
+    i32 const *chans = charttipchans[down];
     iz need = 0;
-    for (i32 i = 0; i < countof(charttipchans); i++) {
-        ChartDef *d = l->enc + charttipchans[i];
+    for (i32 i = 0; i < CHART_TIPS; i++) {
+        ChartDef *d = l->enc + chans[i];
         if (d->kind == CD_FIELD) {
-            i32 sc = chartscof(charttipchans[i]);
-            i32 cat = m->cat[charttipchans[i]];
+            i32 sc = chartscof(chans[i]);
+            i32 cat = m->cat[chans[i]];
             iz  lab = sc>=0 && cat>=0 && cat<s->p->sc[sc].ncats ? s->p->sc[sc].cats[cat].len : 0;
-            need += d->title.len + d->name.len + m->s[charttipchans[i]].len + lab +
+            need += d->title.len + d->name.len + m->s[chans[i]].len + lab +
                     2*chartvalbound(d->format) + 16;
         }
     }
-    if (!need) {
+    if (!need || l->mark.notip) {
         return {};
     }
     ChartTextBuf t = csbuf(b, need);
@@ -7988,15 +8103,15 @@ static Str cstip(ChartScn *s, ChartPL *pl, ChartMk *m)
         return {};
     }
     i32 shown = 0;
-    for (i32 i = 0; i < countof(charttipchans); i++) {
-        i32       c = charttipchans[i];
+    for (i32 i = 0; i < CHART_TIPS; i++) {
+        i32       c = chans[i];
         ChartDef *d = l->enc + c;
         if (d->kind != CD_FIELD) {
             continue;
         }
         b32 dup = 0;
         for (i32 j = 0; j < i; j++) {
-            ChartDef *e = l->enc + charttipchans[j];
+            ChartDef *e = l->enc + chans[j];
             dup |= e->kind==CD_FIELD && chartsamedef(d, e);
         }
         if (dup) {
@@ -8193,13 +8308,18 @@ static void csseries(ChartScn *s, ChartPL *pl, Arena scratch)
             f64 x = (px.a + px.b)/2;
             f64 y = (py.a + py.b)/2;
             f64 base = csbase(s->ax + !vert);
+            ChartPlace *q = vert ? &px : &py;
             if (pl->stack != CK_NONE) {
                 if (!chartfinite(m->lo)) continue;
                 f64 lo = csmeasure(s, pl, m->lo);
                 f64 hi = csmeasure(s, pl, m->hi);
                 if (vert) { x = hi; base = lo; } else { y = hi; base = lo; }
+            } else if (area && l->enc[vert ? CC_X2 : CC_Y2].kind) {  // from the one to the other
+                if (!q->band) continue;
+                if (vert) { x = q->b; } else { y = q->b; }
+                base = q->a;
             }
-            if (!csnear(b, x, y) || !chartfinite(base)) {
+            if (!csnear(b, x, y) || (area && !chartfinite(base))) {
                 continue;
             }
             dx[n]  = vert ? y : x;
@@ -8301,16 +8421,23 @@ static Str csmarktext(ChartScn *s, ChartPL *pl, ChartMk *m)
     return l->mark.text.data ? l->mark.text : Str("");
 }
 
-// An arc layer's radii: its mark's, else the plot's and no hole. Both
-// shrink alike to fit the plot, and a hole as big as the arc is half.
+// A mark's radius on the screen. What is past all arcs keeps its distance
+// from them, however they are scaled.
+static f64 csradius(ChartScn *s, f64 r)
+{
+    r = chartclampf(r, 0, 1e6);
+    f64 in = csmin(r, s->outer);
+    return (in*s->scale + r - in)*s->u;
+}
+
+// An arc layer's radii: its mark's, else the plot's and no hole. A hole as
+// big as the arc is half.
 static void csradii(ChartScn *s, ChartPL *pl, f64 *r0, f64 *r1)
 {
     ChartMark *k     = &pl->layer->mark;
-    f64        outer = k->outer>=0 ? chartclampf(k->outer, 0, 1e6)*s->u : s->rad;
-    f64        inner = k->inner>=0 ? chartclampf(k->inner, 0, 1e6)*s->u : 0;
-    f64        f     = outer>s->rad ? s->rad/outer : 1;
-    *r1 = outer * f;
-    *r0 = inner*f<*r1 ? inner*f : *r1/2;
+    f64        inner = k->inner>=0 ? csradius(s, k->inner) : 0;
+    *r1 = csmin(csradius(s, k->outer>=0 ? k->outer : s->outer), s->rad);
+    *r0 = inner<*r1 ? inner : *r1/2;
 }
 
 // Arcs about the plot's center, from 12 o'clock clockwise, by their
@@ -8337,7 +8464,7 @@ static void csarcs(ChartScn *s, ChartPL *pl)
         it->clip = 1;
         i32 index = csindex(b, it);
         f32 w     = csoutline(s, pl);
-        if (w > 0) {
+        if (w>0 && (m->hi - m->lo)*tau*r1>3*w) {  // it would hide a thin one
             ChartItem *o = csitem(b, CI_ARC, it->paint);
             *o = *it;
             o->paint  = chartstrokepaint(pl);
@@ -8489,6 +8616,130 @@ static void cstextmark(ChartScn *s, ChartPL *pl, ChartMk *m, f64 x, f64 y)
     }
 }
 
+struct ChartSize {
+    f64 w, h;
+};
+
+// How large a text mark's text is.
+static ChartSize cstextsize(ChartScn *s, ChartPL *pl, ChartMk *m)
+{
+    ChartMark *k     = &pl->layer->mark;
+    i32        font  = k->bold ? CHART_SMALLBOLD : CHART_SMALL;
+    f32        scale = chartf32(chartfontsize(pl)/11);
+    b32        lines = chartliteral(pl);
+    ChartSize  r     = {};
+    Cut        c     = {};
+    c.tail = csmarktext(s, pl, m);
+    for (i32 n = c.tail.len ? chartcountlines(c.tail, k->linebreak, lines) : 0; n > 0; n--) {
+        c    = chartcutline(c.tail, k->linebreak, lines);
+        r.w  = csmax(r.w, cswidth(s->b, font, c.head, scale));
+        r.h += s->b->m->lineh[font]*scale;
+    }
+    r.w = k->limit>0 ? csmin(r.w, k->limit*s->u) : r.w;
+    return r;
+}
+
+// Where text about a pie's slice goes, along the middle of its arc.
+struct ChartAround {
+    ChartSinCos at;    // which way that is
+    f64         gap;   // how far past all arcs its middle is: at least so far
+                       //   that it doesn't touch them. 0 if it is among them
+    f64         most;  // how far from the center it may be, to be in the plot
+};
+
+static ChartAround csaround(ChartScn *s, ChartPL *pl, ChartMk *m, ChartSize z)
+{
+    ChartBuild *b = s->b;
+    ChartAround r = {};
+    r.at = chartsincos((m->lo + m->hi)*3.141592653589793);
+    f64 x    = __builtin_fabs(r.at.sin);
+    f64 y    = __builtin_fabs(r.at.cos);
+    f64 past = (chartclampf(pl->layer->mark.outer, 0, 1e6) - s->outer)*s->u;
+    r.gap  = past>0 ? csmax(past, (x*z.w + y*z.h)/2 + 3*s->u) : 0;
+    r.most = csmin((b->px1 - b->px0 - z.w)/2/csmax(x, 1e-3), (b->py1 - b->py0 - z.h)/2/csmax(y, 1e-3));
+    return r;
+}
+
+// The middle of that text.
+static ChartPt csaroundat(ChartScn *s, ChartPL *pl, ChartAround a)
+{
+    f64 r = pl->layer->mark.outer;
+    r = r<0 ? s->ring : a.gap>0 ? s->outer*s->scale*s->u + a.gap : csradius(s, r);
+    r = csmin(r, csmax(a.most, 0));
+    return {chartf32(s->cx + r*a.at.sin), chartf32(s->cy - r*a.at.cos)};
+}
+
+// Finds what radii are scaled by: grow, or less if the plot can't hold the
+// arcs then with the text around them, but not to less than half of it.
+static void csscale(ChartScn *s, f64 grow)
+{
+    s->outer = 0;
+    s->scale = grow;
+    for (i32 i = 0; i < s->p->nlayers; i++) {
+        ChartMark *k = &s->p->layers[i].layer->mark;
+        if (k->type == CM_ARC) {
+            f64 r = k->outer>=0 ? chartclampf(k->outer, 0, 1e6) : s->rad/(grow*s->u);
+            s->outer = csmax(s->outer, r);
+        }
+    }
+    f64 room = s->rad;
+    for (i32 i = 0; i < s->p->nlayers; i++) {
+        ChartPL *pl = s->p->layers + i;
+        b32      by = pl->polar && pl->layer->mark.type==CM_TEXT && pl->layer->mark.outer>s->outer;
+        for (iz j = 0; j<pl->n && by; j++) {
+            ChartMk *m = pl->mk + j;
+            if (m->hi > m->lo) {
+                ChartAround a = csaround(s, pl, m, cstextsize(s, pl, m));
+                room = csmin(room, a.most - a.gap);
+            }
+        }
+    }
+    room = csmax(room, s->rad/2);
+    if (s->outer*s->scale*s->u > room) {
+        s->scale = room/(s->outer*s->u);
+    }
+}
+
+static b32 chartsliceless(ChartMk **a, ChartMk **b)  // the larger first
+{
+    return (*a)->hi - (*a)->lo > (*b)->hi - (*b)->lo;
+}
+
+// Which of a layer's texts around a pie would be over a larger slice's, or
+// right beside it, so that they aren't drawn, by mark. Null without room to
+// tell.
+static b32 *cscrowded(ChartScn *s, ChartPL *pl, Arena *a)
+{
+    struct Box { f64 x0, y0, x1, y1; };
+    b32      *r     = chartalloc<b32>(a, pl->n);
+    ChartMk **order = chartalloc<ChartMk *>(a, pl->n);
+    Box      *kept  = chartalloc<Box>(a, pl->n);
+    if (!r || !order || !kept || !fits(a, pl->n*(iz)sizeof(*order) + 64)) {
+        return 0;
+    }
+    for (iz i = 0; i < pl->n; i++) {
+        order[i] = pl->mk + i;
+    }
+    sort(order, pl->n, chartsliceless, *a);
+    i32 al = pl->layer->mark.align;
+    iz  n  = 0;
+    for (iz i = 0; i<pl->n && order[i]->hi>order[i]->lo; i++) {
+        ChartSize z    = cstextsize(s, pl, order[i]);
+        ChartPt   p    = csaroundat(s, pl, csaround(s, pl, order[i], z));
+        f64       x    = p.x - (al==CA_LEFT ? 0 : al==CA_RIGHT ? z.w : z.w/2);
+        Box       b    = {x - 3*s->u, p.y - z.h/2, x + z.w + 3*s->u, p.y + z.h/2};
+        b32       over = 0;
+        for (iz k = 0; k<n && !over; k++) {
+            over = b.x0<kept[k].x1 && kept[k].x0<b.x1 && b.y0<kept[k].y1 && kept[k].y0<b.y1;
+        }
+        r[order[i] - pl->mk] = over;
+        if (!over && z.w>0) {
+            kept[n++] = b;
+        }
+    }
+    return r;
+}
+
 static void csmarks(ChartScn *s, ChartPL *pl, Arena scratch)
 {
     ChartBuild *b    = s->b;
@@ -8503,6 +8754,7 @@ static void csmarks(ChartScn *s, ChartPL *pl, Arena scratch)
         return;
     }
 
+    b32 *crowded = pl->polar && type==CM_TEXT ? cscrowded(s, pl, &scratch) : 0;
     b32 vert = pl->measure == CC_Y;  // bars stand up
     i32 dim  = vert ? 0 : 1;
     f64 thick[2] = {
@@ -8530,7 +8782,8 @@ static void csmarks(ChartScn *s, ChartPL *pl, Arena scratch)
                         lo[a] += pad;
                         hi[a] -= pad;
                     }
-                    if (type==CM_BAR && q->band && !q->whole && s->ax[a].kind!=CSK_BAND) {
+                    if (type==CM_BAR && q->band && !q->whole && s->ax[a].kind!=CSK_BAND &&
+                            !l->enc[a ? CC_Y2 : CC_X2].kind) {
                         hi[a] -= hi[a]>lo[a] ? u : -u;  // a bin's spacing
                     }
                 } else {
@@ -8550,8 +8803,8 @@ static void csmarks(ChartScn *s, ChartPL *pl, Arena scratch)
                 if (pl->stack != CK_NONE) {
                     lo[a] = csmeasure(s, pl, m->lo);
                     hi[a] = csmeasure(s, pl, m->hi);
-                } else if (!q->band && !q->whole) {
-                    lo[a] = csbase(s->ax + a);
+                } else if (!q->band && !q->whole && !l->enc[a ? CC_Y2 : CC_X2].kind) {
+                    lo[a] = csbase(s->ax + a);  // but one of a range has no end
                     hi[a] = q->a;
                 }
                 if (!chartfinite(lo[a]) || !chartfinite(hi[a])) {
@@ -8568,18 +8821,12 @@ static void csmarks(ChartScn *s, ChartPL *pl, Arena scratch)
             f64 x = (pc[0].a + pc[0].b)/2;
             f64 y = (pc[1].a + pc[1].b)/2;
             if (pl->polar) {
-                // At the middle of its arc, at the mark's radius
-                if (!(m->hi > m->lo)) {
+                if (!(m->hi > m->lo) || (crowded && crowded[i])) {
                     continue;
                 }
-                f64 r = s->ring;
-                if (l->mark.outer >= 0) {
-                    r = chartclampf(l->mark.outer, 0, 1e6)*u*s->shrink;
-                    r = r<s->rad ? r : s->rad;
-                }
-                ChartSinCos t = chartsincos((m->lo + m->hi)*3.141592653589793);
-                x = s->cx + r*t.sin;
-                y = s->cy - r*t.cos;
+                ChartPt p = csaroundat(s, pl, csaround(s, pl, m, cstextsize(s, pl, m)));
+                x = p.x;
+                y = p.y;
             }
             if (!csnear(b, x, y)) {
                 continue;
@@ -8618,6 +8865,8 @@ static void csmarks(ChartScn *s, ChartPL *pl, Arena scratch)
                 i32 a = pc[0].band ? 0 : 1;  // across a band
                 if (a) { y0 = pc[1].a; y1 = pc[1].b; }
                 else   { x0 = pc[0].a; x1 = pc[0].b; }
+            } else if (l->enc[CC_X2].kind || l->enc[CC_Y2].kind) {
+                continue;  // a range without an end
             } else if (vert) {
                 y0 = csbase(s->ax+1);
             } else {
@@ -8815,7 +9064,9 @@ struct ChartLegend {
     f32  w;        // at the right: its width, with the gap before it
 };
 
-static ChartLegend cslegendof(ChartScn *s, Arena *scratch)
+// A chart's legend, if it has one, its labels at most as wide as the guide
+// says (else 160 units), and as the chart may be.
+static ChartLegend cslegendof(ChartScn *s, Arena *scratch, f64 width)
 {
     ChartLegend r  = {};
     ChartBuild *b  = s->b;
@@ -8837,7 +9088,9 @@ static ChartLegend cslegendof(ChartScn *s, Arena *scratch)
         r.n = 0;
         return r;
     }
-    f32 max = 0;
+    f64 most  = d->guide.labellimit;
+    f64 limit = most==0 ? 160*u : most<0 ? 1e9 : most*u;
+    f32 max   = 0;
     for (i32 i = 0; i < r.n; i++) {
         Str l = {};
         if (r.ramp) {
@@ -8850,7 +9103,7 @@ static ChartLegend cslegendof(ChartScn *s, Arena *scratch)
         } else {
             l = sc->cats[i];
         }
-        r.labels[i] = cscut(b, CHART_SMALL, l, 160*u);
+        r.labels[i] = cscut(b, CHART_SMALL, l, chartf32(csmax(24*u, csmin(limit, width - 14*u))));
         r.widths[i] = cswidth(b, CHART_SMALL, r.labels[i]);
         max = r.widths[i]>max ? r.widths[i] : max;
     }
@@ -9003,13 +9256,29 @@ static Str csname(ChartScn *s, ChartChrome *ch)
 
 // The scene
 
+// How wide a chart's title and subtitle are.
+static f64 cstitlewidth(ChartBuild *b, ChartSpec *sp)
+{
+    f64 r = 0;
+    for (i32 k = 0; k < 2; k++) {
+        for (Str t = k ? sp->subtitle : sp->title; t.len;) {
+            Cut c = cut(t, '\n');
+            r = csmax(r, cswidth(b, k ? CHART_TEXT : CHART_BOLD, c.head));
+            t = c.tail;
+        }
+    }
+    return r;
+}
+
 // The scene at a width (the column's): the chart takes min(width, its
 // own width plus axes and legend), or min(width, 800 units) when its
-// width is "container" or not given. Measures text, so the main thread
-// only. Ticks and labels thinned to fit; the legend at the right when
-// the plot keeps 60% of the width, else below. When perm hasn't the
-// room, why is set and len is 0.
-static ChartScene chartscene(Arena *perm, Arena scratch, ChartPrep *p, f32 width, f32 unit, ChartMeasure *m)
+// width is "container" or not given. With a height too, it is for a
+// window of its own: then as wide as that, and a pie fills it. Measures
+// text, so the main thread only. Ticks and labels thinned to fit; the
+// legend at the right when the plot keeps 60% of the width, else below.
+// When perm hasn't the room, why is set and len is 0.
+static ChartScene chartscene(Arena *perm, Arena scratch, ChartPrep *p, f32 width, f32 unit,
+                             ChartMeasure *m, f32 height = 0)
 {
     ChartScene r    = {};
     byte      *save = perm->beg;
@@ -9053,7 +9322,8 @@ static ChartScene chartscene(Arena *perm, Arena scratch, ChartPrep *p, f32 width
     // The plot's height, and the y axis's ticks and labels
     f64 ph = ch.plot;
     if (!(sp->height>0) && sp->hstep>0 && chartdiscrete(sy->type) && sy->ncats) {
-        ph = chartclampf(sp->hstep*sy->ncats*u, u, 1e5*u);
+        f64 grow = (m->lineh[CHART_SMALL]/u + 2)/20;  // rows grow with a larger text
+        ph = chartclampf(sp->hstep*u*(ch.yaxisshown ? csmax(grow, 1) : 1)*sy->ncats, u, 1e5*u);
     }
     f64 avail = width;
     f64 own   = 0;
@@ -9071,7 +9341,7 @@ static ChartScene chartscene(Arena *perm, Arena scratch, ChartPrep *p, f32 width
         own = ph;
     }
     if (own == 0) {
-        avail = csmin(width, 800*u);
+        avail = height>0 ? width : csmin(width, 800*u);
     }
 
     f32 yaxw = 0;
@@ -9082,13 +9352,22 @@ static ChartScene chartscene(Arena *perm, Arena scratch, ChartPrep *p, f32 width
         if (sy->def->scale.reverse) {
             chartrange(s.ax+1, s.ax[1].r1, s.ax[1].r0, 0.1, 0.05);
         }
-        f32 limit = chartf32(csmax(24*u, csmin(180*u, avail*0.3)));
-        f32 lw    = cslabels(&b, s.ax+1, 0, limit, scratch);
+        // Labels may take more of the width if the axis says so
+        f64 most  = sy->def->guide.labellimit;
+        f64 limit = most==0 ? csmin(180*u, avail*0.3) : csmin((most<0 ? 1e6 : most)*u, avail*0.45);
+        f32 lw    = cslabels(&b, s.ax+1, 0, chartf32(csmax(24*u, limit)), scratch);
         yaxw = ch.yaxisshown ? lw + 8*u : 0;
     }
 
     // The width: the plot's, and the legend's place
-    ChartLegend lg    = cslegendof(&s, &scratch);
+    ChartLegend lg   = cslegendof(&s, &scratch, width);
+    f64         grow = 1;
+    if (polar && height>0) {  // a pie as large as there is room for
+        f64 side = csmin(height - ch.head - ch.yrow - ch.top - ch.bottom, width - (lg.shown ? lg.w : 0));
+        grow = chartclampf(side/ph, 1, 4);
+        ph  *= grow;
+        own *= grow;
+    }
     b32         right = lg.shown;
     f64         legw  = lg.shown ? lg.w : 0;
     f64         total = 0;
@@ -9109,6 +9388,7 @@ static ChartScene chartscene(Arena *perm, Arena scratch, ChartPrep *p, f32 width
         }
     }
     pw = pw>u ? pw : u;
+    ph = polar ? csmin(ph, pw) : ph;
     total = csmax(total, yaxw + pw + (right ? legw : 0));
 
     b.px0 = yaxw;
@@ -9145,16 +9425,15 @@ static ChartScene chartscene(Arena *perm, Arena scratch, ChartPrep *p, f32 width
     s.cx   = (b.px0 + b.px1)/2;
     s.cy   = (b.py0 + b.py1)/2;
     s.rad  = csmin(b.px1 - b.px0, b.py1 - b.py0)/2;
-    s.ring   = 0.7*s.rad;
-    s.shrink = 1;
+    s.ring = 0.7*s.rad;
+    csscale(&s, grow);
     for (i32 i = 0; i < p->nlayers; i++) {
         ChartMark *k = &p->layers[i].layer->mark;
         if (k->type == CM_ARC) {
             f64 r0 = 0;
             f64 r1 = 0;
             csradii(&s, p->layers + i, &r0, &r1);
-            s.ring   = r0>0 ? (r0 + r1)/2 : 0.7*r1;  // inside the ring
-            s.shrink = k->outer>0 ? r1/(chartclampf(k->outer, 0, 1e6)*u) : 1;
+            s.ring = r0>0 ? (r0 + r1)/2 : 0.7*r1;  // inside the ring
             break;
         }
     }
@@ -9173,10 +9452,13 @@ static ChartScene chartscene(Arena *perm, Arena scratch, ChartPrep *p, f32 width
             f64 ly = cslegend(&s, &lg, b.px1 + 16*u, b.py0, 1, w, &maxx);
             bottom = csmax(bottom, ly);
         } else {
-            bottom = cslegend(&s, &lg, b.px0, bottom + 8*u, 0, w, &maxx);
+            // At the plot's left, or less if its widest entry needs that
+            f64 x = csmax(csmin(b.px0, w - (lg.w - 16*u)), 0);
+            bottom = cslegend(&s, &lg, x, bottom + 8*u, 0, w, &maxx);
         }
         w = csmax(w, maxx);
     }
+    w = csmax(w, csmin(cstitlewidth(&b, sp), width));  // a pie, say, may be narrower
     f64 y = 0;
     ChartPaint text = chartpaint(CP_TEXT);
     for (Str t = sp->title; t.len;) {
@@ -9234,8 +9516,9 @@ static f64 chartatan2(f64 y, f64 x)
     return y<0 ? -r : r;
 }
 
-// The hit under (x, y): the last box or arc holding it, else the
-// nearest point within 12 units. -1 for none.
+// The hit under (x, y): the last box or arc holding it, else the nearest
+// box within 3 units, as one may be too thin to hold any, or point within
+// 12. -1 for none.
 static iz chartpick(ChartScene *s, f32 x, f32 y, f32 unit)
 {
     for (iz i = s->nhits-1; i >= 0; i--) {
@@ -9259,18 +9542,16 @@ static iz chartpick(ChartScene *s, f32 x, f32 y, f32 unit)
             }
         }
     }
-    f64 lim  = 12*(unit>0 ? unit : 1);
-    f64 best = lim*lim;
+    f64 u    = unit>0 ? unit : 1;
+    f64 best = 144*u*u;
     iz  r    = -1;
     for (iz i = 0; i < s->nhits; i++) {
-        ChartHit *h = s->hits + i;
-        if (h->kind != CH_POINT) {
-            continue;
-        }
-        f64 dx = x - h->x0;
-        f64 dy = y - h->y0;
-        f64 d2 = dx*dx + dy*dy;
-        if (d2 <= best) {
+        ChartHit *h   = s->hits + i;
+        b32       box = h->kind == CH_BOX;
+        f64       dx  = box ? x - chartclampf(x, h->x0, h->x1) : x - h->x0;
+        f64       dy  = box ? y - chartclampf(y, h->y0, h->y1) : y - h->y0;
+        f64       d2  = dx*dx + dy*dy;
+        if (h->kind!=CH_ARC && d2<=best && (!box || d2<=9*u*u)) {
             best = d2;
             r    = i;
         }

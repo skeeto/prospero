@@ -593,13 +593,16 @@ static void chartdashes(Arena scratch, ImDrawList *dl, ImVec2 *pts, i32 n, f32 w
     }
 }
 
-// An arc's path, its angles from 12 o'clock clockwise as chart.cpp's.
+// An arc's path, its angles from 12 o'clock clockwise as chart.cpp's. In
+// a number of segments of its own, a tenth of a pixel off the circle: with
+// ImGui's, a short arc that ends at 12 o'clock has no end, and isn't drawn.
 static void chartarcpath(ImDrawList *dl, ImVec2 c, f32 r0, f32 r1, f32 a0, f32 a1)
 {
     f32 q = 1.5707963267948966f;  // ImGui's 0 is 3 o'clock
-    dl->PathArcTo(c, r1, a0-q, a1-q);
+    i32 n = 1 + (i32)((a1 - a0)*ImSqrt(r1/0.8f));
+    dl->PathArcTo(c, r1, a0-q, a1-q, n);
     if (r0 > 0) {
-        dl->PathArcTo(c, r0, a1-q, a0-q);
+        dl->PathArcTo(c, r0, a1-q, a0-q, n);
     } else {
         dl->PathLineTo(c);
     }

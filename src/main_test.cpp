@@ -1082,6 +1082,7 @@ int main()
     test_chartoutlines(&t);
     test_chartprep(&t);
     test_chartedges(&t);
+    test_charttimes(&t);
     test_chartexpr(&t);
     test_graphsolve(&t);
     test_graphborder(&t);

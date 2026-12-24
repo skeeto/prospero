@@ -475,6 +475,7 @@ static void test_chartformats(Test *t)
         {"%I:%M %p", "01:05 PM"},
         {"%-I%p", "1PM"},
         {"%y %j %q", "21 221 3"},
+        {"%U %V %W %-V", "32 32 32 32"},
         {"%-m/%-d", "8/9"},
         {"%_m|%0e", " 8|09"},
         {"%u %w", "1 1"},
@@ -1379,9 +1380,9 @@ static void test_chartscene(Test *t)
            "seg 93,68 98,68 w1 dim\n"
            "text 90,68 \"C\" small right middle dim\n"
            "text 0,0 \"name\" text left top text\n"
-           "hit box 98,39 300,57 item 3 \"n: 3 | name: A very long category name indeed\"\n"
-           "hit box 98,19 300,37 item 4 \"n: 8 | name: B\"\n"
-           "hit box 98,59 300,77 item 5 \"n: 1 | name: C\"\n");
+           "hit box 98,39 300,57 item 3 \"name: A very long category name indeed | n: 3\"\n"
+           "hit box 98,19 300,37 item 4 \"name: B | n: 8\"\n"
+           "hit box 98,59 300,77 item 5 \"name: C | n: 1\"\n");
     Str misc = R"({"data": {"values": [
         {"t": "2019-03-04T10:00", "v": 10}, {"t": "2021-07-01", "v": 1000},
         {"t": "2022-01-01", "v": 50}]},
@@ -1478,6 +1479,8 @@ static void test_chartscene(Test *t)
            "chart 114x95 plot 14,18 114,58\n"
            "name \"Bar chart of Median of v by d (year-month)\"\n"
            "seg 14,18 14,58 w1 rule\n"
+           "seg 48.1,18 48.1,58 w1 rule\n"
+           "seg 79.9,18 79.9,58 w1 rule\n"
            "seg 114,18 114,58 w1 rule\n"
            "seg 14,58 114,58 w1 rule\n"
            "seg 14,38 114,38 w1 rule\n"
@@ -1487,6 +1490,10 @@ static void test_chartscene(Test *t)
            "seg 14,58 114,58 w1 dim\n"
            "seg 14,58 14,63 w1 dim\n"
            "text 14,65 \"2020\" small center top dim\n"
+           "seg 48.1,58 48.1,63 w1 dim\n"
+           "text 48.1,65 \"Feb\" small center top dim\n"
+           "seg 79.9,58 79.9,63 w1 dim\n"
+           "text 79.9,65 \"Mar\" small center top dim\n"
            "seg 114,58 114,63 w1 dim\n"
            "text 114,65 \"Apr\" small right top dim\n"
            "text 64,81 \"d (year-month)\" text center top text\n"
@@ -1498,8 +1505,8 @@ static void test_chartscene(Test *t)
            "seg 9,18 14,18 w1 dim\n"
            "text 6,18 \"4\" small right middle dim\n"
            "text 0,0 \"Median of v\" text left top text\n"
-           "hit box 14,43 47.1,58 item 5 \"d (year-month): Jan 2020 | Median of v: 1.5\"\n"
-           "hit box 79.9,18 113,58 item 6 \"d (year-month): Mar 2020 | Median of v: 4\"\n");
+           "hit box 14,43 47.1,58 item 7 \"d (year-month): Jan 2020 | Median of v: 1.5\"\n"
+           "hit box 79.9,18 113,58 item 8 \"d (year-month): Mar 2020 | Median of v: 4\"\n");
     Str ticks = R"({"data": {"values": [{"a": "p", "v": 1}, {"a": "q", "v": 4}, {"a": "p", "v": 2}]},
       "mark": "tick", "width": 100, "height": 40,
       "encoding": {"x": {"field": "v", "type": "quantitative"}, "y": {"field": "a", "type": "nominal"},
@@ -1546,9 +1553,9 @@ static void test_chartscene(Test *t)
            "text 144,36 \"2\" small left top dim\n"
            "text 144,136 \"1\" small left bottom dim\n"
            "text 0,0 \"a\" text left top text\n"
-           "hit box 36,16 42,40 item 3 \"v: 1 | a: p | Distinct of a: 1\"\n"
-           "hit box 111,36 117,60 item 4 \"v: 4 | a: q | Distinct of a: 1\"\n"
-           "hit box 61,16 67,40 item 5 \"v: 2 | a: p | Distinct of a: 1\"\n");
+           "hit box 36,16 42,40 item 3 \"a: p | v: 1 | Distinct of a: 1\"\n"
+           "hit box 111,36 117,60 item 4 \"a: q | v: 4 | Distinct of a: 1\"\n"
+           "hit box 61,16 67,40 item 5 \"a: p | v: 2 | Distinct of a: 1\"\n");
     Str stacked = R"({"data": {"values": [
         {"m": "Jan", "k": "a", "v": 3}, {"m": "Jan", "k": "b", "v": 4},
         {"m": "Feb", "k": "a", "v": 2}, {"m": "Feb", "k": "b", "v": 6},
@@ -1940,7 +1947,7 @@ static void test_chartscene2(Test *t)
            "arc 50,50 r20-50 a1.6-4.7 s1 clip\n"
            "arc 50,50 r20-50 a4.7-6.3 s2 clip\n"
            "text 81.8,18.2 \"a\" small center middle #000000 clip\n"
-           "text 50,95 \"b\" small center middle #000000 clip\n"
+           "text 50,94 \"b\" small center middle #000000 clip\n"
            "text 18.2,18.2 \"c\" small center middle #000000 clip\n"
            "text 116,0 \"c\" text left top text\n"
            "rect 116,19 126,29 s0\n"
@@ -1953,7 +1960,7 @@ static void test_chartscene2(Test *t)
            "hit arc 50,50 r20-50 a1.6-4.7 item 1 \"c: b | n: 2\"\n"
            "hit arc 50,50 r20-50 a4.7-6.3 item 2 \"c: c | n: 1\"\n"
            "hit box 78.8,12.2 84.8,24.2 item 3 \"n: 1 | c: a\"\n"
-           "hit box 47,89 53,101 item 4 \"n: 2 | c: b\"\n"
+           "hit box 47,88 53,100 item 4 \"n: 2 | c: b\"\n"
            "hit box 15.2,12.2 21.2,24.2 item 5 \"n: 1 | c: c\"\n");
     Str bartext = R"({"data": {"values": [{"k": "a", "v": 3}, {"k": "b", "v": 5}]},
       "width": 80, "height": 50,
@@ -2002,6 +2009,8 @@ static void test_chartscene2(Test *t)
            "chart 134x95 plot 14,18 134,58\n"
            "name \"Line chart of Mean of v by d (month)\"\n"
            "seg 14,18 14,58 w1 rule\n"
+           "seg 54.9,18 54.9,58 w1 rule\n"
+           "seg 93.1,18 93.1,58 w1 rule\n"
            "seg 134,18 134,58 w1 rule\n"
            "seg 14,58 134,58 w1 rule\n"
            "seg 14,44.7 134,44.7 w1 rule\n"
@@ -2011,6 +2020,10 @@ static void test_chartscene2(Test *t)
            "seg 14,58 134,58 w1 dim\n"
            "seg 14,58 14,63 w1 dim\n"
            "text 14,65 \"Jan\" small center top dim\n"
+           "seg 54.9,58 54.9,63 w1 dim\n"
+           "text 54.9,65 \"Feb\" small center top dim\n"
+           "seg 93.1,58 93.1,63 w1 dim\n"
+           "text 93.1,65 \"Mar\" small center top dim\n"
            "seg 134,58 134,63 w1 dim\n"
            "text 134,65 \"Apr\" small right top dim\n"
            "text 74,81 \"d (month)\" text center top text\n"
@@ -2377,6 +2390,390 @@ static Str chartgrep(Arena *a, Str scene, Str prefix)
         }
     }
     return finish(&b);
+}
+
+// The ticks of a time axis from lo to hi, about count of them, for values
+// of a time unit (CU_*).
+static Str charttimetickstr(Arena *a, Str lo, Str hi, i32 count, i32 unit)
+{
+    ChartSc sc = {};
+    ChartAx ax = {};
+    f64    *v  = alloc<f64>(a, 200);
+    sc.unit = unit;
+    ax.sc   = &sc;
+    ax.lo   = (f64)isodate(lo).ms;
+    ax.hi   = (f64)isodate(hi).ms;
+    i32 n = charttimeticks(&ax, count, v, 200);
+    Buf b(a, 256);
+    for (i32 i = 0; i < n; i++) {
+        print(&b, i ? Str(" ") : Str(""));
+        chartfmttime(&b, charttickfmt(&ax, v[i]), v[i]);
+    }
+    return finish(&b);
+}
+
+// Time axes, and what lies along one from a time to another
+static void test_charttimes(Test *t)
+{
+    Arena a = t->perm;
+    static struct { Str lo, hi; i32 count, unit; Str want; } const ticks[] = {
+        // The interval nearest to what is wanted, by ratio: a few more or less
+        {"2026-01-05", "2026-02-10", 4, 0, "Jan 11 Jan 18 Jan 25 Feb 01 Feb 08"},
+        {"2026-01-05", "2026-02-10", 2, 0, "Jan 18 Feb 01"},
+        {"2026-01-05", "2026-01-13", 7, 0,
+         "Jan 05 Jan 06 Jan 07 Jan 08 Jan 09 Jan 10 Jan 11 Jan 12 Jan 13"},
+        {"2026-01-05", "2026-04-30", 4, 0, "Feb Mar Apr"},
+        {"2026-01-05", "2027-06-30", 3, 0, "Jul 2027"},
+        {"2026-01-05", "2027-06-30", 5, 0, "Apr Jul Oct 2027 Apr"},
+        {"2020-03-05", "2026-02-10", 5, 0, "2021 2022 2023 2024 2025 2026"},
+        {"1950-03-05", "2026-02-10", 5, 0, "1960 1980 2000 2020"},
+        {"2026-01-05T09:00", "2026-01-05T17:00", 5, 0,
+         "09:00 10:00 11:00 12:00 13:00 14:00 15:00 16:00 17:00"},
+        {"2026-01-05T09:00", "2026-01-05T17:00", 9, 0,
+         "09:00 10:00 11:00 12:00 13:00 14:00 15:00 16:00 17:00"},
+        {"2026-01-05T09:00", "2026-01-05T09:07", 5, 0,
+         "09:00 09:01 09:02 09:03 09:04 09:05 09:06 09:07"},
+        {"2026-01-05T09:00:00", "2026-01-05T09:00:40", 5, 0, "09:00 :05 :10 :15 :20 :25 :30 :35 :40"},
+        {"2026-01-05T09:00:00.200", "2026-01-05T09:00:01.100", 5, 0,
+         ":00.200 :00.400 :00.600 :00.800 :01.000"},
+        // Never finer than a time unit's values
+        {"2020-01-01", "2020-04-01", 9, CU_MONTH, "Jan Feb Mar Apr"},
+        {"2020-01-01", "2023-01-01", 9, CU_YEAR, "2020 2021 2022 2023"},
+        {"2020-01-01", "2020-01-02", 9, CU_HOURS,
+         "00:00 03:00 06:00 09:00 12:00 15:00 18:00 21:00 00:00"},
+        // Weeks begin on Sunday, before 1970 too
+        {"1969-12-20", "1970-01-20", 5, 0, "Dec 21 Dec 28 Jan 04 Jan 11 Jan 18"},
+        {"1969-11-01", "1970-02-01", 5, 0, "Nov 09 Nov 23 Dec 07 Dec 21 Jan 04 Jan 18 Feb 01"},
+    };
+    for (i32 i = 0; i < countof(ticks); i++) {
+        expect(t, "time ticks", charttimetickstr(&a, ticks[i].lo, ticks[i].hi, ticks[i].count, ticks[i].unit),
+               ticks[i].want);
+    }
+
+    // Weeks of the year from Sunday, by ISO 8601, and from Monday
+    static struct { Str day, want; } const weeks[] = {
+        {"2027-01-01", "00 53 00"}, {"2023-01-01", "01 52 00"}, {"2026-01-04", "01 01 00"},
+        {"2024-12-30", "52 01 53"}, {"1969-12-31", "52 01 52"},
+    };
+    for (i32 i = 0; i < countof(weeks); i++) {
+        Buf b(&a, 32);
+        chartfmttime(&b, "%U %V %W", (f64)isodate(weeks[i].day).ms);
+        expect(t, "weeks", finish(&b), weeks[i].want);
+    }
+
+    // Bars from a time to another lie, a size being how high they are. The
+    // end is a time as the beginning is, and the readout begins with what
+    // the bar is of
+    Str range = R"({"data": {"values": [
+        {"k": "a", "from": 1767571200000, "to": 1767830400000},
+        {"k": "b", "from": 1767830400000, "to": 1768003200000}]},
+      "mark": {"type": "bar", "size": 10}, "width": 100, "height": {"step": 20},
+      "encoding": {"y": {"field": "k", "type": "nominal", "title": null},
+                   "x": {"field": "from", "type": "temporal", "title": null}, "x2": {"field": "to"}}})";
+    expect(t, "time range", chartgrep(&a, chartscenestr(&a, range, 300), "rect"),
+           "rect 14,11 74,21 s0 clip\n"
+           "rect 74,31 114,41 s0 clip\n");
+    expect(t, "time range tips", chartgrep(&a, chartscenestr(&a, range, 300), "hit"),
+           "hit box 14,11 74,21 item 3 \"k: a | from: Jan 05, 2026 | to: Jan 08, 2026\"\n"
+           "hit box 74,31 114,41 item 4 \"k: b | from: Jan 08, 2026 | to: Jan 10, 2026\"\n");
+
+    // None finer than the axis's format shows, or than all its values are
+    static struct { Str values, axis; f32 width; Str want; } const axes[] = {
+        {"2026-01-01 2026-02-01 2026-03-01 2026-04-01 2026-05-01", R"({"format": "%b %Y"})", 640,
+         "Jan 2026 | Feb 2026 | Mar 2026 | Apr 2026 | May 2026 | "},
+        {"2026-01-01 2026-02-01 2026-03-01 2026-04-01 2026-05-01", "{}", 640,
+         "2026 | Feb | Mar | Apr | May | "},
+        {"2026-01-02 2026-02-01 2026-03-01 2026-04-01 2026-05-01", R"({"format": "%b %Y"})", 640,
+         "Feb 2026 | Mar 2026 | Apr 2026 | May 2026 | "},
+        {"2026-01-02 2026-02-01 2026-03-01 2026-04-01 2026-05-01", "{}", 640,
+         "Jan 04 | Jan 18 | Feb 01 | Feb 15 | Mar 01 | Mar 15 | Mar 29 | Apr 12 | Apr 26 | "},
+        {"2021-01-01 2022-01-01 2023-01-01 2024-01-01", "{}", 640, "2021 | 2022 | 2023 | 2024 | "},
+        {"2021-03-05 2022-01-01 2023-01-01 2024-01-01", R"({"format": "%Y"})", 640,
+         "2022 | 2023 | 2024 | "},
+        {"2026-01-05T09:00 2026-01-05T09:05", R"({"format": "%H:%M"})", 640,
+         "09:00 | 09:01 | 09:02 | 09:03 | 09:04 | 09:05 | "},
+        {"2026-01-05T09:00 2026-01-07T09:00", R"({"format": "%-d"})", 640, "6 | 7 | "},
+        {"2026-01-05T09:00 2026-01-05T09:05", R"({"format": "%S"})", 640,
+         "00 | 30 | 00 | 30 | 00 | 30 | 00 | 30 | 00 | 30 | 00 | "},
+        {"2026-01-05T09:00 2026-01-05T09:05", R"({"format": "at"})", 640, "at | "},
+        {"2026-01-05 2026-07-20", R"({"format": "Q%q %Y"})", 640, "Q2 2026 | Q3 2026 | "},
+        // One where it shows none
+        {"2026-01-05 2026-01-26", R"({"format": "%b %Y"})", 640, "Jan 2026 | "},
+        {"2026-02-05 2026-07-20", R"({"format": "%Y"})", 640, "2026 | "},
+        {"2026-01-05T09:00 2026-01-05T16:00", R"({"format": "%m-%d"})", 640, "01-05 | "},
+        {"2026-01-05T09:10 2026-01-05T09:40", R"({"format": "%I %p"})", 640, "09 AM | "},
+        // Two at least, if they are no finer than that
+        {"2026-01-12 2026-02-20", "{}", 200, "Jan 18 | Feb 01 | Feb 15 | "},
+        {"2026-01-12 2026-02-20", R"({"format": "%b"})", 200, "Feb | "},
+    };
+    for (i32 i = 0; i < countof(axes); i++) {
+        Arena one = a;
+        Buf b(&one, 1<<10);
+        print(&b, R"({"data": {"values": [)");
+        for (Cut c = cut(axes[i].values, ' '); c.head.len; c = cut(c.tail, ' ')) {
+            print(&b, R"({"t": ")");
+            print(&b, c.head);
+            print(&b, c.ok ? Str(R"(", "v": 1}, )") : Str(R"(", "v": 1})"));
+        }
+        print(&b, R"(]}, "mark": "point", "encoding": {"y": {"field": "v", "type": "quantitative", "axis": null},
+          "x": {"field": "t", "type": "temporal", "title": null, "axis": )");
+        print(&b, axes[i].axis);
+        print(&b, "}}}");
+        Buf r(&one, 256);
+        for (Cut c = cut(chartgrep(&one, chartscenestr(&one, finish(&b), axes[i].width), "text"), '\n'); c.head.len;
+                c = cut(c.tail, '\n')) {
+            print(&r, cut(cut(c.head, '"').tail, '"').head);
+            print(&r, " | ");
+        }
+        expect(t, "time axis", finish(&r), axes[i].want);
+    }
+
+    // A range's end is a time as its beginning is, however it is written;
+    // one without an end is thin, not from the left
+    Str ends = R"({"data": {"values": [
+        {"k": "a", "from": "2026-01", "to": "2026-03"}, {"k": "b", "from": "2026-03", "to": "ongoing"},
+        {"k": "c", "from": "2026-03", "to": null}, {"k": "d", "from": "2025", "to": "2026"}]},
+      "width": 100, "height": {"step": 20},
+      "layer": [{"mark": "bar"}, {"mark": "rule"}],
+      "encoding": {"y": {"field": "k", "type": "nominal", "title": null},
+                   "x": {"field": "from", "type": "temporal", "title": null}, "x2": {"field": "to"}}})";
+    Str scene = chartscenestr(&a, ends, 300);
+    expect(t, "time range ends", concat(&a, chartgrep(&a, scene, "rect"), chartgrep(&a, scene, "hit")),
+           "rect 100.1,7 114,25 s0 clip\n"
+           "rect 108.4,27 114,45 s0 clip\n"
+           "rect 108.4,47 114,65 s0 clip\n"
+           "rect 14,67 100.1,85 s0 clip\n"
+           "hit box 100.1,7 114,25 item 3 \"k: a | from: Jan 01, 2026 | to: Mar 01, 2026\"\n"
+           "hit box 108.4,27 114,45 item 4 \"k: b | from: Mar 01, 2026 | to: null\"\n"
+           "hit box 108.4,47 114,65 item 5 \"k: c | from: Mar 01, 2026 | to: null\"\n"
+           "hit box 14,67 100.1,85 item 6 \"k: d | from: Jan 01, 2025 | to: Jan 01, 2026\"\n"
+           "hit box 97.1,13 117,19 item 7 \"k: a | from: Jan 01, 2026 | to: Mar 01, 2026\"\n"
+           "hit box 111,24 117,48 item 8 \"k: b | from: Mar 01, 2026 | to: null\"\n"
+           "hit box 111,44 117,68 item 9 \"k: c | from: Mar 01, 2026 | to: null\"\n"
+           "hit box 11,73 103.1,79 item 10 \"k: d | from: Jan 01, 2025 | to: Jan 01, 2026\"\n");
+
+    // To the second, or less, where a time has them
+    static struct { Str t, want; } const tips[] = {
+        {"2026-01-05", "Jan 05, 2026"}, {"2026-01-05T09:30", "Jan 05, 2026 09:30"}, {"2026-01-05T09:30:05",
+         "Jan 05, 2026 09:30:05"}, {"2026-01-05T09:30:05.250",
+         "Jan 05, 2026 09:30:05.250"},
+        {"1969-12-31T23:59:59.999", "Dec 31, 1969 23:59:59.999"},
+    };
+    for (i32 i = 0; i < countof(tips); i++) {
+        Buf b(&a, 64);
+        chartfmtval(&b, {}, 0, CT_TEMPORAL, 0, (f64)isodate(tips[i].t).ms);
+        expect(t, "time readout", finish(&b), tips[i].want);
+    }
+
+    // A bar too thin to hold the mouse is picked beside it
+    ChartScene thin = chartscened(&a, R"({"data": {"values": [
+        {"k": "a", "from": 0, "to": 1}, {"k": "b", "from": 500, "to": 501}, {"k": "c", "from": 0, "to": 1000}]},
+      "mark": "bar", "width": 100, "height": {"step": 20},
+      "encoding": {"y": {"field": "k", "type": "nominal", "axis": null},
+                   "x": {"field": "from", "type": "quantitative", "axis": null}, "x2": {"field": "to"}}})", 300);
+    static struct { f32 x, y; Str want; } const picks[] = {
+        {50, 30, "1"}, {52, 30, "1"}, {48, 30, "1"}, {54, 30, "-1"}, {2, 10, "0"}, {5, 10, "-1"}, {50, 50,
+         "2"},
+    };
+    for (i32 i = 0; i < countof(picks); i++) {
+        expect(t, "thin bar picked", istr(&a, chartpick(&thin, picks[i].x, picks[i].y, 1)), picks[i].want);
+    }
+
+    // Lines over categories, and an area from the one end to the other
+    Str ranks = R"({"data": {"values": [{"m": "Jan", "team": "A", "rank": 1}, {"m": "Feb", "team": "A", "rank": 2},
+        {"m": "Jan", "team": "B", "rank": 2}, {"m": "Feb", "team": "B", "rank": 1}]},
+      "mark": "line", "width": 100, "height": 40,
+      "encoding": {"x": {"field": "m", "type": "ordinal", "sort": null}, "y": {"field": "rank", "type": "ordinal"},
+                   "color": {"field": "team", "type": "nominal"}}})";
+    expect(t, "line over categories", chartgrep(&a, chartscenestr(&a, ranks, 300), "path"),
+           "path 2 39,28 89,48 w2 s0 clip\n"
+           "path 2 39,48 89,28 w2 s1 clip\n");
+    Str band = R"({"data": {"values": [{"m": 1, "lo": 40, "hi": 60}, {"m": 2, "lo": 42, "hi": 66}, {"m": 3, "lo": 45}]},
+      "mark": "area", "width": 100, "height": 100,
+      "encoding": {"x": {"field": "m", "type": "quantitative"}, "y": {"field": "lo", "type": "quantitative"},
+                   "y2": {"field": "hi"}}})";
+    expect(t, "area from y to y2", chartgrep(&a, chartscenestr(&a, band, 300), "fill"),
+           "fill 4 51,58 76,52 76,76 51,78 s0 clip\n");
+
+    // Rows as high as asked for, or more for a larger text, if they have
+    // names
+    static struct { Str axis; f32 lineh, want; } const rows[] = {
+        {"{}", 10, 60}, {"{}", 18, 60}, {"{}", 38, 120}, {"null", 38, 60},
+    };
+    for (i32 i = 0; i < countof(rows); i++) {
+        Arena one = a;
+        ChartMeasure m   = chartfixed();
+        Str          why = {};
+        Arena        tmp = carve(&one, 1<<22);
+        Str          src = concat(&one, R"({"data": {"values": [{"k": "a"}, {"k": "b"}, {"k": "c"}]}, "mark": "bar",
+          "height": {"step": 20}, "encoding": {"x": {"value": 9}, "y": {"field": "k", "type": "nominal", "axis": )",
+                                      concat(&one, rows[i].axis, "}}}"));
+        m.lineh[CHART_SMALL] = rows[i].lineh;
+        ChartSpec *spec = chartparse(&one, tmp, src, 1, &why);
+        ChartPrep *prep = chartprepare(&one, tmp, spec, 0, &why);
+        ChartScene r    = chartscene(&one, tmp, prep, 300, 1, &m);
+        expect(t, "rows for names", istr(&one, (i64)(r.py1 - r.py0)), istr(&one, (i64)rows[i].want));
+    }
+
+    // Room at both ends of a scale, for points there
+    static struct { Str scale, want; } const pads[] = {
+        {R"({"domain": [0, 80]})",                  "circle 0,"},
+        {R"({"domain": [0, 80], "padding": 10})",   "circle 10,"},
+        {R"({"domain": [0, 80], "padding": 90})",   "circle 25,"},
+        {R"({"domain": [0, 80], "padding": -5})",   "circle 0,"},
+        {R"({"type": "log", "domain": [1, 80], "padding": 10})", "circle 0,"},
+    };
+    for (i32 i = 0; i < countof(pads); i++) {
+        Arena one = a;
+        Str   src = concat(&one, R"({"data": {"values": [{"v": 1}]}, "mark": "circle", "width": 100, "height": 20,
+          "encoding": {"y": {"value": 9}, "x": {"datum": )", i<4 ? Str("0") : Str("1"));
+        src = concat(&one, concat(&one, src, R"(, "type": "quantitative", "axis": null, "scale": )"),
+                     concat(&one, pads[i].scale, "}}}"));
+        Str scene = chartgrep(&one, chartscenestr(&one, src, 300), "circle");
+        expect(t, concat(&one, "scale's padding ", pads[i].scale), takehead(scene, pads[i].want.len), pads[i].want);
+    }
+
+    // Slices have outlines, but for those that one would hide
+    Str thin2 = R"({"data": {"values": [{"k": "a", "v": 600}, {"k": "b", "v": 1}, {"k": "c", "v": 399}]},
+      "mark": {"type": "arc", "stroke": "canvas"}, "width": 100, "height": 100,
+      "encoding": {"theta": {"field": "v", "type": "quantitative"},
+                   "color": {"field": "k", "type": "nominal", "legend": null}}})";
+    expect(t, "thin slice", chartgrep(&a, chartscenestr(&a, thin2, 300), "arc"),
+           "arc 50,50 r0-50 a0-3.8 s0 clip\narc 50,50 r0-50 a0-3.8 w1 bg clip\n"
+           "arc 50,50 r0-50 a3.8-3.8 s1 clip\n"
+           "arc 50,50 r0-50 a3.8-6.3 s2 clip\narc 50,50 r0-50 a3.8-6.3 w1 bg clip\n");
+
+    // A legend's labels as wide as it says and as the chart, and the whole
+    // title though a pie is narrower
+    static struct { Str legend; f32 width; Str want; } const legends[] = {
+        {"{}", 720,
+         "chart 330x72 plot 0,22 50,72\n"
+         "text 80,28 \"a name of more than twent…\" small left middle dim\n"
+         "text 0,0 \"A title that is quite a bit wider than such a small pie\" bold left top text\n"}, {R"({"labelLimit": 300})", 720,
+         "chart 330x72 plot 0,22 50,72\n"
+         "text 80,28 \"a name of more than twenty letters [45]\" small left middle dim\n"
+         "text 0,0 \"A title that is quite a bit wider than such a small pie\" bold left top text\n"}, {R"({"labelLimit": 60})", 720,
+         "chart 330x72 plot 0,22 50,72\n"
+         "text 80,28 \"a name of…\" small left middle dim\n"
+         "text 0,0 \"A title that is quite a bit wider than such a small pie\" bold left top text\n"},
+        {R"({"labelLimit": 0})", 720,
+         "chart 330x72 plot 0,22 50,72\n"
+         "text 80,28 \"a name of more than twenty letters [45]\" small left middle dim\n"
+         "text 0,0 \"A title that is quite a bit wider than such a small pie\" bold left top text\n"}, {R"({"labelLimit": 300})", 150,
+         "chart 150x96 plot 0,22 150,72\n"
+         "text 14,86 \"a name of more than t…\" small left middle dim\n"
+         "text 0,0 \"A title that is quite a…\" bold left top text\n"},
+    };
+    for (i32 i = 0; i < countof(legends); i++) {
+        Arena one = a;
+        Buf b(&one, 1<<10);
+        print(&b, R"({"title": "A title that is quite a bit wider than such a small pie", "height": 50,
+          "data": {"values": [{"n": 1, "k": "a name of more than twenty letters [45]"}]}, "mark": "arc",
+          "encoding": {"theta": {"field": "n", "type": "quantitative"},
+                       "color": {"field": "k", "type": "nominal", "title": null, "legend": )");
+        print(&b, legends[i].legend);
+        print(&b, "}}}");
+        Str scene = chartscenestr(&one, finish(&b), legends[i].width);
+        expect(t, "legend labels", concat(&one, chartgrep(&one, scene, "chart"), chartgrep(&one, scene, "text")),
+               legends[i].want);
+    }
+
+    // Bands without a readout, and an outline in the text's color
+    Str bands = R"({"data": {"values": [{"from": 1767571200000, "to": 1767830400000}]},
+      "width": 100, "height": 20,
+      "layer": [{"mark": {"type": "rect", "color": "gray", "opacity": 0.2, "tooltip": null}},
+                {"mark": {"type": "bar", "stroke": "canvastext", "strokeWidth": 2}},
+                {"mark": {"type": "bar", "stroke": "Canvas"}}, {"mark": {"type": "bar", "stroke": "black"}}],
+      "encoding": {"x": {"field": "from", "type": "temporal", "axis": null}, "x2": {"field": "to"}}})";
+    expect(t, "time bands", chartscenestr(&a, bands, 300),
+           "chart 100x20 plot 0,0 100,20\n"
+           "name \"Heatmap\"\n"
+           "rect 0,0 100,20 #808080@0.2 clip\n"
+           "rect 0,1 100,19 s0 clip\n"
+           "rect 0,1 100,19 w2 text clip\n"
+           "rect 0,1 100,19 s0 clip\n"
+           "rect 0,1 100,19 w1 bg clip\n"
+           "rect 0,1 100,19 s0 clip\n"
+           "rect 0,1 100,19 w1 #000000 clip\n"
+           "hit box 0,1 100,19 item 1 \"from: Jan 05, 2026 | to: Jan 08, 2026\"\n"
+           "hit box 0,1 100,19 item 3 \"from: Jan 05, 2026 | to: Jan 08, 2026\"\n"
+           "hit box 0,1 100,19 item 5 \"from: Jan 05, 2026 | to: Jan 08, 2026\"\n");
+    expect(t, "canvastext elsewhere", chartwhyof(&a, R"({"data": {"values": [{"a": 1}]},
+      "mark": {"type": "bar", "color": "canvastext"}, "encoding": {"x": {"field": "a"}}})"),
+           "the color canvastext isn't supported");
+
+    // Labels as wide as the axis lets them be, but for the plot's share
+    static struct { Str limit; f32 width; Str want; } const limits[] = {
+        {R"("format": "")", 400, "text 120,146 \"a name that is long…\" small right middle dim\n"},
+        {R"("labelLimit": 300)", 400,
+         "text 180,146 \"a name that is longer than on…\" small right middle dim\n"},
+        {R"("labelLimit": 300)", 1000,
+         "text 300,146 \"a name that is longer than one would think, and l…\" small right middle dim\n"},
+        {R"("labelLimit": 60)", 400, "text 60,146 \"a name th…\" small right middle dim\n"},
+        {R"("labelLimit": 0)", 2000,
+         "text 324,146 \"a name that is longer than one would think, and longer\" small right middle dim\n"},
+        {R"("labelLimit": 0)", 100, "text 42,146 \"a name…\" small right middle dim\n"},
+        {R"("labelLimit": -5)", 400,
+         "text 120,146 \"a name that is long…\" small right middle dim\n"},
+        {R"("labelLimit": "a")", 400,
+         "text 120,146 \"a name that is long…\" small right middle dim\n"},
+    };
+    for (i32 i = 0; i < countof(limits); i++) {
+        Arena one = a;
+        Buf b(&one, 1<<10);
+        print(&b, R"({"data": {"values": [{"k": "a name that is longer than one would think, and longer", "v": 1}]},
+          "mark": "bar", "encoding": {"x": {"field": "v", "type": "quantitative", "axis": null},
+                                      "y": {"field": "k", "type": "nominal", "title": null, "axis": {)");
+        print(&b, limits[i].limit);
+        print(&b, "}}}}");
+        expect(t, "label limit", chartgrep(&one, chartscenestr(&one, finish(&b), limits[i].width), "text"), limits[i].want);
+    }
+
+    // Text around a pie stays in the plot: the pie shrinks, not the gap
+    static struct { Str outer, radius; f32 width; Str want; } const pies[] = {
+        {"40", "46", 300,
+         "arc 50,50 r0-29 a0-3.1 s0 clip\n"
+         "arc 50,50 r0-29 a3.1-6.3 s0 clip\n"
+         "text 88,50 \"ab\" small center middle text clip\n"
+         "text 9,50 \"abc\" small center middle text clip\n"},
+        {"45", "50", 300,
+         "arc 50,50 r0-29 a0-3.1 s0 clip\n"
+         "arc 50,50 r0-29 a3.1-6.3 s0 clip\n"
+         "text 88,50 \"ab\" small center middle text clip\n"
+         "text 9,50 \"abc\" small center middle text clip\n"},
+        {"45", "50", 60,
+         "arc 30,30 r0-15 a0-3.1 s0 clip\n"
+         "arc 30,30 r0-15 a3.1-6.3 s0 clip\n"
+         "text 54,30 \"ab\" small center middle text clip\n"
+         "text 9,30 \"abc\" small center middle text clip\n"},
+        {"90", "80", 300,
+         "arc 50,50 r0-50 a0-3.1 s0 clip\n"
+         "arc 50,50 r0-50 a3.1-6.3 s0 clip\n"
+         "text 94,50 \"ab\" small center middle text clip\n"
+         "text 9,50 \"abc\" small center middle text clip\n"},
+        {"40", "49", 500,
+         "arc 50,50 r0-29 a0-3.1 s0 clip\n"
+         "arc 50,50 r0-29 a3.1-6.3 s0 clip\n"
+         "text 88,50 \"ab\" small center middle text clip\n"
+         "text 9,50 \"abc\" small center middle text clip\n"},
+        {"45", "49", 20,
+         "arc 10,10 r0-5 a0-3.1 s0 clip\n"
+         "arc 10,10 r0-5 a3.1-6.3 s0 clip\n"
+         "text 14,10 \"ab\" small center middle text clip\n"},
+    };
+    for (i32 i = 0; i < countof(pies); i++) {
+        Arena one = a;
+        Buf b(&one, 1<<10);
+        print(&b, R"({"data": {"values": [{"n": 1, "s": "ab"}, {"n": 1, "s": "abc"}]}, "height": 100,
+          "encoding": {"theta": {"field": "n", "type": "quantitative", "stack": true}},
+          "layer": [{"mark": {"type": "arc", "outerRadius": )");
+        print(&b, pies[i].outer);
+        print(&b, R"(}}, {"mark": {"type": "text", "radius": )");
+        print(&b, pies[i].radius);
+        print(&b, R"(}, "encoding": {"text": {"field": "s", "type": "nominal"}}}]})");
+        Str scene = chartscenestr(&one, finish(&b), pies[i].width);
+        expect(t, "pie text", concat(&one, chartgrep(&one, scene, "arc"), chartgrep(&one, scene, "text")), pies[i].want);
+    }
 }
 
 // Marks' style as Vega-Lite draws it: no grid under a hidden axis, fill
