@@ -26103,6 +26103,299 @@ def task_worktree_two(t):
     t.check(rc == 0, f"headless exit {rc}")
 
 
+def slowgit(t):
+    """git for the harness that waits in a command, while holdgit says so,
+    until it no longer does (20 s at most)."""
+    if os.name == "nt":
+        raise Skip("git's stand-in is in sh")
+    prog = os.path.join(t.base, "slowgit")
+    hold, asked = os.path.join(t.base, "hold"), os.path.join(t.base, "asked")
+    with open(prog, "w") as f:
+        f.write(f"""#!/bin/sh
+what=$(cat '{hold}' 2>/dev/null)
+case " $* " in *" ${{what:-none of them}} "*)
+    echo x >> '{asked}'
+    for i in $(seq 200); do test -e '{hold}' || break; sleep 0.1; done;;
+esac
+exec '{shutil.which("git")}' "$@"
+""")
+    os.chmod(prog, 0o755)
+    addconfig(t, f"[tools]\ngit = {prog}\n")
+
+
+@contextlib.contextmanager
+def holdgit(t, words):
+    """While in it, the harness's git waits before any command with these
+    words. Gives what waits until one does."""
+    hold, asked = os.path.join(t.base, "hold"), os.path.join(t.base, "asked")
+    with open(hold + ".new", "w") as f:
+        f.write(words)
+    os.rename(hold + ".new", hold)
+
+    def reached():
+        until = time.monotonic() + 20
+        while not os.path.exists(asked) and time.monotonic() < until:
+            time.sleep(0.02)
+        t.check(os.path.exists(asked), f"git got to: {words}")
+    try:
+        yield reached
+    finally:
+        os.remove(hold)
+        if os.path.exists(asked):
+            os.remove(asked)
+
+
+def wttwo(t, h):
+    """A session with two finished subagents in worktrees (the model of
+    task_worktree_two), their branches not merged: its sid, theirs, and
+    the worktrees' paths."""
+    for name in ("task_worktree_two", "task_worktree_two_b"):
+        fake_provider.STATE.register(f"fake:{name}:{t.nonce}")
+    own = h.call("new", cwd=t.host.join(t.work, "src"), endpoint="fake", attended=1,
+                 model=f"fake:task_worktree_two:{t.nonce}")["sid"]
+    wtturn(t, h, own, "go", timeout=60)
+    paths = [os.path.normpath(wtreport(e["text"])[1]["path"]) for e in h.all("tool.end", own)]
+    kids = [wtnews(h, p, "made")[-1]["session"] for p in paths]
+    t.check([os.path.isdir(p) for p in paths] == [True, True], f"there: {paths}")
+    return own, kids, paths
+
+
+def wtaside(t, h, how, sid):
+    r = h.call(how, sid=sid, **({"on": 1} if how == "archive" else {}))
+    t.check(r.get("ok") == 1, f"{how}: {r}")
+
+
+def wtgoes(t, h, path, was=1, branch="unmerged"):
+    """Waits until a worktree is removed, its news after was others: once."""
+    h.wait(lambda e: len(wtnews(h, path)) > was, 30)
+    time.sleep(0.5)
+    news = [(e["did"], e.get("branch")) for e in wtnews(h, path)[was:]]
+    t.check(news == [("removed", branch)] and not os.path.exists(path),
+            f"removed, once: {path}: {news}")
+    return wtnews(h, path)[was]
+
+
+@scenario(conf={"_sandbox": {"mode": "off"}}, bound=60)
+def worktree_aside_busy(t):
+    """A parent archived, or deleted, while git still looks at whether its
+    subagents' worktrees are merged: once git has answered, they go. And
+    one archived, then deleted, while git removes them: once."""
+    env = gitrepo(t)
+    slowgit(t)
+    h = t.headless(env=wtkeep(env))
+    try:
+        for how in ("archive", "delete"):
+            own, _, paths = wttwo(t, h)
+            with holdgit(t, "nothing yet") as reached:
+                # A commit on main, their base, has git look again. The turn
+                # says to wait then, as it itself waits for a look before.
+                wtturn(t, h, own, f"run git commit -q --allow-empty -m {how} && "
+                                  f"echo merge-base > {os.path.join(t.base, 'hold')}")
+                reached()
+                wtaside(t, h, how, own)
+                time.sleep(0.3)
+            for p in paths:
+                wtgoes(t, h, p)
+        own, _, paths = wttwo(t, h)
+        with holdgit(t, "worktree remove") as reached:
+            wtaside(t, h, "archive", own)
+            reached()
+            wtaside(t, h, "delete", own)
+            time.sleep(0.3)
+        for p in paths:
+            wtgoes(t, h, p)
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=60)
+def worktree_aside_make(t):
+    """A worktree session archived, or deleted, while git makes its
+    worktree, in a slow hook: made, it goes."""
+    if os.name == "nt":
+        raise Skip("a hook in sh")
+    env = gitrepo(t)
+    go = os.path.join(t.base, "go")
+    hook = os.path.join(t.work, ".git", "hooks", "post-checkout")
+    with open(hook, "w") as f:
+        f.write(f"#!/bin/sh\nfor i in $(seq 200); do test -e '{go}' && break; sleep 0.1; done\n")
+    os.chmod(hook, 0o755)
+    h = t.headless(env=wtkeep(env))
+    try:
+        for how in ("archive", "delete"):
+            path = os.path.join(os.path.realpath(t.work), ".prospero", "worktrees", how)
+            sid = h.call("new", cwd=t.work, model=wtmodel(t), endpoint="fake",
+                         worktree={"name": how})["sid"]
+            wtaside(t, h, how, sid)
+            time.sleep(0.3)
+            t.check(not wtnews(h, path), f"{how}: still made")
+            open(go, "w").close()
+            wtgoes(t, h, path, branch="deleted")
+            t.check(wtnews(h, path)[0]["did"] == "made", f"{how}: made: {wtnews(h, path)}")
+            os.remove(go)
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(conf={"_sandbox": {"mode": "off"}}, bound=60, posix=True)
+def worktree_aside_turn(t):
+    """A parent archived in its own turn, which may work in its subagents'
+    worktrees: they go only after it. Archived in a turn of one of the
+    subagents: that one's goes after the turn. Archived and back in a turn
+    that merges one: that goes by being merged."""
+    env = gitrepo(t)
+    h = t.headless(env=wtkeep(env))
+    try:
+        for whose in ("parent", "subagent"):
+            own, kids, paths = wttwo(t, h)
+            sid = own if whose == "parent" else kids[0]
+            go, began = os.path.join(t.base, whose + "-go"), os.path.join(t.base, whose)
+            h.call("open", sid=sid)
+            n = len(h.all("turn.end", sid))
+            h.call("prompt", sid=sid, text=f"run touch {began}; for i in $(seq 200); do "
+                                           f"test -e {go} && break; sleep 0.1; done; "
+                                           f"test -d {paths[0]} && echo still")
+            until = time.monotonic() + 20
+            while not os.path.exists(began) and time.monotonic() < until:
+                time.sleep(0.02)
+            wtaside(t, h, "archive", own)
+            time.sleep(1)
+            t.check(os.path.isdir(paths[0]), f"{whose}: there in its turn")
+            open(go, "w").close()
+            h.wait(lambda e: len(h.all("turn.end", sid)) > n, 30)
+            t.check("still" in h.all("tool.end", sid)[-1]["text"].split(), f"{whose}: still there")
+            end = h.all("turn.end", sid)[-1]
+            gone = wtgoes(t, h, paths[0])
+            t.check(gone["ts"] >= end["ts"], f"{whose}: after its turn: {gone} {end}")
+            wtgoes(t, h, paths[1])
+
+        # Archived and back in the turn that merges a branch: its worktree
+        # goes after it all the same
+        own, _, paths = wttwo(t, h)
+        go, began = os.path.join(t.base, "back-go"), os.path.join(t.base, "back")
+        n = len(h.all("turn.end", own))
+        h.call("prompt", sid=own, text=f"run touch {began}; for i in $(seq 200); do "
+                                       f"test -e {go} && break; sleep 0.1; done; git merge -q "
+                                       f"--ff-only prospero/{os.path.basename(paths[0])}")
+        until = time.monotonic() + 20
+        while not os.path.exists(began) and time.monotonic() < until:
+            time.sleep(0.02)
+        wtaside(t, h, "archive", own)
+        time.sleep(0.5)
+        t.check(h.call("archive", sid=own, on=0).get("ok") == 1, "back")
+        open(go, "w").close()
+        h.wait(lambda e: len(h.all("turn.end", own)) > n, 30)
+        wtgoes(t, h, paths[0], branch="deleted")
+        t.check(os.path.isdir(paths[1]), "the other stays, not merged")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=60)
+def worktree_aside_title(t):
+    """A worktree session archived while its title is asked for, which
+    keeps it from being parked: its worktree goes a little later."""
+    env = gitrepo(t)
+    model = f"fake:title_rename:{t.nonce}"
+    fake_provider.STATE.register(model)
+    h = t.headless(env=wtkeep(env))
+    try:
+        sid = h.call("new", cwd=t.work, model=model, endpoint="fake",
+                     worktree={"name": "titled"})["sid"]
+        wtturn(t, h, sid, LONG_PROMPT, timeout=60)
+        wtaside(t, h, "archive", sid)
+        wtgoes(t, h, os.path.join(os.path.realpath(t.work), ".prospero", "worktrees", "titled"),
+               branch="deleted")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=120, posix=True)
+def worktree_aside_many(t):
+    """More worktrees to remove at once than git's queue holds (64): all
+    go. Not on Windows, where git takes over a minute to make them."""
+    env = gitrepo(t)
+    trees = os.path.join(os.path.realpath(t.work), ".prospero", "worktrees")
+    h = t.headless(env=wtkeep(env))
+    try:
+        sids = []
+        for i in range(70):
+            sids.append(h.call("new", cwd=t.work, model=wtmodel(t), endpoint="fake",
+                               worktree={"name": f"w{i}"})["sid"])
+            h.wait(lambda e: len(h.all("worktree")) == len(sids), 30)
+        for sid in sids:
+            h.send("delete", sid=sid)
+        h.wait(lambda e: len(h.all("worktree")) == 140, 90)
+        left = [d for d in os.listdir(trees) if d[0] == "w"]
+        t.check(not left, f"left: {left}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=60)
+def worktree_aside_quit(t):
+    """A worktree session deleted right before the engine stops: its
+    worktree and branch go first, as no later engine would know of them."""
+    env = gitrepo(t)
+    path = os.path.join(os.path.realpath(t.work), ".prospero", "worktrees", "last")
+    h = t.headless(env=wtkeep(env))
+    try:
+        sid = h.call("new", cwd=t.work, model=wtmodel(t), endpoint="fake",
+                     worktree={"name": "last"})["sid"]
+        h.wait(lambda e: wtnews(h, path, "made"), 30)
+        h.send("delete", sid=sid)
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+    t.check(not os.path.exists(path) and "prospero/last" not in gitrun(t, env, "branch"),
+            "both gone")
+
+
+@scenario(conf={"_sandbox": {"mode": "off"}}, bound=60)
+def worktree_aside_start(t):
+    """A parent archived with no engine to see it: as one starts, its
+    subagents' clean worktrees go by the archive's rule, their unmerged
+    branches staying, and one with a file not committed is kept. The
+    subagents' of a parent not archived stay. The next start tries none
+    of them again."""
+    env = gitrepo(t)
+    h = t.headless(env=wtkeep(env))
+    try:
+        both = []
+        for i in range(2):
+            own, _, paths = wttwo(t, h)
+            both.append((own, paths))
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+    (own, (clean, dirty)), (_, others) = both
+    with open(os.path.join(dirty, "new.txt"), "w") as f:
+        f.write("work\n")
+    with open(os.path.join(t.state, "sessions", own, "archived"), "w") as f:
+        f.write("1")
+    for start in range(2):
+        h = t.headless(env=wtkeep(env))
+        try:
+            h.call("list")
+            if not start:
+                h.wait(lambda e: wtnews(h, clean) and wtnews(h, dirty), 30)
+            time.sleep(1)
+            news = {e["path"]: (e["did"], e.get("branch") or e.get("why"))
+                    for e in h.all("worktree")}
+        finally:
+            rc = h.close()
+        t.check(rc == 0, f"headless exit {rc}")
+        want = {} if start else {clean: ("removed", "unmerged"), dirty: ("kept", "dirty")}
+        t.check(news == want, f"start {start}: {news}, want {want}")
+        t.check([os.path.isdir(p) for p in (clean, dirty, *others)] == [False] + 3*[True],
+                f"start {start}: which are there")
+
+
 @scenario(bound=60)
 def task_worktree_empty(t):
     """A subagent that commits nothing: its worktree and branch go once it

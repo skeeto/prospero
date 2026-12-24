@@ -1346,7 +1346,8 @@ struct WtJob {
     i32 kind;
     Str path;
     Str sid;
-    Str holds;  // a session whose turns wait for it, if any (wtgate)
+    Str holds;   // a session whose turns wait for it, if any (wtgate)
+    b32 merged;  // WT_REMOVE: only once its branch is merged
 };
 
 // A worktree that a session's record names (wtrecords).
@@ -1479,7 +1480,10 @@ struct Engine {
     Slice<WtJob> wtjobs;  // worktree jobs not yet answered
     i64         wtserial;
     Slice<Str>  wtdue;    // sessions whose worktrees may go now, "" for all
-    Slice<WtSess> wtgone; // worktrees of sessions deleted
+    Slice<WtSess> wtgone; // worktrees of sessions deleted, or due again
+    Slice<WtSess> wtlater;  // those due that must wait (wtkeep)
+    i64         wtlaterat;  // ticks: when they are tried again at the latest,
+    i32         wttries;    // if not 0, and how often that was
     Slice<WtKid> wtkids;  // subagents in worktrees of their own
     Slice<WtEnd> wtends;  // sessions whose own and descendants' worktrees
                           // may go once merged
@@ -3582,6 +3586,8 @@ static void moveheed(Session *, Arena);
 static void wtsweep(Engine *, Arena);
 static void wtrestore(Engine *, Arena, Str sid);
 static WtJob *wtjobfor(Engine *, Str path);
+static WtSess wtkept(Engine *, WtSess *);
+static void wtagain(Engine *);
 static void taskcheck(Session *, Arena, Str why, Str err);
 static b32  taskbudget(Session *, Arena);
 static b32  taskwake(Session *);
@@ -10386,6 +10392,7 @@ static void jobend(Session *s, Arena scratch, Job *j)
     }
     j->procid  = 0;
     j->state   = JOB_DONE;
+    wtagain(s->e);  // those that waited for it
     j->drainat = 0;
     j->ran     = (j->exited ? j->exitat : os_ticks(os)) - j->start;
     jobarm(s);
@@ -24471,6 +24478,9 @@ static void endturn(Session *s, Arena scratch, Str why, Str err)
         // Archived while it worked: its worktree may go now
         s->e->wtdue = push(&s->e->perm, s->e->wtdue, clone(&s->e->perm, s->sid));
     }
+    if (!busy(s)) {
+        wtagain(s->e);  // those that waited for it
+    }
     taskcheck(s, scratch, why, err);
     if (!busy(s) && ((wtkid(s) && !s->intask) || wtkidof(s->e, s->sid))) {
         wtend(s->e, s->sid);  // a subagent's branch may be merged now
@@ -33383,14 +33393,7 @@ static Str deletetree(Engine *e, Arena *a, SessScan *sc, Slice<iz> tree,
     for (iz n = 0; n < tree.len; n++) {
         WtSess *wt = &sc->list[tree[n]].wt;
         if (wt->name.len) {
-            WtSess keep = {};
-            keep.name   = clone(&e->perm, wt->name);
-            keep.main   = clone(&e->perm, wt->main);
-            keep.branch = clone(&e->perm, wt->branch);
-            keep.base   = clone(&e->perm, wt->base);
-            keep.oid    = clone(&e->perm, wt->oid);
-            keep.path   = clone(&e->perm, wt->path);
-            e->wtgone   = push(&e->perm, e->wtgone, keep);  // swept once it goes
+            e->wtgone = push(&e->perm, e->wtgone, wtkept(e, wt));  // swept once it goes
         }
     }
     for (iz n = tree.len-1; n >= 0; n--) {
@@ -36831,7 +36834,9 @@ static void enginethread(void *arg)
         next = mcpnext(e)<next ? mcpnext(e) : next;
         next = (u64)plugnext(e)<(u64)next ? plugnext(e) : next;  // -1 never
         next = farnext(e)<next ? farnext(e) : next;
-        next = e->wtdue.len || e->wtgone.len ? now : next;
+        next = e->wtdue.len && !e->quitting ? now : next;
+        next = e->wtgone.len && (!e->quitting || wtquitting(e)) ? now : next;
+        next = e->wtlaterat && !e->quitting && e->wtlaterat<next ? e->wtlaterat : next;
         next = e->wtends.len && e->wtendsat<next ? (e->wtendsat<now ? now : e->wtendsat) : next;
         next = !e->quitting && e->trashat<next ? e->trashat : next;
         next = relaynext(e, now)<next ? relaynext(e, now) : next;
@@ -36950,9 +36955,15 @@ static void enginethread(void *arg)
             cacheprune(e, t);
             e->trashat = os_ticks(e->os) + TRASH_EVERY*(i64)MS;
         }
+        if (e->wtlaterat && !e->quitting && os_ticks(e->os)>=e->wtlaterat) {
+            i32 tries = e->wttries;
+            wtagain(e);
+            e->wttries = tries + 1;
+        }
         b32 ends = e->wtends.len && os_ticks(e->os)>=e->wtendsat;
-        b32 wtq  = e->quitting && wtquitting(e);  // merged trees still go
-        if ((e->wtdue.len || e->wtgone.len || ends) && (!e->quitting || (ends && wtq))) {
+        b32 wtq  = e->quitting && wtquitting(e);  // merged trees still go, and deleted ones
+        if ((e->wtdue.len || e->wtgone.len || ends) &&
+                (!e->quitting || ((ends || e->wtgone.len) && wtq))) {
             wtsweep(e, newarena(e->scratch));  // worktrees no session needs
         }
 

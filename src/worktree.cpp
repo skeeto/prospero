@@ -37,6 +37,8 @@ enum : i64 {
     WT_REMOVEWAIT = 120*SEC,   // longest git worktree remove
     WT_GITWAIT    = 30*SEC,    // longest of the rest: list, rev-parse, branch
     WT_PENDING    = 64,        // jobs waiting, at most
+    WT_ENDTRIES   = 30,        // times to wait for a session to settle
+    WT_ENDWAIT    = 2*SEC,     // between them
     WT_REQBOX     = 256 << 10, // the worker's mailbox of jobs
     WT_PROCBOX    = 256 << 10, // and of its children's records
     WT_REGION     = 16 << 20,  // a job's arenas, each
@@ -1023,6 +1025,57 @@ static WtJob *wtjobfor(Engine *e, Str path)
     return 0;
 }
 
+// A worktree as a session's record has it, to remove once that is gone.
+static WtSess wtkept(Engine *e, WtSess *wt)
+{
+    WtSess r = {};
+    r.name   = clone(&e->perm, wt->name);
+    r.main   = clone(&e->perm, wt->main);
+    r.branch = clone(&e->perm, wt->branch);
+    r.base   = clone(&e->perm, wt->base);
+    r.oid    = clone(&e->perm, wt->oid);
+    r.path   = clone(&e->perm, wt->path);
+    return r;
+}
+
+// A worktree due that can't go yet: due again once a turn ends or git
+// answers (wtagain), and where a session has to settle, soon.
+static void wtkeep(Engine *e, WtSess *wt, b32 soon)
+{
+    if (soon && e->wttries<WT_ENDTRIES) {
+        e->wtlaterat = os_ticks(e->os) + WT_ENDWAIT;
+    }
+    for (iz i = 0; i < e->wtlater.len; i++) {
+        if (e->wtlater[i].path == wt->path) {
+            return;
+        }
+    }
+    e->wtlater = push(&e->perm, e->wtlater, wtkept(e, wt));
+}
+
+// A worktree isn't kept for later any more: it is gone, or git, asked by
+// the archive rule, settles it.
+static void wtunkeep(Engine *e, Str path)
+{
+    for (iz i = e->wtlater.len-1; i >= 0; i--) {
+        if (e->wtlater[i].path == path) {
+            e->wtlater[i] = e->wtlater[e->wtlater.len-1];
+            e->wtlater.len--;
+        }
+    }
+}
+
+// Worktrees kept for later are due again (wtsweep).
+static void wtagain(Engine *e)
+{
+    for (iz i = 0; i < e->wtlater.len; i++) {
+        e->wtgone = push(&e->perm, e->wtgone, e->wtlater[i]);
+    }
+    e->wtlater.len = 0;
+    e->wtlaterat   = 0;
+    e->wttries     = 0;
+}
+
 // What a job needs: a session's worktree, its branch and where it was
 // cut, and for make, the commit to make it again from.
 struct WtSpec {
@@ -1087,11 +1140,12 @@ static Str wtqueue(Engine *e, Arena scratch, i32 kind, WtSpec *sp)
         return "git is busy: try again";
     }
     WtJob job = {};
-    job.id    = id;
-    job.kind  = kind;
-    job.path  = clone(&e->perm, sp->path);
-    job.sid   = clone(&e->perm, sp->sid);
-    job.holds = sp->holds.len ? clone(&e->perm, sp->holds) : Str{};
+    job.id     = id;
+    job.kind   = kind;
+    job.path   = clone(&e->perm, sp->path);
+    job.sid    = clone(&e->perm, sp->sid);
+    job.holds  = sp->holds.len ? clone(&e->perm, sp->holds) : Str{};
+    job.merged = sp->merged;
     e->wtjobs = push(&e->perm, e->wtjobs, job);
     return {};
 }
@@ -1682,6 +1736,9 @@ static void wtremoved(Engine *e, Arena scratch, Json *answer)
     wtsay(e, scratch, jsonstr(jsonget(answer, "sid")), path, did, why,
           jsonstr(jsonget(answer, "err")), jsonstr(jsonget(answer, "branch")));
     wtforget(e, path);
+    if (did != "kept") {
+        wtunkeep(e, path);
+    }
     Str        mark = did=="kept" ? Str("kept") : gitoid(tip) ? tip : Str("gone");
     Slice<Str> sids = wtrecorders(e, &scratch, path);
     for (iz i = 0; i < sids.len; i++) {
@@ -1722,11 +1779,6 @@ static b32 scankid(ListEntry *en)
     return en->wt.name.len && en->parent.len && !en->wt.src.len;
 }
 
-enum : i32 {
-    WT_ENDTRIES = 30,       // times a merged pass waits for a session to settle
-    WT_ENDWAIT  = 2*SEC,    // between them
-};
-
 // Worktrees no session needs any longer, removed: those of the sessions
 // due (wtdue), or of all sessions ("" in it, as the engine starts), and
 // of those deleted (wtgone). One goes once every session recording it,
@@ -1738,12 +1790,19 @@ enum : i32 {
 // kept (the worktree sidecar) is left alone, unless it is back, made
 // again by hand.
 //
+// One due that can't go yet is kept for later (wtkeep): its session is
+// in a turn or not settled yet, or one above it, which may work in it,
+// is in a turn (but a subagent deleted takes its own along at once); git makes it, or looks at whether it is merged; or
+// too many jobs wait. As the engine stops, only those deleted still go,
+// as no record is left of them for the next to find.
+//
 // Subagents' worktrees, of the sessions in wtends and below them, go
 // once merged: in merged mode, once every session recording or working
 // in one is a finished subagent (idle, its task done), and, should its
 // branch have commits, its parent is idle too, so not while that turn
 // still works in it. One that git found unmerged waits until its base
-// or its branch moves (wtwaits).
+// or its branch moves (wtwaits). One of a session aside goes by the rule
+// above instead, merged or not.
 static void wtsweep(Engine *e, Arena scratch)
 {
     b32 win = HOST_WINDOWS;
@@ -1755,9 +1814,11 @@ static void wtsweep(Engine *e, Arena scratch)
     Slice<WtSess>  cands = {};
     Slice<b32>     named = {};  // by a session due, or deleted
     Slice<iz>      ended = {};  // by a session in wtends: its index, else -1
+    Slice<b32>     aside = {};  // recorded by a session aside
     for (iz k = 0; k < sc.list.len + e->wtgone.len; k++) {
         WtSess *wt   = k<sc.list.len ? &sc.list[k].wt : &e->wtgone[k-sc.list.len];
         b32     gone = k >= sc.list.len;
+        b32     off  = !gone && wt->name.len && scanaside(&sc, k);
         iz      at   = -1;
         for (iz i = 0; wt->name.len && at<0 && i<cands.len; i++) {
             at = (win ? equalfold(cands[i].path, wt->path) : cands[i].path==wt->path) ? i : -1;
@@ -1766,8 +1827,10 @@ static void wtsweep(Engine *e, Arena scratch)
             cands = push(&scratch, cands, *wt);
             named = push(&scratch, named, gone);
             ended = push(&scratch, ended, (iz)-1);
+            aside = push(&scratch, aside, off);
         } else if (at >= 0) {
             named[at] |= gone;
+            aside[at] |= off;
         }
     }
     for (iz d = 0; d < e->wtdue.len; d++) {
@@ -1817,6 +1880,7 @@ static void wtsweep(Engine *e, Arena scratch)
             e->wtkids = push(&e->perm, e->wtkids, k);
         }
     }
+    e->wttries    = e->wtdue.len ? 0 : e->wttries;  // those anew wait as long as any
     e->wtdue.len  = 0;
     e->wtgone.len = 0;
     e->wtends     = {};
@@ -1824,8 +1888,14 @@ static void wtsweep(Engine *e, Arena scratch)
 
     for (iz c = 0; c < cands.len; c++) {
         WtSess *wt = &cands[c];
-        b32     merge = ended[c]>=0 && !named[c];
-        if ((!all && !named[c] && !merge) || wtjobfor(e, wt->path)) {
+        b32     merge = ended[c]>=0 && !aside[c];
+        WtJob  *job   = wtjobfor(e, wt->path);
+        if (!all && !named[c] && !merge) {
+            continue;
+        } else if (job) {
+            if (named[c] && !merge && (job->kind!=WT_REMOVE || job->merged)) {
+                wtkeep(e, wt, 0);
+            }
             continue;
         }
         Arena           t      = scratch;
@@ -1833,6 +1903,7 @@ static void wtsweep(Engine *e, Arena scratch)
         b32             ok     = 1;
         b32             marked = 1;  // every session recording it is
         b32             settle = 0;  // a session to wait for a moment
+        b32             later  = 0;  // a session to wait for
         Str             sid    = {};
         Str             parent = {};
         Slice<Session*> parks  = {};
@@ -1853,7 +1924,21 @@ static void wtsweep(Engine *e, Arena scratch)
                      (!s || !s->wtcheck);
                 settle |= !ok && s && !busy(s) && !en->locked;
             } else {
-                ok = scanaside(&sc, i) && !en->locked && idle;
+                b32 may = scanaside(&sc, i) && !en->locked;
+                ok      = may && idle;
+                later  |= may && !idle && !s->readonly;
+                settle |= may && !idle && !s->readonly && !busy(s);
+                iz up = i;
+                for (i32 n = 0; ok && n<=TASK_DEPTH+8; n++) {
+                    Str      psid = sc.list[up].parent;
+                    iz      *at   = psid.len ? upsert(&sc.bysid, psid, (Arena *)0) : 0;
+                    Session *ps   = psid.len ? findsession(e, psid) : 0;
+                    b32      busyp = ps && busy(ps);
+                    later |= busyp;
+                    ok     = !busyp && !(at && sc.list[*at].locked);
+                    if (!at) break;
+                    up = *at;
+                }
             }
             if (s && ok) {
                 parks = push(&t, parks, s);
@@ -1896,6 +1981,9 @@ static void wtsweep(Engine *e, Arena scratch)
             e->wtends   = push(&e->perm, e->wtends, d);
             e->wtendsat = now + WT_ENDWAIT;  // a title or a notice, settling
         }
+        if (!ok && later) {
+            wtkeep(e, wt, settle);
+        }
         if (!ok || (merge && kept)) {
             continue;
         } else if (!named[c] && !merge && marked && (!there || kept)) {
@@ -1913,7 +2001,12 @@ static void wtsweep(Engine *e, Arena scratch)
         sp.oid    = wt->oid;
         sp.merged = merge;
         sp.holds  = merge && !(tipnow==wt->oid) ? parent : Str{};
-        wtqueue(e, t, WT_REMOVE, &sp);  // if it cannot, the next sweep tries
+        Str err = wtqueue(e, t, WT_REMOVE, &sp);
+        if (!merge && err.len) {
+            wtkeep(e, wt, 0);
+        } else if (!merge) {
+            wtunkeep(e, wt->path);
+        }
     }
 }
 
@@ -2168,6 +2261,7 @@ static void wtdone(Engine *e, Arena scratch, Str answer)
         wtmade(e, scratch, jsonstr(jsonget(d.root, "sid")),
                jsonstr(jsonget(d.root, "path")), ok, jsonstr(jsonget(d.root, "err")));
     }
+    wtagain(e);  // those that waited for git
     Session *h = held.len ? findsession(e, held) : 0;
     if (h && h->state==S_WORKTREE && !wtholding(e, held)) {
         setstate(h, S_IDLE);
@@ -2195,7 +2289,8 @@ static void wtquit(Engine *e)
 
 // The engine stops, and waits a while for removals: subagents' trees
 // whose branches a turn just merged (wtends), as `prospero run` stops
-// right after that turn, and the jobs removing them. A job to make or
+// right after that turn, those of sessions just deleted (wtgone), and
+// the jobs removing them. A job to make or
 // check a worktree, which a hook may slow, stops it all at once
 // (wtquit). Whether to wait for git still.
 static b32 wtquitting(Engine *e)
@@ -2208,5 +2303,5 @@ static b32 wtquitting(Engine *e)
             stopped = 1;
         }
     }
-    return !stopped && (e->wtjobs.len || e->wtends.len);
+    return !stopped && (e->wtjobs.len || e->wtends.len || e->wtgone.len);
 }
