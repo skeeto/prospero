@@ -4,8 +4,9 @@
 // place of its code, once its fence is closed
 //
 // Here a diagram is a chart without data: its node in the memo holds it
-// parsed in place of a spec, and its scene, menu, buttons and note are a
-// chart's, in words of its own.
+// parsed in place of a spec, or the spec that its parser wrote where it is
+// a chart (a pie), and its scene, menu, buttons and note are a chart's, in
+// words of its own.
 //
 // Layout asks for a chart block's box through Measure.chart
 // (chartboxhook) as it lays a text out: the chart's size at the
@@ -186,14 +187,23 @@ static f32 chartzoom(Gui *g)
     return g->scale * g->zoom;
 }
 
-// A block's node parsed, and a chart prepared if its data is inline.
+// A block's node parsed, and a chart prepared if its data is inline. A
+// diagram may be a chart: a pie, say, whose parser writes its spec.
 static void chartparsed(Gui *g, ViewCache *c, ChartMemo *n, DocBlock *b)
 {
-    Arena s = chartscratch(g);
-    if (b->chart == CHL_MERMAID) {
+    Arena s    = chartscratch(g);
+    Str   spec = b->code;
+    i32   lang = b->chart;
+    if (lang == CHL_MERMAID) {
         n->diagram = diagramparse(&c->arena, s, b->code, &n->why);
-    } else {
-        n->spec = chartparse(&c->arena, s, b->code, b->chart, &n->why);
+        if (n->diagram && n->diagram->spec.len) {
+            spec       = n->diagram->spec;
+            lang       = CHL_VEGALITE;
+            n->diagram = 0;
+        }
+    }
+    if (lang != CHL_MERMAID) {
+        n->spec = chartparse(&c->arena, s, spec, lang, &n->why);
         if (n->spec && !charturl(n->spec).url.len) {
             n->prep  = chartprepare(&c->arena, s, n->spec, 0, &n->why);
             n->tried = 1;
@@ -206,8 +216,9 @@ static void chartparsed(Gui *g, ViewCache *c, ChartMemo *n, DocBlock *b)
 }
 
 // A node's scene at a width, made if not kept. One that is the same at
-// any greater width is made once for them all. A diagram's may be for a
-// height too, or for no width in particular (diagramscene).
+// any greater width is made once for them all. It may be for a height too
+// (as chartscene and diagramscene have it), and a diagram's for no width in
+// particular.
 static ChartScene *chartfit(Gui *g, ViewCache *c, ChartMemo *n, f32 width, f32 height)
 {
     f32 unit = chartzoom(g);
@@ -226,7 +237,7 @@ static ChartScene *chartfit(Gui *g, ViewCache *c, ChartMemo *n, f32 width, f32 h
     n->nextfit = (n->nextfit + 1) % CHART_FITS;
     ChartMeasure m = chartmeasure(g);
     f->scene = n->diagram ? diagramscene(&c->arena, chartscratch(g), n->diagram, width, unit, &m, height)
-                          : chartscene(&c->arena, chartscratch(g), n->prep, width, unit, &m);
+                          : chartscene(&c->arena, chartscratch(g), n->prep, width, unit, &m, height);
     f->made   = 1;
     f->width  = width;
     f->height = height;
@@ -813,6 +824,28 @@ static void charttipnow(Gui *g, Arena *a, Str tip)
     }
 }
 
+// The mark of a scene drawn from p0, the last item, that the mouse is over:
+// outlined, with its readout. Whether there is one.
+static b32 charthover(Gui *g, Arena *a, ImDrawList *dl, ChartScene *s, ImVec2 p0, f32 alpha)
+{
+    if (!ImGui::IsItemHovered() || ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+        return 0;
+    }
+    ImVec2 mp  = ImGui::GetIO().MousePos;
+    iz     hit = chartpick(s, mp.x-p0.x, mp.y-p0.y, chartzoom(g));
+    if (hit < 0) {
+        return 0;
+    }
+    ChartHit *h = s->hits + hit;
+    dl->PushClipRect(p0, chartclip(v2(p0.x + s->w, p0.y + s->h), chartfb()), true);
+    chartoutline(g, dl, s, h, p0, alpha);
+    dl->PopClipRect();
+    if (h->tip.len) {
+        charttipnow(g, a, h->tip);
+    }
+    return 1;
+}
+
 // A chart's title, for the checklist's names: its spec's first line,
 // else its accessible name. Likewise a diagram's.
 static Str chartname(ChartMemo *sn, ChartScene *s)
@@ -887,6 +920,28 @@ static ImVec2 charthitat(ChartHit *h)
     return v2(h->x0, h->y0);
 }
 
+// Where the first marks of a scene drawn from p0 are, for the checklist:
+// by prefix and a number.
+static void chartmarksat(Gui *g, Arena *a, Str prefix, ChartScene *s, ImVec2 p0)
+{
+    for (iz i = 0; i<s->nhits && i<4; i++) {
+        Buf n(a, prefix.len + 24);
+        print(&n, prefix);
+        putbyte(&n, ' ');
+        print(&n, (i64)i);
+        ImVec2 c = charthitat(s->hits + i);
+        c = v2(p0.x + c.x, p0.y + c.y);
+        namedrect(g, finish(&n), v2(c.x-1, c.y-1), v2(c.x+1, c.y+1));
+    }
+}
+
+// A diagram's accessible name, or that of one that is a chart. Empty if it
+// isn't drawn.
+static Str diagramname(ChartMemo *n)
+{
+    return n->diagram ? n->diagram->name : n->prep ? n->spec->description : Str{};
+}
+
 static void diagramclose(Gui *g)
 {
     ChartView *v   = &g->chart.view;
@@ -924,8 +979,9 @@ static void diagramopen(Gui *g, DocBlock *b)
 }
 
 // The Diagram window: a diagram laid out as its source has it, for no
-// width in particular, at its own size or made smaller to fit. The
-// window's own X closes it, as Esc does.
+// width in particular, at its own size or made smaller to fit, or one that
+// is a chart as wide as the window. The window's own X closes it, as Esc
+// does.
 static void drawdiagram(Gui *g)
 {
     Arena     *a = &g->frame;
@@ -936,14 +992,17 @@ static void drawdiagram(Gui *g)
     g->rects[RECT_DIAGRAMCLOSE] = titleclose();
 
     ChartMemo *n = chartmemo(v->c, chartkey(&v->b));
-    if (!n->diagram && !n->why.len) {
+    if (!n->diagram && !n->prep && !n->why.len) {
         chartparsed(g, v->c, n, &v->b);
     }
-    Str name = n->diagram ? clone(a, n->diagram->name) : Str("No diagram");
-    checkbox("Fit", &v->fit);
-    itemnamed(g, "diagram fit");
-    itemtip("Make it smaller, if it is larger, to fit the window");
-    ImGui::SameLine();
+    Str name = clone(a, diagramname(n));
+    name = name.len ? name : Str("No diagram");
+    if (!n->prep) {
+        checkbox("Fit", &v->fit);
+        itemnamed(g, "diagram fit");
+        itemtip("Make it smaller, if it is larger, to fit the window");
+        ImGui::SameLine();
+    }
     textfit(*a, name, ImGui::GetContentRegionAvail().x, ImGui::GetColorU32(ImGuiCol_TextDisabled));
 
     if (!v->frame) {  // from its start, wherever the last one was
@@ -953,8 +1012,9 @@ static void drawdiagram(Gui *g)
                       ImGuiWindowFlags_HorizontalScrollbar);
     ImVec2      room = ImGui::GetContentRegionAvail();
     ChartScene *s    = 0;
-    if (n->diagram) {
-        s = chartfit(g, v->c, n, v->fit ? room.x : 0, v->fit ? dgmax(room.y, 1) : 0);
+    if (n->diagram || n->prep) {
+        b32 fit = v->fit || n->prep;
+        s = chartfit(g, v->c, n, fit ? room.x : 0, fit ? dgmax(room.y, 1) : 0);
     }
     if (g->drive) {  // where a click scrolls to its right end
         ImRect bar = ImGui::GetWindowScrollbarRect(ImGui::GetCurrentWindow(), ImGuiAxis_X);
@@ -964,10 +1024,15 @@ static void drawdiagram(Gui *g)
         f32    fb = chartfb();
         ImVec2 p0 = ImGui::GetCursorScreenPos();
         ImGui::InvisibleButton("##image", v2(s->w, s->h));
-        drawscene(g, *a, ImGui::GetWindowDrawList(), s, v2(chartsnap(p0.x, fb), chartsnap(p0.y, fb)), fb, 1);
+        p0 = v2(chartsnap(p0.x, fb), chartsnap(p0.y, fb));
+        drawscene(g, *a, ImGui::GetWindowDrawList(), s, p0, fb, 1);
         axrole(g, AX_IMAGE);
         axname(g, name);
         itemnamed(g, "diagram");
+        if (g->drive) {
+            chartmarksat(g, a, "diagrammark", s, p0);
+        }
+        charthover(g, a, ImGui::GetWindowDrawList(), s, p0, 1);
         if (uirclicked(g)) {
             ImGui::OpenPopup("##diagrammenu");
         }
@@ -1125,16 +1190,7 @@ static void drawchart(Gui *g, Arena scratch, ImDrawList *dl, ImDrawListSplitter 
     chartseen(g, title, sh.kind, &sh, v, msg, pl->block, sh.w, sh.h, found);
     if (g->drive && sh.scene) {
         namedrect(g, concat(&a, "chart ", title), p0, p1);
-        for (iz i = 0; i < sh.scene->nhits && i < 4; i++) {
-            Buf n(&a, 80);
-            print(&n, "chartmark ");
-            print(&n, title);
-            putbyte(&n, ' ');
-            print(&n, (i64)i);
-            ImVec2 c = charthitat(sh.scene->hits + i);
-            c = v2(p0.x + c.x, p0.y + c.y);
-            namedrect(g, finish(&n), v2(c.x-1, c.y-1), v2(c.x+1, c.y+1));
-        }
+        chartmarksat(g, &a, concat(&a, "chartmark ", title), sh.scene, p0);
     }
     if (still) {
         return;
@@ -1154,21 +1210,8 @@ static void drawchart(Gui *g, Arena scratch, ImDrawList *dl, ImDrawListSplitter 
     if (diagram && ImGui::IsItemHovered()) {
         ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
     }
-    if (diagram) {
+    if (!(sh.scene && charthover(g, &a, dl, sh.scene, p0, alpha)) && diagram) {
         itemtip("Open it larger");
-    }
-    if (sh.scene && ImGui::IsItemHovered() && !ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
-        ImVec2 mp  = ImGui::GetIO().MousePos;
-        iz     hit = chartpick(sh.scene, mp.x-p0.x, mp.y-p0.y, chartzoom(g));
-        if (hit >= 0) {
-            ChartHit *h = sh.scene->hits + hit;
-            dl->PushClipRect(p0, chartclip(p1, fb), true);
-            chartoutline(g, dl, sh.scene, h, p0, alpha);
-            dl->PopClipRect();
-            if (h->tip.len) {
-                charttipnow(g, &a, h->tip);
-            }
-        }
     }
     if (uirclicked(g)) {
         ImGui::OpenPopup("##chartmenu");

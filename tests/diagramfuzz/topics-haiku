@@ -1,0 +1,52 @@
+mindmap
+  root((Operating Systems))
+    Foundations
+      What an OS does
+      Kernel vs user mode
+      System calls
+      Interrupts and traps
+    Processes and threads
+      Process model and PCB
+      Context switching
+      Threads and concurrency
+      Scheduling
+        FCFS and SJF
+        Round robin
+        Multilevel feedback queue
+        CFS and priorities
+    Synchronization
+      Race conditions
+      Mutexes and semaphores
+      Monitors and condition variables
+      Deadlock
+        Coffman conditions
+        Avoidance with banker's algorithm
+        Detection and recovery
+    Memory management
+      Address spaces
+      Paging and page tables
+      TLB
+      Segmentation
+      Virtual memory
+        Demand paging
+        Page replacement
+        Thrashing
+      Allocators
+    Storage and files
+      File system interface
+      Inodes and directories
+      Journaling
+      Disk scheduling
+      Caching and buffers
+    I/O and devices
+      Polling vs interrupts
+      DMA
+      Device drivers
+    Protection and security
+      Access control
+      Isolation and sandboxing
+      Privilege separation
+    Distributed systems
+      RPC
+      Consistency basics
+      Failure handling

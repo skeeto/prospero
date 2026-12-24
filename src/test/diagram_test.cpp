@@ -134,11 +134,103 @@ static void dgshowboxes(Buf *b, Diagram *d)
     }
 }
 
+// A mindmap as text: a line to a topic, two blanks deeper than the one it
+// is under, in the brackets of its shape.
+static void dgshowmind(Buf *b, Diagram *d)
+{
+    static Str const brackets[] = {"[", "]", "(", ")", "([", "])", "((", "))", "{{", "}}", "", ""};
+    for (i32 i = 0; i < d->nmind; i++) {
+        MindNode *n = d->mind + i;
+        i32       k = n->shape==BXS_RECT ? 0 : n->shape==BXS_ROUND ? 1 : n->shape==BXS_STADIUM ? 2 :
+                      n->shape==BXS_CIRCLE ? 3 : n->shape==BXS_HEXAGON ? 4 : 5;
+        for (i32 j = 0; j < n->depth; j++) {
+            print(b, "  ");
+        }
+        print(b, brackets[2*k]);
+        for (iz j = 0; j < n->label.len; j++) {
+            print(b, n->label[j]=='\n' ? Str("|") : span(n->label.data+j, n->label.data+j+1));
+        }
+        print(b, brackets[2*k+1]);
+        putbyte(b, '\n');
+    }
+}
+
+static void dgshowtime(Buf *b, i64 ms)
+{
+    Str fmt = ms%GT_DAY==0 ? Str(" %Y-%m-%d") : ms%60000==0 ? Str(" %Y-%m-%dT%H:%M") :
+              ms%1000==0 ? Str(" %Y-%m-%dT%H:%M:%S") : Str(" %Y-%m-%dT%H:%M:%S.%L");
+    chartfmttime(b, fmt, (f64)ms);
+}
+
+// A pie or a Gantt chart as text, from its spec: a line to a slice (its
+// name, its value and its share), or to a task (its name, its section, when
+// it begins and ends, its state, "stone" or "vert") and to days off; before
+// those the formats of the axis and the readouts, if they have one. A name's
+// characters that draw nothing are each a ~ and which they are.
+static void dgshowplot(Buf *b, Arena scratch, Str spec)
+{
+    Json *j    = jsonparse(&scratch, spec).root;
+    Json *rows = jsonget(jsonget(j, "data"), "values");
+    Json *layer = jsonget(j, "layer")->child;
+    Json *x     = jsonget(jsonget(layer, "encoding"), "x");
+    Str   fmts[2] = {jsonstr(jsonget(jsonget(x, "axis"), "format")), jsonstr(jsonget(x, "format"))};
+    for (i32 i = 0; i < 2; i++) {
+        if (fmts[i].len) {
+            print(b, i ? Str("readout") : Str("axis"));
+            dgshowtext(b, fmts[i]);
+            putbyte(b, '\n');
+        }
+    }
+    for (Json *r = rows->child; r; r = r->next) {
+        b32 task = jsonget(r, "Task")->type != JSON_MISSING;
+        Str name = jsonstr(jsonget(r, task ? Str("Task") : Str("Slice")));
+        Buf t(&scratch, 2*name.len + 1);
+        for (iz i = 0; i < name.len;) {
+            iz  at = i;
+            i32 cp = utf8decode(name, &i);
+            b32 none = cp>=0x2060 && cp<=0x2064;
+            print(&t, none ? Str("~") : span(name.data+at, name.data+i));
+            if (none) {
+                print(&t, (i64)cp - 0x2060);
+            }
+        }
+        print(b, task ? Str("task") : Str("slice"));
+        dgshowtext(b, finish(&t));
+        if (!task) {
+            putbyte(b, ' ');
+            printjsonnum(b, chartf64(jsonget(r, "Value"), -1));
+            putbyte(b, ' ');
+            print(b, jsonstr(jsonget(r, "Share")));
+            putbyte(b, '\n');
+            continue;
+        }
+        i64 how = jsonint(jsonget(r, "how"), 0);
+        Str in  = jsonstr(jsonget(r, "Section"));
+        if (in.data) {
+            print(b, " in");
+            dgshowtext(b, in);
+        }
+        dgshowtime(b, jsonint(jsonget(r, "Start"), 0));
+        if (!(how & GTK_STONE)) {
+            dgshowtime(b, jsonint(jsonget(r, "End"), 0));
+        }
+        print(b, jsonstr(jsonget(r, "State")).len ? Str(" ") : Str(""));
+        print(b, jsonstr(jsonget(r, "State")));
+        print(b, how&GTK_VERT ? Str(" vert\n") : how&GTK_STONE ? Str(" stone\n") : Str("\n"));
+    }
+    for (Json *r = jsonget(jsonget(layer, "data"), "values")->child; r; r = r->next) {
+        print(b, "off");
+        dgshowtime(b, jsonint(jsonget(r, "from"), 0));
+        dgshowtime(b, jsonint(jsonget(r, "to"), 0));
+        putbyte(b, '\n');
+    }
+}
+
 // A diagram as text: its title, a line to a participant ("part" or
 // "actor", its label), a box (its first and last participants, title,
 // color) and an event; a message as "0 --> 1", its heads < > ( ) x, then
 // + or -, its number, new, and x for each end destroyed. Lines of a
-// label part at |. Or as dgshowboxes has it.
+// label part at |. Or as dgshowboxes, dgshowmind or dgshowplot has it.
 static Str dgshow(Arena *a, Diagram *d)
 {
     static Str const blocks[] = {"rect", "loop", "alt", "opt", "par", "critical", "break"};
@@ -153,6 +245,11 @@ static Str dgshow(Arena *a, Diagram *d)
     }
     if (d->nnodes) {
         dgshowboxes(&b, d);
+    }
+    dgshowmind(&b, d);
+    if (d->spec.len) {
+        Arena s = carve(a, 1<<20);
+        dgshowplot(&b, s, d->spec);
     }
     for (i32 i = 0; i < d->nparts; i++) {
         print(&b, d->parts[i].actor ? Str("actor") : Str("part"));
@@ -263,7 +360,7 @@ static Str dgscenestr(Arena *a, Str src, f32 width, f32 unit = 1)
     Diagram     *d   = diagramparse(a, s, src, &why);
     ChartScene   r   = {};
     r.why = why;
-    r = d ? diagramscene(a, s, d, width, unit, &m) : r;
+    r = !d ? r : d->spec.len ? dgplotscene(a, s, d, width, unit, &m) : diagramscene(a, s, d, width, unit, &m);
     Buf b(a, 1<<12);
     printscene(&b, &r);
     return finish(&b);
@@ -721,9 +818,6 @@ static void test_diagramparse(Test *t)
         {"why empty", "", "why: nothing to draw"},
         {"why blank", "\n %% only a comment\n", "why: nothing to draw"},
         {"why no one", SEQ "title x\nloop y\nend", "why: nothing to draw"},
-        {"why later", "gantt\nA :1d", "why: gantt isn't drawn here yet"},
-        {"why pie", "pie title Pets", "why: pie isn't drawn here yet"},
-        {"why mindmap", "mindmap\nroot", "why: mindmap isn't drawn here yet"},
         {"why never", "gitGraph:\ncommit", "why: gitGraph isn't drawn here"},
         {"why any case", "GITGRAPH LR:", "why: gitGraph isn't drawn here"},
         {"why unknown", "sequence\nA->>B: x", "why: no kind of diagram is called sequence"},
@@ -1263,7 +1357,7 @@ static void test_diagramscene(Test *t)
            "seg 44,66 120,66 w1.2 dim\n"
            "text 85,58 \"x\" small center middle text\n");
     a = t->perm;
-    expect(t, "diagram scene kinds", dgscenestr(&a, "gantt\n", 400), "not drawn: gantt isn't drawn here yet\n");
+    expect(t, "diagram scene kinds", dgscenestr(&a, "gantt\n", 400), "not drawn: nothing to draw\n");
 }
 
 // Where a sequence's lifelines and bars are, in units, and its size: "x 0
@@ -1722,7 +1816,7 @@ static b32 dgrules(Test *t, i32 kind, u64 seed)
     static f32 const widths[] = {140, 420, 700, 0};
     static Str const names[]  = {
         "diagram random ", "flowchart random ", "states random ", "classes random ",
-        "entities random ",
+        "entities random ", "mindmap random ",
     };
     b32          flow = kind != DGC_SEQUENCE;
     Arena        a   = t->perm;
@@ -1741,7 +1835,8 @@ static b32 dgrules(Test *t, i32 kind, u64 seed)
         } else if (!bad.len && i==3 && !r.any) {
             bad = "not all the room it wants";
         }
-        bad = bad.len ? bad : flow ? dgcboxes(p, d, &m, widths[i]) :
+        bad = bad.len ? bad : d->nmind ? dgcmindmap(p, d, &m, widths[i]) :
+              flow ? dgcboxes(p, d, &m, widths[i]) :
               dgcblocks(p, d, &m, i==3 ? (f32)DG_WRAPMAX : widths[i]/3);
         if (!bad.len && r.any && widths[i]>0) {
             ChartScene more = diagramscene(&p, s, d, widths[i] + 90, 1, &m);
@@ -1778,12 +1873,59 @@ static b32 dgrules(Test *t, i32 kind, u64 seed)
     return ok;
 }
 
+// What must hold of random pie's or Gantt chart's scenes, as wide as a
+// column, narrow, and in a window: a mark for each slice that is anything,
+// or for each task, every one of those by its name; and that all there is
+// in it, no text over another.
+static b32 dgplotrules(Test *t, i32 kind, u64 seed)
+{
+    static struct { f32 width, height; } const rooms[] = {{700, 0}, {380, 0}, {240, 0}, {1300, 900}};
+    Arena    a   = t->perm;
+    Arena    s   = carve(&a, 1<<22);
+    Str      src = dgcsource(&a, kind, seed);
+    Str      why = {};
+    Diagram *d   = diagramparse(&a, s, src, &why);
+    b32      ok  = expect(t, "plot random parses", why, "");
+    for (i32 i = 0; ok && i<2*countof(rooms); i++) {
+        ChartMeasure m = chartfixed();
+        for (i32 k = 0; k<countof(m.lineh) && i&1; k++) {
+            m.lineh[k] = m.lineh[k]>12 ? 22 : 20;
+        }
+        m.width = i&1 ? dghinted : m.width;
+        Arena      p   = a;
+        ChartScene r   = dgplotscene(&p, s, d, rooms[i/2].width, 1, &m, rooms[i/2].height);
+        Str        bad = r.why.len ? r.why : dgcplot(&p, &r, &m, rooms[i/2].width);
+        i64        n   = 0;  // of slices, or tasks
+        Json      *row = jsonget(jsonget(jsonparse(&p, d->spec).root, "data"), "values")->child;
+        for (; row; row = row->next) {
+            i64 how = jsonint(jsonget(row, "how"), 0);
+            n += kind==DGC_PIE ? chartf64(jsonget(row, "Value"), 0)>0 : 1 + (how&GTK_VERT ? 1 : 0);
+        }
+        bad = !bad.len && n!=r.nhits ? Str("not a mark for each") : bad;
+        Buf name(&p, 64);
+        print(&name, kind==DGC_PIE ? Str("pie random ") : Str("gantt random "));
+        print(&name, (i64)seed);
+        print(&name, " in ");
+        print(&name, (i64)i);
+        ok = expect(t, finish(&name), bad, "");
+    }
+    if (!ok) {
+        printstr(stderr, src);
+    }
+    return ok;
+}
+
 static void test_diagramrules(Test *t)
 {
     // Fewer of those of boxes, whose layouts are slow in a Debug build
-    static i32 const howmany[DGC_KINDS] = {1000, 150, 50, 50, 50};
+    static i32 const howmany[DGC_KINDS] = {1000, 150, 50, 50, 50, 300, 200, 200};
     for (i32 kind = 0; kind < DGC_KINDS; kind++) {
-        for (u64 seed = 0; seed<(u64)howmany[kind] && dgrules(t, kind, seed); seed++) {}
+        b32 plot = kind==DGC_PIE || kind==DGC_GANTT;
+        for (u64 seed = 0; seed < (u64)howmany[kind]; seed++) {
+            if (!(plot ? dgplotrules(t, kind, seed) : dgrules(t, kind, seed))) {
+                break;
+            }
+        }
     }
 
     // Text that would be too small to read isn't drawn

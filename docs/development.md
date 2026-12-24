@@ -399,18 +399,18 @@ A crash too big for the fuzzer's 64 KiB inputs is triaged with
 `prospero --pdf`.
 
 Charts (`src/chart.cpp`) are fuzzed likewise as `FUZZ_CHART`: an input
-is a spec, a NUL byte, a byte that picks the data file's format (its
-low two bits: CSV, TSV, JSON, or as the spec says) and a width, then
-the bytes of its data file. Seeds are in `tests/chartfuzz/`, from the
-unit tests' specs, with a dictionary, `tests/chartfuzz.dict`.
-Each input is parsed, loaded, prepared and laid out at three widths,
-twice and then in a small scratch arena, and checked: reasons short and
-perm as it was on failure, at most 10,000 marks, every coordinate
-finite and inside the chart, text valid UTF-8, hits and picks in range,
-the same scene each time, and "too much data" rather than a trap. Run
-its campaigns on Linux (the Ubuntu VM) under `nice -n 19`, in a folder
-that outlives a reboot; a crashing target can stall macOS with crash
-reports. On a Mac, replay single inputs with a build without AFL++
+is a spec, a NUL byte, a byte that picks the data file's format (its low
+two bits: CSV, TSV, JSON, or as the spec says) and a width, then the
+bytes of its data file. Seeds are in `tests/chartfuzz/`, from the unit
+tests' specs, with a dictionary, `tests/chartfuzz.dict`. Each input is
+parsed, loaded, prepared and laid out at three widths and once for a
+window of its own, twice and then in a small scratch arena, and checked:
+reasons short and perm as it was on failure, at most 10,000 marks, every
+coordinate finite and inside the chart, text valid UTF-8, hits and picks
+in range, the same scene each time, and "too much data" rather than a
+trap. Run its campaigns on Linux (the Ubuntu VM) under `nice -n 19`, in
+a folder that outlives a reboot; a crashing target can stall macOS with
+crash reports. On a Mac, replay single inputs with a build without AFL++
 (`clang++` in place of `afl-clang-fast++`, the same flags), each on
 standard input.
 
@@ -424,18 +424,19 @@ standard input.
 
 Diagrams (`src/diagram.cpp`, and `src/graph.cpp`, which places boxes and
 links) are fuzzed as `FUZZ_DIAGRAM`: an input is Mermaid source. Seeds
-are in `tests/diagramfuzz/`, thirty of them diagrams that models wrote,
-with a dictionary, `tests/diagramfuzz.dict`. Each is parsed and laid out
-as a chart's spec is, at three widths and once to fit a height too, and
-its scene checked as a chart's is. A small scene must also pass
+are in `tests/diagramfuzz/`, 39 of them diagrams that models wrote, with
+a dictionary, `tests/diagramfuzz.dict`. Each is parsed and laid out as a
+chart's spec is, at three widths and once to fit a height too, and its
+scene checked as a chart's is; the spec that a pie's or a Gantt chart's
+parser writes is run whole as a chart's. Any other small scene must pass
 `src/test/diagramcheck.cpp`, as the unit tests' random diagrams do:
 nothing outside it, no two texts overlapping, no line through a text; in
 a sequence no message's text wider than its line, and no block's side
-against a lifeline or a bar; and the layout of any other
-`src/test/graphcheck.cpp`, as random graphs do: no two boxes
-overlapping, each group around what is in it, and no link over a box or
-a group it doesn't join, or over another's label. Run its campaigns as
-the charts' are.
+against a lifeline or a bar; in a mindmap no topic over another or under
+a link; and the layout of any other `src/test/graphcheck.cpp`, as random
+graphs do: no two boxes overlapping, each group around what is in it,
+and no link over a box or a group it doesn't join, or over another's
+label. Run its campaigns as the charts' are.
 
     $ afl-clang-fast++ -std=c++20 -fno-exceptions -fno-rtti -g3 \
           -fsanitize=address,undefined -fsanitize-trap=undefined \

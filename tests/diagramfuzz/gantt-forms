@@ -1,0 +1,26 @@
+gantt
+    title Forms: of tasks
+    accDescr {
+      over two
+      lines
+    }
+    dateFormat YYYY-MM-DD
+    axisFormat %b %-d, week %V
+    excludes weekends, monday 2026-01-14
+    includes 2026-01-17
+    weekend friday
+    todayMarker off
+    tickInterval 1week
+    First :a, 2026-01-05, 3d
+    section One
+    Second, with a comma :done, crit, b, after a, 2w
+    Third :5d
+    section Two &amp; a half
+    Until others :active, until b c
+    Fixed :c, 2026-01-20, 2026-02-01
+    section One
+    A stone :milestone, m, after b c, 0d
+    A line :vert, crit, 2026-01-30, 1d
+    click a href "https://example.com/"
+    %% the last one
+    First :1M

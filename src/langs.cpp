@@ -373,8 +373,8 @@ static HlAfter mermaidkinds[] = {
     {"erdiagram",          "class classdef direction style title"},
     {"eventmodeling",      ""},
     {"flowchart",          "class classdef click direction end linkstyle style subgraph"},
-    {"gantt",              "axisformat click dateformat excludes includes section tickinterval "
-                           "title todaymarker weekday weekend"},
+    {"gantt",              "axisformat click dateformat excludes includes inclusiveenddates "
+                           "section tickinterval title todaymarker topaxis weekday weekend"},
     {"gitgraph",           "branch checkout cherry-pick commit merge switch"},
     {"graph",              "class classdef click direction end linkstyle style subgraph"},
     {"info",               ""},
@@ -383,7 +383,7 @@ static HlAfter mermaidkinds[] = {
     {"kanban",             ""},
     {"mindmap",            ""},
     {"packet",             "title"},
-    {"pie",                "title"},
+    {"pie",                "showdata title"},
     {"quadrantchart",      "class classdef quadrant-1 quadrant-2 quadrant-3 quadrant-4 title "
                            "x-axis y-axis"},
     {"radar",              "axis curve graticule max min showlegend ticks title"},

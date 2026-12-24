@@ -509,7 +509,7 @@ the chart drawn again if it changed, so a CSV the agent rewrites shows
 anew.
 
 A code block marked `mermaid` shows as the diagram it describes, drawn
-here in the theme's colors. So far that means five kinds:
+here in the theme's colors. That means eight kinds:
 
 - Flowcharts (`flowchart` or `graph`): boxes of every shape in brackets
   and the usual ones by name, subgraphs, each running its own way if it
@@ -527,19 +527,29 @@ here in the theme's colors. So far that means five kinds:
 - Entity relationship diagrams (`erDiagram`): entities, their attributes
   with types, keys and comments, and how many of each a relation joins,
   in signs or in words.
+- Gantt charts (`gantt`): tasks in rows, each section in a color, at
+  dates, clock times, after others or until them. Those done are paler,
+  critical ones outlined, milestones dots, a `vert` is a line through all,
+  and days off (`excludes`) are shaded and make a task longer.
+- Pies (`pie`): each slice's share beside it and, with `showData`, its
+  value in the legend.
+- Mindmaps (`mindmap`): topics from left to right, each branch in a color
+  of its own.
 
 A diagram wider than the column is laid out again to fit: with its text
-wrapped sooner and, but for a sequence, in more rows or turned to run
-down the page. One that still doesn't fit is drawn smaller. Click one, or
-right-click it for Open larger, and the Diagram window shows it as its
-source has it and at full size, or, with Fit, no larger than the window
-has room for; Esc closes it. A box's color in the source keeps its hue,
-made to suit the theme; the colors of text and of links (`linkStyle`),
-fonts, themes, icons and `click` are left out. Copy, Source and Diagram
-(or Show diagram) work as a chart's do. Any other kind shows its code
-under a dim line saying so, "Diagram not drawn: gitGraph isn't drawn
-here", and source that can't be read says where, "Diagram not drawn:
-line 4: can't read ...".
+wrapped sooner and, but for a sequence or a mindmap, in more rows or
+turned to run down the page. One that still doesn't fit is drawn
+smaller. Click one, or right-click it for Open larger, and the Diagram
+window shows it as its source has it and at full size, or, with Fit, no
+larger than the window has room for; Esc closes it. A pie or a Gantt
+chart is a chart: it takes the width there is, in the window too, and
+says what a slice or a task is when you point at it. A box's color in
+the source keeps its hue, made to suit the theme; the colors of text
+and of links (`linkStyle`), fonts, themes, icons and `click` are left
+out. Copy, Source and Diagram (or Show diagram) work as a chart's do.
+Any other kind shows its code under a dim line saying so, "Diagram not
+drawn: gitGraph isn't drawn here", and source that can't be read says
+where, "Diagram not drawn: line 4: can't read ...".
 
 Math written as TeX draws as a typeset formula, as KaTeX draws it and
 in its fonts: inline between `$` and `$`, or `\(` and `\)`, and on

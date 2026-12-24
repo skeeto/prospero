@@ -1,0 +1,59 @@
+mindmap
+  root((Operating Systems))
+    Processes and Threads
+      Process states
+      PCB and context switch
+      Threads
+        User vs kernel
+        Thread pools
+      IPC
+        Pipes
+        Shared memory
+        Message queues
+        Signals
+    CPU Scheduling
+      FCFS and SJF
+      Round robin
+      Priority
+      Multilevel feedback queue
+      Real-time
+    Synchronization
+      Race conditions
+      Mutexes and spinlocks
+      Semaphores
+      Condition variables
+      Classic problems
+        Producer-consumer
+        Readers-writers
+        Dining philosophers
+    Deadlock
+      Four conditions
+      Prevention
+      Avoidance
+        Banker's algorithm
+      Detection and recovery
+    Memory Management
+      Paging
+      Segmentation
+      TLB
+      Virtual memory
+        Demand paging
+        Page replacement
+        Thrashing
+    File Systems
+      Inodes and directories
+      Allocation methods
+      Journaling
+      Free space
+    I/O and Storage
+      Interrupts and DMA
+      Device drivers
+      Disk scheduling
+      RAID
+    Protection and Security
+      User and kernel mode
+      System calls
+      Access control
+    Virtualization
+      Hypervisors
+      Containers

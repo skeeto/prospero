@@ -1,6 +1,5 @@
 # AFL++ dictionary for diagrams (main_fuzz.cpp, -DFUZZ_DIAGRAM):
-# Mermaid's sequence, state, class and entity relationship diagrams and
-# flowcharts, and what its other kinds start with.
+# the kinds of Mermaid's that are drawn, and what its others start with.
 
 # Around a diagram
 front="---\x0a"
@@ -217,3 +216,38 @@ erwords=" one or more to zero or one "
 erwordsdots=" many(0) optionally to 1+ "
 errow="int a PK, FK \"text\"\x0a"
 ertype="decimal(10,2) a\x0a"
+
+# Gantt charts
+ganttformat="dateFormat YYYY-MM-DD\x0a"
+ganttclock="dateFormat HH:mm\x0a"
+ganttnames="dateFormat D MMM YYYY\x0a"
+ganttaxis="axisFormat %m/%d\x0a"
+ganttsection="section a\x0a"
+gantttask="a :a, 2026-01-05, 3d\x0a"
+ganttnext="a :3d\x0a"
+ganttafter="after a b, "
+ganttuntil="until a"
+gantttags="done, crit, "
+ganttstone="milestone, "
+ganttvert="vert, "
+ganttdate="2026-01-05"
+gantttime="09:30"
+ganttmonth="1M"
+ganttexcludes="excludes weekends, monday\x0a"
+ganttincludes="includes 2026-01-10\x0a"
+ganttweekend="weekend friday\x0a"
+ganttwhole="inclusiveEndDates\x0a"
+
+# Pies
+pieslice="\"a\" : 1\x0a"
+piedata=" showData"
+
+# Mindmaps
+mindcircle="a((b))"
+mindcloud=")a("
+mindbang="))a(("
+mindhexagon="{{a}}"
+mindicon="::icon(a)\x0a"
+mindclass=":::a\x0a"
+mindquote="[\"`a`\"]"
+minddeeper="\x0a    a"

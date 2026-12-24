@@ -1,0 +1,11 @@
+---
+title: Front
+---
+pie showData title Own
+accTitle: Shares
+"with: colon" : 45.5
+'single' : 30%
+no quotes : 1e1
+"a \"b\" #35; <b>c</b>" : 0.01
+"same" : 1 %% why
+"same" : 0

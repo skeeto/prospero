@@ -1,0 +1,7 @@
+pie showData
+    title Profile time breakdown (%)
+    "Parsing" : 45
+    "Layout" : 25
+    "Painting" : 15
+    "Garbage collection" : 10
+    "Other" : 5

@@ -267,6 +267,78 @@ static Str dgcboxes(Arena a, Diagram *d, ChartMeasure *m, f32 width)
     return r;
 }
 
+// What is wrong with a mindmap laid out for a room so wide: two topics
+// overlap, one isn't after the one it is under, or a link runs through one.
+static Str dgcmindmap(Arena a, Diagram *d, ChartMeasure *m, f32 width)
+{
+    if (!fits(&a, DGF_N*128*(iz)sizeof(f32) + 1024)) {
+        return {};
+    }
+    DgFont   f = dgfont(&a, m, 1, 1);
+    DgPlan   p = mindplan(&a, &f, d, width);
+    MindBox *b = p.mind.boxes;
+    for (i32 i = 0; i<d->nmind && p.ok; i++) {
+        i32 up = d->mind[i].parent;
+        if (up>=0 && b[i].x<b[up].x+b[up].w+MD_ALONG) {
+            return "a topic isn't after its own";
+        }
+        i32 turn = up<0 ? 0 : b[up].x + b[up].w + MD_TURN;
+        i32 lo   = up<0 ? 0 : grmin(b[up].y, b[i].y);
+        i32 hi   = up<0 ? 0 : grmax(b[up].y, b[i].y);
+        for (i32 k = 0; k < d->nmind; k++) {
+            i32 y0 = b[k].y - b[k].h/2;
+            i32 y1 = b[k].y + b[k].h/2;
+            if (k<i && b[k].x<b[i].x+b[i].w && b[i].x<b[k].x+b[k].w &&
+                    y0-MD_LINES<b[i].y+b[i].h/2 && b[i].y-b[i].h/2<y1+MD_LINES) {
+                return "two topics overlap";
+            } else if (up>=0 && b[k].x<=turn && turn<=b[k].x+b[k].w && y0<=hi && y1>=lo) {
+                return "a link through a topic";
+            }
+        }
+    }
+    return {};
+}
+
+
+// Pies and Gantt charts
+
+// The scene of one, as the app makes it from its spec.
+static ChartScene dgplotscene(Arena *perm, Arena scratch, Diagram *d, f32 width, f32 unit,
+                              ChartMeasure *m, f32 height = 0)
+{
+    ChartScene r = {};
+    ChartSpec *s = chartparse(perm, scratch, d->spec, CHL_VEGALITE, &r.why);
+    ChartPrep *p = s ? chartprepare(perm, scratch, s, 0, &r.why) : 0;
+    return p ? chartscene(perm, scratch, p, width, unit, m, height) : r;
+}
+
+// What is wrong with its scene, in a few words and the text it is about:
+// something is outside, or two texts overlap. Empty if nothing is.
+static Str dgcplot(Arena *a, ChartScene *s, ChartMeasure *m, f32 width)
+{
+    DgcBox *b = alloc<DgcBox>(a, s->len);
+    if (s->w > width+0.5f) {
+        return "wider than its room";
+    }
+    for (i32 i = 0; i < s->len; i++) {
+        ChartItem *it = s->items + i;
+        if (it->kind!=CI_TEXT || !it->text.len) {
+            continue;
+        }
+        b[i] = dgctextbox(m, it);
+        if (b[i].x0<-0.5f || b[i].y0<-0.5f || b[i].x1>s->w+0.5f || b[i].y1>s->h+0.5f) {
+            return dgcbad(a, "outside", it->text);
+        }
+        for (i32 k = 0; k < i; k++) {
+            b32 text = s->items[k].kind==CI_TEXT && s->items[k].text.len;
+            if (text && dgcover(b[i], b[k], 0.5f)) {
+                return dgcbad(a, dgcbad(a, "two texts overlap", s->items[k].text), it->text);
+            }
+        }
+    }
+    return {};
+}
+
 
 // Random diagrams
 
@@ -850,7 +922,115 @@ static Str dgcer(Arena *a, u64 seed)
     return finish(b);
 }
 
-enum : i32 { DGC_SEQUENCE, DGC_FLOW, DGC_STATE, DGC_CLASS, DGC_ER, DGC_KINDS };
+// A mindmap: up to 40 topics of every shape, up to 7 deep.
+static Str dgcmind(Arena *a, u64 seed)
+{
+    static Str const brackets[] = {
+        "", "", "", "", "", "", "[", "]", "(", ")", "((", "))", "{{", "}}", ")", "(", "))", "((",
+        "[\"", "\"]",
+    };
+    DgcGen g = {};
+    g.b   = Buf(a, 1<<12);
+    g.rng = seed*0x9e3779b97f4a7c15u + 7;
+    print(&g.b, "mindmap\n");
+    i32 n    = 1 + dgcpick(&g, dgcpick(&g, 4) ? 14 : 40);
+    i32 deep = 0;
+    for (i32 i = 0; i < n; i++) {
+        deep = !i ? 0 : 1 + dgcpick(&g, deep<6 ? deep+1 : 6);
+        i32 k = 2*dgcpick(&g, countof(brackets)/2);
+        for (i32 j = 0; j < 2+2*deep; j++) {
+            putbyte(&g.b, ' ');
+        }
+        if (k>4 && dgcpick(&g, 2)) {
+            dgcname(&g, i);
+        }
+        print(&g.b, brackets[k]);
+        dgcwords(&g, dgcpick(&g, 6) ? 3 : 14);
+        print(&g.b, brackets[k+1]);
+        print(&g.b, dgcpick(&g, 12) ? Str("\n") : dgcpick(&g, 2) ? Str("\n  ::icon(fa fa-x)\n") : Str("\n  :::one\n"));
+    }
+    return finish(&g.b);
+}
+
+// A pie: up to 14 slices, some of nothing or nearly, some of one name.
+static Str dgcpie(Arena *a, u64 seed)
+{
+    DgcGen g = {};
+    g.b   = Buf(a, 1<<12);
+    g.rng = seed*0x9e3779b97f4a7c15u + 8;
+    print(&g.b, dgcpick(&g, 2) ? Str("pie showData\n") : Str("pie\n"));
+    if (dgcpick(&g, 2)) {
+        print(&g.b, "title ");
+        dgcwords(&g, 6);
+        putbyte(&g.b, '\n');
+    }
+    i32 n = 1 + dgcpick(&g, 14);
+    for (i32 i = 0; i < n; i++) {
+        putbyte(&g.b, '"');
+        dgcwords(&g, 3);
+        print(&g.b, "\" : ");
+        i32 max = dgcpick(&g, 4) ? 100 : 3;
+        print(&g.b, (i64)(!i + dgcpick(&g, max)));
+        if (!dgcpick(&g, 3)) {
+            putbyte(&g.b, '.');
+            print(&g.b, (i64)dgcpick(&g, 100));
+        }
+        putbyte(&g.b, '\n');
+    }
+    return finish(&g.b);
+}
+
+// A Gantt chart: up to 20 tasks in sections, after others or at a date,
+// for a time or until a date, with days off now and then.
+static Str dgcgantt(Arena *a, u64 seed)
+{
+    static Str const tags[]  = {"done, ", "active, ", "crit, ", "milestone, ", "vert, "};
+    static Str const units[] = {"d", "h", "w", "d", "m"};
+    DgcGen g = {};
+    g.b   = Buf(a, 1<<12);
+    g.rng = seed*0x9e3779b97f4a7c15u + 9;
+    print(&g.b, "gantt\ndateFormat YYYY-MM-DD\n");
+    print(&g.b, dgcpick(&g, 3) ? Str("") : Str("excludes weekends\n"));
+    print(&g.b, dgcpick(&g, 3) ? Str("") : Str("axisFormat %m/%d\n"));
+    if (dgcpick(&g, 2)) {
+        print(&g.b, "title ");
+        dgcwords(&g, 6);
+        putbyte(&g.b, '\n');
+    }
+    i32 n = 1 + dgcpick(&g, 20);
+    for (i32 i = 0; i < n; i++) {
+        if (!dgcpick(&g, 4)) {
+            print(&g.b, "section ");
+            dgcwords(&g, 3);
+            putbyte(&g.b, '\n');
+        }
+        dgcwords(&g, 4);
+        print(&g.b, " :");
+        for (i32 k = 0; k < countof(tags); k++) {
+            print(&g.b, dgcpick(&g, 6) ? Str("") : tags[k]);
+        }
+        dgcname(&g, i);
+        i32 from = i ? dgcpick(&g, 3) : 1;
+        if (from == 2) {
+            print(&g.b, ", after ");
+            dgcname(&g, dgcpick(&g, i));
+        } else if (from == 1) {
+            print(&g.b, ", 2026-0");
+            print(&g.b, (i64)(1 + dgcpick(&g, 3)));
+            print(&g.b, "-1");
+            print(&g.b, (i64)dgcpick(&g, 10));
+        }
+        print(&g.b, ", ");
+        print(&g.b, (i64)dgcpick(&g, 20));
+        print(&g.b, units[dgcpick(&g, countof(units))]);
+        putbyte(&g.b, '\n');
+    }
+    return finish(&g.b);
+}
+
+enum : i32 {
+    DGC_SEQUENCE, DGC_FLOW, DGC_STATE, DGC_CLASS, DGC_ER, DGC_MIND, DGC_PIE, DGC_GANTT, DGC_KINDS,
+};
 
 // A random diagram of a kind.
 static Str dgcsource(Arena *a, i32 kind, u64 seed)
@@ -860,6 +1040,9 @@ static Str dgcsource(Arena *a, i32 kind, u64 seed)
     case DGC_STATE: return dgcstate(a, seed);
     case DGC_CLASS: return dgcclass(a, seed);
     case DGC_ER:    return dgcer(a, seed);
+    case DGC_MIND:  return dgcmind(a, seed);
+    case DGC_PIE:   return dgcpie(a, seed);
+    case DGC_GANTT: return dgcgantt(a, seed);
     }
     return dgcrandom(a, seed);
 }

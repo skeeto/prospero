@@ -3972,7 +3972,7 @@ GUI_PROMPTS = ("Ask a plugin", "Use a plugin tool", "Show a plugin display", "Ac
                "Edit the lines", "Edit the far file", "Plan the far change",
                "Remove the lines",
                "Restore the lines", "Show the images", "Swap the image",
-               "Show the charts", "Show the diagrams", "Swap the data", "Show the math",
+               "Show the charts", "Show the diagrams", "Show the plans", "Swap the data", "Show the math",
                "Show the far image", "Link the pages", "Link the far page",
                "Run a command to stop", "Read a long prompt",
                "Run a long command tool", "Run a command tool to stop",
@@ -4114,6 +4114,50 @@ sequenceDiagram
     end
 
     Note over U,A: Asks for a password
+```
+"""
+
+# Those whose text stands out, whose branches have colors, and the ones that
+# are charts, with a readout
+GUI_PLANS = """The plans:
+
+```mermaid
+mindmap
+  root((Moving))
+    Before
+      Boxes
+    After
+```
+
+```mermaid
+classDiagram
+    accTitle: What moves
+    class Thing {
+        <<abstract>>
+        +int weight
+        +carry()* void
+        +count()$ int
+    }
+    Thing <|-- Box : is
+```
+
+```mermaid
+pie showData title Boxes
+    "Books" : 6
+    "Dishes" : 3
+    "Other" : 1
+```
+
+```mermaid
+gantt
+    title Moving house
+    dateFormat YYYY-MM-DD
+    excludes weekends
+    section Before
+    Pack :done, a, 2026-01-05, 3d
+    Paint :crit, b, after a, 3d
+    section After
+    Move in :milestone, after b, 0d
 ```
 """
 
@@ -4363,6 +4407,8 @@ def sc_gui(model, n, req):
         yield from answer(model, GUI_CHARTS)
     elif "Show the diagrams" in prompt:
         yield from answer(model, GUI_DIAGRAMS)
+    elif "Show the plans" in prompt:
+        yield from answer(model, GUI_PLANS)
     elif "Show the math" in prompt:
         yield from answer(model, GUI_MATH)
     elif "Swap the data" in prompt:

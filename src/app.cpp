@@ -21775,6 +21775,31 @@ static DriveOp m3ops[] = {
     {OP_DOWN, 0, 0, 0, 60, ""},
     {OP_UP, 0, 0, 0, 500, ""},
     {OP_CHECK, CHK_DIAGRAM, 0, 0, 0, ""},
+    // Those that are charts have a readout, in the window too, which they
+    // fill; and above them a mindmap and a class diagram
+    {OP_MOVE, T_TRANSCRIPT, 0, 0, 100, ""},
+    {OP_PROMPT, 0, 0, 0, 1500, "Show the plans."},
+    {OP_WAIT, W_IDLE, 0, 0, 10000, ""},
+    {OP_WAIT, W_NAMED, 0, 0, 2000, "chart Moving house"},
+    {OP_CHECK, CHK_CHART, 0, 0, 0, "Moving house|marks 3"},
+    {OP_SHOT, 0, 0, 0, 300, "diagram-gantt"},
+    {OP_MOVE, T_NAMED, 0, 0, 500, "chartmark Moving house 1"},
+    {OP_CHECK, CHK_CHARTTIP, 0, 0, 0, "Task: Paint\nStart: Jan 08, 2026\nEnd: Jan 13, 2026\n"
+                                      "Section: Before\nState: critical"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_DIAGRAM, 1, 0, 0, "Moving house"},
+    {OP_MOVE, T_NAMED, 0, 0, 500, "diagrammark 0"},
+    {OP_CHECK, CHK_CHARTTIP, 0, 0, 0, "Task: Pack\nStart: Jan 05, 2026\nEnd: Jan 08, 2026\n"
+                                      "Section: Before\nState: done"},
+    {OP_SHOT, 0, 0, 0, 300, "diagram-gantt-window"},
+    {OP_KEYDOWN, 0, GKEY_ESCAPE, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_ESCAPE, 0, 500, ""},
+    {OP_CHECK, CHK_DIAGRAM, 0, 0, 0, ""},
+    {OP_SHOWUSER, 0, 0, 0, 500, "Show the plans"},
+    {OP_CHECK, CHK_CHART, 0, 0, 0, "Mindmap, 4 topics: Moving, Before, Boxes, After|marks 0"},
+    {OP_CHECK, CHK_CHART, 0, 0, 0, "What moves|marks 0"},
+    {OP_SHOT, 0, 0, 0, 300, "diagram-mindmap"},
     // Math (mathui.cpp): inline in each delimiter, display, beside a
     // price that stays text; two not drawn, each saying why; a
     // formula's TeX copied from the text menu
@@ -34400,11 +34425,12 @@ static b32 drivecheck(Gui *g, i32 chk)
         ChartView   *c   = &g->chart.view;
         ImGuiWindow *w   = ImGui::FindWindowByName("Diagram");
         ChartMemo   *n   = c->r ? chartmemofind(c->c, chartkey(&c->b)) : 0;
-        b32          now = n && n->diagram && w && w->Active && c->frame>=g->total.frames-3;
+        Str          name = n ? diagramname(n) : Str{};
+        b32          now  = name.len && w && w->Active && c->frame>=g->total.frames-3;
         Arena        a   = g->frame;
         Buf          b(&a, 512);
         print(&b, "drive: the Diagram window shows ");
-        print(&b, now ? n->diagram->name : Str("nothing"));
+        print(&b, now ? name : Str("nothing"));
         if (now) {
             putbyte(&b, ' ');
             printfloat(&b, c->w, 1);
@@ -34421,7 +34447,7 @@ static b32 drivecheck(Gui *g, i32 chk)
         f32 dy = c->h - c->roomh;
         b32 in = dx<1 && dy<1 && (dx>-1 || dy>-1);
         return !op->text.len ? !c->r && (!w || !w->Active) :
-               now && n->diagram->name==op->text && c->fit==(op->dx!=0) &&
+               now && name==op->text && c->fit==(op->dx!=0) &&
                c->moved==(op->dy!=0) && (op->dx!=0 ? in : dx>1 || dy>1);
     }
     case CHK_TERMQUIET:

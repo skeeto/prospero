@@ -1,0 +1,29 @@
+gantt
+    title 6-Week Project Plan
+    dateFormat YYYY-MM-DD
+    axisFormat %b %d
+
+    section Design
+    Requirements and scope         :done, d1, 2026-01-05, 3d
+    Architecture and API design    :done, d2, after d1, 4d
+    Design review sign-off         :milestone, m1, after d2, 0d
+
+    section Implementation
+    Core services                  :active, i1, after m1, 10d
+    Integrations                   :i2, after i1, 6d
+    Feature freeze                 :milestone, m2, after i2, 0d
+
+    section Testing
+    Test plan and automation setup :t1, after m1, 5d
+    Integration and load testing   :t2, after m2, 5d
+    Bug fixing and regression      :t3, after t2, 4d
+
+    section Docs
+    API reference draft            :doc1, after d2, 8d
+    User guide and runbooks        :doc2, after m2, 6d
+    Docs review                    :doc3, after t3, 2d
+
+    section Release
+    Release candidate              :crit, r1, after t3, 2d
+    Staged rollout                 :r2, after r1, 2d
+    Go-live                        :milestone, crit, r3, after r2, 0d

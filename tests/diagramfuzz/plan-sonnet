@@ -1,0 +1,18 @@
+gantt
+    title 6-week project plan
+    dateFormat YYYY-MM-DD
+    axisFormat %b %d
+    excludes weekends
+
+    section Design
+    Requirements and design     :des, 2027-01-04, 7d
+    Design review               :milestone, rev, after des, 0d
+
+    section Build
+    Implementation              :impl, after rev, 15d
+    Testing                     :test, 2027-01-20, 10d
+    Documentation               :docs, 2027-01-25, 8d
+
+    section Release
+    Release prep                :prep, after test docs, 3d
+    Release                     :milestone, ship, after prep, 0d

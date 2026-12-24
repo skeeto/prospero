@@ -381,6 +381,9 @@ static void test_highlight(Test *t)
         {"mermaid", "%%{init: {}\nflowchart TD\nend", "%%{init: {}", "c"},
         {"mermaid", "a\ntitle x", "a", ""},      // shorter than any kind
         {"mermaid", "->\ntitle x", "title", ""},
+        {"mermaid", "pie\nshowData\n\"a\": 3", "showData", "k"},
+        {"mermaid", "gantt\ninclusiveEndDates\ntopAxis", "inclusiveEndDates", "k"},
+        {"mermaid", "gantt\ninclusiveEndDates\ntopAxis", "topAxis", "k"},
         {"mermaid", "pie-", "pie", ""},
         {"mermaid", "end-note\ntitle x", "end-note", ""},
         {"mermaid", "pies\ntitle x", "pies", ""},

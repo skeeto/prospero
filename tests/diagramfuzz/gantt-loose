@@ -1,0 +1,7 @@
+gantt
+dateFormat: HH:mm
+section: Loose
+Team sync: details :09:00, 30 minutes;
+"Quoted" :q, , 2 hours,
+全角：r, after q, 10m
+Stone :milestone, 11:00

@@ -1,0 +1,26 @@
+gantt
+    title 6-Week Project Plan
+    dateFormat YYYY-MM-DD
+    axisFormat %b %d
+    excludes weekends
+
+    section Design
+    Requirements and design     :des1, 2027-01-04, 5d
+    Design review               :milestone, des2, after des1, 0d
+
+    section Implementation
+    Core features               :imp1, after des1, 10d
+    Integration and polish      :imp2, after imp1, 5d
+
+    section Testing
+    Test plan                   :tst1, after des1, 3d
+    Integration testing         :tst2, after imp1, 7d
+    Bug fixing and regression   :tst3, after tst2 imp2, 3d
+
+    section Docs
+    API and user docs           :doc1, after imp1, 8d
+
+    section Release
+    Release candidate           :rel1, after tst3 doc1, 3d
+    Production release          :crit, rel2, after rel1, 2d
+    Launch                      :milestone, rel3, after rel2, 0d

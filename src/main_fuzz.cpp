@@ -142,11 +142,11 @@
 // column per field the spec reads, or fails the same way. Cells and
 // formats (the spec's own, and the default labels) print without
 // fault. It prepares into at most CHART_MARKMAX marks, or fails the
-// same way, and lays out at three widths into scenes whose numbers are
-// all finite, whose items lie inside the chart (but for half a stroke)
-// unless clipped to the plot, whose arcs and texts are well formed,
-// whose text is valid UTF-8, whose hits name items and have tips, and
-// whose picks name hits.
+// same way, and lays out at three widths, and once for a height too, into
+// scenes whose numbers are all finite, whose items lie inside the chart
+// (but for half a stroke) unless clipped to the plot, whose arcs and texts
+// are well formed, whose text is valid UTF-8, whose hits name items and
+// have tips, and whose picks name hits.
 // Doing it all again at another offset gives the same tables, text and
 // scenes, and in a scratch too small the same or "too much data",
 // never a trap.
@@ -155,8 +155,9 @@
 // tests/diagramfuzz.dict a dictionary). It parses into a diagram within
 // its limits, whose events name participants and blocks it has, or whose
 // boxes, groups and links name groups and boxes, or fails as a spec does.
-// It lays out at three widths into scenes no wider than asked, whose items
-// keep a chart's rules, and a small one's those of test/diagramcheck.cpp
+// The spec of one that is a chart is run as above. The others lay out at
+// three widths into scenes no wider than asked, whose items keep a
+// chart's rules, and a small one's those of test/diagramcheck.cpp
 // and test/graphcheck.cpp, or is "too large to draw"; one said to be the
 // same at any greater width is. At another offset it is all the same, and
 // in a scratch too small the same or too large.
@@ -1584,9 +1585,7 @@ static void fuzzitems(ChartScene *s, f32 slack)
         }
     }
 }
-#endif
 
-#if FUZZ_CHART
 // Format v every way a definition asks, into the digest.
 static u64 fuzzformat(Arena a, u64 h, ChartDef *d, f64 v)
 {
@@ -1629,15 +1628,17 @@ static u64 fuzztable(u64 h, ChartSpec *s, ChartTable *t)
     return h;
 }
 
-// The scene at a width: its items as fuzzitems has them, hits naming
-// items, picks naming hits, and a digest of its text.
-static u64 fuzzscene(Arena perm, Arena scratch, u64 h, ChartSpec *spec, ChartPrep *p, f32 width, f32 unit, b32 *short_)
+// The scene at a width, or for a window as high as that: its items as
+// fuzzitems has them, hits naming items, picks naming hits, and a digest of
+// its text.
+static u64 fuzzscene(Arena perm, Arena scratch, u64 h, ChartSpec *spec, ChartPrep *p, f32 width,
+                     f32 height, f32 unit, b32 *short_)
 {
     ChartMeasure m  = fuzzmeasures();
     f32          ch = chartheight(spec, width, unit, &m);
     assert(ch>=0 && fuzzfinite(ch));
 
-    ChartScene s = chartscene(&perm, scratch, p, width, unit, &m);
+    ChartScene s = chartscene(&perm, scratch, p, width, unit, &m, height);
     if (s.why.data) {
         assert(!s.len && !s.nhits);
         *short_ |= s.why == "too much data";
@@ -1751,11 +1752,14 @@ static u64 fuzzchartrun(Arena perm, Arena scratch, Str spec, Str data, u8 pick, 
     assert(p->nmarks>0 && p->nmarks<=CHART_MARKMAX);
     f32 const widths[] = {40, (f32)(20 + 25*(pick>>2)), 1600};
     for (i32 i = 0; i < countof(widths); i++) {
-        h = fuzzscene(perm, scratch, h, s, p, widths[i], i ? 1.0f : 1.5f, short_);
+        h = fuzzscene(perm, scratch, h, s, p, widths[i], 0, i ? 1.0f : 1.5f, short_);
     }
-    return h;
+    return fuzzscene(perm, scratch, h, s, p, 700, 400, 1, short_);
 }
 
+#endif
+
+#if FUZZ_CHART
 static void fuzzchart(Arena a, Str src)
 {
     Cut c    = cut(src, 0);
@@ -1808,10 +1812,11 @@ static u64 fuzzdiagramscene(Arena perm, Arena scratch, u64 h, Diagram *d, f32 wi
     fuzzitems(&s, 0.5f*unit);
     if (s.len <= SMALL) {
         Arena t   = perm;
-        Str   bad = dgcheck(&t, &s, &m, d->nnodes>0);
+        Str   bad = dgcheck(&t, &s, &m, d->nnodes || d->nmind);
         assert(!bad.len);
         f32 room = height>0 ? 0 : width;
-        bad = d->nnodes ? dgcboxes(perm, d, &m, room) : dgcblocks(perm, d, &m, width);
+        bad = d->nnodes ? dgcboxes(perm, d, &m, room) :
+              d->nmind  ? dgcmindmap(perm, d, &m, room) : dgcblocks(perm, d, &m, width);
         assert(!bad.len);
     }
     Buf b(&perm, 1<<12);
@@ -1897,6 +1902,31 @@ static void fuzzboxes(Arena scratch, Diagram *d)
     }
 }
 
+static void fuzzmind(Diagram *d)
+{
+    assert(d->nmind>0 && d->nmind<=DG_BOXMAX && !d->nnodes && !d->nparts && !d->spec.len);
+    for (i32 i = 0; i < d->nmind; i++) {
+        MindNode *n  = d->mind + i;
+        MindNode *up = n->parent<0 ? 0 : d->mind + n->parent;
+        assert(n->parent>=-1 && n->parent<i && n->shape>=BXS_RECT && n->shape<=BXS_BARE);
+        assert(n->depth==(up ? up->depth + 1 : 0) && (!up || up->inner) && fuzzutf8(n->label));
+        assert(up && up->depth ? n->branch==up->branch : up ? n->branch>=0 : n->branch==-1);
+    }
+}
+
+// A diagram that is a chart: its spec is one, all of it, as any other.
+static u64 fuzzplot(Arena perm, Arena scratch, Diagram *d, b32 *short_)
+{
+    assert(!d->nnodes && !d->nmind && !d->nparts && d->spec.len<=CHART_SPECMAX);
+    Arena      a   = perm;
+    Str        why = {};
+    ChartSpec *s   = chartparse(&a, scratch, d->spec, CHL_VEGALITE, &why);
+    ChartPrep *p   = s ? chartprepare(&a, scratch, s, 0, &why) : 0;
+    assert(p || why=="too much data");
+    assert(!s || s->description==d->name);
+    return fuzzchartrun(perm, scratch, d->spec, {}, 80, short_);
+}
+
 // Parse and lay out: a digest of all of it, or of the reason.
 static u64 fuzzdiagramrun(Arena perm, Arena scratch, Str src, b32 *short_)
 {
@@ -1911,9 +1941,13 @@ static u64 fuzzdiagramrun(Arena perm, Arena scratch, Str src, b32 *short_)
     }
     assert(d->name.len>0 && d->name.len<=DG_NAMEMAX+3 && fuzzutf8(d->name) && fuzzutf8(d->title));
     assert(d->textlen >= 0);
-    if (d->nnodes) {
+    if (d->spec.len) {
+        return fuzzplot(perm, scratch, d, short_);
+    } else if (d->nnodes) {
         Arena t = perm;
         fuzzboxes(t, d);
+    } else if (d->nmind) {
+        fuzzmind(d);
     } else {
         fuzzsequence(d);
     }

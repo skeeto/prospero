@@ -1,0 +1,7 @@
+pie showData
+    title Where the time went (frame budget)
+    "Parsing" : 45
+    "Layout" : 25
+    "Painting" : 15
+    "Garbage collection" : 10
+    "Other" : 5

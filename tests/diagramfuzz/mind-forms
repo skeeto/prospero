@@ -1,0 +1,18 @@
+mindmap
+  root((A topic<br/>in two))
+    a[square]
+      (round)
+      ((circle))
+      ::icon(fa fa-book)
+    b{{hexagon}}:::hot
+      )cloud(
+      ))bang((
+      (-pill-)
+        deeper
+          and deeper
+    c["`**Bold** over
+two lines`"]
+    Paging (virtual memory)
+    plain &amp; *simple* 設計
+  another root
+   less deep

@@ -1,0 +1,44 @@
+mindmap
+  root((Operating Systems))
+    Processes
+      Process lifecycle
+      Threads
+      Context switching
+      IPC
+        Pipes
+        Shared memory
+        Sockets
+    CPU Scheduling
+      FCFS and SJF
+      Round robin
+      MLFQ
+      CFS
+    Synchronization
+      Locks and mutexes
+      Semaphores
+      Condition variables
+      Deadlock
+        Four conditions
+        Banker's algorithm
+    Memory
+      Address spaces
+      Paging and TLB
+      Segmentation
+      Page replacement
+        LRU
+        Clock
+      Allocators
+    Storage
+      File systems
+        Inodes
+        Journaling
+      Disk scheduling
+      RAID
+    I/O
+      Interrupts
+      DMA
+      Device drivers
+    Security
+      Protection rings
+      Access control
+      Virtualization

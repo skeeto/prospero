@@ -2,9 +2,9 @@
 //
 // Two stages, as chart.cpp's: parse a diagram's source into a Diagram,
 // or a reason it isn't drawn here (diagramparse); and lay it out at a
-// width, as a scene of chart.cpp's items (diagramscene). Flowcharts and
-// sequence, state, class and entity relationship diagrams are drawn.
-// Every other kind says by name that it isn't.
+// width, as a scene of chart.cpp's items (diagramscene). Flowcharts,
+// sequence, state, class and entity relationship diagrams, mindmaps, pies
+// and Gantt charts are drawn. Every other kind says by name that it isn't.
 //
 // The parsers take what Mermaid's do, and more where the meaning is
 // plain: the first keyword in any case, a label for a name with spaces
@@ -30,15 +30,19 @@
 // smaller. A wider word widens its column, but a long one breaks if the
 // whole diagram is much larger for that.
 //
-// All others are boxes and links, maybe in groups: a state diagram's
-// composites, a class diagram's namespaces. The boxes are as large as
-// their text, their table's rows or their links' heads ask for, and
-// graph.cpp places them, the groups around them and the links between them,
+// Flowcharts, states, classes and entities are boxes and links, maybe in
+// groups: a state diagram's composites, a class diagram's namespaces. The
+// boxes are as large as their text, their table's rows or their links'
+// heads ask for, and graph.cpp places them, the groups around them and the links between them,
 // with room for what stands beside a box or a link's end (boxlayout). One
 // too wide for its room is laid out again (boxbest): with its ranks no
 // wider than that, in more rows, with its text wrapped sooner, then turned,
 // to run down the page for across it. The one that can be drawn the largest
 // is taken, and drawn smaller if it must be.
+//
+// A mindmap runs from left to right, the topics under one in a column
+// beside it (mindlayout). Pies and Gantt charts are chart.cpp's to draw:
+// what is parsed is written as the Vega-Lite spec of a chart.
 //
 // Lines are cut where text stands over them, not covered, as what a
 // diagram is drawn on isn't of one color.
@@ -56,7 +60,8 @@ enum : iz {
     DG_LINEMAX = 32,     // lines a label asks for, the rest dropped
     DG_PARTMAX = 100,    // a sequence's participants, and its boxes
     DG_ROWMAX  = 1000,   // its messages, notes, activations, blocks' edges
-    DG_BOXMAX  = 500,    // the boxes of any other diagram, and its notes
+    DG_BOXMAX  = 500,    // the boxes of any other diagram, its notes, topics,
+                         // slices, tasks and sections
     DG_LINKMAX = 1000,   // the links between them
     DG_GRPMAX  = 100,    // and the groups around them
     DG_ROWSMAX = 4000,   // the rows of all its tables
@@ -226,12 +231,22 @@ struct BoxLink {
     Str text1;
 };
 
+// A topic of a mindmap, after the one that it is under.
+struct MindNode {
+    Str label;
+    i32 parent;  // or -1
+    i32 depth;
+    i32 branch;  // which under its first one it is in, or -1 for that
+    i32 shape;   // BXS_*, BXS_BARE if it has no brackets
+    b32 inner;   // has others under it
+};
+
 struct Diagram {
     Str       title;
     Str       name;     // accessible name
     i32       dir;      // of what is boxes and links: GD_*
     BoxNode  *nodes;
-    i32       nnodes;   // 0 for a sequence
+    i32       nnodes;
     BoxGroup *groups;
     i32       ngroups;
     BoxLink  *links;
@@ -244,7 +259,10 @@ struct Diagram {
     i32       nboxes;
     SeqEvent *events;
     i32       nevents;
+    MindNode *mind;     // a mindmap's
+    i32       nmind;
     iz        textlen;  // bytes of all its text
+    Str       spec;     // instead of all these: the Vega-Lite spec of a chart
 };
 
 
@@ -875,6 +893,33 @@ static Str dgfrontmatter(DgScan *x)
     return {};
 }
 
+// The text of the {block} that starts at rest, in the line last read, over
+// as many lines as it takes: x goes past it. Null data if it has no }.
+static Str dgblock(DgScan *x, Str rest)
+{
+    iz  at  = rest.data + 1 - x->s.data;
+    Cut c   = cut(cuthead(x->s, at), '}');
+    iz  end = at + c.head.len + 1;
+    if (!c.ok) {
+        return {};
+    } else if (end > x->i) {
+        dgseek(x, end);
+    }
+    return c.head;
+}
+
+// The reason: a line's number, a, a name from it, then b.
+static void dgfail(ChartWhy *why, i64 line, Str a, Str name, Str b)
+{
+    u8  tmp[96];
+    Buf t = chartstackbuf(tmp, countof(tmp));
+    print(&t, "line ");
+    print(&t, line);
+    print(&t, ": ");
+    print(&t, a);
+    whyset(why, finish(&t), name, b);
+}
+
 static Str dgword(Str s)  // up to a blank or a mark after a keyword
 {
     iz i = 0;
@@ -1047,13 +1092,7 @@ struct SeqParse {
 // The reason: the statement's line, a, a name from it, then b.
 static void seqfail(SeqParse *p, Str a, Str name = {}, Str b = {})
 {
-    u8  tmp[96];
-    Buf t = chartstackbuf(tmp, countof(tmp));
-    print(&t, "line ");
-    print(&t, (i64)p->line);
-    print(&t, ": ");
-    print(&t, a);
-    whyset(p->why, finish(&t), name, b);
+    dgfail(p->why, p->line, a, name, b);
 }
 
 static void seqlarge(SeqParse *p)
@@ -1804,16 +1843,11 @@ static void seqstatement(SeqParse *p, Str s)
         p->acctitle = seqtext(p, cuthead(rest, colon), 1);
         return;
     case SQW_ACCDESCR:
-        if (startswith(rest, "{")) {  // to a }, over lines if need be
-            iz  at  = rest.data + 1 - p->x->s.data;
-            Cut c   = cut(cuthead(p->x->s, at), '}');
-            iz  end = at + c.head.len + 1;
-            if (!c.ok) {
+        if (startswith(rest, "{")) {
+            rest = dgblock(p->x, rest);
+            if (!rest.data) {
                 seqfail(p, "no } for its {");
-            } else if (end > p->x->i) {
-                dgseek(p->x, end);
             }
-            rest = c.head;
         }
         p->accdescr = seqtext(p, cuthead(rest, colon), 1);
         return;
@@ -1944,6 +1978,17 @@ static void namecount(DgName *r, Str kind, i32 n, Str one, Str many)
 }
 
 // The name in perm, with a description after it. Null data without room.
+// The kind, how many of its things there are, and the label of each: Pie
+// chart, 2 slices: a, b. A label is so many bytes after the one before.
+static void nameall(DgName *r, Str kind, Str one, Str many, Str *label, iz stride, i32 n)
+{
+    namecount(r, kind, n, one, many);
+    for (i32 i = 0; i < n; i++) {
+        nameput(r, i ? Str(", ") : Str(""));
+        nameput(r, *(Str *)((byte *)label + i*stride));
+    }
+}
+
 static Str namekeep(Arena *perm, DgName *r, Str descr)
 {
     if (descr.len) {
@@ -1962,11 +2007,8 @@ static Str seqaxname(SeqParse *p)
     DgName r = {};
     nameput(&r, p->acctitle.len ? p->acctitle : p->title);
     if (!r.len) {
-        namecount(&r, "Sequence diagram, ", p->nparts, " participant: ", " participants: ");
-        for (i32 i = 0; i < p->nparts; i++) {
-            nameput(&r, i ? Str(", ") : Str(""));
-            nameput(&r, p->parts[i].label);
-        }
+        nameall(&r, "Sequence diagram, ", " participant: ", " participants: ", &p->parts->label,
+                sizeof(*p->parts), p->nparts);
     }
     return namekeep(p->perm, &r, p->accdescr);
 }
@@ -2216,13 +2258,7 @@ static void flowfail(FlowParse *p, iz at, Str a, Str name = {}, Str b = {})
     for (iz i = 0; i<at && !p->why->set; i++) {
         line += p->s[i] == '\n';
     }
-    u8  tmp[96];
-    Buf t = chartstackbuf(tmp, countof(tmp));
-    print(&t, "line ");
-    print(&t, line);
-    print(&t, ": ");
-    print(&t, a);
-    whyset(p->why, finish(&t), name, b);
+    dgfail(p->why, line, a, name, b);
 }
 
 static void flowlarge(FlowParse *p)
@@ -4985,15 +5021,1360 @@ static Diagram *flowparse(Arena *perm, Arena scratch, DgScan *x, Str rest, Str t
 }
 
 
+// Parsing pie and Gantt charts
+//
+// They are chart.cpp's to draw: the parsers here write a Vega-Lite spec of
+// what one says, so that it has the legend, the ticks and the readouts of
+// any other chart.
+
+enum : i32 { PLOT_MORE = 3 + 5*3 };  // after a name: an ellipsis, and what tells it from others
+
+struct PlotParse {
+    Arena    *perm;
+    Arena    *scratch;
+    DgScan   *x;
+    ChartWhy *why;
+    i32       line;      // the statement's
+    Str       title;     // all text in scratch
+    Str       acctitle;
+    Str       accdescr;
+    Str      *names;     // of its slices or tasks, some the same
+    i32       nnames;
+};
+
+static void plotfail(PlotParse *p, Str a, Str name = {}, Str b = {})
+{
+    dgfail(p->why, p->line, a, name, b);
+}
+
+static void plotlarge(PlotParse *p)
+{
+    whyset(p->why, "too large to draw");
+}
+
+static Str plottext(PlotParse *p, Str s)
+{
+    Str r = dgtext(p->scratch, s, DGT_QUOTES | DGT_FOLDED);
+    if (!r.data) {
+        plotlarge(p);
+    }
+    return r;
+}
+
+// A line without the comment at its end.
+static Str plotline(Str s)
+{
+    for (iz i = 0;; i += 2) {
+        iz k = find(cuthead(s, i), "%%");
+        i += k;
+        if (k < 0) {
+            return s;
+        } else if (!i || whitespace(s[i-1])) {
+            return trimright(takehead(s, i));
+        }
+    }
+}
+
+// Whether line s gives a title or a description, which is kept.
+static b32 plotsaid(PlotParse *p, Str s)
+{
+    static Str const words[] = {"title", "accTitle", "accDescr", "accDescription"};
+    Str *texts[] = {&p->title, &p->acctitle, &p->accdescr, &p->accdescr};
+    Str  w = dgword(s);
+    i32  k = 0;
+    for (; k<countof(words) && !equalfold(words[k], w); k++) {}
+    if (k == countof(words)) {
+        return 0;
+    }
+    Str rest = trimleft(cuthead(s, w.len));
+    if (k>1 && startswith(rest, "{")) {
+        rest = dgblock(p->x, rest);
+        if (!rest.data) {
+            plotfail(p, "no } for its {");
+        }
+    }
+    rest = plotline(rest);
+    *texts[k] = plottext(p, cuthead(rest, startswith(rest, ":")));
+    return 1;
+}
+
+// A name cut to DG_NAMEMAX bytes, with room after it for some more.
+static Str plotcut(PlotParse *p, Str s)
+{
+    iz len = 0;
+    for (iz i = 0; i < s.len; len = i<=DG_NAMEMAX ? i : len) {
+        utf8decode(s, &i);
+    }
+    u8 *d = chartalloc<u8>(p->scratch, len + PLOT_MORE);
+    if (!d) {
+        plotlarge(p);
+        return {};
+    }
+    copybytes(d, s.data, len);
+    len += len<s.len ? utf8encode(d+len, 0x2026) : 0;
+    return {d, len};
+}
+
+// What the next slice or task is called in the spec. As a chart takes marks
+// of one name for one, a name that others had before it is followed by how
+// many did, in characters that draw nothing.
+static Str plotname(PlotParse *p, Str text)
+{
+    Str r    = plotcut(p, text);
+    i32 same = 0;
+    for (i32 i = 0; i<p->nnames && r.data; i++) {
+        same += p->names[i] == r;
+    }
+    p->names[p->nnames++] = r;
+    for (; same; same >>= 2) {
+        r.len += utf8encode(r.data+r.len, 0x2060 + (same&3));  // a word joiner and the like
+    }
+    return r;
+}
+
+// The accessible name: the title, else the kind, a count and what is in
+// it; then the description.
+static DgName plotaxname(PlotParse *p, Str kind, Str one, Str many)
+{
+    DgName r = {};
+    nameput(&r, p->acctitle.len ? p->acctitle : p->title);
+    if (!r.len) {
+        nameall(&r, kind, one, many, p->names, sizeof(*p->names), p->nnames);
+    }
+    nameput(&r, p->accdescr.len ? Str(". ") : Str(""));
+    nameput(&r, p->accdescr);
+    return r;
+}
+
+// A chart's title and accessible name, as the first members of its spec.
+static void plothead(PlotParse *p, Buf *b, DgName *name)
+{
+    print(b, "{\"title\":");
+    printjsonstr(b, p->title);
+    print(b, ",\"description\":");
+    printjsonstr(b, {name->buf, name->len});
+}
+
+// The spec that is in b, as a diagram in perm, or null with why set.
+static Diagram *plotdone(PlotParse *p, Buf *b, DgName *name)
+{
+    Diagram *d = chartalloc<Diagram>(p->perm, 1);
+    u8      *s = chartalloc<u8>(p->perm, b->len);
+    if (!d || !s) {
+        plotlarge(p);
+        return 0;
+    }
+    copybytes(s, b->data, b->len);
+    d->spec  = {s, b->len};
+    d->title = dgtext(p->perm, p->title, 0);
+    d->name  = namekeep(p->perm, name, {});
+    if (!d->title.data || !d->name.data) {
+        plotlarge(p);
+        return 0;
+    }
+    return d;
+}
+
+struct PieSlice {
+    Str name;
+    f64 value;
+};
+
+// Writes a share of all: 45%, and near nothing or all of it 0.4%, 99.6%.
+static void pieshare(Buf *b, f64 share)
+{
+    f64 v    = share*100;
+    f64 near = v<50 || v>=100 ? v : 100-v;
+    chartnumlabel(b, v, near>=0.95 || near<0.005 ? 1 : near>=0.095 ? 0.1 : 0.01, 0);
+    print(b, "%");
+}
+
+// A slice's label without its quotes, or the backslashes before those in it.
+static Str pielabel(PlotParse *p, Str s)
+{
+    b32 quoted = s.len>1 && (s[0]=='"' || s[0]=='\'') && s[s.len-1]==s[0];
+    if (!quoted || find(s, "\\")<0) {
+        return s;  // plottext knows quotes
+    }
+    u8 *d = chartalloc<u8>(p->scratch, s.len);
+    iz  n = 0;
+    for (iz i = 1; d && i<s.len-1; i++) {
+        i += s[i]=='\\' && s[i+1]==s[0] && i+2<s.len;
+        d[n++] = s[i];
+    }
+    return {d, n};
+}
+
+// A pie chart, whose lines follow in x after its first, which ended in
+// rest; null with why set.
+static Diagram *pieparse(Arena *perm, Arena scratch, DgScan *x, Str rest, Str title, ChartWhy *why)
+{
+    PlotParse p = {};
+    p.perm    = perm;
+    p.scratch = &scratch;
+    p.x       = x;
+    p.why     = why;
+    p.line    = x->line;
+    p.title   = title.len ? plottext(&p, title) : Str{};
+    p.names   = chartalloc<Str>(&scratch, DG_BOXMAX);
+    PieSlice *v     = chartalloc<PieSlice>(&scratch, DG_BOXMAX);
+    i32       n     = 0;
+    f64       sum   = 0;
+    iz        bytes = 0;     // of all names
+    b32       data  = 0;     // its values are shown
+    if (!v || !p.names) {
+        plotlarge(&p);
+    }
+    for (DgLine l = {rest, 1}; l.ok && !why->set; l = dgline(x)) {
+        p.line = x->line;
+        Str s = plotline(l.s);
+        Str w = dgword(s);
+        if (equalfold(w, "showData")) {
+            data = 1;
+            s    = trimleft(cuthead(s, w.len));
+        }
+        if (!s.len || plotsaid(&p, s)) {
+            continue;
+        }
+        iz k = s.len - 1;  // a value has no colon, a name may
+        for (; k>=0 && s[k]!=':'; k--) {}
+        Str   value = trim(cuthead(s, k+1));
+        Float f     = chartnum(endswith(value, "%") ? cuttail(value, 1) : value);
+        if (k<=0 || !f.ok) {
+            plotfail(&p, "can't read ", s);
+        } else if (f.val < 0) {
+            plotfail(&p, "can't draw a slice of ", value);
+        } else if (n == DG_BOXMAX) {
+            plotlarge(&p);
+        } else {
+            v[n].name  = plotname(&p, plottext(&p, pielabel(&p, trim(takehead(s, k)))));
+            v[n].value = f.val;
+            sum   += f.val;
+            bytes += v[n++].name.len;
+        }
+    }
+    if (!why->set && !(sum > 0)) {
+        whyset(why, "nothing to draw");
+    } else if (!why->set && !chartfinite(sum)) {
+        plotlarge(&p);
+    }
+
+    iz  need = 1000 + 6*(p.title.len + DG_NAMEMAX+4 + bytes) + n*(iz)160;
+    u8 *room = why->set ? 0 : chartalloc<u8>(&scratch, need);
+    if (!room) {
+        plotlarge(&p);
+        return 0;
+    }
+    Buf    b    = chartstackbuf(room, need);
+    DgName name = plotaxname(&p, "Pie chart, ", " slice: ", " slices: ");
+    plothead(&p, &b, &name);
+    print(&b, ",\"data\":{\"values\":[");
+    for (i32 i = 0; i < n; i++) {
+        u8  tmp[(i32)DG_NAMEMAX + PLOT_MORE + 40];
+        Buf t = chartstackbuf(tmp, countof(tmp));
+        print(&t, v[i].name);
+        if (data) {
+            print(&t, " [");
+            printjsonnum(&t, v[i].value);
+            print(&t, "]");
+        }
+        print(&b, i ? Str(",{\"Slice\":") : Str("{\"Slice\":"));
+        printjsonstr(&b, finish(&t));
+        print(&b, ",\"Value\":");
+        printjsonnum(&b, v[i].value);
+        print(&b, ",\"Share\":\"");
+        pieshare(&b, v[i].value/sum);
+        print(&b, "\"}");
+    }
+    print(&b, "]},\"height\":280,\"encoding\":{\"theta\":{\"field\":\"Value\",\"type\":\"quantitative\","
+              "\"stack\":true}},\"layer\":[{\"mark\":{\"type\":\"arc\",\"outerRadius\":110,\"stroke\":\"canvas\"},\"encoding\":"
+              "{\"color\":{\"field\":\"Slice\",\"type\":\"nominal\",\"title\":null,\"sort\":null,"
+              "\"legend\":{\"labelLimit\":300}},"
+              "\"detail\":{\"field\":\"Share\",\"type\":\"nominal\"}}},"
+              "{\"mark\":{\"type\":\"text\",\"radius\":130,\"tooltip\":null},\"encoding\":{\"text\":"
+              "{\"field\":\"Share\",\"type\":\"nominal\"}}}]}");
+    assert(b.len <= need);
+    return plotdone(&p, &b, &name);
+}
+
+enum : i64 {
+    GT_DAY   = 86400000,  // ms
+    GT_STEPS = 4000000,   // days looked at, by the days off to compare with
+    GT_NEVER = 10000,     // days off in a row, after which none isn't
+};
+
+enum : i32 {
+    GT_REFMAX  = 4*DG_BOXMAX,  // names of tasks after after and until
+    GT_DAYMAX  = 1000,         // dates off, or not
+    GT_BANDMAX = 60,           // times off that are shown: of more each is too thin to see
+    GT_FMTMAX  = 100,          // bytes of a format
+};
+
+enum : i32 {         // how a task is drawn
+    GTK_DONE   = 1,  // paler
+    GTK_CRIT   = 2,  // outlined
+    GTK_ACTIVE = 4,  // as others, but the readout says so
+    GTK_STONE  = 8,  // a milestone: a dot
+    GTK_VERT   = 16, // a milestone with a line through all tasks
+    GTK_LONE   = 32, // in no section, though others are: gray
+    GTK_ALL    = 64,
+};
+
+struct GanttTime {   // a time, or how long
+    i64 ms;
+    i64 months;      // more, of a length of time
+    b32 day;         // a time says what day it is on
+    b32 ok;
+};
+
+struct GanttRefs {   // tasks that another waits for, in refs
+    i32 first;
+    i32 n;
+};
+
+struct GanttTask {
+    Str       name;
+    Str       id;
+    i32       line;
+    i32       how;       // GTK_*
+    i32       section;   // or -1
+    i32       known;     // 1: its beginning, 2: its end too
+    b32       clock;     // it has a time that doesn't say what day it is
+    i64       beg;
+    i64       end;       // when those that wait for it may begin
+    i64       shown;     // its bar's: before days off that follow it
+    b32       next;      // begins where the one before it ends
+    Str       after;     // the names of those it begins after
+    Str       until;     //   and of those it ends before
+    GanttRefs first;     // those tasks
+    GanttRefs last;
+    GanttTime lasts;     // if it has no end
+};
+
+struct GanttBand {   // days off in a row
+    i64 beg, end;
+};
+
+struct GanttParse {
+    PlotParse  p;
+    Str        format;   // of its times, Day.js's
+    Str        axis;     // of its axis, d3's
+    Str        clock;    // and of all times, if none says what day it is
+    b32        whole;    // a day an end names is part of the task
+    GanttTask *tasks;
+    i32        ntasks;
+    Str       *sections; // each once
+    i32        nsections;
+    i32       *refs;     // those of all GanttRefs
+    i32        nrefs;
+    i32        week;     // the days of it that are off, Sunday 1, Monday 2, ...
+    b32        weekends; // those too
+    b32        friday;   //   which begin on Friday
+    i64       *off;      // other days off, from 1970's first
+    i32        noff;
+    i64       *on;       // and those that aren't
+    i32        non;
+    b32        days;     // some time says what day it is
+    i64        steps;    // left, to look at days
+};
+
+// A number of at most max digits at s[*i], which goes past it; or -1.
+static i64 ganttdigits(Str s, iz *i, i32 max)
+{
+    i64 v   = 0;
+    iz  beg = *i;
+    for (; *i<s.len && *i<beg+max && digit(s[*i]); ++*i) {
+        v = v*10 + s[*i] - '0';
+    }
+    return *i>beg ? v : -1;
+}
+
+// s as a time, by a format of Day.js's: YYYY-MM-DD HH:mm. A number may have
+// fewer digits than it asks for. One without a day is on 1970's first.
+static GanttTime gantttime(Str s, Str fmt)
+{
+    GanttTime r    = {};
+    i64       y    = 1970, mo = 1, d = 1, h = 0, mi = 0, sec = 0, ms = 0;
+    i64       off  = 0;  // minutes
+    i64       unix = -1;
+    i32       half = 0;  // 1: am, 2: pm
+    iz        i    = 0;
+    b32       ok   = fmt.len > 0;
+    for (iz k = 0, n = 1; k<fmt.len && ok; k += n) {
+        u8 c = fmt[k];
+        for (n = 1; k+n<fmt.len && fmt[k+n]==c; n++) {}
+        iz  beg  = i;
+        iz  word = i;  // the end of the letters there
+        i64 v    = 0;
+        for (; word<s.len && letter(s[word]); word++) {}
+        switch (c) {
+        case 'Y':
+            y = v = ganttdigits(s, &i, n==2 ? 2 : 4);
+            y += n!=2 ? 0 : y>68 ? 1900 : 2000;
+            v  = n==4 && i<beg+4 ? -1 : v;
+            break;
+        case 'M':
+            v  = n>2 ? chartmonthname(span(s.data+i, s.data+word)) : ganttdigits(s, &i, 2);
+            i  = n>2 ? word : i;
+            mo = v;
+            break;
+        case 'D':
+            d = v = ganttdigits(s, &i, 2);
+            if (k+1<fmt.len && fmt[k+1]=='o') {  // 1st
+                n = 2;
+                for (; i<s.len && letter(s[i]); i++) {}
+            }
+            break;
+        case 'H':
+        case 'h': h   = v = ganttdigits(s, &i, 2); break;
+        case 'm': mi  = v = ganttdigits(s, &i, 2); break;
+        case 's': sec = v = ganttdigits(s, &i, 2); break;
+        case 'S':
+            ms = v = ganttdigits(s, &i, 3);
+            for (iz got = i-beg; got < 3; got++) {
+                ms *= 10;
+            }
+            break;
+        case 'A':
+        case 'a':
+            half = word==i+2 && lowercase(s[i+1])=='m' ? 1 + (lowercase(s[i])=='p') : 0;
+            v    = half ? 0 : -1;
+            i    = word;
+            break;
+        case 'X':
+        case 'x':
+            unix = v = ganttdigits(s, &i, 15);
+            unix = c=='X' && v<=(i64)1e12 ? v*1000 : v;
+            break;
+        case 'Z': {
+            i64 sign = i<s.len && s[i]=='-' ? -1 : 1;
+            if (i<s.len && lowercase(s[i])=='z') {
+                i++;
+                break;
+            }
+            i  += i<s.len && (s[i]=='-' || s[i]=='+');
+            v   = i>beg ? ganttdigits(s, &i, 2) : -1;
+            i  += i<s.len && s[i]==':';
+            off = ganttdigits(s, &i, 2);
+            off = sign * (v*60 + (off<0 ? 0 : off));
+        } break;
+        case 'd':  // a weekday's name says nothing new
+            i = word;
+            break;
+        case ' ':
+            for (; i<s.len && whitespace(s[i]); i++) {}
+            break;
+        case '[': {
+            iz  close = find(cuthead(fmt, k), "]");
+            Str text  = span(fmt.data+k+1, fmt.data+(close<0 ? fmt.len : k+close));
+            n = close<0 ? fmt.len-k : close+1;
+            v = startswith(cuthead(s, i), text) ? 0 : -1;
+            i += v ? 0 : text.len;
+        } break;
+        default:
+            n = 1;
+            v = i<s.len && s[i]==c ? 0 : -1;
+            i++;
+        }
+        ok = v >= 0;
+        r.day |= cpin("YMDXx", c);
+    }
+    h = half ? h%12 + 12*(half==2) : h;
+    ok = ok && i==s.len && mo>=1 && mo<=12 && d>=1 && d<=chartmonthdays(y, mo) &&
+         mi<60 && sec<60 && (h<24 || (h==24 && !mi && !sec && !ms));
+    r.ok  = ok;
+    r.day = ok && r.day;
+    r.ms  = !ok ? 0 : unix>=0 ? unix :
+            epochdays(y, mo, d)*GT_DAY + ((h*60 + mi - off)*60 + sec)*1000 + ms;
+    return r;
+}
+
+// s as a time: as the chart's dateFormat has it, else as one would read it.
+static GanttTime ganttdate(GanttParse *g, Str s)
+{
+    static Str const others[] = {
+        "HH:mm", "HH:mm:ss", "h:mm A", "YYYY/MM/DD", "YYYY/MM/DD HH:mm", "YYYY.MM.DD",
+        "MM/DD/YYYY", "MM/DD/YYYY HH:mm", "MM/DD/YY", "D MMM YYYY", "D-MMM-YYYY", "D MMM YY",
+        "MMM D YYYY", "MMM YYYY",
+    };
+    GanttTime r = gantttime(s, g->format);
+    if (!r.ok) {
+        ChartDate d = isodate(s);
+        r.ok  = d.ok;
+        r.ms  = d.ok ? d.ms : 0;
+        r.day = d.ok;
+    }
+    for (i32 i = 0; i<countof(others) && !r.ok; i++) {
+        r = gantttime(s, others[i]);
+    }
+    return r;
+}
+
+// s as a length of time: 3d, 1.5h, 2 weeks.
+static GanttTime gantttook(Str s)
+{
+    static struct { Str name; f64 ms; } const units[] = {  // or months, below 0
+        {"ms", 1},        {"s", 1e3},     {"sec", 1e3},    {"second", 1e3},
+        {"m", 6e4},       {"min", 6e4},   {"minute", 6e4},
+        {"h", 3.6e6},     {"hr", 3.6e6},  {"hour", 3.6e6}, {"d", 8.64e7}, {"day", 8.64e7},
+        {"w", 6.048e8},   {"wk", 6.048e8}, {"week", 6.048e8},
+        {"mo", -1},       {"month", -1},  {"y", -12},      {"yr", -12},   {"year", -12},
+    };
+    GanttTime r = {};
+    iz i = 0;
+    for (; i<s.len && (digit(s[i]) || s[i]=='.'); i++) {}
+    Float f    = chartnum(takehead(s, i));
+    Str   unit = trimleft(cuthead(s, i));
+    f64   ms   = unit=="M" ? -1 : 0;
+    for (i32 k = 0; k<countof(units) && ms==0; k++) {
+        Str u = units[k].name;
+        b32 s = u.len>1 && unit.len==u.len+1 && lowercase(unit[u.len])=='s';
+        ms = equalfold(u, takehead(unit, unit.len-s)) ? units[k].ms : 0;
+    }
+    f64 months = ms<0 ? -ms*f.val : 0;
+    f64 whole  = chartfloor(months);
+    r.ok = f.ok && ms!=0 && f.val*(ms<0 ? -ms*2.6784e9 : ms)<1e14;  // some 3,000 years
+    if (r.ok) {
+        r.months = (i64)whole;
+        r.ms     = (i64)((ms<0 ? (months - whole)*2.592e9 : f.val*ms) + 0.5);
+    }
+    return r;
+}
+
+// The time a length of time after ms: a month on from the 31st may be the
+// 30th.
+static i64 ganttafter(i64 ms, GanttTime t)
+{
+    if (t.months) {
+        i64   day = chartfloordiv(ms, GT_DAY);
+        Civil c   = civil(day*GT_DAY);
+        i64   m   = c.month - 1 + t.months;
+        i64   y   = c.year + m/12;
+        i64   d   = chartmonthdays(y, m%12 + 1);
+        ms += (epochdays(y, m%12 + 1, c.day<d ? c.day : d) - day)*GT_DAY;
+    }
+    return ms + t.ms;
+}
+
+// What is after a task's colon.
+struct GanttData {
+    b32       ok;
+    i32       how;       // GTK_*
+    Str       id;
+    Str       after;     // the names of those it begins after
+    Str       until;     // and of those it ends before
+    GanttTime beg, end;
+    GanttTime lasts;     // a length, if it has no end
+};
+
+// Whether s, where a time may be, is a task's own name: one word with a
+// letter in it, or a short one, or nothing. 2024-02-30, Q1 2024 and 2024Q1
+// are times that nobody can read.
+static b32 ganttown(Str s)
+{
+    b32 abc = s.len <= 3;
+    b32 one = 1;
+    i32 row = 0;  // digits
+    for (iz i = 0; i < s.len; i++) {
+        row  = digit(s[i]) ? row + 1 : 0;
+        abc |= letter(s[i]) || s[i]>=0x80;
+        one &= !whitespace(s[i]) && s[i]!='/' && !(row==4 && digit(s[0]));
+    }
+    return abc && one;
+}
+
+// Whether the colon at i is one of a time of day, 9:30, and not before a
+// length, 2:30m.
+static b32 ganttclock(Str s, iz i)
+{
+    b32 clock = i>0 && i+2<s.len && digit(s[i-1]) && digit(s[i+1]) && digit(s[i+2]);
+    b32 more  = i+3<s.len && digit(s[i+3]);
+    return clock && !more && !gantttook(trim(cut(cuthead(s, i+1), ',').head)).ok;
+}
+
+// Reads tags, a task's own name, when it begins (else that is when the one
+// before it ends), and when it ends or how long it takes: done, a1, after x
+// y, 3d. A milestone may have one time alone.
+static GanttData ganttdata(GanttParse *g, Str s)
+{
+    static struct { Str name; i32 how; } const tags[] = {
+        {"active", GTK_ACTIVE}, {"done", GTK_DONE}, {"crit", GTK_CRIT},
+        {"milestone", GTK_STONE}, {"vert", GTK_STONE | GTK_VERT},
+    };
+    GanttData r = {};
+    Str part[3] = {};
+    i32 n       = 0;
+    for (Cut c = {{}, s, 1}; c.ok;) {
+        c = cut(c.tail, ',');
+        Str t = trim(c.head);
+        i32 k = 0;
+        for (; k<countof(tags) && !equalfold(tags[k].name, t); k++) {}
+        if (k < countof(tags)) {
+            r.how |= tags[k].how;
+        } else if (!t.len && !c.ok && n) {
+            // A comma too many
+        } else if (n == countof(part)) {
+            return r;
+        } else {
+            part[n++] = t;
+        }
+    }
+    b32 point = r.how & GTK_STONE;
+    if (point && (!n || startswith(part[n-1], "after "))) {
+        r.lasts.ok = 1;
+    } else if (n) {
+        Str last = part[--n];
+        r.lasts  = gantttook(last);
+        r.end    = r.lasts.ok ? GanttTime{} : ganttdate(g, last);
+        r.until  = startswith(last, "until ") ? trim(cuthead(last, 6)) : Str{};
+    }
+
+    Str from = n ? part[n-1] : Str{};
+    r.after = startswith(from, "after ") ? trim(cuthead(from, 6)) : Str{};
+    r.beg   = r.after.len ? GanttTime{} : ganttdate(g, from);
+    b32 begs = r.after.len || r.beg.ok;
+    if (point && !begs && r.end.ok) {
+        r.beg      = r.end;
+        r.end      = {};
+        r.lasts.ok = 1;
+    }
+    r.id = n==2 ? part[0] : begs ? Str{} : from;
+    r.ok = (n==2 ? begs || !from.len : n<2 && ganttown(r.id)) && find(r.id, ":")<0 &&
+           (r.lasts.ok || r.until.len || (r.end.ok && (begs || !from.len)));
+    return r;
+}
+
+// The day a time is on, from 1970's first.
+static i64 ganttday(i64 ms) { return chartfloordiv(ms, GT_DAY); }
+
+static b32 ganttamong(i64 *v, i32 n, i64 x)
+{
+    i32 i = 0;
+    for (; i<n && v[i]!=x; i++) {}
+    return i < n;
+}
+
+// Whether nobody works on a day.
+static b32 ganttoff(GanttParse *g, i64 day)
+{
+    i32 which = 1 << ((day%7 + 11) % 7);  // 1970's first was a Thursday
+    i32 week  = g->week | (g->weekends ? (g->friday ? 32|64 : 64|1) : 0);
+    g->steps -= 1 + g->noff + g->non;
+    if (g->steps < 0) {
+        plotlarge(&g->p);
+        return 0;
+    }
+    return !ganttamong(g->on, g->non, day) && (week&which || ganttamong(g->off, g->noff, day));
+}
+
+// Adds a list's days to those off, or to those that aren't.
+static void ganttdays(GanttParse *g, Str s, b32 on)
+{
+    for (iz i = 0; i < s.len;) {
+        for (; i<s.len && (whitespace(s[i]) || s[i]==','); i++) {}
+        iz beg = i;
+        for (; i<s.len && !whitespace(s[i]) && s[i]!=','; i++) {}
+        Str       word = span(s.data+beg, s.data+i);
+        GanttTime t    = ganttdate(g, word);
+        i32       k    = 0;
+        for (; k<7 && !equalfold(chartdaynames[k], word); k++) {}
+        if (t.ok && t.day && (on ? g->non : g->noff)==GT_DAYMAX) {
+            plotlarge(&g->p);
+            return;
+        } else if (t.ok && t.day) {
+            (on ? g->on : g->off)[on ? g->non++ : g->noff++] = ganttday(t.ms);
+        } else if (k < 7) {
+            g->week = on ? g->week & ~(1<<k) : g->week | 1<<k;
+        } else if (equalfold(word, "weekends") || equalfold(word, "weekend")) {
+            g->weekends = !on;
+        }
+    }
+}
+
+// The task a name is of, or -1: the last one's that has it for its own, else
+// one that goes by it, or by the name Mermaid gives those without their own:
+// task1, task2, ...
+static i32 ganttfind(GanttParse *g, Str name)
+{
+    i32 r = -1;
+    for (i32 i = 0; i<g->ntasks && name.len; i++) {
+        r = g->tasks[i].id==name ? i : r;
+    }
+    for (i32 i = 0; i<g->ntasks && r<0; i++) {
+        r = equalfold(g->tasks[i].name, name) ? i : r;
+    }
+    iz  at  = 4;
+    i64 nth = startswith(name, "task") ? ganttdigits(name, &at, 4) : -1;  // of those without an id
+    for (i32 i = 0; i<g->ntasks && r<0 && nth>0 && at==name.len; i++) {
+        nth -= !g->tasks[i].id.len;
+        r    = nth ? r : i;
+    }
+    return r;
+}
+
+// The tasks a list of names is of, once all are known: x y.
+static GanttRefs ganttrefs(GanttParse *g, Str s)
+{
+    GanttRefs r     = {g->nrefs, 0};
+    i32       whole = ganttfind(g, s);  // one name of several words
+    for (iz i = 0; i<s.len && !g->p.why->set;) {
+        iz beg = i;
+        for (; i<s.len && (whole>=0 || !whitespace(s[i])); i++) {}
+        Str word = span(s.data+beg, s.data+i);
+        i32 k    = whole<0 ? ganttfind(g, word) : whole;
+        for (; i<s.len && whitespace(s[i]); i++) {}
+        if (k < 0) {
+            plotfail(&g->p, "no task is called ", word);
+        } else if (g->nrefs == GT_REFMAX) {
+            plotlarge(&g->p);
+        } else {
+            g->refs[g->nrefs++] = k;
+            r.n++;
+        }
+    }
+    return r;
+}
+
+// Works out when a task begins and ends, as far as those it waits for are.
+static void ganttwork(GanttParse *g, GanttTask *t)
+{
+    b32 ok = 1;
+    if (!t->known && t->next) {
+        ok     = t[-1].known == 2;
+        t->beg = t[-1].end;
+    } else if (!t->known) {  // after the last of them
+        for (i32 k = 0; k<t->first.n && ok; k++) {
+            GanttTask *o = g->tasks + g->refs[t->first.first+k];
+            ok     = o->known == 2;
+            t->beg = k && t->beg>o->end ? t->beg : o->end;
+        }
+    }
+    t->known = t->known ? t->known : ok;
+    if (t->known != 1) {
+        return;
+    }
+    for (i32 k = 0; k<t->last.n && ok; k++) {  // until the first of them
+        GanttTask *o = g->tasks + g->refs[t->last.first+k];
+        ok     = o->known > 0;
+        t->end = k && t->end<o->beg ? t->end : o->beg;
+    }
+    if (!ok) {
+        return;
+    }
+    t->known = 2;
+    if (t->lasts.ok) {  // a day off in it makes it a day longer
+        t->end = ganttafter(t->beg, t->lasts);
+    }
+    t->shown = t->end;
+    i32 row = 0;  // days off in a row
+    b32 off = 0;
+    b32 any = t->lasts.ok && (g->week || g->weekends || g->noff);
+    for (i64 d = t->beg + GT_DAY; any && d<=t->end && !g->p.why->set; d += GT_DAY) {
+        t->shown = off ? t->shown : t->end;
+        off      = ganttoff(g, ganttday(d));
+        t->end  += off ? (i64)GT_DAY : 0;
+        row      = off ? row + 1 : 0;
+        if (row > GT_NEVER) {
+            g->p.line = t->line;
+            plotfail(&g->p, "all days are off for ", t->name);
+        }
+    }
+}
+
+// Reads a task: its name, a colon, and what follows it. One in its name is
+// of that if what follows it isn't read. If it isn't one, there is a reason
+// only if it must be.
+static void gantttask(GanttParse *g, Str s, i32 section, b32 must)
+{
+    enum : i32 { COLONS = 8 };  // that are tried
+    PlotParse *p    = &g->p;
+    GanttData  d    = {};
+    Str        name = {};
+    Str        when = {};  // after the first colon
+    for (iz i = 0, k = 0; k<COLONS && !d.ok; k++) {
+        Str rest = cuthead(s, i);
+        iz  n    = find(rest, ":");
+        iz  m    = find(rest, SEQ_COLON);
+        b32 wide = m>=0 && (n<0 || m<n);
+        if (n<0 && m<0) {
+            break;
+        }
+        i   += wide ? m : n;
+        if (k && !wide && ganttclock(s, i)) {
+            i++;
+            continue;
+        }
+        name = trim(takehead(s, i));
+        i   += wide ? SEQ_COLON.len : 1;
+        when = k ? when : trim(cuthead(s, i));
+        d    = ganttdata(g, cuthead(s, i));
+    }
+    if (!d.ok || !name.len) {
+        b32 whole = d.ok || !when.len;  // no name, or nothing after a colon
+        if (must) {
+            plotfail(p, whole ? Str("can't read ") : Str("can't read when it is: "), whole ? s : when);
+        }
+        return;
+    }
+    b32 next = !d.beg.ok && !d.after.len;
+    if (g->ntasks == DG_BOXMAX) {
+        plotlarge(p);
+    } else if (next && !g->ntasks) {
+        plotfail(p, "the first task doesn't say when it begins");
+    } else {
+        GanttTask *t = g->tasks + g->ntasks;
+        t->name    = plotname(p, plottext(p, name));
+        t->id      = d.id;
+        t->line    = p->line;
+        t->how     = d.how;
+        t->section = section;
+        t->known   = d.beg.ok;
+        t->beg     = d.beg.ms;
+        t->end     = d.end.ms + (d.end.ok && d.end.day && g->whole ? (i64)GT_DAY : 0);
+        t->clock   = (d.beg.ok && !d.beg.day) || (d.end.ok && !d.end.day);
+        t->next    = next;
+        t->after   = d.after;
+        t->until   = d.until;
+        t->lasts   = d.lasts;
+        g->days   |= d.beg.day || d.end.day;
+        g->ntasks++;
+    }
+}
+
+// The section of that name, a new one if there is none yet.
+static i32 ganttsection(GanttParse *g, Str name)
+{
+    i32 r = 0;
+    for (; r<g->nsections && g->sections[r]!=name; r++) {}
+    if (r == DG_BOXMAX) {
+        plotlarge(&g->p);
+    } else if (r == g->nsections) {
+        g->sections[g->nsections++] = name;
+    }
+    return r;
+}
+
+// Reads all lines but those that say how times are written.
+static void ganttlines(GanttParse *g, DgLine l)
+{
+    static Str const none[] = {  // nothing that is drawn here
+        "dateFormat", "axisFormat", "tickInterval", "todayMarker", "topAxis",
+        "inclusiveEndDates",
+    };
+    PlotParse *p       = &g->p;
+    i32        section = -1;
+    for (; l.ok && !p->why->set; l = dgline(p->x)) {
+        p->line = p->x->line;
+        Str s   = plotline(l.s);
+        for (; endswith(s, ";") && !dgentityends(s); s = trimright(cuttail(s, 1))) {}
+        Str w   = dgword(s);
+        Str arg = trimleft(cuthead(s, w.len));
+        i32 k   = 0;
+        arg = trimleft(cuthead(arg, startswith(arg, ":")));
+        for (; k<countof(none) && !equalfold(none[k], w); k++) {}
+        if (!s.len || k<countof(none) || plotsaid(p, s)) {
+            // Nothing more
+        } else if (equalfold(w, "section")) {
+            section = ganttsection(g, plotcut(p, plottext(p, arg)));
+        } else if (equalfold(w, "excludes") || equalfold(w, "includes")) {
+            ganttdays(g, arg, equalfold(w, "includes"));
+        } else if (equalfold(w, "weekend") && (equalfold(arg, "friday") || equalfold(arg, "saturday"))) {
+            g->friday = equalfold(arg, "friday");
+        } else {  // a line of another kind may be a task's too: Call them :3d
+            b32 other = equalfold(w, "click") || equalfold(w, "href") || equalfold(w, "call") ||
+                        equalfold(w, "weekday");
+            gantttask(g, s, section, !other);
+        }
+    }
+}
+
+// Finds how times are written, wherever that is said.
+static void ganttformats(GanttParse *g, DgScan x, DgLine l)
+{
+    g->format = "YYYY-MM-DD";
+    for (; l.ok; l = dgline(&x)) {
+        Str s   = plotline(l.s);
+        Str w   = dgword(s);
+        Str arg = trimleft(cuthead(s, w.len));
+        arg = trim(cut(cuthead(arg, startswith(arg, ":")), ';').head);
+        b32 real = arg.len <= GT_FMTMAX;  // it is gone through for each time
+        if (equalfold(w, "dateFormat") && arg.len && real) {
+            g->format = arg;
+        } else if (equalfold(w, "axisFormat") && real) {
+            g->axis = arg;
+        } else if (equalfold(w, "inclusiveEndDates")) {
+            g->whole = 1;
+        }
+    }
+    g->axis = charttimebad(g->axis)<0 ? g->axis : Str("");
+}
+
+// How a readout shows times, the last of them being end: by the clock if
+// none says what day it is, and numbers from 0 on, which aren't dates, as
+// the axis does. Empty for the day, and the time if it has one.
+static Str ganttclocks(GanttParse *g, i64 end)
+{
+    b32 number = g->format=="X" || g->format=="x";
+    b32 sec    = number;
+    b32 ms     = g->format == "x";
+    for (iz i = 0; i < g->format.len; i++) {
+        sec |= g->format[i] == 's';
+        ms  |= g->format[i] == 'S';
+    }
+    Str clock = ms ? Str("%H:%M:%S.%L") : sec ? Str("%H:%M:%S") : Str("%H:%M");
+    if (number && end<=365*(i64)GT_DAY) {
+        return g->axis.len ? g->axis : end<=GT_DAY ? clock : Str("");
+    }
+    return g->days ? Str("") : clock;
+}
+
+// Writes the x of a layer: the same for all, as they share the axis.
+static void ganttx(Buf *b, GanttParse *g, Str field, GanttBand all)
+{
+    print(b, "\"x\":{\"field\":\"");
+    print(b, field);
+    print(b, "\",\"type\":\"temporal\",\"title\":null,\"format\":");
+    printjsonstr(b, g->clock);
+    print(b, ",\"axis\":{\"format\":");
+    printjsonstr(b, g->axis);
+    print(b, "},\"scale\":{\"domain\":[");
+    print(b, all.beg);
+    print(b, ",");
+    print(b, all.end);
+    print(b, "],\"padding\":8}}");  // for the dots at both ends
+}
+
+// Writes the color of a layer's tasks, after its x: their section's.
+static void ganttcolor(Buf *b, GanttParse *g)
+{
+    if (!g->nsections) {
+        return;
+    }
+    print(b, ",\"color\":{\"field\":\"Section\",\"type\":\"nominal\",\"title\":null,"
+             "\"sort\":null,\"scale\":{\"domain\":[");
+    for (i32 i = 0; i < g->nsections; i++) {
+        print(b, i ? Str(",") : Str(""));
+        printjsonstr(b, g->sections[i]);
+    }
+    print(b, "]}}");
+}
+
+// Writes the layer of all tasks drawn one way.
+static void ganttlayer(Buf *b, GanttParse *g, i32 how)
+{
+    print(b, "{\"transform\":[{\"filter\":{\"field\":\"how\",\"equal\":");
+    print(b, (i64)how);
+    print(b, "}}],\"mark\":{");
+    print(b, how&GTK_STONE ? Str("\"type\":\"point\",\"filled\":true,\"size\":90") :
+                             Str("\"type\":\"bar\",\"size\":14"));
+    print(b, how&GTK_DONE ? Str(",\"opacity\":0.45") : Str(",\"opacity\":1"));
+    print(b, how&GTK_CRIT ? Str(",\"stroke\":\"canvastext\",\"strokeWidth\":2") : Str(""));
+    print(b, "},\"encoding\":{");
+    Str sep = "";
+    if (how & (GTK_DONE | GTK_CRIT | GTK_ACTIVE)) {
+        print(b, "\"detail\":{\"field\":\"State\",\"type\":\"nominal\"}");
+        sep = ",";
+    }
+    if (how & GTK_LONE) {
+        print(b, sep);
+        print(b, "\"color\":{\"value\":\"gray\"}");
+        sep = ",";
+    }
+    if (!(how & GTK_STONE)) {
+        print(b, sep);
+        print(b, "\"x2\":{\"field\":\"End\",\"format\":");
+        printjsonstr(b, g->clock);
+        print(b, "}");
+    }
+    print(b, "}}");
+}
+
+// What t waits for, when nothing more can be known and something of t isn't:
+// a task of which something it needs isn't either.
+static GanttTask *ganttwaits(GanttParse *g, GanttTask *t)
+{
+    GanttRefs  of   = t->known ? t->last : t->first;
+    i32        need = t->known ? 1 : 2;
+    GanttTask *r    = !t->known && t->next ? t - 1 : t;
+    for (i32 k = 0; k<of.n && r==t; k++) {
+        GanttTask *o = g->tasks + g->refs[of.first+k];
+        r = o->known<need ? o : t;
+    }
+    return r;
+}
+
+// Of the tasks that wait for one another around a circle that t waits for,
+// the first.
+static GanttTask *ganttcircle(GanttParse *g, GanttTask *t)
+{
+    for (i32 i = 0; i < g->ntasks; i++) {  // after as many steps it goes around
+        t = ganttwaits(g, t);
+    }
+    GanttTask *r = t;
+    for (GanttTask *o = ganttwaits(g, t); o != t; o = ganttwaits(g, o)) {
+        r = o<r ? o : r;
+    }
+    return r;
+}
+
+// A Gantt chart, whose lines follow in x after its first, which ended in
+// rest; null with why set.
+static Diagram *ganttparse(Arena *perm, Arena scratch, DgScan *x, Str rest, Str title, ChartWhy *why)
+{
+    GanttParse g = {};
+    PlotParse *p = &g.p;
+    p->perm    = perm;
+    p->scratch = &scratch;
+    p->x       = x;
+    p->why     = why;
+    p->line    = x->line;
+    p->title   = title.len ? plottext(p, title) : Str{};
+    p->names   = chartalloc<Str>(&scratch, DG_BOXMAX);
+    g.tasks    = chartalloc<GanttTask>(&scratch, DG_BOXMAX);
+    g.sections = chartalloc<Str>(&scratch, DG_BOXMAX);
+    g.refs     = chartalloc<i32>(&scratch, GT_REFMAX);
+    g.off      = chartalloc<i64>(&scratch, GT_DAYMAX);
+    g.on       = chartalloc<i64>(&scratch, GT_DAYMAX);
+    g.steps    = GT_STEPS;
+    if (!p->names || !g.tasks || !g.sections || !g.refs || !g.off || !g.on) {
+        plotlarge(p);
+        return 0;
+    }
+    ganttformats(&g, *x, {rest, 1});
+    ganttlines(&g, {rest, 1});
+    if (!why->set && !g.ntasks) {
+        whyset(why, "nothing to draw");
+    }
+
+    for (i32 i = 0; i<g.ntasks && !why->set; i++) {
+        p->line          = g.tasks[i].line;
+        if (g.days && g.tasks[i].clock) {
+            plotfail(p, "can't tell what day ", g.tasks[i].name, " is on");
+        }
+        g.tasks[i].first = ganttrefs(&g, g.tasks[i].after);
+        g.tasks[i].last  = ganttrefs(&g, g.tasks[i].until);
+    }
+    for (i32 was = -1, sum = 0; sum!=was && !why->set;) {  // until no more is known
+        was = sum;
+        sum = 0;
+        for (i32 i = 0; i < g.ntasks; i++) {
+            ganttwork(&g, g.tasks + i);
+            sum += g.tasks[i].known;
+        }
+    }
+    b32       kinds[GTK_ALL] = {};
+    GanttBand all            = {};
+    for (i32 i = 0; i<g.ntasks && !why->set; i++) {
+        GanttTask *t = g.tasks + i;
+        p->line = t->line;
+        if (t->known < 2) {
+            t       = ganttcircle(&g, t);
+            p->line = t->line;
+            plotfail(p, "can't tell when ", t->name, " is, as it waits for itself");
+        }
+        if (t->how & GTK_STONE) {  // in the middle of its time
+            t->beg  += (t->end - t->beg)/2;
+            t->shown = t->beg;
+        }
+        t->how |= t->section<0 && g.nsections ? (i32)GTK_LONE : 0;
+        kinds[t->how] = 1;
+        all.beg = i && all.beg<t->beg ? all.beg : t->beg;
+        all.end = i && all.end>t->shown ? all.end : t->shown;
+    }
+    if (why->set) {
+        return 0;
+    }
+    g.clock = ganttclocks(&g, all.end);
+    g.axis  = g.axis.len || g.days ? g.axis : g.clock;
+
+    // Days off, those in a row as one
+    GanttBand *bands  = chartalloc<GanttBand>(&scratch, GT_BANDMAX);
+    i32        nbands = 0;
+    b32        some   = bands && (g.week || g.weekends || g.noff);
+    for (i64 d = ganttday(all.beg); some && d*GT_DAY<all.end && !why->set; d++) {
+        i64 beg = d*GT_DAY>all.beg ? d*GT_DAY : all.beg;
+        i64 end = (d+1)*GT_DAY<all.end ? (d+1)*GT_DAY : all.end;
+        if (!ganttoff(&g, d)) {
+            // Work goes on
+        } else if (nbands && bands[nbands-1].end==beg) {
+            bands[nbands-1].end = end;
+        } else if (nbands == GT_BANDMAX) {  // too many to see
+            nbands = 0;
+            break;
+        } else {
+            bands[nbands++] = {beg, end};
+        }
+    }
+
+    DgName name = plotaxname(p, "Gantt chart, ", " task: ", " tasks: ");
+    iz     need = 24000 + 6*(p->title.len + name.len) + 120*g.axis.len + nbands*(iz)80;
+    for (i32 i = 0; i < g.nsections; i++) {
+        need += 2*(6*g.sections[i].len + 3);  // for the tasks, and for the lines
+    }
+    for (i32 i = 0; i < g.ntasks; i++) {
+        i32 at = g.tasks[i].section;
+        need += 12*g.tasks[i].name.len + 6*(at<0 ? 0 : g.sections[at].len) + 200;
+    }
+    u8 *room = why->set ? 0 : chartalloc<u8>(&scratch, need);
+    if (!room) {
+        plotlarge(p);
+        return 0;
+    }
+
+    static struct { Str name; i32 how; } const states[] = {
+        {"done", GTK_DONE}, {"active", GTK_ACTIVE}, {"critical", GTK_CRIT},
+    };
+    Buf b = chartstackbuf(room, need);
+    plothead(p, &b, &name);
+    print(&b, ",\"width\":\"container\",\"height\":{\"step\":24},\"data\":{\"values\":[");
+    for (i32 i = 0; i < g.ntasks; i++) {
+        GanttTask *t = g.tasks + i;
+        print(&b, i ? Str(",{\"Task\":") : Str("{\"Task\":"));
+        printjsonstr(&b, t->name);
+        if (t->section >= 0) {
+            print(&b, ",\"Section\":");
+            printjsonstr(&b, g.sections[t->section]);
+        }
+        print(&b, ",\"Start\":");
+        print(&b, t->beg);
+        print(&b, ",\"End\":");
+        print(&b, t->shown);
+        print(&b, ",\"how\":");
+        print(&b, (i64)t->how);
+        Str sep = ",\"State\":\"";
+        for (i32 k = 0; k < countof(states); k++) {
+            if (t->how & states[k].how) {
+                print(&b, sep);
+                print(&b, states[k].name);
+                sep = ", ";
+            }
+        }
+        print(&b, sep==", " ? Str("\"}") : Str("}"));
+    }
+    print(&b, "]},\"layer\":[");
+    for (i32 i = 0; i < nbands; i++) {
+        print(&b, i ? Str(",{\"from\":") : Str("{\"data\":{\"values\":[{\"from\":"));
+        print(&b, bands[i].beg);
+        print(&b, ",\"to\":");
+        print(&b, bands[i].end);
+        print(&b, "}");
+    }
+    if (nbands) {
+        print(&b, "]},\"mark\":{\"type\":\"rect\",\"color\":\"gray\",\"opacity\":0.15,\"tooltip\":null},"
+                  "\"encoding\":{");
+        ganttx(&b, &g, "from", all);
+        print(&b, ",\"x2\":{\"field\":\"to\"}}},");
+    }
+    print(&b, "{\"encoding\":{\"y\":{\"field\":\"Task\",\"type\":\"nominal\",\"title\":null,"
+              "\"axis\":{\"labelLimit\":300},\"sort\":[");
+    for (i32 i = 0; i < g.ntasks; i++) {
+        print(&b, i ? Str(",") : Str(""));
+        printjsonstr(&b, g.tasks[i].name);
+    }
+    print(&b, "]},");
+    ganttx(&b, &g, "Start", all);
+    ganttcolor(&b, &g);
+    print(&b, "},\"layer\":[");
+    b32 more = 0;
+    for (i32 i = 0; i < GTK_ALL; i++) {
+        if (kinds[i]) {
+            print(&b, more ? Str(",") : Str(""));
+            ganttlayer(&b, &g, i);
+            more = 1;
+        }
+    }
+    print(&b, "]}");
+    for (i32 lone = 0; lone <= GTK_LONE; lone += GTK_LONE) {  // the lines through all
+        Str sep = ",{\"transform\":[{\"filter\":{\"field\":\"how\",\"oneOf\":[";
+        for (i32 i = 0; i < GTK_ALL; i++) {
+            if (kinds[i] && i&GTK_VERT && (i&GTK_LONE)==lone) {
+                print(&b, sep);
+                print(&b, (i64)i);
+                sep = ",";
+            }
+        }
+        if (sep == ",") {
+            print(&b, "]}}],\"mark\":\"rule\",\"encoding\":{");
+            ganttx(&b, &g, "Start", all);
+            if (lone) {
+                print(&b, ",\"color\":{\"value\":\"gray\"}");
+            } else {
+                ganttcolor(&b, &g);
+            }
+            print(&b, ",\"detail\":{\"field\":\"Task\",\"type\":\"nominal\"}}}");
+        }
+    }
+    print(&b, "]}");
+    assert(b.len <= need);
+    return plotdone(p, &b, &name);
+}
+
+// Whether a text's first bracket has its partner before the end, and the
+// rest is a text with brackets of its own: () and exec(), [i][j].
+static b32 mindcalls(Str s)
+{
+    u8  open   = s.len ? s[0] : 0;
+    u8  shut   = open=='(' ? ')' : open=='[' ? ']' : '}';
+    i32 depth  = 0;
+    b32 before = 0;
+    for (iz i = 0; i<s.len && open!=')'; i++) {
+        depth  += (s[i]==open) - (s[i]==shut);
+        before |= !depth && i+1<s.len;
+    }
+    return before && !depth;
+}
+
+
+// Parsing mindmaps
+
+struct MindParse {
+    Arena    *perm;
+    DgScan   *x;
+    ChartWhy *why;
+    MindNode *nodes;
+    iz       *indent;  // of each: blanks before it
+    i32       n;
+    iz        textlen;
+};
+
+// How a topic is written: in brackets directly after its id or at its
+// line's start, to the line's end, else as it is: Paging (virtual memory).
+// In quotes it may go on over lines.
+static MindNode mindnode(MindParse *p, Str s)
+{
+    static struct { Str open, close; i32 shape; } const kinds[] = {
+        {"((", "))", BXS_CIRCLE},  {"(-", "-)", BXS_STADIUM}, {"(", ")", BXS_ROUND},
+        {"))", "((", BXS_HEXAGON}, {")",  "(",  BXS_STADIUM},  // a bang, a cloud
+        {"{{", "}}", BXS_HEXAGON}, {"[",  "]",  BXS_RECT},
+    };
+    MindNode r = {};
+    r.shape = BXS_BARE;
+    iz at = 0;
+    for (; at<s.len && !cpin("([{)", s[at]); at++) {}
+    Str rest = cuthead(s, at);
+    b32 text = mindcalls(rest) || takehead(s, at)=="O";  // O(n) isn't a box named O
+    for (i32 k = 0; k<countof(kinds) && r.shape==BXS_BARE; k++) {
+        if (!startswith(rest, kinds[k].open) || (at && whitespace(s[at-1]))) {
+            continue;
+        }
+        Str in = cuthead(rest, kinds[k].open.len);
+        if (startswith(in, "\"") && find(cuthead(in, 1), "\"")<0) {
+            iz  beg = in.data - p->x->s.data;
+            Str all = cuthead(p->x->s, beg);
+            iz  end = find(cuthead(all, 1), "\"") + 2;
+            if (end>1 && startswith(trimleft(cuthead(all, end)), kinds[k].close)) {
+                r.label = takehead(all, end);
+                r.shape = kinds[k].shape;
+                dgseek(p->x, beg + end + find(cuthead(all, end), kinds[k].close) + kinds[k].close.len);
+            }
+        } else if (endswith(in, kinds[k].close)) {
+            Str label  = trim(cuttail(in, kinds[k].close.len));
+            b32 quoted = label.len>2 && label[0]=='"' && find(cuthead(label, 1), "\"")==label.len-2;
+            if (label.len && label!="\"\"" && (quoted || !text)) {  // fork() is a text too
+                r.label = label;
+                r.shape = kinds[k].shape;
+            }
+        }
+    }
+    r.label = r.shape==BXS_BARE ? s : r.label;
+    r.label = dgtext(p->perm, r.label, DGT_QUOTES | DGT_BOX | DGT_MARKED);
+    if (!r.label.data) {
+        whyset(p->why, "too large to draw");
+    }
+    return r;
+}
+
+// Reads a line: a topic, under the last one before it that has fewer blanks
+// before it. Icons and classes say nothing here.
+static void mindline(MindParse *p, Str s)
+{
+    iz in = 0;
+    for (iz i = s.data - p->x->s.data; i>0 && (p->x->s[i-1]==' ' || p->x->s[i-1]=='\t'); i--) {
+        in++;
+    }
+    static Str const extras[] = {":::", "::icon("};
+    for (i32 k = 0; k < countof(extras); k++) {
+        iz i = find(s, extras[k]);
+        s = i>=0 ? trimright(takehead(s, i)) : s;
+    }
+    if (!s.len) {
+        return;
+    } else if (p->n == DG_BOXMAX) {
+        whyset(p->why, "too large to draw");
+        return;
+    }
+    MindNode r = mindnode(p, s);
+    i32      k = p->n - 1;
+    for (; k>=0 && p->indent[k]>=in; k--) {}
+    MindNode *up = k<0 ? 0 : p->nodes + k;
+    r.parent = k;
+    r.depth  = up ? up->depth + 1 : 0;
+    r.branch = !up ? -1 : up->branch;
+    if (up && !up->depth) {  // the next one of its
+        r.branch = 0;
+        for (i32 i = 0; i < p->n; i++) {
+            r.branch += p->nodes[i].parent == k;
+        }
+    }
+    if (up) {
+        up->inner = 1;
+    }
+    p->textlen     += r.label.len;
+    p->indent[p->n] = in;
+    p->nodes[p->n++] = r;
+}
+
+// A mindmap, whose lines follow in x after its first, which ended in rest;
+// null with why set.
+static Diagram *mindparse(Arena *perm, Arena scratch, DgScan *x, Str rest, Str title, ChartWhy *why)
+{
+    MindParse p = {};
+    p.perm   = perm;
+    p.x      = x;
+    p.why    = why;
+    p.nodes  = chartalloc<MindNode>(&scratch, DG_BOXMAX);
+    p.indent = chartalloc<iz>(&scratch, DG_BOXMAX);
+    if (!p.nodes || !p.indent) {
+        whyset(why, "too large to draw");
+    }
+    for (DgLine l = {rest, 1}; l.ok && !why->set; l = dgline(x)) {
+        mindline(&p, plotline(l.s));
+    }
+    if (!why->set && !p.n) {
+        whyset(why, "nothing to draw");
+    }
+    if (why->set) {
+        return 0;
+    }
+
+    DgName name = {};
+    title = dgtext(perm, title, DGT_QUOTES);
+    nameput(&name, title);
+    if (!name.len) {
+        nameall(&name, "Mindmap, ", " topic: ", " topics: ", &p.nodes->label, sizeof(*p.nodes), p.n);
+    }
+    Diagram *d = chartalloc<Diagram>(perm, 1);
+    if (d) {
+        d->title   = title;
+        d->name    = namekeep(perm, &name, {});
+        d->mind    = dgkeep(perm, p.nodes, p.n);
+        d->nmind   = p.n;
+        d->textlen = p.textlen + title.len;
+    }
+    if (!d || !title.data || !d->name.data || !d->mind) {
+        whyset(why, "too large to draw");
+        return 0;
+    }
+    return d;
+}
+
+
 // Parsing any diagram
 
-// Why a diagram isn't drawn, by its first word, which names its kind. Of
-// Mermaid's kinds the first ones here are planned.
+// Why a diagram isn't drawn, by its first word, which names its kind.
 static void dgotherkind(ChartWhy *why, Str word)
 {
-    enum : i32 { PLANNED = 3 };
     static Str const kinds[] = {
-        "pie", "gantt", "mindmap",
         "gitGraph", "journey", "timeline",
         "quadrantChart", "requirementDiagram", "requirement", "C4Context",
         "C4Container", "C4Component", "C4Dynamic", "C4Deployment",
@@ -5005,7 +6386,7 @@ static void dgotherkind(ChartWhy *why, Str word)
     };
     for (i32 i = 0; i < countof(kinds); i++) {
         if (equalfold(kinds[i], word)) {
-            whyset(why, kinds[i], i<PLANNED ? Str(" isn't drawn here yet") : Str(" isn't drawn here"));
+            whyset(why, kinds[i], " isn't drawn here");
             return;
         }
     }
@@ -5063,6 +6444,12 @@ static Diagram *diagramparse(Arena *perm, Arena scratch, Str src, Str *why)
             whyset(&w, "nothing to draw");
         } else if (equalfold(word, "sequenceDiagram")) {
             r = seqparse(perm, scratch, &x, rest, title, &w);
+        } else if (equalfold(word, "pie")) {
+            r = pieparse(perm, scratch, &x, rest, title, &w);
+        } else if (equalfold(word, "gantt")) {
+            r = ganttparse(perm, scratch, &x, rest, title, &w);
+        } else if (equalfold(word, "mindmap")) {
+            r = mindparse(perm, scratch, &x, rest, title, &w);
         } else if (kind) {
             r = flowparse(perm, scratch, &x, rest, title, kind, &w);
         } else {
@@ -7432,6 +8819,235 @@ static void boxdraw(DgDraw *w, Diagram *d, BoxLayout *l)
 }
 
 
+// Mindmaps
+//
+// The topics under another stand in a column at its right, around its
+// middle. Each has a part of the height for itself and all that are under
+// it, and the links to those leave it as one.
+
+enum : i32 {
+    MD_ALONG  = 28,   // from a topic to those under it
+    MD_TURN   = 12,   //   and to where its links turn
+    MD_CORNER = 6,
+    MD_LINES  = 4,    // between topics that are just their text
+    MD_NEXT   = 8,    //   others with none under them
+    MD_APART  = 12,   //   and all others
+    MD_WRAP   = 220,  // how wide its text may be
+    MD_ROUND  = 120,  //   and that in a circle
+};
+
+struct MindBox {
+    DgLines text;
+    i32     x, y;   // its left, and its middle
+    i32     w, h;
+    i32     gap;    // over it, if it isn't the first in its column
+    i32     top;    // of its part of the height
+    i32     high;   //   and how much that is
+    i32     kids;   // what those under it take of that
+    i32     at;     //   where the next of them begins
+    i32     first;  //   and which are the first and the last, or -1
+    i32     last;
+};
+
+struct MindLayout {
+    MindBox *boxes;
+    i32      w, h;
+    b32      any;  // the same for any greater width
+    b32      ok;   // no topic is too large
+};
+
+static iz mindroom(Diagram *d)  // that mindlayout takes at most
+{
+    iz each = sizeof(MindBox) + sizeof(DgLines);
+    return d->nmind*each + (2*d->textlen + 16*((iz)d->nmind + 1))*(iz)sizeof(Str) + 256;
+}
+
+static i32 mindfont(MindNode *n)
+{
+    return !n->depth ? CHART_BOLD : n->depth==1 ? CHART_TEXT : CHART_SMALL;
+}
+
+static b32 mindbare(MindNode *n)  // just its text
+{
+    return n->shape==BXS_BARE && !n->inner && n->depth;
+}
+
+// Text in the smallest circle it fits, unless it is too long to look for that.
+static DgLines mindround(Arena *a, DgFont *f, Str s, i32 font)
+{
+    i32 best = MD_ROUND;
+    f32 size = 1e9f;
+    for (i32 wrap = MD_ROUND; wrap>=MD_ROUND/3 && s.len<1000; wrap -= MD_ROUND/6) {
+        Arena   t = *a;
+        DgLines l = dgwrap(&t, f, s, font, (f32)wrap*f->u, 1);
+        f32     r = (f32)pdflen(l.w, l.h);
+        best = r < size ? wrap : best;
+        size = dgmin(r, size);
+    }
+    return dgwrap(a, f, s, font, (f32)best*f->u, 1);
+}
+
+// With text as wide as wrap, or where no others are under a topic as wide
+// as what is left of width there, if that is more. The circles' is as it is.
+static MindLayout mindlayout(Arena *a, DgFont *f, Diagram *d, DgLines *round, i32 wrap, f32 width)
+{
+    MindLayout r = {};
+    f32        u = f->u;
+    MindBox   *b = r.boxes = alloc<MindBox>(a, d->nmind);
+    i32        root = -1;  // the last one
+    r.ok = 1;
+    for (i32 i = 0; i < d->nmind; i++) {
+        MindNode *n     = d->mind + i;
+        b32       bare  = mindbare(n);
+        b32       ring  = n->shape == BXS_CIRCLE;
+        b32       last  = !n->inner && (bare || n->shape==BXS_RECT || n->shape==BXS_ROUND);
+        f32       sides = bare ? 8 : 18;
+        i32       up    = n->parent;
+        b[i].x = up<0 ? 0 : b[up].x + b[up].w + MD_ALONG;
+        f32 left = last ? dgmin(width - (f32)b[i].x - sides - 2, (f32)MD_WRAP) : 0;
+        b[i].text  = ring ? round[i] :
+                            dgwrap(a, f, n->label, mindfont(n), dgmax((f32)wrap, left)*u, 1);
+        b[i].w     = boxunits(b[i].text.w + sides*u, u);
+        b[i].h     = boxunits(b[i].text.h + (bare ? 2 : 8)*u, u);
+        if (ring) {
+            b[i].w = b[i].h = boxunits((f32)pdflen(b[i].text.w, b[i].text.h) + 14*u, u);
+        } else if (n->shape == BXS_HEXAGON) {
+            b[i].w += b[i].h/2;
+        } else if (n->shape == BXS_STADIUM) {  // as boxsize has it
+            f64 h = b[i].h;
+            f64 t = b[i].text.h/u;
+            b[i].w = boxunits(b[i].text.w + (18 + (f32)(h - pdfsqrt(h*h - t*t)))*u, u);
+        }
+        b[i].first = -1;
+        b[i].last  = -1;
+        r.ok      &= b[i].w<GR_SIZEMAX && b[i].h<GR_SIZEMAX;
+        r.w        = grmax(r.w, b[i].x + b[i].w);
+        i32 before = up<0 ? root : b[up].last;
+        if (before >= 0) {
+            MindNode *o = d->mind + before;
+            b[i].gap = up<0 || n->inner || o->inner ? (i32)MD_APART :
+                       bare && mindbare(o)          ? (i32)MD_LINES : (i32)MD_NEXT;
+        }
+        root = up<0 ? i : root;
+        if (up >= 0) {
+            b[up].first = b[up].first<0 ? i : b[up].first;
+            b[up].last  = i;
+        }
+    }
+
+    // Those under one come after it: from the last one back all that they
+    // take is known, then from the first one on where they begin
+    for (i32 i = d->nmind-1; i >= 0; i--) {
+        i32 up = d->mind[i].parent;
+        b[i].high = grmax(b[i].h, b[i].kids);
+        if (up >= 0) {
+            b[up].kids += b[i].gap + b[i].high;
+        }
+    }
+    for (i32 i = 0; i < d->nmind; i++) {
+        i32  up = d->mind[i].parent;
+        i32 *at = up<0 ? &r.h : &b[up].at;
+        b[i].top = *at + b[i].gap;
+        b[i].at  = b[i].top + (b[i].high - b[i].kids)/2;
+        *at      = b[i].top + b[i].high;
+    }
+    for (i32 i = d->nmind-1; i >= 0; i--) {
+        i32 half = b[i].h/2;
+        i32 mid  = b[i].first<0 ? b[i].top + b[i].high/2 : (b[b[i].first].y + b[b[i].last].y)/2;
+        b[i].y = grmin(grmax(mid, b[i].top + half), b[i].top + b[i].high - half);
+    }
+    return r;
+}
+
+// With text as wide as lets it fit in width, or the narrowest; any width if
+// that is 0.
+static MindLayout mindbest(Arena *a, DgFont *f, Diagram *d, f32 width)
+{
+    static i32 const wraps[] = {MD_WRAP, 170, 135, 110, 90, 70};
+    MindLayout r     = {};
+    DgLines   *round = alloc<DgLines>(a, d->nmind);
+    for (i32 i = 0; i < d->nmind; i++) {
+        MindNode *n = d->mind + i;
+        round[i] = n->shape==BXS_CIRCLE ? mindround(a, f, n->label, mindfont(n)) : DgLines{};
+    }
+    byte *save = a->beg;
+    for (i32 i = 0; i<countof(wraps) && (!i || (r.ok && width>0 && (f32)r.w>width)); i++) {
+        a->beg = save;
+        r      = mindlayout(a, f, d, round, wraps[i], width);
+        r.any  = !i;
+    }
+    return r;
+}
+
+// The link from a topic, whose right end's middle is x, y, to one under it.
+static void minddrawlink(DgDraw *w, ChartPaint p, f32 x, f32 y, f32 x1, f32 y1)
+{
+    BoxPts r    = {};
+    f32    turn = x + (f32)MD_TURN;
+    f32    c    = dgmin((f32)MD_CORNER, (y1<y ? y - y1 : y1 - y)/2);
+    i32    up   = y1 < y;
+    r.p = w->shape;
+    r.p[r.n++] = {x, y};
+    if (c > 0) {
+        boxarc(&r, turn - c, up ? y - c : y + c, c, c, up ? 2 : 0, up ? -1 : 1, 4);
+        boxarc(&r, turn + c, up ? y1 + c : y1 - c, c, c, 3, up ? 1 : -1, 4);
+    }
+    r.p[r.n++] = {x1, y1};
+    dgpath(w, CI_PATH, p, r.p, r.n, 1.2f);
+}
+
+static ChartPaint mindpaint(MindNode *n, f32 opacity)  // its branch's color
+{
+    ChartPaint r = dgpaint(n->branch<0 ? CP_DIM : CP_SERIES, opacity);
+    r.index = n->branch<0 ? 0 : n->branch;
+    return r;
+}
+
+static void minddrawbox(DgDraw *w, MindNode *n, MindBox *b)
+{
+    f32        x    = (f32)b->x;
+    f32        y    = (f32)b->y;
+    f32        r    = (f32)b->h/2;
+    f32        x1   = x + (f32)b->w;
+    ChartPaint fill = mindpaint(n, n->branch<0 ? 0.12f : 0.18f);
+    ChartPaint edge = mindpaint(n, 1);
+    b32        line = n->shape!=BXS_BARE || !n->depth;
+    b32        bare = mindbare(n);
+    if (n->shape == BXS_CIRCLE) {
+        dgcircle(w, fill, x + r, y, r, 0);
+        dgcircle(w, edge, x + r, y, r, 1);
+    } else if (n->shape == BXS_HEXAGON) {
+        ChartPt p[] = {{x + r/2, y - r}, {x1 - r/2, y - r}, {x1, y}, {x1 - r/2, y + r}, {x + r/2, y + r}, {x, y}};
+        boxdrawpts(w, CI_POLY, fill, {p, countof(p)}, 0, 0, 0, 0);
+        boxdrawpts(w, CI_POLY, edge, {p, countof(p)}, 0, 0, 1, 0);
+    } else if (!bare) {
+        f32 round = n->shape==BXS_STADIUM ? r : n->shape==BXS_RECT ? 2 : 7;
+        dgrect(w, fill, x, y - r, x1, y + r, round, 0);
+        if (line) {
+            dgrect(w, edge, x, y - r, x1, y + r, round, 1);
+        }
+    }
+    dglines(w, dgpaint(CP_TEXT), &b->text, bare ? x + 5 : (x + x1)/2, y - b->text.h/w->f->u/2,
+            bare ? CA_LEFT : CA_CENTER, mindfont(n));
+}
+
+static void minddraw(DgDraw *w, Diagram *d, MindLayout *l)
+{
+    for (i32 i = 0; i < d->nmind; i++) {
+        MindNode *n = d->mind + i;
+        MindBox  *b = l->boxes + i;
+        if (n->parent >= 0) {
+            MindBox *up = l->boxes + n->parent;
+            ChartPaint p = n->depth==1 ? dgpaint(CP_DIM) : mindpaint(n, 1);
+            minddrawlink(w, p, (f32)(up->x + up->w), (f32)up->y, (f32)b->x, (f32)b->y);
+        }
+    }
+    for (i32 i = 0; i < d->nmind; i++) {
+        minddrawbox(w, d->mind + i, l->boxes + i);
+    }
+}
+
+
 // The scene
 
 // The font an item's text is in, drawn at scale k. -1 for no text.
@@ -7469,7 +9085,8 @@ struct DgPlan {
     SeqLayout    seq;
     Slice<DgBox> covers;
     BoxLayout    box;
-    DgLines      title;           // of one of boxes
+    MindLayout   mind;
+    DgLines      title;           // of one of boxes or topics
     f32          x0, y0, x1, y1;  // all of it
     f32          px;              // pixels one of those is, at its own size
     f32          k;               // the size it is drawn at, of that
@@ -7522,13 +9139,31 @@ static DgPlan seqplan(Arena *a, DgFont *f, Diagram *d, f32 width)
     return r;
 }
 
-// Boxes and links, with a title above.
+// What is in x0..x1 and y0..y1 of a plan, with a title above. any: it is the
+// same for any greater width.
+static void dgtitled(DgPlan *r, Arena *a, DgFont *f, Str title, f32 width, b32 any)
+{
+    enum : i32 { WIDE = 200 };  // it may be, over a narrow diagram
+    f32 u    = f->u;
+    f32 full = dgmax(r->x1, WIDE);
+    f32 wrap = width>0 ? dgmax(r->x1, dgmin(width/u - 2, WIDE)) : full;
+    r->title = dgwrap(a, f, title, CHART_BOLD, wrap*u);
+    r->x0   -= 1;
+    r->y0   -= 1 + (r->title.n ? r->title.h/u + 8 : 0);
+    r->x1    = dgmax(r->x1, r->title.w/u) + 1;
+    r->y1   += 1;
+    r->px    = u;
+    r->k     = width>0 ? dgmin(width/((r->x1 - r->x0)*u), 1) : 1;
+    r->any   = any && r->k>=1 && (wrap>=full || r->title.n<=1);
+    r->ok    = 1;
+}
+
+// Boxes and links.
 static DgPlan boxplan(Arena *a, DgFont *f, Diagram *d, f32 width)
 {
     enum : i32 {
         LAYOUTS = 7,    // more than boxbest keeps, but rarely, and the title
         POINTS  = 256,  // of a link's way, on average: far more than is usual
-        TITLE   = 200,  // it may be this wide over a narrow diagram
     };
     DgPlan r    = {};
     iz     room = LAYOUTS*(boxlayoutroom(d) + d->nlinks*POINTS*(iz)sizeof(ChartPt));
@@ -7538,18 +9173,27 @@ static DgPlan boxplan(Arena *a, DgFont *f, Diagram *d, f32 width)
     Arena k = carve(a, room);
     r.box = boxbest(&k, *a, f, d, width>0 ? dgmax(width/f->u - 2, 1) : 0);
     if (r.box.ok && fits(&k, boxlayoutroom(d))) {
-        f32 w    = r.box.x1;
-        f32 full = dgmax(w, TITLE);
-        f32 wrap = width>0 ? dgmax(w, dgmin(width/f->u - 2, TITLE)) : full;
-        r.title = dgwrap(&k, f, d->title, CHART_BOLD, wrap*f->u);
-        r.x0    = r.box.x0 - 1;
-        r.y0    = r.box.y0 - 1 - (r.title.n ? r.title.h/f->u + 8 : 0);
-        r.x1    = dgmax(w, r.title.w/f->u) + 1;
-        r.y1    = r.box.y1 + 1;
-        r.px    = f->u;
-        r.k     = width>0 ? dgmin(width/((r.x1 - r.x0)*f->u), 1) : 1;
-        r.any   = r.box.any && r.k>=1 && (wrap>=full || r.title.n<=1);
-        r.ok    = 1;
+        r.x0 = r.box.x0;
+        r.y0 = r.box.y0;
+        r.x1 = r.box.x1;
+        r.y1 = r.box.y1;
+        dgtitled(&r, &k, f, d->title, width, r.box.any);
+    }
+    return r;
+}
+
+static DgPlan mindplan(Arena *a, DgFont *f, Diagram *d, f32 width)
+{
+    DgPlan r = {};
+    if (!fits(a, 2*mindroom(d) + DGF_ROOM)) {
+        return r;
+    }
+    f32 room = width>0 ? dgmax(width/f->u - 2, 1) : 0;
+    r.mind = mindbest(a, f, d, room);
+    r.x1   = (f32)r.mind.w;
+    r.y1   = (f32)r.mind.h;
+    if (r.mind.ok) {
+        dgtitled(&r, a, f, d->title, width, r.mind.any);
     }
     return r;
 }
@@ -7558,10 +9202,12 @@ static void dgdraw(DgDraw *w, Diagram *d, DgPlan *p)
 {
     if (d->nnodes) {
         boxdraw(w, d, &p->box);
-        dglines(w, dgpaint(CP_TEXT), &p->title, 0, p->y0 + 1, CA_LEFT, CHART_BOLD);
+    } else if (d->nmind) {
+        minddraw(w, d, &p->mind);
     } else {
         seqdraw(w, d, &p->seq, p->covers);
     }
+    dglines(w, dgpaint(CP_TEXT), &p->title, 0, p->y0 + 1, CA_LEFT, CHART_BOLD);
 }
 
 // A diagram laid out to be at most width wide, or as wide as it would be
@@ -7581,7 +9227,8 @@ static ChartScene diagramscene(Arena *perm, Arena scratch, Diagram *d, f32 width
         width = width>0 && width<1e6f ? width : 0;
         f32 room = height>0 ? 0 : width;
         f = dgfont(&scratch, m, u, 1);
-        p = d->nnodes ? boxplan(&scratch, &f, d, room) : seqplan(&scratch, &f, d, room);
+        p = d->nnodes ? boxplan(&scratch, &f, d, room) :
+            d->nmind  ? mindplan(&scratch, &f, d, room) : seqplan(&scratch, &f, d, room);
     }
     if (p.ok && height>0) {
         p.k = dgmin(p.k, dgmin(dgmax(width, 1)/((p.x1 - p.x0)*p.px), height/((p.y1 - p.y0)*p.px)));
