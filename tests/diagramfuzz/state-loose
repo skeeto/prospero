@@ -1,0 +1,15 @@
+stateDiagram
+Order Placed --> In Transit : ship; again
+In Transit -> "Not there" -.-> order-paid
+# a comment
+order-paid ==> Order Placed %% another
+state Order Placed as "Label"
+Paid {
+v1.2 --> a/b
+}
+a/b -->|text| [*]
+state s <<start>>; state e <<end>>; s --> e
+note over e : here
+note "free" as N
+scale 350 width
+a --> b --> c : last

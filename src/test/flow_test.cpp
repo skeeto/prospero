@@ -524,11 +524,12 @@ static void test_flowparse(Test *t)
     }
 }
 
-// Source of n lines, each line with its number after it, then end.
-static Str flowmany(Arena *a, Str line, i32 n, Str end = {})
+// Source of n lines, each line with its number after it, between head and
+// end.
+static Str flowmany(Arena *a, Str line, i32 n, Str end = {}, Str head = "graph TD\n")
 {
     Buf b(a, 1<<12);
-    print(&b, "graph TD\n");
+    print(&b, head);
     for (i32 i = 0; i < n; i++) {
         print(&b, line);
         print(&b, (i64)i);
@@ -536,6 +537,54 @@ static Str flowmany(Arena *a, Str line, i32 n, Str end = {})
     }
     print(&b, end);
     return finish(&b);
+}
+
+// In too little room it has a reason, whichever allocation it is.
+static void flowsmall(Test *t, Str name, Str src)
+{
+    Arena a    = t->perm;
+    i32   whys = 0;
+    name = concat(&a, name, " in little room");
+    for (iz n = 0; n < 1<<12; n += 16) {
+        Arena    p   = a;
+        Arena    s1  = carve(&p, 1<<20);
+        Arena    s2  = carve(&p, 1<<20);
+        Arena    sm  = carve(&p, n);
+        Str      why = {};
+        Diagram *d   = diagramparse(&sm, s1, src, &why);
+        whys += !d;
+        if (!d && !(why=="too large to draw") && !(why=="too much data")) {
+            expect(t, name, why, "too large to draw");
+        }
+        ChartMeasure m = chartfixed();
+        ChartScene   r = {};
+        r = d ? diagramscene(&sm, s2, d, 300, 1, &m) : r;
+        if (d && !r.len && !(r.why=="too large to draw")) {
+            expect(t, name, r.why, "too large to draw");
+        }
+    }
+    expect(t, name, istr(&a, whys>8 && whys<200), "1");
+
+    i32 parsed = 0;
+    i32 drawn  = 0;
+    for (iz n = 1<<8; n < 1<<21; n += n/4) {
+        Arena    p   = a;
+        Arena    s1  = carve(&p, 1<<20);
+        Arena    s2  = carve(&p, n);
+        Str      why = {};
+        Diagram *d   = diagramparse(&p, s2, src, &why);
+        parsed += !!d;
+        if (!d) {
+            expect(t, name, why, "too large to draw");
+        }
+        ChartMeasure m = chartfixed();
+        ChartScene   r = diagramscene(&p, s2, diagramparse(&p, s1, src, &why), 300, 1, &m);
+        if (!r.len) {
+            expect(t, name, r.why, "too large to draw");
+        }
+        drawn += r.len > 0;
+    }
+    expect(t, name, istr(&a, parsed>4 && parsed<40 && drawn>4 && drawn<40), "1");
 }
 
 static void test_flowlimits(Test *t)
@@ -717,50 +766,8 @@ static void test_flowlimits(Test *t)
         expect(t, name, d ? r.why : why, k%2 ? Str("too large to draw") : "");
     }
 
-    // In too little room, a reason, whichever allocation it is
-    a = t->perm;
-    s = "graph TD\ntitle x\nsubgraph g [G]\na:::c --> b\nend\nsubgraph h\nend\nd -->|t| g\n"
-        "classDef c fill:#f00\na --> d{e}";
-    i32 whys = 0;
-    for (iz n = 0; n < 1<<12; n += 16) {
-        Arena    p   = a;
-        Arena    s1  = carve(&p, 1<<20);
-        Arena    s2  = carve(&p, 1<<20);
-        Arena    sm  = carve(&p, n);
-        Str      why = {};
-        Diagram *d   = diagramparse(&sm, s1, s, &why);
-        whys += !d;
-        if (!d && !(why=="too large to draw") && !(why=="too much data")) {
-            expect(t, "flowchart small perm", why, "too large to draw");
-        }
-        ChartMeasure m = chartfixed();
-        ChartScene   r = {};
-        r = d ? diagramscene(&sm, s2, d, 300, 1, &m) : r;
-        if (d && !r.len && !(r.why=="too large to draw")) {
-            expect(t, "flowchart small perm scene", r.why, "too large to draw");
-        }
-    }
-    expect(t, "flowchart small perms", istr(&a, whys>8 && whys<200), "1");
-    i32 parsed = 0;
-    i32 drawn  = 0;
-    for (iz n = 1<<8; n < 1<<21; n += n/4) {
-        Arena    p   = a;
-        Arena    s1  = carve(&p, 1<<20);
-        Arena    s2  = carve(&p, n);
-        Str      why = {};
-        Diagram *d   = diagramparse(&p, s2, s, &why);
-        parsed += !!d;
-        if (!d) {
-            expect(t, "flowchart small scratch", why, "too large to draw");
-        }
-        ChartMeasure m = chartfixed();
-        ChartScene   r = diagramscene(&p, s2, diagramparse(&p, s1, s, &why), 300, 1, &m);
-        if (!r.len) {
-            expect(t, "flowchart small scratch scene", r.why, "too large to draw");
-        }
-        drawn += r.len > 0;
-    }
-    expect(t, "flowchart small scratches", istr(&a, parsed>4 && parsed<40 && drawn>4 && drawn<40), "1");
+    flowsmall(t, "flowchart", "graph TD\ntitle x\nsubgraph g [G]\na:::c --> b\nend\nsubgraph h\nend\nd -->|t| g\n"
+                              "classDef c fill:#f00\na --> d{e}");
 }
 
 // A box of each shape with links to and from others that have no more, in
@@ -888,6 +895,19 @@ static Str flowlaid(Arena *a, Str src, f32 width, b32 all)
             print(&b, " at ");
             printscenept(&b, (f32)g.labelx, (f32)g.labely);
         }
+        for (i32 k = 2*i; k < 2*i+2; k++) {
+            if (l.tails[k].n) {
+                print(&b, k&1 ? Str(" last at ") : Str(" first at "));
+                printscenept(&b, l.tailat[k].x, l.tailat[k].y);
+            }
+        }
+    }
+    for (i32 i = 0; i<d->nnotes && all; i++) {
+        DgBox n = l.noteat[i];
+        print(&b, "\nnote ");
+        printscenept(&b, n.x0, n.y0);
+        putbyte(&b, ' ');
+        printscenept(&b, n.x1, n.y1);
     }
     return finish(&b);
 }
@@ -1057,8 +1077,9 @@ static void test_flowlayout(Test *t)
          "116x63.3 any\n0 17,21 34x42\n1 97,21 34x42\n0-1 34,6 40,4.5 42,4 44,3.7 46,3.4 "
          "48.1,3.2 50.1,3 52.2,3 65.5,3 66.3,3 67.2,3.1 68,3.1 68.8,3.3 69.6,3.4 70.4,3.6 80,6\n"
          "0-1 34,16 80,16\n0-1 34,26 45.7,28.5 49.5,29.2 53.2,29.6 57,29.8 60.8,29.6 64.5,29.2 "
-         "68.3,28.5 80,26 at 57,31\n0-1 34,36 49.7,49 52.2,50.7 54.6,51.7 57,52 59.4,51.7 "
-         "61.8,50.7 64.3,49 80,36 at 57,55"},
+         "68.3,28.5 80,26 at 57,31\n0-1 34,36 41.8,44.4 43.2,45.9 44.7,47.3 46.3,48.6 48,49.8 "
+         "49.7,51 51.5,52 51.5,52 53.3,52.8 55.2,53.3 57,53.5 58.8,53.3 60.7,52.8 62.5,52 "
+         "63,51.7 64.6,50.8 66.2,49.7 67.7,48.6 69.2,47.4 70.5,46.2 71.9,44.8 80,36 at 57,55"},
         {"a group's title, no wider for it",
          "graph TD\nsubgraph g0 [longer words longer words It is so text ]\na\nb\nend\n"
          "a([A It is so x])\nb[/It is so text\\]", 250, 1,
@@ -1202,7 +1223,7 @@ static void test_flowtip(Test *t)
         GraphLink l = {};
         l.pts  = p;
         l.npts = cases[i].n;
-        BoxTip r = boxtip(&l, cases[i].start);
+        BoxTip r = boxtip(&l, cases[i].start, 8);
         Buf    b(&a, 64);
         printscenept(&b, r.p.x, r.p.y);
         putbyte(&b, ' ');

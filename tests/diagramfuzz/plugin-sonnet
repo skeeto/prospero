@@ -1,0 +1,46 @@
+classDiagram
+    class Plugin {
+        <<abstract>>
+        +String name
+        +String version
+        +initialize(bus: EventBus)* void
+        +shutdown()* void
+        +onEvent(event: Event)* void
+    }
+    class LoggingPlugin {
+        +initialize(bus: EventBus) void
+        +onEvent(event: Event) void
+        +shutdown() void
+    }
+    class AuthPlugin {
+        +initialize(bus: EventBus) void
+        +onEvent(event: Event) void
+        +shutdown() void
+    }
+    class MetricsPlugin {
+        +initialize(bus: EventBus) void
+        +onEvent(event: Event) void
+        +shutdown() void
+    }
+    class PluginManager {
+        -List~Plugin~ plugins
+        -EventBus bus
+        +register(plugin: Plugin) void
+        +unregister(name: String) void
+        +startAll() void
+        +stopAll() void
+    }
+    class EventBus {
+        -Map~String, List~ subscribers
+        +subscribe(topic: String, plugin: Plugin) void
+        +unsubscribe(topic: String, plugin: Plugin) void
+        +publish(event: Event) void
+    }
+
+    Plugin <|-- LoggingPlugin
+    Plugin <|-- AuthPlugin
+    Plugin <|-- MetricsPlugin
+    PluginManager "1" *-- "0..*" Plugin : owns
+    PluginManager --> EventBus : provides
+    Plugin ..> EventBus : subscribes
+    EventBus ..> Plugin : notifies

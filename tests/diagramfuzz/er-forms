@@ -1,0 +1,15 @@
+erDiagram
+CUSTOMER ||--o{ ORDER : places
+ORDER ||--|{ "Line Item" : "is **of**"
+CUSTOMER }|..|{ a : uses
+a |o--o| b : ""
+b }o--o{ b : its own
+a["An alias"] {
+  string id PK
+  string(99) name "Only 99 characters"
+  int[] of FK, UK "a comment that goes on for more than one line, as it says so much"
+}
+CUSTOMER:::hot { int id PK }
+classDef hot fill:#f96
+style b fill:#eee,stroke-width:3px
+direction LR

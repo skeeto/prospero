@@ -1,0 +1,25 @@
+stateDiagram-v2
+[*] --> A
+state A {
+  [*] --> x
+  x --> y
+  state "Inner" as B {
+    direction LR
+    y --> z
+    z --> [*]
+  }
+  B --> x
+}
+state R {
+  [*] --> p
+  --
+  [*] --> q
+  q --> q
+  --
+}
+A --> R : on
+R --> A
+R --> R
+note left of A : of all of it
+state E {
+}

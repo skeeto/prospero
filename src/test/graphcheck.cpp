@@ -5,9 +5,12 @@
 // included, and nothing else. A link starts and ends on the outlines of
 // what it joins, and stays outside them. It runs over no other box, no
 // group it has no end in and no other link's label, nor along the whole of
-// another link. Its own label is on it, or for a loop beside it. All of it
-// is within the graph's size. As many links end on each side of a box as
-// graphends says.
+// another link. Its own label is on it, or for a loop beside it. What is
+// beside a box is level with it, in the same group, and nothing runs over
+// that either. A link that is to lead straight into a box does, for all of
+// what is drawn there, and what is drawn at two ends doesn't overlap where
+// the side has the room. All of it is within the graph's size. Links' ends
+// take the room on each side of a box that graphends says.
 //
 // This is free and unencumbered software released into the public domain.
 
@@ -27,11 +30,31 @@ static GrcBox grcbox(Graph *g, i32 end)  // a node's, or a ~group's
     return {(f32)n->x-w, (f32)n->y-h, (f32)n->x+w, (f32)n->y+h};
 }
 
+static GrcBox grcaround(i32 x, i32 y, i32 w, i32 h)  // its middle and size
+{
+    f32 dx = (f32)w/2;
+    f32 dy = (f32)h/2;
+    return {(f32)x-dx, (f32)y-dy, (f32)x+dx, (f32)y+dy};
+}
+
 static GrcBox grclabel(GraphLink *l)
 {
-    f32 w = (f32)l->labelw/2;
-    f32 h = (f32)l->labelh/2;
-    return {(f32)l->labelx-w, (f32)l->labely-h, (f32)l->labelx+w, (f32)l->labely+h};
+    return grcaround(l->labelx, l->labely, l->labelw, l->labelh);
+}
+
+// What is beside a node, or a group after those: ok if there is any.
+struct GrcSide {
+    GrcBox b;
+    b32    ok;
+};
+
+static GrcSide grcbeside(Graph *g, i32 thing, i32 after)
+{
+    GraphSide *s = grsides(g, thing) + after;
+    GrcSide    r = {};
+    r.b  = grcaround(s->x, s->y, s->w, s->h);
+    r.ok = s->w>0 && s->h>0;
+    return r;
 }
 
 static b32 grcover(GrcBox a, GrcBox b)  // by more than half a unit
@@ -164,13 +187,10 @@ static b32 grcnone(Graph *g, GraphLink *l)  // one end is in the other: it has n
     return (l->from<0 && grcin(g, l->to, ~l->from)) || (l->to<0 && grcin(g, l->from, ~l->to));
 }
 
-// The first node that has more or fewer links on a side than graphends says,
-// or -1.
-static i32 grcside(Arena a, Graph *g)
+// The way the links run in each group, after that outside of all.
+static i32 *grcflows(Arena *a, Graph *g)
 {
-    i32 *dirs = alloc<i32>(&a, g->ngroups+1);  // the flow in each group, after the first
-    i32 *ends = alloc<i32>(&a, 2*(iz)g->nnodes);
-    i32  r    = -1;
+    i32 *dirs = alloc<i32>(a, g->ngroups+1);
     dirs[0] = g->dir;
     for (i32 i = 0; i < g->ngroups; i++) {
         b32 own = g->groups[i].dir != GD_SAME;
@@ -180,30 +200,215 @@ static i32 grcside(Arena a, Graph *g)
         }
         dirs[i+1] = own ? g->groups[i].dir : dirs[g->groups[i].parent+1];
     }
-    for (i32 i = 0; i < 2*g->nlinks; i++) {
-        GraphLink *l   = g->links + i/2;
-        i32        end = i&1 ? l->to : l->from;
-        if (l->npts && l->from!=l->to && end>=0) {
-            ChartPt p = l->pts[i&1 ? l->npts-1 : 0];
-            ChartPt q = l->pts[i&1 ? l->npts-2 : 1];
-            GrPt    d = grflow(dirs[g->nodes[end].group+1], q.x-p.x, q.y-p.y);
-            ends[2*end+(d.y>0)]++;  // it goes down from its lower side
+    return dirs;
+}
+
+// Where a link's end is on its box, and how that is headed.
+struct GrcEnd {
+    GrPt at;    // as the flow has it
+    i32  end;
+    b32  low;   // on the box's lower side
+    i32  room, wide;
+    b32  lead;
+};
+
+static GrcEnd grcend(Graph *g, i32 *dirs, GraphLink *l, b32 last)
+{
+    GrcEnd  r   = {};
+    ChartPt p   = l->pts[last ? l->npts-1 : 0];
+    ChartPt q   = l->pts[last ? l->npts-2 : 1];
+    r.end  = last ? l->to : l->from;
+    r.room = last ? l->room1 : l->room0;
+    r.wide = last ? l->wide1 : l->wide0;
+    r.lead = last ? l->lead1 : l->lead0;
+    i32 in  = r.end<0 ? g->groups[~r.end].parent : g->nodes[r.end].group;
+    i32 dir = dirs[in+1];
+    r.at  = grflow(dir, p.x, p.y);
+    r.low = grflow(dir, q.x-p.x, q.y-p.y).y > 0;
+    return r;
+}
+
+// Whether a link runs straight on from an end, for the length of what is
+// drawn there. A loop's ends are at the side of its box, and need do so only
+// if that is as long as graphends says.
+static b32 grcstraight(Graph *g, i32 *dirs, GraphLink *l, b32 last)
+{
+    GrcEnd e   = grcend(g, dirs, l, last);
+    i32    in  = e.end<0 ? g->groups[~e.end].parent : g->nodes[e.end].group;
+    if (l->from == l->to) {
+        GraphNode *n = e.end<0 ? 0 : g->nodes + e.end;
+        if (!n || n->loops>(dirs[in+1]>=GD_LR ? n->w : n->h)) {
+            return 1;
         }
     }
-    graphends(a, g);
-    for (i32 i = 0; i<g->nnodes && r<0; i++) {
-        r = ends[2*i]!=g->nodes[i].ends[0] || ends[2*i+1]!=g->nodes[i].ends[1] ? i : r;
+    for (i32 i = 1; i < l->npts; i++) {
+        ChartPt p   = l->pts[last ? l->npts-1-i : i];
+        GrPt    q   = grflow(dirs[in+1], p.x, p.y);
+        f64     off = l->from==l->to ? q.y - e.at.y : q.x - e.at.x;
+        f64     far = l->from==l->to ? q.x - e.at.x : q.y - e.at.y;
+        far = far<0 ? -far : far;
+        off = off<0 ? -off : off;
+        if (far > e.room-0.5) {
+            return off*e.room < 0.5*far;  // where that ends
+        } else if (off > 0.5) {
+            break;
+        }
+    }
+    return 0;
+}
+
+// The first link that has an end where another's is too near for what is
+// drawn at both, though the side of the box has the room, or -1.
+static i32 grcnear(Arena a, Graph *g, i32 *dirs)
+{
+    GrcEnd *ends = alloc<GrcEnd>(&a, 2*(iz)g->nlinks);
+    for (i32 i = 0; i < 2*g->nlinks; i++) {
+        GraphLink *l = g->links + i/2;
+        ends[i].end = g->nnodes;  // none
+        if (l->npts && l->from!=l->to) {
+            ends[i] = grcend(g, dirs, l, i&1);
+        }
+    }
+    for (i32 i = 0; i < 2*g->nlinks; i++) {
+        GrcEnd    *e = ends + i;
+        GraphNode *n = e->end>=0 && e->end<g->nnodes ? g->nodes + e->end : 0;
+        if (!n || n->noutline) {
+            continue;
+        }
+        i32 w = dirs[n->group+1]>=GD_LR ? n->h : n->w;
+        for (i32 k = 0; k<i && n->ends[e->low]-GR_ENDGAP+2*GR_CORNER<=w; k++) {
+            GrcEnd *o = ends + k;
+            f64     d = o->at.x<e->at.x ? e->at.x-o->at.x : o->at.x-e->at.x;
+            if (o->end==e->end && !o->low==!e->low && d<(e->wide + o->wide)/2.0-1.5) {
+                return i/2;
+            }
+        }
+    }
+    return -1;
+}
+
+// The first node that has more or less at links' ends on a side than
+// graphends says, or -1.
+static i32 grcside(Arena a, Graph *g, i32 *dirs)
+{
+    i32 *ends = alloc<i32>(&a, 2*(iz)g->nnodes);
+    i32 *n    = alloc<i32>(&a, 2*(iz)g->nnodes);  // on each side
+    i32 *mark = alloc<i32>(&a, 2*(iz)g->nnodes);  // that have something beside them
+    i32  r    = -1;
+    for (i32 i = 0; i < 2*g->nlinks; i++) {
+        GraphLink *l    = g->links + i/2;
+        i32        end  = i&1 ? l->to : l->from;
+        i32        more = i&1 ? l->more1 : l->more0;
+        if (l->npts && l->from!=l->to && end>=0) {
+            GrcEnd e    = grcend(g, dirs, l, i&1);
+            i32    side = 2*end + !!e.low;
+            ends[side] += grmax(e.wide, GR_ENDGAP) + more;
+            mark[side] += more > 0;
+            n[side]++;
+        }
+    }
+    for (i32 i = 0; i<2*g->nnodes && r<0; i++) {
+        i32 want = ends[i] + (n[i]>1 ? mark[i]*GR_PAST : 0);
+        r = want!=g->nodes[i/2].ends[i%2] ? i/2 : r;
     }
     return r;
+}
+
+// What is wrong with where what is beside a link's end goes, else empty. A
+// side that has less room than is asked for there, which is graphends' for
+// a node, doesn't count.
+static Str grcends(Arena a, Graph *g, i32 *dirs, i32 link, b32 last)
+{
+    GraphLink *l      = g->links + link;
+    i32        end    = last ? l->to : l->from;
+    i32        thing  = grthing(g, end);
+    i32        things = g->nnodes + g->ngroups;
+    GrRect     r      = grbeside(l, last);
+    GrcBox     b      = {(f32)r.x0, (f32)r.y0, (f32)r.x1, (f32)r.y1};
+    GrcBox     own    = grcbox(g, end);
+    b32        flat   = dirs[1 + (end<0 ? g->groups[~end].parent : g->nodes[end].group)] >= GD_LR;
+    f32        side   = flat ? own.y1-own.y0 : own.x1-own.x0;
+    i32        ends   = 0;
+    GrcEnd     e      = grcend(g, dirs, l, last);
+    i32        its    = grmax(e.wide, GR_ENDGAP) + grpast(last ? l->more1 : l->more0);
+    b32        after  = last ? l->after1 : l->after0;
+    f32        room   = after ? (f32)GR_PAST - 1 : 1 - (f32)GR_PAST;  // up to the next
+    GrcBox     past   = b;
+    (flat ? after ? past.y1 : past.y0 : after ? past.x1 : past.x0) += room;
+    if (l->from == l->to) {
+        if (end<0 || (f32)g->nodes[end].loops>(flat ? own.x1-own.x0 : own.y1-own.y0)) {
+            return {};
+        }
+    }
+    for (i32 i = 0; i < 2*g->nlinks; i++) {
+        GraphLink *o = g->links + i/2;
+        if (o->npts && o->from!=o->to && end==(i&1 ? o->to : o->from)) {
+            GrcEnd f = grcend(g, dirs, o, i&1);
+            ends += !f.low==!e.low ? grmax(f.wide, GR_ENDGAP) + grpast(i&1 ? o->more1 : o->more0) : 0;
+        }
+    }
+    if (l->from!=l->to && (f32)(ends - GR_ENDGAP + 2*GR_CORNER)>side && ends>its) {
+        return {};
+    }
+    if (!grcwithin(b, {0, 0, (f32)g->w, (f32)g->h})) {
+        return "what is beside a link's end is outside";
+    }
+    for (i32 k = 0; k < things; k++) {
+        i32         v = k<g->nnodes ? k : ~(k - g->nnodes);
+        GraphGroup *p = v<0 && k!=thing && grcin(g, end, ~v) ? g->groups + ~v : 0;
+        if (!p && grcover(b, grcbox(g, v))) {
+            return "what is beside a link's end is over a box";
+        } else if (p && !grcwithin(b, grcbox(g, v))) {
+            return "what is beside a link's end leaves its group";
+        } else if (p && p->titlew>0 && p->titleh>0 &&
+                   grcover(b, {(f32)p->titlex, (f32)p->titley, (f32)(p->titlex + p->titlew),
+                               (f32)(p->titley + p->titleh)})) {
+            return "what is beside a link's end is over a title";
+        }
+        for (i32 j = 0; j < 2; j++) {
+            GrcSide s = grcbeside(g, k, j);
+            if (s.ok && grcover(b, s.b)) {
+                return "what is beside a link's end is over what is beside a box";
+            }
+        }
+    }
+    for (i32 k = 0; k < g->nlinks; k++) {
+        GraphLink *o = g->links + k;
+        if (!o->npts) {
+            continue;
+        } else if (grcthrough(o, b, 1)) {
+            return "a link runs over what is beside another's end";
+        } else if (o->labelw>0 && o->labelh>0 && grcover(b, grclabel(o))) {
+            return "a label is over what is beside a link's end";
+        }
+        for (i32 j = 0; j<2 && k!=link && l->from!=l->to && o->from!=o->to; j++) {
+            GrcEnd f = grcend(g, dirs, o, j);
+            if (f.end==end && !f.low==!e.low && grcthrough(o, past, 1)) {
+                return "what is beside a link's end is as near to another's";
+            }
+        }
+        for (i32 j = 0; j < 2; j++) {
+            if ((k!=link || j!=last) && (j ? o->more1 : o->more0)) {
+                GrRect s = grbeside(o, j);
+                if (grcover(b, {(f32)s.x0, (f32)s.y0, (f32)s.x1, (f32)s.y1})) {
+                    return "what is beside two links' ends overlaps";
+                }
+            }
+        }
+    }
+    return {};
 }
 
 // What is wrong with a graph that has been laid out, and where, else empty.
 static Str grcheck(Arena *a, Graph *g)
 {
-    Str    bad = {};
-    i32    at  = 0;  // what is wrong
-    i32    by  = 0;  // and with what
-    GrcBox all = {0, 0, (f32)g->w, (f32)g->h};
+    Arena  tmp  = *a;
+    i32   *dirs = grcflows(&tmp, g);
+    Str    bad  = {};
+    i32    at   = 0;  // what is wrong
+    i32    by   = 0;  // and with what
+    GrcBox all  = {0, 0, (f32)g->w, (f32)g->h};
+    graphends(tmp, g);
     for (i32 i = 0; i<g->nnodes+g->ngroups && !bad.len; i++) {
         i32    u = i<g->nnodes ? i : ~(i - g->nnodes);
         GrcBox b = grcbox(g, u);
@@ -228,6 +433,39 @@ static Str grcheck(Arena *a, Graph *g)
             for (i32 k = 0; some && k<g->nnodes+g->ngroups && !bad.len; k++) {
                 i32 v = k<g->nnodes ? k : ~(k - g->nnodes);
                 bad = grcin(g, v, ~u) && grcover(title, grcbox(g, v)) ? Str("a title is over a box") : bad;
+            }
+        }
+    }
+    for (i32 i = 0; i<2*(g->nnodes+g->ngroups) && !bad.len; i++) {
+        GrcSide s = grcbeside(g, i/2, i%2);
+        if (!s.ok) {
+            continue;
+        }
+        i32    u    = i/2<g->nnodes ? i/2 : ~(i/2 - g->nnodes);
+        b32    flat = dirs[1 + (u<0 ? g->groups[~u].parent : g->nodes[u].group)] >= GD_LR;
+        GrcBox b    = grcbox(g, u);
+        f32    gap  = flat ? (i%2 ? s.b.y0-b.y1 : b.y0-s.b.y1) : i%2 ? s.b.x0-b.x1 : b.x0-s.b.x1;
+        f32    off  = flat ? s.b.x0+s.b.x1-b.x0-b.x1 : s.b.y0+s.b.y1-b.y0-b.y1;
+        at  = u;
+        bad = !grcwithin(s.b, all)      ? Str("what is beside a box is outside")   :
+              gap < GR_SIDEGAP-1        ? Str("what is beside a box is too near")  :
+              off<-2 || off>2           ? Str("what is beside a box isn't level")  : bad;
+        for (i32 k = 0; k<g->nnodes+g->ngroups && !bad.len; k++) {
+            i32         v = k<g->nnodes ? k : ~(k - g->nnodes);
+            GraphGroup *p = v<0 && grcin(g, u, ~v) ? g->groups + ~v : 0;
+            by = v;
+            if (!p) {
+                bad = grcover(s.b, grcbox(g, v)) ? Str("what is beside a box is over another") : bad;
+            } else if (!grcwithin(s.b, grcbox(g, v))) {
+                bad = "what is beside a box leaves its group";
+            } else if (p->titlew>0 && p->titleh>0) {
+                GrcBox title = {(f32)p->titlex, (f32)p->titley, (f32)(p->titlex + p->titlew),
+                                (f32)(p->titley + p->titleh)};
+                bad = grcover(s.b, title) ? Str("what is beside a box is over a title") : bad;
+            }
+            for (i32 j = 0; j<2 && 2*k+j<i; j++) {
+                GrcSide o = grcbeside(g, k, j);
+                bad = o.ok && grcover(s.b, o.b) ? Str("what is beside two boxes overlaps") : bad;
             }
         }
     }
@@ -256,6 +494,14 @@ static Str grcheck(Arena *a, Graph *g)
             bad = "a link's end is off its box";
         } else if (grcinto(g, l, l->from) || grcinto(g, l, l->to)) {
             bad = "a link runs into its box";
+        } else if ((l->lead0 && !grcstraight(g, dirs, l, 0)) || (l->lead1 && !grcstraight(g, dirs, l, 1))) {
+            bad = "a link doesn't lead straight into its box";
+        }
+        for (i32 k = 0; k<2*(g->nnodes+g->ngroups) && !bad.len; k++) {
+            GrcSide s = grcbeside(g, k/2, k%2);
+            by  = k/2;
+            bad = s.ok && grcthrough(l, s.b, 1) ? Str("a link runs over what is beside a box") : bad;
+            bad = s.ok && label && grcover(lb, s.b) ? Str("a label is over what is beside a box") : bad;
         }
         for (i32 k = 0; k<g->nnodes+g->ngroups && !bad.len; k++) {
             i32    v    = k<g->nnodes ? k : ~(k - g->nnodes);
@@ -298,8 +544,18 @@ static Str grcheck(Arena *a, Graph *g)
         }
     }
     if (!bad.len) {
-        at  = grcside(*a, g);
+        at  = grcside(tmp, g, dirs);
         bad = at<0 ? bad : Str("links end on another side than was said");
+    }
+    if (!bad.len) {
+        at  = grcnear(tmp, g, dirs);
+        bad = at<0 ? bad : Str("a link's end is too near another's");
+    }
+    for (i32 i = 0; i<2*g->nlinks && !bad.len; i++) {
+        GraphLink *l = g->links + i/2;
+        at  = i/2;
+        by  = i%2;
+        bad = l->npts && (by ? l->more1 : l->more0) ? grcends(tmp, g, dirs, at, by) : bad;
     }
     if (bad.len) {
         Buf b(a, 64);
@@ -341,7 +597,9 @@ static ChartPt *grcoutline(Arena *a, i32 w, i32 h, b32 round)
 
 // A random graph: cycles, loops, links side by side, labels, parts that
 // nothing joins, groups in groups with links to and from them, some of
-// which run from a group to what is in it and have no way.
+// which run from a group to what is in it and have no way. In some, links
+// lead straight into boxes, which have the room for that, and things stand
+// beside those.
 static Graph grcrandom(Arena *a, u64 seed)
 {
     GrcGen  gen = {seed*0x9e3779b97f4a7c15u + 1};
@@ -390,7 +648,10 @@ static Graph grcrandom(Arena *a, u64 seed)
             some |= g.groups[k].parent == i;
         }
         if (!some) {
-            g.nodes[g.nnodes++] = {40, 30, i, 0, 0, 0, 0, 0, {}};
+            GraphNode *n = g.nodes + g.nnodes++;
+            n->w     = 40;
+            n->h     = 30;
+            n->group = i;
         }
     }
     for (i32 i = 0; i < g.nlinks; i++) {
@@ -408,6 +669,46 @@ static Graph grcrandom(Arena *a, u64 seed)
         l->room1  = 12;
         l->wide0  = l->room0 ? 10 + grcpick(r, 20) : 0;
         l->wide1  = 10;
+    }
+
+    GrcGen gen2 = {seed*0x9e3779b97f4a7c15u + 2};
+    r = &gen2;
+    b32 marks = !grcpick(r, 4);
+    b32 sides = !grcpick(r, 4);
+    for (i32 i = 0; i<g.nlinks && marks; i++) {
+        GraphLink *l = g.links + i;
+        GraphNode *n0   = l->from<0 ? 0 : g.nodes + l->from;
+        GraphNode *n1   = l->to<0 ? 0 : g.nodes + l->to;
+        b32        box0 = n0 && !n0->noutline && !n0->bar;
+        b32        box1 = n1 && !n1->noutline && !n1->bar;
+        l->more0 = grcpick(r, 2) || !box0 ? 0 : 5 + grcpick(r, 60);
+        l->more1 = grcpick(r, 2) || !box1 ? 0 : 5 + grcpick(r, 60);
+        l->lead0 = l->more0 || (!grcpick(r, 3) && box0);
+        l->lead1 = l->more1 || (!grcpick(r, 3) && box1);
+        l->room0 = l->lead0 ? 14 + grcpick(r, 10) : l->room0;
+        l->room1 = l->lead1 ? 14 + grcpick(r, 10) : l->room1;
+        l->wide0 = l->lead0 ? 8 + grcpick(r, 12) : l->wide0;
+        l->wide1 = l->lead1 ? 8 + grcpick(r, 12) : l->wide1;
+    }
+    if (marks) {
+        Arena tmp  = *a;
+        i32  *dirs = grcflows(&tmp, &g);
+        graphends(tmp, &g);
+        for (i32 i = 0; i < g.nnodes; i++) {
+            GraphNode *n    = g.nodes + i;
+            b32        flat = dirs[n->group+1] >= GD_LR;
+            i32        side = grmax(n->ends[0], n->ends[1]) - GR_ENDGAP + 2*GR_CORNER;
+            if (!n->noutline && !n->bar) {
+                (flat ? n->h : n->w) = grmax(flat ? n->h : n->w, side);
+                (flat ? n->w : n->h) = grmax(flat ? n->w : n->h, n->loops);
+            }
+        }
+    }
+    for (i32 i = 0; i<2*(g.nnodes+g.ngroups) && sides; i++) {
+        GraphSide *s = grsides(&g, i/2) + i%2;
+        b32        is = !grcpick(r, 6);
+        s->w = is ? 10 + grcpick(r, 100) : 0;
+        s->h = is ? 10 + grcpick(r, 100) : 0;
     }
     return g;
 }

@@ -51,15 +51,22 @@ enum : i32 {       // the way links run
     GD_TB, GD_BT, GD_LR, GD_RL,
 };
 
+struct GraphSide {      // room to keep beside a box or a group, or none
+    i32 w, h;
+    i32 x, y;           // out: its middle
+};
+
 // All sizes are from 0 to GR_SIZEMAX, and a box's at least 8.
 struct GraphNode {
-    i32      w, h;
-    i32      group;     // what it is in, or -1
-    b32      bar;       // to lie across the flow: w and h trade if they must
-    ChartPt *outline;   // where links end: a polygon around its middle,
-    i32      noutline;  //   clockwise. None: its box
-    i32      x, y;      // out: its middle
-    i32      ends[2];   // out: graphends' count
+    i32       w, h;
+    i32       group;     // what it is in, or -1
+    b32       bar;       // to lie across the flow: w and h trade if they must
+    ChartPt  *outline;   // where links end: a polygon around its middle,
+    i32       noutline;  //   clockwise. None: its box
+    i32       x, y;      // out: its middle
+    GraphSide side[2];   // before and after it across the flow
+    i32       ends[2];   // out: graphends' room
+    i32       loops;
 };
 
 struct GraphGroup {     // with something in it
@@ -68,6 +75,7 @@ struct GraphGroup {     // with something in it
     i32 titlew, titleh;
     i32 x0, y0, x1, y1; // out
     i32 titlex, titley; // out: its title's left and top
+    GraphSide side[2];  // as a box's
 };
 
 struct GraphLink {
@@ -75,8 +83,13 @@ struct GraphLink {
     i32      minlen;          // how many ranks on it leads, at least
     b32      hidden;          // it only holds its ends in place
     i32      labelw, labelh;  // both 0 for none
-    i32      room0, room1;    // what is drawn at its ends: how far along it
-    i32      wide0, wide1;    //   and how wide
+    i32      room0, room1;    // what is drawn at its ends: how far along it,
+    i32      wide0, wide1;    //   how wide,
+    i32      more0, more1;    //   and what is beside that, on one side
+    b32      lead0, lead1;    // it runs straight on for all of that, as it
+                              //   must beside more. Only at a node's box
+    b32      after0, after1;  // out: that is right of it or below, but
+                              //   beside a loop's end it is in the loop
     ChartPt *pts;             // out: from start to end, or none
     i32      npts;
     i32      labelx, labely;  // out: its label's middle
@@ -106,8 +119,14 @@ enum : i32 {            // units
     GR_TITLETOP = 4,    // above it
     GR_LANE     = 2,    // a lane's width
     GR_ENDGAP   = 10,   // between links' ends on a side of a box
+    GR_PAST     = 8,    // from what is beside one to the next, whose it isn't
     GR_CORNER   = 6,    // from there to the box's corner
     GR_CLEAR    = 7,    // from a link to a box it passes, but where it turns
+    GR_SIDEGAP  = 20,   // between a box and what is beside it
+    GR_BEFORE   = 4,    // from a rank to where links may turn, at least
+    GR_TURN     = 4,    // of a straight end for the curve after it
+    GR_ASIDE    = 8,    // between two ranks' of those, at least
+    GR_LOOPGAP  = 14,   // from a loop to where the next one may turn, at most
 };
 
 enum : i32 {
@@ -372,7 +391,8 @@ struct GrItem {
     i32 base;     // it is the pos[base + r - r0]th of rank r
     i32 x;        // its middle
     i32 shift;    // from there to its node's or box's: loops are beside it
-    i32 loops;    //   and how wide they are, if links could run into them
+    i32 over[2];  //   and how wide what is there is, left and right, if
+                  //   links could run into it
     i32 label;    // a lane's rank that has its label, or -1
     i32 labelw;   //   and how wide it is there
 };
@@ -408,6 +428,12 @@ struct GrHead {    // what a link goes to:
     i32 off;       // and how far from the middles of both things it runs
 };
 
+// The room that what is beside a link's end asks for if there is another.
+static i32 grpast(i32 more)
+{
+    return more ? more + GR_PAST : 0;
+}
+
 struct GrEnd {     // where a link meets a node or a group, or its border
     i32    thing;
     b32    upper;  // the link leaves it, by its lower side
@@ -416,7 +442,10 @@ struct GrEnd {     // where a link meets a node or a group, or its border
     f64    w, h;   // half its size
     GrHead turn;   // where the link is headed, for the ends' order
     f64    tip;    // where on the side it is, from the middle
-    i32    wide;
+    i32    wide;   // what is drawn there
+    i32    more;   //   and what is beside it, on one side:
+    b32    after;  //   after it, as the flow has them
+    i32    lead;   // how far the link runs straight on there
     i32    nth;    // of so many on that side
     i32    of;
     GrGap *gap;    // where it goes on over a border, or 0: it ends
@@ -460,6 +489,8 @@ struct GrBox {     // a group, a part no link joins to the others, or it all
     i32      *labelh;   // the highest label of each rank
     i32      *bandy;    // each rank's top and height
     i32      *bandh;
+    i32      *before;   // how far from it links may turn, above and below
+    i32      *after;
     i32       x0, x1;   // its sides
     i32       w, h;     // its size, across and along
     f64       cx, cy;   // its middle on the page
@@ -471,7 +502,8 @@ struct GrWay {     // a link's
     i32    port[2]; // the first port past its upper and its lower end, or -1
     b32    back;    // its upper end is its last
     i32    next;    // the next loop beside the same thing, or -1
-    i32    lead;    // a loop's straight ends
+    i32    out;     // a loop: how far it keeps to its thing's side
+    i32    lead;    //   its ends' length, from there on
     i32    reach;   //   how far out it goes
     i32    half;    //   and half its height
     GrGap *gaps;
@@ -489,6 +521,7 @@ struct GrLay {
     i32    *in;      // the box a thing is in
     i32    *item;    // which of its items it is
     i32    *loop;    // its first loop, or -1
+    i32    *least;   // how wide it is with what is beside links' ends
     i32     nparts;  // boxes: all, the parts if there are several, groups
     GrBox  *boxes;
     i32     nboxes;
@@ -845,19 +878,26 @@ static GrSize grtitle(GrLay *L, GrBox *b)
     return r;
 }
 
+static GraphSide *grsides(Graph *g, i32 thing)  // a node, or a group after those
+{
+    return thing<g->nnodes ? g->nodes[thing].side : g->groups[thing-g->nnodes].side;
+}
+
 struct GrLoops {
     i32 w, h;
     b32 label;  // one has one
 };
 
-// The room that the loops of a thing h along the flow take beside it. They
-// go around one another, and stay within its height unless a label inside
-// one needs more. Each has its size kept in its way.
-static GrLoops grloops(GrLay *L, i32 thing, b32 flat, i32 h)
+// The room that the loops of a thing w across the flow and h along it take
+// beside it. They go around one another, and stay within its height unless
+// a label inside one needs more. Each has its size kept in its way.
+static GrLoops grloops(GrLay *L, i32 thing, b32 flat, i32 w, i32 h)
 {
     GrLoops r    = {};
     i32     n    = 0;
-    i32     lead = 8;  // one for all, or an outer one would cross a label
+    i32     out  = L->least[thing]>w ? (L->least[thing] - w)/2 + GR_TURN : 0;  // past what is
+                                                                               // beside others' ends
+    i32     lead = 8 + out;  // one for all, or an outer one would cross a label
     for (i32 i = L->loop[thing]; i >= 0; i = L->ways[i].next) {
         lead = grmax(lead, L->g->links[i].room0 + 2);
         lead = grmax(lead, L->g->links[i].room1 + 2);
@@ -865,18 +905,25 @@ static GrLoops grloops(GrLay *L, i32 thing, b32 flat, i32 h)
     }
     i32 step = grmin(grmax((h/2 - 2 - GR_CORNER)/grmax(1, n-1), 0), 6);
     i32 half = 0;
+    i32 past = 0;  // that, with half of what is drawn at the ends of the last
     i32 k    = 0;
     for (i32 i = L->loop[thing]; i >= 0; i = L->ways[i].next) {
         GraphLink *g = L->g->links + i;
-        GrWay     *w = L->ways + i;
+        GrWay     *y = L->ways + i;
+        i32 wide   = grmax(g->wide0, g->wide1);
+        i32 more   = grmax(g->more0, g->more1);
+        b32 large  = wide>GR_ENDGAP || more;
         b32 label  = g->labelw>0 && g->labelh>0;
         i32 labelw = label ? greven(flat ? g->labelh : g->labelw) : 0;
         i32 labelh = label ? greven(flat ? g->labelw : g->labelh) : 0;
         half = grmax(half, 6 + k++*step);
-        w->lead  = lead;
-        w->reach = r.w + lead + 6;
-        w->half  = half;
-        r.w   = w->reach + 2 + labelw;
+        half = large ? grmax(half, past + wide/2 + more + (past && more ? GR_PAST/2 : 1)) : half;
+        past = half + (wide + 1)/2;
+        y->out   = out;
+        y->lead  = lead;
+        y->reach = grmax(r.w + grmin(lead, GR_LOOPGAP), lead) + 6;
+        y->half  = half;
+        r.w   = y->reach + 2 + labelw;
         r.h   = grmax(r.h, grmax(2*half, labelh));
         half  = grmax(half+2, label ? labelh/2+4 : 0);
         r.label |= label;
@@ -911,17 +958,33 @@ static void grsizes(GrLay *L, GrBox *b)
             w     = as ? in->w : in->h;
             h     = as ? in->h : in->w;
         }
-        it->shift = 0;
+        b32 slant = it->node>=0 && L->g->nodes[it->node].noutline;
+        i32 high  = h;
+        i32 own   = w;
+        w = grmax(w, thing<0 ? 0 : L->least[thing]);
+        it->shift   = 0;
+        it->over[0] = 0;
+        it->over[1] = 0;
         if (thing>=0 && L->loop[thing]>=0) {
-            GrLoops room  = grloops(L, thing, flat, h);
-            b32     slant = it->node>=0 && L->g->nodes[it->node].noutline;
-            it->shift = -room.w/2;
-            it->loops = room.h>h || (slant && room.label) ? room.w : 0;
-            w += room.w;
-            h  = grmax(h, room.h);
+            GrLoops room = grloops(L, thing, flat, own, h);
+            it->shift   = -room.w/2;
+            it->over[1] = room.h>h || (slant && room.label) ? room.w : 0;
+            w   += room.w;
+            high = grmax(high, room.h);
+        }
+        for (i32 k = 0; k<2 && thing>=0; k++) {
+            GraphSide *s  = grsides(L->g, thing) + k;
+            i32        sw = s->w>0 && s->h>0 ? greven(flat ? s->h : s->w) + GR_SIDEGAP : 0;
+            i32        sh = greven(flat ? s->w : s->h);
+            if (sw) {
+                it->over[k] += it->over[k] || sh>h || slant ? sw : 0;
+                it->shift  += k ? -sw/2 : sw/2;
+                w   += sw;
+                high = grmax(high, sh);
+            }
         }
         it->w = w;
-        it->h = h;
+        it->h = high;
     }
 }
 
@@ -1089,6 +1152,8 @@ static void grrank(GrLay *L, GrBox *b, i32 limit)
     b->labelh = gralloc<i32>(L, L->a, b->last+1);
     b->bandy  = gralloc<i32>(L, L->a, b->last+1);
     b->bandh  = gralloc<i32>(L, L->a, b->last+1);
+    b->before = gralloc<i32>(L, L->a, b->last+1);
+    b->after  = gralloc<i32>(L, L->a, b->last+1);
     b->rankat = gralloc<i32>(L, L->a, b->last+3);
     b->segat  = gralloc<i32>(L, L->a, b->last+3);
     b->segs   = gralloc<GrSeg>(L, L->a, 2*(iz)ns);
@@ -2175,7 +2240,8 @@ static i32 grneed(GrLay *L, GrBox *b, GrSeg *s, b32 lower)
     if (item!=(lower ? t->v : t->u) || item>=b->n || (lower ? t->pv : t->pu)>=0) {
         return 0;  // the link goes on from there
     }
-    i32 room = lower!=L->ways[t->link].back ? g->room1 : g->room0;
+    b32 last = lower != L->ways[t->link].back;
+    i32 room = (last ? g->room1 : g->room0) + ((last ? g->lead1 : g->lead0) ? (i32)GR_TURN : 0);
     i32 left = (b->bandh[b->items[item].r0] - b->items[item].h)/2;
     return grmax(room - left, 0);
 }
@@ -2183,6 +2249,8 @@ static i32 grneed(GrLay *L, GrBox *b, GrSeg *s, b32 lower)
 // The ranks' places along a box's flow, and its size, title and borders
 // included. Ranks stand further apart where a link between them would run
 // flat, or has much drawn at its ends.
+// Where one leads straight into its box, all that leave the rank there or
+// come to it run on as far, or they could cross what is drawn at it.
 static void gralong(GrLay *L, GrBox *b)
 {
     i32    pad   = b->group<0 ? 0 : (i32)GR_PAD;
@@ -2196,14 +2264,32 @@ static void gralong(GrLay *L, GrBox *b)
         for (i32 i = b->rankat[r]; i < b->rankat[r+1]; i++) {
             b->bandh[r] = grmax(b->bandh[r], b->items[b->order[i]].h);
         }
-        i32 far  = 0;
-        i32 need = 0;
+        i32 far    = 0;
+        i32 need   = 0;
+        i32 above  = GR_BEFORE;  // from the rank before to where they turn
+        i32 below  = GR_BEFORE;  // and from there to this one
         for (i32 i = b->segat[r]; i < b->segat[r+1]; i++) {
-            GrSeg *s = b->segs + i;
-            i32    d = b->items[s->u].x+s->ou - b->items[s->v].x-s->ov;
-            far  = grmax(far, d<0 ? -d : d);
-            need = grmax(need, grneed(L, b, s, 0) + grneed(L, b, s, 1));
+            GrSeg     *s    = b->segs + i;
+            i32        link = b->strands[s->strand].link;
+            GraphLink *g    = L->g->links + link;
+            b32        back = L->ways[link].back;
+            i32        d    = b->items[s->u].x+s->ou - b->items[s->v].x-s->ov;
+            i32        u    = grneed(L, b, s, 0);
+            i32        v    = grneed(L, b, s, 1);
+            far   = grmax(far, d<0 ? -d : d);
+            need  = grmax(need, u + v);
+            above = grmax(above, (back ? g->lead1 : g->lead0) ? u : 0);
+            below = grmax(below, (back ? g->lead0 : g->lead1) ? v : 0);
         }
+        if (above>GR_BEFORE || below>GR_BEFORE) {  // beside the title, not over it
+            i32 turn = grmin(far/6, GR_RANKFAR) - 2*GR_BEFORE;  // as much as others have there
+            need  = grmax(need, above + below + grmax(turn, GR_ASIDE));
+            need += r==1 ? first-pad : r==b->last ? last-pad : 0;
+        }
+        if (r) {
+            b->after[r-1] = above;
+        }
+        b->before[r] = below;
         i32 d = !r ? 0 : r==1 ? first : r==b->last ? last : grmin(grmax(far/6, gap), GR_RANKFAR);
         y += grmax(d, need);
         b->bandy[r] = y;
@@ -2270,6 +2356,14 @@ static void grplaces(GrLay *L)
                     node->h = w;
                 }
             }
+            i32 thing = !in ? it->node : in->group<0 ? -1 : L->g->nnodes+in->group;
+            for (i32 j = 0; j<2 && thing>=0; j++) {
+                GraphSide *s   = grsides(L->g, thing) + j;
+                i32        far = it->w/2 - greven(flat ? s->h : s->w)/2;
+                GrPt       off = grpage(b->dir, (j ? far : -far) - it->shift, 0);
+                s->x = (i32)(at.x + off.x);
+                s->y = (i32)(at.y + off.y);
+            }
         }
     }
 }
@@ -2300,17 +2394,17 @@ static i32 grgaps(GrBox *b, i32 v, i32 *pos, GrGap *gaps)
     f64     y0 = b->bandy[r] + dy;
     f64     y1 = b->bandy[it->r1] + b->bandh[it->r1] + dy;
     if (r < it->r1) {
-        gaps[0] = {y0-4, x, x};
-        gaps[1] = {y1+4, x, x};
+        gaps[0] = {y0-b->before[r], x, x};
+        gaps[1] = {y1+b->after[it->r1], x, x};
         return 2;
     } else if (r==0 || r==b->last) {
         gaps[0] = grnarrow({y0, b->x0+4+dx, b->x1-4+dx}, pos[it->base], b->rankat[r+1]-b->rankat[r]);
         return 1;
-    } else if (r == it->label) {
-        f64 w = it->labelw/2;
-        gaps[0] = {y0, x-w, x+w};
+    } else if (r == it->label) {  // at the levels where all others turn: so
+        f64 w = it->labelw/2;     // that two don't cross, and cross back
+        gaps[0] = {y0-b->before[r], x-w, x+w};
         gaps[1] = {(y0 + y1)/2, x, x};
-        gaps[2] = {y1, x-w, x+w};
+        gaps[2] = {y1+b->after[r], x-w, x+w};
         return 3;
     }
     f64  lo  = b->x0 + 4;
@@ -2329,12 +2423,16 @@ static i32 grgaps(GrBox *b, i32 v, i32 *pos, GrGap *gaps)
         f64     edge = w>GR_LANE ? side - k*GR_CLEAR : (side + own)/2 - k*2;
         (k<0 ? lo : hi) = edge;                     // halfway to another lane
     }
-    if (it->loops) {
-        f64 own = it->x + it->w/2 - it->loops;      // not over them
+    if (it->over[0]) {                              // not over what is beside it
+        f64 own = it->x - it->w/2 + it->over[0];
+        lo = own>lo ? own : lo;
+    }
+    if (it->over[1]) {
+        f64 own = it->x + it->w/2 - it->over[1];
         hi = own<hi ? own : hi;
     }
-    gaps[0] = {y0-4, lo+dx, hi+dx};
-    gaps[1] = {y1+4, lo+dx, hi+dx};
+    gaps[0] = {y0-b->before[r], lo+dx, hi+dx};
+    gaps[1] = {y1+b->after[r], lo+dx, hi+dx};
     return 2;
 }
 
@@ -2402,6 +2500,9 @@ static i32 grstring(GrLay *L, GrPt p, GrGap *gaps, i32 n, GrPt q, GrPt *pts)
     }
     return r;
 }
+
+static f64 grleast(f64 a, f64 b) { return b<a ? b : a; }
+static f64 grmost(f64 a, f64 b)  { return b>a ? b : a; }
 
 static f64 grclamp(f64 v, f64 lo, f64 hi)
 {
@@ -2527,6 +2628,8 @@ static void grway(GrLay *L, i32 link, i32 **pos)
         *e = grend(L, link, grthing(L->g, last ? g->to : g->from), !k);
         e->turn = grahead(L, link, w->port[k], !k);
         e->wide = last ? g->wide1 : g->wide0;
+        e->more = last ? g->more1 : g->more0;
+        e->lead = !(last ? g->lead1 : g->lead0) ? 0 : (last ? g->room1 : g->room0) + GR_TURN;
         tips[k] = {e->x, e->y + (k ? -e->h : e->h)};
     }
     n = grstring(L, tips[0], w->gaps, w->ngaps, tips[1], pts);
@@ -2630,6 +2733,10 @@ static f64 grright(GrLay *L, GrEnd *e)
 
 // Puts the ends on one side of a box in the order their links come from,
 // and far enough apart where there is room, each moved as little as can be.
+// If one runs straight on from there, all do for as far, or one that leans
+// could cross it.
+// What is beside one is on the side of the middle, so between two that have
+// such, and beside the only one of a box within the box's least width.
 // Where links end at a group, those that go on into it keep apart from them
 // too.
 static void grapart(GrLay *L)
@@ -2657,15 +2764,24 @@ static void grapart(GrLay *L)
     }
     sort(ends, n, grendless, tmp);
     for (i32 i = 0, next; i < n; i = next) {
-        GrEnd *e = ends[i];
-        past[i] = 0;
-        for (next = i+1; next<n && ends[next]->thing==e->thing && ends[next]->upper==e->upper; next++) {
-            i32 gap = grmax((ends[next-1]->wide + ends[next]->wide)/2, GR_ENDGAP);
-            past[next] = past[next-1] + gap;
+        GrEnd *e    = ends[i];
+        i32    lead = 0;
+        for (next = i; next<n && ends[next]->thing==e->thing && ends[next]->upper==e->upper; next++) {
+            lead = grmax(lead, ends[next]->lead);
         }
+        past[i] = 0;
         for (i32 k = i; k < next; k++) {
-            ends[k]->nth = k - i;
-            ends[k]->of  = next - i;
+            GrEnd *a = ends[k];
+            a->nth   = k - i;
+            a->of    = next - i;
+            a->lead  = lead;
+            a->after = 2*a->nth+1<a->of || (2*a->nth+1==a->of && a->tip<=0);
+            if (k > i) {
+                GrEnd *b   = ends[k-1];
+                i32    own = a->after ? 0 : grpast(a->more);
+                f64    gap = (a->wide + b->wide)/2.0 + own + (b->after ? grpast(b->more) : 0);
+                past[k] = past[k-1] + grmost(gap, GR_ENDGAP);
+            }
         }
         f64 left  = grmargin(e->w);
         f64 right = grright(L, e);
@@ -2711,11 +2827,12 @@ static void grapart(GrLay *L)
 }
 
 // How much of a line of length l a curve at one of its ends may take: half,
-// and where something is drawn at the other end, not that.
+// and where something is drawn at the other end, not that but for a little.
 static f64 grshare(f64 l, i32 room)
 {
-    f64 r = l - room;
-    r = r<l/5 ? l/5 : r;
+    f64 r     = l - room;
+    f64 least = grleast(l/5, GR_TURN);
+    r = r<least ? least : r;
     return r<l/2 ? r : l/2;
 }
 
@@ -2789,12 +2906,14 @@ static void grkeep(GrLay *L, Arena *perm, i32 link, GrPt *pts, i32 n, b32 back)
 
 static void grroute(GrLay *L, Arena *perm, i32 link)
 {
-    GrWay     *w   = L->ways + link;
-    GraphLink *g   = L->g->links + link;
-    i32        dir = L->boxes[w->box].dir;
-    Arena      tmp = *L->a;
-    GrPt      *way = gralloc<GrPt>(L, &tmp, w->ngaps+2);
-    GrPt      *pts = gralloc<GrPt>(L, &tmp, 7*(iz)w->ngaps + 16);
+    GrWay     *w     = L->ways + link;
+    GraphLink *g     = L->g->links + link;
+    i32        dir   = L->boxes[w->box].dir;
+    i32        room0 = grmax(w->back ? g->room1 : g->room0, w->end[0].lead - GR_TURN);
+    i32        room1 = grmax(w->back ? g->room0 : g->room1, w->end[1].lead - GR_TURN);
+    Arena      tmp   = *L->a;
+    GrPt      *way   = gralloc<GrPt>(L, &tmp, w->ngaps+4);
+    GrPt      *pts   = gralloc<GrPt>(L, &tmp, 7*(iz)w->ngaps + 30);
     if (L->failed) {
         return;
     }
@@ -2807,10 +2926,22 @@ static void grroute(GrLay *L, Arena *perm, i32 link)
         tips[k] = grflow(dir, in.x, in.y);
     }
     for (i32 k = 0; k < 2; k++) {
-        GrGap *g = w->gaps + (k ? w->ngaps-1 : 0);
-        *g = grnarrow(*g, w->end[k].nth, w->end[k].of);
+        GrGap *p = w->gaps + (k ? w->ngaps-1 : 0);
+        *p = grnarrow(*p, w->end[k].nth, w->end[k].of);
+        if (w->end[k].lead) {  // it comes to it straight
+            p->lo = grleast(p->lo, tips[k].x);
+            p->hi = grmost(p->hi, tips[k].x);
+        }
+        (k!=w->back ? g->after1 : g->after0) = w->end[k].after;
     }
-    i32 n = grstring(L, tips[0], w->gaps, w->ngaps, tips[1], way);
+    GrPt a = {tips[0].x, tips[0].y + w->end[0].lead};
+    GrPt b = {tips[1].x, tips[1].y - w->end[1].lead};
+    i32  n = 0;
+    way[n]  = tips[0];
+    n      += w->end[0].lead > 0;
+    n      += grstring(L, a, w->gaps, w->ngaps, b, way+n);
+    way[n]  = tips[1];
+    n      += w->end[1].lead > 0;
     for (i32 i = 0; i < n; i++) {
         way[i] = grpage(dir, way[i].x, way[i].y);
     }
@@ -2819,8 +2950,6 @@ static void grroute(GrLay *L, Arena *perm, i32 link)
         GrMeet on  = grmeet(L, w->end[k].thing, way[k ? n-2 : 1], *end);
         *end = on.ok ? on.p : *end;
     }
-    i32 room0 = w->back ? g->room1 : g->room0;
-    i32 room1 = w->back ? g->room0 : g->room1;
     n = grsmooth(way, n, room0, room1, pts);
     grkeep(L, perm, link, pts, n, w->back);
 }
@@ -2836,25 +2965,40 @@ static void grloop(GrLay *L, Arena *perm, i32 thing, i32 link)
     GrPt       at   = grflow(dir, (r.x0 + r.x1)/2, (r.y0 + r.y1)/2);
     f64        side = at.x + (flat ? r.y1-r.y0 : r.x1-r.x0)/2;
     f64        h    = (flat ? r.x1-r.x0 : r.y1-r.y0)/2 - 2;
-    f64        half = w->half<h ? w->half : h;
-    GrPt       way[6];
-    GrPt       pts[2 + 7*4];
-    way[0] = {side,          at.y - half};
-    way[1] = {side+w->lead,  at.y - w->half};
-    way[2] = {side+w->reach, at.y - w->half};
-    way[3] = {side+w->reach, at.y + w->half};
-    way[4] = {side+w->lead,  at.y + w->half};
-    way[5] = {side,          at.y + half};
-    for (i32 k = 0; k < 6; k += 5) {
-        GrPt out = grpage(dir, side+9, way[k].y);
-        GrPt on  = grmeet(L, thing, out, grpage(dir, way[k].x, way[k].y)).p;
-        way[k] = grflow(dir, on.x, on.y);
+    i32        n    = 0;
+    i32        past = 0;  // how many go around this one
+    f64        most = 0;  // the last one's half
+    for (i32 i = L->loop[thing]; i >= 0; i = L->ways[i].next) {
+        n++;
+        past = i==link ? 0 : past + 1;
+        most = L->ways[i].half;
     }
-    i32 n = grsmooth(way, 6, g->room0, g->room1, pts);
-    for (i32 i = 0; i < n; i++) {
+    f64        gap  = grleast(h/n, GR_ENDGAP);  // between ends, where not all fit beside it
+    f64        half = most>h ? grleast(w->half, h - gap*past) : w->half;
+    GrPt       way[8];
+    GrPt       pts[2 + 7*6];
+    i32        nway = w->out ? 8 : 6;
+    for (i32 k = 0; k < 2; k++) {  // its first half, and that again on the other side
+        i32 i = k ? nway-1 : 0;
+        i32 d = k ? -1 : 1;
+        f64 y = at.y - d*w->half;
+        way[i] = {side, at.y - d*half};
+        if (w->out) {
+            way[i+d] = {side+w->out, at.y - d*half};
+        }
+        way[k ? nway/2+1 : nway/2-2] = {side+w->lead,  y};
+        way[k ? nway/2   : nway/2-1] = {side+w->reach, y};
+        GrPt out = grpage(dir, side+9, way[i].y);
+        GrPt on  = grmeet(L, thing, out, grpage(dir, way[i].x, way[i].y)).p;
+        way[i] = grflow(dir, on.x, on.y);
+    }
+    i32 npts = grsmooth(way, nway, g->room0, g->room1, pts);
+    for (i32 i = 0; i < npts; i++) {
         pts[i] = grpage(dir, pts[i].x, pts[i].y);
     }
-    grkeep(L, perm, link, pts, n, 0);
+    grkeep(L, perm, link, pts, npts, 0);
+    g->after0 = dir!=GD_BT && dir!=GD_RL;
+    g->after1 = !g->after0;
     i32  labelw = greven(flat ? g->labelh : g->labelw);
     GrPt label  = grpage(dir, side + w->reach + 1 + labelw/2, at.y);
     g->labelx = (i32)label.x;
@@ -2923,6 +3067,31 @@ static void grtitles(GrLay *L)
     }
 }
 
+// Where on the page what is beside a link's start or its end goes: as far
+// along the link as the room there.
+static GrRect grbeside(GraphLink *l, b32 last)
+{
+    ChartPt p     = l->pts[last ? l->npts-1 : 0];
+    ChartPt q     = l->pts[last ? l->npts-2 : 1];
+    f64     dx    = q.x - p.x;
+    f64     dy    = q.y - p.y;
+    b32     flat  = grabs(dx) > grabs(dy);
+    b32     after = last ? l->after1 : l->after0;
+    f64     room  = last ? l->room1 : l->room0;
+    f64     more  = last ? l->more1 : l->more0;
+    f64     half  = (last ? l->wide1 : l->wide0)/2.0;
+    f64     along = flat ? p.x : p.y;
+    f64     far   = along + ((flat ? dx : dy)<0 ? -room : room);
+    f64     lo    = (flat ? p.y : p.x) + (after ? half : -half - more);
+    GrRect  r     = {grleast(along, far), lo, grmost(along, far), lo + more};
+    return flat ? r : GrRect{r.y0, r.x0, r.y1, r.x1};
+}
+
+static GrRect graround(GrRect a, GrRect b)  // both
+{
+    return {grleast(a.x0, b.x0), grleast(a.y0, b.y0), grmost(a.x1, b.x1), grmost(a.y1, b.y1)};
+}
+
 // Moves everything so that it begins at 0,0.
 static void grmove(GrLay *L)
 {
@@ -2936,6 +3105,12 @@ static void grmove(GrLay *L)
         GrRect r = {1e9, 1e9, -1e9, -1e9};
         if (k < 0) {
             r = grrect(L, i);
+            for (i32 j = 0; j < 2; j++) {
+                GraphSide *s = grsides(g, i) + j;
+                if (s->w>0 && s->h>0) {
+                    r = graround(r, {s->x - s->w/2.0, s->y - s->h/2.0, s->x + s->w/2.0, s->y + s->h/2.0});
+                }
+            }
         } else {
             GraphLink *l = g->links + k;
             if (l->npts && l->labelw>0 && l->labelh>0) {
@@ -2944,16 +3119,16 @@ static void grmove(GrLay *L)
                 r = {l->labelx-w, l->labely-h, l->labelx+w, l->labely+h};
             }
             for (i32 j = 0; j < l->npts; j++) {
-                r.x0 = l->pts[j].x<r.x0 ? l->pts[j].x : r.x0;
-                r.y0 = l->pts[j].y<r.y0 ? l->pts[j].y : r.y0;
-                r.x1 = l->pts[j].x>r.x1 ? l->pts[j].x : r.x1;
-                r.y1 = l->pts[j].y>r.y1 ? l->pts[j].y : r.y1;
+                r = graround(r, {l->pts[j].x, l->pts[j].y, l->pts[j].x, l->pts[j].y});
+            }
+            for (i32 j = 0; j < 2; j++) {
+                r = l->npts && (j ? l->more1 : l->more0) ? graround(r, grbeside(l, j)) : r;
             }
         }
-        x0 = r.x0<x0 ? r.x0 : x0;
-        y0 = r.y0<y0 ? r.y0 : y0;
-        x1 = r.x1>x1 ? r.x1 : x1;
-        y1 = r.y1>y1 ? r.y1 : y1;
+        x0 = grleast(x0, r.x0);
+        y0 = grleast(y0, r.y0);
+        x1 = grmost(x1, r.x1);
+        y1 = grmost(y1, r.y1);
     }
     if (x1 < x0) {
         return;
@@ -2963,6 +3138,11 @@ static void grmove(GrLay *L)
     for (i32 i = 0; i < g->nnodes; i++) {
         g->nodes[i].x += dx;
         g->nodes[i].y += dy;
+    }
+    for (i32 i = 0; i < 2*(g->nnodes + g->ngroups); i++) {
+        GraphSide *s = grsides(g, i/2) + i%2;
+        s->x += dx;
+        s->y += dy;
     }
     for (i32 i = 0; i < g->ngroups; i++) {
         GraphGroup *p = g->groups + i;
@@ -2986,9 +3166,35 @@ static void grmove(GrLay *L)
     g->h = (i32)chartceil(y1) + dy;
 }
 
-// Counts the links that will end on each node's upper and on its lower side,
-// as the flow has them, so that the caller can give one with many the room.
-// Loops and hidden links don't count. It doesn't look at sizes.
+// How wide each thing is at least with what is beside the only link that
+// ends on a side of it, on either side of that.
+static void grwide(GrLay *L)
+{
+    i32 things = L->g->nnodes + L->g->ngroups;
+    L->least = gralloc<i32>(L, L->a, things);
+    Arena tmp   = *L->a;
+    i32  *count = gralloc<i32>(L, &tmp, 2*(iz)things);
+    for (i32 i = 0; i<4*L->g->nlinks && !L->failed; i++) {  // counted, then again
+        i32        at   = i/2 % L->g->nlinks;
+        GraphLink *g    = L->g->links + at;
+        b32        last = i & 1;
+        i32        k    = 2*grthing(L->g, last ? g->to : g->from) + (last != L->ways[at].back);
+        if (L->ways[at].box<0 || g->hidden) {
+            continue;
+        } else if (i < 2*L->g->nlinks) {
+            count[k]++;
+        } else if (count[k] == 1) {
+            i32 wide = last ? g->wide1 + 2*g->more1 : g->wide0 + 2*g->more0;
+            L->least[k/2] = grmax(L->least[k/2], greven(wide));
+        }
+    }
+}
+
+// The room that what is at links' ends will take on each node's upper and on
+// its lower side, as the flow has them (ends), so that the caller can make
+// one with more than it has longer. Loops and hidden links don't count: how
+// long the side with the loops must be is in loops, 0 if all are plain, as
+// those share what there is. It doesn't look at the sizes of nodes.
 static void graphends(Arena scratch, Graph *g)
 {
     GrLay lay = {};
@@ -2997,19 +3203,35 @@ static void graphends(Arena scratch, Graph *g)
     grboxes(&lay);
     if (!lay.failed) {
         grstrands(&lay);
+        grwide(&lay);
     }
     for (i32 i = 0; i < g->nnodes; i++) {
-        g->nodes[i].ends[0] = g->nodes[i].ends[1] = 0;
-    }
-    for (i32 i = 0; i<g->nlinks && !lay.failed; i++) {
-        GraphLink *link = g->links + i;
-        GrWay     *w    = lay.ways + i;
-        b32        is   = w->box>=0 && !link->hidden;
-        if (is && link->from>=0) {
-            g->nodes[link->from].ends[!w->back]++;
+        GraphNode *n    = g->nodes + i;
+        b32        wide = 0;
+        n->ends[0] = n->ends[1] = n->loops = 0;
+        if (!lay.failed && lay.loop[i]>=0) {
+            grloops(&lay, i, grflat(lay.boxes[lay.in[i]].dir), GR_SIZEMAX, GR_SIZEMAX);
+            for (i32 k = lay.loop[i]; k >= 0; k = lay.ways[k].next) {
+                GraphLink *link = g->links + k;
+                wide    |= link->lead0 || link->lead1 || link->wide0>GR_ENDGAP || link->wide1>GR_ENDGAP;
+                n->loops = wide ? 2*lay.ways[k].half + 4 : 0;
+            }
         }
-        if (is && link->to>=0) {
-            g->nodes[link->to].ends[w->back]++;
+    }
+    i32 *n = gralloc<i32>(&lay, &scratch, 2*(iz)g->nnodes);  // ends on each side
+    for (i32 i = 0; i<4*g->nlinks && !lay.failed; i++) {     // counted, then again
+        b32        again = i >= 2*g->nlinks;
+        i32        k     = i - (again ? 2*g->nlinks : 0);
+        GraphLink *link  = g->links + k/2;
+        GrWay     *w     = lay.ways + k/2;
+        i32        node  = k&1 ? link->to : link->from;
+        i32        side  = k&1 ? !!w->back : !w->back;
+        if (w->box>=0 && !link->hidden && node>=0) {
+            i32 wide = k&1 ? link->wide1 : link->wide0;
+            i32 more = k&1 ? link->more1 : link->more0;
+            more = n[2*node+side]>1 ? grpast(more) : more;
+            g->nodes[node].ends[side] += again ? grmax(wide, GR_ENDGAP) + more : 0;
+            n[2*node+side]            += !again;
         }
     }
 }
@@ -3035,6 +3257,7 @@ static b32 graphlayout(Arena *perm, Arena scratch, Graph *g)
     grboxes(L);
     if (!L->failed) {
         grstrands(L);
+        grwide(L);
     }
 
     // Ranks and an order for each box, from the innermost out, then orders

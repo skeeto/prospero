@@ -1,0 +1,36 @@
+stateDiagram-v2
+    direction LR
+    [*] --> Cart: add item
+
+    Cart --> Checkout: begin checkout
+    Cart --> Abandoned: 30 days idle
+    Checkout --> PaymentPending: place order
+    PaymentPending --> Paid: payment authorized
+    PaymentPending --> PaymentFailed: card declined / timeout
+    PaymentFailed --> PaymentPending: retry with new method
+    PaymentFailed --> Cancelled: give up after 3 attempts
+
+    Paid --> Fulfilling: stock reserved
+    Fulfilling --> Shipped: carrier pickup
+    Shipped --> Delivered: carrier confirms
+    Delivered --> [*]
+
+    Paid --> Cancelled: customer cancels
+    Fulfilling --> Cancelled: cancel before pickup
+    Fulfilling --> CancelRequested: cancel after pickup
+    CancelRequested --> Cancelled: carrier recall OK
+    CancelRequested --> Shipped: recall refused
+
+    Shipped --> ReturnRequested: customer returns
+    Delivered --> ReturnRequested: within 30 days
+    ReturnRequested --> Refunding: item received
+    Cancelled --> Refunding: payment captured
+    Refunding --> Refunded: refund settled
+    Refunded --> [*]
+    Cancelled --> [*]: no payment taken
+    Abandoned --> [*]
+
+    note right of PaymentFailed
+        Order holds stock for 15 min
+        then releases it.
+    end note

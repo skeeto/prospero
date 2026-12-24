@@ -1267,6 +1267,7 @@ static ChartMeasure chartfixed()
     m.lineh[1] = 14;
     m.lineh[2] = 14;
     m.lineh[3] = 12;
+    m.lineh[4] = 12;
     return m;
 }
 

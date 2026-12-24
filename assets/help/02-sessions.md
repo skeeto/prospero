@@ -509,19 +509,28 @@ the chart drawn again if it changed, so a CSV the agent rewrites shows
 anew.
 
 A code block marked `mermaid` shows as the diagram it describes, drawn
-here in the theme's colors. So far that means two kinds:
+here in the theme's colors. So far that means five kinds:
 
 - Flowcharts (`flowchart` or `graph`): boxes of every shape in brackets
   and the usual ones by name, subgraphs, each running its own way if it
-  likes, every link and its text, and styles. One wider than the column
-  is laid out again to fit: in more rows, with its text wrapped sooner,
-  or turned to run down the page.
+  likes, every link and its text, and styles.
 - Sequence diagrams (`sequenceDiagram`): participants and actors, those
   created or destroyed on the way, every arrow, activations, notes,
   blocks such as `loop` and `alt`, boxes around participants, and
-  message numbers. One wider than the column wraps its text sooner.
+  message numbers.
+- State diagrams (`stateDiagram-v2`): states and what they say, starts
+  and ends, states within states and parts of one side by side, forks,
+  joins, choices and notes.
+- Class diagrams (`classDiagram`): attributes and methods, abstract ones
+  slanted and static ones underlined, what a class is (`<<interface>>`),
+  every relation and how many it joins, namespaces and notes.
+- Entity relationship diagrams (`erDiagram`): entities, their attributes
+  with types, keys and comments, and how many of each a relation joins,
+  in signs or in words.
 
-A diagram that still doesn't fit is drawn smaller. Click one, or
+A diagram wider than the column is laid out again to fit: with its text
+wrapped sooner and, but for a sequence, in more rows or turned to run
+down the page. One that still doesn't fit is drawn smaller. Click one, or
 right-click it for Open larger, and the Diagram window shows it as its
 source has it and at full size, or, with Fit, no larger than the window
 has room for; Esc closes it. A box's color in the source keeps its hue,

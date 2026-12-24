@@ -1,7 +1,6 @@
 // Diagram checks shared by the unit tests and the fuzzer: writers of
-// random sequence diagrams and flowcharts, and what must hold of any
-// diagram's scene, of a sequence's blocks' sides, and of a flowchart's
-// layout
+// random diagrams of each kind, and what must hold of any diagram's scene,
+// of a sequence's blocks' sides, and of the layout of any other's boxes
 //
 // The scene is checked as drawn (diagram.cpp's items), not as laid out:
 // all of it is inside the scene; no two texts overlap, nor a text and
@@ -9,10 +8,10 @@
 // wider than its line; and no line runs through a text, neither a
 // lifeline, a bar, a box's side or a link, which are cut there, nor an
 // arrow, a block's outline, the lines between its parts or the outline of
-// the shape a text is in: but in a flowchart one may above and below its
-// letters, as a diamond's sides do. Nor does a path stay where it is, which
-// would blot it, and a polygon that is filled goes clockwise around its
-// first point, from which ImGui fills it.
+// the shape a text is in: but where there are boxes one may above and
+// below its letters, as a diamond's sides do. Nor does a path stay where it
+// is, which would blot it, and a polygon that is filled goes clockwise
+// around its first point, from which ImGui fills it.
 // What touches by less than half a pixel, or half a unit of a diagram
 // drawn smaller, doesn't.
 //
@@ -562,4 +561,305 @@ static Str dgcflow(Arena *a, u64 seed)
         putbyte(b, '\n');
     }
     return finish(b);
+}
+
+static void dgcstring(DgcGen *g, i32 max)  // words in quotes
+{
+    putbyte(&g->b, '"');
+    dgcwords(g, max);
+    putbyte(&g->b, '"');
+}
+
+static void dgcputs(DgcGen *g, Str before, i32 i, Str after)
+{
+    print(&g->b, before);
+    print(&g->b, (i64)i);
+    print(&g->b, after);
+}
+
+static void dgcdirection(DgcGen *g)
+{
+    static Str const dirs[] = {"TB", "BT", "LR", "RL"};
+    print(&g->b, "direction ");
+    print(&g->b, dirs[dgcpick(g, 4)]);
+    putbyte(&g->b, '\n');
+}
+
+// A valid state diagram: up to 14 states, forks, joins and choices, some
+// in composites, which may be in others and have regions, with up to 20
+// transitions between them, each composite's start and end, and notes on
+// both sides.
+static Str dgcstate(Arena *a, u64 seed)
+{
+    static Str const kinds[] = {"fork", "join", "choice"};
+    enum : i32 { STATES = 14, GROUPS = 5 };
+    DgcGen  gen = {};
+    DgcGen *g   = &gen;
+    Buf    *b   = &g->b;
+    *b     = Buf(a, 1<<12);
+    g->rng = hash({(u8 *)&seed, sizeof(seed)});
+    print(b, "stateDiagram-v2\n");
+    if (dgcpick(g, 2)) {
+        dgcdirection(g);
+    }
+
+    i32 in[STATES + GROUPS];  // the composite each is in: states, then those
+    i32 n      = 1 + dgcpick(g, STATES);
+    i32 ngroup = 0;
+    i32 at     = -1;
+    for (i32 i = 0; i < n;) {
+        i32 k = dgcpick(g, 12);
+        if (k==0 && ngroup<GROUPS) {
+            in[STATES + ngroup] = at;
+            at = ngroup++;
+            print(b, "state ");
+            dgcstring(g, 1 + dgcpick(g, 9));
+            dgcputs(g, " as g", at, " {\n");
+            if (!dgcpick(g, 3)) {
+                dgcdirection(g);
+            }
+        } else if (k==1 && at>=0) {
+            print(b, "}\n");
+            at = in[STATES + at];
+        } else if (k==2 && at>=0) {
+            print(b, "--\n");
+        } else if (k > 2) {
+            i32 kind = dgcpick(g, 14);
+            in[i] = at;
+            if (kind < 3) {
+                dgcputs(g, "state p", i, " <<");
+                print(b, kinds[kind]);
+                print(b, ">>\n");
+            } else {
+                for (i32 line = 1 + (kind>10)*dgcpick(g, 5); line; line--) {
+                    dgcputs(g, "p", i, " : ");
+                    dgcwords(g, dgcpick(g, 6) ? 3 : 12);
+                    putbyte(b, '\n');
+                }
+            }
+            if (!dgcpick(g, 6)) {
+                dgcputs(g, "[*] --> p", i, dgcpick(g, 3) ? Str("\n") : Str(" : first\n"));
+            }
+            if (!dgcpick(g, 8)) {
+                dgcputs(g, "p", i, dgcpick(g, 3) ? Str(" --> [*]\n") : Str(" --> [*] : last\n"));
+            }
+            i++;
+        }
+    }
+    for (; at >= 0; at = in[STATES + at]) {
+        print(b, "}\n");
+    }
+
+    i32 links = dgcpick(g, 21);
+    for (i32 i = 0; i < links; i++) {
+        i32 ends[2];
+        for (i32 k = 0; k < 2; k++) {
+            b32 near = k && dgcpick(g, 3);
+            i32 to   = ends[0] + 1 + dgcpick(g, 3);  // mostly forward, not far
+            ends[k] = near && to<n ? to : dgcpick(g, n);
+            ends[k] = ngroup && !dgcpick(g, 6) ? STATES + dgcpick(g, ngroup) : ends[k];
+        }
+        b32 inside = 0;  // one is in the other
+        for (i32 k = 0; k < 2; k++) {
+            for (i32 up = in[ends[k]]; up >= 0; up = in[STATES + up]) {
+                inside |= STATES+up == ends[!k];
+            }
+        }
+        if (!inside) {
+            dgcputs(g, ends[0]<STATES ? Str("p") : Str("g"), ends[0]%STATES, " --> ");
+            dgcputs(g, ends[1]<STATES ? Str("p") : Str("g"), ends[1]%STATES, "");
+            if (dgcpick(g, 2)) {
+                print(b, " : ");
+                dgcwords(g, 6);
+            }
+            putbyte(b, '\n');
+        }
+    }
+    for (i32 i = dgcpick(g, 2) ? 0 : dgcpick(g, 5); i; i--) {
+        b32 group = ngroup && !dgcpick(g, 3);
+        print(b, dgcpick(g, 2) ? Str("note right of ") : Str("note left of "));
+        dgcputs(g, group ? Str("g") : Str("p"), dgcpick(g, group ? ngroup : n), "\n");
+        for (i32 line = 1 + dgcpick(g, 3); line; line--) {
+            dgcwords(g, 9);
+            putbyte(b, '\n');
+        }
+        print(b, "end note\n");
+    }
+    return finish(b);
+}
+
+// A valid class diagram: up to 12 classes with members and annotations,
+// some in namespaces, which may be in others, with up to 16 relations of
+// every kind, their cardinalities, and notes.
+static Str dgcclass(Arena *a, u64 seed)
+{
+    static Str const tails[] = {"", "", "<|", "*", "o", "<", "()"};
+    static Str const heads[] = {"", "", "|>", "*", "o", ">", "()"};
+    static Str const cards[] = {"1", "0..1", "1..*", "*", "0..n", "many of them"};
+    static Str const marks[] = {"+", "-", "#", "~", ""};
+    static Str const last[]  = {"", "", "", "$", "*"};
+    static Str const above[] = {"<<interface>>\n", "<<abstract>>\n", "<<a b>>\n<<c>>\n"};
+    enum : i32 { CLASSES = 12, GROUPS = 4 };
+    DgcGen  gen = {};
+    DgcGen *g   = &gen;
+    Buf    *b   = &g->b;
+    *b     = Buf(a, 1<<12);
+    g->rng = hash({(u8 *)&seed, sizeof(seed)});
+    print(b, "classDiagram\n");
+    if (dgcpick(g, 2)) {
+        dgcdirection(g);
+    }
+
+    i32 in[GROUPS];
+    i32 n      = 1 + dgcpick(g, CLASSES);
+    i32 ngroup = 0;
+    i32 at     = -1;
+    for (i32 i = 0; i < n;) {
+        i32 k = dgcpick(g, 10);
+        if (k==0 && ngroup<GROUPS) {
+            in[ngroup] = at;
+            at = ngroup++;
+            dgcputs(g, "namespace g", at, " {\n");
+        } else if (k==1 && at>=0) {
+            print(b, "}\n");
+            at = in[at];
+        } else if (k > 1) {
+            dgcputs(g, "class p", i++, "");
+            if (!dgcpick(g, 3)) {
+                putbyte(b, '[');
+                dgcstring(g, dgcpick(g, 6) ? 3 : 12);
+                putbyte(b, ']');
+            }
+            print(b, " {\n");
+            print(b, dgcpick(g, 4) ? Str("") : above[dgcpick(g, 3)]);
+            for (i32 rows = dgcpick(g, 4)*dgcpick(g, 4); rows; rows--) {
+                b32 method = dgcpick(g, 2);
+                print(b, marks[dgcpick(g, countof(marks))]);
+                dgcwords(g, 1);
+                if (method) {
+                    putbyte(b, '(');
+                    dgcwords(g, 1 + dgcpick(g, 4));
+                    print(b, ") ");
+                } else {
+                    print(b, dgcpick(g, 2) ? Str(" : ") : Str(" "));
+                }
+                dgcwords(g, 1);
+                print(b, last[dgcpick(g, countof(last))]);
+                putbyte(b, '\n');
+            }
+            print(b, "}\n");
+        }
+    }
+    for (; at >= 0; at = in[at]) {
+        print(b, "}\n");
+    }
+
+    i32 links = dgcpick(g, 17);
+    for (i32 i = 0; i < links; i++) {
+        i32 from = dgcpick(g, n);
+        i32 to   = from + 1 + dgcpick(g, 3);
+        dgcputs(g, "p", from, " ");
+        if (!dgcpick(g, 4)) {
+            putbyte(b, '"');
+            print(b, cards[dgcpick(g, countof(cards))]);
+            print(b, "\" ");
+        }
+        print(b, tails[dgcpick(g, countof(tails))]);
+        print(b, dgcpick(g, 3) ? Str("--") : Str(".."));
+        print(b, heads[dgcpick(g, countof(heads))]);
+        if (!dgcpick(g, 4)) {
+            print(b, " \"");
+            print(b, cards[dgcpick(g, countof(cards))]);
+            putbyte(b, '"');
+        }
+        dgcputs(g, " p", to<n ? to : dgcpick(g, n), "");
+        if (dgcpick(g, 2)) {
+            print(b, " : ");
+            dgcwords(g, 5);
+        }
+        putbyte(b, '\n');
+    }
+    for (i32 i = dgcpick(g, 2) ? 0 : dgcpick(g, 4); i; i--) {
+        if (dgcpick(g, 4)) {
+            dgcputs(g, "note for p", dgcpick(g, n), " ");
+        } else {
+            print(b, "note ");
+        }
+        dgcstring(g, 14);
+        putbyte(b, '\n');
+    }
+    return finish(b);
+}
+
+// A valid entity relationship diagram: up to 12 entities with attributes,
+// their keys and comments, and up to 16 relations of every kind.
+static Str dgcer(Arena *a, u64 seed)
+{
+    static Str const tails[] = {"||", "|o", "}|", "}o"};
+    static Str const heads[] = {"||", "o|", "|{", "o{"};
+    static Str const keys[]  = {"", "", " PK", " FK", " UK", " PK, FK"};
+    enum : i32 { ENTITIES = 12 };
+    DgcGen  gen = {};
+    DgcGen *g   = &gen;
+    Buf    *b   = &g->b;
+    *b     = Buf(a, 1<<12);
+    g->rng = hash({(u8 *)&seed, sizeof(seed)});
+    print(b, "erDiagram\n");
+    if (dgcpick(g, 2)) {
+        dgcdirection(g);
+    }
+    i32 n = 1 + dgcpick(g, ENTITIES);
+    for (i32 i = 0; i < n; i++) {
+        dgcputs(g, "p", i, "");
+        if (!dgcpick(g, 3)) {
+            putbyte(b, '[');
+            dgcstring(g, dgcpick(g, 6) ? 3 : 12);
+            putbyte(b, ']');
+        }
+        i32 rows = dgcpick(g, 4)*dgcpick(g, 4);
+        i32 has  = dgcpick(g, 4);  // keys, comments
+        print(b, rows ? Str(" {\n") : Str(""));
+        for (i32 k = 0; k < rows; k++) {
+            dgcwords(g, 1);
+            putbyte(b, ' ');
+            dgcwords(g, 1);
+            print(b, has&1 ? keys[dgcpick(g, countof(keys))] : Str(""));
+            if (has&2 && dgcpick(g, 2)) {
+                putbyte(b, ' ');
+                dgcstring(g, 8);
+            }
+            putbyte(b, '\n');
+        }
+        print(b, rows ? Str("}\n") : Str("\n"));
+    }
+    i32 links = dgcpick(g, 17);
+    for (i32 i = 0; i < links; i++) {
+        i32 from = dgcpick(g, n);
+        i32 to   = from + 1 + dgcpick(g, 3);
+        dgcputs(g, "p", from, " ");
+        print(b, tails[dgcpick(g, 4)]);
+        print(b, dgcpick(g, 3) ? Str("--") : Str(".."));
+        print(b, heads[dgcpick(g, 4)]);
+        dgcputs(g, " p", to<n ? to : dgcpick(g, n), "");
+        if (dgcpick(g, 3)) {
+            print(b, " : ");
+            dgcstring(g, 5);
+        }
+        putbyte(b, '\n');
+    }
+    return finish(b);
+}
+
+enum : i32 { DGC_SEQUENCE, DGC_FLOW, DGC_STATE, DGC_CLASS, DGC_ER, DGC_KINDS };
+
+// A random diagram of a kind.
+static Str dgcsource(Arena *a, i32 kind, u64 seed)
+{
+    switch (kind) {
+    case DGC_FLOW:  return dgcflow(a, seed);
+    case DGC_STATE: return dgcstate(a, seed);
+    case DGC_CLASS: return dgcclass(a, seed);
+    case DGC_ER:    return dgcer(a, seed);
+    }
+    return dgcrandom(a, seed);
 }

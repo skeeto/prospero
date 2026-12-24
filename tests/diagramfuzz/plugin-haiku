@@ -1,0 +1,66 @@
+classDiagram
+    direction TB
+
+    class Plugin {
+        <<abstract>>
+        #name: string
+        #enabled: bool
+        +init(ctx: PluginContext) void
+        +start() void*
+        +stop() void*
+        +name() string
+        +isEnabled() bool
+    }
+
+    class LoggingPlugin {
+        -logPath: string
+        +start() void
+        +stop() void
+        -onEvent(e: Event) void
+    }
+
+    class MetricsPlugin {
+        -registry: MetricRegistry
+        +start() void
+        +stop() void
+        -onEvent(e: Event) void
+    }
+
+    class CachePlugin {
+        -cache: LruCache
+        +start() void
+        +stop() void
+        -onEvent(e: Event) void
+    }
+
+    class PluginManager {
+        -plugins: Map~string, Plugin~
+        -bus: EventBus
+        +register(p: Plugin) void
+        +startAll() void
+        +stopAll() void
+        +get(name: string) Plugin
+    }
+
+    class EventBus {
+        -subscribers: Map~string, List~Handler~~
+        +subscribe(topic: string, h: Handler) Subscription
+        +unsubscribe(s: Subscription) void
+        +publish(topic: string, e: Event) void
+    }
+
+    class Event {
+        +topic: string
+        +payload: any
+        +timestamp: long
+    }
+
+    Plugin <|-- LoggingPlugin
+    Plugin <|-- MetricsPlugin
+    Plugin <|-- CachePlugin
+    PluginManager "1" *-- "0..*" Plugin : owns
+    PluginManager --> EventBus : uses
+    LoggingPlugin ..> EventBus : subscribes
+    MetricsPlugin ..> EventBus : subscribes
+    CachePlugin ..> EventBus : subscribes
+    EventBus ..> Event : delivers

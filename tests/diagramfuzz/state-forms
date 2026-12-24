@@ -1,0 +1,30 @@
+---
+title: States
+---
+stateDiagram-v2
+direction LR
+state "In words" as s1
+s1 : a line
+s1 : another<br>of two
+[*] --> s1 : begin
+s1 --> [*]
+state f <<fork>>
+state j <<join>>
+state c <<choice>>
+s1 --> f
+f --> a
+f --> b
+a --> j
+b --> j
+j --> c
+c --> s1 : if n < 0
+c --> a : if n >= 0
+a --> a : again
+note right of a : to the right
+note left of b
+over
+lines
+end note
+classDef hot fill:#f96,stroke:#333,stroke-width:4px
+class a, b hot
+c:::hot --> b

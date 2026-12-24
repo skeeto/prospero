@@ -944,6 +944,7 @@ static Str istr(Arena *a, i64 v)
 #  include "test/graph_test.cpp"
 #  include "test/diagram_test.cpp"
 #  include "test/flow_test.cpp"
+#  include "test/boxes_test.cpp"
 #  include "test/math_test.cpp"
 #  include "test/doc_test.cpp"
 #  include "test/layout_test.cpp"
@@ -1102,6 +1103,11 @@ int main()
     test_flowtip(&t);
     test_flowcuts(&t);
     test_flowscene(&t);
+    test_boxesparse(&t);
+    test_boxeslayout(&t);
+    test_boxesscene(&t);
+    test_boxesends(&t);
+    test_boxeslimits(&t);
     test_mathlookup(&t);
     test_mathparse(&t);
     test_mathreasons(&t);

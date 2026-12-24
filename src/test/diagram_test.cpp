@@ -35,18 +35,20 @@ static void dgshowend(Buf *b, i32 end)  // of a link: a box, or ~ a group
 // Boxes and links as text: the way they go; a line to a group (its title,
 // the one it is in, its own way), a box (its label in the brackets of its
 // shape, the group it is in) and a link, as "0 --> 1" with its heads < x o
-// and > x o. Then how each is to look.
+// and > x o, and so on, a text at an end beside that. Then how each is to
+// look. A table's rows follow it, with - for a line above one, / for a
+// slanted one and _ for an underlined one; a note is what it is right of.
 static void dgshowboxes(Buf *b, Diagram *d)
 {
     static Str const dirs[]     = {"TB", "BT", "LR", "RL"};
     static Str const brackets[] = {
         "[", "]", "(", ")", "([", "])", "[[", "]]", "[(", ")]", "((", "))", "(((", ")))",
         "{", "}", "{{", "}}", "[/", "/]", "[\\", "\\]", "[/", "\\]", "[\\", "/]", ">", "]",
-        "text ", "", "bar ", "", "dot ", "", "stop ", "",
+        "text ", "", "table ", "", "note ", "", "bar ", "", "dot ", "", "stop ", "",
     };
     static Str const lines[] = {"--", "==", "-.-", "~~~"};
-    static Str const tails[] = {"", "<", "x", "o"};
-    static Str const heads[] = {"", ">", "x", "o"};
+    static Str const tails[] = {"", "<", "x", "o", "<<", "<|", "<>", "()", "*", "||", "|o", "}|", "}o", "}"};
+    static Str const heads[] = {"", ">", "x", "o", ">>", "|>", "<>", "()", "*", "||", "o|", "|{", "o{", "{"};
     print(b, dirs[d->dir]);
     putbyte(b, '\n');
     for (i32 i = 0; i < d->ngroups; i++) {
@@ -74,16 +76,38 @@ static void dgshowboxes(Buf *b, Diagram *d)
             putbyte(b, n->label[k]=='\n' ? '|' : n->label[k]);
         }
         print(b, brackets[2*n->shape+1]);
+        if (n->above.len) {
+            print(b, " above");
+            dgshowtext(b, n->above);
+        }
         if (n->group >= 0) {
             print(b, " in ");
             print(b, (i64)n->group);
         }
         dgshowlook(b, n->look);
         putbyte(b, '\n');
+        for (i32 j = 0; j < n->nrows; j++) {
+            BoxRow *r    = n->rows + j;
+            i32     last = 0;
+            for (i32 k = 0; k < BX_CELLS; k++) {
+                last = r->cell[k].len ? k : last;
+            }
+            print(b, r->rule ? Str("  -") : Str("   "));
+            print(b, r->slant ? Str("/") : Str(""));
+            print(b, r->under ? Str("_") : Str(""));
+            for (i32 k = 0; k <= last; k++) {
+                print(b, k ? Str(" | ") : Str(" "));
+                print(b, r->cell[k]);
+            }
+            putbyte(b, '\n');
+        }
     }
     for (i32 i = 0; i < d->nlinks; i++) {
         BoxLink *l = d->links + i;
         dgshowend(b, l->from);
+        if (l->text0.len) {
+            dgshowtext(b, l->text0);
+        }
         putbyte(b, ' ');
         print(b, tails[l->head0]);
         print(b, lines[l->line]);
@@ -92,11 +116,20 @@ static void dgshowboxes(Buf *b, Diagram *d)
             putbyte(b, '*');
             print(b, (i64)l->minlen);
         }
+        if (l->text1.len) {
+            dgshowtext(b, l->text1);
+        }
         putbyte(b, ' ');
         dgshowend(b, l->to);
         if (l->label.len) {
             dgshowtext(b, l->label);
         }
+        putbyte(b, '\n');
+    }
+    for (i32 i = 0; i < d->nnotes; i++) {
+        print(b, d->notes[i].left ? Str("note left of ") : Str("note right of "));
+        dgshowend(b, d->notes[i].on);
+        dgshowtext(b, d->notes[i].label);
         putbyte(b, '\n');
     }
 }
@@ -688,7 +721,7 @@ static void test_diagramparse(Test *t)
         {"why empty", "", "why: nothing to draw"},
         {"why blank", "\n %% only a comment\n", "why: nothing to draw"},
         {"why no one", SEQ "title x\nloop y\nend", "why: nothing to draw"},
-        {"why later", "stateDiagram-v2\n[*] --> A", "why: stateDiagram-v2 isn't drawn here yet"},
+        {"why later", "gantt\nA :1d", "why: gantt isn't drawn here yet"},
         {"why pie", "pie title Pets", "why: pie isn't drawn here yet"},
         {"why mindmap", "mindmap\nroot", "why: mindmap isn't drawn here yet"},
         {"why never", "gitGraph:\ncommit", "why: gitGraph isn't drawn here"},
@@ -1684,13 +1717,18 @@ static Str dgfitted(Arena a, Arena scratch, Diagram *d, ChartScene *full, ChartM
 // wants, with text as wide as its scale says and as fonts have it; that
 // at twice the zoom each is the same but twice as large; that one said
 // to be the same in more room is; and that one fits a height too.
-static b32 dgrules(Test *t, u64 seed, b32 flow)
+static b32 dgrules(Test *t, i32 kind, u64 seed)
 {
     static f32 const widths[] = {140, 420, 700, 0};
+    static Str const names[]  = {
+        "diagram random ", "flowchart random ", "states random ", "classes random ",
+        "entities random ",
+    };
+    b32          flow = kind != DGC_SEQUENCE;
     Arena        a   = t->perm;
     Arena        s   = carve(&a, 1<<22);
     ChartMeasure m   = chartfixed();
-    Str          src = flow ? dgcflow(&a, seed) : dgcrandom(&a, seed);
+    Str          src = dgcsource(&a, kind, seed);
     Str          why = {};
     Diagram     *d   = diagramparse(&a, s, src, &why);
     b32          ok  = expect(t, "diagram random parses", why, "");
@@ -1728,7 +1766,7 @@ static b32 dgrules(Test *t, u64 seed, b32 flow)
             bad = bad.len ? bad : dgfitted(p, s, d, &r3, &m3, flow);
         }
         Buf n(&p, 64);
-        print(&n, flow ? Str("flowchart random ") : Str("diagram random "));
+        print(&n, names[kind]);
         print(&n, (i64)seed);
         print(&n, " at ");
         print(&n, (i64)widths[i]);
@@ -1742,9 +1780,11 @@ static b32 dgrules(Test *t, u64 seed, b32 flow)
 
 static void test_diagramrules(Test *t)
 {
-    // Fewer flowcharts, whose layouts are slow in a Debug build
-    for (u64 seed = 0; seed<1000 && dgrules(t, seed, 0); seed++) {}
-    for (u64 seed = 0; seed<150 && dgrules(t, seed, 1); seed++) {}
+    // Fewer of those of boxes, whose layouts are slow in a Debug build
+    static i32 const howmany[DGC_KINDS] = {1000, 150, 50, 50, 50};
+    for (i32 kind = 0; kind < DGC_KINDS; kind++) {
+        for (u64 seed = 0; seed<(u64)howmany[kind] && dgrules(t, kind, seed); seed++) {}
+    }
 
     // Text that would be too small to read isn't drawn
     static struct { f32 width; Str want; } const cases[] = {

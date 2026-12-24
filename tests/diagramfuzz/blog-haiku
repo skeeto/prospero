@@ -1,0 +1,48 @@
+erDiagram
+    USERS ||--o{ POSTS : writes
+    USERS ||--o{ COMMENTS : writes
+    POSTS ||--o{ COMMENTS : has
+    COMMENTS ||--o{ COMMENTS : replies_to
+    POSTS ||--o{ POST_TAGS : tagged_by
+    TAGS ||--o{ POST_TAGS : applied_to
+
+    USERS {
+        bigint id PK
+        varchar username UK "unique, 3-30 chars"
+        varchar email UK
+        varchar display_name
+        text bio
+        timestamptz created_at
+    }
+
+    POSTS {
+        bigint id PK
+        bigint author_id FK
+        varchar slug UK
+        varchar title
+        text body
+        enum status "draft, published, archived"
+        timestamptz published_at
+        timestamptz updated_at
+    }
+
+    COMMENTS {
+        bigint id PK
+        bigint post_id FK
+        bigint author_id FK
+        bigint parent_id FK "nullable, for threaded replies"
+        text body
+        boolean is_deleted
+        timestamptz created_at
+    }
+
+    TAGS {
+        int id PK
+        varchar name UK
+        varchar slug UK
+    }
+
+    POST_TAGS {
+        bigint post_id PK, FK
+        int tag_id PK, FK
+    }

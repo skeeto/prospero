@@ -368,7 +368,8 @@ static HlAfter mermaidkinds[] = {
     {"c4context",          "title"},
     {"c4deployment",       "title"},
     {"c4dynamic",          "title"},
-    {"classdiagram",       "callback class classdef click direction link namespace note style"},
+    {"classdiagram",       "callback class classdef click cssclass direction link namespace note "
+                           "style"},
     {"erdiagram",          "class classdef direction style title"},
     {"eventmodeling",      ""},
     {"flowchart",          "class classdef click direction end linkstyle style subgraph"},
@@ -396,7 +397,7 @@ static HlAfter mermaidkinds[] = {
     {"sequencediagram",    "activate actor alt and autonumber box break create critical "
                            "deactivate destroy details else end link links loop note opt option "
                            "par par_over participant properties rect title"},
-    {"statediagram",       "class classdef direction end hide note scale state style"},
+    {"statediagram",       "class classdef click direction end hide note scale state style title"},
     {"timeline",           "section title"},
     {"treemap",            "classdef title"},
     {"treeview",           ""},

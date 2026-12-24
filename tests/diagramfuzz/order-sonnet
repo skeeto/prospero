@@ -1,0 +1,21 @@
+stateDiagram-v2
+    [*] --> Cart
+    Cart --> PendingPayment: checkout
+    Cart --> [*]: abandoned
+    PendingPayment --> Paid: payment succeeds
+    PendingPayment --> PaymentFailed: payment declined
+    PaymentFailed --> PendingPayment: retry
+    PaymentFailed --> Cancelled: give up / timeout
+    PendingPayment --> Cancelled: customer cancels
+    Paid --> Processing: fulfillment starts
+    Paid --> Cancelled: cancel before fulfillment
+    Processing --> Shipped: handed to carrier
+    Processing --> Cancelled: out of stock / cancel
+    Shipped --> Delivered: carrier confirms
+    Delivered --> ReturnRequested: customer returns
+    ReturnRequested --> Refunded: return received
+    ReturnRequested --> Delivered: return rejected
+    Cancelled --> Refunded: if payment captured
+    Cancelled --> [*]: no payment taken
+    Delivered --> [*]: return window closed
+    Refunded --> [*]

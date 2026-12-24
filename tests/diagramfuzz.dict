@@ -1,6 +1,6 @@
 # AFL++ dictionary for diagrams (main_fuzz.cpp, -DFUZZ_DIAGRAM):
-# Mermaid's sequence diagrams and flowcharts, and what its other kinds
-# start with.
+# Mermaid's sequence, state, class and entity relationship diagrams and
+# flowcharts, and what its other kinds start with.
 
 # Around a diagram
 front="---\x0a"
@@ -168,3 +168,52 @@ stroke=",stroke:#333"
 strokewidth=",stroke-width:4px"
 dasharray=",stroke-dasharray: 5 5"
 click="click "
+
+# States
+stateas="state \"text\" as "
+stateopen="state g {\x0a"
+stateclose="}\x0a"
+statepart="--\x0a"
+statestart="[*] --> "
+stateend=" --> [*]\x0a"
+statefork=" <<fork>>"
+statejoin=" <<join>>"
+statechoice=" <<choice>>"
+statetext="a : text\x0a"
+statenote="note right of a : "
+statenotes="note left of a\x0a"
+stateendnote="end note\x0a"
+
+# Classes
+classopen=" {\x0a"
+classtype="~T~"
+classabove="<<interface>>"
+classmember="+int x\x0a"
+classmethod="+f(int x) T\x0a"
+classabstract="()* "
+classstatic="()$ "
+classlabel="[\"text\"]"
+classtick="`a b`"
+classis=" <|-- "
+classisdots=" ..|> "
+classhas=" *-- "
+classof2=" --o "
+classball=" ()-- "
+classboth=" <|--|> "
+classmany=" \"1\" --> \"0..*\" "
+classnote="note for a \"text\"\x0a"
+classfree="note \"text\"\x0a"
+namespace="namespace a.b {\x0a"
+cssclass="cssClass \"a,b\" c"
+
+# Entities
+eroneany=" ||--o{ "
+eronesome=" ||--|{ "
+ermaybe=" |o..o| "
+ermany=" }|..|{ "
+eranys=" }o--o{ "
+erturned=" o|--|| "
+erwords=" one or more to zero or one "
+erwordsdots=" many(0) optionally to 1+ "
+errow="int a PK, FK \"text\"\x0a"
+ertype="decimal(10,2) a\x0a"

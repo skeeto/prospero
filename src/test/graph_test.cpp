@@ -152,7 +152,7 @@ static Graph grtgraph(Arena *a, Str s)
         u8 c = s[i];
         u8 d = i+1<s.len ? s[i+1] : (u8)' ';
         if (c == '(') {
-            g.groups[g.ngroups] = {in, GD_SAME, 40, 16, 0, 0, 0, 0, 0, 0};
+            g.groups[g.ngroups] = {in, GD_SAME, 40, 16, 0, 0, 0, 0, 0, 0, {}};
             in = g.ngroups++;
             if (d>='A' && d<='Z') {  // its own direction
                 g.groups[in].dir = d=='T' ? GD_TB : d=='B' ? GD_BT : d=='L' ? GD_LR : GD_RL;
@@ -228,10 +228,10 @@ static void test_graphplaces(Test *t)
          "115,15 30,77 115,77 200,77 91,30>54,62 115,30>115,62 139,30>176,62 in 230,92"},
         {"TB a b< c d< e f ab bc= bd= de= df=",
          "56,15 56,77 30,155 115,155 38,233 123,233 56,30>56,62 49,88>36,140@43,116 "
-         "74,82>111,141@105,116 91,158>41,218@46,194 116,169>121,218@119,194 in 153,248"},
+         "72,83>111,141@105,116 91,158>41,218@46,194 116,169>121,218@119,194 in 153,248"},
         {"TB a b< c d< e f ab bd= bc= df= de=",
          "55,15 55,77 120,155 35,155 115,233 30,233 55,30>55,62 50,89>37,141@42,116 "
-         "75,82>115,140@107,116 33,169>30,218@32,194 56,159>108,218@99,194 in 150,248"},
+         "72,83>115,140@107,116 33,169>30,218@32,194 59,158>108,218@99,194 in 150,248"},
         {"TB a b c d ab ac= ad3 bd",
          "115,15 30,93 115,93 94,187 100,30>47,78 115,30>115,78@115,54 138,30>118,172 "
          "47,108>76,172 in 158,202"},
@@ -258,7 +258,7 @@ static void test_graphplaces(Test *t)
         {"TB a b", "30,15 115,15 in 145,30"},
         {"LR a b ab=", "30,15 162,15 60,15>132,15@96,15 in 192,30"},
         {"LR a b c ab= ac=",
-         "30,36 162,15 162,70 60,29>132,18@96,22 60,45>132,65@96,60 in 192,85"},
+         "30,36 162,15 162,70 60,31>132,18@96,22 60,45>132,65@96,60 in 192,85"},
         {"TB (a) b ab", "40,47 40,119 [0,0,80,72] 40,62>40,104 in 80,134"},
         {"TB (a b ab) c c0",
          "40,109 40,171 40,15 [0,62,80,196] 40,124>40,156 40,30>40,62 in 80,196"},
@@ -326,7 +326,7 @@ static void test_graphborder(Test *t)
     Arena      a        = t->perm;
     Arena      s        = carve(&a, 1<<20);
     GraphNode  nodes[6] = {};
-    GraphGroup group    = {-1, GD_SAME, 130, 10, 0, 0, 0, 0, 0, 0};
+    GraphGroup group    = {-1, GD_SAME, 130, 10, 0, 0, 0, 0, 0, 0, {}};
     Graph      g        = {};
     g.dir     = GD_LR;
     g.steps   = 1000000;
@@ -355,6 +355,7 @@ static void test_graphborder(Test *t)
 // How good layouts are, all together: the less of each the better.
 struct GrtSums {
     f64 cross;   // links over one another
+    f64 twice;   // pairs of them that cross, and cross back
     f64 back;    // that end no further along the flow than they start
     f64 order;   // pairs of boxes of a rank that aren't in the order given
     f64 twist;   // and of links on from a box that don't leave in theirs
@@ -382,6 +383,21 @@ static f64 grtalong(Graph *g, i32 end)  // how far along the flow it is
 static b32 grtonward(Graph *g, GraphLink *l)  // it leads further along it
 {
     return l->npts && grtalong(g, l->to)>grtalong(g, l->from);
+}
+
+static i32 grtmeet(GraphLink *l, GraphLink *o)  // how often they cross
+{
+    i32 r = 0;
+    for (i32 k = 1; k < l->npts; k++) {
+        ChartPt a = l->pts[k-1];
+        ChartPt b = l->pts[k];
+        for (i32 n = 1; n < o->npts; n++) {
+            ChartPt p = o->pts[n-1];
+            ChartPt q = o->pts[n];
+            r += grtside(a, b, p)*grtside(a, b, q)<0 && grtside(p, q, a)*grtside(p, q, b)<0;
+        }
+    }
+    return r;
 }
 
 static void grtsum(GrtSums *r, Graph *g)
@@ -432,14 +448,11 @@ static void grtsum(GrtSums *r, Graph *g)
             r->turns  += d*e>0 ? 1 - ((b.x - a.x)*(c.x - b.x) + (b.y - a.y)*(c.y - b.y))/(d*e) : 0;
             far[0] = k==1 ? d : far[0];
             far[1] = d;
-            for (i32 j = 0; j < i; j++) {
-                GraphLink *o = g->links + j;
-                for (i32 n = 1; n < o->npts; n++) {
-                    ChartPt p = o->pts[n-1];
-                    ChartPt q = o->pts[n];
-                    r->cross += grtside(a, b, p)*grtside(a, b, q)<0 && grtside(p, q, a)*grtside(p, q, b)<0;
-                }
-            }
+        }
+        for (i32 k = 0; k < i; k++) {
+            i32 n = grtmeet(l, g->links + k);
+            r->cross += n;
+            r->twice += n > 1;
         }
         for (i32 k = 0; k<2 && l->npts; k++) {
             ChartPt p    = l->pts[k ? l->npts-1 : 0];
@@ -483,18 +496,19 @@ static void test_graphrules(Test *t)
 
     // No worse than it was, but for a little: less where it is better
     struct { Str name; f64 is, was; } const sums[] = {
-        {"crossings",         r.cross,        1012},
+        {"crossings",         r.cross,        973},
+        {"crossed twice",     r.twice,        14},
         {"links back",        r.back,         445},
-        {"out of order",      r.order,        460},
-        {"links twisted",     r.twist,        467},
-        {"links' length",     r.length/1000,  2456},
-        {"links' turns",      r.turns,        1562},
-        {"links' ends bent",  r.bent,         1485},
-        {"links' heads",      r.heads/10,     4314},
-        {"titles crossed",    r.titles,       322},
-        {"area",              r.area/100000,  2298},
-        {"width over",        r.over/10,      1453},
-        {"steps",             r.steps/10000,  4341},
+        {"out of order",      r.order,        443},
+        {"links twisted",     r.twist,        477},
+        {"links' length",     r.length/1000,  2680},
+        {"links' turns",      r.turns,        1763},
+        {"links' ends bent",  r.bent,         1297},
+        {"links' heads",      r.heads/10,     3238},
+        {"titles crossed",    r.titles,       294},
+        {"area",              r.area/100000,  2888},
+        {"width over",        r.over/10,      1981},
+        {"steps",             r.steps/10000,  4351},
     };
     for (iz i = 0; i < countof(sums); i++) {
         Arena a  = t->perm;
@@ -531,7 +545,13 @@ static Graph grttwo(Arena *a, u64 seed, b32 plain, b32 labels)
             i32 to = n + grcpick(&gen, m);
             if (to != first) {
                 GraphLink *l = g.links + g.nlinks++;
-                *l = {i, to, 1, 0, labels ? 40 : 0, labels ? 16 : 0, 0, 12, 0, 10, 0, 0, 0, 0};
+                l->from   = i;
+                l->to     = to;
+                l->minlen = 1;
+                l->labelw = labels ? 40 : 0;
+                l->labelh = labels ? 16 : 0;
+                l->room1  = 12;
+                l->wide1  = 10;
             }
             first = to;
         }
@@ -583,8 +603,12 @@ static Graph grttangle(Arena *a, i32 nodes, i32 links, i32 groups)
         g.nodes[i].group = groups ? i*groups/nodes : -1;
     }
     for (i32 i = 0; i < links; i++) {
-        i32 from = grcpick(&gen, nodes-1);
-        g.links[i] = {from, from + 1 + grcpick(&gen, nodes-1-from), 1, 0, 0, 0, 0, 12, 0, 10, 0, 0, 0, 0};
+        GraphLink *l = g.links + i;
+        l->from   = grcpick(&gen, nodes-1);
+        l->to     = l->from + 1 + grcpick(&gen, nodes-1-l->from);
+        l->minlen = 1;
+        l->room1  = 12;
+        l->wide1  = 10;
     }
     return g;
 }

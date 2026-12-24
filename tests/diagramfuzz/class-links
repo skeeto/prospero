@@ -1,0 +1,25 @@
+classDiagram
+direction LR
+A <|-- B
+C *-- D
+E o-- F
+G <-- H
+I -- J
+A <|.. C
+K ..> L
+M .. N
+O ()-- P
+A <|--|> C
+A "1" --> "0..*" B : has
+B "1" *-- "many" A
+A "1" --> "2" A : its own
+A "one" --> D
+A "two" --> F
+namespace N.O {
+class A
+class B
+}
+namespace N {
+class C
+}
+A 1 --> n G

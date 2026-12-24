@@ -127,10 +127,10 @@ static void chartscratchdone(Gui *g)
 static ImFont *chartfont(Gui *g, i32 font, f32 *size)
 {
     Fonts *f     = &g->fonts;
-    b32    small = font==CHART_SMALL || font==CHART_SMALLBOLD;
+    b32    small = font==CHART_SMALL || font==CHART_SMALLBOLD || font==CHART_SLANT;
     b32    bold  = font==CHART_BOLD || font==CHART_SMALLBOLD;
     *size = small ? smallsize(f) : stylesize(f, 0);
-    return stylefont(f, bold ? STYLE_BOLD : 0);
+    return stylefont(f, bold ? STYLE_BOLD : font==CHART_SLANT ? STYLE_ITALIC : 0);
 }
 
 static f32 chartfb()
@@ -647,6 +647,9 @@ static void charttext(Gui *g, Arena scratch, ImDrawList *dl, ImVec2 p0, ChartIte
                                     it->baseline==CB_BOTTOM ? lineh : 0);
     y += (lineh - size)/2;
     dl->AddText(f, size, v2(x, y), col, s.cdata, s.cdata+s.len);
+    if (it->stroke > 0) {
+        dl->AddLine(v2(x, y + 0.94f*size), v2(x + w, y + 0.94f*size), col, it->stroke);
+    }
 }
 
 // An arc's outline: a whole ring as its circles, since one path would

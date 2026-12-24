@@ -2,19 +2,21 @@
 //
 // Two stages, as chart.cpp's: parse a diagram's source into a Diagram,
 // or a reason it isn't drawn here (diagramparse); and lay it out at a
-// width, as a scene of chart.cpp's items (diagramscene). Sequence
-// diagrams and flowcharts are drawn. Every other kind says by name that
-// it isn't.
+// width, as a scene of chart.cpp's items (diagramscene). Flowcharts and
+// sequence, state, class and entity relationship diagrams are drawn.
+// Every other kind says by name that it isn't.
 //
 // The parsers take what Mermaid's do, and more where the meaning is
 // plain: the first keyword in any case, a label for a name with spaces
 // (participant Web App as ...), PlantUML's order of the two ("Web App" as
 // WA), a label where a name is meant, a missing last end or a stray one,
-// a ; in a message's text, full-width colons, <-> and its like; and in a
+// a ; in a message's text, full-width colons, <-> and its like; in a
 // flowchart brackets and quotes within a label, -> and its like, a link's
-// text after a colon, comments after a statement, and a box called end. A
-// statement they can't read is a reason, with its line's number, not a
-// diagram that leaves something out unsaid.
+// text after a colon, comments after a statement, and a box called end;
+// and in the others names of several words, Name<T> for a class, a type
+// as decimal(10,2), and a relation without its role. A statement they
+// can't read is a reason, with its line's number, not a diagram that
+// leaves something out unsaid.
 //
 // A sequence is laid out in two passes. Each participant's box, message,
 // note and self message asks for a least distance between two
@@ -28,12 +30,15 @@
 // smaller. A wider word widens its column, but a long one breaks if the
 // whole diagram is much larger for that.
 //
-// A flowchart's boxes are as large as their text asks for, or their links'
-// heads, and graph.cpp places them, the groups around them and the links
-// between them (boxlayout). One too wide for its room is laid out again
-// (boxbest): with its ranks no wider than that, in more rows, with its text
-// wrapped sooner, then turned, to run down the page for across it. The one
-// that can be drawn the largest is taken, and drawn smaller if it must be.
+// All others are boxes and links, maybe in groups: a state diagram's
+// composites, a class diagram's namespaces. The boxes are as large as
+// their text, their table's rows or their links' heads ask for, and
+// graph.cpp places them, the groups around them and the links between them,
+// with room for what stands beside a box or a link's end (boxlayout). One
+// too wide for its room is laid out again (boxbest): with its ranks no
+// wider than that, in more rows, with its text wrapped sooner, then turned,
+// to run down the page for across it. The one that can be drawn the largest
+// is taken, and drawn smaller if it must be.
 //
 // Lines are cut where text stands over them, not covered, as what a
 // diagram is drawn on isn't of one color.
@@ -51,9 +56,10 @@ enum : iz {
     DG_LINEMAX = 32,     // lines a label asks for, the rest dropped
     DG_PARTMAX = 100,    // a sequence's participants, and its boxes
     DG_ROWMAX  = 1000,   // its messages, notes, activations, blocks' edges
-    DG_BOXMAX  = 500,    // a flowchart's boxes
+    DG_BOXMAX  = 500,    // the boxes of any other diagram, and its notes
     DG_LINKMAX = 1000,   // the links between them
     DG_GRPMAX  = 100,    // and the groups around them
+    DG_ROWSMAX = 4000,   // the rows of all its tables
     DG_ITEMMAX = 20000,  // a scene's items
     DG_NAMEMAX = 200,    // bytes of an accessible name
 };
@@ -145,12 +151,30 @@ enum : i32 {      // a box's shape
     BXS_WIDEHEAD, //   and above
     BXS_FLAG,     // its left side notched
     BXS_BARE,     // just its text
+    BXS_TABLE,    // with rows of text under its own
+    BXS_NOTE,     // a note by itself
     BXS_BAR,      // a fork's or join's bar, without text, as are
     BXS_DOT,      //   a disk
     BXS_STOP,     //   and one in a circle
 };
 enum : i32 { BXL_SOLID, BXL_THICK, BXL_DOTTED, BXL_HIDDEN };  // a link's line
-enum : i32 { BXH_NONE, BXH_ARROW, BXH_CROSS, BXH_CIRCLE };    // and its ends
+enum : i32 {      // and its ends
+    BXH_NONE,
+    BXH_ARROW,
+    BXH_CROSS,
+    BXH_CIRCLE,
+    BXH_OPEN,     // an arrow of two lines
+    BXH_TRIANGLE, // hollow, as are
+    BXH_DIAMOND,  //   a diamond
+    BXH_BALL,     //   and a circle
+    BXH_FULL,     // a diamond, filled
+    BXH_ONE,      // how many of an entity: one,
+    BXH_MAYBE,    //   one or none,
+    BXH_SOME,     //   one or more,
+    BXH_ANY,      //   any number,
+    BXH_MANY,     //   or many, which may be either
+    BXH_KINDS
+};
 
 struct BoxLook {     // what its author asked of how it looks
     DgTint tint;
@@ -158,11 +182,30 @@ struct BoxLook {     // what its author asked of how it looks
     b32    dashed;
 };
 
+enum : i32 { BX_CELLS = 4 };
+
+struct BoxRow {      // of a table
+    Str cell[BX_CELLS];
+    b32 rule;        // a line goes above it
+    b32 slant;       // for what is abstract
+    b32 under;       // underlined, for what is static
+};
+
 struct BoxNode {
     Str     label;   // lines, \n between them
+    Str     above;   // in a table: smaller, over that
     i32     shape;   // BXS_*
     i32     group;   // what it is in, or -1
     BoxLook look;
+    BoxRow *rows;    // a table's
+    i32     nrows;
+    b32     round;   // a table's corners, without a header: a state's
+};
+
+struct BoxNote {     // beside a box or a group
+    Str label;
+    i32 on;          // a box, or ~group
+    b32 left;        // of it, or above where links run across
 };
 
 struct BoxGroup {
@@ -179,6 +222,8 @@ struct BoxLink {
     i32 head1;
     i32 minlen;      // how many ranks on it leads, at least
     Str label;
+    Str text0;       // beside its ends
+    Str text1;
 };
 
 struct Diagram {
@@ -191,6 +236,8 @@ struct Diagram {
     i32       ngroups;
     BoxLink  *links;
     i32       nlinks;
+    BoxNote  *notes;
+    i32       nnotes;
     SeqPart  *parts;    // a sequence's
     i32       nparts;
     SeqBox   *boxes;
@@ -277,6 +324,14 @@ static DgChar dgentity(Str s)
     }
     r.len = r.c ? end+1 : 0;
     return r;
+}
+
+// Whether s ends in an entity, so that the ; there is its.
+static b32 dgentityends(Str s)
+{
+    iz i = s.len - 1;
+    for (; i>0 && s.len-i<12 && s[i]!='&' && s[i]!='#'; i--) {}
+    return i>=0 && (s[i]=='&' || s[i]=='#') && dgentity(cuthead(s, i)).len==s.len-i;
 }
 
 // The length of the line break s starts with, <br>, <br/> or </br>, or 0.
@@ -742,6 +797,7 @@ static DgColor dgcolorhead(Str s)
 struct DgScan {
     Str s;
     iz  i;
+    iz  next;  // where the line after the last one read begins
     i32 line;  // the number of the line last read
     b32 open;  // no }%% is left
 };
@@ -756,11 +812,14 @@ static DgLine dgrawline(DgScan *x)
 {
     DgLine r = {};
     if (x->i < x->s.len) {
-        Cut c = cut(cuthead(x->s, x->i), '\n');
-        x->i += c.head.len + c.ok;
-        x->line++;
-        r.s  = trim(c.head);
+        if (x->i >= x->next) {  // else this goes on in the line last read
+            Cut c = cut(cuthead(x->s, x->i), '\n');
+            x->next = x->i + c.head.len + c.ok;
+        }
+        r.s  = trim(span(x->s.data+x->i, x->s.data+x->next));
         r.ok = 1;
+        x->i = x->next;
+        x->line++;
     }
     return r;
 }
@@ -2041,13 +2100,26 @@ static Diagram *seqparse(Arena *perm, Arena scratch, DgScan *x, Str rest, Str ti
 }
 
 
-// Parsing a flowchart
+// Parsing boxes and links
 
-// Statements aren't lines: a chain of links may go on with the next, and
-// so may a label in brackets. So a cursor goes through the source, in
-// which comments on lines of their own were made blank.
+// A flowchart's statements aren't lines: a chain of links may go on with
+// the next, and so may a label in brackets. So a cursor goes through the
+// source, in which comments on lines of their own were made blank. State,
+// class and entity relationship diagrams have statements of their own, but
+// are read alike, into the same boxes, groups and links.
 
 enum : iz { FLOW_LOOK = 2000 };  // how far a label's end may be, if in doubt
+enum : i32 {
+    FLOW_USES = 20*DG_BOXMAX,  // times that names are given a class
+    ER_MORE   = 16,            // parts of an attribute after its name
+};
+
+enum : i32 {          // the kinds of such diagrams, as bits
+    BXK_FLOW  = 1,
+    BXK_STATE = 2,
+    BXK_CLASS = 4,
+    BXK_ER    = 8,
+};
 
 enum : i32 { FLC_FILL = 1, FLC_STROKE = 2, FLC_WIDTH = 4, FLC_DASH = 8 };
 
@@ -2080,16 +2152,28 @@ struct FlowUse {
     FlowName *name;
 };
 
+struct FlowRow {         // of a table: one of a list
+    BoxRow   b;
+    b32      last;       // it comes after all that aren't: a class's method
+    FlowRow *next;
+};
+
 struct FlowNode {
     BoxNode   b;
     FlowName *name;
     b32       said;      // its label was given
+    b32       placed;    // a class declared somewhere, not only named
+    i32       nabove;    // lines over that
+    FlowRow  *first;
+    FlowRow  *last;
 };
 
 struct FlowGroup {
     BoxGroup  b;
     FlowName *name;
+    b32       said;      // its title was given
     b32       closed;
+    b32       part;      // of the one it is in, without a name
 };
 
 struct FlowParse {
@@ -2111,11 +2195,18 @@ struct FlowParse {
     i32        depth;
     i32       *ends[2];  // the boxes on both sides of a link
     i32        nends[2];
+    BoxNote   *notes;    // on nodes, too
+    i32        nnotes;
+    i32        nrows;    // of all the tables
+    i32        nuses;    // of classes by names
+    i32        kind;     // BXK_*
     i32        dir;      // GD_*, or GD_SAME until it is said
     Str        title;
     Str        acctitle;
     Str        accdescr;
     iz         textlen;
+    iz         tail;     // for flowtail: the last in a line of what only a
+    iz         tailend;  //   statement would have, and where that line ends
 };
 
 // The reason: the line of s[at], a, a name from it, then b.
@@ -2192,6 +2283,17 @@ static b32 flowover(Str s, iz i)
 {
     b32 after = i>0 && i<s.len && (whitespace(s[i-1]) || s[i-1]==';');
     return i>=s.len || s[i]=='\n' || s[i]==';' || (after && startswith(cuthead(s, i), "%%"));
+}
+
+// How far after i the mark that shuts something is, on that line, or -1.
+static iz flowshut(Str s, iz i, Str shut)
+{
+    for (iz k = i; k<s.len && s[k]!='\n'; k++) {
+        if (startswith(cuthead(s, k), shut)) {
+            return k - i;
+        }
+    }
+    return -1;
 }
 
 static Str flowrest(Str s, iz i)  // of its line
@@ -2430,12 +2532,13 @@ struct FlowLink {
     b32     ok;
 };
 
-// The link at the cursor, maybe on a later line. The cursor goes past it.
-static FlowLink flowlink(FlowParse *p)
+// The link at the cursor, or on a later line if lines. The cursor goes
+// past it.
+static FlowLink flowlink(FlowParse *p, b32 lines)
 {
     FlowLink r  = {};
     Str      s  = p->s;
-    iz       at = flowskip(s, p->i, 1);
+    iz       at = flowskip(s, p->i, lines);
     iz       id = at;
     b32      below = at > flowskip(s, p->i, 0);
     for (; id<s.len && id-at<FLOW_LOOK && !whitespace(s[id]) && !cpin("@\"[](){}|;", s[id]); id++) {}
@@ -2669,7 +2772,8 @@ static FlowId flowid(Str s, iz i)
 }
 
 // The box of that name, made if new. It is in the group that closes first
-// of those it is mentioned in.
+// of those it is mentioned in; but a state is in the last of them, if that
+// isn't around the one before.
 static FlowNode *flownode(FlowParse *p, FlowName *n)
 {
     if (!n->node) {
@@ -2680,10 +2784,19 @@ static FlowNode *flownode(FlowParse *p, FlowName *n)
         n->node = ++p->nnodes;
         p->nodes[n->node-1].name    = n;
         p->nodes[n->node-1].b.group = -1;
+        p->nodes[n->node-1].b.shape = p->kind==BXK_FLOW  ? BXS_RECT :
+                                      p->kind==BXK_STATE ? BXS_ROUND : BXS_TABLE;
     }
-    FlowNode *r = p->nodes + n->node - 1;
-    if (p->depth && (r->b.group<0 || !p->groups[r->b.group].closed)) {
-        r->b.group = p->stack[p->depth-1];
+    FlowNode *r  = p->nodes + n->node - 1;
+    i32       in = p->depth ? p->stack[p->depth-1] : -1;
+    if (p->kind==BXK_STATE && in>=0) {
+        i32 k = r->b.group;
+        for (; k>=0 && k!=in; k = p->groups[k].b.parent) {}
+        r->b.group = k<0 ? in : r->b.group;
+    } else if (p->kind == BXK_CLASS) {  // where it is declared, else where it is first named
+        r->b.group = r->b.group<0 && !r->placed ? in : r->b.group;
+    } else if (in>=0 && (r->b.group<0 || !p->groups[r->b.group].closed)) {
+        r->b.group = in;
     }
     for (i32 k = 0; k<p->depth && n->group; k++) {
         n->own |= p->stack[k] == n->group-1;
@@ -2693,10 +2806,11 @@ static FlowNode *flownode(FlowParse *p, FlowName *n)
 
 static void flowuse(FlowParse *p, FlowName *n, Str classes)  // it is of these
 {
-    for (Cut c = {{}, classes, 1}; c.ok;) {
+    for (Cut c = {{}, classes, 1}; c.ok && !p->why->set;) {
         c = cut(c.tail, ',');
         Str      name = trim(c.head);
-        FlowUse *u    = name.len ? chartalloc<FlowUse>(p->scratch, 1) : 0;
+        b32      room = name.len && p->nuses++<FLOW_USES;
+        FlowUse *u    = room ? chartalloc<FlowUse>(p->scratch, 1) : 0;
         if (u) {
             u->name = flowname(p, name);
             (n->last ? n->last->next : n->first) = u;
@@ -2888,31 +3002,46 @@ enum : i32 {
     FLW_END,
     FLW_DIR,       // direction
     FLW_CLASSDEF,
-    FLW_CLASS,
+    FLW_CLASS,     // what has a style
     FLW_STYLE,
     FLW_LINKSTYLE, // which changes nothing drawn here, as doesn't
     FLW_CLICK,
     FLW_TITLE,
     FLW_ACCTITLE,
     FLW_ACCDESCR,
+    FLW_STATE,
+    FLW_NOTE,
+    FLW_NOTHING,   // what is to the end of the line isn't drawn
+    FLW_BOX,       // a class
+    FLW_SPACE,     // namespace
 };
 
 struct FlowWord {
     Str name;
     i32 word;
+    i32 kinds;     // BXK_*: where it is one
 };
 static FlowWord const flowwords[] = {  // as they are written: End is a box
-    {"subgraph",  FLW_GROUP},
-    {"end",       FLW_END},
-    {"direction", FLW_DIR},
-    {"classDef",  FLW_CLASSDEF},
-    {"class",     FLW_CLASS},
-    {"style",     FLW_STYLE},
-    {"linkStyle", FLW_LINKSTYLE},
-    {"click",     FLW_CLICK},
-    {"title",     FLW_TITLE},
-    {"accTitle",  FLW_ACCTITLE},
-    {"accDescr",  FLW_ACCDESCR},
+    {"subgraph",  FLW_GROUP,     BXK_FLOW},
+    {"end",       FLW_END,       BXK_FLOW},
+    {"direction", FLW_DIR,       BXK_FLOW | BXK_STATE | BXK_CLASS | BXK_ER},
+    {"classDef",  FLW_CLASSDEF,  BXK_FLOW | BXK_STATE | BXK_CLASS | BXK_ER},
+    {"class",     FLW_CLASS,     BXK_FLOW | BXK_STATE | BXK_ER},
+    {"cssClass",  FLW_CLASS,     BXK_CLASS},
+    {"style",     FLW_STYLE,     BXK_FLOW | BXK_STATE | BXK_CLASS | BXK_ER},
+    {"linkStyle", FLW_LINKSTYLE, BXK_FLOW},
+    {"click",     FLW_CLICK,     BXK_FLOW | BXK_STATE | BXK_CLASS},
+    {"link",      FLW_CLICK,     BXK_CLASS},
+    {"callback",  FLW_CLICK,     BXK_CLASS},
+    {"title",     FLW_TITLE,     BXK_FLOW | BXK_STATE | BXK_CLASS | BXK_ER},
+    {"accTitle",  FLW_ACCTITLE,  BXK_FLOW | BXK_STATE | BXK_CLASS | BXK_ER},
+    {"accDescr",  FLW_ACCDESCR,  BXK_FLOW | BXK_STATE | BXK_CLASS | BXK_ER},
+    {"state",     FLW_STATE,     BXK_STATE},
+    {"note",      FLW_NOTE,      BXK_STATE | BXK_CLASS},
+    {"scale",     FLW_NOTHING,   BXK_STATE},
+    {"hide",      FLW_NOTHING,   BXK_STATE},
+    {"class",     FLW_BOX,       BXK_CLASS},
+    {"namespace", FLW_SPACE,     BXK_CLASS},
 };
 
 // The way a word says to go, or GD_SAME.
@@ -2935,16 +3064,21 @@ struct FlowKey {  // a statement that begins with a keyword
     iz  rest;     // what follows it
 };
 
+static b32 flowlinked(FlowParse *p, i32 word, iz i, iz rest);
+
 // What the statement at i is. A keyword is a box's name where a link or a
 // label follows: class[Class], end --> A.
-static FlowKey flowkey(Str s, iz i)
+static FlowKey flowkey(FlowParse *p, iz i)
 {
+    Str     s   = p->s;
     FlowKey r   = {};
     iz      end = i;
     for (; end<s.len && letter(s[end]); end++) {}
     Str word = span(s.data+i, s.data+end);
     for (i32 k = 0; k<countof(flowwords) && !r.word; k++) {
-        r.word = flowwords[k].name==word ? flowwords[k].word : FLW_NONE;
+        FlowWord w  = flowwords[k];
+        b32      is = w.name==word || (p->kind==BXK_STATE && equalfold(w.name, word));
+        r.word = is && w.kinds&p->kind ? w.word : FLW_NONE;
     }
     r.rest = flowskip(s, end, 0);
     b32 over = flowover(s, r.rest);
@@ -2973,11 +3107,40 @@ static FlowKey flowkey(Str s, iz i)
                startswith(cuthead(s, r.rest), ":::");
         break;
     default:
-        box |= over || near || cpin("[({", next);
+        box |= over || near || cpin("[({:", next);
         break;
     }
+    b32 says = p->kind==BXK_STATE && (word=="state" || word=="title");  // whatever follows
+    box |= r.word && !box && !says && p->kind!=BXK_FLOW && flowlinked(p, r.word, i, r.rest);
     r.word = box ? FLW_NONE : r.word;
     return r;
+}
+
+// The end of a text at i that ends with its statement, though not with a ;
+// in an entity, nor one with only more text after it (failed; again).
+static iz flowtail(FlowParse *p, iz i)
+{
+    Str s = p->s;
+    if (i >= p->tailend) {  // each line is looked through once
+        p->tail = 0;
+        for (p->tailend = i; p->tailend<s.len && s[p->tailend]!='\n'; p->tailend++) {
+            iz  k    = p->tailend;
+            b32 line = k && s[k]==s[k-1] && cpin("-=.", s[k]);
+            p->tail = line || cpin(":{}", s[k]) ? k : p->tail;
+        }
+    }
+    for (; i < s.len; i++) {
+        iz n = s[i]=='#' || s[i]=='&' ? dgentity(cuthead(s, i)).len : 0;
+        if (n) {
+            i += n - 1;
+        } else if (flowover(s, i)) {
+            iz next = flowskip(s, i + (s[i]==';'), 0);
+            if (s[i]!=';' || i<p->tail || flowover(s, next) || flowkey(p, next).word) {
+                break;
+            }
+        }
+    }
+    return i;
 }
 
 // Where the style at i ends: with its statement, but for a ; between two of
@@ -3068,6 +3231,49 @@ static b32 flowtitled(Str s, iz i)
     return flowover(s, i) || startswith(cuthead(s, i), ":::");
 }
 
+// Opens a group in the open one: that of this name, if it was there before
+// (or anywhere, if far), else a new one. Null when there are too many.
+static FlowGroup *flowopen(FlowParse *p, FlowName *n, b32 far)
+{
+    i32 in   = p->depth ? p->stack[p->depth-1] : -1;
+    i32 g    = n ? n->group-1 : -1;
+    b32 open = 0;
+    for (i32 k = 0; k < p->depth; k++) {
+        open |= p->stack[k] == g;
+    }
+    if (g<0 || open || (!far && p->groups[g].b.parent!=in)) {
+        if (p->ngroups == DG_GRPMAX) {
+            flowlarge(p);
+            return 0;
+        }
+        g = p->ngroups++;
+        FlowGroup *r = p->groups + g;
+        if (!n || n->group) {  // the name is another's
+            Str id = n ? n->id : Str{};
+            n     = chartalloc<FlowName>(p->scratch, 1);
+            n     = n ? n : &p->spare;
+            n->id = id;
+        }
+        n->group    = g + 1;
+        r->name     = n;
+        r->b.parent = in;
+        r->b.dir    = GD_SAME;
+    }
+    p->groups[g].closed  = 0;
+    p->stack[p->depth++] = g;
+    return p->groups + g;
+}
+
+// Closes the open group, with the part of it that is open.
+static void flowclose(FlowParse *p)
+{
+    for (b32 part = 1; part && p->depth;) {
+        FlowGroup *g = p->groups + p->stack[--p->depth];
+        g->closed = 1;
+        part      = g->part;
+    }
+}
+
 // The group that begins at the cursor: subgraph id [title], subgraph title.
 static void flowgroup(FlowParse *p)
 {
@@ -3109,32 +3315,17 @@ static void flowgroup(FlowParse *p)
         p->i  = end;
     }
 
-    i32       in = p->depth ? p->stack[p->depth-1] : -1;
-    FlowName *n  = id.len ? flowname(p, id) : 0;
-    i32       g  = n && n->group && p->groups[n->group-1].b.parent==in ? n->group-1 : -1;
-    if (g < 0) {
-        if (p->ngroups == DG_GRPMAX) {
-            flowlarge(p);
-            return;
-        }
-        g = p->ngroups++;
-        FlowGroup *r = p->groups + g;
-        if (!n || n->group) {  // the name is another's: it has none
-            n = chartalloc<FlowName>(p->scratch, 1);
-            n = n ? n : &p->spare;
-        }
-        n->group    = g + 1;
-        r->name     = n;
-        r->b.parent = in;
-        r->b.dir    = GD_SAME;
-        r->b.label  = flowlabel(p, title);
+    FlowGroup *g = flowopen(p, id.len ? flowname(p, id) : 0, 0);
+    if (!g) {
+        return;
+    } else if (!g->said) {
+        g->said    = 1;
+        g->b.label = flowlabel(p, title);
     }
-    p->groups[g].closed  = 0;
-    p->stack[p->depth++] = g;
     if (startswith(cuthead(s, p->i), ":::")) {
         iz beg = p->i + 3;
         p->i = flowword(s, beg);
-        flowuse(p, n, span(s.data+beg, s.data+p->i));
+        flowuse(p, g->name, span(s.data+beg, s.data+p->i));
     }
 }
 
@@ -3185,13 +3376,13 @@ static void flowchain(FlowParse *p)
         }
 
         at = flowskip(s, p->i, 1);
-        l  = flowlink(p);
+        l  = flowlink(p, 1);
         if (!l.ok || p->why->set) {
             break;
         }
         first = p->nlinks;
         iz k = flowskip(s, p->i, 1);
-        if (k>flowskip(s, p->i, 0) && flowkey(s, k).word) {  // another statement's
+        if (k>flowskip(s, p->i, 0) && flowkey(p, k).word) {  // another statement's
             flowfail(p, at, "no box after the link");
             return;
         }
@@ -3204,8 +3395,7 @@ static void flowchain(FlowParse *p)
     }
     if (k<s.len && s[k]==':' && (nbox>1 || b.node>=0)) {
         // A --> B: text and A: text, as other diagrams have them
-        iz end = k + 1;
-        for (; !flowover(s, end); end++) {}
+        iz  end  = flowtail(p, k+1);
         Str text = flowlabel(p, span(s.data+k+1, s.data+end));
         for (i32 i = first; i < p->nlinks; i++) {
             p->links[i].label = p->links[i].label.len ? p->links[i].label : text;
@@ -3222,25 +3412,1160 @@ static void flowchain(FlowParse *p)
     }
 }
 
+// What follows a name at the cursor, if it does: the classes it is of, as
+// :::a or :::a,b.
+static void flowclasses(FlowParse *p, FlowName *n)
+{
+    Str s = p->s;
+    iz  k = flowskip(s, p->i, 0);
+    if (startswith(cuthead(s, k), ":::")) {
+        iz beg = k + 3;
+        p->i = flowword(s, beg);
+        flowuse(p, n, span(s.data+beg, s.data+p->i));
+    }
+}
+
+// One more row for a table; one that is last comes after all that aren't.
+static void flowrow(FlowParse *p, FlowNode *n, BoxRow b, b32 last)
+{
+    FlowRow *r = p->nrows<DG_ROWSMAX ? chartalloc<FlowRow>(p->scratch, 1) : 0;
+    if (!r) {
+        flowlarge(p);
+        return;
+    }
+    p->nrows++;
+    n->b.nrows++;
+    r->b    = b;
+    r->last = last;
+    (n->last ? n->last->next : n->first) = r;
+    n->last = r;
+}
+
+static Str flowletters(Str s, iz i)  // the word at i
+{
+    iz end = i;
+    for (; end<s.len && letter(s[end]); end++) {}
+    return span(s.data+i, s.data+end);
+}
+
+static Str flowkeep(FlowParse *p, Str s)  // in perm
+{
+    u8 *r = dgkeep(p->perm, s.data, (i32)s.len);
+    if (!r) {
+        flowlarge(p);
+    }
+    return {r, r ? s.len : 0};
+}
+
+// A text of a kind in which each is Markdown, unlike what are names or code.
+static Str flowmarked(FlowParse *p, Str s)
+{
+    return flowlabel(p, s, DGT_MARKED);
+}
+
+// a and b in one, in scratch.
+static Str flowjoin(FlowParse *p, Str a, Str b)
+{
+    u8 *r = chartalloc<u8>(p->scratch, a.len + b.len);
+    if (!r) {
+        flowlarge(p);
+        return {};
+    }
+    copybytes(r, a.data, a.len);
+    copybytes(r + a.len, b.data, b.len);
+    return {r, a.len + b.len};
+}
+
+
+// The statements of a state diagram
+
+// The end of the word of a state's name at i: anything but where a link,
+// a text or a composite state begins.
+static iz stateword(Str s, iz i)
+{
+    while (i<s.len && !whitespace(s[i]) && !cpin(":;{}\"", s[i])) {
+        Str rest = cuthead(s, i);
+        iz  dots = flowrun(s, i, '.');
+        Str next = cuthead(rest, dots);
+        b32 mark = dots ? !startswith(next, "--") && !startswith(next, "-.") :  // as in Inc.-->B
+                          cpin("-=<~", s[i]) || s[i]>=0x80;
+        if (startswith(rest, "<<") || startswith(rest, "%%") || (mark && flowarrow(s, i).end)) {
+            break;
+        }
+        i += dots ? dots : 1;
+    }
+    return i;
+}
+
+// The name of a state at i, in quotes or not. Several words are one name,
+// though not in Mermaid, but one that begins with a # begins a comment.
+static FlowId stateid(Str s, iz i)
+{
+    if (i<s.len && s[i]=='"') {
+        return flowid(s, i);
+    }
+    FlowId r = {};
+    r.end = stateword(s, i);
+    for (iz end = r.end; end > i;) {
+        iz beg = flowskip(s, end, 0);
+        end = beg>end && !flowover(s, beg) && !cpin("[#", s[beg]) ? stateword(s, beg) : beg;
+        if (end==beg || equalfold(span(s.data+beg, s.data+end), "as")) {
+            break;
+        }
+        r.end     = end;
+        r.several = 1;
+    }
+    r.s = span(s.data+i, s.data+r.end);
+    return r;
+}
+
+// The start or the end that [*] is in the composite state that is open. Its
+// name is one that nothing else has: so many zeros.
+static FlowName *statedot(FlowParse *p, b32 end)
+{
+    static u8 const zeros[2*(DG_GRPMAX + 1)] = {};
+    i32       g = p->depth ? p->stack[p->depth-1]+1 : 0;
+    FlowName *r = flowname(p, {(u8 *)zeros, 2*g + !!end + 1});
+    if (!r->node) {
+        FlowNode *b = flownode(p, r);
+        b->said    = 1;
+        b->b.shape = end ? BXS_STOP : BXS_DOT;
+    }
+    return r;
+}
+
+// A state's text: its label, or one more line under that.
+static void statetext(FlowParse *p, FlowNode *b, Str s)
+{
+    BoxRow r = {};
+    r.cell[0] = flowmarked(p, s);
+    if (!r.cell[0].len) {
+        return;
+    } else if (b->said && b->b.label.len) {
+        flowrow(p, b, r, 0);
+    } else {
+        b->b.label = r.cell[0];
+        b->b.shape = b->b.shape==BXS_BAR ? BXS_ROUND : b->b.shape;  // no bar has text
+        b->said    = 1;
+    }
+}
+
+// What a state is for: <<fork>>, <<join>>, <<choice>>, or in [[ ]]. Returns
+// the place after it, or 0.
+static iz statemark(FlowParse *p, FlowNode *b, iz i)
+{
+    Str rest = cuthead(p->s, i);
+    b32 old  = startswith(rest, "[[");
+    Str shut = old ? Str("]]") : Str(">>");
+    iz  end  = old || startswith(rest, "<<") ? flowshut(p->s, i, shut) : -1;
+    if (end < 0) {
+        return 0;
+    }
+    Str w     = trim(span(rest.data+2, rest.data+end));
+    i32 shape = equalfold(w, "fork") || equalfold(w, "join") ? BXS_BAR     :
+                equalfold(w, "choice")                       ? BXS_DIAMOND :
+                equalfold(w, "start")                        ? BXS_DOT     :
+                equalfold(w, "end")                          ? BXS_STOP    : BXS_ROUND;
+    b->b.shape = shape==BXS_BAR && b->b.label.len ? (i32)BXS_ROUND : shape;
+    if (shape!=BXS_ROUND && !b->said) {
+        b->b.label = {};
+        b->said    = 1;
+    }
+    return i + end + 2;
+}
+
+// X --> Y : text, X : text, or a state alone, which may have its label
+// before its name (state "text" as X), what it is for, and what is in it.
+static void statechain(FlowParse *p)
+{
+    Str       s     = p->s;
+    iz        at    = p->i;
+    i32       from  = -1;
+    b32       bare  = 1;
+    b32       own   = 0;
+    i32       first = p->nlinks;
+    FlowId    id    = {};
+    FlowName *name  = 0;
+    FlowNode *b     = 0;
+    FlowLink  l     = {};
+    for (i32 n = 0;; n++) {
+        iz beg = p->i;
+        iz no  = startswith(cuthead(s, beg), "\"\"") ? flowskip(s, beg+2, 0) : 0;
+        iz one = n && flowletters(s, beg)=="state" ? flowskip(s, beg+5, 0) : beg;
+        id = stateid(s, one);  // the X of --> state X, if that is one word
+        id = one>beg && (one==beg+5 || !id.s.len || id.several) ? stateid(s, beg) : id;
+        if (no && equalfold(flowletters(s, no), "as")) {  // "" as X
+            id   = stateid(s, flowskip(s, no+2, 0));
+            bare = 0;
+        }
+        if (!id.s.len) {
+            b32 none = flowover(s, beg) || s[beg]=='}' || flowarrow(s, beg).end;
+            Str  why  = n ? Str("no state after the link") : "no state before the link";
+            flowfail(p, n ? at : beg, none ? why : "can't read ", none ? Str{} : flowrest(s, beg));
+            return;
+        }
+        iz  as    = flowskip(s, id.end, 0);
+        Str label = {};
+        if (equalfold(flowletters(s, as), "as") && as>id.end) {
+            FlowId b2    = stateid(s, flowskip(s, as+2, 0));
+            b32    other = s[beg]!='"' && b2.s.len && s[flowskip(s, as+2, 0)]=='"';  // X as "text"
+            if (b2.s.len) {
+                label  = other ? b2.s : id.s;
+                id.s   = other ? id.s : b2.s;
+                id.end = b2.end;
+                bare   = 0;
+            }
+        }
+        name = id.s=="[*]" ? statedot(p, n>0) : flowname(p, id.s);
+        own  = name->own;
+        b    = flownode(p, name);
+        p->i = id.end;
+        if (label.len) {
+            statetext(p, b, label);
+        }
+        for (iz k = p->i; k;) {
+            flowclasses(p, name);
+            k     = statemark(p, b, flowskip(s, p->i, 0));
+            p->i  = k ? k : p->i;
+            bare &= !k;
+        }
+        if (n) {
+            flowaddlink(p, at, l.b, from, name->node-1);
+        }
+        from = name->node - 1;
+        if (p->why->set) {
+            return;
+        }
+
+        at = flowskip(s, p->i, 0);
+        l  = flowlink(p, 0);
+        if (!l.ok || p->why->set) {
+            break;
+        }
+        first     = p->nlinks;
+        l.b.label = l.b.label.len ? flowmarked(p, l.b.label) : Str{};
+        p->i      = flowskip(s, p->i, 0);
+    }
+
+    iz k = flowskip(s, p->i, 0);
+    if (k<s.len && s[k]==':') {
+        iz  end  = flowtail(p, k+1);
+        Str text = span(s.data+k+1, s.data+end);
+        p->i = end;
+        if (first < p->nlinks) {
+            BoxLink *to = p->links + p->nlinks-1;
+            to->label = to->label.len ? to->label : flowmarked(p, text);
+        } else {
+            statetext(p, b, text);
+        }
+    } else if (k<s.len && s[k]=='{' && first==p->nlinks) {
+        name->own = own;  // this is no box in it
+        flowopen(p, name, 1);
+        p->i = k + 1;
+    } else if (bare && id.several && first==p->nlinks) {
+        flowfail(p, k, "can't read ", id.s);
+    } else if (!flowover(s, k) && !cpin("}#", s[k])) {
+        flowfail(p, k, "can't read ", flowrest(s, k));
+    }
+}
+
+// -- in a composite state: what follows goes on beside what was before.
+static void statepart(FlowParse *p)
+{
+    i32 g = p->stack[p->depth-1];
+    if (p->groups[g].part) {
+        p->groups[g].closed = 1;
+        p->depth--;
+    } else {
+        i32        at = p->ngroups;
+        FlowGroup *r  = flowopen(p, 0, 0);
+        if (!r) {
+            return;
+        }
+        r->part   = 1;
+        r->closed = 1;
+        p->depth--;
+        for (i32 i = 0; i < p->nnodes; i++) {
+            i32 *in = &p->nodes[i].b.group;
+            *in = *in==g ? at : *in;
+        }
+        for (i32 i = 0; i < at; i++) {
+            i32 *in = &p->groups[i].b.parent;
+            *in = *in==g ? at : *in;
+        }
+    }
+    FlowGroup *r = flowopen(p, 0, 0);
+    if (r) {
+        r->part = 1;
+    }
+}
+
+
+
+// The statements of a class diagram
+
+struct ClassId {
+    Str s;      // what others call it by
+    Str label;  // with its types: List~T~
+    iz  end;    // 0: there is none
+};
+
+// The end of the types after a class's name at i, ~T~ or <T>, or i.
+static iz classtyped(Str s, iz i)
+{
+    u8 open = i<s.len ? s[i] : 0;
+    u8 next = i+1<s.len ? s[i+1] : 0;
+    iz end  = i;
+    for (iz k = i+1; k<s.len && (open=='~' || (open=='<' && alnum(next))); k++) {
+        if (cpin("\n{[\":", s[k]) || startswith(cuthead(s, k), "--") ||
+                startswith(cuthead(s, k), "..") || startswith(cuthead(s, k), "<|")) {
+            break;
+        }
+        end = s[k]==(open=='~' ? '~' : '>') ? k+1 : end;
+    }
+    return end;
+}
+
+// The name of a class or a namespace at i, in quotes, in backquotes or
+// neither, and its types.
+static ClassId classid(Str s, iz i)
+{
+    ClassId r = {};
+    u8      q = i<s.len && (s[i]=='`' || s[i]=='"') ? s[i] : 0;
+    iz      k = i + (q != 0);
+    for (; k < s.len; k++) {
+        u8  c    = s[k];
+        u8  next = k+1<s.len ? s[k+1] : ' ';
+        b32 line = (c=='-' && cpin("->.|", next)) || (c=='.' && (next=='.' || next=='-'));
+        b32 deep = c==':' && next==':' && k+2<s.len && s[k+2]!=':' && !line;  // std::vector
+        if (q ? c==q || c=='\n' : whitespace(c) || line || (cpin("<>|*\"`{}[]():~,;", c) && !deep)) {
+            break;
+        }
+        k += deep && !q;
+    }
+    r.s = span(s.data+i+(q != 0), s.data+k);
+    if ((q && (k==s.len || s[k]!=q)) || !trim(r.s).len) {
+        return {};
+    }
+    k      += q != 0;
+    r.end   = classtyped(s, k);
+    r.label = r.end>k ? span(s.data+i, s.data+r.end) : r.s;
+    r.s     = trim(r.s);
+    return r;
+}
+
+// Makes ~s <s and >s, in place: List~List~int~~. One opens where a name
+// follows and enough of them are left.
+static Str classtypes(Str s)
+{
+    i32 left = 0;
+    i32 open = 0;
+    for (iz i = 1; i < s.len; i++) {  // a first one says who may see it
+        left += s[i] == '~';
+    }
+    for (iz i = 1; i < s.len; i++) {
+        if (s[i] == '~') {
+            u8  next = i+1<s.len ? s[i+1] : 0;
+            b32 name = alnum(next) || next=='_' || next=='[' || next>=0x80;
+            left--;
+            if (left>open && (name || !open)) {
+                s[i] = '<';
+                open++;
+            } else if (open) {
+                s[i] = '>';
+                open--;
+            }
+        }
+    }
+    return s;
+}
+
+// The class whose name is at the cursor, or null with why set.
+static FlowNode *classnode(FlowParse *p)
+{
+    iz      at = p->i;
+    ClassId id = classid(p->s, at);
+    if (!id.end) {
+        b32 none = flowover(p->s, at);
+        flowfail(p, at, none ? Str("no class there") : "can't read ", none ? Str{} : flowrest(p->s, at));
+        return 0;
+    }
+    FlowNode *r = flownode(p, flowname(p, id.s));
+    if (!r->said && id.label.len>id.s.len) {
+        r->b.label = classtypes(flowlabel(p, id.label));
+        r->said    = 1;
+    }
+    p->i = id.end;
+    flowclasses(p, r->name ? r->name : &p->spare);
+    return p->why->set ? 0 : r;
+}
+
+// What a class is, <<interface>>, for the line above its name.
+static void classabove(FlowParse *p, FlowNode *n, Str s)
+{
+    Str t = flowlabel(p, trim(s));
+    if (t.len && n->nabove<DG_LINEMAX) {
+        Str line = flowjoin(p, n->b.above, n->nabove ? Str("\n\xc2\xab") : "\xc2\xab");
+        n->b.above = flowjoin(p, flowjoin(p, line, t), "\xc2\xbb");
+        n->nabove++;
+    }
+}
+
+// A line of a class: what it is, an attribute, or a method, with what that
+// returns after a colon. A comment may follow it.
+static void classmember(FlowParse *p, FlowNode *n, Str s)
+{
+    s = trim(s);
+    iz note = find(s, "%%");
+    s = !note || (note>0 && flowover(s, note)) ? trim(takehead(s, note)) : s;
+    s = endswith(s, ";") && !dgentityends(s) ? trim(cuttail(s, 1)) : s;
+    if (!s.len) {
+        return;
+    } else if (startswith(s, "<<") && endswith(s, ">>") && s.len>4) {
+        classabove(p, n, cuttail(cuthead(s, 2), 2));
+        return;
+    }
+    iz close = s.len;
+    for (; close && s[close-1]!=')'; close--) {}
+    b32 method = close > 1;
+    Str type   = method ? cuthead(s, close) : Str{};
+    u8  mark   = type.len ? type[0] : s[s.len-1];  // * or $, there or at the end
+    if (type.len && mark!='*' && mark!='$') {
+        mark = type[type.len-1];
+        type = mark=='*' || mark=='$' ? cuttail(type, 1) : type;
+    } else if (type.len) {
+        type = cuthead(type, 1);
+    }
+    type = trim(type);
+    type = trim(startswith(type, ":") ? cuthead(type, 1) : type);
+    Str head = method ? takehead(s, close) : mark=='*' || mark=='$' ? cuttail(s, 1) : s;
+    BoxRow r = {};
+    r.slant   = mark == '*';
+    r.under   = mark == '$';
+    r.cell[0] = classtypes(flowlabel(p, type.len ? flowjoin(p, flowjoin(p, head, " : "), type) : head));
+    flowrow(p, n, r, method);
+}
+
+// The lines in the { } of a class, from the cursor on. Those of it alone
+// are parted by ;.
+static void classbody(FlowParse *p, FlowNode *n)
+{
+    Str s     = p->s;
+    iz  open  = p->i - 1;
+    iz  beg   = p->i;
+    i32 depth = 0;
+    b32 text  = 0;  // in quotes, where a ; is none, nor is an entity's
+    for (; p->i<s.len && !p->why->set; p->i++) {
+        u8 c = s[p->i];
+        iz e = c=='&' || c=='#' ? dgentity(cuthead(s, p->i)).len : 0;
+        if (e) {
+            p->i += e - 1;
+            continue;
+        }
+        text = c=='"' ? !text : text && c!='\n';
+        b32 one = c==';' && s[p->i-1]=='\'' && p->i+1<s.len && s[p->i+1]=='\'';
+        b32 end = c=='}' && !depth;
+        if (c=='\n' && depth>0) {  // the next class begins, so this has no end
+            break;
+        }
+        if (end || c=='\n' || (c==';' && !depth && !text && !one)) {
+            classmember(p, n, span(s.data+beg, s.data+p->i));
+            beg   = p->i + 1;
+            depth = 0;
+        }
+        depth += (c=='{') - (c=='}' && !end);
+        if (end) {
+            p->i++;
+            return;
+        }
+    }
+    flowfail(p, open, "no } for its {");
+}
+
+// class Name with ["a label"], :::a, <<what it is>> and { members }.
+static void classbox(FlowParse *p)
+{
+    Str       s = p->s;
+    FlowNode *n = classnode(p);
+    if (n) {
+        n->b.group = p->depth ? p->stack[p->depth-1] : n->placed ? n->b.group : -1;
+        n->placed  = 1;
+    }
+    while (n && !p->why->set) {
+        iz  k    = flowskip(s, p->i, 0);
+        iz  next = flowskip(s, p->i, 1);
+        Str rest = cuthead(s, k);
+        iz  end  = startswith(rest, "<<") ? flowshut(s, k, ">>") : -1;
+        if (startswith(rest, "[")) {
+            FlowBracket t = flowbracket(s, k);
+            if (!t.end) {
+                flowfail(p, k, "no ] after ", flowrest(s, k+1));
+                return;
+            }
+            n->b.label = flowmarked(p, t.s);
+            n->said    = 1;
+            p->i       = t.end;
+            flowclasses(p, n->name);
+        } else if (end >= 0) {
+            classabove(p, n, span(rest.data+2, rest.data+end));
+            p->i = k + end + 2;
+        } else if (next<s.len && s[next]=='{') {
+            p->i = next + 1;
+            classbody(p, n);
+            return;
+        } else {
+            if (!flowover(s, k) && s[k]!='}') {
+                flowfail(p, k, "can't read ", flowrest(s, k));
+            }
+            return;
+        }
+    }
+}
+
+struct ClassMark { Str s; i32 head; };
+static ClassMark const classmarks[] = {
+    {"<|", BXH_TRIANGLE}, {"|>", BXH_TRIANGLE}, {"()", BXH_BALL}, {"<", BXH_OPEN},
+    {">",  BXH_OPEN},     {"*",  BXH_FULL},     {"o",  BXH_DIAMOND},
+};
+
+// The mark that one end of a relation has at i.
+static ClassMark classmark(Str s, iz i)
+{
+    for (i32 k = 0; k < countof(classmarks); k++) {
+        ClassMark m    = classmarks[k];
+        u8        next = i+m.s.len<s.len ? s[i+m.s.len] : 0;
+        if (startswith(cuthead(s, i), m.s) && !(m.s=="o" && (alnum(next) || next=='_' || next>=0x80))) {
+            return m;
+        }
+    }
+    return {};
+}
+
+struct FlowRelation {
+    BoxLink b;
+    iz      end;  // 0: there is none
+};
+
+// The end of what says how many there are at an end of a relation, at i:
+// "0..*", or without quotes a number, n, m, or a range of them, and a * too
+// at its last end; or i.
+static iz classmany(Str s, iz i, b32 last)
+{
+    if (i<s.len && s[i]=='"') {
+        FlowId q = flowid(s, i);
+        return q.end ? q.end : i+1<s.len && s[i+1]=='"' ? i+2 : i;
+    }
+    iz k = i;
+    for (; k<s.len && (digit(s[k]) || cpin("nmN", s[k])); k++) {}
+    if (k>i && startswith(cuthead(s, k), "..")) {
+        iz e = k + 2;
+        for (; e<s.len && (digit(s[e]) || cpin("*nmN", s[e])); e++) {}
+        k = e>k+2 ? e : k;
+    }
+    k += k==i && last && k<s.len && s[k]=='*';
+    return k<s.len && whitespace(s[k]) && (!last || classid(s, flowskip(s, k, 0)).end) ? k : i;
+}
+
+// Whether the marks and the line of a relation are at i, past how many.
+static b32 classjoins(Str s, iz i)
+{
+    iz        k = flowskip(s, classmany(s, i, 0), 0);
+    ClassMark a = classmark(s, k);
+    iz        n = k + a.s.len;
+    iz        e = n;
+    for (; e<s.len && cpin("-.=", s[e]); e++) {}
+    return e-n>=2 || (e>n && (a.head || classmark(s, e).head));
+}
+
+// The relation at i: <|--, ..>, "1" *-- "0..*".
+static FlowRelation classrelation(FlowParse *p, iz i)
+{
+    FlowRelation r    = {};
+    Str          s    = p->s;
+    Str          t[2] = {};
+    iz           k    = i;
+    for (i32 side = 0; side < 2; side++) {
+        iz end = classmany(s, k, side);
+        t[side] = span(s.data+k, s.data+end);
+        k       = side ? end : flowskip(s, end, 0);
+        if (!side) {
+            ClassMark a = classmark(s, k);
+            iz        n = k + a.s.len;
+            iz        e = n;
+            for (; e<s.len && cpin("-.=", s[e]); e++) {
+                r.b.line = s[e]=='.' ? BXL_DOTTED : r.b.line;
+            }
+            ClassMark b = classmark(s, e);
+            if (e-n<2 && !(e>n && (a.head || b.head))) {
+                return {};
+            }
+            r.b.head0  = a.head;
+            r.b.head1  = b.head;
+            r.b.minlen = 1;
+            k = e + b.s.len;
+            if (k<s.len && s[k]=='|') {  // -->|text|
+                FlowText u = flowpiped(s, k+1);
+                r.b.label  = u.s;
+                k          = u.end ? u.end : k;
+            }
+            k = flowskip(s, k, 0);
+        }
+    }
+    r.b.text0 = flowlabel(p, t[0]);
+    r.b.text1 = flowlabel(p, t[1]);
+    r.b.label = r.b.label.len ? flowmarked(p, r.b.label) : Str{};
+    r.end     = k;
+    return r;
+}
+
+// A relation, Name : member, <<what it is>> Name, or a class alone.
+static void classline(FlowParse *p)
+{
+    Str s    = p->s;
+    iz  at   = p->i;
+    Str rest = cuthead(s, at);
+    iz  end  = startswith(rest, "<<") ? flowshut(s, at, ">>") : -1;
+    p->i = end<0 ? at : flowskip(s, at+end+2, 0);
+    FlowNode *a = classnode(p);
+    if (a && end>=0) {
+        classabove(p, a, span(rest.data+2, rest.data+end));
+    }
+    b32 some = 0;
+    while (a && !p->why->set) {
+        iz           k = flowskip(s, p->i, 0);
+        FlowRelation r = classrelation(p, k);
+        if (r.end) {
+            p->i = flowskip(s, r.end, 0);
+            FlowNode *b = flowover(s, p->i) ? 0 : classnode(p);
+            if (!b) {
+                flowfail(p, k, "no class after the relation");
+                return;
+            }
+            flowaddlink(p, at, r.b, (i32)(a - p->nodes), (i32)(b - p->nodes));
+            some = 1;
+            a    = b;
+        } else if (k<s.len && s[k]==':') {
+            iz stop = some ? flowtail(p, k+1) : k+1;
+            for (; !some && stop<s.len && s[stop]!='\n'; stop++) {}
+            Str text = span(s.data+k+1, s.data+stop);
+            if (!some) {
+                classmember(p, a, text);
+            } else if (p->nlinks) {
+                BoxLink *l = p->links + p->nlinks-1;
+                l->label = l->label.len ? l->label : flowmarked(p, text);
+            }
+            p->i = stop;
+            return;
+        } else if (k<s.len && s[k]=='{' && !some) {
+            p->i = k + 1;
+            classbody(p, a);
+            return;
+        } else {
+            if (!flowover(s, k) && s[k]!='}') {
+                flowfail(p, k, "can't read ", flowrest(s, k));
+            }
+            return;
+        }
+    }
+}
+
+// namespace A.B { with ["a title"], maybe. It is in A if there is one, where
+// B alone is the same.
+static void classspace(FlowParse *p)
+{
+    Str     s  = p->s;
+    iz      at = p->i;
+    ClassId id = classid(s, at);
+    iz      k  = flowskip(s, id.end, 0);
+    FlowBracket t = id.end && k<s.len && s[k]=='[' ? flowbracket(s, k) : FlowBracket{};
+    k = flowskip(s, t.end ? t.end : k, 1);
+    if (!id.end || k>=s.len || s[k]!='{') {
+        flowfail(p, at, "can't read namespace ", flowrest(s, at));
+        return;
+    }
+    Str name = p->depth ? flowjoin(p, p->groups[p->stack[p->depth-1]].name->id, ".") : "\xff";
+    i32 in   = -1;
+    iz  most = 0;
+    name = flowjoin(p, name, id.s);  // no class's name begins with \xff
+    for (i32 i = 0; i < p->ngroups; i++) {
+        Str of = p->groups[i].name->id;
+        if (of.len>most && of.len<name.len && name[of.len]=='.' && startswith(name, of)) {
+            in   = i;
+            most = of.len;
+        }
+    }
+    FlowGroup *g = flowopen(p, flowname(p, name), 1);
+    if (g && !g->said) {
+        g->b.parent = in;
+        g->b.label  = t.end ? flowmarked(p, t.s) : flowlabel(p, cuthead(name, most+!!name.len));
+        g->said     = 1;
+    }
+    p->i = k + 1;
+}
+
+
+// Notes, of states and of classes
+
+// note right of X : text, or with the text on the lines up to end note;
+// note for X "text"; and "text" alone, or with a name (as N1).
+static void flownote(FlowParse *p)
+{
+    Str s    = p->s;
+    iz  at   = p->i;
+    Str w    = flowletters(s, at);
+    iz  k    = flowskip(s, at+w.len, 0);
+    Str of   = flowletters(s, k);
+    b32 left = equalfold(w, "left") || equalfold(w, "top");
+    b32 side = left || equalfold(w, "right") || equalfold(w, "bottom");
+    b32 on   = side ? equalfold(of, "of") : equalfold(w, "for") || equalfold(w, "over");
+    if (on) {
+        p->i = side ? flowskip(s, k+of.len, 0) : k;
+        i32 node = -1;
+        if (p->kind == BXK_CLASS) {
+            FlowNode *n = classnode(p);
+            node = n ? (i32)(n - p->nodes) : -1;
+        } else {
+            FlowId    id = stateid(s, p->i);
+            FlowName *n  = !id.s.len ? 0 : id.s=="[*]" ? statedot(p, 0) : flowname(p, id.s);
+            if (n) {
+                node = (i32)(flownode(p, n) - p->nodes);
+                p->i = id.end;
+            }
+        }
+        k = flowskip(s, p->i, 0);
+        if (node < 0) {
+            flowfail(p, at, "a note without what it is about");
+            return;
+        }
+        Str text = {};
+        if (k<s.len && s[k]=='"') {
+            FlowText q = flowquoted(s, k, {});
+            text = q.end ? q.s : flowrest(s, k);
+            p->i = q.end ? q.end : k + text.len;
+        } else if (k<s.len && s[k]==':') {
+            p->i = flowtail(p, k+1);
+            text = span(s.data+k+1, s.data+p->i);
+        } else {
+            iz end = k;
+            for (; end < s.len; end++) {  // up to a line that is end note
+                Str line = trim(flowrest(s, end));
+                Str two  = flowletters(line, 0);
+                Str end2 = cuthead(line, two.len);
+                iz  note = find(end2, "%%");
+                end2 = trim(note<0 ? end2 : takehead(end2, note));
+                b32 last = equalfold(two, "end") && equalfold(end2, "note");
+                if (last) {
+                    text = span(s.data+k, s.data+end);
+                    p->i = (iz)(line.data + line.len - s.data);
+                    break;
+                }
+                for (; end<s.len && s[end]!='\n'; end++) {}
+            }
+            if (end >= s.len) {
+                flowfail(p, at, "no end note for its note");
+                return;
+            }
+        }
+        if (p->nnotes == DG_BOXMAX) {
+            flowlarge(p);
+            return;
+        }
+        p->notes[p->nnotes++] = {flowmarked(p, text), node, left};
+        return;
+    }
+
+    FlowText q = flowquoted(s, at, {});
+    if (!q.end) {
+        flowfail(p, at, "can't read note ", flowrest(s, at));
+        return;
+    }
+    k = flowskip(s, q.end, 0);
+    FlowId id = {};
+    if (equalfold(flowletters(s, k), "as")) {
+        id = stateid(s, flowskip(s, k+2, 0));
+    }
+    FlowName *n = id.s.len ? flowname(p, id.s) : chartalloc<FlowName>(p->scratch, 1);
+    FlowNode *b = flownode(p, n ? n : &p->spare);
+    b->b.shape = BXS_NOTE;
+    b->b.label = flowmarked(p, q.s);
+    b->said    = 1;
+    p->i       = id.s.len ? id.end : q.end;
+}
+
+
+// The statements of an entity relationship diagram
+
+// The name of an entity at i, in quotes or a word.
+static FlowId erid(Str s, iz i)
+{
+    if (i<s.len && s[i]=='"') {
+        return flowid(s, i);
+    }
+    iz k = i;
+    for (; k<s.len && !whitespace(s[k]) && !cpin("{}[]|:\",;", s[k]); k++) {
+        u8 next = k+1<s.len ? s[k+1] : ' ';
+        if (cpin("-.", s[k]) && cpin("-.", next)) {
+            break;
+        }
+    }
+    return {span(s.data+i, s.data+k), k, 0};
+}
+
+// The entity whose name is at the cursor, with ["an alias"] and :::a; or
+// null with why set.
+static FlowNode *ernode(FlowParse *p)
+{
+    Str    s  = p->s;
+    FlowId id = erid(s, p->i);
+    if (!id.s.len) {
+        flowfail(p, p->i, "can't read ", flowrest(s, p->i));
+        return 0;
+    }
+    FlowNode *r = flownode(p, flowname(p, id.s));
+    iz        k = flowskip(s, id.end, 0);
+    if (!r->b.label.len && s[p->i]=='"') {
+        r->b.label = flowmarked(p, id.s);
+    }
+    p->i = id.end;
+    if (k<s.len && s[k]=='[') {
+        FlowBracket t = flowbracket(s, k);
+        if (!t.end) {
+            flowfail(p, k, "no ] after ", flowrest(s, k+1));
+            return 0;
+        }
+        r->b.label = r->said ? r->b.label : flowmarked(p, t.s);  // the first one counts
+        r->said    = 1;
+        p->i       = t.end;
+    }
+    flowclasses(p, r->name ? r->name : &p->spare);
+    return p->why->set ? 0 : r;
+}
+
+struct ErMany {  // how many of an entity
+    i32 head;    // BXH_*
+    iz  end;     // 0: it isn't said
+};
+
+static ErMany ermany(Str s, iz i)
+{
+    static struct { Str s; i32 head; } const words[] = {  // of two that begin alike, the longer first
+        {"one or zero",  BXH_MAYBE}, {"zero or one",  BXH_MAYBE},
+        {"one or more",  BXH_SOME},  {"one or many",  BXH_SOME},  {"many(1)", BXH_SOME}, {"1+", BXH_SOME},
+        {"zero or more", BXH_ANY},   {"zero or many", BXH_ANY},   {"many(0)", BXH_ANY},  {"0+", BXH_ANY},
+        {"only one",     BXH_ONE},   {"one",          BXH_ONE},   {"1",       BXH_ONE},
+        {"many",         BXH_ANY},
+    };
+    for (i32 k = 0; k < countof(words); k++) {
+        Str w    = words[k].s;
+        u8  next = i+w.len<s.len ? s[i+w.len] : ' ';
+        if (i+w.len<=s.len && equalfold(span(s.data+i, s.data+i+w.len), w) && !alnum(next) && next!='_') {
+            return {words[k].head, i+w.len};
+        }
+    }
+    b32 many = 0;
+    b32 none = 0;
+    b32 one  = 0;
+    iz  k    = i;
+    for (; k<s.len && k<i+2 && cpin("|oO{}", s[k]); k++) {
+        b32 zero = lowercase(s[k]) == 'o';
+        u8  next = k+1<s.len ? s[k+1] : ' ';
+        if (zero && (alnum(next) || next=='_' || next>=0x80)) {  // it is a name's
+            break;
+        }
+        many |= s[k]=='{' || s[k]=='}';
+        none |= zero;
+        one  |= s[k] == '|';
+    }
+    ErMany r = {};
+    r.end  = k>i ? k : 0;
+    r.head = many ? (none ? BXH_ANY : one ? BXH_SOME : BXH_MANY) : none ? BXH_MAYBE : one ? BXH_ONE : BXH_NONE;
+    return r;
+}
+
+// The relation at i: ||--o{, or in words, one to zero or more.
+static FlowRelation errelation(FlowParse *p, iz i)
+{
+    FlowRelation r = {};
+    Str          s = p->s;
+    ErMany       a = ermany(s, i);
+    iz           k = flowskip(s, a.end ? a.end : i, 0);
+    Str          w = flowletters(s, k);
+    b32          maybe = equalfold(w, "optionally");
+    iz           e = maybe ? flowskip(s, k+w.len, 0) : k;
+    if (equalfold(flowletters(s, e), "to")) {
+        r.b.line = maybe ? BXL_DOTTED : BXL_SOLID;
+        e       += 2;
+    } else {
+        for (e = k; e<s.len && cpin("-.", s[e]); e++) {
+            r.b.line = s[e]=='.' ? BXL_DOTTED : r.b.line;
+        }
+        if (e-k < 2) {
+            return {};
+        }
+    }
+    k = flowskip(s, e, 0);
+    ErMany b = ermany(s, k);
+    r.b.head0  = a.head;
+    r.b.head1  = b.head;
+    r.b.minlen = 1;
+    r.end      = b.end ? b.end : k;
+    return r;
+}
+
+struct ErWord {
+    Str s;
+    iz  end;
+    b32 key;  // PK, FK or UK
+};
+
+// A word of an attribute at i, with what is in its brackets: decimal(10, 2).
+static ErWord erword(Str s, iz i)
+{
+    iz  k     = i;
+    i32 depth = 0;
+    for (; k<s.len && s[k]!='\n' && s[k]!='"'; k++) {
+        b32 open  = cpin("([<", s[k]);
+        b32 close = cpin(")]>", s[k]);
+        if (!depth && (whitespace(s[k]) || s[k]=='}' || s[k]==',' || s[k]==';')) {
+            break;
+        }
+        depth += open - (close && depth);
+    }
+    ErWord r = {span(s.data+i, s.data+k), k, 0};
+    r.key = equalfold(r.s, "PK") || equalfold(r.s, "FK") || equalfold(r.s, "UK");
+    return r;
+}
+
+// Whether a word begins what SQL says of a column after its name.
+static b32 ersql(Str w)
+{
+    static Str const words[] = {
+        "NOT", "NULL", "UNIQUE", "DEFAULT", "PRIMARY", "REFERENCES", "CHECK", "AUTO_INCREMENT",
+        "AUTOINCREMENT", "FOREIGN", "NN",
+    };
+    i32 k = 0;
+    for (; k<countof(words) && !equalfold(words[k], w); k++) {}
+    return k < countof(words);
+}
+
+static b32 erkey(Str s, iz i)  // whether one is there: PK, FK or UK
+{
+    u8  c    = i+1<s.len ? lowercase(s[i]) : ' ';
+    u8  next = i+2<s.len ? s[i+2] : ' ';
+    return cpin("pfu", c) && lowercase(s[i+1])=='k' && !alnum(next) && next!='_';
+}
+
+// The attributes in an entity's { }, from the cursor on: type name, then
+// maybe keys, a "comment", or NOT NULL and its like, which is one too. Two
+// words are one, so four are two attributes, but a type may be of several:
+// double precision x.
+static void erbody(FlowParse *p, FlowNode *n)
+{
+    Str s    = p->s;
+    iz  open = p->i - 1;
+    Str rest = cuthead(s, p->i);
+    iz  shut = find(rest, "}");
+    b32 one  = shut>=0 && find(takehead(rest, shut), "\n")<0;  // all on this line
+    while (!p->why->set) {
+        p->i = flowskip(s, p->i, 1);
+        if (p->i >= s.len) {
+            flowfail(p, open, "no } for its {");
+            return;
+        } else if (s[p->i] == '}') {
+            p->i++;
+            return;
+        } else if (s[p->i]==',' || s[p->i]==';') {
+            p->i++;
+            continue;
+        }
+        iz     beg    = p->i;
+        i32    words  = 0;
+        ErWord name   = {};
+        ErWord second = {};
+        iz     type   = beg;  // where that ends, before the name
+        iz     first  = beg;  //   and before the second word
+        for (iz k = beg; words < (one ? 2 : 8);) {  // as many as a type has, and an even number
+            ErWord w = erword(s, k);
+            if (w.end==k || (w.key && words) || (words>1 && ersql(w.s))) {
+                break;
+            }
+            type   = words ? name.end : beg;
+            name   = w;
+            second = ++words==2 ? w : second;
+            first  = words==2 ? type : first;
+            k      = flowskip(s, w.end, 0);
+        }
+        if (!words) {
+            flowfail(p, beg, "can't read ", flowrest(s, beg));
+            return;
+        } else if (words>2 && words%2==0) {
+            name = second;
+            type = first;
+        }
+        if (startswith(name.s, "{")) {  // likewise
+            flowfail(p, open, "no } for its {");
+            return;
+        }
+        p->i = name.end;
+        BoxRow r    = {};
+        Str    keys = {};
+        Str    said = {};
+        for (i32 i = 0; i < ER_MORE; i++) {
+            iz k = flowskip(s, p->i, 0);
+            b32 comma = k<s.len && s[k]==',';
+            iz  next  = comma ? flowskip(s, k+1, 0) : k;
+            ErWord w  = erword(s, next);
+            Str text  = {};
+            if (w.key) {
+                keys = keys.len ? flowjoin(p, flowjoin(p, keys, ", "), w.s) : w.s;
+                p->i = w.end;
+                continue;
+            } else if (!comma && k<s.len && s[k]=='"') {
+                iz end = k + 1;
+                for (; end<s.len && s[end]!='"' && s[end]!='\n'; end++) {}
+                text = span(s.data+k+1, s.data+end);
+                p->i = end + (end<s.len && s[end]=='"');
+            } else if (!comma && ersql(w.s)) {
+                iz  end = k;
+                b32 in  = 0;  // in single quotes: DEFAULT '{}'
+                for (; end<s.len && s[end]!='\n' && s[end]!='"' && (in || s[end]!='}'); end++) {
+                    in ^= s[end] == '\'';
+                    if (!in && whitespace(s[end]) && erkey(s, end+1)) {
+                        break;
+                    }
+                }
+                text = trim(span(s.data+k, s.data+end));
+                text = endswith(text, ",") || endswith(text, ";") ? cuttail(text, 1) : text;
+                p->i = end;
+            } else {
+                break;
+            }
+            said = said.len && text.len ? flowjoin(p, flowjoin(p, said, ", "), text) : text.len ? text : said;
+        }
+        r.cell[0] = classtypes(flowlabel(p, name.s));
+        r.cell[1] = classtypes(flowlabel(p, span(s.data+beg, s.data+type)));
+        r.cell[2] = flowlabel(p, keys);
+        r.cell[3] = said.len ? flowlabel(p, said) : Str{};
+        flowrow(p, n, r, 0);
+    }
+}
+
+// An entity, maybe with { attributes }, or a relation of two : its role.
+static void erline(FlowParse *p)
+{
+    Str       s  = p->s;
+    iz        at = p->i;
+    FlowNode *a  = ernode(p);
+    if (!a) {
+        return;
+    }
+    iz           k = flowskip(s, p->i, 0);
+    iz           e = flowskip(s, p->i, 1);
+    FlowRelation r = errelation(p, k);
+    if (r.end) {
+        p->i = flowskip(s, r.end, 0);
+        if (flowover(s, p->i)) {
+            flowfail(p, k, "no entity after the relation");
+            return;
+        }
+        FlowNode *b = ernode(p);
+        if (!b) {
+            return;
+        }
+        k = flowskip(s, p->i, 0);
+        if (k<s.len && s[k]==':') {
+            p->i      = flowtail(p, k+1);
+            r.b.label = flowmarked(p, span(s.data+k+1, s.data+p->i));
+            k         = p->i;
+        }
+        flowaddlink(p, at, r.b, (i32)(a - p->nodes), (i32)(b - p->nodes));
+    } else if (e<s.len && s[e]=='{') {
+        p->i = e + 1;
+        erbody(p, a);
+        return;
+    }
+    if (!flowover(s, k)) {
+        flowfail(p, k, "can't read ", flowrest(s, k));
+    }
+}
+
+
+// Any statement
+
+// Whether a link or a relation is after the name at i that begins with a
+// keyword, or is one, up to rest. A state's name may have more words, which
+// a text may follow too. After title only signs begin a relation: One to
+// Many is a title.
+static b32 flowlinked(FlowParse *p, i32 word, iz i, iz rest)
+{
+    Str s = p->s;
+    if (p->kind == BXK_STATE) {
+        FlowId id   = stateid(s, i);
+        iz     k    = flowskip(s, id.end, 0);
+        b32    said = id.several && (word==FLW_STATE || word==FLW_NOTHING);
+        return flowarrow(s, k).end || (said && k<s.len && s[k]==':');
+    }
+    u8  c    = rest<s.len ? lowercase(s[rest]) : ' ';
+    u8  next = rest+1<s.len ? s[rest+1] : ' ';
+    b32 sign = cpin("|{}<>*\"-.", c) || (c=='o' && cpin("|{}-.", next));
+    if (word==FLW_TITLE && !sign) {
+        return 0;
+    }
+    return p->kind==BXK_CLASS ? classjoins(s, rest) : errelation(p, rest).end>0;
+}
+
 static void flowstatement(FlowParse *p)
 {
     Str     s   = p->s;
-    FlowKey key = flowkey(s, p->i);
-    iz      end = key.rest;
-    for (; !flowover(s, end); end++) {}
+    FlowKey key = flowkey(p, p->i);
+    i32     w   = key.word;
+    b32     all = w==FLW_END || w==FLW_DIR || w==FLW_CLASS || w==FLW_NOTHING;
+    iz      end = key.rest;  // the statement's, but the others find their own
+    for (; all && !flowover(s, end); end++) {}
     Str rest = trim(span(s.data+key.rest, s.data+end));
     p->i = key.word ? key.rest : p->i;
     switch (key.word) {
     case FLW_NONE:
-        flowchain(p);
+        if (s[p->i]=='}' && p->kind!=BXK_FLOW) {
+            flowclose(p);
+            p->i++;
+        } else if (p->kind == BXK_FLOW) {
+            flowchain(p);
+        } else if (p->kind == BXK_CLASS) {
+            classline(p);
+        } else if (p->kind == BXK_ER) {
+            erline(p);
+        } else if (s[p->i] == '#') {  // a comment
+            for (; p->i<s.len && s[p->i]!='\n'; p->i++) {}
+        } else if (startswith(cuthead(s, p->i), "--") && flowover(s, flowskip(s, p->i+2, 0))) {
+            if (p->depth) {
+                statepart(p);
+            }
+            p->i = flowskip(s, p->i+2, 0);
+        } else {
+            statechain(p);
+        }
+        break;
+    case FLW_STATE:
+        statechain(p);
+        break;
+    case FLW_NOTE:
+        flownote(p);
+        break;
+    case FLW_NOTHING:
+        p->i = end;
+        break;
+    case FLW_BOX:
+        classbox(p);
+        break;
+    case FLW_SPACE:
+        classspace(p);
         break;
     case FLW_GROUP:
         flowgroup(p);
         break;
     case FLW_END:
-        if (p->depth) {
-            p->groups[p->stack[--p->depth]].closed = 1;
-        }
+        flowclose(p);
         // Only words after it say nothing: a link is another statement's
         if (find(rest, "--")<0 && find(rest, "==")<0 && find(rest, "-.")<0) {
             p->i = end;
@@ -3263,7 +4588,7 @@ static void flowstatement(FlowParse *p)
     case FLW_CLASS: {
         iz k = rest.len;
         for (; k && !whitespace(rest[k-1]); k--) {}
-        for (Cut c = {{}, takehead(rest, k), 1}; c.ok;) {
+        for (Cut c = {{}, flowunquote(trim(takehead(rest, k))), 1}; c.ok;) {
             c = cut(c.tail, ',');
             Str id = trim(c.head);
             if (id.len) {
@@ -3283,7 +4608,7 @@ static void flowstatement(FlowParse *p)
     case FLW_TITLE:
     case FLW_ACCTITLE:
     case FLW_ACCDESCR: {
-        b32 block = startswith(rest, "{");
+        b32 block = startswith(cuthead(s, key.rest), "{");
         iz  close = block ? find(cuthead(s, key.rest), "}") : -1;
         Str text  = close<0 ? flowrest(s, key.rest) :
                               span(s.data+key.rest+1, s.data+key.rest+close);
@@ -3326,6 +4651,129 @@ static b32 boxinside(BoxNode *nodes, BoxGroup *groups, i32 t, i32 g)
     return k >= 0;
 }
 
+// A table's rows in their order, in perm, with a line over the first of
+// its last ones. Null data without room.
+static BoxRow *flowrows(FlowParse *p, FlowNode *n)
+{
+    BoxRow *r = chartalloc<BoxRow>(p->perm, n->b.nrows);
+    i32     k = 0;
+    for (i32 last = 0; last<2 && r; last++) {
+        i32 beg = k;
+        for (FlowRow *w = n->first; w; w = w->next) {
+            if (!w->last == !last) {
+                r[k]      = w->b;
+                r[k].rule = last && k==beg;
+                k++;
+            }
+        }
+    }
+    return r;
+}
+
+// The accessible name: the title, else the kind, a count and what they
+// are called; then the description.
+static Str flowaxname(FlowParse *p, BoxNode *nodes, i32 nnodes, BoxGroup *groups, i32 ngroups)
+{
+    static struct { i32 kind; Str name; Str one; Str many; } const kinds[] = {
+        {BXK_FLOW,  "Flowchart, ",                   " box: ",    " boxes: "},
+        {BXK_STATE, "State diagram, ",               " state: ",  " states: "},
+        {BXK_CLASS, "Class diagram, ",               " class: ",  " classes: "},
+        {BXK_ER,    "Entity relationship diagram, ", " entity: ", " entities: "},
+    };
+    DgName name = {};
+    nameput(&name, p->acctitle.len ? p->acctitle : p->title);
+    for (i32 k = 0; k<countof(kinds) && !name.len; k++) {
+        if (kinds[k].kind == p->kind) {
+            i32 n = 0;
+            for (i32 count = 1; count >= 0; count--) {  // first how many, then which
+                for (i32 i = 0; i < nnodes+ngroups; i++) {
+                    Str label = i<nnodes ? nodes[i].label : groups[i-nnodes].label;
+                    b32 other = p->kind==BXK_FLOW ? i>=nnodes :
+                                !label.len || (i<nnodes ? nodes[i].shape==BXS_NOTE : p->kind!=BXK_STATE);
+                    if (!other && !count) {
+                        nameput(&name, n ? Str(", ") : Str(""));
+                        nameput(&name, label);
+                    }
+                    n += !other;
+                }
+                if (count && n) {
+                    namecount(&name, kinds[k].name, n, kinds[k].one, kinds[k].many);
+                    n = 0;
+                } else if (count) {  // only a start and an end
+                    nameput(&name, cuttail(kinds[k].name, 2));
+                }
+            }
+        }
+    }
+    return namekeep(p->perm, &name, p->accdescr);
+}
+
+// Settles the composite states: each is where the state of its name is, if
+// not in itself, and has that one's text as its title. It runs down the
+// page unless it says otherwise, a part as what it is of; and one with
+// nothing in the others isn't one.
+static void statefinish(FlowParse *p)
+{
+    FlowGroup *g    = p->groups;
+    b32       *some = chartalloc<b32>(p->scratch, p->ngroups);  // is in each
+    if (!some) {
+        flowlarge(p);
+        return;
+    }
+    for (i32 i = 0; i < p->ngroups; i++) {
+        BoxGroup *b = &g[i].b;
+        if (g[i].part) {
+            b->dir = b->dir==GD_SAME ? g[b->parent].b.dir : b->dir;
+            continue;
+        }
+        b->dir = b->dir==GD_SAME ? (i32)GD_TB : b->dir;
+        if (!g[i].name->node) {  // it is in the one of its name
+            b->label = flowlabel(p, g[i].name->id);
+            continue;
+        }
+        FlowNode *n = p->nodes + g[i].name->node-1;
+        i32       k = n->b.group;
+        for (; k>=0 && k!=i; k = g[k].b.parent) {}
+        b->parent = k<0 ? n->b.group : b->parent;
+        b->label  = n->said && !n->name->own ? n->b.label : flowlabel(p, n->name->id);
+        if (n->first && !n->name->own) {  // more lines, each of which takes room
+            i32 lines = 1;
+            for (FlowRow *w = n->first; w && lines<DG_LINEMAX; w = w->next, lines++) {
+                b->label = flowjoin(p, flowjoin(p, b->label, "\n"), w->b.cell[0]);
+            }
+            b->label    = flowkeep(p, b->label);
+            p->textlen += lines;
+        }
+    }
+
+    for (i32 i = 0; i < p->nnodes; i++) {
+        FlowNode *n = p->nodes + i;
+        if (n->b.group>=0 && (!n->name->group || n->name->own)) {
+            some[n->b.group] = 1;
+        }
+    }
+    for (i32 i = 0; i < p->ngroups; i++) {
+        if (g[i].b.parent>=0 && !g[i].part) {
+            some[g[i].b.parent] = 1;
+        }
+    }
+    for (i32 i = 0; i < p->ngroups; i++) {
+        i32 in   = g[i].b.parent;
+        b32 lone = g[i].part && some[i];
+        for (i32 k = 0; k < p->ngroups; k++) {
+            lone &= k==i || !g[k].part || g[k].b.parent!=in || !some[k];
+        }
+        for (i32 k = 0; k<p->nnodes && lone; k++) {
+            i32 *at = &p->nodes[k].b.group;
+            *at = *at==i ? in : *at;
+        }
+        for (i32 k = 0; k<p->ngroups && lone; k++) {
+            i32 *at = &g[k].b.parent;
+            *at = *at==i ? in : *at;
+        }
+    }
+}
+
 // The diagram of all that was read, null with why set if there is none.
 static Diagram *flowfinish(FlowParse *p)
 {
@@ -3346,10 +4794,12 @@ static Diagram *flowfinish(FlowParse *p)
 
     // An id that names both is the group, but for a box in that very group.
     // A group that stands by itself in another is in that.
-    for (i32 i = 0; i < m; i++) {
-        FlowName *name = g[i].name;
-        i32       in   = name->own ? -1 : name->listed-1;
-        i32       k    = in;
+    if (p->kind == BXK_STATE) {
+        statefinish(p);
+    }
+    for (i32 i = 0; i<m && p->kind==BXK_FLOW; i++) {
+        i32 in = g[i].name->own ? -1 : g[i].name->listed-1;
+        i32 k  = in;
         for (; k>=0 && k!=i; k = g[k].b.parent) {}
         g[i].b.parent = g[i].b.parent<0 && k<0 ? in : g[i].b.parent;
     }
@@ -3360,14 +4810,16 @@ static Diagram *flowfinish(FlowParse *p)
             full[in] = 1;
         }
     }
-    for (i32 i = 0; i < m; i++) {
-        if (g[i].b.parent >= 0) {
-            full[g[i].b.parent] = 1;
+    for (i32 part = 0; part < 2; part++) {  // a part only if it is
+        for (i32 i = 0; i < m; i++) {
+            if (g[i].b.parent>=0 && !g[i].part==!part && (!part || full[i])) {
+                full[g[i].b.parent] = 1;
+            }
         }
     }
 
     // So is one first named in a link there, if nothing else is in that
-    for (i32 i = 0; i < m; i++) {
+    for (i32 i = 0; i<m && p->kind==BXK_FLOW; i++) {
         i32 at = g[i].name->node;
         i32 in = at ? p->nodes[at-1].b.group : -1;
         i32 k  = in;
@@ -3390,6 +4842,7 @@ static Diagram *flowfinish(FlowParse *p)
                 grps[ngrps]        = g[i].b;
                 grps[ngrps].parent = in<0 ? -1 : group[in]-1;
                 grps[ngrps].look   = flowlook(g[i].name, {});
+                grps[ngrps].look.dashed |= g[i].part;
                 group[i] = ++ngrps;
                 more     = 1;
             }
@@ -3400,15 +4853,30 @@ static Diagram *flowfinish(FlowParse *p)
         if (!b->name->group || b->name->own) {
             i32 in = b->b.group;
             nodes[nnodes]       = b->b;
-            nodes[nnodes].label = b->said ? b->b.label : flowlabel(p, b->name->id);
+            nodes[nnodes].label = b->said || b->b.label.len ? b->b.label : flowlabel(p, b->name->id);
             nodes[nnodes].group = in<0 ? -1 : group[in]-1;
             nodes[nnodes].look  = flowlook(b->name, all);
+            nodes[nnodes].above = b->nabove ? flowkeep(p, b->b.above) : Str{};
+            if (b->b.shape==BXS_ROUND && b->b.nrows) {  // a state's further lines
+                nodes[nnodes].shape = BXS_TABLE;
+                nodes[nnodes].round = 1;
+            } else if (b->b.shape != BXS_TABLE) {
+                nodes[nnodes].nrows = 0;
+            }
+            if (nodes[nnodes].nrows) {
+                nodes[nnodes].rows = flowrows(p, b);
+                if (!nodes[nnodes].rows) {
+                    flowlarge(p);
+                    return 0;
+                }
+            }
             place[i] = nnodes++;
         }
     }
     for (i32 i = 0; i < m; i++) {
         i32 in = g[i].b.parent;
-        if (!full[i]) {
+        if (!full[i] && !g[i].part) {
+            nodes[nnodes].shape = p->kind==BXK_STATE ? BXS_ROUND : BXS_RECT;
             nodes[nnodes].label = g[i].b.label;
             nodes[nnodes].group = in<0 ? -1 : group[in]-1;
             nodes[nnodes].look  = flowlook(g[i].name, all);
@@ -3430,6 +4898,9 @@ static Diagram *flowfinish(FlowParse *p)
             flowfail(p, p->linkat[i], "a link from a group to what is in it");
         }
     }
+    for (i32 i = 0; i < p->nnotes; i++) {
+        p->notes[i].on = place[p->notes[i].on];
+    }
     // Text that many links share may be too much. Any other counts twice at
     // most, so never is.
     if (nnodes>DG_BOXMAX || p->textlen>2*DG_SRCMAX) {
@@ -3448,30 +4919,25 @@ static Diagram *flowfinish(FlowParse *p)
         d->ngroups = ngrps;
         d->links   = dgkeep(p->perm, p->links, p->nlinks);
         d->nlinks  = p->nlinks;
+        d->notes   = dgkeep(p->perm, p->notes, p->nnotes);
+        d->nnotes  = p->nnotes;
         d->textlen = p->textlen;
-        DgName name = {};
-        nameput(&name, p->acctitle.len ? p->acctitle : p->title);
-        if (!name.len) {
-            namecount(&name, "Flowchart, ", nnodes, " box: ", " boxes: ");
-            for (i32 i = 0; i < nnodes; i++) {
-                nameput(&name, i ? Str(", ") : Str(""));
-                nameput(&name, nodes[i].label);
-            }
-        }
-        d->name = namekeep(p->perm, &name, p->accdescr);
+        d->name    = flowaxname(p, nodes, nnodes, grps, ngrps);
     }
-    if (!d || !d->nodes || !d->groups || !d->links || !d->name.data) {
+    if (!d || !d->nodes || !d->groups || !d->links || !d->notes || !d->name.data) {
         flowlarge(p);
         return 0;
     }
     return d;
 }
 
-// The flowchart that follows in x after the first word of its first line,
-// up to rest of it; null with why set.
-static Diagram *flowparse(Arena *perm, Arena scratch, DgScan *x, Str rest, Str title, ChartWhy *why)
+// The diagram of that kind (BXK_*) that follows in x after the first word
+// of its first line, up to rest of it; null with why set.
+static Diagram *flowparse(Arena *perm, Arena scratch, DgScan *x, Str rest, Str title, i32 kind,
+                          ChartWhy *why)
 {
     FlowParse p = {};
+    p.kind    = kind;
     p.perm    = perm;
     p.scratch = &scratch;
     p.why     = why;
@@ -3485,7 +4951,8 @@ static Diagram *flowparse(Arena *perm, Arena scratch, DgScan *x, Str rest, Str t
     p.stack   = chartalloc<i32>(&scratch, DG_GRPMAX);
     p.ends[0] = chartalloc<i32>(&scratch, DG_BOXMAX);
     p.ends[1] = chartalloc<i32>(&scratch, DG_BOXMAX);
-    if (!p.nodes || !p.groups || !p.links || !p.linkat || !p.stack || !p.ends[0] || !p.ends[1]) {
+    p.notes   = chartalloc<BoxNote>(&scratch, DG_BOXMAX);
+    if (!p.nodes || !p.groups || !p.links || !p.linkat || !p.stack || !p.ends[0] || !p.ends[1] || !p.notes) {
         flowlarge(&p);
         return 0;
     }
@@ -3524,10 +4991,9 @@ static Diagram *flowparse(Arena *perm, Arena scratch, DgScan *x, Str rest, Str t
 // Mermaid's kinds the first ones here are planned.
 static void dgotherkind(ChartWhy *why, Str word)
 {
-    enum : i32 { PLANNED = 8 };
+    enum : i32 { PLANNED = 3 };
     static Str const kinds[] = {
-        "stateDiagram", "stateDiagram-v2", "classDiagram",
-        "classDiagram-v2", "erDiagram", "pie", "gantt", "mindmap",
+        "pie", "gantt", "mindmap",
         "gitGraph", "journey", "timeline",
         "quadrantChart", "requirementDiagram", "requirement", "C4Context",
         "C4Container", "C4Component", "C4Dynamic", "C4Deployment",
@@ -3564,6 +5030,11 @@ static void dgblanks(Str s)
 // with why it isn't drawn here in *why, perm then as it was but for that.
 static Diagram *diagramparse(Arena *perm, Arena scratch, Str src, Str *why)
 {
+    static struct { Str name; i32 kind; } const boxes[] = {
+        {"graph",        BXK_FLOW},  {"flowchart",       BXK_FLOW}, {"flowchart-elk",   BXK_FLOW},
+        {"stateDiagram", BXK_STATE}, {"stateDiagram-v2", BXK_STATE},
+        {"classDiagram", BXK_CLASS}, {"classDiagram-v2", BXK_CLASS}, {"erDiagram",       BXK_ER},
+    };
     byte    *save = perm->beg;
     ChartWhy w    = {};
     Diagram *r    = 0;
@@ -3584,13 +5055,16 @@ static Diagram *diagramparse(Arena *perm, Arena scratch, Str src, Str *why)
         DgLine l     = dgline(&x);
         Str    word  = dgword(l.s);
         Str    rest  = trimleft(cuthead(l.s, word.len));
+        i32    kind  = 0;
+        for (i32 k = 0; k < countof(boxes); k++) {
+            kind = equalfold(word, boxes[k].name) ? boxes[k].kind : kind;
+        }
         if (!l.ok) {
             whyset(&w, "nothing to draw");
         } else if (equalfold(word, "sequenceDiagram")) {
             r = seqparse(perm, scratch, &x, rest, title, &w);
-        } else if (equalfold(word, "graph") || equalfold(word, "flowchart") ||
-                   equalfold(word, "flowchart-elk")) {
-            r = flowparse(perm, scratch, &x, rest, title, &w);
+        } else if (kind) {
+            r = flowparse(perm, scratch, &x, rest, title, kind, &w);
         } else {
             dgotherkind(&w, word.len ? word : l.s);
         }
@@ -3790,11 +5264,12 @@ static i32 dgcount(DgFont *f, i32 font, Str s, f32 width)  // lines it takes
 }
 
 // About the least width at which s takes no more lines than at width, nor
-// has another word broken: so its lines are more nearly of a length.
+// has another word broken, or one elsewhere: so its lines are more nearly
+// of a length.
 static f32 dgeven(DgFont *f, i32 font, Str s, f32 width)
 {
     i32 n  = dgcount(f, font, s, width);
-    f32 lo = n>1 ? dgwidest(f, font, s, width, 2) : width;
+    f32 lo = n>1 ? dgmax(dgwidest(f, font, s, width, 1), dgwidest(f, font, s, width, 2)) : width;
     while (width-lo > 2*f->u) {
         f32 mid = (lo + width)/2;
         if (dgcount(f, font, s, mid) > n) {
@@ -4366,6 +5841,14 @@ static f32 const BX_SIDE  = 7;    // a framed box's second lines, a flag's notch
 static f32 const BX_LID   = 6;    // half as high as a cylinder's end is
 static f32 const BX_HEAD  = 8;    // an arrowhead, as long as it is wide
 static f32 const BX_LABEL = 160;  // the widest a link's label may be
+static f32 const BX_TAIL  = 90;   // and a text at its end
+static f32 const BX_CELLX = 10;   // from a table's side to its text
+static f32 const BX_CELLY = 4;    // above and below a table's sections
+static f32 const BX_CELLGAP = 12; // between its columns
+static f32 const BX_HANG  = 10;   // how far in a row's later lines are
+static f32 const BX_NOTEX = 8;    // from a note's side to its text
+static f32 const BX_NOTEY = 5;
+static f32 const BX_NOTES = 8;    // between those beside the same box
 enum : i32 {          // units, too
     BX_DOT   = 16,
     BX_BARW  = 60,
@@ -4386,12 +5869,29 @@ struct BoxFit {       // how to lay a diagram out
     i32 maxw;         // Graph's
 };
 
+struct BoxTable {     // where a table's text is, in units from its corner
+    DgLines *cells;   // BX_CELLS a row, in pixels
+    f32     *y;       // each row's top
+    f32      x[BX_CELLS];
+    f32      head;    // how high what is above the rows is
+    f32      w, h;
+};
+
 struct BoxLayout {
     Graph    g;       // in units
     DgLines *nodes;   // each one's text, in pixels
+    DgLines *above;
+    BoxTable *tables;
     DgLines *links;
+    DgLines *tails;   // the texts at their ends, two of each
+    ChartPt *tailat;  // their middles, in units
     DgLines *groups;
-    DgBox   *covers;  // the titles' places, for links to stop at, and one more
+    DgLines *notes;
+    DgBox   *noteat;  // in units
+    b32     *flows;   // links run across the page: in all, then in each group
+    DgBox   *covers;  // groups' titles, that links stop at, in units
+    i32      ncovers;
+    DgBox   *near;    // for those of one link, and its label
     BoxFit   fit;
     f32      x0, y0, x1, y1;  // all of it, with links' heads
     b32      any;     // it is as it is with room to spare
@@ -4403,11 +5903,16 @@ struct BoxLayout {
 // text.
 static iz boxlayoutroom(Diagram *d)
 {
-    iz texts = d->nnodes + d->nlinks + d->ngroups + 1;
-    return (2*d->textlen + 16*texts)*(iz)sizeof(Str) + texts*(iz)sizeof(DgLines) +
-           d->nnodes*(iz)(sizeof(GraphNode) + (BX_ROUND + 4)*sizeof(ChartPt)) +
-           d->nlinks*(iz)sizeof(GraphLink) +
-           d->ngroups*(iz)(sizeof(GraphGroup) + sizeof(DgBox) + sizeof(b32)) + 1024;
+    iz rows = 0;
+    for (i32 i = 0; i < d->nnodes; i++) {
+        rows += d->nodes[i].nrows + 1;
+    }
+    iz texts = 2*(iz)d->nnodes + 3*(iz)d->nlinks + d->ngroups + d->nnotes + BX_CELLS*rows + 1;
+    return (2*d->textlen + 16*texts)*(iz)sizeof(Str) + texts*(iz)sizeof(DgLines) + rows*(iz)sizeof(f32) +
+           d->nnodes*(iz)(sizeof(GraphNode) + sizeof(BoxTable) + (BX_ROUND + 4)*sizeof(ChartPt) + sizeof(i32)) +
+           d->nlinks*(iz)(sizeof(GraphLink) + 2*sizeof(ChartPt) + 5*sizeof(DgBox) + sizeof(b32)) +
+           d->ngroups*(iz)(sizeof(GraphGroup) + 2*sizeof(DgBox) + 2*sizeof(b32)) +
+           d->nnotes*(iz)sizeof(DgBox) + 2048;
 }
 
 static i32 boxunits(f32 px, f32 u)  // rounded up, to an even number
@@ -4467,8 +5972,109 @@ static BoxSize boxsize(DgFont *f, i32 shape, DgLines *t)
     case BXS_FLAG:
         w += 2*BX_SIDE*u;
         break;
+    case BXS_NOTE:
+        return {boxunits(t->w + 2*BX_NOTEX*u, u), boxunits(t->h + 2*BX_NOTEY*u, u)};
     }
     return {boxunits(dgmax(w, BX_MINW*u), u), boxunits(dgmax(h, BX_MINH*u), u)};
+}
+
+// Where the text of a table's rows goes: as wide as its columns ask for,
+// but for the first where it is the only one, and the last, which wrap.
+static BoxTable boxrows(Arena *a, DgFont *f, BoxNode *b, f32 wrap)
+{
+    BoxTable r    = {};
+    f32      u    = f->u;
+    f32      line = dglineh(f->m, CHART_SMALL)/u;
+    f32      w[BX_CELLS] = {};
+    b32      one  = 1;
+    r.cells = alloc<DgLines>(a, BX_CELLS*(iz)b->nrows);
+    r.y     = alloc<f32>(a, b->nrows);
+    for (i32 i = 0; i < b->nrows; i++) {
+        for (i32 k = 1; k < BX_CELLS; k++) {
+            one &= !b->rows[i].cell[k].len;
+        }
+    }
+    for (i32 i = 0; i < b->nrows; i++) {
+        BoxRow *row = b->rows + i;
+        i32     n   = 1;
+        for (i32 k = 0; k < BX_CELLS; k++) {
+            f32      max = one ? wrap - BX_HANG*u : k==BX_CELLS-1 ? wrap/2 - BX_HANG*u : f->word;
+            DgLines *t   = r.cells + BX_CELLS*i + k;
+            *t   = dgwrap(a, f, row->cell[k], row->slant ? CHART_SLANT : CHART_SMALL, max);
+            n    = grmax(n, t->n);
+            w[k] = dgmax(w[k], t->w/u + (t->n>1 ? BX_HANG : 0));
+        }
+        b32 rule = !i || row->rule;
+        r.h   += rule ? (i ? 2*BX_CELLY : BX_CELLY) : 0;
+        r.y[i] = r.h;
+        r.h   += (f32)n*line;
+    }
+    r.h += b->nrows ? BX_CELLY : 0;
+    r.w  = BX_CELLX;
+    for (i32 k = 0; k < BX_CELLS; k++) {
+        r.x[k] = r.w;
+        r.w   += w[k]>0 ? w[k] + BX_CELLGAP : 0;
+    }
+    r.w += b->nrows ? BX_CELLX - BX_CELLGAP : 0;
+    return r;
+}
+
+// Those rows under a name, with above over that.
+static BoxTable boxhead(BoxTable r, i32 nrows, DgLines *name, DgLines *above, f32 u)
+{
+    r.head = (name->h + above->h)/u + 2*BX_CELLY;
+    r.h   += r.head;
+    r.w    = dgmax(r.w, dgmax(name->w, above->w)/u + BX_PADX);
+    for (i32 i = 0; i < nrows; i++) {
+        r.y[i] += r.head;
+    }
+    return r;
+}
+
+struct BoxMark {  // what is drawn at a link's end
+    f32 len;      // how far along it
+    f32 half;     // and to each side
+};
+static BoxMark const boxmarks[BXH_KINDS] = {
+    {0, 0},    // BXH_NONE
+    {8, 4},    // BXH_ARROW
+    {8, 4},    // BXH_CROSS
+    {8, 4},    // BXH_CIRCLE
+    {9, 5},    // BXH_OPEN
+    {12, 7},   // BXH_TRIANGLE
+    {16, 5},   // BXH_DIAMOND
+    {9, 4.5f}, // BXH_BALL
+    {16, 5},   // BXH_FULL
+    {9, 6},    // BXH_ONE
+    {17, 6},   // BXH_MAYBE
+    {14, 6},   // BXH_SOME
+    {19, 6},   // BXH_ANY
+    {11, 6},   // BXH_MANY
+};
+
+struct BoxEnd {  // the room that a link's end asks for, as graph.cpp has it
+    i32 room;
+    i32 wide;
+    i32 more;
+    b32 lead;
+};
+
+// That of a mark and a text beside it, where the link runs across the page
+// or down it.
+static BoxEnd boxend(i32 head, DgLines *t, b32 across, f32 u)
+{
+    BoxEnd r = {};
+    r.lead = head>BXH_CIRCLE || t->n;  // what isn't plain stands upright
+    r.room = !head ? 0 : (i32)boxmarks[head].len + (r.lead ? 0 : BX_ROOM - (i32)BX_HEAD);
+    r.wide = !head ? 0 : (i32)(2*boxmarks[head].half) + BX_WIDE - (i32)BX_HEAD;
+    if (t->n) {
+        i32 w = boxunits(t->w, u);
+        i32 h = boxunits(t->h, u);
+        r.room = grmax(r.room, (across ? w : h) + 6);
+        r.wide = grmax(r.wide, 6);
+        r.more = (across ? h : w) + 4;
+    }
+    return r;
 }
 
 struct BoxPts {
@@ -4497,7 +6103,7 @@ static BoxPts boxoutline(Arena *a, i32 shape, f32 w, f32 h)
     f32    y = h/2;
     f32    s = dgmin(2*BX_SIDE, x);
     if (shape==BXS_RECT || shape==BXS_ROUND || shape==BXS_FRAMED || shape==BXS_BARE ||
-            shape==BXS_BAR) {
+            shape==BXS_BAR || shape==BXS_TABLE || shape==BXS_NOTE) {
         return r;
     }
     r.p = alloc<ChartPt>(a, BX_ROUND + 4);
@@ -4572,15 +6178,16 @@ static b32 *boxflows(Arena *a, Diagram *d, b32 turned)
     return r;
 }
 
-// Makes a box with n links on a side longer there if they are many, so that
-// their heads are apart. A bar lies across them anyway, and a dot stays one.
-static BoxSize boxgrow(i32 shape, i32 n, b32 flat, BoxSize s)
+// Makes a box longer where links come to it, so that what is at their ends
+// is apart, room wide in all: on its left or right if flat, or else on top
+// or below. A bar lies across them anyway, and a dot stays one.
+static BoxSize boxgrow(i32 shape, i32 room, b32 flat, BoxSize s)
 {
-    enum : i32 { FEW = 3 };  // any box has room for so many
+    enum : i32 { FEW = 3*BX_WIDE };  // any box has as much
     b32 bar   = shape == BXS_BAR;
     b32 round = shape==BXS_CIRCLE || shape==BXS_RING;
-    i32 side  = BX_WIDE*(n - 1) + 2*GR_CORNER;  // for DG_LINKMAX less than GR_SIZEMAX
-    if (n>FEW && shape!=BXS_DOT && shape!=BXS_STOP) {
+    i32 side  = grmin(room - BX_WIDE + 2*GR_CORNER, GR_SIZEMAX);
+    if (room>FEW && shape!=BXS_DOT && shape!=BXS_STOP) {
         s.w = bar || round || !flat ? grmax(s.w, side) : s.w;
         s.h = !bar && (round || flat) ? grmax(s.h, side) : s.h;
     }
@@ -4627,11 +6234,11 @@ struct BoxTip {   // where a link's head is
     ChartPt v;    // the way it points, one long
 };
 
-// At a link's start or its end.
-static BoxTip boxtip(GraphLink *l, b32 start)
+// At a link's start or its end, its head size long.
+static BoxTip boxtip(GraphLink *l, b32 start, f32 size)
 {
     f32     len = boxlength(l);
-    f32     far = dgmin(BX_HEAD, len);
+    f32     far = dgmin(size, len);
     ChartPt p   = start ? l->pts[0] : l->pts[l->npts-1];
     ChartPt b   = boxspot(l, start ? far : len - far).p;
     f32     d   = dgmax(boxapart(b, p), 1e-3f);
@@ -4642,6 +6249,83 @@ static f32 boxtitlewidth(BoxLayout *l, i32 group)  // that it has room for
 {
     GraphGroup *g = l->g.groups + group;
     return (f32)(g->x1 - g->x0 - 2*(GR_PAD + GR_TITLEPAD));
+}
+
+struct BoxGap { f32 t0, t1; };  // of a line, from 0 to 1
+
+// The next part after t of the line from p to q that one of n boxes
+// covers. From 1 on if none does.
+static BoxGap boxgap(DgBox *b, i32 n, ChartPt p, ChartPt q, f32 t)
+{
+    BoxGap r = {1, 1};
+    for (i32 i = 0; i < n; i++) {
+        f32 at[]  = {p.x, p.y};
+        f32 way[] = {q.x - p.x, q.y - p.y};
+        f32 lo[]  = {b[i].x0, b[i].y0};
+        f32 hi[]  = {b[i].x1, b[i].y1};
+        f32 t0    = t;
+        f32 t1    = 1;
+        for (i32 k = 0; k < 2; k++) {
+            b32 along = way[k]>-1e-6f && way[k]<1e-6f;
+            f32 in    = along ? (at[k]>lo[k] && at[k]<hi[k] ? 0.f : 2.f) : (lo[k] - at[k])/way[k];
+            f32 out   = along ? 2.f : (hi[k] - at[k])/way[k];
+            t0 = dgmax(t0, dgmin(in, out));
+            t1 = dgmin(t1, dgmax(in, out));
+        }
+        if (t0<t1 && t0<r.t0) {
+            r = {t0, t1};
+        }
+    }
+    return r;
+}
+
+static b32 boxmeet(DgBox a, DgBox b)
+{
+    return a.x0<b.x1 && b.x0<a.x1 && a.y0<b.y1 && b.y0<a.y1;
+}
+
+// All that a link goes over.
+static DgBox boxreach(GraphLink *l)
+{
+    DgBox r = {1e9f, 1e9f, -1e9f, -1e9f, 0};
+    for (i32 i = 0; i < l->npts; i++) {
+        r.x0 = dgmin(r.x0, l->pts[i].x);
+        r.y0 = dgmin(r.y0, l->pts[i].y);
+        r.x1 = dgmax(r.x1, l->pts[i].x);
+        r.y1 = dgmax(r.y1, l->pts[i].y);
+    }
+    return {r.x0 - 1, r.y0 - 1, r.x1 + 1, r.y1 + 1, 0};
+}
+
+static DgBox boxplace(Graph *g, i32 thing)  // of a box, or of a ~group
+{
+    if (thing < 0) {
+        GraphGroup *p = g->groups + ~thing;
+        return {(f32)p->x0, (f32)p->y0, (f32)p->x1, (f32)p->y1, 0};
+    }
+    GraphNode *n = g->nodes + thing;
+    f32        w = (f32)n->w/2;
+    f32        h = (f32)n->h/2;
+    return {(f32)n->x - w, (f32)n->y - h, (f32)n->x + w, (f32)n->y + h, 0};
+}
+
+struct BoxAside {     // where a note goes
+    GraphSide *side;
+    b32        after;   // what it is about, across the flow
+    b32        across;  // links run across the page there, notes in a row too
+};
+
+// The side of what a note is about that it is on: the one it is to be on,
+// but not where loops are.
+static BoxAside boxaside(Graph *g, BoxNote *n, b32 *looped, b32 *flows)
+{
+    BoxAside r     = {};
+    i32      thing = n->on<0 ? g->nnodes + ~n->on : n->on;
+    i32      group = n->on<0 ? g->groups[~n->on].parent : g->nodes[n->on].group;
+    r.after  = !n->left && !looped[thing];
+    r.side   = grsides(g, thing) + r.after;
+    r.across = flows[1 + group];
+    return r;
 }
 
 // Everything placed. a has the room (boxlayoutroom) and is where it goes;
@@ -4660,10 +6344,17 @@ static BoxLayout boxlayout(Arena *a, Arena scratch, DgFont *f, Diagram *d, BoxFi
     t.word    = dgmin(f->word, wrap);
     r.fit     = fit;
     r.nodes   = alloc<DgLines>(a, d->nnodes);
+    r.above   = alloc<DgLines>(a, d->nnodes);
+    r.tables  = alloc<BoxTable>(a, d->nnodes);
     r.links   = alloc<DgLines>(a, d->nlinks);
+    r.tails   = alloc<DgLines>(a, 2*(iz)d->nlinks);
+    r.tailat  = alloc<ChartPt>(a, 2*(iz)d->nlinks);
     r.groups  = alloc<DgLines>(a, d->ngroups);
-    r.covers  = alloc<DgBox>(a, d->ngroups+1);
-    b32 *flat = boxflows(a, d, fit.turned);
+    r.notes   = alloc<DgLines>(a, d->nnotes);
+    r.noteat  = alloc<DgBox>(a, d->nnotes);
+    r.covers  = alloc<DgBox>(a, d->ngroups);
+    r.near    = alloc<DgBox>(a, d->ngroups + 1);
+    r.flows   = boxflows(a, d, fit.turned);
     g->dir    = fit.turned ? boxturned(d->dir) : d->dir;
     g->maxw   = fit.maxw;
     g->steps  = BX_STEPS;
@@ -4673,6 +6364,9 @@ static BoxLayout boxlayout(Arena *a, Arena scratch, DgFont *f, Diagram *d, BoxFi
     g->nodes  = alloc<GraphNode>(a, d->nnodes);
     g->links  = alloc<GraphLink>(a, d->nlinks);
     g->groups = alloc<GraphGroup>(a, d->ngroups);
+
+    b32 *flat   = alloc<b32>(a, d->nlinks);
+    b32 *looped = alloc<b32>(a, d->nnodes + d->ngroups);
     for (i32 i = 0; i < d->ngroups; i++) {
         BoxGroup   *b = d->groups + i;
         GraphGroup *n = g->groups + i;
@@ -4687,19 +6381,28 @@ static BoxLayout boxlayout(Arena *a, Arena scratch, DgFont *f, Diagram *d, BoxFi
     for (i32 i = 0; i < d->nlinks; i++) {
         BoxLink   *b    = d->links + i;
         GraphLink *n    = g->links + i;
-        b32        text = b->line!=BXL_HIDDEN && b->label.len;
-        r.links[i] = dgwrap(a, &t, text ? b->label : Str{}, CHART_SMALL, dgmin(BX_LABEL*u, wrap), 1);
+        b32        show = b->line != BXL_HIDDEN;
+        b32        loop = b->from == b->to;
+        flat[i] = r.flows[1 + (b->from<0 ? d->groups[~b->from].parent : d->nodes[b->from].group)];
+        r.links[i] = dgwrap(a, &t, show ? b->label : Str{}, CHART_SMALL, dgmin(BX_LABEL*u, wrap), 1);
         n->from   = b->from;
         n->to     = b->to;
         n->minlen = b->minlen;
-        n->hidden = b->line == BXL_HIDDEN;
+        n->hidden = !show;
         n->labelw = r.links[i].n ? boxunits(r.links[i].w + 8*u, u) : 0;
         n->labelh = r.links[i].n ? boxunits(r.links[i].h + 2*u, u) : 0;
         most      = grmax(most, grmax(n->labelw, n->labelh));
-        n->room0  = b->head0 ? BX_ROOM : 0;
-        n->room1  = b->head1 ? BX_ROOM : 0;
-        n->wide0  = b->head0 ? BX_WIDE : 0;
-        n->wide1  = b->head1 ? BX_WIDE : 0;
+        looped[b->from<0 ? d->nnodes + ~b->from : b->from] |= loop && show;
+        for (i32 k = 0; k<2 && show; k++) {
+            DgLines *tail = r.tails + 2*i + k;
+            *tail = dgwrap(a, &t, k ? b->text1 : b->text0, CHART_SMALL, BX_TAIL*u, 1);
+            BoxEnd e   = boxend(k ? b->head1 : b->head0, tail, flat[i]!=loop, u);
+            (k ? n->room1 : n->room0) = e.room;
+            (k ? n->wide1 : n->wide0) = e.wide;
+            (k ? n->more1 : n->more0) = e.more;
+            (k ? n->lead1 : n->lead0) = e.lead;
+            most = grmax(most, grmax(e.room, e.wide + e.more));
+        }
     }
     for (i32 i = 0; i < d->nnodes; i++) {
         g->nodes[i].group = d->nodes[i].group;
@@ -4709,10 +6412,22 @@ static BoxLayout boxlayout(Arena *a, Arena scratch, DgFont *f, Diagram *d, BoxFi
         BoxNode   *b = d->nodes + i;
         GraphNode *n = g->nodes + i;
         b32     mute = b->shape==BXS_DOT || b->shape==BXS_STOP || b->shape==BXS_BAR;
-        r.nodes[i] = dgwrap(a, &t, mute ? Str{} : b->label, CHART_TEXT, wrap, 1);
-        BoxSize s = boxsize(f, b->shape, r.nodes + i);
+        i32     font = b->shape==BXS_NOTE ? CHART_SMALL : CHART_TEXT;
+        b32     down = !r.flows[1 + b->group];
+        r.nodes[i] = dgwrap(a, &t, mute ? Str{} : b->label, font, wrap, 1);
+        BoxSize s  = boxsize(f, b->shape, r.nodes + i);
+        if (b->shape == BXS_TABLE) {
+            BoxTable *q = r.tables + i;
+            *q = boxrows(a, &t, b, wrap*1.8f);
+            f32 room = dgmax(wrap, (q->w - BX_PADX)*u);  // its name takes what the rows do anyway
+            r.nodes[i] = dgwrap(a, &t, b->label, font, room, 1);
+            r.above[i] = dgwrap(a, &t, b->above, CHART_SMALL, room, 1);
+            *q = boxhead(*q, b->nrows, r.nodes + i, r.above + i, u);
+            s  = {boxunits(q->w*u, u), boxunits(q->h*u, u)};
+        }
         most = grmax(most, grmax(s.w, s.h));
-        s    = boxgrow(b->shape, grmax(n->ends[0], n->ends[1]), flat[1+b->group], s);
+        s = boxgrow(b->shape, grmax(n->ends[0], n->ends[1]), !down, s);
+        (down ? s.h : s.w) = grmax(down ? s.h : s.w, n->loops);
         BoxPts o = boxoutline(a, b->shape, (f32)s.w, (f32)s.h);
         n->w        = s.w;
         n->h        = s.h;
@@ -4720,27 +6435,69 @@ static BoxLayout boxlayout(Arena *a, Arena scratch, DgFont *f, Diagram *d, BoxFi
         n->outline  = o.p;
         n->noutline = o.n;
     }
+
+    // Notes that share a side stand in a row along the links' way, all as
+    // near to what they are about
+    for (i32 i = 0; i < d->nnotes; i++) {
+        BoxNote *b  = d->notes + i;
+        BoxAside in = boxaside(g, b, looped, r.flows);
+        i32      n  = in.across ? in.side->w : in.side->h;  // the row so far
+        r.notes[i] = dgwrap(a, &t, b->label, CHART_SMALL, dgmin(BX_LABEL*u, wrap), 1);
+        BoxSize s = boxsize(f, BXS_NOTE, r.notes + i);
+        n += (n ? (i32)BX_NOTES : 0) + (in.across ? s.w : s.h);
+        in.side->w = in.across ? n : grmax(in.side->w, s.w);
+        in.side->h = in.across ? grmax(in.side->h, s.h) : n;
+        most       = grmax(most, grmax(in.side->w, in.side->h));
+    }
     r.ok = most<GR_SIZEMAX && graphlayout(a, scratch, g);
+    if (!r.ok) {
+        return r;
+    }
+
+    for (i32 i = 0; i < d->nnotes; i++) {
+        BoxAside in = boxaside(g, d->notes + i, looped, r.flows);
+        BoxSize  s  = boxsize(f, BXS_NOTE, r.notes + i);
+        f32      w  = (f32)s.w;
+        f32      h  = (f32)s.h;
+        f32      x  = (f32)in.side->x - (f32)in.side->w/2;
+        f32      y  = (f32)in.side->y - (f32)in.side->h/2;
+        x += in.across || in.after ? 0 : (f32)in.side->w - w;
+        y += in.across && !in.after ? (f32)in.side->h - h : 0;
+        for (i32 k = 0; k < i; k++) {  // past those before it there
+            if (boxaside(g, d->notes + k, looped, r.flows).side == in.side) {
+                x = in.across ? r.noteat[k].x1 + BX_NOTES : x;
+                y = in.across ? y : r.noteat[k].y1 + BX_NOTES;
+            }
+        }
+        r.noteat[i] = {x, y, x + w, y + h, 0};
+    }
     for (i32 i = 0; i < d->ngroups; i++) {
         GraphGroup *n = g->groups + i;
         f32         x = (f32)n->titlex - 2;
         f32         y = (f32)n->titley - 2;
         if (n->titlew) {
-            r.covers[i] = {x, y, x + (f32)n->titlew + 4, y + (f32)n->titleh + 4, 0};
+            r.covers[r.ncovers++] = {x, y, x + (f32)n->titlew + 4, y + (f32)n->titleh + 4, 0};
+        }
+    }
+    for (i32 i = 0; i < 2*d->nlinks; i++) {
+        if (r.tails[i].n && g->links[i/2].npts) {
+            GrRect at = grbeside(g->links + i/2, i&1);
+            r.tailat[i] = {(f32)(at.x0 + at.x1)/2, (f32)(at.y0 + at.y1)/2};
         }
     }
     r.x1 = (f32)g->w;
     r.y1 = (f32)g->h;
-    for (i32 i = 0; i < 2*d->nlinks*r.ok; i++) {
+    for (i32 i = 0; i < 2*d->nlinks; i++) {
         GraphLink *l = g->links + i/2;
         i32        h = i&1 ? d->links[i/2].head1 : d->links[i/2].head0;
         if (h && l->npts>1) {
-            BoxTip t = boxtip(l, !(i&1));
-            for (i32 k = 0; k < 4; k++) {  // the corners of the square it is in
-                f32 back = k&1 ? BX_HEAD + 2 : 0;
-                f32 side = k&2 ? BX_HEAD/2 : -BX_HEAD/2;
-                f32 x    = t.p.x - back*t.v.x - side*t.v.y;
-                f32 y    = t.p.y - back*t.v.y + side*t.v.x;
+            BoxMark m = boxmarks[h];
+            BoxTip  p = boxtip(l, !(i&1), m.len);
+            for (i32 k = 0; k < 4; k++) {  // the corners of what it is in
+                f32 back = k&1 ? m.len + 2 : 0;
+                f32 side = k&2 ? m.half : -m.half;
+                f32 x    = p.p.x - back*p.v.x - side*p.v.y;
+                f32 y    = p.p.y - back*p.v.y + side*p.v.x;
                 r.x0 = dgmin(r.x0, x);
                 r.y0 = dgmin(r.y0, y);
                 r.x1 = dgmax(r.x1, x);
@@ -4831,6 +6588,8 @@ static BoxLayout boxbest(Arena *a, Arena scratch, DgFont *f, Diagram *d, f32 wid
 
 
 // Drawing one
+
+static u32 const DG_YELLOW = chartcol32(200, 160, 0, 255);  // of notes
 
 // Items made: once only counted, then kept. A sequence is laid out in
 // pixels, boxes in units.
@@ -4928,7 +6687,7 @@ static ChartItem *dgpath(DgDraw *d, i32 kind, ChartPaint p, ChartPt *pts, i32 n,
 }
 
 // Lines of text down from y, at x as aligned.
-static void dglines(DgDraw *d, ChartPaint p, DgLines *t, f32 x, f32 y, i32 align, i32 font)
+static void dglines(DgDraw *d, ChartPaint p, DgLines *t, f32 x, f32 y, i32 align, i32 font, b32 under = 0)
 {
     f32 h = dglineh(d->f->m, font);
     for (i32 i = 0; i < t->n; i++) {
@@ -4939,6 +6698,7 @@ static void dglines(DgDraw *d, ChartPaint p, DgLines *t, f32 x, f32 y, i32 align
             it->scale    = d->k;
             it->align    = align;
             it->baseline = CB_MIDDLE;
+            it->stroke   = under ? d->s : 0;
             it->x0       = dgx(d, x);
             it->y0       = chartf32(dgy(d, y) + ((f32)i + 0.5f)*h*d->k);
         }
@@ -5248,9 +7008,8 @@ static void seqdraw(DgDraw *w, Diagram *d, SeqLayout *l, Slice<DgBox> covers)
             seqdrawmessage(w, e, t);
             break;
         case SQ_NOTE: {
-            u32 yellow = chartcol32(200, 160, 0, 255);
-            dgrect(w, dgpaint(CP_RGB, 0.18f, yellow), t->x0, t->y, t->x1, t->y1, 2, 0);
-            dgrect(w, dgpaint(CP_HUE, 1, yellow), t->x0, t->y, t->x1, t->y1, 2, 1);
+            dgrect(w, dgpaint(CP_RGB, 0.18f, DG_YELLOW), t->x0, t->y, t->x1, t->y1, 2, 0);
+            dgrect(w, dgpaint(CP_HUE, 1, DG_YELLOW), t->x0, t->y, t->x1, t->y1, 2, 1);
             dglines(w, dgpaint(CP_TEXT), &t->text, (t->x0 + t->x1)/2, t->y + 4*u, CA_CENTER,
                     CHART_SMALL);
         } break;
@@ -5271,32 +7030,16 @@ static void seqdraw(DgDraw *w, Diagram *d, SeqLayout *l, Slice<DgBox> covers)
 
 // Drawing boxes and links
 
-struct BoxGap { f32 t0, t1; };  // of a line, from 0 to 1
-
-// The next part after t of the line from p to q that one of n boxes
-// covers. From 1 on if none does.
-static BoxGap boxgap(DgBox *b, i32 n, ChartPt p, ChartPt q, f32 t)
+// So far back along a link from its end, and to its side.
+static ChartPt boxback(BoxTip t, f32 back, f32 side)
 {
-    BoxGap r = {1, 1};
-    for (i32 i = 0; i < n; i++) {
-        f32 at[]  = {p.x, p.y};
-        f32 way[] = {q.x - p.x, q.y - p.y};
-        f32 lo[]  = {b[i].x0, b[i].y0};
-        f32 hi[]  = {b[i].x1, b[i].y1};
-        f32 t0    = t;
-        f32 t1    = 1;
-        for (i32 k = 0; k < 2; k++) {
-            b32 along = way[k]>-1e-6f && way[k]<1e-6f;
-            f32 in    = along ? (at[k]>lo[k] && at[k]<hi[k] ? 0.f : 2.f) : (lo[k] - at[k])/way[k];
-            f32 out   = along ? 2.f : (hi[k] - at[k])/way[k];
-            t0 = dgmax(t0, dgmin(in, out));
-            t1 = dgmin(t1, dgmax(in, out));
-        }
-        if (t0<t1 && t0<r.t0) {
-            r = {t0, t1};
-        }
-    }
-    return r;
+    return {t.p.x - back*t.v.x - side*t.v.y, t.p.y - back*t.v.y + side*t.v.x};
+}
+
+// A line between two such places.
+static void boxstroke(DgDraw *w, ChartPt a, ChartPt b, f32 stroke = 1.2f)
+{
+    dgseg(w, dgpaint(CP_DIM), a.x, a.y, b.x, b.y, stroke, 0);
 }
 
 // The head at a link's start or its end. Returns how much of the line it
@@ -5304,26 +7047,55 @@ static BoxGap boxgap(DgBox *b, i32 n, ChartPt p, ChartPt q, f32 t)
 static f32 boxdrawtip(DgDraw *w, i32 head, GraphLink *l, b32 start)
 {
     ChartPaint dim = dgpaint(CP_DIM);
-    BoxTip     t   = head ? boxtip(l, start) : BoxTip{};
-    ChartPt    p   = t.p;
-    ChartPt    v   = t.v;
-    f32        h   = BX_HEAD;
-    ChartPt    a   = {p.x - h*v.x, p.y - h*v.y};
-    ChartPt    n   = {-v.y*h/2, v.x*h/2};
+    f32        h   = boxmarks[head].len;
+    f32        s   = boxmarks[head].half;
+    BoxTip     t   = head ? boxtip(l, start, h) : BoxTip{};
     switch (head) {
-    case BXH_ARROW: {
-        ChartPt o[] = {p, {a.x + n.x, a.y + n.y}, {a.x - n.x, a.y - n.y}};
-        dgpath(w, CI_POLY, dim, o, countof(o), 0);
-    } return h - 2;
+    case BXH_ARROW:
+    case BXH_TRIANGLE: {
+        ChartPt o[] = {t.p, boxback(t, h, s), boxback(t, h, -s)};
+        dgpath(w, CI_POLY, dim, o, countof(o), head==BXH_ARROW ? 0 : 1.2f);
+    } return head==BXH_ARROW ? h - 2 : h;
+    case BXH_OPEN: {
+        ChartPt o[] = {boxback(t, h, s), t.p, boxback(t, h, -s)};
+        dgpath(w, CI_PATH, dim, o, countof(o), 1.2f);
+    } break;
+    case BXH_FULL:
+    case BXH_DIAMOND: {
+        ChartPt o[] = {t.p, boxback(t, h/2, s), boxback(t, h, 0), boxback(t, h/2, -s)};
+        dgpath(w, CI_POLY, dim, o, countof(o), head==BXH_FULL ? 0 : 1.2f);
+    } return head==BXH_FULL ? h - 2 : h;
     case BXH_CROSS:  // a little before the box, the line going on to it
-        a = {a.x - 2*v.x, a.y - 2*v.y};
-        p = {p.x - 2*v.x, p.y - 2*v.y};
-        dgseg(w, dim, a.x + n.x, a.y + n.y, p.x - n.x, p.y - n.y, 1.5f, 0);
-        dgseg(w, dim, a.x - n.x, a.y - n.y, p.x + n.x, p.y + n.y, 1.5f, 0);
+        boxstroke(w, boxback(t, h + 2, s), boxback(t, 2, -s), 1.5f);
+        boxstroke(w, boxback(t, h + 2, -s), boxback(t, 2, s), 1.5f);
         break;
     case BXH_CIRCLE:
-        dgcircle(w, dim, (a.x + p.x)/2, (a.y + p.y)/2, h/2, 0);
-        return h - 1;
+    case BXH_BALL: {
+        ChartPt o = boxback(t, h/2, 0);
+        dgcircle(w, dim, o.x, o.y, s, head==BXH_CIRCLE ? 0 : 1.2f);
+    } return head==BXH_CIRCLE ? h - 1 : h;
+    case BXH_ONE:
+    case BXH_MAYBE:
+    case BXH_SOME:
+    case BXH_ANY:
+    case BXH_MANY: {
+        f32 bar = head==BXH_SOME ? 14 : 5;
+        if (head >= BXH_SOME) {  // a crow's foot
+            boxstroke(w, boxback(t, 0, s), boxback(t, 11, 0));
+            boxstroke(w, boxback(t, 0, -s), boxback(t, 11, 0));
+        }
+        if (head <= BXH_SOME) {
+            boxstroke(w, boxback(t, bar, s), boxback(t, bar, -s));
+        }
+        if (head == BXH_ONE) {
+            boxstroke(w, boxback(t, 9, s), boxback(t, 9, -s));
+        } else if (head==BXH_MAYBE || head==BXH_ANY) {  // the line goes on after it
+            ChartPt o = boxback(t, h - 4, 0);
+            dgcircle(w, dim, o.x, o.y, 4, 1.2f);
+            boxstroke(w, boxback(t, h - 8, 0), t.p);
+            return h;
+        }
+    } break;
     }
     return 0;
 }
@@ -5411,6 +7183,112 @@ static BoxPts boxshape(DgDraw *w, i32 shape, GraphNode *n)
         for (; r.n < countof(p); r.n++) { r.p[r.n] = p[r.n]; }
     }
     return r;
+}
+
+// A table in x0..x1: a header, then its rows.
+static void boxdrawtable(DgDraw *w, BoxNode *b, GraphNode *n, BoxTable *t, DgLines *name, DgLines *above)
+{
+    f32        u     = w->f->u;
+    f32        x0    = (f32)n->x - (f32)n->w/2;
+    f32        y0    = (f32)n->y - (f32)n->h/2;
+    f32        x1    = x0 + (f32)n->w;
+    f32        y1    = y0 + (f32)n->h;
+    f32        foot  = b->nrows ? y0 + t->head : y1;  // of the header
+    f32        high  = (name->h + above->h)/u;
+    f32        text  = (y0 + foot - high)/2;
+    f32        lineh = dglineh(w->f->m, CHART_SMALL)/u;
+    DgTint     tint  = b->look.tint;
+    ChartPaint head  = tint.ok ? dgpaint(CP_RGB, 0.18f, tint.rgb) : dgpaint(CP_DIM, 0.12f);
+    ChartPaint edge  = tint.ok ? dgpaint(CP_HUE, 1, tint.rgb) : dgpaint(CP_DIM);
+    f32        line  = b->look.heavy ? 2.4f : 1;
+    f32        round = b->round ? 7 : 2;
+    if (b->nrows && !b->round) {
+        dgrect(w, tint.ok ? dgpaint(CP_RGB, 0.05f, tint.rgb) : dgpaint(CP_DIM, 0.04f), x0, y0, x1, y1, 2, 0);
+    }
+    dgrect(w, head, x0, y0, x1, b->round ? y1 : foot, round, 0);
+    if (b->look.dashed) {
+        ChartPt p[] = {{x0, y0}, {x1, y0}, {x1, y1}, {x0, y1}};
+        boxdrawpts(w, CI_PATH, edge, {p, countof(p)}, 0, 0, line, 4);
+    } else {
+        dgrect(w, edge, x0, y0, x1, y1, round, line);
+    }
+    dglines(w, dgpaint(CP_DIM), above, (x0 + x1)/2, text, CA_CENTER, CHART_SMALL);
+    dglines(w, dgpaint(CP_TEXT), name, (x0 + x1)/2, text + above->h/u, CA_CENTER, CHART_TEXT);
+    for (i32 i = 0; i < b->nrows; i++) {
+        BoxRow *row = b->rows + i;
+        f32     y   = y0 + t->y[i];
+        if (!i || row->rule) {
+            dgseg(w, edge, x0, y - BX_CELLY, x1, y - BX_CELLY, 1, 0);
+        }
+        for (i32 k = 0; k < BX_CELLS; k++) {
+            DgLines *c     = t->cells + BX_CELLS*i + k;
+            DgLines  first = {c->line, grmin(c->n, 1), 0, 0};
+            DgLines  rest  = {c->line + first.n, c->n - first.n, 0, 0};
+            f32      x     = x0 + t->x[k];
+            i32      font  = row->slant ? CHART_SLANT : CHART_SMALL;
+            ChartPaint ink = dgpaint(k ? CP_DIM : CP_TEXT);
+            dglines(w, ink, &first, x, y, CA_LEFT, font, row->under);
+            dglines(w, ink, &rest, x + BX_HANG, y + lineh, CA_LEFT, font, row->under);
+        }
+    }
+}
+
+// A note's area and its text.
+static void boxdrawnote(DgDraw *w, DgBox b, DgTint t, DgLines *text)
+{
+    u32 rgb = t.ok ? t.rgb : DG_YELLOW;
+    dgrect(w, dgpaint(CP_RGB, 0.18f, rgb), b.x0, b.y0, b.x1, b.y1, 2, 0);
+    dgrect(w, dgpaint(CP_HUE, 1, rgb), b.x0, b.y0, b.x1, b.y1, 2, 1);
+    dglines(w, dgpaint(CP_TEXT), text, (b.x0 + b.x1)/2, (b.y0 + b.y1)/2 - text->h/w->f->u/2, CA_CENTER,
+            CHART_SMALL);
+}
+
+// The next of the texts at links' ends beside box on that p to q goes
+// through past t.
+static BoxGap boxtailgap(Diagram *d, BoxLayout *l, i32 on, ChartPt p, ChartPt q, f32 t, f32 u)
+{
+    BoxGap r = {1, 1};
+    for (i32 i = 0; i < 2*d->nlinks; i++) {
+        DgLines *text = l->tails + i;
+        BoxLink *b    = d->links + i/2;
+        if (text->n && l->g.links[i/2].npts && (i&1 ? b->to : b->from)==on) {
+            ChartPt m = l->tailat[i];
+            f32     x = text->w/u/2 + 2;
+            f32     y = text->h/u/2;
+            DgBox   c = {m.x - x, m.y - y, m.x + x, m.y + y, 0};
+            BoxGap  g = boxgap(&c, 1, p, q, t);
+            r = g.t0<r.t0 ? g : r;
+        }
+    }
+    return r;
+}
+
+// A dotted line from a note to what it is beside, across the page or not:
+// from where the note is nearest to the middle of that, so mostly straight,
+// to its outline, or to the middle of a side that slants. It isn't drawn
+// through the texts there.
+static void boxdrawstring(DgDraw *w, Diagram *d, BoxLayout *l, i32 note, b32 by)
+{
+    i32     on    = d->notes[note].on;
+    b32     slant = on>=0 && l->g.nodes[on].noutline;
+    DgBox   b     = l->noteat[note];
+    DgBox   to    = boxplace(&l->g, on);
+    f32     lo    = by ? to.y0 : to.x0;
+    f32     hi    = by ? to.y1 : to.x1;
+    f32     mid   = (lo + hi)/2;
+    f32     beg   = dgmax(dgmin(mid, (by ? b.y1 : b.x1) - 5), (by ? b.y0 : b.x0) + 5);
+    f32     end   = slant ? mid : dgmax(dgmin(beg, hi - 4), dgmin(lo + 4, mid));
+    ChartPt p     = by ? ChartPt{b.x0>=to.x1 ? b.x0 : b.x1, beg} : ChartPt{beg, b.y0>=to.y1 ? b.y0 : b.y1};
+    ChartPt q     = by ? ChartPt{b.x0>=to.x1 ? to.x1 : to.x0, end} : ChartPt{end, b.y0>=to.y1 ? to.y1 : to.y0};
+    f32     dx    = q.x - p.x;
+    f32     dy    = q.y - p.y;
+    for (BoxGap c = {}; c.t1 < 1;) {
+        f32 t = c.t1;
+        c = boxtailgap(d, l, on, p, q, t, w->f->u);
+        if (c.t0 > t) {
+            dgseg(w, dgpaint(CP_DIM), p.x + dx*t, p.y + dy*t, p.x + dx*c.t0, p.y + dy*c.t0, 1.2f, 1);
+        }
+    }
 }
 
 static void boxdrawbox(DgDraw *w, BoxNode *b, GraphNode *n, DgLines *text)
@@ -5509,12 +7387,33 @@ static void boxdraw(DgDraw *w, Diagram *d, BoxLayout *l)
         DgLines   *t = l->links + i;
         f32        x = (f32)g->labelx;
         f32        y = (f32)g->labely;
-        l->covers[d->ngroups] = {x - t->w/u/2 - 3, y - t->h/u/2 - 1, x + t->w/u/2 + 3,
-                                 y + t->h/u/2 + 1, 0};
-        boxdrawlink(w, d->links + i, g, l->covers, d->ngroups + (t->n>0));
+        DgBox      b = {x - t->w/u/2 - 3, y - t->h/u/2 - 1, x + t->w/u/2 + 3, y + t->h/u/2 + 1, 0};
+        i32        n = 0;
+        DgBox      all = boxreach(g);
+        for (i32 k = -1; k < l->ncovers; k++) {  // those it can meet
+            DgBox c = k<0 ? b : l->covers[k];
+            l->near[n] = c;
+            n += k<0 ? t->n>0 : boxmeet(c, all);
+        }
+        boxdrawlink(w, d->links + i, g, l->near, n);
+    }
+    for (i32 i = 0; i < d->nnotes; i++) {
+        i32 on = d->notes[i].on;
+        b32 by = !l->flows[1 + (on<0 ? d->groups[~on].parent : d->nodes[on].group)];
+        boxdrawstring(w, d, l, i, by);
     }
     for (i32 i = 0; i < d->nnodes; i++) {
-        boxdrawbox(w, d->nodes + i, l->g.nodes + i, l->nodes + i);
+        BoxNode *b = d->nodes + i;
+        if (b->shape == BXS_TABLE) {
+            boxdrawtable(w, b, l->g.nodes + i, l->tables + i, l->nodes + i, l->above + i);
+        } else if (b->shape == BXS_NOTE) {
+            boxdrawnote(w, boxplace(&l->g, i), b->look.tint, l->nodes + i);
+        } else {
+            boxdrawbox(w, b, l->g.nodes + i, l->nodes + i);
+        }
+    }
+    for (i32 i = 0; i < d->nnotes; i++) {
+        boxdrawnote(w, l->noteat[i], {}, l->notes + i);
     }
     for (i32 i = 0; i < d->ngroups; i++) {
         GraphGroup *g = l->g.groups + i;
@@ -5525,6 +7424,10 @@ static void boxdraw(DgDraw *w, Diagram *d, BoxLayout *l)
         GraphLink *g = l->g.links + i;
         dglines(w, dgpaint(CP_TEXT), l->links + i, (f32)g->labelx,
                 (f32)g->labely - l->links[i].h/u/2, CA_CENTER, CHART_SMALL);
+        for (i32 k = 2*i; k < 2*i+2; k++) {
+            ChartPt at = l->tailat[k];
+            dglines(w, dgpaint(CP_TEXT), l->tails + k, at.x, at.y - l->tails[k].h/u/2, CA_CENTER, CHART_SMALL);
+        }
     }
 }
 
@@ -5717,6 +7620,8 @@ static ChartScene diagramscene(Arena *perm, Arena scratch, Diagram *d, f32 width
         for (i32 font = 0; font < DGF_N; font++) {
             fit[font] = dgfit(scratch, &f, font, k, w.b.items, w.b.len);
         }
+        fit[CHART_SLANT] = dgmin(fit[CHART_SLANT], fit[CHART_SMALL]);  // side by side in a table
+        fit[CHART_SMALL] = fit[CHART_SLANT];
         for (iz i = 0; i < w.b.len; i++) {
             ChartItem *it   = w.b.items + i;
             i32        font = dgfontof(it, k);

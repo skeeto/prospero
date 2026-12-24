@@ -1848,12 +1848,14 @@ static void fuzzsequence(Diagram *d)
     }
 }
 
-static void fuzzflow(Arena scratch, Diagram *d)
+static void fuzzboxes(Arena scratch, Diagram *d)
 {
     assert(d->nnodes>0 && d->nnodes<=DG_BOXMAX && d->ngroups>=0 && d->ngroups<=DG_GRPMAX);
     assert(d->nlinks>=0 && d->nlinks<=DG_LINKMAX && !d->nparts && !d->nboxes && !d->nevents);
     assert(d->dir>=GD_TB && d->dir<=GD_RL);
+    assert(d->nnotes>=0 && d->nnotes<=DG_BOXMAX);
     b32 *full = alloc<b32>(&scratch, d->ngroups);
+    iz   rows = 0;
     for (i32 i = 0; i < d->ngroups; i++) {
         BoxGroup *g = d->groups + i;
         assert(g->parent>=-1 && g->parent<i && g->dir>=GD_SAME && g->dir<=GD_RL && fuzzutf8(g->label));
@@ -1864,10 +1866,22 @@ static void fuzzflow(Arena scratch, Diagram *d)
     for (i32 i = 0; i < d->nnodes; i++) {
         BoxNode *n = d->nodes + i;
         assert(n->group>=-1 && n->group<d->ngroups && n->shape>=BXS_RECT && n->shape<=BXS_STOP);
-        assert(fuzzutf8(n->label));
+        assert(fuzzutf8(n->label) && fuzzutf8(n->above));
+        assert(n->nrows>=0 && (n->shape==BXS_TABLE || (!n->nrows && !n->above.len)));
+        for (i32 k = 0; k < n->nrows; k++) {
+            for (i32 c = 0; c < BX_CELLS; c++) {
+                assert(fuzzutf8(n->rows[k].cell[c]));
+            }
+        }
+        rows += n->nrows;
         if (n->group >= 0) {
             full[n->group] = 1;
         }
+    }
+    assert(rows <= DG_ROWSMAX);
+    for (i32 i = 0; i < d->nnotes; i++) {
+        BoxNote *n = d->notes + i;
+        assert(n->on>=-d->ngroups && n->on<d->nnodes && fuzzutf8(n->label));
     }
     for (i32 i = 0; i < d->ngroups; i++) {
         assert(full[i]);  // the layout asks for that
@@ -1876,10 +1890,10 @@ static void fuzzflow(Arena scratch, Diagram *d)
         BoxLink *l = d->links + i;
         assert(l->from>=-d->ngroups && l->from<d->nnodes && l->to>=-d->ngroups && l->to<d->nnodes);
         assert(l->line>=BXL_SOLID && l->line<=BXL_HIDDEN && l->minlen>=1 && l->minlen<DG_SRCMAX);
-        assert(l->head0>=BXH_NONE && l->head0<=BXH_CIRCLE && l->head1>=BXH_NONE && l->head1<=BXH_CIRCLE);
+        assert(l->head0>=BXH_NONE && l->head0<BXH_KINDS && l->head1>=BXH_NONE && l->head1<BXH_KINDS);
         assert(l->from>=0 || !boxinside(d->nodes, d->groups, l->to, ~l->from));
         assert(l->to>=0 || !boxinside(d->nodes, d->groups, l->from, ~l->to));
-        assert(fuzzutf8(l->label));
+        assert(fuzzutf8(l->label) && fuzzutf8(l->text0) && fuzzutf8(l->text1));
     }
 }
 
@@ -1899,7 +1913,7 @@ static u64 fuzzdiagramrun(Arena perm, Arena scratch, Str src, b32 *short_)
     assert(d->textlen >= 0);
     if (d->nnodes) {
         Arena t = perm;
-        fuzzflow(t, d);
+        fuzzboxes(t, d);
     } else {
         fuzzsequence(d);
     }

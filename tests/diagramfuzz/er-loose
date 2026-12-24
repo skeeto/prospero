@@ -1,0 +1,15 @@
+erDiagram; title Shop
+A one to zero or more B : r; again
+B many(0) optionally to 1+ C
+C only one to one or many A
+A |--o{ B
+A o|--|{ C : turned
+A }--{ D : no more
+A || -- o{ D : apart
+USER {
+  decimal(10,2) balance
+  timestamp with time zone at
+  text? bio
+  int PK
+}
+E { int a, int b; int c }

@@ -37,6 +37,7 @@ enum : i32 {
     CHART_TEXT,       // axis and legend titles, subtitle
     CHART_BOLD,       // the chart's title
     CHART_SMALLBOLD,  // bold text marks
+    CHART_SLANT,      // small, italic, for a diagram
     CHART_FONTS
 };
 
@@ -101,7 +102,7 @@ struct ChartItem {
     ChartPaint paint;
     f32        x0, y0, x1, y1;
     f32        r0, r1, a0, a1;
-    f32        stroke;    // 0 for filled
+    f32        stroke;    // 0 for filled; under a text, 0 for none
     f32        dash;      // a dash's length, each with a gap of 3/4 of it
                           // after; 0 for a solid line
     ChartPt   *pts;
@@ -9404,7 +9405,7 @@ static void printscene(Buf *b, ChartScene *s)
         "rect", "seg", "path", "fill", "arc", "circle", "square", "text",
         "poly",
     };
-    static Str const fonts[]  = {"small", "text", "bold", "smallbold"};
+    static Str const fonts[]  = {"small", "text", "bold", "smallbold", "slant"};
     static Str const aligns[] = {"left", "center", "right"};
     static Str const bases[]  = {"top", "middle", "bottom"};
     print(b, "chart ");

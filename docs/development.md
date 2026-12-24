@@ -424,14 +424,14 @@ standard input.
 
 Diagrams (`src/diagram.cpp`, and `src/graph.cpp`, which places boxes and
 links) are fuzzed as `FUZZ_DIAGRAM`: an input is Mermaid source. Seeds
-are in `tests/diagramfuzz/`, a score of them diagrams that models wrote,
+are in `tests/diagramfuzz/`, thirty of them diagrams that models wrote,
 with a dictionary, `tests/diagramfuzz.dict`. Each is parsed and laid out
 as a chart's spec is, at three widths and once to fit a height too, and
 its scene checked as a chart's is. A small scene must also pass
 `src/test/diagramcheck.cpp`, as the unit tests' random diagrams do:
 nothing outside it, no two texts overlapping, no line through a text; in
 a sequence no message's text wider than its line, and no block's side
-against a lifeline or a bar; and a flowchart's layout
+against a lifeline or a bar; and the layout of any other
 `src/test/graphcheck.cpp`, as random graphs do: no two boxes
 overlapping, each group around what is in it, and no link over a box or
 a group it doesn't join, or over another's label. Run its campaigns as

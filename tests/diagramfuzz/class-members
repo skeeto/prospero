@@ -1,0 +1,21 @@
+classDiagram
+class Shape~T~ {
+  <<abstract>>
+  +int sides$
+  -List~Map~string, T~~ all
+  #name: String = "x"
+  ~pkg
+  +area()* float
+  +make(List~int~ of, T t)$ Shape~T~
+  +operator[](size_t i) T
+  +__init__(self, *args)
+  run();
+}
+Shape : +more
+Shape : +more() int
+<<service>> Runner
+class Named["A **label**"]:::hot
+class `Odd name!` { +x int }
+classDef hot fill:#f96,stroke-dasharray: 5 5
+note for Runner "runs<br>on"
+note "By itself"
