@@ -3817,8 +3817,10 @@ static void drawfiles(Gui *g)
         print(&nb, " pixels");
         b32      fit = ft->fit;
         Str      cw  = b->raw.len ? Str{} : Str("There was no memory to keep it to copy");
-        ImgDrawn d   = drawimage(g, a, b->tex, b->w, b->h, &ft->fit, finish(&nb),
+        ImGui::PushID((i32)ft->serial);  // each tab is scrolled by itself
+        ImgDrawn d   = drawimage(g, a, b->tex, b->w, b->h, &ft->fit, 0, finish(&nb),
                                  "Scale it to fit the pane", cw);
+        ImGui::PopID();
         if (d.copy) {
             imgcopy(g, b->raw);
         }
@@ -3828,6 +3830,7 @@ static void drawfiles(Gui *g)
         g->fimgshown = d.shown;
         g->fimgsize  = d.size;
         g->fimgroom  = d.room;
+        g->fimgat    = d.at;
         g->fshowing  = 0;
         return;
     }

@@ -460,7 +460,7 @@ def imagefixtures(host):
     """Images a message shows inline (fake_provider's GUI_IMAGES), in
     work/files: plain, denser by name and by a pHYs of 200 dpi, one a tool
     swaps for another, one too wide for the column, an SVG, and one
-    outside the folder."""
+    outside the folder; and two higher than Files' pane."""
     d = lambda *p: host.path("work", "files", *p)
     host.mkdir(d())
     host.write(d("pixels.png"), pngfixture(40, 30))
@@ -469,6 +469,8 @@ def imagefixtures(host):
     host.write(d("swap.png"), pngfixture(40, 30))
     host.write(d("swap-b.png"), flatpng(60, 20, (40, 160, 200)))
     host.write(d("wide.png"), flatpng(1600, 90, (90, 90, 160)))
+    host.write(d("tall-a.png"), flatpng(300, 2000, (90, 160, 90)))
+    host.write(d("tall-b.png"), flatpng(300, 1900, (160, 90, 160)))
     host.write(d("shape.svg"), '<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"/>\n')
     host.write(host.path("outside.png"), flatpng(30, 30, (160, 60, 60)))
     chartfixtures(host)

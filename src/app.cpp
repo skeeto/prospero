@@ -1640,6 +1640,7 @@ struct ImgView {
     b32         open;
     b32         focus;   // brought to the front next frame
     b32         fit;     // scaled down to fit the window
+    b32         drawn;   // since it was opened
 };
 
 struct ImgFetch {
@@ -3088,6 +3089,7 @@ struct Gui {
     b32                fimgshown;    // an image tab drew its image
     ImVec2             fimgsize;     // at this size
     ImVec2             fimgroom;     // in a child this big
+    ImVec2             fimgat;       //   scrolled to there
 
     // Files and log
     Str                statedir;
@@ -3203,6 +3205,7 @@ struct Gui {
     b32                shotshown;    // the Screenshot window drew its image
     ImVec2             shotsize;     // at this size
     ImVec2             shotroom;     // in a child this big
+    ImVec2             shotat;       //   scrolled to there
     b32                downshown;    // a host's countdown to its next try
     b32                elseshown;    // closing said what runs on elsewhere
     b32                failshown;    // the Hosts panel said why one failed
@@ -5587,6 +5590,7 @@ static void imgopen(Gui *g, GuiSession *s, Str path, i32 w, i32 h)
     v->s     = s;
     v->w     = w;
     v->h     = h;
+    v->drawn = 0;
     v->err   = {};
     v->state = path.len>IMG_STRMAX ? IMG_FAILED :
                imgis(g->img.fetch.s, &g->img.fetch.path, s, path) ? IMG_FETCH : IMG_WANT;
@@ -17413,6 +17417,8 @@ enum : i32 {
     CHK_SHOTOPEN,
     CHK_SHOTCLOSED,
     CHK_SHOTFIT,
+    CHK_SHOTAT,       // the Screenshot window shows an image larger than it is,
+                      // scrolled (dx 1), or from its top left (0)
     CHK_CLIPIMAGE,    // since the last, an image was copied, a PNG dx by
                       // dy pixels, or the Screenshot window's size if 0
     CHK_IMGQUIET,
@@ -17797,7 +17803,7 @@ enum : i32 {
                       // is not for a link on its way, unfollowed (dx 2)
     CHK_FILEIMAGE,    // the front file is an image dx by dy pixels, drawn
                       // with text "fit" fit to its room, else "unfit" at
-                      // its own size
+                      // its own size, from its top left, or "scrolled"
     CHK_OUTCLOSED,    // the Output window is closed
     CHK_FILEFIND,     // the Files find bar is not drawn (dx 0), in find mode
                       // with its field active (1) or not (2), its count
@@ -17943,6 +17949,7 @@ static Str chknames[] = {
     "a thumbnail's click opened the screenshot whole, at its size",
     "closed, the Screenshot window let its texture go",
     "Fit made the screenshot as wide or as tall as its window",
+    "the screenshot larger than its window, scrolled as said",
     "Copy image put the image on the clipboard, a PNG of its own size",
     "no frames while screenshots show, once loaded",
     "an inline image drawn at its size, its texture fit to its box",
@@ -21497,6 +21504,35 @@ static DriveOp m3ops[] = {
     {OP_CHECK, CHK_FILEFIND, 4, 0, 0, "The file shown has no text"},
     CTRLKEY(GKEY_G, 300),
     {OP_CHECK, CHK_FILEFIND, 0, 0, 0, ""},
+    // Two higher than the pane, at their own size, each where its own tab
+    // was scrolled to
+    {OP_OPENFILE, 0, 0, 0, 300, "files/tall-a.png"},
+    {OP_WAIT, W_FILEREADY, 0, 0, 5000, ""},
+    {OP_MOVE, T_NAMED, 0, 0, 300, "Fit"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_FILEIMAGE, 300, 2000, 0, "unfit"},
+    {OP_OPENFILE, 0, 0, 0, 300, "files/tall-b.png"},
+    {OP_WAIT, W_FILEREADY, 0, 0, 5000, ""},
+    {OP_MOVE, T_NAMED, 0, 0, 300, "Fit"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_FILEIMAGE, 300, 1900, 0, "unfit"},
+    {OP_OPENFILE, 0, 0, 0, 500, "files/tall-a.png"},
+    {OP_MOVE, T_NAMED, 0, 80, 300, "Fit"},
+    {OP_WHEEL, 0, 0, -1, 50, ""},
+    {OP_WHEEL, 0, 0, -1, 300, ""},
+    {OP_CHECK, CHK_FILEIMAGE, 300, 2000, 0, "scrolled"},
+    {OP_OPENFILE, 0, 0, 0, 500, "files/tall-b.png"},
+    {OP_CHECK, CHK_FILEIMAGE, 300, 1900, 0, "unfit"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    CMDKEY(GKEY_W, 500),
+    {OP_OPENFILE, 0, 0, 0, 500, "files/tall-a.png"},
+    {OP_CHECK, CHK_FILEIMAGE, 300, 2000, 0, "scrolled"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    CMDKEY(GKEY_W, 500),
     {OP_OPENFILE, 0, 0, 0, 300, "files/corrupt.png"},
     {OP_WAIT, W_FILEREADY, 0, 0, 5000, ""},
     {OP_CHECK, CHK_FILENOTE, 0, 0, 0, "Not an image it can show: "},
@@ -27152,6 +27188,11 @@ static DriveOp launchops[] = {
 #define TYPE1(c) \
     {OP_TEXT, 0, 0, 0, 120, c}
 
+// The Screenshot window rolled up, or down again, by a double click on
+// its title
+#define ROLLSHOT \
+    {OP_MOVE, T_SHOTCLOSE, -60, 0, 100, ""}, {OP_DOWN, 0, 0, 0, 30, ""}, {OP_UP, 0, 0, 0, 30, ""}, \
+    {OP_DOWN, 0, 0, 0, 30, ""}, {OP_UP, 0, 0, 0, 500, ""}
 static DriveOp composeops[] = {
     {OP_WAIT, W_ENGINE, 0, 0, 10000, ""},
     {OP_WAIT, W_CONFIG, 0, 0, 10000, ""},
@@ -27607,6 +27648,41 @@ static DriveOp composeops[] = {
     CLICK(T_NAMED, "Copy image", 500),
     {OP_CHECK, CHK_CLIPIMAGE, 0, 0, 0, ""},
     {OP_CLIPBACK, 0, 0, 0, 100, ""},
+    KEY(GKEY_ESCAPE, 0, 1000),
+    {OP_CHECK, CHK_SHOTCLOSED, 0, 0, 0, ""},
+    // One larger than the window, scrolled; then the window rolled up (as
+    // the terminal's is), closed, and an image opened in it: it begins at
+    // its top left, though none of its frames were drawn while it loaded.
+    // Esc over the image's menu closes only that, and once more the window
+    {OP_DROP, 0, 1200, 900, 800, "dropped-c.png"},
+    {OP_CHECK, CHK_ATTACHED, 1, 0, 0, ""},
+    CLICK(T_PROMPT, "", 200),
+    {OP_TEXT, 0, 0, 0, 200, "Describe the images."},
+    KEY(GKEY_ENTER, 0, 300),
+    {OP_WAIT, W_TURNS, 2, 0, 10000, ""},
+    {OP_WAIT, W_THUMBS, 0, 0, 10000, ""},
+    CLICK(T_NAMED, "user image", 300),
+    {OP_WAIT, W_SHOT, 0, 0, 10000, ""},
+    CLICK(T_NAMED, "Fit", 300),
+    {OP_CHECK, CHK_SHOTAT, 0, 0, 0, ""},
+    {OP_MOVE, T_NAMED, 0, 0, 300, "image"},
+    {OP_WHEEL, 0, 0, -1, 50, ""},
+    {OP_WHEEL, 0, 0, -1, 300, ""},
+    {OP_CHECK, CHK_SHOTAT, 1, 0, 0, ""},
+    {OP_CHECK, CHK_DCLICKTIME, 1, 0, 0, ""},
+    ROLLSHOT,
+    CLICK(T_SHOTCLOSE, "", 500),
+    {OP_CHECK, CHK_SHOTCLOSED, 0, 0, 0, ""},
+    CLICK(T_NAMED, "user image", 300),
+    {OP_WAIT, W_SHOT, 0, 0, 10000, ""},
+    ROLLSHOT,
+    {OP_CHECK, CHK_DCLICKTIME, 0.3f, 0, 0, ""},
+    {OP_CHECK, CHK_SHOTAT, 0, 0, 0, ""},
+    {OP_MOVE, T_NAMED, 0, 0, 300, "image"},
+    {OP_RDOWN, 0, 0, 0, 60, ""},
+    {OP_RUP, 0, 0, 0, 500, ""},
+    KEY(GKEY_ESCAPE, 0, 500),
+    {OP_CHECK, CHK_SHOTAT, 0, 0, 0, ""},
     KEY(GKEY_ESCAPE, 0, 1000),
     {OP_CHECK, CHK_SHOTCLOSED, 0, 0, 0, ""},
     // E2: a text file dropped is attached as a file, its chip in the box,
@@ -30843,6 +30919,7 @@ static b32 drivefilecheck(Gui *g, i32 chk)
         b32       fit = op->text == Str("fit");
         f32       sc  = ImGui::GetIO().DisplayFramebufferScale.x;
         ImVec2    z   = g->fimgsize, r = g->fimgroom;
+        b32       moved = g->fimgat.x>0 || g->fimgat.y>0;
         sc = sc>0 ? sc : 1;
         print(&b, "drive: the front file is ");
         print(&b, img ? Str("an image of ") : Str("no image"));
@@ -30861,9 +30938,10 @@ static b32 drivefilecheck(Gui *g, i32 chk)
             print(&b, (i64)r.x);
             putbyte(&b, 'x');
             print(&b, (i64)r.y);
+            print(&b, moved ? Str(", scrolled") : Str(""));
         }
         ok = img && g->fimgshown && fb->w==(i32)op->dx && fb->h==(i32)op->dy &&
-             ft->fit==fit;
+             ft->fit==fit && moved==(op->text=="scrolled");
         if (fit) {
             f32 dx = z.x - r.x, dy = z.y - r.y;
             ok &= dx<1 && dy<1 && ((dx>-1 && dx<1) || (dy>-1 && dy<1));
@@ -32423,6 +32501,29 @@ static b32 drivecheck(Gui *g, i32 chk)
         f32    dx = z.x - r.x, dy = z.y - r.y;
         return g->img.view.open && g->img.view.fit && dx<1 && dy<1 &&
                ((dx>-1 && dx<1) || (dy>-1 && dy<1));
+    }
+    case CHK_SHOTAT: {
+        ImgView     *iv    = &g->img.view;
+        ImGuiWindow *w     = ImGui::FindWindowByName("Screenshot");
+        ImVec2       z     = g->shotsize, r = g->shotroom, at = g->shotat;
+        b32          shown = iv->open && iv->state==IMG_READY && w && w->Active && !w->Collapsed;
+        Arena        a     = g->frame;
+        Buf          b(&a, 256);
+        print(&b, shown ? Str("drive: the Screenshot window shows ") : Str("drive: no screenshot, but was "));
+        print(&b, (i64)z.x);
+        putbyte(&b, 'x');
+        print(&b, (i64)z.y);
+        print(&b, " in ");
+        print(&b, (i64)r.x);
+        putbyte(&b, 'x');
+        print(&b, (i64)r.y);
+        print(&b, ", at ");
+        print(&b, (i64)at.x);
+        putbyte(&b, ',');
+        print(&b, (i64)at.y);
+        guilog(g, finish(&b));
+        return shown && (z.x>r.x+1 || z.y>r.y+1) &&
+               (at.x>0 || at.y>0)==(g->ops[g->drivepc-1].dx!=0);
     }
     case CHK_THINKFOLD:
     case CHK_THINKGREW: {

@@ -15981,19 +15981,20 @@ struct ImgDrawn {
     b32    shown;
     ImVec2 size;  // at this size
     ImVec2 room;  // in a child this big
+    ImVec2 at;    //   scrolled to there
     b32    copy;
 };
 
 // An image whole, w by h pixels, its texture tex (null while it has
 // none), at its own size in the screen's pixels, or fit to the room
-// left, larger or smaller. Fit comes first, its tooltip fittip, ahead of
-// a description that
-// shortens to the width, so a narrow window keeps it; then a note, in
-// red if bad, as "Loading..." or why it cannot be shown. The image's
-// context menu, and Ctrl+C (Cmd+C) while its window has the focus, ask
-// to copy it, unless copywhy says why not. The Screenshot window's, and
-// a Files tab's for an image file.
-static ImgDrawn drawimage(Gui *g, Arena scratch, GuiTex *tex, i32 w, i32 h, b32 *fit, Str desc,
+// left, larger or smaller; from its top left if anew, else where it was
+// scrolled to. Fit comes first, its tooltip fittip, ahead of a
+// description that shortens to the width, so a narrow window keeps it;
+// then a note, in red if bad, as "Loading..." or why it cannot be shown.
+// The image's context menu, and Ctrl+C (Cmd+C) while its window has the
+// focus, ask to copy it, unless copywhy says why not. The Screenshot
+// window's, and a Files tab's for an image file.
+static ImgDrawn drawimage(Gui *g, Arena scratch, GuiTex *tex, i32 w, i32 h, b32 *fit, b32 anew, Str desc,
                           Str fittip, Str copywhy, Str note = {}, b32 bad = 0)
 {
     Arena    a = scratch;
@@ -16010,6 +16011,9 @@ static ImgDrawn drawimage(Gui *g, Arena scratch, GuiTex *tex, i32 w, i32 h, b32 
         ImGui::PopStyleColor();
     } else if (note.len) {
         ImGui::TextDisabled("%s", cstr0(&a, note));
+    }
+    if (anew) {
+        ImGui::SetNextWindowScroll(v2(0, 0));
     }
     ImGui::BeginChild("##shot", v2(0, 0), ImGuiChildFlags_Borders,
                       ImGuiWindowFlags_HorizontalScrollbar);
@@ -16041,6 +16045,7 @@ static ImgDrawn drawimage(Gui *g, Arena scratch, GuiTex *tex, i32 w, i32 h, b32 
         r.shown = 1;
         r.size  = size;
         r.room  = room;
+        r.at    = v2(ImGui::GetScrollX(), ImGui::GetScrollY());
     }
     ImGui::EndChild();
     if (r.shown && !copywhy.len &&
@@ -16080,7 +16085,7 @@ static void drawshot(Gui *g)
     }
     g->rects[RECT_SHOTCLOSE] = titleclose();
     b32 close = ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) &&
-                ImGui::IsKeyPressed(ImGuiKey_Escape, false);
+                ImGui::Shortcut(ImGuiKey_Escape);  // the menu's first, over it
 
     i32 w = v->tex ? v->tex->td.Width  : v->w;
     i32 h = v->tex ? v->tex->td.Height : v->h;
@@ -16101,12 +16106,14 @@ static void drawshot(Gui *g)
     Str note = v->state==IMG_FAILED ? concat(a, "Cannot show the screenshot: ", imgstr(&v->err)) :
                v->state!=IMG_READY  ? Str("Loading...") : Str{};
     Str copywhy = v->png.len ? Str{} : Str("There was no memory to keep it to copy");
-    ImgDrawn d = drawimage(g, g->frame, v->state==IMG_READY ? v->tex : 0, w, h, &v->fit, desc,
+    ImgDrawn d = drawimage(g, g->frame, v->state==IMG_READY ? v->tex : 0, w, h, &v->fit, !v->drawn, desc,
                            "Scale it to fit the window", copywhy, note, v->state==IMG_FAILED);
+    v->drawn |= d.shown;
     if (d.shown) {
         g->shotshown = 1;
         g->shotsize  = d.size;
         g->shotroom  = d.room;
+        g->shotat    = d.at;
     }
     if (d.copy) {
         imgcopy(g, v->png);
