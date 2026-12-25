@@ -577,10 +577,10 @@ static void testcfgvalidate(Test *t)
         {"", "", ""},
         {"role = nobody\n[role review]\n", "",
          "/c/role.ini:1:8: warning: no [role nobody], so new sessions have none"},
-        {"[role miranda]\nname = Miranda\nchat = yes\n[role explore]\nchat = no\n", "", ""},
-        {"[role general]\nchat = yes\n", "",
+        {"[role miranda]\nname = Miranda\nkind = chat\n[role explore]\nkind = work\n", "", ""},
+        {"[role general]\nkind = chat\n", "",
          "/c/role.ini:2:8: warning: a built-in role does work for other sessions, so this "
-         "is ignored: chat needs a role of its own"},
+         "is ignored: a chat needs a role of its own"},
     };
     for (iz i = 0; i < countof(roles); i++) {
         os_write(v.os, a, "/c/role.ini", roles[i].ini);

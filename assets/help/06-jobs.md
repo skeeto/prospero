@@ -101,7 +101,7 @@ another computer or a plugin. A name with no skill is left out, and the
 session says so when it starts.
 
 A role's `name` shows over the agent's messages instead of Agent. With
-`chat = yes` its sessions are chats, as in a messaging app: the agent
+`kind = chat` its sessions are chats, as in a messaging app: the agent
 is told so, rather than that it is a coding agent, and its `prompt` or
 `skills` say who it is. A message shows once it is whole, and dots
 show while one is written for longer than a moment. The work between
@@ -112,7 +112,7 @@ role. Tools, skills and the model work as in any role:
 
     [role miranda]
     name = Miranda
-    chat = yes
+    kind = chat
     prompt_file = roles/miranda.md
 
 A subagent shows under its parent in the sidebar, folded away by its

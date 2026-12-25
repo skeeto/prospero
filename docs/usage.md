@@ -31,7 +31,7 @@ screwdriver, a light bulb) open everything, each for that session alone. Its Mes
 button (Cmd/Ctrl+Shift+M) zooms out to the conversation: each turn's work
 between your message and the agent's answer becomes one line saying what
 it came to, which a click opens in place, and the rail down its left side
-closes again. A session in a role that chats (`[role NAME] chat`,
+closes again. A session in a role that chats (`[role NAME] kind = chat`,
 [configuration](configuration.md)) starts so, without the lines, and shows
 dots while the agent writes a message, which appears once whole.
 Cmd/Ctrl+F finds text

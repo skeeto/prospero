@@ -1610,7 +1610,7 @@ static Str systemprompt(Arena *a, Str cwd, ToolEnv *te, b32 nofolder = 0,
     return finish(&b);
 }
 
-// The system prompt's start for a role that chats ([role] chat), in
+// The system prompt's start for a role that chats ([role] kind), in
 // systemprompt's place: the same rules of the tools, for an agent whose
 // replies the user reads as messages, under a name if it has one, and
 // which its role says how to be.

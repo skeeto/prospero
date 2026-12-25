@@ -2621,7 +2621,7 @@ setting.mode = trap
         model = f"fake:chat_gui:{nonce}"
         fake_provider.STATE.register(model)
         host.write(host.path("work", "photo.png"), pngfixture(240, 180))
-        before = config(curl, model, 60, "\n[role miranda]\nname = Miranda\nchat = yes\n"
+        before = config(curl, model, 60, "\n[role miranda]\nname = Miranda\nkind = chat\n"
                                          "prompt = You are Miranda.\n")
     elif args.mode in ("terminal", "background"):
         # bash without the user's rc files, for its line editing (Ubuntu's

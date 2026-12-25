@@ -2290,17 +2290,20 @@ static void test_viewbrief(Test *t)
         expect(t, "brief.step.past", briefshow(&a2, w), "U A^h Xh A");
     }
 
-    // A chat ([role] chat): messages only from the start, no lines for
+    // A chat ([role] kind): messages only from the start, no lines for
     // the work, each message once whole, with dots while one is written
     // for longer than a moment
     {
         Arena a2 = perm;
         View *w  = testview(&a2);
         Str   sess = R"({"sid":"s","seq":1,"ts":0,"ev":"session","cwd":"/w","role":"miranda",)"
-                     R"("name":"Miranda Vale","chat":1})";
+                     R"("name":"Miranda Vale","kind":"chat"})";
         apply(w, a2, sess);
         expect(t, "chat.brief", istr(&a2, w->chat*10 + w->brief), "11");
         expect(t, "chat.name", agentname(w), "Miranda Vale");
+        View *old = testview(&a2);  // as recorded at first
+        apply(old, a2, R"({"sid":"s","seq":1,"ts":0,"ev":"session","chat":1})");
+        expect(t, "chat.old", istr(&a2, old->chat*10 + old->brief), "11");
         w->busy = 1;
         apply(w, a2, R"({"sid":"s","seq":2,"ts":0,"ev":"user","text":"hi"})");
         apply(w, a2, R"({"sid":"s","seq":3,"ts":0,"ev":"turn","n":1})");

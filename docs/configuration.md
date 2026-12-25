@@ -307,12 +307,12 @@ built-in role (`explore`, `general`) is warned of, and sessions start
 in none.
 
 A role's `name` is shown over the agent's messages instead of Agent, in
-the window and in an export. `chat = yes` makes the role's sessions
+the window and in an export. `kind = chat` makes the role's sessions
 chats, for an agent that plays someone:
 
     [role miranda]
     name = Miranda
-    chat = yes
+    kind = chat
     prompt_file = roles/miranda.md
     skills = roleplay
 
@@ -325,7 +325,8 @@ chats, not that it codes, and leaves out the guidelines on code. It isn't
 reminded to go on after a response that announces work, nor of its todo
 list, and a turn may end with nothing more to say. Both keys are kept in
 the session's record, so a session stays as it began. The task tool
-doesn't offer the role, and a built-in role ignores `chat`.
+doesn't offer the role. A role is of `kind = work` by default, and a
+built-in one always.
 
 A `[model NAME]` section applies wherever an endpoint lists NAME. Where
 two endpoints list the same model, `[model ENDPOINT/MODEL]` sets it on

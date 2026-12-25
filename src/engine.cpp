@@ -1236,7 +1236,7 @@ struct Session {
     Str          role;       // the role's name, empty if none
     Str          rolepr;     // its prompt, in the system prompt
     Str          persona;    // the name it gives the agent, else empty
-    b32          chat;       // its messages are a chat's ([role] chat)
+    b32          chat;       // its messages are a chat's ([role] kind)
     i32          said;       // a message of the agent's since the user's
                              // latest: SAID_* (finalstep)
     Str          loadskills; // skills loaded in its prefix, by name (skillsload)
@@ -27512,7 +27512,7 @@ static void logsession(Session *s, Arena scratch)
         putstrkey(&w.json, "name", s->persona);
     }
     if (s->chat) {
-        putintkey(&w.json, "chat", 1);
+        putstrkey(&w.json, "kind", "chat");
     }
     if (s->rolepr.len) {
         putstrkey(&w.json, "prompt", s->rolepr);
@@ -27610,7 +27610,7 @@ static Role findrole(Engine *e, Arena *a, Str name)
     r.mcp      = own.data || base.data ? tools : Str{};
     r.edits    = own.data && !base.data && tools.data!=own.data ? own : Str{};
     r.persona  = cleantitle(a, cfgget(c, "role", name, "name", 0), PERSONA_MAX);
-    r.chat     = b<0 && cfgbool(trim(cfgget(c, "role", name, "chat", 0)))==1;
+    r.chat     = b<0 && trim(cfgget(c, "role", name, "kind", 0))=="chat";
     r.ok       = 1;
     return r;
 }
@@ -30687,7 +30687,7 @@ static Session *loadsession(Engine *e, Arena scratch, Str sid, Str model,
             s->role   = clone(&s->perm, jsonstr(jsonget(j, "role")));
             s->rolepr = clone(&s->perm, jsonstr(jsonget(j, "prompt")));
             s->persona = clone(&s->perm, jsonstr(jsonget(j, "name")));
-            s->chat    = jsonflag(jsonget(j, "chat"), 0);
+            s->chat    = chatrecord(j);
             // load_skills; role_skills as 00cf19d recorded it, a role's alone
             Json *ls = jsonget(j, "load_skills");
             ls = ls->type==JSON_STRING ? ls : jsonget(j, "role_skills");

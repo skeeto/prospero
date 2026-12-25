@@ -179,8 +179,8 @@ static void testcmdroles(Test *t)
     // A role that chats is the user's alone: listed for a new session,
     // not for a task. A built-in role never chats, though it may be named
     os_write(v.os, a, "/r/h.ini",
-             "[role miranda]\nname =  Miranda   Vale \nchat = yes\n"
-             "[role general]\nchat = yes\nname = Gen\n");
+             "[role miranda]\nname =  Miranda   Vale \nkind = chat\n"
+             "[role general]\nkind = chat\nname = Gen\n");
     e->cfg = newconfig(v.os, &a, v.scratch, "/r/h.ini", 0);
     e->ini = e->cfg->ini;
     Slice<Str> all  = rolenames(e, &a, 0);

@@ -757,7 +757,7 @@ struct View {
     Str             effoff;     // why there are none
     Str             role;
     Str             persona;    // the name its role gives the agent, else empty
-    b32             chat;       // a chat ([role] chat): messages only shows no
+    b32             chat;       // a chat ([role] kind): messages only shows no
                                 //   lines for the work, and messages once whole
     Str             parent;     // a subagent's parent session, else empty
     Str             pcall;      // and the parent's task call
@@ -1110,7 +1110,7 @@ static b32 viewtyping(View *v)
 // ask still waiting, a turn's error, marks and rewinds show. An agent's
 // message that begins to stream waits BRIEF_HOLD before it shows, as
 // most that a call follows are short, and would flash as an answer.
-// A chat ([role] chat) has no runs: its work leaves no trace, and every
+// A chat ([role] kind) has no runs: its work leaves no trace, and every
 // message of the agent's shows, those along the way too (chathides).
 
 // Whether a row that is no message of the conversation shows anyway.
@@ -3363,7 +3363,7 @@ static b32 viewrecord(View *v, Arena scratch, EvRec *r)
         v->endpoint = clone(&v->aux, jsonstr(jsonget(j, "endpoint")));
         v->role     = clone(&v->aux, jsonstr(jsonget(j, "role")));
         v->persona  = clone(&v->aux, jsonstr(jsonget(j, "name")));
-        if (jsonflag(jsonget(j, "chat"), 0) && !v->chat) {
+        if (chatrecord(j) && !v->chat) {
             // As a chat from the start, until the user asks for the rest
             v->chat      = 1;
             v->brief     = 1;

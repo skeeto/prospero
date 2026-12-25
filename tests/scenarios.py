@@ -10219,7 +10219,7 @@ kind = builtin
 [role peek]
 tools = read glob
 [role pal]
-chat = true
+kind = chat
 """
 
 
@@ -10373,7 +10373,7 @@ def load_skills(t):
 
 CHATROLE = """[role miranda]
 name = Miranda Vale
-chat = true
+kind = chat
 prompt = You are Miranda. PERSONA-MARK
 """
 
@@ -10404,7 +10404,7 @@ def chat_role(t):
         t.check(got == [("done", 0), ("done", 0), ("done", 0), ("done", 1)], f"turns {got}")
         t.check("got no message" in h.all("nudge", sid)[0]["text"], "asked for a message")
         rec = h.all("session", sid)[0]
-        t.check(rec.get("name") == "Miranda Vale" and rec.get("chat") == 1 and
+        t.check(rec.get("name") == "Miranda Vale" and rec.get("kind") == "chat" and
                 rec.get("role") == "miranda", f"record {rec}")
         sysp = fake_provider.system_of(t.requests()[0]["body"])
         t.check("in a messaging app, as Miranda Vale." in sysp and "coding agent" not in sysp and

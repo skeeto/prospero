@@ -2359,12 +2359,19 @@ static Str importstrip(Arena *a, EvRec *rec, Str line)
     return finish(&b);
 }
 
+// Whether a session record is a chat's ([role] kind). It was "chat":1
+// for a day, before any release.
+static b32 chatrecord(Json *j)
+{
+    return jsonstr(jsonget(j, "kind"))=="chat" || jsonint(jsonget(j, "chat"), 0)==1;
+}
+
 // The session record made anew for where the session now works: in a
 // folder of its own with nofolder (new {nofolder}), its work folder.
 static Str importsession(Arena *a, EvRec *rec, Str cwd, Str model,
                          Str endpoint, Str scratch, Str work, b32 nofolder)
 {
-    static Str const kept[] = {"role", "name", "chat", "prompt", "tools",
+    static Str const kept[] = {"role", "name", "kind", "chat", "prompt", "tools",
                                "edit_format", "steps", "questions"};
     Json *j = rec->root;
     Buf   b(a, 1024 + cwd.len + model.len + endpoint.len + scratch.len + work.len);
