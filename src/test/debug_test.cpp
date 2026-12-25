@@ -20,6 +20,9 @@ static u8 db_source[] = {
 static u8 db_throws[] = {
     #embed "../../tests/plugins/throws.wasm"
 };
+static u8 db_uncaught[] = {
+    #embed "../../tests/plugins/uncaught.wasm"
+};
 static u8 db_shapes[] = {
     #embed "../../tests/plugins/shapes.wasm"
 };
@@ -1583,6 +1586,70 @@ static void testdebugthrows(Test *t, Arena *a)
         expect(t, "debug.exits.result", dbresult(r), "it exited, with code 3 (WASI proc_exit)");
         plugfree(r->p);
     }
+}
+
+// A judgment of uncaught.wasm's with an input of a length, to its stop,
+// which says why it stopped.
+static Str dbuncaught(DbRig *r, i64 serial, iz len)
+{
+    Str input = {allocbytes(r->a, len), len};
+    for (iz i = 0; i < len; i++) {
+        input.data[i] = i && i<len-1 ? 'x' : '"';
+    }
+    dbjudge(r, serial, input);
+    Buf b(r->a, 128);
+    print(&b, dbrun(r));
+    PlugHalt *h = plugheld(r->p);
+    print(&b, ": ");
+    print(&b, !h ? dbresult(r) : h->slot->ended ? Str{h->slot->why, h->slot->whylen} : "?");
+    return finish(&b);
+}
+
+// An exception that nothing catches stops its call as it is thrown, but
+// ends it only once its object is paid for and made: that is one stop
+// all the same, with the reason, though the fuel of a slice runs out in
+// between, or there is no room for the object.
+static void testdebuguncaught(Test *t, Arena *a)
+{
+    Arena  b = *a;
+    DbRig *r;
+    dbload1(&b, &r, {db_uncaught, countof(db_uncaught)}, {}, {});
+    expect(t, "debug.uncaught.load", r->p->problem, "");
+
+    // What a call takes by its length, then one that ends just into its
+    // second slice: the object is 1 KiB, for 32 of fuel or a little more
+    Str const why = "trap (none): it failed: uncaught exception";
+    iz  len[]   = {10000, 20000, 0};
+    i64 spent[] = {0, 0, 0};
+    for (i32 i = 0; i < countof(len); i++) {
+        if (i == 2) {
+            i64 each = (spent[1] - spent[0]) / (len[1] - len[0]);
+            expect(t, "debug.uncaught.each", istr(&b, each>0 && each<32), "1");
+            each = each>0 ? each : 1;
+            len[i] = len[0] + (iz)((PLUG_SLICE + 32 - spent[0]) / each);
+        }
+        i64 stops = r->d.stops;
+        expect(t, "debug.uncaught.why", dbuncaught(r, i+1, len[i]), why);
+        expect(t, "debug.uncaught.stops", istr(&b, r->d.stops - stops), "1");
+        PlugHalt *h = plugheld(r->p);
+        spent[i] = h ? h->slot->callfuel : 0;
+        for (i32 k = 0; k<9 && plugheld(r->p); k++) {
+            dbgo(r, GO_ON);
+            dbrun(r);
+        }
+        expect(t, "debug.uncaught.result", dbresult(r), "it failed: uncaught exception");
+    }
+    expect(t, "debug.uncaught.slice", istr(&b, spent[2]>PLUG_SLICE && spent[2]<=PLUG_SLICE+32),
+           "1");
+
+    i64 stops = r->d.stops;
+    Str full  = dbuncaught(r, 9, 100);
+    expect(t, "debug.uncaught.full", full, "trap (none): it ran out of memory: out of memory");
+    expect(t, "debug.uncaught.full.stops", istr(&b, r->d.stops - stops), "1");
+    expect(t, "debug.uncaught.full.again", istr(&b, r->p->halt.again), "0");
+    dbgo(r, GO_ON);
+    expect(t, "debug.uncaught.full.on", dbrun(r), "");
+    plugfree(r->p);
 }
 
 // End the call, of each kind: what it was for fails at once, and the
@@ -3261,6 +3328,7 @@ static void test_debug(Test *t)
     testdebugkept(t, &a);
     a = perm;
     testdebugthrows(t, &a);
+    testdebuguncaught(t, &a);
     a = perm;
     testdebuginlined(t, &a);
     a = perm;

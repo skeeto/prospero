@@ -5166,9 +5166,9 @@ static int plughook(void *ctx, swashm_DebugEvent *e)
     if (!plugdebugged(p) || s->cancel || s->phase==PH_FINI) {
         return SWASHM_DEBUG_CONTINUE;
     } else if (e->event==SWASHM_EV_FAULT || (e->event==SWASHM_EV_THROW && !e->caught)) {
-        if (!s->exited) {
+        if (!s->exited && p->halt.slot!=s) {
             plughalt(s, HALT_TRAP);  // its frames, as they go now (plugended)
-        }
+        }  // else a throw that nothing catches had no room for its exception
         return SWASHM_DEBUG_CONTINUE;
     } else if (e->event==SWASHM_EV_THROW && s->step.how) {
         // Any frame may catch it, not only those that the step knows
@@ -6190,6 +6190,12 @@ static void plugslotstep(PlugSlot *s, Arena scratch, i64 now, b32 drain,
     }
 
     for (;;) {
+        // A throw that nothing catches stops as it is thrown (plughook),
+        // but may have to pay for its exception yet: no code runs until
+        // the call ends, so end it now, for the stop to say why
+        while (!run.status && p->halt.slot==s && p->halt.kind==HALT_TRAP) {
+            run = plugresume(s, &scratch, s->need);
+        }
         if (!run.status) {
             return;  // goes on at a later step
         } else if (p->halt.slot == s) {

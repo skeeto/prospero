@@ -170,7 +170,7 @@ for macro in ["WRONGSIG64", "WASI64", "EMSC64", "PTR64"]:
           f"-D{macro}=1", "-Wl,--export=prospero_on_tool_call", target="wasm64")
 buildlibc(here / "libc.c", here / "libc.wasm")
 for name in ["deep", "gcbytes", "recimport", "refused-gcimm", "refused-gci16", "throws",
-             "shapes"]:
+             "uncaught", "shapes"]:
     if wanted(here / f"{name}.wasm") and shutil.which("wasm-tools"):
         run(["wasm-tools", "parse", str(here / f"{name}.wat"), "-o", str(here / f"{name}.wasm")])
 buildrust(here / "rust" / "lib.rs", here / "rust.wasm")
