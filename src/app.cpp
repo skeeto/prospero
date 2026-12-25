@@ -734,6 +734,7 @@ struct GuiSession {
     b32          picked;    // in the sidebar's selection (pickable)
     Slice<SkillItem> skills;  // what /name invokes, as its engine lists them
     i64          skillsid;  // that list's skills in flight, 0 if none
+    b32          skillsold; // its engine's configuration changed since
     i64          fetchid;   // skill.fetch in flight, before its prompt
     Str          fetchskill;  // which, and the prompt that follows it
     Str          fetchargs;
@@ -3506,9 +3507,10 @@ static View *sessview(Gui *g, GuiSession *s)
     return s->view;
 }
 
-// The session shown, or none.
 static void draftsend(Gui *, GuiSession *, b32 typing = 0);
+static void guiskills(Gui *, GuiSession *);
 
+// The session shown, or none.
 static void setcur(Gui *g, GuiSession *s)
 {
     if (g->sess && g->sess!=s) {
@@ -3521,6 +3523,9 @@ static void setcur(Gui *g, GuiSession *s)
     g->view = s && s->view ? s->view : g->nosession.view;
     if (s) {
         s->git.stale = 1;  // its branch, asked for again (guigit)
+    }
+    if (s && s->view && s->skillsold) {
+        guiskills(g, s);
     }
     scheddirty(&g->sched);
 }
@@ -5765,10 +5770,15 @@ static void guiprompt(Gui *g, Str text)
 static b32 hostcap(GuiHost *, Str);
 
 // Ask a session's engine for its skills, what /name in the compose box
-// may invoke: as it opens, and as each turn ends (onskills).
+// may invoke: as it opens, as each turn ends, and once shown after its
+// engine's configuration changed (onskills).
 static void guiskills(Gui *g, GuiSession *s)
 {
-    if (!s || s->skillsid || !hostcap(s->host, "skills")) {
+    if (!s) {
+        return;
+    }
+    s->skillsold = 0;  // one in flight is answered as things are now
+    if (s->skillsid || !hostcap(s->host, "skills")) {
         return;
     }
     Arena a = newarena(g->cmdr);
@@ -5908,6 +5918,8 @@ static void guiunqueue(Gui *g, GuiSession *s, i64 item)
     s->unqueue = item;
 }
 
+static void onskillfetch(Gui *, GuiSession *, b32, Str);
+
 // Stop the session's turn, or the fetch of the skill that its next
 // prompt invokes (guiskillgo).
 static void guicancel(Gui *g, GuiSession *s)
@@ -5919,6 +5931,11 @@ static void guicancel(Gui *g, GuiSession *s)
     Buf   b(&a, 128);
     EvOut w = cmdopen(g, &b, CMD_CANCEL, s);
     cmdsend(g, &w, a);
+    if (s->fetchid) {
+        // Over here at once: the reply may be on its way already, or the
+        // engine too old to stop it, and is ignored from now on
+        onskillfetch(g, s, 0, "stopped");
+    }
 }
 
 // Why the session cannot be paused (pause) or continued now, else null:
@@ -8455,9 +8472,11 @@ static void onplugins(Gui *g, Json *j, b32 ok, Str err)
         }
         r.tooled      = jsonint(jsonget(tl, "calls"), 0);
         r.toolfailed  = jsonint(jsonget(tl, "failed"), 0);
-        r.running     = jsonint(jsonget(tl, "running"), 0);
-        r.queued      = jsonint(jsonget(tl, "queued"), 0);
-        r.workers     = jsonint(jsonget(tl, "workers"), 0);
+        Json *wk      = jsonget(k, "work");
+        wk            = wk->type==JSON_OBJECT ? wk : tl;  // an older engine's
+        r.running     = jsonint(jsonget(wk, "running"), 0);
+        r.queued      = jsonint(jsonget(wk, "queued"), 0);
+        r.workers     = jsonint(jsonget(wk, "workers"), 0);
         Json *sk      = jsonget(k, "skills");
         for (Json *x = jsonget(sk, "names")->child; x; x = x->next) {
             r.pskills = push(m, r.pskills, clone(m, jsonstr(x)));
@@ -8889,12 +8908,16 @@ static void onreply(Gui *g, GuiHost *h, Arena scratch, EvRec *r, Str line)
         return;
 
     case CMD_UNQUEUE:
-        // Withdrawn: back in the box, after what it holds, to edit
+        // Withdrawn: back in the box, with what it holds, to edit
         if (q.s && ok) {
             Str text  = jsonstr(jsonget(j, "text"));
             Str draft = draftstr(q.s);
+            // One that invokes a skill (/NAME) goes first, or it wouldn't
+            b32 first = parseskill(text, q.s->skills).skill.len != 0;
+            Str parts[] = {first ? text : draft, first ? draft : text};
             histadopt(q.s);  // a recalled draft is kept, with its chips
-            setdraft(g, q.s, draft.len ? concat(&scratch, concat(&scratch, draft, "\n"), text)
+            setdraft(g, q.s, draft.len ? concat(&scratch, concat(&scratch, parts[0], "\n"),
+                                                parts[1])
                                        : text);
             for (Json *k = jsonget(j, "images")->child; k; k = k->next) {
                 attachnamed(g, q.s, k);  // and its images, attached again
@@ -10741,6 +10764,14 @@ static b32 guiapply(Gui *g, GuiHost *h, Arena a, EvRec *r, Str line)
         return 1;
     case EV_CONFIG:
         h->shellsold = 1;  // their sandboxes too, for the shell pickers
+        // A plugin's skills may have come or gone: for the session shown at
+        // once, the others as they are next (setcur), as asking wakes one
+        for (GuiSession *s = g->sessions; s; s = s->next) {
+            s->skillsold |= s->host==h && s->view && !s->gone;
+        }
+        if (g->sess && g->sess->skillsold) {
+            guiskills(g, g->sess);
+        }
         if (g->sess && g->sess->host==h) {
             g->perms.stale = 1;  // and the Permissions pane's (a thin
         }                        // engine's relayed [sandbox] mode)
@@ -26581,12 +26612,33 @@ static DriveOp pluginsops[] = {
     {OP_WAIT, W_ASK, 0, 0, 10000, ""},
     {OP_MARK, 0, 0, 0, 500, ""},
     {OP_CHECK, CHK_ASKKIND, 0, 0, 0, "plugin|testplug asks about ts_gamma"},
+    // One sent meanwhile waits in the transcript: withdrawn, it is back in
+    // the box as typed, before what that holds, so that it goes as one
+    {OP_MOVE, T_PROMPT, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 200, ""},
+    {OP_TEXT, 0, 0, 0, 200, "/ts-plain Later."},
+    {OP_KEYDOWN, 0, GKEY_ENTER, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_ENTER, 0, 300, ""},
+    {OP_WAIT, W_NAMED, 0, 0, 10000, "withdraw"},
+    {OP_TEXT, 0, 0, 0, 200, "A draft"},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "withdraw"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 600, ""},
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, "/ts-plain Later.\nA draft"},
+    {OP_MOVE, T_PROMPT, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 200, ""},
+    CMDKEY(GKEY_A, 100),
+    {OP_KEYDOWN, 0, GKEY_BACKSPACE, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_BACKSPACE, 0, 200, ""},
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, ""},
     {OP_MOVE, T_ALLOW, 0, 0, 200, ""},
     {OP_DOWN, 0, 0, 0, 60, ""},
     {OP_UP, 0, 0, 0, 300, ""},
     {OP_WAIT, W_SAID, 0, 0, 10000, "Brought."},
     {OP_CHECK, CHK_LASTUSER, 0, 0, 0, "/ts-mine Use what it brings."},
-    {OP_WAIT, W_PLUGTEXT, 0, 0, 5000, "skills|1 loads, 0 failed"},
+    {OP_WAIT, W_PLUGTEXT, 0, 0, 5000, "skills|2 loads, 0 failed"},
     {OP_MOVE, T_INFOBTN, 0, 0, 100, ""},
     {OP_DOWN, 0, 0, 0, 60, ""},
     {OP_UP, 0, 0, 0, 600, ""},
@@ -26596,6 +26648,23 @@ static DriveOp pluginsops[] = {
     {OP_DOWN, 0, 0, 0, 60, ""},
     {OP_UP, 0, 0, 0, 400, ""},
     {OP_CHECK, CHK_NOPOPUP, 0, 0, 0, ""},
+    // Turned off, and on again once a turn has ended without it, its
+    // skills are the box's at once, with no other turn
+    {OP_CFGSET, 0, 0, 0, 0, "plugin skills enabled PROSPERO_TEST_NO"},
+    {OP_WAIT, W_PLUGIN, 0, 0, 10000, "skills|off|"},
+    {OP_PROMPT, 0, 0, 0, 100, "Say hello."},
+    {OP_WAIT, W_SAID, 0, 0, 10000, "Hello!"},
+    {OP_WAIT, W_IDLE, 0, 0, 10000, ""},
+    {OP_CFGSET, 0, 0, 0, 500, "plugin skills enabled PROSPERO_TEST_YES"},
+    {OP_WAIT, W_PLUGIN, 0, 0, 10000, "skills|on|"},
+    {OP_MOVE, T_PROMPT, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 200, ""},
+    {OP_TEXT, 0, 0, 0, 500, "/ts-mi"},
+    {OP_CHECK, CHK_SLASHSEL, 0, 0, 0, "/ts-mine"},
+    CMDKEY(GKEY_A, 100),
+    {OP_KEYDOWN, 0, GKEY_BACKSPACE, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_BACKSPACE, 0, 200, ""},
     // A module in the plugins folder that no section names: Settings
     // lists it, and its page sets it up, off (Settings is open already:
     // the shortcut brings it to the front)

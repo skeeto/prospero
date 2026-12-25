@@ -8793,6 +8793,10 @@ sc_plugin_skill_mcp = sc_plugin_skill
 sc_plugin_skill_late = sc_plugin_skill
 sc_plugin_skill_fork = sc_plugin_skill
 sc_plugin_skill_stop = sc_plugin_skill
+sc_plugin_skill_withdraw = sc_plugin_skill
+sc_plugin_skill_command = sc_plugin_skill
+sc_plugin_skill_worktree = sc_plugin_skill
+sc_plugin_skill_worktree_wait = sc_plugin_skill
 
 
 def sc_plugin_skill_kept(model, n, req):

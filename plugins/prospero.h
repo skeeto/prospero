@@ -259,13 +259,14 @@
 // refused; a hidden skill's are the user's to give. A session that began
 // before the plugin was turned on gets them the same way, but the
 // plugin's other tools only once it is compacted. A subagent, which
-// hasn't read the text, begins without them. A role that names one of
-// them has it from the start, as with a lazy MCP server's, and where the
-// skill can't be loaded, as when [skills] turns it off, only such a role
-// has it. A role that leaves any of them out doesn't have the skill.
-// Tools that come late rewrite the prompt cache once, unless the model
-// takes them in mid-conversation ([model] inline_tools), so leave a tool
-// with little to say out of "tools": it is offered from the start.
+// hasn't read the text, begins without them, as does a fork into another
+// folder, whose prompt is made anew. A role that names one of them has it
+// from the start, as with a lazy MCP server's, and where the skill can't
+// be loaded, as when [skills] turns it off, only such a role has it. A
+// role that leaves any of them out doesn't have the skill. Tools that
+// come late rewrite the prompt cache once, unless the model takes them in
+// mid-conversation ([model] inline_tools), so leave a tool with little to
+// say out of "tools": it is offered from the start.
 //
 // Endpoint and search kinds name themselves; "url" is the default for a
 // configuration that gives none, and "secrets" the names of the secret

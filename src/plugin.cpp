@@ -6874,12 +6874,14 @@ static void putpaths(JsonOut *w, Str key, Slice<Str> paths)
 // Its status, as the plugins command replies: name, path, state,
 // problem, the tools it judges (every one: null), counts, the search
 // kinds its manifest offers and its codec calls' counts (null without
-// both codec handlers), the tools it offers and their calls' counts
-// (null without prospero_tool), the skills it offers and theirs (null
-// without prospero_skill), its folders, the hosts it may reach, the
-// names of its secrets that are set, the imports it uses that wait, its
-// records (null if it takes none), what its main instance's call waits
-// for (null for nothing), its log's path, and its lines after since.
+// both codec handlers), its workers and the calls they run and that
+// wait for one (null without either's handler), the tools it offers and
+// their calls' counts (null without prospero_tool), the skills it offers
+// and theirs (null without prospero_skill), its folders, the hosts it
+// may reach, the names of its secrets that are set, the imports it uses
+// that wait, its records (null if it takes none), what its main
+// instance's call waits for (null for nothing), its log's path, and its
+// lines after since.
 static void putplugin(JsonOut *w, Plugin *p, i64 since)
 {
     putobject(w);
@@ -6917,19 +6919,29 @@ static void putplugin(JsonOut *w, Plugin *p, i64 since)
     } else {
         putnull(w);
     }
+    i32 running = 0;
+    i32 workers = 0;
+    for (i32 i = 1; i < PLUG_SLOTS; i++) {
+        running += p->slots[i].job != 0;
+        workers += p->slots[i].inst != 0;
+    }
+    putkey(w, "work");
+    if (p->hastool || p->hasskill) {
+        putobject(w);
+        putintkey(w, "running", running);
+        putintkey(w, "queued", p->ntjobs);
+        putintkey(w, "workers", workers);
+        putend(w);
+    } else {
+        putnull(w);
+    }
     putkey(w, "tools");
     if (p->hastool) {
-        i32 running = 0;
-        i32 workers = 0;
-        for (i32 i = 1; i < PLUG_SLOTS; i++) {
-            running += p->slots[i].job != 0;
-            workers += p->slots[i].inst != 0;
-        }
         putobject(w);
         putpaths(w, "names", p->toolnames);
         putintkey(w, "calls", p->tooled);
         putintkey(w, "failed", p->toolfailed);
-        putintkey(w, "running", running);
+        putintkey(w, "running", running);  // again, for an older window
         putintkey(w, "queued", p->ntjobs);
         putintkey(w, "workers", workers);
         putend(w);

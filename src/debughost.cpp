@@ -467,7 +467,7 @@ static void debugoff(Engine *e, PlugDebug *d, Arena scratch)
         }
     }
     for (SkillFetch *f = e->skillfetches; f; f = f->next) {
-        if (f->plugin == d->name) {
+        if (f->plugin==d->name && !f->held) {
             f->by = os_ticks(e->os) + p->conf.tooltimeout + 10*SEC;
         }
     }

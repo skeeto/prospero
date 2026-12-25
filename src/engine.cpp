@@ -744,6 +744,7 @@ struct SkillFetch {
     b32         over;     // the body passed SKILL_FETCHMAX: cancelled
     b32         retried;  // once, after the computer's connection broke
     i64         by;       // its deadline, in ticks
+    b32         held;     // a plugin's, asked once the worktree is made
     i64         cmd;      // a skill.fetch's id, else 0, the skill tool's
     Str         args;     // the tool's arguments
 };
@@ -3527,6 +3528,7 @@ static void mcplazycheck(Session *, Arena);
 static b32  busy(Session *);
 static void setpause(Session *, Arena, b32 on);
 static b32  pausehold(Session *);
+static Str  sidecarget(Engine *, Arena *, Str sid, Str name, iz max);
 static void holdstep(Session *, Arena);
 static i32  get32(Str);
 static i64  get64(Str);
@@ -14624,8 +14626,10 @@ static Skills sessskills(Session *s, Arena *a)
     }
     iz own = r.list.len;
     for (iz i = 0; i < plugs.len; i++) {
-        if (skillbyname(r.list, plugs[i].name) || !plugskillfor(s, *a, &plugs[i])) {
-            // the user's own takes its place, or its tools aren't for it
+        if (plugs[i].off || skillbyname(r.list, plugs[i].name) ||
+                !plugskillfor(s, *a, &plugs[i])) {
+            // turned off where its plugin comes from, the user's own takes
+            // its place, or its tools aren't for the session
         } else if (r.list.len >= SKILL_MAX) {
             Str why = concat(a, concat(a, "the plugin ", plugs[i].plugin), "'s ");
             r.skipped = push(a, r.skipped, concat(a, concat(a, why, plugs[i].name),
@@ -14996,11 +15000,12 @@ static SkillUse skillinvoke(Session *s, Arena *a, Str name, Str args)
     if (!k) {
         r.err = concat(a, "no such skill: ", utf8head(name, SKILL_NAME));
         return r;
-    } else if (k->builtin) {
+    }
+    r.skill = k->name;
+    if (k->builtin) {
         r.text = skillprompt(a, k, builtinbody(s->e, a), args);
         return r;
     }
-    r.skill = k->name;
     if (k->plugin.len) {
         SkillCopy *c = skillcopyof(s, k->name);
         if (!c || !c->text.data || c->plugin!=k->plugin || c->args!=trim(args)) {
@@ -15392,20 +15397,35 @@ static b32 skillfetching(Session *s)
     return 0;
 }
 
+// An archived session that ends its work lets its worktree go, which that
+// may have made anew: now, if none of its turns runs.
+static void wtaway(Session *s, Arena scratch)
+{
+    if (!busy(s) && s->wt.name.len &&
+            sidecarget(s->e, &scratch, s->sid, "archived", 16).data) {
+        s->e->wtdue = push(&s->e->perm, s->e->wtdue, clone(&s->e->perm, s->sid));
+    }
+}
+
 // The fetches for s, which goes, or whose user stops them: a frontend's
 // told why, from the fetch's own memory, the tool's not.
-static void skillfetchdrop(Engine *e, Session *s, Str why)
+static void skillfetchdrop(Engine *e, Session *s, Arena scratch, Str why)
 {
+    b32 any = 0;
     for (SkillFetch *f = e->skillfetches; f;) {
         if (f->s == s) {
             if (f->cmd) {
                 reply(e, f->arena, f->cmd, 0, why, s->sid);
+                any = 1;
             }
             skillfetchfree(e, f);
             f = e->skillfetches;
         } else {
             f = f->next;
         }
+    }
+    if (any) {
+        wtaway(s, scratch);
     }
 }
 
@@ -21930,14 +21950,14 @@ static b32 plugtoolfor(Session *s, Arena scratch, CfgPlug *p, Str name)
 
 // Whether a new prefix leaves out a plugin's tool that the session may
 // have, as one of the plugin's skills explains it: unless the role names
-// the tool, the session had it already (a compaction's, had), or it
-// loads such a skill in the prompt itself (loaded).
+// the tool, the prefix before had it (a compaction's, had), or it loads
+// such a skill in the prompt itself (loaded).
 static b32 plugtoolshut(Session *s, CfgPlug *p, Str name, Slice<PlugTool> had,
                         Slice<Str> loaded)
 {
     b32 shut = cfgtoolheld(p, name) && !cmdallowed(s->mcpfilter, name, 1);
     for (iz i = 0; i < had.len; i++) {
-        shut &= !(had[i].name==name && had[i].plugin==p->name);
+        shut &= !(had[i].name==name && had[i].plugin==p->name && !had[i].since);
     }
     for (iz i = 0; i < loaded.len; i++) {
         CfgSkillOf k = cfgskillof(s->e->cfg, loaded[i]);
@@ -21970,7 +21990,9 @@ static Str plugtoolfull(Arena *a, CfgPlug *p, Str name)
 // The plugins' tools the session offers, as its prefix is built:
 // s->ptools, and their tools' JSON array in a, or null for none. Those
 // of the prefix before, if any, and the skills this one loads give it
-// tools held back (plugtoolshut).
+// tools held back (plugtoolshut). One that joined before there was a
+// prefix, with a first prompt that waited for its worktree, isn't the
+// prefix's, but joins it again (logprefix).
 static Str plugoffer(Session *s, Arena *a, Slice<Str> loaded)
 {
     Config         *c   = s->e->cfg;
@@ -21991,6 +22013,11 @@ static Str plugoffer(Session *s, Arena *a, Slice<Str> loaded)
             }
             s->ptools = push(&s->perm, s->ptools, plugtoolrow(&s->perm, p, t));
             tools     = push(a, tools, plugtooljson(a, p->name, t));
+        }
+    }
+    for (iz i = 0; i<had.len && s->ptools.len<PLUG_TOOLS; i++) {
+        if (had[i].since && !plugtoolof(s, had[i].name)) {
+            s->ptools = push(&s->perm, s->ptools, had[i]);
         }
     }
     return tools.len ? plugtoolarray(a, tools) : Str{};
@@ -22229,6 +22256,7 @@ static Slice<Skill> plugskills(Engine *e, Arena *a)
                 k.name   = p->skills[j].name;
                 k.desc   = p->skills[j].desc;
                 k.hidden = p->skills[j].hidden;
+                k.off    = p->skills[j].off;
                 k.plugin = p->name;
                 r = push(a, r, k);
             }
@@ -22256,14 +22284,16 @@ static b32 plugskillfor(Session *s, Arena scratch, Skill *k)
 
 // The tools a session gains as it loads the skill of a name: those held
 // back that a plugin's skill of that name explains, which the session
-// may have and lacks, as far as it has room for them.
+// may have and lacks, as far as it has room for them. None of the name
+// of a command it began with, which it keeps when that has gone from the
+// configuration.
 static Slice<CfgToolOf> skillgives(Session *s, Arena *a, Str name)
 {
     Slice<CfgToolOf> r = {};
     CfgSkillOf       k = cfgskillof(s->e->cfg, name);
     for (iz i = 0; k.skill && i<k.skill->tools.len; i++) {
         Str tool = k.skill->tools[i];
-        if (plugtoolfor(s, *a, k.plug, tool) && !plugtoolof(s, tool) &&
+        if (plugtoolfor(s, *a, k.plug, tool) && !plugtoolof(s, tool) && !cmdtoolof(s, tool) &&
                 s->ptools.len+r.len<PLUG_TOOLS) {
             r = push(a, r, cfgtoolof(s->e->cfg, *a, tool));
         }
@@ -22335,7 +22365,8 @@ static void skilljoin(Session *s, Arena scratch, Str name)
     CfgSkillOf k = cfgskillof(s->e->cfg, name);
     for (iz i = 0; k.skill && i<k.skill->tools.len; i++) {
         Str tool = k.skill->tools[i];
-        if (plugtoolfor(s, scratch, k.plug, tool) && !plugtoolof(s, tool)) {
+        if (plugtoolfor(s, scratch, k.plug, tool) && !plugtoolof(s, tool) &&
+                !cmdtoolof(s, tool)) {
             Str full = plugtoolfull(&scratch, k.plug, tool);
             note(s, scratch, "warn", full);
         }
@@ -22400,36 +22431,63 @@ static Str plugskillinput(Session *s, Arena *a, Str call, Str name, Str args)
     return finish(&b);
 }
 
+// Why a plugin can't be asked for its skills' texts now, else null.
+static Str plugskillno(Arena *a, Plugin *p)
+{
+    if (!p) {
+        return "isn't loaded";
+    } else if (p->state == PLUGIN_OFF) {
+        return "is off (enabled = no)";
+    } else if (p->state == PLUGIN_FAILED) {
+        return concat(a, concat(a, "isn't working (", p->problem), ")");
+    } else if (!p->hasskill) {
+        return "doesn't export prospero_skill, so its skills have no text";
+    }
+    return {};
+}
+
+// Ask a fetch's plugin, its time beginning. Null if asked, else why not.
+static Str plugskillsend(SkillFetch *f, Arena *scratch)
+{
+    Session *s  = f->s;
+    Plugin  *p  = plugnamed(s->e, f->plugin);
+    Str      no = plugskillno(scratch, p);
+    if (no.len) {
+        return no;
+    }
+    Str input = plugskillinput(s, scratch, f->cmd ? Str{} : s->calls[s->callidx].id,
+                               f->name, f->args);
+    i64 by    = os_ticks(s->e->os) + p->conf.tooltimeout;
+    f->held   = 0;
+    f->job    = ++s->plugserial;
+    f->by     = by + 10*SEC;  // should the plugin not end it then
+    return plugsubmit(p, PJ_SKILL, input, by, s->sid, f->job);
+}
+
 // Ask a plugin for the text of its skill k, for a skill.fetch (cmd) or
 // the skill tool, with what it was given (args): plugskilled takes it.
-// Null if it can't be asked, with why, made in the scratch, which
-// advances past it.
+// A skill.fetch comes before its prompt's turn, so it asks for the
+// session's worktree as that would (wtgate), and the plugin, which may
+// read the project, is asked once it is there (skillheldgo). Null if it
+// can't be asked, with why, made in the scratch, which advances past it.
 static SkillFetch *plugskillstart(Session *s, Arena *scratch, Skill *k, i64 cmd,
                                   Str args, Str *why)
 {
-    Engine *e  = s->e;
-    Plugin *p  = plugnamed(e, k->plugin);
-    Str     no = {};
-    if (!p) {
-        no = "isn't loaded";
-    } else if (p->state == PLUGIN_OFF) {
-        no = "is off (enabled = no)";
-    } else if (p->state == PLUGIN_FAILED) {
-        no = concat(scratch, concat(scratch, "isn't working (", p->problem), ")");
-    } else if (!p->hasskill) {
-        no = "doesn't export prospero_skill, so its skills have no text";
-    }
+    Engine     *e  = s->e;
+    Str         no = plugskillno(scratch, plugnamed(e, k->plugin));
+    SkillFetch *f  = 0;
     args = trim(args);
-    SkillFetch *f = no.len ? 0 : skillfetchnew(s, k, cmd, args, PLUGSKILL_MEM + args.len);
-    if (f) {
-        Str input = plugskillinput(s, scratch, cmd ? Str{} : s->calls[s->callidx].id,
-                                   k->name, args);
-        i64 by    = os_ticks(e->os) + p->conf.tooltimeout;
-        f->job    = ++s->plugserial;
-        f->by     = by + 10*SEC;  // should the plugin not end it then
-        no        = plugsubmit(p, PJ_SKILL, input, by, s->sid, f->job);
-    } else if (!no.len) {
+    if (no.len) {
+        // not asked
+    } else if (!(f = skillfetchnew(s, k, cmd, args, PLUGSKILL_MEM + args.len))) {
         no = "has no memory left for another call";
+    } else if (!cmd || wtgate(s, *scratch, 0)) {
+        no = plugskillsend(f, scratch);
+    } else if (wtjobfor(e, s->wt.path)) {
+        f->held = 1;
+        f->by   = I64MAX;  // as for a turn, git takes the time it takes
+    } else {
+        no = "wasn't asked, as the session's worktree cannot be made";
     }
     if (no.len) {
         if (f) {
@@ -22487,6 +22545,9 @@ static void plugskillend(Engine *e, SkillFetch *f, Arena scratch, Str text, Str 
     if (cmd) {
         why = why.len ? concat(&scratch, "not ", skilloneline(&scratch, why)) : why;
         reply(e, scratch, cmd, !why.len, why, s->sid);
+        if (why.len) {
+            wtaway(s, scratch);  // no prompt comes, as a rule
+        }
         return;
     }
     setstate(s, S_IDLE);
@@ -22500,6 +22561,31 @@ static void plugskillend(Engine *e, SkillFetch *f, Arena scratch, Str text, Str 
         toolend(s, scratch, "ok", t, 0, 0, {}, 0);
     }
     nexttool(s, scratch);
+}
+
+// Git's job for a worktree ended: the plugins whose skills' texts wait
+// for it are asked, or, with err, why it can't be made, the fetches end.
+// Those waiting on a removal wait on, as the worktree is asked for anew.
+static void skillheldgo(Engine *e, Arena scratch, Str path, Str err)
+{
+    for (SkillFetch *f = e->skillfetches, *next; f; f = next) {
+        next = f->next;
+        if (!f->held || f->s->wt.path!=path) {
+            continue;
+        }
+        Arena a  = scratch;
+        Str   no = "wasn't asked, as the session's worktree cannot be made";
+        if (err.len) {
+            no = concat(&a, concat(&a, no, ": "), err);
+        } else if (wtgate(f->s, a, 0)) {
+            no = plugskillsend(f, &a);
+        } else if (wtjobfor(e, path)) {
+            continue;
+        }
+        if (no.len) {
+            plugskillend(e, f, a, {}, no, 0);
+        }
+    }
 }
 
 // A skill's call ended: its reply, or its reply body when it set one, is
@@ -24713,7 +24799,6 @@ static Str cleantitle(Arena *a, Str text, iz max)
 }
 
 static Str sidecarput(Engine *, Arena, Str sid, Str name, Str data);
-static Str sidecarget(Engine *, Arena *, Str sid, Str name, iz max);
 
 // Title the session, by "auto" (its first prompt, or a subagent's task),
 // by "model" (titling, with what its request used) or by "user"
@@ -24991,11 +25076,7 @@ static void endturn(Session *s, Arena scratch, Str why, Str err)
     if (!busy(s)) {
         arm(s, T_PARK, parkafter(s->e));
     }
-    if (!busy(s) && s->wt.name.len &&
-            sidecarget(s->e, &scratch, s->sid, "archived", 16).data) {
-        // Archived while it worked: its worktree may go now
-        s->e->wtdue = push(&s->e->perm, s->e->wtdue, clone(&s->e->perm, s->sid));
-    }
+    wtaway(s, scratch);
     if (!busy(s)) {
         wtagain(s->e);  // those that waited for it
     }
@@ -25600,7 +25681,7 @@ static void dropsession(Engine *e, Session *s)
         os_release(e->os, s->desk.region);
     }
     webstop(s);
-    skillfetchdrop(e, s, "the session closed");
+    skillfetchdrop(e, s, s->attempt, "the session closed");
     plugtoolstop(s);
     Region *r1 = s->perm.region;
     os_release(e->os, s->aregion);
@@ -26932,6 +27013,9 @@ static i32 reprefix(Session *s, Arena scratch)
     Str   oldwarn = s->cmdwarn;  // told already, as it began or compacted
     Shell from = s->shellfrom;
     s->shellfrom = s->te.shell.path.len ? s->te.shell : from;
+    for (iz i = 0; i < s->ptools.len; i++) {
+        s->ptools[i].since = 0;  // what joined the old prefix, the new one has
+    }
     buildprefix(s, scratch);
     s->shellfrom = from;
     s->shellmiss = {};
@@ -27094,7 +27178,6 @@ static void getcmdrows(Arena *a, Session *s, Json *rows)
 // join it again, after its record, so that a rewind drops them.
 static void logprefix(Session *s, Arena scratch)
 {
-    Slice<ToolAdd>  adds = s->tooladds;
     Slice<PlugTool> late = {};
     iz              own  = 0;
     for (iz i = 0; i < s->ptools.len; i++) {
@@ -27163,16 +27246,20 @@ static void logprefix(Session *s, Arena scratch)
     putplugrows(&w.json, s->ptools);
     ssend(s, &w);
 
-    for (iz i = 0; i < adds.len; i++) {
-        Slice<PlugTool> rows = {};
-        for (iz j = 0; j < late.len; j++) {
-            if (late[j].since == adds[i].seq) {
-                rows = push(&scratch, rows, late[j]);
-            }
+    Slice<PlugTool> rows = {};
+    Slice<Str>      defs = {};
+    for (iz i = 0; i<late.len && s->ptools.len+rows.len<PLUG_TOOLS; i++) {
+        // As they are now: one may have gone since, or be the prefix's own
+        CfgToolOf t = cfgtoolof(s->e->cfg, scratch, late[i].name);
+        if (t.plug && t.plug->name==late[i].plugin && !plugtoolof(s, late[i].name) &&
+                !cmdtoolof(s, late[i].name) && plugtoolfor(s, scratch, t.plug, late[i].name)) {
+            rows = push(&scratch, rows, plugtoolrow(&s->perm, t.plug, t.tool));
+            defs = push(&scratch, defs, plugtooljson(&scratch, t.plug->name, t.tool));
         }
-        if (rows.len) {
-            plugtooljoin(s, scratch, rows, adds[i].tools);
-        }
+    }
+    if (rows.len) {
+        Str more = plugtoolarray(&scratch, defs);
+        plugtooljoin(s, scratch, rows, more);
     }
 }
 
@@ -31129,7 +31216,9 @@ static void cmdopen(Engine *e, Arena scratch, i64 id, Json *j)
 }
 
 // unqueue {sid, item}: withdraw a queued message (queue's id) not yet
-// taken in, replying with its text whole, else an error.
+// taken in, replying with its text whole, else an error. One invoking a
+// skill comes back as typed, "/NAME args", as from a rewind: sent again,
+// the skill is used anew, and brings its tools.
 static void cmdunqueue(Engine *e, Session *s, Arena scratch, i64 id, i64 item)
 {
     Slice<Queued> *lists[] = {&s->steers, &s->queued};
@@ -31144,6 +31233,7 @@ static void cmdunqueue(Engine *e, Session *s, Arena scratch, i64 id, i64 item)
                 (*l)[n-1] = (*l)[n];
             }
             l->len--;
+            q.text = q.skill.len ? skilltyped(&scratch, q.text) : q.text;
             Buf   b(&scratch, 256 + q.text.len + q.text.len/8 + 128*q.images.len +
                     128*q.files.len);
             EvOut w = evbegin(&b, s->sid, 0, os_time(e->os), EV_REPLY);
@@ -36606,7 +36696,7 @@ static void command(Engine *e, Arena scratch, Str line)
         }
         for (Session *t = e->sessions; t; t = t->next) {
             cancelturn(t, scratch);
-            skillfetchdrop(e, t, "the engine is stopping");
+            skillfetchdrop(e, t, scratch, "the engine is stopping");
             stopjobs(t, scratch, 1);
         }
         farstop(e, scratch, 1);
@@ -36649,7 +36739,7 @@ static void command(Engine *e, Arena scratch, Str line)
         // As quit does, but running on: a background host's "Stop all"
         for (Session *t = e->sessions; t; t = t->next) {
             cancelturn(t, scratch);
-            skillfetchdrop(e, t, "stopped");
+            skillfetchdrop(e, t, scratch, "stopped");
             stopjobs(t, scratch, 0);
         }
         farstop(e, scratch, 0);
@@ -36946,7 +37036,7 @@ static void command(Engine *e, Arena scratch, Str line)
     case CMD_CANCEL:
         reply(e, scratch, id, 1, {}, sid);
         cancelturn(s, scratch);
-        skillfetchdrop(e, s, "stopped");  // a prompt's to come: the turn's ended above
+        skillfetchdrop(e, s, scratch, "stopped");  // a prompt's to come: the turn's ended above
         taskquit(s, scratch);
         return;
     case CMD_PAUSE:

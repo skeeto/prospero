@@ -5937,6 +5937,57 @@ def relay_plugin_skill(t):
         rl.stop = True
 
 
+@scenario
+def relay_offer_skills(t):
+    """An engine's offer says which of a plugin's skills [skills] turns off
+    there or makes the user's alone; all are off with [skills] off, and
+    nothing is said without either."""
+    with open(t.config, newline="") as f:
+        base = f.read()
+    path = os.path.join(PLUGINS, "testskill.wasm")
+    c = None
+    for text, off, hidden in (
+            ("", None, None),
+            ("[skills]\ndisabled = ts-plain other\nhidden = ts-guide ts-plain\n",
+             ["ts-plain"], ["ts-guide"]),
+            ("[skills]\nenabled = no\n", ["ts-guide", "ts-more", "ts-mine", "ts-plain"], None)):
+        with open(t.config, "w", newline="") as f:
+            f.write(base + f"\n[plugin x]\npath = {path}\n" + text)
+        if not c:
+            c = Client(t)
+            c.attach()
+            c.call("hello")
+        c.call("config.get")  # reads it again
+        got = [p for p in c.call("offer")["offer"].get("plugins", []) if p["name"] == "x"]
+        t.check(len(got) == 1 and got[0].get("skills_off") == off and
+                got[0].get("skills_hidden") == hidden, f"{text!r}: {got}")
+
+
+@scenario
+def relay_plugin_skill_set(t):
+    """What [skills] says of a delivered plugin's skills on its computer
+    holds on the thin host: one turned off is gone, its tools held back
+    still, and one made the user's alone is that."""
+    thinconfig(t)
+    model = t.model("relay_plugin")
+    sk, mod = plugoffer("sk", "testskill", skills_off=["ts-plain", "ts-mine", "../x", 7],
+                        skills_hidden=["ts-guide"])
+    c, rl = relayclient(t, model, plugins=[sk], plugmods={"sk": mod})
+    try:
+        RELAYPLUG["calls"] = [("ts_alpha", {}), ("ts_gamma", {}), ("skill", {"name": "ts-plain"})]
+        _, te = relayturn(t, c, "go")
+        sid = c.call("new", cwd=t.work)["sid"]
+        got = [(k["name"], k["hidden"]) for k in c.call("skills", sid=sid)["skills"]
+               if k["name"].startswith("ts-")]
+        t.check(got == [("ts-guide", True), ("ts-more", False)], f"skills {got}")
+        t.check(len(te) == 3 and all(e["status"] == "error" for e in te) and
+                "which only the user can load, with /ts-guide" in te[0]["text"] and
+                "comes with" not in te[1]["text"] and
+                'No skill is named "ts-plain"' in te[2]["text"], f"calls {te}")
+    finally:
+        rl.stop = True
+
+
 # Debugging plugins (src/debughost.cpp): stops's lines, by the comment
 # //@NAME that ends each, and its source's path as its build has it
 

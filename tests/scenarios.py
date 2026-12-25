@@ -29849,7 +29849,9 @@ def plugin_skill(t):
             [[{"name": "ts_alpha", "plugin": "x", "ro": True},
               {"name": "ts_beta", "plugin": "x"}]], f"joined {joined}")
     t.check(ps["x"].get("skills") == {"names": ["ts-guide", "ts-more", "ts-mine", "ts-plain"],
-                                      "calls": 4, "failed": 0}, f"status {ps['x']}")
+                                      "calls": 4, "failed": 0} and
+            ps["x"].get("work", {}).get("running") == 0 and ps["x"]["work"]["queued"] == 0 and
+            ps["x"]["work"]["workers"] >= 1, f"status {ps['x']}")
     log = pluglog(t, "x")
     t.check(log.count("testskill: gives ") == 4 and "gives ts-mine" not in log, f"log {log!r}")
 
@@ -29937,6 +29939,220 @@ def plugin_skill_prompt(t):
     t.check(rc == 0, f"headless exit {rc}")
     log = pluglog(t, "x")
     t.check("a skill is no longer wanted, so its call is cancelled" in log, f"log: {log!r}")
+
+
+@scenario(bound=30)
+def plugin_skill_withdraw(t):
+    """A /NAME that waits in the queue comes back from there as typed, a
+    plain message that only looks like one as it is; sent again, the
+    skill's text is asked for anew, and its tools join."""
+    plugin(t, "x", "testskill")
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+
+        def fetch():
+            r = h.call("skill.fetch", sid=sid, name="ts-mine", args="go on")
+            t.check(r.get("ok") == 1, f"fetched {r}")
+        h.send("prompt", sid=sid, text=json.dumps([loadskill("ts-plain", "wait 3000")]))
+        h.wait(lambda e: e.get("ev") == "tool.start" and e.get("sid") == sid)
+        plain = '<skill name="x">\nhi\n</skill>'
+        for kind, more, want in (("steer", {"skill": "ts-mine", "text": "go on"}, "/ts-mine go on"),
+                                 ("prompt", {"skill": "ts-mine", "text": "go on"},
+                                  "/ts-mine go on"),
+                                 ("prompt", {"skill": "prospero", "text": ""}, "/prospero"),
+                                 ("steer", {"text": plain}, plain)):
+            if more.get("skill") == "ts-mine":
+                fetch()
+            seen = len(h.all("queue", sid))
+            r = h.call(kind, sid=sid, **more)
+            t.check(r.get("ok") == 1, f"{kind} {more}: {r}")
+            h.wait(lambda e: [q for q in h.all("queue", sid)[seen:] if q["items"]])
+            item = [q for q in h.all("queue", sid)[seen:] if q["items"]][-1]["items"][-1]["id"]
+            r = h.call("unqueue", sid=sid, item=item)
+            t.check(r.get("ok") == 1 and r.get("text") == want, f"withdrawn {kind} {more}: {r}")
+        t.check(ended(h, sid, 1)["why"] == "done", "the turn")
+        fetch()
+        r = h.call("prompt", sid=sid, skill="ts-mine", text="go on")
+        t.check(r.get("ok") == 1 and ended(h, sid, 2)["why"] == "done", f"sent again {r}")
+        got = skillsteps(t, h, sid, 3, ["ts_gamma", {}])
+        t.check(got == [("ok", "ts_gamma ran")], f"called {got}")
+        offered = [testtools(q) for q in t.requests()]
+        t.check(offered == [["ts_free"]]*2 + [["ts_free", "ts_gamma"]]*3, f"offered {offered}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=30)
+def plugin_skill_command(t):
+    """A [command] of a held-back tool's name, gone from the configuration
+    since the session began, still has the name there: the skill brings
+    its other tools alone, and says so, no name offered twice."""
+    P = argvprog(t, t.host.join(t.base, "bin"), "printargs")
+    plugin(t, "x", "testskill")
+    base = t.host.read(t.config)
+    addconfig(t, f"[command ts_alpha]\nprogram = {P.program}\n"
+                 f"usage = ts_alpha {P.hidden}<word>\n")
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        skillsteps(t, h, sid, 1, ["ts_free", {}])
+        t.host.write(t.config, base)
+        h.call("config.get")  # reads it again
+        got = skillsteps(t, h, sid, 2, loadskill("ts-guide"), ["ts_beta", {}], ["ts_alpha", {}])
+        t.check(got[:2] == [("ok", "The text of ts-guide.\n\nThis skill's tool is yours from now "
+                                   "on: ts_beta."), ("ok", "ts_beta ran")], f"brought {got}")
+        t.check(len(got) == 3 and got[2][0] != "ok" and
+                "changed in the settings since this session began" in got[2][1], f"kept {got}")
+        warns = [e["text"] for e in h.all("note", sid) if e.get("level") == "warn"]
+        t.check(not [w for w in warns if "64" in w], f"no warning {warns}")
+        h.call("close", sid=sid, forget=1)
+        t.check(h.call("open", sid=sid).get("ok") == 1, "opened again")
+        skillsteps(t, h, sid, 3, ["ts_free", {}])
+        offered = [testtools(q) for q in t.requests()]
+        t.check(offered[0] == offered[2] and sorted(offered[0]) == ["ts_alpha", "ts_free"] and
+                all(sorted(x) == ["ts_alpha", "ts_beta", "ts_free"] for x in offered[3:]),
+                f"offered {offered}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=60)
+def plugin_skill_worktree(t):
+    """A plugin's skill as /NAME in a worktree session reads the project:
+    the plugin is asked once the worktree is there, made anew if it went.
+    Stopped meanwhile, it is not asked; nor when git can't make the
+    worktree, which the reply says, once."""
+    env = gitrepo(t)
+    plugin(t, "x", "testskill")
+    path = os.path.join(os.path.realpath(t.work), ".prospero", "worktrees", "wt")
+    h = t.headless(env=wtkeep(env))
+
+    def fetch(args="read README"):
+        return h.send("skill.fetch", sid=sid, name="ts-plain", args=args)
+
+    def replied(i, timeout=30):
+        return h.wait(lambda e: e.get("ev") == "reply" and e.get("id") == i, timeout)
+
+    def asked():
+        return pluglog(t, "x").count("testskill: gives ts-plain")
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake",
+                     worktree={"name": "wt"})["sid"]
+        want = '<skill name="ts-plain">\nread 6: hello\n</skill>\n\nread README'
+        for turn in (1, 2):  # as it is made, and once it went
+            r = replied(fetch())
+            t.check(r.get("ok") == 1 and len(wtnews(h, path, "made")) == turn, f"{turn}: {r}")
+            h.call("prompt", sid=sid, skill="ts-plain", text="read README")
+            t.check(ended(h, sid, turn)["why"] == "done", f"turn {turn}")
+            last = [m for m in t.requests()[-1]["body"]["messages"] if m["role"] == "user"][-1]
+            t.check(last["content"] == want, f"read {last['content']!r}")
+            shutil.rmtree(path)
+        # The prefix has the project, logged once
+        t.check(len(prefixes(t, sid)) == 1, f"{len(prefixes(t, sid))} prefixes")
+
+        # git refuses: the branch is checked out elsewhere
+        gitrun(t, env, "worktree", "prune")
+        other = os.path.join(t.base, "other")
+        gitrun(t, env, "worktree", "add", "-q", other, "prospero/wt")
+        n = asked()
+        r = replied(fetch())
+        t.check(r.get("ok") == 0 and r.get("err", "").startswith(
+                "not loaded: the plugin x wasn't asked, as the session's worktree cannot be made: ")
+                and asked() == n, f"refused {r}")
+        gitrun(t, env, "worktree", "remove", other)
+        r = replied(fetch())
+        t.check(r.get("ok") == 1 and os.path.exists(os.path.join(path, "README")), f"then {r}")
+
+        # Archived, its worktree goes; made for a skill that then isn't
+        # loaded, it goes again
+        n = len(wtnews(h, path))
+        h.call("archive", sid=sid, on=1)
+        wtgoes(t, h, path, n, branch="deleted")
+        for args in ("decline", "wait 60000"):
+            n = len(wtnews(h, path))
+            i = fetch(args)
+            h.wait(lambda e: len(wtnews(h, path)) > n)
+            if args != "decline":
+                h.call("cancel", sid=sid)
+            t.check(replied(i).get("ok") == 0, args)
+            wtgoes(t, h, path, n + 1, branch="deleted")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=60)
+def plugin_skill_worktree_wait(t):
+    """While git still makes a session's worktree, a plugin's skill waits
+    to be asked, and a stop ends that at once. A skill that needs no
+    asking, the user's own of the plugin's name, goes with the first
+    prompt: its tools join after the prefix, made with the worktree, and
+    a rewind takes them away; a role's own stay, offered once."""
+    if os.name == "nt":
+        raise Skip("a hook in sh")
+    env = gitrepo(t)
+    plugin(t, "x", "testskill")
+    addconfig(t, "[role gamma]\ndescription = Gamma\ntools = * ts_gamma\n")
+    home = skillhome(t)
+    go = os.path.join(t.base, "go")
+    hook = os.path.join(t.work, ".git", "hooks", "post-checkout")
+    with open(hook, "w") as f:
+        f.write(f"#!/bin/sh\nfor i in $(seq 200); do test -e '{go}' && break; sleep 0.1; done\n")
+    os.chmod(hook, 0o755)
+    h = t.headless(env={**home, **wtkeep(env)})
+    try:
+        def new(name, **kw):
+            return h.call("new", cwd=t.work, model=t.model, endpoint="fake",
+                          worktree={"name": name}, **kw)["sid"]
+
+        def replied(i):
+            return h.wait(lambda e: e.get("ev") == "reply" and e.get("id") == i)
+        sid = new("held")
+        for how in ("cancel", "stop", None):
+            i = h.send("skill.fetch", sid=sid, name="ts-plain", args="")
+            time.sleep(0.3)
+            t.check(not [e for e in h.all("reply") if e.get("id") == i] and
+                    "gives ts-plain" not in pluglog(t, "x"), f"{how}: it waits")
+            if how:
+                h.call(how, **({"sid": sid} if how == "cancel" else {}))
+                r = replied(i)
+                t.check(r.get("ok") == 0 and r.get("err") == "stopped", f"{how}: {r}")
+        open(go, "w").close()
+        t.check(replied(i).get("ok") == 1 and pluglog(t, "x").count("gives ts-plain") == 1,
+                "asked once")
+
+        skillput(t, t.host.join(home["XDG_CONFIG_HOME"], "prospero", "skills"), "ts-mine",
+                 "---\ndescription: Mine\n---\nMINE\n")
+        for name, role in (("late", {}), ("named", {"role": "gamma"})):
+            os.remove(go)
+            sid, seen = new(name, **role), len(t.requests())
+            r = h.call("prompt", sid=sid, skill="ts-mine", text="go")
+            t.check(r.get("ok") == 1, f"{name}: {r}")
+            time.sleep(0.3)
+            open(go, "w").close()
+            t.check(ended(h, sid, 1)["why"] == "done", f"{name}: the turn")
+            pre = prefixes(t, sid)
+            has = [x["name"] for x in pre[0]["plugin_tools"]]
+            own = ["ts_free"] + (["ts_gamma"] if role else [])
+            t.check(len(pre) == 1 and has == own, f"{name}: the prefix {has}")
+            offered = testtools(t.requests()[seen])
+            t.check(offered == ["ts_free", "ts_gamma"], f"{name}: offered {offered}")
+            t.check(h.call("cut", sid=sid, turn=1).get("ok") == 1, f"{name}: rewound")
+            done, n = newevent(h, sid, "turn.end"), len(h.all("tool.end", sid))
+            h.call("prompt", sid=sid, text=json.dumps([["ts_gamma", {}]]))
+            t.check(h.wait(done)["why"] == "done", f"{name}: the turn after")
+            got = [(e["status"], e["text"]) for e in h.all("tool.end", sid)[n:]]
+            offered = testtools(t.requests()[-1])
+            want = ("ok", "ts_gamma ran") if role else \
+                ("error", HELD.format("ts_gamma", "ts-mine"))
+            t.check(offered == own and got == [want], f"{name}: then {offered} {got}")
+    finally:
+        open(go, "w").close()
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
 
 
 @scenario(bound=40)
@@ -30256,7 +30472,8 @@ def plugin_skill_kept(t):
 def plugin_skill_fork(t):
     """Plan mode loads a plugin's skill, and runs those of its tools that
     only read. A fork made after the load has the tools too; one from
-    before it lacks them, as the session did then."""
+    before it lacks them, as the session did then, and one into another
+    folder until it loads the skill there."""
     plugin(t, "x", "testskill")
     h = t.headless()
 
@@ -30277,6 +30494,12 @@ def plugin_skill_fork(t):
             t.check(h.call("open", sid=fork.get("sid")).get("ok") == 1, f"forked {fork}")
             got = turn(fork["sid"], ["ts_alpha", {}])
             t.check(got == [want], f"a fork at {at}: {got}")
+        far, held = t.host.join(t.base, "far"), ("error", HELD.format("ts_alpha", "ts-guide"))
+        t.host.mkdir(far)
+        fork = h.call("fork", sid=sid, cwd=far)
+        t.check(h.call("open", sid=fork.get("sid")).get("ok") == 1, f"moved {fork}")
+        got = turn(fork["sid"], ["ts_alpha", {}], loadskill("ts-guide"), ["ts_alpha", {}])
+        t.check(got == [held, GUIDE, ("ok", "ts_alpha ran")], f"a fork elsewhere {got}")
     finally:
         rc = h.close()
     t.check(rc == 0, f"headless exit {rc}")

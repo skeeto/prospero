@@ -58,6 +58,7 @@ struct Skill {
     Str dir;      // its directory, normalized; null if it has no files here
     Str path;     // its SKILL.md; null likewise
     b32 hidden;   // disable-model-invocation: the user's alone
+    b32 off;      // a delivered plugin's, disabled on its computer
     b32 builtin;  // Prospero's own (help.cpp), with no files
     i64 peer;     // relayed: the computer that offers it (relay.cpp), else 0
     Str from;     // and that computer's name

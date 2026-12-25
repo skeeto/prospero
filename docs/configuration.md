@@ -1267,10 +1267,11 @@ until it has loaded that skill, or another that brings them: they join
 its tools then, and stay, through a compaction too, while a call before
 says which skill to load. A skill that is yours alone (`hidden`) brings
 its tools when you use it. A subagent begins without them, whatever its
-parent loaded. A role that names such a tool has it from the start, and
-one that leaves any of a skill's tools out doesn't have the skill. As
-any tools that join later, they rewrite the model's prompt cache once,
-unless `[model] inline_tools` is on for it.
+parent loaded, and so does a fork into another folder, until the skill
+is loaded there. A role that names such a tool has it from the start,
+and one that leaves any of a skill's tools out doesn't have the skill.
+As any tools that join later, they rewrite the model's prompt cache
+once, unless `[model] inline_tools` is on for it.
 
 A plugin's tool may also act for the agent, with no grant of its own:
 read, list and write the session's files, and fetch the pages its
@@ -1318,17 +1319,18 @@ The Plugins pane (View → Plugins) lists the plugins with their states
 and what is wrong, and the log of the one picked: the plugin's own
 lines and Prospero's, on loading, failing and unloading. For the one
 picked it also says what it judges, the search kinds it offers and its
-calls for them, the tools it offers and their calls, whether it uses
-files, sleeps, the network, or the agent's files and the web as the
-agent, its records delivered, failed and
-dropped, its tool calls running and its workers, and what its call
-waits for; Show its folder opens its own folder. The log is also kept
-in the state directory, in `plugins/logs/NAME.log`, started over at
-each load. When a call traps or runs out of fuel, it has a backtrace,
-with the source lines of a module built with its debug info
-(`plugins/README.md`, "Source lines"). A plugin's Settings page says
-whether it is loaded, the search kinds its manifest offers, the one in
-use marked, the tools it offers, and the hosts it may reach.
+calls for them, the tools it offers and their calls, the skills it
+offers and their loads, whether it uses files, sleeps, the network, or
+the agent's files and the web as the agent, its records delivered,
+failed and dropped, its calls for tools and skills running and its
+workers, and what its call waits for; Show its folder opens its own
+folder. The log is also kept in the state directory, in
+`plugins/logs/NAME.log`, started over at each load. When a call traps or
+runs out of fuel, it has a backtrace, with the source lines of a module
+built with its debug info (`plugins/README.md`, "Source lines"). A
+plugin's Settings page says whether it is loaded, the search kinds its
+manifest offers, the one in use marked, the tools it offers, the skills
+it offers with the tools each brings, and the hosts it may reach.
 
 Debug, in the Plugins pane, loads a plugin built with its debug info for
 debugging, and shows the Debug pane (View → Debug): its calls stop at

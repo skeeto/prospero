@@ -1316,6 +1316,7 @@ struct CfgPlugSkill {
     Str        desc;    // one line, cleaned, SKILL_DESC bytes at most
     Slice<Str> tools;   // the manifest's tools held back until it is loaded
     b32        hidden;  // the user's alone, as /NAME
+    b32        off;     // a delivered plugin's, disabled on its computer
 };
 
 // A plugin a connected computer delivers to this thin engine, as its
@@ -1342,6 +1343,8 @@ struct CfgGift {
     Slice<Str> hosts;
     b32        net;        // its requests may go out there
     b32        named;      // its tools are for roles that name them
+    Slice<Str> skoff;      // its skills [skills] turns off there, by name
+    Slice<Str> skhidden;   // and those it makes the user's alone
     i64        since;      // the relay's seq of the offer first naming it
 };
 
@@ -4373,6 +4376,17 @@ static void cfgplughash(Os *os, Arena *a, Arena scratch, CfgPlug *p)
     }
 }
 
+// Whether names has name.
+static b32 cfghasname(Slice<Str> names, Str name)
+{
+    for (iz i = 0; i < names.len; i++) {
+        if (names[i] == name) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 // A copy of a delivered plugin, in a.
 static CfgGift *cfggiftclone(Arena *a, CfgGift *g)
 {
@@ -4392,6 +4406,14 @@ static CfgGift *cfggiftclone(Arena *a, CfgGift *g)
     r->hosts = {};
     for (iz i = 0; i < g->hosts.len; i++) {
         r->hosts = push(a, r->hosts, clone(a, g->hosts[i]));
+    }
+    r->skoff = {};
+    for (iz i = 0; i < g->skoff.len; i++) {
+        r->skoff = push(a, r->skoff, clone(a, g->skoff[i]));
+    }
+    r->skhidden = {};
+    for (iz i = 0; i < g->skhidden.len; i++) {
+        r->skhidden = push(a, r->skhidden, clone(a, g->skhidden[i]));
     }
     return r;
 }
@@ -5354,6 +5376,11 @@ static b32 cfgloadini(Config *c, Arena scratch, Arena *a, Ini *ini, i32 nlayer)
         p.observe = p.gift->observe;
         p.manifest = p.gift->manifest;
         cfgplugparse(a, scratch, p.manifest, &p);
+        for (iz j = 0; j < p.skills.len; j++) {
+            CfgPlugSkill *k = &p.skills[j];
+            k->off    |= cfghasname(p.gift->skoff, k->name);
+            k->hidden |= cfghasname(p.gift->skhidden, k->name);
+        }
         p.problem = p.gift->problem.len ? p.gift->problem : p.problem;
         plugs = push(a, plugs, p);
     }

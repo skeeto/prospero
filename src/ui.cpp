@@ -19936,8 +19936,9 @@ static void drawplugins(Gui *g)
         print(&more, uses.len ? Str(" \xc2\xb7 ") : Str{});
     }
     print(&more, uses);
-    if (cur->state=="on" && cur->tooling && (cur->running || cur->queued || cur->workers)) {
-        print(&more, more.len ? Str(" \xc2\xb7 Tool calls: ") : Str("Tool calls: "));
+    if (cur->state=="on" && (cur->running || cur->queued || cur->workers)) {
+        print(&more, more.len ? Str(" \xc2\xb7 ") : Str{});
+        print(&more, cur->pskills.len ? Str("Calls: ") : Str("Tool calls: "));
         if (cur->running) {
             print(&more, cur->running);
             print(&more, " running, ");

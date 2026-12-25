@@ -2565,6 +2565,8 @@ def main():
         host.mkdir(host.path("plugins"))
         with open(os.path.join(plugdir, "testplug.wasm"), "rb") as f:
             host.write(host.path("plugins", "spare.wasm"), f.read())
+        os.environ["PROSPERO_TEST_YES"] = "yes"
+        os.environ["PROSPERO_TEST_NO"] = "no"
         before = config(curl, model, 60, extra)
     elif args.mode == "debug":
         # The debugger's fixture (tests/plugins/stops.c), its module in the

@@ -282,14 +282,15 @@ skill (`plugin` in the `skills` reply) goes the same way on any engine:
 its `skill.fetch` asks the plugin for its text for `args`, what the user
 typed after /NAME, and replies once it is there, or says why not; the
 prompt that comes next takes the text, once, its own `text` being those
-args. `cancel` ends the fetches of a session that wait, with the error
-"stopped", as `stop` does every session's, and a `cut` is refused while
-one waits. A skill of the user's alone is served only when part 0 of its
-call says `invoked`, which the window adds, never from the remote's
-record, while that session's `skill.fetch` of that skill waits: the
-window vouches for the user's own /NAME. `relay.call` carries only the
-keys of a call, so that a remote can name neither the command nor
-anything else.
+args. In a worktree session whose worktree isn't there yet, the plugin
+is asked once it is made. `cancel` ends the fetches of a session that
+wait, with the error "stopped", as `stop` does every session's, and a
+`cut` is refused while one waits. A skill of the user's alone is served
+only when part 0 of its call says `invoked`, which the window adds,
+never from the remote's record, while that session's `skill.fetch` of
+that skill waits: the window vouches for the user's own /NAME.
+`relay.call` carries only the keys of a call, so that a remote can name
+neither the command nor anything else.
 
 The offer also delivers the plugins of the user's own file that are on
 and don't say `remote = no` (`plugins`, at most 64, 1 MiB of manifests
@@ -298,24 +299,26 @@ and settings in all): each with its name, its module's `sha256` and
 takes records (`observe`), its non-secret settings as init's `config`,
 the names of its secret settings that are set (`secrets`), never their
 values, its `fuel`, `timeout`, `tool_timeout` (microseconds) and
-`hosts`, its `memory` if that is set (else it has the default of the
-engine that runs it), and `net`, 0 for a host with no network (a
-container without one: the window's offer says so, and a hostlink's).
-A module the client's engine can't read, or one past 8 MiB, goes with
-`problem` instead of its hash, and fails closed there. A thin engine
-takes one plugin of each name, ignoring case, and none of a name its
-own file's sections have: of the clients connected, the first to
-offer it, else of those gone. It runs them as
+`hosts`, which of its skills `[skills]` turns off or makes the user's
+alone there (`skills_off`, `skills_hidden`), which holds here too, its
+`memory` if that is set (else it has the default of the engine that runs
+it), and `net`, 0 for a host with no network (a container without one:
+the window's offer says so, and a hostlink's). A module the client's
+engine can't read, or one past 8 MiB, goes with `problem` instead of its
+hash, and fails closed there. A thin engine takes one plugin of each
+name, ignoring case, and none of a name its own file's sections have: of
+the clients connected, the first to offer it, else of those gone. It
+runs them as
 its own but for their grants: no folders but its own,
 `plugins/data/NAME@MACHINE`, and requests only through the client. A
 module not kept in its `plugins/delivered/SHA.wasm` it fetches with
 `plugin/NAME/SHA` (GET, no endpoint) from that client, at most 8 MiB,
 retried once if lost and within two minutes, and keeps it once its
 size and hash match; meanwhile the plugin is `fetching`, and the
-judgments and tool calls it would take wait in its queue, each until
-its deadline. A failed fetch fails the plugin closed, tried again at
-the client's next offer. The client's engine serves the module whose
-hash its offer gave, from its file, checking the hash again ("its
+judgments, tool calls and skills' calls it would take wait in its queue,
+each until its deadline. A failed fetch fails the plugin closed, tried
+again at the client's next offer. The client's engine serves the module
+whose hash its offer gave, from its file, checking the hash again ("its
 module changed there: a new offer follows"), and nothing for a plugin
 it doesn't deliver. A delivered plugin's request goes as
 `plugin/NAME/http` (POST, no endpoint) to the client that delivered

@@ -2244,6 +2244,7 @@ static void wtdone(Engine *e, Arena scratch, Str answer)
     i64     id   = jsonint(jsonget(d.root, "id"), 0);
     Str     kind = jsonstr(jsonget(d.root, "kind"));
     Str     held = {};
+    Str     fail = {};  // why a worktree couldn't be made
     for (iz i = 0; i < e->wtjobs.len; i++) {
         if (e->wtjobs[i].id == id) {
             held = e->wtjobs[i].holds;
@@ -2257,10 +2258,13 @@ static void wtdone(Engine *e, Arena scratch, Str answer)
     } else if (kind == "check") {
         wtchecked(e, scratch, d.root);
     } else {
-        b32 ok = jsonint(jsonget(d.root, "ok"), 0) == 1;
+        b32 ok  = jsonint(jsonget(d.root, "ok"), 0) == 1;
+        Str err = jsonstr(jsonget(d.root, "err"));
         wtmade(e, scratch, jsonstr(jsonget(d.root, "sid")),
-               jsonstr(jsonget(d.root, "path")), ok, jsonstr(jsonget(d.root, "err")));
+               jsonstr(jsonget(d.root, "path")), ok, err);
+        fail = ok ? Str{} : err.len ? err : Str("git failed");
     }
+    skillheldgo(e, scratch, jsonstr(jsonget(d.root, "path")), fail);
     wtagain(e);  // those that waited for git
     Session *h = held.len ? findsession(e, held) : 0;
     if (h && h->state==S_WORKTREE && !wtholding(e, held)) {

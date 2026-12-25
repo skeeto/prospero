@@ -367,6 +367,19 @@ static i64 relayplugtime(Json *v, i64 dflt)
     return t>0 && t<=(i64)86400*1000000 ? t : dflt;
 }
 
+// The names of skills in an offer, those a skill may have.
+static Slice<Str> relayskillnames(Arena *a, Json *list)
+{
+    Slice<Str> r = {};
+    for (Json *k = list->child; k && r.len<CFG_PLUGSKILLS; k = k->next) {
+        Str name = jsonstr(k);
+        if (skillname(name)) {
+            r = push(a, r, clone(a, name));
+        }
+    }
+    return r;
+}
+
 // The plugins an offer delivers (relayofferput's), into p: each once by
 // name in any case, a name a module's file could have, and with what is
 // unsound left out, as a configuration would have it, apart from what
@@ -444,6 +457,8 @@ static void relayparseplugs(RelayPeer *p, Arena *a, Json *list)
                 g.hosts = push(a, g.hosts, clone(a, host));
             }
         }
+        g.skoff    = relayskillnames(a, jsonget(x, "skills_off"));
+        g.skhidden = relayskillnames(a, jsonget(x, "skills_hidden"));
         i64 fuel  = jsonint(jsonget(x, "fuel"), 0);
         i64 mem   = jsonint(jsonget(x, "memory"), 0);
         g.fuel    = fuel>0 && fuel<=(i64)1e15 ? fuel : 10*1000000;
@@ -465,12 +480,24 @@ static void relayparseplugs(RelayPeer *p, Arena *a, Json *list)
         putbyte(&sum, 0);
         print(&sum, g.config);
         for (iz i = 0; i < g.secrets.len; i++) {
+            putbyte(&sum, 0);  // no name holds one
             putbyte(&sum, 's');
             print(&sum, g.secrets[i]);
         }
         for (iz i = 0; i < g.hosts.len; i++) {
+            putbyte(&sum, 0);
             putbyte(&sum, 'h');
             print(&sum, g.hosts[i]);
+        }
+        for (iz i = 0; i < g.skoff.len; i++) {
+            putbyte(&sum, 0);
+            putbyte(&sum, 'o');
+            print(&sum, g.skoff[i]);
+        }
+        for (iz i = 0; i < g.skhidden.len; i++) {
+            putbyte(&sum, 0);
+            putbyte(&sum, 'u');
+            print(&sum, g.skhidden[i]);
         }
         putbyte(&sum, 0);
         print(&sum, g.fuel);
@@ -3175,11 +3202,42 @@ static CfgPlug *relayplugoffered(Engine *e, Str name)
     return p && cfgplugown(p) && cfgplugremote(c->ini, c->user, name) ? p : 0;
 }
 
+// The skills of a plugin that [skills] turns off here, and those it makes
+// the user's alone, by name, if any.
+static void relayskillsput(Engine *e, JsonOut *w, Arena scratch, CfgPlug *p)
+{
+    b32 none = skilldeny(e) != 0;
+    Str off  = cfgget(e->cfg, "skills", "", "disabled", 0);
+    Str hide = cfgget(e->cfg, "skills", "", "hidden", 0);
+    Slice<Str> lists[2] = {};
+    for (iz i = 0; i < p->skills.len; i++) {
+        Str name = p->skills[i].name;
+        if (none || skillnamed(scratch, off, name)) {
+            lists[0] = push(&scratch, lists[0], name);
+        } else if (skillnamed(scratch, hide, name)) {
+            lists[1] = push(&scratch, lists[1], name);
+        }
+    }
+    static Str const keys[] = {"skills_off", "skills_hidden"};
+    for (i32 k = 0; k < countof(lists); k++) {
+        if (lists[k].len) {
+            putkey(w, keys[k]);
+            putarray(w);
+            for (iz i = 0; i < lists[k].len; i++) {
+                putstr(w, lists[k][i]);
+            }
+            putend(w);
+        }
+    }
+}
+
 // The plugins thin engines get (relayparseplugs), each as plugread has
 // it, but for its secrets' values, which stay here: the names of those
 // set go, as the engine fills a request's here (relayplughttp). With
 // net 0, its host has no network, and gets none through this one. One
 // that can't be delivered goes with why, its calls asked about there.
+// [skills] here counts for a plugin's skills there too, as it does for
+// the user's own that are shared.
 static void relayplugsput(Engine *e, JsonOut *w, Arena scratch, b32 net)
 {
     Config *c     = e->cfg;
@@ -3216,6 +3274,7 @@ static void relayplugsput(Engine *e, JsonOut *w, Arena scratch, b32 net)
         putintkey(w, "judge", p->judge);
         putintkey(w, "observe", p->observe);
         putstrkey(w, "offer", trim(cfgget(c, "plugin", p->name, "offer", 0)));
+        relayskillsput(e, w, a, p);
         putkey(w, "config");
         putraw(w, conf.config.len ? conf.config : Str("{}"));
         putkey(w, "secrets");
