@@ -254,7 +254,7 @@ static i32 netmakeall(NetMake m, i32 *fds)
         fds[i] = socket(m.family, m.type|SOCK_CLOEXEC|SOCK_NONBLOCK, m.protocol);
         if (fds[i] < 0) {
             i32 err = errno;
-            while (i--) {
+            while (i-- > 0) {
                 close(fds[i]);
             }
             return err;
