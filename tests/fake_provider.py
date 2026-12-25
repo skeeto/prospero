@@ -3951,6 +3951,7 @@ def sc_mcp_http_timeout(model, n, req):
 # responses the turn has had so far.
 
 GUI_PROMPTS = ("Ask a plugin", "Use a plugin tool", "Show a plugin display", "Act for the agent",
+               "Use what it brings",
                "Debug a plugin's tool", "Stream slowly", "Run the tools", "be allowed", "wait for nobody",
                "Steer me", "Cancel me", "Close me", "Stream fast", "Stream at 100",
                "Say hello", "Stall for", "Fail once", "Hold me", "Show the themes",
@@ -4868,6 +4869,13 @@ def sc_gui(model, n, req):
                                                    "text": "from the plugin\n"})
         else:
             yield from answer(model, "Acted.")
+    elif "Use what it brings" in prompt:
+        # A skill invoked, whose text a plugin gave, and a call of the tool
+        # that it brings (the checklist's [plugin skills])
+        if step == 0 and "The text of ts-mine." in prompt and "ts_gamma" in tool_names(req):
+            yield from tool(model, n, "ts_gamma", {})
+        else:
+            yield from answer(model, "Brought." if step else "Not brought.")
     elif "Show the themes" in prompt:
         # Reasoning, markdown with code, an edit (a diff), then a write
         # outside that asks, which the checklist answers
@@ -8757,6 +8765,59 @@ def sc_plugin_finiwait(model, n, req):
     yield from mcp_steps(model, n, req, [("read", {"path": "hello.txt"}), "Done."])
 
 
+def sc_plugin_skill(model, n, req):
+    # The steps the latest prompt of them gives as JSON, a response each:
+    # a call [NAME, ARGS], or a list of calls made at once. Anything else
+    # is answered, naming the test plugin's tools it was offered. A
+    # subagent takes its steps from its task.
+    msgs = req.get("messages", [])
+    at = max((i for i, m in enumerate(msgs) if m.get("role") == "user" and
+              isinstance(m.get("content"), str) and m["content"].startswith("[[")),
+             default=-1)
+    steps = json.loads(msgs[at]["content"].split("\n")[0]) if at >= 0 else []
+    k = sum(m.get("role") == "assistant" for m in msgs[at+1:])
+    if k < len(steps):
+        one = steps[k]
+        yield from calls(model, n, [one] if isinstance(one[0], str) else one)
+    else:
+        have = [x for x in tool_names(req) if x.startswith("ts_")]
+        yield from answer(model, "has " + (" ".join(have) or "none"))
+
+
+sc_plugin_skill_prompt = sc_plugin_skill
+sc_plugin_skill_fail = sc_plugin_skill
+sc_plugin_skill_files = sc_plugin_skill
+sc_plugin_skill_role = sc_plugin_skill
+sc_plugin_skill_config = sc_plugin_skill
+sc_plugin_skill_mcp = sc_plugin_skill
+sc_plugin_skill_late = sc_plugin_skill
+sc_plugin_skill_fork = sc_plugin_skill
+sc_plugin_skill_stop = sc_plugin_skill
+
+
+def sc_plugin_skill_kept(model, n, req):
+    # Eight big files read when told to, else as sc_plugin_skill
+    if last_user_text(req) != "read them":
+        yield from sc_plugin_skill(model, n, req)
+    elif since_user(req) < 8:
+        yield from real_tool(model, req, n, "read", {"path": f"f{since_user(req)}.txt"})
+    else:
+        yield from real_answer(model, req, "All files read.")
+
+
+def sc_an_plugin_skill(model, n, req):
+    # Loads a skill, then calls a tool it brought, its reasoning bound
+    # across the join
+    k = step(req)
+    if k == 0:
+        yield from an_call(model, req, n, "skill", {"name": "ts-guide"},
+                           think="The guide first.")
+    elif k == 1:
+        yield from an_call(model, req, n, "ts_alpha", {}, think="Now the tool.")
+    else:
+        yield from an_answer(model, req, "It ran.", think="Done.")
+
+
 sc_plugin_tool = sc_command_calls
 sc_plugin_display = sc_command_calls
 sc_plugin_wasi = sc_command_calls
@@ -8774,6 +8835,7 @@ sc_plugin_debug_quit = sc_command_calls
 sc_plugin_debug_run = sc_command_calls
 sc_plugin_debug_run_web = sc_command_calls
 sc_plugin_debug_search = sc_command_calls
+sc_plugin_debug_skill = sc_command_calls
 sc_plugin_debug_search_off = sc_command_calls
 sc_plugin_debug_tool_off = sc_command_calls
 sc_plugin_tool_timeout = sc_command_calls

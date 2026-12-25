@@ -227,9 +227,9 @@ and are asked to test their work, which a small model needs.
 
 A plugin is a WebAssembly module, named by a `[plugin NAME]` section of
 your own prospero.ini, that judges the agent's tool calls before they
-run, watches what the sessions do, offers the agent tools of its own,
-or offers a web search service that `[web] search` may name (Web
-search). It may let a call run, refuse it
+run, watches what the sessions do, offers the agent tools and skills of
+its own, or offers a web search service that `[web] search` may name
+(Web search). It may let a call run, refuse it
 with a reply the agent reads (as a hint to search an index instead of
 grepping a huge tree), ask you about it, or allow it, answering the
 asks the call raises (never for a path you denied or a configuration
@@ -261,6 +261,10 @@ runs, naming the plugin, and Always covers the agent's own tools too.
 A tool may show you something of its own in its row, in place of its
 reply: text, or images from the plugin's folder. Output then shows
 what the agent read.
+A tool may come with one of the plugin's skills
+([Skills](help:instructions#skills)): the agent doesn't have it until it
+loads that skill, or you do with `/NAME`, unless its role names the
+tool. The plugin's page lists its skills, and the tools each brings.
 Plan mode runs only those its manifest says only read. `tool_timeout` is how many seconds a call of one may take (120),
 and `hosts` names the hosts the plugin's requests may reach, separated
 by `;` (`*.DOMAIN` for subdomains, `http://` before one to allow plain
@@ -280,8 +284,8 @@ record its manifest names, after the judgments waiting; past 1024
 waiting, they are dropped and counted. A plugin whose new
 module doesn't load keeps judging with the one it had, and says so;
 Reload loads its module again. View → Plugins shows each plugin's state
-and its log, what it judges, the searches and tools it offers and
-their calls, what it uses, its records, and a button to show its
+and its log, what it judges, the searches, tools and skills it offers
+and their calls, what it uses, its records, and a button to show its
 folder, and
 the agent's writes in the plugins folder ask, as
 writes to prospero.ini do. The plugin ABI and examples are in the

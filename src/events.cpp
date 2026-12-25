@@ -236,7 +236,7 @@ enum : i32 {
     CMD_FSSTAT,      // the types, sizes and times of paths there
     CMD_PAUSE,       // hold the session's model requests, its tools running on
     CMD_CONTINUE,    // resume them, or a turn without a message, as if not stopped
-    CMD_SKILLFETCH,  // a session's copy of a relayed skill, made current, late
+    CMD_SKILLFETCH,  // a relayed skill's copy made current, or a plugin's text, late
     CMD_GRANTS,      // a session's permissions: workspace, grants, denies
     CMD_GRANT,       // one of them given, changed or taken back (the pane)
     CMD_EFFORT,      // the session's effort from here on, or its model's own
@@ -416,10 +416,11 @@ static Str capnames[] = {
                        // or crash ends why "paused"; continue resumes, or
                        // when idle begins a turn via "continue" with no
                        // message, which a prompt also ends the pause of
-    "skill.fetch",     // skill.fetch {sid, name}: a thin engine's copy of a
-                       // skill that the computer it relays to shares, made
-                       // current, replied to late, before a prompt {skill}
-                       // that invokes it; skills' from, that computer
+    "skill.fetch",     // skill.fetch {sid, name, args}: a thin engine's copy
+                       // of a skill that the computer it relays to shares,
+                       // made current, or a plugin's text for args, replied
+                       // to late, before a prompt {skill} that invokes it;
+                       // skills' from, that computer, or plugin
     "term.edit",       // term.open {edit: {path, line?, col?, editor? |
                        // template?}}: an editor on the file in place of
                        // the shell, which this host picks and starts

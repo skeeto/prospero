@@ -34,5 +34,6 @@
                                    "max": {"type": "integer"}},
                     "required": ["text"]}},
     {"name": "agent", "description": "Acts for the agent."}
-  ]
+  ],
+  "skills": [{"name": "stopping", "description": "Its text is its call's input."}]
 }

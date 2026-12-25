@@ -376,7 +376,8 @@ static void testdebugplaces(Test *t, Arena *a, Str wasm)
         {"turn",      0,  "more"},      // which only goes back
         {"round",    -1,  "round"},     // its function's, with a comment
         {"round",    -2,  "(none)"},    // above it
-        {"done",      3,  "(none)"},    // past the last
+        {"done",      3,  "skill"},     // the next function's first line
+        {"skills",    3,  "(none)"},    // past the last
     };
     for (iz i = 0; i < countof(goes); i++) {
         i32 line = dbnumber(goes[i].line) + goes[i].past;

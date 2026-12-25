@@ -267,7 +267,7 @@ static CfgKind cfgkinds[] = {
     {"container", 0, "Container sessions: Docker or Podman containers made for sessions"},
     {"mcp",      1, "An MCP server, whose tools the agent may use"},
     {"command",  1, "A program the agent runs as a tool of its own, with no shell: its usage and the paths it takes"},
-    {"plugin",   1, "A plugin, a WebAssembly module that judges the agent's tool calls, offers it tools, or adds a kind of web search"},
+    {"plugin",   1, "A plugin, a WebAssembly module that judges the agent's tool calls, offers it tools and skills, or adds a kind of web search"},
 };
 
 // A key ending in a dot names a family: any key with that prefix, as
@@ -661,7 +661,7 @@ static CfgKey cfgschema[] = {
     {"skills", "enabled", CFG_BOOL, "true", {}, {}, "skills",
      "Offer skills: SKILL.md files in .claude/skills, .agents/skills, "
      ".cursor/skills and .codex/skills of the project, and in the "
-     "user's own skill directories"},
+     "user's own skill directories, and those plugins offer"},
     {"skills", "paths", CFG_PATHS, "", {}, {}, "skills",
      "More directories of skills, each holding NAME/SKILL.md, separated "
      "by ;, after the project's and before the user's"},
@@ -675,7 +675,7 @@ static CfgKey cfgschema[] = {
      "Names of skills always loaded in every session, separated by "
      "blanks: each one's instructions go in the system prompt, so the "
      "agent need not call for them; a role's skills may take one away "
-     "with -NAME"},
+     "with -NAME. Not a plugin's, which come only as they are used"},
     {"skills", "share", CFG_STRING, "yes", {}, {}, "skills",
      "Which of your own skills (never a project's) thin remotes may use, "
      "as they relay through this computer: yes, no, or their names, "
@@ -1151,7 +1151,8 @@ static CfgKey cfgschema[] = {
      "Which sessions get the tools it offers the agent: all that their "
      "role allows them, or roles, those alone whose role names them in "
      "its tools (+NAME; * is not enough), which their subagents don't "
-     "take from them. It judges calls and takes records in every session"},
+     "take from them. A skill that brings tools goes with them. It judges "
+     "calls and takes records in every session"},
     {"plugin", "setting.", CFG_STRING, "", {}, {}, "plugin",
      "setting.NAME = a value the plugin reads (its config at init): "
      "what each means is the plugin's own"},
@@ -1181,8 +1182,8 @@ static CfgKey cfgschema[] = {
      "one for a port other than https's, http:// before one to allow "
      "plain http too. Its requests may carry its secret settings"},
     {"plugin", "tool_timeout", CFG_SECONDS, "120", {}, {}, "plugin",
-     "Seconds a call of a tool it offers may run: then the call is "
-     "cancelled, and the model told so"},
+     "Seconds a call of a tool it offers may run, or that of a skill's "
+     "text take: then the call is cancelled, and the model told so"},
     {"plugin", "remote", CFG_BOOL, "true", {}, {}, "plugin",
      "Whether the engines this computer serves that have no endpoint of "
      "their own (a container's, or a WSL or SSH host's) run it too, on "
@@ -1215,6 +1216,7 @@ enum {
     CFG_FETCHES   = 4,        // fetches at once
     CFG_PLUGTOOLS = 64,       // tools a plugin's manifest may offer
     CFG_TOOLDESC  = 2048,     // bytes of a tool's description, at most
+    CFG_PLUGSKILLS = 64,      // skills a plugin's manifest may offer
 };
 
 // How a Config may use the network for URL includes.
@@ -1307,6 +1309,15 @@ struct CfgPlugTool {
     b32 ro;      // "readonly": plan mode may run it
 };
 
+// A skill a plugin's manifest offers the agent, whose text its module
+// gives (prospero_skill).
+struct CfgPlugSkill {
+    Str        name;
+    Str        desc;    // one line, cleaned, SKILL_DESC bytes at most
+    Slice<Str> tools;   // the manifest's tools held back until it is loaded
+    b32        hidden;  // the user's alone, as /NAME
+};
+
 // A plugin a connected computer delivers to this thin engine, as its
 // offer has it (relay.cpp): its section there, but for its secrets'
 // values, and its module's hash, by which the engine fetches and keeps
@@ -1350,6 +1361,8 @@ struct CfgPlug {
     Str               searchbad; // what of its searches is ignored, if any
     Slice<CfgPlugTool> tools;
     Str               toolbad;   // what of its tools is ignored, if any
+    Slice<CfgPlugSkill> skills;
+    Str               skillbad;  // what of its skills is ignored, if any
     Str               problem;   // why its manifest is unread, if so
     Stat              read;      // its file as it was when read
 
@@ -3039,6 +3052,69 @@ static void cfgplugtools(Arena *a, Json *root, CfgPlug *p)
     }
 }
 
+// The skills a manifest offers, once its tools are read: each with a
+// name a skill may have (skillname) that isn't Prospero's own, once,
+// CFG_PLUGSKILLS at most, and with those of the manifest's tools that
+// it names. What is ignored is said in skillbad, the first, as is a
+// skill the agent is told nothing of.
+static void cfgplugskills(Arena *a, Json *root, CfgPlug *p)
+{
+    for (Json *k = jsonget(root, "skills")->child; k; k = k->next) {
+        Str name = jsonstr(jsonget(k, "name"));
+        Str the  = concat(a, "the skill ", webline(a, name, SKILL_NAME, 0));
+        Str bad  = {};
+        b32 dup  = 0;
+        for (iz i = 0; i < p->skills.len; i++) {
+            dup |= p->skills[i].name == name;
+        }
+        if (!name.len) {
+            bad = "a skill without a name";
+        } else if (!skillname(name)) {
+            bad = concat(a, the, ", which is ignored: a skill's name is letters, digits, "
+                                 "- _ and . (at most 64, not - or . first)");
+        } else if (name == skillbuiltin) {
+            bad = concat(a, the, ", which is ignored: that is Prospero's own");
+        } else if (dup) {
+            bad = concat(a, the, " twice: the first is used");
+        } else if (p->skills.len == CFG_PLUGSKILLS) {
+            bad = "more than 64 skills: the rest are ignored";
+        }
+        p->skillbad = p->skillbad.len ? p->skillbad : bad;
+        if (bad.len) {
+            continue;
+        }
+
+        CfgPlugSkill ps = {};
+        ps.name   = clone(a, name);
+        ps.desc   = skilloneline(a, webclean(a, jsonstr(jsonget(k, "description"))));
+        ps.desc   = skillcut(a, ps.desc, SKILL_DESC);
+        ps.hidden = jsonbool(jsonget(k, "hidden"), 0);
+        if (!ps.desc.len && !ps.hidden) {
+            bad = concat(a, the, " without a description, so the agent can't tell when "
+                                 "to load it");
+        }
+        for (Json *t = jsonget(k, "tools")->child; t; t = t->next) {
+            Str tool = jsonstr(t);
+            b32 has  = 0;
+            for (iz i = 0; i < p->tools.len; i++) {
+                has |= p->tools[i].name == tool;
+            }
+            if (!has && !bad.len) {
+                bad = concat(a, concat(a, the, ", whose tools name one it doesn't offer: "),
+                             webline(a, tool, 64, 0));
+            }
+            for (iz i = 0; i < ps.tools.len; i++) {
+                has &= !(ps.tools[i] == tool);
+            }
+            if (has) {
+                ps.tools = push(a, ps.tools, clone(a, tool));
+            }
+        }
+        p->skillbad = p->skillbad.len ? p->skillbad : bad;
+        p->skills   = push(a, p->skills, ps);
+    }
+}
+
 static void cfgplugparse(Arena *a, Arena scratch, Str text, CfgPlug *p);
 
 // What a module's manifest says of its plugin, into p, and with keep,
@@ -3075,6 +3151,7 @@ static void cfgplugparse(Arena *a, Arena scratch, Str text, CfgPlug *p)
     p->version = clone(a, jsonstr(jsonget(root, "version")));
     cfgplugsearches(a, root, p);
     cfgplugtools(a, root, p);
+    cfgplugskills(a, root, p);
     static Str const types[] = {"string", "bool", "int", "number", "enum", "paths", "secret"};
     for (Json *k = jsonget(root, "settings")->child; k; k = k->next) {
         // A key an INI file can hold, as written there
@@ -3223,6 +3300,57 @@ static CfgToolOf cfgtoolin(Ini *ini, IniFile *user, Slice<CfgPlug> plugs,
         }
     }
     return r;
+}
+
+// The plugin whose skill has a name, and the skill: the first plugin to
+// offer it, of those cfgtoolin goes through. Null plug if none.
+struct CfgSkillOf {
+    CfgPlug      *plug;
+    CfgPlugSkill *skill;
+};
+
+static CfgSkillOf cfgskillin(Ini *ini, IniFile *user, Slice<CfgPlug> plugs, Str name)
+{
+    CfgSkillOf r = {};
+    for (iz i = 0; name.len && i<plugs.len; i++) {
+        CfgPlug *p = &plugs[i];
+        for (iz j = 0; !p->found && j<p->skills.len; j++) {
+            if (p->skills[j].name==name && !cfgplugoff(ini, user, p->name)) {
+                r.plug  = p;
+                r.skill = &p->skills[j];
+                return r;
+            }
+        }
+    }
+    return r;
+}
+
+static CfgSkillOf cfgskillof(Config *c, Str name)
+{
+    return cfgskillin(c->ini, c->user, c->plugs, name);
+}
+
+// Whether a plugin's skill names a tool of its.
+static b32 cfgskillhas(CfgPlugSkill *k, Str tool)
+{
+    for (iz i = 0; i < k->tools.len; i++) {
+        if (k->tools[i] == tool) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// Whether a plugin holds a tool of its back until one of its skills is
+// loaded, one that names it.
+static b32 cfgtoolheld(CfgPlug *p, Str tool)
+{
+    for (iz i = 0; i < p->skills.len; i++) {
+        if (cfgskillhas(&p->skills[i], tool)) {
+            return 1;
+        }
+    }
+    return 0;
 }
 
 static Slice<Str> cfgcommands(Arena *, IniFile *);
@@ -5071,10 +5199,11 @@ static IniLine *cfgplugline(IniFile *user, Str name)
     return 0;
 }
 
-// Each of the user's plugins' tools and secrets, once the manifests are
-// read: what of its tools is ignored, a tool that one of the user's
-// commands or an earlier plugin has the name of (cfgtoolin), and its
-// secret settings judged as secrets are, a file:PATH one checked as
+// Each of the user's plugins' tools, skills and secrets, once the
+// manifests are read: what of its tools is ignored, a tool that one of
+// the user's commands or an earlier plugin has the name of (cfgtoolin),
+// what of its skills is, one an earlier plugin offers (cfgskillin), and
+// its secret settings judged as secrets are, a file:PATH one checked as
 // cfgvalidate checks one. Returns the files those name, to be stamped
 // as other secrets' are (#84).
 static Slice<Str> cfgplugcheck(Os *os, Ini *ini, Arena *perm, IniFile *user,
@@ -5099,6 +5228,20 @@ static Slice<Str> cfgplugcheck(Os *os, Ini *ini, Arena *perm, IniFile *user,
             } else if (k.plug != p) {
                 why = concat(perm, concat(perm, "its tool ", name),
                              concat(perm, " is ignored, as the plugin ", k.plug->name));
+                why = concat(perm, why, " before it offers one of that name");
+            }
+        }
+        if (why.len) {
+            cfgreport(ini, perm, user, l, INI_WARNING, 0, cfgmuted(user) ? Str{} : why);
+        }
+
+        why = p->skillbad.len ? concat(perm, "its manifest offers ", p->skillbad) : Str{};
+        for (iz j = 0; !why.len && j<p->skills.len && !cfgplugoff(ini, user, p->name); j++) {
+            Str      name = p->skills[j].name;
+            CfgPlug *q    = cfgskillin(ini, user, plugs, name).plug;
+            if (q != p) {
+                why = concat(perm, concat(perm, "its skill ", name),
+                             concat(perm, " is ignored, as the plugin ", q->name));
                 why = concat(perm, why, " before it offers one of that name");
             }
         }
@@ -6036,6 +6179,21 @@ static void putcfg(JsonOut *w, Config *c)
             putobject(w);
             putstrkey(w, "name", p->tools[j].name);
             putintkey(w, "readonly", (i64)p->tools[j].ro);
+            putend(w);
+        }
+        putend(w);
+        putkey(w, "skills");
+        putarray(w);
+        for (iz j = 0; j < p->skills.len; j++) {
+            putobject(w);
+            putstrkey(w, "name", p->skills[j].name);
+            putintkey(w, "hidden", (i64)p->skills[j].hidden);
+            putkey(w, "tools");
+            putarray(w);
+            for (iz n = 0; n < p->skills[j].tools.len; n++) {
+                putstr(w, p->skills[j].tools[n]);
+            }
+            putend(w);
             putend(w);
         }
         putend(w);

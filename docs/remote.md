@@ -274,15 +274,22 @@ digits of the SHA-256 of each path, NUL, length, NUL, bytes: a folder
 per version, made under a temporary name and renamed, reused if
 there, never changed, the two newest kept; files starting `#!` or
 ELF are 0700, the rest 0600. The skill tool waits for its fetch.
-`skill.fetch {sid, name}` (cap `skill.fetch`) replies once the copy is
-current, late, so a host waits for it apart from its in-order replies
-(as for `config.get {refresh}`); `prompt {skill}` for a relayed skill
-uses the session's last copy, and fails without one. A skill of the
-user's alone is served only when part 0 of its call says `invoked`,
-which the window adds, never from the remote's record, while that
-session's `skill.fetch` of that skill waits: the window vouches for the
-user's own /NAME. `relay.call` carries only the keys of a call, so
-that a remote can name neither the command nor anything else.
+`skill.fetch {sid, name, args}` (cap `skill.fetch`) replies once the
+copy is current, late, so a host waits for it apart from its in-order
+replies (as for `config.get {refresh}`); `prompt {skill}` for a relayed
+skill uses the session's last copy, and fails without one. A plugin's
+skill (`plugin` in the `skills` reply) goes the same way on any engine:
+its `skill.fetch` asks the plugin for its text for `args`, what the user
+typed after /NAME, and replies once it is there, or says why not; the
+prompt that comes next takes the text, once, its own `text` being those
+args. `cancel` ends the fetches of a session that wait, with the error
+"stopped", as `stop` does every session's, and a `cut` is refused while
+one waits. A skill of the user's alone is served only when part 0 of its
+call says `invoked`, which the window adds, never from the remote's
+record, while that session's `skill.fetch` of that skill waits: the
+window vouches for the user's own /NAME. `relay.call` carries only the
+keys of a call, so that a remote can name neither the command nor
+anything else.
 
 The offer also delivers the plugins of the user's own file that are on
 and don't say `remote = no` (`plugins`, at most 64, 1 MiB of manifests

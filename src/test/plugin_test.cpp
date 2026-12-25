@@ -59,6 +59,9 @@ static u8 pt_brave[] = {
 static u8 pt_testagent[] = {
     #embed "../../tests/plugins/testagent.wasm"
 };
+static u8 pt_testskill[] = {
+    #embed "../../tests/plugins/testskill.wasm"
+};
 static u8 pt_testplug64[] = {
     #embed "../../tests/plugins/testplug64.wasm"
 };
@@ -593,7 +596,7 @@ static void testplugtools(Test *t)
         expect(t, "tool.worker", istr(a, p->slots[1].ready), "1");
         expect(t, "tool.roles", concat(a, ptlogged(a, p, "testtool: initialized as main"),
                                        ptlogged(a, p, "testtool: initialized as worker")), "11");
-        expect(t, "tool.ready", ptlogged(a, p, "a worker for tool calls is ready"), "1");
+        expect(t, "tool.ready", ptlogged(a, p, "a worker is ready"), "1");
         plugsubmit(p, PJ_TOOL, pttoolin(a, "tt_echo", "{}"), 0, "s1", 2);
         ptrunnet(p, x, &seen, &net);
         expect(t, "tool.reused", istr(a, ptcount(p, "testtool: initialized as worker")), "1");
@@ -1069,6 +1072,103 @@ static void testplugagent(Test *t)
     }
 }
 
+// A skill's call, as the engine makes it: what it gave or why it
+// failed, after its return value.
+static Str ptskill(Plugin *p, Arena *a, Arena scratch, PtSeen *seen, PlugNet *net, Str args)
+{
+    Buf     b(&scratch, 256 + args.len);
+    JsonOut w = {&b};
+    putobject(&w);
+    putstrkey(&w, "sid", "s1");
+    putstrkey(&w, "name", "ts-guide");
+    putstrkey(&w, "args", args);
+    putstrkey(&w, "cwd", "/w");
+    putend(&w);
+    *seen = {a};
+    Str why = plugsubmit(p, PJ_SKILL, finish(&b), 0, "s1", 1);
+    if (why.len) {
+        return why;
+    }
+    ptrunnet(p, scratch, seen, net);
+    Str text = seen->why.len ? seen->why : seen->body.len ? istr(a, seen->body.len) : seen->reply;
+    return concat(a, concat(a, istr(a, seen->code), "|"), text);
+}
+
+// Skills' texts: each a call of its own in a worker, as a tool's is,
+// which may read for the agent but neither write nor ask for more.
+static void testplugskills(Test *t)
+{
+    Arena   perm = t->perm;  // none of it kept past these tests
+    Arena  *a    = &perm;
+    Arena   x    = carve(a, 4<<20);  // scratch, apart from results in a
+    Str     mod  = {pt_testskill, countof(pt_testskill)};
+    Os     *os   = newos(a, 1<<20);
+    PlugNet net  = {};
+    Plugin *p    = pttool(os, a, x, &net, "", "", mod);
+    PtSeen  seen = {a};
+    ptrunnet(p, x, &seen, &net);
+    expect(t, "skill.names", ptstatus(a, p, "/skills/names"),
+           "[\"ts-guide\",\"ts-more\",\"ts-mine\",\"ts-plain\"]");
+
+    expect(t, "skill.text", ptskill(p, a, x, &seen, &net, ""), "0|The text of ts-guide.");
+    expect(t, "skill.worker", istr(a, p->slots[1].ready), "1");
+    expect(t, "skill.logged", ptlogged(a, p, "testskill: gives ts-guide"), "1");
+    expect(t, "skill.input", ptskill(p, a, x, &seen, &net, "input it"),
+           "0|{\"sid\":\"s1\",\"name\":\"ts-guide\",\"args\":\"input it\",\"cwd\":\"/w\"}");
+    expect(t, "skill.body", ptskill(p, a, x, &seen, &net, "big 300000"), "0|300000");
+    expect(t, "skill.decline", ptskill(p, a, x, &seen, &net, "decline"), "1|not today");
+    expect(t, "skill.counts", concat(a, concat(a, istr(a, p->skilled), "|"),
+                                     concat(a, istr(a, p->skillfailed),
+                                            concat(a, "|", istr(a, p->tooled)))), "4|1|0");
+    expect(t, "skill.nowrite", ptskill(p, a, x, &seen, &net, "write x.txt"), "0|write -11");
+
+    // A trap fails it, its worker discarded, the plugin going on
+    ptskill(p, a, x, &seen, &net, "trap");
+    expect(t, "skill.trap", istr(a, startswith(seen.why, "it trapped")), "1");
+    expect(t, "skill.traplog", ptlogged(a, p, "a skill's call failed: it trapped"), "1");
+    expect(t, "skill.trapped", concat(a, istr(a, p->state==PLUGIN_ON),
+                                      istr(a, p->slots[1].inst!=0)), "10");
+    expect(t, "skill.again", ptskill(p, a, x, &seen, &net, "x"), "0|The text of ts-guide.");
+    expect(t, "skill.status", concat(a, concat(a, ptstatus(a, p, "/skills/calls"), "|"),
+                                     ptstatus(a, p, "/skills/failed")), "7|2");
+
+    // It reads for the agent, through the engine
+    ptskill(p, a, x, &seen, &net, "read x.txt");
+    PlugSlot *s = ptagent(p, x, &seen, &net);
+    expect(t, "skill.reads", s ? ptagentreq(a, s) : Str("(none)"), "1|x.txt|0|256|");
+    if (s) {
+        plugagentdone(s, 4, "abcd");
+        ptrunnet(p, x, &seen, &net);
+        expect(t, "skill.read", seen.reply, "read 4: abcd");
+    }
+
+    // No longer wanted, or late, it is cancelled
+    ptskill(p, a, x, &seen, &net, "wait 60000");
+    expect(t, "skill.waits", istr(a, seen.n), "0");
+    plugforget(p, "s1", 1);
+    ptrunnet(p, x, &seen, &net);
+    expect(t, "skill.forgot", istr(a, seen.n), "0");
+    expect(t, "skill.forgotlog",
+           ptlogged(a, p, "a skill is no longer wanted, so its call is cancelled"), "1");
+    ptskill(p, a, x, &seen, &net, "wait 600000");
+    os->now += 120*PLUG_TICKS;
+    ptrunnet(p, x, &seen, &net);
+    expect(t, "skill.late", concat(a, istr(a, seen.late), concat(a, "|", seen.why)),
+           "1|it didn't answer in time");
+    expect(t, "skill.latelog",
+           ptlogged(a, p, "a skill's call took too long, so it is cancelled"), "1");
+    plugfree(p);
+
+    // One without the export says so
+    net = {};
+    p   = pttool(os, a, x, &net, "", "");
+    ptrunnet(p, x, &seen, &net);
+    expect(t, "skill.none", ptskill(p, a, x, &seen, &net, ""),
+           "0|it exports no prospero_skill");
+    expect(t, "skill.nostatus", ptstatus(a, p, "/skills"), "null");
+    plugfree(p);
+}
+
 // The log in memory's lines since seq, not Prospero's own, a line each
 // as "LEVEL: TEXT".
 static Str ptlines(Arena *a, Plugin *p, i64 since)
@@ -1287,6 +1387,7 @@ static void testplugpass(Test *t)
     testplugunits(t);
     testplugtools(t);
     testplugagent(t);
+    testplugskills(t);
     testplugwasi(t);
     testplugfetching(t);
     testplugrelay(t);

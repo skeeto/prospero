@@ -1,23 +1,21 @@
 // prospero.h: the Prospero plugin ABI, for plugins compiled to Wasm
 //
 // DRAFT: any of it may change. Prospero implements a first part: tool
-// call policies, observers, search kinds and tools. It loads a [plugin
-// NAME] of the user's own prospero.ini (path, setting.KEY, enabled,
-// fuel, timeout, tool_timeout, memory, read, write, hosts: see its
-// docs/configuration.md, "Plugins") and calls _initialize,
+// call policies, observers, search kinds, tools and skills. It loads a
+// [plugin NAME] of the user's own prospero.ini (path, setting.KEY,
+// enabled, fuel, timeout, tool_timeout, memory, read, write, hosts: see
+// its docs/configuration.md, "Plugins") and calls _initialize,
 // prospero_init, prospero_on_tool_call, prospero_on_record,
-// prospero_tool, prospero_search_encode, prospero_search_decode and
-// prospero_fini, with the imports input, body, reply, reply_body,
-// display, log,
-// json_text, json_raw, time, random, sleep, the files' (fs_*), HTTP's
-// (http_*), the agent's (agent_*), notify, job_read, compact, and WASI
-// preview 1's (below). A
+// prospero_tool, prospero_skill, prospero_search_encode,
+// prospero_search_decode and prospero_fini, with the imports input,
+// body, reply, reply_body, display, log, json_text, json_raw, time,
+// random, sleep, the files' (fs_*), HTTP's (http_*), the agent's
+// (agent_*), notify, job_read, compact, and WASI preview 1's (below). A
 // module importing anything else doesn't load, its problem naming the
 // import; the other handlers are not called yet, with a log line saying
-// so. The
-// manifest's settings are read, for Settings and for init's config, its
-// tools, which the agent is offered, and its searches, which [web]
-// search may name. The rest is still a design.
+// so. The manifest's settings are read, for Settings and for init's
+// config, its tools and skills, which the agent is offered, and its
+// searches, which [web] search may name. The rest is still a design.
 //
 // Installing one: put NAME.wasm in the plugins folder beside
 // prospero.ini (or drop it on Prospero's Settings), set it up from its
@@ -100,15 +98,16 @@
 //
 // Instances. Prospero runs a plugin as instances of its module, each
 // with its own memory, and makes one call at a time in each. The main
-// instance takes every call but prospero_tool, in the order they come.
-// A tool call takes a worker instance of its own, so that a long tool
-// holds up nothing else: up to 4 at once (1 in a 32-bit engine), made
-// when needed and kept for the next call, one idle for a minute let go
-// (prospero_fini first). A tool call waits for a free worker, and the
-// wait counts against its time. Every instance is initialized alike
-// (prospero_init says which it is); a worker that fails, or whose init
-// declines, fails its call alone, and the next call gets a new one. They
-// share no memory: state they share belongs in files.
+// instance takes every call but prospero_tool and prospero_skill, in the
+// order they come. A tool call, or a skill's, takes a worker instance of
+// its own, so that a long one holds up nothing else: up to 4 at once (1
+// in a 32-bit engine), made when needed and kept for the next call, one
+// idle for a minute let go (prospero_fini first). It waits for a free
+// worker, and the wait counts against its time. Every instance is
+// initialized alike (prospero_init says which it is); a worker that
+// fails, or whose init declines, fails its call alone, and the next call
+// gets a new one. They share no memory: state they share belongs in
+// files.
 //
 // Waiting. Some imports wait for work done outside: files, HTTP, sleep,
 // and the agent's, which may wait for the user too.
@@ -132,9 +131,9 @@
 // the Plugins pane shows what the plugin's calls spend on average. Every
 // call but prospero_fini also has a deadline, the user's [plugin]
 // timeout (10 s by default; initializing gets ten times as long; a tool
-// call gets tool_timeout, 2 minutes by default, its clock stopped while
-// the user is asked about a request for the agent), at which it is
-// cancelled (see Waiting). A call that judges a tool call
+// call, or a skill's, gets tool_timeout, 2 minutes by default, its clock
+// stopped while the user is asked about a request for the agent), at
+// which it is cancelled (see Waiting). A call that judges a tool call
 // counts as PROSPERO_ASK from its deadline on, whatever it returns after.
 // A call that traps, runs out of fuel, or exits (WASI proc_exit) fails,
 // and so does its instance, whose memory may be left inconsistent: the
@@ -197,6 +196,8 @@
 //                             "default": "..."}},
 //       "tools": [{"name": "...", "description": "...",
 //                  "parameters": {JSON Schema}, "readonly": true}],
+//       "skills": [{"name": "...", "description": "...",
+//                   "tools": ["..."], "hidden": true}],
 //       "endpoints": [{"kind": "...", "label": "...", "url": "...",
 //                      "secrets": ["key"]}],
 //       "searches":  [{"kind": "...", "label": "...", "url": "...",
@@ -228,6 +229,43 @@
 // their permission, while what a call does for the agent (agent_*) is
 // asked about as the agent's own tools would be. Plugins judge them as
 // they judge any call.
+//
+// "skills" offers the agent skills, 64 at most: instructions for a kind
+// of task, as a SKILL.md gives them, such as when and how to use the
+// plugin's tools. A session is told of each by its name and description
+// alone, and prospero_skill gives the text when the agent loads the
+// skill, with its skill tool, or the user does, with /NAME. A name is a
+// word of letters, digits, -, _ and . (not - or . first), up to 64
+// bytes, other than "prospero", Prospero's own skill, and best not a
+// command's, such as compact, which /NAME would run instead. The user's
+// own SKILL.md of that name takes its place, and brings the same tools
+// (below), but a project's is left out, with a warning, as one named
+// prospero is: so pick a name that projects don't use. Two plugins
+// offering one name: the first in the file is used. "description" says
+// what the skill is for and when to load it, on one line (1 KiB of it at
+// most, less in a session with many skills). "hidden": true keeps it
+// from the agent, for the user's /NAME alone, as a SKILL.md's
+// disable-model-invocation does. The list is fixed, while a text may be
+// made anew at each use. [skills] load and a role's skills can't name a
+// plugin's, as the system prompt they go in waits for no plugin.
+//
+// A skill's "tools" names those of the manifest's tools that its text
+// explains. Prospero holds them back until the skill is loaded, or
+// another that names them: the agent has them from its next request on,
+// and keeps them, through a compaction too. So it reads how to use them
+// before it can, and a session that never needs them is spared their
+// descriptions. Until then the skill's description is all that tells the
+// agent of them, so say there what they are for, and a call of one is
+// refused; a hidden skill's are the user's to give. A session that began
+// before the plugin was turned on gets them the same way, but the
+// plugin's other tools only once it is compacted. A subagent, which
+// hasn't read the text, begins without them. A role that names one of
+// them has it from the start, as with a lazy MCP server's, and where the
+// skill can't be loaded, as when [skills] turns it off, only such a role
+// has it. A role that leaves any of them out doesn't have the skill.
+// Tools that come late rewrite the prompt cache once, unless the model
+// takes them in mid-conversation ([model] inline_tools), so leave a tool
+// with little to say out of "tools": it is offered from the start.
 //
 // Endpoint and search kinds name themselves; "url" is the default for a
 // configuration that gives none, and "secrets" the names of the secret
@@ -562,10 +600,11 @@ void prospero_http_close(int handle);
 // agent's own tools would do them, with no grant of the plugin's:
 //
 // - Calls. A tool's call (prospero_tool) may use them all. A call that
-//   judges a tool call (prospero_on_tool_call) may read, stat, list and
-//   fetch, but never asks: what would be asked about is
-//   PROSPERO_EDENIED, saying so in the log, and agent_fs_write is
-//   PROSPERO_EBADCALL. Other calls get PROSPERO_EBADCALL.
+//   judges a tool call (prospero_on_tool_call), or gives a skill's text
+//   (prospero_skill), may read, stat, list and fetch, but never asks:
+//   what would be asked about is PROSPERO_EDENIED, saying so in the log,
+//   and agent_fs_write is PROSPERO_EBADCALL. Other calls get
+//   PROSPERO_EBADCALL.
 // - Paths are taken as the agent's tools take them: relative to the
 //   session's working directory, ~ for home, either separator on
 //   Windows, on the machine its tools run on.
@@ -819,6 +858,44 @@ int prospero_on_tool_call(int len);
 // compaction (prospero_compact).
 PROSPERO_EXPORT_(prospero_tool)
 int prospero_tool(int len);
+
+// Give the text of one of the skills the manifest offers, in a worker
+// instance, each time the agent loads the skill, or the user types
+// /NAME. Input:
+//
+//     {"sid": "...", "call": "...", "name": "release",
+//      "args": "1.3", "cwd": "/path", "attended": true}
+//
+// where name is the skill's, args what the agent gave with it or the
+// user typed after /NAME, empty for nothing, and call the agent's call
+// of its skill tool, left out for a /NAME. The instructions are the
+// reply, or the reply body when one is set, as Markdown. The agent reads
+// them whole, so more than 256 KiB fails the call, as no text at all
+// does, and what the user typed after /NAME follows them. A SKILL.md's
+// frontmatter is left out, so a plugin may embed one as it is:
+//
+//     static unsigned char text[] = {
+//     #embed "SKILL.md"  // clang 19 or later, with -std=c23
+//     };
+//
+//     int prospero_skill(int len)
+//     {
+//         (void)len;  // the plugin's only skill
+//         prospero_reply_body(text, (int)sizeof(text));
+//         return 0;
+//     }
+//
+// or make the text anew each time, from its settings, the project's
+// files or a service's answer. In place of the files a skill's folder
+// has beside its SKILL.md, the text may name topics to load the skill
+// again with, as args: Prospero's own skill does. Returns 0, or anything
+// else when the skill can't be used, with the reply as why, and its
+// tools stay held back. Its deadline is [plugin] tool_timeout, and the
+// user's Stop cancels it (see Waiting), before a /NAME is sent too. It
+// may wait, and may read and fetch for the agent, but never ask
+// (agent_*). Plan mode runs it, so it should change nothing.
+PROSPERO_EXPORT_(prospero_skill)
+int prospero_skill(int len);
 
 // Endpoint and search kinds are codecs: the plugin translates requests
 // and responses, while Prospero makes the requests, as it does for its

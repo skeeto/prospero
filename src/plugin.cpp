@@ -36,14 +36,18 @@
 // in the same queue, but they may not wait, and their result has the
 // handler's return value and the reply's body (PlugResult).
 //
-// The agent's authority. A tool call, or a judgment of one, may act for
-// the session it is about (agent_*): each such request waits for the
-// engine to serve it, as the agent's own tools would (PW_AGENT), which
-// may ask the user first, the call's time stopped while it asks. A
-// record's call may also leave a notice for a session's agent, and it
-// or a tool's call read a session's background job's output, or ask for
-// a compaction of the session's context: requests the engine serves the
-// same way, for the session they name.
+// Skills. The text of a skill is a call of its own (prospero_skill), run
+// in a worker as a tool's call is, in the same queue, but it may do for
+// the agent only what a judgment may.
+//
+// The agent's authority. A tool call, a judgment of one, or a skill's
+// call may act for the session it is about (agent_*): each such request
+// waits for the engine to serve it, as the agent's own tools would
+// (PW_AGENT), which may ask the user first for a tool's call, its time
+// stopped while it asks. A record's call may also leave a notice for a
+// session's agent, and it or a tool's call read a session's background
+// job's output, or ask for a compaction of the session's context:
+// requests the engine serves the same way, for the session they name.
 //
 // Debugging. A plugin loaded for debugging (PlugConf.debug) stops at its
 // breakpoints, steps and traps (plughook, by plugdebug.cpp's rules): its
@@ -123,7 +127,8 @@ enum : i64 {
     PLUG_LISTMAX   = 16384,     // entries fs_list gives
     PLUG_RECRING   = 8 << 20,   // bytes of records waiting
     PLUG_RECORDS   = 1024,      // and records
-    PLUG_WORKERS   = sizeof(void *)==8 ? 4 : 1,  // instances for tool calls
+    PLUG_WORKERS   = sizeof(void *)==8 ? 4 : 1,  // instances for tool calls,
+                                                 // and skills'
     PLUG_SLOTS     = 1 + PLUG_WORKERS,
     PLUG_TOOLS     = 64,        // plugins' tools one session offers
     PLUG_IDLE      = 60 * 1000000,  // os_ticks a worker idles before it goes
@@ -193,7 +198,14 @@ enum : i32 {
     PJ_SEARCHENC,   // prospero_search_encode
     PJ_SEARCHDEC,   // prospero_search_decode
     PJ_TOOL,        // prospero_tool, in a worker
+    PJ_SKILL,       // prospero_skill, likewise
 };
+
+// Whether a kind of call takes a worker, and a tool call's time.
+static b32 plugworks(i32 kind)
+{
+    return kind==PJ_TOOL || kind==PJ_SKILL;
+}
 
 struct PlugJob {
     PlugJob *next;
@@ -213,7 +225,7 @@ struct PlugResult {
     Str reply;
     Str why;        // failed: why, else null
     b32 late;       // failed at its deadline
-    i32 code;       // a codec's or a tool's: the handler's return
+    i32 code;       // a codec's, a tool's or a skill's: the handler's return
     Str body;       // and the reply's body, for the done callback only
     Str display;    // a tool's: what the user sees in its row (Markdown)
     i64 fuel;       // what the call spent,
@@ -330,8 +342,8 @@ struct PlugHttp {
 };
 
 // An instance, and the call running in it: the plugin's main instance,
-// which takes every call but its tools', or a worker, which takes tool
-// calls (plugworkers). Its imports get it as their user pointer.
+// which takes every call but its tools' and skills', or a worker, which
+// takes those (plugworks). Its imports get it as their user pointer.
 enum : i32 {
     PR_MAIN,
     PR_WORKER,
@@ -453,10 +465,12 @@ struct Plugin {
     Arena          modperm;     // the rest of its region, as it loads
     Slice<Str>     kinds;       // the manifest's search kinds, in modperm
     Slice<Str>     toolnames;   // the manifest's tools, in modperm
+    Slice<Str>     skillnames;  // and its skills
     b32            hasjudge;
     b32            hasrecord;   // it exports prospero_on_record
     b32            hassearch;   // and both search codec handlers
     b32            hastool;     // and prospero_tool
+    b32            hasskill;    // and prospero_skill
     RecMask        recmask;     // the records it takes, by EV kind
     b32            usesfiles;   // it imports fs_*
     b32            usessleep;   // and sleep
@@ -509,7 +523,7 @@ struct Plugin {
     PlugJob       *tail;
     i32            njobs;
 
-    // The tool calls waiting for a worker
+    // The tool calls, and skills', waiting for a worker
     PlugJob       *thead;
     PlugJob       *ttail;
     i32            ntjobs;
@@ -539,6 +553,8 @@ struct Plugin {
     i64            codedfailed;
     i64            tooled;      // tool calls answered, and failed
     i64            toolfailed;
+    i64            skilled;     // skills' texts given, and failed
+    i64            skillfailed;
     i64            ran;         // judgments it computed, and their sums
     i64            ranfuel;
     i64            ranbusy;
@@ -2426,20 +2442,21 @@ struct PlugAgent {
 };
 
 // Why the call running may not make a request of op for the agent, as
-// the import's error, else 0: only a tool's call may, or a judgment's
-// but for a write, and not once it is cancelled. A notice is a record's
-// call's alone; a job's output and a compaction, a record's or a tool's.
+// the import's error, else 0: only a tool's call may, or a judgment's or
+// a skill's but for a write, and not once it is cancelled. A notice is a
+// record's call's alone; a job's output and a compaction, a record's or
+// a tool's.
 static i32 plugagentphase(PlugSlot *s, i32 op)
 {
     i32 err  = plugnowait(s);
-    b32 job  = s->phase==PH_JOB && (s->jobkind==PJ_TOOL || s->jobkind==PJ_JUDGE);
+    b32 job  = s->phase==PH_JOB && (plugworks(s->jobkind) || s->jobkind==PJ_JUDGE);
     b32 tool = s->phase==PH_JOB && s->jobkind==PJ_TOOL;
     b32 rec  = s->phase == PH_RECORD;
     if (err) {
         return err;
     } else if (op == PA_NOTIFY ? !rec :
                op==PA_JOBREAD || op==PA_COMPACT ? !rec && !tool :
-               !job || (op==PA_WRITE && s->jobkind==PJ_JUDGE)) {
+               !job || (op==PA_WRITE && !tool)) {
         return PLUG_EBADCALL;
     } else if (!s->p->net) {
         return PLUG_EFAIL;  // no engine to serve it
@@ -3638,6 +3655,7 @@ static PlugExport plugexports[] = {
     {"prospero_on_tool_call", plugi32, 1, SWASHM_I32, 1},
     {"prospero_on_record",    plugi32, 1, SWASHM_I32, 1},
     {"prospero_tool",         plugi32, 1, SWASHM_I32, 1},
+    {"prospero_skill",        plugi32, 1, SWASHM_I32, 1},
     {"prospero_endpoint_encode", plugi32, 1, SWASHM_I32, 0},
     {"prospero_endpoint_decode", plugi32, 1, SWASHM_I32, 0},
     {"prospero_search_encode",   plugi32, 1, SWASHM_I32, 1},
@@ -3695,7 +3713,8 @@ static void plugfollow(Plugin *p, Arena scratch);
 
 // The manifest's tool_calls: the tools judged, or every one without;
 // its records: the kinds of record it takes, or the durable ones
-// without; and the kinds of its searches.
+// without; and the kinds of its searches, and its tools' and skills'
+// names.
 static void plugmanifestin(Plugin *p, Arena *perm, Arena scratch, Str text);
 
 static void plugmanifest(Plugin *p, Arena scratch)
@@ -3704,6 +3723,7 @@ static void plugmanifest(Plugin *p, Arena scratch)
     p->tools     = {};
     p->kinds     = {};
     p->toolnames = {};
+    p->skillnames = {};
     p->recmask   = {};
     for (i32 k = 1; k < EV_COUNT; k++) {
         if (evinfo[k].durable) recadd(&p->recmask, k);
@@ -3764,6 +3784,13 @@ static void plugmanifestin(Plugin *p, Arena *perm, Arena scratch, Str text)
             Str name = jsonstr(jsonget(k, "name"));
             if (name.len) {
                 p->toolnames = push(perm, p->toolnames, clone(perm, name));
+            }
+        }
+        Json *sk = jsonget(d.root, "skills");
+        for (Json *k = sk->type==JSON_ARRAY ? sk->child : 0; k; k = k->next) {
+            Str name = jsonstr(jsonget(k, "name"));
+            if (name.len) {
+                p->skillnames = push(perm, p->skillnames, clone(perm, name));
             }
         }
     }
@@ -3920,6 +3947,7 @@ static b32 plugload(Plugin *p, Arena scratch)
         p->hasjudge  |= x->name == "prospero_on_tool_call";
         p->hasrecord |= x->name == "prospero_on_record";
         p->hastool   |= x->name == "prospero_tool";
+        p->hasskill  |= x->name == "prospero_skill";
         codecs += x->name=="prospero_search_encode" || x->name=="prospero_search_decode";
     }
     p->hassearch = codecs == 2;
@@ -4022,6 +4050,7 @@ static void plugfetching(Plugin *p, Arena scratch)
     p->hasjudge  = p->conf.judge;
     p->hasrecord = p->conf.observe;
     p->hastool   = p->toolnames.len > 0;  // as offered, until it loads
+    p->hasskill  = p->skillnames.len > 0;
     p->recmask   = p->hasrecord ? p->recmask : RecMask{};
     pluglogf(p, PLOG_HOST, "fetching its module from ", p->conf.from);
 }
@@ -4202,10 +4231,12 @@ static void plugdrop(Plugin *p)
     p->alltools   = 0;
     p->kinds      = {};
     p->toolnames  = {};
+    p->skillnames = {};
     p->hasjudge   = 0;
     p->hasrecord  = 0;
     p->hassearch  = 0;
     p->hastool    = 0;
+    p->hasskill   = 0;
     p->recmask    = {};
     p->usesfiles  = 0;
     p->usessleep  = 0;
@@ -5267,7 +5298,7 @@ static i64 plugcalltime(PlugSlot *s)
     case PH_START:
     case PH_INITIALIZE:
     case PH_INIT:       return c->timeout * PLUG_INITTIMES;
-    case PH_JOB:        return s->jobkind==PJ_TOOL ? c->tooltimeout : c->timeout;
+    case PH_JOB:        return plugworks(s->jobkind) ? c->tooltimeout : c->timeout;
     }
     return c->timeout;
 }
@@ -5293,7 +5324,7 @@ static void plugundebug(Plugin *p, i64 now)
             }
             s->limit = 0;
             if (s->job) {
-                b32 tool = s->job->kind == PJ_TOOL;  // which may not have begun
+                b32 tool = plugworks(s->job->kind);  // which may not have begun
                 s->job->deadline = now + (tool ? q->conf.tooltimeout : q->conf.timeout);
             }
         }
@@ -5534,6 +5565,9 @@ static void plugfinish(Plugin *p, PlugJob *j, PlugResult *r, PlugDone *done, voi
     } else if (j->kind == PJ_TOOL) {
         p->tooled++;
         p->toolfailed += r->why.data || r->code;
+    } else if (j->kind == PJ_SKILL) {
+        p->skilled++;
+        p->skillfailed += r->why.data || r->code;
     } else {
         p->coded++;
         p->codedfailed += r->why.data || r->code;
@@ -5618,15 +5652,15 @@ static void plugcrash(PlugSlot *s, Arena scratch, Str why)
     plugdiscard(s);
 }
 
-// Ask a judgment, a codec call or a tool call, with a body the
-// submitter keeps until the job ends or it forgets the job. Each lives
-// in a region of its own, which goes as it ends: a tool call lasts, and
-// an arena of them all might never drain. Null if asked, else why not,
-// to say after its name.
+// Ask a judgment, a codec call, a tool call or a skill's, with a body
+// the submitter keeps until the job ends or it forgets the job. Each
+// lives in a region of its own, which goes as it ends: a tool call
+// lasts, and an arena of them all might never drain. Null if asked, else
+// why not, to say after its name.
 static Str plugsubmit(Plugin *p, i32 kind, Str input, i64 deadline, Str who, i64 serial,
                       Str body = {}, b32 own = 0)
 {
-    if ((kind==PJ_TOOL ? p->ntjobs : p->njobs) >= PLUG_JOBSMAX) {
+    if ((plugworks(kind) ? p->ntjobs : p->njobs) >= PLUG_JOBSMAX) {
         return "has too many calls waiting";
     } else if (input.len+body.len > PLUG_WORK/2) {
         return "can't take a call with this much input";
@@ -5646,7 +5680,7 @@ static Str plugsubmit(Plugin *p, i32 kind, Str input, i64 deadline, Str who, i64
     j->who      = clone(&a, who);
     j->serial   = serial;
     j->own      = own;
-    if (kind == PJ_TOOL) {
+    if (plugworks(kind)) {
         plugtoolpush(p, j);
         return {};
     }
@@ -5724,6 +5758,8 @@ static void plugforget(Plugin *p, Str who, i64 serial)
                 ? Str("a call it judged is no longer wanted, so it is cancelled")
                 : j->kind==PJ_TOOL
                 ? Str("a tool call is no longer wanted, so it is cancelled")
+                : j->kind==PJ_SKILL
+                ? Str("a skill is no longer wanted, so its call is cancelled")
                 : Str("a search it coded for is no longer wanted, so it is cancelled"));
         }
         os_release(p->os, j->region);
@@ -5945,7 +5981,8 @@ static void plugworkerbroke(PlugSlot *s, Arena scratch, Str why, PlugDone *done,
 // at once, a tool call fails, and the call is cancelled.
 static void pluglate(PlugSlot *s, PlugDone *done, void *ctx)
 {
-    b32 tool = s->phase==PH_JOB && s->jobkind==PJ_TOOL;
+    b32 tool  = s->phase==PH_JOB && s->jobkind==PJ_TOOL;
+    b32 skill = s->phase==PH_JOB && s->jobkind==PJ_SKILL;
     if (s->phase==PH_JOB && s->job) {
         PlugJob   *j = s->job;
         PlugResult r = plugfailure("it didn't answer in time");
@@ -5953,8 +5990,9 @@ static void pluglate(PlugSlot *s, PlugDone *done, void *ctx)
         s->job = 0;
         plugfinish(s->p, j, &r, done, ctx);
     }
-    plugcancel(s, tool ? Str("a tool call took too long, so it is cancelled")
-                       : Str("a call took too long, so it is cancelled"));
+    plugcancel(s, tool  ? Str("a tool call took too long, so it is cancelled")  :
+                  skill ? Str("a skill's call took too long, so it is cancelled") :
+                          Str("a call took too long, so it is cancelled"));
     s->late = 1;
 }
 
@@ -6058,9 +6096,9 @@ static PlugResult plugverdict(PlugSlot *s, Arena *a)
     return r;
 }
 
-// The result of a codec's or a tool's call that returned: its return
-// value, its reply, and its reply's body, which stays in the work arena
-// until the next call begins.
+// The result of a codec's, a tool's or a skill's call that returned: its
+// return value, its reply, and its reply's body, which stays in the work
+// arena until the next call begins.
 static PlugResult plugcoded(PlugSlot *s, Arena *a)
 {
     PlugResult r = {};
@@ -6078,6 +6116,7 @@ static Str plugjobfn(i32 kind)
     case PJ_SEARCHENC: return "prospero_search_encode";
     case PJ_SEARCHDEC: return "prospero_search_decode";
     case PJ_TOOL:      return "prospero_tool";
+    case PJ_SKILL:     return "prospero_skill";
     }
     return "prospero_on_tool_call";
 }
@@ -6086,9 +6125,9 @@ static Str plugjobfn(i32 kind)
 // its deadline, a sleep), then a slice of the call running, or the next
 // call begun, and those after it while each finishes at once, up to one
 // job or record a step. The main instance takes judgments before
-// records; a worker takes the tool call it was given (plugstepx). Jobs
-// that end go to done. With drain, the call running goes on to its end,
-// and none begins.
+// records; a worker takes the tool call, or a skill's, that it was given
+// (plugstepx). Jobs that end go to done. With drain, the call running
+// goes on to its end, and none begins.
 static void plugslotstep(PlugSlot *s, Arena scratch, i64 now, b32 drain,
                          PlugDone *done, void *ctx)
 {
@@ -6218,7 +6257,7 @@ static void plugslotstep(PlugSlot *s, Arena scratch, i64 now, b32 drain,
                 plugnews(p);
                 Buf b(&scratch, 96);
                 print(&b, main ? Str("ready: initializing spent ")
-                               : Str("a worker for tool calls is ready: initializing spent "));
+                               : Str("a worker is ready: initializing spent "));
                 printmfuel(&b, s->initfuel);
                 print(&b, " of fuel in ");
                 printms(&b, s->initbusy);
@@ -6234,18 +6273,20 @@ static void plugslotstep(PlugSlot *s, Arena scratch, i64 now, b32 drain,
                 PlugJob *j = s->job;
                 if (!j) {
                     return;
-                } else if (!plughas(s, "prospero_tool")) {
-                    PlugResult r = plugfailure("it exports no prospero_tool");
+                }
+                Str fn = plugjobfn(j->kind);
+                if (!plughas(s, fn)) {
+                    PlugResult r = plugfailure(concat(&scratch, "it exports no ", fn));
                     s->job  = 0;
                     s->idle = now;
                     plugfinish(p, j, &r, done, ctx);
                     return;
                 }
                 i64 by = j->deadline ? j->deadline : now + p->conf.tooltimeout;
-                s->jobkind = PJ_TOOL;
+                s->jobkind = j->kind;
                 s->phase   = PH_JOB;
                 plugsetinput(s, j->input, j->body);
-                run = plugcall(s, &scratch, "prospero_tool", 1, p->conf.fuel, by);
+                run = plugcall(s, &scratch, fn, 1, p->conf.fuel, by);
                 continue;
             } else if (p->head) {
                 PlugJob *j  = plugpop(p);
@@ -6288,8 +6329,10 @@ static void plugslotstep(PlugSlot *s, Arena scratch, i64 now, b32 drain,
             i64 fuel = s->callfuel;
             i64 busy = s->busy;
             if (run.status < 0) {
-                Str why = concat(&scratch, main ? Str("a call failed: ")
-                                                : Str("a tool call failed: "), run.why);
+                Str why = concat(&scratch, main                 ? Str("a call failed: ") :
+                                           s->jobkind==PJ_SKILL ? Str("a skill's call failed: ")
+                                                                : Str("a tool call failed: "),
+                                 run.why);
                 r.verdict = PLUG_ASK;
                 r.why     = run.why;
                 plugcrash(s, scratch, why);
@@ -6793,6 +6836,8 @@ static Plugin *plugsucceed(Plugin *p, Arena scratch, i64 now, PlugDone *done, vo
     s->codedfailed = p->codedfailed;
     s->tooled    = p->tooled;
     s->toolfailed = p->toolfailed;
+    s->skilled   = p->skilled;
+    s->skillfailed = p->skillfailed;
     s->ran       = p->ran;
     s->ranfuel   = p->ranfuel;
     s->ranbusy   = p->ranbusy;
@@ -6830,11 +6875,11 @@ static void putpaths(JsonOut *w, Str key, Slice<Str> paths)
 // problem, the tools it judges (every one: null), counts, the search
 // kinds its manifest offers and its codec calls' counts (null without
 // both codec handlers), the tools it offers and their calls' counts
-// (null without prospero_tool), its folders, the hosts it may reach,
-// the names of its secrets that are set, the imports it uses that wait,
-// its records (null if it takes none), what its main instance's call
-// waits for (null for nothing), its log's path, and its lines after
-// since.
+// (null without prospero_tool), the skills it offers and theirs (null
+// without prospero_skill), its folders, the hosts it may reach, the
+// names of its secrets that are set, the imports it uses that wait, its
+// records (null if it takes none), what its main instance's call waits
+// for (null for nothing), its log's path, and its lines after since.
 static void putplugin(JsonOut *w, Plugin *p, i64 since)
 {
     putobject(w);
@@ -6887,6 +6932,16 @@ static void putplugin(JsonOut *w, Plugin *p, i64 since)
         putintkey(w, "running", running);
         putintkey(w, "queued", p->ntjobs);
         putintkey(w, "workers", workers);
+        putend(w);
+    } else {
+        putnull(w);
+    }
+    putkey(w, "skills");
+    if (p->hasskill) {
+        putobject(w);
+        putpaths(w, "names", p->skillnames);
+        putintkey(w, "calls", p->skilled);
+        putintkey(w, "failed", p->skillfailed);
         putend(w);
     } else {
         putnull(w);

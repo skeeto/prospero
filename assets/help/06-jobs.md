@@ -97,8 +97,8 @@ skill tool, and other roles can share the same skill. They add to
 those away, as in `skills = -notes code-review`. A subagent loads its
 own role's skills, never its parent's. A skill hidden from the agent
 loads too; one disabled under `[skills]` does not, nor one from
-another computer. A name with no skill is left out, and the session
-says so when it starts.
+another computer or a plugin. A name with no skill is left out, and the
+session says so when it starts.
 
 A subagent shows under its parent in the sidebar, folded away by its
 arrow. A subagent cannot be resumed, so once three or more under one

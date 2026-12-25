@@ -28,7 +28,9 @@
 //
 // One skill is built in, Prospero's own (help.cpp), listed after those
 // found unless one of the user's own has its name. A project's may not:
-// a repository cannot pass its instructions off as Prospero's.
+// a repository cannot pass its instructions off as Prospero's. Nor as a
+// plugin's: those the user's plugins offer (engine.cpp, "Plugins'
+// skills") come last, by the same rule.
 //
 // This is free and unencumbered software released into the public domain.
 
@@ -53,12 +55,13 @@ enum : i64 {
 struct Skill {
     Str name;
     Str desc;     // one line, at most SKILL_DESC bytes
-    Str dir;      // its directory, normalized; null if built in or relayed
-    Str path;     // its SKILL.md; null if built in or relayed
+    Str dir;      // its directory, normalized; null if it has no files here
+    Str path;     // its SKILL.md; null likewise
     b32 hidden;   // disable-model-invocation: the user's alone
     b32 builtin;  // Prospero's own (help.cpp), with no files
     i64 peer;     // relayed: the computer that offers it (relay.cpp), else 0
     Str from;     // and that computer's name
+    Str plugin;   // the plugin whose module gives its text, else null
 };
 
 // The built-in skill's name, which only the user's own skills may take.
@@ -417,8 +420,10 @@ static Slice<Str> skillwalk(Os *os, Arena *a, Str root, b32 win)
 }
 
 // The skills of these directories, by precedence: the first of a name
-// wins, the rest are dropped.
-static Skills skillfind(Os *os, Arena *a, Slice<SkillDir> dirs, b32 win)
+// wins, the rest are dropped. A project's may not have the name of one
+// of plugs, the user's plugins' skills.
+static Skills skillfind(Os *os, Arena *a, Slice<SkillDir> dirs, b32 win,
+                        Slice<Skill> plugs = {})
 {
     Skills r    = {};
     b32    full = 0;
@@ -454,13 +459,18 @@ static Skills skillfind(Os *os, Arena *a, Slice<SkillDir> dirs, b32 win)
                 m   = skillparse(a, rd.data);
                 why = m.err;
             }
-            Str name = m.name.data ? m.name : basename(dir);
+            Str    name = m.name.data ? m.name : basename(dir);
+            Skill *plug = d->inside.len ? skillbyname(plugs, name) : 0;
             if (!why.data && !skillname(name)) {
                 why = "its directory's name must be letters, digits, - _ and . "
                       "(or its frontmatter must give a name)";
             } else if (!why.data && d->inside.len && name==skillbuiltin) {
                 why = "prospero is Prospero's own skill, which only your own "
                       "skills may replace, not a project's";
+            } else if (!why.data && plug) {
+                why = concat(a, concat(a, name, " is a skill of your plugin "), plug->plugin);
+                why = concat(a, why, ", which only your own skills may replace, not a "
+                                     "project's");
             }
             if (why.data) {
                 r.skipped = push(a, r.skipped, concat(a, concat(a, path, ": "), why));
@@ -495,6 +505,14 @@ static SkillMeta skillload(Os *os, Arena *a, Skill *k)
         r = skillparse(a, rd.data);
     }
     return r;
+}
+
+// The instructions of a text that is no file's: without its frontmatter,
+// if it is a SKILL.md with some, but whole if that never closes.
+static Str skillbody(Arena *a, Str text)
+{
+    SkillMeta m = skillparse(a, text);
+    return trim(m.err.data && !m.body.data ? text : m.body);
 }
 
 // What the skill tool gives the agent: where the skill is, its

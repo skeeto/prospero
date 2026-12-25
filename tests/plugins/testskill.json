@@ -1,0 +1,30 @@
+{
+  "name": "testskill",
+  "version": "1",
+  "description": "A plugin for Prospero's tests, which offers skills and the tools they explain.",
+  "tools": [
+    {"name": "ts_free", "readonly": true,
+     "description": "Says that it ran. No skill explains it."},
+    {"name": "ts_alpha", "readonly": true,
+     "description": "Says that it ran, once ts-guide is read.",
+     "parameters": {"type": "object",
+                    "properties": {"text": {"type": "string"}}}},
+    {"name": "ts_beta",
+     "description": "Says that it ran, once ts-guide or ts-more is read."},
+    {"name": "ts_gamma", "readonly": true,
+     "description": "Says that it ran, once the user loads ts-mine."}
+  ],
+  "skills": [
+    {"name": "ts-guide",
+     "description": "How to use ts_alpha and ts_beta: load it before a task for either",
+     "tools": ["ts_alpha", "ts_beta"]},
+    {"name": "ts-more",
+     "description": "More on ts_beta",
+     "tools": ["ts_beta"]},
+    {"name": "ts-mine",
+     "description": "The user's own, for ts_gamma",
+     "tools": ["ts_gamma"], "hidden": true},
+    {"name": "ts-plain",
+     "description": "A skill that brings no tools"}
+  ]
+}

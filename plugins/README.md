@@ -112,6 +112,11 @@ those, so the build works from any directory.
   `int`), and which can't use WASI.
 - `NO_INSTALL`: no install rule.
 
+The text of a skill that the plugin offers can be a `SKILL.md` beside
+its source, embedded with C23's `#embed`, as prospero.h shows at
+`prospero_skill`. That takes clang 19 or later and `FLAGS -std=c23`, and
+a change to the file rebuilds the module.
+
 The target `NAME` has the module's path in its property
 `PROSPERO_WASM_FILE`. The target `prospero::plugin_headers`, and the
 variable `PROSPERO_PLUGIN_INCLUDE_DIR`, name prospero.h's directory, for

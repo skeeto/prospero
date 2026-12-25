@@ -466,6 +466,11 @@ static void debugoff(Engine *e, PlugDebug *d, Arena scratch)
             webagain(e, v->web);
         }
     }
+    for (SkillFetch *f = e->skillfetches; f; f = f->next) {
+        if (f->plugin == d->name) {
+            f->by = os_ticks(e->os) + p->conf.tooltimeout + 10*SEC;
+        }
+    }
     if (!e->quitting) {
         plugsync(e, scratch);
     }
@@ -811,7 +816,8 @@ static void debugfind(Engine *e, Arena scratch, i64 id, Json *j)
 
 // State
 
-// The name of the tool of a call's input: the one it judges, or runs.
+// The name in a call's input: the tool's it judges or runs, or the
+// skill's whose text it gives.
 static Str debugtool(Str input, Arena *a)
 {
     return jsonstr(jsonget(jsonparse(a, input).root, "name"));
@@ -830,7 +836,7 @@ static void debugputstop(Engine *e, JsonOut *w, Plugin *p, Arena *a)
     case PH_INIT:       call = "prospero_init"; break;
     case PH_JOB:
         call = plugjobfn(s->jobkind);
-        if (s->job && (s->jobkind==PJ_JUDGE || s->jobkind==PJ_TOOL)) {
+        if (s->job && (s->jobkind==PJ_JUDGE || s->jobkind==PJ_TOOL || s->jobkind==PJ_SKILL)) {
             tool = debugtool(s->job->input, a);
             own  = s->job->own;
             sid  = own ? Str{} : s->job->who;

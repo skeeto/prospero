@@ -3471,12 +3471,13 @@ static Str infopath(Arena *a, GuiSession *s, View *v, Str path)
 }
 
 // Where a skill is from, as the info groups them: Prospero, a computer
-// that shares it, or the directory of skills its own is in.
+// that shares it, a plugin, or the directory of skills its own is in.
 static Str skillwhere(Arena *a, GuiSession *s, View *v, SkillItem *k)
 {
-    return k->builtin  ? Str("Built into Prospero") :
-           k->from.len ? concat(a, "From ", k->from) :
-           k->path.len ? infopath(a, s, v, parentdir(parentdir(k->path))) : Str("Elsewhere");
+    return k->builtin    ? Str("Built into Prospero") :
+           k->from.len   ? concat(a, "From ", k->from) :
+           k->plugin.len ? concat(a, "From the plugin ", k->plugin) :
+           k->path.len   ? infopath(a, s, v, parentdir(parentdir(k->path))) : Str("Elsewhere");
 }
 
 // Show a file of the info's in Files, the popup gone.
@@ -3551,11 +3552,12 @@ static void drawinfo(Gui *g, Arena scratch, GuiSession *s, View *v)
         if (v->cmds.len) {
             inforow("Commands", v->cmds);
         }
-        if (v->plugtools.len) {
-            inforow("Plugin tools", v->plugtools);
+        Str plugs = viewplugtools(&a, v);
+        if (plugs.len) {
+            inforow("Plugin tools", plugs);
         }
-        g->infocmds = find(v->cmds, "nap")>=0 && find(v->cmds, "lister")>=0;
-        g->infoplugs = find(v->plugtools, "tt_echo ")>=0 && find(v->plugtools, "(tools)")>=0;
+        g->infocmds  = find(v->cmds, "nap")>=0 && find(v->cmds, "lister")>=0;
+        g->infoplugs = find(plugs, "tt_echo ")>=0 && find(plugs, "(tools)")>=0;
         if (v->parent.len) {
             GuiSession *p = sessup(g, s);
             inforow("Parent", p ? sesstitle(p) : v->remote ? concat(&a, v->parent, " (on another host)")
@@ -6722,15 +6724,16 @@ static b32 toastbox(Gui *g, Arena scratch, Str text, u32 color, u32 edge, Str bt
 // The session's note, what the latest command from the box came to, or
 // the editor at work on its draft: a toast over the foot of the
 // transcript (r0 to r1). A note that is not an error fades after a few
-// seconds; an error stays until the next is typed, or its x dismisses
-// it.
+// seconds, unless a skill is being fetched, which it says; an error
+// stays until the next is typed, or its x dismisses it.
 static void drawtoast(Gui *g, GuiSession *s, ImVec2 r0, ImVec2 r1)
 {
     g->toasted   = 1;
     g->editshown = 0;
     b32 editing  = g->edsess && g->edsess==s && !g->edplan;
-    b32 fresh    = s->noteerr || g->sched.now-s->noteat<TOAST_LIFE;
-    if (s->note.len && !s->noteerr && fresh) {
+    b32 waits    = s->noteerr || s->fetchid;
+    b32 fresh    = waits || g->sched.now-s->noteat<TOAST_LIFE;
+    if (s->note.len && !waits && fresh) {
         schedat(&g->sched, s->noteat + TOAST_LIFE, DUE_CLOCK);
     }
     // Esc left the box mid-turn (drawprompt): while the turn runs, a few
@@ -9927,14 +9930,15 @@ static void drawprompt(Gui *g)
         ImGui::Dummy(v2(bw, ImGui::GetFrameHeight()));
     }
 
-    ImGui::BeginDisabled(!can || editing || !v->busy);
+    ImGui::BeginDisabled(!can || editing || !(v->busy || s->fetchid));
     if (ImGui::Button(ICON_STOP "##stop", v2(bw, 0))) {
         guicancel(g, g->sess);
     }
     ImGui::EndDisabled();
     itemnamed(g, "stop");
-    whytip(v->busy ? Str("Stop: cancel the turn, killing any command it runs (Esc)")
-                   : Str("Stop: cancels a running turn (Esc); nothing runs now"));
+    whytip(v->busy    ? Str("Stop: cancel the turn, killing any command it runs (Esc)") :
+           s->fetchid ? Str("Stop: don't wait for the skill being fetched (Esc)") :
+                        Str("Stop: cancels a running turn (Esc); nothing runs now"));
     ImGui::SameLine();
     if (g->sess) {
         // Its folder, as the Session menu opens it
@@ -18443,6 +18447,31 @@ static Str plugoffers(Gui *g, Arena *a, Str name)
     return finish(&k);
 }
 
+// What a plugin turned off doesn't do, and what fails of one not
+// working, by what its manifest (m) offers.
+static Str plugoffline(Json *m)
+{
+    b32 tools  = jsonget(m, "tools")->child != 0;
+    b32 skills = jsonget(m, "skills")->child != 0;
+    return tools && skills ? Str("Off: it offers no tools or skills and judges no calls") :
+           tools           ? Str("Off: it offers no tools and judges no calls") :
+           skills          ? Str("Off: it offers no skills and judges no calls")
+                           : Str("Off: it judges no calls");
+}
+
+static Str plugfailline(Json *m)
+{
+    b32 tools  = jsonget(m, "tools")->child != 0;
+    b32 skills = jsonget(m, "skills")->child != 0;
+    return tools && skills ? Str("its tools' calls fail, its skills don't load, and the "
+                                 "calls it would judge are asked about") :
+           tools           ? Str("its tools' calls fail, and the calls it would judge are "
+                                 "asked about") :
+           skills          ? Str("its skills don't load, and the calls it would judge are "
+                                 "asked about")
+                           : Str("the calls it would judge are asked about");
+}
+
 // The tools a plugin's manifest offers, as its page says: null for none.
 static Str plugtoolsline(Gui *g, Arena *a, Str name)
 {
@@ -18458,6 +18487,33 @@ static Str plugtoolsline(Gui *g, Arena *a, Str name)
         print(&k, t==tools->child ? Str{} : Str(", "));
         print(&k, jsonstr(jsonget(t, "name")));
         print(&k, jsonint(jsonget(t, "readonly"), 0) ? Str(" (reads only)") : Str{});
+    }
+    print(&k, found ? Str(", once it is set up") : Str{});
+    return finish(&k);
+}
+
+// The skills a plugin's manifest offers, as its page says, each with the
+// tools that come with it: null for none.
+static Str plugskillsline(Gui *g, Arena *a, Str name)
+{
+    Json *m      = cfgplugof(g, name);
+    b32   found  = m && jsonint(jsonget(m, "found"), 0);
+    Json *skills = jsonget(m, "skills");
+    if (!skills->child) {
+        return {};
+    }
+    Buf k(a, 256);
+    print(&k, "It offers skills: ");
+    for (Json *s = skills->child; s; s = s->next) {
+        print(&k, s==skills->child ? Str{} : Str("; "));
+        print(&k, jsonstr(jsonget(s, "name")));
+        print(&k, jsonint(jsonget(s, "hidden"), 0) ? Str(" (for you alone)") : Str{});
+        Json *tools = jsonget(s, "tools");
+        for (Json *t = tools->child; t; t = t->next) {
+            print(&k, t==tools->child ? Str(", which brings ") :
+                      t->next         ? Str(", ") : Str(" and "));
+            print(&k, jsonstr(t));
+        }
     }
     print(&k, found ? Str(", once it is set up") : Str{});
     return finish(&k);
@@ -18582,7 +18638,8 @@ static void drawplugpage(Gui *g, Arena a, Str name)
         ImGui::PopTextWrapPos();
     }
     Str lines[] = {plugoffers(g, &a, name), plugtoolsline(g, &a, name),
-                   plugrolesline(g, &a, name), plughostsline(g, &a, name)};
+                   plugskillsline(g, &a, name), plugrolesline(g, &a, name),
+                   plughostsline(g, &a, name)};
     for (i32 i = 0; i < countof(lines); i++) {
         if (lines[i].len) {
             ImGui::PushTextWrapPos(0);
@@ -18628,13 +18685,11 @@ static void drawplugpage(Gui *g, Arena a, Str name)
             dot = g->pal->amber;
         }
     } else if (r->state == "off") {
-        print(&b, jsonget(m, "tools")->child ? Str("Off: it offers no tools and judges no calls")
-                                             : Str("Off: it judges no calls"));
+        print(&b, plugoffline(m));
     } else {
-        print(&b, jsonget(m, "tools")->child
-                  ? Str("Not working, so its tools' calls fail and the calls it would "
-                        "judge are asked about: ")
-                  : Str("Not working, so the calls it would judge are asked about: "));
+        print(&b, "Not working, so ");
+        print(&b, plugfailline(m));
+        print(&b, ": ");
         print(&b, r->problem);
         dot = g->pal->bad;
     }
@@ -19733,20 +19788,21 @@ static Str plugwhat(Gui *g, Arena *a, PlugRow *cur)
     Buf what(a, 256);
     b32 codes  = cur->state=="on" && cur->codec && cur->searches.len;
     b32 offers = cur->state=="on" && cur->tooling && cur->ptools.len;
-    b32 judges = cur->all || cur->tools.len || (!codes && !offers);
-    b32 tools  = jsonget(cfgplugof(g, cur->name), "tools")->child != 0;
+    b32 skills = cur->state=="on" && cur->pskills.len;
+    b32 judges = cur->all || cur->tools.len || (!codes && !offers && !skills);
+    Json *m    = cfgplugof(g, cur->name);
     if (cur->state == "off") {
-        print(&what, tools ? Str("Off: it offers no tools and judges no calls.")
-                           : Str("Off: it judges no calls."));
+        print(&what, plugoffline(m));
+        putbyte(&what, '.');
     } else if (cur->state == "fetching") {
         print(&what, "Fetching its module from ");
         print(&what, cur->from);
         print(&what, cur->tooling ? Str(": the calls it judges, and its tools' calls, wait for it.")
                                   : Str(": the calls it judges wait for it."));
     } else if (cur->state != "on") {
-        print(&what, tools ? Str("Not working: its tools' calls fail, and the calls it "
-                                 "would judge are asked about.")
-                           : Str("Not working: the calls it would judge are asked about."));
+        print(&what, "Not working: ");
+        print(&what, plugfailline(m));
+        putbyte(&what, '.');
     } else if (cur->all) {
         print(&what, "Judges every tool's calls");
     } else if (cur->tools.len) {
@@ -19789,6 +19845,18 @@ static Str plugwhat(Gui *g, Arena *a, PlugRow *cur)
         print(&what, cur->toolfailed);
         print(&what, " failed");
     }
+    if (skills) {
+        print(&what, what.len ? Str(" \xc2\xb7 Offers skills (") : Str("Offers skills ("));
+        for (iz i = 0; i < cur->pskills.len; i++) {
+            print(&what, i ? Str(", ") : Str{});
+            print(&what, cur->pskills[i]);
+        }
+        print(&what, ") \xc2\xb7 ");
+        print(&what, cur->skilled);
+        print(&what, " loads, ");
+        print(&what, cur->skillfailed);
+        print(&what, " failed");
+    }
     if (cur->state=="on" && cur->ran>0) {
         // What a call costs on the engine's machine, to set fuel by
         print(&what, " \xc2\xb7 ");
@@ -19814,10 +19882,10 @@ static void drawplugins(Gui *g)
                                       ? Str("Reading\xe2\x80\xa6") : p->err;
     if (!note.len && !p->rows.len) {
         note = "No plugins. A plugin is a WebAssembly module that judges the "
-               "agent's tool calls, offers it tools, or adds a kind of web "
-               "search: one put in the plugins folder beside your prospero.ini "
-               "shows in Settings, Plugins, to be set up there. Help, "
-               "Configuration, says more.";
+               "agent's tool calls, offers it tools and skills, or adds a kind "
+               "of web search: one put in the plugins folder beside your "
+               "prospero.ini shows in Settings, Plugins, to be set up there. "
+               "Help, Configuration, says more.";
     }
     if (note.len) {
         ImGui::PushTextWrapPos(0);

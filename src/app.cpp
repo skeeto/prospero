@@ -1138,6 +1138,9 @@ struct PlugRow {
     Slice<Str> ptools;
     i64        tooled;    //   calls answered, and failed
     i64        toolfailed;
+    Slice<Str> pskills;   // the skills whose texts it gives, and counts
+    i64        skilled;
+    i64        skillfailed;
     i64        running;   //   running now, waiting for a worker, workers
     i64        queued;
     i64        workers;
@@ -5821,10 +5824,11 @@ static void guiskill(Gui *g, GuiSession *s, Str skill, Str args, Str text, b32 a
 
 static void setnote(Gui *, GuiSession *, Str, b32, b32);
 
-// Invoke a skill (guiskill), one that another computer shares fetched
-// first where the session's engine can (skill.fetch): the prompt goes
-// once its copy is current (onskillfetch). Meanwhile the window vouches
-// for this fetch to that computer as the user's own (guirelayin).
+// Invoke a skill (guiskill), one that another computer shares, or whose
+// text a plugin gives, fetched first where the session's engine can
+// (skill.fetch): the prompt goes once it is there (onskillfetch), unless
+// the user stops it (guicancel). Meanwhile the window vouches for this
+// fetch to that computer as the user's own (guirelayin).
 static void guiskillgo(Gui *g, GuiSession *s, Str skill, Str args, Str text)
 {
     SkillItem *k = 0;
@@ -5832,16 +5836,18 @@ static void guiskillgo(Gui *g, GuiSession *s, Str skill, Str args, Str text)
         k = s->skills[i].name==skill ? &s->skills[i] : 0;
     }
     b32 att = s->att && s->att->len;  // as Send found the box
-    if (!k || !k->from.len || !hostcap(s->host, "skill.fetch")) {
+    if (!k || !(k->from.len || k->plugin.len) || !hostcap(s->host, "skill.fetch")) {
         guiskill(g, s, skill, args, text, att);
         return;
     }
     Arena a    = newarena(g->cmdr);
-    Str   note = concat(&a, concat(&a, "fetching ", skill), concat(&a, " from ", k->from));
-    Buf   b(&a, 256 + skill.len);
+    Str   note = k->plugin.len
+               ? concat(&a, concat(&a, "asking the plugin ", k->plugin), concat(&a, " for ", skill))
+               : concat(&a, concat(&a, "fetching ", skill), concat(&a, " from ", k->from));
+    Buf   b(&a, 256 + skill.len + 2*args.len);
     EvOut w = cmdopen(g, &b, CMD_SKILLFETCH, s);
-    putkey(&w.json, "name");
-    putstr(&w.json, skill);
+    putstrkey(&w.json, "name", skill);
+    putstrkey(&w.json, "args", args);
     s->fetchid    = g->nextid;
     s->fetchskill = clone(&g->perm, skill);
     s->fetchargs  = clone(&g->perm, args);
@@ -5865,7 +5871,8 @@ static void onskills(Gui *g, GuiSession *s, Json *j, b32 ok)
                t->path==jsonstr(jsonget(k, "path")) &&
                t->hidden==(jsonget(k, "hidden")->boolean != 0) &&
                t->builtin==(jsonget(k, "builtin")->boolean != 0) &&
-               t->from==jsonstr(jsonget(k, "from"));
+               t->from==jsonstr(jsonget(k, "from")) &&
+               t->plugin==jsonstr(jsonget(k, "plugin"));
     }
     if (!ok || same) {
         return;
@@ -5879,6 +5886,7 @@ static void onskills(Gui *g, GuiSession *s, Json *j, b32 ok)
         t.hidden  = jsonget(k, "hidden")->boolean != 0;
         t.builtin = jsonget(k, "builtin")->boolean != 0;
         t.from    = clone(&g->perm, jsonstr(jsonget(k, "from")));
+        t.plugin  = clone(&g->perm, jsonstr(jsonget(k, "plugin")));
         s->skills = push(&g->perm, s->skills, t);
     }
     scheddirty(&g->sched);
@@ -5900,9 +5908,11 @@ static void guiunqueue(Gui *g, GuiSession *s, i64 item)
     s->unqueue = item;
 }
 
+// Stop the session's turn, or the fetch of the skill that its next
+// prompt invokes (guiskillgo).
 static void guicancel(Gui *g, GuiSession *s)
 {
-    if (!s || !s->view || !s->view->busy) {
+    if (!s || !s->view || !(s->view->busy || s->fetchid)) {
         return;
     }
     Arena a = newarena(g->cmdr);
@@ -8448,6 +8458,12 @@ static void onplugins(Gui *g, Json *j, b32 ok, Str err)
         r.running     = jsonint(jsonget(tl, "running"), 0);
         r.queued      = jsonint(jsonget(tl, "queued"), 0);
         r.workers     = jsonint(jsonget(tl, "workers"), 0);
+        Json *sk      = jsonget(k, "skills");
+        for (Json *x = jsonget(sk, "names")->child; x; x = x->next) {
+            r.pskills = push(m, r.pskills, clone(m, jsonstr(x)));
+        }
+        r.skilled     = jsonint(jsonget(sk, "calls"), 0);
+        r.skillfailed = jsonint(jsonget(sk, "failed"), 0);
         for (Json *x = jsonget(k, "hosts")->child; x; x = x->next) {
             r.hosts = push(m, r.hosts, clone(m, jsonstr(x)));
         }
@@ -18295,7 +18311,7 @@ enum : i32 {
     W_EDITED,     // no editor runs, nor a plan read again it left
     W_PLANREAD,   // the editor exited, and its plan waits to be read
                   // again (OP_HOLDREAD)
-    W_NOTE,       // the session shown has a note
+    W_NOTE,       // the session shown has a note, with text in it
     W_MARK,       // the transcript's last change to the session says text
     W_COMPACTED,  // it has a compaction card, and is idle
     W_NAMED,      // an item named starting with text drew
@@ -26387,8 +26403,10 @@ static DriveOp termops[] = {
 // what they offer; and the working one asks about a call, the ask card
 // answered, and about a call of the tools one's, which then runs, and
 // of the agent one's, whose write outside then asks as it runs, the
-// path's ask card answered (tests/gui.py's [plugin asker], [plugin
-// bad], [plugin brave], [plugin tools] and [plugin agent])
+// path's ask card answered; and one that offers skills, one of them
+// invoked as /NAME, which brings its tool (tests/gui.py's [plugin
+// asker], [plugin bad], [plugin brave], [plugin tools], [plugin agent]
+// and [plugin skills])
 static DriveOp pluginsops[] = {
     {OP_WAIT, W_ENGINE, 0, 0, 10000, ""},
     {OP_WAIT, W_CONFIG, 0, 0, 10000, ""},
@@ -26405,6 +26423,9 @@ static DriveOp pluginsops[] = {
                                       "tt_fail, tt_trap, tt_display) \xc2\xb7 0 calls, 0 failed"},
     {OP_WAIT, W_PLUGIN, 0, 0, 10000, "agent|on|"},
     {OP_WAIT, W_PLUGTEXT, 0, 0, 5000, "agent|Uses the agent's files and the web, as the agent"},
+    {OP_WAIT, W_PLUGIN, 0, 0, 10000, "skills|on|"},
+    {OP_WAIT, W_PLUGTEXT, 0, 0, 5000, "skills|Offers skills (ts-guide, ts-more, ts-mine, "
+                                      "ts-plain) \xc2\xb7 0 loads, 0 failed"},
     {OP_WAIT, W_NAMED, 0, 0, 5000, "plugin bad"},
     {OP_CHECK, CHK_PLUGSEL, 0, 0, 0, "asker"},
     {OP_WAIT, W_NAMED, 0, 0, 5000, "plugin uses asker"},
@@ -26446,6 +26467,17 @@ static DriveOp pluginsops[] = {
     {OP_WAIT, W_PLUGTEXT, 0, 0, 5000, "tools|Roles whose tools leave them out: explore. Add"},
     {OP_WAIT, W_PLUGTEXT, 0, 0, 5000, "tools|It may reach example.com"},
     {OP_SHOT, 0, 0, 0, 300, "plugins-tools"},
+    // The skill one's says which it offers, and the tools they bring
+    {OP_SHOWPAGE, 0, 0, 0, 300, "plugin skills"},
+    {OP_MOVE, T_PAGEITEM, 0, 0, 100, "plugin skills"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_PAGE, 0, 0, 0, "plugin skills"},
+    {OP_WAIT, W_NAMED, 0, 0, 5000, "plugin state skills"},
+    {OP_WAIT, W_PLUGTEXT, 0, 0, 5000, "skills|It offers skills: ts-guide, which brings ts_alpha "
+                                      "and ts_beta; ts-more, which brings ts_beta; ts-mine (for "
+                                      "you alone), which brings ts_gamma; ts-plain"},
+    {OP_SHOT, 0, 0, 0, 300, "plugins-skills"},
     // A call it asks about: the ask card, allowed, and the call runs
     {OP_NEWSESSION, 0, 0, 0, 0, ""},
     {OP_WAIT, W_SESSION, 0, 0, 10000, ""},
@@ -26521,6 +26553,49 @@ static DriveOp pluginsops[] = {
     {OP_UP, 0, 0, 0, 300, ""},
     {OP_WAIT, W_SAID, 0, 0, 10000, "Acted."},
     {OP_WAIT, W_PLUGIN, 0, 0, 10000, "agent|on|testagent: called ag_write"},
+    // A skill of a plugin's, as /NAME: the window waits for the plugin's
+    // text, saying so, and Stop puts the draft back
+    {OP_MOVE, T_PROMPT, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 200, ""},
+    {OP_TEXT, 0, 0, 0, 200, "/ts-mine wait 60000"},
+    {OP_KEYDOWN, 0, GKEY_ENTER, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_ENTER, 0, 300, ""},
+    {OP_WAIT, W_NOTE, 0, 0, 5000, "asking the plugin skills for ts-mine"},
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, ""},
+    {OP_SHOT, 0, 0, 0, 300, "plugins-asking"},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "stop"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_WAIT, W_NOTE, 0, 0, 5000, "stopped"},
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, "/ts-mine wait 60000"},
+    // Sent, the tool it brings is the agent's, which asker asks about,
+    // and the session's info lists both
+    {OP_MOVE, T_PROMPT, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 200, ""},
+    CMDKEY(GKEY_A, 100),
+    {OP_TEXT, 0, 0, 0, 200, "/ts-mine Use what it brings."},
+    {OP_KEYDOWN, 0, GKEY_ENTER, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_ENTER, 0, 300, ""},
+    {OP_WAIT, W_ASK, 0, 0, 10000, ""},
+    {OP_MARK, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_ASKKIND, 0, 0, 0, "plugin|testplug asks about ts_gamma"},
+    {OP_MOVE, T_ALLOW, 0, 0, 200, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_WAIT, W_SAID, 0, 0, 10000, "Brought."},
+    {OP_CHECK, CHK_LASTUSER, 0, 0, 0, "/ts-mine Use what it brings."},
+    {OP_WAIT, W_PLUGTEXT, 0, 0, 5000, "skills|1 loads, 0 failed"},
+    {OP_MOVE, T_INFOBTN, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 600, ""},
+    {OP_CHECK, CHK_INFOPLUGS, 0, 0, 0, "ts_gamma (skills)"},
+    {OP_SHOT, 0, 0, 0, 300, "plugins-brought"},
+    {OP_MOVE, T_EMPTY, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 400, ""},
+    {OP_CHECK, CHK_NOPOPUP, 0, 0, 0, ""},
     // A module in the plugins folder that no section names: Settings
     // lists it, and its page sets it up, off (Settings is open already:
     // the shortcut brings it to the front)
@@ -31512,7 +31587,8 @@ static b32 drivewaitdone(Gui *g)
     case W_PLANREAD:
         return !g->edproc && g->planread.s && !g->planread.id;
     case W_NOTE:
-        return g->sess && g->sess->note.len;
+        return g->sess && g->sess->note.len &&
+               find(g->sess->note, g->ops[g->drivepc-1].text)>=0;
     case W_MARK: {
         Arena a = g->frame;
         return g->sess && find(lastmark(g, &a), g->ops[g->drivepc-1].text) >= 0;
@@ -31615,6 +31691,7 @@ static b32 drivewaitdone(Gui *g)
         }
         return find(plugoffers(g, &g->frame, name.head), name.tail)>=0 ||
                find(plugtoolsline(g, &g->frame, name.head), name.tail)>=0 ||
+               find(plugskillsline(g, &g->frame, name.head), name.tail)>=0 ||
                find(plugrolesline(g, &g->frame, name.head), name.tail)>=0 ||
                find(plughostsline(g, &g->frame, name.head), name.tail)>=0;
     }
@@ -34117,7 +34194,8 @@ static b32 drivecheck(Gui *g, i32 chk)
                g->infoshown>=1 && g->infoagents>=1 && g->infomems>=1 &&
                g->infowork && g->infocmds;
     case CHK_INFOPLUGS:
-        return c.OpenPopupStack.Size>0 && g->infoframe>=g->total.frames-1 && g->infoplugs;
+        return c.OpenPopupStack.Size>0 && g->infoframe>=g->total.frames-1 && g->infoplugs &&
+               find(viewplugtools(&g->frame, v), g->ops[g->drivepc-1].text)>=0;
     case CHK_QUEUED:
         return g->queuedshown && v->state==LIVE_QUEUED && v->queuepos==1;
     case CHK_FALLBACK:

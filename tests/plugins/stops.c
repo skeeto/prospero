@@ -26,9 +26,10 @@
 // read ../away.txt, to write stops.txt, and to compact.
 //
 // It allows each call that it judges, after 100 ms if its input has "nap".
-// Its search's request is its input, which has the url. setting.mode has
-// prospero_init decline, trap, or be slow. The export named starts is for
-// the tests to make the module's start function.
+// Its search's request is its input, which has the url, and its skill's
+// text is its input too. setting.mode has prospero_init decline, trap, or
+// be slow. The export named starts is for the tests to make the module's
+// start function.
 //
 // tests/plugins/build.py builds it at -O0 with its debug info:
 //
@@ -266,6 +267,13 @@ int prospero_tool(int len)
     char digit = (char)('0' + r);      //@digit
     if (r >= 0) prospero_reply(&digit, 1);  //@reply
     return 0;                          //@done
+}
+
+int prospero_skill(int len)
+{
+    prospero_input(in, sizeof(in));    //@skill
+    prospero_reply(in, len);           //@skilled
+    return 0;                          //@skills
 }
 
 

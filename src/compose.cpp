@@ -683,6 +683,7 @@ struct SkillItem {
     b32 builtin;  // Prospero's own
     Str from;     // the computer that shares it with a thin engine, which
                   // fetches it first (skill.fetch)
+    Str plugin;   // the plugin that gives its text, asked first likewise
 };
 
 // Whether a command has a skill's name, which it then keeps.

@@ -430,6 +430,13 @@ struct ViewCut {
     i32 last;
 };
 
+// Plugins' tools that joined after the prefix's, as a skill brought them,
+// by the record of theirs, which a cut may hide.
+struct ViewTools {
+    i64 seq;
+    Str names;
+};
+
 
 // A background job (shell with background, or moved there at its timeout).
 struct ViewJob {
@@ -757,6 +764,7 @@ struct View {
     b32             readsess;   // its agent has read_session (#164)
     Str             cmds;       // its [command] tools, by the last prefix: blank separated
     Str             plugtools;  // its plugins' tools, likewise: A B (PLUGIN), C (PLUGIN)
+    Slice<ViewTools> plugadds;  // and those that joined since (viewplugtools)
     Str             roleprompt;
     Str             scratch;    // its scratch directory, if any
     Str             workdir;    // its work folder, if any
@@ -2784,6 +2792,21 @@ static void todoshow(View *v)
     }
 }
 
+// The plugins' tools the session offers now, as its info has them: its
+// prefix's, and those that joined since but for what a cut hides.
+static Str viewplugtools(Arena *a, View *v)
+{
+    Buf b(a, 256);
+    print(&b, v->plugtools);
+    for (iz k = 0; k < v->plugadds.len; k++) {
+        if (!viewincut(v, v->plugadds[k].seq)) {
+            print(&b, b.len ? Str(", ") : Str(""));
+            print(&b, v->plugadds[k].names);
+        }
+    }
+    return finish(&b);
+}
+
 // Whether a card is of the cut that its undo (uncut) may take back now:
 // the latest in force, with no turn begun after it.
 static b32 cutundoable(View *v, ViewCard *c)
@@ -3221,6 +3244,31 @@ static void viewspend(View *v, EvRec *r)
     }
 }
 
+// A record's plugins' tools (plugin_tools) as the session's info has
+// them: A B (PLUGIN), C (PLUGIN).
+static Str plugtoolnames(Arena *a, Json *rows)
+{
+    Buf b(a, 256);
+    Str plugin = {};
+    for (Json *t = rows->child; t; t = t->next) {
+        Str from = jsonstr(jsonget(t, "plugin"));
+        if (b.len && from!=plugin) {
+            print(&b, " (");
+            print(&b, plugin);
+            print(&b, "),");
+        }
+        if (b.len) putbyte(&b, ' ');
+        print(&b, jsonstr(jsonget(t, "name")));
+        plugin = from;
+    }
+    if (b.len) {
+        print(&b, " (");
+        print(&b, plugin);
+        putbyte(&b, ')');
+    }
+    return finish(&b);
+}
+
 // Apply one parsed record. Returns 1 if what the view shows changed.
 static b32 viewrecord(View *v, Arena scratch, EvRec *r)
 {
@@ -3293,8 +3341,19 @@ static b32 viewrecord(View *v, Arena scratch, EvRec *r)
     case EV_GRANT:
     case EV_REVOKE:
     case EV_DENY:
-    case EV_TOOLS:  // the MCP servers the session offers, too
         v->permrev++;  // nothing shows in the transcript
+        return 0;
+
+    case EV_TOOLS:
+        // Tools that joined since the prefix: MCP servers', which the
+        // session offers, or a plugin's that a skill brought. Nothing
+        // shows in the transcript
+        v->permrev++;
+        if (jsonget(j, "plugin_tools")->child) {
+            Str       more = plugtoolnames(&scratch, jsonget(j, "plugin_tools"));
+            ViewTools add  = {r->seq, clone(&v->aux, more)};
+            v->plugadds = push(&v->aux, v->plugadds, add);
+        }
         return 0;
 
     case EV_PREFIX:
@@ -3311,27 +3370,8 @@ static b32 viewrecord(View *v, Arena scratch, EvRec *r)
             }
             v->cmds = clone(&v->aux, finish(&b));
         }
-        {
-            Buf b(&scratch, 256);
-            Str plugin = {};
-            for (Json *t = jsonget(j, "plugin_tools")->child; t; t = t->next) {
-                Str from = jsonstr(jsonget(t, "plugin"));
-                if (b.len && from!=plugin) {
-                    print(&b, " (");
-                    print(&b, plugin);
-                    print(&b, "),");
-                }
-                if (b.len) putbyte(&b, ' ');
-                print(&b, jsonstr(jsonget(t, "name")));
-                plugin = from;
-            }
-            if (b.len) {
-                print(&b, " (");
-                print(&b, plugin);
-                putbyte(&b, ')');
-            }
-            v->plugtools = clone(&v->aux, finish(&b));
-        }
+        v->plugtools = clone(&v->aux, plugtoolnames(&scratch, jsonget(j, "plugin_tools")));
+        v->plugadds  = {};
         if (!v->shellset) {
             Str path = jsonstr(jsonget(j, "shell"));
             Str name = jsonstr(jsonget(j, "shell_name"));

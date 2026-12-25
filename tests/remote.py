@@ -5897,6 +5897,46 @@ def relay_plugin(t):
         rl.stop = True
 
 
+@scenario
+def relay_plugin_skill(t):
+    """The skills of a plugin delivered to a thin host are its sessions',
+    with the tools they hold back: a load made while the module is on its
+    way waits for it, and the tools join; /NAME's fetch too, with a skill
+    that is the user's alone."""
+    thinconfig(t)
+    model = t.model("relay_plugin")
+    sk, mod = plugoffer("sk", "testskill")
+    t0 = time.monotonic()  # the module is asked for as the offer is taken
+    c, rl = relayclient(t, model, plugins=[sk], plugmods={"sk": mod}, plugdelay=1.5)
+    try:
+        RELAYPLUG["calls"] = [("ts_alpha", {}), ("skill", {"name": "ts-guide"}), ("ts_alpha", {})]
+        _, te = relayturn(t, c, "go")
+        t.check(time.monotonic() - t0 >= 1.4, "the load waited for the module")
+        t.check([(e["status"], e["text"]) for e in te] == [
+            ("error", "Not run: ts_alpha comes with the skill ts-guide, which you have not "
+                      "loaded. Load it first with the skill tool, and read how to use the tool."),
+            ("ok", "The text of ts-guide.\n\nThis skill's tools are yours from now on: ts_alpha, "
+                   "ts_beta."), ("ok", "ts_alpha ran")], f"calls {te}")
+
+        RELAYPLUG["calls"] = [("ts_gamma", {})]
+        sid = c.call("new", cwd=t.work)["sid"]
+        got = [(k["name"], k["hidden"], k.get("plugin"))
+               for k in c.call("skills", sid=sid)["skills"] if k["name"].startswith("ts-")]
+        t.check(got == [("ts-guide", False, "sk"), ("ts-mine", True, "sk"),
+                        ("ts-more", False, "sk"), ("ts-plain", False, "sk")], f"skills {got}")
+        r = c.call("skill.fetch", sid=sid, name="ts-mine", args="go")
+        t.check(r.get("ok") == 1, f"fetched {r}")
+        r = c.call("prompt", sid=sid, text="go", skill="ts-mine")
+        t.check(r.get("ok") == 1, f"prompt {r}")
+        c.stream.wait(lambda r: r.get("sid") == sid and r.get("ev") == "turn.end",
+                      timeout=20, what="turn.end")
+        te = [(r["status"], r["text"]) for r in c.all()
+              if r.get("ev") == "tool.end" and r.get("sid") == sid]
+        t.check(te == [("ok", "ts_gamma ran")], f"then {te}")
+    finally:
+        rl.stop = True
+
+
 # Debugging plugins (src/debughost.cpp): stops's lines, by the comment
 # //@NAME that ends each, and its source's path as its build has it
 

@@ -127,6 +127,42 @@ static void test_skills(Test *t)
            "2 /r/.agents/skills/bad/SKILL.md: its frontmatter has no closing --- "
            "/u/skills/big/SKILL.md: it is larger than 256 KiB");
 
+    // One a plugin offers: the user's own takes its place, not a project's
+    {
+        Skill offered[2] = {};
+        offered[0].name   = "far";
+        offered[0].plugin = "plug";
+        offered[1].name   = "else";
+        offered[1].plugin = "plug";
+        Skills ps  = skillfind(os, a, dirs, 0, {offered, 2, 2});
+        Skill *own = skillbyname(ps.list, "far");
+        expect(t, "plugin found", skillnames(a, ps.list), "far mine* near");
+        expect(t, "plugin over project", own ? own->desc : Str("(none)"), "user far");
+        Str why = "/r/.claude/skills/far/SKILL.md: far is a skill of your plugin plug, which "
+                  "only your own skills may replace, not a project's";
+        b32 told = 0;
+        for (iz i = 0; i < ps.skipped.len; i++) {
+            told |= ps.skipped[i] == why;
+        }
+        expect(t, "plugin skipped", concat(a, istr(a, ps.skipped.len), istr(a, told)), "31");
+    }
+
+    // A text a plugin gives: its frontmatter left out, if it has any
+    {
+        static struct { Str text; Str want; } bodies[] = {
+            {"---\nname: x\ndescription: y\n---\n\n# X\nBody.\n", "# X\nBody."},
+            {"---\nname: two words\n---\nBody.\n", "Body."},
+            {"---\nname: x\nBody.\n", "---\nname: x\nBody."},
+            {"\n# X\n\n---\nBody.\n", "# X\n\n---\nBody."},
+            {"---\nname: x\n---\n", ""},
+            {"", ""},
+        };
+        for (iz i = 0; i < countof(bodies); i++) {
+            expect(t, concat(a, "plugin body ", istr(a, i)), skillbody(a, bodies[i].text),
+                   bodies[i].want);
+        }
+    }
+
     SkillMeta m = skillload(os, a, near);
     Str text = skilltext(a, near, m.body, " now ");
     expect(t, "tool text", text, "Base directory for this skill: "

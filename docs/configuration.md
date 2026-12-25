@@ -421,7 +421,8 @@ alone. `[skills] enabled = false` turns them off. Without editing a
 the same way, and `[skills] disabled = NAME…` leaves them out
 altogether, from the agent and from `/NAME`; each takes names
 separated by blanks, and covers every skill of a name, so none further
-away takes its place. Either may name `prospero`. A thin remote's
+away takes its place. Either may name `prospero`, or a plugin's skill
+([below](#plugins)). A thin remote's
 sessions also use the user's own skills of the computer relaying for
 it (never a project's, nor `prospero`), copied there as used;
 `[skills] share` says which: `yes` (the default), `no`, or names
@@ -1104,9 +1105,9 @@ with them, and `[sandbox]` does not hold it:
 
 A `[plugin NAME]` section loads a plugin: a WebAssembly module that
 judges the agent's tool calls before they run, watches what the
-sessions do, offers the agent tools of its own, or offers a web search
-service, or some of these. Prospero runs it in its engine on Swashm,
-an interpreter that limits what it may use, so a plugin reaches
+sessions do, offers the agent tools and skills of its own, or offers a
+web search service, or some of these. Prospero runs it in its engine on
+Swashm, an interpreter that limits what it may use, so a plugin reaches
 nothing outside itself but what Prospero gives it: the call, the
 sessions' records, its settings, the time, random bytes, a log, files
 in its own folder and the folders you grant it, the hosts you grant
@@ -1251,6 +1252,25 @@ a 32-bit build), so a slow tool holds up nothing else; `tool_timeout` limits how
 takes, and Stop cancels it. The agent reads the first 50 KiB of its
 result, and the whole is kept in the session's `out` folder, as an MCP
 server's is.
+
+A plugin's manifest may offer skills too, listed and used as those of a
+`SKILL.md` are: the agent is told their names and descriptions, and the
+plugin gives a skill's text each time one is loaded, by the agent or by
+your `/NAME args`, as a call of its own, within `tool_timeout`. A
+`SKILL.md` of your own of that name replaces it; a project's is left
+out, with a warning, as with `prospero`. `[skills] hidden`, `disabled`
+and `enabled` count for them, but `[skills] load` and a role's `skills`
+can't name one, as the system prompt waits for no plugin.
+
+A skill may bring tools of its plugin's. The agent doesn't have those
+until it has loaded that skill, or another that brings them: they join
+its tools then, and stay, through a compaction too, while a call before
+says which skill to load. A skill that is yours alone (`hidden`) brings
+its tools when you use it. A subagent begins without them, whatever its
+parent loaded. A role that names such a tool has it from the start, and
+one that leaves any of a skill's tools out doesn't have the skill. As
+any tools that join later, they rewrite the model's prompt cache once,
+unless `[model] inline_tools` is on for it.
 
 A plugin's tool may also act for the agent, with no grant of its own:
 read, list and write the session's files, and fetch the pages its

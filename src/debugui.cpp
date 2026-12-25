@@ -1770,6 +1770,7 @@ static Str guidebugsays(Arena *a, DebugRow *r)
     struct { Str call, says; } static const calls[] = {
         {"prospero_on_tool_call",  "judging a call"},
         {"prospero_tool",          "in its tool"},
+        {"prospero_skill",         "giving its skill"},
         {"prospero_search_encode", "preparing a web search"},
         {"prospero_search_decode", "reading a web search's results"},
         {"prospero_on_record",     "taking a record"},

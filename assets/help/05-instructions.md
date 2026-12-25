@@ -103,6 +103,12 @@ Only a skill of your own named `prospero` (2 to 5 above) replaces it; a
 project's is left out, with a warning, since a repository must not
 pass its instructions off as Prospero's.
 
+A plugin of yours may offer skills too ([Plugins](help:config#plugins)),
+used as any other, though it is the plugin that gives a skill's text,
+each time. One may bring tools with it, which the agent has only once it
+has loaded the skill, and so has read how to use them. A skill of your
+own with that name replaces it, never a project's.
+
 Type `/NAME args` in the prompt box to use a skill yourself: its
 `SKILL.md` goes to the agent with the args. A skill with
 `disable-model-invocation: true` in its frontmatter is for that alone,
@@ -131,8 +137,8 @@ agent follows it without having to call for it, and the skill stays
 usable as any other. A role's `skills` add to the list, and `-NAME`
 there takes one away (see [Subagents](help:jobs#subagents)). A skill
 hidden from the agent loads too; a disabled one does not, nor one from
-another computer. A name with no skill is left out, and the session
-says so when it starts. The list is read as each session starts.
+another computer or a plugin. A name with no skill is left out, and the
+session says so when it starts. The list is read as each session starts.
 
 A remote with no models of its own uses your skills here too, copied
 there as they are used: see

@@ -1263,6 +1263,40 @@ static void test_viewpanels(Test *t)
 {
     Arena perm = t->perm;
 
+    // Plugins' tools that a skill brings join the prefix's, unless a cut
+    // hides that, until the prefix is anew
+    {
+        Arena a = perm;
+        View *v = testview(&a);
+        static struct { Str ev; Str want; } steps[] = {
+            {R"("ev":"session","cwd":"/w","model":"m","endpoint":"u")", ""},
+            {R"("ev":"prefix","system":"","tools":"[]","plugin_tools":[)"
+             R"({"name":"look","plugin":"x","ro":1}])", "look (x)"},
+            {R"("ev":"tools","tools":"[]","plugin_tools":[{"name":"mend","plugin":"y"},)"
+             R"({"name":"sew","plugin":"y"}])", "look (x), mend sew (y)"},
+            {R"("ev":"tools","tools":"[]","mcp":[])", "look (x), mend sew (y)"},
+            {R"("ev":"tools","tools":"[]","plugin_tools":[{"name":"dye","plugin":"y"}])",
+             "look (x), mend sew (y), dye (y)"},
+            {R"("ev":"cut","turn":1,"last":1,"from":5)", "look (x), mend sew (y)"},
+            {R"("ev":"uncut","cut":6)", "look (x), mend sew (y), dye (y)"},
+            {R"("ev":"cut","turn":1,"last":1,"from":3)", "look (x)"},
+            {R"("ev":"prefix","system":"","tools":"[]")", ""},
+            {R"("ev":"tools","tools":"[]","plugin_tools":[{"name":"mend","plugin":"y","ro":1}])",
+             "mend (y)"},
+        };
+        for (iz i = 0; i < countof(steps); i++) {
+            Buf b(&a, 1024);
+            print(&b, R"({"sid":"k","ts":0,"seq":)");
+            print(&b, (i64)(i + 1));
+            print(&b, ",");
+            print(&b, steps[i].ev);
+            print(&b, "}");
+            apply(v, a, finish(&b));
+            expect(t, concat(&a, "panels.late ", istr(&a, i)), viewplugtools(&a, v),
+                   steps[i].want);
+        }
+    }
+
     // A subagent's session record, and its todo list replaced whole,
     // its row folded with counts, the list as a string of JSON too
     {
@@ -1279,10 +1313,10 @@ static void test_viewpanels(Test *t)
                     R"("plugin_tools":[{"name":"look","plugin":"x","ro":1},)"
                     R"({"name":"make","plugin":"x"},{"name":"find","plugin":"y"}]})");
         expect(t, "panels.cmds", v->cmds, "ripwire rg");
-        expect(t, "panels.plugtools", v->plugtools, "look make (x), find (y)");
+        expect(t, "panels.plugtools", viewplugtools(&a, v), "look make (x), find (y)");
         apply(v, a, R"({"sid":"k","seq":3,"ts":0,"ev":"prefix","system":"","tools":"[]"})");
         expect(t, "panels.cmdsgone", v->cmds, "");
-        expect(t, "panels.plugtoolsgone", v->plugtools, "");
+        expect(t, "panels.plugtoolsgone", viewplugtools(&a, v), "");
         expect(t, "panels.depth", istr(&a, v->depth), "1");
         apply(v, a, R"({"sid":"k","seq":4,"ts":0,"ev":"assistant","turn":1,"attempt":1,)"
                     R"("blocks":[{"t":"call","id":"c1","name":"todo_write","args":)"

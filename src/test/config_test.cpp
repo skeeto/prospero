@@ -1341,6 +1341,157 @@ static void testcfgplugtools(Test *t)
     cfgfree(c);
 }
 
+// Plugins' skills, read from their manifests: the first plugin's to
+// offer a name, one turned off or not set up offering none, with the
+// tools each holds back; what is ignored, or can't be told of, warned of
+// at its section; config.get lists them.
+static void testcfgplugskills(Test *t)
+{
+    Arena  a = t->perm;
+    CfgEnv v = newcfgenv(&a);
+    static struct { Str name; Str manifest; } plugs[] = {
+        {"one", R"({"tools": [{"name": "t_a"}, {"name": "t_b"}, {"name": "t_c"}], "skills": [)"
+                R"({"name": "guide", "description": " How\n to.\u202e", "tools": ["t_a", "t_b", "t_a"]},)"
+                R"({"name": "mine", "hidden": true, "tools": ["t_b"]},)"
+                R"({"name": "plain", "description": "Plain."}]})"},
+        {"two", R"({"tools": [{"name": "t_d"}, {"name": "t_a"}], "skills": [)"
+                R"({"name": "guide", "description": "Two's.", "tools": ["t_d"]},)"
+                R"({"name": "more", "description": "More.", "tools": ["t_d", "t_a"]}]})"},
+        {"off", R"({"skills": [{"name": "offs", "description": "Off's."},)"
+                R"({"name": "more", "description": "Off's."}]})"},
+        {"found", R"({"skills": [{"name": "founds", "description": "Found's."}]})"},
+        {"noname", R"({"skills": [{"description": "x"}]})"},
+        {"badname", R"({"skills": [{"name": "two words", "description": "x"}]})"},
+        {"own", R"({"skills": [{"name": "prospero", "description": "x"}]})"},
+        {"twice", R"({"skills": [{"name": "again", "description": "1"},)"
+                  R"({"name": "again", "description": "2"}]})"},
+        {"nodesc", R"({"skills": [{"name": "quiet"}]})"},
+        {"notool", R"({"skills": [{"name": "wants", "description": "x", "tools": ["t_a"]}]})"},
+    };
+    os_mkdirs(v.os, a, "/c/plugins");
+    for (iz i = 0; i < countof(plugs); i++) {
+        Str path = concat(&a, concat(&a, "/c/plugins/", plugs[i].name), ".wasm");
+        os_write(v.os, v.scratch, path, wasmwith(&a, plugs[i].manifest, 0));
+    }
+    Buf many(&a, 1<<13);
+    print(&many, R"({"skills": [)");
+    for (i32 i = 0; i <= CFG_PLUGSKILLS; i++) {
+        print(&many, i ? Str(",") : Str(""));
+        print(&many, R"({"description": "x", "name": "n)");
+        print(&many, (i64)i);
+        print(&many, R"("})");
+    }
+    print(&many, "]}");
+    os_write(v.os, v.scratch, "/c/plugins/many.wasm", wasmwith(&a, finish(&many), 0));
+    os_write(v.os, a, "/c/prospero.ini",
+        "[plugin off]\n"
+        "enabled = false\n"
+        "[plugin one]\n"
+        "[plugin two]\n"
+        "[plugin noname]\n"                                   // 5
+        "[plugin badname]\n"
+        "[plugin own]\n"
+        "[plugin twice]\n"
+        "[plugin nodesc]\n"
+        "[plugin notool]\n"                                   // 10
+        "[plugin many]\n");
+    Config *c = newconfig(v.os, &a, v.scratch, "/c/prospero.ini", 0);
+
+    Buf got(&a, 512);
+    for (iz i = 0; i < c->plugs.len; i++) {
+        CfgPlug *p = &c->plugs[i];
+        for (iz j = 0; p->name!="many" && j<p->skills.len; j++) {
+            CfgPlugSkill *k = &p->skills[j];
+            print(&got, p->name);
+            print(&got, ":");
+            print(&got, k->name);
+            print(&got, "|");
+            print(&got, k->desc);
+            print(&got, "|");
+            print(&got, showlist(&a, k->tools));
+            print(&got, k->hidden ? Str("|hidden\n") : Str("\n"));
+        }
+    }
+    expect(t, "skills.read", finish(&got),
+           "off:offs|Off's.|\n"
+           "off:more|Off's.|\n"
+           "one:guide|How to.|t_a|t_b\n"
+           "one:mine||t_b|hidden\n"
+           "one:plain|Plain.|\n"
+           "two:guide|Two's.|t_d\n"
+           "two:more|More.|t_d|t_a\n"
+           "twice:again|1|\n"
+           "nodesc:quiet||\n"
+           "notool:wants|x|\n"
+           "found:founds|Found's.|\n");
+    expect(t, "skills.many", istr(&a, cfgplug(c, "many")->skills.len), istr(&a, CFG_PLUGSKILLS));
+
+    // Whose a name is, and which tools wait for one
+    static struct { Str name; Str plug; } whose[] = {
+        {"guide", "one"}, {"more", "two"}, {"offs", "(none)"}, {"founds", "(none)"},
+        {"prospero", "(none)"}, {"", "(none)"},
+    };
+    for (iz i = 0; i < countof(whose); i++) {
+        CfgSkillOf k = cfgskillof(c, whose[i].name);
+        expect(t, concat(&a, "skills.of ", whose[i].name), k.plug ? k.plug->name : Str("(none)"),
+               whose[i].plug);
+    }
+    CfgPlug *one = cfgplug(c, "one");
+    expect(t, "skills.held", concat(&a, istr(&a, cfgtoolheld(one, "t_a")),
+           concat(&a, istr(&a, cfgtoolheld(one, "t_b")), istr(&a, cfgtoolheld(one, "t_c")))),
+           "110");
+    expect(t, "skills.has", concat(&a, istr(&a, cfgskillhas(&one->skills[1], "t_b")),
+           istr(&a, cfgskillhas(&one->skills[1], "t_a"))), "10");
+
+    Str diags = concat(&a, inidiags(&a, c->ini), "\n");
+    static Str want[] = {
+        ":4:1: warning: its skill guide is ignored, as the plugin one before it offers one "
+        "of that name\n",
+        ":5:1: warning: its manifest offers a skill without a name\n",
+        ":6:1: warning: its manifest offers the skill two words, which is ignored: a skill's "
+        "name is letters, digits, - _ and . (at most 64, not - or . first)\n",
+        ":7:1: warning: its manifest offers the skill prospero, which is ignored: that is "
+        "Prospero's own\n",
+        ":8:1: warning: its manifest offers the skill again twice: the first is used\n",
+        ":9:1: warning: its manifest offers the skill quiet without a description, so the "
+        "agent can't tell when to load it\n",
+        ":10:1: warning: its manifest offers the skill wants, whose tools name one it "
+        "doesn't offer: t_a\n",
+        ":11:1: warning: its manifest offers more than 64 skills: the rest are ignored\n",
+    };
+    for (iz i = 0; i < countof(want); i++) {
+        expect(t, concat(&a, "skills.diag.", istr(&a, i)), istr(&a, find(diags, want[i]) >= 0),
+               "1");
+    }
+    iz ndiags = 0;
+    for (Str rest = diags; find(rest, "its manifest offers") >= 0; ndiags++) {
+        rest = cuthead(rest, find(rest, "its manifest offers") + 1);
+    }
+    expect(t, "skills.diag.count", istr(&a, ndiags), "7");
+
+    Buf     out(&a, 1<<17);
+    JsonOut w = {&out};
+    putobject(&w);
+    putcfg(&w, c);
+    putend(&w);
+    Json *j = jsonparse(&a, finish(&out)).root;
+    Buf   listed(&a, 256);
+    for (Json *m = jsonget(j, "plugins")->child; m; m = m->next) {
+        for (Json *u = jsonget(m, "skills")->child; u && jsonstr(jsonget(m, "name"))=="one";
+                u = u->next) {
+            print(&listed, jsonstr(jsonget(u, "name")));
+            print(&listed, jsonint(jsonget(u, "hidden"), 0) ? Str("(hidden)") : Str(""));
+            for (Json *k = jsonget(u, "tools")->child; k; k = k->next) {
+                print(&listed, "+");
+                print(&listed, jsonstr(k));
+            }
+            print(&listed, " ");
+        }
+    }
+    expect(t, "skills.listed", finish(&listed), "guide+t_a+t_b mine(hidden)+t_b plain ");
+    cfgfree(c);
+}
+
 // Plugins' search kinds, read from their manifests and offered by the
 // user's own sections alone: a kind no built-in service has, once, with
 // key alone of secrets, else warned of at its section; [web] search
@@ -3638,6 +3789,7 @@ static void test_config(Test *t)
     testcfgplugins(t);
     testcfgsearches(t);
     testcfgplugtools(t);
+    testcfgplugskills(t);
     testcfgdelete(t);
     testcfgpoll(t);
     testcfgjson(t);

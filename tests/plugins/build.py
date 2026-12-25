@@ -132,6 +132,7 @@ def buildmoon(src, out):
 for name in ["testplug", "testtool", "testagent"]:
     build(here / f"{name}.c", here / f"{name}.wasm")
     build(here / f"{name}.c", here / f"{name}64.wasm", target="wasm64")
+build(here / "testskill.c", here / "testskill.wasm")
 builddebug(here / "lines.c", here / "lines.wasm", "-O0", "-gdwarf-4")
 builddebug(here / "lines.c", here / "lineso.wasm", "-O2", "-gdwarf-5")
 builddebug(here / "lines.c", here / "lines64.wasm", "-O0", "-gdwarf-5", target="wasm64")
