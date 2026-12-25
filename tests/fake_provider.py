@@ -2483,6 +2483,44 @@ def sc_role_prompt_file(model, n, req):
         yield from answer(model, "Done.")
 
 
+def sc_chat_role(model, n, req):
+    if "messaging app" not in system_of(req):
+        said = last_user_text(req)
+        if step(req) == 0 and said.startswith("tell "):
+            yield from tool(model, n, "send_message", {"to": said[5:], "text": "The build is done."})
+        elif step(req) == 0:
+            yield from tool(model, n, "task", {"description": "Ask Miranda", "prompt": "Hi.",
+                                               "role": "miranda"})
+        else:
+            yield from answer(model, "Heard: " + tool_results(req)[0])
+        return
+    said   = last_user_text(req)
+    result = req["messages"][-1].get("role") == "tool"
+    if said.startswith("camera"):
+        yield from answer(model, "hang on, let me find my camera")
+    elif said.startswith("drop"):
+        yield S.head()
+        yield from text(model, "almost home")
+        yield S.sleep(0.2)
+        yield S.drop()
+    elif said.startswith("todo") and step(req) == 1:
+        yield from tool(model, n, "todo_write", {"todos": [
+            {"content": "Sulk", "status": "pending"}]})
+    elif said.startswith("todo"):
+        yield from answer(model, "noted")
+    elif said.startswith("look") and not result:
+        yield from calls(model, n, [("glob", {"pattern": "*"})], say="one sec")
+    elif said.startswith("job") and not result:
+        yield from calls(model, n, [("shell", {"command": "sleep 1; echo done",
+                                               "background": True})], say="on it")
+    elif said.startswith("job"):
+        yield from answer(model, "brb")
+    elif "got no message" in said:
+        yield from answer(model, "sorry, zoned out")
+    else:
+        yield from answer(model, "")  # nothing (more) to say
+
+
 def sc_load_skills(model, n, req):
     sysp = system_of(req)
     if "# Your role: reviewer" not in sysp:

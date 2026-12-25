@@ -29,6 +29,7 @@ by quitting are gone, with no engine process left behind.
   uv run tests/gui.py --prospero build/prospero --mode changes [--shots DIR]
   uv run tests/gui.py --prospero build/prospero --mode builtin [--shots DIR]
   uv run tests/gui.py --prospero build/prospero --mode debug [--shots DIR]
+  uv run tests/gui.py --prospero build/prospero --mode chat [--shots DIR]
   uv run tests/gui.py --prospero build/prospero --mode containers [--image IMAGE]
       (a real Docker or Podman, running, with IMAGE, a Linux one, already
       pulled; a Linux engine for it in the engines directory)
@@ -1895,6 +1896,26 @@ def sc_hosttask_b(model, n, req):
         yield from F.answer(model, "Wrote: " + (said[0][:80] if said else "?"))
 
 
+# --mode chat: Miranda writes for three seconds, or says a word, runs a
+# command, and sends a photo
+def sc_chat_gui(model, n, req):
+    F = fake_provider
+    if req["messages"][-1].get("role") == "tool":
+        yield from F.answer(model, "here you go\n\n![me, just now](photo.png)")
+    elif "photo" in F.last_user_text(req):
+        yield from F.calls(model, n, [("shell", {"command": "sleep 2; echo click"})],
+                           say="hang on, let me find my camera")
+    else:
+        yield F.S.head()
+        yield from F.think(model, "They want it slow.")
+        for word in ["hey", " you.", " I", " was", " just", " thinking", " of",
+                     " you,", " funny", " how", " that", " works"]:
+            yield from F.text(model, word)
+            yield F.S.sleep(0.3)
+        yield from F.finish(model)
+
+
+fake_provider.SCENARIOS["chat_gui"] = sc_chat_gui
 fake_provider.SCENARIOS["hosttask"] = sc_hosttask
 fake_provider.SCENARIOS["hosttask_b"] = sc_hosttask_b
 
@@ -2265,6 +2286,7 @@ MODES = {
     "builtin":    dict(timeout=600,  default=True,  whole=False),
     "plugins":    dict(timeout=600,  default=True,  whole=False),
     "debug":      dict(timeout=600,  default=True,  whole=False),
+    "chat":       dict(timeout=600,  default=True,  whole=False),
 }
 
 
@@ -2594,6 +2616,13 @@ path = {host.path("work", "stops.wasm")}
 enabled = no
 setting.mode = trap
 """)
+    elif args.mode == "chat":
+        # A role that chats, its agent sc_chat_gui
+        model = f"fake:chat_gui:{nonce}"
+        fake_provider.STATE.register(model)
+        host.write(host.path("work", "photo.png"), pngfixture(240, 180))
+        before = config(curl, model, 60, "\n[role miranda]\nname = Miranda\nchat = yes\n"
+                                         "prompt = You are Miranda.\n")
     elif args.mode in ("terminal", "background"):
         # bash without the user's rc files, for its line editing (Ubuntu's
         # /bin/sh, dash, has none), with a known prompt; else a plain sh
@@ -2974,7 +3003,7 @@ setting.mode = trap
             print(f"copilot: signed in by the device flow, polled {len(cp) - 1} times")
     if args.mode in ("drive", "e2e", "settings", "enginestop", "sessions", "plan",
                      "firstrun", "mcp", "hosttask", "changes", "thin", "containers",
-                     "terminal", "a11y", "builtin", "plugins", "debug"):
+                     "terminal", "a11y", "builtin", "plugins", "debug", "chat"):
         summary = [l for l in lines if "drive:" in l and " checks, " in l]
         if not summary:
             problems.append("no checklist summary")

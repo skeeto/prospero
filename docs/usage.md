@@ -31,7 +31,10 @@ screwdriver, a light bulb) open everything, each for that session alone. Its Mes
 button (Cmd/Ctrl+Shift+M) zooms out to the conversation: each turn's work
 between your message and the agent's answer becomes one line saying what
 it came to, which a click opens in place, and the rail down its left side
-closes again. Cmd/Ctrl+F finds text
+closes again. A session in a role that chats (`[role NAME] chat`,
+[configuration](configuration.md)) starts so, without the lines, and shows
+dots while the agent writes a message, which appears once whole.
+Cmd/Ctrl+F finds text
 in what the transcript shows, as shown rather than its Markdown, not in folded rows, and a code block's Copy button
 copies its code exactly. A block of the agent's tagged with a shell (`sh`,
 `bash`, `zsh`, `powershell`, or `cmd` on Windows) also has a Run button,

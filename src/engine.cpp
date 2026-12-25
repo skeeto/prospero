@@ -142,6 +142,7 @@ enum : i64 {
     LIVE_EVERY   = 1*SEC,         // live records while a request runs
     TAIL_EVERY   = 1*SEC,         // a read-only session's log read again
     TITLE_MAX    = 60,            // code points
+    PERSONA_MAX  = 40,            // of a role's name for the agent, likewise
     RENAME_MAX   = 120,           // code points of a title from the user
     GROUP_MAX    = 120,           // bytes of a group's name
     DRAFT_MAX    = 1 << 20,       // bytes of an unsent prompt kept
@@ -1234,6 +1235,10 @@ struct Session {
     // Roles and subagents
     Str          role;       // the role's name, empty if none
     Str          rolepr;     // its prompt, in the system prompt
+    Str          persona;    // the name it gives the agent, else empty
+    b32          chat;       // its messages are a chat's ([role] chat)
+    i32          said;       // a message of the agent's since the user's
+                             // latest: SAID_* (finalstep)
     Str          loadskills; // skills loaded in its prefix, by name (skillsload)
     Str          loadwarn;   // those not loaded, and why (buildprefix)
     Slice<Str>   loaddirs;   // the loaded ones' directories, to grant
@@ -1952,10 +1957,23 @@ static i32 modeof(Session *s)
 
 // History
 
+// Whether the agent has messaged the user since the user's latest
+// message, for a chat's empty response (finalstep).
+enum : i32 {
+    SAID_NOTHING,
+    SAID_BEFORE,  // in an earlier turn: this one began by itself (turnvia)
+    SAID_NOW,     // in this turn
+};
+
 // Append a message, by default of the record just logged.
 static void addmsg(Session *s, Msg m)
 {
-    m.seq = m.seq ? m.seq : s->log.seq;
+    m.seq   = m.seq ? m.seq : s->log.seq;
+    s->said = m.user ? (i32)SAID_NOTHING : s->said;
+    for (iz i = 0; m.role==ROLE_ASSISTANT && i < m.blocks.len; i++) {
+        b32 text = m.blocks[i].type==BLOCK_TEXT && trim(m.blocks[i].text).len;
+        s->said  = text ? (i32)SAID_NOW : s->said;
+    }
     s->history = push(&s->perm, s->history, m);
     s->bytes  += msgbytes(&m);
 }
@@ -11379,7 +11397,7 @@ static b32 heldnudge(Session *s, Arena scratch)
 // there is nothing left to mark (#131).
 static void todoremind(Session *s, Arena scratch)
 {
-    if (!s->todos.len || s->mutations<TODO_REMIND) {
+    if (s->chat || !s->todos.len || s->mutations<TODO_REMIND) {
         return;
     }
     s->mutations = 0;
@@ -24633,6 +24651,9 @@ static void finalstep(Session *s, Arena scratch)
             Str text = visible ?
                 Str("Your response was cut off at the length limit. Continue "
                     "exactly where it stopped.") :
+                s->chat ?
+                Str("Your reasoning hit the length limit before you replied. "
+                    "Reason briefly, then reply.") :
                 Str("Your reasoning hit the length limit before you acted. "
                     "Reason only about the next step, then act: write a "
                     "minimal working version now.");
@@ -24641,9 +24662,23 @@ static void finalstep(Session *s, Arena scratch)
                 return;
             }
             prepare(s, scratch);
+        } else if (!visible && s->chat && s->said==SAID_NOW) {
+            // It already said what it had to, before its last tools
+            endturn(s, scratch, "done", {});
         } else if (!visible) {
             Str text = "Your last response was empty. Continue the task: call "
                        "a tool, or reply with your answer.";
+            if (s->chat && s->said==SAID_BEFORE) {
+                // Its turn began by itself, so it may have nothing to
+                // say: asked once, it is taken at its word
+                text = "Your last response was empty. If you have something "
+                       "to tell the user, send it now. If not, reply with "
+                       "nothing again.";
+                s->said = SAID_NOW;
+            } else if (s->chat) {
+                text = "Your last response was empty, so the user got no "
+                       "message. Reply to the user now.";
+            }
             if (!nudge(s, scratch, N_EMPTY, text)) {
                 endturn(s, scratch, "error", "the model kept returning empty responses");
                 return;
@@ -24654,6 +24689,9 @@ static void finalstep(Session *s, Arena scratch)
             // ends, with no reminder to go on (#72, #125), and the pause
             // stays, holding what would start it again. A subagent's
             // reminders are kept, and held: its report is final.
+            endturn(s, scratch, "done", {});
+        } else if (s->chat) {
+            // A person's "hang on, let me look" is just talk
             endturn(s, scratch, "done", {});
         } else if (announces(finish(&p->text)) && !jobwaiting(s)) {
             // It said it would go on, but stopped: remind it, a few
@@ -24856,6 +24894,7 @@ static void owedturn(Session *s, Arena scratch, Str via)
 static void turnvia(Session *s, Str via)
 {
     s->turncompact = via == "compact";
+    s->said        = s->said ? SAID_BEFORE : SAID_NOTHING;
     if (via=="continue" && s->history.len) {
         s->history[s->history.len-1].copied = 0;
     }
@@ -26793,7 +26832,9 @@ static void buildprefix(Session *s, Arena scratch)
     Session *p     = s->parent ? s->parent : s->psid.len ? findsession(e, s->psid) : 0;
     b32      links = (s->attended || attending(p)) && !s->projinstr;
     s->te.credit = creditwanted(e);
-    s->system = systemprompt(&s->perm, s->cwd, &s->te, s->nofolder, links);
+    s->system = s->chat ? chatprompt(&s->perm, s->cwd, &s->te, s->nofolder, links,
+                                     s->persona)
+                        : systemprompt(&s->perm, s->cwd, &s->te, s->nofolder, links);
     s->system = s->wt.name.len ? concat(&s->perm, s->system, wtpromptline(s, &scratch))
                                : s->system;
     s->tools  = tooljson(&s->perm, &s->te);
@@ -26816,7 +26857,7 @@ static void buildprefix(Session *s, Arena scratch)
                            "need to call the skill tool for them.\n\n");
         s->system = concat(&s->perm, s->system, blocks);
     }
-    if (s->ep.kind == EP_BUILTIN) {
+    if (s->ep.kind==EP_BUILTIN && !s->chat) {
         // Measured on the starter evals, for a small model
         s->system = concat(&s->perm, s->system,
             "\n\n# Testing\n\n"
@@ -27467,6 +27508,12 @@ static void logsession(Session *s, Arena scratch)
     if (tooloffered(&s->te, TOOL_READSESS)) {
         putintkey(&w.json, "read_session", 1);
     }
+    if (s->persona.len) {
+        putstrkey(&w.json, "name", s->persona);
+    }
+    if (s->chat) {
+        putintkey(&w.json, "chat", 1);
+    }
     if (s->rolepr.len) {
         putstrkey(&w.json, "prompt", s->rolepr);
     }
@@ -27519,6 +27566,7 @@ static void logsession(Session *s, Arena scratch)
 
 struct Role {
     Str name;
+    Str persona;   // the agent's name as the user sees it, may be empty
     Str desc;
     Str prompt;
     Str skills;    // names of skills it always loads, blank-separated
@@ -27528,6 +27576,7 @@ struct Role {
     Str mcp;       // the tools it names, null if none: MCP tools by name
     Str edits;     // a tools list editing no list, which for a subagent
                    // edits its parent's filter, as no list inherits it
+    b32 chat;      // its sessions are chats with the user, never subagents
     b32 ok;
 };
 
@@ -27560,6 +27609,8 @@ static Role findrole(Engine *e, Arena *a, Str name)
     r.deny     = tooldeny(tools);
     r.mcp      = own.data || base.data ? tools : Str{};
     r.edits    = own.data && !base.data && tools.data!=own.data ? own : Str{};
+    r.persona  = cleantitle(a, cfgget(c, "role", name, "name", 0), PERSONA_MAX);
+    r.chat     = b<0 && cfgbool(trim(cfgget(c, "role", name, "chat", 0)))==1;
     r.ok       = 1;
     return r;
 }
@@ -27579,8 +27630,8 @@ static Str roleprompt(Engine *e, Arena *perm, Arena scratch, Role r)
 }
 
 // The roles there are: the built-in ones, then the configuration's in
-// its order.
-static Slice<Str> rolenames(Engine *e, Arena *a)
+// its order. For a subagent, all but those that chat with the user.
+static Slice<Str> rolenames(Engine *e, Arena *a, b32 forsub)
 {
     Slice<Str> names = {};
     for (i32 i = 0; i < countof(builtinroles); i++) {
@@ -27591,7 +27642,7 @@ static Slice<Str> rolenames(Engine *e, Arena *a)
         for (iz i = 0; i < names.len; i++) {
             seen |= names[i] == s->name;
         }
-        if (!seen) {
+        if (!seen && !(forsub && findrole(e, a, s->name).chat)) {
             names = push(a, names, s->name);
         }
     }
@@ -27645,7 +27696,7 @@ static void putroleplug(Config *c, JsonOut *w, Role r, CfgPlug *p)
 // which the output would grow over.
 static void putroles(Engine *e, JsonOut *w)
 {
-    Slice<Str>  names = rolenames(e, w->b->a);
+    Slice<Str>  names = rolenames(e, w->b->a, 0);
     Slice<Str>  cmds  = cfgcommands(w->b->a, e->cfg->user);
     Slice<Role> roles = {};
     for (iz i = 0; i < names.len; i++) {
@@ -27689,7 +27740,7 @@ static void putroles(Engine *e, JsonOut *w)
 // enum: their tools, the user's commands and plugins' tools among them.
 static void taskroles(Engine *e, Arena *perm, Arena scratch, ToolEnv *te)
 {
-    Slice<Str> names = rolenames(e, &scratch);
+    Slice<Str> names = rolenames(e, &scratch, 1);
     Slice<Str> cmds  = cfgcommands(&scratch, e->cfg->user);
     Slice<Str> ptool = cfgplugtoolnames(&scratch, e->cfg->plugs);
     for (iz i = 0; i < ptool.len; i++) {
@@ -27847,6 +27898,15 @@ static Session *newchild(Session *p, Arena scratch, iz k, Args *args, Str *err,
                   "that the task tool lists, or none for general.");
         *err = finish(&b);
         return 0;
+    } else if (r.chat) {
+        Buf b(&p->perm, 256);
+        print(&b, "The role \"");
+        print(&b, name);
+        print(&b, "\" chats with the user, and takes no tasks, so no "
+                  "subagent was started. Give one of the roles that the "
+                  "task tool lists, or none for general.");
+        *err = finish(&b);
+        return 0;
     }
 
     // The task's model, else the role's, else the one the parent's model
@@ -27924,6 +27984,7 @@ static Session *newchild(Session *p, Arena scratch, iz k, Args *args, Str *err,
     s->te.edit = s->mc.edit;
     s->role    = clone(&s->perm, r.name);
     s->rolepr  = roleprompt(e, &s->perm, scratch, r);
+    s->persona = clone(&s->perm, r.persona);
     s->depth   = p->depth + 1;
     s->te.deny = r.deny | (s->depth>=TASK_DEPTH ? (u32)1<<TOOL_TASK : 0) |
                  deskdeny(e, scratch, 1) | skilldeny(e) | webdeny(e) |
@@ -30066,12 +30127,14 @@ static void cmdnew(Engine *e, Arena scratch, i64 id, Json *j)
     }
     name = task.ok && !name.len ? Str("general") : name;
     Role role  = name.len ? findrole(e, &scratch, name) : Role{};
-    if (name.len && !role.ok && task.ok) {
+    if (task.ok && (!role.ok || role.chat)) {
         Buf b(&scratch, 512);
-        print(&b, "no role is named \"");
+        print(&b, role.chat ? Str("the role \"") : Str("no role is named \""));
         print(&b, name);
-        print(&b, "\" there: give one of ");
-        Slice<Str> names = rolenames(e, &scratch);
+        print(&b, role.chat ? Str("\" there chats with the user, and takes no "
+                                  "tasks: give one of ")
+                            : Str("\" there: give one of "));
+        Slice<Str> names = rolenames(e, &scratch, 1);
         for (iz i = 0; i < names.len; i++) {
             print(&b, i ? Str(", ") : Str(""));
             print(&b, names[i]);
@@ -30212,6 +30275,8 @@ static void cmdnew(Engine *e, Arena scratch, i64 id, Json *j)
     s->attended   = jsonflag(jsonget(j, "attended"), 0);
     s->role       = clone(&s->perm, role.name);
     s->rolepr     = roleprompt(e, &s->perm, scratch, role);
+    s->persona    = clone(&s->perm, role.persona);
+    s->chat       = role.chat;
     s->te.deny    = role.deny | (tools.data ? tooldeny(tools) : 0) |
                     deskdeny(e, scratch, role.ok) | skilldeny(e) | webdeny(e);
     if (task.ok) {
@@ -30621,6 +30686,8 @@ static Session *loadsession(Engine *e, Arena scratch, Str sid, Str model,
             // Its role and place among subagents, as it began
             s->role   = clone(&s->perm, jsonstr(jsonget(j, "role")));
             s->rolepr = clone(&s->perm, jsonstr(jsonget(j, "prompt")));
+            s->persona = clone(&s->perm, jsonstr(jsonget(j, "name")));
+            s->chat    = jsonflag(jsonget(j, "chat"), 0);
             // load_skills; role_skills as 00cf19d recorded it, a role's alone
             Json *ls = jsonget(j, "load_skills");
             ls = ls->type==JSON_STRING ? ls : jsonget(j, "role_skills");

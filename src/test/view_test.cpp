@@ -2236,9 +2236,13 @@ static void test_viewbrief(Test *t)
     selall(v);
     expect(t, "brief.copy", copysel(v, &a, COPY_TEXT), "go\n\nDone.\n\nagain\n\nAgain.");
 
-    // Opened in place, then closed
+    // Opened in place, then closed, its rows laid out while hidden
+    Measure ms = fixedmeasure();
+    msglayout(v, 2, &ms, 400, 1);
     togglerun(v, 1);
     expect(t, "brief.open", briefshow(&a, v), "U T^ A X A U A");
+    msglayout(v, 2, &ms, 400, 1);
+    expect(t, "brief.laidout", istr(&a, v->msgs[2].h > 0), "1");
     togglerun(v, 1);
     expect(t, "brief.closed", briefshow(&a, v), "U T^h Ah Xh A U A");
 
@@ -2284,6 +2288,83 @@ static void test_viewbrief(Test *t)
         apply(w, a2, R"({"sid":"s","ts":2000,"ev":"delta","turn":1,"attempt":1,"kind":"text","text":"Old."})");
         viewsettle(w, 99999);
         expect(t, "brief.step.past", briefshow(&a2, w), "U A^h Xh A");
+    }
+
+    // A chat ([role] chat): messages only from the start, no lines for
+    // the work, each message once whole, with dots while one is written
+    // for longer than a moment
+    {
+        Arena a2 = perm;
+        View *w  = testview(&a2);
+        Str   sess = R"({"sid":"s","seq":1,"ts":0,"ev":"session","cwd":"/w","role":"miranda",)"
+                     R"("name":"Miranda Vale","chat":1})";
+        apply(w, a2, sess);
+        expect(t, "chat.brief", istr(&a2, w->chat*10 + w->brief), "11");
+        expect(t, "chat.name", agentname(w), "Miranda Vale");
+        w->busy = 1;
+        apply(w, a2, R"({"sid":"s","seq":2,"ts":0,"ev":"user","text":"hi"})");
+        apply(w, a2, R"({"sid":"s","seq":3,"ts":0,"ev":"turn","n":1})");
+        apply(w, a2, R"({"sid":"s","ts":900,"ev":"delta","turn":1,"attempt":1,"kind":"think","text":"hm"})");
+        expect(t, "chat.think", briefshow(&a2, w), "U Th");
+        apply(w, a2, R"({"sid":"s","ts":1000,"ev":"delta","turn":1,"attempt":1,"kind":"text","text":"\n"})");
+        viewsettle(w, 1500);
+        expect(t, "chat.blank", istr(&a2, viewtyping(w)), "0");
+        apply(w, a2, R"({"sid":"s","ts":1600,"ev":"delta","turn":1,"attempt":1,"kind":"text","text":"hang on"})");
+        expect(t, "chat.typing", istr(&a2, viewtyping(w)), "1");
+        expect(t, "chat.unseen", briefshow(&a2, w), "U Th Ah");
+        viewbrief(w, 0);
+        expect(t, "chat.all", briefshow(&a2, w), "U T A");
+        expect(t, "chat.all.typing", istr(&a2, viewtyping(w)), "0");
+        viewbrief(w, 1);
+
+        // A call begins: the message before it is whole, so it is sent
+        apply(w, a2, R"({"sid":"s","ts":1700,"ev":"delta","turn":1,"attempt":1,"kind":"args",)"
+                     R"("block":2,"id":"c1","name":"read","text":""})");
+        expect(t, "chat.whole", briefshow(&a2, w), "U Th A Xh");
+        expect(t, "chat.whole.typing", istr(&a2, viewtyping(w)), "0");
+        apply(w, a2, R"({"sid":"s","seq":4,"ts":1800,"ev":"assistant","turn":1,"attempt":1,)"
+                     R"("blocks":[{"t":"think","text":"hm"},{"t":"text","text":"\nhang on"},)"
+                     R"({"t":"call","id":"c1","name":"read","args":"{\"path\":\"a\"}"}]})");
+        apply(w, a2, R"({"sid":"s","seq":5,"ts":1900,"ev":"tool.end","call":"c1","status":"ok","text":"ok"})");
+        expect(t, "chat.kept", briefshow(&a2, w), "U Th A Xh");
+
+        // Laid out while hidden, the call's row has its output once shown
+        Measure ms = fixedmeasure();
+        w->msgs[3].collapsed = 0;
+        msglayout(w, 3, &ms, 400, 1);
+        viewbrief(w, 0);
+        viewtops(w, 400, 8, 16);
+        msglayout(w, 3, &ms, 400, 1);
+        expect(t, "chat.laidout", istr(&a2, w->msgs[3].h > 0), "1");
+        viewbrief(w, 1);
+
+        // Within the moment no dots, as a call may follow
+        apply(w, a2, R"({"sid":"s","ts":2000,"ev":"delta","turn":1,"attempt":2,"kind":"text","text":"Here"})");
+        expect(t, "chat.moment", istr(&a2, viewtyping(w)), "0");
+        expect(t, "chat.moment.next", istr(&a2, viewsettle(w, 2499)), "2500");
+        viewsettle(w, 2500);
+        expect(t, "chat.after", istr(&a2, viewtyping(w)), "1");
+
+        // A failed attempt's message goes, its dots too, and an empty
+        // response shows nothing
+        fadeprov(w);
+        expect(t, "chat.failed", istr(&a2, viewtyping(w)), "0");
+        expect(t, "chat.failed.rows", briefshow(&a2, w), "U Th A Xh Ah");
+        apply(w, a2, R"({"sid":"s","seq":6,"ts":3000,"ev":"assistant","turn":1,"attempt":3,)"
+                     R"("blocks":[{"t":"text","text":"\n"}]})");
+        apply(w, a2, R"({"sid":"s","seq":7,"ts":3000,"ev":"turn.end","turn":1,"why":"done"})");
+        expect(t, "chat.empty", briefshow(&a2, w), "U Th A Xh Ah");
+
+        // The user's choice outlasts the record's coming again (a resync)
+        viewbrief(w, 0);
+        w->lastseq = 0;
+        apply(w, a2, sess);
+        expect(t, "chat.again", istr(&a2, w->chat*10 + w->brief), "10");
+        Buf ex(&a2, 4096);
+        viewexport(&ex, w, "s", 1, 0, 0);
+        Str md = finish(&ex);
+        expect(t, "chat.export", istr(&a2, (find(md, "\n## Miranda Vale\n")>=0)*10 +
+                                           (find(md, "Agent")>=0)), "10");
     }
 
     // Plans turned down are work, but for one answered in the user's own

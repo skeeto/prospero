@@ -483,6 +483,16 @@ static CfgKey cfgschema[] = {
 
     {"role", "description", CFG_STRING, "", {}, {}, "role",
      "What the role is for, for an agent choosing one for a subagent"},
+    {"role", "name", CFG_STRING, "", {}, {}, "role",
+     "The name shown over the agent's messages in the role's sessions, "
+     "instead of Agent"},
+    {"role", "chat", CFG_BOOL, "false", {}, {}, "role",
+     "Whether the role's sessions are chats, as in a messaging app: each "
+     "message shows once it is whole, dots show while one is written, and "
+     "the work between messages is left out (Messages only, turned off, "
+     "shows it). The agent is told that it chats rather than that it "
+     "codes, is not reminded to go on working, and is never a subagent. "
+     "Not for a built-in role"},
     {"role", "prompt", CFG_STRING, "", {}, {}, "role",
      "Instructions added to the system prompt"},
     {"role", "prompt_file", CFG_STRING, "", {}, {}, "role",
@@ -4054,6 +4064,16 @@ static void cfgvalidate(Config *c, Ini *ini, IniFile *user, Arena *perm,
             }
             if (s->kind=="model" && e->key=="like" && v.len) {
                 cfglikecheck(ini, perm, s->name, e);
+            }
+            if (s->kind=="role" && e->key=="chat" && cfgbool(v)==1 &&
+                    cfgbuiltinrole(s->name)>=0) {
+                Str msg = {};
+                if (!cfgmuted(e->file)) {
+                    msg = "a built-in role does work for other sessions, so "
+                          "this is ignored: chat needs a role of its own";
+                }
+                cfgreport(ini, perm, e->file, e->line, INI_WARNING,
+                          e->line->valbeg, msg);
             }
             if (!s->kind.len && e->key=="role" && v.len && !cfgisrole(ini, v)) {
                 Str msg = {};

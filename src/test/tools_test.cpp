@@ -1149,6 +1149,13 @@ static void test_tools(Test *t)
         expect(t, "system prompt for a role", istr(a, find(sys, "grep and glob")<0 &&
                find(sys, "another session")<0), "1");
         expect(t, "system prompt without credit", istr(a, find(sys, "Assisted-by")), "-1");
+        Str chat = chatprompt(a, "/w", &te, 0, 1, "Miranda");
+        expect(t, "chat prompt", istr(a, find(chat, "in a messaging app, as Miranda. ")>=0 &&
+               find(chat, "coding agent")<0 && find(chat, "- Work inside the working directory")>=0 &&
+               find(chat, "![alt](path)")>=0 && find(chat, "\nWorking directory: /w\n")>=0), "1");
+        chat = chatprompt(a, "/w", &te);
+        expect(t, "chat prompt with no name or images",
+               istr(a, find(chat, "in a messaging app. ")>=0 && find(chat, "![alt]")<0), "1");
         u32 deny   = te.deny;
         te.deny    = 0;
         te.credit  = 1;

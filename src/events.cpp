@@ -2364,8 +2364,8 @@ static Str importstrip(Arena *a, EvRec *rec, Str line)
 static Str importsession(Arena *a, EvRec *rec, Str cwd, Str model,
                          Str endpoint, Str scratch, Str work, b32 nofolder)
 {
-    static Str const kept[] = {"role", "prompt", "tools", "edit_format", "steps",
-                               "questions"};
+    static Str const kept[] = {"role", "name", "chat", "prompt", "tools",
+                               "edit_format", "steps", "questions"};
     Json *j = rec->root;
     Buf   b(a, 1024 + cwd.len + model.len + endpoint.len + scratch.len + work.len);
     EvOut w = evbegin(&b, rec->sid, rec->seq, rec->ts, EV_SESSION);

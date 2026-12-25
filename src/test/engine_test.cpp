@@ -175,6 +175,26 @@ static void testcmdroles(Test *t)
     expect(t, "passed on as is", passedtools(e->cfg, &a, "read rg"), "read rg");
     expect(t, "no list passed on", istr(&a, !passedtools(e->cfg, &a, Str{}).data), "1");
     expect(t, "an empty list passed on", istr(&a, !!passedtools(e->cfg, &a, "").data), "1");
+
+    // A role that chats is the user's alone: listed for a new session,
+    // not for a task. A built-in role never chats, though it may be named
+    os_write(v.os, a, "/r/h.ini",
+             "[role miranda]\nname =  Miranda   Vale \nchat = yes\n"
+             "[role general]\nchat = yes\nname = Gen\n");
+    e->cfg = newconfig(v.os, &a, v.scratch, "/r/h.ini", 0);
+    e->ini = e->cfg->ini;
+    Slice<Str> all  = rolenames(e, &a, 0);
+    Slice<Str> subs = rolenames(e, &a, 1);
+    expect(t, "a chat role is the user's",
+           istr(&a, all.len*10 + subs.len + 100*(all[all.len-1]=="miranda")), "132");
+    ToolEnv ce = {};
+    taskroles(e, &a, v.scratch, &ce);
+    expect(t, "no task for a chat role", istr(&a, find(ce.roles, "miranda")), "-1");
+    Role mi = findrole(e, &a, "miranda");
+    Role ge = findrole(e, &a, "general");
+    expect(t, "a role's name", mi.persona, "Miranda Vale");
+    expect(t, "a built-in role's", ge.persona, "Gen");
+    expect(t, "who chats", istr(&a, mi.chat*10 + ge.chat), "10");
 }
 
 // Settings' view of the user's commands (config.get's commands): the

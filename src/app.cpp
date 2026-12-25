@@ -283,6 +283,7 @@ enum : i32 {
     RECT_BRIEFBTN,   //   and Messages only
     RECT_RUNLINE,    // a run's line, messages only: the latest drawn
     RECT_RUNRAIL,    // an opened run's rail: the latest drawn
+    RECT_TYPING,     // a chat's dots, while the agent writes
     RECT_FINDFIELD,  // the find bar's field
     RECT_FINDNEXT,   // and its next arrow
     RECT_GAUGE,      // the context gauge
@@ -17894,6 +17895,9 @@ enum : i32 {
     CHK_ASKKIND,      // the latest ask is of the kind text, by text's
                       // plugin after a '|' if any, and pending
     CHK_PLUGSEL,      // the Plugins pane shows the log of the plugin text
+    CHK_CHAT,         // the transcript shows text: a letter for each row that
+                      // shows (chatrows), a dot at the end for a chat's dots,
+                      // under the name text has after a '|', if any
     CHK_COUNT,
 };
 
@@ -18286,6 +18290,7 @@ static Str chknames[] = {
     "the model pickers' Recent begins with the model used last",
     "the Prompt's misspelled words are underlined",
     "the ask is the plugins'", "the plugin picked shows its log",
+    "the chat shows what it should",
 };
 static_assert(countof(chknames) == CHK_COUNT);
 
@@ -18423,6 +18428,7 @@ enum : i32 {
                   // globals (dx 2), its value or why it has none beginning
                   // as VALUE, and marked as changed (dy 1); "!PATH" that it
                   // hasn't
+    W_CHAT,       // the transcript shows text, as CHK_CHAT
 };
 
 static Str waitnames[] = {
@@ -18457,8 +18463,9 @@ static Str waitnames[] = {
     "a plugin's state", "a plugin's line", "a plugin delivered from here",
     "the debugger", "the source's breakpoint column", "the source's line",
     "the row of a session stopped", "a call's run", "a variable's value",
+    "the chat",
 };
-static_assert(countof(waitnames) == W_DEBUGVAR+1);
+static_assert(countof(waitnames) == W_CHAT+1);
 
 enum : i32 {
     KEY_CTRL  = 1,
@@ -26994,6 +27001,52 @@ static DriveOp debugops[] = {
     {OP_CLOSE, 0, 0, 0, 0, ""},
 };
 
+// --chat: a session in a role that chats ([role miranda], tests/gui.py):
+// her message is written unseen, dots in its place, then shows whole
+// under her name; one before a call shows while the call runs, which
+// leaves no trace; with Messages only off, everything shows.
+static DriveOp chatops[] = {
+    {OP_WAIT, W_ENGINE, 0, 0, 10000, ""},
+    {OP_WAIT, W_CONFIG, 0, 0, 10000, ""},
+    {OP_MARK, 0, 0, 0, 1000, ""},
+    FIRSTRUN(0),
+    {OP_NEWSESSION, 0, 0, 0, 0, "miranda"},
+    {OP_WAIT, W_SESSION, 0, 0, 10000, ""},
+    {OP_PROMPT, 0, 0, 0, 0, "Say hi, slowly."},
+    {OP_WAIT, W_CHAT, 0, 0, 10000, "U.|Miranda"},
+    {OP_MOVE, T_EMPTY, 0, 0, 500, ""},
+    {OP_CHECK, CHK_CHAT, 0, 0, 0, "U.|Miranda"},
+    {OP_SHOT, 0, 0, 0, 300, "chat-dots"},
+    {OP_WAIT, W_IDLE, 0, 0, 15000, ""},
+    {OP_WAIT, W_CHAT, 0, 0, 5000, "UA|Miranda"},
+    {OP_SHOT, 0, 0, 0, 300, "chat-message"},
+    {OP_PROMPT, 0, 0, 0, 0, "Send me a photo."},
+    {OP_WAIT, W_TOOL, 0, 0, 10000, ""},
+    {OP_WAIT, W_CHAT, 0, 0, 5000, "UAUA|Miranda"},
+    {OP_CHECK, CHK_CHAT, 0, 0, 0, "UAUA|Miranda"},
+    {OP_WAIT, W_IDLE, 0, 0, 15000, ""},
+    {OP_WAIT, W_CHAT, 0, 0, 5000, "UAUAA|Miranda"},
+    {OP_WAIT, W_INLINE, 0, 0, 10000, ""},
+    {OP_SHOT, 0, 0, 0, 300, "chat-photo"},
+    PRESS(T_BRIEFBTN, "", 300),
+    {OP_MOVE, T_EMPTY, 0, 0, 500, ""},
+    {OP_CHECK, CHK_CHAT, 0, 0, 0, "UTAUAXA|Miranda"},
+    {OP_SHOT, 0, 0, 0, 300, "chat-everything"},
+    PRESS(T_BRIEFBTN, "", 300),
+    {OP_MOVE, T_EMPTY, 0, 0, 500, ""},
+    {OP_CHECK, CHK_CHAT, 0, 0, 0, "UAUAA|Miranda"},
+    // The dots again, with more above them than fits, in the other theme
+    {OP_SYSTHEME, 0, 0, 0, 1000, ""},
+    {OP_PROMPT, 0, 0, 0, 0, "Say hi, slowly."},
+    {OP_WAIT, W_CHAT, 0, 0, 10000, "UAUAAU.|Miranda"},
+    {OP_SHOT, 0, 0, 0, 300, "chat-dots-light"},
+    {OP_WAIT, W_IDLE, 0, 0, 15000, ""},
+    {OP_CHECK, CHK_CHAT, 0, 0, 0, "UAUAAUA|Miranda"},
+    {OP_SYSTHEME, 0, -1, 0, 1000, ""},
+    {OP_SUMMARY, 0, 0, 0, 0, ""},
+    {OP_CLOSE, 0, 0, 0, 0, ""},
+};
+
 static DriveOp changesops[] = {
     {OP_WAIT, W_ENGINE, 0, 0, 10000, ""},
     {OP_WAIT, W_CONFIG, 0, 0, 10000, ""},
@@ -31607,6 +31660,27 @@ static b32 drivechartcheck(Gui *g, i32 chk)
     return ok;
 }
 
+// Whether the transcript shows want, "ROWS|NAME" (CHK_CHAT): each row
+// that shows, by a letter, then a dot for a chat's dots, as drawn.
+static b32 chatrows(Gui *g, Arena a, View *v, Str want, b32 log)
+{
+    static char const roles[] = "UATXNKCRM";
+    Buf   b(&a, 256);
+    for (iz i = 0; i < v->msgs.len; i++) {
+        if (!msghidden(v, &v->msgs[i])) {
+            putbyte(&b, (u8)roles[v->msgs[i].role]);
+        }
+    }
+    print(&b, g->rects[RECT_TYPING].y1>g->rects[RECT_TYPING].y0 ? Str(".") : Str(""));
+    putbyte(&b, '|');
+    print(&b, agentname(v));
+    Str got = finish(&b);
+    if (log && got!=want) {
+        guilog(g, concat(&a, "drive: the chat shows ", got));
+    }
+    return got == want;
+}
+
 static b32 drivewaitdone(Gui *g)
 {
     View *v = g->view;
@@ -31942,6 +32016,8 @@ static b32 drivewaitdone(Gui *g)
         return g->sess && g->sess->view && g->sess->view->cwd.len && !g->newid;
     case W_IDLE:
         return g->sess && !v->busy;
+    case W_CHAT:
+        return chatrows(g, g->frame, v, g->ops[g->drivepc-1].text, 0);
     case W_ASK: {
         ViewMsg *m = lastmsg(g, VIEW_ASK);
         return m && m->tool->answer==VASK_PENDING;
@@ -33003,6 +33079,7 @@ static b32 drivecheck(Gui *g, i32 chk)
         }
         return !open && !rail;
     }
+    case CHK_CHAT:       return chatrows(g, g->frame, v, g->ops[g->drivepc-1].text, 1);
     case CHK_BRIEFOFF:   return !v->brief && g->rects[RECT_RUNLINE].y1==g->rects[RECT_RUNLINE].y0;
     case CHK_FINDOPEN:   return g->findopen && g->findactive;
     case CHK_FINDFOLDED:
@@ -37024,6 +37101,7 @@ static Str guiusage =
 "                 --cwd that is a git repository\n"
 "  --debug        a plugin debugged: breakpoints in Files, stops, steps, a\n"
 "                 trap, a build, a stop of another session's call\n"
+"  --chat         a session in a role that chats: the dots, whole messages\n"
 "  --terminal     the Terminal pane: Ctrl+`, typing, a resize, exit\n"
 "  --a11y         accessibility: the tree a tool sees, its names, focus\n"
 "  --a11y-off     with [ui] accessibility = off: nothing installed for tools\n"
@@ -37265,6 +37343,7 @@ static i32 gui_main(Os *os, Arena mem, Str *args, i32 nargs)
     b32 launch = 0, first = 0, mcp = 0, hosttask = 0, changes = 0, thin = 0;
     b32 terminal = 0, a11y = 0;
     b32 containers = 0, builtin = 0, memsoak = 0, plugins = 0, debug = 0;
+    b32 chat = 0;
     i64 history = 0;
     Str opendir = {};  // prospero DIR, as given
     i32 bench   = 0;
@@ -37321,6 +37400,8 @@ static i32 gui_main(Os *os, Arena mem, Str *args, i32 nargs)
             plugins = probe = 1;
         } else if (a == "--debug") {
             debug = probe = 1;
+        } else if (a == "--chat") {
+            chat = probe = 1;
         } else if (a == "--terminal") {
             terminal = probe = 1;
         } else if (a == "--a11y") {
@@ -37415,7 +37496,7 @@ static i32 gui_main(Os *os, Arena mem, Str *args, i32 nargs)
     if (drive || idle || streamtest || e2e || settings || enginestop ||
             background || attach || remote || compose || sidebar || plan || launch ||
             first || mcp || hosttask || changes || plugins || thin || containers || terminal || a11y ||
-            builtin || memsoak || debug) {
+            builtin || memsoak || debug || chat) {
         g->drive = 1;
         if (memsoak) {
             g->ops  = memsoakops;
@@ -37462,6 +37543,9 @@ static i32 gui_main(Os *os, Arena mem, Str *args, i32 nargs)
         } else if (debug) {
             g->ops  = debugops;
             g->nops = countof(debugops);
+        } else if (chat) {
+            g->ops  = chatops;
+            g->nops = countof(chatops);
         } else if (compose) {
             g->ops  = compose==1 ? composeops : compose2ops;
             g->nops = compose==1 ? countof(composeops) : countof(compose2ops);

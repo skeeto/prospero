@@ -306,6 +306,27 @@ and imports are not. A name that is neither a `[role NAME]` nor a
 built-in role (`explore`, `general`) is warned of, and sessions start
 in none.
 
+A role's `name` is shown over the agent's messages instead of Agent, in
+the window and in an export. `chat = yes` makes the role's sessions
+chats, for an agent that plays someone:
+
+    [role miranda]
+    name = Miranda
+    chat = yes
+    prompt_file = roles/miranda.md
+    skills = roleplay
+
+The window shows only the messages, each once it is whole, and dots
+while one has been in the writing for half a second. A message written
+before a tool call shows as the call begins. The work between messages
+leaves no trace, but Messages only, on from the start in such a session,
+shows everything when turned off. The system prompt says that the agent
+chats, not that it codes, and leaves out the guidelines on code. It isn't
+reminded to go on after a response that announces work, nor of its todo
+list, and a turn may end with nothing more to say. Both keys are kept in
+the session's record, so a session stays as it began. The task tool
+doesn't offer the role, and a built-in role ignores `chat`.
+
 A `[model NAME]` section applies wherever an endpoint lists NAME. Where
 two endpoints list the same model, `[model ENDPOINT/MODEL]` sets it on
 one of them only, each of its settings winning over `[model MODEL]`'s:

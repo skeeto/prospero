@@ -1118,11 +1118,11 @@ static u32 piececolor(Palette *pal, Piece *p, b32 codeblock, b32 plain)
     return pal->text;
 }
 
-static Str rolename(i32 role)
+static Str rolename(View *v, i32 role)
 {
     switch (role) {
     case VIEW_USER:      return "You";
-    case VIEW_ASSISTANT: return "Agent";
+    case VIEW_ASSISTANT: return agentname(v);
     case VIEW_THINK:     return "Reasoning";
     case VIEW_TOOL:      return "Tool";
     case VIEW_NOTE:      return "Note";
@@ -1710,7 +1710,7 @@ static Str headername(Arena *a, View *v, ViewMsg *m)
     case VIEW_COMPACT: return m->card && m->card->why=="plan" ? Str("Context cleared")
                                                               : Str("Compacted");
     case VIEW_THINK:   return live ? Str("Thinking\xe2\x80\xa6") : Str("Reasoning");
-    default:           return m->label.len ? m->label : rolename(m->role);
+    default:           return m->label.len ? m->label : rolename(v, m->role);
     }
 }
 
@@ -2056,15 +2056,15 @@ static ImVec2 drawheader(Gui *g, Pen *p, View *v, ViewMsg *m, i64 nowms)
         }
     } break;
     case VIEW_ASSISTANT:
-        pen(p, m->label.len ? m->label : rolename(m->role), STYLE_BOLD, dim);
-        if (m->worked >= 1000) {
+        pen(p, m->label.len ? m->label : rolename(v, m->role), STYLE_BOLD, dim);
+        if (m->worked>=1000 && !(v->chat && v->brief)) {
             // The last of a turn: how long the turn worked (viewwork)
             pen(p, concat(&a, "  worked ", secstext(&a, (m->worked + 500)/1000)), 0, dim);
             g->workedshown = 1;
         }
         break;
     default:
-        pen(p, m->label.len ? m->label : rolename(m->role), STYLE_BOLD, dim);
+        pen(p, m->label.len ? m->label : rolename(v, m->role), STYLE_BOLD, dim);
     }
     return sum;
 }
@@ -4633,9 +4633,11 @@ static void drawsessbar(Gui *g)
         }
         lead = 1;
     } else if (v->role.len) {
-        // Its title is the sidebar's selected row: only a role here
+        // Its title is the sidebar's selected row: only a role here, or
+        // whom it plays
         ImGui::AlignTextToFramePadding();
-        ImGui::TextDisabled("Role %s", cstr0(&a, shorten(&a, v->role, 40)));
+        ImGui::TextDisabled(v->persona.len ? "%s" : "Role %s",
+                            cstr0(&a, shorten(&a, v->persona.len ? v->persona : v->role, 40)));
         lead = 1;
     }
     // The branch in what room is left before them, else on the line
@@ -4682,7 +4684,10 @@ static void drawsessbar(Gui *g)
         setsessionbrief(g, s, !v->brief);
     }
     itemrect(g, RECT_BRIEFBTN);
-    itemtip("Messages only: %s\n\nShow only the conversation in this session: "
+    itemtip(v->chat ?
+            "Messages only: %s\n\nShow this session as a chat: only the messages, "
+            "each once it is whole, and no tool calls or reasoning (%s)" :
+            "Messages only: %s\n\nShow only the conversation in this session: "
             "each turn's work, its tool calls, reasoning and the agent's messages "
             "along the way, as one line between the prompt and the answer, which "
             "a click opens (%s)",
@@ -7095,6 +7100,52 @@ static void drawrunrails(Gui *g, View *v, i32 d0, i32 d1, ImVec2 wpos, f32 scrol
     }
 }
 
+// A chat's dots, each lighting up in turn
+enum : i64 {
+    TYPE_STEP  = 40000,  // µs between their frames
+    TYPE_CYCLE = 30,     // steps until they begin again
+    TYPE_LAG   = 4,      // steps from one dot to the next
+};
+
+// A chat's dots while the agent writes a message, at y in the
+// transcript's coordinates: under the agent's name, on the line its
+// text will be on, pulsing in turn. Drawn anew only as they change
+// (TYPE_STEP), and scheduled only while in sight.
+static void drawtyping(Gui *g, View *v, f64 y, ImVec2 wpos, f32 scrolly, f32 winh, f32 width,
+                       f32 pad)
+{
+    f32 top = wpos.y + (f32)(y - scrolly);
+    f32 lh  = fontmetrics(&g->fonts, 0).lineh;
+    if (top+v->head+lh<wpos.y || top>wpos.y+winh) {
+        return;  // out of sight
+    }
+    Arena       a  = g->frame;
+    ImDrawList *dl = ImGui::GetWindowDrawList();
+    f32         x  = wpos.x + pad;
+    Pen         p  = {dl, &g->fonts, x, top + pad/4, x + width, smallsize(&g->fonts)};
+    pen(&p, agentname(v), STYLE_BOLD, g->pal->dim);
+
+    i64 step = g->sched.now / TYPE_STEP;
+    f32 r    = 0.17f * lh;
+    for (i32 i = 0; i < 3; i++) {
+        // Each brightens and dims again over half of the cycle
+        i64 at = (step + TYPE_CYCLE - i*TYPE_LAG) % TYPE_CYCLE;
+        f32 t  = (f32)at / (TYPE_CYCLE/2);
+        f32 up = t<1 ? 1 - (2*t-1)*(2*t-1) : 0;
+        dl->AddCircleFilled(v2(x + r + (f32)i*3.2f*r, top + v->head + lh/2), r,
+                            fade(g->pal->text, 0.25f + 0.55f*up));
+    }
+    schedat(&g->sched, (step + 1)*TYPE_STEP, DUE_APP);
+
+    ImGui::SetCursorScreenPos(v2(x, top + v->head));
+    ImGui::PushItemFlag(ImGuiItemFlags_NoNav, true);
+    ImGui::InvisibleButton("##typing", v2(8.4f*r, lh));
+    ImGui::PopItemFlag();
+    axrole(g, AX_TEXT);
+    axname(g, concat(&a, agentname(v), " is typing"));
+    itemrect(g, RECT_TYPING);
+}
+
 static void drawtranscript(Gui *g)
 {
     GuiSession *gs = g->sess ? g->sess : &g->nosession;
@@ -7347,8 +7398,15 @@ static void drawtranscript(Gui *g)
     g->layoutus += os_ticks(g->os) - t0;
     f64 total = viewtops(v, width, charw, fm.lineh);
 
-    // The queue's tail below the messages, in the height so that the
-    // view stuck to the bottom shows it
+    // A chat's dots below the messages, where the one being written
+    // will be, in the height so that the view stuck to the bottom shows
+    // them
+    b32 typing  = viewtyping(v);
+    f64 typing0 = total + (total>0 ? v->gap : 0);
+    total = typing ? typing0 + v->extra + fm.lineh : total;
+    g->rects[RECT_TYPING] = {};
+
+    // The queue's tail below them, likewise
     Slice<QueueShow> shows = {};
     f64              tail0 = total + v->gap;
     g->queueshown = 0;
@@ -7753,6 +7811,9 @@ static void drawtranscript(Gui *g)
     }
     sp->Merge(dl);
     drawrunrails(g, v, d0, d1, wpos, scrolly, winh, width, pad);
+    if (typing) {
+        drawtyping(g, v, typing0, wpos, scrolly, winh, width, pad);
+    }
     if (shows.len && gs->view==v && gs->view->queue.len>=shows.len) {
         // The session measured, which a click above may have made no
         // longer the current one

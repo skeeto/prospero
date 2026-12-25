@@ -585,6 +585,7 @@ struct ViewMsg {
     i64       nl;         // newlines in text, for estimates
     b32       prov;       // provisional: streamed, not yet committed
     b32       faded;      // provisional text of a failed attempt
+    b32       whole;      // provisional, but all of its text has come
     b32       collapsed;  // only the header shows
     b32       chosen;     // the user opened or closed it: settings keep off
     b32       peek;       // folded, its tail showing while it streams
@@ -755,6 +756,9 @@ struct View {
     Str             efflevels;  // space-separated, to pick from
     Str             effoff;     // why there are none
     Str             role;
+    Str             persona;    // the name its role gives the agent, else empty
+    b32             chat;       // a chat ([role] chat): messages only shows no
+                                //   lines for the work, and messages once whole
     Str             parent;     // a subagent's parent session, else empty
     Str             pcall;      // and the parent's task call
     b32             remote;     // that parent is on another host
@@ -1030,6 +1034,15 @@ static f32 peekwin(View *v, ViewMsg *m)
     return m->holdto ? m->holdh : v->peekh;
 }
 
+// Another block follows the one streaming, whose text is then whole.
+static void wholestream(View *v)
+{
+    if (v->stream >= 0) {
+        v->msgs[v->stream].whole = 1;
+        v->topsdirty = 1;
+    }
+}
+
 // The stream ends: later deltas start a new message. Its tail, if it
 // showed one, goes after a moment, leaving it folded.
 static void endstream(View *v)
@@ -1047,13 +1060,45 @@ static void endstream(View *v)
     v->stream = -1;
 }
 
+// What the agent is called over its messages.
+static Str agentname(View *v)
+{
+    return v->persona.len ? v->persona : Str("Agent");
+}
+
+static b32 briefkeeps(ViewMsg *);
+
+// Whether a chat, messages only, leaves a row out: an agent's message
+// until it is whole, when it would be sent, and one with no words, and
+// the work between messages, without a line for it.
+static b32 chathides(ViewMsg *m)
+{
+    if (m->role != VIEW_ASSISTANT) {
+        return !briefkeeps(m);
+    }
+    return (m->prov && (m->faded || !m->whole)) || !trim(m->text).len;
+}
+
 // Whether a message takes no space and draws nothing.
 static b32 msghidden(View *v, ViewMsg *m)
 {
     return m->cuts>0 ||
-           (v->brief && m->briefto && m->run<=0) ||
            (m->role==VIEW_THINK && v->thinking==THINK_HIDE && !v->showthink) ||
+           (v->brief && v->chat && chathides(m)) ||
+           (v->brief && !v->chat && m->briefto && m->run<=0) ||
            (v->brief && m->run>0 && m->run<=v->msgs.len && !v->msgs[m->run-1].runopen);
+}
+
+// Whether the agent is writing a message that a chat holds back until it
+// is whole, so that dots show in its place: not at once (briefto), as a
+// short one that a call follows is soon whole.
+static b32 viewtyping(View *v)
+{
+    if (!v->chat || !v->brief || !v->busy || v->stream<0) {
+        return 0;
+    }
+    ViewMsg *m = &v->msgs[v->stream];
+    return m->role==VIEW_ASSISTANT && !m->briefto && trim(m->text).len;
 }
 
 // Messages only (the session's toggle, #142): what shows is the
@@ -1065,6 +1110,8 @@ static b32 msghidden(View *v, ViewMsg *m)
 // ask still waiting, a turn's error, marks and rewinds show. An agent's
 // message that begins to stream waits BRIEF_HOLD before it shows, as
 // most that a call follows are short, and would flash as an answer.
+// A chat ([role] chat) has no runs: its work leaves no trace, and every
+// message of the agent's shows, those along the way too (chathides).
 
 // Whether a row that is no message of the conversation shows anyway.
 static b32 briefkeeps(ViewMsg *m)
@@ -1098,6 +1145,12 @@ static b32 briefkeeps(ViewMsg *m)
 // and part none.
 static void briefruns(View *v)
 {
+    if (v->chat) {
+        for (iz i = 0; i < v->msgs.len; i++) {
+            v->msgs[i].run = 0;
+        }
+        return;
+    }
     b32 after = 0;  // work follows, before the user's next message
     for (iz i = v->msgs.len-1; i >= 0; i--) {
         ViewMsg *m = &v->msgs[i];
@@ -1151,6 +1204,16 @@ static f32 msgindent(View *v, ViewMsg *m)
     return v->brief && m->run>0 ? v->runind : 0;
 }
 
+// Before what shows changes: a row laid out while hidden, as one
+// between two that show is, was laid out empty, and is to be again.
+static void unlayhidden(View *v)
+{
+    for (iz i = 0; i < v->msgs.len; i++) {
+        ViewMsg *m  = &v->msgs[i];
+        m->measured = m->measured && !msghidden(v, m);
+    }
+}
+
 // Messages only, or everything, for the session: the place stays.
 // Returns whether anything changed.
 static b32 viewbrief(View *v, b32 on)
@@ -1158,6 +1221,7 @@ static b32 viewbrief(View *v, b32 on)
     if (v->brief == on) {
         return 0;
     }
+    unlayhidden(v);
     v->brief     = on;
     v->topsdirty = 1;
     v->foldkeep  = 1;
@@ -1167,6 +1231,7 @@ static b32 viewbrief(View *v, b32 on)
 // Open or close the run that message i begins.
 static void togglerun(View *v, i32 i)
 {
+    unlayhidden(v);
     v->msgs[i].runopen ^= 1;
     v->topsdirty = 1;
     v->foldkeep  = 1;
@@ -1566,6 +1631,7 @@ static i32 addprov(View *v, i32 role)
 static void viewdelta(View *v, i32 role, Str text, i64 ts)
 {
     if (v->stream<0 || v->streamkind!=role) {
+        wholestream(v);
         endstream(v);
         v->stream     = addprov(v, role);
         v->streamkind = role;
@@ -1613,6 +1679,7 @@ static void viewargs(View *v, i32 block, Str id, Str name, Str text)
         t->status = VTOOL_STREAMING;
         v->msgs[i].tool      = t;
         v->msgs[i].collapsed = toolfolded(v, &v->msgs[i]);
+        wholestream(v);
         endstream(v);  // text after it is a new message
     }
     if (id.len)   t->call = clone(&v->aux, id);
@@ -3295,6 +3362,13 @@ static b32 viewrecord(View *v, Arena scratch, EvRec *r)
         v->model    = clone(&v->aux, jsonstr(jsonget(j, "model")));
         v->endpoint = clone(&v->aux, jsonstr(jsonget(j, "endpoint")));
         v->role     = clone(&v->aux, jsonstr(jsonget(j, "role")));
+        v->persona  = clone(&v->aux, jsonstr(jsonget(j, "name")));
+        if (jsonflag(jsonget(j, "chat"), 0) && !v->chat) {
+            // As a chat from the start, until the user asks for the rest
+            v->chat      = 1;
+            v->brief     = 1;
+            v->topsdirty = 1;
+        }
         v->parent   = clone(&v->aux, jsonstr(jsonget(j, "parent")));
         v->pcall    = clone(&v->aux, jsonstr(jsonget(j, "call")));
         v->remote   = jsonint(jsonget(j, "remote"), 0) == 1;
@@ -5997,7 +6071,7 @@ static void viewexport(Buf *b, View *v, Str sid, b32 think, b32 tools, b32 outpu
             if (m->role==VIEW_USER || last!=VIEW_THINK) {
                 print(b, "\n## ");
                 print(b, m->label.len ? m->label :
-                         m->role==VIEW_USER ? Str("You") : Str("Agent"));
+                         m->role==VIEW_USER ? Str("You") : agentname(v));
                 putbyte(b, '\n');
             }
             putbyte(b, '\n');
@@ -6012,7 +6086,11 @@ static void viewexport(Buf *b, View *v, Str sid, b32 think, b32 tools, b32 outpu
             if (!think || !m->text.len) {
                 continue;
             }
-            print(b, last==VIEW_THINK ? Str("") : Str("\n## Agent\n"));
+            if (last != VIEW_THINK) {
+                print(b, "\n## ");
+                print(b, agentname(v));
+                putbyte(b, '\n');
+            }
             print(b, "\n> **Reasoning**\n>\n");
             for (Str rest = m->text; rest.len;) {
                 Cut c = cut(rest, '\n');

@@ -10218,6 +10218,8 @@ SMALLMODEL = """[endpoint g]
 kind = builtin
 [role peek]
 tools = read glob
+[role pal]
+chat = true
 """
 
 
@@ -10244,6 +10246,8 @@ def builtin_small(t):
         rec, system = opened(model="gemma-4-e2b", endpoint="g", role="peek")
         t.check(rec.get("tools") == ["read", "glob"], f"the role's tools {rec}")
         t.check("# Testing" in system, "told to test with a role too")
+        rec, system = opened(model="gemma-4-e2b", endpoint="g", role="pal")
+        t.check("messaging app" in system and "# Testing" not in system, "but not to chat")
         rec, system = opened(model=t.model, endpoint="fake")
         t.check("todo_write" in rec.get("tools", ["todo_write"]) and
                 "# Testing" not in system, f"elsewhere {rec}")
@@ -10365,6 +10369,99 @@ def load_skills(t):
             "no role: [skills] load's")
     own, _ = r.sessions()
     t.check(r.all("session", own)[0].get("load_skills") == "every notes", "recorded")
+
+
+CHATROLE = """[role miranda]
+name = Miranda Vale
+chat = true
+prompt = You are Miranda. PERSONA-MARK
+"""
+
+
+@scenario(conf={"_extra": CHATROLE}, bound=20)
+def chat_role(t):
+    """A role that chats: its record says so and names the agent, and its
+    system prompt is a chat's, not a coding agent's. Talk of what comes
+    next, or a todo list with items left, ends a turn unreminded; so does
+    an empty response after a message; with none since the user's, it is
+    asked for one, and in a turn a job began, asked once. A message cut
+    off counts as one. No task may take the role, from here or another
+    host. A session opened again is the same, and knows what was said: a
+    message from another session begins a turn asked once too."""
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake", attended=1,
+                     role="miranda")["sid"]
+
+        def turn(text, sid=sid):
+            n = len(h.all("turn.end", sid))
+            h.send("prompt", sid=sid, text=text)
+            h.wait(lambda e: e.get("ev") == "turn.end" and e.get("sid") == sid and
+                   len(h.all("turn.end", sid)) > n)
+            return h.all("turn.end", sid)[-1]["why"], len(h.all("nudge", sid))
+
+        got = [turn("camera"), turn("todo"), turn("look"), turn("quiet")]
+        t.check(got == [("done", 0), ("done", 0), ("done", 0), ("done", 1)], f"turns {got}")
+        t.check("got no message" in h.all("nudge", sid)[0]["text"], "asked for a message")
+        rec = h.all("session", sid)[0]
+        t.check(rec.get("name") == "Miranda Vale" and rec.get("chat") == 1 and
+                rec.get("role") == "miranda", f"record {rec}")
+        sysp = fake_provider.system_of(t.requests()[0]["body"])
+        t.check("in a messaging app, as Miranda Vale." in sysp and "coding agent" not in sysp and
+                "![alt](path)" in sysp and "PERSONA-MARK" in sysp and
+                "- Work inside the working directory." in sysp, f"prompt {sysp}")
+
+        # The job's end begins a turn: asked once, and then let be
+        n = len(h.all("turn.end", sid))
+        t.check(turn("job") == ("done", 1), "the job's turn")
+        h.wait(lambda e: e.get("ev") == "turn.end" and len(h.all("turn.end", sid)) == n + 2)
+        ends = [e["why"] for e in h.all("turn.end", sid)[n:]]
+        nudges = h.all("nudge", sid)
+        t.check(ends == ["done", "done"] and len(nudges) == 2 and
+                "reply with nothing again" in nudges[1]["text"], f"ends {ends}, {nudges}")
+
+        # Cut off, but in the user's hands: nothing to add is fine
+        t.check(turn("drop") == ("done", 3), "the interrupted message's turn")
+        last = h.all("nudge", sid)[-1]
+        t.check(last.get("kind") == "continue", f"only told to go on: {last}")
+
+        # Not for a task
+        other = h.call("new", cwd=t.work, model=t.model, endpoint="fake", attended=1)["sid"]
+        t.check(turn("ask her", other)[0] == "done", "the other session's turn")
+        said = [b["text"] for a in h.all("assistant", other) for b in a["blocks"]
+                if b["t"] == "text"]
+        t.check(any('The role "miranda" chats with the user' in x for x in said), f"said {said}")
+        req = [q["body"] for q in t.requests()
+               if "coding agent" in fake_provider.system_of(q["body"])][0]
+        t.check("miranda" not in json.dumps(req["tools"]).lower(), "not offered to tasks")
+        r = h.call("new", cwd=t.work, model=t.model, endpoint="fake", role="miranda",
+                   task=fartask())
+        t.check(r.get("ok") == 0 and "chats with the user" in r["err"] and
+                "general" in r["err"], f"from another host {r}")
+        h.call("close", sid=sid)
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+    h = t.headless()
+    try:
+        r = h.call("open", sid=sid, attended=1)
+        t.check(r.get("ok") == 1, f"open {r}")
+        n     = len(h.all("nudge", sid))
+        other = h.call("new", cwd=t.work, model=t.model, endpoint="fake", attended=1)["sid"]
+        ends  = len(h.all("turn.end", sid))
+        turn(f"tell {sid}", other)
+        h.wait(lambda e: len(h.all("turn.end", sid)) > ends)
+        end    = h.all("turn.end", sid)[-1]
+        nudges = h.all("nudge", sid)[n:]
+        t.check(end["why"] == "done" and len(nudges) == 1 and
+                "reply with nothing again" in nudges[0]["text"], f"told: {end}, {nudges}")
+        n += 1
+        t.check(turn("camera") == ("done", n), "unreminded after opening again")
+        t.check(fake_provider.system_of(t.requests()[-1]["body"]) == sysp, "the same prompt")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
 
 
 PARK = {"PROSPERO_TEST_MINUTE_MS": "20"}  # parked after 140 ms idle

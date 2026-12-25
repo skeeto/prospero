@@ -63,7 +63,7 @@ once. Each runs in a role:
 - `general`, every tool, the default;
 - `explore`, which finds and reads code to answer a question, and
   changes nothing;
-- any `[role NAME]` in the configuration.
+- any `[role NAME]` in the configuration, but one that chats (below).
 
 A role's `tools` are read left to right: `*` is every tool, `default`
 those a role has when it names none (every tool but desktop), and
@@ -99,6 +99,21 @@ own role's skills, never its parent's. A skill hidden from the agent
 loads too; one disabled under `[skills]` does not, nor one from
 another computer or a plugin. A name with no skill is left out, and the
 session says so when it starts.
+
+A role's `name` shows over the agent's messages instead of Agent. With
+`chat = yes` its sessions are chats, as in a messaging app: the agent
+is told so, rather than that it is a coding agent, and its `prompt` or
+`skills` say who it is. A message shows once it is whole, and dots
+show while one is written for longer than a moment. The work between
+messages, tool calls and reasoning, is left out: turn off Messages
+only above the transcript to see it. The agent is not reminded to go
+on when it stops with something left to do, and no task may take the
+role. Tools, skills and the model work as in any role:
+
+    [role miranda]
+    name = Miranda
+    chat = yes
+    prompt_file = roles/miranda.md
 
 A subagent shows under its parent in the sidebar, folded away by its
 arrow. A subagent cannot be resumed, so once three or more under one
