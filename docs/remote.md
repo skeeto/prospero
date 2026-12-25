@@ -188,20 +188,20 @@ asks, in Plan mode if its parent plans and else Build, with that host's
 role and model (the call's, the role's, the parent's ENDPOINT/MODEL if
 it has that endpoint, else its default). Its commands have no more of
 the network than its parent's have, whatever limits those (`[sandbox]`,
-the shell's section, the Permissions pane), and follow a change of that
-as they do here (`docs/configuration.md`, "The sandbox"). Only a sandbox
-holds them to it, so there they then run in one even under `mode = off`,
-or are refused where that host has none. The parent's engine says it in
-`new {task: {network}}` and `task.network`, and starts no subagent of a
-session so limited on an engine before 0.27.0, which would ignore it.
-The rest of `[sandbox]` is that host's own. In a distro it starts in the
-parent's directory as the distro sees it, under `/mnt`; over ssh in its
-home. It writes its report in its log (`task.report`), and the parent's
-call ends with it. The window reaches the subagent by the same name,
-nests it under its parent, and answers its asks; with no window to show
-it, they are denied at their deadline. `subagents = no` leaves a remote
-out. Deploys to one destination take turns, so the window and an engine
-never upload over each other.
+the shell's section, a role, the Permissions pane), and follow a change
+of that as they do here (`docs/configuration.md`, "The sandbox"). Only a
+sandbox holds them to it, so there they then run in one even under `mode
+= off`, or are refused where that host has none. The parent's engine
+says it in `new {task: {network}}` and `task.network`, and starts no
+subagent of a session so limited on an engine before 0.27.0, which would
+ignore it. The rest of `[sandbox]` is that host's own. In a distro it
+starts in the parent's directory as the distro sees it, under `/mnt`;
+over ssh in its home. It writes its report in its log (`task.report`),
+and the parent's call ends with it. The window reaches the subagent by
+the same name, nests it under its parent, and answers its asks; with no
+window to show it, they are denied at their deadline. `subagents = no`
+leaves a remote out. Deploys to one destination take turns, so the
+window and an engine never upload over each other.
 
 A desktop helper there for the platform,
 `prospero-desktop-VERSION-OS-ARCH`, goes too, as

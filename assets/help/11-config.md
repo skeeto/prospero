@@ -418,8 +418,8 @@ through this computer, which keeps its secrets
 
   `network` (`full`, `external`, `localhost` or `none`) takes the place
   of `[sandbox] network` for a shell's commands, so you choose a
-  session's network by its shell, or in the Permissions pane
-  ([Permissions](help:permissions#network)). The agent may pick a
+  session's network by its shell, by its role, or in the Permissions
+  pane ([Permissions](help:permissions#network)). The agent may pick a
   shell that denies more than the session's, never one that allows what
   the session's denies:
 

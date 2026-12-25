@@ -81,6 +81,10 @@ what the configuration and the session's shell say:
 - **Network**: `full`, `external`, `localhost` or `none`
   ([Network](help:permissions#network)).
 
+A session in a role that has a `sandbox` or `network` of its own begins
+with those chosen ([Subagents](help:jobs#subagents)), and you change them
+here as any other.
+
 **Default** follows the configuration and the shell, and says what that
 gives; its tooltip says which setting. A choice is for the next command
 on, and stays with the session, and with a fork of it. Your latest word
@@ -228,10 +232,11 @@ LaunchAgents.
 - **`none`**: neither.
 
 To choose for one session, pick its **Network** in
-[the Permissions pane](help:permissions#the-permissions-pane). Or, for a
-choice you make often, give a shell of your own a `network`, which takes
-the place of `[sandbox]`'s, and switch the session to it with the shell
-picker or `/shell NAME`:
+[the Permissions pane](help:permissions#the-permissions-pane). For a
+choice you make often, give a role a `network`, which the sessions you
+start in it begin with ([Subagents](help:jobs#subagents)). Or give one to
+a shell of your own, which takes the place of `[sandbox]`'s, and switch
+the session to it with the shell picker or `/shell NAME`:
 
     [shell offline]
     program = bash

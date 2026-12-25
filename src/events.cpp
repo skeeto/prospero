@@ -1747,11 +1747,13 @@ static Str copynets(Arena *a, Slice<Str> lines, iz beg)
 // A session's sandbox and network as last picked in the Permissions pane
 // in a log's lines from beg on, for a copy cut there: a sandbox record's
 // picked, else null. One not picked then stays as it was at the cut, so
-// that a limit is not lost with the shell that took its place since.
+// that a limit is not lost with the shell that took its place since. What
+// the session's role picked as it began stays marked so (role).
 static Str copypicks(Arena *a, Slice<Str> lines, iz beg)
 {
-    Str box[2] = {};  // as it was at the cut, then as last picked since
-    Str net[2] = {};
+    Str box[2]  = {};  // as it was at the cut, then as last picked since
+    Str net[2]  = {};
+    Str role[2] = {};
     for (iz i = 0; i < lines.len; i++) {
         Str ev = lineev(lines[i]);
         if (ev!="shell" && ev!="sandbox") {
@@ -1759,18 +1761,27 @@ static Str copypicks(Arena *a, Slice<Str> lines, iz beg)
         }
         Json *p = jsonget(evparse(a, lines[i]).root, "picked");
         if (p->type == JSON_OBJECT) {
-            box[i>=beg] = jsonstr(jsonget(p, "sandbox"));
-            net[i>=beg] = jsonstr(jsonget(p, "network"));
+            box[i>=beg]  = jsonstr(jsonget(p, "sandbox"));
+            net[i>=beg]  = jsonstr(jsonget(p, "network"));
+            role[i>=beg] = jsonstr(jsonget(p, "role"));
         }
     }
     if (!box[1].len && !net[1].len) {
         return {};
     }
+    i32 ib   = box[1].len > 0;
+    i32 in   = net[1].len > 0;
+    b32 rbox = box[ib].len && find(role[ib], "sandbox")>=0;
+    b32 rnet = net[in].len && find(role[in], "network")>=0;
     Buf     b(a, 128);
     JsonOut w = {&b};
     putobject(&w);
-    putstrkey(&w, "sandbox", box[1].len ? box[1] : box[0]);
-    putstrkey(&w, "network", net[1].len ? net[1] : net[0]);
+    putstrkey(&w, "sandbox", box[ib]);
+    putstrkey(&w, "network", net[in]);
+    if (rbox || rnet) {
+        putstrkey(&w, "role", !rnet ? Str("sandbox") : !rbox ? Str("network")
+                                                             : Str("sandbox network"));
+    }
     putend(&w);
     return finish(&b);
 }

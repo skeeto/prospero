@@ -15708,6 +15708,14 @@ static void drawnew(Gui *g)
                 print(&tb, r->desc.len ? r->desc : Str("(no description)"));
                 print(&tb, "\nTools: ");
                 print(&tb, r->tools.len ? r->tools : Str("none"));
+                if (r->box.len) {
+                    print(&tb, "\nCommands' sandbox: ");
+                    print(&tb, r->box);
+                }
+                if (r->net.len) {
+                    print(&tb, "\nCommands' network: ");
+                    print(&tb, r->net);
+                }
                 itemtip("%s", cstr0(&a, finish(&tb)));
                 ImGui::PopID();
             }
@@ -16522,7 +16530,10 @@ static void drawperms(Gui *g)
     } else if (p->sbmode == "auto") {
         amber(concat(&a, concat(&a, "Commands are not sandboxed: ", p->sbwhy), "."));
     } else if (p->sbmode.len && p->box=="off") {
-        amber("Commands are not sandboxed, as picked below.");
+        amber(p->boxrole && v
+              ? concat(&a, concat(&a, "Commands are not sandboxed, as the role ", v->role),
+                       " began the session. Turn the sandbox on below.")
+              : Str("Commands are not sandboxed, as picked below."));
     } else if (p->sbmode.len && p->picks && p->boxby.len) {
         ImGui::TextDisabled("Commands are not sandboxed (%s).", cstr0(&a, p->boxby));
     } else if (p->sbmode.len) {

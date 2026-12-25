@@ -498,6 +498,8 @@ struct GuiRole {
     Str desc;
     Str tools;  // the tools it gives, as a line
     b32 plans;  // whether they include exit_plan_mode, so plan mode
+    Str box;    // how its sessions' commands begin, the sandbox on or off
+    Str net;    // and their network, each empty where it does not say
 };
 
 struct GuiDebug;
@@ -1481,8 +1483,9 @@ struct Perms {
     Str            netfrom;  // the computer a relayed network comes from,
     i32            netall;   //   [sandbox] network, SBNET_*
     b32            picks;    // whether the engine takes these:
-    Str            box;      // the sandbox and network picked here, else empty
-    Str            netpick;
+    Str            box;      // the sandbox and network picked here, else empty,
+    Str            netpick;  //   and whether the session's role turned the
+    b32            boxrole;  //   sandbox so as it began
     Str            boxdef;   // what they are where not picked, and by what
     Str            boxby;
     Str            netdef;
@@ -3761,6 +3764,8 @@ static Slice<GuiRole> replyroles(Arena *a, Json *j)
             role.plans |= jsonstr(t) == "exit_plan_mode";
         }
         role.tools = finish(&b);
+        role.box   = jsonstr(jsonget(k, "sandbox"));
+        role.net   = jsonstr(jsonget(k, "network"));
         if (role.name.len) {
             r = push(a, r, role);
         }
@@ -3768,12 +3773,13 @@ static Slice<GuiRole> replyroles(Arena *a, Json *j)
     return r;
 }
 
-// The default role in a config.get reply, trimmed, null if none.
+// The default role in a config.get reply, trimmed, null if none, or if it
+// is not for the included file that names it to choose (cfgroleopens).
 static Str replyrole(Json *j)
 {
     for (Json *s = jsonget(j, "settings")->child; s; s = s->next) {
         if (!jsonstr(jsonget(s, "kind")).len && jsonstr(jsonget(s, "key"))=="role") {
-            return trim(jsonstr(jsonget(s, "value")));
+            return jsonint(jsonget(s, "valid"), 1) ? trim(jsonstr(jsonget(s, "value"))) : Str{};
         }
     }
     return {};
@@ -3879,13 +3885,15 @@ static void onhostmodels(Gui *g, GuiHost *h, Arena scratch, Json *j, b32 ok, Str
     same = roles.len == h->roles.len;
     for (iz i = 0; same && i < roles.len; i++) {
         same = roles[i].name==h->roles[i].name && roles[i].desc==h->roles[i].desc &&
-               roles[i].tools==h->roles[i].tools;
+               roles[i].tools==h->roles[i].tools && roles[i].box==h->roles[i].box &&
+               roles[i].net==h->roles[i].net;
     }
     if (!same) {
         h->roles = {};
         for (iz i = 0; i < roles.len; i++) {
             GuiRole c = {clone(&g->perm, roles[i].name), clone(&g->perm, roles[i].desc),
-                         clone(&g->perm, roles[i].tools), roles[i].plans};
+                         clone(&g->perm, roles[i].tools), roles[i].plans,
+                         clone(&g->perm, roles[i].box), clone(&g->perm, roles[i].net)};
             h->roles = push(&g->perm, h->roles, c);
         }
     }
@@ -8167,6 +8175,7 @@ static void onperms(Gui *g, GuiSession *s, Json *j, b32 ok, Str err)
     p->picks   = pk->type == JSON_OBJECT;
     p->box     = clone(m, jsonstr(jsonget(pk, "sandbox")));
     p->netpick = clone(m, jsonstr(jsonget(pk, "network")));
+    p->boxrole = cfghasword(jsonstr(jsonget(pk, "role")), "sandbox");
     p->boxdef  = clone(m, jsonstr(jsonget(df, "sandbox")));
     p->boxby   = clone(m, jsonstr(jsonget(df, "sandbox_by")));
     p->netdef  = clone(m, jsonstr(jsonget(df, "network")));
@@ -17613,6 +17622,8 @@ enum : i32 {
     CHK_ALWAYSPATH,
     CHK_BOXPICK,      // the sandbox picked in the Permissions pane is text, as the
                       // pane has it too, and its commands sandboxed or not
+    CHK_BOXROLE,      // it is as the session's role began it, with no line of a
+                      // change (dx 1), or was changed there since (dx 0)
     CHK_DESKALWAYSBTN,
     CHK_KIDALWAYS,
     CHK_IMPORTCWD,
@@ -18119,6 +18130,7 @@ static Str chknames[] = {
     "the ask offers Always for its directory, apart from Allow",
     "allowed always: the second write was not asked about",
     "the sandbox as picked in the pane",
+    "the sandbox as the session's role began it, or as changed since",
     "the subagent's desktop ask offers Always for input",
     "the subagent typed for good, asked once",
     "the import dialog holds the directory there",
@@ -20234,6 +20246,31 @@ static DriveOp m3ops[] = {
     {OP_PROMPT, 0, 0, 0, 0, "Read the big files."},
     {OP_WAIT, W_SAID, 0, 0, 15000, "Pruned and done."},
     {OP_CHECK, CHK_PRUNE, 0, 0, 0, ""},
+    // A role that has the sandbox off: its session begins so, by the
+    // shield and the pane, with no line of a change, until it is set
+    // back there
+    {OP_NEWSESSION, 0, 0, 0, 0, "bare"},
+    {OP_WAIT, W_SESSION, 0, 0, 10000, ""},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "permissions"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_WAIT, W_NAMED, 0, 0, 10000, "perm sandbox"},
+    {OP_CHECK, CHK_BOXPICK, 0, 0, 0, "off"},
+    {OP_CHECK, CHK_BOXROLE, 1, 0, 0, ""},
+    {OP_SHOT, 0, 0, 0, 300, "14-rolesandbox"},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "perm sandbox"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_WAIT, W_NAMED, 0, 0, 10000, "perm sandbox default"},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "perm sandbox default"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 1000, ""},
+    {OP_CHECK, CHK_BOXPICK, 0, 0, 0, ""},
+    {OP_CHECK, CHK_BOXROLE, 0, 0, 0, ""},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "permissions"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_PANECLOSED, 0, 0, 0, "Permissions"},
     // Liveness: queued behind another model at a router of one, then a
     // limit's fallback counting down to its retry
     {OP_NEWSESSION, 0, 0, 0, 0, "lead"},
@@ -34172,6 +34209,15 @@ static b32 drivecheck(Gui *g, i32 chk)
         Str    want = g->ops[g->drivepc-1].text;
         return v->boxpick==want && p->s==g->sess && p->picks && p->box==want &&
                (!(want=="off") || p->sbmode=="off");
+    }
+    case CHK_BOXROLE: {
+        Perms *p    = &g->perms;
+        b32    role = g->ops[g->drivepc-1].dx > 0;
+        iz     n    = 0;
+        for (iz i = 0; i < v->msgs.len; i++) {
+            n += v->msgs[i].role==VIEW_MARK && startswith(v->msgs[i].label, "Sandbox");
+        }
+        return p->s==g->sess && p->boxrole==role && p->netpick=="full" && n==(role ? 0 : 1);
     }
     case CHK_DESKALWAYSBTN: {
         ViewMsg *m = lastmsg(g, VIEW_ASK);

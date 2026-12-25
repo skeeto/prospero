@@ -520,7 +520,8 @@ struct TaskRun {
 // its revival.
 // What the user picked in the Permissions pane of how a session's
 // commands run, in place of what the configuration and the session's
-// shell say (boxpick, netpick).
+// shell say (boxpick, netpick), or what its role did as it began
+// (rolepicks), which counts as picked.
 enum : i32 {
     BOX_DEFAULT,  // not picked
     BOX_ON,
@@ -528,10 +529,12 @@ enum : i32 {
 };
 
 struct SbPick {
-    i32 box;  // BOX_*
-    i32 net;  // 1 + SBNET_*, 0 if not picked
-    i32 far;  // 1 + SBNET_*, not picked: what the session on another host
-              // that this one works for allows (farnet), 0 if none said
+    i32 box;      // BOX_*
+    i32 net;      // 1 + SBNET_*, 0 if not picked
+    b32 boxrole;  // each by its role, and not changed since
+    b32 netrole;
+    i32 far;      // 1 + SBNET_*, not picked: what the session on another host
+                  // that this one works for allows (farnet), 0 if none said
 };
 
 static Str const boxnames[] = {"", "on", "off"};
@@ -1012,7 +1015,8 @@ struct Session {
     b32          shellset;   // a shell record replayed (loadsession), or
                              // made since (cmdshell)
     b32          shelluser;  // the user switched it, untold
-    SbPick       pick;       // its sandbox, picked in the Permissions pane
+    SbPick       pick;       // its sandbox, picked in the Permissions pane, or by
+                             // its role as it began
     Str          shnote;     // what the call's result says of it
     Guard        guard;
     EventLog     log;
@@ -8518,19 +8522,50 @@ static i32 farnet(Engine *e, Session *s)
     return r;
 }
 
+// Who says how a session's commands run where it is not the configuration.
+enum : i32 {
+    SAYS_PANE = 1,  // the user, in the Permissions pane
+    SAYS_ROLE = 2,  // the session's role, as it began (rolepicks)
+    SAYS_UP   = 4,  // for a session that this one works for
+    SAYS_FAR  = 8,  // the session on another host that it works for (farnet)
+};
+
+// The same after what they say, in a text about session s.
+static void printsays(Buf *b, Session *s, i32 by)
+{
+    if (by & SAYS_FAR) {
+        print(b, " for the session on another host that this one works for");
+        return;
+    }
+    print(b, by&SAYS_ROLE ? Str(" from the role") : Str(" in the Permissions pane"));
+    if (by & SAYS_UP) {
+        print(b, " of a session this one works for");
+    } else if (by & SAYS_ROLE) {
+        putbyte(b, ' ');
+        print(b, s->role);
+    }
+}
+
 // The sandbox picked for session s's commands (BOX_*): its own pick, else
 // the nearest ancestor's. A subagent's is never off where its parent's
 // commands run sandboxed, whichever came first, nor where its parent is
 // on another host and limits its network, which only the sandbox can hold
-// it to. conf is the mode without it (sandboxconf).
-static i32 boxpick(Engine *e, Session *s, i32 conf)
+// it to. conf is the mode without it (sandboxconf). by gets whose it is
+// (SAYS_*), 0 if none is picked.
+static i32 boxpick(Engine *e, Session *s, i32 conf, i32 *by = 0)
 {
     b32 far = farnet(e, s) != SBNET_FULL;
     i32 r   = far ? BOX_ON : BOX_DEFAULT;
     b32 out = !far;  // the parent's run unsandboxed
+    if (by) {
+        *by = far ? SAYS_FAR : 0;
+    }
     for (iz i = s ? s->ups.len-1 : -2; i >= -1; i--) {
         UpLevel l    = uplevel(e, s, i);
         i32     pick = l.pick.box==BOX_OFF && !out ? (i32)BOX_DEFAULT : l.pick.box;
+        if (pick && by) {
+            *by = (l.pick.boxrole ? SAYS_ROLE : SAYS_PANE) | (i<0 ? 0 : SAYS_UP);
+        }
         r   = pick ? pick : r;
         out = r==BOX_OFF ||
               (r==BOX_DEFAULT && (conf==SBMODE_OFF || shellsaysoff(e, l.sh)));
@@ -8586,9 +8621,7 @@ struct NetSays {
     i32      net;
     b32      gone;  // its section is no longer there (NetHold)
     Str      lost;  // or an ancestor, by its id, whose log cannot be read
-    i32      pick;  // or picked in the Permissions pane, for s 1, or for an
-                    // ancestor 2, or as a session on another host has it,
-                    // 3 (farnet)
+    i32      by;    // or whoever it is that does (SAYS_*), 0 for the shell
 };
 
 // All that do, each for what those before it do not deny.
@@ -8642,12 +8675,19 @@ static void shellholds(Arena *perm, Shell *sh, Slice<NetHold> from)
     }
 }
 
+// The network picked for a session, as SbPick.net has it, 0 if none is,
+// and by whom (SAYS_*).
+struct NetPick {
+    i32 net;
+    i32 by;
+};
+
 // Add to w what limits shell sh of itself: for each whose setting holds
 // it, that of its section as the configuration is now, else pick, what
 // is picked for the session (netpick), else [sandbox] network. A
 // section that limited it and is gone since, or renamed, holds it as it
 // last was, until the user switches the shell.
-static void shellnets1(Engine *e, Session *s, Shell *sh, i32 pick, NetWhy *w)
+static void shellnets1(Engine *e, Session *s, Shell *sh, NetPick pick, NetWhy *w)
 {
     NetHold        own   = {sh->name, 0, 0};
     Slice<NetHold> holds = {&own, 1, 1};
@@ -8657,8 +8697,8 @@ static void shellnets1(Engine *e, Session *s, Shell *sh, i32 pick, NetWhy *w)
     for (iz i = 0; i < holds.len; i++) {
         NetHold *h   = &holds[i];
         Str      set = shellownnet(e, h->name);
-        i32      net = set.len ? sbnetof(set) : pick ? pick-1 : sandboxnet(e, s, 0, 0);
-        netsays(w, {s, h->name, net, 0, {}, !pick || set.len ? 0 : s->pick.net ? 1 : 2});
+        i32      net = set.len ? sbnetof(set) : pick.net ? pick.net-1 : sandboxnet(e, s, 0, 0);
+        netsays(w, {s, h->name, net, 0, {}, set.len ? 0 : pick.by});
         if (h->name.len && cfgownsection(e->cfg, "shell", h->name)) {
             h->was = sbnetof(set);
         } else {
@@ -8678,21 +8718,20 @@ static b32 shellsaysnet(Engine *e, Shell *sh)
     return r;
 }
 
-// The network picked for the commands of s->ups[i], or s's at -1, as
-// SbPick.net has it: its own pick, else the nearest ancestor's, unless
-// the user switched it, or one between, to a shell with a setting of its
-// own.
-static i32 netpick(Engine *e, Session *s, iz i)
+// The network picked for the commands of s->ups[i], or s's at -1: its own
+// pick, else the nearest ancestor's, unless the user switched it, or one
+// between, to a shell with a setting of its own.
+static NetPick netpick(Engine *e, Session *s, iz i)
 {
     for (; s && i < s->ups.len; i++) {
         UpLevel l = uplevel(e, s, i);
         if (l.pick.net) {
-            return l.pick.net;
+            return {l.pick.net, (l.pick.netrole ? SAYS_ROLE : SAYS_PANE) | (i<0 ? 0 : SAYS_UP)};
         } else if (l.set && shellsaysnet(e, l.sh)) {
-            return 0;
+            return {};
         }
     }
-    return 0;
+    return {};
 }
 
 // What limits s->ups[i], or s at -1: what was picked for it, else its
@@ -8701,11 +8740,11 @@ static i32 netpick(Engine *e, Session *s, iz i)
 static void levelnets(Engine *e, Session *s, iz i, NetWhy *w)
 {
     UpLevel l    = uplevel(e, s, i);
-    i32     pick = netpick(e, s, i);
+    NetPick pick = netpick(e, s, i);
     NetWhy  none = {};
-    shellnets1(e, l.s, l.sh, pick, pick ? &none : w);
-    if (pick) {
-        netsays(w, {l.s, {}, pick-1, 0, {}, i<0 && l.pick.net ? 1 : 2});
+    shellnets1(e, l.s, l.sh, pick, pick.net ? &none : w);
+    if (pick.net) {
+        netsays(w, {l.s, {}, pick.net-1, 0, {}, pick.by});
     }
 }
 
@@ -8714,11 +8753,11 @@ static void levelnets(Engine *e, Session *s, iz i, NetWhy *w)
 // every shell.
 static i32 shellnetown(Engine *e, Session *s, Shell *sh)
 {
-    NetWhy w    = {};
-    i32    far  = farnet(e, s);
-    i32    pick = netpick(e, s, -1);
-    if (pick && ownshell(s, sh)) {
-        return (pick-1) | far;
+    NetWhy  w    = {};
+    i32     far  = farnet(e, s);
+    NetPick pick = netpick(e, s, -1);
+    if (pick.net && ownshell(s, sh)) {
+        return (pick.net-1) | far;
     }
     shellnets1(e, s, sh, pick, &w);
     return w.net | far;
@@ -8734,9 +8773,9 @@ static i32 shellnetown(Engine *e, Session *s, Shell *sh)
 // has more than the user allows the agent.
 static NetWhy shellnets(Engine *e, Session *s, Shell *sh)
 {
-    NetWhy w    = {};
-    i32    pick = netpick(e, s, -1);
-    if (!pick || !ownshell(s, sh)) {
+    NetWhy  w    = {};
+    NetPick pick = netpick(e, s, -1);
+    if (!pick.net || !ownshell(s, sh)) {
         shellnets1(e, s, sh, pick, &w);
     }
     if (s) {
@@ -8750,7 +8789,7 @@ static NetWhy shellnets(Engine *e, Session *s, Shell *sh)
             netsays(&w, {s, {}, shellanynet(e, s, s->perm), 0, u->sid, 0});
         }
     }
-    netsays(&w, {s, {}, farnet(e, s), 0, {}, 3});
+    netsays(&w, {s, {}, farnet(e, s), 0, {}, SAYS_FAR});
     return w;
 }
 
@@ -8773,14 +8812,10 @@ static Str shellnetsay(Engine *e, Session *s, Arena *a, Shell *sh)
             print(&b, x->lost);
             print(&b, " (which this one works for, and whose log cannot be read to "
                       "see its shell)");
-        } else if (x->pick) {
+        } else if (x->by) {
             print(&b, "network = ");
             print(&b, sbnetnames[x->net]);
-            print(&b, x->pick==1 ? Str(" in the Permissions pane") :
-                      x->pick==2 ? Str(" in the Permissions pane of a session this one "
-                                       "works for")
-                                 : Str(" for the session on another host that this one "
-                                       "works for"));
+            printsays(&b, s, x->by);
         } else if (x->gone || shellownnet(e, x->name).len) {
             print(&b, "[shell ");
             print(&b, x->name);
@@ -8808,9 +8843,14 @@ static Str shellunheld(Engine *e, Session *s, Arena *a, Shell *sh)
     if (shellnet(e, s, sh) == SBNET_FULL) {
         return {};
     } else if (sandboxmode(e, s) == SBMODE_OFF) {
-        return boxpick(e, s, sandboxconf(e, s))==BOX_OFF
-             ? Str("the Permissions pane turns it off for this session")
-             : Str("[sandbox] mode = off runs commands without it");
+        i32 by = 0;
+        if (boxpick(e, s, sandboxconf(e, s), &by) != BOX_OFF) {
+            return "[sandbox] mode = off runs commands without it";
+        }
+        return !(by & SAYS_ROLE) ? Str("the Permissions pane turns it off for this session") :
+               by & SAYS_UP ? Str("the role of a session this one works for turns it off")
+                            : concat(a, concat(a, "the role ", s->role),
+                                     " turns it off for this session");
     }
     Str why = shellnobox(e, s, a, sh);
     if (why.len) {
@@ -9078,10 +9118,19 @@ static ToolEnv sandboxenv(Session *s)
     return te;
 }
 
+// Which of what is picked its role did, as putpicks has it: "sandbox",
+// "network", or both.
+static Str rolepicked(SbPick p)
+{
+    return !p.netrole ? (p.boxrole ? Str("sandbox") : Str{})
+                      : p.boxrole ? Str("sandbox network") : Str("network");
+}
+
 // What is picked for a session in the Permissions pane, all of it, in its
 // log: in a sandbox record as it is picked, and in a shell record, as a
-// shell may take its place (cmdshell). With it, as parent, the network
-// that a session on another host allows it.
+// shell may take its place (cmdshell). With it, as role, which of it its
+// role did as it began, and as parent, the network that a session on
+// another host allows it.
 static void putpicks(JsonOut *w, SbPick p)
 {
     putkey(w, "picked");
@@ -9092,6 +9141,9 @@ static void putpicks(JsonOut *w, SbPick p)
     if (p.net) {
         putstrkey(w, "network", sbnetnames[p.net-1]);
     }
+    if (p.boxrole || p.netrole) {
+        putstrkey(w, "role", rolepicked(p));
+    }
     if (p.far) {
         putstrkey(w, "parent", sbnetnames[p.far-1]);
     }
@@ -9099,7 +9151,8 @@ static void putpicks(JsonOut *w, SbPick p)
 }
 
 // Log what s->pick has now, as it changed: by "user" in the Permissions
-// pane, or by "parent", a session on another host.
+// pane, by "role" as it begins in one that picks, or by "parent", a
+// session on another host.
 static void logpicks(Session *s, Arena scratch, Str by)
 {
     Buf   b(&scratch, 256);
@@ -9115,12 +9168,15 @@ static void getpicks(SbPick *p, Json *j)
 {
     Json *x = jsonget(j, "picked");
     if (x->type == JSON_OBJECT) {
-        Str box = jsonstr(jsonget(x, "sandbox"));
-        Str net = jsonstr(jsonget(x, "network"));
-        Str far = jsonstr(jsonget(x, "parent"));
-        p->box = !box.len ? BOX_DEFAULT : box=="off" ? BOX_OFF : BOX_ON;
-        p->net = net.len ? 1 + sbnetof(net) : 0;
-        p->far = far.len ? 1 + sbnetof(far) : 0;
+        Str box  = jsonstr(jsonget(x, "sandbox"));
+        Str net  = jsonstr(jsonget(x, "network"));
+        Str role = jsonstr(jsonget(x, "role"));
+        Str far  = jsonstr(jsonget(x, "parent"));
+        p->box     = !box.len ? BOX_DEFAULT : box=="off" ? BOX_OFF : BOX_ON;
+        p->net     = net.len ? 1 + sbnetof(net) : 0;
+        p->boxrole = p->box && cfghasword(role, "sandbox");
+        p->netrole = p->net && cfghasword(role, "network");
+        p->far     = far.len ? 1 + sbnetof(far) : 0;
     }
 }
 
@@ -27621,6 +27677,10 @@ struct Role {
     Str mcp;       // the tools it names, null if none: MCP tools by name
     Str edits;     // a tools list editing no list, which for a subagent
                    // edits its parent's filter, as no list inherits it
+    i32 box;       // how commands run as its sessions begin (rolepicks):
+    i32 net;       // as SbPick has them, 0 where it does not say
+    b32 netadd;    // an included file limits their network: no less than
+                   // it is without the role
     b32 chat;      // its sessions are chats with the user, never subagents
     b32 ok;
 };
@@ -27654,10 +27714,37 @@ static Role findrole(Engine *e, Arena *a, Str name)
     r.deny     = tooldeny(tools);
     r.mcp      = own.data || base.data ? tools : Str{};
     r.edits    = own.data && !base.data && tools.data!=own.data ? own : Str{};
+    Str box    = trim(cfgown(c, "role", name, "sandbox"));
+    Str net    = trim(cfgown(c, "role", name, "network"));
+    r.box      = !box.len ? BOX_DEFAULT : cfgbool(box) ? BOX_ON : BOX_OFF;
+    r.net      = net.len ? 1 + sbnetof(net) : 0;
+    r.netadd   = net.len && inilookup(c->ini, "role", name, "network")->file!=c->user;
     r.persona  = cleantitle(a, cfgget(c, "role", name, "name", 0), PERSONA_MAX);
     r.chat     = b<0 && trim(cfgget(c, "role", name, "kind", 0))=="chat";
     r.ok       = 1;
     return r;
+}
+
+// How commands run in a session that begins in role r, as if the user had
+// picked it in the Permissions pane: it can be changed there, and what the
+// configuration says of the role since counts no more. A limited network
+// brings the sandbox, which alone holds them to it, unless the role says
+// otherwise. What would not count is left out, as it would mislead in the
+// pane: off where conf, the mode without it (sandboxconf), is required,
+// and for a subagent's role (sub), which only takes away, whatever would
+// let it have more than its parent. Its network adds to what is denied
+// without it, had (SBNET_*), and so does an included file's (netadd).
+static SbPick rolepicks(Role r, i32 conf, i32 had, b32 sub)
+{
+    SbPick p = {};
+    b32 on    = sub || conf==SBMODE_REQUIRED;
+    p.box     = on && r.box==BOX_OFF ? (i32)BOX_DEFAULT : r.box;
+    p.net     = !r.net || (sub && r.net==1+SBNET_FULL) ? 0 :
+                sub || r.netadd ? 1 + ((r.net-1) | had) : r.net;
+    p.box     = !p.box && p.net>1+SBNET_FULL ? (i32)BOX_ON : p.box;
+    p.boxrole = p.box != BOX_DEFAULT;
+    p.netrole = p.net != 0;
+    return p;
 }
 
 // A role's instructions, in perm: its prompt, then its prompt_file's
@@ -27734,11 +27821,12 @@ static void putroleplug(Config *c, JsonOut *w, Role r, CfgPlug *p)
 
 // The roles, for config.get's reply, which the GUI offers for a new
 // session: roles [{name, description, tools: [...], commands: [...],
-// plugins: [{name, has: [...], lacks: [...]}]}], the tools a session in
-// it would have (but the desktop's offer and the skills'), the user's
-// own commands it may have, and each plugin's tools that it has and
-// lacks. Its names go in the output's own arena, not a copy of it,
-// which the output would grow over.
+// plugins: [{name, has: [...], lacks: [...]}], sandbox?, network?}], the
+// tools a session in it would have (but the desktop's offer and the
+// skills'), the user's own commands it may have, each plugin's tools that
+// it has and lacks, and how its commands begin, as the picks of a session
+// are named, where the role says. Its names go in the output's own arena,
+// not a copy of it, which the output would grow over.
 static void putroles(Engine *e, JsonOut *w)
 {
     Slice<Str>  names = rolenames(e, w->b->a, 0);
@@ -27776,13 +27864,21 @@ static void putroles(Engine *e, JsonOut *w)
             putroleplug(e->cfg, w, r, &e->cfg->plugs[k]);
         }
         putend(w);
+        if (r.box) {
+            putstrkey(w, "sandbox", boxnames[r.box]);
+        }
+        if (r.net) {
+            putstrkey(w, "network", sbnetnames[r.net-1]);
+        }
         putend(w);
     }
     putend(w);
 }
 
 // The roles a task may give, for the task tool's description and its
-// enum: their tools, the user's commands and plugins' tools among them.
+// enum: their tools, the user's commands and plugins' tools among them,
+// and what its shell commands have of the network, where the role limits
+// that.
 static void taskroles(Engine *e, Arena *perm, Arena scratch, ToolEnv *te)
 {
     Slice<Str> names = rolenames(e, &scratch, 1);
@@ -27805,8 +27901,14 @@ static void taskroles(Engine *e, Arena *perm, Arena scratch, ToolEnv *te)
         for (iz k = 0; k < cmds.len; k++) {
             every &= cmdallowed(r.mcp, cmds[k]) || cfgnamed(e->cfg, scratch, cmds[k]);
         }
+        Str end = ")";
+        if (r.net>1+SBNET_FULL && !(r.deny>>TOOL_SHELL & 1)) {
+            end = concat(&scratch, "; its shell commands have ", sbnetleft(r.net-1));
+            end = concat(&scratch, end, ")");
+        }
         if (every && !(r.deny & ~(TOOL_OFFMASK|TOOL_PLANMASK|TOOL_ASKMASK))) {
-            print(&text, " (every tool)");
+            print(&text, " (every tool");
+            print(&text, end);
             continue;
         }
         print(&text, " (tools:");
@@ -27825,7 +27927,8 @@ static void taskroles(Engine *e, Arena *perm, Arena scratch, ToolEnv *te)
                 any = 1;
             }
         }
-        print(&text, any ? Str(")") : Str(" none)"));
+        print(&text, any ? Str{} : Str(" none"));
+        print(&text, end);
     }
     te->roles = clone(perm, finish(&text));
 
@@ -28056,6 +28159,8 @@ static Session *newchild(Session *p, Arena scratch, iz k, Args *args, Str *err,
     s->tempask    = p->tempask;
     s->nofolder   = p->nofolder;  // in the parent's folder
     s->shellfrom  = shellclone(&s->perm, p->te.shell);  // in the parent's, as now
+    // Its parent's limits add to its own (shellnets)
+    s->pick       = rolepicks(r, sandboxconf(e, p), SBNET_FULL, 1);
     Str why = opensession(s, scratch);
     if (why.data) {
         dropsession(e, s);
@@ -28064,6 +28169,9 @@ static Session *newchild(Session *p, Arena scratch, iz k, Args *args, Str *err,
     }
     sessionready(s, scratch);
     logsession(s, scratch);
+    if (s->pick.box || s->pick.net) {
+        logpicks(s, scratch, "role");
+    }
     // The parent's effort, where it is the parent's model
     s->effort = s->model==p->model && s->ep.url==p->ep.url ? p->effort : 0;
     effortsync(s, scratch, 0);
@@ -30148,6 +30256,8 @@ static Str groupwhy(Str name, Str bad)
 // Bypass mode if task.bypass says so (a container of its own with no
 // network, hostlink.cpp) and its parent does not plan, and its commands
 // with no more of the network than task.network, its parent's (farnet).
+// How a role has commands run counts as picked for the session as it
+// begins (rolepicks).
 // With worktree {name?}, it works in a worktree of its own (wtnew), and
 // with side_of SID as well, it is a worktree session started from that
 // session, under which a sidebar shows it: fresh, with none of its
@@ -30335,7 +30445,6 @@ static void cmdnew(Engine *e, Arena scratch, i64 id, Json *j)
         s->rvia     = clone(&s->perm, task.via);
         s->rdistro  = clone(&s->perm, task.distro);
         s->rrelay   = clone(&s->perm, task.relay);
-        s->pick.far = task.net ? 1 + task.net : 0;
         s->intask   = 1;
         s->tbegan   = os_time(e->os);
         s->hop      = task.hop;
@@ -30351,6 +30460,13 @@ static void cmdnew(Engine *e, Arena scratch, i64 id, Json *j)
     s->mcpfilter  = tools.data ? clone(&s->perm, tools) :
                     role.mcp.data ? clone(&s->perm, role.mcp) : Str{};
     s->te.deny   |= lazydeny(e, s->mcpfilter);
+    i32 had = SBNET_FULL;
+    if (role.net && (role.netadd || task.ok)) {
+        Arena tmp = carve(&scratch, 1<<20);
+        had = defaultshell(e, &scratch, tmp, s->te.windows, 0).net;
+    }
+    s->pick       = rolepicks(role, sandboxconf(e, 0), had, task.ok);
+    s->pick.far   = task.net ? 1 + task.net : 0;
     s->stepmax    = steps>0 ? steps : 0;
     s->projinstr  = instr == "project";
     s->loadskills = skillsload(e->cfg, &s->perm, scratch, role.skills, s->projinstr);
@@ -30400,8 +30516,8 @@ static void cmdnew(Engine *e, Arena scratch, i64 id, Json *j)
     s->scratch = newscratch(e, &s->perm, scratch, s->sid);
     sessionready(s, scratch);
     logsession(s, scratch);
-    if (s->pick.far) {
-        logpicks(s, scratch, "parent");
+    if (s->pick.box || s->pick.net || s->pick.far) {
+        logpicks(s, scratch, s->pick.box||s->pick.net ? Str("role") : Str("parent"));
     }
     // None picked: the model's default applies, its [model] effort, else
     // the top-level effort where its wire takes it (effortdefault)
@@ -33311,21 +33427,24 @@ static void cmdeffort(Engine *e, Arena scratch, i64 id, Json *j)
 
 // The user switched the session to a shell: what its section says of the
 // sandbox and the network takes the place of what was picked for them in
-// the Permissions pane, as the user's latest word, and so does the sandbox
-// where it is to limit the network. Of what it does not say, the pick stays.
+// the Permissions pane, or by the session's role, as the user's latest
+// word, and so does the sandbox where it is to limit the network. Of what
+// it does not say, the pick stays.
 static void shellpicks(Session *s)
 {
     Config *c    = s->e->cfg;
     Str     name = s->te.shell.name;
     Str     net  = shellownnet(s->e, name);
     if (net.len) {
-        s->pick.net = 0;
+        s->pick.net     = 0;
+        s->pick.netrole = 0;
     }
     if (name.len && cfgownsection(c, "shell", name)) {
         IniEntry *x = cfgfind(c, "shell", name, "sandbox").e;
         if ((x && trim(x->value).len) ||
                 (s->pick.box==BOX_OFF && sbnetof(net)!=SBNET_FULL)) {
-            s->pick.box = BOX_DEFAULT;
+            s->pick.box     = BOX_DEFAULT;
+            s->pick.boxrole = 0;
         }
     }
 }
@@ -33628,11 +33747,12 @@ static Str pickwhy(Session *s, Arena *a, SbPick p, b32 box)
     return why;
 }
 
-// picks {sandbox, network, default, refused}, for the pane: what is
-// picked for the session, empty where nothing is; what its commands get
-// where nothing is, and by what; and of what may be picked, what may not
-// and why. With mode off nothing asks for the system's sandbox, so
-// whether there is one is then left for on to find out.
+// picks {sandbox, network, role?, default, refused}, for the pane: what is
+// picked for the session, empty where nothing is, and which of it by its
+// role (rolepicked); what its commands get where nothing is, and by what;
+// and of what may be picked, what may not and why. With mode off nothing
+// asks for the system's sandbox, so whether there is one is then left for
+// on to find out.
 static void putgrantpicks(Session *s, Arena tmp, JsonOut *w)
 {
     Engine *e   = s->e;
@@ -33642,6 +33762,9 @@ static void putgrantpicks(Session *s, Arena tmp, JsonOut *w)
     putobject(w);
     putstrkey(w, "sandbox", boxnames[was.box]);
     putstrkey(w, "network", was.net ? sbnetnames[was.net-1] : Str{});
+    if (was.boxrole || was.netrole) {
+        putstrkey(w, "role", rolepicked(was));
+    }
 
     putkey(w, "default");
     putobject(w);
@@ -33721,6 +33844,7 @@ static void cmdgrantpick(Engine *e, Session *s, Arena scratch, i64 id, Json *j)
         return;
     }
     (box ? p.box : p.net) = n;
+    (box ? p.boxrole : p.netrole) = 0;  // the user's now
     Str why = n ? pickwhy(s, &scratch, p, box) : Str{};
     if (why.len) {
         Str err = concat(&scratch, box ? Str("sandbox = ") : Str("network = "), v);

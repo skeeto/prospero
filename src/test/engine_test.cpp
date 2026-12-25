@@ -76,6 +76,106 @@ static void testroles(Test *t)
            "\"enum\":[\"explore\",\"general\",\"reader\",\"open\"]");
 }
 
+// What is picked for a session as it begins in a role (rolepicks): the
+// sandbox, the network and which of them the role picked.
+static Str pickedby(Arena *a, Engine *e, Str role, i32 conf, i32 had, b32 sub)
+{
+    SbPick p = rolepicks(findrole(e, a, role), conf, had, sub);
+    Buf    b(a, 64);
+    print(&b, boxnames[p.box]);
+    print(&b, "/");
+    print(&b, p.net ? sbnetnames[p.net-1] : Str{});
+    print(&b, "/");
+    print(&b, rolepicked(p));
+    return finish(&b);
+}
+
+// A role's sandbox and network: what a session in it begins with, what of
+// it counts for a subagent, under mode = required and from an included
+// file, and what the task tool and a new session's dialog say of it.
+static void testrolepicks(Test *t)
+{
+    Arena  a = t->perm;
+    CfgEnv v = newcfgenv(&a);
+    os_write(v.os, a, "/r/team.ini",
+             "[role theirs]\ndescription = Theirs\nnetwork = localhost\n"
+             "[role wide]\ndescription = Wide\nsandbox = no\nnetwork = full\n");
+    os_write(v.os, a, "/r/h.ini",
+             "include = team.ini\n"
+             "[role offline]\ndescription = Offline\nnetwork = none\n"
+             "[role open]\ndescription = Open\nsandbox = no\nnetwork = full\n"
+             "[role boxed]\ndescription = Boxed\nsandbox = yes\n"
+             "[role bare]\ndescription = Bare\nsandbox = no\nnetwork = external\n"
+             "[role typo]\ndescription = Typo\nnetwork = nonne\n"
+             "[role reader]\ndescription = Reads\ntools = read\nnetwork = none\n");
+    Engine *e = alloc<Engine>(&a);
+    e->os  = v.os;
+    e->cfg = newconfig(v.os, &a, v.scratch, "/r/h.ini", 0);
+    e->ini = e->cfg->ini;
+
+    static struct { Str role; i32 conf, had; b32 sub; Str want; } cases[] = {
+        {"general", SBMODE_AUTO,     SBNET_NONE,     0, "//"},
+        {"offline", SBMODE_AUTO,     SBNET_FULL,     0, "on/none/sandbox network"},
+        {"offline", SBMODE_OFF,      SBNET_FULL,     1, "on/none/sandbox network"},
+        {"open",    SBMODE_AUTO,     SBNET_NONE,     0, "off/full/sandbox network"},
+        {"open",    SBMODE_REQUIRED, SBNET_NONE,     0, "/full/network"},
+        {"open",    SBMODE_AUTO,     SBNET_FULL,     1, "//"},
+        {"boxed",   SBMODE_OFF,      SBNET_FULL,     0, "on//sandbox"},
+        {"boxed",   SBMODE_OFF,      SBNET_FULL,     1, "on//sandbox"},
+        {"bare",    SBMODE_AUTO,     SBNET_FULL,     0, "off/external/sandbox network"},
+        {"bare",    SBMODE_AUTO,     SBNET_FULL,     1, "on/external/sandbox network"},
+        {"typo",    SBMODE_AUTO,     SBNET_FULL,     0, "on/none/sandbox network"},
+        // The user's own role has its word, others' only add to a limit
+        {"offline", SBMODE_AUTO,     SBNET_EXTERNAL, 0, "on/none/sandbox network"},
+        {"theirs",  SBMODE_AUTO,     SBNET_FULL,     0, "on/localhost/sandbox network"},
+        {"theirs",  SBMODE_AUTO,     SBNET_EXTERNAL, 0, "on/none/sandbox network"},
+        {"bare",    SBMODE_AUTO,     SBNET_LOCALHOST, 0, "off/external/sandbox network"},
+        {"bare",    SBMODE_AUTO,     SBNET_LOCALHOST, 1, "on/none/sandbox network"},
+        {"wide",    SBMODE_AUTO,     SBNET_NONE,     0, "//"},
+    };
+    for (iz i = 0; i < countof(cases); i++) {
+        Buf n(&a, 64);
+        print(&n, "role picks ");
+        print(&n, cases[i].role);
+        print(&n, " ");
+        print(&n, (i64)i);
+        expect(t, finish(&n), pickedby(&a, e, cases[i].role, cases[i].conf, cases[i].had,
+                                       cases[i].sub), cases[i].want);
+    }
+
+    ToolEnv te = {};
+    taskroles(e, &a, v.scratch, &te);
+    expect(t, "task roles' network", cuthead(te.roles, find(te.roles, "\n- offline")),
+           "\n- offline: Offline (every tool; its shell commands have no network)\n"
+           "- open: Open (every tool)\n- boxed: Boxed (every tool)\n"
+           "- bare: Bare (every tool; its shell commands have no servers on this computer "
+           "(localhost), only those beyond it)\n"
+           "- typo: Typo (every tool; its shell commands have no network)\n"
+           "- reader: Reads (tools: read)\n"
+           "- theirs: Theirs (every tool; its shell commands have only servers on this "
+           "computer (localhost), nothing beyond it)\n"
+           "- wide: Wide (every tool)");
+
+    Buf     b(&a, 1024);
+    JsonOut w = {&b};
+    putobject(&w);
+    putroles(e, &w);
+    putend(&w);
+    JsonDoc d = jsonparse(&a, finish(&b));
+    Buf     got(&a, 512);
+    for (Json *r = jsonget(d.root, "roles")->child; r; r = r->next) {
+        print(&got, jsonstr(jsonget(r, "name")));
+        print(&got, "=");
+        print(&got, jsonstr(jsonget(r, "sandbox")));
+        print(&got, "/");
+        print(&got, jsonstr(jsonget(r, "network")));
+        print(&got, " ");
+    }
+    expect(t, "roles' sandbox", finish(&got),
+           "explore=/ general=/ offline=/none open=off/full boxed=on/ bare=off/external "
+           "typo=/none reader=/none theirs=/localhost wide=/ ");
+}
+
 // Roles and the user's own commands: a role naming one has it, -NAME
 // takes it away again from *, a role with no tools has every one, and
 // explore none; "(every tool)" only where every command comes too. An

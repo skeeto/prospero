@@ -529,6 +529,7 @@ sc_sandbox_cache = sc_say
 sc_sandbox_modes = sc_say
 sc_sandbox_default = sc_say
 sc_sandbox_shell_open = sc_sandbox_pick = sc_sandbox_pick_network = sc_say
+sc_sandbox_role = sc_say
 sc_sandbox_network = sc_say
 sc_sandbox_network_localhost = sc_say
 sc_sandbox_network_external = sc_say
@@ -2932,6 +2933,7 @@ sc_sandbox_network_lost = sc_sandbox_network_lost_b = sc_bypass
 sc_sandbox_network_adds = sc_sandbox_network_adds_b = sc_bypass
 sc_sandbox_network_seen = sc_sandbox_network_seen_b = sc_bypass
 sc_sandbox_pick_sub = sc_sandbox_pick_sub_b = sc_bypass
+sc_sandbox_role_sub = sc_bypass
 
 
 # ask_user: "Ask me." asks three questions, a single-select one whose

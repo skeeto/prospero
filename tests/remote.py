@@ -2461,6 +2461,8 @@ for _name in ("far_old", "far_never", "far_wsl", "far_wsl_boot", "far_exec", "re
     fake_provider.SCENARIOS[_name + "_b"] = sc_far_task_b
 fake_provider.SCENARIOS["far_network"] = F.sc_bypass  # the calls a prompt names (do)
 fake_provider.SCENARIOS["far_network_b"] = F.sc_bypass
+fake_provider.SCENARIOS["far_network_role"] = F.sc_bypass
+fake_provider.SCENARIOS["far_network_role_b"] = F.sc_bypass
 for _name in ("far_network_live", "far_network_old"):
     fake_provider.SCENARIOS[_name] = F.sc_bypass
     fake_provider.SCENARIOS[_name + "_b"] = sc_relay_far_plugin_b  # FARPLUG's calls
@@ -2822,6 +2824,61 @@ def far_network(t):
         own = y.call("new", cwd=t.work, model=f.model, endpoint="fake")["sid"]
         r = y.call("task.network", sid=own, network="none")
         t.check(not r.get("ok") and "not the subagent" in r.get("err", ""), f"no subagent: {r}")
+    finally:
+        if y.stream:
+            y.stream.disconnect()
+        f.quit()
+        srv.close()
+
+
+@scenario
+def far_network_role(t):
+    """A subagent on another host in one of that host's roles: what the
+    role takes from the network adds to that host's configuration and to
+    what its parent has, and a role that would have commands out of the
+    sandbox, or with all of the network, gives them neither."""
+    if os.name == "nt":
+        return "skip"
+    t.write_config(t.args.url, "[sandbox]\nmode = auto\nnetwork = external\n"
+                               "[role lean]\nnetwork = localhost\n"
+                               "[role open]\nsandbox = no\nnetwork = full\n")
+    srv, con = loopserver()
+    f = Far(t, "far_network_role")
+    y = Client(t)
+    try:
+        def run(role, net):
+            sid = f.x.call("new", cwd=t.work, model=f.model, endpoint="fake")["sid"]
+            if net:
+                r = f.x.call("grant", sid=sid, network=net)
+                t.check(r.get("ok") == 1, f"picked: {r}")
+            far = {"description": "Far", "host": "y", "cwd": t.work, "role": role,
+                   "model": F.second(f.model), "prompt": do(("shell", {"command": con}))}
+            f.x.send("prompt", sid=sid, text=do(("task", far)))
+            f.ends(sid)
+            kid = [k for k in f.ykids() if k["parent"] == sid][0]
+            t.check(kid.get("role") == role, f"in its role: {kid}")
+            got = farcalls(f, kid["sid"])
+            t.check(len(got) == 1, f"its call: {got}")
+            return kid["sid"], "loop-ok" in got[0], farpicks(f, kid["sid"])
+
+        both = {"sandbox": "on", "network": "none", "role": "sandbox network"}
+        lean, got, picks = run("lean", "")
+        t.check(not got and picks == [(both, "role")], f"with its configuration: {got} {picks}")
+        held, got, picks = run("lean", "localhost")
+        t.check(not got and picks == [(dict(both, parent="localhost"), "role")],
+                f"with its parent's too: {got} {picks}")
+        opened, got, picks = run("open", "")
+        t.check(not got and picks == [], f"nothing more: {got} {picks}")
+
+        y.attach()
+        y.call("hello")
+        by = {lean: ("none", "network = none from the role lean"),
+              opened: ("external", "[sandbox] network = external")}
+        for sid, want in by.items():
+            t.check(y.call("open", sid=sid).get("ok") == 1, "opened")
+            g = y.call("grants", sid=sid)
+            t.check((g.get("network"), g.get("netwhy")) == want and
+                    g["sandbox"].get("mode") == "auto", f"its pane: {g}")
     finally:
         if y.stream:
             y.stream.disconnect()

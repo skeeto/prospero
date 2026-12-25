@@ -123,6 +123,14 @@ static void testcfgschema(Test *t)
         {"role", "tools", "read, shell", CFG_OK, 0},
         {"role", "tools", "read fly", CFG_ODD, 0},
         {"role", "prompt", "anything # at all", CFG_OK, 0},
+        {"role", "sandbox", "no", CFG_OK, 0},
+        {"role", "sandbox", "Off", CFG_BAD, 1},
+        {"role", "sandbox", "yes", CFG_OK, 1},
+        {"role", "sandbox", "maybe", CFG_BAD, 0},
+        {"role", "network", "full", CFG_OK, 0},
+        {"role", "network", "full", CFG_BAD, 1},
+        {"role", "network", "external", CFG_OK, 1},
+        {"role", "network", "nonne", CFG_ODD, 1},
         {"guard", "roots", "/a; ~/b; ~; C:\\x; //srv/share", CFG_OK, 0},
         {"guard", "roots", "/a; b", CFG_ODD, 0},
         {"guard", "roots", ";;", CFG_OK, 0},
@@ -581,6 +589,11 @@ static void testcfgvalidate(Test *t)
         {"[role general]\nkind = chat\n", "",
          "/c/role.ini:2:8: warning: a built-in role does work for other sessions, so this "
          "is ignored: a chat needs a role of its own"},
+        {"role = open\n[role open]\nsandbox = no\nnetwork = full\n", "open", ""},
+        {"[role odd]\nnetwork = none\nsandbox = no\n", "",
+         "/c/role.ini:3:11: warning: only the sandbox holds commands to network = none, so "
+         "without it they are refused"},
+        {"[role explore]\nnetwork = none\nsandbox = yes\n", "", ""},
     };
     for (iz i = 0; i < countof(roles); i++) {
         os_write(v.os, a, "/c/role.ini", roles[i].ini);
@@ -589,6 +602,45 @@ static void testcfgvalidate(Test *t)
         expect(t, "role.diags", inidiags(&a, c->ini), roles[i].diags);
         cfgfree(c);
     }
+
+    // An included file's role only limits its commands, and it does not
+    // choose for the default one that the user's own file lets have more
+    static struct { Str team, own, want, picks, diags; } shared[] = {
+        {"role = open\n[role open]\nsandbox = no\nnetwork = full\n", "", "open", "/",
+         "/c/role-team.ini:3:11: error: [role] sandbox = no in an included file is ignored, "
+         "since a role there may only take from what commands have: set it in your own file\n"
+         "/c/role-team.ini:4:11: error: [role] network = full in an included file is ignored, "
+         "since a role there may only take from what commands have: set it in your own file"},
+        {"role = open\n[role open]\nsandbox = yes\nnetwork = none\n", "", "open", "yes/none", ""},
+        {"role = open\n", "[role open]\nsandbox = no\n", "", "no/",
+         "/c/role-team.ini:1:8: error: ignored in an included file, since your [role open] "
+         "lets commands have more, by its sandbox or network: set it in your own file"},
+        {"role = open\n", "[role open]\nnetwork = full\n", "", "/full",
+         "/c/role-team.ini:1:8: error: ignored in an included file, since your [role open] "
+         "lets commands have more, by its sandbox or network: set it in your own file"},
+        {"role = open\n", "[role open]\nsandbox = yes\nnetwork = external\n", "open",
+         "yes/external", ""},
+        {"[role open]\nsandbox = no\n", "[role open]\nnetwork = none\n", "", "/none",
+         "/c/role-team.ini:2:11: error: [role] sandbox = no in an included file is ignored, "
+         "since a role there may only take from what commands have: set it in your own file"},
+    };
+    for (iz i = 0; i < countof(shared); i++) {
+        Str own = concat(&a, "include = role-team.ini\n", shared[i].own);
+        os_write(v.os, a, "/c/role-team.ini", shared[i].team);
+        os_write(v.os, a, "/c/role-own.ini", own);
+        c = newconfig(v.os, &a, v.scratch, "/c/role-own.ini", 0);
+        expect(t, "role.shared default", cfgdefaultrole(c), shared[i].want);
+        expect(t, "role.shared picks",
+               concat(&a, concat(&a, cfgown(c, "role", "open", "sandbox"), "/"),
+                      cfgown(c, "role", "open", "network")), shared[i].picks);
+        expect(t, "role.shared diags", inidiags(&a, c->ini), shared[i].diags);
+        cfgfree(c);
+    }
+    os_write(v.os, a, "/c/role-own.ini", "include = role-team.ini\nrole = open\n"
+                                         "[role open]\nsandbox = no\n");
+    c = newconfig(v.os, &a, v.scratch, "/c/role-own.ini", 0);
+    expect(t, "role.shared own", cfgdefaultrole(c), "open");
+    cfgfree(c);
 
     addenv(v.os, &a, "MISSING_VAR=s3cret");
     addenv(v.os, &a, "EMPTY_VAR=");

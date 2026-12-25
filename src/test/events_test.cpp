@@ -228,6 +228,19 @@ static void testlogcopy(Test *t)
              "{\"sandbox\":\"on\",\"network\":\"none\"}"},
             {"the last", "{}", "{\"network\":\"none\"}", "{\"network\":\"localhost\"}",
              "{\"sandbox\":\"\",\"network\":\"localhost\"}"},
+            {"the role's at the cut", "{\"network\":\"none\",\"role\":\"network\"}",
+             "{\"sandbox\":\"on\",\"network\":\"none\",\"role\":\"network\"}",
+             "{\"sandbox\":\"on\"}",
+             "{\"sandbox\":\"on\",\"network\":\"none\",\"role\":\"network\"}"},
+            {"no longer the role's", "{\"network\":\"none\",\"role\":\"network\"}", "{}",
+             "{\"network\":\"localhost\"}", "{\"sandbox\":\"\",\"network\":\"localhost\"}"},
+            {"one of the role's", "{}",
+             "{\"sandbox\":\"on\",\"network\":\"none\",\"role\":\"sandbox network\"}",
+             "{\"sandbox\":\"on\",\"network\":\"external\",\"role\":\"sandbox\"}",
+             "{\"sandbox\":\"on\",\"network\":\"external\",\"role\":\"sandbox\"}"},
+            {"both the role's", "{}", "{}",
+             "{\"sandbox\":\"on\",\"network\":\"none\",\"role\":\"sandbox network\"}",
+             "{\"sandbox\":\"on\",\"network\":\"none\",\"role\":\"sandbox network\"}"},
         };
         for (i32 i = 0; i < countof(picks); i++) {
             Str lines[] = {

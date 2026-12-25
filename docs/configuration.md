@@ -306,6 +306,32 @@ and imports are not. A name that is neither a `[role NAME]` nor a
 built-in role (`explore`, `general`) is warned of, and sessions start
 in none.
 
+A role's `sandbox` (yes or no) and `network` (as `[sandbox] network`) say
+how commands run in its sessions as they begin, as if the user had picked
+them in the Permissions pane ("The sandbox", below), where each may be
+changed at any time, back to what the configuration says too:
+
+    [role offline]
+    description = Works with no network
+    tools = default -web_search -web_fetch -task
+    network = none
+
+A limited `network` turns the sandbox on, under `mode = off` too, since
+nothing else holds commands to it. It limits commands alone: these
+`tools` leave out the web tools and `task`, whose subagents would have
+them, and name none of the user's MCP servers and commands, which keep
+the network. `sandbox = no` counts for nothing under `mode = required`.
+Changing the section is for new sessions: one begun, opened again or
+forked, keeps what its log says.
+
+A subagent's role only takes from what its parent's commands have, so
+`sandbox = no` and `network = full` do nothing there, and a limit adds to
+the parent's. The task tool tells the agent which roles have less of the
+network. An included file's role likewise adds its limit to what the
+configuration denies, with those two values ignored in it, and an
+included file cannot make a role to which the user's own file gives
+either of them the default `role`.
+
 A role's `name` is shown over the agent's messages instead of Agent, in
 the window and in an export. `kind = chat` makes the role's sessions
 chats, for an agent that plays someone:
@@ -578,8 +604,9 @@ pane's choice of it, and one with a limited `network` drops a sandbox
 turned off. A shell that sets neither keeps the choices, and the agent's
 other shells that set no `network` get the pane's, while theirs still adds
 its limit. Subagents take their parent's choices, and may be given less in
-their own pane, never more. An engine before 0.27.0 that opens the session
-ignores them.
+their own pane, never more. A session in a role that sets `sandbox` or
+`network` begins with those chosen (its record says so, with `role`). An
+engine before 0.27.0 that opens the session ignores them.
 
 `network` says what commands may reach, in every mode: `full`, the
 default; `external`, all but this computer's own servers; `localhost`,

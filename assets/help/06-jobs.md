@@ -100,6 +100,24 @@ loads too; one disabled under `[skills]` does not, nor one from
 another computer or a plugin. A name with no skill is left out, and the
 session says so when it starts.
 
+A role's `sandbox` (`yes` or `no`) and `network` (`full`, `external`,
+`localhost` or `none`) say how commands run in its sessions as they
+begin, as if you had chosen them in
+[the Permissions pane](help:permissions#the-permissions-pane), where you
+can change them at any time:
+
+    [role offline]
+    description = Works with no network
+    tools = default -web_search -web_fetch -task
+    network = none
+
+A limited network turns the sandbox on. It limits commands only: the web
+tools, your MCP servers and your own commands keep the whole network, so
+these `tools` leave them out, and `task`, whose subagents would have
+them. In a subagent, a role only takes from what its parent's commands
+have, and never lets them out of the sandbox. So does a role from an
+included file, in any session.
+
 A role's `name` shows over the agent's messages instead of Agent. With
 `kind = chat` its sessions are chats, as in a messaging app: the agent
 is told so, rather than that it is a coding agent, and its `prompt` or

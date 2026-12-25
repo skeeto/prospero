@@ -524,6 +524,19 @@ static CfgKey cfgschema[] = {
      "and commands come with a role that names no tools; one that does "
      "names them, mcp__SERVER for a server's every tool or "
      "mcp__SERVER__TOOL for one, a [command] by its NAME, or * for all"},
+    {"role", "sandbox", CFG_BOOL, "", {}, {}, "role",
+     "Whether commands run in the system's sandbox in the role's sessions, "
+     "in place of what [sandbox] mode and the shell say: yes, or no for "
+     "without it (but not under mode = required). A session begins so, and "
+     "you may change it in its Permissions pane. A subagent's role never "
+     "lets it out of the sandbox"},
+    {"role", "network", CFG_ENUM, "", {}, "full external localhost none", "role",
+     "The network that commands may use in the role's sessions, as [sandbox] "
+     "network has it, in place of that one and the shell's; all but full "
+     "turn the sandbox on too. A session begins so, and you may change it "
+     "in its Permissions pane. A subagent's role only takes away from what "
+     "its parent has. Web tools, MCP servers and commands of your own "
+     "([command]) keep the whole network: tools leaves those out"},
 
     {"guard", "roots", CFG_PATHS, "", {}, {}, "guard",
      "More directories the file tools may use, separated by ;"},
@@ -1725,7 +1738,8 @@ static b32 cfgruns(CfgKey *k, Str v)
 // url, but not one that runs a command, nor trust its tools, and may set
 // up [web], but not searches and reads without asking. A [command] is
 // the user's alone, its usage too: an included usage.NAME would widen
-// what the agent may run. So is [sandbox], which confines its commands.
+// what the agent may run. So is [sandbox], which confines its commands,
+// and an included role may only confine them more (rolepicks).
 static b32 cfgownonly(CfgKey *k, Str v)
 {
     v = trim(v);
@@ -1734,6 +1748,8 @@ static b32 cfgownonly(CfgKey *k, Str v)
                (k->key=="trust" && cfgbool(v)==1);
     } else if (k->kind == "web") {
         return k->key=="ask" && cfgbool(v)==0;
+    } else if (k->kind == "role") {
+        return (k->key=="sandbox" && cfgbool(v)==0) || (k->key=="network" && v=="full");
     }
     return k->kind=="remote" || k->kind=="desktop" || k->kind=="shell" ||
            k->kind=="container" || k->kind=="command" || k->kind=="sandbox" ||
@@ -1999,6 +2015,14 @@ static Str cfgproblem(Arena *a, CfgKey *k, Str v, b32 shared)
         return "[web] ask = false in an included file is ignored, since it "
                "lets the agent search and read unasked: set it in your own "
                "file";
+    } else if (shared && k->kind=="role" && cfgownonly(k, v)) {
+        Buf b(a, 160);
+        print(&b, "[role] ");
+        print(&b, k->key);
+        print(&b, k->key=="sandbox" ? Str(" = no") : Str(" = full"));
+        print(&b, " in an included file is ignored, since a role there may only "
+                  "take from what commands have: set it in your own file");
+        return finish(&b);
     } else if (shared && cfgruns(k, v) && k->key=="shell") {
         return "a shell by its path or name in an included file is ignored, "
                "since it chooses what runs: set it in your own file, or "
@@ -4009,12 +4033,27 @@ static b32 cfgisrole(Ini *ini, Str name)
     return cfgbuiltinrole(name)>=0 || inisection(ini, "role", name);
 }
 
+// Whether a default role that an included file chose, by the entry of the
+// top-level role, is one that the user's own file has let commands out of
+// the sandbox, or have the whole network: that is not the include's to
+// give every new session, as a shell of such a name is not (cfgruns).
+static b32 cfgroleopens(Ini *ini, IniFile *user, IniEntry *e)
+{
+    IniSection *s   = e && e->file!=user ? inisection(ini, "role", trim(e->value)) : 0;
+    IniEntry   *box = s ? inientry(s, "sandbox") : 0;
+    IniEntry   *net = s ? inientry(s, "network") : 0;
+    return (box && box->file==user && cfgbool(trim(box->value))==0) ||
+           (net && net->file==user && trim(net->value)=="full");
+}
+
 // The default role for a new session you start, trimmed, else empty,
-// as when it names no role (cfgvalidate warns).
+// as when it names no role, or one not for an included file to choose
+// (cfgvalidate warns).
 static Str cfgdefaultrole(Config *c)
 {
-    Str r = trim(cfgget(c, "", "", "role", 0));
-    return r.len && cfgisrole(c->ini, r) ? r : Str{};
+    IniEntry *e = cfgfind(c, "", "", "role").e;
+    Str       r = e ? trim(e->value) : Str{};
+    return r.len && cfgisrole(c->ini, r) && !cfgroleopens(c->ini, c->user, e) ? r : Str{};
 }
 
 static void cfgvalidate(Config *c, Ini *ini, IniFile *user, Arena *perm,
@@ -4084,6 +4123,30 @@ static void cfgvalidate(Config *c, Ini *ini, IniFile *user, Arena *perm,
                 }
                 cfgreport(ini, perm, e->file, e->line, INI_WARNING,
                           e->line->valbeg, msg);
+            }
+            if (!s->kind.len && e->key=="role" && cfgroleopens(ini, user, e)) {
+                Str msg = {};
+                if (!cfgmuted(e->file)) {
+                    msg = concat(perm, "ignored in an included file, since your [role ", v);
+                    msg = concat(perm, msg, "] lets commands have more, by its sandbox or "
+                                            "network: set it in your own file");
+                }
+                cfgreport(ini, perm, e->file, e->line, INI_ERROR,
+                          e->line->valbeg, msg);
+            }
+            if (s->kind=="role" && e->key=="sandbox" && cfgbool(v)==0) {
+                // As the Permissions pane would not have it (pickwhy)
+                IniEntry *n   = cfgheeded(user, s, "network");
+                Str       net = n ? trim(n->value) : Str{};
+                if (cfgheeded(user, s, "sandbox") && net.len && net!="full") {
+                    Str msg = {};
+                    if (!cfgmuted(e->file)) {
+                        msg = concat(perm, "only the sandbox holds commands to network = ", net);
+                        msg = concat(perm, msg, ", so without it they are refused");
+                    }
+                    cfgreport(ini, perm, e->file, e->line, INI_WARNING,
+                              e->line->valbeg, msg);
+                }
             }
             if (s->kind=="ui" && e->key=="theme" && v.len && !cfghasword(k->choices, v) &&
                     !inisection(ini, "theme", v)) {
@@ -5987,7 +6050,8 @@ static void putcfgrow(JsonOut *w, Config *c, CfgKey *k, Str kind, Str name,
     } else if (e && trim(e->value).len) {
         Str v = trim(e->value);
         value  = e->value;
-        valid  = cfgjudge(k, v, e->file!=c->user) != CFG_BAD;
+        valid  = cfgjudge(k, v, e->file!=c->user) != CFG_BAD &&
+                 !(!kind.len && key=="role" && cfgroleopens(c->ini, c->user, e));
         isdflt = 0;
         if (k->type==CFG_SECRET && !startswith(v, "env:") && !startswith(v, "file:")) {
             value = "(hidden)";

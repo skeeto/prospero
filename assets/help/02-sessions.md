@@ -33,9 +33,9 @@ here... in a host's menu in the sidebar, opens the New session dialog:
   <kbd>Enter</kbd>. The pick holds for later sessions while the endpoint
   still lists it. The model list beside the prompt is the same.
 - **Role**, when the configuration has roles: start in one, with its
-  instructions, model and tools (see [Subagents](help:jobs)). A
-  session with a role may use Plan mode only if the role's tools name
-  `exit_plan_mode`.
+  instructions, model, tools and how its commands run (see
+  [Subagents](help:jobs)). A session with a role may use Plan mode only
+  if the role's tools name `exit_plan_mode`.
 - **Plan mode**: start in Plan mode (below). Greyed out for a role
   whose tools do not name `exit_plan_mode`, and for the built-in model
   without a role: its sessions get a small set of tools (read, write,

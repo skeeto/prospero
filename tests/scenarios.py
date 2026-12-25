@@ -7157,6 +7157,246 @@ def sandbox_pick_sub(t):
         h.close()
 
 
+@scenario(conf={"_tools": {"auto_resume": 0}}, bound=90)
+def sandbox_role(t):
+    """A role's sandbox and network ([role NAME] sandbox, network) are
+    what a session in it begins with, as if picked in the Permissions
+    pane: the agent knows from the first, a limit brings the sandbox
+    under mode = off, and the user changes each there, back to what the
+    configuration says too. The role changed in the configuration since
+    is for new sessions, one opened again and a fork keep theirs, and a
+    shell the user switches to has its own section's word."""
+    if sbhost(t) == "landlock":
+        raise Skip("Landlock cannot hold it: sandbox_network_refused")
+    prog = "sh" if getattr(t.host, "windows", False) else "bash"
+    q = shlex.quote
+    srv, con, port = netserver(t)
+    out = t.host.join(t.base, "outside")
+    t.host.mkdir(out)
+    base = t.host.read(t.config)
+    made = 0
+    h = None
+
+    def conf(sandbox, offline="none"):
+        t.host.write(t.config, base + "[tools]\nshell = plain\n"
+                     f"[shell plain]\nprogram = {prog}\n"
+                     f"[shell wide]\nprogram = {prog}\nnetwork = full\n"
+                     f"[role offline]\nnetwork = {offline}\n"
+                     "[role open]\nsandbox = no\nnetwork = full\n"
+                     f"[sandbox]\n{sandbox}\n")
+
+    def new(role):
+        r = h.call("new", cwd=t.work, model=t.model, endpoint="fake", role=role)
+        t.check(r.get("ok") == 1, f"new: {r}")
+        return r["sid"]
+
+    def net(sid):
+        return "loop-ok" in shcall(t, h, sid, con)["text"]
+
+    def writes(sid):
+        nonlocal made
+        made += 1
+        name = t.host.join(out, f"f{made}")
+        got = shcall(t, h, sid, f"touch {q(name)}; echo rc=$?")["text"]
+        there = t.host.read(name) is not None
+        t.check(there or t.denied in got, f"a write outside: {got!r}")
+        return there
+
+    def pane(sid):
+        g = h.call("grants", sid=sid)
+        p = g.get("picks", {})
+        return (p.get("sandbox"), p.get("network"), p.get("role", "")), g
+
+    def pick(sid, **kw):
+        r = h.call("grant", sid=sid, **kw)
+        t.check(r.get("ok") == 1, f"picked {kw}: {r}")
+
+    try:
+        conf("mode = off")
+        h = t.headless()
+        roles = {r["name"]: r for r in h.call("config.get")["roles"]}
+        t.check(roles["offline"].get("network") == "none" and
+                "sandbox" not in roles["offline"] and roles["open"].get("sandbox") == "off",
+                f"as a new session's dialog has them: {roles}")
+        sid = new("offline")
+        t.check(not net(sid) and not writes(sid), "no network, and so sandboxed")
+        got, g = pane(sid)
+        t.check(got == ("on", "none", "sandbox network"), f"picked: {got}")
+        t.check(g.get("netwhy") == "network = none from the role offline", f"why: {g}")
+        t.check(g["picks"]["default"].get("network") == "full" and
+                g["picks"]["default"].get("sandbox") == "off", f"else: {g['picks']}")
+        log = logged(t, sid)
+        t.check([(e["picked"], e["by"]) for e in log if e.get("ev") == "sandbox"] ==
+                [({"sandbox": "on", "network": "none", "role": "sandbox network"}, "role")],
+                "in its log")
+        t.check("no network" in [e for e in log if e.get("ev") == "prefix"][0]["tools"] and
+                not picktold(t, sid), "told by the shell tool, not by a notice")
+
+        # The configuration's change is not the session's
+        conf("mode = off", "full")
+        h.call("config.get")
+        t.check(not net(sid), "as it began")
+        t.check(net(new("offline")), "a new one, as the role says now")
+
+        pick(sid, network="external")
+        got, g = pane(sid)
+        t.check(got == ("on", "external", "sandbox"), f"the user's now: {got}")
+        t.check(g.get("netwhy") == "network = external in the Permissions pane", f"why: {g}")
+        pick(sid, network="")
+        t.check(net(sid) and not writes(sid), "the network as configured")
+        n = picktold(t, sid)
+        t.check(n and "They have the network again" in n[-1], f"told: {n}")
+        pick(sid, sandbox="")
+        got, g = pane(sid)
+        t.check(got == ("", "", "") and writes(sid), f"nothing picked: {got}")
+    finally:
+        if h:
+            h.close()
+            h = None
+
+    try:
+        # Out of the sandbox, with the network that the configuration denies
+        conf("mode = auto\nnetwork = none")
+        h = t.headless()
+        t.check(not net(new("general")), "none, as configured")
+        sid = new("open")
+        t.check(net(sid) and writes(sid), "neither held nor limited")
+        got, g = pane(sid)
+        t.check(got == ("off", "full", "sandbox network") and g["sandbox"]["mode"] == "off",
+                f"picked: {got}")
+        t.check(not picktold(t, sid), f"no change to tell of: {picktold(t, sid)}")
+        r = h.call("grant", sid=sid, network="none")
+        t.check(not r.get("ok") and "the role open turns it off for this session" in
+                r.get("err", ""), f"none refused while it is off: {r}")
+        kept = new("offline")
+        t.check(not net(kept), "none by its role")
+    finally:
+        if h:
+            h.close()
+            h = None
+
+    try:
+        conf("mode = required")
+        h = t.headless()
+        for s in (sid, kept):
+            t.check(h.call("open", sid=s).get("ok") == 1, "opened again")
+        t.check(net(sid) and not writes(sid), "off gives way to required, not the network")
+        t.check(not net(kept) and pane(kept)[0] == ("on", "none", "sandbox network"),
+                "none still")
+        t.check(pane(new("open"))[0] == ("", "full", "network"), "never begins off then")
+        r = h.call("fork", sid=kept, turn=1)
+        t.check(r.get("ok") == 1 and h.call("open", sid=r["sid"]).get("ok") == 1, f"fork: {r}")
+        got, g = pane(r["sid"])
+        t.check(got == ("on", "none", "sandbox network") and
+                g.get("netwhy") == "network = none from the role offline", f"the fork's: {got}")
+        t.check(h.call("shell", sid=kept, shell="wide").get("ok") == 1, "switched")
+        t.check(net(kept) and pane(kept)[0] == ("on", "", "sandbox"),
+                f"its section's network in place of the role's: {pane(kept)[0]}")
+    finally:
+        srv.close()
+        if h:
+            h.close()
+
+
+@scenario(conf={"_tools": {"auto_resume": 0}}, bound=60)
+def sandbox_role_sub(t):
+    """A subagent's role takes from what its parent's commands have, and
+    gives them nothing: neither the network nor a way out of the sandbox,
+    of a subagent below it too. An included file's role takes from what
+    the configuration says, for a session of the user's own, and says
+    nothing more. The agent sees which roles have less."""
+    if sbhost(t) == "landlock":
+        raise Skip("Landlock cannot hold it: sandbox_network_refused")
+    if not isinstance(t.host, LocalHost) or getattr(t.host, "windows", False):
+        raise Skip("the same in every engine: run on POSIX")
+    srv, con, port = netserver(t)
+    base = t.host.read(t.config)
+    t.host.write(os.path.join(os.path.dirname(t.config), "team.ini"),
+                 "[role theirs]\nnetwork = localhost\n[role wide]\nsandbox = no\nnetwork = full\n")
+
+    def conf(sandbox):
+        t.host.write(t.config, "include = team.ini\n" + base + "[tools]\nshell = bash\n"
+                     "[role offline]\nnetwork = none\n[role open]\nsandbox = no\nnetwork = full\n"
+                     f"[sandbox]\n{sandbox}\n")
+
+    def new(**kw):
+        r = h.call("new", cwd=t.work, model=t.model, endpoint="fake", **kw)
+        t.check(r.get("ok") == 1, f"new: {r}")
+        return r["sid"]
+
+    def state(sid):
+        g = h.call("grants", sid=sid)
+        p = g["picks"]
+        return (g["sandbox"].get("mode"), g.get("network"), p["sandbox"], p["network"],
+                g.get("netwhy", ""))
+
+    def subs(sid, role):
+        """A subagent in a role and one of its own in none, as its turn
+        has them ask the server: what each got, and their sessions."""
+        deep = {"description": "Deep", "model": t.model,
+                "prompt": do(("shell", {"command": con}))}
+        task = {"description": "Ask", "model": t.model, "role": role,
+                "prompt": do(("shell", {"command": con}), ("task", deep))}
+        n = len(h.all("turn.end", sid))
+        h.send("prompt", sid=sid, text=do(("task", task)))
+        h.wait(lambda e: len(h.all("turn.end", sid)) > n, 40)
+        kid = [e["sid"] for e in h.all("session") if e.get("parent") == sid][-1]
+        low = [e["sid"] for e in h.all("session") if e.get("parent") == kid][-1]
+        got = []
+        for s in (kid, low):
+            t.check(h.call("open", sid=s).get("ok") == 1, "opened")
+            got.append(any("loop-ok" in e.get("text", "") for e in h.all("tool.end", s)))
+        return got, kid, low
+
+    h = None
+    try:
+        conf("mode = auto")
+        h = t.headless()
+        sid = new()
+        tools = [e for e in logged(t, sid) if e.get("ev") == "prefix"][0]["tools"]
+        t.check("its shell commands have no network)" in tools and
+                "its shell commands have only servers on this computer" in tools,
+                "the task tool's roles")
+        got, kid, low = subs(sid, "offline")
+        by = "network = none from the role"
+        t.check(got == [False, False], f"offline, and what it starts: {got}")
+        t.check(state(kid) == ("auto", "none", "on", "none", by + " offline"), f"{state(kid)}")
+        t.check(state(low) == ("auto", "none", "", "", by + " of a session this one works for"),
+                f"{state(low)}")
+        t.check(state(sid)[1] == "full", "its parent has all of it")
+        got, kid, low = subs(sid, "open")
+        t.check(got == [True, True] and state(kid) == ("auto", "full", "", "", ""),
+                f"sandboxed as its parent is: {got} {state(kid)}")
+
+        t.check(h.call("grant", sid=sid, network="none").get("ok") == 1, "picked")
+        got, kid, low = subs(sid, "open")
+        t.check(got == [False, False] and state(kid)[:4] == ("auto", "none", "", ""),
+                f"no more than its parent: {got} {state(kid)}")
+        r = h.call("grant", sid=kid, network="full")
+        t.check(not r.get("ok") and "more than allowed by" in r.get("err", ""), f"nor later: {r}")
+
+        # An included file's, in a session of the user's own
+        t.check(state(new(role="theirs"))[1:4] == ("localhost", "on", "localhost"), "theirs")
+        t.check(state(new(role="wide"))[:4] == ("auto", "full", "", ""), "nothing is wider")
+    finally:
+        if h:
+            h.close()
+            h = None
+
+    try:
+        conf("mode = auto\nnetwork = external")
+        h = t.headless()
+        t.check(state(new(role="theirs"))[1:4] == ("none", "on", "none"),
+                "added to what the configuration denies")
+        t.check(state(new(role="open"))[:4] == ("off", "full", "off", "full"),
+                "the user's own has its word")
+        t.check(state(new(role="wide"))[:4] == ("auto", "external", "", ""), "nothing is wider")
+    finally:
+        srv.close()
+        if h:
+            h.close()
+
+
 @scenario(conf={"_tools": {"auto_resume": 0}, "_sandbox": {"mode": "required"}}, bound=60)
 def sandbox_required(t):
     """mode = required with no sandbox (as on Windows) refuses every
