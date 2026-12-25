@@ -6401,8 +6401,12 @@ def debug_news(t):
     try:
         r.write(r.regular({"cmd": "hello", "id": 1, "proto": 0}))
         r.write(r.regular({"cmd": "debug", "id": 2, "op": "state"}))
+        # News of the plugin's loading may come before the state, or after
         regs = r.wait(3)
-        t.check(len(regs) == 3 and json.loads(regs[2]).get("plugins"), f"its state: {regs}")
+        while len(more := r.wait(len(regs) + 1, 0.5)) > len(regs):
+            regs = more
+        state = [d for d in map(json.loads, regs) if d.get("id") == 2]
+        t.check(state and state[0].get("plugins"), f"its state: {regs}")
         cid, room, news = 2, keep - sum(13 + len(d) for d in regs), 300
         base = 0
         while room >= news:
