@@ -1143,6 +1143,38 @@ static void vrblocks(Buf *b, i64 lo, i64 size, i64 type, i32 depth, i32 *n)
     }
 }
 
+// The module with other debug info, but for its lines: a unit's, less its
+// length, its layouts, and its lists of locations.
+static Str vrdebug(Arena *a, Str wasm, Str abbrev, Str info, Str loc)
+{
+    Buf r(a, wasm.len + abbrev.len + info.len + loc.len + 1024);
+    print(&r, takehead(wasm, 8));
+    for (DwCur c = {wasm, 8}; c.at < wasm.len;) {
+        iz    beg  = c.at;
+        u64   id   = dwint(&c, 1);
+        DwCur body = {dwbytes(&c, dwuleb(&c))};
+        Str   name = id ? Str{} : dwbytes(&body, dwuleb(&body));
+        if (!startswith(name, ".debug") || name==".debug_line") {
+            print(&r, takehead(cuthead(wasm, beg), c.at-beg));
+        }
+    }
+    struct { Str name; Str data; } own[] = {
+        {".debug_info", info}, {".debug_abbrev", abbrev}, {".debug_loc", loc},
+    };
+    for (iz i = 0; i < countof(own); i++) {
+        iz len = own[i].data.len + (i ? 0 : 4);
+        putbyte(&r, 0);
+        vrleb(&r, (u64)(1 + own[i].name.len + len));
+        vrleb(&r, (u64)own[i].name.len);
+        print(&r, own[i].name);
+        if (!i) {
+            vrword(&r, info.len);
+        }
+        print(&r, own[i].data);
+    }
+    return finish(&r);
+}
+
 // The module with other debug info for a function of its own, which begins
 // at an address: what a compiler wouldn't write. Its names have many MB, or
 // its blocks are all of the same code.
@@ -1201,31 +1233,7 @@ static Str vrhostile(Arena *a, Str wasm, i32 kind, i64 lo, i64 size)
     }
     putbyte(&b, 0);
     putbyte(&b, 0);
-    Str info = finish(&b);
-    Buf r(a, wasm.len + info.len + 1024);
-    print(&r, takehead(wasm, 8));
-    for (DwCur c = {wasm, 8}; c.at < wasm.len;) {
-        iz    beg  = c.at;
-        u64   id   = dwint(&c, 1);
-        DwCur body = {dwbytes(&c, dwuleb(&c))};
-        Str   name = id ? Str{} : dwbytes(&body, dwuleb(&body));
-        if (!startswith(name, ".debug") || name==".debug_line") {
-            print(&r, takehead(cuthead(wasm, beg), c.at-beg));
-        }
-    }
-    for (i32 i = 0; i < 2; i++) {
-        Str name = i ? Str(".debug_abbrev") : Str(".debug_info");
-        iz  len  = i ? countof(abbrev) : 4 + info.len;
-        putbyte(&r, 0);
-        vrleb(&r, (u64)(1 + name.len + len));
-        vrleb(&r, (u64)name.len);
-        print(&r, name);
-        if (!i) {
-            vrword(&r, info.len);
-        }
-        print(&r, i ? Str{abbrev, countof(abbrev)} : info);
-    }
-    return finish(&r);
+    return vrdebug(a, wasm, {abbrev, countof(abbrev)}, finish(&b), {});
 }
 
 static void testvarhostile(Test *t, Arena *a)
@@ -1276,6 +1284,227 @@ static void testvarhostile(Test *t, Arena *a)
     }
 }
 
+// A function's variables as said to be in its locals, which the code may
+// contradict, as after wasm-opt: @N is local N, whole, +N as much more, /N
+// a piece of so many bytes, and fN what is N past the frame's base. A list
+// has it for all of the code (~), after so many entries for none, and a type
+// is i(nt), l(ong), d(ouble), a struct of 8 bytes, an array of as many as the
+// last such variable says (v), or an enum of that (e). Those of one in it
+// follow a (.
+static Str vrlocals(Arena *a, Str wasm, i64 lo, i64 size, i32 base, Str vars, i32 many = 0)
+{
+    static u8 abbrev[] = {
+        1, 0x11, 1, 0x03, 0x08, 0x10, 0x17, 0x1b, 0x08, 0, 0,             // unit
+        2, 0x2e, 1, 0x03, 0x08, 0x11, 0x01, 0x12, 0x06, 0x40, 0x18, 0, 0, // function
+        3, 0x34, 0, 0x03, 0x08, 0x49, 0x13, 0x02, 0x18, 0, 0,             // variable
+        4, 0x24, 0, 0x03, 0x08, 0x3e, 0x0b, 0x0b, 0x0b, 0, 0,             // base type
+        5, 0x0b, 1, 0x11, 0x01, 0x12, 0x06, 0, 0,                         // block
+        6, 0x13, 0, 0x03, 0x08, 0x0b, 0x0b, 0, 0,                         // struct
+        7, 0x34, 0, 0x03, 0x08, 0x49, 0x13, 0x02, 0x17, 0, 0,             // one with a list
+        8, 0x2e, 1, 0x03, 0x08, 0, 0,                                     // a function in it
+        9, 0x01, 1, 0x49, 0x13, 0, 0,                                     // array
+        10, 0x21, 0, 0x37, 0x13, 0, 0,                                    // its count
+        11, 0x04, 0, 0x03, 0x08, 0x49, 0x13, 0, 0,                        // enum
+        0,
+    };
+    Buf b(a, 1024);
+    Buf l(a, 1024+(vars.len/4+1)*many*10);
+    vrword(&b, 4, 2);
+    vrword(&b, 0);
+    putbyte(&b, 4);
+    vrleb(&b, 1);
+    vrtext(&b, "tests/plugins/vars.c");
+    vrword(&b, 0);
+    vrtext(&b, "/prospero");
+    static struct { Str name; u8 as; u8 size; } types[] = {
+        {"int", DW_ATE_signed, 4}, {"long", DW_ATE_signed, 8}, {"double", DW_ATE_float, 8}, {"S", 0, 8},
+    };
+    i64 type[countof(types)];
+    for (iz i = 0; i < countof(types); i++) {
+        type[i] = 4 + b.len;
+        vrleb(&b, types[i].as ? 4 : 6);
+        vrtext(&b, types[i].name);
+        if (types[i].as) {
+            putbyte(&b, types[i].as);
+        }
+        putbyte(&b, types[i].size);
+    }
+    vrleb(&b, 2);
+    vrtext(&b, "scalars");
+    vrword(&b, lo);
+    vrword(&b, size);
+    putbyte(&b, 4);
+    print(&b, "\xed\0");
+    putbyte(&b, (u8)base);
+    putbyte(&b, 0x9f);
+    i64 self = 0;  // the last of an odd type, and where that is to go
+    iz  odd  = 0;
+    b32 ofe  = 0;
+    for (Cut c = {{}, vars, 1}; c.tail.len;) {
+        c = cut(c.tail, ' ');
+        Str s = c.head;  // NAME:TYPE~@N+N/N, {, ( or )
+        if (s==")") {
+            putbyte(&b, 0);
+            continue;
+        } else if (s=="{") {
+            vrleb(&b, 5);
+            vrword(&b, lo);
+            vrword(&b, size);
+            continue;
+        } else if (s=="(") {
+            vrleb(&b, 8);
+            vrtext(&b, "within");
+            continue;
+        }
+        Cut n    = cut(s, ':');
+        b32 list = n.tail[1] == '~';
+        u8  kind = n.tail[0];
+        Buf x(a, 16);
+        for (iz i = 1+list; i < n.tail.len; i += 2) {
+            u8 v = (u8)(n.tail[i+1] - 'A');
+            switch (n.tail[i]) {
+            case '@': print(&x, "\xed\0"); putbyte(&x, v);    break;
+            case '+': putbyte(&x, 0x23);    putbyte(&x, v);    break;
+            case 'f': putbyte(&x, 0x91);    putbyte(&x, v);    break;
+            }
+            if (n.tail[i] != 'f' && i+2>=n.tail.len) {
+                putbyte(&x, 0x9f);
+            } else if (i+2<n.tail.len && n.tail[i+2]=='/') {
+                print(&x, "\x9f\x93");
+                putbyte(&x, (u8)(n.tail[i+3] - 'A'));
+                break;
+            }
+        }
+        Str expr = finish(&x);
+        self = kind=='v' || kind=='e' ? 4+b.len : self;
+        vrleb(&b, list ? 7 : 3);
+        vrtext(&b, n.head);
+        odd  = kind=='v' || kind=='e' ? b.len : odd;
+        ofe  = kind=='e';
+        vrword(&b, type[kind=='i' ? 0 : kind=='l' ? 1 : kind=='d' ? 2 : 3]);
+        if (list) {
+            vrword(&b, l.len);
+            for (i32 i = 0; i < many; i++) {
+                vrword(&l, 1);
+                vrword(&l, 2);
+                vrword(&l, 0, 2);
+            }
+            vrword(&l, lo);
+            vrword(&l, lo+size);
+            vrword(&l, expr.len, 2);
+            print(&l, expr);
+            vrword(&l, 0, 8);
+        } else {
+            vrleb(&b, (u64)expr.len);
+            print(&b, expr);
+        }
+    }
+    putbyte(&b, 0);
+    i64 array = 4 + b.len;
+    vrleb(&b, 9);
+    vrword(&b, type[0]);
+    vrleb(&b, 10);
+    vrword(&b, self ? self : type[0]);
+    putbyte(&b, 0);
+    i64 num = 4 + b.len;
+    vrleb(&b, 11);
+    vrtext(&b, "E");
+    vrword(&b, array);
+    putbyte(&b, 0);
+    Str info = finish(&b);
+    for (i32 i = 0; i<4 && odd; i++) {
+        info.data[odd+i] = (u8)((ofe ? num : array) >> 8*i);
+    }
+    return vrdebug(a, wasm, {abbrev, countof(abbrev)}, info, finish(&l));
+}
+
+// The function's locals, as -O0 has them: its parameters, 3 and 'q' as A
+// and B, which are of 32 bits, C the frame's base, D and E of 64 bits, and
+// [ of 64, set only past where it stops.
+static void testvarlocals(Test *t, Arena *a)
+{
+    static struct {
+        Str name;
+        i32 base;
+        Str vars;
+        Str want;
+    } all[] = {
+        {"fit", 2, "a:i@A b:l~@D c:l@A+B",
+            "a: int = 3\nb: long = -1\nc: long = 4\n"},
+        {"unset", 2, "a:i@A b:l@[ c:l~@[",
+            "a: int = 3\nb: long <its place can't be made out>\nc: long <its place can't be made out>\n"},
+        // One of them that isn't a number tells nothing of the rest
+        {"part", 2, "a:i@A b:S@A c:l@A/I d:i~@B",
+            "a: int = 3\nb: S <its place can't be made out>\nc: long <optimized away>\n"
+            "d: int = 113\n"},
+        {"narrow", 2, "a:i@A b:l@A c:d@D d:ifA",
+            "a: int <its debug info doesn't fit its code>\n"
+            "b: long <its debug info doesn't fit its code>\n"
+            "c: double <its debug info doesn't fit its code>\n"
+            "d: int <its debug info doesn't fit its code>\n"},
+        {"float", 2, "a:i@A b:d~@B",
+            "a: int <its debug info doesn't fit its code>\n"
+            "b: double <its debug info doesn't fit its code>\n"},
+        {"block", 2, "a:i@A { b:l~@A )",
+            "a: int <its debug info doesn't fit its code>\n"
+            "b: long <its debug info doesn't fit its code>\n"},
+        {"within", 2, "a:i@A ( b:l@A { c:l@A ) ) d:i@B",
+            "a: int = 3\nd: int = 113\n"},
+        {"after", 2, "( { ) ) a:i@A b:l@A",
+            "a: int <its debug info doesn't fit its code>\n"
+            "b: long <its debug info doesn't fit its code>\n"},
+        {"base", 3, "a:ifA b:i@A", "a: int <its place can't be made out>\nb: int = 3\n"},
+        // An array's count in a variable that is itself of that type
+        {"self", 2, "a:i@A b:v@A", "a: int = 3\nb: int[] = {...}\n"},
+        {"selfenum", 2, "a:i@A b:e@A", "a: int = 3\nb: E = its size isn't known\n"},
+    };
+    Str    wasm = {vr_vars, countof(vr_vars)};
+    DbRig *r    = vrrig(a, wasm, "vars");
+    b32    ok   = vrgo(r, "scalars");
+    i64    lo   = 0;
+    i64    size = 0;
+    if (ok) {
+        iz k = linefunc(&r->p->src, r->p->halt.frames[0].frame.offset);
+        lo   = k<0 ? 0 : r->p->src.funcs[k].beg - r->p->code.off;
+        size = k<0 ? 0 : r->p->src.funcs[k].end - r->p->src.funcs[k].beg;
+    }
+    plugfree(r->p);
+    for (iz i = 0; i<countof(all) && expect(t, "vars.locals", size>0 ? "1" : "0", "1"); i++) {
+        Arena x   = *a;
+        Str   got = "it didn't stop";
+        Str   its = vrlocals(&x, wasm, lo, size, all[i].base, all[i].vars);
+        r = vrcall(dbrig(&x, its), {vr_source, countof(vr_source)},
+                   "/prospero/tests/plugins/vars.c", "vars");
+        if (vrgo(r, "scalars")) {
+            got = vrlist(r, 0, "");
+        }
+        expect(t, concat(&x, "vars.locals.", all[i].name), got, all[i].want);
+        plugfree(r->p);
+    }
+
+    // What looking for them reads is counted: 3 lists of 5000
+    Arena x   = *a;
+    Str   its = vrlocals(&x, wasm, lo, size, 2, "a:i~@A b:i~@A c:i~@A", 5000);
+    r = vrcall(dbrig(&x, its), {vr_source, countof(vr_source)},
+               "/prospero/tests/plugins/vars.c", "vars");
+    Str got = "it didn't stop";
+    if (vrgo(r, "scalars")) {
+        Slice<PlugFrame> f = plugframes(r->p, &x);
+        DwView           v = plugview(r->p, &x, &f[0]);
+        DwInfo          *d = v.d;
+        d->work = 1 << 20;
+        Str is  = dwmisfits(&v, dwcalldie(d, f[0].call));
+        i64 did = (1<<20) - d->work;
+        d->work = 1000;
+        Str cut = dwmisfits(&v, dwcalldie(d, f[0].call));
+        got = is.len ? is : did<15000 ? Str("not counted") : !(cut==dwspent) ? Str("not told") :
+              d->work<-100 ? Str("went on") : Str("counted");
+        d->work = DW_LOOK;
+    }
+    expect(t, "vars.locals.work", got, "counted");
+    plugfree(r->p);
+}
+
 static void test_dwarfvars(Test *t)
 {
     static struct {
@@ -1303,6 +1532,8 @@ static void test_dwarfvars(Test *t)
         }
     }
     Arena a = t->perm;
+    testvarlocals(t, &a);
+    a = t->perm;
     testvarinlines(t, &a, "inlines",  {vr_inlines,  countof(vr_inlines)},  0);
     testvarinlines(t, &a, "inlineso", {vr_inlineso, countof(vr_inlineso)}, 1);
     testvarclasses(t, &a, "classes", {vr_classes, countof(vr_classes)});

@@ -388,8 +388,9 @@ static DwRange dwrange(DwInfo *d, DwList *l)  // the next, not ok past the last
     DwUnit *u   = l->u;
     DwCur  *c   = &l->c;
     i32     asz = u->asz;
-    for (; !c->bad && d->work>=0; d->work--) {
+    while (!c->bad && d->work>=0) {
         DwRange r = {};
+        d->work--;
         if (u->version < 5) {
             r.lo = dwint(c, asz);
             r.hi = dwint(c, asz);
@@ -928,7 +929,7 @@ static b32 dwwithin(DwInfo *d, i32 call, i32 of)
 // A value of Wasm's own: a local's, a global's, or an operand's.
 struct DwWord {
     b32 ok;
-    i32 size;  // in bytes
+    i32 size;  // in bytes; of a local that isn't set yet too, which isn't ok
     u64 u;
     u64 hi;    // of 16 bytes
 };
@@ -974,6 +975,8 @@ struct DwView {
     Str          frame;  // its function's DW_AT_frame_base
     i32          nest;   // what its function is in, in DwInfo.nests, or -1
     b32          part;   // there may be more in scope than was looked through
+    Str          unfit;  // why its function's locals can't be trusted, if so
+    b32          count;  // an array's is being read from a variable
     DwEnum      *enums;  // DW_ENUMS
 };
 
@@ -995,6 +998,7 @@ static Str dwgone  = "optimized away";
 static Str dwsome  = "partly optimized away";
 static Str dwlost  = "its address is outside of memory";
 static Str dwodd   = "its place can't be made out";
+static Str dwmoved = "its debug info doesn't fit its code";
 static Str dwspent = "there is too much debug info to look through";
 static Str dwforeign = "its type isn't defined in the debug info";
 static Str dwwide  = "it is too wide to show";
@@ -1120,12 +1124,16 @@ static DwDim dwdim(DwView *v, DwDie t, i32 dim)
         r.count = n[0].form ? dwnum(n[0], -1) : n[1].form ? dwnum(n[1], -2) + 1 : -1;
         r.count = r.count>0 ? r.count - (n[0].form ? 0 : dwnum(n[2], 0)) : r.count;
         DwDie at = dwref(v->d, e.u, n[0]);
-        if (at.tag == DW_TAG_variable) {  // a VLA's, in a variable
+        if (at.tag==DW_TAG_variable && v->count) {
+            r.count = -1;  // of the type of such a count: it may be its own
+        } else if (at.tag == DW_TAG_variable) {  // a VLA's, in a variable
             Arena a   = v->tmp;
             Str   why = {};
+            v->count = 1;
             DwObj o   = dwvariable(v, &a, at);
             u64   len = dwinteger(v, &o, &why);
-            r.count = why.len || len>>40 ? -1 : (i64)len;
+            v->count = 0;
+            r.count  = why.len || len>>40 ? -1 : (i64)len;
         }
     }
     return r;
@@ -1256,6 +1264,7 @@ struct DwStack {   // an operand of an expression's
     b32 any;       // a constant, of any size: LLVM's may be of a 64-bit value
                    // for 32-bit addresses too, -1 as DW_OP_lit0, DW_OP_not
     b32 sign;      // as it was converted (DW_OP_convert)
+    b32 word;      // one of Wasm's values, as it is
 };
 
 static u64 dwmask(u64 u, i32 size)
@@ -1316,6 +1325,7 @@ static b32 dwcompute(i32 op, DwStack *x, DwStack y)  // x op= y
     x->size = size;
     x->u    = dwmask(u, size);
     x->hi   = 0;
+    x->word = 0;
     return 1;
 }
 
@@ -1401,6 +1411,7 @@ static DwObj dwlocate(DwView *v, Arena *a, DwUnit *u, Str expr, DwDie type, i32 
             c.bad |= !n;
             if (!c.bad) {
                 DwStack *t = &st[n-1];
+                t->word = 0;
                 t->u = dwmask(op==0x1f ? 0-t->u : op==0x20 ? ~t->u : t->u+k, t->size);
             }
         } break;
@@ -1425,7 +1436,7 @@ static DwObj dwlocate(DwView *v, Arena *a, DwUnit *u, Str expr, DwDie type, i32 
             DwObj f = deep ? dwnone(type, dwodd) :
                       dwlocate(v, a, v->unit ? v->unit : u, v->frame, {}, 1);
             if (f.why.len || f.mem || f.bytes.len<u->asz) {
-                return dwnone(type, dwodd);
+                return dwnone(type, f.why.len && f.why==v->unfit ? f.why : dwodd);
             }
             DwCur m = {f.bytes};
             x.u = dwint(&m, u->asz) + (u64)off;
@@ -1435,12 +1446,15 @@ static DwObj dwlocate(DwView *v, Arena *a, DwUnit *u, Str expr, DwDie type, i32 
             u64    i    = kind==3 ? dwint(&c, 4) : dwuleb(&c);
             i32    of   = kind==1 || kind==3 ? DW_GLOBAL : kind==2 ? DW_OPERAND : DW_LOCAL;
             DwWord w    = kind>3 || c.bad ? DwWord{} : v->read(v->ctx, of, i);
-            if (!w.ok) {
+            if (of==DW_LOCAL && v->unfit.len) {
+                return dwnone(type, v->unfit);
+            } else if (!w.ok || (deep && w.size!=u->asz)) {
                 return dwnone(type, dwodd);
             }
             x.u    = w.u;
             x.hi   = w.hi;
             x.size = w.size;
+            x.word = 1;
         } break;
         case 0xa8: {                                                  // convert
             u64 to = dwuleb(&c);
@@ -1458,6 +1472,7 @@ static DwObj dwlocate(DwView *v, Arena *a, DwUnit *u, Str expr, DwDie type, i32 
                 s->u    = dwmask(s->sign ? (u64)dwsigned(s->u, s->size) : s->u, (i32)k);
                 s->size = (i32)k;
                 s->any  = 0;
+                s->word = 0;
                 s->sign = as==DW_ATE_signed || as==DW_ATE_char;
             }
         } break;
@@ -1487,6 +1502,7 @@ static DwObj dwlocate(DwView *v, Arena *a, DwUnit *u, Str expr, DwDie type, i32 
                     raw[i] = (u8)((i<8 ? st[n-1].u : st[n-1].hi) >> (i%8 * 8));
                 }
                 s = {raw, k<16 ? (iz)k : 16};
+                s = st[n-1].word && (u64)st[n-1].size<k ? Str{} : s;  // it can't be all there
             } else if (!here.data && n) {
                 s = dwmem(v, st[n-1].u, (i64)k);
             }
@@ -1517,7 +1533,8 @@ static DwObj dwlocate(DwView *v, Arena *a, DwUnit *u, Str expr, DwDie type, i32 
     } else if (!n) {
         r.why = dwgone;
     } else if (value) {
-        if (!fits(a, 32)) {
+        b32 cut = st[n-1].word && dwbytesof(v, type)>st[n-1].size;
+        if (cut || !fits(a, 32)) {
             return dwnone(type, dwodd);
         }
         r.bytes = {alloc<u8>(a, 16), 16};
@@ -2594,6 +2611,78 @@ static DwDie dworigin(DwInfo *d, DwDie e)
     return e;
 }
 
+// Whether a variable is said to be in a local of 32 bits, and is a number
+// or a pointer of more. (An aggregate may be, as TinyGo has only the first
+// part of a slice.)
+static b32 dwmisfit(DwView *v, DwDie e, DwVal loc)
+{
+    DwInfo *d     = v->d;
+    b32     small = 0;
+    DwList  l     = loc.s.data ? DwList{} : dwlist(d, e.u, loc, 1);
+    DwRange k     = {1, 0, 1, loc.s};
+    k = loc.s.data ? k : dwrange(d, &l);
+    while (k.ok && !small) {
+        DwCur c  = {k.expr.len<=16 ? k.expr : Str{}};  // no more is needed
+        b32   is = dwint(&c, 1)==0xed && !dwuleb(&c);
+        u64   i  = dwuleb(&c);
+        is    = is && dwint(&c, 1)==0x9f && !c.bad && c.at==c.b.len && k.lo<k.hi;
+        small = is && v->read(v->ctx, DW_LOCAL, i).size==4;
+        k     = l.u ? dwrange(d, &l) : DwRange{};
+    }
+    for (i32 i = 0; i<4 && small && e.tag; i++) {
+        static u64 const want[] = {DW_AT_type, DW_AT_origin, DW_AT_spec};
+        DwVal at[3] = {};
+        dwattrs(d, &e, want, at, 3);
+        if (at[0].form) {
+            DwDie t  = dwbare(d, dwref(d, e.u, at[0]));
+            i64   as = t.tag==DW_TAG_base ? dwnum(dwattr(d, &t, DW_AT_encoding), 0) : 0;
+            b32   is = as==DW_ATE_signed || as==DW_ATE_unsigned || as==DW_ATE_float ||
+                       dwispointer(t.tag);
+            return is && dwbytesof(v, t)==8;
+        }
+        e = dwref(d, e.u, at[1].form ? at[1] : at[2]);
+    }
+    return 0;
+}
+
+// Why a function's locals can't be trusted, or null: it has such a
+// variable, its inlined calls' included, or too many to look through. No
+// compiler writes that. Its locals were changed since, as wasm-opt does
+// from -O1 on without telling the debug info, so that others may be named
+// there too whose size doesn't show it.
+static Str dwmisfits(DwView *v, DwDie func)
+{
+    static u64 const want[] = {DW_AT_location};
+    DwInfo *d     = v->d;
+    i32     depth = 0;
+    i32     skip  = 0;  // the depth of a function within it, and one
+    for (iz off = func.off; func.tag && d->work>0; d->work--) {
+        DwDie e = dwdie(d, func.u, off);
+        if (e.bad) {
+            break;
+        } else if (!e.tag) {
+            off  = e.at;
+            skip = --depth<skip ? 0 : skip;
+            if (depth <= 0) {
+                break;
+            }
+            continue;
+        }
+        b32   var = !skip && (e.tag==DW_TAG_variable || e.tag==DW_TAG_param);
+        DwVal at  = {};
+        off = dwattrs(d, &e, want, &at, var);
+        if (at.form && dwmisfit(v, e, at)) {
+            return dwmoved;
+        }
+        depth += e.kids;
+        skip   = !skip && e.kids && depth>1 && e.tag==DW_TAG_function ? depth : skip;
+        if (!depth) {
+            break;
+        }
+    }
+    return d->work>0 ? Str{} : dwspent;
+}
+
 // Begin to look at a call. The arena is to have 512 KiB. A listing, or a
 // path, may then read as much again (DwInfo.work), unless it is told less.
 static void dwview(DwView *v, Arena *a)
@@ -2606,6 +2695,7 @@ static void dwview(DwView *v, Arena *a)
     v->vars  = {};
     v->nest  = -1;
     v->part  = 0;
+    v->unfit = {};
     if (v->call < 0) {
         return;
     }
@@ -2619,6 +2709,8 @@ static void dwview(DwView *v, Arena *a)
     v->tmp  = tmp;
     v->part = d->work<0 || v->vars.len>=DW_VARS;
     d->work = DW_LOOK;
+    v->unfit = dwmisfits(v, func);
+    d->work  = DW_LOOK;
 }
 
 // Which of the variables in scope that have its name one is, counted from

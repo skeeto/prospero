@@ -2240,7 +2240,7 @@ static void fuzzlinecheck(LineInfo *li, LineInput *in)
     for (iz i = 0; i < li->files.len; i++) {
         Str path = li->files[i].path;
         assert(path.len>0 && path.len<=LINE_PATHMAX+8);
-        assert(li->files[i].own == lineown(path));
+        assert(!li->files[i].own || lineown(path));
         assert(i>=1000 || linesource(li, path)==i);
     }
     for (iz i = 0; i < li->rows.len; i++) {

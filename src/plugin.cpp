@@ -4994,6 +4994,7 @@ struct PlugView {
     swashm_Instance *inst;
     swashm_Val      *vals;    // its locals
     iz               nvals;
+    b32             *set;     // those that hold something yet
     swashm_Val      *stack;   // DBG_STACK
     iz               nstack;  // -1 until then
 };
@@ -5023,7 +5024,9 @@ static DwWord plugread(void *ctx, i32 kind, u64 i)
         swashm_Global *g = swashm_globalof(v->inst, (i32)i);
         return g ? plugword(swashm_globalget(g)) : DwWord{};
     } else if (kind == DW_LOCAL) {
-        return (iz)i<v->nvals ? plugword(v->vals[i]) : DwWord{};
+        DwWord r = (iz)i<v->nvals ? plugword(v->vals[i]) : DwWord{};
+        r.ok = r.ok && v->set[i];
+        return r;
     }
     if (v->nstack < 0) {
         iz left = DBG_BODY;
@@ -5061,6 +5064,34 @@ static Slice<swashm_Val> pluglocals(Plugin *p, Arena *a, iz frame)
     return r;
 }
 
+// Which of the locals of a frame hold something: its parameters, and what
+// the code before its place sets. No compiler has a variable in another,
+// but wasm-opt may move what sets one to past where the debug info has it.
+static b32 *plugset(Plugin *p, Arena *a, swashm_Frame *at, iz n)
+{
+    b32             *r    = alloc<b32>(a, n);
+    Str              wasm = dbgbytes(p->module);
+    swashm_DebugFunc f    = swashm_debugfuncat(p->module, at->offset);
+    i32              work = 1 << 20;
+    for (iz i = 0; i<n && i<f.nparams; i++) {
+        r[i] = 1;
+    }
+    iz k = f.funcidx<0 ? -1 : (iz)swashm_debugsite(p->module, f.start);
+    for (; k>=0 && k<(iz)at->offset && work; work--) {
+        DwCur c  = {wasm, k};
+        u64   op = dwint(&c, 1);
+        u64   i  = op==WASM_LOCALSET || op==WASM_LOCALTEE ? dwuleb(&c) : (u64)n;
+        if (i < (u64)n) {
+            r[i] = 1;
+        }
+        k = (iz)swashm_debugsite(p->module, k+1);
+    }
+    for (iz i = 0; i<n && (k<0 || !work); i++) {
+        r[i] = 1;  // it can't be told
+    }
+    return r;
+}
+
 // Look at a frame's variables, whose function has debug info (call). The
 // arena is to have 2 MiB.
 static DwView plugview(Plugin *p, Arena *a, PlugFrame *f)
@@ -5074,6 +5105,7 @@ static DwView plugview(Plugin *p, Arena *a, PlugFrame *f)
     v->inst   = at->frame.instance;
     v->vals   = vals.data;
     v->nvals  = vals.len;
+    v->set    = plugset(p, a, &at->frame, vals.len);
     v->nstack = h->kind==HALT_TRAP ? 0 : -1;
     if (h->kind==HALT_TRAP && h->vals) {
         iz *k = h->valsat + 2*f->frame;

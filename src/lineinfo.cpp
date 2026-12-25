@@ -358,22 +358,39 @@ static Str linepath(Arena *a, Str p)
     return !abs && r.len && r[0]=='/' ? cuthead(r, 1) : r;
 }
 
+// Whether a path is in Go's cache of modules, wherever that is: each is in
+// a folder with its version, as y@v1.2.3.
+static b32 linegomod(Str path)
+{
+    for (iz at; (at = find(path, "@v")) >= 0;) {
+        path = cuthead(path, at+2);
+        iz n = 0;
+        for (; n<path.len && path[n]>='0' && path[n]<='9'; n++) {}
+        if (n && n<path.len && path[n]=='.') {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 // Whether a source is the plugin's own, by its path alone, so that it is
 // the same on every computer: not as the releases of Rust (or std's source
 // installed beside it), Emscripten and wasi-sdk, Debian's packages of
 // them, AssemblyScript and MoonBit name their libraries', nor among the
-// headers of clang, a C++ library or a sysroot.
+// headers of clang, a C++ library or a sysroot, TinyGo's included, nor in
+// Go's cache of modules, whose folders have their versions.
 static b32 lineown(Str path)
 {
     static Str at[] = {
         "/rustc/", "/rust/deps/", "/cargo/registry/", "/emsdk/", "wasisdk://", "~lib/",
         "/usr/src/rustc-", "/usr/src/wasi-libc-", "/usr/src/llvm-toolchain-",
+        "<Go ",  // as "<Go type>", which is no file but TinyGo's own code
     };
     static Str in[] = {
         "/rustlib/src/rust/library/", "/.moon/lib/core/", "/include/c++/", "/lib/clang/",
-        "sysroot/include/",
+        "sysroot/include/", "/tinygo/wasi-libc-wasm", "/<Go ",
     };
-    b32 own = 1;
+    b32 own = !linegomod(path);
     for (iz i = 0; i < countof(at); i++) {
         own &= !startswith(path, at[i]);
     }
@@ -381,6 +398,74 @@ static b32 lineown(Str path)
         own &= find(path, in[i]) < 0;
     }
     return own;
+}
+
+// The folder that Go or TinyGo is installed in, by the path of a file that
+// a module of TinyGo's always has of each, or null. It may be any folder,
+// as neither has a name of its own that every install keeps.
+static Str linegoroot(Str path)
+{
+    static Str std[] = {
+        "math/bits/bits.go", "sync/atomic/doc.go", "internal/byteorder/byteorder.go",
+        "unicode/tables.go",
+    };
+    static Str tiny = "/src/runtime/";
+    iz  at   = find(path, tiny);
+    Str name = at>0 ? cuthead(path, at+tiny.len) : Str{};
+    b32 wasm = startswith(name, "arch_tinygowasm") || startswith(name, "runtime_tinygowasm");
+    if (wasm && find(name, "/")<0 && endswith(name, ".go")) {
+        return takehead(path, at);
+    }
+    for (iz i = 0; i < countof(std); i++) {
+        Str root = endswith(path, std[i]) ? cuttail(path, std[i].len) : Str{};
+        if (root.len>5 && endswith(root, "/src/")) {
+            return cuttail(root, 5);
+        }
+    }
+    return {};
+}
+
+// Whether a file is under src or lib where Go or TinyGo is: but not in a
+// folder of src with a dot, which none of their packages has, as a plugin
+// in Go's old layout is in src/example.org where the two are one folder.
+static b32 linegolib(Str path, Str *root, i32 n)
+{
+    for (i32 k = 0; k < n; k++) {
+        b32 in   = path.len>root[k].len && linesame(takehead(path, root[k].len), root[k]);
+        Str rest = in ? cuthead(path, root[k].len) : Str{};
+        Cut c    = cut(cuthead(rest, rest.len<5 ? rest.len : 5), '/');
+        b32 dot  = c.ok && find(c.head, ".")>=0;
+        if (startswith(rest, "/lib/") || (startswith(rest, "/src/") && !dot)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// Tell the libraries of Go and TinyGo from the plugin's own sources, once
+// all of its files are known, unless that would leave none: then it is
+// among them itself.
+static void linegolibs(Slice<LineFile> files)
+{
+    Str root[8];
+    i32 n = 0;
+    for (iz i = 0; i<files.len && n<countof(root); i++) {
+        Str r   = linegoroot(files[i].path);
+        b32 had = !r.len;
+        for (i32 k = 0; k<n && !had; k++) {
+            had = linesame(root[k], r);
+        }
+        if (!had) {
+            root[n++] = r;
+        }
+    }
+    b32 any = 0;
+    for (iz i = 0; i<files.len && n && !any; i++) {
+        any = files[i].own && !linegolib(files[i].path, root, n);
+    }
+    for (iz i = 0; i<files.len && any; i++) {
+        files[i].own = files[i].own && !linegolib(files[i].path, root, n);
+    }
 }
 
 // The file of a name in dir, in base: its place in files, added if new,
@@ -1042,6 +1127,7 @@ static LineInfo lineinfo(Arena *perm, Arena scratch, LineInput *in)
         perm->beg = save;
         r.rows = {};
     } else {
+        linegolibs(x.files);
         r.files  = x.files;
         r.tables = x.tables;
         r.names  = x.names;

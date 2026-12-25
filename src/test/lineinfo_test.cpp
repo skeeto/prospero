@@ -769,6 +769,18 @@ static void test_linepaths(Test *t)
         {"/x",   "/opt/wasi-sysroot/include", "stdio.h", "/opt/wasi-sysroot/include/stdio.h?"},
         {"/x",   "/opt/llvm/lib/clang/23/include", "stddef.h",
          "/opt/llvm/lib/clang/23/include/stddef.h?"},
+        {"/x",   "/home/u/.cache/tinygo/wasi-libc-wasm32-unknown-wasi-generic-v1/include", "a.h",
+         "/home/u/.cache/tinygo/wasi-libc-wasm32-unknown-wasi-generic-v1/include/a.h?"},
+        {"/x",   "/home/u/go/pkg/mod/example.org/y@v1.2.3", "y.go",
+         "/home/u/go/pkg/mod/example.org/y@v1.2.3/y.go?"},
+        {"/x",   "/home/u/y/pkg/mod", "mod.go",        "/home/u/y/pkg/mod/mod.go"},
+        {"/x",   "D:/gomod/example.org/y@v0.12.0-rc.1/z", "z.go",
+         "D:/gomod/example.org/y@v0.12.0-rc.1/z/z.go?"},
+        {"/x",   "/cache/go/mod/a@vb/y@v1.2.3", "y.go", "/cache/go/mod/a@vb/y@v1.2.3/y.go?"},
+        {"/x",   "/home/u/y@v2", "y.go",               "/home/u/y@v2/y.go"},
+        {"/x",   "/home/u", "y@v1",                    "/home/u/y@v1"},
+        {"",     "", "<Go type>",                      "<Go type>?"},
+        {"/x",   "", "<Go interface method>",          "/x/<Go interface method>?"},
     };
     for (iz i = 0; i < countof(cases); i++) {
         Arena     a    = t->perm;
@@ -919,6 +931,73 @@ static void test_lineroom(Test *t)
     expect(t, "room.densemap", li.err.len ? li.err : istr(&a, li.rows.len), "1001");
 }
 
+// Go's and TinyGo's libraries, wherever those are installed: a ? for each
+// that isn't the plugin's own.
+static void test_linego(Test *t)
+{
+    static struct { Str name; Str files; Str want; } cases[] = {
+        {"windows",
+         "C:\\u\\tinygo\\src\\runtime\\arch_tinygowasm.go c:/U/TinyGo/lib/wasi-libc/a.c "
+         "C:/u/tinygo/src/os/file.go C:/u/golang/src/math/bits/bits.go "
+         "C:/u/golang/src/strconv/itoa.go C:/u/golang/a.go C:/u/dice/dice.go C:/u/tinygone/a.go",
+         "?????"},
+        {"unix",
+         "/usr/local/go/src/unicode/tables.go /usr/local/go/src/fmt/print.go "
+         "/usr/local/lib/tinygo/src/runtime/runtime_tinygowasm.go "
+         "/usr/local/lib/tinygo/src/internal/task/task.go /home/u/src/fmt/print.go",
+         "????"},
+        // Go's old layout, in the folder that Go itself is in
+        {"gopath",
+         "/home/u/go/src/math/bits/bits.go /home/u/go/src/vendor/golang.org/x/a.go "
+         "/home/u/go/src/a.go /home/u/go/src/example.org/me/main.go",
+         "???"},
+        // With TinyGo in there too, whichever is found first
+        {"within",
+         "/home/u/go/src/math/bits/bits.go "
+         "/home/u/go/src/example.org/tinygo/src/runtime/arch_tinygowasm.go "
+         "/home/u/go/src/example.org/tinygo/lib/a.c /home/u/go/src/example.org/me/main.go",
+         "???"},
+        // Among Go's packages, where nothing tells which is the plugin
+        {"among", "/usr/local/go/src/math/bits/bits.go /usr/local/go/src/app/main.go", ""},
+        // A folder of projects isn't Go's for having some of its names
+        {"none",
+         "/home/u/src/runtime/main.go /home/u/src/math/a.go /home/u/src/runtime/tinygo/a.go "
+         "/home/u/src/runtime/host_tinygo.go "
+         "/src/runtime/arch_tinygowasm.go /src/math/bits/bits.go /src/a.go",
+         ""},
+    };
+    for (iz i = 0; i < countof(cases); i++) {
+        Arena a = t->perm;
+        Buf   b(&a, 1024);
+        i32   n = 0;
+        putbyte(&b, 0);
+        for (Cut c = {{}, cases[i].files, 1}; c.tail.len; n++) {
+            c = cut(c.tail, ' ');
+            print(&b, c.head);
+            print(&b, "\0\0\0\0");
+        }
+        putbyte(&b, 0);
+        Str       names = finish(&b);
+        LineInput in    = {};
+        in.code    = 0x1000;
+        in.codelen = 0x100;
+        in.line    = litable(&a, 4, names, liprogram(&a, "@10 .5 +4 $"));
+        LineInfo li = liread(&a, &in);
+        Buf      got(&a, 64);
+        for (iz k = 0; k < li.files.len; k++) {
+            print(&got, li.files[k].own ? Str(".") : Str("?"));
+        }
+        Str name = concat(&a, "go.", cases[i].name);
+        expect(t, concat(&a, name, ".files"), li.err.len ? li.err : istr(&a, li.files.len), istr(&a, n));
+        Str is = finish(&got);
+        Buf want(&a, 64);
+        for (i32 k = 0; k < n; k++) {
+            print(&want, k<cases[i].want.len ? Str("?") : Str("."));
+        }
+        expect(t, name, is, finish(&want));
+    }
+}
+
 static void test_lineinfo(Test *t)
 {
     test_linemodules(t);
@@ -928,5 +1007,6 @@ static void test_lineinfo(Test *t)
     test_linework(t);
     test_linemaps(t);
     test_linepaths(t);
+    test_linego(t);
     test_lineroom(t);
 }

@@ -241,6 +241,11 @@ module in the plugins folder.
 
       $ uv run addmanifest.py myplug.wasm myplug.json
 
+  TinyGo makes a far smaller module of the same source, its manifest
+  added likewise:
+
+      $ tinygo build -target=wasip1 -buildmode=c-shared -no-debug -o myplug.wasm
+
 - C with Emscripten, as a standalone module on WASI, without an entry:
 
       $ emcc -O2 -sSTANDALONE_WASM -sPURE_WASI -Wno-experimental --no-entry \
@@ -351,8 +356,8 @@ info:
 - MoonBit: a debug build (`moon build --target wasm-gc` without
   `--release`), which writes a source map.
 - AssemblyScript: `--sourceMap`.
-
-Go writes none for Wasm.
+- TinyGo: any build without `-no-debug`. To debug, use `-opt=0` (see
+  "Debugging a plugin"). Go's own compiler writes none for Wasm.
 
 A source map is read only from the module's own folder: the file that
 the module names, whatever folder it gives, or else the one with the
@@ -440,9 +445,10 @@ What to know:
 - **There is no limit of fuel or time** while a plugin is debugged. Its
   tool calls run one at a time, and while one of its calls is stopped,
   every session that needs the plugin waits.
-- **Steps stay in your own code.** A toolchain's, such as Rust's std or
-  Emscripten's libc, is run through even where it has lines. Stepping
-  in still stops in a function of yours that it calls, as a closure.
+- **Steps stay in your own code.** A toolchain's, such as Rust's std,
+  Emscripten's libc or Go's packages, is run through even where it has
+  lines, as are the modules in Go's module cache. Stepping in still
+  stops in a function of yours that it calls, as a closure.
 - **Breakpoints are kept** when Prospero closes. Set on a line without
   code, one goes to the next line of its function with some.
 - **An optimized build** (RelWithDebInfo) has its code moved and
@@ -451,6 +457,13 @@ What to know:
   wrong one, as the compiler says where they are. Trust only a Debug
   build's. A function compiled into its caller still shows in the
   stack, and is stepped into and out of as if it were called.
+- **With TinyGo**, build with `-opt=0`. It runs wasm-opt on every module,
+  which from `-opt=1` on puts variables in other places than the debug
+  info has them, so that one may show another's value. Where the code
+  gives that away, Prospero shows none: "its debug info doesn't fit its
+  code". The same goes for any optimized module put through wasm-opt with
+  `-g`. At `-opt=0` too, a variable has a value only in the parts of its
+  function that the debug info covers, else "optimized away here".
 - **A source is found** at the path that the line info gives it. For a
   plugin built on another computer, a file below the session's folder
   whose path ends the same is taken for it. The sources of a plugin that
