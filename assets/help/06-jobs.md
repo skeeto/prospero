@@ -203,14 +203,18 @@ are its own, in its worktree.
 ### Subagents on other hosts
 
 A task may run on one of your [remote hosts](help:hosts) instead: the
-agent's task tool names it as `host`, and on Windows that includes
-each WSL distro, as when the agent works in Windows but needs Linux.
-The subagent is a session there, under that host's own configuration,
-tools and permissions, and only its report comes back. Its role and
-model are that host's, and it starts in Plan mode if its parent plans,
-else in Build. In a WSL distro it works in its parent's folder as the
-distro sees it (`C:\work` is `/mnt/c/work`); over ssh, in its home
-directory, sharing no files with this machine.
+agent's task tool names it as `host`, and on Windows that includes each
+WSL distro, as when the agent works in Windows but needs Linux. The
+subagent is a session there, under that host's own configuration, tools
+and permissions, and only its report comes back. Its role and model are
+that host's, and it starts in Plan mode if its parent plans, else in
+Build. Its commands get no more of the
+[network](help:permissions#network) than its parent's do, also when you
+change that while it works; a host whose engine is too old to hold them
+to it gets no such subagent until you deploy a new one. In a WSL distro
+it works in its parent's folder as the distro sees it (`C:\work` is
+`/mnt/c/work`); over ssh, in its home directory, sharing no files with
+this machine.
 
 Its parent's engine reaches the host itself, as its shell could run
 `ssh` or `wsl.exe`, so this needs no window. The window reaches it

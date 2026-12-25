@@ -880,8 +880,9 @@ static Str taskdesc(Arena *a, ToolEnv *te)
     if (te->hosts.len) {
         print(&b, "\nHosts: a subagent runs here unless host names one of "
                   "these. There it works under that host's own settings and "
-                  "permissions, in cwd, and only its report comes back; role "
-                  "and model are that host's.");
+                  "permissions, with no more of the network than your "
+                  "commands have, in cwd, and only its report comes back; "
+                  "role and model are that host's.");
         print(&b, te->hosts);
     }
     if (te->ctr) {

@@ -835,7 +835,7 @@ static void test_events(Test *t)
                "\"cut\",\"uncut\",\"approve\",\"endpoint.auth\",\"endpoint.logout\","
                "\"term.open\",\"term.input\",\"term.resize\",\"term.ack\",\"term.close\","
                "\"fs.read\",\"fs.stat\",\"pause\",\"continue\",\"skill.fetch\","
-               "\"grants\",\"grant\",\"effort\",\"plugins\",\"debug\"],"
+               "\"grants\",\"grant\",\"effort\",\"plugins\",\"debug\",\"task.network\"],"
                "\"caps\":[\"close.forget\",\"config.refresh\",\"file.base64\",\"desktop\","
                "\"subagents\",\"rename\",\"title.by\",\"archive\",\"group\",\"draft\","
                "\"compact\",\"model\",\"gauge\",\"answer.always\",\"scratch\","
@@ -846,7 +846,8 @@ static void test_events(Test *t)
                "\"cut\",\"approve\",\"files.path\",\"sessions.mention\",\"fork.cwd\",\"endpoint.auth\",\"endpoint.copilot\","
                "\"term\",\"term.host\",\"pdf\",\"fs\",\"pause\",\"skill.fetch\",\"term.edit\",\"term.run\",\"term.marks\","
                "\"grants\",\"effort\",\"plan.clear\",\"command\",\"new.group\",\"plugins\","
-               "\"plugin.notify\",\"plugin.compact\",\"grants.sandbox\",\"debug\"]}");
+               "\"plugin.notify\",\"plugin.compact\",\"grants.sandbox\",\"debug\","
+               "\"task.network\"]}");
         b.len = 0;
         w = {&b};
         putobject(&w);

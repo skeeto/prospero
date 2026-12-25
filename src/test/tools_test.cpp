@@ -1084,7 +1084,8 @@ static void test_tools(Test *t)
         Str hd = jsonstr(jsonget(ht, "description"));
         expect(t, "task hosts described", istr(a, endswith(hd, "\nHosts: a subagent runs "
                "here unless host names one of these. There it works under that host's "
-               "own settings and permissions, in cwd, and only its report comes back; "
+               "own settings and permissions, with no more of the network than your "
+               "commands have, in cwd, and only its report comes back; "
                "role and model are that host's.\n- deb: Linux (WSL) on this machine")), "1");
         te.hosts = {};
 

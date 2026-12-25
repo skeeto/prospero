@@ -592,27 +592,27 @@ session's denies (of `external` and `localhost`, each allows what the
 other denies), and naming one is refused once the user has switched the
 session to a shell that denies it; one that only denies more the agent
 may pick. A subagent has no more than its parent has now, whatever shell
-it started in (to give it more, switch the session at the top), and a
-shell that stands in for one not found is held to that one's network
-too. So is a shell whose section is removed or renamed, to what Prospero
-last saw there with the session open, until the user picks the
-session's shell again (`/shell NAME`, for the same one too). A subagent
-whose parent's records cannot be read is denied all that `[sandbox]` or
-any `[shell]` section denies. Where a session's network is limited, a
-task's container with `network` asks in Bypass mode too, also when that
-is turned on as it waits. A job that is running keeps the network it
-started with. Only the sandbox holds commands to less than `full`, so
-they are refused where it cannot, under `auto` as under `required`:
-`mode = off`, a shell with `sandbox = no` that does not say `network =
-full`, no sandbox on this system, Landlock (TCP ports alone, by number),
-Prospero running as root on Linux (bubblewrap leaves root its
-capabilities, and systemd obeys it), and on Windows Git Bash and WSL. On
-Linux `external` also takes `pasta` (the package `passt`), beside the
-`bwrap` that is set or in `/usr/bin`, and neither it nor `localhost`
-works with a bubblewrap installed setuid root. A value Prospero does not
-know counts as `none`, with a warning. A thin engine with no `network`
-of its own denies what any computer connected does, as with `mode`; an
-older engine ignores it.
+it started in, and on another host too (`docs/remote.md`); to give it
+more, switch the session at the top. A shell that stands in for one not
+found is held to that one's network too. So is a shell whose section is
+removed or renamed, to what Prospero last saw there with the session
+open, until the user picks the session's shell again (`/shell NAME`, for
+the same one too). A subagent whose parent's records cannot be read is
+denied all that `[sandbox]` or any `[shell]` section denies. Where a
+session's network is limited, a task's container with `network` asks in
+Bypass mode too, also when that is turned on as it waits. A job that is
+running keeps the network it started with. Only the sandbox holds
+commands to less than `full`, so they are refused where it cannot, under
+`auto` as under `required`: `mode = off`, a shell with `sandbox = no`
+that does not say `network = full`, no sandbox on this system, Landlock
+(TCP ports alone, by number), Prospero running as root on Linux
+(bubblewrap leaves root its capabilities, and systemd obeys it), and on
+Windows Git Bash and WSL. On Linux `external` also takes `pasta` (the
+package `passt`), beside the `bwrap` that is set or in `/usr/bin`, and
+neither it nor `localhost` works with a bubblewrap installed setuid
+root. A value Prospero does not know counts as `none`, with a warning. A
+thin engine with no `network` of its own denies what any computer
+connected does, as with `mode`; an older engine ignores it.
 
 macOS holds IP sockets by address. Under `external` a program connects
 to no address of this computer, those on its LAN too, and to nothing by

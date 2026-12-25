@@ -180,19 +180,27 @@ there); a thin one also runs the plugins this computer delivers
 out of the sidebar until it is connected.
 
 The agent's task tool may start a subagent on a remote (one reached by
-`exec` included, as `via = exec`), or on Windows in a WSL distro, by its name (`host`), with `cwd` there. The parent's
-engine links to it as the window would, with `new {task}`, so this
-works with no window too: the subagent is a session there, under that
-host's configuration, tools and asks, in Plan mode if its parent plans
-and else Build, with that host's role and model (the call's, the
-role's, the parent's ENDPOINT/MODEL if it has that endpoint, else its
-default). In a distro it starts in the parent's directory as the
-distro sees it, under `/mnt`; over ssh in its home. It writes its
-report in its log (`task.report`), and the parent's call ends with it.
-The window reaches the subagent by the same name, nests it under its
-parent, and answers its asks; with no window to show it, they are
-denied at their deadline. `subagents = no` leaves a remote out.
-Deploys to one destination take turns, so the window and an engine
+`exec` included, as `via = exec`), or on Windows in a WSL distro, by its
+name (`host`), with `cwd` there. The parent's engine links to it as the
+window would, with `new {task}`, so this works with no window too: the
+subagent is a session there, under that host's configuration, tools and
+asks, in Plan mode if its parent plans and else Build, with that host's
+role and model (the call's, the role's, the parent's ENDPOINT/MODEL if
+it has that endpoint, else its default). Its commands have no more of
+the network than its parent's have, whatever limits those (`[sandbox]`,
+the shell's section, the Permissions pane), and follow a change of that
+as they do here (`docs/configuration.md`, "The sandbox"). Only a sandbox
+holds them to it, so there they then run in one even under `mode = off`,
+or are refused where that host has none. The parent's engine says it in
+`new {task: {network}}` and `task.network`, and starts no subagent of a
+session so limited on an engine before 0.27.0, which would ignore it.
+The rest of `[sandbox]` is that host's own. In a distro it starts in the
+parent's directory as the distro sees it, under `/mnt`; over ssh in its
+home. It writes its report in its log (`task.report`), and the parent's
+call ends with it. The window reaches the subagent by the same name,
+nests it under its parent, and answers its asks; with no window to show
+it, they are denied at their deadline. `subagents = no` leaves a remote
+out. Deploys to one destination take turns, so the window and an engine
 never upload over each other.
 
 A desktop helper there for the platform,

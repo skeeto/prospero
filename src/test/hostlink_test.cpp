@@ -122,5 +122,11 @@ static void test_hostlink(Test *t)
            "{\"cmd\":\"new\",\"id\":1,\"cwd\":\"~\",\"attended\":0,\"model\":\"big\","
            "\"fallback\":0,\"task\":{\"parent\":\"20260101-000000-aaaa\",\"call\":\"c\","
            "\"depth\":2,\"hop\":0,\"plan\":0,\"title\":\"\",\"via\":\"ssh\",\"prompt\":\"p\"}}");
+    k.net = SBNET_NONE;
+    expect(t, "farline limited", farline(&a, &k),
+           "{\"cmd\":\"new\",\"id\":1,\"cwd\":\"~\",\"attended\":0,\"model\":\"big\","
+           "\"fallback\":0,\"task\":{\"parent\":\"20260101-000000-aaaa\",\"call\":\"c\","
+           "\"depth\":2,\"hop\":0,\"plan\":0,\"network\":\"none\",\"title\":\"\","
+           "\"via\":\"ssh\",\"prompt\":\"p\"}}");
     cfgfree(c);
 }

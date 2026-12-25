@@ -2459,6 +2459,11 @@ fake_provider.SCENARIOS["far_attend_b"] = sc_far_ask_b
 for _name in ("far_old", "far_never", "far_wsl", "far_wsl_boot", "far_exec", "relay_far"):
     fake_provider.SCENARIOS[_name] = sc_far_task
     fake_provider.SCENARIOS[_name + "_b"] = sc_far_task_b
+fake_provider.SCENARIOS["far_network"] = F.sc_bypass  # the calls a prompt names (do)
+fake_provider.SCENARIOS["far_network_b"] = F.sc_bypass
+for _name in ("far_network_live", "far_network_old"):
+    fake_provider.SCENARIOS[_name] = F.sc_bypass
+    fake_provider.SCENARIOS[_name + "_b"] = sc_relay_far_plugin_b  # FARPLUG's calls
 
 FAKEWSL = FAKE + r"""
 # wsl.exe: -l -q lists Ubuntu in UTF-16, as it does by default, and so
@@ -2706,6 +2711,209 @@ def far_old(t):
                                      and "update the engine" in r["text"] for r in te),
                 f"tool.ends {te}")
         t.check(not f.ykids(), "nothing made there")
+    finally:
+        f.quit()
+
+
+def do(*items):
+    """A prompt for F.sc_bypass: these calls, in one response."""
+    return "do " + json.dumps(items)
+
+
+def loopserver():
+    """A server on this machine's loopback, which greets, and the command
+    that asks it."""
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(8)
+
+    def serve():
+        while True:
+            try:
+                c, _ = srv.accept()
+            except OSError:
+                return
+            c.sendall(b"loop-ok\n")
+            c.close()
+    threading.Thread(target=serve, daemon=True).start()
+    ask = ("import socket,sys; s=socket.create_connection((sys.argv[1], int(sys.argv[2])), 5); "
+           "print(s.recv(9).decode())")
+    return srv, f"/usr/bin/python3 -c '{ask}' 127.0.0.1 {srv.getsockname()[1]}"
+
+
+def farpicks(f, sid):
+    """What a subagent's log on y says of its sandbox, record by record."""
+    return [(r["picked"], r["by"]) for r in f.ylog(sid) if r.get("ev") == "sandbox"]
+
+
+def farcalls(f, sid):
+    """The results of its calls there, in order."""
+    return [r.get("text", "") for r in f.ylog(sid) if r.get("ev") == "tool.end"]
+
+
+def until(what, pred, timeout=20):
+    deadline = time.monotonic() + timeout
+    while not pred():
+        if time.monotonic() > deadline:
+            raise Failure(f"never: {what}")
+        time.sleep(0.05)
+
+
+@scenario
+def far_network(t):
+    """A subagent on another host has no more of the network than its
+    parent's commands: with none picked for its parent, it has none there,
+    under mode = off there too, nor does a subagent of its own; it is told
+    so, and in its log, by which it is opened again; and its own pane gives
+    it no more. With nothing picked, that host's configuration alone
+    counts."""
+    if os.name == "nt":
+        return "skip"
+    t.write_config(t.args.url, "[sandbox]\nmode = off\n")
+    srv, con = loopserver()
+    f = Far(t, "far_network")
+    y = Client(t)
+    try:
+        def run(net):
+            sid = f.x.call("new", cwd=t.work, model=f.model, endpoint="fake")["sid"]
+            if net:
+                r = f.x.call("grant", sid=sid, network=net)
+                t.check(r.get("ok") == 1, f"picked: {r}")
+            deep = {"description": "Deep", "model": f.model, "prompt": do(("shell", {"command": con}))}
+            far = {"description": "Far", "host": "y", "cwd": t.work, "model": F.second(f.model),
+                   "prompt": do(("shell", {"command": con}), ("task", deep))}
+            f.x.send("prompt", sid=sid, text=do(("task", far)))
+            f.ends(sid)
+            return [k for k in f.ykids() if k["parent"] == sid][0]["sid"]
+
+        kid = run("")
+        got = farcalls(f, kid)
+        t.check(len(got) == 2 and "loop-ok" in got[0] and "loop-ok" in got[1] and
+                not farpicks(f, kid), f"no limit: {got} {farpicks(f, kid)}")
+
+        kid = run("none")
+        got = farcalls(f, kid)
+        t.check(len(got) == 2 and not any("loop-ok" in x for x in got), f"none: {got}")
+        t.check(farpicks(f, kid) == [({"parent": "none"}, "parent")],
+                f"in its log: {farpicks(f, kid)}")
+        log = f.ylog(kid)
+        tools = [r for r in log if r.get("ev") == "prefix"][0]["tools"]
+        t.check("no network" in tools, "the shell tool's description there")
+
+        # As the window has it there, opened by its log: closed since
+        y.attach()
+        y.call("hello")
+        deep = [r["child"] for r in log if r.get("ev") == "tool.end" and r.get("child")][0]
+        by = "network = none for the session on another host that this one works for"
+        for sid in (deep, kid):
+            t.check(y.call("open", sid=sid).get("ok") == 1, "opened")
+            g = y.call("grants", sid=sid)
+            p = g.get("picks", {})
+            t.check(g.get("network") == "none" and p.get("network") == "" and
+                    p["default"].get("network") == "none" and
+                    p["default"].get("network_by") == by and
+                    p["default"].get("sandbox") == "on", f"its pane: {g.get('network')} {p}")
+            r = y.call("grant", sid=sid, network="full")
+            t.check(not r.get("ok") and "more than allowed by " + by in r.get("err", ""),
+                    f"no more: {r}")
+            r = y.call("grant", sid=sid, sandbox="off")
+            t.check(not r.get("ok") and "works for runs its commands sandboxed" in r.get("err", ""),
+                    f"nor out of the sandbox: {r}")
+        own = y.call("new", cwd=t.work, model=f.model, endpoint="fake")["sid"]
+        r = y.call("task.network", sid=own, network="none")
+        t.check(not r.get("ok") and "not the subagent" in r.get("err", ""), f"no subagent: {r}")
+    finally:
+        if y.stream:
+            y.stream.disconnect()
+        f.quit()
+        srv.close()
+
+
+@scenario
+def far_network_live(t):
+    """The network changed for a session as its subagent on another host
+    works holds that one from its next command on, and a subagent of its
+    own there; changed back, they have it again. The agent there is told
+    each time."""
+    if os.name == "nt":
+        return "skip"
+    srv, con = loopserver()
+    f = Far(t, "far_network_live")
+    wait = "while [ ! -f {} ]; do sleep 0.05; done; echo waited"
+    deep = {"description": "Deep", "model": f.model, "prompt": do(("shell", {"command": con}))}
+    FARPLUG["calls"] = [("shell", {"command": con}),
+                        ("shell", {"command": wait.format("flag1"), "timeout": 60}),
+                        ("shell", {"command": con}), ("task", deep),
+                        ("shell", {"command": wait.format("flag2"), "timeout": 60}),
+                        ("shell", {"command": con})]
+    try:
+        sid = f.parent(prompt=do(("task", {"description": "Far", "host": "y", "cwd": t.work,
+                                           "model": F.second(f.model), "prompt": "Go."})))
+        kid = f.x.wait(lambda r: r.get("ev") == "task.host" and r.get("sid") == sid,
+                       20, "named")["child"]
+        for i, (net, said) in enumerate((("none", "none"), ("", "full"))):
+            until(f"wait {i+1}", lambda: len(farcalls(f, kid)) == (1, 4)[i])
+            r = f.x.call("grant", sid=sid, network=net)
+            t.check(r.get("ok") == 1, f"picked {net!r}: {r}")
+            until(f"{said} there", lambda: len(farpicks(f, kid)) == i + 1)
+            t.check(farpicks(f, kid)[-1] == ({"parent": said}, "parent"),
+                    f"in its log: {farpicks(f, kid)}")
+            with open(os.path.join(t.work, f"flag{i+1}"), "w"):
+                pass
+        end = f.ends(sid)
+        t.check(end.get("why") == "done", f"turn end {end}")
+        got = farcalls(f, kid)
+        t.check(["loop-ok" in x for x in got] == [True, False, False, False, False, True],
+                f"its calls: {got}")
+        told = [r["text"] for r in f.ylog(kid)
+                if r.get("ev") == "notice" and r.get("kind") == "sandbox"]
+        t.check(len(told) == 2 and "no network" in told[0] and
+                "They have the network again" in told[1], f"told: {told}")
+    finally:
+        f.quit()
+        srv.close()
+
+
+@scenario
+def far_network_old(t):
+    """A host whose engine cannot be told of a limited network (no cap
+    task.network): a limited session's call fails, saying to update it,
+    and nothing is made there; one with no limit works, until the user
+    limits it, which stops its subagent there."""
+    if os.name == "nt":
+        return "skip"
+    f = Far(t, "far_network_old", yenv=dict(t.env, PROSPERO_TEST_DROPCAP="task.network"))
+    FARPLUG["calls"] = [("shell", {"command": "echo $$ > far.pid; exec sleep 30", "timeout": 60})]
+    go = do(("task", {"description": "Far", "host": "y", "cwd": t.work,
+                      "model": F.second(f.model), "prompt": "Go."}))
+    why = ("the user allows this session's commands no network, and the engine there is too old "
+           "to hold a subagent's to that. Ask the user to update the engine there")
+    try:
+        sid = f.x.call("new", cwd=t.work, model=f.model, endpoint="fake")["sid"]
+
+        def pick(net):
+            r = f.x.call("grant", sid=sid, network=net)
+            t.check(r.get("ok") == 1, f"picked {net!r}: {r}")
+
+        def ends():
+            return [r for r in f.x.records if r.get("ev") == "tool.end" and r.get("sid") == sid]
+        pick("none")
+        f.x.send("prompt", sid=sid, text=go)
+        f.ends(sid)
+        te = ends()
+        t.check(len(te) == 1 and te[0]["status"] == "error" and
+                "No subagent was started on y: " + why in te[0]["text"], f"refused: {te}")
+        t.check(not f.ykids(), "nothing made there")
+
+        pick("")
+        f.x.send("prompt", sid=sid, text=go)
+        pid = farpid(t)
+        pick("none")
+        f.ends(sid, 2)
+        te = ends()
+        t.check(len(te) == 2 and te[1]["status"] == "error" and
+                "The subagent on y was stopped: " + why in te[1]["text"], f"stopped: {te[1:]}")
+        t.check(gone(pid, 10), "the command there stopped")
     finally:
         f.quit()
 

@@ -240,12 +240,12 @@ picker or `/shell NAME`:
 The other way too: `network = full` in a shell where `[sandbox]` says
 `none`. The agent never picks a shell that allows what the session's
 denies, and its subagents get no more than it does, also those started
-before you switched. A job that is already running keeps the network it
-started with: stop it if it should not. If the shell you chose is not
-found, the one that commands run in instead is held to its network too,
-and if you remove or rename its section, the session still is, as it was
-when last open, until you pick its shell again (`/shell NAME`, for the
-same one too).
+before you switched and those on other hosts. A job that is already
+running keeps the network it started with: stop it if it should not. If
+the shell you chose is not found, the one that commands run in instead
+is held to its network too, and if you remove or rename its section, the
+session still is, as it was when last open, until you pick its shell
+again (`/shell NAME`, for the same one too).
 
 Only the sandbox holds commands to it, so where they cannot run in one
 that does, they are refused, even under `mode = auto`: with `mode =

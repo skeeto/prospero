@@ -530,6 +530,8 @@ enum : i32 {
 struct SbPick {
     i32 box;  // BOX_*
     i32 net;  // 1 + SBNET_*, 0 if not picked
+    i32 far;  // 1 + SBNET_*, not picked: what the session on another host
+              // that this one works for allows (farnet), 0 if none said
 };
 
 static Str const boxnames[] = {"", "on", "off"};
@@ -3569,6 +3571,7 @@ static void fartick(Engine *, Arena, i64);
 static void farinit(Engine *, Arena);
 static void fardistros(Engine *, Str);
 static void farattend(Engine *, Arena);
+static void farlimits(Engine *, Arena);
 static Str  farhostsdesc(Engine *, Arena *, Arena);
 static HostLink *farbyout(Engine *, u64);
 static void farmail(Engine *, Arena, HostLink *, Record);
@@ -6776,6 +6779,7 @@ static void cfgapply(Engine *e, Arena scratch)
         netkeep(s, scratch);
     }
     netparked(e);
+    farlimits(e, scratch);
     plugsync(e, scratch);
     e->trashat = os_ticks(e->os);  // by trash_days as it is now
     Buf   b(&scratch, 128);
@@ -8501,14 +8505,29 @@ static b32 ownshell(Session *s, Shell *sh)
     return s && (sh==&s->te.shell || sh->name==s->te.shell.name);
 }
 
+// The network (SBNET_*) that a session on another host allows session s,
+// which works for it, or an ancestor here that does: as its engine said
+// when it made the subagent, and since (farlimits, cmdtasknet).
+static i32 farnet(Engine *e, Session *s)
+{
+    i32 r = SBNET_FULL;
+    for (iz i = -1; s && i < s->ups.len; i++) {
+        UpLevel l = uplevel(e, s, i);
+        r |= l.pick.far ? l.pick.far-1 : (i32)SBNET_FULL;
+    }
+    return r;
+}
+
 // The sandbox picked for session s's commands (BOX_*): its own pick, else
 // the nearest ancestor's. A subagent's is never off where its parent's
-// commands run sandboxed, whichever came first. conf is the mode without
-// it (sandboxconf).
+// commands run sandboxed, whichever came first, nor where its parent is
+// on another host and limits its network, which only the sandbox can hold
+// it to. conf is the mode without it (sandboxconf).
 static i32 boxpick(Engine *e, Session *s, i32 conf)
 {
-    i32 r   = BOX_DEFAULT;
-    b32 out = 1;  // the parent's run unsandboxed
+    b32 far = farnet(e, s) != SBNET_FULL;
+    i32 r   = far ? BOX_ON : BOX_DEFAULT;
+    b32 out = !far;  // the parent's run unsandboxed
     for (iz i = s ? s->ups.len-1 : -2; i >= -1; i--) {
         UpLevel l    = uplevel(e, s, i);
         i32     pick = l.pick.box==BOX_OFF && !out ? (i32)BOX_DEFAULT : l.pick.box;
@@ -8568,7 +8587,8 @@ struct NetSays {
     b32      gone;  // its section is no longer there (NetHold)
     Str      lost;  // or an ancestor, by its id, whose log cannot be read
     i32      pick;  // or picked in the Permissions pane, for s 1, or for an
-                    // ancestor 2
+                    // ancestor 2, or as a session on another host has it,
+                    // 3 (farnet)
 };
 
 // All that do, each for what those before it do not deny.
@@ -8689,24 +8709,29 @@ static void levelnets(Engine *e, Session *s, iz i, NetWhy *w)
     }
 }
 
+// What shell sh is denied of itself, or by what is picked for the session
+// in its place, and as a session on another host has it, which holds
+// every shell.
 static i32 shellnetown(Engine *e, Session *s, Shell *sh)
 {
     NetWhy w    = {};
+    i32    far  = farnet(e, s);
     i32    pick = netpick(e, s, -1);
     if (pick && ownshell(s, sh)) {
-        return pick-1;
+        return (pick-1) | far;
     }
     shellnets1(e, s, sh, pick, &w);
-    return w.net;
+    return w.net | far;
 }
 
 // What limits the network of commands in shell sh: of itself, and as
 // session s's own shell is limited, or what is picked for the session
 // in its place, and every ancestor's, as it is now, or by its log as
-// upfresh read it, where it is not in memory or another process's. One
-// whose log cannot be read may have had any shell: all that any is
-// denied. So no shell the agent names, nor a subagent it started before
-// the user switched its shell, has more than the user allows the agent.
+// upfresh read it, where it is not in memory or another process's, and
+// what a session on another host allows. One whose log cannot be read
+// may have had any shell: all that any is denied. So no shell the agent
+// names, nor a subagent it started before the user switched its shell,
+// has more than the user allows the agent.
 static NetWhy shellnets(Engine *e, Session *s, Shell *sh)
 {
     NetWhy w    = {};
@@ -8725,6 +8750,7 @@ static NetWhy shellnets(Engine *e, Session *s, Shell *sh)
             netsays(&w, {s, {}, shellanynet(e, s, s->perm), 0, u->sid, 0});
         }
     }
+    netsays(&w, {s, {}, farnet(e, s), 0, {}, 3});
     return w;
 }
 
@@ -8750,8 +8776,10 @@ static Str shellnetsay(Engine *e, Session *s, Arena *a, Shell *sh)
         } else if (x->pick) {
             print(&b, "network = ");
             print(&b, sbnetnames[x->net]);
-            print(&b, x->pick==1 ? Str(" in the Permissions pane")
-                                 : Str(" in the Permissions pane of a session this one "
+            print(&b, x->pick==1 ? Str(" in the Permissions pane") :
+                      x->pick==2 ? Str(" in the Permissions pane of a session this one "
+                                       "works for")
+                                 : Str(" for the session on another host that this one "
                                        "works for"));
         } else if (x->gone || shellownnet(e, x->name).len) {
             print(&b, "[shell ");
@@ -9052,7 +9080,8 @@ static ToolEnv sandboxenv(Session *s)
 
 // What is picked for a session in the Permissions pane, all of it, in its
 // log: in a sandbox record as it is picked, and in a shell record, as a
-// shell may take its place (cmdshell).
+// shell may take its place (cmdshell). With it, as parent, the network
+// that a session on another host allows it.
 static void putpicks(JsonOut *w, SbPick p)
 {
     putkey(w, "picked");
@@ -9063,7 +9092,21 @@ static void putpicks(JsonOut *w, SbPick p)
     if (p.net) {
         putstrkey(w, "network", sbnetnames[p.net-1]);
     }
+    if (p.far) {
+        putstrkey(w, "parent", sbnetnames[p.far-1]);
+    }
     putend(w);
+}
+
+// Log what s->pick has now, as it changed: by "user" in the Permissions
+// pane, or by "parent", a session on another host.
+static void logpicks(Session *s, Arena scratch, Str by)
+{
+    Buf   b(&scratch, 256);
+    EvOut w = sbegin(s, &b, EV_SANDBOX);
+    putpicks(&w.json, s->pick);
+    putstrkey(&w.json, "by", by);
+    ssend(s, &w);
 }
 
 // As a record j has it, if it does. A value unknown here is a later
@@ -9074,8 +9117,10 @@ static void getpicks(SbPick *p, Json *j)
     if (x->type == JSON_OBJECT) {
         Str box = jsonstr(jsonget(x, "sandbox"));
         Str net = jsonstr(jsonget(x, "network"));
+        Str far = jsonstr(jsonget(x, "parent"));
         p->box = !box.len ? BOX_DEFAULT : box=="off" ? BOX_OFF : BOX_ON;
         p->net = net.len ? 1 + sbnetof(net) : 0;
+        p->far = far.len ? 1 + sbnetof(far) : 0;
     }
 }
 
@@ -30000,6 +30045,7 @@ struct NewTask {
     Str distro;  // with wsl, this distro's name there
     Str relay;   // the link's token, if it offers its models (relay.cpp)
     Str prompt;
+    i32 net;     // SBNET_*: no more of the network than the parent has
     i32 depth;   // 1..TASK_DEPTH
     i32 hop;     // 0..HOP_MAX
     b32 plan;    // the parent plans
@@ -30033,6 +30079,7 @@ static NewTask newtaskof(Json *t)
     r.distro = jsonstr(jsonget(t, "distro"));
     r.relay  = jsonstr(jsonget(t, "relay"));
     r.prompt = jsonstr(jsonget(t, "prompt"));
+    r.net    = sbnetof(jsonstr(jsonget(t, "network")));
     r.plan   = jsonflag(jsonget(t, "plan"), 0);
     r.bypass = jsonflag(jsonget(t, "bypass"), 0);
     i64 depth = jsonint(jsonget(t, "depth"), 1);
@@ -30099,7 +30146,8 @@ static Str groupwhy(Str name, Str bad)
 // else the role's, else the parent's own if this host has its endpoint
 // (taskmodel), its first turn the task's, its report a task.report, in
 // Bypass mode if task.bypass says so (a container of its own with no
-// network, hostlink.cpp) and its parent does not plan.
+// network, hostlink.cpp) and its parent does not plan, and its commands
+// with no more of the network than task.network, its parent's (farnet).
 // With worktree {name?}, it works in a worktree of its own (wtnew), and
 // with side_of SID as well, it is a worktree session started from that
 // session, under which a sidebar shows it: fresh, with none of its
@@ -30287,6 +30335,7 @@ static void cmdnew(Engine *e, Arena scratch, i64 id, Json *j)
         s->rvia     = clone(&s->perm, task.via);
         s->rdistro  = clone(&s->perm, task.distro);
         s->rrelay   = clone(&s->perm, task.relay);
+        s->pick.far = task.net ? 1 + task.net : 0;
         s->intask   = 1;
         s->tbegan   = os_time(e->os);
         s->hop      = task.hop;
@@ -30351,6 +30400,9 @@ static void cmdnew(Engine *e, Arena scratch, i64 id, Json *j)
     s->scratch = newscratch(e, &s->perm, scratch, s->sid);
     sessionready(s, scratch);
     logsession(s, scratch);
+    if (s->pick.far) {
+        logpicks(s, scratch, "parent");
+    }
     // None picked: the model's default applies, its [model] effort, else
     // the top-level effort where its wire takes it (effortdefault)
     s->effort = 0;
@@ -33678,12 +33730,28 @@ static void cmdgrantpick(Engine *e, Session *s, Arena scratch, i64 id, Json *j)
     }
     if (p.box!=s->pick.box || p.net!=s->pick.net) {
         s->pick = p;
-        Arena a = scratch;
-        Buf   o(&a, 256);
-        EvOut w = sbegin(s, &o, EV_SANDBOX);
-        putpicks(&w.json, p);
-        putstrkey(&w.json, "by", "user");
-        ssend(s, &w);
+        logpicks(s, scratch, "user");
+    }
+    reply(e, scratch, id, 1, {}, s->sid);
+}
+
+// task.network {sid, network}: what the session on another host that this
+// one works for allows its commands of the network from the next on, one
+// of [sandbox] network's values, as new {task: {network}} said when it
+// began. Its engine keeps it in step (farlimits); the last said stays
+// once the task is over. The agent hears of it before its next request
+// (sandboxheed), as do its subagents'.
+static void cmdtasknet(Engine *e, Session *s, Arena scratch, i64 id, Json *j)
+{
+    if (!s->rparent.len) {
+        reply(e, scratch, id, 0, "not the subagent of a session on another host", s->sid);
+        return;
+    }
+    i32 net = sbnetof(jsonstr(jsonget(j, "network")));
+    i32 was = s->pick.far ? s->pick.far-1 : (i32)SBNET_FULL;
+    if (net != was) {
+        s->pick.far = 1 + net;
+        logpicks(s, scratch, "parent");
     }
     reply(e, scratch, id, 1, {}, s->sid);
 }
@@ -37008,6 +37076,9 @@ static void command(Engine *e, Arena scratch, Str line)
     case CMD_GRANT:
         cmdgrant(e, s, scratch, id, j);
         return;
+    case CMD_TASKNET:
+        cmdtasknet(e, s, scratch, id, j);
+        return;
     case CMD_SKILLS: {
         // What the user may invoke as /name: every skill, theirs too
         Arena  a  = scratch;
@@ -37213,6 +37284,7 @@ static void onrecord(Engine *e, Arena scratch, Record r)
     if (r.type == MAIL_CMD) {
         command(e, scratch, r.data);
         farattend(e, scratch);  // as the parents are attended now
+        farlimits(e, scratch);  // and limited
         return;
     } else if (r.type == MAIL_DISTROS) {
         fardistros(e, r.data);

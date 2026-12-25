@@ -242,6 +242,7 @@ enum : i32 {
     CMD_EFFORT,      // the session's effort from here on, or its model's own
     CMD_PLUGINS,     // the plugins, their states, and their logs' latest lines
     CMD_DEBUG,       // debugging them: begun, stopped, stepped (debughost.cpp), late
+    CMD_TASKNET,     // what a subagent's parent on another host has of the network
     CMD_COUNT,
 };
 
@@ -258,7 +259,7 @@ static Str cmdnames[] = {
     "uncut", "approve", "endpoint.auth", "endpoint.logout", "term.open",
     "term.input", "term.resize", "term.ack", "term.close", "fs.read", "fs.stat",
     "pause", "continue",
-    "skill.fetch", "grants", "grant", "effort", "plugins", "debug",
+    "skill.fetch", "grants", "grant", "effort", "plugins", "debug", "task.network",
 };
 static_assert(countof(cmdnames) == CMD_COUNT);
 
@@ -472,6 +473,11 @@ static Str capnames[] = {
                        // grants' picks, with what each choice left would do
     "debug",           // debug {op, ...} and the debug record: plugins
                        // debugged by their source lines (debughost.cpp)
+    "task.network",    // new {task: {network}} and task.network {sid,
+                       // network}: a subagent of a session on another
+                       // host has no more of the network than its parent's
+                       // commands do; the sandbox record's picked has it
+                       // as parent
 };
 
 static Str evname(i32 ev)

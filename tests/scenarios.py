@@ -8609,7 +8609,7 @@ def hello_caps(t):
                                                    "fs.read", "fs.stat",
                                                    "pause", "continue", "skill.fetch",
                                                    "grants", "grant", "effort",
-                                                   "plugins", "debug"]
+                                                   "plugins", "debug", "task.network"]
         t.check(cmds == want, f"cmds: {cmds}")
         caps = hello.get("caps", [])
         t.check(isinstance(caps, list) and all(isinstance(c, str) for c in caps) and
@@ -8622,7 +8622,7 @@ def hello_caps(t):
                  "git", "answer.trust", "trash", "cut", "endpoint.auth",
                  "endpoint.copilot", "term", "ask.hold", "fs", "pause", "skill.fetch",
                  "term.edit", "term.run", "grants", "effort", "new.group",
-                 "grants.sandbox", "debug"} <= set(caps)
+                 "grants.sandbox", "debug", "task.network"} <= set(caps)
                 and "host" not in caps,
                 f"caps: {caps}")
         want = 0 if isinstance(t.host, XpHost) else 1  # ConPTY, from 10 1809

@@ -2,7 +2,8 @@
 //
 // The task tool's host runs a subagent on another machine, or in a WSL
 // distro, as a session of the engine there (new {task}), under that
-// host's settings and guard, which writes its report as a durable
+// host's settings and guard, but with no more of the network than its
+// parent's commands have (farlimits), which writes its report as a durable
 // task.report in its own log. This engine is a client of that host
 // then, as a window is: one link (a Remote, remote.cpp) per host name,
 // made on first use, its records posted straight into the engine's
@@ -17,7 +18,8 @@
 // A call's subagent (a HostKid, matched to its TaskRun by serial) waits
 // until the engine there says it takes new {task} (cap task.remote),
 // since the library sends what it holds as soon as hello is answered;
-// an older engine fails the call. The reply names the child, which
+// an older engine fails the call, as does one that cannot be told of a
+// limited network (cap task.network). The reply names the child, which
 // task.host records in the parent's log (logopen repairs a call left
 // open with it), and its task.report ends the call (taskflush), or,
 // moved to the background, comes as a notice. The child is opened
@@ -97,6 +99,8 @@ struct HostKid {
     i64      newid;     // the new command's id
     i64      lastseq;   // of the child's records come so far
     b32      attended;  // as last asked of the host
+    i32      net;       // SBNET_*, the network it was last allowed there, or
+                        // -1 to say it again
     b32      bg;        // moved to the background: reports as a notice
     b32      cancel;    // cancelled: its call ended, and nothing more
 };
@@ -110,6 +114,7 @@ struct HostLink {
     b32        taskok;   // its engine takes new {task}
     b32        heard;    // and it was up: its caps are known
     b32        relayok;  // its engine takes relay.offer
+    b32        netok;    // and holds a subagent to a network (task.network)
     Str        token;    // its subagents' (task.relay), for its offers
     b32        ending;   // finished or closed: no new subagents
     Str        why;      // the last trouble, in whybuf
@@ -283,6 +288,7 @@ struct FarAsk {
     i32 hop;
     b32 plan;
     b32 bypass;  // in a container with no network: nothing to ask
+    i32 net;     // SBNET_*, no more of the network than this
     Str title;
     Str prefer;
     Str via;
@@ -324,6 +330,9 @@ static Str farline(Arena *a, FarAsk *k)
     putintkey(&w, "plan", k->plan);
     if (k->bypass) {
         putintkey(&w, "bypass", 1);
+    }
+    if (k->net) {
+        putstrkey(&w, "network", sbnetnames[k->net]);
     }
     putstrkey(&w, "title", k->title);
     if (k->prefer.len) {
@@ -441,8 +450,10 @@ static void farqueue(HostLink *l)
     l->queue.cap  -= n;
 }
 
-// A command of the link's own on a child: cancel, close, open.
-static void farcmd(HostLink *l, Arena scratch, Str cmd, Str sid, i64 from, i32 attended)
+// A command of the link's own on a child: cancel, close, open, and
+// task.network with net.
+static void farcmd(HostLink *l, Arena scratch, Str cmd, Str sid, i64 from,
+                   i32 attended, i32 net = SBNET_FULL)
 {
     Buf     b(&scratch, 256);
     JsonOut w = {&b};
@@ -455,6 +466,8 @@ static void farcmd(HostLink *l, Arena scratch, Str cmd, Str sid, i64 from, i32 a
     } else if (cmd == "open") {
         putintkey(&w, "from", from);
         putintkey(&w, "attended", attended);
+    } else if (cmd == "task.network") {
+        putstrkey(&w, "network", sbnetnames[net]);
     }
     putend(&w);
     farsend(l, finish(&b));
@@ -661,8 +674,67 @@ static void farfailall(Engine *e, Arena scratch, HostLink *l)
     }
 }
 
+// How the user has the engine there updated, for a call's result.
+static void farupdate(Buf *b, HostLink *l)
+{
+    print(b, ". Ask the user to update the engine there (Deploy engine, in "
+             "its menu in the window, or prospero deploy ");
+    print(b, l->name);
+    print(b, " --force).");
+}
+
+// Why the engine there gets no subagent whose network is limited to net,
+// likewise: it would ignore that.
+static void farunheld(Buf *b, HostLink *l, i32 net)
+{
+    print(b, "the user allows this session's commands ");
+    print(b, sbnetleft(net));
+    print(b, ", and the engine there is too old to hold a subagent's to that");
+    farupdate(b, l);
+}
+
+// The network (SBNET_*) that a subagent of p's there may have: what p's
+// commands have, but in a container all it was made with, which asked the
+// user where p's have less (taskneedsask).
+static i32 farallowed(Engine *e, HostLink *l, Session *p)
+{
+    return l->ctr ? (i32)SBNET_FULL : shellnet(e, p, &p->te.shell);
+}
+
+// Tell each child there what it may have of the network, as its parent's
+// commands do now: the user may change that as it works, and a subagent
+// here follows it too (shellnets). One whose engine cannot be told of a
+// limit is stopped.
+static void farlimits(Engine *e, Arena scratch)
+{
+    for (HostLink *l = e->links; l; l = l->next) {
+        for (HostKid *k = l->kids, *next = 0; k; k = next) {
+            next = k->next;
+            Session *p = findsession(e, k->psid);
+            if (!p || !l->r || !k->sid.len || k->cancel) {
+                continue;
+            }
+            i32 net = farallowed(e, l, p);
+            if (net && !l->netok) {
+                Arena a = scratch;
+                Buf   b(&a, 512);
+                print(&b, "The subagent on ");
+                print(&b, l->name);
+                print(&b, " was stopped: ");
+                farunheld(&b, l, net);
+                Str text = finish(&b);
+                farcmd(l, a, "cancel", k->sid, 0, 0);
+                farfail(e, a, l, k, text);
+            } else if (net!=k->net && l->netok) {
+                k->net = net;
+                farcmd(l, scratch, "task.network", k->sid, 0, 0, net);
+            }
+        }
+    }
+}
+
 // The engine there takes new {task}: send each subagent waiting, else
-// fail them, for an engine too old.
+// fail them, for an engine too old, or too old for their network.
 static void farflush(Engine *e, Arena scratch, HostLink *l)
 {
     if (l->state!=RS_UP || !l->heard) {
@@ -678,11 +750,17 @@ static void farflush(Engine *e, Arena scratch, HostLink *l)
             print(&b, "No subagent was started on ");
             print(&b, l->name);
             print(&b, ": the engine there is too old to run subagents for "
-                      "another host. Ask the user to update the engine there "
-                      "(Deploy engine, in its menu in the window, or prospero "
-                      "deploy ");
+                      "another host");
+            farupdate(&b, l);
+            farfail(e, a, l, k, finish(&b));
+            continue;
+        } else if (k->net && !l->netok) {
+            Arena a = scratch;
+            Buf   b(&a, 512);
+            print(&b, "No subagent was started on ");
             print(&b, l->name);
-            print(&b, " --force).");
+            print(&b, ": ");
+            farunheld(&b, l, k->net);
             farfail(e, a, l, k, finish(&b));
             continue;
         }
@@ -718,6 +796,7 @@ static void farnamed(Engine *e, Arena scratch, HostLink *l, HostKid *k, Str sid)
         farcmd(l, scratch, "cancel", k->sid, 0, 0);
         farend(e, scratch, l, k, "cancelled", {});
     }
+    farlimits(e, scratch);  // changed since it was asked for
 }
 
 // Whether the link's host may have the user's skills (relayofferput,
@@ -802,12 +881,18 @@ static void farmail(Engine *e, Arena scratch, HostLink *l, Record r)
             l->heard  = 1;
             l->taskok  = 0;
             l->relayok = 0;
+            l->netok   = 0;
             for (Json *c = jsonget(j, "caps")->child; c; c = c->next) {
                 l->taskok  |= jsonstr(c) == "task.remote";
                 l->relayok |= jsonstr(c) == "relay";
+                l->netok   |= jsonstr(c) == "task.network";
             }
             faroffer(e, scratch, l);
             farflush(e, scratch, l);
+            for (HostKid *k = l->kids; k; k = k->next) {
+                k->net = k->sid.len ? -1 : k->net;  // the last may be lost
+            }
+            farlimits(e, scratch);
         } else if (l->state == RS_DOWN) {
             // Its host fails the calls it relayed: so do we
             l->downat = l->downat ? l->downat : now;
@@ -957,6 +1042,8 @@ static b32 farstart(Session *s, Arena scratch, iz k, Args *args, TaskRun *t)
                              TITLE_MAX);
     kid->newid  = ++l->nextid;
     kid->attended = attending(s);
+    upfresh(s, scratch);
+    kid->net    = farallowed(e, l, s);
 
     FarAsk ask = {};
     ask.id         = kid->newid;
@@ -974,6 +1061,7 @@ static b32 farstart(Session *s, Arena scratch, iz k, Args *args, TaskRun *t)
     ask.hop        = s->hop;
     ask.plan       = planning(s);
     ask.bypass     = l->ctr && !l->ctr->network;
+    ask.net        = kid->net;
     ask.title      = kid->title;
     ask.prefer     = farprefer(&scratch, s->home, s->homemodel);
     ask.via        = h.wsl.len ? Str("wsl") : h.exec.len ? Str("exec") : Str("ssh");
