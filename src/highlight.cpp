@@ -19,9 +19,9 @@
 // byte for byte, which is what makes copied code exact.
 //
 // Most languages share a table-driven lexer (lexgeneric) configured by
-// an HlLang. Lisps, assembly, shell, make, diff, markup, and a handful of
-// line-oriented formats have their own small lexers. None has to be
-// exact, only nice: when in doubt, text is left plain.
+// an HlLang. Lisps, assembly, shell, PowerShell, make, diff, markup, CSS,
+// and a handful of line-oriented formats have their own small lexers. None
+// has to be exact, only nice: when in doubt, text is left plain.
 
 enum {
     HL_PLAIN,
@@ -260,6 +260,11 @@ enum {
     LEX_METHODS   = 1<<23,  // with FUNCDEF: at any brace depth
     LEX_OUTPUTS   = 1<<24,  // "function out = name(": def after the "="
     LEX_RUST      = 1<<25,  // 'lifetimes, r#"raw"#, #[attributes], macros!
+    LEX_CSHARP    = 1<<26,  // @"verbatim", $"...", """raw""", @names
+    LEX_KOTLIN    = 1<<27,  // fun Type.name(, """raw""", `names`
+    LEX_SWIFT     = 1<<28,  // #directives, #"raw"#, labels:, `names`
+    LEX_CTORS     = 1<<29,  // with CAMEL: also when called, Some(x)
+    LEX_GENERICS  = 1<<30,  // lone capitals, like T, are types
 };
 
 struct HlLang {
@@ -272,6 +277,7 @@ struct HlLang {
     u8      escape;     // escape character in strings, or zero
     i32     flags;
     HlWords keywords;
+    HlWords soft;       // keywords only where hlsoft says
     HlWords types;
     HlWords defs;       // keywords after which a name is being defined
     HlWords tdefs;      // keywords after which a name is a type
@@ -289,6 +295,7 @@ static iz hlstring(Str s, iz i, HlLang *l)
     u8  esc   = l->escape;
     b32 multi = q=='`' || (q=='"' && (l->flags & LEX_RUST));
     if ((l->flags & LEX_TRIPLE) && hlat(s, i+1)==q && hlat(s, i+2)==q) {
+        esc = l->flags & LEX_KOTLIN ? 0 : esc;
         for (iz j = i+3; j < s.len; j++) {
             if (esc && s.data[j]==esc) {
                 j++;
@@ -357,7 +364,8 @@ static iz hlregex(Str s, iz i)
     return 0;
 }
 
-// End of the block comment at s[i], in which others nest, as Rust's do.
+// End of the block comment at s[i], in which others nest, as they do in
+// Rust, Kotlin and Swift.
 static iz hlnested(Str s, iz i)
 {
     i32 depth = 0;
@@ -375,8 +383,8 @@ static iz hlnested(Str s, iz i)
     return s.len;
 }
 
-// End of the Rust raw string whose hashes, if any, and quote are at s[i],
-// or zero if none. It ends at a quote with as many hashes after it.
+// End of the raw string whose hashes, if any, and quote are at s[i], or
+// zero if none. It ends at a quote with as many hashes after it.
 static iz hlrawstring(Str s, iz i)
 {
     iz hashes = 0;
@@ -394,12 +402,89 @@ static iz hlrawstring(Str s, iz i)
     return s.len;
 }
 
+// End of the C# string at s[i], or zero if none: "...", @"..." in which
+// only a doubled quote is special, $"...", and raw """...""", which ends
+// at as many quotes as began it.
+static iz hlcsstring(Str s, iz i, HlLang *l)
+{
+    b32 verbatim = 0;
+    for (; hlin(hlat(s, i), "$@"); i++) {
+        verbatim |= s.data[i] == '@';
+    }
+    iz n = 0;
+    for (; hlat(s, i+n)=='"'; n++) {}
+    if (!n) {
+        return 0;
+    } else if (!verbatim && n<3) {
+        return hlstring(s, i, l);
+    }
+    for (i += verbatim ? 1 : n; i < s.len;) {
+        iz run = 0;
+        for (; hlat(s, i+run)=='"'; run++) {}
+        i += run ? run : 1;
+        if (verbatim ? run%2 : run>=n) return i;
+    }
+    return s.len;
+}
+
+// The name that Kotlin's fun declares, of what follows the keyword: the
+// last before the parameters, as in "fun <T> List<T>.name(", or -1.
+static iz hlfunname(Str s, iz i)
+{
+    iz name = -1;
+    s = takehead(s, s.len-i>500 ? i+500 : s.len);
+    while (i<s.len && !hlin(s.data[i], "={}\n")) {
+        u8 c = s.data[i];
+        if (c == '(') {
+            return name;
+        } else if (c == '`') {
+            name = i;
+            for (i++; i<s.len && s.data[i]!='`' && s.data[i]!='\n'; i++) {}
+            i += hlat(s, i)=='`';
+        } else if (hlidchar(c)) {
+            name = i;
+            i = hlidend(s, i);
+        } else {
+            i++;
+        }
+    }
+    return -1;
+}
+
+// The parenthesis after the type arguments at s[i], as in "<A, B>(", or
+// zero if they are none.
+static iz hltypeargs(Str s, iz i)
+{
+    i32 depth = 0;
+    iz  max   = s.len-i>200 ? i+200 : s.len;
+    for (; i < max; i++) {
+        u8 c = s.data[i];
+        depth += c=='<' ? 1 : c=='>' ? -1 : 0;
+        if (!depth) {
+            return hlat(s, i+1)=='(' ? i+1 : 0;
+        } else if (!hlidchar(c) && !hlin(c, "<>,.?[] ")) {
+            return 0;
+        }
+    }
+    return 0;
+}
+
+// Is the "soft" keyword that ends at s[i] one here?
+static b32 hlsoft(Str s, iz i)
+{
+    iz j = hlblank(s, i);
+    return j>i && (hlidstart(hlat(s, j)) || hlin(hlat(s, j), "{[(\"'`@"));
+}
+
 static void lexgeneric(Hl *x, HlLang *l)
 {
     Str s     = x->s;
     i32 flags = l->flags;
     b32 fold  = flags & LEX_CASEFOLD;
     b32 rust  = flags & LEX_RUST;
+    b32 cs    = flags & LEX_CSHARP;
+    b32 kt    = flags & LEX_KOTLIN;
+    b32 swift = flags & LEX_SWIFT;
     b32 bol   = 1;         // nothing but whitespace so far on this line
     b32 value = 0;         // last token was an operand
     b32 pp    = 0;         // inside a preprocessor directive
@@ -408,7 +493,7 @@ static void lexgeneric(Hl *x, HlLang *l)
     b32 prev  = 0;         // last token was a name, or "name *"
     i32 next  = HL_PLAIN;  // class for a name following a def or tdef
     i32 tdef  = -1;        // brace depth of a typedef in progress
-    iz  defat = -1;        // position of a name after "function out ="
+    iz  defat = -1;        // position of a name defined further on
     i32 attr  = 0;         // bracket depth in a Rust attribute
     Str known[16];         // type names declared so far
     i32 nknown = 0;
@@ -439,7 +524,7 @@ static void lexgeneric(Hl *x, HlLang *l)
         if (hlhas(s, i, l->open)) {
             iz end = find(cuthead(s, i+l->open.len), l->close);
             end = end<0 ? s.len : i+l->open.len+end+l->close.len;
-            hltoken(x, HL_COMMENT, rust ? hlnested(s, i) : end);
+            hltoken(x, HL_COMMENT, rust||kt||swift ? hlnested(s, i) : end);
             continue;
         }
 
@@ -546,6 +631,37 @@ static void lexgeneric(Hl *x, HlLang *l)
             continue;
         }
 
+        if (cs && hlin(c, "\"$@")) {
+            iz end = hlcsstring(s, i, l);
+            if (end) {
+                hltoken(x, HL_STRING, end);
+                value = 1;
+                prev  = 0;
+                continue;
+            } else if (c=='@' && hlidstart(hlat(s, i+1))) {
+                x->i  = hlidend(s, i+1);  // @class: a name, no keyword
+                value = prev = 1;
+                continue;
+            }
+        }
+
+        if (swift && c=='#') {
+            iz raw = hlrawstring(s, i);
+            iz end = hlidend(s, i+1);
+            if (raw || end>i+1) {
+                hltoken(x, raw ? HL_STRING : HL_PREPROC, raw ? raw : end);
+                continue;
+            }
+        }
+
+        if ((kt || swift) && c=='`') {
+            iz end = i + 1;
+            for (; end<s.len && s.data[end]!='`' && s.data[end]!='\n'; end++) {}
+            end += hlat(s, end) == '`';
+            hltoken(x, i==defat ? (i32)HL_FUNC : want, end);
+            continue;
+        }
+
         if (hlin(c, l->quotes)) {
             iz  end = hlstring(s, i, l);
             b32 key = (flags & LEX_KEYS) && hlat(s, hlblank(s, end))==':';
@@ -555,8 +671,8 @@ static void lexgeneric(Hl *x, HlLang *l)
             continue;
         }
 
-        // Rust's floats have a digit first, and self.0 is a field
-        if (digit(c) || (c=='.' && !rust && digit(hlat(s, i+1)) && hlat(s, i-1)!='.')) {
+        // Rust's and Swift's floats have a digit first, and x.0 is a field
+        if (digit(c) || (c=='.' && !rust && !swift && digit(hlat(s, i+1)) && hlat(s, i-1)!='.')) {
             hltoken(x, HL_NUMBER, hlnumber(s, i));
             value = 1;
             prev  = 0;
@@ -612,8 +728,21 @@ static void lexgeneric(Hl *x, HlLang *l)
             // (but for Rust's .await)
             b32 member  = hlat(s, i-1)=='.' && hlat(s, i-2)!='.' &&
                           !(rust && word=="await");
-            b32 keyword = !member && hlword(l->keywords, word, fold);
+            // nor is a Swift argument's label, but for a case's default:
+            b32 label = swift && paren && hlat(s, end)==':' && !(word=="default");
+            if (swift && paren && !label && hlat(s, end)==' ') {  // (in x: T)
+                iz j = i - 1;
+                for (; hlat(s, j)==' ' || hlat(s, j)=='\n'; j--) {}
+                label = hlin(hlat(s, j), "(,") && hlidstart(hlat(s, end+1)) &&
+                        hlat(s, hlidend(s, end+1))==':';
+            }
+            b32 keyword = !member && !label && (hlword(l->keywords, word, fold) ||
+                          (hlword(l->soft, word, fold) && hlsoft(s, end)));
             iz  open    = hlblank(s, end);
+            if (cs && hlat(s, end)=='<') {
+                iz args = hltypeargs(s, end);
+                open = args ? args : open;
+            }
             u8  after   = hlat(s, open);
             b32 call    = after == '(';
             b32 isknown = 0;
@@ -637,6 +766,8 @@ static void lexgeneric(Hl *x, HlLang *l)
                     }
                 } else if (hlword(l->tdefs, word, fold)) {
                     next = HL_TYPE;
+                } else if (kt && word=="fun") {
+                    defat = hlfunname(s, end);
                 }
             } else if (want != HL_PLAIN) {
                 cls = want;
@@ -648,8 +779,11 @@ static void lexgeneric(Hl *x, HlLang *l)
                 cls = HL_TYPE;
             } else if ((flags & LEX_CAMEL) && !call && hlcamel(word)) {
                 cls = HL_TYPE;
-            } else if (rust && (hlcamel(word) || (word.len==1 && word[0]>='A' && word[0]<='Z'))) {
-                cls = HL_TYPE;  // Some(x) constructs, and T is a parameter
+            } else if ((flags & LEX_CTORS) && hlcamel(word)) {
+                cls = HL_TYPE;
+            } else if ((flags & LEX_GENERICS) && !call && word.len==1 &&
+                       word[0]>='A' && word[0]<='Z') {
+                cls = HL_TYPE;
             }
             if (rust && !member && hlat(s, end)=='!' && hlat(s, end+1)!='=') {
                 cls = keyword ? cls : HL_PREPROC;  // macro!
@@ -684,7 +818,9 @@ static void lexgeneric(Hl *x, HlLang *l)
         }
 
         // Operators and punctuation
-        if (c=='/' && (flags & LEX_REGEX) && !value) {
+        // (but JSX has </tag> and />)
+        b32 tag = (flags & LEX_IDDOLLAR) && (hlat(s, i-1)=='<' || hlat(s, i+1)=='>');
+        if (c=='/' && (flags & LEX_REGEX) && !value && !tag) {
             iz end = hlregex(s, i);
             if (end) {
                 hltoken(x, HL_STRING, end);
@@ -715,7 +851,10 @@ static void lexgeneric(Hl *x, HlLang *l)
         b32 rspace = hlin(hlat(s, i+1), " \t");
         b32 ptr    = c=='*' && !(lspace && rspace);
         b32 targs  = c=='>' && !lspace && (rspace || hlat(s, i+1)=='>');
-        prev  = prev && (ptr || targs);
+        // C# has "int? f(" and "int[] f("
+        b32 suffix = cs && !lspace && ((c=='?' && rspace) ||
+                     hlhas(s, i, "[]") || (c==']' && hlat(s, i-1)=='['));
+        prev  = prev && (ptr || targs || suffix);
         value = c==')' || c==']';
         x->i++;
     }
@@ -1161,6 +1300,423 @@ static void hlshcode(Hl *x, i32 depth, b32 nested)
 static void lexsh(Hl *x, HlLang *)
 {
     hlshcode(x, 0, 0);
+}
+
+
+// PowerShell
+
+static void hlpscode(Hl *x, i32 depth, b32 nested);
+
+// A $ variable or $( ) at the scan position.
+static void hlpsdollar(Hl *x, i32 depth)
+{
+    Str s = x->s;
+    iz  i = x->i;
+    u8  d = hlat(s, i+1);
+    if (d == '{') {
+        iz end = i + 2;
+        for (; end<s.len && s.data[end]!='}' && s.data[end]!='\n'; end++) {}
+        hltoken(x, HL_VAR, end + (hlat(s, end)=='}'));
+    } else if (d=='(' && depth<HL_SHDEPTH) {
+        hltoken(x, HL_VAR, i+2);
+        hlpscode(x, depth+1, 1);
+        if (hlat(s, x->i) == ')') {
+            hltoken(x, HL_VAR, x->i+1);
+        }
+    } else if (hlidchar(d)) {
+        iz end = hlidend(s, i+1);
+        if (hlat(s, end)==':' && hlidstart(hlat(s, end+1))) {
+            end = hlidend(s, end+1);  // $env:PATH
+        }
+        hltoken(x, HL_VAR, end);
+    } else if (hlin(d, "$?^")) {
+        hltoken(x, HL_VAR, i+2);
+    } else {
+        x->i++;
+    }
+}
+
+// A "string" or, when here, a @"here-string"@ closed on its own line.
+static void hlpsquote(Hl *x, i32 depth, b32 here)
+{
+    Str s = x->s;
+    hlopen(x, HL_STRING);
+    for (x->i += here ? 2 : 1; x->i < s.len;) {
+        iz i = x->i;
+        u8 c = s.data[i];
+        if (c == '`') {
+            x->i += 1 + (i+1 < s.len);
+        } else if (c == '$') {
+            hlpsdollar(x, depth);
+        } else if (here && hlhas(s, i, "\n\"@")) {
+            x->i += 3;
+            break;
+        } else if (!here && c=='"') {
+            x->i++;
+            if (hlat(s, i+1) != '"') break;
+            x->i++;
+        } else {
+            x->i++;
+        }
+    }
+    hlclose(x);
+}
+
+// Lex PowerShell, returning early at an unmatched ")" when nested.
+static void hlpscode(Hl *x, i32 depth, b32 nested)
+{
+    Str s      = x->s;
+    i32 parens = 0;
+    i32 next   = HL_PLAIN;  // class for a name following a def
+    while (x->i < s.len) {
+        iz  i     = x->i;
+        u8  c     = s.data[i];
+        u8  last  = hlat(s, i-1);
+        b32 start = !hlidchar(last) && last!='-';
+        if (whitespace(c)) {
+            next = c=='\n' ? (i32)HL_PLAIN : next;
+            x->i++;
+            continue;
+        }
+        i32 want = next;
+        next = HL_PLAIN;
+        if (hlhas(s, i, "<#")) {
+            iz end = find(cuthead(s, i+2), "#>");
+            hltoken(x, HL_COMMENT, end<0 ? s.len : i+2+end+2);
+        } else if (c=='#' && start) {
+            hltoken(x, HL_COMMENT, hleol(s, i));
+        } else if (c == '`') {
+            x->i += 1 + (i+1 < s.len);
+        } else if (hlhas(s, i, "@'")) {
+            iz end = find(cuthead(s, i+2), "\n'@");
+            hltoken(x, HL_STRING, end<0 ? s.len : i+2+end+3);
+        } else if (c == '\'') {  // a doubled quote is as another string
+            iz end = i + 1;
+            for (; end<s.len && s.data[end]!='\''; end++) {}
+            hltoken(x, HL_STRING, end + (end<s.len));
+        } else if (c=='"' || hlhas(s, i, "@\"")) {
+            hlpsquote(x, depth, c=='@');
+        } else if (c == '$') {
+            hlpsdollar(x, depth);
+        } else if (c=='@' && hlidstart(hlat(s, i+1))) {
+            hltoken(x, HL_VAR, hlidend(s, i+1));  // splatting
+        } else if (c == '(') {
+            parens++;
+            x->i++;
+        } else if (c == ')') {
+            if (nested && !parens) {
+                return;
+            }
+            parens--;
+            x->i++;
+        } else if (c=='[' && !hlidchar(last) && !hlin(last, ")}\"'") &&
+                   hlidstart(hlat(s, i+1))) {
+            iz end = i + 1;
+            for (; hlidchar(hlat(s, end)) || hlat(s, end)=='.'; end++) {}
+            x->i++;
+            hltoken(x, hlin(hlat(s, end), "[](,") ? HL_TYPE : HL_PLAIN, end);
+        } else if (c=='-' && start && letter(hlat(s, i+1))) {
+            iz  end = hlidend(s, i+1);
+            b32 op  = hlword(HLWORDS(psoperators), span(s.data+i+1, s.data+end), 1);
+            hltoken(x, op ? HL_KEYWORD : HL_PLAIN, end);  // else a parameter
+        } else if (digit(c) && start) {
+            hltoken(x, HL_NUMBER, hlnumber(s, i));
+        } else if (hlidchar(c)) {
+            iz end = i;  // cmdlets are Verb-Noun
+            for (; end<s.len && (hlidchar(s.data[end]) || s.data[end]=='-'); end++) {}
+            Str w       = span(s.data+i, s.data+end);
+            b32 plain   = hlin(last, ".:-") || hlat(s, hlblank(s, end))=='=';
+            b32 keyword = !plain && hlword(HLWORDS(pskeywords), w, 1);
+            hltoken(x, keyword ? (i32)HL_KEYWORD : want, end);
+            if (keyword && hlword(HLWORDS(psdefs), w, 1)) {
+                next = HL_FUNC;
+            }
+        } else {
+            x->i++;
+        }
+    }
+}
+
+static void lexps(Hl *x, HlLang *)
+{
+    hlpscode(x, 0, 0);
+}
+
+
+// CSS, and SCSS and Less, which have a line comment
+
+static iz hlcssname(Str s, iz i)  // end of the name at s[i], if any
+{
+    for (; i<s.len && (hlidchar(s.data[i]) || s.data[i]=='-'); i++) {}
+    return i;
+}
+
+static b32 hlcssstart(Str s, iz i)  // does a name start at s[i]?
+{
+    u8 d = hlat(s, i+1);
+    return hlidstart(hlat(s, i)) || (hlat(s, i)=='-' && (hlidstart(d) || d=='-'));
+}
+
+static iz hlcssstring(Str s, iz i)
+{
+    for (iz j = i+1; j < s.len; j++) {
+        if (s.data[j] == '\\') {
+            j++;
+        } else if (s.data[j]==s.data[i] || s.data[j]=='\n') {
+            return j + (s.data[j]!='\n');
+        }
+    }
+    return s.len;
+}
+
+// End of the comment, string or #{interpolation} at s[i], or i if none.
+static iz hlcssskip(Str s, iz i, Str comment)
+{
+    if (hlhas(s, i, "/*")) {
+        iz end = find(cuthead(s, i+2), "*/");
+        return end<0 ? s.len : i+2+end+2;
+    } else if (hlhas(s, i, comment) && hlat(s, i-1)!=':') {
+        return hleol(s, i);
+    } else if (hlin(hlat(s, i), "\"'")) {
+        return hlcssstring(s, i);
+    } else if (hlhas(s, i, "#{")) {
+        iz end = find(cuthead(s, i), "}");
+        return end<0 ? s.len : i+end+1;
+    }
+    return i;
+}
+
+// Is the statement at s[i] a selector, rather than a declaration? What
+// ends it tells: "a:hover {" or "color: red;".
+static b32 hlcssselector(Str s, iz i, Str comment)
+{
+    b32 colon = 0;
+    i32 paren = 0;
+    for (iz j = i; j < s.len;) {
+        iz end = hlcssskip(s, j, comment);
+        if (end > j) {
+            j = end;
+            continue;
+        }
+        u8 c = s.data[j++];
+        paren += c=='(' ? 1 : c==')' ? -1 : 0;
+        if (c == '{') {
+            return 1;
+        } else if (c=='}' || (c==';' && paren<=0)) {
+            return 0;
+        }
+        colon |= c==':';
+    }
+    return !colon || hlin(hlat(s, i), ".#&*:[>");  // cut short
+}
+
+static void lexcss(Hl *x, HlLang *l)
+{
+    Str s    = x->s;
+    b32 stmt = 1;         // at the start of a statement
+    b32 sel  = 0;         // in a selector
+    b32 prop = 0;         // before a declaration's colon
+    b32 attr = 0;         // in a selector's [attribute]
+    i32 next = HL_PLAIN;  // class for a name following a def
+    while (x->i < s.len) {
+        iz i = x->i;
+        u8 c = s.data[i];
+        if (whitespace(c)) {
+            x->i++;
+            continue;
+        }
+
+        iz skip = hlcssskip(s, i, l->comment);
+        if (skip > i) {
+            i32 cls = c=='/' ? HL_COMMENT : c=='#' ? HL_VAR : HL_STRING;
+            if (stmt && c=='#') {
+                sel  = hlcssselector(s, i, l->comment);
+                prop = !sel;
+                stmt = 0;
+            }
+            hltoken(x, cls, skip);
+            continue;
+        }
+
+        if (hlin(c, "{};")) {
+            x->i++;
+            stmt = 1;
+            sel  = prop = attr = 0;
+            next = HL_PLAIN;
+            continue;
+        }
+        if (stmt) {
+            sel  = c!='@' && hlcssselector(s, i, l->comment);
+            prop = c!='@' && !sel;
+            stmt = 0;
+        }
+
+        u8 last = hlat(s, i-1);
+        if (c=='@' && hlcssstart(s, i+1)) {
+            iz  end = hlcssname(s, i+1);
+            Str w   = span(s.data+i+1, s.data+end);
+            hltoken(x, HL_PREPROC, end);
+            next = hlmember(HLWORDS(cssdefs), w) ? HL_FUNC : HL_PLAIN;
+        } else if (c=='$' && hlcssstart(s, i+1)) {
+            hltoken(x, HL_VAR, hlcssname(s, i+1));
+        } else if (sel && hlin(c, ".#%&") && hlcssname(s, i+1)>i+1) {
+            x->i += c == '&';
+            hltoken(x, HL_FUNC, hlcssname(s, i+1));
+        } else if (c=='#' && hlhex(hlat(s, i+1))) {
+            hltoken(x, HL_NUMBER, hlcssname(s, i+1));
+        } else if (c=='!' && hlidstart(hlat(s, i+1))) {
+            hltoken(x, HL_KEYWORD, hlcssname(s, i+1));  // !important
+        } else if (digit(c) || (c=='.' && digit(hlat(s, i+1)))) {
+            iz end = hlnumber(s, i);
+            hltoken(x, HL_NUMBER, end + (hlat(s, end)=='%'));
+        } else if (hlcssstart(s, i)) {
+            iz  end = hlcssname(s, i);
+            Str w   = span(s.data+i, s.data+end);
+            i32 cls = next;
+            if (next != HL_PLAIN) {
+                next = HL_PLAIN;
+            } else if (startswith(w, "--") || prop) {
+                cls = HL_VAR;
+            } else if (sel) {
+                cls = attr ? HL_PLAIN : last==':' ? HL_KEYWORD : HL_TYPE;
+            } else if (hlmember(HLWORDS(csskeywords), w)) {
+                cls = HL_KEYWORD;
+            }
+            hltoken(x, cls, end);
+            iz arg = hlblank(s, end+1);
+            if (w=="url" && hlat(s, end)=='(' && !hlin(hlat(s, arg), "\"'$")) {
+                x->i = arg<s.len ? arg : s.len;
+                for (end = x->i; end<s.len && s.data[end]!=')' && s.data[end]!='\n'; end++) {}
+                hltoken(x, HL_STRING, end);
+            }
+        } else {
+            prop &= c != ':';
+            attr  = c=='[' || (attr && c!=']');
+            x->i++;
+        }
+    }
+}
+
+
+// Dockerfiles
+
+// End of the instruction at s[i], with its continuation lines and the
+// comments among them. A here-document's lines follow it, up to *doc.
+static iz hldockend(Str s, iz i, iz *doc)
+{
+    Str tag = {};
+    iz  end = i;
+    for (iz beg = i;; beg = end+1) {
+        end = hleol(s, beg);
+        Str line = trim(span(s.data+beg, s.data+end));
+        b32 skip = beg>i && (!line.len || line[0]=='#');
+        iz  here = skip ? -1 : find(line, "<<");
+        if (here>=0 && !tag.len) {
+            iz j = here + 2;
+            j += hlat(line, j)=='-';
+            j += hlin(hlat(line, j), "\"'");
+            if (hlidstart(hlat(line, j))) {
+                tag = span(line.data+j, line.data+hlidend(line, j));
+            }
+        }
+        if (end>=s.len || (!skip && !endswith(line, "\\"))) {
+            break;
+        }
+    }
+    *doc = end;
+    while (tag.len && *doc<s.len) {
+        iz beg = *doc + 1;
+        *doc = hleol(s, beg);
+        if (trim(span(s.data+beg, s.data+*doc)) == tag) {
+            break;
+        }
+    }
+    return end;
+}
+
+// The arguments of an instruction that isn't a command, up to x->s's end.
+static void hldockargs(Hl *x, Str instr)
+{
+    Str s    = x->s;
+    b32 from = equalfold(instr, "from");
+    b32 bol  = 0;  // nothing but whitespace so far on this line
+    i32 next = HL_PLAIN;
+    while (x->i < s.len) {
+        iz  i     = x->i;
+        u8  c     = s.data[i];
+        b32 first = bol;
+        bol = c=='\n' || (bol && whitespace(c));
+        if (c=='#' && first) {
+            hltoken(x, HL_COMMENT, hleol(s, i));
+        } else if (c == '"') {
+            hlshquote(x, HL_SHDEPTH);
+        } else if (c == '\'') {
+            iz end = i + 1;
+            for (; end<s.len && s.data[end]!=c; end++) {}
+            hltoken(x, HL_STRING, end + (end<s.len));
+        } else if (c == '$') {
+            hlshdollar(x, HL_SHDEPTH);
+        } else if (hlshword(c)) {
+            iz end = i;
+            for (; end<s.len && hlshword(s.data[end]); end++) {}
+            Str w    = span(s.data+i, s.data+end);
+            iz  name = i;
+            for (; hlidchar(hlat(s, name)) || hlin(hlat(s, name), ".-"); name++) {}
+            i32 cls = next;
+            next = HL_PLAIN;
+            if (from && equalfold(w, "as")) {
+                cls  = HL_KEYWORD;
+                next = HL_FUNC;
+            } else if (equalfold(instr, "healthcheck") && equalfold(w, "cmd")) {
+                hltoken(x, HL_KEYWORD, end);
+                hlshcode(x, 0, 0);
+                return;
+            } else if (hlidstart(c) && hlat(s, name)=='=') {
+                cls = HL_VAR;  // ENV name=value
+                end = name;
+            } else if (digit(c) && hlnumber(s, i)==end) {
+                cls = HL_NUMBER;
+            }
+            hltoken(x, cls, end);
+        } else {
+            x->i++;
+        }
+    }
+}
+
+static void lexdocker(Hl *x, HlLang *)
+{
+    Str s = x->s;
+    while (x->i < s.len) {
+        iz i = x->i;
+        u8 c = s.data[i];
+        if (whitespace(c)) {
+            x->i++;
+            continue;
+        } else if (c == '#') {
+            hltoken(x, HL_COMMENT, hleol(s, i));
+            continue;
+        }
+        iz  end   = hlidend(s, i);
+        Str instr = span(s.data+i, s.data+end);
+        hltoken(x, hlword(HLWORDS(dockerwords), instr, 1) ? HL_KEYWORD : HL_PLAIN, end);
+        if (equalfold(instr, "onbuild")) {
+            continue;  // another instruction follows
+        }
+        b32 shell = hlword(HLWORDS(dockershell), instr, 1);
+        b32 run   = equalfold(instr, "run");
+        iz  doc   = 0;
+        end = hldockend(s, end, &doc);
+        // The shell's lexer sees no further than the instruction
+        x->s = takehead(s, run ? doc : end);
+        if (shell) {
+            hlshcode(x, 0, 0);
+        } else {
+            hldockargs(x, instr);
+        }
+        x->s = s;
+        hltoken(x, HL_STRING, x->i>doc ? x->i : doc);  // COPY's document
+    }
 }
 
 
@@ -1770,6 +2326,52 @@ static HlLang hllang(Str tag)
         l.keywords = HLWORDS(jskeywords);
         l.defs     = HLWORDS(jsdefs);
 
+    } else if (tag == "typescript") {
+        l.comment  = "//";
+        l.open     = "/*";
+        l.close    = "*/";
+        l.quotes   = "\"'`";
+        l.flags    = LEX_REGEX | LEX_IDDOLLAR | LEX_CAMEL | LEX_GENERICS | LEX_AT;
+        l.keywords = HLWORDS(tskeywords);
+        l.soft     = HLWORDS(tssoft);
+        l.types    = HLWORDS(tstypes);
+        l.defs     = HLWORDS(tsdefs);
+
+    } else if (tag == "csharp") {
+        l.comment  = "//";
+        l.open     = "/*";
+        l.close    = "*/";
+        l.quotes   = "\"'";
+        l.flags    = LEX_CSHARP | LEX_CPP | LEX_FUNCDEF | LEX_METHODS |
+                     LEX_CAMEL | LEX_GENERICS;
+        l.keywords = HLWORDS(cskeywords);
+        l.soft     = HLWORDS(cssoft);
+        l.types    = HLWORDS(cstypes);
+        l.defs     = HLWORDS(csdefs);
+        l.tdefs    = HLWORDS(cstdefs);
+
+    } else if (tag == "kotlin") {
+        l.comment  = "//";
+        l.open     = "/*";
+        l.close    = "*/";
+        l.quotes   = "\"'";
+        l.flags    = LEX_KOTLIN | LEX_CAMEL | LEX_CTORS | LEX_GENERICS |
+                     LEX_TRIPLE | LEX_AT;
+        l.keywords = HLWORDS(ktkeywords);
+        l.soft     = HLWORDS(ktsoft);
+        l.defs     = HLWORDS(ktdefs);
+
+    } else if (tag == "swift") {
+        l.comment  = "//";
+        l.open     = "/*";
+        l.close    = "*/";
+        l.quotes   = "\"";
+        l.flags    = LEX_SWIFT | LEX_CAMEL | LEX_CTORS | LEX_GENERICS |
+                     LEX_TRIPLE | LEX_AT | LEX_DOLLAR;
+        l.keywords = HLWORDS(swiftkeywords);
+        l.soft     = HLWORDS(swiftsoft);
+        l.defs     = HLWORDS(swiftdefs);
+
     } else if (tag == "go") {
         l.comment  = "//";
         l.open     = "/*";
@@ -1784,7 +2386,7 @@ static HlLang hllang(Str tag)
         l.open     = "/*";
         l.close    = "*/";
         l.quotes   = "\"'";
-        l.flags    = LEX_RUST | LEX_CAMEL | LEX_DOLLAR;
+        l.flags    = LEX_RUST | LEX_CAMEL | LEX_CTORS | LEX_GENERICS | LEX_DOLLAR;
         l.keywords = HLWORDS(rustkeywords);
         l.types    = HLWORDS(rusttypes);
         l.defs     = HLWORDS(rustdefs);
@@ -1905,6 +2507,13 @@ static HlLang hllang(Str tag)
 
     } else if (tag=="sh" || tag=="bash") {
         l.lex = lexsh;
+    } else if (tag == "powershell") {
+        l.lex = lexps;
+    } else if (tag=="css" || tag=="scss") {
+        l.lex     = lexcss;
+        l.comment = tag=="scss" ? Str("//") : Str("");
+    } else if (tag == "dockerfile") {
+        l.lex = lexdocker;
     } else if (tag=="make" || tag=="makefile") {
         l.lex = lexmake;
     } else if (tag=="diff" || tag=="udiff") {
@@ -1942,7 +2551,13 @@ static Str hlalias(Str tag, u8 *buf, iz cap)
         {"clj",         "clojure"},
         {"cmd",         "bat"},
         {"console",     "sh"},
+        {"containerfile","dockerfile"},
+        {"cs",          "csharp"},
+        {"c#",          "csharp"},
+        {"csx",         "csharp"},
+        {"cts",         "typescript"},
         {"cxx",         "cpp"},
+        {"docker",      "dockerfile"},
         {"el",          "elisp"},
         {"emacs-lisp",  "elisp"},
         {"frag",        "glsl"},
@@ -1960,13 +2575,21 @@ static Str hlalias(Str tag, u8 *buf, iz cap)
         {"jsonl",       "json"},
         {"jsx",         "javascript"},
         {"ksh",         "sh"},
+        {"kt",          "kotlin"},
+        {"kts",         "kotlin"},
+        {"less",        "scss"},
         {"mak",         "make"},
         {"mjs",         "javascript"},
         {"mk",          "make"},
         {"mmd",         "mermaid"},
+        {"mts",         "typescript"},
         {"patch",       "diff"},
         {"pl",          "perl"},
         {"pm",          "perl"},
+        {"ps1",         "powershell"},
+        {"psd1",        "powershell"},
+        {"psm1",        "powershell"},
+        {"pwsh",        "powershell"},
         {"py3",         "python"},
         {"python3",     "python"},
         {"rb",          "ruby"},
@@ -1976,9 +2599,8 @@ static Str hlalias(Str tag, u8 *buf, iz cap)
         {"shellsession","sh"},
         {"svg",         "xml"},
         {"toml",        "ini"},
-        {"ts",          "javascript"},
-        {"tsx",         "javascript"},
-        {"typescript",  "javascript"},
+        {"ts",          "typescript"},
+        {"tsx",         "typescript"},
         {"vega",        "json"},
         {"vega-lite",   "json"},
         {"vegalite",    "json"},
@@ -2003,13 +2625,17 @@ static Str hlalias(Str tag, u8 *buf, iz cap)
 }
 
 // The language of a file by its name, a tag hllang knows, else empty:
-// its extension as a fence's tag, or make's own names. A tag in buf
-// (cap bytes) as hlalias puts it.
+// its extension as a fence's tag, or make's or Docker's own names. A tag
+// in buf (cap bytes) as hlalias puts it.
 static Str hlfile(Str name, u8 *buf, iz cap)
 {
     Str base = basename(name);
     if (equalfold(base, "Makefile") || equalfold(base, "GNUmakefile")) {
         return "make";
+    }
+    if (equalfold(base, "Dockerfile") || equalfold(base, "Containerfile") ||
+            startswith(base, "Dockerfile.")) {
+        return "dockerfile";
     }
     iz dot = base.len;
     for (; dot>0 && base[dot-1]!='.'; dot--) {}

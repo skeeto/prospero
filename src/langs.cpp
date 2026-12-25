@@ -140,6 +140,140 @@ static Str rusttdefs[]    = {"enum", "struct", "trait", "type"};
 static Str rustprefixes[] = {"b", "c"};
 static Str rustraws[]     = {"br", "cr", "r"};  // r"..." and r#"..."#
 
+// TypeScript, C#, Kotlin, Swift. Words that are keywords only in some
+// places, and ordinary names elsewhere, are in the "soft" tables: one is
+// a keyword where a name, bracket or quote follows it after a space.
+
+static Str tskeywords[] = {
+    "async", "await", "break", "case", "catch", "class", "const", "continue",
+    "debugger", "default", "delete", "do", "else", "enum", "export",
+    "extends", "false", "finally", "for", "function", "if", "implements",
+    "import", "in", "instanceof", "interface", "let", "new", "null",
+    "private", "protected", "public", "return", "static", "super", "switch",
+    "this", "throw", "true", "try", "typeof", "undefined", "var", "void",
+    "while", "with", "yield",
+};
+
+static Str tssoft[] = {
+    "abstract", "accessor", "as", "asserts", "declare", "from", "get",
+    "global", "infer", "is", "keyof", "module", "namespace", "of", "out",
+    "override", "readonly", "satisfies", "set", "type", "unique", "using",
+};
+
+static Str tstypes[] = {
+    "any", "bigint", "boolean", "never", "number", "object", "string",
+    "symbol", "unknown",
+};
+
+static Str tsdefs[] = {
+    "class", "enum", "function", "interface", "namespace", "type",
+};
+
+static Str cskeywords[] = {
+    "abstract", "as", "async", "await", "base", "break", "case", "catch",
+    "checked", "class", "const", "continue", "default", "delegate", "do",
+    "else", "enum", "event", "explicit", "extern", "false", "finally",
+    "fixed", "for", "foreach", "get", "goto", "if", "implicit", "in", "init",
+    "interface", "internal", "is", "lock", "nameof", "namespace", "new",
+    "null", "operator", "out", "override", "params", "private", "protected",
+    "public", "readonly", "ref", "return", "sealed", "set", "sizeof",
+    "stackalloc", "static", "struct", "switch", "this", "throw", "true",
+    "try", "typeof", "unchecked", "unsafe", "using", "var", "virtual",
+    "volatile", "while", "yield",
+};
+
+static Str cssoft[] = {
+    "and", "ascending", "by", "descending", "dynamic", "equals", "file",
+    "from", "global", "group", "into", "join", "let", "managed", "not", "on",
+    "or", "orderby", "partial", "record", "required", "scoped", "select",
+    "when", "where", "with",
+};
+
+static Str cstypes[] = {
+    "bool", "byte", "char", "decimal", "double", "float", "int", "long",
+    "nint", "nuint", "object", "sbyte", "short", "string", "uint", "ulong",
+    "ushort", "void",
+};
+
+static Str csdefs[] = {"class", "enum", "interface", "record", "struct"};
+static Str cstdefs[] = {"new"};
+
+static Str ktkeywords[] = {
+    "as", "break", "catch", "class", "const", "constructor", "continue", "do",
+    "else", "false", "finally", "for", "fun", "if", "import", "in",
+    "interface", "internal", "is", "lateinit", "null", "object", "override",
+    "package", "private", "protected", "public", "return", "super", "suspend",
+    "this", "throw", "true", "try", "typealias", "val", "var", "when",
+    "while",
+};
+
+static Str ktsoft[] = {
+    "abstract", "actual", "annotation", "by", "companion", "crossinline",
+    "data", "enum", "expect", "external", "final", "infix", "init", "inline",
+    "inner", "noinline", "open", "operator", "out", "reified", "sealed",
+    "tailrec", "value", "vararg", "where",
+};
+
+static Str ktdefs[] = {"class", "interface", "object", "typealias"};
+
+static Str swiftkeywords[] = {
+    "Self", "as", "associatedtype", "async", "await", "break", "case",
+    "catch", "class", "continue", "convenience", "default", "defer", "deinit",
+    "do", "else", "enum", "extension", "fallthrough", "false", "fileprivate",
+    "final", "for", "func", "guard", "if", "import", "in", "init", "inout",
+    "internal", "is", "lazy", "let", "mutating", "nil", "nonmutating",
+    "operator", "override", "private", "protocol", "public", "repeat",
+    "rethrows", "return", "self", "static", "struct", "subscript", "super",
+    "switch", "throw", "throws", "true", "try", "typealias", "unowned", "var",
+    "weak", "where", "while",
+};
+
+static Str swiftsoft[] = {
+    "actor", "any", "borrowing", "consuming", "didSet", "dynamic", "get",
+    "indirect", "infix", "isolated", "macro", "nonisolated", "open",
+    "optional", "package", "postfix", "precedencegroup", "prefix", "required",
+    "sending", "set", "some", "willSet",
+};
+
+static Str swiftdefs[] = {
+    "actor", "associatedtype", "class", "enum", "func", "macro", "protocol",
+    "struct", "typealias",
+};
+
+// PowerShell (lowercase), CSS, Dockerfile (lowercase)
+
+static Str pskeywords[] = {
+    "begin", "break", "catch", "class", "continue", "do", "dynamicparam",
+    "else", "elseif", "end", "enum", "exit", "filter", "finally", "for",
+    "foreach", "function", "hidden", "if", "in", "param", "process", "return",
+    "static", "switch", "throw", "trap", "try", "until", "using", "while",
+};
+
+static Str psoperators[] = {
+    "and", "as", "band", "bnot", "bor", "bxor", "ccontains", "ceq", "cge",
+    "cgt", "cin", "cle", "clike", "clt", "cmatch", "cne", "cnotcontains",
+    "cnotin", "cnotlike", "cnotmatch", "contains", "creplace", "csplit", "eq",
+    "f", "ge", "gt", "icontains", "ieq", "ige", "igt", "iin", "ile", "ilike",
+    "ilt", "imatch", "in", "ine", "inotcontains", "inotin", "inotlike",
+    "inotmatch", "ireplace", "is", "isnot", "isplit", "join", "le", "like",
+    "lt", "match", "ne", "not", "notcontains", "notin", "notlike", "notmatch",
+    "or", "replace", "shl", "shr", "split", "xor",
+};
+
+static Str psdefs[] = {"class", "enum", "filter", "function"};
+
+static Str csskeywords[] = {
+    "and", "from", "not", "only", "or", "through", "to",
+};
+static Str cssdefs[] = {"function", "include", "mixin"};
+
+static Str dockerwords[] = {
+    "add", "arg", "cmd", "copy", "entrypoint", "env", "expose", "from",
+    "healthcheck", "label", "maintainer", "onbuild", "run", "shell",
+    "stopsignal", "user", "volume", "workdir",
+};
+static Str dockershell[] = {"cmd", "entrypoint", "run"};
+
 // Keywords that are operands, after which "/" divides rather than
 // begins a regular expression.
 static Str valuekeywords[] = {
