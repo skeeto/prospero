@@ -74,7 +74,7 @@ static Str glsltypes[] = {
     "vec3", "vec4", "void",
 };
 
-// Java, JavaScript, Go
+// Java, JavaScript, Go, Rust
 
 static Str javakeywords[] = {
     "abstract", "assert", "break", "case", "catch", "class", "const",
@@ -120,6 +120,25 @@ static Str gotypes[] = {
 };
 
 static Str godefs[] = {"func", "type"};
+
+static Str rustkeywords[] = {
+    "Self", "as", "async", "await", "break", "const", "continue", "crate",
+    "dyn", "else", "enum", "extern", "false", "fn", "for", "if", "impl",
+    "in", "let", "loop", "macro_rules", "match", "mod", "move", "mut",
+    "pub", "ref", "return", "self", "static", "struct", "super", "trait",
+    "true", "type", "unsafe", "use", "where", "while",
+};
+
+// Besides these, capitalized names, and lone capitals like T, are types.
+static Str rusttypes[] = {
+    "bool", "char", "f32", "f64", "i128", "i16", "i32", "i64", "i8",
+    "isize", "str", "u128", "u16", "u32", "u64", "u8", "usize",
+};
+
+static Str rustdefs[]     = {"fn", "macro_rules"};
+static Str rusttdefs[]    = {"enum", "struct", "trait", "type"};
+static Str rustprefixes[] = {"b", "c"};
+static Str rustraws[]     = {"br", "cr", "r"};  // r"..." and r#"..."#
 
 // Keywords that are operands, after which "/" divides rather than
 // begins a regular expression.

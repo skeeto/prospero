@@ -259,6 +259,7 @@ enum {
     LEX_CLASSES   = 1<<22,  // a name declared after a tdef is a type
     LEX_METHODS   = 1<<23,  // with FUNCDEF: at any brace depth
     LEX_OUTPUTS   = 1<<24,  // "function out = name(": def after the "="
+    LEX_RUST      = 1<<25,  // 'lifetimes, r#"raw"#, #[attributes], macros!
 };
 
 struct HlLang {
@@ -280,13 +281,13 @@ struct HlLang {
 
 // The table-driven lexer for C-like and other conventional languages
 
-// End of the string literal starting at s[i]. Only backquoted strings
-// may span lines unless the newline is escaped.
+// End of the string literal starting at s[i]. Only backquoted strings,
+// and Rust's, may span lines unless the newline is escaped.
 static iz hlstring(Str s, iz i, HlLang *l)
 {
     u8  q     = s.data[i];
     u8  esc   = l->escape;
-    b32 multi = q == '`';
+    b32 multi = q=='`' || (q=='"' && (l->flags & LEX_RUST));
     if ((l->flags & LEX_TRIPLE) && hlat(s, i+1)==q && hlat(s, i+2)==q) {
         for (iz j = i+3; j < s.len; j++) {
             if (esc && s.data[j]==esc) {
@@ -356,11 +357,49 @@ static iz hlregex(Str s, iz i)
     return 0;
 }
 
+// End of the block comment at s[i], in which others nest, as Rust's do.
+static iz hlnested(Str s, iz i)
+{
+    i32 depth = 0;
+    while (i < s.len) {
+        if (hlhas(s, i, "/*")) {
+            depth++;
+            i += 2;
+        } else if (hlhas(s, i, "*/")) {
+            i += 2;
+            if (!--depth) return i;
+        } else {
+            i++;
+        }
+    }
+    return s.len;
+}
+
+// End of the Rust raw string whose hashes, if any, and quote are at s[i],
+// or zero if none. It ends at a quote with as many hashes after it.
+static iz hlrawstring(Str s, iz i)
+{
+    iz hashes = 0;
+    for (; hlat(s, i)=='#'; i++, hashes++) {}
+    if (hlat(s, i) != '"') {
+        return 0;
+    }
+    for (i++; i < s.len;) {
+        if (s.data[i++] == '"') {
+            iz n = 0;
+            for (; n<hashes && hlat(s, i)=='#'; i++, n++) {}
+            if (n == hashes) return i;
+        }
+    }
+    return s.len;
+}
+
 static void lexgeneric(Hl *x, HlLang *l)
 {
     Str s     = x->s;
     i32 flags = l->flags;
     b32 fold  = flags & LEX_CASEFOLD;
+    b32 rust  = flags & LEX_RUST;
     b32 bol   = 1;         // nothing but whitespace so far on this line
     b32 value = 0;         // last token was an operand
     b32 pp    = 0;         // inside a preprocessor directive
@@ -370,6 +409,7 @@ static void lexgeneric(Hl *x, HlLang *l)
     i32 next  = HL_PLAIN;  // class for a name following a def or tdef
     i32 tdef  = -1;        // brace depth of a typedef in progress
     iz  defat = -1;        // position of a name after "function out ="
+    i32 attr  = 0;         // bracket depth in a Rust attribute
     Str known[16];         // type names declared so far
     i32 nknown = 0;
 
@@ -399,7 +439,7 @@ static void lexgeneric(Hl *x, HlLang *l)
         if (hlhas(s, i, l->open)) {
             iz end = find(cuthead(s, i+l->open.len), l->close);
             end = end<0 ? s.len : i+l->open.len+end+l->close.len;
-            hltoken(x, HL_COMMENT, end);
+            hltoken(x, HL_COMMENT, rust ? hlnested(s, i) : end);
             continue;
         }
 
@@ -484,6 +524,28 @@ static void lexgeneric(Hl *x, HlLang *l)
             continue;
         }
 
+        // An attribute's class is around whatever tokens it holds
+        if (rust && !attr && (hlhas(s, i, "#[") || hlhas(s, i, "#!["))) {
+            hlopen(x, HL_PREPROC);
+            x->i += hlat(s, i+1)=='!' ? 3 : 2;
+            attr  = 1;
+            continue;
+        } else if (attr && (c=='[' || c==']')) {
+            x->i++;
+            attr += c=='[' ? 1 : -1;
+            if (!attr) hlclose(x);
+            continue;
+        }
+
+        // A quote is a character's only if another follows the character
+        if (rust && c=='\'' && hlat(s, i+1)!='\\' &&
+                (i+1>=s.len || hlat(s, hlcharend(s, i+1))!='\'')) {
+            iz end = hlidstart(hlat(s, i+1)) ? hlidend(s, i+1) : i;
+            hltoken(x, HL_VAR, end);  // lifetime or loop label
+            x->i += end == i;
+            continue;
+        }
+
         if (hlin(c, l->quotes)) {
             iz  end = hlstring(s, i, l);
             b32 key = (flags & LEX_KEYS) && hlat(s, hlblank(s, end))==':';
@@ -493,7 +555,8 @@ static void lexgeneric(Hl *x, HlLang *l)
             continue;
         }
 
-        if (digit(c) || (c=='.' && digit(hlat(s, i+1)) && hlat(s, i-1)!='.')) {
+        // Rust's floats have a digit first, and self.0 is a field
+        if (digit(c) || (c=='.' && !rust && digit(hlat(s, i+1)) && hlat(s, i-1)!='.')) {
             hltoken(x, HL_NUMBER, hlnumber(s, i));
             value = 1;
             prev  = 0;
@@ -522,6 +585,17 @@ static void lexgeneric(Hl *x, HlLang *l)
             }
             Str word = span(s.data+i, s.data+end);
 
+            if (rust && hlmember(HLWORDS(rustraws), word)) {
+                iz raw = hlrawstring(s, end);
+                if (raw) {
+                    hltoken(x, HL_STRING, raw);
+                    continue;
+                } else if (word=="r" && hlat(s, end)=='#' && hlidstart(hlat(s, end+1))) {
+                    end  = hlidend(s, end+1);  // r#type: a name, no keyword
+                    word = span(s.data+i, s.data+end);
+                }
+            }
+
             if (hlin(hlat(s, end), l->quotes) && hlmember(l->prefixes, word)) {
                 hltoken(x, HL_STRING, hlstring(s, end, l));
                 value = 1;
@@ -535,7 +609,9 @@ static void lexgeneric(Hl *x, HlLang *l)
             }
 
             // A name after a period is a member, never a keyword
-            b32 member  = hlat(s, i-1)=='.' && hlat(s, i-2)!='.';
+            // (but for Rust's .await)
+            b32 member  = hlat(s, i-1)=='.' && hlat(s, i-2)!='.' &&
+                          !(rust && word=="await");
             b32 keyword = !member && hlword(l->keywords, word, fold);
             iz  open    = hlblank(s, end);
             u8  after   = hlat(s, open);
@@ -572,6 +648,12 @@ static void lexgeneric(Hl *x, HlLang *l)
                 cls = HL_TYPE;
             } else if ((flags & LEX_CAMEL) && !call && hlcamel(word)) {
                 cls = HL_TYPE;
+            } else if (rust && (hlcamel(word) || (word.len==1 && word[0]>='A' && word[0]<='Z'))) {
+                cls = HL_TYPE;  // Some(x) constructs, and T is a parameter
+            }
+            if (rust && !member && hlat(s, end)=='!' && hlat(s, end+1)!='=') {
+                cls = keyword ? cls : HL_PREPROC;  // macro!
+                end++;
             }
             // "type name(" declares a function at file scope (or in a
             // class, with METHODS), but not inside parentheses, nor when
@@ -1697,6 +1779,18 @@ static HlLang hllang(Str tag)
         l.types    = HLWORDS(gotypes);
         l.defs     = HLWORDS(godefs);
 
+    } else if (tag == "rust") {
+        l.comment  = "//";
+        l.open     = "/*";
+        l.close    = "*/";
+        l.quotes   = "\"'";
+        l.flags    = LEX_RUST | LEX_CAMEL | LEX_DOLLAR;
+        l.keywords = HLWORDS(rustkeywords);
+        l.types    = HLWORDS(rusttypes);
+        l.defs     = HLWORDS(rustdefs);
+        l.tdefs    = HLWORDS(rusttdefs);
+        l.prefixes = HLWORDS(rustprefixes);
+
     } else if (tag=="py" || tag=="python") {
         l.comment  = "#";
         l.quotes   = "\"'";
@@ -1876,6 +1970,7 @@ static Str hlalias(Str tag, u8 *buf, iz cap)
         {"py3",         "python"},
         {"python3",     "python"},
         {"rb",          "ruby"},
+        {"rs",          "rust"},
         {"scm",         "scheme"},
         {"shell",       "sh"},
         {"shellsession","sh"},
@@ -1945,10 +2040,13 @@ struct Highlight {
 };
 
 // Cut code into classed tokens covering it exactly. An unknown language
-// gives a single plain token. No language is not unknown.
+// gives a single plain token. No language is not unknown. What follows a
+// comma is left out, as in rustdoc's "rust,ignore".
 static Highlight highlight(Arena *perm, Str lang, Str code)
 {
     Highlight r = {};
+    iz  comma = find(lang, ",");
+    lang = comma<0 ? lang : takehead(lang, comma);
     u8  buf[16];
     HlLang l = hllang(hlalias(trim(lang), buf, countof(buf)));
     if (!l.lex) {
