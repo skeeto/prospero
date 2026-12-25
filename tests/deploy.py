@@ -991,6 +991,19 @@ def exec_fresh(t):
 
 
 @scenario
+def exec_big(t):
+    """An engine larger than the queue of a child's input (64 MiB), as one
+    with its debugging information is, uploads whole over cat."""
+    if os.name == "nt":
+        return "skip"
+    src = t.engine(b"\0" * max(0, (80 << 20) - os.path.getsize(t.prospero)))
+    p = t.execdeploy()
+    t.check(p.returncode == 0, f"exit {p.returncode}: {p.stderr}")
+    t.check(sha256(t.deployed()) == sha256(src), "the engine is there")
+    t.check(t.execlog().count("cat >") == 1, f"in one try: {t.execlog()!r}")
+
+
+@scenario
 def exec_connect_deploy(t):
     """[remote c] exec = docker exec -i box with deploy = auto: connect
     deploys into the container, then a turn runs through it; a section

@@ -75,6 +75,7 @@ enum : i64 {
     DEPLOY_UPRATE   = 16<<10,   // ...this many bytes
     DEPLOY_MAXSIZE  = sizeof(void *)==8 ? (i64)128<<20 : (i64)32<<20,
     DEPLOY_OUTMAX   = 1<<16,    // standard output kept from a command
+    DEPLOY_PIECE    = 1<<20,    // of a command's input, queued at once
 };
 
 // Tries of an ssh command whose ssh failed (255), or of an upload, with
@@ -866,18 +867,29 @@ static DeployRun deployrun(Deploy *d, Arena *a, Slice<Str> argv, i64 timeout,
         r.err = concat(a, msg, err);
         return r;
     }
-    if (input.len) {
-        os_procwrite(os, p, input);
-    }
-    os_procwrite(os, p, {});
 
     Buf out(a, DEPLOY_OUTMAX);
     i32 code     = -1;
     b32 exited   = 0;
     b32 eof      = 0;
     b32 killed   = 0;
+    b32 closed   = 0;
     i64 deadline = os_ticks(os) + timeout;
     while (!exited || !eof) {
+        // In pieces, as the queue has room for them: an engine with its
+        // debugging information is larger than the queue
+        while (input.len && !exited) {
+            iz  len   = (iz)DEPLOY_PIECE;
+            Str piece = takehead(input, input.len<len ? input.len : len);
+            if (!os_procwrite(os, p, piece)) {
+                break;  // full, or no longer read
+            }
+            input = cuthead(input, piece.len);
+        }
+        if (!input.len && !closed) {
+            closed = os_procwrite(os, p, {});
+        }
+
         i64 now = os_ticks(os);
         if (!killed && (now>=deadline || deploycancelled(d))) {
             os_kill(os, p, 1);
