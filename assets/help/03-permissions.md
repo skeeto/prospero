@@ -9,14 +9,14 @@ Anywhere else, reading as well as writing, the tool asks you first.
 Shell commands do not ask: the agent is told to stay inside the
 working directory, to reach outside it only with the file tools, so
 that you are asked, and not to reach a denied path another way, and
-where you turn on [the sandbox](help:permissions#the-sandbox), the
-system holds them to it. Files
+[the sandbox](help:permissions#the-sandbox), on by default where the
+system has one, holds them to it. Files
 that commands change cannot be undone. After a denial the agent is
 told to go on without the path and, if it cannot finish, to ask you
 for it when it ends its turn.
 
 What a command does (`rm`, `cp`, `sed -i`, a redirection) is held
-only by [the sandbox](help:permissions#the-sandbox), once you turn it
+only by [the sandbox](help:permissions#the-sandbox), where it is
 on. A command sees the rules as
 they were when it started: a grant made while a background job runs
 reaches only later commands.
