@@ -31,6 +31,12 @@ static u8 vr_inlineso[] = {
 static u8 vr_insource[] = {
     #embed "../../tests/plugins/inlines.cpp"
 };
+static u8 vr_returnso[] = {
+    #embed "../../tests/plugins/returnso.wasm"
+};
+static u8 vr_returnsource[] = {
+    #embed "../../tests/plugins/returns.c"
+};
 static u8 vr_classes[] = {
     #embed "../../tests/plugins/classes.wasm"
 };
@@ -1505,6 +1511,29 @@ static void testvarlocals(Test *t, Arena *a)
     plugfree(r->p);
 }
 
+// Out of a call that a loop follows at once, one that begins a function put
+// inline: to the line that calls that one, not past it.
+static void testvarreturns(Test *t, Arena *a)
+{
+    static struct { Str script; Str want; } all[] = {
+        {"uo", "calls:waited, calls:ponged"},
+        {"oo", "ping:pingend < calls:pinged, calls:waited"},
+        {"ii", "ping:pingend < calls:pinged, calls:waited"},
+        {"ui", "calls:waited, waitfor:while < calls:waited"},
+    };
+    for (iz i = 0; i < countof(all); i++) {
+        Arena  x = *a;
+        DbRig *r = vrcall(dbrig(&x, {vr_returnso, countof(vr_returnso)}),
+                          {vr_returnsource, countof(vr_returnsource)},
+                          "/prospero/tests/plugins/returns.c", "returns");
+        Str    is = concat(&x, "returnso:", all[i].script);
+        if (expect(t, is, vrgo(r, "ping") ? "1" : "0", "1")) {
+            expect(t, is, vrsteps(r, "", all[i].script), all[i].want);
+        }
+        plugfree(r->p);
+    }
+}
+
 static void test_dwarfvars(Test *t)
 {
     static struct {
@@ -1536,6 +1565,7 @@ static void test_dwarfvars(Test *t)
     a = t->perm;
     testvarinlines(t, &a, "inlines",  {vr_inlines,  countof(vr_inlines)},  0);
     testvarinlines(t, &a, "inlineso", {vr_inlineso, countof(vr_inlineso)}, 1);
+    testvarreturns(t, &a);
     testvarclasses(t, &a, "classes", {vr_classes, countof(vr_classes)});
     a = t->perm;
     static struct {

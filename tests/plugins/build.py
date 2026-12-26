@@ -149,6 +149,7 @@ for name, dwarf, target in [("classes", 4, "wasm32"), ("classes64", 5, "wasm64")
 for name, opt, dwarf in [("inlines", "-O0", 4), ("inlineso", "-O2", 5)]:
     builddebug(here / "inlines.cpp", here / f"{name}.wasm", opt, f"-gdwarf-{dwarf}",
                "-std=c++20", "-fno-exceptions", "-fno-rtti", "-fno-builtin")
+builddebug(here / "returns.c", here / "returnso.wasm", "-O2", "-gdwarf-5")
 build(here / "imports.c", here / "imports.wasm", "-Wl,--export=imports")
 build(here / "imports.c", here / "imports64.wasm", "-Wl,--export=imports", target="wasm64")
 build(here / "testwasi.c", here / "testwasi.wasm")

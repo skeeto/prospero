@@ -1,0 +1,8 @@
+{
+  "name": "returns",
+  "version": "1",
+  "description": "A plugin for the tests of Prospero's debugger, which step out of its calls.",
+  "tools": [
+    {"name": "returns", "readonly": true, "description": "Calls each function."}
+  ]
+}

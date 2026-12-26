@@ -4890,7 +4890,7 @@ static i32 plugstepin(PlugSlot *s, i32 how, b32 rest, swashm_DebugFrame *f, iz n
     s->step.up   = dbgcaller(&p->src, &p->vars, in);
     s->step.out  = c<0 ? DbgLine{} : plugamid(p, f+c, in.depth-c, f[c].frame.offset);
     s->stepsites[0] = swashm_debugfunc(p->module, in.func).start;
-    s->stepsites[1] = c<0 ? 0 : dbgafter(&p->src, p->module, s->step.out.at);
+    s->stepsites[1] = c<0 ? 0 : dbgreturned(&p->src, p->module, p->places, s->step.out.at);
     s->stepleft = 0;
     plugstepmark(s, 1);
     return how==SWASHM_STEP_OUT ? (i32)SWASHM_STEP_OVER : how;

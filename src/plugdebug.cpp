@@ -643,6 +643,17 @@ static DbgPlace *dbgplacefrom(Slice<DbgPlace> places, i64 at)
     return lo<places.len ? &places[lo] : 0;
 }
 
+// Where a step looks as the call at an offset has returned: at the first
+// site that does something (dbgafter), or before that at a place. A loop
+// that begins a call put inline has that at its own site, which it comes
+// to but once.
+static iz dbgreturned(LineInfo *li, swashm_Module *m, Slice<DbgPlace> places, i64 call)
+{
+    iz        at = dbgafter(li, m, call);
+    DbgPlace *l  = dbgplacefrom(places, call+1);
+    return l && (iz)l->at<at ? (iz)l->at : at;
+}
+
 static DbgPlace *dbgplaceat(Slice<DbgPlace> places, i64 at)  // null if none is
 {
     DbgPlace *p = dbgplacefrom(places, at);
