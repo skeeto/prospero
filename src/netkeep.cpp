@@ -631,6 +631,10 @@ static Str netpasta(NetKeep *k, Arena *a, Str path, i32 run)
         // This computer's own servers it would else bring in: by the
         // gateway's address, and by the loopback's; and the run's out
         "--no-map-gw", "-T", "none", "-U", "none", "-t", "none", "-u", "none",
+        // Nor watch for the network's end, whose directory in /proc
+        // Fedora's SELinux policy won't have it open: it quit at once.
+        // The keeper and the maker end it.
+        "--no-netns-quit",
         cstr(a, finish(&num)), 0,
     };
     char const *envp[] = {"LC_ALL=C", 0};

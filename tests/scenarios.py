@@ -5560,9 +5560,10 @@ def proctree(h):
 def netends(t, h, sid, want):
     """What brings a command its network, on Linux (want: the keeper and
     its maker, and pasta), ends with it: with a job as it is stopped, and
-    as the engine is killed, whose reapers end what it left. The last of
-    a scenario, as the engine is gone then."""
-    for how in ("stopped", "killed"):
+    as the engine is killed, whose reapers end what it left. pasta, which
+    never ends by itself, ends too as a command kills its keeper or the
+    maker alone. The last of a scenario, as the engine is gone then."""
+    for how in (("keeper", "maker") if "pasta" in want else ()) + ("stopped", "killed"):
         job = shcall(t, h, sid, {"command": f"echo on >{how}.txt; sleep 300", "background": True})
         n = int(re.search(r"background job (\d+)", job["text"]).group(1))
         end = time.monotonic() + 15
@@ -5575,8 +5576,16 @@ def netends(t, h, sid, want):
             mine = all_
             h.p.kill()
             h.p.wait(10)
-        else:
+        elif how == "stopped":
             h.call("job.kill", sid=sid, job=n)
+        else:
+            pasta = next(pid for pid, x in mine.items() if x.startswith("pasta"))
+            with open(f"/proc/{pasta}/stat") as f:
+                keeper = int(f.read().rsplit(")", 1)[1].split()[1])
+            t.check(keeper in mine, f"pasta's parent is the keeper: {keeper} {mine}")
+            if keeper in mine:
+                os.kill(next(pid for pid in mine if pid != pasta and (pid == keeper) == (how == "keeper")),
+                        signal.SIGKILL)
 
         def left():
             r = []
@@ -5593,6 +5602,8 @@ def netends(t, h, sid, want):
         while time.monotonic() < end and left():
             time.sleep(0.05)
         t.check(not left(), f"{how}, they are gone: {mine} {left()}")
+        if how in ("keeper", "maker"):
+            h.call("job.kill", sid=sid, job=n)
 
 
 def smbasks(t, run, port):
