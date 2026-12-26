@@ -17131,7 +17131,9 @@ enum : i32 {
     OP_DROP,      // write a dx by dy PNG (or dy lines, .txt; dy pages, .pdf) to
                   // --cwd as text, drop it on the target, or at no point
                   // with T_NONE (a flat gray JPEG if text ends in .jpg);
-                  // text may name several, comma-separated, one drop
+                  // text may name several, comma-separated, one drop. A
+                  // negative dx: -dx by dy as shown, so twice the pixels
+                  // on a Retina display
     OP_CLIPPNG,   // the clipboard's text kept, a dx by dy PNG put there
     OP_CLIPBACK,  // the clipboard's text put back
     OP_CLIPTEXT,  // the clipboard's text kept, text put there
@@ -18783,7 +18785,7 @@ static DriveOp driveops[] = {
     {OP_MOVE, T_ZOOMRESET, 0, 0, 100, ""},
     {OP_DOWN, 0, 0, 0, 60, ""},
     {OP_UP, 0, 0, 0, 300, ""},
-    {OP_MOVE, T_EMPTY, 0, 0, 5000, ""},  // hover delays and the layout's save
+    {OP_MOVE, T_EMPTY, 0, 0, 6000, ""},  // hover delays and the layout's save, 5 s on
     {OP_MARK, 0, 0, 0, 2000, ""},
     {OP_CHECK, CHK_ZOOM, 0, 0, 0, "100"},
     {OP_CHECK, CHK_ZOOMQUIET, 0, 0, 0, ""},
@@ -19220,7 +19222,7 @@ static DriveOp m3ops[] = {
     {OP_MOVE, T_ZOOMRESET, 0, 0, 100, ""},
     {OP_DOWN, 0, 0, 0, 60, ""},
     {OP_UP, 0, 0, 0, 300, ""},
-    {OP_MOVE, T_EMPTY, 0, 0, 5000, ""},  // hover delays and the layout's save
+    {OP_MOVE, T_EMPTY, 0, 0, 6000, ""},  // hover delays and the layout's save, 5 s on
     {OP_MARK, 0, 0, 0, 2000, ""},
     {OP_CHECK, CHK_ZOOM, 0, 0, 0, "100"},
     {OP_CHECK, CHK_ZOOMQUIET, 0, 0, 0, ""},
@@ -25686,6 +25688,8 @@ static DriveOp termops[] = {
     // keyboard, as when its dock tab is picked (#146); then home again
     // by the layout
     {OP_FLOAT, 0, 700, 400, 700, "Terminal"},
+    // (macOS draws a window behind others, as this is, 108 ms a frame)
+    {OP_CHECK, CHK_DCLICKTIME, 1, 0, 0, ""},
     {OP_MOVE, T_TERMINALTITLE, 0, 0, 100, ""},
     {OP_DOWN, 0, 0, 0, 30, ""},
     {OP_UP, 0, 0, 0, 30, ""},
@@ -25700,6 +25704,7 @@ static DriveOp termops[] = {
     {OP_UP, 0, 0, 0, 30, ""},
     {OP_DOWN, 0, 0, 0, 30, ""},
     {OP_UP, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_DCLICKTIME, 0.3f, 0, 0, ""},
     {OP_CHECK, CHK_TERMFOCUS, 0, 0, 0, ""},
     LAYOUT("Compact"),
     {OP_CHECK, CHK_TERMHOME, 2, 0, 0, "Prompt"},
@@ -25784,7 +25789,8 @@ static DriveOp termops[] = {
     TERMKEY(GKEY_ENTER, 100),
     {OP_WAIT, W_TERM, 0, 0, 5000, "\npasted:pick selword here"},
     // The same by its context menu (#66), the grid keyed again once it
-    // closes: Copy, Paste, and Select all
+    // closes: Copy, Paste, and Select all. (It takes three frames, which
+    // macOS spaces 108 ms apart for a window behind others, as this is.)
     {OP_MOVE, T_TERMTEXT, 2, 0, 1200, "selword here"},  // past a double-click
     {OP_DOWN, 0, 0, 0, 30, ""}, {OP_UP, 0, 0, 0, 30, ""},
     {OP_DOWN, 0, 0, 0, 30, ""}, {OP_UP, 0, 0, 0, 300, ""},
@@ -25794,7 +25800,7 @@ static DriveOp termops[] = {
     {OP_CHECK, CHK_CMENU, 4|8, 4|8, 0, ""},
     {OP_SHOT, 0, 0, 0, 300, "terminal-menu"},
     {OP_MOVE, T_CMCOPY, 0, 0, 100, ""},
-    {OP_DOWN, 0, 0, 0, 60, ""}, {OP_UP, 0, 0, 0, 300, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""}, {OP_UP, 0, 0, 0, 600, ""},
     {OP_CHECK, CHK_CLIPBOARD, 0, 0, 0, "selword"},
     {OP_CHECK, CHK_TERMFOCUS, 0, 0, 0, ""},
     {OP_TEXT, 0, 0, 0, 100, "echo menu:"},
@@ -25802,7 +25808,7 @@ static DriveOp termops[] = {
     {OP_RDOWN, 0, 0, 0, 60, ""}, {OP_RUP, 0, 0, 0, 500, ""},
     {OP_CHECK, CHK_CMENU, 8, 8, 0, ""},
     {OP_MOVE, T_CMPASTE, 0, 0, 100, ""},
-    {OP_DOWN, 0, 0, 0, 60, ""}, {OP_UP, 0, 0, 0, 300, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""}, {OP_UP, 0, 0, 0, 600, ""},
     {OP_CHECK, CHK_TERMFOCUS, 0, 0, 0, ""},
     TERMKEY(GKEY_ENTER, 100),
     {OP_WAIT, W_TERM, 0, 0, 5000, "\nmenu:selword"},
@@ -27891,7 +27897,7 @@ static DriveOp composeops[] = {
     // the terminal's is), closed, and an image opened in it: it begins at
     // its top left, though none of its frames were drawn while it loaded.
     // Esc over the image's menu closes only that, and once more the window
-    {OP_DROP, 0, 1200, 900, 800, "dropped-c.png"},
+    {OP_DROP, 0, -1200, 900, 800, "dropped-c.png"},
     {OP_CHECK, CHK_ATTACHED, 1, 0, 0, ""},
     CLICK(T_PROMPT, "", 200),
     {OP_TEXT, 0, 0, 0, 200, "Describe the images."},
@@ -36049,9 +36055,10 @@ static void drivestep(Gui *g)
     case OP_DROP:
     case OP_CLIPPNG: {
         // A gradient, opaque, so that it is plainly an image
-        Arena a = g->frame;
-        i32   w = (i32)op->dx;
-        i32   h = (i32)op->dy;
+        Arena a  = g->frame;
+        f32   sc = op->dx<0 ? ImGui::GetIO().DisplayFramebufferScale.x : 1;
+        i32   w  = (i32)(op->dx<0 ? -op->dx*sc : op->dx);
+        i32   h  = (i32)(op->dy*sc);
         u8   *px = allocbytes(&a, (iz)w*h*4);
         for (i32 y = 0; y < h; y++) {
             for (i32 x = 0; x < w; x++) {

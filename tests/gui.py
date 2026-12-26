@@ -751,13 +751,19 @@ def standinhome(home):
     """HOME as the real one, a link to each of its entries, but without
     the user's own skills: else they join the run's sessions, longer
     prompts and longer lists in Info, and the checklist fails on a
-    desktop whose user has skills (drive did on the Mac). The cache stays
-    the real one's (uv; the desktop lock is already taken)."""
+    desktop whose user has skills (drive did on the Mac). Without their
+    ~/.config/prospero too, which may have skills and plugins. The cache
+    stays the real one's (uv; the desktop lock is already taken)."""
     real = os.path.expanduser("~")
     os.makedirs(home)
     for name in os.listdir(real):
-        if name not in HOMESKILLS:
+        if name not in HOMESKILLS and name != ".config":
             os.symlink(os.path.join(real, name), os.path.join(home, name))
+    config = os.path.join(real, ".config")
+    os.makedirs(os.path.join(home, ".config"))
+    for name in os.listdir(config) if os.path.isdir(config) else []:
+        if name != "prospero":
+            os.symlink(os.path.join(config, name), os.path.join(home, ".config", name))
     os.environ.setdefault("XDG_CACHE_HOME", os.path.join(real, ".cache"))
     os.environ["HOME"] = home
 
