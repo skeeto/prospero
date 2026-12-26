@@ -235,15 +235,29 @@ jobs:
       # checks against the published one's. Tested in
       # a build of its own, then built as released: the real bundle
       # identifier, which a build signed ad hoc otherwise never claims
-      # (CMakeLists.txt), since the next job signs it.
+      # (CMakeLists.txt), since the next job signs it. By Homebrew's
+      # clang, as Xcode's miscompiles some loops (docs/building.md), with
+      # the SDK of the Xcode selected.
       - name: Build and test, macOS arm64
         run: |
+          brew install --quiet llvm@23
+          llvm=$(brew --prefix llvm@23)/bin
+          said=$("$llvm/clang++" --version)
+          echo "$said"
+          case "$said" in
+          *"clang version 23."*) ;;
+          *) echo "::error::not clang 23"; exit 1 ;;
+          esac
+          export CC=$llvm/clang CXX=$llvm/clang++ OBJC=$llvm/clang
+          SDKROOT=$(xcrun --sdk macosx --show-sdk-path)
+          export SDKROOT
           v=$(sed -n 's/^project(prospero VERSION \([0-9.]*\) .*/\1/p' CMakeLists.txt)
           python3 -I tools/dist.py -o "$RUNNER_TEMP/src.tar.gz" "$GITHUB_SHA"
           tar xzf "$RUNNER_TEMP/src.tar.gz" -C "$RUNNER_TEMP"
           src=$RUNNER_TEMP/prospero-$v
           n=$(sysctl -n hw.ncpu)
           cmake -S "$src" -B build -DFETCHCONTENT_FULLY_DISCONNECTED=ON
+          grep -q 'CXX_COMPILER_ID "Clang"' build/CMakeFiles/*/CMakeCXXCompiler.cmake
           cmake --build build -j"$n"
           ctest --test-dir build -j"$n" --output-on-failure
           cmake -S "$src" -B build-app -DFETCHCONTENT_FULLY_DISCONNECTED=ON \

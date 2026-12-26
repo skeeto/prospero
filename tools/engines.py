@@ -13,7 +13,9 @@ With --docker, as for a release, the Linux and Windows builds run in
 the toolchain image (tools/toolchain/Dockerfile, built first, with
 Docker): GCC 16 cross compilers, static musl for the Linux engines,
 glibc 2.28 for their desktop helpers, and mingw-w64 as w64devkit has
-it for Windows, all optimized for size. The macOS engine is built here.
+it for Windows, all optimized for size. The macOS engine is built here,
+by Homebrew's clang (llvm@23), as Xcode's miscompiles some loops
+(docs/building.md).
 --zip then packs them all as prospero-engines-VERSION.zip in DIR, to
 unpack next to the program (tools/toolchain/README.txt).
 
@@ -76,6 +78,7 @@ import zipfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 IMAGE = "prospero-toolchain"
+LLVM = "llvm@23"  # Homebrew's, for the macOS engine; also in release.yml
 # FetchContent sources: as --deps holds them, and as deps/ names them
 DEPS = [("mbedtls-src", "mbedtls"), ("cpp-httplib-src", "cpp-httplib"),
         ("wuffs-src", "wuffs"), ("swashm-src", "swashm"),
@@ -139,12 +142,25 @@ def cmakebuild(builddir, extra, targets=("prospero",)):
     run(["cmake", "--build", builddir, "--target", *targets])
 
 
+def macosclang():
+    """CMake's arguments for Homebrew's clang."""
+    try:
+        r = subprocess.run(["brew", "--prefix", LLVM], capture_output=True, text=True)
+        clang = os.path.join(r.stdout.strip(), "bin", "clang")
+    except FileNotFoundError:
+        clang = ""
+    if not os.path.isabs(clang) or not os.path.exists(clang + "++"):
+        sys.exit(f"engines: the macOS engine needs Homebrew's clang: brew install {LLVM}")
+    return [f"-DCMAKE_C_COMPILER={clang}", f"-DCMAKE_CXX_COMPILER={clang}++"]
+
+
 def macos(args, ver):
-    b = os.path.join(args.work, "macos-arm64")
+    b = os.path.join(args.work, "macos-arm64-" + LLVM)  # a compiler never changes in a tree
     size = ["-DCMAKE_C_FLAGS_RELEASE=-Os -DNDEBUG", "-DCMAKE_CXX_FLAGS_RELEASE=-Os -DNDEBUG",
             "-DCMAKE_EXE_LINKER_FLAGS=-Wl,-dead_strip"] if args.docker else []
     cmakebuild(b, ["-DCMAKE_OSX_ARCHITECTURES=arm64",
-                   "-DCMAKE_OSX_DEPLOYMENT_TARGET=11.0"] + size + depsargs(args.deps))
+                   "-DCMAKE_OSX_DEPLOYMENT_TARGET=11.0"] + macosclang() + size +
+               depsargs(args.deps))
     exe = os.path.join(b, "prospero")
     out = subprocess.run([exe, "--version"], capture_output=True, text=True).stdout
     # A build of an untagged commit adds " (git describe)"

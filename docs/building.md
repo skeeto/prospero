@@ -55,6 +55,19 @@ headless where no display libraries exist. With `-DPROSPERO_GUI=OFF`,
 `-DPROSPERO_STATIC=ON` links the headless engine fully statically, as
 `tools/engines.py` does for the Linux engines it builds.
 
+Xcode's clang 21 (seen in 21.0.0, clang-2100.4.1.1) miscompiles some
+loops that can end in a trap or another call that never returns, such as
+a failed assert's, running them one step past their end. Debug builds
+show it: the session info leaves out a group of skills. Release builds
+of the programs here haven't been seen to, but they are built with
+Homebrew's clang, which gets these loops right:
+
+    $ brew install llvm@23
+    $ llvm=$(brew --prefix llvm@23)/bin
+    $ cmake -B build-llvm -DCMAKE_C_COMPILER=$llvm/clang \
+            -DCMAKE_CXX_COMPILER=$llvm/clang++
+    $ cmake --build build-llvm
+
 The GUI's developer tools, the Metrics pane for now, are in Debug
 builds only, unless `-DPROSPERO_DEVTOOLS=ON` adds them to another, such
 as one for measuring performance.
@@ -101,7 +114,7 @@ as below.
 
 The Windows program is built on Linux by [w64devkit][] in Wine, and
 signed with Azure Artifact Signing. The macOS app is built and tested on a
-macOS runner, then signed with a Developer ID certificate and notarized
+macOS runner with Homebrew's clang 23, then signed with a Developer ID certificate and notarized
 by Apple.
 
 ### The engines zip
@@ -112,7 +125,8 @@ it runs on: the Linux and Windows programs in an image of cross
 compilers that `tools/toolchain/Dockerfile` builds from sources pinned
 by SHA-256 (GCC 16 and binutils as [w64devkit][] has them, musl with
 its security patches, mingw-w64, and Debian 10's glibc 2.28), and the
-macOS engine on the Mac itself. All are optimized for size:
+macOS engine on the Mac itself, with Homebrew's clang
+(`brew install llvm@23`). All are optimized for size:
 
 - the Linux engines link musl statically, so they run with any C
   library, or none;
