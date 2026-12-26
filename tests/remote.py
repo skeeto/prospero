@@ -3430,7 +3430,8 @@ def ctr_task(t):
         name = c[c.index("--name") + 1] if "--name" in c else ""
         t.check(name.startswith("prospero-t-") and "--network" in c and
                 c[c.index("--network") + 1] == "none" and
-                "com.nullprogram.prospero.task=1" in c and f"{out}:/out" in c,
+                "com.nullprogram.prospero.task=1" in c and
+                (f"{out}:/out" in c or f"{out}:/out:Z" in c),  # with SELinux's label
                 f"create {c}")
         t.check(b.ran("cp") and b.ran("start", name), "copied and started")
         # Whom Prospero is there, whatever the image says: root, except
