@@ -227,8 +227,8 @@ static ChartScene *chartfit(Gui *g, ViewCache *c, ChartMemo *n, f32 width, f32 h
     for (i32 k = 0; k < CHART_FITS; k++) {
         ChartFit *f    = &n->fits[k];
         b32       same = f->width==width && f->height==height;
-        b32       any  = f->scene.any && (width<=0 || f->scene.w<=width) &&
-                         (height<=0 || f->scene.h<=height);
+        b32       any  = f->scene.any && (f->height>0)==(height>0) &&
+                         (width<=0 || f->scene.w<=width) && (height<=0 || f->scene.h<=height);
         if (f->made && f->unit==unit && f->font==font && f->fb==fb && (same || any)) {
             return &f->scene;
         }
@@ -445,6 +445,18 @@ static u32 charthue(Gui *g, u32 rgb)
     return h->seen;
 }
 
+// The color that is t of the way from a to b.
+static u32 chartmix(u32 a, u32 b, f32 t)
+{
+    u32 r = 0;
+    for (i32 s = 0; s < 32; s += 8) {
+        f32 x = (f32)(a>>s & 0xff);
+        f32 y = (f32)(b>>s & 0xff);
+        r |= (u32)(x + (y - x)*t + 0.5f) << s;
+    }
+    return r;
+}
+
 // A paint's color now, in the theme's palette, at alpha.
 static u32 chartcolor(Gui *g, ChartPaint p, f32 alpha)
 {
@@ -458,15 +470,7 @@ static u32 chartcolor(Gui *g, ChartPaint p, f32 alpha)
     case CP_SERIES: c = pal->series[(p.index%10 + 10) % 10]; break;
     case CP_RGB:    c = p.rgb;      break;
     case CP_HUE:    c = charthue(g, p.rgb); break;
-    case CP_RAMP: {
-        f32 t = p.t<0 ? 0 : p.t>1 ? 1 : p.t;
-        u32 lo = pal->ramp[0], hi = pal->ramp[1];
-        c = 0;
-        for (i32 s = 0; s < 32; s += 8) {
-            f32 x = (f32)(lo>>s & 0xff), y = (f32)(hi>>s & 0xff);
-            c |= (u32)(x + (y - x)*t + 0.5f) << s;
-        }
-    } break;
+    case CP_RAMP:   c = chartmix(pal->ramp[0], pal->ramp[1], p.t<0 ? 0 : p.t>1 ? 1 : p.t); break;
     }
     f32 o = p.opacity<0 ? 0 : p.opacity>1 ? 1 : p.opacity;
     return fade(c, alpha*o);
@@ -636,6 +640,90 @@ static void chartarc(ImDrawList *dl, ImVec2 c, ChartItem *it, u32 col)
     }
 }
 
+// How many straight pieces a band's k-th is drawn in: so many that an S is
+// within a tenth of a device pixel.
+static i32 chartbandcuts(ChartItem *it, i32 k, f32 fb)
+{
+    f32 y = it->pts[k].y - it->pts[k-1].y;
+    i32 n = 1 + (i32)ImSqrt(7.5f*fb*(y<0 ? -y : y));
+    return n<100 ? n : 100;
+}
+
+// A place on a band's top, j of n pieces into its k-th.
+static ImVec2 chartbandat(ChartItem *it, ImVec2 p0, i32 k, i32 j, i32 n)
+{
+    f32 a = it->pts[k-1].x;
+    f32 x = a + (it->pts[k].x - a)*(f32)j/(f32)n;
+    return v2(p0.x + x, p0.y + (f32)chartbandy(it, x));
+}
+
+// A band filled from color c0 to c1, a device pixel thick at least: a strip
+// of quads that share their corners, so that no seams show, its edges faded
+// out over a device pixel.
+static void chartband(ImDrawList *dl, ImVec2 p0, ChartItem *it, f32 fb, u32 c0, u32 c1)
+{
+    i32    n  = 1;
+    ImVec2 lo = v2(p0.x + it->pts[0].x, p0.y + it->pts[0].y);
+    ImVec2 hi = lo;
+    for (i32 k = 1; k < it->npts; k++) {
+        n   += chartbandcuts(it, k, fb);
+        hi.x = p0.x + it->pts[k].x;
+        lo.y = ImMin(lo.y, p0.y + it->pts[k].y);
+        hi.y = ImMax(hi.y, p0.y + it->pts[k].y);
+    }
+    if (!chartinsight(dl, lo, v2(hi.x, hi.y + it->r1), 1)) {
+        return;
+    }
+    dl->PrimReserve(18*(n - 1), 4*n);
+    ImVec2 uv   = dl->_Data->TexUvWhitePixel;
+    f32    wide = hi.x>lo.x ? hi.x - lo.x : 1;
+    for (i32 k = 1, i = 0; k < it->npts; k++) {
+        i32 cuts = chartbandcuts(it, k, fb);
+        f32 dx   = it->pts[k].x - it->pts[k-1].x;
+        f32 dy   = it->pts[k].y - it->pts[k-1].y;
+        for (i32 j = k>1; j <= cuts; j++, i++) {
+            f32    t     = (f32)j/(f32)cuts;
+            f32    slope = dx>0 ? 6*t*(1 - t)*dy/dx : 0;
+            f32    px    = ImSqrt(1 + slope*slope)/fb;  // one across it, straight down
+            ImVec2 p     = chartbandat(it, p0, k, j, cuts);
+            f32    mid   = p.y + it->r1/2;
+            f32    half  = ImMax(it->r1, px)/2;
+            u32    col   = chartmix(c0, c1, (p.x - lo.x)/wide);
+            u32    none  = col & ~IM_COL32_A_MASK;
+            f32    at[]  = {-half - px/2, -half + px/2, half - px/2, half + px/2};
+            for (i32 e = 0; e < 4; e++) {
+                dl->PrimWriteVtx(v2(p.x, mid + at[e]), uv, e==1 || e==2 ? col : none);
+            }
+            for (i32 e = 0; i && e<3; e++) {
+                u32 v = dl->_VtxCurrentIdx - 8 + (u32)e;
+                u32 q[] = {v, v+4, v+5, v, v+5, v+1};
+                for (i32 c = 0; c < countof(q); c++) {
+                    dl->PrimWriteIdx((ImDrawIdx)q[c]);
+                }
+            }
+        }
+    }
+}
+
+// A band's outline.
+static void chartbandline(ImDrawList *dl, ImVec2 p0, ChartItem *it, f32 fb, u32 col, f32 w)
+{
+    for (i32 k = 1; k < it->npts; k++) {
+        i32 cuts = chartbandcuts(it, k, fb);
+        for (i32 j = k>1; j <= cuts; j++) {
+            dl->PathLineTo(chartbandat(it, p0, k, j, cuts));
+        }
+    }
+    for (i32 k = it->npts-1; k > 0; k--) {
+        i32 cuts = chartbandcuts(it, k, fb);
+        for (i32 j = cuts - (k<it->npts-1); j >= 0; j--) {
+            ImVec2 p = chartbandat(it, p0, k, j, cuts);
+            dl->PathLineTo(v2(p.x, p.y + it->r1));
+        }
+    }
+    dl->PathStroke(col, w, ImDrawFlags_Closed);
+}
+
 // A text item's top left: its box of a line's height (as chart.cpp
 // measures it), the glyphs centered in it, on one line (chartwidth).
 static void charttext(Gui *g, Arena scratch, ImDrawList *dl, ImVec2 p0, ChartItem *it, u32 col, f32 lineh)
@@ -781,6 +869,9 @@ static void drawscene(Gui *g, Arena scratch, ImDrawList *dl, ChartScene *s, ImVe
             i32 font = it->font>=0 && it->font<CHART_FONTS ? it->font : CHART_SMALL;
             charttext(g, scratch, dl, p0, it, col, m.lineh[font]);
         } break;
+        case CI_BAND:
+            chartband(dl, p0, it, fb, col, chartcolor(g, it->last, alpha));
+            break;
         }
     }
     if (clip) {
@@ -806,6 +897,8 @@ static void chartoutline(Gui *g, ImDrawList *dl, ChartScene *s, ChartHit *h, ImV
     } else if (it && it->kind==CI_ARC) {
         chartarcpath(dl, v2(p0.x+it->x0, p0.y+it->y0), it->r0, it->r1, it->a0, it->a1);
         dl->PathStroke(col, 1.5f*sc, ImDrawFlags_Closed);
+    } else if (h->kind == CH_BAND) {
+        chartbandline(dl, p0, it, chartfb(), col, 1.5f*sc);
     } else if (h->kind == CH_POINT) {
         dl->AddCircle(a, 4*chartzoom(g), col, 0, 1.5f*sc);
     } else if (h->kind == CH_LINE) {
@@ -906,7 +999,7 @@ static void chartseen(Gui *g, Str title, i32 kind, ChartShow *sh, View *v, i32 m
 }
 
 // Where a hit is, for the checklist to point at: a box's or a line's
-// middle, a point, an arc's middle.
+// middle, a point, a place in a band, an arc's middle.
 static ImVec2 charthitat(ChartHit *h)
 {
     switch (h->kind) {
@@ -982,9 +1075,9 @@ static void diagramopen(Gui *g, DocBlock *b)
 }
 
 // The Diagram window: a diagram laid out as its source has it, for no
-// width in particular, at its own size or made smaller to fit, or one that
-// is a chart as wide as the window. The window's own X closes it, as Esc
-// does.
+// width in particular, at its own size or made smaller to fit, or, if it is
+// a Sankey diagram, to fill the window, or one that is a chart as wide as
+// that. The window's own X closes it, as Esc does.
 static void drawdiagram(Gui *g)
 {
     Arena     *a = &g->frame;
@@ -1003,7 +1096,9 @@ static void drawdiagram(Gui *g)
     if (!n->prep) {
         checkbox("Fit", &v->fit);
         itemnamed(g, "diagram fit");
-        itemtip("Make it smaller, if it is larger, to fit the window");
+        itemtip(n->diagram && n->diagram->sankey ?
+                "Make it as large as the window has room for" :
+                "Make it smaller, if it is larger, to fit the window");
         ImGui::SameLine();
     }
     textfit(*a, name, ImGui::GetContentRegionAvail().x, ImGui::GetColorU32(ImGuiCol_TextDisabled));

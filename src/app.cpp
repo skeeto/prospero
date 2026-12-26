@@ -66,6 +66,7 @@
 #include "highlight.cpp"
 #include "chart.cpp"   // pure: Vega-Lite specs to scenes (chartui.cpp draws them)
 #include "graph.cpp"   // pure: places boxes and the links between them
+#include "sankey.cpp"  // pure: and a Sankey diagram's nodes and ribbons
 #include "diagram.cpp" // pure: Mermaid's diagrams, to the same scenes
 #include "math.cpp"    // pure: TeX math to scenes (mathui.cpp draws them)
 #include "doc.cpp"
@@ -1910,7 +1911,7 @@ struct ChartView {
     ViewCache *c;
     DocBlock   b;       // only its code, codekey and chart
     b32        focus;   // brought to the front next frame
-    b32        fit;     // made smaller to fit the window
+    b32        fit;     // made to fit the window
     i64        frame;   // it was last drawn in (CHK_DIAGRAM)
     f32        w, h;    //   this big
     f32        roomw;   //   with this much room
@@ -21929,6 +21930,40 @@ static DriveOp m3ops[] = {
     {OP_CHECK, CHK_CHART, 0, 0, 0, "Mindmap, 4 topics: Moving, Before, Boxes, After|marks 0"},
     {OP_CHECK, CHK_CHART, 0, 0, 0, "What moves|marks 0"},
     {OP_SHOT, 0, 0, 0, 300, "diagram-mindmap"},
+    // So do the ribbons of a Sankey diagram, which fills the window too
+    {OP_MOVE, T_TRANSCRIPT, 0, 0, 100, ""},
+    {OP_PROMPT, 0, 0, 0, 1500, "Show the flows."},
+    {OP_WAIT, W_IDLE, 0, 0, 10000, ""},
+    {OP_WAIT, W_NAMED, 0, 0, 2000, "chart Where it goes"},
+    {OP_CHECK, CHK_CHART, 0, 0, 0, "Where it goes|marks 13"},
+    {OP_MOVE, T_NAMED, 0, 0, 500, "chartmark Where it goes 1"},
+    {OP_CHECK, CHK_CHARTTIP, 0, 0, 0, "From: Money\nTo: Rent\nValue: $1,200\n"
+                                      "Share: 33% of Money, 100% of Rent"},
+    {OP_SHOT, 0, 0, 0, 300, "diagram-sankey"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_DIAGRAM, 1, 0, 0, "Where it goes"},
+    {OP_MOVE, T_NAMED, 0, 0, 500, "diagrammark 0"},
+    {OP_CHECK, CHK_CHARTTIP, 0, 0, 0, "From: Pay\nTo: Money\nValue: $3,200\n"
+                                      "Share: 100% of Pay, 89% of Money"},
+    {OP_SHOT, 0, 0, 0, 300, "diagram-sankey-window"},
+    // Also when it was opened, and so first drawn, at its own size
+    {OP_MOVE, T_NAMED, 0, 0, 100, "diagram fit"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_KEYDOWN, 0, GKEY_ESCAPE, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_ESCAPE, 0, 500, ""},
+    {OP_CHECK, CHK_DIAGRAM, 0, 0, 0, ""},
+    {OP_MOVE, T_NAMED, 0, 0, 500, "chart Where it goes"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "diagram fit"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_DIAGRAM, 1, 0, 0, "Where it goes"},
+    {OP_KEYDOWN, 0, GKEY_ESCAPE, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_ESCAPE, 0, 500, ""},
+    {OP_CHECK, CHK_DIAGRAM, 0, 0, 0, ""},
     // Math (mathui.cpp): inline in each delimiter, display, beside a
     // price that stays text; two not drawn, each saying why; a
     // formula's TeX copied from the text menu

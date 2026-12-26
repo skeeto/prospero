@@ -4013,7 +4013,8 @@ GUI_PROMPTS = ("Ask a plugin", "Use a plugin tool", "Show a plugin display", "Ac
                "Edit the lines", "Edit the far file", "Plan the far change",
                "Remove the lines",
                "Restore the lines", "Show the images", "Swap the image",
-               "Show the charts", "Show the diagrams", "Show the plans", "Swap the data", "Show the math",
+               "Show the charts", "Show the diagrams", "Show the plans", "Show the flows",
+               "Swap the data", "Show the math",
                "Show the far image", "Link the pages", "Link the far page",
                "Run a command to stop", "Read a long prompt",
                "Run a long command tool", "Run a command tool to stop",
@@ -4199,6 +4200,28 @@ gantt
     Paint :crit, b, after a, 3d
     section After
     Move in :milestone, after b, 0d
+```
+"""
+
+# A diagram with a readout that is no chart, whose first marks are its
+# ribbons, the thickest first
+GUI_FLOWS = """The flows:
+
+```mermaid
+---
+title: Where it goes
+config:
+  sankey:
+    prefix: "$"
+---
+sankey-beta
+
+Pay,Money,3200
+Renting a room,Money,400
+Money,Taxes,900
+Money,"Food, drink",700
+Money,Rent,1200
+Money,Saved,800
 ```
 """
 
@@ -4450,6 +4473,8 @@ def sc_gui(model, n, req):
         yield from answer(model, GUI_DIAGRAMS)
     elif "Show the plans" in prompt:
         yield from answer(model, GUI_PLANS)
+    elif "Show the flows" in prompt:
+        yield from answer(model, GUI_FLOWS)
     elif "Show the math" in prompt:
         yield from answer(model, GUI_MATH)
     elif "Swap the data" in prompt:

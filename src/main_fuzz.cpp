@@ -153,14 +153,15 @@
 //
 // Diagrams: Mermaid source (tests/diagramfuzz/ has seeds,
 // tests/diagramfuzz.dict a dictionary). It parses into a diagram within
-// its limits, whose events name participants and blocks it has, or whose
-// boxes, groups and links name groups and boxes, or fails as a spec does.
-// The spec of one that is a chart is run as above. The others lay out at
-// three widths into scenes no wider than asked, whose items keep a
-// chart's rules, and a small one's those of test/diagramcheck.cpp
-// and test/graphcheck.cpp, or is "too large to draw"; one said to be the
-// same at any greater width is. At another offset it is all the same, and
-// in a scratch too small the same or too large.
+// its limits, whose events name participants and blocks it has, whose
+// boxes, groups and links name groups and boxes, or whose flows name nodes,
+// or fails as a spec does. The spec of one that is a chart is run as above.
+// The others lay out at three widths into scenes no wider than asked, whose
+// items keep a chart's rules, and a small one's those of
+// test/diagramcheck.cpp, test/graphcheck.cpp and test/sankeycheck.cpp, or is
+// "too large to draw"; one said to be the same at any greater width is. At
+// another offset it is all the same, and in a scratch too small the same or
+// too large.
 //
 // Math: TeX, its first byte picking display (odd) or inline (tests/
 // mathfuzz/ has seeds, tests/mathfuzz.dict a dictionary). It parses, or
@@ -1532,7 +1533,7 @@ static void fuzzitems(ChartScene *s, f32 slack)
     fuzzinside(s, s->px1, s->py1, 0);
     for (iz i = 0; i < s->len; i++) {
         ChartItem *it = s->items + i;
-        assert(it->kind>=CI_RECT && it->kind<=CI_POLY);
+        assert(it->kind>=CI_RECT && it->kind<=CI_BAND);
         assert(it->paint.kind>=CP_TEXT && it->paint.kind<=CP_HUE);
         assert(it->paint.opacity>=0 && it->paint.opacity<=1);
         assert(it->paint.t>=0 && it->paint.t<=1 && it->paint.index>=0);
@@ -1563,6 +1564,16 @@ static void fuzzitems(ChartScene *s, f32 slack)
             assert(it->npts>=(it->kind==CI_POLY ? 3 : 2) && it->pts);
             for (i32 k = 0; k < it->npts; k++) {
                 fuzzinside(s, it->pts[k].x, it->pts[k].y, sl);
+            }
+            break;
+        case CI_BAND:
+            assert(it->npts>=2 && it->pts && it->r1>=0);
+            assert(it->last.kind>=CP_TEXT && it->last.kind<=CP_HUE && it->last.index>=0);
+            assert(it->last.opacity>=0 && it->last.opacity<=1);
+            for (i32 k = 0; k < it->npts; k++) {
+                assert(!k || it->pts[k].x>it->pts[k-1].x);
+                fuzzinside(s, it->pts[k].x, it->pts[k].y, slack);
+                fuzzinside(s, it->pts[k].x, it->pts[k].y + it->r1, slack);
             }
             break;
         case CI_ARC:
@@ -1628,9 +1639,45 @@ static u64 fuzztable(u64 h, ChartSpec *s, ChartTable *t)
     return h;
 }
 
+// A scene's hits, which name items, and picks, which name hits.
+static void fuzzhits(ChartScene *s, f32 unit)
+{
+    for (iz i = 0; i < s->nhits; i++) {
+        ChartHit *t = s->hits + i;
+        assert(t->kind>=CH_BOX && t->kind<=CH_BAND);
+        assert(t->item>=-1 && t->item<s->len);
+        assert(t->kind!=CH_BAND || (t->item>=0 && s->items[t->item].kind==CI_BAND));
+        assert(fuzzfinite(t->x0) && fuzzfinite(t->y0));
+        assert(fuzzfinite(t->x1) && fuzzfinite(t->y1));
+        assert(t->tip.len > 0);
+        assert(fuzzutf8(t->tip));
+    }
+    for (i32 i = 0; i < 16; i++) {
+        f32 x = s->w * (f32)(i%4) / 3;
+        f32 y = s->h * (f32)(i/4) / 3;
+        iz  k = chartpick(s, x, y, unit);
+        assert(k>=-1 && k<s->nhits);
+        if (s->nhits) {
+            // A point of the hit itself picks one: a box's corner, a line's
+            // end, the point, a place in a band, or an arc's middle (a sliver
+            // may round to nothing)
+            ChartHit *t = s->hits + i%s->nhits;
+            f32       x = t->x0;
+            f32       y = t->y0;
+            if (t->kind == CH_ARC) {
+                ChartSinCos sc = chartsincos(((f64)t->a0 + t->a1)/2);
+                x = (f32)(t->x0 + sc.sin*((f64)t->r0 + t->r1)/2);
+                y = (f32)(t->y0 - sc.cos*((f64)t->r0 + t->r1)/2);
+            }
+            k = chartpick(s, x, y, unit);
+            b32 thin = t->kind==CH_ARC && (t->a1-t->a0<1e-3f || t->r1-t->r0<1e-2f);
+            assert((k>=0 && k<s->nhits) || thin);
+        }
+    }
+}
+
 // The scene at a width, or for a window as high as that: its items as
-// fuzzitems has them, hits naming items, picks naming hits, and a digest of
-// its text.
+// fuzzitems has them, its hits as fuzzhits does, and a digest of its text.
 static u64 fuzzscene(Arena perm, Arena scratch, u64 h, ChartSpec *spec, ChartPrep *p, f32 width,
                      f32 height, f32 unit, b32 *short_)
 {
@@ -1645,37 +1692,7 @@ static u64 fuzzscene(Arena perm, Arena scratch, u64 h, ChartSpec *spec, ChartPre
         return fuzzmix(h, s.why);
     }
     fuzzitems(&s, 16*unit);
-    for (iz i = 0; i < s.nhits; i++) {
-        ChartHit *t = s.hits + i;
-        assert(t->kind>=CH_BOX && t->kind<=CH_LINE);
-        assert(t->item>=-1 && t->item<s.len);
-        assert(fuzzfinite(t->x0) && fuzzfinite(t->y0));
-        assert(fuzzfinite(t->x1) && fuzzfinite(t->y1));
-        assert(t->tip.len > 0);
-        assert(fuzzutf8(t->tip));
-    }
-    for (i32 i = 0; i < 16; i++) {
-        f32 x = s.w * (f32)(i%4) / 3;
-        f32 y = s.h * (f32)(i/4) / 3;
-        iz  k = chartpick(&s, x, y, unit);
-        assert(k>=-1 && k<s.nhits);
-        if (s.nhits) {
-            // A point of the hit itself picks one: a box's corner, a line's
-            // end, the point, or an arc's middle (a sliver may round to nothing)
-            ChartHit *t = s.hits + i%s.nhits;
-            f32       x = t->x0;
-            f32       y = t->y0;
-            if (t->kind == CH_ARC) {
-                ChartSinCos sc = chartsincos(((f64)t->a0 + t->a1)/2);
-                x = (f32)(t->x0 + sc.sin*((f64)t->r0 + t->r1)/2);
-                y = (f32)(t->y0 - sc.cos*((f64)t->r0 + t->r1)/2);
-            }
-            k = chartpick(&s, x, y, unit);
-            b32 thin = t->kind==CH_ARC && (t->a1-t->a0<1e-3f || t->r1-t->r0<1e-2f);
-            assert((k>=0 && k<s.nhits) || thin);
-        }
-    }
-
+    fuzzhits(&s, unit);
     Buf b(&perm, 1<<12);
     printscene(&b, &s);
     return fuzzmix(h, finish(&b));
@@ -1790,8 +1807,10 @@ static void fuzzchart(Arena a, Str src)
 
 #if FUZZ_DIAGRAM
 #include "graph.cpp"
+#include "sankey.cpp"
 #include "diagram.cpp"
 #include "test/graphcheck.cpp"
+#include "test/sankeycheck.cpp"
 #include "test/diagramcheck.cpp"
 
 // The scene at a width, or fit in it by a height, and a digest of its
@@ -1807,16 +1826,21 @@ static u64 fuzzdiagramscene(Arena perm, Arena scratch, u64 h, Diagram *d, f32 wi
         *short_ = 1;
         return fuzzmix(h, s.why);
     }
-    assert(s.len>0 && s.len<=DG_ITEMMAX && !s.nhits && s.w<=width+0.1f);
+    assert(s.len>0 && s.len<=DG_ITEMMAX && s.w<=width+0.1f);
+    assert(s.nhits == (d->sankey ? d->sankey->nnodes + d->sankey->nflows : 0));
     assert(height<=0 || s.h<=height+0.1f);
     fuzzitems(&s, 0.5f*unit);
+    fuzzhits(&s, unit);
     if (s.len <= SMALL) {
         Arena t   = perm;
-        Str   bad = dgcheck(&t, &s, &m, d->nnodes || d->nmind);
+        Str   bad = dgcheck(&t, &s, &m, d->nnodes || d->nmind || d->sankey);
         assert(!bad.len);
         f32 room = height>0 ? 0 : width;
         bad = d->nnodes ? dgcboxes(perm, d, &m, room) :
-              d->nmind  ? dgcmindmap(perm, d, &m, room) : dgcblocks(perm, d, &m, width);
+              d->nmind  ? dgcmindmap(perm, d, &m, room) :
+              d->sankey ? dgcsankey(&t, d, &s, &m, unit) : dgcblocks(perm, d, &m, width);
+        assert(!bad.len);
+        bad = d->sankey ? dgcflowing(perm, d, &m, width, height) : bad;
         assert(!bad.len);
     }
     Buf b(&perm, 1<<12);
@@ -1914,10 +1938,36 @@ static void fuzzmind(Diagram *d)
     }
 }
 
+static void fuzzsankey(Diagram *d)
+{
+    Sankey *s = d->sankey;
+    assert(s->nnodes>1 && s->nnodes<=DG_BOXMAX && s->nflows>0 && s->nflows<=DG_LINKMAX);
+    assert(!d->nnodes && !d->nparts && !d->nmind && !d->spec.len);
+    assert(s->ncols>1 && s->ncols<=s->nnodes && s->color>=SKC_BLEND && s->color<=SKC_ALL);
+    for (i32 i = 0; i < s->nnodes; i++) {
+        SankeyNode *n = s->nodes + i;
+        assert(n->label.len>0 && fuzzutf8(n->label) && fuzzutf8(n->value) && fuzzutf8(n->tip));
+        assert(n->col>=0 && n->col<s->ncols && n->in>=0 && n->out>=0 && n->tip.len>0);
+        assert(chartfinite(n->in) && chartfinite(n->out));
+        for (i32 k = 0; k < i; k++) {
+            assert(s->nodes[k].label != n->label);
+        }
+    }
+    f64 most = 0;
+    for (i32 i = 0; i < s->nflows; i++) {
+        SankeyFlow *f = s->flows + i;
+        assert(f->from>=0 && f->from<s->nnodes && f->to>=0 && f->to<s->nnodes);
+        assert(s->nodes[f->from].col<s->nodes[f->to].col && f->v>=0 && chartfinite(f->v));
+        assert(f->tip.len>0 && fuzzutf8(f->tip));
+        most = f->v>most ? f->v : most;
+    }
+    assert(most > 0);
+}
+
 // A diagram that is a chart: its spec is one, all of it, as any other.
 static u64 fuzzplot(Arena perm, Arena scratch, Diagram *d, b32 *short_)
 {
-    assert(!d->nnodes && !d->nmind && !d->nparts && d->spec.len<=CHART_SPECMAX);
+    assert(!d->nnodes && !d->nmind && !d->nparts && !d->sankey && d->spec.len<=CHART_SPECMAX);
     Arena      a   = perm;
     Str        why = {};
     ChartSpec *s   = chartparse(&a, scratch, d->spec, CHL_VEGALITE, &why);
@@ -1948,6 +1998,8 @@ static u64 fuzzdiagramrun(Arena perm, Arena scratch, Str src, b32 *short_)
         fuzzboxes(t, d);
     } else if (d->nmind) {
         fuzzmind(d);
+    } else if (d->sankey) {
+        fuzzsankey(d);
     } else {
         fuzzsequence(d);
     }

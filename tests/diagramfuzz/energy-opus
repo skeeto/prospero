@@ -1,0 +1,34 @@
+---
+config:
+  sankey:
+    showValues: true
+    suffix: " TWh"
+---
+sankey-beta
+
+%% source,target,value (TWh)
+Natural gas,Power stations,200
+Natural gas,Heating fuel,420
+Natural gas,Industry,90
+Oil,Refineries,700
+Refineries,Transport,560
+Refineries,Industry,60
+Refineries,Heating fuel,30
+Refineries,Refinery losses,50
+Nuclear,Power stations,110
+Wind,Electricity grid,82
+Solar,Electricity grid,14
+Hydro,Electricity grid,6
+Bioenergy,Power stations,95
+Bioenergy,Heating fuel,45
+Bioenergy,Transport,25
+Imports,Electricity grid,30
+Power stations,Electricity grid,185
+Power stations,Conversion losses,220
+Electricity grid,Homes,97
+Electricity grid,Services,85
+Electricity grid,Industry,88
+Electricity grid,Transport,12
+Electricity grid,Grid losses,35
+Heating fuel,Homes,350
+Heating fuel,Services,145

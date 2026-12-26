@@ -1,6 +1,7 @@
 // Diagram checks shared by the unit tests and the fuzzer: writers of
 // random diagrams of each kind, and what must hold of any diagram's scene,
-// of a sequence's blocks' sides, and of the layout of any other's boxes
+// of a sequence's blocks' sides, of a Sankey diagram's nodes and ribbons, and
+// of the layout of any other's boxes
 //
 // The scene is checked as drawn (diagram.cpp's items), not as laid out:
 // all of it is inside the scene; no two texts overlap, nor a text and
@@ -130,7 +131,7 @@ static Str dgcheck(Arena *a, ChartScene *s, ChartMeasure *m, b32 flow)
     for (i32 i = 0; i < s->len; i++) {
         ChartItem *it = s->items + i;
         DgcBox     b  = {it->x0, it->y0, it->x1, it->y1};
-        if (it->npts < (it->kind==CI_PATH ? 2 : it->kind==CI_POLY ? 3 : 0)) {
+        if (it->npts < (it->kind==CI_PATH || it->kind==CI_BAND ? 2 : it->kind==CI_POLY ? 3 : 0)) {
             return "a path has too few points";
         } else if (it->kind == CI_TEXT) {
             b = dgctextbox(m, it);
@@ -139,18 +140,22 @@ static Str dgcheck(Arena *a, ChartScene *s, ChartMeasure *m, b32 flow)
                 says.data[says.len++]   = it->text;
             }
         } else if (it->npts) {
+            b32 band = it->kind == CI_BAND;
             b = {it->pts[0].x, it->pts[0].y, it->pts[0].x, it->pts[0].y};
             for (i32 k = 1; k < it->npts; k++) {
                 f32 dx = it->pts[k].x - it->pts[k-1].x;
                 f32 dy = it->pts[k].y - it->pts[k-1].y;
                 if (dx*dx + dy*dy < 1e-4f) {
                     return "a path stands still";
+                } else if (band && !(dx > 0)) {
+                    return "a ribbon runs back";
                 }
                 b.x0 = dgmin(b.x0, it->pts[k].x);
                 b.y0 = dgmin(b.y0, it->pts[k].y);
                 b.x1 = dgmax(b.x1, it->pts[k].x);
                 b.y1 = dgmax(b.y1, it->pts[k].y);
             }
+            b.y1 += band ? it->r1 : 0;
             for (i32 k = 2; it->kind==CI_POLY && it->stroke<=0 && k<it->npts; k++) {
                 ChartPt p = it->pts[0];
                 ChartPt q = it->pts[k-1];
@@ -192,7 +197,8 @@ static Str dgcheck(Arena *a, ChartScene *s, ChartMeasure *m, b32 flow)
         ChartItem *it   = s->items + i;
         b32        rect = it->kind == CI_RECT;
         b32        pill = rect && i+1<s->len && it[1].kind==CI_TEXT && it[1].paint.kind==CP_BG;
-        b32        line = it->kind==CI_SEGMENT || it->npts || ((rect || it->kind==CI_CIRCLE) && it->stroke>0);
+        b32        line = it->kind==CI_SEGMENT || (it->npts && it->kind!=CI_BAND) ||
+                          ((rect || it->kind==CI_CIRCLE) && it->stroke>0);
         if (pill) {
             DgcBox n = dgctextbox(m, it + 1);
             if (n.x0<it->x0 || n.x1>it->x1 || n.y0<it->y0-e || n.y1>it->y1+e) {
@@ -304,6 +310,147 @@ static Str dgcmindmap(Arena a, Diagram *d, ChartMeasure *m, f32 width)
         }
     }
     return {};
+}
+
+// Where a ribbon is in x0..x1, from its top to its bottom, if it doesn't go
+// up and down there; if it isn't there at all, y0 > y1.
+static DgcBox dgcribbon(ChartItem *it, f32 x0, f32 x1)
+{
+    f32 a = dgmax(x0, it->pts[0].x);
+    f32 b = dgmin(x1, it->pts[it->npts-1].x);
+    if (a >= b) {
+        return {x0, 1, x1, 0};
+    }
+    f32 ya = (f32)chartbandy(it, a);
+    f32 yb = (f32)chartbandy(it, b);
+    return {a, dgmin(ya, yb), b, dgmax(ya, yb) + it->r1};
+}
+
+// What is wrong with a Sankey diagram's scene at unit pixels a unit, a mark
+// for each flow and then for each node: a ribbon begins or ends beside its
+// node, over another there, or runs over one that isn't its own; its height
+// isn't to scale; a text is over a node, or over a ribbon and not on a plate
+// between, or in another size than the rest; a plate covers a node, or a text
+// before it; or a mark isn't found where it is, or another is that isn't
+// there. Empty if nothing is.
+static Str dgcsankey(Arena *a, Diagram *d, ChartScene *s, ChartMeasure *m, f32 unit)
+{
+    Sankey     *k     = d->sankey;
+    f32         e     = 0.1f*unit;
+    ChartItem **bands = alloc<ChartItem *>(a, k->nflows);  // each flow's
+    ChartHit   *bars  = s->hits + k->nflows;
+    if (s->nhits != k->nflows + k->nnodes) {
+        return "not a mark for each flow and node";
+    }
+    for (i32 i = 0; i < s->nhits; i++) {
+        ChartHit *h    = s->hits + i;
+        b32       band = i < k->nflows;
+        i32       flow = 0;
+        for (; band && flow<k->nflows && k->flows[flow].tip.data!=h->tip.data; flow++) {}
+        if (h->item<0 || h->item>=s->len || h->kind!=(band ? CH_BAND : CH_BOX) || !h->tip.len ||
+                s->items[h->item].kind!=(band ? CI_BAND : CI_RECT) || flow==k->nflows) {
+            return "a mark isn't what it stands for";
+        } else if (band) {
+            bands[flow] = s->items + h->item;
+        } else if (h->tip.data != k->nodes[i - k->nflows].tip.data) {
+            return "a node's mark is another's";
+        }
+        f32 x  = band ? h->x0 : (h->x0 + h->x1)/2;
+        f32 y  = band ? h->y0 : (h->y0 + h->y1)/2;
+        iz  at = chartpick(s, x, y, unit);
+        if (band ? at<i || charthitfar(s, h, x, y)>1e-6f : at!=i) {
+            return "a mark isn't found where it is";
+        } else if (band && at<k->nflows && s->items[h->item].r1<3*unit &&
+                   charthitfar(s, s->hits+at, x, y)>1e-5f*unit*unit) {
+            return "a thin ribbon is found where another is";
+        }
+    }
+
+    i32 most = 0;
+    for (i32 i = 0; i < k->nflows; i++) {
+        most = k->flows[i].v>k->flows[most].v ? i : most;
+    }
+    for (i32 i = 0; i < k->nflows; i++) {
+        SankeyFlow *f    = k->flows + i;
+        ChartItem  *it   = bands[i];
+        ChartHit   *from = bars + f->from;
+        ChartHit   *to   = bars + f->to;
+        ChartPt     p    = it ? it->pts[0] : ChartPt{};
+        ChartPt     q    = it ? it->pts[it->npts-1] : ChartPt{};
+        f64         h    = it ? f->v/k->flows[most].v*bands[most]->r1 - it->r1 : 1e9;
+        if (!it) {
+            return "a flow has no ribbon";
+        } else if (h>0.08f*unit || h<-0.08f*unit) {
+            return "a ribbon isn't to scale";
+        } else if (p.x<from->x0 || p.x>from->x1+e || q.x<to->x0-e || q.x>to->x1 || p.y<from->y0-e ||
+                   p.y+it->r1>from->y1+e || q.y<to->y0-e || q.y+it->r1>to->y1+e) {
+            return "a ribbon isn't at its nodes";
+        }
+        for (i32 j = 0; j < k->nnodes; j++) {
+            DgcBox b = {bars[j].x0, bars[j].y0, bars[j].x1, bars[j].y1};
+            DgcBox r = dgcribbon(it, b.x0, b.x1);
+            if (j!=f->from && j!=f->to && r.y0<=r.y1 && dgcover(b, r, e)) {
+                return "a ribbon runs over a node";
+            }
+        }
+        for (i32 j = 0; j < i; j++) {
+            ChartPt p1 = bands[j]->pts[0];
+            ChartPt q1 = bands[j]->pts[bands[j]->npts-1];
+            b32     a0 = k->flows[j].from==f->from && p.y+e<p1.y+bands[j]->r1 && p1.y+e<p.y+it->r1;
+            b32     a1 = k->flows[j].to==f->to     && q.y+e<q1.y+bands[j]->r1 && q1.y+e<q.y+it->r1;
+            if (a0 || a1) {
+                return "two ribbons overlap at a node";
+            }
+        }
+    }
+
+    f32 scale = 0;
+    for (i32 i = 0; i < s->len; i++) {
+        ChartItem *it    = s->items + i;
+        b32        text  = it->kind==CI_TEXT && it->text.len;
+        b32        plate = it->kind==CI_RECT && it->paint.kind==CP_BG;
+        if (text && it->font!=CHART_BOLD) {  // but the title
+            if (scale>0 && (it->scale<scale || it->scale>scale)) {
+                return dgcbad(a, "a text in another size", it->text);
+            }
+            scale = it->scale;
+        }
+        DgcBox     t     = text ? dgctextbox(m, it) : DgcBox{it->x0, it->y0, it->x1, it->y1};
+        for (i32 j = 0; j<k->nnodes && (text || plate); j++) {
+            if (dgcover(t, {bars[j].x0, bars[j].y0, bars[j].x1, bars[j].y1}, e)) {
+                return text ? dgcbad(a, "a text over a node", it->text) : Str("a plate over a node");
+            }
+        }
+        for (i32 j = 0; j<i && plate; j++) {
+            if (s->items[j].kind==CI_TEXT && dgcover(t, dgctextbox(m, s->items + j), e)) {
+                return dgcbad(a, "a plate over a text", s->items[j].text);
+            }
+        }
+        for (i32 j = 0; j<k->nflows && text; j++) {
+            DgcBox r  = dgcribbon(bands[j], t.x0, t.x1);
+            b32    on = !(r.y0<=r.y1 && dgcover(t, r, 5*e));
+            for (iz n = bands[j]-s->items; n<i && !on; n++) {
+                ChartItem *o = s->items + n;
+                on = o->kind==CI_RECT && o->paint.kind==CP_BG && o->x0<=t.x0+e && o->x1>=t.x1-e &&
+                     o->y0<=t.y0+e && o->y1>=t.y1-e;
+            }
+            if (!on) {
+                return dgcbad(a, "a text on a ribbon", it->text);
+            }
+        }
+    }
+    return {};
+}
+
+// What is wrong with its layout for a room (sankeycheck.cpp), or empty.
+static Str dgcflowing(Arena a, Diagram *d, ChartMeasure *m, f32 width, f32 height)
+{
+    if (!fits(&a, DGF_N*128*(iz)sizeof(f32) + 1024)) {
+        return {};
+    }
+    DgFont f = dgfont(&a, m, 1, 1);
+    DgPlan p = sankeyplan(&a, &f, d, width, height);
+    return p.ok ? skcheck(&p.sankey.g) : Str{};
 }
 
 
@@ -959,6 +1106,118 @@ static Str dgcmind(Arena *a, u64 seed)
     return finish(&g.b);
 }
 
+// A value of a flow, with the unit that all of one diagram have.
+static void dgcvalue(DgcGen *g, i32 unit, b32 zero)
+{
+    static Str const units[] = {"", "", "", "", " TWh", "%", " kg/day", "$", "\u20ac"};
+    b32  before = unit >= 7;
+    i32  v      = zero ? 0 : 1 + dgcpick(g, dgcpick(g, 3) ? 100 : 5000);
+    b32  quoted = !dgcpick(g, 6);
+    print(&g->b, quoted ? Str("\"") : Str(""));
+    print(&g->b, before ? units[unit] : Str(""));
+    if (v>=1000 && dgcpick(g, 2)) {
+        print(&g->b, (i64)v/1000);
+        putbyte(&g->b, ',');
+        for (i32 d = 100; d; d /= 10) {
+            putbyte(&g->b, (u8)('0' + v/d%10));
+        }
+    } else {
+        print(&g->b, (i64)v);
+    }
+    if (!dgcpick(g, 3)) {
+        putbyte(&g->b, '.');
+        print(&g->b, (i64)dgcpick(g, 1000));
+    }
+    print(&g->b, before ? Str("") : units[unit]);
+    print(&g->b, quoted ? Str("\"") : Str(""));
+}
+
+// A Sankey diagram's settings, in its frontmatter or as JSON.
+static void dgclook(DgcGen *g, b32 json)
+{
+    static Str const looks[] = {
+        "nodeAlignment: left",  "'nodeAlignment': 'left'",  "nodeAlignment: right", "'nodeAlignment': 'right'",
+        "nodeAlignment: center", "'nodeAlignment': 'center'", "linkColor: source",  "'linkColor': 'source'",
+        "linkColor: target",    "'linkColor': 'target'",    "linkColor: \"#789\"", "'linkColor': '#789'",
+        "showValues: false",    "'showValues': false",      "prefix: \"$\"",       "'prefix': '$'",
+        "suffix: ' MW'",        "'suffix': ' MW'",          "width: 900",           "'width': 900",
+    };
+    b32 any = 0;
+    for (i32 i = 0; i < countof(looks)/2; i++) {
+        if (!dgcpick(g, 5)) {
+            print(&g->b, json ? (any ? Str(", ") : Str("")) : Str("    "));
+            print(&g->b, looks[2*i + json]);
+            print(&g->b, json ? Str("") : Str("\n"));
+            any = 1;
+        }
+    }
+    if (!dgcpick(g, 4)) {
+        print(&g->b, json ? (any ? Str(", 'nodeColors': {'p0': '#a33'}") : Str("'nodeColors': {'p0': '#a33'}")) :
+                            Str("    nodeColors:\n      p0: '#a33'\n      p2: teal\n"));
+    }
+}
+
+// A valid Sankey diagram: up to 24 nodes, each with a name in quotes or
+// without, now and then nearly all in one column, and flows from earlier ones
+// to later ones, some more than once and some of nothing.
+static Str dgcflows(Arena *a, u64 seed)
+{
+    static Str const quotes[] = {"", "", "", "", " ", " ", "\"", "\"", "\"", ", or not\"", "\"the \"\"", "\"\"\""};
+    enum : i32 { NODES = 24 };
+    DgcGen gen = {};
+    DgcGen *g  = &gen;
+    Str    names[NODES] = {};
+    g->rng = seed*0x9e3779b97f4a7c15u + 10;
+    i32 star = dgcpick(g, 12);  // 0: from two to all others, 1: to two
+    i32 n    = star<2 ? (i32)NODES : 2 + dgcpick(g, dgcpick(g, 4) ? 9 : NODES-1);
+    for (i32 i = 0; i < n; i++) {
+        i32 k = 2*dgcpick(g, countof(quotes)/2);
+        g->b = Buf(a, 64);
+        print(&g->b, quotes[k]);
+        dgcname(g, i);
+        if (dgcpick(g, 3)) {
+            putbyte(&g->b, ' ');
+            dgcwords(g, dgcpick(g, 6) ? 3 : 12);
+        }
+        print(&g->b, quotes[k+1]);
+        names[i] = finish(&g->b);
+    }
+    g->b = Buf(a, 1<<12);
+    i32 look = dgcpick(g, 4);
+    if (look < 2) {
+        print(&g->b, "---\n");
+        if (dgcpick(g, 2)) {
+            print(&g->b, "title: ");
+            dgcwords(g, 12);
+            putbyte(&g->b, '\n');
+        }
+        print(&g->b, "config:\n  sankey:\n");
+        dgclook(g, 0);
+        print(&g->b, "---\n");
+    } else if (look == 2) {
+        print(&g->b, "%%{init: {'sankey': {");
+        dgclook(g, 1);
+        print(&g->b, "}}}%%\n");
+    }
+    print(&g->b, dgcpick(g, 3) ? Str("sankey-beta\n") : Str("sankey\n"));
+    print(&g->b, dgcpick(g, 4) ? Str("") : Str("source,target,value\n"));
+    i32 unit  = dgcpick(g, 9);
+    i32 flows = star<2 ? 2*n : 1 + dgcpick(g, 2*n);
+    for (i32 i = 0; i < flows; i++) {
+        i32 from = dgcpick(g, star ? n - 1 - (star==1) : 2);
+        i32 to   = star==0 ? 2 + dgcpick(g, n-2) :
+                   star==1 ? n - 2 + dgcpick(g, 2) : from + 1 + dgcpick(g, grmin(n-1-from, 6));
+        print(&g->b, dgcpick(g, 16) ? Str("") : Str("%% of note\n\n"));
+        print(&g->b, names[from]);
+        putbyte(&g->b, ',');
+        print(&g->b, names[to]);
+        print(&g->b, dgcpick(g, 4) ? Str(",") : Str(", "));
+        dgcvalue(g, unit, i && !dgcpick(g, 12));
+        putbyte(&g->b, '\n');
+    }
+    return finish(&g->b);
+}
+
 // A pie: up to 14 slices, some of nothing or nearly, some of one name.
 static Str dgcpie(Arena *a, u64 seed)
 {
@@ -1036,20 +1295,22 @@ static Str dgcgantt(Arena *a, u64 seed)
 }
 
 enum : i32 {
-    DGC_SEQUENCE, DGC_FLOW, DGC_STATE, DGC_CLASS, DGC_ER, DGC_MIND, DGC_PIE, DGC_GANTT, DGC_KINDS,
+    DGC_SEQUENCE, DGC_FLOW, DGC_STATE, DGC_CLASS, DGC_ER, DGC_MIND, DGC_SANKEY, DGC_PIE, DGC_GANTT,
+    DGC_KINDS,
 };
 
 // A random diagram of a kind.
 static Str dgcsource(Arena *a, i32 kind, u64 seed)
 {
     switch (kind) {
-    case DGC_FLOW:  return dgcflow(a, seed);
-    case DGC_STATE: return dgcstate(a, seed);
-    case DGC_CLASS: return dgcclass(a, seed);
-    case DGC_ER:    return dgcer(a, seed);
-    case DGC_MIND:  return dgcmind(a, seed);
-    case DGC_PIE:   return dgcpie(a, seed);
-    case DGC_GANTT: return dgcgantt(a, seed);
+    case DGC_FLOW:   return dgcflow(a, seed);
+    case DGC_STATE:  return dgcstate(a, seed);
+    case DGC_CLASS:  return dgcclass(a, seed);
+    case DGC_ER:     return dgcer(a, seed);
+    case DGC_MIND:   return dgcmind(a, seed);
+    case DGC_SANKEY: return dgcflows(a, seed);
+    case DGC_PIE:    return dgcpie(a, seed);
+    case DGC_GANTT:  return dgcgantt(a, seed);
     }
     return dgcrandom(a, seed);
 }

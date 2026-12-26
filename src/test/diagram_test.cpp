@@ -155,6 +155,42 @@ static void dgshowmind(Buf *b, Diagram *d)
     }
 }
 
+// A Sankey diagram as text: how its ribbons are colored, if not from the one
+// node's color to the other's, a line to a node (its name, its column, what
+// is shown under it, its color), and one to a flow.
+static void dgshowsankey(Buf *b, Sankey *s)
+{
+    if (s->color != SKC_BLEND) {
+        print(b, s->color==SKC_FROM ? Str("color from") :
+                 s->color==SKC_TO   ? Str("color to")   : Str("color"));
+        dgshowtint(b, s->tint);
+        putbyte(b, '\n');
+    }
+    for (i32 i = 0; i < s->nnodes; i++) {
+        SankeyNode *n = s->nodes + i;
+        print(b, "node");
+        dgshowtext(b, n->label);
+        putbyte(b, ' ');
+        print(b, (i64)n->col);
+        if (n->value.data) {
+            dgshowtext(b, n->value);
+        }
+        dgshowtint(b, n->tint);
+        print(b, n->gray ? Str(" gray") : Str(""));
+        putbyte(b, '\n');
+    }
+    for (i32 i = 0; i < s->nflows; i++) {
+        SankeyFlow *f = s->flows + i;
+        print(b, "flow");
+        dgshowtext(b, s->nodes[f->from].label);
+        print(b, " >");
+        dgshowtext(b, s->nodes[f->to].label);
+        putbyte(b, ' ');
+        printjsonnum(b, f->v);
+        putbyte(b, '\n');
+    }
+}
+
 static void dgshowtime(Buf *b, i64 ms)
 {
     Str fmt = ms%GT_DAY==0 ? Str(" %Y-%m-%d") : ms%60000==0 ? Str(" %Y-%m-%dT%H:%M") :
@@ -230,7 +266,8 @@ static void dgshowplot(Buf *b, Arena scratch, Str spec)
 // "actor", its label), a box (its first and last participants, title,
 // color) and an event; a message as "0 --> 1", its heads < > ( ) x, then
 // + or -, its number, new, and x for each end destroyed. Lines of a
-// label part at |. Or as dgshowboxes, dgshowmind or dgshowplot has it.
+// label part at |. Or as dgshowboxes, dgshowmind, dgshowsankey or dgshowplot
+// has it.
 static Str dgshow(Arena *a, Diagram *d)
 {
     static Str const blocks[] = {"rect", "loop", "alt", "opt", "par", "critical", "break"};
@@ -247,6 +284,9 @@ static Str dgshow(Arena *a, Diagram *d)
         dgshowboxes(&b, d);
     }
     dgshowmind(&b, d);
+    if (d->sankey) {
+        dgshowsankey(&b, d->sankey);
+    }
     if (d->spec.len) {
         Arena s = carve(a, 1<<20);
         dgshowplot(&b, s, d->spec);
@@ -1738,7 +1778,13 @@ static b32 dgtwiceof(f32 a, f32 b)  // b is
 // so, but its text's scale, which is of its fonts'.
 static b32 dgtwice(ChartScene *a, ChartScene *b)
 {
-    b32 ok = a->len==b->len && dgtwiceof(a->w, b->w) && dgtwiceof(a->h, b->h);
+    b32 ok = a->len==b->len && a->nhits==b->nhits && dgtwiceof(a->w, b->w) && dgtwiceof(a->h, b->h);
+    for (i32 i = 0; ok && i<a->nhits; i++) {
+        ChartHit *x = a->hits + i;
+        ChartHit *y = b->hits + i;
+        ok = x->kind==y->kind && x->item==y->item && x->tip==y->tip && dgtwiceof(x->x0, y->x0) &&
+             dgtwiceof(x->y0, y->y0) && dgtwiceof(x->x1, y->x1) && dgtwiceof(x->y1, y->y1);
+    }
     for (i32 i = 0; ok && i<a->len; i++) {
         ChartItem *x = a->items + i;
         ChartItem *y = b->items + i;
@@ -1806,6 +1852,34 @@ static Str dgfitted(Arena a, Arena scratch, Diagram *d, ChartScene *full, ChartM
     return bad;
 }
 
+// What is wrong with a Sankey diagram's scenes for a width by a height: each
+// must fit, and not be smaller than one for that width alone, if that fits.
+static Str dgfilled(Arena a, Arena scratch, Diagram *d, ChartMeasure *m)
+{
+    static struct { f32 width, height; } const rooms[] = {
+        {900, 600}, {250, 4000}, {4000, 130}, {1600, 1200},
+    };
+    Str bad = {};
+    for (i32 i = 0; i<countof(rooms) && !bad.len; i++) {
+        Arena      p = a;
+        f32        w = rooms[i].width;
+        f32        h = rooms[i].height;
+        ChartScene n = diagramscene(&p, scratch, d, w, 1, m);
+        ChartScene r = diagramscene(&p, scratch, d, w, 1, m, h);
+        bad = r.why.len ? r.why : dgcheck(&p, &r, m, 1);
+        bad = bad.len ? bad : dgcsankey(&p, d, &r, m, 1);
+        bad = bad.len ? bad : dgcflowing(p, d, m, w, h);
+        if (!bad.len && (r.w>w+0.5f || r.h>h+0.5f)) {
+            bad = "larger than its room";
+        } else if (!bad.len && r.any) {
+            bad = "said to be the same in more room";
+        } else if (!bad.len && n.h<=h && (r.w<n.w-0.5f || r.h<n.h-0.5f)) {
+            bad = "smaller than without a height";
+        }
+    }
+    return bad;
+}
+
 // What must hold of random diagram seed's scenes (diagramcheck.cpp), a
 // sequence's or a flowchart's, in little room, in some and in all it
 // wants, with text as wide as its scale says and as fonts have it; that
@@ -1816,7 +1890,7 @@ static b32 dgrules(Test *t, i32 kind, u64 seed)
     static f32 const widths[] = {140, 420, 700, 0};
     static Str const names[]  = {
         "diagram random ", "flowchart random ", "states random ", "classes random ",
-        "entities random ", "mindmap random ",
+        "entities random ", "mindmap random ", "sankey random ",
     };
     b32          flow = kind != DGC_SEQUENCE;
     Arena        a   = t->perm;
@@ -1830,12 +1904,14 @@ static b32 dgrules(Test *t, i32 kind, u64 seed)
         Arena      p   = a;
         ChartScene r   = diagramscene(&p, s, d, widths[i], 1, &m);
         Str        bad = r.why.len ? r.why : dgcheck(&p, &r, &m, flow);
+        bad = !bad.len && d->sankey ? dgcsankey(&p, d, &r, &m, 1) : bad;
         if (!bad.len && widths[i]>0 && r.w>widths[i]+0.5f) {
             bad = "wider than its room";
         } else if (!bad.len && i==3 && !r.any) {
             bad = "not all the room it wants";
         }
         bad = bad.len ? bad : d->nmind ? dgcmindmap(p, d, &m, widths[i]) :
+              d->sankey ? dgcflowing(p, d, &m, widths[i], 0) :
               flow ? dgcboxes(p, d, &m, widths[i]) :
               dgcblocks(p, d, &m, i==3 ? (f32)DG_WRAPMAX : widths[i]/3);
         if (!bad.len && r.any && widths[i]>0) {
@@ -1856,9 +1932,11 @@ static b32 dgrules(Test *t, i32 kind, u64 seed)
         }
         ChartScene r3 = diagramscene(&p, s, d, widths[i], 1, &m3);
         bad = bad.len ? bad : r3.why.len ? r3.why : dgcheck(&p, &r3, &m3, flow);
+        bad = !bad.len && d->sankey ? dgcsankey(&p, d, &r3, &m3, 1) : bad;
         if (!bad.len && widths[i]<=0) {
-            bad = dgfitted(p, s, d, &r, &m, flow);
-            bad = bad.len ? bad : dgfitted(p, s, d, &r3, &m3, flow);
+            bad = d->sankey ? dgfilled(p, s, d, &m) : dgfitted(p, s, d, &r, &m, flow);
+            bad = bad.len   ? bad                    :
+                  d->sankey ? dgfilled(p, s, d, &m3) : dgfitted(p, s, d, &r3, &m3, flow);
         }
         Buf n(&p, 64);
         print(&n, names[kind]);
@@ -1918,7 +1996,7 @@ static b32 dgplotrules(Test *t, i32 kind, u64 seed)
 static void test_diagramrules(Test *t)
 {
     // Fewer of those of boxes, whose layouts are slow in a Debug build
-    static i32 const howmany[DGC_KINDS] = {1000, 150, 50, 50, 50, 300, 200, 200};
+    static i32 const howmany[DGC_KINDS] = {1000, 150, 50, 50, 50, 300, 200, 200, 200};
     for (i32 kind = 0; kind < DGC_KINDS; kind++) {
         b32 plot = kind==DGC_PIE || kind==DGC_GANTT;
         for (u64 seed = 0; seed < (u64)howmany[kind]; seed++) {

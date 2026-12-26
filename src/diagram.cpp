@@ -3,8 +3,9 @@
 // Two stages, as chart.cpp's: parse a diagram's source into a Diagram,
 // or a reason it isn't drawn here (diagramparse); and lay it out at a
 // width, as a scene of chart.cpp's items (diagramscene). Flowcharts,
-// sequence, state, class and entity relationship diagrams, mindmaps, pies
-// and Gantt charts are drawn. Every other kind says by name that it isn't.
+// sequence, state, class and entity relationship diagrams, mindmaps, Sankey
+// diagrams, pies and Gantt charts are drawn. Every other kind says by name
+// that it isn't.
 //
 // The parsers take what Mermaid's do, and more where the meaning is
 // plain: the first keyword in any case, a label for a name with spaces
@@ -14,9 +15,9 @@
 // flowchart brackets and quotes within a label, -> and its like, a link's
 // text after a colon, comments after a statement, and a box called end;
 // and in the others names of several words, Name<T> for a class, a type
-// as decimal(10,2), and a relation without its role. A statement they
-// can't read is a reason, with its line's number, not a diagram that
-// leaves something out unsaid.
+// as decimal(10,2), a relation without its role, and in a Sankey diagram any
+// letters, a unit and a title. A statement they can't read is a reason, with
+// its line's number, not a diagram that leaves something out unsaid.
 //
 // A sequence is laid out in two passes. Each participant's box, message,
 // note and self message asks for a least distance between two
@@ -41,8 +42,11 @@
 // is taken, and drawn smaller if it must be.
 //
 // A mindmap runs from left to right, the topics under one in a column
-// beside it (mindlayout). Pies and Gantt charts are chart.cpp's to draw:
-// what is parsed is written as the Vega-Lite spec of a chart.
+// beside it (mindlayout). A Sankey diagram's nodes are bars in columns, each
+// as high as what flows through it, and sankey.cpp has where they are; here
+// are how far apart the columns stand, the labels between them, and what the
+// mouse can point at (sankeylayout). Pies and Gantt charts are chart.cpp's to
+// draw: what is parsed is written as the Vega-Lite spec of a chart.
 //
 // Lines are cut where text stands over them, not covered, as what a
 // diagram is drawn on isn't of one color.
@@ -61,8 +65,8 @@ enum : iz {
     DG_PARTMAX = 100,    // a sequence's participants, and its boxes
     DG_ROWMAX  = 1000,   // its messages, notes, activations, blocks' edges
     DG_BOXMAX  = 500,    // the boxes of any other diagram, its notes, topics,
-                         // slices, tasks and sections
-    DG_LINKMAX = 1000,   // the links between them
+                         // slices, tasks and sections, or its nodes
+    DG_LINKMAX = 1000,   // the links between them, or flows
     DG_GRPMAX  = 100,    // and the groups around them
     DG_ROWSMAX = 4000,   // the rows of all its tables
     DG_ITEMMAX = 20000,  // a scene's items
@@ -241,6 +245,43 @@ struct MindNode {
     b32 inner;   // has others under it
 };
 
+// A node of a Sankey diagram.
+struct SankeyNode {
+    Str    label;
+    Str    value;  // shown under it: the more of these two, or null data
+    Str    tip;    // its readout
+    i32    nin;    // flows to it, and from it
+    i32    nout;
+    f64    in;     // what they add up to
+    f64    out;
+    i32    col;
+    DgTint tint;   // what color it was asked to have
+    b32    gray;   //   and that is none
+};
+
+struct SankeyFlow {
+    i32 from, to;
+    f64 v;
+    Str tip;
+};
+
+enum : i32 {   // what color a flow has
+    SKC_BLEND,    // from its first node's to its other's
+    SKC_FROM,     // the first one's
+    SKC_TO,       // the other's
+    SKC_ALL,      // the one asked for
+};
+
+struct Sankey {
+    SankeyNode *nodes;
+    i32         nnodes;
+    SankeyFlow *flows;
+    i32         nflows;
+    i32         ncols;
+    i32         color;  // SKC_*
+    DgTint      tint;   // of SKC_ALL
+};
+
 struct Diagram {
     Str       title;
     Str       name;     // accessible name
@@ -261,6 +302,7 @@ struct Diagram {
     i32       nevents;
     MindNode *mind;     // a mindmap's
     i32       nmind;
+    Sankey   *sankey;
     iz        textlen;  // bytes of all its text
     Str       spec;     // instead of all these: the Vega-Lite spec of a chart
 };
@@ -350,6 +392,20 @@ static b32 dgentityends(Str s)
     iz i = s.len - 1;
     for (; i>0 && s.len-i<12 && s[i]!='&' && s[i]!='#'; i--) {}
     return i>=0 && (s[i]=='&' || s[i]=='#') && dgentity(cuthead(s, i)).len==s.len-i;
+}
+
+// Make no-break spaces and those of other widths ones as wide in bytes:
+// Mermaid has them for blanks, and no function here does.
+static void dgblanks(Str s)
+{
+    for (iz i = 0; i < s.len;) {
+        iz  beg   = i;
+        i32 c     = utf8decode(s, &i);
+        b32 blank = c==0xa0 || (c>=0x2000 && c<=0x200a) || c==0x202f || c==0x205f || c==0x3000;
+        for (; blank && beg<i; beg++) {
+            s[beg] = ' ';
+        }
+    }
 }
 
 // The length of the line break s starts with, <br>, <br/> or </br>, or 0.
@@ -6507,6 +6563,648 @@ static Diagram *mindparse(Arena *perm, Arena scratch, DgScan *x, Str rest, Str t
 }
 
 
+// Settings
+//
+// How a diagram is to look, in its frontmatter as YAML (config: sankey:
+// suffix: " TWh") or in a %%{init: ...}%% as JSON, or nearly.
+
+// What a key is set to in s, without the quotes around it. If that is more
+// keys, what it is ends early, but begins where they do. Null data if the
+// key isn't there.
+static Str dgsetting(Str s, Str key)
+{
+    Str r     = {};
+    b32 start = 1;  // of a line, or of what is in braces
+    i32 depth = 0;
+    for (iz i = 0; i<s.len && !r.data;) {
+        u8 c = s[i];
+        if (whitespace(c) || cpin("{},:", c)) {
+            depth += (c=='{') - (c=='}');
+            start  = c=='\n' || c=='{' || (c==',' && depth>0) || (start && c!='}');
+            i++;
+            continue;
+        }
+        b32 quoted = c=='"' || c=='\'';
+        iz  beg    = i + quoted;
+        iz  end    = beg;
+        for (; end<s.len && s[end]!='\n' && (quoted ? s[end]!=c : !cpin("{},:", s[end])); end++) {}
+        b32 its = start && trim(span(s.data+beg, s.data+end))==key;
+        i     = end + (quoted && end<s.len && s[end]==c);
+        start = 0;
+        if (!its) {
+            continue;
+        }
+        for (; i<s.len && (s[i]==' ' || s[i]=='\t'); i++) {}
+        if (i==s.len || s[i]!=':') {
+            continue;
+        }
+        for (i++; i<s.len && (s[i]==' ' || s[i]=='\t'); i++) {}
+        beg    = i;
+        quoted = i<s.len && (s[i]=='"' || s[i]=='\'');
+        for (i += quoted; i<s.len && s[i]!='\n'; i++) {
+            b32 note = i>beg && s[i]=='#' && s[i-1]==' ';
+            if (quoted ? s[i]==s[beg] : note || (depth>0 && cpin(",}", s[i]))) {
+                break;
+            }
+        }
+        r = span(s.data+beg+quoted, s.data+i);
+        r = quoted ? r : trimright(r);
+    }
+    return r;
+}
+
+// What a key is set to in the source, whose frontmatter is front: as the
+// last %%{...}%% has it that does, else as that. Null data if none do.
+static Str dgconfig(DgScan *x, Str front, Str key)
+{
+    Str r = dgsetting(front, key);
+    for (Str s = x->s;;) {
+        iz beg = find(s, "%%{");
+        iz end = beg<0 ? -1 : find(cuthead(s, beg), "}%%");
+        if (end < 0) {
+            return r;
+        }
+        Str its = dgsetting(takehead(cuthead(s, beg+2), end-1), key);
+        r = its.data ? its : r;
+        s = cuthead(s, beg + end + 3);
+    }
+}
+
+
+// Parsing Sankey diagrams
+//
+// A line is a record, as CSV has them: what a flow is from, what to, and
+// how much. Values may have a unit or a currency's sign, but all the same, as
+// 5 and 5k are not to be compared, and commas between thousands, in quotes or
+// not; the names of what is in the columns may stand first. A flow of nothing
+// is one too, and needs no unit.
+
+struct SankeyParse {
+    PlotParse   p;
+    SankeyNode *nodes;
+    i32         nnodes;
+    SankeyFlow *flows;
+    i32         nflows;
+    i32        *lines;     // each flow's
+    i32         decimals;  // of a value, at most
+    b32         units;     // these are known:
+    Str         before;    //   what every value has around it
+    Str         after;
+};
+
+struct SankeyField {
+    Str s;       // without the quotes around it
+    b32 quoted;
+    b32 more;    // a comma follows
+    b32 ok;
+    iz  end;     // where the next one begins, or its line ends
+};
+
+// The field that begins at i in a source: up to a comma, the end of the line
+// or, unless it is a name, a comment there. In quotes it may have those in
+// it, and "" for a quote.
+static SankeyField sankeyfield(Arena *a, Str s, iz i, b32 name)
+{
+    SankeyField r = {};
+    for (; i<s.len && (s[i]==' ' || s[i]=='\t'); i++) {}
+    iz beg = i;
+    r.quoted = i<s.len && s[i]=='"';
+    if (r.quoted) {
+        iz doubled = 0;
+        for (i++; i<s.len; i++) {
+            if (s[i] == '"') {
+                if (i+1==s.len || s[i+1]!='"') {
+                    break;
+                }
+                i++;
+                doubled++;
+            }
+        }
+        if (i == s.len) {
+            return r;
+        }
+        r.s = span(s.data+beg+1, s.data+i);
+        if (doubled) {
+            u8 *d = chartalloc<u8>(a, r.s.len);
+            iz  n = 0;
+            for (iz k = 0; k<r.s.len && d; k++) {
+                d[n++] = r.s[k];
+                k += r.s[k] == '"';
+            }
+            r.s = {d, n};
+        }
+        for (i++; i<s.len && s[i]!='\n' && whitespace(s[i]); i++) {}
+    } else {
+        for (; i<s.len && s[i]!=',' && s[i]!='\n'; i++) {
+            if (!name && startswith(cuthead(s, i), "%%")) {
+                break;
+            }
+        }
+        r.s = trim(span(s.data+beg, s.data+i));
+    }
+    r.more = i<s.len && s[i]==',';
+    r.ok   = r.more || i==s.len || s[i]=='\n' || startswith(cuthead(s, i), "%%");
+    for (; !r.more && i<s.len && s[i]!='\n'; i++) {}
+    r.end  = i + r.more;
+    return r;
+}
+
+struct SankeyValue {
+    f64 v;
+    Str before;    // a currency's sign, or empty
+    Str after;     // its unit, with the blanks around that
+    i32 decimals;
+    b32 ok;
+};
+
+// Whether s begins with a sign of a currency, and how long that is.
+static iz sankeysign(Str s)
+{
+    iz  i = 0;
+    i32 c = s.len ? utf8decode(s, &i) : 0;
+    return c=='$' || (c>=0xa2 && c<=0xa5) || (c>=0x20a0 && c<=0x20cf) || c==0xffe5 ? i : 0;
+}
+
+// Whether what follows a number is a unit, not more of it, as in 1/2, 5-10,
+// 6'500 or 5€50.
+static b32 sankeyisunit(Str s)
+{
+    static i32 const more[][2] = {  // digits, fractions, dashes, dots, arrows, ...
+        {0x80,   0xa1},   {0xa6,   0xaf},   {0xb1,   0xb4},   {0xb6,   0xb9},   {0xbb,   0xbf},
+        {0xd7,   0xd7},   {0xf7,   0xf7},   {0x660,  0x669},  {0x66b,  0x66c},  {0x2000, 0x202f},
+        {0x2034, 0x209f}, {0x2150, 0x22ff}, {0x3000, 0x303f}, {0xff01, 0xff03}, {0xff06, 0xff07},
+        {0xff09, 0xff20}, {0xff5e, 0xff5e},
+    };
+    iz  i      = 0;
+    i32 c      = s.len ? utf8decode(s, &i) : 'a';
+    b32 letter = c<0x80 ? alnum((u8)c) && !digit((u8)c) :  // m3, but not Arabic's %
+                          c>=0xc0 && c<0x2000 && c!=0x66a;
+    b32 r      = c>=0x80 || letter || cpin("%$(", c);
+    for (i32 k = 0; k < countof(more); k++) {
+        r &= c<more[k][0] || c>more[k][1];
+    }
+    return r && (letter || c=='(' || i==s.len || !digit(s[i]));
+}
+
+// A value as written: 1200, 1,200.50, $5 or 12 TWh.
+static SankeyValue sankeyvalue(Str s)
+{
+    SankeyValue r = {};
+    u8          tmp[64];
+    Buf         b = chartstackbuf(tmp, countof(tmp));
+    s        = cuttail(s, endswith(s, ";") && !dgentityends(s));
+    r.before = takehead(s, sankeysign(s));
+    iz  i     = r.before.len;
+    i32 group = 0;     // digits since the last comma, or before the first
+    b32 comma = 0;
+    b32 point = 0;
+    b32 good  = 1;
+    b32 any   = 0;
+    for (; i<s.len && s[i]==' '; i++) {}
+    if (i<s.len && cpin("+-", s[i])) {
+        putbyte(&b, s[i++]);
+    }
+    for (; i<s.len && b.len<countof(tmp)-8 && (digit(s[i]) || cpin(".,", s[i])); i++) {
+        if (s[i]==',' || (s[i]=='.' && !point)) {
+            b32 thousands = group && group<=3 && s[i-group]!='0';  // not 0,125
+            good &= !point && (comma ? group==3 : s[i]=='.' || thousands);
+            point = s[i]=='.';
+            comma = !point;
+            group = 0;
+        } else {
+            good &= s[i]!='.';
+            any   = 1;
+            group++;
+            r.decimals += point;
+        }
+        if (s[i] != ',') {
+            putbyte(&b, s[i]);
+        }
+    }
+    good &= any && (!comma || group==3);
+    if (i+1<s.len && (s[i]=='e' || s[i]=='E')) {
+        iz k = i + 1 + cpin("+-", s[i+1]);
+        i32 e = 0;
+        if (k<s.len && digit(s[k])) {
+            b32 down = s[i+1]=='-';
+            putbyte(&b, 'e');
+            putbyte(&b, down ? '-' : '+');
+            for (; k<s.len && digit(s[k]); k++) {
+                e = e<1000 ? e*10 + (s[k] - '0') : e;
+            }
+            print(&b, (i64)e);
+            r.decimals = grmax(r.decimals + (down ? e : -e), 0);
+            i = k;
+        }
+    }
+    r.after = cuthead(s, i);
+    if (good && sankeyisunit(trim(r.after))) {
+        Float f = chartdecimal(finish(&b), 1);
+        r.v  = f.val;
+        r.ok = f.ok && chartfinite(f.val);
+    }
+    return r;
+}
+
+// s, kept, or null data with why set.
+static Str sankeycopy(SankeyParse *k, Str s)
+{
+    u8 *d = s.data ? chartalloc<u8>(k->p.perm, s.len) : 0;
+    if (!d) {
+        plotlarge(&k->p);
+        return {};
+    }
+    copybytes(d, s.data, s.len);
+    return {d, s.len};
+}
+
+// The node called what a field says, a new one if there is none yet, or -1.
+static i32 sankeynode(SankeyParse *k, Arena tmp, Str s)
+{
+    Str label = dgtext(&tmp, s, DGT_FOLDED);
+    i32 i     = 0;
+    for (; i<k->nnodes && k->nodes[i].label!=label; i++) {}
+    if (label.data && !label.len) {
+        return -1;
+    } else if (i < k->nnodes) {
+        return i;
+    }
+    label = i<DG_BOXMAX ? sankeycopy(k, label) : Str{};
+    if (!label.data) {
+        plotlarge(&k->p);
+        return -1;
+    }
+    k->nodes[k->nnodes++].label = label;
+    return i;
+}
+
+// Whether line s is a flow, or what the columns are called, and reads it.
+static b32 sankeyrecord(SankeyParse *k, Str s)
+{
+    DgScan     *x    = k->p.x;
+    Arena       tmp  = *k->p.scratch;
+    SankeyField f[3] = {};
+    Str         last = {};  // of those after the second, and not empty
+    b32         bare = 1;   //   whether none has quotes
+    i32         n    = 0;
+    iz          at   = s.data - x->s.data;
+    for (b32 more = 1; more; n++) {
+        SankeyField t = sankeyfield(&tmp, x->s, at, n<2);
+        if (!t.ok) {
+            return 0;
+        } else if (!t.s.data) {
+            plotlarge(&k->p);
+            return 1;
+        }
+        f[n<3 ? n : 2] = n<3 ? t : f[2];
+        last = n>1 && t.s.len ? t.s : last;
+        bare = n>1 ? bare && !t.quoted : 1;
+        at   = t.end;
+        more = t.more;
+    }
+    Str what = f[2].s;
+    if (last.len && last.data!=what.data) {  // commas between thousands
+        if (!bare || !what.len) {
+            return 0;
+        }
+        what = span(what.data, last.data+last.len);
+    }
+    if (n<3 || !f[0].s.len || !f[1].s.len) {
+        return 0;
+    }
+    SankeyValue v     = sankeyvalue(what);
+    v.ok &= what.len==f[2].s.len || find(v.after, ",")<0;  // not only between those
+    b32         names = (equalfold(f[0].s, "source") || equalfold(f[0].s, "from")) &&
+                        (equalfold(f[1].s, "target") || equalfold(f[1].s, "to"));
+    if (!v.ok) {
+        return names && !k->nflows;
+    }
+    Str unit = trim(v.after);
+    b32 says = v.v>0 || v.before.len || unit.len;
+    if (v.v < 0) {
+        plotfail(&k->p, "can't draw a flow of ", what);
+        return 1;
+    } else if (says && k->units && (v.before!=k->before || unit!=trim(k->after))) {
+        plotfail(&k->p, "can't compare ", what, " with values in another unit");
+        return 1;
+    } else if (k->nflows == DG_LINKMAX) {
+        plotlarge(&k->p);
+        return 1;
+    }
+    i32 nnodes = k->nnodes;
+    i32 from   = sankeynode(k, tmp, f[0].s);
+    i32 to     = from<0 ? -1 : sankeynode(k, tmp, f[1].s);
+    if (to < 0) {
+        k->nnodes = nnodes;
+        return k->p.why->set;
+    } else if (from == to) {
+        plotfail(&k->p, "can't draw a flow from ", f[0].s, " to itself");
+        return 1;
+    }
+    if (says && !k->units) {
+        k->units  = 1;
+        k->before = sankeycopy(k, v.before);
+        k->after  = sankeycopy(k, unit.len ? v.after : unit);
+    }
+    k->decimals = grmax(k->decimals, v.decimals);
+    k->nodes[from].nout++;
+    k->nodes[from].out += v.v;
+    k->nodes[to].nin++;
+    k->nodes[to].in    += v.v;
+    k->lines[k->nflows]   = k->p.line;
+    k->flows[k->nflows++] = {from, to, v.v, {}};
+    if (at > x->i) {
+        dgseek(x, at);
+    }
+    return 1;
+}
+
+// What stands before every value, or after it, on one line, with the blank
+// that it may have on a side: what key is set to, or as the source has it.
+static DgName sankeyunit(SankeyParse *k, Str front, Str key, Str has)
+{
+    DgName r     = {};
+    Arena  tmp   = *k->p.scratch;
+    Str    all   = k->p.x->s;
+    Str    s     = dgconfig(k->p.x, front, key);
+    u8     quote = s.data ? s.data[-1] : 0;
+    if (quote=='"' && find(s, "\\")>=0) {  // JSON's escapes, and maybe ends early
+        JsonParser p = {};
+        p.src  = all;
+        p.off  = s.data - all.data - 1;
+        p.perm = &tmp;
+        if (!fits(&tmp, all.len)) {
+            plotlarge(&k->p);
+            return r;
+        }
+        Str t = jsonstring(&p);
+        dgblanks(t);
+        s = t.data ? t : s;
+    } else if (quote!='"' && quote!='\'' && (!s.len || s=="~" || equalfold(s, "null"))) {
+        s = has;
+    }
+    Str t = dgtext(&tmp, s, DGT_FOLDED);
+    if (!t.data) {
+        plotlarge(&k->p);
+    } else if (t.len) {
+        nameput(&r, s[0]==' ' ? Str(" ") : Str(""));
+        nameput(&r, t);
+        nameput(&r, s[s.len-1]==' ' ? Str(" ") : Str(""));
+    }
+    return r;
+}
+
+// Texts that say what a diagram's values are, one after another.
+struct SankeyText {
+    SankeyParse *k;
+    Buf          b;
+    DgName       before, after;  // every value
+};
+
+// A name on one line, cut if it is long.
+static void sankeyname(SankeyText *t, Str s)
+{
+    DgName r = {};
+    nameput(&r, s);
+    print(&t->b, {r.buf, r.len});
+}
+
+// A value: with the decimals that those it adds up have, or if brief to two of
+// them, or to three digits where that is more. One that would be mostly zeros
+// is as 1.74e+17.
+static void sankeynum(SankeyText *t, f64 v, b32 brief)
+{
+    i32         e = v>0 ? chartexp10(v) : 0;
+    ChartNumFmt f = {};
+    f.sign  = '-';
+    f.group = 1;
+    f.type  = 'f';
+    f.prec  = brief ? grmin(grmax(2, 2-e), t->k->decimals) : t->k->decimals;
+    f.prec  = grmax(grmin(f.prec, 14-e), 0);  // what an f64 has
+    f.trim  = 1;
+    if (e>14 || e<-6) {
+        f.type = 'e';
+        f.prec = brief ? 2 : 14;
+    }
+    print(&t->b, {t->before.buf, t->before.len});
+    chartfmtnum(&t->b, &f, v);
+    print(&t->b, {t->after.buf, t->after.len});
+}
+
+// The text so far, kept, and none after that.
+static Str sankeykeep(SankeyText *t)
+{
+    Str s = sankeycopy(t->k, finish(&t->b));
+    t->b.len = 0;
+    return s;
+}
+
+// The texts of nodes and flows, and the accessible name.
+static Str sankeytexts(SankeyParse *k, b32 values, DgName before, DgName after)
+{
+    enum : iz { ROOM = 4096 };  // any takes less: a few names and values
+    SankeyText t = {};
+    u8        *d = chartalloc<u8>(k->p.scratch, ROOM);
+    if (!d) {
+        plotlarge(&k->p);
+        return {};
+    }
+    t.k      = k;
+    t.b      = chartstackbuf(d, ROOM);
+    t.before = before;
+    t.after  = after;
+    for (i32 i = 0; i < k->nnodes; i++) {
+        SankeyNode *n = k->nodes + i;
+        if (values) {
+            sankeynum(&t, n->in>n->out ? n->in : n->out, 1);
+            n->value = sankeykeep(&t);
+        }
+        sankeyname(&t, n->label);
+        if (n->nin) {
+            print(&t.b, "\nIn: ");
+            sankeynum(&t, n->in, 0);
+        }
+        if (n->nout) {
+            print(&t.b, "\nOut: ");
+            sankeynum(&t, n->out, 0);
+        }
+        n->tip = sankeykeep(&t);
+    }
+
+    DgName name = {};
+    nameput(&name, k->p.acctitle.len ? k->p.acctitle : k->p.title);
+    b32 list = !name.len;
+    if (list) {
+        namecount(&name, "Sankey diagram, ", k->nflows, " flow: ", " flows: ");
+    }
+    for (i32 i = 0; i < k->nflows; i++) {
+        SankeyFlow *f    = k->flows + i;
+        SankeyNode *from = k->nodes + f->from;
+        SankeyNode *to   = k->nodes + f->to;
+        if (list) {
+            nameput(&name, i ? Str(", ") : Str(""));
+            nameput(&name, from->label);
+            nameput(&name, " to ");
+            nameput(&name, to->label);
+            nameput(&name, " ");
+            sankeynum(&t, f->v, 1);
+            nameput(&name, finish(&t.b));
+            t.b.len = 0;
+        }
+        print(&t.b, "From: ");
+        sankeyname(&t, from->label);
+        print(&t.b, "\nTo: ");
+        sankeyname(&t, to->label);
+        print(&t.b, "\nValue: ");
+        sankeynum(&t, f->v, 0);
+        if (f->v > 0) {
+            print(&t.b, "\nShare: ");
+            pieshare(&t.b, f->v/from->out);
+            print(&t.b, " of ");
+            sankeyname(&t, from->label);
+            print(&t.b, ", ");
+            pieshare(&t.b, f->v/to->in);
+            print(&t.b, " of ");
+            sankeyname(&t, to->label);
+        }
+        f->tip = sankeykeep(&t);
+    }
+    return namekeep(k->p.perm, &name, k->p.accdescr);
+}
+
+// Each node's column. Flows in a circle are a reason.
+static void sankeycolumns(SankeyParse *k, Arena tmp, Sankey *s, i32 align)
+{
+    SkGraph g = {};
+    g.nodes  = chartalloc<SkNode>(&tmp, k->nnodes);
+    g.flows  = chartalloc<SkFlow>(&tmp, k->nflows);
+    g.nnodes = k->nnodes;
+    g.nflows = k->nflows;
+    i32 *room = chartalloc<i32>(&tmp, 2*k->nnodes);
+    if (!g.nodes || !g.flows || !room) {
+        plotlarge(&k->p);
+        return;
+    }
+    for (i32 i = 0; i < k->nflows; i++) {
+        g.flows[i].from = k->flows[i].from;
+        g.flows[i].to   = k->flows[i].to;
+    }
+    i32 back = skcolumns(&g, align, room);
+    if (back >= 0) {
+        k->p.line = k->lines[back];
+        plotfail(&k->p, "can't draw a flow that leads back to ", k->nodes[k->flows[back].to].label);
+    }
+    for (i32 i = 0; i < k->nnodes; i++) {
+        k->nodes[i].col = g.nodes[i].col;
+    }
+    s->ncols = g.ncols;
+}
+
+// How the source asks for it to look, in Mermaid's settings; what isn't
+// known of them says nothing.
+static void sankeylook(SankeyParse *k, Str front, Sankey *s)
+{
+    DgScan *x    = k->p.x;
+    Str     link = dgconfig(x, front, "linkColor");
+    s->color = !link.len || equalfold(link, "gradient") ? (i32)SKC_BLEND :
+               equalfold(link, "source")                ? (i32)SKC_FROM  :
+               equalfold(link, "target")                ? (i32)SKC_TO    :
+               dgcolor(link).ok                         ? (i32)SKC_ALL   : (i32)SKC_BLEND;
+    s->tint  = dgtint(dgcolor(link));
+    Str colors = dgconfig(x, front, "nodeColors");
+    if (colors.data) {
+        colors = span(colors.data, x->s.data+x->s.len);
+        iz front1 = find(colors, "\n---");
+        iz init1  = find(colors, "}%%");
+        colors = front1>=0 && (init1<0 || front1<init1) ? takehead(colors, front1) :
+                 init1>=0                               ? takehead(colors, init1)  : colors;
+    }
+    for (i32 i = 0; i<k->nnodes && colors.data; i++) {
+        ChartRgb c = dgcolor(dgsetting(colors, k->nodes[i].label));
+        k->nodes[i].tint = dgtint(c);
+        k->nodes[i].gray = c.ok && !k->nodes[i].tint.ok;
+    }
+}
+
+// A Sankey diagram, whose lines follow in x after its first, which ended in
+// rest, and whose frontmatter is front; null with why set.
+static Diagram *sankeyparse(Arena *perm, Arena scratch, DgScan *x, Str rest, Str title, Str front,
+                            ChartWhy *why)
+{
+    static Str const aligns[] = {"justify", "left", "right", "center"};  // SKA_*
+    SankeyParse k = {};
+    k.p.perm    = perm;
+    k.p.scratch = &scratch;
+    k.p.x       = x;
+    k.p.why     = why;
+    k.p.line    = x->line;
+    k.p.title   = title.len ? plottext(&k.p, title) : Str{};
+    k.nodes     = chartalloc<SankeyNode>(&scratch, DG_BOXMAX);
+    k.flows     = chartalloc<SankeyFlow>(&scratch, DG_LINKMAX);
+    k.lines     = chartalloc<i32>(&scratch, DG_LINKMAX);
+    if (!k.nodes || !k.flows || !k.lines) {
+        plotlarge(&k.p);
+    }
+    rest = takehead(rest, startswith(rest, "%%") ? 0 : rest.len);
+    for (DgLine l = {rest, 1}; l.ok && !why->set; l = dgline(x)) {
+        k.p.line = x->line;
+        Str w    = dgword(l.s);
+        Str t    = trimleft(cuthead(l.s, w.len));
+        b32 says = w=="title" ? !k.nflows && !startswith(t, ",") :  // if it can be either
+                                startswith(w, "acc") && t.len && cpin(":{", t[0]);
+        if (l.s.len && !(says && plotsaid(&k.p, l.s)) && !sankeyrecord(&k, l.s) &&
+                !plotsaid(&k.p, l.s)) {
+            plotfail(&k.p, "can't read ", l.s);
+        }
+    }
+    f64 sum = 0;
+    for (i32 i = 0; i < k.nflows; i++) {
+        sum += k.flows[i].v;
+    }
+    if (!why->set && !(sum > 0)) {
+        whyset(why, "nothing to draw");
+    } else if (!why->set && !(sum < 1e300)) {
+        plotlarge(&k.p);
+    }
+    if (why->set) {
+        return 0;
+    }
+
+    Sankey s     = {};
+    Str    order = dgconfig(x, front, "nodeAlignment");
+    i32    align = 0;
+    for (i32 i = 0; i < countof(aligns); i++) {
+        align = equalfold(order, aligns[i]) ? i : align;
+    }
+    sankeycolumns(&k, scratch, &s, align);
+    sankeylook(&k, front, &s);
+    DgName before  = sankeyunit(&k, front, "prefix", k.before);
+    DgName after   = sankeyunit(&k, front, "suffix", k.after);
+    b32    values  = !equalfold(dgconfig(x, front, "showValues"), "false");
+    Str    name    = sankeytexts(&k, values, before, after);
+    Diagram *d = chartalloc<Diagram>(perm, 1);
+    Sankey  *r = chartalloc<Sankey>(perm, 1);
+    if (d && r) {
+        s.nodes   = dgkeep(perm, k.nodes, k.nnodes);
+        s.flows   = dgkeep(perm, k.flows, k.nflows);
+        s.nnodes  = k.nnodes;
+        s.nflows  = k.nflows;
+        *r        = s;
+        d->sankey = r;
+        d->title  = dgtext(perm, k.p.title, 0);
+        d->name   = name;
+        d->textlen = d->title.len;
+        for (i32 i = 0; i < k.nnodes; i++) {
+            d->textlen += k.nodes[i].label.len + k.nodes[i].value.len;
+        }
+    }
+    if (!d || !r || !s.nodes || !s.flows || !d->title.data || !name.data) {
+        plotlarge(&k.p);
+    }
+    return why->set ? 0 : d;
+}
+
+
 // Parsing any diagram
 
 // Why a diagram isn't drawn, by its first word, which names its kind.
@@ -6516,7 +7214,7 @@ static void dgotherkind(ChartWhy *why, Str word)
         "gitGraph", "journey", "timeline",
         "quadrantChart", "requirementDiagram", "requirement", "C4Context",
         "C4Container", "C4Component", "C4Dynamic", "C4Deployment",
-        "sankey", "sankey-beta", "xychart", "xychart-beta", "block",
+        "xychart", "xychart-beta", "block",
         "block-beta", "packet", "packet-beta", "architecture",
         "architecture-beta", "kanban", "radar", "radar-beta", "treemap",
         "treemap-beta", "treeView-beta", "venn-beta", "ishikawa",
@@ -6529,20 +7227,6 @@ static void dgotherkind(ChartWhy *why, Str word)
         }
     }
     whyset(why, "no kind of diagram is called ", word);
-}
-
-// Make no-break and full-width spaces ones as wide in bytes: Mermaid has
-// them for blanks, and no function here does.
-static void dgblanks(Str s)
-{
-    Str wide[] = {"\xc2\xa0", "\xe3\x80\x80"};
-    for (iz i = 0; i < s.len; i++) {
-        for (i32 k = 0; s[i]>=0x80 && k<countof(wide); k++) {
-            for (iz n = startswith(cuthead(s, i), wide[k]) ? wide[k].len : 0; n;) {
-                s[i + --n] = ' ';
-            }
-        }
-    }
 }
 
 // Mermaid source as a diagram, with all it refers to in perm; else null,
@@ -6571,6 +7255,7 @@ static Diagram *diagramparse(Arena *perm, Arena scratch, Str src, Str *why)
         dgblanks(x.s);
         x.i = 3*startswith(x.s, "\xef\xbb\xbf");
         Str    title = dgfrontmatter(&x);
+        Str    front = takehead(x.s, x.i);
         DgLine l     = dgline(&x);
         Str    word  = dgword(l.s);
         Str    rest  = trimleft(cuthead(l.s, word.len));
@@ -6588,6 +7273,8 @@ static Diagram *diagramparse(Arena *perm, Arena scratch, Str src, Str *why)
             r = ganttparse(perm, scratch, &x, rest, title, &w);
         } else if (equalfold(word, "mindmap")) {
             r = mindparse(perm, scratch, &x, rest, title, &w);
+        } else if (equalfold(word, "sankey") || equalfold(word, "sankey-beta")) {
+            r = sankeyparse(perm, scratch, &x, rest, title, front, &w);
         } else if (kind) {
             r = flowparse(perm, scratch, &x, rest, title, kind, 0, &w);
         } else {
@@ -9194,6 +9881,285 @@ static void minddraw(DgDraw *w, Diagram *d, MindLayout *l)
 }
 
 
+// Sankey diagrams
+//
+// sankey.cpp has how high everything is and where, from the top down. The
+// columns are as far apart as the labels between them ask for: those of the
+// first one are at its left, and all others at the right of their nodes, on
+// the ribbons that leave there. Where there is more room to fill, they are
+// farther apart, and all is higher.
+
+enum : i32 {
+    SY_BAR    = 10,   // a node's width
+    SY_TEXT   = 6,    // from there to its label
+    SY_FAR    = 130,  // from a column to the next, or more if they are few
+    SY_FARALL = 520,  //   so that they are about so far in all
+    SY_FARMAX = 240,  //   each at most, and as much more where there is room
+    SY_CLEAR  = 50,   //   and what of that is past a label
+    SY_NEAR   = 64,   // both where room is short, at least
+    SY_CUT    = 26,
+    SY_HIGH   = 240,  // what the nodes of the fullest column add up to
+    SY_EACH   = 10,   //   or more if they are many, so much each,
+    SY_HIGHER = 960,  //   or to fill what room there is, at most
+    SY_MANY   = 16,   // nodes a column, or values are beside names, not below
+    SY_STEPS  = 24000000,  // one layout may take
+};
+
+struct SankeyLabel {
+    DgLines name;
+    DgLines value;
+    i32     gap;   // between them side by side
+    i32     w, h;
+};
+
+struct SankeyLayout {
+    SkGraph      g;
+    SankeyLabel *labels;  // a node's
+    i32         *x;       // a column's left
+    i32         *order;   // of flows, the highest first
+    i32          most;    // nodes a column has
+    i32          w, h;
+    i32          least;   // as high as it would be with no height to fill
+    b32          any;     // the same for any greater width
+    b32          ok;
+};
+
+static iz sankeyroom(Diagram *d)  // that sankeyplan keeps at most
+{
+    Sankey *s = d->sankey;
+    return s->nnodes*(iz)(sizeof(SankeyLabel) + sizeof(SkNode) + 6*sizeof(i32)) +
+           s->nflows*(iz)(sizeof(SkFlow) + 2*sizeof(i32)) +
+           (2*d->textlen + 32*((iz)s->nnodes + 1))*(iz)sizeof(Str) + 256;
+}
+
+static f32 sankeyy(i32 y) { return (f32)y/(f32)SK_ONE; }
+
+// From a column whose labels are wide to the next, with room to spare or at
+// least.
+static i32 sankeygap(Sankey *s, i32 col, i32 wide, b32 spare)
+{
+    i32 far  = grmin(grmax(SY_FARALL/(s->ncols-1), SY_FAR), SY_FARMAX);
+    i32 text = col ? SY_TEXT + wide : 0;
+    return spare ? grmax(far, text + SY_CLEAR) : grmax(SY_NEAR, text + SY_CUT);
+}
+
+// The labels, and where the columns are: as with room to spare, or if that is
+// more than width, if there is one, nearer each other, with labels wrapped
+// sooner, as far as it takes. Even so it may be wider. To fill a width, they
+// are farther apart where that leaves room.
+static void sankeyacross(Arena *a, DgFont *f, Sankey *s, SankeyLayout *r, i32 width, b32 fill)
+{
+    static i32 const wraps[] = {150, 120, 96, 80, 64};
+    f32   u    = f->u;
+    i32   n    = s->ncols - 1;  // from one to the next
+    i32  *wide = alloc<i32>(a, s->ncols);
+    byte *save = a->beg;
+    i32   most = 0;
+    i32   rest = 0;   // what is left to share
+    i32   ask  = 0;   //   by those that ask for so much
+    for (i32 k = 0; k < s->nnodes; k++) {
+        r->most = grmax(r->most, ++wide[s->nodes[k].col]);
+    }
+    for (i32 i = 0; i < countof(wraps); i++) {
+        a->beg = save;
+        for (i32 c = 0; c <= n; c++) {
+            wide[c] = 0;
+        }
+        for (i32 k = 0; k < s->nnodes; k++) {
+            SankeyNode  *o = s->nodes + k;
+            SankeyLabel *l = r->labels + k;
+            l->name  = dgwrap(a, f, o->label, CHART_SMALLBOLD, (f32)wraps[i]*u, 1);
+            l->value = dgwrap(a, f, o->value, CHART_SMALL, (f32)wraps[i]*u);
+            l->gap   = r->most>SY_MANY && l->value.n ? SY_TEXT : 0;
+            l->w     = l->gap ? boxunits(l->name.w + l->value.w, u) + l->gap :
+                                boxunits(dgmax(l->name.w, l->value.w), u);
+            l->h     = boxunits(l->gap ? dgmax(l->name.h, l->value.h) : l->name.h + l->value.h, u);
+            wide[o->col] = grmax(wide[o->col], l->w);
+        }
+        i32 least = wide[0] + wide[n] + 2*SY_TEXT + (n + 1)*SY_BAR;
+        most = least;
+        for (i32 c = 0; c < n; c++) {
+            most  += sankeygap(s, c, wide[c], 1);
+            least += sankeygap(s, c, wide[c], 0);
+        }
+        r->any = !i && (width<=0 || most<=width);
+        ask    = most - least;
+        rest   = r->any ? ask : grmin(grmax(width - least, 0), ask);
+        if (r->any || least<=width) {
+            break;
+        }
+    }
+    i32 more = fill && width>most ? grmin((width - most)/n, SY_FARMAX) : 0;
+    i32 x    = wide[0] + SY_TEXT;
+    for (i32 c = 0; c <= n; c++) {
+        r->x[c] = x;
+        x += SY_BAR;
+        if (c < n) {
+            i32 lo  = sankeygap(s, c, wide[c], 0);
+            i32 its = sankeygap(s, c, wide[c], 1) - lo;
+            i32 get = ask>0 ? (i32)((i64)its*rest/ask) : 0;
+            x    += lo + get + more;
+            ask  -= its;
+            rest -= get;
+        }
+    }
+    r->w = x + SY_TEXT + wide[n];
+}
+
+// At most as wide as width if that can be, any if it is 0. With a height, it
+// is made to fill both, as far as it may grow. order: SkGraph.order.
+static SankeyLayout sankeylayout(Arena *a, DgFont *f, Diagram *d, i32 width, i32 height, i32 *order)
+{
+    SankeyLayout r = {};
+    Sankey      *s = d->sankey;
+    r.labels = alloc<SankeyLabel>(a, s->nnodes);
+    r.x      = alloc<i32>(a, s->ncols);
+    r.order  = alloc<i32>(a, s->nflows);
+    sankeyacross(a, f, s, &r, width, height>0);
+    r.g.nodes  = alloc<SkNode>(a, s->nnodes);
+    r.g.flows  = alloc<SkFlow>(a, s->nflows);
+    r.g.nnodes = s->nnodes;
+    r.g.nflows = s->nflows;
+    r.g.ncols  = s->ncols;
+    r.g.bars   = grmin(grmax(SY_HIGH, SY_EACH*r.most), SY_HIGHER)*SK_ONE;
+    r.g.most   = (i32)SY_HIGHER*SK_ONE;
+    r.g.fill   = height*SK_ONE;
+    r.g.bend   = (r.x[s->ncols-1] - r.x[0])/(s->ncols - 1)*3/4 * SK_ONE;
+    r.g.steps  = SY_STEPS;
+    r.g.order  = order;
+    for (i32 i = 0; i < s->nnodes; i++) {
+        r.g.nodes[i].label = r.labels[i].h*SK_ONE;
+        r.g.nodes[i].col   = s->nodes[i].col;
+    }
+    for (i32 i = 0; i < s->nflows; i++) {
+        r.g.flows[i].from = s->flows[i].from;
+        r.g.flows[i].to   = s->flows[i].to;
+        r.g.flows[i].v    = s->flows[i].v;
+    }
+    r.ok    = sklayout(*a, &r.g);
+    r.h     = (r.g.h + SK_ONE-1)/SK_ONE;
+    r.least = (r.g.least + SK_ONE-1)/SK_ONE;
+    for (i32 i = 0; i < s->nflows; i++) {
+        i32 k = i;
+        for (; k && r.g.flows[r.order[k-1]].h<r.g.flows[i].h; k--) {
+            r.order[k] = r.order[k-1];
+        }
+        r.order[k] = i;
+    }
+    return r;
+}
+
+static ChartPaint sankeypaint(Sankey *s, i32 node, f32 opacity)
+{
+    SankeyNode *n = s->nodes + node;
+    if (n->tint.ok || n->gray) {
+        return dgpaint(n->gray ? (i32)CP_DIM : (i32)CP_HUE, opacity, n->tint.rgb);
+    }
+    ChartPaint r = dgpaint(CP_SERIES, opacity);
+    r.index = node;
+    return r;
+}
+
+// A flow's ribbon, its ends under its nodes.
+static ChartItem *sankeyband(DgDraw *w, Sankey *s, SankeyLayout *l, i32 flow)
+{
+    SkFlow    *f       = l->g.flows + flow;
+    f32        thin    = dgmax(1 - sankeyy(f->h)/3, 0);
+    f32        opacity = 0.45f + 0.35f*thin;
+    i32        c0      = l->g.nodes[f->from].col;
+    i32        c1      = l->g.nodes[f->to].col;
+    ChartPaint from    = sankeypaint(s, s->color==SKC_TO ? f->to : f->from, opacity);
+    ChartPaint to      = sankeypaint(s, s->color==SKC_FROM ? f->from : f->to, opacity);
+    ChartPaint all     = dgpaint(s->tint.ok ? (i32)CP_HUE : (i32)CP_DIM, opacity, s->tint.rgb);
+    ChartItem *it      = dgitem(w, CI_BAND, s->color==SKC_ALL ? all : from);
+    ChartPt    p[]     = {
+        {(f32)(l->x[c0] + SY_BAR - 1), sankeyy(f->y0)},
+        {(f32)l->x[c0+1],              sankeyy(f->pass)},
+        {(f32)(l->x[c1-1] + SY_BAR),   sankeyy(f->pass)},
+        {(f32)(l->x[c1] + 1),          sankeyy(f->y1)},
+    };
+    it->last = s->color==SKC_ALL ? all : to;
+    it->r1   = sankeyy(f->h)*w->at;
+    dgpoints(w, it, countof(p));
+    for (i32 i = 0; i<countof(p) && it->pts; i++) {
+        if (c1-c0>1 || !(i%3)) {
+            it->pts[it->npts++] = {dgx(w, p[i].x), dgy(w, p[i].y)};
+        }
+    }
+    return it;
+}
+
+// If there may be a ribbon, as the first hits are, in a box between two
+// columns.
+static b32 sankeyunder(DgDraw *w, i32 nbands, f32 x0, f32 y0, f32 x1, f32 y1)
+{
+    b32 r = !w->keep;
+    for (i32 i = 0; i<nbands && !r; i++) {
+        ChartItem *it = w->b.items + w->b.hits[i].item;
+        if (it->npts && it->pts[0].x<=dgx(w, x0) && it->pts[it->npts-1].x>=dgx(w, x1)) {
+            f32 a = (f32)chartbandy(it, dgx(w, x0));  // up or down all the way
+            f32 b = (f32)chartbandy(it, dgx(w, x1));
+            r = dgmin(a, b)<dgy(w, y1) && dgmax(a, b)+it->r1>dgy(w, y0);
+        }
+    }
+    return r;
+}
+
+static void sankeydraw(DgDraw *w, Diagram *d, SankeyLayout *l)
+{
+    Sankey *s    = d->sankey;
+    i32     last = s->ncols - 1;
+    for (i32 i = 0; i < s->nflows; i++) {
+        i32        flow = l->order[i];
+        ChartItem *it   = sankeyband(w, s, l, flow);
+        ChartHit  *hit  = cshit(&w->b, CH_BAND, csindex(&w->b, it));
+        hit->tip = s->flows[flow].tip;
+        if (it->pts) {
+            f64 x = ((f64)it->pts[0].x + it->pts[it->npts-1].x)/2;
+            hit->x0 = chartf32(x);
+            hit->y0 = chartf32(chartbandy(it, x) + it->r1/2);
+        }
+    }
+    for (i32 i = 0; i < s->nnodes; i++) {
+        SkNode    *n   = l->g.nodes + i;
+        ChartPaint p   = sankeypaint(s, i, 1);
+        f32        x   = (f32)l->x[n->col];
+        f32        y   = sankeyy(n->y);
+        ChartItem *it  = dgrect(w, p, x, y, x + (f32)SY_BAR, y + sankeyy(n->h), 0, 0);
+        ChartHit  *hit = cshit(&w->b, CH_BOX, csindex(&w->b, it));
+        hit->x0  = it->x0;
+        hit->y0  = it->y0;
+        hit->x1  = it->x1;
+        hit->y1  = it->y1;
+        hit->tip = s->nodes[i].tip;
+    }
+    for (i32 i = 0; i < s->nnodes; i++) {
+        SkNode      *n     = l->g.nodes + i;
+        SankeyLabel *t     = l->labels + i;
+        b32          first = !n->col;
+        i32          align = first ? CA_RIGHT : CA_LEFT;
+        f32          u     = w->f->u;
+        f32          x     = (f32)(first ? l->x[0] - SY_TEXT : l->x[n->col] + SY_BAR + SY_TEXT);
+        f32          mid   = sankeyy(n->y) + sankeyy(n->h)/2;
+        f32          y     = mid - (t->name.h + (t->gap ? 0 : t->value.h))/u/2;
+        f32          vx    = x;
+        f32          vy    = y + t->name.h/u;
+        f32          x1    = x + (f32)t->w;
+        f32          half  = (f32)t->h/2;
+        if (!first && n->col<last && sankeyunder(w, s->nflows, x, mid - half, x1, mid + half)) {
+            dgrect(w, dgpaint(CP_BG, 0.75f), x - 3, mid - half - 1, x1 + 3, mid + half + 1, 3, 0);
+        }
+        if (t->gap) {
+            vy  = mid - t->value.h/u/2;
+            vx += first ? 0 : t->name.w/u + (f32)t->gap;
+            x  -= first ? t->value.w/u + (f32)t->gap : 0;
+        }
+        dglines(w, dgpaint(CP_TEXT), &t->name,  x,  y,  align, CHART_SMALLBOLD);
+        dglines(w, dgpaint(CP_TEXT), &t->value, vx, vy, align, CHART_SMALL);
+    }
+}
+
+
 // The scene
 
 // The font an item's text is in, drawn at scale k. -1 for no text.
@@ -9232,7 +10198,8 @@ struct DgPlan {
     Slice<DgBox> covers;
     BoxLayout    box;
     MindLayout   mind;
-    DgLines      title;           // of one of boxes or topics
+    SankeyLayout sankey;
+    DgLines      title;           // of any but a sequence
     f32          x0, y0, x1, y1;  // all of it
     f32          px;              // pixels one of those is, at its own size
     f32          k;               // the size it is drawn at, of that
@@ -9285,14 +10252,15 @@ static DgPlan seqplan(Arena *a, DgFont *f, Diagram *d, f32 width)
     return r;
 }
 
-// What is in x0..x1 and y0..y1 of a plan, with a title above. any: it is the
-// same for any greater width.
-static void dgtitled(DgPlan *r, Arena *a, DgFont *f, Str title, f32 width, b32 any)
+enum : i32 { DG_TITLEWIDE = 200 };  // a title may be, over a narrow diagram
+
+// What is in x0..x1 and y0..y1 of a plan, with a title above, which may be
+// wide even if that isn't. any: it is the same for any greater width.
+static void dgtitled(DgPlan *r, Arena *a, DgFont *f, Str title, f32 wide, f32 width, b32 any)
 {
-    enum : i32 { WIDE = 200 };  // it may be, over a narrow diagram
     f32 u    = f->u;
-    f32 full = dgmax(r->x1, WIDE);
-    f32 wrap = width>0 ? dgmax(r->x1, dgmin(width/u - 2, WIDE)) : full;
+    f32 full = dgmax(r->x1, wide);
+    f32 wrap = width>0 ? dgmax(r->x1, dgmin(width/u - 2, wide)) : full;
     r->title = dgwrap(a, f, title, CHART_BOLD, wrap*u);
     r->x0   -= 1;
     r->y0   -= 1 + (r->title.n ? r->title.h/u + 8 : 0);
@@ -9323,7 +10291,7 @@ static DgPlan boxplan(Arena *a, DgFont *f, Diagram *d, f32 width)
         r.y0 = r.box.y0;
         r.x1 = r.box.x1;
         r.y1 = r.box.y1;
-        dgtitled(&r, &k, f, d->title, width, r.box.any);
+        dgtitled(&r, &k, f, d->title, DG_TITLEWIDE, width, r.box.any);
     }
     return r;
 }
@@ -9339,7 +10307,56 @@ static DgPlan mindplan(Arena *a, DgFont *f, Diagram *d, f32 width)
     r.x1   = (f32)r.mind.w;
     r.y1   = (f32)r.mind.h;
     if (r.mind.ok) {
-        dgtitled(&r, a, f, d->title, width, r.mind.any);
+        dgtitled(&r, a, f, d->title, DG_TITLEWIDE, width, r.mind.any);
+    }
+    return r;
+}
+
+// n*a/b, but no more than is of use for a layout.
+static i32 sankeyscaled(i32 n, i32 a, i32 b)
+{
+    i64 r = (i64)n*a/b;
+    return (i32)(r<1000000 ? r : 1000000);
+}
+
+static DgPlan sankeyplan(Arena *a, DgFont *f, Diagram *d, f32 width, f32 height)
+{
+    DgPlan r = {};
+    if (!fits(a, 2*sankeyroom(d) + DGF_ROOM)) {
+        return r;
+    }
+    i32 w = width>0       ? grmax((i32)(width/f->u) - 2, 1) : 0;
+    i32 h = w && height>0 ? grmax((i32)dgmin(height/f->u, 1e6f) - 2, 1) : 0;
+    if (h && d->title.len) {
+        Arena   k     = *a;
+        DgLines title = dgwrap(&k, f, d->title, CHART_BOLD, (f32)w*f->u);
+        h = grmax(h - (i32)(title.h/f->u) - 9, 1);
+    }
+
+    // One too large for its room is made smaller, as if that were larger:
+    // high enough, and as much wider. There its names may take fewer lines,
+    // so that a less high one may do, unless they take more again in that.
+    i32  *order = alloc<i32>(a, (iz)d->sankey->nnodes + d->sankey->nflows);
+    Arena t     = *a;
+    i32   high  = h;
+    i32   low   = h;  // for its width
+    for (i32 i = 0; i < 4; i++) {
+        i32 wide = h ? sankeyscaled(w, high, h) : w;
+        t        = *a;
+        r.sankey = sankeylayout(&t, f, d, wide, high, order);
+        low      = h && r.sankey.w>wide ? grmax(low, sankeyscaled(h, r.sankey.w, w)) : low;
+        i32 need = grmax(low, r.sankey.least);
+        if (!h || !r.sankey.ok || need==high || (need<high && !(i&1))) {
+            break;
+        }
+        high = need==low && need<high ? (low + high)/2 : need;
+    }
+    *a   = t;
+    r.x1 = (f32)r.sankey.w;
+    r.y1 = (f32)r.sankey.h;
+    if (r.sankey.ok) {
+        f32 wide = h ? (f32)w : (f32)DG_TITLEWIDE;  // as it was measured
+        dgtitled(&r, a, f, d->title, wide, width, r.sankey.any && !h);
     }
     return r;
 }
@@ -9350,6 +10367,8 @@ static void dgdraw(DgDraw *w, Diagram *d, DgPlan *p)
         boxdraw(w, d, &p->box);
     } else if (d->nmind) {
         minddraw(w, d, &p->mind);
+    } else if (d->sankey) {
+        sankeydraw(w, d, &p->sankey);
     } else {
         seqdraw(w, d, &p->seq, p->covers);
     }
@@ -9358,9 +10377,9 @@ static void dgdraw(DgDraw *w, Diagram *d, DgPlan *p)
 
 // A diagram laid out to be at most width wide, or as wide as it would be
 // with room to spare if width is 0, at unit pixels a unit. With a height,
-// it is laid out for room to spare, then made smaller to fit in width by
-// height. When it takes more time, memory or items than it may, why is
-// set and len is 0.
+// it is laid out for room to spare, or a Sankey diagram to fill what there
+// is, then made smaller to fit in width by height. When it takes more time,
+// memory or items than it may, why is set and len is 0.
 static ChartScene diagramscene(Arena *perm, Arena scratch, Diagram *d, f32 width, f32 unit,
                                ChartMeasure *m, f32 height = 0)
 {
@@ -9374,7 +10393,8 @@ static ChartScene diagramscene(Arena *perm, Arena scratch, Diagram *d, f32 width
         f32 room = height>0 ? 0 : width;
         f = dgfont(&scratch, m, u, 1);
         p = d->nnodes ? boxplan(&scratch, &f, d, room) :
-            d->nmind  ? mindplan(&scratch, &f, d, room) : seqplan(&scratch, &f, d, room);
+            d->nmind  ? mindplan(&scratch, &f, d, room) :
+            d->sankey ? sankeyplan(&scratch, &f, d, width, height) : seqplan(&scratch, &f, d, room);
     }
     if (p.ok && height>0) {
         p.k = dgmin(p.k, dgmin(dgmax(width, 1)/((p.x1 - p.x0)*p.px), height/((p.y1 - p.y0)*p.px)));
@@ -9394,10 +10414,12 @@ static ChartScene diagramscene(Arena *perm, Arena scratch, Diagram *d, f32 width
         dgdraw(&w, d, &p);
     }
     if (p.ok && w.n<=DG_ITEMMAX) {
+        w.b.hcap  = d->sankey ? d->sankey->nnodes + d->sankey->nflows : 0;
         w.b.items = chartalloc<ChartItem>(perm, w.n);
+        w.b.hits  = chartalloc<ChartHit>(perm, w.b.hcap);
     }
-    w.b.full = !w.b.items;
-    if (w.b.items) {
+    w.b.full = !w.b.items || !w.b.hits;
+    if (!w.b.full) {
         w.b.cap = w.n;
         w.n     = 0;
         w.keep  = 1;
@@ -9415,6 +10437,10 @@ static ChartScene diagramscene(Arena *perm, Arena scratch, Diagram *d, f32 width
         }
         fit[CHART_SLANT] = dgmin(fit[CHART_SLANT], fit[CHART_SMALL]);  // side by side in a table
         fit[CHART_SMALL] = fit[CHART_SLANT];
+        if (d->sankey) {  // and a name and its value one over the other
+            fit[CHART_SMALL]     = dgmin(fit[CHART_SMALL], fit[CHART_SMALLBOLD]);
+            fit[CHART_SMALLBOLD] = fit[CHART_SMALL];
+        }
         for (iz i = 0; i < w.b.len; i++) {
             ChartItem *it   = w.b.items + i;
             i32        font = dgfontof(it, k);
@@ -9425,6 +10451,8 @@ static ChartScene diagramscene(Arena *perm, Arena scratch, Diagram *d, f32 width
     }
     r.items = w.b.items;
     r.len   = w.b.len;
+    r.hits  = w.b.hits;
+    r.nhits = w.b.nhits;
     r.name  = d->name;
     r.w     = chartf32((p.x1 - p.x0)*w.at);
     r.h     = chartf32((p.y1 - p.y0)*w.at);

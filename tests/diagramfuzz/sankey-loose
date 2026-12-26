@@ -1,0 +1,9 @@
+%%{init: {"sankey": {"linkColor": "#69c", "showValues": false, "nodeAlignment": "right"}}}%%
+sankey %% a comment
+title Loose
+source, target, value
+Öl, Heizung, 1,200.50 TWh
+  Gas ,Heizung , 3e2 TWh %% estimated
+Gas,Strom,"45 TWh"
+Strom,Verlust &amp; Eigenbedarf<br/>der Werke,.5 TWh;
+Öl,Strom,1 TWh, %% nothing more

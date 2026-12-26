@@ -1,0 +1,24 @@
+---
+title: Where it goes
+config:
+  sankey:
+    nodeAlignment: left
+    linkColor: source
+    prefix: "$"
+    suffix: " m"
+    nodeColors:
+      Sales: "#3366cc"
+      "Cost, all": "#cc3333"
+---
+sankey-beta
+accTitle: Money
+%% source,target,value
+Sales,Revenue,184.6
+"Services, other",Revenue,97.3
+Revenue,"Cost, all",120.25
+
+Revenue,"The ""profit""",161.65
+"The ""profit""",Tax,20
+"The ""profit""","Kept
+in two lines",141.65
+Sales,Tax,0

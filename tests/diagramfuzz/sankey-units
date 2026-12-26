@@ -1,0 +1,5 @@
+%%{init: {"sankey": {"prefix": "\u20ac", "nodeColors": {"Net": "#999", "Tax": "teal"}}}}%%
+sankey-beta
+Sales,Net,"1,200 m&#178; ""a year"""
+Net,Tax,"200 m&#178; ""a year"""
+Net,Kept,1000 m&#178; "a year"

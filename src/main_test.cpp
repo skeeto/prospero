@@ -921,6 +921,7 @@ static Str istr(Arena *a, i64 v)
 #  include "highlight.cpp"
 #  include "chart.cpp"
 #  include "graph.cpp"
+#  include "sankey.cpp"
 #  include "diagram.cpp"
 #  include "math.cpp"
 #  include "doc.cpp"
@@ -945,12 +946,14 @@ static Str istr(Arena *a, i64 v)
 #  include "test/highlight_test.cpp"
 #  include "test/chart_test.cpp"
 #  include "test/graphcheck.cpp"
+#  include "test/sankeycheck.cpp"
 #  include "test/diagramcheck.cpp"
 #  include "test/graph_test.cpp"
 #  include "test/diagram_test.cpp"
 #  include "test/flow_test.cpp"
 #  include "test/boxes_test.cpp"
 #  include "test/plot_test.cpp"
+#  include "test/sankey_test.cpp"
 #  include "test/math_test.cpp"
 #  include "test/doc_test.cpp"
 #  include "test/layout_test.cpp"
@@ -1122,6 +1125,16 @@ int main()
     test_plotparse(&t);
     test_plotscene(&t);
     test_plotlimits(&t);
+    test_sankeycolumns(&t);
+    test_sankeyplaces(&t);
+    test_sankeyrules(&t);
+    test_sankeyparts(&t);
+    test_sankeyfill(&t);
+    test_sankeylimits(&t);
+    test_sankeyparse(&t);
+    test_sankeynames(&t);
+    test_sankeyscene(&t);
+    test_sankeylarge(&t);
     test_mathlookup(&t);
     test_mathparse(&t);
     test_mathreasons(&t);

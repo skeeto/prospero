@@ -2088,6 +2088,75 @@ static void test_chartscene2(Test *t)
     }
 
     {
+        // Ribbons pick by where they are at a place: here one 40 high, and one
+        // over it that is 1 high but picks as if it were 3, and a bar at the
+        // end of both
+        ChartPt   thick[] = {{10, 10}, {90, 10}};
+        ChartPt   thin[]  = {{10, 80}, {50, 40}, {60, 40}, {90, 0}};
+        ChartItem items[3] = {};
+        ChartHit  hits[3]  = {};
+        items[0].kind = items[1].kind = CI_BAND;
+        items[0].pts  = thick;
+        items[0].npts = countof(thick);
+        items[0].r1   = 40;
+        items[1].pts  = thin;
+        items[1].npts = countof(thin);
+        items[1].r1   = 1;
+        hits[0].kind = hits[1].kind = CH_BAND;
+        hits[1].item = 1;
+        hits[2] = {CH_BOX, 90, 0, 100, 50, 0, 0, 0, 0, 2, {}};
+        ChartScene s = {};
+        s.items = items;
+        s.len   = countof(items);
+        s.hits  = hits;
+        s.nhits = countof(hits);
+        s.w     = s.px1 = 200;
+        s.h     = s.py1 = 200;
+        static struct { f32 x, y, unit; Str want; } const spots[] = {
+            {30, 30, 1, "0"},  {55, 40.5f, 1, "1"}, {55, 41.9f, 1, "1"}, {55, 42.2f, 1, "0"},
+            {55, 39.1f, 1, "1"}, {55, 38.8f, 1, "0"}, {30, 60.5f, 1, "1"}, {30, 63.9f, 1, "1"},
+            {30, 64.1f, 1, "-1"}, {75, 20.5f, 1, "1"}, {75, 10.1f, 1, "0"}, {30, 52.9f, 1, "0"},
+            {30, 53.1f, 1, "-1"}, {8, 30, 1, "0"}, {6, 30, 1, "-1"}, {6, 30, 2, "0"},
+            {55, 43.4f, 2, "1"}, {55, 43.6f, 2, "0"}, {95, 30, 1, "2"}, {90, 0.5f, 1, "2"},
+        };
+        for (iz i = 0; i < countof(spots); i++) {
+            Arena one = a;
+            expect(t, concat(&one, "pick ribbon ", istr(&one, i)),
+                   istr(&one, chartpick(&s, spots[i].x, spots[i].y, spots[i].unit)), spots[i].want);
+        }
+        Buf b(&a, 64);
+        for (i32 i = 0; i <= 8; i++) {  // level, in an S, level, in another
+            printfloat(&b, chartbandy(items + 1, 10.0*i + 5), 1);
+            putbyte(&b, ' ');
+        }
+        expect(t, "ribbon's top", finish(&b), "80 78.3 67.3 52.7 41.7 40 37 20 3 ");
+
+        // Thin ones side by side, on a thick one: each where it is, and where
+        // none is, the nearer
+        ChartPt tops[][2] = {{{10, 12}, {90, 12}}, {{10, 10.8f}, {90, 10.8f}}, {{10, 10}, {90, 10}}};
+        f32     high[]    = {40, 1.2f, 0.8f};
+        for (i32 i = 0; i < countof(tops); i++) {
+            items[i] = {};
+            items[i].kind = CI_BAND;
+            items[i].pts  = tops[i];
+            items[i].npts = countof(tops[i]);
+            items[i].r1   = high[i];
+            hits[i] = {};
+            hits[i].kind = CH_BAND;
+            hits[i].item = i;
+        }
+        static struct { f32 y; Str want; } const rows[] = {
+            {6.9f, "-1"}, {8.8f, "2"}, {10.1f, "2"}, {10.7f, "2"}, {10.9f, "1"}, {11.4f, "1"},
+            {11.9f, "1"}, {12.5f, "1"}, {12.8f, "1"}, {13, "0"}, {30, "0"},
+        };
+        for (iz i = 0; i < countof(rows); i++) {
+            Arena one = a;
+            expect(t, concat(&one, "pick thin ribbon ", istr(&one, i)),
+                   istr(&one, chartpick(&s, 50, rows[i].y, 1)), rows[i].want);
+        }
+    }
+
+    {
         // The height reserved before the data loads matches the scene's
         ChartMeasure m = chartfixed();
         Str          w = {};

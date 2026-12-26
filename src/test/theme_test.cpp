@@ -270,6 +270,26 @@ static void test_theme(Test *t)
             expect(t, concat(&a, name, "diagram colors kept"), istr(&a, kept), istr(&a, fit));
             expect(t, concat(&a, name, "diagram colors to keep"), fit>400 ? Str("many") : Str("few"), "many");
         }
+        // A label on the ribbons of a Sankey diagram, up to three of them one
+        // over another, each at 45%, in the series' colors or an author's:
+        // the panel's color at 75% between, as the plate under it has on any
+        // background, leaves it readable.
+        {
+            u32 on[]  = {pal->panel, pal->toolbg, pal->userbg, pal->askbg};
+            f64 least = 21;
+            for (iz k = 0; k < countof(on)*11*11*11; k++) {
+                u32 area = on[k%countof(on)];
+                for (iz n = k/countof(on), i = 0; i < 3; n /= 11, i++) {
+                    u32 hue = n%11<10 ? pal->series[n%11] : themehue(pal, 0xff0000c8);
+                    area = thememix(area, hue, 0.45);
+                }
+                f64 r = contrast(pal->text, thememix(area, pal->panel, 0.75));
+                least = r<least ? r : least;
+            }
+            Buf b(&a, 16);
+            printfloat(&b, least, 2);
+            expect(t, concat(&a, name, "diagram labels on ribbons"), least<4.5 ? finish(&b) : Str("AA"), "AA");
+        }
         // The series apart from each other: a CIE76 difference of 15 or
         // more, where 2.3 is just noticeable, so that neighbors in a
         // legend and in a stack read as different series at a glance.

@@ -571,6 +571,12 @@ static void test_highlight(Test *t)
         {"mermaid", "%%{init: {}\nflowchart TD\nend", "flowchart", "k"},     // not closed
         {"mermaid", "%%{init: {}\nflowchart TD\nend", "%%{init: {}", "c"},
         {"mermaid", "a\ntitle x", "a", ""},      // shorter than any kind
+        {"mermaid", "sankey-beta\n%% a,b,1\n\"note, end\",end,5", "sankey-beta", "k"},
+        {"mermaid", "sankey-beta\n%% a,b,1\n\"note, end\",end,5", "%% a,b,1", "c"},
+        {"mermaid", "sankey-beta\n%% a,b,1\n\"note, end\",end,5", "\"note, end\"", "s"},
+        {"mermaid", "sankey-beta\n%% a,b,1\n\"note, end\",end,5", ",end,5", ""},
+        {"mermaid", "sankey\nclass a,note over,5", "sankey", "k"},
+        {"mermaid", "sankey\nclass a,note over,5", "class a,note over", ""},  // names
         {"mermaid", "->\ntitle x", "title", ""},
         {"mermaid", "pie\nshowData\n\"a\": 3", "showData", "k"},
         {"mermaid", "gantt\ninclusiveEndDates\ntopAxis", "inclusiveEndDates", "k"},

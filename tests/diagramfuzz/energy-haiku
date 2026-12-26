@@ -1,0 +1,15 @@
+sankey-beta
+Gas,Electricity generation,250
+Gas,Residential heating,260
+Gas,Industry,120
+Oil,Transport,380
+Oil,Industry,40
+Oil,Residential heating,20
+Wind,Electricity generation,95
+Nuclear,Electricity generation,50
+Biomass,Electricity generation,40
+Imports,Electricity generation,30
+Electricity generation,Residential,180
+Electricity generation,Industry,150
+Electricity generation,Commercial,130
+Electricity generation,Losses,205

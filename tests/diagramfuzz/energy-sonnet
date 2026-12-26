@@ -1,0 +1,30 @@
+sankey-beta
+
+North Sea oil,Oil supply,400
+Oil imports,Oil supply,550
+North Sea gas,Gas supply,370
+Gas imports,Gas supply,410
+Coal,Power stations,20
+Wind,Electricity,82
+Solar,Electricity,14
+Hydro,Electricity,5
+Nuclear,Power stations,110
+Biomass,Power stations,95
+Biomass,Heat and direct use,60
+Electricity imports,Electricity,25
+Gas supply,Power stations,230
+Gas supply,Heat and direct use,550
+Oil supply,Transport,610
+Oil supply,Heat and direct use,110
+Oil supply,Non-energy use,80
+Oil supply,Exports,150
+Power stations,Electricity,190
+Power stations,Conversion losses,265
+Electricity,Domestic,95
+Electricity,Industry,80
+Electricity,Services,90
+Electricity,Transport,10
+Electricity,Grid losses,41
+Heat and direct use,Domestic,380
+Heat and direct use,Industry,200
+Heat and direct use,Services,140

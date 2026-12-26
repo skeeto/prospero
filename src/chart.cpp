@@ -93,6 +93,9 @@ enum : i32 {
                   // font at scale times its size
     CI_POLY,      // pts, a convex polygon, clockwise on the screen,
                   // filled, or stroked when stroke > 0
+    CI_BAND,      // a ribbon r1 high all along, its top through pts from
+                  // left to right, level or in an S from one to the next
+                  // (chartbandy), filled from paint to last
 };
 enum : i32 { CA_LEFT, CA_CENTER, CA_RIGHT };
 enum : i32 { CB_TOP, CB_MIDDLE, CB_BOTTOM };
@@ -100,6 +103,7 @@ enum : i32 { CB_TOP, CB_MIDDLE, CB_BOTTOM };
 struct ChartItem {
     i32        kind;
     ChartPaint paint;
+    ChartPaint last;      // a band's at its right end
     f32        x0, y0, x1, y1;
     f32        r0, r1, a0, a1;
     f32        stroke;    // 0 for filled; under a text, 0 for none
@@ -117,10 +121,11 @@ struct ChartItem {
 };
 
 // A mark the mouse can point at, and what its tooltip says
-enum : i32 { CH_BOX, CH_POINT, CH_ARC, CH_LINE };
+enum : i32 { CH_BOX, CH_POINT, CH_ARC, CH_LINE, CH_BAND };
 struct ChartHit {
     i32  kind;
-    f32  x0, y0, x1, y1;  // CH_BOX; CH_LINE: its ends; CH_POINT: x0,y0 the point
+    f32  x0, y0, x1, y1;  // CH_BOX; CH_LINE: its ends; CH_POINT: x0,y0 the point;
+                          // CH_BAND: x0,y0 a place in the item, which it is
     f32  r0, r1, a0, a1;  // CH_ARC, center x0,y0
     i32  item;            // the item to outline, or -1
     Str  tip;             // "field: value" lines, \n between, formatted
@@ -9597,9 +9602,21 @@ static f64 chartatan2(f64 y, f64 x)
     return y<0 ? -r : r;
 }
 
-// The square of the distance from (x, y) to a hit: 0 in a box. To an arc's
-// center.
-static f64 charthitfar(ChartHit *h, f64 x, f64 y)
+// Where a band's top is at x, or at its nearer end.
+static f64 chartbandy(ChartItem *it, f64 x)
+{
+    i32 k = 1;
+    for (; k<it->npts-1 && x>it->pts[k].x; k++) {}
+    ChartPt a = it->pts[k-1];
+    ChartPt b = it->pts[k];
+    f64     t = b.x>a.x ? chartclampf((x - a.x)/((f64)b.x - a.x), 0, 1) : 1;
+    return a.y + ((f64)b.y - a.y)*t*t*(3 - 2*t);
+}
+
+// The square of the distance from (x, y) to a hit: 0 in a box or a band. To
+// a band from over or under it that is straight down or up; to an arc, it is
+// to the center.
+static f64 charthitfar(ChartScene *s, ChartHit *h, f64 x, f64 y)
 {
     f64 px = h->x0;  // the nearest place of it
     f64 py = h->y0;
@@ -9613,23 +9630,40 @@ static f64 charthitfar(ChartHit *h, f64 x, f64 y)
         f64 t   = len>0 ? chartclampf(((x - px)*dx + (y - py)*dy)/len, 0, 1) : 0;
         px += t*dx;
         py += t*dy;
+    } else if (h->kind == CH_BAND) {
+        ChartItem *it = s->items + h->item;
+        px = chartclampf(x, it->pts[0].x, it->pts[it->npts-1].x);
+        py = chartbandy(it, px);
+        py = chartclampf(y, py, py + it->r1);
     }
     return (x - px)*(x - px) + (y - py)*(y - py);
 }
 
-// The hit under (x, y): the last box or arc holding it, or line within 3
-// units, else the nearest box within 3, as one may be too thin to hold any,
-// line within 6 or point within 12. Points that near go before a box they
-// are drawn over if it is a span that goes across the plot, and no rule's.
-// -1 for none.
+// The hit under (x, y): the last box, arc or band holding it, or line within
+// 3, else the nearest box or band within 3, as one may be too thin to hold
+// any, line within 6 or point within 12. A band that is less than 3 units high
+// holds what it would if it were, but for what is nearer to another such.
+// Points that near go before a box they are drawn over if it is a span that
+// goes across the plot, and no rule's. -1 for none.
 static iz chartpick(ChartScene *s, f32 x, f32 y, f32 unit)
 {
     f64 u    = unit>0 ? unit : 1;
     iz  span = -1;
+    iz  thin = -1;  // the nearest thin band so far
+    f64 near = 9*u*u;
     for (iz i = s->nhits-1; i>=0 && span<0; i--) {
         ChartHit *h   = s->hits + i;
-        f64       far = charthitfar(h, x, y);
-        if (h->kind==CH_LINE && far<=9*u*u) {
+        f64       far = charthitfar(s, h, x, y);
+        if (h->kind == CH_BAND) {
+            f64 by = (3*u - s->items[h->item].r1)/2;
+            if (by>0 && far<=by*by && far<near-1e-6*u*u) {  // not just by rounding
+                near = far;
+                thin = i;
+            }
+            if (far == 0) {
+                return thin<0 ? i : thin;
+            }
+        } else if (h->kind==CH_LINE && far<=9*u*u) {
             return i;
         } else if (h->kind==CH_BOX && far==0) {
             f64 e      = u/2;  // a zoomed plot's sides are rounded
@@ -9653,11 +9687,14 @@ static iz chartpick(ChartScene *s, f32 x, f32 y, f32 unit)
             }
         }
     }
+    if (thin >= 0) {
+        return thin;
+    }
     f64 best = 144*u*u;
     iz  r    = span;
     for (iz i = span+1; i < s->nhits; i++) {
         ChartHit *h    = s->hits + i;
-        f64       far  = charthitfar(h, x, y);
+        f64       far  = charthitfar(s, h, x, y);
         f64       most = h->kind==CH_POINT          ? 144 :
                          h->kind==CH_ARC || span>=0 ? -1  :
                          h->kind==CH_LINE           ? 36  : 9;
@@ -9794,7 +9831,7 @@ static void printscene(Buf *b, ChartScene *s)
     }
     static Str const kinds[] = {
         "rect", "seg", "path", "fill", "arc", "circle", "square", "text",
-        "poly",
+        "poly", "band",
     };
     static Str const fonts[]  = {"small", "text", "bold", "smallbold", "slant"};
     static Str const aligns[] = {"left", "center", "right"};
@@ -9829,10 +9866,15 @@ static void printscene(Buf *b, ChartScene *s)
         case CI_PATH:
         case CI_FILL:
         case CI_POLY:
+        case CI_BAND:
             print(b, (i64)it->npts);
             for (i32 k = 0; k < it->npts; k++) {
                 putbyte(b, ' ');
                 printscenept(b, it->pts[k].x, it->pts[k].y);
+            }
+            if (it->kind == CI_BAND) {
+                print(b, " h");
+                printscenef(b, it->r1);
             }
             break;
         case CI_ARC:
@@ -9878,6 +9920,10 @@ static void printscene(Buf *b, ChartScene *s)
         }
         putbyte(b, ' ');
         printpaint(b, it->paint);
+        if (it->kind == CI_BAND) {
+            print(b, " to ");
+            printpaint(b, it->last);
+        }
         if (it->clip) {
             print(b, " clip");
         }
@@ -9895,7 +9941,8 @@ static void printscene(Buf *b, ChartScene *s)
             printscenept(b, h->x1, h->y1);
             break;
         case CH_POINT:
-            print(b, "point ");
+        case CH_BAND:
+            print(b, h->kind==CH_POINT ? Str("point ") : Str("band "));
             printscenept(b, h->x0, h->y0);
             break;
         case CH_ARC:
