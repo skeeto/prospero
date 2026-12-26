@@ -5017,6 +5017,21 @@ static SandboxProbe os_sandboxprobe(Os *os, Arena *a, Str)
     psecexit(os, finish(&b), 126);
 }
 
+// Whether a run's job has processes left once its command has ended,
+// given a moment for those ending with it, such as its console's host.
+static b32 psecleft(uz job)
+{
+    for (i32 i = 0;; i++) {
+        JobAccounting ja = {};
+        if (!QueryInformationJobObject(job, 1, &ja, sizeof(ja), 0) || !ja.active) {
+            return 0;
+        } else if (i == 20) {
+            return 1;
+        }
+        Sleep(10);
+    }
+}
+
 // `prospero --sandbox --guard G -- LINE` (sandboxargs.cpp): LINE, the
 // rest of the command line as written (cmd.exe's own /s /c "..."), in a
 // new BaseContainer for the guard, inside a job of this launcher's,
@@ -5177,6 +5192,12 @@ static SandboxProbe os_sandboxprobe(Os *os, Arena *a, Str)
     }
     i32 code = 1;
     GetExitCodeProcess(c.process, &code);
+    if (nh==1+!!stop && psecleft(job)) {
+        // They end with this process, and not later: it holds the pins,
+        // which they could else move. Unsandboxed, the engine says so.
+        os_print(os, 2, "[processes started by the command were still running "
+                        "as it ended, so they were killed]\n");
+    }
     if (code == STATUS_DLL_INIT_FAILED) {
         Buf b(&a, 256);
         print(&b, "prospero: ");

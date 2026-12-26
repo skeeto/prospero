@@ -7609,6 +7609,15 @@ def sandbox_windows(t):
         got = run(f"nc 127.0.0.1 {port} </dev/null")
         t.check("loop-ok" in got, f"loopback: {got!r}")
 
+        # What a command leaves ends with it, and the result says so,
+        # its output held or not; one that leaves nothing has no note
+        for left, noted in (("sleep 30 >/dev/null 2>&1 & echo left-ok", True),
+                            ("sleep 30 & echo left-ok", True), ("echo left-ok", False),
+                            ("sleep 0.1 & wait; echo left-ok", False), ('cmd /d /c "echo left-ok"', False)):
+            got = run(left)
+            t.check("left-ok" in got and ("so they were killed" in got) == noted,
+                    f"left by {left!r}: {got!r}")
+
         # git over ssh by Windows' own ssh, which reports the refusal,
         # where Git for Windows' would die at its start
         got = run("echo \"S=$GIT_SSH\"; git ls-remote ssh://127.0.0.1:9/x 2>&1; echo rc=$?")
@@ -7989,7 +7998,9 @@ def grandchild(t):
     end = r.all("tool.end")[0]
     t.check(end["status"] == "ok" and "started" in end["text"], f"output kept: {end}")
     t.check(end["ms"] < 3000, f"returned after the drain: {end['ms']} ms")
-    t.check("kept its output open" in end["text"], "the cut is explained")
+    t.check("kept its output open" in end["text"] or
+            "still running as it ended, so they were killed" in end["text"],  # Windows' sandbox
+            f"the cut is explained: {end['text']!r}")
     t.check(t.gone(t.pids("pid3")), "the holder is killed")
 
 
