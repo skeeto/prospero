@@ -1548,6 +1548,28 @@ static DwObj dwlocate(DwView *v, Arena *a, DwUnit *u, Str expr, DwDie type, i32 
     return r;
 }
 
+// Whether a type is an array or has one in it.
+static b32 dwhasarray(DwInfo *d, DwDie type, i32 deep = 0)
+{
+    DwDie  t = dwbare(d, type);
+    b32    r = t.tag == DW_TAG_array;
+    DwKids k = dwkids(d, &t);
+    for (DwDie e; !r && deep<8 && dwisstruct(t.tag) && d->work-->0 && (e = dwkid(d, &k)).tag;) {
+        r = (e.tag==DW_TAG_member || e.tag==DW_TAG_inherit) &&
+            dwhasarray(d, dwfollow(d, &e, DW_AT_type), deep+1);
+    }
+    return r;
+}
+
+// Whether a variable's constant, given as a number, can't be its value: it
+// has no more than 8 bytes of one. And clang gives an array that begins as
+// zeros, then is written to by index but never kept in memory, a 0 for all
+// of its life. A struct's or a union's 0 is true if no array is in it.
+static b32 dwfalse(DwView *v, DwDie type, DwVal val)
+{
+    return !val.s.data && (dwbytesof(v, type)>8 || (!val.u && dwhasarray(v->d, type)));
+}
+
 // A variable or a parameter, by its entry.
 static DwObj dwvariable(DwView *v, Arena *a, DwDie e)
 {
@@ -1570,7 +1592,9 @@ static DwObj dwvariable(DwView *v, Arena *a, DwDie e)
         }
         e = dwref(d, e.u, t[3].form ? t[3] : t[4]);
     }
-    if (val.form) {
+    if (val.form && dwfalse(v, type, val)) {
+        return dwnone(type, dwgone);
+    } else if (val.form) {
         DwObj r = {type};
         r.bytes = val.s;
         if (!r.bytes.data && fits(a, 16)) {

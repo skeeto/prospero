@@ -1,0 +1,8 @@
+{
+  "name": "zeroed",
+  "version": "1",
+  "description": "A plugin for the tests of Prospero's debugger, with variables that begin as zeros.",
+  "tools": [
+    {"name": "zeroed", "readonly": true, "description": "Calls each function."}
+  ]
+}

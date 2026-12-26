@@ -37,6 +37,12 @@ static u8 vr_returnso[] = {
 static u8 vr_returnsource[] = {
     #embed "../../tests/plugins/returns.c"
 };
+static u8 vr_zeroedo[] = {
+    #embed "../../tests/plugins/zeroedo.wasm"
+};
+static u8 vr_zeroedsource[] = {
+    #embed "../../tests/plugins/zeroed.c"
+};
 static u8 vr_classes[] = {
     #embed "../../tests/plugins/classes.wasm"
 };
@@ -1534,6 +1540,30 @@ static void testvarreturns(Test *t, Arena *a)
     }
 }
 
+// Variables that begin as zeros and are then filled in: that constant isn't
+// their value, but a union's is, and that of a struct without an array.
+static void testvarzeroed(Test *t, Arena *a)
+{
+    static struct { Str mark; i32 nth; Str path; Str want; } all[] = {
+        {"squares", 3, "all",  "all: int[8] <optimized away>\n"},
+        {"pair",    1, "both", "both: int[2] <optimized away>\n"},
+        {"two",     1, "t",    "t: Two <optimized away>\n"},
+        {"one",     1, "o",    "+ o: One = {i=0}\n"},
+        {"word",    1, "w",    "+ w: Word = {i=1069547520, f=1.5}\n"},
+    };
+    for (iz i = 0; i < countof(all); i++) {
+        Arena  x = *a;
+        DbRig *r = vrcall(dbrig(&x, {vr_zeroedo, countof(vr_zeroedo)}),
+                          {vr_zeroedsource, countof(vr_zeroedsource)},
+                          "/prospero/tests/plugins/zeroed.c", "zeroed");
+        Str    is = concat(&x, "zeroedo.", all[i].path);
+        if (expect(t, is, vrgo(r, all[i].mark, all[i].nth) ? "1" : "0", "1")) {
+            expect(t, is, vrlist(r, 0, "", all[i].path), all[i].want);
+        }
+        plugfree(r->p);
+    }
+}
+
 static void test_dwarfvars(Test *t)
 {
     static struct {
@@ -1566,6 +1596,7 @@ static void test_dwarfvars(Test *t)
     testvarinlines(t, &a, "inlines",  {vr_inlines,  countof(vr_inlines)},  0);
     testvarinlines(t, &a, "inlineso", {vr_inlineso, countof(vr_inlineso)}, 1);
     testvarreturns(t, &a);
+    testvarzeroed(t, &a);
     testvarclasses(t, &a, "classes", {vr_classes, countof(vr_classes)});
     a = t->perm;
     static struct {
