@@ -1364,7 +1364,6 @@ static void termhold(Gui *g, TermTab *tt, b32 on)
     tt->heldoff  = ariel_view(tt->t).offset;
     tt->heldat   = os_ticks(g->os);
     tt->holding  = 1;
-    schedat(&g->sched, tt->heldat + TERMTAB_SYNC, DUE_APP);  // drawn live then
 }
 
 // Whether tt draws its held screen now: its update under way, its time
@@ -1620,6 +1619,11 @@ static void termcells(Gui *g, TermTab *tt, TermMetrics *m, ImVec2 o, b32 focused
     ariel_Modes modes = ariel_modes(tt->t);
     i32         cols  = modes.cols;
     b32         held  = termheld(g, tt, modes);
+    if (held) {
+        // Drawn live then, though nothing more comes. Each frame asks
+        // again, as a frame begins with no deadline.
+        schedat(&g->sched, tt->heldat + TERMTAB_SYNC, DUE_APP);
+    }
     ariel_Cell *cells = alloc<ariel_Cell>(&a, cols);
     f32         cw = m->cw, ch = m->ch;
     f32         top = termsnap((ch - m->size)/2, m->density);  // the glyphs' in a cell

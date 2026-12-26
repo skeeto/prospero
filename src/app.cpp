@@ -25454,10 +25454,13 @@ static DriveOp termops[] = {
     // began, so a redraw (brew's progress bars) shows whole, until it
     // ends (not checked through ConPTY, which need not pass it on)
     {OP_TEXT, 0, 0, 0, 100, "printf 'pre%d\\033[?2026hpost%d' 6 7; sleep 3; printf '\\033[?2026l\\n'"},
-    TERMKEY(GKEY_ENTER, 100),
+    TERMKEY(GKEY_ENTER, 0),
     {OP_WAIT, W_TERM, 0, 0, 5000, "pre6post7"},
     {OP_CHECK, CHK_TERMHELD, 0, 0, 0, "pre6"},
-    {OP_CHECK, CHK_TERMHELD, 1, 0, 0, "post7"},
+    // Nothing more comes for a while, nor from here: the frame that draws
+    // it live, its time up, is one the terminal asked for, else the
+    // probe finds a stale one
+    {OP_CHECK, CHK_TERMHELD, 1, 0, 600, "post7"},
     {OP_WAIT, W_TERM, 0, 0, 5000, "pre6post7\ntty$"},
 #endif
 #if !defined(__APPLE__)
