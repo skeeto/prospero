@@ -4,6 +4,49 @@ Each release of Prospero, newest first, with the date it was tagged.
 Numbers such as #147 are issues on GitHub. The version running is in
 Help → About Prospero.
 
+## 0.27.0 (2026-12-25)
+
+- The sandbox is on by default: the agent's commands run in the
+  system's own (Seatbelt on macOS, bubblewrap or Landlock on Linux,
+  BaseContainer on recent Windows 11), or as before where there is none.
+  [sandbox] mode = off turns it off, and sandbox = no in a [shell NAME]
+  makes a shell outside it for you to switch a session to.
+- In the sandbox, build tools' caches are the repository's own, so its
+  first builds start with empty ones, and Cargo and Gradle don't see
+  your settings and credentials in their home folders.
+- [sandbox] network limits what commands reach: full, external (all but
+  this computer), localhost (this computer alone) or none. A shell may
+  have its own, and the Permissions pane sets a session's sandbox and
+  network.
+- Mermaid blocks draw as diagrams: flowcharts, sequence, state, class
+  and ER diagrams, pies, Gantt charts and mindmaps. A click opens one
+  larger.
+- TeX math in messages and Markdown files draws as formulas, in KaTeX's
+  fonts.
+- Plugins can be debugged by their source: build one with debug info,
+  click Debug in the Plugins pane, and set breakpoints beside its lines
+  in Files. View → Debug steps a stopped call, shows its stack,
+  variables, globals and watches, and runs a call without an agent.
+- Plugins may offer skills, hold tools back until one is loaded, ask for
+  a compaction or write its summary, and be built for wasm64 or Wasm GC.
+  offer = roles keeps a plugin's or a command's tools to the roles that
+  name them ([#168](https://github.com/skeeto/prospero/issues/168)).
+- Agents end their commits with an "Assisted-by: Prospero:MODEL"
+  trailer. [tools] assisted_by = false stops asking them to.
+- Agents read other sessions you mention with read_session, and the
+  transcript's menu has Quote in reply, Reference in reply and Copy ID
+  ([#161](https://github.com/skeeto/prospero/issues/161), [#164](https://github.com/skeeto/prospero/issues/164)).
+- Roles of kind = chat talk as in a messaging app: whole messages under
+  the role's name, and dots while one is written.
+- Remotes without an endpoint of their own use the MCP servers of the
+  computer relaying for them, unless a server says remote = no ([#160](https://github.com/skeeto/prospero/issues/160)).
+- Rust, TypeScript, C#, Kotlin, Swift, PowerShell, CSS and Dockerfiles
+  are highlighted.
+- Smaller: Markdown shows up to 2 MiB ([#162](https://github.com/skeeto/prospero/issues/162)), a skill goes with the
+  draft's attachments ([#163](https://github.com/skeeto/prospero/issues/163)), the session's info lists its plugins' tools
+  ([#167](https://github.com/skeeto/prospero/issues/167)), no todo reminder while a subagent works ([#170](https://github.com/skeeto/prospero/issues/170)), waiting
+  notices outlive a restart, and job_timeout_max may be above two hours.
+
 ## 0.26.0 (2026-12-18)
 
 - Plugins: WebAssembly modules that Prospero's engine runs in a
