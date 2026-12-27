@@ -286,7 +286,8 @@ subagent's container with no network gets none.
 It also runs your plugins here ([Plugins](help:config#plugins)), each
 that is on and doesn't say `remote = no`: its module is copied there,
 checked by its hash, and its calls are judged there, a subagent's in a
-container too, and its tools offered. Until the module is there, the
+container too, and its tools offered. One that works by itself does so
+there as well, for the sessions there. Until the module is there, the
 calls it judges wait for it. A plugin's requests go through this
 computer, which puts in its secrets, so they never leave this machine;
 in a container with no network, they are refused. A plugin of the same

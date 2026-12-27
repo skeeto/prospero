@@ -320,7 +320,9 @@ name, ignoring case, and none of a name its own file's sections have: of
 the clients connected, the first to offer it, else of those gone. It
 runs them as
 its own but for their grants: no folders but its own,
-`plugins/data/NAME@MACHINE`, and requests only through the client. A
+`plugins/data/NAME@MACHINE`, and requests only through the client. One
+with work of its own (`prospero_service`) does that on every engine that
+runs it, for the sessions there. A
 module not kept in its `plugins/delivered/SHA.wasm` it fetches with
 `plugin/NAME/SHA` (GET, no endpoint) from that client, at most 8 MiB,
 retried once if lost and within two minutes, and keeps it once its

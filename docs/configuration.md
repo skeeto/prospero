@@ -1366,9 +1366,9 @@ pause is over that it asked for. When a call fails, the next comes a
 second later, then ever less often, up to 5 minutes apart. As nobody
 watches, a call has 60 times the plugin's `fuel` in all, and may make
 100 requests. Such work goes on only while Prospero runs, and doesn't
-keep it running: a remote's engine that is idle ends all the same. Of
-the Prosperos that share a state directory one does it, and `prospero
-run` never does.
+keep it running: a remote's engine that is idle ends all the same
+(`[host] idle_exit`). Of the Prosperos that share a state directory one
+does it, and `prospero run` never does.
 
 A plugin that watches, or works by itself, may leave an agent a notice,
 which the agent reads at its next request, as it reads a job's end. The

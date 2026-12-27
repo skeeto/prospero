@@ -73,13 +73,13 @@ grants, each granted ahead or taken back for the session and its
 subagents, which the agent is told of. It also turns the session's sandbox
 on or off and limits its commands' network, over the configuration; a role
 may begin its sessions with either chosen (`[role NAME] sandbox`, `network`).
-View → Plugins shows the Plugins pane: the plugins that judge the agent's
-tool calls ([configuration](configuration.md), "Plugins"), each with its
-state and what is wrong, and the picked one's log. Its Debug button, or
-the one that the Files pane has over a plugin's source, debugs a plugin:
-breakpoints are set beside the source's lines in Files, which shows
-where a call has stopped, and View → Debug steps it, shows its stack and
-its variables, and runs a call with arguments of your own
+View → Plugins shows the Plugins pane: your plugins
+([configuration](configuration.md), "Plugins"), each with its state and
+what is wrong, and what the picked one does, with its log. Its Debug
+button, or the one that the Files pane has over a plugin's source,
+debugs a plugin: breakpoints are set beside the source's lines in Files,
+which shows where a call has stopped, and View → Debug steps it, shows
+its stack and its variables, and runs a call with arguments of your own
 ([plugins](../plugins/README.md), "Debugging a plugin").
 Session → Open file... (Ctrl+O, Cmd+O) shows a file on the session's host
 (this computer, or another whose engine reads it for the window) in the
