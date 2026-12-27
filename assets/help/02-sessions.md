@@ -270,7 +270,8 @@ agent (<kbd>Tab</kbd> completes the name):
 - `/background` moves the running command or subagents to the
   background, as <kbd>Ctrl+B</kbd> does;
 - `/pause` pauses the agent, as Pause does, and `/continue` resumes it,
-  or goes on after a turn cut short, as Continue does;
+  or goes on after a turn cut short, as Continue does, or, with none to
+  go on with (you have rewound it, say), sends what Stop left queued;
 - `/NAME [args]` uses the skill NAME (see
   [Instructions and skills](help:instructions)).
 

@@ -896,6 +896,66 @@ def queue_clients(t):
 
 
 @scenario
+def queue_opened(t):
+    """A prompt that a Stop left in the queue, in no log: a client that
+    opens the idle session is told of it, and so is one that has it open
+    again after it closed it."""
+    a = Client(t)
+    sa = a.attach()
+    a.call("hello")
+    sid = a.call("new", cwd=t.work, prompt="go", model=t.model("stop_queue"), attended=1)["sid"]
+    sa.wait(lambda r: r.get("ev") == "delta", what="a delta")
+    t.check(a.call("prompt", sid=sid, text="later").get("ok") == 1, "queued")
+    t.check(a.call("cancel", sid=sid).get("ok") == 1, "stopped")
+    sa.wait(lambda r: r.get("ev") == "turn.end" and r.get("sid") == sid, what="turn.end")
+    b = Client(t)
+    sb = b.attach(reconnect=True)
+    b.call("hello")
+
+    def opens(c):
+        n = len(c.stream.records)
+        t.check(c.call("open", sid=sid, attended=1, **{"from": 0}).get("ok") == 1, "opened")
+        deadline = time.monotonic() + 5
+        while True:
+            q = [r for r in c.stream.records[n:] if r.get("ev") == "queue"]
+            if q and [i["text"] for i in q[-1]["items"]] == ["later"]:
+                return
+            t.check(time.monotonic() < deadline, f"its queue: {q}")
+            time.sleep(0.05)
+
+    opens(b)
+    t.check(a.call("close", sid=sid).get("ok") == 1, "closed")
+    opens(a)
+    for s in (sa, sb):
+        s.disconnect()
+
+
+@scenario
+def queue_restarted(t):
+    """A prompt queued as its host ends goes with that, as it is in no
+    log: the client, back at the next host where it was, is told that
+    nothing waits there."""
+    a = Client(t)
+    sa = a.attach()
+    a.call("hello")
+    sid = a.call("new", cwd=t.work, prompt="go", model=t.model("stop_queue"), attended=1)["sid"]
+    sa.wait(lambda r: r.get("ev") == "delta", what="a delta")
+    t.check(a.call("prompt", sid=sid, text="later").get("ok") == 1, "queued")
+    sa.wait(lambda r: r.get("ev") == "queue" and r.get("items"), what="the queue")
+    a.call("quit")
+    sa.close()
+    last = max(r["seq"] for r in a.all() if r.get("sid") == sid and r.get("seq"))
+    b = Client(t)
+    sb = b.attach()
+    b.call("hello")
+    r = b.call("open", sid=sid, attended=1, **{"from": last})
+    t.check(r.get("ok") == 1, f"opened again: {r}")
+    q = sb.wait(lambda r: r.get("ev") == "queue" and r.get("sid") == sid, 5, "the queue there")
+    t.check(q["items"] == [], f"the queue there: {q}")
+    sb.disconnect()
+
+
+@scenario
 def backlog(t):
     """A host that keeps little for each client (a test hook), its client
     away while an answer larger than that comes: the answer comes from

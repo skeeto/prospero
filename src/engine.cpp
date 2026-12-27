@@ -26536,6 +26536,21 @@ static void turnended(Session *s, Str why)
     s->stopped |= why=="cancel" && !s->pcall.len && !s->rparent.len;
 }
 
+// The first prompt that waits in the queue starts a turn. It goes out
+// ahead of the queue without it, so that a frontend never shows it in
+// neither. The user's own message, so it ends a pause, as a prompt does
+// while idle.
+static void startqueued(Session *s, Arena scratch)
+{
+    Queued q = s->queued[0];
+    s->queued.data++;
+    s->queued.len--;
+    s->queued.cap--;
+    setpause(s, scratch, 0);
+    startturn(s, scratch, q.text, "queue", q.images, q.files, q.sessions, q.skill, q.at);
+    sendqueue(s, scratch);
+}
+
 static void endturn(Session *s, Arena scratch, Str why, Str err)
 {
     if (why=="cancel" && s->paused) {
@@ -26569,6 +26584,7 @@ static void endturn(Session *s, Arena scratch, Str why, Str err)
     // more, or started a turn, since (stopped)
     s->stopped &= !s->steers.len;
     b32 input  = s->steers.len || (s->queued.len && !s->stopped);
+    b32 next   = input && why!="cancel" && !s->e->quitting;
     i32 mhop   = !input && why!="cancel" ? msgwake(s) : 0;
     b32 twake  = !input && why!="cancel" && taskwake(s);
     b32 resume = mhop || twake || (!input && why!="cancel" && jobwake(s));
@@ -26584,8 +26600,8 @@ static void endturn(Session *s, Arena scratch, Str why, Str err)
         if (err.len) {
             putstrkey(&w.json, "err", err);
         }
-        if (resume) {
-            putintkey(&w.json, "resume", 1);
+        if (resume || next) {
+            putintkey(&w.json, "resume", 1);  // another turn follows at once
         }
         i32 owed = kidsowed(s);
         if (owed) {
@@ -26606,28 +26622,14 @@ static void endturn(Session *s, Arena scratch, Str why, Str err)
         s->queued = push(&s->perm, s->queued, s->steers[i]);
     }
     s->steers = {};
-    Queued next = {};
-    if (s->queued.len && !s->e->quitting && why!="cancel" && !s->stopped) {
-        next = s->queued[0];
-        s->queued.data++;
-        s->queued.len--;
-        s->queued.cap--;
-        changed = 1;
-    }
-    if (changed && !next.text.data) {
+    if (changed && !next) {
         sendqueue(s, scratch);
     }
     if (s->paused && s->intask && why=="done") {
         setpause(s, scratch, 0);  // a subagent's ends with its task
     }
-    if (next.text.data) {
-        // Its message goes out ahead of the queue without it, so that a
-        // frontend never shows it in neither. The user's own message, so
-        // it ends a pause, as a prompt does while idle.
-        setpause(s, scratch, 0);
-        startturn(s, scratch, next.text, "queue", next.images, next.files, next.sessions,
-                  next.skill, next.at);
-        sendqueue(s, scratch);
+    if (next) {
+        startqueued(s, scratch);
     } else if (mhop) {
         s->hop = mhop;
         beginturn(s, scratch, "message");
@@ -26772,13 +26774,16 @@ static void cancelturn(Session *s, Arena scratch)
 
 // Pause and continue
 
-// The pause as the log keeps it, which a restart keeps (logopen).
+// The pause as the log keeps it, which a restart keeps (logopen). With its
+// end no earlier Stop holds the queue back any more: the user went on, or
+// stopped the turn, which holds it anew (turnended).
 static void setpause(Session *s, Arena scratch, b32 on)
 {
     if (s->paused == on) {
         return;
     }
-    s->paused = on;
+    s->paused  = on;
+    s->stopped = on ? s->stopped : 0;
     Buf   b(&scratch, 128);
     EvOut w = sbegin(s, &b, EV_PAUSE);
     putintkey(&w.json, "on", on);
@@ -32706,7 +32711,8 @@ static Session *loadsession(Engine *e, Arena scratch, Str sid, Str model,
             s->outside = outsideafter(s->outside, r.ev, j, s->psid);
             break;
         case EV_PAUSE:
-            s->paused = jsonint(jsonget(j, "on"), 0) != 0;
+            s->paused  = jsonint(jsonget(j, "on"), 0) != 0;
+            s->stopped = s->paused ? s->stopped : 0;  // as setpause
             break;
         case EV_TURN:
             s->turn = jsonint(jsonget(j, "n"), s->turn);
@@ -33111,9 +33117,7 @@ static void cmdopen(Engine *e, Arena scratch, i64 id, Json *j)
         }
     }
     live(s);  // the state of a session that was open already
-    if (busy(s) || s->steers.len || s->queued.len) {
-        sendqueue(s, scratch);  // what waits in it: kept by a Stop, too
-    }
+    sendqueue(s, scratch);  // what waits in it: kept by a Stop, too
 }
 
 // unqueue {sid, item}: withdraw a queued message (queue's id) not yet
@@ -33660,12 +33664,44 @@ static Slice<Notice> cutnotices(Arena *a, Arena scratch, Slice<Str> lines,
     return r;
 }
 
+static Queued queuedcopy(Arena *a, Queued q)
+{
+    Queued r   = {};
+    r.id       = q.id;
+    r.at       = q.at;
+    r.text     = clone(a, q.text);
+    r.skill    = clone(a, q.skill);
+    for (iz i = 0; i < q.images.len; i++) {
+        MsgImage m = q.images[i];
+        m.name     = clone(a, m.name);
+        m.mime     = clone(a, m.mime);
+        m.label    = clone(a, m.label);
+        m.b64      = {};
+        m.alt      = {};
+        r.images   = push(a, r.images, m);
+    }
+    for (iz i = 0; i < q.files.len; i++) {
+        MsgFile f = q.files[i];
+        f.name    = clone(a, f.name);
+        r.files   = push(a, r.files, f);
+    }
+    for (iz i = 0; i < q.sessions.len; i++) {
+        MsgSess m  = {};
+        m.sid      = clone(a, q.sessions[i].sid);
+        m.title    = clone(a, q.sessions[i].title);
+        r.sessions = push(a, r.sessions, m);
+    }
+    return r;
+}
+
 // Build an idle session again from its log, whose meaning a rewind of
 // its conversation changed (cut, uncut), so that it is as a revival, or
 // a restart, would make it: parked, then revived at once. What it was
 // to tell the agent next, which no log has yet, goes along, but for
 // its mode, shell and permissions, which a revival tells anew if need
-// be. Ahead of them, as queued before them, go those a cut gives back
+// be, and so does what a Stop left in the queue, to wait as before, also
+// if the cut took the stopped turn's end. Ahead of the notices, as
+// queued before them, go those a cut gives back
 // (cutnotices); an uncut of cut untold drops those that cut gave back,
 // which the turns it restores have told. Null if it cannot be read
 // again, which leaves it parked.
@@ -33684,10 +33720,23 @@ static Session *reload(Engine *e, Arena scratch, Session *s,
         }
     }
     s->notices = {};  // kept here, in order: park carries none (Parked)
-    Str sid = clone(&scratch, s->sid);
+    Slice<Queued> queued = {};
+    for (iz i = 0; i < s->queued.len; i++) {
+        queued = push(&scratch, queued, queuedcopy(&scratch, s->queued[i]));
+    }
+    i64 queueid = s->queueid;
+    b32 stopped = s->stopped && queued.len;
+    Str sid     = clone(&scratch, s->sid);
     park(e, s);
     i64 first = 0;
     s = revive(e, scratch, sid, {}, {}, &first);
+    if (s) {
+        s->queueid  = queueid;
+        s->stopped |= stopped;
+    }
+    for (iz i = 0; s && i<queued.len; i++) {
+        s->queued = push(&s->perm, s->queued, queuedcopy(&s->perm, queued[i]));
+    }
     // Jobs' ends that the log doesn't have told (replayjobs) are among
     // those kept already
     iz n = 0;
@@ -35903,7 +35952,9 @@ static void cmdcompact(Engine *e, Session *s, Arena scratch, i64 id, Json *j)
         return;
     }
     reply(e, scratch, id, 1, {}, s->sid);
-    s->stopped     = 0;  // a turn of the user's
+    // A turn of the user's, so what a Stop left in the queue goes after
+    // it. With nothing there they said nothing new, and a Stop holds on
+    s->stopped    &= !s->queued.len;
     s->compactnext = 1;
     s->cpfocus     = clone(&s->perm, focus);
     beginturn(s, scratch, "compact");
@@ -39035,12 +39086,17 @@ static void command(Engine *e, Arena scratch, Str line)
         } else if (busy(s)) {
             reply(e, scratch, id, 1, {}, sid);
             resumenow(s, scratch);
+        } else if (s->queued.len && !s->endcut) {
+            // Nothing to go on from, as the latest turn ended on its own,
+            // or the one stopped was rewound: what that Stop left in the
+            // queue goes
+            reply(e, scratch, id, 1, {}, sid);
+            startqueued(s, scratch);
         } else if (!s->history.len) {
             reply(e, scratch, id, 0, "nothing to continue: the session "
                   "has no messages yet", sid);
         } else if (s->paused && !s->endcut) {
-            // Paused as its turn ended on its own: nothing to go on
-            // from, so the pause just ends
+            // Paused as its turn ended on its own: the pause just ends
             reply(e, scratch, id, 1, {}, sid);
             setpause(s, scratch, 0);
         } else {

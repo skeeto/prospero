@@ -10037,6 +10037,8 @@ static void drawprompt(Gui *g)
         whytip(pwhy.len ? pwhy :
                v->busy || v->contmsg ?
                Str("Resume: the agent goes on from where it paused (/continue)") :
+               v->queue.len ?
+               Str("Resume: end the pause, and send what is queued (/continue)") :
                Str("Resume: end the pause. The turn ended on its own, so nothing "
                    "starts until a message, job or subagent starts it (/continue)"));
     } else {

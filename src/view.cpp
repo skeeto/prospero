@@ -854,8 +854,10 @@ struct View {
     i64             endts;
     i32             endwhy;      // END_*
     Str             enderr;
-    b32             endresume;   // the next turn began by itself
+    b32             endresume;   // another turn follows at once
     b32             endcompact;  // a compaction's turn (compact) ended
+    b32             stopped;     // the user stopped it, and has started no
+                                 // turn since: its queue waits for that
     b32             paused;      // the user paused it (pause records)
     u32             permrev;     // counts its grant, revoke and deny
                                  // records, and prefix records (MCP
@@ -3510,6 +3512,7 @@ static b32 viewrecord(View *v, Arena scratch, EvRec *r)
         // A skill the user invoked shows as typed, /name and what
         // followed it, and the instructions it sent fold below
         dropprov(v);
+        v->stopped = 0;
         Str via   = jsonstr(jsonget(j, "via"));
         Str text  = jsonstr(jsonget(j, "text"));
         Str skill = jsonstr(jsonget(j, "skill"));
@@ -3627,6 +3630,7 @@ static b32 viewrecord(View *v, Arena scratch, EvRec *r)
         // The message that began it: a prompt just before, or, for a
         // turn the session began by itself, a note saying why
         Str via = jsonstr(jsonget(j, "via"));
+        v->stopped = via=="continue" ? 0 : v->stopped;
         if (via == "job") {
             i32 i = addmsg(v, VIEW_NOTE, "A background job ended, so the "
                            "agent went on without a prompt.");
@@ -4085,7 +4089,8 @@ static b32 viewrecord(View *v, Arena scratch, EvRec *r)
     } return 1;
 
     case EV_PAUSE:
-        v->paused = jsonint(jsonget(j, "on"), 0) != 0;
+        v->paused  = jsonint(jsonget(j, "on"), 0) != 0;
+        v->stopped = v->paused ? v->stopped : 0;  // but a Stop's turn.end follows
         return 1;
 
     case EV_NUDGE: {
@@ -4621,6 +4626,7 @@ static b32 viewrecord(View *v, Arena scratch, EvRec *r)
                         why=="error"  ? END_ERROR  :
                         why=="budget" ? END_BUDGET : END_OTHER;
         v->enderr     = clone(&v->aux, err);
+        v->stopped   |= why == "cancel";
         v->endresume  = jsonflag(jsonget(j, "resume"), 0);
         v->endcompact = v->turncompact;
         v->turncompact = 0;

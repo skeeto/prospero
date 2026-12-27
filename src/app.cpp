@@ -5969,7 +5969,7 @@ static void guicancel(Gui *g, GuiSession *s)
 
 // Why the session cannot be paused (pause) or continued now, else null:
 // Pause while its turn runs and is not paused; continue to end a pause,
-// or after a turn cut short, while idle.
+// or, while idle, after a turn cut short, or for what waits in the queue.
 static Str pausewhy(Gui *g, GuiSession *s, b32 cont)
 {
     (void)g;
@@ -5986,7 +5986,7 @@ static Str pausewhy(Gui *g, GuiSession *s, b32 cont)
         return "Paused already";
     } else if (cont && v->busy && !v->paused) {
         return "The turn runs: it is not paused";
-    } else if (cont && !v->busy && !v->paused && !v->contmsg) {
+    } else if (cont && !v->busy && !v->paused && !v->contmsg && !v->queue.len) {
         return "Nothing to continue: the last turn was not cut short";
     }
     return {};
@@ -11095,9 +11095,10 @@ static void resync(Gui *g, GuiSession *s)
     v->loose = loose;
     v->lost  = 0;
     regiondecommit(g->replayr, 0);  // as large as the log was (#124)
-    if (!v->busy) {
+    if (!v->busy && !v->stopped) {
         // A queue record, which no log keeps, may have been lost: an
-        // idle session's engine waits with nothing queued
+        // idle session's engine waits with nothing queued, but for what a
+        // Stop left there
         v->queue = {};
     }
     g->resyncs++;

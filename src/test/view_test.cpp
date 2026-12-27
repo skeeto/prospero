@@ -787,6 +787,33 @@ static void test_view(Test *t)
         apply(v, a, R"({"sid":"s","seq":21,"ts":2600,"ev":"turn.end","turn":7,"why":"done","resume":true})");
         expect(t, "toast.resume", istr(&a, v->endcompact*10 + v->endresume), "1");
 
+        // What a Stop left in the queue waits for the user's next
+        // message, or Continue, not for a turn that begins by itself
+        apply(v, a, R"({"sid":"s","seq":22,"ts":2700,"ev":"turn","n":8})");
+        apply(v, a, R"({"sid":"s","seq":23,"ts":2800,"ev":"turn.end","turn":8,"why":"cancel"})");
+        i64 stopped = v->stopped;
+        apply(v, a, R"({"sid":"s","seq":24,"ts":2900,"ev":"turn","n":9,"via":"message"})");
+        apply(v, a, R"({"sid":"s","seq":25,"ts":3000,"ev":"turn.end","turn":9,"why":"done"})");
+        stopped = stopped*10 + v->stopped;
+        apply(v, a, R"({"sid":"s","seq":26,"ts":3100,"ev":"user","text":"more","via":"prompt"})");
+        stopped = stopped*10 + v->stopped;
+        apply(v, a, R"({"sid":"s","seq":27,"ts":3200,"ev":"turn","n":10})");
+        apply(v, a, R"({"sid":"s","seq":28,"ts":3300,"ev":"turn.end","turn":10,"why":"cancel"})");
+        stopped = stopped*10 + v->stopped;
+        apply(v, a, R"({"sid":"s","seq":29,"ts":3400,"ev":"turn","n":11,"via":"continue"})");
+        stopped = stopped*10 + v->stopped;
+        expect(t, "view.stopped", istr(&a, stopped), "11010");
+
+        // Nor longer than a pause in one that begins by itself
+        apply(v, a, R"({"sid":"s","seq":30,"ts":3500,"ev":"turn.end","turn":11,"why":"cancel"})");
+        apply(v, a, R"({"sid":"s","seq":31,"ts":3600,"ev":"turn","n":12,"via":"job"})");
+        apply(v, a, R"({"sid":"s","seq":32,"ts":3700,"ev":"pause","on":1})");
+        stopped = v->stopped;
+        apply(v, a, R"({"sid":"s","seq":33,"ts":3800,"ev":"pause","on":0})");
+        stopped = stopped*10 + v->stopped;
+        apply(v, a, R"({"sid":"s","seq":34,"ts":3900,"ev":"turn.end","turn":12,"why":"done"})");
+        expect(t, "view.stopped, paused", istr(&a, stopped*10 + v->stopped), "100");
+
         ViewTool plan = {};
         plan.kind = "plan";
         expect(t, "toast.plan", toastaskbody(&a, &plan, {}, 1, 0),

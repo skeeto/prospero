@@ -1924,6 +1924,35 @@ def sc_stop_queue(model, n, req):
         yield from answer(model, f"Answer number {n}.")
 
 
+def sc_pause_left(model, n, req):
+    # Slowly, to be stopped, then a while to a message, to be paused in
+    if n < 2:
+        yield S.head()
+        for i in range(100 if n == 0 else 10):
+            yield from text(model, f"slow{i} ")
+            yield S.sleep(0.1)
+        yield from finish(model)
+    else:
+        yield from answer(model, f"Answer number {n}.")
+
+
+def sc_pause_left_busy(model, n, req):
+    # Slowly, to be stopped, then a command for a message
+    if n == 0:
+        yield from sc_stop_queue(model, n, req)
+    elif msg_last(req) is not None:
+        yield from tool(model, n, "shell", {"command": "sleep 0.5; echo hi"})
+    else:
+        yield from answer(model, f"Answer number {n}.")
+
+
+def sc_pause_left_b(model, n, req):
+    yield from sc_msg_send(model, n, req)
+
+
+sc_pause_left_busy_b = sc_pause_left_b
+
+
 def sc_queue_b(model, n, req):
     yield from answer(model, "The other model answered.")
 
@@ -6698,6 +6727,29 @@ def sc_compact_manual(model, n, req):
         yield from real_answer(model, req, "All files read.")
 
 
+def sc_compact_stop(model, n, req):
+    # Plans, and reads the big files; slowly, to be stopped; anything else
+    # at once, with its to-do list left open
+    said, k = last_user_text(req) or "", since_user(req)
+    if said == "read them" and k == 0:
+        yield from real_tool(model, req, n, "todo_write", {
+            "todos": [{"content": "sum them", "status": "in_progress"}]})
+    elif said == "read them" and k < 9:
+        yield from real_tool(model, req, n, "read", {"path": f"f{k-1}.txt"})
+    elif said == "slowly":
+        yield S.head()
+        for i in range(100):
+            yield from text(model, f"slow{i} ")
+            yield S.sleep(0.1)
+        yield from real_finish(model, req)
+    else:
+        yield from real_answer(model, req, "Not yet.")
+
+
+def sc_compact_stop_b(model, n, req):
+    yield from sc_msg_send(model, n, req)
+
+
 def sc_compact_paused(model, n, req):
     # Eight big reads, then a slow answer, paused as it streams; then an
     # answer at once, to what is new
@@ -7313,6 +7365,7 @@ def sc_msg_send(model, n, req):
 
 
 sc_close_readonly = sc_msg_send
+sc_stop_queue_b = sc_msg_send
 
 
 def sc_msg_read(model, n, req):
@@ -9162,6 +9215,22 @@ def sc_plugin_tell_stop(model, n, req):
         yield from answer(model, "Noted.")
 
 
+sc_stop_queue_cut = sc_stop_cut_told = sc_plugin_tell_stop
+
+
+def sc_stop_pause_told(model, n, req):
+    # The same, but a message may have it write slowly too, for a while
+    said = last_user_text(req) or ""
+    if "\nslowly" in said:
+        yield S.head()
+        for _ in range(10):
+            yield from text(model, "Well, ", 1)
+            yield S.sleep(0.1)
+        yield from finish(model)
+    else:
+        yield from sc_plugin_tell_stop(model, n, req)
+
+
 def sc_plugin_tell_outside(model, n, req):
     # The calls that a prompt lists, or a notice, whoever it is from
     said = re.search(r"\[\[.*\]\]", last_user_text(req) or "")
@@ -9189,7 +9258,7 @@ def sc_plugin_outside_reply_kids(model, n, req):
 sc_plugin_outside_input = sc_plugin_outside_read = sc_plugin_tell_outside
 sc_plugin_outside_report = sc_plugin_outside_report_late = sc_plugin_tell_outside
 sc_plugin_outside_read_kid = sc_plugin_outside_reply = sc_plugin_tell_outside
-sc_plugin_outside_told = sc_plugin_tell_outside
+sc_plugin_outside_cut = sc_plugin_outside_told = sc_plugin_tell_outside
 sc_parent_cycle = sc_plugin_tell_outside
 sc_plugin_notify = sc_command_calls
 sc_plugin_notify_spent = sc_command_calls

@@ -9345,6 +9345,67 @@ def pause_queue(t):
 
 
 @scenario(bound=20)
+def pause_left(t):
+    """A prompt that a Stop left goes as the user continues a session that
+    they paused in a turn that a message began, though that has ended on
+    its own meanwhile."""
+    h = t.headless()
+    try:
+        sid, by = msgnew(t, h), msgnew(t, h, t.model2)
+        h.send("prompt", sid=sid, text="go")
+        h.wait(lambda e: e.get("ev") == "delta" and e.get("sid") == sid)
+        t.check(h.call("prompt", sid=sid, text="later").get("ok") == 1, "queued")
+        t.check(h.call("cancel", sid=sid).get("ok") == 1, "stopped")
+        turnend(h, sid, 1)
+        since = len(h.events)
+        h.send("prompt", sid=by, text=f"send to: {sid}")
+        h.wait(lambda e: e.get("ev") == "delta" and e.get("sid") == sid and
+               h.events.index(e) >= since)
+        t.check(h.call("pause", sid=sid).get("ok") == 1, "paused")
+        t.check(turnend(h, sid, 2)["why"] == "done", "it ends on its own")
+        time.sleep(0.5)
+        items = [i["text"] for i in h.all("queue", sid)[-1]["items"]]
+        t.check(items == ["later"] and len(h.all("turn", sid)) == 2, f"still queued: {items}")
+        t.check(h.call("continue", sid=sid).get("ok") == 1, "continued")
+        turnend(h, sid, 3)
+        users = [(e["text"], e.get("via")) for e in h.all("user", sid)]
+        t.check(users == [("go", "prompt"), ("later", "queue")], f"messages: {users}")
+        t.check(h.all("queue", sid)[-1]["items"] == [] and
+                h.all("pause", sid)[-1].get("on") == 0, "neither queue nor pause left")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=20)
+def pause_left_busy(t):
+    """The same if the user continues it before that turn is over: the
+    turn goes on, and then what the Stop left goes."""
+    h = t.headless()
+    try:
+        sid, by = msgnew(t, h), msgnew(t, h, t.model2)
+        h.send("prompt", sid=sid, text="go")
+        h.wait(lambda e: e.get("ev") == "delta" and e.get("sid") == sid)
+        t.check(h.call("prompt", sid=sid, text="later").get("ok") == 1, "queued")
+        t.check(h.call("cancel", sid=sid).get("ok") == 1, "stopped")
+        turnend(h, sid, 1)
+        h.send("prompt", sid=by, text=f"send to: {sid}")
+        h.wait(lambda e: e.get("ev") == "tool.start" and e.get("sid") == sid)
+        t.check(h.call("pause", sid=sid).get("ok") == 1, "paused")
+        h.wait(lambda e: e.get("ev") == "live" and e.get("sid") == sid and
+               e.get("state") == "paused")
+        t.check(h.call("continue", sid=sid).get("ok") == 1, "continued")
+        t.check(turnend(h, sid, 2).get("resume") == 1, "another follows")
+        turnend(h, sid, 3)
+        users = [(e["text"], e.get("via")) for e in h.all("user", sid)]
+        t.check(users == [("go", "prompt"), ("later", "queue")], f"messages: {users}")
+        t.check(h.all("queue", sid)[-1]["items"] == [], "nothing queued any more")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=20)
 def pause_retry(t):
     """A request that fails after a pause, with nothing shown, is not
     retried until continue."""
@@ -12520,23 +12581,30 @@ def compact_steer(t):
 @scenario(bound=20)
 def stop_queue(t):
     """Stop ends the turn and starts nothing: prompts and steers waiting
-    stay queued, withdrawable, and go after the next turn (#76)."""
+    stay queued, withdrawable, and go after the user's next turn (#76),
+    whole, also if they take the stopped turn back first, and a message
+    begins one meanwhile. A turn's end says if one of them goes next."""
     h = t.headless()
     try:
         sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        by  = msgnew(t, h, t.model2)
+        has = {"images": [attached(t, h, sid, PNG)], "sessions": [by],
+               "files": [upfile(t, h, sid, b"alpha\n", "notes.txt")["name"]]}
         h.send("prompt", sid=sid, text="go")
         h.wait(lambda e: e.get("ev") == "delta" and e.get("sid") == sid)
         sent = [("prompt", "first prompt"), ("prompt", "second prompt"),
-                ("steer", "a steer")]
-        for cmd, text in sent:
-            t.check(h.call(cmd, sid=sid, text=text).get("ok") == 1, f"{cmd} {text}")
+                ("prompt", "third prompt"), ("steer", "a steer")]
+        for (cmd, text), more in zip(sent, (has, {}, {"skill": "prospero"}, {})):
+            t.check(h.call(cmd, sid=sid, text=text, **more).get("ok") == 1, f"{cmd} {text}")
         t.check(h.call("cancel", sid=sid).get("ok") == 1, "stopped")
         end = h.wait(lambda e: e.get("ev") == "turn.end" and e.get("sid") == sid)
         t.check(end["why"] == "cancel", f"cancelled: {end}")
         time.sleep(1)
         t.check(len(h.all("turn", sid)) == 1, f"no turn begun: {h.all('turn', sid)}")
         items = h.all("queue", sid)[-1]["items"]
-        t.check([i["text"] for i in items] == ["first prompt", "second prompt", "a steer"],
+        for i in items:  # cut, a skill's text hides what was typed
+            i["text"] = "third prompt" if i["text"].startswith("<skill ") else i["text"]
+        t.check([i["text"] for i in items] == [text for _, text in sent],
                 f"still queued: {items}")
 
         # Withdrawn while idle, whole
@@ -12550,21 +12618,174 @@ def stop_queue(t):
         deadline = time.monotonic() + 5
         while len(h.all("queue", sid)) <= n and time.monotonic() < deadline:
             time.sleep(0.02)
+        left = [i["id"] for i in h.all("queue", sid)[-1]["items"]]
+        t.check(left == [ids[text] for text in ("first prompt", "third prompt", "a steer")],
+                f"on open: {left}")
+
+        # The stopped turn taken back
+        t.check(h.call("cut", sid=sid, turn=1).get("ok") == 1, "rewound")
+        r = h.call("unqueue", sid=sid, item=ids["third prompt"])
+        t.check(r.get("ok") == 1 and r.get("text") == "/prospero third prompt", f"unqueue: {r}")
+        h.send("prompt", sid=by, text=f"send to: {sid}")
+        turnend(h, sid, 2)
+        quiet(h)
         left = [i["text"] for i in h.all("queue", sid)[-1]["items"]]
-        t.check(left == ["first prompt", "a steer"], f"on open: {left}")
+        t.check(left == ["first prompt", "a steer"] and len(h.all("turn", sid)) == 2,
+                f"after a message: {left}")
 
         # A new prompt goes at once, then the queue, a turn each
         t.check(h.call("prompt", sid=sid, text="new prompt").get("ok") == 1, "prompted")
         h.wait(lambda e: e.get("ev") == "turn.end" and e.get("sid") == sid
-               and e.get("turn") == 4, timeout=10)
+               and e.get("turn") == 5, timeout=10)
         users = [(e["text"], e.get("via")) for e in h.all("user", sid)]
         t.check(users == [("go", "prompt"), ("new prompt", "prompt"),
                           ("first prompt", "queue"), ("a steer", "queue")],
                 f"messages: {users}")
         t.check(h.all("queue", sid)[-1]["items"] == [], "the queue ends empty")
+        t.check([len(lastimages(r)) for r in t.requests()] == [0, 0, 0, 1, 1], "with its image")
+        first = h.all("user", sid)[2]
+        t.check([f["name"] for f in first.get("files", [])] == has["files"] and
+                [s["sid"] for s in first.get("sessions", [])] == [by], f"and the rest: {first}")
+        ends = [e.get("resume") for e in h.all("turn.end", sid)]
+        t.check(ends == [None, None, 1, 1, None], f"whether another follows: {ends}")
+        n = len(h.all("queue", sid))
+        t.check(h.call("open", sid=sid, **{"from": 1 << 40}).get("ok") == 1, "reopened")
+        t.check(waitfor(lambda: len(h.all("queue", sid)) > n, 5) and
+                h.all("queue", sid)[-1]["items"] == [], "which an open says too")
     finally:
         rc = h.close()
     t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=20)
+def stop_cut_told(t):
+    """A Stop that left nothing in the queue is forgotten once its turn is
+    rewound: the agent, which a message then wakes, is reminded of its
+    to-do list again."""
+    h = t.headless()
+    try:
+        sid, by = msgnew(t, h), msgnew(t, h)
+        for turn, text in ((1, "plan it"), (3, "slowly")):
+            h.send("prompt", sid=sid, text=text)
+            h.wait(lambda e: e.get("ev") == "delta" and e.get("sid") == sid and
+                   e.get("turn") == turn and e.get("text") == "Well, ")
+            t.check(h.call("cancel", sid=sid).get("ok") == 1, "stopped")
+            turnend(h, sid, turn)
+            if turn == 1:
+                h.send("prompt", sid=sid, text="go on")
+                turnend(h, sid, 2)
+        r = h.call("cut", sid=sid, turn=3)
+        t.check(r.get("ok") == 1, f"rewound: {r}")
+        n = len(h.all("nudge", sid))
+        h.send("prompt", sid=by, text=plugcalls(outsidesend(sid, "news")))
+        turnend(h, sid, 4)
+        t.check(h.all("turn", sid)[-1].get("via") == "message" and
+                "todo" in [e["kind"] for e in h.all("nudge", sid)[n:]],
+                f"told, and reminded: {h.all('turn', sid)}, {h.all('nudge', sid)}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=20)
+def stop_pause_told(t):
+    """A Stop is forgotten with the end of a later pause, too, also once
+    Prospero restarted: of two turns that a message begins, the one before
+    is not reminded of the to-do list, the one after is."""
+    def told(turn, text, *cmds):
+        """The reminders in a turn that a message from another begins, with
+        commands of the user's as the agent writes."""
+        n = len(h.all("nudge", sid))
+        h.send("prompt", sid=msgnew(t, h), text=plugcalls(outsidesend(sid, text)))
+        for cmd in cmds:
+            h.wait(lambda e: e.get("ev") == "delta" and e.get("sid") == sid and
+                   e.get("turn") == turn)
+            r = h.call(cmd, sid=sid)
+            t.check(r.get("ok") == 1, f"{cmd}: {r}")
+        turnend(h, sid, turn)
+        t.check(h.all("turn", sid)[-1].get("via") == "message", "by the message")
+        return [e["kind"] for e in h.all("nudge", sid)[n:]]
+
+    h = t.headless()
+    try:
+        sid = msgnew(t, h)
+        h.send("prompt", sid=sid, text="plan it")
+        h.wait(lambda e: e.get("ev") == "delta" and e.get("sid") == sid and
+               e.get("text") == "Well, ")
+        t.check(h.call("cancel", sid=sid).get("ok") == 1, "stopped")
+        turnend(h, sid, 1)
+        got = told(2, "slowly", "pause")
+        t.check(got == [], f"stopped, and reminded: {got}")
+        t.check(h.call("continue", sid=sid).get("ok") == 1, "the pause ended")
+        quiet(h, 0.3)
+        t.check([e["on"] for e in h.all("pause", sid)] == [1, 0] and
+                len(h.all("turn", sid)) == 2, f"paused and not: {h.all('pause', sid)}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+    h = t.headless()
+    try:
+        got = told(3, "news")
+        t.check("todo" in got, f"reminded again: {got}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=20)
+def stop_queue_cut(t):
+    """Continue sends what a Stop left in the queue once the stopped turn
+    is rewound: there is nothing else to go on from, but the agent's own
+    answer, or no message at all. A prompt queued after that rewind is
+    told apart from those of before, and none goes as Prospero quits."""
+    h = t.headless()
+    try:
+        for before in (["hello", "Noted."], []):
+            sid  = msgnew(t, h)
+            turn = 1
+            if before:
+                h.send("prompt", sid=sid, text="hello")
+                turnend(h, sid, 1)
+                turn = 2
+            h.send("prompt", sid=sid, text="slowly")
+            h.wait(lambda e: e.get("ev") == "delta" and e.get("sid") == sid and
+                   "Well" in e.get("text", ""))
+            t.check(h.call("prompt", sid=sid, text="later").get("ok") == 1, "queued")
+            t.check(h.call("cancel", sid=sid).get("ok") == 1, "stopped")
+            turnend(h, sid, turn)
+            r = h.call("cut", sid=sid, turn=turn)
+            t.check(r.get("ok") == 1, f"rewound: {r}")
+            r = h.call("continue", sid=sid)
+            t.check(r.get("ok") == 1, f"continued: {r}")
+            turnend(h, sid, turn + 1)
+            quiet(h, 0.5)
+            users = [(e["text"], e.get("via")) for e in h.all("user", sid)]
+            t.check(users[-1] == ("later", "queue") and len(h.all("turn", sid)) == turn + 1 and
+                    h.all("queue", sid)[-1]["items"] == [], f"it goes: {users}")
+            asked = [m["content"] for m in t.requests()[-1]["body"]["messages"]
+                     if m["role"] != "system"]
+            t.check(asked == before + ["later"], f"after what is left: {asked}")
+
+        sid = msgnew(t, h)
+        for i, text in enumerate(("one", "two")):
+            h.send("prompt", sid=sid, text="slowly")
+            h.wait(lambda e: e.get("ev") == "delta" and e.get("sid") == sid and
+                   e.get("turn") == i+1)
+            t.check(h.call("prompt", sid=sid, text=text).get("ok") == 1, "queued")
+            if text == "one":
+                t.check(h.call("cancel", sid=sid).get("ok") == 1, "stopped")
+                turnend(h, sid, 1)
+                t.check(h.call("cut", sid=sid, turn=1).get("ok") == 1, "rewound")
+        items = h.wait(lambda e: e.get("ev") == "queue" and e.get("sid") == sid and
+                       len(e["items"]) == 2)["items"]
+        t.check([i["text"] for i in items] == ["one", "two"] and
+                items[0]["id"] != items[1]["id"], f"both queued: {items}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+    users = [e["text"] for e in logged(t, sid) if e["ev"] == "user"]
+    t.check(users == ["slowly", "slowly"], f"none sent by the quit: {users}")
 
 
 @scenario(conf=SMALL, bound=30, alone=True)
@@ -16271,6 +16492,62 @@ def parent_cycle(t):
             h.send("prompt", sid=sid, text="hi")
             turnend(h, sid, 2)
             t.check(h.call("status").get("ok") == 1, "and goes on")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(conf=BIG, bound=50, alone=True)
+def compact_stop(t):
+    """The user's compact after a Stop says nothing new to the agent: a
+    turn that a message then begins still isn't reminded of the to-do
+    list, nor once Prospero restarted. What the Stop left queued goes
+    after it, though."""
+    bigfiles(t, 8, 256)
+
+    def stop(turn, *queue):
+        since = len(h.events)
+        h.send("prompt", sid=sid, text="slowly")
+        h.wait(lambda e: e.get("ev") == "delta" and e.get("sid") == sid and
+               e.get("text") == "slow0 " and h.events.index(e) >= since)
+        for text in queue:
+            t.check(h.call("prompt", sid=sid, text=text).get("ok") == 1, "queued")
+        t.check(h.call("cancel", sid=sid).get("ok") == 1, "stopped")
+        turnend(h, sid, turn)
+        t.check(h.call("compact", sid=sid).get("ok") == 1, "compact")
+        turnend(h, sid, turn+1)
+
+    def told(turn):
+        reminded = len(h.all("nudge", sid))
+        h.send("prompt", sid=msgnew(t, h, t.model2), text=f"send to: {sid}")
+        turnend(h, sid, turn)
+        quiet(h, 0.5)
+        last = h.all("turn", sid)[-1]
+        t.check((last["n"], last.get("via")) == (turn, "message") and
+                len(h.all("nudge", sid)) == reminded, f"no reminder: {h.all('nudge', sid)}")
+
+    h = t.headless()
+    try:
+        sid = msgnew(t, h)
+        h.send("prompt", sid=sid, text="read them")
+        turnend(h, sid, 1)
+        t.check(h.all("nudge", sid) != [], "reminded in the user's turn")
+        stop(2)
+        told(4)
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+    h = t.headless()
+    try:
+        told(5)
+        t.check(h.call("open", sid=sid).get("ok") == 1, "opened")
+        h.send("prompt", sid=sid, text="read them")
+        turnend(h, sid, 6)
+        stop(7, "later")
+        turnend(h, sid, 9)
+        last = [(e["text"], e.get("via")) for e in h.all("user", sid)][-1]
+        t.check(last == ("later", "queue"), f"after it: {last}")
     finally:
         rc = h.close()
     t.check(rc == 0, f"headless exit {rc}")
@@ -33140,6 +33417,73 @@ def plugin_outside_reply_kids(t):
         t.put("two.flag", "")
         turnend(h, up, 1)
         told(up, False, "one at work that read it")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=40)
+def plugin_outside_cut(t):
+    """Once a rewind has taken back the last text from outside that an
+    agent read, what its user typed since the one before ends what holds
+    since that, though it waited in the queue as the last one came. What
+    they typed before one that stays does not, whether that came by a
+    notice or by a call."""
+    plugin(t, "x", "testserve", _memory="4")
+    send, wait = outsidesend, outsidewait
+    h = t.headless()
+    try:
+        ctl, sid, other = [msgnew(t, h) for _ in range(3)]
+        for s in (sid, other):
+            h.send("prompt", sid=s, text="hi")
+            turnend(h, s, 1)
+        t.check(servetell(t, h, ctl, 5, sid, "one") == 0, "told")
+        turnend(h, sid, 2)
+        h.send("prompt", sid=sid, text=plugcalls(wait("a.flag")))
+        h.wait(lambda e: e.get("ev") == "tool.start" and e.get("sid") == sid)
+        h.send("prompt", sid=sid, text=plugcalls(send(other)))
+        h.wait(lambda e: e.get("ev") == "queue" and e.get("sid") == sid and e["items"])
+        t.check(servetell(t, h, ctl, 4, sid, plugcalls(wait("b.flag"))) == 0, "told more")
+        t.put("a.flag", "")
+        h.wait(lambda e: e.get("ev") == "tool.start" and e.get("sid") == sid and
+               "b.flag" in json.dumps(e))
+        t.check(h.call("cancel", sid=sid).get("ok") == 1, "stopped")
+        turnend(h, sid, 3)
+        t.put("b.flag", "")  # its command is over at once, if it wasn't yet
+        quiet(h, 0.5)
+        r = h.call("cut", sid=sid, turn=3)
+        t.check(r.get("ok") == 1, f"rewound: {r}")
+        t.check(h.call("continue", sid=sid).get("ok") == 1, "continued")
+        got = outsidewent(t, h, sid, 4)
+        t.check(got == [True], f"typed since: {got}")
+
+        for i, way in enumerate(("notice", "call")):
+            s, a, b = msgnew(t, h), f"a{i}.flag", f"b{i}.flag"
+            then = [("read_session", {"session": sid}), wait(b)]
+            h.send("prompt", sid=s, sessions=[sid],
+                   text=plugcalls(wait(a), *(then if way == "call" else [])))
+            h.wait(lambda e: e.get("ev") == "tool.start" and e.get("sid") == s)
+            h.send("prompt", sid=s, text=plugcalls(send(other)))
+            h.wait(lambda e: e.get("ev") == "queue" and e.get("sid") == s and e["items"])
+            if way == "notice":
+                t.check(servetell(t, h, ctl, 4, s, plugcalls(wait(b))) == 0, "told")
+            t.put(a, "")
+            h.wait(lambda e: e.get("ev") == "tool.start" and e.get("sid") == s and
+                   b in json.dumps(e))
+            t.check(h.call("cancel", sid=s).get("ok") == 1, "stopped")
+            turnend(h, s, 1)
+            read = [e["ev"] for e in logged(t, s) if e.get("outside")]
+            t.check(read == ["notice" if way == "notice" else "tool.end"], f"read: {read}")
+            t.put(b, "")
+            t.check(servetell(t, h, ctl, 1, s, "news") == 0, "told, for a turn")
+            turnend(h, s, 2)
+            quiet(h, 0.5)
+            r = h.call("cut", sid=s, turn=2)
+            t.check(r.get("ok") == 1, f"rewound: {r}")
+            t.check(h.call("continue", sid=s).get("ok") == 1, "the first goes on")
+            got = outsidewent(t, h, s, 4)
+            t.check(got == [False] and h.all("user", s)[-1].get("via") == "queue",
+                    f"typed before the {way}: {got}")
     finally:
         rc = h.close()
     t.check(rc == 0, f"headless exit {rc}")

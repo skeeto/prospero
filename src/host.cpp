@@ -298,6 +298,7 @@ struct HostSess {
     Str       sid;
     Str       parent;   // a subagent's parent session
     b32       busy;     // its live state is other than idle
+    b32       waits;    // something waits in its queue, as a Stop leaves it
     // For a desktop notification of a session that stopped by itself
     // (HostConf.toasts), while queued (next) to be told of once idle
     EndNote   end;
@@ -1483,6 +1484,8 @@ static void hostrecord(Host *h, Arena scratch, Str line)
     }
     if (r.ev == EV_LIVE) {
         ss->busy = !(jsonstr(jsonget(r.root, "state")) == "idle");
+    } else if (r.ev == EV_QUEUE) {
+        ss->waits = jsonget(r.root, "items")->child != 0;
     } else if (r.ev==EV_SESSION && r.seq==1 && !jsonflag(jsonget(r.root, "remote"), 0)) {
         // A subagent's session: for whoever has its parent open (unless
         // that parent is on another host)
@@ -1586,15 +1589,24 @@ static void hostcatchup(Host *h, HostClient *c, HostSub *s, Arena scratch)
             }
         }
 
-        // At the end of the log: live from here on, and the state of a
-        // session at work comes again, with what streams as a snapshot
+        // At the end of the log: live from here on, and what no log has
+        // comes again: the state of a session at work, with what streams
+        // as a snapshot, and its queue. An idle one's is empty but after
+        // a Stop, whatever the client had of it from an earlier host.
         s->catchup = 0;
         if (s->newest > s->sent) {
             s->sent = s->newest;  // never logged (a full disk): let it go
         }
         HostSess *ss = upsert(&h->sess, s->sid, (Arena *)0);
-        if (ss && ss->busy) {
+        if (ss && (ss->busy || ss->waits)) {
             hostpoke(h, scratch, s->sid, -1);
+        } else {
+            Buf   b(&scratch, 256);
+            EvOut w = evbegin(&b, s->sid, 0, os_time(h->os), EV_QUEUE);
+            putkey(&w.json, "items");
+            putarray(&w.json);
+            putend(&w.json);
+            hostput(c, evend(&w), hostreserve(c));
         }
         return;
     }
