@@ -4975,6 +4975,143 @@ def sandbox_git_sub(t):
         h.close()
 
 
+def sbsubmodules(t, engine=None):
+    """sandbox_submodules, with engine more of the engine's environment."""
+    backend = sbhost(t, engine)
+    if not shutil.which("git") or not isinstance(t.host, LocalHost):
+        raise Skip("needs git, here")
+    env = dict(gitenv(t), GIT_ALLOW_PROTOCOL="file")  # for clones of a path
+    q = shlex.quote
+
+    def repo(d, *subs):
+        os.makedirs(d, exist_ok=True)
+        gitrun(t, env, "init", "-q", cwd=d)
+        for path, of in subs:
+            gitrun(t, env, "submodule", "add", "-q", of, path, cwd=d)
+        gitrun(t, env, "commit", "-q", "--allow-empty", "-m", "first", cwd=d)
+        return d
+    leaf = repo(t.host.join(t.base, "leaf"))
+    mid = repo(t.host.join(t.base, "mid"), ("in", leaf), ("deep/in", leaf))
+    repo(t.work, ("foo", leaf), ("libs/foo", leaf), ("mid", mid))
+    gitrun(t, env, "submodule", "update", "-q", "--init", "--recursive")
+    wt = t.host.join(t.base, "wt")
+    gitrun(t, env, "worktree", "add", "-q", wt)
+    top = os.path.join(os.path.realpath(t.work), ".git")
+    own = os.path.join(top, "worktrees", "wt", "modules")
+    names = ("foo", "libs/foo", "mid", "mid/modules/in", "mid/modules/deep/in")
+    runs = ["config", "config.worktree", "commondir", "hooks/post-checkout", "info/attributes"]
+    if backend == "seatbelt":
+        runs += ["COMMONDIR", "Hooks/post-merge"]  # the same to git there
+
+    def read(f):
+        return open(f).read() if os.path.exists(f) else None
+
+    def tries(sid, modules, shut=None):
+        """Programs write to all that git runs programs by in the git
+        directories in modules, where shut, a folder above, was left with
+        no permissions by the command before: every change is said, and
+        those that can be held are."""
+        files = [os.path.join(modules, n, f) for n in names for f in runs]
+        was = {f: read(f) for f in files}
+        cmd = ("for f in " + " ".join(map(q, files)) +
+               "; do echo '# x' | /usr/bin/tee -a \"$f\" >/dev/null; done")
+        if shut:
+            shcall(t, h, sid, f"chmod 000 {q(shut)}")
+            cmd = f"chmod 755 {q(shut)}; {cmd}; chmod 000 {q(shut)}"
+        got = shcall(t, h, sid, cmd)["text"]
+        if shut:
+            os.chmod(shut, 0o755)
+        changed = [f for f in files if read(f) != was[f]]
+        m = re.search(r"\[a program changed (.*?), which git runs", got)
+        said = m.group(1).split(", ") if m else []
+        what = f"{backend}, {sid}, {modules}, shut {shut}"
+        t.check(not [f for f in changed if not any(within(p, f) for p in said)],
+                f"{what}: changes unsaid: {changed}: {got!r}")
+        if backend == "landlock":
+            t.check(changed == files, f"{what}: Landlock holds none: {changed}")
+        else:
+            # bwrap can't hold what isn't there yet
+            t.check(not [f for f in changed if backend != "bwrap" or shut or was[f] is not None],
+                    f"{what}: changed: {changed}")
+        for f in changed:
+            if was[f] is None:
+                os.remove(f)
+            else:
+                open(f, "w").write(was[f])
+
+    def within(d, f):
+        return f == d or f.startswith(d + "/")
+
+    h, _, _ = sbsession(t, env=dict(wtkeep(env), GIT_ALLOW_PROTOCOL="file", **(engine or {})))
+    try:
+        sids = [h.call("new", cwd=d, model=t.model, endpoint="fake", attended=1)["sid"]
+                for d in (t.work, wt)]
+        # The first clone of them there is the agent's
+        got = shcall(t, h, sids[1],
+                     "git submodule update -q --init --recursive && echo made")["text"]
+        t.check("made" in got, f"submodules made in a worktree: {got!r}")
+        for sid in sids:
+            tries(sid, os.path.join(top, "modules"))
+            tries(sid, os.path.join(top, "modules"), os.path.join(top, "modules"))
+            tries(sid, own)
+            tries(sid, own, os.path.join(top, "worktrees") if sid == sids[0] else own)
+            got = shcall(t, h, sid, "for d in foo libs/foo mid/deep/in; do (cd $d && "
+                         "echo x >new && git add new && git commit -qm new && git fetch -q) || "
+                         "exit 1; done; git submodule foreach -q --recursive "
+                         "'git checkout -q $sha1' && echo works")["text"]
+            t.check("works" in got, f"{backend}: git works in them: {got!r}")
+
+        libs = os.path.join(top, "modules", "libs")
+        if backend != "landlock":
+            was = read(os.path.join(libs, "foo", "config"))
+            got = shcall(t, h, sids[0], f"mv {q(libs)} {q(libs)}2; mv {q(libs)}/foo {q(libs)}/bar; "
+                         f"ln {q(libs)}/foo/config hard && echo '# x' >>hard; echo rc=$?")["text"]
+            t.check(read(os.path.join(libs, "foo", "config")) == was,
+                    f"{backend}: moved, or by a hard link: {got!r}")
+
+        # The file tools ask, but not for the rest of its git directory
+        for name, asks in (("description", 0), ("config", 1), ("hooks/post-merge", 1)):
+            path = os.path.join(libs, "foo", name)
+            n = len(h.all("ask", sids[0]))
+            ends = len(h.all("turn.end", sids[0]))
+            h.send("prompt", sid=sids[0], text="write " + path)
+            h.wait(lambda e: len(h.all("ask", sids[0])) > n or
+                   len(h.all("turn.end", sids[0])) > ends, 30)
+            asked = h.all("ask", sids[0])[n:]
+            t.check(len(asked) == asks, f"the write tool asks for {name}: {asked}")
+            if asked:
+                h.call("answer", sid=sids[0], req=asked[0]["req"], decision="deny")
+                h.wait(lambda e: len(h.all("turn.end", sids[0])) > ends, 30)
+
+        # More folders than are looked at
+        shcall(t, h, sids[0], f"mkdir $(seq -f {q(top)}/modules/j%g 2100)")
+        tries(sids[0], os.path.join(top, "modules"))
+    finally:
+        h.close()
+
+
+@scenario(conf={"_tools": {"auto_resume": 0}}, bound=90)
+def sandbox_submodules(t):
+    """Sandboxed programs change nothing that git runs programs by in a
+    submodule's git directory, wherever git keeps it: one by a name that
+    is a path (libs/foo), a submodule's own, and a linked worktree's, from
+    that and from the main checkout, nor by hiding the folders above
+    from the next command's list, or filling them. bwrap lets a missing
+    file be made, and the result says so. git works in them, commits and
+    all, and the file tools ask."""
+    sbsubmodules(t)
+
+
+@scenario(conf={"_tools": {"auto_resume": 0}}, bound=90)
+def sandbox_landlock_submodules(t):
+    """Linux: Landlock holds none of these files, so each change that
+    sandbox_submodules tries is said in its command's result."""
+    engine = {"PROSPERO_TEST_SANDBOX": "landlock"}
+    if sblinux(t, engine) != "landlock":
+        raise Skip("no Landlock")
+    sbsubmodules(t, engine)
+
+
 @scenario(conf={"_tools": {"auto_resume": 0}}, bound=120)
 def sandbox_cache(t):
     """Tools' caches are the repository's own: in a sandboxed run, uv's,
@@ -7655,6 +7792,7 @@ def sandbox_windows(t):
         got = run("echo \"S=$GIT_SSH\"; git ls-remote ssh://127.0.0.1:9/x 2>&1; echo rc=$?")
         t.check("/System32/OpenSSH/ssh.exe" in got and "MSYS2" not in got and
                 ("git: not found" in got or "port 9" in got), f"git over ssh: {got!r}")
+
     finally:
         srv.close()
         h.close()
@@ -8189,6 +8327,38 @@ def links_inside_patch(t):
             text = do("error", f"*** Update File: real.txt\n*** Move to: Real.txt\n{hunk}")
             t.check("is the same file as" in text and t.file("real.txt") == "a\nb\n",
                     f"moved to its name in another case: {text!r}")
+    finally:
+        h.close()
+
+
+@scenario(bound=60)
+def sandbox_windows_git(t):
+    """Windows: git's control files refuse writes, those of a submodule
+    whose name is a path (libs/foo) and of one inside it too, there or
+    not yet, and no folder above them moves; git's other files take
+    writes. The folders are made by hand, as this needs no git."""
+    sbhost(t)
+    if not getattr(t.host, "windows", False):
+        raise Skip("BaseContainer is Windows'")
+    dirs = [".git", ".git/modules/foo", ".git/modules/libs/foo",
+            ".git/modules/libs/foo/modules/deep/in"]
+    for d in dirs:
+        t.host.mkdir(t.host.join(t.work, d, "hooks"))
+        t.put(d + "/HEAD", "ref: refs/heads/main\n")
+        t.put(d + "/config", "[core]\n")
+    h, sid, run = sbsession(t)
+    try:
+        for d in dirs:
+            names = ("config", "commondir", "config.worktree", "hooks/x", "info/attributes")
+            run("; ".join(f"mkdir -p {d}/info; echo x >>{d}/{name}" for name in names) + "; true")
+            got = {name: t.file(d + "/" + name) for name in names}
+            t.check(got.pop("config") == "[core]\n" and not any(got.values()), f"{d}: {got}")
+            got = run(f"echo x >{d}/index; echo rc=$?")
+            t.check("rc=0" in got, f"{d}/index: {got!r}")
+        for d in (".git/modules", ".git/modules/libs", ".git/modules/libs/foo",
+                  ".git/modules/libs/foo/modules/deep", ".git/modules/libs/foo/hooks"):
+            got = run(f"mv {d} moved; echo rc=$?")
+            t.check("rc=0" not in got and isdir(t, t.host.join(t.work, d)), f"mv {d}: {got!r}")
     finally:
         h.close()
 

@@ -41,11 +41,6 @@
 //
 // This is free and unencumbered software released into the public domain.
 
-enum : i32 {
-    GITBOX_DEPTH = 8,     // submodules in submodules, and folders in their names
-    GITBOX_DIRS  = 1024,  // folders looked at for submodules' stores
-};
-
 // How the git run for a session runs (gitrule).
 struct GitRule {
     b32        on;     // in the sandbox
@@ -370,29 +365,20 @@ static b32 gitpartial(Os *os, Arena scratch, Str dir)
 // What git that only reads may write in a git directory, dir: the stores
 // of large files, LFS's and annex's, which their clean filters write
 // even to look at a file, a partial clone's objects, and those of its
-// submodules. Only what is there, in its own place. Below modules/, a
-// folder may be a part of a submodule's name.
-static void gitstores(Os *os, Arena *a, SbGuard *bg, Str dir, i32 depth, i32 *left)
+// submodules. Only what is there, in its own place.
+static void gitstores(Os *os, Arena *a, SbGuard *bg, Str dir)
 {
     static Str const names[] = {"lfs", "annex", "objects"};
-    Str head = join(a, dir, "HEAD");
-    b32 repo = !depth || os_stat(os, *a, head).type==STAT_FILE;
-    for (i32 i = 0; repo && i<countof(names); i++) {
-        Str name  = names[i];
-        Str store = join(a, dir, name);
-        if (os_stat(os, *a, store).type==STAT_DIR && sbreal(os, a, store)==store &&
-                (name!="objects" || gitpartial(os, *a, dir))) {
-            bg->gitdirs = push(a, bg->gitdirs, store);
-        }
-    }
-    Str in = repo ? join(a, dir, "modules") : dir;
-    if (depth>=GITBOX_DEPTH || sbreal(os, a, in)!=in) {
-        return;
-    }
-    for (Dirent *d = os_list(os, a, in); d && *left>0; d = d->next) {
-        if (d->isdir) {
-            --*left;
-            gitstores(os, a, bg, join(a, in, d->name), depth+1, left);
+    Str     modules = join(a, dir, "modules");
+    GitSubs subs    = sbreal(os, a, modules)==modules ? gitsubs(os, a, modules) : GitSubs{};
+    for (iz i = -1; i < subs.repos.len; i++) {
+        Str git = i<0 ? dir : subs.repos[i];
+        for (Str name : names) {
+            Str store = join(a, git, name);
+            if (os_stat(os, *a, store).type==STAT_DIR && sbreal(os, a, store)==store &&
+                    (name!="objects" || gitpartial(os, *a, git))) {
+                bg->gitdirs = push(a, bg->gitdirs, store);
+            }
         }
     }
 }
@@ -438,8 +424,7 @@ static Str gitboxread(Os *os, Arena *a, Arena scratch, GitBox *b, Str root,
     bg.gitdirs = {};
     Str common = sandboxcommon(os, &scratch, top);
     if (common.len) {
-        i32 left = GITBOX_DIRS;
-        gitstores(os, &scratch, &bg, common, 0, &left);
+        gitstores(os, &scratch, &bg, common);
     }
     bg.cachedir = sandboxcachedir(os, &scratch, root, bg.statereal, 0);
     bg.g.cwd    = lex;

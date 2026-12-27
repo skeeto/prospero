@@ -119,7 +119,7 @@ The sandbox's fields, which `src/sandbox.cpp` turns into a plan, are
 the backend the engine chose (`seatbelt`, `bwrap`, `landlock`, or
 `off`) and a test's fail flag, the temporary directories,
 `[sandbox] writable`, linked worktrees' git dirs (writable), git's
-control files (never), the hidden services' sockets, Linux's runtime
+control files (never: `sandboxgit`), the hidden services' sockets, Linux's runtime
 dir, the scratch directories' base, and the repository's cache folder
 (`STATE/cache/KEY`), where the hosts point tools' cache variables
 (`sandboxcacheenv`). `sandboxplan` works from the
@@ -136,8 +136,22 @@ linearly: 400 write rules cost about 170 ms a run, while a grant
 inside the workspace now costs nothing. A run costs about 9 ms more
 sandboxed (Release, this Mac). `sandboxallows` gives its verdict, and
 `sandboxsbpl` renders it as a Seatbelt profile: literals only, but for
-a protected path's last name folded for case, behind as many regex
-dots as its folder has characters, so no path goes into a regex.
+a protected path's last name folded for case, in a regex that holds
+nothing of its folder but how deep it is, so no path goes into one.
+Regexes cost the most, and more each the more there are, so the names
+in one folder share one, and folders alike in both share a statement
+(`sbrules`): 25 submodules cost 4.7 s a run with one for each name, and
+400 cost 0.2 s so.
+
+`sandboxgit` lists git's control files, for the plan, the file tools'
+ask (`gitcontrol`) and Linux's sums (`shgitsnap`) alike, from what is
+there as a run starts. `gitsubs` finds the submodules' git directories,
+which are at any depth in `.git/modules` as a name may be a path, in
+each other's `modules`, and in a linked worktree's record. Commands
+write in the same folders, so what one leaves there must not hide a git
+directory from the next one's list: a folder that can't be listed is
+held whole, as is all of `modules` past 500 git directories or 2048
+folders.
 
 `sbconfine` decodes nothing itself: given the guard, it builds the
 plan, moves TMPDIR, makes the plan's folders, and applies Seatbelt or
@@ -215,9 +229,11 @@ control files, peers, sockets) inside writable folders are not held,
 and are listed as gaps, since rules go by inode: a folder taken apart
 gives none to what is made in it later. The engine sums git's control
 files (`shgitsnap`: content and execute bits, of other worktrees'
-admin folders only their config) and compares after a run and at a
-background job's end, to say when a program changed git's config or
-hooks. At most 4096 rules, and 64 levels; past either a run is
+admin folders only their config and their submodules') and compares
+after a run and at a background job's end, to say when a program
+changed git's config or hooks. A folder held whole because it could not
+be looked through is said once, as a sum can't tell what changes deep
+in it. At most 4096 rules, and 64 levels; past either a run is
 refused.
 
 The engine's own git (`src/gitbox.cpp`) runs the same way, `prospero

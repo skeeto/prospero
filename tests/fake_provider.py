@@ -511,9 +511,13 @@ def shprompt(req):
 
 
 def sc_say(model, n, req):
-    # One shell call per prompt "sh: CMD", then an answer
+    # One shell call per prompt "sh: CMD", or a write for "write PATH",
+    # then an answer
     args, ran = shprompt(req)
-    if args is None or ran:
+    last = req["messages"][-1]
+    if last.get("role") == "user" and str(last.get("content")).startswith("write "):
+        yield from tool(model, n, "write", {"path": last["content"][6:], "content": "x\n"})
+    elif args is None or ran:
         yield from answer(model, "Done.")
     else:
         yield from tool(model, n, "shell", args)
@@ -540,12 +544,13 @@ sc_sandbox_network_refused = sc_say
 sc_sandbox_off = sc_say
 sc_sandbox_required = sc_say
 sc_sandbox_failed = sc_say
-sc_sandbox_windows = sc_say
+sc_sandbox_windows = sc_sandbox_windows_git = sc_say
 sc_sandbox_nofolder = sc_say
 sc_sandbox_wsl = sc_say
 sc_sandbox_proc = sc_say
 sc_sandbox_systemd = sc_say
 sc_sandbox_landlock = sc_say
+sc_sandbox_submodules = sc_sandbox_landlock_submodules = sc_say
 sc_sandbox_nostart = sc_say
 sc_sandbox_stop = sc_say
 sc_shell_builtin_gone = sc_say

@@ -878,19 +878,24 @@ static b32 os_mkdirs(Os *os, Arena scratch, Real real)
     return 1;
 }
 
-static Dirent *listfd(Arena *a, i32 fd, b32 sockets)
+static Dirent *listfd(Arena *a, i32 fd, b32 sockets, b32 *part)
 {
+    b32 unused;
+    part  = part ? part : &unused;
+    *part = 0;
     if (fd < 0) {
+        *part = errno!=ENOENT && errno!=ENOTDIR;
         return 0;
     }
     DIR *dir = fdopendir(fd);
     if (!dir) {
         close(fd);
+        *part = 1;
         return 0;
     }
 
     Dirent *head = 0;
-    for (struct dirent *e; (e = readdir(dir));) {
+    for (struct dirent *e; errno = 0, (e = readdir(dir));) {
         Str name = {(u8 *)e->d_name, 0};
         while (name.data[name.len]) name.len++;
         if (name == "." || name == "..") {
@@ -898,6 +903,7 @@ static Dirent *listfd(Arena *a, i32 fd, b32 sockets)
         }
         struct stat st;
         if (fstatat(fd, e->d_name, &st, AT_SYMLINK_NOFOLLOW)) {
+            *part |= errno != ENOENT;  // else gone since
             continue;
         }
         b32 sock = sockets && S_ISSOCK(st.st_mode);
@@ -912,22 +918,23 @@ static Dirent *listfd(Arena *a, i32 fd, b32 sockets)
         d->next  = head;
         head = d;
     }
+    *part |= errno != 0;
     closedir(dir);  // also closes fd
     return head;
 }
 
-static Dirent *os_list(Os *, Arena *a, Str path, b32 sockets)
+static Dirent *os_list(Os *, Arena *a, Str path, b32 sockets, b32 *part)
 {
     Arena tmp = *a;
     i32   fd  = atopen(atpath(&tmp, path), O_RDONLY|O_DIRECTORY);
-    return listfd(a, fd, sockets);
+    return listfd(a, fd, sockets, part);
 }
 
 static Dirent *os_list(Os *os, Arena *a, Real path)
 {
     Arena tmp = *a;
     i32   fd  = atopen(atreal(os, &tmp, path), O_RDONLY|O_DIRECTORY);
-    return listfd(a, fd, 0);
+    return listfd(a, fd, 0, 0);
 }
 
 static Listing listallfd(Arena *a, i32 fd, b32 dirs, iz max, void (*beat)(void *), void *ctx)

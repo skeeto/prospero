@@ -212,7 +212,9 @@ static Slice<SandboxRule> sbprune(Slice<SandboxRule> rs, b32 win, Arena *a)
         iz   live = rs.len;
         for (iz i = 0; i < rs.len; i++) {
             SandboxRule *p = &rs[i];
-            if (pass == 0) {
+            if (p->fold) {
+                // none covers it (sbcovers)
+            } else if (pass == 0) {
                 for (iz j = i+1; j<rs.len && !dead[i]; j++) {
                     dead[i] = sbcovers(&rs[j], p, win);
                 }
@@ -451,6 +453,7 @@ static SandboxPlan sandboxplan(Arena *a, SbGuard *bg, i32 platform)
             prot = push(a, prot, p.reads[i].path);
         }
     }
+    Slice<Str> seen = {};  // folders above those so far, each with all above it
     for (iz i = 0; i < prot.len; i++) {
         Str at   = prot[i];
         iz  root = pathroot(at, win);  // which never moves
@@ -461,6 +464,12 @@ static SandboxPlan sandboxplan(Arena *a, SbGuard *bg, i32 platform)
                 break;
             }
             at = takehead(at, n-1);
+            iz k = seen.len;
+            for (; k && !(win ? equalfold(seen[k-1], at) : seen[k-1]==at); k--) {}
+            if (k) {
+                break;
+            }
+            seen = push(a, seen, at);
             pin(at);
         }
     }
@@ -1066,81 +1075,134 @@ static iz sbchars(Str s)
     return n;
 }
 
-// A filter for path p, either (literal P) or (subpath P), and with fold
-// a second one matching its last name in any ASCII case, for a path
-// that may not exist yet: a regex holding no part of any path, only as
-// many dots as the folder has characters, then the name folded.
-static b32 sbfilter(Buf *b, Arena scratch, SandboxRule *r, Slice<Str> firmlinks)
+// A filter for path p, either (literal P) or (subpath P).
+static b32 sbfilter(Buf *b, SandboxRule *r, Slice<Str> firmlinks)
 {
-    Str path = sbcanon(&scratch, r->path, firmlinks);
+    Str path = sbcanon(b->a, r->path, firmlinks);
     if (!sbquotable(path)) {
         return 0;
     }
     print(b, r->tree ? Str(" (subpath ") : Str(" (literal "));
     sbstr(b, path);
     putbyte(b, ')');
-    if (!r->fold) {
-        return 1;
-    }
-    iz n = path.len;
-    for (; n>1 && path[n-1]!='/'; n--) {}
-    Str dir  = n>1 ? takehead(path, n-1) : Str("/");
-    Str name = cuthead(path, n);
-    b32 ok   = name.len && dir.len>1;
-    for (iz i = 0; ok && i < name.len; i++) {
-        u8 c = name[i];
-        ok = (c>='a' && c<='z') || (c>='A' && c<='Z') || (c>='0' && c<='9') ||
-             c=='.' || c=='-' || c=='_';
-    }
-    if (!ok) {
-        return 1;  // the literal alone: names like these are git's
-    }
-    print(b, " (require-all (subpath ");
-    sbstr(b, dir);
-    print(b, ") (regex #\"^");
-    for (iz i = sbchars(dir); i > 0; i--) {
-        putbyte(b, '.');
-    }
-    putbyte(b, '/');
-    for (iz i = 0; i < name.len; i++) {
-        u8 c = name[i];
-        if ((c>='a' && c<='z') || (c>='A' && c<='Z')) {
-            putbyte(b, '[');
-            putbyte(b, (u8)(c & ~0x20));
-            putbyte(b, (u8)(c | 0x20));
-            putbyte(b, ']');
-        } else if (c == '.') {
-            print(b, "\\.");
-        } else {
-            putbyte(b, c);
-        }
-    }
-    print(b, r->tree ? Str("(/|$)\"))") : Str("$\"))"));
     return 1;
 }
 
+// Denies of names in one folder, in any ASCII case, as they may not be
+// there yet (SandboxRule fold): a regex for them that holds nothing of
+// the folder's path but how deep it is.
+struct SbFold {
+    Str dir;
+    Str regex;
+};
+
+// Those in rs from *at on, up to the first rule of another kind, or of a
+// name that no regex should hold (git's need no escape but a dot's).
+static Slice<SbFold> sbfolds(Arena *a, Slice<SandboxRule> rs, iz *at, Slice<Str> firmlinks)
+{
+    Slice<SbFold> r = {};
+    for (;;) {
+        SbFold f = {};
+        Buf    b(a, 256);
+        for (; *at < rs.len; ++*at) {
+            SandboxRule *rule = &rs[*at];
+            Str path = sbcanon(a, rule->path, firmlinks);
+            iz  n    = path.len;
+            for (; n>1 && path[n-1]!='/'; n--) {}
+            Str dir  = n>1 ? takehead(path, n-1) : Str{};
+            Str name = cuthead(path, n);
+            b32 ok   = rule->fold && rule->act==SBR_DENY && dir.len && name.len &&
+                       sbquotable(dir) && (!f.dir.len || dir==f.dir);
+            for (iz i = 0; ok && i < name.len; i++) {
+                u8 c = name[i];
+                ok = (c>='a' && c<='z') || (c>='A' && c<='Z') || (c>='0' && c<='9') ||
+                     c=='.' || c=='-' || c=='_';
+            }
+            if (!ok) {
+                break;
+            }
+            putbyte(&b, f.dir.len ? '|' : '^');
+            for (iz i = 0; !f.dir.len && i < dir.len; i++) {
+                print(&b, dir[i]=='/' ? Str("/[^/]+") : Str{});
+            }
+            print(&b, f.dir.len ? Str{} : Str("/("));
+            f.dir = dir;
+            for (iz i = 0; i < name.len; i++) {
+                u8 c = name[i];
+                if ((c>='a' && c<='z') || (c>='A' && c<='Z')) {
+                    putbyte(&b, '[');
+                    putbyte(&b, (u8)(c & ~0x20));
+                    putbyte(&b, (u8)(c | 0x20));
+                    putbyte(&b, ']');
+                } else if (c == '.') {
+                    print(&b, "\\.");
+                } else {
+                    putbyte(&b, c);
+                }
+            }
+            print(&b, rule->tree ? Str("(/|$)") : Str("$"));
+        }
+        if (!f.dir.len) {
+            return r;
+        }
+        putbyte(&b, ')');
+        f.regex = finish(&b);
+        r = push(a, r, f);
+    }
+}
+
 enum : iz {
-    SB_MAXRULES = 1500,  // past this many, a profile is refused
+    SB_MAXRULES = 1500,  // past this many filters, a profile is refused
 };
 
 static Str const sbwrites = "file-write* file-link";
 static Str const sbreads  = "file-read-data file-clone";
 
 // Rules in order, each its own statement, as Seatbelt takes the last
-// that matches. Zero if a path cannot be written so.
-static b32 sbrules(Buf *b, Arena scratch, Slice<SandboxRule> rs, Str ops, b32 skipbase,
-                   Slice<Str> firmlinks)
+// that matches. But of the denies that fold, all with one regex are one,
+// as a repository's submodules' are: Seatbelt takes its time over each
+// regex, and by far more than its share as they add up. *n counts the
+// filters. Zero if a path cannot be written so.
+static b32 sbrules(Buf *b, Slice<SandboxRule> rs, Str ops, b32 skipbase,
+                   Slice<Str> firmlinks, iz *n)
 {
-    for (iz i = 0; i < rs.len; i++) {
+    for (iz i = 0; i < rs.len;) {
         if (skipbase && rs[i].tier==0) {
+            i++;
             continue;
         }
-        print(b, rs[i].act==SBR_ALLOW ? Str("(allow ") : Str("(deny "));
-        print(b, ops);
-        if (!sbfilter(b, scratch, &rs[i], firmlinks)) {
-            return 0;
+        Slice<SbFold> folds = sbfolds(b->a, rs, &i, firmlinks);
+        *n += folds.len;
+        for (iz j = 0; j < folds.len; j++) {
+            Str regex = folds[j].regex;
+            if (!regex.len) {
+                continue;  // with an earlier one
+            }
+            print(b, "(deny ");
+            print(b, ops);
+            print(b, " (require-all (regex #\"");
+            print(b, regex);
+            print(b, "\") (require-any");
+            for (iz k = j; k < folds.len; k++) {
+                if (folds[k].regex == regex) {
+                    folds[k].regex = {};
+                    print(b, " (subpath ");
+                    sbstr(b, folds[k].dir);
+                    putbyte(b, ')');
+                }
+            }
+            print(b, ")))\n");
         }
-        print(b, ")\n");
+        if (!folds.len) {
+            print(b, rs[i].act==SBR_ALLOW ? Str("(allow ") : Str("(deny "));
+            print(b, ops);
+            if (!sbfilter(b, &rs[i], firmlinks)) {
+                return 0;
+            }
+            print(b, ")\n");
+            ++*n;
+            i++;
+        }
     }
     return 1;
 }
@@ -1302,25 +1364,25 @@ static b32 sbxcwrites(Buf *b, SandboxPlan *p)
 // The profile, or null with why in *err.
 static Str sandboxsbpl(Arena *a, SandboxPlan *p, Slice<Str> firmlinks, Str *err)
 {
-    if (p->writes.len+p->reads.len+p->pins.len+p->sockets.len > SB_MAXRULES) {
-        *err = "too many paths for the sandbox's profile";
-        return {};
-    }
     b32 bypass = p->mode == GUARD_BYPASS;
+    iz  n      = p->pins.len + p->sockets.len;
     Buf b(a, 4096);
     print(&b, "(version 1)\n(allow default)\n");
-    b32 ok = sbrules(&b, *a, p->writes, sbwrites, bypass, firmlinks) && sbxcwrites(&b, p);
+    b32 ok = sbrules(&b, p->writes, sbwrites, bypass, firmlinks, &n) && sbxcwrites(&b, p);
     for (iz i = 0; ok && i < p->pins.len; i++) {
         // A folder alone: what the user opened may be a file, which
         // programs replace as they save it
         SandboxRule r = {p->pins[i], 0, SBR_DENY, 0, 0, 0};
         print(&b, "(deny file-write-unlink (require-all (vnode-type DIRECTORY)");
-        ok = sbfilter(&b, *a, &r, firmlinks);
+        ok = sbfilter(&b, &r, firmlinks);
         print(&b, "))\n");
     }
-    ok = ok && sbrules(&b, *a, p->reads, sbreads, 1, firmlinks);
+    ok = ok && sbrules(&b, p->reads, sbreads, 1, firmlinks, &n);
     if (!ok) {
         *err = "a path holds a control character";
+        return {};
+    } else if (n > SB_MAXRULES) {
+        *err = "too many paths for the sandbox's profile";
         return {};
     }
 

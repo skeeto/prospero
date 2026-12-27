@@ -9868,6 +9868,140 @@ static Str gitrecordname(Os *os, Arena *a, Str all, Str name, Str its)
     return r;
 }
 
+// What git runs programs by in a git directory. A commondir, missing or
+// not: git reads one in any git dir, not just a linked worktree's, and
+// then takes config and hooks from the folder it names, which a command
+// could fill.
+static SbGuardPath const gitruns[] = {
+    {"config",          GUARDP_FILE},
+    {"config.worktree", GUARDP_FILE},
+    {"commondir",       GUARDP_FILE},
+    {"hooks",           GUARDP_DIR},
+    {"info",            GUARDP_DIR},
+};
+
+// The same in a linked worktree's record, and where that one is.
+static SbGuardPath const gitrecords[] = {
+    {"config.worktree", GUARDP_FILE},
+    {"commondir",       GUARDP_FILE},
+    {"gitdir",          GUARDP_FILE},
+};
+
+// A git directory's submodules (gitsubs), all real paths.
+struct GitSubs {
+    Slice<Str>         repos;  // their own git directories
+    Slice<SbGuardPath> keep;   // what of theirs sandboxed programs may not write
+};
+
+enum : i32 {
+    GITSUBS_HELD = 500,   // folders with something held: bwrap takes 9000 arguments
+    GITSUBS_DIRS = 2048,  // folders looked at
+};
+
+// The submodules in modules, a git directory's folder for them, its real
+// path. Each has its git directory there by its name, which may be a path
+// (libs/foo), and in that one a modules folder for its own submodules; old
+// ones may be inside another's (foo, foo/bar). Sandboxed programs write
+// in all these folders, so what a run finds must not depend on what the
+// one before left there. A git directory is known by its config, which is
+// held once found, or a HEAD. Only in one with a config are git's own
+// folders passed over, so none may be made in a folder that is just part
+// of a name. A folder that can't be listed, as its permissions may say, is
+// held whole; past the limits all of modules is. Links are not followed.
+static GitSubs gitsubs(Os *os, Arena *a, Str modules)
+{
+    static Str const gits[] = {
+        "annex", "branches", "hooks", "info", "lfs", "logs", "objects", "refs",
+        "rr-cache", "svn",
+    };
+    enum { NAMES, NAME, TREES, TREE };  // modules, a folder there, worktrees, a record
+    struct Look {
+        Str dir;
+        i32 kind;
+        Str base;  // NAME: where the name starts, modules or the repository it is in
+    };
+    GitSubs     r     = {};
+    Slice<Look> todo  = {};
+    Slice<Str>  parts = {};
+    iz          held  = 0;
+    // A name in a real folder, list what is there: real too if it is
+    // listed, which no link is, or missing
+    auto keep = [&](Str dir, Dirent *list, SbGuardPath k) {
+        Dirent *d  = list;
+        Str     at = join(a, dir, k.path);
+        for (; d && d->name!=k.path; d = d->next) {}
+        k.path = d || os_stat(os, *a, at).type==STAT_MISSING ? at : sbreal(os, a, at);
+        r.keep = push(a, r.keep, k);
+    };
+    todo = push(a, todo, Look{modules, NAMES, {}});
+    for (iz i = 0; i<todo.len && todo.len<=GITSUBS_DIRS && held<=GITSUBS_HELD; i++) {
+        Look    at   = todo[i];
+        b32     part = 0;
+        Dirent *list = os_list(os, a, at.dir, 0, &part);
+        b32     conf = 0;
+        b32     head = 0;
+        for (Dirent *d = list; d; d = d->next) {
+            conf |= !d->isdir && d->name=="config";
+            head |= !d->isdir && d->name=="HEAD";
+        }
+        b32 repo = at.kind==NAME && (conf || head);
+        b32 git  = repo && conf;
+        if (at.kind==NAME && (repo || part)) {
+            for (Str up = parentdir(at.dir); up.len>at.base.len; up = parentdir(up)) {
+                iz k = parts.len;
+                for (; k && parts[k-1]!=up; k--) {}
+                if (!k) {
+                    parts = push(a, parts, up);
+                    keep(up, 0, gitruns[0]);
+                    held++;
+                }
+            }
+        }
+        if (part) {
+            r.keep = push(a, r.keep, SbGuardPath{at.dir, GUARDP_DIRNOW});
+            held++;
+            continue;
+        } else if (repo) {
+            r.repos = push(a, r.repos, at.dir);
+            for (SbGuardPath k : gitruns) {
+                keep(at.dir, list, k);
+            }
+            held++;
+        } else if (at.kind == TREE) {
+            for (SbGuardPath k : gitrecords) {
+                keep(at.dir, list, k);
+            }
+            held++;
+        }
+        for (Dirent *d = list; d; d = d->next) {
+            Look next = {join(a, at.dir, d->name), NAME, at.base};
+            b32  skip = !d->isdir;
+            for (iz k = 0; git && !skip && k<countof(gits); k++) {
+                skip = d->name == gits[k];
+            }
+            if (at.kind == TREES) {
+                next.kind = TREE;
+            } else if ((git || at.kind==TREE) && d->name=="modules") {
+                next.kind = NAMES;
+            } else if (git && d->name=="worktrees") {
+                next.kind = TREES;
+            } else if (at.kind == TREE) {
+                skip = 1;
+            } else if (repo || at.kind==NAMES) {
+                next.base = at.dir;
+            }
+            if (!skip) {
+                todo = push(a, todo, next);
+            }
+        }
+    }
+    if (todo.len>GITSUBS_DIRS || held>GITSUBS_HELD) {
+        r = {};
+        r.keep = push(a, r.keep, SbGuardPath{modules, GUARDP_DIRNOW});
+    }
+    return r;
+}
+
 // git's control files for the repository holding dir, which git runs
 // unsandboxed (hooks, config), and a git dir sandboxed programs may
 // write: a linked worktree's when it is Prospero's own worktree, mine,
@@ -9906,30 +10040,40 @@ static void sandboxgit(Os *os, Arena *a, SbGuard *bg, Str dir, Str mine, Str mak
     if (common.len) {
         c = sbreal(os, a, normpath(a, g, common, win));
     }
-    // A commondir, missing or not: git reads one in any git dir, not
-    // just a linked worktree's, and then takes config and hooks from
-    // the folder it names, which a command could fill.
-    auto keep = [&](Str path, i32 kind) { sbpath(os, a, &bg->gitkeep, path, kind); };
-    keep(join(a, c, "config"), GUARDP_FILE);
-    keep(join(a, c, "config.worktree"), GUARDP_FILE);
-    keep(join(a, c, "commondir"), GUARDP_FILE);
-    keep(join(a, c, "hooks"), GUARDP_DIR);
-    keep(join(a, c, "info"), GUARDP_DIR);
-    for (Dirent *d = os_list(os, a, join(a, c, "modules")); d; d = d->next) {
-        Str m = join(a, join(a, c, "modules"), d->name);
-        if (d->isdir) {
-            keep(join(a, m, "config"), GUARDP_FILE);
-            keep(join(a, m, "commondir"), GUARDP_FILE);
-            keep(join(a, m, "hooks"), GUARDP_DIR);
-            keep(join(a, m, "info"), GUARDP_DIR);
+    // A git directory and its submodules, but for what is there from the
+    // call for another of the session's folders
+    iz   had   = bg->gitkeep.len;
+    auto known = [&](Str path) {
+        iz i = 0;
+        for (; i<had && bg->gitkeep[i].path!=path; i++) {}
+        return i < had;
+    };
+    auto keep     = [&](Str path, i32 kind) { sbpath(os, a, &bg->gitkeep, path, kind); };
+    auto keepsubs = [&](Str d) {
+        GitSubs subs = gitsubs(os, a, sbreal(os, a, join(a, d, "modules")));
+        for (iz i = 0; i < subs.keep.len; i++) {
+            if (!known(subs.keep[i].path)) {
+                bg->gitkeep = push(a, bg->gitkeep, subs.keep[i]);
+            }
         }
-    }
+    };
+    auto keepgit = [&](Str d, auto &names) {
+        if (known(join(a, d, names[0].path))) {
+            return;
+        }
+        for (SbGuardPath k : names) {
+            keep(join(a, d, k.path), k.kind);
+        }
+        keepsubs(d);
+    };
+    keepgit(c, gitruns);
     Str all    = join(a, c, "worktrees");
     Str made   = making.len ? sbreal(os, a, join(a, making, ".git")) : Str{};
     Str its    = {};  // the record of making that is there
     b32 byname = making.len && bg->sandbox==SANDBOX_SEATBELT;
     b32 others = 0;
-    for (Dirent *d = os_list(os, a, all); d; d = d->next) {
+    b32 part   = 0;
+    for (Dirent *d = os_list(os, a, all, 0, &part); d; d = d->next) {
         Str at   = join(a, all, d->name);
         Str w    = sbreal(os, a, at);
         Str back = made.len ? gitline(os, a, join(a, w, "gitdir")) : Str{};
@@ -9941,16 +10085,20 @@ static void sandboxgit(Os *os, Arena *a, SbGuard *bg, Str dir, Str mine, Str mak
             others = 1;
         } else {
             keep(w, GUARDP_DIRNOW);  // another worktree's admin dir
+            if (bg->sandbox == SANDBOX_LANDLOCK) {
+                keepsubs(w);  // not held with it, but summed (shgitsnap)
+            }
         }
+    }
+    if (part) {
+        keep(all, GUARDP_DIRNOW);  // as in gitsubs
     }
     if (others) {
         bg->gitown = push(a, bg->gitown, gitrecordname(os, a, all, basename(making), its));
         bg->gitown = its.len ? push(a, bg->gitown, its) : bg->gitown;
     }
     if (g != c) {
-        keep(join(a, g, "config.worktree"), GUARDP_FILE);
-        keep(join(a, g, "commondir"), GUARDP_FILE);
-        keep(join(a, g, "gitdir"), GUARDP_FILE);
+        keepgit(g, gitrecords);  // which has submodules of its own
     }
     if (os_stat(os, *a, dotgit).type == STAT_FILE) {
         keep(dotgit, GUARDP_FILE);
@@ -10177,29 +10325,42 @@ static u64 shgitsum(Os *os, Arena scratch, Str path)
 // one), summed now for shgitcheck after the run.
 static void shgitsnap(Session *s, Arena *a, SbGuard *bg)
 {
-    Engine *e  = s->e;
-    b32     same = s->shgitkeep.len == bg->gitkeep.len;
-    for (iz i = 0; same && i < bg->gitkeep.len; i++) {
-        same = s->shgitkeep[i] == bg->gitkeep[i].path;
-    }
-    if (!same) {
-        s->shgitkeep = {};
-        s->shgitsum  = {};
-        for (iz i = 0; i < bg->gitkeep.len; i++) {
-            s->shgitkeep = push(&s->perm, s->shgitkeep, clone(&s->perm, bg->gitkeep[i].path));
-            s->shgitsum  = push(&s->perm, s->shgitsum, (u64)0);
-        }
-    }
     // While a background job runs, a change since the last look may be
     // its: left for the check after this run (shgitcheck), or the job's
     // notice. Else it was the user's, or a job's already said.
-    b32 jobs = jobsrunning(s) > 0;
+    b32  jobs = jobsrunning(s) > 0;
+    iz   had  = s->shgitkeep.len;
+    iz   at   = 0;  // after the last one found: most are in the same order
+    b32 *here = alloc<b32>(a, had);
+    s->shgitsum.len = had;
+    for (iz i = 0; i < bg->gitkeep.len; i++) {
+        SbGuardPath *k   = &bg->gitkeep[i];
+        u64          now = shgitsum(s->e->os, *a, k->path);
+        iz           n   = 0;
+        for (; n<had && s->shgitkeep[(at+n)%had]!=k->path; n++) {}
+        if (n < had) {
+            n = (at+n) % had;
+            here[n] = 1;
+            s->shgitsum[n] = jobs ? s->shgitsum[n] : now;
+            at = n + 1;
+            continue;
+        }
+        // Landlock holds no folder whole, and what changes deep in one that
+        // could not be looked through (gitsubs) can't be told: said once
+        b32 blind = bg->sandbox==SANDBOX_LANDLOCK && k->kind==GUARDP_DIRNOW &&
+                    !endswith(parentdir(k->path), "/worktrees");
+        s->shgitkeep = push(&s->perm, s->shgitkeep, clone(&s->perm, k->path));
+        s->shgitsum  = push(&s->perm, s->shgitsum, blind ? ~now : now);
+    }
+    iz n = 0;
     for (iz i = 0; i < s->shgitkeep.len; i++) {
-        u64 now = shgitsum(e->os, *a, s->shgitkeep[i]);
-        if (!same || !jobs || s->shgitsum[i]==now) {
-            s->shgitsum[i] = now;
+        if (i>=had || here[i]) {  // else gone from the list
+            s->shgitkeep[n]  = s->shgitkeep[i];
+            s->shgitsum[n++] = s->shgitsum[i];
         }
     }
+    s->shgitkeep.len = n;
+    s->shgitsum.len  = n;
 }
 
 // Which of git's control files programs changed since the sums, as git

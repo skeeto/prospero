@@ -48,6 +48,7 @@ enum : i32 {
     ERROR_INVALID_DRIVE               = 15,
     ERROR_INVALID_NAME                = 123,
     ERROR_INVALID_PARAMETER           = 87,
+    ERROR_NO_MORE_FILES               = 18,
     ERROR_PATH_NOT_FOUND              = 3,
     ERROR_SHARING_VIOLATION           = 32,
     FILE_APPEND_DATA                  = 4,
@@ -1317,8 +1318,11 @@ static b32 os_mkdirs(Os *os, Arena scratch, Real path)
     return dir && CloseHandle(dir);
 }
 
-static Dirent *os_list(Os *, Arena *a, Str path, b32)
+static Dirent *os_list(Os *, Arena *a, Str path, b32, b32 *part)
 {
+    b32 unused;
+    part  = part ? part : &unused;
+    *part = 0;
     if (!path.len || hasnul(path)) {
         return 0;  // fail like opendir(""), not list \* (the drive root)
     }
@@ -1345,6 +1349,8 @@ static Dirent *os_list(Os *, Arena *a, Str path, b32)
         );
     }
     if (h == INVALID_HANDLE_VALUE) {
+        i32 err = GetLastError();
+        *part = !notfound(err) && err!=ERROR_DIRECTORY;
         return 0;
     }
 
@@ -1371,6 +1377,7 @@ static Dirent *os_list(Os *, Arena *a, Str path, b32)
         d->next  = head;
         head = d;
     } while (FindNextFileW(h, &fd));
+    *part = GetLastError() != ERROR_NO_MORE_FILES;
     FindClose(h);
     return head;
 }

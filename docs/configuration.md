@@ -552,10 +552,15 @@ Bypass anywhere. They never write denied paths or Prospero's state
 directory (but the session's work folder), and but in
 Bypass never Prospero's configuration files (unless granted), git's
 control files (`config`, `config.worktree`, `commondir`, even before
-it exists, `hooks/`, `info/`, other worktrees' admin folders,
-submodules' config, commondir and hooks, a linked worktree's `.git`
-file), nor other sessions' worktrees and scratch;
-renaming a folder that holds one is refused too. They read anything
+it exists, `hooks/`, `info/`, the same in the git folder of each
+submodule there is, a submodule's own too, other worktrees' admin
+folders, a linked worktree's `.git` file), nor other sessions'
+worktrees and scratch; renaming a folder that holds one is refused too.
+So `git submodule update` fails for a submodule that is already there,
+as it writes the submodule's `config` even when nothing changes; `git
+submodule foreach 'git fetch && git checkout $sha1'` does its work
+without. Past 500 submodules all of `.git/modules` is refused, and with
+it commits in them. They read anything
 but denied paths, the state directory (but the session's own records,
 plan files and memory) and `file:` secrets' files. Prospero's sockets,
 and ssh to this computer (macOS, though not by its IPv4 address written

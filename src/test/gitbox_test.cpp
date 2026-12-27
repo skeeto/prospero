@@ -353,3 +353,307 @@ static void test_gitbox(Test *t)
                "the sandbox, as commands do.\nThe hook said nothing.");
     }
 }
+
+// A folder in modules, with those above it, and what marks it as a git
+// directory: c its config, h its HEAD.
+static void vsubmodule(Os *os, Arena *a, Str dir, Str marks)
+{
+    for (iz i = 1; i <= dir.len; i++) {
+        if (i==dir.len || dir[i]=='/') {
+            os_mkdirs(os, *a, takehead(dir, i));
+        }
+    }
+    for (iz i = 0; i < marks.len; i++) {
+        Str mark = concat(a, dir, marks[i]=='c' ? Str("/config") : Str("/HEAD"));
+        os_write(os, *a, mark, "x");
+    }
+}
+
+// Submodules' git directories (gitsubs), and what of them is held from
+// sandboxed programs (sandboxgit)
+static void test_gitsubs(Test *t)
+{
+    if (HOST_WINDOWS) {
+        return;  // the paths here are POSIX's
+    }
+    Arena  mem = t->perm;  // let go as it returns
+    Arena *a   = &mem;
+    Os    *os  = newos(a, 1<<20);
+    vdirs(os, a, "/m /m/.git /m/.git/hooks");
+    os_write(os, *a, "/m/.git/HEAD", "x");
+    os_write(os, *a, "/m/.git/config", "x");
+
+    struct { Str dir, marks, want; } dirs[] = {
+        // By a name, one that is a path, and by either mark
+        {"foo",                          "ch", "repo"},
+        {"libs/a",                       "ch", "repo"},
+        {"x/y/z/b",                      "c",  "repo"},
+        {"h",                            "h",  "repo"},
+        {"tools/config",                 "ch", "repo"},
+        // In a submodule: its own, and one of an old name, foo/bar
+        {"foo/modules/in",               "ch", "repo"},
+        {"foo/modules/p/in",             "ch", "repo"},
+        {"foo/bar",                      "ch", "repo"},
+        // A linked worktree of a submodule, and that one's own
+        {"foo/worktrees/w",              "h",  "tree"},
+        {"foo/worktrees/w/modules/q/s",  "ch", "repo"},
+        // git's own folders in a repository, but not by name alone
+        {"foo/objects/ab",               "ch", ""},
+        {"foo/logs/refs/heads",          "ch", ""},
+        {"objects/c",                    "ch", "repo"},
+        {"libs/logs/d",                  "ch", "repo"},
+        {"foo/modules/refs/e",           "ch", "repo"},
+        // Only parts of names, but where there is no submodule
+        {"libs",                         "",   "part"},
+        {"libs/logs",                    "",   "part"},
+        {"x",                            "",   "part"},
+        {"x/y",                          "",   "part"},
+        {"x/y/z",                        "",   "part"},
+        {"tools",                        "",   "part"},
+        {"objects",                      "",   "part"},
+        {"foo/modules/p",                "",   "part"},
+        {"foo/modules/refs",             "",   "part"},
+        {"foo/worktrees/w/modules/q",    "",   "part"},
+        {"empty/none",                   "",   ""},
+        {"empty",                        "",   ""},
+        // What can't be listed, as a command may have left it
+        {"far/off",                      "",   "shut"},
+        {"far",                          "",   "part"},
+        {"foo/modules/off",              "",   "shut"},
+        {"foo/worktrees/off",            "",   "shut"},
+    };
+    Str root = "/m/.git/modules";
+    iz  all  = 0;  // what is held of them
+    for (iz i = 0; i < countof(dirs); i++) {
+        dirs[i].dir = join(a, root, dirs[i].dir);
+        vsubmodule(os, a, dirs[i].dir, dirs[i].marks);
+        vfind(os, dirs[i].dir, 0)->shut = dirs[i].want == "shut";
+        all += dirs[i].want=="repo" ? 5 : dirs[i].want=="tree" ? 3 : dirs[i].want.len>0;
+    }
+    {
+        GitSubs s    = gitsubs(os, a, root);
+        auto    held = [&](Str dir, Str name, i32 kind) {
+            Str at = name.len ? join(a, dir, name) : dir;
+            i64 n  = 0;
+            for (iz i = 0; i < s.keep.len; i++) {
+                n += s.keep[i].path==at && s.keep[i].kind==kind;
+            }
+            return n;
+        };
+        for (iz i = 0; i < countof(dirs); i++) {
+            Str dir  = dirs[i].dir;
+            i64 repo = 0;
+            for (iz k = 0; k < s.repos.len; k++) {
+                repo += s.repos[k] == dir;
+            }
+            i64 runs = held(dir, "config.worktree", GUARDP_FILE) &
+                       held(dir, "commondir", GUARDP_FILE);
+            i64 git  = held(dir, "config", GUARDP_FILE) & runs &
+                       held(dir, "hooks", GUARDP_DIR) & held(dir, "info", GUARDP_DIR);
+            Str got  = repo==1 && git==1                       ? Str("repo") :
+                       repo || held(dir, "hooks", GUARDP_DIR)  ? Str("half") :
+                       runs==1 && held(dir, "gitdir", GUARDP_FILE)==1 ? Str("tree") :
+                       held(dir, {}, GUARDP_DIRNOW)==1         ? Str("shut") :
+                       held(dir, "config", GUARDP_FILE)==1     ? Str("part") : Str{};
+            expect(t, concat(a, "gitsubs ", dir), got, dirs[i].want);
+        }
+        expect(t, "gitsubs no more", istr(a, s.keep.len), istr(a, all));
+        GitSubs none = gitsubs(os, a, "/m/.git/hooks/modules");
+        expect(t, "gitsubs none", istr(a, none.repos.len + none.keep.len), "0");
+    }
+
+    // What sandboxed programs may write of it all: from the main checkout,
+    // where another worktree's record is held whole, and in that one
+    vworktree(os, a, "/m", "mw", "/mw");
+    vdirs(os, a, "/m/libs /m/libs/a");
+    os_write(os, *a, "/m/libs/a/.git", "gitdir: ../../.git/modules/libs/a\n");
+    vsubmodule(os, a, "/m/.git/worktrees/mw/modules/libs/a", "ch");
+    struct { Str path, main, tree; } writes[] = {
+        {"/m/.git/modules/foo/config",                        "0", "0"},
+        {"/m/.git/modules/foo/config.worktree",               "0", "0"},
+        {"/m/.git/modules/libs/a/config",                     "0", "0"},
+        {"/m/.git/modules/libs/a/config.worktree",            "0", "0"},
+        {"/m/.git/modules/libs/a/commondir",                  "0", "0"},
+        {"/m/.git/modules/libs/a/hooks/post-checkout",        "0", "0"},
+        {"/m/.git/modules/libs/a/info/attributes",            "0", "0"},
+        {"/m/.git/modules/libs/a/HEAD",                       "1", "1"},
+        {"/m/.git/modules/libs/a/index.lock",                 "1", "1"},
+        {"/m/.git/modules/libs/a/refs/heads/config",          "1", "1"},
+        {"/m/.git/modules/libs/a/objects/x",                  "1", "1"},
+        {"/m/.git/modules/libs/config",                       "0", "0"},
+        {"/m/.git/modules/libs/new/config",                   "1", "1"},  // a command's own
+        {"/m/.git/modules/foo/modules/p/in/config",           "0", "0"},
+        {"/m/.git/modules/foo/modules/p/in/index",            "1", "1"},
+        {"/m/.git/modules/foo/worktrees/w/commondir",         "0", "0"},
+        {"/m/.git/modules/foo/worktrees/w/config.worktree",   "0", "0"},
+        {"/m/.git/modules/foo/worktrees/w/index",             "1", "1"},
+        {"/m/.git/modules/far/off/x",                         "0", "0"},
+        {"/m/.git/worktrees/mw/modules/libs/a/config",        "0", "0"},
+        {"/m/.git/worktrees/mw/modules/libs/a/hooks/x",       "0", "0"},
+        {"/m/.git/worktrees/mw/modules/libs/a/index",         "0", "1"},
+        {"/m/.git/worktrees/mw/index",                        "0", "1"},
+    };
+    for (i32 tree = 0; tree < 2; tree++) {
+        Str     cwd = tree ? Str("/mw") : Str("/m");
+        SbGuard bg  = {};
+        bg.g       = newguard(os, a, cwd, "/home/u", {}, {}, 0);
+        bg.sandbox = SANDBOX_SEATBELT;
+        sandboxgit(os, a, &bg, cwd, {});
+        iz n = bg.gitkeep.len;
+        SandboxPlan p = sandboxplan(a, &bg, 0);
+        for (iz i = 0; i < countof(writes); i++) {
+            expect(t, concat(a, concat(a, "sandboxgit ", cwd), writes[i].path),
+                   istr(a, sandboxallows(&p, writes[i].path, 1)),
+                   tree ? writes[i].tree : writes[i].main);
+        }
+        // Each folder that a rename would take one away by is pinned
+        Str pins[] = {root, "/m/.git/modules/libs", "/m/.git/modules/libs/a",
+                      "/m/.git/modules/foo/modules", "/m/.git/modules/foo/worktrees/w"};
+        for (Str pin : pins) {
+            b32 is = 0;
+            for (iz i = 0; i < p.pins.len; i++) {
+                is |= p.pins[i] == pin;
+            }
+            expect(t, concat(a, concat(a, "sandboxgit pin ", cwd), pin), istr(a, is), "1");
+        }
+        // Once, though another of the session's folders is in it too, or
+        // in a submodule of it, and that one first
+        sandboxgit(os, a, &bg, cwd, {});
+        expect(t, concat(a, "sandboxgit again ", cwd), istr(a, bg.gitkeep.len), istr(a, n));
+        SbGuard sub = {};
+        sub.sandbox = SANDBOX_SEATBELT;
+        sandboxgit(os, a, &sub, "/m/libs/a", {});
+        expect(t, concat(a, "sandboxgit submodule ", cwd), istr(a, sub.gitkeep.len), "6");
+        sandboxgit(os, a, &sub, cwd, {});
+        expect(t, concat(a, "sandboxgit submodule first ", cwd), istr(a, sub.gitkeep.len),
+               istr(a, n+1));  // its .git file is that one's alone
+        // Worktrees that can't be listed
+        VFile *all = vfind(os, "/m/.git/worktrees", 0);
+        all->shut = 1;
+        bg.gitkeep = {};
+        sandboxgit(os, a, &bg, cwd, {});
+        p = sandboxplan(a, &bg, 0);
+        expect(t, concat(a, "sandboxgit shut worktrees ", cwd),
+               istr(a, sandboxallows(&p, "/m/.git/worktrees/mw/commondir", 1) +
+                       sandboxallows(&p, "/m/.git/worktrees/new/x", 1)), "0");
+        all->shut = 0;
+        // Landlock holds none of it, so another worktree's submodules are
+        // summed too
+        i32 backends[] = {SANDBOX_LANDLOCK, SANDBOX_BWRAP};
+        for (i32 sb : backends) {
+            SbGuard ll = {};
+            ll.sandbox = sb;
+            sandboxgit(os, a, &ll, cwd, {});
+            b32 is = 0;
+            for (iz i = 0; i < ll.gitkeep.len; i++) {
+                is |= ll.gitkeep[i].path == "/m/.git/worktrees/mw/modules/libs/a/config";
+            }
+            expect(t, concat(a, "sandboxgit another's submodules ", cwd), istr(a, is),
+                   istr(a, tree || sb==SANDBOX_LANDLOCK));
+        }
+    }
+
+    // Past the limits all of modules is held, since what is left out
+    // would not be: too many of them, or of folders to look at
+    struct { Str root, marks; i32 n; b32 all; } many[] = {
+        {"/a1/.git/modules", "c", GITSUBS_HELD,   0},
+        {"/a2/.git/modules", "c", GITSUBS_HELD+1, 1},
+        {"/a3/.git/modules", "",  GITSUBS_DIRS-1, 0},
+        {"/a4/.git/modules", "",  GITSUBS_DIRS,   1},
+    };
+    for (iz i = 0; i < countof(many); i++) {
+        Arena scratch = *a;
+        Os   *big     = newos(&scratch, 1<<22);
+        for (i32 k = 0; k < many[i].n; k++) {
+            vsubmodule(big, &scratch, join(&scratch, many[i].root, istr(&scratch, k)),
+                       many[i].marks);
+        }
+        GitSubs s = gitsubs(big, &scratch, many[i].root);
+        b32 all   = s.keep.len==1 && s.keep[0].path==many[i].root && !s.repos.len;
+        iz  want  = many[i].all ? 0 : many[i].marks.len*many[i].n;
+        expect(t, concat(&scratch, "gitsubs limit ", many[i].root), istr(&scratch, all),
+               istr(&scratch, many[i].all));
+        expect(t, concat(&scratch, "gitsubs limit repos ", many[i].root),
+               istr(&scratch, s.repos.len), istr(&scratch, want));
+    }
+}
+
+// What is said of git's control files that commands changed, where they
+// aren't held (shgitsnap, shgitchanged)
+static void test_gitsums(Test *t)
+{
+    if (HOST_WINDOWS) {
+        return;  // the paths here are POSIX's
+    }
+    Arena  mem = t->perm;  // let go as it returns
+    Arena *a   = &mem;
+    Os    *os  = newos(a, 1<<20);
+    os_mkdirs(os, *a, "/m/.git/modules/x");
+    os_mkdirs(os, *a, "/m/.git/worktrees/w");
+    os_write(os, *a, "/a", "1");
+    os_write(os, *a, "/b", "1");
+    Engine  *e = alloc<Engine>(a);
+    Session *s = alloc<Session>(a);
+    Job     *j = alloc<Job>(a);
+    e->os   = os;
+    s->e    = e;
+    s->perm = carve(a, 1<<16);
+    s->jobs = j;
+    j->state = JOB_DONE;
+
+    // Each step: the list, and what a program changes before the run it is
+    // for, between runs, or in it; then what is said after the run
+    SbGuardPath const fa = {"/a", GUARDP_FILE}, fb = {"/b", GUARDP_FILE},
+                      fc = {"/c", GUARDP_FILE}, wt = {"/m/.git/worktrees/w", GUARDP_DIRNOW},
+                      in = {"/m/.git/modules", GUARDP_DIRNOW};
+    struct {
+        Str name; i32 sandbox; b32 job; SbGuardPath list[3]; i32 n; Str before, during, want;
+    } steps[] = {
+        {"none",            SANDBOX_BWRAP,    0, {fa, fb},     2, "",   "",   ""},
+        {"in a run",        SANDBOX_BWRAP,    0, {fa, fb},     2, "",   "/b", "/b"},
+        {"the user's",      SANDBOX_BWRAP,    0, {fa, fb},     2, "/a", "",   ""},
+        {"made",            SANDBOX_BWRAP,    0, {fa, fb, fc}, 3, "",   "/c", "/c"},
+        {"a job's",         SANDBOX_BWRAP,    1, {fa, fb, fc}, 3, "/a", "",   "/a"},
+        {"a job's, moved",  SANDBOX_BWRAP,    1, {fb, fa},     2, "/a", "",   "/a"},
+        {"a job's, two",    SANDBOX_BWRAP,    1, {fc, fb, fa}, 3, "/b", "/a", "/a, /b"},
+        {"gone from it",    SANDBOX_BWRAP,    1, {fc, fa},     2, "/b", "",   ""},
+        {"back in it",      SANDBOX_BWRAP,    1, {fa, fb, fc}, 3, "",   "",   ""},
+        {"held whole",      SANDBOX_BWRAP,    0, {fa, in},     2, "",   "",   ""},
+        {"another's",       SANDBOX_LANDLOCK, 0, {fa, wt},     2, "",   "",   ""},
+        {"unseen",          SANDBOX_LANDLOCK, 0, {fa, in},     2, "",   "",   "/m/.git/modules"},
+        {"unseen, again",   SANDBOX_LANDLOCK, 0, {fa, in},     2, "",   "",   ""},
+        {"off",             SANDBOX_OFF,      0, {},           0, "",   "",   ""},
+        {"on again",        SANDBOX_BWRAP,    0, {fb, fa},     2, "",   "/a", "/a"},
+    };
+    for (iz i = 0; i < countof(steps); i++) {
+        auto   *k  = &steps[i];
+        SbGuard bg = {};
+        bg.sandbox = k->sandbox;
+        for (i32 n = 0; n < k->n; n++) {
+            bg.gitkeep = push(a, bg.gitkeep, k->list[n]);
+        }
+        j->state = k->job ? JOB_RUN : JOB_DONE;
+        Str text = istr(a, i+2);
+        if (k->before.len) {
+            os_write(os, *a, k->before, text);
+        }
+        if (k->sandbox == SANDBOX_OFF) {
+            s->shgitkeep.len = 0;  // as shellguardfile does
+        } else {
+            Arena scratch = *a;
+            shgitsnap(s, &scratch, &bg);
+        }
+        if (k->during.len) {
+            os_write(os, *a, k->during, text);
+        }
+        Arena scratch = *a;
+        Str   got     = shgitchanged(s, &scratch);
+        Str   want    = k->want;
+        if (want.len) {
+            want = concat(&scratch, concat(&scratch, "[a program changed ", want),
+                          ", which git runs outside any sandbox and this system's cannot hold: "
+                          "tell the user, and look at it before running git]");
+        }
+        expect(t, concat(&scratch, "gitsums ", k->name), got, want);
+    }
+}

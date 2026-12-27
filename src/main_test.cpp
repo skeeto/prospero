@@ -20,6 +20,7 @@ struct VFile {
     i64    mtime;     // os_time when last written
     b32    exists;
     b32    isdir;
+    b32    shut;      // a folder that can't be listed
 };
 
 struct VLink {
@@ -315,11 +316,19 @@ static b32 os_mkdirs(Os *os, Arena, Str path)
     return 1;
 }
 
-static Dirent *os_list(Os *os, Arena *a, Str path, b32)
+static Dirent *os_list(Os *os, Arena *a, Str path, b32, b32 *part)
 {
     Dirent *head = 0;
     if (path.len && path[path.len-1]=='/') {
         path.len--;  // a root's entries, "/x" and "C:/x"
+    }
+    VFile *dir  = vfind(os, path, 0);
+    b32    shut = dir && dir->shut;
+    if (part) {
+        *part = shut;
+    }
+    if (shut) {
+        return 0;
     }
     for (VFile *f = os->files; f; f = f->next) {
         Str p = f->path;
@@ -1123,6 +1132,8 @@ int main(int argc, char **argv)
     test_git(&t);
     test_worktree(&t);
     test_gitbox(&t);
+    test_gitsubs(&t);
+    test_gitsums(&t);
     test_command(&t);
     test_config(&t);
     test_mcp(&t);

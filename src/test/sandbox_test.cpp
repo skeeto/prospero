@@ -212,10 +212,10 @@ static void test_sandbox(Test *t)
                "(deny file-write* file-link (subpath \"/\"))\n")), "1");
         expect(t, "sbpl workspace", istr(a, sbhas(prof,
                "(allow file-write* file-link (subpath \"/w\"))\n")), "1");
-        expect(t, "sbpl git fold", istr(a, sbhas(prof,
-               "(deny file-write* file-link (subpath \"/w/.git/hooks\") (require-all "
-               "(subpath \"/w/.git\") (regex #\"^......./[Hh][Oo][Oo][Kk][Ss](/|$)\")))\n")),
-               "1");
+        Str git = "(deny file-write* file-link (require-all (regex #\"^/[^/]+/[^/]+/("
+                  "[Cc][Oo][Nn][Ff][Ii][Gg]$|[Hh][Oo][Oo][Kk][Ss](/|$))\") (require-any "
+                  "(subpath \"/w/.git\"))))\n";
+        expect(t, "sbpl git fold", istr(a, sbhas(prof, git)), "1");
         expect(t, "sbpl state read", istr(a, sbhas(prof,
                "(deny file-read-data file-clone (subpath \"/state\"))\n")), "1");
         expect(t, "sbpl session read", istr(a, sbhas(prof,
@@ -250,9 +250,86 @@ static void test_sandbox(Test *t)
         for (iz i = 0; i+30 < prof.len; i++) {
             Str at = cuthead(prof, i);
             if (startswith(at, "(allow file-write* file-link (subpath \"/w\")")) allow = i;
-            if (startswith(at, "(deny file-write* file-link (literal \"/w/.git/config\")")) deny = i;
+            if (startswith(at, git)) deny = i;
         }
         expect(t, "sbpl git after workspace", istr(a, allow && deny>allow), "1");
+    }
+
+    // Denies that fold, as text: names in one folder are one regex, and
+    // folders with one regex one statement. Neither for a name that a
+    // regex would not take as it is, nor across a rule of another kind
+    {
+        struct { Str rules, want; } cases[] = {
+            {"f/a/b/config", "D(require-all (regex #\"^/[^/]+/[^/]+/([Cc][Oo][Nn][Ff][Ii][Gg]$)\")"
+                             " (require-any (subpath \"/a/b\"))))\n"},
+            {"f/a/x.y d/a/z f/b/x.y d/b/z",
+             "D(require-all (regex #\"^/[^/]+/([Xx]\\.[Yy]$|[Zz](/|$))\") (require-any"
+             " (subpath \"/a\") (subpath \"/b\"))))\n"},
+            {"f/a/x f/a/b/x f/c/x f/c/y",
+             "D(require-all (regex #\"^/[^/]+/([Xx]$)\") (require-any (subpath \"/a\"))))\n"
+             "D(require-all (regex #\"^/[^/]+/[^/]+/([Xx]$)\") (require-any (subpath \"/a/b\"))))\n"
+             "D(require-all (regex #\"^/[^/]+/([Xx]$|[Yy]$)\") (require-any (subpath \"/c\"))))\n"},
+            {"f/a/x -/a/z f/b/x",
+             "D(require-all (regex #\"^/[^/]+/([Xx]$)\") (require-any (subpath \"/a\"))))\n"
+             "D(literal \"/a/z\"))\n"
+             "D(require-all (regex #\"^/[^/]+/([Xx]$)\") (require-any (subpath \"/b\"))))\n"},
+            {"f/a/x+ d/x f/q\"/x", "D(literal \"/a/x+\"))\nD(subpath \"/x\"))\n"
+             "D(require-all (regex #\"^/[^/]+/([Xx]$)\") (require-any (subpath \"/q\\\"\"))))\n"},
+        };
+        for (iz i = 0; i < countof(cases); i++) {
+            Slice<SandboxRule> rs = {};
+            for (Cut c = {{}, cases[i].rules, 1}; c.ok;) {
+                c = cut(c.tail, ' ');  // f folds, d a folder too, - does not
+                SandboxRule r = {cuthead(c.head, 1), c.head[0]=='d', SBR_DENY, 3,
+                                 c.head[0]!='-', 0};
+                rs = push(a, rs, r);
+            }
+            Buf b(a, 16);  // which grows as the rules are written
+            iz  n   = 0;
+            b32 ok  = sbrules(&b, rs, "D", 0, {}, &n);
+            Str got = finish(&b);
+            Buf want(a);
+            for (Cut c = {{}, cases[i].want, 1}; c.ok && c.tail.len;) {
+                c = cut(c.tail, '\n');
+                print(&want, "(deny D ");
+                print(&want, cuthead(c.head, 1));
+                putbyte(&want, '\n');
+            }
+            expect(t, concat(a, "sbpl folds ", cases[i].rules), ok ? got : Str{}, finish(&want));
+        }
+    }
+
+    // A repository with many submodules: a statement for all at one
+    // depth, and too many of them are still too many
+    {
+        i32 counts[] = {1, 400, 1600};
+        for (i32 n : counts) {
+            SbGuard mg = bg;
+            for (i32 i = 0; i < n; i++) {
+                Str m = concat(a, "/w/.git/modules/libs/m", istr(a, i));
+                mg.gitkeep = push(a, mg.gitkeep, SbGuardPath{concat(a, m, "/config"), GUARDP_FILE});
+                mg.gitkeep = push(a, mg.gitkeep, SbGuardPath{concat(a, m, "/hooks"), GUARDP_DIR});
+            }
+            SandboxPlan p    = sandboxplan(a, &mg, 0);
+            Str         err  = {};
+            Str         prof = sandboxsbpl(a, &p, {}, &err);
+            Str         rule = "([Cc][Oo][Nn][Ff][Ii][Gg]$|";
+            i32         got  = 0;
+            Str         rest = prof;
+            for (iz i = 0; (i = find(rest, rule)) >= 0; rest = cuthead(rest, i+1)) {
+                got++;
+            }
+            Str name = istr(a, n);
+            expect(t, concat(a, "sbpl submodules ", name), istr(a, got), n>1500 ? "0" : "2");
+            expect(t, concat(a, "sbpl submodules why ", name), err,
+                   n>1500 ? Str("too many paths for the sandbox's profile") : Str{});
+            expect(t, concat(a, "sandbox submodule ", name),
+                   istr(a, sandboxallows(&p, "/w/.git/modules/libs/m0/config", 1) +
+                           2*sandboxallows(&p, "/w/.git/modules/libs/m0/hooks/x", 1) +
+                           4*sandboxallows(&p, "/w/.git/modules/libs/m0/index", 1)), "4");
+            expect(t, concat(a, "sandbox submodule pins ", name), istr(a, p.pins.len),
+                   istr(a, n + sandboxplan(a, &bg, 0).pins.len + 2));
+        }
     }
 
     // Other worktrees' records, there now: held by their own names, with no
