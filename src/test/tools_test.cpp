@@ -1019,6 +1019,12 @@ static void test_tools(Test *t)
         Str     j2 = tooljson(a, &te);
         JsonDoc d  = jsonparse(a, j1);
         expect(t, "tooljson stable", istr(a, j1 == j2), "1");
+        // A follow-up's session, only where it can be sent one (#175)
+        Str follow = "send_message to the session its result names";
+        ToolEnv quiet = te;
+        quiet.deny |= (u32)1 << TOOL_MESSAGE;
+        expect(t, "task follow-up", istr(a, find(j1, follow)>0), "1");
+        expect(t, "task no follow-up", istr(a, find(tooljson(a, &quiet), follow)), "-1");
         expect(t, "tooljson valid", istr(a, d.ok*100 + jsonlen(d.root)), istr(a, 100+TOOL_COUNT));
         Json *todo = jsonget(jsonget(jsonat(d.root, TOOL_TODO), "function"), "parameters");
         Json *item = jsonget(jsonget(jsonget(todo, "properties"), "todos"), "items");

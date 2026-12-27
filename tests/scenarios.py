@@ -838,9 +838,9 @@ def compact(names):
     return out
 
 
-# The last line of a subagent's call: how long it worked, and what its
-# context and requests came to (issue #40).
-WORKED = re.compile(r"\n\n\[The subagent worked for [0-9][0-9. a-z]*\."
+# The last line of a subagent's call: its session (#175), how long it
+# worked, and what its context and requests came to (issue #40).
+WORKED = re.compile(r"\n\n\[The subagent( \(session [-0-9a-f]+\))? worked for [0-9][0-9. a-z]*\."
                     r"( Its context peaked at [^]\n]* requests?\.)?\]\Z")
 
 
@@ -3558,6 +3558,12 @@ def command_roles(t):
         t.check(said[1].startswith("yes: [hi]\n"), f"no list {said[1]!r}")
         t.check(said[4].startswith("yes: [hi]\n"), f"plus {said[4]!r}")
         t.check("no: " in said[5] and "not among" in said[5], f"nested plus {said[5]!r}")
+        # A role with neither send_message nor read_session has no use for
+        # its subagent's session, which its call's result leaves out (#175)
+        lead = [k["sid"] for k in kids if k["role"] == "named2"][0]
+        deep = r.all("tool.end", lead)
+        t.check(len(deep) == 1 and "\n\n[The subagent worked for " in deep[0]["text"],
+                f"no session named {deep}")
         for i in (2, 3):
             t.check(said[i].startswith("no: ") and
                     "[command lister] is not among this session's tools" in said[i],
@@ -10202,8 +10208,10 @@ def task_parallel(t):
             f"reports {ends}")
     bysid = {k["sid"]: k["call"] for k in kids}
     t.check(all(bysid.get(e.get("child")) == e["call"] for e in ends), "each names its child")
+    t.check(all(f"\n\n[The subagent (session {e.get('child')}) worked for " in e["text"]
+                for e in ends), f"to the parent too: {ends}")
     t.check(r.last("turn.end", own).get("why") == "done", "the parent ends done")
-    heard = re.sub(r"\n\n\[The subagent worked for [^]]*\]", "",
+    heard = re.sub(r"\n\n\[The subagent [^]]* worked for [^]]*\]", "",
                    r.last("assistant", own)["blocks"][0]["text"])
     t.check(heard == "Both reported: Report: a.txt has 3 lines. / Report: b.txt has 2 lines.",
             "the parent read both")
@@ -10254,7 +10262,7 @@ def task_depth(t):
     t.check(len(refused) == 1 and refused[0]["status"] == "error" and
             "not available in this session" in refused[0]["text"], f"refused {refused}")
     # Each level's report ends with how long it worked
-    heard = re.sub(r"\n\n\[The subagent worked for [^]]*\]", "",
+    heard = re.sub(r"\n\n\[The subagent [^]]* worked for [^]]*\]", "",
                    r.last("assistant", own)["blocks"][0]["text"])
     t.check(heard == "Top heard: Level 1 heard: Level 2 done; its task was refused.",
             f"reports {r.last('assistant', own)}")

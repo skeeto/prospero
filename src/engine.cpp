@@ -28518,14 +28518,21 @@ static Str taskspent(Arena *a, Session *c)
     return finish(b);
 }
 
-// The line after a subagent's report: how long it worked (ms, 0 if not
-// known) and what it spent (taskspent, empty from an older engine).
-static Str spentline(Arena *a, i64 ms, Str spent)
+// The line after a subagent's report: its session, if to be named (sid),
+// how long it worked (ms, 0 if not known) and what it spent (taskspent,
+// empty from an older engine).
+static Str spentline(Arena *a, i64 ms, Str spent, Str sid = {})
 {
-    Buf b(a, 128 + spent.len);
+    Buf b(a, 128 + spent.len + sid.len);
     putbyte(&b, '[');
-    if (ms > 0) {
-        print(&b, "The subagent worked for ");
+    if (ms>0 || sid.len) {
+        print(&b, "The subagent");
+        if (sid.len) {
+            print(&b, " (session ");
+            print(&b, sid);
+            print(&b, ")");
+        }
+        print(&b, " worked for ");
         printelapsed(&b, ms);
         print(&b, spent.len ? Str(". ") : Str("."));
     }
@@ -28733,8 +28740,13 @@ static void taskflush(Session *s, Arena scratch)
             text = concat(&a, concat(&a, text, "\n\n"), t->wtline);
         }
         if (t->took || t->spent.len) {
+            // Its session, for tools that take one: neither reaches
+            // another host's (#175)
+            b32 named = !t->host.len && (tooloffered(&s->te, TOOL_MESSAGE) ||
+                                         tooloffered(&s->te, TOOL_READSESS));
             text = concat(&a, concat(&a, text, "\n\n"),
-                          spentline(&a, t->took/MS, t->spent));
+                          spentline(&a, t->took/MS, t->spent,
+                                    named ? t->child : Str{}));
         }
         s->callstart = t->start;
         s->callurls  = t->urls;

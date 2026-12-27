@@ -873,6 +873,12 @@ static Str taskdesc(Arena *a, ToolEnv *te)
                            "git worktree and branch (Worktrees, below)") : Str{});
     print(&b, ": never give two of them, or one and yourself, the same files "
               "to change.");
+    if (tooloffered(te, TOOL_MESSAGE)) {
+        print(&b, " A subagent that has reported keeps its context: to ask it "
+                  "more or have it go on, as for a second review, "
+                  "send_message to the session its result names, rather than "
+                  "start another.");
+    }
     if (te->roles.len) {
         print(&b, " Roles:");
         print(&b, te->roles);

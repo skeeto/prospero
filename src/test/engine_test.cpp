@@ -1991,6 +1991,10 @@ static void testtaskspent(Test *t)
     expect(t, "line old", spentline(&a, 1500, {}), "[The subagent worked for 1.5 s.]");
     expect(t, "line untimed", spentline(&a, 0, "Its context peaked at 8.5k."),
            "[Its context peaked at 8.5k.]");
+    expect(t, "line session",
+           spentline(&a, 372000, "Its context peaked at 8.5k.", "20260101-000001-bbbb"),
+           "[The subagent (session 20260101-000001-bbbb) worked for 6 min 12 s. "
+           "Its context peaked at 8.5k.]");
 }
 
 // fs.read, fs.stat and dir through command(), on fswork's pool: with no

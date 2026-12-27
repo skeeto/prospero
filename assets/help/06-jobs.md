@@ -153,7 +153,9 @@ allowed directories, and cancelling the parent cancels it.
 After a subagent's report, the parent is told what the task took: how
 long it worked, the most of its context window it used, how often it
 compacted, and how many requests it made. A parent that hands out a
-large job in pieces can size the next piece by it.
+large job in pieces can size the next piece by it. It is also told the
+subagent's session, unless that is on another host, so that it can send
+it a message.
 
 ### Subagents in the background
 

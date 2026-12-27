@@ -7579,9 +7579,16 @@ def child_sid(req):
     return child_sids(req)[0]
 
 
+def reported_sid(req):
+    """The subagent a task's result names after its report (#175)."""
+    return re.findall(r"\[The subagent \(session ([-0-9a-f]+)\) worked for ",
+                      "\n".join(tool_results(req)))[-1]
+
+
 def sc_task_review(model, n, req):
-    # A todo list, a reviewer, then a message to it for a second look,
-    # and the turn's end to wait for that, in words that announce work
+    # A todo list, a reviewer, then a message to it for a second look, at
+    # the session its result names, and the turn's end to wait for that,
+    # in words that announce work
     if n == 0:
         yield from tool(model, n, "todo_write", {"todos": [
             {"content": "address the review", "status": "in_progress"}]})
@@ -7589,13 +7596,11 @@ def sc_task_review(model, n, req):
         yield from tool(model, n, "task", {"description": "Reviewer", "prompt": "Review it.",
                                            "model": second(model)})
     elif n == 2:
-        yield from tool(model, n, "sessions", {})
-    elif n == 3:
-        yield from tool(model, n, "send_message", {"to": child_sid(req),
+        yield from tool(model, n, "send_message", {"to": reported_sid(req),
                                                    "text": "Fixed: look again."})
-    elif n == 4:
+    elif n == 3:
         yield from answer(model, "Let me wait for the reviewer to finish.")
-    elif n == 5:
+    elif n == 4:
         yield from tool(model, n, "todo_write", {"done": ["address the review"]})
     else:
         yield from answer(model, "Heard: " + last_user(req)[:300])
