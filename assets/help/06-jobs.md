@@ -51,9 +51,13 @@ While it may resume, the agent is told so, and that it may end its turn
 to wait for a job rather than check on it. One that reads a running
 job's output again with nothing new, or runs only `sleep` while a job
 runs, is told plainly to stop and end its turn. A turn that ends saying
-it will wait for a job it started isn't pushed to go on.
+it will wait for a job it started isn't pushed to go on, nor one that
+waits for news from a plugin it used.
 
-Closing a session stops its jobs, and so does quitting.
+Closing a session stops its jobs, and so does quitting. Another
+session's message or a plugin's news may start a turn in a session that
+isn't open. What that leaves running goes on, and its end starts the
+next turn, until you open the session and close it.
 
 ## Subagents
 

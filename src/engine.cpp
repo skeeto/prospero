@@ -401,6 +401,8 @@ struct Notice {
     i64 queued;  // the log's seq when queued: a rewind gives back one
                  // queued before the turn it rewinds (cutnotices)
     i64 recut;   // the cut that gave it back, which an uncut takes back
+    b32 held;    // the user was told that it waits, and those with it, as
+                 // auto_resume keeps them from starting a turn (heldnote)
 };
 
 // What came that may start a turn in an idle session (Session.wake)
@@ -567,6 +569,7 @@ struct Parked {
     iz  lock;      // still held, -1 if none
     b32 attended;
     b32 closed;
+    b32 alone;
     b32 forget;
     Str blwhich;   // a built-in endpoint that may hold a sequence of its
                    // (Session.blwhich), else null
@@ -1215,6 +1218,8 @@ struct Session {
                              // no such file (keepwaiting)
     b32          closed;     // the frontend closed it, or it was never open
                              // here: no jobs, nor turns for them
+    b32          alone;      // but that it was woken since (beginturn), and
+                             // has both, until it is closed again
     Slice<Notice> notices;   // delivered at the next request
     // Messages between sessions
     i32          hop;        // messages since user input, for this turn
@@ -1332,7 +1337,8 @@ struct Session {
     PlugTool    *plugtool;   // the call running's (S_TOOL), else null
     i64          plugtooljob;// its job's serial, plugserial's
     i64          svturn;     // the latest turn that called a tool of a plugin
-                             // with a service that runs (jobwaiting)
+                             // that works by itself, or read its notice
+                             // (plugwaiting)
     Slice<Str>   agentnotes; // what its plugin could not do for the agent (agentnote)
     i64          agentmore;  // and how many more
     // The web (see "Web")
@@ -2372,11 +2378,14 @@ static void replayspend(Session *s, i32 ev, Json *j, b32 gone)
 // A turn in the log that a job's end, a terminal's or a plugin's notice
 // began in the last hour, rewound or not: it still counts for auto_resume
 // once the session has left memory, as an idle one does, or Prospero was
-// restarted.
+// restarted. Those a fork has from the original are not its own.
 static void replayresumed(Session *s, i32 ev, Json *j)
 {
     Str via = jsonstr(jsonget(j, "via"));
-    if (ev!=EV_TURN || !(via=="job" || via=="terminal" || via=="plugin")) {
+    if (ev==EV_TITLE && jsonget(j, "copy_of")->type==JSON_STRING) {
+        s->resumed = {};  // the copy ends here (logcopy)
+        return;
+    } else if (ev!=EV_TURN || !(via=="job" || via=="terminal" || via=="plugin")) {
         return;
     }
     i64 ago = (os_time(s->e->os) - jsonint(jsonget(j, "ts"), 0)) * MS;
@@ -2690,6 +2699,7 @@ static b32  termwaiting(Session *);
 static void grantheed(Session *, Arena);
 static void putgrant(JsonOut *, Grant);
 static iz   grantsize(Grant);
+static Plugin *plugnamed(Engine *, Str);
 static void deliver(Session *s, Arena scratch)
 {
     planheed(s, scratch);
@@ -2763,6 +2773,10 @@ static void deliver(Session *s, Arena scratch)
         m.text = n->text;
         addmsg(s, m);
         webnotenotice(s, a, n->kind, n->text, n->urls);
+        if (n->kind == "plugin") {
+            Plugin *p = plugnamed(s->e, n->from);
+            s->svturn = p && plugserving(p) ? s->turn : s->svturn;
+        }
         if (n->kind == "mode") {
             s->modeheard = n->mode;
         }
@@ -11391,9 +11405,10 @@ static b32 mayresume(Session *s)
     return !s->e->quitting && !s->readonly && ok;
 }
 
+// Whether the end of a job, or of a terminal's command, may start one.
 static b32 canresume(Session *s)
 {
-    return !s->closed && mayresume(s);
+    return (!s->closed || s->alone) && mayresume(s);
 }
 
 // Whether a plugin's notice may start one: as a message does, also in a
@@ -11431,6 +11446,14 @@ static b32 jobwake(Session *s)
     return may && s->notices.len;
 }
 
+// Whether auto_resume alone keeps that from starting one.
+static b32 jobheld(Session *s)
+{
+    b32 live = !s->closed || s->alone || (s->wake&WAKE_PLUGIN && s->e->stays);
+    return s->wake && live && s->notices.len && !s->readonly && !s->e->quitting &&
+           !mayresume(s);
+}
+
 // How many subagents of s, here or on another host, work in the
 // background: each one's report starts a turn of s's.
 static i32 kidsowed(Session *s)
@@ -11450,17 +11473,26 @@ static b32 kidwaiting(Session *s)
     return kidsowed(s) || taskwake(s);
 }
 
+// Whether s may end its turn to wait for a plugin that works by itself
+// (prospero_service): in this turn it called a tool of such a one, and
+// may have asked to be told of something, or sent what gets an answer, or
+// it read that one's notice, and may wait for the next. Never a subagent,
+// whose turn's end is its report, after which nobody tells it anything.
+static b32 plugwaiting(Session *s)
+{
+    b32 sub = s->pcall.len || s->rparent.len;
+    return s->svturn==s->turn && !sub && plugwakes(s);
+}
+
 // A job begun in this turn still runs, and its end may start the next,
-// or a subagent's report will: the agent may end its turn to wait for
-// it, and is not nudged on. Of the jobs, only this turn's: a server from
-// an earlier one shouldn't silence the nudge for good. Of the subagents,
-// any: they end, and with two at work the first one's report starts a
-// turn in which it waits for the second. Likewise once it called a tool
-// of a plugin that works by itself (prospero_service) in this turn: it
-// may have asked to be told of something, or sent what gets an answer.
+// or a subagent's report will, or a plugin's notice: the agent may end
+// its turn to wait for it, and is not nudged on. Of the jobs, only this
+// turn's: a server from an earlier one shouldn't silence the nudge for
+// good. Of the subagents, any: they end, and with two at work the first
+// one's report starts a turn in which it waits for the second.
 static b32 jobwaiting(Session *s)
 {
-    if (kidwaiting(s) || (s->svturn==s->turn && plugwakes(s))) {
+    if (kidwaiting(s) || plugwaiting(s)) {
         return 1;
     } else if (!canresume(s)) {
         return 0;
@@ -11482,21 +11514,22 @@ static void autoresume(Session *s, Arena scratch, Str via = "job")
 }
 
 // Why the end of what (a background job) started no turn, and what to
-// do about it; or what else happened (how).
+// do about it; or what else happened (how), and when.
 static Str resumespent(Session *s, Arena *a, Str what = "a background job",
-                       Str how = "ended")
+                       Str how = "ended", Str when = "while this session was idle")
 {
     i64 cap = resumecap(s->e);
-    Buf b(a, 512);
+    Buf b(a, 512 + what.len);
     print(&b, what);
     putbyte(&b, ' ');
     print(&b, how);
-    print(&b, " while this session was idle, ");
+    putbyte(&b, ' ');
+    print(&b, when);
     if (cap == 0) {
-        print(&b, "and [tools] auto_resume = 0 keeps it from starting a turn "
+        print(&b, ", and [tools] auto_resume = 0 keeps it from starting a turn "
                   "by itself");
     } else {
-        print(&b, "but it already started ");
+        print(&b, ", but the session already started ");
         print(&b, resumedhour(s));
         print(&b, " turns by itself in the last hour, as many as [tools] "
                   "auto_resume allows");
@@ -11505,6 +11538,29 @@ static Str resumespent(Session *s, Arena *a, Str what = "a background job",
               "auto_resume, or set it to -1 for no limit, to have the "
               "session go on by itself.");
     return finish(&b);
+}
+
+// Say so, of what came by via, as autoresume has it, and the plugin whose
+// notice it is: once for all that wait, which the next turn reads.
+static void heldnote(Session *s, Arena scratch, Str via, Str plugin, Str when)
+{
+    Notice *last = 0;
+    for (iz i = 0; i < s->notices.len; i++) {
+        Notice *n = &s->notices[i];
+        if (n->held) {
+            return;
+        }
+        last = noticewakes(n->kind) ? n : last;
+    }
+    if (last) {
+        last->held = 1;
+    }
+    Str what = via=="job"      ? Str("a background job") :
+               via=="terminal" ? Str("a terminal command it waited for") :
+               concat(&scratch, "A notice from the plugin ", plugin);
+    Str how  = via=="plugin" ? Str("came") : Str("ended");
+    Str why  = resumespent(s, &scratch, what, how, when);
+    note(s, scratch, "info", why);
 }
 
 static Str jobnotice(Session *s, Arena *a, Job *j, i64 bytes)
@@ -11662,7 +11718,7 @@ static void jobend(Session *s, Arena scratch, Job *j)
     s->wake |= WAKE_JOB;
     if (resume) {
         autoresume(s, scratch);
-    } else if (!busy(s) && !s->closed && !s->e->quitting) {
+    } else if (!busy(s) && jobheld(s)) {
         Str why = resumespent(s, &scratch);
         note(s, scratch, "info", why);
     }
@@ -12458,8 +12514,8 @@ static b32 todoforgot(Session *s)
 
 // At the end of a turn: items left undone are a reason to go on. Returns
 // 1 if the agent was nudged, and the next step began. An agent waiting
-// for a background job or a subagent is not: the job's end or the
-// subagent's report brings it back. The nudge is one line, as
+// for a background job, a subagent or a plugin is not: the job's end, the
+// report or the notice brings it back. The nudge is one line, as
 // todo_write's result: the agent has the items from its own calls, and
 // listing them cost every nudge input tokens (#47). Only after a
 // compaction took the list out of its history are they listed.
@@ -12467,7 +12523,7 @@ static b32 todonudge(Session *s, Arena scratch)
 {
     Str left = todoleft(&scratch, s->todos);
     if (!left.data || (jobsrunning(s) && canresume(s)) || termwaiting(s) ||
-            kidwaiting(s)) {
+            kidwaiting(s) || plugwaiting(s)) {
         return 0;
     }
     iz  open   = 0;
@@ -23434,7 +23490,6 @@ static b32 plugtoolcall(Session *s, Arena scratch, PlugTool *pt)
     dbgcalled(e->os, p->dbg, 0, c->name, c->args);
     s->plugtool    = pt;
     s->plugtooljob = serial;
-    s->svturn      = p->hasservice && e->stays ? s->turn : s->svturn;
     setstate(s, S_TOOL);
     arm(s, T_TOOL, p->conf.tooltimeout + 10*SEC);
     return 0;
@@ -23473,6 +23528,7 @@ static void plugtooled(PlugCtx *c, Plugin *p, PlugJob *j, PlugResult *r)
     Str shown = r->display.len ? cleanoutput(&scratch, r->display) : Str{};
     s->calldisplay    = webclean(&scratch, shown);  // no escapes, nor invisibles
     s->calldisplaydir = s->calldisplay.len ? p->conf.datadir : Str{};
+    s->svturn         = !r->code && plugserving(p) ? s->turn : s->svturn;
     plugtoolend(s, scratch, r->code ? Str("error") : Str("ok"), t.text, t.spill, t.bytes);
 }
 
@@ -24240,7 +24296,8 @@ static void agentfetch(Session *s, PlugSlot *ps, Arena scratch)
 // A notice reaches a session that isn't open too, as a message does
 // (toolmessage), or a plugin that waits for mail could tell nobody after
 // a restart. Loaded for it, the session is closed: no frontend answers
-// what it asks, so that is denied. Left waiting, the notice is kept in
+// what it asks, so that is denied. Woken, it goes on by itself, its jobs'
+// ends starting turns too (alone). Left waiting, the notice is kept in
 // the session's waiting sidecar, and the session leaves memory again.
 
 enum : i32 {
@@ -24349,28 +24406,26 @@ static void plugnotice(Engine *e, PlugSlot *ps, Arena scratch)
     for (iz i = 0; i < s->notices.len; i++) {
         waiting += s->notices[i].kind=="plugin" && s->notices[i].from==p->name;
     }
+    b32 full = waiting >= PLUG_NOTICES;
     Str text = trim(webclean(&scratch, cleanoutput(&scratch, q->data)));
-    i32 err  = waiting>=PLUG_NOTICES ? PLUG_ELIMIT : text.len ? 0 : PLUG_EINVAL;
+    i32 err  = full ? PLUG_ELIMIT : text.len ? 0 : PLUG_EINVAL;
     if (!err) {
         Str nonce = q->mode&PLUG_OUTSIDE ? webnonce(&scratch, os_random(e->os)) : Str{};
         notify(s, "plugin", plugnoticetext(&scratch, p->name, text, nonce), 0);
         s->notices[s->notices.len-1].from = clone(&s->perm, p->name);
     }
     plugagentdone(ps, err, {});
-    if (t.fresh && (err || !wake || !plugwakes(s))) {
-        s->forget = 1;  // once its notices are kept (keepwaiting)
-    }
 
-    if (!err && wake) {
-        s->wake |= WAKE_PLUGIN;
-        if (!busy(s) && plugwakes(s)) {
-            autoresume(s, scratch, "plugin");
-        } else if (!busy(s) && !waiting && !mayresume(s)) {
-            // Told once for the notices that wait, not for each
-            Str why = resumespent(s, &scratch, concat(&scratch, "A notice from the plugin ",
-                                                      p->name), "came");
-            note(s, scratch, "info", why);
-        }
+    // One too many wakes the session too, for those that wait: they may
+    // have come while auto_resume held them back
+    s->wake |= wake && (!err || full) ? WAKE_PLUGIN : 0;
+    if (!busy(s) && wake && jobwake(s)) {
+        autoresume(s, scratch, "plugin");
+    } else if (!busy(s) && wake && jobheld(s)) {
+        heldnote(s, scratch, "plugin", p->name, "while this session was idle");
+    }
+    if (!busy(s) && t.fresh) {
+        s->forget = 1;  // once its notices are kept (keepwaiting)
     }
 }
 
@@ -24411,11 +24466,11 @@ static i64 plugsaw(Session *s, PlugSlot *ps, Arena scratch)
 // Whether the agent goes on after its latest answer with no word from the
 // user: in a turn under way, but for a compaction's own, or in the one
 // that starts when a job, a terminal's command or a subagent that works
-// in the background ends.
+// in the background ends, or that a plugin's notice may start.
 static b32 goeson(Session *s)
 {
     return (busy(s) && !s->turncompact) || jobsrunning(s) || termwaiting(s) ||
-           kidsowed(s);
+           kidsowed(s) || plugwaiting(s);
 }
 
 // A compaction of session s that a plugin asks for (prospero_compact):
@@ -26242,6 +26297,7 @@ static void beginturn(Session *s, Arena scratch, Str via)
 {
     if (s->closed) {
         relisted(s->e, scratch);  // open in none, they show it as listed
+        s->alone |= s->e->stays && (via=="plugin" || via=="message" || via=="task");
     }
     asideend(s, scratch);  // the turn has the slot
     s->apprno    = {};  // refused for that turn: asked again
@@ -26379,6 +26435,7 @@ static void endturn(Session *s, Arena scratch, Str why, Str err)
     i32 mhop   = !input && why!="cancel" ? msgwake(s) : 0;
     b32 twake  = !input && why!="cancel" && taskwake(s);
     b32 resume = mhop || twake || (!input && why!="cancel" && jobwake(s));
+    b32 held   = !input && why!="cancel" && !s->intask && jobheld(s);
     {
         Arena a = scratch;
         Buf   b(&a, 256 + err.len);
@@ -26441,16 +26498,26 @@ static void endturn(Session *s, Arena scratch, Str why, Str err)
         beginturn(s, scratch, "message");
     } else if (twake) {
         beginturn(s, scratch, "task");  // a subagent in the background
-    } else if (resume) {
+    } else if (resume || held) {
         // For a job's end, else a terminal's command's, else a plugin's
-        // notice: others wait too, as after a compaction's own turn
-        Str via = "plugin";
+        // notice, of those that came in this turn: others wait too, as
+        // after a compaction's own turn, and of them the user knows
+        Str via    = {};
+        Str plugin = {};
         for (iz i = 0; i < s->notices.len; i++) {
-            Str k = s->notices[i].queued>=s->turnfrom ? s->notices[i].kind : Str{};
-            via = k=="job" || (k=="terminal" && !(via=="job")) ? k : via;
+            Notice *n = &s->notices[i];
+            Str     k = n->queued>=s->turnfrom ? n->kind : Str{};
+            via    = k=="job" || (k=="terminal" && !(via=="job")) ||
+                     (k=="plugin" && !via.len) ? k : via;
+            plugin = k=="plugin" ? n->from : plugin;
         }
-        autoresume(s, scratch, via);
-    } else if (s->closed) {
+        if (resume) {
+            autoresume(s, scratch, via.len ? via : Str("plugin"));
+        } else if (via.len) {
+            heldnote(s, scratch, via, plugin, "as this turn ended");
+        }
+    }
+    if (!busy(s) && s->closed && !s->alone) {
         stopjobs(s, scratch, 0);  // started after the session closed
     }
     if (!busy(s) && why=="done") {
@@ -30389,7 +30456,8 @@ static b32 taskbudget(Session *s, Arena scratch)
 // forgotten but for what its log does not hold (Parked), still holding
 // its lock, and the next command that names it revives it from its log.
 // One with something going on in the background, a job, a notice to
-// deliver or a report to make, is not parked.
+// deliver or a report to make, is not parked. But a closed one that only
+// such a notice keeps is forgotten: it is opened again to read it.
 
 static Session *loadsession(Engine *, Arena, Str sid, Str model, Str which,
                             i64 *firstnew, iz held, b32 attended);
@@ -30404,8 +30472,10 @@ static i64 parkafter(Engine *e)
 // summary's (Parked), with those that follow one (reheed), which its
 // revival makes again from the session's state as it replays. Others
 // wait to be told, with nowhere else to wait (#124: a manual /compact's
-// kept a session in memory for good).
-static b32 parknotices(Session *s)
+// kept a session in memory for good), but for those that its sidecar has
+// (keepwaiting): with kept, these may go too, for a load to take back.
+static b32 noticekept(Str kind);
+static b32 parknotices(Session *s, b32 kept)
 {
     b32 summary = 0;
     for (iz i = 0; i < s->notices.len; i++) {
@@ -30416,21 +30486,22 @@ static b32 parknotices(Session *s)
         b32  anew  = k=="mode" || k=="shell" || k=="grants";
         b32  heeds = k=="worktree" || k=="moved" ||
                      k=="instructions" || k=="memory" || k=="skills";
-        if (!anew && !(k=="compacted") && !(summary && heeds)) {
+        if (!anew && !(k=="compacted") && !(summary && heeds) &&
+                !(kept && noticekept(k))) {
             return 0;
         }
     }
     return 1;
 }
 
-static b32 parkable(Session *s)
+static b32 parkable(Session *s, b32 kept = 0)
 {
     for (Job *j = s->jobs; j; j = j->next) {
         if (j->state != JOB_DONE) {
             return 0;
         }
     }
-    return !busy(s) && !s->intask && parknotices(s) && !s->queued.len &&
+    return !busy(s) && !s->intask && parknotices(s, kept) && !s->queued.len &&
            !s->steers.len && !s->http && !s->ctl && s->slot==SLOT_NONE &&
            !s->plugcp.plugin.len &&  // it waits for the next turn
            !skillfetching(s) && !s->tailing && !s->e->quitting &&
@@ -30446,6 +30517,7 @@ static void park(Engine *e, Session *s)
     k.lock     = s->lock;
     k.attended = s->attended;
     k.closed   = s->closed;
+    k.alone    = s->alone;
     k.forget   = s->forget;
     k.blwhich  = s->blwhich.len ? clone(&e->perm, s->blwhich) : Str{};
     k.blpeer   = s->blpeer;
@@ -30531,6 +30603,7 @@ static Session *revive(Engine *e, Arena scratch, Str sid, Str model,
     if (s) {
         s->attended = k.attended;
         s->closed   = k.closed;
+        s->alone    = k.alone;
         s->forget   = k.forget;
         s->blwhich  = k.blwhich;
         s->blpeer   = k.blpeer;
@@ -33195,7 +33268,7 @@ static void keepwaiting(Session *s, Arena scratch)
         Notice *n = &s->notices[i];
         if (noticekept(n->kind)) {
             u64 v[] = {hash(n->kind), (u64)n->queued, (u64)n->recut, (u64)n->hop,
-                       (u64)n->job, n->key, (u64)n->text.len};
+                       (u64)n->job, n->key, (u64)n->text.len, (u64)n->held};
             sig  = (sig ^ hash(Str{(u8 *)v, (iz)sizeof(v)}))*1111111111111111111u | 1;
             size += 512 + n->text.len + n->text.len/8;
         }
@@ -33224,6 +33297,9 @@ static void keepwaiting(Session *s, Arena scratch)
             if (n->key) {
                 putintkey(&w, "key", (i64)n->key);
             }
+            if (n->held) {
+                putintkey(&w, "held", 1);
+            }
             putstrkey(&w, "text", n->text);
             puturls(&w, n->urls);
             putend(&w);
@@ -33245,6 +33321,7 @@ static Slice<Notice> getwaiting(Engine *e, Arena *a, Arena scratch, Str sid)
         Notice n = getnotice(a, j);
         n.recut  = jsonint(jsonget(j, "recut"), 0);
         n.key    = (u64)jsonint(jsonget(j, "key"), 0);
+        n.held   = jsonflag(jsonget(j, "held"), 0);
         if (noticekept(n.kind)) {
             r = push(a, r, n);
         }
@@ -38514,6 +38591,7 @@ static void command(Engine *e, Arena scratch, Str line)
         disarm(s, T_TAIL);
         if (!s->readonly) {
             s->closed = 1;
+            s->alone  = 0;
             stopjobs(s, scratch, 0);
             if (s->forget) {
                 stopkids(s, scratch);
@@ -39070,10 +39148,12 @@ static void ontimer(Session *s, Arena scratch, i32 t)
     case T_PARK:
         if (busy(s)) {
             return;  // its turn's end arms it again
-        } else if (!parkable(s)) {
-            arm(s, T_PARK, parkafter(e));
-        } else {
+        } else if (parkable(s)) {
             s->parkme = 1;  // parked outside the loop over sessions
+        } else if (s->closed && parkable(s, 1) && !termwaiting(s)) {
+            s->forget = 1;  // and forgotten there
+        } else {
+            arm(s, T_PARK, parkafter(e));
         }
         return;
     }

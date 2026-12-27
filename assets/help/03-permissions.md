@@ -436,7 +436,9 @@ saying why.
 A session is attended while a window has it open. One nobody is
 watching cannot ask: its asks are denied at once. That is so for
 `prospero run`, for evals, and for a window closed with "Keep running
-in background", until a window opens the session again.
+in background", until a window opens the session again. So it is for a
+session that isn't open, but in which another session's message or a
+plugin's news started a turn.
 
 ## Temporary directories
 

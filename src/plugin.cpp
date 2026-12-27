@@ -544,7 +544,8 @@ struct Plugin {
                                 // isn't being unloaded
     iz             svlock;      // its lock, -1 without it
     i64            svlockat;    // os_ticks to try for that again
-    b32            svelse;      // the last try failed: another engine has it
+    b32            svelse;      // the last try failed: another engine has it,
+                                // or it can't be had at all
     b32            svsaid;      // its log says that it is called
     i64            svdue;       // os_ticks its next call is due
     i64            svbegan;     // and its latest one began
@@ -5993,6 +5994,13 @@ static void plugrecinput(PlugSlot *m)
 static b32 plugserves(Plugin *p)
 {
     return p->hasservice && p->begun && !p->logto && p->conf.lockpath.len;
+}
+
+// Whether it works by itself here, as far as is known: not where another
+// engine calls its service.
+static b32 plugserving(Plugin *p)
+{
+    return plugserves(p) && !p->svelse;
 }
 
 // When its service needs a step next, with none of its calls running, in

@@ -31754,33 +31754,61 @@ def plugin_service_one(t):
     t.check(rc == 0, f"headless exit {rc}")
 
 
-@scenario(bound=15)
+@scenario(bound=30)
 def plugin_service_waits(t):
     """An agent that ends its turn to wait for an answer isn't told to go
-    on, once it called a tool of a plugin that works by itself in that
-    turn; else it is, as nothing would bring it back."""
+    on, though it has todo items left, once it called a tool of a plugin
+    that works by itself in that turn, or a notice of one began it. Else
+    it is, as nothing would bring it back: in a turn without either, in a
+    subagent, which would report that it waits, and in an engine where
+    the plugin doesn't, as another calls its service."""
     plugin(t, "x", "testserve")
+
+    def nudged(h, sid):
+        return [n["kind"] for n in h.all("nudge", sid)]
+
     h = t.headless()
+    b = None
     try:
-        sid = msgnew(t, h)
+        sid, ctl = msgnew(t, h), msgnew(t, h)
         h.send("prompt", sid=sid, text="ask them")
         end = turnend(h, sid, 1)
-        t.check(end["why"] == "done" and not h.all("nudge", sid) and len(t.requests()) == 2,
-                f"let be: {end}, {h.all('nudge', sid)}")
-        h.send("prompt", sid=sid, text="and now?")
+        t.check(end["why"] == "done" and not nudged(h, sid) and len(t.requests()) == 3,
+                f"let be: {end}, {nudged(h, sid)}")
+        t.check(servetell(t, h, ctl, 1, sid, "not yet") == 0, "told")
         turnend(h, sid, 2)
-        t.check([n["kind"] for n in h.all("nudge", sid)] == ["stop"],
-                f"reminded: {h.all('nudge', sid)}")
+        t.check(h.all("turn", sid)[-1].get("via") == "plugin" and not nudged(h, sid),
+                f"let be again: {h.all('turn', sid)[-1]}, {nudged(h, sid)}")
+        h.send("prompt", sid=sid, text="and now?")
+        turnend(h, sid, 3)
+        t.check(nudged(h, sid)[:2] == ["stop", "todo"], f"reminded: {nudged(h, sid)}")
+
+        h.send("prompt", sid=ctl, text=plugcalls(("task", {"description": "Ask",
+                                                           "prompt": "ask one"})))
+        report = h.wait(lambda e: e.get("ev") == "tool.end" and e.get("sid") == ctl and
+                        e.get("child"))
+        t.check(nudged(h, report["child"]) == ["stop"] and
+                report["text"].startswith("There is nothing to do until then."),
+                f"a subagent: {nudged(h, report['child'])}, {report}")
+
+        b = t.headless()
+        plugwait(b, "x", lambda p: p.get("service", {}).get("state") == "elsewhere")
+        sid = msgnew(t, b)
+        b.send("prompt", sid=sid, text="ask one")
+        turnend(b, sid, 1)
+        t.check(nudged(b, sid) == ["stop"], f"where it isn't called: {nudged(b, sid)}")
     finally:
         rc = h.close()
+        rc = b.close() or rc if b else rc
     t.check(rc == 0, f"headless exit {rc}")
 
 
-def servetell(t, h, ctl, flags, sid, text):
+def servetell(t, h, ctl, flags, sid, text, do="tell"):
     """Have testserve's service leave sid's agent a notice, by a call of its
-    tool in the session ctl. What prospero_notify returned to it."""
+    tool in the session ctl, or with do="fill", as many as it may. What
+    prospero_notify returned to it, the last time."""
     n = pluglog(t, "x").count("tell -> ")
-    h.send("prompt", sid=ctl, text=plugcalls(("tv_do", {"text": f"tell {flags} {sid} {text}"})))
+    h.send("prompt", sid=ctl, text=plugcalls(("tv_do", {"text": f"{do} {flags} {sid} {text}"})))
     end = time.monotonic() + 15
     while pluglog(t, "x").count("tell -> ") == n:
         if time.monotonic() > end:
@@ -31881,16 +31909,23 @@ def plugin_tell(t):
     t.check(rc == 0, f"headless exit {rc}")
 
 
-@scenario(conf={"_tools": {"auto_resume": 1}}, bound=30)
+@scenario(conf={"_tools": {"auto_resume": 1}}, bound=40)
 def plugin_tell_cap(t):
     """A turn that a plugin's notice started counts for auto_resume's hour
     also once the session has left memory, idle or as Prospero restarted:
     past the cap, a notice waits for the next prompt, and a note in the
-    session says so."""
+    session says so, once for all that wait. So it does as a turn ends
+    during which one came. A fork's own turns are counted anew. Where as
+    many wait as may, one more is refused, but once the user allows more
+    turns, it has the agent read those."""
     plugin(t, "x", "testserve")
 
     def turns():
         return [e["n"] for e in logged(t, sid) if e["ev"] == "turn"]
+
+    def notes():
+        return [e["text"] for e in logged(t, sid) if e["ev"] == "note" and
+                "already started 1 turns by itself" in e["text"]]
 
     h = t.headless(env={"PROSPERO_TEST_MINUTE_MS": "100"})  # it parks after 7
     try:
@@ -31918,11 +31953,79 @@ def plugin_tell_cap(t):
         t.check(servetell(t, h, ctl, 1, sid, "three") == 0, "told after a restart")
         t.check(listentry(h, sid).get("state") == "closed" and turns() == [1, 2],
                 f"nor then: {listentry(h, sid)}, {turns()}")
+        t.check(len(notes()) == 1, f"said once: {notes()}")
         t.check(h.call("open", sid=sid).get("ok") == 1, "opened")
         h.send("prompt", sid=sid, text="hi again")
         turnend(h, sid, 3)
         t.check(all(requested(t, f"Notice from the plugin x:\n{k}") for k in ("two", "three")),
                 "both read with the next prompt")
+
+        h.send("prompt", sid=sid, text="slowly")
+        t.check(servetell(t, h, ctl, 1, sid, "four") == 0, "told as it answers")
+        turnend(h, sid, 4)
+        h.call("status")
+        t.check(len(notes()) == 2 and
+                notes()[1].startswith("A notice from the plugin x came as this turn ended, but "),
+                f"said as it ended: {notes()[1:]}")
+
+        fork = h.call("fork", sid=sid)["sid"]
+        t.check(servetell(t, h, ctl, 1, fork, "five") == 0, "a fork told")
+        turnend(h, fork, 5)
+        t.check(h.all("turn", fork)[-1].get("via") == "plugin", "which starts its first")
+
+        t.check(servetell(t, h, ctl, 1, sid, "more", do="fill") == -7, "as many as may wait")
+        conf = t.host.read(t.config)
+        t.host.write(t.config, conf.replace("auto_resume = 1", "auto_resume = 2"))
+        t.check(servetell(t, h, ctl, 1, sid, "too many") == -7, "one more")
+        turnend(h, sid, 5)
+        got = [e["text"].split("\n")[-1] for e in h.all("notice", sid)][-8:]
+        t.check(h.all("turn", sid)[-1].get("via") == "plugin" and
+                got == ["four"] + ["more"] * 7 and len(notes()) == 2, f"read then: {got}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=30)
+def plugin_tell_job(t):
+    """A session that nobody has open, which a plugin's notice wakes, keeps
+    a job it leaves in the background, and the job's end starts another
+    turn, as the agent is told it will. Once the user closes it, the job
+    ends, and starts none. A notice that waits there keeps it in memory
+    no longer than it would stay without."""
+    plugin(t, "x", "testserve")
+
+    def vias():
+        return [e.get("via") for e in logged(t, sid) if e["ev"] == "turn"]
+
+    def jobend(n):
+        h.wait(lambda e: e.get("ev") == "job.end" and e.get("sid") == sid and e["job"] == n)
+        return [e for e in h.all("job.end", sid) if e["job"] == n][0]
+
+    h = t.headless(env={"PROSPERO_TEST_MINUTE_MS": "100"})  # memory left after 7
+    try:
+        sid, ctl = msgnew(t, h), msgnew(t, h)
+        h.send("prompt", sid=sid, text="hi")
+        turnend(h, sid, 1)
+        t.check(h.call("close", sid=sid).get("ok") == 1, "closed")
+        t.check(servetell(t, h, ctl, 1, sid, "build it") == 0, "told")
+        turnend(h, sid, 3)
+        t.check(jobend(1)["status"] == "exited" and vias() == [None, "plugin", "job"],
+                f"built, then: {jobend(1)}, {vias()}")
+
+        t.check(servetell(t, h, ctl, 1, sid, "build it slowly") == 0, "told again")
+        turnend(h, sid, 4)
+        t.check(h.call("open", sid=sid).get("ok") == 1 and
+                h.call("close", sid=sid).get("ok") == 1, "opened and closed")
+        t.check(jobend(2)["status"] == "closed", f"stopped: {jobend(2)}")
+        t.check(servetell(t, h, ctl, 0, sid, "for later") == 0, "one that doesn't wake it")
+        end = time.monotonic() + 10
+        while h.call("status")["open"] and time.monotonic() < end:
+            time.sleep(0.05)
+        t.check(h.call("status")["open"] == 0 and not listentry(h, sid).get("parked") and
+                "for later" in (sidecar(t, sid, "waiting") or ""),
+                f"gone: {h.call('status')}, {listentry(h, sid)}")
+        t.check(vias() == [None, "plugin", "job", "plugin"], f"no turn since: {vias()}")
     finally:
         rc = h.close()
     t.check(rc == 0, f"headless exit {rc}")

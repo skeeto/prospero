@@ -9038,12 +9038,18 @@ sc_plugin_service_one = sc_command_calls
 
 
 def sc_plugin_service_waits(model, n, req):
-    # Asks someone through the plugin's tool, and says it waits; then says
-    # so again with nobody asked, until it is reminded
+    # Asks someone through the plugin's tool, and says it waits, as it
+    # does whatever else it is told, until it is reminded to go on
     said = last_user_text(req) or ""
-    if said == "ask them" and since_user(req) == 0:
-        yield from tool(model, n, "tv_do", {"text": "return 3600000"})
-    elif said.startswith("Your response says you will continue"):
+    todo = ("todo_write", {"todos": [{"content": "act on the answer",
+                                      "status": "in_progress"}]})
+    ask  = ("tv_do", {"text": "return 3600000"})
+    todo = {"ask one": [ask], "ask them": [todo, ask]}.get(said, [])[since_user(req):]
+    if said.startswith("[["):
+        yield from sc_command_calls(model, n, req)
+    elif todo:
+        yield from tool(model, n, *todo[0])
+    elif "(automatic reminder " in said:
         yield from answer(model, "There is nothing to do until then.")
     else:
         yield from answer(model, "Noted. I'll continue when the reply comes.")
@@ -9067,7 +9073,31 @@ def sc_plugin_tell(model, n, req):
 
 
 sc_plugin_tell_run = sc_plugin_tell
-sc_plugin_tell_cap = sc_plugin_tell
+
+
+def sc_plugin_tell_cap(model, n, req):
+    # "slowly" is answered so that a notice comes meanwhile
+    if last_user_text(req) == "slowly":
+        yield S.head()
+        for _ in range(12):
+            yield from text(model, "Well, ", 1)
+            yield S.sleep(0.25)
+        yield from text(model, "done.", 1)
+        yield from finish(model)
+    else:
+        yield from sc_command_calls(model, n, req)
+
+
+def sc_plugin_tell_job(model, n, req):
+    # A notice to build has the agent do that in the background
+    said = last_user_text(req) or ""
+    if "\nbuild it" in said and since_user(req) == 0:
+        cmd = "sleep 60" if "slowly" in said else "sleep 1; echo built"
+        yield from tool(model, n, "shell", {"command": cmd, "background": True})
+    else:
+        yield from sc_command_calls(model, n, req)
+
+
 sc_plugin_notify = sc_command_calls
 sc_plugin_notify_spent = sc_command_calls
 sc_plugin_notify_limit = sc_command_calls

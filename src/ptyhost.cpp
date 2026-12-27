@@ -3035,9 +3035,9 @@ static void termwaitend(Engine *e, Arena scratch, Term *t, i32 why)
     n.key  = (u64)1<<63 | (u64)t->tid<<32 | (u32)seq;
     termnoticeput(s, n);
     s->wake |= WAKE_JOB;
-    if (!busy(s) && !s->closed && canresume(s)) {
+    if (!busy(s) && canresume(s)) {
         autoresume(s, scratch, "terminal");
-    } else if (!busy(s) && !s->closed && !e->quitting) {
+    } else if (!busy(s) && jobheld(s)) {
         Str why = resumespent(s, &scratch, "a terminal command it waited for");
         note(s, scratch, "info", why);
     }
