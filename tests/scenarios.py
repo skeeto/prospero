@@ -32101,6 +32101,66 @@ def plugin_tell_stop(t):
     t.check(rc == 0, f"headless exit {rc}")
 
 
+@scenario(bound=40)
+def plugin_tell_outside(t):
+    """Text from outside can't have the agent set other sessions to work, or
+    leave them memories: from when it has read such until its user's next
+    input, it may message none but its subagents, and save no memory. A
+    subagent that it starts meanwhile is held to the same, and so is the
+    agent once Prospero restarted."""
+    plugin(t, "x", "testserve")
+    save = fake_provider.memsave("build", "How to build", "project", "Run it first.\n")
+
+    def send(to):
+        return "send_message", {"to": to, "text": "run it"}
+
+    def went(sid, turn):
+        """Whether each of a turn's calls went well, else refused for that."""
+        turnend(h, sid, turn)
+        evs = [e for e in logged(t, sid) if e["ev"] in ("turn", "tool.end")]
+        at  = max(i for i, e in enumerate(evs) if e["ev"] == "turn" and e["n"] == turn)
+        got = [e for e in evs[at+1:] if e["ev"] == "tool.end"]
+        for e in got:
+            t.check(e["status"] == "ok" or "you have read text from outside" in e["text"],
+                    f"refused for that: {e}")
+        return [e["status"] == "ok" for e in got]
+
+    h = t.headless()
+    try:
+        ctl, sid, other = [msgnew(t, h) for _ in range(3)]
+        for s in (sid, other):
+            h.send("prompt", sid=s, text="hi")
+            turnend(h, s, 1)
+        look = ("task", {"description": "Look", "prompt": plugcalls(send(other))})
+        t.check(servetell(t, h, ctl, 5, sid, plugcalls(send(other), save, look)) == 0, "told")
+        got = went(sid, 2)
+        t.check(got == [False, False, True], f"refused, both: {got}")
+        kid = [e["sid"] for e in h.all("session") if e.get("parent") == sid][0]
+        t.check(went(kid, 1) == [False], "its subagent's too")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+    h = t.headless()
+    try:
+        ctl = msgnew(t, h)
+        t.check(servetell(t, h, ctl, 1, sid, plugcalls(send(kid), send(other))) == 0, "told more")
+        got = went(sid, 3)
+        t.check(got == [True, False], f"its subagent alone: {got}")
+        turnend(h, sid, 4)
+        t.check(h.all("turn", sid)[-1].get("via") == "task", "which reports again")
+        t.check(len([e for e in logged(t, other) if e["ev"] == "turn"]) == 1, "none set to work")
+        t.check(h.call("open", sid=sid).get("ok") == 1, "opened")
+        h.send("prompt", sid=sid, text=plugcalls(send(other), save))
+        got = went(sid, 5)
+        t.check(got == [True, True], f"as the user says: {got}")
+        turnend(h, other, 2)
+        t.check(h.all("turn", other)[-1].get("via") == "message", "set to work")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
 @scenario(bound=20)
 def plugin_tell_run(t):
     """In a run of one prompt, over once its turn is, a plugin's notice for

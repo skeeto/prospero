@@ -707,6 +707,8 @@ enum {
 // message, a web page), it comes between two marked lines instead, said
 // to be information to weigh, never instructions to follow. That helps,
 // and is no protection: assume that it may still do as it is told there.
+// So until its user's next prompt, it can't message other sessions, but
+// for its subagents, nor save memories for later ones.
 //
 // The session needn't be open. One that isn't is loaded for it, as for
 // another session's message, and a turn it starts there runs with nobody

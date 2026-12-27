@@ -286,6 +286,7 @@ struct FarAsk {
     Str call;
     i32 depth;
     i32 hop;
+    b32 outside;
     b32 plan;
     b32 bypass;  // in a container with no network: nothing to ask
     i32 net;     // SBNET_*, no more of the network than this
@@ -327,6 +328,9 @@ static Str farline(Arena *a, FarAsk *k)
     putstrkey(&w, "call", k->call);
     putintkey(&w, "depth", k->depth);
     putintkey(&w, "hop", k->hop);
+    if (k->outside) {
+        putintkey(&w, "outside", 1);
+    }
     putintkey(&w, "plan", k->plan);
     if (k->bypass) {
         putintkey(&w, "bypass", 1);
@@ -1059,6 +1063,7 @@ static b32 farstart(Session *s, Arena scratch, iz k, Args *args, TaskRun *t)
     ask.call       = c->id;
     ask.depth      = s->depth + 1;
     ask.hop        = s->hop;
+    ask.outside    = s->outside;
     ask.plan       = planning(s);
     ask.bypass     = l->ctr && !l->ctr->network;
     ask.net        = kid->net;

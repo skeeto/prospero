@@ -1383,7 +1383,9 @@ a notice's text comes from outside, as mail does. The agent then reads
 it between two marked lines, said to be information to weigh, never
 instructions to follow. A model may follow them all the same, so mind
 what a session may do without asking before you have it wait for what
-strangers may send.
+strangers may send. Your other sessions, which may be allowed more, stay
+out of it: once an agent has read such text, it can neither message them
+nor save a memory, which later sessions read, until you prompt it again.
 
 A plugin's manifest may offer the agent tools of its own, as `github`
 offers `github_issue`. A session is offered the tools of your plugins

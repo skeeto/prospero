@@ -9115,6 +9115,18 @@ def sc_plugin_tell_stop(model, n, req):
         yield from finish(model)
     else:
         yield from answer(model, "Noted.")
+
+
+def sc_plugin_tell_outside(model, n, req):
+    # The calls that a prompt lists, or a notice, whoever it is from
+    said = re.search(r"\[\[.*\]\]", last_user_text(req) or "")
+    calls = json.loads(said[0])[since_user(req):] if said else []
+    if calls:
+        yield from tool(model, n, *calls[0])
+    else:
+        yield from answer(model, "Done.")
+
+
 sc_plugin_notify = sc_command_calls
 sc_plugin_notify_spent = sc_command_calls
 sc_plugin_notify_limit = sc_command_calls
