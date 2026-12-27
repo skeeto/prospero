@@ -974,6 +974,7 @@ static u32     os_guilimits(Os *);
 #include "termcmd.cpp"   // after edit.cpp and mcp.cpp: utf8head, hexval
 #include "ptyhost.cpp"  // after relay.cpp
 #include "debughost.cpp"
+#include "gitbox.cpp"
 #include "git.cpp"
 #include "worktree.cpp"
 #include "cli.cpp"

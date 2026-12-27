@@ -323,8 +323,10 @@ git runs only while the pane shows: as the agent's tools finish, as
 the window takes the focus back, and on Refresh (the circular arrow), less often for a slow
 repository, without taking git's locks or changing its index. It is
 `[tools] git`, else the git on PATH (see
-[Configuration](help:config)). A session on another host has its
-host's git run there.
+[Configuration](help:config)), and runs in the sandbox where the
+session's commands do ([Prospero's own
+git](help:permissions#prosperos-own-git)), so files you denied the session
+are not listed. A session on another host has its host's git run there.
 
 ### Commits credit the model
 
@@ -846,7 +848,11 @@ session, which can then review and merge its branch.
 - **From**: the folder's HEAD, or the session's, as the session is
   made. Uncommitted changes stay behind.
 - **Making it**: git checks it out in the background; the session is
-  there at once, and its first turn waits, "making the worktree".
+  there at once, and its first turn waits, "making the worktree". The
+  repository's `post-checkout` hook runs then, in the sandbox where the
+  session's commands do ([Prospero's own
+  git](help:permissions#prosperos-own-git)). If it fails, the worktree is
+  used anyway, and a note shows what the hook said.
 - **The agent** is told where it works and on which branch, to commit
   there, and to leave the main checkout alone. One started from a
   session is told that session's id, and to report its branch and

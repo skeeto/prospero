@@ -509,6 +509,22 @@ static void testgitrun(Test *t)
                "/usr/bin/git --no-optional-locks -c core.fsmonitor=false diff-index "
                "--numstat -z -M HEAD --|");
 
+        Slice<Str> skip = {};
+        skip = push(a, skip, Str(":(top,exclude,literal)sec"));
+        Slice<Str> sk[] = {gitargv(a, "git", 0, skip), gitargv(a, "git", 1, skip, 1)};
+        Buf k(a, 512);
+        for (iz i = 0; i < 2; i++) {
+            for (iz j = 0; j < sk[i].len; j++) {
+                print(&k, sk[i][j]);
+                putbyte(&k, j+1<sk[i].len ? ' ' : '|');
+            }
+        }
+        expect(t, "gitargv skip", finish(&k),
+               "git --no-optional-locks -c core.fsmonitor=false status --porcelain=v2 "
+               "--branch -z -- :(top,exclude,literal)sec|"
+               "git -c filter.lfs.required=false --no-optional-locks -c core.fsmonitor=false "
+               "diff-index --numstat -z -M HEAD -- :(top,exclude,literal)sec|");
+
         GitAsk q = gitparseask(a, "{\"id\":7,\"sid\":\"S\",\"cwd\":\"/w/x\",\"ceiling\":\"\","
                                   "\"root\":\"/w\",\"git\":\"\",\"home\":\"/h\","
                                   "\"errpath\":\"/s/tmp/git-1.err\",\"env\":[\"A=1\",\"PATH=/bin\"]}");

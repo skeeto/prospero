@@ -12,7 +12,7 @@
 // file, "scratch" the scratch directory's real path, "keys" with a
 // count of real paths, "sandbox" its backend (off, seatbelt, bwrap,
 // landlock or basecontainer), a detail for it and a test's fail flag (0 or 1), "temps",
-// "caches", "gitdirs", "gitkeep", "sockets" and "runtime", each a
+// "caches", "gitdirs", "gitkeep", "gitown", "sockets" and "runtime", each a
 // count of paths and kinds, "netsockets" and "namesockets" likewise,
 // "xpc" whether [sandbox] services names it (0 or 1),
 // "peers" the scratch directories' base, "cache" the repository's cache
@@ -43,6 +43,7 @@ enum : i32 {
     GUARDP_PREFIX,    // names in a directory beginning so: path DIR/PREFIX
     GUARDP_KEEP,      // Linux: inside XDG_RUNTIME_DIR, kept reachable
     GUARDP_RUNDIR,    // Linux: XDG_RUNTIME_DIR itself
+    GUARDP_DIRNOW,    // a directory, as GUARDP_DIR, that is there now
 };
 
 struct SbGuardPath {
@@ -69,7 +70,10 @@ struct SbGuard {
                                 //   unless [guard] temp = ask
     Slice<SbGuardPath> caches;   // GUARDP_WRITABLE: [sandbox] writable
     Slice<Str>       gitdirs;   // git dirs above or beside the roots, writable
-    Slice<SbGuardPath> gitkeep;  // git's control files: GUARDP_FILE, _DIR
+    Slice<SbGuardPath> gitkeep;  // git's control files: GUARDP_FILE, _DIR,
+                                 //   _DIRNOW
+    Slice<Str>       gitown;    // records of worktrees, in .git/worktrees,
+                                //   where this run may write these alone
     Slice<SbGuardPath> sockets;  // hidden services
     Slice<SbGuardPath> netsockets;  // hidden too from a run with a limited
                                  //   network: services that use it for
@@ -90,11 +94,11 @@ struct SbGuard {
 
 // Bump it with any change to the format, so that a binary replaced
 // under a running engine says so (sbguardwhy) rather than "bad".
-static Str const sbguardmagic = "prospero-guard 9";
+static Str const sbguardmagic = "prospero-guard 10";
 
 static Str const sandboxnames[] = {"off", "seatbelt", "bwrap", "landlock", "basecontainer"};
 
-static Str const guardpkinds = "fdcwtpkr";
+static Str const guardpkinds = "fdcwtpkrn";
 
 static void sbguardpaths(Buf *b, Str key, Slice<SbGuardPath> ps)
 {
@@ -168,6 +172,7 @@ static Str sbguardencode(Arena *a, SbGuard *bg)
     sbguardpaths(&b, "caches", bg->caches);
     sbguardstrs(&b, "gitdirs", bg->gitdirs);
     sbguardpaths(&b, "gitkeep", bg->gitkeep);
+    sbguardstrs(&b, "gitown", bg->gitown);
     sbguardpaths(&b, "sockets", bg->sockets);
     sbguardpaths(&b, "netsockets", bg->netsockets);
     sbguardpaths(&b, "namesockets", bg->namesockets);
@@ -302,6 +307,7 @@ static SbGuard sbguarddecode(Arena *a, Str data)
     g.caches  = sbguardpathsof(a, &in, &bad, "caches");
     g.gitdirs = sbguardstrsof(a, &in, &bad, "gitdirs");
     g.gitkeep = sbguardpathsof(a, &in, &bad, "gitkeep");
+    g.gitown  = sbguardstrsof(a, &in, &bad, "gitown");
     g.sockets = sbguardpathsof(a, &in, &bad, "sockets");
     g.netsockets = sbguardpathsof(a, &in, &bad, "netsockets");
     g.namesockets = sbguardpathsof(a, &in, &bad, "namesockets");
@@ -347,7 +353,7 @@ static b32 sbguardgit(SbGuard *bg, Str lex, Str real)
     b32 win = bg->g.win;
     for (iz i = 0; i < bg->gitkeep.len; i++) {
         SbGuardPath *k = &bg->gitkeep[i];
-        if (k->kind == GUARDP_DIR) {
+        if (k->kind != GUARDP_FILE) {
             if (within(k->path, lex, win) || (real.data && within(k->path, real, win))) {
                 return 1;
             }

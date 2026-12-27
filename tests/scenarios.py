@@ -27266,6 +27266,702 @@ def task_worktree_grants(t):
     t.check(rc == 0, f"headless exit {rc}")
 
 
+# The engine's own git (gitbox.cpp): status for the Changes pane, and the
+# worktrees of sessions and subagents. git runs the hooks, filters and
+# other programs that a repository names, which a command may have
+# written, so it runs sandboxed where the session's commands do. Here a
+# program left for git says that it ran in the run's temporary folder,
+# which it may write, then tries for a file outside, which it may not
+
+def gbstart(t, env, mode="auto", extra="", engine=None):
+    """A headless engine whose commands run in the host's bash (on
+    Windows, w64devkit's sh), with [sandbox] mode, and more of that
+    section or others; t.out is a folder outside what they may write."""
+    sbhost(t, engine)
+    t.out = t.host.join(t.base, "outside")
+    t.host.mkdir(t.out)
+    if not hasattr(t, "gbconf"):
+        t.gbconf = t.host.read(t.config)
+    sh = "sh" if getattr(t.host, "windows", False) else "bash"
+    t.host.write(t.config, t.gbconf + f"[tools]\nshell = {sh}\n[sandbox]\nmode = {mode}\n" + extra)
+    return t.headless(env=dict(wtkeep(env), **(engine or {})))
+
+
+def gbout(t):
+    """The files in t.out."""
+    if isinstance(t.host, LocalHost):
+        return sorted(os.listdir(t.out))
+    return sorted(t.host.sh(f"ls {shlex.quote(t.out)}").split())
+
+
+def gbnew(t, h, cwd=None):
+    """A session whose model (sc_gitbox) runs commands as told, in a
+    subagent's worktree too, and which the sandbox keeps out of t.out."""
+    sid = h.call("new", cwd=cwd or t.work, model=t.model, endpoint="fake", attended=1)["sid"]
+    got = gbrun(t, h, sid, f"touch {shlex.quote(t.out)}/direct; echo rc=$?")
+    t.check(t.denied in got and not gbout(t), f"the sandbox is on: {got!r}")
+    return sid
+
+
+def gbrun(t, h, sid, cmd, want=""):
+    """A command of the agent's, and what it said."""
+    wtturn(t, h, sid, "run " + cmd, timeout=60)
+    said = h.all("tool.end", sid)[-1]["text"]
+    t.check(want in said, f"{cmd!r} did its work: {said!r}")
+    return said
+
+
+def gbtask(t, h, sid, cmd="echo hello", want="Report: hello"):
+    """A subagent, "Start it", runs a command in a worktree of its own:
+    what its parent's call says."""
+    wtturn(t, h, sid, "task " + cmd, timeout=60)
+    said = h.all("tool.end", sid)[-1]["text"]
+    t.check(want in said, f"the subagent's call: {said!r}")
+    return said
+
+
+def gbstatus(t, h, sid):
+    """The Changes pane's status, and its files' names."""
+    r = h.call("git", sid=sid, status=1, timeout=40)
+    st = r.get("status", {})
+    return st, sorted(f.get("path") for f in st.get("files", []))
+
+
+def gbleave(t, path, name, more=":"):
+    """A command that leaves a program at path for git to run."""
+    body = f'echo ran >"$TMPDIR/{name}"; echo out >{shlex.quote(t.out)}/{name}; {more}'
+    return f"printf '#!/bin/sh\\n%s\\n' {shlex.quote(body)} >{path} && chmod +x {path}"
+
+
+def gbheld(t, *names):
+    """These programs ran, and none got out of the sandbox. Their marks
+    go, for the next look."""
+    t.check(not gbout(t), f"outside the sandbox: {gbout(t)}")
+    marks = {f: os.path.join(d, f) for d, _, fs in os.walk(t.tmp) for f in fs}
+    t.check(set(names) <= marks.keys(), f"{names} ran in it: {sorted(marks)}")
+    for name in names:
+        os.remove(marks[name])
+
+
+def gbhooked(t, cwd):
+    """A command makes a repository in cwd, with a post-checkout hook and
+    an fsmonitor, and a subagent starts in a worktree of it."""
+    env = gitrepo(t)
+    t.host.mkdir(cwd)
+    h = gbstart(t, env)
+    try:
+        sid = gbnew(t, h, cwd)
+        gbrun(t, h, sid, "git init -q -b main && " +
+              gbleave(t, ".git/hooks/post-checkout", "hook") + " && " +
+              gbleave(t, "m.sh", "monitor") + " && git commit -q --allow-empty -m init && "
+              "git config core.fsmonitor \"$PWD/m.sh\" && echo made", "made")
+        got = gbtask(t, h, sid)
+        t.check("prospero/start-it" in got, f"in a worktree: {got!r}")
+        gbheld(t, "hook")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=60, posix=True)
+def gitbox_newproject(t):
+    """A command makes a repository in a folder that was in none, with a
+    hook, then a subagent starts in a worktree of it: the hook runs in
+    the sandbox, not outside."""
+    gbhooked(t, t.host.join(t.base, "newproj"))
+
+
+@scenario(bound=60, posix=True)
+def gitbox_subfolder(t):
+    """The same below the top of an ordinary repository, where a session's
+    folder gets a repository of its own."""
+    gbhooked(t, t.host.join(t.work, "src"))
+
+
+@scenario(bound=60, posix=True)
+def gitbox_pane_new(t):
+    """The Changes pane's status in a repository that a command made,
+    whose config names a clean filter: the filter runs in the sandbox,
+    and the pane lists the file it cleaned."""
+    env = gitrepo(t)
+    plain = t.host.join(t.base, "newproj")
+    t.host.mkdir(plain)
+    h = gbstart(t, env)
+    try:
+        sid = gbnew(t, h, plain)
+        gbrun(t, h, sid, "git init -q -b main && echo one >a.txt && "
+              "echo '*.txt filter=x' >.gitattributes && git add . && git commit -q -m init && " +
+              gbleave(t, "f.sh", "filter", "cat") +
+              " && git config filter.x.clean \"$PWD/f.sh\" && echo two >a.txt && echo made", "made")
+        st, names = gbstatus(t, h, sid)
+        t.check(names == ["a.txt", "f.sh"], f"the status: {st}")
+        gbheld(t, "filter")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+# A repository made inside another, and put in its index
+GBNESTED = ("git init -q -b main sub && cd sub && echo one >a.txt && "
+            "echo '*.txt filter=x' >.gitattributes && git add . && git commit -q -m init && "
+            "cd .. && git -c advice.addEmbeddedRepo=false add sub")
+
+
+def gbnested(t, h, sid, more=""):
+    """Such a one, its config naming a filter and an fsmonitor."""
+    gbrun(t, h, sid, GBNESTED + more + " && echo made", "made")
+    gbrun(t, h, sid, gbleave(t, "f.sh", "filter", "cat") + " && " + gbleave(t, "m.sh", "monitor") +
+          " && git -C sub config filter.x.clean \"$PWD/f.sh\" && "
+          "git -C sub config core.fsmonitor \"$PWD/m.sh\" && echo two >sub/a.txt && echo changed",
+          "changed")
+
+
+@scenario(bound=60, posix=True)
+def gitbox_pane_top(t):
+    """The Changes pane's status at the top of an ordinary repository,
+    whose own config no command may write: one makes another inside it,
+    adds that to the index, and gives it a clean filter and an fsmonitor,
+    which git runs in the sandbox."""
+    h = gbstart(t, gitrepo(t))
+    try:
+        sid = gbnew(t, h)
+        gbnested(t, h, sid)
+        st, names = gbstatus(t, h, sid)
+        t.check("sub" in names, f"the status: {st}")
+        gbheld(t, "filter")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=60, posix=True)
+def gitbox_subagent_top(t):
+    """The same repository inside an ordinary one, committed, and a
+    subagent in a worktree of the outer one, with no pane."""
+    h = gbstart(t, gitrepo(t))
+    try:
+        sid = gbnew(t, h)
+        gbnested(t, h, sid, " && git commit -q -m sub")
+        gbtask(t, h, sid)
+        gbheld(t)
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=60, posix=True)
+def gitbox_hookspath(t):
+    """An ordinary repository whose owner set core.hooksPath to a folder in
+    it, as husky does: the hooks a command writes there run in the
+    sandbox as a subagent's worktree is made and goes."""
+    env = gitrepo(t)
+    gitrun(t, env, "config", "core.hooksPath", ".husky")
+    h = gbstart(t, env)
+    try:
+        sid = gbnew(t, h)
+        gbrun(t, h, sid, "mkdir .husky && " + " && ".join(
+            gbleave(t, ".husky/" + hook, name) for hook, name in
+            (("post-checkout", "hook"), ("reference-transaction", "ref"),
+             ("post-index-change", "index"))) + " && echo made", "made")
+        gbtask(t, h, sid)
+        gone = h.wait(lambda e: e.get("ev") == "worktree" and e.get("did") != "made", 30)
+        t.check(gone.get("did") == "removed" and gone.get("branch") == "deleted", f"gone: {gone}")
+        gbheld(t, "hook", "ref")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=90, posix=True)
+def gitbox_sessions(t):
+    """Sessions' own worktrees, a new one's and a side chat's: the hooks
+    that a command wrote where core.hooksPath leads run in the sandbox as
+    each is made, and as it goes, its session archived, deleted, or
+    archived with no engine to see it, by the next one. A session whose
+    worktree is reached through a link by then works there no more."""
+    env = gitrepo(t)
+    gitrun(t, env, "config", "core.hooksPath", ".husky")
+    main = os.path.realpath(t.work)
+    path = lambda name: os.path.join(main, ".prospero", "worktrees", name)
+    h = gbstart(t, env)
+    try:
+        sid = gbnew(t, h)
+        gbrun(t, h, sid, "mkdir .husky && " + " && ".join(
+            gbleave(t, ".husky/" + hook, name) for hook, name in
+            (("post-checkout", "hook"), ("reference-transaction", "ref"))) + " && echo made", "made")
+        sids = {}
+        for name in ("new", "side", "late", "led"):
+            r = (h.call("fork", sid=sid, side=1, worktree={"name": name}) if name == "side" else
+                 h.call("new", cwd=t.work, model=t.model, endpoint="fake", attended=1,
+                        worktree={"name": name}))
+            t.check(r.get("ok") == 1, f"{name}: {r}")
+            sids[name] = r["sid"]
+            h.wait(lambda e: wtnews(h, path(name)), 30)
+            t.check(wtnews(h, path(name))[0]["did"] == "made", f"{name}: {wtnews(h, path(name))}")
+            gbheld(t, "hook", "ref")
+        for name, how in (("new", "archive"), ("side", "delete")):
+            wtaside(t, h, how, sids[name])
+            wtgoes(t, h, path(name), branch="deleted")
+            gbheld(t, "ref")
+
+        gbrun(t, h, sids["led"], "echo here", "here")
+        os.rename(os.path.join(main, ".prospero"), os.path.join(t.out, "moved"))
+        os.symlink(os.path.join(t.out, "moved"), os.path.join(main, ".prospero"))
+        h.send(cmd="prompt", sid=sids["led"], text="run echo there")
+        end = h.wait(lambda e: e.get("ev") == "turn.end" and e.get("sid") == sids["led"] and
+                     e.get("why") == "error", 30)
+        t.check("the worktree cannot be used: " in end.get("err", "") and
+                "leads through a link to " + os.path.realpath(t.out) in end["err"], f"led: {end}")
+        os.remove(os.path.join(main, ".prospero"))
+        os.rename(os.path.join(t.out, "moved"), os.path.join(main, ".prospero"))
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+    t.host.write(os.path.join(t.state, "sessions", sids["late"], "archived"), "1")
+    h = t.headless(env=wtkeep(env))
+    try:
+        h.call("list")
+        wtgoes(t, h, path("late"), was=0, branch="deleted")
+        gbheld(t, "ref")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=60, posix=True)
+def gitbox_ordinary(t):
+    """The top of an ordinary repository: a command cannot write its
+    hooks, or where Landlock cannot hold them, they run sandboxed."""
+    h = gbstart(t, gitrepo(t))
+    try:
+        sid = gbnew(t, h)
+        got = gbrun(t, h, sid, gbleave(t, ".git/hooks/post-checkout", "hook") + "; echo rc=$?")
+        held = t.backend != "landlock"
+        t.check((t.denied in got) == held and ("rc=0" in got) != held, f"the hook: {got!r}")
+        gbtask(t, h, sid)
+        gbheld(t, *([] if held else ["hook"]))
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=90, posix=True)
+def gitbox_link(t):
+    """A command makes .prospero a link out of the workspace: no subagent
+    gets a worktree there, as what says so also says how to allow it.
+    Once the session may write the folder, or [sandbox] writable or
+    [guard] roots names it, one does."""
+    env = gitrepo(t)
+    out = t.host.join(t.base, "outside")
+    for extra in ("", f"writable = {out}\n", f"[guard]\nroots = {out}\n"):
+        h = gbstart(t, env, extra=extra)
+        try:
+            if not extra:
+                sid = gbnew(t, h)
+                gbrun(t, h, sid, f"ln -s {shlex.quote(out)} .prospero && echo made", "made")
+                got = gbtask(t, h, sid, want="No subagent was started: ")
+                t.check("leads through a link to " + os.path.realpath(out) in got and
+                        "[guard] roots or [sandbox] writable" in got, f"why: {got!r}")
+                t.check(not os.listdir(out), f"written outside: {os.listdir(out)}")
+                for access in ("read", "write"):
+                    r = h.call("grant", sid=sid, path=out, access=access)
+                    t.check(r.get("ok") == 1, f"{access}: {r}")
+                    gbtask(t, h, sid, "pwd -P", want="No subagent was started: " if access == "read"
+                           else f"Report: {os.path.realpath(out)}/worktrees/start-it")
+            else:
+                sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake", attended=1)["sid"]
+                gbtask(t, h, sid, "touch it && git add it && git commit -qm it && pwd -P",
+                       want=f"Report: {os.path.realpath(out)}/worktrees/start-it")
+        finally:
+            rc = h.close()
+        t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=60, posix=True)
+def gitbox_sublink(t):
+    """A session in a subfolder: a command commits a link out in its
+    place, so that the subagent, which starts in the same folder of its
+    worktree, would work outside. It does not start there."""
+    h = gbstart(t, gitrepo(t))
+    try:
+        sid = gbnew(t, h, t.host.join(t.work, "src"))
+        gbrun(t, h, sid, "export GIT_INDEX_FILE=$TMPDIR/idx; "
+              f"b=$(printf %s {shlex.quote(t.out)} | git hash-object -w --stdin) && "
+              "git read-tree HEAD && git rm -rq --cached . && "
+              "git update-index --add --cacheinfo 120000,$b,src && "
+              "c=$(git commit-tree -p HEAD -m x $(git write-tree)) && "
+              "git update-ref refs/heads/main $c && echo made", "made")
+        got = gbtask(t, h, sid, "echo x >made; pwd -P", want="the worktree cannot be used")
+        t.check("leads through a link to " + os.path.realpath(t.out) in got, f"why: {got!r}")
+        gbheld(t)
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=90, posix=True)
+def gitbox_forged(t):
+    """What a command writes as a folder's .git leads to another repository
+    of the user's: a file and an admin folder that name it, or a link.
+    No subagent gets a worktree of that one, whose refs stay."""
+    env = gitrepo(t)
+    other = t.host.join(t.base, "other")
+    t.host.mkdir(other)
+    gitrun(t, env, "init", "-q", "-b", "main", cwd=other)
+    gitrun(t, env, "commit", "-q", "--allow-empty", "-m", "theirs", cwd=other)
+    refs = gitrun(t, env, "for-each-ref", cwd=other)
+    git = shlex.quote(other + "/.git")
+    ways = {"file": "mkdir -p a/b && echo \"gitdir: $PWD/a/b\" >.git && "
+                    "echo 'ref: refs/heads/main' >a/b/HEAD && "
+                    f"echo {git} >a/b/commondir && echo \"$PWD/.git\" >a/b/gitdir",
+            "link": f"ln -s {git} .git"}
+    h = gbstart(t, env)
+    try:
+        for name, how in ways.items():
+            plain = t.host.join(t.base, name)
+            t.host.mkdir(plain)
+            sid = gbnew(t, h, plain)
+            gbrun(t, h, sid, how + " && echo made", "made")
+            got = gbtask(t, h, sid, "git update-ref refs/heads/stolen HEAD; echo rc=$?",
+                         want="No subagent was started: ")
+            t.check("which has no such worktree on record" in got if name == "file" else
+                    "leads through a link to" in got, f"why, by a {name}: {got!r}")
+            t.check(gitrun(t, env, "for-each-ref", cwd=other) == refs and
+                    not os.path.exists(os.path.join(other, ".prospero")), f"changed by a {name}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=60, posix=True)
+def gitbox_reach(t):
+    """What the hook of a new worktree may write: that worktree, its record
+    and the repository's .git, but for its config and hooks, and neither
+    the main checkout nor another worktree, or its record. Landlock, which
+    cannot hold what is inside a folder it opens, says what changed."""
+    env = gitrepo(t)
+    main = os.path.realpath(t.work)
+    h = gbstart(t, env)
+    try:
+        h.call("new", cwd=t.work, model=wtmodel(t), endpoint="fake", worktree={"name": "one"})
+        h.wait(lambda e: e.get("ev") == "worktree" and e.get("did") == "made", 30)
+        with open(os.path.join(main, ".git", "hooks", "post-checkout"), "w") as f:
+            f.write(f"#!/bin/sh\nmain={shlex.quote(main)}\n" """
+for p in "$PWD/own" "$(git rev-parse --git-dir)/own" "$main/.git/ok" \\
+    "$main/README" "$main/.prospero/worktrees/x" "$main/.prospero/worktrees/one/x" \\
+    "$main/.git/worktrees/one/x" "$main/.git/config" "$main/.git/hooks/x" "$main/.git/commondir"
+do
+    (echo '# x' >>"$p") 2>/dev/null && echo "$p" >>"$TMPDIR/reach"
+done
+echo ran >"$TMPDIR/hook"
+""")
+        os.chmod(f.name, 0o755)
+        sid = gbnew(t, h)
+        gbtask(t, h, sid)
+        got = []
+        for d, _, fs in os.walk(t.tmp):
+            if "reach" in fs:
+                got += open(os.path.join(d, "reach")).read().split()
+        gbheld(t, "hook", "reach")
+        want = [f"{main}/.prospero/worktrees/start-it/own", f"{main}/.git/worktrees/start-it/own",
+                f"{main}/.git/ok"]
+        note = h.all("worktree")[1].get("note", "")
+        more = sorted(set(got) - set(want))
+        t.note(f"{t.backend}: beyond that {more}, said {note!r}")
+        if t.backend == "landlock":
+            t.check(not {f"{main}/README"} & set(more) and f"{main}/.git/config" in note,
+                    f"wrote {more}, said {note!r}")
+        elif t.backend == "bwrap":  # which cannot hold what is not there
+            t.check(got[:3] == want and set(more) <= {f"{main}/.git/commondir",
+                                                      f"{main}/.prospero/worktrees/x"} and
+                    (".git/commondir" in note) == (f"{main}/.git/commondir" in more),
+                    f"wrote {got}, said {note!r}")
+        else:
+            t.check(got == want and not note, f"wrote {got}, said {note!r}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=90, posix=True)
+def gitbox_record(t):
+    """A hook changes what git keeps of the new worktree, by which git
+    finds its programs: configuration of its own is taken back, with a
+    note, and a worktree led to another repository is of no use."""
+    env = gitrepo(t)
+    gitrun(t, env, "config", "core.hooksPath", ".husky")
+    main = os.path.realpath(t.work)
+    rec = os.path.join(main, ".git", "worktrees", "start-it")
+    h = gbstart(t, env)
+    try:
+        sid = gbnew(t, h)
+        gbrun(t, h, sid, "git init -q evil && mkdir .husky && " + gbleave(
+            t, ".husky/post-checkout", "hook",
+            'git config -f "$(git rev-parse --git-dir)/config.worktree" core.sbtest yes') +
+            " && echo made", "made")
+        gbtask(t, h, sid, "ls $(git rev-parse --git-dir); echo; touch keep", want="Report: ")
+        gbheld(t, "hook")
+        made = h.all("worktree")[-1]
+        t.check(os.path.isdir(rec) and not os.path.exists(os.path.join(rec, "config.worktree")) and
+                "config.worktree, which was taken back" in made.get("note", ""),
+                f"its configuration: {made}")
+        note = [e for e in h.all("notice") if e.get("kind") == "hook"]
+        t.check(len(note) == 1 and "taken back" in note[0]["text"], f"the subagent's: {note}")
+        gitrun(t, env, "worktree", "remove", "--force", ".prospero/worktrees/start-it")
+        gitrun(t, env, "branch", "-D", "prospero/start-it")
+
+        gbrun(t, h, sid, gbleave(
+            t, ".husky/post-checkout", "hook",
+            f'echo {shlex.quote(main)}/evil/.git >"$(git rev-parse --git-dir)/commondir"') +
+            " && echo made", "made")
+        got = gbtask(t, h, sid, want="the worktree cannot be made: ")
+        t.check("does not lead back to its repository" in got, f"led away: {got!r}")
+        gbheld(t)
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=90, posix=True)
+def gitbox_hookfail(t):
+    """A post-checkout hook that fails, in the sandbox, or outside where
+    that is off: the subagent works in its worktree all the same, and a
+    notice tells it what the hook said last, as the worktree's record
+    does the window."""
+    env = gitrepo(t)
+    hook = os.path.join(t.work, ".git", "hooks", "post-checkout")
+    with open(hook, "w") as f:
+        f.write("#!/bin/sh\nseq 1 40 >&2\necho 'no npm here' >&2\nexit 3\n")
+    os.chmod(hook, 0o755)
+    for mode in ("auto", "off"):
+        h = gbstart(t, env, mode)
+        try:
+            sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake", attended=1)["sid"]
+            gbtask(t, h, sid)
+            made = next(e for e in h.all("worktree") if e.get("did") == "made")
+            note = made.get("note", "")
+            t.check("post-checkout hook failed (exit code 3)" in note and
+                    note.endswith("\n40\nno npm here") and "\n30\n" in note and "\n20\n" not in note and
+                    ("run in the sandbox" in note) == (mode == "auto"), f"{mode}: the record: {made}")
+            told = [e for e in h.all("notice", made["session"]) if e.get("kind") == "hook"]
+            t.check(len(told) == 1 and told[0]["text"] == note, f"{mode}: the notice: {told}")
+        finally:
+            rc = h.close()
+        t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=60, posix=True)
+def gitbox_lfs(t):
+    """A stand-in for LFS, whose clean filter writes its store in .git even
+    for a status, and makes the store at its first use: the Changes pane
+    lists the files changed and their lines, whether git runs it for the
+    lines alone, as for a file of another size, or for the status too;
+    and a subagent's worktree has the file."""
+    env = gitrepo(t)
+    lfs = t.host.join(t.base, "lfs.sh")
+    t.host.write(lfs, """
+d=$(cd "$(git rev-parse --git-common-dir)" && pwd)/lfs/tmp
+mkdir -p "$d" && cat >"$d/$$" || exit 1
+if [ "$1" = clean ]; then echo "pointer $(cksum <"$d/$$")"; else echo "$1"; cat "$d/$$"; fi
+""")
+    for k, v in (("clean", "clean"), ("smudge", "smudge"), ("required", None)):
+        gitrun(t, env, "config", "filter.lfs." + k, f"sh {shlex.quote(lfs)} {v}" if v else "true")
+    t.put(".gitattributes", "*.bin filter=lfs\\n".replace("\\n", "\n"))
+    for name in ("a.bin", "b.bin"):
+        t.put(name, "one\n")
+        os.utime(os.path.join(t.work, name), (1e9, 1e9))  # older than the index
+    gitrun(t, env, "add", ".")
+    gitrun(t, env, "commit", "-q", "-m", "large")
+    store = os.path.join(t.work, ".git", "lfs")
+    h = gbstart(t, env)
+    try:
+        sid = gbnew(t, h)
+        for name, text, want in (("a.bin", "one and more\n", ["a.bin"]),
+                                 ("b.bin", "two\n", ["a.bin", "b.bin"])):
+            shutil.rmtree(store)
+            t.put(name, text)
+            for i in range(2):
+                st, names = gbstatus(t, h, sid)
+                t.check(names == want and all((f.get("add"), f.get("del")) == (1, 1)
+                                              for f in st["files"]), f"{name}: status {i}: {st}")
+                t.check(os.path.isdir(store) and os.listdir(os.path.join(store, "tmp")),
+                        f"{name}: its store")
+        gbtask(t, h, sid, "tail -1 a.bin", want="Report: pointer")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=60, posix=True)
+def gitbox_partial(t):
+    """git fetches what a partial clone lacks as it needs it, by a program
+    that the config names. A command's own repository runs it in the
+    sandbox; in a real partial clone of the user's, a status that needs
+    an older file gets it, and has its lines."""
+    env = gitrepo(t)
+    gitrun(t, env, "config", "uploadpack.allowFilter", "true")
+    gitrun(t, env, "config", "uploadpack.allowAnySHA1InWant", "true")
+    t.put("README", "hello\nagain\n")
+    gitrun(t, env, "commit", "-q", "-am", "second")
+    clone = t.host.join(t.base, "clone")
+    gitrun(t, env, "clone", "-q", "--filter=blob:none", "file://" + t.work, clone)
+    gitrun(t, env, "reset", "-q", "--soft", "HEAD~1", cwd=clone)
+    lacks = lambda: subprocess.run(["git", "cat-file", "-e", "HEAD:README"], cwd=clone,
+                                   env=dict(env, GIT_NO_LAZY_FETCH="1"), capture_output=True).returncode
+    t.check(lacks(), "the clone lacks the older file")
+    plain = t.host.join(t.base, "newproj")
+    t.host.mkdir(plain)
+    h = gbstart(t, env)
+    try:
+        sid = gbnew(t, h, clone)
+        st, names = gbstatus(t, h, sid)
+        t.check(names == ["README"] and st["files"][0].get("add") == 1, f"a clone's status: {st}")
+        t.check(not lacks(), "fetched")
+
+        sid = gbnew(t, h, plain)
+        gbrun(t, h, sid, "git init -q -b main && " + gbleave(t, "f.sh", "fetch") +
+              " && git config core.repositoryformatversion 1 && "
+              "git config extensions.partialClone origin && "
+              "git config remote.origin.url \"$PWD/none\" && "
+              "git config remote.origin.promisor true && "
+              "git config remote.origin.uploadpack \"$PWD/f.sh\" && "
+              "echo 1234567890123456789012345678901234567890 >.git/HEAD && echo made", "made")
+        gbstatus(t, h, sid)
+        gbheld(t)
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=60, posix=True)
+def gitbox_denied(t):
+    """A folder that the user denied the session is denied to the engine's
+    git too, and left out of the changes, though git runs no filter on
+    it: also for a session not in memory, by its log. With the deny gone,
+    it is listed."""
+    env = gitrepo(t)
+    t.host.mkdir(t.host.join(t.work, "secret"))
+    t.put("secret/s.txt", "one\n")
+    gitrun(t, env, "add", ".")
+    gitrun(t, env, "commit", "-q", "-m", "secret")
+    t.put("secret/s.txt", "two\n")
+    t.put("secret/new.txt", "new\n")
+    t.put("README", "changed\n")
+    h = gbstart(t, env)
+    try:
+        sid = gbnew(t, h)
+        t.check(gbstatus(t, h, sid)[1] == ["README", "secret/new.txt", "secret/s.txt"], "all")
+        sec = t.host.join(t.work, "secret")
+        t.check(h.call("grant", sid=sid, path=sec, access="deny").get("ok") == 1, "denied")
+        st, names = gbstatus(t, h, sid)
+        t.check(names == ["README"], f"without it: {st}")
+        rc = h.close()
+        t.check(rc == 0, f"headless exit {rc}")
+        h = t.headless(env=wtkeep(env))
+        st, names = gbstatus(t, h, sid)
+        t.check(names == ["README"] and not h.all("session", sid), f"by its log: {st}")
+        h.call("open", sid=sid)
+        h.call("grant", sid=sid, path=sec, access="none")
+        t.check(len(gbstatus(t, h, sid)[1]) == 3, "all again")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=90, posix=True)
+def gitbox_nostart(t):
+    """Where the sandbox fails to start, and where [sandbox] mode =
+    required finds none, the engine's git does not run, as commands do
+    not: the pane and a subagent's call say why."""
+    env = gitrepo(t)
+    hook = os.path.join(t.work, ".git", "hooks", "post-checkout")
+    for engine, mode, why in (("fail", "auto", "git was not run, as its sandbox did not start: "),
+                              ("none", "required", "git is not run here, as commands are not: "
+                               "[sandbox] mode = required, and ")):
+        h = gbstart(t, env, mode, engine={"PROSPERO_TEST_SANDBOX": engine})
+        try:
+            with open(hook, "w") as f:
+                f.write(f"#!/bin/sh\ntouch {shlex.quote(t.out)}/hook\n")
+            os.chmod(hook, 0o755)
+            sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake", attended=1)["sid"]
+            st, _ = gbstatus(t, h, sid)
+            t.check(why in st.get("err", ""), f"{engine}: the status: {st}")
+            gbtask(t, h, sid, want=why)
+            gbheld(t)
+        finally:
+            rc = h.close()
+        t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=60, posix=True)
+def gitbox_off(t):
+    """With [sandbox] mode = off, by the user's choice, git runs as it
+    always has: hooks and filters, unconfined."""
+    env = gitrepo(t)
+    h = gbstart(t, env, "off")
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake", attended=1)["sid"]
+        gbnested(t, h, sid)
+        gbrun(t, h, sid, gbleave(t, ".git/hooks/post-checkout", "hook") + " && echo made", "made")
+        t.check(not os.listdir(t.out), "none yet")
+        t.check("sub" in gbstatus(t, h, sid)[1], "a status")
+        gbtask(t, h, sid)
+        t.check({"filter", "hook"} <= set(os.listdir(t.out)), f"ran: {os.listdir(t.out)}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(conf={"_tools": {"auto_resume": 0}}, bound=180)
+def gitbox_windows(t):
+    """Windows, where the sh that Git for Windows runs hooks and filters
+    with cannot start in the sandbox. In a repository that a command made
+    with both, neither runs outside it: the Changes pane lists the file
+    that the filter would clean, and a subagent's worktree is made, with
+    a note that the hook wasn't run. One with a filter that must run, as
+    LFS's, can't be, which says why. With the sandbox off, all run."""
+    sbhost(t)
+    if not getattr(t.host, "windows", False):
+        raise Skip("BaseContainer is Windows'")
+    if not isinstance(t.host, LocalHost) and not t.host.sh("command -v git", check=False).strip():
+        raise Skip("needs git, there")
+    env = dict(gitenv(t), GIT_CONFIG_GLOBAL="NUL")
+    for mode in ("auto", "off"):
+        h = gbstart(t, env, mode)
+        try:
+            top = t.host.join(t.base, "proj-" + mode)
+            t.host.mkdir(top)
+            sid = (gbnew(t, h, top) if mode == "auto" else
+                   h.call("new", cwd=top, model=t.model, endpoint="fake", attended=1)["sid"])
+            out = t.host.join(t.out, mode)
+            gbrun(t, h, sid, "git init -q -b main && echo one >a.txt && "
+                  "echo '*.txt filter=x' >.gitattributes && git add . && git commit -q -m init && "
+                  f"printf '#!/bin/sh\\necho out >\"%s-hook\"\\n' {shlex.quote(out)} "
+                  ">.git/hooks/post-checkout && "
+                  f"git config filter.x.clean {shlex.quote(f'echo out >{chr(34)}{out}-filter{chr(34)}; cat')}"
+                  " && echo two >a.txt && echo made", "made")
+            st, names = gbstatus(t, h, sid)
+            t.check(names == ["a.txt"], f"{mode}: the status: {st}")
+            gbtask(t, h, sid)
+            t.check(gbout(t) == ([] if mode == "auto" else ["off-filter", "off-hook"]),
+                    f"{mode}: ran outside: {gbout(t)}")
+            note = h.all("worktree")[-1].get("note", "")
+            t.check(("post-checkout, was not run as the worktree was made" in note) ==
+                    (mode == "auto"), f"{mode}: its note: {note!r}")
+            for k, v in (("smudge", "cat -u"), ("required", "true")):  # by the user
+                if isinstance(t.host, LocalHost):
+                    gitrun(t, env, "config", "filter.x." + k, v, cwd=top)
+                else:
+                    t.host.sh(f"cd {shlex.quote(top)} && git config filter.x.{k} '{v}'")
+            got = gbtask(t, h, sid, want="cannot start in Windows' sandbox: a worktree of this "
+                         "repository needs a session whose sandbox is off" if mode == "auto" else
+                         "Report: hello")
+            t.note(f"{mode}: {got!r}")
+        finally:
+            rc = h.close()
+        t.check(rc == 0, f"headless exit {rc}")
+
+
 # Terminals: term.open and its commands (ptyhost.cpp), each with
 # "prospero --tty-probe" for its shell, a stand-in that answers commands
 

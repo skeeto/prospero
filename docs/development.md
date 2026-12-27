@@ -220,6 +220,23 @@ background job's end, to say when a program changed git's config or
 hooks. At most 4096 rules, and 64 levels; past either a run is
 refused.
 
+The engine's own git (`src/gitbox.cpp`) runs the same way, `prospero
+--sandbox` around each run of it by the worker threads of the Changes
+pane (`src/git.cpp`) and of worktrees (`src/worktree.cpp`), its guard
+files in the state directory's `tmp`: `git-PID.guard` and
+`git-PID-worktree.guard`. The engine thread puts the session's part of
+the guard in the request (`gitbox`): from the session, or from its log
+for one not in memory, with its roots read-only, or `null` where its
+commands run unsandboxed, or why git may not run. The worker adds what
+the run may write by the paths as they are then, and never by what a
+command could have written of them: `gitboxread` for `status` and
+`diff-index`, `gitboxwork` for a worktree, after `gitplace` has checked
+where it goes, and `gitrecord` looks at what git keeps of a new worktree
+before the engine believes it. A run that ends with the sandbox not
+started says so (`gitboxended`), and the engine probes again. The tests
+are `test_gitbox` and the `gitbox_*` scenarios, in which a program left
+for git to run says that it ran, then tries for a file outside.
+
     $ build/prospero --sandbox-probe
     seatbelt
     $ build/prospero --sandbox-probe        # Linux

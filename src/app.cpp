@@ -6317,21 +6317,23 @@ static void onwtprobe(Gui *g, Json *j, b32 ok, Str err)
 
 // A worktree made, removed or kept (EV_WORKTREE), told in a note: on its
 // session if shown, else on the session shown, as one archived or deleted
-// is not.
+// is not. With what its record notes, a hook that failed, say: the first
+// line, as its agent is told the rest.
 static void onworktree(Gui *g, GuiHost *h, Arena a, Json *j)
 {
     Str did    = jsonstr(jsonget(j, "did"));
     Str why    = jsonstr(jsonget(j, "why"));
     Str err    = jsonstr(jsonget(j, "err"));
     Str branch = jsonstr(jsonget(j, "branch"));
+    Str said   = cut(jsonstr(jsonget(j, "note")), '\n').head;
     Str name   = basename(jsonstr(jsonget(j, "path")));
     GuiSession *s = findsess(g, h, jsonstr(jsonget(j, "session")));
     s = s && s==g->sess ? s : g->sess && g->sess->host==h ? g->sess : s;
     h->relist = 1;
-    if (!s || did=="made") {
+    if (!s || (did=="made" && !said.len)) {
         return;  // the session bar's state said so
     }
-    Buf b(&a, 256 + name.len + err.len);
+    Buf b(&a, 256 + name.len + err.len + said.len);
     b32 bad = 0;
     print(&b, "worktree ");
     print(&b, name);
@@ -6339,6 +6341,8 @@ static void onworktree(Gui *g, GuiHost *h, Arena a, Json *j)
         print(&b, " could not be made: ");
         print(&b, err);
         bad = 1;
+    } else if (did == "made") {
+        print(&b, " made");
     } else if (did == "removed") {
         print(&b, " removed");
         print(&b, branch=="deleted"   ? Str(", its branch deleted, as merged") :
@@ -6356,6 +6360,11 @@ static void onworktree(Gui *g, GuiHost *h, Arena a, Json *j)
                   why=="locked"     ? Str("git has it locked") :
                   why=="in use"     ? Str("its files are in use") :
                   err.len           ? err : Str("git would not remove it"));
+        bad = 1;
+    }
+    if (said.len) {
+        print(&b, ". ");
+        print(&b, said);
         bad = 1;
     }
     setnote(g, s, finish(&b), bad);

@@ -30,6 +30,20 @@
 // only: BRANCH's commit, its commits since OID, the files not
 // committed, and the branch the worktree is on.
 //
+// git runs the repository's hooks and filters, so where the session's
+// commands run sandboxed, so does the git of its jobs (gitbox.cpp),
+// which may write the worktrees' folder and the repository's .git, but
+// not the config or hooks there. A post-checkout hook that fails, there
+// or without a sandbox, leaves a worktree that is made all the same: it
+// is used, and the answer has a note of what the hook said. On Windows
+// no hook runs in the sandbox, where git's sh cannot start, and the note
+// says so.
+//
+// A command could also have put a link where the worktrees go, or have
+// written a .git file that names another repository: a worktree is
+// planned and made only in a place that checks out (gitplace), and a
+// session goes on only in one (wtstray).
+//
 // This is free and unencumbered software released into the public domain.
 
 enum : i64 {
@@ -39,9 +53,14 @@ enum : i64 {
     WT_PENDING    = 64,        // jobs waiting, at most
     WT_ENDTRIES   = 30,        // times to wait for a session to settle
     WT_ENDWAIT    = 2*SEC,     // between them
-    WT_REQBOX     = 256 << 10, // the worker's mailbox of jobs
+    WT_REQBOX     = 1 << 20,   // the worker's mailbox of jobs, each with
+                               // the environment and a guard
+    WT_HOOKLINES  = 12,        // lines of a failed hook's kept, its last
+    WT_HOOKMAX    = 2 << 10,   // and bytes
     WT_PROCBOX    = 256 << 10, // and of its children's records
     WT_REGION     = 16 << 20,  // a job's arenas, each
+    WT_KEEP       = 1 << 20,   // where a worktree would go, and how git runs
+                               // for it, with the folders open to commands
 };
 
 enum : i32 {
@@ -69,6 +88,7 @@ struct WtAsk {
     Str        errpath;  // for git's standard error
     Slice<Str> env;
     b32        win;
+    GitBox     box;      // how git runs for it
 };
 
 static WtAsk wtparseask(Arena *a, Str record)
@@ -90,6 +110,7 @@ static WtAsk wtparseask(Arena *a, Str record)
     q.home    = jsonstr(jsonget(d.root, "home"));
     q.errpath = jsonstr(jsonget(d.root, "errpath"));
     q.win     = jsonflag(jsonget(d.root, "win"), 0);
+    q.box     = gitboxparse(a, jsonget(d.root, "box"), q.errpath);
     for (Json *e = jsonget(d.root, "env")->child; e; e = e->next) {
         q.env = push(a, q.env, jsonstr(e));
     }
@@ -110,6 +131,7 @@ struct WtDone {
     Str head;     // check: the branch the worktree is on, if not BRANCH
     Str headoid;  // and its commit
     Str baseoid;  // remove, waiting: the base's commit then
+    Str note;     // for the user and the agent: a hook that failed, say
 };
 
 static Str wtdonejson(Arena *a, WtAsk *q, WtDone *d)
@@ -128,6 +150,8 @@ static Str wtdonejson(Arena *a, WtAsk *q, WtDone *d)
     if (d->tip.len) putstrkey(&w, "tip", d->tip);
     if (d->branch.len) putstrkey(&w, "branch", d->branch);
     if (d->baseoid.len) putstrkey(&w, "baseoid", d->baseoid);
+    if (d->note.len) putstrkey(&w, "note", d->note);
+    if (q->box.broke) putintkey(&w, "broke", 1);
     if (q->kind == WT_CHECK) {
         putintkey(&w, "commits", d->commits);
         putintkey(&w, "dirty", d->dirty);
@@ -164,7 +188,8 @@ static b32 wtsame(Os *os, Arena scratch, Str x, Str y, b32 win)
 
 // A run of git in the main checkout, args after the program, with
 // core.longpaths on Windows, where a worktree's longer paths could
-// otherwise fail its checkout.
+// otherwise fail its checkout, and no fsmonitor, a program or a daemon.
+// In Windows' sandbox without hooks, which would fail what they follow.
 static GitRun wtgit(GitWork *w, Arena *a, Arena scratch, WtAsk *q, Str prog,
                     Slice<Str> args, i64 wait)
 {
@@ -174,10 +199,16 @@ static GitRun wtgit(GitWork *w, Arena *a, Arena scratch, WtAsk *q, Str prog,
         argv = push(&scratch, argv, Str("-c"));
         argv = push(&scratch, argv, Str("core.longpaths=true"));
     }
+    argv = push(&scratch, argv, Str("-c"));
+    argv = push(&scratch, argv, Str("core.fsmonitor=false"));
+    if (q->win && q->box.on && args[0]!="rev-parse") {
+        argv = push(&scratch, argv, Str("-c"));
+        argv = push(&scratch, argv, Str("core.hooksPath=NUL"));
+    }
     for (iz i = 0; i < args.len; i++) {
         argv = push(&scratch, argv, args[i]);
     }
-    return gitrun(w, a, scratch, argv, q->main, q->env, q->errpath, wait, 1);
+    return gitrun(w, a, scratch, &q->box, argv, q->main, q->env, q->errpath, wait, 1);
 }
 
 static Slice<Str> wtargs(Arena *a, Slice<Str> r, Str s)
@@ -250,12 +281,97 @@ static void wtignore(Os *os, Arena scratch, Str path)
     }
 }
 
+// What a hook said, by the standard error of the git that ran it, in the
+// file at path: its last lines, but for git's own.
+static Str wthooksaid(Os *os, Arena *a, Str path)
+{
+    static Str const own[] = {"Preparing worktree ", "HEAD is now at ", "Updating files: "};
+    Stat st  = os_stat(os, *a, path);
+    i64  off = st.size>GIT_ERRMAX ? st.size-GIT_ERRMAX : 0;
+    Read rd  = os_readat(os, a, path, off, GIT_ERRMAX);
+    Str  err = rd.err ? Str{} : cleanoutput(a, rd.data);
+    Buf  b(a, err.len + 1);
+    for (Cut c = {{}, err, 1}; c.ok;) {
+        c = cut(c.tail, '\n');
+        b32 skip = !trim(c.head).len;
+        for (iz i = 0; i < countof(own); i++) {
+            skip |= startswith(c.head, own[i]);
+        }
+        if (!skip) {
+            print(&b, b.len ? Str("\n") : Str(""));
+            print(&b, c.head);
+        }
+    }
+    Str said = finish(&b);
+    iz  from = said.len;
+    for (i32 n = 0; from>0; from--) {
+        n += said[from-1] == '\n';
+        if (n == WT_HOOKLINES) {
+            break;
+        }
+    }
+    return utf8tail(cuthead(said, from), WT_HOOKMAX);
+}
+
+// The note of a post-checkout hook that failed with a code, saying what
+// it said, the worktree made all the same. Its first line stands alone.
+static Str wthooknote(Arena *a, WtAsk *q, i32 code, Str said)
+{
+    Buf b(a, 512 + said.len);
+    print(&b, "The repository's post-checkout hook failed (exit code ");
+    print(&b, (i64)code);
+    print(&b, ") as the worktree was made, which is used anyway, without what the hook "
+              "would have done");
+    print(&b, q->box.on ? Str(": hooks run in the sandbox, as commands do.") : Str("."));
+    print(&b, said.len ? Str("\nThe hook said:\n") : Str("\nThe hook said nothing."));
+    print(&b, said);
+    return finish(&b);
+}
+
+// The note of a post-checkout hook that did not run, in Windows' sandbox,
+// or null if there is none.
+static Str wtnohook(GitWork *w, Arena *a, Arena scratch, WtAsk *q, Str prog)
+{
+    Slice<Str> args = {};
+    args = wtargs(&scratch, args, "rev-parse");
+    args = wtargs(&scratch, args, "--git-path");
+    args = wtargs(&scratch, args, "hooks/post-checkout");
+    GitRun r    = wtgit(w, a, scratch, q, prog, args, WT_GITWAIT);
+    Str    said = gitclean(r.out);
+    Str    path = r.code || !said.len ? Str{} : normpath(&scratch, q->main, said, q->win);
+    if (!path.len || os_stat(w->os, scratch, path).type!=STAT_FILE) {
+        return {};
+    }
+    return concat(a, concat(a, "The repository's post-checkout hook, ", path),
+                  ", was not run as the worktree was made: git's sh, which runs hooks, "
+                  "cannot start in Windows' sandbox. If the work needs what it does, do "
+                  "that by hand.");
+}
+
+static void wtaddnote(Arena *a, WtDone *d, Str note)
+{
+    if (note.len) {
+        d->note = d->note.len ? concat(a, concat(a, d->note, "\n"), note) : note;
+    }
+}
+
+// In the sandbox, look at what git keeps of a worktree made or there,
+// before it is used (gitrecord): not ok if that leads elsewhere.
+static void wtlook(GitWork *w, Arena *a, Arena scratch, WtAsk *q, WtDone *d)
+{
+    if (d->ok && q->box.on) {
+        Str note = {};
+        d->err   = gitrecord(w->os, a, scratch, &q->box, q->main, q->path, &note);
+        d->ok    = !d->err.len;
+        wtaddnote(a, d, note);
+    }
+}
+
 static WtDone wtmake(GitWork *w, Arena *a, Arena scratch, WtAsk *q, Str prog)
 {
     WtDone d   = {};
     Os    *os  = w->os;
     Str    ref = concat(&scratch, "refs/heads/", q->branch);
-    wtignore(os, scratch, q->path);
 
     Slice<GitTree> trees = wtlist(w, a, scratch, q, prog, &d.err);
     if (d.err.len) {
@@ -276,6 +392,7 @@ static WtDone wtmake(GitWork *w, Arena *a, Arena scratch, WtAsk *q, Str prog)
     if (ours && !ours->prunable && ours->branch==ref &&
             os_stat(os, scratch, gitfile).type!=STAT_MISSING) {
         d.ok = 1;  // already there
+        wtlook(w, a, scratch, q, &d);
         return d;
     } else if (ours && !ours->prunable) {
         d.err = concat(a, q->path, " is a worktree on another branch");
@@ -313,6 +430,30 @@ static WtDone wtmake(GitWork *w, Arena *a, Arena scratch, WtAsk *q, Str prog)
     GitRun r = wtgit(w, a, scratch, q, prog, args, WT_ADDWAIT);
     d.err = wtfailed(a, &r, prog, "worktree add", WT_ADDWAIT);
     d.ok  = !d.err.len;
+    if (d.ok && q->win && q->box.on) {
+        d.note = wtnohook(w, a, scratch, q, prog);
+    } else if (!d.ok && r.code>0 && !r.timeout && !r.quit && !r.box.len) {
+        // git takes back what it could not check out. A worktree there
+        // on our branch is whole, and only its hook failed.
+        Str none = {};
+        Str said = wthooksaid(os, a, q->errpath);
+        trees = wtlist(w, a, scratch, q, prog, &none);
+        for (iz i = 0; i < trees.len; i++) {
+            GitTree *t = &trees[i];
+            d.ok |= t->branch==ref && !t->prunable &&
+                    wtsame(os, scratch, t->path, q->path, q->win) &&
+                    os_stat(os, scratch, gitfile).type!=STAT_MISSING;
+        }
+        if (d.ok) {
+            d.err  = {};
+            d.note = wthooknote(a, q, r.code, said);
+        } else if (q->win && q->box.on && find(r.err, "filter ")>=0) {
+            d.err = concat(a, d.err, ": git's filters, as LFS's, cannot start in Windows' "
+                                     "sandbox: a worktree of this repository needs a "
+                                     "session whose sandbox is off");
+        }
+    }
+    wtlook(w, a, scratch, q, &d);
     return d;
 }
 
@@ -492,6 +633,7 @@ static WtDone wtcheck(GitWork *w, Arena *a, Arena scratch, WtAsk *q, Str prog)
         d.headoid = clone(a, ours->oid);
     }
     Slice<Str> args = {};
+    args = wtargs(&scratch, args, "--no-optional-locks");
     args = wtargs(&scratch, args, "-C");
     args = wtargs(&scratch, args, q->path);
     args = wtargs(&scratch, args, "status");
@@ -499,6 +641,23 @@ static WtDone wtcheck(GitWork *w, Arena *a, Arena scratch, WtAsk *q, Str prog)
     GitRun r = wtgit(w, a, scratch, q, prog, args, WT_GITWAIT);
     d.dirty  = !r.code && r.spawned && !r.timeout ? wtlines(r.out) : -1;
     return d;
+}
+
+// Make ready for a job's runs: for make, the worktrees' folder, and in
+// the sandbox, the guard. Null, or why not.
+static Str wtprepare(GitWork *w, Arena *a, Arena scratch, WtAsk *q)
+{
+    Str why = {};
+    if (q->box.on) {
+        gittrees(w->os, a, q->main, q->box.allow, &why);
+    }
+    if (q->kind==WT_MAKE && !why.len) {
+        wtignore(w->os, scratch, q->path);
+    }
+    if (q->box.on && !why.len) {
+        why = gitboxwork(w->os, a, scratch, &q->box, q->main, q->path);
+    }
+    return why;
 }
 
 static Str wtjob(GitWork *w, Arena *a, Arena scratch, WtAsk *q)
@@ -509,6 +668,8 @@ static Str wtjob(GitWork *w, Arena *a, Arena scratch, WtAsk *q)
                            HOST_WINDOWS, GIT_MACOS);
     if (!prog.path.len || prog.shim) {
         d.err = gitmissing(a, q->git, prog.shim);
+    } else if ((d.err = q->box.why.len ? q->box.why : wtprepare(w, a, scratch, q)).len) {
+        // no git without it
     } else if (q->kind == WT_REMOVE) {
         d = wtremove(w, a, scratch, q, prog.path);
     } else if (q->kind == WT_CHECK) {
@@ -516,6 +677,7 @@ static Str wtjob(GitWork *w, Arena *a, Arena scratch, WtAsk *q)
     } else {
         d = wtmake(w, a, scratch, q, prog.path);
     }
+    wtaddnote(a, &d, gitboxloose(w->os, a, scratch, &q->box));
     return wtdonejson(a, q, &d);
 }
 
@@ -914,6 +1076,16 @@ static Str wtsuggest(Engine *e, Arena *a, Arena scratch, WtPlace *p,
     return {};
 }
 
+// Why a session whose git runs by a rule may not have a worktree at a
+// place found, or null: git may not run at all, or in the sandbox, what
+// says where the worktree goes is not to be believed (gitplace).
+static Str wtrefused(Engine *e, Arena *a, Arena scratch, GitRule *rule, WtPlace *p)
+{
+    return rule->why.len ? rule->why :
+           rule->on      ? gitplace(e->os, a, scratch, p->h.root, p->main, rule->allow)
+                         : Str{};
+}
+
 // The worktree object of a probe's reply: whether one can start there,
 // else why not, and if so, a free name and what it would be cut from.
 static Str wtprobejson(Engine *e, Arena *a, Arena scratch, WtPlace *p)
@@ -948,8 +1120,12 @@ static void wtprobe(Engine *e, Arena scratch, i64 id, Json *j)
         reply(e, scratch, id, 0, "cwd must name an existing directory", {});
         return;
     }
-    Arena   keep = carve(&scratch, 1<<16);
+    Arena   keep = carve(&scratch, WT_KEEP);
     WtPlace p    = wtplace(e->os, &keep, scratch, dir, HOST_WINDOWS);
+    if (!p.err.len) {
+        GitRule rule = gitruleof(e, &keep, scratch, {}, dir);
+        p.err = wtrefused(e, &keep, scratch, &rule, &p);
+    }
     Str     wt   = wtprobejson(e, &keep, scratch, &p);
     Str     head = githeadjson(&keep, &p.h);
     Str     status = {};
@@ -1035,6 +1211,7 @@ static WtSess wtkept(Engine *e, WtSess *wt)
     r.base   = clone(&e->perm, wt->base);
     r.oid    = clone(&e->perm, wt->oid);
     r.path   = clone(&e->perm, wt->path);
+    r.box    = wt->box;  // the engine's own already (deletetree)
     return r;
 }
 
@@ -1088,6 +1265,7 @@ struct WtSpec {
     Str tip;
     b32 merged;  // remove: only once the branch is merged
     Str holds;   // a session whose turns wait for the job
+    Str box;     // how git runs for it (gitbox), null to ask by sid
 };
 
 // Queue a job for the worker: null if queued, else why not.
@@ -1110,9 +1288,12 @@ static Str wtqueue(Engine *e, Arena scratch, i32 kind, WtSpec *sp)
     print(&name, "-worktree.err");
     Str        errpath = join(&scratch, tmp, finish(&name));
     Slice<Str> env     = engineenv(e, &scratch, HOST_WINDOWS);
+    Arena      keep    = carve(&scratch, 1<<20);
+    Str        box     = sp->box.len ? sp->box
+                                     : gitbox(e, &keep, scratch, sp->sid, sp->main);
 
     i64     id = ++e->wtserial;
-    Buf     b(&scratch, 4096);
+    Buf     b(&scratch, 4096 + box.len);
     JsonOut o = {&b};
     putobject(&o);
     putintkey(&o, "id", id);
@@ -1129,6 +1310,8 @@ static Str wtqueue(Engine *e, Arena scratch, i32 kind, WtSpec *sp)
     putstrkey(&o, "home", e->home);
     putstrkey(&o, "errpath", errpath);
     putintkey(&o, "win", HOST_WINDOWS);
+    putkey(&o, "box");
+    putraw(&o, box);
     putkey(&o, "env");
     putarray(&o);
     for (iz i = 0; i < env.len; i++) {
@@ -1151,11 +1334,11 @@ static Str wtqueue(Engine *e, Arena scratch, i32 kind, WtSpec *sp)
 }
 
 // A worktree's news, for every frontend: made, failed, removed or kept,
-// with the session it is for, if any.
+// with the session it is for, if any, and a note (WtDone).
 static void wtsay(Engine *e, Arena scratch, Str sid, Str path, Str did, Str why,
-                  Str err, Str branch)
+                  Str err, Str branch, Str note)
 {
-    Buf   b(&scratch, 512 + path.len + err.len);
+    Buf   b(&scratch, 512 + path.len + err.len + note.len);
     EvOut w = evbegin(&b, {}, 0, os_time(e->os), EV_WORKTREE);
     if (sid.len) putstrkey(&w.json, "session", sid);
     putstrkey(&w.json, "path", path);
@@ -1163,6 +1346,7 @@ static void wtsay(Engine *e, Arena scratch, Str sid, Str path, Str did, Str why,
     if (why.len) putstrkey(&w.json, "why", why);
     if (err.len) putstrkey(&w.json, "err", err);
     if (branch.len) putstrkey(&w.json, "branch", branch);
+    if (note.len) putstrkey(&w.json, "note", note);
     emit(e, evend(&w));
 }
 
@@ -1202,18 +1386,20 @@ static void wtfill(Engine *e, Arena *a, Arena scratch, WtPlace *p, Str name, WtS
         Str sub = wtnative(&scratch, p->sub, win);
         *wcwd = concat(a, concat(a, wt->path, win ? Str("\\") : Str("/")), sub);
     }
-    wtignore(e->os, scratch, wt->path);
+    wtignore(e->os, scratch, wt->path);  // the place checked (wtrefused)
 }
 
 // A worktree as asked ({name?}) from a folder, cwd, in a's arena: what
 // the session record keeps, and the working directory, the same place
-// below the worktree's root, also in a. Null if it can be, else why not.
-static Str wtplan(Engine *e, Arena *a, Arena scratch, Json *ask, Str cwd, WtSess *wt,
-                  Str *wcwd)
+// below the worktree's root, also in a. rule is how git runs for the
+// session. Null if it can be, else why not.
+static Str wtplan(Engine *e, Arena *a, Arena scratch, Json *ask, Str cwd, GitRule *rule,
+                  WtSess *wt, Str *wcwd)
 {
     b32     win  = HOST_WINDOWS;
     Arena   keep = carve(&scratch, 1<<16);
     WtPlace p    = wtplace(e->os, &keep, scratch, cwd, win);
+    p.err = p.err.len ? p.err : wtrefused(e, &keep, scratch, rule, &p);
     if (p.err.len) {
         return clone(a, p.err);
     }
@@ -1235,23 +1421,29 @@ static Str wtplan(Engine *e, Arena *a, Arena scratch, Json *ask, Str cwd, WtSess
     return {};
 }
 
-// A subagent's worktree (task {worktree}), from its parent's folder,
-// cwd, as wtplan's: named after its task's description, desc, with -2
+// The worktree of a subagent of parent's (task {worktree}), from its
+// folder, as wtplan's: named after its task's description, desc, with -2
 // to -9 after it should that be taken, else at random. recs is the
 // names that sessions record, read once for the batch (wtrecords).
 // wt->src is the parent's checkout, which its grants are mapped from.
-static Str wttask(Engine *e, Arena *a, Arena scratch, Str cwd, Str desc,
+static Str wttask(Session *parent, Arena *a, Arena scratch, Str desc,
                   Slice<WtName> *recs, WtSess *wt, Str *wcwd)
 {
+    Engine *e    = parent->e;
     b32     win  = HOST_WINDOWS;
-    Arena   keep = carve(&scratch, 1<<16);
-    WtPlace p    = wtplace(e->os, &keep, scratch, cwd, win);
+    Arena   keep = carve(&scratch, WT_KEEP);
+    WtPlace p    = wtplace(e->os, &keep, scratch, parent->cwd, win);
     if (p.err.len && !p.h.repo) {
         // Offered before there was one (wtoffer): say how to make it
         return concat(a, p.err, ": git init and commit, then start it again");
     } else if (p.err.len && !p.oid.len && p.base.len) {
         return concat(a, p.err, ": commit, then start it again");
-    } else if (p.err.len) {
+    }
+    if (!p.err.len) {
+        GitRule rule = gitrule(parent, &keep, scratch);
+        p.err = wtrefused(e, &keep, scratch, &rule, &p);
+    }
+    if (p.err.len) {
         return clone(a, p.err);
     }
     Str name = wtslug(&keep, desc, WT_NAMEMAX);
@@ -1334,7 +1526,9 @@ static b32 wtkidof(Engine *e, Str sid)
 // chosen: null if it can be, else why not, in the session's arena.
 static Str wtnew(Session *s, Arena scratch, Json *ask, Str cwd)
 {
-    Str err = wtplan(s->e, &s->perm, scratch, ask, cwd, &s->wt, &s->cwd);
+    Arena   keep = carve(&scratch, WT_KEEP);
+    GitRule rule = gitrule(s, &keep, scratch);
+    Str     err  = wtplan(s->e, &s->perm, scratch, ask, cwd, &rule, &s->wt, &s->cwd);
     s->wt.src = {};  // only a side chat's original has one
     return err;
 }
@@ -1405,8 +1599,10 @@ static Str wtnotice(Arena *a, WtSess *wt, Str from, Str title)
 static Str wtfork(Engine *e, Arena *a, Arena scratch, Json *ask, Str from, Str title,
                   Str pcwd, WtSess *wt, CopyWt *cw)
 {
-    Str cwd = {};
-    Str err = wtplan(e, a, scratch, ask, pcwd, wt, &cwd);
+    Str     cwd  = {};
+    Arena   keep = carve(&scratch, WT_KEEP);
+    GitRule rule = gitruleof(e, &keep, scratch, from, pcwd);
+    Str     err  = wtplan(e, a, scratch, ask, pcwd, &rule, wt, &cwd);
     if (err.len) {
         return err;
     }
@@ -1599,6 +1795,39 @@ static Str wtask(Session *s, Arena scratch)
     return wtqueue(s->e, scratch, WT_MAKE, &sp);
 }
 
+// Why a session may not work in its worktree, there now, or null: where
+// its commands run sandboxed, a link that one could have put in place of
+// the worktrees' folder, of the worktree or of a folder in it (by a
+// commit) leads elsewhere, and would take its workspace along; or what
+// git keeps of it leads to another repository, whose hooks and
+// configuration git would then go by.
+static Str wtstray(Session *s, Arena *a, Arena scratch)
+{
+    Os     *os   = s->e->os;
+    b32     win  = HOST_WINDOWS;
+    Str     why  = {};
+    GitRule rule = gitrule(s, a, scratch);
+    Str     dir  = rule.on ? gittrees(os, a, s->wt.main, rule.allow, &why) : Str{};
+    if (!dir.len) {
+        return why;
+    }
+    Str mine = join(a, dir, s->wt.name);
+    Str real = sbreal(os, a, s->wt.path);
+    Str cwd  = sbreal(os, a, s->cwd);
+    if (!(win ? equalfold(real, mine) : real==mine) && !gitallowed(rule.allow, real, win)) {
+        return gitstray(a, s->wt.path, real);
+    } else if (!within(real, cwd, win) && !gitallowed(rule.allow, cwd, win)) {
+        return gitstray(a, s->cwd, cwd);
+    }
+    Str git = gitmaindir(os, a, s->wt.main, rule.allow, &why);
+    if (!why.len && sandboxcommon(os, a, real)!=git) {
+        why = concat(a, concat(a, "what git keeps of ", s->wt.path),
+                     " does not lead back to its repository: if you moved either, run git "
+                     "worktree repair there");
+    }
+    return why;
+}
+
 // Whether a worktree session's worktree is there, as a turn begins,
 // and no job for it is under way. If not, git is asked to make it, and
 // the turn waits (S_WORKTREE) for wtmade. Outside a turn, it is only
@@ -1612,8 +1841,19 @@ static b32 wtgate(Session *s, Arena scratch, b32 turn)
     } else if (!s->wt.name.len || s->readonly) {
         return 1;
     } else if (wtexists(e, scratch, &s->wt) && !wtjobfor(e, s->wt.path)) {
-        wtready(s, scratch);
-        return 1;
+        Arena keep = carve(&scratch, WT_KEEP);
+        Str   why  = wtstray(s, &keep, scratch);
+        if (!why.len) {
+            wtready(s, scratch);
+            return 1;
+        }
+        Str msg = concat(&scratch, "the worktree cannot be used: ", why);
+        if (turn) {
+            endturn(s, scratch, "error", msg);
+        } else {
+            note(s, scratch, "warn", msg);
+        }
+        return 0;
     }
     Str err = wtask(s, scratch);
     if (err.len && turn) {
@@ -1661,9 +1901,9 @@ static void wtforget(Engine *e, Str path)
     }
 }
 
-static void wtmade(Engine *e, Arena scratch, Str sid, Str path, b32 ok, Str err)
+static void wtmade(Engine *e, Arena scratch, Str sid, Str path, b32 ok, Str err, Str said)
 {
-    wtsay(e, scratch, sid, path, ok ? Str("made") : Str("failed"), {}, err, {});
+    wtsay(e, scratch, sid, path, ok ? Str("made") : Str("failed"), {}, err, {}, said);
     wtforget(e, path);
     Slice<Str> sids = ok ? wtrecorders(e, &scratch, path) : Slice<Str>{};
     for (iz i = 0; i < sids.len; i++) {
@@ -1675,9 +1915,15 @@ static void wtmade(Engine *e, Arena scratch, Str sid, Str path, b32 ok, Str err)
             continue;
         }
         s->wtfresh |= ok;  // its guard, built while it was missing
+        if (said.len && !s->readonly) {
+            notify(s, "hook", said, 0);
+        }
         if (s->state != S_WORKTREE) {
             if (ok && s->wtdefer) {
-                wtready(s, a);
+                Arena keep = carve(&a, WT_KEEP);
+                if (!wtstray(s, &keep, a).len) {  // else its next turn says so
+                    wtready(s, a);
+                }
             }
             if (ok && wtkid(s) && !s->intask && !busy(s)) {
                 wtend(e, s->sid);  // a subagent done meanwhile (cancelled)
@@ -1734,7 +1980,8 @@ static void wtremoved(Engine *e, Arena scratch, Json *answer)
         return;
     }
     wtsay(e, scratch, jsonstr(jsonget(answer, "sid")), path, did, why,
-          jsonstr(jsonget(answer, "err")), jsonstr(jsonget(answer, "branch")));
+          jsonstr(jsonget(answer, "err")), jsonstr(jsonget(answer, "branch")),
+          jsonstr(jsonget(answer, "note")));
     wtforget(e, path);
     if (did != "kept") {
         wtunkeep(e, path);
@@ -2001,6 +2248,7 @@ static void wtsweep(Engine *e, Arena scratch)
         sp.oid    = wt->oid;
         sp.merged = merge;
         sp.holds  = merge && !(tipnow==wt->oid) ? parent : Str{};
+        sp.box    = sid.len ? Str{} : wt->box;  // a deleted session's
         Str err = wtqueue(e, t, WT_REMOVE, &sp);
         if (!merge && err.len) {
             wtkeep(e, wt, 0);
@@ -2219,6 +2467,10 @@ static void wtchecked(Engine *e, Arena scratch, Json *answer)
     if (mine) {
         c->wtcheck = 0;
     }
+    Str said = jsonstr(jsonget(answer, "note"));
+    if (c && said.len) {
+        note(c, scratch, "warn", said);
+    }
     for (Session *s = e->sessions; s; s = s->next) {
         if (s->wt.path==path && s->state==S_WORKTREE) {
             Arena a = scratch;
@@ -2253,6 +2505,9 @@ static void wtdone(Engine *e, Arena scratch, Str answer)
             break;
         }
     }
+    if (jsonflag(jsonget(d.root, "broke"), 0)) {
+        e->sbprobed = 0;  // the sandbox did not start: probed again
+    }
     if (kind == "remove") {
         wtremoved(e, scratch, d.root);
     } else if (kind == "check") {
@@ -2261,7 +2516,7 @@ static void wtdone(Engine *e, Arena scratch, Str answer)
         b32 ok  = jsonint(jsonget(d.root, "ok"), 0) == 1;
         Str err = jsonstr(jsonget(d.root, "err"));
         wtmade(e, scratch, jsonstr(jsonget(d.root, "sid")),
-               jsonstr(jsonget(d.root, "path")), ok, err);
+               jsonstr(jsonget(d.root, "path")), ok, err, jsonstr(jsonget(d.root, "note")));
         fail = ok ? Str{} : err.len ? err : Str("git failed");
     }
     skillheldgo(e, scratch, jsonstr(jsonget(d.root, "path")), fail);

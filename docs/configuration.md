@@ -715,13 +715,48 @@ and on Windows the system's proxy service, which fetches a proxy script
 from any address a program gives it.
 
 Not sandboxed: Terminal tabs and their Run blocks, commands (`[command
-NAME]`), evals' task commands, grep and glob, the reaper and the engine.
-Gaps: repositories a command creates, services on TCP ports (but as
-`network` says), `writable` folders (shared with your own runs),
-persistence in Bypass (shell startup files, LaunchAgents), and hard
-links made before the sandbox (an install that links files from a shared
-cache, as uv and pnpm do on Linux and Windows, links them into the
-workspace).
+NAME]`), evals' task commands, grep and glob, the reaper and the engine,
+but for its git. Gaps: repositories a command creates, for the git that
+you run there, services on TCP ports (but as `network` says), `writable`
+folders (shared with your own runs), persistence in Bypass (shell
+startup files, LaunchAgents), and hard links made before the sandbox (an
+install that links files from a shared cache, as uv and pnpm do on Linux
+and Windows, links them into the workspace).
+
+Prospero runs git itself: `status` and `diff-index` for the Changes pane,
+and `worktree add` and `remove`, with what goes with them, for sessions,
+side chats and subagents in worktrees. git runs what a repository names,
+hooks, its attributes' filters (LFS's), a partial clone's remote, and a
+command may have written that, in a repository it made or where
+`core.hooksPath` leads into the project. So where a session's commands
+run sandboxed, the git run for it does, on their network, with the
+session's denies; where none may run (`required` with no sandbox, a limit
+on the network that cannot be held), it does not run, and says why; and
+where the session is unsandboxed, so is its git. In every mode it writes
+the temporary folders, the session's scratch, the repository's caches and
+`writable`'s folders; for the Changes pane beside those only the stores
+in the git folder where a filter keeps what it makes of a file (`lfs`,
+`annex`) and a partial clone what it fetches (`objects`); and for a
+worktree, its own folder, never another's, and the repository's git
+folder, but not git's control files there. A `post-checkout` hook that
+keeps to those works, as one that installs packages. One that fails
+leaves the worktree in use, with a note to the agent and the window of
+what it said (without a sandbox too). What git keeps of the worktree
+(`.git/worktrees/NAME`) is looked at once it is made: a `config.worktree`
+that a hook gave it is taken back, with a note, and one that leads to
+another repository is not used. Where Linux cannot hold git's control
+files (Landlock, and bubblewrap those that aren't there yet), a change
+to them is reported, as for commands. Files that the user denied the
+session are left out of the Changes pane, and a repository in a folder
+denied is an error there.
+
+Where such a git runs sandboxed, what says where it works must be true.
+A `.git` file must name a repository that has it on record, else
+`git worktree repair` is wanted (for a folder moved by hand), and a link
+in place of `.git`, `.prospero`, `.prospero/worktrees` or a worktree
+that leads out is followed only into `[guard] roots`, `writable`'s
+folders and the session's write grants: otherwise no worktree is made
+there, and one there is not worked in.
 
 Programs write none of the user's tools' caches, which the user's own
 builds trust (uv, ccache, Go, Cargo and npm check no cached entry
@@ -826,24 +861,27 @@ makes under `\BaseNamedObjects` (a fatal `NtCreateDirectoryObject`
 error, which the result explains to the agent). With Git for Windows
 that is its bash and `sh`, so git's hooks (whatever their `#!` line
 names; a native `pre-commit.exe` runs), a clone of a local path, whose
-`git-upload-pack` its `sh` starts, and its Perl commands; no setting
-makes it use another `sh`. Its `ssh` fails too, and so would any
-`GIT_SSH_COMMAND` with arguments, run through that `sh`, so in place of
-the commands' usual `ssh -o BatchMode=yes` they get `GIT_SSH` set to
-Windows' own, `C:/Windows/System32/OpenSSH/ssh.exe`, which git starts
-directly, unless `GIT_SSH` is set (`core.sshCommand` outranks it,
-and the user's own `GIT_SSH_COMMAND` never reaches commands). For want of
-BatchMode, `SSH_ASKPASS` names a program that isn't there, with
-`SSH_ASKPASS_REQUIRE=force`, so a password or host key prompt fails at
-once instead of waiting. `git.exe` and the native programs beside it
-run. WSL is
-outside it. Under `auto` a shell of either kind (Git Bash, WSL) runs
-its commands unsandboxed, with a note in the shell tool's description, and
-`required` refuses them. A soft stop reaches the command as
-CTRL_BREAK. Gaps beyond Linux's: the Windows Error Reporting folders
-stay writable. None in the 32-bit build, on older Windows, in session
-0 (services, a session over OpenSSH), or inside another AppContainer;
-the probe says which.
+`git-upload-pack` its `sh` starts, a filter given with arguments
+(LFS's), and its Perl commands; no setting makes it use another `sh`. So
+Prospero's own git makes a worktree without its hooks, with a note, and
+lists LFS's files as changed once they are touched, while a worktree of
+a repository with LFS files, or another filter that is `required`,
+fails, which says to turn the session's sandbox off. Its `ssh` fails
+too, and so would any `GIT_SSH_COMMAND` with arguments, run through that
+`sh`, so in place of the commands' usual `ssh -o BatchMode=yes` they get
+`GIT_SSH` set to Windows' own, `C:/Windows/System32/OpenSSH/ssh.exe`,
+which git starts directly, unless `GIT_SSH` is set (`core.sshCommand`
+outranks it, and the user's own `GIT_SSH_COMMAND` never reaches
+commands). For want of BatchMode, `SSH_ASKPASS` names a program that
+isn't there, with `SSH_ASKPASS_REQUIRE=force`, so a password or host key
+prompt fails at once instead of waiting. `git.exe` and the native
+programs beside it run. WSL is outside it. Under `auto` a shell of
+either kind (Git Bash, WSL) runs its commands unsandboxed, with a note
+in the shell tool's description, and `required` refuses them. A soft
+stop reaches the command as CTRL_BREAK. Gaps beyond Linux's: the Windows
+Error Reporting folders stay writable. None in the 32-bit build, on
+older Windows, in session 0 (services, a session over OpenSSH), or
+inside another AppContainer; the probe says which.
 
 ## MCP servers
 

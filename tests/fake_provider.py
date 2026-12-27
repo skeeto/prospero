@@ -2204,6 +2204,28 @@ def wt_child(model, n, req):
         yield from answer(model, f"Answer number {n}.")
 
 
+def sc_gitbox(model, n, req):
+    """The gitbox_* scenarios' agent: "run CMD" runs CMD, and "task CMD" has
+    a subagent in a worktree run it."""
+    said = said_last(req) or ""
+    if req["messages"][-1].get("role") == "user" and said.startswith("task "):
+        yield from tool(model, n, "task", {"description": "Start it", "prompt": "run " + said[5:],
+                                           "model": second(model), "worktree": True})
+    else:
+        yield from wt_parent(model, n, req, [])
+
+
+def sc_gitbox_b(model, n, req):
+    yield from wt_child(model, n, req)
+
+
+for _name in ("newproject", "subfolder", "pane_new", "pane_top", "subagent_top", "hookspath",
+              "ordinary", "link", "sublink", "forged", "reach", "record", "hookfail", "lfs",
+              "partial", "denied", "nostart", "off", "sessions", "windows"):
+    globals()["sc_gitbox_" + _name] = sc_gitbox
+    globals()["sc_gitbox_" + _name + "_b"] = sc_gitbox_b
+
+
 def sc_task_worktree(model, n, req):
     yield from wt_parent(model, n, req, [
         ("Fix the parser", "run echo 'int x;' >> main.c && git commit -qam change && "

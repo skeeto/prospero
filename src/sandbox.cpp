@@ -359,6 +359,12 @@ static SandboxPlan sandboxplan(Arena *a, SbGuard *bg, i32 platform)
 
     // What nothing opens
     if (!bypass) {
+        for (iz i = 0; i < bg->gitown.len; i++) {
+            if (!i) {
+                sbrule(&w, parentdir(bg->gitown[i]), 1, SBR_DENY, 3, 0, 1);
+            }
+            sbrule(&w, bg->gitown[i], 1, SBR_ALLOW, 3);
+        }
         for (iz i = 0; i < bg->g.holes.len; i++) {
             if (!bg->g.holes[i].deny) {
                 sbrule(&w, bg->g.holes[i].real, 1, SBR_DENY, 3, 0, 1);
@@ -371,8 +377,12 @@ static SandboxPlan sandboxplan(Arena *a, SbGuard *bg, i32 platform)
             sbrule(&w, bg->configdirs[i], 1, SBR_DENY, 3, 1);
         }
         for (iz i = 0; i < bg->gitkeep.len; i++) {
+            // One that is there needs no folding: it is matched by its true
+            // name. Seatbelt takes its time over each regex, and a
+            // repository may have many worktrees
             SbGuardPath *k = &bg->gitkeep[i];
-            sbrule(&w, k->path, k->kind==GUARDP_DIR, SBR_DENY, 3, 1, 1);
+            sbrule(&w, k->path, k->kind!=GUARDP_FILE, SBR_DENY, 3,
+                   k->kind!=GUARDP_DIRNOW, 1);
         }
     }
     for (iz i = 0; i < bg->keys.len; i++) {

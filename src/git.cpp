@@ -18,11 +18,13 @@
 // refreshes it, as git diff does even then. git runs in the
 // repository's root with fsmonitor off, the agent's environment
 // (engineenv: no prompts, no pager, no inherited GIT_DIR), its output
-// bounded, and a timeout. Requests queue in the worker's
-// mailbox. Each batch takes them all and runs git once for each
-// repository, so that every request is answered by a run that began
-// after it, and posts the answers to the engine's mailbox (MAIL_GIT),
-// whose thread replies to each request in turn.
+// bounded, and a timeout, and where the session's commands run
+// sandboxed, in the sandbox too (gitbox.cpp), as it runs the clean
+// filters that the repository's config names. Requests queue in the
+// worker's mailbox. Each batch takes them all and runs git once for
+// each repository and sandbox, so that every request is answered by a
+// run that began after it, and posts the answers to the engine's
+// mailbox (MAIL_GIT), whose thread replies to each request in turn.
 //
 // [tools] git chooses the program, by its path or its name on PATH,
 // else git on PATH. On macOS, /usr/bin/git without the developer tools
@@ -47,7 +49,8 @@ enum : i64 {
     GIT_BINPEEK    = 8 << 10,    // a NUL this early: a binary file
     GIT_REPLYMAX   = 56 << 10,   // bytes of a reply, which a 64 KiB inbox takes
     GIT_PENDING    = 32,         // requests waiting, at most
-    GIT_REQBOX     = 512 << 10,  // the worker's mailbox of requests
+    GIT_REQBOX     = 1 << 20,    // the worker's mailbox of requests, each
+                                 // with the environment and a guard
     GIT_PROCBOX    = 256 << 10,  // and of its children's records
     GIT_REGION     = 64 << 20,   // a batch's arenas, each: room for the most
                                  // output and files, with their index
@@ -924,13 +927,16 @@ struct GitRun {
     b32 timeout;
     b32 cut;      // its output went past GIT_OUTMAX: killed, and out cut
     b32 quit;     // the engine stopped
+    Str box;      // why its sandbox did not start, so that git never ran
 };
 
 // Why a run of git failed, null if it did not. Output cut short is no
 // failure: what came is shown.
 static Str giterror(Arena *a, GitRun *r, Str prog, Str what, i64 wait)
 {
-    if (!r->spawned) {
+    if (r->box.len) {
+        return r->box;
+    } else if (!r->spawned) {
         Str msg = concat(a, "cannot run ", prog);
         return r->err.len ? concat(a, concat(a, msg, ": "), r->err) : msg;
     } else if (r->timeout) {
@@ -967,8 +973,12 @@ static Str giterror(Arena *a, GitRun *r, Str prog, Str what, i64 wait)
 // HEAD. Optional locks off, so that status never writes the index for
 // its own sake, and fsmonitor off, which would start a daemon. The
 // lines come from diff-index, plumbing, which neither refreshes the
-// index nor runs external diffs or textconv.
-static Slice<Str> gitargv(Arena *a, Str prog, b32 diff)
+// index nor runs external diffs or textconv. skip is pathspecs of what
+// to leave out (gitboxread). With nolfs, LFS's filter may fail, as it
+// does where it cannot start (Windows' sandbox): what it would clean
+// then shows as changed, rather than nothing at all.
+static Slice<Str> gitargv(Arena *a, Str prog, b32 diff, Slice<Str> skip = {},
+                          b32 nolfs = 0)
 {
     static Str const status[] = {
         "--no-optional-locks", "-c", "core.fsmonitor=false",
@@ -982,8 +992,18 @@ static Slice<Str> gitargv(Arena *a, Str prog, b32 diff)
     iz         n    = diff ? countof(numstat) : countof(status);
     Slice<Str> r    = {};
     r = push(a, r, prog);
+    if (nolfs) {
+        r = push(a, r, Str("-c"));
+        r = push(a, r, Str("filter.lfs.required=false"));
+    }
     for (iz i = 0; i < n; i++) {
         r = push(a, r, args[i]);
+    }
+    if (skip.len && !diff) {
+        r = push(a, r, Str("--"));
+    }
+    for (iz i = 0; i < skip.len; i++) {
+        r = push(a, r, skip[i]);
     }
     return r;
 }
@@ -1012,10 +1032,11 @@ static b32 gitquitting(GitWork *w)
 // its output passes GIT_OUTMAX. Whatever it leaves behind is killed too.
 // Gently, for git that changes things (worktree.cpp): asked to stop
 // first, so that it can clean up after itself, then killed GIT_DRAIN
-// later, also when the engine stops, which then waits for it.
-static GitRun gitrun(GitWork *w, Arena *a, Arena scratch, Slice<Str> argv,
-                     Str cwd, Slice<Str> env, Str errpath, i64 wait,
-                     b32 gently = 0)
+// later, also when the engine stops, which then waits for it. In box's
+// sandbox, if it is on, its guard file written.
+static GitRun gitrun(GitWork *w, Arena *a, Arena scratch, GitBox *box,
+                     Slice<Str> argv, Str cwd, Slice<Str> env, Str errpath,
+                     i64 wait, b32 gently = 0)
 {
     GitRun r  = {};
     Os    *os = w->os;
@@ -1028,6 +1049,9 @@ static GitRun gitrun(GitWork *w, Arena *a, Arena scratch, Slice<Str> argv,
     sp.outpath = errpath;
     sp.mbox    = w->procs;
     sp.id      = ++w->procid;
+    if (box->on) {
+        gitboxspawn(os, &scratch, box, &sp, gently);
+    }
     Proc *p = os_spawnio(os, &sp, scratch);
     if (!p) {
         r.err = os_lasterr(os, a);
@@ -1094,6 +1118,9 @@ static GitRun gitrun(GitWork *w, Arena *a, Arena scratch, Slice<Str> argv,
     r.out  = finish(&out);
     Read rd = os_readat(os, a, errpath, 0, GIT_ERRMAX);
     r.err = rd.err ? Str{} : rd.data;
+    if (box->on && r.code>=0) {
+        r.box = gitboxended(os, a, scratch, box, r.code, r.err);
+    }
     return r;
 }
 
@@ -1109,6 +1136,7 @@ struct GitAsk {
     Str        errpath;  // for git's standard error
     Slice<Str> env;
     Str        worktree; // a probe's, as JSON, for its reply
+    Json      *box;      // how git runs for it (gitbox)
     b32        done;     // answered in this batch
 };
 
@@ -1125,17 +1153,40 @@ static GitAsk gitparseask(Arena *a, Str record)
     q.home    = jsonstr(jsonget(d.root, "home"));
     q.errpath = jsonstr(jsonget(d.root, "errpath"));
     q.worktree = jsonget(d.root, "worktree")->raw;
+    q.box      = jsonget(d.root, "box");
     for (Json *e = jsonget(d.root, "env")->child; e; e = e->next) {
         q.env = push(a, q.env, jsonstr(e));
     }
     return q;
 }
 
+// Run git for the status of root, or for its lines changed (gitargv). In
+// the sandbox, LFS's filter fails where it has no store yet, which it
+// makes at its first use: then once more, with the store made for it.
+static GitRun gitlook(GitWork *w, Arena *a, Arena scratch, GitAsk *q, GitBox *box,
+                      Str prog, Str root, b32 diff, Slice<Str> *skip)
+{
+    b32 nolfs = HOST_WINDOWS && box->on;
+    i64 wait  = diff ? GIT_DIFFWAIT : GIT_STATUSWAIT;
+    for (b32 again = 0;; again = 1) {
+        Slice<Str> argv = gitargv(a, prog, diff, *skip, nolfs);
+        GitRun     r    = gitrun(w, a, scratch, box, argv, root, q->env, q->errpath, wait);
+        if (again || !box->on || r.code<=0 || !contains(r.err, "'lfs' failed") ||
+                !gitstoremake(w->os, scratch, root)) {
+            return r;
+        }
+        *skip = {};
+        if (gitboxread(w->os, a, scratch, box, root, skip).len) {
+            return r;
+        }
+    }
+}
+
 // git status, then git diff-index for the lines, in a repository's
 // root: the status as JSON in at most budget bytes, or why there is
 // none. Null if the engine stopped meanwhile.
-static Str gitstatus(GitWork *w, Arena *a, Arena scratch, GitAsk *q, Str root,
-                     iz budget)
+static Str gitstatus(GitWork *w, Arena *a, Arena scratch, GitAsk *q, GitBox *box,
+                     Str root, iz budget)
 {
     Os     *os    = w->os;
     i64     start = os_ticks(os);
@@ -1145,8 +1196,12 @@ static Str gitstatus(GitWork *w, Arena *a, Arena scratch, GitAsk *q, Str root,
         return gitfailjson(a, gitmissing(a, q->git, prog.shim));
     }
 
-    Slice<Str> argv = gitargv(a, prog.path, 0);
-    GitRun     r    = gitrun(w, a, scratch, argv, root, q->env, q->errpath, GIT_STATUSWAIT);
+    Slice<Str> skip = {};
+    Str        why  = box->on ? gitboxread(os, a, scratch, box, root, &skip) : box->why;
+    if (why.len) {
+        return gitfailjson(a, why);
+    }
+    GitRun r = gitlook(w, a, scratch, q, box, prog.path, root, 0, &skip);
     if (r.quit) {
         return {};
     }
@@ -1162,8 +1217,7 @@ static Str gitstatus(GitWork *w, Arena *a, Arena scratch, GitAsk *q, Str root,
         tracked |= st.files[i].kind != '?';
     }
     if (tracked && !st.unborn) {
-        argv = gitargv(a, prog.path, 1);
-        GitRun d = gitrun(w, a, scratch, argv, root, q->env, q->errpath, GIT_DIFFWAIT);
+        GitRun d = gitlook(w, a, scratch, q, box, prog.path, root, 1, &skip);
         if (d.quit) {
             return {};
         } else if (!giterror(a, &d, prog.path, "diff-index", GIT_DIFFWAIT).len) {
@@ -1179,24 +1233,32 @@ static Str gitstatus(GitWork *w, Arena *a, Arena scratch, GitAsk *q, Str root,
     return gitstatusjson(a, scratch, &st, ms, budget);
 }
 
+// Whether two requests may share a run: of one repository, in one
+// sandbox, so that neither runs what the other's session may not.
+static b32 gitshares(GitAsk *x, GitAsk *y)
+{
+    return x->root==y->root && x->box->raw==y->box->raw;
+}
+
 // Answer the requests of a batch for one repository, that of request
-// first and those after it with the same root, with one run of git:
+// first and those after it that may share its run, with one run of git:
 // the head and the status, for the engine to reply to each, under the
 // latest request's settings. Null if the engine stopped meanwhile.
 static Str gitanswer(GitWork *w, Arena *a, Arena scratch, Slice<GitAsk> asks, iz first)
 {
-    Str     root = asks[first].root;
-    GitAsk *q    = &asks[first];
+    GitAsk *q = &asks[first];
     for (iz i = first+1; i < asks.len; i++) {
-        q = asks[i].root==root ? &asks[i] : q;
+        q = gitshares(&asks[i], &asks[first]) ? &asks[i] : q;
     }
+    GitBox  box    = gitboxparse(a, q->box, q->errpath);
     GitHead h      = githead(w->os, a, q->cwd, q->ceiling, HOST_WINDOWS);
     Str     head   = githeadjson(a, &h);
     Str     status = {};
     if (!h.repo) {
         status = gitfailjson(a, "not in a git repository");
     } else {
-        status = gitstatus(w, a, scratch, q, h.root, GIT_REPLYMAX - head.len - 256);
+        iz budget = GIT_REPLYMAX - head.len - 256;
+        status = gitstatus(w, a, scratch, q, &box, h.root, budget);
         if (!status.data) {
             return {};
         }
@@ -1208,7 +1270,7 @@ static Str gitanswer(GitWork *w, Arena *a, Arena scratch, Slice<GitAsk> asks, iz
     putkey(&o, "waiters");
     putarray(&o);
     for (iz i = first; i < asks.len; i++) {
-        if (!asks[i].done && asks[i].root==root) {
+        if (!asks[i].done && gitshares(&asks[i], &asks[first])) {
             asks[i].done = 1;
             putarray(&o);
             putint(&o, asks[i].id);
@@ -1224,6 +1286,9 @@ static Str gitanswer(GitWork *w, Arena *a, Arena scratch, Slice<GitAsk> asks, iz
     putraw(&o, head);
     putkey(&o, "status");
     putraw(&o, status);
+    if (box.broke) {
+        putintkey(&o, "broke", 1);
+    }
     putend(&o);
     return finish(&b);
 }
@@ -1308,7 +1373,8 @@ static Str gitsessdir(Engine *e, Arena *a, Str sid, b32 *nofolder, Str *ceiling)
     return cwd;
 }
 
-// Queue a request for the worker: null if queued, else why not.
+// Queue a request for the worker, for session sid, or with none (null),
+// for a folder: null if queued, else why not.
 static Str gitqueue(Engine *e, Arena scratch, i64 id, Str sid, Str cwd,
                     Str ceiling, Str root, Str worktree = {})
 {
@@ -1326,8 +1392,10 @@ static Str gitqueue(Engine *e, Arena scratch, i64 id, Str sid, Str cwd,
     print(&name, ".err");
     Str        errpath = join(&scratch, tmp, finish(&name));
     Slice<Str> env     = engineenv(e, &scratch, HOST_WINDOWS);
+    Arena      keep    = carve(&scratch, 1<<20);
+    Str        box     = gitbox(e, &keep, scratch, sid, cwd);
 
-    Buf     b(&scratch, 1024);
+    Buf     b(&scratch, 1024 + box.len);
     JsonOut o = {&b};
     putobject(&o);
     putintkey(&o, "id", id);
@@ -1342,6 +1410,8 @@ static Str gitqueue(Engine *e, Arena scratch, i64 id, Str sid, Str cwd,
         putkey(&o, "worktree");
         putraw(&o, worktree);
     }
+    putkey(&o, "box");
+    putraw(&o, box);
     putkey(&o, "env");
     putarray(&o);
     for (iz i = 0; i < env.len; i++) {
@@ -1408,6 +1478,9 @@ static void gitdone(Engine *e, Arena scratch, Str answer)
     JsonDoc d      = jsonparse(&scratch, answer);
     Json   *head   = jsonget(d.root, "head");
     Json   *status = jsonget(d.root, "status");
+    if (jsonflag(jsonget(d.root, "broke"), 0)) {
+        e->sbprobed = 0;  // probed again before the next run
+    }
     for (Json *k = jsonget(d.root, "waiters")->child; k; k = k->next) {
         e->git->pending--;
         Arena t   = scratch;

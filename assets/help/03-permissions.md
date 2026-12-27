@@ -222,12 +222,50 @@ right inside a folder that holds Prospero's state or a secret's file
 reads as denied until the next command. The Permissions pane says
 Landlock holds less, and why bubblewrap was not used.
 
-It leaves gaps: a repository a command creates is not protected;
-services on TCP ports (databases, dev servers) are reachable, unless
-`network` says otherwise ([Network](help:permissions#network)); a folder
-you add to `[sandbox] writable` is shared with your own runs; and in
-Bypass mode a program can change your shell's startup files or
-LaunchAgents.
+It leaves gaps: a repository a command creates is not protected, so look
+at its config and hooks before you run git there yourself (Prospero's
+own runs in the sandbox, below); services on TCP ports (databases, dev
+servers) are reachable, unless `network` says otherwise
+([Network](help:permissions#network)); a folder you add to `[sandbox]
+writable` is shared with your own runs; and in Bypass mode a program can
+change your shell's startup files or LaunchAgents.
+
+### Prospero's own git
+
+Prospero runs git by itself too, for the
+[Changes pane](help:sessions#the-branch-and-its-changes) and to make and
+remove the worktrees of [sessions](help:sessions#worktree-sessions) and
+[subagents](help:jobs#subagents-in-worktrees). A repository tells git
+which programs to run, as its hooks and its filters (Git LFS is one),
+and a command may have written that. So where the session's commands run
+in the sandbox, this git does too, with their network and denied paths.
+In every mode it may write only the temporary folders, the session's
+scratch folder, the repository's caches, the folders `[sandbox]
+writable` names, and
+
+- for the Changes pane, what Git LFS and git-annex keep in the `.git`
+  folder, and what a partial clone fetches;
+- for a worktree, that worktree and the `.git` folder, but for git's
+  config and hooks.
+
+So a `post-checkout` hook that installs a new worktree's packages works,
+while one that writes elsewhere, as in the main checkout or your home
+folder, fails: for that, add the folder to `[sandbox] writable`. A
+worktree whose hook failed is used all the same, and a note tells you
+and the agent what the hook said. git configuration that a hook gives
+the worktree alone (`git config --worktree`) is taken back, with a note.
+
+A worktree stays in its repository, too. Where `.prospero`, or
+`worktrees` in it, is a link that leads out, as to a larger disk, it is
+followed only into a folder that commands may write: one in `[guard]
+roots` or `[sandbox] writable`, or granted to the session for writes.
+Otherwise no worktree is made there, nor one there used, and the error
+names the folder to add. If you move a worktree or its repository by
+hand, run `git worktree repair` before you go on, as the error says.
+
+Where commands are refused, as under `mode = required` with no sandbox,
+this git does not run either. With the sandbox off, it runs as yours
+does.
 
 ### Network
 
@@ -366,12 +404,16 @@ git over ssh with its own `ssh`, cloning a local path (its `sh` starts
 and clones over HTTPS. For ssh, git uses Windows' own OpenSSH
 (`C:\Windows\System32\OpenSSH\ssh.exe`), as `GIT_SSH`, unless you set
 `GIT_SSH`, or `core.sshCommand`, yourself; a password or host key
-prompt fails at once. Programs reach the network and services on this
-machine, an sshd among them, as on Linux. While a command runs, the folders
-holding git's control files (`.git` and those above it in the
-workspace) cannot be renamed, by you either. There is no sandbox in
-the 32-bit build, on older Windows, or in a session over OpenSSH
-(session 0).
+prompt fails at once. The same holds for [Prospero's own
+git](help:permissions#prosperos-own-git): a worktree is made without the
+repository's hooks, which a note says; the Changes pane lists a file of
+Git LFS's as changed once it is touched; and a worktree of a repository
+that uses LFS is not made, unless you turn the session's sandbox off.
+Programs reach the network and services on this machine, an sshd among
+them, as on Linux. While a command runs, the folders holding git's
+control files (`.git` and those above it in the workspace) cannot be
+renamed, by you either. There is no sandbox in the 32-bit build, on
+older Windows, or in a session over OpenSSH (session 0).
 
 `[sandbox] mode = off` runs commands
 unsandboxed, as on a VM where the agent needs sudo. To let one session

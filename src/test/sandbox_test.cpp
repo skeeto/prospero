@@ -241,6 +241,36 @@ static void test_sandbox(Test *t)
         expect(t, "sbpl git after workspace", istr(a, allow && deny>allow), "1");
     }
 
+    // Other worktrees' records, there now: held by their own names, with no
+    // pattern for another case, which costs a profile dear. With a run's
+    // own (gitown), those and nothing else beside them, made yet or not
+    {
+        SbGuard mg = bg;
+        mg.gitkeep = push(a, mg.gitkeep, SbGuardPath{"/w/.git/worktrees/x", GUARDP_DIRNOW});
+        SandboxPlan p = sandboxplan(a, &mg, 0);
+        Str err  = {};
+        Str prof = sandboxsbpl(a, &p, {}, &err);
+        expect(t, "sbpl record", istr(a, sbhas(prof,
+               "(deny file-write* file-link (subpath \"/w/.git/worktrees/x\"))\n")), "1");
+        mg.gitown = push(a, mg.gitown, Str("/w/.git/worktrees/y"));
+        SandboxPlan own = sandboxplan(a, &mg, 0);
+        struct { Str path, any, own; } records[] = {
+            {"/w/.git/worktrees/x/HEAD",  "0", "0"},
+            {"/w/.git/worktrees/y",       "1", "1"},
+            {"/w/.git/worktrees/y/HEAD",  "1", "1"},
+            {"/w/.git/worktrees/y1/HEAD", "1", "0"},
+            {"/w/.git/worktrees/z/HEAD",  "1", "0"},
+            {"/w/.git/objects/x",         "1", "1"},
+            {"/w/.git/config",            "0", "0"},
+        };
+        for (iz i = 0; i < countof(records); i++) {
+            expect(t, concat(a, "sandbox record ", records[i].path),
+                   istr(a, sandboxallows(&p, records[i].path, 1)), records[i].any);
+            expect(t, concat(a, "sandbox own record ", records[i].path),
+                   istr(a, sandboxallows(&own, records[i].path, 1)), records[i].own);
+        }
+    }
+
     // A limited network: the run's, never from the file its session shares
     {
         SbGuard mg   = bg;

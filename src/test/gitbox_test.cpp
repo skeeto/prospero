@@ -1,0 +1,350 @@
+// The sandbox around the engine's own git (gitbox.cpp): where it may
+// work, what its guard lets it write, and what is looked at after
+
+static void vdirs(Os *os, Arena *a, Str list)
+{
+    for (Cut c = {{}, list, 1}; c.ok;) {
+        c = cut(c.tail, ' ');
+        os_mkdirs(os, *a, c.head);
+    }
+}
+
+// A linked worktree at path of the repository main, recorded as name.
+static void vworktree(Os *os, Arena *a, Str main, Str name, Str path)
+{
+    Str all    = concat(a, main, "/.git/worktrees");
+    Str rec    = concat(a, concat(a, all, "/"), name);
+    Str dirs[] = {path, all, rec};
+    for (iz i = 0; i < countof(dirs); i++) {
+        os_mkdirs(os, *a, dirs[i]);
+    }
+    struct { Str path, data; } files[] = {
+        {concat(a, path, "/.git"),     concat(a, concat(a, "gitdir: ", rec), "\n")},
+        {concat(a, rec, "/commondir"), "../..\n"},
+        {concat(a, rec, "/gitdir"),    concat(a, path, "/.git\n")},
+        {concat(a, rec, "/HEAD"),      "ref: refs/heads/x\n"},
+    };
+    for (iz i = 0; i < countof(files); i++) {
+        os_write(os, *a, files[i].path, files[i].data);
+    }
+}
+
+// The plan of the guard file that a job wrote.
+static SandboxPlan boxplan(Os *os, Arena *a, GitBox *b)
+{
+    Read     rd = os_read(os, a, b->guard, 1<<20);
+    SbGuard *bg = alloc<SbGuard>(a);
+    *bg = sbguarddecode(a, rd.data);
+    return bg->ok ? sandboxplan(a, bg, 0) : SandboxPlan{};
+}
+
+static void test_gitbox(Test *t)
+{
+    if (HOST_WINDOWS) {
+        return;  // the paths here are POSIX's
+    }
+    Arena  mem = t->perm;  // let go as it returns
+    Arena *a   = &mem;
+    Os    *os  = newos(a, 1<<20);
+    Arena  scr = carve(a, 1<<20);
+    vdirs(os, a, "/r /r/src /r/.git /r/.git/hooks /r/.git/objects /r/.git/objects/pack /r/.prospero "
+                 "/r/.prospero/worktrees /out /out/wt /open /s /s/cache /s/tmp /s/me /tmp");
+    os_write(os, *a, "/r/.git/HEAD", "ref: refs/heads/main\n");
+    os_write(os, *a, "/r/.git/config", "[core]\n");
+    vworktree(os, a, "/r", "one", "/r/.prospero/worktrees/one");
+    vworktree(os, a, "/r", "two", "/r/.prospero/worktrees/two");
+    Slice<Str> open = push(a, Slice<Str>{}, Str("/open"));
+
+    // Where worktrees go: the checkout's own folder for them, or one that
+    // commands may write anyway, never where else a link leads
+    {
+        struct { Str main, link, to, want, why; } trees[] = {
+            {"/r",  {},              {},         "/r/.prospero/worktrees", {}},
+            {"/r1", "/r1/.prospero", "/out",     {}, "/r1/.prospero/worktrees leads through a "
+             "link to /out/worktrees, where commands may not write: to allow it, add that "
+             "folder to [guard] roots or [sandbox] writable"},
+            {"/r2", "/r2/.prospero", "/open/p",  "/open/p/worktrees",      {}},
+            {"/r3", "/r3/.prospero", "/r3/sub",  "/r3/sub/worktrees",      {}},
+            {"/r4", "/r4/.prospero", "/r4/.git", {}, "/r4/.prospero/worktrees leads through a "
+             "link to /r4/.git/worktrees, where commands may not write: to allow it, add that "
+             "folder to [guard] roots or [sandbox] writable"},
+        };
+        vdirs(os, a, "/r1 /r1/.git /r2 /r2/.git /r3 /r3/.git /r3/sub /r4 /r4/.git /open/p");
+        for (iz i = 0; i < countof(trees); i++) {
+            if (trees[i].link.len) {
+                vlink(os, trees[i].link, trees[i].to);
+            }
+            Str why = {};
+            Str got = gittrees(os, a, trees[i].main, open, &why);
+            expect(t, concat(a, "gittrees ", trees[i].main), got, trees[i].want);
+            expect(t, concat(a, "gittrees why ", trees[i].main), why, trees[i].why);
+        }
+    }
+
+    // The repository: a .git folder in its own place, and for a checkout
+    // that names another's, that one's record of it
+    {
+        // The links as folders too, as the fake's stat follows none
+        vdirs(os, a, "/l1 /l1/.git /l2 /l2/.git /open/g /f1 /f1/a /f1/a/b /moved /none");
+        vlink(os, "/l1/.git", "/r/.git");
+        vlink(os, "/l2/.git", "/open/g");
+        os_write(os, *a, "/f1/.git", "gitdir: /f1/a/b\n");  // as a command may write it
+        os_write(os, *a, "/f1/a/b/commondir", "/r/.git\n");
+        os_write(os, *a, "/f1/a/b/gitdir", "/f1/.git\n");
+        os_write(os, *a, "/moved/.git", "gitdir: /r/.git/worktrees/one\n");
+        struct { Str root, main, want; } places[] = {
+            {"/r",                         "/r",    {}},
+            {"/r/.prospero/worktrees/one", "/r",    {}},
+            {"/l1",                        "/l1",   "/l1/.git leads through a link to /r/.git, "
+             "where commands may not write: to allow it, add that folder to [guard] roots or "
+             "[sandbox] writable"},
+            {"/l2",                        "/l2",   {}},
+            {"/f1",                        "/r",    "the .git file in /f1 names the repository "
+             "in /r, which has no such worktree on record: if you moved the folder, run git "
+             "worktree repair in it"},
+            {"/moved",                     "/r",    "the .git file in /moved names the "
+             "repository in /r, which has no such worktree on record: if you moved the folder, "
+             "run git worktree repair in it"},
+            {"/none",                      "/none", "/none has no git directory of its own"},
+            {"/r1",                        "/r1",   "/r1/.prospero/worktrees leads through a "
+             "link to /out/worktrees, where commands may not write: to allow it, add that "
+             "folder to [guard] roots or [sandbox] writable"},
+        };
+        for (iz i = 0; i < countof(places); i++) {
+            Str got = gitplace(os, a, scr, places[i].root, places[i].main, open);
+            expect(t, concat(a, "gitplace ", places[i].root), got, places[i].want);
+        }
+    }
+
+    // A session's part of the guard, as the engine makes it (gitguard)
+    SbGuard bg = {};
+    bg.g         = newguard(os, a, "/r", "/home/u", {}, "/s/me", 0);
+    bg.statereal = "/s";
+    bg.temps     = push(a, bg.temps, Str("/tmp"));
+    bg.sandbox   = SANDBOX_SEATBELT;
+    for (iz i = 0; i < bg.g.roots.len; i++) {
+        bg.g.roots[i].read = 1;
+    }
+    guardadd(os, a, &bg.g, "/tmp", ROOT_HIDDEN);
+    Str data = base64(a, sbguardencode(a, &bg));
+    Str ask  = concat(a, concat(a, "{\"self\":\"/prospero\",\"net\":2,\"allow\":[\"/open\"],"
+                                   "\"guard\":\"", data), "\"}");
+
+    // The request's part, and one that a worker cannot use
+    {
+        GitBox none = gitboxparse(a, jsonparse(a, Str("null")).root, "/s/tmp/git-1.err");
+        expect(t, "gitbox off", istr(a, none.on + none.why.len), "0");
+        GitBox no = gitboxparse(a, jsonparse(a, Str("{\"why\":\"not here\"}")).root, {});
+        expect(t, "gitbox why", concat(a, istr(a, no.on), no.why), "0not here");
+        GitBox b = gitboxparse(a, jsonparse(a, ask).root, "/s/tmp/git-1.err");
+        expect(t, "gitbox on", istr(a, b.on && b.net==2 && b.bg.ok && b.allow.len==1), "1");
+        expect(t, "gitbox guard", b.guard, "/s/tmp/git-1.guard");
+        GitBox bad = gitboxparse(a, jsonparse(a, Str("{\"guard\":\"eA==\"}")).root, "/x.err");
+        expect(t, "gitbox bad guard", concat(a, istr(a, bad.on), gitboxwrite(os, *a, &bad, &bad.bg)),
+               "1cannot write the guard that git runs under");
+    }
+
+    // git that only reads: nothing in the checkout or its .git but the
+    // stores that filters write, a partial clone's objects, and those of
+    // its submodules, each in its own place
+    {
+        vdirs(os, a, "/r/.git/lfs /r/.git/modules /r/.git/modules/libs /r/.git/modules/libs/a "
+                     "/r/.git/modules/libs/a/annex /r/.git/modules/libs/a/objects "
+                     "/r/.git/modules/libs/a/objects/pack /r/.git/modules/b "
+                     "/r/.git/modules/b/objects /r/sec /r/sec/in");
+        os_write(os, *a, "/r/.git/modules/libs/a/HEAD", "x");
+        os_write(os, *a, "/r/.git/modules/libs/a/objects/pack/p.promisor", "");
+        os_write(os, *a, "/r/.git/modules/b/HEAD", "x");
+        vlink(os, "/r/.git/modules/b/lfs", "/out");
+        GitBox     b    = gitboxparse(a, jsonparse(a, ask).root, "/s/tmp/git-1.err");
+        Slice<Str> skip = {};
+        expect(t, "gitboxread", gitboxread(os, a, scr, &b, "/r", &skip), "");
+        expect(t, "gitboxread skip none", istr(a, skip.len), "0");
+        SandboxPlan p = boxplan(os, a, &b);
+        struct { Str path, want; } writes[] = {
+            {"/r/a.c",                                    "0"},
+            {"/r/.git/index",                             "0"},
+            {"/r/.git/config",                            "0"},
+            {"/r/.git/objects/x",                         "0"},  // no partial clone
+            {"/r/.git/lfs/tmp/x",                         "1"},
+            {"/r/.git/modules/libs/a/annex/x",            "1"},
+            {"/r/.git/modules/libs/a/objects/pack/new",   "1"},
+            {"/r/.git/modules/libs/a/config",             "0"},
+            {"/r/.git/modules/b/objects/x",               "0"},
+            {"/out/x",                                    "0"},
+            {"/s/other",                                  "0"},
+            {"/tmp/x",                                    "1"},
+        };
+        for (iz i = 0; i < countof(writes); i++) {
+            expect(t, concat(a, "gitboxread write ", writes[i].path),
+                   istr(a, sandboxallows(&p, writes[i].path, 1)), writes[i].want);
+        }
+
+        // What the user denied, left out by name; the repository itself
+        SbGuard db = bg;
+        guarddeny(os, a, &db.g, "/r/sec");
+        guarddeny(os, a, &db.g, "/elsewhere");
+        b.bg = db;
+        b.bg.ok = 1;
+        expect(t, "gitboxread deny", gitboxread(os, a, scr, &b, "/r", &skip), "");
+        expect(t, "gitboxread skip", concat(a, istr(a, skip.len), skip[0]),
+               "1:(top,exclude,literal)sec");
+        p = boxplan(os, a, &b);
+        expect(t, "gitboxread unread", istr(a, sandboxallows(&p, "/r/sec/x", 0)), "0");
+        vdirs(os, a, "/r/sec/in/.git");
+        expect(t, "gitboxread denied", gitboxread(os, a, scr, &b, "/r/sec/in", &skip),
+               "/r/sec, which holds the repository, is denied to this session in the "
+               "Permissions pane");
+    }
+
+    // LFS's store, made before the first use, where there is none
+    {
+        vdirs(os, a, "/n /n/.git");
+        expect(t, "gitstoremake", istr(a, gitstoremake(os, *a, "/n") +
+               2*(os_stat(os, *a, "/n/.git/lfs").type==STAT_DIR) + 4*gitstoremake(os, *a, "/n") +
+               8*gitstoremake(os, *a, "/f1")), "3");
+    }
+
+    // git that makes a worktree: that one, its record, and .git but for
+    // its config and hooks. On macOS by their names, else as others' are
+    // now, which is all that those backends can hold
+    i32 backends[] = {SANDBOX_SEATBELT, SANDBOX_BWRAP};
+    for (iz k = 0; k < countof(backends); k++) {
+        GitBox b = gitboxparse(a, jsonparse(a, ask).root, "/s/tmp/git-1.err");
+        b.bg.sandbox = backends[k];
+        b32 mac = backends[k] == SANDBOX_SEATBELT;
+        expect(t, "gitboxwork", gitboxwork(os, a, scr, &b, "/r", "/r/.prospero/worktrees/new"), "");
+        SandboxPlan p = boxplan(os, a, &b);
+        struct { Str path, mac, other; } writes[] = {
+            {"/r/.prospero/worktrees/new/a.c", "1", "1"},
+            {"/r/.prospero/worktrees/one/a.c", "0", "0"},
+            {"/r/.prospero/worktrees/x",       "0", "1"},
+            {"/r/a.c",                         "0", "0"},
+            {"/r/.git/refs/heads/x",           "1", "1"},
+            {"/r/.git/objects/x",              "1", "1"},
+            {"/r/.git/config",                 "0", "0"},
+            {"/r/.git/hooks/post-checkout",    "0", "0"},
+            {"/r/.git/worktrees/new/HEAD",     "1", "1"},
+            {"/r/.git/worktrees/one/HEAD",     "0", "0"},
+            {"/r/.git/worktrees/x/HEAD",       "0", "1"},
+            {"/out/x",                         "0", "0"},
+        };
+        for (iz i = 0; i < countof(writes); i++) {
+            expect(t, concat(a, concat(a, "gitboxwork write ", mac ? Str("mac ") : Str("bwrap ")),
+                             writes[i].path),
+                   istr(a, sandboxallows(&p, writes[i].path, 1)),
+                   mac ? writes[i].mac : writes[i].other);
+        }
+
+        // What changed of git's control files, where they may not be held
+        expect(t, "gitboxloose none", gitboxloose(os, a, scr, &b), "");
+        os_write(os, *a, "/r/.git/config", "[core]\nfsmonitor = x\n");
+        expect(t, "gitboxloose", gitboxloose(os, a, scr, &b),
+               mac ? Str("") : Str("A hook or filter of the repository's changed "
+                                   "/r/.git/config, which git runs outside any sandbox and "
+                                   "this system's cannot hold: look at it before running git."));
+        os_write(os, *a, "/r/.git/config", "[core]\n");
+
+        // The worktree again, whose record is there: its own, and two's not
+        gitboxwork(os, a, scr, &b, "/r", "/r/.prospero/worktrees/one");
+        p = boxplan(os, a, &b);
+        expect(t, "gitboxwork again", istr(a,
+               sandboxallows(&p, "/r/.git/worktrees/one/HEAD", 1) +
+               2*sandboxallows(&p, "/r/.prospero/worktrees/one/a.c", 1) +
+               4*sandboxallows(&p, "/r/.git/worktrees/two/HEAD", 1)), "3");
+        expect(t, "gitboxwork link", istr(a, startswith(
+               gitboxwork(os, a, scr, &b, "/r1", "/r1/.prospero/worktrees/new"),
+               "/r1/.prospero/worktrees leads through a link to /out/worktrees")), "1");
+    }
+    expect(t, "gitrecordname", concat(a,
+           gitrecordname(os, a, "/r/.git/worktrees", "one", {}),
+           gitrecordname(os, a, "/r/.git/worktrees", "one", "/r/.git/worktrees/one")),
+           "/r/.git/worktrees/one1/r/.git/worktrees/one");
+
+    // The record that git made: it leads to its repository, and has no
+    // configuration that the main one's lacks
+    {
+        GitBox b    = gitboxparse(a, jsonparse(a, ask).root, "/s/tmp/git-1.err");
+        Str    wt   = "/r/.prospero/worktrees/one";
+        Str    mine = "/r/.git/worktrees/one/config.worktree";
+        Str    ours = "/r/.git/config.worktree";
+        Str    note = {};
+        expect(t, "gitrecord", concat(a, gitrecord(os, a, scr, &b, "/r", wt, &note), note), "");
+        os_write(os, *a, mine, "[core]\n\tfsmonitor = x\n");
+        expect(t, "gitrecord config", gitrecord(os, a, scr, &b, "/r", wt, &note), "");
+        expect(t, "gitrecord config note", note,
+               "A hook or filter of the repository's gave the new worktree git configuration of "
+               "its own, /r/.git/worktrees/one/config.worktree, which was taken back: git runs "
+               "programs by it, outside any sandbox.");
+        expect(t, "gitrecord config gone", istr(a, os_stat(os, *a, mine).type==STAT_MISSING), "1");
+
+        // git's own copy of main's is as it should be, and is put back; but
+        // of one that tells of main's place, git's copy leaves that out
+        os_write(os, *a, ours, "[core]\n\tsparseCheckout = true\n");
+        os_write(os, *a, mine, "[core]\n\tsparseCheckout = true\n");
+        note = {};
+        gitrecord(os, a, scr, &b, "/r", wt, &note);
+        expect(t, "gitrecord copy", note, "");
+        os_write(os, *a, mine, "[core]\n\tfsmonitor = x\n");
+        gitrecord(os, a, scr, &b, "/r", wt, &note);
+        expect(t, "gitrecord copy back", concat(a, istr(a, note.len>0),
+               os_read(os, a, mine, 1<<10).data), "1[core]\n\tsparseCheckout = true\n");
+        os_write(os, *a, ours, "[core]\n\tworktree = /r\n");
+        note = {};
+        gitrecord(os, a, scr, &b, "/r", wt, &note);
+        expect(t, "gitrecord main's own", concat(a, istr(a, startswith(note, "The new worktree "
+               "has git configuration of its own, ")), os_read(os, a, mine, 1<<10).data),
+               "1[core]\n\tsparseCheckout = true\n");
+
+        os_write(os, *a, "/r/.git/worktrees/one/commondir", "/open/g\n");
+        expect(t, "gitrecord away", gitrecord(os, a, scr, &b, "/r", wt, &note),
+               "what git keeps of the worktree /r/.prospero/worktrees/one does not lead back to "
+               "its repository, as if a hook or filter had changed it: remove the worktree, and "
+               "look at what git ran");
+    }
+
+    // A sandbox that did not start, by the exit code and what it said, or
+    // on Linux by the mark that bwrap's host leaves
+    {
+        GitBox b = gitboxparse(a, jsonparse(a, ask).root, "/s/tmp/git-1.err");
+        Str said = "prospero: the sandbox did not start: no room; [sandbox] mode = off turns "
+                   "it off\n";
+        expect(t, "gitboxended git's", concat(a, gitboxended(os, a, scr, &b, 126, "fatal: x\n"),
+               istr(a, b.broke)), "0");
+        expect(t, "gitboxended", concat(a, gitboxended(os, a, scr, &b, 126, said), istr(a, b.broke)),
+               "git was not run, as its sandbox did not start: no room1");
+        b.bg.sandbox = SANDBOX_BWRAP;
+        os_write(os, *a, b.state, "sandbox-pending");
+        expect(t, "gitboxended bwrap", gitboxended(os, a, scr, &b, 1, "bwrap: no userns\nx\n"),
+               "git was not run, as its sandbox did not start: bubblewrap ended first: bwrap: no "
+               "userns");
+        expect(t, "gitboxended mark gone", istr(a, os_stat(os, *a, b.state).type==STAT_MISSING),
+               "1");
+    }
+
+    // A failed hook: its last lines, without git's own, and the note
+    {
+        Buf e(a, 1<<10);
+        print(&e, "Preparing worktree (new branch 'x')\n");
+        for (i64 i = 1; i <= 20; i++) {
+            print(&e, "line ");
+            print(&e, i);
+            print(&e, "\n");
+        }
+        print(&e, "HEAD is now at 0123456 x\n\n");
+        os_write(os, *a, "/s/tmp/hook.err", finish(&e));
+        Str said = wthooksaid(os, a, "/s/tmp/hook.err");
+        expect(t, "wthooksaid", said, "line 9\nline 10\nline 11\nline 12\nline 13\nline 14\n"
+               "line 15\nline 16\nline 17\nline 18\nline 19\nline 20");
+        WtAsk q = {};
+        expect(t, "wthooknote", wthooknote(a, &q, 3, "oops"),
+               "The repository's post-checkout hook failed (exit code 3) as the worktree was "
+               "made, which is used anyway, without what the hook would have done.\nThe hook "
+               "said:\noops");
+        q.box.on = 1;
+        expect(t, "wthooknote sandboxed", wthooknote(a, &q, 1, {}),
+               "The repository's post-checkout hook failed (exit code 1) as the worktree was "
+               "made, which is used anyway, without what the hook would have done: hooks run in "
+               "the sandbox, as commands do.\nThe hook said nothing.");
+    }
+}

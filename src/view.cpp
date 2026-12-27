@@ -4182,6 +4182,7 @@ static b32 viewrecord(View *v, Arena scratch, EvRec *r)
                        kind=="side"         ? Str("To the agent: a side chat") :
                        kind=="moved"        ? Str("To the agent: another folder") :
                        kind=="worktree"     ? Str("To the agent: a worktree") :
+                       kind=="hook"         ? Str("To the agent: a worktree's hook") :
                        kind=="memory"       ? Str("To the agent: memory") :
                        kind=="grants"       ? Str("To the agent: permissions") :
                        kind=="compacted"    ? Str("To the agent: summarized") :

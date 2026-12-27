@@ -930,6 +930,7 @@ struct WtSess {
     Str src;     // a side chat's: its original's checkout
     Str from;    // and that session
     Str path;
+    Str box;     // a deleted session's: how its git ran (gitbox)
 };
 
 // Prompt processing, for its ETA (prefilleta): each batch between two
@@ -3605,7 +3606,7 @@ static b32  wtgate(Session *, Arena, b32 turn = 1);
 static Str  wtmainof(Os *, Arena *, Str path, b32 win);
 static Str  wtnew(Session *, Arena, Json *, Str cwd);
 static Slice<WtName> wtrecords(Engine *, Arena *);
-static Str  wttask(Engine *, Arena *, Arena, Str cwd, Str desc, Slice<WtName> *,
+static Str  wttask(Session *parent, Arena *, Arena, Str desc, Slice<WtName> *,
                    WtSess *, Str *wcwd);
 static b32  wtoffer(Os *, Arena, Str cwd, b32 win);
 static Str  wtfor(Session *to, Arena *, Str from, Str path);
@@ -3623,7 +3624,8 @@ static Str  wtfork(Engine *, Arena *, Arena, Json *, Str from, Str title, Str pc
                    WtSess *, CopyWt *);
 static Str  wtforked(Engine *, Arena, Str sid, WtSess *);
 static void wtsay(Engine *, Arena, Str sid, Str path, Str did, Str why, Str err,
-                  Str branch);
+                  Str branch, Str note = {});
+static Str  gitbox(Engine *, Arena *, Arena, Str sid, Str cwd);  // gitbox.cpp
 static void wtheed(Session *, Arena);
 static void moveheed(Session *, Arena);
 static void wtsweep(Engine *, Arena);
@@ -9364,19 +9366,24 @@ static void sandboxheed(Session *s, Arena scratch)
 
 // An absolute path's real form, for the sandbox, which matches only
 // those; a relative one, as a variable may hold, is no path at all.
-static Str sbreal(Engine *e, Arena *a, Str path)
+static Str sbreal(Os *os, Arena *a, Str path)
 {
     if (!path.len || pathroot(path, HOST_WINDOWS)==0) {
         return {};
     }
     Str lex  = normpath(a, path, ".", HOST_WINDOWS);
-    Str real = realpathof(e->os, a, lex, HOST_WINDOWS);
+    Str real = realpathof(os, a, lex, HOST_WINDOWS);
     return real.data ? real : lex;
 }
 
-static void sbpath(Engine *e, Arena *a, Slice<SbGuardPath> *ps, Str path, i32 kind)
+static Str sbreal(Engine *e, Arena *a, Str path)
 {
-    Str real = sbreal(e, a, path);
+    return sbreal(e->os, a, path);
+}
+
+static void sbpath(Os *os, Arena *a, Slice<SbGuardPath> *ps, Str path, i32 kind)
+{
+    Str real = sbreal(os, a, path);
     for (iz i = 0; real.len && i < ps->len; i++) {
         if ((*ps)[i].path==real && (*ps)[i].kind==kind) {
             return;
@@ -9385,6 +9392,11 @@ static void sbpath(Engine *e, Arena *a, Slice<SbGuardPath> *ps, Str path, i32 ki
     if (real.len) {
         *ps = push(a, *ps, SbGuardPath{real, kind});
     }
+}
+
+static void sbpath(Engine *e, Arena *a, Slice<SbGuardPath> *ps, Str path, i32 kind)
+{
+    sbpath(e->os, a, ps, path, kind);
 }
 
 // Names beginning with prefix in a folder: its real path, then the name.
@@ -9679,21 +9691,67 @@ static Slice<SbGuardPath> sandboxruntime(Engine *e, Arena *a)
     return r;
 }
 
+// The git directory that a checkout, its real path top, shares with its
+// linked worktrees, real too: its .git folder by its own place, never
+// where a link there leads, and of a .git file, the common directory it
+// leads to only where git's own records there point back to it
+// (worktrees/NAME, which only its repository writes, naming this .git).
+// Else empty: a command could have written what says so.
+static Str sandboxcommon(Os *os, Arena *a, Str top)
+{
+    b32  win    = HOST_WINDOWS;
+    Str  dotgit = join(a, top, ".git");
+    Stat st     = os_stat(os, *a, dotgit);
+    if (st.type == STAT_DIR) {
+        return sbreal(os, a, dotgit)==dotgit ? dotgit : Str{};
+    } else if (st.type != STAT_FILE) {
+        return {};
+    }
+    Str g      = gitdirat(os, a, top, win);
+    Str greal  = g.len ? sbreal(os, a, g) : Str{};
+    Str common = greal.len ? gitline(os, a, join(a, greal, "commondir")) : Str{};
+    Str c      = common.len ? sbreal(os, a, normpath(a, greal, common, win)) : Str{};
+    Str back   = greal.len ? gitline(os, a, join(a, greal, "gitdir")) : Str{};
+    Str link   = back.len ? normpath(a, greal, back, win) : Str{};
+    b32 linked = c.len && parentdir(greal)==join(a, c, "worktrees") &&
+                 basename(link)==".git" && sbreal(os, a, parentdir(link))==top;
+    return linked ? c : Str{};
+}
+
+// The record that git makes for a new worktree whose folder is name, in
+// the folder of records, all: that name's, or with the first number that
+// makes it free, but for its own old one, its, which goes first.
+static Str gitrecordname(Os *os, Arena *a, Str all, Str name, Str its)
+{
+    Str r = join(a, all, name);
+    for (i64 n = 1; n<1000 && r!=its && os_stat(os, *a, r).type!=STAT_MISSING; n++) {
+        Buf b(a, all.len + name.len + 32);
+        print(&b, all);
+        putbyte(&b, '/');
+        print(&b, name);
+        print(&b, n);
+        r = finish(&b);
+    }
+    return r;
+}
+
 // git's control files for the repository holding dir, which git runs
 // unsandboxed (hooks, config), and a git dir sandboxed programs may
-// write: a linked worktree's when it is Prospero's own worktree, or
-// git's back-link names this one, never on a file's word alone that a
+// write: a linked worktree's when it is Prospero's own worktree, mine,
+// or git's back-link names this one, never on a file's word alone that a
 // command could have written, while a protection may rest on one; and
 // the .git folder of a repository dir is below the top of, so that git
-// works from a subfolder as from the top.
-static void sandboxgit(Session *s, Arena *a, SbGuard *bg, Str dir)
+// works from a subfolder as from the top. Another worktree's admin
+// folder is held too, but for that of making, one git makes, puts back
+// or removes in this run (gitbox.cpp): on macOS by the name that git
+// gives it (gitrecordname), and all the others by one rule, as each has
+// its cost there, for each run of git (gitown).
+static void sandboxgit(Os *os, Arena *a, SbGuard *bg, Str dir, Str mine, Str making = {})
 {
-    Engine *e     = s->e;
-    Os     *os    = e->os;
-    b32     win   = HOST_WINDOWS;
-    Str     top   = sbreal(e, a, dir);
-    Str     start = top;
-    Str     g     = {};
+    b32 win   = HOST_WINDOWS;
+    Str top   = sbreal(os, a, dir);
+    Str start = top;
+    Str g     = {};
     for (i32 n = 0; top.len && n < 64; n++) {
         g = gitdirat(os, a, top, win);
         if (g.len) {
@@ -9709,16 +9767,16 @@ static void sandboxgit(Session *s, Arena *a, SbGuard *bg, Str dir)
         return;
     }
     Str dotgit = join(a, top, ".git");
-    g = sbreal(e, a, g);
+    g = sbreal(os, a, g);
     Str c = g;
     Str common = gitline(os, a, join(a, g, "commondir"));
     if (common.len) {
-        c = sbreal(e, a, normpath(a, g, common, win));
+        c = sbreal(os, a, normpath(a, g, common, win));
     }
     // A commondir, missing or not: git reads one in any git dir, not
     // just a linked worktree's, and then takes config and hooks from
     // the folder it names, which a command could fill.
-    auto keep = [&](Str path, i32 kind) { sbpath(e, a, &bg->gitkeep, path, kind); };
+    auto keep = [&](Str path, i32 kind) { sbpath(os, a, &bg->gitkeep, path, kind); };
     keep(join(a, c, "config"), GUARDP_FILE);
     keep(join(a, c, "config.worktree"), GUARDP_FILE);
     keep(join(a, c, "commondir"), GUARDP_FILE);
@@ -9733,11 +9791,28 @@ static void sandboxgit(Session *s, Arena *a, SbGuard *bg, Str dir)
             keep(join(a, m, "info"), GUARDP_DIR);
         }
     }
-    for (Dirent *d = os_list(os, a, join(a, c, "worktrees")); d; d = d->next) {
-        Str w = sbreal(e, a, join(a, join(a, c, "worktrees"), d->name));
-        if (d->isdir && w!=g) {
-            keep(w, GUARDP_DIR);  // another worktree's admin dir
+    Str all    = join(a, c, "worktrees");
+    Str made   = making.len ? sbreal(os, a, join(a, making, ".git")) : Str{};
+    Str its    = {};  // the record of making that is there
+    b32 byname = making.len && bg->sandbox==SANDBOX_SEATBELT;
+    b32 others = 0;
+    for (Dirent *d = os_list(os, a, all); d; d = d->next) {
+        Str at   = join(a, all, d->name);
+        Str w    = sbreal(os, a, at);
+        Str back = made.len ? gitline(os, a, join(a, w, "gitdir")) : Str{};
+        if (!d->isdir || w==g) {
+            // none, or the checkout's own
+        } else if (w==at && back.len && sbreal(os, a, normpath(a, w, back, win))==made) {
+            its = w;
+        } else if (byname) {
+            others = 1;
+        } else {
+            keep(w, GUARDP_DIRNOW);  // another worktree's admin dir
         }
+    }
+    if (others) {
+        bg->gitown = push(a, bg->gitown, gitrecordname(os, a, all, basename(making), its));
+        bg->gitown = its.len ? push(a, bg->gitown, its) : bg->gitown;
     }
     if (g != c) {
         keep(join(a, g, "config.worktree"), GUARDP_FILE);
@@ -9752,12 +9827,12 @@ static void sandboxgit(Session *s, Arena *a, SbGuard *bg, Str dir)
         // A main checkout: its own .git folder, not a file naming one
         // elsewhere, which only matters above the top, out of reach
         writable = top!=start && os_stat(os, *a, dotgit).type==STAT_DIR &&
-                   sbreal(e, a, dotgit)==g;
+                   sbreal(os, a, dotgit)==g;
     } else {
         Str back = gitline(os, a, join(a, g, "gitdir"));
-        Str link = back.len ? sbreal(e, a, normpath(a, g, back, win)) : Str{};
-        b32 ours = s->wt.path.len && sbreal(e, a, s->wt.path)==top;
-        writable = ours || (link.len && link==sbreal(e, a, dotgit));
+        Str link = back.len ? sbreal(os, a, normpath(a, g, back, win)) : Str{};
+        b32 ours = mine.len && sbreal(os, a, mine)==top;
+        writable = ours || (link.len && link==sbreal(os, a, dotgit));
     }
     if (writable) {
         for (iz i = 0; i < bg->gitdirs.len; i++) {
@@ -9774,7 +9849,7 @@ static void sandboxgit(Session *s, Arena *a, SbGuard *bg, Str dir)
 // scratch and state (real) as the guard file has them.
 static void sandboxgits(Session *s, Arena *a, SbGuard *bg)
 {
-    sandboxgit(s, a, bg, s->cwd);
+    sandboxgit(s->e->os, a, bg, s->cwd, s->wt.path);
     for (iz i = 0; i < bg->g.roots.len; i++) {
         GuardRoot *r = &bg->g.roots[i];
         b32 temp = r->real==bg->scratchreal;
@@ -9787,7 +9862,7 @@ static void sandboxgits(Session *s, Arena *a, SbGuard *bg)
         }
         b32 state = bg->statereal.len && within(bg->statereal, r->real, HOST_WINDOWS);
         if (!r->read && !temp && !state) {
-            sandboxgit(s, a, bg, r->real);
+            sandboxgit(s->e->os, a, bg, r->real, s->wt.path);
         }
     }
 }
@@ -9799,26 +9874,21 @@ static void sandboxgits(Session *s, Arena *a, SbGuard *bg)
 // (subagents') by their common dir; outside git by the working
 // directory. Only runs in that repository write it, and never the
 // user's own runs. A command can write a .git where the session works,
-// so nothing it could have written names another repository: the .git
-// folder by its own place, never through a link or a commondir, and a
-// .git file's common dir only when git's own records there point back
-// to it (worktrees/NAME, which only its repository writes, naming this
-// .git). Else the .git file's own place. In Plan mode, a folder of its
-// own beside it, KEY.plan: Plan's runs may not write what Build's run,
-// and inside KEY a Build run could put a link in its place. Each has a
-// .used beside it is touched at most every CACHE_TOUCH, as
+// so nothing it could have written names another repository
+// (sandboxcommon): else it is the .git's own place. In Plan mode, a
+// folder of its own beside it, KEY.plan: Plan's runs may not write what
+// Build's run, and inside KEY a Build run could put a link in its place.
+// Each has a .used beside it is touched at most every CACHE_TOUCH, as
 // cacheprune goes by it. Empty without a state directory.
 enum : i64 {
     CACHE_TOUCH = (i64)60*60*1000,     // ms
     CACHE_DAYS  = 30,                  // unused this long, a cache goes
 };
 
-static Str sandboxcachedir(Session *s, Arena *a, Str statereal, b32 plan)
+static Str sandboxcachedir(Os *os, Arena *a, Str dir, Str statereal, b32 plan)
 {
-    Engine *e   = s->e;
-    Os     *os  = e->os;
-    b32     win = HOST_WINDOWS;
-    Str     cwd = sbreal(e, a, s->cwd);
+    b32 win = HOST_WINDOWS;
+    Str cwd = sbreal(os, a, dir);
     if (!statereal.len || !cwd.len) {
         return {};
     }
@@ -9827,20 +9897,9 @@ static Str sandboxcachedir(Session *s, Arena *a, Str statereal, b32 plan)
     for (i32 n = 0; top.len && n < 64; n++) {
         Str  dotgit = join(a, top, ".git");
         Stat st     = os_stat(os, *a, dotgit);
-        if (st.type == STAT_DIR) {
-            id = dotgit;  // by its place, not where a link leads
-            break;
-        } else if (st.type == STAT_FILE) {
-            id = dotgit;
-            Str g      = gitdirat(os, a, top, win);
-            Str greal  = g.len ? sbreal(e, a, g) : Str{};
-            Str common = greal.len ? gitline(os, a, join(a, greal, "commondir")) : Str{};
-            Str c      = common.len ? sbreal(e, a, normpath(a, greal, common, win)) : Str{};
-            Str back   = greal.len ? gitline(os, a, join(a, greal, "gitdir")) : Str{};
-            Str link   = back.len ? normpath(a, greal, back, win) : Str{};
-            b32 linked = c.len && parentdir(greal)==join(a, c, "worktrees") &&
-                         basename(link)==".git" && sbreal(e, a, parentdir(link))==top;
-            id = linked ? c : dotgit;
+        if (st.type==STAT_DIR || st.type==STAT_FILE) {
+            Str common = sandboxcommon(os, a, top);
+            id = common.len ? common : dotgit;  // by its place, not where a link leads
             break;
         }
         Str up = parentdir(top);
@@ -9868,9 +9927,8 @@ static Str sandboxcachedir(Session *s, Arena *a, Str statereal, b32 plan)
         putbyte(&b, ok ? c : '-');
     }
     Str key = finish(&b);
-    Str dir = join(a, join(a, statereal, "cache"), key);
-
-    Str  run  = plan ? concat(a, dir, ".plan") : dir;
+    Str  own  = join(a, join(a, statereal, "cache"), key);
+    Str  run  = plan ? concat(a, own, ".plan") : own;
     os_mkdirs(os, *a, run);
     Str  used = concat(a, run, ".used");
     Stat st   = os_stat(os, *a, used);
@@ -9901,9 +9959,9 @@ static b32 gitcontrol(Session *s, Arena scratch, Str path)
     return sbguardgit(&bg, lex, sbreal(s->e, &scratch, lex));
 }
 
-// The guard file's sandbox fields (sandbox.cpp), for a run in Build,
-// Plan or Bypass with backend sb.
-static void sandboxguard(Session *s, Arena *a, SbGuard *bg, i32 sb)
+// The guard file's sandbox fields (sandbox.cpp) that are the same in
+// every repository, for a run with backend sb.
+static void sandboxsystem(Session *s, Arena *a, SbGuard *bg, i32 sb)
 {
     Engine *e = s->e;
     bg->sandbox = sb;
@@ -9927,8 +9985,15 @@ static void sandboxguard(Session *s, Arena *a, SbGuard *bg, i32 sb)
         Str base = parentdir(normpath(a, s->scratch, ".", HOST_WINDOWS));
         bg->peers = base.len ? sbreal(e, a, base) : Str{};
     }
+}
+
+// All of them, for a run in Build, Plan or Bypass.
+static void sandboxguard(Session *s, Arena *a, SbGuard *bg, i32 sb)
+{
+    sandboxsystem(s, a, bg, sb);
     sandboxgits(s, a, bg);
-    bg->cachedir = sandboxcachedir(s, a, bg->statereal, bg->mode==GUARD_PLAN);
+    bg->cachedir = sandboxcachedir(s->e->os, a, s->cwd, bg->statereal,
+                                   bg->mode==GUARD_PLAN);
 }
 
 static i32 jobsrunning(Session *);
@@ -26598,6 +26663,56 @@ static Shell shellrec(Engine *e, Arena *perm, Arena scratch, Json *j, Str key,
     return sh;
 }
 
+// Where a session works, and for whom, from its record.
+static void replayplace(Session *s, Json *j)
+{
+    s->cwd     = clone(&s->perm, jsonstr(jsonget(j, "cwd")));
+    s->scratch = clone(&s->perm, jsonstr(jsonget(j, "scratch")));
+    s->work    = clone(&s->perm, jsonstr(jsonget(j, "work")));
+    wtload(s, j);
+    for (Json *k = jsonget(j, "roots")->child; k; k = k->next) {
+        Str root = clone(&s->perm, jsonstr(k));
+        s->roots = push(&s->perm, s->roots, root);
+    }
+    s->role = clone(&s->perm, jsonstr(jsonget(j, "role")));
+    // A parent on another host is no session here
+    Str parent = clone(&s->perm, jsonstr(jsonget(j, "parent")));
+    if (jsonflag(jsonget(j, "remote"), 0)) {
+        s->rparent = parent;
+    } else {
+        s->psid = parent;
+    }
+    s->tempask  = jsonstr(jsonget(j, "temp")) == "ask";
+    s->nofolder = jsonflag(jsonget(j, "nofolder"), 0);
+}
+
+// A grant, a revoke or a deny in a session's log: "always allow", as the
+// guard has it from then on, or a class of desktop actions; or taken back
+// in the Permissions pane, grants, or a deny. Heard, the agent knows of
+// a grant so given, unless it was the pane's.
+static void replaygrants(Session *s, i32 ev, Json *j, b32 heard)
+{
+    Grant g   = grantof(j);
+    b32   any = g.desk || g.path.len || g.mcp.len || g.web.len || g.image.len;
+    if (ev == EV_DENY) {
+        Str path = jsonstr(jsonget(j, "path"));
+        if (path.len && !cut(path, 0).ok) {
+            denyset(&s->perm, &s->denies, path, 1);
+        }
+    } else if (ev == EV_REVOKE) {
+        if (jsonint(jsonget(j, "deny"), 0)) {
+            denyset(&s->perm, &s->denies, g.path, 0);
+        } else if (any) {
+            grantsdrop(&s->grants, g);
+        }
+    } else if (any && !hasgrant(s, g)) {
+        s->grants = push(&s->perm, s->grants, grantclone(&s->perm, g));
+        if (heard) {
+            grantknown(s, g);
+        }
+    }
+}
+
 static b32 shellfound(Session *s, Arena scratch, Shell *sh)
 {
     return sh->kind!=SHELL_BUILTIN && sh->path.len &&
@@ -26646,8 +26761,10 @@ static void useshell(Session *s, Arena scratch, Shell sh)
 
 // Read what is new in an ancestor's log: the shell it leaves it in, its
 // last shell record's, else its last prefix's, as loading it would, and
-// its parent. The log only grows, so each byte is read once.
-static void upread(Session *s, Arena scratch, UpShell *u)
+// its parent. The log only grows, so each byte is read once. Or in s's
+// own (ghostsession), and then where it works, its grants and its denies
+// too.
+static void upread(Session *s, Arena scratch, UpShell *u, b32 own = 0)
 {
     Engine *e    = s->e;
     Str     dir  = join(&scratch, join(&scratch, e->statedir, "sessions"), u->sid);
@@ -26686,6 +26803,13 @@ static void upread(Session *s, Arena scratch, UpShell *u)
             head    = 1;
             u->psid = jsonflag(jsonget(j, "remote"), 0)
                     ? Str{} : clone(&s->perm, jsonstr(jsonget(j, "parent")));
+            if (own) {
+                replayplace(s, j);
+            }
+        } else if (own && (ev=="grant" || ev=="revoke" || ev=="deny")) {
+            Arena tmp = scratch;
+            EvRec r   = evparse(&tmp, c.head);
+            replaygrants(s, r.ev, r.root, 0);
         } else if (ev == "shell.net") {
             Arena tmp = scratch;
             renets(got.path.len ? &got : &u->sh, evparse(&tmp, c.head).root);
@@ -26728,6 +26852,22 @@ static void upread(Session *s, Arena scratch, UpShell *u)
 
 static iz parkedat(Engine *, Str sid);
 
+// The shell that an ancestor's log leaves it in (upread), as it would
+// run: another in its place if it is not found now, held to what was
+// seen of its limits since, if it is parked.
+static void upshell(Session *s, Arena scratch, UpShell *u)
+{
+    if (u->sh.path.len && !shellfound(s, scratch, &u->sh)) {
+        Shell sh = shellstandin(s, scratch, u->sh);
+        sh.path  = sh.path.len ? sh.path : u->sh.path;
+        u->sh    = sh;
+    }
+    iz at = parkedat(s->e, u->sid);
+    if (at >= 0) {
+        netunpark(s->e->parked[at].holds, &u->sh);
+    }
+}
+
 // Bring what is known of a session's ancestors up to date (shellnets),
 // before its commands run and as it is told of its sandbox: another
 // process may have switched the shell of one, or one left memory.
@@ -26747,18 +26887,44 @@ static void upfresh(Session *s, Arena scratch)
             u->psid = u->psid.len ? u->psid : clone(&s->perm, p->psid);
         } else {
             upread(s, scratch, u);
-            if (u->sh.path.len && !shellfound(s, scratch, &u->sh)) {
-                Shell sh = shellstandin(s, scratch, u->sh);
-                sh.path  = sh.path.len ? sh.path : u->sh.path;
-                u->sh    = sh;
-            }
-            iz at = parkedat(s->e, u->sid);
-            if (at >= 0) {
-                netunpark(s->e->parked[at].holds, &u->sh);
-            }
+            upshell(s, scratch, u);
         }
         sid = u->psid;
     }
+}
+
+// A session that is not in memory, for how its commands run and what they
+// may reach alone: from its log, without the conversation, its lock or
+// anything written, in no list, and dropped by the caller (dropsession).
+// One that cannot be read, or no session (sid null), is as a new one in
+// the folder cwd would be. Null if out of memory.
+static Session *ghostsession(Engine *e, Arena scratch, Str sid, Str cwd)
+{
+    Session *s = newsession(e, scratch, sid);
+    if (!s) {
+        return 0;
+    }
+    if (validsid(sid)) {
+        UpShell u = {};
+        u.sid     = s->sid;
+        u.unknown = 1;
+        upread(s, scratch, &u, 1);
+        upshell(s, scratch, &u);
+        s->te.shell = u.sh;
+        s->pick     = u.pick;
+        s->shellset = u.sh.path.len && !u.pre;
+    } else {
+        s->dir = {};
+    }
+    if (!s->te.shell.path.len) {
+        s->te.shell = defaultshell(e, &s->perm, scratch, s->te.windows, 0);
+    }
+    if (s->scratch.len && os_stat(e->os, scratch, s->scratch).type!=STAT_DIR) {
+        s->scratch = {};  // swept since, and not to be made again for this
+    }
+    s->cwd   = s->cwd.len ? s->cwd : clone(&s->perm, cwd);
+    s->guard = sessionguard(s, &s->perm);
+    return s;
 }
 
 // The shell the session's prefix describes, as it began, which commands
@@ -28163,7 +28329,7 @@ static Session *newchild(Session *p, Arena scratch, iz k, Args *args, Str *err,
     Str from = {};  // the parent's checkout, in a worktree of its own
     if (args->worktree) {
         Str desc = args->desc.len ? args->desc : args->prompt;
-        Str why  = wttask(e, &s->perm, scratch, p->cwd, desc, recs, &s->wt, &s->cwd);
+        Str why  = wttask(p, &s->perm, scratch, desc, recs, &s->wt, &s->cwd);
         if (why.len) {
             *err = concat(&p->perm, "No subagent was started: ", why);
             dropsession(e, s);  // and its arena, with why in it
@@ -30922,19 +31088,11 @@ static Session *loadsession(Engine *e, Arena scratch, Str sid, Str model,
         }
         switch (r.ev) {
         case EV_SESSION: {
-            s->cwd      = clone(&s->perm, jsonstr(jsonget(j, "cwd")));
+            replayplace(s, j);
             storedmodel = clone(&s->perm, jsonstr(jsonget(j, "model")));
             storedurl   = clone(&s->perm, jsonstr(jsonget(j, "endpoint")));
-            s->scratch  = clone(&s->perm, jsonstr(jsonget(j, "scratch")));
-            s->work     = clone(&s->perm, jsonstr(jsonget(j, "work")));
             s->kept     = clone(&s->perm, jsonstr(jsonget(j, "kept")));
-            wtload(s, j);
-            for (Json *k = jsonget(j, "roots")->child; k; k = k->next) {
-                Str root = clone(&s->perm, jsonstr(k));
-                s->roots = push(&s->perm, s->roots, root);
-            }
             // Its role and place among subagents, as it began
-            s->role   = clone(&s->perm, jsonstr(jsonget(j, "role")));
             s->rolepr = clone(&s->perm, jsonstr(jsonget(j, "prompt")));
             s->persona = clone(&s->perm, jsonstr(jsonget(j, "name")));
             s->chat    = chatrecord(j);
@@ -30942,15 +31100,10 @@ static Session *loadsession(Engine *e, Arena scratch, Str sid, Str model,
             Json *ls = jsonget(j, "load_skills");
             ls = ls->type==JSON_STRING ? ls : jsonget(j, "role_skills");
             s->loadskills = clone(&s->perm, jsonstr(ls));
-            // A parent on another host is no session here
-            Str parent = clone(&s->perm, jsonstr(jsonget(j, "parent")));
             if (jsonflag(jsonget(j, "remote"), 0)) {
-                s->rparent = parent;
                 s->rvia    = clone(&s->perm, jsonstr(jsonget(j, "via")));
                 s->rdistro = clone(&s->perm, jsonstr(jsonget(j, "distro")));
                 s->rrelay  = clone(&s->perm, jsonstr(jsonget(j, "relay")));
-            } else {
-                s->psid = parent;
             }
             s->pcall  = clone(&s->perm, jsonstr(jsonget(j, "call")));
             i64 depth = jsonint(jsonget(j, "depth"), 0);
@@ -30973,8 +31126,6 @@ static Session *loadsession(Engine *e, Arena scratch, Str sid, Str model,
             s->te.edit = editformat(jsonstr(jsonget(j, "edit_format")));
             i64 steps  = jsonint(jsonget(j, "steps"), 0);
             s->stepmax = steps>0 ? steps : 0;
-            s->tempask  = jsonstr(jsonget(j, "temp")) == "ask";
-            s->nofolder = jsonflag(jsonget(j, "nofolder"), 0);
             // Questions to the user only as the record says: never for
             // sessions from before the flag, or nobody's to answer
             b32 asks    = jsonflag(jsonget(j, "questions"), 0);
@@ -31100,34 +31251,11 @@ static Session *loadsession(Engine *e, Arena scratch, Str sid, Str model,
         case EV_SANDBOX:
             getpicks(&s->pick, j);
             break;
-        case EV_GRANT: {
-            // "Always allow", as the guard has it from then on, or a
-            // class of desktop actions; known to the agent unless it was
-            // the pane's, or the cut took what it heard of it
-            Grant g = grantof(j);
-            if ((g.desk || g.path.len || g.mcp.len || g.web.len || g.image.len) &&
-                    !hasgrant(s, g)) {
-                s->grants = push(&s->perm, s->grants, grantclone(&s->perm, g));
-                if (!gone) {
-                    grantknown(s, g);
-                }
-            }
-        } break;
-        case EV_REVOKE: {
-            // Taken back in the Permissions pane: grants, or a deny
-            Grant g = grantof(j);
-            if (jsonint(jsonget(j, "deny"), 0)) {
-                denyset(&s->perm, &s->denies, g.path, 0);
-            } else if (g.desk || g.path.len || g.mcp.len || g.web.len || g.image.len) {
-                grantsdrop(&s->grants, g);
-            }
-        } break;
-        case EV_DENY: {
-            Str path = jsonstr(jsonget(j, "path"));
-            if (path.len && !cut(path, 0).ok) {
-                denyset(&s->perm, &s->denies, path, 1);
-            }
-        } break;
+        case EV_GRANT:
+        case EV_REVOKE:
+        case EV_DENY:
+            replaygrants(s, r.ev, j, !gone);  // unless the cut took what it heard of it
+            break;
         case EV_TASKREPORT:
             reported = 1;
             break;
@@ -34372,9 +34500,13 @@ static Str deletetree(Engine *e, Arena *a, SessScan *sc, Slice<iz> tree,
                       Slice<Str> *deleted, Slice<Str> *mines)
 {
     for (iz n = 0; n < tree.len; n++) {
-        WtSess *wt = &sc->list[tree[n]].wt;
-        if (wt->name.len) {
-            e->wtgone = push(&e->perm, e->wtgone, wtkept(e, wt));  // swept once it goes
+        ListEntry *en = &sc->list[tree[n]];
+        if (en->wt.name.len) {
+            // Swept once it goes, by git as the session's ran, which
+            // nothing else will say then
+            WtSess wt = en->wt;
+            wt.box = gitbox(e, &e->perm, *a, en->sid, wt.main);
+            e->wtgone = push(&e->perm, e->wtgone, wtkept(e, &wt));
         }
     }
     for (iz n = tree.len-1; n >= 0; n--) {

@@ -79,5 +79,21 @@ static void test_sandboxguard(Test *t)
         expect(t, "guard git other", istr(a, sbguardgit(&gk, "/w/.git/HEAD", "/w/.git/HEAD")),
                "0");
         expect(t, "guard git none", istr(a, sbguardgit(&bg, "/w/.git/config", {})), "0");
+
+        // Another worktree's record, there now, and the run's own (gitown)
+        gk.gitkeep = push(a, gk.gitkeep, SbGuardPath{"/w/.git/worktrees/x", GUARDP_DIRNOW});
+        gk.gitown  = push(a, gk.gitown, Str("/w/.git/worktrees/y"));
+        gk.gitown  = push(a, gk.gitown, Str("/w/.git/worktrees/y1"));
+        expect(t, "guard git record", istr(a, sbguardgit(&gk, "/w/.git/worktrees/x/HEAD", {})),
+               "1");
+        Str     data = sbguardencode(a, &gk);
+        SbGuard back = sbguarddecode(a, data);
+        expect(t, "guard git round trip", istr(a, back.ok), "1");
+        expect(t, "guard git round trip again", sbguardencode(a, &back), data);
+        expect(t, "guard git kinds", istr(a, back.gitkeep.len==3 &&
+               back.gitkeep[0].kind==GUARDP_FILE && back.gitkeep[1].kind==GUARDP_DIR &&
+               back.gitkeep[2].kind==GUARDP_DIRNOW), "1");
+        expect(t, "guard git own", back.gitown.len==2 ? back.gitown[1] : Str{},
+               "/w/.git/worktrees/y1");
     }
 }
