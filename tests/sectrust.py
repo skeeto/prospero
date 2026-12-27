@@ -19,8 +19,11 @@ anywhere (no keychain, no trust setting), through prospero_edgetest
 - the same through TLS handshakes with servers here, by name and by
   address.
 
-And what the library under the edge once got wrong over TLS: a response
-that comes before the whole request is out is read.
+And what the libraries under the edge once got wrong over TLS:
+
+- many requests at once, each on a thread of its own, as the harness
+  makes them, all get their response;
+- a response that comes before the whole request is out is read.
 
 With --net, real servers too: good ones answer (api.anthropic.com's
 401 needs no key), and badssl.com's bad chains fail, saying why.
@@ -230,12 +233,17 @@ class Quiet(http.server.BaseHTTPRequestHandler):
         pass
 
 
+class Server(http.server.ThreadingHTTPServer):
+    request_queue_size = 128  # for many at once
+
+
 def serve(key, chain):
-    """An https server on a port of 127.0.0.1 with this chain."""
+    """An https server on a port of 127.0.0.1 with this chain, which shakes
+    hands on each connection's own thread."""
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.load_cert_chain(chain, key)
-    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Quiet)
-    srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+    srv = Server(("127.0.0.1", 0), Quiet)
+    srv.socket = ctx.wrap_socket(srv.socket, server_side=True, do_handshake_on_connect=False)
     srv.handle_error = lambda *args: None  # handshakes that clients refuse
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     return srv
@@ -306,8 +314,15 @@ def local(t, dir):
                  ["certificate is not trusted"])
         t.expect("handshake, another root", t.edge("get", url, other), False,
                  ["not trusted"])
+        # mbedTLS makes TLS 1.3's keys in a store that all threads share:
+        # not locked (cmake/FetchNet.cmake), it is soon corrupt. By address,
+        # as "localhost" is tried as ::1 first, where nothing listens and a
+        # client that is given the same port connects to itself
+        aurl = f"https://127.0.0.1:{port}/"
+        t.expect("many requests at once", t.edge("many", "32", "50", aurl, root), True,
+                 ["200, 1600 times"])
         t.expect("a response before the request is out",
-                 t.edge("post", str(16 << 20), url, root), True, ["413"])
+                 t.edge("post", str(16 << 20), aurl, root), True, ["413"])
         wurl = f"https://localhost:{wsrv.server_address[1]}/"
         t.expect("handshake, another name", t.edge("get", wurl, root), False,
                  ["not for localhost"])

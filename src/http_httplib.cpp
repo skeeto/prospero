@@ -39,6 +39,10 @@
 #  include <dlfcn.h>
 #endif
 
+#ifndef MBEDTLS_THREADING_C
+#  error "requests on several threads need an mbedTLS with MBEDTLS_THREADING_C"
+#endif
+
 // Shared with main_posix.cpp, which declares the same layout.
 extern "C" {
 struct HttpEdgeReq {

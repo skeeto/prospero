@@ -18,7 +18,8 @@ directory elsewhere with CMake's own
 `-DFETCHCONTENT_SOURCE_DIR_SDL3=$HOME/src/SDL` for a checkout of SDL.
 
 Distribution packages can use the system's SDL3 (3.4 or later),
-FreeType (2.14 or later) and mbedTLS (3.6, not 4) instead, found with
+FreeType (2.14 or later) and mbedTLS (3.6, not 4, built with
+`MBEDTLS_THREADING_C`, as distributions do) instead, found with
 `find_package` alone, never downloaded:
 
     $ cmake -B build -DPROSPERO_DEPS=LOCAL
