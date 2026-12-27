@@ -62,7 +62,8 @@
 //   result. A subagent has a budget of requests, may go two levels
 //   deep, and is cancelled with its parent (see "Roles and subagents").
 // - Parking: a session idle for 7 minutes gives up its memory, and its
-//   next command revives it from its log (see "Idle parking").
+//   next command revives it from its log. One that nobody has open gives
+//   up its lock as well (see "Idle parking").
 //
 // Asks: a call the guard will not allow by itself (a path outside the
 // workspace) needs the user's approval. A session is attended while a
@@ -30456,8 +30457,10 @@ static b32 taskbudget(Session *s, Arena scratch)
 // forgotten but for what its log does not hold (Parked), still holding
 // its lock, and the next command that names it revives it from its log.
 // One with something going on in the background, a job, a notice to
-// deliver or a report to make, is not parked. But a closed one that only
-// such a notice keeps is forgotten: it is opened again to read it.
+// deliver or a report to make, is not parked. A closed one is forgotten
+// instead, its lock let go, so that another Prospero may have it: what
+// waits for it is in its sidecar (keepwaiting), and what comes for it, a
+// message, a report or a plugin's notice, loads it again.
 
 static Session *loadsession(Engine *, Arena, Str sid, Str model, Str which,
                             i64 *firstnew, iz held, b32 attended);
@@ -39148,10 +39151,10 @@ static void ontimer(Session *s, Arena scratch, i32 t)
     case T_PARK:
         if (busy(s)) {
             return;  // its turn's end arms it again
-        } else if (parkable(s)) {
-            s->parkme = 1;  // parked outside the loop over sessions
         } else if (s->closed && parkable(s, 1) && !termwaiting(s)) {
-            s->forget = 1;  // and forgotten there
+            s->forget = 1;  // outside the loop over sessions
+        } else if (parkable(s)) {
+            s->parkme = 1;  // and parked there
         } else {
             arm(s, T_PARK, parkafter(e));
         }

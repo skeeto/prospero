@@ -31992,7 +31992,8 @@ def plugin_tell_job(t):
     a job it leaves in the background, and the job's end starts another
     turn, as the agent is told it will. Once the user closes it, the job
     ends, and starts none. A notice that waits there keeps it in memory
-    no longer than it would stay without."""
+    no longer than it would stay without. Idle, one that was woken leaves
+    memory as well, and its lock is let go: another Prospero may have it."""
     plugin(t, "x", "testserve")
 
     def vias():
@@ -32026,6 +32027,18 @@ def plugin_tell_job(t):
                 "for later" in (sidecar(t, sid, "waiting") or ""),
                 f"gone: {h.call('status')}, {listentry(h, sid)}")
         t.check(vias() == [None, "plugin", "job", "plugin"], f"no turn since: {vias()}")
+
+        two = msgnew(t, h)
+        h.send("prompt", sid=two, text="hi")
+        turnend(h, two, 1)
+        t.check(h.call("close", sid=two).get("ok") == 1, "another closed")
+        t.check(servetell(t, h, ctl, 1, two, "hello") == 0, "and told")
+        turnend(h, two, 2)
+        end = time.monotonic() + 10
+        while listentry(h, two)["state"] != "closed" and time.monotonic() < end:
+            time.sleep(0.05)
+        r = t.run("hi", resume=two)
+        t.check(r.rc == 0, f"another Prospero has it: exit {r.rc}: {r.stderr}")
     finally:
         rc = h.close()
     t.check(rc == 0, f"headless exit {rc}")
