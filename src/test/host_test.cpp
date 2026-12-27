@@ -33,7 +33,7 @@ static void test_host(Test *t)
         h->toastsince = 8;
         ss.parent     = cases[i].parent;
         hostnoted(h, &ss, &r);
-        expect(t, cases[i].name, ss.why, cases[i].news);
+        expect(t, cases[i].name, ss.end.why, cases[i].news);
         expect(t, cases[i].name, istr(&a, h->done!=0), istr(&a, cases[i].news.len>0));
     }
 }

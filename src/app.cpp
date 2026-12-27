@@ -752,6 +752,7 @@ struct GuiSession {
     i64          histts;
     i64          askmark;
     i64          endmark;
+    EndNote     *end;       // its turn's end while not open here, null until one
     i32          toastid;   // its toasts' id, given as the first is shown
     i32          toastkind; // TOAST_*: what the one out tells of
     GuiSession  *toastsel;  // what a click on it selects, under it
@@ -6570,6 +6571,15 @@ static b32 sessbusy(GuiSession *s)
     return s->view && !s->readonly && (s->view->busy || s->view->asks);
 }
 
+// Whether a session not open here is at work, as one that a message or
+// a plugin's notice wakes: by the latest list, which its turn's begin
+// and end each bring (relist).
+static b32 listedbusy(GuiSession *s)
+{
+    return !s->view && s->listed && !s->locked && !s->gone &&
+           s->state!=LIVE_IDLE && s->state!=LIVE_CLOSED;
+}
+
 // Sessions whose turns would be stopped by quitting: this process's
 // engine's, while it is not a host.
 static i32 running(Gui *g)
@@ -6579,7 +6589,7 @@ static i32 running(Gui *g)
     }
     i32 n = 0;
     for (GuiSession *s = g->sessions; s; s = s->next) {
-        n += s->host->kind==GH_ENGINE && sessbusy(s);
+        n += s->host->kind==GH_ENGINE && (sessbusy(s) || listedbusy(s));
     }
     return n;
 }
@@ -6595,8 +6605,9 @@ static i32 jobbing(Gui *g)
     }
     i32 n = 0;
     for (GuiSession *s = g->sessions; s; s = s->next) {
-        n += s->host->kind==GH_ENGINE && !sessbusy(s) && s->view &&
-             !s->readonly && s->view->jobsrun>0;
+        b32 mine = s->view ? !s->readonly : s->listed && !s->locked && !s->gone;
+        i64 jobs = s->view ? s->view->jobsrun : s->jobs;
+        n += s->host->kind==GH_ENGINE && mine && jobs>0 && !sessbusy(s) && !listedbusy(s);
     }
     return n;
 }
@@ -8619,6 +8630,7 @@ static b32  guidebugover(Gui *, GuiSession *);
 static void ontermenv(Gui *, Arena, Json *, b32);
 static void termopened(Gui *, GuiSession *, i64, Json *, b32, Str);
 static b32  termapply(Gui *, GuiHost *, Arena, EvRec *);
+static void toastunseen(Gui *, GuiSession *, EvRec *);
 static void termcloseall(Gui *);
 static void drawfiles(Gui *);
 static void drawdebug(Gui *);
@@ -10879,17 +10891,23 @@ static b32 guiapply(Gui *g, GuiHost *h, Arena a, EvRec *r, Str line)
     GuiSession *s = findsess(g, h, r->sid);
     if (!s || !s->view) {
         // A view begins with its session's first record: one made here,
-        // or a subagent. Any record will do for a listed subagent of a
-        // session viewed here, as its host would send it, should its
-        // beginning have been lost (it resyncs). Other records, as of a
-        // command on a session not open here, are not shown: an open
+        // or a subagent, unless its parent isn't open here. Any record
+        // will do for a listed subagent of a session viewed here, as its
+        // host would send it, should its beginning have been lost (it
+        // resyncs). Other records, as of a command on a session not open
+        // here, or of one that a message woke, are not shown: an open
         // makes its view before it asks for any.
         if (s && s->gone) {
             return 0;  // deleted: a straggler, its view let go (#124)
         }
-        GuiSession *p = s && s->parent.len ? findsess(g, h, s->parent) : 0;
-        b32 first = r->ev==EV_SESSION && r->seq==1;
-        if (!first && !(r->seq && p && p->view)) {
+        b32         first  = r->ev==EV_SESSION && r->seq==1;
+        Str         parent = first ? jsonstr(jsonget(r->root, "parent")) :
+                             s     ? s->parent : Str{};
+        GuiSession *p      = parent.len ? findsess(g, h, parent) : 0;
+        if (p ? !p->view || !r->seq : !first) {
+            if (s && !parent.len && h->kind==GH_ENGINE) {
+                toastunseen(g, s, r);
+            }
             return 0;
         }
         s = s ? s : addsess(g, h, r->sid);
@@ -14257,6 +14275,20 @@ static b32 kidsbusy(Gui *g, GuiSession *root)
     return 0;
 }
 
+// Tell of a root stopped by itself that no view follows, by its turn's
+// end alone (EndNote), which is marked as told of.
+static void toastend(Gui *g, Arena a, GuiSession *s, Str why, i64 seq, Str text)
+{
+    s->endmark = seq>s->endmark ? seq : s->endmark;
+    Str ti = s->view ? toasttitle(&a, s->view, s->title)
+                     : s->title.len ? s->title : Str("Prospero");
+    Str bo = why=="budget" ? Str("Stopped at the step budget") :
+             why=="error"  ? (text.len ? concat(&a, "Stopped: ", text)
+                                       : Str("Stopped by an error")) :
+             text.len      ? text : Str("Finished");
+    toastshow(g, a, s, TOAST_DONE, ti, bo);
+}
+
 // After the mail: toasts for the asks and turn ends news to the user,
 // and none for those moot.
 static void toastpass(Gui *g)
@@ -14282,6 +14314,13 @@ static void toastpass(Gui *g)
 
     for (GuiSession *s = g->sessions; s; s = s->next) {
         View *v = s->view;
+        if (s->end && s->end->why.len) {
+            EndNote end = *s->end;
+            s->end->why = {};
+            if (!v && (g->notify & NOTIFY_DONE)) {  // else its open's history
+                toastend(g, g->frame, s, end.why, end.seq, {end.text, end.textlen});
+            }
+        }
         if (!v || (v->askseq<=s->askmark && v->endseq<=s->endmark)) {
             continue;
         }
@@ -14322,6 +14361,22 @@ static void toastpass(Gui *g)
     }
 }
 
+// A live record of a root that isn't open here, from this process's
+// engine, which nobody may have seen at work (a message or a plugin's
+// notice woke it): its turn's end is news too, until its next turn.
+static void toastunseen(Gui *g, GuiSession *s, EvRec *r)
+{
+    if (r->ev == EV_TURN) {
+        s->end = s->end ? s->end : alloc<EndNote>(&g->perm);
+        if (s->toastkind == TOAST_DONE) {
+            toastgone(g, s);
+        }
+    }
+    if (s->end) {
+        endnote(s->end, r);
+    }
+}
+
 // Each frame: the shown session's toast goes once the user sees it.
 static void toastlook(Gui *g)
 {
@@ -14336,7 +14391,7 @@ static void toastlook(Gui *g)
 // not paused (once the pause begins, at its next request), nor waiting
 // for the user's answer, which may be a long wait, nor for subagents,
 // which count for themselves, so that one's ask counts for neither. A
-// session not open here is left out: its listed state is not kept up.
+// session not open here is left out, as the setting says.
 static b32 sessworking(Gui *g, GuiSession *s)
 {
     View    *v    = s->view;
@@ -14477,10 +14532,11 @@ static void gui_toastfail(Gui *g, i32 id, Str why)
     }
 }
 
-// While the window is gone (shed), the host tells of a session that
-// stopped by itself ("SID\nWHY\nSEQ\nTEXT"): a toast, whose click brings
-// the window back on it. The turn's end is marked as told of, so that
-// the window, back, does not tell of it again.
+// This process's host tells of a session that stopped by itself
+// ("SID\nWHY\nSEQ\nTEXT"): a toast, while the window is gone (shed), whose
+// click brings it back on the session, or for one that isn't open in
+// it. The turn's end is marked as told of, so that the window, back, does
+// not tell of it again.
 static void toastbg(Gui *g, Arena scratch, Str msg)
 {
     Cut sid  = cut(msg, '\n');
@@ -14491,19 +14547,10 @@ static void toastbg(Gui *g, Arena scratch, Str msg)
     for (GuiSession *k = g->sessions; k && !s; k = k->next) {
         s = k->sid==sid.head && !k->gone ? k : 0;
     }
-    if (!s || !g->bg || !(g->notify & NOTIFY_DONE)) {
+    if (!s || (s->view && !g->bg) || !(g->notify & NOTIFY_DONE)) {
         return;
     }
-    Int n = parseint(seq.head);
-    s->endmark = n.ok && n.val>s->endmark ? n.val : s->endmark;
-    Arena a  = scratch;
-    Str   ti = s->view ? toasttitle(&a, s->view, s->title)
-                       : s->title.len ? s->title : Str("Prospero");
-    Str   bo = why.head=="budget" ? Str("Stopped at the step budget") :
-               why.head=="error"  ? (text.len ? concat(&a, "Stopped: ", text)
-                                              : Str("Stopped by an error")) :
-               text.len           ? text : Str("Finished");
-    toastshow(g, a, s, TOAST_DONE, ti, bo);
+    toastend(g, scratch, s, why.head, parseint(seq.head).val, text);
 }
 
 // [ui] notify, as read or set
@@ -17954,6 +18001,9 @@ enum : i32 {
     CHK_CHAT,         // the transcript shows text: a letter for each row that
                       // shows (chatrows), a dot at the end for a chat's dots,
                       // under the name text has after a '|', if any
+    CHK_CLOSELISTED,  // closing asked for the session the checklist made,
+                      // at work though not open here
+    CHK_LOOSEVIEWS,   // dx subagents have a view and their parent none
     CHK_COUNT,
 };
 
@@ -18348,6 +18398,7 @@ static Str chknames[] = {
     "the Prompt's misspelled words are underlined",
     "the ask is the plugins'", "the plugin picked shows its log",
     "the chat shows what it should",
+    "closing asks for a session not open here", "no subagent opened without its parent",
 };
 static_assert(countof(chknames) == CHK_COUNT);
 
@@ -18486,6 +18537,7 @@ enum : i32 {
                   // as VALUE, and marked as changed (dy 1); "!PATH" that it
                   // hasn't
     W_CHAT,       // the transcript shows text, as CHK_CHAT
+    W_LISTEDBUSY, // the session the checklist made is at work, not open here
 };
 
 static Str waitnames[] = {
@@ -18520,9 +18572,9 @@ static Str waitnames[] = {
     "a plugin's state", "a plugin's line", "a plugin delivered from here",
     "the debugger", "the source's breakpoint column", "the source's line",
     "the row of a session stopped", "a call's run", "a variable's value",
-    "the chat",
+    "the chat", "a session at work that isn't open",
 };
-static_assert(countof(waitnames) == W_CHAT+1);
+static_assert(countof(waitnames) == W_LISTEDBUSY+1);
 
 enum : i32 {
     KEY_CTRL  = 1,
@@ -23753,6 +23805,44 @@ static DriveOp sessionsops[] = {
     {OP_DELSHOWN, 0, 0, 0, 2000, ""},
     {OP_CHECK, CHK_NOSIDE, 0, 0, 0, "S Greeting (imported)"},
     {OP_CHECK, CHK_GONEVIEWS, 0, 0, 0, ""},
+    // One closed here, which another's message wakes: a toast tells of
+    // its turn's end, and its subagents are listed, not opened. Woken
+    // again, closing the window asks, as for a turn that shows, and a
+    // click on its toast opens it
+    {OP_NEWSESSION, 0, 0, 0, 0, ""},
+    {OP_WAIT, W_SESSION, 0, 0, 10000, ""},
+    {OP_CHECK, CHK_SESSION, 0, 0, 0, ""},
+    {OP_PROMPT, 0, 0, 0, 100, "Wait to be woken."},
+    {OP_WAIT, W_SAID, 0, 0, 10000, "I do not know"},
+    {OP_NEWSESSION, 0, 0, 0, 0, ""},
+    {OP_WAIT, W_SESSION, 0, 0, 10000, ""},
+    {OP_CLOSEMAIN, 0, 0, 0, 500, ""},
+    {OP_TOASTMARK, 0, 0, 0, 0, ""},
+    {OP_PROMPT, 0, 0, 0, 0, "Wake the session Wait to be woken.: Start subagents."},
+    {OP_WAIT, W_LISTEDBUSY, 0, 0, 10000, ""},
+    {OP_WAIT, W_TOAST, 0, 0, 20000, ""},
+    {OP_CHECK, CHK_TOAST, 0, 0, 0, "Wait to be woken.\nBoth subagents reported."},
+    {OP_WAIT, W_ALLIDLE, 0, 0, 10000, ""},
+    {OP_CHECK, CHK_LOOSEVIEWS, 0, 0, 0, ""},
+    {OP_CHECK, CHK_SIDE, 0, 0, 0, "\n S Wait to be woken.\n  S "},
+    {OP_TOASTMARK, 0, 0, 0, 0, ""},
+    {OP_PROMPT, 0, 0, 0, 0, "Wake the session Wait to be woken.: Stream slowly for a while."},
+    {OP_WAIT, W_LISTEDBUSY, 0, 0, 10000, ""},
+    {OP_WAIT, W_IDLE, 0, 0, 10000, ""},
+    {OP_CLOSE, 0, 0, 0, 300, ""},
+    {OP_CHECK, CHK_CLOSEMODAL, 0, 0, 0, ""},
+    {OP_CHECK, CHK_CLOSELISTED, 0, 0, 0, ""},
+    {OP_SHOT, 0, 0, 0, 300, "sessions-closelisted"},
+    {OP_MOVE, T_CLOSECANCEL, 0, 0, 200, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_NOMODAL, 0, 0, 0, ""},
+    {OP_WAIT, W_TOAST, 0, 0, 20000, ""},
+    {OP_CHECK, CHK_TOAST, 0, 0, 0, "slow0 slow1 "},
+    {OP_TOASTCLICK, 0, 0, 0, 500, ""},
+    {OP_WAIT, W_OPENED, 0, 0, 10000, ""},
+    {OP_CHECK, CHK_TITLE, 0, 0, 0, "Wait to be woken."},
+    {OP_CHECK, CHK_UNTOASTED, 0, 0, 0, ""},
     // Idle: no frames
     {OP_MOVE, T_EMPTY, 0, 0, 6000, ""},  // hover delays and the layout's save
     {OP_MARK, 0, 0, 0, 3000, ""},
@@ -23898,10 +23988,23 @@ static DriveOp bgops[] = {
     {OP_IDLE, 0, 0, 0, 0, "idle 3 s, the window back"},
     {OP_CHECK, CHK_NOSTALE, 0, 0, 0, ""},
     {OP_SYSTHEME, 0, -1, 0, 500, ""},
-    // A new session goes to the host, this window being its client
+    // A new session goes to the host, this window being its client; one
+    // closed here, which the next one's message wakes there, is told of
+    // by the host
+    {OP_NEWSESSION, 0, 0, 0, 0, ""},
+    {OP_WAIT, W_SESSION, 0, 0, 10000, ""},
+    {OP_CHECK, CHK_SESSION, 0, 0, 0, ""},
+    {OP_PROMPT, 0, 0, 0, 100, "Wait to be woken."},
+    {OP_WAIT, W_SAID, 0, 0, 10000, "I do not know"},
     {OP_NEWSESSION, 0, 0, 0, 0, ""},
     {OP_WAIT, W_SESSION, 0, 0, 10000, ""},
     {OP_CHECK, CHK_OWNNEW, 0, 0, 0, ""},
+    {OP_CLOSEMAIN, 0, 0, 0, 500, ""},
+    {OP_TOASTMARK, 0, 0, 0, 0, ""},
+    {OP_PROMPT, 0, 0, 0, 0, "Wake the session Wait to be woken.: Say hello."},
+    {OP_WAIT, W_TOAST, 0, 0, 10000, ""},
+    {OP_CHECK, CHK_TOAST, 0, 0, 0, "Wait to be woken.\nHello!"},
+    {OP_WAIT, W_SAID, 0, 0, 10000, "Woken."},
     {OP_PROMPT, 0, 0, 0, 100, "Stream slowly for a while."},
     {OP_WAIT, W_STREAMING, 0, 0, 10000, ""},
     // Closing the window of a host: it goes, the host and the turn stay.
@@ -32220,6 +32323,8 @@ static b32 drivewaitdone(Gui *g)
         return g->sess && !v->busy;
     case W_CHAT:
         return chatrows(g, g->frame, v, g->ops[g->drivepc-1].text, 0);
+    case W_LISTEDBUSY:
+        return g->drivemain && listedbusy(g->drivemain);
     case W_ASK: {
         ViewMsg *m = lastmsg(g, VIEW_ASK);
         return m && m->tool->answer==VASK_PENDING;
@@ -34560,6 +34665,19 @@ static b32 drivecheck(Gui *g, i32 chk)
     case CHK_CLOSEBG: {
         Rect r = g->rects[RECT_CLOSEBG];
         return r.x1>r.x0 && !g->whynobg.len && running(g)==1;
+    }
+    case CHK_CLOSELISTED: {
+        Rect r = g->rects[RECT_CLOSEBG];
+        return r.x1>r.x0 && running(g)==1 && g->drivemain && listedbusy(g->drivemain);
+    }
+    case CHK_LOOSEVIEWS: {
+        i32 n = 0;
+        for (GuiSession *s = g->sessions; s; s = s->next) {
+            GuiSession *p = s->view && s->view->parent.len
+                          ? findsess(g, s->host, s->view->parent) : 0;
+            n += p && !p->view;
+        }
+        return (f32)n == g->ops[g->drivepc-1].dx;
     }
     case CHK_CLOSEJOBS: {
         // Asked for by a session between turns, its job running: the

@@ -4055,7 +4055,7 @@ GUI_PROMPTS = ("Ask a plugin", "Use a plugin tool", "Show a plugin display", "Ac
                "Steer me", "Cancel me", "Close me", "Stream fast", "Stream at 100",
                "Say hello", "Stall for", "Fail once", "Hold me", "Show the themes",
                "Start subagents", "Start more subagents", "Report as a subagent",
-               "Plan it with a todo list",
+               "Plan it with a todo list", "Wake the session",
                "Start background jobs", "Start a subagent that asks",
                "Write outside as a subagent", "Make undoable changes",
                "Read the big files", "Fail over", "Stream in the background",
@@ -4440,7 +4440,15 @@ def gui_turn(req):
 def sc_gui(model, n, req):
     prompt, step, after = gui_turn(req)
     last = after[-1] if after else {}
-    if "Describe the images" in prompt:
+    if prompt.startswith("Wake the session "):
+        # "TITLE: TEXT": by a message, which that session takes as its
+        # prompt (a notice with this one's title in it, so not "in")
+        to, said = prompt[len("Wake the session "):].split(": ", 1)
+        if step == 0:
+            yield from tool(model, n, "send_message", {"to": to, "text": said})
+        else:
+            yield from answer(model, "Woken.")
+    elif "Describe the images" in prompt:
         # Attached in the compose box: as many as it sent, each a PNG or
         # a JPEG
         images = user_images(req)

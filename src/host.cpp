@@ -283,19 +283,24 @@ struct HostConn {
     i64         since;     // ticks: when it connected
 };
 
+// The end of a session's turn, for a desktop notification, from the
+// records of one that no window follows (endnote).
+struct EndNote {
+    b32 compact;    // the turn is a compaction's
+    Str why;        // done, error or budget: a literal, else no news
+    i64 seq;
+    u8  text[160];  // the first line of its last reply, or of the error
+    i32 textlen;
+};
+
 // What the host knows of a session from records passing through.
 struct HostSess {
     Str       sid;
     Str       parent;   // a subagent's parent session
     b32       busy;     // its live state is other than idle
     // For a desktop notification of a session that stopped by itself
-    // (HostConf.toasts): its turn's end, and the first line of its
-    // last reply, while queued (next) to be told of once idle
-    b32       compact;  // its turn is a compaction's
-    Str       why;      // done, error or budget: a literal
-    i64       seq;
-    u8        text[160];
-    i32       textlen;
+    // (HostConf.toasts), while queued (next) to be told of once idle
+    EndNote   end;
     b32       queued;
     HostSess *next;
 };
@@ -1324,27 +1329,31 @@ static void hostreplied(Host *h, Arena scratch, EvRec *r, Str line)
     }
 }
 
-// What a desktop notification needs of a record: a root's turn ended
-// by itself, live (not replayed for an open), then the reply's first
-// line; a new turn, or a turn's compaction, makes it moot. One that
-// another follows, now or once a subagent in the background reports, is
-// no news: the last one's is.
-static void hostnoted(Host *h, HostSess *ss, EvRec *r)
+static void endtext(EndNote *n, Str text)
+{
+    text = cut(trim(text), '\n').head;
+    iz len = text.len<(iz)sizeof(n->text) ? text.len : (iz)sizeof(n->text);
+    for (; len<text.len && len>0 && (text[len]&0xc0)==0x80; len--) {}  // a whole code point
+    copybytes(n->text, text.data, len);
+    n->textlen = (i32)len;
+}
+
+// What a desktop notification needs of a session's record: its turn
+// ended by itself, then the reply's first line; a new turn, or a turn's
+// compaction, makes it moot. One that another follows, now or once a
+// subagent in the background reports, is no news: the last one's is.
+static void endnote(EndNote *n, EvRec *r)
 {
     switch (r->ev) {
     case EV_TURN:
-        ss->compact = jsonstr(jsonget(r->root, "via")) == "compact";
-        ss->why     = {};
+        n->compact = jsonstr(jsonget(r->root, "via")) == "compact";
+        n->why     = {};
         break;
     case EV_ASSISTANT:
         for (Json *b = jsonget(r->root, "blocks")->child; b; b = b->next) {
-            Str t = trim(jsonstr(jsonget(b, "text")));
-            if (jsonstr(jsonget(b, "t"))=="text" && t.len) {
-                t = cut(t, '\n').head;
-                iz n = t.len<(iz)sizeof(ss->text) ? t.len : (iz)sizeof(ss->text);
-                for (; n<t.len && n>0 && (t[n]&0xc0)==0x80; n--) {}  // a whole code point
-                copybytes(ss->text, t.data, n);
-                ss->textlen = (i32)n;
+            Str t = jsonstr(jsonget(b, "text"));
+            if (jsonstr(jsonget(b, "t"))=="text" && trim(t).len) {
+                endtext(n, t);
             }
         }
         break;
@@ -1352,25 +1361,29 @@ static void hostnoted(Host *h, HostSess *ss, EvRec *r)
         Str why = jsonstr(jsonget(r->root, "why"));
         why = why=="done" ? Str("done") : why=="error" ? Str("error") :
               why=="budget" ? Str("budget") : Str{};
-        if (why=="error") {
-            Str err = cut(trim(jsonstr(jsonget(r->root, "err"))), '\n').head;
-            iz  n   = err.len<(iz)sizeof(ss->text) ? err.len : (iz)sizeof(ss->text);
-            for (; n<err.len && n>0 && (err[n]&0xc0)==0x80; n--) {}
-            copybytes(ss->text, err.data, n);
-            ss->textlen = (i32)n;
+        if (why == "error") {
+            endtext(n, jsonstr(jsonget(r->root, "err")));
         }
-        b32 news = why.len && !ss->parent.len && !ss->compact && r->ts>=h->toastsince &&
-                   !jsonflag(jsonget(r->root, "resume"), 0) &&
+        b32 news = !n->compact && !jsonflag(jsonget(r->root, "resume"), 0) &&
                    jsonint(jsonget(r->root, "tasks"), 0)<=0;
-        ss->why = news ? why : Str{};
-        ss->seq = r->seq;
-        if (news && !ss->queued) {
-            ss->queued = 1;
-            ss->next   = h->done;
-            h->done    = ss;
-        }
-        ss->compact = 0;
+        n->why     = news ? why : Str{};
+        n->seq     = r->seq;
+        n->compact = 0;
     } break;
+    }
+}
+
+// Note a root's turn ended, live, not replayed for an open, to tell of.
+static void hostnoted(Host *h, HostSess *ss, EvRec *r)
+{
+    endnote(&ss->end, r);
+    if (r->ev==EV_TURNEND && (ss->parent.len || r->ts<h->toastsince)) {
+        ss->end.why = {};
+    }
+    if (ss->end.why.len && !ss->queued) {
+        ss->queued = 1;
+        ss->next   = h->done;
+        h->done    = ss;
     }
 }
 
@@ -1382,25 +1395,26 @@ static void hosttoasts(Host *h, Arena scratch)
     HostSess *keep = 0;
     for (HostSess *ss = h->done, *next; ss; ss = next) {
         next = ss->next;
-        if (ss->why.len && ss->busy) {
+        EndNote *n = &ss->end;
+        if (n->why.len && ss->busy) {
             ss->next = keep;  // its idle state yet to come
             keep     = ss;
             continue;
         }
         ss->queued = 0;
-        if (ss->why.len) {
+        if (n->why.len) {
             Arena a = scratch;
             Buf   b(&a, 512);
             print(&b, ss->sid);
             putbyte(&b, '\n');
-            print(&b, ss->why);
+            print(&b, n->why);
             putbyte(&b, '\n');
-            print(&b, ss->seq);
+            print(&b, n->seq);
             putbyte(&b, '\n');
-            print(&b, Str{ss->text, ss->textlen});
+            print(&b, Str{n->text, n->textlen});
             mailpost(h->toasts, h->toasttype, 0, finish(&b), 0);
         }
-        ss->why = {};
+        n->why = {};
     }
     h->done = keep;
 }
