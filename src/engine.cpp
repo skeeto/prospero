@@ -2369,6 +2369,23 @@ static void replayspend(Session *s, i32 ev, Json *j, b32 gone)
     }
 }
 
+// A turn in the log that a job's end, a terminal's or a plugin's notice
+// began in the last hour, rewound or not: it still counts for auto_resume
+// once the session has left memory, as an idle one does, or Prospero was
+// restarted.
+static void replayresumed(Session *s, i32 ev, Json *j)
+{
+    Str via = jsonstr(jsonget(j, "via"));
+    if (ev!=EV_TURN || !(via=="job" || via=="terminal" || via=="plugin")) {
+        return;
+    }
+    i64 ago = (os_time(s->e->os) - jsonint(jsonget(j, "ts"), 0)) * MS;
+    ago = ago<0 ? 0 : ago;  // the clock was set back
+    if (ago < 3600*SEC) {
+        s->resumed = push(&s->perm, s->resumed, os_ticks(s->e->os) - ago);
+    }
+}
+
 // A subagent's report reached s: a task call's end, but for one moved to
 // the background, or a notice. One on another host is not one here.
 static void heardfrom(Session *s, Str sid)
@@ -32180,6 +32197,7 @@ static Session *loadsession(Engine *e, Arena scratch, Str sid, Str model,
         Msg   m = {};
         b32   gone = incut(&cuts, r.seq);  // rewound out of the conversation
         replayspend(s, r.ev, j, gone);  // rewound, it was still spent
+        replayresumed(s, r.ev, j);
         replayheard(s, r.ev, j, gone);
         if (gone && cutdrops(r.ev, j)) {
             // A job's end told in a notice there needs no telling again

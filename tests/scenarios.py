@@ -31776,6 +31776,20 @@ def plugin_service_waits(t):
     t.check(rc == 0, f"headless exit {rc}")
 
 
+def servetell(t, h, ctl, flags, sid, text):
+    """Have testserve's service leave sid's agent a notice, by a call of its
+    tool in the session ctl. What prospero_notify returned to it."""
+    n = pluglog(t, "x").count("tell -> ")
+    h.send("prompt", sid=ctl, text=plugcalls(("tv_do", {"text": f"tell {flags} {sid} {text}"})))
+    end = time.monotonic() + 15
+    while pluglog(t, "x").count("tell -> ") == n:
+        if time.monotonic() > end:
+            raise Failure(f"never told {sid} {text!r}: {pluglog(t, 'x')!r}")
+        time.sleep(0.05)
+    turnend(h, ctl)
+    return int(re.findall(r"tell -> (-?[0-9]+)", pluglog(t, "x"))[-1])
+
+
 @scenario(bound=60)
 def plugin_tell(t):
     """A plugin's notice reaches sessions that nobody has opened since
@@ -31807,16 +31821,7 @@ def plugin_tell(t):
     other = None
 
     def tell(flags, sid, text):
-        """What the import returned to the service, told by a tool call."""
-        n = pluglog(t, "x").count("tell -> ")
-        h.send("prompt", sid=ctl, text=plugcalls(("tv_do", {"text": f"tell {flags} {sid} {text}"})))
-        end = time.monotonic() + 15
-        while pluglog(t, "x").count("tell -> ") == n:
-            if time.monotonic() > end:
-                raise Failure(f"never told {sid} {text!r}: {pluglog(t, 'x')!r}")
-            time.sleep(0.05)
-        turnend(h, ctl)
-        return int(re.findall(r"tell -> (-?[0-9]+)", pluglog(t, "x"))[-1])
+        return servetell(t, h, ctl, flags, sid, text)
 
     try:
         end = turnend(h, woken, 2)
@@ -31873,6 +31878,53 @@ def plugin_tell(t):
         rc = h.close()
         if other:
             other.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(conf={"_tools": {"auto_resume": 1}}, bound=30)
+def plugin_tell_cap(t):
+    """A turn that a plugin's notice started counts for auto_resume's hour
+    also once the session has left memory, idle or as Prospero restarted:
+    past the cap, a notice waits for the next prompt, and a note in the
+    session says so."""
+    plugin(t, "x", "testserve")
+
+    def turns():
+        return [e["n"] for e in logged(t, sid) if e["ev"] == "turn"]
+
+    h = t.headless(env={"PROSPERO_TEST_MINUTE_MS": "100"})  # it parks after 7
+    try:
+        sid, ctl = msgnew(t, h), msgnew(t, h)
+        h.send("prompt", sid=sid, text="hi")
+        turnend(h, sid, 1)
+        t.check(servetell(t, h, ctl, 1, sid, "one") == 0, "told")
+        turnend(h, sid, 2)
+        end = time.monotonic() + 10
+        while not listentry(h, sid).get("parked") and time.monotonic() < end:
+            time.sleep(0.05)
+        t.check(listentry(h, sid).get("parked") == 1, "idle, it leaves memory")
+        t.check(servetell(t, h, ctl, 1, sid, "two") == 0, "told again")
+        note = h.wait(lambda e: e.get("ev") == "note" and e.get("sid") == sid)
+        t.check("A notice from the plugin x came" in note["text"] and
+                "already started 1 turns by itself" in note["text"], f"note {note}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+    t.check(turns() == [1, 2], f"no third turn: {turns()}")
+
+    h = t.headless()
+    try:
+        ctl = msgnew(t, h)
+        t.check(servetell(t, h, ctl, 1, sid, "three") == 0, "told after a restart")
+        t.check(listentry(h, sid).get("state") == "closed" and turns() == [1, 2],
+                f"nor then: {listentry(h, sid)}, {turns()}")
+        t.check(h.call("open", sid=sid).get("ok") == 1, "opened")
+        h.send("prompt", sid=sid, text="hi again")
+        turnend(h, sid, 3)
+        t.check(all(requested(t, f"Notice from the plugin x:\n{k}") for k in ("two", "three")),
+                "both read with the next prompt")
+    finally:
+        rc = h.close()
     t.check(rc == 0, f"headless exit {rc}")
 
 

@@ -9067,6 +9067,7 @@ def sc_plugin_tell(model, n, req):
 
 
 sc_plugin_tell_run = sc_plugin_tell
+sc_plugin_tell_cap = sc_plugin_tell
 sc_plugin_notify = sc_command_calls
 sc_plugin_notify_spent = sc_command_calls
 sc_plugin_notify_limit = sc_command_calls
