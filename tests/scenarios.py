@@ -32044,6 +32044,63 @@ def plugin_tell_job(t):
     t.check(rc == 0, f"headless exit {rc}")
 
 
+@scenario(bound=40)
+def plugin_tell_stop(t):
+    """After the user's Stop a plugin's notice starts a turn, which takes up
+    nothing that was stopped: the prompt that was queued stays so, and the
+    agent isn't reminded of its to-do list, nor once Prospero restarted.
+    The user's next prompt ends that: the agent is reminded, and the
+    queued prompt goes after its turn."""
+    plugin(t, "x", "testserve")
+
+    def stop(turn, text, queue=None):
+        """Prompt sid, and stop it as it answers, with a prompt queued."""
+        since = len(h.events)
+        h.send("prompt", sid=sid, text=text)
+        h.wait(lambda e: e.get("ev") == "delta" and e.get("text") == "Well, " and
+               h.events.index(e) >= since)
+        if queue:
+            t.check(h.call("prompt", sid=sid, text=queue).get("ok") == 1, "queued")
+        t.check(h.call("cancel", sid=sid).get("ok") == 1, "stopped")
+        t.check(turnend(h, sid, turn)["why"] == "cancel", "by the user")
+
+    def told(turn, text):
+        """A notice starts that turn, the last, with no reminder in it."""
+        reminded = len(h.all("nudge", sid))
+        t.check(servetell(t, h, ctl, 1, sid, text) == 0, "told")
+        turnend(h, sid, turn)
+        quiet(h, 0.5)
+        last = h.all("turn", sid)[-1]
+        t.check((last["n"], last.get("via")) == (turn, "plugin"), f"one turn: {last}")
+        t.check(len(h.all("nudge", sid)) == reminded, f"no reminder: {h.all('nudge', sid)}")
+
+    h = t.headless()
+    try:
+        sid, ctl = msgnew(t, h), msgnew(t, h)
+        stop(1, "plan it", queue="later")
+        told(2, "news")
+        items = [i["text"] for i in h.all("queue", sid)[-1]["items"]]
+        t.check(items == ["later"], f"still queued: {items}")
+        h.send("prompt", sid=sid, text="go on")
+        turnend(h, sid, 4)
+        users = [(e["text"], e.get("via")) for e in h.all("user", sid)]
+        t.check(users == [("plan it", "prompt"), ("go on", "prompt"), ("later", "queue")],
+                f"it goes after the user's: {users}")
+        t.check(h.all("nudge", sid) != [], "and the agent is reminded")
+        stop(5, "slowly")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+    h = t.headless()
+    try:
+        ctl = msgnew(t, h)
+        told(6, "more news")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
 @scenario(bound=20)
 def plugin_tell_run(t):
     """In a run of one prompt, over once its turn is, a plugin's notice for

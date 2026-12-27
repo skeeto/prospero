@@ -1221,6 +1221,9 @@ struct Session {
                              // here: no jobs, nor turns for them
     b32          alone;      // but that it was woken since (beginturn), and
                              // has both, until it is closed again
+    b32          stopped;    // the user stopped it, and has started no
+                             // turn since: one that starts by itself takes
+                             // up nothing that was left (endturn, todonudge)
     Slice<Notice> notices;   // delivered at the next request
     // Messages between sessions
     i32          hop;        // messages since user input, for this turn
@@ -2630,10 +2633,12 @@ static void notifycompacted(Session *s)
 }
 
 // The user's input resets the hop count (see "Messages"), also of the
-// messages waiting, which the user's turn takes in.
+// messages waiting, which the user's turn takes in, and ends what holds
+// since a Stop.
 static void userinput(Session *s)
 {
-    s->hop = 0;
+    s->hop     = 0;
+    s->stopped = 0;
     for (iz i = 0; i < s->notices.len; i++) {
         s->notices[i].hop = 0;
     }
@@ -12516,15 +12521,17 @@ static b32 todoforgot(Session *s)
 // At the end of a turn: items left undone are a reason to go on. Returns
 // 1 if the agent was nudged, and the next step began. An agent waiting
 // for a background job, a subagent or a plugin is not: the job's end, the
-// report or the notice brings it back. The nudge is one line, as
-// todo_write's result: the agent has the items from its own calls, and
-// listing them cost every nudge input tokens (#47). Only after a
-// compaction took the list out of its history are they listed.
+// report or the notice brings it back. Nor is one in a turn that began by
+// itself after the user's Stop, which stopped the list's work too. The
+// nudge is one line, as todo_write's result: the agent has the items from
+// its own calls, and listing them cost every nudge input tokens (#47).
+// Only after a compaction took the list out of its history are they
+// listed.
 static b32 todonudge(Session *s, Arena scratch)
 {
     Str left = todoleft(&scratch, s->todos);
     if (!left.data || (jobsrunning(s) && canresume(s)) || termwaiting(s) ||
-            kidwaiting(s) || plugwaiting(s)) {
+            kidwaiting(s) || plugwaiting(s) || s->stopped) {
         return 0;
     }
     iz  open   = 0;
@@ -26280,6 +26287,9 @@ static void turnvia(Session *s, Str via)
 {
     s->turncompact = via == "compact";
     s->said        = s->said ? SAID_BEFORE : SAID_NOTHING;
+    if (via == "continue") {
+        userinput(s);
+    }
     if (via=="continue" && s->history.len) {
         s->history[s->history.len-1].copied = 0;
     }
@@ -26396,11 +26406,13 @@ static void cool(Session *s)
 
 // A turn's end marks the latest message (Msg.ended), its answer as a
 // rule, unless it was cut short (endcut) or was a compaction's own.
-static void turnended(Session *s)
+static void turnended(Session *s, Str why)
 {
     if (!s->endcut && !s->turncompact && s->history.len) {
         s->history[s->history.len-1].ended = 1;
     }
+    // A subagent's, by its parent's Stop: what it's told next is new work
+    s->stopped |= why=="cancel" && !s->pcall.len && !s->rparent.len;
 }
 
 static void endturn(Session *s, Arena scratch, Str why, Str err)
@@ -26431,8 +26443,11 @@ static void endturn(Session *s, Arena scratch, Str why, Str err)
     // A job that ended after the turn's last request starts the next,
     // and so does a message, even to a closed session, but not right
     // after the user cancelled: a Stop starts nothing, so it waits for
-    // the next prompt, or for what else starts a turn
-    b32 input  = s->steers.len || s->queued.len;
+    // the next prompt, or for what else starts a turn. Of the prompts
+    // that a Stop left in the queue, none goes until the user has said
+    // more, or started a turn, since (stopped)
+    s->stopped &= !s->steers.len;
+    b32 input  = s->steers.len || (s->queued.len && !s->stopped);
     i32 mhop   = !input && why!="cancel" ? msgwake(s) : 0;
     b32 twake  = !input && why!="cancel" && taskwake(s);
     b32 resume = mhop || twake || (!input && why!="cancel" && jobwake(s));
@@ -26457,7 +26472,7 @@ static void endturn(Session *s, Arena scratch, Str why, Str err)
         }
         putgauge(s, &w.json, estimate(s));  // as it rests
         ssend(s, &w);
-        turnended(s);
+        turnended(s, why);
         lastactput(s, a, w.ts);
     }
     setstate(s, S_IDLE);
@@ -26473,7 +26488,7 @@ static void endturn(Session *s, Arena scratch, Str why, Str err)
     }
     s->steers = {};
     Queued next = {};
-    if (s->queued.len && !s->e->quitting && why!="cancel") {
+    if (s->queued.len && !s->e->quitting && why!="cancel" && !s->stopped) {
         next = s->queued[0];
         s->queued.data++;
         s->queued.len--;
@@ -32370,7 +32385,7 @@ static Session *loadsession(Engine *e, Arena scratch, Str sid, Str model,
             if (r.ev == EV_TURNEND) {
                 Str why   = jsonstr(jsonget(j, "why"));
                 s->endcut = why!="done" && why!="side" && !s->turncompact;
-                turnended(s);
+                turnended(s, why);
             }
             break;
         case EV_MODE: {
@@ -32477,6 +32492,7 @@ static Session *loadsession(Engine *e, Arena scratch, Str sid, Str model,
             }
             addmsg(s, m);
             if (r.ev == EV_USER) {
+                userinput(s);
                 Slice<Str> urls = geturls(&t, jsonget(j, "urls"));
                 webnoteuser(s, t, jsonstr(jsonget(j, "via")), m.text, urls);
             } else if (jsonstr(jsonget(j, "kind"))=="todo" &&
@@ -35626,6 +35642,7 @@ static void cmdcompact(Engine *e, Session *s, Arena scratch, i64 id, Json *j)
         return;
     }
     reply(e, scratch, id, 1, {}, s->sid);
+    s->stopped     = 0;  // a turn of the user's
     s->compactnext = 1;
     s->cpfocus     = clone(&s->perm, focus);
     beginturn(s, scratch, "compact");
@@ -38713,7 +38730,8 @@ static void command(Engine *e, Arena scratch, Str line)
                       at.files, at.sessions, uses);
         } else if (cmd == CMD_PROMPT) {
             Queued q = {clone(&s->perm, text), ++s->queueid, imgs, at.files, at.sessions, uses};
-            s->queued = push(&s->perm, s->queued, q);
+            s->queued  = push(&s->perm, s->queued, q);
+            s->stopped = 0;  // what a Stop left goes too, ahead of it
             sendqueue(s, scratch);
         } else {
             // Read at the next step, after any ask pending or made before
@@ -38765,7 +38783,6 @@ static void command(Engine *e, Arena scratch, Str line)
             reply(e, scratch, id, 1, {}, sid);
             setpause(s, scratch, 0);
             s->cancelled = 0;
-            userinput(s);
             beginturn(s, scratch, "continue");
         }
         return;

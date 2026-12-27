@@ -1897,7 +1897,7 @@ static void testsummarize(Test *t)
     Arena    a = t->perm;
     Session *s = alloc<Session>(&a);
     s->perm = carve(&a, 1<<16);
-    turnended(s);  // no message yet
+    turnended(s, "done");  // no message yet
     i32 roles[] = {ROLE_USER, ROLE_ASSISTANT, ROLE_USER, ROLE_ASSISTANT, ROLE_TOOL,
                    ROLE_ASSISTANT, ROLE_USER, ROLE_ASSISTANT};
     for (iz i = 0; i < countof(roles); i++) {
@@ -1911,7 +1911,7 @@ static void testsummarize(Test *t)
         s->endcut      = i == 1;
         s->turncompact = i == 7;
         if (i==1 || i==5 || i==7) {
-            turnended(s);
+            turnended(s, i==1 ? Str("cancel") : Str("done"));
         }
     }
     s->turncompact = 0;

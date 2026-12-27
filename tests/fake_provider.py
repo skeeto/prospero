@@ -9098,6 +9098,23 @@ def sc_plugin_tell_job(model, n, req):
         yield from sc_command_calls(model, n, req)
 
 
+def sc_plugin_tell_stop(model, n, req):
+    # Plans, then writes slowly, to be stopped. Whatever else it is told,
+    # it leaves its to-do list open
+    said = last_user_text(req) or ""
+    if said.startswith("[["):
+        yield from sc_command_calls(model, n, req)
+    elif said == "plan it" and since_user(req) == 0:
+        yield from tool(model, n, "todo_write", {"todos": [{"content": "the rest",
+                                                            "status": "in_progress"}]})
+    elif said in ("plan it", "slowly"):
+        yield S.head()
+        for _ in range(100):
+            yield from text(model, "Well, ", 1)
+            yield S.sleep(0.1)
+        yield from finish(model)
+    else:
+        yield from answer(model, "Noted.")
 sc_plugin_notify = sc_command_calls
 sc_plugin_notify_spent = sc_command_calls
 sc_plugin_notify_limit = sc_command_calls
