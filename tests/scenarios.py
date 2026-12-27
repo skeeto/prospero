@@ -24109,7 +24109,9 @@ def tls_refused(t):
 # fake_provider.py, with the target's sid in the sender's prompt
 
 def msgnew(t, h, model=None, **kw):
-    return h.call("new", cwd=t.work, model=model or t.model, endpoint="fake", **kw)["sid"]
+    r = h.call("new", cwd=t.work, model=model or t.model, endpoint="fake", **kw)
+    t.check(r.get("ok") == 1, f"new: {r}")
+    return r["sid"]
 
 
 def turnend(h, sid, n=None, timeout=20):
@@ -32199,7 +32201,7 @@ def plugin_tell_outside(t):
     same holds for a subagent that it starts meanwhile, on another host
     too, and for one that a subagent reports to that read such, all of
     them also once Prospero restarted."""
-    plugin(t, "x", "testserve")
+    plugin(t, "x", "testserve", _memory="4")  # for all the sessions in 32 bits
     save = fake_provider.memsave("build", "How to build", "project", "Run it first.\n")
 
     def send(to):
@@ -34295,10 +34297,11 @@ def plugin_inbox(t):
     refusal is told in its words, and the token nowhere. Where it can't
     note what it told, it fails, and tells nothing again."""
     topic, full = t.nonce, t.nonce + "full"
+    # With little memory, for three such and all the sessions in 32 bits
     plugin(t, "inbox", "inbox", topic=topic, token="env:NTFY_TEST_TOKEN", _hosts="ntfy.sh",
-           _tool_timeout="2")
-    plugin(t, "full", "inbox", topic=full, _hosts="ntfy.sh")
-    plugin(t, "bad", "inbox", topic="not a topic", _hosts="ntfy.sh")
+           _tool_timeout="2", _memory="4")
+    plugin(t, "full", "inbox", topic=full, _hosts="ntfy.sh", _memory="4")
+    plugin(t, "bad", "inbox", topic="not a topic", _hosts="ntfy.sh", _memory="4")
     t.host.mkdir(plugdata(t, "full"))
     t.host.write(plugdata(t, "full", "session"), "20200101-000000-abcd")
     env = webenv(t, NTFY_TEST_TOKEN=NTFY_TOKEN)
@@ -34416,9 +34419,9 @@ def plugin_inbox(t):
                     f"it can't note what it told: {v}")
             got = [e["text"] for e in h.all("notice", two) if "\nOnce.\n" in e["text"]]
             t.check(len(got) <= 1, f"told {len(got)} times")
-            os.chmod(plugdata(t, "inbox"), 0o755)
     finally:
-        os.chmod(plugdata(t, "inbox"), 0o755)
+        if not t.host.windows:
+            os.chmod(plugdata(t, "inbox"), 0o755)
         rc = h.close()
     t.check(rc == 0, f"headless exit {rc}")
     t.check(all({k.lower(): v for k, v in w["headers"].items()}.get("authorization") ==
