@@ -471,6 +471,18 @@ charts' are.
     $ nice -n 19 afl-fuzz -i tests/mathfuzz -o o \
           -x tests/mathfuzz.dict ./fuzzmath
 
+Where the debugger's breakpoints stop (`src/plugdebug.cpp`) rests on how
+LLVM writes its line tables, which a new clang may change.
+`tests/debugvisits.py` checks it on random C programs: a native build
+counts how often each line runs, and a breakpoint on it has to stop as
+often in a plugin, always at `-O0` and for most lines of optimized code.
+Run it after a change to that file, with `--against` a `prospero_test`
+from before it, and before the test plugins are built with a new clang.
+It needs Homebrew's `llvm` and `lld`, or a `CLANG` for WebAssembly, and
+takes about a minute.
+
+    $ uv run tests/debugvisits.py --seeds 0-24 --against OLD/prospero_test
+
 Plugins' debug info (`src/lineinfo.cpp`, `src/dwarfvars.cpp`, and the
 names that `src/wasmvars.cpp` reads) is fuzzed as `FUZZ_LINEINFO`: an
 input is a module, a source map, or a module's debug sections apart,

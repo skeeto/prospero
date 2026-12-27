@@ -4,6 +4,7 @@
 // This is free and unencumbered software released into the public domain.
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #if PROSPERO_GUI
 #  include "md4c.h"
 #endif
@@ -883,6 +884,7 @@ static Str istr(Arena *a, i64 v)
 #include "test/plugin_test.cpp"
 #include "test/debug_test.cpp"
 #include "test/dwarfvars_test.cpp"
+#include "test/debugvisits.cpp"  // after debug_test.cpp
 #include "test/wasmvars_test.cpp"
 #include "test/compact_test.cpp"
 #include "test/playback_test.cpp"
@@ -981,7 +983,7 @@ static Str istr(Arena *a, i64 v)
 #  include "test/gemmachat_test.cpp"
 #endif
 
-int main()
+int main(int argc, char **argv)
 {
     iz    cap  = (iz)1<<28;
     iz    big  = (iz)1<<26;
@@ -992,6 +994,9 @@ int main()
     t.room = {room, room+big};
     arenablank(mem, mem+cap);
     arenablank(room, room+big);
+    if (argc==5 && !strcmp(argv[1], "--visits")) {
+        return debugvisits(&t.perm, argv+2);
+    }
 
     test_base(&t);
     test_arenacheck(&t);
