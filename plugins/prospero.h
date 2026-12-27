@@ -718,8 +718,9 @@ enum {
 // gathers what it has to say, and for text over 16 KiB; PROSPERO_EINVAL
 // for empty text or unknown flags; PROSPERO_EIO if it can't be loaded. A
 // notice's record ("notice", kind "plugin", with "plugin" its plugin's
-// name) comes when the agent reads it. Escape sequences are left out of
-// what the agent reads.
+// name) comes when the agent reads it. Left out of what the agent reads
+// are escape sequences, and characters that people can't see but models
+// read, such as Unicode's tags.
 PROSPERO_IMPORT_(notify)
 int prospero_notify(char *sid, int sidlen, void *text, int len, int flags);
 

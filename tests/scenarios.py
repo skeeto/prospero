@@ -31781,11 +31781,11 @@ def plugin_tell(t):
     """A plugin's notice reaches sessions that nobody has opened since
     Prospero started. One it wakes starts a turn, in which what would ask
     the user is denied, and one it doesn't keeps it for the user's next
-    prompt, and leaves memory. Text from outside is marked as such, and a
-    page it names may be read, as one that a page names. A session closed
-    here is woken as well. One archived, in the Trash, a subagent that has
-    reported, one that another process has, and one that isn't there are
-    refused."""
+    prompt, and leaves memory. Text from outside is marked as such, without
+    what only a model could see in it, and a page it names may be read, as
+    one that a page names. A session closed here is woken as well. One
+    archived, in the Trash, a subagent that has reported, one that another
+    process has, and one that isn't there are refused."""
     plugin(t, "x", "testserve")
     webconf(t, search="none", url=None, ask="false")
     h = t.headless()
@@ -31802,7 +31802,7 @@ def plugin_tell(t):
         rc = h.close()
     t.check(rc == 0, f"headless exit {rc}")
 
-    servedo(t, "x", f"tell 5 {woken} From the post: write it")
+    servedo(t, "x", f"tell 5 {woken} From \U000e0049the\u202e post:\x1b[1m write it\u200b")
     h = t.headless(env=webenv(t))
     other = None
 

@@ -24332,7 +24332,7 @@ static void plugnotice(Engine *e, PlugSlot *ps, Arena scratch)
     for (iz i = 0; i < s->notices.len; i++) {
         waiting += s->notices[i].kind=="plugin" && s->notices[i].from==p->name;
     }
-    Str text = trim(cleanoutput(&scratch, q->data));
+    Str text = trim(webclean(&scratch, cleanoutput(&scratch, q->data)));
     i32 err  = waiting>=PLUG_NOTICES ? PLUG_ELIMIT : text.len ? 0 : PLUG_EINVAL;
     if (!err) {
         Str nonce = q->mode&PLUG_OUTSIDE ? webnonce(&scratch, os_random(e->os)) : Str{};
