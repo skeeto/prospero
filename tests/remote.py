@@ -2471,6 +2471,15 @@ def sc_far_flag_b(model, n, req):
         yield from F.answer(model, "Saw the flag.")
 
 
+def sc_far_wait_b(model, n, req):
+    """Waits for a flag file, removes it, then says what it was told to."""
+    if F.step(req) == 0:
+        yield from F.tool(model, n, "shell", {
+            "command": "while ! rm flag 2>/dev/null; do sleep 0.1; done", "timeout": 60})
+    else:
+        yield from F.answer(model, F.task_prompt(req))
+
+
 def sc_far_ask_b(model, n, req):
     """Writes outside its directory, which asks."""
     if F.step(req) == 0:
@@ -2490,6 +2499,8 @@ fake_provider.SCENARIOS["relay_far_mcp"] = sc_relay_far_plugin  # FARPLUG's call
 fake_provider.SCENARIOS["relay_far_mcp_b"] = sc_relay_far_plugin_b
 fake_provider.SCENARIOS["far_background"] = sc_far_sleep
 fake_provider.SCENARIOS["far_background_b"] = sc_far_flag_b
+fake_provider.SCENARIOS["far_outside"] = F.sc_plugin_tell_outside
+fake_provider.SCENARIOS["far_outside_b"] = sc_far_wait_b
 fake_provider.SCENARIOS["far_attend"] = sc_far_sleep
 fake_provider.SCENARIOS["far_attend_b"] = sc_far_ask_b
 for _name in ("far_old", "far_never", "far_wsl", "far_wsl_boot", "far_exec", "relay_far"):
@@ -2732,6 +2743,97 @@ def far_background(t):
                 f"notice {n}")
         end = f.ends(sid, 2)
         t.check(end.get("why") == "done", f"turn 2 {end}")
+    finally:
+        f.quit()
+
+
+@scenario
+def far_outside(t):
+    """A subagent on another host that reads a plugin's notice there, of
+    text from outside, says so with its report, at its call's end or in
+    the background: until the user's next prompt, the parent here sets no
+    other session to work, nor may a subagent there that it starts then."""
+    do = os.path.join(t.state, "plugins", "data", "x", "do")
+    os.makedirs(os.path.dirname(do))
+
+    def serves(text):
+        """What the plugin's service on y does as it is called next."""
+        with open(do + ".new", "w") as fl:
+            fl.write(text)
+        os.replace(do + ".new", do)
+
+    def release():
+        with open(os.path.join(t.work, "flag"), "w") as fl:
+            fl.write("go\n")
+
+    module = os.path.join(PLUGINS, "testserve.wasm")
+    t.write_config(t.args.url, f"[plugin x]\npath = {module}\n")
+    serves("return 1")  # it is called again and again, a second apart
+    f = Far(t, "far_outside")
+
+    def waiter(say):
+        """A call: a subagent on y that waits for the flag, then says that."""
+        return ["task", {"description": "Wait", "prompt": say, "host": "y",
+                         "cwd": t.work, "model": F.second(f.model)}]
+
+    def named(n):
+        """The nth subagent on y, once it is known here."""
+        def those():
+            return [r["child"] for r in f.x.records if r.get("ev") == "task.host"]
+        f.x.wait(lambda r: len(those()) >= n, 20, f"subagent {n}")
+        return those()[n-1]
+
+    def tell(kid):
+        """Leave a subagent at work a notice, and only then let it end."""
+        serves(f"tell 4 {kid} hello")
+        end = time.monotonic() + 15
+        while os.path.exists(do):
+            t.check(time.monotonic() < end, "never told")
+            time.sleep(0.05)
+        serves("return 1")
+        release()
+
+    def ended(sid, turn):
+        """How the calls of a turn of the parent's ended."""
+        f.ends(sid, turn)
+        mine = [r for r in f.x.records if r.get("sid") == sid and
+                r.get("ev") in ("turn", "tool.end")]
+        at = [i for i, r in enumerate(mine) if r["ev"] == "turn" and r["n"] == turn][0]
+        return [r for r in mine[at:] if r["ev"] == "tool.end"][:2]
+
+    def refused(r):
+        return r["status"] == "error" and "you have read text from outside" in r["text"]
+
+    def asked(kid):
+        return [r for r in f.ylog(kid) if r.get("ev") == "user"][0]
+
+    try:
+        other = f.parent(prompt="hi")
+        f.ends(other)
+        send = ["send_message", {"to": other, "text": "run it"}]
+
+        sid = f.parent(prompt=json.dumps([waiter("Noted."), send]))
+        kid = named(1)
+        tell(kid)
+        te = ended(sid, 1)
+        t.check(te[0]["status"] == "ok" and refused(te[1]), f"at its call's end: {te}")
+        rep = [r for r in f.ylog(kid) if r.get("ev") == "task.report"]
+        t.check(len(rep) == 1 and rep[0].get("outside") == 1, f"y's report {rep}")
+
+        then = json.dumps([send, waiter("Noted too.")])
+        f.x.send("prompt", sid=sid, text=json.dumps([send, waiter(then)]))
+        kid = named(2)
+        r = f.x.call("background", sid=sid)
+        t.check(r.get("ok") == 1, f"background {r}")
+        te = ended(sid, 2)
+        t.check([r["status"] for r in te] == ["ok", "background"], f"as the user says: {te}")
+        t.check("outside" not in asked(kid), f"nor is its subagent held to it: {asked(kid)}")
+        tell(kid)
+        kid = named(3)
+        release()
+        te = ended(sid, 3)
+        t.check(refused(te[0]) and te[1]["status"] == "ok", f"by its notice: {te}")
+        t.check(asked(kid).get("outside") == 1, f"and its subagent is: {asked(kid)}")
     finally:
         f.quit()
 

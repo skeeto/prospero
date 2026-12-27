@@ -528,6 +528,7 @@ struct TaskRun {
     Str wtline;  // what it left in its worktree, if it had one (wtcheckline)
     Slice<Str> urls;  // the report's URLs the subagent saw (webvouch)
     Spend spend;      // what it and its subagents spent, once reported
+    b32 outside;      // its report may pass on a stranger's text
 };
 
 // A session parked while idle (park): what its log does not hold, for
@@ -1356,6 +1357,7 @@ struct Session {
     i32          websearches;  // a tree's root's: the tree's searches
     Slice<Str>   callurls;   // a task call's report's URLs its subagent saw
     Spend        callspend;  // and what it spent, for its tool.end
+    b32          calloutside;  // whether its report may have a stranger's text
     // Cost (price.cpp)
     Owed         owed;       // the last request's usage, not yet logged
     Spend        spent;      // its own requests'
@@ -2237,6 +2239,9 @@ static void adduser(Session *s, Arena scratch, Str text, Str via,
     if (sc.ok) {
         putstrkey(&w.json, "skill", sc.name);
         putstrkey(&w.json, "args", sc.args);
+    }
+    if (via=="task" && s->outside) {
+        putintkey(&w.json, "outside", 1);  // its parent read a stranger's text
     }
     if (images.len) {
         putimages(&w.json, images);
@@ -5272,6 +5277,10 @@ static void toolend(Session *s, Arena scratch, Str status, Str text,
     }
     puturls(&w.json, s->callurls);  // a task's report's (webvouch)
     putspend(&w.json, &s->callspend);
+    if (s->calloutside) {
+        putintkey(&w.json, "outside", 1);
+        s->outside = 1;
+    }
     if (s->owed.purpose == REQ_SEARCH) {
         takeowed(s, &w.json, 0);  // an Anthropic search's (webend)
     }
@@ -5310,6 +5319,7 @@ static void toolend(Session *s, Arena scratch, Str status, Str text,
     s->msgowed   = 0;
     s->callurls  = {};
     s->callspend = {};
+    s->calloutside = 0;
     b32 done = status=="ok" || status=="background";
     s->progressed |= done;
     // A command that ran was started this call (startcmd), its writes
@@ -30089,6 +30099,9 @@ static void logtaskreport(Session *c, Arena scratch, Str why, Str err)
     putstrkey(&w.json, "spent", spent);
     Spend sp = spendall(c);
     putspend(&w.json, &sp);
+    if (c->outside) {
+        putintkey(&w.json, "outside", 1);
+    }
     ssend(c, &w);
 }
 
@@ -30192,7 +30205,7 @@ static void taskreport(Session *c, Arena scratch, Str why, Str err, Str wtline)
     t->urls = webvouch(c, &p->perm, scratch, text);  // for the parent's webseen
     t->took = os_ticks(p->e->os) - t->start;
     t->done = 1;
-    p->outside |= c->outside;
+    t->outside = c->outside;
     heardfrom(p, c->sid);  // as good as heard: taskflush ends its call
     arm(p, T_TASK, 0);
     live(p);  // one fewer at work
@@ -30246,6 +30259,7 @@ static void taskflush(Session *s, Arena scratch)
         s->callstart = t->start;
         s->callurls  = t->urls;
         s->callspend = t->spend;
+        s->calloutside = t->outside;
         if (t->child.len && !t->host.len && t->status!="background") {
             heardfrom(s, t->child);
         }
@@ -32572,6 +32586,7 @@ static Session *loadsession(Engine *e, Arena scratch, Str sid, Str model,
             addmsg(s, m);
             if (r.ev == EV_USER) {
                 userinput(s);
+                s->outside = jsonflag(jsonget(j, "outside"), 0);  // a task's
                 Slice<Str> urls = geturls(&t, jsonget(j, "urls"));
                 webnoteuser(s, t, jsonstr(jsonget(j, "via")), m.text, urls);
             } else if (jsonstr(jsonget(j, "kind"))=="todo" &&
@@ -32646,6 +32661,7 @@ static Session *loadsession(Engine *e, Arena scratch, Str sid, Str model,
                 s->desk.shot = sh.ok ? sh : s->desk.shot;
             }
             addmsg(s, m);
+            s->outside |= jsonflag(jsonget(j, "outside"), 0);
             {
                 Slice<Str> urls = geturls(&t, jsonget(j, "urls"));
                 webnotetool(s, t, callname(s, m.callid), jsonstr(jsonget(j, "status")),

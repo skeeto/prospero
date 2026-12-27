@@ -32132,9 +32132,10 @@ def plugin_tell_stop(t):
 def plugin_tell_outside(t):
     """Text from outside can't have the agent set other sessions to work, or
     leave them memories: from when it has read such until its user's next
-    input, it may message none but its subagents, and save no memory. A
-    subagent that it starts meanwhile is held to the same, and so is the
-    agent once Prospero restarted."""
+    input, it may message none but its subagents, and save no memory. The
+    same holds for a subagent that it starts meanwhile, on another host
+    too, and for one that a subagent reports to that read such, all of
+    them also once Prospero restarted."""
     plugin(t, "x", "testserve")
     save = fake_provider.memsave("build", "How to build", "project", "Run it first.\n")
 
@@ -32164,6 +32165,23 @@ def plugin_tell_outside(t):
         t.check(got == [False, False, True], f"refused, both: {got}")
         kid = [e["sid"] for e in h.all("session") if e.get("parent") == sid][0]
         t.check(went(kid, 1) == [False], "its subagent's too")
+
+        far = h.call("new", cwd=t.work, model=t.model, endpoint="fake",
+                     task=fartask(outside=1, prompt=plugcalls(send(other))))["sid"]
+        rep = farreport(h, far)
+        t.check(went(far, 1) == [False] and rep.get("outside") == 1,
+                f"one of another host's, whose report says so: {rep}")
+
+        up   = msgnew(t, h)
+        wait = plugcalls(("shell", {"command": "while [ ! -e go.flag ]; do sleep 0.1; done"}))
+        h.send("prompt", sid=up, text=plugcalls(("task", {"description": "Wait", "prompt": wait}),
+                                                send(other)))
+        one = h.wait(lambda e: e.get("ev") == "session" and e.get("parent") == up)["sid"]
+        h.wait(lambda e: e.get("ev") == "tool.start" and e.get("sid") == one)
+        t.check(servetell(t, h, ctl, 4, one, "hello") == 0, "a subagent told")
+        t.put("go.flag", "")
+        got = went(up, 1)
+        t.check(got == [True, False], f"the one that it reports to: {got}")
     finally:
         rc = h.close()
     t.check(rc == 0, f"headless exit {rc}")
@@ -32171,15 +32189,24 @@ def plugin_tell_outside(t):
     h = t.headless()
     try:
         ctl = msgnew(t, h)
+        for i, s in enumerate((kid, up)):  # by one that may
+            h.send("prompt", sid=ctl, text=plugcalls(
+                ("send_message", {"to": s, "text": plugcalls(send(other))})))
+            turnend(h, ctl, i+1)
+            t.check(went(s, 2) == [False], f"asked by another: {s}")
         t.check(servetell(t, h, ctl, 1, sid, plugcalls(send(kid), send(other))) == 0, "told more")
         got = went(sid, 3)
         t.check(got == [True, False], f"its subagent alone: {got}")
-        turnend(h, sid, 4)
-        t.check(h.all("turn", sid)[-1].get("via") == "task", "which reports again")
+        # Which reports again: in that turn, or it starts the next
+        rep = h.wait(lambda e: e.get("ev") == "notice" and e.get("sid") == sid and
+                     e.get("kind") == "task" and e.get("child") == kid)
+        h.wait(lambda e: e.get("ev") == "turn.end" and e.get("sid") == sid and
+               e["seq"] > rep["seq"])
         t.check(len([e for e in logged(t, other) if e["ev"] == "turn"]) == 1, "none set to work")
         t.check(h.call("open", sid=sid).get("ok") == 1, "opened")
+        n = h.all("turn", sid)[-1]["n"] + 1
         h.send("prompt", sid=sid, text=plugcalls(send(other), save))
-        got = went(sid, 5)
+        got = went(sid, n)
         t.check(got == [True, True], f"as the user says: {got}")
         turnend(h, other, 2)
         t.check(h.all("turn", other)[-1].get("via") == "message", "set to work")

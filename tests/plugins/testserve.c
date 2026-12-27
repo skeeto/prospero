@@ -18,8 +18,9 @@
 // and without the file, it returns 3600000. Each call logs its number in
 // its instance, and what it does, "service 1: return 0", and what an
 // import returned, "service 1: tell -> 0". Its other tools are tv_fail,
-// which fails, and tv_wait {ms}, which waits, and it judges and takes
-// records, logging each.
+// which fails, and tv_wait {ms}, which waits, and it judges calls, logging
+// each, and takes records, logging the first: all of them would be more
+// than a log takes in a busy second, which the lines above may then miss.
 //
 // With setting.mode servicefail, its service's instance declines in
 // prospero_init, and with servicetrap, it traps there. With recordtell,
@@ -36,6 +37,7 @@ static u8  rolebuf[16];
 static Str role;
 static i64 calls;       // of the service, in its instance
 static b32 recordtell;
+static b32 took;        // a record
 
 static void note(Arena scratch, Str head, Str tail)
 {
@@ -208,7 +210,10 @@ int prospero_on_tool_call(int len)
 int prospero_on_record(int len)
 {
     (void)len;
-    logstr(PROSPERO_INFO, S("testserve: took a record"));
+    if (!took) {
+        took = 1;
+        logstr(PROSPERO_INFO, S("testserve: took a record"));
+    }
     if (recordtell) {
         Arena a   = newarena();
         u8   *buf = allocbytes(&a, 1<<12);
