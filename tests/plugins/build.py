@@ -129,7 +129,7 @@ def buildmoon(src, out):
                            f"/prospero/tests/plugins/{src.name}/{path.split('/')[-1]}")
     out.with_name(out.name + ".map").write_text(json.dumps(m, separators=(",", ":")))
 
-for name in ["testplug", "testtool", "testagent"]:
+for name in ["testplug", "testtool", "testagent", "testserve"]:
     build(here / f"{name}.c", here / f"{name}.wasm")
     build(here / f"{name}.c", here / f"{name}64.wasm", target="wasm64")
 build(here / "testskill.c", here / "testskill.wasm")
@@ -153,6 +153,7 @@ for name, opt, dwarf in [("ways", "-O0", 4), ("wayso", "-O2", 5)]:
     builddebug(here / "ways.c", here / f"{name}.wasm", opt, f"-gdwarf-{dwarf}")
 for name, opt, dwarf in [("visits", "-O0", 4), ("visitsog", "-Og", 5), ("visitso", "-O2", 5)]:
     builddebug(here / "visits.c", here / f"{name}.wasm", opt, f"-gdwarf-{dwarf}")
+builddebug(here / "serves.c", here / "serves.wasm", "-O0", "-gdwarf-4")
 for name in ["returns", "zeroed"]:
     builddebug(here / f"{name}.c", here / f"{name}o.wasm", "-O2", "-gdwarf-5")
 build(here / "imports.c", here / "imports.wasm", "-Wl,--export=imports")

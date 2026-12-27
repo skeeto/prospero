@@ -14,6 +14,12 @@ static u8 db_stops[] = {
 static u8 db_stops64[] = {
     #embed "../../tests/plugins/stops64.wasm"
 };
+static u8 db_serves[] = {
+    #embed "../../tests/plugins/serves.wasm"
+};
+static u8 db_servesource[] = {
+    #embed "../../tests/plugins/serves.c"
+};
 static u8 db_source[] = {
     #embed "../../tests/plugins/stops.c"
 };
@@ -49,10 +55,10 @@ static Str dbline(i32 line)
 }
 
 // The line with a name, or 0.
-static i32 dbnumber(Str name)
+static i32 dbnumber(Str name, Str source = {db_source, countof(db_source)})
 {
     i32 n = 1;
-    for (Str rest = {db_source, countof(db_source)}; rest.len; n++) {
+    for (Str rest = source; rest.len; n++) {
         Cut c = cut(rest, '\n');
         if (dbmark(c.head) == name) {
             return n;
@@ -72,6 +78,7 @@ struct DbRig {
     PlugFs     fs;
     PlugNet    net;
     b32        far;   // no answer comes from the network
+    Str        lock;  // its service's, null for none called
     PtSeen     seen;
     Str        source;  // of the plugin, where its tests name lines, and
     Str        file;    // its path (dwarfvars_test.cpp)
@@ -87,6 +94,7 @@ static PlugConf dbconf(DbRig *r, Str mode)
     c.config      = concat(r->a, concat(r->a, "{\"mode\":\"", mode), "\"}");
     c.datadir     = ptpath(r->a, "/p/x");
     c.logpath     = "/p/x.log";
+    c.lockpath    = r->lock;
     c.fuel        = 10000000;
     c.timeout     = 10*PLUG_TICKS;
     c.tooltimeout = 60*PLUG_TICKS;
@@ -2992,6 +3000,68 @@ static void testdebugfinds(Test *t, Arena *a)
     }
 }
 
+// The service of tests/plugins/serves.c stops as any call does, which
+// holds up the others, and says which it is; it may go on for longer than
+// its time, until debugging ends; and of the calls that wait, Pause takes
+// it last.
+static void testdebugservice(Test *t, Arena *a)
+{
+    Str    src = {db_servesource, countof(db_servesource)};
+    DbRig *r   = dbrig(a, {db_serves, countof(db_serves)});
+    r->lock = "/p/x.lock";
+    DbgBreak b = {};
+    b.id     = 1;
+    b.source = "/prospero/tests/plugins/serves.c";
+    b.line   = dbnumber("service", src);
+    dbgkeep(r->os, &r->d, push(a, Slice<DbgBreak>{}, b), r->x);
+    Str at[4] = {};
+    Str marks[] = {"service", "rest", "wait", "served"};
+    for (i32 i = 0; i < countof(at); i++) {
+        at[i] = concat(a, "serves.c:", istr(a, dbnumber(marks[i], src)));
+    }
+
+    dbload(r);
+    expect(t, "debug.serve.stop", dbrun(r), concat(a, "breakpoint ", at[0]));
+    Engine *e = dbengine(a, r->os);
+    e->plugins      = r->p;
+    e->debug->plugs = &r->d;
+    Json *j = jsonget(jsonget(dbask(e, a, "{\"op\":\"state\"}"), "plugins")->child, "stop");
+    expect(t, "debug.serve.call", jsonstr(jsonget(j, "call")), "prospero_service");
+    expect(t, "debug.serve.sid", istr(a, jsonget(j, "sid")->type==JSON_STRING), "0");
+    dbtool(r, "rest");
+    dbrun(r);
+    expect(t, "debug.serve.held", istr(a, r->p->slots[1].phase), istr(a, PH_NONE));
+    dbgo(r, GO_OVER);
+    expect(t, "debug.serve.step", dbrun(r), concat(a, "step ", at[1]));
+    dbunbreak(r);
+    dbgo(r, GO_ON);
+    dbrun(r);
+    PlugSlot *s = &r->p->slots[PLUG_SERVICE];
+    expect(t, "debug.serve.waits", concat(a, istr(a, s->phase==PH_SERVICE),
+                                          istr(a, r->p->slots[1].phase==PH_JOB)), "11");
+
+    // Of two that wait, it takes the tool's
+    plugstop(r->p);
+    expect(t, "debug.serve.pause.tool", dbstop(r), concat(a, "pause ", at[2]));
+    dbgo(r, GO_ON);
+    plugforget(r->p, "s1", 1);
+    dbrun(r);
+    plugstop(r->p);
+    expect(t, "debug.serve.pause", dbstop(r), concat(a, "pause ", at[1]));
+    dbgo(r, GO_ON);
+
+    // A day later it ends well; and the next has its time once debugging
+    // is over
+    r->os->now += 24*3600*PLUG_TICKS;
+    dbrun(r);
+    expect(t, "debug.serve.late", concat(a, istr(a, r->p->svcalls), istr(a, r->p->svfailed)), "10");
+    r->os->now += PLUG_TICKS;
+    dbrun(r);
+    dboff(r);
+    expect(t, "debug.serve.off", istr(a, s->deadline - r->os->now), istr(a, 60*PLUG_TICKS));
+    plugfree(r->p);
+}
+
 // The state of a plugin whose stop has names of any length.
 static void testdebugstate(Test *t, Arena *a, Str wasm)
 {
@@ -3339,6 +3409,7 @@ static void test_debug(Test *t)
     a = perm;
     testdebugfinds(t, &a);
     a = perm;
+    testdebugservice(t, &a);
     testdebugstate(t, &a, mods[0]);
     a = perm;
     testdebugkept(t, &a);

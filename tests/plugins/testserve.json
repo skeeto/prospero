@@ -1,0 +1,26 @@
+{
+  "name": "testserve",
+  "version": "1",
+  "description": "A plugin for Prospero's tests, with work of its own.",
+  "settings": {
+    "mode": {
+      "type": "enum",
+      "choices": ["", "servicefail", "servicetrap"],
+      "default": "",
+      "description": "servicefail: its service declines in prospero_init; servicetrap: it traps there."
+    }
+  },
+  "tools": [
+    {"name": "tv_do", "readonly": true,
+     "description": "Has its service do what text says.",
+     "parameters": {"type": "object",
+                    "properties": {"text": {"type": "string"}},
+                    "required": ["text"]}},
+    {"name": "tv_wait", "readonly": true,
+     "description": "Waits ms milliseconds.",
+     "parameters": {"type": "object",
+                    "properties": {"ms": {"type": "integer"}}}},
+    {"name": "tv_fail", "readonly": true,
+     "description": "Fails, saying so."}
+  ]
+}

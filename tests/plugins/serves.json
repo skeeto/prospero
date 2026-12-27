@@ -1,0 +1,6 @@
+{
+  "name": "serves",
+  "version": "1",
+  "description": "A plugin for the tests of Prospero's debugger, with a service.",
+  "tools": [{"name": "rest", "readonly": true, "description": "Waits 100 ms."}]
+}

@@ -1,21 +1,21 @@
 // prospero.h: the Prospero plugin ABI, for plugins compiled to Wasm
 //
 // DRAFT: any of it may change. Prospero implements a first part: tool
-// call policies, observers, search kinds, tools and skills. It loads a
-// [plugin NAME] of the user's own prospero.ini (path, setting.KEY,
-// enabled, fuel, timeout, tool_timeout, memory, read, write, hosts: see
-// its docs/configuration.md, "Plugins") and calls _initialize,
-// prospero_init, prospero_on_tool_call, prospero_on_record,
-// prospero_tool, prospero_skill, prospero_search_encode,
-// prospero_search_decode and prospero_fini, with the imports input,
-// body, reply, reply_body, display, log, json_text, json_raw, time,
-// random, sleep, the files' (fs_*), HTTP's (http_*), the agent's
-// (agent_*), notify, job_read, compact, and WASI preview 1's (below). A
-// module importing anything else doesn't load, its problem naming the
-// import; the other handlers are not called yet, with a log line saying
-// so. The manifest's settings are read, for Settings and for init's
-// config, its tools and skills, which the agent is offered, and its
-// searches, which [web] search may name. The rest is still a design.
+// call policies, observers, search kinds, tools, skills, and work of a
+// plugin's own. It loads a [plugin NAME] of the user's own prospero.ini
+// (path, setting.KEY, enabled, fuel, timeout, tool_timeout, memory,
+// read, write, hosts: see its docs/configuration.md, "Plugins") and
+// calls _initialize, prospero_init, prospero_on_tool_call,
+// prospero_on_record, prospero_tool, prospero_skill, prospero_service,
+// prospero_search_encode, prospero_search_decode and prospero_fini, with
+// the imports input, body, reply, reply_body, display, log, json_text,
+// json_raw, time, random, sleep, the files' (fs_*), HTTP's (http_*), the
+// agent's (agent_*), notify, job_read, compact, and WASI preview 1's
+// (below). A module importing anything else doesn't load, its problem
+// naming the import; the other handlers are not called yet, with a log
+// line saying so. The manifest's settings are read, for Settings and for
+// init's config, its tools and skills, which the agent is offered, and
+// its searches, which [web] search may name. The rest is still a design.
 //
 // Installing one: put NAME.wasm in the plugins folder beside
 // prospero.ini (or drop it on Prospero's Settings), set it up from its
@@ -98,16 +98,18 @@
 //
 // Instances. Prospero runs a plugin as instances of its module, each
 // with its own memory, and makes one call at a time in each. The main
-// instance takes every call but prospero_tool and prospero_skill, in the
-// order they come. A tool call, or a skill's, takes a worker instance of
-// its own, so that a long one holds up nothing else: up to 4 at once (1
-// in a 32-bit engine), made when needed and kept for the next call, one
-// idle for a minute let go (prospero_fini first). It waits for a free
-// worker, and the wait counts against its time. Every instance is
-// initialized alike (prospero_init says which it is); a worker that
-// fails, or whose init declines, fails its call alone, and the next call
-// gets a new one. They share no memory: state they share belongs in
-// files.
+// instance takes every call but those of prospero_tool, prospero_skill
+// and prospero_service, in the order they come. A tool call, or a
+// skill's, takes a worker instance of its own, so that a long one holds
+// up nothing else: up to 4 at once (1 in a 32-bit engine), made when
+// needed and kept for the next call, one idle for a minute let go
+// (prospero_fini first). It waits for a free worker, and the wait counts
+// against its time. prospero_service, which may wait nearly always, has
+// an instance to itself, kept for as long as its calls go well. Every
+// instance is initialized alike (prospero_init says which it is); a
+// worker that fails, or whose init declines, fails its call alone, and
+// the next call gets a new one. They share no memory: state they share
+// belongs in files.
 //
 // Waiting. Some imports wait for work done outside: files, HTTP, sleep,
 // and the agent's, which may wait for the user too.
@@ -129,17 +131,18 @@
 // too. The user sets the budget in millions ([plugin] fuel, 10 by
 // default); a recent desktop runs about a billion units a second, and
 // the Plugins pane shows what the plugin's calls spend on average. Every
-// call but prospero_fini also has a deadline, the user's [plugin]
-// timeout (10 s by default; initializing gets ten times as long; a tool
-// call, or a skill's, gets tool_timeout, 2 minutes by default, its clock
-// stopped while the user is asked about a request for the agent), at
-// which it is cancelled (see Waiting). A call that judges a tool call
-// counts as PROSPERO_ASK from its deadline on, whatever it returns after.
-// A call that traps, runs out of fuel, or exits (WASI proc_exit) fails,
-// and so does its instance, whose memory may be left inconsistent: the
-// next call gets a new instance, initialized again. The plugin's log
-// says why, with a backtrace unless it exited. The backtrace names source
-// lines if the module has line info (README.md, "Source lines").
+// call but prospero_fini also has a deadline, at which it is cancelled
+// (see Waiting): the user's [plugin] timeout (10 s by default, and ten
+// times as long to initialize), or for a tool's call, a skill's, and
+// prospero_service, tool_timeout (2 minutes by default, its clock
+// stopped while the user is asked about a request for the agent). A call
+// that judges a tool call counts as PROSPERO_ASK from its deadline on,
+// whatever it returns after. A call that traps, runs out of fuel, or
+// exits (WASI proc_exit) fails, and so does its instance, whose memory
+// may be left inconsistent: the next call gets a new instance,
+// initialized again. The plugin's log says why, with a backtrace unless
+// it exited. The backtrace names source lines if the module has line info
+// (README.md, "Source lines").
 //
 // Capabilities. The imports a module uses are what it asks to do, and
 // Prospero shows them on the plugin's page and in the Plugins pane. The
@@ -675,10 +678,11 @@ int prospero_agent_http_open(void *req, int reqlen, void *body,
 // A record's call (prospero_on_record) may leave the agent of the
 // record's session, or of any other, a notice, may read any session's
 // background jobs' output, as job_output reads it, and may ask for any
-// session's compaction. A tool's call may read its own session's jobs'
-// output, and ask for its own session's compaction. Other calls get
-// PROSPERO_EBADCALL. A session is named by its id, the "sid" of its
-// records.
+// session's compaction. A service's (prospero_service) may leave any
+// session's agent a notice. A tool's call may read its own session's
+// jobs' output, and ask for its own session's compaction. Other calls
+// get PROSPERO_EBADCALL. A session is named by its id, the "sid" of its
+// records, and of a tool's input.
 
 // Flags for prospero_notify and prospero_compact.
 enum {
@@ -791,23 +795,26 @@ int prospero_compact(char *sid, int sidlen, void *text, int len, int flags);
 // Called once in each instance, before any other handler. Input:
 //
 //     {"abi": 1, "prospero": "0.9.3", "plugin": "nogrep",
-//      "role": "main" or "worker", "os": "linux", "data": "/path",
-//      "config": {"name": "value"}, "secrets": ["token"]}
+//      "role": "main", "worker" or "service", "os": "linux",
+//      "data": "/path", "config": {"name": "value"},
+//      "secrets": ["token"]}
 //
 // where data is the plugin's own directory (in Prospero's state
 // directory, made for it), config its settings from Prospero's
 // configuration, [plugin NAME]'s setting.KEY = VALUE as "KEY": "VALUE"
 // (so setting.root gives /config/root), but for secrets, and secrets
 // the names of its secret settings that are set. Returns 0, or anything
-// else to disable the plugin (a worker's, to fail its call), with the
-// reply saying why. It may wait.
+// else to disable the plugin (a worker's or the service's, to fail its
+// call), with the reply saying why. It may wait.
 PROSPERO_EXPORT_(prospero_init)
 int prospero_init(int len);
 
 // Called before an instance is let go: when Prospero exits, or unloads
-// or replaces the plugin. Not called after a failure. It may not wait
-// (imports that would return PROSPERO_EBADCALL), so a plugin keeps its
-// files up to date as it goes rather than saving at the end.
+// or replaces the plugin, when a worker has been idle, or when
+// prospero_service returned an error. Not called after any other
+// failure. It may not wait (imports that would return
+// PROSPERO_EBADCALL), so a plugin keeps its files up to date as it goes
+// rather than saving at the end.
 PROSPERO_EXPORT_(prospero_fini)
 void prospero_fini(void);
 
@@ -899,6 +906,52 @@ int prospero_tool(int len);
 // (agent_*). Plan mode runs it, so it should change nothing.
 PROSPERO_EXPORT_(prospero_skill)
 int prospero_skill(int len);
+
+
+// Handlers: the plugin's own work
+
+// Called by Prospero itself, for work that no session asked for: waiting
+// for mail, a message or a build's end, or looking for news now and
+// then. The first call comes once the plugin is on and its main instance
+// ready, and the next each time it returns, in an instance of its own
+// (init's role is "service"), so that it holds up no other call. Its
+// input is {}.
+//
+// Returns how many milliseconds to pause before the next call, 0 for
+// none, or an error, below 0, such as one that an import gave: the call
+// failed, the reply, if set, saying why. The pause after a failure is a
+// second, and twice the last as calls go on failing, up to 5 minutes; a
+// call that ran for a minute before it failed starts that over. Two calls
+// begin at least a second apart. When a call of one of the plugin's own
+// tools ends well, a pause that isn't a failure's ends too, or there is
+// none after the call running then: so what a tool writes to a file is
+// seen soon.
+//
+// Its time limit is [plugin] tool_timeout, and reaching it is no
+// failure, as waiting is what it is for: the import it waits in returns
+// PROSPERO_ECANCELED (see Waiting), it returns, any error then counting
+// as 0, and is called again. So a stream is opened anew every 2 minutes
+// by default, and a connection that died unnoticed lasts no longer. Ask
+// then for what came since the last message handled, and write down
+// which that is after each one, not at the end, as a cancelled call can
+// write no files. A message may then be told twice, but none is lost. A
+// call is cancelled as well when the plugin is reloaded or turned off,
+// or Prospero quits, and then not called again.
+//
+// The instance stays from call to call, its memory with it, until a call
+// fails: what must outlast that belongs in a file. It may wait, may use
+// files and HTTP, and may leave any session's agent a notice
+// (prospero_notify), but the agent's imports (agent_*), job_read and
+// compact return PROSPERO_EBADCALL. A call may spend 60 times [plugin]
+// fuel in all, and send 100 requests, past which prospero_http_open
+// returns PROSPERO_ELIMIT.
+//
+// Where several Prosperos share a state directory, and with it the
+// plugin's own, one of them calls it, and another once that one ends.
+// "prospero run" never does. A delivered plugin's is called on each
+// machine that has the plugin.
+PROSPERO_EXPORT_(prospero_service)
+int prospero_service(int len);
 
 // Endpoint and search kinds are codecs: the plugin translates requests
 // and responses, while Prospero makes the requests, as it does for its

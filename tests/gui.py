@@ -2582,11 +2582,12 @@ def main():
         gitrepo(work)
         before = config(curl, model)
     elif args.mode == "plugins":
-        # Six plugins (tests/plugins): asker asks about every call, bad
+        # Seven plugins (tests/plugins): asker asks about every call, bad
         # imports what Prospero doesn't provide (an older WASI's fd_write),
         # so it fails to load, brave offers the search kind [web] search
         # names, tools offers the agent tools, agent tools that act for the
-        # agent, and skills skills that bring tools
+        # agent, serve does work of its own, once an hour, and skills skills
+        # that bring tools
         plugdir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "plugins")
         extra = "\n[web]\nsearch = brave\n"
         for name, module, settings in (("asker", "testplug", "setting.mode = ask\n"),
@@ -2594,6 +2595,7 @@ def main():
                                        ("brave", "brave", ""),
                                        ("tools", "testtool", "hosts = example.com\n"),
                                        ("agent", "testagent", ""),
+                                       ("serve", "testserve", ""),
                                        ("skills", "testskill", "")):
             with open(os.path.join(plugdir, f"{module}.wasm"), "rb") as f:
                 path = host.path(f"{name}.wasm")

@@ -1147,6 +1147,15 @@ struct PlugRow {
     Slice<Str> pskills;   // the skills whose texts it gives, and counts
     i64        skilled;
     i64        skillfailed;
+    Str        service;   // its service: running, pausing, elsewhere (in
+                          //   another Prospero) or off, null without one
+    Str        svwait;    //   what its call waits for, as waiting
+    Str        svwhy;     //   why the latest calls failed, and how many
+    i64        svfails;   //   in a row
+    i64        svnext;    //   when it is called again, epoch ms
+    i64        svcalls;   //   calls ended and failed, and notices left
+    i64        svfailed;
+    i64        svtold;
     i64        running;   //   running now, waiting for a worker, workers
     i64        queued;
     i64        workers;
@@ -8513,6 +8522,15 @@ static void onplugins(Gui *g, Json *j, b32 ok, Str err)
         }
         r.skilled     = jsonint(jsonget(sk, "calls"), 0);
         r.skillfailed = jsonint(jsonget(sk, "failed"), 0);
+        Json *sv      = jsonget(k, "service");
+        r.service     = clone(m, jsonstr(jsonget(sv, "state")));
+        r.svwait      = clone(m, jsonstr(jsonget(sv, "waiting")));
+        r.svwhy       = clone(m, jsonstr(jsonget(sv, "why")));
+        r.svfails     = jsonint(jsonget(sv, "fails"), 0);
+        r.svnext      = os_time(g->os) + jsonint(jsonget(sv, "left"), 0);
+        r.svcalls     = jsonint(jsonget(sv, "calls"), 0);
+        r.svfailed    = jsonint(jsonget(sv, "failed"), 0);
+        r.svtold      = jsonint(jsonget(sv, "notices"), 0);
         for (Json *x = jsonget(k, "hosts")->child; x; x = x->next) {
             r.hosts = push(m, r.hosts, clone(m, jsonstr(x)));
         }
@@ -26600,15 +26618,16 @@ static DriveOp termops[] = {
 // lines, what it uses and its records, with a button to show its own
 // folder (not clicked), one that failed to load, with its problem, one
 // that offers the web search kind [web] search names, one that offers
-// tools, and one whose tools act for the agent; the failed one's
-// Settings page says why too, and the search and tool ones' pages say
-// what they offer; and the working one asks about a call, the ask card
-// answered, and about a call of the tools one's, which then runs, and
-// of the agent one's, whose write outside then asks as it runs, the
-// path's ask card answered; and one that offers skills, one of them
-// invoked as /NAME, which brings its tool (tests/gui.py's [plugin
-// asker], [plugin bad], [plugin brave], [plugin tools], [plugin agent]
-// and [plugin skills])
+// tools, one whose tools act for the agent, and one that works by
+// itself, with when it does next; the failed one's Settings page says
+// why too, and the search and tool ones' pages say what they offer; and
+// the working one asks about a call, the ask card answered, and about a
+// call of the tools one's, which then runs, and of the agent one's,
+// whose write outside then asks as it runs, the path's ask card
+// answered; and one that offers skills, one of them invoked as /NAME,
+// which brings its tool (tests/gui.py's [plugin asker], [plugin bad],
+// [plugin brave], [plugin tools], [plugin agent], [plugin serve] and
+// [plugin skills])
 static DriveOp pluginsops[] = {
     {OP_WAIT, W_ENGINE, 0, 0, 10000, ""},
     {OP_WAIT, W_CONFIG, 0, 0, 10000, ""},
@@ -26625,6 +26644,9 @@ static DriveOp pluginsops[] = {
                                       "tt_fail, tt_trap, tt_display) \xc2\xb7 0 calls, 0 failed"},
     {OP_WAIT, W_PLUGIN, 0, 0, 10000, "agent|on|"},
     {OP_WAIT, W_PLUGTEXT, 0, 0, 5000, "agent|Uses the agent's files and the web, as the agent"},
+    {OP_WAIT, W_PLUGIN, 0, 0, 10000, "serve|on|service 1: nothing"},
+    {OP_WAIT, W_PLUGTEXT, 0, 0, 5000, "serve|Works by itself: called again in 59 min "},
+    {OP_WAIT, W_PLUGTEXT, 0, 0, 5000, "serve| \xc2\xb7 1 call, 0 failed"},
     {OP_WAIT, W_PLUGIN, 0, 0, 10000, "skills|on|"},
     {OP_WAIT, W_PLUGTEXT, 0, 0, 5000, "skills|Offers skills (ts-guide, ts-more, ts-mine, "
                                       "ts-plain) \xc2\xb7 0 loads, 0 failed"},
@@ -26633,6 +26655,12 @@ static DriveOp pluginsops[] = {
     {OP_WAIT, W_NAMED, 0, 0, 5000, "plugin uses asker"},
     {OP_WAIT, W_NAMED, 0, 0, 5000, "plugin data asker"},
     {OP_SHOT, 0, 0, 0, 300, "plugins-pane"},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "plugin serve"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_PLUGSEL, 0, 0, 0, "serve"},
+    {OP_WAIT, W_NAMED, 0, 0, 5000, "plugin service serve"},
+    {OP_SHOT, 0, 0, 0, 300, "plugins-service"},
     {OP_MOVE, T_NAMED, 0, 0, 100, "plugin bad"},
     {OP_DOWN, 0, 0, 0, 60, ""},
     {OP_UP, 0, 0, 0, 500, ""},
@@ -26669,6 +26697,14 @@ static DriveOp pluginsops[] = {
     {OP_WAIT, W_PLUGTEXT, 0, 0, 5000, "tools|Roles whose tools leave them out: explore. Add"},
     {OP_WAIT, W_PLUGTEXT, 0, 0, 5000, "tools|It may reach example.com"},
     {OP_SHOT, 0, 0, 0, 300, "plugins-tools"},
+    // The one with a service's page says that it works by itself
+    {OP_SHOWPAGE, 0, 0, 0, 300, "plugin serve"},
+    {OP_MOVE, T_PAGEITEM, 0, 0, 100, "plugin serve"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_PAGE, 0, 0, 0, "plugin serve"},
+    {OP_WAIT, W_PLUGTEXT, 0, 0, 5000, "serve|It works by itself in the background"},
+    {OP_SHOT, 0, 0, 0, 300, "plugins-serves"},
     // The skill one's says which it offers, and the tools they bring
     {OP_SHOWPAGE, 0, 0, 0, 300, "plugin skills"},
     {OP_MOVE, T_PAGEITEM, 0, 0, 100, "plugin skills"},
@@ -31992,11 +32028,13 @@ static b32 drivewaitdone(Gui *g)
         for (iz i = 0; i < g->plugs.rows.len; i++) {
             PlugRow *r = &g->plugs.rows[i];
             if (r->name==name.head && (find(plugwhat(g, &g->frame, r), name.tail)>=0 ||
-                                       find(plugusesline(&g->frame, r), name.tail)>=0)) {
+                                       find(plugusesline(&g->frame, r), name.tail)>=0 ||
+                                       find(plugserving(g, &g->frame, r), name.tail)>=0)) {
                 return 1;
             }
         }
         return find(plugoffers(g, &g->frame, name.head), name.tail)>=0 ||
+               find(plugserviceline(g, name.head), name.tail)>=0 ||
                find(plugtoolsline(g, &g->frame, name.head), name.tail)>=0 ||
                find(plugskillsline(g, &g->frame, name.head), name.tail)>=0 ||
                find(plugrolesline(g, &g->frame, name.head), name.tail)>=0 ||
@@ -37421,7 +37459,8 @@ static b32 startinproc(Gui *g, Arena scratch)
     }
     g->engine = newengine(os, &g->perm, cfg, g->statedir, g->inbox, g->skillsdirs);
     if (g->engine) {
-        g->engine->gui = 1;  // a desktop session's login ran its profile
+        g->engine->gui   = 1;  // a desktop session's login ran its profile
+        g->engine->stays = 1;
     }
     if (!g->engine || !enginestart(g->engine)) {
         g->engineerr = "cannot start the engine";

@@ -1393,15 +1393,15 @@ struct CfgPlug {
     Str               skillbad;  // what of its skills is ignored, if any
     Str               problem;   // why its manifest is unread, if so
     Stat              read;      // its file as it was when read
+    b32               judge;     // the handlers it exports: judging calls,
+    b32               observe;   //   taking records, and its own work's
+    b32               service;   //   (a delivered one's isn't known)
 
     // An own one that thin engines get too ([plugin] remote): its
-    // module's hash, size, manifest and whether it judges calls and
-    // takes records, null sha if it can't be read
+    // module's hash, size and manifest, null sha if it can't be read
     Str               sha;
     i64               size;
     Str               manifest;
-    b32               judge;
-    b32               observe;
 };
 
 // Whether a plugin is a [plugin NAME] of the user's own file.
@@ -3155,9 +3155,10 @@ static void cfgplugskills(Arena *a, Json *root, CfgPlug *p)
 }
 
 static void cfgplugparse(Arena *a, Arena scratch, Str text, CfgPlug *p);
+static void cfgplugexports(Os *os, Arena scratch, CfgPlug *p);
 
-// What a module's manifest says of its plugin, into p, and with keep,
-// the manifest's text too.
+// What a module's manifest says of its plugin, and which handlers it
+// exports, into p, and with keep, the manifest's text too.
 static void cfgplugread(Config *c, Arena *a, Arena scratch, CfgPlug *p, b32 keep = 0)
 {
     Arena       t = carve(&scratch, 1<<16);  // the reader's, apart from the text
@@ -3169,6 +3170,7 @@ static void cfgplugread(Config *c, Arena *a, Arena scratch, CfgPlug *p, b32 keep
     }
     p->manifest = keep && m.text.data ? clone(a, m.text) : Str{};
     cfgplugparse(a, scratch, m.text, p);
+    cfgplugexports(c->os, scratch, p);
 }
 
 // What a manifest's text says of its plugin, into p: null for none,
@@ -4422,8 +4424,30 @@ static b32 cfgexports(Str sec, Str name)
     return 0;
 }
 
-// What a thin engine needs of an own plugin's module, into p: its
-// SHA-256 and size, read in pieces, and which handlers it exports.
+// Which handlers a plugin's module exports, into p.
+static void cfgplugexports(Os *os, Arena scratch, CfgPlug *p)
+{
+    // Its sections: an id, a size, the bytes
+    for (i64 at = 8, n = 0; at<p->read.size && n<CFG_SECTIONSMAX; n++) {
+        Arena t    = scratch;
+        Read  rd   = os_readat(os, &t, p->path, at, 6);
+        iz    k    = 1;
+        i64   size = rd.err ? -1 : cfgleb(rd.data, &k);
+        if (size<0 || at+k+size>rd.size) {
+            return;
+        } else if (rd.data[0]==7 && size<=CFG_EXPORTSMAX) {
+            Read sec = os_readat(os, &t, p->path, at+k, (iz)size);
+            p->judge   = !sec.err && cfgexports(sec.data, "prospero_on_tool_call");
+            p->observe = !sec.err && cfgexports(sec.data, "prospero_on_record");
+            p->service = !sec.err && cfgexports(sec.data, "prospero_service");
+            return;
+        }
+        at += k + size;
+    }
+}
+
+// What a thin engine needs of an own plugin's module besides, into p:
+// its SHA-256 and size, read in pieces.
 static void cfgplughash(Os *os, Arena *a, Arena scratch, CfgPlug *p)
 {
     Sha256 h   = sha256init();
@@ -4442,23 +4466,6 @@ static void cfgplughash(Os *os, Arena *a, Arena scratch, CfgPlug *p)
         }
     }
     p->sha = sha256hex(a, h);
-
-    // Its sections, for the exports: an id, a size, the bytes
-    for (i64 at = 8, n = 0; at<p->size && n<CFG_SECTIONSMAX; n++) {
-        Arena t  = scratch;
-        Read  rd = os_readat(os, &t, p->path, at, 6);
-        iz    k  = 1;
-        i64   size = rd.err ? -1 : cfgleb(rd.data, &k);
-        if (size<0 || at+k+size>p->size) {
-            return;
-        } else if (rd.data[0]==7 && size<=CFG_EXPORTSMAX) {
-            Read sec = os_readat(os, &t, p->path, at+k, (iz)size);
-            p->judge   = !sec.err && cfgexports(sec.data, "prospero_on_tool_call");
-            p->observe = !sec.err && cfgexports(sec.data, "prospero_on_record");
-            return;
-        }
-        at += k + size;
-    }
 }
 
 // Whether names has name.
@@ -6277,6 +6284,7 @@ static void putcfg(JsonOut *w, Config *c)
         putstrkey(w, "desc", p->desc);
         putstrkey(w, "version", p->version);
         putstrkey(w, "problem", p->problem);
+        putintkey(w, "service", (i64)p->service);
         putkey(w, "searches");
         putarray(w);
         for (iz j = 0; j < p->searches.len; j++) {

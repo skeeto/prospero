@@ -31632,6 +31632,128 @@ def plugin_finiwait(t):
     t.check("testplug: fini sleep returned -11" in log, f"log: {log!r}")
 
 
+# Plugins' services (src/plugin.cpp's plugservenow): testserve's, which
+# does what the file do in its folder says
+
+def servedo(t, name, text):
+    """Have testserve's service do text from its next call on."""
+    t.host.mkdir(plugdata(t, name))
+    t.host.write(plugdata(t, name, "do"), text)
+
+
+def plugrow(h, name):
+    """A plugin's status, as the command plugins has it."""
+    return {p["name"]: p for p in h.call("plugins").get("plugins", [])}.get(name, {})
+
+
+def plugwait(h, name, pred, timeout=15):
+    """Its status once pred takes it."""
+    end = time.monotonic() + timeout
+    while True:
+        p = plugrow(h, name)
+        if pred(p):
+            return p
+        if time.monotonic() > end:
+            raise Failure(f"timed out waiting for plugin {name}; now {p}")
+        time.sleep(0.05)
+
+
+@scenario(bound=30)
+def plugin_service(t):
+    """prospero_service is called once the plugin is up, with no session
+    open, and again once the time it returned is over, or at once when a
+    tool call of the plugin's ends well, but not when one fails. Its
+    status says what it is doing. An engine quits at once though a call
+    waits, which is no failure."""
+    plugin(t, "x", "testserve")
+    h = t.headless()
+    try:
+        x = plugwait(h, "x", lambda p: p.get("service", {}).get("calls") == 1)
+        v = x["service"]
+        t.check(v.get("state") == "pausing" and v.get("failed") == 0 and
+                3500*1000 < v.get("left", 0) <= 3600*1000, f"pausing for an hour: {v}")
+        t.check(not h.all("session"), "no session yet")
+        t.check("its service is called from now on, again and again" in pluglog(t, "x"),
+                f"logged {pluglog(t, 'x')!r}")
+
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        h.send("prompt", sid=sid, text=plugcalls(("tv_fail", {})))
+        ended(h, sid, 1)
+        t.check(plugrow(h, "x")["service"]["calls"] == 1, "a tool that fails wakes nothing")
+        h.send("prompt", sid=sid, text=plugcalls(("tv_do", {"text": "sleep 600000"})))
+        ended(h, sid, 2)
+        v = plugwait(h, "x", lambda p: p["service"].get("waiting") == "sleep")["service"]
+        t.check(v == {"state": "running", "waiting": "sleep", "calls": 1, "failed": 0,
+                      "fails": 0, "why": "", "notices": 0}, f"its second call sleeps: {v}")
+    finally:
+        began = time.monotonic()
+        rc = h.close()
+        took = time.monotonic() - began
+    t.check(rc == 0, f"headless exit {rc}")
+    t.check(took < 2, f"quit in {took:.1f} s")
+    log = pluglog(t, "x")
+    t.check("service 2: sleep -> -10" in log and "its service failed" not in log,
+            f"cancelled, no failure: {log!r}")
+
+
+@scenario(bound=30)
+def plugin_service_fail(t):
+    """A service that fails is called again after a pause, a longer one
+    each time, and its log says why once; a tool call of the plugin's
+    has it called at once."""
+    plugin(t, "x", "testserve")
+    servedo(t, "x", "fail no such mailbox")
+    h = t.headless()
+    try:
+        v = plugwait(h, "x", lambda p: p.get("service", {}).get("fails", 0) >= 2)["service"]
+        t.check(v.get("state") == "pausing" and v.get("why") == "no such mailbox" and
+                v["calls"] == v["failed"] == v["fails"], f"failing: {v}")
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        h.send("prompt", sid=sid, text=plugcalls(("tv_do", {"text": "return 3600000"})))
+        ended(h, sid, 1)
+        v = plugwait(h, "x", lambda p: p["service"]["fails"] == 0)["service"]
+        t.check(not v["why"] and v["calls"] == v["failed"] + 1, f"works again: {v}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+    log = pluglog(t, "x")
+    t.check(log.count("its service failed: no such mailbox; it is called again in ") == 1 and
+            "its service works again, after " in log, f"said once: {log!r}")
+
+
+@scenario(bound=40)
+def plugin_service_one(t):
+    """Of two engines with one state directory, one calls a plugin's
+    service, and the other says that it is called elsewhere, and takes
+    over once that one is gone, killed or not. A run of one prompt never
+    calls it."""
+    plugin(t, "x", "testserve")
+    servedo(t, "x", "sleep 600000")
+    r = t.run()
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    log = pluglog(t, "x")
+    t.check("initialized as main" in log and "initialized as service" not in log,
+            f"one prompt: {log!r}")
+
+    env = {"PROSPERO_TEST_MINUTE_MS": "600"}  # tries for the lock each 300 ms
+    a = t.headless(env=env)
+    b = None
+    try:
+        plugwait(a, "x", lambda p: p.get("service", {}).get("state") == "running")
+        b = t.headless(env=env)
+        v = plugwait(b, "x", lambda p: p.get("service", {}).get("state") == "elsewhere")["service"]
+        t.check(v["calls"] == 0, f"not called here: {v}")
+        time.sleep(1)
+        v = plugrow(b, "x")["service"]
+        t.check(v["state"] == "elsewhere" and v["calls"] == 0, f"nor later: {v}")
+        a.p.kill()
+        plugwait(b, "x", lambda p: p["service"].get("waiting") == "sleep")
+    finally:
+        a.close()
+        rc = b.close() if b else 1
+    t.check(rc == 0, f"headless exit {rc}")
+
+
 # Plugin tools (src/engine.cpp's plugtoolcall): testtool's, called as
 # the prompt lists them (sc_command_calls)
 

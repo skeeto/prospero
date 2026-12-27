@@ -1774,6 +1774,7 @@ static Str guidebugsays(Arena *a, DebugRow *r)
         {"prospero_search_encode", "preparing a web search"},
         {"prospero_search_decode", "reading a web search's results"},
         {"prospero_on_record",     "taking a record"},
+        {"prospero_service",       "in its service"},
     };
     Str says = "Stopped";
     Str call = concat(a, "in ", r->call);

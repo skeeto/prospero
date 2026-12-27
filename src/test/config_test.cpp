@@ -1072,6 +1072,29 @@ static Str wasmwith(Arena *a, Str manifest, b32 typesec)
     return finish(&b);
 }
 
+// The handlers a plugin exports, as read from its module, then what
+// config.get says of its service.
+static Str plugshandlers(Arena *a, Config *c, Str name)
+{
+    CfgPlug *p = cfgplug(c, name);
+    Buf      b(a, 1<<16);
+    JsonOut  w = {&b};
+    putobject(&w);
+    putcfg(&w, c);
+    putend(&w);
+    Json *j = jsonparse(a, finish(&b)).root;
+    Buf   r(a, 64);
+    print(&r, p->judge   ? Str("judge ")   : Str{});
+    print(&r, p->observe ? Str("record ")  : Str{});
+    print(&r, p->service ? Str("service ") : Str{});
+    for (Json *m = jsonget(j, "plugins")->child; m; m = m->next) {
+        if (jsonstr(jsonget(m, "name")) == name) {
+            print(&r, jsonint(jsonget(m, "service"), -1));
+        }
+    }
+    return finish(&r);
+}
+
 // Plugins' manifests, read without running them: the settings they
 // declare, for their sections and those in the plugins folder that no
 // section names, which config.get lists and whose rows it gives;
@@ -1179,6 +1202,26 @@ static void testcfgplugins(Test *t)
     os_write(v.os, v.scratch, "/c/plugins/b.wasm", wasmwith(&a, "{\"description\": \"Again.\"}", 0));
     expect(t, "plugins.changed", istr(&a, cfgpoll(c, v.scratch, 1)), "1");
     expect(t, "plugins.again", cfgplug(c, "b")->desc, "Again.");
+    expect(t, "plugins.service.none", plugshandlers(&a, c, "b"), "0");
+
+    // Which handlers a module exports: functions, by their whole names
+    Str exports = "\7\x55\4"
+                  "\x15prospero_on_tool_call\2\0"  // a memory
+                  "\x12prospero_on_record\0\0"
+                  "\x11prospero_services\0\0"
+                  "\x10prospero_service\0\0";
+    v.os->now += 5 * 1000000;
+    os_write(v.os, v.scratch, "/c/plugins/b.wasm",
+             concat(&a, wasmwith(&a, "{\"description\": \"Works.\"}", 1), exports));
+    expect(t, "plugins.service.changed", istr(&a, cfgpoll(c, v.scratch, 1)), "1");
+    expect(t, "plugins.service.desc", cfgplug(c, "b")->desc, "Works.");
+    expect(t, "plugins.service", plugshandlers(&a, c, "b"), "record service 1");
+    expect(t, "plugins.service.other", plugshandlers(&a, c, "a"), "0");
+    v.os->now += 5 * 1000000;
+    os_write(v.os, v.scratch, "/c/plugins/b.wasm",
+             concat(&a, wasmwith(&a, "{}", 1), takehead(exports, exports.len-1)));
+    cfgpoll(c, v.scratch, 1);
+    expect(t, "plugins.service.cut", plugshandlers(&a, c, "b"), "0");
     cfgfree(c);
 
     // Without a file of one's own, no folder, even at a path for one

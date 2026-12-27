@@ -691,6 +691,9 @@ static i32 climain(Os *os, Arena perm, Arena scratch, Str *args, i32 nargs, b32 
     c.spare = os_reserve(os, sizeof(void *)==8 ? (iz)1<<32 : (iz)1<<26);
     c.out   = c.spare ? newmailbox(&perm, 4<<20, 0, 0) : 0;
     c.e   = c.out ? newengine(os, &perm, cfg, c.statedir, c.out, skills) : 0;
+    if (c.e) {
+        c.e->stays = headless;
+    }
     if (!c.e || !enginestart(c.e)) {
         os_print(os, 2, "prospero: cannot start the engine\n");
         return 2;

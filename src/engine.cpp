@@ -1498,6 +1498,7 @@ struct Engine {
     Terms      *terms;    // terminals' shells (ptyhost.cpp)
     DebugHost  *debug;    // the plugins' debugging (debughost.cpp)
     b32         gui;      // the GUI's own engine, in its process
+    b32         stays;    // it stays up, so it calls its plugins' services
     Slice<Str>  distros;  // the WSL distros installed, as last listed
     Str         ctrname;  // the container runtime, docker or podman, for
     Str         ctrpath;  // subagents (hostlink.cpp): its program, and
@@ -22403,6 +22404,18 @@ static Str plugcache(Engine *e, Arena *a)
     return join(a, join(a, e->statedir, "plugins"), "delivered");
 }
 
+// The lock of a plugin's service, by the name its folder has, made now
+// but for the lock; null in an engine for one run, which calls none.
+static Str plugservelock(Engine *e, Arena *a, Str id)
+{
+    if (!e->stays) {
+        return {};
+    }
+    Str run = join(a, e->statedir, "run");
+    os_mkdirs(e->os, *a, run);
+    return join(a, run, concat(a, concat(a, "plugin-", id), ".lock"));
+}
+
 // A delivered plugin's settings, as its offer has them: no folders
 // granted, its secrets by name alone, set or not there, and its folder
 // and log apart from those of an own plugin of its name, and of another
@@ -22421,6 +22434,8 @@ static PlugConf plugreadgift(Engine *e, Arena *a, CfgPlug *cp)
     os_mkdirs(e->os, *a, logs);
     r.datadir = dir;
     r.logpath = join(a, logs, concat(a, id, ".log"));
+    r.lockpath  = plugservelock(e, a, id);
+    r.lockevery = e->minute / 2;
     r.fuel    = g->fuel;
     r.timeout = g->timeout;
     r.tooltimeout = g->tooltimeout;
@@ -22739,6 +22754,8 @@ static PlugConf plugread(Engine *e, Arena *a, Str name)
     os_mkdirs(e->os, *a, logs);
     r.datadir = dir;
     r.logpath = join(a, logs, concat(a, mcpident(a, name), ".log"));
+    r.lockpath  = plugservelock(e, a, mcpident(a, name));
+    r.lockevery = e->minute / 2;
     r.read    = splitpaths(a, cfgget(c, "plugin", name, "read", 0), home);
     r.write   = splitpaths(a, cfgget(c, "plugin", name, "write", 0), home);
 
@@ -23049,11 +23066,12 @@ static void cmdplugins(Engine *e, Arena scratch, i64 id, Json *j)
 
 // Whether a plugin has work the engine waits for as it stops, for as
 // long as it waits for turns to end: records waiting, or a call running,
-// so that an observer gets the last of them.
+// so that an observer gets the last of them. Not its service's, which
+// has no end to wait for.
 static b32 plugbusy(Engine *e)
 {
     for (Plugin *p = e->plugins; p; p = p->next) {
-        if (p->state==PLUGIN_ON && (p->rcount || plugcalling(p))) {
+        if (p->state==PLUGIN_ON && (p->rcount || plugcalling(p, PLUG_SERVICE))) {
             return 1;
         }
     }
@@ -24334,18 +24352,19 @@ static void plugcompactreq(Session *s, PlugSlot *ps, Arena scratch)
 }
 
 // A request for a session that the plugin names (PA_NOTIFY, PA_JOBREAD,
-// PA_COMPACT): any, for a record's call; a tool's own, for a tool's. A
-// notice or a compaction for a parked session brings it back, as a
-// message does.
+// PA_COMPACT): any, for a record's call or its service's; a tool's own,
+// for a tool's. A notice or a compaction for a parked session brings it
+// back, as a message does.
 static void plugsessreq(Engine *e, PlugSlot *ps, Arena scratch)
 {
-    PlugAgent *q = plugagentreq(ps);
-    Session   *s = findsession(e, q->sid);
-    if (!s && ps->phase==PH_RECORD && (q->op==PA_NOTIFY || q->op==PA_COMPACT)) {
+    PlugAgent *q   = plugagentreq(ps);
+    Session   *s   = findsession(e, q->sid);
+    b32        any = ps->phase==PH_RECORD || ps->phase==PH_SERVICE;
+    if (!s && any && (q->op==PA_NOTIFY || q->op==PA_COMPACT)) {
         i64 first = 0;
         s = revive(e, scratch, q->sid, {}, {}, &first);
     }
-    if (ps->phase != PH_RECORD) {
+    if (!any) {
         Session *own = agentsession(e, ps);
         if (!own) {
             plugagentdone(ps, PLUG_ECANCELED, {});

@@ -2129,6 +2129,9 @@ static i32 servemain(Os *os, Arena perm, Arena scratch, Str *args, i32 nargs)
     }
     hc.idle  = idle.len ? (i64)(secs.val*(f64)SEC) : hostticks(cfg, "idle_exit");
     hc.e     = hc.inbox ? newengine(os, &perm, cfg, statedir, hc.inbox, skills) : 0;
+    if (hc.e) {
+        hc.e->stays = 1;
+    }
     if (!hc.e || !enginestart(hc.e)) {
         hostsay(os, scratch, "cannot start the engine");
         return 2;

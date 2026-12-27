@@ -1,0 +1,179 @@
+// testserve: a plugin for Prospero's tests, with work of its own. What a
+// call of its service does is in the file do of its own directory, which
+// its tool tv_do {text} writes:
+//
+//     return N            returns N
+//     fail TEXT           returns PROSPERO_EFAIL, replying TEXT
+//     trap                traps
+//     sleep MS            waits, returning what sleep returned
+//     hang                waits again and again, cancelled or not
+//     burn                computes, and waits a little, again and again
+//     fetch N URL         opens URL up to N times, one after another
+//     tell FLAGS SID TEXT leaves SID's agent the notice TEXT, once: the
+//                         file is then removed
+//     none                calls an import it may not
+//
+// and without the file, it returns 3600000. Each call logs its number in
+// its instance, and what it does, "service 1: return 0", and what an
+// import returned, "service 1: tell -> 0". Its other tools are tv_fail,
+// which fails, and tv_wait {ms}, which waits, and it judges and takes
+// records, logging each.
+//
+// With setting.mode servicefail, its service's instance declines in
+// prospero_init, and with servicetrap, it traps there.
+// Build with tests/plugins/build.py.
+//
+// This is free and unencumbered software released into the public domain.
+#include "../../plugins/prospero_util.h"
+
+prospero_manifest("testserve.json");
+
+static u8  rolebuf[16];
+static Str role;
+static i64 calls;
+
+static void note(Arena scratch, Str head, Str tail)
+{
+    Out o = newout(&scratch);
+    print(&o, S("service "));
+    printi64(&o, calls);
+    print(&o, S(": "));
+    print(&o, head);
+    print(&o, tail);
+    logstr(PROSPERO_INFO, outstr(&o));
+}
+
+// Log what an import returned, and return it.
+static i32 noted(Arena scratch, Str what, i32 got)
+{
+    Out o = newout(&scratch);
+    print(&o, S(" -> "));
+    printi64(&o, got);
+    note(scratch, what, outstr(&o));
+    return got;
+}
+
+int prospero_init(int len)
+{
+    (void)len;
+    Arena a    = newarena();
+    Str   r    = jsontext(&a, INPUT, S("/role"));
+    Str   mode = jsontext(&a, INPUT, S("/config/mode"));
+    affirm(r.len <= countof(rolebuf));
+    for (iz i = 0; i < r.len; i++) {
+        rolebuf[i] = r.data[i];
+    }
+    role = (Str){rolebuf, r.len};
+    logstr(PROSPERO_INFO, concat(&a, S("testserve: initialized as "), role));
+    if (equals(role, S("service")) && equals(mode, S("servicefail"))) {
+        return reply(S("testserve declines as the service, as asked"), 1);
+    } else if (equals(role, S("service")) && equals(mode, S("servicetrap"))) {
+        __builtin_trap();
+    }
+    return 0;
+}
+
+void prospero_fini(void)
+{
+    Arena a = newarena();
+    logstr(PROSPERO_INFO, concat(&a, S("testserve: let go as "), role));
+}
+
+int prospero_service(int len)
+{
+    (void)len;
+    Arena a = newarena();
+    calls++;
+    u8 *buf = allocbytes(&a, 1<<12);
+    i32 n   = prospero_fs_read(prospero_lit("do"), 0, buf, 1<<12);
+    if (n < 0) {
+        note(a, S("nothing"), S(""));
+        return 3600000;
+    }
+    Str line = trim((Str){buf, n});
+    Cut c    = cut(line, ' ');
+    note(a, line, S(""));
+    if (equals(c.head, S("return"))) {
+        b32 neg = startswith(c.tail, S("-"));
+        i32 r   = (i32)parseint(cuthead(c.tail, neg), 0);
+        return neg ? -r : r;
+    } else if (equals(c.head, S("fail"))) {
+        return reply(c.tail, PROSPERO_EFAIL);
+    } else if (equals(c.head, S("trap"))) {
+        __builtin_trap();
+    } else if (equals(c.head, S("sleep"))) {
+        return noted(a, S("sleep"), prospero_sleep(parseint(c.tail, 0)));
+    } else if (equals(c.head, S("hang"))) {
+        for (;;) {
+            prospero_sleep(1000);
+        }
+    } else if (equals(c.head, S("burn"))) {
+        for (volatile i32 x = 0;; x++) {
+            if (x%100000 == 0) {
+                prospero_sleep(1);
+            }
+        }
+    } else if (equals(c.head, S("fetch"))) {
+        c = cut(c.tail, ' ');
+        Out o = newout(&a);
+        print(&o, S("{\"url\": "));
+        printjson(&o, c.tail);
+        print(&o, S("}"));
+        Str req = outstr(&o);
+        for (i64 i = parseint(c.head, 1); i > 0; i--) {
+            i32 h = prospero_http_open(req.data, (int)req.len, 0, 0);
+            if (h < 0) {
+                return noted(a, S("fetch"), h);
+            }
+            prospero_http_close(h);
+        }
+        return noted(a, S("fetch"), 0);
+    } else if (equals(c.head, S("tell"))) {
+        c = cut(c.tail, ' ');
+        i32 flags = (i32)parseint(c.head, 0);
+        c = cut(c.tail, ' ');
+        i32 r = noted(a, S("tell"), prospero_notify((char *)c.head.data, (int)c.head.len,
+                                                    c.tail.data, (int)c.tail.len, flags));
+        if (!r) {
+            prospero_fs_remove(prospero_lit("do"));
+        }
+        return r;
+    } else if (equals(c.head, S("none"))) {
+        noted(a, S("job_read"), prospero_job_read(prospero_lit("s1"), 1, 0, buf, 16));
+        noted(a, S("compact"), prospero_compact(prospero_lit("s1"), 0, 0, 0));
+        noted(a, S("agent"), prospero_agent_fs_read(prospero_lit("a.txt"), 0, buf, 16));
+        return 60000;
+    }
+    return PROSPERO_EINVAL;
+}
+
+int prospero_tool(int len)
+{
+    (void)len;
+    Arena a    = newarena();
+    Str   name = jsontext(&a, INPUT, S("/name"));
+    if (equals(name, S("tv_do"))) {
+        Str text = jsontext(&a, INPUT, S("/input/text"));
+        i32 err  = prospero_fs_write(prospero_lit("do"), text.data, (int)text.len,
+                                     PROSPERO_REPLACE);
+        return reply(err ? S("not written") : S("written"), !!err);
+    } else if (equals(name, S("tv_wait"))) {
+        i32 err = prospero_sleep(jsonint(a, INPUT, S("/input/ms"), 0));
+        return reply(err ? S("cancelled") : S("waited"), !!err);
+    }
+    return reply(S("tv_fail failed, as asked"), 1);
+}
+
+int prospero_on_tool_call(int len)
+{
+    (void)len;
+    logstr(PROSPERO_INFO, S("testserve: judged"));
+    return PROSPERO_PASS;
+}
+
+int prospero_on_record(int len)
+{
+    (void)len;
+    logstr(PROSPERO_INFO, S("testserve: took a record"));
+    return 0;
+}

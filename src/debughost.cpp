@@ -849,7 +849,9 @@ static void debugputstop(Engine *e, JsonOut *w, Plugin *p, Arena *a)
         call = "prospero_on_record";
         Json *r = jsonparse(a, s->input).root;
         sid = jsonstr(jsonget(jsonget(r, "record"), "sid"));
+        break;
     }
+    case PH_SERVICE:    call = "prospero_service"; break;
     }
     putobject(w);
     putintkey(w, "id", h->number);

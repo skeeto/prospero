@@ -18522,6 +18522,19 @@ static Str plugoffers(Gui *g, Arena *a, Str name)
     return finish(&k);
 }
 
+// That a plugin works by itself, as its page says, before it is turned
+// on too: null for one that doesn't.
+static Str plugserviceline(Gui *g, Str name)
+{
+    Json *m = cfgplugof(g, name);
+    return !jsonint(jsonget(m, "service"), 0) ? Str{} :
+           jsonint(jsonget(m, "found"), 0)
+               ? Str("It works by itself in the background while Prospero runs, and may "
+                     "wake your sessions with notices, once it is set up")
+               : Str("It works by itself in the background while Prospero runs, and may "
+                     "wake your sessions with notices");
+}
+
 // What a plugin turned off doesn't do, and what fails of one not
 // working, by what its manifest (m) offers.
 static Str plugoffline(Json *m)
@@ -18714,7 +18727,7 @@ static void drawplugpage(Gui *g, Arena a, Str name)
     }
     Str lines[] = {plugoffers(g, &a, name), plugtoolsline(g, &a, name),
                    plugskillsline(g, &a, name), plugrolesline(g, &a, name),
-                   plughostsline(g, &a, name)};
+                   plugserviceline(g, name), plughostsline(g, &a, name)};
     for (i32 i = 0; i < countof(lines); i++) {
         if (lines[i].len) {
             ImGui::PushTextWrapPos(0);
@@ -18761,6 +18774,7 @@ static void drawplugpage(Gui *g, Arena a, Str name)
         }
     } else if (r->state == "off") {
         print(&b, plugoffline(m));
+        print(&b, plugserviceline(g, name).len ? Str(", and does nothing by itself") : Str{});
     } else {
         print(&b, "Not working, so ");
         print(&b, plugfailline(m));
@@ -19845,8 +19859,6 @@ static void drawlog(Gui *g)
     drawdoc(g, a, g->logdoc, "##log", "Log");
 }
 
-// What a plugin judges, codes and offers, as the Plugins pane says it,
-// with what a call costs it, on average.
 // What a plugin uses, for the Plugins pane, if it is on.
 static Str plugusesline(Arena *a, PlugRow *cur)
 {
@@ -19858,17 +19870,66 @@ static Str plugusesline(Arena *a, PlugRow *cur)
     return finish(&b);
 }
 
+// How a plugin's own work goes, for the Plugins pane: what its call
+// waits for or when it is called again, with why if the latest calls
+// failed, and its counts. Null if it does none.
+static Str plugserving(Gui *g, Arena *a, PlugRow *cur)
+{
+    if (cur->state!="on" || !cur->service.len) {
+        return {};
+    }
+    Buf b(a, 256);
+    print(&b, "Works by itself: ");
+    if (cur->service == "running") {
+        print(&b, cur->svwait=="http"  ? Str("waiting on the network")
+                : cur->svwait=="file"  ? Str("waiting on a file")
+                : cur->svwait=="agent" ? Str("leaving a notice")
+                : cur->svwait=="sleep" ? Str("sleeping")
+                                       : Str("running"));
+    } else if (cur->service == "pausing") {
+        i64 left = countdown(g, cur->svnext, os_time(g->os));
+        print(&b, left ? Str("called again in ") : Str("called again now"));
+        if (left) {
+            printsecs(&b, left);
+        }
+    } else {
+        print(&b, cur->service=="elsewhere" ? Str("in another Prospero, not in this one")
+                                            : Str("not now"));
+    }
+    if (cur->svfails) {
+        print(&b, ", after ");
+        print(&b, cur->svfails);
+        print(&b, cur->svfails==1 ? Str(" failed call: ") : Str(" failed calls in a row: "));
+        print(&b, cur->svwhy);
+    }
+    print(&b, " \xc2\xb7 ");
+    print(&b, cur->svcalls);
+    print(&b, cur->svcalls==1 ? Str(" call, ") : Str(" calls, "));
+    print(&b, cur->svfailed);
+    print(&b, " failed");
+    if (cur->svtold) {
+        print(&b, ", ");
+        print(&b, cur->svtold);
+        print(&b, cur->svtold==1 ? Str(" notice") : Str(" notices"));
+    }
+    return finish(&b);
+}
+
+// What a plugin judges, codes and offers, as the Plugins pane says it,
+// with what a call costs it, on average.
 static Str plugwhat(Gui *g, Arena *a, PlugRow *cur)
 {
     Buf what(a, 256);
     b32 codes  = cur->state=="on" && cur->codec && cur->searches.len;
     b32 offers = cur->state=="on" && cur->tooling && cur->ptools.len;
     b32 skills = cur->state=="on" && cur->pskills.len;
-    b32 judges = cur->all || cur->tools.len || (!codes && !offers && !skills);
+    b32 serves = cur->state=="on" && cur->service.len;
+    b32 judges = cur->all || cur->tools.len || (!codes && !offers && !skills && !serves);
     Json *m    = cfgplugof(g, cur->name);
     if (cur->state == "off") {
         print(&what, plugoffline(m));
-        putbyte(&what, '.');
+        print(&what, jsonint(jsonget(m, "service"), 0) ? Str(", and does nothing by itself.")
+                                                       : Str("."));
     } else if (cur->state == "fetching") {
         print(&what, "Fetching its module from ");
         print(&what, cur->from);
@@ -20001,6 +20062,7 @@ static void drawplugins(Gui *g)
 
     Str what = plugwhat(g, &a, cur);
     Str uses = plugusesline(&a, cur);
+    Str serv = plugserving(g, &a, cur);
 
     // Where it came from, what it does besides judging, and what its
     // call waits for
@@ -20050,7 +20112,15 @@ static void drawplugins(Gui *g)
     }
 
     ImGui::PushTextWrapPos(0);
-    ImGui::TextDisabled("%s", cstr0(&a, what));
+    if (what.len) {
+        ImGui::TextDisabled("%s", cstr0(&a, what));
+    }
+    if (serv.len) {
+        ImGui::PushStyleColor(ImGuiCol_Text, cur->svfails ? pal->amber : pal->dim);
+        ImGui::TextUnformatted(cstr0(&a, serv));
+        ImGui::PopStyleColor();
+        itemnamed(g, concat(&a, "plugin service ", cur->name));
+    }
     if (more.len) {
         ImGui::TextDisabled("%s", cstr0(&a, finish(&more)));
         itemnamed(g, concat(&a, "plugin uses ", cur->name));
