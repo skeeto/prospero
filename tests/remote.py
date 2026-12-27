@@ -824,6 +824,42 @@ def two_clients(t):
 
 
 @scenario
+def wake_unattended(t):
+    """A session that another's message wakes: a client that has it open
+    hears of it, and once that one has left, the other, which shows it as
+    it was listed, is told to list as its turn begins, and as it ends."""
+    a = Client(t)
+    sa = a.attach()
+    a.call("hello")
+    sid = a.call("new", cwd=t.work, model=t.model("msg_read"), attended=1)["sid"]
+    b = Client(t)
+    sb = b.attach(reconnect=True)
+    b.call("hello")
+
+    def woken(turn):
+        """How often B is told to list, over that turn of the session."""
+        n = len(sb.records)
+        by = b.call("new", cwd=t.work, model=t.model("msg_send"), attended=1,
+                    prompt=f"send to: {sid}")["sid"]
+        sb.wait(lambda r: r.get("ev") == "turn.end" and r.get("sid") == by, what="its sender's end")
+        deadline = time.monotonic() + 15
+        while len([x for x in t.log(sid) if json.loads(x).get("ev") == "turn.end"]) < turn:
+            t.check(time.monotonic() < deadline, f"no turn {turn}")
+            time.sleep(0.1)
+        time.sleep(0.5)
+        return len([r for r in sb.records[n:] if r.get("ev") == "relist"])
+
+    n = woken(1)
+    t.check(n == 0, f"told {n} times, though A has it open")
+    t.check(any(r.get("ev") == "turn.end" and r.get("sid") == sid for r in sa.records),
+            "A heard of it")
+    sa.disconnect()
+    n = woken(2)
+    t.check(n == 2, f"told {n} times, A gone")
+    sb.disconnect()
+
+
+@scenario
 def queue_clients(t):
     """A steer queued through one client reaches another that opens the
     session after it (the open's queue), and that one withdraws it: both

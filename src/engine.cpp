@@ -3611,6 +3611,7 @@ static void compact(Session *, Arena, i64 enough, i64 goal, i32 why, PlugCp = {}
 static b32  plugcompactnow(Session *, Arena);
 static b32  plugsummary(Session *, Arena);
 static void beginturn(Session *, Arena, Str via);
+static void listagain(Session *, Arena);
 static void turnready(Session *, Arena);
 static void mcplazycheck(Session *, Arena);
 static b32  busy(Session *);
@@ -11732,6 +11733,7 @@ static void jobend(Session *s, Arena scratch, Job *j)
         }
         ssend(s, &w);
     }
+    listagain(s, scratch);
     if (!tell) {
         // A subagent waiting for its jobs still reports once none runs:
         // its last one killed, or all stopped as its session closed
@@ -26349,10 +26351,20 @@ static void relisted(Engine *e, Arena scratch)
     emit(e, evend(&w));
 }
 
+// The same where a turn begins or ends, or a job ends, in a session that
+// none has open, or none that could answer it, as a host's last client
+// left it: they show it as they had it listed.
+static void listagain(Session *s, Arena scratch)
+{
+    if (s->closed || (s->e->stays && !attending(s))) {
+        relisted(s->e, scratch);
+    }
+}
+
 static void beginturn(Session *s, Arena scratch, Str via)
 {
+    listagain(s, scratch);
     if (s->closed) {
-        relisted(s->e, scratch);  // open in none, they show it as listed
         s->alone |= s->e->stays && (via=="plugin" || via=="message" || via=="task");
     }
     asideend(s, scratch);  // the turn has the slot
@@ -26521,9 +26533,7 @@ static void endturn(Session *s, Arena scratch, Str why, Str err)
         lastactput(s, a, w.ts);
     }
     setstate(s, S_IDLE);
-    if (s->closed) {
-        relisted(s->e, scratch);
-    }
+    listagain(s, scratch);
 
     // Steering that came too late becomes the next prompt. Not after a
     // Stop, which starts nothing: they wait for the next turn's end
