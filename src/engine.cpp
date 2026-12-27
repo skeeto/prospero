@@ -5497,7 +5497,7 @@ static void instrlazy(Session *s, Arena scratch, Str path, b32 seen = 0)
     }
     Slice<Str>   names = instrlist(s, &scratch);
     Instructions in    = instrnested(e->os, &scratch, s->guard.cwd, path, names,
-                                     loaded, e->home, s->te.windows, seen);
+                                     loaded, e->home, s->te.windows, seen, e->statedir);
     if (!in.files.len) {
         return;
     }
@@ -5539,12 +5539,15 @@ static void instrcheck(Session *s, Arena scratch)
         if (file ? st.size==k->size && st.mtime==k->mtime : k->mtime<0) {
             continue;  // as it was, or gone and told so
         }
-        if (file && k->path!=e->global) {
-            // A project's file that now leads out of it is gone as one
+        if (file) {
+            // A project's file that now leads out of it is gone as one, and
+            // any that leads into the state directory
             b32 win = s->te.windows;
+            b32 own = k->path == e->global;
             root = root.data ? root : instrroot(os, &scratch, s->guard.cwd, win);
-            if (within(root, k->path, win) &&
-                    !instrinside(os, scratch, root, k->path, win)) {
+            if ((!own && within(root, k->path, win) &&
+                        !instrinside(os, scratch, root, k->path, win)) ||
+                    instrstate(os, scratch, e->statedir, own ? Str{} : root, k->path, win)) {
                 if (k->mtime < 0) {
                     continue;  // and told so
                 }
@@ -6020,17 +6023,17 @@ static Str planrules(Session *s, Arena *a)
 // many at once, and the desktop tool acts in every class, run's too,
 // attended or not, as for an agent left to work alone somewhere that
 // it cannot harm. Still refused: a path that names nothing (NUL), the
-// desktop's own errors (deskcheck), and writes under the state
-// directory but the plan file, as the sessions' logs, locks and caches
-// are there (bypassrefuses). Only the user turns it on (mode), never a
-// new session, an agent or the configuration, and it lasts, as a mode
-// record, through reopening, reviving and restarts, but a fork starts
-// in Build (logcopy) and an import has no mode records. A subagent
-// follows its root's mode as it is now (bypassing). Turned on while
-// asks wait in the tree, they are allowed, by "bypass". The agent
-// learns of it from a notice (planheed), which overrides the frozen
-// system prompt's word that access outside the working directory is
-// denied.
+// desktop's own errors (deskcheck), and the state directory, to read and
+// to write, but for the session's own files there, as the sessions'
+// logs, approvals and credentials are there (bypassrefuses). Only the
+// user turns it on (mode), never a new session, an agent or the
+// configuration, and it lasts, as a mode record, through reopening,
+// reviving and restarts, but a fork starts in Build (logcopy) and an
+// import has no mode records. A subagent follows its root's mode as it
+// is now (bypassing). Turned on while asks wait in the tree, they are
+// allowed, by "bypass". The agent learns of it from a notice
+// (planheed), which overrides the frozen system prompt's word that
+// access outside the working directory is denied.
 
 // What Bypass mode allows, for the agent.
 static Str bypassrules(Session *s, Arena *a)
@@ -6045,10 +6048,11 @@ static Str bypassrules(Session *s, Arena *a)
               "the working directory, and the desktop tool may act, all "
               "without the user's approval. This overrides what you were "
               "told before, that you must work inside the working directory "
-              "and that denied paths stay denied. Writes "
-              "under the harness's state directory, ");
+              "and that denied paths stay denied. The harness's state "
+              "directory, ");
     print(&b, s->e->statedir);
-    print(&b, ", are still refused: leave its files alone. Take care, as "
+    print(&b, ", is still refused, to read and to write, but for your own "
+              "files there: leave the rest alone. Take care, as "
               "nobody checks your actions first.");
     return finish(&b);
 }
@@ -6250,28 +6254,65 @@ static b32 ancestorplan(Session *s, Arena scratch, Str path)
     return 0;
 }
 
-// Whether a write to a normalized absolute path is one Bypass mode
-// refuses: under the state directory, lexically or for real, but
-// neither the plan file (a real path) nor inside the guard's roots, as
-// the user allowed those without it. With tree, a write anywhere under
-// the path (a command's write value), so one holding the directory too.
-static b32 bypassrefuses(Session *s, Arena scratch, Str path, b32 tree = 0)
+// Whether a normalized absolute path is in the folder of one of the
+// session's ancestors in memory, for real: its records and what it
+// saved, such as a command's long output, which the agent that a
+// subagent works for may hand it to read.
+static b32 ancestorkept(Session *s, Arena scratch, Str path)
+{
+    if (!s->parent) {
+        return 0;
+    }
+    Os *os   = s->e->os;
+    b32 win  = s->guard.win;
+    Str real = realpathof(os, &scratch, path, win);
+    for (i32 n = 0; real.data && s->parent && n<=TASK_DEPTH; n++) {
+        s = s->parent;
+        Str dir  = normpath(&scratch, s->guard.cwd, s->dir, win);
+        Str kept = s->dir.len ? realpathof(os, &scratch, dir, win) : Str{};
+        if (kept.data && within(kept, real, win)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// A path as the session's guard judges it (guardpath), but for a read of
+// what its ancestors keep in the state directory: that is outside its
+// roots, and asked about as anything else there is.
+static GuardPath sessionpath(Session *s, Arena *a, Str path, b32 read)
+{
+    GuardPath r = guardpath(s->e->os, a, &s->guard, path, read);
+    if (read && r.state.data && ancestorkept(s, *a, r.path)) {
+        r.state = {};
+    }
+    return r;
+}
+
+// Whether a read of a normalized absolute path, or a write, is one
+// Bypass mode refuses: in the state directory, lexically or for real,
+// but neither the plan file (a real path) nor inside the guard's roots,
+// as the user allowed those without it, nor, to read, what an ancestor
+// keeps there. With tree, one anywhere under the path (a command's
+// value), so one holding the directory too, even in those roots.
+static b32 bypassrefuses(Session *s, Arena scratch, Str path, b32 read, b32 tree = 0)
 {
     Os *os  = s->e->os;
     b32 win = s->guard.win;
-    if (!bypassing(s) || guardpath(os, &scratch, &s->guard, path, 0).inside) {
+    if (!bypassing(s)) {
         return 0;
     }
     Str want = realpathof(os, &scratch, path, win);
-    if (isplanfile(s, path) || (want.data && isplanfile(s, want))) {
+    if (tree && guardstateunder(&s->guard, path, want).data) {
+        return 1;
+    } else if (guardpath(os, &scratch, &s->guard, path, read).inside ||
+            isplanfile(s, path) || (want.data && isplanfile(s, want)) ||
+            (read && ancestorkept(s, scratch, path))) {
         return 0;
     }
     Str dir  = normpath(&scratch, s->guard.cwd, s->e->statedir, win);
     Str real = realpathof(os, &scratch, dir, win);
-    return within(dir, path, win) ||
-           (real.data && want.data && within(real, want, win)) ||
-           (tree && (within(path, dir, win) ||
-                     (real.data && want.data && within(want, real, win))));
+    return within(dir, path, win) || (real.data && want.data && within(real, want, win));
 }
 
 // Whether plan mode lets the file tools change the file at a normalized
@@ -6896,7 +6937,7 @@ static PatchGuard patchguard(Session *s, Arena *a, Patch *p, Str allowed)
             r.out = g;
             if (!r.nul.data && cut(g.path, 0).ok) {
                 r.nul = g.path;
-            } else if (!r.state.data && bypassrefuses(s, *a, g.path)) {
+            } else if (!r.state.data && bypassrefuses(s, *a, g.path, 0)) {
                 r.state = g.path;
             } else if (!r.deny.path.data && g.deny.data && bypassing(s)) {
                 r.deny = g;
@@ -7023,7 +7064,7 @@ static PathPre pathpre(Session *s, Arena *a, b32 read, Str who, Str path)
 {
     PathPre r      = {};
     b32     bypass = bypassing(s);
-    r.gp = guardpath(s->e->os, a, &s->guard, path, read);
+    r.gp = sessionpath(s, a, path, read);
     if (!read && inmemdir(s, *a, r.gp.path)) {
         r.how = PV_REFUSE;
         r.why = memrefusal(s, a, who, r.gp.path);
@@ -7043,7 +7084,7 @@ static PathPre pathpre(Session *s, Arena *a, b32 read, Str who, Str path)
 // Why a path that pathpre lets run, or the user allowed, is refused as
 // it runs, in *a, else null: in Bypass mode, which asks about nothing,
 // a NUL byte or a path the user denied; plan mode's writes, but for the
-// plan file and scratch (planallows); and Bypass mode's writes in the
+// plan file and scratch (planallows); and in Bypass mode again, the
 // harness's state directory (bypassrefuses).
 static Str pathrefusal(Session *s, Arena *a, b32 read, Str who, Str path)
 {
@@ -7059,8 +7100,8 @@ static Str pathrefusal(Session *s, Arena *a, b32 read, Str who, Str path)
     }
     if (!read && planning(s) && !planallows(s, *a, path)) {
         return planrefusal(s, a, path);
-    } else if (!read && bypassrefuses(s, *a, path)) {
-        return guardstatedenial(a, who, path, e->statedir, s->guard.cwd);
+    } else if (bypassrefuses(s, *a, path, read)) {
+        return guardstatedenial(a, who, path, e->statedir, s->guard.cwd, 0, read);
     }
     return {};
 }
@@ -7146,10 +7187,11 @@ static_assert(countof(bynames) == DENY_COUNT);
 // The pane also keeps the file tools out of paths (deny records):
 // holes in the guard, where each use is asked about with no always,
 // Bypass refuses it, and searches leave the files out, unless a grant
-// inside opens a part again, as the deepest decision holds. The agent
-// is told of the pane's changes (grantheed), and learns of the rest
-// from its asks' answers. Engines before these records skip them, so
-// there a revoke or a deny does not hold.
+// inside opens a part again, as the deepest decision holds. Prospero's
+// own state directory is such a hole in every session (guardstate).
+// The agent is told of the pane's changes (grantheed), and learns of
+// the rest from its asks' answers. Engines before these records skip
+// them, so there a revoke or a deny does not hold.
 
 // The desktop classes a session's grants cover, as bits.
 static u32 deskgranted(Session *s)
@@ -7977,9 +8019,9 @@ static b32 askpath(Session *s, Arena scratch, i32 tool, Str who, b32 read,
         h = guardhint(e->os, &scratch, &s->guard, gp->path, read, create);
     }
     // What "always" would allow: nothing in a path the user denied, which
-    // only the Permissions pane opens again
-    Str grant  = gp->config || gp->deny.data ? Str{}
-                 : guardgrant(&scratch, &s->guard, gp, isdir);
+    // only the Permissions pane opens again, nor in the state directory
+    b32 kept   = gp->config || gp->deny.data || gp->state.data;
+    Str grant  = kept ? Str{} : guardgrant(&scratch, &s->guard, gp, isdir);
 
     Ask *k = &s->ask;
     *k = {};
@@ -7993,6 +8035,8 @@ static b32 askpath(Session *s, Arena scratch, i32 tool, Str who, b32 read,
     k->gp.diverged = gp->diverged;
     k->gp.config   = gp->config;
     k->gp.deny     = gp->deny.data ? clone(&s->perm, gp->deny) : Str{};
+    k->gp.state    = gp->state.data ? clone(&s->perm, gp->state) : Str{};
+    k->gp.holds    = gp->holds;
     k->hint.path   = h.path.data ? clone(&s->perm, h.path) : Str{};
     k->hint.exists = h.exists;
     k->opened      = os_ticks(e->os);
@@ -8047,9 +8091,9 @@ static b32 askpath(Session *s, Arena scratch, i32 tool, Str who, b32 read,
         ssend(s, &w);
     }
     // Plugins that allowed the call answer it, but for a path the user
-    // denied, or a configuration file: only the user opens those; nor do
-    // they answer what a plugin does for the agent
-    Str plug = gp->deny.data || gp->config || agent ? Str{} : plugallowed(s);
+    // denied, a configuration file, or the state directory: only the user
+    // opens those; nor do they answer what a plugin does for the agent
+    Str plug = kept || agent ? Str{} : plugallowed(s);
     if (plug.len) {
         resolve(s, scratch, 1, DENY_PLUGIN, plug);
         return 1;
@@ -9997,6 +10041,72 @@ static void shgitcheck(Session *s, Arena scratch)
                                                        "\n"), note) : note);
 }
 
+// What of a guard holds for any program started for session s, bg->g its
+// guard: the state directory, inside which, Prospero's own, only the
+// session's roots remain: its working directory (No folder), its work
+// folder, its records and its memory, never a grant; its scratch
+// directory; and the configuration's files.
+static void guardheld(Session *s, Arena *a, SbGuard *bg)
+{
+    Engine *e   = s->e;
+    Os     *os  = e->os;
+    b32     win = s->guard.win;
+    if (e->statedir.len) {
+        Str lex = normpath(a, bg->g.cwd, e->statedir, win);
+        bg->statereal = realpathof(os, a, lex, win);
+    }
+    Slice<GuardRoot> holes = {};
+    for (iz i = 0; i < bg->g.holes.len; i++) {
+        if (!bg->g.holes[i].state) {
+            holes = push(a, holes, bg->g.holes[i]);  // its hole is statereal
+        }
+    }
+    bg->g.holes = holes;
+    Str own[] = {s->cwd, s->work, s->dir, s->memdir};
+    Slice<GuardRoot> roots = {};
+    for (iz i = 0; i < bg->g.roots.len; i++) {
+        GuardRoot r    = bg->g.roots[i];
+        b32       keep = !bg->statereal.len || !within(bg->statereal, r.real, win);
+        for (iz k = 0; !keep && k < countof(own); k++) {
+            if (own[k].len) {
+                Str lex  = normpath(a, bg->g.cwd, own[k], win);
+                Str real = realpathof(os, a, lex, win);
+                keep = r.lex==lex || (real.data && r.real==real);
+            }
+        }
+        if (keep) {
+            roots = push(a, roots, r);
+        }
+    }
+    bg->g.roots = roots;
+    if (s->scratch.len) {
+        Str lex = normpath(a, bg->g.cwd, s->scratch, win);
+        bg->scratchreal = realpathof(os, a, lex, win);
+    }
+
+    Config *c = e->cfg;
+    for (iz i = 0; c && c->path.len && i < c->watch.len; i++) {
+        // A file the user let the agent write in the Permissions pane is
+        // no longer asked about (cfggranted)
+        if (!cfggranted(s, *a, c->watch[i])) {
+            bg->config = push(a, bg->config, cfgreal(s, a, c->watch[i]));
+        }
+    }
+    if (c && c->path.len && c->plugdir.len) {
+        bg->configdirs = push(a, bg->configdirs, cfgreal(s, a, c->plugdir));
+    }
+    if (c && c->path.len) {
+        bg->configdirs = push(a, bg->configdirs, cfgreal(s, a, plugcache(e, a)));
+    }
+    for (iz i = 0; c && i < c->keys.len; i++) {
+        Str real = realpathof(os, a, c->keys[i], win);
+        bg->keys = push(a, bg->keys, real.data ? real : c->keys[i]);
+    }
+    if (sandboxwsl(e, *a)) {
+        bg->keys = push(a, bg->keys, Str("/init"));
+    }
+}
+
 // The session's guard (sandboxguard.cpp), with the sandbox's fields
 // (sandbox.cpp), as `prospero --sandbox` confines a run to it, written for
 // each run to out/shell.guard (os_write replaces it whole,
@@ -10007,36 +10117,13 @@ static Str shellguardfile(Session *s, Arena *a)
 {
     Engine   *e    = s->e;
     Os       *os   = e->os;
-    b32       win  = s->guard.win;
     Str       dir  = join(a, s->dir, "out");
     Str       path = join(a, dir, "shell.guard");
     Arena     t    = *a;  // scratch, past what is returned
     SbGuard bg   = {};
     bg.g    = s->guard;
     bg.mode = planning(s) ? GUARD_PLAN : bypassing(s) ? GUARD_BYPASS : GUARD_BUILD;
-    if (e->statedir.len) {
-        Str lex = normpath(&t, s->guard.cwd, e->statedir, win);
-        bg.statereal = realpathof(os, &t, lex, win);
-    }
-    // Inside the state directory, Prospero's own, only the session's
-    // roots there remain: its working directory (No folder), its work
-    // folder, its records and its memory, never a grant
-    Str own[] = {s->cwd, s->work, s->dir, s->memdir};
-    Slice<GuardRoot> roots = {};
-    for (iz i = 0; i < s->guard.roots.len; i++) {
-        GuardRoot r    = s->guard.roots[i];
-        b32       keep = !bg.statereal.len || !within(bg.statereal, r.real, win);
-        for (iz k = 0; !keep && k < countof(own); k++) {
-            if (own[k].len) {
-                Str lex  = normpath(&t, s->guard.cwd, own[k], win);
-                Str real = realpathof(os, &t, lex, win);
-                keep = r.lex==lex || (real.data && r.real==real);
-            }
-        }
-        if (keep) {
-            roots = push(&t, roots, r);
-        }
-    }
+    guardheld(s, &t, &bg);
     // A subagent reads its ancestors' plan files, unless denied, as the
     // read tool does (ancestorplan): each a read-only root of its own
     Session *p = s;
@@ -10050,37 +10137,11 @@ static Str shellguardfile(Session *s, Arena *a)
                 r.real   = p->planfile;
                 r.read   = 1;
                 r.hidden = 1;
-                roots = push(&t, roots, r);
+                bg.g.roots = push(&t, bg.g.roots, r);
             }
         }
     }
-    bg.g.roots = roots;
-    Config *c = e->cfg;
-    for (iz i = 0; c && c->path.len && i < c->watch.len; i++) {
-        // A file the user let the agent write in the Permissions pane is
-        // no longer asked about (cfggranted)
-        if (!cfggranted(s, t, c->watch[i])) {
-            bg.config = push(&t, bg.config, cfgreal(s, &t, c->watch[i]));
-        }
-    }
-    if (c && c->path.len && c->plugdir.len) {
-        bg.configdirs = push(&t, bg.configdirs, cfgreal(s, &t, c->plugdir));
-    }
-    if (c && c->path.len) {
-        bg.configdirs = push(&t, bg.configdirs, cfgreal(s, &t, plugcache(e, &t)));
-    }
-    for (iz i = 0; c && i < c->keys.len; i++) {
-        Str real = realpathof(os, &t, c->keys[i], win);
-        bg.keys = push(&t, bg.keys, real.data ? real : c->keys[i]);
-    }
-    if (sandboxwsl(e, t)) {
-        bg.keys = push(&t, bg.keys, Str("/init"));
-    }
     bg.planfile = s->planfile;
-    if (s->scratch.len) {
-        Str lex = normpath(&t, s->guard.cwd, s->scratch, win);
-        bg.scratchreal = realpathof(os, &t, lex, win);
-    }
     i32 sb = sandboxbackend(e, s);
     if (sb != SANDBOX_OFF) {
         sandboxguard(s, &t, &bg, sb);
@@ -14728,7 +14789,8 @@ static Skills sessskills(Session *s, Arena *a)
         return {};
     }
     Slice<Skill> plugs = plugskills(s->e, a);
-    Skills r = skillfind(s->e->os, a, skilldirs(s, a), s->te.windows, plugs);
+    Skills r = skillfind(s->e->os, a, skilldirs(s, a), s->te.windows, plugs,
+                         s->e->statedir);
     if (!s->projinstr && !skillbyname(r.list, skillbuiltin)) {
         r.list = push(a, r.list, helpskill(a));
         sort(r.list.data, r.list.len, skillless, *a);
@@ -14829,7 +14891,7 @@ static Slice<Skill> ownskills(Engine *e, Arena *a, b32 link)
     }
     Slice<SkillDir> dirs = ownskilldirs(e->cfg, a, e->home, e->skillsdirs, e->skilldir,
                                         HOST_WINDOWS);
-    Skills          sk   = skillfind(e->os, a, dirs, HOST_WINDOWS);
+    Skills          sk   = skillfind(e->os, a, dirs, HOST_WINDOWS, {}, e->statedir);
     return skillshared(e->cfg, a, skillfilter(e->cfg, a, sk.list), link);
 }
 
@@ -20763,19 +20825,23 @@ static b32 cmdcall(Session *s, Arena scratch, CmdTool *ct)
 
     // Refusals, before anything is asked: a deny under a path, or other
     // sessions' worktrees while one exists, which the program would be
-    // given all of; in
-    // Bypass a deny itself, and a write value under or holding the state
-    // directory; in plan mode a write value that plan mode does not allow
+    // given all of; in Bypass a deny itself, and a value in the state
+    // directory or holding it; in plan mode a write value that plan mode
+    // does not allow
     b32              bypass = bypassing(s);
     Slice<GuardPath> gps    = {};
     for (iz i = 0; i < m.paths.len; i++) {
         CmdPath  *p    = &m.paths[i];
         b32       read = !p->write;
-        GuardPath g    = guardpath(os, &scratch, &s->guard, p->value, read);
+        GuardPath g    = sessionpath(s, &scratch, p->value, read);
         Str       real = g.real.data ? g.real : realpathof(os, &scratch, g.path, win);
         Str       deny = guarddenyunder(&s->guard, g.path, real);
         Str       hole = deny.data ? Str{} : guarddenyunder(&s->guard, g.path, real, 1);
         hole = hole.data && os_list(os, &scratch, hole) ? hole : Str{};  // one there now
+        if (!g.state.data) {
+            g.state = guardstateunder(&s->guard, g.path, real);
+            g.holds = g.state.data != 0;
+        }
         Str       who  = cmdwho(&scratch, ct, read);
         Str       text = {};
         b32       far  = win && (devicepath(g.path, 1) || netpath(g.path, 1) ||
@@ -20823,10 +20889,9 @@ static b32 cmdcall(Session *s, Arena scratch, CmdTool *ct)
             text = memrefusal(s, &scratch, who, g.path);
         } else if (bypass && g.deny.data) {
             text = guarddenyrefusal(&scratch, who, g.path, g.deny);
-        } else if (bypass && !read && bypassrefuses(s, scratch, g.path, 1)) {
-            Str dir = normpath(&scratch, s->guard.cwd, e->statedir, win);
+        } else if (bypass && bypassrefuses(s, scratch, g.path, read, 1)) {
             text = guardstatedenial(&scratch, who, g.path, e->statedir, s->guard.cwd,
-                                    !within(dir, g.path, win));
+                                    g.holds, read);
         } else if (planning(s) && !read && !planallows(s, scratch, g.path)) {
             text = planrefusal(s, &scratch, g.path);
         }
@@ -20894,8 +20959,9 @@ static b32 cmdcall(Session *s, Arena scratch, CmdTool *ct)
     }
 
     // What needs the user, as runtool's path guard judges it: a path
-    // outside the roots, or a write value holding the configuration's
-    // files, asked about every time. Bypass asks about none of them. One
+    // outside the roots, or, asked about every time, a write value holding
+    // the configuration's files and any that holds the state directory,
+    // as the program runs unsandboxed. Bypass asks about none of them. One
     // ask at a time, each saying what would run: an allowed one sets its
     // bit in cmdok, and the call runs again (resolve), asking about the
     // next path not covered, under the next request id, ID/ask.2 and on.
@@ -20919,7 +20985,7 @@ static b32 cmdcall(Session *s, Arena scratch, CmdTool *ct)
             }
         }
         g->config = config && !mine && !planok && !bypass;
-        b32 ask   = (!g->inside || g->config) && !mine && !planok && !bypass &&
+        b32 ask   = (!g->inside || g->config || g->holds) && !mine && !planok && !bypass &&
                     !cmdcovered(s, m.paths, gps, i);
         if (ask) {
             i32 n = __builtin_popcountll(s->cmdok);
@@ -25879,7 +25945,8 @@ static Slice<WsRoot> wsroots(Session *s, Arena *a)
 }
 
 // The session's guard: its workspace (wsroots), the user's grants, then
-// the holes: the user's denies, and other sessions' worktrees.
+// the holes: the state directory, the user's denies, and other sessions'
+// worktrees.
 static Guard sessionguard(Session *s, Arena *perm)
 {
     Engine       *e  = s->e;
@@ -25897,6 +25964,9 @@ static Guard sessionguard(Session *s, Arena *perm)
         }
     }
     guardgrants(s, perm, &g);
+    if (e->statedir.len) {
+        guardstate(e->os, perm, &g, e->statedir);
+    }
     for (iz i = 0; i < s->denies.len; i++) {
         guarddeny(e->os, perm, &g, s->denies[i]);
     }
@@ -26741,7 +26811,7 @@ static void instrstart(Session *s, Arena scratch)
     Slice<Str>   names  = instrlist(s, &scratch);
     Str          global = s->projinstr ? Str{} : e->global;
     Instructions in     = instructions(e->os, &scratch, cwd, global, names,
-                                       e->home, s->te.windows);
+                                       e->home, s->te.windows, e->statedir);
     s->instr = in.text.data ? clone(&s->perm, in.text) : Str{(u8 *)"", 0};
     instrstamp(s, in.files, {});
     webnote(s, scratch, s->instr, 0);

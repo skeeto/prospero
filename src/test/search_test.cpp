@@ -396,6 +396,50 @@ static void test_search(Test *t)
         expect(t, "result unreadable ok", istr(a, o.ok), "1");
     }
 
+    // What a search leaves out: under the user's denies, and in the state
+    // directory, but for the session's own folder there; each said once.
+    // A search of a folder there was allowed, so none of its results
+    {
+        Os *os = newos(a, 1<<20);
+        static Str const dirs[] = {"/w", "/w/sec", "/w/st", "/w/st/me", "/w/st/you", "/s"};
+        for (iz i = 0; i < countof(dirs); i++) {
+            os_mkdirs(os, *a, dirs[i]);
+        }
+        os_write(os, *a, "/s/grep.log", "a.c\0" "1:x\n" "st/k\0" "1:x\n" "st/me/log\0" "1:x\n"
+                                        "st/you/log\0" "1:x\n" "stx\0" "1:x\n" "sec/s\0" "1:x\n");
+        os_write(os, *a, "/s/in.log", "you/log\0" "1:x\n");
+        os_write(os, *a, "/s/glob.log", Str{(u8 *)"a.c\0st/k\0st/me/log\0", 19});
+        os_write(os, *a, "/s/one.log", "a.c\0" "1:x\n");
+        Guard g = newguard(os, a, "/w", "/home/u", {}, "/w/st/me", 0);
+        guardstate(os, a, &g, "/w/st");
+        Guard d = newguard(os, a, "/w", "/home/u", {}, "/w/st/me", 0);
+        guardstate(os, a, &d, "/w/st");
+        guarddeny(os, a, &d, "/w/sec");
+        Str state = "[results in Prospero's own state directory were left out]";
+        struct { Guard *g; i32 tool; Str root, log, want, note; } runs[] = {
+            {&g, TOOL_GREP, "/w",    "/s/grep.log",
+             "a.c:1: x\nst/me/log:1: x\nstx:1: x\nsec/s:1: x\n", state},
+            {&d, TOOL_GREP, "/w",    "/s/grep.log",
+             "a.c:1: x\nst/me/log:1: x\nstx:1: x\n", "[results under paths the user denied in "
+             "the Permissions pane, and in Prospero's own state directory, were left out]"},
+            {&g, TOOL_GLOB, "/w",    "/s/glob.log", "a.c\nst/me/log\n", state},
+            {&g, TOOL_GREP, "/w/st", "/s/in.log",   "st/you/log:1: x\n", {}},
+            {&d, TOOL_GREP, "/w",    "/s/one.log",  "a.c:1: x\n", {}},
+        };
+        for (iz i = 0; i < countof(runs); i++) {
+            SearchEnd e = {};
+            e.tool    = runs[i].tool;
+            e.root    = runs[i].root;
+            e.cwd     = "/w";
+            e.pattern = "x";
+            e.glob    = "**/*";
+            e.guard   = runs[i].g;
+            ToolOut o = searchresult(os, a, runs[i].log, &e);
+            expect(t, concat(a, "result left out ", istr(a, i)), o.text,
+                   concat(a, runs[i].want, runs[i].note));
+        }
+    }
+
     // ripgrep takes the globs without a slash, as file types, but a
     // leading **/ is no slash; the walker takes the others
     {

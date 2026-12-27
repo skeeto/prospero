@@ -479,14 +479,14 @@ not, so its file tools read and write outside the working directory, a
 patch may change many files there, and the desktop tool acts, running
 programs too. Only the agent's own asks about plan mode and its
 questions remain, and
-writes under the state directory (but the plan file) are refused, as
-are paths that name nothing. Only you turn it on, from the list, never
-a new session, the agent or the configuration. It stays through
-reopening and restarts, subagents follow it, and asks waiting when it
-is picked are allowed; a fork or an import starts in Build, and an
-approved plan always goes to Build. The agent cannot ask to plan in
-Bypass: `enter_plan_mode` is refused, so only you switch a Bypass
-session to Plan.
+reads and writes in the state directory (but the session's own part of
+it) are refused, as are paths that name nothing. Only you turn it on,
+from the list, never a new session, the agent or the configuration. It
+stays through reopening and restarts, subagents follow it, and asks
+waiting when it is picked are allowed; a fork or an import starts in
+Build, and an approved plan always goes to Build. The agent cannot ask
+to plan in Bypass: `enter_plan_mode` is refused, so only you switch a
+Bypass session to Plan.
 
 Sessions may talk to each other: the agent lists the other sessions on
 its host, with how they relate to it (parent, child, sibling), and

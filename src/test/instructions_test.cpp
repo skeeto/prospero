@@ -131,6 +131,51 @@ static void test_instructions(Test *t)
                "/r/.prospero/worktrees/x/sub/AGENTS.md");
     }
 
+    // Nothing from the state directory, in a project that holds it or by
+    // the user's own file: imported, or by a link. But a session whose
+    // folder is in it has its own, as has a user who keeps theirs there
+    {
+        Str dirs[] = {"/h", "/h/.git", "/h/st", "/h/st/auth", "/h/sub", "/h/cfg", "/h/lnk",
+                      "/st", "/st/work", "/st/work/sub"};
+        for (iz i = 0; i < countof(dirs); i++) {
+            os_mkdirs(os, *a, dirs[i]);
+        }
+        os_write(os, *a, "/h/st/auth/key", "secret\n");
+        os_write(os, *a, "/h/ok.md", "fine\n");
+        os_write(os, *a, "/h/AGENTS.md", "home @st/auth/key @ok.md @byname.md\n");
+        os_write(os, *a, "/h/cfg/AGENTS.md", "mine @../st/auth/key @../ok.md\n");
+        os_write(os, *a, "/st/k.md", "secret\n");
+        os_write(os, *a, "/st/AGENTS.md", "own @k.md\n");
+        os_write(os, *a, "/st/work/AGENTS.md", "work @../k.md\n");
+        os_write(os, *a, "/st/work/sub/AGENTS.md", "work sub\n");
+        Str links[] = {"/h/byname.md", "/h/sub/AGENTS.md", "/h/lnk/AGENTS.md"};
+        for (iz i = 0; i < countof(links); i++) {
+            os_write(os, *a, links[i], "secret\n");  // the fake's stat follows none
+            vlink(os, links[i], "/h/st/auth/key");
+        }
+        Instructions in = instructions(os, a, "/h/sub", "/h/cfg/AGENTS.md", names, "", 0, "/h/st");
+        expect(t, "instr state files", instrfiles(a, in.files),
+               "/h/cfg/AGENTS.md /h/ok.md</h/cfg/AGENTS.md /h/AGENTS.md");
+        expect(t, "instr state skipped", strlist(a, in.skipped),
+               "/h/st/auth/key /h/st/auth/key /h/byname.md /h/sub/AGENTS.md");
+        expect(t, "instr state text", istr(a, find(in.text, "secret")), "-1");
+        in = instructions(os, a, "/h/sub", {}, names, "", 0);
+        expect(t, "instr no state", istr(a, find(in.text, "secret")>0), "1");
+        in = instructions(os, a, "/st/work", {}, names, "", 0, "/st");
+        expect(t, "instr in the state", concat(a, concat(a, instrfiles(a, in.files), "|"),
+               strlist(a, in.skipped)), "/st/work/AGENTS.md|/st/k.md");
+        in = instructions(os, a, "/g/none", "/st/AGENTS.md", names, "", 0, "/st");
+        expect(t, "instr user's in the state", instrfiles(a, in.files),
+               "/st/AGENTS.md /st/k.md</st/AGENTS.md");
+        in = instructions(os, a, "/g/none", "/h/lnk/AGENTS.md", names, "", 0, "/h/st");
+        expect(t, "instr user's by a link", istr(a, in.files.len + in.text.len), "0");
+        Instructions n = instrnested(os, a, "/h", "/h/sub/x.c", names, {}, "", 0, 0, "/h/st");
+        expect(t, "nested state", concat(a, istr(a, n.files.len), strlist(a, n.skipped)),
+               "0/h/sub/AGENTS.md");
+        n = instrnested(os, a, "/st/work", "/st/work/sub/x.c", names, {}, "", 0, 0, "/st");
+        expect(t, "nested in the state", instrfiles(a, n.files), "/st/work/sub/AGENTS.md");
+    }
+
     // Five hops of imports at most
     {
         os_mkdirs(os, *a, "/c");

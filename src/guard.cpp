@@ -13,6 +13,11 @@
 // lexically whose real path leaves is a symlink pointing out, and is
 // reported as such.
 //
+// Prospero's own state directory is in no root, not even in one that
+// holds it, as the home directory does (guardstate): a path there is
+// asked about each time, but for the session's own folders in it, which
+// are roots themselves.
+//
 // A path outside is not an error of the harness: it becomes a request
 // for permission (an ask), which an attended session puts to the user
 // and an unattended one denies at once. Either way a denial is a tool
@@ -511,6 +516,7 @@ struct GuardRoot {
     b32 hidden;  // never named to the agent, nor hinted at: the system's
                  // temporary directories, and grants from the user
     b32 deny;    // a hole the user made (a deny, the Permissions pane)
+    b32 state;   // a hole that is Prospero's state directory (guardstate)
 };
 
 // The workspace of one session.
@@ -518,7 +524,8 @@ struct Guard {
     Slice<GuardRoot> roots;
     Slice<GuardRoot> holes;  // carved out of the roots holding them: the
                              // worktrees of a repository (worktree.cpp),
-                             // and the user's denies (guarddeny)
+                             // the state directory (guardstate), and the
+                             // user's denies (guarddeny)
     Str              cwd;    // normalized
     Str              home;   // for "~", empty if unknown
     b32              win;
@@ -573,17 +580,29 @@ static void guarddeny(Os *os, Arena *perm, Guard *g, Str path)
     g->holes[g->holes.len-1].deny = 1;
 }
 
+// Prospero's state directory: its sessions' logs, approvals, credentials
+// and caches. A hole even in a root that is that very folder, which also
+// judges what lies under it outside the roots, as a deny does. What is a
+// root inside it stays open: the session's own folders there, and what
+// the user or a skill opened.
+static void guardstate(Os *os, Arena *perm, Guard *g, Str path)
+{
+    guardhole(os, perm, g, path);
+    g->holes[g->holes.len-1].state = 1;
+}
+
 // The user's deny that holds a path, by the lexical or real form of its
 // paths and the roots', else null: the deepest deny the path lies in,
 // unless a root inside that deny (a grant, opening a part again) holds
-// the path too, for reads, or with read false for writes.
-static Str guarddenyform(Guard *g, Str path, b32 read, b32 real)
+// the path too, for reads, or with read false for writes. With state,
+// the state directory in place of a deny.
+static Str guarddenyform(Guard *g, Str path, b32 read, b32 real, b32 state = 0)
 {
     GuardRoot *d = 0;
     for (iz i = 0; i < g->holes.len; i++) {
         GuardRoot *h  = &g->holes[i];
         Str        at = real ? h->real : h->lex;
-        if (h->deny && within(at, path, g->win) &&
+        if ((state ? h->state : h->deny) && within(at, path, g->win) &&
                 (!d || at.len>(real ? d->real : d->lex).len)) {
             d = h;
         }
@@ -615,15 +634,33 @@ static b32 guardhasdeny(Guard *g)
 }
 
 // The user's deny that holds a path lexically, by either form of the
-// denies and roots: for the many paths a search lists, which cost no
-// look at the file system.
-static Str guarddenylex(Guard *g, Str path)
+// denies and roots, or with state, the state directory if it does: for
+// the many paths a search lists, which cost no look at the file system.
+static Str guarddenylex(Guard *g, Str path, b32 state = 0)
 {
-    if (!guardhasdeny(g)) {
+    if (!state && !guardhasdeny(g)) {
         return {};
     }
-    Str d = guarddenyform(g, path, 1, 0);
-    return d.data ? d : guarddenyform(g, path, 1, 1);
+    Str d = guarddenyform(g, path, 1, 0, state);
+    return d.data ? d : guarddenyform(g, path, 1, 1, state);
+}
+
+// The state directory, if it lies strictly under path, or under its real
+// path, else null: a program given that path, outside the sandbox, would
+// be handed it too. Real may be null.
+static Str guardstateunder(Guard *g, Str path, Str real)
+{
+    for (iz i = 0; i < g->holes.len; i++) {
+        GuardRoot *h     = &g->holes[i];
+        b32        under = (within(path, h->lex, g->win)  && !within(h->lex, path, g->win)) ||
+                           (within(path, h->real, g->win) && !within(h->real, path, g->win)) ||
+                           (real.data && within(real, h->real, g->win) &&
+                            !within(h->real, real, g->win));
+        if (h->state && under) {
+            return h->lex;
+        }
+    }
+    return {};
 }
 
 // The user's deny strictly under path, by the lexical or real form of
@@ -634,12 +671,13 @@ static Str guarddenylex(Guard *g, Str path)
 // under it: the guard judges that one (GuardPath deny), asking each
 // time. Real may be null. With any, a hole not the user's counts too:
 // other sessions' worktrees, which the program would be handed as well.
+// Never the state directory (guardstateunder).
 static Str guarddenyunder(Guard *g, Str path, Str real, b32 any = 0)
 {
     Str forms[2] = {path, real};
     for (iz i = 0; i < g->holes.len; i++) {
         GuardRoot *h = &g->holes[i];
-        if (!h->deny && !any) {
+        if (h->state || (!h->deny && !any)) {
             continue;
         }
         Str  at[2] = {h->lex, h->real};
@@ -681,12 +719,13 @@ static b32 guardwritable(Guard *g, Str path, Str real)
     return 0;
 }
 
-// Whether a hole takes path out of root t.
+// Whether a hole takes path out of root t: not out of one that is the
+// hole itself, but for the state directory's.
 static b32 guardholed(Guard *g, GuardRoot *t, Str real)
 {
     for (iz i = 0; i < g->holes.len; i++) {
         GuardRoot *h = &g->holes[i];
-        if (within(t->real, h->real, g->win) && !(t->real == h->real) &&
+        if (within(t->real, h->real, g->win) && (h->state || !(t->real == h->real)) &&
                 within(h->real, real, g->win)) {
             return 1;
         }
@@ -725,7 +764,28 @@ struct GuardPath {
     b32 config;    // Prospero's own configuration: asked about each time
     Str deny;      // the user's deny holding it, when not inside: asked
                    // about each time, never always, and refused in Bypass
+    Str state;     // the state directory, if it holds it, likewise
+    b32 holds;     // state is under the path, not the path in it: for one
+                   // that a program is given whole
 };
+
+// What holds a path that is not allowed, by its real path, null where
+// that is unknown or was not looked for: a deny of the user's, and the
+// state directory, that one by its own name too where a link in it leads
+// elsewhere.
+static void guardkept(Guard *g, GuardPath *r, Str real, b32 read)
+{
+    Str at   = real.data ? real : r->path;
+    b32 in   = 0;
+    r->deny  = guarddenyform(g, at, read, 1);
+    r->state = guarddenyform(g, at, read, 1, 1);
+    for (iz i = 0; i < g->holes.len; i++) {
+        in |= g->holes[i].state && within(g->holes[i].real, at, g->win);
+    }
+    if (!in) {
+        r->state = guarddenyform(g, r->path, read, 0, 1);
+    }
+}
 
 // Resolve a tool's path argument and judge it.
 static GuardPath guardpath(Os *os, Arena *a, Guard *g, Str path, b32 read)
@@ -747,10 +807,13 @@ static GuardPath guardpath(Os *os, Arena *a, Guard *g, Str path, b32 read)
                 (within(t->lex, r.path, g->win) || within(t->real, r.path, g->win));
     }
     if (!lexok) {
-        // The real path is not needed, nor looked for, but for a deny
-        if (guardhasdeny(g)) {
-            Str real = realpathof(os, a, r.path, g->win);
-            r.deny = guarddenyform(g, real.data ? real : r.path, read, 1);
+        // The real path is not needed but for a deny and the state
+        // directory, and for that one never looked for on a device nor
+        // over the network, where the user has not let anyone go yet
+        if (g->holes.len) {
+            b32 far = devicepath(r.path, g->win) || netpath(r.path, g->win);
+            guardkept(g, &r, far && !guardhasdeny(g)
+                             ? Str{} : realpathof(os, a, r.path, g->win), read);
         }
         return r;
     }
@@ -766,8 +829,8 @@ static GuardPath guardpath(Os *os, Arena *a, Guard *g, Str path, b32 read)
     }
     r.diverged = !r.inside && !holed;
     r.holed    = !r.inside && holed;
-    if (!r.inside && guardhasdeny(g)) {
-        r.deny = guarddenyform(g, r.real.data ? r.real : r.path, read, 1);
+    if (!r.inside) {
+        guardkept(g, &r, r.real, read);
     }
     return r;
 }
@@ -896,6 +959,29 @@ static Str guardwhy(Arena *a, Str tool, GuardPath *gp, Str cwd)
         print(&b, ", so each use of it is asked about");
         return finish(&b);
     }
+    if (gp->state.data) {
+        // Likewise: no root holds it
+        if (gp->diverged && gp->real.data) {
+            print(&b, " leads through a symbolic link to ");
+            print(&b, gp->real);
+            print(&b, ", which");
+        }
+        b32 is = gp->state==gp->path;
+        print(&b, is                        ? Str(" is Prospero's own state directory")
+                : !gp->holds                ? Str(" is in Prospero's own state directory")
+                : gp->config                ? Str(" covers Prospero's own configuration and "
+                                                  "state directory")
+                                            : Str(" covers Prospero's own state directory"));
+        if (!is) {
+            print(&b, " (");
+            print(&b, gp->state);
+            putbyte(&b, ')');
+        }
+        print(&b, ", which holds its sessions, approvals and credentials");
+        print(&b, gp->config && !gp->holds ? Str(", and changes its configuration") : Str(""));
+        print(&b, ", so each use of it is asked about");
+        return finish(&b);
+    }
     if (gp->config && gp->inside) {
         // Inside the working directory, yet asked about
         print(&b, " changes Prospero's own configuration");
@@ -958,6 +1044,14 @@ static Str guarddenial(Arena *a, GuardDenial *d)
         return "Not run: the user cancelled the turn.";
     }
 
+    if (d->gp.holds) {
+        // The rest of what the path holds is as free as before
+        print(&b, " Give paths that leave ");
+        print(&b, d->gp.state);
+        print(&b, " out.");
+        return finish(&b);
+    }
+
     print(&b, d->by==DENY_USER
               ? Str(" Do not retry this path unless the user asks you to, "
                     "and do not reach it or anything in it another way, as "
@@ -993,12 +1087,30 @@ static Str guarddenial(Arena *a, GuardDenial *d)
 // The tool result for a write under the harness's state directory,
 // which Bypass mode refuses, though it allows writes elsewhere outside
 // the working directory: the sessions' logs, locks and caches are there.
-// With holds, a write anywhere in a directory that holds it (a command's
-// write value).
+// With holds, a use of all that is in a directory that holds it (a
+// command's value). With read, for a read, refused as well.
 static Str guardstatedenial(Arena *a, Str tool, Str path, Str statedir, Str cwd,
-                            b32 holds = 0)
+                            b32 holds = 0, b32 read = 0)
 {
     Buf b(a, 512 + path.len + statedir.len + cwd.len);
+    if (read) {
+        print(&b, "Permission denied: ");
+        print(&b, tool);
+        print(&b, " of ");
+        print(&b, path);
+        print(&b, holds ? Str(" would read all that is in it, and it holds the "
+                              "harness's state directory ")
+                        : Str(" would read the harness's state directory "));
+        print(&b, statedir);
+        print(&b, ", where it keeps its sessions' logs, approvals and "
+                  "credentials. Bypass mode lets you go anywhere else, but "
+                  "never there, so nothing was done.");
+        print(&b, holds ? Str(" Give paths that leave that directory out.")
+                        : Str(" Do not retry this path, and do not reach it or "
+                              "anything in it another way, as with the shell. "
+                              "Continue without it."));
+        return finish(&b);
+    }
     print(&b, "Permission denied: ");
     print(&b, tool);
     print(&b, " of ");

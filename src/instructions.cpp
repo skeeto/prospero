@@ -13,7 +13,9 @@
 // from inside a code span or fenced code. A project's files, and what
 // they import, must lie within the project with symlinks resolved, so
 // that a repository cannot have the user's other files sent to the
-// model; the user's own file imports anything.
+// model; the user's own file imports anything. But nothing comes from
+// Prospero's state directory, which a project may hold, as the home
+// directory does, and which an agent that writes these files may not read.
 // The whole text is capped at 64 KiB, cut at a line, with a note.
 //
 // Files in directories below the working directory load later, when a
@@ -41,7 +43,8 @@ struct InstrFile {
 
 struct Instructions {
     Slice<InstrFile> files;
-    Slice<Str>       skipped;  // imports refused: outside the project
+    Slice<Str>       skipped;  // imports refused: outside the project, or in
+                               // the state directory
     Str              text;     // for the prompt, empty if no files
     b32              cut;      // truncated at INSTR_MAX
 };
@@ -192,10 +195,28 @@ static b32 instrinside(Os *os, Arena scratch, Str inside, Str path, b32 win)
     return within(top, real, win);
 }
 
+// Whether a file is in the state directory, symlinks resolved, though
+// the project's top (or null) is not by its name: a link in place of that
+// folder does not count.
+static b32 instrstate(Os *os, Arena scratch, Str state, Str top, Str path, b32 win)
+{
+    Str real = state.len ? os_realpath(os, &scratch, path) : Str{};
+    Str at   = real.len ? os_realpath(os, &scratch, state) : Str{};
+    if (!at.len) {
+        return 0;
+    }
+    real = normpath(&scratch, path, real, win);
+    at   = normpath(&scratch, state, at, win);
+    Str lex = normpath(&scratch, state, state, win);
+    b32 own = top.len && (within(lex, top, win) || within(at, top, win));
+    return !own && within(at, real, win);
+}
+
 // Load a file and, after it, what it imports. The file and its imports
-// must lie inside that directory, symlinks resolved, unless it is empty.
-static void instrload(Os *os, Arena *a, Instructions *r, Str path,
-                      Str importer, Str inside, Str home, i32 hops, b32 win)
+// must lie inside that directory, symlinks resolved, unless it is empty,
+// and not in the state directory.
+static void instrload(Os *os, Arena *a, Instructions *r, Str path, Str importer,
+                      Str inside, Str home, i32 hops, b32 win, Str state)
 {
     if (instrhas(r, path) || r->files.len>=INSTR_FILES) {
         return;
@@ -203,7 +224,8 @@ static void instrload(Os *os, Arena *a, Instructions *r, Str path,
     Stat st = os_stat(os, *a, path);
     if (st.type != STAT_FILE) {
         return;
-    } else if (inside.len && !instrinside(os, *a, inside, path, win)) {
+    } else if ((inside.len && !instrinside(os, *a, inside, path, win)) ||
+               instrstate(os, *a, state, inside, path, win)) {
         r->skipped = push(a, r->skipped, path);
         return;
     }
@@ -236,7 +258,7 @@ static void instrload(Os *os, Arena *a, Instructions *r, Str path,
             r->skipped = push(a, r->skipped, p);
             continue;
         }
-        instrload(os, a, r, p, path, inside, home, hops+1, win);
+        instrload(os, a, r, p, path, inside, home, hops+1, win, state);
     }
 }
 
@@ -275,13 +297,17 @@ static Str instrcompose(Arena *a, Slice<InstrFile> files, Str global, b32 *cut)
 }
 
 // Gather the instructions for a session in cwd (normalized): global is
-// the user's own file, names the file names to look for.
+// the user's own file, names the file names to look for, state the state
+// directory.
 static Instructions instructions(Os *os, Arena *a, Str cwd, Str global,
-                                 Slice<Str> names, Str home, b32 win)
+                                 Slice<Str> names, Str home, b32 win, Str state = {})
 {
     Instructions r = {};
     if (global.len) {
-        instrload(os, a, &r, global, {}, {}, home, 0, win);
+        // The user's own loads from the state directory too, should their
+        // configuration be kept there: by its name, so not by a link
+        b32 own = state.len && within(normpath(a, state, state, win), global, win);
+        instrload(os, a, &r, global, {}, {}, home, 0, win, own ? Str{} : state);
     }
 
     // The directories from the repository root down to cwd
@@ -298,7 +324,7 @@ static Instructions instructions(Os *os, Arena *a, Str cwd, Str global,
         for (iz k = 0; k < names.len; k++) {
             Str path = join(a, dirs[i], names[k]);
             if (os_stat(os, *a, path).type == STAT_FILE) {
-                instrload(os, a, &r, path, {}, root, home, 0, win);
+                instrload(os, a, &r, path, {}, root, home, 0, win, state);
                 break;
             }
         }
@@ -316,7 +342,7 @@ static Instructions instructions(Os *os, Arena *a, Str cwd, Str global,
 // is one of these, the text leaves it out (but not its imports).
 static Instructions instrnested(Os *os, Arena *a, Str cwd, Str path,
                                 Slice<Str> names, Slice<Str> loaded,
-                                Str home, b32 win, b32 seen = 0)
+                                Str home, b32 win, b32 seen = 0, Str state = {})
 {
     Instructions r = {};
     Str          root  = instrroot(os, a, cwd, win);
@@ -343,7 +369,7 @@ static Instructions instrnested(Os *os, Arena *a, Str cwd, Str path,
         for (iz k = 0; k < names.len; k++) {
             Str file = join(a, dirs[i], names[k]);
             if (os_stat(os, *a, file).type == STAT_FILE) {
-                instrload(os, a, &r, file, {}, root, home, 0, win);
+                instrload(os, a, &r, file, {}, root, home, 0, win, state);
                 break;
             }
         }

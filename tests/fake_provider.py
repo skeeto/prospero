@@ -1421,6 +1421,14 @@ sc_perms_deny = sc_config_write
 sc_perms_config = sc_config_write
 
 
+def sc_perms_state(model, n, req):
+    # The prompt's calls, a subagent's too
+    yield from sc_config_write(model, n, req)
+
+
+sc_perms_state_b = sc_perms_state
+
+
 def sc_perms_heard(model, n, req):
     # "read them": the eight big files, then an answer; any other prompt
     # is answered at once (notices are user messages too)
@@ -8759,6 +8767,7 @@ def sc_plugin_allow(model, n, req):
     yield from mcp_steps(model, n, req, [
         ("read", {"path": "../outside.txt"}),
         ("write", {"path": "../prospero.ini", "content": "[guard]\n"}),
+        ("read", {"path": "../state/kept.txt"}),
         "Done."])
 
 

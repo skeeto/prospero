@@ -15,6 +15,14 @@ that commands change cannot be undone. After a denial the agent is
 told to go on without the path and, if it cannot finish, to ask you
 for it when it ends its turn.
 
+Prospero's own state directory (`~/.local/state/prospero`, see
+[Configuration](help:config)), which holds its sessions, approvals and
+credentials, is no part of the working directory, even where that
+holds it, as your home folder does. The file tools ask for each read or
+write there, with no Always, but for what is the session's own: its
+records, to read, its plan and its work folder. grep and glob leave the
+rest out of their results.
+
 What a command does (`rm`, `cp`, `sed -i`, a redirection) is held
 only by [the sandbox](help:permissions#the-sandbox), where it is
 on. A command sees the rules as
@@ -24,8 +32,9 @@ reaches only later commands.
 Commands of your own (`[command NAME]`, see
 [Configuration](help:config#settings-worth-knowing)) are held to the
 same rules for the paths they are given: one outside asks, "Allow rg
-to read PATH?", a path holding a denied one is refused, and a write
-given a folder holding the configuration asks every time. What the
+to read PATH?", a path holding a denied one is refused, and a folder
+holding Prospero's state directory, such as your home folder, asks every
+time, as one holding the configuration does for a write. What the
 program then does with a path is its own: a folder hands it everything
 inside.
 
@@ -112,7 +121,8 @@ Grants made by Always show here too, and can be taken back. Add a path
 in the field at the end, typed with completion. A folder granted for
 writes that holds Prospero's configuration still asks for it; grant
 the file itself for writes to let the agent change it unasked, each
-write reloading it.
+write reloading it. A folder that holds Prospero's state directory still
+asks for that, which cannot be granted.
 
 The other sections grant the desktop tool's classes (Input covers
 Observe; starting programs always asks), each MCP server's tools, web
@@ -422,9 +432,10 @@ Even in Bypass, the agent's questions and plan approvals remain (it
 cannot ask to plan, so that it neither waits on you nor leaves Bypass),
 and the harness still refuses:
 
-- writes under the state directory, other than the plan file, and
-  sandboxed programs reading it too (see
-  [the sandbox](help:permissions#the-sandbox));
+- reads and writes in Prospero's state directory, but for what is the
+  session's own there, by the file tools and by sandboxed programs (see
+  [the sandbox](help:permissions#the-sandbox)), and your commands given a
+  folder that holds it;
 - paths denied in the [Permissions pane](help:permissions#the-permissions-pane);
 - a path that names nothing (one with a NUL byte);
 - a web page whose address never appeared in the conversation, or a

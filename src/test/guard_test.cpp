@@ -412,6 +412,16 @@ static void test_guard(Test *t)
     deny   = guarddenial(a, &d);
     expect(t, "denial example", istr(a, find(deny, "(for example /w/new.txt)")>0), "1");
     deny   = guardstatedenial(a, "write", "/s/sessions/x/events.jsonl", "/s", "/w");
+    Str denr = guardstatedenial(a, "read", "/s/sessions/x/events.jsonl", "/s", "/w", 0, 1);
+    expect(t, "denial state read", istr(a, startswith(denr, "Permission denied: read of "
+           "/s/sessions/x/events.jsonl would read the harness's state directory /s, where")),
+           "1");
+    denr = guardstatedenial(a, "rg's read", "/", "/s", "/w", 1, 1);
+    expect(t, "denial state held", denr,
+           "Permission denied: rg's read of / would read all that is in it, and it holds the "
+           "harness's state directory /s, where it keeps its sessions' logs, approvals and "
+           "credentials. Bypass mode lets you go anywhere else, but never there, so nothing "
+           "was done. Give paths that leave that directory out.");
     expect(t, "denial state", deny,
            "Permission denied: write of /s/sessions/x/events.jsonl would write "
            "under the harness's state directory /s, where it keeps its "
@@ -524,6 +534,111 @@ static void test_guard(Test *t)
     for (iz i = 0; i < countof(lex); i++) {
         Str got = guarddenylex(&dg, lex[i].path);
         expect(t, concat(a, "denylex ", lex[i].path), got.data ? got : Str("-"), lex[i].want);
+    }
+
+    // Prospero's state directory in the workspace: a hole as a deny is, one
+    // that nobody made, but for the roots in it: the session's own folder,
+    // to read, and its work folder. So where the workspace is that very
+    // folder, and through a link into it, or by its name out of it.
+    {
+        Str dirs[] = {"/u", "/u/st", "/u/st/me", "/u/st/me/work", "/u/st/you", "/u/src"};
+        for (iz i = 0; i < countof(dirs); i++) {
+            os_mkdirs(os, *a, dirs[i]);
+        }
+        vlink(os, "/u/in", "/u/st");
+        vlink(os, "/u/st/out", "/u/src");
+        vlink(os, "/w/st", "/u/st");
+        Guard sg = newguard(os, a, "/u", "/home/u", {}, "/u/st/me", 0);
+        guardadd(os, a, &sg, "/u/st/me/work", ROOT_HIDDEN|ROOT_MISSING);
+        Guard at = newguard(os, a, "/u/st", "/home/u", {}, "/u/st/me", 0);
+        Guard to = newguard(os, a, "/w", "/home/u", {}, "/u/st/me", 0);
+        guardstate(os, a, &sg, "/u/st");
+        guardstate(os, a, &at, "/u/st");
+        guardstate(os, a, &to, "/u/st");
+        expect(t, "state no deny", istr(a, guardhasdeny(&sg)), "0");
+        struct { Guard *g; Str path; b32 read; Str want; } states[] = {
+            {&sg, "/u/x",              0, "I"},
+            {&sg, "/u/stx",            0, "I"},
+            {&sg, "/u/st",             1, "O /u/st"},
+            {&sg, "/u/st/x",           1, "O /u/st"},
+            {&sg, "/u/st/x",           0, "O /u/st"},
+            {&sg, "/u/st/you/x",       1, "O /u/st"},
+            {&sg, "/u/st/me/x",        1, "I"},
+            {&sg, "/u/st/me/x",        0, "O /u/st"},
+            {&sg, "/u/st/me/work/x",   0, "I"},
+            {&sg, "/u/in/x",           1, "O /u/st"},
+            {&sg, "/u/st/out/x",       1, "I"},   // it leads back out
+            {&sg, "/elsewhere/x",      1, "O"},
+            {&at, "/u/st/x",           1, "O /u/st"},
+            {&at, "/u/st/me/x",        1, "I"},
+            {&to, "/u/st/x",           1, "O /u/st"},
+            {&to, "/w/st/x",           1, "D /u/st"},
+            {&to, "/u/x",              1, "O"},
+        };
+        for (iz i = 0; i < countof(states); i++) {
+            GuardPath gp = guardpath(os, a, states[i].g, states[i].path, states[i].read);
+            Str got = gp.inside ? Str("I") : gp.diverged ? Str("D") : Str("O");
+            got = gp.state.data ? concat(a, concat(a, got, " "), gp.state) : got;
+            got = gp.deny.data ? concat(a, got, " denied") : got;
+            expect(t, concat(a, concat(a, "state ", istr(a, i)), states[i].path), got,
+                   states[i].want);
+        }
+
+        // Of a search's results, and of a folder that holds it
+        Str lex = guarddenylex(&sg, "/u/st/you/x", 1);
+        expect(t, "state lex", lex.data ? lex : Str("-"), "/u/st");
+        lex = guarddenylex(&sg, "/u/st/you/x");
+        expect(t, "state lex no deny", lex.data ? lex : Str("-"), "-");
+        lex = guarddenylex(&sg, "/u/st/me/x", 1);
+        expect(t, "state lex own", lex.data ? lex : Str("-"), "-");
+        struct { Str path, real, want; } held[] = {
+            {"/u",       "/u",    "/u/st"},
+            {"/",        "/",     "/u/st"},
+            {"/u/st",    "/u/st", "-"},
+            {"/u/st/me", {},      "-"},
+            {"/u/src",   {},      "-"},
+            {"/w/tou",   "/u",    "/u/st"},  // through a link
+        };
+        for (iz i = 0; i < countof(held); i++) {
+            Str got = guardstateunder(&sg, held[i].path, held[i].real);
+            expect(t, concat(a, "state under ", held[i].path), got.data ? got : Str("-"),
+                   held[i].want);
+        }
+        expect(t, "state no denyunder", istr(a, guarddenyunder(&sg, "/u", "/u", 1).data != 0),
+               "0");
+
+        // What an ask says, and a denial after one
+        GuardPath gp = guardpath(os, a, &sg, "/u/st/x", 1);
+        expect(t, "state why", guardwhy(a, "read", &gp, "/u"),
+               "read of /u/st/x is in Prospero's own state directory (/u/st), which holds its "
+               "sessions, approvals and credentials, so each use of it is asked about");
+        gp = guardpath(os, a, &sg, "/u/st", 1);
+        expect(t, "state why itself", guardwhy(a, "glob", &gp, "/u"),
+               "glob of /u/st is Prospero's own state directory, which holds its sessions, "
+               "approvals and credentials, so each use of it is asked about");
+        gp = guardpath(os, a, &to, "/w/st/x", 0);
+        gp.config = 1;
+        expect(t, "state why by a link", guardwhy(a, "write", &gp, "/w"),
+               "write of /w/st/x leads through a symbolic link to /u/st/x, which is in "
+               "Prospero's own state directory (/u/st), which holds its sessions, approvals "
+               "and credentials, and changes its configuration, so each use of it is asked "
+               "about");
+        GuardDenial sd = {};
+        sd.tool     = "rg's read";
+        sd.gp       = guardpath(os, a, &sg, "/u", 1);
+        sd.gp.state = "/u/st";
+        sd.gp.holds = 1;
+        sd.cwd      = "/u";
+        sd.by       = DENY_USER;
+        expect(t, "state held denied", guarddenial(a, &sd),
+               "Permission denied by the user: rg's read of /u covers Prospero's own state "
+               "directory (/u/st), which holds its sessions, approvals and credentials, so "
+               "each use of it is asked about. Nothing was done. Give paths that leave /u/st "
+               "out.");
+        sd.gp.config = 1;
+        expect(t, "state held config", istr(a, find(guardwhy(a, "x's write", &sd.gp, "/u"),
+               " covers Prospero's own configuration and state directory (/u/st), which ")>0),
+               "1");
     }
 
     // A deny under a directory handed to a program whole: lexically, for

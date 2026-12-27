@@ -435,7 +435,9 @@ At the start of a session the agent is given its instructions:
 `~/.config/prospero/AGENTS.md`), even when `-c` names another, then
 the first of `AGENTS.md` or `CLAUDE.md` (`[instructions] files`) in
 each directory from the root of the repository down to the working
-directory, and more below it as the agent works there.
+directory, and more below it as the agent works there. None is read,
+nor imported (`@PATH`), from the state directory, even by a link, but
+for your own file where the configuration is kept there.
 
 Memory is the agent's own, as Claude Code's auto memory is: for each
 project, below `memory` in the state directory, a `MEMORY.md` index of
@@ -456,7 +458,8 @@ folders that group skills, as Cursor allows. They are found in
 root of the repository, then in `[skills] paths`, then in each
 `--skillsdir DIR` given to `prospero`, `run`, `serve` or `attach` (as
 many as wanted), then in `~/.config/prospero/skills`, then in the same
-four under `~`; the nearest of a name wins. The user's own follow the
+four under `~`; the nearest of a name wins, and one that is a link into
+the state directory is left out. The user's own follow the
 default configuration file, even when `-c` names another. The agent is told each
 skill's name and description (up to 1024 bytes; when all of them pass
 16 KB, the longest are cut evenly, to no less than 300 bytes each),
@@ -1024,14 +1027,15 @@ Paths go through the guard as the file tools' do. A path in the
 workspace or another root needs no ask. Outside them a call asks, as
 "Allow rg to read PATH?", with an "always" as read and write have,
 and several such paths in one call ask one at a time. A write value
-that holds the configuration's files is asked about every time, with
-no "always". A path that holds one you denied is refused, since the
-program would be given all of it, and so is one that holds other
-sessions' worktrees (`.prospero/worktrees`) while one exists. In
-Bypass nothing asks, but denied paths are still refused, as is a write
-value holding the state directory. A program inside the workspace or
-any root the agent may write to is refused, and PATH directories there
-are skipped, as it could be the agent's own.
+that holds the configuration's files, and any that is in the state
+directory or holds it, as the home folder does, is asked about every
+time, with no "always", in the workspace too. A path that holds one you
+denied is refused, since the program would be given all of it, and so is
+one that holds other sessions' worktrees (`.prospero/worktrees`) while
+one exists. In Bypass nothing asks, but denied paths are still refused,
+as is a value in the state directory or holding it. A program inside the
+workspace or any root the agent may write to is refused, and PATH
+directories there are skipped, as it could be the agent's own.
 
 In plan mode the commands are offered too. A read is checked as
 always; a write value only to the plan or the session's scratch
@@ -1252,8 +1256,8 @@ without one, every tool), the plugin says one of:
 - **allow**: the asks the call raises are answered as you would answer
   them once, such as a read outside the workspace, shown in the
   transcript as allowed by plugin NAME. It never answers for a path
-  you denied or a configuration file, never lets plan mode write, and
-  never answers the agent's questions.
+  you denied, a configuration file or the state directory, never lets
+  plan mode write, and never answers the agent's questions.
 
 When several plugins judge a call, deny wins over ask, ask over allow,
 and allow over pass. A session's call waits while they judge it, shown

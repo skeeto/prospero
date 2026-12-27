@@ -232,11 +232,12 @@ its own, or offers a web search service that `[web] search` may name
 (Web search). It may let a call run, refuse it
 with a reply the agent reads (as a hint to search an index instead of
 grepping a huge tree), ask you about it, or allow it, answering the
-asks the call raises (never for a path you denied or a configuration
-file). It runs inside Prospero's engine, limited to what Prospero gives
-it, on a budget of fuel. It may keep files in its own folder,
-`plugins/data/NAME` in the state directory, and use the folders that
-`read` and `write` grant it (separated by `;`), nothing else.
+asks the call raises (never for a path you denied, a configuration file
+or Prospero's state directory). It runs inside Prospero's engine,
+limited to what Prospero gives it, on a budget of fuel. It may keep
+files in its own folder, `plugins/data/NAME` in the state directory, and
+use the folders that `read` and `write` grant it (separated by `;`),
+nothing else.
 
     [plugin nogrep]
     setting.root = /src/mono

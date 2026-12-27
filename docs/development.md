@@ -111,7 +111,9 @@ plan file, the scratch directory and the files of the configuration's
 plan file, which a subagent may read, travels among the roots as a
 hidden read-only root. The engine leaves out any grant inside the
 state directory, so the only roots there are the session's own (its
-records, a No folder working directory, memory, plan files).
+records, a No folder working directory, memory, plan files). The hole
+that the state directory is for the file tools (`guardstate`) stays out
+of the file, since its field says as much, and more.
 
 The sandbox's fields, which `src/sandbox.cpp` turns into a plan, are
 the backend the engine chose (`seatbelt`, `bwrap`, `landlock`, or

@@ -1457,9 +1457,20 @@ static HostLink *farctrlink(Session *s, Arena scratch, Args *args, TaskRun *t)
     }
     Str copy = {};
     if (args->copy.len) {
-        GuardPath gp = guardpath(e->os, &scratch, &s->guard, args->copy, 1);
-        Buf       b(&s->perm, 256 + gp.path.len);
-        if (!gp.inside && !bypassing(s)) {
+        // A copy takes all there is in it, so none of a folder that is in the
+        // state directory, or holds it
+        GuardPath gp    = guardpath(e->os, &scratch, &s->guard, args->copy, 1);
+        Str       state = guardstateunder(&s->guard, gp.path,
+                                          realpathof(e->os, &scratch, gp.path, s->guard.win));
+        Buf       b(&s->perm, 256 + gp.path.len + e->statedir.len);
+        if (gp.state.data || state.data) {
+            print(&b, "No subagent was started: copy must be a folder without the "
+                      "harness's state directory, and ");
+            print(&b, gp.path);
+            print(&b, state.data ? Str(" holds it, ") : Str(" is in it, "));
+            print(&b, e->statedir);
+            putbyte(&b, '.');
+        } else if (!gp.inside && !bypassing(s)) {
             print(&b, "No subagent was started: copy must be a folder in your "
                       "workspace, and ");
             print(&b, gp.path);

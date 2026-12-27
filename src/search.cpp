@@ -1400,18 +1400,35 @@ struct SearchEnd {
     b32 ignorecase;
     b32 windows;
     b32 tagged;     // grep lists the tags of its files (hashline edits)
-    Guard *guard;   // if any: results under the user's denies left out
+    Guard *guard;   // if any: results under the user's denies left out,
+                    // and those in the state directory
+    Str real;       // set by searchresult: the root's real path, if the
+                    // state directory is somewhere under it
 };
 
-// Whether a search leaves out a result, a path relative to its root:
-// one under a path the user denied (guarddenylex).
-static b32 searchdenied(Arena scratch, SearchEnd *e, Str rel)
+enum : i32 {
+    LEFT_DENY  = 1<<0,  // under a path the user denied
+    LEFT_STATE = 1<<1,  // in the state directory
+};
+
+// Whether a search leaves out a result, a path relative to its root, and
+// why (LEFT_*): one under a path the user denied (guarddenylex), or in
+// the state directory, unless the search was of a folder there, as that
+// one was allowed.
+static i32 searchleft(Arena scratch, SearchEnd *e, Str rel)
 {
     if (!e->guard) {
         return 0;
     }
     Str abs = normpath(&scratch, e->root, rel, e->windows);
-    return guarddenylex(e->guard, abs).data != 0;
+    if (guarddenylex(e->guard, abs).data) {
+        return LEFT_DENY;
+    } else if (!e->real.len) {
+        return 0;
+    }
+    Str real = e->real==e->root ? abs : normpath(&scratch, e->real, rel, e->windows);
+    return guarddenylex(e->guard, abs, 1).data || guarddenylex(e->guard, real, 1).data
+           ? LEFT_STATE : 0;
 }
 
 // A result path as the agent sees it: relative to the working directory
@@ -1444,11 +1461,14 @@ static ToolOut searchresult(Os *os, Arena *a, Str spill, SearchEnd *e)
     Buf        diag(a, 256);
     iz         shown = 0;
     iz         total = 0;
-    iz         left  = 0;  // results under the user's denies, left out
+    i32        left  = 0;  // results left out, as LEFT_*
     Slice<Str> globs = e->tool==TOOL_GLOB ? globexpand(a, e->glob) : Slice<Str>{};
     Slice<Str> files = {};  // grep's, shown, for their tags
-    if (e->guard && !guardhasdeny(e->guard)) {
-        e->guard = 0;  // nothing to leave out
+    if (e->guard) {
+        Str real = realpathof(os, a, e->root, e->windows);
+        b32 kept = guardstateunder(e->guard, e->root, real).data != 0;
+        e->real  = !kept ? Str{} : real.data ? real : e->root;
+        e->guard = kept || guardhasdeny(e->guard) ? e->guard : 0;  // else nothing to leave out
     }
     if (e->tool == TOOL_GREP) {
         for (Str rest = data; rest.len;) {
@@ -1465,8 +1485,9 @@ static ToolOut searchresult(Os *os, Arena *a, Str spill, SearchEnd *e)
             if (!c.ok && e->limited) {
                 break;  // the last line was cut off
             }
-            if (searchdenied(*a, e, p.head)) {
-                left++;
+            i32 out = searchleft(*a, e, p.head);
+            left |= out;
+            if (out) {
                 continue;
             }
             total++;
@@ -1515,8 +1536,10 @@ static ToolOut searchresult(Os *os, Arena *a, Str spill, SearchEnd *e)
             }
             if (!globmatch(globs, slashed)) {
                 continue;
-            } else if (searchdenied(*a, e, rel)) {
-                left++;
+            }
+            i32 out = searchleft(*a, e, rel);
+            left |= out;
+            if (out) {
                 continue;
             }
             total++;
@@ -1630,8 +1653,13 @@ static ToolOut searchresult(Os *os, Arena *a, Str spill, SearchEnd *e)
     }
     if (left && !e->cancelled) {
         if (b.len && b.data[b.len-1]!='\n') putbyte(&b, '\n');
-        print(&b, "[results under paths the user denied in the Permissions "
-                  "pane were left out]");
+        print(&b, left==LEFT_STATE ? Str("[results in Prospero's own state directory were left "
+                                         "out]")
+                : left==LEFT_DENY  ? Str("[results under paths the user denied in the "
+                                         "Permissions pane were left out]")
+                                   : Str("[results under paths the user denied in the "
+                                         "Permissions pane, and in Prospero's own state "
+                                         "directory, were left out]"));
     }
     r.text = finish(&b);
     return r;

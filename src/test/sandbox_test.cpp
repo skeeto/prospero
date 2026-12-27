@@ -399,7 +399,7 @@ static void test_sandbox(Test *t)
         expect(t, "sbchars", istr(a, sbchars("/w\xc3\xa9")), "3");
 
         SbGuard mg = bg;
-        GuardRoot r = {"/w\nx", "/w\nx", 0, 0, 0};
+        GuardRoot r = {"/w\nx", "/w\nx", 0, 0, 0, 0};
         mg.g.roots = push(a, mg.g.roots, r);
         SandboxPlan p = sandboxplan(a, &mg, 0);
         Str err  = {};
@@ -408,7 +408,7 @@ static void test_sandbox(Test *t)
         expect(t, "sbpl control char err", err, "a path holds a control character");
 
         SbGuard qg = bg;
-        GuardRoot q = {"/q/a\"b\\c", "/q/a\"b\\c", 0, 0, 0};
+        GuardRoot q = {"/q/a\"b\\c", "/q/a\"b\\c", 0, 0, 0, 0};
         qg.g.roots = push(a, qg.g.roots, q);
         p    = sandboxplan(a, &qg, 0);
         prof = sandboxsbpl(a, &p, {}, &err);
@@ -469,7 +469,7 @@ static void test_sandbox(Test *t)
         SbGuard mg = bg;
         for (i32 i = 0; i < 300; i++) {
             Str path = concat(a, "/w/g", istr(a, i));
-            GuardRoot r = {path, path, 0, 0, 0};
+            GuardRoot r = {path, path, 0, 0, 0, 0};
             mg.g.roots = push(a, mg.g.roots, r);
         }
         SandboxPlan big   = sandboxplan(a, &mg, 0);

@@ -117,8 +117,9 @@ with `info --format` (`ctruser`) and passes it on as the runtime's
 was made with.
 
 An agent's subagent may run in a container of its own too: the task
-tool's `image` (with `copy`, a folder copied into `/work`, and
-`network`), offered while the engine's runtime answers and a Linux
+tool's `image` (with `copy`, a folder copied into `/work`, though none
+that holds the state directory, and `network`), offered while the
+engine's runtime answers and a Linux
 engine is here (src/hostlink.cpp). The runtime is found when the first
 session that offers task opens, on a thread, and cached in
 `STATE/containers/runtime` for the next start. An image not in

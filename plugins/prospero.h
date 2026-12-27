@@ -349,8 +349,9 @@ enum {
     PROSPERO_PASS  = 0,     // no opinion: as if the plugin weren't there
     PROSPERO_ALLOW = 1,     // run it, without the asks the call would
                             //   raise: as the user's "yes", once. It
-                            //   opens no path the user denied, and
-                            //   lifts none of plan mode's refusals
+                            //   opens no path the user denied, nor
+                            //   Prospero's state directory, and lifts
+                            //   none of plan mode's refusals
     PROSPERO_DENY  = 2,     // refuse it: the model gets the reply as why
     PROSPERO_ASK   = 3,     // ask the user first, with the reply as why;
                             //   an unattended session refuses it
@@ -614,7 +615,8 @@ void prospero_http_close(int handle);
 //   web_fetch: a session whose role lacks the tool gets PROSPERO_EDENIED.
 // - Rules. Inside the session's workspace (its working directory, roots,
 //   grants and scratch) a request runs; outside it, behind a link that
-//   leads out of it, or under a path the user denied, it is asked about.
+//   leads out of it, under a path the user denied, or in Prospero's own
+//   state directory, wherever that is, it is asked about.
 //   A write is refused in the memory folder, and in plan mode but for
 //   the plan file; one to Prospero's configuration (prospero.ini, its
 //   includes, the plugins folder) or to git's control files is asked

@@ -422,9 +422,10 @@ static Slice<Str> skillwalk(Os *os, Arena *a, Str root, b32 win)
 
 // The skills of these directories, by precedence: the first of a name
 // wins, the rest are dropped. A project's may not have the name of one
-// of plugs, the user's plugins' skills.
+// of plugs, the user's plugins' skills. None is a link into Prospero's
+// state directory, state, which an agent that makes one may not read.
 static Skills skillfind(Os *os, Arena *a, Slice<SkillDir> dirs, b32 win,
-                        Slice<Skill> plugs = {})
+                        Slice<Skill> plugs = {}, Str state = {})
 {
     Skills r    = {};
     b32    full = 0;
@@ -447,6 +448,8 @@ static Skills skillfind(Os *os, Arena *a, Slice<SkillDir> dirs, b32 win,
                 break;
             } else if (d->inside.len && !instrinside(os, *a, d->inside, path, win)) {
                 why = "it leads out of the project";
+            } else if (instrstate(os, *a, state, d->path, path, win)) {
+                why = "it leads into Prospero's state directory";
             } else if (st.size > SKILL_BYTES) {
                 why = "it is larger than 256 KiB";
             }

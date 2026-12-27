@@ -3735,9 +3735,10 @@ def command_guard(t):
     other sessions' worktrees while one exists, and on Windows a call
     while the working directory holds a DLL; a write word is absolute; the
     configuration's file, and a directory holding it, are asked about
-    every time, with no always; turning on Bypass mid-ask
-    runs the command, and Bypass refuses a write over the state
-    directory and a denied path. Unattended, an outside path is denied."""
+    every time, with no always, and so are the state directory and one
+    holding it, for a read too; turning on Bypass mid-ask runs the
+    command, and Bypass refuses one over the state directory and a denied
+    path. Unattended, an outside path is denied."""
     P = argvprog(t, t.host.join(t.base, "bin"), "printargs")
     pw = lambda p: pathword(t, p)
     out = t.host.join(t.base, "out")
@@ -3834,20 +3835,36 @@ def command_guard(t):
                 "Prospero's own configuration" in k3["detail"], f"holding it {k3}")
         h.call("answer", sid=sid, req=k3["req"], decision="deny")
         ended(h, sid, 4)
-        st = [x["status"] for x in h.all("tool.end", sid)[-3:]]
-        t.check(st == ["ok", "denied", "denied"], f"statuses {st}")
+        ends = h.all("tool.end", sid)[-3:]
+        t.check([x["status"] for x in ends] == ["ok", "denied", "denied"] and
+                ends[2]["text"].endswith(f" Give paths that leave {t.state} out."),
+                f"results {ends}")
+
+        # So is the state directory, and one that holds it, for a read too,
+        # as a command runs unsandboxed
+        kept = t.host.join(t.state, "kept")
+        cmdgo(h, sid, ["lister", {"args": [kept]}], ["lister", {"args": [t.base, t.base]}],
+              ["lister", {"args": [t.base]}])
+        for path, how in ((kept, "is in"), (t.base, "covers"), (t.base, "covers")):
+            k3 = nextask(h, sid, k3["seq"])
+            t.check(k3["path"] == path and "always" not in k3 and
+                    f" {how} Prospero's own state directory ({t.state}), which" in k3["detail"],
+                    f"{how} it {k3}")
+            h.call("answer", sid=sid, req=k3["req"], decision="allow")
+        ended(h, sid, 5)
+        t.check([x["status"] for x in h.all("tool.end", sid)[-3:]] == ["ok"] * 3, "allowed")
 
         # Refused unasked: a path holding other sessions' worktrees, but
         # only while one is there: an empty directory gives nothing away
         wts = t.host.join(t.work, ".prospero", "worktrees")
         t.host.mkdir(wts)
         cmdgo(h, sid, ["lister", {"args": ["."]}])
-        ended(h, sid, 5)
+        ended(h, sid, 6)
         end = h.all("tool.end", sid)[-1]
         t.check(end["status"] == "ok", f"empty worktrees {end}")
         t.host.mkdir(t.host.join(wts, "other"))
         cmdgo(h, sid, ["lister", {"args": ["."]}])
-        ended(h, sid, 6)
+        ended(h, sid, 7)
         end = h.all("tool.end", sid)[-1]
         t.check(end["status"] == "denied" and end["text"].startswith("Not run: ") and
                 "/.prospero/worktrees, other sessions' worktrees, and lister would be "
@@ -3858,7 +3875,7 @@ def command_guard(t):
         # DLL, which the program could load (on POSIX it runs)
         t.put("x.DLL", "")
         cmdgo(h, sid, ["lister", {"args": ["."]}])
-        ended(h, sid, 7)
+        ended(h, sid, 8)
         end = h.all("tool.end", sid)[-1]
         if t.host.windows:
             t.check(end["status"] == "denied" and end["text"] ==
@@ -3869,27 +3886,31 @@ def command_guard(t):
             t.check(end["status"] == "ok", f"a .DLL on POSIX {end}")
         hostremove(t, t.host.join(t.work, "x.DLL"))
         cmdgo(h, sid, ["lister", {"args": ["."]}])
-        ended(h, sid, 8)
+        ended(h, sid, 9)
         end = h.all("tool.end", sid)[-1]
         t.check(end["status"] == "ok", f"the DLL gone {end}")
 
         # Bypass mid-ask runs it; then it refuses the state directory's
         # holder, and a denied path
         last = k3["seq"]
-        cmdgo(h, sid, ["lister", {"args": [d]}], ["writer", {"args": ["-o", t.base]}])
+        cmdgo(h, sid, ["lister", {"args": [d]}], ["writer", {"args": ["-o", t.base]}],
+              ["lister", {"args": [t.base]}])
         k4 = nextask(h, sid, last)
         t.check(k4["path"] == d, f"asked {k4}")
         t.check(h.call("mode", sid=sid, mode="bypass").get("ok") == 1, "bypass")
-        ended(h, sid, 9)
-        ends = h.all("tool.end", sid)[-2:]
+        ended(h, sid, 10)
+        ends = h.all("tool.end", sid)[-3:]
         t.check(ends[0]["status"] == "ok" and ends[0]["text"].startswith(f"[{pw(d)}]\n"),
                 f"ran {ends[0]}")
         t.check(ends[1]["status"] == "denied" and
                 "would write anywhere in it, and it holds the harness's state directory"
                 in ends[1]["text"], f"state {ends[1]}")
+        t.check(ends[2]["status"] == "denied" and
+                "would read all that is in it, and it holds the harness's state directory"
+                in ends[2]["text"], f"state, read {ends[2]}")
         h.call("grant", sid=sid, path=sec, access="deny")
         cmdgo(h, sid, ["lister", {"args": [sec]}])
-        ended(h, sid, 10)
+        ended(h, sid, 11)
         end = h.all("tool.end", sid)[-1]
         t.check(end["status"] == "denied" and "Permissions pane" in end["text"],
                 f"denied path {end}")
@@ -15764,6 +15785,100 @@ def perms_deny(t):
     t.check(rc == 0, f"headless exit {rc}")
 
 
+@scenario(bound=60)
+def perms_state(t):
+    """A session whose folder holds Prospero's state directory, as one in
+    the home folder does. Each use the file tools make of a path there
+    asks, with no always, though the folder is the session's; searches
+    over it leave it out and say so, and one of a folder there asks. The
+    session's own records are its own. Bypass refuses it all, but lets a
+    subagent read what its parent keeps there. No link in the workspace,
+    an import or a skill, reaches in either."""
+    sj = t.host.join
+    there = sj(t.state, "kept.txt")
+    t.host.mkdir(t.state)
+    t.host.write(there, "hello state\n")
+    t.host.write(sj(t.base, "top.txt"), "hello top\n")
+    t.host.write(sj(t.base, "AGENTS.md"), "Mind @top.txt and @state/kept.txt too.\n")
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.base, model=t.model, endpoint="fake", attended=1)["sid"]
+        other = h.call("new", cwd=t.work, model=t.model, endpoint="fake", attended=1)["sid"]
+        turns = iter(range(1, 99))
+
+        def did(*calls, answer=None):
+            """The results of a turn's calls, each ask answered."""
+            asks, ends = len(h.all("ask", sid)), len(h.all("tool.end", sid))
+            permsgo(h, sid, *calls)
+            turn = next(turns)
+            over = lambda: any(e.get("turn") == turn for e in h.all("turn.end", sid))
+            while answer:
+                h.wait(lambda e: over() or len(h.all("ask", sid)) > asks, 20)
+                if over():
+                    break
+                ask = h.all("ask", sid)[asks]
+                asks += 1
+                t.check(ask["kind"] == "path" and "always" not in ask and
+                        "Prospero's own state directory" in ask["detail"], f"the ask: {ask}")
+                h.call("answer", sid=sid, req=ask["req"], decision=answer)
+            ended(h, sid, turn)
+            t.check(len(h.all("ask", sid)) == asks, f"asked: {h.all('ask', sid)[asks:]}")
+            return h.all("tool.end", sid)[ends:]
+
+        # Nothing asks elsewhere in the folder, nor about its own records
+        own = sj(t.state, "sessions", sid, "events.jsonl")
+        r = did(["write", {"path": "new.txt", "content": "x"}], ["read", {"path": "new.txt"}],
+                ["read", {"path": own}])
+        t.check([e["status"] for e in r] == ["ok"] * 3, f"its own: {r}")
+
+        n = len(h.all("ask", sid))
+        uses = [["read", {"path": there}], ["read", {"path": "state/kept.txt"}],
+                ["write", {"path": "state/new.txt", "content": "x"}],
+                ["edit", {"path": there, "old_string": "hello", "new_string": "bye"}],
+                ["read", {"path": sj(t.state, "sessions", other, "events.jsonl")}],
+                ["glob", {"pattern": "*", "path": "state"}]]
+        r = did(*uses, answer="deny")
+        t.check(len(h.all("ask", sid)) == n + len(uses) and
+                [e["status"] for e in r] == ["denied"] * len(uses), f"each asked about: {r}")
+        t.check(t.host.read(there) == "hello state\n" and
+                t.host.read(sj(t.state, "new.txt")) is None, "nothing changed")
+        r = did(*uses[:2], ["grep", {"pattern": "hello", "path": "state"}], answer="allow")
+        t.check(all(e["status"] == "ok" and "hello state" in e["text"] for e in r) and
+                "left out" not in r[2]["text"], f"allowed, once each: {r}")
+
+        # But of a search over it, results in the session's own records stay
+        r = did(["grep", {"pattern": "^hello (top|state)$", "path": "."}],
+                ["glob", {"pattern": "**/*.{txt,jsonl}"}])
+        t.check(all("top.txt" in e["text"] and "kept.txt" not in e["text"] and
+                    other not in e["text"] and
+                    "[results in Prospero's own state directory were left out]" in e["text"]
+                    for e in r) and f"{sid}/events.jsonl" in r[1]["text"],
+                f"left out of a search: {r}")
+        t.check(h.call("grant", sid=sid, path=t.state, access="write").get("ok") == 0, "no grant")
+
+        ins = h.all("instructions", sid)[0]
+        t.check([os.path.basename(f["path"].replace("\\", "/")) for f in ins["files"]] ==
+                ["AGENTS.md", "top.txt"] and len(ins.get("skipped", [])) == 1 and
+                "kept.txt" in ins["skipped"][0], f"instructions: {ins}")
+
+        h.call("mode", sid=sid, mode="bypass")
+        r = did(*uses, ["read", {"path": own}], ["write", {"path": "new.txt", "content": "y"}])
+        t.check([e["status"] for e in r] == ["denied"] * len(uses) + ["ok"] * 2 and
+                all("the harness's state directory" in e["text"] for e in r[:-2]) and
+                "would read the harness's state directory" in r[0]["text"], f"in Bypass: {r}")
+        r = did(["grep", {"pattern": "^hello (top|state)$", "path": "."}])
+        t.check("top.txt" in r[0]["text"] and "kept.txt" not in r[0]["text"], f"a search: {r}")
+
+        told = json.dumps([["read", {"path": own}], ["read", {"path": there}]])
+        did(["task", {"description": "Child", "prompt": told,
+                      "model": t.model.replace("perms_state", "perms_state_b")}])
+        kid = [e for e in h.all("tool.end") if e["sid"] not in (sid, other)]
+        t.check([e["status"] for e in kid] == ["ok", "denied"], f"a subagent's: {kid}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
 @scenario(bound=30)
 def perms_tree(t):
     """A pane grant holds for a subagent started after it, logged there
@@ -19250,8 +19365,9 @@ def bypass_desktop(t):
 
 @scenario(bound=20)
 def bypass_state(t):
-    """Bypass mode refuses writes under the state directory, but for the
-    plan file; Build still asks about them, and Plan writes the plan file."""
+    """Bypass mode refuses reads and writes under the state directory, but
+    for the session's own records, to read, and its plan file; Build still
+    asks about them, and Plan writes the plan file."""
     h = t.headless()
     try:
         sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake", attended=1)["sid"]
@@ -19263,11 +19379,13 @@ def bypass_state(t):
             ("write", {"path": junk, "content": "junk"}),
             ("write", {"path": plan, "content": "# Plan"}),
             ("write", {"path": t.host.join(sdir, "events.jsonl"), "content": "{}"}),
-            ("read", {"path": t.host.join(sdir, "events.jsonl")})))
+            ("read", {"path": t.host.join(sdir, "events.jsonl")}),
+            ("read", {"path": junk})))
         ended(h, sid, 1)
         te = h.all("tool.end", sid)
-        t.check([e["status"] for e in te] == ["denied", "ok", "denied", "ok"],
+        t.check([e["status"] for e in te] == ["denied", "ok", "denied", "ok", "denied"],
                 f"statuses: {[(e['status'], e['text'][:80]) for e in te]}")
+        t.check("would read the harness's state directory" in te[4]["text"], f"why: {te[4]}")
         t.check("under the harness's state directory" in te[0]["text"] and
                 "Write somewhere else" in te[0]["text"], f"why: {te[0]['text']}")
         t.check(not h.all("ask", sid), "nothing asked")
@@ -29306,20 +29424,21 @@ def plugin_pass(t):
 def plugin_allow(t):
     """A plugin that allows a call answers the ask it raises, a read
     outside the workspace, even unattended, as the plugin; a write to the
-    configuration is still the user's to allow."""
+    configuration is still the user's to allow, and so is a read in
+    Prospero's state directory."""
     out = t.host.join(t.base, "outside.txt")
     t.host.write(out, "from outside\n")
     plugin(t, "x", "testplug", mode="allow")
     r = t.run()
     t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
     ends = r.all("tool.end")
-    t.check([e["status"] for e in ends] == ["ok", "denied"], f"statuses {ends}")
+    t.check([e["status"] for e in ends] == ["ok", "denied", "denied"], f"statuses {ends}")
     if ends:
         t.check("from outside" in ends[0]["text"], f"read: {ends[0]}")
     answers = r.all("answer")
-    t.check(len(answers) == 2 and answers[0].get("by") == "plugin" and
-            answers[0].get("note") == "x" and answers[0].get("decision") == "allow" and
-            answers[1].get("by") == "policy", f"answered: {answers}")
+    t.check([a.get("by") for a in answers] == ["plugin", "policy", "policy"] and
+            answers[0].get("note") == "x" and answers[0].get("decision") == "allow",
+            f"answered: {answers}")
     t.check("[plugin x]" in t.host.read(t.config), "the configuration kept")
 
 

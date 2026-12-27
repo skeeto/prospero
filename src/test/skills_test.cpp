@@ -147,6 +147,24 @@ static void test_skills(Test *t)
         expect(t, "plugin skipped", concat(a, istr(a, ps.skipped.len), istr(a, told)), "31");
     }
 
+    // One that is a link into the state directory is none, in a project
+    // that holds that directory or in the user's own folder
+    {
+        os_mkdirs(os, *a, "/r/st");
+        os_write(os, *a, "/r/st/key", "secret\n");
+        vlink(os, "/r/.claude/skills/far/SKILL.md", "/r/st/key");
+        vlink(os, "/u/skills/mine/SKILL.md", "/r/st/key");
+        Skills ls = skillfind(os, a, dirs, 0, {}, "/r/st");
+        expect(t, "state found", skillnames(a, ls.list), "far near");
+        b32 told = 0;
+        for (iz i = 0; i < ls.skipped.len; i++) {
+            told |= ls.skipped[i] == "/r/.claude/skills/far/SKILL.md: it leads into Prospero's "
+                                     "state directory";
+        }
+        expect(t, "state skipped", concat(a, istr(a, ls.skipped.len), istr(a, told)), "41");
+        os->links = os->links->next->next;
+    }
+
     // A text a plugin gives: its frontmatter left out, if it has any
     {
         static struct { Str text; Str want; } bodies[] = {
