@@ -302,11 +302,13 @@ auto_resume`), also in a session that isn't open. Nobody watches such a
 turn, so what would ask you is denied, but what the session may do
 without asking, it does: mind that before you have an agent wait for
 what strangers may send. Once it has read such text, it can't message
-your other sessions, nor save memories, until you prompt it again. With
-the example `inbox`, messages that your phone, a script or a mail sends
-to a topic of [ntfy](https://ntfy.sh) come to the agent that asks for
-them with its tool. View → Plugins says what such a plugin waits for,
-and why it fails if it does.
+your other sessions, nor save memories, until you write to it again or
+answer a question of its own. It may still change the project's files,
+though, such as `AGENTS.md`, which they read. With the example `inbox`,
+messages that your phone, a script or a mail sends to a topic of
+[ntfy](https://ntfy.sh) come to the agent that asks for them with its
+tool. View → Plugins says what such a plugin waits for, and why it fails
+if it does.
 
 A plugin that you write, built with its debug info, can be debugged.
 Debug, in the Plugins pane or in the Files pane over its source, loads

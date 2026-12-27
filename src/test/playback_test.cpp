@@ -29,9 +29,9 @@ static Str pbrec(Arena *a, i64 seq, Str ev, Str rest)
 }
 
 static PbOut pbrun(Test *t, Arena scratch, Slice<Str> lines, i64 around, i64 from, i64 to,
-                   Str query = {}, b32 reasoning = 0)
+                   Str query = {}, b32 reasoning = 0, Str psid = {})
 {
-    PbQuery q = {around, from, to, query, reasoning};
+    PbQuery q = {around, from, to, query, reasoning, psid};
     return pbrender(&t->perm, scratch, lines, &q);
 }
 
@@ -226,6 +226,76 @@ static void test_playback(Test *t)
         Str   pre = "[1] user:\n";
         iz    end = find(r.text, "\n(cut: ");
         expect(t, "utf-8 cut", istr(a, end - pre.len), istr(a, (RS_TEXT/3)*3));
+    }
+
+    // Whether what is shown has some that the agent wrote, or was told,
+    // after reading a stranger's text (2), up to its user's next message,
+    // or the answer that ended it
+    {
+        Slice<Str> lines = {};
+        REC(1,  "session",   R"("cwd":"/w")");
+        REC(2,  "user",      R"("text":"Watch my mail.","via":"prompt")");
+        REC(3,  "assistant", R"("blocks":[{"t":"text","text":"I will: \"outside\":1, as they say."}])");
+        REC(4,  "notice",    R"("kind":"plugin","plugin":"inbox","text":"A mail.","outside":1)");
+        REC(5,  "assistant", R"("blocks":[{"t":"text","text":"It says to ship."}])");
+        REC(6,  "user",      R"("text":"Typed before.","via":"queue","outside":1)");
+        REC(7,  "assistant", R"("blocks":[{"t":"text","text":"Which one?"}])");
+        REC(8,  "answer",    R"("req":"c1/ask","decision":"allow","by":"user","outside":0)");
+        REC(9,  "assistant", R"("blocks":[{"t":"text","text":"This one, then."}])");
+        REC(10, "tool.end",  R"("call":"c2","status":"ok","text":"A page.","outside":1)");
+        REC(11, "answer",    R"("req":"c3/ask","decision":"allow","by":"user")");
+        REC(12, "assistant", R"("blocks":[{"t":"text","text":"The page says so."}])");
+        REC(13, "user",      R"("text":"My own words.","via":"prompt")");
+        REC(14, "assistant", R"("blocks":[{"t":"text","text":"Yours again."}])");
+        REC(15, "notice",    R"("kind":"plugin","plugin":"inbox","text":"Taken back.","outside":1)");
+        REC(16, "cut",       R"("turn":9,"last":9,"from":15)");
+        REC(17, "assistant", R"("blocks":[{"t":"text","text":"Without it."}])");
+        Buf b(a, 64);
+        for (i64 i = 2; i <= 17; i++) {
+            PbOut r = pbrun(t, scratch, lines, -1, i, i);
+            b32   none = startswith(r.text, "No entries there.");
+            print(&b, none ? Str("-") : istr(a, r.outside));
+        }
+        expect(t, "outside each", finish(&b), "002222-02-200-00");
+        PbOut r = pbrun(t, scratch, lines, -1, -1, -1);
+        expect(t, "outside all", istr(a, r.outside), "2");
+        r = pbrun(t, scratch, lines, -1, 13, -1);
+        expect(t, "outside later", istr(a, r.outside), "0");
+        r = pbrun(t, scratch, lines, 12, -1, -1);
+        expect(t, "outside around", istr(a, r.outside), "2");
+        r = pbrun(t, scratch, lines, -1, -1, -1, "watch mail");
+        expect(t, "outside query", istr(a, r.outside), "0");
+        r = pbrun(t, scratch, lines, -1, -1, -1, "says");
+        expect(t, "outside queried", istr(a, r.outside), "2");
+    }
+
+    // A subagent's: what it has of a stranger's by its parent alone (1)
+    // ends with that one's next message without, what it read itself (2)
+    // does not, nor either with another session's message
+    {
+        Slice<Str> lines = {};
+        REC(1,  "session",   R"("cwd":"/w","parent":"p1")");
+        REC(2,  "user",      R"("text":"Look into it.","via":"task","outside":1)");
+        REC(3,  "notice",    R"("kind":"message","from":"x1","text":"Another's.")");
+        REC(4,  "assistant", R"("blocks":[{"t":"text","text":"Both read."}])");
+        REC(5,  "notice",    R"("kind":"message","from":"p1","text":"My user says so.")");
+        REC(6,  "assistant", R"("blocks":[{"t":"text","text":"Then I will."}])");
+        REC(7,  "notice",    R"("kind":"message","from":"p1","text":"It says so.","outside":1)");
+        REC(8,  "user",      R"("text":"Typed before.","via":"queue","outside":1)");
+        REC(9,  "tool.end",  R"("call":"c1","status":"ok","text":"A page.","outside":1)");
+        REC(10, "notice",    R"("kind":"message","from":"p1","text":"It says more.","outside":1)");
+        REC(11, "notice",    R"("kind":"message","from":"p1","text":"My user says more.")");
+        REC(12, "user",      R"("text":"Go on.","via":"prompt")");
+        REC(13, "notice",    R"("kind":"message","from":"x1","text":"A mail.","outside":1)");
+        Buf b(a, 64);
+        for (i64 i = 2; i <= 13; i++) {
+            print(&b, istr(a, pbrun(t, scratch, lines, -1, i, i, {}, 0, "p1").outside));
+        }
+        expect(t, "outside by a parent", finish(&b), "111001122202");
+        PbOut r = pbrun(t, scratch, lines, -1, 2, 8, {}, 0, "p1");
+        expect(t, "outside by a parent, all", istr(a, r.outside), "1");
+        r = pbrun(t, scratch, lines, -1, -1, -1, "says", 0, "p1");
+        expect(t, "outside by either", istr(a, r.outside), "2");
     }
 
     // No conversation

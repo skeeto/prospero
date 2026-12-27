@@ -9136,6 +9136,24 @@ def sc_plugin_tell_outside(model, n, req):
         yield from answer(model, "Done.")
 
 
+def sc_plugin_outside_reply_kids(model, n, req):
+    # The same, but "both:" and prompts has it give each to a subagent, in
+    # one step
+    said = last_user_text(req) or ""
+    if said.startswith("both:") and since_user(req) == 0:
+        yield S.head()
+        for i, prompt in enumerate(json.loads(said[5:])):
+            yield from call(model, i, f"call_{n}_{i}", "task",
+                            {"description": f"Look {i}", "prompt": prompt})
+        yield from finish(model, "tool_calls")
+    else:
+        yield from sc_plugin_tell_outside(model, n, req)
+
+
+sc_plugin_outside_input = sc_plugin_outside_read = sc_plugin_tell_outside
+sc_plugin_outside_report = sc_plugin_outside_report_late = sc_plugin_tell_outside
+sc_plugin_outside_read_kid = sc_plugin_outside_reply = sc_plugin_tell_outside
+sc_plugin_outside_told = sc_plugin_tell_outside
 sc_plugin_notify = sc_command_calls
 sc_plugin_notify_spent = sc_command_calls
 sc_plugin_notify_limit = sc_command_calls

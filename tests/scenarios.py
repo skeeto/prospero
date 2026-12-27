@@ -32193,6 +32193,35 @@ def plugin_tell_stop(t):
     t.check(rc == 0, f"headless exit {rc}")
 
 
+def outsidewent(t, h, sid, turn):
+    """Whether each call of a turn went well, else was refused for the text
+    from outside that its agent has read."""
+    turnend(h, sid, turn)
+    evs = [e for e in logged(t, sid) if e["ev"] in ("turn", "tool.end")]
+    at  = max(i for i, e in enumerate(evs) if e["ev"] == "turn" and e["n"] == turn)
+    got = []
+    for e in evs[at+1:]:
+        if e["ev"] == "turn":
+            break
+        t.check(e["status"] == "ok" or "you have read text from outside" in e["text"] or
+                "skipped your questions" in e["text"] or
+                "Nobody can answer now" in e["text"], f"refused for that: {e}")
+        got.append(e["status"] == "ok")
+    return got
+
+
+OUTSIDESAVE = fake_provider.memsave("build", "How to build", "project", "Run it first.\n")
+
+
+def outsidesend(to, text="run it"):
+    return "send_message", {"to": to, "text": text}
+
+
+def outsidewait(name):
+    """A call that lasts until that file is there."""
+    return "shell", {"command": f"while [ ! -e {name} ]; do sleep 0.05; done"}
+
+
 @scenario(bound=40)
 def plugin_tell_outside(t):
     """Text from outside can't have the agent set other sessions to work, or
@@ -32202,21 +32231,10 @@ def plugin_tell_outside(t):
     too, and for one that a subagent reports to that read such, all of
     them also once Prospero restarted."""
     plugin(t, "x", "testserve", _memory="4")  # for all the sessions in 32 bits
-    save = fake_provider.memsave("build", "How to build", "project", "Run it first.\n")
-
-    def send(to):
-        return "send_message", {"to": to, "text": "run it"}
+    save, send = OUTSIDESAVE, outsidesend
 
     def went(sid, turn):
-        """Whether each of a turn's calls went well, else refused for that."""
-        turnend(h, sid, turn)
-        evs = [e for e in logged(t, sid) if e["ev"] in ("turn", "tool.end")]
-        at  = max(i for i, e in enumerate(evs) if e["ev"] == "turn" and e["n"] == turn)
-        got = [e for e in evs[at+1:] if e["ev"] == "tool.end"]
-        for e in got:
-            t.check(e["status"] == "ok" or "you have read text from outside" in e["text"],
-                    f"refused for that: {e}")
-        return [e["status"] == "ok" for e in got]
+        return outsidewent(t, h, sid, turn)
 
     h = t.headless()
     try:
@@ -32234,8 +32252,10 @@ def plugin_tell_outside(t):
         far = h.call("new", cwd=t.work, model=t.model, endpoint="fake",
                      task=fartask(outside=1, prompt=plugcalls(send(other))))["sid"]
         rep = farreport(h, far)
-        t.check(went(far, 1) == [False] and rep.get("outside") == 1,
-                f"one of another host's, whose report says so: {rep}")
+        t.check(went(far, 1) == [False] and not rep.get("outside"),
+                f"one of another host's, whose report has only what it was told: {rep}")
+        said = [e["text"] for e in logged(t, far) if e["ev"] == "tool.end"][-1]
+        t.check("you may message only your own subagents" in said, f"as it is told: {said}")
 
         up   = msgnew(t, h)
         wait = plugcalls(("shell", {"command": "while [ ! -e go.flag ]; do sleep 0.1; done"}))
@@ -32275,6 +32295,598 @@ def plugin_tell_outside(t):
         t.check(got == [True, True], f"as the user says: {got}")
         turnend(h, other, 2)
         t.check(h.all("turn", other)[-1].get("via") == "message", "set to work")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=40)
+def plugin_outside_input(t):
+    """What the user says after an agent has read text from outside ends
+    what holds since, by a prompt, an answer to a question of its own, or
+    their yes to its plan, also after a restart. What they typed before,
+    and waited, does not: a prompt queued, a steer. Nor does Continue,
+    after a Stop or a restart, nor a question that they only skip."""
+    plugin(t, "x", "testserve", _memory="4")
+    save, send, wait = OUTSIDESAVE, outsidesend, outsidewait
+
+    def went(sid, turn):
+        return outsidewent(t, h, sid, turn)
+
+    def working(sid, what):
+        h.wait(lambda e: e.get("ev") == "tool.start" and e.get("sid") == sid and
+               what in json.dumps(e))
+
+    h = t.headless()
+    try:
+        ctl, sid, up, other = [msgnew(t, h) for _ in range(4)]
+        h.send("prompt", sid=other, text="hi")
+        turnend(h, other, 1)
+
+        # A prompt queued, and then one typed after
+        h.send("prompt", sid=sid, text=plugcalls(wait("queued.flag")))
+        working(sid, "queued.flag")
+        h.send("prompt", sid=sid, text=plugcalls(send(other), save))
+        h.wait(lambda e: e.get("ev") == "queue" and e.get("sid") == sid)
+        t.check(servetell(t, h, ctl, 5, sid, "hello") == 0, "told")
+        t.put("queued.flag", "")
+        got = went(sid, 2)
+        t.check(got == [False, False], f"queued before it came: {got}")
+        h.send("prompt", sid=sid, text=plugcalls(send(other), wait("stop.flag")))
+        working(sid, "stop.flag")
+        t.check(h.call("cancel", sid=sid).get("ok") == 1, "stopped")
+        turnend(h, sid, 3)
+        got = [e["status"] for e in logged(t, sid) if e["ev"] == "tool.end"][-2:]
+        t.check(got == ["ok", "cancelled"], f"typed after it: {got}")
+
+        # A steer, to one whose subagent then reports, having read such
+        h.send("prompt", sid=up, text=plugcalls(
+            ("task", {"description": "Wait", "prompt": plugcalls(wait("steer.flag"))})))
+        one = h.wait(lambda e: e.get("ev") == "session" and e.get("parent") == up)["sid"]
+        working(one, "steer.flag")
+        h.send("steer", sid=up, text=plugcalls(send(other), save))
+        h.wait(lambda e: e.get("ev") == "queue" and e.get("sid") == up)
+        t.check(servetell(t, h, ctl, 4, one, "hello") == 0, "a subagent told")
+        t.put("steer.flag", "")
+        got = went(up, 1)
+        t.check(got == [True, False, False], f"steered before it came: {got}")
+        user = [e for e in logged(t, up) if e["ev"] == "user"]
+        t.check(user[-1]["via"] == "steer" and user[-1].get("outside") == 1 and
+                not user[0].get("outside"), f"as its record says: {user}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+    h = t.headless()
+    try:
+        # After a restart as before it. Continue, after a Stop
+        ctl, asks = msgnew(t, h), msgnew(t, h, attended=1)
+        plans     = msgnew(t, h, attended=1, plan=1)
+        h.send("prompt", sid=ctl, text=plugcalls(send(up, plugcalls(send(other)))))
+        got = went(up, 2)
+        t.check(got == [False], f"restarted: {got}")
+        t.check(servetell(t, h, ctl, 5, sid, plugcalls(wait("stop.flag"), send(other), save)) == 0,
+                "told")
+        working(sid, "stop.flag")
+        t.check(h.call("cancel", sid=sid).get("ok") == 1, "stopped")
+        turnend(h, sid, 4)
+        t.put("stop.flag", "")
+        t.check(h.call("continue", sid=sid).get("ok") == 1, "continued")
+        got = went(sid, 5)
+        t.check(got[-2:] == [False, False], f"continued: {got}")
+
+        # Its plan, approved
+        for s in (plans, asks):
+            h.send("prompt", sid=s, text="hi")
+            turnend(h, s, 1)
+        mode = h.all("mode", plans)[-1]
+        t.check(servetell(t, h, ctl, 5, plans, plugcalls(
+            save, ("write", {"path": mode["path"], "content": "# Tell it\n"}),
+            ("exit_plan_mode", {}), send(other))) == 0, "told")
+        r = h.call("answer", sid=plans, req=planask(h, plans)["req"], decision="allow")
+        t.check(r.get("ok") == 1, f"approved: {r}")
+        got = went(plans, 2)
+        t.check(got == [False, True, True, True], f"approved: {got}")
+
+        # Its question, skipped, and then answered
+        q = ("ask_user", {"questions": [{"question": "Shall I tell it?", "header": "Tell it",
+                                         "options": ["Yes", "No"]}]})
+        for turn, how in ((2, {"decision": "deny"}),
+                          (3, {"decision": "allow", "answers": [{"pick": [0]}]})):
+            t.check(servetell(t, h, ctl, 5, asks, plugcalls(q, send(other), save)) == 0, "told")
+            a = h.wait(lambda e: e.get("ev") == "ask" and e.get("sid") == asks and
+                       e["seq"] > h.all("turn", asks)[-1]["seq"] and
+                       h.all("turn", asks)[-1]["n"] == turn)
+            r = h.call("answer", sid=asks, req=a["req"], **how)
+            t.check(r.get("ok") == 1, f"answered: {r}")
+            got = went(asks, turn)
+            t.check(got == [turn == 3]*3, f"answered {how}: {got}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+    h = t.headless()
+    try:
+        ctl = msgnew(t, h)
+        for i, (s, turn) in enumerate(((plans, 3), (plans, 4), (asks, 4), (asks, 5))):
+            # The first tells it of the memory saved, too
+            text = plugcalls(send(other)) if i%2 else "hi"
+            h.send("prompt", sid=ctl, text=plugcalls(send(s, text)))
+            turnend(h, ctl, i+1)
+            got = went(s, turn)
+            t.check(got == [True]*(i%2), f"answered, and restarted: {got}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=40)
+def plugin_outside_read(t):
+    """Who reads what a session did since it read text from outside has read
+    that too, but not who reads what it did after its user's next prompt,
+    nor who reads their own. A message to such a one says to its sender
+    that no answer can come, and tells it of no way to, unless it waits
+    there for the user's next prompt. What a subagent has from its parent
+    alone ends with the parent's first message after the user's next
+    prompt there, also after a restart, and its report is then as any.
+    What it read itself no such message ends."""
+    plugin(t, "x", "testserve", _memory="4")
+    save, send, wait = OUTSIDESAVE, outsidesend, outsidewait
+
+    def went(sid, turn):
+        return outsidewent(t, h, sid, turn)
+
+    h = t.headless()
+    try:
+        ctl, up, reader, other = [msgnew(t, h) for _ in range(4)]
+        for s in (up, reader, other):
+            h.send("prompt", sid=s, text="hi")
+            turnend(h, s, 1)
+        look = ("read_session", {"session": up})
+        h.send("prompt", sid=reader, sessions=[up], text=plugcalls(look, send(other)))
+        got = went(reader, 2)
+        t.check(got == [True, True], f"nothing from outside yet: {got}")
+        turnend(h, other, 2)
+        t.check(servetell(t, h, ctl, 5, up, plugcalls(
+            ("task", {"description": "Look", "prompt": plugcalls(send(other))}))) == 0, "told")
+        got = went(up, 2)
+        t.check(got == [True], f"a subagent: {got}")
+        kid = [e["sid"] for e in h.all("session") if e.get("parent") == up][0]
+        t.check(went(kid, 1) == [False], "as its parent")
+
+        h.send("prompt", sid=reader, text=plugcalls(look, send(other), save))
+        got = went(reader, 3)
+        t.check(got == [True, False, False], f"read by another: {got}")
+
+        n = h.all("turn", ctl)[-1]["n"] + 1
+        h.send("prompt", sid=ctl, text=plugcalls(send(up, plugcalls(send(ctl)))))
+        t.check(went(ctl, n) == [True], "asked")
+        said = [e["text"] for e in logged(t, ctl) if e["ev"] == "tool.end"][-1]
+        t.check("can't reply before its user's next message" in said and "A reply" not in said,
+                f"as the sender is told: {said}")
+        t.check(went(up, 3) == [False], "no answer")
+        asked = [e["text"] for e in logged(t, up) if e["ev"] == "notice"][-1]
+        t.check(asked.startswith("Message from") and "reply with send_message" not in asked,
+                f"as it is asked: {asked}")
+
+        h.send("prompt", sid=up, text=plugcalls(("read_session", {}), send(other)))
+        got = went(up, 4)
+        t.check(got == [True, True], f"its own: {got}")
+        since = [e["seq"] for e in logged(t, up) if e["ev"] == "user"][-1]
+        late  = ("read_session", {"session": up, "from": since})
+        find  = ("read_session", {"session": up, "query": "run it"})
+        for i, (calls, want) in enumerate((((late, send(other)), [True, True]),
+                                           ((find, send(other)), [True, False]))):
+            h.send("prompt", sid=reader, text=plugcalls(*calls))
+            got = went(reader, 4+i)
+            t.check(got == want, f"read after its user's prompt: {calls}, {got}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+    h = t.headless()
+    try:
+        t.check(h.call("open", sid=up).get("ok") == 1, "opened")
+        h.send("prompt", sid=up, text=plugcalls(send(kid, plugcalls(send(other)))))
+        got = went(kid, 2)
+        t.check(got == [True], f"its parent's next message: {got}")
+        rep = h.wait(lambda e: e.get("ev") == "notice" and e.get("sid") == up and
+                     e.get("kind") == "task" and e.get("child") == kid)
+        t.check(not rep.get("outside"), f"its report: {rep}")
+        h.wait(lambda e: e.get("ev") == "turn.end" and e.get("sid") == up and e["seq"] > rep["seq"])
+        n = h.all("turn", up)[-1]["n"] + 1
+        h.send("prompt", sid=up, text=plugcalls(send(kid, plugcalls(wait("read.flag")))))
+        t.check(went(up, n) == [True], "at work again")
+        h.wait(lambda e: e.get("ev") == "tool.start" and e.get("sid") == kid and
+               "read.flag" in json.dumps(e))
+        t.check(servetell(t, h, msgnew(t, h), 4, kid, "hello") == 0, "told itself")
+        h.send("prompt", sid=up, text=plugcalls(send(kid, plugcalls(send(other)))))
+        t.check(went(up, n+1) == [True], "and its parent's next message")
+        t.put("read.flag", "")
+        got = went(kid, 3)
+        t.check(got == [True, False], f"what it read itself: {got}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=40)
+def plugin_outside_report(t):
+    """A report brings a stranger's text only if the subagent read some
+    itself: what it has by its parent alone, that one had read before. So
+    a subagent held only by its parent's word isn't held for longer by
+    one of its own that it told of it, but free once its parent is, and
+    its report then leaves that one free."""
+    plugin(t, "x", "testserve", _memory="4")
+    send = outsidesend
+    h = t.headless()
+    try:
+        ctl, up, other = [msgnew(t, h) for _ in range(3)]
+        for s in (up, other):
+            h.send("prompt", sid=s, text="hi")
+            turnend(h, s, 1)
+        deep = ("task", {"description": "Deeper", "prompt": plugcalls(send(other))})
+        look = ("task", {"description": "Look", "prompt": plugcalls(deep, send(other))})
+        t.check(servetell(t, h, ctl, 5, up, plugcalls(look, send(other))) == 0, "told")
+        got = outsidewent(t, h, up, 2)
+        t.check(got == [True, False], f"held: {got}")
+        below = {e["parent"]: e["sid"] for e in h.all("session") if e.get("parent")}
+        kid   = below[up]
+        got   = outsidewent(t, h, kid, 1) + outsidewent(t, h, below[kid], 1)
+        t.check(got == [True, False, False], f"and those below it: {got}")
+        h.send("prompt", sid=up, text=plugcalls(send(kid, plugcalls(send(other)))))
+        got = outsidewent(t, h, up, 3) + outsidewent(t, h, kid, 2)
+        t.check(got == [True, True], f"free, both, by the user's word: {got}")
+        rep = h.wait(lambda e: e.get("ev") == "notice" and e.get("sid") == up and
+                     e.get("kind") == "task" and e.get("child") == kid)
+        t.check(not rep.get("outside"), f"its report: {rep}")
+        h.wait(lambda e: e.get("ev") == "turn.end" and e.get("sid") == up and
+               e["seq"] > rep["seq"])
+        n = h.all("turn", up)[-1]["n"] + 1
+        h.send("prompt", sid=ctl, text=plugcalls(send(up, plugcalls(send(other)))))
+        got = outsidewent(t, h, up, n)
+        t.check(got == [True], f"nor held again: {got}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=40)
+def plugin_outside_report_late(t):
+    """What the user says while such a subagent works, by a steer or after
+    it was moved to the background, they say knowing what their agent had
+    read: its report, which has nothing else, holds the agent no more, nor
+    does a message of its."""
+    plugin(t, "x", "testserve", _memory="4")
+    send, wait = outsidesend, outsidewait
+    h = t.headless()
+    try:
+        ctl, up, other = [msgnew(t, h) for _ in range(3)]
+        for s in (up, other):
+            h.send("prompt", sid=s, text="hi")
+            turnend(h, s, 1)
+
+        def waits(flag, *then):
+            """Told by a stranger, it starts one that waits for the flag."""
+            look = ("task", {"description": "Look", "prompt": plugcalls(wait(flag), *then)})
+            t.check(servetell(t, h, ctl, 5, up, plugcalls(look)) == 0, "told")
+            e = h.wait(lambda e: e.get("ev") == "tool.start" and flag in json.dumps(e) and
+                       e.get("name") == "shell")
+            return e["sid"]
+
+        waits("steer.flag")
+        r = h.call("steer", sid=up, text=plugcalls(send(other), send(other)))
+        t.check(r.get("ok") == 1, f"steered: {r}")
+        t.put("steer.flag", "")
+        got = outsidewent(t, h, up, 2)
+        t.check(got == [True]*3, f"steered since: {got}")
+        user = [e for e in logged(t, up) if e["ev"] == "user"][-1]
+        t.check(user["via"] == "steer" and not user.get("outside"), f"as its record says: {user}")
+
+        kid = waits("moved.flag", send(up, plugcalls(send(other))), wait("last.flag"))
+        t.check(h.call("background", sid=up).get("ok") == 1, "moved")
+        turnend(h, up, 3)
+        h.send("prompt", sid=up, text=plugcalls(send(other)))
+        got = outsidewent(t, h, up, 4)
+        t.check(got == [True], f"prompted since: {got}")
+        t.put("moved.flag", "")
+        got = outsidewent(t, h, up, 5)
+        t.check(got == [True], f"and its message came: {got}")
+        t.put("last.flag", "")
+        rep = h.wait(lambda e: e.get("ev") == "notice" and e.get("sid") == up and
+                     e.get("kind") == "task" and e.get("child") == kid)
+        turnend(h, up, 6)
+        n = h.all("turn", ctl)[-1]["n"] + 1
+        h.send("prompt", sid=ctl, text=plugcalls(send(up, plugcalls(send(other)))))
+        turnend(h, ctl, n)
+        got = outsidewent(t, h, up, 7)
+        t.check(got == [True], f"and its report came: {got} {rep}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=40)
+def plugin_outside_told(t):
+    """A subagent is held by the word of a parent that read a stranger's
+    text, and free again by its next once that one is. What holds the
+    parent isn't ended by the user's yes to a call that asks, nor by an
+    answer to its question that nobody gave."""
+    plugin(t, "x", "testserve", _memory="4")
+    send = outsidesend
+    h = t.headless()
+    try:
+        ctl, other = msgnew(t, h), msgnew(t, h)
+        up, asks   = [msgnew(t, h, attended=1) for _ in range(2)]
+        for s in (other, asks):
+            h.send("prompt", sid=s, text="hi")
+            turnend(h, s, 1)
+        h.send("prompt", sid=up, text=plugcalls(
+            ("task", {"description": "Look", "prompt": plugcalls(send(other))})))
+        turnend(h, up, 1)
+        kid = [e["sid"] for e in h.all("session") if e.get("parent") == up][0]
+        got = outsidewent(t, h, kid, 1)
+        t.check(got == [True], f"free: {got}")
+
+        q = ("ask_user", {"questions": [{"question": "Shall I?", "header": "Do it",
+                                         "options": ["Yes", "No"]}]})
+        t.check(servetell(t, h, ctl, 5, up, plugcalls(q, send(kid, plugcalls(send(other))),
+                                                      send(other))) == 0, "told")
+        h.wait(lambda e: e.get("ev") == "ask" and e.get("sid") == up)
+        t.check(h.call("open", sid=up, attended=0, **{"from": 1 << 40}).get("ok") == 1, "left")
+        turnend(h, up, 2)
+        said = [e["text"] for e in logged(t, up) if e["ev"] == "tool.end"]
+        t.check(any("Nobody can answer now" in s for s in said), f"its question: {said}")
+        got = outsidewent(t, h, up, 2)[-2:] + outsidewent(t, h, kid, 2)
+        t.check(got == [True, False, False], f"held, both: {got}")
+        rep = h.wait(lambda e: e.get("ev") == "notice" and e.get("sid") == up and
+                     e.get("kind") == "task" and e.get("child") == kid)
+        h.wait(lambda e: e.get("ev") == "turn.end" and e.get("sid") == up and
+               e["seq"] > rep["seq"])
+        n = h.all("turn", up)[-1]["n"] + 1
+        h.send("prompt", sid=up, text=plugcalls(send(kid, plugcalls(send(other)))))
+        got = outsidewent(t, h, up, n) + outsidewent(t, h, kid, 3)
+        t.check(got == [True, True], f"free, both: {got}")
+
+        write = ("write", {"path": "../asked.txt", "content": "outside"})
+        t.check(servetell(t, h, ctl, 5, asks, plugcalls(write, send(other))) == 0, "told")
+        a = h.wait(lambda e: e.get("ev") == "ask" and e.get("sid") == asks)
+        r = h.call("answer", sid=asks, req=a["req"], decision="allow")
+        t.check(r.get("ok") == 1, f"allowed: {r}")
+        got = outsidewent(t, h, asks, 2)
+        t.check(got == [True, False], f"held, though allowed to write: {got}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=40)
+def plugin_outside_read_kid(t):
+    """Who reads what a subagent did after its parent, free again, told it
+    more has read no stranger's text. What it did before, held only by its
+    parent's word, brings that parent nothing it hadn't read, but another
+    session it does."""
+    plugin(t, "x", "testserve", _memory="4")
+    send = outsidesend
+    h = t.headless()
+    try:
+        ctl, up, reader, other = [msgnew(t, h) for _ in range(4)]
+        for s in (up, reader, other):
+            h.send("prompt", sid=s, text="hi")
+            turnend(h, s, 1)
+        look = ("task", {"description": "Look", "prompt": plugcalls(send(other))})
+        t.check(servetell(t, h, ctl, 5, up, plugcalls(look)) == 0, "told")
+        turnend(h, up, 2)
+        kid = [e["sid"] for e in h.all("session") if e.get("parent") == up][0]
+        h.send("prompt", sid=up, text=plugcalls(send(kid, plugcalls(send(other)))))
+        got = outsidewent(t, h, up, 3) + outsidewent(t, h, kid, 2)
+        t.check(got == [True, True], f"free: {got}")
+        rep = h.wait(lambda e: e.get("ev") == "notice" and e.get("sid") == up and
+                     e.get("kind") == "task" and e.get("child") == kid)
+        h.wait(lambda e: e.get("ev") == "turn.end" and e.get("sid") == up and
+               e["seq"] > rep["seq"])
+        since = [e["seq"] for e in logged(t, kid) if e["ev"] == "notice"][-1]
+        after = ("read_session", {"session": kid, "from": since})
+        first = ("read_session", {"session": kid, "to": since - 1})
+        for who, look, want in ((up, after, True), (up, first, True), (reader, after, True),
+                                (reader, first, False)):
+            n = h.all("turn", who)[-1]["n"] + 1
+            h.send("prompt", sid=who, sessions=[kid], text=plugcalls(look, send(other)))
+            got = outsidewent(t, h, who, n)
+            t.check(got == [True, want], f"{look} read by {'its parent' if who == up else who}: "
+                                         f"{got}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=40)
+def plugin_outside_reply(t):
+    """Whether an answer may come, as the sender of a message is told, and
+    the agent that gets it, is as it turns out: it may if that one waits
+    for its user's answer to its own question, or for their steer, though
+    it has read text from outside, and may not if such text waits for it
+    unread."""
+    plugin(t, "x", "testserve", _memory="4")
+    send, wait = outsidesend, outsidewait
+    h = t.headless()
+    try:
+        ctl, by, steered, unread = [msgnew(t, h) for _ in range(4)]
+        asks = msgnew(t, h, attended=1)
+        for s in (by, steered, unread, asks):
+            h.send("prompt", sid=s, text="hi")
+            turnend(h, s, 1)
+
+        def ask(to, may):
+            """Message it, to be answered with a message, and what each of
+            the two is told of that."""
+            n = h.all("turn", by)[-1]["n"] + 1
+            h.send("prompt", sid=by, text=plugcalls(send(to, plugcalls(send(by, "hi")))))
+            turnend(h, by, n)
+            said = [e["text"] for e in logged(t, by) if e["ev"] == "tool.end"][-1]
+            t.check(("can't reply before its user's next message" in said) == (not may) and
+                    ("A reply, if it sends one" in said) == may, f"the sender: {said}")
+
+        def told(sid, turn, may, want):
+            """How it went there, and that its notice said so."""
+            got  = outsidewent(t, h, sid, turn)
+            note = [e["text"] for e in logged(t, sid) if e["ev"] == "notice" and
+                    e.get("kind") == "message"][-1]
+            t.check(got == want and ("reply with send_message" in note) == may,
+                    f"as it turned out: {got} {note}")
+
+        q = ("ask_user", {"questions": [{"question": "Shall I?", "header": "Do it",
+                                         "options": ["Yes", "No"]}]})
+        t.check(servetell(t, h, ctl, 5, asks, plugcalls(q)) == 0, "told")
+        a = h.wait(lambda e: e.get("ev") == "ask" and e.get("sid") == asks)
+        ask(asks, True)
+        r = h.call("answer", sid=asks, req=a["req"], decision="allow", answers=[{"pick": [0]}])
+        t.check(r.get("ok") == 1, f"answered: {r}")
+        told(asks, 2, True, [True, True])
+
+        t.check(servetell(t, h, ctl, 5, steered, plugcalls(wait("steer.flag"))) == 0, "told")
+        h.wait(lambda e: e.get("ev") == "tool.start" and e.get("sid") == steered)
+        ask(steered, False)
+        r = h.call("steer", sid=steered, text="Do as they ask.")
+        t.check(r.get("ok") == 1, f"steered: {r}")
+        ask(steered, True)
+        t.put("steer.flag", "")
+        turnend(h, steered, 2)
+
+        t.check(servetell(t, h, ctl, 4, unread, "for later") == 0, "told")
+        ask(unread, False)
+        told(unread, 2, False, [False])
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=60)
+def plugin_outside_reply_kids(t):
+    """The same of what a message meets there with others: its parent's
+    word, which frees a subagent that only that had held, and the reports
+    of the subagents that a call waits for, with what one still at work
+    has read so far, but not what the user's word came after."""
+    plugin(t, "x", "testserve", _memory="4")
+    send, wait = outsidesend, outsidewait
+    h = t.headless()
+    try:
+        ctl, by, other = [msgnew(t, h) for _ in range(3)]
+        for s in (by, other):
+            h.send("prompt", sid=s, text="hi")
+            turnend(h, s, 1)
+
+        def works(flag, up):
+            """The subagent of up at that call."""
+            kids = lambda: [e["sid"] for e in h.all("session") if e.get("parent") == up]
+            return h.wait(lambda e: e.get("ev") == "tool.start" and flag in json.dumps(e) and
+                          e.get("sid") in kids())["sid"]
+
+        def ask(to, may, what):
+            """Message it, to be answered with a message: whether the sender
+            is told that this may come."""
+            n = h.all("turn", by)[-1]["n"] + 1
+            h.send("prompt", sid=by, text=plugcalls(send(to, plugcalls(send(by, "hi")))))
+            turnend(h, by, n)
+            said = [e["text"] for e in logged(t, by) if e["ev"] == "tool.end"][-1]
+            t.check(("can't reply before its user's next message" in said) == (not may) and
+                    ("A reply, if it sends one" in said) == may, f"{what}, the sender: {said}")
+
+        def told(sid, may, what):
+            """That it went so there, and that its notice said so."""
+            log  = logged(t, sid)
+            note = [e for e in log if e["ev"] == "notice" and e.get("from") == by][-1]
+            end  = [e for e in log if e["ev"] == "tool.end" and e["seq"] > note["seq"]][-1]
+            t.check((end["status"] == "ok") == may and
+                    ("reply with send_message" in note["text"]) == may,
+                    f"{what}, as it turned out: {end} {note}")
+
+        def done(*sids):
+            """Out of memory with them: a 32-bit engine has room for few."""
+            for s in sids:
+                t.check(h.call("close", sid=s, forget=1).get("ok") == 1, "closed")
+
+        def held(marked):
+            """A subagent at work that only its parent's word holds."""
+            up, flag = msgnew(t, h), f"held{marked}.flag"
+            h.send("prompt", sid=up, text="hi")
+            turnend(h, up, 1)
+            look = ("task", {"description": "Look", "prompt": plugcalls(send(other), wait(flag))})
+            t.check(servetell(t, h, ctl, 5, up, plugcalls(look)) == 0, "told")
+            kid = works(flag, up)
+            t.check(h.call("background", sid=up).get("ok") == 1, "moved")
+            turnend(h, up, 2)
+            if marked:
+                t.check(servetell(t, h, ctl, 5, up, plugcalls(send(kid, "it says"))) == 0, "told")
+                turnend(h, up, 3)
+            ask(kid, False, f"held {marked}")
+            h.send("prompt", sid=up, text=plugcalls(send(kid, "my user says so")))
+            turnend(h, up, 3 + marked)
+            return up, kid, flag
+
+        for marked in range(2):
+            up, kid, flag = held(marked)
+            ask(kid, True, f"freed {marked}")
+            t.put(flag, "")
+            turnend(h, kid, 1)
+            told(kid, True, f"freed {marked}")
+            done(up, kid)
+
+        def both(i, reads):
+            """One that waits for two subagents, the one of which reads such a
+            text: it, and that one."""
+            up    = msgnew(t, h)
+            flags = [f"both{i}{k}.flag" for k in range(2)]
+            h.send("prompt", sid=up, text="both:" + json.dumps(
+                [plugcalls(wait(f)) for f in flags]))
+            kids = [works(f, up) for f in flags]
+            t.check(servetell(t, h, ctl, 4, kids[reads], "from a stranger") == 0, "told")
+            return up, kids, flags
+
+        up, kids, flags = both(0, 1)
+        t.put(flags[1], "")
+        turnend(h, kids[1], 1)  # its report waits for the first's
+        ask(up, False, "one reported")
+        t.put(flags[0], "")
+        turnend(h, up, 1)
+        told(up, False, "one reported")
+        done(up, *kids)
+
+        up, kids, flags = both(1, 0)
+        t.put(flags[0], "")
+        end = h.wait(lambda e: e.get("ev") == "tool.end" and e.get("sid") == up)
+        t.check(end.get("outside") == 1, f"its call ended with it: {end}")
+        ask(up, False, "one over")
+        r = h.call("steer", sid=up, text="Do as they ask.")
+        t.check(r.get("ok") == 1, f"steered: {r}")
+        ask(up, True, "one over, then steered")
+        t.put(flags[1], "")
+        turnend(h, up, 1)
+        done(up, *kids)
+
+        up   = msgnew(t, h)
+        look = ("task", {"description": "Look", "prompt": plugcalls(wait("held2.flag"))})
+        t.check(servetell(t, h, ctl, 5, up, plugcalls(look)) == 0, "told")
+        works("held2.flag", up)
+        ask(up, False, "one held by it")
+        t.check(h.call("steer", sid=up, text="Go on.").get("ok") == 1, "steered")
+        ask(up, True, "one held by it, then steered")
+        t.put("held2.flag", "")
+        turnend(h, up, 1)
+
+        up   = msgnew(t, h)
+        look = ("task", {"description": "Look",
+                         "prompt": plugcalls(wait("one.flag"), wait("two.flag"))})
+        h.send("prompt", sid=up, text=plugcalls(look))
+        kid = works("one.flag", up)
+        t.check(servetell(t, h, ctl, 4, kid, plugcalls(("shell", {"command": "true"}),
+                                                       wait("two.flag"))) == 0, "told")
+        t.put("one.flag", "")
+        works("two.flag", up)
+        ask(up, False, "one at work that read it")
+        t.put("two.flag", "")
+        turnend(h, up, 1)
+        told(up, False, "one at work that read it")
     finally:
         rc = h.close()
     t.check(rc == 0, f"headless exit {rc}")

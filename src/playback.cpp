@@ -18,6 +18,7 @@ struct PbQuery {
     i64 to;
     Str query;      // null if none
     b32 reasoning;  // the agent's reasoning too
+    Str psid;       // the session's parent, a subagent's
 };
 
 struct PbOut {
@@ -25,6 +26,7 @@ struct PbOut {
     i64 entries;  // in the conversation
     i64 first;    // their seqs' span, 0 if none
     i64 last;
+    i32 outside;  // OUTSIDE_*: the text has some of a stranger's (pboutside)
 };
 
 // A record of the log.
@@ -35,6 +37,7 @@ struct PbLine {
     iz  start;  // a tool.end's tool.start line, -1 if none
     b32 gone;   // rewound out of the conversation
     b32 shown;  // an entry
+    i32 outside;  // OUTSIDE_*: the agent had read a stranger's text by then
 };
 
 struct PbIndex {
@@ -151,10 +154,65 @@ static b32 pbshown(Arena scratch, Str line, i32 ev, i64 seq, b32 gone, Map<b32> 
     return 0;
 }
 
-// Index a log's lines in a: their seqs and events, cheaply, which are
-// rewound, and each tool.end's tool.start. Parses go past a's end, in
-// copies of it, and are let go of.
-static PbIndex pbindex(Arena *a, Slice<Str> lines)
+// Whether an agent may have read a stranger's text since its user's last
+// input (Session.outside; see "Messages" in engine.cpp).
+enum : i32 {
+    OUTSIDE_NONE,
+    OUTSIDE_PARENT,  // only by what its parent told it, that had
+    OUTSIDE_READ,
+};
+
+// That once the agent reads a notice or a call's result, was it before: with
+// a stranger's text in it, if outside. What a subagent has from its parent
+// alone, in its task or a message (told), ends with the parent's next
+// message, once the user's input to the parent has ended it there.
+static i32 outsideread(i32 was, b32 outside, b32 told)
+{
+    if (outside) {
+        return told && was!=OUTSIDE_READ ? OUTSIDE_PARENT : OUTSIDE_READ;
+    }
+    return told && was==OUTSIDE_PARENT ? (i32)OUTSIDE_NONE : was;
+}
+
+// That after a record of the log, of a session whose parent, if any, is
+// psid. The user's message ends it, unless the record says not, and their
+// answer does if its record says so.
+static i32 outsideafter(i32 was, i32 ev, Json *j, Str psid)
+{
+    i64 says = jsonint(jsonget(j, "outside"), -1);
+    switch (ev) {
+    case EV_USER:
+        return says<=0 ? OUTSIDE_NONE :
+               jsonstr(jsonget(j, "via"))=="task" ? OUTSIDE_PARENT :
+               was ? was : (i32)OUTSIDE_READ;
+    case EV_ANSWER:
+        return says ? was : (i32)OUTSIDE_NONE;
+    case EV_NOTICE: {
+        b32 told = psid.len && jsonstr(jsonget(j, "kind"))=="message" &&
+                   jsonstr(jsonget(j, "from"))==psid;
+        return outsideread(was, says>0, told);
+    }
+    case EV_TOOLEND:
+        return outsideread(was, says>0, 0);
+    }
+    return was;
+}
+
+// The same for a line of the log, read whole only if it could matter.
+static i32 pboutside(Arena scratch, Str line, i32 ev, i32 was, Str psid)
+{
+    if (ev!=EV_USER && ev!=EV_ANSWER && ev!=EV_NOTICE && ev!=EV_TOOLEND) {
+        return was;
+    } else if (find(line, "\"outside\":")<0 && !(ev==EV_NOTICE && was==OUTSIDE_PARENT)) {
+        return ev==EV_USER ? (i32)OUTSIDE_NONE : was;
+    }
+    return outsideafter(was, ev, evparse(&scratch, line).root, psid);
+}
+
+// Index a log's lines in a, of a session whose parent, if any, is psid:
+// their seqs and events, cheaply, which are rewound, and each tool.end's
+// tool.start. Parses go past a's end, in copies of it, and are let go of.
+static PbIndex pbindex(Arena *a, Slice<Str> lines, Str psid)
 {
     PbIndex x = {};
     x.lines     = lines;
@@ -179,6 +237,7 @@ static PbIndex pbindex(Arena *a, Slice<Str> lines)
         }
     }
     Map<iz> *starts = 0;
+    i32 outside = OUTSIDE_NONE;
     for (iz i = 0; i < lines.len; i++) {
         PbLine l = {};
         l.seq   = lineseq(lines[i]);
@@ -195,7 +254,9 @@ static PbIndex pbindex(Arena *a, Slice<Str> lines)
                 l.start = p ? *p : -1;
             }
         }
-        l.shown = pbshown(*a, lines[i], l.ev, l.seq, l.gone, undone);
+        outside   = l.gone ? outside : pboutside(*a, lines[i], l.ev, outside, psid);
+        l.outside = outside;
+        l.shown   = pbshown(*a, lines[i], l.ev, l.seq, l.gone, undone);
         x.all.data[x.all.len++] = l;
         if (l.shown) {
             x.shown.data[x.shown.len++] = x.all.len - 1;
@@ -709,7 +770,7 @@ static void pbmissing(Buf *b, PbIndex *x, i64 seq)
 static PbOut pbrender(Arena *a, Arena scratch, Slice<Str> lines, PbQuery *q)
 {
     PbOut   r = {};
-    PbIndex x = pbindex(&scratch, lines);
+    PbIndex x = pbindex(&scratch, lines, q->psid);
     r.entries = x.shown.len;
     r.first   = x.shown.len ? pbentryat(&x, 0)->seq : 0;
     r.last    = x.shown.len ? pbentryat(&x, x.shown.len-1)->seq : 0;
@@ -756,6 +817,7 @@ static PbOut pbrender(Arena *a, Arena scratch, Slice<Str> lines, PbQuery *q)
             PbLine *l = pbentryat(&x, hits[i]);
             PbText  e = pbtext(&t, &x, l, q->reasoning);
             pbhit(&b, l->seq, &e, q->query);
+            r.outside = l->outside>r.outside ? l->outside : r.outside;
         }
         r.text = trimright(finish(&b));
         return r;
@@ -828,6 +890,8 @@ static PbOut pbrender(Arena *a, Arena scratch, Slice<Str> lines, PbQuery *q)
         print(&b, "No entries there.");
     }
     for (iz k = beg; k < end; k++) {
+        i32 o = pbentryat(&x, k)->outside;
+        r.outside = o>r.outside ? o : r.outside;
         if (k == whole) {
             Arena   t = scratch;
             PbLine *l = pbentryat(&x, k);
