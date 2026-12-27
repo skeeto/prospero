@@ -14333,12 +14333,13 @@ static void webnoteuser(Session *s, Arena scratch, Str via, Str text, Slice<Str>
     webnoteurls(s, urls);
 }
 
-// A notice: those of what the user configured or ran count, and a
-// background subagent's report the URLs it vouched for.
+// A notice: those of what the user configured or ran count, a plugin's
+// too, though a stranger wrote it, as a web page's do; and a background
+// subagent's report the URLs it vouched for.
 static void webnotenotice(Session *s, Arena scratch, Str kind, Str text, Slice<Str> urls)
 {
     if (kind=="instructions" || kind=="skills" || kind=="job" || kind=="mcp" ||
-        kind=="terminal") {
+        kind=="terminal" || kind=="plugin") {
         webnote(s, scratch, text, 0);
     }
     webnoteurls(s, urls);

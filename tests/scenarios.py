@@ -31781,11 +31781,13 @@ def plugin_tell(t):
     """A plugin's notice reaches sessions that nobody has opened since
     Prospero started. One it wakes starts a turn, in which what would ask
     the user is denied, and one it doesn't keeps it for the user's next
-    prompt, and leaves memory. Text from outside is marked as such. A
-    session closed here is woken as well. One archived, in the Trash, a
-    subagent that has reported, one that another process has, and one
-    that isn't there are refused."""
+    prompt, and leaves memory. Text from outside is marked as such, and a
+    page it names may be read, as one that a page names. A session closed
+    here is woken as well. One archived, in the Trash, a subagent that has
+    reported, one that another process has, and one that isn't there are
+    refused."""
     plugin(t, "x", "testserve")
+    webconf(t, search="none", url=None, ask="false")
     h = t.headless()
     try:
         woken, left, filed, binned, up = [msgnew(t, h) for _ in range(5)]
@@ -31801,7 +31803,7 @@ def plugin_tell(t):
     t.check(rc == 0, f"headless exit {rc}")
 
     servedo(t, "x", f"tell 5 {woken} From the post: write it")
-    h = t.headless()
+    h = t.headless(env=webenv(t))
     other = None
 
     def tell(flags, sid, text):
@@ -31846,9 +31848,15 @@ def plugin_tell(t):
 
         t.check(h.call("open", sid=woken).get("ok") == 1 and
                 h.call("close", sid=woken).get("ok") == 1, "opened and closed")
-        t.check(tell(1, woken, "once more") == 0, "a closed one")
+        url = f"https://docs.example.com/{t.nonce}/page"
+        t.check(tell(5, woken, f"read {url}") == 0, "a closed one")
         end = turnend(h, woken, 3)
         t.check(h.all("turn", woken)[-1].get("via") == "plugin", f"woken again: {end}")
+        page, made = h.all("tool.end", woken)[-2:]
+        t.check(page["status"] == "ok" and "Widgets turn at 42 rpm." in page["text"],
+                f"its page read: {page}")
+        t.check(made["status"] == "error" and "did not appear earlier" in made["text"],
+                f"one made up isn't: {made}")
 
         t.check(h.call("archive", sid=filed, on=1).get("ok") == 1, "archived")
         t.check(h.call("trash", sid=binned).get("ok") == 1, "trashed")

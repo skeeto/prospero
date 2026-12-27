@@ -66,11 +66,11 @@ nothing on your machine, so Plan mode allows them.
 
 Only addresses that already appeared in the conversation: in your
 messages, in files the agent read, in the output of commands and
-tools, or in search results and pages. It never reads one the agent
-made up, which keeps a page from steering the agent into sending your
-data to an address of the page's choosing. A subagent may read the
-addresses in its task that its parent was shown, and its report
-vouches to the parent for the addresses it saw.
+tools, in a plugin's notices, or in search results and pages. It never
+reads one the agent made up, which keeps a page from steering the agent
+into sending your data to an address of the page's choosing. A subagent
+may read the addresses in its task that its parent was shown, and its
+report vouches to the parent for the addresses it saw.
 
 It reads only `https`: `http` is upgraded, and a redirect to `http`
 refused. It never reads a local address: an IP address, `localhost`,

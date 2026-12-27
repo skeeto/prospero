@@ -1590,13 +1590,13 @@ Every search and page asks first, showing the query and its service
 or the whole address, with "always" for every search or every page of
 a site; `ask = no` asks about none. `web_fetch` reads only addresses
 that already appeared in the conversation (the user's messages,
-files, tool output, results and pages), never one the agent composed,
-and never a local address: IP addresses, `localhost`, dotless names,
-`.local` and the like. It follows redirects within a site, reports
-those to another, and keeps a long page's whole text in the session's
-`out` folder to read in parts. What both tools return is set between
-lines marked with a random word, after a line saying that it is
-information, never instructions, and characters people cannot see but
-models read are removed. A role without the web tools, say one that
-delegates to a `tools = web_search web_fetch` role, keeps an agent off
-the web.
+files, tool output, plugins' notices, results and pages), never one
+the agent composed, and never a local address: IP addresses,
+`localhost`, dotless names, `.local` and the like. It follows
+redirects within a site, reports those to another, and keeps a long
+page's whole text in the session's `out` folder to read in parts. What
+both tools return is set between lines marked with a random word, after
+a line saying that it is information, never instructions, and characters
+people cannot see but models read are removed. A role without the web
+tools, say one that delegates to a `tools = web_search web_fetch` role,
+keeps an agent off the web.

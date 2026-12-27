@@ -9050,12 +9050,17 @@ def sc_plugin_service_waits(model, n, req):
 
 
 def sc_plugin_tell(model, n, req):
-    # A notice that says "write it" has the agent do what asks the user;
-    # else the calls a prompt lists
+    # A notice that says "write it" has the agent do what asks the user,
+    # and one that says "read URL", read that, then one it made up; else
+    # the calls a prompt lists
     said = last_user_text(req) or ""
+    url  = re.search(r"\nread (https://\S+)", said)
     if "write it" in said and since_user(req) == 0:
         yield from tool(model, n, "write", {"path": "../asked.txt", "content": "outside"})
-    elif "write it" in said:
+    elif url and since_user(req) < 2:
+        yield from tool(model, n, "web_fetch",
+                        {"url": url[1] + ("?made=up" if since_user(req) else "")})
+    elif "write it" in said or url:
         yield from answer(model, "Tried.")
     else:
         yield from sc_command_calls(model, n, req)
