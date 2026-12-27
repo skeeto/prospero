@@ -5315,11 +5315,46 @@ static IniLine *cfgplugline(IniFile *user, Str name)
     return 0;
 }
 
-// Each of the user's plugins' tools, skills and secrets, once the
-// manifests are read: what of its tools is ignored, a tool that one of
-// the user's commands or an earlier plugin has the name of (cfgtoolin),
-// what of its skills is, one an earlier plugin offers (cfgskillin), and
-// its secret settings judged as secrets are, a file:PATH one checked as
+// Whether two plugins' names make one file name (mcpident), as in.box
+// and in_box do, or Inbox and inbox where case doesn't count.
+static b32 cfgplugsame(Str a, Str b)
+{
+    if (a.len != b.len) {
+        return 0;
+    }
+    for (iz i = 0; i < a.len; i++) {
+        u8 x = alnum(a[i]) || a[i]=='-' ? lowercase(a[i]) : (u8)'_';
+        u8 y = alnum(b[i]) || b[i]=='-' ? lowercase(b[i]) : (u8)'_';
+        if (x != y) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+// The first of the user's plugins before plugs[i] whose name makes the
+// same files as its own (cfgplugsame), null if none does, or either is off.
+static CfgPlug *cfgplugtwin(Ini *ini, IniFile *user, Slice<CfgPlug> plugs, iz i)
+{
+    Str name = plugs[i].name;
+    if (cfgplugoff(ini, user, name)) {
+        return 0;
+    }
+    for (iz j = 0; j < i; j++) {
+        CfgPlug *q = &plugs[j];
+        if (cfgplugown(q) && cfgplugsame(name, q->name) && !cfgplugoff(ini, user, q->name)) {
+            return q;
+        }
+    }
+    return 0;
+}
+
+// Each of the user's plugins' names, tools, skills and secrets, once the
+// manifests are read: whether its name makes an earlier one's files
+// (cfgplugtwin); what of its tools is ignored, a tool that one of the
+// user's commands or an earlier plugin has the name of (cfgtoolin); what
+// of its skills is, one an earlier plugin offers (cfgskillin); and its
+// secret settings judged as secrets are, a file:PATH one checked as
 // cfgvalidate checks one. Returns the files those name, to be stamped
 // as other secrets' are (#84).
 static Slice<Str> cfgplugcheck(Os *os, Ini *ini, Arena *perm, IniFile *user,
@@ -5333,6 +5368,14 @@ static Slice<Str> cfgplugcheck(Os *os, Ini *ini, Arena *perm, IniFile *user,
         if (!l) {
             continue;
         }
+        CfgPlug *twin = cfgplugtwin(ini, user, plugs, i);
+        if (twin) {
+            Str why = concat(perm, "by its name, its folder and log may be those of the "
+                                   "plugin ", twin->name);
+            why = concat(perm, why, " too: give one of them another name");
+            cfgreport(ini, perm, user, l, INI_WARNING, 0, cfgmuted(user) ? Str{} : why);
+        }
+
         Str why = p->toolbad.len ? concat(perm, "its manifest offers ", p->toolbad) : Str{};
         for (iz j = 0; !why.len && j<p->tools.len && !cfgplugoff(ini, user, p->name); j++) {
             Str       name = p->tools[j].name;

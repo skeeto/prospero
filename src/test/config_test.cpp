@@ -1292,6 +1292,11 @@ static void testcfgplugtools(Test *t)
     os_write(v.os, v.scratch, "/c/plugins/off.wasm", wasmwith(&a, off, 0));
     os_write(v.os, v.scratch, "/c/plugins/f.wasm",
              wasmwith(&a, "{\"tools\": [{\"name\": \"t_found\"}]}", 0));
+    Str twins[] = {"in.box", "In_box", "in-box", "OFF"};
+    for (iz i = 0; i < countof(twins); i++) {
+        os_write(v.os, v.scratch, concat(&a, concat(&a, "/c/plugins/", twins[i]), ".wasm"),
+                 wasmwith(&a, "{}", 0));
+    }
     os_write(v.os, a, "/c/tok", "file-secret-1\n");
     addenv(v.os, &a, "PLUG_KEY=env-secret-1");
     os_write(v.os, a, "/c/prospero.ini",
@@ -1310,7 +1315,11 @@ static void testcfgplugtools(Test *t)
         "[plugin two]\n"
         "hosts = *.com\n"
         "[role r]\n"                                          // 15
-        "tools = read t_echo -t_two t_found nosuch\n");
+        "tools = read t_echo -t_two t_found nosuch\n"
+        "[plugin in.box]\n"
+        "[plugin In_box]\n"
+        "[plugin in-box]\n"
+        "[plugin OFF]\n");
     Config *c = newconfig(v.os, &a, v.scratch, "/c/prospero.ini", 0);
 
     Buf got(&a, 512);
@@ -1362,6 +1371,8 @@ static void testcfgplugtools(Test *t)
         "/c/prospero.ini:14:9: warning: a host that grants nothing, so it is ignored: *.com",
         "/c/prospero.ini:16:9: warning: unknown value \"t_found\"",
         "or one of your commands or your plugins' tools: mine, t_off, t_two, t_echo, t_fetch\n",
+        "/c/prospero.ini:18:1: warning: by its name, its folder and log may be those of the "
+        "plugin in.box too: give one of them another name",
     };
     for (iz i = 0; i < countof(want); i++) {
         expect(t, concat(&a, "tools.diag.", istr(&a, i)), istr(&a, find(diags, want[i]) >= 0),
@@ -1371,7 +1382,7 @@ static void testcfgplugtools(Test *t)
     for (Str rest = diags; find(rest, ": warning: ") >= 0; ndiags++) {
         rest = cuthead(rest, find(rest, ": warning: ") + 1);
     }
-    expect(t, "tools.diag.count", istr(&a, ndiags), "7");
+    expect(t, "tools.diag.count", istr(&a, ndiags), "8");
     expect(t, "tools.diag.plain", istr(&a, find(diags, ":12:") >= 0), "0");
     expect(t, "tools.diag.nosuch", istr(&a, find(diags, "\"nosuch\"") >= 0), "0");
 
