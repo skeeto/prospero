@@ -229,8 +229,9 @@ and are asked to test their work, which a small model needs.
 A plugin is a WebAssembly module, named by a `[plugin NAME]` section of
 your own prospero.ini, that judges the agent's tool calls before they
 run, watches what the sessions do, offers the agent tools and skills of
-its own, or offers a web search service that `[web] search` may name
-(Web search). It may let a call run, refuse it
+its own, offers a web search service that `[web] search` may name
+(Web search), or works by itself, as to wait for a message. It may let a
+call run, refuse it
 with a reply the agent reads (as a hint to search an index instead of
 grepping a huge tree), ask you about it, or allow it, answering the
 asks the call raises (never for a path you denied, a configuration file
@@ -293,6 +294,17 @@ the agent's writes in the plugins folder ask, as
 writes to prospero.ini do. The plugin ABI and examples are in the
 source's `plugins` folder. A plugin built with wasi-libc, Rust's std,
 Go or Emscripten (for WASI) works too, what it prints going to its log.
+
+A plugin may work by itself for as long as Prospero runs, as to wait for
+mail, and leave a session's agent a notice when something comes. That
+may start a turn if the session is idle, as a job's end does (`[tools]
+auto_resume`), also in a session that isn't open. Nobody watches such a
+turn, so what would ask you is denied, but what the session may do
+without asking, it does: mind that before you have an agent wait for
+what strangers may send. With the example `inbox`, messages that your
+phone, a script or a mail sends to a topic of [ntfy](https://ntfy.sh)
+come to the agent that asks for them with its tool. View → Plugins says
+what such a plugin waits for, and why it fails if it does.
 
 A plugin that you write, built with its debug info, can be debugged.
 Debug, in the Plugins pane or in the Files pane over its source, loads

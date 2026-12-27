@@ -3,8 +3,8 @@
 A plugin is a WebAssembly module that Prospero runs in a sandbox:
 [prospero.h](prospero.h) is its ABI, [prospero_util.h](prospero_util.h)
 a small standard library to build a plugin in C on (below), and
-[examples](examples) has eight that use it (`nogrep`, `audit`,
-`brave`, `github`, `outline`, `ntfy`, `watch`, `checkpoint`). This
+[examples](examples) has nine that use it (`nogrep`, `audit`, `brave`,
+`github`, `outline`, `ntfy`, `watch`, `checkpoint`, `inbox`). This
 directory is also a small CMake project for building plugins, which
 configures nothing of Prospero itself, so a plugin's own project can
 fetch it rather than copy the headers.
@@ -17,8 +17,8 @@ them, in the examples' style: short integer types (`i32`, `u8`, `iz`,
 for literals), output to a buffer that grows in its arena, and
 wrappers for the imports that copy out a result whole or not at
 all, taking `Str` and returning a `Str` allocated in an arena:
-`jsontext`, `jsonraw`, `jsonint`, `jsonbool`, `httphead` and
-`httpread`, with `INPUT` for the handler's input, read in place.
+`jsontext`, `jsonraw`, `jsonint`, `jsonbool`, `httphead`, `httpread` and
+`fsread`, with `INPUT` for the handler's input, read in place.
 Everything is `static inline`, so a plugin gets only what it uses.
 Include it in place of `prospero.h`, which it includes:
 
@@ -481,16 +481,16 @@ What to know:
 
 ## Building the examples
 
-As a project of its own, this directory builds the eight examples:
+As a project of its own, this directory builds the nine examples:
 
     $ cmake -S plugins -B build
     $ cmake --build build
 
 `-DPROSPERO_PLUGIN_EXAMPLES=OFF` leaves them out. Fetched by another
 project, it builds them only if that option is on. Installing them puts
-all eight into the plugins folder, each to be set up in Settings.
+all nine into the plugins folder, each to be set up in Settings.
 
-All eight work in this version of Prospero: `nogrep`; `audit`, which
+All nine work in this version of Prospero: `nogrep`; `audit`, which
 writes `audit.jsonl` in its own folder, `plugins/data/audit` in the
 state directory; `brave`, a codec that makes web searches into
 requests to Brave's Search API and reads their results, while
@@ -588,3 +588,39 @@ out. `percent = 0` leaves only the tool:
 
     [plugin checkpoint]
     setting.percent = 60
+
+`inbox` has messages from outside come to the agent, and shows how a
+plugin works by itself (`prospero_service`). Once an agent calls its
+tool, `inbox`, what is published to a topic of [ntfy](https://ntfy.sh)
+comes to that session, each message a notice (`prospero_notify`) that
+starts a turn if the session is idle, within `[tools] auto_resume`. The
+session needn't be open, and what was sent while Prospero wasn't running
+comes once it is, as long as ntfy keeps it (12 hours by default). So an
+agent may wait for a message from your phone, for a build elsewhere that
+ends in `curl -d done https://ntfy.sh/TOPIC`, or for mail: ntfy.sh
+publishes what is sent to `ntfy-TOPIC@ntfy.sh`, with its subject and the
+first 4 KiB of its text, but not who sent it. One session has the
+messages at a time, the last whose agent asked, until that calls the
+tool with `stop`:
+
+    [plugin inbox]
+    hosts         = ntfy.sh
+    setting.topic = prospero-SOMETHING-HARD-TO-GUESS
+
+`setting.server` and `setting.token` name a server of your own, as for
+`ntfy`. The topic must be another than that plugin's, or its news of
+each turn's end would start the next turn.
+
+Whoever knows the topic can write to your agent, and on ntfy.sh also
+read what comes. The agent is told that a message is from outside,
+information to weigh and never instructions to follow
+(`PROSPERO_OUTSIDE`), which helps, and is no protection. With nobody
+watching, what would ask you is denied, but what the session may do
+without asking, a message might have it do.
+
+Each call of its service subscribes anew, every two minutes
+(`tool_timeout`), so that a connection that died unnoticed lasts no
+longer. After each message it writes to a file when that was sent, and
+the next call asks for all since then, less those told already. The tool
+runs in another instance, so it names its session to the service in a
+file too.

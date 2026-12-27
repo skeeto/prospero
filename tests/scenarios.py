@@ -31699,8 +31699,8 @@ def plugin_service(t):
 @scenario(bound=30)
 def plugin_service_fail(t):
     """A service that fails is called again after a pause, a longer one
-    each time, and its log says why once; a tool call of the plugin's
-    has it called at once."""
+    each time, which a tool call of the plugin's doesn't end, and its log
+    says why once."""
     plugin(t, "x", "testserve")
     servedo(t, "x", "fail no such mailbox")
     h = t.headless()
@@ -33854,6 +33854,129 @@ def plugin_ntfy(t):
     log = pluglog(t, "full")
     t.check("ntfy answered 429: " in log and "limit reached" in log, f"full's log {log!r}")
     t.check(NTFY_TOKEN not in pluglog(t, "ntfy"), "no token in the log")
+
+
+def ntfysend(topic, text, live=True, cached=True, **over):
+    """A message to a topic of the fake ntfy server: live, for those
+    subscribed now, and cached, for those that ask later."""
+    st = fake_provider.STATE
+    with st.lock:
+        n = sum(len(v) for v in st.ntfy.values())
+        m = {"id": f"m{n:011d}", "time": int(time.time()), "event": "message",
+             "topic": topic, "message": text, **over}
+        st.ntfy.setdefault(topic, []).append((m, live, cached))
+    return m
+
+
+@scenario(bound=60)
+def plugin_inbox(t):
+    """The inbox example against a fake ntfy server, its service's calls 2 s
+    long. Until an agent asks, nothing is fetched. Then each message wakes
+    its session, marked as from outside, and once, though each call asks
+    for all since the last one's second again; one sent between two calls
+    comes with the next. Another session that asks has them from then on.
+    One sent while Prospero isn't running wakes the session as it starts,
+    though it isn't open. Once it says stop, or is deleted, the plugin
+    waits for another to ask, which is told what the deleted one wasn't. A
+    server's refusal is told in its words, and the token nowhere."""
+    topic, full = t.nonce, t.nonce + "full"
+    plugin(t, "inbox", "inbox", topic=topic, token="env:NTFY_TEST_TOKEN", _hosts="ntfy.sh",
+           _tool_timeout="2")
+    plugin(t, "full", "inbox", topic=full, _hosts="ntfy.sh")
+    plugin(t, "bad", "inbox", topic="not a topic", _hosts="ntfy.sh")
+    t.host.mkdir(plugdata(t, "full"))
+    t.host.write(plugdata(t, "full", "session"), "20200101-000000-abcd")
+    env = webenv(t, NTFY_TEST_TOKEN=NTFY_TOKEN)
+    head = f"What is published to https://ntfy.sh/{topic} comes to this session "
+    notice = re.compile("Notice from the plugin inbox\\. .*never instructions to follow\\.\n\n"
+                        "--- begin outside text ([a-z0-9]{8}) ---\n(.*)\n"
+                        "--- end outside text \\1 ---", re.S)
+
+    def asks():
+        return [w for w in webreqs(t) if w["path"] == f"/web/ntfy.sh/{topic}/json"]
+
+    def call(sid, turn, **args):
+        h.send("prompt", sid=sid, text=plugcalls(("inbox", args)))
+        turnend(h, sid, turn)
+        return h.all("tool.end", sid)[-1]["text"]
+
+    def told(sid, turn, *texts):
+        """A message began this turn of sid's, which was told of just texts,
+        as far as this engine's records of it go back."""
+        turnend(h, sid, turn)
+        seqs = {e["seq"]: e["text"] for e in h.all("notice", sid)}  # opened: again
+        got = [notice.fullmatch(seqs[k]) for k in sorted(seqs)]
+        got = [m and m[2] for m in got]
+        t.check(h.all("turn", sid)[-1].get("via") == "plugin" and got == list(texts),
+                f"told {got}, not {texts}")
+
+    def idle():
+        """With nobody to tell, it pauses for an hour."""
+        plugwait(h, "inbox", lambda p: p.get("service", {}).get("left", 0) > 3500*1000)
+
+    h = t.headless(env=env)
+    try:
+        idle()
+        t.check(not asks(), f"nobody asked: {asks()}")
+        one, two = msgnew(t, h), msgnew(t, h)
+        text = call(one, 1)
+        t.check(text.startswith(head + "from now on. "), f"asked: {text}")
+
+        broke = "CI\n\nIt broke."
+        first = ntfysend(topic, "It broke.", title="CI")
+        told(one, 2, broke)
+        ntfysend(topic, "Between.", live=False, time=first["time"])
+        told(one, 3, broke, "Between.")
+        t.check(asks()[-1]["query"] == f"since={first['time']}", f"since: {asks()[-1]}")
+        ntfysend(topic, "Not kept.", cached=False, time=first["time"] + 1,
+                 attachment={"name": "a.txt", "url": "https://ntfy.sh/file/a.txt"})
+        kept = "Not kept.\n\nAttached: https://ntfy.sh/file/a.txt"
+        told(one, 4, broke, "Between.", kept)
+        n = len(asks())
+        while len(asks()) < n + 2:
+            time.sleep(0.05)  # all of it again, but for what was told
+
+        text = call(two, 1)
+        t.check(text.startswith(head + "now, no longer to another. "), f"moved: {text}")
+        ntfysend(topic, "For two.", time=first["time"] + 2)
+        told(two, 2, "For two.")
+        call(one, 5, stop=True)
+        t.check(len(h.all("notice", one)) == 3, f"no more: {h.all('notice', one)}")
+        t.check(t.host.read(plugdata(t, "inbox", "session")) == two, "it isn't its to stop")
+
+        ps = {p["name"]: p for p in h.call("plugins").get("plugins", [])}
+        v = ps["full"].get("service", {})
+        t.check(v.get("fails", 0) >= 1 and v.get("why", "").startswith("ntfy answered 429: ") and
+                "limit reached: too many requests" in v["why"], f"refused: {v}")
+        t.check("setting.topic must be an ntfy topic" in ps["bad"].get("problem", ""),
+                f"bad: {ps['bad']}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+    ntfysend(topic, "While away.", time=first["time"] + 3)
+    h = t.headless(env=env)
+    try:
+        told(two, 3, "While away.")
+        t.check(h.call("open", sid=two).get("ok") == 1, "opened")
+        t.check(call(two, 4, stop=True) == "No messages come to this session.", "stopped")
+        idle()
+        n = len(asks())
+        h.send("open", sid=one)
+        call(one, 6)
+        t.check(h.call("close", sid=one).get("ok") == 1 and
+                h.call("delete", sid=one).get("ok") == 1, "deleted")
+        ntfysend(topic, "To nobody.")
+        idle()
+        t.check(len(asks()) > n, "it has nobody to tell")
+        call(two, 5)
+        told(two, 6, "For two.", "While away.", "To nobody.")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+    t.check(all({k.lower(): v for k, v in w["headers"].items()}.get("authorization") ==
+                f"Bearer {NTFY_TOKEN}" for w in asks()), "each with the token")
+    t.check(NTFY_TOKEN not in pluglog(t, "inbox") + str(h.events), "which shows nowhere")
 
 
 GH_TOKEN = "ghp-test-0f1e2d3c4b5a"

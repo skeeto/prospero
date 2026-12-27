@@ -1,0 +1,33 @@
+{
+  "name": "inbox",
+  "version": "0.1",
+  "description": "Has messages sent to an ntfy topic, from your phone, a script or by mail, come to the agent that asked for them.",
+  "settings": {
+    "topic": {
+      "type": "string",
+      "description": "The ntfy topic whose messages come to the agent: letters, digits, - and _. On a public server, anyone who knows it can write to your agent, so make it hard to guess. Not the ntfy plugin's, or its news of each turn's end would start another turn."
+    },
+    "server": {
+      "type": "string",
+      "default": "https://ntfy.sh",
+      "description": "The ntfy server, as https://HOST (http:// for a server on your own network). Grant its host in hosts too."
+    },
+    "token": {
+      "type": "secret",
+      "description": "An access token for a server or topic that needs one (tk_...), optional."
+    }
+  },
+  "tools": [
+    {
+      "name": "inbox",
+      "description": "Have messages from outside come to this session: all that is published to the user's ntfy topic, such as the user's own from a phone, mail sent to it, or a line that something running elsewhere posts when it is done (curl -d TEXT URL, with the URL that the result gives). Each comes as a notice, which starts a new turn if yours has ended, so end your turn instead of polling. Use it when the user wants you to wait for such messages, or when nothing else would tell you that work elsewhere is done. They come to one session at a time, so this takes them from any other, and they go on until you call it with stop, even after Prospero restarts. What you publish there yourself comes back to you too. Not for a subagent, whose session ends with its report.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "stop": {"type": "boolean", "description": "Have the messages come no longer."}
+        }
+      },
+      "readonly": true
+    }
+  ]
+}

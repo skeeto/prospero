@@ -591,7 +591,7 @@ static CfgKey cfgschema[] = {
     {"tools", "auto_resume", CFG_INT, "30", {}, {}, "tools",
      "Turns a session may start by itself in an hour, to report background "
      "jobs, or terminal commands it waited for, that ended while it was "
-     "idle; 0 for none, -1 for no limit"},
+     "idle, or for a plugin's notice; 0 for none, -1 for no limit"},
     {"tools", "stop_grace", CFG_SECONDS, "", {}, {}, "tools",
      "Seconds between asking a command to stop (SIGTERM, or CTRL_BREAK on "
      "Windows) and killing it (default: 2, or 3 on Windows)"},
@@ -1208,7 +1208,8 @@ static CfgKey cfgschema[] = {
      "plain http too. Its requests may carry its secret settings"},
     {"plugin", "tool_timeout", CFG_SECONDS, "120", {}, {}, "plugin",
      "Seconds a call of a tool it offers may run, or that of a skill's "
-     "text take: then the call is cancelled, and the model told so"},
+     "text take: then the call is cancelled, and the model told so. A "
+     "plugin that works by itself is called again after them"},
     {"plugin", "remote", CFG_BOOL, "true", {}, {}, "plugin",
      "Whether the engines this computer serves that have no endpoint of "
      "their own (a container's, or a WSL or SSH host's) run it too, on "

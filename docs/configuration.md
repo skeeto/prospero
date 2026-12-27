@@ -1230,18 +1230,20 @@ with them, and `[sandbox]` does not hold it:
 
 A `[plugin NAME]` section loads a plugin: a WebAssembly module that
 judges the agent's tool calls before they run, watches what the
-sessions do, offers the agent tools and skills of its own, or offers a
-web search service, or some of these. Prospero runs it in its engine on
+sessions do, offers the agent tools and skills of its own, offers a
+web search service, or works by itself, as to wait for a message, or
+does some of these. Prospero runs it in its engine on
 Swashm, an interpreter that limits what it may use, so a plugin reaches
 nothing outside itself but what Prospero gives it: the call, the
 sessions' records, its settings, the time, random bytes, a log, files
 in its own folder and the folders you grant it, the hosts you grant
 it, for a call about a session, what that session's agent may do,
 asked about as the agent's own tools are, for a record, notices for an
-agent and its background jobs' output, and for both, a compaction of
-the session's context before its next request, by Prospero's
-summarizer or with a summary the plugin gives. The plugin ABI, a small
-library to write one in C on, and eight examples are in `plugins/` of
+agent and its background jobs' output, for both of these, a compaction
+of the session's context before its next request, by Prospero's
+summarizer or with a summary the plugin gives, and for its own work,
+notices for any agent. The plugin ABI, a small
+library to write one in C on, and nine examples are in `plugins/` of
 the source (`prospero.h`, `prospero_util.h`, and `plugins/examples`,
 where `nogrep` refuses recursive greps of a huge
 tree, with a hint to use its index instead, `audit` writes each tool
@@ -1251,8 +1253,10 @@ tool that reads GitHub issues, `outline` one that lists the
 definitions in one of the agent's files, `ntfy` notifies you
 through ntfy when a session asks you something or ends its turn,
 `watch` tells the agent when a background job's output has the lines
-it's waiting for, and `checkpoint` lets the agent compact its own
-context at a task boundary it chooses, with a summary it writes). A
+it's waiting for, `checkpoint` lets the agent compact its own
+context at a task boundary it chooses, with a summary it writes, and
+`inbox` has messages sent from your phone, by a script or by mail wake
+the agent that waits for them). A
 plugin may also be built with wasi-libc, Rust's std, Go or Emscripten,
 for WASI preview 1, whose output goes to its log: `plugins/README.md`
 says how, with a recipe for embedding an interpreter such as Lua.
@@ -1283,7 +1287,8 @@ marked so, as a misspelling may be. `enabled = no` turns it off.
 one WebAssembly instruction (10 by default, ten times that to
 initialize); `timeout` is how many seconds a call into it may take
 (10, and ten times that to initialize), and `tool_timeout` how many a
-call of one of its tools may (120); `memory` is how many megabytes of
+call of one of its tools, or of its own work (below), may (120);
+`memory` is how many megabytes of
 memory it may grow to (256). A 32-bit build, as the Windows XP one,
 sets all of that aside at once, and again for a tool call that runs,
 out of the 2 GB it has for everything, so there it is 64 by default,
@@ -1351,6 +1356,33 @@ judgments waiting, in order, and they wait for it, up to 1024 records
 and 8 MiB; past that, they are dropped, and the next one says how many.
 When Prospero stops, it waits for plugins to finish the records they
 have, as long as it waits for turns to end (5 seconds).
+
+A plugin that exports `prospero_service` works by itself: Prospero
+calls it for as long as it is on, whether or not a session is open, so
+that it may wait for mail or a message, or look for news now and then.
+Each call may take `tool_timeout`. Reaching that is no failure, as
+waiting is what it is for, and it is called again, as it is once the
+pause is over that it asked for. When a call fails, the next comes a
+second later, then ever less often, up to 5 minutes apart. As nobody
+watches, a call has 60 times the plugin's `fuel` in all, and may make
+100 requests. Such work goes on only while Prospero runs, and doesn't
+keep it running: a remote's engine that is idle ends all the same. Of
+the Prosperos that share a state directory one does it, and `prospero
+run` never does.
+
+A plugin that watches, or works by itself, may leave an agent a notice,
+which the agent reads at its next request, as it reads a job's end. The
+notice may also start a turn, if the session is idle, within `[tools]
+auto_resume`'s turns an hour. The session needn't be open: Prospero
+loads it, as for another session's message, and the turn runs with
+nobody watching, so what would ask you is denied, while what the
+session's mode and grants allow runs. A session that is archived, in
+the Trash, or open in another Prospero gets none. A plugin may say that
+a notice's text comes from outside, as mail does. The agent then reads
+it between two marked lines, said to be information to weigh, never
+instructions to follow. A model may follow them all the same, so mind
+what a session may do without asking before you have it wait for what
+strangers may send.
 
 A plugin's manifest may offer the agent tools of its own, as `github`
 offers `github_issue`. A session is offered the tools of your plugins
@@ -1448,14 +1480,16 @@ calls for them, the tools it offers and their calls, the skills it
 offers and their loads, whether it uses files, sleeps, the network, or
 the agent's files and the web as the agent, its records delivered,
 failed and dropped, its calls for tools and skills running and its
-workers, and what its call waits for; Show its folder opens its own
-folder. The log is also kept in the state directory, in
+workers, its own work (what that waits for or when it goes on, its
+calls, and why they fail), and what its call waits for; Show its folder
+opens its own folder. The log is also kept in the state directory, in
 `plugins/logs/NAME.log`, started over at each load. When a call traps or
 runs out of fuel, it has a backtrace, with the source lines of a module
 built with its debug info (`plugins/README.md`, "Source lines"). A
 plugin's Settings page says whether it is loaded, the search kinds its
 manifest offers, the one in use marked, the tools it offers, the skills
-it offers with the tools each brings, and the hosts it may reach.
+it offers with the tools each brings, whether it works by itself, and
+the hosts it may reach.
 
 Debug, in the Plugins pane, loads a plugin built with its debug info for
 debugging, and shows the Debug pane (View → Debug): its calls stop at
@@ -1496,7 +1530,8 @@ secrets in, and takes them out of what comes back, so they never leave
 this machine. In a container with no network, its requests are
 refused. A section of the thin engine's own file wins over a plugin of
 its name delivered to it, and when two computers deliver one, the
-first to offer it of those connected does. The Plugins pane, while a
+first to offer it of those connected does. One that works by itself does
+so on each machine that has it. The Plugins pane, while a
 session of that host shows, lists them, each delivered from this
 computer, with its log, `plugins/logs/NAME@COMPUTER.log` there.
 

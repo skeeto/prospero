@@ -106,6 +106,7 @@ class State:
         self.listhold = None  # (asked, go): events, /v1/models waits for go
         self.silent = []    # what was asked of an endpoint that never answers
         self.web = []       # web tools: requests to /web/ and /searxng/
+        self.ntfy = {}      # ntfy: topic -> [(message, live, cached)]
         self.encs = {}      # Responses: encrypted_content -> its reasoning
         self.cg = {"n": 0, "codes": {}, "access": set(), "refresh": set(),
                    "log": []}  # ChatGPT's sign-in and backend
@@ -9017,6 +9018,7 @@ sc_plugin_tool_failed = sc_command_calls
 sc_plugin_tool_judged = sc_command_calls
 sc_plugin_github = sc_command_calls
 sc_plugin_ntfy = sc_command_calls
+sc_plugin_inbox = sc_command_calls
 sc_plugin_agent_read = sc_command_calls
 sc_plugin_agent_write = sc_command_calls
 sc_plugin_agent_ask = sc_command_calls
@@ -9465,6 +9467,8 @@ class Handler(BaseHTTPRequestHandler):
             self.agentpage(url.path)
         elif url.path == "/web/ntfy.sh/":
             self.ntfy(raw)
+        elif url.path.startswith("/web/ntfy.sh/") and url.path.endswith("/json"):
+            self.ntfystream(url.path.split("/")[3], int(q["since"][0]))
         elif url.path.startswith("/web/api.github.com/"):
             try:
                 self.github(url.path)
@@ -9638,6 +9642,51 @@ class Handler(BaseHTTPRequestHandler):
         self.send_json(200, {"id": "x" * 12, "time": int(time.time()), "event": "message",
                              "topic": topic, "title": msg.get("title", ""),
                              "message": msg.get("message", "")})
+
+    def ntfystream(self, topic, since):
+        """A subscription to an ntfy topic, an event a line: that it is
+        open, the messages cached since a time, then those that come, with
+        a keepalive now and then."""
+        if topic.endswith("full"):
+            self.send_json(429, {"code": 42901, "http": 429,
+                                 "error": "limit reached: too many requests"})
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
+        self.send_header("Transfer-Encoding", "chunked")
+        self.send_header("Connection", "close")
+        self.end_headers()
+
+        def put(m):
+            line = json.dumps(m).encode() + b"\n"
+            self.wfile.write(b"%x\r\n%s\r\n" % (len(line), line))
+            self.wfile.flush()
+
+        def event(kind):
+            return {"id": "event0000000", "time": int(time.time()), "event": kind,
+                    "topic": topic}
+
+        self.close_connection = True
+        try:
+            put(event("open"))
+            with STATE.lock:
+                sent = list(STATE.ntfy.get(topic, []))
+            for m, _, cached in sorted(sent, key=lambda s: s[0]["time"]):
+                if cached and m["time"] >= since:
+                    put(m)
+            n, beat = len(sent), time.monotonic()
+            while not STATE.stop.wait(0.02):
+                with STATE.lock:
+                    new = STATE.ntfy.get(topic, [])[n:]
+                n += len(new)
+                for m, live, _ in new:
+                    if live:
+                        put(m)
+                if time.monotonic() - beat > 0.3:
+                    put(event("keepalive"))
+                    beat = time.monotonic()
+        except OSError:
+            pass  # the subscriber went
 
     def plugtest(self, path, method, raw):
         # testtool's tt_fetch: echo answers with the method, the x-token

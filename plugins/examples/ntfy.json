@@ -6,7 +6,7 @@
   "settings": {
     "topic": {
       "type": "string",
-      "description": "The ntfy topic to publish to, as your phone's ntfy app subscribes to it: letters, digits, - and _. On a public server, anyone who knows it can read it, so make it hard to guess."
+      "description": "The ntfy topic to publish to, as your phone's ntfy app subscribes to it: letters, digits, - and _. On a public server, anyone who knows it can read it, so make it hard to guess. Not the inbox plugin's, or each turn's end would start another turn."
     },
     "server": {
       "type": "string",
