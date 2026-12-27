@@ -97,6 +97,7 @@ static void test_compact(Test *t)
         Slice<Msg> h = {};
         Msg u = {};
         u.role = ROLE_USER;
+        u.user = 1;
         u.text = "Fix the bug.";
         h = push(a, h, u);
         Msg m = {};
@@ -119,6 +120,12 @@ static void test_compact(Test *t)
         expect(t, "transcript no reasoning", istr(a, find(all, "secret")), "-1");
         expect(t, "transcript clipped", istr(a, find(all, " bytes omitted ...]") > 0), "1");
         expect(t, "transcript bounded", istr(a, all.len < 4000), "1");
+        Msg n = {};
+        n.role = ROLE_USER;
+        n.text = "Notice from the plugin ci:\nIt broke.";
+        Slice<Msg> late = push(a, Slice<Msg>{}, n);
+        expect(t, "transcript not the user's", transcript(a, tmp, late, 0, 1, 0),
+               "[notice]\nNotice from the plugin ci:\nIt broke.\n\n");
         Str newest = transcript(a, tmp, h, 0, 3, 3150);
         expect(t, "transcript newest",
                takehead(newest, 42), "[earlier messages omitted]\n\n[tool result]\n");
