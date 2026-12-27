@@ -9764,14 +9764,24 @@ class Handler(BaseHTTPRequestHandler):
 
     def plugtest(self, path, method, raw):
         # testtool's tt_fetch: echo answers with the method, the x-token
-        # it got and the body, the token in a header too; moved
-        # redirects; big is 84,500 bytes of text
+        # it got and the body, the token in a header too; split with the
+        # token in two pieces; moved redirects; big is 84,500 bytes of text
         parts = path.split("/")  # "", "web", HOST, NONCE, NAME
         name = parts[4] if len(parts) > 4 else ""
         token = self.headers.get("x-token", "")
         if name == "echo":
             self.send_bytes(200, "text/plain", f"{method}\n{token}\n".encode() + raw,
                             {"X-Echo-Token": token})
+        elif name == "split":
+            text = f"before {token} after".encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(text)))
+            self.end_headers()
+            for part in text[:len(text)//2], text[len(text)//2:]:
+                self.wfile.write(part)
+                self.wfile.flush()
+                time.sleep(0.3)
         elif name == "moved":
             self.send_bytes(302, "text/plain", b"moved",
                             {"Location": f"https://plugin.test.example/{parts[3]}/target"})

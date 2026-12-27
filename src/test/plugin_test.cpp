@@ -1371,7 +1371,7 @@ static void testplugservice(Test *t)
         PlugNet net  = {};
         Plugin *p    = ptserve(os, a, x, &net, "");
         PtSeen  seen = {a};
-        ptdo(os, x, "sleep 5000");
+        ptdo(os, x, "sleep 5000 90000");
         ptrunnet(p, x, &seen, &net);
         expect(t, "during.runs", ptserves(a, p), "0/0 running");
         expect(t, "during.status", ptstatus(a, p, "/service"),
@@ -1540,7 +1540,8 @@ static void testplugservice(Test *t)
         plugfree(p);
     }
 
-    // Requests: 100 a call at most, 8 open at once aside
+    // Requests: 100 a call at most, 8 open at once aside, and none goes on
+    // after it
     {
         Os     *os   = newos(a, 1<<20);
         PlugNet net  = {};
@@ -1548,23 +1549,32 @@ static void testplugservice(Test *t)
         PtSeen  seen = {a};
         vroute(os, "https://api.example.com/v1", 200, "", "ok");
         ptdo(os, x, "fetch 100 https://api.example.com/v1");
-        ptrunnet(p, x, &seen, &net, 10000);
-        expect(t, "reqs.most", istr(a, ptcount(p, "service 1: fetch -> 0")), "1");
+        for (i32 i = 0; i < 2; i++) {
+            ptrunnet(p, x, &seen, &net, 10000);
+            os->now += PLUG_TICKS;
+        }
+        expect(t, "reqs.most", concat(a, istr(a, ptcount(p, "service 1: fetch -> 0")),
+                                      istr(a, ptcount(p, "service 2: fetch -> 0"))), "11");
         ptdo(os, x, "fetch 101 https://api.example.com/v1");
-        os->now += PLUG_TICKS;
         ptrunnet(p, x, &seen, &net, 10000);
-        expect(t, "reqs.past", istr(a, ptcount(p, "service 2: fetch -> -7")), "1");
+        expect(t, "reqs.past", istr(a, ptcount(p, "service 3: fetch -> -7")), "1");
         expect(t, "reqs.said", istr(a, ptcount(p, "http_open refused a request: a call of its "
                                                   "service may send 100")), "1");
-        expect(t, "reqs.failed", ptserves(a, p), "2/1 +1000");
+        expect(t, "reqs.failed", ptserves(a, p), "3/1 +1000");
+        ptdo(os, x, "open 60000 https://api.example.com/v1");
+        os->now += PLUG_TICKS;
+        ptrunnet(p, x, &seen, &net);
+        expect(t, "reqs.left", concat(a, concat(a, istr(a, ptcount(p, "service 1: open -> 1")),
+                                                istr(a, p->slots[PLUG_SERVICE].http[0].id!=0)),
+                                      concat(a, " ", ptserves(a, p))), "10 4/1 +60000");
 
         // It may leave a notice, and do nothing else for the agent
         ptdo(os, x, "none");
-        os->now += PLUG_TICKS;
+        os->now += 60*PLUG_TICKS;
         ptrunnet(p, x, &seen, &net);
-        expect(t, "may.not", concat(a, concat(a, istr(a, ptcount(p, "service 1: job_read -> -11")),
-                                              istr(a, ptcount(p, "service 1: compact -> -11"))),
-                                    istr(a, ptcount(p, "service 1: agent -> -11"))), "111");
+        expect(t, "may.not", concat(a, concat(a, istr(a, ptcount(p, "service 2: job_read -> -11")),
+                                              istr(a, ptcount(p, "service 2: compact -> -11"))),
+                                    istr(a, ptcount(p, "service 2: agent -> -11"))), "111");
         ptdo(os, x, "tell 1 s9 it came");
         os->now += 60*PLUG_TICKS;
         PlugSlot *s = ptagent(p, x, &seen, &net);
@@ -1576,7 +1586,7 @@ static void testplugservice(Test *t)
             plugagentdone(s, 0, {});
         }
         ptrunnet(p, x, &seen, &net);
-        expect(t, "tell.told", istr(a, ptcount(p, "service 2: tell -> 0")), "1");
+        expect(t, "tell.told", istr(a, ptcount(p, "service 3: tell -> 0")), "1");
         expect(t, "tell.count", ptstatus(a, p, "/service/notices"), "1");
 
         // From outside, as its flag says; a refusal isn't counted, and
@@ -1592,14 +1602,16 @@ static void testplugservice(Test *t)
         ptdo(os, x, "tell 2 s9 a summary");
         os->now += 3600*PLUG_TICKS;
         ptrunnet(p, x, &seen, &net);
-        expect(t, "tell.refused", concat(a, istr(a, ptcount(p, "service 3: tell -> -4")),
-                                         istr(a, ptcount(p, "service 4: tell -> -6"))), "11");
+        expect(t, "tell.refused", concat(a, istr(a, ptcount(p, "service 4: tell -> -4")),
+                                         istr(a, ptcount(p, "service 5: tell -> -6"))), "11");
         expect(t, "tell.count again", ptstatus(a, p, "/service/notices"), "1");
         plugfree(p);
     }
 
     // A reload waits for no call of it: the old one is stopped first, its
-    // instance let go, then the new one is called, by the same engine
+    // instance let go, then the new one is called, by the same engine,
+    // which doesn't take itself for another; so is one of a module whose
+    // last build had none
     {
         Os     *os   = newos(a, 1<<20);
         PlugNet net  = {};
@@ -1607,14 +1619,13 @@ static void testplugservice(Test *t)
         PtSeen  seen = {a};
         ptdo(os, x, "sleep 100000");
         ptrunnet(p, x, &seen, &net);
-        for (i32 pass = 0; pass < 2; pass++) {
-            PlugConf c = p->conf;
-            Plugin  *q = p;
+        os_write(os, x, "/p/y.wasm", pttoolmod);  // which has none
+        for (i32 pass = 0; pass < 3; pass++) {
+            b32      has = pass != 1;
+            PlugConf c   = p->conf;
+            Plugin  *q   = p;
             c.config = "{}";
-            if (pass) {
-                c.path = "/p/y.wasm";
-                os_write(os, x, "/p/y.wasm", pttoolmod);  // which has none
-            }
+            c.path   = has ? Str("/p/x.wasm") : Str("/p/y.wasm");
             plugtry(p, x, &c);
             for (i32 i = 0; i<1000 && q==p; i++) {
                 if (plugsuccdue(p) >= 0) {
@@ -1630,12 +1641,15 @@ static void testplugservice(Test *t)
                    pass ? Str("22") : Str("11"));
             expect(t, "reload.lock", istr(a, os_lockheld(os, x, "/p/x.lock")),
                    pass ? Str("0") : Str("1"));
-            expect(t, "reload.none", ptserves(a, p), pass ? Str("0/0 none") : Str("0/0 +0"));
+            expect(t, "reload.none", ptserves(a, p), has ? Str("0/0 +0") : Str("0/0 none"));
             ptrunnet(p, x, &seen, &net);
-            expect(t, "reload.runs", ptserves(a, p), pass ? Str("0/0 none") : Str("0/0 running"));
-            expect(t, "reload.anew", istr(a, ptcount(p, "service 1: sleep 100000")), "2");
+            expect(t, "reload.runs", ptserves(a, p), has ? Str("0/0 running") : Str("0/0 none"));
+            expect(t, "reload.anew", istr(a, ptcount(p, "service 1: sleep 100000")),
+                   pass<2 ? Str("2") : Str("3"));
+            expect(t, "reload.status", istr(a, ptstatus(a, p, "/service")=="null"),
+                   has ? Str("0") : Str("1"));
+            expect(t, "reload.another", ptlogged(a, p, "another Prospero"), "0");
         }
-        expect(t, "reload.status", ptstatus(a, p, "/service"), "null");
         plugfree(p);
     }
 
@@ -1701,7 +1715,23 @@ static void testplugservice(Test *t)
         plugfree(p);
     }
 
-    // Its instance failing to start is a call that failed
+    // It waits for the plugin's main instance to be up
+    {
+        Os     *os   = newos(a, 1<<20);
+        PlugNet net  = {};
+        Plugin *p    = ptserve(os, a, x, &net, "mainslow");
+        PtSeen  seen = {a};
+        ptrunnet(p, x, &seen, &net);
+        expect(t, "early.none", concat(a, ptserves(a, p),
+                                       istr(a, p->slots[PLUG_SERVICE].inst!=0)), "0/0 none0");
+        os->now += 5*PLUG_TICKS;
+        ptrunnet(p, x, &seen, &net);
+        expect(t, "early.then", ptserves(a, p), "1/0 +3600000");
+        plugfree(p);
+    }
+
+    // Its instance failing to start is a call that failed, and makes the
+    // pause longer each time, however long it took
     static struct { Str mode, why; } starts[] = {
         {"servicefail", "its prospero_init declined as the service: testserve declines as "
                         "the service, as asked"},
@@ -1724,6 +1754,23 @@ static void testplugservice(Test *t)
         expect(t, concat(a, starts[i].mode, ".quiet"), istr(a, p->seq - lines), "1");
         expect(t, concat(a, starts[i].mode, ".on"), concat(a, istr(a, p->state==PLUGIN_ON),
                                                            istr(a, p->slots[0].ready)), "11");
+        plugfree(p);
+    }
+    {
+        Os     *os   = newos(a, 1<<20);
+        PlugNet net  = {};
+        Plugin *p    = ptserve(os, a, x, &net, "servicehang");
+        PtSeen  seen = {a};
+        Buf     b(a, 64);
+        for (i32 i = 0; i < 4; i++) {
+            ptrunnet(p, x, &seen, &net);
+            os->now += p->conf.timeout*PLUG_INITTIMES;
+            ptrunnet(p, x, &seen, &net);
+            print(&b, i ? Str(" ") : Str{});
+            print(&b, (p->svdue - os->now)/PLUG_TICKS);
+            os->now = p->svdue;
+        }
+        expect(t, "servicehang.pauses", finish(&b), "1 2 4 8");
         plugfree(p);
     }
 }

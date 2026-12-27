@@ -31788,14 +31788,15 @@ def plugin_service_one(t):
     t.check(rc == 0, f"headless exit {rc}")
 
 
-@scenario(bound=30)
+@scenario(conf={"_tools": {"auto_resume": 30}}, bound=30)
 def plugin_service_waits(t):
     """An agent that ends its turn to wait for an answer isn't told to go
     on, though it has todo items left, once it called a tool of a plugin
     that works by itself in that turn, or a notice of one began it. Else
     it is, as nothing would bring it back: in a turn without either, in a
-    subagent, which would report that it waits, and in an engine where
-    the plugin doesn't, as another calls its service."""
+    subagent, which would report that it waits, in an engine where the
+    plugin doesn't, as another calls its service, and where auto_resume
+    lets no notice start a turn."""
     plugin(t, "x", "testserve")
 
     def nudged(h, sid):
@@ -31831,6 +31832,14 @@ def plugin_service_waits(t):
         b.send("prompt", sid=sid, text="ask one")
         turnend(b, sid, 1)
         t.check(nudged(b, sid) == ["stop"], f"where it isn't called: {nudged(b, sid)}")
+
+        conf = t.host.read(t.config)
+        t.host.write(t.config, conf.replace("auto_resume = 30", "auto_resume = 0"))
+        h.call("config.get")  # reads it again
+        sid = msgnew(t, h)
+        h.send("prompt", sid=sid, text="ask one")
+        turnend(h, sid, 1)
+        t.check(nudged(h, sid) == ["stop"], f"where none may start a turn: {nudged(h, sid)}")
     finally:
         rc = h.close()
         rc = b.close() or rc if b else rc
@@ -31857,9 +31866,10 @@ def plugin_tell(t):
     """A plugin's notice reaches sessions that nobody has opened since
     Prospero started. One it wakes starts a turn, in which what would ask
     the user is denied, and one it doesn't keeps it for the user's next
-    prompt, and leaves memory. Text from outside is marked as such, without
-    what only a model could see in it, and a page it names may be read, as
-    one that a page names. A session closed here is woken as well. One
+    prompt, and leaves memory. Text from outside is marked as such, with a
+    word of its own each time, and without what only a model could see in
+    it, and a page it names may be read, as one that a page names. A
+    session closed here is woken as well. One
     archived, in the Trash, a subagent that has reported, one that another
     process has, and one that isn't there are refused, and so is one whose
     log has grown so long that it soon couldn't be opened."""
@@ -31920,6 +31930,9 @@ def plugin_tell(t):
         t.check(tell(5, woken, f"read {url}") == 0, "a closed one")
         end = turnend(h, woken, 3)
         t.check(h.all("turn", woken)[-1].get("via") == "plugin", f"woken again: {end}")
+        words = {w for e in h.all("notice", woken)
+                 for w in re.findall("begin outside text ([a-z0-9]{8}) ---", e["text"])}
+        t.check(len(words) == 2, f"marked with words of their own: {words}")
         page, made = h.all("tool.end", woken)[-2:]
         t.check(page["status"] == "ok" and "Widgets turn at 42 rpm." in page["text"],
                 f"its page read: {page}")
@@ -31960,12 +31973,13 @@ def plugin_tell_cap(t):
     session says so, once for all that wait. So it does as a turn ends
     during which one came. A fork's own turns are counted anew. Where as
     many wait as may, one more is refused, but once the user allows more
-    turns, it has the agent read those. Turns from when the clock was far
-    ahead don't count."""
+    turns, it has the agent read those. A turn counts as well if a job's
+    end started it, or it was rewound since, but not once it is over an
+    hour old, nor one from when the clock was far ahead."""
     plugin(t, "x", "testserve")
 
-    def turns():
-        return [e["n"] for e in logged(t, sid) if e["ev"] == "turn"]
+    def turns(of=None):
+        return [e["n"] for e in logged(t, of or sid) if e["ev"] == "turn"]
 
     def notes():
         return [e["text"] for e in logged(t, sid) if e["ev"] == "note" and
@@ -31973,9 +31987,13 @@ def plugin_tell_cap(t):
 
     h = t.headless(env={"PROSPERO_TEST_MINUTE_MS": "100"})  # it parks after 7
     try:
-        sid, ctl = msgnew(t, h), msgnew(t, h)
+        sid, ctl, job = [msgnew(t, h) for _ in range(3)]
         h.send("prompt", sid=sid, text="hi")
         turnend(h, sid, 1)
+        h.send("prompt", sid=job, text=plugcalls(("shell", {"command": "sleep 0.2",
+                                                            "background": True})))
+        turnend(h, job, 2)
+        t.check(h.all("turn", job)[-1].get("via") == "job", "a job's end started one")
         t.check(servetell(t, h, ctl, 1, sid, "one") == 0, "told")
         turnend(h, sid, 2)
         end = time.monotonic() + 10
@@ -32016,10 +32034,16 @@ def plugin_tell_cap(t):
         t.check(servetell(t, h, ctl, 1, fork, "five") == 0, "a fork told")
         turnend(h, fork, 5)
         t.check(h.all("turn", fork)[-1].get("via") == "plugin", "which starts its first")
+        t.check(h.call("cut", sid=fork, turn=5).get("ok") == 1, "rewound")
+
+        t.check(servetell(t, h, ctl, 1, job, "more", do="fill") == -7 and turns(job) == [1, 2] and
+                len(json.loads(sidecar(t, job, "waiting"))["notices"]) == 8,
+                f"after a job's too: {turns(job)}, {sidecar(t, job, 'waiting')!r}")
 
         t.check(servetell(t, h, ctl, 1, sid, "more", do="fill") == -7, "as many as may wait")
         conf = t.host.read(t.config)
         t.host.write(t.config, conf.replace("auto_resume = 1", "auto_resume = 2"))
+        h.call("config.get")  # reads it again
         t.check(servetell(t, h, ctl, 1, sid, "too many") == -7, "one more")
         turnend(h, sid, 5)
         got = [e["text"].split("\n")[-1] for e in h.all("notice", sid)][-8:]
@@ -32031,16 +32055,22 @@ def plugin_tell_cap(t):
         rc = h.close()
     t.check(rc == 0, f"headless exit {rc}")
 
-    log  = t.host.join(t.state, "sessions", sid, "events.jsonl")
-    year = 365 * 86400
-    t.host.write(log, re.sub(r'"ts":([0-9]+)', lambda m: f'"ts":{int(m[1]) + year}',
-                             t.host.read(log)))
+    t.host.write(t.config, conf)
+    for of, secs in ((sid, 365*86400), (job, -2*3600)):
+        log = t.host.join(t.state, "sessions", of, "events.jsonl")
+        t.host.write(log, re.sub(r'"ts":([0-9]+)', lambda m: f'"ts":{int(m[1]) + 1000*secs}',
+                                 t.host.read(log)))
     h = t.headless()
     try:
         ctl = msgnew(t, h)
         t.check(servetell(t, h, ctl, 1, sid, "since") == 0, "told once the clock is right")
         turnend(h, sid, 6)
         t.check(h.all("turn", sid)[-1].get("via") == "plugin", "which starts a turn")
+        t.check(servetell(t, h, ctl, 1, job, "too many") == -7, "one more, two hours later")
+        turnend(h, job, 3)
+        t.check(h.all("turn", job)[-1].get("via") == "plugin", "so do those that wait")
+        t.check(servetell(t, h, ctl, 1, fork, "six") == 0 and h.call("status") and
+                turns(fork) == [1, 2, 3, 4, 5], f"one rewound counts: {turns(fork)}")
     finally:
         rc = h.close()
     t.check(rc == 0, f"headless exit {rc}")
@@ -34254,7 +34284,10 @@ def plugin_inbox(t):
     long. Until an agent asks, nothing is fetched. Then each message wakes
     its session, marked as from outside, and once, though each call asks
     for all since the last one's second again; one sent between two calls
-    comes with the next. Another session that asks has them from then on.
+    comes with the next. So does one sent before the last that was told, or
+    by a server whose clock is a little behind, while one with nothing in
+    it to read keeps none back. One that can't be told, as its session is
+    archived, waits. Another session that asks has them from then on.
     A subagent is told to leave it to the agent it works for. One sent
     while Prospero isn't running wakes the session as it starts, though it
     isn't open. Once it says stop, or is deleted, the plugin waits for
@@ -34305,15 +34338,18 @@ def plugin_inbox(t):
         t.check(text.startswith(head + "from now on. "), f"asked: {text}")
 
         broke = "CI\n\nIt broke."
-        first = ntfysend(topic, "It broke.", title="CI")
+        first = ntfysend(topic, "It broke.", title="CI", live=False, time=int(time.time()) - 5)
         told(one, 2, broke)
         ntfysend(topic, "Between.", live=False, time=first["time"])
         told(one, 3, broke, "Between.")
         t.check(asks()[-1]["query"] == f"since={first['time']}", f"since: {asks()[-1]}")
+        ntfysend(topic, "\u200b", time=first["time"] + 1)
         ntfysend(topic, "Not kept.", cached=False, time=first["time"] + 1,
                  attachment={"name": "a.txt", "url": "https://ntfy.sh/file/a.txt"})
         kept = "Not kept.\n\nAttached: https://ntfy.sh/file/a.txt"
         told(one, 4, broke, "Between.", kept)
+        ntfysend(topic, "Late.", time=first["time"] - 9)
+        told(one, 5, broke, "Between.", kept, "Late.")
         n = len(asks())
         while len(asks()) < n + 2:
             time.sleep(0.05)  # all of it again, but for what was told
@@ -34322,8 +34358,8 @@ def plugin_inbox(t):
         t.check(text.startswith(head + "now, no longer to another. "), f"moved: {text}")
         ntfysend(topic, "For two.", time=first["time"] + 2)
         told(two, 2, "For two.")
-        call(one, 5, stop=True)
-        t.check(len(h.all("notice", one)) == 3, f"no more: {h.all('notice', one)}")
+        call(one, 6, stop=True)
+        t.check(len(h.all("notice", one)) == 4, f"no more: {h.all('notice', one)}")
         t.check(t.host.read(plugdata(t, "inbox", "session")) == two, "it isn't its to stop")
         up = msgnew(t, h)
         h.send("prompt", sid=up, text=plugcalls(("task", {
@@ -34340,27 +34376,37 @@ def plugin_inbox(t):
                 "limit reached: too many requests" in v["why"], f"refused: {v}")
         t.check("setting.topic must be an ntfy topic" in ps["bad"].get("problem", ""),
                 f"bad: {ps['bad']}")
+
+        t.check(ps["inbox"]["service"]["failed"] == 0, f"none failed: {ps['inbox']}")
+        t.check(h.call("archive", sid=two, on=1).get("ok") == 1, "archived")
+        ntfysend(topic, "Archived.", time=first["time"] + 3)
+        idle()
+        t.check("a message waits, as its session can't be told now" in pluglog(t, "inbox"),
+                f"said so: {pluglog(t, 'inbox')!r}")
+        t.check(h.call("archive", sid=two, on=0).get("ok") == 1, "no longer")
+        call(two, 3)
+        told(two, 4, "For two.", "Archived.")
     finally:
         rc = h.close()
     t.check(rc == 0, f"headless exit {rc}")
 
-    ntfysend(topic, "While away.", time=first["time"] + 3)
+    ntfysend(topic, "While away.", time=first["time"] + 4)
     h = t.headless(env=env)
     try:
-        told(two, 3, "While away.")
+        told(two, 5, "While away.")
         t.check(h.call("open", sid=two).get("ok") == 1, "opened")
-        t.check(call(two, 4, stop=True) == "No messages come to this session.", "stopped")
+        t.check(call(two, 6, stop=True) == "No messages come to this session.", "stopped")
         idle()
         n = len(asks())
         h.send("open", sid=one)
-        call(one, 6)
+        call(one, 7)
         t.check(h.call("close", sid=one).get("ok") == 1 and
                 h.call("delete", sid=one).get("ok") == 1, "deleted")
         ntfysend(topic, "To nobody.")
         idle()
         t.check(len(asks()) > n, "it has nobody to tell")
-        call(two, 5)
-        told(two, 6, "For two.", "While away.", "To nobody.")
+        call(two, 7)
+        told(two, 8, "For two.", "Archived.", "While away.", "To nobody.")
 
         if not t.host.windows:
             os.chmod(plugdata(t, "inbox"), 0o555)

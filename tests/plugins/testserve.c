@@ -5,10 +5,11 @@
 //     return N            returns N
 //     fail TEXT           returns PROSPERO_EFAIL, replying TEXT
 //     trap                traps
-//     sleep MS            waits, returning what sleep returned
+//     sleep MS [N]        waits, returning N, or what sleep returned
 //     hang                waits again and again, cancelled or not
 //     burn                computes, and waits a little, again and again
 //     fetch N URL         opens URL up to N times, one after another
+//     open N URL          opens URL, leaves it so, and returns N
 //     stream N URL        opens URL, reads until it ends, and returns N
 //     tell FLAGS SID TEXT leaves SID's agent the notice TEXT, once,
 //                         taken or not: the file is then removed
@@ -23,9 +24,10 @@
 // than a log takes in a busy second, which the lines above may then miss.
 //
 // With setting.mode servicefail, its service's instance declines in
-// prospero_init, and with servicetrap, it traps there. With recordtell,
-// a record it takes does what the file record says, "tell FLAGS SID
-// TEXT" as above, and logs "record: tell -> 0".
+// prospero_init, with servicetrap, it traps there, and with servicehang,
+// it waits there for good, as its main one does for 5 seconds with
+// mainslow. With recordtell, a record it takes does what the file record
+// says, "tell FLAGS SID TEXT" as above, and logs "record: tell -> 0".
 // Build with tests/plugins/build.py.
 //
 // This is free and unencumbered software released into the public domain.
@@ -64,6 +66,23 @@ static i32 noted(Arena scratch, Str what, i32 got)
     return got;
 }
 
+static i32 openurl(Arena scratch, Str url)
+{
+    Out o = newout(&scratch);
+    print(&o, S("{\"url\": "));
+    printjson(&o, url);
+    print(&o, S("}"));
+    Str req = outstr(&o);
+    return prospero_http_open(req.data, (int)req.len, 0, 0);
+}
+
+static void hang(void)
+{
+    for (;;) {
+        prospero_sleep(1000);
+    }
+}
+
 // Leave a notice as args has it, FLAGS SID TEXT, and remove file, which
 // said so, or with fill, as many as are taken. Returns what came of the
 // last.
@@ -98,6 +117,10 @@ int prospero_init(int len)
         return reply(S("testserve declines as the service, as asked"), 1);
     } else if (equals(role, S("service")) && equals(mode, S("servicetrap"))) {
         __builtin_trap();
+    } else if (equals(role, S("service")) && equals(mode, S("servicehang"))) {
+        hang();
+    } else if (equals(role, S("main")) && equals(mode, S("mainslow"))) {
+        return prospero_sleep(5000);
     }
     return 0;
 }
@@ -110,11 +133,14 @@ void prospero_fini(void)
 
 int prospero_service(int len)
 {
-    (void)len;
     Arena a = newarena();
     calls++;
     u8 *buf = allocbytes(&a, 1<<12);
-    i32 n   = prospero_fs_read(prospero_lit("do"), 0, buf, 1<<12);
+    i32 n   = prospero_input(buf, 1<<12);
+    if (n!=len || !equals((Str){buf, n}, S("{}"))) {
+        return reply(S("its input isn't {}"), PROSPERO_EFAIL);
+    }
+    n = prospero_fs_read(prospero_lit("do"), 0, buf, 1<<12);
     if (n < 0) {
         note(a, S("nothing"), S(""));
         return 3600000;
@@ -131,11 +157,11 @@ int prospero_service(int len)
     } else if (equals(c.head, S("trap"))) {
         __builtin_trap();
     } else if (equals(c.head, S("sleep"))) {
-        return noted(a, S("sleep"), prospero_sleep(parseint(c.tail, 0)));
+        c = cut(c.tail, ' ');
+        i32 r = noted(a, S("sleep"), prospero_sleep(parseint(c.head, 0)));
+        return r<0 || !c.ok ? r : (i32)parseint(c.tail, 0);
     } else if (equals(c.head, S("hang"))) {
-        for (;;) {
-            prospero_sleep(1000);
-        }
+        hang();
     } else if (equals(c.head, S("burn"))) {
         for (volatile i32 x = 0;; x++) {
             if (x%100000 == 0) {
@@ -144,28 +170,22 @@ int prospero_service(int len)
         }
     } else if (equals(c.head, S("fetch"))) {
         c = cut(c.tail, ' ');
-        Out o = newout(&a);
-        print(&o, S("{\"url\": "));
-        printjson(&o, c.tail);
-        print(&o, S("}"));
-        Str req = outstr(&o);
         for (i64 i = parseint(c.head, 1); i > 0; i--) {
-            i32 h = prospero_http_open(req.data, (int)req.len, 0, 0);
+            i32 h = openurl(a, c.tail);
             if (h < 0) {
                 return noted(a, S("fetch"), h);
             }
             prospero_http_close(h);
         }
         return noted(a, S("fetch"), 0);
+    } else if (equals(c.head, S("open"))) {
+        c = cut(c.tail, ' ');
+        i32 h = noted(a, S("open"), openurl(a, c.tail));
+        return h<0 ? h : (i32)parseint(c.head, 0);
     } else if (equals(c.head, S("stream"))) {
         c = cut(c.tail, ' ');
-        Out o = newout(&a);
-        print(&o, S("{\"url\": "));
-        printjson(&o, c.tail);
-        print(&o, S("}"));
-        Str req = outstr(&o);
-        i32 h   = prospero_http_open(req.data, (int)req.len, 0, 0);
-        i32 r   = h;
+        i32 h = openurl(a, c.tail);
+        i32 r = h;
         for (; h>=0 && (r = prospero_http_read(h, buf, 1<<12))>0;) {}
         noted(a, S("stream"), r);
         return (i32)parseint(c.head, 0);

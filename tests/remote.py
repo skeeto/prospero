@@ -930,12 +930,27 @@ def backlog(t):
     t.check("fell behind" in log, f"it never fell behind: {log!r}")
 
 
+def served(c, name):
+    """What the plugin name's service does, as its status says."""
+    ps = {p["name"]: p for p in c.call("plugins").get("plugins", [])}
+    return ps.get(name, {}).get("service") or {}
+
+
 @scenario
 def idle_exit(t):
-    """A host with no client and nothing running exits after its idle time."""
+    """A host with no client and nothing running exits after its idle time.
+    A plugin's service is called there though no session is open, but a
+    call of it that waits doesn't keep the host."""
+    data = os.path.join(t.state, "plugins", "data", "sv")
+    os.makedirs(data)
+    with open(os.path.join(data, "do"), "w", encoding="utf-8") as f:
+        f.write("sleep 600000")
+    with open(t.config, "a", encoding="utf-8") as f:
+        f.write(f"[plugin sv]\npath = {os.path.join(PLUGINS, 'testserve.wasm')}\n")
     c = Client(t)
     s = c.attach(extra=("--idle", "2"))
     c.call("hello")
+    until("the service's call to wait", lambda: served(c, "sv").get("waiting") == "sleep")
     pids = t.hostpids()
     t.check(len(pids) == 1, f"one host: {pids}")
     t.check(not gone(pids[0], 1), "the host stays while a client is attached")
@@ -6124,9 +6139,10 @@ TT_SECRET = "tt-secret-5e1f0a93"
 def relay_far_plugin(t):
     """A subagent on a thin host runs the plugins of its parent's
     computer: one's tools, whose requests that computer makes, the
-    secret filled in there and taken out of what comes back, a host not
-    granted refused; another's judgment, refusing a search. The modules
-    are kept there by their hashes, with no secret anywhere."""
+    secret filled in there and taken out of what comes back, though it
+    comes in two pieces, a host not granted refused; another's judgment,
+    refusing a search. The modules are kept there by their hashes, with
+    no secret anywhere."""
     thinconfig(t)
     nonce = f"far{os.getpid()}"
     base = f"https://plugin.test.example/{nonce}"
@@ -6138,6 +6154,7 @@ def relay_far_plugin(t):
                       "header": "Bearer {{token}}"}),
         ("tt_fetch", {"url": f"https://other.example.org/{nonce}/echo"}),
         ("shell", {"command": "grep -r needle ."}),
+        ("tt_fetch", {"url": f"{base}/split", "header": "Bearer {{token}}"}),
     ]
     xextra = (f"[plugin tt]\npath = {tt}\nsetting.token = env:TT_TOKEN\n"
               f"hosts = plugin.test.example\n"
@@ -6154,8 +6171,8 @@ def relay_far_plugin(t):
             results = json.loads(text)
         except ValueError:
             results = []
-        t.check(len(results) == 4, f"report {text!r}")
-        if len(results) == 4:
+        t.check(len(results) == 5, f"report {text!r}")
+        if len(results) == 5:
             t.check(results[0] == 'tt_echo worker: {"text": "far"}', f"echo {results[0]!r}")
             status, head, body = (results[1].split("\n", 2) + ["", ""])[:3]
             t.check(status == "200" and json.loads(head or "{}").get("x-echo-token") ==
@@ -6163,9 +6180,12 @@ def relay_far_plugin(t):
                     f"fetched {results[1]!r}")
             t.check(results[2] == "error -4", f"not granted {results[2]!r}")
             t.check(results[3] == "Use the index there.", f"judged {results[3]!r}")
+            t.check(results[4].split("\n", 2)[-1] == "before Bearer [secret] after",
+                    f"in two pieces {results[4]!r}")
         with fake_provider.STATE.lock:
             web = [w for w in fake_provider.STATE.web if nonce in w["path"]]
-        t.check([w["path"] for w in web] == [f"/web/plugin.test.example/{nonce}/echo"],
+        t.check([w["path"] for w in web] ==
+                [f"/web/plugin.test.example/{nonce}/{name}" for name in ("echo", "split")],
                 f"sent {[w['path'] for w in web]}")
         if web:
             hs = {k.lower(): v for k, v in web[0]["headers"].items()}
@@ -6228,7 +6248,8 @@ def relay_plugin(t):
     plugin no longer offered goes; agent_http_open reads through the
     computer, a redirect on its host followed; one whose machine has no
     network reaches none, its request unsent; a module the computer
-    doesn't send fails closed, its calls asked about."""
+    doesn't send fails closed, its calls asked about. One that works by
+    itself does so there."""
     thinconfig(t)
     model = t.model("relay_plugin")
     tp, tpmod = plugoffer("tp", "testplug", config={"mode": "deny"}, judge=1)
@@ -6283,8 +6304,9 @@ def relay_plugin(t):
         tt, ttmod = plugoffer("tt", "testtool", hosts=["plugin.test.example"], net=0)
         gone, _ = plugoffer("gone", "testplug", config={"mode": "allow"}, judge=1)
         gone.update(sha256=hashlib.sha256(b"never sent").hexdigest(), size=10)
-        rl.plugmods["tt"] = ttmod
-        c.call("relay.offer", offer=offer(t, model, plugins=[tt, gone]))
+        sv, svmod = plugoffer("sv", "testserve")
+        rl.plugmods.update(tt=ttmod, sv=svmod)
+        c.call("relay.offer", offer=offer(t, model, plugins=[tt, gone, sv]))
         RELAYPLUG["calls"] = [("tt_fetch", {"url": f"https://plugin.test.example/{t.nonce}"})]
         asks, te = relayturn(t, c, "go", attended=1, allow=1)
         t.check(len(asks) == 1 and asks[0].get("tool") == "tt_fetch", f"asked {asks}")
@@ -6297,6 +6319,7 @@ def relay_plugin(t):
         log = open(os.path.join(t.state, "plugins", "logs", "tt@testbox.log"),
                    encoding="utf-8").read()
         t.check("this machine has no network, so its plugins reach none" in log, f"log {log!r}")
+        until("a delivered service's call", lambda: served(c, "sv").get("calls") == 1)
     finally:
         rl.stop = True
 
