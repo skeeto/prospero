@@ -691,8 +691,9 @@ Right-click a session in the sidebar, or open the Session menu, for:
   running a program, and says that its unsaved changes would be lost;
   its menu's Close and Kill hang the editor up, and Restart runs it on
   the file again.
-- **Close**: stop its background jobs and subagents, deny what it asks
-  from then on, and let it go from memory in this window. Opening it
+- **Close**: stop its background jobs, deny what it asks from then on,
+  and let it go from memory in this window. Its subagents in the
+  background go on, but what they ask is denied as well. Opening it
   again reads it back.
 
 Most of these wait until the turn ends.

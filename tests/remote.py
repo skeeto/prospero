@@ -2739,8 +2739,15 @@ def far_cancel(t):
 def far_background(t):
     """Moved to the background, the call ends; once the subagent there
     finishes, its report comes to the parent as a notice, naming the
-    host, which starts its turn."""
-    f = Far(t, "far_background")
+    host, which starts its turn. Until then the parent stays in memory,
+    and can't be rewound."""
+    f = Far(t, "far_background", xenv={"PROSPERO_TEST_MINUTE_MS": "20"})
+
+    def parked():
+        f.x.call("list")
+        got = [r for r in f.x.records if r.get("ev") == "sessions"][-1]["list"]
+        return [e.get("parked") for e in got if e["sid"] == sid] == [1]
+
     try:
         sid = f.parent()
         f.x.wait(lambda r: r.get("ev") == "task.host" and r.get("sid") == sid, 20, "named")
@@ -2750,6 +2757,11 @@ def far_background(t):
         te = [r for r in f.x.records if r.get("ev") == "tool.end" and r.get("sid") == sid]
         t.check(te and te[0]["status"] == "background" and "continues on y" in te[0]["text"],
                 f"tool.end {te}")
+        time.sleep(1)
+        t.check(not parked(), "it stays")
+        r = f.x.call("cut", sid=sid, turn=1)
+        t.check(r.get("ok") != 1 and "on another host" in r.get("err", ""),
+                f"rewound while it works: {r}")
         with open(os.path.join(t.work, "flag"), "w") as fl:
             fl.write("go\n")
         n = f.x.wait(lambda r: r.get("ev") == "notice" and r.get("sid") == sid
@@ -2758,6 +2770,12 @@ def far_background(t):
                 f"notice {n}")
         end = f.ends(sid, 2)
         t.check(end.get("why") == "done", f"turn 2 {end}")
+        end = time.monotonic() + 5
+        while not parked() and time.monotonic() < end:
+            time.sleep(0.1)
+        t.check(parked(), "parked afterwards")
+        r = f.x.call("cut", sid=sid, turn=1)
+        t.check(r.get("ok") == 1, f"rewound afterwards: {r}")
     finally:
         f.quit()
 

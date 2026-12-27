@@ -2031,25 +2031,26 @@ static b32 scankid(ListEntry *en)
 // of those deleted (wtgone). One goes once every session recording it,
 // or working in it, is archived or in the Trash (it or an ancestor:
 // scanaside) or deleted, open in no other process, and idle here, which
-// is then parked, so that its MCP servers let go of the folder. A due
-// session names its own worktree, the one it works in, and those of
-// its descendants. As the engine starts, a worktree marked removed or
-// kept (the worktree sidecar) is left alone, unless it is back, made
-// again by hand.
+// is then parked, so that its MCP servers let go of the folder, with no
+// subagent at work anywhere. A due session names its own worktree, the
+// one it works in, and those of its descendants. As the engine starts, a
+// worktree marked removed or kept (the worktree sidecar) is left alone,
+// unless it is back, made again by hand.
 //
 // One due that can't go yet is kept for later (wtkeep): its session is
-// in a turn or not settled yet, or one above it, which may work in it,
-// is in a turn (but a subagent deleted takes its own along at once); git makes it, or looks at whether it is merged; or
-// too many jobs wait. As the engine stops, only those deleted still go,
-// as no record is left of them for the next to find.
+// in a turn or not settled yet, or has a subagent at work, or one above
+// it, which may work in it, is in a turn (but a subagent deleted takes
+// its own along at once); git makes it, or looks at whether it is merged;
+// or too many jobs wait. As the engine stops, only those deleted still
+// go, as no record is left of them for the next to find.
 //
 // Subagents' worktrees, of the sessions in wtends and below them, go
 // once merged: in merged mode, once every session recording or working
-// in one is a finished subagent (idle, its task done), and, should its
-// branch have commits, its parent is idle too, so not while that turn
-// still works in it. One that git found unmerged waits until its base
-// or its branch moves (wtwaits). One of a session aside goes by the rule
-// above instead, merged or not.
+// in one is a finished subagent (idle, its task done, none of its own at
+// work), and, should its branch have commits, its parent is idle too, so
+// not while that turn still works in it. One that git found unmerged
+// waits until its base or its branch moves (wtwaits). One of a session
+// aside goes by the rule above instead, merged or not.
 static void wtsweep(Engine *e, Arena scratch)
 {
     b32 win = HOST_WINDOWS;
@@ -2163,18 +2164,21 @@ static void wtsweep(Engine *e, Arena scratch)
             sid     = rec && !sid.len ? en->sid : sid;
             parent  = rec && !parent.len ? en->parent : parent;
             marked &= !rec || sidecarget(e, &t, en->sid, "worktree", 128).data!=0;
+            // Its subagents at work need it in memory, wherever they are
+            // (kidsatwork), so it waits for them as for its own turn
             Session *s    = findsession(e, en->sid);
-            b32      idle = !s || (!s->readonly && parkable(s));
+            b32      kids = s && kidsatwork(s);
+            b32      idle = !s || (!s->readonly && parkable(s) && !kids);
             if (merge) {
                 // Only finished subagents, none aside (the archive rule)
                 ok = !scanaside(&sc, i) && !en->locked && en->parent.len && idle &&
                      (!s || !s->wtcheck);
-                settle |= !ok && s && !busy(s) && !en->locked;
+                settle |= !ok && s && !busy(s) && !en->locked && !kids;
             } else {
                 b32 may = scanaside(&sc, i) && !en->locked;
                 ok      = may && idle;
                 later  |= may && !idle && !s->readonly;
-                settle |= may && !idle && !s->readonly && !busy(s);
+                settle |= may && !idle && !s->readonly && !busy(s) && !kids;
                 iz up = i;
                 for (i32 n = 0; ok && n<=TASK_DEPTH+8; n++) {
                     Str      psid = sc.list[up].parent;
@@ -2237,7 +2241,8 @@ static void wtsweep(Engine *e, Arena scratch)
             continue;  // as the engine starts: removed, or kept, before
         }
         for (iz i = 0; i < parks.len; i++) {
-            park(e, parks[i]);
+            // A closed one's lock goes, as when it leaves memory by itself
+            parks[i]->closed ? forget(e, parks[i]) : park(e, parks[i]);
         }
         WtSpec sp = {};
         sp.sid    = sid;

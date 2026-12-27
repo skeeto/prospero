@@ -7312,12 +7312,18 @@ def sc_msg_send(model, n, req):
         yield from answer(model, "Sent: " + " | ".join(tool_results(req)))
 
 
+sc_close_readonly = sc_msg_send
+
+
 def sc_msg_read(model, n, req):
     # Busy in a command at first when told to be, then what it read
     if "be busy" in task_prompt(req) and step(req) == 0:
         yield from tool(model, n, "shell", {"command": "sleep 2"})
     else:
         yield from answer(model, "Read: " + last_user(req))
+
+
+sc_close_readonly_b = sc_msg_read
 
 
 def sc_msg_reply(model, n, req):
@@ -7603,10 +7609,40 @@ def sc_bg_task_b(model, n, req):
         yield from answer(model, "Child report: " + tool_results(req)[0].splitlines()[0])
 
 
+def sc_bg_task_park_b(model, n, req):
+    # Then a file outside its folder, which asks, unless in Bypass mode;
+    # so again, after a while, when the user prompts it
+    again = any(m.get("content") == "again" for m in req["messages"])
+    k = since_user(req)
+    if k == 0 and again:
+        yield from tool(model, n, "shell", {"command": "sleep 1"})
+    elif k == 0:
+        yield from sc_bg_task_b(model, n, req)
+    elif k == 1:
+        yield from tool(model, n, "write", {"path": f"../asked{again + 0}.txt",
+                                            "content": "outside"})
+    else:
+        yield from answer(model, "Child report: flagged")
+
+
 sc_bg_task_park = sc_bg_task
-sc_bg_task_park_b = sc_bg_task_b
 sc_bg_task_closed = sc_bg_task
 sc_bg_task_closed_b = sc_bg_task_b
+sc_bg_task_held = sc_bg_task
+sc_bg_task_held_b = sc_bg_task_b
+
+
+def sc_worktree_kids(model, n, req):
+    # A subagent in a worktree of its own, then what came of it
+    if step(req) == 0:
+        yield from tool(model, n, "task", {"description": "Slow child", "worktree": True,
+                                           "prompt": "Wait for the flag.",
+                                           "model": second(model)})
+    else:
+        yield from answer(model, "Noted.")
+
+
+sc_worktree_kids_b = sc_bg_task_park_b
 
 
 def sc_bg_task_cancel(model, n, req):
@@ -9154,10 +9190,25 @@ sc_plugin_outside_input = sc_plugin_outside_read = sc_plugin_tell_outside
 sc_plugin_outside_report = sc_plugin_outside_report_late = sc_plugin_tell_outside
 sc_plugin_outside_read_kid = sc_plugin_outside_reply = sc_plugin_tell_outside
 sc_plugin_outside_told = sc_plugin_tell_outside
+sc_parent_cycle = sc_plugin_tell_outside
 sc_plugin_notify = sc_command_calls
 sc_plugin_notify_spent = sc_command_calls
 sc_plugin_notify_limit = sc_command_calls
 sc_plugin_watch = sc_command_calls
+
+
+def sc_bg_task_deep(model, n, req):
+    # As plugin_tell_outside, though a notice came with the prompt
+    said  = [m["content"] for m in req["messages"] if m.get("role") == "user" and
+             str(m.get("content")).startswith("[[")]
+    calls = json.loads(said[-1])[since_user(req):] if said else []
+    if calls:
+        yield from tool(model, n, *calls[0])
+    else:
+        yield from answer(model, "Done.")
+
+
+sc_bg_task_job = sc_task_worktree_late = sc_plugin_tell_outside
 
 
 def sc_plugin_checkpoint(model, n, req):

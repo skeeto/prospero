@@ -26383,6 +26383,11 @@ static void owedturn(Session *s, Arena scratch, Str via)
         note(s, scratch, "info", "its parent never got its report, so what "
              "it says last this turn goes to the parent as its report");
     }
+    // Those above that one as well, as a subagent's asks reach their user,
+    // and their Bypass mode holds for it, only with all of them here
+    for (i32 n = 0; p && p->psid.len && !p->rparent.len && n<TASK_DEPTH; n++) {
+        p = bgparent(s->e, scratch, p->psid);
+    }
 }
 
 // What began a turn (via), noted as it begins, and as its record is read
@@ -26663,6 +26668,12 @@ static void endturn(Session *s, Arena scratch, Str why, Str err)
     taskcheck(s, scratch, why, err);
     if (!busy(s) && ((wtkid(s) && !s->intask) || wtkidof(s->e, s->sid))) {
         wtend(s->e, s->sid);  // a subagent's branch may be merged now
+    }
+    Session *up = s->parent;
+    for (i32 n = 0; !busy(s) && up && n<=TASK_DEPTH; up = up->parent, n++) {
+        if (wtkid(up) && !up->intask && !busy(up)) {
+            wtend(s->e, up->sid);  // its worktree may have waited for this one
+        }
     }
 }
 
@@ -30594,10 +30605,13 @@ static b32 taskbudget(Session *s, Arena scratch)
 // forgotten but for what its log does not hold (Parked), still holding
 // its lock, and the next command that names it revives it from its log.
 // One with something going on in the background, a job, a notice to
-// deliver or a report to make, is not parked. A closed one is forgotten
-// instead, its lock let go, so that another Prospero may have it: what
-// waits for it is in its sidecar (keepwaiting), and what comes for it, a
-// message, a report or a plugin's notice, loads it again.
+// deliver or a report to make, is not parked, nor one whose subagents are
+// at work: their asks reach its user, and its Bypass mode holds for them,
+// only while it is here (attending, bypassing), and their reports are
+// owed to it. A closed one is forgotten instead, its lock let go, so that
+// another Prospero may have it: what waits for it is in its sidecar
+// (keepwaiting), and what comes for it, a message or a plugin's notice,
+// loads it again.
 
 static Session *loadsession(Engine *, Arena, Str sid, Str model, Str which,
                             i64 *firstnew, iz held, b32 attended);
@@ -30605,6 +30619,22 @@ static Session *loadsession(Engine *, Arena, Str sid, Str model, Str which,
 static i64 parkafter(Engine *e)
 {
     return scaled(e, PARK_IDLE);
+}
+
+// Whether a subagent of s, or one of its own, is at work, whoever set it
+// to: s, or the user, who may prompt a finished one.
+static b32 kidsatwork(Session *s)
+{
+    b32 r = farwaits(s) > 0;
+    for (Session *t = s->e->sessions; t && !r; t = t->next) {
+        if (busy(t) || t->intask) {
+            Session *up = t->parent;
+            for (i32 n = 0; up && n<=TASK_DEPTH; up = up->parent, n++) {
+                r |= up == s;
+            }
+        }
+    }
+    return r;
 }
 
 // A session's notices that parking can let go of: mode, shell and
@@ -33703,6 +33733,9 @@ static Str cutwhy(Engine *e, Session *s, Arena scratch)
         if (t->psid==s->sid && (busy(t) || t->intask)) {
             return "a subagent of the session is at work: wait for it, or stop it";
         }
+    }
+    if (farwaits(s)) {
+        return "a subagent of the session is at work on another host: wait for it, or stop it";
     }
     return {};
 }
@@ -38828,18 +38861,20 @@ static void command(Engine *e, Arena scratch, Str line)
         // Nobody is left to answer asks, nor to need background jobs.
         // With forget, the session leaves memory, its lock released, as
         // soon as nothing goes on in it (enginethread): an eval's runs
-        // are many, and none is opened again.
+        // are many, and none is opened again. So does one that another
+        // process has, for what comes for it later, a message or a
+        // plugin's notice, to find whether that is still so.
         reply(e, scratch, id, 1, {}, sid);
         if (s->purpose == REQ_WARM) {
             asideend(s, scratch);  // nobody types there now
         }
         s->attended = 0;
-        s->forget   = jsonflag(jsonget(j, "forget"), 0);
+        s->closed   = 1;
+        s->alone    = 0;
+        s->forget   = s->readonly || jsonflag(jsonget(j, "forget"), 0);
         s->tailing  = 0;
         disarm(s, T_TAIL);
         if (!s->readonly) {
-            s->closed = 1;
-            s->alone  = 0;
             stopjobs(s, scratch, 0);
             if (s->forget) {
                 stopkids(s, scratch);
@@ -39398,6 +39433,8 @@ static void ontimer(Session *s, Arena scratch, i32 t)
     case T_PARK:
         if (busy(s)) {
             return;  // its turn's end arms it again
+        } else if (kidsatwork(s)) {
+            arm(s, T_PARK, parkafter(e));
         } else if (s->closed && parkable(s, 1) && !termwaiting(s)) {
             s->forget = 1;  // outside the loop over sessions
         } else if (parkable(s)) {
@@ -39535,9 +39572,12 @@ static void enginethread(void *arg)
             }
             if (s->forget && forgettable(s)) {
                 forget(e, s);  // unlinks it: *p is the next
-            } else if (s->parkme && parkable(s)) {
+            } else if (s->parkme && parkable(s) && !kidsatwork(s)) {
                 park(e, s);
             } else {
+                if (s->parkme) {
+                    arm(s, T_PARK, parkafter(e));  // something came up since
+                }
                 s->parkme = 0;
                 p = &s->next;
             }

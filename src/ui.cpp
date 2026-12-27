@@ -11141,8 +11141,9 @@ static void sessitems(Gui *g, Arena a, GuiSession *s)
     if (menutip(g, &a, "Close", close,
                 s->readonly
                     ? Str("Let it go from memory here")
-                    : Str("Stop its background jobs and subagents, deny what it asks "
-                          "from now on, and let it go from memory here"))) {
+                    : Str("Stop its background jobs, deny what it asks from now on, "
+                          "and let it go from memory here. Its subagents in the "
+                          "background go on"))) {
         sessclose(g, s);
     }
     if (older && h->kind==GH_REMOTE) {
@@ -11430,8 +11431,9 @@ static void pickitems(Gui *g, Arena a)
         }
         close = close.len || open.len ? close : Str("None of them is open here");
         if (menutip(g, &a, "Close", close,
-                    "Stop their background jobs and subagents, deny what they ask "
-                    "from now on, and let them go from memory here")) {
+                    "Stop their background jobs, deny what they ask from now on, "
+                    "and let them go from memory here. Their subagents in the "
+                    "background go on")) {
             for (iz i = 0; i < open.len; i++) {
                 sessclose(g, open[i]);
             }

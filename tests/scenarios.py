@@ -1893,26 +1893,131 @@ def bg_task(t):
 
 @scenario(bound=25)
 def bg_task_park(t):
-    """The parent parks while its subagent works in the background: the
-    report revives it from its log."""
+    """The parent stays, however long it is idle, while its subagent works
+    in the background: what that asks waits for the user, who has the
+    parent open. Once it has reported, the parent is parked. It stays as
+    well while the user has the subagent work, for which its Bypass mode
+    holds."""
+    outside = [t.host.join(os.path.dirname(t.work), f"asked{i}.txt") for i in range(2)]
     h = t.headless(env=PARK)
     try:
-        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        sid = msgnew(t, h, attended=1)
         kid = bgtask(t, h, sid)
-        h.wait(lambda e: e.get("ev") == "turn.end" and e.get("sid") == sid)
-
-        def entry():
-            h.call("list")
-            return [e for e in h.all("sessions")[-1]["list"] if e["sid"] == sid][0]
-
-        deadline = time.monotonic() + 5
-        while not entry().get("parked") and time.monotonic() < deadline:
-            time.sleep(0.2)
-        t.check(entry().get("parked") == 1, "the parent parked")
+        turnend(h, sid, 1)
+        time.sleep(1)
+        t.check(not listentry(h, sid).get("parked"), "the parent stays")
+        t.put("go.flag", "")
+        ask = h.wait(lambda e: e.get("ev") == "ask" and e.get("sid") == kid)
+        time.sleep(0.5)
+        t.check(not h.all("answer", kid), f"it waits for the user: {h.all('answer', kid)}")
+        r = h.call("answer", sid=kid, req=ask["req"], decision="allow")
+        t.check(r.get("ok") == 1, f"allowed: {r}")
         bgheard(t, h, sid, kid, 2)
+        t.check((t.host.read(outside[0]) or "").strip() == "outside", "written")
+        t.check(waitfor(lambda: listentry(h, sid).get("parked"), 5), "the parent parked")
+        t.check(h.call("mode", sid=sid, mode="bypass").get("ok") == 1, "bypass")
+        t.check(waitfor(lambda: listentry(h, sid).get("parked"), 5), "and again")
+        h.send("prompt", sid=kid, text="again")
+        turnend(h, kid, 2)
+        t.check((t.host.read(outside[1]) or "").strip() == "outside" and
+                len(h.all("ask", kid)) == 1, f"written, unasked: {h.all('answer', kid)}")
     finally:
         rc = h.close()
     t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=30)
+def bg_task_deep(t):
+    """A subagent's own subagent, which the user prompts once all three
+    have left memory, has both above it back, and they stay while it
+    works, idle themselves: the first one's Bypass mode holds for it."""
+    outside = t.host.join(os.path.dirname(t.work), "asked.txt")
+    h = t.headless(env=PARK)
+    try:
+        sid = msgnew(t, h, attended=1)
+        t.check(h.call("mode", sid=sid, mode="bypass").get("ok") == 1, "bypass")
+        h.send("prompt", sid=sid, text="hi")  # which tells it of the mode
+        turnend(h, sid, 1)
+        inner = plugcalls(("task", {"description": "Grandchild", "prompt": "hi"}))
+        h.send("prompt", sid=sid, text=plugcalls(("task", {"description": "Child",
+                                                           "prompt": inner})))
+        turnend(h, sid, 2)
+        below = {e["parent"]: e["sid"] for e in h.all("session") if e.get("parent")}
+        t.check(len(below) == 2, f"two below it: {h.all('tool.end')}")
+        kid   = below[sid]
+        grand = below[kid]
+        t.check(waitfor(lambda: all(listentry(h, s).get("parked") for s in (sid, kid, grand)),
+                        10), "all parked")
+        h.send("prompt", sid=grand, text=plugcalls(
+            ("shell", {"command": "sleep 1"}),
+            ("write", {"path": outside, "content": "outside"})))
+        end = h.wait(lambda e: e.get("ev") in ("ask", "turn.end") and e.get("sid") == grand and
+                     e.get("turn") != 1)
+        t.check(end["ev"] == "turn.end" and
+                (t.host.read(outside) or "").strip() == "outside", f"written, unasked: {end}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=25)
+def bg_task_job(t):
+    """The parent stays as well while its subagent in the background, its
+    turn over, waits for a command of its own there: once that is done, it
+    reports, and then the parent is parked."""
+    h = t.headless(env=PARK)
+    try:
+        sid = msgnew(t, h, attended=1)
+        job = ("shell", {"command": "while [ ! -e go.flag ]; do sleep 0.1; done",
+                         "background": True, "description": "Wait"})
+        h.send("prompt", sid=sid, text=plugcalls(("task", {"description": "Job",
+                                                           "prompt": plugcalls(job)})))
+        kid = h.wait(lambda e: e.get("ev") == "session" and e.get("parent") == sid)["sid"]
+        turnend(h, kid, 1)
+        t.check(h.call("background", sid=sid).get("ok") == 1, "in the background")
+        turnend(h, sid, 1)
+        time.sleep(1)
+        t.check(not listentry(h, sid).get("parked"), "the parent stays")
+        t.put("go.flag", "")
+        n = h.wait(lambda e: e.get("ev") == "notice" and e.get("sid") == sid and
+                   e.get("kind") == "task")
+        t.check(n.get("child") == kid, f"its report: {n}")
+        turnend(h, sid, 2)
+        t.check(waitfor(lambda: listentry(h, sid).get("parked"), 5), "the parent parked")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=25)
+def bg_task_held(t):
+    """A closed parent keeps its lock while its subagent works in the
+    background, so that another Prospero may only read it, and the report
+    reaches it. Then it leaves memory, and the other may have it."""
+    h = t.headless(env=PARK)
+    b = t.headless()
+    try:
+        sid = msgnew(t, h)
+        kid = bgtask(t, h, sid)
+        turnend(h, sid, 1)
+        h.call("close", sid=sid)
+        time.sleep(1)
+        r = b.call("open", sid=sid)
+        t.check(r.get("ok") == 1 and r.get("readonly") == 1, f"held: {r}")
+        bgheard(t, h, sid, kid, 2)
+        t.check(waitfor(lambda: theirs(b, sid), 5), "the other has it")
+    finally:
+        b.close()
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+def theirs(h, sid):
+    """Whether another Prospero has let go of a session, so that h may
+    have it: closed there, and opened again."""
+    h.call("close", sid=sid)
+    r = h.call("open", sid=sid)
+    return r.get("ok") == 1 and not r.get("readonly")
 
 
 @scenario(bound=25)
@@ -16115,6 +16220,62 @@ def close_open(t):
     t.check(rc == 0, f"headless exit {rc}")
 
 
+@scenario(bound=25)
+def close_readonly(t):
+    """A session closed here while another Prospero has it leaves memory
+    at once: a message wakes it here as soon as that one is gone, and then
+    it is closed, as any, and lets go of its lock."""
+    h, b = t.headless(env=PARK), t.headless()
+    try:
+        sid = msgnew(t, b, t.model2)
+        b.send("prompt", sid=sid, text="hi")
+        turnend(b, sid, 1)
+        r = h.call("open", sid=sid, attended=1)
+        t.check(r.get("readonly") == 1, f"the other has it: {r}")
+        h.call("close", sid=sid)
+        b.close()
+        b = t.headless()
+        h.send("prompt", sid=msgnew(t, h), text=f"send to: {sid}")
+        turnend(h, sid, 2)
+        t.check(waitfor(lambda: theirs(b, sid), 5), "let go of")
+    finally:
+        b.close()
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=30)
+def parent_cycle(t):
+    """Logs that name their own session as its parent, or each other's, as
+    no Prospero writes them, are sessions like others: a turn ends there,
+    and the engine goes on."""
+    h = t.headless()
+    try:
+        sids = [msgnew(t, h) for _ in range(3)]
+        for sid in sids:
+            h.send("prompt", sid=sid, text="hi")
+            turnend(h, sid, 1)
+    finally:
+        h.close()
+    for sid, parent in zip(sids, (sids[0], sids[2], sids[1])):
+        path = t.host.join(t.state, "sessions", sid, "events.jsonl")
+        head, _, rest = t.host.read(path).partition("\n")
+        t.host.write(path, json.dumps({**json.loads(head), "parent": parent},
+                                      separators=(",", ":")) + "\n" + rest)
+    h = t.headless()
+    try:
+        for sid in sids:
+            r = h.call("open", sid=sid, attended=1)
+            t.check(r.get("ok") == 1, f"opened: {r}")
+        for sid in sids:
+            h.send("prompt", sid=sid, text="hi")
+            turnend(h, sid, 2)
+            t.check(h.call("status").get("ok") == 1, "and goes on")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
 @scenario(conf=BIG, bound=30, alone=True)
 def compact_waiting(t):
     """What waited for the user before a compact, here another session's
@@ -27538,6 +27699,63 @@ def worktree_remove(t):
     t.check(rc == 0, f"headless exit {rc}")
 
 
+@scenario(bound=40)
+def worktree_close(t):
+    """A closed session whose worktree goes, as it is archived, lets go of
+    its lock with it: another Prospero may have it."""
+    env = gitrepo(t)
+    h, b = t.headless(env=env), t.headless(env=env)
+    try:
+        sid = h.call("new", cwd=t.work, model=wtmodel(t), endpoint="fake", worktree={})["sid"]
+        wtturn(t, h, sid)
+        h.call("close", sid=sid)
+        t.check(h.call("archive", sid=sid, on=1).get("ok") == 1, "archived")
+        h.wait(lambda e: e.get("ev") == "worktree" and e.get("did") == "removed")
+        t.check(waitfor(lambda: theirs(b, sid), 5), "let go of")
+    finally:
+        b.close()
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(conf={"_sandbox": {"mode": "off"}}, bound=60)
+def worktree_kids(t):
+    """A session with a worktree that is archived while its subagent works
+    in the background, in one of its own, stays until that has reported:
+    what the subagent asks waits for the user, and another Prospero may
+    only read the session. Then its worktree goes."""
+    env = gitrepo(t)
+    h, b = t.headless(env=wtkeep(env)), t.headless(env=wtkeep(env))
+    try:
+        sid  = msgnew(t, h, attended=1, worktree={"name": "brisk-otter"})
+        trees = os.path.join(os.path.realpath(t.work), ".prospero", "worktrees")
+        path  = os.path.join(trees, "brisk-otter")
+        flag  = os.path.join(trees, "slow-child", "go.flag")
+        kid   = bgtask(t, h, sid)
+        turnend(h, sid, 1)
+        t.check(h.call("archive", sid=sid, on=1).get("ok") == 1, "archived")
+        time.sleep(1.5)
+        r = b.call("open", sid=sid)
+        t.check(r.get("readonly") == 1, f"the other may only read it: {r}")
+        with open(flag, "w"):
+            pass
+        ask = h.wait(lambda e: e.get("ev") == "ask" and e.get("sid") == kid)
+        os.remove(flag)
+        time.sleep(0.5)
+        t.check(not h.all("answer", kid) and os.path.isdir(path),
+                f"it waits for the user: {h.all('answer', kid)}")
+        r = h.call("answer", sid=kid, req=ask["req"], decision="allow")
+        t.check(r.get("ok") == 1, f"allowed: {r}")
+        end = turnend(h, sid, 2)
+        t.check(h.all("turn", sid)[-1].get("via") == "task", "its report came")
+        wtgoes(t, h, path, branch="deleted")
+        t.check(wtnews(h, path)[-1]["ts"] >= end["ts"], "only then")
+    finally:
+        b.close()
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
 @scenario(bound=60)
 def worktree_quit(t):
     """Quitting while git makes a worktree, its post-checkout hook slow:
@@ -28239,6 +28457,41 @@ def task_worktree_nested(t):
         n = h.wait(lambda e: e.get("ev") == "worktree" and e.get("path") == outer and
                    e.get("did") != "made", 30)
         t.check(n.get("did") == "removed" and n.get("branch") == "deleted", f"then it: {n}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(conf={"_sandbox": {"mode": "off"}}, bound=60)
+def task_worktree_late(t):
+    """A subagent's worktree whose branch is merged while a subagent of its
+    own works there, which the user set to work again, goes once that one
+    is done."""
+    env  = gitrepo(t)
+    path = os.path.join(os.path.realpath(t.work), ".prospero", "worktrees", "outer-work")
+    flag = os.path.join(t.base, "go.flag").replace("\\", "/")
+    h = t.headless(env=wtkeep(env))
+    try:
+        own = msgnew(t, h, attended=1)
+        wtturn(t, h, own, plugcalls(("task", {
+            "description": "Outer work", "worktree": True, "prompt": plugcalls(
+                ("shell", {"command": "echo y >> src/main.c && git commit -qam outer"}),
+                ("task", {"description": "Inner work", "prompt": "hi"}))})), timeout=60)
+        below = {e["parent"]: e["sid"] for e in h.all("session") if e.get("parent")}
+        inner = below[below[own]]
+        h.send("prompt", sid=inner, text=plugcalls(outsidewait(flag)))
+        h.wait(lambda e: e.get("ev") == "tool.start" and e.get("sid") == inner)
+        wtturn(t, h, own, plugcalls(("shell", {
+            "command": "git merge -q --ff-only prospero/outer-work"})))
+        end = h.all("tool.end", own)[-1]
+        t.check(end["status"] == "ok", f"merged: {end}")
+        time.sleep(1)
+        t.check(not wtnews(h, path, "removed") and os.path.isdir(path), "it is needed")
+        with open(flag, "w"):
+            pass
+        end = turnend(h, inner, 2)
+        wtgoes(t, h, path, branch="deleted")
+        t.check(wtnews(h, path)[-1]["ts"] >= end["ts"], "only then")
     finally:
         rc = h.close()
     t.check(rc == 0, f"headless exit {rc}")
