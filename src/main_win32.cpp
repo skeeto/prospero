@@ -37,6 +37,7 @@
 enum : i32 {
     CREATE_NEW                        = 1,
     DELETE_                           = 0x00010000,
+    ERROR_ACCESS_DENIED               = 5,
     ERROR_ALREADY_EXISTS              = 183,
     ERROR_BAD_NETPATH                 = 53,
     ERROR_BAD_PATHNAME                = 161,
@@ -55,6 +56,7 @@ enum : i32 {
     FILE_ATTRIBUTE_DEVICE             = 0x40,
     FILE_ATTRIBUTE_DIRECTORY          = 0x10,
     FILE_ATTRIBUTE_NORMAL             = 0x80,
+    FILE_ATTRIBUTE_READONLY           = 0x01,
     FILE_ATTRIBUTE_REPARSE_POINT      = 0x400,
     FILE_BEGIN                        = 0,
     FILE_FLAG_BACKUP_SEMANTICS        = 0x02000000,
@@ -998,7 +1000,7 @@ static uz createin(Os *os, uz dir, Str16 name, i32 access, i32 share, i32 option
 }
 
 // Give an open file another name in the folder it is in, over any file
-// that has it.
+// that has it, or else set the last error.
 static b32 ntrename(Os *os, Arena scratch, uz h, Str16 name)
 {
     iz        size = (iz)sizeof(NtRename) + 2*name.len;
@@ -1006,8 +1008,27 @@ static b32 ntrename(Os *os, Arena scratch, uz h, Str16 name)
     r->replace = 1;
     r->len     = (u32)(2*name.len);
     copybytes(r->name, name.data, 2*name.len);
-    NtIo io = {};
-    return os->ntset(h, &io, r, (u32)size, FileRenameInformation) >= 0;
+    NtIo io     = {};
+    i32  status = os->ntset(h, &io, r, (u32)size, FileRenameInformation);
+    if (status < 0) {
+        SetLastError(os->nterror(status));
+    }
+    return status >= 0;
+}
+
+// The attributes of what has a name in an open folder, a link's own, as
+// GetFileAttributesW gives them.
+static i32 attrin(Os *os, uz dir, Str16 name)
+{
+    FileInfo fi     = {};
+    i32      status = 0;
+    uz       h      = ntopen(os, dir, name, FILE_READ_ATTRIBUTES, FILE_SHARE_ALL,
+                             FILE_OPEN, FILE_OPEN_REPARSE_POINT, 0, &status);
+    b32      ok     = h && GetFileInformationByHandle(h, &fi);
+    if (h) {
+        CloseHandle(h);
+    }
+    return ok ? (i32)fi.attr : (i32)INVALID_FILE_ATTRIBUTES;
 }
 
 // Delete an open file or empty folder: its name goes at once, even with
@@ -1115,6 +1136,38 @@ static Read os_read(Os *os, Arena *a, Real path, iz max)
     return readall(a, h, max);
 }
 
+// Windows refuses to put a file in the place of one that anybody has
+// open, as another thread that reads it has for a moment, or a virus
+// scanner. After a try that failed with err: whether to try again, having
+// waited, for an eighth of a second in all, but not where a directory is,
+// or what may not be written (attr).
+static b32 replaceagain(i32 err, i32 attr, i32 *ms)
+{
+    b32 busy = (err==ERROR_ACCESS_DENIED || err==ERROR_SHARING_VIOLATION) &&
+               (attr==INVALID_FILE_ATTRIBUTES ||
+                !(attr & (FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_READONLY)));
+    if (!busy || *ms>64) {
+        return 0;
+    }
+    Sleep(*ms);
+    *ms *= 2;
+    return 1;
+}
+
+// Put the file tmp in dst's place.
+static b32 replacewide(c16 *tmp, c16 *dst)
+{
+    for (i32 ms = 1;;) {
+        if (MoveFileExW(tmp, dst, MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)) {
+            return 1;
+        }
+        i32 err = GetLastError();
+        if (!replaceagain(err, GetFileAttributesW(dst), &ms)) {
+            return 0;
+        }
+    }
+}
+
 // The temporary sibling has a random name so that concurrent writers of
 // the same path never share one, and it reaches the disk before the
 // rename makes it visible.
@@ -1137,10 +1190,9 @@ static b32 os_write(Os *os, Arena scratch, Str path, Str data)
     if (h == INVALID_HANDLE_VALUE) {
         return 0;
     }
-    i32 move = MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH;
-    b32 ok   = writeall(h, data) && FlushFileBuffers(h);
+    b32 ok = writeall(h, data) && FlushFileBuffers(h);
     ok &= !!CloseHandle(h);
-    ok = ok && MoveFileExW(tmp, dst, move);
+    ok = ok && replacewide(tmp, dst);
     if (!ok) {
         DeleteFileW(tmp);
     }
@@ -1169,12 +1221,16 @@ static b32 os_write(Os *os, Arena scratch, Real path, Str data)
     copybytes(tmp.data, name.data, name.len*(iz)sizeof(c16));
     copybytes(tmp.data+name.len, ext.data, ext.len*(iz)sizeof(c16));
 
-    uz h = createin(os, dir, tmp, GENERIC_WRITE|DELETE_, 0, FILE_WRITE_THROUGH);
+    uz  h  = createin(os, dir, tmp, GENERIC_WRITE|DELETE_, 0, FILE_WRITE_THROUGH);
+    b32 ok = h && writeall(h, data) && FlushFileBuffers(h);
+    for (i32 ms = 1; ok && !ntrename(os, scratch, h, name);) {
+        i32 err = GetLastError();
+        ok = replaceagain(err, attrin(os, dir, name), &ms);
+    }
     CloseHandle(dir);
     if (!h) {
         return 0;
     }
-    b32 ok = writeall(h, data) && FlushFileBuffers(h) && ntrename(os, scratch, h, name);
     if (!ok) {
         ntdelete(os, h);
     }
@@ -3590,7 +3646,6 @@ static b32 os_ptybusy(Os *, Proc *p)
 
 enum : i32 {
     DETACHED_PROCESS              = 0x00000008,
-    ERROR_ACCESS_DENIED           = 5,
     ERROR_IO_PENDING              = 997,
     ERROR_PIPE_BUSY               = 231,
     ERROR_PIPE_CONNECTED          = 535,
@@ -4443,7 +4498,6 @@ W32(b32,    SetFileAttributesW(c16 *, i32));
 
 enum : i32 {
     ERROR_DIR_NOT_EMPTY     = 145,
-    FILE_ATTRIBUTE_READONLY = 0x01,
     RM_TRIES                = 20,  // sharing violations, 10 ms apart
 };
 

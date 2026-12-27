@@ -563,6 +563,22 @@ static b32 readis(Os *os, Arena scratch, Str path, Str want)
     return !r.err && r.data.data && r.data==want && r.size==want.len;
 }
 
+// Somebody who has a file open for a while.
+struct Holder {
+    Os    *os;
+    iz     fd;
+    Event  pause;  // never signaled
+    Group  group;
+};
+
+static void holder(void *arg)
+{
+    Holder *h = (Holder *)arg;
+    os_wait(&h->pause, 30);
+    os_logclose(h->os, h->fd);
+    leave(&h->group);
+}
+
 static void testfiles(Selftest *t, Arena scratch, Str dir)
 {
     Os   *os = t->os;
@@ -594,6 +610,27 @@ static void testfiles(Selftest *t, Arena scratch, Str dir)
     a = scratch;
     check(t, listshow(&a, os_list(os, &a, dir))=="a.txt:9 sub/",
           "os_write leaves no temporary files");
+
+    // Nor does it fail for somebody who has the file open just then
+    for (i32 real = 0; real < 2; real++) {
+        a = scratch;
+        Real    at = {os_realpath(os, &a, fa), 0};
+        Str     s  = real ? Str("replaced!") : Str("replaced?");
+        Holder *h  = alloc<Holder>(&a);
+        h->os         = os;
+        h->fd         = os_logopen(os, a, fa);
+        h->group.left = 1;
+        if (!check(t, h->fd>=0 && os_eventinit(&h->pause) && os_eventinit(&h->group.done) &&
+                      os_thread(os, holder, h), "a file held open")) {
+            break;
+        }
+        check(t, real ? os_write(os, a, at, s) : os_write(os, a, fa, s),
+              real ? Str("os_write replaces a Real that is open")
+                   : Str("os_write replaces a file that is open"));
+        check(t, waitgroup(os, &h->group, 5000), "the file let go");
+        check(t, readis(os, a, fa, s) && listshow(&a, os_list(os, &a, dir))=="a.txt:9 sub/",
+              "the replacement of a file that was open");
+    }
 
     // Size cap and errors
     a = scratch;
