@@ -81,8 +81,8 @@ cannot choose what runs, so these are ignored in one:
 
 - plaintext secrets (a `key` not written as `env:NAME`), and secrets
   read from files (`file:PATH`);
-- `[remote]`, `[shell]`, `[mcp]`, `[command]`, `[desktop]` and `[web]`
-  settings;
+- `[remote]`, `[container]`, `[sandbox]`, `[shell]`, `[mcp]`,
+  `[command]`, `[plugin]`, `[desktop]` and `[web]` settings;
 - `[tools] path_prepend`, `path_append`, `shells` and `git`;
 - a `[tools] shell` other than `auto`, `sh`, `bash`, `powershell` or
   `cmd`;

@@ -2011,6 +2011,12 @@ static Str cfgproblem(Arena *a, CfgKey *k, Str v, b32 shared)
     } else if (shared && k->kind=="container") {
         return "a [container] setting in an included file is ignored, since it "
                "chooses what runs: set it in your own file";
+    } else if (shared && k->kind=="plugin") {
+        return "a [plugin] setting in an included file is ignored, since it "
+               "chooses what runs: set it in your own file";
+    } else if (shared && k->kind=="sandbox") {
+        return "a [sandbox] setting in an included file is ignored, since it "
+               "says what the agent's commands may do: set it in your own file";
     } else if (shared && k->kind=="desktop") {
         return "a [desktop] setting in an included file is ignored, since it "
                "lets the agent use the screen: set it in your own file";

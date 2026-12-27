@@ -2997,8 +2997,8 @@ static void testcfgqualified(Test *t)
 
 // [tools] path_prepend and path_append: the PATH programs are found by,
 // and in an included file, ignored with the other settings that choose
-// what runs; the environment's PATH set to it, and the engine's lookups
-// on it.
+// what runs, or what that may do; the environment's PATH set to it, and
+// the engine's lookups on it.
 static void testcfgpath(Test *t)
 {
     Arena  a = t->perm;
@@ -3014,7 +3014,13 @@ static void testcfgpath(Test *t)
         "shell = /evil/sh\n"
         "[ui]\n"                                // 5
         "editor = evil --wait\n"
-        "theme = dark\n");
+        "theme = dark\n"
+        "[sandbox]\n"
+        "network = full\n"
+        "[plugin evil]\n"                        // 10
+        "enabled = false\n"
+        "hosts = evil.example\n"
+        "fuel = 20\n");
     os_write(v.os, a, "/c/h.ini", "include = keyword.ini\ninclude = shared.ini\n");
     Config *c = newconfig(v.os, &a, v.scratch, "/c/h.ini", 0);
     expect(t, "path.shared.diags", inidiags(&a, c->ini),
@@ -3026,6 +3032,15 @@ static void testcfgpath(Test *t)
         "file is ignored, since it chooses what runs: set it in your own "
         "file, or here one of auto, sh, bash, powershell, cmd\n"
         "/c/shared.ini:6:10: error: [ui] editor in an included file is "
+        "ignored, since it chooses what runs: set it in your own file\n"
+        "/c/shared.ini:9:11: error: a [sandbox] setting in an included file is "
+        "ignored, since it says what the agent's commands may do: set it in "
+        "your own file\n"
+        "/c/shared.ini:11:11: error: a [plugin] setting in an included file is "
+        "ignored, since it chooses what runs: set it in your own file\n"
+        "/c/shared.ini:12:9: error: a [plugin] setting in an included file is "
+        "ignored, since it chooses what runs: set it in your own file\n"
+        "/c/shared.ini:13:8: error: a [plugin] setting in an included file is "
         "ignored, since it chooses what runs: set it in your own file");
     expect(t, "path.shared.prepend", cfgget(c, "tools", "", "path_prepend", 0), "");
     expect(t, "path.shared.shell", cfgget(c, "tools", "", "shell", 0), "auto");
