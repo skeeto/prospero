@@ -34041,7 +34041,8 @@ def plugin_inbox(t):
     One sent while Prospero isn't running wakes the session as it starts,
     though it isn't open. Once it says stop, or is deleted, the plugin
     waits for another to ask, which is told what the deleted one wasn't. A
-    server's refusal is told in its words, and the token nowhere."""
+    server's refusal is told in its words, and the token nowhere. Where it
+    can't note what it told, it fails, and tells nothing again."""
     topic, full = t.nonce, t.nonce + "full"
     plugin(t, "inbox", "inbox", topic=topic, token="env:NTFY_TEST_TOKEN", _hosts="ntfy.sh",
            _tool_timeout="2")
@@ -34074,8 +34075,8 @@ def plugin_inbox(t):
                 f"told {got}, not {texts}")
 
     def idle():
-        """With nobody to tell, it pauses for an hour."""
-        plugwait(h, "inbox", lambda p: p.get("service", {}).get("left", 0) > 3500*1000)
+        """With nobody to tell, it looks again in a minute."""
+        plugwait(h, "inbox", lambda p: p.get("service", {}).get("left", 0) > 50*1000)
 
     h = t.headless(env=env)
     try:
@@ -34134,7 +34135,18 @@ def plugin_inbox(t):
         t.check(len(asks()) > n, "it has nobody to tell")
         call(two, 5)
         told(two, 6, "For two.", "While away.", "To nobody.")
+
+        if not t.host.windows:
+            os.chmod(plugdata(t, "inbox"), 0o555)
+            ntfysend(topic, "Once.")
+            v = plugwait(h, "inbox", lambda p: p["service"]["fails"] >= 2)["service"]
+            t.check(v["why"] == "the file seen in the plugin's folder can't be read and written",
+                    f"it can't note what it told: {v}")
+            got = [e["text"] for e in h.all("notice", two) if "\nOnce.\n" in e["text"]]
+            t.check(len(got) <= 1, f"told {len(got)} times")
+            os.chmod(plugdata(t, "inbox"), 0o755)
     finally:
+        os.chmod(plugdata(t, "inbox"), 0o755)
         rc = h.close()
     t.check(rc == 0, f"headless exit {rc}")
     t.check(all({k.lower(): v for k, v in w["headers"].items()}.get("authorization") ==

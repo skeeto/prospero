@@ -18,7 +18,8 @@ for literals), output to a buffer that grows in its arena, and
 wrappers for the imports that copy out a result whole or not at
 all, taking `Str` and returning a `Str` allocated in an arena:
 `jsontext`, `jsonraw`, `jsonint`, `jsonbool`, `httphead`, `httpread` and
-`fsread`, with `INPUT` for the handler's input, read in place.
+`fsread` (with it, why a file can't be read), with `INPUT` for the
+handler's input, read in place.
 Everything is `static inline`, so a plugin gets only what it uses.
 Include it in place of `prospero.h`, which it includes:
 

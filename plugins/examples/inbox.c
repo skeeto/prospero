@@ -21,7 +21,8 @@
 //
 // Each call asks ntfy for all since seen, so nothing is lost between two
 // calls, nor while Prospero isn't running, as long as ntfy keeps it (12
-// hours, by default).
+// hours, by default). A message is noted there once it's told, so one may
+// be told twice, if the call ends in between, but none is left out.
 //
 // Whoever knows the topic can write to your agent. It's told that such
 // text comes from outside (PROSPERO_OUTSIDE), which helps, and is no
@@ -50,8 +51,7 @@
 prospero_manifest("inbox.json");
 
 enum {
-    IDLE_MS      = 3600000,  // until it looks again, with nobody to tell
-    RETRY_MS     = 60000,    // until it tries again to tell a session
+    PAUSE_MS     = 60000,    // until it looks again, with nobody to tell now
     REOPEN_MS    = 5000,     // until it subscribes again, after ntfy ended it
     CLOCK_SLACK  = 10,       // seconds this clock may be ahead of ntfy's
     LINE_LIMIT   = 1 << 16,  // a message's bytes, as JSON
@@ -120,10 +120,24 @@ static i32 put(Str name, Str s)
                              PROSPERO_REPLACE);
 }
 
+// Whether f couldn't be read, though it may be there.
+static b32 failed(File f)
+{
+    return f.err && f.err!=PROSPERO_ENOTFOUND;
+}
+
 // Seconds since 1970, a little early, in case ntfy's clock is behind.
 static i64 now(void)
 {
     return prospero_time()/1000000000 - CLOCK_SLACK;
+}
+
+// What the file seen has at first: only what is sent from now on is told.
+static Str fromnow(Arena *a)
+{
+    Out o = newout(a);
+    printi64(&o, now());
+    return outstr(&o);
 }
 
 
@@ -134,23 +148,25 @@ int prospero_tool(int len)
     (void)len;  // read in place (INPUT)
     Arena scratch = perm;
     Str   sid     = jsontext(&scratch, INPUT, S("/sid"));
-    Str   had     = fsread(&scratch, S("session"));
+    File  session = fsread(&scratch, S("session"));
+    File  seen    = fsread(&scratch, S("seen"));
+    Str   had     = session.text;
     if (!sid.len) {
         return reply(S("inbox: no session for the messages to come to"), 1);
+    } else if (failed(session) || failed(seen)) {
+        return reply(S("inbox: couldn't read the files in the plugin's folder"), 1);
     } else if (jsonbool(scratch, INPUT, S("/input/stop"), 0)) {
-        if (equals(had, sid)) {
-            prospero_fs_remove(prospero_lit("session"));
+        if (equals(had, sid) && prospero_fs_remove(prospero_lit("session"))) {
+            return reply(S("inbox: they still come to this session, as a file in the "
+                           "plugin's folder couldn't be removed"), 1);
         }
         return reply(S("No messages come to this session."), 0);
     }
 
     // Those from now on, unless a session has them: then those that it
     // wasn't told of yet come to this one
-    Str seen  = fsread(&scratch, S("seen"));
-    b32 again = had.len || parseint(cut(seen, ' ').head, 0)>=now();
-    Out start = newout(&scratch);
-    printi64(&start, now());
-    if ((!again && put(S("seen"), outstr(&start))) || put(S("session"), sid)) {
+    b32 again = seen.text.len && (had.len || parseint(cut(seen.text, ' ').head, 0)>=now());
+    if ((!again && put(S("seen"), fromnow(&scratch))) || put(S("session"), sid)) {
         return reply(S("inbox: couldn't write to the plugin's folder"), 1);
     }
 
@@ -200,20 +216,24 @@ static i32 online(Arena scratch, Str line)
         return 0;
     }
 
+    // Both read anew, as the tool may have written them since the last.
     // Those since the second of the last one told include it, and any
     // others told then
-    Str id   = jsontext(&scratch, line, S("/id"));
-    i64 sent = jsonint(scratch, line, S("/time"), 0);
-    Str seen = fsread(&scratch, S("seen"));
-    Cut last = cut(seen, ' ');
-    if (contains(last.tail, id)) {
+    Str  id      = jsontext(&scratch, line, S("/id"));
+    i64  sent    = jsonint(scratch, line, S("/time"), 0);
+    File seen    = fsread(&scratch, S("seen"));
+    File session = fsread(&scratch, S("session"));
+    Cut  last    = cut(seen.text, ' ');
+    if (seen.err || failed(session)) {
+        return seen.err ? seen.err : session.err;
+    } else if (contains(last.tail, id)) {
         return 0;
     }
 
-    Str sid = fsread(&scratch, S("session"));  // another's, since the call began?
+    Str sid = session.text;
     i32 r   = sid.len ? tell(scratch, sid, line) : PROSPERO_ENOTFOUND;
     if (r == PROSPERO_ENOTFOUND) {
-        return IDLE_MS;  // it stopped them, or was deleted: until one asks
+        return PAUSE_MS;  // it stopped them, or was deleted
     } else if (r==PROSPERO_EDENIED || r==PROSPERO_ELIMIT) {
         if (!refused) {
             logstr(PROSPERO_WARN, S("a message waits, as its session can't be told now: "
@@ -221,7 +241,7 @@ static i32 online(Arena scratch, Str line)
                                     "Prospero, or has 8 notices to read"));
         }
         refused = 1;
-        return RETRY_MS;
+        return PAUSE_MS;
     } else if (r<0 && r!=PROSPERO_EINVAL) {  // as for one without text
         return r;
     }
@@ -233,7 +253,7 @@ static i32 online(Arena scratch, Str line)
     if (sent > parseint(last.head, 0)) {
         printi64(&o, sent);
     } else {
-        print(&o, seen);
+        print(&o, seen.text);
     }
     printu8(&o, ' ');
     print(&o, id);
@@ -244,11 +264,19 @@ static i32 online(Arena scratch, Str line)
 // Returns a handle, or an error, the reply saying why.
 static i32 subscribe(Arena scratch)
 {
-    Str seen = fsread(&scratch, S("seen"));
-    Out u    = newout(&scratch);
+    // Written back as it is: were a message told that can't be noted, each
+    // call would tell it again
+    File seen = fsread(&scratch, S("seen"));
+    Str  last = seen.text.len ? seen.text : fromnow(&scratch);
+    i32  err  = failed(seen) ? seen.err : put(S("seen"), last);
+    if (err) {
+        return reply(S("the file seen in the plugin's folder can't be read and written"), err);
+    }
+
+    Out u = newout(&scratch);
     print(&u, conf.url);
     print(&u, S("/json?since="));
-    printi64(&u, parseint(cut(seen, ' ').head, now()));
+    printi64(&u, parseint(cut(last, ' ').head, now()));
 
     Out q = newout(&scratch);
     print(&q, S("{\"url\": "));
@@ -282,8 +310,12 @@ int prospero_service(int len)
 {
     (void)len;  // nothing in it
     Arena scratch = perm;
-    if (!fsread(&scratch, S("session")).len) {
-        return IDLE_MS;  // a call of the tool ends this
+    File  session = fsread(&scratch, S("session"));
+    if (failed(session)) {
+        return session.err;
+    } else if (!session.text.len) {
+        // A call of the tool ends the pause, but not in another Prospero
+        return PAUSE_MS;
     }
     i32 h = subscribe(scratch);
     if (h < 0) {

@@ -527,22 +527,30 @@ static inline Str httpread(Arena *a, i32 h)
     return r;
 }
 
-// The file at path, read whole: null if there is none, or reading it
-// failed.
-static inline Str fsread(Arena *a, Str path)
+// What a file holds, or no text and why it couldn't be read, below 0:
+// PROSPERO_ENOTFOUND if there is none.
+typedef struct {
+    Str text;
+    i32 err;
+} File;
+
+// The file at path, read whole.
+static inline File fsread(Arena *a, Str path)
 {
-    Str r = {};
-    r.data = allocbytes(a, 0);
+    File r = {};
+    r.text.data = allocbytes(a, 0);
     for (;;) {
-        iz  want = r.len<(1<<12) ? 1<<12 : r.len<(1<<24) ? r.len : 1<<24;
+        iz  len  = r.text.len;
+        iz  want = len<(1<<12) ? 1<<12 : len<(1<<24) ? len : 1<<24;
         u8 *dst  = allocbytes(a, want);  // just past what's read so far
-        i32 n    = prospero_fs_read((char *)path.data, (i32)path.len, r.len, dst, (i32)want);
+        i32 n    = prospero_fs_read((char *)path.data, (i32)path.len, len, dst, (i32)want);
         a->beg   = (byte *)dst + (n>0 ? n : 0);  // the rest given back
         if (n < 0) {
-            Str none = {};
+            File none = {};
+            none.err = n;
             return none;
         }
-        r.len += n;
+        r.text.len += n;
         if (n < want) {
             return r;
         }
