@@ -147,6 +147,10 @@ class LocalHost:
     def touch(self, path, mtime):
         os.utime(path, (mtime, mtime))
 
+    def resize(self, path, size):
+        """Cut a file off, or lengthen it, by a hole where it can be."""
+        os.truncate(path, size)
+
     def bulk(self, base, files, mtimes=None):
         """Write many files under base at once: {relative path: data},
         with {relative path: modification time} for some."""
@@ -299,6 +303,9 @@ class SshHost:
 
     def touch(self, path, mtime):
         self.sh(f"touch -d @{int(mtime)} {shlex.quote(path)}")
+
+    def resize(self, path, size):
+        self.sh(f"truncate -s {size} {shlex.quote(path)}")
 
     def bulk(self, base, files, mtimes=None):
         lines = []
@@ -31854,13 +31861,14 @@ def plugin_tell(t):
     what only a model could see in it, and a page it names may be read, as
     one that a page names. A session closed here is woken as well. One
     archived, in the Trash, a subagent that has reported, one that another
-    process has, and one that isn't there are refused."""
+    process has, and one that isn't there are refused, and so is one whose
+    log has grown so long that it soon couldn't be opened."""
     plugin(t, "x", "testserve")
     webconf(t, search="none", url=None, ask="false")
     h = t.headless()
     try:
-        woken, left, filed, binned, up = [msgnew(t, h) for _ in range(5)]
-        for sid in (woken, left, filed, binned):
+        woken, left, filed, binned, long, up = [msgnew(t, h) for _ in range(6)]
+        for sid in (woken, left, filed, binned, long):
             h.send("prompt", sid=sid, text="hi")
             turnend(h, sid, 1)
         h.send("prompt", sid=up, text=plugcalls(("task", {"description": "Look",
@@ -31929,6 +31937,14 @@ def plugin_tell(t):
         t.check(listentry(h, kid).get("state") == "closed", f"let go: {listentry(h, kid)}")
         for sid in (filed, binned, kid):
             t.check(not h.all("turn", sid) and not h.all("notice", sid), f"nothing in {sid}")
+
+        log  = t.host.join(t.state, "sessions", long, "events.jsonl")
+        size = len(t.host.read(log).encode())
+        t.host.resize(log, (512 << 20) + 1)
+        t.check(tell(1, long, "no") == -7, "one too long")
+        t.host.resize(log, size)
+        t.check(tell(1, long, "yes") == 0, "as it was")
+        turnend(h, long, 2)
     finally:
         rc = h.close()
         if other:

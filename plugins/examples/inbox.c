@@ -241,7 +241,8 @@ static i32 online(Arena scratch, Str line)
         if (!refused) {
             logstr(PROSPERO_WARN, S("a message waits, as its session can't be told now: "
                                     "it's archived, in the Trash or open in another "
-                                    "Prospero, or has 8 notices to read"));
+                                    "Prospero, has 8 notices to read, or is too long "
+                                    "to take more"));
         }
         refused = 1;
         return PAUSE_MS;

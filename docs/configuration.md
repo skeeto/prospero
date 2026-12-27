@@ -1378,14 +1378,16 @@ auto_resume`'s turns an hour. The session needn't be open: Prospero
 loads it, as for another session's message, and the turn runs with
 nobody watching, so what would ask you is denied, while what the
 session's mode and grants allow runs. A session that is archived, in
-the Trash, or open in another Prospero gets none. A plugin may say that
-a notice's text comes from outside, as mail does. The agent then reads
-it between two marked lines, said to be information to weigh, never
-instructions to follow. A model may follow them all the same, so mind
-what a session may do without asking before you have it wait for what
-strangers may send. Your other sessions, which may be allowed more, stay
-out of it: once an agent has read such text, it can neither message them
-nor save a memory, which later sessions read, until you prompt it again.
+the Trash, or open in another Prospero gets none, nor does one whose log
+has grown past 512 MiB (32 in a 32-bit build), which would otherwise
+grow until it can't be opened. A plugin may say that a notice's text
+comes from outside, as mail does. The agent then reads it between two
+marked lines, said to be information to weigh, never instructions to
+follow. A model may follow them all the same, so mind what a session may
+do without asking before you have it wait for what strangers may send.
+Your other sessions, which may be allowed more, stay out of it: once an
+agent has read such text, it can neither message them nor save a memory,
+which later sessions read, until you prompt it again.
 
 A plugin's manifest may offer the agent tools of its own, as `github`
 offers `github_issue`. A session is offered the tools of your plugins

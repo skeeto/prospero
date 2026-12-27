@@ -24359,8 +24359,13 @@ static void agentfetch(Session *s, PlugSlot *ps, Arena scratch)
 // ends starting turns too (alone). Left waiting, the notice is kept in
 // the session's waiting sidecar, and the session leaves memory again.
 
-enum : i32 {
+enum : i64 {
     PLUG_NOTICES = 8,  // a plugin's notices waiting in a session, at most
+    // The log of a session that takes them, at most. Compaction shortens
+    // what the agent reads, not the log, and one that a service wakes for
+    // months would outgrow LOG_MAX, or the memory of a 32-bit engine, and
+    // then nobody could open it any more.
+    PLUG_TELLMAX = sizeof(void *)==8 ? LOG_MAX/2 : (i64)32<<20,
 };
 
 static Session *revive(Engine *, Arena, Str sid, Str model, Str which, i64 *firstnew);
@@ -24394,11 +24399,15 @@ static PlugTarget plugtarget(Engine *e, Arena scratch, Str sid, Str plugin, b32 
     Str lock  = sidecarpath(&scratch, e, sid, "lock");
     b32 aside = sidecarget(e, &scratch, sid, "archived", 16).data!=0 ||
                 trashedat(e, scratch, sid);
-    if (os_stat(e->os, scratch, log).type != STAT_FILE) {
+    Stat st   = os_stat(e->os, scratch, log);
+    if (st.type != STAT_FILE) {
         r.err = PLUG_ENOTFOUND;
         return r;
     } else if (aside || e->quitting) {
         r.err = PLUG_EDENIED;
+        return r;
+    } else if (st.size > PLUG_TELLMAX) {
+        r.err = PLUG_ELIMIT;
         return r;
     }
 
