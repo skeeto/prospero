@@ -3202,12 +3202,21 @@ static Str basename(Str path)
     return cuthead(path, i);
 }
 
+// The folder a path is in, to open. A drive's root keeps its slash: "C:"
+// is the current folder there.
+static Real realparent(Real path)
+{
+    Str dir = parentdir(path.path);
+    b32 cut = dir.len==2 && dir[1]==':';
+    return {cut ? takehead(path.path, 3) : dir, path.byname};
+}
+
 static b32 dirless(Dirent **a, Dirent **b)
 {
     return compare((*a)->name, (*b)->name) < 0;
 }
 
-static Slice<Dirent *> sortedlist(Os *os, Arena *a, Str dir)
+static Slice<Dirent *> sortedlist(Os *os, Arena *a, Real dir)
 {
     Slice<Dirent *> r = {};
     for (Dirent *d = os_list(os, a, dir); d; d = d->next) {
@@ -3217,15 +3226,18 @@ static Slice<Dirent *> sortedlist(Os *os, Arena *a, Str dir)
     return r;
 }
 
+// The file tools take a path twice: absolute, as results show it, and
+// what it led to when it was judged, which alone they open.
+
 // "File not found" with up to three similar names from its directory:
 // close in spelling, or one name a prefix of the other.
-static Str notfound(Os *os, Arena *a, Str cwd, Str path)
+static Str notfound(Os *os, Arena *a, Str cwd, Str path, Real real)
 {
     Str want  = basename(path);
     Str dir   = parentdir(path);
     iz  limit = want.len/4 > 1 ? want.len/4 : 1;
     Slice<Str> like = {};
-    Slice<Dirent *> ents = sortedlist(os, a, dir);
+    Slice<Dirent *> ents = sortedlist(os, a, realparent(real));
     for (iz i = 0; i<ents.len && like.len<3; i++) {
         Str name = ents[i]->name;
         if (distance(*a, name, want, limit, 1) <= limit ||
@@ -3251,9 +3263,9 @@ static Str notfound(Os *os, Arena *a, Str cwd, Str path)
 
 // read
 
-static Str listdir(Os *os, Arena *a, Str cwd, Str path)
+static Str listdir(Os *os, Arena *a, Str cwd, Str path, Real real)
 {
-    Slice<Dirent *> ents = sortedlist(os, a, path);
+    Slice<Dirent *> ents = sortedlist(os, a, real);
     Buf b(a, 1024);
     print(&b, "Directory ");
     print(&b, showpath(cwd, path));
@@ -3402,15 +3414,16 @@ static Str readbody(Arena *a, Str data, Str head, iz first, iz limit)
 }
 
 // Read a file, under its [PATH#TAG] header if tagged (hashline edits).
-static ToolOut toolread(Os *os, Arena *a, Str cwd, Str path, Args *args, b32 tagged)
+static ToolOut toolread(Os *os, Arena *a, Str cwd, Str path, Real real, Args *args,
+                        b32 tagged)
 {
     ToolOut r  = {};
-    Stat    st = os_stat(os, *a, path);
+    Stat    st = os_stat(os, *a, real);
     if (st.type == STAT_MISSING) {
-        r.text = notfound(os, a, cwd, path);
+        r.text = notfound(os, a, cwd, path, real);
         return r;
     } else if (st.type == STAT_DIR) {
-        r.text = listdir(os, a, cwd, path);
+        r.text = listdir(os, a, cwd, path, real);
         r.ok   = 1;
         return r;
     } else if (st.type != STAT_FILE) {
@@ -3418,7 +3431,7 @@ static ToolOut toolread(Os *os, Arena *a, Str cwd, Str path, Args *args, b32 tag
         return r;
     }
 
-    Read rd = os_read(os, a, path, (iz)FILE_MAX);
+    Read rd = os_read(os, a, real, (iz)FILE_MAX);
     if (rd.err == READ_TOOBIG) {
         Buf b(a, 200);
         print(&b, "The file is ");
@@ -3508,17 +3521,17 @@ static Str finalnewline(Str content, b32 existed, i64 size, Str tail)
 
 // Write a file whole. Tagged (hashline edits), the result gives its new
 // tag, as an edit's does, since an edit needs one.
-static ToolOut toolwrite(Os *os, Arena *a, Str cwd, Str path, Args *args,
+static ToolOut toolwrite(Os *os, Arena *a, Str cwd, Str path, Real real, Args *args,
                          b32 tagged = 0)
 {
     ToolOut r   = {};
-    Stat    st  = os_stat(os, *a, path);
+    Stat    st  = os_stat(os, *a, real);
     if (st.type == STAT_DIR) {
         r.text = "That path is a directory: give a file path.";
         return r;
     }
-    Str dir = parentdir(path);
-    if (dir.len && os_stat(os, *a, dir).type!=STAT_DIR && !os_mkdirs(os, *a, dir)) {
+    Real dir = realparent(real);
+    if (dir.path.len && os_stat(os, *a, dir).type!=STAT_DIR && !os_mkdirs(os, *a, dir)) {
         r.text = "The parent directory could not be created.";
         return r;
     }
@@ -3527,13 +3540,13 @@ static ToolOut toolwrite(Os *os, Arena *a, Str cwd, Str path, Args *args,
     if (old && st.size) {
         // Only its last three bytes, however large it is: enough for a
         // CRLF, or to tell a file that is only a byte-order mark
-        Read rd = os_readat(os, a, path, st.size>3 ? st.size-3 : 0, 3);
+        Read rd = os_readat(os, a, real, st.size>3 ? st.size-3 : 0, 3);
         tail = rd.err ? Str{} : rd.data;
     }
     Str nl   = finalnewline(args->content, old, st.size, tail);
     Str data = nl.len ? concat(a, args->content, nl) : args->content;
     data = data.data ? data : Str{(u8 *)"", 0};
-    if (!os_write(os, *a, path, data)) {
+    if (!os_write(os, *a, real, data)) {
         r.text = "The file could not be written.";
         return r;
     }
@@ -3567,12 +3580,12 @@ struct EditFile {
     Str err;  // null if read
 };
 
-static EditFile editfile(Os *os, Arena *a, Str cwd, Str path, iz max)
+static EditFile editfile(Os *os, Arena *a, Str cwd, Str path, Real real, iz max)
 {
     EditFile r  = {};
-    Read     rd = os_read(os, a, path, (iz)FILE_MAX);
+    Read     rd = os_read(os, a, real, (iz)FILE_MAX);
     if (rd.err == READ_NOTFOUND) {
-        r.err = notfound(os, a, cwd, path);
+        r.err = notfound(os, a, cwd, path, real);
     } else if (rd.err==READ_TOOBIG || (!rd.err && rd.data.len>max)) {
         r.err = "The file is too large to edit with this tool. Use the "
                 "shell to change it (sed, a script).";
@@ -3585,7 +3598,7 @@ static EditFile editfile(Os *os, Arena *a, Str cwd, Str path, iz max)
 }
 
 // edit in the replace format.
-static ToolOut tooledit(Os *os, Arena *a, Str cwd, Str path, Args *args)
+static ToolOut tooledit(Os *os, Arena *a, Str cwd, Str path, Real real, Args *args)
 {
     ToolOut r    = {};
     Str     show = showpath(cwd, path);
@@ -3596,12 +3609,12 @@ static ToolOut tooledit(Os *os, Arena *a, Str cwd, Str path, Args *args)
                  "and its replacement in new_string.";
         return r;
     }
-    if (!args->oldstr.len && os_stat(os, *a, path).type==STAT_MISSING) {
+    if (!args->oldstr.len && os_stat(os, *a, real).type==STAT_MISSING) {
         Args w = *args;  // a new file
         w.content = args->newstr;
-        return toolwrite(os, a, cwd, path, &w);
+        return toolwrite(os, a, cwd, path, real, &w);
     }
-    EditFile f = editfile(os, a, cwd, path, (iz)FILE_MAX);
+    EditFile f = editfile(os, a, cwd, path, real, (iz)FILE_MAX);
     if (f.err.data) {
         r.text = f.err;
         return r;
@@ -3615,7 +3628,7 @@ static ToolOut tooledit(Os *os, Arena *a, Str cwd, Str path, Args *args)
     if (!e.data.data) {
         r.text = e.text;
         return r;
-    } else if (!os_write(os, *a, path, e.data)) {
+    } else if (!os_write(os, *a, real, e.data)) {
         r.text = "The file could not be written.";
         return r;
     }
@@ -3627,10 +3640,10 @@ static ToolOut tooledit(Os *os, Arena *a, Str cwd, Str path, Args *args)
 }
 
 // edit in the hashline format.
-static ToolOut toolhash(Os *os, Arena *a, Str cwd, Str path, Args *args)
+static ToolOut toolhash(Os *os, Arena *a, Str cwd, Str path, Real real, Args *args)
 {
     ToolOut  r = {};
-    EditFile f = editfile(os, a, cwd, path, (iz)EDIT_LINESMAX);
+    EditFile f = editfile(os, a, cwd, path, real, (iz)EDIT_LINESMAX);
     if (f.err.data) {
         r.text = f.err;
         if (startswith(f.err, "File not found")) {
@@ -3642,7 +3655,7 @@ static ToolOut toolhash(Os *os, Arena *a, Str cwd, Str path, Args *args)
     if (!e.data.data) {
         r.text = e.text;
         return r;
-    } else if (!os_write(os, *a, path, e.data)) {
+    } else if (!os_write(os, *a, real, e.data)) {
         r.text = "The file could not be written.";
         return r;
     }
@@ -3654,8 +3667,9 @@ static ToolOut toolhash(Os *os, Arena *a, Str cwd, Str path, Args *args)
 
 // A file a patch changes: its new content, or null data if it goes.
 struct FileChange {
-    Str path;  // absolute
-    Str data;
+    Str  path;  // absolute
+    Real real;  // what it led to: what changes
+    Str  data;
 };
 
 struct PatchPlan {
@@ -3678,9 +3692,10 @@ static Str patchfailed(Arena *a, Str why)
 }
 
 // Check a parsed patch against the files, whose absolute paths the
-// caller gave in each file's file and fileto, and work out every change
-// before any is made. With win, or on macOS, whose volumes ignore case
-// unless made otherwise, paths differing in case are taken as one file.
+// caller gave in each file's file and fileto, with what they lead to in
+// real and realto, and work out every change before any is made. With
+// win, or on macOS, whose volumes ignore case unless made otherwise,
+// paths differing in case are taken as one file.
 static PatchPlan planpatch(Os *os, Arena *a, Str cwd, Patch *p, b32 win = 0)
 {
     PatchPlan r = {};
@@ -3691,17 +3706,17 @@ static PatchPlan planpatch(Os *os, Arena *a, Str cwd, Patch *p, b32 win = 0)
 #endif
 
     // Each change is worked out from the file as it is, so a file named
-    // twice, if spelled two ways (f.txt and ./f.txt), would lose the
-    // first section's changes to the second's
+    // twice, if spelled two ways (f.txt and ./f.txt, or a link to it),
+    // would lose the first section's changes to the second's
     for (iz i = 0; i < p->files.len; i++) {
         PatchFile *f = &p->files[i];
         for (iz k = 0; k < i; k++) {
             PatchFile *o = &p->files[k];
-            Str        n[] = {f->file, f->fileto};
-            Str        m[] = {o->file, o->fileto};
+            Str        n[] = {f->file, f->fileto, f->real.path, f->realto.path};
+            Str        m[] = {o->file, o->fileto, o->real.path, o->realto.path};
             b32        dup = 0;
-            for (i32 x = 0; x < 2; x++) {
-                for (i32 y = 0; y < 2; y++) {
+            for (i32 x = 0; x < countof(n); x++) {
+                for (i32 y = 0; y < countof(m); y++) {
                     dup |= n[x].len && (fold ? equalfold(n[x], m[y]) : n[x]==m[y]);
                 }
             }
@@ -3727,10 +3742,11 @@ static PatchPlan planpatch(Os *os, Arena *a, Str cwd, Patch *p, b32 win = 0)
         Str        show = showpath(cwd, f->file);
         FileChange c    = {};
         c.path = f->file;
+        c.real = f->real;
         print(&done, i ? Str(", ") : Str(""));
         switch (f->op) {
         case PATCH_ADD: {
-            Stat st = os_stat(os, *a, f->file);
+            Stat st = os_stat(os, *a, f->real);
             if (st.type == STAT_DIR) {
                 r.text = patchfailed(a, concat(a, show, " is a directory"));
                 return r;
@@ -3742,9 +3758,9 @@ static PatchPlan planpatch(Os *os, Arena *a, Str cwd, Patch *p, b32 win = 0)
         } break;
 
         case PATCH_DELETE: {
-            Stat st = os_stat(os, *a, f->file);
+            Stat st = os_stat(os, *a, f->real);
             if (st.type != STAT_FILE) {
-                Str why = st.type==STAT_MISSING ? notfound(os, a, cwd, f->file)
+                Str why = st.type==STAT_MISSING ? notfound(os, a, cwd, f->file, f->real)
                                                 : concat(a, show, " is not a file");
                 r.text = patchfailed(a, concat(a, "*** Delete File: ", why));
                 return r;
@@ -3755,7 +3771,15 @@ static PatchPlan planpatch(Os *os, Arena *a, Str cwd, Patch *p, b32 win = 0)
         } break;
 
         case PATCH_UPDATE: {
-            EditFile ef = editfile(os, a, cwd, f->file, (iz)EDIT_LINESMAX);
+            b32 move = f->fileto.len && f->fileto!=f->file;
+            if (move && f->realto.path==f->real.path) {
+                // By a link, or in another case: it would be written, then
+                // removed as the old path
+                Str why = concat(a, showpath(cwd, f->fileto), " is the same file as ");
+                r.text = patchfailed(a, concat(a, "*** Move to: ", concat(a, why, show)));
+                return r;
+            }
+            EditFile ef = editfile(os, a, cwd, f->file, f->real, (iz)EDIT_LINESMAX);
             if (ef.err.data) {
                 r.text = patchfailed(a, concat(a, "*** Update File: ", ef.err));
                 return r;
@@ -3767,8 +3791,8 @@ static PatchPlan planpatch(Os *os, Arena *a, Str cwd, Patch *p, b32 win = 0)
             }
             rung     = e.rung>rung ? e.rung : rung;
             forgave |= e.forgave;
-            if (f->fileto.len && f->fileto!=f->file) {
-                FileChange to = {f->fileto, e.data};
+            if (move) {
+                FileChange to = {f->fileto, f->realto, e.data};
                 r.changes = push(a, r.changes, to);
                 r.changes = push(a, r.changes, c);  // the old path goes
                 print(&done, "moved ");

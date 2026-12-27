@@ -640,6 +640,174 @@ static void testspawnio(ProcTest *p, Arena scratch)
     say(os, "spawnio done");
 }
 
+// How the calls that take a Real go, on links the shell made: ws/link,
+// ws/deep/link, ws/drop0 and ws/drop1 lead to the folder outside, ws/file,
+// ws/over0 and ws/over1 to a file in it (not on Windows, where that takes a
+// privilege), and ws/nowhere to ws/gone, which isn't there.
+struct RealTest {
+    ProcTest *p;
+    Str       ws;       // real paths
+    Str       outside;
+    Str       how;      // which way they are opened, for the messages
+};
+
+static b32 realcheck(RealTest *r, Arena scratch, b32 ok, Str what)
+{
+    return check(r->p->t, ok, ok ? what : concat(&scratch, what, r->how));
+}
+
+static Str reallist(RealTest *r, Arena *a, Real dir)
+{
+    return listshow(a, os_list(r->p->os, a, dir));
+}
+
+static void testreal(RealTest *r, Arena scratch, b32 old)
+{
+    Os   *os    = r->p->os;
+    b32   win   = HOST_WINDOWS;
+    Arena names = carve(&scratch, 1<<18);
+
+    // Where no link is, as by name
+    Str  dir = join(&names, r->ws, "deep");
+    Real sub = {dir, 0};
+    Real txt = {join(&names, dir, "f.txt"), 0};
+    Real non = {join(&names, dir, "none/f.txt"), 0};
+    realcheck(r, scratch, os_write(os, scratch, txt, "one"), "os_write of a Real");
+    realcheck(r, scratch, os_write(os, scratch, txt, "two!"), "os_write over a Real");
+    realcheck(r, scratch, os_read(os, &scratch, txt, 64).data=="two!", "os_read of a Real");
+    realcheck(r, scratch, os_readat(os, &scratch, txt, 1, 2).data=="wo", "os_readat of a Real");
+    realcheck(r, scratch, os_read(os, &scratch, txt, 3).err==READ_TOOBIG, "a Real too big");
+    realcheck(r, scratch, os_read(os, &scratch, non, 64).err==READ_NOTFOUND, "a Real missing");
+    realcheck(r, scratch, os_read(os, &scratch, sub, 64).err==READ_NOTFILE, "a Real folder read");
+    realcheck(r, scratch, os_read(os, &scratch, Real{join(&names, txt.path, "x"), 0}, 64).err ==
+              READ_NOTFOUND, "a Real under a file");
+    Stat byname = os_stat(os, scratch, txt.path);
+    Stat st     = os_stat(os, scratch, txt);
+    realcheck(r, scratch, st.type==STAT_FILE && st.size==4 && st.mtime==byname.mtime &&
+              st.ctime==byname.ctime && st.exec==byname.exec, "os_stat of a Real");
+    realcheck(r, scratch, os_stat(os, scratch, sub).type==STAT_DIR, "os_stat of a Real folder");
+    realcheck(r, scratch, os_stat(os, scratch, non).type==STAT_MISSING, "os_stat of no Real");
+    realcheck(r, scratch, reallist(r, &scratch, sub)=="f.txt:4", "os_list of a Real");
+    Listing all = os_listall(os, &scratch, sub, 0, 100);
+    realcheck(r, scratch, all.ok && all.len==2, "os_listall of a Real, its link too");
+    realcheck(r, scratch, os_listall(os, &scratch, sub, 1, 100).len==1 &&
+              os_listall(os, &scratch, sub, 0, 1).more, "os_listall of a Real, less");
+    realcheck(r, scratch, !os_list(os, &scratch, txt) && !os_list(os, &scratch, non),
+              "os_list of a Real that is no folder");
+
+    Real newer = {join(&names, dir, "new.txt"), 0};
+    realcheck(r, scratch, os_writenew(os, scratch, newer, "n")==1, "os_writenew of a Real");
+    realcheck(r, scratch, os_writenew(os, scratch, newer, "m")==0 &&
+              os_read(os, &scratch, newer, 9).data=="n", "os_writenew never over a Real");
+    realcheck(r, scratch, os_writenew(os, scratch, non, "m")==-1, "os_writenew in no folder");
+    realcheck(r, scratch, os_writenew(os, scratch, sub, "m") ==
+              os_writenew(os, scratch, dir, "m"), "os_writenew where a folder is");
+    realcheck(r, scratch, !os_write(os, scratch, non, "m"), "os_write in no folder");
+    realcheck(r, scratch, os_remove(os, scratch, newer) && !os_remove(os, scratch, newer),
+              "os_remove of a Real");
+
+    Real tree = {join(&names, dir, "a/na\xc3\xafve/c"), 0};
+    realcheck(r, scratch, os_mkdirs(os, scratch, tree) && os_mkdirs(os, scratch, tree) &&
+              os_stat(os, scratch, tree.path).type==STAT_DIR, "os_mkdirs of a Real");
+    realcheck(r, scratch, !os_mkdirs(os, scratch, txt) &&
+              !os_mkdirs(os, scratch, Real{join(&names, txt.path, "x/y"), 0}),
+              "os_mkdirs over a file");
+    realcheck(r, scratch, !os_remove(os, scratch, Real{join(&names, dir, "a"), 0}),
+              "os_remove of a folder not empty");
+    realcheck(r, scratch, os_remove(os, scratch, tree) &&
+              os_stat(os, scratch, tree).type==STAT_MISSING, "os_remove of an empty folder");
+    os_removetree(os, scratch, join(&names, dir, "a"));
+
+    Real app = {join(&names, dir, "log"), 0};
+    for (i32 i = 0; i < 2; i++) {
+        iz log = os_logopen(os, scratch, app);
+        realcheck(r, scratch, log>=0 && os_logwrite(os, log, "x"), "os_logopen of a Real");
+        if (log >= 0) {
+            os_logclose(os, log);
+        }
+    }
+    realcheck(r, scratch, os_read(os, &scratch, app, 9).data=="xx", "what os_logopen appends");
+    os_remove(os, scratch, app);
+    iz lock = os_lockfile(os, scratch, app);
+    realcheck(r, scratch, lock!=-1 && os_lockheld(os, scratch, app.path) &&
+              os_lockfile(os, scratch, app)==-1, "os_lockfile of a Real");
+    if (lock != -1) {
+        os_unlockfile(os, lock);
+    }
+    os_remove(os, scratch, app);
+
+    // Deeper than MAX_PATH
+    Str far = dir;
+    for (i32 i = 0; i < 10; i++) {
+        far = join(&names, far, "a-folder-of-thirty-five-characters.");
+        far = concat(&names, far, "d");
+    }
+    Real deep = {join(&names, far, "f"), 0};
+    realcheck(r, scratch, os_mkdirs(os, scratch, Real{far, 0}) && os_write(os, scratch, deep, "d") &&
+              os_read(os, &scratch, deep, 9).data=="d" &&
+              reallist(r, &scratch, Real{far, 0})=="f:1", "a Real's long path");
+    os_removetree(os, scratch, join(&names, dir, "a-folder-of-thirty-five-characters.d"));
+
+    // The root, a name that is none, and one opened by its name
+    Real root = {win ? takehead(dir, 3) : Str("/"), 0};
+    realcheck(r, scratch, os_stat(os, scratch, root).type==STAT_DIR &&
+              os_list(os, &scratch, root) && os_mkdirs(os, scratch, root), "a root as a Real");
+    Real nul = {concat(&names, txt.path, Str("\0x")), 0};
+    realcheck(r, scratch, os_read(os, &scratch, nul, 64).err==READ_NOTFOUND &&
+              os_stat(os, scratch, nul).type==STAT_MISSING && !os_write(os, scratch, nul, "x") &&
+              !os_mkdirs(os, scratch, nul) && !os_list(os, &scratch, nul) &&
+              os_logopen(os, scratch, nul)==-1 && !os_remove(os, scratch, nul),
+              "a Real with a null byte");
+    realcheck(r, scratch, os_read(os, &scratch, Real{join(&names, r->ws, "link/secret"), 1}, 9)
+              .data=="x", "a Real by its name goes through a link");
+
+    // A link at the last part is itself removed or replaced
+    Real drop = {join(&names, r->ws, old ? "drop1" : "drop0"), 0};
+    realcheck(r, scratch, os_stat(os, scratch, drop.path).type==STAT_DIR &&
+              os_remove(os, scratch, drop) &&
+              os_stat(os, scratch, drop.path).type==STAT_MISSING, "a link removed");
+    Real over = {join(&names, r->ws, old ? "over1" : "over0"), 0};
+    realcheck(r, scratch, win || (os_stat(os, scratch, over.path).size==1 &&
+              os_write(os, scratch, over, "mine") &&
+              os_read(os, &scratch, over, 9).data=="mine"), "a link replaced");
+    realcheck(r, scratch, win || os_remove(os, scratch, over), "what replaced a link removed");
+
+    // Through a link, in the middle or last: as if nothing were there
+    Str links[] = {"link", "deep/link", win ? Str() : Str("file"), "nowhere"};
+    for (iz i = 0; i < countof(links); i++) {
+        if (!links[i].len) {
+            continue;
+        }
+        Str  at   = join(&names, r->ws, links[i]);
+        Real self = {at, 0};
+        Real in   = {join(&names, at, "secret"), 0};
+        Real made = {join(&names, at, "made/deeper"), 0};
+        i32  err  = os_read(os, &scratch, self, 9).err;
+        realcheck(r, scratch, err==READ_NOTFOUND || (win && err==READ_NOTFILE), "a link itself read");
+        realcheck(r, scratch, os_read(os, &scratch, in, 9).err==READ_NOTFOUND &&
+                  os_readat(os, &scratch, in, 0, 9).err==READ_NOTFOUND, "a link read");
+        realcheck(r, scratch, os_stat(os, scratch, self).type==STAT_MISSING &&
+                  os_stat(os, scratch, in).type==STAT_MISSING, "a link's os_stat");
+        realcheck(r, scratch, !os_list(os, &scratch, self) &&
+                  !os_listall(os, &scratch, self, 0, 9).ok, "a link listed");
+        realcheck(r, scratch, !os_write(os, scratch, in, "bad") && !os_remove(os, scratch, in),
+                  "a file through a link");
+        realcheck(r, scratch, os_writenew(os, scratch, made, "bad")==-1,
+                  "a new file through a link");
+        realcheck(r, scratch, os_writenew(os, scratch, self, "bad")!=1, "a new file at a link");
+        realcheck(r, scratch, !os_mkdirs(os, scratch, self) && !os_mkdirs(os, scratch, made),
+                  "a folder through a link");
+        realcheck(r, scratch, os_logopen(os, scratch, in)==-1 &&
+                  os_logopen(os, scratch, self)==-1, "a log through a link");
+        realcheck(r, scratch, os_lockfile(os, scratch, in)==-1 &&
+                  os_lockfile(os, scratch, self)==-1, "a lock through a link");
+    }
+    realcheck(r, scratch, os_stat(os, scratch, join(&names, r->ws, "gone")).type==STAT_MISSING,
+              "nothing made where a link leads");
+    realcheck(r, scratch, os_read(os, &scratch, join(&names, r->outside, "secret"), 9).data=="x" &&
+              reallist(r, &scratch, Real{r->outside, 0})=="secret:1", "nothing changed outside");
+}
+
 // Real paths, and the guard on the real file system: a link inside the
 // workspace that leads out is caught. The shell makes the links: ln -s,
 // or on Windows junctions through cmd (symlinks need a privilege).
@@ -656,8 +824,15 @@ static void testrealpaths(ProcTest *p, Arena scratch)
     os_mkdirs(os, scratch, out);
     os_write(os, scratch, sec, "x");
     Str cmd = win ?
-        Str("cd ws && cmd /c mklink /J link '..\\outside' && cmd /c mklink /J inner sub") :
-        Str("cd ws && ln -s ../outside link && ln -s sub inner && ln -s nowhere dangling");
+        Str("cd ws && mkdir deep gone && cmd /c mklink /J link '..\\outside' && "
+            "cmd /c mklink /J inner sub && cmd /c mklink /J 'deep\\link' '..\\outside' && "
+            "cmd /c mklink /J nowhere gone && rmdir gone && "
+            "cmd /c mklink /J drop0 '..\\outside' && cmd /c mklink /J drop1 '..\\outside'") :
+        Str("cd ws && mkdir deep && ln -s ../outside link && ln -s sub inner && "
+            "ln -s nowhere dangling && ln -s ../../outside deep/link && "
+            "ln -s ../outside/secret file && ln -s gone nowhere && "
+            "ln -s ../outside drop0 && ln -s ../outside drop1 && "
+            "ln -s ../outside/secret over0 && ln -s ../outside/secret over1");
     Str   log = join(&scratch, p->dir, "links.log");
     Proc *pr  = spawnsh(p, scratch, cmd, log, 1<<16);
     ProcWatch w = {};
@@ -705,8 +880,20 @@ static void testrealpaths(ProcTest *p, Arena scratch)
     GuardHint h = guardhint(os, &scratch, &g, gp.path, 1, 0);
     check(t, !h.path.data, "no hint where nothing matches");
 
+    RealTest r = {};
+    r.p       = p;
+    r.ws      = normpath(&scratch, wsreal, ".", win);
+    r.outside = normpath(&scratch, outreal, ".", win);
+    for (i32 old = 0; old < 2; old++) {
+        os_oldreal(os, old);
+        r.how = old ? Str(", the old way") : Str();
+        testreal(&r, scratch, old);
+    }
+    os_oldreal(os, 0);
+
     // The directory listing skips links, so they go first
-    Str links[] = {"link", "inner", "dangling"};
+    Str links[] = {"link", "inner", "dangling", "nowhere", "deep/link", "file",
+                   "drop0", "drop1", "over0", "over1"};
     for (iz i = 0; i < countof(links); i++) {
         Str link = join(&scratch, ws, links[i]);
         os_remove(os, scratch, link);

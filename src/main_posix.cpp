@@ -253,6 +253,7 @@ struct Os {
     i32    respself;  // macOS: the pid responsible for this process, or 0
     FileId exeid;     // macOS: exe as it was at startup, zero if unknown
     Slice<Str> launchenv;  // macOS: launchd's, if loginenviron replaced it
+    b32    oldreal;   // os_oldreal
 };
 
 enum : iz {
@@ -524,17 +525,145 @@ static i64 mtimems(struct stat *st)
     return (i64)t.tv_sec*1000 + t.tv_nsec/1000000;
 }
 
-static Read os_read(Os *, Arena *a, Str path, iz max)
+static void os_oldreal(Os *os, b32 on)
 {
-    Read  r   = {};
-    Arena tmp = *a;
-    if (hasnul(path)) {
-        r.err = READ_NOTFOUND;
-        return r;
-    }
+    os->oldreal = on;
+}
 
-    // Non-blocking so that opening a FIFO does not wait for a writer.
-    i32 fd = open(cstr(&tmp, path), O_RDONLY|O_NONBLOCK|O_CLOEXEC);
+// A folder opened only to reach what is in it: that takes the right to
+// search it, as a path through it does, not to list it.
+#if defined(O_PATH)
+enum : i32 { OPEN_FOLDER = O_PATH|O_DIRECTORY|O_CLOEXEC };
+#elif defined(O_SEARCH)
+enum : i32 { OPEN_FOLDER = O_SEARCH|O_DIRECTORY|O_CLOEXEC };
+#else
+enum : i32 { OPEN_FOLDER = O_RDONLY|O_DIRECTORY|O_CLOEXEC };
+#endif
+
+#ifdef __linux__
+#  ifndef SYS_openat2
+#    define SYS_openat2 437
+#  endif
+struct OpenHow {  // open_how, from Linux 5.6 on, newer than some headers
+    u64 flags;
+    u64 mode;
+    u64 resolve;
+};
+enum : u64 { HOW_NOSYMLINKS = 4 };  // RESOLVE_NO_SYMLINKS
+#endif
+
+// Open the folder at an absolute path, or fail where any part of the
+// path is a link, the last included: with the one call that does it, or
+// part by part where the system has none.
+static i32 openfolder(Os *os, char *path)
+{
+    if (!os->oldreal) {
+        #if defined(O_NOFOLLOW_ANY)
+        return open(path, OPEN_FOLDER|O_NOFOLLOW_ANY);
+        #elif defined(__linux__)
+        OpenHow how = {};
+        how.flags   = (u64)OPEN_FOLDER;
+        how.resolve = HOW_NOSYMLINKS;
+        i32 fd = (i32)syscall(SYS_openat2, AT_FDCWD, path, &how, sizeof(how));
+        if (fd>=0 || (errno!=ENOSYS && errno!=EPERM)) {
+            return fd;
+        }
+        // An older kernel, or a container that refuses what it doesn't know
+        #endif
+    }
+    i32 fd = open("/", OPEN_FOLDER);
+    for (char *p = path; fd>=0;) {
+        for (; *p == '/'; p++) {}
+        if (!*p) {
+            break;
+        }
+        char *end = p;
+        for (; *end && *end!='/'; end++) {}
+        char save = *end;
+        *end = 0;
+        i32 next = openat(fd, p, OPEN_FOLDER|O_NOFOLLOW);
+        i32 err  = errno;
+        *end = save;
+        close(fd);
+        errno = err;
+        fd    = next;
+        p     = end;
+    }
+    return fd;
+}
+
+// Where a call looks a name up: the whole path from the working
+// directory (AT_FDCWD), or the last part of a Real in its folder, opened
+// without a link on the way. dir is -1 where there is no such folder,
+// and errno tells why.
+struct At {
+    i32   dir;
+    i32   nolink;  // for a Real: O_NOFOLLOW, as its last part is no link either
+    char *name;
+};
+
+static At atpath(Arena *a, Str path)
+{
+    At at = {-1, 0, 0};
+    if (hasnul(path)) {
+        errno = ENOENT;
+        return at;
+    }
+    at.dir  = AT_FDCWD;
+    at.name = cstr(a, path);
+    return at;
+}
+
+static At atreal(Os *os, Arena *a, Real real)
+{
+    Str path = real.path;
+    At  at   = {-1, O_NOFOLLOW, 0};
+    if (real.byname) {
+        return atpath(a, path);
+    } else if (!path.len || path[0]!='/' || hasnul(path)) {
+        errno = ENOENT;
+        return at;
+    }
+    iz cut = path.len;
+    for (; path[cut-1] != '/'; cut--) {}
+    at.name = cstr(a, cut<path.len ? cuthead(path, cut) : Str("."));  // "/" itself
+    at.dir  = openfolder(os, cstr(a, takehead(path, cut>1 ? cut-1 : cut)));
+    return at;
+}
+
+static void atclose(At at)
+{
+    if (at.dir >= 0) {
+        i32 err = errno;
+        close(at.dir);
+        errno = err;
+    }
+}
+
+// Open what is at a place, and close the place. A link where none may be
+// is as a file that isn't there (EMLINK: what FreeBSD calls it).
+static i32 atopen(At at, i32 flags, mode_t mode = 0)
+{
+    i32 fd = at.dir==-1 ? -1
+           : openat(at.dir, at.name, flags|at.nolink|O_CLOEXEC, mode);
+    if (fd<0 && at.nolink && (errno==ELOOP || errno==EMLINK)) {
+        errno = ENOENT;
+    }
+    atclose(at);
+    return fd;
+}
+
+static b32 atstat(At at, struct stat *st)
+{
+    i32 flags = at.nolink ? AT_SYMLINK_NOFOLLOW : 0;
+    return at.dir!=-1 && !fstatat(at.dir, at.name, st, flags) &&
+           !(at.nolink && S_ISLNK(st->st_mode));
+}
+
+// Read all of a file just opened, or the error of an open that failed.
+static Read readall(Arena *a, i32 fd, iz max)
+{
+    Read r = {};
     if (fd < 0) {
         r.err = errno==ENOENT || errno==ENOTDIR ? READ_NOTFOUND : READ_IO;
         return r;
@@ -582,68 +711,107 @@ static Read os_read(Os *, Arena *a, Str path, iz max)
     return r;
 }
 
+// Non-blocking so that opening a FIFO does not wait for a writer.
+enum : i32 { OPEN_READ = O_RDONLY|O_NONBLOCK };
+
+static Read os_read(Os *, Arena *a, Str path, iz max)
+{
+    Arena tmp = *a;
+    i32   fd  = atopen(atpath(&tmp, path), OPEN_READ);
+    return readall(a, fd, max);
+}
+
+static Read os_read(Os *os, Arena *a, Real path, iz max)
+{
+    Arena tmp = *a;
+    i32   fd  = atopen(atreal(os, &tmp, path), OPEN_READ);
+    return readall(a, fd, max);
+}
+
 // The temporary sibling has a random name so that concurrent writers of
 // the same path never share one. It takes the permissions of the file
 // it replaces, or mode if given, and reaches the disk before the rename
-// makes it visible.
-static b32 writeas(Os *os, Arena scratch, Str path, Str data, i32 mode)
+// makes it visible. Both names are looked up in the same place, and a
+// link that has the file's is replaced itself.
+static b32 writeat(Os *os, Arena scratch, At at, Str data, i32 mode)
 {
-    if (hasnul(path)) {
+    if (at.dir == -1) {
         return 0;
     }
-    Buf b(&scratch, path.len+32);
-    print(&b, path);
+    Str name = {(u8 *)at.name, (iz)__builtin_strlen(at.name)};
+    Buf b(&scratch, name.len+32);
+    print(&b, name);
     putbyte(&b, '.');
     printhex(&b, os_random(os), 16);
     print(&b, ".tmp");
     char *tmp = cstr(&scratch, finish(&b));
-    char *dst = cstr(&scratch, path);
 
-    i32 fd = open(tmp, O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC, mode ? mode : 0666);
+    i32 fd = openat(at.dir, tmp, O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC, mode ? mode : 0666);
     if (fd < 0) {
+        atclose(at);
         return 0;
     }
     struct stat st;
     if (mode) {
         fchmod(fd, (mode_t)mode);
-    } else if (!stat(dst, &st)) {
+    } else if (atstat(at, &st)) {
         fchmod(fd, st.st_mode & 0777);
     }
     b32 ok = writeall(fd, data) && !fsync(fd);
     ok &= !close(fd);
-    ok = ok && !rename(tmp, dst);
+    ok = ok && !renameat(at.dir, tmp, at.dir, at.name);
     if (!ok) {
-        unlink(tmp);
+        unlinkat(at.dir, tmp, 0);
     }
+    atclose(at);
     return ok;
 }
 
 static b32 os_write(Os *os, Arena scratch, Str path, Str data)
 {
-    return writeas(os, scratch, path, data, 0);
+    At at = atpath(&scratch, path);
+    return writeat(os, scratch, at, data, 0);
+}
+
+static b32 os_write(Os *os, Arena scratch, Real path, Str data)
+{
+    At at = atreal(os, &scratch, path);
+    return writeat(os, scratch, at, data, 0);
 }
 
 static b32 os_writemode(Os *os, Arena scratch, Str path, Str data, i32 mode)
 {
-    return writeas(os, scratch, path, data, mode);
+    At at = atpath(&scratch, path);
+    return writeat(os, scratch, at, data, mode);
 }
 
-static i32 os_writenew(Os *, Arena scratch, Str path, Str data)
+static i32 writenewat(At at, Str data)
 {
-    if (hasnul(path)) {
+    if (at.dir == -1) {
         return -1;
     }
-    char *p  = cstr(&scratch, path);
-    i32   fd = open(p, O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC, 0666);
+    i32 fd = openat(at.dir, at.name, O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC, 0666);
     if (fd < 0) {
+        atclose(at);
         return errno==EEXIST ? 0 : -1;
     }
     b32 ok = writeall(fd, data) && !fsync(fd);
     ok &= !close(fd);
     if (!ok) {
-        unlink(p);
+        unlinkat(at.dir, at.name, 0);
     }
+    atclose(at);
     return ok ? 1 : -1;
+}
+
+static i32 os_writenew(Os *, Arena scratch, Str path, Str data)
+{
+    return writenewat(atpath(&scratch, path), data);
+}
+
+static i32 os_writenew(Os *os, Arena scratch, Real path, Str data)
+{
+    return writenewat(atreal(os, &scratch, path), data);
 }
 
 static b32 os_mkdirs(Os *, Arena scratch, Str path)
@@ -671,13 +839,47 @@ static b32 os_mkdirs(Os *, Arena scratch, Str path)
     return 1;
 }
 
-static Dirent *os_list(Os *, Arena *a, Str path, b32 sockets)
+// From the deepest folder on the path that is there, each one after it is
+// made in the one before, and opened there: a link put in its place ends
+// it.
+static b32 os_mkdirs(Os *os, Arena scratch, Real real)
 {
-    if (hasnul(path)) {
+    Str path = real.path;
+    if (real.byname) {
+        return os_mkdirs(os, scratch, path);
+    } else if (!path.len || path[0]!='/' || hasnul(path)) {
         return 0;
     }
-    Arena tmp = *a;
-    i32   fd  = open(cstr(&tmp, path), O_RDONLY|O_DIRECTORY|O_CLOEXEC);
+    iz  end = path.len;
+    i32 fd  = -1;
+    for (;;) {
+        Arena t = scratch;
+        fd = openfolder(os, cstr(&t, takehead(path, end)));
+        if (fd>=0 || errno!=ENOENT || end==1) {
+            break;
+        }
+        for (end--; path[end] != '/'; end--) {}
+        end += !end;  // "/" itself
+    }
+    while (fd>=0 && end<path.len) {
+        iz beg = end + (path[end]=='/');
+        for (end = beg; end<path.len && path[end]!='/'; end++) {}
+        Arena t    = scratch;
+        char *name = cstr(&t, takehead(cuthead(path, beg), end-beg));
+        i32   next = mkdirat(fd, name, 0777) && errno!=EEXIST ? -1
+                   : openat(fd, name, OPEN_FOLDER|O_NOFOLLOW);
+        close(fd);
+        fd = next;
+    }
+    if (fd < 0) {
+        return 0;
+    }
+    close(fd);
+    return 1;
+}
+
+static Dirent *listfd(Arena *a, i32 fd, b32 sockets)
+{
     if (fd < 0) {
         return 0;
     }
@@ -714,15 +916,23 @@ static Dirent *os_list(Os *, Arena *a, Str path, b32 sockets)
     return head;
 }
 
-static Listing os_listall(Os *, Arena *a, Str path, b32 dirs, iz max,
-                          void (*beat)(void *), void *ctx)
+static Dirent *os_list(Os *, Arena *a, Str path, b32 sockets)
+{
+    Arena tmp = *a;
+    i32   fd  = atopen(atpath(&tmp, path), O_RDONLY|O_DIRECTORY);
+    return listfd(a, fd, sockets);
+}
+
+static Dirent *os_list(Os *os, Arena *a, Real path)
+{
+    Arena tmp = *a;
+    i32   fd  = atopen(atreal(os, &tmp, path), O_RDONLY|O_DIRECTORY);
+    return listfd(a, fd, 0);
+}
+
+static Listing listallfd(Arena *a, i32 fd, b32 dirs, iz max, void (*beat)(void *), void *ctx)
 {
     Listing r = {};
-    if (hasnul(path)) {
-        return r;
-    }
-    Arena tmp = *a;
-    i32   fd  = open(cstr(&tmp, path), O_RDONLY|O_DIRECTORY|O_CLOEXEC);
     if (fd < 0) {
         return r;
     }
@@ -765,11 +975,29 @@ static Listing os_listall(Os *, Arena *a, Str path, b32 dirs, iz max,
     return r;
 }
 
-static Stat os_stat(Os *, Arena scratch, Str path)
+static Listing os_listall(Os *, Arena *a, Str path, b32 dirs, iz max,
+                          void (*beat)(void *), void *ctx)
+{
+    Arena tmp = *a;
+    i32   fd  = atopen(atpath(&tmp, path), O_RDONLY|O_DIRECTORY);
+    return listallfd(a, fd, dirs, max, beat, ctx);
+}
+
+static Listing os_listall(Os *os, Arena *a, Real path, b32 dirs, iz max,
+                          void (*beat)(void *), void *ctx)
+{
+    Arena tmp = *a;
+    i32   fd  = atopen(atreal(os, &tmp, path), O_RDONLY|O_DIRECTORY);
+    return listallfd(a, fd, dirs, max, beat, ctx);
+}
+
+static Stat statat(At at)
 {
     Stat r = {};
     struct stat st;
-    if (hasnul(path) || stat(cstr(&scratch, path), &st)) {
+    b32 ok = atstat(at, &st);
+    atclose(at);
+    if (!ok) {
         return r;
     }
     r.size  = (i64)st.st_size;
@@ -782,6 +1010,16 @@ static Stat os_stat(Os *, Arena scratch, Str path)
     return r;
 }
 
+static Stat os_stat(Os *, Arena scratch, Str path)
+{
+    return statat(atpath(&scratch, path));
+}
+
+static Stat os_stat(Os *os, Arena scratch, Real path)
+{
+    return statat(atreal(os, &scratch, path));
+}
+
 static b32 os_rename(Os *, Arena scratch, Str from, Str to)
 {
     if (hasnul(from) || hasnul(to)) {
@@ -791,17 +1029,26 @@ static b32 os_rename(Os *, Arena scratch, Str from, Str to)
 }
 
 // Also removes an empty directory, like remove(3).
-static b32 os_remove(Os *, Arena scratch, Str path)
+static b32 removeat(At at)
 {
-    if (hasnul(path)) {
+    if (at.dir == -1) {
         return 0;
     }
-    char *p = cstr(&scratch, path);
-    if (!unlink(p)) {
-        return 1;
-    }
     // Directories fail with EISDIR on Linux, EPERM on macOS.
-    return (errno==EISDIR || errno==EPERM) && !rmdir(p);
+    b32 ok = !unlinkat(at.dir, at.name, 0) ||
+             ((errno==EISDIR || errno==EPERM) && !unlinkat(at.dir, at.name, AT_REMOVEDIR));
+    atclose(at);
+    return ok;
+}
+
+static b32 os_remove(Os *, Arena scratch, Str path)
+{
+    return removeat(atpath(&scratch, path));
+}
+
+static b32 os_remove(Os *os, Arena scratch, Real path)
+{
+    return removeat(atreal(os, &scratch, path));
 }
 
 // A directory being removed (os_removetree): its descriptor, its name in
@@ -1203,11 +1450,12 @@ static b32 os_wait(Event *e, i32 ms)
 
 static iz os_logopen(Os *, Arena scratch, Str path)
 {
-    if (hasnul(path)) {
-        return -1;
-    }
-    i32 flags = O_WRONLY|O_APPEND|O_CREAT|O_CLOEXEC;
-    return open(cstr(&scratch, path), flags, 0644);
+    return atopen(atpath(&scratch, path), O_WRONLY|O_APPEND|O_CREAT, 0644);
+}
+
+static iz os_logopen(Os *os, Arena scratch, Real path)
+{
+    return atopen(atreal(os, &scratch, path), O_WRONLY|O_APPEND|O_CREAT, 0644);
 }
 
 static b32 os_logwrite(Os *, iz log, Str record)
@@ -1240,17 +1488,15 @@ static b32 os_logprivate(Os *, iz log)
 
 // More files and the environment
 
-static Read os_readat(Os *, Arena *a, Str path, i64 off, iz max)
+static Read readpart(Arena *a, i32 fd, i64 off, iz max)
 {
-    Read  r   = {};
-    Arena tmp = *a;
-    if (hasnul(path) || off<0 || max<0) {
-        r.err = READ_NOTFOUND;
-        return r;
-    }
-    i32 fd = open(cstr(&tmp, path), O_RDONLY|O_NONBLOCK|O_CLOEXEC);
+    Read r = {};
     if (fd < 0) {
         r.err = errno==ENOENT || errno==ENOTDIR ? READ_NOTFOUND : READ_IO;
+        return r;
+    } else if (off<0 || max<0) {
+        close(fd);
+        r.err = READ_NOTFOUND;
         return r;
     }
     struct stat st;
@@ -1283,6 +1529,20 @@ static Read os_readat(Os *, Arena *a, Str path, i64 off, iz max)
     a->beg = (byte *)(data.data + data.len);
     r.data = data;
     return r;
+}
+
+static Read os_readat(Os *, Arena *a, Str path, i64 off, iz max)
+{
+    Arena tmp = *a;
+    i32   fd  = atopen(atpath(&tmp, path), OPEN_READ);
+    return readpart(a, fd, off, max);
+}
+
+static Read os_readat(Os *os, Arena *a, Real path, i64 off, iz max)
+{
+    Arena tmp = *a;
+    i32   fd  = atopen(atreal(os, &tmp, path), OPEN_READ);
+    return readpart(a, fd, off, max);
 }
 
 static Slice<Str> os_environ(Os *, Arena *a)
@@ -1453,12 +1713,8 @@ static Str os_realpath(Os *, Arena *a, Str path)
 // close-on-exec, so no child inherits the lock. A test takes a shared
 // lock for a moment, so an exclusive lock that fails where a shared one
 // succeeds met only a test, and tries again.
-static iz os_lockfile(Os *, Arena scratch, Str path)
+static iz lockfd(i32 fd)
 {
-    if (hasnul(path)) {
-        return -1;
-    }
-    i32 fd = open(cstr(&scratch, path), O_RDWR|O_CREAT|O_CLOEXEC, 0644);
     if (fd < 0) {
         return -1;
     }
@@ -1476,6 +1732,16 @@ static iz os_lockfile(Os *, Arena scratch, Str path)
     }
     close(fd);
     return -1;
+}
+
+static iz os_lockfile(Os *, Arena scratch, Str path)
+{
+    return lockfd(atopen(atpath(&scratch, path), O_RDWR|O_CREAT, 0644));
+}
+
+static iz os_lockfile(Os *os, Arena scratch, Real path)
+{
+    return lockfd(atopen(atreal(os, &scratch, path), O_RDWR|O_CREAT, 0644));
 }
 
 static void os_unlockfile(Os *, iz lock)

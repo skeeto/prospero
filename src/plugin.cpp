@@ -1369,7 +1369,8 @@ static i32 pluglistjson(PlugFsJob *j, Listing l, Arena a)
 }
 
 // A file job on its worker: the real path within the real folder, then
-// the op. Returns the answer, its bytes in j->out.
+// the op on that path, whatever has become of a link since. Returns the
+// answer, its bytes in j->out.
 static i32 plugfsdo(FsCall *c, PlugFsJob *j, Arena a)
 {
     Os *os  = c->os;
@@ -1388,7 +1389,8 @@ static i32 plugfsdo(FsCall *c, PlugFsJob *j, Arena a)
         return PLUG_EDENIED;  // the folder itself, by a link
     }
 
-    Stat st = os_stat(os, a, real);
+    Real at = {real, 0};
+    Stat st = os_stat(os, a, at);
     switch (j->op) {
     case PF_SOURCE:
     case PF_READ: {
@@ -1400,7 +1402,7 @@ static i32 plugfsdo(FsCall *c, PlugFsJob *j, Arena a)
             Arena t    = a;
             iz    want = j->cap - got;
             want = want<(iz)FS_PIECE ? want : (iz)FS_PIECE;
-            Read  rd   = os_readat(os, &t, real, j->off+got, want);
+            Read  rd   = os_readat(os, &t, at, j->off+got, want);
             if (rd.err) {
                 return plugreaderr(rd.err);
             }
@@ -1421,18 +1423,18 @@ static i32 plugfsdo(FsCall *c, PlugFsJob *j, Arena a)
             if (st.type != STAT_MISSING) {
                 return PLUG_EEXIST;
             }
-            i32 made = os_writenew(os, a, real, j->data);
+            i32 made = os_writenew(os, a, at, j->data);
             if (made >= 0) {
                 return made ? 0 : PLUG_EEXIST;
             }
         } else if (st.type==STAT_DIR || st.type==STAT_OTHER) {
             return PLUG_ETYPE;
         } else if (j->mode == PF_REPLACE) {
-            if (os_write(os, a, real, j->data)) {
+            if (os_write(os, a, at, j->data)) {
                 return 0;
             }
         } else {
-            iz  fd = os_logopen(os, a, real);
+            iz  fd = os_logopen(os, a, at);
             b32 ok = fd>=0 && (!j->data.len || os_logwrite(os, fd, j->data));
             if (fd >= 0) {
                 os_logclose(os, fd);
@@ -1441,8 +1443,8 @@ static i32 plugfsdo(FsCall *c, PlugFsJob *j, Arena a)
                 return 0;
             }
         }
-        return os_stat(os, a, plugparent(real, win)).type==STAT_DIR ? PLUG_EIO
-                                                                    : PLUG_ENOTFOUND;
+        return os_stat(os, a, Real{plugparent(real, win), 0}).type==STAT_DIR ? PLUG_EIO
+                                                                             : PLUG_ENOTFOUND;
 
     case PF_STAT:
         if (st.type == STAT_MISSING) {
@@ -1456,7 +1458,7 @@ static i32 plugfsdo(FsCall *c, PlugFsJob *j, Arena a)
         if (st.type != STAT_DIR) {
             return st.type==STAT_MISSING ? PLUG_ENOTFOUND : PLUG_ETYPE;
         }
-        Listing l = os_listall(os, &a, real, 0, PLUG_LISTMAX, fsbeat, c);
+        Listing l = os_listall(os, &a, at, 0, PLUG_LISTMAX, fsbeat, c);
         if (!l.ok) {
             return PLUG_EIO;
         } else if (l.more) {
@@ -1471,13 +1473,13 @@ static i32 plugfsdo(FsCall *c, PlugFsJob *j, Arena a)
         } else if (st.type != STAT_MISSING) {
             return PLUG_ETYPE;
         }
-        return os_mkdirs(os, a, real) ? 0 : PLUG_EIO;
+        return os_mkdirs(os, a, at) ? 0 : PLUG_EIO;
 
     case PF_REMOVE:
         if (st.type == STAT_MISSING) {
             return PLUG_ENOTFOUND;
         }
-        return os_remove(os, a, real) ? 0 : PLUG_EFAIL;  // a folder not empty
+        return os_remove(os, a, at) ? 0 : PLUG_EFAIL;  // a folder not empty
     }
     return PLUG_EINVAL;
 }

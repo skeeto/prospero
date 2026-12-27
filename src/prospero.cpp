@@ -106,6 +106,20 @@ struct Read {
     i32 err;
 };
 
+// A path to open as a check found it (guardpath): absolute, normalized,
+// and with no link left on it (os_realpath). The calls that take one
+// follow no link, whatever became of the path since: where one is met,
+// the last part included, it is as if nothing were there. byname: no
+// such path is known (one on the network, on Windows), so it is opened as
+// any other.
+struct Real {
+    Str path;
+    b32 byname;
+};
+// For the selftest: open them as where the system has no call that does
+// it (Linux before 5.6, Windows before 10 1511), or again as it can.
+static void    os_oldreal(Os *, b32 on);
+
 // Reserve address space for a growable arena (newarena), with the Region
 // header at its start, linked into the region list (regionlink) under
 // the caller's file and line. Returns null on failure.
@@ -141,21 +155,26 @@ static u64     os_random(Os *);
 
 // Read a regular file of at most max bytes into the arena.
 static Read    os_read(Os *, Arena *, Str path, iz max);
+static Read    os_read(Os *, Arena *, Real, iz max);
 // Replace a file atomically: write a temporary sibling, then rename it
 // over the target.
 static b32     os_write(Os *, Arena, Str path, Str data);
+static b32     os_write(Os *, Arena, Real, Str data);
 // The same, the file's permissions mode (POSIX), as 0600 for a private
 // file or 0700 for a script; Windows leaves them to its directory.
 static b32     os_writemode(Os *, Arena, Str path, Str data, i32 mode);
 // A new file with data, never over one that exists: 1 when made, 0 when
 // the path exists already, -1 on another failure, which leaves no file.
 static i32     os_writenew(Os *, Arena, Str path, Str data);
+static i32     os_writenew(Os *, Arena, Real, Str data);
 // Create a directory and all its parents.
 static b32     os_mkdirs(Os *, Arena, Str path);
+static b32     os_mkdirs(Os *, Arena, Real);
 // List a directory, excluding "." and "..", symlinks, and special files.
 // Folders and regular files, and with sockets, unix sockets too (never
 // links, devices or pipes)
 static Dirent *os_list(Os *, Arena *, Str path, b32 sockets = 0);
+static Dirent *os_list(Os *, Arena *, Real);
 // List a directory for a person to pick from (path completion): as
 // os_list, but symlinks are what they name, a link to a directory one
 // too, only directories with dirs, and at most max entries, in no
@@ -163,12 +182,16 @@ static Dirent *os_list(Os *, Arena *, Str path, b32 sockets = 0);
 // with ctx for each entry read, a heartbeat for a slow folder (fsbeat).
 static Listing os_listall(Os *, Arena *, Str path, b32 dirs, iz max,
                           void (*beat)(void *) = 0, void *ctx = 0);
+static Listing os_listall(Os *, Arena *, Real, b32 dirs, iz max,
+                          void (*beat)(void *) = 0, void *ctx = 0);
 // Type, size, and modification time of a path, following symlinks.
 static Stat    os_stat(Os *, Arena, Str path);
+static Stat    os_stat(Os *, Arena, Real);
 // Rename a file, replacing any existing target.
 static b32     os_rename(Os *, Arena, Str from, Str to);
 // Delete a file.
 static b32     os_remove(Os *, Arena, Str path);
+static b32     os_remove(Os *, Arena, Real);
 // Write to standard output (1) or standard error (2).
 static b32     os_print(Os *, i32 fd, Str);
 // Environment variable, or a null string if unset.
@@ -205,6 +228,7 @@ static b32     os_wait(Event *, i32 ms);
 
 // Append-only log files. Handles are -1 on failure.
 static iz      os_logopen(Os *, Arena, Str path);  // creates if missing
+static iz      os_logopen(Os *, Arena, Real);
 static b32     os_logwrite(Os *, iz log, Str record);  // one write per record
 static b32     os_logsync(Os *, iz log);  // flush to stable storage
 static b32     os_logtrunc(Os *, iz log, i64 len);  // drop a torn tail
@@ -216,6 +240,7 @@ static b32     os_logprivate(Os *, iz log);
 // (M2) Read up to max bytes of a regular file starting at off. The size
 // is that of the whole file, and data is short only at its end.
 static Read    os_readat(Os *, Arena *, Str path, i64 off, iz max);
+static Read    os_readat(Os *, Arena *, Real, i64 off, iz max);
 // (M2) The environment as "NAME=value" entries.
 static Slice<Str> os_environ(Os *, Arena *);
 // The environment this process started with, before a desktop-started
@@ -437,6 +462,7 @@ static b32     os_launch(Os *, Arena scratch, Slice<Str> argv, Str cwd, Slice<St
 // such a test is waited for briefly, so that a test never makes a lock
 // fail.
 static iz      os_lockfile(Os *, Arena, Str path);
+static iz      os_lockfile(Os *, Arena, Real);
 static void    os_unlockfile(Os *, iz lock);
 static b32     os_lockheld(Os *, Arena, Str path);
 

@@ -36,9 +36,13 @@
 
 enum : i32 {
     CREATE_NEW                        = 1,
+    DELETE_                           = 0x00010000,
     ERROR_ALREADY_EXISTS              = 183,
     ERROR_BAD_NETPATH                 = 53,
     ERROR_BAD_PATHNAME                = 161,
+    ERROR_CANT_ACCESS_FILE            = 1920,
+    ERROR_DIRECTORY                   = 267,
+    ERROR_DIRECTORY_NOT_SUPPORTED     = 336,
     ERROR_FILE_EXISTS                 = 80,
     ERROR_FILE_NOT_FOUND              = 2,
     ERROR_INVALID_DRIVE               = 15,
@@ -46,6 +50,7 @@ enum : i32 {
     ERROR_INVALID_PARAMETER           = 87,
     ERROR_PATH_NOT_FOUND              = 3,
     ERROR_SHARING_VIOLATION           = 32,
+    FILE_APPEND_DATA                  = 4,
     FILE_ATTRIBUTE_DEVICE             = 0x40,
     FILE_ATTRIBUTE_DIRECTORY          = 0x10,
     FILE_ATTRIBUTE_NORMAL             = 0x80,
@@ -62,6 +67,7 @@ enum : i32 {
     FindExInfoBasic                   = 1,
     FindExInfoStandard                = 0,
     FindExSearchNameMatch             = 0,
+    FILE_LIST_DIRECTORY               = 1,
     FILE_READ_ATTRIBUTES              = 0x80,
     GENERIC_READ                      = (i32)0x80000000,
     GENERIC_WRITE                     = 0x40000000,
@@ -81,8 +87,27 @@ enum : i32 {
     PAGE_READWRITE                    = 4,
     STACK_SIZE_PARAM_IS_A_RESERVATION = 0x10000,
     STD_ERROR_HANDLE                  = -12,
+    SYNCHRONIZE                       = 0x00100000,
     WAIT_OBJECT_0                     = 0,
     WAIT_TIMEOUT                      = 0x102,
+    // ntdll
+    FILE_CREATE                       = 2,
+    FILE_DIRECTORY_FILE               = 0x00000001,
+    FILE_NON_DIRECTORY_FILE           = 0x00000040,
+    FILE_OPEN                         = 1,
+    FILE_OPEN_REPARSE_POINT           = 0x00200000,
+    FILE_SYNCHRONOUS_IO_NONALERT      = 0x00000020,
+    FILE_WRITE_THROUGH                = 0x00000002,
+    FileDispositionInformation        = 13,
+    FileDispositionInformationEx      = 64,
+    FileFullDirectoryInformation      = 2,
+    FileRenameInformation             = 10,
+    OBJ_CASE_INSENSITIVE              = 0x40,
+    OBJ_DONT_REPARSE                  = 0x1000,
+    STATUS_FILE_IS_A_DIRECTORY        = (i32)0xc00000ba,
+    STATUS_INVALID_PARAMETER          = (i32)0xc000000d,
+    STATUS_OBJECT_NAME_INVALID        = (i32)0xc0000033,
+    STATUS_REPARSE_POINT_ENCOUNTERED  = (i32)0xc000050b,
     // Processes
     CREATE_NEW_PROCESS_GROUP          = 0x00000200,
     CREATE_NEW_CONSOLE                = 0x00000010,
@@ -195,6 +220,52 @@ struct FindData {  // WIN32_FIND_DATAW
     c16      altname[14];
 };
 static_assert(sizeof(FindData) == 592);
+
+struct NtName {  // UNICODE_STRING, its lengths in bytes
+    c16  len;
+    c16  cap;
+    c16 *s;
+};
+
+struct NtAttrs {  // OBJECT_ATTRIBUTES
+    u32     len;
+    uz      root;
+    NtName *name;
+    u32     attr;
+    void   *security;
+    void   *qos;
+};
+static_assert(sizeof(NtAttrs) == (sizeof(uz)==8 ? 48 : 24));
+
+struct NtIo {  // IO_STATUS_BLOCK
+    uz status;
+    uz info;
+};
+
+struct NtRename {  // FILE_RENAME_INFORMATION
+    u32 replace;
+    uz  root;
+    u32 len;  // of the name, in bytes
+    c16 name[2];
+};
+static_assert(sizeof(NtRename) == (sizeof(uz)==8 ? 24 : 16));
+
+struct NtEntry {  // FILE_FULL_DIR_INFORMATION
+    u32      next;  // bytes to the next, 0 at the last
+    u32      index;
+    Filetime ctime;
+    Filetime atime;
+    Filetime mtime;
+    Filetime chtime;
+    u32      sizelo;
+    u32      sizehi;
+    u32      alloc[2];
+    u32      attr;
+    u32      len;  // of the name, in bytes
+    u32      tag;  // a reparse point's, else the size of its extended attributes
+    c16      name[2];
+};
+static_assert(sizeof(NtEntry) == 72);
 
 struct Overlapped {  // OVERLAPPED
     uz  internal;
@@ -445,6 +516,15 @@ struct Os {
     void           *gui;    // GUI builds: the window's state (gui_win32.cpp)
     // GetFinalPathNameByHandleW, from Vista on, else null
     u32 (__stdcall *finalpath)(uz, c16 *, u32, u32);
+    // ntdll's NtCreateFile, NtSetInformationFile, NtQueryDirectoryFile and
+    // RtlNtStatusToDosError, on every Windows: what opens a Real
+    i32 (__stdcall *ntcreate)(uz *, u32, NtAttrs *, NtIo *, i64 *, u32, u32,
+                              u32, u32, void *, u32);
+    i32 (__stdcall *ntset)(uz, NtIo *, void *, u32, i32);
+    i32 (__stdcall *ntlist)(uz, uz, uz, uz, NtIo *, void *, u32, i32, u8,
+                            NtName *, u8);
+    i32 (__stdcall *nterror)(i32);
+    b32             oldreal;  // os_oldreal
     // ConPTY, from Windows 10 1809 on, else null: Create, Resize, Close,
     // and from 11 24H2 on, Release (ptyload). Sizes are COORDs, X low.
     i32  (__stdcall *pcreate)(u32, uz, uz, u32, uz *);
@@ -713,6 +793,21 @@ static Stat statattr(u32 attr, Filetime mtime, u32 sizehi, u32 sizelo)
     return r;
 }
 
+// What an open file is, and close it.
+static Stat stathandle(uz h)
+{
+    Stat     r    = {};
+    FileInfo fi   = {};
+    b32      ok   = GetFileInformationByHandle(h, &fi);
+    i32      type = GetFileType(h);
+    CloseHandle(h);
+    if (ok && type==FILE_TYPE_DISK) {
+        return statattr(fi.attr, fi.mtime, fi.sizehi, fi.sizelo);
+    }
+    r.type = STAT_OTHER;  // a device, pipe, or console
+    return r;
+}
+
 // Stat a null-terminated path, following links.
 static Stat statwide(c16 *p)
 {
@@ -724,15 +819,7 @@ static Stat statwide(c16 *p)
         p, 0, FILE_SHARE_ALL, 0, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, 0
     );
     if (h != INVALID_HANDLE_VALUE) {
-        FileInfo fi   = {};
-        b32      ok   = GetFileInformationByHandle(h, &fi);
-        i32      type = GetFileType(h);
-        CloseHandle(h);
-        if (ok && type==FILE_TYPE_DISK) {
-            return statattr(fi.attr, fi.mtime, fi.sizehi, fi.sizelo);
-        }
-        r.type = STAT_OTHER;  // a device, pipe, or console
-        return r;
+        return stathandle(h);
     }
 
     // Some system files refuse even that: fall back to the directory
@@ -780,26 +867,179 @@ static i32 openerr(c16 *p, i32 err)
     return READ_IO;
 }
 
-static Read os_read(Os *, Arena *a, Str path, iz max)
+static void os_oldreal(Os *os, b32 on)
 {
-    Read r = {};
-    if (hasnul(path)) {
-        r.err = READ_NOTFOUND;
-        return r;
-    }
+    os->oldreal = on;
+}
 
-    Arena tmp = *a;
-    c16  *p   = widepath(&tmp, path).data;
-    uz    h   = CreateFileW(
-        p, GENERIC_READ, FILE_SHARE_ALL, 0, OPEN_EXISTING,
-        FILE_ATTRIBUTE_NORMAL, 0
-    );
-    if (h == INVALID_HANDLE_VALUE) {
-        r.err = openerr(p, GetLastError());
-        return r;
+// NtCreateFile: a full name, \??\C:\x, or one in the folder dir. Null on
+// failure, with its status and the last error. A link met is as a file
+// that isn't there.
+static uz ntopen(Os *os, uz dir, Str16 name, i32 access, i32 share, i32 how, i32 options,
+                 i32 attr, i32 *status)
+{
+    uz h = 0;
+    *status = STATUS_OBJECT_NAME_INVALID;
+    if (name.len && name.len<=0x7ffe) {
+        c16      bytes = (c16)(2*name.len);
+        NtName   n     = {bytes, bytes, name.data};
+        NtAttrs  at    = {(u32)sizeof(at), dir, &n, (u32)(OBJ_CASE_INSENSITIVE|attr), 0, 0};
+        NtIo     io    = {};
+        *status = os->ntcreate(
+            &h, (u32)(access|FILE_READ_ATTRIBUTES), &at, &io, 0, FILE_ATTRIBUTE_NORMAL,
+            (u32)share, (u32)how, (u32)options, 0, 0
+        );
     }
+    if (*status >= 0) {
+        return h;
+    }
+    SetLastError(*status==STATUS_REPARSE_POINT_ENCOUNTERED ? ERROR_FILE_NOT_FOUND :
+                 *status==STATUS_FILE_IS_A_DIRECTORY ? ERROR_DIRECTORY_NOT_SUPPORTED :
+                 os->nterror(*status));
+    return 0;
+}
 
-    i64 size = 0;
+// Whether an open file is where p, \\?\C:\x, says it is. Before Vista the
+// system can't tell.
+static b32 isat(Os *os, Arena scratch, uz h, Str16 p)
+{
+    if (!os->finalpath) {
+        return 1;
+    }
+    u32   need = os->finalpath(h, 0, 0, 0);  // with terminator
+    Str16 at   = {alloc<c16>(&scratch, (iz)need+1), 0};
+    u32   got  = need ? os->finalpath(h, at.data, need, 0) : 0;
+    at.len = got<need ? (iz)got : 0;
+    for (; at.len && at.data[at.len-1]=='\\'; at.len--) {}
+    for (; p.len && p.data[p.len-1]=='\\'; p.len--) {}
+    b32 same = at.len && at.len==p.len;
+    for (iz i = 0; same && i<p.len; i++) {
+        c16 x = at.data[i];
+        c16 y = p.data[i];
+        same = (x>='A' && x<='Z' ? x+32 : x) == (y>='A' && y<='Z' ? y+32 : y);
+    }
+    return same;
+}
+
+// Open what is at a Real, p from widepath, with no link followed on the
+// way, or null with the last error. The system refuses them itself
+// (OBJ_DONT_REPARSE), from Windows 10 1511 on, but also a volume mounted
+// in a folder, which is a part of its files' real paths. There, and where
+// it doesn't know the flag, the path is opened by its name, and has to
+// have led to where it says.
+static uz openreal(Os *os, Arena scratch, Str16 p, i32 access, i32 share, i32 options)
+{
+    if (!rootlen(p) || p.data[2]!='?') {
+        SetLastError(ERROR_PATH_NOT_FOUND);
+        return 0;
+    }
+    i32 status = STATUS_INVALID_PARAMETER;
+    uz  h      = 0;
+    p.data[1] = '?';  // \\?\ is \??\ to ntdll
+    if (!os->oldreal) {
+        h = ntopen(os, 0, p, access, share, FILE_OPEN, options, OBJ_DONT_REPARSE, &status);
+    }
+    p.data[1] = '\\';
+    if (h || (status!=STATUS_INVALID_PARAMETER && status!=STATUS_REPARSE_POINT_ENCOUNTERED)) {
+        return h;
+    }
+    if (diskpath(p)) {
+        Arena tmp  = scratch;
+        Str   path = fromwide(&tmp, p.data, p.len);
+        if (os_linkfar(os, tmp, path)) {
+            SetLastError(ERROR_FILE_NOT_FOUND);  // to the network, or a device
+            return 0;
+        }
+    }
+    p.data[1] = '?';
+    i32 kinds = FILE_DIRECTORY_FILE|FILE_NON_DIRECTORY_FILE;
+    h = ntopen(os, 0, p, access, share, FILE_OPEN, options&~kinds, 0, &status);
+    p.data[1] = '\\';
+    if (!h) {
+        return 0;
+    }
+    FileInfo fi  = {};
+    b32      dir = GetFileInformationByHandle(h, &fi) && fi.attr&FILE_ATTRIBUTE_DIRECTORY;
+    i32      err = !isat(os, scratch, h, p) ? ERROR_FILE_NOT_FOUND :
+                   dir && options&FILE_NON_DIRECTORY_FILE ? ERROR_DIRECTORY_NOT_SUPPORTED :
+                   !dir && options&FILE_DIRECTORY_FILE ? ERROR_DIRECTORY :
+                   0;
+    if (err) {
+        CloseHandle(h);
+        SetLastError(err);
+        return 0;
+    }
+    return h;
+}
+
+// Open the folder a Real is in, where the last part of its name, *name,
+// is then made, renamed or looked up alone: no link can come between.
+static uz openparent(Os *os, Arena *a, Str path, Str16 *name)
+{
+    Str16 p    = widepath(a, path);
+    iz    root = rootlen(p);
+    iz    cut  = p.len;
+    for (; cut>root && p.data[cut-1]!='\\'; cut--) {}
+    *name = {p.data+cut, p.len-cut};
+    return openreal(os, *a, {p.data, cut>root ? cut-1 : cut}, FILE_READ_ATTRIBUTES,
+                    FILE_SHARE_ALL, FILE_DIRECTORY_FILE);
+}
+
+// Create a file in an open folder, never over one, or where a link says:
+// without FILE_OPEN_REPARSE_POINT, what a dangling one leads to is made.
+// 0 on failure.
+static uz createin(Os *os, uz dir, Str16 name, i32 access, i32 share, i32 options)
+{
+    i32 status = 0;
+    return ntopen(os, dir, name, access|SYNCHRONIZE, share, FILE_CREATE,
+                  options|FILE_NON_DIRECTORY_FILE|FILE_SYNCHRONOUS_IO_NONALERT|
+                  FILE_OPEN_REPARSE_POINT, 0, &status);
+}
+
+// Give an open file another name in the folder it is in, over any file
+// that has it.
+static b32 ntrename(Os *os, Arena scratch, uz h, Str16 name)
+{
+    iz        size = (iz)sizeof(NtRename) + 2*name.len;
+    NtRename *r    = (NtRename *)alloc<u64>(&scratch, size/8+1);
+    r->replace = 1;
+    r->len     = (u32)(2*name.len);
+    copybytes(r->name, name.data, 2*name.len);
+    NtIo io = {};
+    return os->ntset(h, &io, r, (u32)size, FileRenameInformation) >= 0;
+}
+
+// Delete an open file or empty folder: its name goes at once, even with
+// others having it open, where the system can (Windows 10 1709), as with
+// DeleteFileW, else when the last one closes it.
+static b32 ntdelete(Os *os, uz h)
+{
+    NtIo     io  = {};
+    u32      how = 3;  // FILE_DISPOSITION_DELETE|FILE_DISPOSITION_POSIX_SEMANTICS
+    u8       yes = 1;
+    return os->ntset(h, &io, &how, sizeof(how), FileDispositionInformationEx) >= 0 ||
+           os->ntset(h, &io, &yes, sizeof(yes), FileDispositionInformation) >= 0;
+}
+
+static uz openread(Os *os, Arena scratch, Str path)
+{
+    Str16 p = widepath(&scratch, path);
+    return openreal(os, scratch, p, GENERIC_READ|SYNCHRONIZE, FILE_SHARE_ALL,
+                    FILE_NON_DIRECTORY_FILE|FILE_SYNCHRONOUS_IO_NONALERT);
+}
+
+static i32 realerr(i32 err)
+{
+    return notfound(err) ? READ_NOTFOUND :
+           err==ERROR_DIRECTORY_NOT_SUPPORTED ? READ_NOTFILE :
+           READ_IO;
+}
+
+// Read all of a file just opened.
+static Read readall(Arena *a, uz h, iz max)
+{
+    Read r    = {};
+    i64  size = 0;
     if (GetFileType(h) != FILE_TYPE_DISK) {
         CloseHandle(h);
         r.err = READ_NOTFILE;
@@ -837,6 +1077,43 @@ static Read os_read(Os *, Arena *a, Str path, iz max)
     return r;
 }
 
+static Read os_read(Os *, Arena *a, Str path, iz max)
+{
+    Read r = {};
+    if (hasnul(path)) {
+        r.err = READ_NOTFOUND;
+        return r;
+    }
+    Arena tmp = *a;
+    c16  *p   = widepath(&tmp, path).data;
+    uz    h   = CreateFileW(
+        p, GENERIC_READ, FILE_SHARE_ALL, 0, OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL, 0
+    );
+    if (h == INVALID_HANDLE_VALUE) {
+        r.err = openerr(p, GetLastError());
+        return r;
+    }
+    return readall(a, h, max);
+}
+
+static Read os_read(Os *os, Arena *a, Real path, iz max)
+{
+    Read r = {};
+    if (path.byname) {
+        return os_read(os, a, path.path, max);
+    } else if (hasnul(path.path)) {
+        r.err = READ_NOTFOUND;
+        return r;
+    }
+    uz h = openread(os, *a, path.path);
+    if (!h) {
+        r.err = realerr(GetLastError());
+        return r;
+    }
+    return readall(a, h, max);
+}
+
 // The temporary sibling has a random name so that concurrent writers of
 // the same path never share one, and it reaches the disk before the
 // rename makes it visible.
@@ -869,6 +1146,40 @@ static b32 os_write(Os *os, Arena scratch, Str path, Str data)
     return ok;
 }
 
+// The same in the folder, open, where the file's handle renames it.
+static b32 os_write(Os *os, Arena scratch, Real path, Str data)
+{
+    if (path.byname) {
+        return os_write(os, scratch, path.path, data);
+    } else if (hasnul(path.path)) {
+        return 0;
+    }
+    Str16 name = {};
+    uz    dir  = openparent(os, &scratch, path.path, &name);
+    if (!dir) {
+        return 0;
+    }
+    Buf b(&scratch, 32);
+    putbyte(&b, '.');
+    printhex(&b, os_random(os), 16);
+    print(&b, ".tmp");
+    Str16 ext = towide(&scratch, finish(&b));
+    Str16 tmp = {alloc<c16>(&scratch, name.len+ext.len), name.len+ext.len};
+    copybytes(tmp.data, name.data, name.len*(iz)sizeof(c16));
+    copybytes(tmp.data+name.len, ext.data, ext.len*(iz)sizeof(c16));
+
+    uz h = createin(os, dir, tmp, GENERIC_WRITE|DELETE_, 0, FILE_WRITE_THROUGH);
+    CloseHandle(dir);
+    if (!h) {
+        return 0;
+    }
+    b32 ok = writeall(h, data) && FlushFileBuffers(h) && ntrename(os, scratch, h, name);
+    if (!ok) {
+        ntdelete(os, h);
+    }
+    return CloseHandle(h) && ok;
+}
+
 static b32 os_writemode(Os *os, Arena scratch, Str path, Str data, i32)
 {
     return os_write(os, scratch, path, data);
@@ -891,6 +1202,31 @@ static i32 os_writenew(Os *, Arena scratch, Str path, Str data)
         DeleteFileW(p);
     }
     return ok ? 1 : -1;
+}
+
+static i32 os_writenew(Os *os, Arena scratch, Real path, Str data)
+{
+    if (path.byname) {
+        return os_writenew(os, scratch, path.path, data);
+    } else if (hasnul(path.path)) {
+        return -1;
+    }
+    Str16 name = {};
+    uz    dir  = openparent(os, &scratch, path.path, &name);
+    if (!dir) {
+        return -1;
+    }
+    uz  h   = createin(os, dir, name, GENERIC_WRITE|DELETE_, 0, 0);
+    i32 err = h ? 0 : GetLastError();
+    CloseHandle(dir);
+    if (!h) {
+        return err==ERROR_FILE_EXISTS || err==ERROR_ALREADY_EXISTS ? 0 : -1;
+    }
+    b32 ok = writeall(h, data) && FlushFileBuffers(h);
+    if (!ok) {
+        ntdelete(os, h);
+    }
+    return CloseHandle(h) && ok ? 1 : -1;
 }
 
 static b32 os_mkdirs(Os *, Arena scratch, Str path)
@@ -933,6 +1269,52 @@ static b32 os_mkdirs(Os *, Arena scratch, Str path)
     // Like mkdir -p, a non-directory in the way is an error, including a
     // link to a missing directory.
     return statwide(s).type == STAT_DIR;
+}
+
+// From the deepest folder on the path that is there, each one after it is
+// made in the one before. One that came meanwhile is opened as itself, so
+// that it is no link.
+static b32 os_mkdirs(Os *os, Arena scratch, Real path)
+{
+    if (path.byname) {
+        return os_mkdirs(os, scratch, path.path);
+    } else if (!path.path.len || hasnul(path.path)) {
+        return 0;
+    }
+    Str16 p    = widepath(&scratch, path.path);
+    iz    root = rootlen(p);
+    iz    end  = p.len;
+    uz    dir  = 0;
+    for (;;) {
+        dir = openreal(os, scratch, {p.data, end}, FILE_READ_ATTRIBUTES, FILE_SHARE_ALL,
+                       FILE_DIRECTORY_FILE);
+        if (dir || end<=root || !notfound(GetLastError())) {
+            break;
+        }
+        for (end--; end>root && p.data[end]!='\\'; end--) {}
+    }
+    while (dir && end<p.len) {
+        iz beg = end + (p.data[end]=='\\');
+        for (end = beg; end<p.len && p.data[end]!='\\'; end++) {}
+        Str16 name   = {p.data+beg, end-beg};
+        i32   how    = FILE_DIRECTORY_FILE|FILE_OPEN_REPARSE_POINT;  // as createin
+        i32   status = 0;
+        uz    next   = ntopen(os, dir, name, FILE_READ_ATTRIBUTES, FILE_SHARE_ALL,
+                              FILE_CREATE, how, 0, &status);
+        if (!next && GetLastError()==ERROR_ALREADY_EXISTS) {
+            FileInfo fi = {};
+            next = ntopen(os, dir, name, FILE_READ_ATTRIBUTES, FILE_SHARE_ALL, FILE_OPEN,
+                          how, 0, &status);
+            if (next && (!GetFileInformationByHandle(next, &fi) ||
+                         fi.attr & FILE_ATTRIBUTE_REPARSE_POINT)) {
+                CloseHandle(next);
+                next = 0;
+            }
+        }
+        CloseHandle(dir);
+        dir = next;
+    }
+    return dir && CloseHandle(dir);
 }
 
 static Dirent *os_list(Os *, Arena *a, Str path, b32)
@@ -1079,6 +1461,116 @@ static Stat os_stat(Os *, Arena scratch, Str path)
     return statwide(widepath(&scratch, path).data);
 }
 
+// With only the right to read attributes, which listing its folder gives,
+// even for a file nothing else can open.
+static Stat os_stat(Os *os, Arena scratch, Real path)
+{
+    Stat r = {};
+    if (path.byname) {
+        return os_stat(os, scratch, path.path);
+    } else if (hasnul(path.path)) {
+        return r;
+    }
+    Str16 p = widepath(&scratch, path.path);
+    uz    h = openreal(os, scratch, p, FILE_READ_ATTRIBUTES, FILE_SHARE_ALL, 0);
+    if (!h && GetLastError()==ERROR_CANT_ACCESS_FILE) {
+        // A reparse point nothing here can open, as an app's alias: itself
+        h = openreal(os, scratch, p, FILE_READ_ATTRIBUTES, FILE_SHARE_ALL,
+                     FILE_OPEN_REPARSE_POINT);
+    }
+    if (!h) {
+        r.type = GetLastError()==ERROR_SHARING_VIOLATION ? STAT_FILE : STAT_MISSING;
+        return r;
+    }
+    return stathandle(h);
+}
+
+// List a folder through its handle, for os_listall, or without links, for
+// os_list.
+static Listing listreal(Os *os, Arena *a, Str path, b32 links, b32 dirs, iz max,
+                        void (*beat)(void *), void *ctx)
+{
+    Listing r = {};
+    if (!path.len || hasnul(path)) {
+        return r;
+    }
+    Arena tmp = *a;
+    Str16 p   = widepath(&tmp, path);
+    uz    h   = openreal(os, tmp, p, FILE_LIST_DIRECTORY|SYNCHRONIZE, FILE_SHARE_ALL,
+                         FILE_DIRECTORY_FILE|FILE_SYNCHRONOUS_IO_NONALERT);
+    if (!h) {
+        return r;
+    }
+    r.ok = 1;
+    for (b32 first = 1; !r.more; first = 0) {
+        alignas(8) u8 buf[1<<13];  // not in the arena: entries are allocated there
+        NtIo io = {};
+        i32  s  = os->ntlist(h, 0, 0, 0, &io, buf, sizeof(buf),
+                             FileFullDirectoryInformation, 0, 0, (u8)first);
+        if (s<0 || !io.info) {
+            break;
+        }
+        NtEntry *e = 0;
+        for (u8 *at = buf; !e || e->next; at += e->next) {
+            e = (NtEntry *)at;
+            if (beat) {
+                beat(ctx);
+            }
+            iz  len = e->len / 2;
+            b32 dot = len==1 && e->name[0]=='.';
+            dot |= len==2 && e->name[0]=='.' && e->name[1]=='.';
+            if (dot || e->attr&FILE_ATTRIBUTE_DEVICE) {
+                continue;
+            }
+            b32 isdir = !!(e->attr & FILE_ATTRIBUTE_DIRECTORY);
+            if (e->attr&FILE_ATTRIBUTE_REPARSE_POINT && e->tag&IO_REPARSE_TAG_NAME_SURROGATE) {
+                // A symlink or junction: what it names, if anything
+                i32 status = 0;
+                uz  t      = !links ? 0 : ntopen(os, h, {e->name, len}, FILE_READ_ATTRIBUTES,
+                                                 FILE_SHARE_ALL, FILE_OPEN, 0, 0, &status);
+                i32 type   = t ? stathandle(t).type : STAT_MISSING;
+                if (type!=STAT_FILE && type!=STAT_DIR) {
+                    continue;
+                }
+                isdir = type == STAT_DIR;
+            }
+            if (dirs && !isdir) {
+                continue;
+            } else if (r.len == max) {
+                r.more = 1;
+                break;
+            }
+            Dirent *d = alloc<Dirent>(a);
+            d->name  = fromwide(a, e->name, len);
+            d->size  = (i64)e->sizehi<<32 | e->sizelo;
+            d->mtime = unixms(e->mtime);
+            d->isdir = isdir;
+            d->next  = r.head;
+            r.head   = d;
+            r.len++;
+        }
+    }
+    CloseHandle(h);
+    return r;
+}
+
+static Dirent *os_list(Os *os, Arena *a, Real path)
+{
+    if (path.byname) {
+        return os_list(os, a, path.path);
+    }
+    return listreal(os, a, path.path, 0, 0, (iz)((uz)-1 >> 1), 0, 0).head;
+}
+
+static Listing os_listall(Os *os, Arena *a, Real path, b32 dirs, iz max,
+                          void (*beat)(void *), void *ctx)
+{
+    if (path.byname) {
+        return os_listall(os, a, path.path, dirs, max, beat, ctx);
+    }
+    return listreal(os, a, path.path, 1, dirs, max, beat, ctx);
+}
+
 static b32 os_rename(Os *, Arena scratch, Str from, Str to)
 {
     if (hasnul(from) || hasnul(to)) {
@@ -1102,6 +1594,23 @@ static b32 os_remove(Os *, Arena scratch, Str path)
     i32 attr = GetFileAttributesW(p);
     return attr!=INVALID_FILE_ATTRIBUTES && attr&FILE_ATTRIBUTE_DIRECTORY &&
            RemoveDirectoryW(p);
+}
+
+static b32 os_remove(Os *os, Arena scratch, Real path)
+{
+    if (path.byname) {
+        return os_remove(os, scratch, path.path);
+    } else if (hasnul(path.path)) {
+        return 0;
+    }
+    Str16 p = widepath(&scratch, path.path);
+    uz    h = openreal(os, scratch, p, DELETE_|SYNCHRONIZE, FILE_SHARE_ALL,
+                       FILE_OPEN_REPARSE_POINT|FILE_SYNCHRONOUS_IO_NONALERT);
+    if (!h) {
+        return 0;
+    }
+    b32 ok = ntdelete(os, h);
+    return CloseHandle(h) && ok;
 }
 
 // Consoles display UTF-16 correctly regardless of code page.
@@ -1308,6 +1817,41 @@ static iz os_logopen(Os *, Arena scratch, Str path)
     return (iz)h;  // INVALID_HANDLE_VALUE is -1
 }
 
+// Open the file at a Real, made there if it is missing. Null on failure.
+static uz openmake(Os *os, Arena scratch, Str path, i32 access, i32 share)
+{
+    for (i32 n = 0; n < 2; n++) {  // again, where another made it first
+        Arena t = scratch;
+        Str16 p = widepath(&t, path);
+        uz    h = openreal(os, t, p, access|SYNCHRONIZE, share,
+                           FILE_NON_DIRECTORY_FILE|FILE_SYNCHRONOUS_IO_NONALERT);
+        if (h || !notfound(GetLastError())) {
+            return h;
+        }
+        Str16 name = {};
+        uz    dir  = openparent(os, &t, path, &name);
+        if (!dir) {
+            return 0;
+        }
+        h = createin(os, dir, name, access, share, 0);
+        CloseHandle(dir);
+        if (h) {
+            return h;
+        }
+    }
+    return 0;
+}
+
+static iz os_logopen(Os *os, Arena scratch, Real path)
+{
+    if (path.byname) {
+        return os_logopen(os, scratch, path.path);
+    }
+    uz h = hasnul(path.path) ? 0
+         : openmake(os, scratch, path.path, GENERIC_WRITE, FILE_SHARE_ALL);
+    return h ? (iz)h : -1;
+}
+
 static b32 os_logwrite(Os *, iz log, Str record)
 {
     for (iz off = 0; off < record.len;) {
@@ -1348,24 +1892,10 @@ static b32 os_logprivate(Os *, iz)
 
 // More files and the environment
 
-static Read os_readat(Os *, Arena *a, Str path, i64 off, iz max)
+static Read readpart(Arena *a, uz h, i64 off, iz max)
 {
-    Read r = {};
-    if (hasnul(path) || off<0 || max<0) {
-        r.err = READ_NOTFOUND;
-        return r;
-    }
-    Arena tmp = *a;
-    c16  *p   = widepath(&tmp, path).data;
-    uz    h   = CreateFileW(
-        p, GENERIC_READ, FILE_SHARE_ALL, 0, OPEN_EXISTING,
-        FILE_ATTRIBUTE_NORMAL, 0
-    );
-    if (h == INVALID_HANDLE_VALUE) {
-        r.err = openerr(p, GetLastError());
-        return r;
-    }
-    i64 size = 0;
+    Read r    = {};
+    i64  size = 0;
     if (GetFileType(h)!=FILE_TYPE_DISK || !GetFileSizeEx(h, &size)) {
         CloseHandle(h);
         r.err = READ_NOTFILE;
@@ -1396,6 +1926,43 @@ static Read os_readat(Os *, Arena *a, Str path, i64 off, iz max)
     a->beg = (byte *)(data.data + data.len);
     r.data = data;
     return r;
+}
+
+static Read os_readat(Os *, Arena *a, Str path, i64 off, iz max)
+{
+    Read r = {};
+    if (hasnul(path) || off<0 || max<0) {
+        r.err = READ_NOTFOUND;
+        return r;
+    }
+    Arena tmp = *a;
+    c16  *p   = widepath(&tmp, path).data;
+    uz    h   = CreateFileW(
+        p, GENERIC_READ, FILE_SHARE_ALL, 0, OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL, 0
+    );
+    if (h == INVALID_HANDLE_VALUE) {
+        r.err = openerr(p, GetLastError());
+        return r;
+    }
+    return readpart(a, h, off, max);
+}
+
+static Read os_readat(Os *os, Arena *a, Real path, i64 off, iz max)
+{
+    Read r = {};
+    if (path.byname) {
+        return os_readat(os, a, path.path, off, max);
+    } else if (hasnul(path.path) || off<0 || max<0) {
+        r.err = READ_NOTFOUND;
+        return r;
+    }
+    uz h = openread(os, *a, path.path);
+    if (!h) {
+        r.err = realerr(GetLastError());
+        return r;
+    }
+    return readpart(a, h, off, max);
 }
 
 static Slice<Str> os_launchenv(Os *os, Arena *a)
@@ -1660,33 +2227,36 @@ static Str os_realpath(Os *os, Arena *a, Str path)
 // closes when the process ends. A test opens it for reading with full
 // sharing, so a lock that fails where such an open succeeds met only a
 // test, and tries again.
-static iz os_lockfile(Os *, Arena scratch, Str path)
+static iz os_lockfile(Os *os, Arena scratch, Real path)
 {
-    if (hasnul(path)) {
+    if (hasnul(path.path)) {
         return -1;
     }
-    c16 *p = widepath(&scratch, path).data;
+    c16 *p = widepath(&scratch, path.path).data;
     for (i32 n = 0; n < 200; n++) {
-        uz h = CreateFileW(
-            p, GENERIC_READ|GENERIC_WRITE, 0, 0, OPEN_ALWAYS,
-            FILE_ATTRIBUTE_NORMAL, 0
-        );
-        if (h != INVALID_HANDLE_VALUE) {
+        uz h = !path.byname ? openmake(os, scratch, path.path, GENERIC_READ|GENERIC_WRITE, 0)
+             : CreateFileW(p, GENERIC_READ|GENERIC_WRITE, 0, 0, OPEN_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL, 0);
+        if (h && h!=INVALID_HANDLE_VALUE) {
             return (iz)h;
         } else if (GetLastError() != ERROR_SHARING_VIOLATION) {
             return -1;
         }
-        uz t = CreateFileW(
-            p, GENERIC_READ, FILE_SHARE_ALL, 0, OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL, 0
-        );
-        if (t == INVALID_HANDLE_VALUE) {
+        uz t = !path.byname ? openread(os, scratch, path.path)
+             : CreateFileW(p, GENERIC_READ, FILE_SHARE_ALL, 0, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL, 0);
+        if (!t || t==INVALID_HANDLE_VALUE) {
             return -1;  // held for real
         }
         CloseHandle(t);
         Sleep(1);
     }
     return -1;
+}
+
+static iz os_lockfile(Os *os, Arena scratch, Str path)
+{
+    return os_lockfile(os, scratch, Real{path, 1});
 }
 
 static void os_unlockfile(Os *, iz lock)
@@ -3010,7 +3580,6 @@ enum : i32 {
     ERROR_IO_PENDING              = 997,
     ERROR_PIPE_BUSY               = 231,
     ERROR_PIPE_CONNECTED          = 535,
-    FILE_APPEND_DATA              = 4,
     FILE_FLAG_FIRST_PIPE_INSTANCE = 0x00080000,
     FILE_FLAG_OVERLAPPED          = 0x40000000,
     OWNER_SECURITY_INFORMATION    = 1,
@@ -3021,7 +3590,6 @@ enum : i32 {
     SECURITY_IDENTIFICATION       = 1 << 16,
     SECURITY_SQOS_PRESENT         = 0x00100000,
     SE_KERNEL_OBJECT              = 6,
-    SYNCHRONIZE                   = 0x00100000,
     TOKEN_QUERY                   = 8,
     TokenUser                     = 1,
 };
@@ -4608,7 +5176,6 @@ W32(b32,    WriteProcessMemory(uz, void *, void const *, uz, uz *));
 W32(void *, VirtualAllocEx(uz, void *, uz, i32, i32));
 
 enum : i32 {
-    FILE_LIST_DIRECTORY          = 1,
     LOAD_LIBRARY_SEARCH_SYSTEM32 = 0x800,
     PSEC_TERMINATE_ON_CLOSE      = 1,
     PSEC_SUPPORT_FS_DENY         = 1,
@@ -5675,6 +6242,17 @@ void mainCRTStartup()
     uz kernel32  = GetModuleHandleW((c16 *)u"kernel32.dll");
     os.finalpath = (u32 (__stdcall *)(uz, c16 *, u32, u32))
                    GetProcAddress(kernel32, (char *)"GetFinalPathNameByHandleW");
+    uz ntdll     = GetModuleHandleW((c16 *)u"ntdll.dll");
+    os.ntcreate  = (i32 (__stdcall *)(uz *, u32, NtAttrs *, NtIo *, i64 *, u32, u32,
+                                      u32, u32, void *, u32))
+                   GetProcAddress(ntdll, (char *)"NtCreateFile");
+    os.ntset     = (i32 (__stdcall *)(uz, NtIo *, void *, u32, i32))
+                   GetProcAddress(ntdll, (char *)"NtSetInformationFile");
+    os.ntlist    = (i32 (__stdcall *)(uz, uz, uz, uz, NtIo *, void *, u32, i32, u8,
+                                      NtName *, u8))
+                   GetProcAddress(ntdll, (char *)"NtQueryDirectoryFile");
+    os.nterror   = (i32 (__stdcall *)(i32))
+                   GetProcAddress(ntdll, (char *)"RtlNtStatusToDosError");
     ptyload(&os, kernel32);
     os.setthreadinfo = (b32 (__stdcall *)(uz, i32, void *, u32))
                        GetProcAddress(kernel32, (char *)"SetThreadInformation");

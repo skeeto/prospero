@@ -305,6 +305,19 @@ static b32 os_logtrunc(Os *os, iz, i64 len)
 
 static void os_logclose(Os *, iz) {}
 
+static void    os_oldreal(Os *, b32) {}
+static Read    os_read(Os *os, Arena *a, Real path, iz max) { return os_read(os, a, path.path, max); }
+static b32     os_write(Os *, Arena, Real, Str) { return 0; }
+static i32     os_writenew(Os *, Arena, Real, Str) { return -1; }
+static b32     os_mkdirs(Os *, Arena, Real) { return 0; }
+static Dirent *os_list(Os *, Arena *, Real) { return 0; }
+static Listing os_listall(Os *, Arena *, Real, b32, iz, void (*)(void *), void *) { return {}; }
+static Stat    os_stat(Os *, Arena, Real) { return {}; }
+static b32     os_remove(Os *, Arena, Real) { return 0; }
+static iz      os_logopen(Os *, Arena, Real) { return -1; }
+static Read    os_readat(Os *, Arena *, Real, i64, iz) { return {{}, 0, READ_NOTFOUND}; }
+static iz      os_lockfile(Os *, Arena, Real) { return -1; }
+
 static Read os_readat(Os *, Arena *, Str, i64, iz) { return {{}, 0, READ_NOTFOUND}; }
 static Slice<Str> os_environ(Os *, Arena *) { return {}; }
 static Slice<Str> os_launchenv(Os *, Arena *) { return {}; }

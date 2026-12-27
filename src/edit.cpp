@@ -1336,6 +1336,8 @@ struct PatchFile {
     i64              at;
     Str              file;     // absolute paths, for the caller to fill
     Str              fileto;
+    Real             real;     // and what they lead to, to open
+    Real             realto;
 };
 
 struct Patch {

@@ -598,6 +598,74 @@ static Str os_readlink(Os *os, Arena *a, Str path)
     return {};
 }
 
+// Reals: opened as they are, but for one with a link on it (vlink), where
+// there is nothing, as on the platforms.
+static b32 vlinked(Os *os, Real path)
+{
+    b32 r = 0;
+    for (VLink *l = os->links; l && !path.byname; l = l->next) {
+        r |= fsunder(l->from, 0, path.path, 0);
+    }
+    return r;
+}
+
+static void os_oldreal(Os *, b32) {}
+
+static Read os_read(Os *os, Arena *a, Real path, iz max)
+{
+    Read none = {};
+    none.err = READ_NOTFOUND;
+    return vlinked(os, path) ? none : os_read(os, a, path.path, max);
+}
+
+static Read os_readat(Os *os, Arena *a, Real path, i64 off, iz max)
+{
+    Read none = {};
+    none.err = READ_NOTFOUND;
+    return vlinked(os, path) ? none : os_readat(os, a, path.path, off, max);
+}
+
+static b32 os_write(Os *os, Arena scratch, Real path, Str data)
+{
+    return !vlinked(os, path) && os_write(os, scratch, path.path, data);
+}
+
+static i32 os_writenew(Os *os, Arena scratch, Real path, Str data)
+{
+    return vlinked(os, path) ? -1 : os_writenew(os, scratch, path.path, data);
+}
+
+static b32 os_mkdirs(Os *os, Arena scratch, Real path)
+{
+    return !vlinked(os, path) && os_mkdirs(os, scratch, path.path);
+}
+
+static Dirent *os_list(Os *os, Arena *a, Real path)
+{
+    return vlinked(os, path) ? 0 : os_list(os, a, path.path);
+}
+
+static Listing os_listall(Os *os, Arena *a, Real path, b32 dirs, iz max,
+                          void (*beat)(void *), void *ctx)
+{
+    return vlinked(os, path) ? Listing{} : os_listall(os, a, path.path, dirs, max, beat, ctx);
+}
+
+static Stat os_stat(Os *os, Arena scratch, Real path)
+{
+    return vlinked(os, path) ? Stat{} : os_stat(os, scratch, path.path);
+}
+
+static b32 os_remove(Os *os, Arena scratch, Real path)
+{
+    return !vlinked(os, path) && os_remove(os, scratch, path.path);
+}
+
+static iz os_logopen(Os *os, Arena scratch, Real path)
+{
+    return vlinked(os, path) ? -1 : os_logopen(os, scratch, path.path);
+}
+
 static Str os_realpath(Os *os, Arena *a, Str path)
 {
     os->realpaths++;
@@ -685,6 +753,11 @@ static iz os_lockfile(Os *os, Arena, Str path)
         os->locks[slot] = clone(&os->mem, path);
     }
     return slot;
+}
+
+static iz os_lockfile(Os *os, Arena scratch, Real path)
+{
+    return vlinked(os, path) ? -1 : os_lockfile(os, scratch, path.path);
 }
 
 static void os_unlockfile(Os *os, iz lock)

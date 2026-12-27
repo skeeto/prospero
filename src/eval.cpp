@@ -507,6 +507,8 @@ static Str evalpatch(Os *os, Arena *perm, Arena scratch, Str text, Str work, b32
         PatchFile *f = &p.files[i];
         f->file   = normpath(&scratch, root, f->path, win);
         f->fileto = f->to.data ? normpath(&scratch, root, f->to, win) : Str{};
+        f->real   = {f->file, 1};
+        f->realto = {f->fileto, 1};
         if (!within(root, f->file, win) || (f->fileto.data && !within(root, f->fileto, win))) {
             return concat(perm, "the patch names a file outside the working "
                           "directory: ", f->path);

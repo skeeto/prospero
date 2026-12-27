@@ -530,10 +530,9 @@ static b32 direntless(Dirent **a, Dirent **b)
 }
 
 // Sorted listing: "name:size" for files, "name/" for directories.
-static Str listshow(Os *os, Arena *a, Str dir)
+static Str listshow(Arena *a, Dirent *head)
 {
     iz n = 0;
-    Dirent *head = os_list(os, a, dir);
     for (Dirent *d = head; d; d = d->next) {
         n++;
     }
@@ -593,7 +592,7 @@ static void testfiles(Selftest *t, Arena scratch, Str dir)
     check(t, readis(os, scratch, fa, "replaced!"),
           "os_read reads the replacement");
     a = scratch;
-    check(t, listshow(os, &a, dir)=="a.txt:9 sub/",
+    check(t, listshow(&a, os_list(os, &a, dir))=="a.txt:9 sub/",
           "os_write leaves no temporary files");
 
     // Size cap and errors
@@ -663,7 +662,7 @@ static void testfiles(Selftest *t, Arena scratch, Str dir)
     a = scratch;
     Str want = "a.txt:9 big.bin:3145735 empty:0 "
                "na\xc3\xafve-\xe6\x97\xa5\xe6\x9c\xac.txt:3 sub/";
-    check(t, listshow(os, &a, dir)==want, "os_list");
+    check(t, listshow(&a, os_list(os, &a, dir))==want, "os_list");
     a = scratch;
     Listing all  = os_listall(os, &a, dir, 0, 100);
     Listing dirs = os_listall(os, &a, dir, 1, 100);

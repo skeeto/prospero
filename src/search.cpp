@@ -1132,7 +1132,7 @@ static void walkdir(SearchWalk *w, Arena scratch, GitIgnore *chain, Str dir,
         return;
     }
     chain = ignoreload(w->os, &scratch, chain, dir);
-    Slice<Dirent *> ents = sortedlist(w->os, &scratch, dir);
+    Slice<Dirent *> ents = sortedlist(w->os, &scratch, Real{dir, 1});
     for (iz i = 0; i < ents.len; i++) {
         if (w->mode==SEARCH_GREP && w->found>=w->limit) {
             return;

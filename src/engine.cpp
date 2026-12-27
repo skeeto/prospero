@@ -6925,8 +6925,10 @@ static PatchGuard patchguard(Session *s, Arena *a, Patch *p, Str allowed)
             GuardPath g = guardpath(s->e->os, a, &s->guard, want, 0);
             if (k) {
                 f->fileto = g.path;
+                f->realto = {g.path, 1};
             } else {
                 f->file = g.path;
+                f->real = {g.path, 1};
             }
             g.config = !bypassing(s) && ((cfgfile(s, *a, g.path) &&
                        !cfggranted(s, *a, g.path)) || gitcontrol(s, *a, g.path));
@@ -7136,10 +7138,10 @@ static b32 runfile(Session *s, Arena scratch, i32 tool, Str path, Args *args)
         return 1;
     }
     switch (tool) {
-    case TOOL_READ:  o = toolread(e->os, &scratch, ncwd, path, args, hl); break;
-    case TOOL_WRITE: o = toolwrite(e->os, &scratch, ncwd, path, args, hl); break;
-    case TOOL_EDIT:  o = hl ? toolhash(e->os, &scratch, ncwd, path, args)
-                            : tooledit(e->os, &scratch, ncwd, path, args);
+    case TOOL_READ:  o = toolread(e->os, &scratch, ncwd, path, Real{path, 1}, args, hl); break;
+    case TOOL_WRITE: o = toolwrite(e->os, &scratch, ncwd, path, Real{path, 1}, args, hl); break;
+    case TOOL_EDIT:  o = hl ? toolhash(e->os, &scratch, ncwd, path, Real{path, 1}, args)
+                            : tooledit(e->os, &scratch, ncwd, path, Real{path, 1}, args);
                      break;
     }
     if (tool==TOOL_WRITE || tool==TOOL_EDIT) {
@@ -11211,7 +11213,7 @@ static b32 startsearch(Session *s, Arena scratch, i32 tool, Str path, Args *args
     Str     root   = path;
     Str     target = ".";
     if (st.type == STAT_MISSING) {
-        Str text = notfound(e->os, &scratch, s->guard.cwd, path);
+        Str text = notfound(e->os, &scratch, s->guard.cwd, path, Real{path, 1});
         toolend(s, scratch, "error", text, 0, 0, {}, 0);
         return 1;
     } else if (st.type==STAT_FILE && tool==TOOL_GLOB) {

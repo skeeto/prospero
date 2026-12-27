@@ -57,7 +57,7 @@ static Str editrun(Os *os, Arena *a, Str path, Str oldstr, Str newstr, b32 all)
     args.oldstr     = oldstr;
     args.newstr     = newstr;
     args.replaceall = all;
-    ToolOut o = tooledit(os, a, "/w", path, &args);
+    ToolOut o = tooledit(os, a, "/w", path, {path, 0}, &args);
     return o.ok ? Str("ok") : o.text;
 }
 
@@ -492,25 +492,25 @@ static void test_tools(Test *t)
 
         Args r = {};
         os_write(os, *a, "/w/r.txt", "first\r\nsecond\nthird");
-        ToolOut o = toolread(os, a, "/w", "/w/r.txt", &r, 0);
+        ToolOut o = toolread(os, a, "/w", "/w/r.txt", {"/w/r.txt", 0}, &r, 0);
         expect(t, "read numbered", o.text, "     1\tfirst\n     2\tsecond\n     3\tthird\n");
         r.offset = 2;
         r.limit  = 1;
-        o = toolread(os, a, "/w", "/w/r.txt", &r, 0);
+        o = toolread(os, a, "/w", "/w/r.txt", {"/w/r.txt", 0}, &r, 0);
         expect(t, "read window", o.text,
                "     2\tsecond\n[Showing lines 2-2 of 3. To read more, call read with offset=3.]\n");
         r.note = "[note]\n";
-        o = toolread(os, a, "/w", "/w/r.txt", &r, 0);
+        o = toolread(os, a, "/w", "/w/r.txt", {"/w/r.txt", 0}, &r, 0);
         expect(t, "read with note", o.text,
                "     2\tsecond\n[Showing lines 2-2 of 3. To read more, call read with "
                "offset=3.]\n[note]\n");
         r.note   = {};
         r.offset = 9;
-        o = toolread(os, a, "/w", "/w/r.txt", &r, 0);
+        o = toolread(os, a, "/w", "/w/r.txt", {"/w/r.txt", 0}, &r, 0);
         expect(t, "read past the end", o.text, "The file has only 3 lines, so offset 9 is past its end.");
         Args none = {};
         os_write(os, *a, "/w/bin", Str{(u8 *)"a\0b", 3});
-        o = toolread(os, a, "/w", "/w/bin", &none, 0);
+        o = toolread(os, a, "/w", "/w/bin", {"/w/bin", 0}, &none, 0);
         expect(t, "read binary", istr(a, !o.ok && startswith(o.text, "This is a binary file")), "1");
 
         // read's body and its binary test, as attached files have them
@@ -569,16 +569,16 @@ static void test_tools(Test *t)
         Buf longline(a, 5000);
         for (i32 i = 0; i < 2500; i++) putbyte(&longline, 'x');
         os_write(os, *a, "/w/long.txt", finish(&longline));
-        o = toolread(os, a, "/w", "/w/long.txt", &none, 0);
+        o = toolread(os, a, "/w", "/w/long.txt", {"/w/long.txt", 0}, &none, 0);
         expect(t, "read long line", istr(a, endswith(o.text, "... [line truncated]\n")), "1");
         os_write(os, *a, "/w/note.txt", "x");
-        o = toolread(os, a, "/w", "/w/nope.txt", &none, 0);
+        o = toolread(os, a, "/w", "/w/nope.txt", {"/w/nope.txt", 0}, &none, 0);
         expect(t, "read suggests", o.text, "File not found: nope.txt. Did you mean: note.txt");
 
         Args w = {};
         w.path    = "/w/sub/dir/out.txt";
         w.content = "a\nb\n";
-        o = toolwrite(os, a, "/w", w.path, &w);
+        o = toolwrite(os, a, "/w", w.path, {w.path, 0}, &w);
         expect(t, "write", o.text, "Created sub/dir/out.txt (4 bytes, 2 lines).");
 
         // A whole file written ends in a newline, unless it replaces one
@@ -618,7 +618,7 @@ static void test_tools(Test *t)
             }
             Args wa = {};
             wa.content = writes[i].content;
-            o = toolwrite(os, a, "/w", "/w/f.c", &wa);
+            o = toolwrite(os, a, "/w", "/w/f.c", {"/w/f.c", 0}, &wa);
             expect(t, name, o.text, writes[i].text);
             expect(t, concat(a, name, " on disk"), vread(os, a, "/w/f.c"), writes[i].want);
             expect(t, concat(a, name, " wrote"), istr(a, o.ok && o.wrote.data &&
@@ -631,14 +631,14 @@ static void test_tools(Test *t)
         os_write(os, *a, "/w/big.txt", finish(&big));
         Args bw = {};
         bw.content = "small";
-        o = toolwrite(os, a, "/w", "/w/big.txt", &bw);
+        o = toolwrite(os, a, "/w", "/w/big.txt", {"/w/big.txt", 0}, &bw);
         expect(t, "write over a long file", vread(os, a, "/w/big.txt"), "small\r\n");
 
         // edit with an empty old_string creates a file as write does
         Args ec = {};
         ec.path   = "/w/made.txt";
         ec.newstr = "fresh";
-        o = tooledit(os, a, "/w", ec.path, &ec);
+        o = tooledit(os, a, "/w", ec.path, {ec.path, 0}, &ec);
         expect(t, "edit creates ended", o.text,
                "Created made.txt (6 bytes, 1 lines; added a final newline).");
         expect(t, "edit created ended", vread(os, a, "/w/made.txt"), "fresh\n");
@@ -647,22 +647,22 @@ static void test_tools(Test *t)
         // hashline: read shows the tag, and edit checks it
         os_write(os, *a, "/w/h.txt", "one\ntwo\n");
         Str tag = filetag(a, "one\ntwo\n");
-        o = toolread(os, a, "/w", "/w/h.txt", &none, 1);
+        o = toolread(os, a, "/w", "/w/h.txt", {"/w/h.txt", 0}, &none, 1);
         expect(t, "read tagged", o.text, concat(a, concat(a, "[h.txt#", tag),
                                                 "]\n     1\tone\n     2\ttwo\n"));
         os_write(os, *a, "/w/e.txt", "");
-        o = toolread(os, a, "/w", "/w/e.txt", &none, 1);
+        o = toolread(os, a, "/w", "/w/e.txt", {"/w/e.txt", 0}, &none, 1);
         expect(t, "read tagged empty", o.text, concat(a, concat(a, "[e.txt#", filetag(a, "")),
                                                       "]\n(empty file)"));
         Str  hraw = concat(a, concat(a, "{\"path\":\"h.txt\",\"tag\":\"", tag),
                            "\",\"edits\":[{\"op\":\"replace\",\"line\":2,\"text\":\"TWO\"}]}");
         Args h    = parseargs(a, TOOL_EDIT, hraw, EDIT_HASHLINE);
         expect(t, "hashline args", istr(a, h.issues.len*10 + h.hedits.len), "1");
-        o = toolhash(os, a, "/w", "/w/h.txt", &h);
+        o = toolhash(os, a, "/w", "/w/h.txt", {"/w/h.txt", 0}, &h);
         expect(t, "hashline edit", concat(a, istr(a, o.ok), vread(os, a, "/w/h.txt")), "1one\nTWO\n");
-        o = toolhash(os, a, "/w", "/w/h.txt", &h);
+        o = toolhash(os, a, "/w", "/w/h.txt", {"/w/h.txt", 0}, &h);
         expect(t, "hashline stale", istr(a, !o.ok && find(o.text, "does not match h.txt")>0), "1");
-        o = toolhash(os, a, "/w", "/w/nope.txt", &h);
+        o = toolhash(os, a, "/w", "/w/nope.txt", {"/w/nope.txt", 0}, &h);
         expect(t, "hashline missing", istr(a, endswith(o.text, "To create a file, use write.")), "1");
         Args hb = parseargs(a, TOOL_EDIT, "{\"path\":\"h\",\"tag\":\"x\",\"edits\":["
                             "{\"op\":\"move\",\"line\":1},{\"op\":\"insert\",\"line\":-1,\"text\":\"\"},"
@@ -683,10 +683,40 @@ static void test_tools(Test *t)
         Str  eraw = concat(a, concat(a, "{\"path\":\"e.txt\",\"tag\":\"", filetag(a, "")),
                            "\",\"edits\":[{\"op\":\"insert\",\"line\":0,\"text\":\"x\"}]}");
         Args he   = parseargs(a, TOOL_EDIT, eraw, EDIT_HASHLINE);
-        o = toolhash(os, a, "/w", "/w/e.txt", &he);
+        o = toolhash(os, a, "/w", "/w/e.txt", {"/w/e.txt", 0}, &he);
         expect(t, "hashline into an empty file", concat(a, istr(a, o.ok), vread(os, a, "/w/e.txt")),
                "1x\n");
         expect(t, "hashline wrote", istr(a, o.wrote==vread(os, a, "/w/e.txt")), "1");
+
+        // By a link: shown as given, and what it leads to is changed. One
+        // that came since it was judged is as if nothing were there
+        VLink link = {os->links, "/w/link", "/w/dir"};
+        os_mkdirs(os, *a, "/w/dir");
+        os_write(os, *a, "/w/dir/a.txt", "one\n");
+        o = toolread(os, a, "/w", "/w/link/a.txt", {"/w/dir/a.txt", 0}, &none, 1);
+        expect(t, "read by a link", istr(a, o.ok && startswith(o.text, "[link/a.txt#")), "1");
+        Args lw = parseargs(a, TOOL_WRITE, "{\"path\":\"/w/link/a.txt\",\"content\":\"two\\n\"}",
+                            EDIT_REPLACE);
+        o = toolwrite(os, a, "/w", lw.path, {"/w/dir/a.txt", 0}, &lw);
+        expect(t, "write by a link", o.text, "Replaced link/a.txt (4 bytes, 1 lines).");
+        expect(t, "written by a link", vread(os, a, "/w/dir/a.txt"), "two\n");
+        o = toolread(os, a, "/w", "/w/link/b.txt", {"/w/dir/b.txt", 0}, &none, 0);
+        expect(t, "not found by a link", o.text, "File not found: link/b.txt. Did you mean: "
+                                                 "link/a.txt");
+        os->links = &link;
+        o = toolread(os, a, "/w", "/w/link/a.txt", {"/w/link/a.txt", 0}, &none, 0);
+        expect(t, "read by a new link", o.text, "File not found: link/a.txt. Check the path with "
+                                                "the shell (ls) or read the directory.");
+        o = toolread(os, a, "/w", "/w/link", {"/w/link", 0}, &none, 0);
+        expect(t, "list a new link", istr(a, !o.ok && startswith(o.text, "File not found")), "1");
+        o = toolwrite(os, a, "/w", lw.path, {"/w/link/a.txt", 0}, &lw);
+        expect(t, "write by a new link", o.text, "The parent directory could not be created.");
+        Args le = parseargs(a, TOOL_EDIT, "{\"path\":\"/w/link/a.txt\",\"old_string\":\"two\","
+                                          "\"new_string\":\"x\"}", EDIT_REPLACE);
+        o = tooledit(os, a, "/w", le.path, {"/w/link/a.txt", 0}, &le);
+        expect(t, "edit by a new link", istr(a, !o.ok && startswith(o.text, "File not found")), "1");
+        expect(t, "untouched by a new link", vread(os, a, "/w/dir/a.txt"), "two\n");
+        os->links = link.next;
 
         // patch: every file is worked out before any changes
         os_write(os, *a, "/w/p.c", "int x = 1;\nint y = 2;\n");
@@ -700,6 +730,8 @@ static void test_tools(Test *t)
         for (iz i = 0; i < countof(files); i++) {
             pa.patch.files[i].file   = files[i][0];
             pa.patch.files[i].fileto = files[i][1];
+            pa.patch.files[i].real   = {files[i][0], 0};
+            pa.patch.files[i].realto = {files[i][1], 0};
         }
         PatchPlan plan = planpatch(os, a, "/w", &pa.patch);
         expect(t, "patch plan", plan.text, "Applied the patch: moved p.c to q.c, deleted gone.c, "
@@ -711,6 +743,7 @@ static void test_tools(Test *t)
         expect(t, "patch added ended", plan.changes[3].data, "fresh\n");
         expect(t, "patch nothing yet", vread(os, a, "/w/p.c"), "int x = 1;\nint y = 2;\n");
         pa.patch.files[1].file = "/w/none.c";
+        pa.patch.files[1].real = {"/w/none.c", 0};
         plan = planpatch(os, a, "/w", &pa.patch);
         expect(t, "patch all or nothing", istr(a, !plan.ok &&
                                                   startswith(plan.text, "The patch was not applied, "
@@ -724,6 +757,8 @@ static void test_tools(Test *t)
                             "*** End Patch\"}", EDIT_PATCH);
         pd.patch.files[0].file = "/w/Foo.c";
         pd.patch.files[1].file = "/w/foo.c";
+        pd.patch.files[0].real = {"/w/Foo.c", 0};
+        pd.patch.files[1].real = {"/w/foo.c", 0};
         plan = planpatch(os, a, "/w", &pd.patch);
 #ifdef __APPLE__
         Str folded = "1";
@@ -732,6 +767,18 @@ static void test_tools(Test *t)
 #endif
         expect(t, "patch case twice", istr(a, !plan.ok && find(plan.text, "appears twice")>=0),
                folded);
+        // Or a link to it, there and in a move
+        pd.patch.files[1].file = "/w/link.c";
+        pd.patch.files[1].real = {"/w/Foo.c", 0};
+        plan = planpatch(os, a, "/w", &pd.patch);
+        expect(t, "patch link twice", istr(a, !plan.ok && find(plan.text, "appears twice")>=0), "1");
+        pa.patch.files[1].file   = "/w/gone.c";
+        pa.patch.files[1].real   = {"/w/gone.c", 0};
+        pa.patch.files[0].fileto = "/w/link.c";
+        pa.patch.files[0].realto = {"/w/p.c", 0};
+        plan = planpatch(os, a, "/w", &pa.patch);
+        expect(t, "patch move to itself", istr(a, !plan.ok && find(plan.text,
+               "*** Move to: link.c is the same file as p.c")>=0), "1");
         Args pb = parseargs(a, TOOL_EDIT, "{\"input\":\"*** Begin Patch\\n*** End Patch\"}", EDIT_PATCH);
         expect(t, "patch bad args", pb.issues.len ? pb.issues[0] : Str{},
                "patch: not a valid patch: it changes no files");

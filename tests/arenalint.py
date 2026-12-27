@@ -194,10 +194,17 @@ def branches(arg):
     return []
 
 
+BRACED = re.compile(r"(?:[A-Za-z_]\w*)?\{(.*)\}")
+
+
 def allocates(arg, given):
     """Whether arg is a call given the arena as given, or a conditional
-    with one as either result: its result lives in that arena."""
+    with one as either result, or a struct made with one, Real{f(&a), 0}:
+    its result lives in that arena."""
     if any(allocates(b, given) for b in branches(arg)):
+        return True
+    m = BRACED.fullmatch(arg)
+    if m and any(allocates(b, given) for b in toplevel(m.group(1))):
         return True
     m = NESTED.fullmatch(arg)
     return bool(m) and balanced(m.group(2)) and given in toplevel(m.group(2))
@@ -633,6 +640,11 @@ SNIPPETS = [
     ("Arena *a; f(*a, x ? join(a, d, n) : p);", 1),
     ("Arena a; os_launch(os, a, argv, env.len ? env : other);", 0),
     ("Arena a; f(a, x ? y : z ? concat(&a, p, q) : w);", 1),
+    # In a struct made in place
+    ("Arena s; os_stat(os, s, Real{join(&s, d, n), 0});", 1),
+    ("Arena *a; os_stat(os, *a, {join(a, d, n), 0});", 1),
+    ("Arena s; os_read(os, &s, Real{join(&s, d, n), 0}, 64);", 0),
+    ("Arena s; os_stat(os, s, Real{p, 0});", 0),
 ]
 
 
