@@ -32,10 +32,11 @@ The suites:
   `dbus-daemon` of their own.
 - `bundle` (macOS): Prospero.app's bundle identifier and signatures,
   never the real app's in a build without a signing identity.
-- `sectrust` (macOS): the system's trust in https servers, through the
-  HTTP layer (`src/main_edgetest.cpp`), with certificates that openssl
-  makes for the test and that are never installed. With `--net`, real
-  servers too, badssl.com's bad ones among them.
+- `sectrust` (macOS and Linux): which https servers the HTTP layer
+  trusts (`src/main_edgetest.cpp`), on macOS by the system's word, with
+  certificates that openssl makes for the test and that are never
+  installed; and many requests at once. With `--net`, real servers too,
+  badssl.com's bad ones among them.
 - `arenalint`: the sources, for one arena given to a call both as the
   place for its results and, by value, as its scratch (`f(&a, a)`),
   and for a Buf left bound to a local arena (`tests/arenalint.py`).

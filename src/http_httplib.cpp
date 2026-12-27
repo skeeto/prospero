@@ -258,6 +258,8 @@ static void edgeverify(httplib::Client *cli, Edge *e)
         return e->untrusted.empty();
     });
 }
+#elif EDGE_TEST
+static std::string edgeanchors;  // tests only: a file, in place of the system's
 #endif
 
 static bool edgecancelled(Edge *e)
@@ -326,6 +328,9 @@ extern "C" int httpedge_run(void *p, HttpEdgeReq *r)
     edgeverify(&cli, e);
     #else
     edgembedtls(&cli, e);
+    #  if EDGE_TEST
+    cli.set_ca_cert_path(edgeanchors);  // empty: the system's
+    #  endif
     #endif
 
     httplib::Request req;
@@ -440,17 +445,15 @@ extern "C" int httpedge_run(void *p, HttpEdgeReq *r)
 }
 
 
-#if defined(__APPLE__) && EDGE_TEST
+#if EDGE_TEST
 // Tests only (main_edgetest.cpp), never in the harness itself.
 
-// Certificates in PEM, or null if there are none.
-static mbedtls_x509_crt *edgepem(char const *pem, ptrdiff_t len)
+// The certificates of a PEM file, or null if there are none.
+static mbedtls_x509_crt *edgepem(char const *file)
 {
-    std::string text(pem, (size_t)len);  // null-terminated, as mbedTLS wants
     auto *c = new mbedtls_x509_crt;
     mbedtls_x509_crt_init(c);
-    if (mbedtls_x509_crt_parse(c, (unsigned char const *)text.c_str(), text.size()+1) ||
-            !c->raw.len) {
+    if (mbedtls_x509_crt_parse_file(c, file) || !c->raw.len) {
         mbedtls_x509_crt_free(c);
         delete c;
         return nullptr;
@@ -458,39 +461,38 @@ static mbedtls_x509_crt *edgepem(char const *pem, ptrdiff_t len)
     return c;
 }
 
-// Trust the certificates in PEM as the only anchors, in place of the
-// system's, from the next request on, made after this returns. Returns
-// how many, or -1.
-extern "C" int httpedge_testanchors(char const *pem, ptrdiff_t len)
+// Trust the certificates of a PEM file as the only anchors, in place of
+// the system's, from the next request on, made after this returns.
+// Returns whether it could.
+extern "C" int httpedge_testanchors(char const *file)
 {
-    EdgeSec          *s = edgesec();
-    mbedtls_x509_crt *c = s ? edgepem(pem, len) : nullptr;
+    mbedtls_x509_crt *c = edgepem(file);
     if (!c) {
-        return -1;
+        return 0;
     }
-    CFRef anchors = edgecerts(s, c);
-    int   n       = 0;
-    for (auto p = c; p; p = p->next) n++;
+    #ifdef __APPLE__
+    EdgeSec *s = edgesec();
+    edgeanchors = s ? edgecerts(s, c) : nullptr;
+    int ok = !!edgeanchors;
+    #else
+    edgeanchors = file;
+    int ok = 1;
+    #endif
     mbedtls_x509_crt_free(c);
     delete c;
-    if (!anchors) {
-        return -1;
-    }
-    if (edgeanchors) {
-        s->release(edgeanchors);
-    }
-    edgeanchors = anchors;
-    return n;
+    return ok;
 }
+#endif
 
-// The system's verdict, as a request would have it, on a chain in PEM,
-// the leaf first, for a server named host: 1 if trusted, else 0 and why
-// not, or -1 if it is not PEM.
-extern "C" int httpedge_testtrust(char const *pem, ptrdiff_t len, char const *host,
+#if defined(__APPLE__) && EDGE_TEST
+// The system's verdict, as a request would have it, on the chain of a PEM
+// file, the leaf first, for a server named host: 1 if trusted, else 0 and
+// why not, or -1 without a chain.
+extern "C" int httpedge_testtrust(char const *file, char const *host,
                                   char *why, ptrdiff_t cap)
 {
     EdgeSec          *s = edgesec();
-    mbedtls_x509_crt *c = s ? edgepem(pem, len) : nullptr;
+    mbedtls_x509_crt *c = s ? edgepem(file) : nullptr;
     if (!c) {
         return -1;
     }

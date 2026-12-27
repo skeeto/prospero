@@ -3,18 +3,19 @@
 # requires-python = ">=3.11"
 # dependencies = []
 # ///
-"""macOS trust evaluation of https servers (src/http_httplib.cpp).
+"""Which https servers are trusted (src/http_httplib.cpp), and many
+requests of them at once.
 
-The system (Security.framework) decides whether to trust a server's
-chain, and the host name check stands. With certificates that openssl
-makes here, in a temporary directory, and that are never installed
-anywhere (no keychain, no trust setting), through prospero_edgetest
-(src/main_edgetest.cpp):
+On macOS the system (Security.framework) decides whether to trust a
+server's chain, and the host name check stands; elsewhere mbedTLS
+decides. With certificates that openssl makes here, in a temporary
+directory, and that are never installed anywhere (no keychain, no trust
+setting), through prospero_edgetest (src/main_edgetest.cpp):
 
-- the evaluation alone: a chain is trusted when its root is an anchor,
-  which a test-only call puts in place of the system's anchors, and not
-  otherwise: without it (the system's own, which know nothing of it),
-  under another root, with its intermediate missing, or for another
+- on macOS, the evaluation alone: a chain is trusted when its root is an
+  anchor, which a test-only call puts in place of the system's anchors,
+  and not otherwise: without it (the system's own, which know nothing of
+  it), under another root, with its intermediate missing, or for another
   name;
 - the same through TLS handshakes with servers here, by name and by
   address.
@@ -42,6 +43,8 @@ import subprocess
 import sys
 import tempfile
 import threading
+
+MAC = sys.platform == "darwin"
 
 CONFIG = """\
 [req]
@@ -273,31 +276,37 @@ class T:
         print(f"{'ok' if good else 'FAIL':4} {what}: {out}", flush=True)
 
 
-def local(t, dir):
-    c = Certs(dir)
-    key, chain, alone = c.leaf("leaf", ["prospero.test", "localhost", "127.0.0.1"])
-    wkey, wchain, _ = c.leaf("wrong", ["elsewhere.test"])
-    root, other = c.root, c.other
-
-    # The evaluation alone
+def alone(t, root, other, chain, leaf, forged):
+    """The system's evaluation, without a server."""
     t.expect("anchored root", t.edge("trust", "prospero.test", chain, root), True)
     t.expect("the system's anchors", t.edge("trust", "prospero.test", chain), False,
              ["not trusted"])
     t.expect("another root", t.edge("trust", "prospero.test", chain, other), False)
-    t.expect("no intermediate", t.edge("trust", "prospero.test", alone, root), False)
+    t.expect("no intermediate", t.edge("trust", "prospero.test", leaf, root), False)
     t.expect("another name", t.edge("trust", "other.test", chain, root), False)
     t.expect("an address", t.edge("trust", "127.0.0.1", chain, root), True)
 
     # An impostor's leaf ahead of the good chain, for the same names: as
     # made, the system refuses it; in BER, which the system cannot read,
     # it must not be passed over for the good chain behind it
-    fkey, (fder, fouter, ftbs) = c.forged("forged", ["prospero.test", "localhost"], chain)
+    fder, fouter, ftbs = forged
     t.expect("an impostor's leaf", t.edge("trust", "prospero.test", fder, root), False,
              ["not trusted"])
     t.expect("an impostor's leaf in BER", t.edge("trust", "prospero.test", fouter, root),
              False, ["could not be read"])
     t.expect("an impostor's leaf, its TBSCertificate in BER",
              t.edge("trust", "prospero.test", ftbs, root), False, ["could not be read"])
+
+
+def local(t, dir):
+    c = Certs(dir)
+    key, chain, leaf = c.leaf("leaf", ["prospero.test", "localhost", "127.0.0.1"])
+    wkey, wchain, _ = c.leaf("wrong", ["elsewhere.test"])
+    fkey, forged = c.forged("forged", ["prospero.test", "localhost"], chain)
+    fder, _, ftbs = forged
+    root, other = c.root, c.other
+    if MAC:
+        alone(t, root, other, chain, leaf, forged)
 
     # Through handshakes, by name and by address
     srv = serve(key, chain)
@@ -325,12 +334,12 @@ def local(t, dir):
                  t.edge("post", str(16 << 20), aurl, root), True, ["413"])
         wurl = f"https://localhost:{wsrv.server_address[1]}/"
         t.expect("handshake, another name", t.edge("get", wurl, root), False,
-                 ["not for localhost"])
+                 ["not for localhost" if MAC else "does not match"])
         # The impostor holds its own key alone, and sends the good chain
         # after its leaf
         furl = f"https://localhost:{fsrv.server_address[1]}/"
         t.expect("handshake, an impostor's leaf in BER", t.edge("get", furl, root), False,
-                 ["could not be read"])
+                 ["could not be read" if MAC else "not trusted"])
         durl = f"https://localhost:{dsrv.server_address[1]}/"
         t.expect("handshake, an impostor's leaf", t.edge("get", durl, root), False,
                  ["not trusted"])
@@ -347,7 +356,8 @@ NET = [
     ("https://badssl.com/", True, ["200"]),
     ("https://expired.badssl.com/", False, ["expired"]),
     ("https://self-signed.badssl.com/", False, ["not trusted"]),
-    ("https://wrong.host.badssl.com/", False, ["not for wrong.host.badssl.com"]),
+    ("https://wrong.host.badssl.com/", False,
+     ["not for wrong.host.badssl.com" if MAC else "does not match"]),
     ("https://untrusted-root.badssl.com/", False, ["not trusted"]),
 ]
 

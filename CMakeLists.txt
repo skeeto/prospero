@@ -539,12 +539,15 @@ if(NOT CMAKE_CROSSCOMPILING OR PROSPERO_CROSS_TESTS)
         ${CMAKE_CURRENT_SOURCE_DIR}/tests/desktop_macos.py
         --helper $<TARGET_FILE:prospero-desktop>)
     endif()
-    # The HTTP edge with the test-only calls of its trust evaluation,
-    # which asks the system's (Security.framework) about each chain
+  endif()
+  find_program(OPENSSL openssl)
+  if(NOT WIN32)
+    # The HTTP edge with its test-only calls for whom it trusts, over TLS
+    # with certificates that openssl makes
     add_executable(prospero_edgetest src/main_edgetest.cpp)
     target_link_libraries(prospero_edgetest PRIVATE httpnet Threads::Threads)
     target_compile_options(prospero_edgetest PRIVATE -fno-exceptions)
-    if(UV)
+    if(UV AND OPENSSL)
       add_test(NAME sectrust COMMAND ${UV} run
         ${CMAKE_CURRENT_SOURCE_DIR}/tests/sectrust.py
         --edgetest $<TARGET_FILE:prospero_edgetest>)
@@ -591,7 +594,6 @@ if(NOT CMAKE_CROSSCOMPILING OR PROSPERO_CROSS_TESTS)
       ${prospero_shim})
     # The release's check of Authenticode signatures (tools/pecheck.py),
     # on a program signed with a throwaway key
-    find_program(OPENSSL openssl)
     if(OPENSSL)
       add_test(NAME signcheck COMMAND ${UV} run
         ${CMAKE_CURRENT_SOURCE_DIR}/tests/signcheck.py)
