@@ -18979,6 +18979,69 @@ def plan_note(t):
     t.check(rc == 0, f"headless exit {rc}")
 
 
+@scenario(bound=15)
+def plan_skill(t):
+    """A skill sent while the plan is asked about, as the GUI's Send and
+    Approve with message do (#172): one refused leaves the plan waiting,
+    and one taken is read once, right after the answer, denied or
+    approved, and with a clean context after the checkpoint."""
+    env = skillhome(t)
+    t.host.mkdir(t.host.join(t.work, ".git"))
+    skillput(t, t.host.join(t.work, ".claude", "skills"), "fixit",
+             "---\ndescription: Fix the plan\n---\nFIXIT-BODY\n")
+
+    def read(mark):
+        """The first request with mark, which must hold it once."""
+        reqs = [q["body"]["messages"] for q in t.requests() if mark in str(q["body"])]
+        t.check(reqs and str(reqs[0]).count(mark) == 1, f"{mark} read once: {reqs[:1]}")
+        last = str(reqs[0][-1].get("content"))
+        t.check(last.startswith('<skill name="fixit"') and "FIXIT-BODY" in last and
+                last.endswith(mark), f"as the skill, last: {last}")
+        return reqs[0]
+
+    h = t.headless(env)
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake", attended=1,
+                     plan=1)["sid"]
+        h.send("prompt", sid=sid, text="Write inside.")
+        ask = planask(h, sid)
+        r = h.call("steer", sid=sid, text="x", skill="nosuch")
+        t.check(not r.get("ok") and "no such skill" in r.get("err", ""), f"refused: {r}")
+        h.call("steer", sid=sid, text="NOTE-ONE", skill="fixit")
+        time.sleep(0.5)
+        t.check(not h.all("answer", sid), f"still asking: {h.all('answer', sid)}")
+        r = h.call("answer", sid=sid, req=ask["req"], decision="deny")
+        t.check(r.get("ok") == 1, f"denied: {r}")
+        ask = planask(h, sid, ask["seq"])
+        msgs = read("NOTE-ONE")
+        t.check("did not approve the plan yet" in str(msgs[-2].get("content")),
+                f"after the denial: {msgs[-2:]}")
+        t.check("as a skill: NOTE-ONE" in ask["detail"], f"planned again: {ask['detail']}")
+
+        h.call("steer", sid=sid, text="With: NOTE-TWO", skill="fixit")
+        h.call("answer", sid=sid, req=ask["req"], decision="allow")
+        ended(h, sid, 1)
+        msgs = read("With: NOTE-TWO")
+        t.check("approved your plan" in str(msgs[-2].get("content")),
+                f"after the approval: {msgs[-2:]}")
+        t.check((t.file("inside.txt") or "").strip() == "With: NOTE-TWO", "the plan carried out")
+
+        h.call("mode", sid=sid, mode="plan")
+        h.send("prompt", sid=sid, text="Write inside again.")
+        ask = planask(h, sid, ask["seq"])
+        h.call("steer", sid=sid, text="With: NOTE-THREE", skill="fixit")
+        h.call("answer", sid=sid, req=ask["req"], decision="clear")
+        ended(h, sid, 2)
+        msgs = read("With: NOTE-THREE")
+        t.check("conversation-checkpoint" in str(msgs[1].get("content")) and
+                not [m for m in msgs if m["role"] in ("assistant", "tool")],
+                f"after the checkpoint: {msgs}")
+        t.check(lastsaid(h, sid) == "Done. With: NOTE-THREE", f"said: {lastsaid(h, sid)}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
 PLANPROMPT = """[plan]
 prompt = Inline plan rule. PLAN-INLINE
 prompt_file = plan/rules.md

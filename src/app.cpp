@@ -763,8 +763,9 @@ struct GuiSession {
     TermSet      terms;     // a root's terminal tabs (term.cpp)
     FileSet      files;     // and its Files tabs (files.cpp)
     Str          keepreq;   // the plan's ask to answer (keepans) once
-    Str          keepans;   //   the engine takes the message with
-                            //   attachments sent with it
+    Str          keepans;   //   the engine takes the message sent with
+    i64          keepid;    //   it, one with attachments or a skill:
+                            //   its prompt or steer, 0 until that goes
     b32          plantab;   // its plan is out in a Terminal tab of its
                             //   root (Edit plan), read again as the
                             //   editor is done (plantabsweep)
@@ -5803,6 +5804,15 @@ static void setdraft(Gui *, GuiSession *, Str);
 static void setnote(Gui *, GuiSession *, Str, b32, b32);
 static void attachsend(Gui *, GuiSession *, Str text, Str skill = {}, Str args = {});
 
+// Forget the plan's ask that a message was to answer (keepreq): not
+// sent, or not known to be, so the plan waits as it was.
+static void plandrop(GuiSession *s)
+{
+    s->keepreq = {};
+    s->keepans = {};
+    s->keepid  = 0;
+}
+
 // Invoke a skill in the current session, with what followed /name: as
 // a prompt, or a steer while its turn runs. A failure puts the text
 // back in the box (onsesscmd). With att, the box's attachments go with
@@ -5811,15 +5821,13 @@ static void guiskill(Gui *g, GuiSession *s, Str skill, Str args, Str text, b32 a
 {
     AttBox *x = s->att;
     if (att && x && x->len && x->state==ATT_IDLE) {
-        // What the box holds goes with it, as with a message (#163),
-        // which answers no plan (promptsend)
-        s->keepreq = {};
-        s->keepans = {};
+        // What the box holds goes with it, as with a message (#163)
         attachsend(g, s, text, skill, args);
         return;
     } else if (att && x && x->len) {
         // Only after a fetch (onskillfetch), and not even then, as no
         // send starts meanwhile (promptsend): Send waits for these itself
+        plandrop(s);
         setnote(g, s, "not sent: wait for the images being sent", 1, 0);
         if (!draftstr(s).len) {
             setdraft(g, s, text);
@@ -5837,6 +5845,7 @@ static void guiskill(Gui *g, GuiSession *s, Str skill, Str args, Str text, b32 a
     mentionputrefs(&w.json, refs);
     s->stick   = 1;
     s->cmdid   = g->nextid;
+    s->keepid  = g->nextid;  // keepreq: answered once it is taken (ondone)
     s->cmdtext = clone(&g->perm, text);
     s->note    = {};
     cmdsend(g, &w, a);
@@ -7470,8 +7479,7 @@ static void attachfail(Gui *g, GuiSession *s, Str err)
     x->id     = 0;
     x->off    = 0;
     x->toklen = 0;
-    s->keepreq = {};  // not sent: the plan waits as it was
-    s->keepans = {};
+    plandrop(s);
     setnote(g, s, concat(&g->frame, "not sent: ", err), 1);
     if (s->cmdtext.len && !draftstr(s).len) {
         setdraft(g, s, s->cmdtext);
@@ -7560,7 +7568,8 @@ static void attachnext(Gui *g, GuiSession *s)
     x->state = ATT_SENDING;
     x->id    = g->nextid;
     s->cmdid = g->nextid;  // its failure puts the text back (onsesscmd)
-    cmdsend(g, &w, a);  // keepreq: answered once it is taken (ondone)
+    s->keepid = g->nextid;  // keepreq: answered once it is taken (ondone)
+    cmdsend(g, &w, a);
 }
 
 // Send the draft's text with its images: as it is, or with skill, as
@@ -7876,6 +7885,7 @@ static void onskillfetch(Gui *g, GuiSession *s, b32 ok, Str err)
 {
     s->fetchid = 0;
     if (!ok) {
+        plandrop(s);
         setnote(g, s, err.len ? err : Str("fetching the skill failed"), 1);
         if (s->fetchtext.len && !draftstr(s).len) {
             setdraft(g, s, s->fetchtext);
@@ -8755,14 +8765,16 @@ static void onreply(Gui *g, GuiHost *h, Arena scratch, EvRec *r, Str line)
             }
             q.s->att->state = ATT_IDLE;
             q.s->att->id    = 0;
+        }
+        if (q.s && q.s->keepreq.len && q.s->keepid==id) {
             // A plan answered with this message (planwith), only once the
             // engine took it, which queued it behind the ask: refused (a
-            // model that takes no images), the plan waits as it was, not
-            // approved without the message meant to go with it
+            // model that takes no images, a skill that cannot be used),
+            // the plan waits as it was, not approved without the message
+            // meant to go with it
             Str req = q.s->keepreq;
             Str ans = q.s->keepans;
-            q.s->keepreq = {};
-            q.s->keepans = {};
+            plandrop(q.s);
             if (ok && req.len) {
                 planwith(g, q.s, req, ans);
             }
@@ -11137,6 +11149,9 @@ static void reissue(Gui *g)
                     q.s->att->id==q.id) {
                 q.s->att->state = ATT_IDLE;
                 q.s->att->id    = 0;
+            }
+            if (q.s && q.s->keepid==q.id) {
+                plandrop(q.s);  // the user's to answer, seeing what went
             }
             break;
         case CMD_SKILLS:
@@ -25301,6 +25316,22 @@ static DriveOp planops[] = {
     {OP_CHECK, CHK_PLANMODE, 1, 0, 0, ""},
     {OP_CHECK, CHK_PLANMODEL, 0, 0, 0, ""},
     {OP_SHOT, 0, 0, 0, 300, "plan-4-again"},
+    // A skill sent keeps planning as well (#172): read after the answer,
+    // the plan written again from its arguments, and the box empty
+    {OP_MOVE, T_PROMPT, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_TEXT, 0, 0, 0, 300, "/zzplan Split it up."},
+    {OP_KEYDOWN, 0, GKEY_ENTER, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_ENTER, 0, 500, ""},
+    {OP_WAIT, W_PLAN, 0, 0, 15000, "Split it up."},
+    {OP_WAIT, W_ASK, 0, 0, 15000, ""},
+    {OP_MOVE, T_EMPTY, 0, 0, 500, ""},
+    {OP_CHECK, CHK_PLANASK, 0, 0, 0, ""},
+    {OP_CHECK, CHK_PLANTEXT, 0, 0, 0, "as a skill: Split it up."},
+    {OP_CHECK, CHK_LASTUSER, 0, 0, 0, "/zzplan Split it up."},
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, ""},
+    {OP_CHECK, CHK_PLANMODE, 1, 0, 0, ""},
     // Edit plan with a terminal [ui] editor, gui.py's fake mg: in a
     // Terminal tab of the session, Approve held while it runs; saved,
     // the tab closes back to the session, and the ask and the Plan
@@ -25419,11 +25450,21 @@ static DriveOp planops[] = {
     {OP_MOVE, T_EMPTY, 0, 0, 500, ""},
     {OP_CHECK, CHK_PLANASK, 0, 0, 0, ""},
     // Approved with a clean context (#109): the history gives way to
-    // the plan, a card saying so
+    // the plan, a card saying so; with a skill in the Prompt, which goes
+    // with it as a message does (#172), read after the checkpoint
+    {OP_MOVE, T_PROMPT, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_TEXT, 0, 0, 0, 300, "/zzplan With: a skill."},
+    {OP_MOVE, T_EMPTY, 0, 0, 300, ""},
+    {OP_SHOT, 0, 0, 0, 300, "plan-9-skill"},
     {OP_MOVE, T_NAMED, 0, 0, 100, "approve clear"},
     {OP_DOWN, 0, 0, 0, 60, ""},
     {OP_UP, 0, 0, 0, 300, ""},
+    {OP_WAIT, W_SAID, 0, 0, 15000, "Done. With: a skill."},
     {OP_WAIT, W_IDLE, 0, 0, 15000, ""},
+    {OP_CHECK, CHK_LASTUSER, 0, 0, 0, "/zzplan With: a skill."},
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, ""},
     {OP_MOVE, T_EMPTY, 0, 0, 500, ""},
     {OP_CHECK, CHK_PLANCLEARED, 0, 0, 0, ""},
     {OP_CHECK, CHK_PLANMODE, 0, 0, 0, ""},

@@ -3153,10 +3153,10 @@ static void drawaskbuttons(Gui *g, GuiSession *s, ViewMsg *m, b32 latest)
         b32 editing = !enter && planediting(g, s, t->req);
         b32 reading = !enter && planreading(g, s, t->req);
         // A message in the Prompt goes with the approval, sent first and
-        // read with it (#46), as Send's goes with Keep planning: unless
-        // it is a command or a skill, which stays in the box. Not while
+        // read with it (#46), as Send's goes with Keep planning, a skill
+        // too (#172), but not a command, which stays in the box. Not while
         // the Prompt's text is out in the editor (Ctrl+G), nor while a
-        // message with attachments is still on its way (keepreq). Only
+        // message sent with an answer is still on its way (keepreq). Only
         // where Send could send (drawprompt's can): else a plain
         // approval, which leaves the draft be rather than lose it.
         b32 cansend = s==g->sess && s->view && !s->readonly && !g->quitting &&
@@ -3172,8 +3172,8 @@ static void drawaskbuttons(Gui *g, GuiSession *s, ViewMsg *m, b32 latest)
                               ? Str("The plan file is empty, or too long to show: write "
                                     "the plan there, or keep planning") :
                       !enter && s->keepreq.len
-                              ? Str("Your message is still being sent, with its "
-                                    "attachments: the plan is answered once it is") :
+                              ? Str("Your message is still being sent: the plan is "
+                                    "answered once it is") :
                       !enter && drafted
                               ? Str("The Prompt is open in the editor: close it first, "
                                     "and what it saved goes with the approval") :
@@ -9427,9 +9427,9 @@ static i32 askwaits(View *v)
 }
 
 // What Send would make of the Prompt's draft (promptsend), for a plan
-// card's Approve with message: nothing; a message, text or attachments;
-// something else, a command or a skill, which never answers a plan; or
-// a wait, while images go or a skill is fetched (its attachments with
+// card's Approve with message: nothing; a message, text, attachments or
+// a skill; something else, a command, which never answers a plan; or a
+// wait, while images go or a skill is fetched (its attachments with
 // it, as they wait in the box: #163).
 static i32 draftkind(GuiSession *s)
 {
@@ -9440,8 +9440,6 @@ static i32 draftkind(GuiSession *s)
         return DRAFT_WAIT;
     } else if (s->att && s->att->state!=ATT_IDLE) {
         return DRAFT_WAIT;
-    } else if (parseskill(p, s->skills).skill.len && hostcap(s->host, "skills")) {
-        return DRAFT_OTHER;
     } else if ((s->att && s->att->len) || p.len) {
         return DRAFT_MSG;
     }
@@ -9449,17 +9447,22 @@ static i32 draftkind(GuiSession *s)
 }
 
 // Send the Prompt's draft, s's, the session open. With req, a plan's ask
-// waiting, a message sent (not a command or a skill) then answers it with
-// decision, a literal (planwith): Send keeps planning, "deny"; the card's
-// Approve with message approves, "allow" or "clear" (#46). With
-// attachments the answer follows the message's final send (attachnext).
-// Mirrored by draftkind.
+// waiting, a message sent (not a command) then answers it with decision,
+// a literal (planwith): Send keeps planning, "deny"; the card's Approve
+// with message approves, "allow" or "clear" (#46). One with attachments,
+// or a skill (#172), may yet be refused, so the answer waits until the
+// engine has taken it (keepreq). Mirrored by draftkind.
 static void promptsend(Gui *g, Arena a, GuiSession *s, Str req, Str decision)
 {
     Str   p  = trim(draftstr(s));
     Slash sl = parseslash(p);
     Slash sk = parseskill(p, s->skills);
     b32   sent = 0;
+    auto  hold = [&] {
+        s->keepreq = req.len ? clone(&g->perm, req) : Str{};
+        s->keepans = req.len ? decision : Str{};
+        s->keepid  = 0;
+    };
     if (sl.cmd) {
         runslash(g, a, s, sl, p);
     } else if (s->fetchid && (p.len || (s->att && s->att->len))) {
@@ -9472,6 +9475,7 @@ static void promptsend(Gui *g, Arena a, GuiSession *s, Str req, Str decision)
             mentionreconcile(g, a, s, p);
         }
         draftdone(&s->dclock);
+        hold();
         guiskillgo(g, s, sk.skill, sk.arg, p);
         draftput(g, s, "");
     } else if (s->att && s->att->len) {
@@ -9479,8 +9483,7 @@ static void promptsend(Gui *g, Arena a, GuiSession *s, Str req, Str decision)
         // the message sent and the box cannot disagree
         mentionreconcile(g, a, s, p);
         draftdone(&s->dclock);
-        s->keepreq = req.len ? clone(&g->perm, req) : Str{};
-        s->keepans = req.len ? decision : Str{};
+        hold();
         attachsend(g, s, p);
         draftput(g, s, "");
     } else if (p.len) {

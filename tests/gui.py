@@ -2484,6 +2484,10 @@ def main():
     elif args.mode == "plan":
         # The agent plans (fake_provider's sc_plan); a model to switch to
         # while the plan waits
+        # A skill of the workspace's, sent while the plan waits
+        host.mkdir(host.path("work", ".claude", "skills", "zzplan"))
+        host.write(host.path("work", ".claude", "skills", "zzplan", "SKILL.md"),
+                   "---\ndescription: A skill of the checklist's\n---\nPlan so.\n")
         model = f"fake:plan_gui:{nonce}"
         fake_provider.STATE.register(model)
         extra = f"\n[model fake:plan_gui_b:{nonce}]\ntemperature = 0.5\n"

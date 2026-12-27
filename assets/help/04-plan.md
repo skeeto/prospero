@@ -57,14 +57,14 @@ shows it:
   message, clear context**: the message is sent first, as Send would
   send it, and the agent reads it right after the approval (after the
   clean context's checkpoint, for the second), so a note on how to
-  carry out the plan goes with it in one step. A command such as
-  `/plan` in the box stays there, unsent.
+  carry out the plan goes with it in one step. A skill (`/name`) goes
+  with it too. A command such as `/plan` in the box stays there, unsent.
 - **Keep planning…** puts the keyboard in the prompt box, to write
   what to change in the plan. While a plan waits, anything you send
   from the box keeps planning: Plan mode stays on, and the agent reads
   your message as what to change, with all the box has: several lines,
-  attachments, `@` mentions, <kbd>Ctrl+G</kbd>. Commands such as
-  `/plan` work as usual.
+  attachments, `@` mentions, skills (`/name`), <kbd>Ctrl+G</kbd>.
+  Commands such as `/plan` work as usual.
 - **Edit plan** opens the plan file in your editor, to revise it by
   hand first. Approve plan waits until the editor is closed, and the
   agent is told you revised the plan. An editor that runs in a

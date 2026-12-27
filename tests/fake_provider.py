@@ -2735,6 +2735,13 @@ def last_call(req):
     return None, {}
 
 
+def skill_args(text):
+    """What the user typed after /NAME, if text is a skill invoked, else
+    None."""
+    head, sep, args = text.partition("\n</skill>\n\n")
+    return args if sep and head.startswith("<skill name=") else None
+
+
 def sc_plan(model, n, req):
     msgs = req.get("messages", [])
     last = str(msgs[-1].get("content", "")) if msgs else ""
@@ -2756,6 +2763,8 @@ def sc_plan(model, n, req):
         # The note in the answer, or the message the Prompt sent with it,
         # read after it (the GUI's Keep planning)
         note = kept or last.split("The user's note: ", 1)[-1].split("\n", 1)[0]
+        if skill_args(kept) is not None:
+            note = "as a skill: " + skill_args(kept)
         yield from tool(model, n, "write", {"path": plan_path(req),
                                             "content": f"# Plan v2\n\n- {note}\n"})
     elif "There is no plan to approve yet" in last or "too long to put to the user" in last:
@@ -2783,13 +2792,14 @@ sc_plan_new = sc_plan_keep = sc_plan_reopen = sc_plan_mode = sc_plan_enter = sc_
 def sc_plan_note(model, n, req):
     # The GUI's Approve with message (#46): a message "With: ..." read
     # after the approval, or after a cleared context's checkpoint, is
-    # what to write; otherwise as sc_plan
+    # what to write, a skill's arguments too; otherwise as sc_plan
     msgs = req.get("messages", [])
     tail = []
     for m in reversed(msgs):
         if m.get("role") != "user":
             break
-        tail.append(str(m.get("content", "")))
+        c = str(m.get("content", ""))
+        tail.append(skill_args(c) or c)
     said = [c for c in tail if c.startswith("With: ")]
     name, args = last_call(req)
     last = str(msgs[-1].get("content", "")) if msgs else ""
@@ -2824,7 +2834,7 @@ def sc_plan_midturn(model, n, req):
         yield from answer(model, "Done.")
 sc_plan_model = sc_plan_model_b = sc_plan_revised = sc_plan
 # The plan GUI checklist approves with a message (Approve with message)
-sc_plan_gui = sc_plan_gui_b = sc_plan_note
+sc_plan_gui = sc_plan_gui_b = sc_plan_skill = sc_plan_note
 sc_plan_long = sc_plan_clear = sc_plan_clear_skill = sc_plan
 
 
