@@ -860,7 +860,7 @@ static void test_events(Test *t)
                "\"term\",\"term.host\",\"pdf\",\"fs\",\"pause\",\"skill.fetch\",\"term.edit\",\"term.run\",\"term.marks\","
                "\"grants\",\"effort\",\"plan.clear\",\"command\",\"new.group\",\"plugins\","
                "\"plugin.notify\",\"plugin.compact\",\"grants.sandbox\",\"debug\","
-               "\"task.network\"]}");
+               "\"task.network\",\"close.keep\"]}");
         b.len = 0;
         w = {&b};
         putobject(&w);

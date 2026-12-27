@@ -1225,6 +1225,8 @@ struct Session {
                              // here: no jobs, nor turns for them
     b32          alone;      // but that it was woken since (beginturn), and
                              // has both, until it is closed again
+    b32          listedbusy; // frontends list it at work, or with jobs,
+                             // and are told once it isn't (listagain)
     b32          stopped;    // the user stopped it, and has started no
                              // turn since: one that starts by itself takes
                              // up nothing that was left (endturn, todonudge)
@@ -11777,6 +11779,7 @@ static void jobend(Session *s, Arena scratch, Job *j)
         ssend(s, &w);
     }
     listagain(s, scratch);
+    s->listedbusy &= resume || busy(s) || jobsrunning(s);
     if (!tell) {
         // A subagent waiting for its jobs still reports once none runs:
         // its last one killed, or all stopped as its session closed
@@ -26414,18 +26417,27 @@ static void relisted(Engine *e, Arena scratch)
     emit(e, evend(&w));
 }
 
-// The same where a turn begins or ends, or a job ends, in a session that
-// none has open, or none that could answer it, as a host's last client
-// left it: they show it as they had it listed.
+// Whether none has the session open, or none that could answer it, as a
+// host's last client left it: they show it as they had it listed.
+static b32 listedonly(Session *s)
+{
+    return s->closed || (s->e->stays && !attending(s));
+}
+
+// The same where a turn begins or ends, or a job ends, in such a session.
+// One that was such while at work is listed so since: that it no longer
+// is, once no turn follows and no job runs, is told too, whoever has
+// opened it meanwhile (listedbusy).
 static void listagain(Session *s, Arena scratch)
 {
-    if (s->closed || (s->e->stays && !attending(s))) {
+    if (s->listedbusy || listedonly(s)) {
         relisted(s->e, scratch);
     }
 }
 
 static void beginturn(Session *s, Arena scratch, Str via)
 {
+    s->listedbusy |= listedonly(s);
     listagain(s, scratch);
     if (s->closed) {
         s->alone |= s->e->stays && (via=="plugin" || via=="message" || via=="task");
@@ -26614,6 +26626,7 @@ static void endturn(Session *s, Arena scratch, Str why, Str err)
     }
     setstate(s, S_IDLE);
     listagain(s, scratch);
+    s->listedbusy &= resume || next || jobsrunning(s);
 
     // Steering that came too late becomes the next prompt. Not after a
     // Stop, which starts nothing: they wait for the next turn's end
@@ -30791,16 +30804,29 @@ static Session *revive(Engine *e, Arena scratch, Str sid, Str model,
     return s;
 }
 
-// Asks that nobody can answer any more, as a frontend let go of a
-// session or an ancestor of it: denied by policy.
+static b32  listedonly(Session *);
+static void relisted(Engine *, Arena);
+
+// A frontend let go of a session, or no longer attends it: asks there and
+// under it that nobody can answer any more are denied by policy, and
+// frontends show those at work as they are listed from now on, for which
+// they are told to.
 static void unattend(Engine *e, Arena scratch)
 {
+    b32 news = 0;
     for (Session *t = e->sessions; t; t = t->next) {
+        if (!t->listedbusy && listedonly(t) && (busy(t) || jobsrunning(t))) {
+            t->listedbusy = 1;
+            news = 1;
+        }
         if (t->state==S_ASK && !attending(t)) {
             Arena a = scratch;
             resolve(t, a, 0, DENY_POLICY, "the session is no longer attended");
             nexttool(t, a);
         }
+    }
+    if (news) {
+        relisted(e, scratch);
     }
 }
 

@@ -4951,15 +4951,34 @@ static void guiselect(Gui *g, GuiSession *s)
 }
 
 // No more records of a session: its host may close it, unless another
-// of its clients has it open.
+// of its clients has it open. A subagent under it that this window goes
+// on showing, if given, stays open (keep).
 static void imgdrop(Gui *, GuiSession *);
 
-static void guiclose(Gui *g, GuiSession *s)
+static void guiclose(Gui *g, GuiSession *s, GuiSession *keep = 0)
 {
     imgdrop(g, s);
     Arena a = newarena(g->cmdr);
-    Buf   b(&a, 128);
+    Buf   b(&a, 256);
     EvOut w = cmdopen(g, &b, CMD_CLOSE, s);
+    if (keep) {
+        putstrkey(&w.json, "keep", keep->sid);
+    }
+    cmdsend(g, &w, a);
+}
+
+// A session that its host let go of with the one above it (kidsclose):
+// this window's link to the host (remote.cpp) is not to have it open again
+// should the host start over.
+static void guiunopen(Gui *g, GuiSession *s)
+{
+    Arena a = newarena(g->cmdr);
+    Buf   b(&a, 128);
+    EvOut w = cmdbegin(&b, CMD_CLOSE, 0);
+    putstrkey(&w.json, "sid", s->sid);
+    putintkey(&w.json, "here", 1);
+    g->cmdhost  = s->host;
+    g->cmdquiet = 1;
     cmdsend(g, &w, a);
 }
 
@@ -6901,7 +6920,7 @@ static void loadcfg(Gui *g, Arena scratch, Str line)
 }
 
 static void guiopen(Gui *, GuiSession *);
-static void guiclose(Gui *, GuiSession *);
+static void guiclose(Gui *, GuiSession *, GuiSession *keep);
 
 static void addgroup(Gui *, Str);
 static void guigroup(Gui *, GuiSession *, Str);
@@ -6916,7 +6935,7 @@ static void movesess(Gui *g, GuiSession *s, GuiHost *to)
         return;
     }
     if (s->view && s->host->up) {
-        guiclose(g, s);  // read-only here: no more of it
+        guiclose(g, s, 0);  // read-only here: no more of it
     }
     s->host     = to;
     s->readonly = 0;
@@ -10892,11 +10911,12 @@ static b32 guiapply(Gui *g, GuiHost *h, Arena a, EvRec *r, Str line)
     if (!s || !s->view) {
         // A view begins with its session's first record: one made here,
         // or a subagent, unless its parent isn't open here. Any record
-        // will do for a listed subagent of a session viewed here, as its
-        // host would send it, should its beginning have been lost (it
-        // resyncs). Other records, as of a command on a session not open
-        // here, or of one that a message woke, are not shown: an open
-        // makes its view before it asks for any.
+        // will do for a listed subagent of a session viewed here, as the
+        // engine here would send it, should its beginning have been lost
+        // (it resyncs; a host's client would miss that, as its views may
+        // skip numbers). Other records, as of a command on a session not
+        // open here, or of one that a message woke, are not shown: an
+        // open makes its view before it asks for any.
         if (s && s->gone) {
             return 0;  // deleted: a straggler, its view let go (#124)
         }
@@ -10904,7 +10924,7 @@ static b32 guiapply(Gui *g, GuiHost *h, Arena a, EvRec *r, Str line)
         Str         parent = first ? jsonstr(jsonget(r->root, "parent")) :
                              s     ? s->parent : Str{};
         GuiSession *p      = parent.len ? findsess(g, h, parent) : 0;
-        if (p ? !p->view || !r->seq : !first) {
+        if (p ? !p->view || !r->seq || (!first && h->kind!=GH_ENGINE) : !first) {
             if (s && !parent.len && h->kind==GH_ENGINE) {
                 toastunseen(g, s, r);
             }

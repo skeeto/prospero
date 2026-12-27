@@ -297,6 +297,7 @@ struct EndNote {
 struct HostSess {
     Str       sid;
     Str       parent;   // a subagent's parent session
+    b32       root;     // its log names none here
     b32       busy;     // its live state is other than idle
     b32       waits;    // something waits in its queue, as a Stop leaves it
     // For a desktop notification of a session that stopped by itself
@@ -332,6 +333,7 @@ struct HostCmd {
     i64         cid;     // the client's own id
     i64         from;    // open
     b32         attended;
+    b32         closed;  // an open: its client has closed it since
     u8          sid[64];
     iz          sidlen;
 };
@@ -438,18 +440,53 @@ static HostSub *hostsub(HostClient *c, Str sid, i64 from, b32 attended)
     return s;
 }
 
-static void hostunsub(Host *, HostClient *, Arena scratch, Str sid);
+static void hostunsub(Host *, HostClient *, Arena scratch, Str sid, Str keep = {});
+
+static HostCmd *hostcmdat(Host *h, i32 i)
+{
+    return &h->cmds[(h->cmdhead + i) % HOST_CMDS];
+}
+
+// The i-th command under way if it is an open of the client's, which makes
+// a subscription once it is answered (hostreplied), else null.
+static HostCmd *hostopening(Host *h, HostClient *c, i32 i)
+{
+    HostCmd *q = hostcmdat(h, i);
+    return q->client==c && q->cmd==CMD_OPEN && !q->closed ? q : 0;
+}
+
+// What a client has of a session: nothing, or 1 if it has it open, 2 if
+// attended, by its last open of it, which may be under way.
+static i32 hosthas(Host *h, HostClient *c, Str sid)
+{
+    HostSub *s = findsub(c, sid);
+    i32      r = !s ? 0 : s->attended ? 2 : 1;
+    for (i32 i = 0; i < h->cmdlen; i++) {
+        HostCmd *q = hostopening(h, c, i);
+        if (q && Str{q->sid, q->sidlen}==sid) {
+            r = q->attended ? 2 : 1;
+        }
+    }
+    return r;
+}
 
 // Whether any client attends the session, leaving out but, if given.
 static b32 hostattended(Host *h, Str sid, HostClient *but = 0)
 {
     for (HostClient *c = h->clients; c; c = c->next) {
-        HostSub *s = c==but ? 0 : findsub(c, sid);
-        if (s && s->attended) {
+        if (c!=but && hosthas(h, c, sid)==2) {
             return 1;
         }
     }
     return 0;
+}
+
+// A session's first record, from its log: null if there is none.
+static Json *hosthead(Host *h, Arena *a, Str sid)
+{
+    Str dir  = join(a, join(a, h->statedir, "sessions"), sid);
+    Cut line = loghead(h->os, a, join(a, dir, "events.jsonl"));
+    return evparse(a, line.ok ? line.head : Str{}).root;
 }
 
 // A session's parent, as records passing through told, else as its
@@ -458,32 +495,48 @@ static b32 hostattended(Host *h, Str sid, HostClient *but = 0)
 // not here: a session here of the same sid is no kin of it.
 static Str hostparent(Host *h, Arena scratch, Str sid)
 {
-    HostSess *ss = upsert(&h->sess, sid, (Arena *)0);
-    if (ss && ss->parent.len) {
-        return ss->parent;
+    HostSess *ss = hostsess(h, sid);
+    if (!ss->parent.len && !ss->root) {
+        Json *root = hosthead(h, &scratch, sid);
+        Str   p    = jsonstr(jsonget(root, "parent"));
+        if (!validsid(p) || jsonflag(jsonget(root, "remote"), 0)) {
+            ss->root = root->type == JSON_OBJECT;  // read, not once more
+        } else {
+            ss->parent = clone(&h->perm, p);
+        }
     }
-    Str   dir  = join(&scratch, join(&scratch, h->statedir, "sessions"), sid);
-    Cut   line = loghead(h->os, &scratch, join(&scratch, dir, "events.jsonl"));
-    Json *root = evparse(&scratch, line.head).root;
-    Str   p    = jsonflag(jsonget(root, "remote"), 0) ? Str{} : jsonstr(jsonget(root, "parent"));
-    if (line.ok && validsid(p)) {
-        hostsess(h, sid)->parent = clone(&h->perm, p);
-        return hostsess(h, sid)->parent;
-    }
-    return {};
+    return ss->parent;
 }
 
-// Whether a client other than c has the session, or one under it, open.
+// Whether at is the session sid, or a subagent under it.
+static b32 hostunder(Host *h, Arena scratch, Str at, Str sid)
+{
+    for (i32 n = 0; at.len && n<=TASK_DEPTH+8; n++) {
+        if (at == sid) {
+            return 1;
+        }
+        at = hostparent(h, scratch, at);
+    }
+    return 0;
+}
+
+// Whether a client other than c has the session, or one under it, open, or
+// is opening it.
 static b32 hostopenelse(Host *h, HostClient *c, Arena scratch, Str sid)
 {
     for (HostClient *o = h->clients; o; o = o->next) {
-        for (HostSub *s = o==c || o->gone ? 0 : o->subs; s; s = s->next) {
-            Str at = s->sid;
-            for (i32 n = 0; at.len && n<=TASK_DEPTH+8; n++) {
-                if (at == sid) {
-                    return 1;
-                }
-                at = hostparent(h, scratch, at);
+        if (o==c || o->gone) {
+            continue;
+        }
+        for (HostSub *s = o->subs; s; s = s->next) {
+            if (hostunder(h, scratch, s->sid, sid)) {
+                return 1;
+            }
+        }
+        for (i32 i = 0; i < h->cmdlen; i++) {
+            HostCmd *q = hostopening(h, o, i);
+            if (q && hostunder(h, scratch, Str{q->sid, q->sidlen}, sid)) {
+                return 1;
             }
         }
     }
@@ -493,7 +546,7 @@ static b32 hostopenelse(Host *h, HostClient *c, Arena scratch, Str sid)
 static b32 hostopened(Host *h, Str sid)
 {
     for (HostClient *c = h->clients; c; c = c->next) {
-        if (findsub(c, sid)) {
+        if (hosthas(h, c, sid)) {
             return 1;
         }
     }
@@ -502,11 +555,6 @@ static b32 hostopened(Host *h, Str sid)
 
 
 // Commands to the engine
-
-static HostCmd *hostcmdat(Host *h, i32 i)
-{
-    return &h->cmds[(h->cmdhead + i) % HOST_CMDS];
-}
 
 static void hostreply(Host *, HostClient *, Arena, i64, b32, Str, Str);
 
@@ -761,7 +809,12 @@ static void hostdrop(Host *h, HostClient *c, Arena scratch)
     for (i32 i = 0; i < h->cmdlen; i++) {
         HostCmd *q = hostcmdat(h, i);
         if (q->client == c) {
+            Str sid = {q->sid, q->sidlen};
+            b32 att = hostopening(h, c, i) && q->attended;
             q->client = 0;  // its reply goes nowhere
+            if (att && !hostattended(h, sid)) {
+                hostpoke(h, scratch, sid, 0);
+            }
         }
     }
     for (i32 i = 0; i < h->latelen; i++) {
@@ -795,29 +848,39 @@ static void hostreap(Host *h)
     }
 }
 
-// Remove a client's subscription, and those to the subagents under it.
-static void hostunsub(Host *h, HostClient *c, Arena scratch, Str sid)
+// Remove a client's subscription, and those to the subagents under it,
+// which are attended no longer if only this client had them open so, but
+// keep, if given.
+static void hostunsub(Host *h, HostClient *c, Arena scratch, Str sid, Str keep)
 {
-    for (HostSub **p = &c->subs; *p; p = &(*p)->next) {
+    for (HostSub **p = &c->subs; *p;) {
         HostSub *s = *p;
-        if (s->sid == sid) {
-            *p       = s->next;
-            s->next  = c->spare;
-            c->spare = s;
-            break;
+        if ((keep.len && s->sid==keep) || !hostunder(h, scratch, s->sid, sid)) {
+            p = &s->next;
+            continue;
+        }
+        *p       = s->next;
+        s->next  = c->spare;
+        c->spare = s;
+        if (s->attended && !(s->sid==sid) && !hostattended(h, s->sid)) {
+            hostpoke(h, scratch, s->sid, 0);
         }
     }
-    for (b32 again = 1; again;) {
-        again = 0;
-        for (HostSub *s = c->subs; s; s = s->next) {
-            HostSess *ss = upsert(&h->sess, s->sid, (Arena *)0);
-            if (ss && ss->parent==sid) {
-                Arena a   = scratch;
-                Str   kid = clone(&a, s->sid);  // its memory is reused
-                hostunsub(h, c, a, kid);
-                again = 1;
-                break;
-            }
+}
+
+// Likewise for a client's opens under way, which then make no subscription:
+// it closed them before they were answered.
+static void hostunopen(Host *h, HostClient *c, Arena scratch, Str sid, Str keep)
+{
+    for (i32 i = 0; i < h->cmdlen; i++) {
+        HostCmd *q = hostopening(h, c, i);
+        Str      k = q ? Str{q->sid, q->sidlen} : Str{};
+        if (!q || (keep.len && k==keep) || !hostunder(h, scratch, k, sid)) {
+            continue;
+        }
+        q->closed = 1;
+        if (q->attended && !(k==sid) && !hostattended(h, k)) {
+            hostpoke(h, scratch, k, 0);
         }
     }
 }
@@ -1163,17 +1226,18 @@ static void hostcommand(Host *h, HostClient *c, Arena scratch, Str line)
         }
         break;
     case CMD_CLOSE: {
-        HostSub *s = findsub(c, sid);
-        if (!s) {
+        i32 has = hosthas(h, c, sid);
+        if (!has) {
             hostreply(h, c, scratch, cid, 0, "no such open session", sid);
             return;
         }
-        b32 att = s->attended;
-        hostunsub(h, c, scratch, sid);
+        Str keep = jsonstr(jsonget(j, "keep"));
+        hostunsub(h, c, scratch, sid, keep);
+        hostunopen(h, c, scratch, sid, keep);
         if (hostopened(h, sid)) {
             // Others have it open: it stays so
             hostreply(h, c, scratch, cid, 1, {}, sid);
-            if (att && !hostattended(h, sid)) {
+            if (has==2 && !hostattended(h, sid)) {
                 hostpoke(h, scratch, sid, 0);
             }
             return;
@@ -1308,15 +1372,19 @@ static void hostreplied(Host *h, Arena scratch, EvRec *r, Str line)
         }
         HostClient *c = q.client;
         if (!c) {
+            if (ok && q.cmd==CMD_NEW && q.attended && validsid(r->sid)) {
+                hostpoke(h, scratch, r->sid, 0);  // it left meanwhile
+            }
             return;
         }
-        if (ok && q.cmd==CMD_OPEN) {
+        if (ok && q.cmd==CMD_OPEN && !q.closed) {
             hostsub(c, sid, q.from, q.attended);
         } else if (ok && q.cmd==CMD_NEW && validsid(r->sid)) {
             hostsub(c, r->sid, 0, q.attended);
         }
         if (q.cmd==CMD_DELETE || q.cmd==CMD_TRASH || q.cmd==CMD_TRASHEMPTY) {
-            // Gone, also those deleted before a failure, or in the Trash
+            // Gone, also those deleted before a failure, or in the Trash. An
+            // open still under way came after: it is of one put back
             Str key = q.cmd==CMD_TRASH ? Str("trashed") : Str("deleted");
             for (Json *k = jsonget(r->root, key)->child; k; k = k->next) {
                 for (HostClient *o = h->clients; o; o = o->next) {

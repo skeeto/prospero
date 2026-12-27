@@ -830,7 +830,15 @@ static void remotecommand(Remote *r, Arena scratch, Str line)
     i64     id  = jsonint(jsonget(j, "id"), 0);
     i32     cmd = cmdfind(jsonstr(jsonget(j, "cmd")));
     Str     sid = jsonstr(jsonget(j, "sid"));
-    if (r->state==RS_FAILED || r->state==RS_CLOSED) {
+    if (d.ok && cmd==CMD_CLOSE && jsonflag(jsonget(j, "here"), 0)) {
+        // Its host let go of it with the session above it (hostunsub):
+        // only not to be opened again on another
+        RemoteSess *s = remotesess(r, sid, 0);
+        if (s) {
+            s->open = 0;
+        }
+        return;
+    } else if (r->state==RS_FAILED || r->state==RS_CLOSED) {
         remotereply(r, scratch, id, r->why.len ? r->why : Str("the remote is closed"));
         return;
     }

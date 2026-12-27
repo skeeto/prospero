@@ -142,10 +142,10 @@ its sessions are copied to `STATE/sessions`, their first record without
 `remote`, so that they list as subagents of the parent here, and a
 `relist` record tells clients to list them (as one does when a turn
 begins or ends, or a job ends, in a session that no client has open, or
-that its last client left). An engine's `t-` containers left by a crash
-are removed when the runtime is found next (their sessions kept too), as
-is any container of its owner named `prospero-t-`.
-`[container] subagents = no` turns it off.
+that its last client left, and as that one leaves it at work). An
+engine's `t-` containers left by a crash are removed when the runtime is
+found next (their sessions kept too), as is any container of its owner
+named `prospero-t-`. `[container] subagents = no` turns it off.
 
 A remote machine needs an engine built for its platform, which
 `prospero deploy` uploads with scp to `~/.prospero` there, as

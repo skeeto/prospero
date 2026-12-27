@@ -860,6 +860,416 @@ def wake_unattended(t):
 
 
 @scenario
+def wake_opened(t):
+    """A session at work that none had open as its turn began, but one
+    client since: another, which was told to list it then, is told again as
+    that turn ends, else it would show it at work for good."""
+    a = Client(t)
+    sa = a.attach()
+    a.call("hello")
+    sid = a.call("new", cwd=t.work, model=t.model("stop_queue"), attended=1)["sid"]
+    b = Client(t)
+    sb = b.attach(reconnect=True)
+    b.call("hello")
+    sa.disconnect()
+    by = b.call("new", cwd=t.work, model=t.model("msg_send"), attended=1,
+                prompt=f"send to: {sid}")["sid"]
+    sb.wait(lambda r: r.get("ev") == "relist", what="its turn's beginning")
+    sb.wait(lambda r: r.get("ev") == "turn.end" and r.get("sid") == by, what="its sender's end")
+    sa = a.attach(reconnect=True)
+    t.check(a.call("open", sid=sid, attended=1).get("ok") == 1, "opened again")
+    n = len(sb.records)
+    t.check(a.call("cancel", sid=sid).get("ok") == 1, "stopped")
+    sa.wait(lambda r: r.get("ev") == "turn.end" and r.get("sid") == sid, what="its turn's end")
+    deadline = time.monotonic() + 5
+    while not any(r.get("ev") == "relist" for r in sb.records[n:]):
+        t.check(time.monotonic() < deadline, "never told")
+        time.sleep(0.1)
+    for s in (sa, sb):
+        s.disconnect()
+
+
+ATWORK = "discover", "waiting", "streaming", "tool"
+
+
+class Lister:
+    """A client that lists the sessions whenever it is told to, as the
+    window does, for what it shows of those it doesn't have open."""
+
+    def __init__(self, c):
+        self.c = c
+        self.over = False
+        threading.Thread(target=self.run, daemon=True).start()
+
+    def run(self):
+        at = 0
+        while not self.over:
+            new = self.c.stream.records[at:]
+            at += len(new)
+            if any(r.get("ev") == "relist" for r in new):
+                self.c.send("list")
+            time.sleep(0.01)
+
+    def shows(self, sid):
+        """A session's state, and how many jobs it runs."""
+        for r in reversed(self.c.stream.records):
+            if r.get("ev") == "sessions":
+                return [(e["state"], e.get("jobs", 0)) for e in r["list"] if e["sid"] == sid]
+
+    def comes(self, t, sid, what, *states, jobs=0):
+        """Wait until it shows a session so, and goes on doing so (jobs
+        None: with any)."""
+        deadline = time.monotonic() + 5
+        since = None
+        while not since or time.monotonic() < since + 0.7:
+            t.check(time.monotonic() < deadline, f"{what}: shown as {self.shows(sid)}")
+            time.sleep(0.05)
+            now = self.shows(sid)
+            ok = now and now[0][0] in states and jobs in (None, now[0][1])
+            since = (since or time.monotonic()) if ok else None
+
+
+def sc_wake_chain(model, n, req):
+    """Two answers that take a while, then others at once."""
+    if n < 2:
+        yield S.head()
+        for i in range(15):
+            yield S.data(chunk(model, {"content": f"slow{i} "}))
+            yield S.sleep(0.1)
+        yield from finish(model)
+    else:
+        yield from fake_provider.answer(model, f"Answer number {n}.")
+
+
+def sc_wake_job(model, n, req):
+    """A command in the background, at work until the test says so, then
+    an answer that takes a while once told of its end."""
+    if n == 0:
+        yield from fake_provider.tool(model, n, "shell", {
+            "command": "while [ ! -e go.flag ]; do sleep 0.1; done",
+            "background": True, "description": "Wait"})
+    elif n == 1:
+        yield from fake_provider.answer(model, "It waits.")
+    else:
+        yield from sc_wake_chain(model, 0, req)
+
+
+def sc_wake_busy(model, n, req):
+    """A command in the background and one that it waits for, both at work
+    until the test says so."""
+    if n < 2:
+        yield from fake_provider.tool(model, n, "shell", {
+            "command": f"while [ ! -e {['go', 'on'][n]}.flag ]; do sleep 0.1; done",
+            "background": n == 0, "description": "Wait"})
+    else:
+        yield from fake_provider.answer(model, "Both are done.")
+
+
+fake_provider.SCENARIOS["wake_chain"] = sc_wake_chain
+fake_provider.SCENARIOS["wake_job"] = sc_wake_job
+fake_provider.SCENARIOS["wake_busy"] = sc_wake_busy
+
+
+def woken(t, script):
+    """A session of one client's that has left, which a message from
+    another client's wakes: the first, the other as a Lister, and it."""
+    a = Client(t)
+    sa = a.attach()
+    a.call("hello")
+    sid = a.call("new", cwd=t.work, model=t.model(script), attended=1)["sid"]
+    b = Client(t)
+    b.attach(reconnect=True)
+    b.call("hello")
+    sa.disconnect()
+    shown = Lister(b)
+    b.call("new", cwd=t.work, model=t.model("msg_send"), attended=1, prompt=f"send to: {sid}")
+    return a, shown, sid
+
+
+@scenario
+def wake_chain(t):
+    """As wake_opened, but the one that opened it has a prompt wait, so
+    that another turn follows at once: the other client, told as the first
+    ends, finds it at work, and is told as the next one ends too."""
+    a, shown, sid = woken(t, "wake_chain")
+    shown.comes(t, sid, "as it woke", *ATWORK)
+    sa = a.attach(reconnect=True)
+    t.check(a.call("open", sid=sid, attended=1).get("ok") == 1, "opened again")
+    t.check(a.call("prompt", sid=sid, text="and then this").get("ok") == 1, "queued")
+    sa.wait(lambda r: r.get("ev") == "turn.end" and r.get("sid") == sid and r.get("resume"),
+            what="its first turn's end")
+    sa.wait(lambda r: r.get("ev") == "turn.end" and r.get("sid") == sid and r.get("turn") == 2,
+            what="its second turn's end")
+    shown.comes(t, sid, "at rest", "idle")
+    shown.over = True
+    for s in (sa, shown.c.stream):
+        s.disconnect()
+
+
+@scenario
+def wake_job(t):
+    """A session that none had open as it was woken has a command in the
+    background, and a client opens it: another, which lists the command,
+    is told as that ends, and as the turn does that its end begins."""
+    a, shown, sid = woken(t, "wake_job")
+    shown.comes(t, sid, "with its job", "idle", jobs=1)
+    sa = a.attach(reconnect=True)
+    t.check(a.call("open", sid=sid, attended=1).get("ok") == 1, "opened again")
+    with open(os.path.join(t.work, "go.flag"), "w"):
+        pass
+    sa.wait(lambda r: r.get("ev") == "turn.end" and r.get("sid") == sid and r.get("turn") == 2,
+            what="the end of the turn that the command's end begins")
+    shown.comes(t, sid, "at rest", "idle")
+    shown.over = True
+    for s in (sa, shown.c.stream):
+        s.disconnect()
+
+
+@scenario
+def wake_busy(t):
+    """The same, but the command ends while the turn that began it is
+    still at work: the other client is told then, and as the turn ends."""
+    a, shown, sid = woken(t, "wake_busy")
+    shown.comes(t, sid, "as it woke", *ATWORK, jobs=None)
+    sa = a.attach(reconnect=True)
+    t.check(a.call("open", sid=sid, attended=1).get("ok") == 1, "opened again")
+    sa.wait(lambda r: r.get("ev") == "tool.start" and r.get("sid") == sid and
+            "on.flag" in json.dumps(r), what="the command it waits for")
+    with open(os.path.join(t.work, "go.flag"), "w"):
+        pass
+    shown.comes(t, sid, "at work", "tool")
+    with open(os.path.join(t.work, "on.flag"), "w"):
+        pass
+    sa.wait(lambda r: r.get("ev") == "turn.end" and r.get("sid") == sid, what="its turn's end")
+    shown.comes(t, sid, "at rest", "idle")
+    shown.over = True
+    for s in (sa, shown.c.stream):
+        s.disconnect()
+
+
+@scenario
+def left_busy(t):
+    """A session that its only client leaves while it is at work: another,
+    which listed it at rest, is told to list it then, and as its command
+    in the background ends, and its turn."""
+    a = Client(t)
+    sa = a.attach()
+    a.call("hello")
+    sid = a.call("new", cwd=t.work, model=t.model("wake_busy"), attended=1)["sid"]
+    b = Client(t)
+    b.attach(reconnect=True)
+    b.call("hello")
+    shown = Lister(b)
+    b.call("list")
+    shown.comes(t, sid, "before", "idle")
+    t.check(a.call("prompt", sid=sid, text="go").get("ok") == 1, "prompted")
+    sa.wait(lambda r: r.get("ev") == "tool.start" and r.get("sid") == sid and
+            "on.flag" in json.dumps(r), what="the command it waits for")
+    sa.disconnect()
+    shown.comes(t, sid, "left", "tool", jobs=1)
+    with open(os.path.join(t.work, "go.flag"), "w"):
+        pass
+    shown.comes(t, sid, "without its job", "tool")
+    with open(os.path.join(t.work, "on.flag"), "w"):
+        pass
+    shown.comes(t, sid, "at rest", "idle")
+    shown.over = True
+    b.stream.disconnect()
+
+
+@scenario
+def left_job(t):
+    """As wake_job, if a client had it open as the command began, and left
+    meanwhile."""
+    a = Client(t)
+    sa = a.attach()
+    a.call("hello")
+    sid = a.call("new", cwd=t.work, model=t.model("wake_job"), prompt="go", attended=1)["sid"]
+    sa.wait(lambda r: r.get("ev") == "turn.end" and r.get("sid") == sid, what="its turn's end")
+    b = Client(t)
+    b.attach(reconnect=True)
+    b.call("hello")
+    shown = Lister(b)
+    b.call("list")
+    shown.comes(t, sid, "with its job", "idle", jobs=1)
+    sa.disconnect()
+    time.sleep(0.5)
+    sa = a.attach(reconnect=True)
+    t.check(a.call("open", sid=sid, attended=1).get("ok") == 1, "opened again")
+    with open(os.path.join(t.work, "go.flag"), "w"):
+        pass
+    sa.wait(lambda r: r.get("ev") == "turn.end" and r.get("sid") == sid and r.get("turn") == 2,
+            what="the end of the turn that the command's end begins")
+    shown.comes(t, sid, "at rest", "idle")
+    shown.over = True
+    for s in (sa, b.stream):
+        s.disconnect()
+
+
+def kidof(t, a, sid):
+    """A session's subagent, moved to the background, its turn over."""
+    s = a.stream
+    kid = s.wait(lambda r: r.get("ev") == "session" and r.get("parent") == sid,
+                 what="its subagent")["sid"]
+    s.wait(lambda r: r.get("ev") == "tool.start" and r.get("sid") == kid, what="it works")
+    t.check(a.call("background", sid=sid).get("ok") == 1, "in the background")
+    s.wait(lambda r: r.get("ev") == "turn.end" and r.get("sid") == sid, what="its turn's end")
+    return kid
+
+
+@scenario
+def kid_reopened(t):
+    """A client closes a session whose subagent works, and so hears no
+    more of that one, which it lists at work. Once it has the session open
+    again, it is told as the subagent is done."""
+    a = Client(t)
+    sa = a.attach()
+    a.call("hello")
+    sid = a.call("new", cwd=t.work, model=t.model("bg_task"), prompt="go", attended=1)["sid"]
+    kid = kidof(t, a, sid)
+    shown = Lister(a)
+    t.check(a.call("close", sid=sid).get("ok") == 1, "closed")
+    a.call("list")
+    shown.comes(t, kid, "its subagent", "tool")
+    t.check(a.call("open", sid=sid, attended=1).get("ok") == 1, "opened again")
+    n = len(sa.records)
+    with open(os.path.join(t.work, "go.flag"), "w"):
+        pass
+    sa.wait(lambda r: r.get("ev") == "turn.end" and r.get("sid") == sid and r.get("turn") == 2,
+            what="the end of the turn that its report begins")
+    t.check(not any(r.get("sid") == kid for r in sa.records[n:]), "it hears of the subagent")
+    shown.comes(t, kid, "its subagent, done", "idle", "closed")
+    shown.over = True
+    sa.disconnect()
+
+
+@scenario
+def kid_unattended(t):
+    """A client that has a subagent open for itself closes its parent, and
+    so hears no more of either: what the subagent asks is denied then, as
+    nobody could answer."""
+    t.write_config(t.args.url, "[guard]\ntemp = ask\n")
+    a = Client(t)
+    sa = a.attach()
+    a.call("hello")
+    sid = a.call("new", cwd=t.work, model=t.model("bg_task_park"), prompt="go",
+                 attended=1)["sid"]
+    kid = kidof(t, a, sid)
+    t.check(a.call("open", sid=kid, attended=1).get("ok") == 1, "the subagent opened")
+    with open(os.path.join(t.work, "go.flag"), "w"):
+        pass
+    sa.wait(lambda r: r.get("ev") == "ask" and r.get("sid") == kid, what="what it asks")
+    t.check(a.call("close", sid=sid).get("ok") == 1, "closed")
+    deadline = time.monotonic() + 5
+    said = []
+    while not said:
+        t.check(time.monotonic() < deadline, "it waits for an answer")
+        time.sleep(0.1)
+        said = [r for r in map(json.loads, t.log(kid)) if r.get("ev") == "answer"]
+    t.check(said[0].get("decision") == "deny", f"answered {said}")
+    sa.disconnect()
+
+
+def kiddone(t):
+    """A client and, at its host, a session it has open, with a subagent
+    that is done, which asks to write a file, a second after it is
+    prompted with "again"."""
+    t.write_config(t.args.url, "[guard]\ntemp = ask\nask_timeout = 60\n")
+    a = Client(t)
+    sa = a.attach()
+    a.call("hello")
+    sid = a.call("new", cwd=t.work, model=t.model("bg_task_park"), prompt="go",
+                 attended=1)["sid"]
+    kid = kidof(t, a, sid)
+    with open(os.path.join(t.work, "go.flag"), "w"):
+        pass
+    ask = sa.wait(lambda r: r.get("ev") == "ask" and r.get("sid") == kid, what="what it asks")
+    t.check(a.call("answer", sid=kid, req=ask["req"], decision="allow").get("ok") == 1, "allowed")
+    sa.wait(lambda r: r.get("ev") == "turn.end" and r.get("sid") == sid and r.get("turn") == 2,
+            what="the end of the turn that its report begins")
+    return a, sid, kid
+
+
+def answers(t, sid, turn):
+    """What was answered there in a turn that asks once, once it is over."""
+    deadline = time.monotonic() + 8
+    while True:
+        log = [json.loads(x) for x in t.log(sid)]
+        at  = [i for i, r in enumerate(log) if r["ev"] == "turn" and r["n"] == turn]
+        log = log[at[0]:] if at else []
+        if any(r["ev"] == "turn.end" for r in log):
+            return [(r["decision"], r["by"]) for r in log if r["ev"] == "answer"]
+        t.check(time.monotonic() < deadline, f"it goes on: {[r['ev'] for r in log]}")
+        time.sleep(0.1)
+
+
+@scenario
+def kid_unattended_anew(t):
+    """As kid_unattended, at a host started over since both began, which
+    knows whose subagent it is by its log alone."""
+    a, sid, kid = kiddone(t)
+    a.call("quit")
+    a.stream.close()
+    a = Client(t)
+    sa = a.attach()
+    a.call("hello")
+    for s in (sid, kid):
+        t.check(a.call("open", sid=s, attended=1).get("ok") == 1, "opened again")
+    shown = Lister(a)
+    t.check(a.call("prompt", sid=kid, text="again").get("ok") == 1, "prompted")
+    t.check(a.call("close", sid=sid).get("ok") == 1, "closed")
+    n = len(sa.records)
+    a.call("list")
+    got = answers(t, kid, 2)
+    t.check(got == [("deny", "policy")], f"answered {got}")
+    shown.comes(t, kid, "its subagent, done", "idle", "closed")
+    t.check(not any(r.get("sid") == kid for r in sa.records[n:]), "it hears of the subagent")
+    shown.over = True
+    sa.disconnect()
+
+
+@scenario
+def kid_kept(t):
+    """A client that closes a session goes on with the one under it that
+    it says it keeps: what that asks waits for its answer. Closed itself
+    just after it was opened, it is attended by nobody."""
+    a, sid, kid = kiddone(t)
+    sa = a.stream
+    t.check(a.call("prompt", sid=kid, text="again").get("ok") == 1, "prompted")
+    turn = sa.wait(lambda r: r.get("ev") == "turn" and r.get("sid") == kid and r.get("n") == 2,
+                   what="its turn")
+    ask = sa.wait(lambda r: r.get("ev") == "ask" and r.get("sid") == kid and
+                  r["seq"] > turn["seq"], what="what it asks")
+    last = max(r["seq"] for r in sa.records if r.get("sid") == kid and r.get("seq"))
+
+    def both(*cmds):
+        """Commands sent at once, and their replies."""
+        ids = [a.send(cmd, **f) for cmd, f in cmds]
+        got = [sa.wait(lambda r: r.get("ev") == "reply" and r.get("id") == i, what="a reply")
+               for i in ids]
+        t.check([r.get("ok") for r in got] == [1]*len(ids), f"{cmds}: {got}")
+
+    again = {"sid": kid, "attended": 1, "from": last}
+    t.check(a.call("open", **again).get("ok") == 1, "opened for itself")
+    both(("open", again), ("close", {"sid": sid, "keep": kid}))
+    time.sleep(0.5)
+    t.check(a.call("answer", sid=kid, req=ask["req"], decision="allow").get("ok") == 1, "allowed")
+    sa.wait(lambda r: r.get("ev") == "turn.end" and r.get("sid") == kid and r.get("turn") == 2,
+            what="its turn's end")
+    got = answers(t, kid, 2)
+    t.check(got == [("allow", "user")], f"answered {got}")
+
+    t.check(a.call("prompt", sid=kid, text="again").get("ok") == 1, "prompted once more")
+    t.check(a.call("close", sid=kid).get("ok") == 1, "closed")
+    both(("open", {"sid": kid, "attended": 1}), ("close", {"sid": kid}))
+    n = len(sa.records)
+    got = answers(t, kid, 3)
+    t.check(got == [("deny", "policy")], f"answered {got}")
+    t.check(not any(r.get("sid") == kid for r in sa.records[n:]), "it hears of it")
+    sa.disconnect()
+
+
+@scenario
 def queue_clients(t):
     """A steer queued through one client reaches another that opens the
     session after it (the open's queue), and that one withdraws it: both
@@ -1635,6 +2045,44 @@ def restart_unattended(t):
 
 
 @scenario
+def reopen_not_kid(t):
+    """A subagent that went with its parent's close, of which the client
+    library is told by who uses it (close {here}), and the host isn't: it
+    isn't opened again at the next host."""
+    t.write_config(t.args.url, "[guard]\ntemp = ask\nask_timeout = 60\n")
+    c = connect(t, ["--local", "--state", t.state, "-c", t.config])
+    c.wait(lambda r: r.get("ev") == "remote" and r.get("state") == "up", what="up")
+    sid = c.call("new", cwd=t.work, model=t.model("bg_task_park"), prompt="go",
+                 attended=1)["sid"]
+    kid = c.wait(lambda r: r.get("ev") == "session" and r.get("parent") == sid, what="it")["sid"]
+    with open(os.path.join(t.work, "go.flag"), "w"):
+        pass
+    ask = c.wait(lambda r: r.get("ev") == "ask" and r.get("sid") == kid, what="what it asks")
+    t.check(c.call("open", sid=kid, attended=1).get("ok") == 1, "opened")
+    t.check(c.call("answer", sid=kid, req=ask["req"], decision="allow").get("ok") == 1, "allowed")
+    c.wait(lambda r: r.get("ev") == "turn.end" and r.get("sid") == sid, what="its turn's end")
+    t.check(c.call("close", sid=sid).get("ok") == 1, "closed")
+    i = c.send("close", sid=kid, here=1)
+    c.call("status")
+    t.check(not any(r.get("ev") == "reply" and r.get("id") == i for r in c.records), "a reply")
+    pid = t.hostpids()[0]
+    signal_ours(pid, P.KILL, t.ownhost, "host")
+    t.check(gone(pid), "killed")
+    c.wait(lambda r: ups(c) >= 2, what="up again", timeout=40)
+    c.call("status")
+    b = Client(t)
+    sb = b.attach(reconnect=True)
+    b.call("hello")
+    t.check(b.call("open", sid=kid, attended=0).get("ok") == 1, "opened, unattended")
+    t.check(b.call("prompt", sid=kid, text="again").get("ok") == 1, "prompted")
+    got = answers(t, kid, 2)
+    t.check(got == [("deny", "policy")], f"answered {got}")
+    sb.disconnect()
+    c.call("quit")
+    t.check(c.close() == 0, "connect exits 0")
+
+
+@scenario
 def reopen_unattended(t):
     """Opened again unattended by a client that attended it, a session is
     no longer attended by that client: while another attends it, an ask
@@ -1663,6 +2111,31 @@ def reopen_unattended(t):
     sa.wait(lambda r: r.get("ev") == "turn.end" and r.get("sid") == sid, what="turn.end")
     for s in (sa, sb):
         s.disconnect()
+
+
+@scenario
+def trash_undo(t):
+    """A session put in the Trash, taken back out and opened again, all
+    before the host has answered: the client has it open, so it gets what
+    happens there."""
+    c = Client(t)
+    s = c.attach()
+    c.call("hello")
+    sid = c.call("new", cwd=t.work, prompt="go", model=t.model("plain"), attended=1)["sid"]
+
+    def ended(turn):
+        s.wait(lambda r: r.get("ev") == "turn.end" and r.get("sid") == sid and
+               r.get("turn") == turn, what=f"turn {turn}'s end")
+    ended(1)
+    for i in [c.send("trash", sid=sid, on=1), c.send("trash", sid=sid, on=0),
+              c.send("open", sid=sid, attended=1)]:
+        r = s.wait(lambda r: r.get("ev") == "reply" and r.get("id") == i, what="a reply")
+        t.check(r.get("ok") == 1, f"answered {r}")
+    t.check(c.call("prompt", sid=sid, text="again").get("ok") == 1, "prompted")
+    ended(2)
+    r = c.call("close", sid=sid)
+    t.check(r.get("ok") == 1, f"closed: {r}")
+    s.disconnect()
 
 
 @scenario

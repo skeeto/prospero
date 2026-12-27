@@ -81,7 +81,8 @@ enum : i32 {
     EV_RELAYDATA, // the response to a relay.call, part by part
     EV_OFFER,     // what this engine's models are, for a thin engine
     EV_RELIST,    // the sessions changed by no command, or one open in no
-                  // frontend began or ended a turn: list them again
+                  // frontend began or ended a turn, or was left at work:
+                  // list them again
     EV_TERM,      // a terminal's output (ptyhost.cpp)
     EV_TERMEND,   // a terminal's shell exited, its output all sent
     EV_TERMBUSY,  // a job of the shell's has the terminal, or no longer
@@ -479,6 +480,8 @@ static Str capnames[] = {
                        // host has no more of the network than its parent's
                        // commands do; the sandbox record's picked has it
                        // as parent
+    "close.keep",      // close {keep}: a subagent under the session that
+                       // stays open and attended (host.cpp)
 };
 
 static Str evname(i32 ev)

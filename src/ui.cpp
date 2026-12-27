@@ -10624,6 +10624,45 @@ static void trashroots(Gui *g, Arena a, Slice<GuiSession *> roots)
     trashtold(g, a, roots);
 }
 
+// Let a session's view here go: it goes back to being listed.
+static void viewclose(Gui *g, GuiSession *s)
+{
+    imgdrop(g, s);
+    viewrelease(g, s);
+    if (g->sess == s) {
+        setcur(g, 0);
+    }
+    if (g->exp.s==s && g->exp.state==EXP_OPENING) {
+        g->exp.state = EXP_IDLE;
+    }
+}
+
+// Whether k is s, or a subagent under it, at the same host.
+static b32 sessunder(Gui *g, GuiSession *k, GuiSession *s)
+{
+    for (i32 n = 0; k && k!=s && n<16; n++) {
+        k = k->host==s->host ? sessup(g, k) : 0;
+    }
+    return k == s;
+}
+
+// A session closed at a host of which this window is a client: the host
+// sends no more of the subagents under it either (hostunsub), so their
+// views go too, but the one shown, which an older host let go of as well.
+static void kidsclose(Gui *g, GuiSession *s)
+{
+    for (GuiSession *k = g->sessions; k; k = k->next) {
+        if (k==s || !k->view || !sessunder(g, k, s)) {
+            continue;
+        } else if (k != g->sess) {
+            guiunopen(g, k);
+            viewclose(g, k);
+        } else if (hostlive(g, k) && !hostcap(k->host, "close.keep")) {
+            guiopen(g, k);
+        }
+    }
+}
+
 // Close a session's view here: its host may let it go, and it goes back
 // to being listed.
 static void sessclose(Gui *g, GuiSession *s)
@@ -10639,16 +10678,18 @@ static void sessclose(Gui *g, GuiSession *s)
         }
     }
     if (hostlive(g, s)) {
-        guiclose(g, s);
+        // The one shown, if it is under it, is opened for itself first, so
+        // that what it asks waits for an answer, now and later
+        GuiSession *keep = s!=g->sess && sessunder(g, g->sess, s) ? g->sess : 0;
+        if (keep) {
+            guiopen(g, keep);
+        }
+        guiclose(g, s, keep);
     }
-    imgdrop(g, s);
-    viewrelease(g, s);
-    if (g->sess == s) {
-        setcur(g, 0);
+    if (s->host->kind != GH_ENGINE) {
+        kidsclose(g, s);
     }
-    if (g->exp.s==s && g->exp.state==EXP_OPENING) {
-        g->exp.state = EXP_IDLE;
-    }
+    viewclose(g, s);
     guilist(g, s->host);
 }
 
