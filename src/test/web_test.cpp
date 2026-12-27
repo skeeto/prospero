@@ -833,12 +833,22 @@ static void testwebcodec(Test *t)
     expect(t, "webredact.same", istr(&a, webredact(&a, same, values).data == same.data), "1");
     Str shortv[] = {"abc"};
     expect(t, "webredact.short", webredact(&a, "abc abc", {shortv, 1, 1}), "abc abc");
+    // One that begins with another, or has another in it
+    Str        nest[] = {"password", "password-1234", "sword-12", "word-1234567"};
+    Slice<Str> nested = {nest, 4, 4};
+    expect(t, "webredact.nested", webredact(&a,
+        "password-1234 password sword-1234 password-123 password-1234567 word-1234567", nested),
+        "[secret] [secret] [secret]34 [secret]-123 [secret]567 [secret]");
 
     // A response as it comes: cut anywhere, what is let go is as if it
     // had come whole, and only a secret's beginning is held back
-    {
-        Str whole = "a s3cr3t k/y+0123 b s3cr3t%20k%2Fy%2B0123s3cr3t k/y+0123 s3cr3t k/y.";
-        Str want  = webredact(&a, whole, values);
+    struct { Str whole; Slice<Str> values; } cuts[] = {
+        {"a s3cr3t k/y+0123 b s3cr3t%20k%2Fy%2B0123s3cr3t k/y+0123 s3cr3t k/y.", values},
+        {"a password-1234password-12password-1234567 passwords, word-1234567password", nested},
+    };
+    for (iz c = 0; c < countof(cuts); c++) {
+        Str whole = cuts[c].whole;
+        Str want  = webredact(&a, whole, cuts[c].values);
         iz  bad   = 0;
         for (iz i = 0; i <= whole.len; i++) {
             for (iz j = i; j <= whole.len; j++) {
@@ -849,12 +859,12 @@ static void testwebcodec(Test *t)
                 for (iz k = 0; k < 3; k++) {
                     iz n = at[k+1] - at[k];
                     copybytes(buf + h.len, whole.data + at[k], n);
-                    h = webrelease(x, buf, {h.len+n, h.pend+n}, values, k==2);
+                    h = webrelease(x, buf, {h.len+n, h.pend+n}, cuts[c].values, k==2);
                 }
                 bad += h.pend || !(Str{buf, h.len}==want);
             }
         }
-        expect(t, "webrelease.cuts", istr(&a, bad), "0");
+        expect(t, concat(&a, "webrelease.cuts ", want), istr(&a, bad), "0");
     }
     static struct { Str text; iz held; } ends[] = {
         {"{\"event\":\"message\"}\n", 0},   // a stream's line, whole
@@ -866,10 +876,12 @@ static void testwebcodec(Test *t)
         {"no unused-",                     7},   // all but its last byte came
         {"no unused!",                     0},
         {"no uns3",                        2},   // its u didn't begin one, its s may
+        {"no unused-1",                    8},   // one, which a longer one begins with
+        {"no unused-1!",                   0},
         {"",                               0},
     };
-    Str        keys[] = {"s3cr3t k/y+0123", "unused-1", "short"};
-    Slice<Str> many   = {keys, 3, 3};
+    Str        keys[] = {"s3cr3t k/y+0123", "unused-1", "short", "unused-1234"};
+    Slice<Str> many   = {keys, 4, 4};
     for (iz i = 0; i < countof(ends); i++) {
         Str     s = clone(&a, ends[i].text);
         WebHeld h = webrelease(a, s.data, {s.len, s.len}, many, 0);

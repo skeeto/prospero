@@ -2394,43 +2394,104 @@ static Str webfill(Arena *perm, Str s, Slice<Str> names, Slice<Str> values,
     return finish(&b);
 }
 
-// A secret as webredact looks for it: as it is (form 0), or percent-
-// encoded (1), null if that is no different, or if it has fewer than
-// WEB_SECRETMIN bytes.
-static Str webneedle(Arena *perm, Str secret, i32 form)
+// A secret as a text may have it, and where it has it next, -1 if no more.
+struct WebNeedle {
+    Str s;
+    iz  at;
+};
+
+// What to look for in text: each of values of WEB_SECRETMIN bytes or more,
+// as it is, and percent-encoded where that differs.
+static Slice<WebNeedle> webneedles(Arena *perm, Str text, Slice<Str> values)
 {
-    if (secret.len < WEB_SECRETMIN) {
-        return {};
-    } else if (!form) {
-        return secret;
+    Slice<WebNeedle> r = {};
+    for (iz i = 0; i < values.len; i++) {
+        Str v = values[i];
+        if (v.len < WEB_SECRETMIN) {
+            continue;
+        }
+        Buf e(perm, 3*v.len);
+        webputpct(&e, v);
+        r = push(perm, r, WebNeedle{v, find(text, v)});
+        if (!(finish(&e) == v)) {
+            r = push(perm, r, WebNeedle{finish(&e), find(text, finish(&e))});
+        }
     }
-    Buf e(perm, 3*secret.len);
-    webputpct(&e, secret);
-    return finish(&e)==secret ? Str{} : finish(&e);
+    return r;
 }
+
+// The secret that text has first from done on, and of two that begin
+// there the longer, as one may begin with another: null for none.
+static WebNeedle *webnext(Str text, iz done, Slice<WebNeedle> needles)
+{
+    WebNeedle *r = 0;
+    for (iz i = 0; i < needles.len; i++) {
+        WebNeedle *n = &needles[i];
+        if (n->at>=0 && n->at<done) {
+            iz at = find(cuthead(text, done), n->s);
+            n->at = at<0 ? at : done+at;
+        }
+        if (n->at>=0 && (!r || n->at<r->at || (n->at==r->at && n->s.len>r->s.len))) {
+            r = n;
+        }
+    }
+    return r;
+}
+
+// How many bytes at the end of s are the beginning of a secret, the rest
+// of it to come.
+static iz webbegun(Str s, Slice<WebNeedle> needles)
+{
+    iz r = 0;
+    for (iz i = 0; i < needles.len; i++) {
+        Str v = needles[i].s;
+        iz  n = v.len-1<s.len ? v.len-1 : s.len;
+        for (; n>r && !(cuthead(s, s.len-n)==takehead(v, n)); n--) {}
+        r = n>r ? n : r;
+    }
+    return r;
+}
+
+// A text with its secrets taken out, but for its last held bytes, which
+// one may begin with, or a longer one than they have.
+struct WebHidden {
+    Str text;
+    iz  held;
+};
 
 // text with every secret of values, of WEB_SECRETMIN bytes or more, as
 // it is or percent-encoded, replaced by "[secret]". text itself when it
-// has none.
+// has none. With more, the rest of it is still to come.
+static WebHidden webhide(Arena *perm, Str text, Slice<Str> values, b32 more)
+{
+    WebHidden        r       = {text, 0};
+    Slice<WebNeedle> needles = webneedles(perm, text, values);
+    Buf              b(perm, 0);
+    iz               done    = 0;
+    for (;;) {
+        WebNeedle *n = webnext(text, done, needles);
+        r.held = more ? webbegun(cuthead(text, done), needles) : 0;
+        if (!n || n->at>=text.len-r.held) {
+            break;
+        }
+        if (!done) {
+            reserve(&b, text.len);  // it takes no more
+        }
+        print(&b, cuthead(takehead(text, n->at), done));
+        print(&b, "[secret]");
+        done = n->at + n->s.len;
+    }
+    if (done) {
+        print(&b, cuthead(text, done));
+        r.text = finish(&b);
+    }
+    return r;
+}
+
+// The same of a text that is whole.
 static Str webredact(Arena *perm, Str text, Slice<Str> values)
 {
-    for (iz k = 0; k < values.len; k++) {
-        for (i32 form = 0; form < 2; form++) {
-            Str needle = webneedle(perm, values[k], form);
-            if (!needle.len || find(text, needle)<0) {
-                continue;
-            }
-            Buf b(perm, text.len);
-            for (iz at; (at = find(text, needle)) >= 0;) {
-                print(&b, takehead(text, at));
-                print(&b, "[secret]");
-                text = cuthead(text, at+needle.len);
-            }
-            print(&b, text);
-            text = finish(&b);
-        }
-    }
-    return text;
+    return webhide(perm, text, values, 0).text;
 }
 
 // A response's bytes, gathered in a buffer as they come: len of them,
@@ -2448,23 +2509,13 @@ struct WebHeld {
 // longer than a secret is (WEB_SECRETMIN).
 static WebHeld webrelease(Arena scratch, u8 *buf, WebHeld h, Slice<Str> values, b32 end)
 {
-    Str tail = {buf + h.len - h.pend, h.pend};
-    Str red  = webredact(&scratch, tail, values);
-    if (red.data != tail.data) {
-        copybytes(tail.data, red.data, red.len);
-        h.len   -= tail.len - red.len;
-        tail.len = red.len;
+    Str       tail = {buf + h.len - h.pend, h.pend};
+    WebHidden r    = webhide(&scratch, tail, values, !end);
+    if (r.text.data != tail.data) {
+        copybytes(tail.data, r.text.data, r.text.len);
+        h.len -= tail.len - r.text.len;
     }
-    h.pend = 0;
-    for (iz k = 0; !end && k<values.len; k++) {
-        for (i32 form = 0; form < 2; form++) {
-            Arena a      = scratch;
-            Str   needle = webneedle(&a, values[k], form);
-            iz    n      = needle.len-1<tail.len ? needle.len-1 : tail.len;
-            for (; n>h.pend && !(cuthead(tail, tail.len-n)==takehead(needle, n)); n--) {}
-            h.pend = n>h.pend ? n : h.pend;
-        }
-    }
+    h.pend = r.held;
     return h;
 }
 
