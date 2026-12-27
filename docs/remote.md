@@ -323,7 +323,8 @@ runs them as
 its own but for their grants: no folders but its own,
 `plugins/data/NAME@MACHINE`, and requests only through the client. One
 with work of its own (`prospero_service`) does that on every engine that
-runs it, for the sessions there. A
+runs it, for the sessions there; its calls that fail while its client is
+away come ever less often, and the next at once when that is back. A
 module not kept in its `plugins/delivered/SHA.wasm` it fetches with
 `plugin/NAME/SHA` (GET, no endpoint) from that client, at most 8 MiB,
 retried once if lost and within two minutes, and keeps it once its

@@ -6018,6 +6018,17 @@ static Str plugservedby(Plugin *p, Arena scratch)
     return other ? Str("elsewhere") : Str("here");
 }
 
+// The computer that delivers it is connected again, without which its
+// service may have failed: that is called at once, and its failures count
+// anew for the pauses.
+static void plugserveagain(Plugin *p)
+{
+    if (p->svfails) {
+        p->svfails = 1;
+        p->svdue   = p->svbegan + PLUG_TICKS;
+    }
+}
+
 // When its service needs a step next, with none of its calls running, in
 // os_ticks: 0 for at once, -1 for never. Without its lock, to try for it.
 static i64 plugservedue(Plugin *p)

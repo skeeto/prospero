@@ -854,6 +854,18 @@ static void relaysbcheck(Engine *e, Arena scratch)
     }
 }
 
+// A computer is connected, perhaps again: the plugins it delivers go on
+// with their own work, whose requests failed without it.
+static void relayserveagain(Engine *e, i64 peer)
+{
+    for (Plugin *p = e->plugins; p; p = p->next) {
+        CfgPlug *cp = cfgplug(e->cfg, p->name);
+        if (cp && cp->gift && cp->gift->peer==peer) {
+            plugserveagain(p);
+        }
+    }
+}
+
 // relay.offer {peer, offer}: a client's offer, the host's peer number
 // stamped on it, kept in place of its last. The reply's thin says
 // whether this engine uses offers at all.
@@ -891,6 +903,7 @@ static void relayoffer(Engine *e, Arena scratch, i64 id, Json *j)
         }
     }
     b32 changed = !p || !(p->layer == got.layer) || p->plugsum!=got.plugsum;
+    b32 back    = !p || p->away;  // also one that went, as it has a new number
     if (!p) {
         // A new computer: the oldest kept goes if there are too many,
         // one that went before one still here
@@ -932,6 +945,9 @@ static void relayoffer(Engine *e, Arena scratch, i64 id, Json *j)
             e->plugrefetch = 0;
             plugsync(e, scratch);  // a module that couldn't be fetched, again
         }
+    }
+    if (back) {
+        relayserveagain(e, peer);
     }
     // The window's own model is known from its offer: it lists as the
     // default model before discovery, so a new session can take it
@@ -1507,6 +1523,7 @@ static void relaypeernews(Engine *e, Arena scratch, Json *j)
     } else if (state == "back") {
         p->away = 0;
         relaywake(e, scratch);
+        relayserveagain(e, p->peer);
     } else if (state=="away" || state=="gone") {
         p->away  = 1;
         p->gone |= state == "gone";

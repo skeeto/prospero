@@ -1458,6 +1458,33 @@ static void testplugservice(Test *t)
         plugfree(p);
     }
 
+    // The computer that delivers it back, one that failed is called at
+    // once, and the pauses start over; one that asked for its pause isn't
+    {
+        Os     *os   = newos(a, 1<<20);
+        PlugNet net  = {};
+        Plugin *p    = ptserve(os, a, x, &net, "");
+        PtSeen  seen = {a};
+        ptdo(os, x, "fail it is away");
+        for (i32 i = 0; i < 6; i++) {
+            ptrunnet(p, x, &seen, &net);
+            os->now = p->svdue;
+        }
+        ptrunnet(p, x, &seen, &net);
+        expect(t, "back.waits", ptserves(a, p), "7/7 +64000");
+        os->now += 2*PLUG_TICKS;
+        plugserveagain(p);
+        ptrunnet(p, x, &seen, &net);
+        expect(t, "back.again", ptserves(a, p), "8/8 +2000");
+        ptdo(os, x, "return 60000");
+        os->now += 2*PLUG_TICKS;
+        ptrunnet(p, x, &seen, &net);
+        plugserveagain(p);
+        ptrunnet(p, x, &seen, &net);
+        expect(t, "back.pauses", ptserves(a, p), "9/8 +60000");
+        plugfree(p);
+    }
+
     // At its time limit it is cancelled, which is no failure, and called
     // again, unless it doesn't return, which is one, but not one that
     // makes the pause longer, as it ran for more than a minute

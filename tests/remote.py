@@ -6325,6 +6325,49 @@ def relay_plugin(t):
 
 
 @scenario
+def relay_plugin_back(t):
+    """The service of a delivered plugin, whose requests its computer makes,
+    fails while that is away, ever less often. Once it's back, its stream
+    resumed or its window opened anew, the service is called at once."""
+    thinconfig(t)
+    model = t.model("relay_plugin")
+    data = os.path.join(t.state, "plugins", "data", "sv@testbox")
+    os.makedirs(data)
+    with open(os.path.join(data, "do"), "w", encoding="utf-8") as f:
+        f.write(f"fetch 1 https://plugin.test.example/{t.nonce}")
+    log = os.path.join(t.state, "plugins", "logs", "sv@testbox.log")
+    sv, mod = plugoffer("sv", "testserve", hosts=["plugin.test.example"])
+    look = Client(t)
+    look.attach()
+    look.call("hello")
+    c, rl = relayclient(t, model, plugins=[sv], plugmods={"sv": mod})
+    try:
+        for back in ("resumed", "anew"):
+            n = len(rl.plughttp)
+            until(f"{back}: its requests", lambda: len(rl.plughttp) > n)
+            if back == "resumed":
+                c.stream.kill()
+            else:
+                rl.stop = True
+                c.stream.disconnect()
+            until("its 4th failure", lambda: served(look, "sv").get("fails") == 4)
+            v = served(look, "sv")
+            with open(log, encoding="utf-8") as f:
+                said = f.read()
+            t.check(v["left"] > 5000 and "whose plugin it is, is not connected now" in said,
+                    f"away: {v} {said!r}")
+            if back == "resumed":
+                c.attach(reconnect=True)
+            else:
+                c, rl = relayclient(t, model, plugins=[sv], plugmods={"sv": mod})
+            t0 = time.monotonic()
+            until("a call that ends well", lambda: served(look, "sv").get("fails") == 0)
+            t.check(time.monotonic() - t0 < 4, f"{back}: after {time.monotonic() - t0:.1f} s")
+    finally:
+        rl.stop = True
+
+
+@scenario
 def relay_plugin_skill(t):
     """The skills of a plugin delivered to a thin host are its sessions',
     with the tools they hold back: a load made while the module is on its
