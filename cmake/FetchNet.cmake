@@ -48,9 +48,19 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(cpp-httplib)
 
+# Its one header, with a later version's fix, in the build tree
+set(prospero_httplib "${CMAKE_BINARY_DIR}/cpp-httplib")
+execute_process(
+  COMMAND ${CMAKE_COMMAND} -DSRC=${cpp-httplib_SOURCE_DIR} -DDST=${prospero_httplib}
+          -P ${CMAKE_CURRENT_LIST_DIR}/patches/httplib-peek.cmake
+  COMMAND_ERROR_IS_FATAL ANY)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+  "${cpp-httplib_SOURCE_DIR}/httplib.h"
+  "${CMAKE_CURRENT_LIST_DIR}/patches/httplib-peek.cmake")
+
 if(NOT TARGET httpnet)
   add_library(httpnet INTERFACE)
-  target_include_directories(httpnet SYSTEM INTERFACE "${cpp-httplib_SOURCE_DIR}")
+  target_include_directories(httpnet SYSTEM INTERFACE "${prospero_httplib}")
   target_link_libraries(httpnet INTERFACE ${prospero_mbedtls})
   # On macOS, mbedTLS's roots come from /etc/ssl/cert.pem, Apple's
   # anchors alone, rather than the keychain, but the system decides on

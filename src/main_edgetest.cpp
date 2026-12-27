@@ -4,6 +4,8 @@
 //
 //   prospero_edgetest get URL [ANCHORS]          one GET: "status N", or
 //                                                "error: WHY" (exit 1)
+//   prospero_edgetest post SIZE URL [ANCHORS]    the same for a POST of so
+//                                                many bytes
 //   prospero_edgetest trust HOST CHAIN [ANCHORS] "trusted", or
 //                                                "untrusted: WHY" (exit 1)
 //
@@ -14,7 +16,9 @@
 // This is free and unencumbered software released into the public domain.
 #define EDGE_TEST 1
 #include "http_httplib.cpp"
+#include <signal.h>
 #include <stdio.h>
+#include <stdlib.h>
 
 // The whole file, or empty on failure.
 static std::string readfile(char const *path)
@@ -34,21 +38,56 @@ static std::string readfile(char const *path)
     return r;
 }
 
-static int status;
-static int gothead(void *, int s, char const *, ptrdiff_t) { status = s; return 1; }
-static int gotdata(void *, char const *, ptrdiff_t)        { return 1; }
+static int gothead(void *ctx, int s, char const *, ptrdiff_t) { *(int *)ctx = s; return 1; }
+static int gotdata(void *, char const *, ptrdiff_t)           { return 1; }
+
+struct Got {
+    int         status;  // 0 for an error
+    std::string why;
+};
+
+// One request of "scheme://host:port/path", as the harness makes it: on
+// the thread that calls, with a connection of its own. A POST has a body.
+static Got ask(char const *method, std::string url, std::string body)
+{
+    size_t      slash  = url.find('/', url.find("://")+3);
+    std::string origin = url.substr(0, slash);
+    std::string path   = slash==std::string::npos ? "/" : url.substr(slash);
+    char        why[512] = {};
+    int         status   = 0;
+    HttpEdgeReq r = {};
+    r.origin    = origin.c_str();
+    r.path      = path.c_str();
+    r.method    = method;
+    r.headers   = "";
+    r.body      = body.data();
+    r.bodylen   = (ptrdiff_t)body.size();
+    r.connectms = 10000;
+    r.readms    = 30000;
+    r.ctx       = &status;
+    r.head      = gothead;
+    r.data      = gotdata;
+    r.err       = why;
+    r.errcap    = sizeof(why);
+    void *edge = httpedge_new();
+    int   err  = httpedge_run(edge, &r);
+    httpedge_free(edge);
+    return {err==EDGE_OK ? status : 0, why};
+}
 
 static int usage()
 {
     fputs("usage: prospero_edgetest get URL [ANCHORS]\n"
+          "       prospero_edgetest post SIZE URL [ANCHORS]\n"
           "       prospero_edgetest trust HOST CHAIN [ANCHORS]\n", stderr);
     return 2;
 }
 
 int main(int argc, char **argv)
 {
+    signal(SIGPIPE, SIG_IGN);  // as the harness does
     std::string cmd   = argc>1 ? argv[1] : "";
-    int         nargs = cmd=="get" ? 3 : cmd=="trust" ? 4 : 0;
+    int         nargs = cmd=="get" ? 3 : cmd=="post" || cmd=="trust" ? 4 : 0;
     if (!nargs || argc<nargs || argc>nargs+1) {
         return usage();
     }
@@ -61,8 +100,8 @@ int main(int argc, char **argv)
         }
     }
 
-    char why[512] = {};
     if (cmd == "trust") {
+        char        why[512] = {};
         std::string pem = readfile(argv[3]);
         int r = httpedge_testtrust(pem.data(), (ptrdiff_t)pem.size(),
                                    argv[2], why, sizeof(why));
@@ -78,29 +117,13 @@ int main(int argc, char **argv)
         return 0;
     }
 
-    // "scheme://host:port/path": the origin, then the path
-    std::string url    = argv[2];
-    size_t      slash  = url.find('/', url.find("://")+3);
-    std::string origin = url.substr(0, slash);
-    std::string path   = slash==std::string::npos ? "/" : url.substr(slash);
-    HttpEdgeReq r = {};
-    r.origin    = origin.c_str();
-    r.path      = path.c_str();
-    r.method    = "GET";
-    r.headers   = "";
-    r.connectms = 10000;
-    r.readms    = 30000;
-    r.head      = gothead;
-    r.data      = gotdata;
-    r.err       = why;
-    r.errcap    = sizeof(why);
-    void *edge = httpedge_new();
-    int   err  = httpedge_run(edge, &r);
-    httpedge_free(edge);
-    if (err != EDGE_OK) {
-        printf("error: %s\n", why);
+    std::string url = argv[nargs-1];
+    Got         g   = cmd=="post" ? ask("POST", url, std::string((size_t)atoi(argv[2]), 'x'))
+                                  : ask("GET", url, "");
+    if (!g.status) {
+        printf("error: %s\n", g.why.c_str());
         return 1;
     }
-    printf("status %d\n", status);
+    printf("status %d\n", g.status);
     return 0;
 }

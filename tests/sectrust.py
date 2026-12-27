@@ -19,6 +19,9 @@ anywhere (no keychain, no trust setting), through prospero_edgetest
 - the same through TLS handshakes with servers here, by name and by
   address.
 
+And what the library under the edge once got wrong over TLS: a response
+that comes before the whole request is out is read.
+
 With --net, real servers too: good ones answer (api.anthropic.com's
 401 needs no key), and badssl.com's bad chains fail, saying why.
 
@@ -213,6 +216,16 @@ class Quiet(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(b"ok")
 
+    def do_POST(self):
+        """Refused at once, by the head alone, as proxies do."""
+        self.send_response(413)
+        self.send_header("Content-Length", "7")
+        self.end_headers()
+        self.wfile.write(b"too big")
+        left = int(self.headers["Content-Length"])
+        while left > 0 and (got := self.rfile.read(min(left, 1 << 16))):
+            left -= len(got)
+
     def log_message(self, *args):
         pass
 
@@ -293,6 +306,8 @@ def local(t, dir):
                  ["certificate is not trusted"])
         t.expect("handshake, another root", t.edge("get", url, other), False,
                  ["not trusted"])
+        t.expect("a response before the request is out",
+                 t.edge("post", str(16 << 20), url, root), True, ["413"])
         wurl = f"https://localhost:{wsrv.server_address[1]}/"
         t.expect("handshake, another name", t.edge("get", wurl, root), False,
                  ["not for localhost"])
