@@ -34168,11 +34168,12 @@ def plugin_inbox(t):
     its session, marked as from outside, and once, though each call asks
     for all since the last one's second again; one sent between two calls
     comes with the next. Another session that asks has them from then on.
-    One sent while Prospero isn't running wakes the session as it starts,
-    though it isn't open. Once it says stop, or is deleted, the plugin
-    waits for another to ask, which is told what the deleted one wasn't. A
-    server's refusal is told in its words, and the token nowhere. Where it
-    can't note what it told, it fails, and tells nothing again."""
+    A subagent is told to leave it to the agent it works for. One sent
+    while Prospero isn't running wakes the session as it starts, though it
+    isn't open. Once it says stop, or is deleted, the plugin waits for
+    another to ask, which is told what the deleted one wasn't. A server's
+    refusal is told in its words, and the token nowhere. Where it can't
+    note what it told, it fails, and tells nothing again."""
     topic, full = t.nonce, t.nonce + "full"
     plugin(t, "inbox", "inbox", topic=topic, token="env:NTFY_TEST_TOKEN", _hosts="ntfy.sh",
            _tool_timeout="2")
@@ -34237,6 +34238,14 @@ def plugin_inbox(t):
         call(one, 5, stop=True)
         t.check(len(h.all("notice", one)) == 3, f"no more: {h.all('notice', one)}")
         t.check(t.host.read(plugdata(t, "inbox", "session")) == two, "it isn't its to stop")
+        up = msgnew(t, h)
+        h.send("prompt", sid=up, text=plugcalls(("task", {
+            "description": "Wait", "prompt": plugcalls(("inbox", {}))})))
+        turnend(h, up, 1)
+        kid = [e["sid"] for e in h.all("session") if e.get("parent") == up][0]
+        text = h.all("tool.end", kid)[-1]["text"]
+        t.check("not for a subagent" in text and
+                t.host.read(plugdata(t, "inbox", "session")) == two, f"a subagent: {text}")
 
         ps = {p["name"]: p for p in h.call("plugins").get("plugins", [])}
         v = ps["full"].get("service", {})

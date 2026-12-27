@@ -22393,7 +22393,7 @@ static Str plugallowed(Session *s)
 // The judgment of a call's input, as prospero_on_tool_call takes it,
 // and prospero_tool: input the arguments parsed, null if they don't
 // parse, and s null for a call of the user's own that acts for no session
-// (debughost.cpp).
+// (debughost.cpp). A subagent's names its parent, here or on another host.
 static Str pluginputof(Session *s, Arena *a, Str id, Str name, Str args, Json *input)
 {
     Str     cwd = s ? s->cwd : Str("");
@@ -22411,6 +22411,10 @@ static Str pluginputof(Session *s, Arena *a, Str id, Str name, Str args, Json *i
     putstrkey(&w, "cwd", cwd);
     putkey(&w, "attended");
     putbool(&w, s && attending(s));
+    Str parent = !s ? Str{} : s->rparent.len ? s->rparent : s->psid;
+    if (parent.len) {
+        putstrkey(&w, "parent", parent);
+    }
     putend(&w);
     return finish(&b);
 }

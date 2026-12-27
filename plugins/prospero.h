@@ -875,9 +875,11 @@ int prospero_on_record(int len);
 //
 // where args is the model's argument string as it is, and input that
 // parsed, when it parses; cwd is as the system has it (on Windows, with
-// \ between names, which settings may write as /). Returns a verdict
-// (PROSPERO_PASS etc.), with the reply as its reason. It may wait. A
-// failure, or the deadline passing, counts as PROSPERO_ASK.
+// \ between names, which settings may write as /). A subagent's has
+// "parent" too, the id of the session that it works for, which reads its
+// report: its own ends with that, and gets no notice after it. Returns a
+// verdict (PROSPERO_PASS etc.), with the reply as its reason. It may
+// wait. A failure, or the deadline passing, counts as PROSPERO_ASK.
 PROSPERO_EXPORT_(prospero_on_tool_call)
 int prospero_on_tool_call(int len);
 

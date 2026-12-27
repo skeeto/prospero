@@ -26,9 +26,9 @@
 //
 // Whoever knows the topic can write to your agent. It's told that such
 // text comes from outside (PROSPERO_OUTSIDE), which helps, and is no
-// protection. So make the topic hard to guess, and don't use the ntfy
-// plugin's, or its news of each turn's end would start another turn.
-// Settings:
+// protection. So make the topic hard to guess, mind what that session
+// may do without asking, and don't use the ntfy plugin's topic, or its
+// news of each turn's end would start another turn. Settings:
 //
 //     [plugin inbox]
 //     hosts         = ntfy.sh
@@ -161,6 +161,9 @@ int prospero_tool(int len)
                            "plugin's folder couldn't be removed"), 1);
         }
         return reply(S("No messages come to this session."), 0);
+    } else if (jsontext(&scratch, INPUT, S("/parent")).len) {
+        return reply(S("inbox: not for a subagent, whose session ends with its report. "
+                       "Say in yours that the agent you work for should call it."), 1);
     }
 
     // Those from now on, unless a session has them: then those that it
