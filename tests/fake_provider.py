@@ -9142,7 +9142,8 @@ def sc_plugin_service_waits(model, n, req):
     todo = ("todo_write", {"todos": [{"content": "act on the answer",
                                       "status": "in_progress"}]})
     ask  = ("tv_do", {"text": "return 3600000"})
-    todo = {"ask one": [ask], "ask them": [todo, ask]}.get(said, [])[since_user(req):]
+    todo = {"ask one": [ask], "ask them": [todo, ask],
+            "ask badly": [("tv_fail", {})]}.get(said, [])[since_user(req):]
     if said.startswith("[["):
         yield from sc_command_calls(model, n, req)
     elif todo:
@@ -9196,6 +9197,9 @@ def sc_plugin_tell_job(model, n, req):
         yield from sc_command_calls(model, n, req)
 
 
+sc_msg_job = sc_plugin_tell_job
+
+
 def sc_plugin_tell_stop(model, n, req):
     # Plans, then writes slowly, to be stopped. Whatever else it is told,
     # it leaves its to-do list open
@@ -9215,6 +9219,7 @@ def sc_plugin_tell_stop(model, n, req):
         yield from answer(model, "Noted.")
 
 
+sc_stop_told = sc_plugin_tell_stop
 sc_stop_queue_cut = sc_stop_cut_told = sc_plugin_tell_stop
 
 
@@ -9256,6 +9261,7 @@ def sc_plugin_outside_reply_kids(model, n, req):
 
 
 sc_plugin_outside_input = sc_plugin_outside_read = sc_plugin_tell_outside
+sc_plugin_outside_kept = sc_plugin_outside_kept_kids = sc_plugin_tell_outside
 sc_plugin_outside_report = sc_plugin_outside_report_late = sc_plugin_tell_outside
 sc_plugin_outside_read_kid = sc_plugin_outside_reply = sc_plugin_tell_outside
 sc_plugin_outside_cut = sc_plugin_outside_told = sc_plugin_tell_outside

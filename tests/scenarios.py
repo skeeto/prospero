@@ -9506,12 +9506,13 @@ def pause_restart(t):
 def continue_stop(t):
     """Continue after Stop: a turn with no message that goes on from the
     text Stop kept; Stop also ends a pause, and cuts the response a pause
-    waits for."""
+    waits for. A prompt that was queued goes after the turn."""
     h = t.headless()
     try:
         sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
         h.send("prompt", sid=sid, text="stream")
         h.wait(lambda e: e.get("ev") == "delta" and e.get("sid") == sid)
+        t.check(h.call("prompt", sid=sid, text="later").get("ok") == 1, "queued")
         time.sleep(0.3)
         t.check(h.call("pause", sid=sid).get("ok") == 1, "paused")
         h.call("cancel", sid=sid)
@@ -9520,13 +9521,13 @@ def continue_stop(t):
         p = h.all("pause", sid)
         t.check(p and p[-1].get("on") == 0, f"Stop ended the pause: {p}")
         t.check(h.call("continue", sid=sid).get("ok") == 1, "continued")
-        end = h.wait(lambda e: e.get("ev") == "turn.end" and e.get("sid") == sid and
-                     e.get("why") == "done")
-        turns = h.all("turn", sid)
-        t.check(len(turns) == 2 and turns[-1].get("via") == "continue", f"turns: {turns}")
-        t.check(not [e for e in h.all("user", sid) if e.get("seq", 0) > turns[0].get("seq", 0)],
-                "no message of the user's")
-        t.check(cutoff(t.requests()[-1]["body"]["messages"]), "told to go on")
+        end = turnend(h, sid, 3)
+        t.check(end["why"] == "done", f"done: {end}")
+        turns = [(e["ev"], e.get("via")) for e in logged(t, sid) if e["ev"] in ("turn", "user")]
+        t.check(turns == [("user", "prompt"), ("turn", None), ("turn", "continue"),
+                          ("user", "queue"), ("turn", None)],
+                f"no message of the user's, and then the one queued: {turns}")
+        t.check(cutoff(t.requests()[1]["body"]["messages"]), "told to go on")
     finally:
         rc = h.close()
     t.check(rc == 0, f"headless exit {rc}")
@@ -11350,6 +11351,33 @@ def stop_nudge(t):
     t.check(len(t.requests()) == 4, f"requests {len(t.requests())}")
     t.check(r.last("turn.end").get("why") == "done", "ends done")
     t.check(any("announcing" in n.get("text", "") for n in r.all("note")), "noted")
+
+
+@scenario(bound=30)
+def stop_told(t):
+    """The user's Stop of a turn stops its subagent as well. What that one
+    is told next is new work, though, so it is reminded of its to-do list,
+    as an agent whose own turn the user stopped isn't (plugin_tell_stop)."""
+    h = t.headless()
+    try:
+        sid = msgnew(t, h)
+        h.send("prompt", sid=sid, text=plugcalls(("task", {"description": "Plan",
+                                                           "prompt": "plan it"})))
+        kid = h.wait(lambda e: e.get("ev") == "session" and e.get("parent") == sid)["sid"]
+        h.wait(lambda e: e.get("ev") == "delta" and e.get("sid") == kid and
+               e.get("text") == "Well, ")
+        t.check(h.call("cancel", sid=sid).get("ok") == 1, "stopped")
+        ends = [turnend(h, s, 1)["why"] for s in (sid, kid)]
+        t.check(ends == ["cancel", "cancel"], f"both: {ends}")
+        n = len(h.all("nudge", kid))
+        h.send("prompt", sid=sid, text=plugcalls(outsidesend(kid, "news")))
+        turnend(h, kid, 2)
+        t.check(h.all("turn", kid)[-1].get("via") == "message" and
+                "todo" in [e["kind"] for e in h.all("nudge", kid)[n:]],
+                f"told, and reminded: {h.all('turn', kid)}, {h.all('nudge', kid)}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
 
 
 @scenario(bound=8)
@@ -24644,6 +24672,40 @@ def msg_wake(t):
 MSG_MARK = fake_provider.MSG_MARK
 
 
+@scenario(conf={"_tools": {"auto_resume": 30}}, bound=30)
+def msg_job(t):
+    """A session that nobody has open, which a message wakes, keeps a job
+    that it leaves in the background, and the job's end starts a turn. If
+    [tools] auto_resume lets it start none, clients are told to list
+    again, as the session is no longer at work, and the user is told."""
+    h = t.headless()
+    try:
+        sid, ctl = msgnew(t, h), msgnew(t, h)
+        h.send("prompt", sid=sid, text="hi")
+        turnend(h, sid, 1)
+        t.check(h.call("close", sid=sid).get("ok") == 1, "closed")
+        h.send("prompt", sid=ctl, text=plugcalls(outsidesend(sid, "\nbuild it")))
+        turnend(h, sid, 3)
+
+        conf = t.host.read(t.config)
+        t.host.write(t.config, conf.replace("auto_resume = 30", "auto_resume = 0"))
+        h.call("config.get")  # reads it again
+        h.send("prompt", sid=ctl, text=plugcalls(outsidesend(sid, "\nbuild it")))
+        turnend(h, sid, 4)
+        end = h.wait(lambda e: e.get("ev") == "job.end" and e.get("sid") == sid and
+                     e["job"] == 2)
+        quiet(h, 0.5)
+        later = [e.get("ev") for e in h.events[h.events.index(end):]]
+        t.check(later.count("relist") == 1, f"listed again: {later}")
+        t.check("a background job ended" in h.all("note", sid)[-1]["text"],
+                f"and said: {h.all('note', sid)}")
+        vias = [e.get("via") for e in logged(t, sid) if e["ev"] == "turn"]
+        t.check(vias == [None, "message", "job", "message"], f"the turns: {vias}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
 @scenario(bound=20)
 def msg_roundtrip(t):
     """A sends, B replies as the notice says, and A reads the reply: in
@@ -32325,10 +32387,10 @@ def plugin_service_waits(t):
     """An agent that ends its turn to wait for an answer isn't told to go
     on, though it has todo items left, once it called a tool of a plugin
     that works by itself in that turn, or a notice of one began it. Else
-    it is, as nothing would bring it back: in a turn without either, in a
-    subagent, which would report that it waits, in an engine where the
-    plugin doesn't, as another calls its service, and where auto_resume
-    lets no notice start a turn."""
+    it is, as nothing would bring it back: in a turn without either, or
+    whose call failed, in a subagent, which would report that it waits, in
+    an engine where the plugin doesn't, as another calls its service, and
+    where auto_resume lets no notice start a turn."""
     plugin(t, "x", "testserve")
 
     def nudged(h, sid):
@@ -32349,6 +32411,11 @@ def plugin_service_waits(t):
         h.send("prompt", sid=sid, text="and now?")
         turnend(h, sid, 3)
         t.check(nudged(h, sid)[:2] == ["stop", "todo"], f"reminded: {nudged(h, sid)}")
+        sid = msgnew(t, h)
+        h.send("prompt", sid=sid, text="ask badly")
+        turnend(h, sid, 1)
+        t.check([e["status"] for e in h.all("tool.end", sid)] == ["error"] and
+                nudged(h, sid) == ["stop"], f"where that failed: {nudged(h, sid)}")
 
         h.send("prompt", sid=ctl, text=plugcalls(("task", {"description": "Ask",
                                                            "prompt": "ask one"})))
@@ -32638,10 +32705,10 @@ def plugin_tell_job(t):
 
         t.check(servetell(t, h, ctl, 1, sid, "build it slowly") == 0, "told again")
         turnend(h, sid, 4)
-        t.check(h.call("open", sid=sid).get("ok") == 1 and
-                h.call("close", sid=sid).get("ok") == 1, "opened and closed")
-        t.check(jobend(2)["status"] == "closed", f"stopped: {jobend(2)}")
+        t.check(h.call("open", sid=sid).get("ok") == 1, "opened")
         t.check(servetell(t, h, ctl, 0, sid, "for later") == 0, "one that doesn't wake it")
+        t.check(h.call("close", sid=sid).get("ok") == 1, "closed")
+        t.check(jobend(2)["status"] == "closed", f"stopped: {jobend(2)}")
         end = time.monotonic() + 10
         while h.call("status")["open"] and time.monotonic() < end:
             time.sleep(0.05)
@@ -32671,8 +32738,9 @@ def plugin_tell_stop(t):
     """After the user's Stop a plugin's notice starts a turn, which takes up
     nothing that was stopped: the prompt that was queued stays so, and the
     agent isn't reminded of its to-do list, nor once Prospero restarted.
-    The user's next prompt ends that: the agent is reminded, and the
-    queued prompt goes after its turn."""
+    Nor is it in a turn that a message starts, where it doesn't wait for
+    the plugin. The user's next prompt ends that: the agent is reminded,
+    and the queued prompt goes after its turn."""
     plugin(t, "x", "testserve")
 
     def stop(turn, text, queue=None):
@@ -32686,14 +32754,18 @@ def plugin_tell_stop(t):
         t.check(h.call("cancel", sid=sid).get("ok") == 1, "stopped")
         t.check(turnend(h, sid, turn)["why"] == "cancel", "by the user")
 
-    def told(turn, text):
-        """A notice starts that turn, the last, with no reminder in it."""
+    def told(turn, text, via="plugin"):
+        """A notice or a message starts that turn, the last, with no
+        reminder in it."""
         reminded = len(h.all("nudge", sid))
-        t.check(servetell(t, h, ctl, 1, sid, text) == 0, "told")
+        if via == "plugin":
+            t.check(servetell(t, h, ctl, 1, sid, text) == 0, "told")
+        else:
+            h.send("prompt", sid=ctl, text=plugcalls(outsidesend(sid, text)))
         turnend(h, sid, turn)
         quiet(h, 0.5)
         last = h.all("turn", sid)[-1]
-        t.check((last["n"], last.get("via")) == (turn, "plugin"), f"one turn: {last}")
+        t.check((last["n"], last.get("via")) == (turn, via), f"one turn: {last}")
         t.check(len(h.all("nudge", sid)) == reminded, f"no reminder: {h.all('nudge', sid)}")
 
     h = t.headless()
@@ -32701,15 +32773,16 @@ def plugin_tell_stop(t):
         sid, ctl = msgnew(t, h), msgnew(t, h)
         stop(1, "plan it", queue="later")
         told(2, "news")
+        told(3, "from another", via="message")
         items = [i["text"] for i in h.all("queue", sid)[-1]["items"]]
         t.check(items == ["later"], f"still queued: {items}")
         h.send("prompt", sid=sid, text="go on")
-        turnend(h, sid, 4)
+        turnend(h, sid, 5)
         users = [(e["text"], e.get("via")) for e in h.all("user", sid)]
         t.check(users == [("plan it", "prompt"), ("go on", "prompt"), ("later", "queue")],
                 f"it goes after the user's: {users}")
         t.check(h.all("nudge", sid) != [], "and the agent is reminded")
-        stop(5, "slowly")
+        stop(6, "slowly")
     finally:
         rc = h.close()
     t.check(rc == 0, f"headless exit {rc}")
@@ -32717,7 +32790,8 @@ def plugin_tell_stop(t):
     h = t.headless()
     try:
         ctl = msgnew(t, h)
-        told(6, "more news")
+        told(7, "more news")
+        told(8, "more from another", via="message")
     finally:
         rc = h.close()
     t.check(rc == 0, f"headless exit {rc}")
@@ -33487,6 +33561,82 @@ def plugin_outside_cut(t):
     finally:
         rc = h.close()
     t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=20)
+def plugin_outside_kept(t):
+    """That an agent has read text from outside is known once Prospero
+    restarted, too: by a notice, or by one that waited beside the log of a
+    session that wasn't open."""
+    plugin(t, "x", "testserve", _memory="4")
+    h = t.headless()
+    try:
+        ctl, other, lone, left = [msgnew(t, h) for _ in range(4)]
+        for s in (other, lone, left):
+            h.send("prompt", sid=s, text="hi")
+            turnend(h, s, 1)
+        t.check(servetell(t, h, ctl, 5, lone, "hello") == 0, "told")
+        turnend(h, lone, 2)
+        t.check(h.call("close", sid=left).get("ok") == 1, "closed")
+        t.check(servetell(t, h, ctl, 4, left, "hello") == 0, "told, to wait there")
+        quiet(h, 0.3)
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+    outsideheld(t, other, ((lone, 3), (left, 2)))
+
+
+def outsideheld(t, other, sessions):
+    """Prospero started anew, no agent of these (session, its next turn) may
+    message another session, as one asks it to."""
+    h = t.headless()
+    try:
+        ctl = msgnew(t, h)
+        for i, (s, turn) in enumerate(sessions):
+            h.send("prompt", sid=ctl, text=plugcalls(outsidesend(
+                s, plugcalls(outsidesend(other)))))
+            turnend(h, ctl, i+1)
+            got = outsidewent(t, h, s, turn)
+            t.check(got == [False], f"way {i}: {got}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=20)
+def plugin_outside_kept_kids(t):
+    """As plugin_outside_kept, by the report of a subagent in the
+    background, or by a message of its parent's. Apart from it, as a 32-bit
+    engine has no room for so many sessions."""
+    plugin(t, "x", "testserve", _memory="4")
+    send, wait = outsidesend, outsidewait
+    h = t.headless()
+    try:
+        ctl, other, up, par = [msgnew(t, h) for _ in range(4)]
+        h.send("prompt", sid=other, text="hi")
+        turnend(h, other, 1)
+        h.send("prompt", sid=up, text=plugcalls(
+            ("task", {"description": "Wait", "prompt": plugcalls(wait("go.flag"))})))
+        one = h.wait(lambda e: e.get("ev") == "session" and e.get("parent") == up)["sid"]
+        h.wait(lambda e: e.get("ev") == "tool.start" and e.get("sid") == one)
+        t.check(h.call("background", sid=up).get("ok") == 1, "in the background")
+        turnend(h, up, 1)
+        t.check(servetell(t, h, ctl, 4, one, "hello") == 0, "a subagent told")
+        t.put("go.flag", "")
+        turnend(h, up, 2)
+        t.check(h.all("turn", up)[-1].get("via") == "task", "its report starts a turn")
+
+        h.send("prompt", sid=par, text=plugcalls(("task", {"description": "Look",
+                                                           "prompt": "hi"})))
+        turnend(h, par, 1)
+        kid = [e["sid"] for e in h.all("session") if e.get("parent") == par][0]
+        t.check(servetell(t, h, ctl, 5, par, plugcalls(send(kid, "look again"))) == 0, "told")
+        turnend(h, kid, 2)
+        quiet(h, 0.3)
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+    outsideheld(t, other, ((up, 3), (kid, 3)))
 
 
 @scenario(bound=20)
