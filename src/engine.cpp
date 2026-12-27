@@ -2400,10 +2400,12 @@ static void replayresumed(Session *s, i32 ev, Json *j)
     } else if (ev!=EV_TURN || !(via=="job" || via=="terminal" || via=="plugin")) {
         return;
     }
+    // One ahead is from before the clock was set back, so it counts as just
+    // now. Further ahead than the hour, it doesn't: it would so at every
+    // load until the clock is there
     i64 ago = (os_time(s->e->os) - jsonint(jsonget(j, "ts"), 0)) * MS;
-    ago = ago<0 ? 0 : ago;  // the clock was set back
-    if (ago < 3600*SEC) {
-        s->resumed = push(&s->perm, s->resumed, os_ticks(s->e->os) - ago);
+    if (ago>-3600*SEC && ago<3600*SEC) {
+        s->resumed = push(&s->perm, s->resumed, os_ticks(s->e->os) - (ago>0 ? ago : 0));
     }
 }
 

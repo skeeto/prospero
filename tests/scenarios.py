@@ -31944,7 +31944,8 @@ def plugin_tell_cap(t):
     session says so, once for all that wait. So it does as a turn ends
     during which one came. A fork's own turns are counted anew. Where as
     many wait as may, one more is refused, but once the user allows more
-    turns, it has the agent read those."""
+    turns, it has the agent read those. Turns from when the clock was far
+    ahead don't count."""
     plugin(t, "x", "testserve")
 
     def turns():
@@ -32008,6 +32009,22 @@ def plugin_tell_cap(t):
         got = [e["text"].split("\n")[-1] for e in h.all("notice", sid)][-8:]
         t.check(h.all("turn", sid)[-1].get("via") == "plugin" and
                 got == ["four"] + ["more"] * 7 and len(notes()) == 2, f"read then: {got}")
+        t.check(servetell(t, h, ctl, 1, sid, "last") == 0 and
+                h.call("status") and turns() == [1, 2, 3, 4, 5], "both of its turns used up")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+    log  = t.host.join(t.state, "sessions", sid, "events.jsonl")
+    year = 365 * 86400
+    t.host.write(log, re.sub(r'"ts":([0-9]+)', lambda m: f'"ts":{int(m[1]) + year}',
+                             t.host.read(log)))
+    h = t.headless()
+    try:
+        ctl = msgnew(t, h)
+        t.check(servetell(t, h, ctl, 1, sid, "since") == 0, "told once the clock is right")
+        turnend(h, sid, 6)
+        t.check(h.all("turn", sid)[-1].get("via") == "plugin", "which starts a turn")
     finally:
         rc = h.close()
     t.check(rc == 0, f"headless exit {rc}")
