@@ -1642,6 +1642,7 @@ static void testplugservice(Test *t)
             expect(t, "reload.lock", istr(a, os_lockheld(os, x, "/p/x.lock")),
                    pass ? Str("0") : Str("1"));
             expect(t, "reload.none", ptserves(a, p), has ? Str("0/0 +0") : Str("0/0 none"));
+            expect(t, "reload.by", plugservedby(p, x), has ? Str("here") : Str{});
             ptrunnet(p, x, &seen, &net);
             expect(t, "reload.runs", ptserves(a, p), has ? Str("0/0 running") : Str("0/0 none"));
             expect(t, "reload.anew", istr(a, ptcount(p, "service 1: sleep 100000")),
@@ -1701,9 +1702,16 @@ static void testplugservice(Test *t)
         expect(t, "else.status", ptstatus(a, p, "/service"),
                "{\"state\":\"elsewhere\",\"calls\":0,\"failed\":0,\"fails\":0,\"why\":\"\","
                "\"notices\":0}");
+        expect(t, "else.by", plugservedby(p, x), "elsewhere");
+        ptrunnet(p, x, &seen, &net);
         os_unlockfile(os, lock);
         ptrunnet(p, x, &seen, &net);
-        expect(t, "else.takes", ptserves(a, p), "1/0 +3600000");
+        expect(t, "else.later", ptserves(a, p), "0/0 +30000");
+        expect(t, "else.soon", plugservedby(p, x), "here");
+        plugsubmit(p, PJ_TOOL, pttoolin(a, "tv_do", "{\"text\":\"return 60000\"}"), 0, "s1", 1);
+        ptrunnet(p, x, &seen, &net);
+        expect(t, "else.takes", ptserves(a, p), "1/0 +60000");
+        expect(t, "else.here", plugservedby(p, x), "here");
         plugfree(p);
 
         p = ptserve(os, a, x, &net, "", {});
@@ -1711,6 +1719,7 @@ static void testplugservice(Test *t)
         expect(t, "never.none", ptserves(a, p), "0/0 none");
         expect(t, "never.due", istr(a, plugdue(p)), "-1");
         expect(t, "never.status", ptstatus(a, p, "/service/state"), "\"off\"");
+        expect(t, "never.by", plugservedby(p, x), "off");
         expect(t, "never.main", istr(a, p->slots[0].ready), "1");
         plugfree(p);
     }

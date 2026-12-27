@@ -166,6 +166,14 @@ int prospero_tool(int len)
                        "Say in yours that the agent you work for should call it."), 1);
     }
 
+    // Which Prospero calls the service: no other can reach a session that
+    // is open in this one
+    Str by = jsontext(&scratch, INPUT, S("/service"));
+    if (!by.len) {
+        return reply(S("inbox: this Prospero is too old for it, as it calls no plugin's "
+                       "service: no message would come"), 1);
+    }
+
     // Those from now on, unless a session has them: then those that it
     // wasn't told of yet come to this one
     b32 again = seen.text.len && (had.len || parseint(cut(seen.text, ' ').head, 0)>=now());
@@ -179,8 +187,15 @@ int prospero_tool(int len)
     print(&o, had.len && !equals(had, sid) ?
               S(" comes to this session now, no longer to another. ") :
               S(" comes to this session from now on. "));
-    print(&o, S("Each message is a notice, which starts a new turn if yours has "
-                "ended: if there is nothing else to do, end your turn now."));
+    print(&o, equals(by, S("here")) ?
+              S("Each message is a notice, which starts a new turn if yours has "
+                "ended: if there is nothing else to do, end your turn now.") :
+              equals(by, S("elsewhere")) ?
+              S("But none can while it's open here, as another Prospero on this "
+                "computer waits for them: tell the user that they come once that "
+                "one has quit, or this session is closed here.") :
+              S("But none can during this run: they come once it's over, for as "
+                "long as Prospero is open, its window or a host."));
     return reply(outstr(&o), 0);
 }
 

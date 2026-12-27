@@ -5654,12 +5654,13 @@ static PlugResult plugfailure(Str why)
 
 // One of its tool calls ended well, and may have written what its service
 // looks for: the next call of that is made at once, unless it waits out a
-// failure.
+// failure, also where another engine called it until just now.
 static void plugservewake(Plugin *p)
 {
     i64 soon = p->svbegan + PLUG_TICKS;
-    p->svtool = 1;
-    p->svdue  = p->svfails || p->svdue<soon ? p->svdue : soon;
+    p->svtool   = 1;
+    p->svdue    = p->svfails || p->svdue<soon ? p->svdue : soon;
+    p->svlockat = 0;
 }
 
 // A job ends: its result to the engine, and the job gone.
@@ -6001,6 +6002,20 @@ static b32 plugserves(Plugin *p)
 static b32 plugserving(Plugin *p)
 {
     return plugserves(p) && !p->svelse;
+}
+
+// Where its service is called, for its tools' input: "here", which may be
+// soon, "elsewhere", by another engine, or "off", not by this one. Null
+// without a service, but not for a module on its way, which may have one.
+static Str plugservedby(Plugin *p, Arena scratch)
+{
+    if (!p->hasservice && p->state!=PLUGIN_FETCHING) {
+        return {};
+    } else if (!p->conf.lockpath.len) {
+        return "off";
+    }
+    b32 other = p->svlock<0 && os_lockheld(p->os, scratch, p->conf.lockpath);
+    return other ? Str("elsewhere") : Str("here");
 }
 
 // When its service needs a step next, with none of its calls running, in

@@ -22421,9 +22421,12 @@ static Str plugallowed(Session *s)
 // The judgment of a call's input, as prospero_on_tool_call takes it,
 // and prospero_tool: input the arguments parsed, null if they don't
 // parse, and s null for a call of the user's own that acts for no session
-// (debughost.cpp). A subagent's names its parent, here or on another host.
-static Str pluginputof(Session *s, Arena *a, Str id, Str name, Str args, Json *input)
+// (debughost.cpp). A subagent's names its parent, here or on another host,
+// and that of p's tool, null for a judgment, where p's service is called.
+static Str pluginputof(Session *s, Arena *a, Str id, Str name, Str args, Json *input,
+                       Plugin *p)
 {
+    Str     by  = p ? plugservedby(p, *a) : Str{};
     Str     cwd = s ? s->cwd : Str("");
     Buf     b(a, 256 + 2*args.len + cwd.len);
     JsonOut w = {&b};
@@ -22443,18 +22446,21 @@ static Str pluginputof(Session *s, Arena *a, Str id, Str name, Str args, Json *i
     if (parent.len) {
         putstrkey(&w, "parent", parent);
     }
+    if (by.len) {
+        putstrkey(&w, "service", by);
+    }
     putend(&w);
     return finish(&b);
 }
 
 // Of a session's call: input as given, or as its arguments parse if not.
-static Str pluginput(Session *s, Arena *a, Block *c, Json *input = 0)
+static Str pluginput(Session *s, Arena *a, Block *c, Json *input = 0, Plugin *p = 0)
 {
     if (!input) {
         JsonDoc d = jsonparse(a, c->args);  // scratch, as the result is
         input = d.ok ? d.root : 0;
     }
-    return pluginputof(s, a, c->id, c->name, c->args, input);
+    return pluginputof(s, a, c->id, c->name, c->args, input, p);
 }
 
 // Before the current call runs: 1 if it may (no plugin judges it, they
@@ -23533,7 +23539,7 @@ static b32 plugtoolcall(Session *s, Arena scratch, PlugTool *pt)
     s->agentnotes = {};
     s->agentmore  = 0;
     if (!why.len) {
-        why = plugsubmit(p, PJ_TOOL, pluginput(s, &scratch, c, r.root),
+        why = plugsubmit(p, PJ_TOOL, pluginput(s, &scratch, c, r.root, p),
                          os_ticks(e->os) + p->conf.tooltimeout, s->sid, serial);
     }
     if (why.len) {

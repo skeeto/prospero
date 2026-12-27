@@ -1298,7 +1298,8 @@ static void debugrunnext(Engine *e, Arena scratch, PlugDebug *d)
         Buf      b(&scratch, 32);
         print(&b, "debug-");
         print(&b, x->id);
-        Str      in = pluginputof(s, &scratch, finish(&b), x->name, x->args, input);
+        Str      in = pluginputof(s, &scratch, finish(&b), x->name, x->args, input,
+                                  x->judge ? 0 : p);
         why = plugsubmit(p, x->judge ? PJ_JUDGE : PJ_TOOL, in, 0, x->sid, -x->id, {}, 1);
         if (!why.len) {
             pluglogf(p, PLOG_HOST, "a call is run from the debugger: ",

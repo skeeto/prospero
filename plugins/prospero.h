@@ -889,15 +889,21 @@ int prospero_on_tool_call(int len);
 // Handlers: providers
 
 // Run one of the tools the manifest offers, in a worker instance. Input
-// as prospero_on_tool_call's, with name the tool's. The result for the
-// model is the reply, or the reply body when one is set (16 MiB at
-// most), as text: the model reads its first 50 KiB, and the whole is
-// kept in a file it may read. The user sees the reply too, unless
-// prospero_display gave the row something else to show. Returns 0, or anything else for a failed
-// call, the result saying why. Its deadline is [plugin] tool_timeout,
-// and the user stopping the turn cancels it (see Waiting). It may wait,
-// may act for the agent (agent_*), and may ask for its session's
-// compaction (prospero_compact).
+// as prospero_on_tool_call's, with name the tool's, and for a plugin with
+// a service of its own (prospero_service), "service", where it's called:
+// "here", by this Prospero, "elsewhere", by another on the state
+// directory, whose notices can't reach a session while that is open here,
+// or "off", not by this one, as in "prospero run". A Prospero too old to
+// call one leaves it out.
+//
+// The result for the model is the reply, or the reply body when one is
+// set (16 MiB at most), as text: the model reads its first 50 KiB, and
+// the whole is kept in a file it may read. The user sees the reply too,
+// unless prospero_display gave the row something else to show. Returns 0,
+// or anything else for a failed call, the result saying why. Its deadline
+// is [plugin] tool_timeout, and the user stopping the turn cancels it
+// (see Waiting). It may wait, may act for the agent (agent_*), and may
+// ask for its session's compaction (prospero_compact).
 PROSPERO_EXPORT_(prospero_tool)
 int prospero_tool(int len);
 

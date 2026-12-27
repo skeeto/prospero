@@ -9027,7 +9027,7 @@ sc_plugin_tool_failed = sc_command_calls
 sc_plugin_tool_judged = sc_command_calls
 sc_plugin_github = sc_command_calls
 sc_plugin_ntfy = sc_command_calls
-sc_plugin_inbox = sc_command_calls
+sc_plugin_inbox = sc_plugin_inbox_two = sc_command_calls
 sc_plugin_agent_read = sc_command_calls
 sc_plugin_agent_write = sc_command_calls
 sc_plugin_agent_ask = sc_command_calls

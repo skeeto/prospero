@@ -34426,6 +34426,57 @@ def plugin_inbox(t):
     t.check(NTFY_TOKEN not in pluglog(t, "inbox") + str(h.events), "which shows nowhere")
 
 
+@scenario(bound=40)
+def plugin_inbox_two(t):
+    """The inbox example where another Prospero calls its service, which
+    can't reach a session while it's open in this one: the tool says so,
+    and what is sent meanwhile comes once the session is closed. So it is
+    in a run of one prompt, whose session has them once it's over."""
+    topic = t.nonce
+    plugin(t, "inbox", "inbox", topic=topic, _hosts="ntfy.sh", _tool_timeout="2")
+    env = webenv(t)
+    asked = f"What is published to https://ntfy.sh/{topic} comes to this session "
+
+    def told(h, sid, turn, text):
+        end = turnend(h, sid, turn)
+        got = [e["text"] for e in h.all("notice", sid)]
+        t.check(end["why"] == "done" and h.all("turn", sid)[-1].get("via") == "plugin" and
+                f"\n{text}\n" in got[-1], f"told {got}")
+
+    r = t.run(plugcalls(("inbox", {})), env=env)
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    text = r.all("tool.end")[-1]["text"]
+    t.check(text.startswith(asked + "from now on. But none can during this run: "), f"run: {text}")
+    ntfysend(topic, "To the run.")
+    a, b = t.headless(env=env), None
+    try:
+        told(a, r.sessions()[0], 2, "To the run.")
+        ctl = msgnew(t, a)
+        b = t.headless(env=env)
+        sid = msgnew(t, b)
+        b.send("prompt", sid=sid, text=plugcalls(("inbox", {})))
+        turnend(b, sid, 1)
+        text = b.all("tool.end", sid)[-1]["text"]
+        t.check(text.startswith(asked + "now, no longer to another. But none can while it's "
+                                        "open here, as another Prospero "), f"elsewhere: {text}")
+        ntfysend(topic, "While open.")
+        end = time.monotonic() + 15
+        while "a message waits, as its session can't be told now" not in pluglog(t, "inbox"):
+            t.check(time.monotonic() < end, f"it waits: {pluglog(t, 'inbox')!r}")
+            time.sleep(0.05)
+        t.check(not b.all("notice", sid), f"told there: {b.all('notice', sid)}")
+        rc, b = b.close(), None
+        t.check(rc == 0, f"headless exit {rc}")
+        # Not its to stop, but a call that ends well: the next comes at once
+        a.send("prompt", sid=ctl, text=plugcalls(("inbox", {"stop": True})))
+        told(a, sid, 2, "While open.")
+    finally:
+        if b:
+            b.close()
+        rc = a.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
 GH_TOKEN = "ghp-test-0f1e2d3c4b5a"
 
 
