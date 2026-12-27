@@ -22,7 +22,10 @@
 // Each call asks ntfy for all since seen, so nothing is lost between two
 // calls, nor while Prospero isn't running, as long as ntfy keeps it (12
 // hours, by default). A message is noted there once it's told, so one may
-// be told twice, if the call ends in between, but none is left out.
+// be told twice, if the call ends in between, but none is left out. Only
+// one that was scheduled may be: ntfy publishes it a few seconds late,
+// with the time it was due, so if that's between two calls, and a later
+// message was told already, it isn't asked for.
 //
 // Whoever knows the topic can write to your agent. It's told that such
 // text comes from outside (PROSPERO_OUTSIDE), which helps, and is no
