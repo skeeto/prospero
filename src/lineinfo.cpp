@@ -70,6 +70,7 @@ struct LineInfo {
     Slice<LineTable> tables;  // by offset, none by a map
     Slice<i32>       names;   // places in files, -1 for none
     b32              map;     // by a source map, which marks no prologues
+    b32              cut;     // some of the lines have no place (dbgplaces)
     Str              err;     // why there are no rows
 };
 

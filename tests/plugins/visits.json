@@ -1,0 +1,8 @@
+{
+  "name": "visits",
+  "version": "1",
+  "description": "A plugin for the tests of Prospero's debugger, whose lines say how often they run.",
+  "tools": [
+    {"name": "visits", "readonly": true, "description": "Calls each function."}
+  ]
+}

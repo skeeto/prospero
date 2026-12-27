@@ -850,9 +850,8 @@ static DwInfo dwindex(Arena *perm, Arena scratch, LineInput *in, LineInfo *li)
     return r;
 }
 
-// The innermost call whose code a byte of the module's file is, by place
-// in calls, or -1.
-static i32 dwcallat(DwInfo *d, iz off)
+// The first span that begins past an offset, by place.
+static iz dwspanfrom(DwInfo *d, iz off)
 {
     iz lo = 0;
     for (iz hi = d->spans.len; lo < hi;) {
@@ -863,7 +862,15 @@ static i32 dwcallat(DwInfo *d, iz off)
             hi = mid;
         }
     }
-    return lo ? d->spans[lo-1].call : -1;
+    return lo;
+}
+
+// The innermost call whose code a byte of the module's file is, by place
+// in calls, or -1.
+static i32 dwcallat(DwInfo *d, iz off)
+{
+    iz s = dwspanfrom(d, off);
+    return s ? d->spans[s-1].call : -1;
 }
 
 static DwDie dwcalldie(DwInfo *d, i32 call)

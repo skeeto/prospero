@@ -37,6 +37,27 @@ static u8 vr_returnso[] = {
 static u8 vr_returnsource[] = {
     #embed "../../tests/plugins/returns.c"
 };
+static u8 vr_ways[] = {
+    #embed "../../tests/plugins/ways.wasm"
+};
+static u8 vr_wayso[] = {
+    #embed "../../tests/plugins/wayso.wasm"
+};
+static u8 vr_waysource[] = {
+    #embed "../../tests/plugins/ways.c"
+};
+static u8 vr_visits[] = {
+    #embed "../../tests/plugins/visits.wasm"
+};
+static u8 vr_visitsog[] = {
+    #embed "../../tests/plugins/visitsog.wasm"
+};
+static u8 vr_visitso[] = {
+    #embed "../../tests/plugins/visitso.wasm"
+};
+static u8 vr_visitsource[] = {
+    #embed "../../tests/plugins/visits.c"
+};
 static u8 vr_zeroedo[] = {
     #embed "../../tests/plugins/zeroedo.wasm"
 };
@@ -1540,6 +1561,78 @@ static void testvarreturns(Test *t, Arena *a)
     }
 }
 
+// A breakpoint stops whichever way the program comes to its line, and steps
+// through a loop don't stop where it doesn't come, at a return before it. The
+// optimized build has both conditions in one instruction, at none of theirs.
+static void testvarways(Test *t, Arena *a)
+{
+    static struct { b32 opt; Str at; Str breaks; Str script; Str want; } all[] = {
+        {0, "one", "one", "ccc", "!arms:one, !arms:one, over"},
+        {1, "one", "one", "ccc", "over"},
+        {0, "for", "", "oooooooooo",
+         "total:add, total:count, total:for, total:add, total:count, total:for, "
+         "total:add, total:count, total:for, total:result"},
+        {1, "for", "", "oooooooooo",
+         "total:count, total:add, total:for, total:count, total:add, total:for, "
+         "total:count, total:add, total:for, total:result"},
+    };
+    for (iz i = 0; i < countof(all); i++) {
+        Arena  x    = *a;
+        Str    wasm = all[i].opt ? Str{vr_wayso, countof(vr_wayso)} : Str{vr_ways, countof(vr_ways)};
+        DbRig *r    = vrcall(dbrig(&x, wasm), {vr_waysource, countof(vr_waysource)},
+                             "/prospero/tests/plugins/ways.c", "ways");
+        Str    is   = concat(&x, all[i].opt ? Str("wayso:") : Str("ways:"), all[i].script);
+        if (expect(t, is, vrgo(r, all[i].at) ? "1" : "0", "1")) {
+            expect(t, is, vrsteps(r, all[i].breaks, all[i].script), all[i].want);
+        }
+        plugfree(r->p);
+    }
+}
+
+// How often a breakpoint on a line stops the guest, as the line says that it
+// comes there: without a dash in optimized code, and with a plus at -O2.
+static void testvarvisits(Test *t, Arena *a)
+{
+    static struct { Str name; Str wasm; i32 level; } all[] = {
+        {"visits",   {vr_visits,   countof(vr_visits)},   0},
+        {"visitsog", {vr_visitsog, countof(vr_visitsog)}, 1},
+        {"visitso",  {vr_visitso,  countof(vr_visitso)},  2},
+    };
+    for (iz i = 0; i < countof(all); i++) {
+        i32 line = 1;
+        for (Str rest = {vr_visitsource, countof(vr_visitsource)}; rest.len; line++) {
+            Cut c     = cut(rest, '\n');
+            iz  at    = find(c.head, "//@");
+            Str tag   = at<0 ? Str{} : trim(cuthead(c.head, at+3));
+            b32 plain = startswith(tag, "-");
+            b32 fast  = tag.len && tag[tag.len-1]=='+';
+            Int want  = parseint(cuthead(takehead(tag, tag.len-fast), plain));
+            rest = c.tail;
+            if (!want.ok || (plain && all[i].level) || (!fast && all[i].level>1)) {
+                continue;
+            }
+            Arena    x = *a;
+            DbRig   *r = dbrig(&x, all[i].wasm);
+            DbgBreak b = {};
+            i32      n = 0;
+            b.id     = 1;
+            b.source = "/prospero/tests/plugins/visits.c";
+            b.line   = line;
+            b.text   = dbgtext(c.head);
+            dbgkeep(r->os, &r->d, push(&x, Slice<DbgBreak>{}, b), r->x);
+            dbload(r);
+            dbtool(r, "visits");
+            for (dbrun(r); plugheld(r->p) && n<100; n++) {
+                dbgo(r, GO_ON);
+                dbrun(r);
+            }
+            expect(t, concat(&x, concat(&x, all[i].name, ":"), istr(&x, line)), istr(&x, n),
+                   istr(&x, want.val));
+            plugfree(r->p);
+        }
+    }
+}
+
 // Variables that begin as zeros and are then filled in: that constant isn't
 // their value, but a union's is, and that of a struct without an array.
 static void testvarzeroed(Test *t, Arena *a)
@@ -1596,6 +1689,8 @@ static void test_dwarfvars(Test *t)
     testvarinlines(t, &a, "inlines",  {vr_inlines,  countof(vr_inlines)},  0);
     testvarinlines(t, &a, "inlineso", {vr_inlineso, countof(vr_inlineso)}, 1);
     testvarreturns(t, &a);
+    testvarways(t, &a);
+    testvarvisits(t, &a);
     testvarzeroed(t, &a);
     testvarclasses(t, &a, "classes", {vr_classes, countof(vr_classes)});
     a = t->perm;

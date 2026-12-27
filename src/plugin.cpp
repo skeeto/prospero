@@ -4646,7 +4646,7 @@ static void plugstepgo(PlugSlot *s, i32 how)
 {
     b32 few = s->step.how && s->step.how!=SWASHM_STEP_INTO;
     if (few && !s->stepleft && s->step.up.depth && s->step.how==SWASHM_STEP_OUT &&
-            s->step.in.at==I64MAX) {
+            s->step.in.at==I64MAX && !s->step.in.was) {
         s->stepleft = 1;  // its line is done, so the rest of the call is nothing to it
         plugstepmark(s, 1);
     }
@@ -4887,6 +4887,7 @@ static i32 plugstepin(PlugSlot *s, i32 how, b32 rest, swashm_DebugFrame *f, iz n
     s->step.how  = how;
     s->step.rest = rest;
     s->step.in   = in;
+    s->step.in.was = dbgturning(&p->src, p->places, in) ? in.at : 0;
     s->step.up   = dbgcaller(&p->src, &p->vars, in);
     s->step.out  = c<0 ? DbgLine{} : plugamid(p, f+c, in.depth-c, f[c].frame.offset);
     s->stepsites[0] = swashm_debugfunc(p->module, in.func).start;

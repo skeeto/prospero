@@ -391,8 +391,9 @@ static void testdebugplaces(Test *t, Arena *a, Str wasm)
     plugfree(p);
 }
 
-// An optimized build's: a call inlined has lines of its own, and a line's
-// second statement, in another column, is for steps alone (*).
+// An optimized build's: a call inlined has lines of its own, one of which
+// clang marked no statement on, and a line's second statement, in another
+// column, is for steps alone (*).
 static void testdebuginlined(Test *t, Arena *a)
 {
     DbRig *r = dbrig(a, {li_lineso, countof(li_lineso)});
@@ -407,7 +408,7 @@ static void testdebuginlined(Test *t, Arena *a)
         print(&b, p->places[i].flags&PLACE_BREAK ? Str("") : Str("*"));
     }
     expect(t, "debug.inlined", finish(&b), "lines.c:27 lines.c:29 lines.c:32 lines.c:32* "
-           "lines.c:22 lines.h:7 lines.c:23");
+           "lines.c:22 lines.h:7 lines.h:8 lines.c:23");
     plugfree(p);
 }
 
@@ -593,8 +594,13 @@ static void testdebugshapes(Test *t, Arena *a)
         // Another line at the place, and that of another file
         {"0:4.1 13:5.3 14:6.9 25:6.9",   "0:4 5:4* 14:6 25:6"},
         {"0:4.1 13:5.3 14:5.9f 25:5.9f", "0:4 5:4* 14:5f 25:5f"},
-        // A turn's line may have no statement, or be a library's, or none
-        {"0:4.1 3:7.1x 14:5.1",          "0:4 5:7* 14:5"},
+        // A line without a statement has one at its first row, and any in
+        // that column that aren't more of it
+        {"0:4.1 3:7.1x 14:5.1",          "0:4 5:7 14:5"},
+        {"0:4.1 14:5.1x 22:6.1 25:5.1x", "0:4 5:4* 14:5 23:6 25:5"},
+        {"0:4.1 14:5.1x 22:5.1x 25:6.1", "0:4 5:4* 14:5 25:6"},
+        {"0:4.1 14:5.1x 22:6.1 25:5.3x", "0:4 5:4* 14:5 23:6"},
+        // A turn's line may be a library's, or none
         {"0:4.1 1:7.1l 14:5.1",          "0:4 14:5"},
         {"0:4.1 1:4.1e 14:5.1",          "0:4 14:5"},
         {"0:4.1 1:0.0x 14:5.1",          "0:4 5:4* 14:5"},   // the line before goes on
@@ -608,6 +614,11 @@ static void testdebugshapes(Test *t, Arena *a)
         // else at the statement before, if that does more
         {"0:5.9 10:5.1 14:6.1",          "0:5 5:5* 14:6"},
         {"0:5.9x 10:5.1 14:6.1",         "5:5* 10:5! 14:6"},
+        // LLVM gives an end the place of some branch before it, which is no
+        // line's of what follows
+        {"0:4.1 10:5.1 12:4.1 14:6.1",   "0:4 5:4* 10:5! 14:6"},
+        {"0:4.1 10:5.1 12:5.1",          "0:4 5:4* 10:5!"},
+        {"0:4.1 10:5.1 12:5.3",          "0:4 5:4* 14:5"},   // though one of its own may be
         {"0:4.1 10:5.9 28:5.1 31:6.1",   "0:4 5:4* 28:5! 31:6"},
         // A line's breakpoint is its first column's
         {"0:4.1 14:5.2 23:5.7 25:5.2",   "0:4 5:4* 14:5 23:5* 25:5"},
@@ -1111,17 +1122,22 @@ static Str dbload1(Arena *a, DbRig **out, Str wasm, Str mode, Str at)
 }
 
 // Have a row of a line, by its column, begin a statement in another, or
-// none, in a build that has yet to run.
+// none, in a build that has yet to run. A statement has all of its code in
+// that column then, up to the next.
 static void dbedit(DbRig *r, Str name, i32 col, i32 to, b32 stmt)
 {
     Plugin *p    = r->p;
     i32     file = linesource(&p->src, DB_SOURCE);
+    b32     more = 0;
     for (iz i = 0; i < p->src.rows.len; i++) {
-        LineRow *l = &p->src.rows[i];
-        if (l->file==file && l->line==dbnumber(name) && l->col==(u32)col) {
+        LineRow *l  = &p->src.rows[i];
+        b32      is = l->file==file && l->line==dbnumber(name);
+        b32      it = is && l->col==(u32)col;
+        more = it ? stmt : more && is && !(l->flags & LINE_STMT);
+        if (it) {
             l->flags = stmt ? (u32)LINE_STMT : 0;
-            l->col   = (u32)to & 0xffffff;
         }
+        l->col = it || more ? (u32)to & 0xffffff : l->col;
     }
     os_release(p->os, p->placeregion);
     plugplaces(p, r->x);
@@ -1152,8 +1168,8 @@ static void testdebugedits(Test *t, Arena *a, Str wasm)
         DbRig *r = dbrig(&b, wasm);
         dbbreak(r, "both");
         dbload(r);
-        dbedit(r, "both", 24, 13, 1);
         dbedit(r, "both", 31, 13, 1);
+        dbedit(r, "both", 24, 13, 1);
         expect(t, "debug.edits.both", istr(&b, dbstops(r, "both").len), "3");
         dbtool(r, "both");
         expect(t, "debug.edits.both.stop", dbrun(r), "breakpoint both");
@@ -1169,8 +1185,8 @@ static void testdebugedits(Test *t, Arena *a, Str wasm)
         DbRig *r = dbrig(&b, wasm);
         dbbreak(r, "leavefor");
         dbload(r);
-        dbedit(r, "leavefor", 21, 14, 1);
         dbedit(r, "leavefor", 35, 14, 1);
+        dbedit(r, "leavefor", 21, 14, 1);
         Slice<i64> stops = dbstops(r, "leavefor");
         expect(t, "debug.edits.loop", istr(&b, stops.len), "3");
         dbtool(r, "leave");
