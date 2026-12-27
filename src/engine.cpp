@@ -18283,6 +18283,20 @@ static b32 mcpprojgate(Session *s, Arena scratch)
     return 0;
 }
 
+// Somebody is there to ask now: servers left out as nobody was, as in a
+// turn that a message began, are asked about before the next request.
+// One that the user denied has a grant that says so.
+static void mcpaskagain(Session *s)
+{
+    iz left = 0;
+    for (iz i = 0; i < s->mcpsaid.len; i++) {
+        if (startswith(s->mcpsaid[i], "ok:")) {
+            s->mcpsaid[left++] = s->mcpsaid[i];
+        }
+    }
+    s->mcpsaid.len = left;
+}
+
 // The project's ask answered (resolve). A cancel decides nothing, so
 // that the next turn asks again.
 static void mcpprojresolve(Session *s, Arena scratch, b32 allow, i32 by, b32 always)
@@ -32888,6 +32902,9 @@ static void cmdopen(Engine *e, Arena scratch, i64 id, Json *j)
     if (att->type != JSON_MISSING) {
         s->attended = jsonflag(att, 0);
         unattend(e, scratch);  // nobody is left to answer it, or its subagents
+    }
+    if (s->attended) {
+        mcpaskagain(s);
     }
     sendsnapshot(s, scratch);
     s->closed = 0;

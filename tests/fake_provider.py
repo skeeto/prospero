@@ -3980,6 +3980,7 @@ def sc_mcp_http_two(model, n, req):
 
 
 sc_mcp_project_policy = sc_mcp_project
+sc_mcp_project_opened = sc_mcp_project
 sc_mcp_project_always = sc_mcp_project
 sc_mcp_project_trust = sc_mcp_project
 sc_mcp_project_config = sc_mcp_project

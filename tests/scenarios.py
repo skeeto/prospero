@@ -21644,6 +21644,33 @@ def mcp_project_policy(t):
     t.check(not mcplog(t), "never started")
 
 
+@scenario(bound=20)
+def mcp_project_opened(t):
+    """A project's servers that were left out while nobody was there to
+    ask are asked about once the user has opened the session."""
+    mcpproject(t)
+    h = t.headless(env=mcpenv(t, MCP_WORD="w"))
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        h.send("prompt", sid=sid, text="go")
+        t.check(ended(h, sid, 1)["why"] == "done" and
+                [e["by"] for e in h.all("answer", sid)] == ["policy"], "left out, unattended")
+        t.check(h.call("open", sid=sid, attended=1).get("ok") == 1, "opened")
+        seen = h.all("ask", sid)[-1]["seq"]
+        h.send("prompt", sid=sid, text="again")
+        ask = nextask(h, sid, seen)
+        t.check(ask["kind"] == "mcp.project", f"asked: {ask}")
+        h.call("answer", sid=sid, req=ask["req"], decision="deny")
+        t.check(ended(h, sid, 2)["why"] == "done", "denied, the turn goes on")
+        t.check(h.call("open", sid=sid, attended=1).get("ok") == 1, "opened again")
+        h.send("prompt", sid=sid, text="once more")
+        t.check(ended(h, sid, 3)["why"] == "done" and h.all("ask", sid)[-1]["seq"] == ask["seq"],
+                "the user's no holds")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
 @scenario(bound=30)
 def mcp_project(t):
     """Attended: allowed for the session, the server runs in the folder of
