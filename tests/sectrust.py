@@ -24,7 +24,9 @@ And what the libraries under the edge once got wrong over TLS:
 
 - many requests at once, each on a thread of its own, as the harness
   makes them, all get their response;
-- a response that comes before the whole request is out is read.
+- a response that comes before the whole request is out is read;
+- one that says no length ends as the server closes, which one that is
+  shorter than it says doesn't.
 
 With --net, real servers too: good ones answer (api.anthropic.com's
 401 needs no key), and badssl.com's bad chains fail, saying why.
@@ -38,6 +40,7 @@ import http.server
 import os
 import random
 import shutil
+import socket
 import ssl
 import subprocess
 import sys
@@ -217,6 +220,17 @@ def pem(der):
 
 class Quiet(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
+        if self.path in ("/closed", "/gone", "/short"):
+            self.send_response(200)
+            if self.path == "/short":
+                self.send_header("Content-Length", "100")
+            self.end_headers()
+            self.wfile.write(b"to the end")
+            if self.path == "/gone":
+                socket.socket.shutdown(self.connection, socket.SHUT_RDWR)
+            else:
+                self.connection.unwrap()  # tells so first, as TLS has it
+            return
         self.send_response(200)
         self.send_header("Content-Length", "2")
         self.end_headers()
@@ -332,6 +346,12 @@ def local(t, dir):
                  ["200, 1600 times"])
         t.expect("a response before the request is out",
                  t.edge("post", str(16 << 20), aurl, root), True, ["413"])
+        t.expect("a response that ends as the server closes",
+                 t.edge("get", aurl + "closed", root), True, ["200"])
+        t.expect("a response that ends as the server hangs up",
+                 t.edge("get", aurl + "gone", root), True, ["200"])
+        t.expect("a response shorter than it says", t.edge("get", aurl + "short", root),
+                 False, ["Failed to read"])
         wurl = f"https://localhost:{wsrv.server_address[1]}/"
         t.expect("handshake, another name", t.edge("get", wurl, root), False,
                  ["not for localhost" if MAC else "does not match"])

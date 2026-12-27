@@ -1,13 +1,20 @@
-# cpp-httplib 0.43 over mbedTLS looks whether the server hung up, before
-# each write and once a request is out, by reading a byte, and it dropped
-# that byte. If the response had begun to come by then, from a server
-# nearby or one that answers before it has read the whole request (a 413),
-# it lost its first byte, and the request failed: "Failed to read
-# connection". This is cpp-httplib's own fix (its commit 2fa0417, in 0.51):
-# the byte is kept for the next read. A version that has it is copied as it
-# is, and one where the functions are not found as they were fails the
-# configure. The patched header is a copy, in the build tree, as a bundled
-# deps/cpp-httplib may be read-only (the container builds mount it so).
+# Two faults of cpp-httplib 0.43 over mbedTLS, with its own fixes:
+#
+# - It looks whether the server hung up, before each write and once a
+#   request is out, by reading a byte, and it dropped that byte. If the
+#   response had begun to come by then, from a server nearby or one that
+#   answers before it has read the whole request (a 413), it lost its first
+#   byte, and the request failed: "Failed to read connection". The byte is
+#   kept for the next read now (its commit 2fa0417, in 0.51).
+# - A response with neither a length nor chunks ends as the server closes.
+#   That was taken for a failure to read, and the whole response dropped,
+#   whether the server told so first, as TLS has it (close_notify), or just
+#   hung up. Both are an end now (as in 0.44), as over plain http.
+#
+# A version that has one is left as it is there, and one where the
+# functions are not found as they were fails the configure. The patched
+# header is a copy, in the build tree, as a bundled deps/cpp-httplib may be
+# read-only (the container builds mount it so).
 #
 #   cmake -DSRC=<cpp-httplib source dir> -DDST=<dir> -P httplib-peek.cmake
 
@@ -104,6 +111,24 @@ if(NOT text MATCHES "has_peeked_byte")
     return false;
   }
   if (ret == MBEDTLS_ERR_SSL_WANT_READ) { return false; }
+]==])
+endif()
+
+if(NOT text MATCHES "err.code == ErrorCode::PeerClosed[)] { return 0; }")
+  swap([==[
+  impl::mbedtls_last_error() = ret;
+  return -1;
+}
+
+inline ssize_t write(session_t session, const void *buf, size_t len,
+]==] [==[
+  impl::mbedtls_last_error() = ret;
+  // PROSPERO_PATCHED: the server's notice that it closes ends the data
+  if (err.code == ErrorCode::PeerClosed) { return 0; }
+  return -1;
+}
+
+inline ssize_t write(session_t session, const void *buf, size_t len,
 ]==])
 endif()
 
