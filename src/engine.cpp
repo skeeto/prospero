@@ -26450,6 +26450,8 @@ static void beginturn(Session *s, Arena scratch, Str via)
     s->heldreport = {};  // a new turn reports anew (heldnudge)
     turnvia(s, via);
     s->wake = 0;  // set again by what comes from here on
+    // The agent says nothing in a compaction's own turn, and waits on
+    s->svturn += via=="compact" && s->svturn && s->svturn==s->turn;
     s->turn++;
     {
         Arena a = scratch;

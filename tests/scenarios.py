@@ -36294,6 +36294,27 @@ def plugin_summary_waiting(t):
 
 
 @scenario(conf=BIG, bound=30, alone=True)
+def plugin_summary_service(t):
+    """So does one that waits to be told something by a plugin that works
+    by itself, whose tool it called."""
+    bigfiles(t, 8, 256)
+    plugin(t, "x", "testplug", mode="summarytitle")
+    plugin(t, "y", "testserve")
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        h.send("prompt", sid=sid, text="read them")
+        t.check(ended(h, sid, 1)["why"] == "done", "the turn that waits")
+        renamed(t, h, sid, 0)
+        t.check(ended(h, sid, 2)["why"] == "done", "the summary's own turn")
+        rec, = h.all("compact", sid)
+        t.check(rec.get("kept") == [h.all("user", sid)[0]["seq"]], f"what stays {rec}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(conf=BIG, bound=30, alone=True)
 def plugin_summary_jobturn(t):
     """A summary given at the end of a turn that waits for a background
     job, for the next turn, is used as the job's end starts that one: the

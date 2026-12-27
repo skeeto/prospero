@@ -9417,6 +9417,20 @@ def sc_plugin_summary_wait(model, n, req):
 
 sc_plugin_summary_waiting = sc_plugin_summary_wait
 sc_plugin_summary_jobturn = sc_plugin_summary_wait
+
+
+def sc_plugin_summary_service(model, n, req):
+    # Eight big reads, a question by the tool of a plugin that works by
+    # itself, and an answer that waits for what comes of it
+    k = since_user(req)
+    if k < 8:
+        yield from real_tool(model, req, n, "read", {"path": f"f{k}.txt"})
+    elif k == 8:
+        yield from real_tool(model, req, n, "tv_do", {"text": "return 3600000"})
+    else:
+        yield from real_answer(model, req, "I'll report once they reply.")
+
+
 sc_plugin_summary_subagent_b = sc_plugin_summary_wait
 
 
