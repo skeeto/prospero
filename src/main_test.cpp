@@ -39,6 +39,7 @@ struct VRoute {
     Str     body;
     Str     etag;     // sent, and a request with it gets 304
     i32     err;      // HTTP_OK, or a failure after connecting
+    b32     open;     // a stream: more may come, though none does
 };
 
 struct Os {
@@ -903,6 +904,9 @@ static Http *os_http(Os *os, HttpReq *req, Arena)
         } else if (!same && v->body.len) {
             mailpost(req->mbox, HTTP_BODY, req->id, v->body, 1);
         }
+    }
+    if (!err && v->open) {
+        return (Http *)v;
     }
     Buf d(&os->mem, 32);
     print(&d, Str{(u8 *)&err, 4});

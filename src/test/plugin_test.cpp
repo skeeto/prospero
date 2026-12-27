@@ -1492,6 +1492,25 @@ static void testplugservice(Test *t)
         plugfree(p);
     }
 
+    // The time limit ends a request it waits on without a word too, and
+    // the next call comes at once, though that one asked for a pause
+    {
+        Os     *os   = newos(a, 1<<20);
+        PlugNet net  = {};
+        Plugin *p    = ptserve(os, a, x, &net, "");
+        PtSeen  seen = {a};
+        vroute(os, "https://api.example.com/v1", 200, "", "a line\n")->open = 1;
+        ptdo(os, x, "stream 3600000 https://api.example.com/v1");
+        ptrunnet(p, x, &seen, &net);
+        expect(t, "stream.waits", ptstatus(a, p, "/service/waiting"), "\"http\"");
+        os->now += 120*PLUG_TICKS;
+        ptrunnet(p, x, &seen, &net);
+        expect(t, "stream.ended", istr(a, ptcount(p, "service 1: stream -> -10")), "1");
+        expect(t, "stream.quiet", ptlogged(a, p, "too long"), "0");
+        expect(t, "stream.next", ptserves(a, p), "1/0 running");
+        plugfree(p);
+    }
+
     // What a call may spend, renewed as it waits, but not for good; and a
     // trap, which leaves the main instance as it was
     {

@@ -1291,8 +1291,8 @@ call of one of its tools, or of its own work (below), may (120);
 `memory` is how many megabytes of
 memory it may grow to (256). A 32-bit build, as the Windows XP one,
 sets all of that aside at once, and again for a tool call that runs,
-out of the 2 GB it has for everything, so there it is 64 by default,
-and 512 at most.
+and for its own work if it does any, out of the 2 GB it has for
+everything, so there it is 64 by default, and 512 at most.
 
 A plugin has a folder of its own, `plugins/data/NAME` in the state
 directory, where it may read and write; its paths are relative to it.
@@ -1312,7 +1312,8 @@ At its timeout, a call is cancelled: the wait it is in ends with
 `PROSPERO_ECANCELED`, as does any after it, and it has a little more
 fuel (a million units) to return in. A call that returns keeps its
 plugin's instance, so a plugin that handles cancelling isn't started
-over. A recent desktop computer runs about a billion units a second:
+over, but for its own work, which is once a call returns an error. A
+recent desktop computer runs about a billion units a second:
 1000 M took 0.4 s on an Apple M4 under macOS, and 1.3 s on the same
 machine under Linux, whose build of the interpreter is slower. So the
 default 10 is a few milliseconds of computing, plenty for a policy
@@ -1361,14 +1362,14 @@ A plugin that exports `prospero_service` works by itself: Prospero
 calls it for as long as it is on, whether or not a session is open, so
 that it may wait for mail or a message, or look for news now and then.
 Each call may take `tool_timeout`. Reaching that is no failure, as
-waiting is what it is for, and it is called again, as it is once the
-pause is over that it asked for. When a call fails, the next comes a
-second later, then ever less often, up to 5 minutes apart. As nobody
-watches, a call has 60 times the plugin's `fuel` in all, and may make
-100 requests. Such work goes on only while Prospero runs, and doesn't
-keep it running: a remote's engine that is idle ends all the same
-(`[host] idle_exit`). Of the Prosperos that share a state directory one
-does it, and `prospero run` never does.
+waiting is what it is for, and it is called again at once; else it is
+when the pause it asked for is over, or an agent used one of its tools.
+When a call fails, the next comes a second later, then ever less often,
+up to 5 minutes apart. As nobody watches, a call has 60 times the
+plugin's `fuel` in all, and may make 100 requests. Such work goes on
+only while Prospero runs, and doesn't keep it running: a remote's engine
+that is idle ends all the same (`[host] idle_exit`). Of the Prosperos
+that share a state directory one does it, and `prospero run` never does.
 
 A plugin that watches, or works by itself, may leave an agent a notice,
 which the agent reads at its next request, as it reads a job's end. The

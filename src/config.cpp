@@ -1209,7 +1209,8 @@ static CfgKey cfgschema[] = {
     {"plugin", "tool_timeout", CFG_SECONDS, "120", {}, {}, "plugin",
      "Seconds a call of a tool it offers may run, or that of a skill's "
      "text take: then the call is cancelled, and the model told so. A "
-     "plugin that works by itself is called again after them"},
+     "plugin that works by itself does so in calls of as many at most, "
+     "one after another"},
     {"plugin", "remote", CFG_BOOL, "true", {}, {}, "plugin",
      "Whether the engines this computer serves that have no endpoint of "
      "their own (a container's, or a WSL or SSH host's) run it too, on "

@@ -120,9 +120,11 @@
 // imports that would wait return PROSPERO_EBADCALL instead. When a call
 // is cancelled (its turn was stopped, its deadline passed, or the plugin
 // is being unloaded), the import it waits in returns PROSPERO_ECANCELED,
-// as does every one after it at once: return soon, since the call gets
-// at most a million units of fuel more. A call that returns in time
-// keeps its instance, as any call that returns does.
+// though what it asked for may be done all the same (a file written, a
+// request sent), and so does every one after it at once, which does
+// nothing: return soon, since the call gets at most a million units of
+// fuel more. A call that returns in time keeps its instance, as any call
+// that returns does, but a prospero_service that returns an error.
 //
 // Limits. A call runs on fuel, about one unit per Wasm instruction: each
 // kind of call has a budget, renewed after each wait, so a call may wait
@@ -694,9 +696,11 @@ enum {
 // Leave the agent of session sid a notice: text, 16 KiB of UTF-8 at
 // most, which it reads at its next request, as it reads a background
 // job's end, after "Notice from the plugin NAME:". With PROSPERO_WAKE,
-// a session that is idle starts a turn for it, as for a job's end,
-// within [tools] auto_resume's turns an hour; past them, the user is
-// told, and the agent reads it at the next prompt.
+// a session that is idle starts a turn for it, as for a job's end, and
+// so does one whose turn ends before it is read, within [tools]
+// auto_resume's turns an hour; past them, the user is told, and the
+// agent reads it at the next prompt. So it does if the user stopped that
+// turn, or Prospero ended meanwhile.
 //
 // To the agent a notice reads as the user's own words would. With
 // PROSPERO_OUTSIDE, for what a stranger may have written (mail, a
@@ -713,11 +717,16 @@ enum {
 // Returns 0; PROSPERO_ENOTFOUND for no such session (deleted, say);
 // PROSPERO_EDENIED for one that nobody reads now: archived or in the
 // Trash, open in another Prospero on the same state directory, or a
-// subagent that has reported; PROSPERO_ELIMIT while 8 of the plugin's
-// notices wait unread in it, so a plugin that reacts to every record
-// gathers what it has to say, and for text over 16 KiB; PROSPERO_EINVAL
-// for empty text or unknown flags; PROSPERO_EIO if it can't be loaded. A
-// notice's record ("notice", kind "plugin", with "plugin" its plugin's
+// subagent that has reported, and for any while Prospero is stopping;
+// PROSPERO_ELIMIT while 8 of the plugin's notices wait unread in it, so
+// a plugin that reacts to every record gathers what it has to say (with
+// PROSPERO_WAKE, those start a turn even so, if one may), and for text
+// over 16 KiB; PROSPERO_EINVAL for text with nothing in it to read, no
+// id, or unknown flags; PROSPERO_EIO if it can't be loaded. Who is
+// refused by PROSPERO_EDENIED, or for the 8 that wait, may be told
+// later: keep what you have to say, and try again.
+//
+// A notice's record ("notice", kind "plugin", with "plugin" its plugin's
 // name) comes when the agent reads it. Left out of what the agent reads
 // are escape sequences, and characters that people can't see but models
 // read, such as Unicode's tags.
@@ -939,34 +948,43 @@ int prospero_skill(int len);
 // failed, the reply, if set, saying why. The pause after a failure is a
 // second, and twice the last as calls go on failing, up to 5 minutes; a
 // call that ran for a minute before it failed starts that over. Two calls
-// begin at least a second apart. When a call of one of the plugin's own
-// tools ends well, a pause that isn't a failure's ends too, or there is
-// none after the call running then: so what a tool writes to a file is
-// seen soon.
+// begin at least a second apart.
+//
+// When a call of one of the plugin's own tools returns 0, a pause that
+// isn't a failure's ends, or there is none after the call running then:
+// so what a tool writes to a file is seen soon. A tool run by another
+// Prospero on the state directory, or by "prospero run", ends none:
+// where that matters, pause for a minute, not for an hour. A call that
+// is running isn't told of the tool's, so have it read such a file again
+// before it goes by what that said.
 //
 // Its time limit is [plugin] tool_timeout, and reaching it is no
 // failure, as waiting is what it is for: the import it waits in returns
-// PROSPERO_ECANCELED (see Waiting), it returns, any error then counting
-// as 0, and is called again. So a stream is opened anew every 2 minutes
-// by default, and a connection that died unnoticed lasts no longer. Ask
-// then for what came since the last message handled, and write down
-// which that is after each one, not at the end, as a cancelled call can
-// write no files. A message may then be told twice, but none is lost. A
-// call is cancelled as well when the plugin is reloaded or turned off,
-// or Prospero quits, and then not called again.
+// PROSPERO_ECANCELED (see Waiting), it returns, no matter what, and is
+// called again without a pause. So a stream is opened anew every 2
+// minutes by default, and a connection that died unnoticed lasts no
+// longer. Ask then for what came since the last message handled, and
+// write down which that is after each one, not at the end, as a
+// cancelled call can begin no write. A message may then be told twice,
+// but none is lost. A call is cancelled as well when the plugin is
+// reloaded or turned off, or Prospero quits, and then not called again.
+//
+// An agent that stops with work left is reminded to go on, but not one
+// that may be waiting for the plugin: in a turn in which it called one
+// of the plugin's tools, or read its notice.
 //
 // The instance stays from call to call, its memory with it, until a call
-// fails: what must outlast that belongs in a file. It may wait, may use
-// files and HTTP, and may leave any session's agent a notice
-// (prospero_notify), but the agent's imports (agent_*), job_read and
-// compact return PROSPERO_EBADCALL. A call may spend 60 times [plugin]
-// fuel in all, and send 100 requests, past which prospero_http_open
-// returns PROSPERO_ELIMIT.
+// fails or the plugin is loaded anew: what must outlast that belongs in
+// a file. It may wait, may use files and HTTP, and may leave any
+// session's agent a notice (prospero_notify), but the agent's imports
+// (agent_*), job_read and compact return PROSPERO_EBADCALL. A call may
+// spend 60 times [plugin] fuel in all, and send 100 requests, past which
+// prospero_http_open returns PROSPERO_ELIMIT.
 //
 // Where several Prosperos share a state directory, and with it the
 // plugin's own, one of them calls it, and another once that one ends.
-// "prospero run" never does. A delivered plugin's is called on each
-// machine that has the plugin.
+// "prospero run" and "prospero eval" never do. A delivered plugin's is
+// called on each machine that has the plugin.
 PROSPERO_EXPORT_(prospero_service)
 int prospero_service(int len);
 

@@ -9,8 +9,10 @@
 //     hang                waits again and again, cancelled or not
 //     burn                computes, and waits a little, again and again
 //     fetch N URL         opens URL up to N times, one after another
+//     stream N URL        opens URL, reads until it ends, and returns N
 //     tell FLAGS SID TEXT leaves SID's agent the notice TEXT, once,
 //                         taken or not: the file is then removed
+//     fill FLAGS SID TEXT the same, but again until one isn't taken
 //     none                calls an import it may not
 //
 // and without the file, it returns 3600000. Each call logs its number in
@@ -61,15 +63,20 @@ static i32 noted(Arena scratch, Str what, i32 got)
 }
 
 // Leave a notice as args has it, FLAGS SID TEXT, and remove file, which
-// said so. Returns what came of it.
-static i32 tell(Arena scratch, Str args, Str file)
+// said so, or with fill, as many as are taken. Returns what came of the
+// last.
+static i32 tell(Arena scratch, Str args, Str file, b32 fill)
 {
     Cut c     = cut(args, ' ');
     i32 flags = (i32)parseint(c.head, 0);
+    i32 r     = 0;
     c = cut(c.tail, ' ');
     prospero_fs_remove((char *)file.data, (int)file.len);
-    return noted(scratch, S("tell"), prospero_notify((char *)c.head.data, (int)c.head.len,
-                                                     c.tail.data, (int)c.tail.len, flags));
+    do {
+        r = prospero_notify((char *)c.head.data, (int)c.head.len, c.tail.data,
+                            (int)c.tail.len, flags);
+    } while (fill && !r);
+    return noted(scratch, S("tell"), r);
 }
 
 int prospero_init(int len)
@@ -148,8 +155,23 @@ int prospero_service(int len)
             prospero_http_close(h);
         }
         return noted(a, S("fetch"), 0);
+    } else if (equals(c.head, S("stream"))) {
+        c = cut(c.tail, ' ');
+        Out o = newout(&a);
+        print(&o, S("{\"url\": "));
+        printjson(&o, c.tail);
+        print(&o, S("}"));
+        Str req = outstr(&o);
+        i32 h   = prospero_http_open(req.data, (int)req.len, 0, 0);
+        i32 r   = h;
+        for (; h>=0 && (r = prospero_http_read(h, buf, 1<<12))>0;) {}
+        noted(a, S("stream"), r);
+        return (i32)parseint(c.head, 0);
     } else if (equals(c.head, S("tell"))) {
-        return tell(a, c.tail, S("do")) ? 3600000 : 0;
+        return tell(a, c.tail, S("do"), 0) ? 3600000 : 0;
+    } else if (equals(c.head, S("fill"))) {
+        tell(a, c.tail, S("do"), 1);
+        return 3600000;
     } else if (equals(c.head, S("none"))) {
         noted(a, S("job_read"), prospero_job_read(prospero_lit("s1"), 1, 0, buf, 16));
         noted(a, S("compact"), prospero_compact(prospero_lit("s1"), 0, 0, 0));
@@ -193,7 +215,7 @@ int prospero_on_record(int len)
         i32   n   = prospero_fs_read(prospero_lit("record"), 0, buf, 1<<12);
         Cut   c   = cut(trim((Str){buf, n<0 ? 0 : n}), ' ');
         if (equals(c.head, S("tell"))) {
-            tell(a, c.tail, S("record"));
+            tell(a, c.tail, S("record"), 0);
         }
     }
     return 0;

@@ -155,8 +155,9 @@ enum : i64 {
     // Address space, of which a 32-bit process has little: Windows XP
     // gives it 2 GiB, for its sessions too (96 MiB each) and in pieces.
     // There a plugin takes about 130 MiB, and 115 more while a worker
-    // runs, or each half as much again with a GC heap; one turned off
-    // takes PLUG_PERM alone.
+    // runs, or for good if it works by itself (prospero_service), or each
+    // half as much again with a GC heap; one turned off takes PLUG_PERM
+    // alone.
     PLUG_PERM      = (sizeof(void *)==8 ? 64 : 16) << 20,    // its own arena
     PLUG_WORK      = (sizeof(void *)==8 ? 1024 : 48) << 20,  // an instance's (work)
     PLUG_MEMORY    = (sizeof(void *)==8 ? 256 : 64) << 20,   // [plugin] memory unset,
@@ -6408,7 +6409,8 @@ static void plugslotstep(PlugSlot *s, Arena scratch, i64 now, b32 drain,
     if (s->wait.kind==PW_SLEEP && !s->wait.done && now>=s->wait.until) {
         plugwaitdone(s, 0);
     }
-    for (i32 k = 0; k<PLUG_HANDLES && s->phase!=PH_NONE && !s->paused; k++) {
+    b32 quiet = serve && s->cancel;  // its requests end with it, as unsaid
+    for (i32 k = 0; k<PLUG_HANDLES && s->phase!=PH_NONE && !s->paused && !quiet; k++) {
         PlugHttp *h = &s->http[k];
         if (h->id && !h->ended && h->deadline && now>=h->deadline) {
             plughttpfail(p, h, PLUG_ETIMEOUT, Str(" took too long, so it is stopped"));
@@ -6662,9 +6664,8 @@ static void plugslotstep(PlugSlot *s, Arena scratch, i64 now, b32 drain,
             return;  // one record a step
 
         case PH_SERVICE: {
-            // Once cancelled, an error it returns is no failure
-            i32 ms = run.status<0 ? 0 : s->result.as.i32;
-            ms     = ms<0 && s->cancel ? 0 : ms;
+            // Once cancelled, it is called again whatever it returns
+            i32 ms  = run.status<0 || s->cancel ? 0 : s->result.as.i32;
             Str why = run.status>=0 ? ms<0 ? plugservewhy(s, &scratch, ms) : Str{} :
                       s->late       ? concat(&scratch, "at its time limit, ", run.why) : run.why;
             s->phase    = PH_NONE;
