@@ -2460,6 +2460,7 @@ enum : i32 {
 enum : i32 {
     PLUG_WAKE       = 1,        // prospero_notify's and prospero_compact's flags
     PLUG_SUMMARY    = 2,        // prospero_compact's: its text is the summary
+    PLUG_OUTSIDE    = 4,        // prospero_notify's: its text comes from outside
     PLUG_NOTICEMAX  = 16 << 10, // a notice's bytes
     PLUG_FOCUSMAX   = 4 << 10,  // a compaction's focus's, as the user's
     PLUG_SUMMARYMAX = 64 << 10, // and its summary's, given by the plugin
@@ -2711,8 +2712,8 @@ static int plug_agenthttpopen(swashm_Call *c)
 
 // A notice for the agent of session sid, as JSON names it, which it
 // reads at its next request; with PLUG_WAKE, an idle session starts a
-// turn for it (engine.cpp, "Plugins' notices"). A record's call, or its
-// service's.
+// turn for it, and with PLUG_OUTSIDE, its text is a stranger's
+// (engine.cpp, "Plugins' notices"). A record's call, or its service's.
 static int plug_notify(swashm_Call *c)
 {
     PlugSlot *s = (PlugSlot *)c->user;
@@ -2733,7 +2734,7 @@ static int plug_notify(swashm_Call *c)
     } else if (len > PLUG_NOTICEMAX) {
         c->slots[0] = (u32)PLUG_ELIMIT;
         return SWASHM_OK;
-    } else if (!len || !sidlen || sidlen>256 || flags&~PLUG_WAKE) {
+    } else if (!len || !sidlen || sidlen>256 || flags&~(PLUG_WAKE|PLUG_OUTSIDE)) {
         c->slots[0] = (u32)PLUG_EINVAL;
         return SWASHM_OK;
     }

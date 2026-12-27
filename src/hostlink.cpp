@@ -1593,9 +1593,7 @@ static void farctrmail(Engine *e, Arena scratch, Record r)
     } else if (kind == FJOB_REMOVE) {
         // Its sessions kept here (ctrkeep): frontends list them
         l->removing = 0;
-        Buf   b(&scratch, 64);
-        EvOut w = evbegin(&b, {}, 0, os_time(e->os), EV_RELIST);
-        emit(e, evend(&w));
+        relisted(e, scratch);
         return;
     }
 

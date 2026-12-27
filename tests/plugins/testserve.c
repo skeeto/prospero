@@ -9,8 +9,8 @@
 //     hang                waits again and again, cancelled or not
 //     burn                computes, and waits a little, again and again
 //     fetch N URL         opens URL up to N times, one after another
-//     tell FLAGS SID TEXT leaves SID's agent the notice TEXT, once: the
-//                         file is then removed
+//     tell FLAGS SID TEXT leaves SID's agent the notice TEXT, once,
+//                         taken or not: the file is then removed
 //     none                calls an import it may not
 //
 // and without the file, it returns 3600000. Each call logs its number in
@@ -20,7 +20,9 @@
 // records, logging each.
 //
 // With setting.mode servicefail, its service's instance declines in
-// prospero_init, and with servicetrap, it traps there.
+// prospero_init, and with servicetrap, it traps there. With recordtell,
+// a record it takes does what the file record says, "tell FLAGS SID
+// TEXT" as above, and logs "record: tell -> 0".
 // Build with tests/plugins/build.py.
 //
 // This is free and unencumbered software released into the public domain.
@@ -30,13 +32,18 @@ prospero_manifest("testserve.json");
 
 static u8  rolebuf[16];
 static Str role;
-static i64 calls;
+static i64 calls;       // of the service, in its instance
+static b32 recordtell;
 
 static void note(Arena scratch, Str head, Str tail)
 {
     Out o = newout(&scratch);
-    print(&o, S("service "));
-    printi64(&o, calls);
+    if (calls) {
+        print(&o, S("service "));
+        printi64(&o, calls);
+    } else {
+        print(&o, S("record"));
+    }
     print(&o, S(": "));
     print(&o, head);
     print(&o, tail);
@@ -53,6 +60,18 @@ static i32 noted(Arena scratch, Str what, i32 got)
     return got;
 }
 
+// Leave a notice as args has it, FLAGS SID TEXT, and remove file, which
+// said so. Returns what came of it.
+static i32 tell(Arena scratch, Str args, Str file)
+{
+    Cut c     = cut(args, ' ');
+    i32 flags = (i32)parseint(c.head, 0);
+    c = cut(c.tail, ' ');
+    prospero_fs_remove((char *)file.data, (int)file.len);
+    return noted(scratch, S("tell"), prospero_notify((char *)c.head.data, (int)c.head.len,
+                                                     c.tail.data, (int)c.tail.len, flags));
+}
+
 int prospero_init(int len)
 {
     (void)len;
@@ -64,6 +83,7 @@ int prospero_init(int len)
         rolebuf[i] = r.data[i];
     }
     role = (Str){rolebuf, r.len};
+    recordtell = equals(mode, S("recordtell"));
     logstr(PROSPERO_INFO, concat(&a, S("testserve: initialized as "), role));
     if (equals(role, S("service")) && equals(mode, S("servicefail"))) {
         return reply(S("testserve declines as the service, as asked"), 1);
@@ -129,15 +149,7 @@ int prospero_service(int len)
         }
         return noted(a, S("fetch"), 0);
     } else if (equals(c.head, S("tell"))) {
-        c = cut(c.tail, ' ');
-        i32 flags = (i32)parseint(c.head, 0);
-        c = cut(c.tail, ' ');
-        i32 r = noted(a, S("tell"), prospero_notify((char *)c.head.data, (int)c.head.len,
-                                                    c.tail.data, (int)c.tail.len, flags));
-        if (!r) {
-            prospero_fs_remove(prospero_lit("do"));
-        }
-        return r;
+        return tell(a, c.tail, S("do")) ? 3600000 : 0;
     } else if (equals(c.head, S("none"))) {
         noted(a, S("job_read"), prospero_job_read(prospero_lit("s1"), 1, 0, buf, 16));
         noted(a, S("compact"), prospero_compact(prospero_lit("s1"), 0, 0, 0));
@@ -175,5 +187,14 @@ int prospero_on_record(int len)
 {
     (void)len;
     logstr(PROSPERO_INFO, S("testserve: took a record"));
+    if (recordtell) {
+        Arena a   = newarena();
+        u8   *buf = allocbytes(&a, 1<<12);
+        i32   n   = prospero_fs_read(prospero_lit("record"), 0, buf, 1<<12);
+        Cut   c   = cut(trim((Str){buf, n<0 ? 0 : n}), ' ');
+        if (equals(c.head, S("tell"))) {
+            tell(a, c.tail, S("record"));
+        }
+    }
     return 0;
 }

@@ -80,7 +80,8 @@ enum : i32 {
     EV_RELAY,     // a thin engine's model call, for a client to make
     EV_RELAYDATA, // the response to a relay.call, part by part
     EV_OFFER,     // what this engine's models are, for a thin engine
-    EV_RELIST,    // the sessions changed by no command: list them again
+    EV_RELIST,    // the sessions changed by no command, or one open in no
+                  // frontend began or ended a turn: list them again
     EV_TERM,      // a terminal's output (ptyhost.cpp)
     EV_TERMEND,   // a terminal's shell exited, its output all sent
     EV_TERMBUSY,  // a job of the shell's has the terminal, or no longer

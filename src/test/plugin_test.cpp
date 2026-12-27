@@ -1559,6 +1559,23 @@ static void testplugservice(Test *t)
         ptrunnet(p, x, &seen, &net);
         expect(t, "tell.told", istr(a, ptcount(p, "service 2: tell -> 0")), "1");
         expect(t, "tell.count", ptstatus(a, p, "/service/notices"), "1");
+
+        // From outside, as its flag says; a refusal isn't counted, and
+        // another call's flag is none of its
+        ptdo(os, x, "tell 5 s9 a letter");
+        os->now += 3600*PLUG_TICKS;
+        s = ptagent(p, x, &seen, &net);
+        expect(t, "tell.outside", s ? istr(a, plugagentreq(s)->mode) : Str("none"), "5");
+        if (s) {
+            plugagentdone(s, PLUG_EDENIED, {});
+        }
+        ptrunnet(p, x, &seen, &net);
+        ptdo(os, x, "tell 2 s9 a summary");
+        os->now += 3600*PLUG_TICKS;
+        ptrunnet(p, x, &seen, &net);
+        expect(t, "tell.refused", concat(a, istr(a, ptcount(p, "service 3: tell -> -4")),
+                                         istr(a, ptcount(p, "service 4: tell -> -6"))), "11");
+        expect(t, "tell.count again", ptstatus(a, p, "/service/notices"), "1");
         plugfree(p);
     }
 

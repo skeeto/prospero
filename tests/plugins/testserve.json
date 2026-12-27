@@ -5,9 +5,9 @@
   "settings": {
     "mode": {
       "type": "enum",
-      "choices": ["", "servicefail", "servicetrap"],
+      "choices": ["", "servicefail", "servicetrap", "recordtell"],
       "default": "",
-      "description": "servicefail: its service declines in prospero_init; servicetrap: it traps there."
+      "description": "servicefail: its service declines in prospero_init; servicetrap: it traps there; recordtell: a record it takes tells what the file record says."
     }
   },
   "tools": [

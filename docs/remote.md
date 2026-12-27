@@ -140,7 +140,8 @@ is there: listed under the runtime, offered for no new session, let go
 once its link goes down. Before the container's directory is removed,
 its sessions are copied to `STATE/sessions`, their first record without
 `remote`, so that they list as subagents of the parent here, and a
-`relist` record tells clients to list them. An engine's `t-`
+`relist` record tells clients to list them (as one does when a session
+that no client has open begins or ends a turn). An engine's `t-`
 containers left by a crash are removed when the runtime is found next
 (their sessions kept too), as is any container of its owner named
 `prospero-t-`. `[container] subagents = no` turns it off.

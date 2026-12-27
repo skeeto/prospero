@@ -2539,12 +2539,15 @@ static Str webnonce(Arena *perm, u64 r)
     return s;
 }
 
-// One of the two lines around web content: "begin" or "end".
-static void webfence(Buf *b, Str word, Str nonce)
+// One of the two lines around web content, or what else comes from
+// outside: "begin" or "end".
+static void webfence(Buf *b, Str word, Str nonce, Str what = "web content")
 {
     print(b, "--- ");
     print(b, word);
-    print(b, " web content ");
+    print(b, " ");
+    print(b, what);
+    print(b, " ");
     print(b, nonce);
     print(b, " ---");
 }

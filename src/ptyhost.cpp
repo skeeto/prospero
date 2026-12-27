@@ -3034,7 +3034,7 @@ static void termwaitend(Engine *e, Arena scratch, Term *t, i32 why)
     n.ms   = (now - t->waitat) / MS;
     n.key  = (u64)1<<63 | (u64)t->tid<<32 | (u32)seq;
     termnoticeput(s, n);
-    s->wake = 1;
+    s->wake |= WAKE_JOB;
     if (!busy(s) && !s->closed && canresume(s)) {
         autoresume(s, scratch, "terminal");
     } else if (!busy(s) && !s->closed && !e->quitting) {

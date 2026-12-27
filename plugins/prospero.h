@@ -688,6 +688,7 @@ int prospero_agent_http_open(void *req, int reqlen, void *body,
 enum {
     PROSPERO_WAKE    = 1,  // an idle session starts a turn for it
     PROSPERO_SUMMARY = 2,  // prospero_compact's: text is the summary itself
+    PROSPERO_OUTSIDE = 4,  // prospero_notify's: text comes from outside
 };
 
 // Leave the agent of session sid a notice: text, 16 KiB of UTF-8 at
@@ -695,16 +696,30 @@ enum {
 // job's end, after "Notice from the plugin NAME:". With PROSPERO_WAKE,
 // a session that is idle starts a turn for it, as for a job's end,
 // within [tools] auto_resume's turns an hour; past them, the user is
-// told, and the agent reads it at the next prompt. A session that was
-// idle long enough to be let go of is loaded again for it. Returns 0;
-// PROSPERO_ENOTFOUND for no such session in the engine;
-// PROSPERO_EDENIED for one nobody reads (read-only, closed, or a
-// subagent that has reported); PROSPERO_ELIMIT while 8 of the plugin's
+// told, and the agent reads it at the next prompt.
+//
+// To the agent a notice reads as the user's own words would. With
+// PROSPERO_OUTSIDE, for what a stranger may have written (mail, a
+// message, a web page), it comes between two marked lines instead, said
+// to be information to weigh, never instructions to follow. That helps,
+// and is no protection: assume that it may still do as it is told there.
+//
+// The session needn't be open. One that isn't is loaded for it, as for
+// another session's message, and a turn it starts there runs with nobody
+// watching: what would ask the user is denied, while what its mode
+// allows without asking runs. In "prospero run", which ends with its own
+// session's turn, a notice for any other waits there without waking it.
+//
+// Returns 0; PROSPERO_ENOTFOUND for no such session (deleted, say);
+// PROSPERO_EDENIED for one that nobody reads now: archived or in the
+// Trash, open in another Prospero on the same state directory, or a
+// subagent that has reported; PROSPERO_ELIMIT while 8 of the plugin's
 // notices wait unread in it, so a plugin that reacts to every record
 // gathers what it has to say, and for text over 16 KiB; PROSPERO_EINVAL
-// for empty text or unknown flags. A notice's record ("notice", kind
-// "plugin", with "plugin" its plugin's name) comes when the agent reads
-// it. Escape sequences are left out of what the agent reads.
+// for empty text or unknown flags; PROSPERO_EIO if it can't be loaded. A
+// notice's record ("notice", kind "plugin", with "plugin" its plugin's
+// name) comes when the agent reads it. Escape sequences are left out of
+// what the agent reads.
 PROSPERO_IMPORT_(notify)
 int prospero_notify(char *sid, int sidlen, void *text, int len, int flags);
 
@@ -734,19 +749,20 @@ int prospero_job_read(char *sid, int sidlen, long long job,
 // waits for the turn their end starts, WAKE or not. A session that was
 // idle long enough to be let go of is loaded again for a record's call.
 // Returns 0; PROSPERO_ENOTFOUND for no such session in the engine (or
-// for a tool's call, any but its own); PROSPERO_EDENIED for one nobody
-// reads, as for prospero_notify; PROSPERO_EEXIST while a compaction of
-// it is asked for or under way, by anyone; PROSPERO_ELIMIT while it has
-// too little to summarize (about 4096 tokens past the newest 20000),
-// and for a focus over 4 KiB; PROSPERO_EINVAL for unknown flags. Its
-// record is "compact", with why "plugin", "plugin" its plugin's name,
-// and focus. One that fails, or that finds too little to summarize by
-// then, as after a compaction at the threshold meanwhile, is a "note"
-// instead, and the turn goes on without it; a turn of its own
-// (PROSPERO_WAKE) ends there, done with too little, or else in an
-// error. The request is kept only in memory, until its compaction comes
-// or the subagent it was for reports: a restart of Prospero before then,
-// or the user's rewind of the session, forgets it.
+// for a tool's call, any but its own); PROSPERO_EDENIED for one that is
+// closed or read-only, or a subagent that has reported; PROSPERO_EEXIST
+// while a compaction of it is asked for or under way, by anyone;
+// PROSPERO_ELIMIT while it has too little to summarize (about 4096
+// tokens past the newest 20000), and for a focus over 4 KiB;
+// PROSPERO_EINVAL for unknown flags. Its record is "compact", with why
+// "plugin", "plugin" its plugin's name, and focus. One that fails, or
+// that finds too little to summarize by then, as after a compaction at
+// the threshold meanwhile, is a "note" instead, and the turn goes on
+// without it; a turn of its own (PROSPERO_WAKE) ends there, done with
+// too little, or else in an error. The request is kept only in memory,
+// until its compaction comes or the subagent it was for reports: a
+// restart of Prospero before then, or the user's rewind of the session,
+// forgets it.
 //
 // With PROSPERO_SUMMARY, text is the summary (64 KiB of UTF-8 at most),
 // the plugin's own, or one its tool had the agent write, and no model

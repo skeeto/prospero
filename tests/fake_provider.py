@@ -9033,6 +9033,33 @@ sc_plugin_outline = sc_command_calls
 sc_plugin_service = sc_command_calls
 sc_plugin_service_fail = sc_command_calls
 sc_plugin_service_one = sc_command_calls
+
+
+def sc_plugin_service_waits(model, n, req):
+    # Asks someone through the plugin's tool, and says it waits; then says
+    # so again with nobody asked, until it is reminded
+    said = last_user_text(req) or ""
+    if said == "ask them" and since_user(req) == 0:
+        yield from tool(model, n, "tv_do", {"text": "return 3600000"})
+    elif said.startswith("Your response says you will continue"):
+        yield from answer(model, "There is nothing to do until then.")
+    else:
+        yield from answer(model, "Noted. I'll continue when the reply comes.")
+
+
+def sc_plugin_tell(model, n, req):
+    # A notice that says "write it" has the agent do what asks the user;
+    # else the calls a prompt lists
+    said = last_user_text(req) or ""
+    if "write it" in said and since_user(req) == 0:
+        yield from tool(model, n, "write", {"path": "../asked.txt", "content": "outside"})
+    elif "write it" in said:
+        yield from answer(model, "Tried.")
+    else:
+        yield from sc_command_calls(model, n, req)
+
+
+sc_plugin_tell_run = sc_plugin_tell
 sc_plugin_notify = sc_command_calls
 sc_plugin_notify_spent = sc_command_calls
 sc_plugin_notify_limit = sc_command_calls
