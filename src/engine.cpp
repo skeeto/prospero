@@ -24355,6 +24355,7 @@ static Session *loadsession(Engine *, Arena, Str sid, Str model, Str which,
 static void forget(Engine *, Session *);
 static Str  sidecarpath(Arena *, Engine *, Str sid, Str name);
 static i64  trashedat(Engine *, Arena, Str sid);
+static i32  plugkept(Engine *, Arena, Str sid, Str plugin);
 
 struct PlugTarget {
     Session *s;
@@ -24365,8 +24366,10 @@ struct PlugTarget {
 // The session that a plugin's notice is for, by its id: in memory, or
 // brought back, or loaded, unless there is nobody to read it: one the
 // user set aside, as for a message, one that another process has, or a
-// subagent that has reported.
-static PlugTarget plugtarget(Engine *e, Arena scratch, Str sid)
+// subagent that has reported. Quiet, a notice that is to wake nobody,
+// none is loaded where as many of the plugin's wait as may: it may try
+// often, and a long log takes a while to read.
+static PlugTarget plugtarget(Engine *e, Arena scratch, Str sid, Str plugin, b32 quiet)
 {
     PlugTarget r = {};
     if (!validsid(sid)) {
@@ -24390,6 +24393,9 @@ static PlugTarget plugtarget(Engine *e, Arena scratch, Str sid)
     s = s ? s : revive(e, scratch, sid, {}, {}, &first);
     if (!s && os_lockheld(e->os, scratch, lock)) {
         r.err = PLUG_EDENIED;  // known before its log is read
+        return r;
+    } else if (!s && quiet && plugkept(e, scratch, sid, plugin)>=PLUG_NOTICES) {
+        r.err = PLUG_ELIMIT;  // so is this
         return r;
     } else if (!s) {
         s = loadsession(e, scratch, sid, {}, {}, &first, -1, 0);
@@ -24441,7 +24447,7 @@ static void plugnotice(Engine *e, PlugSlot *ps, Arena scratch)
     Plugin    *p    = ps->p;
     PlugAgent *q    = plugagentreq(ps);
     b32        wake = q->mode & PLUG_WAKE;
-    PlugTarget t    = plugtarget(e, scratch, q->sid);
+    PlugTarget t    = plugtarget(e, scratch, q->sid, p->name, !wake);
     Session   *s    = t.s;
     if (!s) {
         plugagentdone(ps, t.err, {});
@@ -33394,6 +33400,20 @@ static void keepwaiting(Session *s, Arena scratch)
     putend(&w);
     putend(&w);
     sidecarwrite(s->e, scratch, s->sid, "waiting", finish(&b));
+}
+
+// How many of the plugin's notices wait there, for a session that isn't
+// in memory.
+static i32 plugkept(Engine *e, Arena scratch, Str sid, Str plugin)
+{
+    i32     r    = 0;
+    Str     text = sidecarget(e, &scratch, sid, "waiting", WAITING_MAX);
+    JsonDoc doc  = jsonparse(&scratch, text);
+    Json   *list = jsonget(doc.root, "notices");
+    for (Json *j = list->type==JSON_ARRAY ? list->child : 0; j; j = j->next) {
+        r += jsonstr(jsonget(j, "plugin")) == plugin;
+    }
+    return r;
 }
 
 // What the sidecar has, in a.

@@ -827,8 +827,16 @@ static void testplugnotice(Test *t)
         {"20260101-000001-bbbb", {}},
         {"20260101-000002-cccc", {}},
         {"20260101-000003-dddd", {}},
+        {"20260101-000004-eeee", {}},
     };
     makesessions(v.os, &a, {made, countof(made)});
+    Buf waits(&a, 1024);
+    print(&waits, "{\"notices\": [{\"kind\": \"plugin\", \"plugin\": \"other\", \"text\": \"x\"}");
+    for (i32 i = 0; i < PLUG_NOTICES; i++) {
+        print(&waits, ", {\"kind\": \"plugin\", \"plugin\": \"ci\", \"text\": \"x\"}");
+    }
+    print(&waits, "]}");
+    os_write(v.os, a, "/s/sessions/20260101-000004-eeee/waiting", finish(&waits));
     os_write(v.os, a, "/s/sessions/20260101-000000-aaaa/archived", "1");
     os_write(v.os, a, "/s/sessions/20260101-000001-bbbb/trashed", "1000");
     iz held = os_lockfile(v.os, a, "/s/sessions/20260101-000002-cccc/lock");
@@ -839,16 +847,19 @@ static void testplugnotice(Test *t)
         {"20260101-000009-zzzz", PLUG_ENOTFOUND},
         {"../20260101-000003-dddd", PLUG_ENOTFOUND},
         {"", PLUG_ENOTFOUND},
+        {"20260101-000004-eeee", PLUG_ELIMIT},     // as many wait as may
         {"20260101-000003-dddd", PLUG_EDENIED},    // as the engine stops
     };
     for (iz i = 0; i < countof(cases); i++) {
         e->quitting = i == countof(cases)-1;
-        PlugTarget r = plugtarget(e, v.scratch, cases[i].sid);
+        PlugTarget r = plugtarget(e, v.scratch, cases[i].sid, "ci", 1);
         expect(t, concat(&a, "plugtarget ", cases[i].sid),
                concat(&a, istr(&a, r.s!=0 || r.fresh), istr(&a, r.err)),
                concat(&a, "0", istr(&a, cases[i].want)));
     }
     os_unlockfile(v.os, held);
+    expect(t, "another's that wait", istr(&a, plugkept(e, v.scratch, made[4].sid, "other")), "1");
+    expect(t, "none that waits", istr(&a, plugkept(e, v.scratch, made[3].sid, "ci")), "0");
 
     expect(t, "a plugin's own words", plugnoticetext(&a, "ci", "It broke.\nTwice.", {}),
            "Notice from the plugin ci:\nIt broke.\nTwice.");
