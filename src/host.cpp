@@ -1443,11 +1443,15 @@ static void endnote(EndNote *n, EvRec *r)
 }
 
 // Note a root's turn ended, live, not replayed for an open, to tell of.
-static void hostnoted(Host *h, HostSess *ss, EvRec *r)
+// A subagent's is none, one of another host's session included, whose
+// first record may have gone by before this process was a host.
+static void hostnoted(Host *h, Arena scratch, HostSess *ss, EvRec *r)
 {
     endnote(&ss->end, r);
-    if (r->ev==EV_TURNEND && (ss->parent.len || r->ts<h->toastsince)) {
-        ss->end.why = {};
+    if (r->ev==EV_TURNEND && ss->end.why.len) {
+        b32 sub = ss->parent.len ||
+                  jsonstr(jsonget(hosthead(h, &scratch, ss->sid), "parent")).len;
+        ss->end.why = sub || r->ts<h->toastsince ? Str{} : ss->end.why;
     }
     if (ss->end.why.len && !ss->queued) {
         ss->queued = 1;
@@ -1458,7 +1462,8 @@ static void hostnoted(Host *h, HostSess *ss, EvRec *r)
 
 // Tell of the sessions that stopped by themselves and are idle, at the
 // end of a batch of records, keeping those not idle yet, and forgetting
-// those at work again.
+// those at work again. Not of one that a client has open, which tells of
+// it itself.
 static void hosttoasts(Host *h, Arena scratch)
 {
     HostSess *keep = 0;
@@ -1471,7 +1476,7 @@ static void hosttoasts(Host *h, Arena scratch)
             continue;
         }
         ss->queued = 0;
-        if (n->why.len) {
+        if (n->why.len && !hostattended(h, ss->sid)) {
             Arena a = scratch;
             Buf   b(&a, 512);
             print(&b, ss->sid);
@@ -1548,7 +1553,7 @@ static void hostrecord(Host *h, Arena scratch, Str line)
 
     HostSess *ss = hostsess(h, r.sid);
     if (h->toasts) {
-        hostnoted(h, ss, &r);
+        hostnoted(h, scratch, ss, &r);
     }
     if (r.ev == EV_LIVE) {
         ss->busy = !(jsonstr(jsonget(r.root, "state")) == "idle");
@@ -2136,12 +2141,14 @@ static Host *newhost(Os *os, Arena *perm, Arena scratch, HostConf *hc, Str *err)
 }
 
 // What a host knows of a session before it starts, from whoever had its
-// engine before: a subagent's parent, and whether it is at work. Only
-// before hostrun, on the thread that will run it.
-static void hostseed(Host *h, Str sid, Str parent, b32 busy)
+// engine before: a subagent's parent, whether it is at work, and whether
+// that is a compaction's turn (compact). Only before hostrun, on the
+// thread that will run it.
+static void hostseed(Host *h, Str sid, Str parent, b32 busy, b32 compact)
 {
     HostSess *ss = hostsess(h, sid);
-    ss->busy = busy;
+    ss->busy        = busy;
+    ss->end.compact = compact;
     if (validsid(parent) && !ss->parent.len) {
         ss->parent = clone(&h->perm, parent);
     }

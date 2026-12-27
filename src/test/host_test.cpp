@@ -246,14 +246,88 @@ static void test_host(Test *t)
          R"({"sid":"a","seq":5,"ts":9,"ev":"turn.end","turn":1,"why":"done","tasks":2})", ""},
     };
     for (iz i = 0; i < countof(cases); i++) {
-        Arena    a  = t->perm;
-        Host    *h  = alloc<Host>(&a);
-        HostSess ss = {};
-        EvRec    r  = evparse(&a, cases[i].line);
+        Arena    a       = t->perm;
+        Arena    scratch = carve(&a, 1<<20);
+        Host    *h       = alloc<Host>(&a);
+        HostSess ss      = {};
+        EvRec    r       = evparse(&a, cases[i].line);
+        h->os         = newos(&a, 1<<16);
         h->toastsince = 8;
+        ss.sid        = "a";
         ss.parent     = cases[i].parent;
-        hostnoted(h, &ss, &r);
+        hostnoted(h, scratch, &ss, &r);
         expect(t, cases[i].name, ss.end.why, cases[i].news);
         expect(t, cases[i].name, istr(&a, h->done!=0), istr(&a, cases[i].news.len>0));
+    }
+
+    // A session that began before this process was a host: what it is, its
+    // log says
+    static struct {
+        Str name;
+        Str head;
+        Str news;
+    } const heads[] = {
+        {"hostnoted a root's by its log", R"("cwd":"/w")", "done"},
+        {"hostnoted a subagent's by its log",
+         R"("cwd":"/w","parent":"20260101-000000-abcd")", ""},
+        {"hostnoted another host's by its log",
+         R"("cwd":"/w","parent":"20260101-000000-abcd","remote":1)", ""},
+    };
+    for (iz i = 0; i < countof(heads); i++) {
+        Arena    a       = t->perm;
+        Arena    scratch = carve(&a, 1<<20);
+        Host    *h       = alloc<Host>(&a);
+        HostSess ss      = {};
+        EvRec    r       = evparse(&a, cases[0].line);
+        h->os       = newos(&a, 1<<16);
+        h->statedir = "/state";
+        ss.sid      = "a";
+        Str line    = concat(&a, concat(&a, R"({"sid":"a","seq":1,"ts":1,"ev":"session",)",
+                                        heads[i].head), "}\n");
+        os_write(h->os, scratch, "/state/sessions/a/events.jsonl", line);
+        hostnoted(h, scratch, &ss, &r);
+        expect(t, heads[i].name, ss.end.why, heads[i].news);
+    }
+
+    // What the turn is that ran as the window went, from the window: a
+    // compaction's end is no news, the end of the one after it is
+    for (b32 compact = 0; compact < 2; compact++) {
+        Arena     a       = t->perm;
+        Arena     scratch = carve(&a, 1<<20);
+        Host     *h       = alloc<Host>(&a);
+        HostSess *ss      = 0;
+        EvRec     r       = evparse(&a, cases[0].line);
+        h->os   = newos(&a, 1<<16);
+        h->perm = carve(&a, 1<<16);
+        hostseed(h, "a", "b", 1, compact);
+        ss = hostsess(h, "a");
+        expect(t, "hostseed", concat(&a, ss->parent, istr(&a, ss->busy)), "b1");
+        ss->parent = {};
+        hostnoted(h, scratch, ss, &r);
+        expect(t, "hostseed, its turn's end", ss->end.why, compact ? Str{} : Str("done"));
+        hostnoted(h, scratch, ss, &r);
+        expect(t, "hostseed, the next one's", ss->end.why, "done");
+    }
+
+    // None of one that a client has open
+    for (b32 open = 0; open < 2; open++) {
+        Arena    a       = t->perm;
+        Arena    scratch = carve(&a, 1<<20);
+        Host    *h       = alloc<Host>(&a);
+        HostSess ss      = {};
+        EvRec    r       = evparse(&a, cases[0].line);
+        h->os      = newos(&a, 1<<16);
+        h->toasts  = newmailbox(&a, 1<<12, 0, 0);
+        h->clients = alloc<HostClient>(&a);
+        h->clients->subs = alloc<HostSub>(&a);
+        h->clients->subs->sid      = "a";
+        h->clients->subs->attended = open;
+        ss.sid = "a";
+        hostnoted(h, scratch, &ss, &r);
+        hosttoasts(h, scratch);
+        Mail   m   = mailtake(h->toasts);
+        Record got = mailnext(&m);
+        expect(t, "hosttoasts", got.ok ? got.data : Str("none"),
+               open ? Str("none") : Str("a\ndone\n5\n"));
     }
 }

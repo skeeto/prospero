@@ -769,11 +769,13 @@ static void test_view(Test *t)
 
         apply(v, a, R"({"sid":"s","seq":9,"ts":1400,"ev":"user","text":"again","via":"prompt"})");
         apply(v, a, R"({"sid":"s","seq":10,"ts":1500,"ev":"turn","n":2})");
-        apply(v, a, R"({"sid":"s","seq":11,"ts":1600,"ev":"turn.end","turn":2,"why":"done"})");
+        apply(v, a, R"({"sid":"s","seq":11,"ts":1600,"ev":"turn.end","turn":2,"why":"done","tasks":2})");
         expect(t, "toast.silent", toastdonebody(&a, v), "Finished");
+        expect(t, "toast.owed", istr(&a, v->endtasks), "2");
         apply(v, a, R"({"sid":"s","seq":12,"ts":1700,"ev":"turn","n":3})");
         apply(v, a, R"({"sid":"s","seq":13,"ts":1800,"ev":"turn.end","turn":3,"why":"error","err":"HTTP 500\nbody"})");
         expect(t, "toast.error", toastdonebody(&a, v), "Stopped: HTTP 500\xe2\x80\xa6");
+        expect(t, "toast.unowed", istr(&a, v->endtasks), "0");
         apply(v, a, R"({"sid":"s","seq":14,"ts":1900,"ev":"turn","n":4})");
         apply(v, a, R"({"sid":"s","seq":15,"ts":2000,"ev":"turn.end","turn":4,"why":"budget"})");
         expect(t, "toast.budget", toastdonebody(&a, v), "Stopped at the step budget");

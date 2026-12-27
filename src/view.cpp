@@ -855,6 +855,7 @@ struct View {
     i32             endwhy;      // END_*
     Str             enderr;
     b32             endresume;   // another turn follows at once
+    i32             endtasks;    // subagents' reports that start one later
     b32             endcompact;  // a compaction's turn (compact) ended
     b32             stopped;     // the user stopped it, and has started no
                                  // turn since: its queue waits for that
@@ -4628,6 +4629,7 @@ static b32 viewrecord(View *v, Arena scratch, EvRec *r)
         v->enderr     = clone(&v->aux, err);
         v->stopped   |= why == "cancel";
         v->endresume  = jsonflag(jsonget(j, "resume"), 0);
+        v->endtasks   = (i32)jsonint(jsonget(j, "tasks"), 0);
         v->endcompact = v->turncompact;
         v->turncompact = 0;
         // Its work, on the agent's last message of it

@@ -12642,8 +12642,6 @@ static b32 trashtoasted(Gui *g, GuiSession *s)
     return 0;
 }
 
-// A session is gone from its host: from the sidebar, the transcript
-// and whatever shows its files.
 // Let a session's view go: its regions are released, while the View
 // itself stays in perm, never reused, for those that hold it only by
 // identity (NavSpot, jobsview, copiedview, plan.v, ...).
@@ -12657,11 +12655,20 @@ static void viewrelease(Gui *g, GuiSession *s)
     s->openid   = 0;
     s->readonly = 0;
     s->win      = 0;
+    if (v->turncompact || s->end) {
+        // A compaction's turn is no news as it ends, unlike another
+        // (toastunseen). What was noted is of before the view
+        s->end  = s->end ? s->end : alloc<EndNote>(&g->perm);
+        *s->end = {};
+        s->end->compact = v->turncompact;
+    }
     os_release(g->os, v->text.region);
     os_release(g->os, v->meta.region);
     os_release(g->os, v->aux.region);
 }
 
+// A session is gone from its host: from the sidebar, the transcript
+// and whatever shows its files.
 static void sessgone(Gui *g, GuiSession *s)
 {
     s->gone   = 1;
@@ -14296,11 +14303,24 @@ static b32 kidsbusy(Gui *g, GuiSession *root)
     return 0;
 }
 
+// Whether another turn of root's comes once subagents at work report:
+// its last one's end counts those that owe one. An engine from before
+// task.network may not say, so there any at work will do.
+static b32 kidsowe(Gui *g, GuiSession *root)
+{
+    return root->view->endtasks>0 ||
+           (!hostcap(root->host, "task.network") && kidsbusy(g, root));
+}
+
 // Tell of a root stopped by itself that no view follows, by its turn's
-// end alone (EndNote), which is marked as told of.
+// end alone (EndNote), which is marked as told of. As of one open here,
+// not while the user looks at a subagent of its.
 static void toastend(Gui *g, Arena a, GuiSession *s, Str why, i64 seq, Str text)
 {
     s->endmark = seq>s->endmark ? seq : s->endmark;
+    if (toastlooking(g, s)) {
+        return;
+    }
     Str ti = s->view ? toasttitle(&a, s->view, s->title)
                      : s->title.len ? s->title : Str("Prospero");
     Str bo = why=="budget" ? Str("Stopped at the step budget") :
@@ -14326,7 +14346,10 @@ static void toastpass(Gui *g)
         } else if (r->toastkind == TOAST_STOP) {
             moot |= !(g->notify & NOTIFY_ALLOW) || guidebugover(g, r);
         } else {
-            moot |= !(g->notify & NOTIFY_DONE) || (r->view && r->view->busy);
+            // At work again, unless its view has yet to come to the end
+            // told of: one stands still in the background
+            moot |= !(g->notify & NOTIFY_DONE) ||
+                    (r->view && r->view->busy && r->view->lastseq>=r->endmark);
         }
         if (moot) {
             toastgone(g, r);
@@ -14368,11 +14391,13 @@ static void toastpass(Gui *g)
         }
         if (v->endseq > s->endmark) {
             s->endmark = v->endseq;
+            // An older engine doesn't say that what is queued goes next
+            b32 more = v->endresume || (v->queue.len && !v->stopped && !v->paused);
             b32 news = !v->parent.len && !s->readonly && (g->notify & NOTIFY_DONE) &&
-                       v->endwhy!=END_OTHER && !v->endcompact && !v->endresume &&
-                       !v->busy && !v->queue.len && !v->asks &&
+                       v->endwhy!=END_OTHER && !v->endcompact && !more &&
+                       !v->busy && !v->asks &&
                        !toasthistory(s, s, v->endseq, v->endts);
-            if (news && !kidsbusy(g, s) && !toastasks(g, s, now, 0, 0) && !toastlooking(g, s)) {
+            if (news && !kidsowe(g, s) && !toastasks(g, s, now, 0, 0) && !toastlooking(g, s)) {
                 Arena a  = g->frame;
                 Str   ti = toasttitle(&a, v, s->title);
                 Str   bo = toastdonebody(&a, v);
@@ -14384,18 +14409,15 @@ static void toastpass(Gui *g)
 
 // A live record of a root that isn't open here, from this process's
 // engine, which nobody may have seen at work (a message or a plugin's
-// notice woke it): its turn's end is news too, until its next turn.
+// notice woke it): its turn's end is news too, until its next turn. Its
+// turn may have begun before it was listed, or while it was open here.
 static void toastunseen(Gui *g, GuiSession *s, EvRec *r)
 {
-    if (r->ev == EV_TURN) {
-        s->end = s->end ? s->end : alloc<EndNote>(&g->perm);
-        if (s->toastkind == TOAST_DONE) {
-            toastgone(g, s);
-        }
+    s->end = s->end ? s->end : alloc<EndNote>(&g->perm);
+    if (r->ev==EV_TURN && s->toastkind==TOAST_DONE) {
+        toastgone(g, s);
     }
-    if (s->end) {
-        endnote(s->end, r);
-    }
+    endnote(s->end, r);
 }
 
 // Each frame: the shown session's toast goes once the user sees it.
@@ -14557,7 +14579,8 @@ static void gui_toastfail(Gui *g, i32 id, Str why)
 // ("SID\nWHY\nSEQ\nTEXT"): a toast, while the window is gone (shed), whose
 // click brings it back on the session, or for one that isn't open in
 // it. The turn's end is marked as told of, so that the window, back, does
-// not tell of it again.
+// not tell of it again. Another client may have made the session while
+// the window was gone, which lists none then.
 static void toastbg(Gui *g, Arena scratch, Str msg)
 {
     Cut sid  = cut(msg, '\n');
@@ -14568,6 +14591,7 @@ static void toastbg(Gui *g, Arena scratch, Str msg)
     for (GuiSession *k = g->sessions; k && !s; k = k->next) {
         s = k->sid==sid.head && !k->gone ? k : 0;
     }
+    s = s || !g->bg ? s : addsess(g, g->hosts, sid.head);
     if (!s || (s->view && !g->bg) || !(g->notify & NOTIFY_DONE)) {
         return;
     }
@@ -14653,8 +14677,10 @@ static b32 gobackground(Gui *g)
     for (GuiSession *s = g->sessions; s; s = s->next) {
         View *v = s->view;
         if (s->host==g->hosts && v && !s->readonly) {
-            hostseed(h, s->sid, v->parent, v->busy || v->asks);
+            hostseed(h, s->sid, v->parent, v->busy || v->asks, v->turncompact);
             hostpoke(h, g->frame, s->sid, 0);
+        } else if (s->host==g->hosts && listedbusy(s)) {
+            hostseed(h, s->sid, s->parent, 1, s->end && s->end->compact);  // not open here
         }
     }
     mailnotify(g->inbox, 0, 0);  // the host's from now on
@@ -17864,6 +17890,7 @@ enum : i32 {
                       // its title or body
     CHK_NOTOAST,      // no toast since OP_TOASTMARK
     CHK_UNTOASTED,    // the latest toast was withdrawn
+    CHK_TOASTOUT,     // it wasn't: it is still out
     CHK_TOASTSEL,     // its click showed a subagent (dx 1) or a root (0)
     CHK_NOTIFY,       // [ui] notify is dx
     CHK_AWAKE,        // the system is held awake (dx 1), or not (0)
@@ -18337,7 +18364,8 @@ static Str chknames[] = {
     "closing the parent closed its subagent's view on far",
     "its row's Close closed the subagent on far, its parent still shown",
     "a toast told of it", "no toast told of anything",
-    "the toast was withdrawn", "the toast's click showed its session",
+    "the toast was withdrawn", "the toast is still out",
+    "the toast's click showed its session",
     "[ui] notify is as set", "the system held awake, or let go, as wanted",
     "the settings' search listed as expected",
     "the session bar shows the branch",
@@ -23864,6 +23892,36 @@ static DriveOp sessionsops[] = {
     {OP_WAIT, W_OPENED, 0, 0, 10000, ""},
     {OP_CHECK, CHK_TITLE, 0, 0, 0, "Wait to be woken."},
     {OP_CHECK, CHK_UNTOASTED, 0, 0, 0, ""},
+    // One stopped with a message waiting, which another's wakes: a toast
+    // tells of that turn's end too, and what waits stays. Closed in the
+    // middle of its next turn, it is told of after the last that follows
+    {OP_NEWSESSION, 0, 0, 0, 0, ""},
+    {OP_WAIT, W_SESSION, 0, 0, 10000, ""},
+    {OP_CHECK, CHK_SESSION, 0, 0, 0, ""},
+    {OP_PROMPT, 0, 0, 0, 100, "Stream slowly, to be stopped."},
+    {OP_WAIT, W_STREAMING, 0, 0, 10000, ""},
+    {OP_PROMPT, 0, 0, 0, 300, "Say hello, after that."},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "stop"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_WAIT, W_IDLE, 0, 0, 10000, ""},
+    {OP_NEWSESSION, 0, 0, 0, 0, ""},
+    {OP_WAIT, W_SESSION, 0, 0, 10000, ""},
+    {OP_TOASTMARK, 0, 0, 0, 0, ""},
+    {OP_PROMPT, 0, 0, 0, 0, "Wake the session Stream slowly, to be stopped.: Count to thirty."},
+    {OP_WAIT, W_TOAST, 0, 0, 20000, ""},
+    {OP_CHECK, CHK_TOAST, 0, 0, 0, "Stream slowly, to be stopped.\n"},
+    {OP_MAIN, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_QUEUESHOWN, 1, 0, 0, "Say hello, after that."},
+    {OP_PROMPT, 0, 0, 0, 100, "Stream slowly once more."},
+    {OP_WAIT, W_STREAMING, 0, 0, 10000, ""},
+    {OP_NEWSESSION, 0, 0, 0, 0, ""},
+    {OP_WAIT, W_SESSION, 0, 0, 10000, ""},
+    {OP_TOASTMARK, 0, 0, 0, 0, ""},
+    {OP_CLOSEMAIN, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_NOTOAST, 0, 0, 0, ""},
+    {OP_WAIT, W_TOAST, 0, 0, 20000, ""},
+    {OP_CHECK, CHK_TOAST, 0, 0, 0, "Stream slowly, to be stopped.\nHello!"},
     // Idle: no frames
     {OP_MOVE, T_EMPTY, 0, 0, 6000, ""},  // hover delays and the layout's save
     {OP_MARK, 0, 0, 0, 3000, ""},
@@ -24037,6 +24095,7 @@ static DriveOp bgops[] = {
     {OP_CHECK, CHK_SHED, 0, 0, 0, ""},
     {OP_WAIT, W_TOAST, 0, 0, 15000, ""},
     {OP_CHECK, CHK_TOAST, 0, 0, 0, "slow0 slow1 "},
+    {OP_CHECK, CHK_TOASTOUT, 0, 0, 0, ""},  // though the view stood still at work
     {OP_TOASTCLICK, 0, 0, 0, 0, ""},
     {OP_WAIT, W_REOPENED, 0, 0, 15000, ""},
     {OP_CHECK, CHK_TOASTSEL, 0, 0, 0, ""},
@@ -35238,12 +35297,13 @@ static b32 drivecheck(Gui *g, i32 chk)
     }
     case CHK_NOTOAST:
         return g->toastsshown == g->drivetoasts;
-    case CHK_UNTOASTED: {
+    case CHK_UNTOASTED:
+    case CHK_TOASTOUT: {
         b32 out = 0;
         for (GuiSession *s = g->sessions; s; s = s->next) {
             out |= s->toastid==g->toastlast && s->toastkind;
         }
-        return g->toastlast && g->toastsgone>g->drivegone && !out;
+        return chk==CHK_TOASTOUT ? out : g->toastlast && g->toastsgone>g->drivegone && !out;
     }
     case CHK_TOASTSEL: {
         DriveOp *op = &g->ops[g->drivepc-1];
