@@ -834,6 +834,51 @@ static void testwebcodec(Test *t)
     Str shortv[] = {"abc"};
     expect(t, "webredact.short", webredact(&a, "abc abc", {shortv, 1, 1}), "abc abc");
 
+    // A response as it comes: cut anywhere, what is let go is as if it
+    // had come whole, and only a secret's beginning is held back
+    {
+        Str whole = "a s3cr3t k/y+0123 b s3cr3t%20k%2Fy%2B0123s3cr3t k/y+0123 s3cr3t k/y.";
+        Str want  = webredact(&a, whole, values);
+        iz  bad   = 0;
+        for (iz i = 0; i <= whole.len; i++) {
+            for (iz j = i; j <= whole.len; j++) {
+                Arena   x    = a;
+                u8     *buf  = allocbytes(&x, whole.len);
+                WebHeld h    = {};
+                iz      at[] = {0, i, j, whole.len};
+                for (iz k = 0; k < 3; k++) {
+                    iz n = at[k+1] - at[k];
+                    copybytes(buf + h.len, whole.data + at[k], n);
+                    h = webrelease(x, buf, {h.len+n, h.pend+n}, values, k==2);
+                }
+                bad += h.pend || !(Str{buf, h.len}==want);
+            }
+        }
+        expect(t, "webrelease.cuts", istr(&a, bad), "0");
+    }
+    static struct { Str text; iz held; } ends[] = {
+        {"{\"event\":\"message\"}\n", 0},   // a stream's line, whole
+        {"the key is s3cr3t k/y+012",     14},
+        {"the key is s3cr3t%20k%2Fy%2",   16},  // percent-encoded
+        {"the key is s3cr3t%2Fy",          0},   // not one after all
+        {"s",                              1},
+        {"no uses",                        1},   // an s, as it begins
+        {"no unused-",                     7},   // all but its last byte came
+        {"no unused!",                     0},
+        {"no uns3",                        2},   // its u didn't begin one, its s may
+        {"",                               0},
+    };
+    Str        keys[] = {"s3cr3t k/y+0123", "unused-1", "short"};
+    Slice<Str> many   = {keys, 3, 3};
+    for (iz i = 0; i < countof(ends); i++) {
+        Str     s = clone(&a, ends[i].text);
+        WebHeld h = webrelease(a, s.data, {s.len, s.len}, many, 0);
+        expect(t, concat(&a, "webrelease.held ", ends[i].text), istr(&a, h.pend),
+               istr(&a, ends[i].held));
+        expect(t, concat(&a, "webrelease.end ", ends[i].text),
+               istr(&a, webrelease(a, s.data, {s.len, s.len}, many, 1).pend), "0");
+    }
+
     // Hits
     WebHits h = webcodechits(&a,
         "{\"hits\":[{\"url\":\"https://a.example/x\",\"title\":\"A\\u200b title\","

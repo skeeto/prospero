@@ -2394,24 +2394,30 @@ static Str webfill(Arena *perm, Str s, Slice<Str> names, Slice<Str> values,
     return finish(&b);
 }
 
+// A secret as webredact looks for it: as it is (form 0), or percent-
+// encoded (1), null if that is no different, or if it has fewer than
+// WEB_SECRETMIN bytes.
+static Str webneedle(Arena *perm, Str secret, i32 form)
+{
+    if (secret.len < WEB_SECRETMIN) {
+        return {};
+    } else if (!form) {
+        return secret;
+    }
+    Buf e(perm, 3*secret.len);
+    webputpct(&e, secret);
+    return finish(&e)==secret ? Str{} : finish(&e);
+}
+
 // text with every secret of values, of WEB_SECRETMIN bytes or more, as
 // it is or percent-encoded, replaced by "[secret]". text itself when it
 // has none.
 static Str webredact(Arena *perm, Str text, Slice<Str> values)
 {
     for (iz k = 0; k < values.len; k++) {
-        Str v = values[k];
-        for (i32 form = 0; v.len>=WEB_SECRETMIN && form<2; form++) {
-            Str needle = v;
-            if (form) {
-                Buf e(perm, 3*v.len);
-                webputpct(&e, v);
-                needle = finish(&e);
-                if (needle == v) {
-                    break;
-                }
-            }
-            if (find(text, needle) < 0) {
+        for (i32 form = 0; form < 2; form++) {
+            Str needle = webneedle(perm, values[k], form);
+            if (!needle.len || find(text, needle)<0) {
                 continue;
             }
             Buf b(perm, text.len);
@@ -2425,6 +2431,41 @@ static Str webredact(Arena *perm, Str text, Slice<Str> values)
         }
     }
     return text;
+}
+
+// A response's bytes, gathered in a buffer as they come: len of them,
+// the last pend held back.
+struct WebHeld {
+    iz len;
+    iz pend;
+};
+
+// The bytes held back, and those that came since, let go with every
+// secret of values taken out, but for an end that one of them may begin
+// with, its rest to come, which stays held back: nearly always nothing,
+// so that a stream's latest line isn't kept waiting for the next. With
+// end, nothing more comes, and all go. In place, as [secret] is no
+// longer than a secret is (WEB_SECRETMIN).
+static WebHeld webrelease(Arena scratch, u8 *buf, WebHeld h, Slice<Str> values, b32 end)
+{
+    Str tail = {buf + h.len - h.pend, h.pend};
+    Str red  = webredact(&scratch, tail, values);
+    if (red.data != tail.data) {
+        copybytes(tail.data, red.data, red.len);
+        h.len   -= tail.len - red.len;
+        tail.len = red.len;
+    }
+    h.pend = 0;
+    for (iz k = 0; !end && k<values.len; k++) {
+        for (i32 form = 0; form < 2; form++) {
+            Arena a      = scratch;
+            Str   needle = webneedle(&a, values[k], form);
+            iz    n      = needle.len-1<tail.len ? needle.len-1 : tail.len;
+            for (; n>h.pend && !(cuthead(tail, tail.len-n)==takehead(needle, n)); n--) {}
+            h.pend = n>h.pend ? n : h.pend;
+        }
+    }
+    return h;
 }
 
 // Hits from a plugin's decode reply, {"hits": [{"url", "title", "date",

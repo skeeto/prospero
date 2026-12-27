@@ -781,8 +781,9 @@ static void testplugtools(Test *t)
         i32 done  = HTTP_OK;
         plughttprecord(p, x, HTTP_HEAD, h->id, {(u8 *)&ok, 4});
         plughttprecord(p, x, HTTP_BODY, h->id, "abc s3cr3t-t0");
-        expect(t, "split.held", istr(a, h->len - h->pend - h->off), "0");
+        expect(t, "split.held", Str{h->buf + h->off, h->len - h->pend - h->off}, "abc ");
         plughttprecord(p, x, HTTP_BODY, h->id, "ken-value def");
+        expect(t, "split.whole", istr(a, h->pend), "0");  // a stream's line comes at once
         plughttprecord(p, x, HTTP_DONE, h->id, {(u8 *)&done, 4});
         expect(t, "split.body", Str{h->buf + h->off, h->len - h->pend - h->off},
                "abc [secret] def");
@@ -793,12 +794,12 @@ static void testplugtools(Test *t)
         h->region = os_reserve(os, PLUG_HTTPHEAD + PLUG_HTTPBUF + 4096);
         h->buf    = (u8 *)h->region->base + PLUG_HTTPHEAD;
         plughttprecord(p, x, HTTP_HEAD, h->id, {(u8 *)&ok, 4});
-        plughttprecord(p, x, HTTP_BODY, h->id, "kept");
+        plughttprecord(p, x, HTTP_BODY, h->id, "kept s3cr");
         Str big = {h->buf, PLUG_HTTPBUF};  // its bytes aren't read
         plughttprecord(p, x, HTTP_BODY, h->id, big);
         expect(t, "over.ended", concat(a, istr(a, h->ended), istr(a, h->err)),
                concat(a, "1", istr(a, PLUG_ELIMIT)));
-        expect(t, "over.kept", istr(a, h->len - h->pend - h->off), "0");
+        expect(t, "over.kept", Str{h->buf + h->off, h->len - h->pend - h->off}, "kept ");
         expect(t, "over.logged", ptlogged(a, p, "held more than 16 MB unread"), "1");
         expect(t, "over.stray", istr(a, plughttprecord(p, x, HTTP_BODY, (u64)1<<62 | 7, "x")), "1");
         expect(t, "over.other", istr(a, plughttprecord(p, x, HTTP_BODY, 7, "x")), "0");

@@ -168,7 +168,6 @@ struct PlugConf {
     Slice<Str> secretnames;   // its settings of type secret, PLUG_SECRETS at most
     Slice<Str> secretvalues;  // and their values, empty if unset
     u32        secretset;     // which are set, secretnames[i] as bit i
-    iz         secrethold;    // body bytes held back, as a secret may begin there
     b32        enabled;
     b32        debug;         // to be loaded for debugging, which is no setting
 
@@ -1776,9 +1775,9 @@ static int plug_fsremove(swashm_Call *c) { return plugfsop(c, PF_REMOVE); }
 // through the engine's mailbox to plughttprecord, by id. The secrets of
 // its settings of type secret go into a request where it names them as
 // {{NAME}} (webfill), and come out of the response (webredact) before
-// the plugin sees it: a body's last bytes are held back until more come,
-// as many as a secret could begin with, so that a secret split between
-// two records is still found. A body is held for the plugin to read, up
+// the plugin sees it: where a body's last bytes may begin a secret, they
+// are held back until more come, so that a secret split between two
+// records is still found. A body is held for the plugin to read, up
 // to PLUG_HTTPBUF unread, past which its request is stopped, and its
 // reads fail (PROSPERO_ELIMIT) once what was held is read. A request's
 // handle lasts until the plugin closes it or its call ends.
@@ -1852,23 +1851,13 @@ static void plughttpfail(Plugin *p, PlugHttp *h, i32 err, Str why)
     pluglogf(p, PLOG_HOST, plughttpname(h), h->show, why);
 }
 
-// The body's bytes not yet released, with the secrets taken out, then
-// released but the last few, as many as a secret could still begin
-// with, or all at the end. A secret ([secret], WEB_SECRETMIN bytes at
-// least) is never shorter than what replaces it.
+// The body's bytes not yet released, released with the secrets taken
+// out, but where one may begin, or all at the end (webrelease).
 static void plughttpredact(Plugin *p, PlugHttp *h, Arena scratch, b32 end)
 {
-    iz hold = p->conf.secrethold;
-    if (hold>0 && h->pend) {
-        Str tail = {h->buf + h->len - h->pend, h->pend};
-        Str red  = webredact(&scratch, tail, p->conf.secretvalues);
-        if (red.data != tail.data) {
-            copybytes(tail.data, red.data, red.len);
-            h->len -= tail.len - red.len;
-            h->pend = red.len;
-        }
-    }
-    h->pend = end || hold<=0 ? 0 : h->pend<hold ? h->pend : hold;
+    WebHeld r = webrelease(scratch, h->buf, {h->len, h->pend}, p->conf.secretvalues, end);
+    h->len  = r.len;
+    h->pend = r.pend;
 }
 
 // The head's raw "Name: value\r\n" lines as http_head's JSON: names in
@@ -6601,16 +6590,12 @@ static void plugconfigure(Plugin *p, Arena scratch, PlugConf *c)
     for (iz i = 0; i < c->hosts.len; i++) {
         p->conf.hosts = push(&p->perm, p->conf.hosts, clone(&p->perm, c->hosts[i]));
     }
-    p->conf.secrethold = 0;
-    p->conf.secretset  = 0;
+    p->conf.secretset = 0;
     for (iz i = 0; i<c->secretnames.len && i<PLUG_SECRETS; i++) {
         Str v = i<c->secretvalues.len ? c->secretvalues[i] : Str{};
         p->conf.secretnames  = push(&p->perm, p->conf.secretnames, clone(&p->perm, c->secretnames[i]));
         p->conf.secretvalues = push(&p->perm, p->conf.secretvalues, clone(&p->perm, v));
         p->conf.secretset   |= (u32)(v.len>0 || (c->secretset>>i & 1)) << i;
-        iz most = 3*v.len - 1;  // percent-encoded, at most
-        p->conf.secrethold = v.len>=WEB_SECRETMIN && most>p->conf.secrethold
-                           ? most : p->conf.secrethold;
     }
     p->conf.sha      = clone(&p->perm, c->sha);
     p->conf.from     = clone(&p->perm, c->from);

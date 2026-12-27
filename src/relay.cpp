@@ -208,8 +208,7 @@ struct RelayServe {
     b32         plugmod;  // plugin/NAME/SHA: a delivered plugin's module
     b32         plughttp; // plugin/NAME/http: a delivered plugin's request,
     Slice<Str>  secrets;  //   its response without these, its secrets,
-    iz          secrethold; // holding back as many bytes as one could
-    iz          pend;     //   begin with: those held of hold's
+    iz          pend;     //   hold's last bytes kept where one may begin
     b32         mcp;      // mcp/NAME: a message to an MCP server here
     McpServer  *mcpsrv;   //   which runs it, once known
     b32         mcpwait;  //   until it is ready (relaymcpwake)
@@ -2066,11 +2065,6 @@ static void relayplughttp(Engine *e, Arena scratch, RelayServe *v)
     }
     plugreqfill(&q, &scratch, &conf);
     v->secrets = conf.secretvalues;
-    for (iz i = 0; i < conf.secretvalues.len; i++) {
-        iz len  = conf.secretvalues[i].len;
-        iz most = 3*len - 1;  // percent-encoded, at most
-        v->secrethold = len>=WEB_SECRETMIN && most>v->secrethold ? most : v->secrethold;
-    }
     HttpReq r = {};
     r.method    = q.q.method;
     r.url       = webtestat(&scratch, e->plugnet.test, q.url);
@@ -2087,21 +2081,13 @@ static void relayplughttp(Engine *e, Arena scratch, RelayServe *v)
     }
 }
 
-// The body's bytes not yet sent, with the secrets taken out, then all
-// but the last few, as many as a secret could still begin with, ready
-// to go, or all at the end (plughttpredact's, for one served).
+// The body's bytes not yet sent, ready to go with the secrets taken out,
+// but where one may begin, or all at the end (webrelease).
 static void relayredact(RelayServe *v, Arena scratch, b32 end)
 {
-    if (v->secrethold>0 && v->pend) {
-        Str tail = {v->hold + v->held - v->pend, v->pend};
-        Str red  = webredact(&scratch, tail, v->secrets);
-        if (red.data != tail.data) {
-            copybytes(tail.data, red.data, red.len);
-            v->held -= tail.len - red.len;
-            v->pend  = red.len;
-        }
-    }
-    v->pend = end || v->secrethold<=0 ? 0 : v->pend<v->secrethold ? v->pend : v->secrethold;
+    WebHeld r = webrelease(scratch, v->hold, {v->held, v->pend}, v->secrets, end);
+    v->held = r.len;
+    v->pend = r.pend;
 }
 
 // The keys of a thin engine's relay record (relaypartline) that its
