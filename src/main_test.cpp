@@ -1130,6 +1130,7 @@ static Str istr(Arena *a, i64 v)
 #  include "graph.cpp"
 #  include "sankey.cpp"
 #  include "diagram.cpp"
+#  include "qr.cpp"
 #  include "math.cpp"
 #  include "doc.cpp"
 #  include "layout.cpp"
@@ -1163,6 +1164,7 @@ static Str istr(Arena *a, i64 v)
 #  include "test/xy_test.cpp"
 #  include "test/gitgraph_test.cpp"
 #  include "test/sankey_test.cpp"
+#  include "test/qr_test.cpp"
 #  include "test/math_test.cpp"
 #  include "test/doc_test.cpp"
 #  include "test/layout_test.cpp"
@@ -1365,6 +1367,7 @@ int main(int argc, char **argv)
     test_sankeyparts(&t);
     test_sankeyfill(&t);
     test_sankeylimits(&t);
+    test_qr(&t);
     test_sankeyparse(&t);
     test_sankeynames(&t);
     test_sankeyscene(&t);

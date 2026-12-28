@@ -78,6 +78,7 @@ enum : i32 { PHONEPAGE = 0 };
 #include "sankey.cpp"  // pure: and a Sankey diagram's nodes and ribbons
 #include "diagram.cpp" // pure: Mermaid's diagrams, to the same scenes
 #include "math.cpp"    // pure: TeX math to scenes (mathui.cpp draws them)
+#include "qr.cpp"      // pure: the code that a phone scans (phoneui.cpp)
 #include "doc.cpp"
 #include "layout.cpp"
 #include "view.cpp"
