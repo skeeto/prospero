@@ -314,9 +314,10 @@ static void test_gitbox(Test *t)
         GitBox b = gitboxparse(a, jsonparse(a, ask).root, "/s/tmp/git-1.err");
         Str said = "prospero: the sandbox did not start: no room; [sandbox] mode = off turns "
                    "it off\n";
-        expect(t, "gitboxended git's", concat(a, gitboxended(os, a, scr, &b, 126, "fatal: x\n"),
-               istr(a, b.broke)), "0");
-        expect(t, "gitboxended", concat(a, gitboxended(os, a, scr, &b, 126, said), istr(a, b.broke)),
+        Str why  = gitboxended(os, a, scr, &b, 126, "fatal: x\n");
+        expect(t, "gitboxended git's", concat(a, why, istr(a, b.broke)), "0");
+        why = gitboxended(os, a, scr, &b, 126, said);
+        expect(t, "gitboxended", concat(a, why, istr(a, b.broke)),
                "git was not run, as its sandbox did not start: no room1");
         b.bg.sandbox = SANDBOX_BWRAP;
         os_write(os, *a, b.state, "sandbox-pending");
