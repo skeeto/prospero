@@ -6308,6 +6308,8 @@ static Str chartcatlabel(ChartPL *pl, i32 c, f64 v, Str s, u8 *buf)
         return s;  // chartrows has none for a time unit or bin
     } else if (chartisnan(v)) {
         return "null";
+    } else if (!chartfinite(v)) {  // a sum of what is too much
+        return v<0 ? Str("-Infinity") : Str("Infinity");
     }
     Buf b = chartstackbuf(buf, 64);
     if (d->timeunit) {

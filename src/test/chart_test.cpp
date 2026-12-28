@@ -3643,6 +3643,13 @@ static void test_chartseries(Test *t)
             "y": {"field": "b", "type": "quantitative", "scale": {"type": "log"}, "title": null}}})",
          "text 30,166 \"1\" small right middle dim\ntext 30,123.3 \"1e+8\" small right middle dim\n"
          "text 30,80.7 \"1e+16\" small right middle dim\ntext 30,38 \"1e+24\" small right middle dim\n"},
+        {"sums that are too large", "text", 300, R"({"data": {"values": [{"a": "x", "b": 1e308},
+            {"a": "x", "b": 1e308}, {"a": "y", "b": -1e308}, {"a": "y", "b": -1e308}, {"a": "z", "b": 3}]},
+          "mark": "bar", "height": 80, "encoding": {"y": {"field": "a", "title": null},
+            "x": {"aggregate": "sum", "field": "b", "type": "ordinal", "title": null}}})",
+         "text 61.7,93 \"-Infinity\" small center top dim\ntext 157,93 \"3\" small center top dim\n"
+         "text 252.3,93 \"Infinity\" small center top dim\ntext 6,19.3 \"x\" small right middle dim\n"
+         "text 6,46 \"y\" small right middle dim\ntext 6,72.7 \"z\" small right middle dim\n"},
         {"labels left out that would need more lines", "chart", 60, R"({"data": {"values": [{"c": "a0"},
             {"c": "more words 1"}, {"c": "a2"}]}, "mark": "bar", "height": 80, "encoding": {
             "x": {"field": "c", "sort": null, "title": null}, "y": {"value": 0}}})",
