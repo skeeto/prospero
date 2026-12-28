@@ -2138,6 +2138,94 @@ def trash_undo(t):
     s.disconnect()
 
 
+def another(t):
+    """Another Prospero process on the host's state directory, which goes, and
+    lets go of its sessions, once its standard input is closed."""
+    p = subprocess.Popen([t.prospero, "--headless", "-C", t.work, "--state", t.state,
+                          "-c", t.config], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                         stderr=subprocess.DEVNULL, env=t.env, text=True, bufsize=1)
+    t.procs.append(p)
+    return Lines(p)
+
+
+def held(t):
+    """Such a process, and a session it has open."""
+    x   = another(t)
+    sid = x.call("new", cwd=t.work, prompt="go", model=t.model("plain"))["sid"]
+    x.wait(lambda r: r.get("ev") == "turn.end" and r.get("sid") == sid, what="its turn's end")
+    return x, sid
+
+
+@scenario
+def released_behind(t):
+    """A client away, what the host keeps for it full (a test hook keeps
+    little), with a session open read-only: another process has it, and lets
+    go, and the host takes it over, for another client's command. The client
+    is told once it has caught up, and has it for real when it opens it
+    again."""
+    env = dict(t.env, PROSPERO_TEST_KEEPMAX=str(640 << 10))
+    x, sid = held(t)
+    a = Client(t)
+    s = a.attach(env=env)
+    a.call("hello")
+    t.check(a.call("open", sid=sid, attended=1).get("readonly") == 1, "A has it read-only")
+    big = a.call("new", cwd=t.work, model=t.model("remote_big"))["sid"]
+    s.kill()
+    b = Client(t)
+    sb = b.attach(reconnect=True)
+    b.call("hello")
+    b.call("open", sid=sid)
+    b.call("prompt", sid=big, text="go")
+    until("the big answer's end", lambda: any('"ev":"turn.end"' in y for y in t.log(big)))
+
+    def heard(st, ev, **kw):
+        return [r for r in st.records if r.get("ev") == ev and r.get("sid") == sid and
+                all(r.get(k) == v for k, v in kw.items())]
+    # A turn too large for what room is left
+    x.call("prompt", sid=sid, text="x" * 30000)
+    until("its next turn's end", lambda: heard(sb, "turn.end", turn=2))
+    x.p.stdin.close()
+    until("the session let go", lambda: heard(sb, "released"))
+    t.check(b.call("rename", sid=sid, title="Taken over").get("ok") == 1, "renamed")
+    until("the session taken over", lambda: heard(sb, "released", here=1))
+    s = a.attach(reconnect=True, env=env)
+    until("A told of it", lambda: heard(s, "released", here=1))
+    r = [r["ev"] for r in s.records if r.get("sid") == sid]
+    t.check(r.count("released") == 1 and r.index("released") > r.index("title") >
+            r.index("turn.end"), f"what A got of it: {r}")
+    t.check(a.call("open", sid=sid, attended=1).get("readonly") == 0, "A has it for real")
+    for st in (s, sb):
+        st.disconnect()
+
+
+@scenario
+def released_left(t):
+    """A session open at a host read-only, as another process has it, which
+    lets go: the client that attends it leaves without opening it again, and
+    the host doesn't take it over for that, so that the next process has it
+    for real. Once that one lets go too, a client that opens it again does."""
+    x, sid = held(t)
+    a, b = Client(t), Client(t)
+    s = a.attach()
+    a.call("hello")
+    sb = b.attach(reconnect=True)
+    b.call("hello")
+    for c in (a, b):
+        r = c.call("open", sid=sid, attended=int(c is a))
+        t.check(r.get("readonly") == 1, f"open read-only: {r}")
+
+    x.p.stdin.close()
+    sb.wait(lambda r: r.get("ev") == "released" and r.get("sid") == sid, what="told of it")
+    s.disconnect()
+    b.call("status")
+    y = another(t)
+    t.check(y.call("open", sid=sid).get("readonly") == 0, "the next has it for real")
+    y.close()
+    t.check(b.call("open", sid=sid).get("readonly") == 0, "B has it for real")
+    t.check(another(t).call("open", sid=sid).get("readonly") == 1, "as it has the lock")
+    sb.disconnect()
+
+
 @scenario
 def version_mismatch(t):
     """A host of another protocol: a clear error, and the end."""

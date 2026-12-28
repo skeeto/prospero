@@ -16536,6 +16536,155 @@ def close_readonly(t):
     t.check(rc == 0, f"headless exit {rc}")
 
 
+@scenario(bound=40)
+def readonly_free(t):
+    """A session open here read-only, as another Prospero had it, is there
+    for all that would change it as soon as that one is gone: a message, a
+    plugin's notice, a command. Whoever has it open sees all that it
+    logged, there and here, is told once that it is free, though it may
+    have it open unattended, and may then open it as any."""
+    plugin(t, "x", "testserve", _memory="4")
+    h, b = t.headless(), t.headless()
+    try:
+        ctl  = msgnew(t, h)
+        sids = [msgnew(t, b) for _ in range(3)]
+        for i, sid in enumerate(sids):
+            b.send("prompt", sid=sid, text="hi")
+            turnend(b, sid, 1)
+            r = h.call("open", sid=sid, attended=i % 2)
+            t.check(r.get("readonly") == 1, f"the other has it: {r}")
+        told, noted, named = sids
+        b.send("prompt", sid=told, text="more")
+        turnend(b, told, 2)
+        b.close()
+        h.send("prompt", sid=ctl, text=plugcalls(outsidesend(told, "news")))
+        turnend(h, told, 3)
+        t.check(servetell(t, h, ctl, 1, noted, "news") == 0, "a notice left")
+        turnend(h, noted, 2)
+        h.wait(lambda e: e.get("ev") == "released" and e.get("sid") == named)
+        r = h.call("rename", sid=named, title="Free again")
+        t.check(r.get("ok") == 1, f"renamed: {r}")
+        for sid, turn in ((told, 4), (noted, 3), (named, 2)):
+            r = h.call("open", sid=sid, attended=1, **{"from": 1 << 40})
+            t.check(r.get("ok") == 1 and not r.get("readonly"), f"opened: {r}")
+            h.send("prompt", sid=sid, text="go on")
+            turnend(h, sid, turn)
+            seqs = [e["seq"] for e in h.events if e.get("sid") == sid and e.get("seq")]
+            t.check(seqs == list(range(1, len(seqs) + 1)), f"all of its log, once: {seqs}")
+            rel = [e.get("here", 0) for e in h.all("released", sid)]
+            t.check(rel in ([0, 1], [1]), f"told that it is free, and that it is here: {rel}")
+        t.check(h.all("title", named)[-1]["text"] == "Free again", "renamed")
+    finally:
+        b.close()
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+def lentkids(t, n, mode=None):
+    """n sessions, in that mode, each with a subagent that is done, as a
+    Prospero left them that has quit since."""
+    h = t.headless()
+    try:
+        ups = [msgnew(t, h) for _ in range(n)]
+        for up in ups:
+            t.check(not mode or h.call("mode", sid=up, mode=mode).get("ok") == 1, "mode")
+            h.send("prompt", sid=up, text=plugcalls(
+                ("task", {"description": "Look", "prompt": "hi"})))
+            turnend(h, up, 1)
+        below = {e["parent"]: e["sid"] for e in h.all("session") if e.get("parent")}
+        return ups, [below[up] for up in ups]
+    finally:
+        h.close()
+
+
+ASKWRITE = "write", {"path": "../asked.txt", "content": "outside"}
+
+
+@scenario(bound=40)
+def readonly_kids(t):
+    """Who has a session open here answers what its subagents ask, though
+    another Prospero had it: as long as that one runs, and once it is gone
+    and the session taken over for them or for a command. What it asks
+    then itself waits for whoever has it open to open it again, as they
+    are told that they may."""
+    ups, kids = lentkids(t, 2)
+    h, b = t.headless(), t.headless()
+    try:
+        by, last = msgnew(t, h), msgnew(t, h)
+        own = msgnew(t, b)
+        b.send("prompt", sid=own, text="hi")
+        turnend(b, own, 1)
+        for sid in (*ups, own):
+            r = b.call("open", sid=sid, attended=1)
+            t.check(r.get("ok") == 1 and not r.get("readonly"), f"the other has it: {r}")
+            r = h.call("open", sid=sid, attended=1)
+            t.check(r.get("readonly") == 1, f"read-only here: {r}")
+
+        def asked(sid):
+            n = len(h.all("turn", by)) + 1
+            h.send("prompt", sid=by, text=plugcalls(outsidesend(sid, plugcalls(ASKWRITE))))
+            turnend(h, by, n)
+            return h.wait(lambda e: e.get("ev") == "ask" and e.get("sid") == sid)
+
+        asks = {kids[0]: asked(kids[0])}
+        b.close()
+        for sid in (*ups, own):
+            h.wait(lambda e: e.get("ev") == "released" and e.get("sid") == sid)
+        r = h.call("rename", sid=ups[0], title="Free again")
+        t.check(r.get("ok") == 1, f"renamed: {r}")
+        for sid in (kids[1], own):
+            asks[sid] = asked(sid)
+        for sid in (*ups, own):
+            h.wait(lambda e: e.get("ev") == "released" and e.get("sid") == sid and
+                   e.get("here") == 1)
+        t.check(h.call("open", sid=last, attended=1).get("ok") == 1, "and another opened")
+        r = h.call("open", sid=own, attended=1, **{"from": 1 << 40})
+        t.check(r.get("ok") == 1 and not r.get("readonly"), f"opened again: {r}")
+        time.sleep(0.3)
+        for sid, a in asks.items():
+            got = [e for e in logged(t, sid) if e["ev"] == "answer"]
+            t.check(got == [], f"it waits: {got}")
+            r = h.call("answer", sid=sid, req=a["req"], decision="allow")
+            t.check(r.get("ok") == 1, f"answered: {r}")
+            turnend(h, sid, 2)
+            end = [e for e in logged(t, sid) if e["ev"] == "tool.end"][-1]
+            t.check(end["status"] == "ok", f"and done: {end}")
+    finally:
+        b.close()
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=40)
+def readonly_kids_close(t):
+    """A session in Bypass mode that another Prospero has, closed here
+    while its subagent works here: that one goes on in Bypass mode, and
+    then the session leaves memory, and is asked for anew."""
+    ups, kids = lentkids(t, 1, "bypass")
+    up, kid   = ups[0], kids[0]
+    h, b = t.headless(), t.headless()
+    try:
+        by = msgnew(t, h)
+        r = b.call("open", sid=up, attended=1)
+        t.check(r.get("ok") == 1 and not r.get("readonly"), f"the other has it: {r}")
+        r = h.call("open", sid=up, attended=1)
+        t.check(r.get("readonly") == 1, f"read-only here: {r}")
+        h.send("prompt", sid=by, text=plugcalls(
+            outsidesend(kid, plugcalls(outsidewait("go.flag"), ASKWRITE))))
+        h.wait(lambda e: e.get("ev") == "tool.start" and e.get("sid") == kid)
+        t.check(h.call("close", sid=up).get("ok") == 1, "closed")
+        h.call("status")
+        t.put("go.flag", "")
+        turnend(h, kid, 2)
+        asked = [e["ev"] for e in logged(t, kid) if e["ev"] in ("ask", "answer")]
+        end   = [e for e in logged(t, kid) if e["ev"] == "tool.end"][-1]
+        t.check(asked == [] and end["status"] == "ok", f"not asked: {asked} {end}")
+    finally:
+        b.close()
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
 @scenario(bound=30)
 def parent_cycle(t):
     """Logs that name their own session as its parent, or each other's, as
@@ -32604,6 +32753,44 @@ def plugin_tell(t):
         rc = h.close()
         if other:
             other.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=40)
+def plugin_tell_reported(t):
+    """A subagent that has reported takes no notice, nor is it then taken
+    over from another Prospero that is gone, open here read-only: that one
+    has it again once it is back."""
+    plugin(t, "x", "testserve", _memory="4")
+    first = t.headless()
+    try:
+        up = msgnew(t, first)
+        first.send("prompt", sid=up, text=plugcalls(
+            ("task", {"description": "Look", "prompt": "hi"})))
+        turnend(first, up, 1)
+        kid = [e["sid"] for e in first.all("session") if e.get("parent") == up][0]
+    finally:
+        first.close()
+
+    h = t.headless()
+    b = None
+    try:
+        plugwait(h, "x", lambda p: p.get("service", {}).get("calls") == 1)
+        b = t.headless()
+        r = b.call("open", sid=kid, attended=1)
+        t.check(r.get("ok") == 1 and not r.get("readonly"), f"the other has it: {r}")
+        r = h.call("open", sid=kid, attended=1)
+        t.check(r.get("readonly") == 1, f"read-only here: {r}")
+        b.close()
+        h.wait(lambda e: e.get("ev") == "released" and e.get("sid") == kid)
+        t.check(servetell(t, h, msgnew(t, h), 5, kid, "news") == -4, "nobody to read it")
+        b = t.headless()
+        r = b.call("open", sid=kid, attended=1)
+        t.check(r.get("ok") == 1 and not r.get("readonly"), f"the other has it again: {r}")
+    finally:
+        if b:
+            b.close()
+        rc = h.close()
     t.check(rc == 0, f"headless exit {rc}")
 
 

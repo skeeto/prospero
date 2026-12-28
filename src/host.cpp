@@ -248,6 +248,7 @@ struct HostSub {
     b32      catchup;   // its records come from the log until caught up
     b32      skip;      // off is inside a line too long to send
     b32      attended;
+    i32      released;  // a released record it missed: 2 with here
 };
 
 struct HostConn;
@@ -648,13 +649,17 @@ static HostCmd *hostown(Host *h, Arena scratch, i32 cmd, i32 kind, Str sid,
     if (sid.len) {
         putstrkey(&w, "sid", sid);
     }
+    if (cmd == CMD_OPEN) {
+        putintkey(&w, "poke", 1);
+    }
     putend(&w);
     JsonDoc d = jsonparse(&scratch, finish(&b));
     return hostforward(h, scratch, d.root, cmd, kind, from, attended);
 }
 
 // Ask for a snapshot of what streams for a session, and set whether it
-// is attended, without replaying anything.
+// is attended, without replaying anything, nor taking over one that
+// another process had.
 static void hostpoke(Host *h, Arena scratch, Str sid, i32 attended)
 {
     hostown(h, scratch, CMD_OPEN, HOSTCMD_QUIET, sid, I64MAX, attended);
@@ -1284,12 +1289,16 @@ static void hostcommand(Host *h, HostClient *c, Arena scratch, Str line)
 // Records from the engine
 
 // Give one session record to a client's subscription: in order, or else
-// from the log. Returns 1 if it just fell behind for want of room.
+// from the log. What no log has is lost if there is no room, or while the
+// client catches up, as provisional, but for a released record: that comes
+// once it has caught up. Returns 1 if it just fell behind for want of room.
 static b32 hostroute(HostClient *c, HostSub *s, EvRec *r, Str line)
 {
     if (!r->seq) {
-        if (!s->catchup) {
-            hostput(c, line, hostreserve(c));  // lost if no room: provisional
+        b32 lost = s->catchup || !hostput(c, line, hostreserve(c));
+        if (lost && r->ev==EV_RELEASED) {
+            s->released = jsonflag(jsonget(r->root, "here"), 0) ? 2 : 1;
+            s->catchup  = 1;
         }
         return 0;
     }
@@ -1662,10 +1671,23 @@ static void hostcatchup(Host *h, HostClient *c, HostSub *s, Arena scratch)
             }
         }
 
-        // At the end of the log: live from here on, and what no log has
-        // comes again: the state of a session at work, with what streams
-        // as a snapshot, and its queue. An idle one's is empty but after
-        // a Stop, whatever the client had of it from an earlier host.
+        // At the end of the log: what no log has comes again, first that
+        // another process let go of it
+        if (s->released) {
+            a = scratch;
+            Buf   b(&a, 256);
+            EvOut w = evbegin(&b, s->sid, 0, os_time(h->os), EV_RELEASED);
+            if (s->released > 1) {
+                putintkey(&w.json, "here", 1);
+            }
+            hostput(c, evend(&w), hostreserve(c));
+            s->released = 0;
+            continue;  // while there is room
+        }
+
+        // Live from here on, with the state of a session at work, what
+        // streams as a snapshot, and its queue. An idle one's is empty but
+        // after a Stop, whatever the client had of it from an earlier host.
         s->catchup = 0;
         if (s->newest > s->sent) {
             s->sent = s->newest;  // never logged (a full disk): let it go

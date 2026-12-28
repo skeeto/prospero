@@ -9276,6 +9276,16 @@ sc_plugin_outside_report = sc_plugin_outside_report_late = sc_plugin_tell_outsid
 sc_plugin_outside_read_kid = sc_plugin_outside_reply = sc_plugin_tell_outside
 sc_plugin_outside_cut = sc_plugin_outside_told = sc_plugin_tell_outside
 sc_parent_cycle = sc_plugin_tell_outside
+sc_readonly_free = sc_readonly_kids = sc_plugin_tell_reported = sc_plugin_tell_outside
+
+
+def sc_readonly_kids_close(model, n, req):
+    # The same, but for the notice on its mode that came with it
+    msgs = [m for m in req["messages"] if m.get("role") != "user" or
+            "Bypass mode" not in str(m.get("content"))]
+    yield from sc_plugin_tell_outside(model, n, {**req, "messages": msgs})
+
+
 sc_plugin_notify = sc_command_calls
 sc_plugin_notify_spent = sc_command_calls
 sc_plugin_notify_limit = sc_command_calls

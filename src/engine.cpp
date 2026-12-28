@@ -24408,6 +24408,7 @@ enum : i64 {
     PLUG_TELLMAX = sizeof(void *)==8 ? LOG_MAX/2 : (i64)32<<20,
 };
 
+static Session *claimsession(Engine *, Arena, Str sid);
 static Session *revive(Engine *, Arena, Str sid, Str model, Str which, i64 *firstnew);
 static Session *loadsession(Engine *, Arena, Str sid, Str model, Str which,
                             i64 *firstnew, iz held, b32 attended);
@@ -24421,6 +24422,13 @@ struct PlugTarget {
     b32      fresh;  // loaded for this
     i32      err;    // without s, why: what the import returns
 };
+
+// Whether s is a subagent out of its task, whose report is given, if it
+// had one to give: nobody reads what it says any more.
+static b32 reportedkid(Session *s)
+{
+    return (s->pcall.len || s->rparent.len) && !s->intask;
+}
 
 // The session that a plugin's notice is for, by its id: in memory, or
 // brought back, or loaded, unless there is nobody to read it: one the
@@ -24453,6 +24461,11 @@ static PlugTarget plugtarget(Engine *e, Arena scratch, Str sid, Str plugin, b32 
 
     i64      first = 0;
     Session *s     = findsession(e, sid);
+    if (s && reportedkid(s)) {
+        r.err = PLUG_EDENIED;  // and its lock left to whoever wants it
+        return r;
+    }
+    s = claimsession(e, scratch, sid);
     s = s ? s : revive(e, scratch, sid, {}, {}, &first);
     if (!s && os_lockheld(e->os, scratch, lock)) {
         r.err = PLUG_EDENIED;  // known before its log is read
@@ -24469,8 +24482,7 @@ static PlugTarget plugtarget(Engine *e, Arena scratch, Str sid, Str plugin, b32 
         r.fresh   = 1;
         s->closed = 1;  // as it was: no frontend has it open
     }
-    b32 sub = (s->pcall.len || s->rparent.len) && !s->intask;
-    if (s->readonly || sub) {
+    if (s->readonly || reportedkid(s)) {
         if (r.fresh) {
             forget(e, s);
         }
@@ -26414,6 +26426,19 @@ static void relisted(Engine *e, Arena scratch)
 {
     Buf   b(&scratch, 64);
     EvOut w = evbegin(&b, {}, 0, os_time(e->os), EV_RELIST);
+    emit(e, evend(&w));
+}
+
+// Tell the frontends that have a session open read-only that its holder
+// let go of it, and with here, that it is this engine's now: one that
+// opens it again can answer what it asks.
+static void released(Engine *e, Arena scratch, Str sid, b32 here)
+{
+    Buf   b(&scratch, 256);
+    EvOut w = evbegin(&b, sid, 0, os_time(e->os), EV_RELEASED);
+    if (here) {
+        putintkey(&w.json, "here", 1);
+    }
     emit(e, evend(&w));
 }
 
@@ -30414,7 +30439,7 @@ static Session *bgparent(Engine *e, Arena scratch, Str psid)
 {
     i64      first = 0;
     b32      fresh = 0;
-    Session *p     = findsession(e, psid);
+    Session *p     = claimsession(e, scratch, psid);
     p = p ? p : revive(e, scratch, psid, {}, {}, &first);
     if (!p) {
         p     = loadsession(e, scratch, psid, {}, {}, &first, -1);
@@ -30955,6 +30980,51 @@ static i32 trashdays(Engine *e)
     return v.ok && v.val>=0 ? (i32)(v.val<36500 ? v.val : 36500) : 30;
 }
 
+// The session in memory by this id, if any, for what would change it: a
+// command, a message, a plugin's notice, a subagent's report. One open
+// read-only whose other process has let go of it is loaded anew, to be
+// written to, and stays open as it was, and attended, as what its
+// subagents ask may be answered. Its frontends are told, but take it for
+// read-only until they open it again (cmdopen), and what it asks itself
+// waits for that.
+static Session *claimsession(Engine *e, Arena scratch, Str sid)
+{
+    Session *s = findsession(e, sid);
+    if (!s || !s->readonly || s->kept.len) {
+        return s;
+    }
+    Str lock = lockpath(&scratch, s);
+    if (os_lockheld(e->os, scratch, lock)) {
+        return s;
+    }
+    i64 from     = s->log.seq;  // what its frontends have of its log (logtail)
+    i64 off      = s->tailoff;
+    b32 attended = s->attended;
+    b32 closed   = s->closed;
+    i64 first    = 0;
+    dropsession(e, s);
+    s = loadsession(e, scratch, sid, {}, {}, &first, -1, attended);
+    if (!s) {
+        return 0;
+    }
+    s->closed = closed;
+    Str    path  = join(&scratch, s->dir, "events.jsonl");
+    Arena  lines = newarena(e->replay);
+    Replay rp    = logreplayat(e->os, &lines, scratch, path, sid, from, off, LOG_MAX);
+    for (iz i = 0; i < rp.lines.len; i++) {
+        emit(e, rp.lines[i]);
+    }
+    if (!s->readonly) {
+        released(e, scratch, sid, 1);
+    } else if (closed) {
+        s->forget = 1;   // another was faster: it leaves, as it would have
+    } else {
+        s->tailing = 1;  // likewise: followed as before
+        arm(s, T_TAIL, TAIL_EVERY);
+    }
+    return s;
+}
+
 // A session for a command that may name one not open here: open, else
 // revived if parked, else loaded from its log for the command alone
 // (*transient), which the caller forgets once done with it. Null if
@@ -30967,7 +31037,7 @@ static Session *borrow(Engine *e, Arena scratch, Str sid, b32 *transient)
         return 0;
     }
     i64      first = 0;
-    Session *s     = findsession(e, sid);
+    Session *s     = claimsession(e, scratch, sid);
     s = s ? s : revive(e, scratch, sid, {}, {}, &first);
     if (!s) {
         s = loadsession(e, scratch, sid, {}, {}, &first, -1);
@@ -31444,7 +31514,7 @@ static void toolmessage(Session *s, Arena scratch, Args *args)
               "what you would have sent, and to whom, and do it if they say so.";
     } else {
         i64 first = 0;
-        t = findsession(e, en->sid);
+        t = claimsession(e, scratch, en->sid);
         t = t ? t : revive(e, scratch, en->sid, {}, {}, &first);
         if (!t) {
             t = loadsession(e, scratch, en->sid, {}, {}, &first, -1);
@@ -33057,7 +33127,8 @@ static void cmdopen(Engine *e, Arena scratch, i64 id, Json *j)
     i64      from  = jsonint(jsonget(j, "from"), 0);
     Session *s     = findsession(e, sid);
     i64      first = I64MAX;
-    if (s && s->readonly) {
+    b32      poke  = jsonflag(jsonget(j, "poke"), 0);  // a host's own (hostpoke)
+    if (s && s->readonly && !poke) {
         Str lock = lockpath(&scratch, s);
         if (!os_lockheld(e->os, scratch, lock)) {
             dropsession(e, s);  // the other process let go: open it for real
@@ -33113,6 +33184,13 @@ static void cmdopen(Engine *e, Arena scratch, i64 id, Json *j)
     if (att->type != JSON_MISSING) {
         s->attended = jsonflag(att, 0);
         unattend(e, scratch);  // nobody is left to answer it, or its subagents
+        // An agent that goes on, denied what it asked, may have had this
+        // one loaded anew, for a message (claimsession)
+        s = findsession(e, sid);
+        if (!s) {
+            reply(e, scratch, id, 0, "cannot open the session", sid);
+            return;
+        }
     }
     if (s->attended) {
         mcpaskagain(s);
@@ -38944,8 +39022,9 @@ static void command(Engine *e, Arena scratch, Str line)
         // With forget, the session leaves memory, its lock released, as
         // soon as nothing goes on in it (enginethread): an eval's runs
         // are many, and none is opened again. So does one that another
-        // process has, for what comes for it later, a message or a
-        // plugin's notice, to find whether that is still so.
+        // process has, once its subagents here are at rest too, for what
+        // comes for it later, a message or a plugin's notice, to find
+        // whether that is still so.
         reply(e, scratch, id, 1, {}, sid);
         if (s->purpose == REQ_WARM) {
             asideend(s, scratch);  // nobody types there now
@@ -39386,9 +39465,7 @@ static void logtail(Session *s, Arena scratch)
     }
     if (letgo) {
         s->tailfree = 1;
-        Buf   b(&scratch, 256);
-        EvOut w = evbegin(&b, s->sid, 0, os_time(e->os), EV_RELEASED);
-        emit(e, evend(&w));
+        released(e, scratch, s->sid, 0);
     }
 }
 
@@ -39657,7 +39734,7 @@ static void enginethread(void *arg)
             if (s->closed && s->blwhich.len && forgettable(s) && !taskowed(s)) {
                 blforget(s, newarena(e->scratch));  // once its turn is over
             }
-            if (s->forget && forgettable(s)) {
+            if (s->forget && forgettable(s) && !(s->readonly && kidsatwork(s))) {
                 forget(e, s);  // unlinks it: *p is the next
             } else if (s->parkme && parkable(s) && !kidsatwork(s)) {
                 park(e, s);

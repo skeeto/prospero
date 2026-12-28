@@ -10881,11 +10881,16 @@ static b32 guiapply(Gui *g, GuiHost *h, Arena a, EvRec *r, Str line)
         return 1;
     case EV_RELEASED: {
         // The process holding a read-only session let go: the banner
-        // offers to take it over, and the list shows it unlocked
+        // offers to take it over, and the list shows it unlocked. One that
+        // its host has since taken over itself, for a message, say, is
+        // opened again at once, or nobody could answer what it asks
         GuiSession *s = findsess(g, h, r->sid);
         if (s && s->readonly) {
             s->released = 1;
             h->relist   = 1;
+            if (s->view && jsonflag(jsonget(r->root, "here"), 0)) {
+                guiopen(g, s);
+            }
         }
     } return 1;
     case EV_TERM:
@@ -14672,15 +14677,20 @@ static b32 gobackground(Gui *g)
         return 0;
     }
 
-    // What the host needs to know, and nobody attends the sessions now
+    // What the host needs to know, and nobody attends the sessions now,
+    // nor one open read-only, which the engine may take over yet
     Host *h = g->host;
     for (GuiSession *s = g->sessions; s; s = s->next) {
         View *v = s->view;
-        if (s->host==g->hosts && v && !s->readonly) {
+        if (s->host != g->hosts) {
+            continue;
+        } else if (v && !s->readonly) {
             hostseed(h, s->sid, v->parent, v->busy || v->asks, v->turncompact);
-            hostpoke(h, g->frame, s->sid, 0);
-        } else if (s->host==g->hosts && listedbusy(s)) {
+        } else if (listedbusy(s)) {
             hostseed(h, s->sid, s->parent, 1, s->end && s->end->compact);  // not open here
+        }
+        if (v) {
+            hostpoke(h, g->frame, s->sid, 0);
         }
     }
     mailnotify(g->inbox, 0, 0);  // the host's from now on

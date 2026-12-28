@@ -220,9 +220,91 @@ static void testhostopens(Test *t)
     expect(t, "what a host's clients have open", wrong, "");
 }
 
+// The host sees to a client that is behind, as it does all the time: what the
+// client's link has for it then, by name, which it takes.
+static Str hosttook(Arena *a, Host *h, HostClient *c, HostSub *sub)
+{
+    Arena s = carve(a, 1<<18);
+    if (sub->catchup) {
+        hostcatchup(h, c, sub, s);
+    }
+    Link *l = &c->link;
+    Buf   b(a, 256);
+    Str   q = {allocbytes(&s, (iz)(l->qtail-l->qhead)), (iz)(l->qtail-l->qhead)};
+    linkring(l, l->qhead, q.data, q.len, 0);
+    linktrim(l, l->nextid-1);
+    while (q.len) {
+        Arena t    = s;
+        iz    len  = (iz)frameget32(q.data+9);
+        Str   line = {q.data+FRAME_HEAD, len};
+        EvRec r    = evparse(&t, line);
+        print(&b, evname(r.ev));
+        print(&b, jsonflag(jsonget(r.root, "here"), 0) ? Str("!,") : ",");
+        q.data += FRAME_HEAD + len;
+        q.len  -= FRAME_HEAD + len;
+    }
+    return finish(&b);
+}
+
+// What no log has is lost to a client that there is no room for, but not
+// that another process let go of a session: it comes once there is, after
+// what the log has, and costs the client nothing else.
+static void testhostreleased(Test *t)
+{
+    Arena       a       = t->perm;
+    Arena       scratch = carve(&a, 1<<20);
+    Os         *os      = newos(&a, 1<<20);
+    Host       *h       = alloc<Host>(&a);
+    HostClient *c       = alloc<HostClient>(&a);
+    Str         log     = R"({"sid":"a","seq":1,"ts":1,"ev":"session","cwd":"/w"}
+{"sid":"a","seq":2,"ts":1,"ev":"title","text":"T"}
+)";
+    Cut         title   = cut(log, '\n');
+    Str         delta   = R"({"sid":"a","ts":1,"ev":"delta","text":"x"})";
+    Str         freed   = R"({"sid":"a","ts":1,"ev":"released"})";
+    Str         here    = R"({"sid":"a","ts":1,"ev":"released","here":1})";
+    EvRec       d       = evparse(&a, delta);
+    EvRec       f       = evparse(&a, freed);
+    EvRec       r       = evparse(&a, here);
+    EvRec       n       = evparse(&a, title.tail);
+    h->os       = os;
+    h->statedir = "/state";
+    c->perm     = carve(&a, 1<<12);
+    c->link     = newlink(&a, 1, 1<<14, 4);  // four records at most
+
+    os_write(os, scratch, "/state/sessions/a/events.jsonl",
+             Str{log.data, title.head.len+1});
+    HostSub *s = hostsub(c, "a", 1, 1);
+    expect(t, "a host's client caught up", hosttook(&a, h, c, s), "queue,");
+    hostroute(c, s, &r, here);
+    expect(t, "released", hosttook(&a, h, c, s), "released!,");
+    expect(t, "released once", hosttook(&a, h, c, s), "");
+
+    // It takes one of the four, which makes room for one more
+    for (i32 i = 0; i < 5; i++) {
+        hostroute(c, s, &d, delta);
+    }
+    hostroute(c, s, &f, freed);
+    linktrim(&c->link, c->link.firstid);
+    expect(t, "released, no room", hosttook(&a, h, c, s), "delta,delta,delta,released,");
+    expect(t, "released, then the rest", hosttook(&a, h, c, s), "queue,");
+
+    // The same with a record of the log's to come before it
+    for (i32 i = 0; i < 5; i++) {
+        hostroute(c, s, &d, delta);
+    }
+    hostroute(c, s, &r, here);
+    os_write(os, scratch, "/state/sessions/a/events.jsonl", log);
+    hostroute(c, s, &n, title.tail);
+    linktrim(&c->link, c->link.firstid);
+    expect(t, "released, the log first", hosttook(&a, h, c, s), "delta,delta,delta,title,");
+    expect(t, "released after it", hosttook(&a, h, c, s), "released!,queue,");
+}
+
 static void test_host(Test *t)
 {
     testhostopens(t);
+    testhostreleased(t);
     static struct {
         Str name;
         Str parent;
