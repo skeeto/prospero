@@ -13,7 +13,8 @@
 // from inside a code span or fenced code. A project's files, and what
 // they import, must lie within the project with symlinks resolved, so
 // that a repository cannot have the user's other files sent to the
-// model; the user's own file imports anything. But nothing comes from
+// model, and are read as that found them (Real), whatever takes their
+// place meanwhile; the user's own file imports anything. But nothing comes from
 // Prospero's state directory, which a project may hold, as the home
 // directory does, and which an agent that writes these files may not read.
 // The whole text is capped at 64 KiB, cut at a line, with a note.
@@ -181,35 +182,40 @@ static b32 instrhas(Instructions *r, Str path)
     return 0;
 }
 
-// Whether a file inside a directory, as its path says, is inside it for
-// real, rather than a symlink to somewhere else.
-static b32 instrinside(Os *os, Arena scratch, Str inside, Str path, b32 win)
+// What a file's path leads to now, to be judged (instrinside, instrstate)
+// and then opened as that: by its name where this is unknown, as for one
+// that isn't there.
+static Real instrreal(Os *os, Arena *a, Str path, b32 win)
 {
-    Str real = os_realpath(os, &scratch, path);
-    Str top  = os_realpath(os, &scratch, inside);
-    if (!real.data) {
-        return 0;
-    }
-    real = normpath(&scratch, path, real, win);
-    top  = top.data ? normpath(&scratch, inside, top, win) : inside;
-    return within(top, real, win);
+    Str real = os_realpath(os, a, path);
+    return real.data ? Real{normpath(a, path, real, win), 0} : Real{path, 1};
 }
 
-// Whether a file is in the state directory, symlinks resolved, though
-// the project's top (or null) is not by its name: a link in place of that
-// folder does not count.
-static b32 instrstate(Os *os, Arena scratch, Str state, Str top, Str path, b32 win)
+// Whether a file inside a directory, as its path says, is inside it for
+// real (at: instrreal), rather than a symlink to somewhere else.
+static b32 instrinside(Os *os, Arena scratch, Str inside, Real at, b32 win)
 {
-    Str real = state.len ? os_realpath(os, &scratch, path) : Str{};
-    Str at   = real.len ? os_realpath(os, &scratch, state) : Str{};
-    if (!at.len) {
+    if (at.byname) {
         return 0;
     }
-    real = normpath(&scratch, path, real, win);
-    at   = normpath(&scratch, state, at, win);
+    Str top = os_realpath(os, &scratch, inside);
+    top = top.data ? normpath(&scratch, inside, top, win) : inside;
+    return within(top, at.path, win);
+}
+
+// Whether a file (at: instrreal) is in the state directory, though
+// the project's top (or null) is not by its name: a link in place of that
+// folder does not count.
+static b32 instrstate(Os *os, Arena scratch, Str state, Str top, Real at, b32 win)
+{
+    Str dir = state.len && !at.byname ? os_realpath(os, &scratch, state) : Str{};
+    if (!dir.len) {
+        return 0;
+    }
+    dir = normpath(&scratch, state, dir, win);
     Str lex = normpath(&scratch, state, state, win);
-    b32 own = top.len && (within(lex, top, win) || within(at, top, win));
-    return !own && within(at, real, win);
+    b32 own = top.len && (within(lex, top, win) || within(dir, top, win));
+    return !own && within(dir, at.path, win);
 }
 
 // Load a file and, after it, what it imports. The file and its imports
@@ -221,15 +227,16 @@ static void instrload(Os *os, Arena *a, Instructions *r, Str path, Str importer,
     if (instrhas(r, path) || r->files.len>=INSTR_FILES) {
         return;
     }
-    Stat st = os_stat(os, *a, path);
+    Real at = instrreal(os, a, path, win);
+    Stat st = os_stat(os, *a, at);
     if (st.type != STAT_FILE) {
         return;
-    } else if ((inside.len && !instrinside(os, *a, inside, path, win)) ||
-               instrstate(os, *a, state, inside, path, win)) {
+    } else if ((inside.len && !instrinside(os, *a, inside, at, win)) ||
+               instrstate(os, *a, state, inside, at, win)) {
         r->skipped = push(a, r->skipped, path);
         return;
     }
-    Read rd = os_readat(os, a, path, 0, (iz)INSTR_MAX+1);  // more is cut
+    Read rd = os_readat(os, a, at, 0, (iz)INSTR_MAX+1);  // more is cut
     if (rd.err) {
         return;
     }

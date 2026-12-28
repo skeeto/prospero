@@ -3816,6 +3816,17 @@ def sc_command_calls(model, n, req):
 sc_command_guard = sc_command_calls
 sc_command_plan = sc_command_calls
 sc_command_job = sc_command_calls
+sc_links_read = sc_command_calls
+sc_links_walk = sc_command_calls
+sc_links_write = sc_command_calls
+sc_links_patch = sc_command_calls
+sc_links_instructions = sc_command_calls
+sc_links_ask = sc_command_calls
+sc_links_folders = sc_command_calls
+sc_links_rewind = sc_command_calls
+sc_links_memory = sc_command_calls
+sc_links_inside = sc_command_calls
+sc_links_inside_patch = sc_command_calls
 
 
 def sc_command_reopen(model, n, req):

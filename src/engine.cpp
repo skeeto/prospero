@@ -314,6 +314,8 @@ static i32 modefind(Str name)
 // the session and every session of its tree (see "Grants").
 struct Grant {
     Str path;   // null for a desktop, MCP or web grant
+    Str real;   // where it led when it was given, all that it opens; null
+                // from a log before that was kept: then where it leads now
     b32 write;
     u32 desk;   // a desktop grant's class, as its bit (1<<DESKC_*)
     Str mcp;    // an MCP tool's name (mcp__SERVER__TOOL), or every tool
@@ -468,7 +470,8 @@ struct Snap {
     i64 seq;      // of the snap record
     i64 turn;
     Str call;
-    Str path;     // absolute and normalized, as the tool used it
+    Str path;     // absolute and normalized, as the tool showed it
+    Str real;     // and what it changed, where that differs or null (Real)
     Str before;   // hash of the original, empty if the file was absent
     Str after;    // hash of what the harness wrote
     b32 existed;
@@ -623,7 +626,10 @@ struct ShellRun {
     i32  tool;      // TOOL_SHELL, or TOOL_GREP or TOOL_GLOB searching
     Str  command;   // the shell's
     Str  desc;      // and its description, should it become a job
-    Str  root;      // a search's directory, normalized
+    Str  root;      // a search's directory, normalized, as shown
+    Real top;       // and where it leads, as it is searched
+    Str  file;      // of one file: its name as shown, else null,
+    Str  filereal;  // and its real one
     Str  pattern;   // a search's, as given
     Str  glob;      // grep's file filter, or glob's pattern
     b32  fold;      // grep ignore_case
@@ -798,7 +804,7 @@ struct WebSpill {
     Str ctype;
 };
 
-// A PDF read whose text was kept (readpdf), by its absolute path, while
+// A PDF read whose text was kept (readpdf), by its real path, while
 // its size and time are the same: a paged read takes the text from its
 // file and the images' places from here, and parses the PDF again only
 // to decode the images it shows.
@@ -842,6 +848,7 @@ struct Ask {
     i64       opened;   // ticks
     Str       grant;    // what "always" would allow (guardgrant), or a
                         // desktop class's name, or null
+    Str       greal;    // a path's: where it led as the user was asked
     b32       gwrite;   // and for writes too, not only reads
     i32       gclass;   // a desktop ask's DESKC_*, with grant its name
     u64       plansum;  // a plan's: the hash of the text put to the user
@@ -1248,7 +1255,7 @@ struct Session {
                              // latest: SAID_* (finalstep)
     Str          loadskills; // skills loaded in its prefix, by name (skillsload)
     Str          loadwarn;   // those not loaded, and why (buildprefix)
-    Slice<Str>   loaddirs;   // the loaded ones' directories, to grant
+    Slice<SkillAt> loaddirs; // the loaded ones' directories, to grant
     i32          depth;      // 0 for a session of the user's
     Str          psid;       // a subagent's parent, else empty
     Str          pcall;      // and the call that started it
@@ -1321,7 +1328,7 @@ struct Session {
     // The web (see "Web")
     Map<b32>    *webseen;    // URLs the agent was shown: web_fetch's
     Map<WebSpill> *webspill; // pages read, by URL, to read on
-    Map<PdfMemo> *pdfmemo;   // PDFs read, by absolute path (readpdf)
+    Map<PdfMemo> *pdfmemo;   // PDFs read, by real path (readpdf)
     iz           pdfmemobytes;  // perm pdfmemo took, within PDF_MEMOBYTES
     i32          websearches;  // a tree's root's: the tree's searches
     Slice<Str>   callurls;   // a task call's report's URLs its subagent saw
@@ -5340,11 +5347,11 @@ static Str snapname(Arena *a, i64 n)
     return finish(&b);
 }
 
-static SnapPre snapbefore(Session *s, Arena scratch, Str path)
+static SnapPre snapbefore(Session *s, Arena scratch, Real at)
 {
     SnapPre r  = {};
     Os     *os = s->e->os;
-    Read    rd = os_read(os, &scratch, path, (iz)FILE_MAX);
+    Read    rd = os_read(os, &scratch, at, (iz)FILE_MAX);
     if (rd.err == READ_NOTFOUND) {
         r.n = ++s->nsnap;
         return r;
@@ -5365,8 +5372,10 @@ static SnapPre snapbefore(Session *s, Arena scratch, Str path)
 }
 
 // After the tool: log the change it made (wrote, or the file is gone),
-// or drop the copy.
-static void snapafter(Session *s, Arena scratch, Str path, SnapPre *pre, Str wrote, b32 gone)
+// or drop the copy. The record has the file's real path where that is not
+// the path's own, for a rewind to put it back there.
+static void snapafter(Session *s, Arena scratch, Str path, Real at, SnapPre *pre,
+                      Str wrote, b32 gone)
 {
     Os *os   = s->e->os;
     Str name = snapname(&scratch, pre->n);
@@ -5382,12 +5391,16 @@ static void snapafter(Session *s, Arena scratch, Str path, SnapPre *pre, Str wro
     Block *c      = &s->calls[s->callidx];
     Str    before = pre->existed ? hashstr(&scratch, pre->before) : Str("");
     Str    after  = gone ? Str("") : hashstr(&scratch, hash(wrote));
+    Str    real   = realof(at)==path ? Str{} : realof(at);
     {
         Arena a = scratch;
-        Buf   b(&a, 512 + path.len);
+        Buf   b(&a, 512 + path.len + real.len);
         EvOut w = sbegin(s, &b, EV_SNAP);
         putstrkey(&w.json, "call", c->id);
         putstrkey(&w.json, "path", path);
+        if (real.data) {
+            putstrkey(&w.json, "real", real);
+        }
         putstrkey(&w.json, "snap", name);
         putintkey(&w.json, "existed", pre->existed);
         putstrkey(&w.json, "hash_before", before);
@@ -5400,6 +5413,7 @@ static void snapafter(Session *s, Arena scratch, Str path, SnapPre *pre, Str wro
     sn.turn    = s->turn;
     sn.call    = c->id;
     sn.path    = clone(&s->perm, path);
+    sn.real    = real.data ? clone(&s->perm, real) : Str{};
     sn.before  = clone(&s->perm, before);
     sn.after   = clone(&s->perm, after);
     sn.existed = pre->existed;
@@ -5525,37 +5539,41 @@ static void instrlazy(Session *s, Arena scratch, Str path, b32 seen = 0)
     notify(s, "instructions", text, 0);
 }
 
+// Whether a loaded instruction file, which now leads to at (instrreal),
+// may be read again: a project's file that leads out of it is gone as
+// one, and any that leads into the state directory.
+static b32 instrstays(Session *s, Arena scratch, Str path, Real at)
+{
+    Engine *e    = s->e;
+    b32     win  = s->te.windows;
+    b32     own  = path == e->global;
+    Str     root = instrroot(e->os, &scratch, s->guard.cwd, win);
+    b32     out  = !own && within(root, path, win) &&
+                   !instrinside(e->os, scratch, root, at, win);
+    return !out && !instrstate(e->os, scratch, e->statedir, own ? Str{} : root, at, win);
+}
+
 // Loaded instruction files that changed since: their new text, for the
 // next request, since the system prompt stays as it was.
 static void instrcheck(Session *s, Arena scratch)
 {
-    Engine          *e       = s->e;
-    Os              *os      = e->os;
+    Os              *os      = s->e->os;
     Slice<InstrFile> changed = {};
-    Str              root    = {};
     Buf              b(&scratch, 1024);
     for (iz i = 0; i < s->instrfiles.len; i++) {
         InstrStamp *k    = &s->instrfiles[i];
-        Stat        st   = os_stat(os, scratch, k->path);
+        Real        at   = instrreal(os, &scratch, k->path, s->te.windows);
+        Stat        st   = os_stat(os, scratch, at);
         b32         file = st.type == STAT_FILE;
         if (file ? st.size==k->size && st.mtime==k->mtime : k->mtime<0) {
             continue;  // as it was, or gone and told so
         }
-        if (file) {
-            // A project's file that now leads out of it is gone as one, and
-            // any that leads into the state directory
-            b32 win = s->te.windows;
-            b32 own = k->path == e->global;
-            root = root.data ? root : instrroot(os, &scratch, s->guard.cwd, win);
-            if ((!own && within(root, k->path, win) &&
-                        !instrinside(os, scratch, root, k->path, win)) ||
-                    instrstate(os, scratch, e->statedir, own ? Str{} : root, k->path, win)) {
-                if (k->mtime < 0) {
-                    continue;  // and told so
-                }
-                st   = {};
-                file = 0;
+        if (file && !instrstays(s, scratch, k->path, at)) {
+            if (k->mtime < 0) {
+                continue;  // and told so
             }
+            st   = {};
+            file = 0;
         }
         k->size  = file ? st.size : 0;
         k->mtime = file ? st.mtime : -1;
@@ -5566,7 +5584,7 @@ static void instrcheck(Session *s, Arena scratch)
         changed = push(&scratch, changed, f);
         print(&b, "\n\n## ");
         print(&b, k->path);
-        Read rd = st.type==STAT_FILE ? os_readat(os, &scratch, k->path, 0, (iz)INSTR_MAX)
+        Read rd = st.type==STAT_FILE ? os_readat(os, &scratch, at, 0, (iz)INSTR_MAX)
                                      : Read{};
         if (st.type!=STAT_FILE || rd.err) {
             print(&b, "\n\nThis file is gone: its instructions no longer apply.");
@@ -5591,14 +5609,14 @@ static void instrcheck(Session *s, Arena scratch)
 // After the session's own write, edit or removal of a loaded instruction
 // file: the agent made the change, so the file is restamped and logged
 // as changed without telling the agent its own change.
-static void instrown(Session *s, Arena scratch, Str path)
+static void instrown(Session *s, Arena scratch, Str path, Real at)
 {
     for (iz i = 0; i < s->instrfiles.len; i++) {
         InstrStamp *k = &s->instrfiles[i];
         if (k->path != path) {
             continue;
         }
-        Stat st   = os_stat(s->e->os, scratch, path);
+        Stat st   = os_stat(s->e->os, scratch, at);
         b32  file = st.type == STAT_FILE;
         k->size  = file ? st.size : 0;
         k->mtime = file ? st.mtime : -1;
@@ -5624,28 +5642,52 @@ static void instrown(Session *s, Arena scratch, Str path)
 // change it was told of, so that a session opened again goes on from
 // there. An imported session decides afresh, as for its prefix.
 
+static Guard sessionguard(Session *, Arena *);
+
 static b32 memon(Engine *e)
 {
     return cfgbool(trim(cfgget(e->cfg, "memory", "", "enabled", 0))) != 0;
 }
 
+// Judge a path of the memory's as a write of the agent's: one in a folder
+// that its commands may write may be a link they made. The session's
+// guard, or while it has none yet, the one it will have.
+static GuardPath memjudge(Session *s, Arena *a, Str path)
+{
+    Guard g = s->guard.roots.len ? s->guard : sessionguard(s, a);
+    return guardpath(s->e->os, a, &g, path, 0);
+}
+
 // The directory holding each project's memory: [memory] path, else
 // memory in the state directory. It is made, so that its real path is
-// the same before the first save as after.
-static Str memroot(Engine *e, Arena *a)
+// the same before the first save as after. By its name where a link
+// takes it out of the workspace, for memat to refuse.
+static Str memroot(Session *s, Arena *a)
 {
+    Engine    *e    = s->e;
     Slice<Str> conf = cfgpaths(e->cfg, a, "memory", "", "path", e->home);
     Str        root = conf.len ? conf[0] : join(a, e->statedir, "memory");
-    os_mkdirs(e->os, *a, root);
-    Str real = os_realpath(e->os, a, root);
-    return normpath(a, real.len ? real : root, ".", HOST_WINDOWS);
+    GuardPath gp = memjudge(s, a, root);
+    if (!gp.diverged) {
+        os_mkdirs(e->os, *a, guardreal(&gp));
+    }
+    return gp.real.data && !gp.diverged ? gp.real : gp.path;
+}
+
+// What is opened for a file of the session's memory, or with a null name
+// for its directory: where it leads now, or null if that is out of the
+// workspace that its path says it is in.
+static Real memat(Session *s, Arena *a, Str name)
+{
+    GuardPath gp = memjudge(s, a, name.len ? join(a, s->memdir, name) : s->memdir);
+    return gp.diverged ? Real{} : guardreal(&gp);
 }
 
 // The index, empty if there is none, at most MEM_READMAX of it.
 static Str memread(Session *s, Arena *a)
 {
-    Str  path = join(a, s->memdir, "MEMORY.md");
-    Read rd   = os_readat(s->e->os, a, path, 0, MEM_READMAX);
+    Real at = memat(s, a, "MEMORY.md");
+    Read rd = at.path.data ? os_readat(s->e->os, a, at, 0, MEM_READMAX) : Read{};
     return rd.err ? Str("") : rd.data;
 }
 
@@ -5668,7 +5710,7 @@ static void memstart(Session *s, Arena scratch)
         return;
     }
     Str key = memkey(e->os, &scratch, s->cwd, s->te.windows);
-    Str dir = normpath(&scratch, memroot(e, &scratch), key, HOST_WINDOWS);
+    Str dir = normpath(&scratch, memroot(s, &scratch), key, HOST_WINDOWS);
     s->memdir  = clone(&s->perm, dir);
     s->memseen = clone(&s->perm, memread(s, &scratch));
     s->memlog  = 1;
@@ -5689,8 +5731,8 @@ static void logmem(Session *s, Arena scratch, Str why)
 }
 
 // Whether a path is in the session's memory directory, lexically or
-// where it leads, however either is spelled.
-static b32 inmemdir(Session *s, Arena scratch, Str path)
+// where it leads (real, or null), however either is spelled.
+static b32 inmemdir(Session *s, Arena scratch, Str path, Str real)
 {
     if (!s->memdir.len) {
         return 0;
@@ -5698,7 +5740,6 @@ static b32 inmemdir(Session *s, Arena scratch, Str path)
     Os *os    = s->e->os;
     b32 win   = s->guard.win;
     Str p     = normpath(&scratch, s->guard.cwd, path, win);
-    Str real  = realpathof(os, &scratch, p, win);
     Str mem   = normpath(&scratch, s->guard.cwd, s->memdir, win);
     Str mreal = realpathof(os, &scratch, mem, win);
     return within(mem, p, win) || (real.data && within(mem, real, win)) ||
@@ -5852,19 +5893,28 @@ static void memcheck(Session *s, Arena scratch)
 // mode; nor is it snapshotted: Rewind leaves memories as they are.
 static void toolmemory(Session *s, Arena scratch, Args *args)
 {
-    Os *os    = s->e->os;
-    Str dir   = s->memdir;
-    Str index = join(&scratch, dir, "MEMORY.md");
-    Str file  = join(&scratch, dir, concat(&scratch, args->name, ".md"));
-    b32 save  = args->action == "save";
-    if (!os_mkdirs(os, scratch, dir)) {
+    Os  *os    = s->e->os;
+    Str  dir   = s->memdir;
+    Str  name  = concat(&scratch, args->name, ".md");
+    Str  file  = join(&scratch, dir, name);
+    Real at    = memat(s, &scratch, {});
+    Real index = memat(s, &scratch, "MEMORY.md");
+    Real own   = memat(s, &scratch, name);
+    b32  save  = args->action == "save";
+    if (!at.path.data || !index.path.data || !own.path.data) {
+        Str text = concat(&scratch, "Not done: a link leads the memory, or this file "
+                          "of it, out of the workspace: ", dir);
+        toolend(s, scratch, "error", text, 0, 0, {}, 0);
+        return;
+    } else if (!os_mkdirs(os, scratch, at)) {
         Str text = concat(&scratch, "Not done: the memory's directory could "
                           "not be made: ", dir);
         toolend(s, scratch, "error", text, 0, 0, {}, 0);
         return;
     }
-    Str lockfile = join(&scratch, dir, ".lock");
-    iz  lock     = -1;
+    Real lockfile = {join(&scratch, at.path, ".lock"), at.byname};
+    Real entry    = {join(&scratch, at.path, name), at.byname};  // a link itself
+    iz   lock     = -1;
     for (i32 i = 0; i<4 && lock<0; i++) {
         lock = os_lockfile(os, scratch, lockfile);
     }
@@ -5878,16 +5928,16 @@ static void toolmemory(Session *s, Arena scratch, Args *args)
     if (rd.err == READ_TOOBIG) {
         err = "Not done: MEMORY.md is over 256 KiB. Ask the user to trim it.";
     } else if (rd.err && rd.err!=READ_NOTFOUND) {
-        err = concat(&scratch, "Not done: MEMORY.md could not be read: ", index);
+        err = concat(&scratch, "Not done: MEMORY.md could not be read: ", index.path);
     }
     Str     before = rd.err ? Str("") : rd.data;
     Str     line   = save ? memline(&scratch, args->name, args->desc) : Str{};
     MemEdit ed     = memedit(&scratch, before, args->name, line);
-    b32     had    = os_stat(os, scratch, file).type == STAT_FILE;
+    b32     had    = os_stat(os, scratch, own).type == STAT_FILE;
     if (!err.data && save) {
         Str body = memfile(&scratch, args->name, args->desc, args->kind,
                            os_time(os), s->sid, args->text);
-        if (!os_write(os, scratch, file, body) || !os_write(os, scratch, index, ed.text)) {
+        if (!os_write(os, scratch, own, body) || !os_write(os, scratch, index, ed.text)) {
             err = concat(&scratch, "Not done: the memory could not be written in ", dir);
         }
     } else if (!err.data && !ed.found && !had) {
@@ -5895,7 +5945,7 @@ static void toolmemory(Session *s, Arena scratch, Args *args)
                      ": MEMORY.md has no line for it, and there is no such file.");
     } else if (!err.data) {
         if ((ed.found && !os_write(os, scratch, index, ed.text)) ||
-                (had && !os_remove(os, scratch, file))) {
+                (had && !os_remove(os, scratch, entry))) {
             err = concat(&scratch, "Not done: the memory could not be removed from ", dir);
         }
     }
@@ -6235,18 +6285,13 @@ static b32 isplanfile(Session *s, Str path)
                                             : path==s->planfile);
 }
 
-// Whether a normalized absolute path leads to the plan file of one of
-// the session's ancestors in memory: its real path is that file (a
-// real path), however it is spelled, and a link there cannot lead
-// elsewhere. A subagent reads it without asking, as the agent it works
-// for may hand it the plan to carry out (#111), unless the user denied
-// it; it changes it only as any other file outside its roots.
-static b32 ancestorplan(Session *s, Arena scratch, Str path)
+// Whether a real path (or null) is the plan file of one of the session's
+// ancestors in memory, however the path that led there is spelled. A
+// subagent reads it without asking, as the agent it works for may hand
+// it the plan to carry out (#111), unless the user denied it; it changes
+// it only as any other file outside its roots.
+static b32 ancestorplan(Session *s, Str real)
 {
-    if (!s->parent) {
-        return 0;
-    }
-    Str real = realpathof(s->e->os, &scratch, path, s->guard.win);
     for (i32 n = 0; real.data && s->parent && n<=TASK_DEPTH; n++) {
         s = s->parent;
         if (isplanfile(s, real)) {
@@ -6256,18 +6301,14 @@ static b32 ancestorplan(Session *s, Arena scratch, Str path)
     return 0;
 }
 
-// Whether a normalized absolute path is in the folder of one of the
-// session's ancestors in memory, for real: its records and what it
-// saved, such as a command's long output, which the agent that a
-// subagent works for may hand it to read.
-static b32 ancestorkept(Session *s, Arena scratch, Str path)
+// Whether a real path (or null) is in the folder of one of the
+// session's ancestors in memory: its records and what it saved, such as
+// a command's long output, which the agent that a subagent works for may
+// hand it to read.
+static b32 ancestorkept(Session *s, Arena scratch, Str real)
 {
-    if (!s->parent) {
-        return 0;
-    }
-    Os *os   = s->e->os;
-    b32 win  = s->guard.win;
-    Str real = realpathof(os, &scratch, path, win);
+    Os *os  = s->e->os;
+    b32 win = s->guard.win;
     for (i32 n = 0; real.data && s->parent && n<=TASK_DEPTH; n++) {
         s = s->parent;
         Str dir  = normpath(&scratch, s->guard.cwd, s->dir, win);
@@ -6281,49 +6322,56 @@ static b32 ancestorkept(Session *s, Arena scratch, Str path)
 
 // A path as the session's guard judges it (guardpath), but for a read of
 // what its ancestors keep in the state directory: that is outside its
-// roots, and asked about as anything else there is.
+// roots, and asked about as anything else there is. Where guardpath does
+// not look a path up before the user allows it, this does in Bypass mode,
+// which asks nobody, and in the state directory itself.
 static GuardPath sessionpath(Session *s, Arena *a, Str path, b32 read)
 {
     GuardPath r = guardpath(s->e->os, a, &s->guard, path, read);
-    if (read && r.state.data && ancestorkept(s, *a, r.path)) {
+    if (!r.real.data && (bypassing(s) || r.state.data) && !cut(r.path, 0).ok) {
+        r.real = realpathof(s->e->os, a, r.path, s->guard.win);
+        guardjudge(&s->guard, &r, read);
+    }
+    if (read && r.state.data && ancestorkept(s, *a, r.real)) {
         r.state = {};
     }
     return r;
 }
 
-// Whether a read of a normalized absolute path, or a write, is one
+// Whether a read of a judged path, or a write, is one
 // Bypass mode refuses: in the state directory, lexically or for real,
 // but neither the plan file (a real path) nor inside the guard's roots,
 // as the user allowed those without it, nor, to read, what an ancestor
 // keeps there. With tree, one anywhere under the path (a command's
 // value), so one holding the directory too, even in those roots.
-static b32 bypassrefuses(Session *s, Arena scratch, Str path, b32 read, b32 tree = 0)
+static b32 bypassrefuses(Session *s, Arena scratch, GuardPath *gp, b32 read, b32 tree = 0)
 {
     Os *os  = s->e->os;
     b32 win = s->guard.win;
     if (!bypassing(s)) {
         return 0;
-    }
-    Str want = realpathof(os, &scratch, path, win);
-    if (tree && guardstateunder(&s->guard, path, want).data) {
+    } else if (tree && guardstateunder(&s->guard, gp->path, gp->real).data) {
         return 1;
-    } else if (guardpath(os, &scratch, &s->guard, path, read).inside ||
-            isplanfile(s, path) || (want.data && isplanfile(s, want)) ||
-            (read && ancestorkept(s, scratch, path))) {
+    } else if (gp->inside || isplanfile(s, gp->path) ||
+            (gp->real.data && isplanfile(s, gp->real)) ||
+            (read && ancestorkept(s, scratch, gp->real))) {
         return 0;
     }
     Str dir  = normpath(&scratch, s->guard.cwd, s->e->statedir, win);
     Str real = realpathof(os, &scratch, dir, win);
-    return within(dir, path, win) || (real.data && want.data && within(real, want, win));
+    return within(dir, gp->path, win) ||
+           (real.data && gp->real.data && within(real, gp->real, win)) ||
+           (real.data && gp->link.data && within(real, gp->link, win));
 }
 
 // Whether plan mode lets the file tools change the file at a normalized
-// absolute path: the plan file, or one in the session's scratch
-// directory, which is its own (its subagents share it), not the user's,
-// for notes and test inputs while it explores. The real path must be
-// in the directory's too, so a link there cannot lead out of it. The
-// system's temporary directories stay closed, shared as they are.
-static b32 planallows(Session *s, Arena scratch, Str path)
+// absolute path, which leads to real (or null): the plan file, or one in
+// the session's scratch directory, which is its own (its subagents share
+// it), not the user's, for notes and test inputs while it explores. The
+// real path must be in the directory's too, so a link there cannot lead
+// out of it. The system's temporary directories stay closed, shared as
+// they are.
+static b32 planallows(Session *s, Arena scratch, Str path, Str real)
 {
     if (isplanfile(s, path)) {
         return 1;
@@ -6336,9 +6384,8 @@ static b32 planallows(Session *s, Arena scratch, Str path)
     if (!within(dir, path, win) || path.len==dir.len) {
         return 0;
     }
-    Str rdir  = realpathof(os, &scratch, dir, win);
-    Str rpath = realpathof(os, &scratch, path, win);
-    return rdir.data && rpath.data && within(rdir, rpath, win);
+    Str rdir = realpathof(os, &scratch, dir, win);
+    return rdir.data && real.data && within(rdir, real, win);
 }
 
 // Why plan mode refuses a change to the file at path.
@@ -6366,9 +6413,10 @@ static Str planpatchout(Session *s, Arena scratch, Patch *p)
 {
     for (iz i = 0; planning(s) && i<p->files.len; i++) {
         PatchFile *f = &p->files[i];
-        if (f->file.data && !planallows(s, scratch, f->file)) {
+        if (f->file.data && (!planallows(s, scratch, f->file, realof(f->real)) ||
+                (f->link.path.data && !planallows(s, scratch, f->file, f->link.path)))) {
             return f->file;
-        } else if (f->fileto.data && !planallows(s, scratch, f->fileto)) {
+        } else if (f->fileto.data && !planallows(s, scratch, f->fileto, realof(f->realto))) {
             return f->fileto;
         }
     }
@@ -6381,9 +6429,10 @@ static Str mempatchout(Session *s, Arena scratch, Patch *p)
 {
     for (iz i = 0; s->memdir.len && i<p->files.len; i++) {
         PatchFile *f = &p->files[i];
-        if (f->file.data && inmemdir(s, scratch, f->file)) {
+        if (f->file.data && (inmemdir(s, scratch, f->file, realof(f->real)) ||
+                (f->link.path.data && inmemdir(s, scratch, f->file, f->link.path)))) {
             return f->file;
-        } else if (f->fileto.data && inmemdir(s, scratch, f->fileto)) {
+        } else if (f->fileto.data && inmemdir(s, scratch, f->fileto, realof(f->realto))) {
             return f->fileto;
         }
     }
@@ -6738,16 +6787,15 @@ static b32 cfgsame(Session *s, Str a, Str b)
 static Str plugcache(Engine *, Arena *);
 static void plugprune(Engine *, Arena);
 
-// Whether a path is one of the configuration's files, or in the plugins
-// folder, whose modules are configuration too, set up or not, or among
-// the modules delivered to this engine.
-static b32 cfgfile(Session *s, Arena scratch, Str path)
+// Whether a real path (cfgreal) is one of the configuration's files, or
+// in the plugins folder, whose modules are configuration too, set up or
+// not, or among the modules delivered to this engine.
+static b32 cfgfile(Session *s, Arena scratch, Str real)
 {
     Config *c = s->e->cfg;
-    if (!c || !c->path.len || cut(path, 0).ok) {
+    if (!c || !c->path.len || cut(real, 0).ok) {
         return 0;
     }
-    Str real = cfgreal(s, &scratch, path);
     if (c->plugdir.len && within(cfgreal(s, &scratch, c->plugdir), real, s->te.windows)) {
         return 1;
     } else if (within(cfgreal(s, &scratch, plugcache(s->e, &scratch)), real, s->te.windows)) {
@@ -6768,13 +6816,12 @@ static b32 grantispath(Grant g)
     return !g.desk && !g.mcp.len && !g.web.len && !g.image.len;
 }
 
-// Whether the user let the agent write a configuration file unasked: a
-// write grant of the Permissions pane's that names the file itself. No
-// ask offers one (askcall), and a grant of a directory holding the file
-// leaves it asked about.
-static b32 cfggranted(Session *s, Arena scratch, Str path)
+// Whether the user let the agent write a configuration file, by its real
+// path (cfgreal), unasked: a write grant of the Permissions pane's that
+// names the file itself. No ask offers one (askcall), and a grant of a
+// directory holding the file leaves it asked about.
+static b32 cfggranted(Session *s, Arena scratch, Str real)
 {
-    Str real = cfgreal(s, &scratch, path);
     for (iz i = 0; i < s->grants.len; i++) {
         Grant *g = &s->grants[i];
         if (g->pane && g->write && grantispath(*g) && g->path.len &&
@@ -6786,17 +6833,16 @@ static b32 cfggranted(Session *s, Arena scratch, Str path)
 }
 
 // The configuration's files at or under a normalized absolute path,
-// lexically or where they lead: what a command's write value would let
-// its program change.
-static Slice<Str> cfgheld(Session *s, Arena *a, Str path)
+// lexically or where they lead, which for the path is real: what a
+// command's write value would let its program change.
+static Slice<Str> cfgheld(Session *s, Arena *a, Str path, Str real)
 {
     Config    *c = s->e->cfg;
     Slice<Str> r = {};
     if (!c || !c->path.len || cut(path, 0).ok) {
         return r;
     }
-    b32 win  = s->te.windows;
-    Str real = cfgreal(s, a, path);
+    b32 win = s->te.windows;
     for (iz i = 0; i < c->watch.len; i++) {
         Str f = normpath(a, s->guard.cwd, c->watch[i], win);
         if (within(path, f, win) || within(real, cfgreal(s, a, f), win)) {
@@ -6844,8 +6890,9 @@ static Str cfgwrote(Session *s, Arena *a, Slice<Str> paths, Str text)
     Engine    *e     = s->e;
     Slice<Str> reals = {};
     for (iz i = 0; i < paths.len; i++) {
-        if (cfgfile(s, *a, paths[i])) {
-            reals = push(a, reals, cfgreal(s, a, paths[i]));
+        Str real = cut(paths[i], 0).ok ? Str{} : cfgreal(s, a, paths[i]);
+        if (real.data && cfgfile(s, *a, real)) {
+            reals = push(a, reals, real);
         }
     }
     if (!reals.len) {
@@ -6897,13 +6944,16 @@ static Str cfgwrote(Session *s, Arena *a, Slice<Str> paths, Str text)
 
 // Searches (search.cpp) and file tools
 
-static b32 startsearch(Session *, Arena, i32 tool, Str path, Args *);
+static b32 startsearch(Session *, Arena, i32 tool, GuardPath *, Args *);
 
 // The files a patch names, judged by the guard: those outside the roots,
 // or Prospero's configuration (cfgfile), unless the user allowed one, to
-// be asked about (out), and at most one such (many is set). In Bypass mode none is asked about, but the patch
-// is refused for the first that names nothing (nul), or else for the
-// first under the state directory (state).
+// be asked about (out), and at most one such (many is set). In Bypass
+// mode none is asked about, but the patch is refused for the first that
+// names nothing (nul), or else for the first under the state directory
+// (state). Each file is changed where the path led as it was judged, the
+// one allowed as the user saw it, and a link that is deleted or moved
+// goes itself.
 struct PatchGuard {
     GuardPath out;
     b32       many;
@@ -6912,9 +6962,17 @@ struct PatchGuard {
     GuardPath deny;  // in Bypass, a file the user denied: refused
 };
 
-static b32 gitcontrol(Session *, Arena, Str);
+static b32 gitcontrol(Session *, Arena, GuardPath *);
 
-static PatchGuard patchguard(Session *s, Arena *a, Patch *p, Str allowed)
+// Whether a change of a path judged is asked about every time.
+static b32 patchasks(Session *s, Arena scratch, GuardPath *gp)
+{
+    Str at = guardreal(gp).path;
+    return (cfgfile(s, scratch, at) && !cfggranted(s, scratch, at)) ||
+           gitcontrol(s, scratch, gp);
+}
+
+static PatchGuard patchguard(Session *s, Arena *a, Patch *p, GuardPath *allowed)
 {
     PatchGuard r = {};
     for (iz i = 0; i < p->files.len; i++) {
@@ -6922,17 +6980,27 @@ static PatchGuard patchguard(Session *s, Arena *a, Patch *p, Str allowed)
         for (i32 k = 0; k < 2; k++) {
             Str want = k ? f->to : f->path;
             if (!want.data) continue;
-            GuardPath g = guardpath(s->e->os, a, &s->guard, want, 0);
+            GuardPath g  = guardpath(s->e->os, a, &s->guard, want, 0);
+            b32       ok = allowed && g.path==allowed->path;
+            if (!k && (f->op==PATCH_DELETE || f->to.data)) {
+                guardlink(s->e->os, a, &s->guard, &g);
+            }
+            g = ok ? *allowed : g;
+            Real at = guardreal(&g);
             if (k) {
                 f->fileto = g.path;
-                f->realto = {g.path, 1};
+                f->realto = at;
             } else {
                 f->file = g.path;
-                f->real = {g.path, 1};
+                f->real = at;
+                f->link = {g.link, 0};
             }
-            g.config = !bypassing(s) && ((cfgfile(s, *a, g.path) &&
-                       !cfggranted(s, *a, g.path)) || gitcontrol(s, *a, g.path));
-            if ((g.inside && !g.config) || g.path==allowed || g.path==r.out.path ||
+            GuardPath own = g;  // itself, where a link goes
+            own.real = g.link;
+            g.config = !bypassing(s) && (patchasks(s, *a, &g) ||
+                                         (g.link.data && patchasks(s, *a, &own)));
+            // Bypass, turned on as the user was asked, refuses what it does
+            if ((g.inside && !g.config) || (ok && !bypassing(s)) || g.path==r.out.path ||
                     isplanfile(s, g.path)) {
                 continue;
             } else if (r.out.path.data) {
@@ -6941,7 +7009,7 @@ static PatchGuard patchguard(Session *s, Arena *a, Patch *p, Str allowed)
             r.out = g;
             if (!r.nul.data && cut(g.path, 0).ok) {
                 r.nul = g.path;
-            } else if (!r.state.data && bypassrefuses(s, *a, g.path, 0)) {
+            } else if (!r.state.data && bypassrefuses(s, *a, &g, 0)) {
                 r.state = g.path;
             } else if (!r.deny.path.data && g.deny.data && bypassing(s)) {
                 r.deny = g;
@@ -6961,7 +7029,7 @@ static Str const NULREFUSAL = "Not run: a path holds a NUL byte, so it names "
 // all inside the roots but the one the user may have allowed, or in
 // Bypass mode, any but those under the state directory. Each change is
 // worked out before any is made.
-static void runpatch(Session *s, Arena scratch, Args *args, Str allowed)
+static void runpatch(Session *s, Arena scratch, Args *args, GuardPath *allowed)
 {
     Engine    *e  = s->e;
     Patch     *p  = &args->patch;
@@ -7001,21 +7069,22 @@ static void runpatch(Session *s, Arena scratch, Args *args, Str allowed)
     iz made = 0;
     for (; made < plan.changes.len; made++) {
         FileChange *c   = &plan.changes[made];
-        SnapPre     pre = snapbefore(s, scratch, c->path);
+        SnapPre     pre = snapbefore(s, scratch, c->from);
         b32         ok  = 0;
         if (c->data.data) {
-            Str dir = parentdir(c->path);
-            ok = (!dir.len || os_stat(e->os, scratch, dir).type==STAT_DIR ||
+            Real dir = realparent(c->real);
+            ok = (!dir.path.len || os_stat(e->os, scratch, dir).type==STAT_DIR ||
                   os_mkdirs(e->os, scratch, dir)) &&
-                 os_write(e->os, scratch, c->path, c->data);
+                 os_write(e->os, scratch, c->real, c->data);
         } else {
-            ok = os_remove(e->os, scratch, c->path);
+            ok = os_remove(e->os, scratch, c->real);
         }
-        snapafter(s, scratch, c->path, &pre, ok ? c->data : Str{}, ok && !c->data.data);
+        snapafter(s, scratch, c->path, c->real, &pre, ok ? c->data : Str{},
+                  ok && !c->data.data);
         if (!ok) {
             break;
         }
-        instrown(s, scratch, c->path);
+        instrown(s, scratch, c->path, c->real);
         instrlazy(s, scratch, c->path);
     }
     if (made < plan.changes.len) {
@@ -7035,14 +7104,14 @@ static void runpatch(Session *s, Arena scratch, Args *args, Str allowed)
     }
     Slice<Str> wrote = {};
     for (iz i = 0; i < plan.changes.len; i++) {
-        wrote = push(&scratch, wrote, plan.changes[i].path);
+        wrote = push(&scratch, wrote, plan.changes[i].real.path);
     }
     Str text = cfgwrote(s, &scratch, wrote, plan.text);
     toolend(s, scratch, "ok", text, 0, 0, {}, 0);
 }
 
-static b32 readimage(Session *, Arena, Str);
-static b32 readpdf(Session *, Arena, Str, Args *);
+static b32 readimage(Session *, Arena, Str, Real);
+static b32 readpdf(Session *, Arena, Str, Real, Args *);
 
 // What becomes of a path the agent, or a plugin for it, would read or
 // write: it runs, the user is asked first, or it is refused, with why.
@@ -7063,23 +7132,26 @@ struct PathPre {
 // (memrefusal); a path the guard questions, or a write to a
 // configuration file or git's own, is asked about, but for the plan
 // file, plan mode's writes (pathrefusal refuses them) and Bypass mode.
-// All of it in *a.
-static PathPre pathpre(Session *s, Arena *a, b32 read, Str who, Str path)
+// One that the user allowed already, for a plugin (allowed), is taken as
+// it was then. All of it in *a.
+static PathPre pathpre(Session *s, Arena *a, b32 read, Str who, Str path,
+                       GuardPath *allowed = 0)
 {
     PathPre r      = {};
     b32     bypass = bypassing(s);
-    r.gp = sessionpath(s, a, path, read);
-    if (!read && inmemdir(s, *a, r.gp.path)) {
+    r.gp = allowed ? *allowed : sessionpath(s, a, path, read);
+    if (!read && inmemdir(s, *a, r.gp.path, r.gp.real)) {
         r.how = PV_REFUSE;
         r.why = memrefusal(s, a, who, r.gp.path);
         return r;
     }
     b32 mine = isplanfile(s, r.gp.path) ||  // the harness's own file
-               (read && !r.gp.deny.data && ancestorplan(s, *a, r.gp.path));
+               (read && !r.gp.deny.data && ancestorplan(s, r.gp.real));
     b32 plan = planning(s) && !read;  // refused
+    Str at   = guardreal(&r.gp).path;
     r.gp.config = !read && !mine && !plan && !bypass &&
-                  ((cfgfile(s, *a, r.gp.path) && !cfggranted(s, *a, r.gp.path)) ||
-                   gitcontrol(s, *a, r.gp.path));
+                  ((cfgfile(s, *a, at) && !cfggranted(s, *a, at)) ||
+                   gitcontrol(s, *a, &r.gp));
     b32 ask = (!r.gp.inside || r.gp.config) && !mine && !plan && !bypass;
     r.how = ask ? PV_ASK : PV_RUN;
     return r;
@@ -7089,73 +7161,78 @@ static PathPre pathpre(Session *s, Arena *a, b32 read, Str who, Str path)
 // it runs, in *a, else null: in Bypass mode, which asks about nothing,
 // a NUL byte or a path the user denied; plan mode's writes, but for the
 // plan file and scratch (planallows); and in Bypass mode again, the
-// harness's state directory (bypassrefuses).
-static Str pathrefusal(Session *s, Arena *a, b32 read, Str who, Str path)
+// harness's state directory (bypassrefuses). The mode and the guard may
+// have changed since it was judged, so it is judged again, where it led
+// then (guardjudge).
+static Str pathrefusal(Session *s, Arena *a, b32 read, Str who, GuardPath *gp)
 {
-    Engine *e = s->e;
+    Engine   *e   = s->e;
+    GuardPath now = *gp;
+    guardjudge(&s->guard, &now, read);
     if (bypassing(s)) {
-        if (cut(path, 0).ok) {
+        if (cut(now.path, 0).ok) {
             return NULREFUSAL;
-        }
-        Str deny = guardpath(e->os, a, &s->guard, path, read).deny;
-        if (deny.data) {
-            return guarddenyrefusal(a, who, path, deny);
+        } else if (now.deny.data) {
+            return guarddenyrefusal(a, who, now.path, now.deny);
         }
     }
-    if (!read && planning(s) && !planallows(s, *a, path)) {
-        return planrefusal(s, a, path);
-    } else if (bypassrefuses(s, *a, path, read)) {
-        return guardstatedenial(a, who, path, e->statedir, s->guard.cwd, 0, read);
+    if (!read && planning(s) && !planallows(s, *a, now.path, now.real)) {
+        return planrefusal(s, a, now.path);
+    } else if (bypassrefuses(s, *a, &now, read)) {
+        return guardstatedenial(a, who, now.path, e->statedir, s->guard.cwd, 0, read);
     }
     return {};
 }
 
-// A path tool on a path the guard allowed, or the user did. Returns 1
-// if the call finished, 0 if it goes on (a search).
-static b32 runfile(Session *s, Arena scratch, i32 tool, Str path, Args *args)
+// A path tool on a path the guard allowed, or the user did: it works on
+// where that led as it was judged, or as the user looked. For a patch, gp
+// is the one the user allowed, or null. Returns 1 if the call finished, 0
+// if it goes on (a search).
+static b32 runfile(Session *s, Arena scratch, i32 tool, GuardPath *gp, Args *args)
 {
-    // A patch's own paths are refused by runpatch
-    b32 patch = tool==TOOL_EDIT && s->te.edit==EDIT_PATCH;
-    Str why   = patch ? Str{} : pathrefusal(s, &scratch, toolreads(tool), toolnames[tool], path);
+    if (tool==TOOL_EDIT && s->te.edit==EDIT_PATCH) {
+        runpatch(s, scratch, args, gp);  // which refuses its own paths
+        return 1;
+    }
+    Str why = pathrefusal(s, &scratch, toolreads(tool), toolnames[tool], gp);
     if (why.data) {
         toolend(s, scratch, "denied", why, 0, 0, {}, 0);
         return 1;
     } else if (tool==TOOL_GREP || tool==TOOL_GLOB) {
-        return startsearch(s, scratch, tool, path, args);
+        return startsearch(s, scratch, tool, gp, args);
     }
     Engine *e    = s->e;
     ToolOut o    = {};
     Str     ncwd = s->guard.cwd;  // as normalized paths
+    Str     path = gp->path;
+    Real    at   = guardreal(gp);
     SnapPre pre  = {};
     b32     hl   = s->te.edit == EDIT_HASHLINE;
-    if (patch) {
-        runpatch(s, scratch, args, path);
-        return 1;
-    }
     if (tool==TOOL_WRITE || tool==TOOL_EDIT) {
-        pre = snapbefore(s, scratch, path);
-    } else if (tool==TOOL_READ && (readimage(s, scratch, path) || readpdf(s, scratch, path, args))) {
+        pre = snapbefore(s, scratch, at);
+    } else if (tool==TOOL_READ && (readimage(s, scratch, path, at) ||
+                                   readpdf(s, scratch, path, at, args))) {
         return 1;
     }
     switch (tool) {
-    case TOOL_READ:  o = toolread(e->os, &scratch, ncwd, path, Real{path, 1}, args, hl); break;
-    case TOOL_WRITE: o = toolwrite(e->os, &scratch, ncwd, path, Real{path, 1}, args, hl); break;
-    case TOOL_EDIT:  o = hl ? toolhash(e->os, &scratch, ncwd, path, Real{path, 1}, args)
-                            : tooledit(e->os, &scratch, ncwd, path, Real{path, 1}, args);
+    case TOOL_READ:  o = toolread(e->os, &scratch, ncwd, path, at, args, hl); break;
+    case TOOL_WRITE: o = toolwrite(e->os, &scratch, ncwd, path, at, args, hl); break;
+    case TOOL_EDIT:  o = hl ? toolhash(e->os, &scratch, ncwd, path, at, args)
+                            : tooledit(e->os, &scratch, ncwd, path, at, args);
                      break;
     }
     if (tool==TOOL_WRITE || tool==TOOL_EDIT) {
-        snapafter(s, scratch, path, &pre, o.wrote, 0);
+        snapafter(s, scratch, path, at, &pre, o.wrote, 0);
     }
     if (o.ok && (tool==TOOL_WRITE || tool==TOOL_EDIT)) {
-        instrown(s, scratch, path);
+        instrown(s, scratch, path, at);
     }
     if (o.ok) {
         instrlazy(s, scratch, path, tool==TOOL_WRITE || o.whole);
     }
     if (o.ok && (tool==TOOL_WRITE || tool==TOOL_EDIT)) {
         Slice<Str> wrote = {};
-        wrote  = push(&scratch, wrote, path);
+        wrote  = push(&scratch, wrote, at.path);
         o.text = cfgwrote(s, &scratch, wrote, o.text);
     }
     s->callfail = tool==TOOL_EDIT && !o.ok ? Str("miss") : Str{};
@@ -7213,6 +7290,7 @@ static u32 deskgranted(Session *s)
 static Grant grantclone(Arena *a, Grant g)
 {
     g.path  = grantispath(g) ? clone(a, g.path) : Str{};
+    g.real  = g.real.len ? clone(a, g.real) : Str{};
     g.mcp   = g.mcp.len ? clone(a, g.mcp) : Str{};
     g.web   = g.web.len ? clone(a, g.web) : Str{};
     g.host  = g.host.len ? clone(a, g.host) : Str{};
@@ -7245,7 +7323,8 @@ static b32 hasgrant(Session *s, Grant want)
         } else if (want.mcp.len && g->mcp==want.mcp && g->host==want.host) {
             return 1;
         } else if (!want.mcp.len && grantispath(*g) &&
-                   g->path==want.path && (g->write || !want.write)) {
+                   g->path==want.path && (g->write || !want.write) &&
+                   (!want.real.len || !g->real.len || g->real==want.real)) {
             return 1;
         }
     }
@@ -7259,7 +7338,11 @@ static void guardgrants(Session *s, Arena *perm, Guard *g)
         Grant *t     = &s->grants[i];
         i32    flags = ROOT_HIDDEN | ROOT_MISSING | (t->write ? 0 : ROOT_READ);
         if (grantispath(*t)) {
-            guardadd(s->e->os, perm, g, t->path, flags);
+            iz n = g->roots.len;
+            guardadd(s->e->os, perm, g, t->path, flags, t->real);
+            if (!t->real.len && g->roots.len>n) {
+                t->real = clone(&s->perm, g->roots[n].real);  // from now on
+            }
         }
     }
 }
@@ -7292,7 +7375,7 @@ static b32 addgrant(Session *s, Grant g)
     grantknown(s, g);
     if (grantispath(g)) {
         i32 flags = ROOT_HIDDEN | ROOT_MISSING | (g.write ? 0 : ROOT_READ);
-        guardadd(s->e->os, &s->perm, &s->guard, g.path, flags);
+        guardadd(s->e->os, &s->perm, &s->guard, g.path, flags, g.real);
     }
     return 1;
 }
@@ -7358,7 +7441,6 @@ static b32 denyset(Arena *perm, Slice<Str> *denies, Str path, b32 on)
 
 // Take back a session in memory's grants that r names, from its next
 // call on, its guard made anew without them. Whether it had any.
-static Guard sessionguard(Session *, Arena *);
 static b32 revokegrant(Session *s, Grant r)
 {
     if (!grantsdrop(&s->grants, r)) {
@@ -7478,7 +7560,8 @@ static void grantpathline(Session *s, Arena scratch, Buf *b, Str path,
         print(b, "read and write ");
         print(b, path);
         print(b, " (and everything under it) without asking.");
-        if (cfgfile(s, scratch, path)) {
+        Str real = cfgreal(s, &scratch, path);
+        if (cfgfile(s, scratch, real)) {
             print(b, " It is Prospero's own configuration: a write there "
                      "reloads it.");
         }
@@ -7607,6 +7690,7 @@ static Grant grantof(Json *j)
         g.desk = c>=0 && deskcovers(c) ? 1u<<c : 0;
     } else {
         g.path  = jsonstr(jsonget(j, "path"));
+        g.real  = jsonstr(jsonget(j, "real"));
         g.write = jsonstr(jsonget(j, "access")) == "write";
     }
     g.pane = jsonint(jsonget(j, "pane"), 0) != 0;
@@ -7644,6 +7728,9 @@ static void putgrant(JsonOut *w, Grant g)
         putstrkey(w, "desktop", grantclass(g));
     } else {
         putstrkey(w, "path", g.path);
+        if (g.real.len) {
+            putstrkey(w, "real", g.real);
+        }
         putstrkey(w, "access", g.write ? Str("write") : Str("read"));
     }
 }
@@ -7651,7 +7738,7 @@ static void putgrant(JsonOut *w, Grant g)
 // The size a record of g needs, besides its other keys.
 static iz grantsize(Grant g)
 {
-    return 64 + g.path.len + g.mcp.len + g.web.len + g.host.len + g.image.len;
+    return 64 + g.path.len + g.real.len + g.mcp.len + g.web.len + g.host.len + g.image.len;
 }
 
 // The durable record of a grant: by "user" (req, the ask it answered, or
@@ -7700,11 +7787,16 @@ static Str wtsrc(Session *s)
 // that one opened again later has it as it had it here. A subagent in
 // a worktree of its own gets a path in s's checkout as in its worktree
 // (wtfor). A skill's directory is granted the same way, by "skill"
-// (skillgrant).
+// (skillgrant). A path's opens where it leads now, or for an ask's led
+// when the user was asked (g.real), and no link put there later.
 static void usergrant(Session *s, Arena scratch, Grant g, Str req, Str by)
 {
+    Os      *os   = s->e->os;
     Session *root = treeroot(s);
     b32      top  = root!=s && !root->psid.len;
+    if (grantispath(g) && !g.real.len) {
+        g.real = realpathof(os, &scratch, g.path, s->te.windows);
+    }
     loggrant(s, scratch, g, by, req, {});
     if (top) {
         loggrant(root, scratch, g, "subagent", req, s->sid);
@@ -7713,6 +7805,9 @@ static void usergrant(Session *s, Arena scratch, Grant g, Str req, Str by)
         Arena a  = scratch;
         Grant tg = g;
         tg.path  = t==s ? g.path : wtfor(t, &a, wtsrc(s), g.path);
+        if (tg.path.data != g.path.data) {
+            tg.real = realpathof(os, &a, tg.path, t->te.windows);
+        }
         if (treeroot(t)==root && addgrant(t, tg) &&
                 t!=s && !(t==root && top)) {
             loggrant(t, a, tg, "parent", {}, {});
@@ -7925,6 +8020,7 @@ static void resolve(Session *s, Arena scratch, b32 allow, i32 by, Str note,
             g.image = k->grant;
         } else {
             g.path  = k->grant;
+            g.real  = k->greal;
             g.write = k->gwrite;
         }
         usergrant(s, scratch, g, k->req, "user");
@@ -7963,7 +8059,7 @@ static void resolve(Session *s, Arena scratch, b32 allow, i32 by, Str note,
         return;
     } else if (allow) {
         Args args = parseargs(&scratch, k->tool, c->args, s->te.edit);
-        runfile(s, scratch, k->tool, k->gp.path, &args);
+        runfile(s, scratch, k->tool, &k->gp, &args);
         return;
     } else if (k->tool == TOOL_DESKTOP) {
         Str text = deskdenial(&scratch, by, note, (t - k->opened + SEC/2) / SEC);
@@ -8003,6 +8099,16 @@ static b32 askmissing(Os *os, Arena scratch, Guard *g, Str path, b32 create)
     return os_stat(os, scratch, path).type == STAT_MISSING;
 }
 
+// Where an ask's path leads, for its card, which an answer allows: null
+// if that is where it says, but for letter case and macOS's /private, or
+// is unknown. For the user only, as askmissing's.
+static Str askleads(GuardPath *gp)
+{
+    Str at = startswith(gp->real, "/private/") ? cuthead(gp->real, 8) : gp->real;
+    b32 is = equalfold(gp->real, gp->path) || equalfold(at, gp->path);
+    return is ? Str{} : gp->real;
+}
+
 // A path the guard does not allow by itself. The user is asked if
 // attending, and otherwise it is denied at once. Returns 1 if the call
 // finished, 0 if the session now waits for an answer. who names the use
@@ -8026,17 +8132,28 @@ static b32 askpath(Session *s, Arena scratch, i32 tool, Str who, b32 read,
     // only the Permissions pane opens again, nor in the state directory
     b32 kept   = gp->config || gp->deny.data || gp->state.data;
     Str grant  = kept ? Str{} : guardgrant(&scratch, &s->guard, gp, isdir);
+    Str greal  = {};  // null for one looked up only once it is allowed
+    if (grant.data && gp->real.data) {
+        // One that leads elsewhere than the path judged did, a link having
+        // changed since, is not offered: the user would not see where to
+        greal = realpathof(e->os, &scratch, grant, s->guard.win);
+        b32 same = within(greal, gp->real, s->guard.win) || greal==grant;
+        grant = greal.data && same ? grant : Str{};
+    }
 
     Ask *k = &s->ask;
     *k = {};
     k->grant       = grant.data ? clone(&s->perm, grant) : Str{};
+    k->greal       = grant.data && greal.data ? clone(&s->perm, greal) : Str{};
     k->gwrite      = !read;
     k->req         = clone(&s->perm, req);
     k->tool        = tool;
     k->gp.path     = clone(&s->perm, gp->path);
     k->gp.real     = gp->real.data ? clone(&s->perm, gp->real) : Str{};
+    k->gp.link     = gp->link.data ? clone(&s->perm, gp->link) : Str{};
     k->gp.inside   = gp->inside;
     k->gp.diverged = gp->diverged;
+    k->gp.linkout  = gp->linkout;
     k->gp.config   = gp->config;
     k->gp.deny     = gp->deny.data ? clone(&s->perm, gp->deny) : Str{};
     k->gp.state    = gp->state.data ? clone(&s->perm, gp->state) : Str{};
@@ -8065,6 +8182,11 @@ static b32 askpath(Session *s, Arena scratch, i32 tool, Str who, b32 read,
         Str why = guardwhy(&scratch, who, gp, s->guard.cwd);
         if (askmissing(e->os, scratch, &s->guard, gp->path, create)) {
             why = concat(&scratch, why, "\nThe path does not exist.");
+        }
+        Str leads = askleads(gp);
+        if (leads.len && !contains(why, leads)) {
+            why = concat(&scratch, concat(&scratch, why, "\nIt leads to "), leads);
+            why = concat(&scratch, why, ".");
         }
         if (shown.len) {
             why = concat(&scratch, concat(&scratch, why, "\nIt would run: "), shown);
@@ -8118,7 +8240,7 @@ static b32 askcall(Session *s, Arena scratch, i32 tool, GuardPath *gp)
     Block *c      = &s->calls[s->callidx];
     b32    read   = toolreads(tool);
     b32    search = tool==TOOL_GREP || tool==TOOL_GLOB;
-    b32    isdir  = search && os_stat(s->e->os, scratch, gp->path).type==STAT_DIR;
+    b32    isdir  = search && os_stat(s->e->os, scratch, guardreal(gp)).type==STAT_DIR;
     Str    req    = concat(&scratch, c->id, "/ask");
     return askpath(s, scratch, tool, toolnames[tool], read, tool==TOOL_WRITE, isdir,
                    gp, req);
@@ -9383,6 +9505,15 @@ static Str sbreal(Engine *e, Arena *a, Str path)
     return sbreal(e->os, a, path);
 }
 
+// The real path of the session's scratch directory, which its commands
+// may write: null without one, or with a link in its place (ownreal).
+static Str scratchreal(Session *s, Arena *a)
+{
+    b32 win = s->te.windows;
+    Str lex = s->scratch.len ? normpath(a, s->cwd, s->scratch, win) : Str{};
+    return lex.len ? ownreal(s->e->os, a, lex, win) : Str{};
+}
+
 static void sbpath(Os *os, Arena *a, Slice<SbGuardPath> *ps, Str path, i32 kind)
 {
     Str real = sbreal(os, a, path);
@@ -9940,25 +10071,22 @@ static Str sandboxcachedir(Os *os, Arena *a, Str dir, Str statereal, b32 plan)
     return run;
 }
 
-// Whether the file tools' write of path reaches git's control files,
-// which git runs outside any sandbox: asked about every time, as the
-// configuration is (Build and Plan; Bypass asks about nothing).
-static b32 gitcontrol(Session *s, Arena scratch, Str path)
+// Whether the file tools' write of a judged path reaches git's control
+// files, which git runs outside any sandbox: asked about every time, as
+// the configuration is (Build and Plan; Bypass asks about nothing).
+static b32 gitcontrol(Session *s, Arena scratch, GuardPath *gp)
 {
-    if (!path.len || cut(path, 0).ok) {
+    if (!gp->path.len || cut(gp->path, 0).ok) {
         return 0;
     }
     SbGuard bg = {};
     bg.g = s->guard;
-    if (s->scratch.len) {
-        bg.scratchreal = sbreal(s->e, &scratch, s->scratch);
-    }
+    bg.scratchreal = scratchreal(s, &scratch);
     if (s->e->statedir.len) {
         bg.statereal = sbreal(s->e, &scratch, s->e->statedir);
     }
     sandboxgits(s, &scratch, &bg);
-    Str lex = normpath(&scratch, s->guard.cwd, path, HOST_WINDOWS);
-    return sbguardgit(&bg, lex, sbreal(s->e, &scratch, lex));
+    return sbguardgit(&bg, gp->path, gp->real);
 }
 
 // The guard file's sandbox fields (sandbox.cpp) that are the same in
@@ -10146,17 +10274,15 @@ static void guardheld(Session *s, Arena *a, SbGuard *bg)
         }
     }
     bg->g.roots = roots;
-    if (s->scratch.len) {
-        Str lex = normpath(a, bg->g.cwd, s->scratch, win);
-        bg->scratchreal = realpathof(os, a, lex, win);
-    }
+    bg->scratchreal = scratchreal(s, a);
 
     Config *c = e->cfg;
     for (iz i = 0; c && c->path.len && i < c->watch.len; i++) {
         // A file the user let the agent write in the Permissions pane is
         // no longer asked about (cfggranted)
-        if (!cfggranted(s, *a, c->watch[i])) {
-            bg->config = push(a, bg->config, cfgreal(s, a, c->watch[i]));
+        Str real = cfgreal(s, a, c->watch[i]);
+        if (!cfggranted(s, *a, real)) {
+            bg->config = push(a, bg->config, real);
         }
     }
     if (c && c->path.len && c->plugdir.len) {
@@ -11206,14 +11332,17 @@ static b32 startshell(Session *s, Arena scratch, Args *args)
 
 // grep or glob on a path the guard allowed. Returns 1 if the call
 // finished (it could not start), 0 if the search runs.
-static b32 startsearch(Session *s, Arena scratch, i32 tool, Str path, Args *args)
+static b32 startsearch(Session *s, Arena scratch, i32 tool, GuardPath *gp, Args *args)
 {
     Engine *e      = s->e;
-    Stat    st     = os_stat(e->os, scratch, path);
+    Str     path   = gp->path;
+    Real    at     = guardreal(gp);
+    Stat    st     = os_stat(e->os, scratch, at);
     Str     root   = path;
+    Real    top    = at;
     Str     target = ".";
     if (st.type == STAT_MISSING) {
-        Str text = notfound(e->os, &scratch, s->guard.cwd, path, Real{path, 1});
+        Str text = notfound(e->os, &scratch, s->guard.cwd, path, at);
         toolend(s, scratch, "error", text, 0, 0, {}, 0);
         return 1;
     } else if (st.type==STAT_FILE && tool==TOOL_GLOB) {
@@ -11223,7 +11352,8 @@ static b32 startsearch(Session *s, Arena scratch, i32 tool, Str path, Args *args
         return 1;
     } else if (st.type == STAT_FILE) {
         root   = normpath(&scratch, path, "..", s->te.windows);
-        target = basename(path);
+        top    = realparent(at);
+        target = basename(at.path);
     } else if (st.type != STAT_DIR) {
         toolend(s, scratch, "error", "That path is neither a file nor a "
                 "directory, so it cannot be searched.", 0, 0, {}, 0);
@@ -11236,16 +11366,28 @@ static b32 startsearch(Session *s, Arena scratch, i32 tool, Str path, Args *args
     sh.timeout = SEARCH_TIMEOUT;
     sh.start   = os_ticks(e->os);
     sh.root    = clone(&s->perm, root);
+    sh.top     = {clone(&s->perm, top.path), top.byname};
+    if (st.type == STAT_FILE) {
+        sh.file     = clone(&s->perm, basename(path));
+        sh.filereal = clone(&s->perm, target);
+    }
     sh.pattern = clone(&s->perm, args->pattern);
     sh.glob    = clone(&s->perm, tool==TOOL_GLOB ? args->pattern : args->glob);
     sh.fold    = args->ignorecase;
     sh.spill   = spillfile(s, scratch, c->id, &sh.rel);
     s->sh = sh;
 
-    Slice<Str> argv = searchargv(&scratch, &s->te, tool, path, target, args);
+    // ripgrep opens what it finds by name, where a command still running
+    // may have put a link since: so where commands are sandboxed, and that
+    // could show more than they may see, the walker searches instead
+    ToolEnv te = s->te;
+    if (sandboxbackend(e, s)!=SANDBOX_OFF || sandboxmode(e, s)==SBMODE_REQUIRED) {
+        te.rg = {};
+    }
+    Slice<Str> argv = searchargv(&scratch, &te, tool, at, target, args);
     i64        max  = tool==TOOL_GLOB ? SEARCH_GLOBMAX : SEARCH_OUTMAX;
     Slice<Str> env = engineenv(e, &scratch, s->te.windows);
-    s->proc = spawncall(s, scratch, argv, {}, 0, env, root, s->sh.spill, max, &s->procid);
+    s->proc = spawncall(s, scratch, argv, {}, 0, env, top.path, s->sh.spill, max, &s->procid);
     if (!s->proc) {
         Str err  = os_lasterr(e->os, &scratch);
         Str text = concat(&scratch, "The search could not be started: ", err);
@@ -11359,6 +11501,9 @@ static void finishshell(Session *s, Arena scratch, b32 cancelled, b32 stopped = 
         se.timedout   = s->sh.timedout;
         se.cancelled  = cancelled;
         se.root       = s->sh.root;
+        se.at         = s->sh.top;
+        se.file       = s->sh.file;
+        se.filereal   = s->sh.filereal;
         se.cwd        = s->guard.cwd;
         se.pattern    = s->sh.pattern;
         se.glob       = s->sh.glob;
@@ -15086,8 +15231,10 @@ static void compactheed(Session *s, Arena scratch)
         }
         print(&b, "\n\n## ");
         print(&b, k->path);
-        Read rd = k->mtime<0 ? Read{} : os_readat(os, &scratch, k->path, 0, (iz)INSTR_MAX);
-        if (k->mtime<0 || rd.err) {
+        Real at   = instrreal(os, &scratch, k->path, s->te.windows);
+        b32  gone = k->mtime<0 || !instrstays(s, scratch, k->path, at);
+        Read rd   = gone ? Read{} : os_readat(os, &scratch, at, 0, (iz)INSTR_MAX);
+        if (gone || rd.err) {
             print(&b, "\n\nThis file is gone: its instructions no longer apply.");
             continue;
         }
@@ -15155,14 +15302,23 @@ static void compactheed(Session *s, Arena scratch)
 }
 
 // The agent may read a skill's other files without asking: its
-// directory is granted for reads to the session's tree, as an "always"
-// of the user's is, unless the guard allows it already.
-static void skillgrant(Session *s, Arena scratch, Str dir)
+// directory, dir, which is at, is granted for reads to the session's
+// tree, as an "always" of the user's is, unless the guard allows it
+// already.
+static void skillgrant(Session *s, Arena scratch, Str dir, Real at)
 {
-    GuardPath gp = guardpath(s->e->os, &scratch, &s->guard, dir, 1);
+    GuardPath gp = {};
+    if (at.byname) {
+        gp = guardpath(s->e->os, &scratch, &s->guard, dir, 1);
+    } else {
+        gp.path = dir;
+        gp.real = at.path;
+        guardjudge(&s->guard, &gp, 1);
+    }
     if (!gp.inside) {
         Grant g = {};
         g.path = dir;
+        g.real = gp.real;
         usergrant(s, scratch, g, {}, "skill");
     }
 }
@@ -15222,7 +15378,7 @@ static b32 toolskill(Session *s, Arena scratch, Args *args)
         toolend(s, scratch, "error", text, 0, 0, {}, 0);
         return 1;
     }
-    skillgrant(s, scratch, k->dir);
+    skillgrant(s, scratch, k->dir, skillat(k, 0));
     Str text = skilltext(&scratch, k, m.body, args->args);
     text = skillbrings(s, &scratch, k->name, text);
     skilljoin(s, scratch, k->name);
@@ -15274,13 +15430,15 @@ static SkillUse skillinvoke(Session *s, Arena *a, Str name, Str args)
     } else if (c) {
         k->dir  = c->dir;
         k->path = join(a, c->dir, "SKILL.md");
+        k->in   = {};
+        k->at   = {};
     }
     SkillMeta m = skillload(s->e->os, a, k);
     if (m.err.data) {
         r.err = concat(a, "the skill cannot be used: ", m.err);
         return r;
     }
-    skillgrant(s, *a, k->dir);
+    skillgrant(s, *a, k->dir, skillat(k, 0));
     Str body = c ? concat(a, concat(a, trim(m.body), "\n\n"), skillcopynote(a, c)) : m.body;
     r.text = skillprompt(a, k, skillbrings(s, a, k->name, trim(body)), args);
     return r;
@@ -20901,7 +21059,10 @@ static b32 cmdcall(Session *s, Arena scratch, CmdTool *ct)
         CmdPath  *p    = &m.paths[i];
         b32       read = !p->write;
         GuardPath g    = sessionpath(s, &scratch, p->value, read);
-        Str       real = g.real.data ? g.real : realpathof(os, &scratch, g.path, win);
+        if (!g.real.data) {
+            g.real = realpathof(os, &scratch, g.path, win);
+        }
+        Str       real = g.real;
         Str       deny = guarddenyunder(&s->guard, g.path, real);
         Str       hole = deny.data ? Str{} : guarddenyunder(&s->guard, g.path, real, 1);
         hole = hole.data && os_list(os, &scratch, hole) ? hole : Str{};  // one there now
@@ -20952,14 +21113,14 @@ static b32 cmdcall(Session *s, Arena scratch, CmdTool *ct)
             print(&b, deny);
             print(&b, " out.");
             text = finish(&b);
-        } else if (!read && inmemdir(s, scratch, g.path)) {
+        } else if (!read && inmemdir(s, scratch, g.path, real)) {
             text = memrefusal(s, &scratch, who, g.path);
         } else if (bypass && g.deny.data) {
             text = guarddenyrefusal(&scratch, who, g.path, g.deny);
-        } else if (bypass && bypassrefuses(s, scratch, g.path, read, 1)) {
+        } else if (bypass && bypassrefuses(s, scratch, &g, read, 1)) {
             text = guardstatedenial(&scratch, who, g.path, e->statedir, s->guard.cwd,
                                     g.holds, read);
-        } else if (planning(s) && !read && !planallows(s, scratch, g.path)) {
+        } else if (planning(s) && !read && !planallows(s, scratch, g.path, real)) {
             text = planrefusal(s, &scratch, g.path);
         }
         if (text.data) {
@@ -21037,14 +21198,16 @@ static b32 cmdcall(Session *s, Arena scratch, CmdTool *ct)
         GuardPath *g      = &gps[i];
         b32        read   = !m.paths[i].write;
         b32        mine   = isplanfile(s, g->path) ||  // the harness's own file
-                            (read && !g->deny.data && ancestorplan(s, scratch, g->path));
+                            (read && !g->deny.data && ancestorplan(s, g->real));
         b32        planok = planning(s) && !read;  // the rest refused above
-        Slice<Str> held   = read ? Slice<Str>{} : cfgheld(s, &scratch, g->path);
+        Slice<Str> held   = read ? Slice<Str>{}
+                                 : cfgheld(s, &scratch, g->path, guardreal(g).path);
         b32        config = 0;
         for (iz k = 0; k < held.len; k++) {
-            config |= !cfggranted(s, scratch, held[k]);
+            Str real = cfgreal(s, &scratch, held[k]);
+            config |= !cfggranted(s, scratch, real);
         }
-        config |= !read && gitcontrol(s, scratch, g->path);
+        config |= !read && gitcontrol(s, scratch, g);
         if (!read) {
             writes = push(&scratch, writes, g->path);
             for (iz k = 0; k < held.len; k++) {
@@ -21064,7 +21227,7 @@ static b32 cmdcall(Session *s, Arena scratch, CmdTool *ct)
                 print(&r, (i64)n + 1);
             }
             Str req   = finish(&r);
-            b32 isdir = read && os_stat(os, scratch, g->path).type==STAT_DIR;
+            b32 isdir = read && os_stat(os, scratch, guardreal(g)).type==STAT_DIR;
             Str who   = cmdwho(&scratch, ct, read);
             Str shown = cmdshowline(&scratch, argv);
             return askpath(s, scratch, TOOL_NONE, who, read, !read, isdir, g, req,
@@ -23045,12 +23208,12 @@ static void agentaskweb(Session *s, PlugSlot *ps, Arena scratch, Str who, Str ur
 // and the configuration, if it is that, loaded again, its problems
 // noted. The agent didn't see what was written, so a changed
 // instruction file is told of as anyone's change is.
-static void agentwrite(Session *s, PlugSlot *ps, Arena scratch, Str path)
+static void agentwrite(Session *s, PlugSlot *ps, Arena scratch, Str path, Real at)
 {
     Os        *os   = s->e->os;
     PlugAgent *q    = plugagentreq(ps);
     Str        data = q->data.data ? q->data : Str{(u8 *)"", 0};
-    Stat       st   = os_stat(os, scratch, path);
+    Stat       st   = os_stat(os, scratch, at);
     if (q->mode==PF_CREATE && st.type!=STAT_MISSING) {
         plugagentdone(ps, PLUG_EEXIST, {});
         return;
@@ -23058,22 +23221,23 @@ static void agentwrite(Session *s, PlugSlot *ps, Arena scratch, Str path)
         plugagentdone(ps, PLUG_ETYPE, {});
         return;
     }
-    Str dir = parentdir(path);
-    if (dir.len && os_stat(os, scratch, dir).type!=STAT_DIR && !os_mkdirs(os, scratch, dir)) {
+    Real dir = realparent(at);
+    if (dir.path.len && os_stat(os, scratch, dir).type!=STAT_DIR &&
+            !os_mkdirs(os, scratch, dir)) {
         plugagentdone(ps, PLUG_EIO, {});
         return;
     }
 
-    SnapPre pre   = snapbefore(s, scratch, path);
+    SnapPre pre   = snapbefore(s, scratch, at);
     i32     r     = PLUG_EIO;
     Str     wrote = data;
     if (q->mode == PF_CREATE) {
-        i32 made = os_writenew(os, scratch, path, data);
+        i32 made = os_writenew(os, scratch, at, data);
         r = made>0 ? 0 : made==0 ? PLUG_EEXIST : PLUG_EIO;
     } else if (q->mode == PF_REPLACE) {
-        r = os_write(os, scratch, path, data) ? 0 : PLUG_EIO;
+        r = os_write(os, scratch, at, data) ? 0 : PLUG_EIO;
     } else {
-        iz  fd = os_logopen(os, scratch, path);
+        iz  fd = os_logopen(os, scratch, at);
         b32 ok = fd>=0 && (!data.len || os_logwrite(os, fd, data));
         if (fd >= 0) {
             os_logclose(os, fd);
@@ -23081,15 +23245,15 @@ static void agentwrite(Session *s, PlugSlot *ps, Arena scratch, Str path)
         r = ok ? 0 : PLUG_EIO;
         if (ok) {
             // The snapshot's after is the whole file
-            Read rd = os_read(os, &scratch, path, (iz)FILE_MAX);
+            Read rd = os_read(os, &scratch, at, (iz)FILE_MAX);
             wrote = rd.err ? Str{} : rd.data.data ? rd.data : Str{(u8 *)"", 0};
         }
     }
-    snapafter(s, scratch, path, &pre, r ? Str{} : wrote, 0);
+    snapafter(s, scratch, path, at, &pre, r ? Str{} : wrote, 0);
     if (!r) {
         instrlazy(s, scratch, path);
         Slice<Str> paths = {};
-        paths = push(&scratch, paths, path);
+        paths = push(&scratch, paths, at.path);
         Str said = trim(cfgwrote(s, &scratch, paths, {}));
         if (said.len) {
             agentnote(s, said);
@@ -23125,7 +23289,7 @@ static void agentfile(Session *s, PlugSlot *ps, Arena scratch)
         return;
     }
 
-    PathPre v = pathpre(s, &scratch, read, who, q->path);
+    PathPre v = pathpre(s, &scratch, read, who, q->path, q->allowed ? &q->gp : 0);
     if (v.how == PV_REFUSE) {
         agentrefuse(s, ps, v.why);
         return;
@@ -23133,12 +23297,13 @@ static void agentfile(Session *s, PlugSlot *ps, Arena scratch)
         agentunasked(ps, guardwhy(&scratch, who, &v.gp, s->guard.cwd));
         return;
     } else if (v.how==PV_ASK && !q->allowed) {
-        b32 isdir = q->op==PA_LIST && os_stat(e->os, scratch, v.gp.path).type==STAT_DIR;
+        b32 isdir = q->op==PA_LIST && os_stat(e->os, scratch, guardreal(&v.gp)).type==STAT_DIR;
         agentaskpath(s, ps, scratch, read, who, &v.gp, isdir);
         return;
     }
-    Str path = v.gp.path;
-    Str why  = pathrefusal(s, &scratch, read, who, path);
+    Str  path = v.gp.path;
+    Real at   = guardreal(&v.gp);
+    Str  why  = pathrefusal(s, &scratch, read, who, &v.gp);
     if (why.data) {
         agentrefuse(s, ps, why);
         return;
@@ -23146,7 +23311,7 @@ static void agentfile(Session *s, PlugSlot *ps, Arena scratch)
 
     switch (q->op) {
     case PA_READ: {
-        Read rd = os_readat(e->os, &scratch, path, q->off, q->cap);
+        Read rd = os_readat(e->os, &scratch, at, q->off, q->cap);
         if (rd.err) {
             plugagentdone(ps, plugreaderr(rd.err), {});
             return;
@@ -23157,24 +23322,24 @@ static void agentfile(Session *s, PlugSlot *ps, Arena scratch)
     } return;
 
     case PA_STAT:
-        plugagentstat(ps, os_stat(e->os, scratch, path));
+        plugagentstat(ps, os_stat(e->os, scratch, at));
         return;
 
     case PA_LIST: {
         // As the read tool lists a folder: its files and folders
-        Stat st = os_stat(e->os, scratch, path);
+        Stat st = os_stat(e->os, scratch, at);
         if (st.type != STAT_DIR) {
             plugagentdone(ps, st.type==STAT_MISSING ? PLUG_ENOTFOUND : PLUG_ETYPE, {});
             return;
         } else if (!mute) {
             instrlazy(s, scratch, path);
         }
-        Dirent *head = os_list(e->os, &scratch, path);
+        Dirent *head = os_list(e->os, &scratch, at);
         plugagentlist(ps, head, scratch);
     } return;
 
     case PA_WRITE:
-        agentwrite(s, ps, scratch, path);
+        agentwrite(s, ps, scratch, path, at);
         return;
     }
 }
@@ -23503,7 +23668,7 @@ static void plugagentanswered(Session *s, Arena scratch, b32 allow, i32 by, Str 
     if (!ps) {
         return;
     } else if (allow) {
-        plugagentallow(ps);
+        plugagentallow(ps, k->gp);
         return;
     }
     if (by != DENY_CANCEL) {
@@ -23559,7 +23724,7 @@ static b32 runtool(Session *s, Arena scratch)
     // none of them, but refuses some (runfile, runpatch).
     b32 bypass = bypassing(s);
     if (!s->blocked && tool==TOOL_EDIT && s->te.edit==EDIT_PATCH && !args.issues.len) {
-        PatchGuard pg  = patchguard(s, &scratch, &args.patch, {});
+        PatchGuard pg  = patchguard(s, &scratch, &args.patch, 0);
         Str        mem = mempatchout(s, scratch, &args.patch);
         if (mem.data) {
             toolstart(s, scratch);
@@ -23568,7 +23733,7 @@ static b32 runtool(Session *s, Arena scratch)
             return 1;
         } else if (planpatchout(s, scratch, &args.patch).data || bypass) {
             toolstart(s, scratch);
-            return runfile(s, scratch, tool, s->guard.cwd, &args);  // or refused
+            return runfile(s, scratch, tool, 0, &args);  // or refused
         } else if (pg.many) {
             toolstart(s, scratch);
             toolend(s, scratch, "denied", "Not run: the patch changes more than "
@@ -23580,7 +23745,7 @@ static b32 runtool(Session *s, Arena scratch)
             return askcall(s, scratch, tool, &pg.out);
         }
         toolstart(s, scratch);
-        return runfile(s, scratch, tool, s->guard.cwd, &args);
+        return runfile(s, scratch, tool, 0, &args);
     }
     if (!s->blocked && tool!=TOOL_NONE && toolhaspath(tool) && !args.issues.len) {
         Str     want = args.path.data ? args.path : Str(".");
@@ -23593,7 +23758,7 @@ static b32 runtool(Session *s, Arena scratch)
             return askcall(s, scratch, tool, &v.gp);
         }
         toolstart(s, scratch);
-        return runfile(s, scratch, tool, v.gp.path, &args);  // refused in plan mode
+        return runfile(s, scratch, tool, &v.gp, &args);  // refused in plan mode
     }
 
     if (!s->blocked && tool==TOOL_DESKTOP && !args.issues.len) {
@@ -25994,10 +26159,10 @@ static Slice<WsRoot> wsroots(Session *s, Arena *a)
         r = push(a, r, WsRoot{conf[i], 0, "config"});
     }
     if (s->scratch.len) {
-        r = push(a, r, WsRoot{s->scratch, ROOT_HIDDEN|ROOT_MISSING, "scratch"});
+        r = push(a, r, WsRoot{s->scratch, ROOT_HIDDEN|ROOT_OWN, "scratch"});
     }
     if (s->work.len && !(s->work == s->cwd)) {
-        r = push(a, r, WsRoot{s->work, ROOT_HIDDEN|ROOT_MISSING, "work"});
+        r = push(a, r, WsRoot{s->work, ROOT_HIDDEN|ROOT_OWN, "work"});
     }
     if (s->memdir.len) {
         // Read freely: the memory tool alone writes there
@@ -26055,7 +26220,7 @@ static b32 cmdwritable(Session *s, Arena scratch, Str path)
     b32 win  = s->guard.win;
     Str p    = normpath(&scratch, s->guard.cwd, path, win);
     Str real = realpathof(os, &scratch, p, win);
-    return guardwritable(&s->guard, p, real) || inmemdir(s, scratch, p);
+    return guardwritable(&s->guard, p, real) || inmemdir(s, scratch, p, real);
 }
 
 // An executable on a PATH, by its file name with each of exts appended
@@ -27107,7 +27272,11 @@ static Str loadskillblocks(Session *s, Arena *a, Slice<Str> *loaded)
         print(&b, block);
         *loaded = push(a, *loaded, k->name);
         if (k->dir.len && !k->builtin) {
-            s->loaddirs = push(&s->perm, s->loaddirs, clone(&s->perm, k->dir));
+            Real    in = skillat(k, 0);
+            SkillAt d  = {};
+            d.path = clone(&s->perm, k->dir);
+            d.at   = {clone(&s->perm, in.path), in.byname};
+            s->loaddirs = push(&s->perm, s->loaddirs, d);
         }
     }
     s->loadwarn = w.len ? clone(&s->perm, finish(&w)) : Str{};
@@ -27123,7 +27292,7 @@ static void loadheed(Session *s, Arena scratch)
         note(s, scratch, "warn", s->loadwarn);
     }
     for (iz i = 0; i < s->loaddirs.len; i++) {
-        skillgrant(s, scratch, s->loaddirs[i]);
+        skillgrant(s, scratch, s->loaddirs[i].path, s->loaddirs[i].at);
     }
 }
 
@@ -28353,6 +28522,9 @@ static Session *newchild(Session *p, Arena scratch, iz k, Args *args, Str *err,
     for (iz i = 0; i < p->grants.len; i++) {
         Grant g = grantclone(&s->perm, p->grants[i]);
         g.path  = wtfor(s, &s->perm, from, g.path);
+        if (!(g.path == p->grants[i].path)) {
+            g.real = realpathof(e->os, &s->perm, g.path, s->te.windows);
+        }
         s->grants = push(&s->perm, s->grants, g);
         grantknown(s, g);
     }
@@ -30926,6 +31098,7 @@ static void replaytools(Session *s, Arena scratch, EvRec *r)
         sn.turn    = s->turn;
         sn.call    = clone(&s->perm, call);
         sn.path    = clone(&s->perm, jsonstr(jsonget(j, "path")));
+        sn.real    = clone(&s->perm, jsonstr(jsonget(j, "real")));
         sn.before  = clone(&s->perm, jsonstr(jsonget(j, "hash_before")));
         sn.after   = clone(&s->perm, jsonstr(jsonget(j, "hash_after")));
         sn.existed = jsonflag(jsonget(j, "existed"), 0);
@@ -31720,6 +31893,20 @@ struct RewindRun {
     Slice<Str>        undone;  // the snapshots put back, by name
 };
 
+// What a rewind reads and puts back for a snapshot: the file the harness
+// changed, where its path led then. A record without it is of the path
+// itself, or from before records had it: then where the path leads now,
+// but for a link out of the folder that the path says it is in, which
+// came since, and is not followed.
+static Real snapreal(Session *s, Arena *a, Snap *sn)
+{
+    if (sn->real.len) {
+        return {sn->real, 0};
+    }
+    GuardPath gp = guardpath(s->e->os, a, &s->guard, sn->path, 0);
+    return gp.diverged ? Real{gp.path, 0} : guardreal(&gp);
+}
+
 // Put back, newest first, the files that write and edit changed at or
 // after a call (seq0: its tool.start's seq) or from a turn on (turn0),
 // unless something else changed them since, which is a conflict, left
@@ -31752,7 +31939,8 @@ static RewindRun rewindfiles(Session *s, Arena *a, Arena scratch, i64 turn0,
             continue;
         }
         Arena t   = scratch;
-        Read  cur = os_read(os, &t, sn->path, (iz)FILE_MAX);
+        Real  at  = snapreal(s, &t, sn);
+        Read  cur = os_read(os, &t, at, (iz)FILE_MAX);
         Str   now = cur.err==READ_NOTFOUND ? Str("") :
                     cur.err                ? Str("?") : hashstr(&t, hash(cur.data));
         Str   result = {};
@@ -31778,16 +31966,16 @@ static RewindRun rewindfiles(Session *s, Arena *a, Arena scratch, i64 turn0,
                 Str  name = snapname(&t, sn->n);
                 Str  file = join(&t, s->dir, name);
                 Read old  = os_read(os, &t, file, (iz)FILE_MAX);
-                Str  dir  = normpath(&t, sn->path, "..", s->te.windows);
+                Real dir  = realparent(at);
                 b32  ok   = !old.err;
                 if (ok && os_stat(os, t, dir).type!=STAT_DIR) {
                     ok = os_mkdirs(os, t, dir);
                 }
-                ok = ok && os_write(os, t, sn->path, old.data);
+                ok = ok && os_write(os, t, at, old.data);
                 result = ok ? Str("restored") : Str("failed");
                 wrote  = ok ? hashstr(&t, hash(old.data)) : Str{};
             } else {
-                b32 ok = cur.err==READ_NOTFOUND || os_remove(os, t, sn->path);
+                b32 ok = cur.err==READ_NOTFOUND || os_remove(os, t, at);
                 result = ok ? Str("removed") : Str("failed");
                 wrote  = "";
             }
@@ -31795,10 +31983,14 @@ static RewindRun rewindfiles(Session *s, Arena *a, Arena scratch, i64 turn0,
         }
         if (kept) {
             Str   name = snapname(&t, kept);
-            Buf   b(&t, 512 + sn->path.len);
+            Str   real = realof(at)==sn->path ? Str{} : realof(at);
+            Buf   b(&t, 512 + sn->path.len + real.len);
             EvOut w = sbegin(s, &b, EV_SNAP);
             putstrkey(&w.json, "call", "");
             putstrkey(&w.json, "path", sn->path);
+            if (real.data) {
+                putstrkey(&w.json, "real", real);
+            }
             putstrkey(&w.json, "snap", name);
             putintkey(&w.json, "existed", !cur.err);
             putstrkey(&w.json, "hash_before", now);
@@ -31811,6 +32003,7 @@ static RewindRun rewindfiles(Session *s, Arena *a, Arena scratch, i64 turn0,
             k.turn    = s->turn;
             k.call    = "";
             k.path    = sn->path;  // in perm already
+            k.real    = real.data ? clone(&s->perm, real) : Str{};
             k.before  = clone(&s->perm, now);
             k.after   = clone(&s->perm, wrote);
             k.existed = !cur.err;
@@ -34148,7 +34341,8 @@ static void cmdgrants(Engine *e, Session *s, Arena scratch, i64 id)
             putintkey(&w.json, "pane", 1);
         }
         if (grantispath(g) && g.write) {
-            if (cfgfile(s, scratch, g.path)) {
+            Str real = cfgreal(s, &scratch, g.path);
+            if (cfgfile(s, scratch, real)) {
                 putintkey(&w.json, "config", 1);
             } else if (grantholdscfg(s, scratch, g.path)) {
                 putintkey(&w.json, "holds_config", 1);
@@ -35619,14 +35813,14 @@ static Slice<MsgImage> pdfattachimages(Session *s, Arena *perm, Arena scratch,
 // sent as a screenshot is (callimage), so that it leaves requests with
 // them ([desktop] images, deskdrop); for one that takes none, what it
 // is. Returns 0 if the file is not an image, for read to show as text.
-static b32 readimage(Session *s, Arena scratch, Str path)
+static b32 readimage(Session *s, Arena scratch, Str path, Real at)
 {
     Engine *e    = s->e;
-    Read    head = os_readat(e->os, &scratch, path, 0, 16);
+    Read    head = os_readat(e->os, &scratch, at, 0, 16);
     if (head.err!=READ_OK || !imagesniff(head.data)) {
         return 0;
     }
-    Read rd = os_read(e->os, &scratch, path, (iz)FILE_MAX);
+    Read rd = os_read(e->os, &scratch, at, (iz)FILE_MAX);
     if (rd.err != READ_OK) {
         return 0;  // read says why
     }
@@ -35768,16 +35962,16 @@ static void pdfremember(Session *s, Str path, Stat st, PdfMemo m, Str txt, i64 t
 }
 
 // readpdf in mem, the reader's own region.
-static b32 readpdfin(Session *s, Arena scratch, Arena mem, Str path, Args *args)
+static b32 readpdfin(Session *s, Arena scratch, Arena mem, Str path, Real at, Args *args)
 {
     Engine *e    = s->e;
     Str     show = showpath(s->guard.cwd, path);
     Str     id   = s->calls[s->callidx].id;
     Str     tool = "The shell may extract its text instead (pdftotext, or Python's pypdf).";
-    Stat    st   = os_stat(e->os, scratch, path);
+    Stat    st   = os_stat(e->os, scratch, at);
 
     // Read before, unchanged: its text from the file that keeps it
-    PdfMemo *memo = upsert(&s->pdfmemo, path, (Arena *)0);
+    PdfMemo *memo = upsert(&s->pdfmemo, at.path, (Arena *)0);
     Str      text = {};
     if (memo && memo->size==st.size && memo->mtime==st.mtime) {
         Read t = os_read(e->os, &scratch, memo->txt, (iz)PDF_TEXTMAX);
@@ -35790,7 +35984,7 @@ static b32 readpdfin(Session *s, Arena scratch, Arena mem, Str path, Args *args)
     Buf b(&scratch, 512);
     print(&b, show);
     if (pdfon(s) || !hit) {
-        Read rd = os_read(e->os, &mem, path, PDF_READMAX);
+        Read rd = os_read(e->os, &mem, at, PDF_READMAX);
         if (rd.err == READ_TOOBIG) {
             print(&b, ": a PDF over ");
             print(&b, (i64)(PDF_READMAX >> 20));
@@ -35895,7 +36089,7 @@ static b32 readpdfin(Session *s, Arena scratch, Arena mem, Str path, Args *args)
         }
     }
     if (k.n && !data.data) {
-        Read rd = os_read(e->os, &mem, path, PDF_READMAX);
+        Read rd = os_read(e->os, &mem, at, PDF_READMAX);
         data = rd.err==READ_OK && rd.data.len==m.size ? rd.data : Str{};
     }
     Buf notes(&scratch, 256);
@@ -35980,7 +36174,7 @@ static b32 readpdfin(Session *s, Arena scratch, Arena mem, Str path, Args *args)
         Str out = spillfile(s, scratch, id, &rel, ".txt");
         if (os_write(e->os, scratch, out, text)) {
             kept = out;
-            pdfremember(s, path, st, m, out, text.len);
+            pdfremember(s, at.path, st, m, out, text.len);
         }
     }
     if (kept.len) {
@@ -36024,10 +36218,10 @@ static b32 readpdfin(Session *s, Arena scratch, Arena mem, Str path, Args *args)
     return 1;
 }
 
-static b32 readpdf(Session *s, Arena scratch, Str path, Args *args)
+static b32 readpdf(Session *s, Arena scratch, Str path, Real at, Args *args)
 {
     Engine *e    = s->e;
-    Read    head = os_readat(e->os, &scratch, path, 0, PDF_HEAD);
+    Read    head = os_readat(e->os, &scratch, at, 0, PDF_HEAD);
     if (head.err!=READ_OK || !pdfsniff(head.data)) {
         return 0;
     }
@@ -36039,7 +36233,7 @@ static b32 readpdf(Session *s, Arena scratch, Str path, Args *args)
         toolend(s, scratch, "error", finish(&b), 0, 0, {}, 0);
         return 1;
     }
-    b32 r = readpdfin(s, scratch, newarena(reg), path, args);
+    b32 r = readpdfin(s, scratch, newarena(reg), path, at, args);
     os_release(e->os, reg);
     return r;
 }

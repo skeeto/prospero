@@ -427,6 +427,49 @@ static void testcmdwritable(Test *t)
     expect(t, "cmdpath", cmdpath(s, &a), "/usr/bin");
 }
 
+// A path grant's record keeps where it led, and one of the same path that
+// leads elsewhere since is another. What an ask's card says of a path.
+static void testgrantreal(Test *t)
+{
+    Arena    a = t->perm;
+    Session *s = alloc<Session>(&a);
+    Grant    g = {};
+    g.path  = "/g/link";
+    g.real  = "/x/there";
+    g.write = 1;
+    Buf     b(&a, 256);
+    JsonOut w = {};
+    w.b = &b;
+    putobject(&w);
+    putgrant(&w, g);
+    putend(&w);
+    Str   text = finish(&b);
+    Grant back = grantof(jsonparse(&a, text).root);
+    expect(t, "grant record", concat(&a, concat(&a, back.path, back.real), istr(&a, back.write)),
+           "/g/link/x/there1");
+    s->grants = push(&a, s->grants, back);
+    Grant other = g, old = g;
+    other.real = "/x/elsewhere";
+    old.real   = {};
+    expect(t, "grant had", istr(&a, hasgrant(s, g)*100 + hasgrant(s, other)*10 + hasgrant(s, old)),
+           "101");
+
+    struct { Str path, real, want; } leads[] = {
+        {"/w/x",         "/w/x",                 {}},
+        {"/w/x",         {},                     {}},
+        {"/W/x",         "/w/X",                 {}},
+        {"/tmp/x",       "/private/tmp/x",       {}},
+        {"/tmp/link/x",  "/private/tmp/there/x", "/private/tmp/there/x"},
+        {"/w/link/x",    "/x/there/x",           "/x/there/x"},
+    };
+    for (iz i = 0; i < countof(leads); i++) {
+        GuardPath gp = {};
+        gp.path = leads[i].path;
+        gp.real = leads[i].real;
+        expect(t, concat(&a, "ask leads ", leads[i].path), askleads(&gp), leads[i].want);
+    }
+}
+
 // Sessions in a state directory of the test platform, each a session
 // record with the parent given, if any.
 struct MadeSession {
@@ -2117,6 +2160,7 @@ static void test_engine(Test *t)
     testcmdroles(t);
     testcmdstatus(t);
     testcmdwritable(t);
+    testgrantreal(t);
     testlist(t);
     testsidecars(t);
     testdelete(t);

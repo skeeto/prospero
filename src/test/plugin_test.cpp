@@ -937,8 +937,11 @@ static void testplugagent(Test *t)
         expect(t, "allow.write", s ? ptagentreq(a, s) : Str("(none)"),
                concat(a, concat(a, "2|y.txt|", istr(a, PF_APPEND)), "|0|hi"));
         if (s) {
-            plugagentallow(s);
+            GuardPath gp = {};
+            gp.path = "/w/y.txt";
+            plugagentallow(s, gp);
             expect(t, "allow.again", istr(a, plugagentnext(p)==s), "1");
+            expect(t, "allow.path", plugagentreq(s)->gp.path, "/w/y.txt");
             expect(t, "allow.allowed", istr(a, plugagentreq(s)->allowed), "1");
             plugagentdone(s, 0, {});
             ptrunnet(p, x, &seen, &net);

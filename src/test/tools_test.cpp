@@ -779,6 +779,30 @@ static void test_tools(Test *t)
         plan = planpatch(os, a, "/w", &pa.patch);
         expect(t, "patch move to itself", istr(a, !plan.ok && find(plan.text,
                "*** Move to: link.c is the same file as p.c")>=0), "1");
+        // A link deleted, or moved, goes itself, while what it leads to is
+        // read, for the snapshot, and may change in the same patch
+        Args pl = parseargs(a, TOOL_EDIT, "{\"patch\":\"*** Begin Patch\\n*** Delete File: link.c\\n"
+                            "*** Update File: Foo.c\\n@@\\n-a\\n+b\\n*** End Patch\"}", EDIT_PATCH);
+        pl.patch.files[0].file = "/w/link.c";
+        pl.patch.files[0].real = {"/w/Foo.c", 0};
+        pl.patch.files[0].link = {"/w/link.c", 0};
+        pl.patch.files[1].file = "/w/Foo.c";
+        pl.patch.files[1].real = {"/w/Foo.c", 0};
+        plan = planpatch(os, a, "/w", &pl.patch);
+        expect(t, "patch deletes a link", plan.text, "Applied the patch: deleted link.c, updated Foo.c.");
+        expect(t, "patch deletes the link itself", concat(a, plan.changes[0].real.path,
+               plan.changes[0].from.path), "/w/link.c/w/Foo.c");
+        Args pm = parseargs(a, TOOL_EDIT, "{\"patch\":\"*** Begin Patch\\n*** Update File: link.c\\n"
+                            "*** Move to: Foo.c\\n@@\\n-a\\n+b\\n*** End Patch\"}", EDIT_PATCH);
+        pm.patch.files[0] = pl.patch.files[0];
+        pm.patch.files[0].op     = PATCH_UPDATE;
+        pm.patch.files[0].hunks  = pl.patch.files[1].hunks;
+        pm.patch.files[0].fileto = "/w/Foo.c";
+        pm.patch.files[0].realto = {"/w/Foo.c", 0};
+        plan = planpatch(os, a, "/w", &pm.patch);
+        expect(t, "patch moves a link", plan.text, "Applied the patch: moved link.c to Foo.c.");
+        expect(t, "patch moves the link itself", concat(a, plan.changes[0].real.path,
+               plan.changes[1].real.path), "/w/Foo.c/w/link.c");
         Args pb = parseargs(a, TOOL_EDIT, "{\"input\":\"*** Begin Patch\\n*** End Patch\"}", EDIT_PATCH);
         expect(t, "patch bad args", pb.issues.len ? pb.issues[0] : Str{},
                "patch: not a valid patch: it changes no files");

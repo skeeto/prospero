@@ -649,6 +649,7 @@ struct RealTest {
     Str       ws;       // real paths
     Str       outside;
     Str       how;      // which way they are opened, for the messages
+    b32       files;    // links to files are there too
 };
 
 static b32 realcheck(RealTest *r, Arena scratch, b32 ok, Str what)
@@ -767,13 +768,14 @@ static void testreal(RealTest *r, Arena scratch, b32 old)
               os_remove(os, scratch, drop) &&
               os_stat(os, scratch, drop.path).type==STAT_MISSING, "a link removed");
     Real over = {join(&names, r->ws, old ? "over1" : "over0"), 0};
-    realcheck(r, scratch, win || (os_stat(os, scratch, over.path).size==1 &&
+    realcheck(r, scratch, !r->files || (os_stat(os, scratch, over.path).size==1 &&
               os_write(os, scratch, over, "mine") &&
               os_read(os, &scratch, over, 9).data=="mine"), "a link replaced");
-    realcheck(r, scratch, win || os_remove(os, scratch, over), "what replaced a link removed");
+    realcheck(r, scratch, !r->files || os_remove(os, scratch, over),
+              "what replaced a link removed");
 
     // Through a link, in the middle or last: as if nothing were there
-    Str links[] = {"link", "deep/link", win ? Str() : Str("file"), "nowhere"};
+    Str links[] = {"link", "deep/link", r->files ? Str("file") : Str(), "nowhere"};
     for (iz i = 0; i < countof(links); i++) {
         if (!links[i].len) {
             continue;
@@ -810,7 +812,8 @@ static void testreal(RealTest *r, Arena scratch, b32 old)
 
 // Real paths, and the guard on the real file system: a link inside the
 // workspace that leads out is caught. The shell makes the links: ln -s,
-// or on Windows junctions through cmd (symlinks need a privilege).
+// or on Windows junctions through cmd, and symlinks to files where it may
+// (those need a privilege, or developer mode).
 static void testrealpaths(ProcTest *p, Arena scratch)
 {
     Selftest *t   = p->t;
@@ -827,7 +830,8 @@ static void testrealpaths(ProcTest *p, Arena scratch)
         Str("cd ws && mkdir deep gone && cmd /c mklink /J link '..\\outside' && "
             "cmd /c mklink /J inner sub && cmd /c mklink /J 'deep\\link' '..\\outside' && "
             "cmd /c mklink /J nowhere gone && rmdir gone && "
-            "cmd /c mklink /J drop0 '..\\outside' && cmd /c mklink /J drop1 '..\\outside'") :
+            "cmd /c mklink /J drop0 '..\\outside' && cmd /c mklink /J drop1 '..\\outside' && "
+            "for x in file over0 over1; do cmd /c mklink $x '..\\outside\\secret'; done; true") :
         Str("cd ws && mkdir deep && ln -s ../outside link && ln -s sub inner && "
             "ln -s nowhere dangling && ln -s ../../outside deep/link && "
             "ln -s ../outside/secret file && ln -s gone nowhere && "
@@ -884,6 +888,11 @@ static void testrealpaths(ProcTest *p, Arena scratch)
     r.p       = p;
     r.ws      = normpath(&scratch, wsreal, ".", win);
     r.outside = normpath(&scratch, outreal, ".", win);
+    Str link  = join(&scratch, ws, "over1");
+    r.files   = os_stat(os, scratch, link).type == STAT_FILE;
+    if (!r.files) {
+        say(os, "no symlinks here (Windows' developer mode is off): junctions alone");
+    }
     for (i32 old = 0; old < 2; old++) {
         os_oldreal(os, old);
         r.how = old ? Str(", the old way") : Str();

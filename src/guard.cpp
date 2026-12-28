@@ -509,6 +509,22 @@ static Str realpathof(Os *os, Arena *a, Str path, b32 win)
     return normpath(a, takehead(path, root), concat(a, real, rest), win);
 }
 
+// The real path of a folder that Prospero made for a session, two names
+// down from one that is not only its own: PLACE/prospero-UID/SID, or
+// STATE/work/SID. Null if a link has taken the place of either, as a
+// command may put there, and which would open where it leads.
+static Str ownreal(Os *os, Arena *a, Str lex, b32 win)
+{
+    Str top  = normpath(a, lex, "../..", win);
+    Str at   = realpathof(os, a, top, win);
+    Str real = realpathof(os, a, lex, win);
+    if (!at.data || !real.data) {
+        return {};
+    }
+    Str own = normpath(a, at, concat(a, "./", cuthead(lex, top.len)), win);
+    return (win ? equalfold(own, real) : own==real) ? real : Str{};
+}
+
 struct GuardRoot {
     Str lex;     // normalized
     Str real;    // its real path, normalized
@@ -536,13 +552,15 @@ enum : i32 {
     ROOT_READ    = 1<<0,  // only for reads
     ROOT_HIDDEN  = 1<<1,  // GuardRoot hidden
     ROOT_MISSING = 1<<2,  // kept though it does not exist (yet)
+    ROOT_OWN     = 1<<3,  // likewise, one that Prospero made (ownreal)
 };
 
 // Add a root, as a path relative to the working directory or absolute.
 // A root that does not exist is ignored, unless ROOT_MISSING keeps it,
 // with the real path of its deepest existing ancestor (realpathof): a
-// directory the user allowed before it was made, or a file to be.
-static void guardadd(Os *os, Arena *perm, Guard *g, Str path, i32 flags)
+// directory the user allowed before it was made, or a file to be. With
+// real, one that led there when the user allowed it, wherever it does now.
+static void guardadd(Os *os, Arena *perm, Guard *g, Str path, i32 flags, Str real = {})
 {
     if (!path.len || cut(path, 0).ok) {
         return;
@@ -551,7 +569,11 @@ static void guardadd(Os *os, Arena *perm, Guard *g, Str path, i32 flags)
     r.lex    = normpath(perm, g->cwd, expandhome(perm, path, g->home, g->win), g->win);
     r.read   = !!(flags & ROOT_READ);
     r.hidden = !!(flags & ROOT_HIDDEN);
-    if (flags & ROOT_MISSING) {
+    if (real.len) {
+        r.real = normpath(perm, r.lex, real, g->win);
+    } else if (flags & ROOT_OWN) {
+        r.real = ownreal(os, perm, r.lex, g->win);
+    } else if (flags & ROOT_MISSING) {
         r.real = realpathof(os, perm, r.lex, g->win);
     } else {
         r.real = os_realpath(os, perm, r.lex);
@@ -757,10 +779,14 @@ static Guard newguard(Os *os, Arena *perm, Str cwd, Str home, Slice<Str> extra,
 }
 
 struct GuardPath {
-    Str path;      // lexical: absolute and normalized, what the tool uses
-    Str real;      // symlinks resolved; null unless lexically inside
+    Str path;      // lexical: absolute and normalized, what the tool shows
+    Str real;      // symlinks resolved, what it opens (guardreal): null
+                   // where that is unknown, or was not looked for
+    Str link;      // the path itself by its folder's real path, where it is
+                   // a link and is what goes (guardlink), else null
     b32 inside;    // allowed without asking
     b32 diverged;  // inside lexically, but a symlink leads out
+    b32 linkout;   // and it's link that is out, not real
     b32 holed;     // inside lexically, but in a hole (another session's)
     b32 config;    // Prospero's own configuration: asked about each time
     Str deny;      // the user's deny holding it, when not inside: asked
@@ -788,7 +814,63 @@ static void guardkept(Guard *g, GuardPath *r, Str real, b32 read)
     }
 }
 
-// Resolve a tool's path argument and judge it.
+// Whether a path is in a root by its name, against either form of each:
+// the real path of a root is the same place.
+static b32 guardnamed(Guard *g, Str path, b32 read)
+{
+    for (iz i = 0; i < g->roots.len; i++) {
+        GuardRoot *t = &g->roots[i];
+        if ((!t->read || read) &&
+                (within(t->lex, path, g->win) || within(t->real, path, g->win))) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// Whether a root holds a real path, and not in a hole, else holed is set.
+static b32 guardholds(Guard *g, Str real, b32 read, b32 *holed)
+{
+    for (iz i = 0; real.data && i<g->roots.len; i++) {
+        GuardRoot *t  = &g->roots[i];
+        b32        in = (!t->read || read) && within(t->real, real, g->win);
+        if (in && !guardholed(g, t, real)) {
+            return 1;
+        }
+        *holed |= in;
+    }
+    return 0;
+}
+
+// Judge a path by its forms, r->path, r->real and r->link, without a look
+// at the file system: also one resolved before, as the guard is now.
+static void guardjudge(Guard *g, GuardPath *r, b32 read)
+{
+    r->inside = r->diverged = r->linkout = r->holed = 0;
+    r->deny   = r->state = {};
+    if (cut(r->path, 0).ok) {
+        return;  // names nothing: never inside
+    }
+    b32 named = guardnamed(g, r->path, read);
+    b32 holed = 0;
+    b32 in    = named && guardholds(g, r->real, read, &holed);
+    r->inside   = in && (!r->link.data || guardholds(g, r->link, read, &holed));
+    r->diverged = named && !r->inside && !holed;
+    r->linkout  = in && !r->inside;
+    r->holed    = named && !r->inside && holed;
+    if (!r->inside) {
+        guardkept(g, r, r->real, read);
+        if (r->link.data && !r->deny.data && !r->state.data) {
+            guardkept(g, r, r->link, read);
+        }
+    }
+}
+
+// Resolve a tool's path argument and judge it. Where it leads is looked
+// up once, here, and what was judged is what the tool opens (guardreal):
+// a link that takes its place since leads nowhere. For a read on a
+// device or over the network it is not looked up, but for a deny, as the
+// user has not let anyone go there yet.
 static GuardPath guardpath(Os *os, Arena *a, Guard *g, Str path, b32 read)
 {
     GuardPath r = {};
@@ -796,44 +878,44 @@ static GuardPath guardpath(Os *os, Arena *a, Guard *g, Str path, b32 read)
         r.path = path;
         return r;  // names nothing: never inside
     }
-    path   = g->win ? msysdrive(a, path) : path;
-    r.path = normpath(a, g->cwd, expandhome(a, path, g->home, g->win), g->win);
-
-    // Lexically, against either form of each root: the real path of a
-    // root is the same place
-    b32 lexok = 0;
-    for (iz i = 0; i<g->roots.len && !lexok; i++) {
-        GuardRoot *t = &g->roots[i];
-        lexok = (!t->read || read) &&
-                (within(t->lex, r.path, g->win) || within(t->real, r.path, g->win));
+    path    = g->win ? msysdrive(a, path) : path;
+    r.path  = normpath(a, g->cwd, expandhome(a, path, g->home, g->win), g->win);
+    b32 far = devicepath(r.path, g->win) || netpath(r.path, g->win);
+    if (!far || !read || guardhasdeny(g) || guardnamed(g, r.path, read)) {
+        r.real = realpathof(os, a, r.path, g->win);
     }
-    if (!lexok) {
-        // The real path is not needed but for a deny and the state
-        // directory, and for that one never looked for on a device nor
-        // over the network, where the user has not let anyone go yet
-        if (g->holes.len) {
-            b32 far = devicepath(r.path, g->win) || netpath(r.path, g->win);
-            guardkept(g, &r, far && !guardhasdeny(g)
-                             ? Str{} : realpathof(os, a, r.path, g->win), read);
-        }
-        return r;
-    }
-
-    r.real = realpathof(os, a, r.path, g->win);
-    b32 holed = 0;
-    for (iz i = 0; i<g->roots.len && !r.inside; i++) {
-        GuardRoot *t  = &g->roots[i];
-        b32        in = (!t->read || read) && r.real.data && within(t->real, r.real, g->win);
-        b32        cut = in && guardholed(g, t, r.real);
-        holed   |= cut;
-        r.inside = in && !cut;
-    }
-    r.diverged = !r.inside && !holed;
-    r.holed    = !r.inside && holed;
-    if (!r.inside) {
-        guardkept(g, &r, r.real, read);
-    }
+    guardjudge(g, &r, read);
     return r;
+}
+
+// For what removes a path judged: a link goes itself, not what it leads
+// to, so it is judged by its own place too.
+static void guardlink(Os *os, Arena *a, Guard *g, GuardPath *r)
+{
+    Str name = basename(r->path);
+    if (!r->real.data || !name.len) {
+        return;
+    }
+    Str dir = realpathof(os, a, realparent({r->path, 1}).path, g->win);
+    Str at  = dir.data ? normpath(a, dir, name, g->win) : Str{};
+    if (!at.data || at==r->real || os_stat(os, *a, Real{at, 0}).type==STAT_FILE) {
+        return;  // no link: at most the name in another case
+    }
+    r->link = at;
+    guardjudge(g, r, 0);
+}
+
+// What a tool opens for a path judged: where it led then, or its name
+// where that is unknown.
+static Real guardreal(GuardPath *gp)
+{
+    return gp->real.data ? Real{gp->real, 0} : Real{gp->path, 1};
+}
+
+// The real path of what a tool opens, or null where it is unknown.
+static Str realof(Real r)
+{
+    return r.byname ? Str{} : r.path;
 }
 
 // What "always allow" grants with an ask's answer: the directory of
@@ -844,7 +926,7 @@ static GuardPath guardpath(Os *os, Arena *a, Guard *g, Str path, b32 read)
 static Str guardgrant(Arena *a, Guard *g, GuardPath *gp, b32 isdir)
 {
     Str path = gp->diverged ? gp->real : gp->path;
-    if (!path.data) {
+    if (!path.data || gp->linkout) {
         return {};
     }
     Str home = g->home.len ? normpath(a, g->cwd, g->home, g->win) : Str{};
@@ -943,6 +1025,7 @@ struct GuardDenial {
 // Why a path needs the user's approval, in a clause: the ask's detail.
 static Str guardwhy(Arena *a, Str tool, GuardPath *gp, Str cwd)
 {
+    Str to = gp->linkout ? gp->link : gp->real;
     Buf b(a, 256);
     print(&b, tool);
     print(&b, " of ");
@@ -962,9 +1045,9 @@ static Str guardwhy(Arena *a, Str tool, GuardPath *gp, Str cwd)
     }
     if (gp->state.data) {
         // Likewise: no root holds it
-        if (gp->diverged && gp->real.data) {
+        if (gp->diverged && to.data) {
             print(&b, " leads through a symbolic link to ");
-            print(&b, gp->real);
+            print(&b, to);
             print(&b, ", which");
         }
         b32 is = gp->state==gp->path;
@@ -989,7 +1072,7 @@ static Str guardwhy(Arena *a, Str tool, GuardPath *gp, Str cwd)
     } else {
         if (gp->diverged) {
             print(&b, " leads through a symbolic link to ");
-            print(&b, gp->real.data ? gp->real : Str("an unknown place"));
+            print(&b, to.data ? to : Str("an unknown place"));
             print(&b, ", which is outside the working directory ");
         } else {
             print(&b, " is outside the working directory ");

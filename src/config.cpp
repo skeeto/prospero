@@ -615,7 +615,8 @@ static CfgKey cfgschema[] = {
      "Directories to find programs in after PATH, separated by ;, as for "
      "path_prepend"},
     {"tools", "use_rg", CFG_BOOL, "true", {}, {}, "tools",
-     "Search with ripgrep (rg on PATH) when found, else the built-in search"},
+     "Search with ripgrep (rg on PATH) when found, where the agent's commands "
+     "are not sandboxed; else with the built-in search"},
     {"tools", "git", CFG_STRING, "", {}, {}, "tools",
      "The git that shows a session's changes (the Changes pane), by its "
      "path or its name on PATH; empty for git on PATH. The branch is read "

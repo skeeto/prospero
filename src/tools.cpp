@@ -3668,7 +3668,8 @@ static ToolOut toolhash(Os *os, Arena *a, Str cwd, Str path, Real real, Args *ar
 // A file a patch changes: its new content, or null data if it goes.
 struct FileChange {
     Str  path;  // absolute
-    Real real;  // what it led to: what changes
+    Real real;  // what it led to, or the link itself that goes: what changes
+    Real from;  // what had its content before
     Str  data;
 };
 
@@ -3691,11 +3692,18 @@ static Str patchfailed(Arena *a, Str why)
     return finish(&b);
 }
 
+// The file a patch's section reads or changes: for one that deletes a
+// link, that alone.
+static Real patchuses(PatchFile *f)
+{
+    return f->op==PATCH_DELETE && f->link.path.data ? f->link : f->real;
+}
+
 // Check a parsed patch against the files, whose absolute paths the
 // caller gave in each file's file and fileto, with what they lead to in
-// real and realto, and work out every change before any is made. With
-// win, or on macOS, whose volumes ignore case unless made otherwise,
-// paths differing in case are taken as one file.
+// real and realto (and link), and work out every change before any is
+// made. With win, or on macOS, whose volumes ignore case unless made
+// otherwise, paths differing in case are taken as one file.
 static PatchPlan planpatch(Os *os, Arena *a, Str cwd, Patch *p, b32 win = 0)
 {
     PatchPlan r = {};
@@ -3712,8 +3720,8 @@ static PatchPlan planpatch(Os *os, Arena *a, Str cwd, Patch *p, b32 win = 0)
         PatchFile *f = &p->files[i];
         for (iz k = 0; k < i; k++) {
             PatchFile *o = &p->files[k];
-            Str        n[] = {f->file, f->fileto, f->real.path, f->realto.path};
-            Str        m[] = {o->file, o->fileto, o->real.path, o->realto.path};
+            Str        n[] = {f->file, f->fileto, patchuses(f).path, f->realto.path};
+            Str        m[] = {o->file, o->fileto, patchuses(o).path, o->realto.path};
             b32        dup = 0;
             for (i32 x = 0; x < countof(n); x++) {
                 for (i32 y = 0; y < countof(m); y++) {
@@ -3740,9 +3748,10 @@ static PatchPlan planpatch(Os *os, Arena *a, Str cwd, Patch *p, b32 win = 0)
     for (iz i = 0; i < p->files.len; i++) {
         PatchFile *f    = &p->files[i];
         Str        show = showpath(cwd, f->file);
+        Real       own  = f->link.path.data ? f->link : f->real;
         FileChange c    = {};
         c.path = f->file;
-        c.real = f->real;
+        c.real = c.from = f->real;
         print(&done, i ? Str(", ") : Str(""));
         switch (f->op) {
         case PATCH_ADD: {
@@ -3765,6 +3774,7 @@ static PatchPlan planpatch(Os *os, Arena *a, Str cwd, Patch *p, b32 win = 0)
                 r.text = patchfailed(a, concat(a, "*** Delete File: ", why));
                 return r;
             }
+            c.real    = own;
             r.changes = push(a, r.changes, c);
             print(&done, "deleted ");
             print(&done, show);
@@ -3772,7 +3782,7 @@ static PatchPlan planpatch(Os *os, Arena *a, Str cwd, Patch *p, b32 win = 0)
 
         case PATCH_UPDATE: {
             b32 move = f->fileto.len && f->fileto!=f->file;
-            if (move && f->realto.path==f->real.path) {
+            if (move && f->realto.path==own.path) {
                 // By a link, or in another case: it would be written, then
                 // removed as the old path
                 Str why = concat(a, showpath(cwd, f->fileto), " is the same file as ");
@@ -3792,7 +3802,8 @@ static PatchPlan planpatch(Os *os, Arena *a, Str cwd, Patch *p, b32 win = 0)
             rung     = e.rung>rung ? e.rung : rung;
             forgave |= e.forgave;
             if (move) {
-                FileChange to = {f->fileto, f->realto, e.data};
+                FileChange to = {f->fileto, f->realto, f->realto, e.data};
+                c.real    = own;
                 r.changes = push(a, r.changes, to);
                 r.changes = push(a, r.changes, c);  // the old path goes
                 print(&done, "moved ");

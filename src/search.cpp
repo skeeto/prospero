@@ -2,8 +2,10 @@
 //
 // A search runs as a process under the tool layer, like a command, so
 // that it costs the engine thread nothing and stops the way a command
-// stops: ripgrep when it is on PATH, or else this same executable as
+// stops: ripgrep when it is on PATH and the session's commands are not
+// sandboxed, or else this same executable as
 //   prospero --search grep|glob ROOT PATTERN [-i] [-F] [-g GLOB] [-m MAX]
+//            [--real]
 // Either way the output is ripgrep's: "path\0line:text\n" for each
 // matching line, or "path\0" for each file, with paths relative to the
 // search directory. The engine keeps a bounded amount of it, killing the
@@ -12,7 +14,8 @@
 // The built-in walker visits directories depth first, names in byte
 // order, and skips .git, symlinks (os_list never lists them), binary
 // files (a NUL in the first 8 KiB), files over FILE_MAX, and whatever
-// the .gitignore files of the enclosing repository exclude. Ripgrep
+// the ignore files of the enclosing repository exclude: its .gitignore
+// files, its .git/info/exclude, and .ignore and .rgignore. Ripgrep
 // does the same with --hidden, except that a -g glob would override the
 // ignore rules there: so glob and grep use ripgrep only for a glob
 // without a slash (once a leading "**/" is dropped), given as a file
@@ -906,7 +909,7 @@ struct GitIgnoreRule {
 
 struct GitIgnore {
     GitIgnore           *next;   // the enclosing directory's, or null
-    Str                  dir;    // absolute, where the file is
+    Str                  dir;    // absolute, what the rules are relative to
     Slice<GitIgnoreRule> rules;
 };
 
@@ -969,52 +972,71 @@ static b32 ignored(GitIgnore *chain, Str path, b32 isdir)
     return 0;
 }
 
-// Load a directory's .gitignore onto the chain, if it has one. With
-// full, only when the file and its rules surely fit in a, else nothing
-// is kept and *full is set. A rule costs at most IGNORE_RULE bytes and
-// twice its line (the rules' slice as it grows and is copied, a slice
-// for its glob, the pattern cloned and anchored).
+// Load a directory's .gitignore onto the chain, if it has one, and only
+// when the file and its rules surely fit in a, else nothing is kept and
+// *full is set. A rule costs at most IGNORE_RULE bytes and twice its
+// line (the rules' slice as it grows and is copied, a slice for its
+// glob, the pattern cloned and anchored).
 enum : i32 { IGNORE_RULE = 320 };
 
-static GitIgnore *ignoreload(Os *os, Arena *a, GitIgnore *chain, Str dir, b32 *full = 0)
+static GitIgnore *ignoreload(Os *os, Arena *a, GitIgnore *chain, Str dir, b32 *full)
 {
-    Arena save = *a;
-    Str   path = join(a, dir, ".gitignore");
-    if (full) {
-        byte *limit = a->region ? a->region->base+a->region->cap : a->end;
-        iz    left  = limit - a->beg;
-        iz    max   = left/3<(1<<20) ? left/3 : (iz)(1<<20);
-        Read  rd    = os_read(os, a, path, max);
-        if (rd.err && rd.size>max && max<(1<<20)) {
-            *a    = save;
-            *full = 1;
-            return chain;
-        } else if (rd.err || !rd.data.len) {
-            *a = save;
-            return chain;
-        }
-        iz lines = 1;
-        for (iz i = 0; i < rd.data.len; i++) {
-            lines += rd.data[i] == '\n';
-        }
-        if (!fits(a, 64 + lines*IGNORE_RULE + 2*rd.data.len)) {
-            *a    = save;
-            *full = 1;
-            return chain;
-        }
-        GitIgnore *f = alloc<GitIgnore>(a);
-        f->next  = chain;
-        f->dir   = dir;
-        f->rules = ignoreparse(a, rd.data);
-        return f->rules.len ? f : chain;
+    Arena save  = *a;
+    Str   path  = join(a, dir, ".gitignore");
+    byte *limit = a->region ? a->region->base+a->region->cap : a->end;
+    iz    left  = limit - a->beg;
+    iz    max   = left/3<(1<<20) ? left/3 : (iz)(1<<20);
+    Read  rd    = os_read(os, a, path, max);
+    if (rd.err && rd.size>max && max<(1<<20)) {
+        *a    = save;
+        *full = 1;
+        return chain;
+    } else if (rd.err || !rd.data.len) {
+        *a = save;
+        return chain;
     }
-    Read rd = os_read(os, a, path, 1<<20);
-    if (rd.err || !rd.data.len) {
+    iz lines = 1;
+    for (iz i = 0; i < rd.data.len; i++) {
+        lines += rd.data[i] == '\n';
+    }
+    if (!fits(a, 64 + lines*IGNORE_RULE + 2*rd.data.len)) {
+        *a    = save;
+        *full = 1;
         return chain;
     }
     GitIgnore *f = alloc<GitIgnore>(a);
     f->next  = chain;
     f->dir   = dir;
+    f->rules = ignoreparse(a, rd.data);
+    return f->rules.len ? f : chain;
+}
+
+// What a search keeps to in each directory, the weakest first, in the
+// order of a sorted listing: the repository's own rules, which .git
+// leads to (info/exclude), git's file, and the two that ripgrep takes.
+static Str const ignorenames[] = {".git", ".gitignore", ".ignore", ".rgignore"};
+
+static Str sandboxcommon(Os *, Arena *, Str top);
+
+// Load one of these, by its name in dir, onto the chain, if it is there.
+// No link is followed to it, as git follows none.
+static GitIgnore *ignorefile(Os *os, Arena *a, GitIgnore *chain, Real dir, Str name)
+{
+    Str path = join(a, dir.path, name);
+    if (name == ".git") {
+        Str common = sandboxcommon(os, a, dir.path);  // a worktree's: its repository's
+        if (!common.len) {
+            return chain;
+        }
+        path = join(a, common, "info/exclude");
+    }
+    Read rd = os_read(os, a, Real{path, dir.byname}, 1<<20);
+    if (rd.err || !rd.data.len) {
+        return chain;
+    }
+    GitIgnore *f = alloc<GitIgnore>(a);
+    f->next  = chain;
+    f->dir   = dir.path;
     f->rules = ignoreparse(a, rd.data);
     return f->rules.len ? f : chain;
 }
@@ -1068,7 +1090,7 @@ static b32 walkline(SearchWalk *w, Str line)
     return rxmatch(&w->rx, line);
 }
 
-static void walkgrep(SearchWalk *w, Arena scratch, Str path, Str rel)
+static void walkgrep(SearchWalk *w, Arena scratch, Real path, Str rel)
 {
     Read rd = os_read(w->os, &scratch, path, (iz)FILE_MAX);
     if (rd.err || !rd.data.len) return;
@@ -1125,14 +1147,21 @@ static void walkglob(SearchWalk *w, Str rel, i64 mtime)
     }
 }
 
-static void walkdir(SearchWalk *w, Arena scratch, GitIgnore *chain, Str dir,
+static void walkdir(SearchWalk *w, Arena scratch, GitIgnore *chain, Real dir,
                     Str rel, i32 depth)
 {
     if (depth > 128 || (w->mode==SEARCH_GREP && w->found>=w->limit)) {
         return;
     }
-    chain = ignoreload(w->os, &scratch, chain, dir);
-    Slice<Dirent *> ents = sortedlist(w->os, &scratch, Real{dir, 1});
+    Slice<Dirent *> ents = sortedlist(w->os, &scratch, dir);
+    for (iz i = 0, k = 0; i<ents.len && k<countof(ignorenames);) {
+        i32 c = compare(ents[i]->name, ignorenames[k]);
+        if (!c) {
+            chain = ignorefile(w->os, &scratch, chain, dir, ignorenames[k]);
+        }
+        i += c <= 0;
+        k += c >= 0;
+    }
     for (iz i = 0; i < ents.len; i++) {
         if (w->mode==SEARCH_GREP && w->found>=w->limit) {
             return;
@@ -1142,9 +1171,9 @@ static void walkdir(SearchWalk *w, Arena scratch, GitIgnore *chain, Str dir,
         if (d->name == ".git") {
             continue;
         }
-        Str path = join(&t, dir, d->name);
-        Str sub  = rel.len ? join(&t, rel, d->name) : d->name;
-        if (ignored(chain, path, d->isdir)) {
+        Real path = {join(&t, dir.path, d->name), dir.byname};
+        Str  sub  = rel.len ? join(&t, rel, d->name) : d->name;
+        if (ignored(chain, path.path, d->isdir)) {
             continue;
         }
         if (d->isdir) {
@@ -1159,14 +1188,15 @@ static void walkdir(SearchWalk *w, Arena scratch, GitIgnore *chain, Str dir,
     }
 }
 
-// The .gitignore files above the search directory, out to the root of
-// the repository holding it, if any: as ripgrep reads them. With full,
-// as ignoreload's: set, and the chain so far, if one would not fit.
-static GitIgnore *ignoreparents(Os *os, Arena *a, Str root, b32 win, b32 *full = 0)
+// The ignore files above a directory, out to the root of the repository
+// holding it, if any: as ripgrep reads them. With full, the .gitignore
+// files alone, and as ignoreload's: set, and the chain so far, if one
+// would not fit.
+static GitIgnore *ignoreparents(Os *os, Arena *a, Real root, b32 win, b32 *full = 0)
 {
     Slice<Str> dirs = {};
     Str        top  = {};
-    for (Str d = root;;) {
+    for (Str d = root.path;;) {
         Str git = join(a, d, ".git");
         if (os_stat(os, *a, git).type != STAT_MISSING) {
             top = d;
@@ -1181,12 +1211,12 @@ static GitIgnore *ignoreparents(Os *os, Arena *a, Str root, b32 win, b32 *full =
     if (!top.data) {
         return chain;  // not in a repository: only files below count
     }
-    for (iz i = dirs.len-1; i >= 0; i--) {
-        if (dirs[i].len >= top.len) {  // at or below the repository root
+    for (iz i = dirs.len-1; i>=0 && !(full && *full); i--) {
+        if (full) {
             chain = ignoreload(os, a, chain, dirs[i], full);
         }
-        if (full && *full) {
-            break;
+        for (iz k = 0; !full && k<countof(ignorenames); k++) {
+            chain = ignorefile(os, a, chain, Real{dirs[i], root.byname}, ignorenames[k]);
         }
     }
     return chain;
@@ -1195,6 +1225,7 @@ static GitIgnore *ignoreparents(Os *os, Arena *a, Str root, b32 win, b32 *full =
 struct SearchOpts {
     i32 mode;     // SEARCH_GREP or SEARCH_GLOB
     Str root;     // absolute: a directory, or a file for grep
+    b32 real;     // it is a real path (Real), so no link is followed
     Str pattern;
     Str glob;     // grep: only files that match
     b32 fold;
@@ -1217,7 +1248,7 @@ static Str searchrun(Os *os, Arena *perm, Arena scratch, SearchOpts *o,
     w.out   = out;
     w.hold  = hold;
     w.fold  = o->fold;
-    Str root = normpath(perm, o->root, ".", o->win);
+    Real root = {normpath(perm, o->root, ".", o->win), !o->real};
     if (w.mode == SEARCH_GLOB) {
         w.globs = globexpand(perm, o->pattern);
     } else {
@@ -1238,11 +1269,11 @@ static Str searchrun(Os *os, Arena *perm, Arena scratch, SearchOpts *o,
         }
     }
 
-    GitIgnore *chain = ignoreparents(os, perm, root, o->win);
-    Stat    st    = os_stat(os, scratch, root);
+    Stat st = os_stat(os, scratch, root);
     if (st.type==STAT_FILE && w.mode==SEARCH_GREP) {
-        walkgrep(&w, scratch, root, basename(root));
+        walkgrep(&w, scratch, root, basename(root.path));
     } else {
+        GitIgnore *chain = ignoreparents(os, perm, root, o->win);
         walkdir(&w, scratch, chain, root, {}, 0);
     }
     if (w.mode == SEARCH_GLOB) {
@@ -1257,13 +1288,16 @@ static Str searchrun(Os *os, Arena *perm, Arena scratch, SearchOpts *o,
 }
 
 // prospero --search grep|glob ROOT PATTERN [-i] [-F] [-g GLOB] [-m MAX]
-// Exits 0 with results, 1 without, 2 for a bad pattern (explained on
-// standard error) or bad usage.
+//          [--real]
+// With --real, ROOT is where the engine found that a path leads, and no
+// link on the way there, or in it, is followed. Exits 0 with results, 1
+// without, 2 for a bad pattern (explained on standard error) or bad
+// usage.
 static i32 searchmain(Os *os, Arena perm, Arena scratch, Str *args, i32 nargs)
 {
     if (nargs < 5 || (args[2]!="grep" && args[2]!="glob")) {
         os_print(os, 2, "usage: prospero --search grep|glob ROOT PATTERN "
-                        "[-i] [-F] [-g GLOB] [-m MAX]\n");
+                        "[-i] [-F] [-g GLOB] [-m MAX] [--real]\n");
         return 2;
     }
     SearchOpts o = {};
@@ -1276,6 +1310,8 @@ static i32 searchmain(Os *os, Arena perm, Arena scratch, Str *args, i32 nargs)
             o.fold = 1;
         } else if (args[i] == "-F") {
             o.literal = 1;
+        } else if (args[i] == "--real") {
+            o.real = 1;
         } else if (args[i]=="-g" && i+1<nargs) {
             o.glob = args[++i];
         } else if (args[i]=="-m" && i+1<nargs) {
@@ -1307,8 +1343,9 @@ static i32 searchmain(Os *os, Arena perm, Arena scratch, Str *args, i32 nargs)
 // The command line of a search: ripgrep's, or the built-in walker's.
 // Both run in the search directory, with paths relative to it: target
 // is "." there, or the name of the one file to search. The walker takes
-// the absolute path, the file's when there is one.
-static Slice<Str> searchargv(Arena *a, ToolEnv *te, i32 tool, Str path,
+// the absolute path, the file's when there is one, and opens all it
+// searches from there as it was judged (Real), which ripgrep does not.
+static Slice<Str> searchargv(Arena *a, ToolEnv *te, i32 tool, Real path,
                              Str target, Args *args)
 {
     // ripgrep filters by a glob given as a file type, which matches names
@@ -1328,8 +1365,9 @@ static Slice<Str> searchargv(Arena *a, ToolEnv *te, i32 tool, Str path,
         v = push(a, v, te->exe);
         v = push(a, v, Str("--search"));
         v = push(a, v, tool==TOOL_GREP ? Str("grep") : Str("glob"));
-        v = push(a, v, path);
+        v = push(a, v, path.path);
         v = push(a, v, args->pattern);
+        if (!path.byname)     v = push(a, v, Str("--real"));
         if (args->ignorecase) v = push(a, v, Str("-i"));
         if (args->literal)    v = push(a, v, Str("-F"));
         if (args->glob.len) {
@@ -1393,7 +1431,10 @@ struct SearchEnd {
     b32 limited;    // the output passed its limit, so it was cut short
     b32 timedout;
     b32 cancelled;
-    Str root;       // the directory searched, normalized
+    Str root;       // the directory searched, normalized, as shown
+    Real at;        // and where it leads, as it was searched
+    Str file;       // a search of one file: its name as shown, else null,
+    Str filereal;   // and its real one
     Str cwd;        // normalized
     Str pattern;    // as the agent gave it
     Str glob;       // glob: the pattern
@@ -1411,6 +1452,13 @@ enum : i32 {
     LEFT_STATE = 1<<1,  // in the state directory
 };
 
+// The path of a result relative to the search's root, as it is shown, or
+// with real as it is: the same, but for a search of one file.
+static Str searchrel(SearchEnd *e, Str rel, b32 real = 0)
+{
+    return !e->file.len ? rel : real ? e->filereal : e->file;
+}
+
 // Whether a search leaves out a result, a path relative to its root, and
 // why (LEFT_*): one under a path the user denied (guarddenylex), or in
 // the state directory, unless the search was of a folder there, as that
@@ -1420,13 +1468,13 @@ static i32 searchleft(Arena scratch, SearchEnd *e, Str rel)
     if (!e->guard) {
         return 0;
     }
-    Str abs = normpath(&scratch, e->root, rel, e->windows);
+    Str abs = normpath(&scratch, e->root, searchrel(e, rel), e->windows);
     if (guarddenylex(e->guard, abs).data) {
         return LEFT_DENY;
     } else if (!e->real.len) {
         return 0;
     }
-    Str real = e->real==e->root ? abs : normpath(&scratch, e->real, rel, e->windows);
+    Str real = normpath(&scratch, e->real, searchrel(e, rel, 1), e->windows);
     return guarddenylex(e->guard, abs, 1).data || guarddenylex(e->guard, real, 1).data
            ? LEFT_STATE : 0;
 }
@@ -1435,6 +1483,7 @@ static i32 searchleft(Arena scratch, SearchEnd *e, Str rel)
 // when inside it.
 static Str searchpath(Arena *a, SearchEnd *e, Str rel)
 {
+    rel = searchrel(e, rel);
     if (startswith(rel, "./") || startswith(rel, ".\\")) {
         rel = cuthead(rel, 2);
     }
@@ -1463,9 +1512,13 @@ static ToolOut searchresult(Os *os, Arena *a, Str spill, SearchEnd *e)
     iz         total = 0;
     i32        left  = 0;  // results left out, as LEFT_*
     Slice<Str> globs = e->tool==TOOL_GLOB ? globexpand(a, e->glob) : Slice<Str>{};
-    Slice<Str> files = {};  // grep's, shown, for their tags
+    Slice<Str>  files = {};  // grep's, shown, for their tags
+    Slice<Real> reals = {};  // and what they are
+    if (!e->at.path.data) {
+        e->at = {e->root, 1};
+    }
     if (e->guard) {
-        Str real = realpathof(os, a, e->root, e->windows);
+        Str real = e->at.byname ? realpathof(os, a, e->root, e->windows) : e->at.path;
         b32 kept = guardstateunder(e->guard, e->root, real).data != 0;
         e->real  = !kept ? Str{} : real.data ? real : e->root;
         e->guard = kept || guardhasdeny(e->guard) ? e->guard : 0;  // else nothing to leave out
@@ -1510,7 +1563,9 @@ static ToolOut searchresult(Os *os, Arena *a, Str spill, SearchEnd *e)
             shown++;
             if (e->tagged && files.len<SEARCH_TAGS &&
                     (!files.len || files[files.len-1]!=path)) {
+                Str at = normpath(a, e->at.path, searchrel(e, p.head, 1), e->windows);
                 files = push(a, files, path);
+                reals = push(a, reals, Real{at, e->at.byname});
             }
         }
     } else {
@@ -1620,9 +1675,8 @@ static ToolOut searchresult(Os *os, Arena *a, Str spill, SearchEnd *e)
                 u8  tag[4];
                 b32 ok = 0;
                 {
-                    Arena t   = *a;
-                    Str   abs = normpath(&t, e->cwd, files[i], e->windows);
-                    Read  rd  = os_read(os, &t, abs, (iz)EDIT_LINESMAX);
+                    Arena t  = *a;
+                    Read  rd = os_read(os, &t, reals[i], (iz)EDIT_LINESMAX);
                     if (!rd.err) {
                         Str s = filetag(&t, rd.data);
                         copybytes(tag, s.data, 4);

@@ -1338,6 +1338,8 @@ struct PatchFile {
     Str              fileto;
     Real             real;     // and what they lead to, to open
     Real             realto;
+    Real             link;     // file itself, where it is a link: what goes
+                               // when it is deleted or moved, else null
 };
 
 struct Patch {

@@ -57,6 +57,8 @@ struct Skill {
     Str desc;     // one line, at most SKILL_DESC bytes
     Str dir;      // its directory, normalized; null if it has no files here
     Str path;     // its SKILL.md; null likewise
+    Real in;      // what is opened for its directory, as skillfind found it,
+    Real at;      // and for its SKILL.md: null if not from there
     b32 hidden;   // disable-model-invocation: the user's alone
     b32 off;      // a delivered plugin's, disabled on its computer
     b32 builtin;  // Prospero's own (help.cpp), with no files
@@ -363,7 +365,7 @@ struct SkillList {
     Dirent *head;
 };
 
-static SkillList skilllist(Os *os, Str dir)
+static SkillList skilllist(Os *os, Real dir)
 {
     SkillList l = {};
     l.r = os_reserve(os, SKILL_LISTMAX);
@@ -374,35 +376,45 @@ static SkillList skilllist(Os *os, Str dir)
     return l;
 }
 
+// A directory of a skill: its path, and what is opened for it.
+struct SkillAt {
+    Str  path;
+    Real at;
+};
+
 // The directories under a skills directory that hold a SKILL.md, in a
 // fixed order. A skill may sit below folders that group skills, as
 // Cursor allows, down to SKILL_DEPTH levels, though a skill's own
 // directory is not searched further. A bound on directories listed keeps
-// a stray tree, or a symlink loop, cheap.
-static Slice<Str> skillwalk(Os *os, Arena *a, Str root, b32 win)
+// a stray tree, or a symlink loop, cheap. No link below the root, where
+// it leads (at), is followed, one that takes a directory's place neither.
+static Slice<SkillAt> skillwalk(Os *os, Arena *a, Str root, Real at, b32 win)
 {
-    Slice<Str> r     = {};
-    Slice<Str> stack = {};  // directories to list, deepest last
-    Slice<i32> depth = {};
-    stack = push(a, stack, root);
+    Slice<SkillAt> r     = {};
+    Slice<SkillAt> stack = {};  // directories to list, deepest last
+    Slice<i32>     depth = {};
+    stack = push(a, stack, SkillAt{root, at});
     depth = push(a, depth, 1);
     for (iz listed = 0; stack.len && listed<SKILL_DIRS; listed++) {
-        Str dir = stack[stack.len-1];
-        i32 dep = depth[depth.len-1];
+        SkillAt dir = stack[stack.len-1];
+        i32     dep = depth[depth.len-1];
         stack.len--;
         depth.len--;
         Slice<Dirent *> ents = {};
-        SkillList       l    = skilllist(os, dir);
+        SkillList       l    = skilllist(os, dir.at);
         for (Dirent *e = l.head; e; e = e->next) {
             if (e->isdir && e->name.len && e->name[0]!='.') {
                 ents = push(a, ents, e);
             }
         }
         sort(ents.data, ents.len, dirless, *a);  // the same skips each time
-        Slice<Str> sub = {};
+        Slice<SkillAt> sub = {};
         for (iz k = 0; k < ents.len; k++) {
-            Str d    = normpath(a, dir, ents[k]->name, win);
-            Str file = normpath(a, d, "SKILL.md", win);
+            SkillAt d = {};
+            d.path = normpath(a, dir.path, ents[k]->name, win);
+            d.at   = {normpath(a, dir.at.path, ents[k]->name, win), dir.at.byname};
+            // The file itself may be a link, which skillfind judges
+            Str file = normpath(a, d.at.path, "SKILL.md", win);
             if (os_stat(os, *a, file).type == STAT_FILE) {
                 r = push(a, r, d);
             } else if (dep < SKILL_DEPTH) {
@@ -430,25 +442,27 @@ static Skills skillfind(Os *os, Arena *a, Slice<SkillDir> dirs, b32 win,
     Skills r    = {};
     b32    full = 0;
     for (iz i = 0; i<dirs.len && !full; i++) {
-        SkillDir *d = &dirs[i];
-        if (os_stat(os, *a, d->path).type != STAT_DIR ||
-                (d->inside.len && !instrinside(os, *a, d->inside, d->path, win))) {
+        SkillDir *d  = &dirs[i];
+        Real      in = instrreal(os, a, d->path, win);
+        if (os_stat(os, *a, in).type != STAT_DIR ||
+                (d->inside.len && !instrinside(os, *a, d->inside, in, win))) {
             continue;
         }
-        Slice<Str> found = skillwalk(os, a, d->path, win);
+        Slice<SkillAt> found = skillwalk(os, a, d->path, in, win);
         for (iz k = 0; k < found.len; k++) {
-            Str  dir  = found[k];
+            Str  dir  = found[k].path;
             Str  path = normpath(a, dir, "SKILL.md", win);
-            Stat st   = os_stat(os, *a, path);
+            Real at   = instrreal(os, a, normpath(a, found[k].at.path, "SKILL.md", win), win);
+            Stat st   = os_stat(os, *a, at);
             Str  why  = {};
             if (r.list.len >= SKILL_MAX) {
                 r.skipped = push(a, r.skipped, concat(a, d->path,
                                  ": more than 200 skills, so the rest were left out"));
                 full = 1;
                 break;
-            } else if (d->inside.len && !instrinside(os, *a, d->inside, path, win)) {
+            } else if (d->inside.len && !instrinside(os, *a, d->inside, at, win)) {
                 why = "it leads out of the project";
-            } else if (instrstate(os, *a, state, d->path, path, win)) {
+            } else if (instrstate(os, *a, state, d->path, at, win)) {
                 why = "it leads into Prospero's state directory";
             } else if (st.size > SKILL_BYTES) {
                 why = "it is larger than 256 KiB";
@@ -456,7 +470,7 @@ static Skills skillfind(Os *os, Arena *a, Slice<SkillDir> dirs, b32 win,
             Read      rd = {};
             SkillMeta m  = {};
             if (!why.data) {
-                rd  = os_readat(os, a, path, 0, (iz)SKILL_HEAD);
+                rd  = os_readat(os, a, at, 0, (iz)SKILL_HEAD);
                 why = rd.err ? Str("it cannot be read") : Str{};
             }
             if (!why.data) {
@@ -488,6 +502,8 @@ static Skills skillfind(Os *os, Arena *a, Slice<SkillDir> dirs, b32 win,
             s.desc   = skillcut(a, s.desc, SKILL_DESC);
             s.dir    = dir;
             s.path   = path;
+            s.in     = found[k].at;
+            s.at     = at;
             s.hidden = m.hidden;
             r.list = push(a, r.list, s);
         }
@@ -496,11 +512,18 @@ static Skills skillfind(Os *os, Arena *a, Slice<SkillDir> dirs, b32 win,
     return r;
 }
 
+// What is opened for a skill's directory, and with file for its SKILL.md.
+static Real skillat(Skill *k, b32 file)
+{
+    Real r = file ? k->at : k->in;
+    return r.path.data ? r : Real{file ? k->path : k->dir, 1};
+}
+
 // A skill's whole SKILL.md, parsed: its body, or why not.
 static SkillMeta skillload(Os *os, Arena *a, Skill *k)
 {
     SkillMeta r  = {};
-    Read      rd = os_readat(os, a, k->path, 0, (iz)SKILL_BYTES+1);
+    Read      rd = os_readat(os, a, skillat(k, 1), 0, (iz)SKILL_BYTES+1);
     if (rd.err) {
         r.err = "its SKILL.md cannot be read";
     } else if (rd.data.len > SKILL_BYTES) {
@@ -687,7 +710,7 @@ static b32 skillfileless(SkillFile *a, SkillFile *b)
 // have, with their sizes in data.len (no data), up to SKILL_FILES+1, or
 // none if its folders hold more than SKILL_LISTED entries in all, files,
 // folders and names skipped: too many to pack, and to look through in a.
-static Slice<SkillFile> skillpackfiles(Os *os, Arena *a, Str dir)
+static Slice<SkillFile> skillpackfiles(Os *os, Arena *a, Real dir)
 {
     Slice<SkillFile> r     = {};
     Slice<Str>       stack = {};  // relative folders to list
@@ -696,8 +719,8 @@ static Slice<SkillFile> skillpackfiles(Os *os, Arena *a, Str dir)
     while (stack.len && r.len<=SKILL_FILES) {
         Str rel = stack[stack.len-1];
         stack.len--;
-        Str       abs = rel.len ? concat(a, concat(a, dir, "/"), rel) : dir;
-        SkillList l   = skilllist(os, abs);
+        Str       abs = rel.len ? concat(a, concat(a, dir.path, "/"), rel) : dir.path;
+        SkillList l   = skilllist(os, Real{abs, dir.byname});
         if (!l.r) {
             return {};  // unlisted: too little memory to pack it whole
         }
@@ -744,7 +767,8 @@ static Str skillpack(Os *os, Arena *a, Skill *k, iz max)
     // entry (skillpackfiles)
     Arena            rd    = carve(a, 3*max + (iz)SKILL_BYTES + (1<<16) +
                                       ((iz)SKILL_LISTED<<10));
-    Slice<SkillFile> files = skillpackfiles(os, &rd, k->dir);
+    Real             dir   = skillat(k, 0);
+    Slice<SkillFile> files = skillpackfiles(os, &rd, dir);
     Buf              b(a, 1<<12);
     JsonOut          w = {&b};
     putobject(&w);
@@ -755,8 +779,8 @@ static Str skillpack(Os *os, Arena *a, Skill *k, iz max)
     for (iz i = 0; !cut && i < files.len; i++) {
         Arena t  = rd;
         iz    sz = files[i].data.len;
-        Read  r  = sz<=max ? os_read(os, &t, concat(&t, concat(&t, k->dir, "/"), files[i].path),
-                                     max) : Read{};
+        Real  at = {concat(&t, concat(&t, dir.path, "/"), files[i].path), dir.byname};
+        Read  r  = sz<=max ? os_read(os, &t, at, max) : Read{};
         if (sz>max || r.err) {
             cut = sz > max;
             continue;  // too large, or gone or unreadable since listed
@@ -767,7 +791,7 @@ static Str skillpack(Os *os, Arena *a, Skill *k, iz max)
     }
     if (cut) {
         Arena t = rd;
-        Read  r = os_read(os, &t, k->path, SKILL_BYTES);
+        Read  r = os_read(os, &t, skillat(k, 1), SKILL_BYTES);
         b.len = 0;
         w     = {&b};
         putobject(&w);

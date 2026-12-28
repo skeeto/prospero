@@ -2440,6 +2440,7 @@ struct PlugAgent {
     Str url;       // PA_FETCH's, as the plugin gave it
     b32 taken;     // by the engine, to serve
     b32 allowed;   // by the user: served without asking again
+    GuardPath gp;  // and its path as the user saw it (Ask, in the session's perm)
     u8 *room;      // cap bytes, for the answer
 };
 
@@ -2864,13 +2865,15 @@ static void plugagentlist(PlugSlot *s, Dirent *head, Arena a)
     plugwaitdone(s, r);
 }
 
-// The user allowed the slot's request for the agent: the engine serves
-// it at the plugins' next step, without asking again.
-static void plugagentallow(PlugSlot *s)
+// The user allowed the slot's request for the agent, its path as the ask
+// had it (gp): the engine serves it at the plugins' next step, without
+// asking again.
+static void plugagentallow(PlugSlot *s, GuardPath gp)
 {
     PlugAgent *q = plugagentreq(s);
     q->taken   = 0;
     q->allowed = 1;
+    q->gp      = gp;
 }
 
 // The slot's request to fetch for the agent answered with a handle: a

@@ -263,6 +263,93 @@ static void test_guard(Test *t)
     GuardPath dv = guardpath(os, a, &g, "out/passwd", 1);
     expect(t, "guard diverged real", dv.real, "/etc/passwd");
 
+    // Where a path leads is looked up once: with a link there since, it
+    // is still what is opened, so nothing, and is judged again as it is
+    VLink *links = os->links;
+    {
+        GuardPath gp = guardpath(os, a, &g, "inner/x.c", 0);
+        expect(t, "guard real", guardreal(&gp).path, "/w/src/x.c");
+        vlink(os, "/w/src", "/etc");
+        os->realpaths = 0;
+        guardjudge(&g, &gp, 0);
+        expect(t, "guard judged again", concat(a, guardreal(&gp).path,
+               istr(a, gp.inside*10 + os->realpaths)), "/w/src/x.c10");
+        expect(t, "guard opens no new link", istr(a, os_read(os, a, guardreal(&gp), 99).err),
+               istr(a, READ_NOTFOUND));
+        os->links = links;
+    }
+
+    // A root may keep the real path that it had when the user opened it
+    {
+        Guard k = newguard(os, a, "/w", "/home/u", {}, "", 0);
+        guardadd(os, a, &k, "/tmp/w2", ROOT_HIDDEN|ROOT_MISSING, "/x/extra");
+        GuardPath now = guardpath(os, a, &k, "/tmp/w2/f", 0);
+        GuardPath was = guardpath(os, a, &k, "/x/extra/f", 0);
+        expect(t, "guard root as opened", istr(a, now.inside*100 + now.diverged*10 + was.inside), "11");
+    }
+
+    // A session's own folder, two names down from one shared: null once
+    // a link is in the place of either
+    {
+        os_mkdirs(os, *a, "/private/tmp");
+        os_mkdirs(os, *a, "/private/tmp/p-1/s1");
+        struct { Str link, want; } own[] = {
+            {{},                     "/private/tmp/p-1/s1"},
+            {"/private/tmp/p-1/s1",  "-"},
+            {"/private/tmp/p-1",     "-"},
+        };
+        for (iz i = 0; i < countof(own); i++) {
+            if (own[i].link.len) {
+                vlink(os, own[i].link, "/etc");
+            }
+            Str real = ownreal(os, a, "/tmp/p-1/s1", 0);
+            expect(t, concat(a, "ownreal ", own[i].link), real.data ? real : Str("-"), own[i].want);
+            Guard o = newguard(os, a, "/w", "/home/u", {}, "", 0);
+            guardadd(os, a, &o, "/tmp/p-1/s1", ROOT_HIDDEN|ROOT_OWN);
+            expect(t, concat(a, "own root ", own[i].link),
+                   istr(a, guardpath(os, a, &o, "/tmp/p-1/s1/x", 0).inside), istr(a, !own[i].link.len));
+            os->links = links;
+        }
+    }
+
+    // What a patch removes: a link goes itself, judged by where it is
+    // and by where it leads
+    vlink(os, "/w/l1", "/w/src/x.c");
+    vlink(os, "/w/l2", "/etc/passwd");
+    vlink(os, "/etc/l3", "/w/src/x.c");
+    struct { Str path, link, want; } gone[] = {
+        {"src/x.c",   {},        "I"},
+        {"inner/x.c", {},        "I"},   // the file, in a folder that is a link
+        {"none.c",    {},        "I"},
+        {"l1",        "/w/l1",   "I"},
+        {"l2",        "/w/l2",   "D"},
+        {"out/l3",    "/etc/l3", "DL"},  // in the project only by where it leads
+        {"/etc/l3",   "/etc/l3", "O"},
+    };
+    for (iz i = 0; i < countof(gone); i++) {
+        GuardPath gp = guardpath(os, a, &g, gone[i].path, 0);
+        guardlink(os, a, &g, &gp);
+        Str got = concat(a, gp.inside ? Str("I") : gp.diverged ? Str("D") : Str("O"),
+                         gp.linkout ? Str("L") : Str(""));
+        expect(t, concat(a, "guard link ", gone[i].path), gp.link, gone[i].link);
+        expect(t, concat(a, "guard link judged ", gone[i].path), got, gone[i].want);
+    }
+    {
+        GuardPath gp = guardpath(os, a, &g, "out/l3", 0);
+        expect(t, "guard link leads in", istr(a, gp.inside), "1");
+        guardlink(os, a, &g, &gp);
+        expect(t, "guard link why", guardwhy(a, "edit", &gp, "/w"), "edit of /w/out/l3 leads "
+               "through a symbolic link to /etc/l3, which is outside the working directory /w");
+        expect(t, "guard link never always", guardgrant(a, &g, &gp, 0), Str{});
+        Guard k = newguard(os, a, "/w", "/home/u", {}, "", 0);
+        guarddeny(os, a, &k, "/w/foo");
+        vlink(os, "/w/foo/l4", "/w/src/x.c");
+        gp = guardpath(os, a, &k, "/w/foo/l4", 0);
+        guardlink(os, a, &k, &gp);
+        expect(t, "guard link in a deny", concat(a, gp.deny, istr(a, gp.inside)), "/w/foo0");
+    }
+    os->links = links;
+
     // Hints: the same trailing names inside the workspace
     struct { Str path; b32 read; b32 create; Str want; } hints[] = {
         {"/q/foo/bar",   1, 0, "/w/foo/bar +"},

@@ -24,11 +24,13 @@ static Str globshow(Arena *a, Str pattern)
 }
 
 static Str searchshow(Os *os, Arena *a, i32 mode, Str root, Str pattern,
-                      Str glob, b32 fold, b32 literal)
+                      Str glob, b32 fold, b32 literal, b32 real = 0)
 {
     SearchOpts o = {};
     o.mode    = mode;
     o.root    = root;
+    o.real    = real;
+    o.win     = startswith(root, "C:/");
     o.pattern = pattern;
     o.glob    = glob;
     o.fold    = fold;
@@ -314,6 +316,69 @@ static void test_search(Test *t)
         expect(t, "walk glob none", searchshow(os, a, SEARCH_GLOB, "/w", "*.zip", {}, 0, 0), "");
     }
 
+    // The ignore files besides .gitignore: the repository's own rules, the
+    // weakest, in its worktree and a repository in it too, then .ignore
+    // and .rgignore. One that is a link once it was listed is left alone
+    {
+        Arena tmp = *a;
+        Os   *os  = newos(&tmp, 1<<20);
+        Str   c   = HOST_WINDOWS ? Str("C:") : Str("");  // a repository's path is a full one
+        static Str const dirs[] = {
+            "/r", "/r/.git", "/r/.git/info", "/r/.git/worktrees", "/r/.git/worktrees/t",
+            "/r/local", "/r/sub", "/r/sub/in", "/r/lib", "/r/lib/.git", "/r/lib/.git/info",
+            "/t", "/t/local",
+        };
+        for (iz i = 0; i < countof(dirs); i++) {
+            Str path = concat(&tmp, c, dirs[i]);
+            os_mkdirs(os, tmp, path);
+        }
+        Str const files[][2] = {
+            {"/r/.git/info/exclude", "local/\n*.tmp\n/top\n"},
+            {"/r/.git/worktrees/t/commondir", "../..\n"},
+            {"/r/.git/worktrees/t/gitdir", concat(&tmp, c, "/t/.git\n")},
+            {"/r/.gitignore", "*.log\n!keep.tmp\n"},
+            {"/r/.ignore", "*.gen\n!keep.log\n"},
+            {"/r/sub/.rgignore", "!b.gen\n"},
+            {"/r/lib/.git/info/exclude", "*.o\n"},
+            {"/t/.git", concat(&tmp, concat(&tmp, "gitdir: ", c), "/r/.git/worktrees/t\n")},
+        };
+        for (iz i = 0; i < countof(files); i++) {
+            Str path = concat(&tmp, c, files[i][0]);
+            os_write(os, tmp, path, files[i][1]);
+        }
+        static Str const texts[] = {
+            "/r/a.log", "/r/keep.log", "/r/a.tmp", "/r/keep.tmp", "/r/a.gen", "/r/a.o", "/r/top",
+            "/r/local/x", "/r/sub/b.gen", "/r/sub/c.gen", "/r/sub/top", "/r/sub/in/b.gen",
+            "/r/sub/in/d.tmp", "/r/lib/a.o", "/r/lib/a.tmp", "/r/lib/z",
+            "/t/a.tmp", "/t/a.log", "/t/local/x",
+        };
+        for (iz i = 0; i < countof(texts); i++) {
+            Str path = concat(&tmp, c, texts[i]);
+            os_write(os, tmp, path, "x\n");
+        }
+        struct { Str root, want; } runs[] = {
+            {"/r", ".gitignore|.ignore|a.o|keep.log|keep.tmp|lib/z|sub/.rgignore|sub/b.gen|"
+                   "sub/in/b.gen|sub/top|"},
+            {"/r/sub", ".rgignore|b.gen|in/b.gen|top|"},
+            {"/r/sub/in", "b.gen|"},
+            {"/r/local", "x|"},  // named itself, it is searched
+            {"/t", "a.log|"},
+        };
+        for (iz i = 0; i < 2*countof(runs); i++) {
+            Arena one  = tmp;
+            Str   root = concat(&one, c, runs[i/2].root);
+            Str   name = concat(&one, "walk ignore files ", root);
+            expect(t, name, searchshow(os, &one, SEARCH_GLOB, root, "*", {}, 0, 0, i&1),
+                   runs[i/2].want);
+        }
+        vlink(os, concat(&tmp, c, "/r/sub/.rgignore"), "/else");
+        vlink(os, concat(&tmp, c, "/r/.git/info"), "/else");
+        expect(t, "walk ignore files linked",
+               searchshow(os, &tmp, SEARCH_GLOB, concat(&tmp, c, "/r"), "*", {}, 0, 0, 1),
+               ".gitignore|.ignore|a.o|a.tmp|keep.log|keep.tmp|lib/a.tmp|lib/z|local/x|"
+               "sub/.rgignore|sub/in/d.tmp|sub/top|top|");
+    }
+
     // ripgrep's output as the agent sees it
     {
         Os *os = newos(a, 1<<20);
@@ -448,7 +513,7 @@ static void test_search(Test *t)
         te.exe = "prospero";
         Args g = {};
         g.pattern = "**/*.{c,h}";
-        Slice<Str> v = searchargv(a, &te, TOOL_GLOB, "/w", ".", &g);
+        Slice<Str> v = searchargv(a, &te, TOOL_GLOB, Real{"/w", 0}, ".", &g);
         Buf b(a, 256);
         for (iz i = 0; i < v.len; i++) {
             print(&b, i ? Str(" ") : Str(""));
@@ -458,12 +523,15 @@ static void test_search(Test *t)
                "!.git --no-messages --null --color never --files --sortr "
                "modified --type-add prospero:*.{c,h} --type prospero -- .");
         g.pattern = "src/**/*.c";
-        v = searchargv(a, &te, TOOL_GLOB, "/w", ".", &g);
+        v = searchargv(a, &te, TOOL_GLOB, Real{"/w", 0}, ".", &g);
         expect(t, "argv glob walker", v[0], "prospero");
+        expect(t, "argv walker real", v[v.len-1], "--real");
+        v = searchargv(a, &te, TOOL_GLOB, Real{"/w", 1}, ".", &g);
+        expect(t, "argv walker by name", v[v.len-1], g.pattern);
         Args q = {};
         q.pattern = "x";
         q.glob    = "**/*.c";
-        v = searchargv(a, &te, TOOL_GREP, "/w", ".", &q);
+        v = searchargv(a, &te, TOOL_GREP, Real{"/w", 0}, ".", &q);
         expect(t, "argv grep type", istr(a, v[0]=="rg" && v[v.len-7]=="prospero:*.c"), "1");
     }
 }

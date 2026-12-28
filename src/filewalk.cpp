@@ -129,7 +129,7 @@ static void filewalkbegin(FileWalk *w, Os *os, Arena *mem, Str root, b32 win)
     // The files above, as a level's below: too large, and the walk is
     // empty, rather than one that lists what they leave out
     b32        full    = 0;
-    GitIgnore *parents = ignoreparents(os, &w->mem, w->root, win, &full);
+    GitIgnore *parents = ignoreparents(os, &w->mem, Real{w->root, 1}, win, &full);
     if (full) {
         w->done = w->truncated = 1;
         return;

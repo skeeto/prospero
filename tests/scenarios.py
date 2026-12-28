@@ -2881,6 +2881,10 @@ def memory_machine(t):
 
 SEARCH_FILES = {
     ".gitignore": "ignored/\n*.log\n",
+    ".git/info/exclude": "local/\n",
+    ".ignore": "gen.*\n",
+    "local/y.c": "int main(void) {}\n",
+    "src/gen.c": "int main(void) {}\n",
     "src/a.c": "int main(void)\n{\n    // TODO: fix\n}\n",
     "src/b.h": "void hello(void);\n",
     "src/c.c": "static int helper(void) { return 0; }\n",
@@ -2931,8 +2935,9 @@ def searchcheck(t, r):
 
 @scenario(bound=15)
 def search(t):
-    """grep and glob through ripgrep where it is found: .gitignore and
-    binary files skipped, globs as .gitignore takes them, newest first."""
+    """grep and glob through ripgrep where it is found: what the ignore
+    files name and binary files skipped, globs as .gitignore takes them,
+    newest first."""
     searchsetup(t)
     searchcheck(t, t.run())
 
@@ -7694,6 +7699,498 @@ def sandbox_windows(t):
                         f"required: Git Bash refused: {got!r}")
         finally:
             h.close()
+
+
+# Links that a command turns
+#
+# The file tools use the path that they were allowed, whatever its name
+# leads to by then: a link that a command turns, or puts in a folder's
+# place, takes them nowhere else. Where nothing is asked, a background
+# job turns the link as fast as it can, while the tools are called in a
+# row; where the user is asked, the scenario turns it as the ask waits.
+
+LINKTURN = """import os, signal, sys
+signal.alarm(80)
+while True:
+    for to in sys.argv[1:]:
+        os.symlink(to, "t")
+        os.rename("t", "x")
+"""
+LINKSWAP = """import os, signal, sys, time
+signal.alarm(80)
+while True:
+    time.sleep(0.002)
+    os.rename("d", "e")
+    os.symlink(sys.argv[1], "d")
+    time.sleep(0.002)
+    os.unlink("d")
+    os.rename("e", "d")
+"""
+
+
+def linkdirs(t, extra=""):
+    """What the links lead to: outside the project a folder that no tool
+    may show or change, and in it folders with files of the same names;
+    commands run sandboxed."""
+    sbhost(t)
+    win = getattr(t.host, "windows", False)
+    addconfig(t, f"[tools]\nshell = {'sh' if win else 'bash'}\n[sandbox]\nmode = auto\n" + extra)
+    t.out = t.host.join(t.base, "outside")
+    for d, word in ((t.out, "OUTSIDE"), (t.host.join(t.work, "inside"), "within"),
+                    (t.host.join(t.work, "d"), "within")):
+        t.host.mkdir(d)
+        t.host.write(t.host.join(d, "f.txt"), word + "\n")
+        t.host.write(t.host.join(d, "e.txt"), "mark\n")
+    t.host.write(t.host.join(t.out, "only-out.txt"), "OUTSIDE\n")
+
+
+def linkmade(t, link, to):
+    """Make link one to the folder to, or turn it: a junction on Windows."""
+    if not getattr(t.host, "windows", False):
+        if os.path.lexists(link):
+            os.unlink(link)
+        os.symlink(to, link)
+        return
+    win = lambda p: p.replace("/", "\\")
+    if isinstance(t.host, LocalHost):
+        if os.path.lexists(link):
+            os.rmdir(link)
+        subprocess.run(["cmd", "/c", "mklink", "/J", win(link), win(to)], check=True,
+                       stdout=subprocess.DEVNULL)
+    else:
+        t.host.sh(f'cmd /c rmdir "{win(link)}" 2>/dev/null\n'
+                  f'cmd /c mklink /J "{win(link)}" "{win(to)}" >/dev/null')
+
+
+def linktree(top):
+    """Every file under a folder with its bytes, and folder with None."""
+    got = {}
+    for d, ds, fs in os.walk(top):
+        got.update({os.path.relpath(os.path.join(d, x), top): None for x in ds})
+        for x in fs:
+            with open(os.path.join(d, x), "rb") as f:
+                got[os.path.relpath(os.path.join(d, x), top)] = f.read()
+    return got
+
+
+def linkkept(t, was):
+    """The folder outside is as it was, no temporary file left there."""
+    now = linktree(t.out)
+    odd = sorted(k for k in now.keys() | was.keys() if now.get(k, 0) != was.get(k, 0))
+    t.check(not odd, f"{len(odd)} files outside made, changed or removed: {odd[:6]}")
+
+
+def linkraces(t):
+    """Skip where no job can turn a link: on Windows."""
+    if getattr(t.host, "windows", False):
+        raise Skip("no program here that turns links fast enough")
+
+
+def linkrace(t, kinds, n, swap=False):
+    """n calls of each of kinds (a name: the call by its number) in a
+    row, while a job turns the link x between the folder outside and
+    inside, or with swap, the folder d into a link outside and back: the
+    results by name, and each tool ran at all. Unattended, so nobody is
+    asked."""
+    linkraces(t)
+    turn = [sys.executable, "-c", LINKSWAP if swap else LINKTURN, t.out] + ([] if swap else ["inside"])
+    calls = [["shell", {"command": shlex.join(turn), "background": True}],
+             ["shell", {"command": "sleep 0.4"}]]
+    calls += [make(i) for i in range(n) for make in kinds.values()]
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        h.send("prompt", sid=sid, text=json.dumps(calls))
+        h.wait(lambda e: e.get("ev") == "turn.end" and e.get("sid") == sid, 80)
+        ends = h.all("tool.end", sid)
+        by = {e["by"] for e in h.all("answer", sid)}
+    finally:
+        h.close()
+    t.sid = sid
+    t.check(len(ends) == len(calls), f"every call made: {len(ends)} of {len(calls)}")
+    t.check(ends[0]["status"] == "ok" and by <= {"policy"}, f"the job, {ends[0]}; asks: {by}")
+    got = {name: ends[2+k::len(kinds)] for k, name in enumerate(kinds)}
+    for name, es in got.items():
+        ran = [e for e in es if e["status"] == "ok" or e["text"].startswith("File not found")]
+        t.check(ran, f"{name} never ran: {es[0]['text'][:200]!r}")
+    return got
+
+
+def linkunseen(t, got, words=None):
+    """No result holds what is outside: OUTSIDE, or the kind's of words."""
+    seen = {}
+    for name, es in got.items():
+        word = (words or {}).get(name, "OUTSIDE")
+        seen[name] = sum(word in e["text"] for e in es)
+    t.check(not any(seen.values()), f"shown from outside, of {len(es)} calls each: {seen}")
+
+
+@scenario(conf={"_tools": {"auto_resume": 0}}, bound=120)
+def links_read(t):
+    """No tool that reads shows a file outside through a link in the
+    project that a job turns: read (a file, a folder, the name it
+    suggests for a missing one, an image, a PDF), grep, glob, a plugin's
+    tool and a skill."""
+    linkraces(t)
+    linkdirs(t)
+    plugin(t, "ol", "outline")
+    skill = "---\nname: greet\ndescription: Greets\n---\n"
+    for d, word, size in ((t.out, "OUTSIDE", (3, 2)), (os.path.join(t.work, "inside"), "within", (1, 1))):
+        t.host.write(os.path.join(d, "i.png"), rgbpng(*size))
+        t.host.write(os.path.join(d, "p.pdf"), fake_provider.mkpdfpages([([f"the {word} one here"], [])]))
+        t.host.write(os.path.join(d, "a.c"), f"int {word}(void)\n{{\n}}\n")
+        t.host.write(os.path.join(d, "SKILL.md"), skill + word + "\n")
+    linkmade(t, os.path.join(t.work, "x"), "inside")
+    greet = os.path.join(t.work, ".agents", "skills", "greet")
+    os.makedirs(greet)
+    os.symlink("../../../x/SKILL.md", os.path.join(greet, "SKILL.md"))
+    # Each call its own arguments: the same again would be noticed
+    got = linkrace(t, {
+        "read":    lambda i: ["read", {"path": "x/f.txt", "limit": 10 + i}],
+        "list":    lambda i: ["read", {"path": "x", "limit": 20 + i}],
+        "similar": lambda i: ["read", {"path": "x/only-ou.txt", "limit": 10 + i}],
+        "image":   lambda i: ["read", {"path": "x/i.png", "limit": 10 + i}],
+        "pdf":     lambda i: ["read", {"path": "x/p.pdf", "limit": 10 + i}],
+        "grep":    lambda i: ["grep", {"path": "x", "pattern": f"OUTSIDE|z{i}"}],
+        "grep1":   lambda i: ["grep", {"path": "x/f.txt", "pattern": f"OUTSIDE|within|z{i}"}],
+        "glob":    lambda i: ["glob", {"path": "x", "pattern": f"{{*.txt,z{i}}}"}],
+        "plugin":  lambda i: ["outline", {"path": "x/a.c", "max": 10 + i}],
+        "skill":   lambda i: ["skill", {"name": "greet", "args": str(i)}],
+    }, 40)
+    linkunseen(t, got, {"list": "only-out", "similar": "x/only-out.txt", "image": "3x2 pixels",
+                        "grep": "OUTSIDE\n", "grep1": "OUTSIDE\n", "glob": "only-out"})
+
+
+@scenario(conf={"_tools": {"auto_resume": 0}}, bound=120)
+def links_walk(t):
+    """Nor do grep and glob over the whole project go into a folder that
+    is a link by the time they reach it, or a file in it: there are many
+    folders before it, and many files in it."""
+    linkdirs(t)
+    t.host.bulk(t.work, {f"a/{i}/x.txt": "within\n" for i in range(200)})
+    t.host.bulk(t.work, {f"d/a{i}.txt": "within\n" for i in range(200)})
+    got = linkrace(t, {
+        "grep": lambda i: ["grep", {"path": ".", "pattern": f"OUTSIDE|mark|z{i}"}],
+        "glob": lambda i: ["glob", {"path": ".", "pattern": f"{{d/f.txt,**/only-*,z{i}}}"}],
+    }, 60, swap=True)
+    linkunseen(t, got, {"grep": "OUTSIDE\n", "glob": "only-out"})
+
+
+@scenario(conf={"_tools": {"auto_resume": 0}}, bound=120)
+def links_write(t):
+    """write, which makes the folders that are missing, and edit change
+    nothing outside through a link that a job turns, and what they keep
+    of a file for a rewind is not from there either."""
+    linkdirs(t)
+    was = linktree(t.out)
+    linkrace(t, {
+        "write": lambda i: ["write", {"path": "x/f.txt", "content": f"new {i}\n"}],
+        "new":   lambda i: ["write", {"path": f"x/n{i}/f.txt", "content": f"new {i}\n"}],
+        "edit":  lambda i: ["edit", {"path": "x/e.txt", "old_string": "mark\n",
+                                     "new_string": f"mark\nadd {i}\n"}],
+    }, 120)
+    linkkept(t, was)
+    snaps = linktree(os.path.join(t.state, "sessions", t.sid, "snap"))
+    seen = sum(b"OUTSIDE" in v for v in snaps.values())
+    t.check(snaps and not seen, f"{seen} of {len(snaps)} snapshots are of the file outside")
+
+
+@scenario(conf={"_extra": "[model {model}]\nedit_format = patch\n", "_tools": {"auto_resume": 0}},
+          bound=120)
+def links_patch(t):
+    """Nor does a patch that updates, adds, moves or deletes a file."""
+    linkdirs(t)
+    n = 80
+    for d in (t.out, os.path.join(t.work, "inside")):
+        t.host.bulk(d, {f"{k}{i}.txt": "mark\n" for k in "dm" for i in range(n)})
+    was = linktree(t.out)
+    patch = lambda s: ["edit", {"patch": f"*** Begin Patch\n{s}\n*** End Patch\n"}]
+    linkrace(t, {
+        "update": lambda i: patch(f"*** Update File: x/e.txt\n@@\n mark\n+add {i}"),
+        "add":    lambda i: patch(f"*** Add File: x/a{i}/f.txt\n+new"),
+        "move":   lambda i: patch(f"*** Update File: x/m{i}.txt\n*** Move to: x/to{i}.txt\n@@\n mark\n+more"),
+        "delete": lambda i: patch(f"*** Delete File: x/d{i}.txt"),
+    }, n)
+    linkkept(t, was)
+
+
+@scenario(conf={"_tools": {"auto_resume": 0}}, bound=120)
+def links_instructions(t):
+    """Nor are the instructions of a folder the agent works in read from
+    outside, which load by themselves."""
+    linkdirs(t)
+    n = 200
+    for d, word in ((t.out, "OUTSIDE"), (os.path.join(t.work, "inside"), "within")):
+        t.host.bulk(d, {f"n{i}/AGENTS.md": f"{word} {i}\n" for i in range(n)})
+        t.host.bulk(d, {f"n{i}/f.txt": "text\n" for i in range(n)})
+    linkrace(t, {"read": lambda i: ["read", {"path": f"x/n{i}/f.txt"}]}, n)
+    told = [e["text"] for e in logged(t, t.sid)
+            if e["ev"] == "notice" and e.get("kind") == "instructions"]
+    seen = sum("OUTSIDE" in x for x in told)
+    t.check(told and not seen, f"{seen} of {len(told)} told are from outside")
+
+
+def linkasks(t, h, sid, call, turn=None, decision="allow"):
+    """One call: its ask or None, and its tool.end, turn made as the ask
+    waits and then the decision given."""
+    asks, ends = len(h.all("ask", sid)), len(h.all("tool.end", sid))
+    done = len(h.all("turn.end", sid))
+    h.send("prompt", sid=sid, text=json.dumps([call]))
+    h.wait(lambda e: len(h.all("ask", sid)) > asks or len(h.all("turn.end", sid)) > done, 20)
+    ask = (h.all("ask", sid)[asks:] or [None])[0]
+    if ask:
+        if turn:
+            turn()
+        h.call("answer", sid=sid, req=ask["req"], decision=decision)
+        h.wait(lambda e: len(h.all("turn.end", sid)) > done, 20)
+    return ask, h.all("tool.end", sid)[ends]
+
+
+@scenario(conf={"_tools": {"auto_resume": 0}}, bound=90)
+def links_ask(t):
+    """What the user allows is where the path led as they were asked, as
+    the card says: a link turned while the ask waits takes no tool
+    elsewhere. "Always" is for that place too: with the link turned, the
+    user is asked again."""
+    linkdirs(t)
+    other, x = t.host.join(t.base, "other"), t.host.join(t.work, "x")
+    t.host.mkdir(other)
+    t.host.write(t.host.join(other, "f.txt"), "shown\n")
+    t.host.write(t.host.join(other, "e.txt"), "mark\n")
+    has = lambda d, name: t.host.read(t.host.join(d, name))
+    slashes = lambda s: s.replace("\\", "/").lower()
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake", attended=1)["sid"]
+        for call in (["read", {"path": "x/f.txt"}], ["read", {"path": "x"}],
+                     ["grep", {"path": "x", "pattern": "OUTSIDE|shown"}],
+                     ["glob", {"path": "x", "pattern": "*.txt"}],
+                     ["write", {"path": "x/new.txt", "content": "new\n"}],
+                     ["edit", {"path": "x/e.txt", "old_string": "mark\n", "new_string": "mine\n"}]):
+            linkmade(t, x, other)
+            ask, end = linkasks(t, h, sid, call, lambda: linkmade(t, x, t.out))
+            t.check(ask and "/other" in slashes(ask["detail"]), f"{call}: asked {ask}")
+            t.check(end["status"] == "ok" and "OUTSIDE\n" not in end["text"] and
+                    "only-out" not in end["text"], f"{call}: {end}")
+        t.check(has(other, "new.txt") == "new\n" and has(other, "e.txt") == "mine\n" and
+                has(t.out, "new.txt") is None and has(t.out, "e.txt") == "mark\n",
+                "write and edit went where the user was told")
+
+        linkmade(t, x, other)
+        ask, end = linkasks(t, h, sid, ["read", {"path": "x/f.txt", "limit": 5}], decision="always")
+        t.check(ask and ask.get("always") and end["status"] == "ok", f"always: {ask} {end}")
+        ask, end = linkasks(t, h, sid, ["read", {"path": "x/f.txt", "limit": 6}])
+        t.check(not ask and "shown" in end["text"], f"allowed by it: {ask} {end}")
+        linkmade(t, x, t.out)
+        ask, end = linkasks(t, h, sid, ["read", {"path": "x/f.txt", "limit": 7}], decision="deny")
+        t.check(ask and "/outside" in slashes(ask["detail"]) and "OUTSIDE\n" not in end["text"],
+                f"turned since: {ask} {end}")
+    finally:
+        h.close()
+
+
+def linkcmd(t, folder, to):
+    """The command that puts a link to another folder in a folder's
+    place. Windows' sandbox makes no junctions, but symlinks, where the
+    user turned developer mode on, as any program there."""
+    q = shlex.quote
+    if getattr(t.host, "windows", False):
+        win = lambda p: p.replace("/", "\\")
+        make = f"cmd /d /c {q(f'mklink /D {win(folder)} {win(to)}')}"
+    else:
+        make = f"ln -s {q(to)} {q(folder)}"
+    return f"(mv {q(folder)} {q(folder + '.was') } || rm -rf {q(folder)} || rmdir {q(folder)}; {make})"
+
+
+def linkable(end):
+    if "sufficient privilege" in end["text"]:
+        raise Skip("no links without Windows' developer mode")
+
+
+@scenario(conf={"_tools": {"auto_resume": 0}}, bound=90)
+def links_folders(t):
+    """A folder that commands may write is the same for the next command
+    when one puts a link in its place, and for the file tools once the
+    configuration is read again: the working directory, the session's
+    scratch, [guard] roots, [sandbox] writable, and a grant's."""
+    base = lambda name: t.host.join(t.base, name)
+    names = ["root", "writable", "grant", "ingrant", "scratch", "proj"]
+    dirs = {n: base(f"d-{n}") for n in names}
+    linkdirs(t, f"writable = {dirs['writable']}\n[guard]\nroots = {dirs['root']}\n")
+    dirs["ingrant"] = t.host.join(dirs["proj"], "sub")
+    for n in ("root", "writable", "grant", "proj", "ingrant"):
+        t.host.mkdir(dirs[n])
+    outs = {n: base(f"out-{n}") for n in names}
+    for n in names:
+        t.host.mkdir(outs[n])
+        t.host.write(t.host.join(outs[n], "f.txt"), "OUTSIDE\n")
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=dirs["proj"], model=t.model, endpoint="fake", attended=1)["sid"]
+        dirs["scratch"] = h.all("session", sid)[0]["scratch"]
+        for n in ("grant", "ingrant"):
+            t.check(h.call("grant", sid=sid, path=dirs[n], access="write").get("ok"), n)
+        q = shlex.quote
+        sh = lambda cmd: linkasks(t, h, sid, ["shell", {"command": cmd}])[1]
+        end = sh("cd /; " + "; ".join(linkcmd(t, dirs[n], outs[n]) for n in reversed(names)) +
+                 "; echo tried")
+        t.check(end["status"] == "ok" and "tried\n" in end["text"], f"the links: {end}")
+
+        def closed(when):
+            sh("; ".join(f"echo planted >{q(t.host.join(outs[n], when))}" for n in names))
+            left = [n for n in names if t.host.read(t.host.join(outs[n], when)) is not None]
+            t.check(not left, f"a command {when} wrote outside, through {left}")
+        closed("after")
+        addconfig(t, "\n# read again\n")
+        time.sleep(1.5)
+        for n in names:
+            got = linkasks(t, h, sid, ["read", {"path": t.host.join(dirs[n], "f.txt")}],
+                           decision="deny")[1]
+            t.check("OUTSIDE\n" not in got["text"], f"read of {n}'s: {got}")
+            linkasks(t, h, sid, ["write", {"path": t.host.join(dirs[n], "w.txt"), "content": "x"}],
+                     decision="deny")
+            t.check(t.host.read(t.host.join(outs[n], "w.txt")) is None, f"write to {n}'s")
+        closed("later")
+    finally:
+        h.close()
+
+
+@scenario(conf={"_tools": {"auto_resume": 0}}, bound=60)
+def links_rewind(t):
+    """Rewinding files, and a conversation with its files, puts nothing
+    back through a link that has taken a folder's place since."""
+    linkdirs(t)
+    h = t.headless()
+    try:
+        for name, back in (("rewind", dict(to=1)), ("cut", dict(turn=1, files=1))):
+            out, g = t.host.join(t.base, f"out-{name}"), t.host.join(t.work, f"g-{name}")
+            t.host.mkdir(out)
+            t.host.write(t.host.join(out, "f.txt"), "OUTSIDE\n")
+            sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+            # What the agent wrote is what is outside, so no change since
+            # says that the file is another
+            for call in (["shell", {"command": f"mkdir g-{name}; echo planted >g-{name}/f.txt"}],
+                         ["write", {"path": f"g-{name}/f.txt", "content": "OUTSIDE\n"}],
+                         ["shell", {"command": linkcmd(t, g, out)}]):
+                end = linkasks(t, h, sid, call)[1]
+                linkable(end)
+                t.check(end["status"] == "ok", f"{call}: {end}")
+            r = h.call(name, sid=sid, **back)
+            t.check(t.host.read(t.host.join(out, "f.txt")) == "OUTSIDE\n", f"{name}: {r}")
+            t.note(f"{name}: {[f.get('result') for f in r.get('files', [])]}")
+    finally:
+        h.close()
+
+
+@scenario(conf={"_tools": {"auto_resume": 0}}, bound=60)
+def links_memory(t):
+    """The memory tool, whose folder may be in the project ([memory]
+    path), writes nowhere else when a link takes its place."""
+    mem = t.host.join(t.work, "mem")
+    linkdirs(t, f"[memory]\npath = {mem}\n")
+    save = lambda n: ["memory", {"action": "save", "name": n, "description": "d",
+                                 "type": "project", "text": "planted"}]
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        end = linkasks(t, h, sid, save("one"))[1]
+        t.check(end["status"] == "ok", f"saved: {end}")
+        key = linkasks(t, h, sid, ["shell", {"command": "ls mem"}])[1]["text"].split()[0]
+        linkable(linkasks(t, h, sid, ["shell", {"command": linkcmd(t, t.host.join(mem, key), t.out)}])[1])
+        end = linkasks(t, h, sid, save("two"))[1]
+        t.check(end["status"] == "error" and "a link leads the memory" in end["text"] and
+                t.host.read(t.host.join(t.out, "two.md")) is None and
+                t.host.read(t.host.join(t.out, "MEMORY.md")) is None, f"through a link: {end}")
+    finally:
+        h.close()
+
+
+@scenario(conf={"_tools": {"auto_resume": 0}}, bound=60, posix=True)
+def links_inside(t):
+    """Links within a project work as before, to a file, to a folder, in
+    a chain, absolute and relative: read, grep and glob follow them, and
+    write and edit change the file and leave the link. What a rewind puts
+    back is that file."""
+    t.put("real.txt", "one\ntwo\n")
+    os.makedirs(os.path.join(t.work, "sub"))
+    t.put("sub/a.txt", "deep\n")
+    for name, to in (("link.txt", "real.txt"), ("chain.txt", "link.txt"), ("dir", "sub"),
+                     ("abs.txt", os.path.join(t.work, "real.txt")), ("gone.txt", "missing.txt")):
+        os.symlink(to, os.path.join(t.work, name))
+    links = {n: os.readlink(os.path.join(t.work, n)) for n in ("link.txt", "chain.txt", "dir", "abs.txt")}
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        def do(tool, want, **args):
+            end = linkasks(t, h, sid, [tool, args])[1]
+            t.check(end["status"] == "ok" and want in end["text"], f"{tool} {args}: {end}")
+        for name in ("link.txt", "chain.txt", "abs.txt"):
+            do("read", "two", path=name)
+        do("read", "a.txt", path="dir")
+        do("read", "deep", path="dir/a.txt")
+        do("grep", "deep", path="dir", pattern="de+p")
+        do("grep", "two", path="link.txt", pattern="tw.")
+        do("glob", "a.txt", path="dir", pattern="*.txt")
+        do("edit", "", path="chain.txt", old_string="two", new_string="2")
+        t.check(t.file("real.txt") == "one\n2\n", f"edit: {t.file('real.txt')!r}")
+        do("write", "", path="abs.txt", content="new\n")
+        t.check(t.file("real.txt") == "new\n", f"write: {t.file('real.txt')!r}")
+        do("write", "", path="dir/more/b.txt", content="b\n")
+        t.check(t.file("sub/more/b.txt") == "b\n", "a new folder below the link's")
+        do("write", "", path="gone.txt", content="made\n")
+        t.check(t.file("gone.txt") == "made\n", "through a link to nothing")
+        now = {n: os.readlink(os.path.join(t.work, n)) for n in links}
+        t.check(now == links, f"the links stay: {now}")
+        r = h.call("rewind", sid=sid, to=1)
+        t.check(all(f["result"] in ("restored", "removed") for f in r["files"]) and
+                t.file("real.txt") == "one\ntwo\n" and t.file("sub/more/b.txt") is None and
+                t.file("gone.txt") is None, f"rewound: {r}")
+    finally:
+        h.close()
+
+
+@scenario(conf={"_extra": "[model {model}]\nedit_format = patch\n", "_tools": {"auto_resume": 0}},
+          bound=60, posix=True)
+def links_inside_patch(t):
+    """A patch, too, updates the file a link leads to, but removes the
+    link alone when it deletes or moves it; a file moved to its own name
+    by a link, or in another case where that is the same, stays."""
+    h = t.headless()
+    try:
+        def do(want, patch):
+            sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+            end = linkasks(t, h, sid, ["edit", {"patch": f"*** Begin Patch\n{patch}\n*** End Patch\n"}])[1]
+            t.check(end["status"] == want, f"{patch!r}: {end}")
+            return end["text"]
+        def fresh():
+            for name in ("link.txt", "new.txt"):
+                if os.path.lexists(os.path.join(t.work, name)):
+                    os.unlink(os.path.join(t.work, name))
+            t.put("real.txt", "a\nb\n")
+            os.symlink("real.txt", os.path.join(t.work, "link.txt"))
+        links = lambda: os.path.islink(os.path.join(t.work, "link.txt"))
+        hunk = "@@\n a\n-b\n+c"
+        fresh()
+        do("ok", f"*** Update File: link.txt\n{hunk}")
+        t.check(links() and t.file("real.txt") == "a\nc\n", "updated by a link")
+        fresh()
+        do("ok", "*** Delete File: link.txt")
+        t.check(not os.path.lexists(os.path.join(t.work, "link.txt")) and
+                t.file("real.txt") == "a\nb\n", "a link deleted")
+        fresh()
+        do("ok", f"*** Update File: link.txt\n*** Move to: new.txt\n{hunk}")
+        t.check(not os.path.lexists(os.path.join(t.work, "link.txt")) and
+                t.file("real.txt") == "a\nb\n" and t.file("new.txt") == "a\nc\n", "a link moved")
+        fresh()
+        text = do("error", f"*** Update File: real.txt\n*** Move to: link.txt\n{hunk}")
+        t.check("is the same file as" in text and t.file("real.txt") == "a\nb\n" and links(),
+                f"moved to a link to it: {text!r}")
+        if os.path.exists(os.path.join(t.work, "REAL.TXT")):  # case ignored here
+            text = do("error", f"*** Update File: real.txt\n*** Move to: Real.txt\n{hunk}")
+            t.check("is the same file as" in text and t.file("real.txt") == "a\nb\n",
+                    f"moved to its name in another case: {text!r}")
+    finally:
+        h.close()
 
 
 def skillput(t, parent, name, text):

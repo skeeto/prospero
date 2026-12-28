@@ -1876,7 +1876,7 @@ static void testreadpdfmemo(Test *t)
         f->exists = 1;
         f->mtime  = 1;
         Arena scratch = b;
-        tried += readpdf(s, scratch, "/w/m.pdf", &args);
+        tried += readpdf(s, scratch, "/w/m.pdf", Real{"/w/m.pdf", 0}, &args);
     }
     expect(t, "readpdf memo in a tight perm", istr(&a, tried), "112");
 
@@ -1889,7 +1889,7 @@ static void testreadpdfmemo(Test *t)
     for (i32 v = 1; v <= 60; v++) {
         f->mtime = v;
         s->callidx = 0;
-        readpdf(s, a, "/w/m.pdf", &args);
+        readpdf(s, a, "/w/m.pdf", Real{"/w/m.pdf", 0}, &args);
         mailtake(s->e->out);
         for (VFile *o = s->e->os->files; o; o = o->next) {
             o->data = startswith(o->path, s->outdir) ? Str{} : o->data;
