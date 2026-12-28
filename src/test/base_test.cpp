@@ -19,9 +19,38 @@ static Str intshow(Arena *a, Str s)
     return r.ok ? istr(a, r.val) : Str("fail");
 }
 
+// A list whose next element comes from a call that counts it. Without
+// -fno-tree-ter (CMakeLists.txt) GCC, optimizing, reads the index after the
+// call: a struct of two i32 is returned in registers on most targets.
+struct Pair  { i32 x, y; };
+struct Pairs { i32 n; Pair *v; };
+
+__attribute__((noinline)) static Pair countpair(Pairs *p)
+{
+    p->n++;
+    return {7, 7};
+}
+
+__attribute__((noinline)) static void pushpair(Pairs *p)
+{
+    i32 i = p->n;
+    p->v[i] = countpair(p);
+}
+
 static void test_base(Test *t)
 {
     Arena a = t->perm;
+
+    // An index read before a call is what it was then
+    {
+        i32 volatile n    = 1;  // not known when compiled
+        Pair         v[4] = {};
+        Pairs        p    = {n, v};
+        pushpair(&p);
+        expect(t, "call.index", istr(&a, v[1].x), "7");
+        expect(t, "call.next", istr(&a, v[2].x), "0");
+        expect(t, "call.count", istr(&a, p.n), "2");
+    }
 
     // A region-backed arena commits in grains as it grows, doubling from
     // 64 KiB to 1 MiB, and a scratch copy's growth is visible to the arena

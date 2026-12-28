@@ -7610,9 +7610,8 @@ static b32 xyvalue(XyParse *k, XyAxis *a, b32 range, Str s, f64 *v)
     return 1;
 }
 
-// The next category. Its place is asked for only after the call that counts it:
-// GCC (11 to 16 at least) reads it there even if it is asked for before, where
-// a Str is returned in registers, and that would be one too far.
+// The next category, in the place that plotname counts. Not as one statement:
+// in a[i] = f(), GCC reads i before the call, though C++17 has the call first.
 static void xycat(XyParse *k, Str text)
 {
     Str name = plotname(&k->p, text);

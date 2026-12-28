@@ -162,6 +162,19 @@ if(PROSPERO_HAS_PREFIXMAP)
     "$<$<COMPILE_LANGUAGE:C,CXX>:-fmacro-prefix-map=${PROJECT_SOURCE_DIR}/=>")
 endif()
 
+# GCC (8 to 16.2 at least) may read where a call's result goes only
+# after the call, though the source reads it before: i = p->n; a[i] =
+# f(p), where f counts p->n, went one place too far. It takes a struct
+# returned in registers, as Str is on most targets, and the pass that
+# moves a read to where it is used (-ftree-ter, on from -O1). That is off
+# here for all C and C++, the dependencies' too, as what it miscompiles
+# goes unseen (test/base_test.cpp has such a call). Programs grow by up
+# to 0.4%, and by 2.5% at -O3 for 64-bit Arm. In one statement, a[p->n] =
+# f(p), GCC now always reads p->n first, where C++17 and clang have the
+# call first: write that as two.
+add_compile_options("$<$<COMPILE_LANG_AND_ID:C,GNU>:-fno-tree-ter>"
+                    "$<$<COMPILE_LANG_AND_ID:CXX,GNU>:-fno-tree-ter>")
+
 # The core embeds the seed configuration (config.cpp), the Help pages
 # and the built-in skill (help.cpp) with #embed, and the GUI its fonts
 # (fonts.cpp), the Community Edition's greeting (ui.cpp) and, on X11
