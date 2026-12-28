@@ -503,7 +503,12 @@ static Str capnames[] = {
                        // phonegate allows. A message has a name of its own
                        // there as well (once), by which it is taken once,
                        // though sent again. share {sid, seen: 1, phone}
-                       // says that one has it open. Records share {on,
+                       // says that one has it open. share {sid, ask: 1}
+                       // only tells what it would mean: steer or why not,
+                       // the commands' network, what the agent has beyond
+                       // the sandbox with no ask (more [{kind, name}]), and
+                       // how many other sessions, which it may message,
+                       // have no limits (free). Records share {on,
                        // until, steer, why?, ask: {req, allow, why?}} say
                        // what a phone may do now, also to a frontend that
                        // opens the session (none comes if it isn't shared);

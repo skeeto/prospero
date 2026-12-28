@@ -28288,8 +28288,8 @@ static void useshell(Session *s, Arena scratch, Shell sh)
 // Read what is new in an ancestor's log: the shell it leaves it in, its
 // last shell record's, else its last prefix's, as loading it would, and
 // its parent. The log only grows, so each byte is read once. Or in s's
-// own (ghostsession), and then where it works, its grants and its denies
-// too.
+// own (ghostsession), and then where it works, its mode, its grants and
+// its denies too.
 static void upread(Session *s, Arena scratch, UpShell *u, b32 own = 0)
 {
     Engine *e    = s->e;
@@ -28342,6 +28342,10 @@ static void upread(Session *s, Arena scratch, UpShell *u, b32 own = 0)
         } else if (ev == "sandbox") {
             Arena tmp = scratch;
             getpicks(&pick, evparse(&tmp, c.head).root);
+        } else if (own && ev=="mode") {
+            Arena tmp  = scratch;
+            i32   mode = modefind(jsonstr(jsonget(evparse(&tmp, c.head).root, "mode")));
+            s->mode    = mode<0 ? (i32)MODE_BUILD : mode;  // as in loadsession
         } else if (ev=="shell" || (ev=="prefix" && !picked)) {
             Arena tmp = scratch;
             Json *j   = evparse(&tmp, c.head).root;

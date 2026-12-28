@@ -39287,6 +39287,174 @@ def share_phone(t):
     t.check(rc == 0, f"headless exit {rc}")
 
 
+@scenario(conf={"_tools": {"auto_resume": 0}}, bound=40)
+def share_ask(t):
+    """share {sid, ask} changes nothing, but says what sharing a session
+    would mean, open or not: whether a phone could steer it, its commands'
+    network, what the agent has beyond the sandbox with no ask, and how
+    many other sessions have no limits, those that aren't in memory too."""
+    boxed(t, "services = tmux\n")
+    docs = t.host.join(t.base, "docs")
+    t.host.mkdir(docs)
+    h = t.headless()
+
+    def says(sid):
+        r = h.call("share", sid=sid, ask=1)
+        t.check(r.get("ok") == 1, f"asked: {r}")
+        r["more"] = sorted((x["kind"], x["name"]) for x in r["more"])
+        return r
+
+    def grant(sid, **kw):
+        r = h.call("grant", sid=sid, **kw)
+        t.check(r.get("ok") == 1, f"grant {kw}: {r}")
+
+    try:
+        sid = sharesess(t, h)
+        r = says(sid)
+        t.check(r["steer"] == 1 and "why" not in r and r["network"] == "full" and
+                r["more"] == [("service", "tmux")] and r["free"] == 0, f"to begin with: {r}")
+        t.check("shared" not in listentry(h, sid) and sidecar(t, sid, "shared") is None and
+                not h.all("share"), "nothing changed")
+        refused(t, phone(h, "share", sid, ask=1), "isn't shared with mobile devices")
+        refused(t, h.call("share", sid="20200101-000000-abcdef", ask=1), "no such session")
+
+        # What was allowed for good. A site doesn't count where commands
+        # have the whole network, nor does a folder to read
+        grant(sid, path=docs, access="write")
+        grant(sid, path=t.base, access="read")
+        grant(sid, web="search")
+        grant(sid, web="fetch", host="docs.example.com")
+        grant(sid, image="alpine")
+        more = [("image", "alpine"), ("service", "tmux"), ("write", docs)]
+        t.check(says(sid)["more"] == more, f"allowed for good: {says(sid)}")
+        grant(sid, network="none")
+        r = says(sid)
+        t.check(r["network"] == "none" and r["more"] == sorted(
+            more + [("web", "docs.example.com"), ("web", "search")]), f"no network: {r}")
+
+        # Others without limits, by their mode, or by where commands run
+        wild, open_ = sharesess(t, h), sharesess(t, h)
+        t.check(says(sid)["free"] == 0, "none of them is yet")
+        t.check(h.call("mode", sid=wild, mode="bypass").get("ok") == 1, "Bypass")
+        t.check(says(sid)["free"] == 1, "one")
+        r = says(wild)
+        t.check(r["steer"] == 0 and r["why"] == "Bypass mode is on" and r["free"] == 0,
+                f"itself doesn't count: {r}")
+        grant(open_, sandbox="off")
+        t.check(says(sid)["free"] == 2, "two")
+        r = says(open_)
+        t.check(r["steer"] == 0 and "outside the sandbox" in r["why"], f"unboxed: {r}")
+        h.send("prompt", sid=open_, text="hi")
+        ended(h, open_, 1)
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+    # And what the user has set up. None of them is in memory now
+    P = argvprog(t, t.host.join(t.base, "bin"), "printargs")
+    addconfig(t, f"[command lister]\nprogram = {P.program}\nusage = lister {P.hidden}<word>\n"
+                 "[mcp files]\nurl = http://127.0.0.1:9/mcp\ntrust = yes\n"
+                 "[mcp other]\nurl = http://127.0.0.1:9/mcp\n")
+    plugin(t, "x", "testtool")
+    h = t.headless()
+    try:
+        r = says(sid)
+        t.check(r["steer"] == 1 and r["free"] == 2 and r["network"] == "none" and
+                r["more"] == sorted(more + [
+                    ("web", "docs.example.com"), ("web", "search"), ("command", "lister"),
+                    ("mcp", "files"), ("plugin", "x")]), f"as before, and more: {r}")
+        t.check(says(wild)["why"] == "Bypass mode is on" and
+                h.call("status")["open"] == 0 and listentry(h, sid)["state"] == "closed",
+                "none of them opened by it")
+        t.check(h.call("archive", sid=open_).get("ok") == 1, "set aside")
+        t.check(says(sid)["free"] == 1, "one is left")
+        t.check(h.call("trash", sid=wild).get("ok") == 1, "to the Trash")
+        t.check(says(sid)["free"] == 0, "none")
+        h.call("trash", sid=wild, on=0)
+        t.check(says(sid)["free"] == 1, "back again")
+        h.call("open", sid=wild, attended=1)
+        t.check(h.call("mode", sid=wild, mode="default").get("ok") == 1, "Build")
+        t.check(says(sid)["free"] == 0, "as any other")
+        share(t, h, sid)
+        refused(t, phone(h, "share", sid, ask=1), "shared at the computer")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(conf={"_tools": {"auto_resume": 0}}, bound=40)
+def share_settings(t):
+    """What share {sid, ask} says goes by the settings, too: more folders to
+    write in than the session's, its own ones as well, web tools and images
+    that don't ask, and a plugin that judges calls. A session that isn't in
+    memory counts by its log and by how the settings are now."""
+    docs, more, cache = (t.host.join(t.base, x) for x in ("docs", "more", "cache"))
+    for d in (docs, more, cache):
+        t.host.mkdir(d)
+    before = t.host.read(t.config)
+
+    def configure(mode, **web):
+        t.host.write(t.config, before)
+        inside = t.host.join(t.work, "cache")
+        boxed(t, f"network = none\nwritable = {cache}; {inside}\n", mode)
+        addconfig(t, f"[guard]\nroots = {docs}\n[container]\nimages = debian:12, alpine\n")
+        webconf(t, fetch="true", **web)
+        plugin(t, "x", "testplug", mode="allow")
+
+    def says(h, sid):
+        r = h.call("share", sid=sid, ask=1)
+        t.check(r.get("ok") == 1, f"asked: {r}")
+        return r, sorted((x["kind"], x["name"].replace("\\", "/")) for x in r["more"])
+
+    def fwd(*paths):
+        return [("write", p.replace("\\", "/")) for p in paths]
+
+    configure("auto")
+    h = t.headless()
+    try:
+        sid = sharesess(t, h, roots=[more])
+        images = [("image", "alpine"), ("image", "debian:12"), ("judge", "x")]
+        r, got = says(h, sid)
+        t.check(r["steer"] == 1 and r["network"] == "none" and
+                got == sorted(images + fwd(docs, more, cache)), f"folders and images: {r}")
+        wild, plain, held = (sharesess(t, h) for _ in range(3))
+        t.check(h.call("mode", sid=wild, mode="bypass").get("ok") == 1, "Bypass")
+        t.check(h.call("grant", sid=held, sandbox="on").get("ok") == 1, "sandboxed anyhow")
+        t.check(says(h, sid)[0]["free"] == 1, "one in Bypass")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+    # The web without asking, where commands have no network
+    configure("auto", ask="false")
+    h = t.headless()
+    try:
+        r, got = says(h, sid)
+        web = images + fwd(docs, more, cache) + [("web", "*"), ("web", "search")]
+        t.check(got == sorted(web), f"every site: {r}")
+        t.check(r["free"] == 1 and h.call("status")["open"] == 0, "from its log")
+        h.call("open", sid=sid, attended=1)
+        r = h.call("grant", sid=sid, web="fetch", host="docs.example.com")
+        t.check(r.get("ok") == 1, f"grant: {r}")
+        r, got = says(h, sid)
+        t.check(got == sorted(web), f"so none by name: {r}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+    # And once commands run unsandboxed, where no session says otherwise
+    configure("off")
+    h = t.headless()
+    try:
+        r, got = says(h, held)
+        t.check(r["steer"] == 1 and r["free"] == 3, f"sid, wild and plain: {r}")
+        r, got = says(h, plain)
+        t.check(r["steer"] == 0 and r["free"] == 2, f"sid and wild: {r}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
 @scenario(bound=40)
 def share_unboxed(t):
     """Where a session's commands may run outside the sandbox, or in

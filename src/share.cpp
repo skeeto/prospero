@@ -775,13 +775,227 @@ static b32 phonegate(Engine *e, Arena scratch, i64 id, i32 cmd, Json *j)
     return !why.len && !twice;
 }
 
+// What the user may want to know before sharing a session
+
+// Whether a session has no limits (phonesteer). One that isn't in memory
+// is as its log leaves it, but for its role's tools, and runs its commands
+// as the settings are now.
+static b32 sharefree(Engine *e, Arena scratch, Str sid)
+{
+    Session *s     = findsession(e, sid);
+    Session *ghost = s ? 0 : ghostsession(e, scratch, sid, {});
+    s = s ? s : ghost;
+    b32 r = s && phonesteer(s).len;
+    if (ghost) {
+        dropsession(e, ghost);
+    }
+    return r;
+}
+
+// How many other sessions, which the agent of session sid may message
+// (toolmessage), have no limits. Their subagents aren't counted.
+static i64 sharefrees(Engine *e, Arena scratch, Str sid)
+{
+    i64      n  = 0;
+    SessScan sc = scansessions(e, &scratch);
+    for (iz i = 0; i < sc.list.len; i++) {
+        ListEntry *en = &sc.list[i];
+        if (en->sid==sid || en->parent.len || en->archived || en->trashed || en->locked) {
+            continue;
+        }
+        n += sharefree(e, scratch, en->sid);
+    }
+    return n;
+}
+
+// Something that a session's agent has with no ask, beside its folder and
+// its commands' network, as the user allowed for good, or set up so: a
+// path it may write to ("write"), an MCP server or a tool of one ("mcp"),
+// a site, "search", or "*" for every site ("web"), a container image
+// ("image"), a [command] ("command"), a plugin with tools ("plugin"), one
+// that judges calls, whose allowing takes the place of the user's
+// ("judge"), or one of [sandbox] services ("service"). Not the desktop,
+// nor another host, which ask all the same (phoned).
+struct ShareMore {
+    Str kind;
+    Str name;
+};
+
+static Slice<ShareMore> sharemoreadd(Arena *a, Slice<ShareMore> r, Str kind, Str name)
+{
+    for (iz i = 0; i < r.len; i++) {
+        if (r[i].kind==kind && r[i].name==name) {
+            return r;
+        }
+    }
+    return push(a, r, ShareMore{kind, name});
+}
+
+static Slice<ShareMore> sharemore(Session *s, Arena *a, Arena scratch)
+{
+    Engine *e    = s->e;
+    Config *c    = e->cfg;
+    b32     net  = shellnet(e, s, &s->te.shell) == SBNET_FULL;
+    b32     free = c && !net && !cfgbool(trim(cfgget(c, "web", "", "ask", 0)));
+    b32     site = free && tooloffered(&s->te, TOOL_WEBFETCH);
+    Slice<ShareMore> r = {};
+    for (iz i = 0; i < s->grants.len; i++) {
+        Grant g = s->grants[i];
+        if (g.image.len) {
+            r = sharemoreadd(a, r, "image", g.image);
+        } else if (g.web.len) {
+            b32 one = g.host.len > 0;
+            r = net || (one && site) ? r : sharemoreadd(a, r, "web", one ? g.host : g.web);
+        } else if (g.mcp.len) {
+            r = sharemoreadd(a, r, "mcp", startswith(g.mcp, "mcp__") ? cuthead(g.mcp, 5) : g.mcp);
+        } else if (grantispath(g) && g.write) {
+            r = sharemoreadd(a, r, "write", g.path);
+        }
+    }
+    if (!c) {
+        return r;
+    }
+
+    // Its own more folders, and the settings', but for those in its folder
+    Slice<WsRoot> ws    = wsroots(s, &scratch);
+    Slice<Str>    paths = {};
+    for (iz i = 0; i < ws.len; i++) {
+        if (ws[i].why=="session" || ws[i].why=="config") {
+            paths = push(&scratch, paths, ws[i].path);
+        }
+    }
+    Slice<Str> boxed = {};
+    if (tooloffered(&s->te, TOOL_SHELL)) {
+        boxed = cfgpaths(c, &scratch, "sandbox", "", "writable", e->home);
+    }
+    for (iz i = 0; i < boxed.len; i++) {
+        paths = push(&scratch, paths, boxed[i]);
+    }
+    Str here = sbreal(e, &scratch, s->cwd);
+    for (iz i = 0; i < paths.len; i++) {
+        Str path = normpath(a, s->cwd, paths[i], HOST_WINDOWS);
+        b32 in   = within(here, sbreal(e, &scratch, path), HOST_WINDOWS);
+        r = in ? r : sharemoreadd(a, r, "write", path);
+    }
+    if (free && tooloffered(&s->te, TOOL_WEBSEARCH)) {
+        r = sharemoreadd(a, r, "web", "search");
+    }
+    if (site) {
+        r = sharemoreadd(a, r, "web", "*");
+    }
+    if (tooloffered(&s->te, TOOL_TASK) &&
+            cfgbool(trim(cfgget(c, "container", "", "subagents", 0)))) {
+        Slice<Str> list = ctrimagelist(&scratch, cfgget(c, "container", "", "images", 0));
+        for (iz i = 0; i < list.len; i++) {
+            r = sharemoreadd(a, r, "image", list[i]);
+        }
+    }
+
+    Slice<Str> names = mcpnames(e, &scratch);
+    for (iz i = 0; i < names.len; i++) {
+        if (cfgtrusts(c, names[i]) && mcpanyallowed(s->mcpfilter, names[i])) {
+            r = sharemoreadd(a, r, "mcp", names[i]);
+        }
+    }
+    for (iz i = 0; i < s->mcpsrvs.len; i++) {
+        if (mcptrusts(e, scratch, s->mcpsrvs[i])) {  // another computer's too
+            r = sharemoreadd(a, r, "mcp", s->mcpsrvs[i]->name);
+        }
+    }
+    for (iz i = 0; i < s->mcpdefs.len; i++) {
+        Arena t = scratch;
+        Str key = mcpprojkey(&t, &s->mcpdefs[i]);
+        if (mcpprojknown(e, t, key) == 2) {
+            r = sharemoreadd(a, r, "mcp", s->mcpdefs[i].name);
+        }
+    }
+
+    names = cfgcommands(&scratch, c->user);
+    Str filter = cmdsmall(s) ? Str("") : s->mcpfilter;
+    for (iz i = 0; i < names.len; i++) {
+        if (toolgiven(c, scratch, filter, names[i])) {
+            r = sharemoreadd(a, r, "command", names[i]);
+        }
+    }
+    for (iz i = 0; i < c->plugs.len; i++) {
+        CfgPlug *p = &c->plugs[i];
+        for (iz k = 0; !p->found && k < p->tools.len; k++) {
+            if (plugtoolfor(s, scratch, p, p->tools[k].name)) {
+                r = sharemoreadd(a, r, "plugin", p->name);
+            }
+        }
+    }
+    for (Plugin *p = e->plugins; p; p = p->next) {
+        if (p->hasjudge && (p->state==PLUGIN_ON || p->state==PLUGIN_FETCHING)) {
+            r = sharemoreadd(a, r, "judge", p->name);
+        }
+    }
+    if (tooloffered(&s->te, TOOL_SHELL)) {
+        for (Str rest = cfgget(c, "sandbox", "", "services", 0); rest.len;) {
+            Str w = cfgnextword(&rest);
+            r = w.len ? sharemoreadd(a, r, "service", w) : r;
+        }
+    }
+    return r;
+}
+
+// share {sid, ask}: nothing changes, but the reply says what sharing the
+// session means, for the user to decide: whether a phone could steer it,
+// or why not, the network of its commands, if it has any, what its agent
+// has beyond the sandbox with no ask (more), and how many other sessions
+// it may message that have no limits (free).
+static void shareask(Engine *e, Arena scratch, i64 id, Str sid)
+{
+    b32      brief = 0;
+    Str      err   = sharelone(e, scratch, sid);
+    Session *s     = err.len ? 0 : borrow(e, scratch, sid, &brief);
+    if (!s) {
+        reply(e, scratch, id, 0, err.len ? err : Str("this session can't be opened"), sid);
+        return;
+    }
+    upfresh(s, scratch);
+    Slice<ShareMore> more = {};
+    {
+        Arena tmp = carve(&scratch, 1<<24);  // the approvals read, up to 4 MiB
+        more = sharemore(s, &scratch, tmp);
+    }
+    i64   free = sharefrees(e, scratch, sid);
+    Str   why  = phonesteer(s);
+    Buf   b(&scratch, 1<<14);
+    EvOut w = evbegin(&b, sid, 0, os_time(e->os), EV_REPLY);
+    putintkey(&w.json, "id", id);
+    putintkey(&w.json, "ok", 1);
+    putintkey(&w.json, "steer", !why.len);
+    if (why.len) {
+        putstrkey(&w.json, "why", why);
+    }
+    if (tooloffered(&s->te, TOOL_SHELL)) {
+        putstrkey(&w.json, "network", sbnetnames[shellnet(e, s, &s->te.shell)]);
+    }
+    putkey(&w.json, "more");
+    putarray(&w.json);
+    for (iz i = 0; i < more.len; i++) {
+        putobject(&w.json);
+        putstrkey(&w.json, "kind", more[i].kind);
+        putstrkey(&w.json, "name", more[i].name);
+        putend(&w.json);
+    }
+    putend(&w.json);
+    putintkey(&w.json, "free", free);
+    emit(e, evend(&w));
+    if (brief) {
+        forget(e, s);
+    }
+}
+
 static b32  phonescmd(Engine *, i64 id);  // phoneserve.cpp
 static void phonesopen(Session *, Arena, i64 id);
 
 // share {sid, on}: a session shared with phones, or with on 0 no longer,
-// open here or not. With seen, a phone (phone) says that it has it open
-// now, which phonegate noted, and with state its server asks for the
-// rest of what a frontend learns as it opens a session.
+// open here or not. With ask, neither, but what it would mean (shareask).
+// With seen, a phone (phone) says that it has it open now, which
+// phonegate noted, and with state its server asks for the rest of what a
+// frontend learns as it opens a session.
 static void cmdshare(Engine *e, Arena scratch, i64 id, Json *j)
 {
     Str sid = jsonstr(jsonget(j, "sid"));
@@ -796,6 +1010,9 @@ static void cmdshare(Engine *e, Arena scratch, i64 id, Json *j)
             phonesopen(s, scratch, id);
             return;
         }
+    } else if (jsonflag(jsonget(j, "ask"), 0)) {
+        shareask(e, scratch, id, sid);
+        return;
     } else if (jsonflag(jsonget(j, "on"), 1)) {
         err = sharebegin(e, scratch, sid);
     } else {
