@@ -28,6 +28,7 @@ And what the libraries under the edge once got wrong over TLS:
 - one that says no length ends as the server closes, but not as it just
   hangs up, nor does one that is shorter than it says;
 - a head without a body, for a HEAD or with a 204, is reported once;
+- a request goes out once, even if the server hangs up on it;
 - a server that falls silent is waited for as long as the read timeout
   says, and a cancel ends the wait wherever it lands, while connecting
   too, and on the right connection where a host has two addresses.
@@ -309,6 +310,32 @@ def serve(key, chain, listener=None):
     return srv
 
 
+def hasty(key, chain):
+    """A server that hangs up after the handshake, but reads on, and the
+    list of its connections. Its listener is to be closed after."""
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(chain, key)
+    listener = socket.create_server(("127.0.0.1", 0))
+    conns = []
+
+    def serve(sock):
+        with contextlib.suppress(OSError), ctx.wrap_socket(sock, server_side=True) as s:
+            conns.append(s)
+            s.settimeout(10)
+            socket.socket.shutdown(s, socket.SHUT_WR)
+            while socket.socket.recv(s, 1 << 16):
+                pass
+
+    def run():
+        with contextlib.suppress(OSError):
+            while True:
+                threading.Thread(target=serve, args=(listener.accept()[0],),
+                                 daemon=True).start()
+
+    threading.Thread(target=run, daemon=True).start()
+    return listener, conns
+
+
 def stuck():
     """An address where a connection is neither made nor refused, and what
     to close after: macOS drops what comes for a loopback address that it
@@ -491,6 +518,13 @@ def local(t, dir):
         t.expect("a response to a HEAD", t.edge("head", aurl, root), True, ["200"])
         t.expect("a response without a body", t.edge("get", aurl + "none", root), True,
                  ["204"])
+        listener, conns = hasty(key, chain)
+        hurl = f"https://127.0.0.1:{listener.getsockname()[1]}/"
+        out = t.edge("post", str(2 << 20), hurl, root)
+        t.expect("a request that the server hangs up on",
+                 f"{out}, over {len(conns)} connection(s)", False,
+                 ["hung up", "over 1 connection"])
+        listener.close()
         silent(t, root, aurl, key, chain)
         wurl = f"https://localhost:{wsrv.server_address[1]}/"
         t.expect("handshake, another name", t.edge("get", wurl, root), False,

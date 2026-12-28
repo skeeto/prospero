@@ -5,6 +5,11 @@
 // httpedge_run and may cancel it from any other thread. Built without
 // exceptions (CPPHTTPLIB_NO_EXCEPTIONS), and never retries.
 //
+// The client would, though: over TLS it sends a request again, over a new
+// connection, if the server has hung up by the time it is out, though the
+// server may have read it all, and acted on it. So once a connection has
+// shaken hands, any other is stopped as it begins.
+//
 // Cancellation must return promptly. It latches a flag and calls the
 // client's stop(), which is for other threads to call: it shuts down the
 // connection, and what is still connecting or shaking hands, to
@@ -81,6 +86,8 @@ struct Edge {
     int              dupfd     = -1;       // its socket, once a body goes out
 
     // The request's thread only
+    bool        met   = false;      // a connection has shaken hands,
+    bool        again = false;      // and the client began another
     std::string untrusted;          // why the server's certificate was
                                     // refused, if it was
     bool        trusted   = false;  // the system took it (macOS),
@@ -113,6 +120,10 @@ static void edgembedtls(httplib::Client *cli, Edge *e)
             e->untrusted = why.empty() ? "it does not verify" : why.substr(0, eol);
         }
         return v.preverify_ok;
+    });
+    cli->set_session_verifier([e](httplib::tls::session_t) {
+        e->met = true;
+        return httplib::SSLVerifierResponse::NoDecisionMade;  // as without
     });
 }
 
@@ -272,6 +283,7 @@ static void edgeverify(httplib::Client *cli, Edge *e)
         bool ok = e->trusted && !(httplib::tls::get_verify_result(t) & ~e->overruled);
         e->trusted   = false;  // for this handshake alone
         e->overruled = 0;
+        e->met       = true;
         return ok ? httplib::SSLVerifierResponse::CertificateAccepted
                   : httplib::SSLVerifierResponse::CertificateRejected;
     });
@@ -350,7 +362,8 @@ extern "C" int httpedge_run(void *p, HttpEdgeReq *r)
     cli.set_keep_alive(false);
     cli.set_follow_location(false);
     cli.set_socket_options([e, &cli](int) {
-        if (edgecancelled(e)) {
+        e->again |= e->met;
+        if (e->again || edgecancelled(e)) {
             cli.stop();
         }
     });
@@ -457,6 +470,10 @@ extern "C" int httpedge_run(void *p, HttpEdgeReq *r)
     if (!e->untrusted.empty()) {
         edgeerr(r, "the server's certificate is not trusted: " + e->untrusted);
         return EDGE_TRUST;
+    }
+    if (e->again) {
+        edgeerr(r, "the server hung up without a response");
+        return EDGE_IO;
     }
     std::string msg = httplib::to_string(err);
     if (err == httplib::Error::SSLServerVerification ||
