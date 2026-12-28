@@ -891,8 +891,9 @@ static CfgKey cfgschema[] = {
      "(finished, failed or out of budget); none for neither"},
     {"ui", "keep_awake", CFG_BOOL, "false", {}, {}, "ui",
      "Whether the system is kept from sleeping for want of input while a "
-     "session open in the window works; not while it waits for your answer "
-     "or is paused. The display still turns off as it would"},
+     "session open in the window works; not while it waits for your answer or "
+     "is paused. The display still turns off as it would. While a session is "
+     "shared with mobile devices, it is kept from that either way"},
 
     // [theme NAME]: theme.cpp maps each color to the palette (themekeys),
     // and theme_test checks that the two lists agree
@@ -1500,6 +1501,8 @@ static Str cfgkindlabel(Arena *a, Str kind, b32 plural)
         return "Interface";
     } else if (kind == "mcp") {
         return plural ? Str("MCP servers") : Str("MCP server");
+    } else if (kind == "mobile") {
+        return "Mobile";
     } else if (kind == "sessions") {
         return "Sessions";  // already plural
     }

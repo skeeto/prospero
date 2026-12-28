@@ -30,6 +30,7 @@ by quitting are gone, with no engine process left behind.
   uv run tests/gui.py --prospero build/prospero --mode builtin [--shots DIR]
   uv run tests/gui.py --prospero build/prospero --mode debug [--shots DIR]
   uv run tests/gui.py --prospero build/prospero --mode chat [--shots DIR]
+  uv run tests/gui.py --prospero build/prospero --mode phones [--shots DIR]
   uv run tests/gui.py --prospero build/prospero --mode containers [--image IMAGE]
       (a real Docker or Podman, running, with IMAGE, a Linux one, already
       pulled; a Linux engine for it in the engines directory)
@@ -110,6 +111,11 @@ second session's waits in line behind it, and one cancelled while it
 streams ends so. Then a thin host r, added as Settings would, runs a
 session's turn on it, relayed by this computer.
 
+The phones mode shares sessions with a phone, played here (PhonePart)
+with the code that the window shows, which it logs for that: from the
+address asked for first to the phone's prompt that comes in with the
+window gone, in the background, and its end of the sharing.
+
 On Linux without a display it makes a desktop of its own
 (tests/headless.py: Xvfb at --screen, openbox or --wm, and a session
 bus), as many at once as tests/slots.py has slots. Otherwise it first
@@ -125,8 +131,10 @@ import base64
 import fnmatch
 import difflib
 import hashlib
+import io
 import json
 import os
+import queue
 import random
 import re
 import select
@@ -139,10 +147,12 @@ import tempfile
 import threading
 import time
 import urllib.parse
+import zipfile
 import zlib
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import fake_phone  # noqa: E402
 import fake_provider  # noqa: E402
 import headless  # noqa: E402
 import slots  # noqa: E402
@@ -768,8 +778,138 @@ def standinhome(home):
     os.environ["HOME"] = home
 
 
+class PhonePart(threading.Thread):
+    """The phones of --mode phones, each with somebody who holds it. A line
+    of the window's log says what is to be done now (OP_SAY): "pair NAME",
+    with the code that the window logged last; then, with the phone that
+    was paired first, "open", "prompt TEXT", until that is answered, "ask
+    TEXT", until its agent asks, "deny", until that turn ends, and
+    "unshare". "kid TEXT" has the agent leave a subagent at work, which
+    asks, and "go" has that ask again. "askkid TEXT" prompts it, until it
+    asks, and "denykid" denies that. "save" has the configuration change."""
+
+    def __init__(self, port, host, ini):
+        super().__init__(daemon=True)
+        self.port, self.via = port, host.args.host
+        self.host, self.ini = host, ini
+        self.lines = queue.Queue()
+        self.code = self.sid = self.kid = self.phone = self.stream = None
+        self.did, self.problems = [], []
+        self.start()
+
+    def hear(self, line):
+        self.lines.put(line.strip())
+
+    def run(self):
+        while (line := self.lines.get()) is not None:
+            code = re.fullmatch(r"prospero: phone: https://phone\.example/#(\S+)", line)
+            told = re.fullmatch(r"prospero: drive: say: (\w+) ?(.*)", line)
+            if code:
+                self.code = code[1]
+            elif told and not self.problems:  # what follows would only fail too
+                try:
+                    getattr(self, "do_" + told[1])(told[2])
+                    self.did.append(told[1])
+                except Exception as e:  # noqa: BLE001: each is the checklist's failure
+                    self.problems.append(f"the phone, told to {told[1]}: {type(e).__name__}: {e}")
+
+    def do_pair(self, name):
+        r = fake_phone.Phone(self.port, self.code, via=self.via).post("/pair", {"name": name})
+        if r["status"] != 200 or r["name"] != name:
+            raise RuntimeError(f"{r}")
+        self.phone = self.phone or fake_phone.Phone(self.port, r["key"], name, via=self.via)
+
+    def do_open(self, _):
+        st = self.phone.stream()
+        self.sid = st.wait(lambda x: "sessions" in x)["sessions"][0]["sid"]
+        st.close()
+        self.stream = self.phone.stream(self.sid)
+        self.stream.shared()
+
+    def do(self, what, ev=None, **kw):
+        """A command, until one more record of a kind comes of it."""
+        n = len(self.stream.all(ev, self.sid)) if ev else 0
+        r = self.phone.do(what, self.sid, **kw)
+        if r["status"] != 200:
+            raise RuntimeError(f"{r}")
+        if ev:
+            self.stream.wait(lambda x: len(self.stream.all(ev, self.sid)) > n)
+
+    def do_prompt(self, text):
+        self.do("prompt", "turn.end", text=text)
+
+    def do_ask(self, text):
+        self.do("prompt", "ask", text=text)
+
+    def do_deny(self, _):
+        req = self.stream.all("ask", self.sid)[-1]["req"]
+        self.do("answer", "turn.end", req=req, decision="deny")
+
+    def asking(self):
+        """The subagent that asks, once one does."""
+        def asks(x):
+            return [y["sid"] for y in x.get("sessions", ())
+                    if y.get("parent") == self.sid and y["state"] == "ask"]
+        st = self.phone.stream()
+        kid = asks(st.wait(asks))[0]
+        st.close()
+        return kid
+
+    def do_kid(self, text):
+        self.do("prompt", text=text)
+        self.kid = self.asking()
+        self.do("background", "turn.end")
+
+    def do_go(self, _):
+        fake_provider.STATE.told.set()
+        self.asking()
+
+    def do_askkid(self, text):
+        r = self.phone.do("prompt", self.kid, text=text)
+        if r["status"] != 200:
+            raise RuntimeError(f"{r}")
+        self.asking()
+
+    def do_denykid(self, _):
+        st = self.phone.stream(self.kid)
+        st.shared()
+        req = st.all("ask", self.kid)[-1]["req"]
+        r = self.phone.do("answer", self.kid, req=req, decision="deny")
+        if r["status"] != 200:
+            raise RuntimeError(f"{r}")
+        st.wait(lambda x: x.get("ev") == "answer" and x["req"] == req)
+        st.close()
+
+    def do_save(self, _):
+        """The configuration changes, which the engine looks for once a
+        second at most, as commands come, and then says anew what is so
+        of what is shared."""
+        n = len(self.stream.all("share", self.sid))
+        self.host.write(self.ini, self.host.read(self.ini) + "# Saved again\n")
+        time.sleep(1.2)
+        self.phone.do("call.stop", self.sid, call="none")
+        self.stream.wait(lambda x: len(self.stream.all("share", self.sid)) > n)
+
+    def do_unshare(self, _):
+        self.do("unshare")
+        self.stream.ends("unshared")
+
+    def finish(self):
+        """What went wrong, once the window is gone."""
+        self.lines.put(None)
+        self.join(60)
+        want = ["pair", "open", "prompt", "pair", "ask", "deny", "prompt", "ask", "deny",
+                "kid", "denykid", "go", "denykid", "ask", "save", "deny",
+                "askkid", "prompt", "denykid", "unshare"]
+        if not self.problems and self.did != want:
+            self.problems.append(f"the phones did {self.did}, not {want}")
+        return self.problems
+
+
 class Local:
     """The GUI here, its directories in a temporary one."""
+
+    hear = None  # told each line of its log, if set
 
     def __init__(self, args):
         self.args = args
@@ -838,6 +978,8 @@ class Local:
                 lines.append(line)
                 sys.stdout.write(tag + line)
                 sys.stdout.flush()
+                if self.hear:
+                    self.hear(line)
                 if "drive: mark: " in line:
                     pid = guipid(self.prospero, self.path("state"))
                     if pid:
@@ -908,6 +1050,8 @@ class Remote:
     scheduled task, since DXGI refuses session 0 (OpenSSH). The provider
     stays here, reached through a reverse tunnel."""
 
+    hear = None  # as Local's
+
     def __init__(self, args, port):
         import scenarios
         self.args = args
@@ -963,6 +1107,8 @@ class Remote:
             lines = text.splitlines(keepends=True)
             for line in lines[seen:]:
                 sys.stdout.write(tag + line)
+                if self.hear:
+                    self.hear(line)
                 if "drive: mark: " in line:
                     pid = self.guipid()
                     mark = (pid, self.cputime(pid), time.monotonic()) if pid else None
@@ -2300,6 +2446,7 @@ MODES = {
     "plugins":    dict(timeout=600,  default=True,  whole=False),
     "debug":      dict(timeout=600,  default=True,  whole=False),
     "chat":       dict(timeout=600,  default=True,  whole=False),
+    "phones":     dict(timeout=600,  default=True,  whole=False),
 }
 
 
@@ -2581,6 +2728,18 @@ def main():
     elif args.mode == "changes":
         gitrepo(work)
         before = config(curl, model)
+    elif args.mode == "phones":
+        # No address yet: the window asks for it. A page to hand out, or
+        # it would say that this build has none. A second for phones is
+        # shorter, so that a code runs out in 18
+        phoneport = fake_phone.freeport(args.host)
+        before = config(curl, model, 60, f"\n[mobile]\nport = {phoneport}\n")
+        page = io.BytesIO()
+        with zipfile.ZipFile(page, "w") as z:
+            z.writestr("page/index.html", "<!doctype html><title>A page</title>\n")
+        host.write(host.path("page.zip"), page.getvalue())
+        phones = PhonePart(phoneport, host, ini)
+        host.hear = phones.hear
     elif args.mode == "plugins":
         # Seven plugins (tests/plugins): asker asks about every call, bad
         # imports what Prospero doesn't provide (an older WASI's fd_write),
@@ -2930,6 +3089,9 @@ setting.mode = trap
             env = {"PROSPERO_BUILTIN_MODEL": args.builtin}
         if args.mode in ("sessions", "thin"):
             env = dict(env or {}, PROSPERO_TEST_SANDBOX="none")  # see its config
+        if args.mode == "phones":
+            env = {"PROSPERO_TEST_PHONE_PAGE": host.path("page.zip"),
+                   "PROSPERO_TEST_PHONE_SEC_MS": "150"}
         if args.mode == "a11y":
             # The accessibility log, which the "logged" checks read, is
             # kept only in a developer build (Debug) or with a trace: a
@@ -2978,6 +3140,8 @@ setting.mode = trap
     out = "".join(lines)
     if args.mode in ("hosttask", "thin") or (args.mode == "builtin" and far):
         problems += far.close(args.keep)
+    if args.mode == "phones":
+        problems += phones.finish()
     if ctrwatch:
         problems += ctrwatch.close(state)
     if args.mode == "remote":
@@ -3022,7 +3186,7 @@ setting.mode = trap
             print(f"copilot: signed in by the device flow, polled {len(cp) - 1} times")
     if args.mode in ("drive", "e2e", "settings", "enginestop", "sessions", "plan",
                      "firstrun", "mcp", "hosttask", "changes", "thin", "containers",
-                     "terminal", "a11y", "builtin", "plugins", "debug", "chat"):
+                     "terminal", "a11y", "builtin", "plugins", "debug", "chat", "phones"):
         summary = [l for l in lines if "drive:" in l and " checks, " in l]
         if not summary:
             problems.append("no checklist summary")

@@ -301,10 +301,57 @@ static void testhostreleased(Test *t)
     expect(t, "released after it", hosttook(&a, h, c, s), "released!,queue,");
 }
 
+// Whether a client tells of what a shared session asks, as the window is
+// told with the share record: k works for m, which works for r. A client
+// has sessions open, with "!" those that it attends.
+static void testhosttells(Test *t)
+{
+    static struct {
+        Str name;
+        Str clients[2];
+        i64 want;
+    } const cases[] = {
+        {"hosttells: nobody has it",           {},                 0},
+        {"hosttells: open",                    {"k!"},             1},
+        {"hosttells: with the top open",       {"r! k"},           1},
+        {"hosttells: with the one between",    {"m! k"},           1},
+        {"hosttells: the top without it",      {"r!"},             0},
+        {"hosttells: not attended",            {"r k"},            0},
+        {"hosttells: one the top, one it",     {"r!", "k"},        0},
+        {"hosttells: the second one has both", {"r!", "r! m k"},   1},
+    };
+    for (iz i = 0; i < countof(cases); i++) {
+        Arena a       = t->perm;
+        Arena scratch = carve(&a, 1<<20);
+        Host *h       = alloc<Host>(&a);
+        h->os       = newos(&a, 1<<16);
+        h->perm     = carve(&a, 1<<14);
+        h->statedir = "/state";
+        h->shares   = newmailbox(&a, 1<<12, 0, 0);
+        hostsess(h, "k")->parent = "m";
+        hostsess(h, "m")->parent = "r";
+        for (iz k = 0; k < countof(cases[i].clients); k++) {
+            HostClient *c = alloc<HostClient>(&a);
+            c->perm    = carve(&a, 1<<12);
+            c->link    = newlink(&a, 1, 1<<14, 4);
+            c->next    = h->clients;
+            h->clients = c;
+            for (Cut w = cut(cases[i].clients[k], ' '); w.head.len; w = cut(w.tail, ' ')) {
+                hostsub(c, Str{w.head.data, 1}, 0, w.head.len>1);
+            }
+        }
+        hostrecord(h, scratch, R"({"sid":"k","ts":1,"ev":"share","on":1,"top":"r"})");
+        Mail   m   = mailtake(h->shares);
+        Record got = mailnext(&m);
+        expect(t, cases[i].name, istr(&a, got.ok ? got.id : -1), istr(&a, cases[i].want));
+    }
+}
+
 static void test_host(Test *t)
 {
     testhostopens(t);
     testhostreleased(t);
+    testhosttells(t);
     static struct {
         Str name;
         Str parent;

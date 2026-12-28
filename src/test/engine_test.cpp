@@ -1078,7 +1078,7 @@ static void testphonerefuse(Test *t)
         shareset(e, s->sid, now-times[i].ago);
         Str why  = phonerefuse(e, &a, CMD_CANCEL, any, &was);
         i64 used = shareof(e, s->sid)->used;
-        expect(t, concat(&a, "a phone, ", times[i].what), why, times[i].want ? Str{} : no);
+        expect(t, concat(&a, "a mobile device, ", times[i].what), why, times[i].want ? Str{} : no);
         expect(t, concat(&a, "a phone's use, ", times[i].what), istr(&a, now-used),
                istr(&a, times[i].want && times[i].ago!=60*1000 ? 0 : times[i].ago));
     }

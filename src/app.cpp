@@ -216,6 +216,7 @@ enum : u32 {
     TASK_WSLCHANGED,    // they may have changed (os_guiwslwatch)
     TASK_MCPBACK,       // a sign-in's browser came back: its target (os_loopback)
     TASK_TOAST,         // the background host's session stopped by itself (hosttoasts)
+    TASK_SHARE,         // a share record of its engine's (hostrecord)
     TASK_CTR,           // a container job's end (id its CJOB_*): NAME, a line, then
                         // + and its result, or ! and why it failed
     TASK_CTRNOTE,       // its progress: NAME, a line, then the note
@@ -669,6 +670,13 @@ struct QForm {
 // A session the GUI knows: listed by the engine, or opened here.
 struct TermTab;
 
+// Whose it is to tell of an ask that a share record brings (sharednews)
+enum : i32 {
+    SHARE_HEAR,  // nobody's: another record like it says
+    SHARE_TELL,  // this window's, unless a view here shows it
+    SHARE_TOLD,  // another client's, or a view's here: it does
+};
+
 struct GuiSession {
     GuiSession  *next;
     GuiHost     *host;      // where it runs
@@ -745,6 +753,11 @@ struct GuiSession {
     i64          asideid;   // its latest archive, group or trash command:
                             // unanswered, a list keeps the three as set here
     b32          gone;      // deleted: shown nowhere
+    i64          shared;    // epoch ms its sharing with phones ends, by the list
+                            // and the share records since, else 0 (sharedto)
+    u64          waits;     // while shared, the ask that waits in it, by the
+    u64          waittold;  // main host's share records, or 0, and the last
+                            // that a window told of (sharednews)
     b32          picked;    // in the sidebar's selection (pickable)
     Slice<SkillItem> skills;  // what /name invokes, as its engine lists them
     i64          skillsid;  // that list's skills in flight, 0 if none
@@ -1190,6 +1203,83 @@ struct GuiPlugins {
     DocView      *doc;
     Arena         mem;
     byte         *base;
+};
+
+// A phone paired with this computer, as the engine lists it (phones)
+struct GuiPhone {
+    Str id;
+    Str name;
+    i64 paired;  // epoch ms, as the next two
+    i64 seen;    // when it was last here, or 0
+    i64 taken;   // when another program had the port, which may know its key
+    b32 on;      // it is connected
+};
+
+// The steps of the dialog that pairs a phone and shares a session: each
+// is what is missing (phonestep)
+enum : i32 {
+    PHONESTEP_CLOSED,
+    PHONESTEP_WAIT,   // for the engine, or it can't be done
+    PHONESTEP_URL,    // the address at which phones get here
+    PHONESTEP_PAIR,   // a phone
+    PHONESTEP_SHARE,  // the user's word
+    PHONESTEP_DONE,   // nothing: a phone was paired
+};
+
+// What the main host's engine says of phones, and that dialog
+// (phoneui.cpp)
+struct GuiPhones {
+    i64             id;        // the phones command in flight, else 0
+    b32             stale;     // to be asked again after it
+    i64             answered;  // the last one that has its answer,
+    b32             got;       //   if one has, and of that:
+    Str             fail;      //   why there was none
+    Str             url;       //   [mobile] url, empty while phones have none
+    i64             port;
+    b32             listens;
+    b32             page;      //   the page that phones open is built in
+    Str             why;       //   what is wrong
+    i64             pairing;   //   until when a code is good, else 0
+    Slice<GuiPhone> list;
+    Arena           mem[3];    // phonesmem's
+    byte           *base[3];
+
+    // The dialog
+    b32             want;      // to be opened
+    b32             up;        // and is open
+    i32             step;      // PHONESTEP_*, as last drawn
+    f32             height;    // the dialog's, and whether to center it
+    b32             center;    //   again, as that changed
+    GuiSession     *s;         // to share this one, else only to pair a phone
+    b32             another;   // one more phone is to be paired
+    Str             err;       // why the last step failed
+    i64             askid;     // share {ask} in flight, why it failed, and
+    Str             askerr;    //   what it said:
+    b32             asked;
+    b32             steer;     //   a phone may steer it,
+    Str             nowhy;     //   or why not
+    Str             network;   //   its commands', if it has any
+    Str             more;      //   what its agent has beyond the sandbox
+    i64             free;      //   other sessions that have no limits
+    i64             urlid;     // the setting in flight
+    char            field[FIELD_MAX];
+    b32             bad;       // what is in it was no address, at an Enter
+    i64             pairid;    // phone.pair in flight
+    i64             codeid;    // the last command sent before its reply
+    Str             code;      // the address with the code
+    i64             until;     // epoch ms: it is good until then
+    QrCode          qr;
+    i64             copyat;    // when the address was copied, sched µs
+    Str             came;      // the phone that was paired with it
+    i64             shareid;   // share {on} in flight
+    b32             shared;    // and it went well
+
+    i32             pageat;    // the frame that last had the Settings page
+
+    // Unpairing one, once confirmed
+    b32             openunpair;
+    Str             unpair;
+    Str             unpairname;
 };
 
 // Debugging plugins (debugui.cpp), as an engine's debug state has it: a
@@ -2356,11 +2446,12 @@ struct AttBox {
 };
 
 // The dialog that names something: a session's title, a new group for
-// it, or a group's new name.
+// it, a group's new name, or a phone's.
 enum : i32 {
     NAME_RENAME,
     NAME_NEWGROUP,
     NAME_GROUP,
+    NAME_PHONE,
 };
 
 // Item rectangles by name, for the checklist: menu items by label,
@@ -2567,7 +2658,8 @@ struct Gui {
     i32                nameask;    // NAME_*
     GuiSession        *namesess;
     Slice<GuiSession *> nameroots; // or, for a new group, these (the picks)
-    Str                namegroup;  // NAME_GROUP: the group renamed
+    Str                namegroup;  // NAME_GROUP: the group renamed, or
+                                   // NAME_PHONE: the phone, by its id
     b32                opennamer;  // open it next frame
     Slice<GuiSession *> delroots;  // to delete once confirmed, with their subagents
     i32                delcount;   // sessions in all
@@ -2648,6 +2740,7 @@ struct Gui {
     GuiPlugins         plugs;      // the Plugins pane's, and whether
     b32                plugsshown; //   it drew, or a plugin's Settings
     b32                plugspage;  //   page did
+    GuiPhones          phones;     // Settings > Mobile, and sharing
     DebugPane          dbg;        // the Debug pane's, and whether it
     b32                dbgshown;   //   drew this frame
     i32                helppage;   // the Help window's topic (HELP_*)
@@ -2889,9 +2982,9 @@ struct Gui {
     // Desktop notifications ([ui] notify, toastpass)
     u32                notify;     // NOTIFY_*
     b32                nomentions; // [ui] mentions = false: '@' is plain text
-    // Holding the system awake while a session works ([ui] keep_awake,
-    // awakepass): the setting, whether it is held, and the latest reason
-    // the platform could not, said in the log
+    // Holding the system awake while a session works ([ui] keep_awake),
+    // or is shared with phones (awakepass): the setting, whether it is
+    // held, and the latest reason the platform could not, said in the log
     b32                keepawake;
     b32                awake;
     Str                awakewhy;
@@ -7048,6 +7141,7 @@ static void onsessions(Gui *g, GuiHost *h, Json *j)
         s->lastact = act>s->lastact ? act : s->lastact;
         seenbase(g, s);
         s->jobs   = jsonint(jsonget(e, "jobs"), 0);
+        s->shared = jsonint(jsonget(e, "shared"), 0);
         s->locked = jsonint(jsonget(e, "locked"), 0) != 0;
         s->state  = livestate(state);
         s->listed = 1;
@@ -8667,6 +8761,15 @@ static Str  cfgfile(Gui *, Arena *);
 static void setpane(Gui *, i32, b32);
 static void paneraise(Gui *, i32);
 
+static void guiphones(Gui *);  // phoneui.cpp
+static b32  onphonecmd(Gui *, Arena, i64, Request, Json *, b32, Str);
+static void phonesrecord(Gui *, Json *);
+static void phonesaved(Gui *, i64, b32, Str);
+static i32  sharedcount(Gui *);
+static void shareover(Gui *, GuiSession *);
+static i32  sharing(Gui *);
+static void phonesagain(Gui *);
+static void phonecodedrop(Gui *);
 static void guiofferask(Gui *);
 static void onoffer(Gui *, Arena, Json *, b32);
 static void guidebugask(Gui *, GuiHost *);
@@ -8685,6 +8788,7 @@ static void ontermenv(Gui *, Arena, Json *, b32);
 static void termopened(Gui *, GuiSession *, i64, Json *, b32, Str);
 static b32  termapply(Gui *, GuiHost *, Arena, EvRec *);
 static void toastunseen(Gui *, GuiSession *, EvRec *);
+static void sharednews(Gui *, GuiHost *, EvRec *, i32);
 static void termcloseall(Gui *);
 static void drawfiles(Gui *);
 static void drawdebug(Gui *);
@@ -8822,6 +8926,16 @@ static void onreply(Gui *g, GuiHost *h, Arena scratch, EvRec *r, Str line)
     case CMD_DEBUG:
         guidebugreply(g, h, scratch, id, j, ok, err, line.len);
         return;
+
+    case CMD_PHONES:
+    case CMD_PHONEPAIR:
+    case CMD_PHONERENAME:
+    case CMD_PHONEREVOKE:
+    case CMD_SHARE:
+        if (onphonecmd(g, scratch, id, q, j, ok, err)) {
+            return;
+        }
+        break;
 
     case CMD_GRANTS:
         if (q.s && g->perms.id==id) {
@@ -9226,6 +9340,7 @@ static void onreply(Gui *g, GuiHost *h, Arena scratch, EvRec *r, Str line)
         if (g->cfgset == id) {
             g->cfgset = 0;
         }
+        phonesaved(g, id, ok, err);
         b32 del = g->cfgdelid == id;
         if (del) {
             g->cfgdelid = 0;
@@ -9289,6 +9404,7 @@ static void enginestopped(Gui *g)
     for (GuiSession *s = g->sessions; s; s = s->next) {
         if (s->host->kind == GH_ENGINE) {
             s->state = LIVE_CLOSED;
+            s->waits = 0;
             if (s->view) {
                 viewstopped(s->view);
             }
@@ -10865,6 +10981,7 @@ static b32 guiapply(Gui *g, GuiHost *h, Arena a, EvRec *r, Str line)
         }
         if (h == g->main) {
             blhello(g);
+            guiphones(g);
         }
         return 1;
     case EV_SESSIONS:
@@ -10905,6 +11022,20 @@ static b32 guiapply(Gui *g, GuiHost *h, Arena a, EvRec *r, Str line)
     case EV_DEBUG:
         guidebugask(g, h);
         return 1;
+    case EV_PHONES:
+        if (h == g->main) {
+            phonesrecord(g, r->root);
+        }
+        return 1;
+    case EV_SHARE: {
+        // Also of one not in memory there, which has no view to tell. Of
+        // what is to be told, a host here knows more (TASK_SHARE)
+        sharednews(g, h, r, h->kind==GH_ENGINE ? SHARE_TELL : SHARE_HEAR);
+        GuiSession *s = findsess(g, h, r->sid);
+        if (!s || !s->view) {
+            return 1;
+        }
+    } break;
     case EV_REMOTE:
         onremote(g, h, a, r);
         return 1;
@@ -11270,6 +11401,9 @@ static void reissue(Gui *g)
         case CMD_APPROVE:
         case CMD_PLUGINS:
         case CMD_DEBUG:
+        case CMD_PHONES:
+        case CMD_PHONEPAIR:
+        case CMD_SHARE:
             // Each holds an id that its reply clears, until which no
             // other is asked for
             lostreply(g, e, q);
@@ -11278,8 +11412,9 @@ static void reissue(Gui *g)
     }
     // The list again in any case, with sessions begun in what was lost,
     // so that their subagents' records make views (guirecord); and what
-    // is debugged, whose record may have been lost
+    // is debugged, and the phones, whose record may have been lost
     guilist(g, e);
+    guiphones(g);
     guidebugask(g, e);
 }
 
@@ -12227,6 +12362,9 @@ static void onremote(Gui *g, GuiHost *h, Arena a, EvRec *r)
         if (h==g->main && !h->listgot) {
             hostlist(g, h);
         }
+        if (h == g->main) {
+            phonesagain(g);
+        }
         if (h->updating == UPD_RESTART) {
             h->updating = UPD_DONE;
             h->updmsg   = clone(&g->perm, concat(&a, "Updated: the engine there is ", h->version));
@@ -12574,6 +12712,7 @@ static void ctrforget(Gui *, Arena, GuiCtr *, GuiSession *);
 static void guitrash(Gui *g, Arena scratch, GuiSession *s, b32 on)
 {
     if (on) {
+        shareover(g, s);
         for (GuiSession *k = g->sessions; k; k = k->next) {
             if (k->host==s->host && sessroot(g, k)==s) {
                 sessclose(g, k);
@@ -13248,6 +13387,7 @@ static void updatestatus(Gui *g, GuiHost *h, b32 idle)
 static void fieldput(char *, Str);
 
 static void toastbg(Gui *, Arena, Str);
+static void sharedbg(Gui *, Str);
 
 // What another thread finished: a save or open dialog answered, a
 // deployment's progress and outcome, a launch that handed off to this
@@ -13337,6 +13477,10 @@ static void ontask(Gui *g, Record r)
     case TASK_TOAST:
         toastbg(g, g->frame, r.data);
         return;
+    case TASK_SHARE: {
+        EvRec rec = evparse(&g->frame, r.data);
+        sharednews(g, g->main, &rec, r.id ? SHARE_TOLD : SHARE_TELL);
+    } return;
     case TASK_OPENFILE:
         if (r.id == g->fask.p.id) {
             g->fask.opening = 0;
@@ -14227,14 +14371,22 @@ static b32 toastlooking(Gui *g, GuiSession *root)
 
 // The asks waiting for the user in root's tree, not history nor as good
 // as denied, at epoch ms now: how many, and the latest one's session
-// and ask, if wanted.
+// and ask, if wanted. Where no view follows a session, or all stand still
+// (g->bg), one waits only while it is shared with phones: any will do
+// then, and its ask isn't known.
 static i32 toastasks(Gui *g, GuiSession *root, i64 now, GuiSession **who, ViewTool **ask)
 {
     i32 n      = 0;
     i64 latest = 0;
     for (GuiSession *s = g->sessions; s; s = s->next) {
-        View *v = s->view;
-        if (!v || !v->asks || s->readonly || s->gone || sessroot(g, s)!=root) {
+        View *v = g->bg ? 0 : s->view;
+        if (v ? !v->asks || s->readonly : !s->waits) {
+            continue;
+        } else if (s->gone || sessroot(g, s)!=root) {
+            continue;
+        } else if (!v) {
+            n++;
+            if (who && !latest) *who = s;
             continue;
         }
         i32 left = v->asks;
@@ -14358,8 +14510,8 @@ static b32 kidsowe(Gui *g, GuiSession *root)
 static void toastend(Gui *g, Arena a, GuiSession *s, Str why, i64 seq, Str text)
 {
     s->endmark = seq>s->endmark ? seq : s->endmark;
-    if (toastlooking(g, s)) {
-        return;
+    if (toastlooking(g, s) || toastasks(g, s, os_time(g->os), 0, 0)) {
+        return;  // an ask of a subagent's is told of, and still waits
     }
     Str ti = s->view ? toasttitle(&a, s->view, s->title)
                      : s->title.len ? s->title : Str("Prospero");
@@ -14489,7 +14641,7 @@ static b32 sessworking(Gui *g, GuiSession *s)
 static void gui_awakefail(Gui *g, Str why)
 {
     if (why != g->awakewhy) {
-        Str head = "keep_awake: ";
+        Str head = "keeping the system awake: ";
         Str line = concat(&g->perm, head, why);
         g->awakewhy = cuthead(line, head.len);
         guilog(g, line);
@@ -14509,16 +14661,18 @@ static void awakeset(Gui *g, b32 on)
 }
 
 // After the mail, and after a frame applies records held back for it:
-// the system held awake while a session works, if [ui] keep_awake,
-// else let go. In the background, never: its views stand still. The
-// shown session's latest state may be among those held back, as a
-// pause begun, which a minimized window draws no frame to apply.
+// the system held awake while a session is shared with phones, which
+// can't wake it, or works, if [ui] keep_awake, else let go. In the
+// background only the first, which its host tells of (TASK_SHARE), as the
+// views stand still there. The shown session's latest state may be among
+// those held back, as a pause begun, which a minimized window draws no
+// frame to apply.
 static void awakepass(Gui *g)
 {
     if (g->keepawake && !g->bg && g->sched.minimized && g->pending.len) {
         flushdeltas(g);
     }
-    b32 want = 0;
+    b32 want = !g->enginegone && sharedcount(g);
     for (GuiSession *s = g->sessions; g->keepawake && !g->bg && s && !want; s = s->next) {
         want = sessworking(g, s);
     }
@@ -14638,6 +14792,51 @@ static void toastbg(Gui *g, Arena scratch, Str msg)
     toastend(g, scratch, s, why.head, parseint(seq.head).val, text);
 }
 
+// What an engine says of a session shared with phones, or no more, open
+// anywhere or not (a share record): for its row, and for what quitting
+// would end (sharedcount). And, where it is this window's to tell (how),
+// of an ask that waits there with no view to show it: a toast, as a phone
+// may not be allowed to answer it, nor be looked at.
+static void sharednews(Gui *g, GuiHost *h, EvRec *r, i32 how)
+{
+    b32   on  = jsonint(jsonget(r->root, "on"), 0) != 0;
+    Json *ask = on ? jsonget(r->root, "ask") : 0;
+    Str   req = h==g->main ? jsonstr(jsonget(ask, "req")) : Str{};
+    GuiSession *s = findsess(g, h, r->sid);
+    if (!s && req.len) {
+        // Begun since the last list, which will bring the rest of it
+        s = addsess(g, h, r->sid);
+        s->parent = clone(&g->perm, jsonstr(jsonget(r->root, "top")));
+    } else if (!s) {
+        return;
+    }
+    s->shared = on ? jsonint(jsonget(r->root, "until"), 0) : 0;
+    s->waits  = req.len ? hash(req)|1 : 0;
+    if (on && jsonget(r->root, "steer")->type != JSON_MISSING) {
+        // That engine has it in memory, and answers for it: whatever had
+        // it before, as listed then, or as it was opened, let go
+        s->locked   = 0;
+        s->released = s->readonly;
+    }
+    if (how == SHARE_HEAR) {
+        return;
+    }
+    b32 news = how==SHARE_TELL && s->waits && s->waits!=s->waittold;
+    s->waittold = s->waits;
+    GuiSession *root = sessroot(g, s);
+    if (!news || (s->view && !g->bg) || !(g->notify & NOTIFY_ALLOW) || toastlooking(g, root)) {
+        return;
+    }
+    Arena a  = g->frame;
+    i32   n  = toastasks(g, root, os_time(g->os), 0, 0);
+    Str   ti = root->view ? toasttitle(&a, root->view, root->title) :
+               root->title.len ? root->title : Str("Prospero");
+    Str   bo = toastwaitbody(&a, n, jsonint(jsonget(ask, "allow"), 0) != 0,
+                             jsonstr(jsonget(ask, "why")));
+    toastshow(g, a, root, TOAST_ASK, ti, bo);
+    root->toastsel = s;
+}
+
 // [ui] notify, as read or set
 static void setnotify(Gui *g, Arena scratch, u32 notify)
 {
@@ -14654,9 +14853,14 @@ static void shed(Gui *g)
     }
     saveini(g, 0);
     flushdeltas(g);
-    toastclear(g);  // its asks are denied now, unattended
-    awakeset(g, 0);  // no mail here to say when to let go: the host's now
     g->bg     = 1;
+    for (GuiSession *s = g->sessions; s; s = s->next) {
+        // Its asks are denied now, unattended, unless phones have it too
+        if (s->toastkind!=TOAST_ASK || !toastasks(g, s, os_time(g->os), 0, 0)) {
+            toastgone(g, s);
+        }
+    }
+    awakepass(g);  // no work's mail here to say when to let go: the host's now
     g->shedat = g->total.frames;
     schedminimize(&g->sched, 1);  // no frames, whatever is owed or busy
     // The tray first, for the window's going to hide the Dock's icon
@@ -14688,6 +14892,8 @@ static b32 gobackground(Gui *g)
         hc.idle     = g->hostidle ? g->hostidle : hostticks(g->config, "idle_exit");
         hc.firstid  = g->nextid + (1<<20);
         hc.held     = -1;
+        hc.shares    = g->tasks;
+        hc.sharetype = TASK_SHARE;
         if (g->notify & NOTIFY_DONE) {
             hc.toasts     = g->tasks;
             hc.toasttype  = TASK_TOAST;
@@ -14808,6 +15014,7 @@ static void shednow(Gui *g)
     i32 req = g->shedreq;
     g->shedreq = 0;
     draftsendall(g);
+    phonecodedrop(g);  // no dialog shows it from here on
     if (req == 2) {
         gobackground(g);
     } else if (req==1 && g->host) {
@@ -14948,6 +15155,7 @@ static void browseprune(Gui *, Arena);
 
 #include "ime.cpp"
 #include "ui.cpp"
+#include "phoneui.cpp" // after ui.cpp: its helpers of menus and dialogs
 #include "term.cpp"
 #include "files.cpp"
 #include "navgui.cpp"  // after files.cpp and term.cpp: FileTab, TermTab
@@ -15727,7 +15935,8 @@ static void gui_close(Gui *g, Arena scratch)
         shedlater(g, 0);
         return;
     }
-    if (!g->quitting && !running(g) && !jobbing(g) && !elsewhere(g) && !termbusy(g)) {
+    if (!g->quitting && !running(g) && !jobbing(g) && !elsewhere(g) && !termbusy(g) &&
+            !sharing(g)) {
         startquit(g, scratch);
         return;
     }
@@ -17401,6 +17610,7 @@ enum : i32 {
                   // instead, if given); not nested
     OP_DELSHOWN,  // delete the session shown, its view still open, as no
                   // dialog here does (they close views first)
+    OP_SAY,       // log text, for what plays along: gui.py's phone
 };
 // OP_TEXTCWD with text types the --cwd directory and text after it, on
 // Windows with backslashes, as a Windows user types a path.
@@ -18104,6 +18314,7 @@ enum : i32 {
     CHK_CLOSELISTED,  // closing asked for the session the checklist made,
                       // at work though not open here
     CHK_LOOSEVIEWS,   // dx subagents have a view and their parent none
+    CHK_PHONES,       // text "WHAT|VALUE": what is so of phones (phonesis)
     CHK_COUNT,
 };
 
@@ -18500,6 +18711,7 @@ static Str chknames[] = {
     "the ask is the plugins'", "the plugin picked shows its log",
     "the chat shows what it should",
     "closing asks for a session not open here", "no subagent opened without its parent",
+    "the phones are as they should be",
 };
 static_assert(countof(chknames) == CHK_COUNT);
 
@@ -18641,6 +18853,7 @@ enum : i32 {
     W_LISTEDBUSY, // the session the checklist made is at work, not open here
     W_SHOWN,      // the item named text drew within its pane's view
                   // (OP_SHOWNAMED)
+    W_PHONES,     // text "WHAT|VALUE": it is so of phones, as CHK_PHONES
 };
 
 static Str waitnames[] = {
@@ -18676,9 +18889,9 @@ static Str waitnames[] = {
     "the debugger", "the source's breakpoint column", "the source's line",
     "the row of a session stopped", "a call's run", "a variable's value",
     "the chat", "a session at work that isn't open",
-    "a named item in view",
+    "a named item in view", "the phones",
 };
-static_assert(countof(waitnames) == W_SHOWN+1);
+static_assert(countof(waitnames) == W_PHONES+1);
 
 enum : i32 {
     KEY_CTRL  = 1,
@@ -27477,6 +27690,219 @@ static DriveOp debugops[] = {
     {OP_CLOSE, 0, 0, 0, 0, ""},
 };
 
+// --phones: sessions shared with a phone, which tests/gui.py plays as an
+// OP_SAY tells it. With nothing set up, the dialog asks for the address,
+// then shows a code, which the window logs for the phone; once that is
+// paired, it has the session, as the bar and the list say, and what it
+// sends comes in here. Settings lists the phones: one is named anew,
+// another paired from there and unpaired. A second session takes the
+// user's word alone, after a code that ran out and one that was taken
+// back, and is shared no more by the bar's menu. What is shared keeps the
+// system awake, in the background too, where the phone still gets here,
+// until it ends the sharing itself. What the agent asks where no view of
+// it shows is told of, there too, once, and stays told of while it waits,
+// as does what a subagent asks that began while the window was gone.
+#define PHONES(text) {OP_WAIT, W_PHONES, 0, 0, 10000, text}
+#define PHONESARE(text) {OP_CHECK, CHK_PHONES, 0, 0, 0, text}
+#define ROWMENU(text) \
+    {OP_MOVE, T_SHOWNSESS, 0, 0, 100, ""}, {OP_RDOWN, 0, 0, 0, 60, ""}, \
+    {OP_RUP, 0, 0, 0, 500, ""}, PRESS(T_NAMED, text, 500)
+static DriveOp phonesops[] = {
+    {OP_WAIT, W_ENGINE, 0, 0, 10000, ""},
+    {OP_WAIT, W_CONFIG, 0, 0, 10000, ""},
+    {OP_MARK, 0, 0, 0, 1000, ""},
+    FIRSTRUN(0),
+    {OP_NEWSESSION, 0, 0, 0, 0, ""},
+    {OP_WAIT, W_SESSION, 0, 0, 10000, ""},
+    {OP_CHECK, CHK_SESSION, 0, 0, 0, ""},
+    {OP_PROMPT, 0, 0, 0, 100, "Say hello."},
+    {OP_WAIT, W_SAID, 0, 0, 10000, "Hello!"},
+    PHONES("url|"),
+    PHONESARE("shared|0"),
+    {OP_CHECK, CHK_AWAKE, 0, 0, 0, ""},
+    ROWMENU("Share with mobile"),
+    PHONES("step|url"),
+    {OP_SHOT, 0, 0, 0, 300, "phones-address"},
+    // Not an address of the kind it has to be
+    {OP_TEXT, 0, 0, 0, 200, "http://phone.example"},
+    STROKE(GKEY_ENTER, 500),
+    PHONESARE("step|url"),
+    CMDKEY(GKEY_A, 100),
+    {OP_TEXT, 0, 0, 0, 200, "https://phone.example"},
+    STROKE(GKEY_ENTER, 300),
+    PHONES("step|pair"),
+    PHONES("code|good"),
+    {OP_WAIT, W_CFGVAL, 0, 0, 5000, "mobile  url=https://phone.example"},
+    PHONESARE("shared|0"),
+    {OP_SHOT, 0, 0, 0, 300, "phones-code"},
+    {OP_SAY, 0, 0, 0, 0, "pair Pixel 8"},
+    PHONES("step|done"),
+    PHONES("shared|1"),
+    PHONESARE("code|none"),
+    {OP_SHOT, 0, 0, 0, 300, "phones-paired"},
+    PRESS(T_NAMED, "phone done", 400),
+    PHONESARE("step|closed"),
+    PHONES("phones|Pixel 8"),
+    {OP_CHECK, CHK_AWAKE, 1, 0, 0, ""},
+    // It opens the session, and prompts it
+    {OP_SAY, 0, 0, 0, 0, "open"},
+    PHONES("on|Pixel 8"),
+    {OP_SAY, 0, 0, 0, 0, "prompt Say hello, from the phone."},
+    {OP_WAIT, W_TURNS, 2, 0, 10000, ""},
+    {OP_CHECK, CHK_LASTUSER, 0, 0, 0, "Say hello, from the phone."},
+    // The bar's icon: a tooltip, and a menu that leads to the phones' page
+    {OP_MOVE, T_NAMED, 0, 0, 1000, "shared"},
+    {OP_CHECK, CHK_TOOLTIP, 0, 0, 0, ""},
+    {OP_SHOT, 0, 0, 0, 300, "phones-shared"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_SHOT, 0, 0, 0, 300, "phones-menu"},
+    PRESS(T_NAMED, "Mobile...", 800),
+    {OP_CHECK, CHK_PAGE, 0, 0, 0, "mobile"},
+    {OP_WAIT, W_NAMED, 0, 0, 5000, "phone Pixel 8"},
+    {OP_SHOT, 0, 0, 0, 300, "phones-page"},
+    PRESS(T_NAMED, "rename Pixel 8", 500),
+    {OP_TEXT, 0, 0, 0, 200, "Old phone"},
+    STROKE(GKEY_ENTER, 300),
+    PHONES("phones|Old phone"),
+    PRESS(T_NAMED, "pair phone", 500),
+    PHONES("code|good"),
+    {OP_SHOT, 0, 0, 0, 300, "phones-another"},
+    {OP_SAY, 0, 0, 0, 0, "pair iPad"},
+    PHONES("step|done"),
+    {OP_SHOT, 0, 0, 0, 300, "phones-anotherpaired"},
+    STROKE(GKEY_ENTER, 400),
+    PHONESARE("step|closed"),
+    PHONES("phones|Old phone and iPad"),
+    PRESS(T_NAMED, "unpair iPad", 500),
+    {OP_SHOT, 0, 0, 0, 300, "phones-unpair"},
+    PRESS(T_NAMED, "unpair ok", 300),
+    PHONES("phones|Old phone"),
+    // A second session
+    {OP_NEWSESSION, 0, 0, 0, 0, ""},
+    {OP_WAIT, W_SESSION, 0, 0, 10000, ""},
+    {OP_PROMPT, 0, 0, 0, 100, "Say hello again."},
+    {OP_WAIT, W_SAID, 0, 0, 10000, "Hello!"},
+    ROWMENU("Share with mobile"),
+    PHONES("step|share"),
+    PHONES("asked|1"),
+    {OP_SHOT, 0, 0, 0, 300, "phones-share"},
+    PRESS(T_NAMED, "phone another", 300),
+    PHONES("code|good"),
+    {OP_WAIT, W_PHONES, 0, 0, 40000, "code|over"},
+    {OP_SHOT, 0, 0, 0, 300, "phones-over"},
+    PRESS(T_NAMED, "phone again", 300),
+    PHONES("code|good"),
+    PRESS(T_NAMED, "phone back", 300),
+    PHONESARE("step|share"),
+    PHONES("pairing|0"),
+    PHONESARE("shared|0"),
+    PRESS(T_NAMED, "phone share", 300),
+    PHONES("shared|1"),
+    PHONES("step|closed"),
+    PHONESARE("count|2"),
+    PRESS(T_NAMED, "shared", 500),
+    PRESS(T_NAMED, "Stop sharing", 300),
+    PHONES("shared|0"),
+    PHONESARE("count|1"),
+    {OP_CHECK, CHK_AWAKE, 1, 0, 0, ""},
+    // The first one goes on for the phone as it is closed here. What its
+    // agent asks then, which only the user may allow, here, shows in the
+    // list, and in a toast, whose click opens the session
+    {OP_CLOSEMAIN, 0, 0, 0, 500, ""},
+    PHONESARE("count|1"),
+    PHONESARE("asking|0"),
+    {OP_TOASTMARK, 0, 0, 0, 0, ""},
+    {OP_SAY, 0, 0, 0, 0, "ask Write outside the workspace, and wait for nobody."},
+    {OP_WAIT, W_TOAST, 0, 0, 10000, ""},
+    {OP_CHECK, CHK_TOAST, 0, 0, 0, "Say hello.\nIts agent asks for what a mobile device can't "
+                                   "allow: "},
+    PHONES("asking|1"),
+    PHONESARE("told|1"),
+    {OP_SHOT, 0, 0, 0, 300, "phones-asks"},
+    {OP_TOASTCLICK, 0, 0, 0, 500, ""},
+    {OP_WAIT, W_OPENED, 0, 0, 10000, ""},
+    {OP_WAIT, W_ASK, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_TITLE, 0, 0, 0, "Say hello."},
+    PHONES("told|0"),
+    {OP_SAY, 0, 0, 0, 0, "deny"},
+    {OP_WAIT, W_IDLE, 0, 0, 10000, ""},
+    // Closing asks, for the one that is still shared
+    {OP_CLOSE, 0, 0, 0, 1000, ""},
+    {OP_CHECK, CHK_CLOSEMODAL, 0, 0, 0, ""},
+    {OP_SHOT, 0, 0, 0, 300, "phones-close"},
+    {OP_MOVE, T_CLOSEBG, 0, 0, 200, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_WAIT, W_SHED, 0, 0, 10000, ""},
+    {OP_CHECK, CHK_AWAKE, 1, 0, 0, ""},
+    {OP_TOASTMARK, 0, 0, 0, 0, ""},
+    {OP_SAY, 0, 0, 0, 0, "prompt Say hello, with the window gone."},
+    {OP_WAIT, W_TOAST, 0, 0, 10000, ""},
+    {OP_CHECK, CHK_TOAST, 0, 0, 0, "Say hello.\nHello!"},
+    {OP_TOASTMARK, 0, 0, 0, 0, ""},
+    {OP_SAY, 0, 0, 0, 0, "ask Write outside the workspace, and wait for nobody."},
+    {OP_WAIT, W_TOAST, 0, 0, 10000, ""},
+    {OP_CHECK, CHK_TOAST, 0, 0, 0, "Say hello.\nIts agent asks for what a mobile device can't "
+                                   "allow: "},
+    PHONESARE("told|1"),
+    {OP_SAY, 0, 0, 0, 0, "deny"},
+    PHONES("told|0"),
+    // So does a subagent. As it works on, the window comes back, which
+    // has no view of it: what it asks then is told of all the same
+    {OP_TOASTMARK, 0, 0, 0, 0, ""},
+    {OP_SAY, 0, 0, 0, 0, "kid Leave a subagent at work."},
+    PHONES("told|1"),
+    {OP_CHECK, CHK_TOAST, 0, 0, 0, "Say hello.\nIts agent asks for what a mobile device can't "
+                                   "allow: "},
+    {OP_SAY, 0, 0, 0, 0, "denykid"},
+    PHONES("told|0"),
+    {OP_TRAY, 0, TRAY_OPEN, 0, 1000, ""},
+    {OP_WAIT, W_REOPENED, 0, 0, 15000, ""},
+    {OP_FOCUS, 0, 2, 0, 0, ""},
+    {OP_TOASTMARK, 0, 0, 0, 0, ""},
+    {OP_SAY, 0, 0, 0, 0, "go"},
+    PHONES("told|1"),
+    {OP_CHECK, CHK_TOAST, 0, 0, 0, "Say hello.\nIts agent asks for what a mobile device can't "
+                                   "allow: "},
+    {OP_SAY, 0, 0, 0, 0, "denykid"},
+    PHONES("told|0"),
+    // Its session, open in the window, asks, which its view tells of. It
+    // isn't told of again as the window goes, nor by what comes later
+    {OP_SAY, 0, 0, 0, 0, "ask Write outside the workspace, and wait for nobody."},
+    PHONES("told|1"),
+    {OP_CHECK, CHK_TOAST, 0, 0, 0, "Allow write "},
+    {OP_TOASTMARK, 0, 0, 0, 0, ""},
+    {OP_CLOSE, 0, 0, 0, 0, ""},
+    {OP_WAIT, W_SHED, 0, 0, 10000, ""},
+    {OP_SAY, 0, 0, 0, 4000, "save"},
+    {OP_CHECK, CHK_NOTOAST, 0, 0, 0, ""},
+    PHONESARE("told|1"),
+    {OP_SAY, 0, 0, 0, 0, "deny"},
+    PHONES("told|0"),
+    // The end of its turn doesn't take the place of what the subagent,
+    // which the phone prompted, waits for
+    {OP_SAY, 0, 0, 0, 0, "askkid Write outside the workspace, and wait for nobody."},
+    PHONES("told|1"),
+    {OP_TOASTMARK, 0, 0, 0, 0, ""},
+    {OP_SAY, 0, 0, 0, 3000, "prompt Say hello, as the subagent asks."},
+    {OP_CHECK, CHK_NOTOAST, 0, 0, 0, ""},
+    PHONESARE("told|1"),
+    {OP_SAY, 0, 0, 0, 0, "denykid"},
+    PHONES("told|0"),
+    {OP_SAY, 0, 0, 0, 0, "unshare"},
+    PHONES("count|0"),
+    {OP_CHECK, CHK_AWAKE, 0, 0, 0, ""},
+    {OP_TRAY, 0, TRAY_OPEN, 0, 1000, ""},
+    {OP_WAIT, W_REOPENED, 0, 0, 15000, ""},
+    PHONES("phones|Old phone"),
+    PHONESARE("count|0"),
+    {OP_SUMMARY, 0, 0, 0, 0, ""},
+    {OP_TRAY, 0, TRAY_QUIT, 0, 0, ""},
+    {OP_WAIT, W_FOREVER, 0, 0, 20000, ""},
+    {OP_QUIT, 0, 0, 0, 0, ""},
+};
+
 // --chat: a session in a role that chats ([role miranda], tests/gui.py):
 // her message is written unseen, dots in its place, then shows whole
 // under her name; one before a call shows while the call runs, which
@@ -32136,6 +32562,45 @@ static b32 drivechartcheck(Gui *g, i32 chk)
     return ok;
 }
 
+// Whether phones are as text says, "WHAT|VALUE" (CHK_PHONES): the
+// dialog's step, and its code; what the engine says of them; whether the
+// session shown is shared, and how many are; and how many that aren't
+// open here are listed as asking, and are told of by a toast, open or not.
+static b32 phonesis(Gui *g, Arena a, Str text)
+{
+    static Str const steps[] = {"closed", "wait", "url", "pair", "share", "done"};
+    GuiPhones *p    = &g->phones;
+    Cut        want = cut(text, '|');
+    Str        got  = "?";
+    Buf        n(&a, 32);
+    if (want.head == "step") {
+        got = steps[p->step];
+    } else if (want.head == "code") {
+        got = !p->code.len ? Str("none") : phonecodeover(g) ? Str("over") : Str("good");
+    } else if (want.head == "url") {
+        got = p->got ? p->url : got;
+    } else if (want.head=="phones" || want.head=="on") {
+        got = p->got ? phonenames(p, &a, want.head=="on") : got;
+    } else if (want.head == "asked") {
+        print(&n, (i64)p->asked);
+    } else if (want.head == "pairing") {
+        print(&n, p->id ? -1 : p->pairing);
+    } else if (want.head == "shared") {
+        print(&n, (i64)(g->sess && sharedto(g, g->sess)));
+    } else if (want.head == "count") {
+        print(&n, (i64)sharedcount(g));
+    } else if (want.head=="asking" || want.head=="told") {
+        i64 k = 0;
+        for (GuiSession *s = g->sessions; s; s = s->next) {
+            k += want.head=="told" ? s->toastkind==TOAST_ASK
+                                   : !s->view && s->listed && s->state==LIVE_ASK;
+        }
+        print(&n, k);
+    }
+    got = n.len ? finish(&n) : got;
+    return got == want.tail;
+}
+
 // Whether the transcript shows want, "ROWS|NAME" (CHK_CHAT): each row
 // that shows, by a letter, then a dot for a chat's dots, as drawn.
 static b32 chatrows(Gui *g, Arena a, View *v, Str want, b32 log)
@@ -32500,6 +32965,8 @@ static b32 drivewaitdone(Gui *g)
         return chatrows(g, g->frame, v, g->ops[g->drivepc-1].text, 0);
     case W_LISTEDBUSY:
         return g->drivemain && listedbusy(g->drivemain);
+    case W_PHONES:
+        return phonesis(g, g->frame, g->ops[g->drivepc-1].text);
     case W_ASK: {
         ViewMsg *m = lastmsg(g, VIEW_ASK);
         return m && m->tool->answer==VASK_PENDING;
@@ -34364,6 +34831,8 @@ static b32 drivecheck(Gui *g, i32 chk)
         return m && m->tool->answer==VASK_PENDING && m->tool->kind==want.head &&
                (!want.ok || find(m->tool->detail, want.tail)>=0);
     }
+    case CHK_PHONES:
+        return phonesis(g, g->frame, g->ops[g->drivepc-1].text);
     case CHK_PLUGSEL: {
         GuiPlugins *p = &g->plugs;
         return p->shownname==g->ops[g->drivepc-1].text && p->doc;
@@ -36867,6 +37336,10 @@ static void drivestep(Gui *g)
             guiselect(g, g->drivemain);
         }
         break;
+    case OP_SAY: {
+        Arena a = g->frame;
+        guilog(g, concat(&a, "drive: say: ", op->text));
+    } break;
     case OP_DELSHOWN:
         if (g->sess) {
             guidelete(g, g->frame, g->sess);
@@ -37868,7 +38341,7 @@ static i32 gui_main(Os *os, Arena mem, Str *args, i32 nargs)
     b32 launch = 0, first = 0, mcp = 0, hosttask = 0, changes = 0, thin = 0;
     b32 terminal = 0, a11y = 0;
     b32 containers = 0, builtin = 0, memsoak = 0, plugins = 0, debug = 0;
-    b32 chat = 0;
+    b32 chat = 0, phones = 0;
     i64 history = 0;
     Str opendir = {};  // prospero DIR, as given
     i32 bench   = 0;
@@ -37927,6 +38400,8 @@ static i32 gui_main(Os *os, Arena mem, Str *args, i32 nargs)
             debug = probe = 1;
         } else if (a == "--chat") {
             chat = probe = 1;
+        } else if (a == "--phones") {
+            phones = probe = 1;
         } else if (a == "--terminal") {
             terminal = probe = 1;
         } else if (a == "--a11y") {
@@ -38021,7 +38496,7 @@ static i32 gui_main(Os *os, Arena mem, Str *args, i32 nargs)
     if (drive || idle || streamtest || e2e || settings || enginestop ||
             background || attach || remote || compose || sidebar || plan || launch ||
             first || mcp || hosttask || changes || plugins || thin || containers || terminal || a11y ||
-            builtin || memsoak || debug || chat) {
+            builtin || memsoak || debug || chat || phones) {
         g->drive = 1;
         if (memsoak) {
             g->ops  = memsoakops;
@@ -38071,6 +38546,9 @@ static i32 gui_main(Os *os, Arena mem, Str *args, i32 nargs)
         } else if (chat) {
             g->ops  = chatops;
             g->nops = countof(chatops);
+        } else if (phones) {
+            g->ops  = phonesops;
+            g->nops = countof(phonesops);
         } else if (compose) {
             g->ops  = compose==1 ? composeops : compose2ops;
             g->nops = compose==1 ? countof(composeops) : countof(compose2ops);

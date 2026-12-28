@@ -6330,17 +6330,38 @@ static Str askheadline(Arena *a, ViewTool *t)
     return oneline(a, finish(&b));
 }
 
+static Str toastasksbody(Arena *a, i32 pending)
+{
+    Buf b(a, 64);
+    print(&b, (i64)pending);
+    print(&b, " requests wait for your answer");
+    return finish(&b);
+}
+
+// A notification's text for asks that wait where no view shows them, in
+// a session shared with phones: how many, or for one, whether a phone may
+// allow it too, or why not.
+static Str toastwaitbody(Arena *a, i32 pending, b32 allow, Str why)
+{
+    if (pending > 1) {
+        return toastasksbody(a, pending);
+    } else if (allow || !why.len) {
+        return "Its agent asks for something\nWaiting for you, here or on a mobile device";
+    }
+    return concat(a, concat(a, "Its agent asks for what a mobile device can't allow: ",
+                            oneline(a, why)),
+                  "\nWaiting for you");
+}
+
 // A notification's text for the asks waiting in a session's tree: one,
 // t, from the session named who (a subagent's, else empty), at epoch ms
 // now; or how many.
 static Str toastaskbody(Arena *a, ViewTool *t, Str who, i32 pending, i64 now)
 {
-    Buf b(a, 512);
     if (pending > 1) {
-        print(&b, (i64)pending);
-        print(&b, " requests wait for your answer");
-        return finish(&b);
+        return toastasksbody(a, pending);
     }
+    Buf b(a, 512);
     if (who.len) {
         print(&b, who);
         print(&b, ": ");

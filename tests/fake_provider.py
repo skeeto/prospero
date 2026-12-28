@@ -113,6 +113,7 @@ class State:
         self.cp = {"n": 0, "devices": {}, "approved": set(), "tokens": {},
                    "refresh": {}, "log": []}  # GitHub's device flow and Copilot's API
         self.stop = threading.Event()
+        self.told = threading.Event()  # the window's checklist: a subagent asks now
 
     def register(self, model, **listing):
         with self.lock:
@@ -4198,6 +4199,7 @@ GUI_PROMPTS = ("Ask a plugin", "Use a plugin tool", "Show a plugin display", "Ac
                "Plan it with a todo list", "Wake the session",
                "Start background jobs", "Start a subagent that asks",
                "Write outside as a subagent", "Make undoable changes",
+               "Leave a subagent at work", "Ask as a subagent, and once told",
                "Read the big files", "Fail over", "Stream in the background",
                "Stream for the link", "Look at the desktop", "Think slowly",
                "Count to thirty",
@@ -5080,6 +5082,20 @@ def sc_gui(model, n, req):
             res = tool_results(req)[0]
             yield from answer(model, "Child wrote it." if res.startswith("Created")
                               else "Child was refused.")
+    elif "Leave a subagent at work" in prompt:
+        if step == 0:
+            yield from tool(model, n, "task", {"description": "Ask twice",
+                                               "prompt": "Ask as a subagent, and once told."})
+        else:
+            yield from answer(model, "It is at work." if step == 1 else "It is done.")
+    elif "Ask as a subagent, and once told" in prompt:
+        while step == 1 and not STATE.told.is_set() and not STATE.stop.is_set():
+            yield S.sleep(0.05)
+        if step < 2:
+            yield from tool(model, n, "write", {"path": f"../gui-kid{step}.txt",
+                                                "content": "from a subagent\n"})
+        else:
+            yield from answer(model, "Refused twice.")
     elif "Write outside for good" in prompt:
         # Asked once, answered always for ../gui-always (tests/gui.py
         # makes it), so the second write there is not asked about

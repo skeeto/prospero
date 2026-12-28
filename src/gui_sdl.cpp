@@ -4180,9 +4180,13 @@ static b32 os_guishow(Os *os, Arena scratch, Str file)
 }
 #endif
 
-// Holding the system awake while a session works ([ui] keep_awake): on
-// macOS an NSProcessInfo activity, on Linux the desktop portal's Inhibit
-// from a thread of its own (below).
+// Holding the system awake while a session works ([ui] keep_awake), or is
+// shared with phones: on macOS an NSProcessInfo activity, on Linux the
+// desktop portal's Inhibit from a thread of its own (below).
+[[maybe_unused]]
+static char const awakereason[] = "An agent is working, or a session is shared with a mobile "
+                                  "device";
+
 #ifdef __APPLE__
 // NSActivityUserInitiated, which keeps the system from idle sleep
 // (NSActivityIdleSystemSleepDisabled) and leaves the display to its own.
@@ -4194,7 +4198,7 @@ static Str os_guiawake(Os *, b32 on)
     void *info = objcsend<void *>(objc_getClass("NSProcessInfo"), "processInfo");
     if (on) {
         void *t = objcsend<void *>(info, "beginActivityWithOptions:reason:",
-                                   (u64)0x00FFFFFF, nsstring("An agent is working"));
+                                   (u64)0x00FFFFFF, nsstring(awakereason));
         awaketoken = t ? objcsend<void *>(t, "retain") : 0;
     } else if (awaketoken) {
         objcsend<void>(info, "endActivity:", awaketoken);
@@ -4267,7 +4271,7 @@ static b32 awakeportal(void *conn, char *req, iz len)
     char const *window = "";
     u32         flags  = 4;  // suspend
     char const *key    = "reason";
-    char const *why    = "An agent is working";
+    char const *why    = awakereason;
     DbusIter it = {}, dict = {}, entry = {}, var = {};
     dbus->args(m, &it);
     b32 ok = dbus->put(&it, 's', &window) && dbus->put(&it, 'u', &flags) &&
@@ -4301,7 +4305,7 @@ static i32 awakelogind()
     if (m) {
         char const *what = "idle";
         char const *who  = "Prospero";
-        char const *why  = "An agent is working";
+        char const *why  = awakereason;
         char const *mode = "block";
         DbusIter it = {};
         dbus->args(m, &it);

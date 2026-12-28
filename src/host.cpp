@@ -360,6 +360,8 @@ struct Host {
     Mailbox        *toasts;    // which go here, as toasttype (HostConf)
     u32             toasttype;
     i64             toastsince;// epoch ms: records before then are old news
+    Mailbox        *shares;    // and what is shared with phones, here, as
+    u32             sharetype; // sharetype (HostConf)
     HostCmd        *cmds;      // a ring of HOST_CMDS
     i32             cmdhead;
     i32             cmdlen;
@@ -507,6 +509,22 @@ static Str hostparent(Host *h, Arena scratch, Str sid)
         }
     }
     return ss->parent;
+}
+
+// Whether some client tells its user of what a session asks: it has that
+// session open, and attends it or one that it works for.
+static b32 hosttells(Host *h, Arena scratch, Str sid)
+{
+    for (HostClient *c = h->clients; c; c = c->next) {
+        Str at = hosthas(h, c, sid) ? sid : Str{};
+        for (i32 n = 0; at.len && n<=TASK_DEPTH+8; n++) {
+            if (hosthas(h, c, at) == 2) {
+                return 1;
+            }
+            at = hostparent(h, scratch, at);
+        }
+    }
+    return 0;
 }
 
 // Whether at is the session sid, or a subagent under it.
@@ -1546,6 +1564,9 @@ static void hostrecord(Host *h, Arena scratch, Str line)
                 hostput(c, line, hostreserve(c));
             }
         }
+        if (r.ev==EV_SHARE && h->shares) {
+            mailpost(h->shares, h->sharetype, hosttells(h, scratch, r.sid), line, 0);
+        }
         return;
     } else if (r.ev == EV_DEBUG) {
         for (HostClient *c = h->clients; c; c = c->next) {
@@ -2081,6 +2102,9 @@ struct HostConf {
     Mailbox *toasts;   // sessions that stopped by themselves, told here
     u32      toasttype;//   as this: "SID\nWHY\nSEQ\nTEXT" (hosttoasts)
     i64      toastsince;// epoch ms: what came before is old news
+    Mailbox *shares;   // sessions shared with phones, or no more, told here
+    u32      sharetype;//   as this: the share record, its id whether some
+                       //   client tells of what the session asks (hosttells)
 };
 
 static Host *newhost(Os *os, Arena *perm, Arena scratch, HostConf *hc, Str *err)
@@ -2095,6 +2119,8 @@ static Host *newhost(Os *os, Arena *perm, Arena scratch, HostConf *hc, Str *err)
     h->toasts     = hc->toasts;
     h->toasttype  = hc->toasttype;
     h->toastsince = hc->toastsince;
+    h->shares     = hc->shares;
+    h->sharetype  = hc->sharetype;
     h->nextid   = hc->firstid>0 ? hc->firstid : 0;
     h->held     = hc->held>=0 ? hc->held : hostlock(os, perm, scratch, h->statedir);
     if (h->held < 0) {

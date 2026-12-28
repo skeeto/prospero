@@ -140,6 +140,14 @@ static void axlistend(Gui *);
 static void axitemtop(Gui *, f32 h);
 // The Metrics pane's section for them
 static void axmetrics(Gui *, Arena);
+// Phones (phoneui.cpp)
+static i64  sharedto(Gui *, GuiSession *);
+static void shareitem(Gui *, Arena, GuiSession *);
+static void drawshared(Gui *, Arena, GuiSession *, View *);
+static void drawphones(Gui *, Arena);
+static void drawphonedialogs(Gui *);
+static void guiphonechange(Gui *, Str id, Str name);
+static Str  phonetime(Gui *, Arena *, i64);
 
 // The last item clicked, or pressed by other means: the keyboard's Space
 // on it, or an assistive tool (ImGui's activation)
@@ -4650,7 +4658,9 @@ static void drawsessbar(Gui *g)
     char const *tl    = ICON_TOOLS;      // Tool output
     char const *rl    = ICON_LIGHTBULB;  // Reasoning
     char const *ml    = ICON_FOLD;       // Messages only
-    f32         rest  = (gw>0 ? gw + gap : 0) + 6*iconw() + 6*gap;
+    b32         phone = sharedto(g, s) != 0;
+    f32         icons = phone ? 7 : 6;
+    f32         rest  = (gw>0 ? gw + gap : 0) + icons*(iconw() + gap);
     b32         lead  = 0;  // something on the line before the branch
     f32         right = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x - rest;
     if (sessparent(s).len || sessside(s).len) {
@@ -4756,6 +4766,10 @@ static void drawsessbar(Gui *g)
     // Apart from the toggles of what the transcript shows: the
     // Permissions pane, shown and hidden as the branch shows Changes
     ImGui::SameLine(0, 2*gap);
+    if (phone) {
+        drawshared(g, a, s, v);
+        ImGui::SameLine();
+    }
     Str  why  = hostwhy(g, s, "grants");
     b32  open = g->panes[PANE_PERMISSIONS];
     ImGui::BeginDisabled(why.len > 0);
@@ -11219,6 +11233,7 @@ static void sessitems(Gui *g, Arena a, GuiSession *s)
         setpane(g, PANE_PERMISSIONS, 1);
     }
     older |= !hostcap(h, "grants");
+    shareitem(g, a, s);
     sub = ImGui::BeginMenu("Export");
     itemnamed(g, "Export");
     if (sub) {
@@ -11318,7 +11333,11 @@ static void sessitems(Gui *g, Arena a, GuiSession *s)
                 s->view->busy && !s->readonly ? Str("Close it once its turn ends") : Str{};
     if (menutip(g, &a, "Close", close,
                 s->readonly
-                    ? Str("Let it go from memory here")
+                    ? Str("Let it go from memory here") :
+                sharedto(g, s)
+                    ? Str("Show it here no more. Mobile devices still have it, so it goes "
+                          "on, its background jobs too, and what it asks waits, until "
+                          "sharing ends")
                     : Str("Stop its background jobs, deny what it asks from now on, "
                           "and let it go from memory here. Its subagents in the "
                           "background go on"))) {
@@ -11594,12 +11613,14 @@ static void pickitems(Gui *g, Arena a)
         ImGui::Separator();
 
         // Close: those open here, once their turns end
-        Slice<GuiSession *> open  = {};
-        Str                 close = {};
+        Slice<GuiSession *> open   = {};
+        Str                 close  = {};
+        b32                 phones = 0;
         for (iz i = 0; i < roots.len; i++) {
             View *v = roots[i]->view;
             if (v) {
-                open = push(&a, open, roots[i]);
+                open    = push(&a, open, roots[i]);
+                phones |= roots[i]->shared && !roots[i]->readonly;
             }
             if (v && v->busy && !roots[i]->readonly && !close.len) {
                 close = concat(&a, concat(&a, concat(&a, "\xe2\x80\x9c",
@@ -11608,10 +11629,12 @@ static void pickitems(Gui *g, Arena a)
             }
         }
         close = close.len || open.len ? close : Str("None of them is open here");
-        if (menutip(g, &a, "Close", close,
-                    "Stop their background jobs, deny what they ask from now on, "
+        Str means = "Stop their background jobs, deny what they ask from now on, "
                     "and let them go from memory here. Their subagents in the "
-                    "background go on")) {
+                    "background go on";
+        if (menutip(g, &a, "Close", close,
+                    phones ? concat(&a, means, ", and so do those shared with mobile "
+                                               "devices, until that ends") : means)) {
             for (iz i = 0; i < open.len; i++) {
                 sessclose(g, open[i]);
             }
@@ -12558,6 +12581,11 @@ static void drawsessrow(Gui *g, Arena a, SideRow *r, GuiSession *s, b32 *other, 
         if (r->trashed) {
             print(&tip, "\nIn the Trash: restore it to open it");
         }
+        if (i64 until = sharedto(g, s)) {
+            print(&tip, "\nShared with mobile devices, until ");
+            print(&tip, phonetime(g, &a, until));
+            print(&tip, " or a day after one had it open");
+        }
         if (sessremote(s) && !sessup(g, s)) {
             print(&tip, "\nA subagent of a session on another host");
         }
@@ -12642,6 +12670,10 @@ static void drawsessrow(Gui *g, Arena a, SideRow *r, GuiSession *s, b32 *other, 
         pen(&t, finish(&k), 0, g->pal->dim);
     }
     Pen b = {dl, &g->fonts, x, p.y + 2*sc + lineh, p.x + w - boxw, small};
+    if (sharedto(g, s)) {
+        pen(&b, ICON_PHONE, 0, g->pal->active);
+        pen(&b, " ", 0, g->pal->dim);
+    }
     if (sessparent(s).len && v && v->role.len) {
         pen(&b, v->role, 0, g->pal->dim);
         pen(&b, "  ", 0, g->pal->dim);
@@ -13657,7 +13689,8 @@ static void drawsessdialogs(Gui *g)
     Arena a  = g->frame;
     f32   sc = g->scale;
 
-    static char const *titles[] = {"Rename session", "New group", "Rename group"};
+    static char const *titles[] = {"Rename session", "New group", "Rename group",
+                                   "Rename device"};
     if (g->opennamer) {
         g->opennamer = 0;
         ImGui::OpenPopup("##namer");
@@ -13678,7 +13711,8 @@ static void drawsessdialogs(Gui *g)
                                      ImGuiInputTextFlags_EnterReturnsTrue |
                                      ImGuiInputTextFlags_AutoSelectAll);
         itemnamed(g, "name field");
-        axname(g, g->nameask==NAME_RENAME ? Str("Session name") : Str("Group name"));
+        axname(g, g->nameask==NAME_RENAME ? Str("Session name") :
+                  g->nameask==NAME_PHONE  ? Str("Device name") : Str("Group name"));
         fieldmenu(g, a, g->namebuf);
         Str name = trim({(u8 *)g->namebuf, (iz)__builtin_strlen(g->namebuf)});
         ImGui::BeginDisabled(!name.len);
@@ -13692,6 +13726,9 @@ static void drawsessdialogs(Gui *g)
             switch (g->nameask) {
             case NAME_RENAME:
                 if (s && !s->gone) guirename(g, s, name);
+                break;
+            case NAME_PHONE:
+                guiphonechange(g, g->namegroup, name);
                 break;
             case NAME_NEWGROUP:
                 for (iz i = 0; i < g->nameroots.len; i++) {
@@ -13870,6 +13907,7 @@ static void drawsessdialogs(Gui *g)
                 GuiSession *s = g->delroots[i];
                 if (s->gone) continue;
                 // Not held open by this client: its views go first
+                shareover(g, s);
                 for (GuiSession *k = g->sessions; k; k = k->next) {
                     if (k->view && sessroot(g, k)==s) {
                         sessclose(g, k);
@@ -15992,7 +16030,7 @@ static void drawclose(Gui *g)
     if (g->closereq) {
         g->closereq = 0;
         if (!g->quitting && !running(g) && !jobbing(g) && !elsewhere(g) &&
-                !termbusy(g)) {
+                !termbusy(g) && !sharing(g)) {
             startquit(g, g->frame);
         } else if (!g->quitting) {
             g->hosterr = {};
@@ -16017,6 +16055,7 @@ static void drawclose(Gui *g)
         i32 m = elsewhere(g);
         i32 t = termbusy(g);
         i32 e = termedits(g);  // of those, editors'
+        i32 p = sharing(g);
         g->closeterms = t;
         g->closejobs  = j;
         Buf b(&a, 128);
@@ -16038,7 +16077,17 @@ static void drawclose(Gui *g)
                       "an agent waiting for one picks up when it ends.");
             ImGui::TextUnformatted(cstr0(&a, finish(&e)));
         }
-        if (!n && !j && !t) {
+        if (p) {
+            Buf w(&a, 128);
+            print(&w, (i64)p);
+            print(&w, p==1 ? Str(" session is shared with mobile devices, which can't reach "
+                                 "it once Prospero quits.")
+                           : Str(" sessions are shared with mobile devices, which can't reach "
+                                 "them once Prospero quits."));
+            print(&w, " In the background they still can.");
+            ImGui::TextUnformatted(cstr0(&a, finish(&w)));
+        }
+        if (!n && !j && !t && !p) {
             ImGui::TextUnformatted("Nothing is running here any more.");
         }
         if (t > e) {
@@ -16072,7 +16121,7 @@ static void drawclose(Gui *g)
         if (stop) {
             startquit(g, a);
         }
-        if (n + j) {
+        if (n + j + p) {
             ImGui::SameLine();
             ImGui::BeginDisabled(g->whynobg.len != 0);
             b32 bg = ImGui::Button("Keep running in background");
@@ -19295,6 +19344,8 @@ static void drawcfgpage(Gui *g, Arena scratch)
         drawcmdpage(g, a, name);
     } else if (kind=="plugin" && name.len) {
         drawplugpage(g, a, name);
+    } else if (kind == "mobile") {
+        drawphones(g, a);
     } else if (kind=="endpoint" && name.len) {
         drawapprove(g, a, kind, name);
         Str epkind = cfgepkind(g, name);
@@ -22214,6 +22265,7 @@ static void drawdialogs(Gui *g)
     drawmove(g);
     drawclose(g);
     drawsessdialogs(g);
+    drawphonedialogs(g);
     drawlayoutdialogs(g);
 }
 
