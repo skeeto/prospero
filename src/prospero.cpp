@@ -1043,7 +1043,8 @@ static u32     os_guilimits(Os *);
 #include "engine.cpp"
 #include "share.cpp"  // after engine.cpp and sandbox.cpp
 #include "phones.cpp"      // after share.cpp: PHONE_NAMEMAX
-#include "phoneserve.cpp"  // after phones.cpp and httpreq.cpp
+#include "phoneweb.cpp"    // after httpreq.cpp and zip.cpp
+#include "phoneserve.cpp"  // after phones.cpp, httpreq.cpp and phoneweb.cpp
 #include "relay.cpp"
 #include "ariel.h"
 #include "termset.cpp"

@@ -33,6 +33,8 @@
 //                                   the engine's reply: {"ok","err"?}
 //   POST /file    {"sid","name"}    an image of the session's
 //
+// A GET gets a file of the page that asks all this (phoneweb.cpp).
+//
 // What fails has a status that says how, and {"err"}: 401 for a phone
 // that isn't paired, 403 for what isn't shared, or a code that is used
 // up, 503 for now, 504 if the engine doesn't answer. A message may then
@@ -46,13 +48,16 @@
 // A stream's reply goes on until its phone closes it, or it ends. Each
 // line is JSON:
 //
-//   {"hello":{"version","phone","now"}}
+//   {"hello":{"version","phone","now",  page: which one a browser gets
+//             "page"?}}                 now (pageversion)
 //   {"sessions":[...]}                 what is shared, as it changes
-//   {"open":{"sid","lastseq","from"}}  its log goes to lastseq, and what
-//                                      follows are its records from
+//   {"open":{"sid","lastseq","from",   its log goes to lastseq, and what
+//            "bytes"}}                 follows are its records from
 //                                      from+1 on: from is what the phone
-//                                      said it has, or 0 to start over
+//                                      said it has, or 0 to start over.
+//                                      The log has so many bytes in all
 //   {"sid","seq"?,"ts","ev",...}       records, as a frontend gets them
+//   {"now":{"seq"}}                    those were all there are so far
 //   (an empty line)                    all is well, with nothing to say
 //   {"end":WHY,"text"}                 unshared, unpaired, replaced (by
 //                                      a later stream of that phone), off
@@ -73,7 +78,8 @@
 enum : u32 {
     // In the server's mailbox, beside its connections' records
     PHONES_REPLY = 200,  // the engine's reply to the server's command, by id
-    PHONES_STATE,        // a record for the stream of that command alone
+    PHONES_STATE,        // a record for the stream of that command alone, and
+                         // nothing after the last of them
     PHONES_LIVE,         // a watched session's record: id is its sid's hash
     PHONES_LOGGED,       // i64: likewise, its log is whole up to that seq
     PHONES_ENDED,        // the top of a tree no longer shared, by its sid
@@ -409,9 +415,11 @@ struct PhoneConn {
     i64     beat;      // ticks: an empty line is
     u64     listed;    // the list it has, by hash
 
-    // An image, of which off bytes were read
+    // An image, of which off bytes were read, or the page's file, whose
+    // data is there
     Str     path;
     i64     size;
+    PageFile file;
 };
 
 struct PhoneServer {
@@ -435,6 +443,7 @@ struct PhoneServer {
     u64        listhash;
     b32        listok;    // and it holds: the engine keeps it so
     PhoneFiles files;
+    Str        page;      // the zip with its files, or null
     Str        sessions;  // the folder
     PhoneWant  now;
     PhoneNews  say;       // the news to be
@@ -598,12 +607,17 @@ static b32 srvfull(PhoneServer *sv, PhoneConn *p, iz limit)
     return os_connqueued(sv->os, p->c) > limit;
 }
 
+static Str srvlogpath(PhoneServer *sv, PhoneConn *p, Arena *a)
+{
+    return join(a, join(a, sv->sessions, sidstr(&p->sid)), "events.jsonl");
+}
+
 // Write what a stream lacks of its session's log, up to upto, while its
 // phone keeps up. Returns 1 once it has all of it.
 static b32 srvfeed(PhoneServer *sv, PhoneConn *p, Arena scratch)
 {
     Str sid  = sidstr(&p->sid);
-    Str path = join(&scratch, join(&scratch, sv->sessions, sid), "events.jsonl");
+    Str path = srvlogpath(sv, p, &scratch);
     while (p->sent<p->upto && !p->dead) {
         if (srvfull(sv, p, SRV_FULL/2)) {
             sv->slow = 1;
@@ -705,6 +719,10 @@ static void srvhello(PhoneServer *sv, PhoneConn *p, Arena scratch)
     putstrkey(&w, "version", PROSPERO_VERSION);
     putstrkey(&w, "phone", p->phone.name);
     putintkey(&w, "now", os_time(sv->os));
+    Str page = pageversion(sv->page);
+    if (page.len) {
+        putstrkey(&w, "page", page);
+    }
     putend(&w);
     putend(&w);
     putbyte(&b, '\n');
@@ -728,6 +746,8 @@ static void srvopened(PhoneServer *sv, PhoneConn *p, Arena scratch, Json *j, i64
     if (p->step == SRV_WAITS) {
         srvhello(sv, p, scratch);
         p->sent = p->sent<=lastseq ? p->sent : 0;
+        Str     log   = srvlogpath(sv, p, &scratch);
+        i64     bytes = os_stat(sv->os, scratch, log).size;
         Arena   a = scratch;
         Buf     b(&a, 256);
         JsonOut w = {&b};
@@ -737,6 +757,7 @@ static void srvopened(PhoneServer *sv, PhoneConn *p, Arena scratch, Json *j, i64
         putstrkey(&w, "sid", sidstr(&p->sid));
         putintkey(&w, "lastseq", lastseq);
         putintkey(&w, "from", p->sent);
+        putintkey(&w, "bytes", bytes);
         putend(&w);
         putend(&w);
         putbyte(&b, '\n');
@@ -749,7 +770,22 @@ static void srvopened(PhoneServer *sv, PhoneConn *p, Arena scratch, Json *j, i64
     p->statecmd = all ? id : 0;  // its state follows, unless it's behind
 }
 
-// More of an image, while its phone keeps up.
+// A stream has its session's log, and its state, as they are now.
+static void srvnow(PhoneServer *sv, PhoneConn *p, Arena scratch)
+{
+    Buf     b(&scratch, 64);
+    JsonOut w = {&b};
+    putobject(&w);
+    putkey(&w, "now");
+    putobject(&w);
+    putintkey(&w, "seq", p->sent);
+    putend(&w);
+    putend(&w);
+    putbyte(&b, '\n');
+    srvwrite(sv, p, finish(&b));
+}
+
+// More of an image or a file of the page, while its phone keeps up.
 static void srvimage(PhoneServer *sv, PhoneConn *p, Arena scratch)
 {
     while (p->off<p->size && !p->dead) {
@@ -759,13 +795,52 @@ static void srvimage(PhoneServer *sv, PhoneConn *p, Arena scratch)
         }
         Arena a    = scratch;
         i64   left = p->size - p->off;
-        Read  rd   = os_readat(sv->os, &a, p->path, p->off,
-                               left<SRV_CHUNK ? (iz)left : (iz)SRV_CHUNK);
-        p->dead    = rd.err!=READ_OK || !rd.data.len;  // short, as its phone sees
-        srvwrite(sv, p, rd.data);
-        p->off    += rd.data.len;
+        iz    want = left<SRV_CHUNK ? (iz)left : (iz)SRV_CHUNK;
+        Str   data = {};
+        if (p->file.type.len) {
+            data = takehead(cuthead(p->file.data, (iz)p->off), want);
+        } else {
+            Read rd = os_readat(sv->os, &a, p->path, p->off, want);
+            data    = rd.err==READ_OK ? rd.data : Str{};
+            p->dead = !data.len;  // short, as its phone sees
+        }
+        srvwrite(sv, p, data);
+        p->off += data.len;
+    }
+    if (p->file.type.len) {
+        u8 tail[GZIP_TAIL];
+        srvwrite(sv, p, pagetail(&p->file, tail));
     }
     srvfinish(sv, p);
+}
+
+// A file of the page goes out, unless the browser has it.
+static void srvpage(PhoneServer *sv, PhoneConn *p, Arena scratch, HttpAsk *r)
+{
+    if (r->worker) {
+        srvanswer(sv, p, scratch, 200, "text/javascript; charset=utf-8", pageworker);
+        return;
+    }
+    PageFile f = pagefile(sv->page, r->target);
+    if (!f.type.len) {
+        srvanswer(sv, p, scratch, 404, "text/plain; charset=utf-8",
+                  sv->page.len ? Str("There is no such page.\n") :
+                  Str("Prospero is here, but this build has no page for mobile devices.\n"));
+        return;
+    }
+    Buf b(&scratch, 2048);
+    b32 more = pagehead(&b, scratch, &f, r->match);
+    srvwrite(sv, p, finish(&b));
+    if (!more) {
+        srvfinish(sv, p);
+        return;
+    }
+    p->file   = f;
+    p->size   = f.data.len;
+    p->step   = SRV_FILE;
+    p->by     = 0;
+    p->tookat = os_ticks(sv->os);
+    srvimage(sv, p, scratch);
 }
 
 static void srvfile(PhoneServer *sv, PhoneConn *p, Arena scratch)
@@ -998,8 +1073,7 @@ static void srvhead(PhoneServer *sv, PhoneConn *p, Arena scratch)
         srverror(sv, p, scratch, 503, srvcloses);
         return;
     } else if (r.method == "GET") {
-        srvanswer(sv, p, scratch, 404, "text/plain; charset=utf-8",
-                  "Prospero is here, but this build has no page for mobile devices.\n");
+        srvpage(sv, p, scratch, &r);
         return;
     } else if (r.method != "POST") {
         srverror(sv, p, scratch, 405, "only GET and POST");
@@ -1160,6 +1234,8 @@ static void srvrecord(PhoneServer *sv, Arena scratch, Record r)
         } else if (p->state==ST_LIVE && srvfull(sv, p, SRV_FULL)) {
             p->state = ST_FEED;  // what it misses comes with its state anew
             sv->slow = 1;
+        } else if (p->state==ST_LIVE && r.type==PHONES_STATE && !r.data.len) {
+            srvnow(sv, p, scratch);
         } else if (p->state == ST_LIVE) {
             srvwrite(sv, p, r.data);
         }
@@ -1520,6 +1596,7 @@ struct Phones {
     PhoneServer *sv;         // made at the first need,
     b32          broken;     // or there was no memory for it: not again
     PhoneFiles   files;      // the engine's thread's
+    Str          page;       // the zip with the page's files, or null
     i64          sec;        // ticks of the server's second
     PhoneWant    want;       // as last given,
     b32          given;      // unless it changed since
@@ -1566,6 +1643,12 @@ static Phones *newphones(Engine *e)
     ph->sec    = ms.ok && ms.val>0 && ms.val<=10000 ? ms.val*MS : (i64)SEC;
     ph->scanat = os_ticks(e->os) + 60*ph->sec;
     ph->files  = phonefiles(e->os, &e->perm, e->statedir);
+    ph->page   = phonezip();
+    Str file   = os_getenv(e->os, &e->perm, "PROSPERO_TEST_PHONE_PAGE");
+    if (file.len) {
+        Arena a  = newarena(os_reserve(e->os, (iz)16<<20));  // for good
+        ph->page = os_read(e->os, &a, file, (iz)8<<20).data;
+    }
     return ph;
 }
 
@@ -1583,6 +1666,7 @@ static PhoneServer *newphoneserver(Engine *e)
     sv->sec      = e->phones->sec;
     sv->keep     = scaled(e, SHARE_KEEP);
     sv->files    = phonefiles(os, &e->perm, e->statedir);
+    sv->page     = e->phones->page;
     sv->sessions = join(&e->perm, e->statedir, "sessions");
     sv->nextcmd  = (i64)1 << 52;  // far from any frontend's
     os_lockinit(&sv->lock);
@@ -1696,6 +1780,7 @@ static void phonesopen(Session *s, Arena scratch, i64 id)
     sharetell(s, scratch);
     s->sharesig = sig;  // the frontends hear of a change still
     ph->only = 0;
+    mailpost(ph->sv->in, PHONES_STATE, (u64)id, {}, 0);
 }
 
 // A command of the server's. One by the name of another that was done is
@@ -2248,6 +2333,7 @@ static void cmdphones(Engine *e, Arena scratch, i64 id, i32 cmd, Json *j)
         putstrkey(&w.json, "url", endswith(url, "/") ? cuttail(url, 1) : url);
         putintkey(&w.json, "port", ph->want.port);
         putintkey(&w.json, "listens", ph->news.state==PHSRV_ON && ph->news.port==ph->want.port);
+        putintkey(&w.json, "page", ph->page.len>0);
         if (why.len) {
             putstrkey(&w.json, "why", why);
         }

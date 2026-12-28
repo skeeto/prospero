@@ -1111,6 +1111,7 @@ static Str istr(Arena *a, i64 v)
 #include "test/desktop_test.cpp"
 #include "test/image_test.cpp"  // after deskhelp.cpp: dkpng
 #include "test/zip_test.cpp"
+#include "test/phoneweb_test.cpp"  // after phoneserve_test.cpp and zip_test.cpp
 #include "test/pdf_test.cpp"
 #include "test/pdfenc_test.cpp"
 #include "test/pdfimage_test.cpp"  // after image_test.cpp: fxbaseline, imgdiff
@@ -1280,6 +1281,7 @@ int main(int argc, char **argv)
     test_image(&t);
     test_imagesize(&t);
     test_zip(&t);
+    test_phoneweb(&t);
     test_pdf(&t);
     test_pdfreader(&t);
     test_pdffilters(&t);
@@ -1382,6 +1384,7 @@ int main(int argc, char **argv)
     test_layoutmath(&t);
     test_view(&t);
     test_viewpanels(&t);
+    test_viewphones(&t);
     test_viewcuts(&t);
     test_viewwork(&t);
     test_viewcost(&t);

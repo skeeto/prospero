@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Prospero</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#dbdbdb" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#242424" media="(prefers-color-scheme: dark)">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Prospero">
+<meta name="format-detection" content="telephone=no">
+<meta name="robots" content="noindex">
+<meta name="version" content="">
+<link rel="manifest" href="prospero.webmanifest">
+<link rel="icon" href="icon.png">
+<link rel="apple-touch-icon" href="icon.png">
+<link rel="stylesheet" href="page.css">
+<script src="page.js" defer></script>
+</head>
+<body>
+<noscript>This page needs JavaScript.</noscript>
+<div id="app">
+  <header id="top">
+    <button id="sessions" class="plain" aria-label="Sessions">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6.5h16M4 12h16M4 17.5h16"/></svg>
+    </button>
+    <button id="what" class="plain">
+      <b id="title">Prospero</b>
+      <span id="state"><i id="dot"></i><span id="label"></span></span>
+    </button>
+    <button id="more" class="plain" aria-label="More" hidden>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><g class="dots"><circle cx="12" cy="5.5" r="1.7"/><circle cx="12" cy="12" r="1.7"/><circle cx="12" cy="18.5" r="1.7"/></g></svg>
+    </button>
+    <i id="progress" hidden></i>
+  </header>
+  <main id="stage">
+    <p id="bare">Loading takes long. <a href="">Load the page again</a></p>
+    <div id="empty" hidden><p id="emptytext"></p><button id="emptygo" class="main" hidden></button></div>
+    <button id="latest" aria-label="To the latest" hidden>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v13M6 12.5l6 6 6-6"/></svg>
+    </button>
+  </main>
+  <footer id="foot" hidden>
+    <div id="notice" role="status" hidden><span id="noticetext"></span><button id="noticego" class="plain" hidden></button></div>
+    <div id="outbox"></div>
+    <div id="box">
+      <textarea id="text" rows="1" placeholder="Message the agent" aria-label="Message the agent" autocomplete="off" autocapitalize="sentences" enterkeyhint="enter"></textarea>
+      <button id="send" class="main" aria-label="Send">
+        <svg id="sendicon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V6M6 11.5l6-6 6 6"/></svg>
+        <svg id="stopicon" viewBox="0 0 24 24" aria-hidden="true"><rect class="dots" x="6.5" y="6.5" width="11" height="11" rx="2"/></svg>
+      </button>
+    </div>
+  </footer>
+</div>
+<div id="shade" hidden></div>
+<nav id="drawer" aria-label="Sessions" hidden>
+  <h2>Sessions</h2>
+  <div id="list"></div>
+  <div id="about"></div>
+</nav>
+<div id="sheet" role="dialog" aria-modal="true" hidden></div>
+<div id="viewer" role="dialog" aria-modal="true" aria-label="Image" hidden>
+  <button id="unview" aria-label="Close">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+  </button>
+</div>
+<div id="toast" role="status" hidden></div>
+</body>
+</html>

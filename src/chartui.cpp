@@ -192,6 +192,10 @@ static f32 chartzoom(Gui *g)
 static void chartparsed(Gui *g, ViewCache *c, ChartMemo *n, DocBlock *b)
 {
     Arena s    = chartscratch(g);
+    if (!s.region) {
+        n->why = "there is too little memory";
+        return;
+    }
     Str   spec = b->code;
     i32   lang = b->chart;
     if (lang == CHL_MERMAID) {
@@ -317,6 +321,10 @@ static ChartShow chartshow(Gui *g, ViewCache *c, Arena *a, ImgWhere *at, DocBloc
     ChartMemo *pn = sn;
     ChartUrl   u  = sn->spec ? charturl(sn->spec) : ChartUrl{};
     if (u.url.len) {
+        if (PHONEPAGE) {
+            r.why = "its data is in a file on the computer";
+            return r;
+        }
         if (!at) {
             r.why = "its data file is in no folder here";
             return r;
@@ -1042,6 +1050,7 @@ static void chartmarksat(Gui *g, Arena *a, Str prefix, ChartScene *s, ImVec2 p0)
 
 // A diagram's accessible name, or that of one that is a chart. Empty if it
 // isn't drawn.
+static void pagediagram(Gui *, Arena, DocBlock *);  // phonepage.cpp
 static Str diagramname(ChartMemo *n)
 {
     return n->diagram ? n->diagram->name : n->prep ? n->spec->description : Str{};
@@ -1312,7 +1321,11 @@ static void drawchart(Gui *g, Arena scratch, ImDrawList *dl, ImDrawListSplitter 
     axrole(g, AX_IMAGE);
     axname(g, sh.scene ? sh.scene->name : Str("A chart, its data loading"));
     if (diagram && click) {
-        diagramopen(g, b);
+        if (PHONEPAGE) {
+            pagediagram(g, a, b);
+        } else {
+            diagramopen(g, b);
+        }
     }
     if (diagram && ImGui::IsItemHovered()) {
         ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
@@ -1320,10 +1333,11 @@ static void drawchart(Gui *g, Arena scratch, ImDrawList *dl, ImDrawListSplitter 
     if (!(sh.scene && charthover(g, &a, dl, sh.scene, p0, alpha)) && diagram) {
         itemtip("Open it larger");
     }
-    if (uirclicked(g)) {
+    if (!PHONEPAGE && uirclicked(g)) {
         ImGui::OpenPopup("##chartmenu");
     }
-    if (ImGui::BeginPopup("##chartmenu", ImGuiWindowFlags_AlwaysAutoResize|
+    if (!PHONEPAGE &&
+            ImGui::BeginPopup("##chartmenu", ImGuiWindowFlags_AlwaysAutoResize|
                           ImGuiWindowFlags_NoTitleBar|ImGuiWindowFlags_NoSavedSettings)) {
         if (diagram && menutip(g, &a, "Open larger", {},
                                "Show the diagram whole in a window, as its source has it")) {

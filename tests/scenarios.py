@@ -40585,8 +40585,9 @@ def phone_stream(t):
         p = paired(t, h, port)
         st = p.stream(sid)
         n = len(logbytes(t, sid))
+        size = sum(len(x) for x in logbytes(t, sid))
         got = st.wait(lambda x: "open" in x)["open"]
-        t.check(got == {"sid": sid, "lastseq": n, "from": 0}, f"{got}")
+        t.check(got == {"sid": sid, "lastseq": n, "from": 0, "bytes": size}, f"{got}, {size}")
         e = st.shared()
         t.check(e["on"] == 1 and e["steer"] == 1 and e["until"], f"it may steer: {e}")
         t.check(st.durable() == logbytes(t, sid), "all of the log, and as it is")
@@ -40594,6 +40595,9 @@ def phone_stream(t):
                 st.all("queue")[0]["items"] == [] and st.all("live")[0]["state"] == "idle",
                 f"then its state: {st.recs[-4:]}")
         t.check([next(iter(x)) for x in st.recs[:2]] == ["hello", "open"], "in order")
+        now = st.wait(lambda x: "now" in x)["now"]
+        t.check(now == {"seq": n} and len([x for x in st.recs if "now" in x]) == 1,
+                f"and that this was all of it: {now}")
         row = st.wait(lambda x: x.get("sessions"))["sessions"]
         t.check(len(row) == 1 and (row[0]["sid"], row[0]["state"], row[0]["steer"]) ==
                 (sid, "idle", 1) and row[0]["cwd"] and row[0]["model"] == t.model, f"{row}")
@@ -40971,6 +40975,69 @@ def phone_file(t):
                     "nor by a link")
         r = p.post("/file", {"sid": other, "name": "img/1.png"})
         t.check(r["status"] == 403 and "isn't shared" in r["err"], f"{r}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=30)
+def phone_page(t):
+    """The page's files go to whoever asks for them at the url, no key
+    needed, and once: a browser that has one asks with what it knows it
+    by. One that asks for a worker's script, for a program that had the
+    port before may have left it a worker, gets one that goes away. A
+    phone that is paired hears which version of the page there is."""
+    big = "".join(f"line {i} of a script\n" for i in range(40000)).encode()
+    files = {"index.html": b"<!doctype html><title>A page</title>\n", "page.css": b"p { }\n",
+             "page.js": big, "prospero.wasm": b"\0asm" + bytes(range(256))*9, "icon.png": PNG,
+             "prospero.webmanifest": b"{}", "notes.txt": b"not to be had"}
+    types = {"html": "text/html; charset=utf-8", "css": "text/css; charset=utf-8",
+             "js": "text/javascript; charset=utf-8", "wasm": "application/wasm",
+             "png": "image/png", "webmanifest": "application/manifest+json"}
+    packed = io.BytesIO()
+    with zipfile.ZipFile(packed, "w") as z:
+        for name, data in files.items():
+            z.writestr(f"page/{name}", data, zipfile.ZIP_STORED if name.endswith("png") else
+                       zipfile.ZIP_DEFLATED)
+        z.writestr("other/index.html", b"nor this")
+        z.writestr("version", b"c0ffee12")
+    page = t.host.join(t.state, "page.zip")
+    t.host.write(page, packed.getvalue())
+    port = phoneconf(t)
+    h = t.headless(env={"PROSPERO_TEST_PHONE_PAGE": page})
+    try:
+        t.check(h.call("phones")["page"] == 1, "there is a page")
+        h.call("phone.pair")  # it listens
+        p = FarPhone(port, via=via(t))
+        tags = {}
+        for path, name in [("/", "index.html"), ("/?code=1", "index.html"),
+                           *((f"/{x}", x) for x in files if x != "notes.txt")]:
+            status, head, data = p.ask("GET", path, Origin=None, Content_Length=None)
+            data = gzip.decompress(data) if head.get("content-encoding") == "gzip" else data
+            t.check(status == 200 and data == files[name], f"{path}: {status} {len(data)}")
+            t.check(head["content-type"] == types[name.split(".")[1]] and
+                    "no-cache" in head["cache-control"] and
+                    head["x-content-type-options"] == "nosniff" and
+                    "default-src 'none'" in head["content-security-policy"] and
+                    "frame-ancestors 'none'" in head["content-security-policy"], f"{path}: {head}")
+            t.check(tags.setdefault(name, head["etag"]) == head["etag"], f"{path}: {head}")
+        t.check(len(set(tags.values())) == len(tags), f"{tags}")
+        for match, want in ((tags["page.js"], 304), ("W/" + tags["page.js"] + ', "x"', 304),
+                            (tags["page.css"], 200), ('"x"', 200)):
+            status, head, data = p.ask("GET", "/page.js", If_None_Match=match)
+            t.check(status == want and head["etag"] == tags["page.js"] and
+                    (len(data) > 0) == (want == 200), f"{match}: {status} {head} {len(data)}")
+        for path in ("/notes.txt", "/page/index.html", "/other/index.html", "/../other/index.html",
+                     "/index.htm", "/%69ndex.html", "/page.zip", "//", "/nothing.js", "/version"):
+            status, head, data = p.ask("GET", path)
+            t.check(status == 404 and "content-encoding" not in head, f"{path}: {status} {data!r}")
+        t.check(p.ask("GET", "/", Host="evil.example")[0] == 421, "at the url alone")
+        for path in ("/", "/sw.js", "/a/b/c"):
+            status, head, data = p.ask("GET", path, Service_Worker="script")
+            t.check(status == 200 and head["content-type"] == types["js"] and
+                    b"registration.unregister()" in data, f"{path}: {status} {head}")
+        st = paired(t, h, port).stream()
+        t.check(st.wait(lambda x: "hello" in x)["hello"]["page"] == "c0ffee12", f"{st.recs[:1]}")
     finally:
         rc = h.close()
     t.check(rc == 0, f"headless exit {rc}")

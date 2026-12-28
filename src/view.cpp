@@ -394,6 +394,7 @@ struct ViewTool {
     Slice<ViewQuestion> qs;  // kind question's, empty if unreadable
     b32  dflt;      // answered with the recommended options
     f32  formh;     // their form's height, measured (ui.cpp), else 0
+    Str  phone;     // answered from the phone of that name
 };
 
 // A compaction (kind "summary" or "prune") or a rewind, as a card, of
@@ -484,6 +485,17 @@ struct ViewQueued {
     b32 steer;      // for the next step, else a prompt for a turn of its own
     b32 cut;        // text is only its start
     i32 images;     // attached
+};
+
+// How a session is shared with phones, by its latest share record.
+struct ViewShare {
+    b32 on;
+    i64 until;      // epoch ms: it ends then, if no phone has it open before
+    b32 steer;      // a phone may steer it,
+    Str why;        //   or why not
+    Str req;        // the ask that waits, which a phone may allow,
+    b32 allow;
+    Str no;         //   or why not
 };
 
 // A file that write or edit changed, whose original a rewind restores.
@@ -604,6 +616,7 @@ struct ViewMsg {
     i64       estper;     //   its rows when wrapped at estper bytes a
     i64       estrows;    //   row, as estimate last counted them
     i32       startsturn; // the turn this message began, 0 if none
+    b32       steers;     // the user's, to a turn at work
     i64       chars;      // reasoning: code points in its text
     i64       words;      //   and words, both kept as it streams
     b32       inword;     //   whether its text so far ends in a word
@@ -790,6 +803,7 @@ struct View {
     b32             busy;       // a turn is running
     b32             novision;   // its model takes no images (live)
     b32             readonly;   // open elsewhere: answering is not possible
+    b32             norewind;   // a rewind's card has no buttons: a phone's
     i64             turnts;     // epoch ms the running turn began
     i32             asks;       // pending asks
     b32             plan;       // plan mode
@@ -833,6 +847,7 @@ struct View {
     i64              turnseq;   // the latest turn record
     i64              compactseq; // the latest compaction's record
     Slice<ViewQueued> queue;    // the latest queue record's
+    ViewShare        share;
     Slice<ViewJob>   jobs;      // by number
     i32              jobsrun;   // running
     b32              holdjobs;  // job.out waits in held, for viewjobsshow
@@ -3330,6 +3345,15 @@ static Str plugtoolnames(Arena *a, Json *rows)
     return finish(&b);
 }
 
+// A message's header, by its label, if any, and the phone it was sent
+// from: "You (queued, from Galaxy S22)".
+static Str fromphone(Arena *a, Str label, Str phone)
+{
+    b32 more = endswith(label, ")");
+    Str r    = more ? cuttail(label, 1) : label.len ? label : Str("You");
+    return concat(a, concat(a, concat(a, r, more ? Str(", from ") : Str(" (from ")), phone), ")");
+}
+
 // Apply one parsed record. Returns 1 if what the view shows changed.
 static b32 viewrecord(View *v, Arena scratch, EvRec *r)
 {
@@ -3530,9 +3554,14 @@ static b32 viewrecord(View *v, Arena scratch, EvRec *r)
             im.page = jsonstr(jsonget(k, "label")).len > 0;
             v->msgs[i].images = push(&v->aux, v->msgs[i].images, im);
         }
-        v->msgs[i].label = via=="steer" ? Str("You (steering)") :
-                           via=="queue" ? Str("You (queued)") :
-                           via=="task"  ? Str("Task from the parent agent") : Str{};
+        v->msgs[i].label  = via=="steer" ? Str("You (steering)") :
+                            via=="queue" ? Str("You (queued)") :
+                            via=="task"  ? Str("Task from the parent agent") : Str{};
+        v->msgs[i].steers = via == "steer";
+        Str phone = jsonstr(jsonget(j, "phone"));
+        if (phone.len) {
+            v->msgs[i].label = fromphone(&v->aux, v->msgs[i].label, phone);
+        }
         // Its text files, as a folded note: their names, and where each is
         // kept, as the agent was told
         Json *files = jsonget(j, "files");
@@ -3665,7 +3694,7 @@ static b32 viewrecord(View *v, Arena scratch, EvRec *r)
                 k--;
             }
             ViewMsg *m = &v->msgs[k];
-            if (m->role==VIEW_USER && !m->startsturn && m->label!="You (steering)") {
+            if (m->role==VIEW_USER && !m->startsturn && !m->steers) {
                 m->startsturn = v->turn;
             }
         }
@@ -3999,6 +4028,7 @@ static b32 viewrecord(View *v, Arena scratch, EvRec *r)
         t->answer = allow ? VASK_ALLOWED : VASK_DENIED;
         t->by     = clone(&v->aux, jsonstr(jsonget(j, "by")));
         t->note   = clone(&v->aux, jsonstr(jsonget(j, "note")));
+        t->phone  = clone(&v->aux, jsonstr(jsonget(j, "phone")));
         t->always = allow && jsonflag(jsonget(j, "always"), 0);
         t->trusted = allow && jsonflag(jsonget(j, "trust"), 0);
         if (t->qs.len) {
@@ -4600,6 +4630,19 @@ static b32 viewrecord(View *v, Arena scratch, EvRec *r)
         v->queue.len  = v->queue.cap = k;
     } return 1;
 
+    case EV_SHARE: {
+        Json     *k = jsonget(j, "ask");
+        ViewShare h = {};
+        h.on     = jsonflag(jsonget(j, "on"), 0);
+        h.until  = jsonint(jsonget(j, "until"), 0);
+        h.steer  = jsonflag(jsonget(j, "steer"), 0);
+        h.why    = clone(&v->aux, jsonstr(jsonget(j, "why")));
+        h.req    = clone(&v->aux, jsonstr(jsonget(k, "req")));
+        h.allow  = jsonflag(jsonget(k, "allow"), 0);
+        h.no     = clone(&v->aux, jsonstr(jsonget(k, "why")));
+        v->share = h;
+    } return 1;
+
     case EV_TURNEND: {
         // The queue stays as it was: the engine sends what is left, and
         // a steer too late for this turn stays shown, as a prompt now
@@ -4953,20 +4996,23 @@ static f32 msgfoot(View *v, ViewMsg *m)
     b32 ask   = m->role==VIEW_ASK && m->tool->answer==VASK_PENDING;
     b32 force = m->role==VIEW_REWIND && ((m->card->latest && m->card->conflicts) ||
                                          cutundoable(v, m->card));
-    if (ask && m->tool->qs.len) {
-        // The questions' form, shown read-only too: as measured, else a
-        // row for each question, option and field until it is
+    if (ask && m->tool->formh>0) {
+        return m->tool->formh;
+    } else if (ask && m->tool->qs.len) {
+        // The questions' form, shown read-only too: until it is measured,
+        // a row for each question, option and field
         f32 rows = 2;
         for (iz i = 0; i < m->tool->qs.len; i++) {
             rows += 2 + (f32)m->tool->qs[i].opts.len;
         }
-        return m->tool->formh>0 ? m->tool->formh : rows*v->foot;
+        return rows*v->foot;
     }
     Thumb th  = msgthumb(v, m);
     if (th.h > 0) {
         return th.h + v->thumbpad;
     }
     b32 cont = v->contmsg && m==&v->msgs[v->contmsg-1] && !v->busy;
+    force = force && !v->norewind;
     return (ask || force || cont) && !v->readonly ? v->foot : 0;
 }
 

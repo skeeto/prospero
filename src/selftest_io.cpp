@@ -1948,6 +1948,51 @@ static Listener *portagain(Os *os, i32 port, Mailbox *m, iz lock = -1)
     return l;
 }
 
+// What the replies below consist of, from any multiple of 256 on.
+static u8 megabyte(iz i)
+{
+    return (u8)(i * 7);
+}
+
+struct PortReply {
+    i32 code;  // its status, 0 if it failed
+    iz  len;
+    b32 good;  // what came is what was sent (megabyte)
+};
+
+// The reply that a client has, once it is over. The server's connection
+// is closed as soon as nothing is left to be sent there, if it is given.
+static PortReply portreply(Os *os, Mailbox *m, Conn *c)
+{
+    PortReply p = {0, 0, 1};
+    b32 done = 0;
+    for (i64 t0 = os_ticks(os); (c || !done) && os_ticks(os)-t0<10*SEC;) {
+        if (c && !os_connqueued(os, c)) {
+            os_connclose(os, c);
+            c = 0;
+        }
+        mailwait(m, c ? 1 : 100);
+        Mail mail = mailtake(m);
+        for (Record r; (r = mailnext(&mail)).ok;) {
+            if (r.type == HTTP_HEAD) {
+                p.code = get32(r.data);
+            } else if (r.type == HTTP_BODY) {
+                for (iz i = 0; i < r.data.len; i++) {
+                    p.good &= r.data[i] == megabyte(p.len + i);
+                }
+                p.len += r.data.len;
+            } else if (r.type == HTTP_DONE) {
+                p.code = get32(r.data)==HTTP_OK ? p.code : 0;
+                done   = 1;
+            }
+        }
+    }
+    if (c) {
+        os_connclose(os, c);
+    }
+    return p;
+}
+
 // A port of this computer's own (os_listenport): an HTTP request to it,
 // and a reply a megabyte long. No more connections at once than it was
 // told, at 127.0.0.1 and ::1 together. Nothing of them is left there,
@@ -1987,9 +2032,8 @@ static void testports(Selftest *t, Arena *perm, Arena scratch, Str dir)
     r.mbox      = cm;
     r.id        = 9;
     Http *h = os_http(os, &r, scratch);
-    ConnWatch *w = alloc<ConnWatch>(perm, 2);
-    w[0].got = Buf(perm, 1<<16);
-    w[1].got = Buf(perm, 1<<21);
+    ConnWatch *w = alloc<ConnWatch>(perm);
+    w->got = Buf(perm, 1<<16);
     check(t, h && connwatch(os, sm, w, 5000, hasbody), "it takes a request, to its end");
     check(t, w->id == 1001, "whose id is the next");
     HttpAsk ask = httpreq(finish(&w->got));
@@ -1998,32 +2042,60 @@ static void testports(Selftest *t, Arena *perm, Arena scratch, Str dir)
     if (h && w->c) {
         Str mega = {allocbytes(&scratch, 1<<20), 1<<20};
         for (iz i = 0; i < mega.len; i++) {
-            mega[i] = (u8)(i * 7);
+            mega[i] = megabyte(i);
         }
         Buf head(&scratch, 512);
         httpreplyhead(&head, 200, "application/octet-stream", mega.len);
-        os_connwrite(os, w->c, finish(&head));
+        Str headed = finish(&head);
+        os_connwrite(os, w->c, headed);
         os_connwrite(os, w->c, mega);
-        check(t, os_connqueued(os, w->c)<=head.len+mega.len, "what waits to be sent is known");
+        check(t, os_connqueued(os, w->c)<=headed.len+mega.len, "what waits to be sent is known");
         os_connwrite(os, w->c, {});
-        i64 t0   = os_ticks(os);
-        b32 done = 0;
-        i32 code = 0;
-        while (!done && os_ticks(os)-t0<10*SEC) {
-            mailwait(cm, 100);
-            Mail m = mailtake(cm);
-            for (Record x; (x = mailnext(&m)).ok;) {
-                code = x.type==HTTP_HEAD ? get32(x.data) : code;
-                if (x.type == HTTP_BODY) {
-                    print(&w[1].got, x.data);
-                }
-                done |= x.type == HTTP_DONE;
-            }
-        }
-        check(t, done && code==200 && finish(&w[1].got)==mega, "and its reply comes whole");
+        PortReply p = portreply(os, cm, 0);
+        check(t, p.code==200 && p.good && p.len==mega.len, "and its reply comes whole");
         check(t, connwatch(os, sm, w, 5000, haseof), "then the client ends the connection");
         check(t, !os_connqueued(os, w->c), "with nothing left to send");
         os_connclose(os, w->c);
+        os_httpfree(os, h);
+
+        // More than the systems' buffers hold, for a client that doesn't
+        // read meanwhile: closed as soon as nothing waits to be sent, it
+        // comes whole, though that is a reset. Closed at once, all comes
+        // that was not said to wait.
+        for (i32 cut = 0; cut < 2; cut++) {
+            Mailbox *slow = newmailbox(perm, 1<<16, 0, 0);
+            r.mbox     = slow;
+            w->c       = 0;
+            w->got.len = 0;
+            h = os_http(os, &r, scratch);
+            if (!check(t, h && connwatch(os, sm, w, 5000, hasbody), "it takes another")) {
+                break;
+            }
+            head = Buf(&scratch, 512);
+            httpreplyhead(&head, 200, "application/octet-stream", cut ? 1<<30 : HTTPREPLY_OPEN);
+            headed = finish(&head);
+            os_connwrite(os, w->c, headed);
+            iz sent = 0, left = 0;
+            do {
+                os_connwrite(os, w->c, takehead(mega, 1<<14));
+                sent += 1<<14;
+                i64 t0 = os_ticks(os);
+                while ((left = os_connqueued(os, w->c)) && os_ticks(os)-t0<SEC/10) {
+                    mailwait(sm, 1);
+                }
+            } while (!left && sent < 64<<20);
+            if (cut) {
+                os_connclose(os, w->c);
+                w->c = 0;
+            }
+            p = portreply(os, slow, w->c);
+            check(t, p.good && p.len>=sent-(cut ? left : 0),
+                  cut ? Str("closed before, all but what waits comes")
+                      : Str("closed once it was sent, a long one comes whole"));
+            os_httpfree(os, h);
+            h = 0;
+        }
+        r.mbox = cm;
     }
     if (h) {
         os_httpfree(os, h);

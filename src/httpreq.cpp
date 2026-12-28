@@ -30,6 +30,8 @@ struct HttpAsk {
     Str origin;
     Str proto;   // X-Forwarded-Proto, the first
     Str key;     // X-Prospero-Key
+    Str match;   // If-None-Match: what the client has already
+    b32 worker;  // it wants a service worker's script
     b32 chunks;  // the client takes a body in chunks: HTTP/1.1
     i64 length;  // of the body, or -1
     b32 expect;  // the client waits for a 100 Continue before its body
@@ -132,6 +134,10 @@ static HttpAsk httpreq(Str data)
             name = httpreqonce(&r.key, v);
         } else if (equalfold(kv.head, "X-Forwarded-Proto")) {
             r.proto = r.proto.data ? r.proto : v;  // each proxy may add its own
+        } else if (equalfold(kv.head, "If-None-Match")) {
+            r.match = v;
+        } else if (equalfold(kv.head, "Service-Worker")) {
+            r.worker = 1;
         } else if (equalfold(kv.head, "Content-Length")) {
             name = r.length<0 && v.len>0 && v.len<=15;
             for (iz i = 0; name && i < v.len; i++) {
@@ -161,6 +167,7 @@ static Str httpreason(i32 status)
 {
     switch (status) {
     case 200: return "OK";
+    case 304: return "Not Modified";
     case 400: return "Bad Request";
     case 401: return "Unauthorized";
     case 403: return "Forbidden";
@@ -189,8 +196,10 @@ enum : i64 {
 };
 
 // The head of a reply, whose body follows, of length bytes or as above.
-// Nothing keeps a copy, and a proxy passes each piece on as it comes.
-static void httpreplyhead(Buf *b, i32 status, Str type, i64 length)
+// Nothing keeps a copy, unless cache says otherwise, and a proxy passes
+// each piece on as it comes. More headers begin with a CR LF each.
+static void httpreplyhead(Buf *b, i32 status, Str type, i64 length,
+                          Str cache = "no-store", Str more = {})
 {
     print(b, "HTTP/1.1 ");
     print(b, (i64)status);
@@ -209,12 +218,15 @@ static void httpreplyhead(Buf *b, i32 status, Str type, i64 length)
     } else if (status == 405) {
         print(b, "\r\nAllow: GET, POST");
     }
-    print(b, "\r\nCache-Control: no-store, no-transform"
+    print(b, "\r\nCache-Control: ");
+    print(b, cache);
+    print(b, ", no-transform"
              "\r\nX-Accel-Buffering: no"
              "\r\nX-Content-Type-Options: nosniff"
              "\r\nReferrer-Policy: no-referrer"
-             "\r\nConnection: close"
-             "\r\n\r\n");
+             "\r\nConnection: close");
+    print(b, more);
+    print(b, "\r\n\r\n");
 }
 
 

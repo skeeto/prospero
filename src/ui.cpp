@@ -2029,6 +2029,7 @@ static ImVec2 drawheader(Gui *g, Pen *p, View *v, ViewMsg *m, i64 nowms)
                       ok              ? Str("allowed") : Str("denied"));
             print(&c, t->trusted       ? Str(" (trusted) by you") :
                       t->always        ? Str(" (always) by you") :
+                      t->phone.len     ? concat(&a, " by you, from ", t->phone) :
                       t->by=="user"    ? Str(" by you") :
                       t->by=="timeout" ? Str(": nobody answered in time") :
                       t->by=="steer"   ? Str(": you sent a message instead") :
@@ -2124,7 +2125,7 @@ static Str kidhost(Arena *a, ViewTool *t)
 // container while it is there.
 static b32 kidnamed(Gui *g, Arena a, GuiSession *parent, Str host)
 {
-    if (!host.len || parent->host->kind==GH_REMOTE) {
+    if (PHONEPAGE || !host.len || parent->host->kind==GH_REMOTE) {
         return 0;  // another host's names are its own
     } else if (startswith(host, "ctr:")) {
         return ctrtask(g, a, host) != 0;
@@ -2377,7 +2378,9 @@ static MsgAction msgaction(Gui *g, GuiSession *s, View *v, ViewMsg *m)
 {
     MsgAction r = {};
     ViewTool *t = m->tool;
-    if (m->role==VIEW_TOOL && t->name=="task" && s) {
+    if (PHONEPAGE) {
+        // Only what may be done to a call at work, below
+    } else if (m->role==VIEW_TOOL && t->name=="task" && s) {
         r.child = taskchild(g, g->frame, s, t);
         Arena a = g->frame;
         Str   n = kidhost(&a, t);  // before a goes by value
@@ -2491,6 +2494,14 @@ static void drawaction(Gui *g, GuiSession *s, ViewMsg *m, MsgAction *act)
     b32 go = ImGui::Button(act->label, v2(act->w, 0));
     ImGui::EndDisabled();
     ImGui::PopStyleVar();
+    if (PHONEPAGE) {
+        if (go && act->kind==ACT_STOP) {  // msgaction's only two there
+            guistopcall(g, s, t);
+        } else if (go && act->kind==ACT_BACKGROUND) {
+            guibackground(g, s, t->call);
+        }
+        return;
+    }
     switch (act->kind) {
     case ACT_OPEN:
         if (t && t->name=="task") {
@@ -2588,6 +2599,11 @@ static void drawaction(Gui *g, GuiSession *s, ViewMsg *m, MsgAction *act)
 
 static void itemnamed(Gui *, Str);
 static void whytip(Str);
+static void pagetell(Gui *, Str what, Str key, Str text);  // phonepage.cpp
+static b32  pageasked(Gui *, GuiSession *, View *, f32 width);
+static f64  pageend(Gui *, GuiSession *, View *, f64 end);
+static void pageseen(Gui *, View *, f64 y, f32 winh);
+static b32  pagebutton(Gui *, char const *label, f32 w, b32 main);
 
 // A screenshot's thumbnail below its tool row, or an image's below the
 // user's message it was attached to, fetched as it first shows, which
@@ -2619,10 +2635,13 @@ static void drawthumb(Gui *g, Arena scratch, GuiSession *s, ImDrawList *dl, Str 
     dl->AddRect(p0, p1, g->pal->rule);
 
     ImGui::SetCursorScreenPos(p0);
-    if (ImGui::InvisibleButton("##thumb", v2(th.w, th.h))) {
+    b32 go = ImGui::InvisibleButton("##thumb", v2(th.w, th.h));
+    axname(g, user || !path.len ? Str("Open pasted image") : concat(&a, "Open ", basename(path)));
+    if (PHONEPAGE && go) {
+        pagetell(g, "zoom", "name", path);
+    } else if (go) {
         imgopen(g, s, path, w, h);
     }
-    axname(g, user || !path.len ? Str("Open pasted image") : concat(&a, "Open ", basename(path)));
     if (user) {
         itemnamed(g, "user image");
     } else {
@@ -2679,6 +2698,9 @@ static void drawcutundo(Gui *g, GuiSession *s, ViewMsg *m)
 static void drawcontinue(Gui *g, GuiSession *s)
 {
     Str why = pausewhy(g, s, 1);
+    if (PHONEPAGE && why.len) {
+        return;  // with no pointer to say so
+    }
     ImGui::BeginDisabled(why.len > 0);
     b32 go = ImGui::Button(ICON_CONTINUE " Continue");
     itemnamed(g, "continue");
@@ -2858,6 +2880,20 @@ static b32 askfield(Gui *g, char const *id)
            ImGui::IsKeyPressed(ImGuiKey_KeypadEnter, false);
 }
 
+static b32 pagefield(Gui *, char const *id, Str hint, char *buf, f32 width);
+
+// A question form's field, id, for its FIELD_MAX bytes: whether they
+// changed. On a phone the page takes the text, with the browser's own box
+// and its keyboard (phonepage.cpp).
+static b32 formfield(Gui *g, char const *id, char const *hint, char *buf, f32 width)
+{
+    if (PHONEPAGE) {
+        return pagefield(g, id, {(u8 *)hint, (iz)__builtin_strlen(hint)}, buf, width);
+    }
+    ImGui::SetNextItemWidth(width);
+    return ImGui::InputTextWithHint(id, hint, buf, FIELD_MAX);
+}
+
 static ImVec2 textsize(ImFont *f, f32 size, Str s, f32 wrap)
 {
     return f->CalcTextSizeA(size, 1e9f, wrap, s.cdata, s.cdata+s.len);
@@ -2891,7 +2927,8 @@ static f32 questionform(Gui *g, GuiSession *s, ViewMsg *m, f32 width, b32 draw,
     ImVec2      o      = draw ? ImGui::GetCursorScreenPos() : v2(0, 0);
     ImDrawList *dl     = draw ? ImGui::GetWindowDrawList() : 0;
     QForm      *f      = draw ? qformof(g, s, t) : 0;
-    b32         off    = s->view->readonly || (f && f->sent);
+    b32         sent   = s->view->readonly || (f && f->sent);
+    b32         off    = sent || (PHONEPAGE && !g->view->share.allow);
     Str         need   = {};
     b32         entered = 0;
     b32         touched = 0;  // the user works on the answers
@@ -2929,6 +2966,7 @@ static f32 questionform(Gui *g, GuiSession *s, ViewMsg *m, f32 width, b32 draw,
                                               : v2(0, 0);
             f32         body  = ls.y + (opt->desc.len ? 2*sc + ds.y : 0);
             f32         rowh  = (frame>body ? frame : body) + 4*sc;
+            f32         in    = PHONEPAGE ? (rowh - body)/2 : 2*sc;
             if (draw) {
                 b32 on = f->pick[i][k];
                 answered |= on;
@@ -2965,7 +3003,7 @@ static f32 questionform(Gui *g, GuiSession *s, ViewMsg *m, f32 width, b32 draw,
                 }
                 // The radio or the check, beside the label's first line
                 u32    col = off ? pal->dim : pal->link;
-                ImVec2 c   = v2(o.x + 11*sc, o.y + y + 2*sc + size*0.6f);
+                ImVec2 c   = v2(o.x + 11*sc, o.y + y + in + size*0.6f);
                 if (q->multi) {
                     ImVec2 c0 = v2(c.x-6*sc, c.y-6*sc), c1 = v2(c.x+6*sc, c.y+6*sc);
                     if (f->pick[i][k]) {
@@ -2982,20 +3020,20 @@ static f32 questionform(Gui *g, GuiSession *s, ViewMsg *m, f32 width, b32 draw,
                         dl->AddCircleFilled(c, 3.5f*sc, col);
                     }
                 }
-                dl->AddText(bold, size, v2(o.x+indent, o.y+y+2*sc),
+                dl->AddText(bold, size, v2(o.x+indent, o.y+y+in),
                             off ? pal->dim : pal->text,
                             opt->label.cdata, opt->label.cdata+opt->label.len, lwrap);
                 if (opt->rec) {
                     f32 lx = textsize(bold, size, opt->label, 0).x;
                     lx = lx<lwrap ? lx : lwrap;
-                    ImVec2 b0 = v2(o.x+indent+lx+6*sc, o.y+y+2*sc + (size-bs.y)/2 - 1*sc);
+                    ImVec2 b0 = v2(o.x+indent+lx+6*sc, o.y+y+in + (size-bs.y)/2 - 1*sc);
                     ImVec2 b1 = v2(b0.x+badgew, b0.y+bs.y+2*sc);
                     dl->AddRectFilled(b0, b1, fade(pal->link, 0.16f), 3*sc);
                     dl->AddText(prose, small, v2(b0.x+5*sc, b0.y+1*sc), pal->link,
                                 rec.cdata, rec.cdata+rec.len);
                 }
                 if (opt->desc.len) {
-                    dl->AddText(prose, small, v2(o.x+indent, o.y+y+2*sc+ls.y+2*sc), pal->dim,
+                    dl->AddText(prose, small, v2(o.x+indent, o.y+y+in+ls.y+2*sc), pal->dim,
                                 opt->desc.cdata, opt->desc.cdata+opt->desc.len, width-indent);
                 }
                 ImGui::PopID();
@@ -3049,9 +3087,8 @@ static f32 questionform(Gui *g, GuiSession *s, ViewMsg *m, f32 width, b32 draw,
                 ImGui::SetKeyboardFocusHere();
                 f->focus = 0;
             }
-            ImGui::SetNextItemWidth(width - indent);
-            b32 typed = ImGui::InputTextWithHint("##own", "Other: answer in your own words",
-                                                 f->own[i], FIELD_MAX);
+            b32 typed = formfield(g, "##own", "Other: answer in your own words", f->own[i],
+                                  width - indent);
             touched |= typed;
             fieldmenu(g, a, f->own[i]);
             if (typed && f->own[i][0]) {
@@ -3082,14 +3119,12 @@ static f32 questionform(Gui *g, GuiSession *s, ViewMsg *m, f32 width, b32 draw,
     if (draw) {
         ImGui::SetCursorScreenPos(v2(o.x, o.y+y));
         ImGui::BeginDisabled(off);
-        ImGui::SetNextItemWidth(width);
         entered |= askfield(g, "##qnote");
         if (f->focus == t->qs.len+1) {
             ImGui::SetKeyboardFocusHere();
             f->focus = 0;
         }
-        touched |= ImGui::InputTextWithHint("##qnote", "Note for the agent (optional)",
-                                            f->note, FIELD_MAX);
+        touched |= formfield(g, "##qnote", "Note for the agent (optional)", f->note, width);
         g->qnoteactive |= ImGui::IsItemActive();
         g->askactive   |= g->qnoteactive;
         itemnamed(g, "question note");
@@ -3097,6 +3132,32 @@ static f32 questionform(Gui *g, GuiSession *s, ViewMsg *m, f32 width, b32 draw,
         ImGui::EndDisabled();
     }
     y += frame + gap;
+    if (PHONEPAGE) {
+        // One below the other, as the text may be large
+        b32 noted = f && trim(Str{(u8 *)f->note, (iz)__builtin_strlen(f->note)}).len;
+        for (i32 k = 0; k < 2; k++) {
+            if (draw) {
+                ImGui::SetCursorScreenPos(v2(o.x, o.y+y));
+                // Without a pointer's tip, a press says what is missing
+                b32 lacks = !k && need.len && !off;
+                ImGui::BeginDisabled(k ? sent : off);
+                ImGui::PushStyleVar(ImGuiStyleVar_Alpha, ImGui::GetStyle().Alpha *
+                                    (lacks ? ImGui::GetStyle().DisabledAlpha : 1));
+                b32 go = pagebutton(g, k ? noted ? "Send note instead" : "Skip"
+                                         : t->qs.len==1 ? "Submit answer" : "Submit answers",
+                                    width, !k);
+                ImGui::PopStyleVar();
+                ImGui::EndDisabled();
+                if (go && lacks) {
+                    pagetell(g, "hint", "text", need);
+                } else if (go) {
+                    guianswerq(g, s, t, f, k);
+                }
+            }
+            y += 46*sc + gap;
+        }
+        return y;
+    }
     if (draw) {
         // Enter in the note submits, once every question has an answer
         b32 enter = entered && !need.len && !off;
@@ -5056,6 +5117,31 @@ struct TextHit {
     b32 body;  // in the message's text, not its header nor folded
 };
 
+// The place in a view's text under a point of the screen, clamped into
+// the visible messages.
+static TextHit texthit(Gui *g, TextArea *ta, ImVec2 at)
+{
+    View   *v   = ta->v;
+    f32     top = ta->wpos.y;
+    f32     bot = ta->wpos.y + ta->winh;
+    f32     my  = at.y<top ? top : at.y>bot-1 ? bot-1 : at.y;
+    f64     cy  = ta->scrolly + (my - top);
+    i32     i   = viewfind(v, ta->margin ? cy - ta->head : cy);
+    TextHit r   = {};
+    if (i >= 0) {
+        ViewMsg   *m  = &v->msgs[i];
+        MsgLayout *ml = msglayout(v, i, &g->measure, ta->width, g->scale);
+        f32 ly = (f32)(cy - m->top - ta->head);
+        f32 lx = at.x - ta->wpos.x - ta->pad - ta->padx + ta->scrollx - msgindent(v, m);
+        r.at.msg = i;
+        r.at.off = ly<0 || m->collapsed ? 0 : msghit(&g->measure, msgdoc(v, i), ml, lx, ly);
+        if (ly > m->h) r.at.off = (i32)m->text.len;
+        r.hit  = 1;
+        r.body = ly>=0 && ly<=m->h && !m->collapsed;
+    }
+    return r;
+}
+
 // The mouse over a view's text: an invisible button over the visible
 // area, which items made later may overlap, then the place under the
 // mouse, clamped into the visible messages. A click selects there (a
@@ -5086,22 +5172,10 @@ static TextHit textmouse(Gui *g, TextArea *ta, Str name)
 
     TextHit r = {};
     if ((hovered || active) && v->msgs.len) {
-        f32 my = io.MousePos.y;
-        my = my<top ? top : my>bot-1 ? bot-1 : my;
-        f64 cy = ta->scrolly + (my - wpos.y);
-        i32 i  = viewfind(v, ta->margin ? cy - ta->head : cy);
-        if (i >= 0) {
-            ViewMsg   *m  = &v->msgs[i];
-            MsgLayout *ml = msglayout(v, i, &g->measure, ta->width, sc);
-            f32 ly = (f32)(cy - m->top - ta->head);
-            r.at.msg = i;
-            f32 lx = io.MousePos.x - wpos.x - ta->pad - ta->padx + ta->scrollx -
-                     msgindent(v, m);
-            r.at.off = ly<0 || m->collapsed ? 0 : msghit(&g->measure, msgdoc(v, i), ml, lx, ly);
-            if (ly > m->h) r.at.off = (i32)m->text.len;
-            r.hit  = 1;
-            r.body = ly>=0 && ly<=m->h && !m->collapsed;
-        }
+        r = texthit(g, ta, io.MousePos);
+    }
+    if (PHONEPAGE) {
+        return r;  // a finger scrolls, and selects in the page's own copy
     }
 
     // a11y: the mouse's selection, at the place under it
@@ -5232,7 +5306,7 @@ static void drawmsgtext(Gui *g, Arena scratch, ImDrawList *dl, ImDrawListSplitte
     }
     LinkFrom  own  = {};
     LinkFrom *from = 0;
-    if (d->cands.len && !v->msgs[i].prov) {
+    if (d->cands.len && !v->msgs[i].prov && !PHONEPAGE) {
         // Inline code that may name a file, once committed
         if (ta->permsg) {
             own  = filelinkfrom(g->sess, msgcwd(v, i));
@@ -5255,14 +5329,14 @@ static void drawmsgtext(Gui *g, Arena scratch, ImDrawList *dl, ImDrawListSplitte
             mathitems(g, scratch, d, pl, origin, 0);
             ImGui::PopID();
         }
-        if (at && d->blocks[pl->block].type==DOC_IMAGE) {
+        if (at && d->blocks[pl->block].type==DOC_IMAGE && !PHONEPAGE) {
             drawinline(g, scratch, dl, sp, s, at, d, i, pl, origin, sel, alpha, 0);
         } else if (d->blocks[pl->block].chart) {
             drawchart(g, scratch, dl, sp, s, at, v, d, i, pl, origin, sel, mk, alpha, 0);
         }
     }
-    if (v->msgs[i].lines) {
-        return;  // no code blocks, no Copy buttons
+    if (PHONEPAGE || v->msgs[i].lines) {
+        return;  // no code blocks, no Copy buttons: a phone's long press copies
     }
     ImGui::PushID(i);
     for (iz k = 0; k < ml->blocks.len; k++) {
@@ -5307,7 +5381,7 @@ static f32 drawtail(Gui *g, Arena scratch, ImDrawList *dl, ImDrawListSplitter *s
             if (d->maths) {
                 mathitems(g, scratch, d, pl, origin, 1);
             }
-            if (d->blocks[pl->block].type == DOC_IMAGE) {
+            if (d->blocks[pl->block].type==DOC_IMAGE && !PHONEPAGE) {
                 ImgWhere where = {};
                 ImgWhere *at   = msgimages(ta->v, i, &where);
                 drawinline(g, scratch, dl, sp, 0, at, d, i, pl, origin, none, alpha, 1);
@@ -5386,6 +5460,10 @@ static Str linktip(Gui *g, Arena *a, Str link, LinkFrom *from)
 // opens in Files, from where the link is (from, null for nowhere).
 static void followlink(Gui *g, Arena scratch, Str link, LinkFrom *from)
 {
+    if (PHONEPAGE) {
+        pagetell(g, "link", "url", link);
+        return;
+    }
     Arena a = scratch;
     Dest  d = helpdest(&a, link);
     switch (d.kind) {
@@ -5453,9 +5531,9 @@ static Str textlink(Gui *g, Arena scratch, View *v, TextHit hit, u64 *press, i32
     Str   link = {};
     if (hit.hit && hit.body && ImGui::IsItemHovered()) {
         link = doclinkat(msgdoc(v, hit.at.msg), hit.at.off);
-        link = link.len ? link : codelinkat(g, a, v, hit, from);
+        link = PHONEPAGE || link.len ? link : codelinkat(g, a, v, hit, from);
     }
-    if (link.len) {
+    if (link.len && !PHONEPAGE) {
         ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
         if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
             linktipnow(g, &a, linktip(g, &a, link, from));
@@ -5464,7 +5542,7 @@ static Str textlink(Gui *g, Arena scratch, View *v, TextHit hit, u64 *press, i32
     // The release that opens the text's menu, even over a menu open
     // already (which the press closed): what it is over is the menu's.
     // a11y: a menu a tool opens is over no link, and has no file's items
-    if (ImGui::IsMouseReleased(ImGuiMouseButton_Right) &&
+    if (!PHONEPAGE && ImGui::IsMouseReleased(ImGuiMouseButton_Right) &&
             ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenBlockedByPopup)) {
         Str at = hit.hit && hit.body ? doclinkat(msgdoc(v, hit.at.msg), hit.at.off) : Str{};
         at = at.len ? at : codelinkat(g, a, v, hit, from);
@@ -6608,6 +6686,9 @@ static void drawqueue(Gui *g, Arena scratch, GuiSession *s, Slice<QueueShow> sho
             ty += lh;
             dl->AddText(v2(x, ty), g->pal->paneldim, n.cdata, n.cdata+n.len);
         }
+        if (PHONEPAGE && !v->share.steer) {
+            continue;
+        }
         ImGui::SetCursorScreenPos(v2(x + width - bw, top + pad/4));
         ImGui::PushID((i32)q->id);
         ImGui::BeginDisabled(s->unqueue != 0);
@@ -7146,65 +7227,20 @@ static void drawtyping(Gui *g, View *v, f64 y, ImVec2 wpos, f32 scrolly, f32 win
     itemrect(g, RECT_TYPING);
 }
 
-static void drawtranscript(Gui *g)
+static f32  pageask(Gui *, GuiSession *, ViewMsg *, f32 width, b32 draw);  // phonepage.cpp
+static void pagepress(Gui *, TextArea *);
+
+// The session's messages, in what is left of the window: the Transcript,
+// under its bars, and on a phone the whole page.
+static void drawmessages(Gui *g)
 {
     GuiSession *gs = g->sess ? g->sess : &g->nosession;
     View       *v  = g->view;
     f32         sc = g->scale;
     ImGuiStyle &st = ImGui::GetStyle();
 
-    drawsessbar(g);
-    if (gs->readonly && gs->kept.len) {
-        g->bannershown = 1;
-        Arena a    = g->frame;
-        Str   name = gs->kept=="?" ? Str{} : concat(&a, concat(&a, ", ", gs->kept), ",");
-        ImGui::PushStyleColor(ImGuiCol_Text, g->pal->amber);
-        ImGui::TextWrapped("Read-only: this subagent ran in a container%s "
-                           "that is gone. Its transcript was kept here.",
-                           cstr0(&a, name));
-        ImGui::PopStyleColor();
-    } else if (gs->readonly) {
-        g->bannershown = 1;
-        ImGui::PushStyleColor(ImGuiCol_Text, g->pal->amber);
-        if (gs->released) {
-            ImGui::TextWrapped("Read-only: the other Prospero process has let "
-                               "go of this session. Open it again to take it "
-                               "over.");
-        } else {
-            ImGui::TextWrapped("Read-only: another Prospero process has this "
-                               "session open. Its changes show here as it "
-                               "makes them.");
-        }
-        ImGui::PopStyleColor();
-        if (ImGui::Button("Open again")) {
-            guiopen(g, gs);
-        }
-        itemtip("Take the session over, if the other process has let go");
-    }
-    if (g->engineerr.len) {
-        ImGui::PushStyleColor(ImGuiCol_Text, g->pal->bad);
-        Arena a = g->frame;
-        ImGui::TextWrapped("The engine is unavailable: %s", cstr0(&a, g->engineerr));
-        ImGui::PopStyleColor();
-    }
-
-    // Going between find hits is the find bar's and the transcript's
-    // alone (menukeys has the rest)
-    if (g->findopen && ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_G)) {
-        gui_find_next(g, 1);
-    }
-    if (g->findopen && ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiMod_Shift | ImGuiKey_G)) {
-        gui_find_next(g, -1);
-    }
-    if (g->findopen && ImGui::Shortcut(ImGuiKey_F3)) {
-        gui_find_next(g, 1);
-    }
-    if (g->findopen && ImGui::Shortcut(ImGuiMod_Shift | ImGuiKey_F3)) {
-        gui_find_next(g, -1);
-    }
-
     // Its images, each message's from its own folder, on its host
-    if (g->sess) {
+    if (g->sess && !PHONEPAGE) {
         GuiHost *h = g->sess->host;
         viewimages(v, 1, h->kind==GH_REMOTE ? h->uid : 0, hostwin(h), {});
     }
@@ -7264,12 +7300,15 @@ static void drawtranscript(Gui *g)
     for (iz i = v->msgs.len-1; v->asks && i >= 0; i--) {
         ViewMsg *m = &v->msgs[i];
         if (m->role==VIEW_ASK && m->tool->answer==VASK_PENDING) {
-            if (m->tool->qs.len) {
-                f32 h = questionform(g, gs, m, width, 0, 0);
+            if (PHONEPAGE || m->tool->qs.len) {
+                f32 h = PHONEPAGE ? pageask(g, gs, m, width, 0)
+                                  : questionform(g, gs, m, width, 0, 0);
                 v->topsdirty |= h != m->tool->formh;
                 m->tool->formh = h;
             }
-            break;
+            if (!PHONEPAGE) {
+                break;
+            }
         }
     }
 
@@ -7343,6 +7382,10 @@ static void drawtranscript(Gui *g)
         bottom   = 0;
         gs->stick = 0;
         g->findjump = 0;
+    }
+
+    if (PHONEPAGE && pageasked(g, gs, v, width)) {
+        bottom = 1;
     }
 
     // Back or Forward to a place in this view (navapply): its message
@@ -7442,6 +7485,7 @@ static void drawtranscript(Gui *g)
     f64 want = scrolly;
     if (bottom) {
         want = total + pad - winh;  // the scroll range's end, so it sticks
+        want = PHONEPAGE ? pageend(g, gs, v, want) : want;
     } else if (anchor >= 0) {
         want = v->msgs[anchor].top + anchordy;
     }
@@ -7466,6 +7510,9 @@ static void drawtranscript(Gui *g)
     end += v->slack;
     want = want>end ? end : want;
     want = want<0 ? 0 : want;
+    if (PHONEPAGE) {
+        pageseen(g, v, want, winh);
+    }
 
     // The place as drawn, for the next fold
     v->keepy   = want;
@@ -7491,6 +7538,7 @@ static void drawtranscript(Gui *g)
                       ImGuiWindowFlags_AlwaysVerticalScrollbar);
     gs->win = ImGui::GetCurrentWindow();
     ImVec2 wpos = ImGui::GetWindowPos();
+    wpos.y -= PHONEPAGE ? (f32)(i32)g->overscroll : 0;
     scrolly = ImGui::GetScrollY();
     f32 top = wpos.y;
     f32 bot = wpos.y + winh;
@@ -7500,7 +7548,8 @@ static void drawtranscript(Gui *g)
     TextArea ta  = {v, wpos, winh, width, pad, head, scrolly, &g->dragging, &g->scrollto,
                     0, 0, 0, 0, 1};
     TextHit  hit  = textmouse(g, &ta, "Transcript");
-    LinkFrom from = filelinkfrom(g->sess, hit.hit ? msgcwd(v, hit.at.msg) : v->cwd);
+    LinkFrom from = PHONEPAGE ? LinkFrom{}
+                              : filelinkfrom(g->sess, hit.hit ? msgcwd(v, hit.at.msg) : v->cwd);
     Str      link = textlink(g, g->frame, v, hit, &g->linkpress, &g->linkmsg, &from);
     itemrect(g, RECT_TRANSCRIPT);
     if (link.len) {
@@ -7511,7 +7560,9 @@ static void drawtranscript(Gui *g)
         g->menumsg = hit.hit && !asked ? hit.at.msg : -1;  // the popup takes the hover from here on
         g->menuoff = hit.hit && !asked ? hit.at.off : -1;
     }
-    if (begintextmenu(g, g->frame, v, RECT_COPYITEM, asked)) {
+    if (PHONEPAGE) {
+        pagepress(g, &ta);
+    } else if (begintextmenu(g, g->frame, v, RECT_COPYITEM, asked)) {
         b32 onmsg = g->menumsg>=0 && g->menumsg<v->msgs.len;
         if (ImGui::MenuItem("Copy Message", 0, false, onmsg)) {
             copymessage(g, g->menumsg);
@@ -7673,7 +7724,7 @@ static void drawtranscript(Gui *g)
             g->kidstatshown += st.len && m->tool->kidlive && m->tool->kidbusy;
         }
         if (!m->collapsed) {
-            Marks mk = msgmarks(g, v, i);
+            Marks mk = PHONEPAGE ? Marks{} : msgmarks(g, v, i);
             drawmsgtext(g, g->frame, dl, sp, &rta, i, ml, v2(x, y + head), sel, &mk, alpha, 1);
         } else if (m->peek && m->h>0) {
             u32 bg = m->role==VIEW_TOOL ? g->pal->toolbg : g->pal->panel;
@@ -7684,7 +7735,7 @@ static void drawtranscript(Gui *g)
 
         ImGui::PushID(i);
         if (m->role==VIEW_TOOL && m->tool->file.kind==FREF_PATH && m->tool->file.path.len &&
-                path.y > path.x) {
+                path.y>path.x && !PHONEPAGE) {
             // Its file's path, before the header's toggle, which it is over
             toolpathlink(g, v, i, path.x, path.y, y, head, p.y, p.size);
         }
@@ -7789,12 +7840,17 @@ static void drawtranscript(Gui *g)
                           v2(x + t.x, y + head + m->h + pad/4 + t.y), {t.w, t.h}, top, bot);
                 ImGui::PopID();
             }
+        } else if (PHONEPAGE && mfoot>0 && m->role==VIEW_ASK) {
+            ImGui::SetCursorScreenPos(v2(x, y + head + m->h + pad/4));
+            pageask(g, gs, m, w, 1);
         } else if (mfoot>0 && m->role==VIEW_ASK && m->tool->qs.len) {
             ImGui::SetCursorScreenPos(v2(x, y + head + m->h + pad/4));
             questionform(g, gs, m, w, 1, i==lastask);
         } else if (mfoot>0 && m->role==VIEW_ASK) {
             ImGui::SetCursorScreenPos(v2(x, y + head + m->h + pad/4));
             drawaskbuttons(g, gs, m, i==lastask);
+        } else if (PHONEPAGE && mfoot>0 && m->role==VIEW_REWIND) {
+            // No buttons (View.norewind)
         } else if (mfoot>0 && m->role==VIEW_REWIND && m->card->kind=="cut") {
             ImGui::SetCursorScreenPos(v2(x, y + head + m->h + pad/4));
             drawcutundo(g, gs, m);
@@ -7803,7 +7859,7 @@ static void drawtranscript(Gui *g)
             drawcontinue(g, gs);
         } else if (mfoot>0 && taskfoot(m)) {
             // A task row's progress, drawn above
-        } else if (mfoot > 0) {
+        } else if (mfoot>0 && !PHONEPAGE) {
             ImGui::SetCursorScreenPos(v2(x, y + head + m->h + pad/4));
             drawforce(g, gs, m);
         }
@@ -7819,14 +7875,18 @@ static void drawtranscript(Gui *g)
         // longer the current one
         drawqueue(g, g->frame, gs, shows, tail0, wpos, scrolly, winh, width, pad);
     }
-    if (!v->msgs.len && !shows.len && nosetup(g)) {
+    if (PHONEPAGE) {
+        // The page says what is empty
+    } else if (!v->msgs.len && !shows.len && nosetup(g)) {
         drawsetup(g, wpos, winh, width + 2*pad);
 #if !PROSPERO_ITCH
     } else if (!v->msgs.len && !shows.len) {
         drawgreeting(g, wpos, winh, width + 2*pad);
 #endif
     }
-    textkeys(g, g->frame, v);
+    if (!PHONEPAGE) {
+        textkeys(g, g->frame, v);
+    }
 
     // A message folded by hand keeps its place even at the end, where
     // following the end would carry it down
@@ -7836,10 +7896,70 @@ static void drawtranscript(Gui *g)
     ImGui::PopID();
     ImVec2 tr0 = ImGui::GetItemRectMin();
     ImVec2 tr1 = ImGui::GetItemRectMax();
-    drawfind(g, v, scrolly, tr0, tr1);
-    if (g->sess == gs) {
+    if (!PHONEPAGE) {
+        drawfind(g, v, scrolly, tr0, tr1);
+    }
+    if (!PHONEPAGE && g->sess==gs) {
         drawtoast(g, gs, tr0, tr1);
     }
+}
+
+static void drawtranscript(Gui *g)
+{
+    GuiSession *gs = g->sess ? g->sess : &g->nosession;
+    f32         sc = g->scale;
+
+    drawsessbar(g);
+    if (gs->readonly && gs->kept.len) {
+        g->bannershown = 1;
+        Arena a    = g->frame;
+        Str   name = gs->kept=="?" ? Str{} : concat(&a, concat(&a, ", ", gs->kept), ",");
+        ImGui::PushStyleColor(ImGuiCol_Text, g->pal->amber);
+        ImGui::TextWrapped("Read-only: this subagent ran in a container%s "
+                           "that is gone. Its transcript was kept here.",
+                           cstr0(&a, name));
+        ImGui::PopStyleColor();
+    } else if (gs->readonly) {
+        g->bannershown = 1;
+        ImGui::PushStyleColor(ImGuiCol_Text, g->pal->amber);
+        if (gs->released) {
+            ImGui::TextWrapped("Read-only: the other Prospero process has let "
+                               "go of this session. Open it again to take it "
+                               "over.");
+        } else {
+            ImGui::TextWrapped("Read-only: another Prospero process has this "
+                               "session open. Its changes show here as it "
+                               "makes them.");
+        }
+        ImGui::PopStyleColor();
+        if (ImGui::Button("Open again")) {
+            guiopen(g, gs);
+        }
+        itemtip("Take the session over, if the other process has let go");
+    }
+    if (g->engineerr.len) {
+        ImGui::PushStyleColor(ImGuiCol_Text, g->pal->bad);
+        Arena a = g->frame;
+        ImGui::TextWrapped("The engine is unavailable: %s", cstr0(&a, g->engineerr));
+        ImGui::PopStyleColor();
+    }
+
+    // Going between find hits is the find bar's and the transcript's
+    // alone (menukeys has the rest)
+    if (g->findopen && ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_G)) {
+        gui_find_next(g, 1);
+    }
+    if (g->findopen && ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiMod_Shift | ImGuiKey_G)) {
+        gui_find_next(g, -1);
+    }
+    if (g->findopen && ImGui::Shortcut(ImGuiKey_F3)) {
+        gui_find_next(g, 1);
+    }
+    if (g->findopen && ImGui::Shortcut(ImGuiMod_Shift | ImGuiKey_F3)) {
+        gui_find_next(g, -1);
+    }
+
+    drawmessages(g);
 
     if (g->opendeny) {
         ImGui::OpenPopup("##denynote");
@@ -8691,6 +8811,9 @@ static b32 spellmenuitems(Gui *g, Arena a, GuiSession *s, ImGuiID id)
 // since the menu's items come after it.
 static void fieldmenu(Gui *g, Arena a, char const *buf, b32 fixed)
 {
+    if (PHONEPAGE) {
+        return;
+    }
     ImGuiID id = ImGui::GetItemID();
     if (!id) {
         return;

@@ -16,6 +16,7 @@ static Str hrrender(Arena *a, HttpAsk r)
         Str v;
     } parts[] = {
         {" host=", r.host}, {" origin=", r.origin}, {" proto=", r.proto}, {" key=", r.key},
+        {" match=", r.match}, {" worker", r.worker ? Str("") : Str{}},
     };
     for (iz i = 0; i < countof(parts); i++) {
         if (parts[i].v.data) {
@@ -115,6 +116,9 @@ static void test_httpreq(Test *t)
          "400"},
         {"zero", "POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 0\r\n\r\n",
          "POST / host=h length=0 body@47"},
+        {"page", "GET / HTTP/1.1\r\nHost: h\r\nif-none-match:  \"1-2\"\r\n"
+                 "Service-Worker: script\r\n\r\n",
+         "GET / host=h match=\"1-2\" worker body@74"},
         {"chunked", "POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n", "501"},
     };
     for (iz i = 0; i < countof(tests); i++) {

@@ -383,15 +383,17 @@ static void test_srvstream(Test *t)
     mailpost(s.sv->in, PHONES_REPLY, (u64)s.asked,
              R"({"ok":1,"top":"20261227-222558-5e86","lastseq":2})", 1);
     mailpost(s.sv->in, PHONES_STATE, (u64)s.asked, "{\"ev\":\"live\"}\n", 1);
+    mailpost(s.sv->in, PHONES_STATE, (u64)s.asked, {}, 1);
     mailpost(s.sv->in, PHONES_STATE, (u64)s.asked+1, "{\"ev\":\"another's\"}\n", 1);
     mailpost(s.sv->in, PHONES_LIVE, hash(phsid), "{\"ev\":\"delta\"}\n", 1);
     mailpost(s.sv->in, PHONES_LIVE, hash(phsid2), "{\"ev\":\"elsewhere\"}\n", 1);
     phround(&s);
     expect(t, "srvopen", phtook(&s, e), concat(&s.perm, hello, R"({"sessions":[1]}
-{"open":{"sid":"S","lastseq":2,"from":0}}
+{"open":{"sid":"S","lastseq":2,"from":0,"bytes":135}}
 {"sid":"S","seq":1,"a":1}
 {"sid":"S","seq":2,"a":2}
 {"ev":"live"}
+{"now":{"seq":2}}
 {"ev":"delta"}
 )"));
     phlogged(&s, phsid, 3);
@@ -407,7 +409,7 @@ static void test_srvstream(Test *t)
     mailpost(s.sv->in, PHONES_STATE, (u64)s.asked, "{\"ev\":\"queue\"}\n", 1);
     phround(&s);
     expect(t, "srvopen.from", phtook(&s, f), concat(&s.perm, hello, R"({"sessions":[1]}
-{"open":{"sid":"S","lastseq":3,"from":2}}
+{"open":{"sid":"S","lastseq":3,"from":2,"bytes":135}}
 {"sid":"S","seq":3,"a":3}
 {"ev":"queue"}
 )"));
@@ -418,7 +420,7 @@ static void test_srvstream(Test *t)
     // A fifth takes the oldest's place
     Conn *g = phopen(&s, R"({"sid":"20261227-222558-5e86","seq":4})", 3);
     expect(t, "srvopen.ahead", phtook(&s, g), concat(&s.perm, hello, R"({"sessions":[1]}
-{"open":{"sid":"S","lastseq":3,"from":0}}
+{"open":{"sid":"S","lastseq":3,"from":0,"bytes":135}}
 {"sid":"S","seq":1,"a":1}
 {"sid":"S","seq":2,"a":2}
 {"sid":"S","seq":3,"a":3}

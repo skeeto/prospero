@@ -1286,6 +1286,53 @@ static void test_view(Test *t)
     }
 }
 
+// Phones: which one a message or an answer came from, and how the session
+// is shared with them.
+static void test_viewphones(Test *t)
+{
+    Arena a = t->perm;
+    View *v = testview(&a);
+    static struct { Str ev; Str label; } users[] = {
+        {R"("text":"a")", ""},
+        {R"("text":"b","phone":"Galaxy S22")", "You (from Galaxy S22)"},
+        {R"("text":"c","via":"queue","phone":"Galaxy S22")", "You (queued, from Galaxy S22)"},
+        {R"-("text":"d","via":"steer","phone":"A (B)")-", "You (steering, from A (B))"},
+        {R"("text":"e","via":"steer")", "You (steering)"},
+    };
+    for (iz i = 0; i < countof(users); i++) {
+        Buf b(&a, 256);
+        print(&b, R"({"sid":"s","seq":)");
+        print(&b, (i64)i + 1);
+        print(&b, R"(,"ts":0,"ev":"user",)");
+        print(&b, users[i].ev);
+        print(&b, "}");
+        apply(v, a, finish(&b));
+        expect(t, "viewphone.user", v->msgs[v->msgs.len-1].label, users[i].label);
+        expect(t, "viewphone.steers", istr(&a, v->msgs[v->msgs.len-1].steers), istr(&a, i>=3 ? 1 : 0));
+    }
+    apply(v, a, R"({"sid":"s","seq":6,"ts":0,"ev":"ask","req":"r1","call":"c1","kind":"path",)"
+                R"("tool":"read","path":"/x"})");
+    apply(v, a, R"({"sid":"s","ts":0,"ev":"share","on":1,"until":86400000,"steer":1,)"
+                R"("ask":{"req":"r1","allow":0,"why":"no reading there"}})");
+    expect(t, "viewshare.on", istr(&a, v->share.on), istr(&a, 1));
+    expect(t, "viewshare.until", istr(&a, v->share.until), istr(&a, 86400000));
+    expect(t, "viewshare.steer", istr(&a, v->share.steer), istr(&a, 1));
+    expect(t, "viewshare.req", v->share.req, "r1");
+    expect(t, "viewshare.allow", istr(&a, v->share.allow), istr(&a, 0));
+    expect(t, "viewshare.no", v->share.no, "no reading there");
+    apply(v, a, R"({"sid":"s","seq":7,"ts":0,"ev":"answer","req":"r1","decision":"deny",)"
+                R"("by":"user","note":"","phone":"Galaxy S22"})");
+    expect(t, "viewphone.answer", v->msgs[v->msgs.len-1].tool->phone, "Galaxy S22");
+    apply(v, a, R"({"sid":"s","ts":0,"ev":"share","on":1,"until":86400000,"steer":0,)"
+                R"("why":"Bypass mode is on"})");
+    expect(t, "viewshare.bypass", v->share.why, "Bypass mode is on");
+    expect(t, "viewshare.bypass.steer", istr(&a, v->share.steer), istr(&a, 0));
+    expect(t, "viewshare.bypass.req", v->share.req, "");
+    apply(v, a, R"({"sid":"s","ts":0,"ev":"share","on":0})");
+    expect(t, "viewshare.off", istr(&a, v->share.on), istr(&a, 0));
+    expect(t, "viewshare.off.why", v->share.why, "");
+}
+
 // The M4 records: the panels' todo list, jobs, snapshots and rewinds,
 // instruction files; cards for compactions and rewinds; notices; turns
 // a session began by itself; the liveness of queues, subagents and

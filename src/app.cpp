@@ -62,6 +62,15 @@
 //
 // This is free and unencumbered software released into the public domain.
 
+// The phones' page (phonepage.cpp) is a build of its own, which draws a
+// session's messages with this same code. Where this is 1, what a phone
+// has no use for is left out, with all that only that needs.
+#if PROSPERO_PHONEPAGE
+enum : i32 { PHONEPAGE = 1 };
+#else
+enum : i32 { PHONEPAGE = 0 };
+#endif
+
 #include "sched.cpp"
 #include "highlight.cpp"
 #include "chart.cpp"   // pure: Vega-Lite specs to scenes (chartui.cpp draws them)
@@ -3356,6 +3365,8 @@ struct Gui {
     Nav                nav;          // back and forward through jumps (navgui.cpp)
     i32                navpane;      // the pane last focused (navtrack)
     NavTo              navto;        // a transcript place to go back to
+    struct Page       *page;         // on a phone (phonepage.cpp)
+    f32                overscroll;   //   px its messages show past an edge, + past the end
     f32                navhelpy;     // and Help's scroll, while navhelp
     b32                navhelp;
     b32                newmine;      // newid is a session the user asked for
@@ -3385,6 +3396,9 @@ static void guilog(Gui *g, Str msg)
     msg = takehead(cuthead(line, pre.len), msg.len);
     if (!g->detached) {
         os_print(g->os, 2, line);  // else it is the log already
+    }
+    if (PHONEPAGE) {
+        return;
     }
     if (g->logfd >= 0) {
         os_logwrite(g->os, g->logfd, line);
@@ -3599,11 +3613,15 @@ static EvOut cmdopen(Gui *g, Buf *b, i32 cmd, GuiSession *s, GuiHost *h = 0)
         putstr(&w.json, s->sid);
     }
     g->cmdhost = s ? s->host : h ? h : g->main;
-    request(g, id, cmd, s, g->cmdhost);
+    if (!PHONEPAGE) {
+        request(g, id, cmd, s, g->cmdhost);  // the page's script takes its reply
+    }
     return w;
 }
 
 static void fakecommand(Gui *g, Arena scratch, Str line);
+static void pagecommand(Gui *, Arena, Str line);  // phonepage.cpp
+static void pageanswered(Gui *, Str req);
 
 // Whether commands can go out: the window draws (Win32: from inside
 // os_guiopen) before the engine starts.
@@ -3634,6 +3652,10 @@ static void cmdsend(Gui *g, EvOut *w, Arena scratch)
         // The copy was taken before evend, which may have grown the
         // buffer in place into it
         scratch.beg = past;
+    }
+    if (PHONEPAGE) {
+        pagecommand(g, scratch, cuttail(line, 1));
+        return;
     }
     GuiHost *h     = g->cmdhost;
     b32      quiet = g->cmdquiet;
@@ -5396,6 +5418,7 @@ static void imgrequest(Gui *g)
 
 static void imgdone(Gui *g, Image *p, Str err);
 static void imgunkeep(Gui *, ImgView *);
+static void pageimage(Gui *, Str path);  // phonepage.cpp
 
 // Start the next fetch, if none runs: the Screenshot window's first,
 // then the thumbnail drawn latest.
@@ -5433,6 +5456,10 @@ static void imgnext(Gui *g)
     }
     if (imgis(m->view.s, &m->view.path, f->s, path)) {
         m->view.state = IMG_FETCH;
+    }
+    if (PHONEPAGE) {
+        pageimage(g, path);  // which answers with the pixels (imgdone)
+        return;
     }
     f->r = os_reserve(g->os, IMG_REGION);
     if (!f->r) {
@@ -5480,8 +5507,8 @@ static void imgdone(Gui *g, Image *p, Str err)
             continue;
         }
         Thumb  tp = thumbpixels(g, p->width, p->height);
-        i32    tw = (i32)tp.w;
-        i32    th = (i32)tp.h;
+        i32    tw = PHONEPAGE ? p->width  : (i32)tp.w;  // made small by the browser
+        i32    th = PHONEPAGE ? p->height : (i32)tp.h;
         Arena  a  = f->mem;
         u8    *px = tw==p->width && th==p->height ? p->rgba :
                     shrink(&a, p->rgba, p->width, p->height, tw, th);
@@ -6000,6 +6027,8 @@ static Str pausewhy(Gui *g, GuiSession *s, b32 cont)
         return "Another process has this session open";
     } else if (!hostcap(s->host, "pause")) {
         return "This host's engine is too old to pause; update the engine";
+    } else if (PHONEPAGE && !v->share.steer) {
+        return "Only at the computer";
     } else if (!cont && !v->busy) {
         return "Nothing runs to pause";
     } else if (!cont && v->paused) {
@@ -6049,7 +6078,8 @@ static b32 bgrow(ViewTool *t)
 static b32 canbackground(GuiSession *s)
 {
     View *v = s ? s->view : 0;
-    if (!v || !v->busy || s->readonly || !hostcap(s->host, "background")) {
+    if (!v || !v->busy || s->readonly || !hostcap(s->host, "background") ||
+        (PHONEPAGE && !v->share.steer)) {
         return 0;
     }
     for (iz i = v->msgs.len-1; i>=0 && i>=v->msgs.len-256; i--) {
@@ -6512,6 +6542,9 @@ static void guianswerq(Gui *g, GuiSession *s, ViewTool *t, QForm *f, b32 skip)
     }
     f->sent = 1;
     cmdsend(g, &w, a);
+    if (PHONEPAGE) {
+        pageanswered(g, t->req);
+    }
 }
 
 // Put back the files write and edit changed: from a call's on (call),
@@ -15795,7 +15828,9 @@ static void fontsize(Gui *g)
     g->nosession.sizeat.dy *= ratio;
     g->nosession.view->topsdirty = 1;
     cachereset(g->vcache, 1);  // layouts for the old font size
-    filesfont(g);
+    if (!PHONEPAGE) {
+        filesfont(g);
+    }
     if (g->chart.view.r) {
         cachereset(g->chart.view.c, 1);
     }
@@ -37528,7 +37563,7 @@ static void loadfonts(Gui *g)
     g->measure.advance = fontadvance;
     g->measure.font    = fontmetrics;
     g->measure.ctx     = f;
-    g->measure.image   = inlinebox;
+    g->measure.image   = PHONEPAGE ? 0 : inlinebox;
     g->measure.chart   = chartboxhook;
     g->measure.imgctx  = g;
 }
@@ -38471,3 +38506,5 @@ static i32 gui_main(Os *os, Arena mem, Str *args, i32 nargs)
     ImGui::DestroyContext();
     return 0;
 }
+
+#include "phonepage.cpp"  // after all it stands in for
