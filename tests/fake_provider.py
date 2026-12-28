@@ -6979,6 +6979,15 @@ def sc_title_fork_title(model, n, req):
     yield from answer(model, "**Title: Fix the parser's crash.**")
 
 
+def sc_title_cut(model, n, req):
+    # For a second, if asked to
+    yield S.head()
+    for _ in range(10 if "slowly" in (last_user_text(req) or "") else 1):
+        yield from text(model, "Well. ", 1)
+        yield S.sleep(0.1)
+    yield from finish(model)
+
+
 sc_title_titler = sc_title_fork
 sc_title_skill = sc_title_fork
 sc_title_none = sc_title_fork
@@ -7004,6 +7013,7 @@ def sc_title_slow_title(model, n, req):
 
 
 sc_title_yield_title = sc_title_slow_title
+sc_title_cut_title = sc_title_slow_title
 
 
 def sc_title_rename_title(model, n, req):

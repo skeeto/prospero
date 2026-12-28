@@ -33736,6 +33736,9 @@ static Queued queuedcopy(Arena *a, Queued q)
 static Session *reload(Engine *e, Arena scratch, Session *s,
                        Slice<Notice> back = {}, i64 untold = 0)
 {
+    // First a title's or a warm's request, if one is under way or in line:
+    // with the session gone, its place would never be given back
+    asideend(s, scratch);
     Slice<Notice> keep = {};
     for (iz i = 0; i < back.len; i++) {
         keep = push(&scratch, keep, noticecopy(&scratch, back[i]));

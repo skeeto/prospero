@@ -15479,6 +15479,49 @@ def title_yield(t):
     t.check(rc == 0, f"headless exit {rc}")
 
 
+@scenario(conf={"max_concurrent": 1}, bound=40)
+def title_cut(t):
+    """A rewind while the session's title is asked for, or while that waits
+    in line behind another session's turn, gives its place at the
+    endpoint back, or in line: where requests go one at a time, the next
+    turns there go at once, in either session."""
+    h = t.headless()
+    try:
+        a, b = msgnew(t, h), msgnew(t, h)
+
+        def go(sid, turn, text="go on"):
+            start = time.monotonic()
+            h.send("prompt", sid=sid, text=text)
+            t.check(turnend(h, sid, turn)["why"] == "done" and
+                    time.monotonic() - start < 10, f"turn {turn} of {sid}: at once")
+
+        h.send("prompt", sid=a, text=LONG_PROMPT + " slowly")
+        h.wait(lambda e: e.get("ev") == "delta" and e.get("sid") == a)
+        h.send("prompt", sid=b, text="slowly")  # waits behind it
+        turnend(h, a, 1)
+        h.wait(lambda e: e.get("ev") == "delta" and e.get("sid") == b)
+        t.check(not t.titles(), "a's title waits")
+        r = h.call("cut", sid=a, turn=1)
+        t.check(r.get("ok") == 1, f"rewound: {r}")
+        t.check(turnend(h, b, 1)["why"] == "done", "b's turn")
+        go(b, 2)
+
+        go(a, 2, LONG_PROMPT)
+        t.check(waitfor(t.titles, 10), "asked")
+        r = h.call("cut", sid=a, turn=2)
+        t.check(r.get("ok") == 1, f"rewound: {r}")
+        go(b, 3)
+        r = h.call("uncut", sid=a)
+        t.check(r.get("ok") == 1, f"undone: {r}")
+        go(a, 3)
+        ev = titled(h, a)
+        t.check(ev.get("text") == "Titled at last" and len(t.titles()) == 2,
+                f"asked again {ev}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
 @scenario(bound=20)
 def title_rename(t):
     """Renamed while its title is asked for: the user's title stays."""
