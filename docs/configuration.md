@@ -1385,7 +1385,8 @@ which the agent reads at its next request, as it reads a job's end. The
 notice may also start a turn, if the session is idle, within `[tools]
 auto_resume`'s turns an hour. The session needn't be open: Prospero
 loads it, as for another session's message, and the turn runs with
-nobody watching, so what would ask you is denied, while what the
+nobody watching, so what would ask you is denied, or waits for you if
+the session is [shared with mobile devices](mobile.md), while what the
 session's mode and grants allow runs. A session that is archived, in
 the Trash, or open in another Prospero gets none, nor does one whose log
 has grown past 512 MiB (32 in a 32-bit build), which would otherwise

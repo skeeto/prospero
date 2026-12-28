@@ -51,6 +51,8 @@ After no arguments, this is the second most common way to run Prospero.
   the screen
 - [Remote and background hosts](docs/remote.md): engines on other
   machines over ssh, and sessions that outlive the window
+- [Mobile](docs/mobile.md): reading, prompting and answering a session
+  from your mobile device
 - [Windows notes](docs/windows.md)
 - [Building](docs/building.md): building from source, and releases
 - [Development](docs/development.md): tests, and evals for comparing

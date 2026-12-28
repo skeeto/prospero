@@ -299,7 +299,8 @@ A plugin may work by itself for as long as Prospero runs, as to wait for
 mail, and leave a session's agent a notice when something comes. That
 may start a turn if the session is idle, as a job's end does (`[tools]
 auto_resume`), also in a session that isn't open. Nobody watches such a
-turn, so what would ask you is denied, but what the session may do
+turn, so what would ask you is denied, or waits for you if the session
+is [shared with mobile devices](help:mobile), but what the session may do
 without asking, it does: mind that before you have an agent wait for
 what strangers may send. Once it has read such text, it can't message
 your other sessions, nor save memories, until you write to it again or
@@ -590,7 +591,9 @@ through this computer, which keeps its secrets
   once none does. A session waiting for your answer, or paused, doesn't
   count. The display still turns off as it would, and a window kept
   running in the background lets go. On Linux it asks the desktop
-  portal (GNOME, KDE), else logind. Off by default.
+  portal (GNOME, KDE), else logind. Off by default. While a session is
+  [shared with mobile devices](help:mobile), the computer is kept from
+  going to sleep either way, in the background too.
 - **[`[ui] accessibility`](settings:ui#accessibility)**: what assistive
   tools (dictation, voice control, screen readers) see of the window:
   its panes, its controls and the text being edited. `auto`, the
@@ -628,6 +631,6 @@ through this computer, which keeps its secrets
   this computer (unset by default: nothing listens), and `port`, where
   that finds Prospero here (8731). With a `url`, or a mobile device
   paired, Prospero has that port for as long as it runs, so that no other
-  program can take it.
+  program can take it. See [Mobile](help:mobile).
 - **`[desktop]`**: see [Desktop control](help:desktop).
 - **`[web]`**: see [Web search](help:web).

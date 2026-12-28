@@ -82,6 +82,9 @@ static u8 const help13[] = {
 static u8 const help14[] = {
     #embed "../assets/help/14-news.md"
 };
+static u8 const help15[] = {
+    #embed "../assets/help/15-mobile.md"
+};
 static u8 const helpskillbytes[] = {
     #embed "../assets/skills/prospero/SKILL.md"
 };
@@ -97,6 +100,7 @@ enum : i32 {
     HELP_INSTRUCTIONS,
     HELP_JOBS,
     HELP_HOSTS,
+    HELP_MOBILE,
     HELP_DESKTOP,
     HELP_MCP,
     HELP_WEB,
@@ -109,8 +113,8 @@ enum : i32 {
 
 static Str helpnames[] = {
     "start", "sessions", "permissions", "plan", "instructions", "jobs",
-    "hosts", "desktop", "mcp", "web", "config", "keys", "trouble",
-    "news",
+    "hosts", "mobile", "desktop", "mcp", "web", "config", "keys",
+    "trouble", "news",
 };
 static_assert(countof(helpnames) == HELP_COUNT);
 
@@ -125,6 +129,7 @@ static Str helptext(i32 i)
     case HELP_INSTRUCTIONS: return {(u8 *)help05, countof(help05)};
     case HELP_JOBS:         return {(u8 *)help06, countof(help06)};
     case HELP_HOSTS:        return {(u8 *)help07, countof(help07)};
+    case HELP_MOBILE:       return {(u8 *)help15, countof(help15)};
     case HELP_DESKTOP:      return {(u8 *)help08, countof(help08)};
     case HELP_MCP:          return {(u8 *)help09, countof(help09)};
     case HELP_WEB:          return {(u8 *)help10, countof(help10)};

@@ -1,0 +1,134 @@
+# Mobile
+
+A session can be shared with a mobile device, whose browser then shows its
+transcript as it grows, and sends it prompts and answers. Prospero
+serves the page itself: there is no app, no account, and no server of
+anybody else's. Help has a page on setting it up and using it (Mobile).
+This one is on how it works, and what keeps it yours.
+
+    $ tailscale serve --bg 8731
+
+brings a mobile device to the page over HTTPS, in your own Tailscale
+network. An HTTPS proxy of your own does too, or `ssh -L
+8731:127.0.0.1:8731` from a mobile device with a terminal, which needs no
+HTTPS (`[mobile] url = http://localhost:8731`). Share with mobile, in a
+session's menu, asks for the address the first time, keeps it as `[mobile]
+url`, and pairs the device by a QR code. On an iPhone, Safari and the page
+it added to the Home Screen share nothing, so each is paired for itself,
+with a code of its own, which Safari offers to copy for the other.
+`prospero mobile` lists the paired mobile devices, and `prospero mobile
+revoke NAME` unpairs one, with no window or engine running, so also over
+ssh when the device is lost.
+
+The page is built with Emscripten, which a build needs only for this
+([Building](building.md#the-page-for-mobile-devices)). A program without
+it offers no sharing.
+
+## Who gets in
+
+The server (`src/phoneserve.cpp`) listens on 127.0.0.1 and ::1 alone,
+and speaks HTTP/1.1 (`src/httpreq.cpp`): what isn't plainly a request is
+refused rather than guessed at. A request must name the host of `[mobile]
+url`, or this computer, and where the browser says which page sent it
+(`Origin`), that must be the server's own.
+
+A mobile device is paired once. The dialog shows a code of 16 random
+bytes, in the fragment of an address (`https://.../#CODE`), which a
+browser keeps to itself. It is good for one mobile device, for two
+minutes, and for no longer than the dialog shows it. For it the device
+gets a key of 32 random bytes, which its browser stores and sends with
+each request in a header of its own, never as a cookie, so that no other
+page can have it sent. The computer keeps only the key's SHA-256, in a
+file for each device (`phones/` in the state directory). Without the file
+the key opens nothing, and a stream that is open ends. The page then shows
+nothing of a session any more. It keeps the key, though, and what was
+typed and not sent, as it may have met another Prospero at that port,
+until it is paired again, or unpaired on the device itself.
+
+What passes the requests on sees them as they are. `tailscale serve`
+does so on this computer itself, so nobody between it and the device can
+read them. Its `funnel` puts the address on the open internet, where the
+key is all that keeps others out: use `serve`.
+
+## What a mobile device may do
+
+Nothing is shared until you share it, at the computer. A mobile device
+then gets that session's log and what comes after, with images and the
+output of tools, and those of its subagents, but no fork and no side
+chat of it. It lists the subagents that Prospero has in memory: those at
+work, and for some minutes after. It gets no other files, no settings
+and no terminal, and can't change the session's mode, model or shell.
+
+A mobile device counts as you, as far as the session's sandbox reaches
+(`src/share.cpp`). It may prompt the session, stop, pause and resume it,
+stop its background jobs, end the sharing, answer the agent's questions,
+approve a plan, and deny anything. The page lets nobody allow what they
+can't have read: an ask taller than the screen is shown from its first
+line. A mobile device may allow what the session's own commands could do
+with no ask: read a file outside the folder, say, or reach the web where
+they have the whole network. What the sandbox doesn't hold waits for you
+at the computer: a write elsewhere, an MCP server, the desktop, a subagent
+on another host, a `[command]`, a container with a copy of a folder. A
+mobile device allows nothing for good. What you have allowed for good at
+the computer stays allowed, but for the desktop and subagents on other
+hosts, which ask again while a mobile device may steer the session.
+
+Where there is no sandbox, in Bypass mode or with commands outside it, a
+mobile device only reads, stops, denies, and ends the sharing.
+
+The session's agent can still message your other sessions, as any agent
+can, and what those do is held by their own sandboxes. Share with mobile
+says so before you share, with how many of them run without one, and
+what the shared session's agent may do beyond its sandbox with no ask.
+
+While it is shared, a session counts as attended: what its agent asks
+waits, with no deadline, and a notification at the computer tells of it
+there too. Closing the session leaves it at work, its background jobs
+too, and closing the window can leave Prospero running in the background
+for it. The computer is kept from going to
+sleep by itself. Sharing ends when you say so, here or on a mobile device,
+when the session is archived or deleted, and once no mobile device has had
+it open for a day.
+
+## The port
+
+Whatever has the port gets the devices' keys, so Prospero has it from the
+moment there is a `[mobile] url`, or a mobile device is paired, for as
+long as it runs, whether anything is shared or not. It has the port for
+itself alone or not at all: finding another program there, it serves no
+mobile device, says so, and marks the devices paired until then, whose
+keys that program may have heard, to be paired again. Another Prospero of
+yours, with another state directory, can't be told from such a program,
+and brings the same alarm: give each a `port` of its own.
+
+The agent's commands are kept off the port where the sandbox can keep
+them off one ([Configuration](configuration.md#the-sandbox)), and from
+Tailscale's settings, by which they could send your mobile device
+elsewhere. On a Mac that takes the app from Tailscale's own site: the
+settings of the App Store's can't be hidden. While no Prospero runs, any
+program on this computer can take the port, another account's too, and
+hear what a mobile device sends as its page is opened. Where others use
+the computer, turn `tailscale serve` off, or unpair the devices, before
+you quit.
+
+## The page
+
+Its files are in `assets/phone`, with nothing from anywhere else, and
+its content policy lets it load and reach nothing but its own address.
+The list of sessions, the prompt box and the sheets are HTML. The
+transcript is drawn by the window's own code, compiled to WebAssembly
+(`src/phonepage.cpp`, `src/main_web.cpp`), so Markdown, diagrams, math,
+code and tool rows look as they do in the window. It runs in a worker
+that draws by WebGL 2 where the browser has that, else on the page's own
+thread. It takes iOS 16, Chrome 97, Firefox 102, or later.
+
+The server never makes the engine wait for a mobile device. A mobile
+device that comes back, or falls behind, is sent what it lacks from the
+session's log, and a prompt sent while the connection broke goes again by
+a name of its own, so that it arrives once.
+
+The page shows what waits for you while it is open, and sends no
+notifications. The example plugin `ntfy` does, for every session
+([Plugins](../plugins/README.md)). It is built from source, and sends
+the beginning of what the agent asks, up to 400 bytes, through a server
+that you name: on ntfy.sh, whoever knows the topic can read it.

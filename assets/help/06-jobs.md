@@ -54,7 +54,9 @@ runs, is told plainly to stop and end its turn. A turn that ends saying
 it will wait for a job it started isn't pushed to go on, nor one that
 waits for news from a plugin it used.
 
-Closing a session stops its jobs, and so does quitting. Another
+Closing a session stops its jobs, and so does quitting. While it is
+[shared with mobile devices](help:mobile), they go on as you close it,
+until the sharing ends. Another
 session's message or a plugin's news may start a turn in a session that
 isn't open. What that leaves running goes on, and its end starts the
 next turn, until you open the session and close it.

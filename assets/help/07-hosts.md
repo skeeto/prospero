@@ -10,17 +10,19 @@ there, and so is its configuration. The window only shows it.
 
 ## Background hosts
 
-Closing the window while turns run asks what to do: Stop the sessions
-and quit, or Keep running in background. In the background this
-process keeps running its sessions, unattended (their asks are
-denied), with a tray icon whose menu opens the window again, stops all
-sessions, or quits. Launching Prospero again brings the window back.
+Closing the window while turns run, or while a session is [shared with
+mobile devices](help:mobile), asks what to do: Stop the sessions and quit,
+or Keep running in background. In the background this process keeps
+running its sessions, unattended (their asks are denied, but for those of
+shared sessions, which wait for a mobile device), with a tray icon whose
+menu opens the window again, stops all sessions, or quits. Launching
+Prospero again brings the window back.
 
 `prospero serve` runs an engine as a background host from a terminal.
-A host with no client and nothing running exits after `[host]
-idle_exit` seconds (600 by default). The Hosts pane lists those on
-this computer, under This computer, each with a Stop button; Look
-again looks for new ones.
+A host with no client, nothing running and no session shared with
+mobile devices exits after `[host] idle_exit` seconds (600 by default).
+The Hosts pane lists those on this computer, under This computer, each
+with a Stop button; Look again looks for new ones.
 
 ## Remote hosts
 

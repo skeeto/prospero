@@ -46,7 +46,9 @@ seconds (60 by default). **Keep waiting**, at the card's top right,
 drops the countdown for that one ask, which then waits until you answer
 it. Set to 0, every ask waits until you answer. Either way that holds
 while a window has the session open; with none, asks are denied at
-once. Its buttons:
+once. While a session is [shared with mobile devices](help:mobile), its
+asks wait until they are answered, open in a window or not. The card's
+buttons:
 
 - **Allow** lets this one call go ahead.
 - **Always allow DIR (read)**, or **(write)**, set apart from Allow,
@@ -328,13 +330,15 @@ How each system holds them differs a little:
 - **sshd, mail, names and printing** (ports 22, 25, 53 and 631) stay
   out of reach with `localhost`, as they lead beyond this computer, but
   on Windows, which cannot tell ports apart.
-- **The devices' port** (`[mobile]`), once it has a `url` or a mobile
-  device is paired, is kept from commands: on macOS with each `network`,
-  on Linux with `localhost`. Where another program has it all the same, as
-  a command from before may, Prospero serves no mobile device, and says
-  so. Nor can a command then change Tailscale's settings, and so have what
-  your mobile device sends brought to a port of its own, unless `[sandbox]
-  services` names `tailscale`.
+- **The port of your [mobile devices](help:mobile)** (`[mobile]`), once it
+  has a `url` or a mobile device is paired, is kept from commands: on
+  macOS with each `network`, on Linux with `localhost`. Where another
+  program has it all the same, as a command from before may, Prospero
+  serves no mobile device, and says so. Nor can a command then change
+  Tailscale's settings, and so have what your mobile device sends brought
+  to a port of its own, unless `[sandbox] services` names `tailscale`. On
+  a Mac that doesn't hold for the App Store's Tailscale, nor for a command
+  that was running before Tailscale last started.
 
 Unix sockets work with each.
 
@@ -440,12 +444,13 @@ saying why.
 
 ## Attended and unattended
 
-A session is attended while a window has it open. One nobody is
-watching cannot ask: its asks are denied at once. That is so for
-`prospero run`, for evals, and for a window closed with "Keep running
-in background", until a window opens the session again. So it is for a
-session that isn't open, but in which another session's message or a
-plugin's news started a turn.
+A session is attended while a window has it open, or while it is
+[shared with mobile devices](help:mobile), whether one is connected or
+not. One nobody is watching cannot ask: its asks are denied at once. That
+is so for `prospero run`, for evals, and for a window closed with "Keep
+running in background", until a window opens the session again. So it is
+for a session that isn't open, but in which another session's message or
+a plugin's news started a turn.
 
 ## Temporary directories
 

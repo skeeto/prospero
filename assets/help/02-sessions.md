@@ -651,6 +651,10 @@ Right-click a session in the sidebar, or open the Session menu, for:
   folder; neither a `cd` nor an export carries to the next. A session
   whose shell was bash (builtin), removed in 0.25.0, resumes in the
   default shell, and the agent is told that `cd` no longer carries.
+- **Permissions...**: what the agent may reach without asking
+  ([Permissions and asks](help:permissions#the-permissions-pane)).
+- **Share with mobile...**: read the session on your mobile device, prompt
+  it and answer its asks from there ([Mobile](help:mobile)).
 - **Export**: Markdown..., with or without reasoning and tool calls, to
   a file or the clipboard; or Raw log..., the session's log as it is.
 - **Archive**: move it under Archived, at the end of the sidebar.
@@ -695,7 +699,9 @@ Right-click a session in the sidebar, or open the Session menu, for:
 - **Close**: stop its background jobs, deny what it asks from then on,
   and let it go from memory in this window. Its subagents in the
   background go on, but what they ask is denied as well. Opening it
-  again reads it back.
+  again reads it back. One that is [shared with mobile
+  devices](help:mobile) only leaves the window: its jobs go on, and what
+  it asks waits, until the sharing ends.
 
 Most of these wait until the turn ends.
 

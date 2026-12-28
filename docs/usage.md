@@ -12,6 +12,7 @@
     prospero deploy NAME|DEST [--force] [options]
     prospero eval [options] SUITE...
     prospero mcp list | auth NAME | logout NAME [options]
+    prospero mobile [revoke NAME] [--state DIR]
 
 With no arguments, Prospero opens its window: sessions in a sidebar,
 subagents under their parents; the transcript, with markdown (your
@@ -50,13 +51,13 @@ Endpoints, models, roles and remotes are added there, and deleted, with
 the comment just above them, when your own file rather than an included
 one defines them. Closing the window while turns run asks whether to stop
 them, or to keep running in the background, with a tray icon to bring the
-window back. One window runs per state directory: launching Prospero again
-on the same one, even while its window is in the background, brings that
-window forward and exits, as does opening the app again on macOS. Under
-Wayland a window already open may only ask for attention, as the
-compositor decides focus. A different `--statedir` (or `XDG_STATE_HOME`)
-is a separate instance. `--session SID` opens the window on that session.
-The View menu shows and hides the panes and zooms
+window back, and so while a session is shared with a mobile device. One window
+runs per state directory: launching Prospero again on the same one, even while
+its window is in the background, brings that window forward and exits, as does
+opening the app again on macOS. Under Wayland a window already open may only ask
+for attention, as the compositor decides focus. A different `--statedir` (or
+`XDG_STATE_HOME`) is a separate instance. `--session SID` opens the window on
+that session. The View menu shows and hides the panes and zooms
 the text for the run (Ctrl+=, Ctrl+- and Ctrl+0, Cmd on macOS, or
 Ctrl and the wheel, except on macOS), by the character the keyboard layout types,
 so Ctrl++ and Ctrl+- on German; `[ui] font_size` (17 pixels by default) sets its
@@ -167,7 +168,8 @@ headings. With
 nothing typed it lists the sessions viewed before, latest first, so
 Ctrl+K then Enter goes back to the previous one. A session's
 context menu, and the Session menu, rename it, move it to a group,
-fork it, compact it now, switch its model, export it (Markdown or the
+fork it, compact it now, switch its model, share it with your mobile device
+([Mobile](mobile.md)), export it (Markdown or the
 raw log), archive it, or move it to the Trash (with its subagents),
 which keeps it `[sessions] trash_days` (30) before removing it, unless
 deleted permanently or emptied first. Dragging a session onto a group,
@@ -460,9 +462,10 @@ recommendations. In Plan mode it then asks again what is still
 undecided, rather than plan on its own choices, so a question of yours
 gets its answer first. In Plan mode the questions wait with no countdown;
 otherwise they are skipped after `[guard] question_timeout` (300 s;
-0 for no limit), a countdown that starts over whenever you work on the card. A
-notification tells of them (`[ui] notify` `allow`). Only the sessions
-you start yourself, attended, get the tool, in a role or with a `tools`
+0 for no limit, and none while the session is [shared with
+mobile devices](mobile.md)), a countdown that starts over whenever you work on
+the card. A notification tells of them (`[ui] notify` `allow`). Only the
+sessions you start yourself, attended, get the tool, in a role or with a `tools`
 list only if it names `ask_user`: never subagents or command-line
 runs. Over the protocol, an ask of kind
 `question` carries `questions`, and `answer {decision:"allow",
@@ -550,7 +553,11 @@ directory, starting one if none runs; this is what runs at the other
 end of ssh. `prospero hosts` lists the hosts running, and `prospero
 connect` speaks the protocol to a host: a `[remote NAME]`, any ssh
 destination, or this machine's. A host exits after ten minutes with no
-client and nothing running.
+client, nothing running and no session shared with mobile devices.
+
+`prospero mobile` lists the mobile devices paired with this computer, a
+JSON object for each, and `prospero mobile revoke NAME` unpairs one
+([Mobile](mobile.md)).
 
 `prospero deploy` puts an engine on another machine ([Remote and
 background hosts](remote.md)), and `prospero eval` runs a suite of
