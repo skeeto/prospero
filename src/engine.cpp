@@ -33132,9 +33132,20 @@ static void cmdopen(Engine *e, Arena scratch, i64 id, Json *j)
     Session *s     = findsession(e, sid);
     i64      first = I64MAX;
     b32      poke  = jsonflag(jsonget(j, "poke"), 0);  // a host's own (hostpoke)
+    // What another process logged since this was looked at last (logtail),
+    // and that it let go, come with this open for all that have it open
+    i64      seen   = s && s->readonly ? s->log.seq : I64MAX;
+    b32      untold = 0;
     if (s && s->readonly && !poke) {
         Str lock = lockpath(&scratch, s);
-        if (!os_lockheld(e->os, scratch, lock)) {
+        if (os_lockheld(e->os, scratch, lock)) {
+            s->tailfree = 0;  // by the next one, if told that one let go
+        } else if (intrash(e, scratch, sid)) {
+            // Still followed, for all that have it open
+            reply(e, scratch, id, 0, "in the Trash: restore it first", sid);
+            return;
+        } else {
+            untold = !s->tailfree;
             dropsession(e, s);  // the other process let go: open it for real
             s = 0;
         }
@@ -33158,6 +33169,9 @@ static void cmdopen(Engine *e, Arena scratch, i64 id, Json *j)
         s = parkedat(e, sid)>=0 ? revive(e, scratch, sid, model, which, &first)
                                 : loadsession(e, scratch, sid, model, which, &first, -1, att);
         if (!s) {
+            if (untold) {
+                released(e, scratch, sid, 0);  // deleted, say
+            }
             reply(e, scratch, id, 0, "cannot open the session", sid);
             return;
         }
@@ -33167,17 +33181,22 @@ static void cmdopen(Engine *e, Arena scratch, i64 id, Json *j)
     if (from < 0) {
         from = first==I64MAX ? s->log.seq : first;
     }
+    from = from<seen ? from : seen;
     Str    path  = join(&scratch, s->dir, "events.jsonl");
     Arena  lines = newarena(e->replay);
     Replay rp    = logreplay(e->os, &lines, scratch, path, s->sid, from, LOG_MAX);
     for (iz i = 0; i < rp.lines.len; i++) {
         emit(e, rp.lines[i]);
     }
+    if (untold && !s->readonly) {
+        released(e, scratch, sid, 1);
+    }
     if (s->readonly && !s->kept.len) {
         // Followed from where this replay ends (logtail)
         if (rp.ok && rp.last>s->log.seq) {
-            s->log.seq = rp.last;
-            s->tailoff = rp.end;
+            s->log.seq  = rp.last;
+            s->tailoff  = rp.end;
+            s->tailfree = 0;  // somebody has it, or had it since
         }
         if (!s->tailing) {
             s->tailing = 1;

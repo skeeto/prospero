@@ -9942,9 +9942,11 @@ def readonly_tail(t):
     """A session open read-only follows what its holder logs (#115): the
     holder's next turn reaches the reader, each record once and in order,
     without a command. Once the holder lets go, a released record comes,
-    after what it logged last, and an open then takes it over."""
+    after what it logged last, and an open then takes it over. Should the
+    next process have it by then, though it logs nothing, another comes
+    once that one lets go."""
     a = t.headless()
-    b = None
+    b = c = None
     try:
         sid = a.call("new", cwd=t.work, model=t.model, endpoint="fake", attended=1)["sid"]
         a.send("prompt", sid=sid, text="first")
@@ -9967,6 +9969,14 @@ def readonly_tail(t):
                      timeout=10)
         t.check(rel.get("seq", 0) == 0, f"transient: {rel}")
         t.check(seqs(b) == seqs(a), f"all of it before: {seqs(b)} vs {seqs(a)}")
+        c = t.headless()
+        r = c.call("open", sid=sid)
+        t.check(r.get("ok") == 1 and r.get("readonly") == 0, f"the next has it: {r}")
+        r = b.call("open", sid=sid)
+        t.check(r.get("ok") == 1 and r.get("readonly") == 1, f"read-only again: {r}")
+        t.check(c.close() == 0, "the next exits")
+        b.wait(lambda e: e.get("ev") == "released" and e.get("sid") == sid and e is not rel,
+               timeout=10)
         r = b.call("open", sid=sid)
         t.check(r.get("ok") == 1 and r.get("readonly") == 0, f"taken over: {r}")
         r = b.call("prompt", sid=sid, text="third")
@@ -9974,12 +9984,51 @@ def readonly_tail(t):
         b.wait(lambda e: e.get("ev") == "turn.end" and e.get("sid") == sid
                and e.get("turn") == 3)
         n = len(b.all("released", sid))
-        t.check(n == 1, f"released once: {n}")
+        t.check(n == 2, f"released once by each: {n}")
     finally:
         a.close()
+        if c:
+            c.close()
         if b:
             rc = b.close()
             t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario()
+def readonly_trashed(t):
+    """A session open read-only that its holder moves to the Trash as its
+    turn ends: an open is refused then, but who has it open hears of that
+    end all the same, and that it is free. Put back, it opens for real. One
+    deleted for good is told of as free, too."""
+    a, b = t.headless(), t.headless()
+    try:
+        sid = msgnew(t, a)
+        a.send("prompt", sid=sid, text="hi")
+        turnend(a, sid, 1)
+        r = b.call("open", sid=sid)
+        t.check(r.get("readonly") == 1, f"read-only: {r}")
+        a.send("prompt", sid=sid, text="more")
+        turnend(a, sid, 2)
+        t.check(a.call("trash", sid=sid, on=1).get("ok") == 1, "in the Trash")
+        r = b.call("open", sid=sid)
+        t.check(not r.get("ok") and "in the Trash" in r.get("err", ""), f"refused: {r}")
+        turnend(b, sid, 2, timeout=10)
+        b.wait(lambda e: e.get("ev") == "released" and e.get("sid") == sid, timeout=10)
+        t.check(a.call("trash", sid=sid, on=0).get("ok") == 1, "put back")
+        r = b.call("open", sid=sid)
+        t.check(r.get("ok") == 1 and not r.get("readonly"), f"opened: {r}")
+
+        sid = msgnew(t, a)
+        r = b.call("open", sid=sid)
+        t.check(r.get("readonly") == 1, f"read-only: {r}")
+        t.check(a.call("delete", sid=sid).get("ok") == 1, "deleted")
+        r = b.call("open", sid=sid)
+        t.check(not r.get("ok"), f"refused: {r}")
+        b.wait(lambda e: e.get("ev") == "released" and e.get("sid") == sid, timeout=10)
+    finally:
+        a.close()
+        rc = b.close()
+    t.check(rc == 0, f"headless exit {rc}")
 
 
 def keptlog(sid, kept):

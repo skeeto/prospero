@@ -2223,7 +2223,59 @@ def released_left(t):
     y.close()
     t.check(b.call("open", sid=sid).get("readonly") == 0, "B has it for real")
     t.check(another(t).call("open", sid=sid).get("readonly") == 1, "as it has the lock")
+    told = [r.get("here", 0) for r in sb.records
+            if r.get("ev") == "released" and r.get("sid") == sid]
+    t.check(told == [0], f"B told once: {told}")
     sb.disconnect()
+
+
+@scenario
+def readonly_last(t):
+    """A session open at a host in two clients read-only, as another process
+    has it: one of them opens it again, closes it or goes just as a turn
+    ends, and the other hears of that end all the same. So it does of each
+    process that lets go, also if one of them opens it for real at once."""
+    x, sid = held(t)
+    a, b, c = Client(t), Client(t), Client(t)
+    s = a.attach()
+    a.call("hello")
+    sb = b.attach(reconnect=True)
+    b.call("hello")
+    # B attends it, so that the host tells the engine once B no longer does
+    for k in (a, b):
+        r = k.call("open", sid=sid, attended=int(k is b))
+        t.check(r.get("readonly") == 1, f"open read-only: {r}")
+
+    def heard(**kw):
+        return [r for r in s.records if r.get("sid") == sid and
+                all(r.get(k) == v for k, v in kw.items())]
+
+    def turn(p, n, then):
+        p.call("prompt", sid=sid, text="go")
+        p.wait(lambda r: r.get("ev") == "turn.end" and r.get("turn") == n, what="its end")
+        then()
+        until(f"A told of turn {n}'s end", lambda: heard(ev="turn.end", turn=n), 10)
+    turn(x, 2, lambda: b.call("open", sid=sid, attended=1))
+    turn(x, 3, lambda: b.call("close", sid=sid))
+    b.call("open", sid=sid, attended=1)
+    turn(x, 4, sb.disconnect)
+    sc = c.attach(reconnect=True)
+    c.call("hello")
+    t.check(c.call("open", sid=sid, attended=1).get("readonly") == 1, "C has it read-only")
+    x.p.stdin.close()
+    until("A told that it let go", lambda: heard(ev="released"), 10)
+
+    y = another(t)
+    t.check(y.call("open", sid=sid).get("readonly") == 0, "the next has it for real")
+    turn(y, 5, lambda: c.call("close", sid=sid))
+    y.p.stdin.close()
+    y.p.wait(20)
+    t.check(c.call("open", sid=sid).get("readonly") == 0, "C has it for real")
+    until("A told of that", lambda: len(heard(ev="released")) == 2, 10)
+    seqs = [r["seq"] for r in s.records if r.get("sid") == sid and r.get("seq")]
+    t.check(seqs == list(range(1, len(seqs)+1)), f"A has each record once: {seqs}")
+    for st in (s, sc):
+        st.disconnect()
 
 
 @scenario
