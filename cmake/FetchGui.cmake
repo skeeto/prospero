@@ -298,8 +298,28 @@ file(COPY_FILE ${imgui_freetype_patched}.new ${imgui_freetype_patched} ONLY_IF_D
 file(REMOVE ${imgui_freetype_patched}.new)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${IMGUI}/misc/freetype/imgui_freetype.cpp)
 
+# ImGui scrolls nothing while Ctrl is held, which on macOS is Cmd. There
+# the wheel doesn't zoom (menukeys in ui.cpp), and a scroll goes on
+# through Cmd+Tab, as in other apps.
+set(imgui_wheel_from "    if (g.IO.KeyCtrl)\n        return;\n\n    // Mouse wheel scrolling\n")
+file(READ ${IMGUI}/imgui.cpp imgui_core_text)
+string(FIND "${imgui_core_text}" "${imgui_wheel_from}" imgui_wheel_first)
+string(FIND "${imgui_core_text}" "${imgui_wheel_from}" imgui_wheel_last REVERSE)
+if(imgui_wheel_first LESS 0 OR NOT imgui_wheel_first EQUAL imgui_wheel_last)
+  message(FATAL_ERROR "imgui.cpp: UpdateMouseWheel's test of Ctrl has "
+                      "changed; update the wheel patch in FetchGui.cmake")
+endif()
+string(REPLACE "${imgui_wheel_from}"
+  "    if (g.IO.KeyCtrl && !g.IO.ConfigMacOSXBehaviors)  // prospero\n        return;\n\n    // Mouse wheel scrolling\n"
+  imgui_core_text "${imgui_core_text}")
+set(imgui_core_patched ${CMAKE_CURRENT_BINARY_DIR}/imgui-patched/imgui.cpp)
+file(WRITE ${imgui_core_patched}.new "${imgui_core_text}")
+file(COPY_FILE ${imgui_core_patched}.new ${imgui_core_patched} ONLY_IF_DIFFERENT)
+file(REMOVE ${imgui_core_patched}.new)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${IMGUI}/imgui.cpp)
+
 add_library(imgui STATIC
-  ${IMGUI}/imgui.cpp
+  ${imgui_core_patched}
   ${IMGUI}/imgui_demo.cpp
   ${imgui_draw_patched}
   ${IMGUI}/imgui_tables.cpp

@@ -2089,8 +2089,8 @@ static void termselect(Gui *g, Arena scratch, TermTab *tt, TermMetrics *m, ImVec
 // when the app asks (mouse modes), unless Shift is held, which keeps it
 // local for selection (I6). The wheel, also when reported, otherwise
 // sends arrows on the alternate screen (mode 1007, on by default), and
-// later scrolls history (L3). Ctrl+wheel stays the app's zoom. Under
-// an ended tab's banner, nothing goes to the program, gone: the mouse
+// later scrolls history (L3). Ctrl+wheel stays the app's zoom, except on
+// macOS, where Cmd changes nothing. Under an ended tab's banner, nothing goes to the program, gone: the mouse
 // selects and the wheel scrolls history.
 static void termmouse(Gui *g, Arena scratch, TermTab *tt, TermMetrics *m, ImVec2 pos, ImGuiID id, b32 hovered)
 {
@@ -2169,7 +2169,7 @@ static void termmouse(Gui *g, Arena scratch, TermTab *tt, TermMetrics *m, ImVec2
     }
     termselect(g, scratch, tt, m, pos, hovered && !rep, at.y);
 
-    if (!hovered || io.KeyCtrl) {
+    if (!hovered || (io.KeyCtrl && !g->mac)) {
         tt->wheel = 0;
         return;
     }

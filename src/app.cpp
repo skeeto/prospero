@@ -18676,6 +18676,14 @@ struct DriveOp {
     {OP_MOVE, T_SESSTITLE, 0, 0, 100, title}, {OP_DOWN, 0, 0, 0, 60, ""}, \
     {OP_UP, 0, 0, 0, 100, ""}, {OP_KEYUP, 0, GKEY_SHIFT, 0, ms, ""}
 
+// The zoom from 90% after two notches of the wheel with that key held:
+// Ctrl zooms, Cmd only scrolls
+#ifdef __APPLE__
+#  define WHEELZOOM "90"
+#else
+#  define WHEELZOOM "110"
+#endif
+
 // A key with Cmd held on macOS, else Ctrl
 #define CMDKEY(key, ms) \
     {OP_KEYDOWN, 0, GKEY_CMD, KEY_CMD, 50, ""}, \
@@ -18917,7 +18925,7 @@ static DriveOp driveops[] = {
     {OP_UP, 0, 0, 0, 500, ""},
     {OP_CHECK, CHK_PANEOPEN, 0, 0, 0, "Todo"},
     // Zoom, by keys (Cmd on macOS, else Ctrl), by the wheel with the
-    // key held, and back from the View menu, each in a few frames
+    // key held (not on macOS), and back from the View menu, each in a few frames
     {OP_MOVE, T_TRANSCRIPT, 0, 0, 100, ""},
     {OP_KEYDOWN, 0, GKEY_CMD, KEY_CMD, 50, ""},
     {OP_KEYDOWN, 0, GKEY_EQUAL, KEY_CMD, 50, ""},
@@ -18940,8 +18948,11 @@ static DriveOp driveops[] = {
     {OP_KEYDOWN, 0, GKEY_CMD, KEY_CMD, 50, ""},
     {OP_WHEEL, 0, 0, 1, 50, ""},
     {OP_WHEEL, 0, 0, 1, 50, ""},
+    #ifdef __APPLE__
+    {OP_WHEEL, 0, 0, -10, 50, ""},  // it scrolled: back to the end
+    #endif
     {OP_KEYUP, 0, GKEY_CMD, 0, 500, ""},
-    {OP_CHECK, CHK_ZOOM, 0, 0, 0, "110"},
+    {OP_CHECK, CHK_ZOOM, 0, 0, 0, WHEELZOOM},
     {OP_MOVE, T_MENU, 0, 0, 100, ""},
     {OP_DOWN, 0, 0, 0, 60, ""},
     {OP_UP, 0, 0, 0, 500, ""},
@@ -18975,8 +18986,14 @@ static DriveOp driveops[] = {
     {OP_UP, 0, 0, 0, 4000, ""},
     {OP_CHECK, CHK_HISTORY, 0, 0, 0, ""},
     {OP_MOVE, T_TRANSCRIPT, 0, 0, 100, ""},
+    #ifdef __APPLE__
+    {OP_KEYDOWN, 0, GKEY_CMD, KEY_CMD, 50, ""},  // which changes nothing
+    #endif
     {OP_WHEEL, 0, 0, 10, 50, ""},
     {OP_WHEEL, 0, 0, 10, 800, ""},
+    #ifdef __APPLE__
+    {OP_KEYUP, 0, GKEY_CMD, 0, 100, ""},
+    #endif
     {OP_CHECK, CHK_SCROLLED, 0, 0, 0, ""},
     // Drag-selecting past the bottom edge, which scrolls while held
     {OP_MOVE, T_TRANSCRIPT, 0, -80, 100, ""},
@@ -19354,7 +19371,7 @@ static DriveOp m3ops[] = {
     {OP_CHECK, CHK_NOPOPUP, 0, 0, 0, ""},
     {OP_CHECK, CHK_NOINI, 0, 0, 0, "[Prospero][Layout Drive]"},
     // Zoom, by keys (Cmd on macOS, else Ctrl), by the wheel with the
-    // key held, and back from the View menu, each in a few frames
+    // key held (not on macOS), and back from the View menu, each in a few frames
     {OP_MOVE, T_TRANSCRIPT, 0, 0, 100, ""},
     {OP_KEYDOWN, 0, GKEY_CMD, KEY_CMD, 50, ""},
     {OP_KEYDOWN, 0, GKEY_EQUAL, KEY_CMD, 50, ""},
@@ -19377,8 +19394,11 @@ static DriveOp m3ops[] = {
     {OP_KEYDOWN, 0, GKEY_CMD, KEY_CMD, 50, ""},
     {OP_WHEEL, 0, 0, 1, 50, ""},
     {OP_WHEEL, 0, 0, 1, 50, ""},
+    #ifdef __APPLE__
+    {OP_WHEEL, 0, 0, -10, 50, ""},  // it scrolled: back to the end
+    #endif
     {OP_KEYUP, 0, GKEY_CMD, 0, 500, ""},
-    {OP_CHECK, CHK_ZOOM, 0, 0, 0, "110"},
+    {OP_CHECK, CHK_ZOOM, 0, 0, 0, WHEELZOOM},
     {OP_MOVE, T_MENU, 0, 0, 100, ""},
     {OP_DOWN, 0, 0, 0, 60, ""},
     {OP_UP, 0, 0, 0, 500, ""},
@@ -26083,6 +26103,17 @@ static DriveOp termops[] = {
     {OP_TEXT, 0, 0, 0, 300, "x"},
     {OP_CHECK, CHK_TERMVIEW, 0, 0, 0, ""},
     TERMKEY(GKEY_BACKSPACE, 300),
+    #ifdef __APPLE__
+    // And with Cmd held
+    {OP_KEYDOWN, 0, GKEY_CMD, KEY_CMD, 50, ""},
+    {OP_WHEEL, 0, 0, 1, 50, ""},
+    {OP_WHEEL, 0, 0, 1, 300, ""},
+    {OP_KEYUP, 0, GKEY_CMD, 0, 100, ""},
+    {OP_CHECK, CHK_TERMVIEW, 1, 0, 0, ""},
+    {OP_TEXT, 0, 0, 0, 300, "x"},
+    {OP_CHECK, CHK_TERMVIEW, 0, 0, 0, ""},
+    TERMKEY(GKEY_BACKSPACE, 300),
+    #endif
     // A click on the scrollbar's track pages back, and the grid keeps
     // the keyboard: typing comes back to the bottom
     {OP_MOVE, T_TERMBAR, 0, 0, 100, ""},

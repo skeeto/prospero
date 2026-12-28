@@ -21189,9 +21189,11 @@ static void menukeys(Gui *g)
     #endif
 
     // The wheel with Ctrl held scrolls nothing (ImGui leaves it alone):
-    // each notch a zoom step, a trackpad's fractions adding up to one
+    // each notch a zoom step, a trackpad's fractions adding up to one.
+    // Not on macOS, where Cmd+Tab during a scroll zoomed by accident: it
+    // scrolls with Cmd held, as in browsers there (FetchGui.cmake)
     ImGuiIO &io = ImGui::GetIO();
-    if (!io.KeyCtrl) {
+    if (!io.KeyCtrl || g->mac) {
         g->zoomwheel = 0;
     } else if (io.MouseWheel!=0 && ImGui::IsMousePosValid()) {
         g->zoomwheel += io.MouseWheel;
