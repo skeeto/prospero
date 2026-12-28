@@ -3631,6 +3631,18 @@ static void test_chartseries(Test *t)
           "mark": "bar", "height": 80, "encoding": {"x": {"field": "c", "sort": null, "title": null}, "y": {"value": 0}}})",
          "text 30,87 \"10,000,\" small center top dim\ntext 30,99 \"000 rows\" small center top dim\n"
          "text 90,87 \"n=\" small center top dim\ntext 90,99 \"1,234,567\" small center top dim\n"},
+        {"numbers on a log axis", "text", 240, R"({"data": {"values": [{"a": 10, "b": 1}, {"a": 100, "b": 100},
+            {"a": 100000, "b": 1000000}]}, "mark": "point", "height": 160, "encoding": {
+            "x": {"field": "a", "type": "quantitative", "scale": {"type": "log"}, "title": null},
+            "y": {"field": "b", "type": "quantitative", "scale": {"type": "log"}, "title": null}}})",
+         "text 44,173 \"10\" small center top dim\ntext 191,173 \"10,000\" small center top dim\n"
+         "text 36,166 \"1\" small right middle dim\ntext 36,112.7 \"100\" small right middle dim\n"
+         "text 36,59.3 \"10,000\" small right middle dim\ntext 36,6 \"1M\" small right middle dim\n"},
+        {"numbers past all suffixes on a log axis", "text", 240, R"({"data": {"values": [{"b": 1}, {"b": 1e30}]},
+          "mark": "point", "height": 160, "encoding": {
+            "y": {"field": "b", "type": "quantitative", "scale": {"type": "log"}, "title": null}}})",
+         "text 30,166 \"1\" small right middle dim\ntext 30,123.3 \"1e+8\" small right middle dim\n"
+         "text 30,80.7 \"1e+16\" small right middle dim\ntext 30,38 \"1e+24\" small right middle dim\n"},
         {"labels left out that would need more lines", "chart", 60, R"({"data": {"values": [{"c": "a0"},
             {"c": "more words 1"}, {"c": "a2"}]}, "mark": "bar", "height": 80, "encoding": {
             "x": {"field": "c", "sort": null, "title": null}, "y": {"value": 0}}})",

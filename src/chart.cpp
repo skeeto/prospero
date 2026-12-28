@@ -7714,8 +7714,10 @@ static Str cslabel(ChartBuild *b, ChartAx *a, f64 v)
         if (a->sc->percent) {
             chartnumlabel(&t.b, v*100, a->tstep*100, 0);
             putbyte(&t.b, '%');
+        } else if (a->kind == CSK_LOG) {
+            chartnumlabel(&t.b, v, 0, mag<1e27 ? v : mag);  // not 100 as 0.0001M
         } else {
-            chartnumlabel(&t.b, v, a->kind==CSK_LOG ? 0 : a->tstep, mag);
+            chartnumlabel(&t.b, v, a->tstep, mag);
         }
     }
     return csdone(b, &t);
