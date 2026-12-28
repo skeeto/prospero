@@ -45,9 +45,10 @@ Cancel stops the editor and keeps the file as it left it.
 The state directory holds the sessions, those in the Trash too, the
 window's layout (with the paths of the files open in Files) and
 `gui.log`: `$XDG_STATE_HOME/prospero`, else
-`~/.local/state/prospero`. On Windows `%LOCALAPPDATA%\prospero` is
-used while there is none under home. `--statedir DIR` names another,
-for a separate instance.
+`~/.local/state/prospero`, which no other account on the computer can
+enter. On Windows `%LOCALAPPDATA%\prospero` is used while there is
+none under home. `--statedir DIR` names another, for a separate
+instance; on macOS and Linux one that is there keeps its permissions.
 
 ## The agent changes it
 

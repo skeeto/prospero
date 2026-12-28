@@ -428,7 +428,11 @@ chooses.
 Sessions, their logs and the cache of URL includes live in the state
 directory: `$XDG_STATE_HOME/prospero`, else `~/.local/state/prospero`.
 On Windows, `%LOCALAPPDATA%\prospero`, where it used to be, is used
-while there is none under home.
+while there is none under home. On macOS and Linux no other account can
+enter it (mode 0700): a new one is made that way, and the default one is
+closed to others whenever Prospero starts. To share one on purpose, name
+it with `--state` (`--statedir` for the window): one that is there keeps
+its permissions.
 
 At the start of a session the agent is given its instructions:
 `AGENTS.md` next to the default configuration file (such as

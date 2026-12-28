@@ -2101,7 +2101,7 @@ static i32 servemain(Os *os, Arena perm, Arena scratch, Str *args, i32 nargs)
     }
     // The lock first, so that a second host never starts an engine, nor
     // even reads the configuration
-    Str      statedir = state.len ? state : defaultstate(os, &perm);
+    Str      statedir = openstate(os, &perm, scratch, state);
     HostConf hc       = {};
     hc.statedir = statedir;
     hc.held     = hostlock(os, &perm, scratch, statedir);
@@ -2281,7 +2281,7 @@ static i32 attachmain(Os *os, Arena perm, Arena scratch, Str *args, i32 nargs)
             return 2;
         }
     }
-    state = state.len ? state : defaultstate(os, &perm);
+    state = openstate(os, &perm, scratch, state);
     Str run = join(&perm, state, "run");
     if (!os_mkdirs(os, scratch, run)) {
         Str err = os_lasterr(os, &scratch);

@@ -3946,6 +3946,11 @@ static b32 privatedir(char *path)
     return !(st.st_mode & 077) || !chmod(path, 0700);
 }
 
+static b32 os_mkprivate(Os *, Arena scratch, Str path)
+{
+    return path.len && !hasnul(path) && privatedir(cstr(&scratch, path));
+}
+
 // $TMPDIR if it is an absolute path, without trailing slashes, else null.
 static Str tmpdirenv()
 {

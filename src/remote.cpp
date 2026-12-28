@@ -1499,7 +1499,7 @@ static i32 connectmain(Os *os, Arena perm, Arena scratch, Str *args, i32 nargs)
         return 2;
     }
     // Only cached copies of URL includes: connect runs no engine here
-    rc.localstate = state.len ? state : defaultstate(os, &perm);
+    rc.localstate = openstate(os, &perm, scratch, state);
     Config *cfg   = cliconfig(os, &perm, scratch, config, rc.localstate, CFG_NETNONE);
     if (!cfg) {
         return 2;

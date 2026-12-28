@@ -615,6 +615,8 @@ class T:
         self.home = host.join(base, "home")
         host.mkdir(self.work)
         host.mkdir(self.state)
+        if not host.windows:
+            os.chmod(self.state, 0o700)  # as a user's is (state_private)
         host.mkdir(self.tmp)
         host.mkdir(self.home)
         if host.windows:
@@ -16870,6 +16872,88 @@ def perms_state(t):
     finally:
         rc = h.close()
     t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=30, posix=True)
+def state_private(t):
+    """No other account can enter the state directory, whose logs hold
+    prompts and files. A new one, the default one or one given, is made
+    so by each command that makes it. A default one that is open, as older
+    versions left it, is closed, where a link leads too. One given that is
+    there stays as it is: it may be shared on purpose. The folder that
+    eval keeps its sessions in, in the temporary directory, is private."""
+    sj = t.host.join
+    agent = ["-C", t.work, "-e", "fake", "-m", evalmodel(t, "plain")]
+    run = ["run"] + agent + ["go"]
+    suite = sj(t.base, "suite")
+    t.host.bulk(suite, EVAL_SUITE)
+
+    def start(name, args, was=None, link=False, given=False):
+        """Run a command in a home of its own, whose state directory has
+        the mode was, if it's there. Returns its process and that path."""
+        home = sj(t.base, "home-" + name)
+        path = sj(home, "given", "state") if given else sj(home, ".local", "state", "prospero")
+        t.host.mkdir(home)
+        if was is not None:
+            real = sj(home, "elsewhere") if link else path
+            t.host.mkdir(real)
+            os.chmod(real, was)
+            if link:
+                t.host.mkdir(os.path.dirname(path))
+                os.symlink(real, path)
+        args = args + ["-c", t.config] + (["--state", path] if given else [])
+        return t.host.popen(args, t.work, env=dict(t.tmpenv, HOME=home, XDG_STATE_HOME="")), path
+
+    def mode(path):
+        return f"{os.stat(path).st_mode & 0o777:o}" if os.path.exists(path) else "none"
+
+    runs = {
+        "run": start("run", run),
+        "open": start("open", run, was=0o755),
+        "link": start("link", run, was=0o755, link=True),
+        "given": start("given", run, given=True),
+        "shared": start("shared", run, was=0o750, given=True),
+    }
+    others = {  # with how each exits
+        "headless": (start("headless", ["--headless"] + agent), 0),
+        "mcp": (start("mcp", ["mcp", "list"]), 0),
+        "attach": (start("attach", ["attach", "--reconnect"]), 90),  # no host runs
+        "connect": (start("connect", ["connect", "nosuch"]), 2),     # no such remote
+        "deploy": (start("deploy", ["deploy", "--exec", "false"]), 1),
+    }
+    serve, served = start("serve", ["serve"])
+    evals, unused = start("eval", ["eval", "-e", "fake", "-m", evalmodel(t, "eval_good"), "--keep",
+                                   "-t", "count", "-o", sj(t.base, "results.jsonl"), suite])
+    procs = [p for p, _ in runs.values()] + [s[0] for s, _ in others.values()] + [serve, evals]
+    modes = {}
+    try:
+        for name, (p, path) in runs.items():
+            _, err = p.communicate(timeout=20)
+            t.check(p.returncode == 0 and os.listdir(sj(path, "sessions")),
+                    f"{name}: exit {p.returncode}: {err}")
+            modes[name] = mode(path)
+        for name, ((p, path), rc) in others.items():
+            _, err = p.communicate(timeout=20)
+            t.check(p.returncode == rc, f"{name}: exit {p.returncode}: {err}")
+            modes[name] = mode(path)
+
+        deadline = time.monotonic() + 10
+        while not os.path.isdir(sj(served, "hosts")) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        modes["serve"] = mode(served)
+
+        _, err = evals.communicate(timeout=20)
+        kept = [sj(t.tmp, n) for n in os.listdir(t.tmp) if n.startswith("prospero-eval-")]
+        t.check(evals.returncode == 0 and len(kept) == 1 and not os.path.exists(unused) and
+                os.listdir(sj(kept[0], "state", "sessions")),
+                f"eval: exit {evals.returncode}, kept {kept}: {err}")
+        modes["eval"] = mode(kept[0])
+    finally:
+        for p in procs:
+            if p.poll() is None:
+                p.terminate()
+                p.communicate(timeout=20)
+    t.check(modes == dict(dict.fromkeys(modes, "700"), shared="750"), f"modes: {modes}")
 
 
 @scenario(bound=30)

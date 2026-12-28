@@ -1395,6 +1395,8 @@ def barelaunch(host):
     pids = []
     if not waitfor(lambda: pids.extend(found()) or pids, 10, 0.5):
         problems.append("no detached window went on from the bare launch")
+    if os.stat(state).st_mode & 0o77:
+        problems.append("the bare launch left its state directory open to other accounts")
     print(f"the bare launch's windows: {pids}", flush=True)
     for pid in pids:
         try:

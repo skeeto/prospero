@@ -584,6 +584,24 @@ static Str defaultstate(Os *os, Arena *a)
                      "LOCALAPPDATA", "prospero", STAT_DIR);
 }
 
+// The state directory: the one given (--state), or else the default one.
+// Its logs hold prompts, files and what commands wrote, so a new one is
+// made for this user alone, before anything else is put there, and a
+// default one that others can enter is closed to them. One given that is
+// there stays as it is: it may be shared on purpose. Best effort, as a
+// file system may have no permissions; whoever needs it finds out if it
+// can't be made.
+static Str openstate(Os *os, Arena *perm, Arena scratch, Str given)
+{
+    Str dir = given.len ? given : defaultstate(os, perm);
+    if (dir.len && (!given.len || os_stat(os, scratch, dir).type==STAT_MISSING)) {
+        os_mkdirs(os, scratch, parentdir(dir));
+        Str real = os_realpath(os, &scratch, dir);  // where it leads, if it's a link
+        os_mkprivate(os, scratch, real.len ? real : dir);
+    }
+    return dir;
+}
+
 // The configuration, its diagnostics reported on standard error: an
 // explicit file must exist, while the default one need not, none being
 // empty.
@@ -656,7 +674,7 @@ static i32 climain(Os *os, Arena perm, Arena scratch, Str *args, i32 nargs, b32 
     }
 
     // URL includes not yet cached are fetched now, briefly
-    c.statedir  = state.len ? state : defaultstate(os, &perm);
+    c.statedir  = openstate(os, &perm, scratch, state);
     Config *cfg = cliconfig(os, &perm, scratch, config, c.statedir, CFG_NETWAIT);
     if (!cfg) {
         return 2;
@@ -993,7 +1011,7 @@ static i32 mcpmain(Os *os, Arena perm, Arena scratch, Str *args, i32 nargs)
         return 2;
     }
 
-    c.statedir  = state.len ? state : defaultstate(os, &perm);
+    c.statedir  = openstate(os, &perm, scratch, state);
     Config *cfg = cliconfig(os, &perm, scratch, config, c.statedir, CFG_NETWAIT);
     if (!cfg) {
         return 2;

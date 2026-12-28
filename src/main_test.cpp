@@ -362,6 +362,11 @@ static b32 os_mkdirs(Os *os, Arena, Str path)
     return 1;
 }
 
+static b32 os_mkprivate(Os *os, Arena scratch, Str path)
+{
+    return os_mkdirs(os, scratch, path);
+}
+
 static Dirent *os_list(Os *os, Arena *a, Str path, i32 also, b32 *part)
 {
     Dirent *head = 0;

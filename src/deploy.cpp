@@ -2035,7 +2035,7 @@ static i32 deploymain(Os *os, Arena perm, Arena scratch, Str *args, i32 nargs)
         return 2;
     }
     // Only cached copies of URL includes: deploy runs no engine here
-    dc.localstate = state.len ? state : defaultstate(os, &perm);
+    dc.localstate = openstate(os, &perm, scratch, state);
     Config *cfg   = cliconfig(os, &perm, scratch, config, dc.localstate, CFG_NETNONE);
     if (!cfg) {
         return 2;

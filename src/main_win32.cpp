@@ -1318,6 +1318,11 @@ static b32 os_mkdirs(Os *os, Arena scratch, Real path)
     return dir && CloseHandle(dir);
 }
 
+static b32 os_mkprivate(Os *os, Arena scratch, Str path)
+{
+    return os_mkdirs(os, scratch, path);
+}
+
 static Dirent *os_list(Os *, Arena *a, Str path, i32 also, b32 *part)
 {
     b32 unused;

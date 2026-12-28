@@ -37826,9 +37826,7 @@ static i32 gui_main(Os *os, Arena mem, Str *args, i32 nargs)
             g->drivecwd = cstrclone(&g->perm, cwd);
         }
     }
-    if (!g->statedir.len) {
-        g->statedir = defaultstate(os, &g->perm);
-    }
+    g->statedir = openstate(os, &g->perm, g->frame, g->statedir);
     // prospero DIR: an existing directory, absolute, for a session there
     // once the engine says hello, here or in the window open already
     if (opendir.len) {

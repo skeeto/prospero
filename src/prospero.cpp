@@ -177,6 +177,10 @@ static i32     os_writenew(Os *, Arena, Real, Str data);
 // Create a directory and all its parents.
 static b32     os_mkdirs(Os *, Arena, Str path);
 static b32     os_mkdirs(Os *, Arena, Real);
+// A directory that nobody but this user can enter, in one that is there:
+// made, or closed to others if it is open to them. 0 if it can't be, as
+// when it is another user's or a link. Windows leaves that to its parent.
+static b32     os_mkprivate(Os *, Arena, Str path);
 // List a directory, excluding "." and "..", symlinks, and special files.
 // Folders and regular files, and what also names (LIST_*), but never
 // devices or pipes. *part, if any, is set to whether the list may

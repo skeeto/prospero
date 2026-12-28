@@ -2415,7 +2415,8 @@ static i32 evalmain(Os *os, Arena perm, Arena scratch, Str *args, i32 nargs)
     print(&name, "prospero-eval-");
     printhex(&name, os_random(os), 8);
     ev.root     = join(&perm, root, finish(&name));
-    ev.statedir = state.len ? state : join(&perm, ev.root, "state");
+    ev.statedir = state.len ? openstate(os, &perm, scratch, state)
+                            : join(&perm, ev.root, "state");
     Config *cfg = cliconfig(os, &perm, scratch, config, ev.statedir, CFG_NETWAIT);
     if (!cfg) {
         return 2;
@@ -2531,6 +2532,7 @@ static i32 evalmain(Os *os, Arena perm, Arena scratch, Str *args, i32 nargs)
     }
     Str sessions = join(&perm, ev.statedir, "sessions");
     Str runs     = join(&perm, ev.root, "runs");
+    os_mkprivate(os, scratch, ev.root);  // with its state, if that's its own
     if (!os_mkdirs(os, scratch, sessions) || !os_mkdirs(os, scratch, runs)) {
         os_print(os, 2, "prospero: cannot create the eval's directories\n");
         return 2;
