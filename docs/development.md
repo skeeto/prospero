@@ -23,6 +23,10 @@ The suites:
   leave no process behind.
 - `remote`, `includes`, `deploy`: hosts and their clients, URL includes
   against a fake web server, and deploying through a fake ssh and scp.
+- `phonepage`, in a build with the page for mobile devices inside: that
+  page in Chrome without a window, from pairing it to answering asks on it
+  (`tests/phonepage.py`; `--shots DIR` saves how each case ended).
+  Without a Chrome it is skipped.
 - `desktop_unit`, `desktop` (macOS): the desktop helper's own layer
   (`src/test/desktop_macos_test.cpp`), and the helper itself, its
   commands and frames, with its permissions treated as missing, so that
@@ -69,6 +73,17 @@ a headless Windows engine's imports, its desktop helper's among them,
 against what XP exports (CTest runs it in those builds). The scenario
 `desktop_xp`, run by name with `--xp` and `PROSPERO_TEST_XP_DESKTOP=1`,
 drives Notepad on XP's desktop with the real helper. Each script's header says how to run it.
+
+To try the page for mobile devices
+([Building](building.md#the-page-for-mobile-devices)) no mobile device is
+needed: with `url = http://localhost:8731` in `[mobile]`, open the address
+that Share with mobile gives in a browser here, whose developer tools can
+imitate one. Set `PROSPERO_TEST_PHONE_PAGE` to a page's zip, and the
+program serves that instead of its own, or with `none`, none. What the
+page does with a session's records is `src/phonepage.cpp`, which every
+build with a window compiles, so that a change elsewhere that breaks it is
+noticed. Its platform layer, `src/main_web.cpp`, and the rest of the page,
+`assets/phone`, are not.
 
 The unit tests also run as 32-bit x86 code, as the Windows XP engine is
 built, where memory is short and the x87 rounds differently. They

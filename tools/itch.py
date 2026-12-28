@@ -227,7 +227,7 @@ def macbuild(args, src, ver, zip, page):
          f"-DPROSPERO_BUNDLE_ID={BUNDLE_ID}",
          f"-DPROSPERO_NOTARY_PROFILE={args.notary_profile or ''}"])
     run(["cmake", "--build", b])
-    run(["ctest", "--test-dir", b, "-R", "unit|selftest", "--output-on-failure"])
+    run(["ctest", "--test-dir", b, "-R", "unit|selftest|phonepage", "--output-on-failure"])
     app = os.path.join(b, "Prospero.app")
     exe = os.path.join(app, "Contents", "MacOS", "prospero")
     said = subprocess.run([exe, "--version"], capture_output=True, text=True).stdout.strip()

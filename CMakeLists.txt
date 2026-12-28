@@ -693,6 +693,13 @@ if(NOT CMAKE_CROSSCOMPILING OR PROSPERO_CROSS_TESTS)
     # mouse that the accessibility tree can't name or press
     add_test(NAME a11ylint COMMAND ${UV} run
       ${CMAKE_CURRENT_SOURCE_DIR}/tests/a11ylint.py)
+    # The page for phones that the program has inside, if any, in a
+    # Chrome without a window (tests/phonepage.py), skipped without one
+    if(prospero_phone_zip)
+      add_test(NAME phonepage COMMAND ${UV} run
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/phonepage.py --prospero $<TARGET_FILE:prospero>)
+      set_tests_properties(phonepage PROPERTIES SKIP_RETURN_CODE 77 PROCESSORS 4)
+    endif()
     # The suites bound how long the harness takes, which a machine kept
     # busy by other suites can miss through no fault of the harness's: a
     # Raspberry Pi's SD card stalls for seconds under writes from several

@@ -3899,6 +3899,74 @@ sc_phone_anew = sc_phone_pair
 sc_phone_again = sc_phone_quit = sc_phone_thief = sc_share_readonly = sc_phone_pair
 
 
+PAGE_ALL = """## What a message may hold
+
+A list, with `code` and **bold** words:
+
+- 吾輩は猫である, Быстрая лиса, नमस्ते, שלום
+- [a link](https://example.com/)
+
+| A | B |
+|:--|--:|
+| 1 | **2** |
+
+```cpp
+static i32 answer = 42;  // of all
+```
+
+```mermaid
+flowchart LR
+    A[Read] --> B{Whole?}
+    B -- yes --> C[Print]
+    B -- no --> A
+```
+
+The mean is $\\bar{x} = \\frac{1}{n}\\sum_{i=1}^{n} x_i$.
+
+The end of it all.
+"""
+
+
+def sc_page(model, n, req):
+    # The page for phones (phonepage.py): all that a message may hold, one
+    # word after another, a file outside, read or written, which asks, one
+    # so far that the ask is tall, one that isn't there, a question, or a
+    # command that goes on after the turn
+    said = last_user(req)
+    said = said if isinstance(said, str) else ""  # it has an image
+    if since_user(req) > 0:
+        yield from answer(model, "So it is.")
+    elif said == "Read it":
+        yield from tool(model, n, "read", {"path": "missing.txt"})
+    elif said == "Ask me":
+        yield from tool(model, n, "ask_user", {"questions": [
+            {"question": "Which color?", "header": "Color", "options": ["Red", "Blue"]}]})
+    elif said == "Show everything":
+        yield from answer(model, PAGE_ALL, 40)
+    elif said.startswith("Count to "):
+        yield S.head()
+        for i in range(int(said[9:])):
+            yield from text(model, f"{i+1} ")
+            yield S.sleep(0.05)
+        yield from finish(model)
+    elif said == "Read outside":
+        yield from tool(model, n, "read", {"path": "../notes.txt"})
+    elif said == "Read far":
+        yield S.sleep(1.5)  # for more to wait below the ask
+        yield from tool(model, n, "read", {
+            "path": "../" + "".join(f"folder-{i}/" for i in range(10, 70)) + "notes.txt"})
+    elif said == "Serve it":
+        yield from tool(model, n, "shell", {"command": "echo up; sleep 60", "background": True,
+                                            "description": "Serve it"})
+    elif said == "Wait for it":
+        yield from tool(model, n, "shell", {"command": "until [ -e go.now ]; do sleep 0.05; done",
+                                            "background": True, "description": "Wait for it"})
+    elif said == "Write outside":
+        yield from tool(model, n, "write", {"path": "../asked.txt", "content": "outside\n"})
+    else:
+        yield from answer(model, "Hello!")
+
+
 def sc_phone_closed_b(model, n, req):
     yield from sc_share_tree_b(model, n, req)
 
