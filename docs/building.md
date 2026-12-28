@@ -139,6 +139,9 @@ reaches machines of its own platform. Engines for the others, which
 the [itch.io][itch] edition carries, are not released here: build them
 as below.
 
+Each has the page for mobile devices inside, built once, in Emscripten's
+own Docker image, pinned by digest (`tools/phonepage.sh`).
+
 The Windows program is built on Linux by [w64devkit][] in Wine, and
 signed with Azure Artifact Signing. The macOS app is built and tested on a
 macOS runner with Homebrew's clang 23, then signed with a Developer ID certificate and notarized
@@ -178,7 +181,8 @@ To use a helper on the machine itself, save it next to `prospero` as
 `tools/itch.py` builds the [itch.io][itch] edition, for macOS, Windows
 and Linux, on a Mac with Docker, from a source tarball of a commit: the
 engines as above, the Windows ones signed with `aas-sign` and the macOS
-one with the Developer ID, packed, then embedded in `Prospero.app`
+one with the Developer ID, packed, then embedded, as is the page for
+mobile devices, in `Prospero.app`
 (signed, tested, on a notarized disk image), in the Windows program
 (built in the toolchain image, signed with `aas-sign`, as `Prospero.exe`
 in a zip), and in the Linux GUI for x86_64 and aarch64. Those are built

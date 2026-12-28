@@ -4,16 +4,20 @@
 # source tarball's tree, and the C and C++ runtimes' from this system's
 # packages, so run it where the programs were built (or alike).
 #
-#   tools/licenses.sh SRC OUT [gui]
+#   tools/licenses.sh SRC OUT [gui [PHONEZIP]]
 #
 # SRC is an unpacked source tarball (tools/dist.py), with deps/. With
 # gui, also the GUI's: SDL3, FreeType, Dear ImGui, md4c, the fonts, and
-# gemma4.c's, from which the built-in model's code derives.
+# gemma4.c's, from which the built-in model's code derives. With
+# PHONEZIP, the page for phones that the program has inside
+# (cmake/PhonePage.cmake), also those of what Emscripten linked into it,
+# which are in there.
 # A missing file is an error.
 set -eu
 src=$1
 out=$2
 gui=${3:-}
+phone=${4:-}
 
 mkdir -p "$out"
 cp "$src/UNLICENSE" "$out/prospero.txt"
@@ -49,4 +53,11 @@ if [ "$gui" = gui ]; then
     sed -n '/^\/\/ MIT License/,$s|^// \{0,1\}||p' "$src/src/gemma.cpp" \
         >"$out/gemma4.txt"
     test -s "$out/gemma4.txt"
+fi
+
+if [ -n "$phone" ]; then
+    d=$(mktemp -d)
+    (cd "$d" && cmake -E tar xf "$phone")
+    cp "$d"/LICENSES/*.txt "$out/"
+    rm -r "$d"
 fi

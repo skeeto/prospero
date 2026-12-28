@@ -71,6 +71,8 @@ ImGui (MIT), FreeType (FTL), md4c (MIT), SDL3 (zlib), cpp-httplib
 (MIT), Mbed TLS (Apache-2.0), and Wuffs (Apache-2.0 or MIT, at your
 option), which every program with the engine includes. The built-in
 model's network, `src/gemma.cpp`, is derived from gemma4.c and stays
-under its MIT license.
+under its MIT license. The page for mobile devices, which releases have
+inside, includes Emscripten's runtime and musl (both MIT), and LLVM's
+compiler-rt (Apache-2.0 with the LLVM exception).
 
 [w64devkit]: https://github.com/skeeto/w64devkit

@@ -16,7 +16,9 @@ whose tracked files must be committed), as the GitHub release is:
 
   1. the engines, as tools/engines.py --docker builds them, the Windows
      ones signed with aas-sign, the macOS one with the Developer ID,
-     then packed (engines.py --pack) as prospero-engines-VERSION.zip;
+     then packed (engines.py --pack) as prospero-engines-VERSION.zip,
+     and the page for phones, in Emscripten's image
+     (tools/phonepage.sh), both of which the programs below have inside;
   2. Prospero.app with that zip embedded, signed with the Developer ID,
      tested, on a disk image that cmake/notarize.cmake signs, notarizes
      and staples (with --notary-profile, a profile from "xcrun notarytool
@@ -204,14 +206,24 @@ def engines(args, src, ver):
     return os.path.join(out, f"prospero-engines-{ver}.zip")
 
 
-def macbuild(args, src, ver, zip):
+def phonepage(args, src, ver):
+    """The page for phones: its zip."""
+    out = os.path.join(args.work, "phone")
+    if os.path.exists(out):
+        shutil.rmtree(out)
+    run(["sh", os.path.join(src, "tools", "phonepage.sh"), src, out])
+    return os.path.join(out, f"prospero-phone-{ver}.zip")
+
+
+def macbuild(args, src, ver, zip, page):
     """Prospero.app, built, tested and signed: its build directory."""
     b = os.path.join(args.work, "macos")
     if os.path.exists(b):
         shutil.rmtree(b)
     run(["cmake", "-S", src, "-B", b, "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release",
          "-DFETCHCONTENT_FULLY_DISCONNECTED=ON", "-DPROSPERO_EDITION=itch",
-         f"-DPROSPERO_ENGINES_ZIP={zip}", f"-DPROSPERO_SIGN_IDENTITY={args.identity}",
+         f"-DPROSPERO_ENGINES_ZIP={zip}", f"-DPROSPERO_PHONE_ZIP={page}",
+         f"-DPROSPERO_SIGN_IDENTITY={args.identity}",
          f"-DPROSPERO_BUNDLE_ID={BUNDLE_ID}",
          f"-DPROSPERO_NOTARY_PROFILE={args.notary_profile or ''}"])
     run(["cmake", "--build", b])
@@ -249,7 +261,7 @@ def macpackage(b, ver):
     return dmg
 
 
-def windows(args, src, ver, zip):
+def windows(args, src, ver, zip, page):
     """The Windows program, in the toolchain image (engines.py built it
     from this source), then signed here, and zipped."""
     w = os.path.join(args.work, "windows")
@@ -257,12 +269,14 @@ def windows(args, src, ver, zip):
         shutil.rmtree(w)
     os.makedirs(w)
     shutil.copy2(zip, os.path.join(w, "engines.zip"))
+    shutil.copy2(page, os.path.join(w, "phone.zip"))
     script = (
         "set -e\n"
         "cmake -S /src -B /tmp/b -G Ninja -DCMAKE_BUILD_TYPE=Release"
         " -DCMAKE_TOOLCHAIN_FILE=/src/cmake/Toolchain-Mingw64.cmake"
         " -DCMAKE_EXE_LINKER_FLAGS=-s -DFETCHCONTENT_FULLY_DISCONNECTED=ON"
-        " -DPROSPERO_EDITION=itch -DPROSPERO_ENGINES_ZIP=/w/engines.zip >/w/build.log 2>&1"
+        " -DPROSPERO_EDITION=itch -DPROSPERO_ENGINES_ZIP=/w/engines.zip"
+        " -DPROSPERO_PHONE_ZIP=/w/phone.zip >/w/build.log 2>&1"
         " || { tail -30 /w/build.log; exit 1; }\n"
         "cmake --build /tmp/b --target prospero >>/w/build.log 2>&1"
         " || { tail -30 /w/build.log; exit 1; }\n"
@@ -280,7 +294,7 @@ def windows(args, src, ver, zip):
     return zip
 
 
-def linux(args, src, ver, zip, arch):
+def linux(args, src, ver, zip, page, arch):
     """The Linux GUI for arch, in the toolchain image (engines.py built
     it), against glibc 2.28."""
     w = os.path.join(args.work, f"linux-{arch}")
@@ -288,6 +302,7 @@ def linux(args, src, ver, zip, arch):
         shutil.rmtree(w)
     os.makedirs(w)
     shutil.copy2(zip, os.path.join(w, "engines.zip"))
+    shutil.copy2(page, os.path.join(w, "phone.zip"))
     env = {"LINUXGUI_ARCH": arch, "LINUXGUI_GLIBC": "2.28"}
     # The image is this Mac's architecture. The other's programs, the
     # selftest's own children among them, run through Docker's emulation
@@ -305,7 +320,8 @@ def linux(args, src, ver, zip, arch):
     build = shlex.join(["sh", "/src/tools/linuxgui/build.sh", "/src", "/tmp/b", "/w/out",
                         "-DCMAKE_TOOLCHAIN_FILE=/src/cmake/Toolchain-Linux-cross.cmake",
                         f"-DPROSPERO_TARGET={arch}-linux-gnu",
-                        "-DPROSPERO_EDITION=itch", "-DPROSPERO_ENGINES_ZIP=/w/engines.zip"])
+                        "-DPROSPERO_EDITION=itch", "-DPROSPERO_ENGINES_ZIP=/w/engines.zip",
+                        "-DPROSPERO_PHONE_ZIP=/w/phone.zip"])
     run(["docker", "run", "--rm", *[a for k, v in env.items() for a in ("-e", f"{k}={v}")],
          "-v", f"{os.path.abspath(src)}:/src:ro", "-v", f"{os.path.abspath(w)}:/w",
          IMAGE, "sh", "-c", setup + build])
@@ -342,19 +358,20 @@ def main():
     os.makedirs(args.work, exist_ok=True)
     src, ver = source(args)
     zip = engines(args, src, ver)
+    page = phonepage(args, src, ver)
     built = {}
     notary = None
     if "macos" in plats:
         # Apple's notary takes minutes, mostly waiting: the others build
         # meanwhile, after the Mac's tests, which their load would slow
-        b = macbuild(args, src, ver, zip)
+        b = macbuild(args, src, ver, zip, page)
         notary = concurrent.futures.ThreadPoolExecutor(1).submit(macpackage, b, ver)
     try:
         if "windows" in plats:
-            built["windows"] = windows(args, src, ver, zip)
+            built["windows"] = windows(args, src, ver, zip, page)
         for arch in ("x86_64", "aarch64"):
             if f"linux-{arch}" in plats:
-                built[f"linux-{arch}"] = linux(args, src, ver, zip, arch)
+                built[f"linux-{arch}"] = linux(args, src, ver, zip, page, arch)
     finally:
         if notary:
             if not notary.done():

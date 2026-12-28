@@ -22,6 +22,9 @@
 # are not built here: the Professional Edition (itch.io) carries them,
 # and tools/engines.py builds them.
 #
+# The page for phones, which all the programs have inside, is built once,
+# first, in Emscripten's own image (tools/phonepage.sh).
+#
 # The Windows program is built here on Linux by a pinned w64devkit's
 # GCC under Wine (cmake/Toolchain-W64devkit-Wine.cmake), since Ubuntu's
 # Mingw-w64 lacks #embed. It is stripped, with a zero PE timestamp, and
@@ -75,8 +78,36 @@ env:
   UV_SHA256: 1468ebd5a5541121837c5a2817b9972ba6090fa6caa3d142620850a47fb75154
 
 jobs:
+  # From a source tarball of its own, whose contents the release job
+  # checks against the published one's
+  phone:
+    name: The page for mobile devices
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Build the page
+        run: |
+          v=$(sed -n 's/^project(prospero VERSION \([0-9.]*\) .*/\1/p' CMakeLists.txt)
+          python3 -I tools/dist.py -o "$RUNNER_TEMP/src.tar.gz" "$GITHUB_SHA"
+          tar xzf "$RUNNER_TEMP/src.tar.gz" -C "$RUNNER_TEMP"
+          src=$RUNNER_TEMP/prospero-$v
+          sh "$src/tools/phonepage.sh" "$src" out
+          unzip -l "out/prospero-phone-$v.zip"
+          gzip -dc "$RUNNER_TEMP/src.tar.gz" | sha256sum | cut -d' ' -f1 >out/source.sha256
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: phone
+          path: out/
+          if-no-files-found: error
+
   build:
     name: Source, Linux x86_64 and Windows
+    needs: phone
     runs-on: ubuntu-26.04
     timeout-minutes: 90
     outputs:
@@ -103,6 +134,11 @@ jobs:
           fi
           echo "V=$v" >>"$GITHUB_ENV"
           echo "version=$v" >>"$GITHUB_OUTPUT"
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: phone
+          path: phone
 
       # Wine, the headers SDL builds its X11 and Wayland video against
       # (it loads the libraries at run time), uv for the Python suites,
@@ -144,7 +180,8 @@ jobs:
 
       - name: Build and test
         run: |
-          cmake -S "$SRC" -B build -G Ninja -DFETCHCONTENT_FULLY_DISCONNECTED=ON
+          cmake -S "$SRC" -B build -G Ninja -DFETCHCONTENT_FULLY_DISCONNECTED=ON \
+              -DPROSPERO_PHONE_ZIP="$PWD/phone/prospero-phone-$V.zip"
           cmake --build build
           ctest --test-dir build -j"$(nproc)" --output-on-failure
 
@@ -153,8 +190,10 @@ jobs:
         run: |
           cmake -S "$SRC" -B build-gui -G Ninja \
               -DCMAKE_TOOLCHAIN_FILE="$SRC/cmake/Toolchain-W64devkit-Wine.cmake" \
-              -DCMAKE_EXE_LINKER_FLAGS=-s -DFETCHCONTENT_FULLY_DISCONNECTED=ON
+              -DCMAKE_EXE_LINKER_FLAGS=-s -DFETCHCONTENT_FULLY_DISCONNECTED=ON \
+              -DPROSPERO_PHONE_ZIP="$PWD/phone/prospero-phone-$V.zip"
           cmake --build build-gui --target prospero
+          grep -qF page/prospero.wasm build-gui/prospero.exe  # the page for phones
           python3 -I tools/pecheck.py --machine x86_64 --subsystem gui build-gui/prospero.exe
           # A tag's build says just its version; one run by hand from a
           # later commit adds " (git describe)"
@@ -186,7 +225,7 @@ jobs:
   # image against glibc 2.28.) The source is the build job's tarball.
   linux-gui:
     name: Linux GUI ${{ matrix.arch }}
-    needs: build
+    needs: [phone, build]
     strategy:
       matrix:
         include:
@@ -205,6 +244,11 @@ jobs:
           name: source
           path: source
 
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: phone
+          path: phone
+
       - name: Unpack the source
         run: |
           tar xzf "source/prospero-$V.tar.gz" -C "$RUNNER_TEMP"
@@ -214,7 +258,9 @@ jobs:
         run: sh "$SRC/tools/linuxgui/install.sh"
 
       - name: Build, test, check and pack
-        run: sh "$SRC/tools/linuxgui/build.sh" "$SRC" build out
+        run: |
+          sh "$SRC/tools/linuxgui/build.sh" "$SRC" build out \
+              -DPROSPERO_PHONE_ZIP="$PWD/phone/prospero-phone-$V.zip"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
@@ -224,12 +270,18 @@ jobs:
 
   macos:
     name: macOS arm64
+    needs: phone
     runs-on: macos-26
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6.1.0
         with:
           persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: phone
+          path: phone
 
       # From a source tarball of its own, whose contents the release job
       # checks against the published one's. Tested in
@@ -256,14 +308,18 @@ jobs:
           tar xzf "$RUNNER_TEMP/src.tar.gz" -C "$RUNNER_TEMP"
           src=$RUNNER_TEMP/prospero-$v
           n=$(sysctl -n hw.ncpu)
-          cmake -S "$src" -B build -DFETCHCONTENT_FULLY_DISCONNECTED=ON
+          page=$PWD/phone/prospero-phone-$v.zip
+          cmake -S "$src" -B build -DFETCHCONTENT_FULLY_DISCONNECTED=ON \
+              -DPROSPERO_PHONE_ZIP="$page"
           grep -q 'CXX_COMPILER_ID "Clang"' build/CMakeFiles/*/CMakeCXXCompiler.cmake
           cmake --build build -j"$n"
           ctest --test-dir build -j"$n" --output-on-failure
           cmake -S "$src" -B build-app -DFETCHCONTENT_FULLY_DISCONNECTED=ON \
-              -DPROSPERO_BUNDLE_ID=com.nullprogram.prospero
+              -DPROSPERO_BUNDLE_ID=com.nullprogram.prospero \
+              -DPROSPERO_PHONE_ZIP="$page"
           cmake --build build-app -j"$n" --target prospero-app
           exe=build-app/Prospero.app/Contents/MacOS/prospero
+          grep -qF page/prospero.wasm "$exe"  # the page for phones
           said=$($exe --version)  # as for the Windows program
           case "$GITHUB_EVENT_NAME:$said" in
           *:"prospero $v" | workflow_dispatch:"prospero $v ("*")") ;;
@@ -376,7 +432,7 @@ jobs:
 
   release:
     name: Sign and publish
-    needs: [build, linux-gui, macos-sign]
+    needs: [phone, build, linux-gui, macos-sign]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-26.04
     timeout-minutes: 30
@@ -395,7 +451,8 @@ jobs:
         with:
           path: artifacts
 
-      # The assets, exactly, the macOS program's source the same
+      # The assets, exactly, with the macOS program's source and the
+      # page's the same
       - name: Gather the assets
         run: |
           mkdir dist
@@ -406,6 +463,10 @@ jobs:
           got=$(gzip -dc "dist/prospero-$V.tar.gz" | sha256sum | cut -d' ' -f1)
           if [ "$(cat artifacts/macos/source.sha256)" != "$got" ]; then
               echo "::error::the macOS program's source tarball differs"
+              exit 1
+          fi
+          if [ "$(cat artifacts/phone/source.sha256)" != "$got" ]; then
+              echo "::error::the source tarball of the page for mobile devices differs"
               exit 1
           fi
           for f in "prospero-$V.tar.gz" \

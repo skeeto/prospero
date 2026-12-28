@@ -22253,6 +22253,11 @@ static void drawdialogs(Gui *g)
         ImGui::BulletText("cpp-httplib: Copyright 2017 Yuji Hirose (MIT)");
         ImGui::BulletText("Mbed TLS: Copyright The Mbed TLS Contributors (Apache 2.0)");
         #endif
+        #ifdef PROSPERO_PHONE_ZIP  // in the page for phones
+        ImGui::BulletText("Emscripten: Copyright 2010 Emscripten authors (MIT)");
+        ImGui::BulletText("musl: Copyright 2005-2020 Rich Felker, et al. (MIT)");
+        ImGui::BulletText("LLVM's compiler-rt (Apache 2.0 with the LLVM exception)");
+        #endif
         drawfontcredits();
         ImGui::Spacing();
         if (ImGui::Button("Close", v2(120*sc, 0)) || ImGui::Shortcut(ImGuiKey_Escape) || enter) {

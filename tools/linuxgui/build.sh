@@ -67,6 +67,12 @@ if [ -n "$bad" ]; then
     echo "build.sh: the GUI needs $bad" >&2
     exit 1
 fi
+# The page for phones, if one was given (PROSPERO_PHONE_ZIP)
+phone=$(cache PROSPERO_PHONE_ZIP)
+if [ -n "$phone" ] && ! grep -qF page/prospero.wasm "$exe"; then
+    echo "build.sh: the GUI lacks the page for mobile devices" >&2
+    exit 1
+fi
 max=$(readelf -VW "$exe" | grep -o 'GLIBC_2\.[0-9]*' | sort -uV | tail -1)
 echo "newest: $max, floor $floor"
 if [ "$(printf '%s\n' "$max" $floor | sort -V | tail -1)" != $floor ]; then
@@ -83,6 +89,6 @@ d=prospero-$v-linux-$arch
 mkdir -p "$out/$d"
 cp "$exe" "$src/assets/prospero.desktop" "$src/assets/prospero.png" "$out/$d/"
 cp "$src/assets/$readme" "$out/$d/README.txt"
-sh "$src/tools/licenses.sh" "$src" "$out/$d/LICENSES" gui
+sh "$src/tools/licenses.sh" "$src" "$out/$d/LICENSES" gui "$phone"
 tar czf "$out/$d.tar.gz" -C "$out" --owner=0 --group=0 --numeric-owner "$d"
 rm -r "${out:?}/${d:?}"
