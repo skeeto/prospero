@@ -4,8 +4,19 @@
 //
 //   prospero_edgetest get URL [ANCHORS]          one GET: "status N", or
 //                                                "error: WHY" (exit 1)
+//   prospero_edgetest head URL [ANCHORS]         the same for a HEAD
 //   prospero_edgetest post SIZE URL [ANCHORS]    the same for a POST of so
 //                                                many bytes
+//   prospero_edgetest wait MS URL [ANCHORS]      a GET that waits so long
+//                                                for data at most, with 0
+//                                                for as long as it takes:
+//                                                "status N, M bytes", or
+//                                                "error: WHY" (exit 1)
+//   prospero_edgetest cancel MS URL [ANCHORS]    a GET cancelled so long
+//                                                after it began: "error:
+//                                                cancelled at status N, M
+//                                                bytes" (exit 1), of what
+//                                                had come by then
 //   prospero_edgetest many T N URL [ANCHORS]     N GETs, one after another,
 //                                                on each of T threads:
 //                                                "status N, M times", or
@@ -20,30 +31,53 @@
 //
 // This is free and unencumbered software released into the public domain.
 #define EDGE_TEST 1
+#define CPPHTTPLIB_CONNECTION_ATTEMPT_DELAY_MSECOND 0  // race every address
 #include "http_httplib.cpp"
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <chrono>
+#include <condition_variable>
 #include <thread>
 #include <vector>
 
-static int gothead(void *ctx, int s, char const *, ptrdiff_t) { *(int *)ctx = s; return 1; }
-static int gotdata(void *, char const *, ptrdiff_t)           { return 1; }
-
+// How a request went, or how far it came
 struct Got {
-    int         status;  // 0 for an error
-    std::string why;
+    int         err;      // EDGE_*
+    std::string why;      // for an error
+    int         status;   // 0 before the head
+    int         heads;    // times the head was reported
+    ptrdiff_t   headers;  // bytes, of its header lines
+    ptrdiff_t   bytes;    // of the body
 };
+
+static int gothead(void *ctx, int status, char const *, ptrdiff_t len)
+{
+    Got *g = (Got *)ctx;
+    g->status = status;
+    g->heads++;
+    g->headers += len;
+    return 1;
+}
+
+static int gotdata(void *ctx, char const *, ptrdiff_t len)
+{
+    ((Got *)ctx)->bytes += len;
+    return 1;
+}
 
 // One request of "scheme://host:port/path", as the harness makes it: on
 // the thread that calls, with a connection of its own. A POST has a body.
-static Got ask(char const *method, std::string url, std::string body)
+// It waits for data for readms at most (0: no limit). A response's head
+// is reported once, with its headers, or this is an error.
+static Got ask(void *edge, char const *method, std::string url,
+               std::string body, int readms)
 {
     size_t      slash  = url.find('/', url.find("://")+3);
     std::string origin = url.substr(0, slash);
     std::string path   = slash==std::string::npos ? "/" : url.substr(slash);
     char        why[512] = {};
-    int         status   = 0;
+    Got         g = {};
     HttpEdgeReq r = {};
     r.origin    = origin.c_str();
     r.path      = path.c_str();
@@ -52,16 +86,73 @@ static Got ask(char const *method, std::string url, std::string body)
     r.body      = body.data();
     r.bodylen   = (ptrdiff_t)body.size();
     r.connectms = 10000;
-    r.readms    = 30000;
-    r.ctx       = &status;
+    r.readms    = readms;
+    r.ctx       = &g;
     r.head      = gothead;
     r.data      = gotdata;
     r.err       = why;
     r.errcap    = sizeof(why);
+    g.err = httpedge_run(edge, &r);
+    g.why = why;
+    if (!g.err && (g.heads!=1 || !g.headers)) {
+        g.err = EDGE_IO;
+        g.why = "its head came " + std::to_string(g.heads) + " times, with " +
+                std::to_string(g.headers) + " bytes of headers";
+    }
+    return g;
+}
+
+static Got once(char const *method, std::string url, std::string body, int readms)
+{
     void *edge = httpedge_new();
-    int   err  = httpedge_run(edge, &r);
+    Got   g    = ask(edge, method, url, body, readms);
     httpedge_free(edge);
-    return {err==EDGE_OK ? status : 0, why};
+    return g;
+}
+
+// A GET that waits without a limit, cancelled ms after it began. A cancel
+// returns at once, and ends the request soon. One that does neither may
+// be stuck for days, so this waits a few seconds for it, then exits.
+static Got cancelled(std::string url, int ms)
+{
+    void                   *edge = httpedge_new();
+    std::mutex              mu;
+    std::condition_variable cv;
+    bool                    called = false;
+    bool                    over   = false;
+    Got                     g      = {};
+    std::thread request([&] {
+        Got r = ask(edge, "GET", url, "", 0);
+        std::lock_guard<std::mutex> l(mu);
+        g    = r;
+        over = true;
+        cv.notify_all();
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+    std::thread cancel([&] {
+        httpedge_cancel(edge);
+        std::lock_guard<std::mutex> l(mu);
+        called = true;
+        cv.notify_all();
+    });
+
+    std::unique_lock<std::mutex> l(mu);
+    auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    if (!cv.wait_until(l, until, [&] { return called && over; })) {
+        printf("error: %s 5 s after its cancel\n",
+               called ? "still running" : "the cancel has not returned");
+        fflush(stdout);
+        _exit(1);
+    }
+    l.unlock();
+    cancel.join();
+    request.join();
+    httpedge_free(edge);
+    if (g.err == EDGE_CANCEL) {
+        g.why += " at status " + std::to_string(g.status) + ", " +
+                 std::to_string(g.bytes) + " bytes";
+    }
+    return g;
 }
 
 // n GETs, one after another, on each of so many threads at once: the last
@@ -75,10 +166,10 @@ static Got many(int threads, int n, std::string url)
     for (int i = 0; i < threads; i++) {
         ts.emplace_back([&] {
             for (int j = 0; j < n; j++) {
-                Got g = ask("GET", url, "");
+                Got g = once("GET", url, "", 30000);
                 std::lock_guard<std::mutex> l(mu);
                 r  = ok ? g : r;
-                ok = ok && g.status;
+                ok = ok && !g.err;
             }
         });
     }
@@ -91,7 +182,10 @@ static Got many(int threads, int n, std::string url)
 static int usage()
 {
     fputs("usage: prospero_edgetest get URL [ANCHORS]\n"
+          "       prospero_edgetest head URL [ANCHORS]\n"
           "       prospero_edgetest post SIZE URL [ANCHORS]\n"
+          "       prospero_edgetest wait MS URL [ANCHORS]\n"
+          "       prospero_edgetest cancel MS URL [ANCHORS]\n"
           "       prospero_edgetest many THREADS N URL [ANCHORS]\n"
           #ifdef __APPLE__
           "       prospero_edgetest trust HOST CHAIN [ANCHORS]\n"
@@ -104,7 +198,9 @@ int main(int argc, char **argv)
 {
     signal(SIGPIPE, SIG_IGN);  // as the harness does
     std::string cmd   = argc>1 ? argv[1] : "";
-    int         nargs = cmd=="get" ? 3 : cmd=="post" ? 4 : cmd=="many" ? 5 : 0;
+    int         nargs = cmd=="get"  || cmd=="head"                   ? 3 :
+                        cmd=="post" || cmd=="wait" || cmd=="cancel" ? 4 :
+                        cmd=="many"                                 ? 5 : 0;
     #ifdef __APPLE__
     nargs = cmd=="trust" ? 4 : nargs;
     #endif
@@ -134,18 +230,24 @@ int main(int argc, char **argv)
     }
     #endif
 
-    std::string url     = argv[nargs-1];
-    int         threads = cmd=="many" ? atoi(argv[2]) : 1;
-    int         n       = cmd=="many" ? atoi(argv[3]) : 1;
-    Got         g       = cmd=="post" ? ask("POST", url, std::string((size_t)atoi(argv[2]), 'x'))
-                                      : many(threads, n, url);
-    if (!g.status) {
+    std::string url = argv[nargs-1];
+    int         arg = nargs>3 ? atoi(argv[2]) : 0;
+    int         n   = nargs>4 ? atoi(argv[3]) : 0;
+    Got         g   = cmd=="post"   ? once("POST", url, std::string((size_t)arg, 'x'), 30000) :
+                      cmd=="head"   ? once("HEAD", url, "", 30000) :
+                      cmd=="wait"   ? once("GET", url, "", arg) :
+                      cmd=="cancel" ? cancelled(url, arg) :
+                      cmd=="many"   ? many(arg, n, url)
+                                    : once("GET", url, "", 30000);
+    if (g.err) {
         printf("error: %s\n", g.why.c_str());
         return 1;
     }
     printf("status %d", g.status);
     if (cmd == "many") {
-        printf(", %d times", threads*n);
+        printf(", %d times", arg*n);
+    } else if (cmd == "wait") {
+        printf(", %td bytes", g.bytes);
     }
     printf("\n");
     return 0;

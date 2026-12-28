@@ -49,25 +49,26 @@ endif()
 fetch_content_bundled(cpp-httplib cpp-httplib)
 FetchContent_Declare(
   cpp-httplib
-  URL           https://github.com/yhirose/cpp-httplib/archive/refs/tags/v0.43.0.tar.gz
-  URL_HASH      SHA256=28b88a7f0751c762cc9c70c91db0d6953554c40f49285907e716dd7943a824a5
+  URL           https://github.com/yhirose/cpp-httplib/archive/refs/tags/v0.73.0.tar.gz
+  URL_HASH      SHA256=edb729bc92a6df6ccc803fca25177a051cc3263397a8e234d12ca1520651da69
   SOURCE_SUBDIR _no_cmake_
 )
 FetchContent_MakeAvailable(cpp-httplib)
 
-# Its one header, with a later version's fix, in the build tree
-set(prospero_httplib "${CMAKE_BINARY_DIR}/cpp-httplib")
-execute_process(
-  COMMAND ${CMAKE_COMMAND} -DSRC=${cpp-httplib_SOURCE_DIR} -DDST=${prospero_httplib}
-          -P ${CMAKE_CURRENT_LIST_DIR}/patches/httplib-peek.cmake
-  COMMAND_ERROR_IS_FATAL ANY)
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-  "${cpp-httplib_SOURCE_DIR}/httplib.h"
-  "${CMAKE_CURRENT_LIST_DIR}/patches/httplib-peek.cmake")
+# A copy of the builder's own may be an older one, which the edge compiles
+# with, only to lose responses and hang on cancels.
+file(STRINGS "${cpp-httplib_SOURCE_DIR}/httplib.h" prospero_httplib
+  REGEX "^#define CPPHTTPLIB_VERSION \"" LIMIT_COUNT 1)
+string(REGEX REPLACE ".*\"([^\"]*)\".*" "\\1" prospero_httplib "${prospero_httplib}")
+if(prospero_httplib VERSION_LESS 0.73)
+  message(FATAL_ERROR "cpp-httplib ${prospero_httplib} is too old: Prospero needs 0.73. "
+    "It is in ${cpp-httplib_SOURCE_DIR}. Without deps/cpp-httplib and "
+    "FETCHCONTENT_SOURCE_DIR_CPP-HTTPLIB, the right one is downloaded.")
+endif()
 
 if(NOT TARGET httpnet)
   add_library(httpnet INTERFACE)
-  target_include_directories(httpnet SYSTEM INTERFACE "${prospero_httplib}")
+  target_include_directories(httpnet SYSTEM INTERFACE "${cpp-httplib_SOURCE_DIR}")
   target_link_libraries(httpnet INTERFACE ${prospero_mbedtls})
   # On macOS, mbedTLS's roots come from /etc/ssl/cert.pem, Apple's
   # anchors alone, rather than the keychain, but the system decides on

@@ -5,26 +5,28 @@
 // httpedge_run and may cancel it from any other thread. Built without
 // exceptions (CPPHTTPLIB_NO_EXCEPTIONS), and never retries.
 //
-// Cancellation must return promptly, so it never calls into the client,
-// whose stop() waits on a mutex held for the whole connect and TLS
-// handshake. Instead it latches a flag and shuts down a duplicate of the
-// socket, kept from the socket-options callback. The duplicate shares
-// the connection but not the descriptor number, so a shutdown can never
-// land on an unrelated descriptor that reused the number after the
-// client closed its own. A cancel that lands before the socket exists
-// is caught by the callback, and one that lands during the connect, when
-// a shutdown may not take, is caught when the client asks for the
-// request body. Requests without a body rely on their read timeout.
+// Cancellation must return promptly. It latches a flag and calls the
+// client's stop(), which is for other threads to call: it shuts down the
+// connection, and what is still connecting or shaking hands, to
+// whichever of the host's addresses, gives up within 100 ms. Only a stop
+// before the client has begun is lost, so the callback for each new
+// socket looks at the flag, and repeats it.
+//
+// The stop waits on a mutex, though, which the client holds as it says
+// goodbye to the server, and that takes minutes if the server stopped
+// reading in the middle of a body. So a duplicate of the socket is kept
+// once a body goes out, and shut down first. The duplicate shares the
+// connection but not the descriptor number, so a shutdown can never land
+// on an unrelated descriptor that reused the number after the client
+// closed its own.
 //
 // On macOS the system decides whether to trust a server's chain, as it
 // does for Safari, so that roots a user or an administrator added (a
 // corporate proxy's) are trusted, and roots they distrusted are not:
 // mbedTLS's own verdict, against /etc/ssl/cert.pem, holds Apple's roots
-// alone. mbedTLS still checks the host name, and so does the system.
+// alone. The host name is checked here as well as by the system.
 // main_edgetest.cpp tests this through calls of its own (EDGE_TEST).
-// Elsewhere mbedTLS decides, through a verifier of the edge's own
-// (edgembedtls), without which a server named by its IP address went
-// unverified.
+// Elsewhere mbedTLS decides.
 //
 // This is free and unencumbered software released into the public domain.
 #define CPPHTTPLIB_EXPECT_100_THRESHOLD 0  // never wait for "100 Continue"
@@ -73,11 +75,16 @@ enum {
 };
 
 struct Edge {
-    std::mutex  mu;
-    bool        cancelled = false;
-    int         dupfd     = -1;
-    std::string untrusted;  // the request's thread only: why the server's
-                            // certificate was refused, if it was
+    std::mutex       mu;
+    bool             cancelled = false;
+    httplib::Client *cli       = nullptr;  // while it has a request
+    int              dupfd     = -1;       // its socket, once a body goes out
+
+    // The request's thread only
+    std::string untrusted;          // why the server's certificate was
+                                    // refused, if it was
+    bool        trusted   = false;  // the system took it (macOS),
+    long        overruled = 0;      // whatever mbedTLS had against it
 };
 
 // Store msg as the error, cut short at a character boundary if need be.
@@ -92,12 +99,8 @@ static void edgeerr(HttpEdgeReq *r, std::string const &msg)
 }
 
 // mbedTLS's own verdict on each certificate of the chain, against the
-// system's roots that cpp-httplib loads: any problem refuses it. The
-// verifier must be there even so. Without one, cpp-httplib leaves
-// mbedTLS verifying nothing for a host given as an IP address
-// (MBEDTLS_SSL_VERIFY_NONE, which reports a clean result), and its own
-// check after the handshake takes that for success: any certificate
-// at all would do for https://127.0.0.1/.
+// system's roots that cpp-httplib loads: any problem refuses it, and the
+// first is kept as the reason.
 static void edgembedtls(httplib::Client *cli, Edge *e)
 {
     cli->set_server_certificate_verifier([e](httplib::tls::VerifyContext const &v) {
@@ -236,9 +239,14 @@ static std::string edgetrust(EdgeSec *s, mbedtls_x509_crt const *chain,
 
 // Have the system decide on the server's chain, once mbedTLS reaches the
 // leaf (depth 0), after the rest, whose verdicts give way to this one.
-// The leaf comes first in the list of what the server sent. A name that
-// mbedTLS found wrong stays wrong. Without the frameworks, mbedTLS
-// decides alone.
+// The leaf comes first in the list of what the server sent. Without the
+// frameworks, mbedTLS decides alone.
+//
+// A verifier can overrule mbedTLS only with cpp-httplib's verification
+// off, which leaves the verifiers as the only check. So the first checks
+// the name too, and the second, after the handshake, that the system
+// took this server's leaf, and that mbedTLS found nothing more since: it
+// looks last at whether the key is meant for how the server used it.
 static void edgeverify(httplib::Client *cli, Edge *e)
 {
     EdgeSec *s = edgesec();
@@ -247,15 +255,25 @@ static void edgeverify(httplib::Client *cli, Edge *e)
         return;
     }
     std::string host = cli->host();
+    cli->enable_server_certificate_verification(false);
     cli->set_server_certificate_verifier([s, e, host](httplib::tls::VerifyContext const &v) {
+        e->overruled |= v.error_code;
         if (v.depth > 0) {
             return true;
-        } else if (v.error_code & MBEDTLS_X509_BADCERT_CN_MISMATCH) {
+        } else if (!httplib::tls::verify_hostname(v.cert, host.c_str())) {
             e->untrusted = "it is not for " + host;
             return false;
         }
         e->untrusted = edgetrust(s, (mbedtls_x509_crt const *)v.cert, host);
-        return e->untrusted.empty();
+        e->trusted   = e->untrusted.empty();
+        return e->trusted;
+    });
+    cli->set_session_verifier([e](httplib::tls::session_t t) {
+        bool ok = e->trusted && !(httplib::tls::get_verify_result(t) & ~e->overruled);
+        e->trusted   = false;  // for this handshake alone
+        e->overruled = 0;
+        return ok ? httplib::SSLVerifierResponse::CertificateAccepted
+                  : httplib::SSLVerifierResponse::CertificateRejected;
     });
 }
 #elif EDGE_TEST
@@ -266,6 +284,20 @@ static bool edgecancelled(Edge *e)
 {
     std::lock_guard<std::mutex> g(e->mu);
     return e->cancelled;
+}
+
+// Whether a body may go on. As it begins, sock is the client's socket,
+// to keep a duplicate of, and later -1.
+static bool edgebody(Edge *e, int sock)
+{
+    std::lock_guard<std::mutex> g(e->mu);
+    if (sock>=0 && !e->cancelled) {
+        if (e->dupfd >= 0) {
+            close(e->dupfd);  // an earlier connection's
+        }
+        e->dupfd = fcntl(sock, F_DUPFD_CLOEXEC, 0);
+    }
+    return !e->cancelled;
 }
 
 extern "C" void *httpedge_new()
@@ -287,6 +319,9 @@ extern "C" void httpedge_cancel(void *p)
     e->cancelled = true;
     if (e->dupfd >= 0) {
         shutdown(e->dupfd, SHUT_RDWR);
+    }
+    if (e->cli) {
+        e->cli->stop();
     }
 }
 
@@ -314,14 +349,9 @@ extern "C" int httpedge_run(void *p, HttpEdgeReq *r)
     cli.set_write_timeout(60, 0);
     cli.set_keep_alive(false);
     cli.set_follow_location(false);
-    cli.set_socket_options([e](int sock) {
-        std::lock_guard<std::mutex> g(e->mu);
-        if (e->dupfd >= 0) {
-            close(e->dupfd);  // an earlier address that failed
-        }
-        e->dupfd = fcntl(sock, F_DUPFD_CLOEXEC, 0);
-        if (e->cancelled) {
-            shutdown(sock, SHUT_RDWR);
+    cli.set_socket_options([e, &cli](int) {
+        if (edgecancelled(e)) {
+            cli.stop();
         }
     });
     #ifdef __APPLE__
@@ -353,13 +383,11 @@ extern "C" int httpedge_run(void *p, HttpEdgeReq *r)
     }
 
     if (r->bodylen) {
-        // The client asks for the body only once connected, which makes
-        // this the place to catch a cancel that the shutdown missed.
         char const *body = r->body;
         req.content_length_ = (size_t)r->bodylen;
-        req.content_provider_ = [e, body](size_t off, size_t len,
-                                          httplib::DataSink &sink) {
-            if (edgecancelled(e)) {
+        req.content_provider_ = [e, &cli, body](size_t off, size_t len,
+                                                httplib::DataSink &sink) {
+            if (!edgebody(e, !off ? cli.socket() : -1)) {
                 return false;
             }
             size_t n = len < (1<<16) ? len : (1<<16);
@@ -397,6 +425,10 @@ extern "C" int httpedge_run(void *p, HttpEdgeReq *r)
         return true;
     };
 
+    {
+        std::lock_guard<std::mutex> g(e->mu);
+        e->cli = &cli;
+    }
     httplib::Response res;
     httplib::Error    err = httplib::Error::Success;
     bool ok = cli.send(req, res, err);
@@ -404,6 +436,7 @@ extern "C" int httpedge_run(void *p, HttpEdgeReq *r)
     bool cancelled;
     {
         std::lock_guard<std::mutex> g(e->mu);
+        e->cli = nullptr;
         if (e->dupfd >= 0) {
             close(e->dupfd);
             e->dupfd = -1;
@@ -411,18 +444,12 @@ extern "C" int httpedge_run(void *p, HttpEdgeReq *r)
         cancelled = e->cancelled;
     }
 
-    if (ok) {
-        if (res.status == 204 || req.method == "HEAD") {
-            // No body, so no response handler: report the head here
-            if (!r->head(r->ctx, res.status, "", 0)) {
-                edgeerr(r, "aborted");
-                return EDGE_ABORT;
-            }
-        }
-        return EDGE_OK;
-    } else if (cancelled) {
+    if (cancelled) {
+        // Even if ok: a body that ends with its connection ended there
         edgeerr(r, "cancelled");
         return EDGE_CANCEL;
+    } else if (ok) {
+        return EDGE_OK;
     } else if (aborted) {
         edgeerr(r, "aborted");
         return EDGE_ABORT;

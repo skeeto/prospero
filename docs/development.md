@@ -35,8 +35,10 @@ The suites:
 - `sectrust` (macOS and Linux): which https servers the HTTP layer
   trusts (`src/main_edgetest.cpp`), on macOS by the system's word, with
   certificates that openssl makes for the test and that are never
-  installed; and many requests at once. With `--net`, real servers too,
-  badssl.com's bad ones among them.
+  installed; many requests at once; how a response may end; and
+  timeouts and cancels at every stage of a request to a server that has
+  fallen silent. With `--net`, real servers too, badssl.com's bad ones
+  among them.
 - `arenalint`: the sources, for one arena given to a call both as the
   place for its results and, by value, as its scratch (`f(&a, a)`),
   and for a Buf left bound to a local arena (`tests/arenalint.py`).

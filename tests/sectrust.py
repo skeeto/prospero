@@ -25,8 +25,12 @@ And what the libraries under the edge once got wrong over TLS:
 - many requests at once, each on a thread of its own, as the harness
   makes them, all get their response;
 - a response that comes before the whole request is out is read;
-- one that says no length ends as the server closes, which one that is
-  shorter than it says doesn't.
+- one that says no length ends as the server closes, but not as it just
+  hangs up, nor does one that is shorter than it says;
+- a head without a body, for a HEAD or with a 204, is reported once;
+- a server that falls silent is waited for as long as the read timeout
+  says, and a cancel ends the wait wherever it lands, while connecting
+  too, and on the right connection where a host has two addresses.
 
 With --net, real servers too: good ones answer (api.anthropic.com's
 401 needs no key), and badssl.com's bad chains fail, saying why.
@@ -36,9 +40,12 @@ With --net, real servers too: good ones answer (api.anthropic.com's
 
 import argparse
 import base64
+import concurrent.futures
+import contextlib
 import http.server
 import os
 import random
+import select
 import shutil
 import socket
 import ssl
@@ -46,6 +53,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 
 MAC = sys.platform == "darwin"
 
@@ -67,6 +75,13 @@ authorityKeyIdentifier = keyid
 [leaf]
 basicConstraints = critical, CA:FALSE
 keyUsage = critical, digitalSignature
+extendedKeyUsage = serverAuth
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid
+subjectAltName = @names
+[unfit]
+basicConstraints = critical, CA:FALSE
+keyUsage = critical, keyAgreement
 extendedKeyUsage = serverAuth
 subjectKeyIdentifier = hash
 authorityKeyIdentifier = keyid
@@ -137,11 +152,11 @@ class Certs:
                      "-extensions", "root", "-out", self.path(f"{name}.pem"))
         return self.path(f"{name}.pem")
 
-    def leaf(self, name, names):
+    def leaf(self, name, names, ext="leaf"):
         """A leaf for names under the intermediate: its key, and its chain
         as a server sends it (leaf, intermediate) and without the latter."""
         self.key(name)
-        self.sign(name, "inter", "leaf", names)
+        self.sign(name, "inter", ext, names)
         chain = self.path(f"{name}-chain.pem")
         with open(chain, "w") as f:
             for p in (self.path(f"{name}.pem"), self.inter):
@@ -220,21 +235,46 @@ def pem(der):
 
 class Quiet(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
-        if self.path in ("/closed", "/gone", "/short"):
+        """Most bodies here say no length, so they end as the connection
+        does, after a silence of as many seconds as follow a "?"."""
+        path, _, silence = self.path.partition("?")
+        if path == "/mute":
+            self.hold()
+        elif path == "/none":
+            self.send_response(204)
+            self.end_headers()
+        elif path in ("/closed", "/gone", "/short", "/more", "/held"):
             self.send_response(200)
-            if self.path == "/short":
+            if path == "/short":
                 self.send_header("Content-Length", "100")
             self.end_headers()
             self.wfile.write(b"to the end")
-            if self.path == "/gone":
+            if path == "/held":
+                self.hold()
+                return
+            time.sleep(float(silence or 0))
+            if path == "/more":
+                self.wfile.write(b", and on")
+            if path == "/gone":
                 socket.socket.shutdown(self.connection, socket.SHUT_RDWR)
             else:
                 self.connection.unwrap()  # tells so first, as TLS has it
-            return
+        else:
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"ok")
+
+    def hold(self):
+        """Not a word more, until the client is gone (or a minute on)."""
+        self.connection.settimeout(60)
+        with contextlib.suppress(OSError):
+            self.connection.recv(1)
+
+    def do_HEAD(self):
         self.send_response(200)
         self.send_header("Content-Length", "2")
         self.end_headers()
-        self.wfile.write(b"ok")
 
     def do_POST(self):
         """Refused at once, by the head alone, as proxies do."""
@@ -254,16 +294,61 @@ class Server(http.server.ThreadingHTTPServer):
     request_queue_size = 128  # for many at once
 
 
-def serve(key, chain):
-    """An https server on a port of 127.0.0.1 with this chain, which shakes
-    hands on each connection's own thread."""
+def serve(key, chain, listener=None):
+    """An https server on a port of 127.0.0.1, or on this listener, with
+    this chain, which shakes hands on each connection's own thread."""
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.load_cert_chain(chain, key)
-    srv = Server(("127.0.0.1", 0), Quiet)
+    srv = Server(("127.0.0.1", 0), Quiet, bind_and_activate=not listener)
+    if listener:
+        srv.socket.close()
+        srv.socket = listener
     srv.socket = ctx.wrap_socket(srv.socket, server_side=True, do_handshake_on_connect=False)
     srv.handle_error = lambda *args: None  # handshakes that clients refuse
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     return srv
+
+
+def stuck():
+    """An address where a connection is neither made nor refused, and what
+    to close after: macOS drops what comes for a loopback address that it
+    doesn't have, and Linux, which has them all, what comes for a listener
+    whose queue is full."""
+    if MAC:
+        return ("127.9.9.9", 9), []
+    socks = [socket.create_server(("127.0.0.1", 0), backlog=1)]
+    addr = socks[0].getsockname()
+    for _ in range(64):
+        s = socket.socket()
+        socks.append(s)
+        s.setblocking(False)
+        s.connect_ex(addr)
+        if not select.select([], [s], [], 0.3)[1]:
+            return addr, socks
+    raise Failure("a listener's queue doesn't fill")
+
+
+def raced(key, chain):
+    """A server on the first of localhost's two addresses, and a socket
+    that keeps its port on the second, where connections are refused. A
+    client tries the second too when the first is slow to answer (RFC
+    8305), and prospero_edgetest always does, so the connection it goes on
+    with isn't the last one it began. None if localhost has one address."""
+    found = socket.getaddrinfo("localhost", None, type=socket.SOCK_STREAM)
+    addrs = list(dict.fromkeys((a[0], a[4][0]) for a in found))
+    if len(addrs) < 2:
+        return None
+    (family, addr), (family2, addr2) = addrs[:2]
+    for _ in range(10):
+        listener = socket.create_server((addr, 0), family=family)
+        second = socket.socket(family2)
+        try:
+            second.bind((addr2, listener.getsockname()[1]))
+            return serve(key, chain, listener), second
+        except OSError:  # taken there
+            listener.close()
+            second.close()
+    raise Failure("no port is free on both of localhost's addresses")
 
 
 class T:
@@ -272,9 +357,12 @@ class T:
         self.failed = 0
         self.checks = 0
 
-    def edge(self, *args):
-        r = subprocess.run([self.edgetest, *args], capture_output=True, text=True,
-                           timeout=120)
+    def edge(self, *args, within=120):
+        try:
+            r = subprocess.run([self.edgetest, *args], capture_output=True, text=True,
+                               timeout=within)
+        except subprocess.TimeoutExpired:
+            return f"still running after {within} s"
         if r.returncode not in (0, 1):
             raise Failure(f"prospero_edgetest {' '.join(args)}: "
                           f"exit {r.returncode}: {r.stderr.strip()}")
@@ -312,10 +400,57 @@ def alone(t, root, other, chain, leaf, forged):
              t.edge("trust", "prospero.test", ftbs, root), False, ["could not be read"])
 
 
+def silent(t, root, url, key, chain):
+    """Servers that fall silent, all at once, as each takes a while."""
+    deaf = socket.create_server(("127.0.0.1", 0))  # connects, and that's all
+    (saddr, sport), socks = stuck()
+    race = raced(key, chain)
+    cases = [
+        ("a silence shorter than the read timeout",
+         ("wait", "10000", url + "more?1.5"), True, ["200, 18 bytes"]),
+        ("a silence longer than the read timeout",
+         ("wait", "1000", url + "held"), False, ["timeout"]),
+        ("no response within the read timeout",
+         ("wait", "1000", url + "mute"), False, ["timeout"]),
+        ("a response that ends as the server closes, after a silence",
+         ("wait", "0", url + "closed?1.5"), True, ["200, 10 bytes"]),
+        ("a response as the server hangs up, after a silence",
+         ("wait", "0", url + "gone?1.5"), False, ["Failed to read"]),
+        ("a cancel in a silence",
+         ("cancel", "1500", url + "held"), False, ["cancelled at status 200, 10 bytes"]),
+        ("a cancel before the response",
+         ("cancel", "1500", url + "mute"), False, ["cancelled at status 0"]),
+        ("a cancel during the handshake",
+         ("cancel", "1500", f"https://127.0.0.1:{deaf.getsockname()[1]}/"),
+         False, ["cancelled at status 0"]),
+        ("a cancel while connecting",
+         ("cancel", "1500", f"https://{saddr}:{sport}/"), False, ["cancelled at status 0"]),
+    ]
+    what = "a cancel after the first of two addresses won"
+    if race:
+        rurl = f"https://localhost:{race[0].socket.getsockname()[1]}/held"
+        cases.append((what, ("cancel", "1500", rurl), False,
+                      ["cancelled at status 200, 10 bytes"]))
+    else:
+        print(f"skip {what}: localhost has one address here")
+    try:
+        with concurrent.futures.ThreadPoolExecutor(len(cases)) as pool:
+            runs = [pool.submit(t.edge, *args, root, within=30) for _, args, _, _ in cases]
+            for (what, _, ok, says), run in zip(cases, runs):
+                t.expect(what, run.result(), ok, says)
+    finally:
+        for s in [deaf, *socks]:
+            s.close()
+        if race:
+            race[0].shutdown()
+            race[1].close()
+
+
 def local(t, dir):
     c = Certs(dir)
     key, chain, leaf = c.leaf("leaf", ["prospero.test", "localhost", "127.0.0.1"])
     wkey, wchain, _ = c.leaf("wrong", ["elsewhere.test"])
+    ukey, uchain, _ = c.leaf("unfit", ["localhost"], "unfit")
     fkey, forged = c.forged("forged", ["prospero.test", "localhost"], chain)
     fder, _, ftbs = forged
     root, other = c.root, c.other
@@ -327,6 +462,7 @@ def local(t, dir):
     wsrv = serve(wkey, wchain)
     fsrv = serve(fkey, ftbs)
     dsrv = serve(fkey, fder)
+    usrv = serve(ukey, uchain)
     try:
         port = srv.server_address[1]
         url = f"https://localhost:{port}/x"
@@ -348,10 +484,14 @@ def local(t, dir):
                  t.edge("post", str(16 << 20), aurl, root), True, ["413"])
         t.expect("a response that ends as the server closes",
                  t.edge("get", aurl + "closed", root), True, ["200"])
-        t.expect("a response that ends as the server hangs up",
-                 t.edge("get", aurl + "gone", root), True, ["200"])
+        t.expect("a response as the server hangs up", t.edge("get", aurl + "gone", root),
+                 False, ["Failed to read"])
         t.expect("a response shorter than it says", t.edge("get", aurl + "short", root),
                  False, ["Failed to read"])
+        t.expect("a response to a HEAD", t.edge("head", aurl, root), True, ["200"])
+        t.expect("a response without a body", t.edge("get", aurl + "none", root), True,
+                 ["204"])
+        silent(t, root, aurl, key, chain)
         wurl = f"https://localhost:{wsrv.server_address[1]}/"
         t.expect("handshake, another name", t.edge("get", wurl, root), False,
                  ["not for localhost" if MAC else "does not match"])
@@ -363,11 +503,14 @@ def local(t, dir):
         durl = f"https://localhost:{dsrv.server_address[1]}/"
         t.expect("handshake, an impostor's leaf", t.edge("get", durl, root), False,
                  ["not trusted"])
+        uurl = f"https://localhost:{usrv.server_address[1]}/"
+        t.expect("handshake, a key that may not sign", t.edge("get", uurl, root), False)
     finally:
         srv.shutdown()
         wsrv.shutdown()
         fsrv.shutdown()
         dsrv.shutdown()
+        usrv.shutdown()
 
 
 NET = [
