@@ -1,0 +1,5 @@
+xychart-beta
+    title "Profit and Loss per Quarter"
+    x-axis [Q1, Q2, Q3, Q4]
+    y-axis "Thousand EUR" -150 --> 250
+    bar [-120, -35, 60, 210]

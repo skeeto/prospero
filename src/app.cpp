@@ -21988,6 +21988,18 @@ static DriveOp m3ops[] = {
     {OP_KEYDOWN, 0, GKEY_ESCAPE, 0, 50, ""},
     {OP_KEYUP, 0, GKEY_ESCAPE, 0, 500, ""},
     {OP_CHECK, CHK_DIAGRAM, 0, 0, 0, ""},
+    // An XY chart is a chart too: the bars of two series, side by side,
+    // and the points of a third's line over them
+    {OP_MOVE, T_TRANSCRIPT, 0, 0, 100, ""},
+    {OP_PROMPT, 0, 0, 0, 1500, "Show the figures."},
+    {OP_WAIT, W_IDLE, 0, 0, 10000, ""},
+    {OP_WAIT, W_NAMED, 0, 0, 2000, "chart Tickets by month"},
+    {OP_CHECK, CHK_CHART, 0, 0, 0, "Tickets by month|marks 12"},
+    {OP_MOVE, T_NAMED, 0, 0, 500, "chartmark Tickets by month 1"},
+    {OP_CHECK, CHK_CHARTTIP, 0, 0, 0, "Category: Feb\nTickets: 19\nSeries: Opened"},
+    {OP_MOVE, T_NAMED, 0, 0, 500, "chartmark Tickets by month 6"},
+    {OP_CHECK, CHK_CHARTTIP, 0, 0, 0, "Category: Mar\nTickets: 12\nSeries: Closed"},
+    {OP_SHOT, 0, 0, 0, 300, "diagram-xy"},
     // Math (mathui.cpp): inline in each delimiter, display, beside a
     // price that stays text; two not drawn, each saying why; a
     // formula's TeX copied from the text menu

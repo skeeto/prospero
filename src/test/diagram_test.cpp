@@ -198,14 +198,107 @@ static void dgshowtime(Buf *b, i64 ms)
     chartfmttime(b, fmt, (f64)ms);
 }
 
+// A name in a chart as text: its characters that draw nothing are each a ~
+// and which they are.
+static Str dgshowname(Arena *a, Str name)
+{
+    Buf t(a, 2*name.len + 1);
+    for (iz i = 0; i < name.len;) {
+        iz  at   = i;
+        i32 cp   = utf8decode(name, &i);
+        b32 none = cp>=0x2060 && cp<=0x2064;
+        print(&t, none ? Str("~") : span(name.data+at, name.data+i));
+        if (none) {
+            print(&t, (i64)cp - 0x2060);
+        }
+    }
+    return finish(&t);
+}
+
+// An XY chart as text, from its spec: "lying" if its bars do; a line to an
+// axis, with its title, its categories or its range, and what else is said of
+// that; and one to a series, with its name, if a legend has it, its color, if
+// it has its own, and each value after where it is.
+static void dgshowxy(Buf *b, Arena scratch, Json *j)
+{
+    Json *enc     = jsonget(j, "encoding");
+    b32   lies    = jsonstr(jsonget(jsonget(enc, "x"), "field")) == "Value";
+    Json *axes[2] = {jsonget(enc, lies ? Str("y") : Str("x")), jsonget(enc, lies ? Str("x") : Str("y"))};
+    b32   bands   = jsonstr(jsonget(axes[0], "field")) == "Category";
+    print(b, lies ? Str("lying\n") : Str(""));
+    for (i32 k = 0; k < 2; k++) {
+        Json *scale  = jsonget(axes[k], "scale");
+        Json *domain = jsonget(scale, "domain");
+        b32   down   = jsonbool(jsonget(scale, "reverse"), 0);
+        print(b, k ? Str("y") : Str("x"));
+        dgshowtext(b, jsonstr(jsonget(axes[k], "title")));
+        for (Json *e = domain->child; e && !k && bands; e = e->next) {
+            dgshowtext(b, dgshowname(&scratch, jsonstr(e)));
+        }
+        if (domain->len && (k || !bands)) {
+            print(b, " ");
+            printjsonnum(b, chartf64(jsonat(domain, down), 0));
+            print(b, " to ");
+            printjsonnum(b, chartf64(jsonat(domain, !down), 0));
+        }
+        print(b, domain->len && jsonbool(jsonget(scale, "nice"), 0) ? Str(" or so") : Str(""));
+        print(b, jsonbool(jsonget(scale, "zero"), 1) ? Str("") : Str(" anywhere"));
+        print(b, jsonget(jsonget(axes[k], "axis"), "tickMinStep")->type==JSON_MISSING ? Str("") : Str(" whole"));
+        Str format = jsonstr(jsonget(axes[k], "format"));
+        print(b, jsonstr(jsonget(jsonget(axes[k], "axis"), "format"))=="d" ? Str(" years") : Str(""));
+        print(b, format.len && format!=".0~f" ? concat(&scratch, " as ", format) : Str(""));
+        print(b, "\n");
+    }
+    Json *legend = jsonget(enc, "color");
+    for (Json *l = jsonget(j, "layer")->child; l; l = l->next) {
+        Json *mark  = jsonget(l, "mark");
+        Json *own   = jsonget(l, "encoding");
+        Json *color = legend->type==JSON_MISSING ? jsonget(own, "color") : legend;
+        Json *rows  = jsonget(jsonget(l, "data"), "values")->child;
+        Json *scale = jsonget(color, "scale");
+        Str   name  = legend->type==JSON_MISSING ? jsonstr(jsonget(color, "datum")) : jsonstr(jsonget(rows, "Series"));
+        i32   which = 0;
+        for (Json *e = jsonget(scale, "domain")->child; e && !(jsonstr(e)==name); e = e->next, which++) {}
+        print(b, jsonstr(jsonget(mark, "type")));
+        print(b, jsonget(own, lies ? Str("yOffset") : Str("xOffset"))->type==JSON_MISSING ? Str("") : Str(" beside"));
+        if (legend->type != JSON_MISSING) {
+            dgshowtext(b, dgshowname(&scratch, name));
+        }
+        Str rgb = jsonstr(jsonat(jsonget(scale, "range"), which));
+        rgb = rgb.len ? rgb : jsonstr(jsonget(mark, "color"));
+        print(b, rgb.len ? Str(" ") : Str(""));
+        print(b, rgb);
+        for (Json *r = rows; r; r = r->next) {
+            putbyte(b, ' ');
+            if (bands) {
+                print(b, dgshowname(&scratch, jsonstr(jsonget(r, "Category"))));
+            } else {
+                printjsonnum(b, chartf64(jsonget(r, "x"), -1));
+            }
+            putbyte(b, '=');
+            if (jsonget(r, "Value")->type == JSON_NULL) {
+                print(b, "none");
+            } else {
+                printjsonnum(b, chartf64(jsonget(r, "Value"), -1));
+            }
+        }
+        putbyte(b, '\n');
+    }
+}
+
 // A pie or a Gantt chart as text, from its spec: a line to a slice (its
 // name, its value and its share), or to a task (its name, its section, when
 // it begins and ends, its state, "stone" or "vert") and to days off; before
-// those the formats of the axis and the readouts, if they have one. A name's
-// characters that draw nothing are each a ~ and which they are.
+// those the formats of the axis and the readouts, if they have one. Or as
+// dgshowxy has it.
 static void dgshowplot(Buf *b, Arena scratch, Str spec)
 {
     Json *j    = jsonparse(&scratch, spec).root;
+    Json *xy   = jsonget(j, "encoding");
+    if (jsonstr(jsonget(jsonget(xy, "x"), "field"))=="Value" || jsonstr(jsonget(jsonget(xy, "y"), "field"))=="Value") {
+        dgshowxy(b, scratch, j);
+        return;
+    }
     Json *rows = jsonget(jsonget(j, "data"), "values");
     Json *layer = jsonget(j, "layer")->child;
     Json *x     = jsonget(jsonget(layer, "encoding"), "x");
@@ -220,18 +313,8 @@ static void dgshowplot(Buf *b, Arena scratch, Str spec)
     for (Json *r = rows->child; r; r = r->next) {
         b32 task = jsonget(r, "Task")->type != JSON_MISSING;
         Str name = jsonstr(jsonget(r, task ? Str("Task") : Str("Slice")));
-        Buf t(&scratch, 2*name.len + 1);
-        for (iz i = 0; i < name.len;) {
-            iz  at = i;
-            i32 cp = utf8decode(name, &i);
-            b32 none = cp>=0x2060 && cp<=0x2064;
-            print(&t, none ? Str("~") : span(name.data+at, name.data+i));
-            if (none) {
-                print(&t, (i64)cp - 0x2060);
-            }
-        }
         print(b, task ? Str("task") : Str("slice"));
-        dgshowtext(b, finish(&t));
+        dgshowtext(b, dgshowname(&scratch, name));
         if (!task) {
             putbyte(b, ' ');
             printjsonnum(b, chartf64(jsonget(r, "Value"), -1));
@@ -392,9 +475,8 @@ static Str dgnamed(Arena *a, Str src)  // the accessible name
     return d ? d->name : why;
 }
 
-static Str dgscenestr(Arena *a, Str src, f32 width, f32 unit = 1)
+static Str dgscenestr(Arena *a, Arena s, Str src, f32 width, f32 unit = 1)
 {
-    Arena        s   = carve(a, 1<<22);
     Str          why = {};
     ChartMeasure m   = chartfixed();
     Diagram     *d   = diagramparse(a, s, src, &why);
@@ -404,6 +486,12 @@ static Str dgscenestr(Arena *a, Str src, f32 width, f32 unit = 1)
     Buf b(a, 1<<12);
     printscene(&b, &r);
     return finish(&b);
+}
+
+static Str dgscenestr(Arena *a, Str src, f32 width, f32 unit = 1)
+{
+    Arena s = carve(a, 1<<22);
+    return dgscenestr(a, s, src, width, unit);
 }
 
 static void test_diagramparse(Test *t)
@@ -748,6 +836,20 @@ static void test_diagramparse(Test *t)
          "part \"A\"\npart \"B\"\n0 -> 1 \"x\"\n"},
         {"frontmatter", "---\nconfig:\n  theme: base\ntitle: \"The: title\"\n---\nsequenceDiagram\nA->>B: x",
          "title \"The: title\"\npart \"A\"\npart \"B\"\n0 -> 1 \"x\"\n"},
+        {"frontmatter in quotes", "---\ntitle: \"The \\\"big\\\" C:\\\\ release\" # draft\n---\nsequenceDiagram\n"
+                                  "A->>A: x",
+         "title \"The \"big\" C:\\ release\"\npart \"A\"\n0 -> 0 \"x\"\n"},
+        {"frontmatter in others", "---\ntitle: 'It''s \"it\"'\n---\nsequenceDiagram\nA->>A: x",
+         "title \"It's \"it\"\"\npart \"A\"\n0 -> 0 \"x\"\n"},
+        {"frontmatter in odd ones", "---\ntitle: \"One\" and \"two\"\n---\nsequenceDiagram\nA->>A: x",
+         "title \"\"One\" and \"two\"\"\npart \"A\"\n0 -> 0 \"x\"\n"},
+        {"frontmatter's title over lines", "---\n title: >-\n   One\n\n   \"two\"\n config:\n   theme: base\n---\n"
+                                           "sequenceDiagram\nA->>A: x",
+         "title \"One \"two\"\"\npart \"A\"\n0 -> 0 \"x\"\n"},
+        {"frontmatter's title that goes on", "---\ntitle: One #1\n  two\n---\nsequenceDiagram\nA->>A: x",
+         "title \"One #1 two\"\npart \"A\"\n0 -> 0 \"x\"\n"},
+        {"frontmatter without a title", "---\ntitle:\nconfig:\n  title: |\n---\nsequenceDiagram\nA->>A: x",
+         "part \"A\"\n0 -> 0 \"x\"\n"},
         {"frontmatter's first title", "\n\n---\ntitle: a\nconfig:\n  title: b\n---\nsequenceDiagram\nA->>A: x",
          "title \"a\"\npart \"A\"\n0 -> 0 \"x\"\n"},
         {"byte order mark", "\xef\xbb\xbf" SEQ "A->>A: x", "part \"A\"\n0 -> 0 \"x\"\n"},
@@ -1730,6 +1832,27 @@ static void test_diagramwrap(Test *t)
         {"getUserName", 24, 60, "get|User|Name 24"},
         {"getUserNames", 24, 60, "get|User|Names 30"},
         {"/v1/accounts?id=1", 24, 60, "/v1/|accounts|?id=1 48"},
+        // Nor does a number break
+        {"since $1,234.5", 48, 60, "since|$1,234.5 48"},
+        {"v1.2.3-rc.1", 42, 60, "v1.2.3-|rc.1 42"},
+        {"12:30-13:45", 36, 60, "12:30-|13:45 36"},
+        {"1.5e-7/2E+10", 24, 60, "1.5e-7/|2E+10 42"},
+        {"2019–2023", 30, 60, "2019–|2023 30"},
+        {"a–b (x–) –5", 12, 60, "a–b|(x–)|–5 24"},
+        {"1,b.2:c", 12, 60, "1,|b.|2:|c 12"},
+        {"192.168.1.10", 24, 60, "192.168.|1.10 48"},
+        {"31.12.2024", 24, 60, "31.|12.|2024 24"},
+        {"52.5,13.4", 24, 60, "52.5,|13.4 30"},
+        {"1,2.5", 12, 60, "1,|2.5 18"},
+        {"0.125,0.250", 12, 60, "0.125,|0.250 36"},
+        {"9:30,10:45", 12, 60, "9:30,|10:45 30"},
+        {"00:00:01,500", 12, 90, "00:00:01,500 72"},
+        {"1.234,56 € 12,34,567", 12, 60, "1.234,56|€|12,34,567 54"},
+        {"[8,3,5,1]", 12, 60, "[8,|3,|5,|1] 18"},
+        // but one that is too wide by itself, after its marks
+        {"1,234,567,890", 24, 60, "1,|234,|567,|890 24"},
+        {"100,200,300,400,500", 48, 60, "100,200,|300,400,|500 48"},
+        {"id=1,234,567.89", 30, 36, "id=|1,|234,|567.|89 24"},
         // As the chat has Chinese and Japanese: 、 ， 。 ） or a small kana
         // begin no line, and （ or “ end none, but any other may do both
         {"提交订单（商品、数量）。", 30, 0, "提交订单|（商品、数|量）。 30"},
@@ -1845,7 +1968,7 @@ static Str dgfitted(Arena a, Arena scratch, Diagram *d, ChartScene *full, ChartM
         bad = r.why.len ? r.why : dgcheck(&p, &r, m, flow);
         if (!bad.len && (x*x>0.01f || y*y>0.01f)) {
             bad = "not as large as fits";
-        } else if (!bad.len && (r.any!=(k>=1) || (r.any && !dgsame(p, &r, full)))) {
+        } else if (!bad.len && (r.any!=(k>=1 && full->any) || (k>=1 && !dgsame(p, &r, full)))) {
             bad = "not the same where it needn't be smaller";
         }
     }
@@ -1880,26 +2003,20 @@ static Str dgfilled(Arena a, Arena scratch, Diagram *d, ChartMeasure *m)
     return bad;
 }
 
-// What must hold of random diagram seed's scenes (diagramcheck.cpp), a
-// sequence's or a flowchart's, in little room, in some and in all it
-// wants, with text as wide as its scale says and as fonts have it; that
-// at twice the zoom each is the same but twice as large; that one said
-// to be the same in more room is; and that one fits a height too.
-static b32 dgrules(Test *t, i32 kind, u64 seed)
+// What must hold of a diagram's scenes (diagramcheck.cpp), of any kind but
+// those that are charts, in little room, in some and in all it wants, with
+// text as wide as its scale says and as fonts have it; that at twice the zoom
+// each is the same but twice as large; that one said to be the same in more
+// room is; and that one fits a height too.
+static b32 dgheld(Test *t, Arena a, i32 kind, Str name, Str src)
 {
     static f32 const widths[] = {140, 420, 700, 0};
-    static Str const names[]  = {
-        "diagram random ", "flowchart random ", "states random ", "classes random ",
-        "entities random ", "mindmap random ", "sankey random ",
-    };
-    b32          flow = kind != DGC_SEQUENCE;
-    Arena        a   = t->perm;
-    Arena        s   = t->room;
-    ChartMeasure m   = chartfixed();
-    Str          src = dgcsource(&a, kind, seed);
-    Str          why = {};
-    Diagram     *d   = diagramparse(&a, s, src, &why);
-    b32          ok  = expect(t, "diagram random parses", why, "");
+    b32          flow = kind!=DGC_SEQUENCE;
+    Arena        s    = t->room;
+    ChartMeasure m    = chartfixed();
+    Str          why  = {};
+    Diagram     *d    = diagramparse(&a, s, src, &why);
+    b32          ok   = expect(t, concat(&a, name, " parses"), why, "");
     for (i32 i = 0; ok && i<countof(widths); i++) {
         Arena      p   = a;
         ChartScene r   = diagramscene(&p, s, d, widths[i], 1, &m);
@@ -1938,12 +2055,7 @@ static b32 dgrules(Test *t, i32 kind, u64 seed)
             bad = bad.len   ? bad                    :
                   d->sankey ? dgfilled(p, s, d, &m3) : dgfitted(p, s, d, &r3, &m3, flow);
         }
-        Buf n(&p, 64);
-        print(&n, names[kind]);
-        print(&n, (i64)seed);
-        print(&n, " at ");
-        print(&n, (i64)widths[i]);
-        ok = expect(t, finish(&n), bad, "");
+        ok = expect(t, concat(&p, concat(&p, name, " at "), istr(&p, (i64)widths[i])), bad, "");
     }
     if (!ok) {
         printstr(stderr, src);
@@ -1951,19 +2063,29 @@ static b32 dgrules(Test *t, i32 kind, u64 seed)
     return ok;
 }
 
-// What must hold of random pie's or Gantt chart's scenes, as wide as a
-// column, narrow, and in a window: a mark for each slice that is anything,
-// or for each task, every one of those by its name; and that all there is
-// in it, no text over another.
-static b32 dgplotrules(Test *t, i32 kind, u64 seed)
+static b32 dgrules(Test *t, i32 kind, u64 seed)  // of random diagram seed's
+{
+    static Str const names[] = {
+        "diagram random ", "flowchart random ", "states random ", "classes random ",
+        "entities random ", "mindmap random ", "sankey random ",
+    };
+    Arena a    = t->perm;
+    Str   name = concat(&a, names[kind], istr(&a, (i64)seed));
+    Str   src  = dgcsource(&a, kind, seed);
+    return dgheld(t, a, kind, name, src);
+}
+
+// What must hold of a pie's, Gantt chart's or XY chart's scenes, as wide as a
+// column, narrow, and in a window: a mark for each slice that is anything, or
+// for each task, every one of those by its name, or each value where the axes
+// have it; and that all there is in it, no text over another. As dgheld.
+static b32 dgplotheld(Test *t, Arena a, i32 kind, Str name, Str src)
 {
     static struct { f32 width, height; } const rooms[] = {{700, 0}, {380, 0}, {240, 0}, {1300, 900}};
-    Arena    a   = t->perm;
     Arena    s   = t->room;
-    Str      src = dgcsource(&a, kind, seed);
     Str      why = {};
     Diagram *d   = diagramparse(&a, s, src, &why);
-    b32      ok  = expect(t, "plot random parses", why, "");
+    b32      ok  = expect(t, concat(&a, name, " parses"), why, "");
     for (i32 i = 0; ok && i<2*countof(rooms); i++) {
         ChartMeasure m = chartfixed();
         for (i32 k = 0; k<countof(m.lineh) && i&1; k++) {
@@ -1974,18 +2096,14 @@ static b32 dgplotrules(Test *t, i32 kind, u64 seed)
         ChartScene r   = dgplotscene(&p, s, d, rooms[i/2].width, 1, &m, rooms[i/2].height);
         Str        bad = r.why.len ? r.why : dgcplot(&p, &r, &m, rooms[i/2].width);
         i64        n   = 0;  // of slices, or tasks
-        Json      *row = jsonget(jsonget(jsonparse(&p, d->spec).root, "data"), "values")->child;
+        Json      *all = jsonparse(&p, d->spec).root;
+        Json      *row = kind==DGC_XY ? 0 : jsonget(jsonget(all, "data"), "values")->child;
         for (; row; row = row->next) {
             i64 how = jsonint(jsonget(row, "how"), 0);
             n += kind==DGC_PIE ? chartf64(jsonget(row, "Value"), 0)>0 : 1 + (how&GTK_VERT ? 1 : 0);
         }
-        bad = !bad.len && n!=r.nhits ? Str("not a mark for each") : bad;
-        Buf name(&p, 64);
-        print(&name, kind==DGC_PIE ? Str("pie random ") : Str("gantt random "));
-        print(&name, (i64)seed);
-        print(&name, " in ");
-        print(&name, (i64)i);
-        ok = expect(t, finish(&name), bad, "");
+        bad = bad.len ? bad : kind==DGC_XY ? dgcxy(&p, &r, all) : n==r.nhits ? bad : Str("not a mark for each");
+        ok = expect(t, concat(&p, concat(&p, name, " in room "), istr(&p, (i64)i)), bad, "");
     }
     if (!ok) {
         printstr(stderr, src);
@@ -1993,12 +2111,21 @@ static b32 dgplotrules(Test *t, i32 kind, u64 seed)
     return ok;
 }
 
+static b32 dgplotrules(Test *t, i32 kind, u64 seed)
+{
+    Arena a    = t->perm;
+    Str   of   = kind==DGC_PIE ? Str("pie random ") : kind==DGC_XY ? Str("xy random ") : Str("gantt random ");
+    Str   name = concat(&a, of, istr(&a, (i64)seed));
+    Str   src  = dgcsource(&a, kind, seed);
+    return dgplotheld(t, a, kind, name, src);
+}
+
 static void test_diagramrules(Test *t)
 {
     // Fewer of those of boxes, whose layouts are slow in a Debug build
-    static i32 const howmany[DGC_KINDS] = {1000, 150, 50, 50, 50, 300, 200, 200, 200};
+    static i32 const howmany[DGC_KINDS] = {1000, 150, 50, 50, 50, 300, 200, 200, 200, 300};
     for (i32 kind = 0; kind < DGC_KINDS; kind++) {
-        b32 plot = kind==DGC_PIE || kind==DGC_GANTT;
+        b32 plot = kind==DGC_PIE || kind==DGC_GANTT || kind==DGC_XY;
         for (u64 seed = 0; seed < (u64)howmany[kind]; seed++) {
             if (!(plot ? dgplotrules(t, kind, seed) : dgrules(t, kind, seed))) {
                 break;

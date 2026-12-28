@@ -1,0 +1,6 @@
+%%{init: {"themeVariables": {"xyChart": {"plotColorPalette": "#a33, teal, hsl(200, 50%, 50%)"}}}}%%
+xychart
+x-axis Year 2020 --> 2015
+y-axis Loss 10 --> -10
+line "Paid" [1, -2, 3, 4, 5, 6]
+line [6, 5, 4]

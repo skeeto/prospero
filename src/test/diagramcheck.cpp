@@ -1,7 +1,7 @@
 // Diagram checks shared by the unit tests and the fuzzer: writers of
 // random diagrams of each kind, and what must hold of any diagram's scene,
-// of a sequence's blocks' sides, of a Sankey diagram's nodes and ribbons, and
-// of the layout of any other's boxes
+// of a sequence's blocks' sides, of a Sankey diagram's nodes and ribbons, of an
+// XY chart's marks, and of the layout of any other's boxes
 //
 // The scene is checked as drawn (diagram.cpp's items), not as laid out:
 // all of it is inside the scene; no two texts overlap, nor a text and
@@ -131,7 +131,8 @@ static Str dgcheck(Arena *a, ChartScene *s, ChartMeasure *m, b32 flow)
     for (i32 i = 0; i < s->len; i++) {
         ChartItem *it = s->items + i;
         DgcBox     b  = {it->x0, it->y0, it->x1, it->y1};
-        if (it->npts < (it->kind==CI_PATH || it->kind==CI_BAND ? 2 : it->kind==CI_POLY ? 3 : 0)) {
+        i32        few = it->kind==CI_PATH || it->kind==CI_BAND ? 2 : it->kind==CI_POLY ? 3 : 0;
+        if (it->npts<few && e>0.005f) {  // else all of them may be in one place
             return "a path has too few points";
         } else if (it->kind == CI_TEXT) {
             b = dgctextbox(m, it);
@@ -454,7 +455,7 @@ static Str dgcflowing(Arena a, Diagram *d, ChartMeasure *m, f32 width, f32 heigh
 }
 
 
-// Pies and Gantt charts
+// Pies, Gantt and XY charts
 
 // The scene of one, as the app makes it from its spec.
 static ChartScene dgplotscene(Arena *perm, Arena scratch, Diagram *d, f32 width, f32 unit,
@@ -467,7 +468,9 @@ static ChartScene dgplotscene(Arena *perm, Arena scratch, Diagram *d, f32 width,
 }
 
 // What is wrong with its scene, in a few words and the text it is about:
-// something is outside, or two texts overlap. Empty if nothing is.
+// something is outside, or the letters of two texts overlap: the space above
+// and below them may, as that of an axis's title and its highest label does.
+// Empty if nothing is.
 static Str dgcplot(Arena *a, ChartScene *s, ChartMeasure *m, f32 width)
 {
     DgcBox *b = alloc<DgcBox>(a, s->len);
@@ -483,6 +486,9 @@ static Str dgcplot(Arena *a, ChartScene *s, ChartMeasure *m, f32 width)
         if (b[i].x0<-0.5f || b[i].y0<-0.5f || b[i].x1>s->w+0.5f || b[i].y1>s->h+0.5f) {
             return dgcbad(a, "outside", it->text);
         }
+        f32 space = 0.15f*(b[i].y1 - b[i].y0);
+        b[i].y0 += space;
+        b[i].y1 -= space;
         for (i32 k = 0; k < i; k++) {
             b32 text = s->items[k].kind==CI_TEXT && s->items[k].text.len;
             if (text && dgcover(b[i], b[k], 0.5f)) {
@@ -491,6 +497,249 @@ static Str dgcplot(Arena *a, ChartScene *s, ChartMeasure *m, f32 width)
         }
     }
     return {};
+}
+
+// A value of an XY chart, as its spec has it, and where its mark is
+struct DgcValue {
+    f64 v;        // the value
+    f64 x;        // its category's number, or its own
+    b32 bar;
+    f64 end;      // where the mark ends along the values' axis
+    f64 beg;      // a bar: and where it begins
+    f64 x0, x1;   // a bar: its sides along the other axis, a dot: its middle
+    b32 gap;      // one is missing before it
+};
+
+// Whether a line goes through n values, first to last or the other way, and
+// no others; or if that is one, whether there is a point.
+static b32 dgcline(ChartScene *s, DgcValue *d, i32 n, b32 turn, b32 lies)
+{
+    b32 r = 0;
+    for (i32 i = 0; i<s->len && !r; i++) {
+        ChartItem *it = s->items + i;
+        r = n==1 ? it->kind==CI_CIRCLE : it->kind==CI_PATH && it->npts==n;
+        for (i32 k = 0; k<n && r; k++) {
+            DgcValue *v = d + (turn ? n-1-k : k);
+            ChartPt   q = n==1 ? ChartPt{it->x0, it->y0} : it->pts[k];
+            f64       x = q.x - (lies ? v->end : v->x0);
+            f64       y = q.y - (lies ? v->x0 : v->end);
+            r = __builtin_fabs(x)<0.51 && __builtin_fabs(y)<0.51;
+        }
+    }
+    return r;
+}
+
+// Whether a text without what draws nothing is a name, or as much of that as
+// there was room for: rest is it from there on, and then what follows.
+static b32 dgcnamed(Str *rest, Str text)
+{
+    b32 cut = endswith(text, "\xe2\x80\xa6");
+    Str t   = trim(cuttail(text, cut ? 3 : 0));
+    iz  at  = find(*rest, t);
+    b32 r   = at>=0 && !trim(takehead(*rest, at)).len;
+    *rest = r ? cuthead(*rest, at + t.len) : *rest;
+    for (iz i = 1; r && cut && i<rest->len; i++) {  // the next line has what is after a word
+        if (whitespace((*rest)[i-1]) || breakplace(*rest, i)) {
+            *rest = cuthead(*rest, i);
+            break;
+        }
+    }
+    return r;
+}
+
+// An axis of an XY chart as its marks have it: a value, or a category's
+// number, is so far along the screen.
+struct DgcAxis {
+    b32   side;   // it is the one at the left
+    Json *cats;   // or null for numbers
+    f64   from;   // a value
+    f64   at;     //   and where it is
+    f64   step;   // from one to the next, or 0 if that isn't known
+};
+
+// What is wrong with an axis's labels: one isn't where the marks have its
+// number, or its category, or isn't what that is called.
+static Str dgclabels(Arena *a, ChartScene *s, DgcAxis *x)
+{
+    for (i32 i = 0; i < s->len; i++) {
+        ChartItem *it = s->items + i;
+        f64        at = x->side ? it->y0 : it->x0;
+        b32        is = it->kind==CI_TEXT && it->font==CHART_SMALL && it->text.len &&
+                        (x->side ? it->align==CA_RIGHT && it->baseline==CB_MIDDLE :
+                                   it->baseline==CB_TOP && it->y0<s->py1+8);
+        if (!is || x->step==0) {
+            continue;
+        } else if (!x->cats) {
+            DgValue v = dgvalue(it->text);
+            f64     k = v.after=="k" ? 1e3 : v.after=="M" ? 1e6 : v.after=="G" ? 1e9 : v.after=="T" ? 1e12 : 1;
+            if (!v.ok || (k==1 && v.after.len)) {
+                return dgcbad(a, "a label that isn't a number", it->text);
+            } else if (__builtin_fabs(x->at + (v.v*k - x->from)*x->step - at) > 1.51) {
+                return dgcbad(a, "a label beside its number", it->text);
+            }
+            continue;
+        }
+        f64   n = chartfloor((at - x->at)/x->step + 0.5);
+        Json *c = x->cats;
+        for (f64 k = 0; c && k<n; k++) {
+            c = c->next;
+        }
+        if (!c || n<0 || __builtin_fabs(x->at + n*x->step - at)>1.01) {
+            return dgcbad(a, "a label beside its category", it->text);
+        }
+        Str rest = jsonstr(c);
+        if (endswith(it->text, "\xe2\x80\xa6") && csfigures(rest)) {
+            return dgcbad(a, "a number cut", it->text);
+        }
+        b32 ok   = dgcnamed(&rest, it->text);
+        b32 cut  = endswith(it->text, "\xe2\x80\xa6");
+        b32 some = it->text != "\xe2\x80\xa6";
+        for (i32 k = i+1; k<s->len && ok && !x->side; k++) {  // its other lines
+            ChartItem *q = s->items + k;
+            if (q->kind==CI_TEXT && q->font==CHART_SMALL && q->baseline==CB_TOP && q->x0==it->x0 && q->y0>it->y0) {
+                ok    = dgcnamed(&rest, q->text);
+                cut  |= endswith(q->text, "\xe2\x80\xa6");
+                some |= q->text != "\xe2\x80\xa6";
+            }
+        }
+        if (!ok) {
+            return dgcbad(a, "a label of another category", it->text);
+        } else if (!some || (!cut && trim(rest).len)) {
+            return dgcbad(a, "a label without all of its name", it->text);
+        }
+    }
+    return {};
+}
+
+// What is wrong with an XY chart's scene, whose spec was parsed: it hasn't a
+// mark for each value; one isn't as far along the axis as its value is, to
+// scale, or not at its category or number; a line isn't through its values, or
+// goes on over a missing one; a bar doesn't begin at zero, if that is in sight,
+// or is over another; or a label isn't what is there. Empty if nothing is.
+static Str dgcxy(Arena *a, ChartScene *s, Json *spec)
+{
+    Json *layer  = jsonget(spec, "layer")->child;
+    b32   lies   = jsonstr(jsonget(jsonget(layer, "mark"), "orient")) == "horizontal";
+    Json *enc    = jsonget(spec, "encoding");
+    Json *x      = jsonget(enc, lies ? Str("y") : Str("x"));
+    Json *xs     = jsonget(x, "scale");
+    Json *ys     = jsonget(jsonget(enc, lies ? Str("x") : Str("y")), "scale");
+    b32   down   = jsonbool(jsonget(ys, "reverse"), 0);  // the axis goes the other way
+    b32   back   = jsonbool(jsonget(xs, "reverse"), 0);
+    b32   band   = jsonstr(jsonget(x, "type")) == "ordinal";
+    Json *cats   = band ? jsonget(xs, "domain")->child : 0;
+    Json *domain = jsonget(ys, "domain") ? jsonget(ys, "domain")->child : 0;
+    f64   from   = domain ? chartf64(domain, 0)       : 0;
+    f64   to     = domain ? chartf64(domain->next, 0) : 0;
+    b32   zero   = from<=0 && to>=0;
+    f64   px0    = lies ? s->py0 : s->px0;
+    f64   px1    = lies ? s->py1 : s->px1;
+    f64   side   = lies != down ? 1 : -1;                // which way more is, on the screen
+    i32   n      = 0;
+    i32   places = 0;
+    DgcValue *d = alloc<DgcValue>(a, s->nhits + 1);
+    for (Json *c = cats; c; c = c->next) {
+        places++;
+    }
+    i32 paths = 0;
+    for (; layer; layer = layer->next) {
+        b32   bar = jsonstr(jsonget(jsonget(layer, "mark"), "type")) == "bar";
+        Json *row = jsonget(jsonget(layer, "data"), "values")->child;
+        i32   beg = n;
+        b32   gap = 0;
+        for (; row; row = row->next) {
+            Json *v = jsonget(row, "Value");
+            if (v->type == JSON_NULL) {
+                gap = 1;
+                continue;
+            } else if (n == s->nhits) {
+                return "a value has no mark";
+            }
+            DgcValue *r    = d + n++;
+            Str       name = jsonstr(jsonget(row, "Category"));
+            r->v   = chartf64(v, 0);
+            r->x   = chartf64(jsonget(row, "x"), 0);
+            r->bar = bar;
+            r->gap = gap;
+            gap    = 0;
+            for (Json *c = cats; c && jsonstr(c)!=name; c = c->next) {
+                r->x++;
+            }
+        }
+        b32 turn = !bar && n>beg && d[n-1].x<d[beg].x;  // a line's go by their places
+        for (i32 i = beg; i < n; i++) {
+            ChartHit *h = s->hits + (turn ? n-1 - (i-beg) : i);
+            DgcValue *r = d + i;
+            if (bar != (h->kind==CH_BOX)) {
+                return "a mark of another kind";
+            }
+            f64 a0 = lies ? h->x0 : h->y0;
+            f64 a1 = lies ? h->x1 : h->y1;
+            f64 up = (zero ? r->v>=0 : from>0) ? side : -side;
+            r->x0  = lies ? h->y0 : h->x0;
+            r->x1  = !bar ? r->x0 : lies ? h->y1 : h->x1;
+            r->end = !bar || (up>0)==(a1<a0) ? a0 : a1;
+            r->beg = !bar ? 0 : r->end==a0 ? a1 : a0;
+        }
+        for (i32 i=beg, to=beg; i<n && !bar; i = to) {
+            for (to = i+1; to<n && !d[to].gap; to++) {}
+            paths += to-i > 1;
+            if (!dgcline(s, d+i, to-i, turn, lies)) {
+                return to-i>1 ? Str("a line isn't through its values") : "a value alone isn't seen";
+            }
+        }
+    }
+    for (i32 i = 0; i < s->len; i++) {
+        paths -= s->items[i].kind == CI_PATH;
+    }
+    if (paths) {
+        return "a line too many";
+    }
+    if (n != s->nhits) {
+        return "a mark has no value";
+    }
+
+    DgcValue *lo = d;
+    DgcValue *hi = d;
+    DgcValue *l  = d;
+    DgcValue *r  = d;
+    for (i32 i = 0; i < n; i++) {
+        lo = d[i].v<lo->v ? d+i : lo;
+        hi = d[i].v>hi->v ? d+i : hi;
+        l  = d[i].x<l->x  ? d+i : l;
+        r  = d[i].x>r->x  ? d+i : r;
+    }
+    f64 scale = hi->v>lo->v ? (hi->end - lo->end)/(hi->v - lo->v) : 0;
+    f64 xstep = band ? (px1 - px0)/places : r->x>l->x ? (r->x0 - l->x0)/(r->x - l->x) : 0;
+    if (scale*side<0 || (!band && xstep*(back != lies ? -1 : 1)<0)) {
+        return "an axis goes the other way";
+    }
+    for (i32 i = 0; i < n; i++) {
+        u8  num[16];
+        Buf t = chartstackbuf(num, countof(num));
+        print(&t, (i64)i);
+        Str what = finish(&t);
+        f64 at   = lo->end + (d[i].v - lo->v)*scale;
+        f64 mid  = band ? px0 + (d[i].x + 0.5)*xstep : l->x0 + (d[i].x - l->x)*xstep;
+        if (__builtin_fabs(d[i].end - at) > 1.01) {
+            return dgcbad(a, "not to scale", what);
+        } else if (d[i].bar && zero && scale!=0 && __builtin_fabs(d[i].beg - (lo->end - lo->v*scale))>1.01) {
+            return dgcbad(a, "a bar doesn't stand on zero", what);
+        } else if (!d[i].bar && __builtin_fabs(d[i].x0 - mid)>1.01) {
+            return dgcbad(a, "not where its category is", what);
+        } else if (d[i].bar && (d[i].x0<mid-xstep/2-0.51 || d[i].x1>mid+xstep/2+0.51 || d[i].x1<=d[i].x0)) {
+            return dgcbad(a, "not in its category's place", what);
+        }
+        for (i32 k = 0; k<i && d[i].bar; k++) {
+            if (d[k].bar && d[k].x==d[i].x && d[k].x0<d[i].x1-0.51 && d[i].x0<d[k].x1-0.51) {
+                return dgcbad(a, "a bar is over another", what);
+            }
+        }
+    }
+    DgcAxis across = {lies, cats, band ? 0 : l->x, band ? px0 + 0.5*xstep : l->x0, xstep};
+    DgcAxis values = {!lies, 0, lo->v, lo->end, scale};
+    Str     bad    = dgclabels(a, s, &across);
+    return bad.len ? bad : dgclabels(a, s, &values);
 }
 
 
@@ -1294,9 +1543,152 @@ static Str dgcgantt(Arena *a, u64 seed)
     return finish(&g.b);
 }
 
+// A number with the unit that all of one axis have, some of them before it.
+static void dgcunit(DgcGen *g, i32 v, i32 unit)
+{
+    static Str const units[] = {"", "", "", "", "$", "%", " ms", "k", "e9", "e-7"};
+    print(&g->b, v<0 ? Str("-") : Str(""));
+    print(&g->b, unit==4 ? units[unit] : Str(""));
+    print(&g->b, (i64)(v<0 ? -v : v));
+    if (!dgcpick(g, 3)) {
+        putbyte(&g->b, '.');
+        print(&g->b, (i64)dgcpick(g, 100));
+    }
+    print(&g->b, unit==4 ? Str("") : units[unit]);
+}
+
+// A name in quotes, or one word without.
+static void dgctitle(DgcGen *g, i32 max)
+{
+    b32 quoted = dgcpick(g, 3);
+    print(&g->b, quoted ? Str(" \"") : Str(" "));
+    dgcwords(g, quoted ? max : 1);
+    print(&g->b, quoted ? Str("\"") : Str(""));
+}
+
+static void dgcfigures(DgcGen *g, i32 kind, i32 i)  // a year, a day, a time, a size, or a long number
+{
+    static Str const sizes[] = {"128", "1,024", "4k", "2.5M", "1e-7", "99.9%"};
+    switch (kind) {
+    case 1: print(&g->b, (i64)(1990 + i));                break;
+    case 2: print(&g->b, "2026-");
+            print(&g->b, (i64)(10 + i%3));
+            putbyte(&g->b, '-');
+            print(&g->b, (i64)(10 + i%19));               break;
+    case 3: print(&g->b, (i64)(10 + i%14));
+            print(&g->b, i&1 ? Str(":30") : Str(":00"));  break;
+    case 4: print(&g->b, sizes[i%countof(sizes)]);        break;
+    case 5: print(&g->b, 1234567890123 + 1111*(i64)i);    break;
+    }
+}
+
+// An XY chart: up to 6 series or now and then 14, bars and lines, of up to 14
+// values or now and then far more, very large or small ones and missing ones
+// among them, over categories, fewer or more than there are values now and
+// then, a range of numbers, or neither.
+static Str dgcxychart(Arena *a, u64 seed)
+{
+    static Str const missing[] = {"null", "", "-", "n/a"};
+    DgcGen gen = {};
+    DgcGen *g  = &gen;
+    g->b   = Buf(a, 1<<12);
+    g->rng = seed*0x9e3779b97f4a7c15u + 11;
+    if (!dgcpick(g, 6)) {
+        print(&g->b, "%%{init: {'themeVariables': {'xyChart': {'plotColorPalette': '#a33, teal, #123456'}}}}%%\n");
+    }
+    print(&g->b, dgcpick(g, 2) ? Str("xychart-beta") : Str("xychart"));
+    print(&g->b, dgcpick(g, 3) ? Str("\n") : Str(" horizontal\n"));
+    if (dgcpick(g, 2)) {
+        print(&g->b, "title");
+        dgctitle(g, 8);
+        putbyte(&g->b, '\n');
+    }
+    i32 n      = 1 + dgcpick(g, dgcpick(g, 10) ? 14 : 70);
+    i32 series = 1 + dgcpick(g, dgcpick(g, 3) ? 2 : dgcpick(g, 6) ? 6 : 14);
+    i32 bars   = dgcpick(g, 3);  // 0: lines alone, 1: bars alone, 2: both
+    i32 kind   = dgcpick(g, 6);  // of the x axis, 0: none, 1: its title, 2: a range
+    if (kind) {
+        print(&g->b, "x-axis");
+    }
+    if (kind && (kind==1 || dgcpick(g, 2))) {
+        dgctitle(g, 4);
+    }
+    if (kind == 2) {
+        static i32 const froms[] = {0, 1, 2015, -20};
+        i32 from = froms[dgcpick(g, countof(froms))];
+        i32 to   = from + (n>1 ? n - 1 : 1)*(dgcpick(g, 3) ? 1 : 1 + dgcpick(g, 30));
+        b32 back = !dgcpick(g, 5);
+        putbyte(&g->b, ' ');
+        print(&g->b, (i64)(back ? to : from));
+        print(&g->b, " --> ");
+        print(&g->b, (i64)(back ? from : to));
+    } else if (kind > 2) {
+        i32 names   = dgcpick(g, 8) ? n : 1 + dgcpick(g, n+3);
+        i32 figures = dgcpick(g, 4) ? 0 : 1 + dgcpick(g, 5);
+        print(&g->b, " [");
+        for (i32 i = 0; i < names; i++) {
+            b32 quoted = figures || dgcpick(g, 2);
+            print(&g->b, i ? Str(", ") : Str(""));
+            print(&g->b, quoted ? Str("\"") : Str(""));
+            if (figures) {
+                dgcfigures(g, figures, i);
+            } else if (!quoted || dgcpick(g, 20)) {
+                dgcwords(g, kind==3 ? 1 : dgcpick(g, 6) ? 3 : 9);
+                print(&g->b, quoted && !dgcpick(g, 40) ? Str("<br/>abc abcd") : Str(""));
+            }
+            print(&g->b, quoted ? Str("\"") : Str(""));
+        }
+        print(&g->b, "]");
+    }
+    print(&g->b, kind ? Str("\n") : Str(""));
+    i32 unit  = dgcpick(g, 10);
+    i32 max   = dgcpick(g, 3) ? 100 : dgcpick(g, 2) ? 3 : 20000;
+    b32 below = !dgcpick(g, 4);
+    b32 under = !dgcpick(g, 3);  // and then all are
+    i32 axis  = dgcpick(g, 4);  // 0: none, 1: its title, 2 and 3: a range
+    if (axis) {
+        print(&g->b, "y-axis");
+    }
+    if (axis && (axis==1 || dgcpick(g, 2))) {
+        dgctitle(g, 4);
+    }
+    if (axis > 1) {
+        i32 from = below ? -max : dgcpick(g, 3) ? 0 : max/2;
+        i32 to   = below && !dgcpick(g, 3) ? -max/2 : from<max && dgcpick(g, 3) ? max : max + max/2 + 1;
+        b32 back = !dgcpick(g, 5);
+        i32 with = unit>=7 || dgcpick(g, 2) ? unit : 0;
+        putbyte(&g->b, ' ');
+        dgcunit(g, back ? to : from, with);
+        print(&g->b, " --> ");
+        dgcunit(g, back ? from : to, with);
+    }
+    print(&g->b, axis ? Str("\n") : Str(""));
+    for (i32 k = 0; k < series; k++) {
+        b32 bar = bars==2 ? !dgcpick(g, 2) : bars;
+        i32 m   = kind==2 || dgcpick(g, 8) ? n : 1 + dgcpick(g, n);
+        print(&g->b, bar ? Str("bar") : Str("line"));
+        if (dgcpick(g, 2)) {
+            dgctitle(g, 4);
+        }
+        print(&g->b, " [");
+        for (i32 i = 0; i < m; i++) {
+            print(&g->b, i ? Str(", ") : Str(""));
+            if (i+k && !dgcpick(g, 20)) {
+                i32 k = dgcpick(g, countof(missing));
+                print(&g->b, missing[k==1 && i==m-1 ? 0 : k]);  // a comma at the end is none
+            } else {
+                i32 v = dgcpick(g, max+1);
+                dgcunit(g, below && (under || !dgcpick(g, 4)) ? -v : v, unit);
+            }
+        }
+        print(&g->b, "]\n");
+    }
+    return finish(&g->b);
+}
+
 enum : i32 {
     DGC_SEQUENCE, DGC_FLOW, DGC_STATE, DGC_CLASS, DGC_ER, DGC_MIND, DGC_SANKEY, DGC_PIE, DGC_GANTT,
-    DGC_KINDS,
+    DGC_XY, DGC_KINDS,
 };
 
 // A random diagram of a kind.
@@ -1311,6 +1703,7 @@ static Str dgcsource(Arena *a, i32 kind, u64 seed)
     case DGC_SANKEY: return dgcflows(a, seed);
     case DGC_PIE:    return dgcpie(a, seed);
     case DGC_GANTT:  return dgcgantt(a, seed);
+    case DGC_XY:     return dgcxychart(a, seed);
     }
     return dgcrandom(a, seed);
 }

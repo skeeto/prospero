@@ -562,6 +562,10 @@ static void test_sankeyparse(Test *t)
          "why: line 3: can't compare 4 % with values in another unit"},
         {"titles", "---\ntitle: Front\n---\nsankey-beta\naccTitle: Heard\na,b,1",
          "title \"Front\"\nnode \"a\" 0 \"1\"\nnode \"b\" 1 \"1\"\nflow \"a\" > \"b\" 1\n"},
+        {"a title, marks and all", "---\ntitle: a &amp;lt; b\n---\n" SANKEY "a,b,1", "title \"a &lt; b\"\n"
+                                                                                     "node \"a\" 0 \"1\"\n"
+                                                                                     "node \"b\" 1 \"1\"\n"
+                                                                                     "flow \"a\" > \"b\" 1\n"},
         {"a title of its own, and what is only called so", SANKEY "title Energy, 2026\n"
          "title , b , 1\ntitle,b,1\naccDescr one,b,2",
          "title \"Energy, 2026\"\nnode \"title\" 0 \"2\"\nnode \"b\" 1 \"4\"\n"
@@ -1046,7 +1050,7 @@ static void test_sankeylarge(Test *t)
     };
     for (iz i = 0; i < countof(cases); i++) {
         Arena a = t->perm;
-        Str   r = plotmany(&a, cases[i].head, cases[i].line, cases[i].n, cases[i].end, 700);
+        Str   r = plotmany(&a, t->room, cases[i].head, cases[i].line, cases[i].n, cases[i].end, 700);
         expect(t, concat(&a, "sankey's limit: ", cases[i].name), r, cases[i].large ? large : Str(""));
     }
     static struct { i32 n, each; } const rows[] = {{20, 1}, {500, 1}, {60, 17}, {335, 3}};
@@ -1058,4 +1062,5 @@ static void test_sankeylarge(Test *t)
     plotsmall(t, "sankey", "---\ntitle: x y z\nconfig:\n  sankey:\n    suffix: ' kg'\n---\n" SANKEY
                            "Some fuel,Electricity,3\nElectricity,\"Homes, \"\"all\"\"\",2\n"
                            "Electricity,Losses,1\nSun,Losses,0.5\nSun,\"Homes, \"\"all\"\"\",0\n");
+    plotlong(t, "sankey, a long name", SANKEY "a,\"", "\",3\na,b,1\n");
 }

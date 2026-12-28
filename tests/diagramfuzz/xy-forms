@@ -1,0 +1,16 @@
+---
+title: Front
+config:
+  xyChart:
+    chartOrientation: horizontal
+---
+xychart-beta
+title "Own title"
+accTitle: Runs
+accDescr { of both
+ programs }
+x-axis "When (h)" [Mon, "Tue, early", 'Wed', "a #35; <b>c</b>"]
+y-axis "Time" 0 --> 40
+bar "Before" [12, 7.5, .9, +3e1]
+bar "After" [1, -2, null, 4] %% faster
+line [5, 6, 7, 8, 9]

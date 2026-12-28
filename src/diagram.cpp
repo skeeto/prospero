@@ -4,8 +4,8 @@
 // or a reason it isn't drawn here (diagramparse); and lay it out at a
 // width, as a scene of chart.cpp's items (diagramscene). Flowcharts,
 // sequence, state, class and entity relationship diagrams, mindmaps, Sankey
-// diagrams, pies and Gantt charts are drawn. Every other kind says by name
-// that it isn't.
+// diagrams, pies, Gantt charts and XY charts are drawn. Every other kind says
+// by name that it isn't.
 //
 // The parsers take what Mermaid's do, and more where the meaning is
 // plain: the first keyword in any case, a label for a name with spaces
@@ -15,9 +15,11 @@
 // flowchart brackets and quotes within a label, -> and its like, a link's
 // text after a colon, comments after a statement, and a box called end;
 // and in the others names of several words, Name<T> for a class, a type
-// as decimal(10,2), a relation without its role, and in a Sankey diagram any
-// letters, a unit and a title. A statement they can't read is a reason, with
-// its line's number, not a diagram that leaves something out unsaid.
+// as decimal(10,2), a relation without its role, in a Sankey diagram any
+// letters, a unit and a title, and in an XY chart its statements in any
+// order, values with a unit, and none where one is missing. A statement they
+// can't read is a reason, with its line's number, not a diagram that leaves
+// something out unsaid.
 //
 // A sequence is laid out in two passes. Each participant's box, message,
 // note and self message asks for a least distance between two
@@ -34,19 +36,20 @@
 // Flowcharts, states, classes and entities are boxes and links, maybe in
 // groups: a state diagram's composites, a class diagram's namespaces. The
 // boxes are as large as their text, their table's rows or their links'
-// heads ask for, and graph.cpp places them, the groups around them and the links between them,
-// with room for what stands beside a box or a link's end (boxlayout). One
-// too wide for its room is laid out again (boxbest): with its ranks no
-// wider than that, in more rows, with its text wrapped sooner, then turned,
-// to run down the page for across it. The one that can be drawn the largest
-// is taken, and drawn smaller if it must be.
+// heads ask for, and graph.cpp places them, the groups around them and the
+// links between them, with room for what stands beside a box or a link's end
+// (boxlayout). One too wide for its room is laid out again (boxbest): with
+// its ranks no wider than that, in more rows, with its text wrapped sooner,
+// then turned, to run down the page for across it. The one that can be drawn
+// the largest is taken, and drawn smaller if it must be.
 //
 // A mindmap runs from left to right, the topics under one in a column
 // beside it (mindlayout). A Sankey diagram's nodes are bars in columns, each
 // as high as what flows through it, and sankey.cpp has where they are; here
 // are how far apart the columns stand, the labels between them, and what the
-// mouse can point at (sankeylayout). Pies and Gantt charts are chart.cpp's to
-// draw: what is parsed is written as the Vega-Lite spec of a chart.
+// mouse can point at (sankeylayout). Pies, Gantt charts and XY charts are
+// chart.cpp's to draw: what is parsed is written as the Vega-Lite spec of a
+// chart.
 //
 // Lines are cut where text stands over them, not covered, as what a
 // diagram is drawn on isn't of one color.
@@ -54,7 +57,7 @@
 // Free of ImGui and os_*, without libm, and with nothing static that
 // changes, as chart.cpp is, whose items, measure, reasons and checked
 // allocations it shares: the unit tests and the fuzzer include it. What
-// a source may ask for is bounded (DG_*), and room for it is checked
+// a source may ask for is bounded (DG_*, XY_*), and room for it is checked
 // first, so too much is a reason ("too large to draw"), never an exit.
 //
 // This is free and unencumbered software released into the public domain.
@@ -927,40 +930,82 @@ static DgLine dgline(DgScan *x)
     }
 }
 
-// The title in the frontmatter, the lines between two of --- at the top,
-// if there is one: x goes past it.
-static Str dgfrontmatter(DgScan *x)
+// Whether s[i], in quotes as YAML has them, is only there for what is after it.
+static b32 dgyamlpair(Str s, iz i)
+{
+    u8 c = i+1<s.len ? s[i+1] : ' ';
+    return s[0]=='"' ? s[i]=='\\' && cpin("\"\\/", c) : s[i]==s[0] && c==s[0];
+}
+
+// A value in YAML, out of its quotes if it has them, in place: without the
+// escapes in those, or a comment after them.
+static Str dgyaml(Str s)
+{
+    if (!s.len || !cpin("\"'", s[0])) {
+        return s;
+    }
+    iz end = 1;
+    for (b32 pair; end < s.len; end += 1 + pair) {
+        pair = dgyamlpair(s, end);
+        if (!pair && s[end]==s[0]) {
+            break;
+        }
+    }
+    Str rest = trimleft(cuthead(s, end + (end<s.len)));
+    if (end>=s.len || (rest.len && rest[0]!='#')) {
+        return s;
+    }
+    Str r = {s.data+1, 0};
+    for (iz i = 1; i < end; i++) {
+        i += dgyamlpair(s, i);
+        r.data[r.len++] = s[i];
+    }
+    return r;
+}
+
+// The title in the frontmatter, the lines between two of --- at the top, if
+// there is one: x goes past it. Lines further in than the title go on with it,
+// or have it if it is just a > or |. In b, which has room for all of x.
+static Str dgfrontmatter(DgScan *x, Buf *b)
 {
     DgScan y = *x;
     DgLine l = dgrawline(&y);
     for (; l.ok && !l.s.len; l = dgrawline(&y)) {}
-    Str title = {};
-    if (l.s == "---") {
-        for (l = dgrawline(&y); l.ok && !(l.s=="---"); l = dgrawline(&y)) {
-            if (!title.len && startswith(l.s, "title:")) {
-                title = cuthead(l.s, 6);
-            }
-        }
-        if (l.ok) {
-            *x = y;
-            return title;
+    if (!(l.s == "---")) {
+        return {};
+    }
+    iz goes = -1;  // how far in it is, if the last key was the title
+    for (l = dgrawline(&y); l.ok && !(l.s=="---"); l = dgrawline(&y)) {
+        iz in = 0;
+        for (; l.s.len && l.s.data[-1-in]==' '; in++) {}
+        if (goes>=0 && in>goes) {
+            print(b, b->len ? Str(" ") : Str(""));
+            print(b, l.s);
+        } else if (l.s.len) {
+            goes = !b->len && startswith(l.s, "title:") ? in : -1;
+            Str  s     = goes<0 ? Str{} : trim(cuthead(l.s, 6));
+            b32  block = s.len && s.len<4 && cpin("|>", s[0]);
+            print(b, block ? Str("") : s);
         }
     }
-    return {};
+    if (!l.ok) {
+        return {};
+    }
+    *x = y;
+    return dgyaml(finish(b));
 }
 
 // The text of the {block} that starts at rest, in the line last read, over
-// as many lines as it takes: x goes past it. Null data if it has no }.
+// as many lines as it takes: x goes past it, and what follows it there is the
+// next line. Null data if it has no }.
 static Str dgblock(DgScan *x, Str rest)
 {
-    iz  at  = rest.data + 1 - x->s.data;
-    Cut c   = cut(cuthead(x->s, at), '}');
-    iz  end = at + c.head.len + 1;
+    iz  at = rest.data + 1 - x->s.data;
+    Cut c  = cut(cuthead(x->s, at), '}');
     if (!c.ok) {
         return {};
-    } else if (end > x->i) {
-        dgseek(x, end);
     }
+    dgseek(x, at + c.head.len + 1);
     return c.head;
 }
 
@@ -981,6 +1026,11 @@ static Str dgword(Str s)  // up to a blank or a mark after a keyword
     iz i = 0;
     for (; i<s.len && !whitespace(s[i]) && s[i]!=':' && s[i]!='{' && s[i]!=';'; i++) {}
     return takehead(s, i);
+}
+
+static b32 dgletter(Str s, iz i)  // at i, of any script, or a digit
+{
+    return i>=0 && i<s.len && (alnum(s[i]) || s[i]>=0x80);
 }
 
 
@@ -2077,6 +2127,12 @@ static T *dgkeep(Arena *perm, T *v, i32 n)  // a copy in perm, or null
         r[i] = v[i];
     }
     return r;
+}
+
+static Str dgcopy(Arena *perm, Str s)  // likewise
+{
+    u8 *d = dgkeep(perm, s.data, (i32)s.len);
+    return {d, d ? s.len : 0};
 }
 
 // The sequence whose lines follow in x, after its first, which ended in
@@ -5171,10 +5227,21 @@ static Str plottext(PlotParse *p, Str s)
     return r;
 }
 
+static Str plotcopy(PlotParse *p, Arena *a, Str s)
+{
+    Str r = dgcopy(a, s);
+    if (!r.data) {
+        plotlarge(p);
+    }
+    return r;
+}
+
 // A line without the comment at its end.
 static Str plotline(Str s)
 {
-    for (iz i = 0;; i += 2) {
+    b32 quoted = startswith(s, "\"") || startswith(s, "'");
+    iz  first  = quoted ? find(cuthead(s, 1), takehead(s, 1)) + 1 : 0;  // where that text ends
+    for (iz i = first;; i += 2) {
         iz k = find(cuthead(s, i), "%%");
         i += k;
         if (k < 0) {
@@ -5185,12 +5252,31 @@ static Str plotline(Str s)
     }
 }
 
+// A text without its quotes, or the backslashes before those in it.
+static Str plotunquote(PlotParse *p, Str s)
+{
+    b32 quoted = s.len>1 && (s[0]=='"' || s[0]=='\'') && s[s.len-1]==s[0];
+    if (!quoted || find(s, "\\")<0) {
+        return s;  // plottext knows quotes
+    }
+    u8 *d = chartalloc<u8>(p->scratch, s.len);
+    iz  n = 0;
+    if (!d) {
+        plotlarge(p);
+    }
+    for (iz i = 1; d && i<s.len-1; i++) {
+        i += s[i]=='\\' && s[i+1]==s[0] && i+2<s.len;
+        d[n++] = s[i];
+    }
+    return {d, n};
+}
+
 // Whether line s gives a title or a description, which is kept.
 static b32 plotsaid(PlotParse *p, Str s)
 {
     static Str const words[] = {"title", "accTitle", "accDescr", "accDescription"};
     Str *texts[] = {&p->title, &p->acctitle, &p->accdescr, &p->accdescr};
-    Str  w = dgword(s);
+    Str  w = cut(dgword(s), '"').head;
     i32  k = 0;
     for (; k<countof(words) && !equalfold(words[k], w); k++) {}
     if (k == countof(words)) {
@@ -5204,7 +5290,7 @@ static b32 plotsaid(PlotParse *p, Str s)
         }
     }
     rest = plotline(rest);
-    *texts[k] = plottext(p, cuthead(rest, startswith(rest, ":")));
+    *texts[k] = plottext(p, plotunquote(p, trimleft(cuthead(rest, startswith(rest, ":")))));
     return 1;
 }
 
@@ -5269,14 +5355,14 @@ static void plothead(PlotParse *p, Buf *b, DgName *name)
 static Diagram *plotdone(PlotParse *p, Buf *b, DgName *name)
 {
     Diagram *d = chartalloc<Diagram>(p->perm, 1);
-    u8      *s = chartalloc<u8>(p->perm, b->len);
+    u8      *s = b->len>CHART_SPECMAX ? 0 : chartalloc<u8>(p->perm, b->len);
     if (!d || !s) {
         plotlarge(p);
         return 0;
     }
     copybytes(s, b->data, b->len);
     d->spec  = {s, b->len};
-    d->title = dgtext(p->perm, p->title, 0);
+    d->title = dgcopy(p->perm, p->title);
     d->name  = namekeep(p->perm, name, {});
     if (!d->title.data || !d->name.data) {
         plotlarge(p);
@@ -5297,22 +5383,6 @@ static void pieshare(Buf *b, f64 share)
     f64 near = v<50 || v>=100 ? v : 100-v;
     chartnumlabel(b, v, near>=0.95 || near<0.005 ? 1 : near>=0.095 ? 0.1 : 0.01, 0);
     print(b, "%");
-}
-
-// A slice's label without its quotes, or the backslashes before those in it.
-static Str pielabel(PlotParse *p, Str s)
-{
-    b32 quoted = s.len>1 && (s[0]=='"' || s[0]=='\'') && s[s.len-1]==s[0];
-    if (!quoted || find(s, "\\")<0) {
-        return s;  // plottext knows quotes
-    }
-    u8 *d = chartalloc<u8>(p->scratch, s.len);
-    iz  n = 0;
-    for (iz i = 1; d && i<s.len-1; i++) {
-        i += s[i]=='\\' && s[i+1]==s[0] && i+2<s.len;
-        d[n++] = s[i];
-    }
-    return {d, n};
 }
 
 // A pie chart, whose lines follow in x after its first, which ended in
@@ -5357,7 +5427,7 @@ static Diagram *pieparse(Arena *perm, Arena scratch, DgScan *x, Str rest, Str ti
         } else if (n == DG_BOXMAX) {
             plotlarge(&p);
         } else {
-            v[n].name  = plotname(&p, plottext(&p, pielabel(&p, trim(takehead(s, k)))));
+            v[n].name  = plotname(&p, plottext(&p, plotunquote(&p, trim(takehead(s, k)))));
             v[n].value = f.val;
             sum   += f.val;
             bytes += v[n++].name.len;
@@ -6631,6 +6701,109 @@ static Str dgconfig(DgScan *x, Str front, Str key)
 }
 
 
+// Values with a unit
+
+struct DgValue {
+    f64 v;
+    Str before;    // a currency's sign, or empty
+    Str after;     // its unit, with the blanks around that
+    i32 decimals;
+    b32 ok;
+};
+
+// Whether s begins with a sign of a currency, and how long that is.
+static iz dgsign(Str s)
+{
+    iz  i = 0;
+    i32 c = s.len ? utf8decode(s, &i) : 0;
+    return c=='$' || (c>=0xa2 && c<=0xa5) || (c>=0x20a0 && c<=0x20cf) || c==0xffe5 ? i : 0;
+}
+
+// Whether what follows a number is a unit, not more of it, as in 1/2, 5-10,
+// 6'500 or 5€50.
+static b32 dgisunit(Str s)
+{
+    static i32 const more[][2] = {  // digits, fractions, dashes, dots, arrows, ...
+        {0x80,   0xa1},   {0xa6,   0xaf},   {0xb1,   0xb4},   {0xb6,   0xb9},   {0xbb,   0xbf},
+        {0xd7,   0xd7},   {0xf7,   0xf7},   {0x660,  0x669},  {0x66b,  0x66c},  {0x2000, 0x202f},
+        {0x2034, 0x209f}, {0x2150, 0x22ff}, {0x3000, 0x303f}, {0xff01, 0xff03}, {0xff06, 0xff07},
+        {0xff09, 0xff20}, {0xff5e, 0xff5e},
+    };
+    iz  i      = 0;
+    i32 c      = s.len ? utf8decode(s, &i) : 'a';
+    b32 letter = c<0x80 ? alnum((u8)c) && !digit((u8)c) :  // m3, but not Arabic's %
+                          c>=0xc0 && c<0x2000 && c!=0x66a;
+    b32 r      = c>=0x80 || letter || cpin("%$(", c);
+    for (i32 k = 0; k < countof(more); k++) {
+        r &= c<more[k][0] || c>more[k][1];
+    }
+    return r && (letter || c=='(' || i==s.len || !digit(s[i]));
+}
+
+// A value as written: 1200, 1,200.50, $5 or 12 TWh.
+static DgValue dgvalue(Str s)
+{
+    DgValue r = {};
+    u8      tmp[64];
+    Buf     b = chartstackbuf(tmp, countof(tmp));
+    s        = cuttail(s, endswith(s, ";") && !dgentityends(s));
+    b32 less = startswith(s, "-") && dgsign(cuthead(s, 1));  // -$5
+    s        = cuthead(s, less);
+    r.before = takehead(s, dgsign(s));
+    iz  i     = r.before.len;
+    i32 group = 0;     // digits since the last comma, or before the first
+    b32 comma = 0;
+    b32 point = 0;
+    b32 good  = 1;
+    b32 any   = 0;
+    for (; i<s.len && s[i]==' '; i++) {}
+    if (i<s.len && cpin("+-", s[i])) {
+        putbyte(&b, s[i++]);
+        good = !less;
+    }
+    for (; i<s.len && b.len<countof(tmp)-8 && (digit(s[i]) || cpin(".,", s[i])); i++) {
+        if (s[i]==',' || (s[i]=='.' && !point)) {
+            b32 thousands = group && group<=3 && s[i-group]!='0';  // not 0,125
+            good &= !point && (comma ? group==3 : s[i]=='.' || thousands);
+            point = s[i]=='.';
+            comma = !point;
+            group = 0;
+        } else {
+            good &= s[i]!='.';
+            any   = 1;
+            group++;
+            r.decimals += point;
+        }
+        if (s[i] != ',') {
+            putbyte(&b, s[i]);
+        }
+    }
+    good &= any && (!comma || group==3);
+    if (i+1<s.len && (s[i]=='e' || s[i]=='E')) {
+        iz k = i + 1 + cpin("+-", s[i+1]);
+        i32 e = 0;
+        if (k<s.len && digit(s[k])) {
+            b32 down = s[i+1]=='-';
+            putbyte(&b, 'e');
+            putbyte(&b, down ? '-' : '+');
+            for (; k<s.len && digit(s[k]); k++) {
+                e = e<1000 ? e*10 + (s[k] - '0') : e;
+            }
+            print(&b, (i64)e);
+            r.decimals = grmax(r.decimals + (down ? e : -e), 0);
+            i = k;
+        }
+    }
+    r.after = cuthead(s, i);
+    if (good && dgisunit(trim(r.after))) {
+        Float f = chartdecimal(finish(&b), 1);
+        r.v  = less ? -f.val : f.val;
+        r.ok = f.ok && chartfinite(f.val);
+    }
+    return r;
+}
+
+
 // Parsing Sankey diagrams
 //
 // A line is a record, as CSV has them: what a flow is from, what to, and
@@ -6709,115 +6882,6 @@ static SankeyField sankeyfield(Arena *a, Str s, iz i, b32 name)
     return r;
 }
 
-struct SankeyValue {
-    f64 v;
-    Str before;    // a currency's sign, or empty
-    Str after;     // its unit, with the blanks around that
-    i32 decimals;
-    b32 ok;
-};
-
-// Whether s begins with a sign of a currency, and how long that is.
-static iz sankeysign(Str s)
-{
-    iz  i = 0;
-    i32 c = s.len ? utf8decode(s, &i) : 0;
-    return c=='$' || (c>=0xa2 && c<=0xa5) || (c>=0x20a0 && c<=0x20cf) || c==0xffe5 ? i : 0;
-}
-
-// Whether what follows a number is a unit, not more of it, as in 1/2, 5-10,
-// 6'500 or 5€50.
-static b32 sankeyisunit(Str s)
-{
-    static i32 const more[][2] = {  // digits, fractions, dashes, dots, arrows, ...
-        {0x80,   0xa1},   {0xa6,   0xaf},   {0xb1,   0xb4},   {0xb6,   0xb9},   {0xbb,   0xbf},
-        {0xd7,   0xd7},   {0xf7,   0xf7},   {0x660,  0x669},  {0x66b,  0x66c},  {0x2000, 0x202f},
-        {0x2034, 0x209f}, {0x2150, 0x22ff}, {0x3000, 0x303f}, {0xff01, 0xff03}, {0xff06, 0xff07},
-        {0xff09, 0xff20}, {0xff5e, 0xff5e},
-    };
-    iz  i      = 0;
-    i32 c      = s.len ? utf8decode(s, &i) : 'a';
-    b32 letter = c<0x80 ? alnum((u8)c) && !digit((u8)c) :  // m3, but not Arabic's %
-                          c>=0xc0 && c<0x2000 && c!=0x66a;
-    b32 r      = c>=0x80 || letter || cpin("%$(", c);
-    for (i32 k = 0; k < countof(more); k++) {
-        r &= c<more[k][0] || c>more[k][1];
-    }
-    return r && (letter || c=='(' || i==s.len || !digit(s[i]));
-}
-
-// A value as written: 1200, 1,200.50, $5 or 12 TWh.
-static SankeyValue sankeyvalue(Str s)
-{
-    SankeyValue r = {};
-    u8          tmp[64];
-    Buf         b = chartstackbuf(tmp, countof(tmp));
-    s        = cuttail(s, endswith(s, ";") && !dgentityends(s));
-    r.before = takehead(s, sankeysign(s));
-    iz  i     = r.before.len;
-    i32 group = 0;     // digits since the last comma, or before the first
-    b32 comma = 0;
-    b32 point = 0;
-    b32 good  = 1;
-    b32 any   = 0;
-    for (; i<s.len && s[i]==' '; i++) {}
-    if (i<s.len && cpin("+-", s[i])) {
-        putbyte(&b, s[i++]);
-    }
-    for (; i<s.len && b.len<countof(tmp)-8 && (digit(s[i]) || cpin(".,", s[i])); i++) {
-        if (s[i]==',' || (s[i]=='.' && !point)) {
-            b32 thousands = group && group<=3 && s[i-group]!='0';  // not 0,125
-            good &= !point && (comma ? group==3 : s[i]=='.' || thousands);
-            point = s[i]=='.';
-            comma = !point;
-            group = 0;
-        } else {
-            good &= s[i]!='.';
-            any   = 1;
-            group++;
-            r.decimals += point;
-        }
-        if (s[i] != ',') {
-            putbyte(&b, s[i]);
-        }
-    }
-    good &= any && (!comma || group==3);
-    if (i+1<s.len && (s[i]=='e' || s[i]=='E')) {
-        iz k = i + 1 + cpin("+-", s[i+1]);
-        i32 e = 0;
-        if (k<s.len && digit(s[k])) {
-            b32 down = s[i+1]=='-';
-            putbyte(&b, 'e');
-            putbyte(&b, down ? '-' : '+');
-            for (; k<s.len && digit(s[k]); k++) {
-                e = e<1000 ? e*10 + (s[k] - '0') : e;
-            }
-            print(&b, (i64)e);
-            r.decimals = grmax(r.decimals + (down ? e : -e), 0);
-            i = k;
-        }
-    }
-    r.after = cuthead(s, i);
-    if (good && sankeyisunit(trim(r.after))) {
-        Float f = chartdecimal(finish(&b), 1);
-        r.v  = f.val;
-        r.ok = f.ok && chartfinite(f.val);
-    }
-    return r;
-}
-
-// s, kept, or null data with why set.
-static Str sankeycopy(SankeyParse *k, Str s)
-{
-    u8 *d = s.data ? chartalloc<u8>(k->p.perm, s.len) : 0;
-    if (!d) {
-        plotlarge(&k->p);
-        return {};
-    }
-    copybytes(d, s.data, s.len);
-    return {d, s.len};
-}
-
 // The node called what a field says, a new one if there is none yet, or -1.
 static i32 sankeynode(SankeyParse *k, Arena tmp, Str s)
 {
@@ -6829,7 +6893,7 @@ static i32 sankeynode(SankeyParse *k, Arena tmp, Str s)
     } else if (i < k->nnodes) {
         return i;
     }
-    label = i<DG_BOXMAX ? sankeycopy(k, label) : Str{};
+    label = label.data && i<DG_BOXMAX ? plotcopy(&k->p, k->p.perm, label) : Str{};
     if (!label.data) {
         plotlarge(&k->p);
         return -1;
@@ -6872,10 +6936,10 @@ static b32 sankeyrecord(SankeyParse *k, Str s)
     if (n<3 || !f[0].s.len || !f[1].s.len) {
         return 0;
     }
-    SankeyValue v     = sankeyvalue(what);
+    DgValue v     = dgvalue(what);
     v.ok &= what.len==f[2].s.len || find(v.after, ",")<0;  // not only between those
-    b32         names = (equalfold(f[0].s, "source") || equalfold(f[0].s, "from")) &&
-                        (equalfold(f[1].s, "target") || equalfold(f[1].s, "to"));
+    b32     names = (equalfold(f[0].s, "source") || equalfold(f[0].s, "from")) &&
+                    (equalfold(f[1].s, "target") || equalfold(f[1].s, "to"));
     if (!v.ok) {
         return names && !k->nflows;
     }
@@ -6903,8 +6967,8 @@ static b32 sankeyrecord(SankeyParse *k, Str s)
     }
     if (says && !k->units) {
         k->units  = 1;
-        k->before = sankeycopy(k, v.before);
-        k->after  = sankeycopy(k, unit.len ? v.after : unit);
+        k->before = plotcopy(&k->p, k->p.perm, v.before);
+        k->after  = plotcopy(&k->p, k->p.perm, unit.len ? v.after : unit);
     }
     k->decimals = grmax(k->decimals, v.decimals);
     k->nodes[from].nout++;
@@ -6994,7 +7058,7 @@ static void sankeynum(SankeyText *t, f64 v, b32 brief)
 // The text so far, kept, and none after that.
 static Str sankeykeep(SankeyText *t)
 {
-    Str s = sankeycopy(t->k, finish(&t->b));
+    Str s = plotcopy(&t->k->p, t->k->p.perm, finish(&t->b));
     t->b.len = 0;
     return s;
 }
@@ -7191,7 +7255,7 @@ static Diagram *sankeyparse(Arena *perm, Arena scratch, DgScan *x, Str rest, Str
         s.nflows  = k.nflows;
         *r        = s;
         d->sankey = r;
-        d->title  = dgtext(perm, k.p.title, 0);
+        d->title  = dgcopy(perm, k.p.title);
         d->name   = name;
         d->textlen = d->title.len;
         for (i32 i = 0; i < k.nnodes; i++) {
@@ -7205,6 +7269,945 @@ static Diagram *sankeyparse(Arena *perm, Arena scratch, DgScan *x, Str rest, Str
 }
 
 
+// Parsing XY charts
+//
+// Bars and lines over an x axis of categories or of numbers, as a chart with
+// a layer for each. What Mermaid leaves out is shown too: the names of bars
+// and lines, in a legend; bars of several series, side by side; and every
+// value, with the range that an axis was given widened to hold them.
+
+enum : i32 {
+    XY_SERMAX = 50,    // bars and lines
+    XY_VALMAX = 4000,  // the values of them all
+    XY_DOTMAX = 40,    // the values of a line that has a dot on each
+};
+
+struct XyUnit {
+    b32 known;
+    b32 loose;   // only a zero has said it
+    Str before;  // what is around the numbers in it
+    Str after;
+};
+
+struct XyAxis {
+    Str    title;     // or empty
+    b32    range;     // it goes from one number to another
+    f64    from;
+    f64    to;
+    XyUnit units[2];  // of its values, and of its range
+};
+
+struct XySeries {
+    Str name;    // or empty
+    b32 bar;
+    i32 beg;     // of its values in all of them
+    i32 n;
+    i32 line;    // where it is in the source
+};
+
+struct XyParse {
+    PlotParse p;         // whose names are the categories,
+    Str      *cats;      // and these what they are called in the spec (plotname)
+    b32       lies;      // the x axis is at the side, and bars lie
+    XyAxis    axes[2];   // x, y
+    XySeries *series;
+    i32       nseries;
+    f64      *values;    // NaN where there is none
+    i32       nvalues;
+    u8       *text;      // a statement read (xystatement)
+    Str      *items;     // of the list in it
+    i32      *lines;     //   where each is in the source
+    i32       nitems;
+    iz        bare[2];   // up to there no text in ', or in ", begins
+};
+
+struct XyStmt {
+    Str text;  // as it is written, but for more lines
+    Str head;  // what is before its list, or all of it
+    b32 list;  // it has one: XyParse's items
+};
+
+static Str xyword(Str s)  // the keyword that s may begin with
+{
+    iz i = 0;
+    for (; i<s.len && (letter(s[i]) || s[i]=='-'); i++) {}
+    return takehead(s, i);
+}
+
+enum : i32 { XYS_NONE, XYS_TITLE, XYS_ACC, XYS_X, XYS_Y, XYS_BAR, XYS_LINE };
+
+static i32 xykind(Str w)  // which statement a word begins
+{
+    static struct { Str word; i32 kind; } const words[] = {
+        {"title", XYS_TITLE},  {"accTitle", XYS_ACC}, {"accDescr", XYS_ACC}, {"accDescription", XYS_ACC},
+        {"x-axis", XYS_X},     {"xAxis", XYS_X},      {"y-axis", XYS_Y},     {"yAxis", XYS_Y},
+        {"bar", XYS_BAR},      {"line", XYS_LINE},
+    };
+    i32 i = 0;
+    for (; i<countof(words) && !equalfold(w, words[i].word); i++) {}
+    return i<countof(words) ? words[i].kind : XYS_NONE;
+}
+
+struct XyQuote {
+    iz  end;  // where the text ends, or if it doesn't, its line
+    b32 ok;
+};
+
+static b32 xyedge(Str s, iz i)  // no word is at i
+{
+    return i<0 || i>=s.len || whitespace(s[i]) || cpin("[],:;", s[i]);
+}
+
+// The text in quotes that begins at i. A ' ends it before a blank or a mark,
+// as it may be an apostrophe. There a quote after a \ may be in it or end it,
+// as in "C:\", which it doesn't if the next one without that does.
+static XyQuote xyquote(Str s, iz i)
+{
+    XyQuote r    = {};
+    iz      next = i;
+    for (r.end = i+1; r.end<s.len && s[r.end]!='\n' && !r.ok; r.end++) {
+        b32 mine = s[r.end] == s[i];
+        b32 last = mine && xyedge(s, r.end+1);
+        if (last && s[r.end-1]=='\\') {
+            next = next>r.end ? next : r.end+1;
+            for (; next<s.len && s[next]!='\n' && (s[next]!=s[i] || s[next-1]=='\\'); next++) {}
+            r.ok = next==s.len || s[next]=='\n' || xyedge(s, next-1);
+        } else {
+            r.ok = last || (mine && s[i]=='"' && s[r.end-1]!='\\');
+        }
+    }
+    return r;
+}
+
+static void xyitem(XyParse *k, Str s, i32 line)
+{
+    if (k->nitems == XY_VALMAX) {
+        plotlarge(&k->p);
+    } else {
+        k->lines[k->nitems]   = line;
+        k->items[k->nitems++] = trim(s);
+    }
+}
+
+// Reads the statement of a kind (XYS_*) that begins at s, in the line last
+// read, up to a ; or that line's end; but if it may have a list, in brackets,
+// that may go on over more lines. After the list, the range or the title in
+// quotes that ends it, the next one may begin, too. The source is then read
+// on from there. Comments in it are left out. The last brackets are the list
+// if nothing follows them, as in Time [s] [1, 2]. What is returned lasts until
+// the next one is read.
+static XyStmt xystatement(XyParse *k, Str s, i32 kind)
+{
+    PlotParse *p     = &k->p;
+    Str        all   = p->x->s;
+    b32        lists = kind!=XYS_TITLE && kind!=XYS_ACC;
+    b32        axis  = kind==XYS_X || kind==XYS_Y;
+    u8        *d     = k->text;
+    iz         n     = 0;        // bytes in d
+    iz         list  = -1;       // where the last brackets are in it
+    iz         item  = 0;        // and the next item in those,
+    i32        first = 0;        //   the line it begins in, or 0
+    i32        line  = p->line;
+    b32        in    = 0;        // they are still open
+    iz         beg   = s.data - all.data;
+    iz         head  = beg + xyword(s).len;
+    iz         said  = -1;       // where its text on the first line ends
+    b32        any   = 0;        // it has more than its keyword
+    b32        range = 0;        // it has an arrow
+    b32        whole = 0;        // it has all that it may have
+    b32        next  = 0;        // and another follows it
+    iz         i     = beg;
+    k->nitems = 0;
+    for (; i<all.len && !p->why->set; i++) {
+        u8  c     = all[i];
+        b32 blank = whitespace(c);
+        b32 edge  = i==beg || i==head || xyedge(all, i-1);
+        b32 after = edge || all[i-1]=='"' || all[i-1]=='\'';
+        b32 fresh = in ? !first : !any;  // the first of an item, or of all but the keyword
+        if ((after || (axis && range)) && startswith(cuthead(all, i), "%%")) {
+            said = said<0 ? i : said;
+            for (; i<all.len && all[i]!='\n'; i++) {}
+            i--;
+            continue;
+        }
+        d[n]  = c;
+        first = in && !blank && !first ? line : first;
+        line += c == '\n';
+        b32 ends = c==';' && kind!=XYS_ACC && !dgentityends({d, n+1});
+        if (!in && (c=='\n' || ends)) {
+            break;
+        } else if (whole && after && !in && !blank && xykind(xyword(cuthead(all, i)))) {
+            next = 1;
+            break;
+        } else if (edge && (c=='"' || (c=='\'' && fresh)) && i>=k->bare[c=='"']) {
+            XyQuote q = xyquote(all, i);
+            if (q.ok) {
+                copybytes(d+n, all.data+i, q.end-i);
+                n    += q.end - i;
+                i     = q.end - 1;
+                list  = in ? list : -1;
+                whole = in ? whole : !any && (axis || kind==XYS_TITLE);
+                any   = 1;
+                continue;
+            }
+            k->bare[c=='"'] = q.end;
+        }
+        if (lists && c=='[' && (in ? said<0 : k->nitems>1)) {  // a list in a list, or after one
+            Cut line = cut(cuthead(all, beg), '\n');
+            plotfail(p, "can't read ", trim(line.head));
+        } else if (in && (c=='[' || ends)) {
+            plotfail(p, "no ] for its [");
+        } else if (in && c==',') {
+            xyitem(k, span(d+item, d+n), first);
+            item  = n + 1;
+            first = 0;
+        } else if (in && c==']') {
+            in    = 0;
+            whole = 1;
+            if (trim(span(d+item, d+n)).len) {  // else a comma was the last
+                xyitem(k, span(d+item, d+n), first);
+            }
+        } else if (lists && c=='[') {
+            in   = 1;
+            any  = 1;
+            list = n;
+            item = n + 1;
+            first     = 0;
+            k->nitems = 0;
+        } else if (!in && !blank && c!=']' && c!=',') {
+            whole = axis && range;
+            range = range || (n>1 && c=='>' && d[n-1]=='-' && d[n-2]=='-');
+            any   = any || (i>=head && c!=':');
+            list  = -1;
+        }
+        said = said<0 && c=='\n' ? i : said;
+        d[n++] = blank ? ' ' : c;
+    }
+    if (in) {
+        plotfail(p, "no ] for its [");
+    }
+    iz to = i + (i<all.len && !next);
+    if (to != p->x->i) {
+        dgseek(p->x, to);
+    }
+
+    XyStmt r = {};
+    r.text = trim(span(all.data+beg, all.data+(said<0 ? i : said)));
+    r.list = list >= 0;
+    r.head = trim({d, r.list ? list : n});
+    return r;
+}
+
+// Whether s, for a value, says that there is none.
+static b32 xynone(Str s)
+{
+    static Str const words[] = {
+        "", "-", "\xe2\x80\x93", "\xe2\x80\x94", "null", "nil", "none", "nan", "na", "n/a",
+    };
+    b32 r = 0;
+    for (i32 i = 0; i < countof(words); i++) {
+        r |= equalfold(s, words[i]);
+    }
+    return r;
+}
+
+static b32 xybare(XyUnit *u)
+{
+    return !u->before.len && !u->after.len;
+}
+
+// Whether s is a number on an axis, a value or an end of its range, in *v.
+// The values must all have one unit, but for nothing, which needs none, or
+// may have another: $0 to $5M. The range is in that too if it has none or only
+// it has one, unless the unit may just be a multiple: up to 9000 isn't up to
+// 9000k.
+static b32 xyvalue(XyParse *k, XyAxis *a, b32 range, Str s, f64 *v)
+{
+    DgValue t    = dgvalue(s);
+    XyUnit  u    = {1, t.v==0, t.before, trim(t.after)};
+    XyUnit *own  = a->units + range;
+    b32     bare = xybare(&u);
+    if (!t.ok) {
+        return 0;
+    } else if (!(t.v>-1e300 && t.v<1e300)) {  // no chart's scale goes there
+        plotfail(&k->p, "", s, " is too large to draw");
+    }
+    for (i32 i = 0; i<2 && (t.v!=0 || !bare); i++) {
+        XyUnit *o     = a->units + i;
+        Str     after = u.after.len ? u.after : o->after;
+        b32     whole = after.len!=1 || !cpin("kKmMgGtTbB", after[0]);
+        b32     same  = u.before==o->before && u.after==o->after;
+        b32     lacks = (range || i==1) && whole && (bare || xybare(o));
+        b32     loose = (u.loose || o->loose) && !bare && !xybare(o);
+        if (o->known && !same && !lacks && !loose) {
+            plotfail(&k->p, "can't compare ", s, " with values in another unit");
+        }
+    }
+    if (bare ? t.v!=0 && !own->known : !own->known || xybare(own) || (own->loose && !u.loose)) {
+        own->known  = 1;
+        own->loose  = u.loose;
+        own->before = plotcopy(&k->p, k->p.scratch, u.before);
+        own->after  = plotcopy(&k->p, k->p.scratch, u.after);
+    }
+    own->loose &= u.loose;
+    *v = t.v;
+    return 1;
+}
+
+// The next category. Its place is asked for only after the call that counts it:
+// GCC (11 to 16 at least) reads it there even if it is asked for before, where
+// a Str is returned in registers, and that would be one too far.
+static void xycat(XyParse *k, Str text)
+{
+    Str name = plotname(&k->p, text);
+    k->cats[k->p.nnames-1] = name;
+}
+
+// Reads the title of an axis, and its range after that, as in
+// "Time (s)" 0 --> 60, if no list is. What s lacks of them stays as it was.
+static b32 xyaxis(XyParse *k, XyAxis *a, Str s, b32 list)
+{
+    b32     marked = s.len && (s[0]=='"' || s[0]=='\'');
+    XyQuote q      = marked ? xyquote(s, 0) : XyQuote{};
+    Str     title  = takehead(s, q.ok ? q.end : 0);
+    Str     rest   = trim(cuthead(s, title.len));
+    rest = trimleft(cuthead(rest, title.len && startswith(rest, ":")));
+    iz      i      = rest.len;
+    for (; i>1 && !(rest[i-1]=='>' && rest[i-2]=='-'); i--) {}
+    if (i > 1) {
+        Str to = trim(cuthead(rest, i));
+        for (i--; i && rest[i-1]=='-'; i--) {}
+        Str from = trimright(takehead(rest, i));
+        b32 ok   = 0;
+        for (i32 words = 0; words<2 && !ok; words++) {  // the unit may be a word
+            for (i = words ? trimright(takehead(from, i)).len : from.len; i && !whitespace(from[i-1]); i--) {}
+            ok = dgvalue(cuthead(from, i)).ok;
+        }
+        rest = trimright(takehead(from, i));
+        if (!ok || !xyvalue(k, a, 1, cuthead(from, i), &a->from) || !xyvalue(k, a, 1, to, &a->to)) {
+            return 0;
+        }
+        a->range = list = 1;
+    }
+    if (rest.len && (title.len || (!list && (cut(rest, '"').ok || cut(rest, ',').ok)))) {
+        return 0;  // Jan, Feb, Mar is no title
+    }
+    title = title.len ? title : trimright(cuttail(rest, endswith(rest, ":")));
+    if (title.len) {
+        a->title = plottext(&k->p, plotunquote(&k->p, title));
+    }
+    return 1;
+}
+
+// Reads what follows bar or line: its name, if it has one, and its values.
+static b32 xyseries(XyParse *k, b32 bar, Str name)
+{
+    PlotParse *p = &k->p;
+    if (k->nseries == XY_SERMAX) {
+        plotlarge(p);
+        return 1;
+    }
+    XySeries *r = k->series + k->nseries++;
+    r->name = plottext(p, plotunquote(p, name));
+    r->bar  = bar;
+    r->beg  = k->nvalues;
+    r->n    = k->nitems;
+    r->line = p->line;
+    for (i32 i = 0; i<r->n && !p->why->set; i++) {
+        Str s = plotunquote(p, k->items[i]);
+        s = dgquoted(s, '"') || dgquoted(s, '\'') ? trim(cuttail(cuthead(s, 1), 1)) : s;
+        f64 v = chartnan();
+        p->line = k->lines[i];
+        if (k->nvalues == XY_VALMAX) {
+            plotlarge(p);
+        } else if (!xynone(s) && !xyvalue(k, k->axes+1, 0, s, &v)) {
+            plotfail(p, "can't read ", s, " as a number");
+        } else {
+            k->values[k->nvalues++] = v;
+        }
+    }
+    return 1;
+}
+
+// Whether what follows a statement's keyword, without quotes, goes on with
+// another statement that has its range or its list: Sales bar [1, 2], but not
+// Sales by line, or Cost per line [USD].
+static b32 xymore(Str s)
+{
+    b32 r    = 0;
+    b32 any  = 0;      // a list or a range is after here,
+    b32 nums = 0;      //   and the next list begins with a number
+    iz  end  = s.len;  // where the first of a list that begins here would end
+    for (iz i = s.len-1; i>0 && !r; i--) {
+        if (s[i]==']' || s[i]==',') {
+            end = i;
+        } else if (s[i] == '[') {
+            any  = 1;
+            nums = end-i<100 && dgvalue(trim(span(s.data+i+1, s.data+end))).ok;
+        } else if (startswith(cuthead(s, i), "-->")) {
+            any = 1;
+        } else if (whitespace(s[i-1])) {
+            i32 kind = xykind(xyword(cuthead(s, i)));
+            r = kind==XYS_X   || kind==XYS_Y    ? any  :
+                kind==XYS_BAR || kind==XYS_LINE ? nums : 0;
+        }
+    }
+    return r;
+}
+
+// Reads the statement at s, which the source is then read on from.
+static void xyline(XyParse *k, Str s)
+{
+    PlotParse *p = &k->p;
+    Str        w = xyword(s);
+    if (equalfold(w, "horizontal") || equalfold(w, "vertical")) {
+        k->lies = w.len == 10;
+        s = trimleft(cuthead(s, w.len));
+        w = xyword(s);
+    }
+    i32 kind = xykind(w);
+    b32 said = kind==XYS_TITLE || kind==XYS_ACC;
+    if (said && startswith(trimleft(cuthead(s, w.len)), "{")) {
+        plotsaid(p, s);
+        return;
+    }
+    XyStmt t = xystatement(k, s, kind);
+    if (p->why->set || !t.text.len) {
+        return;
+    }
+
+    Str     rest = said ? Str{} : trimleft(cuthead(t.head, w.len));
+    XyAxis *x    = k->axes + 0;
+    XyAxis *y    = k->axes + 1;
+    b32     ok   = 0;
+    rest = trimleft(cuthead(rest, startswith(rest, ":")));
+    rest = trimright(cuttail(rest, t.list && endswith(rest, ":")));
+    Str text = kind==XYS_TITLE || kind==XYS_X || kind==XYS_Y ? trimleft(cuthead(t.text, w.len)) : Str{};
+    text = trimleft(cuthead(text, startswith(text, ":")));
+    if (text.len && !cpin("\"'", text[0]) && xymore(text)) {
+        ok = 0;
+    } else if (said) {
+        ok = plotsaid(p, t.text);
+    } else if (kind == XYS_X) {
+        XyAxis a = {};
+        a.title = x->title;
+        ok = xyaxis(k, &a, rest, t.list) && !(a.range && (t.list || a.from==a.to));
+        if (t.list || a.range) {  // the last ones count
+            p->nnames = 0;
+            *x = a;
+        }
+        x->title = a.title;
+        for (i32 i = 0; t.list && ok && i<k->nitems && !p->why->set; i++) {
+            Str     item = k->items[i];
+            XyQuote q    = item.len && cpin("\"'", item[0]) ? xyquote(item, 0) : XyQuote{};
+            ok = !q.ok || q.end==item.len;  // else a comma is missing
+            if (p->nnames == DG_BOXMAX) {
+                plotlarge(p);
+            } else {
+                xycat(k, plottext(p, plotunquote(p, item)));
+            }
+        }
+    } else if (kind==XYS_Y && t.list && k->nitems==2) {  // from one to the other
+        y->range = 0;
+        ok = xyaxis(k, y, rest, t.list) && !y->range &&
+             xyvalue(k, y, 1, k->items[0], &y->from) && xyvalue(k, y, 1, k->items[1], &y->to);
+        y->range = 1;
+    } else if (kind == XYS_Y) {
+        b32 unit = k->nitems==1 && rest.len;  // Latency [ms]
+        rest = t.list && unit ? text : rest;
+        ok   = (!t.list || unit) && xyaxis(k, y, rest, t.list);
+    } else if (kind) {
+        ok = t.list && xyseries(k, kind==XYS_BAR, rest);
+    }
+    if (!ok) {
+        plotfail(p, "can't read ", t.text);
+    }
+}
+
+// How the numbers from one to another, in so many steps, are written: with
+// all of their decimals, but no more than tell one from the next, and years
+// without a comma.
+static ChartNumFmt xynumfmt(f64 from, f64 to, i32 steps)
+{
+    ChartNumFmt r    = {};
+    f64         step = steps>0 ? __builtin_fabs(to - from)/steps : 1;
+    i32         most = step>0 ? grmax(0, grmin(14, 2 - chartexp10(step))) : 0;
+    b32         ok   = 0;
+    for (; r.prec<most && !ok; r.prec += !ok) {
+        f64 a = jsonscale(from, r.prec);
+        f64 b = jsonscale(step, r.prec);
+        ok = b>0.5 && __builtin_fabs(a - chartfloor(a + 0.5))<1e-6 &&
+             __builtin_fabs(b - chartfloor(b + 0.5))<1e-6;
+    }
+    b32 whole = chartfloor(from)==from && chartfloor(to)==to;
+    b32 years = whole && from>=1000 && from<3000 && to>=1000 && to<3000;
+    r.type  = 'f';
+    r.sign  = '-';
+    r.group = !years;
+    r.ok    = 1;
+    return r;
+}
+
+// Whether a title has a unit in it, not just as letters of a word: Tokens has
+// no k.
+static b32 xyhas(Str title, Str unit)
+{
+    b32 r = 0;
+    for (iz i=0, end=unit.len; end<=title.len && !r; i++, end++) {
+        b32 apart = !(dgletter(title, i-1) && dgletter(unit, 0)) &&
+                    !(dgletter(title, end) && dgletter(unit, unit.len-1));
+        r = apart && span(title.data+i, title.data+end)==unit;
+    }
+    return r;
+}
+
+// An axis's title, with the unit of its numbers unless it has that in it.
+static Str xytitle(XyParse *k, XyAxis *a)
+{
+    XyUnit *u    = a->units + xybare(a->units);
+    iz      need = a->title.len + u->before.len + u->after.len + 4;
+    u8     *d    = chartalloc<u8>(k->p.scratch, need);
+    if (!d) {
+        plotlarge(&k->p);
+        return {};
+    }
+    Buf b = chartstackbuf(d, need);
+    print(&b, u->before);
+    print(&b, u->after);
+    Str unit = finish(&b);
+    if (!unit.len || xyhas(a->title, unit)) {
+        return a->title;
+    } else if (a->title.len) {
+        b.len = 0;
+        print(&b, a->title);
+        print(&b, " (");
+        print(&b, u->before);
+        print(&b, u->after);
+        print(&b, ")");
+    }
+    return finish(&b);
+}
+
+// The colors that a setting lists, with commas between them, as they show on
+// any background: how many, 0 if there is anything else in it.
+static i32 xycolors(Str s, u32 *rgb)
+{
+    i32 n     = 0;
+    i32 depth = 0;
+    iz  beg   = 0;
+    for (iz i = 0; i<=s.len && n<XY_SERMAX; i++) {
+        u8 c = i<s.len ? s[i] : ',';
+        depth += (c=='(') - (c==')');
+        if (c==',' && (depth<=0 || i==s.len)) {
+            Str one = trim(span(s.data+beg, s.data+i));
+            beg = i + 1;
+            if (one.len) {
+                ChartRgb a = dgcolor(one);
+                DgTint   t = dgtint(a);
+                if (!a.ok) {
+                    return 0;
+                }
+                rgb[n++] = t.ok ? t.rgb : 0xff888888u;
+            }
+        }
+    }
+    return n;
+}
+
+// Whether the colors of a palette tell so many series apart as well as the
+// theme's do: as hues, shades of one color are the same.
+static b32 xyapart(u32 *rgb, i32 n, i32 nseries)
+{
+    b32 r = 1;
+    for (i32 i = 0; i<nseries && i<10; i++) {
+        for (i32 k = 0; k < i; k++) {
+            i32 most = 0;
+            for (i32 at = 0; at < 24; at += 8) {
+                i32 d = (i32)(rgb[i%n]>>at & 255) - (i32)(rgb[k%n]>>at & 255);
+                most = grmax(most, d<0 ? -d : d);
+            }
+            r &= most >= 48;
+        }
+    }
+    return r;
+}
+
+static void xyprintrgb(Buf *b, u32 rgb)
+{
+    static u8 const hex[] = "0123456789abcdef";
+    print(b, "\"#");
+    for (i32 i = 0; i < 24; i += 8) {
+        putbyte(b, hex[rgb >> (i+4) & 15]);
+        putbyte(b, hex[rgb >> i & 15]);
+    }
+    print(b, "\"");
+}
+
+// What is written of a chart
+struct XyChart {
+    XyParse *k;
+    i32      nbars;    // of its series
+    b32      band;     // each value of the x axis has a place of its own
+    b32      rises;    //   that go up the side, as those of numbers do
+    i32      places;   // how many
+    b32      legend;   // the series have names to show
+    u32     *rgb;      // their colors, over again past the last
+    i32      nrgb;     // 0 for the theme's
+    ChartNumFmt num;   // the numbers of the x axis
+    i32      fine;     // the decimals that those of a series have at most
+};
+
+// The scale of the series' colors.
+static void xycolorscale(Buf *b, XyChart *c)
+{
+    XyParse *k = c->k;
+    print(b, "\"scale\":{\"domain\":[");
+    for (i32 i = 0; i < k->nseries; i++) {
+        print(b, i ? Str(",") : Str(""));
+        printjsonstr(b, k->series[i].name);
+    }
+    for (i32 i = 0; i<k->nseries && c->nrgb; i++) {
+        print(b, i ? Str(",") : Str("],\"range\":["));
+        xyprintrgb(b, c->rgb[i%c->nrgb]);
+    }
+    print(b, "]}");
+}
+
+// The x axis: a place for each category or number, or a scale of numbers.
+static void xyputx(Buf *b, XyChart *c, Str title)
+{
+    XyParse *k = c->k;
+    XyAxis  *a = k->axes + 0;
+    print(b, k->lies ? Str("\"y\":{") : Str("\"x\":{"));
+    print(b, c->band ? Str("\"field\":\"Category\",\"type\":\"ordinal\",\"title\":") :
+                       Str("\"field\":\"x\",\"type\":\"quantitative\",\"title\":"));
+    printjsonstr(b, title);
+    if (c->band) {
+        print(b, ",\"axis\":{\"labelLimit\":300},\"scale\":{\"domain\":[");
+        for (i32 i = 0; i < c->places; i++) {
+            print(b, i ? Str(",") : Str(""));
+            printjsonstr(b, k->cats[c->rises ? c->places-1 - i : i]);
+        }
+        print(b, "]}}");
+        return;
+    }
+    f64 from = a->range ? a->from : 1;
+    f64 to   = a->range ? a->to   : c->places;
+    b32 years = !c->num.group;
+    if (years || a->range) {
+        print(b, years ? Str(",\"format\":\".") : Str(",\"format\":\",."));
+        print(b, (i64)c->fine);
+        print(b, "~f\"");
+    }
+    print(b, years        ? Str(",\"axis\":{\"tickMinStep\":1,\"format\":\"d\"}") :
+             !c->num.prec ? Str(",\"axis\":{\"tickMinStep\":1}")                   : Str(""));
+    print(b, ",\"scale\":{\"padding\":6,\"nice\":false,\"domain\":[");
+    printjsonnum(b, from<to ? from : to);
+    print(b, ",");
+    printjsonnum(b, from<to ? to : from);
+    print(b, from<to ? Str("]}}") : Str("],\"reverse\":true}}"));
+}
+
+// The y axis. Lines alone needn't have nothing in sight, but bars stand on
+// it. A range that was given is made to hold every value.
+static void xyputy(Buf *b, XyChart *c, Str title, f64 lo, f64 hi)
+{
+    XyParse *k    = c->k;
+    XyAxis  *a    = k->axes + 1;
+    b32      dots = k->lies && c->nbars<k->nseries;  // some may be at the chart's side
+    b32      down = a->range && a->from>a->to;
+    f64      from = down ? a->to : a->from;
+    f64      to   = down ? a->from : a->to;
+    b32      nice = !dots && (!a->range || lo<from || hi>to);
+    print(b, k->lies ? Str("\"x\":{") : Str("\"y\":{"));
+    print(b, "\"field\":\"Value\",\"type\":\"quantitative\",\"title\":");
+    printjsonstr(b, title);
+    print(b, ",\"scale\":{");
+    if (a->range) {
+        print(b, "\"domain\":[");
+        printjsonnum(b, lo<from ? lo : from);
+        print(b, ",");
+        printjsonnum(b, hi>to ? hi : to);
+        print(b, "]");
+    } else {
+        print(b, c->nbars ? Str("\"zero\":true") : Str("\"zero\":false"));
+    }
+    print(b, nice ? Str(",\"nice\":true") : Str(",\"nice\":false"));
+    print(b, down ? Str(",\"reverse\":true") : Str(""));
+    print(b, dots ? Str(",\"padding\":6}}") : Str("}}"));
+}
+
+// Where a series' value i is along the x axis: which place, or what number.
+static f64 xyplace(XyChart *c, XySeries *r, i32 i)
+{
+    XyAxis *a = c->k->axes + 0;
+    if (!a->range) {
+        return c->band ? i : i+1;
+    }
+    f64 from = c->band ? 0 : a->from;
+    f64 to   = c->band ? c->places-1 : a->to;
+    return i && i==r->n-1 ? to : i ? from + (to - from)*i/(r->n - 1) : from;
+}
+
+static void xyputseries(Buf *b, XyChart *c, i32 at)
+{
+    XyParse  *k     = c->k;
+    XySeries *r     = k->series + at;
+    b32       color = k->nseries > 1;
+    print(b, "{\"data\":{\"values\":[");
+    b32 more = 0;
+    for (i32 i = 0; i < r->n; i++) {
+        f64 v = k->values[r->beg+i];
+        f64 x = xyplace(c, r, i);
+        if (chartisnan(v) && r->bar) {
+            continue;
+        }
+        print(b, more ? Str(",{") : Str("{"));
+        more = 1;
+        if (c->band) {
+            print(b, "\"Category\":");
+            printjsonstr(b, k->cats[(i32)x]);
+        } else {
+            print(b, "\"x\":");
+            printjsonnum(b, x);
+        }
+        print(b, ",\"Value\":");
+        if (chartisnan(v)) {  // a line is broken there
+            print(b, "null");
+        } else {
+            printjsonnum(b, v);
+        }
+        if (c->legend) {
+            print(b, ",\"Series\":");
+            printjsonstr(b, r->name);
+        }
+        print(b, "}");
+    }
+    print(b, "]},\"mark\":{\"type\":");
+    print(b, r->bar ? Str("\"bar\"") : Str("\"line\""));
+    print(b, !r->bar && r->n<=XY_DOTMAX ? Str(",\"point\":true") : Str(""));
+    print(b, k->lies ? Str(",\"orient\":\"horizontal\"") : Str(""));
+    if (!color && c->nrgb) {
+        print(b, ",\"color\":");
+        xyprintrgb(b, c->rgb[0]);
+    }
+    print(b, "},\"encoding\":{");
+    if (color && !c->legend) {
+        print(b, "\"color\":{\"legend\":null,\"type\":\"nominal\",\"datum\":");
+        printjsonstr(b, r->name);
+        print(b, ",");
+        xycolorscale(b, c);
+        print(b, "}");
+    }
+    if (r->bar && c->nbars>1) {
+        print(b, color && !c->legend ? Str(",") : Str(""));
+        print(b, k->lies ? Str("\"yOffset\":{") : Str("\"xOffset\":{"));
+        print(b, "\"type\":\"nominal\",\"sort\":null,");
+        if (c->legend) {
+            print(b, "\"field\":\"Series\"");
+        } else {
+            print(b, "\"datum\":");
+            printjsonstr(b, r->name);
+        }
+        print(b, "}");
+    }
+    print(b, "}}");
+}
+
+// Gives all series a name, as the chart's code has to tell them apart, if
+// only by a number. Those that one of several lacks may be seen, in a legend.
+static void xynames(XyParse *k, b32 legend, Str title)
+{
+    PlotParse q    = k->p;
+    i32       none = 0;  // that have no name
+    q.names  = chartalloc<Str>(k->p.scratch, XY_SERMAX);
+    q.nnames = 0;
+    for (i32 i = 0; i < k->nseries; i++) {
+        none += !k->series[i].name.len;
+    }
+    for (i32 i = 0; q.names && i<k->nseries && !k->p.why->set; i++) {
+        XySeries *r = k->series + i;
+        u8        tmp[32];
+        Buf       t = chartstackbuf(tmp, countof(tmp));
+        if (!r->name.len && legend && none==1) {
+            r->name = title.len ? title : r->bar ? Str("Bars") : Str("Line");
+        } else if (!r->name.len) {
+            print(&t, legend ? Str("Series ") : Str(""));
+            print(&t, (i64)i + 1);
+            r->name = finish(&t);
+        }
+        r->name = plotname(&q, r->name);
+    }
+    if (!q.names) {
+        plotlarge(&k->p);
+    }
+}
+
+// An XY chart, whose lines follow in x after its first, which ended in rest,
+// and whose frontmatter is front; null with why set.
+static Diagram *xyparse(Arena *perm, Arena scratch, DgScan *x, Str rest, Str title, Str front,
+                        ChartWhy *why)
+{
+    XyParse    k = {};
+    PlotParse *p = &k.p;
+    p->perm    = perm;
+    p->scratch = &scratch;
+    p->x       = x;
+    p->why     = why;
+    p->line    = x->line;
+    p->title   = title.len ? plottext(p, title) : Str{};
+    p->names   = chartalloc<Str>(&scratch, DG_BOXMAX);
+    k.cats     = chartalloc<Str>(&scratch, DG_BOXMAX);
+    k.series   = chartalloc<XySeries>(&scratch, XY_SERMAX);
+    k.values   = chartalloc<f64>(&scratch, XY_VALMAX);
+    k.items    = chartalloc<Str>(&scratch, XY_VALMAX);
+    k.lines    = chartalloc<i32>(&scratch, XY_VALMAX);
+    k.text     = chartalloc<u8>(&scratch, x->s.len + 1);
+    if (!p->names || !k.cats || !k.series || !k.values || !k.items || !k.lines || !k.text) {
+        plotlarge(p);
+        return 0;
+    }
+    k.lies = equalfold(dgconfig(x, front, "chartOrientation"), "horizontal");
+    for (DgLine l = {rest, 1}; l.ok && !why->set; l = dgline(x)) {
+        p->line = x->line;
+        if (l.s.len) {
+            xyline(&k, l.s);
+        }
+    }
+
+    u32     rgb[XY_SERMAX] = {};
+    XyChart c  = {};
+    f64     lo = chartnan();
+    f64     hi = chartnan();
+    c.k    = &k;
+    c.rgb  = rgb;
+    c.nrgb = xycolors(dgconfig(x, front, "plotColorPalette"), rgb);
+    c.nrgb = c.nrgb && xyapart(rgb, c.nrgb, k.nseries) ? c.nrgb : 0;
+    for (i32 i = 0; i < k.nvalues; i++) {
+        f64 v = k.values[i];
+        lo = chartisnan(lo) || v<lo ? v : lo;
+        hi = chartisnan(hi) || v>hi ? v : hi;
+    }
+    if (chartisnan(lo)) {
+        whyset(why, "nothing to draw");
+    }
+    for (i32 i = 0; i < k.nseries; i++) {
+        c.nbars += k.series[i].bar;
+        c.legend |= k.series[i].name.len > 0;
+        c.places = grmax(c.places, k.series[i].n);
+    }
+
+    // A place for each category, those without a name last, or for each of
+    // the numbers that bars stand at
+    XyAxis *ax   = k.axes + 0;
+    XyAxis *ay   = k.axes + 1;
+    i32     cats = p->nnames;
+    f64     from = ax->range ? ax->from : 1;
+    f64     to   = ax->range ? ax->to   : c.places;
+    c.band   = cats || c.nbars || (c.places<2 && !ax->range);
+    c.rises  = c.band && k.lies && !cats;
+    c.places = grmax(c.places, p->nnames);
+    c.num    = xynumfmt(from, to, c.places-1);
+    for (i32 i = 0; i<k.nseries && ax->range; i++) {
+        c.fine = grmax(c.fine, xynumfmt(from, to, k.series[i].n-1).prec);
+    }
+    if (c.band && c.places>DG_BOXMAX) {
+        plotlarge(p);
+    }
+    for (i32 i = p->nnames; c.band && i<c.places && !why->set; i++) {
+        u8  tmp[64];
+        Buf t = chartstackbuf(tmp, countof(tmp));
+        if (!cats) {
+            chartfmtnum(&t, &c.num, i ? from + (to - from)*i/(c.places - 1) : from);
+        }
+        xycat(&k, finish(&t));
+    }
+    for (i32 i = 0; c.band && ax->range && i<k.nseries && !why->set; i++) {
+        XySeries *r = k.series + i;
+        if (r->n>1 && (c.places-1)%(r->n-1)) {
+            p->line = r->line;
+            plotfail(p, "can't tell which numbers its values are for");
+        }
+    }
+
+    // One name alone needs no legend if it can be the axis's title
+    if (k.nseries==1 && c.legend && (!ay->title.len || equalfold(ay->title, k.series[0].name))) {
+        ay->title = k.series[0].name;
+        c.legend  = 0;
+    }
+    Str xtitle = xytitle(&k, ax);
+    Str ytitle = xytitle(&k, ay);
+    xynames(&k, c.legend, ay->title);
+    DgName name = {};
+    nameput(&name, p->acctitle.len ? p->acctitle : p->title);
+    if (!name.len) {
+        nameput(&name, !c.nbars ? Str("Line chart") : c.nbars<k.nseries ? Str("Bar and line chart") :
+                       Str("Bar chart"));
+        nameput(&name, ytitle.len ? Str(" of ") : Str(""));
+        nameput(&name, ytitle);
+        nameput(&name, xtitle.len ? Str(" by ") : Str(""));
+        nameput(&name, xtitle);
+        if (!xtitle.len && !ytitle.len && cats) {
+            nameall(&name, ", ", " category: ", " categories: ", p->names, sizeof(*p->names), cats);
+        }
+    }
+    nameput(&name, p->accdescr.len ? Str(". ") : Str(""));
+    nameput(&name, p->accdescr);
+
+    iz need = 4000 + 6*(p->title.len + name.len + 2*xtitle.len + 2*ytitle.len);
+    iz most = 0;  // of a category's bytes
+    iz all  = 0;  // of the bytes of the series' names
+    for (i32 i = 0; i<p->nnames && c.band; i++) {
+        most  = k.cats[i].len>most ? k.cats[i].len : most;
+        need += 6*k.cats[i].len + 3;
+    }
+    for (i32 i = 0; i < k.nseries; i++) {
+        all  += 6*k.series[i].name.len + 20;
+        need += k.series[i].n*(6*(most + k.series[i].name.len) + 120);
+    }
+    need += all + k.nseries*(all + 400);
+    u8 *room = why->set ? 0 : chartalloc<u8>(&scratch, need);
+    if (!room) {
+        plotlarge(p);
+        return 0;
+    }
+    Buf b = chartstackbuf(room, need);
+    plothead(p, &b, &name);
+    print(&b, ",\"usermeta\":{\"hues\":true},\"width\":\"container\",\"height\":");
+    if (k.lies && c.band) {
+        print(&b, "{\"step\":");
+        print(&b, (i64)(c.nbars>1 ? 12*c.nbars + 8 : 24));
+        print(&b, "}");
+    } else {
+        print(&b, "280");
+    }
+    print(&b, ",\"encoding\":{");
+    xyputx(&b, &c, xtitle);
+    print(&b, ",");
+    xyputy(&b, &c, ytitle, lo, hi);
+    if (c.legend) {
+        print(&b, ",\"color\":{\"field\":\"Series\",\"type\":\"nominal\",\"title\":null,"
+                  "\"legend\":{\"labelLimit\":300},");
+        xycolorscale(&b, &c);
+        print(&b, "}");
+    }
+    print(&b, "},\"layer\":[");
+    b32 more = 0;
+    for (i32 bar = 1; bar >= 0; bar--) {  // lines are over bars
+        for (i32 i = 0; i < k.nseries; i++) {
+            if (k.series[i].bar == bar) {
+                print(&b, more ? Str(",") : Str(""));
+                xyputseries(&b, &c, i);
+                more = 1;
+            }
+        }
+    }
+    print(&b, "]}");
+    assert(b.len <= need);
+    return plotdone(p, &b, &name);
+}
+
+
 // Parsing any diagram
 
 // Why a diagram isn't drawn, by its first word, which names its kind.
@@ -7214,8 +8217,7 @@ static void dgotherkind(ChartWhy *why, Str word)
         "gitGraph", "journey", "timeline",
         "quadrantChart", "requirementDiagram", "requirement", "C4Context",
         "C4Container", "C4Component", "C4Dynamic", "C4Deployment",
-        "xychart", "xychart-beta", "block",
-        "block-beta", "packet", "packet-beta", "architecture",
+        "block", "block-beta", "packet", "packet-beta", "architecture",
         "architecture-beta", "kanban", "radar", "radar-beta", "treemap",
         "treemap-beta", "treeView-beta", "venn-beta", "ishikawa",
         "ishikawa-beta", "wardley-beta", "eventmodeling", "zenuml", "info",
@@ -7245,7 +8247,7 @@ static Diagram *diagramparse(Arena *perm, Arena scratch, Str src, Str *why)
     u8      *p    = 0;
     if (src.len <= DG_SRCMAX) {
         x.s.len = chartfixutf8(0, src);
-        p       = chartalloc<u8>(&scratch, x.s.len);
+        p       = chartalloc<u8>(&scratch, 2*x.s.len);
     }
     if (!p) {
         whyset(&w, "too large to draw");
@@ -7254,7 +8256,8 @@ static Diagram *diagramparse(Arena *perm, Arena scratch, Str src, Str *why)
         chartfixutf8(p, src);
         dgblanks(x.s);
         x.i = 3*startswith(x.s, "\xef\xbb\xbf");
-        Str    title = dgfrontmatter(&x);
+        Buf    room  = chartstackbuf(p+x.s.len, x.s.len);
+        Str    title = dgfrontmatter(&x, &room);
         Str    front = takehead(x.s, x.i);
         DgLine l     = dgline(&x);
         Str    word  = dgword(l.s);
@@ -7275,6 +8278,8 @@ static Diagram *diagramparse(Arena *perm, Arena scratch, Str src, Str *why)
             r = mindparse(perm, scratch, &x, rest, title, &w);
         } else if (equalfold(word, "sankey") || equalfold(word, "sankey-beta")) {
             r = sankeyparse(perm, scratch, &x, rest, title, front, &w);
+        } else if (equalfold(word, "xychart") || equalfold(word, "xychart-beta")) {
+            r = xyparse(perm, scratch, &x, rest, title, front, &w);
         } else if (kind) {
             r = flowparse(perm, scratch, &x, rest, title, kind, 0, &w);
         } else {
@@ -7363,45 +8368,6 @@ struct DgLines {
     f32  w, h;
 };
 
-// Whether only marks, few of them, are from s[i] to that end of its word.
-static b32 dgmarks(Str s, iz i, iz step)
-{
-    i32 n = 0;
-    for (; n<4 && i>=0 && i<s.len && s[i]>' ' && s[i]<0x80 && !alnum(s[i]); n++) {
-        i += step;
-    }
-    return n<4 && (i<0 || i>=s.len || s[i]==' ' || s[i]=='\n');
-}
-
-// How good a place s[at] is for the next line to begin: at a space, or by
-// a Chinese or Japanese character, where its punctuation lets it (2); in a
-// word, after a mark, a -> or a =>, before a & or ?, or before a capital in
-// a name such as sessionId (1); or no place for it (0), as between two of a
-// mark, before one that closes, after one that is of what follows (/:id),
-// or where marks would be on a line of their own.
-static i32 dgplace(Str s, iz at)
-{
-    u8 a = at>1 ? s[at-2] : ' ';
-    u8 b = s[at-1];
-    u8 c = s[at];
-    if (c == ' ') {
-        return 2;
-    } else if ((b | c) & 0x80) {
-        iz  i      = at;
-        i32 before = utf8prev(s, at, &i);
-        i = at;
-        i32 after  = utf8decode(s, &i);
-        if (cjkchar(before) || cjkchar(after)) {
-            return 2*cjkbreak(before, after);
-        }
-    }
-    b32 good = c=='&' || c=='?' || (c>='A' && c<='Z' && b>='a' && b<='z') || cpin("/,._=-(;:", b) ||
-               (b=='>' && cpin("-=", a));
-    return good && c!=b && !(b==':' && c=='/') && !cpin(")]}>,;!", c) &&
-           !(a!=b && cpin("/._=-(:", b) && cpin("/,._=-(;:", a)) &&
-           !dgmarks(s, at-1, -1) && !dgmarks(s, at, 1);
-}
-
 // The widest piece of s between places so good or better, of those no
 // wider than most.
 static f32 dgwidest(DgFont *f, i32 font, Str s, f32 most, i32 good)
@@ -7414,7 +8380,7 @@ static f32 dgwidest(DgFont *f, i32 font, Str s, f32 most, i32 good)
             continue;
         }
         w += dgadvance(f, font, s, &i);
-        if (i==s.len || s[i]=='\n' || dgplace(s, i)>=good) {
+        if (i==s.len || s[i]=='\n' || breakplace(s, i)>=good) {
             r = w<=most && w>r ? w : r;
             w = 0;
         }
@@ -7443,21 +8409,20 @@ static DgCut dgcutline(DgFont *f, i32 font, Str s, f32 max)
         r.w   = w;
     }
     DgCut well = {};
-    for (iz i = r.end; i>0 && r.end<s.len; utf8prev(s, i, &i)) {
-        i32 place = dgplace(s, i);
-        if (place==2 || (place && !well.end)) {
+    i32   good = 0;
+    for (iz i = r.end; i>0 && r.end<s.len && good<3; utf8prev(s, i, &i)) {
+        i32 place = breakplace(s, i);
+        if (place > good) {
+            good     = place;
             well.end = i;
             well.w   = dgwidth(f, font, takehead(s, i));
         }
-        if (place == 2) {
-            return well;
-        }
     }
     f32 rest = 0;
-    for (iz i = well.end; i<s.len && rest<=max && (i==well.end || !dgplace(s, i));) {
+    for (iz i = well.end; i<s.len && rest<=max && (i==well.end || breakplace(s, i)<good);) {
         rest += dgadvance(f, font, s, &i);
     }
-    return well.end && (well.w>=r.w/2 || rest<=max) ? well : r;
+    return good==3 || (good && (well.w>=r.w/2 || rest<=max)) ? well : r;
 }
 
 static Str dgnextline(Str s, DgCut k)  // what follows its first line
@@ -7481,7 +8446,10 @@ static i32 dgcount(DgFont *f, i32 font, Str s, f32 width)  // lines it takes
 static f32 dgeven(DgFont *f, i32 font, Str s, f32 width)
 {
     i32 n  = dgcount(f, font, s, width);
-    f32 lo = n>1 ? dgmax(dgwidest(f, font, s, width, 1), dgwidest(f, font, s, width, 2)) : width;
+    f32 lo = n>1 ? 0 : width;
+    for (i32 good = 1; good<=3 && n>1; good++) {
+        lo = dgmax(lo, dgwidest(f, font, s, width, good));
+    }
     while (width-lo > 2*f->u) {
         f32 mid = (lo + width)/2;
         if (dgcount(f, font, s, mid) > n) {
@@ -7499,7 +8467,7 @@ static DgLines dgwrap(Arena *a, DgFont *f, Str s, i32 font, f32 width, b32 even 
 {
     DgLines    r = {};
     Slice<Str> v = {};
-    width = width<f->word ? dgmax(width, dgwidest(f, font, s, f->word, 1)) : width;
+    width = width<f->word ? dgmax(width, dgwidest(f, font, s, f->word, 2)) : width;
     for (Cut c = cut(s, '\n'); s.len; c = cut(c.tail, '\n')) {
         Str t = c.head;
         f32 w = even ? dgeven(f, font, t, width) : width;

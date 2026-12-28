@@ -489,6 +489,14 @@ static ImVec2 chartclip(ImVec2 z, f32 fb)
     return v2(r.x<z.x ? r.x + 1/fb : r.x, r.y<z.y ? r.y + 1/fb : r.y);
 }
 
+// Clips to the box of a scene, and what reaches past its sides: the points
+// that are at them.
+static void chartpushclip(Gui *g, ImDrawList *dl, ImVec2 p0, ImVec2 p1)
+{
+    f32 o = 12*chartzoom(g);
+    dl->PushClipRect(v2(p0.x-o, p0.y-o), chartclip(v2(p1.x+o, p1.y+o), chartfb()), true);
+}
+
 // A filled rectangle snapped to device pixels, a pixel at least where
 // it has any size, its corners rounded by round.
 static void chartrect(ImDrawList *dl, f32 x0, f32 y0, f32 x1, f32 y1, f32 fb, u32 col, f32 round = 0)
@@ -932,7 +940,7 @@ static b32 charthover(Gui *g, Arena *a, ImDrawList *dl, ChartScene *s, ImVec2 p0
         return 0;
     }
     ChartHit *h = s->hits + hit;
-    dl->PushClipRect(p0, chartclip(v2(p0.x + s->w, p0.y + s->h), chartfb()), true);
+    chartpushclip(g, dl, p0, v2(p0.x + s->w, p0.y + s->h));
     chartoutline(g, dl, s, h, p0, alpha);
     dl->PopClipRect();
     if (h->tip.len) {
@@ -1259,7 +1267,7 @@ static void drawchart(Gui *g, Arena scratch, ImDrawList *dl, ImDrawListSplitter 
     ImVec2   p1  = v2(p0.x + sh.w, p0.y + sh.h);
     Palette *pal = g->pal;
     sp->SetCurrentChannel(dl, CH_TEXT);
-    dl->PushClipRect(p0, chartclip(p1, fb), true);
+    chartpushclip(g, dl, p0, p1);
     if (sh.kind == CHS_CHART) {
         drawscene(g, a, dl, sh.scene, p0, fb, alpha);
     } else {

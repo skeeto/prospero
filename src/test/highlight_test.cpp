@@ -550,6 +550,7 @@ static void test_highlight(Test *t)
         {"mermaid", "sequenceDiagram\ncreate participant left", "left", ""},       // a name
         {"mermaid", "sequenceDiagram\nclass ->> B: x", "class", ""},   // another kind's
         {"mermaid", "sequenceDiagram\nnote over over: x", "note", "k"},
+        {"mermaid", "xychart-beta horizontal\nline horizontal [1]", "horizontal", "k"},
         {"mermaid", "sequenceDiagram\naccTitle: note", "accTitle", "k"},
         {"mermaid", "sequenceDiagram\naccTitle: note", "note", ""},
         {"mermaid", "%% a\n---\ntitle: x\n---\nflowchart LR\nclass a b", "title", ""},

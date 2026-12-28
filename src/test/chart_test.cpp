@@ -457,6 +457,22 @@ static void test_chartformats(Test *t)
         {1e-7, 0, 0, "1e-7"},
         {42, 0, 0, "42"},
         {123456789012345678.0, 1e17, 2e17, "123P"},
+        {5e-7, 5e-7, 2e-6, "5e-7"},
+        {-1.5e-6, 5e-7, 2e-6, "-1.5e-6"},
+        {0, 5e-7, 2e-6, "0"},
+        {5.291772085e-11, 5e-20, 5.3e-11, "5.291772085e-11"},
+        {5.29177209e-11, 5e-20, 5.3e-11, "5.29177209e-11"},
+        {2.5e-25, 2.5e-25, 1e-24, "2.5e-25"},
+        {0.0000005, 0.0000005, 1, "0.0000005"},
+        {1.8e26, 2e25, 9e26, "180Y"},
+        {5e26, 5e26, 2e27, "5e+26"},
+        {-1.25e27, 2.5e26, 2e27, "-1.25e+27"},
+        {0, 5e26, 2e27, "0"},
+        {8e299, 2e299, 9e299, "8e+299"},
+        {1.989e30, 0, 1e30, "1.989e+30"},
+        {2.63e27, 0, 1e30, "2.63e+27"},  // with 16 figures 2.630000000000001
+        {1e6, 0, 1e30, "1e+6"},
+        {1000, 0, 1e30, "1,000"},
     };
     for (iz i = 0; i < countof(labels); i++) {
         Buf name(&a, 48);
@@ -1406,7 +1422,7 @@ static void test_chartscene(Test *t)
            "seg 38,39 188,39 w1 rule\n"
            "seg 38,27 188,27 w1 rule\n"
            "seg 38,18 188,18 w1 rule\n"
-           "path 17 38,78 53.4,66.8 68.8,56 84.2,45.8 99.6,36.8 115.1,29.1 130.5,23.2 145.9,19.3 161.3,18 164.6,18.9 168,21.4 171.3,25.2 174.6,30.2 178,36.1 181.3,42.7 184.7,49.8 188,57 w2 s0 clip\n"
+           "path 17 38,78 53.4,66.8 68.8,56 84.2,45.8 99.6,36.8 115.1,29.1 130.5,23.2 145.9,19.3 161.3,18 164.6,18.9 168,21.4 171.3,25.2 174.6,30.2 178,36.1 181.3,42.7 184.7,49.8 188,57 w2 s0\n"
            "seg 38,48 188,48 w1 s0 clip\n"
            "seg 38,48 188,48 w1 s0 clip\n"
            "seg 38,48 188,48 w1 s0 clip\n"
@@ -1654,14 +1670,14 @@ static void test_chartscene(Test *t)
            "seg 14,100 214,100 w1 rule\n"
            "seg 14,70 214,70 w1 rule\n"
            "seg 14,40 214,40 w1 rule\n"
-           "path 3 14,85 117.3,70 214,55 w2 s0 clip\n"
-           "circle 14,85 r3.1 s0 clip\n"
-           "circle 117.3,70 r3.1 s0 clip\n"
-           "circle 214,55 r3.1 s0 clip\n"
-           "path 3 14,62.5 117.3,70 214,77.5 w2 s1 clip\n"
-           "circle 14,62.5 r3.1 s1 clip\n"
-           "circle 117.3,70 r3.1 s1 clip\n"
-           "circle 214,77.5 r3.1 s1 clip\n"
+           "path 3 14,85 117.3,70 214,55 w2 s0\n"
+           "circle 14,85 r3.1 s0\n"
+           "circle 117.3,70 r3.1 s0\n"
+           "circle 214,55 r3.1 s0\n"
+           "path 3 14,62.5 117.3,70 214,77.5 w2 s1\n"
+           "circle 14,62.5 r3.1 s1\n"
+           "circle 117.3,70 r3.1 s1\n"
+           "circle 214,77.5 r3.1 s1\n"
            "seg 14,100 214,100 w1 dim\n"
            "seg 14,100 14,105 w1 dim\n"
            "text 14,107 \"2020\" small center top dim\n"
@@ -1704,9 +1720,9 @@ static void test_chartscene(Test *t)
            "seg 38,98 198,98 w1 rule\n"
            "seg 38,58 198,58 w1 rule\n"
            "seg 38,18 198,18 w1 rule\n"
-           "circle 78,74 r3.1 w2 s0@0.7 clip\n"
-           "circle 198,30 r3.1 w2 s0@0.7 clip\n"
-           "circle 138,82 r3.1 w2 s0@0.7 clip\n"
+           "circle 78,74 r3.1 w2 s0@0.7\n"
+           "circle 198,30 r3.1 w2 s0@0.7\n"
+           "circle 138,82 r3.1 w2 s0@0.7\n"
            "seg 38,98 198,98 w1 dim\n"
            "seg 38,98 38,103 w1 dim\n"
            "text 38,105 \"1\" small center top dim\n"
@@ -2016,7 +2032,7 @@ static void test_chartscene2(Test *t)
            "seg 14,44.7 134,44.7 w1 rule\n"
            "seg 14,31.3 134,31.3 w1 rule\n"
            "seg 14,18 134,18 w1 rule\n"
-           "path 3 14,44.7 54.9,44.7 134,24.7 w2 s0 clip\n"
+           "path 3 14,44.7 54.9,44.7 134,24.7 w2 s0\n"
            "seg 14,58 134,58 w1 dim\n"
            "seg 14,58 14,63 w1 dim\n"
            "text 14,65 \"Jan\" small center top dim\n"
@@ -2755,8 +2771,8 @@ static void test_charttimes(Test *t)
       "encoding": {"x": {"field": "m", "type": "ordinal", "sort": null}, "y": {"field": "rank", "type": "ordinal"},
                    "color": {"field": "team", "type": "nominal"}}})";
     expect(t, "line over categories", chartgrep(&a, chartscenestr(&a, ranks, 300), "path"),
-           "path 2 39,28 89,48 w2 s0 clip\n"
-           "path 2 39,48 89,28 w2 s1 clip\n");
+           "path 2 39,28 89,48 w2 s0\n"
+           "path 2 39,48 89,28 w2 s1\n");
     Str band = R"({"data": {"values": [{"m": 1, "lo": 40, "hi": 60}, {"m": 2, "lo": 42, "hi": 66}, {"m": 3, "lo": 45}]},
       "mark": "area", "width": 100, "height": 100,
       "encoding": {"x": {"field": "m", "type": "quantitative"}, "y": {"field": "lo", "type": "quantitative"},
@@ -3198,28 +3214,28 @@ static void test_chartmarkstyle(Test *t)
          "rect 2,10 38,40 #ff0000@0.4 clip\n"
          "rect 2,10 38,40 w1 #0000ff@0.2 clip\n"},
         {R"({"type": "point", "color": "red", "stroke": "blue"})",
-         "circle 20,10 r3.1 w2 #0000ff@0.7 clip\n"},
+         "circle 20,10 r3.1 w2 #0000ff@0.7\n"},
         {R"({"type": "point", "color": "red", "fill": "green"})",
-         "circle 20,10 r3.1 #008000@0.7 clip\n"
-         "circle 20,10 r3.1 w2 #ff0000@0.7 clip\n"},
+         "circle 20,10 r3.1 #008000@0.7\n"
+         "circle 20,10 r3.1 w2 #ff0000@0.7\n"},
         {R"({"type": "point", "fill": "green", "stroke": "blue", "strokeWidth": 3})",
-         "circle 20,10 r3.1 #008000@0.7 clip\n"
-         "circle 20,10 r3.1 w3 #0000ff@0.7 clip\n"},
+         "circle 20,10 r3.1 #008000@0.7\n"
+         "circle 20,10 r3.1 w3 #0000ff@0.7\n"},
         {R"({"type": "point", "fill": "white"})",
-         "circle 20,10 r3.1 #ffffff@0.7 clip\n"
-         "circle 20,10 r3.1 w2 s0@0.7 clip\n"},
+         "circle 20,10 r3.1 #ffffff@0.7\n"
+         "circle 20,10 r3.1 w2 s0@0.7\n"},
         {R"({"type": "point", "fill": "transparent"})",
-         "circle 20,10 r3.1 w2 s0@0.7 clip\n"},
+         "circle 20,10 r3.1 w2 s0@0.7\n"},
         {R"({"type": "point", "fill": "white", "fillOpacity": 0.5, "strokeOpacity": 0.2})",
-         "circle 20,10 r3.1 #ffffff@0.35 clip\n"
-         "circle 20,10 r3.1 w2 s0@0.14 clip\n"},
+         "circle 20,10 r3.1 #ffffff@0.35\n"
+         "circle 20,10 r3.1 w2 s0@0.14\n"},
         {R"({"type": "point", "fill": "green", "filled": false})",
-         "circle 20,10 r3.1 w2 s0@0.7 clip\n"},
+         "circle 20,10 r3.1 w2 s0@0.7\n"},
         {R"({"type": "circle", "color": "red", "stroke": "blue", "strokeWidth": 2})",
-         "circle 20,10 r3.1 #ff0000@0.7 clip\n"
-         "circle 20,10 r3.1 w2 #0000ff@0.7 clip\n"},
+         "circle 20,10 r3.1 #ff0000@0.7\n"
+         "circle 20,10 r3.1 w2 #0000ff@0.7\n"},
         {R"({"type": "square", "filled": false, "color": "red", "stroke": "blue"})",
-         "square 20,10 r2.7 w2 #0000ff@0.7 clip\n"},
+         "square 20,10 r2.7 w2 #0000ff@0.7\n"},
         {R"({"type": "tick", "color": "red", "stroke": "blue", "fill": "green"})",
          "seg 11,10 29,10 w1 #008000 clip\n"},
         {R"({"type": "tick", "fill": "red", "fillOpacity": 0.5, "strokeOpacity": 0.1})",
@@ -3409,10 +3425,10 @@ static void test_chartoutlines(Test *t)
                    "y": {"field": "v", "type": "quantitative", "axis": null},
                    "color": {"field": "k", "type": "nominal"}}})";
     expect(t, "outline hollow color", chartgrep(&a, chartscenestr(&a, hollow, 300), "circle"),
-           "circle 10,30 r3.1 #ff0000@0.7 clip\n"
-           "circle 10,30 r3.1 w2 s0@0.7 clip\n"
-           "circle 30,10 r3.1 #ff0000@0.7 clip\n"
-           "circle 30,10 r3.1 w2 s1@0.7 clip\n"
+           "circle 10,30 r3.1 #ff0000@0.7\n"
+           "circle 10,30 r3.1 w2 s0@0.7\n"
+           "circle 30,10 r3.1 #ff0000@0.7\n"
+           "circle 30,10 r3.1 w2 s1@0.7\n"
            "circle 61,24 r4 w2 s0\n"
            "circle 61,40 r4 w2 s1\n");
 
@@ -3449,6 +3465,303 @@ static void test_chartoutlines(Test *t)
         }
         expect(t, "outline frame", finish(&b), want[i]);
     }
+}
+
+// What XY charts need of charts (diagram.cpp): bars beside others and lying
+// ones, a legend with each series' own mark, dots that are whole at the
+// plot's sides, lines that end where a value is missing, labels in lines, and
+// axes of whole numbers or reversed ones.
+static void test_chartseries(Test *t)
+{
+    static struct { Str name, of; f32 width; Str spec, want; } const cases[] = {
+        {"yOffset", "rect", 200, R"({"data": {"values": [{"c": "x", "g": "a", "v": 3},
+            {"c": "x", "g": "b", "v": 1}, {"c": "y", "g": "a", "v": 2}, {"c": "y", "g": "b", "v": 4}]},
+          "mark": "bar", "height": 80, "encoding": {"y": {"field": "c"}, "yOffset": {"field": "g"},
+            "x": {"field": "v", "type": "quantitative"}, "color": {"field": "g", "legend": null}}})",
+         "rect 14,20 153.5,38 s0 clip\nrect 14,38 60.5,56 s1 clip\nrect 14,60 107,78 s0 clip\n"
+         "rect 14,78 200,96 s1 clip\n"},
+        {"yOffset in what is said", "hit", 200, R"({"data": {"values": [{"c": "x", "g": "a", "v": 3},
+            {"c": "x", "g": "b", "v": 1}]}, "mark": "bar", "height": 80, "encoding": {
+            "y": {"field": "c"}, "yOffset": {"field": "g"}, "x": {"field": "v", "type": "quantitative"}}})",
+         "hit box 14,22 153.5,58 item 3 \"c: x | v: 3 | g: a\"\n"
+         "hit box 14,58 60.5,94 item 4 \"c: x | v: 1 | g: b\"\n"},
+        {"stacks beside others along y", "rect", 200, R"({"data": {"values": [{"c": "x", "g": "a", "s": 1, "v": 3},
+            {"c": "x", "g": "a", "s": 2, "v": 1}, {"c": "x", "g": "b", "s": 1, "v": 2}]},
+          "mark": "bar", "height": 80, "encoding": {"y": {"field": "c"}, "yOffset": {"field": "g"},
+            "x": {"field": "v", "type": "quantitative"}, "color": {"field": "s", "type": "nominal", "legend": null}}})",
+         "rect 14,22 153.5,58 s0 clip\nrect 153.5,22 200,58 s1 clip\nrect 14,58 107,94 s0 clip\n"},
+        {"yOffset where y has no bands", "square", 200, R"({"data": {"values": [{"c": 1, "g": "a", "v": 3},
+            {"c": 2, "g": "b", "v": 1}]}, "mark": "square", "height": 80, "encoding": {
+            "y": {"field": "c", "type": "quantitative"}, "yOffset": {"field": "g"},
+            "x": {"field": "v", "type": "quantitative"}}})",
+         "square 153.5,58 r2.7 s0@0.7\nsquare 60.5,18 r2.7 s0@0.7\n"},
+        {"bars that stand", "rect", 200, R"({"data": {"values": [{"a": 1, "b": 3}, {"a": 2, "b": 1}]}, "mark": "bar",
+          "height": 80, "encoding": {"x": {"field": "a", "type": "quantitative"}, "y": {"field": "b", "type": "quantitative"}}})",
+         "rect 97,38 117,98 s0 clip\nrect 190,78 200,98 s0 clip\n"},
+        {"bars that lie", "rect", 200, R"({"data": {"values": [{"a": 1, "b": 3}, {"a": 2, "b": 1}]},
+          "mark": {"type": "bar", "orient": "horizontal"}, "height": 80, "encoding": {
+            "x": {"field": "a", "type": "quantitative"}, "y": {"field": "b", "type": "quantitative"}}})",
+         "rect 14,28 107,48 s0 clip\nrect 14,68 200,88 s0 clip\n"},
+        {"a legend of bars and a line", "", 300, R"({"data": {"values": [{"c": "x", "s": "A", "v": 3},
+            {"c": "x", "s": "B", "v": 1}, {"c": "x", "s": "C", "v": 2}]}, "height": 80, "encoding": {
+            "x": {"field": "c", "axis": null}, "y": {"field": "v", "type": "quantitative", "axis": null},
+            "color": {"field": "s"}}, "layer": [
+            {"transform": [{"filter": {"field": "s", "oneOf": ["C", "A"]}}], "mark": "bar"},
+            {"transform": [{"filter": {"field": "s", "equal": "B"}}], "mark": {"type": "line", "point": true}}]})",
+         "chart 300x80 plot 0,0 264,80\nname \"Bar chart by s\"\nrect 13.2,40 250.8,80 s0 clip\n"
+         "rect 13.2,13.3 250.8,40 s2 clip\ncircle 132,66.7 r3.1 s1\n"
+         "text 280,0 \"s\" text left top text\nrect 280,19 290,29 s0\n"
+         "text 294,24 \"A\" small left middle dim\nseg 280,40 290,40 w2 s1\n"
+         "text 294,40 \"B\" small left middle dim\nrect 280,51 290,61 s2\n"
+         "text 294,56 \"C\" small left middle dim\n"
+         "hit box 13.2,40 250.8,80 item 0 \"c: x | v: 3 | s: A\"\n"
+         "hit box 13.2,13.3 250.8,40 item 1 \"c: x | v: 2 | s: C\"\n"
+         "hit point 132,66.7 item 2 \"c: x | v: 1 | s: B\"\n"},
+        {"a legend of lines under points", "seg", 300, R"({"data": {"values": [{"c": "x", "s": "A", "v": 3},
+            {"c": "y", "s": "A", "v": 1}, {"c": "x", "s": "B", "v": 2}]}, "height": 80, "encoding": {
+            "x": {"field": "c", "axis": null}, "y": {"field": "v", "type": "quantitative", "axis": null},
+            "color": {"field": "s"}}, "layer": [{"mark": "line"}, {"mark": "point"}]})",
+         "seg 280,24 290,24 w2 s0\nseg 280,40 290,40 w2 s1\n"},
+        {"what is at the plot's sides, and past them", "", 200, R"({"data": {"values": [{"a": 0, "b": 0, "s": 1},
+            {"a": 10, "b": 10, "s": 1}, {"a": 5, "b": 5, "s": 2}, {"a": 11, "b": 5, "s": 2}]},
+          "mark": {"type": "line", "point": true}, "height": 80, "encoding": {
+            "x": {"field": "a", "type": "quantitative", "axis": null, "scale": {"domain": [0, 10]}},
+            "y": {"field": "b", "type": "quantitative", "axis": null}, "color": {"field": "s", "type": "nominal", "legend": null}}})",
+         "chart 200x80 plot 0,0 200,80\nname \"Line chart by s\"\npath 2 0,80 200,0 w2 s0\n"
+         "circle 0,80 r3.1 s0\ncircle 200,0 r3.1 s0\npath 2 100,40 220,40 w2 s1 clip\n"
+         "circle 100,40 r3.1 s1\ncircle 220,40 r3.1 s1 clip\n"
+         "hit point 0,80 item 1 \"a: 0 | b: 0 | s: 1\"\n"
+         "hit point 200,0 item 2 \"a: 10 | b: 10 | s: 1\"\n"
+         "hit point 100,40 item 4 \"a: 5 | b: 5 | s: 2\"\n"
+         "hit point 220,40 item 5 \"a: 11 | b: 5 | s: 2\"\n"},
+        {"a line where values are missing", "", 200, R"({"data": {"values": [{"a": 0, "b": 0}, {"a": 1, "b": 4},
+            {"a": 2, "b": null}, {"a": 3, "b": 4}, {"a": 4, "b": null}, {"a": 6, "b": 0}, {"a": 5, "b": 2}, {"a": 7}]},
+          "mark": "line", "height": 80, "encoding": {"x": {"field": "a", "type": "quantitative", "axis": null},
+            "y": {"field": "b", "type": "quantitative", "axis": null}}})",
+         "chart 200x80 plot 0,0 200,80\nname \"Line chart\"\npath 2 0,80 20,0 w2 s0\n"
+         "path 2 100,40 120,80 w2 s0\ncircle 60,0 r3.1 s0\n"
+         "hit point 0,80 item -1 \"a: 0 | b: 0\"\nhit point 20,0 item -1 \"a: 1 | b: 4\"\n"
+         "hit point 60,0 item 2 \"a: 3 | b: 4\"\nhit point 100,40 item -1 \"a: 5 | b: 2\"\n"
+         "hit point 120,80 item -1 \"a: 6 | b: 0\"\n"},
+        {"a line that goes on over them", "path", 200, R"({"data": {"values": [{"a": 0, "b": 0}, {"a": 1, "b": 4},
+            {"a": 2, "b": null}, {"a": 4, "b": 2}]}, "mark": {"type": "line", "invalid": "filter"}, "height": 80,
+          "encoding": {"x": {"field": "a", "type": "quantitative", "axis": null}, "y": {"field": "b", "type": "quantitative", "axis": null}}})",
+         "path 3 0,80 50,0 200,40 w2 s0\n"},
+        {"areas where values are missing", "", 200, R"({"data": {"values": [{"a": 0, "b": 1}, {"a": 1, "b": 4},
+            {"a": 2, "b": null}, {"a": 3, "b": 4}, {"a": 4, "b": null}, {"a": 5, "b": 4}, {"a": 6, "b": 2}]},
+          "mark": "area", "height": 80, "encoding": {"x": {"field": "a", "type": "quantitative", "axis": null},
+            "y": {"field": "b", "type": "quantitative", "axis": null}}})",
+         "chart 200x80 plot 0,0 200,80\nname \"Area chart\"\n"
+         "fill 4 0,60 33.3,0 33.3,80 0,80 s0 clip\n"
+         "fill 4 166.7,0 200,40 200,80 166.7,80 s0 clip\ncircle 100,0 r3.1 s0\n"
+         "hit point 0,60 item -1 \"a: 0 | b: 1\"\nhit point 33.3,0 item -1 \"a: 1 | b: 4\"\n"
+         "hit point 100,0 item 2 \"a: 3 | b: 4\"\nhit point 166.7,0 item -1 \"a: 5 | b: 4\"\n"
+         "hit point 200,40 item -1 \"a: 6 | b: 2\"\n"},
+        {"one value of a line", "", 200, R"({"data": {"values": [{"a": "x", "b": 1}]}, "mark": "line", "height": 80,
+          "encoding": {"x": {"field": "a", "axis": null}, "y": {"field": "b", "type": "quantitative", "axis": null}}})",
+         "chart 200x80 plot 0,0 200,80\nname \"Line chart\"\ncircle 100,0 r3.1 s0\n"
+         "hit point 100,0 item 0 \"a: x | b: 1\"\n"},
+        {"labels in lines", "text", 240, R"({"data": {"values": [{"c": "Week 1", "v": 1},
+            {"c": "the second week of it all, and more", "v": 2}, {"c": "  Donaudampfschifffahrt  Company ", "v": 2}, {"c": "", "v": 1}]},
+          "mark": "bar", "height": 80, "encoding": {"x": {"field": "c", "sort": null, "title": "When"},
+            "y": {"field": "v", "type": "quantitative", "axis": null}}})",
+         "text 30,87 \"Week 1\" small center top dim\ntext 90,87 \"the\" small center top dim\n"
+         "text 90,99 \"second\" small center top dim\n"
+         "text 90,111 \"week of…\" small center top dim\n"
+         "text 150,87 \"Donaudam…\" small center top dim\n"
+         "text 150,99 \"Company\" small center top dim\ntext 210,87 \"\" small center top dim\n"
+         "text 120,127 \"When\" text center top text\n"},
+        {"labels that break in words", "text", 240, R"({"data": {"values": [{"c": "payment-gateway"}, {"c": "/api/v1/products"},
+            {"c": "data_management_service_of_all"}, {"c": "人力资源管理部门（产品研发）"}]}, "mark": "bar", "height": 80, "encoding": {
+            "x": {"field": "c", "sort": null, "title": null}, "y": {"value": 0}}})",
+         "text 30,87 \"payment-\" small center top dim\n"
+         "text 30,99 \"gateway\" small center top dim\n"
+         "text 90,87 \"/api/v1/\" small center top dim\n"
+         "text 90,99 \"products\" small center top dim\n"
+         "text 150,87 \"data_\" small center top dim\n"
+         "text 150,99 \"manageme…\" small center top dim\n"
+         "text 150,111 \"service_…\" small center top dim\n"
+         "text 210,87 \"人力资源管理部门\" small center top dim\n"
+         "text 210,99 \"（产品研发）\" small center top dim\n"},
+        {"labels that break at blanks first", "text", 120, R"({"data": {"values": [{"c": "a max-rate"}, {"c": "a-b max"}]},
+          "mark": "bar", "height": 80, "encoding": {"x": {"field": "c", "sort": null, "title": null}, "y": {"value": 0}}})",
+         "text 30,87 \"a\" small center top dim\ntext 30,99 \"max-rate\" small center top dim\n"
+         "text 90,87 \"a-b max\" small center top dim\n"},
+        {"labels left out, the others in more lines", "text", 242, R"({"data": {"values": [{"c": "category 10"},
+            {"c": "category 11"}, {"c": "category 12"}, {"c": "category 13"}, {"c": "category 14"}, {"c": "category 15"},
+            {"c": "category 16"}, {"c": "category 17"}, {"c": "category 18"}, {"c": "category 19"}, {"c": "category 20, the last"}]},
+          "mark": "bar", "height": 80, "encoding": {"x": {"field": "c", "sort": null, "title": null}, "y": {"value": 0}}})",
+         "text 11,87 \"ca\u2026\" small center top dim\n"
+         "text 77,87 \"category\" small center top dim\ntext 77,99 \"13\" small center top dim\n"
+         "text 143,87 \"category\" small center top dim\ntext 143,99 \"16\" small center top dim\n"
+         "text 209,87 \"category\" small center top dim\ntext 209,99 \"19\" small center top dim\n"},
+        {"numbers whole on each line", "text", 240, R"({"data": {"values": [{"c": "$25,000–$49,999"}, {"c": "$50,000-$74,999"},
+            {"c": "1.5e-7"},
+            {"c": "12:30-13:45"}]},
+          "mark": "bar", "height": 80, "encoding": {"x": {"field": "c", "sort": null, "title": null}, "y": {"value": 0}}})",
+         "text 30,87 \"$25,000–\" small center top dim\ntext 30,99 \"$49,999\" small center top "
+         "dim\ntext 90,87 \"$50,000-\" small center top dim\ntext 90,99 \"$74,999\" small center top "
+         "dim\ntext 150,87 \"1.5e-7\" small center top dim\ntext 210,87 \"12:30-\" small center top "
+         "dim\ntext 210,99 \"13:45\" small center top dim\n"},
+        {"numbers left out for others", "text", 240, R"({"data": {"values": [{"c": "Average"}, {"c": "2016"}, {"c": "2017"}, {"c": "2018"},
+            {"c": "2019"}, {"c": "2020"}, {"c": "2021"}, {"c": "2022"}, {"c": "2023"},
+            {"c": "2024"}]},
+          "mark": "bar", "height": 80, "encoding": {"x": {"field": "c", "sort": null, "title": null}, "y": {"value": 0}}})",
+         "text 12,87 \"Ave…\" small center top dim\ntext 60,87 \"2017\" small center top dim\n"
+         "text 108,87 \"2019\" small center top dim\ntext 156,87 \"2021\" small center top dim\n"
+         "text 204,87 \"2023\" small center top dim\n"},
+        {"numbers with units", "text", 240, R"({"data": {"values": [{"c": "100ms"}, {"c": "1000 ms"}, {"c": "10000ms"},
+            {"c": "110000ms"}, {"c": "120000ms"}, {"c": "90000ms"}]},
+          "mark": "bar", "height": 80, "encoding": {"x": {"field": "c", "sort": null, "title": null}, "y": {"value": 0}}})",
+         "text 20,87 \"100ms\" small center top dim\ntext 100,87 \"10000ms\" small center top dim\n"
+         "text 180,87 \"120000ms\" small center top dim\n"},
+        {"numbers that would break at their marks", "text", 200, R"({"data": {"values": [{"c": "£100,000"}, {"c": "€200.000"},
+            {"c": "₹12,34,567"}, {"c": "12:30:45"}]},
+          "mark": "bar", "height": 80, "encoding": {"x": {"field": "c", "sort": null, "title": null}, "y": {"value": 0}}})",
+         "text 25,87 \"£100,000\" small center top dim\ntext 125,87 \"₹12,34,567\" small center top "
+         "dim\n"},
+        {"no part of a number", "text", 120, R"({"data": {"values": [{"c": "Count 1234567 of them"},
+            {"c": "version-1234567890"}]},
+          "mark": "bar", "height": 80, "encoding": {"x": {"field": "c", "sort": null, "title": null}, "y": {"value": 0}}})",
+         "text 30,87 \"Count\" small center top dim\ntext 30,99 \"1234567\" small center top dim\n"
+         "text 30,111 \"of them\" small center top dim\ntext 90,87 \"version-\" small center top "
+         "dim\ntext 90,99 \"…\" small center top dim\n"},
+        {"a number in parts, as it has a word", "text", 120, R"({"data": {"values": [{"c": "10,000,000 rows"},
+            {"c": "n=1,234,567"}]},
+          "mark": "bar", "height": 80, "encoding": {"x": {"field": "c", "sort": null, "title": null}, "y": {"value": 0}}})",
+         "text 30,87 \"10,000,\" small center top dim\ntext 30,99 \"000 rows\" small center top dim\n"
+         "text 90,87 \"n=\" small center top dim\ntext 90,99 \"1,234,567\" small center top dim\n"},
+        {"labels left out that would need more lines", "chart", 60, R"({"data": {"values": [{"c": "a0"},
+            {"c": "more words 1"}, {"c": "a2"}]}, "mark": "bar", "height": 80, "encoding": {
+            "x": {"field": "c", "sort": null, "title": null}, "y": {"value": 0}}})",
+         "chart 60x99 plot 0,0 60,80\n"},
+        {"numbers wider than their chart", "text", 300, R"({"data": {"values": [{"v": 1000000}, {"v": 1000002}]},
+          "mark": "point", "width": 40, "height": 20, "encoding": {"x": {"field": "v", "type": "quantitative",
+            "scale": {"zero": false}, "title": null}}})",
+         ""},
+        {"numbers without room at the side", "text", 90, R"({"data": {"values": [{"v": 0}, {"v": 1}]},
+          "mark": "point", "height": 40, "encoding": {"y": {"field": "v", "type": "quantitative", "title": null,
+            "axis": {"format": ".9f"}}}})",
+         ""},
+        {"no height for labels left out", "text", 140, R"({"data": {"values": [{"c": "a"}, {"c": "three words long 1"},
+            {"c": "b"}, {"c": "three words long 2"}, {"c": "c"}, {"c": "three words long 3"}, {"c": "d"},
+            {"c": "three words long 4"}, {"c": "e"}, {"c": "three words long 5"}, {"c": "f"}, {"c": "three words long 6"}]},
+          "mark": "bar", "height": 80, "encoding": {"x": {"field": "c", "sort": null, "title": "Day"}, "y": {"value": 0}}})",
+         "text 5.8,87 \"a\" small center top dim\ntext 75.8,87 \"d\" small center top dim\n"
+         "text 70,103 \"Day\" text center top text\n"},
+        {"nothing of a label to show", "text", 120, R"({"data": {"values": [{"c": "a"}, {"c": "1234567890abcd 1234567890abcd"}]},
+          "mark": "bar", "height": 80, "encoding": {"x": {"field": "c", "sort": null, "title": "Day"}, "y": {"value": 0}}})",
+         "text 30,87 \"a\" small center top dim\ntext 60,103 \"Day\" text center top text\n"},
+        {"numbers at rows", "text", 140, R"({"data": {"values": [{"c": "12345678901234567"}, {"c": "123,456"},
+            {"c": "a word or two more"}, {"c": "row 1234567890"}, {"c": "a 1234ms or more"}]}, "mark": "bar", "height": 80, "encoding": {
+            "y": {"field": "c", "sort": null, "title": null}, "x": {"value": 0}}})",
+         "text 42,30 \"123,456\" small right middle dim\ntext 42,46 \"a word…\" small right middle "
+         "dim\ntext 42,62 \"row…\" small right middle dim\ntext 42,78 \"a…\" small right middle "
+         "dim\n"},
+        {"figures at both ends", "text", 260, R"({"data": {"values": [{"a": 1234567890.25, "b": 1}, {"a": 1234567890.5, "b": 2}]},
+          "mark": "point", "height": 80, "encoding": {"y": {"field": "b", "type": "quantitative", "axis": null}, "x": {"field": "a",
+            "type": "quantitative", "scale": {"zero": false, "nice": false}, "axis": {"format": ",.2f", "tickCount": 2, "title": null}}}})",
+         "text 52,87 \"1,234,567,890.30\" small center top dim\ntext 260,87 \"1,234,567,890.50\" "
+         "small right top dim\n"},
+        {"figures where one has room", "text", 122, R"({"data": {"values": [{"a": 1234567890.25, "b": 1}, {"a": 1234567890.5, "b": 2}]},
+          "mark": "point", "height": 80, "encoding": {"y": {"field": "b", "type": "quantitative", "axis": null}, "x": {"field": "a",
+            "type": "quantitative", "scale": {"zero": false, "nice": false}, "axis": {"format": ",.2f", "tickCount": 2, "title": null}}}})",
+         "text 24.4,87 \"1,234,567,890.30\" small left top dim\n"},
+        {"figures where none has", "text", 110, R"({"data": {"values": [{"a": 1234567890.25, "b": 1}, {"a": 1234567890.5, "b": 2}]},
+          "mark": "point", "height": 80, "encoding": {"y": {"field": "b", "type": "quantitative", "axis": null}, "x": {"field": "a",
+            "type": "quantitative", "scale": {"zero": false, "nice": false}, "axis": {"format": ",.2f", "tickCount": 2, "title": null}}}})",
+         ""},
+        {"labels that need no more lines", "text", 240, R"({"data": {"values": [{"c": "Week 1", "v": 1},
+            {"c": "Week 2", "v": 2}]}, "mark": "bar", "height": 80, "encoding": {"x": {"field": "c", "title": "When"},
+            "y": {"field": "v", "type": "quantitative", "axis": null}}})",
+         "text 60,87 \"Week 1\" small center top dim\n"
+         "text 180,87 \"Week 2\" small center top dim\n"
+         "text 120,103 \"When\" text center top text\n"},
+        {"a label with no room at the end", "text", 90, R"({"data": {"values": [{"c": "Monday 1"}, {"c": "Monday 2"},
+            {"c": "Monday 3"}, {"c": "Monday 4"}, {"c": "Monday 5"}, {"c": "Monday 6"}, {"c": "Monday 7"},
+            {"c": "Monday 8"}, {"c": "Monday 9"}]}, "mark": "bar", "height": 80, "encoding": {
+            "x": {"field": "c", "title": null}, "y": {"value": 0}}})",
+         "text 65,87 \"Monday 7\" small center top dim\n"},
+        {"a legend that goes lower than its plot", "text", 240, R"({"data": {"values": [{"b": 0, "s": "A"}, {"b": 9e4, "s": "B"},
+            {"b": 0, "s": "C"}, {"b": 0, "s": "D"}]}, "mark": "point", "height": 40, "encoding": {
+            "x": {"field": "b", "type": "quantitative", "title": "Some title that is rather long"},
+            "y": {"field": "b", "type": "quantitative", "title": null}, "color": {"field": "s", "title": null}}})",
+         "text 50,53 \"0\" small center top dim\ntext 127,53 \"50,000\" small center top dim\n"
+         "text 204,53 \"100,000\" small right top dim\n"
+         "text 127,69 \"Some title that is rather l…\" text center top text\n"
+         "text 42,46 \"0\" small right middle dim\ntext 42,26 \"50,000\" small right middle dim\n"
+         "text 42,6 \"100,000\" small right middle dim\ntext 234,12 \"A\" small left middle dim\n"
+         "text 234,28 \"B\" small left middle dim\ntext 234,44 \"C\" small left middle dim\n"
+         "text 234,60 \"D\" small left middle dim\n"},
+        {"an axis of whole numbers", "text", 240, R"({"data": {"values": [{"a": 1, "b": 1}, {"a": 2, "b": 2}]},
+          "mark": "point", "height": 200, "encoding": {
+            "x": {"field": "a", "type": "quantitative", "scale": {"zero": false}, "axis": {"tickMinStep": 1}, "title": null},
+            "y": {"field": "b", "type": "quantitative", "axis": {"tickMinStep": 1}, "title": null}}})",
+         "text 14,213 \"1\" small center top dim\ntext 240,213 \"2\" small right top dim\n"
+         "text 6,206 \"0\" small right middle dim\ntext 6,106 \"1\" small right middle dim\n"
+         "text 6,6 \"2\" small right middle dim\n"},
+        {"an axis with none there", "text", 240, R"({"data": {"values": [{"a": 1.25, "b": 1}, {"a": 1.75, "b": 2}]},
+          "mark": "point", "height": 80, "encoding": {
+            "x": {"field": "a", "type": "quantitative", "scale": {"zero": false, "nice": false}, "axis": {"tickMinStep": 1}, "title": null},
+            "y": {"field": "b", "type": "quantitative", "axis": null}}})", ""},
+        {"steps far longer than the axis", "seg", 240, R"({"data": {"values": [{"a": 2015, "b": 1}, {"a": 2017, "b": 2}]},
+          "mark": "point", "height": 80, "encoding": {
+            "x": {"field": "a", "type": "quantitative", "scale": {"zero": false, "nice": false}, "axis": {"tickMinStep": 1e14}, "title": null},
+            "y": {"field": "b", "type": "quantitative", "axis": null}}})",
+         "seg 0,80 240,80 w1 dim\n"},
+        {"a reversed axis", "text", 240, R"({"data": {"values": [{"a": 1000, "b": 1}, {"a": 5000, "b": 2}]},
+          "mark": "point", "height": 80, "encoding": {
+            "x": {"field": "a", "type": "quantitative", "scale": {"zero": false, "reverse": true}, "title": null},
+            "y": {"field": "b", "type": "quantitative", "axis": null}}})",
+         "text 240,87 \"1,000\" small right top dim\ntext 180,87 \"2,000\" small center top dim\n"
+         "text 120,87 \"3,000\" small center top dim\ntext 60,87 \"4,000\" small center top dim\n"
+         "text 0,87 \"5,000\" small left top dim\n"},
+        {"a reversed axis with less room", "text", 90, R"({"data": {"values": [{"a": 1000, "b": 1}, {"a": 5000, "b": 2}]},
+          "mark": "point", "height": 80, "encoding": {
+            "x": {"field": "a", "type": "quantitative", "scale": {"zero": false, "reverse": true}, "title": null},
+            "y": {"field": "b", "type": "quantitative", "axis": null}}})",
+         "text 90,87 \"0\" small right top dim\ntext 30,87 \"4,000\" small center top dim\n"},
+        {"colors", "rect", 100, R"({"data": {"values": [{"b": 1}]}, "height": 80,
+          "mark": {"type": "bar", "color": "red"}, "encoding": {"y": {"field": "b", "type": "quantitative", "axis": null}}})",
+         "rect 5,0 95,80 #ff0000 clip\n"},
+        {"colors that are hues", "rect", 100, R"({"usermeta": {"hues": true}, "data": {"values": [{"b": 1}]}, "height": 80,
+          "mark": {"type": "bar", "color": "red"}, "encoding": {"y": {"field": "b", "type": "quantitative", "axis": null}}})",
+         "rect 5,0 95,80 hue#ff0000 clip\n"},
+        {"a reversed y axis", "text", 240, R"({"data": {"values": [{"a": 1, "b": 0}, {"a": 2, "b": 10}]},
+          "mark": "point", "height": 80, "encoding": {"x": {"field": "a", "type": "quantitative", "axis": null},
+            "y": {"field": "b", "type": "quantitative", "scale": {"reverse": true}, "title": null}}})",
+         "text 12,6 \"0\" small right middle dim\ntext 12,46 \"5\" small right middle dim\n"
+         "text 12,86 \"10\" small right middle dim\n"},
+        {"seven rows", "text", 240, R"({"data": {"values": [{"c": "a", "v": 1}, {"c": "b", "v": 1}, {"c": "c", "v": 1},
+            {"c": "d", "v": 1}, {"c": "e", "v": 1}, {"c": "f", "v": 1}, {"c": "g", "v": 1}]},
+          "mark": "bar", "height": 140, "encoding": {"y": {"field": "c", "title": null},
+            "x": {"field": "v", "type": "quantitative", "axis": null}}})",
+         "text 6,16 \"a\" small right middle dim\ntext 6,36 \"b\" small right middle dim\n"
+         "text 6,56 \"c\" small right middle dim\ntext 6,76 \"d\" small right middle dim\n"
+         "text 6,96 \"e\" small right middle dim\ntext 6,116 \"f\" small right middle dim\n"
+         "text 6,136 \"g\" small right middle dim\n"},
+        {"seven columns", "text", 240, R"({"data": {"values": [{"c": "a", "v": 1}, {"c": "b", "v": 1}, {"c": "c", "v": 1},
+            {"c": "d", "v": 1}, {"c": "e", "v": 1}, {"c": "f", "v": 1}, {"c": "g", "v": 1}]},
+          "mark": "bar", "height": 80, "encoding": {"x": {"field": "c", "title": null},
+            "y": {"field": "v", "type": "quantitative", "axis": null}}})",
+         "text 17.1,87 \"a\" small center top dim\ntext 51.4,87 \"b\" small center top dim\n"
+         "text 85.7,87 \"c\" small center top dim\ntext 120,87 \"d\" small center top dim\n"
+         "text 154.3,87 \"e\" small center top dim\ntext 188.6,87 \"f\" small center top dim\n"
+         "text 222.9,87 \"g\" small center top dim\n"},
+    };
+    for (iz i = 0; i < countof(cases); i++) {
+        Arena a = t->perm;
+        Str   s = chartscenestr(&a, cases[i].spec, cases[i].width);
+        expect(t, concat(&a, "series: ", cases[i].name), chartgrep(&a, s, cases[i].of), cases[i].want);
+    }
+
+    // A chart is as much higher as its labels need, and its title goes down
+    Arena      a    = t->perm;
+    Str        spec = R"({"data": {"values": [{"c": "one two three", "v": 1}, {"c": "b", "v": 2}]},
+      "mark": "bar", "encoding": {"x": {"field": "c", "title": "When"}, "y": {"field": "v", "type": "quantitative", "axis": null}}})";
+    ChartScene wide = chartscened(&a, spec, 300);
+    ChartScene thin = chartscened(&a, spec, 80);
+    expect(t, "series: higher by its labels", istr(&a, (i32)(thin.h - wide.h)), "24");
 }
 
 // An expression evaluated with no data, as JavaScript would print it,

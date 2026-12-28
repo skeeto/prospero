@@ -511,7 +511,7 @@ the chart drawn again if it changed, so a CSV the agent rewrites shows
 anew.
 
 A code block marked `mermaid` shows as the diagram it describes, drawn
-here in the theme's colors. That means nine kinds:
+here in the theme's colors. That means ten kinds:
 
 - Flowcharts (`flowchart` or `graph`): boxes of every shape in brackets
   and the usual ones by name, subgraphs, each running its own way if it
@@ -535,6 +535,11 @@ here in the theme's colors. That means nine kinds:
   and days off (`excludes`) are shaded and make a task longer.
 - Pies (`pie`): each slice's share beside it and, with `showData`, its
   value in the legend.
+- XY charts (`xychart-beta` or `xychart`): bars and lines over
+  categories or numbers, upright or, with `horizontal`, on their side.
+  Bars of several series stand side by side, and a series' name is in the
+  legend. Values may have a unit, such as `$1200` or `45%`, the same for
+  all of an axis, and `null` leaves a gap.
 - Mindmaps (`mindmap`): topics from left to right, each branch in a color
   of its own.
 - Sankey diagrams (`sankey-beta` or `sankey`): what flows from one node
@@ -550,13 +555,13 @@ Diagram window shows it as its source has it and at full size, or, with
 Fit, no larger than the window has room for, which a Sankey diagram
 fills; Esc closes it. Point at a ribbon of a Sankey diagram for its
 amount and its share of both its nodes, or at a node for what goes in
-and out of it. A pie or a Gantt chart is a chart: it takes the width
-there is, in the window too, and says what a slice or a task is when you
-point at it. A color that the source gives a box, or a Sankey diagram's
-nodes or flows, keeps its hue, made to suit the theme; the colors of
-text and of links (`linkStyle`), fonts, themes, icons and `click` are
-left out. Copy, Source and Diagram (or Show diagram) work as a chart's
-do.
+and out of it. A pie, a Gantt chart or an XY chart is a chart: it takes
+the width there is, in the window too, and says what a slice, a task or a
+bar is when you point at it. A color that the source gives a box, a
+Sankey diagram's nodes or flows, or an XY chart's series keeps its hue,
+made to suit the theme; the colors of text and of links (`linkStyle`),
+fonts, themes, icons and `click` are left out. Copy, Source and Diagram
+(or Show diagram) work as a chart's do.
 Any other kind shows its code under a dim line saying so, "Diagram not
 drawn: gitGraph isn't drawn here", and source that can't be read says
 where, "Diagram not drawn: line 4: can't read ...".

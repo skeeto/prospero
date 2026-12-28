@@ -578,8 +578,8 @@ static void test_plotscene(Test *t)
          "seg 364,28 364,148 w1 rule\nrect 119.7,28 217.4,148 #808080@0.15 clip\n"
          "rect 22,33 265.3,47 s0@0.45 clip\nrect 266.3,57 363,71 s0 clip\n"
          "rect 266.3,57 363,71 w2 text clip\nrect 22,81 69.9,95 s1 clip\n"
-         "circle 266.3,112 r5.4 s1 clip\ncircle 266.3,112 r5.4 w2 text clip\n"
-         "circle 217.4,136 r5.4 s1 clip\nseg 217.4,28 217.4,148 w1 s1 clip\n"
+         "circle 266.3,112 r5.4 s1\ncircle 266.3,112 r5.4 w2 text\n"
+         "circle 217.4,136 r5.4 s1\nseg 217.4,28 217.4,148 w1 s1 clip\n"
          "seg 14,148 372,148 w1 dim\nseg 70.9,148 70.9,153 w1 dim\n"
          "text 70.9,155 \"Jan 09\" small center top dim\nseg 168.6,148 168.6,153 w1 dim\n"
          "text 168.6,155 \"Jan 11\" small center top dim\nseg 266.3,148 266.3,153 w1 dim\n"
@@ -617,7 +617,7 @@ static void test_plotscene(Test *t)
          "Opens :milestone, 00:00, 0m\nBackup :00:00, 2h",
          "chart 300x73 plot 44,6 300,54\nname \"Gantt chart, 2 tasks: Opens, Backup\"\n"
          "seg 52,6 52,54 w1 rule\nseg 172,6 172,54 w1 rule\nseg 292,6 292,54 w1 rule\n"
-         "rect 52,35 291,49 s0 clip\ncircle 52,18 r5.4 s0 clip\nseg 44,54 300,54 w1 dim\n"
+         "rect 52,35 291,49 s0 clip\ncircle 52,18 r5.4 s0\nseg 44,54 300,54 w1 dim\n"
          "seg 52,54 52,59 w1 dim\ntext 52,61 \"00:00\" small center top dim\n"
          "seg 172,54 172,59 w1 dim\ntext 172,61 \"01:00\" small center top dim\n"
          "seg 292,54 292,59 w1 dim\ntext 292,61 \"02:00\" small right top dim\n"
@@ -749,7 +749,7 @@ static void test_plotscene(Test *t)
 // A head, n lines of a kind, and how that ends: the reason, or nothing if
 // its scene is drawn. In a line each % is its number, and each ^ is 50
 // characters that take two in a spec.
-static Str plotmany(Arena *a, Str head, Str line, i32 n, Str end = {}, f32 width = 400)
+static Str plotmany(Arena *a, Arena s, Str head, Str line, i32 n, Str end = {}, f32 width = 400)
 {
     Buf b(a, 1<<12);
     print(&b, head);
@@ -765,44 +765,95 @@ static Str plotmany(Arena *a, Str head, Str line, i32 n, Str end = {}, f32 width
         }
     }
     print(&b, end);
-    Str r = dgscenestr(a, finish(&b), width);
+    Str r = dgscenestr(a, s, finish(&b), width);
     return startswith(r, "not drawn: ") ? r : Str("");
 }
 
-// Why there is no scene of a source with that much room, else empty. One
-// that doesn't say why is a fault.
-static Str plotroomed(Arena *perm, Arena scratch, Str src)
+// What is drawn of a source with that much room for what is kept, to read it
+// and to draw it, or why nothing is.
+static Str plotroomed(Arena *a, Arena room[3], Str src)
 {
-    Str          why = {};
-    ChartMeasure m   = chartfixed();
-    Diagram     *d   = diagramparse(perm, scratch, src, &why);
-    if (!d) {
-        return why.len ? why : Str("no reason");
-    }
-    ChartScene r = d->spec.len ? dgplotscene(perm, scratch, d, 300, 1, &m)
-                               : diagramscene(perm, scratch, d, 300, 1, &m);
-    return r.len ? Str("") : r.why.len ? r.why : Str("no reason");
+    ChartScene   r = {};
+    ChartMeasure m = chartfixed();
+    Diagram     *d = diagramparse(room, room[1], src, &r.why);
+    r = !d ? r : d->spec.len ? dgplotscene(room, room[2], d, 300, 1, &m)
+                             : diagramscene(room, room[2], d, 300, 1, &m);
+    Buf b(a, 1<<12);
+    printscene(&b, &r);
+    return finish(&b);
 }
 
-// In too little room it has a reason, whichever allocation it is.
+// So too with only so many bytes for one of these: the scene, or empty if it
+// is whole or has a reason.
+static Str plotwithin(Arena *a, Arena all, i32 which, iz size, Str src, Str whole)
+{
+    Arena room[3] = {};
+    for (i32 i = 0; i < 3; i++) {
+        room[i] = i==which ? carve(a, size) : carve(&all, 1<<22);
+    }
+    Str r     = plotroomed(a, room, src);
+    b32 known = r=="not drawn: too large to draw\n" || r=="not drawn: too much data\n";
+    return r==whole ? Str("") : known ? Str{} : r;
+}
+
+static Str plotwhole(Arena *a, Arena all, Str src)
+{
+    Arena room[3] = {carve(&all, 1<<22), carve(&all, 1<<22), carve(&all, 1<<22)};
+    return plotroomed(a, room, src);
+}
+
+// In too little room it has a reason, whichever allocation it is, and never
+// a scene with less in it.
 static void plotsmall(Test *t, Str name, Str src)
 {
-    Arena a = t->perm;
-    i32   n[2] = {};  // without a scene, and with one
-    Str   bad  = {};
-    for (i32 k = 0; k < 2; k++) {
+    Arena a     = t->perm;
+    Str   whole = plotwhole(&a, t->room, src);
+    i32   n[2]  = {};  // without a scene, and with one
+    Str   bad   = {};
+    for (i32 k = 0; k < 3; k++) {
         for (iz size = 0; size < 1<<21; size += k ? size/16 + 64 : 24 + size/64) {
-            Arena one   = a;
-            Arena small = carve(&one, size);
-            Arena room  = t->room;
-            Str   why   = k ? plotroomed(&room, small, src) : plotroomed(&small, room, src);
-            b32   known = !why.len || why=="too large to draw" || why=="too much data";
-            bad = known || bad.len ? bad : clone(&a, why);
-            n[!why.len]++;
+            Arena one = a;
+            Str   got = plotwithin(&one, t->room, k, size, src, whole);
+            bad = !got.len || bad.len ? bad : clone(&a, got);
+            n[!!got.data]++;
         }
     }
     expect(t, concat(&a, name, " in little room"), bad, "");
     expect(t, concat(&a, name, " in enough"), istr(&a, n[0]>20 && n[1]>20), "1");
+}
+
+// So too if a text in it, between these two, takes more room than all that
+// comes after it, which then may have enough without it.
+static void plotlong(Test *t, Str name, Str head, Str tail)
+{
+    Arena a = t->perm;
+    Buf   b(&a, 1<<16);
+    print(&b, head);
+    for (i32 i = 0; i < 3000; i++) {
+        print(&b, "word ");
+    }
+    print(&b, tail);
+    Str src   = finish(&b);
+    Str whole = plotwhole(&a, t->room, src);
+    Str bad   = startswith(whole, "not drawn: ") ? whole : Str{};
+    for (i32 k = 0; k < 3; k++) {
+        iz few  = 0;
+        iz much = 1<<22;
+        while (much-few > 1<<10) {
+            Arena one = a;
+            iz    mid = few + (much - few)/2;
+            Str   got = plotwithin(&one, t->room, k, mid, src, whole);
+            b32   is  = got.data && !got.len;
+            much = is ? mid : much;
+            few  = is ? few : mid;
+        }
+        for (iz size = much; size>0 && size>much-100000; size -= 5000) {
+            Arena one = a;
+            Str   got = plotwithin(&one, t->room, k, size, src, whole);
+            bad = !got.len || bad.len ? bad : clone(&a, got);
+        }
+    }
+    expect(t, concat(&a, name, " in little room"), bad, "");
 }
 
 static void test_plotlimits(Test *t)
@@ -836,12 +887,12 @@ static void test_plotlimits(Test *t)
     };
     for (iz i = 0; i < countof(cases); i++) {
         Arena a = t->perm;
-        Str   r = plotmany(&a, cases[i].head, cases[i].line, cases[i].n, cases[i].end);
+        Str   r = plotmany(&a, t->room, cases[i].head, cases[i].line, cases[i].n, cases[i].end);
         expect(t, concat(&a, "plots' limit: ", cases[i].name), r, cases[i].large ? large : Str(""));
     }
 
     Arena a = t->perm;
-    expect(t, "plots' limit: a topic too high", plotmany(&a, MIND, "word ", 9000, "", 100), large);
+    expect(t, "plots' limit: a topic too high", plotmany(&a, t->room, MIND, "word ", 9000, "", 100), large);
 
     // Tasks of every kind there is, in a section and in none: as many layers
     // as there can be
@@ -865,4 +916,8 @@ static void test_plotlimits(Test *t)
     plotsmall(t, "Gantt chart", GANTT "title A plan\naxisFormat %m/%d\nexcludes weekends 2026-01-07\nsection One\n"
                                 "A :done, a, 2026-01-05, 3d\nB :crit, after a, 5d\nsection Two\n"
                                 "C :milestone, after b, 0d\nD :vert, 2026-01-09, 0d\nA :active, 2026-01-05, until b");
+    plotlong(t, "mindmap, a long topic", MIND " a\n  b(", ")\n  c");
+    plotlong(t, "pie, a long name", "pie\n\"", "\" : 1\n\"b\" : 2");
+    plotlong(t, "pie, a long name with a quote", "pie\n\"a\\\"", "\" : 1\n\"b\" : 2");
+    plotlong(t, "Gantt chart, a long name", GANTT, " :2026-01-05, 1d\nb :1d");
 }

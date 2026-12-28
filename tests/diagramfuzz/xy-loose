@@ -1,0 +1,8 @@
+xychart horizontal title Loose; xAxis: "Kind": [
+  a,
+  b, %% the second
+  c,
+]
+yAxis Latency [ms]
+y-axis 5 --> 1
+bar: Now: [10 ms, 20 ms, 0] line "Then"[12ms, -, 3 ms];

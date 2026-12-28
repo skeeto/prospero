@@ -1,0 +1,6 @@
+xychart-beta
+    title "Effect of the '50% off' Sale on Units Sold and Revenue"
+    x-axis ["Week 1", "Week 2", "Week 3 (sale)", "Week 4 (sale)", "Week 5", "Week 6"]
+    y-axis "Units / Revenue (in $10)" 0 --> 700
+    bar "Units sold" [120, 125, 340, 310, 95, 115]
+    line "Revenue (in $10)" [480, 500, 680, 620, 380, 460]

@@ -576,6 +576,79 @@ static b32 cjkbreak(i32 before, i32 after)
            !piecespace(after) && !cpin(nostart, after) && !cpin(noend, before);
 }
 
+// Whether only marks, few of them, are from s[i] to that end of its word.
+static b32 onlymarks(Str s, iz i, iz step)
+{
+    i32 n = 0;
+    for (; n<4 && i>=0 && i<s.len && s[i]>' ' && s[i]<0x80 && !alnum(s[i]); n++) {
+        i += step;
+    }
+    return n<4 && (i<0 || i>=s.len || s[i]==' ' || s[i]=='\n');
+}
+
+// Whether s[i] is a mark in a number or a time, as in 1,234.5 and 12:30, and
+// not one between the parts of 10.0.0.1 or 31.12.2024, or of a list: 52.5,13.4.
+static b32 numbermark(Str s, iz i)
+{
+    if (!cpin(",.:", s[i])) {
+        return 0;
+    }
+    iz beg = i;
+    iz end = i + 1;
+    for (; beg>0 && digit(s[beg-1]); beg--) {}
+    for (; end<s.len && digit(s[end]); end++) {}
+    iz  n      = end - i - 1;
+    u8  before = beg>1 && digit(s[beg-2]) ? s[beg-1] : ' ';
+    u8  after  = end<s.len-1 && digit(s[end+1]) ? s[end] : ' ';
+    b32 once   = before!=s[i] && after!=s[i];
+    b32 groups = n==3 || (n==2 && s[i]==',' && after==',');  // or 12,34,567
+    b32 list   = s[i]==',' && (after==':' || (before=='.' ? i-beg!=3 || after=='.' : after=='.' && n!=3));
+    return beg<i && n && (s[i]==':' || ((once || groups) && !list));
+}
+
+// Whether a number goes on over s[at].
+static b32 innumber(Str s, iz at)
+{
+    b32 b = at>0     && digit(s[at-1]);
+    b32 c = at<s.len && digit(s[at]);
+    b32 e = at>2 && cpin("-+", s[at-1]) && (s[at-2]|32)=='e' && digit(s[at-3]);  // 5e-7
+    return b && c ? 1 : b ? at<s.len && numbermark(s, at) : c && at && (e || numbermark(s, at-1));
+}
+
+// How good a place s[at] is for the next line to begin: at a space, or by
+// a Chinese or Japanese character, where its punctuation lets it (3); in a
+// word, after a mark, a dash, a -> or a =>, before a & or ?, or before a
+// capital in a name such as sessionId (2); in a number that is too wide by
+// itself, after a mark (1); or no place for it (0), as elsewhere in one,
+// between two of a mark, before one that closes, after one that is of what
+// follows (/:id), or where marks would be on a line of their own.
+static i32 breakplace(Str s, iz at)
+{
+    u8 a = at>1 ? s[at-2] : ' ';
+    u8 b = s[at-1];
+    u8 c = s[at];
+    if (c == ' ') {
+        return 3;
+    } else if ((b | c) & 0x80) {
+        iz  i      = at;
+        i32 before = utf8prev(s, at, &i);
+        iz  j      = at;
+        i32 after  = utf8decode(s, &j);
+        if (cjkchar(before) || cjkchar(after)) {
+            return 3*cjkbreak(before, after);
+        } else if (before==0x2013 || before==0x2014) {
+            return 2*(i>0 && s[i-1]>' ' && after>' ' && !cpin(")]}>,;!", c) && !onlymarks(s, at, 1));
+        }
+    } else if (innumber(s, at)) {
+        return numbermark(s, at-1);
+    }
+    b32 good = c=='&' || c=='?' || (c>='A' && c<='Z' && b>='a' && b<='z') || cpin("/,._=-(;:", b) ||
+               (b=='>' && cpin("-=", a));
+    return 2*(good && c!=b && !(b==':' && c=='/') && !cpin(")]}>,;!", c) &&
+              !(a!=b && cpin("/._=-(:", b) && cpin("/,._=-(;:", a)) &&
+              !onlymarks(s, at-1, -1) && !onlymarks(s, at, 1));
+}
+
 // Encode a code point as UTF-8, one past 0x10ffff as U+FFFD, returning
 // the length.
 static iz utf8encode(u8 *s, i32 c)

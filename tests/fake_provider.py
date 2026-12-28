@@ -4071,6 +4071,7 @@ GUI_PROMPTS = ("Ask a plugin", "Use a plugin tool", "Show a plugin display", "Ac
                "Remove the lines",
                "Restore the lines", "Show the images", "Swap the image",
                "Show the charts", "Show the diagrams", "Show the plans", "Show the flows",
+               "Show the figures",
                "Swap the data", "Show the math",
                "Show the far image", "Link the pages", "Link the far page",
                "Run a command to stop", "Read a long prompt",
@@ -4279,6 +4280,21 @@ Money,Taxes,900
 Money,"Food, drink",700
 Money,Rent,1200
 Money,Saved,800
+```
+"""
+
+# One that is a chart of several series, bars side by side and a line over
+# them, its marks in the order they are drawn
+GUI_FIGURES = """The figures:
+
+```mermaid
+xychart-beta
+    title "Tickets by month"
+    x-axis [Jan, Feb, Mar, Apr]
+    y-axis "Tickets"
+    bar Opened [12, 19, 8, 15]
+    bar Closed [10, 14, 12, 15]
+    line Left [2, 7, 3, 3]
 ```
 """
 
@@ -4532,6 +4548,8 @@ def sc_gui(model, n, req):
         yield from answer(model, GUI_PLANS)
     elif "Show the flows" in prompt:
         yield from answer(model, GUI_FLOWS)
+    elif "Show the figures" in prompt:
+        yield from answer(model, GUI_FIGURES)
     elif "Show the math" in prompt:
         yield from answer(model, GUI_MATH)
     elif "Swap the data" in prompt:

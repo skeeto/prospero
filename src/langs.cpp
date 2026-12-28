@@ -562,5 +562,6 @@ static HlAfter mermaidkinds[] = {
 static HlAfter mermaidnext[] = {
     {"actor", "as"}, {"create", "actor participant"}, {"end", "note"}, {"left", "of"},
     {"note", "for left over right"}, {"participant", "as"}, {"pie", "showdata title"},
-    {"right", "of"}, {"showdata", "title"}, {"state", "as"},
+    {"right", "of"}, {"showdata", "title"}, {"state", "as"}, {"xychart", "horizontal vertical"},
+    {"xychart-beta", "horizontal vertical"},
 };

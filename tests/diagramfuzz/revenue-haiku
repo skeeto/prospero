@@ -1,0 +1,6 @@
+xychart-beta
+    title "This Week's Temperatures"
+    x-axis [Mon, Tue, Wed, Thu, Fri, Sat, Sun]
+    y-axis "Temperature (°C)" -10 --> 10
+    line [2, 4, -1, 3, 6, 1, -3]
+    line [-5, -2, -6, -1, 1, -4, -8]
