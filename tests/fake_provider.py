@@ -4071,7 +4071,7 @@ GUI_PROMPTS = ("Ask a plugin", "Use a plugin tool", "Show a plugin display", "Ac
                "Remove the lines",
                "Restore the lines", "Show the images", "Swap the image",
                "Show the charts", "Show the diagrams", "Show the plans", "Show the flows",
-               "Show the figures",
+               "Show the figures", "Show the branches",
                "Swap the data", "Show the math",
                "Show the far image", "Link the pages", "Link the far page",
                "Run a command to stop", "Read a long prompt",
@@ -4172,8 +4172,8 @@ GUI_CHARTS = """The charts:
 GUI_DIAGRAMS = """The diagrams:
 
 ```mermaid
-gitGraph
-    commit
+timeline
+    2026 : Now
 ```
 
 ```mermaid
@@ -4295,6 +4295,27 @@ xychart-beta
     bar Opened [12, 19, 8, 15]
     bar Closed [10, 14, 12, 15]
     line Left [2, 7, 3, 3]
+```
+"""
+
+# The git graph "Show the branches" draws: a branch merged, and a commit of
+# it picked into another
+GUI_BRANCHES = """The branches:
+
+```mermaid
+---
+title: How it was fixed
+---
+gitGraph
+    commit id: "a1" msg: "Start"
+    branch fix/crash
+    commit id: "b1" msg: "Fix the crash"
+    commit id: "b2" msg: "Test it" tag: "rc1"
+    checkout main
+    commit id: "a2"
+    merge fix/crash tag: "v1.1"
+    branch release
+    cherry-pick id: "b1"
 ```
 """
 
@@ -4550,6 +4571,8 @@ def sc_gui(model, n, req):
         yield from answer(model, GUI_FLOWS)
     elif "Show the figures" in prompt:
         yield from answer(model, GUI_FIGURES)
+    elif "Show the branches" in prompt:
+        yield from answer(model, GUI_BRANCHES)
     elif "Show the math" in prompt:
         yield from answer(model, GUI_MATH)
     elif "Swap the data" in prompt:

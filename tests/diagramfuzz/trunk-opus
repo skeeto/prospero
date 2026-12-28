@@ -1,0 +1,25 @@
+%%{init: {'gitGraph': {'mainBranchName': 'trunk'}}}%%
+gitGraph
+    commit id: "Add feature A"
+    commit id: "Add feature B"
+    branch release/2024.1
+    checkout release/2024.1
+    commit id: "Prepare 2024.1" tag: "2024.1.0"
+    checkout trunk
+    commit id: "Add feature C"
+    commit id: "Fix memory leak"
+    checkout release/2024.1
+    cherry-pick id: "Fix memory leak"
+    commit id: "Bump to 2024.1.1" tag: "2024.1.1"
+    checkout trunk
+    commit id: "Add feature D"
+    branch release/2024.2
+    checkout release/2024.2
+    commit id: "Prepare 2024.2" tag: "2024.2.0"
+    checkout trunk
+    commit id: "Fix login timeout"
+    checkout release/2024.2
+    cherry-pick id: "Fix login timeout"
+    commit id: "Bump to 2024.2.1" tag: "2024.2.1"
+    checkout trunk
+    commit id: "Add feature E"

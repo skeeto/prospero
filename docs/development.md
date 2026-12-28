@@ -485,25 +485,27 @@ standard input.
 Diagrams (`src/diagram.cpp`, with `src/graph.cpp`, which places boxes
 and links, and `src/sankey.cpp`, which places a Sankey diagram's nodes
 and ribbons) are fuzzed as `FUZZ_DIAGRAM`: an input is Mermaid source.
-Seeds are in `tests/diagramfuzz/`, 45 of them diagrams that models
+Seeds are in `tests/diagramfuzz/`, 60 of them diagrams that models
 wrote, with a dictionary, `tests/diagramfuzz.dict`. Each is parsed and
 laid out as a chart's spec is, at three widths and once to fit a height
 too, and its scene checked as a chart's is; the spec that the parser of
-a pie, a Gantt chart or an XY chart writes is run whole as a chart's. Any
-other small scene must pass `src/test/diagramcheck.cpp`, as the unit
+a pie, a Gantt chart or an XY chart writes is run whole as a chart's.
+Any other small scene must pass `src/test/diagramcheck.cpp`, as the unit
 tests' random diagrams do: nothing outside it, no two texts overlapping,
 no line through a text; in a sequence no message's text wider than its
 line, and no block's side against a lifeline or a bar; in a mindmap no
-topic over another or under a link; in a Sankey diagram nodes and ribbons
-to scale, each ribbon joined to its two nodes and over no other, and
-every mark found where one points at it. (The unit tests' random XY
-charts are checked against the numbers they are of, too: each has its
-mark, at its place and to scale.) A Sankey diagram's layout must pass
-`src/test/sankeycheck.cpp` too, and that of any other with boxes
-`src/test/graphcheck.cpp`, as random graphs do: no two boxes
-overlapping, each group around what is in it, and no link over a box or
-a group it doesn't join, or over another's label. Run its campaigns as
-the charts' are.
+topic over another or under a link; in a Sankey diagram nodes and
+ribbons to scale, each ribbon joined to its two nodes and over no other;
+in a git graph each commit in its branch's row and joined to just those
+it comes from, in their colors, and no line on another, at a mark or
+close to a text; and in both every mark found where one points at it.
+(The unit tests' random XY charts are checked against the numbers they
+are of, too: each has its mark, at its place and to scale.) A Sankey
+diagram's layout must pass `src/test/sankeycheck.cpp` too, and that of
+any other with boxes `src/test/graphcheck.cpp`, as random graphs do: no
+two boxes overlapping, each group around what is in it, and no link over
+a box or a group it doesn't join, or over another's label. Run its
+campaigns as the charts' are.
 
     $ afl-clang-fast++ -std=c++20 -fno-exceptions -fno-rtti -g3 \
           -fsanitize=address,undefined -fsanitize-trap=undefined \

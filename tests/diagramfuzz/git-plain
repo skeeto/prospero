@@ -1,0 +1,10 @@
+%%{init: {"gitGraph": {"showBranches": false, "showCommitLabel": false}}}%%
+gitGraph BT:
+commit id: "a" tag: "v1"
+branch dev
+branch bare
+commit type: HIGHLIGHT
+cherry-pick id: "a"
+checkout main
+merge bare
+merge dev

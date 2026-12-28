@@ -528,7 +528,7 @@ static HlAfter mermaidkinds[] = {
     {"flowchart",          "class classdef click direction end linkstyle style subgraph"},
     {"gantt",              "axisformat click dateformat excludes includes inclusiveenddates "
                            "section tickinterval title todaymarker topaxis weekday weekend"},
-    {"gitgraph",           "branch checkout cherry-pick commit merge switch"},
+    {"gitgraph",           "branch checkout cherry-pick commit merge switch title"},
     {"graph",              "class classdef click direction end linkstyle style subgraph"},
     {"info",               ""},
     {"ishikawa",           ""},

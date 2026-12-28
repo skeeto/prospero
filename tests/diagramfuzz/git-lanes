@@ -1,0 +1,36 @@
+gitGraph
+commit "Some words"
+branch a
+branch b
+commit
+branch c
+checkout main
+merge a
+merge c
+merge b
+commit "Others, and more than fit in one line of it"
+branch d
+commit
+checkout main
+branch e
+commit
+checkout main
+branch f
+commit tag: "v1"
+checkout main
+branch g
+commit
+checkout main
+branch h
+commit
+checkout main
+branch i
+commit
+checkout main
+branch j
+commit
+checkout e
+merge j
+checkout main
+merge e
+commit

@@ -1,0 +1,20 @@
+gitGraph
+    commit id: "Add golden tests"
+    branch refactor/parser
+    checkout refactor/parser
+    commit id: "Split parser module"
+    commit id: "Remove globals"
+    checkout main
+    merge refactor/parser
+    branch refactor/lexer
+    checkout refactor/lexer
+    commit id: "Extract tokenizer"
+    commit id: "Add lexer tests"
+    checkout main
+    merge refactor/lexer
+    branch refactor/codegen
+    checkout refactor/codegen
+    commit id: "Introduce IR"
+    commit id: "Rewrite emitter"
+    checkout main
+    merge refactor/codegen

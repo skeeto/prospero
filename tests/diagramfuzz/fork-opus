@@ -1,0 +1,22 @@
+%%{init: {'gitGraph': {'mainBranchName': 'upstream/main'}} }%%
+gitGraph
+    commit id: "U1"
+    commit id: "U2"
+    branch fork/main
+    checkout fork/main
+    commit id: "Fork created"
+    branch feature/my-change
+    checkout feature/my-change
+    commit id: "F1"
+    commit id: "F2"
+    checkout upstream/main
+    commit id: "U3"
+    checkout fork/main
+    merge upstream/main id: "Sync fork"
+    checkout feature/my-change
+    merge fork/main id: "Update branch"
+    commit id: "F3"
+    checkout upstream/main
+    merge feature/my-change id: "Merge pull request"
+    checkout fork/main
+    merge upstream/main id: "Sync fork again"

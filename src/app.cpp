@@ -21870,7 +21870,7 @@ static DriveOp m3ops[] = {
     {OP_KEYUP, 0, GKEY_ESCAPE, 0, 300, ""},
     {OP_CHECK, CHK_CHARTFOUND, 0, 0, 0, "Signing in"},
     {OP_SHOWUSER, 0, 0, 0, 500, "Show the diagrams"},
-    {OP_CHECK, CHK_CHARTNOTE, 0, 0, 0, "|gitGraph isn't drawn here"},
+    {OP_CHECK, CHK_CHARTNOTE, 0, 0, 0, "|timeline isn't drawn here"},
     {OP_CHECK, CHK_CHART, 0, 0, 0, "Getting ready|marks 0"},
     {OP_SHOT, 0, 0, 0, 300, "diagram-note"},
     // A click shows it whole in the Diagram window, wider than that as
@@ -22000,6 +22000,27 @@ static DriveOp m3ops[] = {
     {OP_MOVE, T_NAMED, 0, 0, 500, "chartmark Tickets by month 6"},
     {OP_CHECK, CHK_CHARTTIP, 0, 0, 0, "Category: Mar\nTickets: 12\nSeries: Closed"},
     {OP_SHOT, 0, 0, 0, 300, "diagram-xy"},
+    // A git graph's commits and branches say what they are, in the window too
+    {OP_MOVE, T_TRANSCRIPT, 0, 0, 100, ""},
+    {OP_PROMPT, 0, 0, 0, 1500, "Show the branches."},
+    {OP_WAIT, W_IDLE, 0, 0, 10000, ""},
+    {OP_WAIT, W_NAMED, 0, 0, 2000, "chart How it was fixed"},
+    {OP_CHECK, CHK_CHART, 0, 0, 0, "How it was fixed|marks 9"},
+    {OP_MOVE, T_NAMED, 0, 0, 500, "chartmark How it was fixed 7"},
+    {OP_CHECK, CHK_CHARTTIP, 0, 0, 0, "Branch: fix/crash\nFrom: a1 on main\nCommits: 2\n"
+                                      "Merged into: main"},
+    {OP_MOVE, T_NAMED, 0, 0, 500, "chartmark How it was fixed 5"},
+    {OP_CHECK, CHK_CHARTTIP, 0, 0, 0, "Cherry-pick: b1\nFrom: fix/crash\nMessage: Fix the crash\n"
+                                      "Branch: release"},
+    {OP_SHOT, 0, 0, 0, 300, "diagram-git"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_MOVE, T_NAMED, 0, 0, 500, "diagrammark 1"},
+    {OP_CHECK, CHK_CHARTTIP, 0, 0, 0, "Commit: b1\nMessage: Fix the crash\nBranch: fix/crash"},
+    {OP_SHOT, 0, 0, 0, 300, "diagram-git-window"},
+    {OP_KEYDOWN, 0, GKEY_ESCAPE, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_ESCAPE, 0, 500, ""},
+    {OP_CHECK, CHK_DIAGRAM, 0, 0, 0, ""},
     // Math (mathui.cpp): inline in each delimiter, display, beside a
     // price that stays text; two not drawn, each saying why; a
     // formula's TeX copied from the text menu

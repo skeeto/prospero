@@ -1,0 +1,10 @@
+gitGraph
+  commit id: "u1"
+  commit id: "u2"
+  branch fork/main
+  checkout fork/main
+  commit id: "sync"
+  branch fork/feature
+  checkout fork/feature
+  commit id: "my work 1"
+  commit id: "my work 2"

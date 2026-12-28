@@ -1,7 +1,8 @@
 // Diagram checks shared by the unit tests and the fuzzer: writers of
 // random diagrams of each kind, and what must hold of any diagram's scene,
-// of a sequence's blocks' sides, of a Sankey diagram's nodes and ribbons, of an
-// XY chart's marks, and of the layout of any other's boxes
+// of a sequence's blocks' sides, of a Sankey diagram's nodes and ribbons, of a
+// git graph's commits and lines, of an XY chart's marks, and of the layout of
+// any other's boxes
 //
 // The scene is checked as drawn (diagram.cpp's items), not as laid out:
 // all of it is inside the scene; no two texts overlap, nor a text and
@@ -452,6 +453,601 @@ static Str dgcflowing(Arena a, Diagram *d, ChartMeasure *m, f32 width, f32 heigh
     DgFont f = dgfont(&a, m, 1, 1);
     DgPlan p = sankeyplan(&a, &f, d, width, height);
     return p.ok ? skcheck(&p.sankey.g) : Str{};
+}
+
+// What is outlined in a git graph's scene: a commit, a branch's name or a tag
+struct DgcMark {
+    DgcBox b;     // all of it
+    DgcBox in;    // without its round corners,
+    f32    r;     //   which are so large
+    i32    of;    // which commit, or after those which branch
+};
+
+static DgcMark dgcmark(ChartItem *it, i32 of)
+{
+    DgcMark r = {};
+    b32     o = it->kind == CI_CIRCLE;
+    r.of = of;
+    r.r  = o ? it->r1 : dgmin(it->r1, dgmin(it->x1 - it->x0, it->y1 - it->y0)/2);
+    r.in = {it->x0 + (o ? 0 : r.r), it->y0 + (o ? 0 : r.r),
+            o ? it->x0 : it->x1 - r.r, o ? it->y0 : it->y1 - r.r};
+    r.b  = {r.in.x0 - r.r, r.in.y0 - r.r, r.in.x1 + r.r, r.in.y1 + r.r};
+    return r;
+}
+
+// How far a box is from one's outline, less than 0 for in it.
+static f32 dgcapart(DgcMark *m, DgcBox b)
+{
+    f32 x = dgmax(dgmax(m->in.x0 - b.x1, b.x0 - m->in.x1), 0);
+    f32 y = dgmax(dgmax(m->in.y0 - b.y1, b.y0 - m->in.y1), 0);
+    return (f32)pdfsqrt((f64)x*x + (f64)y*y) - m->r;
+}
+
+static ChartPt dgcmiddle(DgcMark *m)
+{
+    return {(m->in.x0 + m->in.x1)/2, (m->in.y0 + m->in.y1)/2};
+}
+
+// Whether path q covers what is to be seen of p, drawn before it: both leave
+// one place the same way, and p turns first.
+static b32 dgchidden(ChartItem *p, ChartItem *q)
+{
+    f32 px = p->pts[1].x - p->pts[0].x;
+    f32 py = p->pts[1].y - p->pts[0].y;
+    f32 qx = q->pts[1].x - q->pts[0].x;
+    f32 qy = q->pts[1].y - q->pts[0].y;
+    return px*qx + py*qy>0 && px*px+py*py<qx*qx+qy*qy && p->paint.index!=q->paint.index;
+}
+
+struct DgcLink {
+    ChartItem *it;
+    ChartPt    from, to;  // to: the tip of its head, if it has one
+    i32        a, b;      // the commits it is between, or -1
+};
+
+static b32 dgcat(ChartPt p, ChartPt q, f32 e)
+{
+    return p.x-q.x<e && q.x-p.x<e && p.y-q.y<e && q.y-p.y<e;
+}
+
+static DgcBox dgcpart(ChartItem *it, i32 i)  // from a point of a path to the next
+{
+    ChartPt p = it->pts[i];
+    ChartPt q = it->pts[i+1];
+    return {dgmin(p.x, q.x), dgmin(p.y, q.y), dgmax(p.x, q.x), dgmax(p.y, q.y)};
+}
+
+static DgcBox dgchead(ChartItem *it)  // all of one, which has three points
+{
+    ChartPt *p = it->pts;
+    return {dgmin(p[0].x, dgmin(p[1].x, p[2].x)), dgmin(p[0].y, dgmin(p[1].y, p[2].y)),
+            dgmax(p[0].x, dgmax(p[1].x, p[2].x)), dgmax(p[0].y, dgmax(p[1].y, p[2].y))};
+}
+
+// Whether two paths run on each other somewhere, but at their ends, at u
+// pixels a unit. Two that only cross don't.
+static b32 dgcshared(ChartItem *p, ChartItem *q, f32 u)
+{
+    for (i32 i = 0; i+1 < p->npts; i++) {
+        DgcBox b    = dgcpart(p, i);
+        b32    flat = b.y0 == b.y1;
+        if (!flat && b.x0!=b.x1) {
+            continue;
+        }
+        b.x0 += (flat ? 3 : -2.5f)*u;
+        b.x1 -= (flat ? 3 : -2.5f)*u;
+        b.y0 += (flat ? -2.5f : 3)*u;
+        b.y1 -= (flat ? -2.5f : 3)*u;
+        for (i32 k = 0; k+1<q->npts && b.x0<b.x1 && b.y0<b.y1; k++) {
+            DgcBox c = dgcpart(q, k);
+            if ((flat ? c.y0==c.y1 : c.x0==c.x1) && c.x0<b.x1 && c.x1>b.x0 && c.y0<b.y1 && c.y1>b.y0) {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+// Whether the texts among these items say just what s does, one after the
+// other, but for spaces and line breaks.
+static b32 dgcsays(ChartItem *it, ChartItem *end, Str *s, i32 n)
+{
+    i32 k  = 0;
+    iz  at = 0;
+    for (; it <= end; it++) {
+        Str t = it<end && it->kind==CI_TEXT && it->font!=CHART_BOLD ? it->text : Str{};
+        for (iz i = 0; i<t.len || (it==end && k<n);) {
+            if (k<n && at==s[k].len) {
+                k++;
+                at = 0;
+            } else if (k<n && (s[k][at]==' ' || s[k][at]=='\n')) {
+                at++;
+            } else if (it<end && t[i]==' ') {
+                i++;
+            } else if (it==end || k==n || s[k][at]!=t[i]) {
+                return 0;
+            } else {
+                at++;
+                i++;
+            }
+        }
+    }
+    return 1;
+}
+
+// A git graph's layout for a room so wide: whether it is a log, and how large
+// all of it is.
+static DgPlan dgclaid(Arena a, Diagram *d, ChartMeasure *m, f32 width, f32 unit)
+{
+    DgFont f = dgfont(&a, m, unit, 1);
+    return ggplan(&a, &f, d, width);
+}
+
+// What is wrong with the lines of a git graph: one runs back, or through a
+// mark, a name or a tag or close to one, or on another that comes from
+// elsewhere, or across where a cherry-pick's goes into its mark or close to
+// its head, or it hides one that turns sooner; or a commit isn't joined to
+// just those that it comes from, in their colors. u: how large a unit is
+// drawn.
+static Str dgcjoined(Arena *a, GitGraph *g, ChartScene *s, DgcMark *o, i32 all, b32 log, f32 u)
+{
+    f32      way   = g->dir==GD_BT ? -1.0f : 1.0f;
+    i32      n     = g->ncommits;
+    i32      first = s->hits[0].item;
+    i32      len   = 0;
+    i32      ends  = 0;       // of lines that end at no commit
+    f32      near  = 0.6f*u;  // where they begin and end is off by less
+    DgcLink *links = alloc<DgcLink>(a, first);
+    for (i32 i = 0; i < first; i++) {
+        ChartItem *it   = s->items + i;
+        b32        pick = it->dash > 0;
+        DgcLink   *l    = links + len;
+        if (it->kind != CI_PATH) {
+            continue;
+        } else if (pick != (i+1<first && it[1].kind==CI_POLY)) {
+            return pick ? Str("a cherry-pick without a head") : "a head on another's line";
+        }
+        for (i32 k = 0, turn = 0; k+1 < it->npts; k++) {
+            DgcBox b = dgcpart(it, k);
+            if (log ? way*(it->pts[k+1].y - it->pts[k].y)<-0.01f*u : it->pts[k+1].x<it->pts[k].x-0.01f*u) {
+                return "a line runs back";
+            }
+            turn += b.x0<b.x1 && b.y0<b.y1;
+            if (turn == 5) {  // of these a corner has
+                f32 dx = it->pts[k+1].x - it->pts[k-4].x;
+                f32 dy = it->pts[k+1].y - it->pts[k-4].y;
+                f32 r  = (pick ? 4.9f : GG_CURVE - 0.1f)*u;
+                if (dx*dx<r*r || dy*dy<r*r) {
+                    return "a corner without room";
+                }
+                turn = 0;
+            }
+        }
+        l->it   = it;
+        l->from = it->pts[0];
+        l->to   = it->pts[it->npts-1];
+        if (pick) {
+            ChartPt *head = it[1].pts;
+            if (!dgcat({(head[1].x + head[2].x)/2, (head[1].y + head[2].y)/2}, l->to, 1.5f*u)) {
+                return "a head isn't at its line's end";
+            }
+            l->to = head[0];
+        }
+        l->a    = -1;
+        l->b    = -1;
+        for (i32 k = 0; k < n; k++) {
+            f32 from = dgcapart(o + k, {l->from.x, l->from.y, l->from.x, l->from.y});
+            f32 to   = dgcapart(o + k, {l->to.x, l->to.y, l->to.x, l->to.y});
+            l->a = from<near && from>-near ? k : l->a;
+            l->b = to<near+(pick ? u : 0) && to>-near ? k : l->b;
+        }
+        len++;
+    }
+
+    // One that goes on from another comes from where that does
+    b32 *on = alloc<b32>(a, len);
+    for (b32 more = 1; more;) {
+        more = 0;
+        for (i32 i = 0; i < len; i++) {
+            for (i32 k = 0; k < len; k++) {
+                b32 is = links[k].b<0 && dgcat(links[k].to, links[i].from, near);
+                on[k] |= is;
+                if (is && links[i].a<0 && links[k].a>=0) {
+                    links[i].a = links[k].a;
+                    more       = 1;
+                }
+            }
+        }
+    }
+
+    for (i32 i = 0; i < len; i++) {
+        DgcLink *l = links + i;
+        for (i32 k = 0; k < all; k++) {
+            f32 far = k==l->a || k==l->b ? -near : 2*u;
+            for (i32 p = 0; p+1 < l->it->npts; p++) {
+                if (dgcapart(o + k, dgcpart(l->it, p)) < far) {
+                    return k<n ? Str("a line at a commit") : "a line at a name or a tag";
+                }
+            }
+        }
+        for (i32 k = 0; k < i; k++) {
+            DgcLink *q    = links + k;
+            b32      from = dgcat(l->from, q->from, near);
+            b32      same = (l->it->dash>0)==(q->it->dash>0) && (from || (l->a>=0 && l->a==q->a));
+            if (!same && (dgcshared(l->it, q->it, u) || dgcshared(q->it, l->it, u))) {
+                return "a line on another";
+            } else if (same && from && !log && dgchidden(q->it, l->it)) {
+                return "a line hidden by another";
+            }
+            for (i32 turn = 0; turn < 2; turn++) {
+                ChartItem *x = turn ? l->it : q->it;
+                ChartItem *y = turn ? q->it : l->it;
+                for (i32 p = 0; p+1<x->npts && y->dash>0; p++) {
+                    DgcBox b = dgcpart(x, p);
+                    if (x->dash>0 && dgcover(b, dgcpart(y, y->npts-2), -0.1f*u)) {
+                        return "a line across a cherry-pick's end";
+                    } else if (dgcover(b, dgchead(y + 1), -u - x->stroke/2)) {
+                        return "a line at a cherry-pick's head";
+                    }
+                }
+            }
+        }
+    }
+
+    for (i32 i = 0; i < n; i++) {
+        GgCommit *c     = g->commits + i;
+        i32       other = c->kind==GGC_MERGE ? c->merged :
+                          c->kind==GGC_PICK  ? g->commits[c->other].branch : -1;
+        b32       one   = c->parent < 0;  // it is joined to
+        b32       two   = c->other  < 0;
+        for (i32 k = 0; k < len; k++) {
+            DgcLink *l     = links + k;
+            i32      color = l->it->paint.index;
+            b32      dash  = l->it->dash > 0;
+            b32      own   = l->a==c->parent && !dash && color==g->branches[c->branch].color;
+            b32      its   = other>=0 && l->a==c->other && dash==(c->kind==GGC_PICK) &&
+                             color==g->branches[other].color;
+            if (l->b==i && !own && !its) {
+                return dgcbad(a, "joined to another, or in another color", c->tip);
+            }
+            one |= l->b==i && own;
+            two |= l->b==i && its;
+        }
+        if (!one || !two) {
+            return dgcbad(a, "not joined to what it comes from", c->tip);
+        }
+    }
+
+    // Branches without commits have lines that end so
+    for (i32 i = 0; i < len; i++) {
+        ends += links[i].b<0 && !on[i];
+    }
+    for (i32 i = 0; i < g->nbranches; i++) {
+        b32 bare = g->branches[i].first<0 && g->branches[i].merge<0;
+        for (i32 k = 0; k<g->nbranches && log; k++) {  // a log has others go on from it
+            bare &= g->branches[k].from != i;
+        }
+        ends -= bare;
+    }
+    return ends ? Str("not an end for each branch without commits") : Str{};
+}
+
+// What is wrong with how a git graph's branches share colors and lines: two
+// that are there at once have one color, though there are no ten, or one isn't
+// in the first line that is free for it.
+static Str dgcshared(Arena *a, GitGraph *g, DgcMark *o, b32 log, f32 u)
+{
+    i32  n    = g->nbranches;
+    i32 *beg  = alloc<i32>(a, n);  // when it needs its line, in half rows
+    i32 *end  = alloc<i32>(a, n);
+    i32 *last = alloc<i32>(a, n);  // the last row that has a use for it
+    b32  bare = 0;                 // some have no commits: their lines aren't known
+    for (i32 i = 0; i < n; i++) {
+        last[i] = g->branches[i].row;
+        bare   |= g->branches[i].first < 0;
+    }
+    for (i32 i = 0; i < n; i++) {
+        i32 from = g->branches[i].from;
+        if (from >= 0) {
+            last[from] = grmax(last[from], g->branches[i].row);
+        }
+    }
+    for (i32 i = 0; i < g->ncommits; i++) {
+        GgCommit *c = g->commits + i;
+        last[c->branch] = grmax(last[c->branch], c->row);
+        if (c->merged >= 0) {
+            last[c->merged] = grmax(last[c->merged], c->row);
+        }
+    }
+    for (i32 i = 0; i < n; i++) {
+        GgBranch *b     = g->branches + i;
+        i32       on    = b->base<0 ? -1 : g->commits[b->base].branch;
+        i32       there = 0;  // the colors of those that are there
+        i32       kept  = 0;  //   or aren't merged
+        for (i32 k = 0; k < i; k++) {
+            b32 is = last[k]>=b->row || k==on;
+            there |= is                         ? 1<<g->branches[k].color : 0;
+            kept  |= is || !g->branches[k].over ? 1<<g->branches[k].color : 0;
+        }
+        if (there!=1023 && there>>b->color&1) {
+            return "two branches of one color";
+        } else if (kept!=1023 && kept>>b->color&1) {
+            return "a color again though others are free";
+        }
+        i32 till = grmax(grmax(b->last, b->merge), grmax(b->base, 0));
+        beg[i] = log ? 2*b->row    : b->base<0 ? -1 : 2*b->base;
+        end[i] = log ? 2*last[i]+1 : 2*till + !b->over;
+    }
+    f32 *lines = alloc<f32>(a, n);
+    i32 *line  = alloc<i32>(a, n);
+    i32  all   = 0;
+    for (i32 i = 0; i<n && !bare && !g->apart; i++) {
+        ChartPt q  = dgcmiddle(o + g->branches[i].first);
+        f32     at = log ? q.x : q.y;
+        for (; line[i]<all && (at>lines[line[i]]+0.5f*u || at<lines[line[i]]-0.5f*u); line[i]++) {}
+        lines[line[i]] = at;
+        all            = grmax(all, line[i] + 1);
+        b32 *busy = alloc<b32>(a, all);
+        for (i32 k = 0; k < i; k++) {
+            b32 gone = end[k]<=beg[i] && g->branches[k].over;
+            b32 late = end[i]<=beg[k] && g->branches[i].over;
+            busy[line[k]] |= !k || (!gone && !late);  // the first one's is all its own
+        }
+        for (i32 k = 0; k < all; k++) {
+            if (!busy[k] && lines[k]<at-0.5f*u) {
+                return "a branch past a line that is free";
+            }
+        }
+    }
+    return {};
+}
+
+// What is wrong with where a git graph's commits and names are, from left to
+// right or in a log: they aren't in the order that they were made in, or not
+// in their branches' lines, or a name isn't where its branch begins. A step
+// is the least from a commit to one that comes from it, along the page.
+static Str dgcplaced(Arena *a, GitGraph *g, DgcMark *o, b32 log, f32 step, f32 u)
+{
+    i32  n    = g->ncommits;
+    i32  rows = n + g->nbranches;
+    f32  up   = g->dir==GD_BT ? -1.0f : 1.0f;
+    f32 *at   = alloc<f32>(a, rows);
+    b32 *is   = alloc<b32>(a, rows);
+    for (i32 i = 0; i < n; i++) {
+        GgCommit *c   = g->commits + i;
+        ChartPt   p   = dgcmiddle(o + i);
+        ChartPt   own = dgcmiddle(o + g->branches[c->branch].first);
+        f32       off = log ? p.x - own.x : p.y - own.y;
+        at[c->row] = log ? up*p.y : p.x;
+        is[c->row] = 1;
+        if (off>0.5f*u || off<-0.5f*u) {
+            return "a commit isn't in its branch's line";
+        } else if ((c->parent>=0 && p.x<dgcmiddle(o + c->parent).x+step-u && !log) ||
+                   (c->other>=0  && p.x<dgcmiddle(o + c->other).x+step-u  && !log)) {
+            return "a commit isn't after what it comes from";
+        }
+    }
+    for (i32 i = 0; i < g->nbranches; i++) {
+        GgBranch *on = g->branches[i].base<0 ? 0 : g->branches + g->commits[g->branches[i].base].branch;
+        if (on && on->color==g->branches[i].color) {
+            return "a branch in the color of what it begins on";
+        }
+        for (i32 k = 0; k < g->nbranches; k++) {
+            GgBranch *b = g->branches + i;
+            GgBranch *c = g->branches + k;
+            if (i==k || b->first<0 || c->first<0) {
+                continue;
+            }
+            ChartPt p   = dgcmiddle(o + b->first);
+            ChartPt q   = dgcmiddle(o + c->first);
+            f32     off = log ? q.x - p.x : q.y - p.y;
+            b32     one = off<0.5f*u && off>-0.5f*u;
+            if (one && (g->apart || (!b->over && !c->over && g->nbranches<=GG_LANES))) {
+                return "a branch in a line that isn't free";
+            } else if (g->apart && b->order<c->order && off<0) {
+                return "branches not in the order given";
+            }
+        }
+    }
+    for (i32 i = 0; i<g->nbranches && g->names; i++) {
+        GgBranch *b = g->branches + i;
+        ChartPt   p = dgcmiddle(o + n + i);
+        if (log) {
+            at[b->row] = up*p.y;
+            is[b->row] = 1;
+        } else if (b->base >= 0) {
+            f32 x = o[n+i].b.x0 - dgcmiddle(o + b->base).x;
+            if (x<2*u || x>16*u) {
+                return "a name isn't where its branch begins";
+            }
+        } else if (b->first>=0 && !(o[n+i].b.x1<o[b->first].b.x0)) {
+            return "a name isn't before its first commit";
+        }
+    }
+    f32 last = -1e9f;
+    for (i32 i = 0; i<rows && (log || !g->parallel); i++) {
+        if (is[i] && at[i]<=last+u) {
+            return "not in time's order";
+        }
+        last = is[i] ? at[i] : last;
+    }
+    return {};
+}
+
+// What is wrong with a git graph's scene for a room so wide: it hasn't a
+// mark for each commit and then for each branch's name, or one isn't found
+// where it is; marks, names or tags are over each other, or a text over one
+// that isn't its own; something isn't said, or not beside its commit; or
+// what its lines and its places have to be isn't so. Empty if nothing is.
+static Str dgcgit(Arena *a, Diagram *d, ChartScene *s, ChartMeasure *m, f32 width, f32 unit)
+{
+    GitGraph *g     = d->git;
+    DgPlan    plan  = dgclaid(*a, d, m, width, unit);
+    b32       log   = plan.git.log;
+    i32       n     = g->ncommits;
+    i32       marks = n + (g->names ? g->nbranches : 0);
+    i32       all   = marks;
+    b32       small = 0;    // some text was too small to read, and left out
+    f32       u     = s->w/(plan.x1 - plan.x0);  // how large a unit is drawn
+    DgcMark  *o     = alloc<DgcMark>(a, (iz)marks + g->ntags);
+    if (s->nhits != marks) {
+        return "not a mark for each commit and branch";
+    }
+    for (i32 i = 0; i < s->len; i++) {
+        ChartItem *it = s->items + i;
+        small |= it->kind==CI_TEXT && !it->text.len;
+    }
+    for (i32 i = 0; i < marks; i++) {
+        ChartHit  *h   = s->hits + i;
+        ChartItem *it  = s->items + h->item;
+        i32        end = i+1<marks ? h[1].item : (i32)s->len;
+        Str        t   = i<n ? g->commits[i].tip : g->branches[i-n].tip;
+        i32        of  = g->branches[i<n ? g->commits[i].branch : i-n].color;
+        if (h->tip.data!=t.data || h->kind!=CH_BOX || h->item<0 || h->item>=end ||
+                (it->kind!=CI_RECT && it->kind!=CI_CIRCLE) || it->paint.kind!=CP_SERIES ||
+                it->paint.index!=of) {
+            return "a mark isn't what it stands for";
+        } else if (chartpick(s, (h->x0 + h->x1)/2, (h->y0 + h->y1)/2, unit) != i) {
+            return "a mark isn't found where it is";
+        }
+        o[i] = dgcmark(it, i);
+        i32 tags = i<n ? g->commits[i].ntags : 0;
+        i32 segs = 0;
+        i32 path = 0;
+        i32 in   = 0;  // marks in the mark
+        b32 id   = 0;  //   or a text
+        for (i32 q = h->item+1; q < end; q++) {
+            ChartItem *part = s->items + q;
+            segs += part->kind == CI_SEGMENT;
+            path += part->kind == CI_PATH;
+            in   += (part->kind==CI_RECT || part->kind==CI_CIRCLE) && part->paint.kind==CP_SERIES &&
+                    part->paint.opacity>0.5f;  // others fill the next mark
+            if (part->kind==CI_TEXT && part->text.len) {
+                DgcBox b = dgctextbox(m, part);
+                id |= b.x0>o[i].b.x0 && b.x1<o[i].b.x1 && b.y0>o[i].b.y0 && b.y1<o[i].b.y1;
+            }
+            if (part->kind==CI_RECT && part->paint.kind==CP_TEXT) {
+                if (!tags--) {
+                    return "a tag too many";
+                }
+                o[all++] = dgcmark(part, i);
+            }
+            for (i32 k = 0; k<part->npts || (part->kind==CI_SEGMENT && k<2); k++) {
+                ChartPt p = part->npts ? part->pts[k] :
+                            k          ? ChartPt{part->x1, part->y1} : ChartPt{part->x0, part->y0};
+                if (dgcapart(o + i, {p.x, p.y, p.x, p.y}) > -u) {
+                    return "a sign past its mark";
+                }
+            }
+        }
+        if (i<n && (segs!=(g->commits[i].type==GGL_REVERSE && g->commits[i].kind!=GGC_PICK ? 2 : 0) ||
+                    path!=(g->commits[i].kind==GGC_PICK))) {
+            return "a mark without its sign";
+        }
+        GgCommit *c     = i<n ? g->commits + i : 0;
+        b32       merge = c && c->kind==GGC_MERGE;
+        i32       want  = !c                 ? in                          :
+                          merge              ? id || c->type!=GGL_REVERSE  :
+                          c->kind==GGC_PICK  ? 2                           :  // the cherries
+                                               c->type==GGL_HIGHLIGHT && !id;
+        if (!small && in!=want) {
+            return merge ? Str("not to be seen that it is a merge") : "a mark in a mark";
+        } else if (c && id && it[-1].paint.opacity>0.5f) {
+            return "an id on a dark mark";
+        }
+        if (tags > 0) {
+            return "a tag is missing";
+        }
+    }
+
+    if (u < 0.1f*unit) {
+        return {};  // points this near to others are left out (dgpoint)
+    }
+
+    Str bad = dgcjoined(a, g, s, o, all, log, u);
+    bad = bad.len ? bad : dgcplaced(a, g, o, log, (s->any ? 46 : 18)*u, u);
+    bad = bad.len ? bad : dgcshared(a, g, o, log, u);
+    if (bad.len) {
+        return bad;
+    }
+    for (i32 i = 0; i < all; i++) {
+        for (i32 j = 0; j < i; j++) {
+            f32    e = i<n ? 4*u : 0;  // some of the line is seen between two commits
+            DgcBox b = {o[j].b.x0 - e, o[j].b.y0 - e, o[j].b.x1 + e, o[j].b.y1 + e};
+            if (dgcover(o[i].b, b, 0.1f*u)) {
+                return i<n ? Str("two commits meet") : i<marks ? Str("a name on a mark") : "a tag on a mark";
+            }
+        }
+    }
+
+    for (i32 i = 0; i < marks; i++) {
+        i32        end    = i+1<marks ? s->hits[i+1].item : (i32)s->len;
+        ChartItem *it     = s->items + s->hits[i].item;
+        b32        beside = 0;  // there is a text of its own
+        for (ChartItem *q = it; q < s->items + end; q++) {
+            if (q->kind!=CI_TEXT || q->font==CHART_BOLD || !q->text.len) {
+                continue;
+            }
+            DgcBox b   = dgctextbox(m, q);
+            DgcBox at  = b;  // it, or the tag that it is in
+            b32    own = 1;
+            for (i32 j = 0; j < all; j++) {
+                b32 in = b.x0>=o[j].b.x0 && b.x1<=o[j].b.x1 &&
+                         b.y0>=o[j].b.y0-0.5f*u && b.y1<=o[j].b.y1+0.5f*u;
+                if (dgcover(b, o[j].b, 0.5f*u) && (o[j].of!=i || !in)) {
+                    return dgcbad(a, o[j].of==i ? Str("past its mark") : Str("over a mark"), q->text);
+                } else if (in) {
+                    own = 0;
+                    at  = o[j].b;
+                }
+            }
+            DgcBox wide = {b.x0 - u, b.y0 - u, b.x1 + u, b.y1 + u};
+            for (i32 j = 0; j < s->hits[0].item; j++) {
+                if (s->items[j].npts && dgcthrough(s->items + j, wide, 0.1f*u)) {
+                    return dgcbad(a, "a line close to", q->text);
+                }
+            }
+            if (i<n && (log ? own && !beside && (at.y0>o[i].b.y1 || at.y1<o[i].b.y0) :
+                              at.x0>o[i].b.x1+12*u || at.x1<o[i].b.x0-12*u)) {
+                return dgcbad(a, "not beside its commit", q->text);
+            }
+            f32 off = (at.x0 + at.x1)/2 - dgcmiddle(o + i).x;
+            for (i32 j = 0; j<n && i<n && !log && (off>u || off<-u); j++) {
+                b32 by   = o[j].b.x1>at.x0+u && o[j].b.x0<at.x1-u;
+                f32 down = dgcmiddle(o + i).y - dgcmiddle(o + j).y;
+                if (j!=i && by && down<0.5f*u && down>-0.5f*u) {
+                    return dgcbad(a, "by another commit", q->text);
+                }
+            }
+            beside |= own;
+        }
+
+        GgCommit *c    = i<n ? g->commits + i : 0;
+        Str      *says = alloc<Str>(a, c ? (iz)c->ntags + 2 : 1);
+        i32       len  = 0;
+        b32       ok   = small;
+        for (i32 way = 0; way<2 && c && !ok; way++) {
+            len = 0;
+            if (g->labels) {
+                says[len++] = way && log && c->says.len ? c->says : c->id;
+                says[len++] = c->label;
+            }
+            for (i32 t = 0; t < c->ntags; t++) {
+                says[len++] = g->tags[c->tag + t];
+            }
+            ok = dgcsays(it, s->items + end, says, len);
+        }
+        if (!c) {
+            says[0] = g->branches[i-n].name;
+            ok      = small || dgcsays(it, s->items + end, says, 1);
+        } else if (log && g->labels && c->says.len && !small) {
+            ok &= beside || o[i].b.x1-o[i].b.x0>21*u;  // a log says that it is a merge
+        }
+        if (!ok) {
+            return dgcbad(a, "not all is said of", c ? c->tip : g->branches[i-n].tip);
+        }
+    }
+    return {};
 }
 
 
@@ -1467,6 +2063,142 @@ static Str dgcflows(Arena *a, u64 seed)
     return finish(&g->b);
 }
 
+static Str dgcid(DgcGen *g, Arena *a, i32 i, b32 bare)  // a commit's
+{
+    Buf keep = g->b;
+    g->b = Buf(a, 64);
+    putbyte(&g->b, 'c');
+    print(&g->b, (i64)i);
+    if (!bare && !dgcpick(g, 6)) {
+        putbyte(&g->b, ' ');
+        dgcwords(g, dgcpick(g, 5) ? 3 : 14);
+    }
+    Str r = finish(&g->b);
+    g->b = keep;
+    return r;
+}
+
+// A valid git graph: up to 50 steps with up to 14 branches or now and then
+// 150 with 50, in any direction, with ids, messages, tags and types, merges,
+// cherry-picks and settings; now and then nearly every step is a new branch,
+// or on another one.
+static Str dgcgraph(Arena *a, u64 seed)
+{
+    static Str const heads[] = {
+        "gitGraph", "gitGraph:", "gitGraph", "gitGraph LR:", "gitGraph TB:", "gitGraph BT:", "gitGraph",
+    };
+    static Str const settings[] = {
+        "'parallelCommits': true", "'showBranches': false", "'showCommitLabel': false",
+        "'mainBranchOrder': 3", "'mainBranchName': 'trunk'",
+    };
+    static Str const types[] = {" type: REVERSE", " type: HIGHLIGHT", " type: NORMAL"};
+    enum : i32 { STEPS = 150, BRANCHES = 50 };
+    DgcGen gen = {};
+    DgcGen *g  = &gen;
+    Str    names[BRANCHES] = {"main"};
+    i32    head[BRANCHES];  // each one's last commit, or -1
+    Str    ids[STEPS];
+    i32    nids = 0;
+    g->rng = seed*0x9e3779b97f4a7c15u + 12;
+    for (i32 i = 1; i < BRANCHES; i++) {
+        g->b = Buf(a, 64);
+        dgcname(g, i);
+        if (!dgcpick(g, 3)) {
+            putbyte(&g->b, dgcpick(g, 2) ? '/' : '-');
+            dgcwords(g, 1);
+        }
+        names[i] = finish(&g->b);
+    }
+    g->b = Buf(a, 1<<12);
+    if (!dgcpick(g, 6)) {
+        print(&g->b, "---\ntitle: ");
+        dgcwords(g, 12);
+        print(&g->b, "\n---\n");
+    }
+    if (!dgcpick(g, 3)) {
+        i32 k    = dgcpick(g, countof(settings));
+        i32 also = dgcpick(g, countof(settings));
+        names[0] = k==4 || also==4 ? Str("trunk") : names[0];
+        print(&g->b, "%%{init: {'gitGraph': {");
+        print(&g->b, settings[k]);
+        print(&g->b, also!=k ? Str(", ") : Str(""));
+        print(&g->b, also!=k ? settings[also] : Str(""));
+        print(&g->b, "}}}%%\n");
+    }
+    print(&g->b, heads[dgcpick(g, countof(heads))]);
+    putbyte(&g->b, '\n');
+    i32 steps = 1 + dgcpick(g, dgcpick(g, 3) ? 16 : dgcpick(g, 16) ? 50 : STEPS);
+    i32 most  = steps>50 ? (i32)BRANCHES : 14;
+    i32 mood  = dgcpick(g, 6);  // 0: mostly branches, 1: mostly merges, 2: picks, 3: ids are short
+    i32 text  = dgcpick(g, 3);  // of what ids and messages there are
+    i32 n     = 1;
+    i32 on    = 0;
+    b32 some  = 0;              // there is a commit
+    head[0] = -1;
+    for (i32 i = 0; i < steps; i++) {
+        i32 what = dgcpick(g, 12);  // 0: branch, 1: checkout, 2: merge, 3: pick, else commit
+        what = mood<3 && dgcpick(g, 2) ? (mood ? mood + 1 : 0) : what;
+        i32 other = dgcpick(g, n);
+        Str pick  = nids ? ids[dgcpick(g, nids)] : Str{};
+        if (what==0 && n<most) {
+            print(&g->b, dgcpick(g, 5) ? Str("branch ") : Str("checkout -b "));
+            print(&g->b, names[n]);
+            if (!dgcpick(g, 12)) {
+                print(&g->b, " order: ");
+                print(&g->b, (i64)dgcpick(g, 6) - 1);
+            }
+            head[n] = head[on];
+            on      = n++;
+        } else if (what==1 || (what==2 && (other==on || head[other]<0))) {
+            print(&g->b, dgcpick(g, 3) ? Str("checkout ") : Str("switch "));
+            print(&g->b, names[other]);
+            on = other;
+        } else {
+            b32 id = 0;
+            if (what == 2) {
+                print(&g->b, "merge ");
+                print(&g->b, names[other]);
+                id = !dgcpick(g, 3);
+            } else if (what==3 && pick.len) {
+                print(&g->b, "cherry-pick id: \"");
+                print(&g->b, pick);
+                print(&g->b, "\"");
+            } else {
+                print(&g->b, "commit");
+                id   = text && dgcpick(g, 8);
+                what = 4;
+            }
+            if (id) {
+                ids[nids] = dgcid(g, a, i, mood==3);
+                print(&g->b, " id: \"");
+                print(&g->b, ids[nids++]);
+                print(&g->b, "\"");
+            }
+            if (text!=1 && dgcpick(g, what==3 ? 2 : 4)) {
+                print(&g->b, " msg: \"");
+                print(&g->b, dgcpick(g, 12) ? Str("") : Str("3f9c2d1 "));
+                dgcwords(g, dgcpick(g, 6) ? 5 : 20);
+                for (i32 k = dgcpick(g, 20) ? 0 : 1 + dgcpick(g, 4); k > 0; k--) {
+                    print(&g->b, "<br/>");
+                    dgcwords(g, 6);
+                }
+                print(&g->b, "\"");
+            }
+            for (i32 t = dgcpick(g, 5) ? 0 : 1 + dgcpick(g, dgcpick(g, 5) ? 2 : 6); t > 0; t--) {
+                print(&g->b, " tag: \"v");
+                dgcwords(g, dgcpick(g, 5) ? 1 : 6);
+                print(&g->b, "\"");
+            }
+            print(&g->b, what!=3 && !dgcpick(g, 6) ? types[dgcpick(g, countof(types))] : Str(""));
+            head[on] = i;
+            some     = 1;
+        }
+        putbyte(&g->b, '\n');
+    }
+    print(&g->b, some && dgcpick(g, 2) ? Str("") : Str("commit\n"));
+    return finish(&g->b);
+}
+
 // A pie: up to 14 slices, some of nothing or nearly, some of one name.
 static Str dgcpie(Arena *a, u64 seed)
 {
@@ -1687,8 +2419,8 @@ static Str dgcxychart(Arena *a, u64 seed)
 }
 
 enum : i32 {
-    DGC_SEQUENCE, DGC_FLOW, DGC_STATE, DGC_CLASS, DGC_ER, DGC_MIND, DGC_SANKEY, DGC_PIE, DGC_GANTT,
-    DGC_XY, DGC_KINDS,
+    DGC_SEQUENCE, DGC_FLOW, DGC_STATE, DGC_CLASS, DGC_ER, DGC_MIND, DGC_SANKEY, DGC_GIT, DGC_PIE,
+    DGC_GANTT, DGC_XY, DGC_KINDS,
 };
 
 // A random diagram of a kind.
@@ -1701,6 +2433,7 @@ static Str dgcsource(Arena *a, i32 kind, u64 seed)
     case DGC_ER:     return dgcer(a, seed);
     case DGC_MIND:   return dgcmind(a, seed);
     case DGC_SANKEY: return dgcflows(a, seed);
+    case DGC_GIT:    return dgcgraph(a, seed);
     case DGC_PIE:    return dgcpie(a, seed);
     case DGC_GANTT:  return dgcgantt(a, seed);
     case DGC_XY:     return dgcxychart(a, seed);

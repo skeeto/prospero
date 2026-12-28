@@ -154,8 +154,9 @@
 // Diagrams: Mermaid source (tests/diagramfuzz/ has seeds,
 // tests/diagramfuzz.dict a dictionary). It parses into a diagram within
 // its limits, whose events name participants and blocks it has, whose
-// boxes, groups and links name groups and boxes, or whose flows name nodes,
-// or fails as a spec does. The spec of one that is a chart is run as above.
+// boxes, groups and links name groups and boxes, whose flows name nodes, or
+// whose commits name branches and commits before them, or fails as a spec
+// does. The spec of one that is a chart is run as above.
 // The others lay out at three widths into scenes no wider than asked, whose
 // items keep a chart's rules, and a small one's those of
 // test/diagramcheck.cpp, test/graphcheck.cpp and test/sankeycheck.cpp, or is
@@ -1841,7 +1842,8 @@ static u64 fuzzdiagramscene(Arena perm, Arena scratch, u64 h, Diagram *d, f32 wi
         return fuzzmix(h, s.why);
     }
     assert(s.len>0 && s.len<=DG_ITEMMAX && s.w<=width+0.1f);
-    assert(s.nhits == (d->sankey ? d->sankey->nnodes + d->sankey->nflows : 0));
+    assert(s.nhits == (d->sankey ? d->sankey->nnodes + d->sankey->nflows :
+                       d->git    ? d->git->ncommits + (d->git->names ? d->git->nbranches : 0) : 0));
     assert(height<=0 || s.h<=height+0.1f);
     fuzzitems(&s, 0.5f*unit);
     fuzzhits(&s, unit);
@@ -1852,7 +1854,8 @@ static u64 fuzzdiagramscene(Arena perm, Arena scratch, u64 h, Diagram *d, f32 wi
         f32 room = height>0 ? 0 : width;
         bad = d->nnodes ? dgcboxes(perm, d, &m, room) :
               d->nmind  ? dgcmindmap(perm, d, &m, room) :
-              d->sankey ? dgcsankey(&t, d, &s, &m, unit) : dgcblocks(perm, d, &m, width);
+              d->sankey ? dgcsankey(&t, d, &s, &m, unit) :
+              d->git    ? dgcgit(&t, d, &s, &m, room, unit) : dgcblocks(perm, d, &m, width);
         assert(!bad.len);
         bad = d->sankey ? dgcflowing(perm, d, &m, width, height) : bad;
         assert(!bad.len);
@@ -1875,6 +1878,7 @@ static void fuzzsequence(Diagram *d)
 {
     assert(d->nparts>0 && d->nparts<=DG_PARTMAX && d->nboxes>=0 && d->nboxes<=DG_PARTMAX);
     assert(d->nevents>=0 && d->nevents<=2*DG_ROWMAX && !d->nnodes && !d->ngroups && !d->nlinks);
+    assert(!d->sankey && !d->git);
     for (i32 i = 0; i < d->nboxes; i++) {
         SeqBox *b = d->boxes + i;
         assert(b->first>=0 && b->first<=b->last && b->last<d->nparts);
@@ -1978,10 +1982,50 @@ static void fuzzsankey(Diagram *d)
     assert(most > 0);
 }
 
+static void fuzzgit(Arena scratch, Diagram *d)
+{
+    GitGraph *g    = d->git;
+    i32       rows = g->ncommits + g->nbranches;
+    i32       tags = 0;
+    b32      *row  = alloc<b32>(&scratch, rows);  // taken by one
+    assert(g->ncommits>0 && g->ncommits<=GG_COMMITMAX && g->nbranches>0 && g->nbranches<=GG_BRANCHMAX);
+    assert(!d->nnodes && !d->nparts && !d->nmind && !d->sankey && !d->spec.len);
+    assert(g->dir==GD_LR || g->dir==GD_TB || g->dir==GD_BT);
+    for (i32 i = 0; i < g->ncommits; i++) {
+        GgCommit *c = g->commits + i;
+        assert(c->kind>=GGC_COMMIT && c->kind<=GGC_PICK && c->type>=GGL_NORMAL && c->type<=GGL_HIGHLIGHT);
+        assert(c->branch>=0 && c->branch<g->nbranches && c->parent>=-1 && c->parent<i);
+        assert(c->other>=-1 && c->other<i && (c->other<0)==(c->kind==GGC_COMMIT));
+        assert(c->merged>=-1 && c->merged<g->nbranches && c->merged!=c->branch);
+        assert((c->merged<0) == (c->kind!=GGC_MERGE));
+        assert(c->row>=0 && c->row<rows && !row[c->row] && (!i || c->row>c[-1].row));
+        assert(c->tag==tags && c->ntags>=0 && c->tip.len>0 && fuzzutf8(c->tip));
+        assert(fuzzutf8(c->id) && fuzzutf8(c->label) && fuzzutf8(c->says));
+        row[c->row] = 1;
+        tags += c->ntags;
+    }
+    assert(tags==g->ntags && tags<=GG_TAGMAX);
+    for (i32 i = 0; i < g->ntags; i++) {
+        assert(g->tags[i].len>0 && fuzzutf8(g->tags[i]));
+    }
+    for (i32 i = 0; i < g->nbranches; i++) {
+        GgBranch *b = g->branches + i;
+        assert(b->row>=0 && b->row<rows && !row[b->row] && (!i || b->row>b[-1].row));
+        assert(b->end>=b->row && b->end<rows && b->from>=-1 && b->from<i);
+        assert(b->base>=-1 && b->base<g->ncommits && (b->base<0 || g->commits[b->base].row<b->row));
+        assert((b->first<0)==(b->last<0) && b->first<=b->last && b->last<g->ncommits);
+        assert(b->first<0 || (g->commits[b->first].branch==i && g->commits[b->last].branch==i));
+        assert(b->merge>=-1 && (b->merge<0 || g->commits[b->merge].merged==i));
+        assert(b->color>=0 && b->color<10 && chartfinite(b->order));
+        assert(b->name.len>0 && fuzzutf8(b->name) && b->tip.len>0 && fuzzutf8(b->tip));
+        row[b->row] = 1;
+    }
+}
+
 // A diagram that is a chart: its spec is one, all of it, as any other.
 static u64 fuzzplot(Arena perm, Arena scratch, Diagram *d, b32 *short_)
 {
-    assert(!d->nnodes && !d->nmind && !d->nparts && !d->sankey && d->spec.len<=CHART_SPECMAX);
+    assert(!d->nnodes && !d->nmind && !d->nparts && !d->sankey && !d->git && d->spec.len<=CHART_SPECMAX);
     Arena      a   = perm;
     Str        why = {};
     ChartSpec *s   = chartparse(&a, scratch, d->spec, CHL_VEGALITE, &why);
@@ -2014,6 +2058,9 @@ static u64 fuzzdiagramrun(Arena perm, Arena scratch, Str src, b32 *short_)
         fuzzmind(d);
     } else if (d->sankey) {
         fuzzsankey(d);
+    } else if (d->git) {
+        Arena t = perm;
+        fuzzgit(t, d);
     } else {
         fuzzsequence(d);
     }

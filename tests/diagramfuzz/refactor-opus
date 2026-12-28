@@ -1,0 +1,20 @@
+gitGraph
+    commit id: "Baseline"
+    branch refactor/parser
+    checkout refactor/parser
+    commit id: "Extract tokenizer"
+    commit id: "Split expression parser"
+    checkout main
+    merge refactor/parser
+    branch refactor/lexer
+    checkout refactor/lexer
+    commit id: "Remove globals"
+    commit id: "Simplify token types"
+    checkout main
+    merge refactor/lexer
+    branch refactor/codegen
+    checkout refactor/codegen
+    commit id: "Add golden tests"
+    commit id: "Introduce emitter interface"
+    checkout main
+    merge refactor/codegen

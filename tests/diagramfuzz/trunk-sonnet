@@ -1,0 +1,21 @@
+%%{init: {'gitGraph': {'mainBranchName': 'trunk'}}}%%
+gitGraph
+    commit
+    commit
+    branch release/2024.1
+    checkout release/2024.1
+    commit id: "fix: crash on start" tag: "2024.1.1"
+    checkout trunk
+    commit
+    commit
+    branch release/2024.2
+    checkout release/2024.2
+    commit id: "fix: timezone bug" tag: "2024.2.1"
+    checkout trunk
+    commit id: "fix: security"
+    checkout release/2024.1
+    cherry-pick id: "fix: security"
+    checkout release/2024.2
+    cherry-pick id: "fix: security"
+    checkout trunk
+    commit

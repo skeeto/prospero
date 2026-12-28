@@ -1,0 +1,15 @@
+gitGraph
+    commit id: "upstream A"
+    commit id: "upstream B"
+    branch fork/main
+    checkout fork/main
+    branch my-feature
+    checkout my-feature
+    commit id: "my change 1"
+    commit id: "my change 2"
+    checkout main
+    commit id: "upstream C"
+    checkout fork/main
+    merge main id: "sync fork"
+    checkout main
+    merge my-feature id: "merge PR"

@@ -1,0 +1,29 @@
+gitGraph
+    commit id: "Start of week"
+    branch feat/search-box
+    checkout feat/search-box
+    commit id: "Add search box"
+    checkout main
+    merge feat/search-box tag: "Mon"
+    branch fix/date-format
+    checkout fix/date-format
+    commit id: "Fix date format"
+    checkout main
+    merge fix/date-format tag: "Tue"
+    branch feat/csv-export
+    checkout feat/csv-export
+    commit id: "Add CSV export"
+    commit id: "Test CSV export"
+    checkout main
+    merge feat/csv-export tag: "Wed"
+    branch feat/dark-mode
+    checkout feat/dark-mode
+    commit id: "Dark mode behind flag"
+    checkout main
+    commit id: "Update dependencies"
+    merge feat/dark-mode tag: "Thu"
+    branch chore/enable-dark-mode
+    checkout chore/enable-dark-mode
+    commit id: "Enable dark mode flag"
+    checkout main
+    merge chore/enable-dark-mode tag: "Fri: release"

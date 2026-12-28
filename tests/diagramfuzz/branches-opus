@@ -1,0 +1,45 @@
+gitGraph
+    commit id: "Initial commit"
+    commit id: "Add stuff"
+    branch develop
+    checkout develop
+    commit id: "WIP"
+    commit id: "More WIP"
+    branch feature/new-ui
+    checkout feature/new-ui
+    commit id: "Start new UI"
+    commit id: "Fix typo"
+    checkout main
+    commit id: "Quick fix on main"
+    checkout develop
+    merge main
+    branch feature/api
+    checkout feature/api
+    commit id: "API draft"
+    commit id: "API draft 2"
+    checkout feature/new-ui
+    merge develop
+    commit id: "Fix merge conflicts"
+    checkout feature/api
+    merge feature/new-ui
+    commit id: "Undo half of the UI"
+    checkout main
+    branch hotfix
+    checkout hotfix
+    commit id: "Hotfix"
+    commit id: "Actually fix it"
+    checkout main
+    merge hotfix
+    checkout develop
+    merge feature/api
+    commit id: "asdf"
+    merge hotfix
+    checkout feature/new-ui
+    commit id: "Final version"
+    commit id: "Final version 2"
+    checkout develop
+    merge feature/new-ui
+    commit id: "Please work"
+    checkout main
+    merge develop tag: "v1.0"
+    commit id: "Fix broken release"

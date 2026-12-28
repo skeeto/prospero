@@ -1,0 +1,20 @@
+gitGraph
+    commit id: "Mon: start"
+    branch login-form
+    commit id: "Mon: form"
+    checkout main
+    merge login-form
+    branch api-cache
+    commit id: "Tue: cache"
+    checkout main
+    commit id: "Tue: typo fix"
+    merge api-cache
+    branch dark-mode
+    commit id: "Wed: theme"
+    commit id: "Thu: toggle"
+    checkout main
+    merge dark-mode
+    branch metrics
+    commit id: "Fri: counters"
+    checkout main
+    merge metrics tag: "weekly release"

@@ -1,0 +1,16 @@
+gitGraph
+commit id: "a"
+branch dev
+commit id: "b" msg: "Some words"
+checkout main
+merge dev id: "m"
+cherry-pick id: "b"
+checkout dev
+cherry-pick id: "a"
+cherry-pick id: "b"
+branch rel
+cherry-pick id: "m" parent: "a" msg: "Taken"
+checkout main
+cherry-pick id: "Taken" tag: "v1"
+checkout rel
+cherry-pick id: "a" tag: "v2" tag: "v3"

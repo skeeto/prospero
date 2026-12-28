@@ -1090,6 +1090,7 @@ static Str istr(Arena *a, i64 v)
 #  include "test/boxes_test.cpp"
 #  include "test/plot_test.cpp"
 #  include "test/xy_test.cpp"
+#  include "test/gitgraph_test.cpp"
 #  include "test/sankey_test.cpp"
 #  include "test/math_test.cpp"
 #  include "test/doc_test.cpp"
@@ -1279,6 +1280,10 @@ int main(int argc, char **argv)
     test_xyscene(&t);
     test_xylabels(&t);
     test_xylimits(&t);
+    test_gitgraphparse(&t);
+    test_gitgraphscene(&t);
+    test_gitgraphrules(&t);
+    test_gitgraphlimits(&t);
     test_sankeycolumns(&t);
     test_sankeyplaces(&t);
     test_sankeyrules(&t);

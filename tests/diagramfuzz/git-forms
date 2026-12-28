@@ -1,0 +1,25 @@
+---
+title: Front
+config:
+  gitGraph:
+    mainBranchName: trunk
+    mainBranchOrder: 2
+    parallelCommits: true
+---
+%% a comment
+gitGraph TB:
+  accTitle: Heard
+  accDescr {
+    of it
+  }
+  commit id: "a" msg: "One\nTwo" tag: "v1" tag: "latest" type: HIGHLIGHT
+  commit "Three" type:REVERSE
+  branch dev order: 3
+  commit id: "3f2a1b9 Fix the crash"
+  branch "a b" order: -1.5
+  commit
+  checkout trunk
+  merge dev id: "m" msg: "Take it" tag: "v2" type: REVERSE
+  checkout "a b"
+  cherry-pick id: "m" parent: "3f2a1b9" tag: "v1.1"
+  cherry-pick id:"3f2a1b9"

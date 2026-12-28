@@ -1,0 +1,16 @@
+%%{init: { "gitGraph": {"mainBranchName": "trunk"}} }%%
+gitGraph
+  commit id: "a"
+  commit id: "b"
+  branch release/2024.1
+  checkout trunk
+  commit id: "c"
+  checkout release/2024.1
+  commit id: "fix 1"
+  checkout trunk
+  commit id: "d"
+  branch release/2024.2
+  checkout release/2024.2
+  commit id: "fix 2"
+  checkout trunk
+  commit id: "e"

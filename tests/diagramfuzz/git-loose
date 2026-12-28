@@ -1,0 +1,17 @@
+gitgraph: LR
+options
+{ "nodeSpacing": 150 }
+end
+commit; commit id="a1", tag: v1 ;; commit -m "x"
+checkout -b fix/a#1
+Commit msg: don't say this #35;1 &amp; more %% not this
+switch master
+merge --no-ff Fix/a#1 "Take it"
+branch fix/a#1
+commit id: "\"q\" \\ 'r'"
+branch rel from master
+commit id: 'x' message: "<b>y</b><br/>z"%% nor this
+cherry-pick a1
+title: The end; checkout new
+commit id: "e83c5163316f89bfbde7d9ab23ca2e25604af290" tags: ""
+cherry-pick e83c msg: "Again"

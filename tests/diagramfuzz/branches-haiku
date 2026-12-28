@@ -1,0 +1,44 @@
+gitGraph
+  commit id: "c01"
+  commit id: "c02"
+  branch feature/a
+  checkout feature/a
+  commit id: "c03"
+  commit id: "c04"
+  checkout main
+  commit id: "c05"
+  branch feature/b
+  checkout feature/b
+  commit id: "c06"
+  commit id: "c07"
+  commit id: "c08" type: REVERSE
+  checkout main
+  commit id: "c09"
+  merge feature/a id: "c10"
+  branch wip/x
+  checkout wip/x
+  commit id: "c11"
+  commit id: "c12"
+  checkout feature/b
+  commit id: "c13"
+  checkout main
+  commit id: "c14"
+  merge feature/b id: "c15"
+  branch hotfix/y
+  checkout hotfix/y
+  commit id: "c16"
+  checkout wip/x
+  commit id: "c17"
+  commit id: "c18"
+  checkout main
+  cherry-pick id: "c16"
+  commit id: "c19"
+  merge hotfix/y id: "c20"
+  branch feature/c
+  checkout feature/c
+  commit id: "c21"
+  commit id: "c22" type: REVERSE
+  checkout main
+  merge wip/x id: "c23"
+  commit id: "c24"
+  merge feature/c id: "c25"

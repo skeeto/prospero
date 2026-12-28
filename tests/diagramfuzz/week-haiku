@@ -1,0 +1,22 @@
+gitGraph
+  commit id: "Mon"
+  branch feat-a
+  checkout feat-a
+  commit id: "a1"
+  checkout main
+  merge feat-a
+  commit id: "Tue"
+  branch feat-b
+  checkout feat-b
+  commit id: "b1"
+  commit id: "b2"
+  checkout main
+  merge feat-b
+  commit id: "Wed"
+  branch fix-c
+  checkout fix-c
+  commit id: "c1"
+  checkout main
+  merge fix-c
+  commit id: "Thu"
+  commit id: "Fri" tag: "release"

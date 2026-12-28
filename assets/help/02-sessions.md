@@ -511,7 +511,7 @@ the chart drawn again if it changed, so a CSV the agent rewrites shows
 anew.
 
 A code block marked `mermaid` shows as the diagram it describes, drawn
-here in the theme's colors. That means ten kinds:
+here in the theme's colors. That means eleven kinds:
 
 - Flowcharts (`flowchart` or `graph`): boxes of every shape in brackets
   and the usual ones by name, subgraphs, each running its own way if it
@@ -546,6 +546,9 @@ here in the theme's colors. That means ten kinds:
   to another, each flow a ribbon as thick as its amount, with what goes
   through a node under its name. Amounts may have a unit, such as
   `$1,200` or `45 TWh`, the same for all.
+- Git graphs (`gitGraph`): commits, merges, cherry-picks and tags, each
+  branch a row in a color of its own, from left to right. With `TB:` or
+  `BT:` it is a log down or up the page, a row per commit.
 
 A diagram wider than the column is laid out again to fit: with its text
 wrapped sooner and, but for a sequence, a mindmap or a Sankey diagram,
@@ -555,16 +558,17 @@ Diagram window shows it as its source has it and at full size, or, with
 Fit, no larger than the window has room for, which a Sankey diagram
 fills; Esc closes it. Point at a ribbon of a Sankey diagram for its
 amount and its share of both its nodes, or at a node for what goes in
-and out of it. A pie, a Gantt chart or an XY chart is a chart: it takes
-the width there is, in the window too, and says what a slice, a task or a
-bar is when you point at it. A color that the source gives a box, a
-Sankey diagram's nodes or flows, or an XY chart's series keeps its hue,
-made to suit the theme; the colors of text and of links (`linkStyle`),
-fonts, themes, icons and `click` are left out. Copy, Source and Diagram
-(or Show diagram) work as a chart's do.
-Any other kind shows its code under a dim line saying so, "Diagram not
-drawn: gitGraph isn't drawn here", and source that can't be read says
-where, "Diagram not drawn: line 4: can't read ...".
+and out of it, and in a git graph at a commit or a branch's name for all
+that is known of it. A pie, a Gantt chart or an XY chart is a chart: it
+takes the width there is, in the window too, and says what a slice, a
+task or a bar is when you point at it. A color that the source gives a
+box, a Sankey diagram's nodes or flows, or an XY chart's series keeps
+its hue, made to suit the theme; the colors of text and of links
+(`linkStyle`), fonts, themes, icons and `click` are left out. Copy,
+Source and Diagram (or Show diagram) work as a chart's do. Any other
+kind shows its code under a dim line saying so, "Diagram not drawn:
+timeline isn't drawn here", and source that can't be read says where,
+"Diagram not drawn: line 4: can't read ...".
 
 Math written as TeX draws as a typeset formula, as KaTeX draws it and
 in its fonts: inline between `$` and `$`, or `\(` and `\)`, and on

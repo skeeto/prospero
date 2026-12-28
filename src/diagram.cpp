@@ -4,8 +4,8 @@
 // or a reason it isn't drawn here (diagramparse); and lay it out at a
 // width, as a scene of chart.cpp's items (diagramscene). Flowcharts,
 // sequence, state, class and entity relationship diagrams, mindmaps, Sankey
-// diagrams, pies, Gantt charts and XY charts are drawn. Every other kind says
-// by name that it isn't.
+// diagrams, git graphs, pies, Gantt charts and XY charts are drawn. Every
+// other kind says by name that it isn't.
 //
 // The parsers take what Mermaid's do, and more where the meaning is
 // plain: the first keyword in any case, a label for a name with spaces
@@ -16,10 +16,12 @@
 // text after a colon, comments after a statement, and a box called end;
 // and in the others names of several words, Name<T> for a class, a type
 // as decimal(10,2), a relation without its role, in a Sankey diagram any
-// letters, a unit and a title, and in an XY chart its statements in any
-// order, values with a unit, and none where one is missing. A statement they
-// can't read is a reason, with its line's number, not a diagram that leaves
-// something out unsaid.
+// letters, a unit and a title, in an XY chart its statements in any order,
+// values with a unit, and none where one is missing, and in a git graph git's
+// own words (switch, checkout -b, commit -m) and a commit named by its
+// message, its tag or how its hash begins. A statement they can't read is a
+// reason, with its line's number, not a diagram that leaves something out
+// unsaid.
 //
 // A sequence is laid out in two passes. Each participant's box, message,
 // note and self message asks for a least distance between two
@@ -47,9 +49,12 @@
 // beside it (mindlayout). A Sankey diagram's nodes are bars in columns, each
 // as high as what flows through it, and sankey.cpp has where they are; here
 // are how far apart the columns stand, the labels between them, and what the
-// mouse can point at (sankeylayout). Pies, Gantt charts and XY charts are
-// chart.cpp's to draw: what is parsed is written as the Vega-Lite spec of a
-// chart.
+// mouse can point at (sankeylayout). A git graph has a row for each branch,
+// and a column for each commit, as wide as its label asks for (ggplan). One
+// that runs down or up the page, or is too wide for its room, is a log: a
+// row for each commit, its text right of all branches. Pies, Gantt charts and
+// XY charts are chart.cpp's to draw: what is parsed is written as the
+// Vega-Lite spec of a chart.
 //
 // Lines are cut where text stands over them, not covered, as what a
 // diagram is drawn on isn't of one color.
@@ -57,8 +62,9 @@
 // Free of ImGui and os_*, without libm, and with nothing static that
 // changes, as chart.cpp is, whose items, measure, reasons and checked
 // allocations it shares: the unit tests and the fuzzer include it. What
-// a source may ask for is bounded (DG_*, XY_*), and room for it is checked
-// first, so too much is a reason ("too large to draw"), never an exit.
+// a source may ask for is bounded (DG_*, XY_*, GG_*), and room for it is
+// checked first, so too much is a reason ("too large to draw"), never an
+// exit.
 //
 // This is free and unencumbered software released into the public domain.
 
@@ -285,6 +291,55 @@ struct Sankey {
     DgTint      tint;   // of SKC_ALL
 };
 
+enum : i32 { GGC_COMMIT, GGC_MERGE, GGC_PICK };         // what a commit is
+enum : i32 { GGL_NORMAL, GGL_REVERSE, GGL_HIGHLIGHT };  // and its type
+
+struct GgCommit {
+    i32 kind;     // GGC_*
+    i32 type;     // GGL_*
+    i32 branch;
+    i32 row;      // among all commits and branches, in the order they were made
+    i32 parent;   // the commit before it, or -1
+    i32 other;    // the last commit of what it merges, or what it was picked
+                  // from, or -1
+    i32 merged;   // the branch it merges, or -1
+    Str id;       // short, as git has it; a cherry-pick's is its source's
+    Str label;    // its message
+    Str says;     // what a log has for it if that is none of its own: merge X
+    i32 tag;      // the first of its tags
+    i32 ntags;
+    Str tip;      // its readout
+};
+
+struct GgBranch {
+    Str name;
+    i32 row;
+    i32 end;      // the last row that has a use for its line
+    i32 base;     // the commit it begins at, or -1
+    i32 from;     // the branch it was made on, or -1
+    i32 first;    // its own first and last commit, or -1
+    i32 last;
+    i32 merge;    // the last commit that merges it, or -1
+    b32 over;     // that is the end of it
+    i32 color;
+    f64 order;
+    Str tip;
+};
+
+struct GitGraph {
+    GgCommit *commits;
+    i32       ncommits;
+    GgBranch *branches;
+    i32       nbranches;
+    Str      *tags;
+    i32       ntags;
+    i32       dir;       // GD_LR, GD_TB or GD_BT
+    b32       apart;     // no two branches may share a row
+    b32       parallel;  // a commit is next to its parents, whatever comes between
+    b32       names;     // the branches' are shown
+    b32       labels;    // and the commits' ids and messages
+};
+
 struct Diagram {
     Str       title;
     Str       name;     // accessible name
@@ -306,6 +361,7 @@ struct Diagram {
     MindNode *mind;     // a mindmap's
     i32       nmind;
     Sankey   *sankey;
+    GitGraph *git;
     iz        textlen;  // bytes of all its text
     Str       spec;     // instead of all these: the Vega-Lite spec of a chart
 };
@@ -8208,14 +8264,897 @@ static Diagram *xyparse(Arena *perm, Arena scratch, DgScan *x, Str rest, Str tit
 }
 
 
+// Parsing git graphs
+//
+// A statement does what git's command of that name does, with the branch that
+// is the current one. What can mean one thing only is drawn, though Mermaid
+// refuses it: a checkout of a branch that was never made, which begins there,
+// or of master, when nothing has said yet what the first one is called; the
+// name of a branch once more, when that is merged; a merge into a branch
+// without commits, or of one that has none of its own; two commits of one id.
+
+enum : i32 {
+    GG_COMMITMAX = 1000,
+    GG_BRANCHMAX = 200,
+    GG_TAGMAX    = 2000,
+};
+enum : i32 {  // what a statement says of what it makes, as bits
+    GGK_ID     = 1,
+    GGK_MSG    = 2,
+    GGK_TAG    = 4,
+    GGK_TYPE   = 8,
+    GGK_PARENT = 16,
+    GGK_ORDER  = 32,
+};
+
+struct GgKey {
+    i32 key;    // GGK_*, or 0 if it is none of those
+    iz  len;    // with its colon, or 0
+};
+
+struct GgText {
+    Str s;      // as it is shown, in scratch
+    iz  end;
+    b32 ok;
+};
+
+struct GgSaid {
+    Str id;     // null data if it doesn't say
+    Str msg;
+    Str type;
+    Str parent;
+    Str order;
+    i32 keys;   // GGK_*, those that it says
+    i32 ntags;  // the last ones in the parser's
+    iz  end;
+};
+
+struct GgParse {
+    PlotParse p;
+    GgCommit *commits;
+    GgSaid   *said;       // of each
+    i32       ncommits;
+    GgBranch *branches;
+    i32      *heads;      // each one's last commit, or where it begins, or -1
+    i32       nbranches;
+    Str      *tags;
+    i32       ntags;
+    i32       nrows;
+    i32       cur;        // the current branch
+    b32       called;     // a statement or a setting says what the first one is
+    b32       used;       //   called, or a statement does
+    b32       ordered;    // a branch has a place it was given
+    i32       doubt;      // the line of a checkout that may be the first one's
+    Str       what;       //   and the name in it
+};
+
+// The key that s begins with, a word and a colon. That may be missing before a
+// quote, or be an equals sign.
+static GgKey ggkey(Str s)
+{
+    static struct { Str name; i32 key; } const keys[] = {
+        {"id",  GGK_ID},  {"msg",  GGK_MSG}, {"message", GGK_MSG},  {"-m",     GGK_MSG},
+        {"tag", GGK_TAG}, {"tags", GGK_TAG}, {"type",    GGK_TYPE}, {"parent", GGK_PARENT},
+        {"order", GGK_ORDER},
+    };
+    GgKey r = {};
+    iz    n = 0;
+    for (; n<s.len && (letter(s[n]) || s[n]=='-'); n++) {}
+    if (!n || n>7) {
+        return r;
+    }
+    Str t     = trimleft(cuthead(s, n));
+    b32 colon = startswith(t, ":");
+    Str next  = startswith(t, "=") ? trimleft(cuthead(t, 1)) : t;
+    b32 quote = next.len && cpin("\"'", next[0]);
+    for (i32 k = 0; k<countof(keys) && (colon || quote); k++) {
+        r.key = equalfold(keys[k].name, takehead(s, n)) ? keys[k].key : r.key;
+    }
+    r.len = colon ? t.data+1 - s.data : r.key ? next.data - s.data : 0;
+    return r;
+}
+
+// Whether a statement ends at i: with the line, a ; or a comment.
+static b32 ggends(Str s, iz i)
+{
+    return i==s.len || s[i]==';' || startswith(cuthead(s, i), "%%");
+}
+
+// The text at i. In quotes a backslash may be before another; without, it goes
+// on to the next key or text in quotes, or if word to a blank, but for a comma
+// before that. Not ok if there is none, or a quote without another, but for
+// one inside a word.
+static GgText ggtext(GgParse *k, Str s, iz i, b32 word)
+{
+    GgText r = {};
+    for (; i<s.len && whitespace(s[i]); i++) {}
+    iz  beg    = i;
+    b32 quoted = i<s.len && (s[i]=='"' || s[i]=='\'');
+    Str text   = {};
+    b32 odd    = 0;
+    if (quoted) {
+        for (i++; i<s.len && s[i]!=s[beg]; i++) {
+            i += s[i]=='\\';
+        }
+        if (i >= s.len) {
+            return r;
+        }
+        Str t = span(s.data+beg+1, s.data+i);
+        u8 *d = chartalloc<u8>(k->p.scratch, t.len);
+        iz  n = 0;
+        if (!d) {
+            plotlarge(&k->p);
+            return r;
+        }
+        for (iz j = 0; j < t.len; j++) {
+            j += t[j]=='\\' && j+1<t.len && cpin("\"'\\", t[j+1]);
+            d[n++] = t[j];
+        }
+        text = {d, n};
+        i++;
+    } else {
+        for (; i<s.len; i++) {
+            b32 ends = ggends(s, i) && !(s[i]==';' && dgentityends(takehead(s, i+1)));
+            b32 part = i>beg && s[i-1]==',';
+            b32 next = (part || (!word && (i==beg || whitespace(s[i-1])))) &&
+                       (cpin("\"'", s[i]) || ggkey(cuthead(s, i)).key);
+            if (ends || next || (word && whitespace(s[i]))) {
+                break;
+            }
+            odd |= s[i]=='"' || (s[i]=='\'' && !(dgletter(s, i-1) && dgletter(s, i+1)));
+        }
+        text = trimright(span(s.data+beg, s.data+i));
+        text = cuttail(text, endswith(text, ","));
+    }
+    r.s   = dgtext(k->p.scratch, text, DGT_FOLDED);
+    r.end = i;
+    r.ok  = r.s.data && (quoted || r.s.len) && !odd;
+    if (!r.s.data) {
+        plotlarge(&k->p);
+    }
+    return r;
+}
+
+// All that a statement says from i on, of those in keys. A text without a key
+// is what plain has. It is in quotes, but for the first if that is an id.
+static GgSaid ggsaid(GgParse *k, Str s, iz i, i32 keys, i32 plain)
+{
+    GgSaid r = {};
+    for (;;) {
+        for (; i<s.len && (whitespace(s[i]) || s[i]==','); i++) {}
+        r.end = i;
+        if (ggends(s, i)) {
+            return r;
+        }
+        Str    rest = cuthead(s, i);
+        GgKey  f    = ggkey(rest);
+        i32    key  = f.len ? f.key : plain;
+        b32    bare = key==GGK_ID && !r.keys && s[i]!='-';
+        b32    bad  = !(key&keys) || (key&r.keys && key!=GGK_TAG) ||
+                      (!f.len && !cpin("\"'", s[i]) && !bare);
+        GgText t    = bad ? GgText{} : ggtext(k, s, i + f.len, key&(GGK_TYPE | GGK_ORDER));
+        if (!t.ok) {
+            plotfail(&k->p, "can't read ", rest);
+            return r;
+        }
+        r.keys |= key;
+        i       = t.end;
+        switch (key) {
+        case GGK_ID:     r.id     = t.s; break;
+        case GGK_MSG:    r.msg    = t.s; break;
+        case GGK_TYPE:   r.type   = t.s; break;
+        case GGK_PARENT: r.parent = t.s; break;
+        case GGK_ORDER:  r.order  = t.s; break;
+        case GGK_TAG:
+            if (t.s.len && k->ntags==GG_TAGMAX) {
+                plotlarge(&k->p);
+                return r;
+            } else if (t.s.len) {
+                k->tags[k->ntags++] = t.s;
+                r.ntags++;
+            }
+            break;
+        }
+    }
+}
+
+// The branch called that, the last one if there were more, or with case aside
+// that of the only such name; else -1.
+static i32 ggfind(GgParse *k, Str name, b32 fold)
+{
+    i32 r = -1;
+    i32 n = 0;
+    for (i32 i = k->nbranches-1; i >= 0; i--) {
+        if (k->branches[i].name == name) {
+            return i;
+        } else if (fold && equalfold(k->branches[i].name, name)) {
+            n += r<0 || k->branches[i].name!=k->branches[r].name;
+            r  = r<0 ? i : r;
+        }
+    }
+    return n==1 ? r : -1;
+}
+
+static b32 ggtrunk(Str name)  // what a first branch is called, mostly
+{
+    return name=="main" || name=="master" || name=="trunk";
+}
+
+// The branch that a statement means, which may say what the first one is
+// called; or -1.
+static i32 ggbranchof(GgParse *k, Str name)
+{
+    i32 r = ggfind(k, name, 1);
+    if (r<0 && !k->called && ggtrunk(name)) {
+        k->branches[0].name = name;
+        r = 0;
+    }
+    k->called |= !r;
+    k->used   |= !r;
+    return r;
+}
+
+// Makes a branch the current one: a new one, unless there is one of that name
+// that is no different, which may be given a place then.
+static void ggbranch(GgParse *k, Str name, GgSaid *said)
+{
+    b32   place = said->order.len > 0;
+    Float order = place ? chartdecimal(said->order, 1) : Float{0, 1};
+    i32   old   = ggfind(k, name, 0);
+    if (!old && !k->called && k->heads[0]<0 && k->cur) {
+        old = -1;  // that was a guess
+    }
+    i32 merge = old<0 ? -1 : k->branches[old].merge;
+    if (!order.ok || !chartfinite(order.val)) {
+        plotfail(&k->p, "can't read order: ", said->order);
+    } else if (old>=0 && k->heads[old]==k->heads[k->cur]) {
+        GgBranch *b = k->branches + old;
+        b->order    = place ? order.val : b->order;
+        k->ordered |= place;
+        k->called  |= !old;
+        k->used    |= !old;
+        k->cur      = old;
+    } else if (old>=0 && (merge<0 || k->commits[merge].other!=k->heads[old])) {
+        plotfail(&k->p, "there is a branch ", name, " already");
+    } else if (k->nbranches == GG_BRANCHMAX) {
+        plotlarge(&k->p);
+    } else {
+        i32       i = k->nbranches++;
+        GgBranch *b = k->branches + i;
+        b->name     = name;
+        b->row      = k->nrows++;
+        b->base     = k->heads[k->cur];
+        b->from     = k->cur;
+        b->first    = b->last = b->merge = -1;
+        b->order    = order.val;
+        k->heads[i] = b->base;
+        k->ordered |= place;
+        k->cur      = i;
+    }
+}
+
+// How long the hash is that an id begins with or is, or 0. One that has no
+// letter, or no digit, may be a number or a word: it counts only if any.
+static iz gghash(Str s, b32 any = 0)
+{
+    iz  n      = 0;
+    b32 alpha  = 0;
+    b32 number = 0;
+    for (; n<s.len && (digit(s[n]) || (s[n]>='a' && s[n]<='f')); n++) {
+        alpha  |= !digit(s[n]);
+        number |= digit(s[n]);
+    }
+    b32 ends = n==s.len || whitespace(s[n]) || s[n]==':';
+    return ends && (any || (alpha && number)) ? n : 0;
+}
+
+// Whether a name is that of the hash which an id begins with or is, or how it
+// begins.
+static b32 gghashof(Str id, Str name)
+{
+    b32 is = startswith(id, name) && gghash(name, 1)==name.len;
+    return is && ((name.len>3 && gghash(id)) || (name.len>6 && gghash(id, 1)==name.len));
+}
+
+// Makes a branch that is there the current one, or begins it if none was made.
+static void ggcheckout(GgParse *k, Str name)
+{
+    i32 i = ggbranchof(k, name);
+    if (i >= 0) {
+        k->cur = i;
+        return;
+    }
+    b32 commit = 0;
+    for (i32 n = 0; n < k->ncommits; n++) {
+        Str id = k->said[n].id;
+        commit |= id==name || (k->commits[n].kind!=GGC_PICK && gghashof(id, name));
+    }
+    for (i32 n = 0; n < k->ntags; n++) {
+        commit |= k->tags[n] == name;
+    }
+    b32 odd = ggtrunk(name) || name=="HEAD" || cut(name, '~').ok || cut(name, '^').ok;
+    if (commit) {
+        plotfail(&k->p, "", name, " is a commit, not a branch");
+    } else if (odd) {
+        plotfail(&k->p, "no branch is called ", name);
+    } else {
+        // It may be what the first one is called, if nothing says that
+        if (k->cur && !k->doubt) {
+            k->doubt = k->p.line;
+            k->what  = name;
+        }
+        GgSaid none = {};
+        ggbranch(k, name, &none);
+    }
+}
+
+// Adds a commit to the current branch, which said tells of.
+static void ggcommit(GgParse *k, GgCommit c, GgSaid *said)
+{
+    if (k->ncommits == GG_COMMITMAX) {
+        plotlarge(&k->p);
+        return;
+    }
+    i32       i = k->ncommits++;
+    GgBranch *b = k->branches + k->cur;
+    c.branch = k->cur;
+    c.row    = k->nrows++;
+    c.parent = k->heads[k->cur];
+    c.tag    = k->ntags - said->ntags;
+    c.ntags  = said->ntags;
+    c.label  = said->msg;
+    if (c.kind != GGC_PICK) {
+        iz hash = gghash(said->id);
+        c.id = said->id;
+        if (hash>=7 && hash<=40 && hash<said->id.len && !said->msg.len) {
+            Str text = cuthead(said->id, hash);  // as git log --oneline has it
+            text    = trimleft(cuthead(text, startswith(text, ":")));
+            text    = trimleft(cuthead(text, 2*(startswith(text, "- ") || startswith(text, ": "))));
+            c.label = text;
+            c.id    = takehead(said->id, hash);
+        }
+    }
+    b->first         = b->first<0 ? i : b->first;
+    b->last          = i;
+    k->heads[k->cur] = i;
+    k->commits[i]    = c;
+    k->said[i]       = *said;
+}
+
+static void ggmerge(GgParse *k, Str name, GgCommit c, GgSaid *said)
+{
+    i32 i = ggbranchof(k, name);
+    if (i < 0) {
+        plotfail(&k->p, "no branch is called ", name);
+    } else if (i == k->cur) {
+        plotfail(&k->p, "can't merge ", name, " into itself");
+    } else if (k->heads[i] < 0) {
+        plotfail(&k->p, "", name, " has no commits yet");
+    } else {
+        c.kind   = GGC_MERGE;
+        c.other  = k->heads[i];
+        c.merged = i;
+        k->branches[i].merge = k->ncommits;
+        ggcommit(k, c, said);
+    }
+}
+
+// Whether a name means a commit: it is its id (4), its message (3), a tag (2),
+// or its hash or how that begins (1).
+static i32 ggmeans(GgParse *k, i32 commit, Str name)
+{
+    GgCommit *c   = k->commits + commit;
+    Str       id  = c->kind==GGC_PICK ? Str{} : k->said[commit].id;
+    b32       tag = 0;
+    for (i32 t = 0; t < c->ntags; t++) {
+        tag |= k->tags[c->tag + t] == name;
+    }
+    return id==name ? 4 : c->label==name ? 3 : tag ? 2 : gghashof(id, name);
+}
+
+// The commit that a name means, by the best of these; the last one if there
+// are more, but one of another branch than the current if there is that.
+// Else -1.
+static i32 ggsource(GgParse *k, Str name)
+{
+    i32 r    = -1;
+    i32 best = 2;
+    for (i32 i = 0; i < k->ncommits; i++) {
+        i32 by = 2*ggmeans(k, i, name) + (k->commits[i].branch != k->cur);
+        if (by >= best) {
+            best = by;
+            r    = i;
+        }
+    }
+    return r;
+}
+
+static void ggpick(GgParse *k, GgCommit c, GgSaid *said)
+{
+    i32 i = ggsource(k, said->id);
+    if (i < 0) {
+        plotfail(&k->p, "no commit is called ", said->id);
+        return;
+    }
+    GgCommit *from = k->commits + i;
+    i32       up[] = {from->parent, from->other};
+    b32       its  = !said->parent.len;
+    for (i32 n = 0; n < 1+(from->kind==GGC_MERGE); n++) {
+        its |= up[n]>=0 && (k->said[up[n]].id==said->parent || ggmeans(k, up[n], said->parent));
+    }
+    if (!its) {
+        plotfail(&k->p, "", said->parent, " isn't a parent of what is picked");
+        return;
+    }
+    c.kind  = GGC_PICK;
+    c.other = i;
+    ggcommit(k, c, said);
+}
+
+// Does what the statement says that line s begins with, and returns what
+// follows it there.
+static Str ggstatement(GgParse *k, Str s)
+{
+    enum : i32 { COMMIT = 1, BRANCH, CHECKOUT, MERGE, PICK };
+    static struct { Str name; i32 kind; } const words[] = {
+        {"commit", COMMIT},   {"branch", BRANCH}, {"checkout",    CHECKOUT},
+        {"switch", CHECKOUT}, {"merge",  MERGE},  {"cherry-pick", PICK},
+    };
+    static Str const types[] = {"NORMAL", "REVERSE", "HIGHLIGHT"};  // GGL_*
+    PlotParse *p    = &k->p;
+    iz         i    = 0;
+    i32        kind = 0;
+    for (; i<s.len && (letter(s[i]) || s[i]=='-'); i++) {}
+    for (i32 n = 0; n < countof(words); n++) {
+        kind = equalfold(words[n].name, takehead(s, i)) ? words[n].kind : kind;
+    }
+    if (!kind && plotsaid(p, s)) {
+        return {};
+    }
+    b32 ok = kind && (ggends(s, i) || whitespace(s[i]) || cpin("\"'", s[i]));
+
+    // checkout -b makes a branch, and what is drawn is a merge without --no-ff
+    Str rest = trimleft(cuthead(s, i));
+    iz  dash = 0;
+    for (; startswith(rest, "-") && dash<rest.len && !whitespace(rest[dash]); dash++) {}
+    Str flag = takehead(rest, dash);
+    if ((kind==CHECKOUT && (flag=="-b" || flag=="-c")) || (kind==MERGE && flag=="--no-ff")) {
+        kind = kind==CHECKOUT ? (i32)BRANCH : kind;
+        i    = flag.data + flag.len - s.data;
+        rest = trimleft(cuthead(s, i));
+    }
+    GgText name = {};
+    if (ok && (kind==BRANCH || kind==CHECKOUT || kind==MERGE)) {
+        name = startswith(rest, "-") ? name : ggtext(k, s, i, 1);
+        i    = name.end;
+        ok   = name.s.len > 0;
+    }
+    if (!ok) {
+        plotfail(p, "can't read ", s);
+        return {};
+    }
+
+    // branch X from Y, or as git has it X Y, begins where that is
+    rest = trimleft(cuthead(s, i));
+    if (kind==BRANCH && !ggends(rest, 0) && rest[0]!=',' && !ggkey(rest).len) {
+        b32    from = equalfold(dgword(rest), "from");
+        GgText base = ggtext(k, s, rest.data-s.data + 4*from, 1);
+        i32    cur  = base.s.len ? ggbranchof(k, base.s) : -1;
+        if (cur < 0) {
+            b32 none = from && base.s.len;
+            plotfail(p, none ? Str("no branch is called ") : Str("can't read "), none ? base.s : s);
+            return {};
+        }
+        k->cur = cur;
+        i      = base.end;
+    }
+
+    i32       all  = GGK_ID | GGK_MSG | GGK_TAG | GGK_TYPE;
+    i32       keys = kind==BRANCH   ? (i32)GGK_ORDER :
+                     kind==CHECKOUT ? 0 :
+                     kind==PICK     ? GGK_ID | GGK_MSG | GGK_TAG | GGK_PARENT : all;
+    GgSaid   said = ggsaid(k, s, i, keys, kind==PICK ? GGK_ID : GGK_MSG);
+    GgCommit c    = {};
+    c.other  = -1;
+    c.merged = -1;
+    for (i32 n = 1; n < countof(types); n++) {
+        c.type = equalfold(types[n], said.type) ? n : c.type;
+    }
+    if (said.type.len && !c.type && !equalfold(types[0], said.type)) {
+        plotfail(p, "can't read type: ", said.type);
+    } else if (kind==PICK && !said.id.len) {
+        plotfail(p, "can't read ", s);
+    }
+    if (p->why->set) {
+        return {};
+    }
+    switch (kind) {
+    case COMMIT:   ggcommit(k, c, &said);        break;
+    case BRANCH:   ggbranch(k, name.s, &said);   break;
+    case CHECKOUT: ggcheckout(k, name.s);        break;
+    case MERGE:    ggmerge(k, name.s, c, &said); break;
+    case PICK:     ggpick(k, c, &said);          break;
+    }
+    return cuthead(s, said.end);
+}
+
+// When each branch is over, and its color, never that of what it begins on:
+// the next one that none has that is still there, or if there is no such,
+// none that has more commits to come.
+static void gglives(GgParse *k)
+{
+    for (i32 i = 0; i < k->ncommits; i++) {
+        GgCommit *c = k->commits + i;
+        k->branches[c->branch].end = c->row;
+        if (c->merged >= 0) {
+            k->branches[c->merged].end = c->row;
+        }
+    }
+    i32 next = 0;
+    for (i32 i = 0; i < k->nbranches; i++) {
+        GgBranch *b = k->branches + i;
+        b->over = b->merge > b->last;
+        b->end  = grmax(b->end, b->row);
+        for (i32 n = i+1; n < k->nbranches; n++) {
+            b->end = k->branches[n].from==i ? grmax(b->end, k->branches[n].row) : b->end;
+        }
+        i32 on   = b->base>=0 ? k->commits[b->base].branch : -1;
+        b32 free = 0;
+        for (i32 all = 0; !free; all++) {
+            for (i32 n = 0; n<10 && !free; n++) {
+                b->color = (next + n)%10;
+                free     = 1;
+                for (i32 o = 0; o < i; o++) {
+                    GgBranch *a    = k->branches + o;
+                    b32       gone = all==2 || (a->end<b->row && (a->over || all));
+                    free &= a->color!=b->color || (o!=on && gone);
+                }
+            }
+        }
+        next = (b->color + 1)%10;
+    }
+}
+
+// The text so far, kept, and none after that.
+static Str ggkeep(GgParse *k, Buf *b)
+{
+    Str s = plotcopy(&k->p, k->p.perm, finish(b));
+    b->len = 0;
+    return s;
+}
+
+static void ggname(Buf *b, Str s)  // on one line, cut if it is long
+{
+    DgName r = {};
+    nameput(&r, s);
+    print(b, {r.buf, r.len});
+}
+
+static void ggsay(Buf *b, Str key, Str s)  // a line of a readout
+{
+    print(b, b->len ? Str("\n") : Str(""));
+    print(b, key);
+    print(b, ": ");
+    ggname(b, s);
+}
+
+static Str ggcalled(GgParse *k, i32 i)  // what a commit is, or empty
+{
+    GgCommit *c = k->commits + i;
+    GgSaid   *s = k->said + i;
+    return s->id.len ? s->id : s->msg.len ? s->msg : c->ntags ? k->tags[c->tag] : Str{};
+}
+
+static i32 ggowns(GgParse *k, i32 branch)  // how many commits it has
+{
+    i32 r = 0;
+    for (i32 i = 0; i < k->ncommits; i++) {
+        r += k->commits[i].branch == branch;
+    }
+    return r;
+}
+
+static void gglist(DgName *r, Str s)  // one more of some names
+{
+    nameput(r, r->len ? Str(", ") : Str(""));
+    nameput(r, s);
+}
+
+// The branches that one was merged into, each once.
+static DgName gginto(GgParse *k, i32 branch)
+{
+    DgName r = {};
+    for (i32 i = 0; i < k->ncommits; i++) {
+        GgCommit *c     = k->commits + i;
+        b32       fresh = c->merged == branch;
+        for (i32 o = 0; o<i && fresh; o++) {
+            fresh = k->commits[o].merged!=branch || k->commits[o].branch!=c->branch;
+        }
+        if (fresh) {
+            gglist(&r, k->branches[c->branch].name);
+        }
+    }
+    return r;
+}
+
+// The readout of a commit, and what stands for it: a pick's id, and what a log
+// has for a pick and for a merge that says nothing itself.
+static void ggcommittexts(GgParse *k, Buf *b, i32 i)
+{
+    static Str const types[] = {"normal", "reverse", "highlight"};  // GGL_*
+    GgCommit *c   = k->commits + i;
+    GgSaid   *s   = k->said + i;
+    GgBranch *on  = k->branches + c->branch;
+    Str       msg = s->msg;
+    if (c->kind == GGC_MERGE) {
+        ggsay(b, "Merge", k->branches[c->merged].name);
+        print(b, " into ");
+        ggname(b, on->name);
+    } else if (c->kind == GGC_PICK) {
+        GgCommit *o = k->commits + c->other;
+        msg   = msg.len ? msg : k->said[c->other].msg;
+        c->id = o->id.len ? o->id : ggcalled(k, c->other);
+        ggsay(b, "Cherry-pick", ggcalled(k, c->other));
+        ggsay(b, "From", k->branches[o->branch].name);
+    }
+    if (c->kind!=GGC_PICK && (s->id.len || (c->kind!=GGC_MERGE && !msg.len))) {
+        ggsay(b, "Commit", s->id.len ? s->id : Str("no id"));
+    }
+    if (msg.len && !(c->kind==GGC_PICK && c->id==msg)) {
+        ggsay(b, "Message", msg);
+    }
+    if (c->kind != GGC_MERGE) {
+        ggsay(b, "Branch", on->name);
+    }
+    if (c->ntags) {
+        DgName tags = {};
+        for (i32 t = 0; t < c->ntags; t++) {
+            gglist(&tags, k->tags[c->tag + t]);
+        }
+        ggsay(b, c->ntags>1 ? Str("Tags") : Str("Tag"), {tags.buf, tags.len});
+    }
+    if (c->type) {
+        ggsay(b, "Type", types[c->type]);
+    }
+    if (s->parent.len) {
+        ggsay(b, "Parent", s->parent);
+    }
+    c->tip = ggkeep(k, b);
+
+    iz hash = gghash(c->id);
+    if (hash>=12 && hash==c->id.len) {
+        print(b, takehead(c->id, 7));
+        print(b, "\xe2\x80\xa6");
+        c->id = ggkeep(k, b);
+    } else if (c->kind==GGC_PICK && c->id.len>DG_NAMEMAX) {
+        ggname(b, c->id);  // it is its source's, that has all of it
+        c->id = ggkeep(k, b);
+    }
+    if (c->kind==GGC_PICK || (c->kind==GGC_MERGE && !c->id.len && !c->label.len)) {
+        print(b, c->kind==GGC_PICK ? Str("cherry-pick ") : Str("merge "));
+        ggname(b, c->kind==GGC_PICK ? c->id : k->branches[c->merged].name);
+        c->says = ggkeep(k, b);
+    }
+}
+
+static void ggbranchtexts(GgParse *k, Buf *b, i32 i)
+{
+    GgBranch *a    = k->branches + i;
+    DgName    into = gginto(k, i);
+    ggsay(b, "Branch", a->name);
+    if (a->base >= 0) {
+        Str at = ggcalled(k, a->base);
+        Str on = k->branches[k->commits[a->base].branch].name;
+        ggsay(b, "From", at.len ? at : on);
+        if (at.len) {
+            print(b, " on ");
+            ggname(b, on);
+        }
+    }
+    print(b, "\nCommits: ");
+    print(b, (i64)ggowns(k, i));
+    if (into.len) {
+        ggsay(b, "Merged into", {into.buf, into.len});
+    }
+    a->tip = ggkeep(k, b);
+}
+
+// The accessible name: the title, else each branch, where it comes from, how
+// many commits it has and what it was merged into, as many as there is room
+// for.
+static Str ggaxname(GgParse *k)
+{
+    enum : iz { MORE = 16 };  // for: and 199 more
+    PlotParse *p = &k->p;
+    DgName     r = {};
+    nameput(&r, p->acctitle.len ? p->acctitle : p->title);
+    b32 list = !r.len;
+    if (list) {
+        namecount(&r, "Git graph, ", k->nbranches, " branch: ", " branches: ");
+    }
+    for (i32 i = 0; i<k->nbranches && list; i++) {
+        GgBranch *b    = k->branches + i;
+        DgName    into = gginto(k, i);
+        DgName    t    = {};
+        nameput(&t, b->name);
+        if (b->base >= 0) {
+            nameput(&t, " from ");
+            nameput(&t, k->branches[k->commits[b->base].branch].name);
+        }
+        namecount(&t, ", ", ggowns(k, i), " commit", " commits");
+        nameput(&t, into.len ? Str(", merged into ") : Str(""));
+        nameput(&t, {into.buf, into.len});
+        nameput(&r, i ? Str("; ") : Str(""));
+        if (i && r.len+t.len+(i+1<k->nbranches ? (iz)MORE : 0)>DG_NAMEMAX) {
+            namecount(&r, "and ", k->nbranches - i, " more", " more");
+            break;
+        }
+        nameput(&r, {t.buf, t.len});
+    }
+    return namekeep(p->perm, &r, p->accdescr);
+}
+
+// Takes the first branch out if it has no commits and nothing speaks of it.
+static void ggunused(GgParse *k)
+{
+    if (k->used || k->branches[0].last>=0) {
+        return;
+    }
+    k->branches++;
+    k->nbranches--;
+    for (i32 i = 0; i < k->nbranches; i++) {
+        k->branches[i].from--;
+        k->branches[i].row--;
+    }
+    for (i32 i = 0; i < k->ncommits; i++) {
+        GgCommit *c = k->commits + i;
+        c->branch--;
+        c->row--;
+        c->merged -= c->merged >= 0;
+    }
+}
+
+// All that was read, in perm, or null with why set.
+static Diagram *ggresult(GgParse *k)
+{
+    PlotParse *p = &k->p;
+    Diagram   *d = chartalloc<Diagram>(p->perm, 1);
+    GitGraph  *r = chartalloc<GitGraph>(p->perm, 1);
+    if (!d || !r) {
+        plotlarge(p);
+        return 0;
+    }
+    for (i32 i = 0; i < k->nbranches; i++) {
+        GgBranch *b = k->branches + i;
+        b->name     = plotcopy(p, p->perm, b->name);
+        d->textlen += b->name.len;
+    }
+    for (i32 i = 0; i < k->ncommits; i++) {
+        GgCommit *c = k->commits + i;
+        c->id       = plotcopy(p, p->perm, c->id);
+        c->label    = plotcopy(p, p->perm, c->label);
+        d->textlen += c->id.len + c->label.len + c->says.len;
+    }
+    for (i32 i = 0; i < k->ntags; i++) {
+        k->tags[i]  = plotcopy(p, p->perm, k->tags[i]);
+        d->textlen += k->tags[i].len;
+    }
+    r->commits   = dgkeep(p->perm, k->commits, k->ncommits);
+    r->ncommits  = k->ncommits;
+    r->branches  = dgkeep(p->perm, k->branches, k->nbranches);
+    r->nbranches = k->nbranches;
+    r->tags      = dgkeep(p->perm, k->tags, k->ntags);
+    r->ntags     = k->ntags;
+    d->git       = r;
+    d->title     = dgcopy(p->perm, p->title);
+    d->name      = ggaxname(k);
+    d->textlen  += d->title.len;
+    if (!r->commits || !r->branches || !r->tags || !d->title.data || !d->name.data) {
+        plotlarge(p);
+    }
+    return p->why->set ? 0 : d;
+}
+
+// A git graph, whose lines follow in x after its first, which ended in rest,
+// and whose frontmatter is front; null with why set.
+static Diagram *ggparse(Arena *perm, Arena scratch, DgScan *x, Str rest, Str title, Str front,
+                        ChartWhy *why)
+{
+    enum : iz { ROOM = 4096 };  // any text here takes less
+    GgParse    k = {};
+    PlotParse *p = &k.p;
+    p->perm    = perm;
+    p->scratch = &scratch;
+    p->x       = x;
+    p->why     = why;
+    p->line    = x->line;
+    p->title   = title.len ? plottext(p, title) : Str{};
+    k.commits  = chartalloc<GgCommit>(&scratch, GG_COMMITMAX);
+    k.said     = chartalloc<GgSaid>(&scratch, GG_COMMITMAX);
+    k.branches = chartalloc<GgBranch>(&scratch, GG_BRANCHMAX);
+    k.heads    = chartalloc<i32>(&scratch, GG_BRANCHMAX);
+    k.tags     = chartalloc<Str>(&scratch, GG_TAGMAX);
+    u8 *room   = chartalloc<u8>(&scratch, ROOM);
+    if (!k.commits || !k.said || !k.branches || !k.heads || !k.tags || !room) {
+        plotlarge(p);
+        return 0;
+    }
+
+    // The first branch is there from the start
+    Str       called = dgconfig(x, front, "mainBranchName");
+    Float     order  = chartdecimal(dgconfig(x, front, "mainBranchOrder"), 1);
+    GgBranch *main   = k.branches;
+    called       = called.len ? plottext(p, called) : Str{};
+    main->name   = called.len ? called : Str("main");
+    main->base   = main->from = main->first = main->last = main->merge = -1;
+    main->order  = order.ok && chartfinite(order.val) ? order.val : 0;
+    k.heads[0]   = -1;
+    k.nbranches  = 1;
+    k.nrows      = 1;
+    k.called     = called.len > 0;
+    k.ordered    = main->order != 0;
+
+    rest = trimleft(cuthead(rest, startswith(rest, ":")));
+    i32 dir = dgdirection(dgword(rest));
+    if (dir != GD_SAME) {
+        rest = trimleft(cuthead(rest, dgword(rest).len));
+        rest = trimleft(cuthead(rest, startswith(rest, ":")));
+    }
+    if (dir == GD_RL) {
+        plotfail(p, "can't draw a git graph from right to left");
+    }
+    for (DgLine l = {rest, 1}; l.ok && !why->set; l = dgline(x)) {
+        p->line = x->line;
+        if (equalfold(l.s, "options") && k.nrows==1) {  // Mermaid 8's settings, up to an end
+            for (; l.ok && !equalfold(l.s, "end"); l = dgline(x)) {}
+            if (!l.ok) {
+                plotfail(p, "no end for its options");
+            }
+            continue;
+        }
+        for (Str s = l.s; s.len && !why->set && !startswith(s, "%%");) {
+            s = startswith(s, ";") ? trimleft(cuthead(s, 1)) : ggstatement(&k, s);
+        }
+    }
+    if (k.doubt && !k.called) {
+        p->line = k.doubt;
+        plotfail(p, "no branch is called ", k.what);
+    } else if (!k.ncommits) {
+        whyset(why, "nothing to draw");
+    }
+    if (why->set) {
+        return 0;
+    }
+
+    ggunused(&k);
+    gglives(&k);
+    Buf b = chartstackbuf(room, ROOM);
+    for (i32 i = 0; i < k.ncommits; i++) {
+        ggcommittexts(&k, &b, i);
+    }
+    for (i32 i = 0; i < k.nbranches; i++) {
+        ggbranchtexts(&k, &b, i);
+    }
+    Diagram *d = ggresult(&k);
+    if (d) {
+        GitGraph *g = d->git;
+        g->dir      = dir==GD_SAME ? (i32)GD_LR : dir;
+        g->parallel = equalfold(dgconfig(x, front, "parallelCommits"), "true");
+        g->apart    = k.ordered || g->parallel;
+        g->names    = !equalfold(dgconfig(x, front, "showBranches"), "false");
+        g->labels   = !equalfold(dgconfig(x, front, "showCommitLabel"), "false");
+    }
+    return d;
+}
+
+
 // Parsing any diagram
 
 // Why a diagram isn't drawn, by its first word, which names its kind.
 static void dgotherkind(ChartWhy *why, Str word)
 {
     static Str const kinds[] = {
-        "gitGraph", "journey", "timeline",
-        "quadrantChart", "requirementDiagram", "requirement", "C4Context",
+        "journey", "timeline", "quadrantChart", "requirementDiagram", "requirement", "C4Context",
         "C4Container", "C4Component", "C4Dynamic", "C4Deployment",
         "block", "block-beta", "packet", "packet-beta", "architecture",
         "architecture-beta", "kanban", "radar", "radar-beta", "treemap",
@@ -8280,6 +9219,8 @@ static Diagram *diagramparse(Arena *perm, Arena scratch, Str src, Str *why)
             r = sankeyparse(perm, scratch, &x, rest, title, front, &w);
         } else if (equalfold(word, "xychart") || equalfold(word, "xychart-beta")) {
             r = xyparse(perm, scratch, &x, rest, title, front, &w);
+        } else if (equalfold(word, "gitGraph")) {
+            r = ggparse(perm, scratch, &x, rest, title, front, &w);
         } else if (kind) {
             r = flowparse(perm, scratch, &x, rest, title, kind, 0, &w);
         } else {
@@ -9819,13 +10760,14 @@ static ChartItem *dgrect(DgDraw *d, ChartPaint p, f32 x0, f32 y0, f32 x1, f32 y1
     return it;
 }
 
-static void dgcircle(DgDraw *d, ChartPaint p, f32 x, f32 y, f32 r, f32 stroke)
+static ChartItem *dgcircle(DgDraw *d, ChartPaint p, f32 x, f32 y, f32 r, f32 stroke)
 {
     ChartItem *it = dgitem(d, CI_CIRCLE, p);
     it->x0     = dgx(d, x);
     it->y0     = dgy(d, y);
     it->r1     = r*d->s;
     it->stroke = stroke*d->s;
+    return it;
 }
 
 static ChartItem *dgseg(DgDraw *d, ChartPaint p, f32 x0, f32 y0, f32 x1, f32 y1, f32 stroke, b32 dash)
@@ -11128,6 +12070,1260 @@ static void sankeydraw(DgDraw *w, Diagram *d, SankeyLayout *l)
 }
 
 
+// Git graphs drawn
+//
+// From left to right a branch is a row, the first one on top. Its commits'
+// texts are over them and all others' under theirs, so between two rows are
+// the texts of the upper one, unless that is the first, and under those the
+// names of branches, each right of where its line turns into its row. One
+// walk along the commits places all of it: each is as far left as what was
+// before it lets it be, in the bands that its mark, its texts and its lines
+// go through: over a row's line, on it, under it, and from there to the next
+// row. So nothing can meet anything else. How loose it is is a number, the
+// largest that lets it fit.
+//
+// What takes more room than there is becomes a log, as are those that go up
+// or down the page: a lane for each branch at the left, a row for each
+// commit and for where each branch begins, and all text right of the lanes.
+
+static f32 const GG_CURVE   = 9;    // a corner's radius
+static f32 const GG_INTO    = 10;   // from where a merge's other line turns to it to its mark
+static f32 const GG_HEAD    = 13;   //   and one with a head,
+static f32 const GG_WIDE    = 3.6f; //   half as wide as that is
+static f32 const GG_CLEAR   = 4;    // from a line to a text
+static f32 const GG_APART   = 8;    // between texts
+static f32 const GG_PAST    = 6;    // between lines up or down
+static f32 const GG_BESIDE  = 5;    //   that are the same commit's
+static f32 const GG_TRACK   = 7;    // between cherry-picks' lines
+static f32 const GG_ROW     = 46;   // between rows, at least
+static f32 const GG_NEAR    = 16;   // texts of two rows less apart are one over the other
+static f32 const GG_WORD    = 110;  // a word that wide is kept whole
+static f32 const GG_TIGHT   = 58;   // the widest a label may be if all is tight,
+static f32 const GG_LOOSE   = 124;  //   or if there is room
+static f32 const GG_SPREAD  = 248;  //   or if there is much beside it and it is long
+static f32 const GG_SPLIT   = 110;  // and a branch's name
+static f32 const GG_NAME    = 190;
+static f32 const GG_SHORT   = 60;   // an id is in its mark if it is so short,
+static f32 const GG_INSIDE  = 80;   //   or this, where most are shorter
+static f32 const GG_NARROW  = 30;   //   and in a log if all are so
+static f32 const GG_ICON    = 13;   // what a cross or cherries take before it
+static f32 const GG_EVENT   = 22;   // a log's row, at least
+static f32 const GG_LANE    = 20;   //   from a lane to the next,
+static f32 const GG_STUB    = 15.4f; //  how far a branch without commits goes on,
+static f32 const GG_COLUMN  = 480;  //   and how wide its text may be
+static f32 const GG_LEAST   = 0.9f; // drawn smaller, it is a log
+
+enum : i32 {
+    GG_LINES = 3,  // a label has more: it takes what room is beside it
+    GG_LANES = 8,  // with more, any branch gives its lane up at its end
+};
+
+enum : i32 { GGB_OVER, GGB_ON, GGB_UNDER, GGB_N };  // a row's bands
+
+struct GgBand {    // as far as the walk is
+    f32 text;      // where the last text in it ends
+    f32 line;      // where the last line through it is
+    f32 aside;     // that text's end if it isn't centered on its commit: no
+                   //   other commit is over it, whose text it would seem to be
+    i32 open;      // the side of a mark that has the last label or tags, or -1
+};
+
+struct GgLine {    // a line of a commit's up or down
+    i32 from, to;  // the bands it goes through
+    f32 dx;        // from the commit's middle
+    f32 wide;      // half as wide as its head, if it has one
+    i32 next;      // another one of it, or -1
+    b32 down;
+    i32 gap;       // it ends in the tracks after that row, or -1
+    f32 x;         // where it is, once it is placed,
+    i32 last;      //   and the last one before it that ends there so, or -1
+};
+
+struct GgSide {    // over a commit, or under it
+    b32 tags;      // its tags are there
+    b32 label;     // and its id and message
+    b32 start;     // a branch's line begins there
+    f32 past;      // its own last line there, or far left
+    f32 x0, x1;    // the texts, from the commit's middle
+    f32 h;
+    b32 mid;       // they are centered on it
+    f32 lo, hi;    // as far as they could go, on the page
+};
+
+struct GgMark {    // a commit, placed
+    f32     x, y;
+    f32     w, h;     // half its mark's width and height
+    DgLines id;       // in that
+    Str     said[2];  // its id or what a log has for it, if beside it, and its message
+    DgLines text[2];  //   wrapped
+    b32     dim;      // that is no message, but the id of what it was picked from
+    GgSide  side[2];
+    i32     lines;    // the first of them, or -1
+    i32     starts;   // the first branch that begins here, or -1
+    b32     down;     // a cherry-pick's line comes from over it
+    i32     gap;      //   out of the tracks after that lane
+    i32     track;    //   from the nearest to its own lane
+    f32     out, in;  //   beside its two commits' middles
+    f32     tx, ty;   // where its texts are: their left or middle, and top
+    f32     hang;     //   its message beside what is before it, not under it
+    b32     mid;
+};
+
+struct GgLane {    // a branch, placed
+    i32     lane;     // its row, or in a log its lane
+    i32     from;     // when it needs that, in half steps
+    i32     till;
+    i32     next;     // another one that begins at the same commit, or -1
+    b32     bare;     // all it has is a name
+    DgLines name;
+    f32     x, y;     // the name's left and middle
+    f32     w, h;
+    f32     end;      // of the line of one without commits
+    f32     at;       // as far as its line is drawn
+};
+
+struct GgTag {
+    DgLines t;
+    f32     x, y, w, h;
+};
+
+struct GgGap {     // after a row or a lane, where cherry-picks' lines are
+    f32 at;        // the first one
+    i32 n[2];      // how many are next to it, and next to the one after it
+    i32 ends[2];   // the last line that ends there from under it, and from over it, or -1
+};
+
+struct GgLayout {
+    GgMark *marks;
+    GgLane *lanes;
+    GgTag  *tags;
+    GgLine *lines;
+    i32     nlines;
+    GgBand *bands;     // a row's one after the other
+    i32     n;         // rows, or lanes
+    f32    *mid;       // where each one's line is
+    f32    *half;      // how much of what is beside that is marks
+    GgGap  *gaps;
+    f32     w, h;
+    i32     most;      // the lines a label has
+    b32     edge;      // one could be wider if there were more room
+    b32     log;
+    b32     up;        // from the bottom up
+    b32     any;       // the same for any greater width
+};
+
+static iz ggroom(Diagram *d)  // that a layout takes at most
+{
+    GitGraph *g     = d->git;
+    iz        texts = 3*(iz)g->ncommits + g->nbranches + g->ntags + 1;
+    return g->ncommits*(iz)(sizeof(GgMark) + 2*sizeof(GgLine) + sizeof(i32)) +
+           g->nbranches*(iz)(sizeof(GgLane) + sizeof(GgLine) + GGB_N*sizeof(GgBand) + sizeof(GgGap) +
+                             3*sizeof(f32)) +
+           g->ntags*(iz)sizeof(GgTag) + 3*(2*d->textlen + 16*texts)*(iz)sizeof(Str) + 1024;
+}
+
+static f32 ggwhole(f32 v) { return (f32)chartceil((f64)v - 1e-3); }
+
+static f32 ggmix(f32 tight, f32 loose, f32 t) { return tight + (loose - tight)*t; }
+
+// Whether ids are in their marks, if they are short: most ordinary commits'
+// are, or in a log all.
+static b32 ggshort(DgFont *f, GitGraph *g, b32 log)
+{
+    i32 n[2]   = {};  // of ordinary commits, and of all
+    i32 fit[2] = {};
+    for (i32 i = 0; i < g->ncommits; i++) {
+        GgCommit *c = g->commits + i;
+        if (c->id.len) {
+            b32 s = dgwidth(f, CHART_SMALL, c->id) <= (log ? GG_NARROW : GG_SHORT)*f->u;
+            n[1]   += 1;
+            fit[1] += s;
+            n[0]   += c->kind == GGC_COMMIT;
+            fit[0] += c->kind==GGC_COMMIT && s;
+        }
+    }
+    i32 k = !n[0];
+    return g->labels && n[k] && (log ? fit[k]==n[k] : 4*(i64)fit[k]>=3*(i64)n[k]);
+}
+
+// What is in each commit's mark and what beside it, and how large the marks
+// are.
+static void ggmarks(Arena *a, DgFont *f, GitGraph *g, GgLayout *l)
+{
+    f32 u    = f->u;
+    b32 in   = ggshort(f, g, l->log);
+    f32 most = (l->log ? GG_NARROW : GG_INSIDE)*u;
+    for (i32 i = 0; i < g->ncommits; i++) {
+        GgCommit *c    = g->commits + i;
+        GgMark   *m    = l->marks + i;
+        b32       icon = c->kind==GGC_PICK || c->type==GGL_REVERSE;
+        b32       big  = c->kind==GGC_PICK || c->type==GGL_HIGHLIGHT;
+        b32       two  = c->kind==GGC_MERGE;
+        m->w      = m->h = big ? 9 : icon || two ? 8 : 6.5f;
+        m->lines  = -1;
+        m->starts = -1;
+        m->side[0].past = m->side[1].past = -1e9f;
+        if (in && c->id.len && !cut(c->id, '\n').ok && dgwidth(f, CHART_SMALL, c->id)<=most) {
+            m->id = dgwrap(a, f, c->id, CHART_SMALL, 2*most);
+            f32 half = m->id.h/u/2;
+            f32 rim  = two ? 3 : 0;  // to a merge's inner outline
+            m->h = dgmax(11, ggwhole(half + 3 + rim/6));
+            f32 r   = m->h - rim;    // round ends that don't cut its corners
+            f32 pad = rim + r - (f32)pdfsqrt((f64)r*r - (f64)half*half) + 0.5f;
+            pad  = dgmax(pad, two ? 8.5f : 6);
+            m->w = dgmax((f32)boxunits(m->id.w + (2*pad + (icon ? GG_ICON : 0))*u, u)/2, m->h);
+        }
+        if (g->labels) {
+            b32 says   = l->log && c->says.len && !m->id.n;
+            m->said[0] = says ? c->says : m->id.n || !c->label.len ? Str{} : c->id;
+            m->said[1] = c->label.len ? c->label : m->id.n || says ? Str{} : c->id;
+            m->dim     = c->kind==GGC_PICK && !c->label.len;
+        }
+    }
+}
+
+// The tags, none wider than wrap.
+static void ggtags(Arena *a, DgFont *f, GitGraph *g, GgLayout *l, f32 wrap)
+{
+    for (i32 i = 0; i < g->ntags; i++) {
+        GgTag *t = l->tags + i;
+        t->t = dgwrap(a, f, g->tags[i], CHART_SMALL, wrap*f->u, 1);
+        t->w = (f32)boxunits(t->t.w + 12*f->u, f->u);
+        t->h = ggwhole(t->t.h/f->u + 2);
+    }
+}
+
+// The branches' names, likewise.
+static void ggnames(Arena *a, DgFont *f, GitGraph *g, GgLayout *l, f32 wrap)
+{
+    for (i32 i = 0; i < g->nbranches; i++) {
+        GgLane *v = l->lanes + i;
+        v->name = g->names ? dgwrap(a, f, g->branches[i].name, CHART_SMALLBOLD, wrap*f->u, 1) : DgLines{};
+        v->w    = v->name.n ? (f32)boxunits(v->name.w + 12*f->u, f->u) : 20;
+        v->h    = v->name.n ? ggwhole(v->name.h/f->u + 2) : 0;
+    }
+}
+
+// A lane for each branch, the first that is free when it needs one. The
+// first branch's is all its own, and one merged for good needs none. All
+// others keep theirs, or with many lanes give them up at their ends too.
+static void gglanes(Arena scratch, GitGraph *g, GgLayout *l)
+{
+    GgLane *v = l->lanes;
+    if (g->apart) {  // in the order given, or that they were made in
+        l->n = g->nbranches;
+        for (i32 i = 0; i < l->n; i++) {
+            f64 order = g->branches[i].order;
+            for (i32 k = 0; k < l->n; k++) {
+                f64 o = g->branches[k].order;
+                v[i].lane += o<order || (o==order && k<i);
+            }
+        }
+        return;
+    }
+    b32 *busy = alloc<b32>(&scratch, (iz)g->nbranches + 1);
+    for (i32 i = 0; i < g->nbranches; i++) {
+        for (i32 all = 0; all<2 && (!all || v[i].lane>=GG_LANES); all++) {
+            for (i32 k = 0; k <= l->n; k++) {
+                busy[k] = !k && i;
+            }
+            for (i32 k = 0; k < i; k++) {
+                b32 gone = v[k].till<=v[i].from && (all || g->branches[k].over);
+                b32 late = v[i].till<=v[k].from && (all || g->branches[i].over);
+                busy[v[k].lane] |= !gone && !late;
+            }
+            for (v[i].lane = 0; busy[v[i].lane]; v[i].lane++) {}
+        }
+        l->n = grmax(l->n, v[i].lane + 1);
+    }
+}
+
+// Cherry-picks' lines run between lanes, next to the one that they go to,
+// each in a track of its own: farther from that than those it runs beside,
+// so that they don't cross.
+static void ggtracks(GitGraph *g, GgLayout *l)
+{
+    for (i32 i = 0; i < g->ncommits; i++) {
+        GgCommit *c = g->commits + i;
+        GgMark   *m = l->marks + i;
+        if (c->kind == GGC_PICK) {
+            i32 from = l->lanes[g->commits[c->other].branch].lane;
+            i32 to   = l->lanes[c->branch].lane;
+            m->down = from<to || (from==to && to);
+            m->gap  = to - m->down;
+            for (i32 k = 0; k < i; k++) {
+                GgMark *o = l->marks + k;
+                if (g->commits[k].kind==GGC_PICK && o->gap==m->gap && o->down==m->down &&
+                        (g->parallel || c->other<k)) {
+                    m->track = grmax(m->track, o->track + 1);
+                }
+            }
+            i32 *n = l->gaps[m->gap].n + m->down;
+            *n = grmax(*n, m->track + 1);
+        }
+    }
+}
+
+// Where a cherry-pick's track is.
+static f32 ggtrack(GgLayout *l, GgMark *m)
+{
+    GgGap *p = l->gaps + m->gap;
+    i32    k = m->down ? p->n[0] + p->n[1] - 1 - m->track : m->track;
+    return p->at + (f32)k*(l->log ? GG_PAST : GG_TRACK);
+}
+
+// One more line of a commit's, dx beside its middle: from its row to
+// another one, as far as before that, to its line or on to it (0 to 2).
+static void ggline(GitGraph *g, GgLayout *l, i32 commit, i32 to, i32 far, f32 dx, f32 wide = 0)
+{
+    GgMark *m    = l->marks + commit;
+    i32     row  = l->lanes[g->commits[commit].branch].lane;
+    b32     down = to > row;
+    GgLine *r    = l->lines + l->nlines;
+    r->from  = down ? GGB_N*row + GGB_UNDER : GGB_N*to + GGB_N - far;
+    r->to    = down ? GGB_N*to - 1 + far    : GGB_N*row + GGB_OVER;
+    r->dx    = dx;
+    r->wide  = wide;
+    r->next  = m->lines;
+    r->down  = down;
+    r->gap   = far ? -1 : to - down;
+    m->lines = l->nlines++;
+    m->side[down].past = dgmax(m->side[down].past, dx + wide);
+}
+
+// What is the same however loose it is: which row each branch has, which
+// side its commits' texts are on, and the lines up and down.
+static GgLayout ggacross(Arena *a, DgFont *f, GitGraph *g)
+{
+    GgLayout r = {};
+    r.marks = alloc<GgMark>(a, g->ncommits);
+    r.lanes = alloc<GgLane>(a, g->nbranches);
+    r.tags  = alloc<GgTag>(a, g->ntags);
+    r.lines = alloc<GgLine>(a, 2*(iz)g->ncommits + g->nbranches);
+    r.bands = alloc<GgBand>(a, GGB_N*(iz)g->nbranches);
+    r.mid   = alloc<f32>(a, g->nbranches);
+    r.half  = alloc<f32>(a, g->nbranches);
+    r.gaps  = alloc<GgGap>(a, g->nbranches);
+    ggmarks(a, f, g, &r);
+    for (i32 i = 0; i < g->nbranches; i++) {
+        GgBranch *b = g->branches + i;
+        GgLane   *v = r.lanes + i;
+        v->from = b->base>=0 ? 2*b->base : 2*grmax(b->first, 0) - 1;
+        v->till = 2*grmax(grmax(b->last, b->merge), grmax(b->base, 0)) + !b->over;
+        v->bare = b->first<0 && b->merge<0;
+    }
+    gglanes(*a, g, &r);
+    ggtracks(g, &r);
+
+    // Branches' lines are first, so that others can be beside them
+    for (i32 i = 0; i < g->nbranches; i++) {
+        GgBranch *b = g->branches + i;
+        GgLane   *v = r.lanes + i;
+        if (b->base >= 0) {
+            GgMark *m = r.marks + b->base;
+            ggline(g, &r, b->base, v->lane, 1, 0);
+            m->side[v->lane > r.lanes[g->commits[b->base].branch].lane].start = 1;
+            v->next   = m->starts;
+            m->starts = i;
+        }
+    }
+    for (i32 i = 0; i < g->ncommits; i++) {
+        GgCommit *c = g->commits + i;
+        GgMark   *m = r.marks + i;
+        if (c->kind == GGC_PICK) {  // as far as the tracks
+            i32 from = r.lanes[g->commits[c->other].branch].lane;
+            i32 to   = r.lanes[c->branch].lane;
+            to       = to!=from ? to : m->down ? from - 1 : from + 1;
+            m->out   = r.marks[c->other].side[to > from].start ? GG_BESIDE : 0;
+            ggline(g, &r, c->other, to, 0, m->out);
+        }
+    }
+    for (i32 i = 0; i < g->ncommits; i++) {
+        GgCommit *c   = g->commits + i;
+        GgMark   *m   = r.marks + i;
+        i32       row = r.lanes[c->branch].lane;
+        if (c->kind == GGC_PICK) {  // and out of them
+            m->in = m->side[!m->down].past>=0 ? -GG_BESIDE - 1 : 0;
+            ggline(g, &r, i, m->down ? row - 1 : row + 1, 0, m->in, GG_WIDE);
+        } else if (c->kind == GGC_MERGE) {
+            ggline(g, &r, i, r.lanes[c->merged].lane, 2, -m->w - GG_INTO);
+        }
+        m->side[row > 0].tags           = c->ntags > 0;
+        m->side[row>0 || r.n==1].label = m->said[0].len || m->said[1].len;
+    }
+    return r;
+}
+
+// A commit's texts on one side of it, its label no wider than wrap.
+static void ggstack(Arena *a, DgFont *f, GitGraph *g, GgLayout *l, i32 commit, i32 side, f32 wrap)
+{
+    GgCommit *c = g->commits + commit;
+    GgMark   *m = l->marks + commit;
+    GgSide   *s = m->side + side;
+    f32       u = f->u;
+    f32       w = 0;
+    s->h = s->label ? 0 : -3;
+    for (i32 i = 0; i<c->ntags && s->tags; i++) {
+        w     = dgmax(w, l->tags[c->tag + i].w);
+        s->h += l->tags[c->tag + i].h + 3;
+    }
+    for (i32 i = 0; i<2 && s->label; i++) {
+        m->text[i] = m->said[i].len ? dgwrap(a, f, m->said[i], CHART_SMALL, wrap*u, 1) : DgLines{};
+        w     = dgmax(w, (f32)boxunits(m->text[i].w, u));
+        s->h += m->text[i].h/u;
+    }
+    s->x0  = dgmax(-w/2, s->past + GG_CLEAR + 1);
+    s->x1  = s->x0 + w;
+    s->mid = s->x0 == -w/2;
+}
+
+// Something is after the last label in a band, which may go on to x.
+static void ggafter(GgLayout *l, GgBand *b, f32 x)
+{
+    if (b->open >= 0) {
+        GgSide *s = l->marks[b->open/2].side + b->open%2;
+        s->hi = dgmin(s->hi, x);
+    }
+}
+
+// The band a branch's name is in, if its line comes from another row.
+static GgBand *ggnameband(GgLayout *l, GgLane *v)
+{
+    return l->bands + GGB_N*v->lane + (v->lane ? GGB_OVER : GGB_UNDER);
+}
+
+// How far right a commit is, at least, for all that is before it and for
+// the lines and names that begin there. before: what is between its mark
+// and the last thing on its line.
+static f32 ggleast(GitGraph *g, GgLayout *l, i32 commit, f32 before, f32 seen)
+{
+    GgCommit *c   = g->commits + commit;
+    GgMark   *m   = l->marks + commit;
+    GgBranch *b   = g->branches + c->branch;
+    i32       row = l->lanes[c->branch].lane;
+    GgBand   *on  = l->bands + GGB_N*row + GGB_ON;
+    f32       r   = dgmax(on->text + seen, on->line + GG_CLEAR) + before + m->w;
+    if (b->first==commit && b->base>=0) {
+        r = dgmax(r, l->marks[b->base].x + GG_CURVE + 3 + m->w);
+    }
+    if (c->kind == GGC_MERGE) {  // its other line has two corners
+        GgMark *o  = l->marks + c->other;
+        b32     to = g->commits[c->other].branch == c->merged;
+        r = dgmax(r, o->x + (to ? o->w + 2 : GG_CURVE + 1) + GG_CURVE + GG_INTO + m->w);
+        r = dgmax(r, on->text + GG_CLEAR + GG_INTO + m->w);
+    } else if (c->kind == GGC_PICK) {
+        r = dgmax(r, l->marks[c->other].x + m->out - m->in + 2*GG_CURVE);
+    }
+    for (i32 i = m->lines; i >= 0; i = l->lines[i].next) {
+        GgLine *s = l->lines + i;
+        for (i32 k = s->from; k <= s->to; k++) {
+            GgBand *o = l->bands + k;
+            r = dgmax(r, dgmax(o->text + GG_CLEAR, o->line + GG_PAST) + s->wide - s->dx);
+        }
+    }
+    for (i32 i = m->starts; i >= 0; i = l->lanes[i].next) {
+        GgLane *v = l->lanes + i;
+        GgBand *o = l->bands + GGB_N*v->lane + GGB_ON;
+        r = dgmax(r, dgmax(o->text, o->line) + GG_CLEAR);
+        r = dgmax(r, ggnameband(l, v)->text + GG_APART - m->side[v->lane>row].past - GG_CLEAR - 1);
+    }
+    return r;
+}
+
+// The same, but from x on, for its lines that end between two rows: not over
+// or under one that ends there from the other row. Those from one row are
+// always one after the other.
+static f32 ggpast(GgLayout *l, GgMark *m, f32 x)
+{
+    for (i32 i = m->lines; i >= 0;) {
+        GgLine *s    = l->lines + i;
+        f32     at   = x + s->dx;
+        f32     to   = at;    // the first place for it so far, from the right,
+        f32     most = 1e9f;  //   and the last before the ones that were seen
+        b32     more = s->gap >= 0;
+        for (i32 k = more ? l->gaps[s->gap].ends[!s->down] : -1; more;) {
+            GgLine *o     = l->lines + k;
+            f32     apart = k<0 ? 0 : GG_PAST + s->wide + o->wide;
+            f32     least = k<0 ? at : dgmax(at, o->x + apart);
+            to   = least<=most ? least : to;
+            more = least > at;
+            most = more ? o->x - apart : most;
+            k    = more ? o->last : -1;
+        }
+        b32 moves = to > at + 0.01f;
+        x = moves ? ggwhole(to - s->dx) : x;
+        i = moves ? m->lines : s->next;
+    }
+    return x;
+}
+
+// All of it placed along the page, from tight (0) to loose (1): how wide it
+// is.
+static f32 ggwalk(Arena *a, DgFont *f, GitGraph *g, GgLayout *l, f32 loose)
+{
+    f32 wrap = ggmix(GG_TIGHT, GG_LOOSE, loose);
+    f32 step = ggmix(18, 46, loose);  // from a commit to the next, at least
+    f32 seen = ggmix(10, 22, loose);  // and of the line between two marks
+    f32 x    = -step;
+    f32 w    = 0;
+    ggtags(a, f, g, l, dgmax(wrap, 60));
+    ggnames(a, f, g, l, ggmix(GG_SPLIT, GG_NAME, loose));
+    for (i32 i = 0; i < GGB_N*l->n; i++) {
+        l->bands[i] = {i%GGB_N==GGB_ON ? -seen : -GG_APART, -1e9f, -1e9f, -1};
+    }
+    for (i32 i = 0; i < l->n; i++) {
+        l->gaps[i].ends[0] = l->gaps[i].ends[1] = -1;
+    }
+    for (i32 i = 0; i < g->nbranches; i++) {
+        GgLane *v = l->lanes + i;
+        if (g->branches[i].base<0 && g->branches[i].first<0) {  // a name, and a little of a line
+            v->x   = 0;
+            v->end = v->w + 24;
+            w      = dgmax(w, v->end);
+            l->bands[GGB_N*v->lane + GGB_ON].text = v->end;
+        }
+    }
+    for (i32 i = 0; i < g->ncommits; i++) {
+        GgCommit *c      = g->commits + i;
+        GgMark   *m      = l->marks + i;
+        GgBranch *b      = g->branches + c->branch;
+        GgLane   *v      = l->lanes + c->branch;
+        GgBand   *row    = l->bands + GGB_N*v->lane;
+        b32       named  = b->first==i && b->base<0;  // its branch's name is before it
+        f32       before = !named || !g->names ? 0 :
+                           v->w + (c->kind==GGC_MERGE ? GG_INTO + GG_CLEAR + 2 : 8);
+        x += step;
+        if (g->parallel) {  // after what it comes from, not after all else
+            f32 p = c->parent<0 ? 0 : l->marks[c->parent].x + step;
+            f32 o = c->other<0  ? 0 : l->marks[c->other].x + step;
+            x = dgmax(p, o);
+        }
+        x = dgmax(x, ggleast(g, l, i, before, seen));
+        for (i32 k = 0; k < 2; k++) {
+            GgSide *s = m->side + k;
+            GgBand *o = row + (k ? GGB_UNDER : GGB_OVER);
+            x = dgmax(x, o->aside + m->w);
+            if (s->tags || s->label) {
+                ggstack(a, f, g, l, i, k, wrap);
+                x = dgmax(x, dgmax(o->text + GG_APART, o->line + GG_CLEAR) - s->x0);
+            }
+        }
+        x = ggpast(l, m, ggwhole(x));
+        m->x             = x;
+        row[GGB_ON].text = x + m->w;
+        w                = dgmax(w, x + m->w);
+        if (named) {
+            v->x = x - m->w - before;
+        }
+        for (i32 n = m->lines; n >= 0; n = l->lines[n].next) {
+            GgLine *s = l->lines + n;
+            for (i32 k = s->from; k <= s->to; k++) {
+                ggafter(l, l->bands + k, x + s->dx - s->wide - GG_CLEAR);
+                l->bands[k].line = dgmax(l->bands[k].line, x + s->dx + s->wide);
+            }
+            if (s->gap >= 0) {
+                i32 *end = l->gaps[s->gap].ends + s->down;
+                s->x    = x + s->dx;
+                s->last = *end;
+                *end    = n;
+            }
+        }
+        for (i32 k = 0; k < 2; k++) {
+            GgSide *s = m->side + k;
+            GgBand *o = row + (k ? GGB_UNDER : GGB_OVER);
+            if (o->aside > -1e9f) {
+                ggafter(l, o, x - m->w);
+            }
+            if (s->tags || s->label) {
+                ggafter(l, o, x + s->x0 - GG_APART);
+                s->lo    = dgmax(o->text + GG_APART, o->line + GG_CLEAR);
+                s->hi    = 1e9f;
+                o->text  = x + s->x1;
+                o->aside = s->mid ? -1e9f : o->text;
+                o->open  = 2*i + k;
+                w        = dgmax(w, o->text);
+            }
+        }
+        for (i32 n = m->starts; n >= 0; n = l->lanes[n].next) {
+            GgLane *o = l->lanes + n;
+            o->x   = x + m->side[o->lane > v->lane].past + GG_CLEAR + 1;
+            o->end = o->x + o->w;
+            if (g->names) {
+                GgBand *s = ggnameband(l, o);
+                ggafter(l, s, o->x - GG_APART);
+                s->text = dgmax(s->text, o->end);
+                w       = dgmax(w, o->end);
+            }
+            if (o->bare) {
+                GgBand *s = l->bands + GGB_N*o->lane + GGB_ON;
+                s->text = dgmax(s->text, o->end);
+                w       = dgmax(w, o->end);
+            }
+        }
+    }
+    return w;
+}
+
+// Labels in several lines spread into what is free beside them, up to where
+// all ends, or up to width.
+static void ggspread(Arena *a, DgFont *f, GitGraph *g, GgLayout *l, f32 loose, f32 width)
+{
+    f32 wrap = ggmix(GG_TIGHT, GG_LOOSE, loose);
+    f32 most = width>0 ? dgmax(width, l->w) : 1e9f;
+    for (i32 i = 0; i < GGB_N*l->n; i++) {
+        l->bands[i].text = -1e9f;
+    }
+    for (i32 i = 0; i < g->ncommits; i++) {
+        GgMark *m = l->marks + i;
+        for (i32 k = 0; k < 2; k++) {
+            GgSide *s   = m->side + k;
+            GgBand *b   = l->bands + GGB_N*l->lanes[g->commits[i].branch].lane + (k ? GGB_UNDER : GGB_OVER);
+            f32     lo  = dgmax(dgmax(s->lo, b->text + GG_APART), 0);
+            f32     hi  = dgmin(s->hi, most);
+            f32     w   = s->mid ? 2*dgmin(m->x - lo, hi - m->x) : hi - m->x - s->x0;
+            f32     any = s->mid ? 2*dgmin(m->x - lo, s->hi - m->x) : s->hi - m->x - s->x0;
+            if (!s->tags && !s->label) {
+                continue;
+            }
+            for (i32 n = 0; n<2 && s->label; n++) {
+                i32 was  = m->text[0].n + m->text[1].n;
+                f32 full = n ? GG_SPREAD : GG_LOOSE;
+                f32 to   = dgmin(w, full);
+                if (was<=(n ? (i32)GG_LINES : 1)) {
+                    continue;
+                }
+                l->edge |= to < dgmin(any, full);
+                if (to > wrap) {
+                    GgMark old = *m;
+                    ggstack(a, f, g, l, i, k, to);
+                    if (m->text[0].n + m->text[1].n>=was || s->x1 - s->x0>w) {
+                        *m = old;
+                    }
+                }
+            }
+            b->text = m->x + s->x1;
+            l->w    = dgmax(l->w, b->text);
+            l->most = grmax(l->most, s->label ? m->text[0].n + m->text[1].n : 0);
+        }
+    }
+}
+
+// The rows down the page, as close as what is under one and what is over
+// the next let them be, and where everything is then.
+static void ggrows(Arena scratch, DgFont *f, GitGraph *g, GgLayout *l)
+{
+    i32  n     = l->n;
+    f32 *over  = alloc<f32>(&scratch, n);  // how high what is there is, past the marks
+    f32 *under = alloc<f32>(&scratch, n);
+    f32 *both  = alloc<f32>(&scratch, n);  // and under the row before it, where they are near
+    f32  top   = 0;                        // how high names on the first line are, from that,
+    f32  foot  = 0;                        //   and on the last one
+    for (i32 i = 0; i < n; i++) {
+        l->half[i] = 6.5f;
+    }
+    for (i32 i = 0; i < g->ncommits; i++) {
+        GgMark *m   = l->marks + i;
+        i32     row = l->lanes[g->commits[i].branch].lane;
+        l->half[row] = dgmax(l->half[row], m->h);
+        for (i32 k = 0; k < 2; k++) {
+            f32 *h = (k ? under : over) + row;
+            *h = m->side[k].tags || m->side[k].label ? dgmax(*h, m->side[k].h + GG_CLEAR) : *h;
+        }
+    }
+    for (i32 i = 0; i<g->nbranches && g->names; i++) {
+        GgLane *v   = l->lanes + i;
+        i32     row = v->lane;
+        if (g->branches[i].base < 0) {  // on the line
+            l->half[row] = dgmax(l->half[row], v->h/2 - 2);
+            top          = row ? top : dgmax(top, v->h/2);
+            foot         = row<n-1 ? foot : dgmax(foot, v->h/2);
+            continue;
+        }
+        f32 *h = (row ? over : under) + row;
+        *h = dgmax(*h, v->h + 3);
+        for (i32 k = 0; k<g->ncommits && row; k++) {
+            GgMark *m = l->marks + k;
+            GgSide *s = m->side + 1;
+            if (l->lanes[g->commits[k].branch].lane==row-1 && (s->tags || s->label) &&
+                    m->x + s->x0<v->end + GG_NEAR && v->x<m->x + s->x1 + GG_NEAR) {
+                both[row] = dgmax(both[row], v->h + 3 + s->h + GG_CLEAR);
+            }
+        }
+        for (i32 k = 0; k<g->nbranches && row==1; k++) {
+            GgLane *o = l->lanes + k;
+            if (!o->lane && g->branches[k].base>=0 && o->x<v->end + GG_NEAR && v->x<o->end + GG_NEAR) {
+                both[row] = dgmax(both[row], v->h + o->h + 6);
+            }
+        }
+    }
+    f32 y = 0;
+    for (i32 i = 0; i < n; i++) {
+        f32 need = over[i];
+        if (i) {
+            i32 tracks = l->gaps[i-1].n[0] + l->gaps[i-1].n[1];
+            f32 up     = over[i];
+            f32 down   = under[i-1];
+            need = dgmax(dgmax(down, up), both[i]);
+            if (tracks) {  // between them
+                up  += (f32)(tracks - 1)*GG_TRACK + (up>0 ? GG_TRACK : GG_HEAD);
+                need = up + (down>0 ? down : GG_HEAD - GG_CURVE);
+            }
+            f32 least = y + GG_ROW;
+            y = dgmax(least, y + l->half[i-1] + need + GG_CURVE + l->half[i]);
+            y = ggwhole(y);
+            l->gaps[i-1].at = y - l->half[i] - up;
+        } else {
+            y = ggwhole(dgmax(need + l->half[i], top));
+        }
+        l->mid[i] = y;
+    }
+    GgGap *last = l->gaps + n-1;
+    f32    down = l->half[n-1] + under[n-1];
+    last->at = y + down + (under[n-1]>0 ? GG_CURVE : GG_HEAD);
+    l->h     = last->n[0] ? last->at + (f32)(last->n[0] - 1)*GG_TRACK + 1 : y + dgmax(down, foot);
+
+    f32 u = f->u;
+    for (i32 i = 0; i < g->ncommits; i++) {
+        GgCommit *c   = g->commits + i;
+        GgMark   *m   = l->marks + i;
+        i32       row = l->lanes[c->branch].lane;
+        m->y = l->mid[row];
+        for (i32 k = 0; k < 2; k++) {
+            GgSide *s    = m->side + k;
+            f32     half = l->half[row] + GG_CLEAR;
+            f32     at   = k ? m->y + half : m->y - half - s->h;
+            f32     text = (m->text[0].h + m->text[1].h)/u;
+            f32     left = m->x + s->x0;
+            if (s->label) {
+                m->mid = s->mid;
+                m->tx  = s->mid ? m->x : left;
+                m->ty  = k ? at + s->h - text : at;
+                at    += k ? 0 : text + 3;
+            }
+            for (i32 t = 0; t<c->ntags && s->tags; t++) {  // the first is next to the mark
+                GgTag *o = l->tags + c->tag + (k ? t : c->ntags-1 - t);
+                o->x = s->mid ? m->x - o->w/2 : left;
+                o->y = at;
+                at  += o->h + 3;
+            }
+        }
+    }
+    for (i32 i = 0; i < g->nbranches; i++) {
+        GgLane *v   = l->lanes + i;
+        f32     off = l->half[v->lane] + 3 + v->h/2;
+        v->y = l->mid[v->lane] + (g->branches[i].base<0 ? 0 : v->lane ? -off : off);
+    }
+}
+
+// A commit's texts in a log, in a column that starts at x and is so wide:
+// how far they go up from its first line's middle, down from it, and right.
+struct GgBlock { f32 over, under, right; };
+static GgBlock ggblock(Arena *a, DgFont *f, GitGraph *g, GgLayout *l, i32 commit, f32 x, f32 wide)
+{
+    GgBlock   r = {};
+    GgCommit *c = g->commits + commit;
+    GgMark   *m = l->marks + commit;
+    f32       u = f->u;
+    f32       h = dglineh(f->m, CHART_SMALL)/u;
+    m->tx = x;
+    for (i32 i = 0; i < 2; i++) {
+        m->text[i] = !m->said[i].len ? DgLines{} :
+                     dgwrap(a, f, m->said[i], CHART_SMALL, (wide - m->hang)*u, 1);
+        if (!i && m->text[0].n==1 && m->said[1].len) {  // side by side if it is short
+            f32 hang = ggwhole(m->text[0].w/u) + 7;
+            m->hang  = hang<=wide/2 ? hang : 0;
+        }
+    }
+
+    // Its tags are after its last line, and those with no room there below
+    DgLines *last  = m->text + (m->text[1].n>0);
+    i32      lines = m->text[1].n + (m->hang>0 ? 0 : m->text[0].n);
+    f32      left  = m->text[1].n ? m->hang : 0;
+    f32      at    = lines ? left + dgwidth(f, CHART_SMALL, last->line[last->n-1])/u + 8 : 0;
+    f32      y     = lines>1 ? (f32)(lines - 1)*h + 0.5f : -1;
+    f32      high  = 0;
+    r.over  = h/2 + (c->ntags && lines<2 ? 3.0f : 1);
+    r.under = (f32)lines*h - h/2 + 3.5f;
+    r.right = lines ? x + dgmax(m->hang + m->text[1].w/u, m->text[0].w/u) : 0;
+    for (i32 i = 0; i < c->ntags; i++) {
+        GgTag *t = l->tags + c->tag + i;
+        if (at>0 && at + t->w>wide) {
+            y    = dgmax(y + high + 2, (f32)lines*h + 1);
+            at   = 0;
+            high = 0;
+        }
+        t->x    = x + at;
+        t->y    = y;
+        at     += t->w + 5;
+        high    = dgmax(high, t->h);
+        r.under = dgmax(r.under, y + high - h/2 + 2.5f);
+        r.right = dgmax(r.right, t->x + t->w);
+    }
+    return r;
+}
+
+// Down the page, or up, in room if it isn't 0.
+static GgLayout gglog(Arena *a, DgFont *f, GitGraph *g, f32 room, b32 up)
+{
+    GgLayout r = {};
+    i32      n = g->ncommits + g->nbranches;
+    f32      u = f->u;
+    r.log     = 1;
+    r.up      = up;
+    r.marks   = alloc<GgMark>(a, g->ncommits);
+    r.lanes   = alloc<GgLane>(a, g->nbranches);
+    r.tags    = alloc<GgTag>(a, g->ntags);
+    r.mid     = alloc<f32>(a, g->nbranches);
+    r.half    = alloc<f32>(a, g->nbranches);
+    r.gaps    = alloc<GgGap>(a, g->nbranches);
+    i32 *rows = alloc<i32>(a, n);  // a commit, or a branch from -1 down
+    ggmarks(a, f, g, &r);
+    for (i32 i = 0; i < g->ncommits; i++) {
+        rows[g->commits[i].row] = i;
+    }
+    for (i32 i = 0; i < g->nbranches; i++) {
+        GgBranch *b = g->branches + i;
+        rows[b->row]    = -1 - i;
+        r.lanes[i].from = 2*b->row;
+        r.lanes[i].till = 2*b->end + 1;
+        r.lanes[i].bare = b->first<0 && b->merge<0;
+    }
+    for (i32 i = 0; i < g->nbranches; i++) {
+        if (g->branches[i].from >= 0) {
+            r.lanes[g->branches[i].from].bare = 0;
+        }
+    }
+    gglanes(*a, g, &r);
+    ggtracks(g, &r);
+
+    // The lanes, with room for the tracks between them
+    for (i32 i = 0; i < r.n; i++) {
+        r.half[i] = 6.5f;
+    }
+    for (i32 i = 0; i < g->ncommits; i++) {
+        f32 *half = r.half + r.lanes[g->commits[i].branch].lane;
+        *half = dgmax(*half, r.marks[i].w);
+    }
+    f32 x = ggwhole(r.half[0]);
+    for (i32 i = 0; i < r.n; i++) {
+        i32 *k      = r.gaps[i].n;
+        f32  after  = x + r.half[i] + (k[0] ? GG_HEAD : 5);
+        f32  tracks = k[0]+k[1] ? (f32)(k[0] + k[1] - 1)*GG_PAST : 0;
+        r.mid[i]     = x;
+        r.gaps[i].at = after;
+        if (i < r.n-1) {
+            f32 next = k[0]+k[1] ? after + tracks + (k[1] ? GG_HEAD : 5) : x + r.half[i] + GG_CURVE;
+            x = ggwhole(dgmax(next + r.half[i+1], x + GG_LANE));
+        } else {
+            x = k[0] ? after + tracks : x + r.half[i];
+        }
+    }
+    r.w = x;
+    x   = ggwhole(x + 14);
+
+    f32 wide = room>0 ? dgmin(dgmax(room - x, 90), GG_COLUMN) : GG_COLUMN;
+    f32 half = dglineh(f->m, CHART_SMALL)/u/2;
+    f32 y    = 0;
+    ggtags(a, f, g, &r, wide - 12);
+    ggnames(a, f, g, &r, wide - 12);
+    for (i32 i = 0; i < n; i++) {
+        i32 at = rows[up ? n-1 - i : i];
+        if (at < 0) {
+            GgLane *v    = r.lanes + (-1 - at);
+            f32     h    = v->name.n ? ggwhole(dgmax(GG_EVENT, v->h + 5)) : 18;
+            b32     last = v->bare && i==(up ? 0 : n-1);  // nothing is where its line goes
+            f32     more = last ? ggwhole(dgmax(GG_STUB + 1 - h/2, 0)) : 0;
+            v->x = x - 2;
+            v->y = ggwhole(y + h/2 + (up ? more : 0));
+            y   += h + more;
+            r.w  = v->name.n ? dgmax(r.w, v->x + v->w) : r.w;
+        } else {
+            GgMark *m = r.marks + at;
+            GgBlock b = ggblock(a, f, g, &r, at, x, wide);
+            f32     h = dgmax(m->h + 3, GG_EVENT/2);
+            m->x  = r.mid[r.lanes[g->commits[at].branch].lane];
+            m->y  = ggwhole(y + dgmax(h, b.over));
+            m->ty = m->y - half;
+            y     = ggwhole(m->y + dgmax(h, b.under));
+            r.w   = dgmax(r.w, b.right);
+            for (i32 t = 0; t < g->commits[at].ntags; t++) {
+                r.tags[g->commits[at].tag + t].y += m->ty;
+            }
+        }
+    }
+    r.h = y;
+    return r;
+}
+
+// A log as wide as it would be if there were more room, or if there isn't so
+// much with all of its text in less.
+static GgLayout gglogin(Arena *a, DgFont *f, GitGraph *g, f32 room)
+{
+    b32      up = g->dir == GD_BT;
+    Arena    k  = *a;
+    GgLayout r  = gglog(&k, f, g, 0, up);
+    r.any = room<=0 || r.w<=room;
+    if (!r.any) {
+        return gglog(a, f, g, room, up);
+    }
+    *a = k;
+    return r;
+}
+
+// From left to right if there is room for it. Otherwise it is made tighter,
+// then smaller, or a log if it would be much smaller, or have labels of many
+// short lines, and that isn't smaller yet.
+static GgLayout ggbest(Arena *a, DgFont *f, GitGraph *g, f32 room)
+{
+    if (g->dir != GD_LR) {
+        return gglogin(a, f, g, room);
+    }
+    GgLayout r   = {};
+    f32      k   = 0;
+    b32      all = 0;  // more room would change nothing
+    if (room<=0 || g->parallel || (f32)g->ncommits*18<=room/GG_LEAST) {
+        f32 loose = 1;
+        r = ggacross(a, f, g);
+        Arena t = *a;
+        if (room>0 && ggwalk(&t, f, g, &r, 1)>room) {
+            loose = 0;
+            t     = *a;
+            f32 hi = ggwalk(&t, f, g, &r, 0)<=room ? 1 : 0;
+            for (i32 i = 0; i<7 && hi>0; i++) {
+                f32 mid = (loose + hi)/2;
+                t = *a;
+                if (ggwalk(&t, f, g, &r, mid) <= room) {
+                    loose = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+        }
+        r.w = ggwalk(a, f, g, &r, loose);
+        ggspread(a, f, g, &r, loose, room);
+        ggrows(*a, f, g, &r);
+        all   = loose>=1 && !r.edge;
+        r.any = all && r.most<=GG_LINES;
+        k     = room>0 ? dgmin(room/r.w, 1) : 1;
+        if (k>=GG_LEAST && r.most<=GG_LINES) {
+            return r;
+        }
+    }
+    GgLayout log = gglogin(a, f, g, room);
+    log.any = log.any && all;
+    return room<=0 || dgmin(room/log.w, 1)>=k ? log : r;
+}
+
+static ChartPaint ggpaint(GitGraph *g, i32 branch, f32 opacity)
+{
+    ChartPaint r = dgpaint(CP_SERIES, opacity);
+    r.index = g->branches[branch].color;
+    return r;
+}
+
+// A line through up to five points, its corners round. A cherry-pick's is
+// dashed.
+static void ggpath(DgDraw *w, ChartPaint p, ChartPt *at, i32 n, b32 pick = 0)
+{
+    enum : i32 { STEPS = 5 };
+    ChartPt *o = w->shape;
+    i32      m = 0;
+    o[m++] = at[0];
+    for (i32 i = 1; i < n-1; i++) {
+        ChartPt b  = at[i];
+        ChartPt u  = {at[i-1].x - b.x, at[i-1].y - b.y};
+        ChartPt v  = {at[i+1].x - b.x, at[i+1].y - b.y};
+        f32     lu = (f32)pdflen(u.x, u.y);
+        f32     lv = (f32)pdflen(v.x, v.y);
+        f32     r  = dgmin(GG_CURVE, dgmin(i==1 ? lu : lu/2, i==n-2 ? lv : lv/2));
+        if (lu<0.01f || lv<0.01f) {
+            continue;
+        }
+        for (i32 k = 0; k <= STEPS; k++) {
+            ChartSinCos s = chartsincos(1.5707963267948966*k/(i32)STEPS);
+            f32         a = r*(1 - (f32)s.sin)/lu;
+            f32         c = r*(1 - (f32)s.cos)/lv;
+            o[m++] = {b.x + a*u.x + c*v.x, b.y + a*u.y + c*v.y};
+        }
+    }
+    o[m++] = at[n-1];
+    ChartItem *it = dgpath(w, CI_PATH, p, o, m, pick ? 1.6f : 2);
+    it->dash = pick ? 4*w->s : 0;
+}
+
+// A cherry-pick's line's head, its tip at p, pointing along v.
+static void gghead(DgDraw *w, ChartPaint c, ChartPt p, ChartPt v)
+{
+    ChartPt b   = {p.x - 7*v.x, p.y - 7*v.y};
+    f32     h   = GG_WIDE;
+    ChartPt o[] = {p, {b.x - h*v.y, b.y + h*v.x}, {b.x + h*v.y, b.y - h*v.x}};
+    dgpath(w, CI_POLY, c, o, countof(o), 0);
+}
+
+// Whether a mark's corners are nearly square.
+static b32 ggsquare(GgCommit *c, GgMark *m)
+{
+    return c->type==GGL_HIGHLIGHT && (m->id.n || c->kind!=GGC_PICK);
+}
+
+// How far over its middle a mark's outline is, d beside that, or how far
+// beside it, d over that.
+static f32 ggedge(GgCommit *c, GgMark *m, f32 d, b32 beside)
+{
+    f64 flat = (f64)m->w - m->h;
+    f64 off  = beside ? d : dgmax(d - (f32)flat, 0);
+    f64 r    = ggsquare(c, m) ? m->h : pdfsqrt((f64)m->h*m->h - off*off);
+    return (f32)(r + (beside ? flat : 0));
+}
+
+// The lines between commits whose rows are so far apart. The nearer ones are
+// drawn over the others, so that of several which leave a commit each one
+// shows its color from where it does.
+static void ggalong(DgDraw *w, GitGraph *g, GgLayout *l, i32 far)
+{
+    for (i32 i = 0; i < g->ncommits; i++) {
+        GgCommit *c    = g->commits + i;
+        GgMark   *m    = l->marks + i;
+        i32       row  = l->lanes[c->branch].lane;
+        i32       from = c->parent<0 ? 0 : l->lanes[g->commits[c->parent].branch].lane;
+        i32       to   = c->other<0  ? 0 : l->lanes[g->commits[c->other].branch].lane;
+        if (c->parent>=0 && (from<row ? row-from : from-row)==far) {
+            GgMark *p   = l->marks + c->parent;
+            f32     y   = p->y + (from<row ? p->h : -p->h);
+            ChartPt o[] = {{p->x, y}, {p->x, m->y}, {m->x - m->w, m->y}};
+            if (!far) {
+                o[1] = {p->x + p->w, m->y};
+            }
+            ggpath(w, ggpaint(g, c->branch, 1), far ? o : o + 1, far ? 3 : 2);
+        }
+        if (c->kind == GGC_MERGE) {
+            GgMark *p   = l->marks + c->other;
+            i32     via = l->lanes[c->merged].lane;
+            f32     y   = l->mid[via];
+            f32     x   = m->x - m->w - GG_INTO;
+            b32     own = g->commits[c->other].branch == c->merged;  // or it has no commits yet
+            ChartPt o[] = {{own ? p->x + p->w : p->x + GG_CURVE, y}, {x, y}, {x, m->y}, {m->x - m->w, m->y}};
+            ChartPt q[] = {{p->x, p->y + (to<via ? p->h : -p->h)}, {p->x, y}, o[0]};
+            if (!own && (to<via ? via-to : to-via)==far) {
+                ggpath(w, ggpaint(g, c->merged, 1), q, countof(q));
+            }
+            if ((via<row ? row-via : via-row) == far) {
+                ggpath(w, ggpaint(g, c->merged, 1), o, countof(o));
+            }
+        } else if (c->kind==GGC_PICK && (to<row ? row-to : to-row)==far) {
+            GgCommit  *s     = g->commits + c->other;
+            GgMark    *p     = l->marks + c->other;
+            f32        y     = ggtrack(l, m);
+            f32        e     = y>m->y ? 1.0f : -1.0f;
+            f32        x0    = p->x + m->out;
+            f32        x1    = m->x + m->in;
+            f32        y0    = p->y + (y>p->y ? 1.0f : -1.0f)*ggedge(s, p, m->out, 0);
+            f32        y1    = m->y + e*(ggedge(c, m, -m->in, 0) + 1);
+            ChartPt    o[]   = {{x0, y0}, {x0, y}, {x1, y}, {x1, y1 + 6*e}};
+            ChartPaint color = ggpaint(g, s->branch, 1);
+            ggpath(w, color, o, countof(o), 1);
+            gghead(w, color, {x1, y1}, {0, -e});
+        }
+    }
+    for (i32 i = 0; i < g->nbranches; i++) {
+        GgBranch  *b     = g->branches + i;
+        GgLane    *v     = l->lanes + i;
+        f32        y     = l->mid[v->lane];
+        ChartPaint color = ggpaint(g, i, 1);
+        if (b->base>=0 && v->bare) {
+            GgMark *p    = l->marks + b->base;
+            i32     from = l->lanes[g->commits[b->base].branch].lane;
+            ChartPt o[]  = {{p->x, p->y + (from<v->lane ? p->h : -p->h)}, {p->x, y}, {v->end, y}};
+            if ((from<v->lane ? v->lane-from : from-v->lane) == far) {
+                ggpath(w, color, o, countof(o));
+            }
+        } else if (b->base<0 && b->first<0 && !far) {
+            ChartPt o[] = {{v->name.n ? v->w + 4 : 0, y}, {v->end, y}};
+            ggpath(w, color, o, countof(o));
+        }
+    }
+}
+
+// Likewise in a log, whose rows are in rows' order down the page or up.
+static void ggdown(DgDraw *w, GitGraph *g, GgLayout *l, i32 far)
+{
+    f32 e    = l->up ? -1.0f : 1.0f;  // which way time goes
+    i32 made = 0;                     // of the branches
+    for (i32 i = 0; i <= g->ncommits; i++) {
+        i32 row = i<g->ncommits ? g->commits[i].row : g->ncommits + g->nbranches;
+        for (; made<g->nbranches && g->branches[made].row<row; made++) {
+            GgBranch  *b     = g->branches + made;
+            GgLane    *v     = l->lanes + made;
+            f32        x     = l->mid[v->lane];
+            ChartPaint color = ggpaint(g, made, 1);
+            v->at = v->y - 4*e;
+            if (b->base >= 0) {  // from the branch that it was made on
+                GgLane *o    = l->lanes + b->from;
+                f32     from = l->mid[o->lane];
+                v->at = v->y + GG_CURVE*e;
+                if ((o->lane<v->lane ? v->lane-o->lane : o->lane-v->lane) == far) {
+                    ChartPt p[] = {{from, o->at}, {from, v->y}, {x, v->y}, {x, v->at}};
+                    ggpath(w, color, p, countof(p));
+                }
+            }
+            if (v->bare && !far) {
+                ChartPt p[] = {{x, v->at}, {x, v->y + GG_STUB*e}};
+                ggpath(w, color, p, countof(p));
+            }
+        }
+        if (i == g->ncommits) {
+            break;
+        }
+        GgCommit *c = g->commits + i;
+        GgMark   *m = l->marks + i;
+        GgLane   *v = l->lanes + c->branch;
+        if (!far) {
+            ChartPt p[] = {{m->x, v->at}, {m->x, m->y - e*m->h}};
+            ggpath(w, ggpaint(g, c->branch, 1), p, countof(p));
+        }
+        v->at = m->y + e*m->h;
+        i32 by = c->kind==GGC_MERGE ? c->merged : c->kind==GGC_PICK ? g->commits[c->other].branch : 0;
+        i32 to = l->lanes[by].lane;
+        if (c->kind==GGC_COMMIT || (to<v->lane ? v->lane-to : to-v->lane)!=far) {
+            continue;
+        }
+        f32 x = l->mid[to];
+        if (c->kind == GGC_MERGE) {
+            ChartPt p[] = {{x, l->lanes[c->merged].at}, {x, m->y},
+                           {x>m->x ? m->x + m->w : m->x - m->w, m->y}};
+            ggpath(w, ggpaint(g, c->merged, 1), p, countof(p));
+            continue;
+        }
+
+        // A commit it was picked from may have a line on that side already
+        GgCommit *s     = g->commits + c->other;
+        GgMark   *o     = l->marks + c->other;
+        f32       tx    = ggtrack(l, m);
+        b32       right = tx > x;
+        b32       side  = tx > m->x;
+        b32       busy  = (s->kind==GGC_MERGE && (l->mid[l->lanes[s->merged].lane]>x)==right) ||
+                          (s->kind==GGC_PICK && o->down!=right);
+        f32        dy    = busy ? 5.5f*e : 0;
+        f32        q     = side ? 1.0f : -1.0f;
+        f32        z     = m->x + q*(m->w + 1);
+        f32        z0    = x + (right ? 1.0f : -1.0f)*ggedge(s, o, dy, 1);
+        ChartPt    p[]   = {{z0, o->y + dy}, {tx, o->y + dy}, {tx, m->y}, {z + 6*q, m->y}};
+        ChartPaint color = ggpaint(g, s->branch, 1);
+        ggpath(w, color, p, countof(p), 1);
+        gghead(w, color, {z, m->y}, {-q, 0});
+    }
+}
+
+static void ggcherries(DgDraw *w, ChartPaint p, f32 x, f32 y)
+{
+    f32     k   = 0.85f;
+    ChartPt o[] = {{x - 3*k, y + k}, {x + 1.5f*k, y - 5.5f*k}, {x + 3*k, y + k}};
+    dgpath(w, CI_PATH, p, o, countof(o), 1.4f*k);
+    dgcircle(w, p, x - 3*k, y + 3*k, 2.7f*k, 0);
+    dgcircle(w, p, x + 3*k, y + 3*k, 2.7f*k, 0);
+}
+
+static void ggcross(DgDraw *w, ChartPaint p, f32 x, f32 y)
+{
+    f32 r = 3.6f;
+    dgseg(w, p, x - r, y - r, x + r, y + r, 2, 0);
+    dgseg(w, p, x - r, y + r, x + r, y - r, 2, 0);
+}
+
+// A commit's mark, and which of its items is to be outlined.
+static i32 ggdrawmark(DgDraw *w, GitGraph *g, GgCommit *c, GgMark *m)
+{
+    b32        in    = m->id.n > 0;
+    b32        high  = c->type == GGL_HIGHLIGHT;
+    b32        pick  = c->kind == GGC_PICK;
+    b32        cross = c->type==GGL_REVERSE && !pick;
+    ChartPaint line  = ggpaint(g, c->branch, 1);
+    ChartPaint fill  = ggpaint(g, c->branch, high && in ? 0.42f : 0.18f);
+    f32        x     = m->x;
+    f32        y     = m->y;
+    ChartItem *it    = 0;
+    if (in || ggsquare(c, m)) {
+        f32 round = high ? 3 : m->h;
+        dgrect(w, fill, x - m->w, y - m->h, x + m->w, y + m->h, round, 0);
+        it = dgrect(w, line, x - m->w, y - m->h, x + m->w, y + m->h, round, !in ? 2 : high ? 2.6f : 1.6f);
+    } else if (pick || cross || c->kind==GGC_MERGE) {
+        dgcircle(w, fill, x, y, m->w, 0);
+        it = dgcircle(w, line, x, y, m->w, pick ? 1.6f : 2);
+    } else {
+        it = dgcircle(w, line, x, y, m->w, 0);
+    }
+    i32 r = csindex(&w->b, it);
+    if (in) {
+        f32 tx = pick || cross ? x + GG_ICON/2 - 0.5f : x;
+        f32 at = x - m->id.w/w->f->u/2 - 1;
+        if (c->kind == GGC_MERGE) {
+            dgrect(w, line, x - m->w + 3, y - m->h + 3, x + m->w - 3, y + m->h - 3,
+                   high ? 1 : m->h - 3, 1.2f);
+        }
+        if (pick) {
+            ggcherries(w, line, at, y);
+        } else if (cross) {
+            ggcross(w, line, at, y);
+        }
+        dglines(w, dgpaint(pick ? CP_DIM : CP_TEXT), &m->id, tx, y - m->id.h/w->f->u/2, CA_CENTER,
+                CHART_SMALL);
+    } else if (pick) {
+        ggcherries(w, line, x, y);
+    } else if (cross) {
+        ggcross(w, line, x, y);
+    } else if (high) {
+        dgrect(w, line, x - m->w + 4, y - m->h + 4, x + m->w - 4, y + m->h - 4, 1, 0);
+    } else if (c->kind == GGC_MERGE) {
+        dgcircle(w, line, x, y, 3.4f, 0);
+    }
+    return r;
+}
+
+static void gghit(DgDraw *w, i32 item, Str tip, f32 x0, f32 y0, f32 x1, f32 y1)
+{
+    ChartHit *h = cshit(&w->b, CH_BOX, item);
+    h->x0  = dgx(w, x0);
+    h->y0  = dgy(w, y0);
+    h->x1  = dgx(w, x1);
+    h->y1  = dgy(w, y1);
+    h->tip = tip;
+}
+
+static void ggdraw(DgDraw *w, GitGraph *g, GgLayout *l)
+{
+    f32 u = w->f->u;
+    for (i32 far = l->n-1; far >= 0; far--) {
+        if (l->log) {
+            ggdown(w, g, l, far);
+        } else {
+            ggalong(w, g, l, far);
+        }
+    }
+    for (i32 i = 0; i < g->ncommits; i++) {
+        GgCommit *c     = g->commits + i;
+        GgMark   *m     = l->marks + i;
+        i32       align = m->mid ? CA_CENTER : CA_LEFT;
+        gghit(w, ggdrawmark(w, g, c, m), c->tip, m->x - m->w, m->y - m->h, m->x + m->w, m->y + m->h);
+        dglines(w, dgpaint(CP_DIM), &m->text[0], m->tx, m->ty, align, CHART_SMALL);
+        dglines(w, dgpaint(m->dim ? CP_DIM : CP_TEXT), &m->text[1], m->tx + m->hang,
+                m->ty + (m->hang>0 ? 0 : m->text[0].h/u), align, CHART_SMALL);
+        for (i32 k = 0; k < c->ntags; k++) {
+            GgTag *t = l->tags + c->tag + k;
+            dgrect(w, dgpaint(CP_TEXT, 0.09f), t->x, t->y, t->x + t->w, t->y + t->h, 2, 0);
+            dgrect(w, dgpaint(CP_DIM, 0.8f), t->x, t->y, t->x + t->w, t->y + t->h, 2, 1);
+            dglines(w, dgpaint(CP_TEXT), &t->t, t->x + t->w/2, t->y + 1, CA_CENTER, CHART_SMALL);
+        }
+    }
+    for (i32 i = 0; i<g->nbranches && g->names; i++) {
+        GgLane    *v  = l->lanes + i;
+        ChartItem *it = dgrect(w, ggpaint(g, i, 0.28f), v->x, v->y - v->h/2, v->x + v->w,
+                               v->y + v->h/2, 4, 0);
+        gghit(w, csindex(&w->b, it), g->branches[i].tip, v->x, v->y - v->h/2, v->x + v->w, v->y + v->h/2);
+        dglines(w, dgpaint(CP_TEXT), &v->name, v->x + 6, v->y - v->h/2 + 1, CA_LEFT, CHART_SMALLBOLD);
+    }
+}
+
+
 // The scene
 
 // The font an item's text is in, drawn at scale k. -1 for no text.
@@ -11167,6 +13363,7 @@ struct DgPlan {
     BoxLayout    box;
     MindLayout   mind;
     SankeyLayout sankey;
+    GgLayout     git;
     DgLines      title;           // of any but a sequence
     f32          x0, y0, x1, y1;  // all of it
     f32          px;              // pixels one of those is, at its own size
@@ -11329,6 +13526,22 @@ static DgPlan sankeyplan(Arena *a, DgFont *f, Diagram *d, f32 width, f32 height)
     return r;
 }
 
+static DgPlan ggplan(Arena *a, DgFont *f, Diagram *d, f32 width)
+{
+    DgPlan r = {};
+    if (!fits(a, 2*ggroom(d) + DGF_ROOM)) {  // one across, then a log
+        return r;
+    }
+    f32 word = f->word;
+    f->word = GG_WORD*f->u;
+    r.git   = ggbest(a, f, d->git, width>0 ? dgmax(width/f->u - 2, 1) : 0);
+    f->word = word;
+    r.x1    = r.git.w;
+    r.y1    = r.git.h;
+    dgtitled(&r, a, f, d->title, DG_TITLEWIDE, width, r.git.any);
+    return r;
+}
+
 static void dgdraw(DgDraw *w, Diagram *d, DgPlan *p)
 {
     if (d->nnodes) {
@@ -11337,6 +13550,8 @@ static void dgdraw(DgDraw *w, Diagram *d, DgPlan *p)
         minddraw(w, d, &p->mind);
     } else if (d->sankey) {
         sankeydraw(w, d, &p->sankey);
+    } else if (d->git) {
+        ggdraw(w, d->git, &p->git);
     } else {
         seqdraw(w, d, &p->seq, p->covers);
     }
@@ -11362,7 +13577,8 @@ static ChartScene diagramscene(Arena *perm, Arena scratch, Diagram *d, f32 width
         f = dgfont(&scratch, m, u, 1);
         p = d->nnodes ? boxplan(&scratch, &f, d, room) :
             d->nmind  ? mindplan(&scratch, &f, d, room) :
-            d->sankey ? sankeyplan(&scratch, &f, d, width, height) : seqplan(&scratch, &f, d, room);
+            d->sankey ? sankeyplan(&scratch, &f, d, width, height) :
+            d->git    ? ggplan(&scratch, &f, d, room) : seqplan(&scratch, &f, d, room);
     }
     if (p.ok && height>0) {
         p.k = dgmin(p.k, dgmin(dgmax(width, 1)/((p.x1 - p.x0)*p.px), height/((p.y1 - p.y0)*p.px)));
@@ -11382,7 +13598,8 @@ static ChartScene diagramscene(Arena *perm, Arena scratch, Diagram *d, f32 width
         dgdraw(&w, d, &p);
     }
     if (p.ok && w.n<=DG_ITEMMAX) {
-        w.b.hcap  = d->sankey ? d->sankey->nnodes + d->sankey->nflows : 0;
+        w.b.hcap  = d->sankey ? d->sankey->nnodes + d->sankey->nflows :
+                    d->git    ? d->git->ncommits + (d->git->names ? d->git->nbranches : 0) : 0;
         w.b.items = chartalloc<ChartItem>(perm, w.n);
         w.b.hits  = chartalloc<ChartHit>(perm, w.b.hcap);
     }

@@ -191,6 +191,68 @@ static void dgshowsankey(Buf *b, Sankey *s)
     }
 }
 
+// A git graph as text: the way it goes, and what else is said of it; then as
+// they are made a line to a branch (the commit it begins at, its color, its
+// order, and "over" if nothing follows its merge) and one to a commit (its
+// number, its branch, the numbers of those before it, what it is, its id, its
+// message, its tags, its type).
+static void dgshowgit(Buf *b, GitGraph *g)
+{
+    static Str const kinds[] = {"", " merge", " pick"};         // GGC_*
+    static Str const types[] = {"", " reverse", " highlight"};  // GGL_*
+    print(b, g->dir==GD_LR ? Str("LR") : g->dir==GD_TB ? Str("TB") : Str("BT"));
+    print(b, g->apart ? Str(" apart") : Str(""));
+    print(b, g->parallel ? Str(" parallel") : Str(""));
+    print(b, g->names ? Str("") : Str(" no names"));
+    print(b, g->labels ? Str("\n") : Str(" no labels\n"));
+    for (i32 n = 0, i = 0; n<g->nbranches || i<g->ncommits;) {
+        GgBranch *a = g->branches + n;
+        GgCommit *c = g->commits + i;
+        if (n<g->nbranches && a->row==n+i) {
+            print(b, "branch");
+            dgshowtext(b, a->name);
+            if (a->base >= 0) {
+                print(b, " <");
+                print(b, (i64)a->base);
+            }
+            print(b, " color ");
+            print(b, (i64)a->color);
+            if (a->order != 0) {
+                print(b, " order ");
+                printjsonnum(b, a->order);
+            }
+            print(b, a->over ? Str(" over") : Str(""));
+            n++;
+        } else if (i<g->ncommits && c->row==n+i) {
+            print(b, (i64)i);
+            dgshowtext(b, g->branches[c->branch].name);
+            for (i32 k = 0; k < 2; k++) {
+                i32 up = k ? c->other : c->parent;
+                if (up >= 0) {
+                    print(b, " <");
+                    print(b, (i64)up);
+                }
+            }
+            print(b, kinds[c->kind]);
+            dgshowtext(b, c->id);
+            if (c->label.len) {
+                print(b, " -");
+                dgshowtext(b, c->label);
+            }
+            for (i32 t = 0; t < c->ntags; t++) {
+                print(b, " tag");
+                dgshowtext(b, g->tags[c->tag + t]);
+            }
+            print(b, types[c->type]);
+            i++;
+        } else {
+            print(b, "rows are wrong\n");
+            return;
+        }
+        putbyte(b, '\n');
+    }
+}
+
 static void dgshowtime(Buf *b, i64 ms)
 {
     Str fmt = ms%GT_DAY==0 ? Str(" %Y-%m-%d") : ms%60000==0 ? Str(" %Y-%m-%dT%H:%M") :
@@ -349,8 +411,8 @@ static void dgshowplot(Buf *b, Arena scratch, Str spec)
 // "actor", its label), a box (its first and last participants, title,
 // color) and an event; a message as "0 --> 1", its heads < > ( ) x, then
 // + or -, its number, new, and x for each end destroyed. Lines of a
-// label part at |. Or as dgshowboxes, dgshowmind, dgshowsankey or dgshowplot
-// has it.
+// label part at |. Or as dgshowboxes, dgshowmind, dgshowsankey, dgshowgit or
+// dgshowplot has it.
 static Str dgshow(Arena *a, Diagram *d)
 {
     static Str const blocks[] = {"rect", "loop", "alt", "opt", "par", "critical", "break"};
@@ -369,6 +431,9 @@ static Str dgshow(Arena *a, Diagram *d)
     dgshowmind(&b, d);
     if (d->sankey) {
         dgshowsankey(&b, d->sankey);
+    }
+    if (d->git) {
+        dgshowgit(&b, d->git);
     }
     if (d->spec.len) {
         Arena s = carve(a, 1<<20);
@@ -960,8 +1025,8 @@ static void test_diagramparse(Test *t)
         {"why empty", "", "why: nothing to draw"},
         {"why blank", "\n %% only a comment\n", "why: nothing to draw"},
         {"why no one", SEQ "title x\nloop y\nend", "why: nothing to draw"},
-        {"why never", "gitGraph:\ncommit", "why: gitGraph isn't drawn here"},
-        {"why any case", "GITGRAPH LR:", "why: gitGraph isn't drawn here"},
+        {"why never", "timeline\n2026 : a", "why: timeline isn't drawn here"},
+        {"why any case", "TIMELINE LR:", "why: timeline isn't drawn here"},
         {"why unknown", "sequence\nA->>B: x", "why: no kind of diagram is called sequence"},
         {"why no word", ": x", "why: no kind of diagram is called : x"},
         {"why unclosed", "---\ntitle: x\nsequenceDiagram", "why: no kind of diagram is called ---"},
@@ -2011,7 +2076,7 @@ static Str dgfilled(Arena a, Arena scratch, Diagram *d, ChartMeasure *m)
 static b32 dgheld(Test *t, Arena a, i32 kind, Str name, Str src)
 {
     static f32 const widths[] = {140, 420, 700, 0};
-    b32          flow = kind!=DGC_SEQUENCE;
+    b32          flow = kind!=DGC_SEQUENCE && kind!=DGC_GIT;
     Arena        s    = t->room;
     ChartMeasure m    = chartfixed();
     Str          why  = {};
@@ -2022,6 +2087,7 @@ static b32 dgheld(Test *t, Arena a, i32 kind, Str name, Str src)
         ChartScene r   = diagramscene(&p, s, d, widths[i], 1, &m);
         Str        bad = r.why.len ? r.why : dgcheck(&p, &r, &m, flow);
         bad = !bad.len && d->sankey ? dgcsankey(&p, d, &r, &m, 1) : bad;
+        bad = !bad.len && d->git ? dgcgit(&p, d, &r, &m, widths[i], 1) : bad;
         if (!bad.len && widths[i]>0 && r.w>widths[i]+0.5f) {
             bad = "wider than its room";
         } else if (!bad.len && i==3 && !r.any) {
@@ -2029,7 +2095,7 @@ static b32 dgheld(Test *t, Arena a, i32 kind, Str name, Str src)
         }
         bad = bad.len ? bad : d->nmind ? dgcmindmap(p, d, &m, widths[i]) :
               d->sankey ? dgcflowing(p, d, &m, widths[i], 0) :
-              flow ? dgcboxes(p, d, &m, widths[i]) :
+              d->git ? bad : flow ? dgcboxes(p, d, &m, widths[i]) :
               dgcblocks(p, d, &m, i==3 ? (f32)DG_WRAPMAX : widths[i]/3);
         if (!bad.len && r.any && widths[i]>0) {
             ChartScene more = diagramscene(&p, s, d, widths[i] + 90, 1, &m);
@@ -2050,6 +2116,7 @@ static b32 dgheld(Test *t, Arena a, i32 kind, Str name, Str src)
         ChartScene r3 = diagramscene(&p, s, d, widths[i], 1, &m3);
         bad = bad.len ? bad : r3.why.len ? r3.why : dgcheck(&p, &r3, &m3, flow);
         bad = !bad.len && d->sankey ? dgcsankey(&p, d, &r3, &m3, 1) : bad;
+        bad = !bad.len && d->git ? dgcgit(&p, d, &r3, &m3, widths[i], 1) : bad;
         if (!bad.len && widths[i]<=0) {
             bad = d->sankey ? dgfilled(p, s, d, &m) : dgfitted(p, s, d, &r, &m, flow);
             bad = bad.len   ? bad                    :
@@ -2067,7 +2134,7 @@ static b32 dgrules(Test *t, i32 kind, u64 seed)  // of random diagram seed's
 {
     static Str const names[] = {
         "diagram random ", "flowchart random ", "states random ", "classes random ",
-        "entities random ", "mindmap random ", "sankey random ",
+        "entities random ", "mindmap random ", "sankey random ", "git graph random ",
     };
     Arena a    = t->perm;
     Str   name = concat(&a, names[kind], istr(&a, (i64)seed));
@@ -2123,7 +2190,7 @@ static b32 dgplotrules(Test *t, i32 kind, u64 seed)
 static void test_diagramrules(Test *t)
 {
     // Fewer of those of boxes, whose layouts are slow in a Debug build
-    static i32 const howmany[DGC_KINDS] = {1000, 150, 50, 50, 50, 300, 200, 200, 200, 300};
+    static i32 const howmany[DGC_KINDS] = {1000, 150, 50, 50, 50, 300, 200, 300, 200, 200, 300};
     for (i32 kind = 0; kind < DGC_KINDS; kind++) {
         b32 plot = kind==DGC_PIE || kind==DGC_GANTT || kind==DGC_XY;
         for (u64 seed = 0; seed < (u64)howmany[kind]; seed++) {

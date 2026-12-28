@@ -899,7 +899,8 @@ static void chartoutline(Gui *g, ImDrawList *dl, ChartScene *s, ChartHit *h, ImV
         ImVec2 i0 = it->kind==CI_SQUARE ? v2(p0.x+it->x0-r, p0.y+it->y0-r) : v2(p0.x+it->x0, p0.y+it->y0);
         ImVec2 i1 = it->kind==CI_SQUARE ? v2(p0.x+it->x0+r, p0.y+it->y0+r) : v2(p0.x+it->x1, p0.y+it->y1);
         dl->AddRect(v2(i0.x<i1.x ? i0.x : i1.x, i0.y<i1.y ? i0.y : i1.y),
-                    v2(i0.x<i1.x ? i1.x : i0.x, i0.y<i1.y ? i1.y : i0.y), col, 0, 1.5f*sc);
+                    v2(i0.x<i1.x ? i1.x : i0.x, i0.y<i1.y ? i1.y : i0.y), col,
+                    it->kind==CI_RECT ? it->r1 : 0, 1.5f*sc);
     } else if (it && it->kind==CI_CIRCLE) {
         dl->AddCircle(v2(p0.x+it->x0, p0.y+it->y0), it->r1 + 1*sc, col, 0, 1.5f*sc);
     } else if (it && it->kind==CI_ARC) {
@@ -1028,7 +1029,7 @@ static ImVec2 charthitat(ChartHit *h)
 // by prefix and a number.
 static void chartmarksat(Gui *g, Arena *a, Str prefix, ChartScene *s, ImVec2 p0)
 {
-    for (iz i = 0; i<s->nhits && i<4; i++) {
+    for (iz i = 0; i<s->nhits && i<8; i++) {
         Buf n(a, prefix.len + 24);
         print(&n, prefix);
         putbyte(&n, ' ');

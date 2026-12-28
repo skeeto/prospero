@@ -1,0 +1,40 @@
+gitGraph
+    commit id: "init"
+    commit id: "setup"
+    branch develop
+    commit id: "wip"
+    branch feature/a
+    commit id: "a1"
+    commit id: "a2"
+    checkout develop
+    branch feature/b
+    commit id: "b1"
+    checkout main
+    commit id: "hot fix"
+    checkout develop
+    merge main
+    checkout feature/a
+    merge develop
+    commit id: "a3"
+    checkout feature/b
+    commit id: "b2"
+    commit id: "oops" type: REVERSE
+    checkout develop
+    merge feature/a
+    branch feature/c
+    commit id: "c1"
+    checkout feature/b
+    merge develop
+    commit id: "fix conflicts"
+    checkout feature/c
+    commit id: "c2"
+    checkout develop
+    merge feature/b
+    commit id: "fix build"
+    checkout feature/c
+    merge develop
+    commit id: "really fix"
+    checkout develop
+    merge feature/c
+    checkout main
+    merge develop tag: "v1.0"

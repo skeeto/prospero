@@ -1,0 +1,17 @@
+gitGraph
+  commit id: "main"
+  branch refactor/parser
+  checkout refactor/parser
+  commit id: "Extract tokenizer"
+  checkout main
+  branch refactor/lexer
+  checkout refactor/lexer
+  commit id: "Remove globals"
+  checkout main
+  branch refactor/codegen
+  checkout refactor/codegen
+  commit id: "Add golden tests"
+  checkout main
+  merge refactor/parser
+  merge refactor/lexer
+  merge refactor/codegen
