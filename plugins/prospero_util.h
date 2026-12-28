@@ -439,6 +439,16 @@ static inline i64 jsonint(Arena scratch, Str doc, Str ptr, i64 dflt)
     return parseint(jsonraw(&scratch, doc, ptr), dflt);
 }
 
+// Local time's offset from UTC, in seconds, from the input of a tool's
+// call or a service's, below 0 west of Greenwich: 0 if it doesn't say.
+static inline i64 utcoffset(Arena scratch)
+{
+    Str s   = jsonraw(&scratch, INPUT, S("/utc_offset"));
+    b32 neg = startswith(s, S("-"));
+    i64 r   = parseint(cuthead(s, neg), 0);
+    return neg ? -r : r;
+}
+
 // The boolean at JSON Pointer ptr in doc (or INPUT), else dflt.
 static inline b32 jsonbool(Arena scratch, Str doc, Str ptr, b32 dflt)
 {

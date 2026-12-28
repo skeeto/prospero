@@ -5607,6 +5607,25 @@ static Str plugreply(PlugSlot *s)
     return {s->reply, s->replylen};
 }
 
+// Local time's offset from UTC now, in seconds, as the input of a call to
+// judge, a tool's and a service's has it: a plugin has no other way to
+// know the user's hour.
+static void plugputoffset(JsonOut *w, Os *os)
+{
+    putintkey(w, "utc_offset", os_utcoffset(os, os_time(os)));
+}
+
+// The input of prospero_service.
+static Str plugservinput(Arena *a, Os *os)
+{
+    Buf     b(a, 64);
+    JsonOut w = {&b};
+    putobject(&w);
+    plugputoffset(&w, os);
+    putend(&w);
+    return finish(&b);
+}
+
 // init's input, as prospero.h has it.
 static Str pluginitinput(PlugSlot *s, Arena *a)
 {
@@ -6599,7 +6618,7 @@ static void plugslotstep(PlugSlot *s, Arena scratch, i64 now, b32 drain,
                 p->svbegan = now;
                 p->svtool  = 0;
                 s->phase   = PH_SERVICE;
-                plugsetinput(s, "{}");
+                plugsetinput(s, plugservinput(&scratch, p->os));
                 run = plugcall(s, &scratch, "prospero_service", 1, p->conf.fuel,
                                now + p->conf.tooltimeout);
                 continue;

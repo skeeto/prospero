@@ -9143,6 +9143,7 @@ sc_plugin_outline = sc_command_calls
 sc_plugin_service = sc_command_calls
 sc_plugin_service_fail = sc_command_calls
 sc_plugin_service_one = sc_command_calls
+sc_plugin_utcoffset = sc_command_calls
 
 
 def sc_plugin_service_waits(model, n, req):

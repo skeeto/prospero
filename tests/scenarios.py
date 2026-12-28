@@ -32565,6 +32565,23 @@ def plugin_service(t):
             f"cancelled, no failure: {log!r}")
 
 
+@scenario(bound=30, posix=True)
+def plugin_utcoffset(t):
+    """A plugin's tool and its service are told how far local time is from
+    UTC, west of Greenwich and by half an hour east of it."""
+    plugin(t, "x", "testserve")
+    for tz, want in ("AAA5", -18000), ("BBB-5:30", 19800):
+        with headless(t, TZ=tz) as h:
+            plugwait(h, "x", lambda p: p.get("service", {}).get("calls") == 1)
+            t.check(f"nothing, offset {want}\n" in pluglog(t, "x"),
+                    f"the service's: {pluglog(t, 'x')!r}")
+            sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+            h.send("prompt", sid=sid, text=plugcalls(("tv_do", {"text": "offset"})))
+            ended(h, sid, 1)
+            got = h.all("tool.end")[-1].get("text")
+            t.check(got == str(want), f"the tool's: {got!r}")
+
+
 @scenario(bound=30)
 def plugin_service_fail(t):
     """A service that fails is called again after a pause, a longer one

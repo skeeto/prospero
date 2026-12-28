@@ -16,7 +16,9 @@
 //     fill FLAGS SID TEXT the same, but again until one isn't taken
 //     none                calls an import it may not
 //
-// and without the file, it returns 3600000. Each call logs its number in
+// and without the file, it returns 3600000, logging the local time's
+// offset that it was given, as tv_do replies with its own to the text
+// offset, writing nothing. Each call logs its number in
 // its instance, and what it does, "service 1: return 0", and what an
 // import returned, "service 1: tell -> 0". Its other tools are tv_fail,
 // which fails, and tv_wait {ms}, which waits, and it judges calls, logging
@@ -75,6 +77,13 @@ static i32 openurl(Arena scratch, Str url)
     print(&o, S("}"));
     Str req = outstr(&o);
     return prospero_http_open(req.data, (int)req.len, 0, 0);
+}
+
+static Str offset(Arena *a)
+{
+    Out o = newout(a);
+    printi64(&o, utcoffset(*a));
+    return outstr(&o);
 }
 
 static void hang(void)
@@ -138,12 +147,12 @@ int prospero_service(int len)
     calls++;
     u8 *buf = allocbytes(&a, 1<<12);
     i32 n   = prospero_input(buf, 1<<12);
-    if (n!=len || !equals((Str){buf, n}, S("{}"))) {
-        return reply(S("its input isn't {}"), PROSPERO_EFAIL);
+    if (n!=len || !startswith((Str){buf, n}, S("{\"utc_offset\":"))) {
+        return reply(S("its input isn't {\"utc_offset\":N}"), PROSPERO_EFAIL);
     }
     n = prospero_fs_read(prospero_lit("do"), 0, buf, 1<<12);
     if (n < 0) {
-        note(a, S("nothing"), S(""));
+        note(a, S("nothing, offset "), offset(&a));
         return 3600000;
     }
     Str line = trim((Str){buf, n});
@@ -211,6 +220,9 @@ int prospero_tool(int len)
     Str   name = jsontext(&a, INPUT, S("/name"));
     if (equals(name, S("tv_do"))) {
         Str text = jsontext(&a, INPUT, S("/input/text"));
+        if (equals(text, S("offset"))) {
+            return reply(offset(&a), 0);
+        }
         i32 err  = prospero_fs_write(prospero_lit("do"), text.data, (int)text.len,
                                      PROSPERO_REPLACE);
         return reply(err ? S("not written") : S("written"), !!err);

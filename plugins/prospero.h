@@ -488,7 +488,8 @@ int prospero_json_raw(void *doc, int len, char *ptr, int ptrlen,
 // (a write call's whole file): prospero_json_text(PROSPERO_INPUT, ...).
 #define PROSPERO_INPUT  (void *)0, -1
 
-// The time now, in nanoseconds since 1970 (UTC).
+// The time now, in nanoseconds since 1970 (UTC). A tool's input and a
+// service's say how far local time is from that ("utc_offset").
 PROSPERO_IMPORT_(time)
 long long prospero_time(void);
 
@@ -874,15 +875,18 @@ int prospero_on_record(int len);
 //     {"sid": "...", "call": "...", "name": "shell",
 //      "args": "{\"command\": \"grep -r x .\"}",
 //      "input": {"command": "grep -r x ."},
-//      "cwd": "/path", "attended": true}
+//      "cwd": "/path", "attended": true, "utc_offset": -18000}
 //
 // where args is the model's argument string as it is, and input that
 // parsed, when it parses; cwd is as the system has it (on Windows, with
-// \ between names, which settings may write as /). A subagent's has
-// "parent" too, the id of the session that it works for, which reads its
-// report: its own ends with that, and gets no notice after it. Returns a
-// verdict (PROSPERO_PASS etc.), with the reply as its reason. It may
-// wait. A failure, or the deadline passing, counts as PROSPERO_ASK.
+// \ between names, which settings may write as /); and utc_offset is
+// local time's offset from UTC now, in seconds, below 0 west of
+// Greenwich, on the machine where this Prospero runs (a Prospero too old
+// to say leaves it out). A subagent's has "parent" too, the id of the
+// session that it works for, which reads its report: its own ends with
+// that, and gets no notice after it. Returns a verdict (PROSPERO_PASS
+// etc.), with the reply as its reason. It may wait. A failure, or the
+// deadline passing, counts as PROSPERO_ASK.
 PROSPERO_EXPORT_(prospero_on_tool_call)
 int prospero_on_tool_call(int len);
 
@@ -954,7 +958,7 @@ int prospero_skill(int len);
 // then. The first call comes once the plugin is on and its main instance
 // ready, and the next each time it returns, in an instance of its own
 // (init's role is "service"), so that it holds up no other call. Its
-// input is {}.
+// input is {"utc_offset": -18000}, as prospero_on_tool_call's has it.
 //
 // Returns how many milliseconds to pause before the next call, 0 for
 // none, or an error, below 0, such as one that an import gave: the call
