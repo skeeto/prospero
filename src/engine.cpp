@@ -24435,7 +24435,9 @@ static b32 reportedkid(Session *s)
 // user set aside, as for a message, one that another process has, or a
 // subagent that has reported. Quiet, a notice that is to wake nobody,
 // none is loaded where as many of the plugin's wait as may: it may try
-// often, and a long log takes a while to read.
+// often, and a long log takes a while to read. As the engine stops it is
+// kept all the same: a run stops with its turn, whose end is what a
+// plugin may have to tell of (plugbusy).
 static PlugTarget plugtarget(Engine *e, Arena scratch, Str sid, Str plugin, b32 quiet)
 {
     PlugTarget r = {};
@@ -24451,7 +24453,7 @@ static PlugTarget plugtarget(Engine *e, Arena scratch, Str sid, Str plugin, b32 
     if (st.type != STAT_FILE) {
         r.err = PLUG_ENOTFOUND;
         return r;
-    } else if (aside || e->quitting) {
+    } else if (aside) {
         r.err = PLUG_EDENIED;
         return r;
     } else if (st.size > PLUG_TELLMAX) {
@@ -33014,8 +33016,10 @@ static Session *loadsession(Engine *e, Arena scratch, Str sid, Str model,
     }
     // Its worktree gone: made again, ahead of a turn, unless it is archived,
     // or a subagent's, which a turn makes again (turnready), as opening
-    // one to read it would undo the removal of its merged branch
-    if (s->wtdefer && !s->psid.len &&
+    // one to read it would undo the removal of its merged branch. Nor as
+    // the engine stops, loaded for a plugin's notice alone: that would end
+    // the removals it waits for (wtquitting).
+    if (s->wtdefer && !s->psid.len && !e->quitting &&
             !sidecarget(e, &scratch, s->sid, "archived", 16).data) {
         wtgate(s, scratch, 0);
     }

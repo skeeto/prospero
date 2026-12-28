@@ -812,8 +812,9 @@ static void testtrash(Test *t)
 }
 
 // Sessions that a plugin's notice is refused for, before anything of them
-// is read: set aside, held by another process, not there, or any once
-// the engine stops. And its text, marked where it comes from outside.
+// is read: set aside, held by another process, or not there, and for the
+// same reasons as the engine stops, which is none itself. And its text,
+// marked where it comes from outside.
 static void testplugnotice(Test *t)
 {
     Arena   a = t->perm;
@@ -848,14 +849,15 @@ static void testplugnotice(Test *t)
         {"../20260101-000003-dddd", PLUG_ENOTFOUND},
         {"", PLUG_ENOTFOUND},
         {"20260101-000004-eeee", PLUG_ELIMIT},     // as many wait as may
-        {"20260101-000003-dddd", PLUG_EDENIED},    // as the engine stops
     };
-    for (iz i = 0; i < countof(cases); i++) {
-        e->quitting = i == countof(cases)-1;
-        PlugTarget r = plugtarget(e, v.scratch, cases[i].sid, "ci", 1);
-        expect(t, concat(&a, "plugtarget ", cases[i].sid),
+    for (iz i = 0; i < 2*countof(cases); i++) {
+        iz k = i % countof(cases);
+        e->quitting = i != k;
+        PlugTarget r = plugtarget(e, v.scratch, cases[k].sid, "ci", 1);
+        expect(t, concat(&a, e->quitting ? Str("plugtarget, stopping ") : "plugtarget ",
+                         cases[k].sid),
                concat(&a, istr(&a, r.s!=0 || r.fresh), istr(&a, r.err)),
-               concat(&a, "0", istr(&a, cases[i].want)));
+               concat(&a, "0", istr(&a, cases[k].want)));
     }
     os_unlockfile(v.os, held);
     expect(t, "another's that wait", istr(&a, plugkept(e, v.scratch, made[4].sid, "other")), "1");

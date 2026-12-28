@@ -33872,7 +33872,8 @@ def plugin_outside_kept_kids(t):
 @scenario(bound=20)
 def plugin_tell_run(t):
     """In a run of one prompt, over once its turn is, a plugin's notice for
-    another session waits there, and wakes nothing."""
+    another session waits there, and wakes nothing, though the plugin
+    leaves it on that turn's end, and Prospero stops by then."""
     plugin(t, "x", "testserve", mode="recordtell")
     h = t.headless()
     try:
@@ -33883,7 +33884,7 @@ def plugin_tell_run(t):
         rc = h.close()
     t.check(rc == 0, f"headless exit {rc}")
 
-    t.host.write(plugdata(t, "x", "record"), f"tell 1 {sid} from the run")
+    t.host.write(plugdata(t, "x", "record"), f"turn.end 1 {sid} from the run")
     r = t.run("hi")
     t.check(r.rc == 0 and "record: tell -> 0" in pluglog(t, "x"),
             f"exit {r.rc}: {r.stderr}, {pluglog(t, 'x')!r}")
@@ -33898,6 +33899,36 @@ def plugin_tell_run(t):
     finally:
         h.close()
     t.check(requested(t, "Notice from the plugin x:\nfrom the run"), "read with the next prompt")
+
+
+@scenario(bound=60)
+def plugin_tell_run_tree(t):
+    """Left as a run stops, a notice for a session whose worktree is gone
+    has none made for it: git, asked for that, would no longer remove the
+    worktree of the run's subagent, whose branch its turn merged."""
+    env = gitrepo(t)
+    trees = os.path.join(os.path.realpath(t.work), ".prospero", "worktrees")
+    plugin(t, "x", "testserve", mode="recordtell")
+    h = t.headless(env=wtkeep(env))
+    try:
+        sid = h.call("new", cwd=t.work, model=wtmodel(t), endpoint="fake",
+                     worktree={"name": "brisk-otter"})["sid"]
+        wtturn(t, h, sid, timeout=60)
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+    gitrun(t, env, "worktree", "remove", os.path.join(trees, "brisk-otter"))
+
+    t.host.write(plugdata(t, "x", "record"), f"heard: 0 {sid} it is merged")
+    r = t.run("go", env=wtkeep(env), timeout=60)
+    t.check(r.rc == 0 and "record: tell -> 0" in pluglog(t, "x") and
+            "it is merged" in (sidecar(t, sid, "waiting") or ""),
+            f"exit {r.rc}: {r.stderr[-2000:]}, {pluglog(t, 'x')!r}")
+    t.check(any("merged" in e.get("text", "") for e in r.all("tool.end")), "merged")
+    left = os.listdir(trees)
+    t.check("merge-it" not in left and "brisk-otter" not in left and
+            "prospero/merge-it" not in gitrun(t, env, "branch"),
+            f"left {left}: {r.all('worktree')}")
 
 
 # Plugin tools (src/engine.cpp's plugtoolcall): testtool's, called as

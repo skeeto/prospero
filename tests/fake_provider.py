@@ -9183,6 +9183,10 @@ def sc_plugin_tell(model, n, req):
 
 sc_plugin_tell_run = sc_plugin_tell
 
+sc_plugin_tell_run_tree = sc_task_worktree_run
+
+sc_plugin_tell_run_tree_b = sc_task_worktree_run_b
+
 
 def sc_plugin_tell_cap(model, n, req):
     # "slowly" is answered so that a notice comes meanwhile

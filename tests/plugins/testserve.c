@@ -26,8 +26,9 @@
 // With setting.mode servicefail, its service's instance declines in
 // prospero_init, with servicetrap, it traps there, and with servicehang,
 // it waits there for good, as its main one does for 5 seconds with
-// mainslow. With recordtell, a record it takes does what the file record
-// says, "tell FLAGS SID TEXT" as above, and logs "record: tell -> 0".
+// mainslow. With recordtell, a record that has the word in it that the
+// file record begins with, "WORD FLAGS SID TEXT", has it leave that
+// notice a fifth of a second later, and log "record: tell -> 0".
 // Build with tests/plugins/build.py.
 //
 // This is free and unencumbered software released into the public domain.
@@ -239,7 +240,8 @@ int prospero_on_record(int len)
         u8   *buf = allocbytes(&a, 1<<12);
         i32   n   = prospero_fs_read(prospero_lit("record"), 0, buf, 1<<12);
         Cut   c   = cut(trim((Str){buf, n<0 ? 0 : n}), ' ');
-        if (equals(c.head, S("tell"))) {
+        if (c.head.len && contains(jsonraw(&a, INPUT, S("/record")), c.head)) {
+            prospero_sleep(200);
             tell(a, c.tail, S("record"), 0);
         }
     }

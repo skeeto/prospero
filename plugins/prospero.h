@@ -721,16 +721,15 @@ enum {
 // Returns 0; PROSPERO_ENOTFOUND for no such session (deleted, say);
 // PROSPERO_EDENIED for one that nobody reads now: archived or in the
 // Trash, open in another Prospero on the same state directory, or a
-// subagent that has reported, and for any while Prospero is stopping;
-// PROSPERO_ELIMIT while 8 of the plugin's notices wait unread in it, so
-// a plugin that reacts to every record gathers what it has to say (with
-// PROSPERO_WAKE, those start a turn even so, if one may), for one whose
-// log has passed 512 MiB (32 on a 32-bit computer), as nobody could open
-// it if it went on growing, and for text over 16 KiB; PROSPERO_EINVAL
-// for text with nothing in it to read, no id, or unknown flags;
-// PROSPERO_EIO if it can't be loaded. Who is refused by
-// PROSPERO_EDENIED, or for the 8 that wait, may be told later: keep what
-// you have to say, and try again.
+// subagent that has reported; PROSPERO_ELIMIT while 8 of the plugin's
+// notices wait unread in it, so a plugin that reacts to every record
+// gathers what it has to say (with PROSPERO_WAKE, those start a turn
+// even so, if one may), for one whose log has passed 512 MiB (32 on a
+// 32-bit computer), as nobody could open it if it went on growing, and
+// for text over 16 KiB; PROSPERO_EINVAL for text with nothing in it to
+// read, no id, or unknown flags; PROSPERO_EIO if it can't be loaded. Who
+// is refused by PROSPERO_EDENIED, or for the 8 that wait, may be told
+// later: keep what you have to say, and try again.
 //
 // A notice's record ("notice", kind "plugin", with "plugin" its plugin's
 // name) comes when the agent reads it. Left out of what the agent reads
