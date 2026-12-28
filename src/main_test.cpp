@@ -74,7 +74,10 @@ struct Os {
     Slice<Str> noenter;   // directories os_canenter refuses, VFiles having
                           //   no mode bits
     i32        listening; // os_listenport's port, or 0
-    b32        portbusy;  // another program has every port
+    iz         portlock;  // and its lock, or -1
+    b32        portstays; // which os_unlisten leaves, as a connection would
+    b32        portbusy;  // another program has every port,
+    b32        portfault; // or none can be had for another reason
 };
 
 static VFile *vfind(Os *os, Str path, b32 create)
@@ -566,10 +569,15 @@ static b32  testnoevent;  // tests: os_eventinit fails
 static b32  os_eventinit(Event *e) { e->h[0] = 0; return !testnoevent; }
 static void os_signal(Event *e) { e->h[0] = 1; }
 
-static b32 os_wait(Event *e, i32)
+static i64 *testclock;  // tests: a wait in vain moves it on, in microseconds
+
+static b32 os_wait(Event *e, i32 ms)
 {
     b32 r = (b32)e->h[0];
     e->h[0] = 0;
+    if (!r && testclock && ms>0) {
+        *testclock += 1000*(i64)ms;
+    }
     return r;
 }
 
@@ -878,15 +886,21 @@ static b32 os_loopback(Os *, Mailbox *, u32, u64, i32, Str, i32 *) { return 0; }
 static Conn *os_connect(Os *, Arena, Str, Mailbox *, u64) { return 0; }
 static b32   os_listening(Os *, Arena, Str) { return 0; }
 
-static Listener *os_listenport(Os *os, i32 port, Mailbox *, u64, i32)
+static Listener *os_listenport(Os *os, i32 port, iz lock, Mailbox *, u64, i32, b32 *used)
 {
-    os->listening = os->portbusy ? 0 : port;
+    *used         = os->portbusy;
+    os->listening = *used || os->portfault ? 0 : port;
+    os->portlock  = os->listening ? lock : -1;
     return os->listening ? (Listener *)os : 0;
 }
 
 static void os_unlisten(Os *os, Listener *)
 {
     os->listening = 0;
+    if (os->portlock>=0 && !os->portstays) {
+        os_unlockfile(os, os->portlock);
+        os->portlock = -1;
+    }
 }
 
 // A connection whose other side is the test: it keeps what is written.
@@ -895,6 +909,7 @@ struct Conn {
     b32 stalls;  // nothing is taken of it,
     iz  queued;  // so that this much waits
     b32 broken;  // the other side is gone
+    b32 chunks;  // the reply comes in chunks
     b32 shut;    // the output ended
     b32 closed;
 };
@@ -989,6 +1004,7 @@ static Os *newos(Arena *a, iz cap)
         }
     }
     Os *os = alloc<Os>(a);
+    testclock = 0;
     os->mem = carve(a, cap);
     return os;
 }

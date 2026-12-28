@@ -543,8 +543,8 @@ commands get changes, the agent is told.
     mode     = auto          ; the default, or off, or required
     network  = full          ; the default, or external, localhost, none
     writable = ~/.ccache     ; more folders programs may write, shared
-    services = docker        ; docker, tmux, display, editors, dbus,
-                             ; windows, xpc
+    services = docker        ; docker, tmux, display, editors,
+                             ; tailscale, dbus, windows, xpc
     bwrap    = /opt/bin/bwrap ; Linux: if not /usr/bin/bwrap or /bin/bwrap
 
 In Build mode programs write the workspace, the write grants, scratch,
@@ -730,7 +730,16 @@ leaves (`internetClient` and `privateNetworkClientServer`, or
 
 Under `localhost`, macOS and Linux leave out ports 22, 25, 53 and 631
 (ssh, mail, names, printing), whose servers here go beyond for whoever
-asks; Windows cannot tell ports apart. Gaps: a program of the user's
+asks; Windows cannot tell ports apart. So there, and on macOS whatever
+the network, the port of `[mobile]` is kept from commands too: what has it
+gets the mobile devices' keys. Prospero has it for itself alone or not at all,
+and tells you where another program has it, such as a command that began
+before there was a `url`. Tailscale's settings, by which a command could
+have what mobile devices send brought to its own port instead (`tailscale
+serve`), are then hidden too, on every network, unless `services` names
+`tailscale`. macOS' Tailscale takes them on a port, a new one each time it
+starts, which a command from before that still reaches; those of its App
+Store version are not hidden. Gaps: a program of the user's
 that uses the network for others, on another port (a proxy, a remote
 desktop; under `localhost`) or a Unix socket (an SSH ControlMaster's,
 what `services` names); on macOS and Windows, under `external`,

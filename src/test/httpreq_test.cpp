@@ -157,7 +157,9 @@ static void test_httpreq(Test *t)
     Buf h(&a, 512);
     httpreplyhead(&h, 200, "text/plain", 3);
     print(&h, "|");
-    httpreplyhead(&h, 401, "application/json", -1);
+    httpreplyhead(&h, 401, "application/json", HTTPREPLY_OPEN);
+    print(&h, "|");
+    httpreplyhead(&h, 200, "application/x-ndjson", HTTPREPLY_CHUNKS);
     expect(t, "httpreq.reply", finish(&h),
            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 3\r\n"
            "Cache-Control: no-store, no-transform\r\nX-Accel-Buffering: no\r\n"
@@ -167,7 +169,14 @@ static void test_httpreq(Test *t)
            "WWW-Authenticate: Prospero-Key\r\n"
            "Cache-Control: no-store, no-transform\r\nX-Accel-Buffering: no\r\n"
            "X-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n"
+           "Connection: close\r\n\r\n|"
+           "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\n"
+           "Transfer-Encoding: chunked\r\n"
+           "Cache-Control: no-store, no-transform\r\nX-Accel-Buffering: no\r\n"
+           "X-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n"
            "Connection: close\r\n\r\n");
+    expect(t, "httpreq.chunks", istr(&a, 10*httpreq("GET / HTTP/1.1\r\nHost: h\r\n\r\n").chunks +
+           httpreq("GET / HTTP/1.0\r\n\r\n").chunks), "10");
 
     // The address in the settings
     static struct {

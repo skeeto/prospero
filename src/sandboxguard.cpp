@@ -40,7 +40,8 @@ enum : i32 {
     GUARDP_DIR,       // a directory and all inside it
     GUARDP_CACHE,     // unused: tools' caches are the repository's own (cachedir)
     GUARDP_WRITABLE,  // a folder [sandbox] writable names
-    GUARDP_TCP,       // a TCP port on localhost, path its number
+    GUARDP_TCP,       // a TCP port of this computer, path its number: neither
+                      // to connect to, nor to have
     GUARDP_PREFIX,    // names in a directory beginning so: path DIR/PREFIX
     GUARDP_KEEP,      // Linux: inside XDG_RUNTIME_DIR, kept reachable
     GUARDP_RUNDIR,    // Linux: XDG_RUNTIME_DIR itself

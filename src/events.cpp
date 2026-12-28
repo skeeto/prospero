@@ -252,7 +252,7 @@ enum : i32 {
     CMD_TASKNET,     // what a subagent's parent on another host has of the network
     CMD_SHARE,       // a session shared with phones, or no longer (share.cpp)
     CMD_PHONES,      // the phones paired, and how their server is (phoneserve.cpp)
-    CMD_PHONEPAIR,   // a code to pair one more, or none any longer
+    CMD_PHONEPAIR,   // a code to pair one more, late, or none any longer
     CMD_PHONERENAME, // another name for one
     CMD_PHONEREVOKE, // one unpaired: its key opens nothing any more
     CMD_COUNT,
@@ -515,7 +515,8 @@ static Str capnames[] = {
                        // on}], [mobile] url and port, whether the engine
                        // listens there now or why not, and until when one
                        // may be paired (pairing). phone.pair {on}: a code
-                       // for one, and the url with it, until a time;
+                       // for one, and the url with it, until a time, or
+                       // why there is none: another program has the port;
                        // phone.rename {which, name}, phone.revoke {which}.
                        // The record phones says there is news, with paired,
                        // the name of one that just was

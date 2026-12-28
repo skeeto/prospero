@@ -519,15 +519,35 @@ static b32       os_connwrite(Os *, Conn *, Str);
 // Break the connection at once, dropping whatever is queued, and drop
 // the caller's reference. Its CONN_EOF follows, if not posted already.
 static void      os_connclose(Os *, Conn *);
-// Listen on a port of 127.0.0.1, which every program on this computer
-// may connect to, but nobody over the network. Its connections come as
-// os_listen's do, with ids from first+1 on, and may end one way at a
-// time: after CONN_EOF, what is queued is written still. At most this
-// many are taken at once, counting those closed but not freed yet, and
-// others wait until there is room. Null on failure, explained by
-// os_lasterr, as when another program has the port.
-static Listener *os_listenport(Os *, i32 port, Mailbox *, u64 first, i32 most);
-// The bytes queued for a connection that the system hasn't taken yet.
+// Listen on a port of 127.0.0.1 and of ::1, where there is IPv6, which
+// every program on this computer may connect to, but nobody over the
+// network. It has all of the port or none, so that no other program gets
+// what is sent to "localhost". Nor may another connect from the port to
+// one that is just connecting to it, or the two would be connected
+// (TCP's simultaneous open). And it isn't had where another program has
+// a socket or a connection at it still. On POSIX one that was closed
+// counts too for as long as the system keeps it, a minute or more, but
+// for those of this function: they leave nothing at the port, whether
+// they are closed or their process is killed.
+//
+// Its connections come as os_listen's do, with ids from first+1 on, and
+// may end one way at a time: after CONN_EOF, what is queued is written
+// still. The peer may not be told of the end, though (a null string to
+// os_connwrite): it has to know by what it reads that this was all, and
+// then closes the connection. One that is closed here may be reset, and
+// what the peer hasn't read by then lost. At most this many are taken at
+// once, counting those closed but not freed yet, and others wait until
+// there is room.
+//
+// The lock (os_lockfile), or -1, is the listener's from then on. It lets
+// go of it once neither itself nor a connection of its own is at the port
+// any more, a moment after the last was closed. Null on failure, explained
+// by os_lasterr, with *used set if that is as another program has the
+// port: then the lock is the caller's still.
+static Listener *os_listenport(Os *, i32 port, iz lock, Mailbox *, u64 first, i32 most,
+                               b32 *used);
+// The bytes for a port's connection that its peer's system hasn't taken
+// yet, or where that can't be told (Windows), this one's.
 static iz        os_connqueued(Os *, Conn *);
 
 // (M5) Start a program detached from this process and from whatever

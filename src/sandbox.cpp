@@ -1216,6 +1216,13 @@ static b32 sbrules(Buf *b, Slice<SandboxRule> rs, Str ops, b32 skipbase,
 // names, printing.
 static i32 const sbbeyond[] = {22, 25, 53, 631};
 
+// A hidden port, or 0 if this isn't one.
+static i32 sbport(SbGuardPath *s)
+{
+    Int port = s->kind==GUARDP_TCP ? parseint(s->path) : Int{};
+    return port.ok && port.val>0 && port.val<65536 ? (i32)port.val : 0;
+}
+
 // Those, and the plan's own hidden ports.
 static Slice<i32> sbportshut(Arena *a, SandboxPlan *p)
 {
@@ -1224,9 +1231,8 @@ static Slice<i32> sbportshut(Arena *a, SandboxPlan *p)
         r = push(a, r, sbbeyond[i]);
     }
     for (iz i = 0; i < p->sockets.len; i++) {
-        Int port = p->sockets[i].kind==GUARDP_TCP ? parseint(p->sockets[i].path) : Int{};
-        if (port.ok && port.val>0 && port.val<65536) {
-            r = push(a, r, (i32)port.val);
+        if (i32 port = sbport(&p->sockets[i])) {
+            r = push(a, r, port);
         }
     }
     return r;
@@ -1393,6 +1399,18 @@ static Str sandboxsbpl(Arena *a, SandboxPlan *p, Slice<Str> firmlinks, Str *err)
     // Before the hidden services, which localhost's rules would open
     sbnetrules(&b, p->net);
 
+    // A hidden port is nobody's here to have, whatever the network, who
+    // would get what is meant for its own server. (One that connects from
+    // it while it is free isn't stopped: the server has it for itself
+    // alone, or not at all.)
+    for (iz i = 0; i < p->sockets.len; i++) {
+        if (i32 port = sbport(&p->sockets[i])) {
+            print(&b, "(deny network-bind (local ip \"*:");
+            print(&b, (i64)port);
+            print(&b, "\"))\n");
+        }
+    }
+
     // Hidden services: a socket by its path, as connect resolves it, a
     // name pattern in a folder, a port on localhost
     b32 any = 0;
@@ -1400,15 +1418,26 @@ static Str sandboxsbpl(Arena *a, SandboxPlan *p, Slice<Str> firmlinks, Str *err)
         SbGuardPath *s = &p->sockets[i];
         if (s->kind == GUARDP_TCP) {
             // One denied localhost has no port of it to hide (sboutip)
-            Int port = parseint(s->path);
-            if (!(p->net & SBNET_EXTERNAL) && port.ok && port.val>0 && port.val<65536) {
+            i32 port = sbport(s);
+            if (port && !(p->net & SBNET_EXTERNAL)) {
                 if (!any) {
                     print(&b, "(deny network-outbound");
                     any = 1;
                 }
-                print(&b, "\n  (remote tcp \"localhost:");
-                print(&b, port.val);
+                // As IPv6, ::ffff:0.0.0.0 leads here and isn't localhost, so
+                // the port is closed everywhere by that. Not sshd's: that
+                // would end ssh to other computers.
+                b32 six = !p->net && port!=22;
+                print(&b, "\n  (remote ");
+                print(&b, six ? Str("tcp4") : Str("tcp"));
+                print(&b, " \"localhost:");
+                print(&b, (i64)port);
                 print(&b, "\")");
+                if (six) {
+                    print(&b, " (remote tcp6 \"*:");
+                    print(&b, (i64)port);
+                    print(&b, "\")");
+                }
             }
             continue;
         } else if (s->kind!=GUARDP_DIR && s->kind!=GUARDP_FILE && s->kind!=GUARDP_PREFIX) {

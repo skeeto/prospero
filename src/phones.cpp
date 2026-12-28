@@ -5,8 +5,11 @@
 // every request from then on. The key isn't kept here, only its SHA-256,
 // in a file of the phone's own in the state directory:
 //
-//   phones/ID.json   {"key":"<64 hex digits>","name":"Pixel 8","paired":T}
-//   phones/ID.seen   when it came last, to a few minutes (epoch ms)
+//   phones/ID.json     {"key":"<64 hex digits>","name":"Pixel 8","paired":T}
+//   phones/ID.seen     when it came last, to a few minutes (epoch ms)
+//   phones/PORT.lock   locked by the Prospero that listens for them there
+//   phones/taken       made when another program was found at their port:
+//                      it may know the key of any that was paired before
 //
 // ID is the digest's first 16 digits, so that a key leads to its file,
 // and without the file it opens nothing. A phone is unpaired by removing
@@ -52,13 +55,18 @@ static PhoneFiles phonefiles(Os *os, Arena *a, Str statedir)
     return f;
 }
 
-// In a private folder: else another account here could hold the lock,
-// and no phone could be revoked.
+// Make their folder, a private one: else another account here could hold
+// a lock in it, and no phone could be revoked.
+static b32 phonesdir(PhoneFiles *f, Arena scratch)
+{
+    return os_mkdirs(f->os, scratch, parentdir(f->dir)) &&
+           os_mkprivate(f->os, scratch, f->dir);
+}
+
 static iz phonelock(PhoneFiles *f, Arena scratch)
 {
     Str path = join(&scratch, f->dir, "lock");
-    if (!os_mkdirs(f->os, scratch, parentdir(f->dir)) ||
-            !os_mkprivate(f->os, scratch, f->dir)) {
+    if (!phonesdir(f, scratch)) {
         return -1;
     }
     for (i32 ms = 0;; ms += 20) {
@@ -74,6 +82,22 @@ static iz phonelock(PhoneFiles *f, Arena scratch)
 static Str phonepath(PhoneFiles *f, Arena *a, Str id, Str suffix)
 {
     return concat(a, join(a, f->dir, id), suffix);
+}
+
+// The lock of whoever listens for the phones on a port, which tells
+// another Prospero that finds the port taken that it isn't a stranger's.
+static Str phoneport(PhoneFiles *f, Arena *a, i32 port)
+{
+    Buf b(a, 16);
+    print(&b, (i64)port);
+    return phonepath(f, a, finish(&b), ".lock");
+}
+
+// When another program was last found at the phones' port, or 0.
+static i64 phonestaken(PhoneFiles *f, Arena scratch)
+{
+    Str path = phonepath(f, &scratch, "taken", {});
+    return os_stat(f->os, scratch, path).mtime;
 }
 
 // A phone by its id, or one without an id if there is none, or if that
@@ -129,6 +153,26 @@ static Phone *phonelist(PhoneFiles *f, Arena *a)
         *at      = n;
     }
     return head;
+}
+
+// Whether any phone is paired. One whose file can't be read now may be,
+// and so may one in a folder that can't be listed whole. set gets a
+// number that differs as others are paired.
+static b32 phonesany(PhoneFiles *f, Arena scratch, u64 *set = 0)
+{
+    b32 part = 0;
+    b32 any  = 0;
+    u64 sum  = 0;
+    for (Dirent *d = os_list(f->os, &scratch, f->dir, 0, &part); d; d = d->next) {
+        if (!d->isdir && endswith(d->name, ".json") && d->name.len==PHONE_IDLEN+5) {
+            any  = 1;
+            sum += hash(d->name);  // in whatever order they come
+        }
+    }
+    if (set) {
+        *set = sum;
+    }
+    return any || part;
 }
 
 // The phone that a key belongs to, or one without an id (phoneread).
@@ -298,13 +342,23 @@ static void phoneseen(PhoneFiles *f, Arena scratch, Phone *p)
     os_unlockfile(f->os, lock);
 }
 
-static void putphone(JsonOut *w, Phone *p)
+// Whether the program that was found at the phones' port then may know a
+// phone's key (phonestaken).
+static b32 phoneknown(Phone *p, i64 taken)
+{
+    return taken && p->paired<=taken;
+}
+
+static void putphone(JsonOut *w, Phone *p, i64 taken)
 {
     putstrkey(w, "id", p->id);
     putstrkey(w, "name", p->name);
     putintkey(w, "paired", p->paired);
     if (p->seen) {
         putintkey(w, "seen", p->seen);
+    }
+    if (phoneknown(p, taken)) {
+        putintkey(w, "taken", taken);
     }
 }
 
@@ -343,12 +397,13 @@ static i32 phonesmain(Os *os, Arena perm, Arena scratch, Str *args, i32 nargs)
         }
         return err.len ? 1 : 0;
     }
+    i64 taken = phonestaken(&f, scratch);
     for (Phone *p = phonelist(&f, &perm); p; p = p->next) {
         Arena   a = scratch;
         Buf     b(&a, 512);
         JsonOut w = {&b};
         putobject(&w);
-        putphone(&w, p);
+        putphone(&w, p, taken);
         putend(&w);
         putbyte(&b, '\n');
         os_print(os, 1, finish(&b));

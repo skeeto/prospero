@@ -30,6 +30,7 @@ struct HttpAsk {
     Str origin;
     Str proto;   // X-Forwarded-Proto, the first
     Str key;     // X-Prospero-Key
+    b32 chunks;  // the client takes a body in chunks: HTTP/1.1
     i64 length;  // of the body, or -1
     b32 expect;  // the client waits for a 100 Continue before its body
     iz  head;    // where the body begins
@@ -105,6 +106,7 @@ static HttpAsk httpreq(Str data)
     }
     r.method = verb.head;
     r.target = tgt.head;
+    r.chunks = one;
 
     for (head = cuthead(head, eol+2); head.len; head = cuthead(head, eol+2)) {
         eol = find(head, "\r\n");
@@ -181,9 +183,13 @@ static Str httpreason(i32 status)
     return "Error";
 }
 
-// The head of a reply, whose body follows, of length bytes, or if that
-// is negative, all that comes until the connection closes. Nothing keeps
-// a copy, and a proxy passes each piece on as it comes.
+enum : i64 {
+    HTTPREPLY_CHUNKS = -1,  // a reply's length: its chunks tell its end,
+    HTTPREPLY_OPEN   = -2,  // or that of the connection does
+};
+
+// The head of a reply, whose body follows, of length bytes or as above.
+// Nothing keeps a copy, and a proxy passes each piece on as it comes.
 static void httpreplyhead(Buf *b, i32 status, Str type, i64 length)
 {
     print(b, "HTTP/1.1 ");
@@ -195,6 +201,8 @@ static void httpreplyhead(Buf *b, i32 status, Str type, i64 length)
     if (length >= 0) {
         print(b, "\r\nContent-Length: ");
         print(b, length);
+    } else if (length == HTTPREPLY_CHUNKS) {
+        print(b, "\r\nTransfer-Encoding: chunked");
     }
     if (status == 401) {
         print(b, "\r\nWWW-Authenticate: Prospero-Key");  // no browser asks for it

@@ -1934,24 +1934,43 @@ static i32 morecons(Os *os, Mailbox *mb, Conn **cs, i32 n, i32 want, i32 ms)
     return n;
 }
 
+// The port had again, as whoever may have been there is gone.
+static Listener *portagain(Os *os, i32 port, Mailbox *m, iz lock = -1)
+{
+    b32       used = 0;
+    Listener *l    = 0;
+    for (i64 t0 = os_ticks(os); !l && os_ticks(os)-t0<5*SEC;) {
+        l = os_listenport(os, port, lock, m, 0, 2, &used);
+        if (!l) {
+            mailwait(m, 20);
+        }
+    }
+    return l;
+}
+
 // A port of this computer's own (os_listenport): an HTTP request to it,
-// and a reply a megabyte long, which its end ends. No more connections
-// at once than it was told.
-static void testports(Selftest *t, Arena *perm, Arena scratch)
+// and a reply a megabyte long. No more connections at once than it was
+// told, at 127.0.0.1 and ::1 together. Nothing of them is left there,
+// whoever ended them. (Whether it has both, or neither,
+// tests/scenarios.py knows, phone_port.) Its lock is held for as long as
+// a listener or a connection is there.
+static void testports(Selftest *t, Arena *perm, Arena scratch, Str dir)
 {
     Os       *os   = t->os;
     Mailbox  *sm   = newmailbox(perm, 1<<16, 0, 0);   // the server's
     Mailbox  *cm   = newmailbox(perm, 1<<21, 0, 0);   // the client's
     Listener *l    = 0;
     i32       port = 0;
+    b32       used = 0;
     for (i32 i = 0; !l && i < 20; i++) {
         port = 20000 + (i32)(os_random(os)%20000);
-        l    = os_listenport(os, port, sm, 1000, 2);
+        l    = os_listenport(os, port, -1, sm, 1000, 2, &used);
     }
     if (!check(t, l!=0, "os_listenport")) {
         return;
     }
-    check(t, !os_listenport(os, port, sm, 0, 2), "a second listener on the port is refused");
+    check(t, !os_listenport(os, port, -1, sm, 0, 2, &used) && used,
+          "a second listener on the port is refused, as it is in use");
 
     Buf url(&scratch, 64);
     print(&url, "http://127.0.0.1:");
@@ -1982,7 +2001,7 @@ static void testports(Selftest *t, Arena *perm, Arena scratch)
             mega[i] = (u8)(i * 7);
         }
         Buf head(&scratch, 512);
-        httpreplyhead(&head, 200, "application/octet-stream", -1);
+        httpreplyhead(&head, 200, "application/octet-stream", mega.len);
         os_connwrite(os, w->c, finish(&head));
         os_connwrite(os, w->c, mega);
         check(t, os_connqueued(os, w->c)<=head.len+mega.len, "what waits to be sent is known");
@@ -2011,22 +2030,66 @@ static void testports(Selftest *t, Arena *perm, Arena scratch)
     }
 
     os_unlisten(os, l);
-    l = 0;
-    for (i64 t0 = os_ticks(os); !l && os_ticks(os)-t0<5*SEC;) {
-        l = os_listenport(os, port, sm, 0, 2);
-        if (!l) {
-            mailwait(sm, 20);
-        }
-    }
+    l = portagain(os, port, sm);
     check(t, l!=0, "os_unlisten frees the port");
     if (l) {
+        os_unlisten(os, l);
+    }
+    Str path = join(&scratch, dir, "port.lock");
+    iz  lock = os_lockfile(os, scratch, path);
+    l = portagain(os, port, sm, lock);
+    if (check(t, l && lock>=0, "it has the port, with a lock")) {
+        Conn *c = 0;
+        h = os_http(os, &r, scratch);
+        b32 came = morecons(os, sm, &c, 0, 1, 5000) == 1;
+        check(t, came && os_lockheld(os, scratch, path), "which is held as one connects");
+        os_unlisten(os, l);
+        for (i64 t0 = os_ticks(os); os_ticks(os)-t0 < SEC/5;) {
+            mailwait(sm, 20);
+            mailtake(sm);
+        }
+        check(t, os_lockheld(os, scratch, path), "and after the listener, for the connection");
+        if (came) {
+            os_connclose(os, c);
+        }
+        i64 t0 = os_ticks(os);
+        while (os_lockheld(os, scratch, path) && os_ticks(os)-t0<5*SEC) {
+            mailwait(sm, 1);
+        }
+        lock = os_lockfile(os, scratch, path);
+        l    = os_listenport(os, port, lock, sm, 0, 2, &used);
+        check(t, lock>=0 && l, "once the lock is free, so is the port");
+        if (h) {
+            os_httpfree(os, h);
+        }
+        if (l) {
+            os_unlisten(os, l);
+        }
+    }
+
+    l = portagain(os, port, sm);
+    if (l) {
+        // One over IPv6, where there is that, and which then comes first
         Http *hs[3] = {};
         Conn *cs[3] = {};
-        for (i32 i = 0; i < countof(hs); i++) {
+        Buf   url6(&scratch, 64);
+        print(&url6, "http://[::1]:");
+        print(&url6, (i64)port);
+        print(&url6, "/x");
+        HttpReq r6 = r;
+        r6.url = finish(&url6);
+        r6.id  = 20;
+        hs[0] = os_http(os, &r6, scratch);
+        b32 six = morecons(os, sm, cs, 0, 1, 1000) == 1;
+        say(os, six ? Str("a request over IPv6 came") : Str("no request over IPv6 came"));
+        for (i32 i = six; i < countof(hs); i++) {
+            if (hs[i]) {
+                os_httpfree(os, hs[i]);
+            }
             r.id  = (u64)(20 + i);
             hs[i] = os_http(os, &r, scratch);
         }
-        i32 n = morecons(os, sm, cs, 0, 2, 5000);
+        i32 n = morecons(os, sm, cs, six, 2, 5000);
         check(t, n==2 && morecons(os, sm, cs, n, 3, 200)==2, "it takes two at once, as told");
         if (n == 2) {
             os_connclose(os, cs[0]);
@@ -2042,6 +2105,11 @@ static void testports(Selftest *t, Arena *perm, Arena scratch)
             }
         }
         os_unlisten(os, l);
+        i64 t0 = os_ticks(os);
+        l = portagain(os, port, sm);
+        if (check(t, l && os_ticks(os)-t0<SEC, "nothing is left of those that ended here")) {
+            os_unlisten(os, l);
+        }
     }
     say(os, "ports done");
 }
@@ -2146,7 +2214,7 @@ static i32 selftestio(Os *os, Arena *perm, Arena scratch, Str url)
 
     testlocks(&t, a, dir);
     testendpoints(&t, perm, a, dir);
-    testports(&t, perm, a);
+    testports(&t, perm, a, dir);
     testdoor(&t, perm, a, dir);
     testprocs(&t, perm, a, dir);
     if (url.len) {

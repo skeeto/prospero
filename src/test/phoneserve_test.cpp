@@ -28,6 +28,7 @@ static ServeTest servetest(Test *t)
     s.scratch = carve(&s.perm, (iz)4<<20);
     s.os      = newos(&s.perm, (iz)16<<20);
     s.os->now = (i64)1000*1000*1000*1000;
+    testclock = &s.os->now;
     s.engine  = newmailbox(&s.perm, (iz)64<<10, 0, 0);
 
     PhoneServer *sv = alloc<PhoneServer>(&s.perm);
@@ -55,10 +56,7 @@ static ServeTest servetest(Test *t)
 static void phround(ServeTest *s, i64 ms = 0)
 {
     s->os->now += ms*1000;
-    s->over     = srvheed(s->sv, newarena(s->sv->scratch));
-    if (!s->over) {
-        srvround(s->sv);
-    }
+    s->over     = srvround(s->sv);
 }
 
 // A connection that sends this, a microsecond after the one before it.
@@ -99,19 +97,51 @@ static Conn *phask(ServeTest *s, Str path, Str body, Str key = "own")
     return phdial(s, phrequest(s, path, body, key));
 }
 
-// What was written since the last look: a reply's head only as its
-// status, and in what follows S for the first session's sid.
-static Str phtook(ServeTest *s, Conn *c)
+// What chunks hold: the last one shows as such only if it isn't last.
+static Str phchunks(Arena *a, Str s)
+{
+    Buf b(a, s.len + 1);
+    while (s.len) {
+        iz eol = find(s, "\r\n");
+        iz n   = 0;
+        for (iz i = 0; i < eol; i++) {
+            n = 16*n + (s[i]<='9' ? s[i]-'0' : s[i]-'a'+10);
+        }
+        Str data = eol>0 ? cuthead(s, eol+2) : Str{};
+        b32 ok   = data.len>=n+2 && startswith(cuthead(data, n), "\r\n");
+        print(&b, ok ? takehead(data, n) : Str("(a broken chunk)"));
+        s = ok ? cuthead(data, n+2) : Str{};
+        if (!n && s.len) {
+            print(&b, "(more after the last chunk)");
+        }
+    }
+    return finish(&b);
+}
+
+// What was written since the last look, without a reply's head, whose
+// status it tells.
+static Str phbody(ServeTest *s, Conn *c, Str *status)
 {
     Str got = finish(&c->out);
     c->out.len = 0;
-    Buf b(&s->perm, got.len + 16);
+    *status = {};
     if (startswith(got, "HTTP/1.1 ")) {
         iz end = find(got, "\r\n\r\n");
-        print(&b, takehead(cuthead(got, 9), 3));
-        print(&b, " ");
-        got = cuthead(got, end+4);
+        *status   = takehead(cuthead(got, 9), 3);
+        c->chunks = find(takehead(got, end), "\r\nTransfer-Encoding: chunked") >= 0;
+        got       = cuthead(got, end+4);
     }
+    return c->chunks ? phchunks(&s->perm, got) : got;
+}
+
+// The same with the status before it, and S for the first session's sid.
+static Str phtook(ServeTest *s, Conn *c)
+{
+    Str status = {};
+    Str got    = phbody(s, c, &status);
+    Buf b(&s->perm, got.len + 16);
+    print(&b, status);
+    print(&b, status.len ? Str(" ") : Str());
     while (got.len) {
         b32 sid = startswith(got, phsid);
         print(&b, sid ? Str("S") : takehead(got, 1));
@@ -461,6 +491,27 @@ static void test_srvstream(Test *t)
     expect(t, "srvstream.eof.streams", istr(&q.perm, q.sv->news.streams), "0");
 }
 
+// A client that speaks HTTP/1.0, as a proxy may, is given no chunks: its
+// reply ends with the connection.
+static void test_srvold(Test *t)
+{
+    for (i32 old = 0; old < 2; old++) {
+        ServeTest s   = servetest(t);
+        Str       req = phrequest(&s, "/stream", phlist);
+        req.data[find(req, "HTTP/1.1") + 7] = (u8)(old ? '0' : '1');
+        Conn *c   = phdial(&s, req);
+        Str   got = phtook(&s, c);
+        expect(t, "srvold.hello", got.len>11 ? takehead(got, 11) : got, "200 {\"hello");
+        expect(t, "srvold.chunks", istr(&s.perm, c->chunks), old ? "0" : "1");
+        s.sv->want.serial++;
+        s.sv->want.quit = 1;
+        phround(&s);
+        expect(t, "srvold.end", phtook(&s, c),
+               "{\"end\":\"closing\",\"text\":\"Prospero is closing\"}\n");
+        expect(t, "srvold.ends", istr(&s.perm, c->shut), "1");
+    }
+}
+
 // A phone that falls behind, and one whose engine's words got lost.
 static void test_srvbehind(Test *t)
 {
@@ -615,9 +666,10 @@ static void test_srvlog(Test *t)
         print(&b, "\",\"seq\":");
         print(&b, from);
         print(&b, "}");
-        Conn *c   = phopen(&s, finish(&b), 11);
-        Str   got = finish(&c->out);
-        iz    at  = find(got, "{\"open\"");
+        Conn *c      = phopen(&s, finish(&b), 11);
+        Str   status = {};
+        Str   got    = phbody(&s, c, &status);
+        iz    at     = find(got, "{\"open\"");
         got = cuthead(got, at);
         got = cuthead(got, find(got, "\n")+1);
         expect(t, concat(&s.perm, "srvlog.from.", istr(&s.perm, from)),
@@ -969,59 +1021,601 @@ static void test_srvpair(Test *t)
     expect(t, "srvpair.noname", {s.sv->news.paired, s.sv->news.pairedlen}, "Mobile");
 }
 
+// How the server stands with its port, as the engine hears of it.
+static Str phstate(ServeTest *s)
+{
+    PhoneNews *n = &s->sv->news;
+    Str names[] = {"off", "on", "failed", "ours", "taken"};
+    Buf b(&s->perm, 256);
+    print(&b, names[n->state]);
+    putbyte(&b, ' ');
+    print(&b, (i64)s->os->listening);
+    if (n->whylen) {
+        putbyte(&b, ' ');
+        print(&b, Str{n->why, n->whylen});
+    }
+    return finish(&b);
+}
+
 static void test_srvlisten(Test *t)
 {
-    ServeTest s = servetest(t);
-    PhoneWant *w = &s.sv->want;
+    ServeTest  s    = servetest(t);
+    PhoneWant *w    = &s.sv->want;
+    Str        lock = "/st/phones/8731.lock";
     s.os->portbusy = 1;
     phround(&s);
-    expect(t, "srvlisten.first", istr(&s.perm, s.sv->news.state), istr(&s.perm, PHSRV_OFF));
+    expect(t, "srvlisten.first", phstate(&s), "off 0");
     expect(t, "srvlisten.first.next", istr(&s.perm, srvnext(s.sv, s.os->now) - s.os->now), "200000");
-    phround(&s, 200);
-    expect(t, "srvlisten.failed", istr(&s.perm, s.sv->news.state), istr(&s.perm, PHSRV_FAILED));
-    expect(t, "srvlisten.why", {s.sv->news.why, s.sv->news.whylen},
-           "can't listen on port 8731 of this computer: not supported in tests");
-    expect(t, "srvlisten.failed.next", istr(&s.perm, srvnext(s.sv, s.os->now) - s.os->now),
-           "5000000");
-    s.os->portbusy = 0;
-    phround(&s, 4900);
-    expect(t, "srvlisten.waits", istr(&s.perm, s.os->listening), "0");
+    w->serial++;
     phround(&s, 100);
-    expect(t, "srvlisten.on", istr(&s.perm, s.os->listening), "8731");
-    expect(t, "srvlisten.told", istr(&s.perm, s.sv->news.state), istr(&s.perm, PHSRV_ON));
+    expect(t, "srvlisten.first.anew", concat(&s.perm, phstate(&s),
+           s.sv->news.heard==w->serial ? Str(" heard") : Str(" not heard")), "off 0 not heard");
+    expect(t, "srvlisten.first.still", istr(&s.perm, srvnext(s.sv, s.os->now) - s.os->now), "100000");
+    phround(&s, 100);
+    expect(t, "srvlisten.taken", phstate(&s), "taken 0");
+    expect(t, "srvlisten.taken.heard", istr(&s.perm, s.sv->news.heard), istr(&s.perm, w->serial));
+    expect(t, "srvlisten.taken.port", istr(&s.perm, s.sv->news.port), "8731");
+    expect(t, "srvlisten.taken.next", istr(&s.perm, srvnext(s.sv, s.os->now) - s.os->now),
+           "5000000");
+
+    // Told once, and again as another reason has it, twice in a row. One
+    // that has the lock has the port, or is about to, or was just there
+    expect(t, "srvlisten.taken.lock", istr(&s.perm, os_lockheld(s.os, s.scratch, lock)), "0");
+    u32    told = s.sv->news.serial;
+    VFile *mark = vfind(s.os, "/st/phones/taken", 0);
+    i64    made = mark ? mark->mtime : 0;
+    expect(t, "srvlisten.taken.mark", istr(&s.perm, os_time(s.os)-made), "0");
+    phround(&s, 5000);
+    expect(t, "srvlisten.told.once", istr(&s.perm, s.sv->news.serial-told), "0");
+    iz other = os_lockfile(s.os, s.scratch, lock);
+    phround(&s, 5000);
+    expect(t, "srvlisten.ours.once", phstate(&s), "taken 0");
+    phround(&s, 200);
+    expect(t, "srvlisten.ours", phstate(&s), "ours 0");
+    expect(t, "srvlisten.told.again", istr(&s.perm, s.sv->news.serial-told), "1");
+    expect(t, "srvlisten.ours.next", istr(&s.perm, srvnext(s.sv, s.os->now) - s.os->now),
+           "1000000");
+    s.os->portbusy = 0;
+    phround(&s, 1000);
+    expect(t, "srvlisten.ours.free", phstate(&s), "ours 0");
+    s.os->portbusy = 1;
+    os_unlockfile(s.os, other);
+    phround(&s, 1000);
+    expect(t, "srvlisten.let.go", phstate(&s), "ours 0");
+    expect(t, "srvlisten.let.go.next", istr(&s.perm, srvnext(s.sv, s.os->now) - s.os->now),
+           "200000");
+    phround(&s, 200);
+    expect(t, "srvlisten.taken.again", phstate(&s), "taken 0");
+    mark = vfind(s.os, "/st/phones/taken", 0);
+    expect(t, "srvlisten.taken.again.mark", istr(&s.perm, mark ? os_time(s.os)-mark->mtime : -1), "0");
+    s.os->portbusy  = 0;
+    s.os->portfault = 1;
+    phround(&s, 5000);
+    phround(&s, 200);
+    expect(t, "srvlisten.failed", phstate(&s), "failed 0 not supported in tests");
+    s.os->portfault = 0;
+    phround(&s, 4900);
+    expect(t, "srvlisten.waits", phstate(&s), "failed 0 not supported in tests");
+
+    phround(&s, 100);
+    expect(t, "srvlisten.on", phstate(&s), "on 8731");
+    expect(t, "srvlisten.locked", istr(&s.perm, os_lockheld(s.os, s.scratch, lock)), "1");
     expect(t, "srvlisten.nothing", srvnext(s.sv, s.os->now)==I64MAX ? Str("nothing") :
            Str("a time"), "nothing");
 
-    // Elsewhere, and nowhere
-    Conn *c = phask(&s, "/stream", phlist);
-    phtook(&s, c);
+    // What is wanted anew is tried at once, and told of at once if it
+    // failed before
+    s.os->portbusy = 1;
     w->serial++;
     w->port = 9000;
     phround(&s);
-    expect(t, "srvlisten.port", istr(&s.perm, s.os->listening), "9000");
+    expect(t, "srvlisten.port.taken", phstate(&s), "off 0");
+    expect(t, "srvlisten.port.lock", istr(&s.perm, os_lockheld(s.os, s.scratch, lock)), "0");
+    phround(&s, 200);
+    expect(t, "srvlisten.port.told", phstate(&s), "taken 0");
+    w->serial++;
+    phround(&s);
+    expect(t, "srvlisten.port.anew", concat(&s.perm, phstate(&s),
+           s.sv->news.heard==w->serial ? Str(" heard") : Str(" not heard")), "taken 0 heard");
+    s.os->portbusy = 0;
+    w->serial++;
+    phround(&s);
+    expect(t, "srvlisten.port.freed", phstate(&s), "on 9000");
+
+    // Elsewhere, and nowhere. A stream goes on at the port that it has,
+    // whose lock stays with it
+    Conn *c = phask(&s, "/stream", phlist);
+    phtook(&s, c);
+    iz left = s.os->portlock;
+    s.os->portstays = 1;
+    w->serial++;
+    w->port = 8731;
+    phround(&s);
+    s.os->portstays = 0;
+    expect(t, "srvlisten.port", phstate(&s), "on 8731");
     expect(t, "srvlisten.port.stream", phtook(&s, c), "");
+    expect(t, "srvlisten.port.stream.lock",
+           istr(&s.perm, os_lockheld(s.os, s.scratch, "/st/phones/9000.lock")), "1");
+
+    // Back there before that stream is over, which is then in the way
+    Conn *o = phask(&s, "/stream", phlist);
+    phtook(&s, o);
+    s.os->portbusy = 1;
+    w->serial++;
+    w->port = 9000;
+    phround(&s);
+    expect(t, "srvlisten.back", phstate(&s), "off 0");
+    expect(t, "srvlisten.back.stream", istr(&s.perm, 10*c->closed + o->closed), "10");
+    os_unlockfile(s.os, left);
+    s.os->portbusy = 0;
+    phround(&s, 200);
+    expect(t, "srvlisten.back.on", phstate(&s), "on 9000");
+    w->serial++;
+    w->port = 8731;
+    phround(&s);
+    expect(t, "srvlisten.back.again", concat(&s.perm, phstate(&s), o->closed ? Str(" closed") :
+           Str("")), "on 8731");
+    c = o;
+
+    // Without a url nobody is served, and it listens all the same
+    iz urllen = w->urllen;
+    w->serial++;
+    w->urllen = 0;
+    phround(&s);
+    expect(t, "srvlisten.no.url", phstate(&s), "on 8731");
+    expect(t, "srvlisten.no.url.stream", phtook(&s, c),
+           "{\"end\":\"off\",\"text\":\"mobile access is switched off at the computer\"}\n");
+    expect(t, "srvlisten.no.url.ask", phtook(&s, phask(&s, "/stream", phlist)),
+           "503 {\"err\":\"mobile access is switched off at the computer\"}");
+    w->serial++;
+    w->urllen = urllen;
+    phround(&s);
+    c = phask(&s, "/stream", phlist);
+    expect(t, "srvlisten.url.stream", takehead(phtook(&s, c), 4), "200 ");
+    PhoneNew gone = phoneadd(&s.sv->files, &s.perm, s.scratch, "Gone");
+    PhoneNew kept = s.phone;
+    s.phone = gone;
+    Conn *g = phask(&s, "/stream", phlist);
+    phtook(&s, g);
+    s.phone = kept;
+    os_remove(s.os, s.scratch, phonepath(&s.sv->files, &s.perm, gone.phone.id, ".json"));
     w->serial++;
     w->listen = 0;
     phround(&s);
-    expect(t, "srvlisten.off", istr(&s.perm, s.os->listening), "0");
-    expect(t, "srvlisten.off.told", istr(&s.perm, s.sv->news.state), istr(&s.perm, PHSRV_OFF));
+    expect(t, "srvlisten.off", phstate(&s), "off 0");
+    expect(t, "srvlisten.off.lock", istr(&s.perm, os_lockheld(s.os, s.scratch, lock)), "0");
     expect(t, "srvlisten.off.stream", phtook(&s, c),
-           "{\"end\":\"unshared\",\"text\":\"nothing is shared with mobile devices any more\"}\n");
+           "{\"end\":\"off\",\"text\":\"mobile access is switched off at the computer\"}\n");
+    expect(t, "srvlisten.off.unpaired", phtook(&s, g),
+           "{\"end\":\"unpaired\",\"text\":\"this device is no longer paired\"}\n");
     w->serial++;
     w->listen = 1;
     phround(&s);
-    expect(t, "srvlisten.again", istr(&s.perm, s.os->listening), "9000");
+    expect(t, "srvlisten.again", phstate(&s), "on 8731");
+
+    // To the very end
     c = phask(&s, "/stream", phlist);
     phtook(&s, c);
     w->serial++;
     w->quit = 1;
     phround(&s);
     expect(t, "srvlisten.quit", istr(&s.perm, s.over), "1");
-    expect(t, "srvlisten.quit.port", istr(&s.perm, s.os->listening), "0");
+    expect(t, "srvlisten.quit.port", istr(&s.perm, s.os->listening), "8731");
     expect(t, "srvlisten.quit.stream", phtook(&s, c),
            "{\"end\":\"closing\",\"text\":\"Prospero is closing\"}\n");
+    i64 now = s.os->now;
     srvquit(s.sv);
+    expect(t, "srvlisten.quit.waits", istr(&s.perm, (s.os->now-now)/1000), "500");
     expect(t, "srvlisten.quit.closed", istr(&s.perm, c->closed), "1");
+    expect(t, "srvlisten.quit.free", istr(&s.perm, s.os->listening), "0");
+    expect(t, "srvlisten.quit.lock", istr(&s.perm, os_lockheld(s.os, s.scratch, lock)), "0");
+}
+
+// An engine for the server, both by hand.
+struct PortTest {
+    ServeTest s;
+    Engine   *e;
+    Phones   *ph;
+};
+
+// The user changes the settings.
+static void ptconf(PortTest *p, Str ini)
+{
+    os_write(p->s.os, p->s.scratch, "/r/h.ini", ini);
+    p->e->cfg       = newconfig(p->s.os, &p->s.perm, p->s.scratch, "/r/h.ini", 0);
+    p->e->ini       = p->e->cfg->ini;
+    p->ph->cfgread = 0;
+}
+
+static PortTest porttest(Test *t)
+{
+    PortTest r = {};
+    r.s = servetest(t);
+    Arena  *a = &r.s.perm;
+    Engine *e = alloc<Engine>(a);
+    e->os       = r.s.os;
+    e->perm     = carve(a, 1<<16);
+    e->statedir = "/st";
+    e->minute   = 60*SEC;
+    e->in       = r.s.engine;
+    e->out      = newmailbox(a, (iz)64<<10, 0, 0);
+    e->phones   = newphones(e);
+    e->stays    = 1;
+    e->phones->sv = r.s.sv;
+    r.s.sv->want = {};
+    r.e  = e;
+    r.ph = e->phones;
+    ptconf(&r, "[mobile]\nurl = https://mac.ts.net/\n");
+    return r;
+}
+
+// What the engine does, and then the server, some ms later.
+static void ptick(PortTest *p, i64 ms = 0)
+{
+    p->s.os->now += ms*1000;
+    phonestick(p->e, p->s.scratch);
+    phround(&p->s);
+}
+
+static void ptcmd(PortTest *p, i64 id, i32 cmd, Str args)
+{
+    Arena a = p->s.scratch;
+    Json *j = jsonparse(&a, args).root;
+    cmdphones(p->e, a, id, cmd, j);
+}
+
+// What the frontends have got since: replies by their id, with a code as
+// CODE, which is kept, and news of the phones.
+static Str ptgot(PortTest *p, Str *code = 0)
+{
+    Buf  b(&p->s.perm, 1024);
+    Mail m = mailtake(p->e->out);
+    for (Record r; (r = mailnext(&m)).ok;) {
+        Arena a = p->s.scratch;
+        Json *j = jsonparse(&a, r.data).root;
+        print(&b, b.len ? Str(", ") : Str());
+        if (jsonget(j, "id")->type == JSON_MISSING) {
+            Str paired = jsonstr(jsonget(j, "paired"));
+            print(&b, jsonstr(jsonget(j, "ev")));
+            print(&b, paired.len ? Str(" ") : Str());
+            print(&b, paired);
+            continue;
+        }
+        print(&b, jsonint(jsonget(j, "id"), 0));
+        print(&b, jsonint(jsonget(j, "ok"), 0) ? Str(" ok") : Str(" no: "));
+        print(&b, jsonstr(jsonget(j, "err")));
+        Str got = jsonstr(jsonget(j, "code"));
+        if (got.len) {
+            print(&b, jsonstr(jsonget(j, "url"))==concat(&a, "https://mac.ts.net/#", got) ?
+                      Str(" CODE") : Str(" another address"));
+        }
+        if (got.len && code) {
+            *code = clone(&p->s.perm, got);
+        }
+    }
+    return finish(&b);
+}
+
+// The port is Prospero's while there is a url, or a phone is paired,
+// whether anything is shared or not.
+static void test_phonesport(Test *t)
+{
+    PortTest p = porttest(t);
+    Arena   *a = &p.s.perm;
+    auto shut  = [&]() { return istr(a, phonesport(p.e, p.s.scratch)); };  // to commands
+    expect(t, "phonesport.starts", istr(a, phonesnext(p.e)), "0");
+    ptick(&p);
+    expect(t, "phonesport.starts.held", phstate(&p.s), "on 8731");
+    expect(t, "phonesport.next", istr(a, phonesnext(p.e)-p.s.os->now), "60000000");
+    ptcmd(&p, 3, CMD_PHONEREVOKE, R"({"which":"pixel"})");
+    ptick(&p);
+    ptick(&p);
+    expect(t, "phonesport.revoked", phstate(&p.s), "on 8731");
+    expect(t, "phonesport.revoked.reply", ptgot(&p), "phones, 3 ok, phones");
+    expect(t, "phonesport.revoked.shut", shut(), "8731");
+    ptconf(&p, "[mobile]\nport = 9000\n");
+    ptick(&p);
+    ptick(&p);
+    expect(t, "phonesport.nothing", phstate(&p.s), "off 0");
+    expect(t, "phonesport.nothing.next", phonesnext(p.e)==I64MAX ? Str("never") : Str("a time"),
+           "never");
+    expect(t, "phonesport.nothing.shut", shut(), "0");
+
+    // Sharing alone takes no port: nobody could come
+    shareset(p.e, phsid, os_time(p.s.os));
+    phonesshares(p.e, {});
+    ptick(&p);
+    ptick(&p);
+    expect(t, "phonesport.shared", phstate(&p.s), "off 0");
+
+    // Another process pairs one
+    PhoneNew n = phoneadd(&p.ph->files, a, p.s.scratch, "S22");
+    expect(t, "phonesport.elsewhere.shut", shut(), "9000");
+    ptconf(&p, "[mobile]\nurl = https://mac.ts.net/\n");
+    ptick(&p);
+    expect(t, "phonesport.elsewhere", phstate(&p.s), "on 8731");
+    ptgot(&p);
+    expect(t, "phonesport.why.none", phoneswhy(p.ph, a, 0), "");
+
+    // The url is mistyped, then taken out: who is paired is so still
+    ptconf(&p, "[mobile]\nurl = https//mac.ts.net/\n");
+    ptick(&p);
+    ptick(&p);
+    expect(t, "phonesport.bad.url", phstate(&p.s), "on 8731");
+    Str why = "[mobile] url gives no address for mobile devices, so none is served, but "
+              "Prospero has port 8731 for as long as one is paired";
+    expect(t, "phonesport.bad.url.why", phoneswhy(p.ph, a, 0), why);
+    ptconf(&p, "");
+    ptick(&p);
+    ptick(&p);
+    expect(t, "phonesport.no.url", phstate(&p.s), "on 8731");
+    expect(t, "phonesport.no.url.why", phoneswhy(p.ph, a, 0), why);
+    expect(t, "phonesport.no.url.next", istr(a, phonesnext(p.e)-p.s.os->now), "60000000");
+    Str path = phonepath(&p.ph->files, a, n.phone.id, ".json");
+    os_remove(p.s.os, p.s.scratch, path);
+    ptick(&p, 59*1000);
+    expect(t, "phonesport.elsewhere.gone.not.yet", phstate(&p.s), "on 8731");
+    ptick(&p, 1000);
+    expect(t, "phonesport.elsewhere.gone", phstate(&p.s), "off 0");
+    phonestick(p.e, p.s.scratch);
+    expect(t, "phonesport.idle", phonesnext(p.e)==I64MAX ? Str("never") : Str("a time"), "never");
+    ptconf(&p, "[mobile]\nurl = https://mac.ts.net\nport = 9000\n");
+    ptick(&p);
+    expect(t, "phonesport.no.phone", phstate(&p.s), "on 9000");
+    expect(t, "phonesport.no.phone.next", istr(a, phonesnext(p.e)-p.s.os->now), "60000000");
+
+    // Whatever may be a phone counts, and nothing else there does
+    os_write(p.s.os, *a, "/st/phones/lock", "");
+    os_write(p.s.os, *a, "/st/phones/8731.lock", "");
+    os_write(p.s.os, *a, "/st/phones/0123456789abcdef.seen", "5");
+    os_write(p.s.os, *a, "/st/phones/0123456789abcdef.json.tmp", "{}");
+    expect(t, "phonesany.none", istr(a, phonesany(&p.ph->files, *a)), "0");
+    os_write(p.s.os, *a, "/st/phones/0123456789abcdef.json", "not JSON");
+    expect(t, "phonesany.broken", istr(a, phonesany(&p.ph->files, *a)), "1");
+    os_remove(p.s.os, *a, "/st/phones/0123456789abcdef.json");
+    vfind(p.s.os, "/st/phones", 1)->shut = 1;
+    expect(t, "phonesany.shut", istr(a, phonesany(&p.ph->files, *a)), "1");
+    PhoneFiles no = phonefiles(p.s.os, a, "/nowhere");
+    expect(t, "phonesany.nowhere", istr(a, phonesany(&no, *a)), "0");
+}
+
+// What phones tells: which of them another program may know the key of,
+// since when, and the first words of why.
+static Str ptknown(PortTest *p)
+{
+    Arena *a = &p->s.perm;
+    Buf    b(a, 256);
+    ptcmd(p, 99, CMD_PHONES, "{}");
+    Mail m = mailtake(p->e->out);
+    for (Record r; (r = mailnext(&m)).ok;) {
+        Json *j   = jsonparse(a, r.data).root;
+        Str   why = jsonstr(jsonget(j, "why"));
+        if (jsonget(j, "phones")->type != JSON_ARRAY) {
+            continue;  // news of them
+        }
+        for (Json *k = jsonget(j, "phones")->child; k; k = k->next) {
+            i64 at = jsonint(jsonget(k, "taken"), 0);
+            print(&b, jsonstr(jsonget(k, "name")));
+            print(&b, at ? Str(" since ") : Str());
+            print(&b, at ? istr(a, at) : Str());
+            print(&b, ", ");
+        }
+        print(&b, why.len ? takehead(why, find(why, " port")) : Str("nothing"));
+    }
+    return finish(&b);
+}
+
+// A phone whose key another program may know is told of until it is
+// unpaired, also once that program is gone.
+static void test_phonestaken(Test *t)
+{
+    PortTest p = porttest(t);
+    Arena   *a = &p.s.perm;
+    ptick(&p);
+    expect(t, "phonestaken.none", ptknown(&p), "Pixel, nothing");
+    p.s.sv->port     = 0;  // as if it had listened elsewhere
+    p.s.os->now      = (i64)1700000000000*1000;
+    p.s.os->portbusy = 1;
+    p.ph->want.serial++;
+    p.ph->given = 0;
+    ptick(&p);
+    ptick(&p, 100);
+    expect(t, "phonestaken.not.yet", istr(a, phonestaken(&p.ph->files, *a)), "0");
+    ptick(&p, 100);  // it is noted before it is news, but not as if it were over
+    expect(t, "phonestaken.noted", ptknown(&p), "Pixel since 1700000000200, nothing");
+    phonestick(p.e, p.s.scratch);
+    expect(t, "phonestaken.now", ptknown(&p), "Pixel since 1700000000200, another program has");
+
+    // Where it is gone, that is still so, but not of phones paired since
+    p.s.os->portbusy = 0;
+    ptick(&p, 5000);
+    phonestick(p.e, p.s.scratch);
+    expect(t, "phonestaken.on", phstate(&p.s), "on 8731");
+    PhoneNew kept = phoneadd(&p.ph->files, a, p.s.scratch, "S22");
+    expect(t, "phonestaken.since", ptknown(&p),
+           "Pixel since 1700000000200, S22, another program had the mobile");
+    Str id = {};
+    phonechange(&p.ph->files, a, p.s.scratch, "Pixel", 0, &id);
+    expect(t, "phonestaken.over", ptknown(&p), "S22, nothing");
+    expect(t, "phonestaken.kept", istr(a, kept.phone.id.len), istr(a, PHONE_IDLEN));
+
+    // It is told of once for as long as it lasts, and not where nobody
+    // is paired
+    phonechange(&p.ph->files, a, p.s.scratch, "S22", 0, &id);
+    VFile *mark = vfind(p.s.os, "/st/phones/taken", 0);
+    i64    made = mark->mtime;
+    p.s.os->portbusy = 1;
+    p.ph->want.port  = 9000;
+    p.ph->given      = 0;
+    ptick(&p);
+    ptick(&p, 200);
+    expect(t, "phonestaken.nobody", concat(a, phstate(&p.s), mark->mtime==made ? Str("") :
+           Str(" marked")), "taken 0");
+}
+
+// There is no code for a phone before the port is Prospero's.
+static void test_phonespair(Test *t)
+{
+    PortTest p    = porttest(t);
+    Arena   *a    = &p.s.perm;
+    Str      code = {};
+    phonechange(&p.ph->files, a, p.s.scratch, "Pixel", 0, &code);
+
+    // Another program has the port
+    p.s.os->portbusy = 1;
+    ptcmd(&p, 5, CMD_PHONEPAIR, "{}");
+    ptick(&p);
+    ptick(&p);
+    expect(t, "phonespair.waits", ptgot(&p), "");
+    phround(&p.s, 200);
+    ptick(&p);
+    expect(t, "phonespair.taken", ptgot(&p),
+           "phones, 5 no: another program has port 8731 of this computer: one that the agent "
+           "started, perhaps, or a Prospero with another state directory");
+    ptick(&p);
+    expect(t, "phonespair.taken.off", concat(a, phstate(&p.s), p.ph->want.pair ? Str(" a code") :
+           Str(" no code")), "taken 0 no code");
+    p.s.os->portbusy = 0;
+    ptgot(&p);
+
+    // It comes once the server listens, and that is told before
+    ptcmd(&p, 6, CMD_PHONEPAIR, "{}");
+    phonestick(p.e, p.s.scratch);
+    expect(t, "phonespair.not.yet", ptgot(&p), "");
+    phround(&p.s);
+    expect(t, "phonespair.held", phstate(&p.s), "on 8731");
+    expect(t, "phonespair.no.code", takehead(phtook(&p.s, phask(&p.s, "/pair", "{}", "")), 4),
+           "403 ");
+    phonestick(p.e, p.s.scratch);
+    expect(t, "phonespair.code", ptgot(&p, &code), "phones, phones, 6 ok CODE");
+    // The phone comes before the server had a look at what is wanted
+    Conn *c = phask(&p.s, "/pair", R"({"name":"S22"})", code);
+    expect(t, "phonespair.paired", takehead(phtook(&p.s, c), 4), "200 ");
+    phonestick(p.e, p.s.scratch);
+    expect(t, "phonespair.told", ptgot(&p), "phones S22");
+    expect(t, "phonespair.over", istr(a, p.ph->pairby), "0");
+    ptick(&p, 130*1000);
+    expect(t, "phonespair.stays", phstate(&p.s), "on 8731");
+    p.s.os->portbusy = 1;  // where it listens already, it has to do nothing
+    ptcmd(&p, 7, CMD_PHONEPAIR, "{}");
+    ptick(&p);
+    ptick(&p);
+    expect(t, "phonespair.at.once", ptgot(&p), "phones, 7 ok CODE");
+    ptick(&p, 119*1000);
+    expect(t, "phonespair.good", ptgot(&p), "");
+    ptick(&p, 1000);
+    expect(t, "phonespair.expired", ptgot(&p), "phones");
+    p.s.os->portbusy = 0;
+
+    // One is asked for at a time, and none is owed a reply twice
+    ptcmd(&p, 8, CMD_PHONEPAIR, "{}");
+    ptcmd(&p, 9, CMD_PHONEPAIR, "{\"on\":1}");
+    expect(t, "phonespair.another", ptgot(&p), "8 no: another code was asked for since");
+    ptcmd(&p, 10, CMD_PHONEPAIR, "{\"on\":0}");
+    expect(t, "phonespair.called.off", ptgot(&p), "9 no: the pairing was called off, phones, 10 ok");
+    ptick(&p);
+    ptick(&p);
+    expect(t, "phonespair.none", ptgot(&p), "");
+
+    // The server may be pairing a phone as that is called off, the url
+    // gone, so it goes on listening until it knows, and then for the phone
+    Str pixel = {};
+    phonechange(&p.ph->files, a, p.s.scratch, "S22", 0, &pixel);
+    p.ph->lookat = 0;
+    ptcmd(&p, 17, CMD_PHONEPAIR, "{}");
+    ptick(&p);
+    ptick(&p);
+    ptcmd(&p, 18, CMD_PHONEPAIR, "{\"on\":0}");
+    ptconf(&p, "");
+    phonestick(p.e, p.s.scratch);
+    PhoneWant *w = &p.s.sv->want;
+    expect(t, "phonespair.off", istr(a, w->pairby), "0");
+    expect(t, "phonespair.off.listens", istr(a, w->listen), "1");
+    PhoneNew late = phoneadd(&p.ph->files, a, p.s.scratch, "Late");
+    p.s.sv->say.pair++;
+    phround(&p.s);
+    ptick(&p);
+    ptick(&p);
+    expect(t, "phonespair.off.late", phstate(&p.s), "on 8731");
+    phonechange(&p.ph->files, a, p.s.scratch, late.phone.id, 0, &pixel);
+    ptconf(&p, "[mobile]\nurl = https://mac.ts.net\n");
+    ptcmd(&p, 19, CMD_PHONEPAIR, "{}");
+    ptick(&p);
+    ptick(&p);
+    ptcmd(&p, 20, CMD_PHONEPAIR, "{\"on\":0}");
+    ptconf(&p, "");
+    ptick(&p);
+    expect(t, "phonespair.off.none.not.yet", phstate(&p.s), "on 8731");
+    ptick(&p);
+    expect(t, "phonespair.off.none", phstate(&p.s), "off 0");
+
+    // A phone's key may be with whoever had the port first
+    p = porttest(t);
+    a = &p.s.perm;
+    p.s.os->portbusy = 1;
+    ptick(&p);
+    ptick(&p, 200);
+    ptcmd(&p, 11, CMD_PHONEPAIR, "{}");
+    ptick(&p);
+    ptick(&p);
+    expect(t, "phonespair.may.know", ptgot(&p),
+           "phones, 11 no: another program has port 8731 of this computer: one that the agent "
+           "started, perhaps, or a Prospero with another state directory. It gets "
+           "what a mobile device sends, its key too, and may leave a page of its own in the "
+           "device's browser. Unpair each device that was used meanwhile, now. Once the program "
+           "is gone, clear what that device's browser stored for the address, and pair it again");
+    iz lock = os_lockfile(p.s.os, p.s.scratch, "/st/phones/8731.lock");
+    ptick(&p, 5000);
+    ptick(&p, 200);
+    ptick(&p);
+    ptgot(&p);
+    ptcmd(&p, 12, CMD_PHONEPAIR, "{}");
+    ptick(&p);
+    ptick(&p);
+    expect(t, "phonespair.ours", ptgot(&p),
+           "12 no: another Prospero has port 8731 of this computer: mobile devices are paired "
+           "there, if it has a [mobile] url");
+    os_unlockfile(p.s.os, lock);
+    p.s.os->portbusy  = 0;
+    p.s.os->portfault = 1;
+    ptcmd(&p, 13, CMD_PHONEPAIR, "{}");
+    ptick(&p);
+    ptick(&p);
+    expect(t, "phonespair.fault.not.yet", ptgot(&p), "");  // as it may be over
+    ptick(&p, 200);
+    ptick(&p);
+    expect(t, "phonespair.fault", ptgot(&p),
+           "phones, 13 no: can't listen on port 8731 of this computer: not supported in tests");
+    p.s.os->portfault = 0;
+
+    // The server doesn't come to it, the address goes, or all ends
+    ptcmd(&p, 14, CMD_PHONEPAIR, "{}");
+    phonestick(p.e, p.s.scratch);
+    expect(t, "phonespair.by", istr(a, phonesnext(p.e)-p.s.os->now), "5000000");
+    p.s.os->now += 4999*1000;
+    phonestick(p.e, p.s.scratch);
+    expect(t, "phonespair.by.not.yet", ptgot(&p), "");
+    p.s.os->now += 1000;
+    phonestick(p.e, p.s.scratch);
+    expect(t, "phonespair.no.answer", ptgot(&p),
+           "14 no: the mobile server doesn't answer: try again");
+    ptcmd(&p, 15, CMD_PHONEPAIR, "{}");
+    p.ph->want.urllen = 0;
+    ptick(&p);
+    expect(t, "phonespair.no.url", ptgot(&p), "phones, 15 no: set [mobile] url first: the https "
+           "address at which mobile devices reach this computer");
+    p.ph->cfgread = 0;
+    ptick(&p);
+    expect(t, "phonespair.url.again", phstate(&p.s), "on 8731");
+    ptgot(&p);
+    ptcmd(&p, 16, CMD_PHONEPAIR, "{}");
+    p.e->quitting = 1;
+    phonesclosing(p.e, p.s.scratch);
+    expect(t, "phonespair.closing", ptgot(&p), "16 no: the engine is stopping");
+    ptick(&p, 10*1000);
+    expect(t, "phonespair.closing.held", phstate(&p.s), "on 8731");
+    p.ph->broken = 1;
+    expect(t, "phonespair.broken", phoneswhy(p.ph, a, 0), "out of memory for the mobile server");
 }
 
 // The phones get a record from the log if that has it, synced or not, and
@@ -1100,8 +1694,7 @@ static void test_srvclosing(Test *t)
     phtook(&s, live);
     phtook(&s, seen);
 
-    // Asked for before, and answered as it stops, before the server had
-    // a look at what the engine wants
+    // Asked for before, and answered as it stops
     Str   ask    = "{\"do\":\"cancel\",\"sid\":\"20261227-222558-5e86\"}";
     Conn *done   = phask(&s, "/do", ask);
     phasked(&s);
@@ -1118,6 +1711,9 @@ static void test_srvclosing(Test *t)
     Str   whole  = phrequest(&s, "/do", ask);
     Conn *half   = phdial(&s, cuttail(whole, 9));
     u64   halfid = s.conns;
+    Conn *last   = phask(&s, "/do", ask);
+    phasked(&s);
+    i64   lastid = s.asked;
     w->serial++;
     w->closing = 1;
     mailpost(s.sv->in, PHONES_REPLY, (u64)doneid, "{\"ok\":1}", 1);
@@ -1132,16 +1728,17 @@ static void test_srvclosing(Test *t)
     expect(t, "srvclosing.file", phtook(&s, file), bye);
     Str end = "{\"end\":\"closing\",\"text\":\"Prospero is closing\"}\n";
     expect(t, "srvclosing.seen", phtook(&s, seen), end);
-    expect(t, "srvclosing.live", concat(&s.perm, phtook(&s, live), phtook(&s, list)), "");
-
-    // Then it listens no more, and what comes still is refused so too
-    expect(t, "srvclosing.before", istr(&s.perm, s.os->listening), "8731");
-    phround(&s);
     expect(t, "srvclosing.ends", concat(&s.perm, phtook(&s, live), phtook(&s, list)),
            concat(&s.perm, end, end));
     expect(t, "srvclosing.over", istr(&s.perm, s.over), "0");
+
+    // It listens still, or another program could have the port while
+    // commands may run, and refuses what comes, with a key or without
     phround(&s, 10*1000);
-    expect(t, "srvclosing.port", istr(&s.perm, s.os->listening), "0");
+    expect(t, "srvclosing.port", phstate(&s), "on 8731");
+    expect(t, "srvclosing.stream.new", phtook(&s, phask(&s, "/stream", phlist)), bye);
+    expect(t, "srvclosing.do.new", phtook(&s, phask(&s, "/do", ask)), bye);
+    expect(t, "srvclosing.pair.new", phtook(&s, phask(&s, "/pair", "{}", "x")), bye);
     mailpost(s.sv->in, CONN_DATA, halfid, cuthead(whole, whole.len-9), 1);
     phround(&s);
     phasked(&s);
@@ -1149,13 +1746,17 @@ static void test_srvclosing(Test *t)
     expect(t, "srvclosing.half", phtook(&s, half), bye);
 
     // One done just before the end is still told
-    Conn *last = phask(&s, "/do", ask);
-    phasked(&s);
-    mailpost(s.sv->in, PHONES_REPLY, (u64)s.asked, "{\"ok\":1}", 1);
+    mailpost(s.sv->in, PHONES_REPLY, (u64)lastid, "{\"ok\":1}", 1);
     w->serial++;
     w->quit = 1;
     b32 over = srvheed(s.sv, newarena(s.sv->scratch));
+    // Each peer closes its connection, having read the end
+    for (u64 i = 1; i <= s.conns; i++) {
+        mailpost(s.sv->in, CONN_EOF, i, {}, 1);
+    }
+    i64 now = s.os->now;
     srvquit(s.sv);
+    expect(t, "srvclosing.at.once", istr(&s.perm, s.os->now-now), "0");
     expect(t, "srvclosing.last", phtook(&s, last), R"(200 {"ok":1})");
     expect(t, "srvclosing.closed", istr(&s.perm, over && last->closed && list->closed), "1");
 }
@@ -1229,6 +1830,7 @@ static void test_phoneserve(Test *t)
 {
     test_srvdo(t);
     test_srvstream(t);
+    test_srvold(t);
     test_srvbehind(t);
     test_srvlog(t);
     test_srvtimes(t);
@@ -1237,6 +1839,9 @@ static void test_phoneserve(Test *t)
     test_srvunpaired(t);
     test_srvpair(t);
     test_srvlisten(t);
+    test_phonesport(t);
+    test_phonestaken(t);
+    test_phonespair(t);
     test_srvlogged(t);
     test_srvclosing(t);
     test_srvfile(t);

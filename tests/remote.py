@@ -1556,6 +1556,43 @@ def idle_phone(t):
 
 
 @scenario
+def pair_late(t):
+    """phone.pair is a late command at the host: until the engine knows
+    whether it gets the phones' port, which another program has here as it
+    starts, both clients' commands are answered as ever, the sessions list
+    to who asked for it. Then the pairing is, why it can't be."""
+    port = fake_phone.freeport()
+    t.write_config(t.args.url, f"[mobile]\nurl = {fake_phone.SITE}\nport = {port}\n")
+    other = fake_phone.Taker(port)
+    a, b = Client(t), Client(t)
+    sa = a.attach(env=dict(t.env, PROSPERO_TEST_PHONE_SEC_MS="10000"))  # 2 s until it knows
+    a.call("hello")
+    sb = b.attach()
+    b.call("hello")
+    sid = a.call("new", cwd=t.work)["sid"]
+
+    def lists(s):
+        return [r for r in s.records if r.get("ev") == "sessions"]
+
+    pair = a.send("phone.pair")
+    for c, s, o in ((b, sb, sa), (a, sa, sb)):
+        n, m = len(lists(s)), len(lists(o))
+        t.check(c.call("list").get("ok") == 1, "listed meanwhile")
+        t.check(len(lists(s)) == n+1 and len(lists(o)) == m, "to who asked for it")
+    t.check(not [r for r in sa.records if r.get("ev") == "reply" and r.get("id") == pair],
+            "it isn't known yet")
+    r = sa.wait(lambda r: r.get("ev") == "reply" and r.get("id") == pair, what="why it can't be")
+    t.check(r.get("ok") == 0 and f"another program has port {port}" in r["err"], f"{r}")
+    other.close()
+    pair = a.send("phone.pair")
+    t.check(b.call("list").get("ok") == 1 and a.call("open", sid=sid).get("ok") == 1, "as ever")
+    r = sa.wait(lambda r: r.get("ev") == "reply" and r.get("id") == pair, what="the code")
+    t.check(r.get("ok") == 1 and r.get("code"), f"{r}")
+    sb.disconnect()
+    sa.disconnect()
+
+
+@scenario
 def garbage(t):
     """Garbage on a stream drops that stream, not the host."""
     c = Client(t)

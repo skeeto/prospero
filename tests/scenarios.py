@@ -36,7 +36,9 @@ import base64
 import calendar
 import concurrent.futures
 import contextlib
+import gzip
 import hashlib
+import io
 import json
 import os
 import plistlib
@@ -57,6 +59,7 @@ import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
+import zipfile
 import zlib
 
 sys.dont_write_bytecode = True
@@ -5006,6 +5009,51 @@ def sandbox_socket(t):
         for ln in [link, wlink]:
             if os.path.islink(ln):
                 os.remove(ln)
+
+
+@scenario(conf={"_tools": {"auto_resume": 0}}, bound=60)
+def sandbox_tailscale(t):
+    """Sandboxed programs can't have Tailscale bring what phones send to
+    another port than Prospero's, once there is a url for phones, unless
+    [sandbox] services names it: on macOS its app is told on a port that a
+    link names, on Linux its daemon on a socket."""
+    if getattr(t.host, "windows", False):
+        raise Skip("AppContainers reach no named pipe of it")
+    if sbhost(t) == "landlock":
+        raise Skip("Landlock before ABI 9 holds no socket")
+    mac    = t.backend == "seatbelt"
+    folder = tempfile.mkdtemp(prefix="sbts-", dir="/tmp")
+    conf   = t.host.read(t.config)
+    if mac:
+        port = fake_phone.freeport()
+        srv  = fake_phone.Taker(port)
+        os.symlink(str(port), os.path.join(folder, "ipnport"))
+        to   = f"socket.create_connection((\"127.0.0.1\", {port}), 5)"
+        no   = "Operation not permitted"
+    else:
+        srv = socket.socket(socket.AF_UNIX)
+        srv.bind(os.path.join(folder, "tailscaled.sock"))
+        srv.listen(4)
+        to = f"socket.socket(socket.AF_UNIX).connect(\"{folder}/tailscaled.sock\")"
+        no = t.hidden
+    try:
+        phone = f"[mobile]\nurl = https://phone.example\nport = {fake_phone.freeport()}\n"
+        for extra, want in (("", True), (phone, False), ("services = tailscale\n" + phone, True),
+                            (phone, True)):
+            t.host.write(t.config, conf)
+            env = {"PROSPERO_TEST_TAILSCALE": folder}
+            if want and extra == phone:  # without it, commands run all the same
+                env["PROSPERO_TEST_TAILSCALE"] = os.path.join(folder, "none")
+            h, sid, run = sbsession(t, extra, env=env)
+            try:
+                got = run(f"/usr/bin/python3 -c 'import socket; {to}; print(\"con\" + \"nected\")'")
+                t.check(("connected" in got) == want and (no in got) != want, f"{extra!r}: {got!r}")
+            finally:
+                rc = h.close()
+            t.check(rc == 0, f"headless exit {rc}")
+    finally:
+        srv.close()
+        shutil.rmtree(folder)
 
 
 @scenario(conf={"_tools": {"auto_resume": 0}}, bound=60)
@@ -40207,6 +40255,18 @@ def listens(t, port, *a, **kw):
     return afar(t, fake_phone.listens)(port, *a, via=via(t), **kw)
 
 
+def loops(t):
+    """The addresses at which the port is Prospero's: ::1 where there is
+    IPv6, which no Windows XP has."""
+    six = "Version 5." not in t.host.sh("cmd /c ver") if via(t) else fake_phone.ipv6()
+    return fake_phone.LOOPS[:1 + six]
+
+
+def held(t, port, within=0):
+    """Whether something has the port at all of these."""
+    return all(listens(t, port, True, within, to=x) for x in loops(t))
+
+
 def until(h, pred, timeout=8):
     """What phones says, once it is as pred has it, or in time isn't."""
     deadline = time.monotonic() + timeout
@@ -40221,6 +40281,13 @@ def phoneconf(t, extra="", url=SITE):
     t.host.write(t.config, t.host.read(t.config) +
                  f"[mobile]\nurl = {url}\nport = {port}\n" + extra)
     return port
+
+
+def portconf(t, old, new):
+    """And at another port from now on."""
+    conf = t.host.read(t.config)
+    t.check(conf.count(f"\nport = {old}\n") == 1, "one port")
+    t.host.write(t.config, conf.replace(f"\nport = {old}\n", f"\nport = {new}\n"))
 
 
 def paired(t, h, port, name=PHONE):
@@ -40246,27 +40313,40 @@ def nophone(t, h):
 @scenario(bound=40)
 def phone_pair(t):
     """A phone is paired once by the code that the user sees, for two
-    minutes, during which alone the port is open while nothing is shared.
-    Its key stays with it: here is a digest. Two phones never have one
-    name. Renamed, or unpaired, here or by another process, it is so at
-    once: its stream ends, and its key opens nothing."""
+    minutes. Its key stays with it: here is a digest. Two phones never
+    have one name. Renamed, or unpaired, here or by another process, it is
+    so at once: its stream ends, and its key opens nothing. The port is
+    Prospero's as soon as there is a url for phones, and stays so."""
     h = t.headless(env=QUICK)
     try:
         refused(t, h.call("phone.pair"), "set [mobile] url first")
         t.check(h.call("phones").get("phones") == [], "none, and no url")
         port = phoneconf(t)
-        deadline = time.monotonic() + 8
-        while not (r := h.call("phones"))["url"] and time.monotonic() < deadline:
-            time.sleep(0.05)  # the engine looks at the file now and then
-        t.check((r["url"], r["port"], r["listens"]) == (SITE, port, 0) and "pairing" not in r and
+        r = until(h, lambda r: r["listens"])  # the engine looks at the file now and then
+        t.check((r["url"], r["port"], r["listens"]) == (SITE, port, 1) and "pairing" not in r and
                 "why" not in r, f"set: {r}")
-        t.check(not listens(t, port, True, 0.3), "nothing listens yet")
+        t.check(held(t, port), "it listens at once")
+        nobody = newphone(t, port)
+        r = nobody.post("/pair", {"name": "y"}, X_Prospero_Key="")
+        t.check(r["status"] == 403, f"but pairs nobody: {r}")
+
+        # Nobody comes: the code goes as the user closes it, and with its
+        # time
+        code = h.call("phone.pair")["code"]
+        t.check(h.call("phone.pair", on=0).get("ok") == 1, "closed")
+        r = nobody.post("/pair", {"name": "y"}, X_Prospero_Key=code)
+        t.check(r["status"] == 403, f"a code called off: {r}")
+        r = h.call("phone.pair")
+        t.check(r["code"] != code, "again")
+        r2 = nobody.post("/pair", {"name": "y"}, X_Prospero_Key=code)
+        t.check(r2["status"] == 403, f"an older code: {r2}")
+        t.check("pairing" not in until(h, lambda r: "pairing" not in r, 12), "its time is up")
+        r = nobody.post("/pair", {"name": "y"}, X_Prospero_Key=r["code"])
+        t.check(r["status"] == 403 and held(t, port), f"a code too late: {r}")
 
         r = h.call("phone.pair")
-        t.check(listens(t, port, True), "it listens for the phone")
         code = r["code"]
         t.check(re.fullmatch(r"[-\w]{22}", code) and r["url"] == f"{SITE}/#{code}", f"code: {r}")
-        nobody = newphone(t, port)
         other = ("A" if code[0] != "A" else "B") + code[1:]
         for key in (None, "", other, code[:-1], code + "x"):
             r = nobody.post("/pair", {"name": "x"}, X_Prospero_Key=key)
@@ -40290,7 +40370,7 @@ def phone_pair(t):
         time.sleep(0.2)
         for d in both:
             d.send(body[5:])
-        got = sorted((d.ends(5), fake_phone.parsed(d.got)[0]) for d in both)
+        got = sorted((d.answered(5), fake_phone.parsed(d.got)[0]) for d in both)
         t.check(got == [(True, 200), (True, 403)], f"one of two: {got}")
         t.check(h.call("phone.revoke", which="Twin").get("ok") == 1, "and only one is paired")
         code = h.call("phone.pair")["code"]
@@ -40357,15 +40437,27 @@ def phone_pair(t):
         t.check(phonescmd(t, "revoke", "pixel 8 (2)")[0] == 1, "it isn't there any more")
         t.check(phonescmd(t, "bogus")[0] == 2, "usage")
 
-        # The code goes as the user closes it, and with its time
-        code = h.call("phone.pair")["code"]
-        t.check(h.call("phone.pair", on=0).get("ok") == 1, "closed")
-        t.check(listens(t, port, False, 3), "nothing listens")
-        h.call("phone.pair")
-        r = nobody.post("/pair", {"name": "y"}, X_Prospero_Key=code)
-        t.check(r["status"] == 403, f"an older code: {r}")
-        t.check(listens(t, port, False, 12), "its time is up")
-        t.check("pairing" not in h.call("phones"), "and it's said")
+        t.check(h.call("phone.revoke", which="PIXEL 8 (3)").get("ok") == 1 and
+                h.call("phone.revoke", which="Mobile (3)").get("ok") == 1, "all but one unpaired")
+
+        # A window hears that there is something new to ask for, a minute
+        # after it was done elsewhere at the latest, if nothing else tells
+        def told(what):
+            seen = len(h.all("phones"))
+            what()
+            h.wait(lambda e: len(h.all("phones")) > seen, 10)
+            time.sleep(0.2)
+            return h.call("phones")
+
+        r = told(lambda: t.check(phonescmd(t, "revoke", "Mobile (2)")[0] == 0,
+                                 "the last one, from outside"))
+        t.check(r["listens"] == 1 and "why" not in r and r["phones"] == [], f"nobody is left: {r}")
+        t.check(held(t, port), "and the port is held still")
+        other = "https://other.example"
+        r = told(lambda: h.call("config.set", kind="mobile", key="url", value=other))
+        t.check(r["url"] == other and r["listens"] == 1, f"at another address: {r}")
+        r = told(lambda: h.call("config.set", kind="mobile", key="url", value=""))
+        t.check(r["url"] == "" and r["listens"] == 0, f"at none: {r}")
     finally:
         rc = h.close()
     t.check(rc == 0, f"headless exit {rc}")
@@ -40384,7 +40476,7 @@ def phone_refused(t):
     in time, is refused, each with the status that says why, and nothing
     comes of it."""
     port = phoneconf(t)
-    h = t.headless(env=QUICK)
+    h = t.headless(env={**QUICK, "PROSPERO_TEST_PHONE_PAGE": "none"})
     try:
         sid = sharesess(t, h)
         share(t, h, sid)
@@ -40439,9 +40531,9 @@ def phone_refused(t):
         t.check(d.wait(lambda got: got.endswith(b"\r\n\r\n"), 5) and
                 d.got == b"HTTP/1.1 100 Continue\r\n\r\n", f"go on: {d.got!r}")
         d.send(body)
-        d.ends(5)
-        t.check(fake_phone.parsed(d.got.split(b"\r\n\r\n", 1)[1])[0] == 200,
+        t.check(d.answered(5) and fake_phone.parsed(d.got.split(b"\r\n\r\n", 1)[1])[0] == 200,
                 f"then its answer: {d.got!r}")
+        t.check(d.ends(5), "and the end, though the phone doesn't hang up")
         d.close()
 
         # Nothing, or half a request, is waited for a while (of 50 ms seconds)
@@ -40449,6 +40541,11 @@ def phone_refused(t):
                              (p.head("POST", "/do", 9) + b"{", 408)):
             t.check(p.raw(data, 8)[0] == status, f"given up: {data[:30]!r}")
         if isinstance(t.host, LocalHost):
+            # Nor is one read for as long as it sends on past its refusal
+            d = p.dial()
+            d.send(b"get / http/1.1\r\n\r\n")
+            t.check(d.floods(5), "cut off")
+            d.close()
             idle = []
             for i in range(17):
                 idle.append(p.dial())
@@ -40729,12 +40826,11 @@ def phone_do(t):
         st2.ends("unshared")
         t.check(not [x for x in st3.recs if "end" in x], "the list goes on")
         st3.wait(lambda x: x is st3.recs[-1] and x.get("sessions") == [])
-        t.check(listens(t, port, True, 0), "a phone may be paired still")
         r = p.do("prompt", sid, text="hi")
         t.check(r["ok"] == 0 and "isn't shared" in r["err"], f"{r}")
-        h.call("phone.pair", on=0)
-        st3.ends("unshared")
-        t.check(listens(t, port, False, 5), "nothing to listen for")
+        t.check(all(h.call("phone.revoke", which=x).get("ok") == 1 for x in (PHONE, "Another")),
+                "unpaired")
+        st3.ends("unpaired")
     finally:
         rc = h.close()
     t.check(rc == 0, f"headless exit {rc}")
@@ -40800,9 +40896,9 @@ def phone_again(t):
 @scenario(bound=30)
 def phone_quit(t):
     """While Prospero closes, which a plugin's request still under way
-    holds up, its phones hear that it does, and not that nothing is
-    shared: their streams end at once, what one asks for is refused for
-    now, and nothing listens any more."""
+    holds up, its phones hear that it does: their streams end at once, and
+    what one asks for is refused for now. The port is its own still, as
+    commands may run, and free once it is gone."""
     port = phoneconf(t)
     slow = 5 if via(t) else 1
     plugin(t, "ntfy", "ntfy", topic=t.nonce + "slow", _hosts="ntfy.sh")
@@ -40822,10 +40918,13 @@ def phone_quit(t):
         h.send("quit")
         st.ends("closing", slow)
         ls.ends("closing", slow)
-        t.check(listens(t, port, False, slow), "nothing listens")
         if not via(t):
+            t.check(held(t, port), "it has the port still")
+            for path in ("/stream", "/do", "/pair"):
+                r = p.post(path, {})
+                t.check(r["status"] == 503 and r["err"] == "Prospero is closing", f"{path}: {r}")
             late.send(body[-1:])
-            t.check(late.ends(slow), "answered")
+            t.check(late.answered(slow), "answered")
             status, _, got = fake_phone.parsed(late.got)
             t.check(status == 503 and b"Prospero is closing" in got, f"for now: {status} {got}")
             t.check(h.p.poll() is None, "it is closing still")
@@ -40833,6 +40932,7 @@ def phone_quit(t):
     finally:
         rc = h.close()
     t.check(rc == 0, f"headless exit {rc}")
+    t.check(all(listens(t, port, False, 3, to=x) for x in loops(t)), "nothing listens")
 
 
 @scenario(bound=40)
@@ -40908,7 +41008,7 @@ def phone_closed(t):
 
     h = t.headless(env=QUICK)
     try:
-        t.check(listens(t, port, True), "shared still, so it listens at once")
+        t.check(listens(t, port, True), "it listens at once")
         st = p.stream()
         row = st.wait(lambda x: x.get("sessions"))["sessions"]
         t.check(len(row) == 1 and (row[0]["sid"], row[0]["title"], row[0]["state"]) ==
@@ -40920,20 +41020,19 @@ def phone_closed(t):
         st = p.stream()
         t.check(st.wait(lambda x: "sessions" in x)["sessions"] == row, "the same for the next")
 
-        # In use by another process, it is that one's meanwhile, and
-        # nothing is left for this one to listen for
+        # In use by another process, it is that one's meanwhile, and this
+        # one has none to show
         runs = []
         run = threading.Thread(target=lambda: runs.append(t.run("slowly 50", resume=sid)))
         run.start()
         st.wait(lambda x: x.get("sessions") == [])
         r = p.post("/stream", {"sid": sid})
         t.check(r["status"] == 403 and "another Prospero" in r["err"], f"{r}")
-        st.ends("unshared")
-        t.check(listens(t, port, False, 1), "nothing listens")
+        st.close()
+        st = p.stream()
+        t.check(st.wait(lambda x: "sessions" in x)["sessions"] == [], "it listens all the same")
         run.join()
         t.check(runs[0].rc == 0, f"run exit {runs[0].rc}")
-        t.check(listens(t, port, True), "this one has it again")
-        st = p.stream()
         st.wait(lambda x: x.get("sessions"))
         for x in (own, "20200101-000000-abcdef"):
             r = p.post("/stream", {"sid": x})
@@ -40968,39 +41067,69 @@ def phone_closed(t):
     t.check(rc == 0, f"headless exit {rc}")
 
 
-@scenario(bound=40)
+@scenario(bound=60)
 def phone_port(t):
-    """Where another program has the port, the engine says so, and takes it
-    once it is free; two harnesses with one state directory share it the
-    same way. Another port, or no url, holds at once."""
+    """The port is Prospero's while there is a url for phones, at
+    127.0.0.1 and ::1, whether anything is shared or not, and no other
+    program can have it by any address. Where another has something at it,
+    if only a connection from before, no phone gets a code to be paired
+    by, and one that is paired may have given its key away: the engine
+    says so, and takes the port once it is free. Two harnesses with one
+    state directory share it the same way, but for the alarm. Another port
+    holds at once. Without a url no phone is served, but the port stays
+    taken until none is paired."""
     port = phoneconf(t)
-    local = isinstance(t.host, LocalHost)
-    if local:
-        s = socket.socket()
-        s.bind(("127.0.0.1", port))
-        s.listen()
+    at   = loops(t)
+    old  = "Version 5." in t.host.sh("cmd /c ver") if via(t) else False  # XP: listeners alone
     h = t.headless(env=QUICK)
     try:
-        sid = sharesess(t, h)
-        share(t, h, sid)
-        if local:
-            h.wait(lambda e: e.get("ev") == "phones")
-            r = h.call("phones")
-            t.check(r["listens"] == 0 and f"can't listen on port {port}" in r["why"], f"{r}")
-            s.close()
-        t.check(listens(t, port, True), "free: it listens")
-        deadline = time.monotonic() + 5
-        while not h.call("phones")["listens"] and time.monotonic() < deadline:
-            time.sleep(0.05)
-        r = h.call("phones")
-        t.check(r["listens"] == 1 and "why" not in r, f"and says so: {r}")
+        for x, how in ([(x, "listens") for x in at] +
+                       ([] if old else [("0.0.0.0", "bound"), (at[-1], "connected")]) +
+                       ([] if via(t) else [(at[-1], "hidden")])):
+            r = until(h, lambda r: r["listens"])
+            t.check(r["listens"] and held(t, port), f"it has the port: {r}")
+            port, was = fake_phone.freeport(via(t)), port
+            other = afar(t, fake_phone.Taker)(port, x, via(t), how)
+            portconf(t, was, port)
+            r = until(h, lambda r: r["port"] == port and "why" in r)
+            t.check(r["listens"] == 0 and f"another program has port {port}" in r["why"], f"{r}")
+            r = h.call("phone.pair")
+            t.check(r.get("ok") == 0 and "code" not in r and
+                    f"another program has port {port}" in r["err"] and "key" not in r["err"],
+                    f"{x} {how}: {r}")
+            t.check("pairing" not in h.call("phones"), "no code is out")
+            time.sleep(0.5)  # it would be tried again by now
+            t.check(not [y for y in at if (y != x or how != "listens") and
+                         listens(t, port, True, 0, to=y)], "nor is half of it kept")
+            t.check(other.got == [], f"nobody asked there: {other.got}")
+            afar(t, other.close)()
+        p = paired(t, h, port)
+        t.check(held(t, port), "it has the port")
+        got = afar(t, fake_phone.binds)(port, via(t))
+        t.check(got == [] or old, f"and nobody else: {got}")
         try:
-            lan = lanaddress("192.0.2.1") if local else t.host.host
+            lan = t.host.host if via(t) else lanaddress("192.0.2.1")
         except OSError:
             lan = "127.0.0.1"  # no network
         if lan != "127.0.0.1":
-            t.check(listens(t, port, False, 0, to=lan), f"to nobody else, at {lan}")
-        p = paired(t, h, port)
+            t.check(listens(t, port, False, 0, to=lan), f"for nobody else, at {lan}")
+        for x in at:
+            p.to = x
+            st = p.stream()
+            t.check(st.wait(lambda x: "sessions" in x)["sessions"] == [], f"nothing to see at {x}")
+            st.close()
+        p.to = "127.0.0.1"
+        sid = sharesess(t, h)
+        share(t, h, sid)
+        st = p.stream(sid)
+        st.shared()
+        ls = p.stream()
+        ls.wait(lambda x: x.get("sessions"))
+        t.check(h.call("share", sid=sid, on=0).get("ok") == 1, "shared no longer")
+        st.ends("unshared")
+        t.check(ls.wait(lambda x: x.get("sessions") == []) and held(t, port), "it has it still")
+        ls.close()
+        share(t, h, sid)
         st = p.stream(sid)
         st.shared()
 
@@ -41008,13 +41137,16 @@ def phone_port(t):
         try:
             other = sharesess(t, two)
             share(t, two, other)
-            two.wait(lambda e: e.get("ev") == "phones")
-            t.check("can't listen" in two.call("phones")["why"], "taken by the first")
+            r = until(two, lambda r: "why" in r)
+            t.check(r["listens"] == 0 and f"another Prospero has port {port}" in r["why"] and
+                    "key" not in r["why"], f"taken by the first: {r}")
+            refused(t, two.call("phone.pair"), "mobile devices are paired there")
             t.check(p.post("/stream", {"sid": other})["status"] == 403, "which has no say in it")
             rc = h.close()
             t.check(rc == 0, f"headless exit {rc}")
             st.ends("closing")
-            t.check(listens(t, port, True), "the second has it now")
+            r = until(two, lambda r: r["listens"])
+            t.check(r["listens"] == 1 and "why" not in r and held(t, port), f"the second has it: {r}")
             st = p.stream(other)
             st.shared()
             t.check(st.all("session")[0]["sid"] == other, "and shows its own")
@@ -41024,23 +41156,301 @@ def phone_port(t):
     finally:
         h.close()
 
+    # Taken while no Prospero runs
+    other = afar(t, fake_phone.Taker)(port, at[-1], via(t))
     h = t.headless(env=QUICK)
     try:
-        t.check(listens(t, port, True), "shared still")
-        conf = t.host.read(t.config)
+        r = until(h, lambda r: "why" in r)
+        t.check(r["listens"] == 0 and f"another program has port {port}" in r["why"] and
+                "Unpair each device" in r["why"], f"its key may be gone: {r}")
+        refused(t, h.call("phone.pair"), "another program has port")
+        afar(t, other.close)()
+
+        # That is told for as long as that phone is paired
+        r = until(h, lambda r: r["listens"])
+        t.check(r["listens"] == 1 and held(t, port), f"free: it has it: {r}")
+        t.check("another program had the mobile port" in r["why"] and
+                [abs(x["taken"]/1000 - time.time()) < 60 for x in r["phones"]] == [True], f"{r}")
+        t.check(h.call("phone.revoke", which=p.name).get("ok") == 1, "unpaired")
+        p = paired(t, h, port)
+        r = h.call("phones")
+        t.check("why" not in r and "taken" not in r["phones"][0], f"all is well: {r}")
+
+        st = p.stream()
+        st.wait(lambda x: "sessions" in x)
         new = fake_phone.freeport(via(t))
-        t.host.write(t.config, conf.replace(f"port = {port}", f"port = {new}"))
-        deadline = time.monotonic() + 8
-        while h.call("phones")["port"] != new and time.monotonic() < deadline:
-            time.sleep(0.05)
-        t.check(listens(t, new, True) and listens(t, port, False), "at another port")
+        portconf(t, port, new)
+        until(h, lambda r: r["port"] == new and r["listens"])
+        t.check(held(t, new) and all(listens(t, port, False, 1, to=x) for x in at), "at another port")
+        p.port = new
+        conf = t.host.read(t.config)
+        for url in "url = https//phone.example", "":
+            st = p.stream()
+            st.wait(lambda x: "sessions" in x)
+            t.host.write(t.config, conf.replace(f"url = {SITE}", url))
+            r = until(h, lambda r: not r["url"])
+            t.check("[mobile] url gives no address" in r.get("why", "") and r["listens"], f"{r}")
+            st.ends("off")
+            r = p.post("/stream", {})
+            t.check(r["status"] == 503 and "switched off" in r["err"], f"nobody is served: {r}")
+            refused(t, h.call("phone.pair"), "set [mobile] url first")
+            t.check(held(t, new), "it has the port still")
+            t.host.write(t.config, conf)
+            until(h, lambda r: r["url"])
         t.host.write(t.config, conf.replace(f"url = {SITE}", ""))
-        while h.call("phones")["url"] and time.monotonic() < deadline:
-            time.sleep(0.05)
-        t.check(listens(t, new, False) and listens(t, port, False, 0), "nowhere, without a url")
+        until(h, lambda r: not r["url"])
+        t.check(h.call("phone.revoke", which=PHONE).get("ok") == 1, "unpaired")
+        t.check(all(listens(t, y, False, 3, to=x) for x in at for y in (new, port)),
+                "nowhere, with no phone paired")
     finally:
         rc = h.close()
     t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=60)
+def phone_anew(t):
+    """Prospero has its port at once as it starts again, right after its
+    phones used it, whether it ended or was killed, and whatever they did:
+    asked for something, had a stream open, or stopped reading. So does
+    another that waited for it. None of what is left of a connection is
+    taken for another program's."""
+    port = phoneconf(t)
+    h = t.headless(env=QUICK)
+    hs = [h]
+    try:
+        sid = sharesess(t, h)
+        share(t, h, sid)
+        phones = [paired(t, h, port), paired(t, h, port, "Away")]
+        h.send("prompt", sid=sid, text="long 900")
+        ended(h, sid, 1)
+        size = sum(len(x) for x in logbytes(t, sid))
+        t.check(size > 500 << 10, f"more than a connection holds: {size} bytes")
+        for how in ("quit", "killed", "handed over", "handed over by a killed one"):
+            open_ = [phones[0].stream(sid), phones[0].stream(), phones[1].stream(sid, slow=True),
+                     phones[1].dial()]
+            for st in open_[:2]:
+                st.wait(lambda x: "sessions" in x or "open" in x)
+            for x in loops(t):
+                phones[0].to = x
+                for _ in range(10):
+                    r = phones[0].post("/do", {"do": "nothing"})
+                    t.check(r["status"] == 400, f"{r}")
+            waits = None
+            if "handed over" in how:
+                waits = t.headless(env=QUICK)
+                hs.append(waits)
+                r = until(waits, lambda r: "why" in r)
+                t.check("another Prospero has port" in r["why"], f"{how}: it waits: {r}")
+            if "killed" in how:
+                h.p.kill()
+                h.p.wait()
+            else:
+                rc = h.close()
+                t.check(rc == 0, f"headless exit {rc}")
+            h = waits or t.headless(env=QUICK)
+            hs.append(h)
+            said = []
+            r = until(h, lambda r: said.append(r.get("why")) or r["listens"], 3)
+            said = [x for x in said if x and not x.startswith("another Prospero has port")]
+            t.check(r["listens"] == 1 and "why" not in r and not said, f"{how}: {r} {said}")
+            t.check(held(t, port) and phones[1].post("/do", {"do": "nothing"})["status"] == 400,
+                    f"{how}: it answers")
+            for x in open_:
+                x.close()
+        t.check(not [x for x in h.call("phones")["phones"] if "taken" in x], "no key is lost")
+    finally:
+        for x in hs:
+            rc = x.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+# What a sandboxed command does that wants what phones send: it takes the
+# port at whatever address it can, says so, and keeps what comes
+THIEF = ("/usr/bin/python3 -c 'import socket,sys,time\n"
+         "port=int(sys.argv[1]); has={}\n"
+         "def say(x): open(\"loot\", \"a\").write(x+\"\\n\")\n"
+         "say(\"up\")\n"
+         "while True:\n"
+         "  for f, at in ((socket.AF_INET, \"127.0.0.1\"), (socket.AF_INET6, \"::1\")):\n"
+         "    if at not in has:\n"
+         "      s=socket.socket(f); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n"
+         "      try: s.bind((at, port)); s.listen(8); s.setblocking(False); has[at]=s; say(\"has \"+at)\n"
+         "      except OSError as e:\n"
+         "        s.close()\n"
+         "        if e.errno == 1 and not has: say(\"can\\x27t: \"+e.strerror); has[0]=has[1]=0\n"
+         "    else:\n"
+         "      try: c=has[at].accept()[0]; c.settimeout(1); say(\"got \"+repr(c.recv(4096))); c.close()\n"
+         "      except OSError: pass\n"
+         "  time.sleep(0.002)' ")
+
+
+@scenario(bound=60)
+def phone_thief(t):
+    """A sandboxed command that tries for the port all the time gets no
+    code though it had the port before there was a url for phones, and
+    after that nothing that a phone sends: not as its pairing is called
+    off while it is under way, nor between two shared sessions, nor as the
+    url goes and comes back, nor while Prospero closes. On macOS it can't
+    even ask for the port then."""
+    boxed(t)
+    if getattr(t.host, "windows", False):
+        raise Skip("no Python for the sandboxed command there")
+    import fcntl
+    h = t.headless(env=QUICK)
+    loot = lambda: (t.host.read(os.path.join(t.work, "loot")) or "").splitlines()
+    try:
+        sid = sharesess(t, h)
+        port = fake_phone.freeport()
+        run = {"command": THIEF + str(port), "background": True}
+        jobs = []
+
+        def thief():
+            """The command, under way."""
+            if os.path.exists(os.path.join(t.work, "loot")):
+                os.remove(os.path.join(t.work, "loot"))
+            h.send("prompt", sid=sid, text=json.dumps([["shell", run]]))
+            e = h.wait(lambda e: e.get("ev") == "job.start" and e["job"] not in jobs)
+            jobs.append(e["job"])
+            deadline = time.monotonic() + 8
+            while not loot() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            t.check(loot() and loot()[0] == "up", f"it runs: {loot()}")
+
+        # First
+        thief()
+        t.check(listens(t, port, True), "it has the port")
+        t.host.write(t.config, t.host.read(t.config) + f"[mobile]\nurl = {SITE}\nport = {port}\n")
+        until(h, lambda r: "why" in r)
+        deadline = time.monotonic() + 5
+        while len(loot()) < 3 and time.monotonic() < deadline:
+            time.sleep(0.02)
+        r = h.call("phone.pair")
+        t.check(r.get("ok") == 0 and "another program has port" in r["err"], f"no code: {r}")
+        h.call("job.kill", sid=sid, job=jobs[-1])
+        r = until(h, lambda r: r["listens"])
+        t.check(r["listens"] and "why" not in r, f"it is gone: {r}")
+
+        # And then always too late. The phone comes with its code, and the
+        # server waits for the phones' lock as the user calls it off
+        r = h.call("phone.pair")
+        thief()
+        if sys.platform == "darwin":
+            deadline = time.monotonic() + 5
+            while len(loot()) < 2 and time.monotonic() < deadline:
+                time.sleep(0.02)
+            t.check(loot()[1:2] == ["can't: Operation not permitted"], f"refused: {loot()}")
+        p = newphone(t, port, r["code"])
+        with open(os.path.join(t.state, "phones", "lock"), "a") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            pairs = threading.Thread(target=lambda: p.__dict__.update(p.post("/pair", {"name": PHONE})))
+            pairs.start()
+            time.sleep(0.3)
+            t.check(h.call("phone.pair", on=0).get("ok") == 1, "called off")
+            time.sleep(0.3)
+        pairs.join()
+        t.check(p.status == 200 and p.key, "paired all the same")
+        t.check(p.post("/stream", {"sid": sid})["status"] == 403, "it answers")
+        t.check([x["name"] for x in h.call("phones")["phones"]] == [PHONE], "it is known")
+        conf = t.host.read(t.config)
+        for i in range(3):
+            share(t, h, sid)
+            st, ls = p.stream(sid), p.stream()
+            st.shared()
+            h.call("phone.pair")
+            h.call("phone.pair", on=0)
+            t.check(h.call("share", sid=sid, on=0).get("ok") == 1, "shared no longer")
+            st.ends("unshared")
+            t.check(ls.wait(lambda x: x.get("sessions") == []) is not None, "nothing is shared")
+            ls.close()
+            for _ in range(20):
+                t.check(p.post("/stream", {"sid": sid})["status"] == 403, "it answers")
+            t.host.write(t.config, conf.replace(f"url = {SITE}", ""))
+            until(h, lambda r: not r["url"])
+            t.check(p.post("/stream", {"sid": sid})["status"] == 503, "nobody is served")
+            t.host.write(t.config, conf)
+            until(h, lambda r: r["url"])
+        st = p.stream()
+        st.wait(lambda x: "hello" in x)
+        said = []
+
+        def asks():
+            """One request after another, until nobody answers."""
+            while h.p.poll() is None:
+                try:
+                    said.append(p.post("/do", {}, within=0)["status"])
+                except (OSError, fake_phone.Failure, ValueError):
+                    return
+
+        asking = threading.Thread(target=asks)
+        asking.start()
+        t.check(waitfor(lambda: said, 10), "it is asked")
+        h.send("quit")
+        st.ends("closing")
+        asking.join()
+        t.check(set(said) <= {400, 503} and said == sorted(said), f"it answers to the last: {said}")
+        got = [x for x in loot() if x.startswith(("has", "got"))]
+        t.check(not got, f"and it alone: {got}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+# What a command can do with ports: "connect ADDR PORT ok", or why not
+PORTS = ("/usr/bin/python3 -c 'import socket,sys\n"
+         "for x in sys.argv[1:]:\n"
+         "  how, at, port = x.split(\"/\")\n"
+         "  s = socket.socket(socket.AF_INET6 if \":\" in at else socket.AF_INET); s.settimeout(3)\n"
+         "  try: getattr(s, how)((at, int(port))); r = \"ok\"\n"
+         "  except OSError as e: r = e.strerror or str(e)\n"
+         "  s.close(); print(how, at, port, r)' ")
+
+
+@scenario(conf={"_tools": {"auto_resume": 0}}, bound=60)
+def phone_box(t):
+    """A sandboxed command, in Bypass mode too, can neither reach the port
+    that Prospero has for the phones nor have it, as it can any other: on
+    macOS whatever its network, on Linux with localhost. That ends with
+    the url, where no phone is paired."""
+    if sbhost(t) not in ("seatbelt", "bwrap"):
+        raise Skip("commands can't be kept from one port there")
+    mac  = t.backend == "seatbelt"
+    at   = loops(t)
+    far  = at + (("0.0.0.0", "::", "::ffff:127.0.0.1", "::ffff:0.0.0.0") if len(at) > 1 else ())
+    port, other, free = (fake_phone.freeport() for _ in range(3))
+    srv  = fake_phone.Taker(other)
+    conf = t.host.read(t.config)
+    try:
+        for net in ("full", "localhost") if mac else ("localhost",):
+            t.host.write(t.config, conf)
+            h, sid, run = sbsession(t, f"network = {net}\n[mobile]\nurl = {SITE}\nport = {port}\n",
+                                    env=QUICK)
+            try:
+                until(h, lambda r: r["listens"])
+                t.check(held(t, port), "Prospero has the port")
+                reach = [f"connect {x} {port}" for x in far]
+                take  = [f"bind {x} {port}" for x in at + ("0.0.0.0",)] if mac else []
+                works = [f"connect 127.0.0.1 {other}"] + [f"bind {x} {free}" for x in at]
+                cmd   = PORTS + " ".join(x.replace(" ", "/") for x in reach + take + works)
+                for mode in "default", "bypass":
+                    t.check(h.call("mode", sid=sid, mode=mode)
+                            .get("ok") == 1, mode)
+                    got = run(cmd).splitlines()
+                    for x in reach + take:
+                        r = [y for y in got if y.startswith(x + " ")]
+                        t.check(len(r) == 1 and not r[0].endswith(" ok") and
+                                (not mac or "not permitted" in r[0]), f"{net}, {mode}: {x}: {r} {got}")
+                    for x in works:
+                        t.check(f"{x} ok" in got, f"{net}, {mode}: {x}: {got}")
+                t.host.write(t.config, t.host.read(t.config).replace(f"url = {SITE}\n", ""))
+                r = until(h, lambda r: not r["listens"])
+                t.check(r["listens"] == 0, f"it has the port no longer: {r}")
+                got = run(PORTS + f"bind/127.0.0.1/{port}")
+                t.check(f"bind 127.0.0.1 {port} ok" in got, f"a port like any other: {got}")
+            finally:
+                rc = h.close()
+            t.check(rc == 0, f"headless exit {rc}")
+    finally:
+        srv.close()
 
 
 @scenario(bound=60)
@@ -41108,7 +41518,7 @@ def phone_behind(t):
 @scenario(bound=40)
 def phone_day(t):
     """Sharing goes on for as long as a phone has the session open, and a
-    day more, 2.9 s here: then the port closes, too."""
+    day more, 2.9 s here. The port stays, as a phone is paired."""
     port = phoneconf(t)
     h = t.headless(env=dict(SHORT, PROSPERO_TEST_PHONE_SEC_MS="50"))
     try:
@@ -41129,7 +41539,8 @@ def phone_day(t):
         t0 = time.monotonic()
         h.wait(lambda e: e.get("ev") == "share" and e["sid"] == sid and not e["on"])
         t.check(time.monotonic() - t0 > 2, "a day later")
-        t.check(listens(t, port, False), "nothing listens")
+        time.sleep(0.3)
+        t.check(held(t, port), "the port is held still")
     finally:
         rc = h.close()
     t.check(rc == 0, f"headless exit {rc}")

@@ -573,15 +573,16 @@ static CfgKey cfgschema[] = {
      "More directories that sandboxed programs may write in Build and "
      "Plan mode, separated by ;, such as a tool's cache to share with "
      "your own runs, which then trust what is there"},
-    {"sandbox", "services", CFG_LIST, "", {}, "docker tmux display editors dbus windows xpc",
+    {"sandbox", "services", CFG_LIST, "", {}, "docker tmux display editors tailscale dbus windows xpc",
      "sandbox",
      "Local services that sandboxed programs may reach, hidden otherwise: "
      "docker (and colima, lima, orbstack, podman), tmux (and screen, "
      "zellij), display (X11, Wayland), editors (their remote control), "
-     "dbus (Linux's session bus), windows (WSL's interop: Windows programs), "
-     "xpc (macOS's XPC services and Xcode's simulators, where network = full: "
-     "Metal, hardware video and WebKit need them, but through them a command "
-     "can run a program outside the sandbox)"},
+     "tailscale (its settings, hidden once there is a [mobile] url or a paired "
+     "mobile device), dbus (Linux's session bus), windows (WSL's interop: "
+     "Windows programs), xpc (macOS's XPC services and Xcode's simulators, where "
+     "network = full: Metal, hardware video and WebKit need them, but through "
+     "them a command can run a program outside the sandbox)"},
     {"sandbox", "bwrap", CFG_PATHS, "", {}, {}, "sandbox",
      "Linux: the bubblewrap program, if not /usr/bin/bwrap; it and its "
      "folders must be root's and writable by no one else"},
@@ -1024,11 +1025,12 @@ static CfgKey cfgschema[] = {
     {"mobile", "url", CFG_URL, "", {}, {}, "mobile",
      "The https:// address at which your mobile devices reach this computer: "
      "tailscale serve's, or that of a proxy of your own, passing requests on "
-     "to the port below. Unset, no mobile device can. Prospero listens on "
-     "127.0.0.1 alone, and only while a session is shared or you pair a mobile "
-     "device"},
+     "to the port below. Unset, no mobile device can"},
     {"mobile", "port", CFG_INT, "8731", {}, {}, "mobile",
-     "The port of 127.0.0.1 at which Prospero takes the devices' requests"},
+     "The port of 127.0.0.1 and ::1, this computer's own addresses, at which "
+     "Prospero takes the devices' requests. With a url set, or a mobile device "
+     "paired, it has the port for as long as it runs, so that no other program "
+     "can get them"},
 
     {"remote", "ssh", CFG_STRING, "", {}, {}, "remote",
      "Where ssh reaches the machine: [user@]host, with :PORT for another port "

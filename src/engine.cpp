@@ -3835,9 +3835,11 @@ static void cmdshare(Engine *, Arena, i64 id, Json *);
 
 // Their server (phoneserve.cpp)
 static Phones *newphones(Engine *);
+static i32     phonesport(Engine *, Arena);
 static i64     phonesnext(Engine *);
 static void    phonestick(Engine *, Arena);
-static void    phonesclosing(Engine *);
+static void    phonesclosing(Engine *, Arena);
+static b32     phonesstay(Engine *);
 static void    phonesquit(Engine *);
 static void    phonescommand(Engine *, Arena, i64 id, Str line);
 static void    cmdphones(Engine *, Arena, i64 id, i32 cmd, Json *);
@@ -9818,8 +9820,9 @@ static b32 sandboxwsl(Engine *e, Arena scratch)
 }
 
 // The local services sandboxed programs may not reach, but for those
-// [sandbox] services names: Prospero's own sockets always, and on macOS
-// sshd on localhost. A folder of sockets is also unwritable to them.
+// [sandbox] services names: Prospero's own sockets always, its port for
+// the phones, with what leads to it, and on macOS sshd on localhost. A
+// folder of sockets is also unwritable to them.
 static Slice<SbGuardPath> sandboxsockets(Engine *e, Arena *a)
 {
     Slice<SbGuardPath> r    = {};
@@ -9846,6 +9849,26 @@ static Slice<SbGuardPath> sandboxsockets(Engine *e, Arena *a)
     #ifdef __APPLE__
     r = push(a, r, SbGuardPath{"22", GUARDP_TCP});  // sshd: a port, not a path
     #endif
+    if (i32 port = phonesport(e, *a)) {
+        Buf b(a, 16);
+        print(&b, (i64)port);
+        r = push(a, r, SbGuardPath{finish(&b), GUARDP_TCP});
+        // Tailscale passes what phones send on to that port, or to another
+        // (serve) for any program of this user that tells it to. macOS' app
+        // takes that on a port of its own, a new one each time it starts.
+        if (!cfghasword(svc, "tailscale")) {
+            Str test = env("PROSPERO_TEST_TAILSCALE");  // the folder of these
+            file("/var/run/tailscaled.socket");
+            dir(test.len ? test : Str("/run/tailscale"));
+            #ifdef __APPLE__
+            Str link = at(test.len ? test : Str("/Library/Tailscale"), "ipnport");
+            Str to   = os_readlink(e->os, a, link);
+            if (to.len) {  // else it isn't installed, or not that one
+                r = push(a, r, SbGuardPath{to, GUARDP_TCP});
+            }
+            #endif
+        }
+    }
     if (!cfghasword(svc, "docker")) {
         dir(at(home, ".docker/run"));
         file("/var/run/docker.sock");
@@ -39112,7 +39135,7 @@ static void command(Engine *e, Arena scratch, Str line)
         if (!e->quitting) {
             e->quitting = 1;
             e->quitby   = os_ticks(e->os) + QUIT_WAIT;
-            phonesclosing(e);
+            phonesclosing(e, scratch);
         }
         for (Session *t = e->sessions; t; t = t->next) {
             cancelturn(t, scratch);
@@ -40050,8 +40073,8 @@ static void enginethread(void *arg)
         // Cancelling ends turns at once, but should a turn linger, the
         // engine stops anyway once the wait is over
         wtq = e->quitting && wtquitting(e);
-        if (e->quitting && ((allidle(e) && !farbusy(e) && !wtbusy(e) && !wtq && !plugbusy(e)) ||
-                            now>=e->quitby)) {
+        if (e->quitting && ((allidle(e) && !farbusy(e) && !wtbusy(e) && !wtq && !plugbusy(e) &&
+                             !phonesstay(e)) || now>=e->quitby)) {
             phonesquit(e);
             for (Session *s = e->sessions; s; s = s->next) {
                 logclose(&s->log);

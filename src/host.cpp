@@ -32,9 +32,9 @@
 // Several clients may attach at once, and each receives what it asks
 // for. Commands go to the engine with ids of the host's own, and their
 // replies come back, in order (but for the late commands: models, which
-// answers once its endpoints do, git once git is done, and fs.read,
-// fs.stat and dir once a worker is, which have ids of their own from
-// HOST_LATEID up), to whoever asked under the asker's ids;
+// answers once its endpoints do, git once git is done, fs.read, fs.stat
+// and dir once a worker is, and others (hostlate), which have ids of
+// their own from HOST_LATEID up), to whoever asked under the asker's ids;
 // records without a session (the sessions list) go to the asker of the
 // command they answer. A terminal's commands (ptyhost.cpp) go stamped
 // with the client's peer, and its records to the client their peer
@@ -562,13 +562,15 @@ static void hostreply(Host *, HostClient *, Arena, i64, b32, Str, Str);
 // A command whose reply comes late, after those of commands sent after
 // it: models once its endpoints answer, mcp.auth and mcp.code once their
 // servers do, git with status once git is done, config.get with refresh
-// once its includes are fetched, skill.fetch once its skill is, and
-// fs.read, fs.stat, dir and debug's once a worker answers (fswork.cpp).
+// once its includes are fetched, skill.fetch once its skill is,
+// phone.pair once the phones' server has its port, and fs.read, fs.stat,
+// dir and debug's once a worker answers (fswork.cpp).
 static b32 hostlate(i32 cmd)
 {
     return cmd==CMD_MODELS || cmd==CMD_MCPAUTH || cmd==CMD_MCPCODE || cmd==CMD_GIT ||
            cmd==CMD_EPAUTH || cmd==CMD_CONFIGGET || cmd==CMD_SKILLFETCH ||
-           cmd==CMD_FSREAD || cmd==CMD_FSSTAT || cmd==CMD_DIR || cmd==CMD_DEBUG;
+           cmd==CMD_FSREAD || cmd==CMD_FSSTAT || cmd==CMD_DIR || cmd==CMD_DEBUG ||
+           cmd==CMD_PHONEPAIR;
 }
 
 // Send a command to the engine under a fresh id, the line as a parsed

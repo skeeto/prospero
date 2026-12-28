@@ -197,6 +197,8 @@ static void test_sandbox(Test *t)
         expect(t, concat(a, "sandbox profile ", mnames[m]), istr(a, prof.len>0), "1");
         expect(t, concat(a, "sandbox profile tcp ", mnames[m]),
                istr(a, sbhas(prof, "(remote tcp \"localhost:22\")")), "1");
+        expect(t, concat(a, "sandbox profile bind ", mnames[m]),
+               istr(a, sbhas(prof, "\n(deny network-bind (local ip \"*:22\"))\n")), "1");
         expect(t, concat(a, "sandbox profile forms ", mnames[m]), sbforms(prof), "ok");
         expect(t, concat(a, "sandbox profile prefs ", mnames[m]),
                istr(a, sbhas(prof, "(deny user-preference-write)")), m==2 ? "0" : "1");
@@ -210,6 +212,16 @@ static void test_sandbox(Test *t)
         Str prof = sandboxsbpl(a, &p, {}, &err);
         expect(t, "sbpl base", istr(a, sbhas(prof,
                "(deny file-write* file-link (subpath \"/\"))\n")), "1");
+        // The phones' port, but for sshd's in no form that leads to it
+        SandboxPlan ports = p;
+        ports.sockets = push(a, ports.sockets, SbGuardPath{"8731", GUARDP_TCP});
+        prof = sandboxsbpl(a, &ports, {}, &err);
+        expect(t, "sbpl port", istr(a, sbhas(prof,
+               " (remote tcp4 \"localhost:8731\") (remote tcp6 \"*:8731\")")), "1");
+        expect(t, "sbpl port bind", istr(a, sbhas(prof,
+               "\n(deny network-bind (local ip \"*:8731\"))\n")), "1");
+        expect(t, "sbpl port sshd", istr(a, sbhas(prof, "(remote tcp6 \"*:22")), "0");
+        prof = sandboxsbpl(a, &p, {}, &err);
         expect(t, "sbpl workspace", istr(a, sbhas(prof,
                "(allow file-write* file-link (subpath \"/w\"))\n")), "1");
         Str git = "(deny file-write* file-link (require-all (regex #\"^/[^/]+/[^/]+/("

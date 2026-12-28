@@ -46,6 +46,7 @@ enum : i32 {
     ERROR_DIRECTORY_NOT_SUPPORTED     = 336,
     ERROR_FILE_EXISTS                 = 80,
     ERROR_FILE_NOT_FOUND              = 2,
+    ERROR_INSUFFICIENT_BUFFER         = 122,
     ERROR_INVALID_DRIVE               = 15,
     ERROR_INVALID_NAME                = 123,
     ERROR_INVALID_PARAMETER           = 87,
@@ -167,6 +168,7 @@ enum : i32 {
     ERROR_NOTLS12                     = 0x20000001,  // ours (bit 29)
     ERROR_PIPEOWNER                   = 0x20000002,  // ours
     ERROR_PIPETAKEN                   = 0x20000003,  // ours
+    ERROR_PORTELSEWHERE               = 0x20000004,  // ours
     JOB_BREAKAWAY_OK                  = 0x800,
     JOB_SILENT_BREAKAWAY_OK           = 0x1000,
     WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 = 0x800,
@@ -2368,6 +2370,9 @@ static Str os_lasterr(Os *, Arena *a)
     } else if (err == ERROR_PIPETAKEN) {
         return "another process has the pipe where this host would listen: "
                "if no host of this user's runs, it may be posing as one";
+    } else if (err == ERROR_PORTELSEWHERE) {
+        return "a program has the port at another address of this computer, and "
+               "on Windows the two can't both have it: give one another number";
     }
     c16 buf[512];
     i32 flags = FORMAT_MESSAGE_FROM_SYSTEM|FORMAT_MESSAGE_IGNORE_INSERTS;
@@ -3707,7 +3712,7 @@ struct Conn {
     i32        refs;     // atomic: the owner, the reader, the writer
     i32        hrefs;    // atomic: the reader and the writer, for h
     uz         h;
-    b32        port;     // h is a socket (os_listenport), not a pipe
+    Listener  *port;     // of os_listenport's, h being a socket, or null
     uz         stop;     // manual reset: the connection is over
     uz         rev;      // the reader's
     uz         wev;      // the writer's
@@ -3724,9 +3729,12 @@ struct Conn {
 };
 
 struct Listener {
-    i32      refs;   // atomic: the owner, the thread
+    i32      refs;   // atomic: the owner, the thread, and each of a port's
+                     // connections
     uz       pipe;   // the instance waiting for a client, or 0
-    uz       sock;   // or the socket (os_listenport)
+    uz       socks[3];  // or the sockets (os_listenport), 0 for none: those
+                        // that listen, then the port's reservation
+    uz       lock;   // a port's, or 0
     uz       stop;
     uz       ev;
     c16     *name;
@@ -3743,6 +3751,7 @@ static i32 portconns;  // atomic
 
 static void sockclose(uz sock);   // below, with Winsock
 static void sockfinish(uz sock);
+static void listenrelease(Listener *);
 
 // A thread is done with the pipe: the last closes it, so that the peer
 // sees the end even while the owner holds on to the Conn.
@@ -3769,6 +3778,7 @@ static void connrelease(Conn *c)
         DeleteCriticalSection((CriticalSection *)c->lock.opaque);
         if (c->port) {
             __atomic_sub_fetch(&portconns, 1, __ATOMIC_RELAXED);
+            listenrelease(c->port);
         }
         HeapFree(GetProcessHeap(), 0, c);
     }
@@ -3890,7 +3900,7 @@ static void connwriter(void *arg)
 // own; should its threads then fail to start, its CONN_EOF follows at
 // once, and the owner has a connection that is over. Otherwise null on
 // failure, the handle closed.
-static Conn *newconn(Os *os, uz h, Mailbox *mbox, u64 id, b32 announce, b32 port = 0)
+static Conn *newconn(Os *os, uz h, Mailbox *mbox, u64 id, b32 announce, Listener *port = 0)
 {
     uz    heap = GetProcessHeap();
     Conn *c    = (Conn *)HeapAlloc(heap, HEAP_ZERO_MEMORY, sizeof(Conn));
@@ -3914,6 +3924,7 @@ static Conn *newconn(Os *os, uz h, Mailbox *mbox, u64 id, b32 announce, b32 port
     c->hrefs = 1;  // closing h with the Conn, until the threads take it
     if (port) {
         __atomic_add_fetch(&portconns, 1, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&port->refs, 1, __ATOMIC_RELAXED);
     }
     os_lockinit(&c->lock);
     if (!c->stop || !c->rev || !c->wev || !os_eventinit(&c->wake)) {
@@ -4149,14 +4160,23 @@ static uz pipeinstance(Listener *l, b32 first)
     }
 }
 
+// A port's sockets go before its lock.
+static void listensocks(Listener *l)
+{
+    for (iz i = 0; i < countof(l->socks); i++) {
+        if (l->socks[i]) {
+            sockclose(l->socks[i]);
+            l->socks[i] = 0;
+        }
+    }
+}
+
 static void listenrelease(Listener *l)
 {
     if (!__atomic_sub_fetch(&l->refs, 1, __ATOMIC_ACQ_REL)) {
-        uz hs[] = {l->pipe, l->stop, l->ev};
+        listensocks(l);
+        uz hs[] = {l->pipe, l->stop, l->ev, l->lock};
         closeall(hs, countof(hs));
-        if (l->sock) {
-            sockclose(l->sock);
-        }
         if (l->name) {
             LocalFree(l->sd);
             HeapFree(GetProcessHeap(), 0, l->name);
@@ -4218,6 +4238,14 @@ struct WsAddr {
     u8  zero[8];
 };
 
+struct WsAddr6 {
+    c16 family;
+    c16 port;
+    u32 flow;
+    u8  addr[16];
+    u32 scope;
+};
+
 struct WsSet {
     u32 count;
     uz  socks[1];
@@ -4231,7 +4259,7 @@ struct WsTime {
 struct Winsock {
     i32 (__stdcall *startup)(c16, void *);
     uz  (__stdcall *socket)(i32, i32, i32);
-    i32 (__stdcall *bind)(uz, WsAddr *, i32);
+    i32 (__stdcall *bind)(uz, void *, i32);
     i32 (__stdcall *listen)(uz, i32);
     i32 (__stdcall *getsockname)(uz, WsAddr *, i32 *);
     i32 (__stdcall *select)(i32, WsSet *, WsSet *, WsSet *, WsTime *);
@@ -4243,10 +4271,19 @@ struct Winsock {
     i32 (__stdcall *setsockopt)(uz, i32, i32, void *, i32);
     i32 (__stdcall *ioctlsocket)(uz, i32, u32 *);
     i32 (__stdcall *eventselect)(uz, uz, i32);
+    i32 (__stdcall *ioctl)(uz, u32, void *, i32, void *, i32, i32 *, void *, void *);
 };
 
 enum : i32 {
+    WSAEACCES            = 10013,
     WSAEWOULDBLOCK       = 10035,
+    WSAEPROTONOSUPPORT   = 10043,
+    WSAESOCKTNOSUPPORT   = 10044,
+    WSAEAFNOSUPPORT      = 10047,
+    WSAEADDRINUSE        = 10048,
+    WSAEADDRNOTAVAIL     = 10049,
+    WS_AF_INET           = 2,
+    WS_AF_INET6          = 23,
     WS_SD_SEND           = 1,
     WS_SOL_SOCKET        = 0xffff,
     WS_IPPROTO_TCP       = 6,
@@ -4254,6 +4291,8 @@ enum : i32 {
     WS_EXCLUSIVEADDRUSE  = ~4,
     WS_FD_ACCEPT         = 8,
     WS_FIONBIO           = (i32)0x8004667e,
+    WS_ACQUIREPORT       = (i32)0x98000064,  // SIO_ACQUIRE_PORT_RESERVATION
+    WS_ASSOCIATEPORT     = (i32)0x98000066,  // SIO_ASSOCIATE_PORT_RESERVATION
 };
 
 // From any thread: two at once here at first load the same twice.
@@ -4270,7 +4309,7 @@ static Winsock *winsock()
         static char const *const names[] = {
             "WSAStartup", "socket", "bind", "listen", "getsockname", "select",
             "accept", "recv", "send", "closesocket", "shutdown", "setsockopt",
-            "ioctlsocket", "WSAEventSelect",
+            "ioctlsocket", "WSAEventSelect", "WSAIoctl",
         };
         static_assert(sizeof(Winsock) == countof(names)*sizeof(void *));
         r = dll ? 1 : -1;
@@ -4298,46 +4337,148 @@ static void sockfinish(uz sock)
     winsock()->shutdown(sock, WS_SD_SEND);
 }
 
-// A port's listener (os_listenport): each connection that comes sets the
-// event, as does accept while more wait.
+// Take the connection that waits at a socket of a port's listener, if
+// one does. Returns 0 if there is no room for it.
+static b32 porttake(Listener *l, Os *os, uz sock)
+{
+    if (__atomic_load_n(&portconns, __ATOMIC_RELAXED) >= l->most) {
+        return 0;
+    }
+    Winsock *ws = winsock();
+    uz       s  = ws->accept(sock, 0, 0);
+    if (s == (uz)-1) {
+        if (GetLastError() != WSAEWOULDBLOCK) {
+            WaitForSingleObject(l->stop, 100);  // until handles free up
+            SetEvent(l->ev);
+        }
+        return 1;
+    }
+    // It begins as the listener's socket is: not waiting, with its event
+    u32 off = 0;
+    i32 one = 1;  // each line goes as it comes, without waiting for more
+    SetHandleInformation(s, HANDLE_FLAG_INHERIT, 0);
+    ws->eventselect(s, 0, 0);
+    ws->ioctlsocket(s, WS_FIONBIO, &off);
+    ws->setsockopt(s, WS_IPPROTO_TCP, WS_TCP_NODELAY, &one, sizeof(one));
+    newconn(os, s, l->mbox, ++l->nextid, 1, l);
+    return 1;
+}
+
+// A port's listener (os_listenport): each connection that comes to one of
+// its sockets sets the event, as does accept while more wait there.
 static void portthread(void *arg)
 {
     Listener *l  = (Listener *)arg;
-    Winsock  *ws = winsock();
     Os        os = {};
     for (;;) {
         uz hs[] = {l->stop, l->ev};
         if (WaitForMultipleObjects(2, hs, 0, INFINITE) != WAIT_OBJECT_0+1) {
             break;
-        } else if (__atomic_load_n(&portconns, __ATOMIC_RELAXED) >= l->most) {
-            WaitForSingleObject(l->stop, 20);  // until one is freed
-            continue;
         }
         ResetEvent(l->ev);
-        uz s = ws->accept(l->sock, 0, 0);
-        if (s == (uz)-1) {
-            if (GetLastError() != WSAEWOULDBLOCK) {
-                WaitForSingleObject(l->stop, 100);  // until handles free up
-                SetEvent(l->ev);
-            }
-            continue;
+        b32 room = 1;
+        for (iz i = 0; i < 2; i++) {
+            room = room && (!l->socks[i] || porttake(l, &os, l->socks[i]));
         }
-        // It begins as the listener's socket is: not waiting, with its event
-        u32 off = 0;
-        i32 one = 1;  // each line goes as it comes, without waiting for more
-        SetHandleInformation(s, HANDLE_FLAG_INHERIT, 0);
-        ws->eventselect(s, 0, 0);
-        ws->ioctlsocket(s, WS_FIONBIO, &off);
-        ws->setsockopt(s, WS_IPPROTO_TCP, WS_TCP_NODELAY, &one, sizeof(one));
-        newconn(&os, s, l->mbox, ++l->nextid, 1, 1);
+        if (!room) {
+            SetEvent(l->ev);
+            WaitForSingleObject(l->stop, 20);  // until one is freed
+        }
     }
+    listensocks(l);
     listenrelease(l);
 }
 
-static Listener *os_listenport(Os *os, i32 port, Mailbox *mbox, u64 first, i32 most)
+static c16 netport(i32 port)
+{
+    return (c16)((port&0xff)<<8 | (port>>8&0xff));
+}
+
+// A socket that holds a port at every address for as long as it is open
+// (Vista and later): only one with its token is bound to it from then on.
+// That is refused, and there is no token, if another is at any of them,
+// or if the port is reserved already. Returns 0 on failure.
+static uz portreserve(i32 port, u64 *token, b32 *refused)
+{
+    struct {
+        c16 start;
+        c16 count;
+        u64 token;
+    } r = {netport(port), 1, 0};
+    *token = 0;
+    Winsock *ws   = winsock();
+    uz       sock = ws ? ws->socket(WS_AF_INET6, 1, WS_IPPROTO_TCP) : 0;  // SOCK_STREAM
+    if (sock == (uz)-1) {
+        sock = ws->socket(WS_AF_INET, 1, WS_IPPROTO_TCP);
+    }
+    if (!sock || sock==(uz)-1) {
+        return 0;
+    }
+    SetHandleInformation(sock, HANDLE_FLAG_INHERIT, 0);
+    i32 n   = 0;
+    i32 err = ws->ioctl(sock, (u32)WS_ACQUIREPORT, &r, 4, &r, sizeof(r), &n, 0, 0)
+            ? GetLastError() : 0;
+    *refused = err==WSAEADDRINUSE || err==WSAEACCES;
+    *token   = err ? 0 : r.token;
+    return sock;
+}
+
+// Whether another program, or this one too (own), listens on a port of
+// this computer's own addresses, or has a connection there: one that it
+// took while the port was free, say, which somebody goes on using. Or
+// with elsewhere, whether that is so at its other addresses.
+static b32 portused(i32 port, b32 elsewhere = 0, b32 own = 0)
+{
+    using Table = u32 (__stdcall *)(void *, u32 *, b32, u32, i32, u32);
+    uz    dll   = LoadLibraryW((c16 *)u"iphlpapi.dll");
+    Table table = (Table)(dll ? GetProcAddress(dll, (char *)"GetExtendedTcpTable") : 0);
+    b32   used  = 0;
+    for (i32 six = 0; table && six < 2; six++) {
+        u32 size = 1<<16;
+        u8 *data = 0;
+        u32 err  = ERROR_INSUFFICIENT_BUFFER;
+        for (i32 i = 0; err==ERROR_INSUFFICIENT_BUFFER && i < 8; i++) {
+            if (data) {
+                HeapFree(GetProcessHeap(), 0, data);
+            }
+            size += size/2;  // more may come meanwhile
+            data  = (u8 *)HeapAlloc(GetProcessHeap(), 0, size);
+            err   = data ? table(data, &size, 0, six ? WS_AF_INET6 : WS_AF_INET, 5, 0) : 1;
+        }
+        // Rows of i32s: state, address, port, their peer's, process, or
+        // an address of four, scope, port, the peer's six, state, process
+        i32 *v   = (i32 *)data;
+        i32  row = six ? 14 : 6;
+        for (i32 i = 0; !err && i < v[0]; i++) {
+            i32 *r     = v + 1 + (iz)i*row;
+            i32  state = r[six ? 12 : 0];
+            i32  zero  = six ? r[0]|r[1]|r[2] : 0;
+            u32  addr  = (u32)r[six ? 3 : 0];
+            b32  here  = six ? !zero && (!addr || addr==0x01000000)  // ::, ::1
+                             : !r[1] || (r[1]&0xff)==127;
+            used |= here!=elsewhere && (c16)r[six ? 5 : 2]==netport(port) &&
+                    state>=2 && state<=5 &&  // LISTEN to ESTABLISHED
+                    (own || r[row-1]!=GetCurrentProcessId());
+        }
+        if (data) {
+            HeapFree(GetProcessHeap(), 0, data);
+        }
+    }
+    return used;
+}
+
+// A socket bound to a port of 127.0.0.1, or of ::1, or 0.
+static uz portsocket(i32 family, i32 port, u64 token)
 {
     Winsock *ws = winsock();
-    uz sock = ws ? ws->socket(2, 1, 6) : (uz)-1;  // AF_INET, SOCK_STREAM, IPPROTO_TCP
+    WsAddr   v4 = {WS_AF_INET, netport(port), 0x0100007f, {}};  // 127.0.0.1, in network order
+    WsAddr6  v6 = {WS_AF_INET6, netport(port), 0, {}, 0};
+    v6.addr[15] = 1;
+    b32   six = family == WS_AF_INET6;
+    void *sa  = six ? (void *)&v6 : (void *)&v4;
+    i32   len = six ? (i32)sizeof(v6) : (i32)sizeof(v4);
+
+    uz sock = ws->socket(family, 1, WS_IPPROTO_TCP);  // SOCK_STREAM
     if (sock == (uz)-1) {
         return 0;
     }
@@ -4345,27 +4486,58 @@ static Listener *os_listenport(Os *os, i32 port, Mailbox *mbox, u64 first, i32 m
     // Without this another program could take the port over (SO_REUSEADDR).
     // Early XPs keep it for administrators.
     i32 one = 1;
+    i32 n   = 0;
     ws->setsockopt(sock, WS_SOL_SOCKET, WS_EXCLUSIVEADDRUSE, &one, sizeof(one));
-    WsAddr sa = {};
-    sa.family = 2;
-    sa.addr   = 0x0100007f;  // 127.0.0.1, in network order
-    sa.port   = (c16)((port&0xff)<<8 | (port>>8&0xff));
+    if ((token && ws->ioctl(sock, (u32)WS_ASSOCIATEPORT, &token, sizeof(token), 0, 0, &n, 0, 0)) ||
+            ws->bind(sock, sa, len)) {
+        sockclose(sock);
+        return 0;
+    }
+    return sock;
+}
+
+static Listener *os_listenport(Os *os, i32 port, iz lock, Mailbox *mbox, u64 first, i32 most,
+                               b32 *used)
+{
+    *used = 0;
     Listener *l = (Listener *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(Listener));
     if (!l) {
-        sockclose(sock);
         SetLastError(ERROR_NOT_ENOUGH_MEMORY);
         return 0;
     }
     l->refs   = 1;
-    l->sock   = sock;
     l->mbox   = mbox;
     l->nextid = first;
     l->most   = most;
     l->stop   = CreateEventW(0, 1, 0, 0);
     l->ev     = CreateEventW(0, 1, 0, 0);
-    if (!l->stop || !l->ev || ws->bind(sock, &sa, sizeof(sa)) ||
-            ws->eventselect(sock, l->ev, WS_FD_ACCEPT) || ws->listen(sock, 64)) {
+    u64 token   = 0;
+    b32 refused = 0;
+    b32 ok      = l->stop && l->ev && (l->socks[2] = portreserve(port, &token, &refused));
+    for (i32 i = 0; ok && i < 2; i++) {
+        l->socks[i] = portsocket(i ? WS_AF_INET6 : WS_AF_INET, port, token);
+        i32 err = l->socks[i] ? 0 : GetLastError();
+        ok = !err || (i && (err==WSAEAFNOSUPPORT || err==WSAEPROTONOSUPPORT ||
+                            err==WSAESOCKTNOSUPPORT || err==WSAEADDRNOTAVAIL));  // no IPv6 here
+    }
+    // Without the reservation these two aren't enough: as they close, one
+    // that has the port at every address gets what is sent to them. Who is
+    // at another address alone gets nothing (it may be the user's own front
+    // end), and where nobody shows, a socket has it that doesn't listen yet.
+    if (ok && (refused || portused(port))) {
+        b32 here = portused(port) || !portused(port, 1);
+        SetLastError(here ? (i32)WSAEADDRINUSE : (i32)ERROR_PORTELSEWHERE);
+        ok = 0;
+    }
+    for (i32 i = 0; ok && i < 2; i++) {
+        ok = !l->socks[i] || (!winsock()->eventselect(l->socks[i], l->ev, WS_FD_ACCEPT) &&
+                              !winsock()->listen(l->socks[i], 64));
+    }
+    if (!ok) {
+        // Access is denied where another program has it for good, at every
+        // address, and where Windows keeps the port for itself
         i32 err = GetLastError();
+        *used = err==WSAEADDRINUSE || (err==WSAEACCES && portused(port, 0, 1));
         listenrelease(l);
         SetLastError(err);
         return 0;
@@ -4377,6 +4549,7 @@ static Listener *os_listenport(Os *os, i32 port, Mailbox *mbox, u64 first, i32 m
         SetLastError(ERROR_NOT_ENOUGH_MEMORY);
         return 0;
     }
+    l->lock = lock>=0 ? (uz)lock : 0;  // looked at only once this reference is gone too
     return l;
 }
 

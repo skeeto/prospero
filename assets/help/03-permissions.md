@@ -328,6 +328,13 @@ How each system holds them differs a little:
 - **sshd, mail, names and printing** (ports 22, 25, 53 and 631) stay
   out of reach with `localhost`, as they lead beyond this computer, but
   on Windows, which cannot tell ports apart.
+- **The devices' port** (`[mobile]`), once it has a `url` or a mobile
+  device is paired, is kept from commands: on macOS with each `network`,
+  on Linux with `localhost`. Where another program has it all the same, as
+  a command from before may, Prospero serves no mobile device, and says
+  so. Nor can a command then change Tailscale's settings, and so have what
+  your mobile device sends brought to a port of its own, unless `[sandbox]
+  services` names `tailscale`.
 
 Unix sockets work with each.
 

@@ -527,6 +527,7 @@ def sc_say(model, n, req):
 sc_sandbox_write = sc_say
 sc_sandbox_read = sc_say
 sc_sandbox_socket = sc_say
+sc_sandbox_tailscale = sc_say
 sc_sandbox_tmpname = sc_say
 sc_sandbox_git = sc_say
 sc_sandbox_git_sub = sc_say
@@ -542,6 +543,7 @@ sc_sandbox_network_shell = sc_say
 sc_sandbox_network_xpc = sc_say
 sc_sandbox_xcode = sc_say
 sc_sandbox_network_refused = sc_say
+sc_phone_box = sc_say
 sc_sandbox_off = sc_say
 sc_sandbox_required = sc_say
 sc_sandbox_failed = sc_say
@@ -3892,7 +3894,8 @@ def sc_phone_pair(model, n, req):
 
 sc_phone_refused = sc_phone_stream = sc_phone_do = sc_phone_file = sc_phone_pair
 sc_phone_closed = sc_phone_port = sc_phone_behind = sc_phone_day = sc_phone_pair
-sc_phone_again = sc_phone_quit = sc_share_readonly = sc_phone_pair
+sc_phone_anew = sc_phone_pair
+sc_phone_again = sc_phone_quit = sc_phone_thief = sc_share_readonly = sc_phone_pair
 
 
 def sc_phone_closed_b(model, n, req):
