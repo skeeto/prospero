@@ -3863,6 +3863,84 @@ sc_links_rewind = sc_command_calls
 sc_links_memory = sc_command_calls
 sc_links_inside = sc_command_calls
 sc_links_inside_patch = sc_command_calls
+sc_share_list = sc_share_keep = sc_share_close = sc_share_day = sc_command_calls
+sc_share_phone = sc_share_unboxed = sc_share_allow = sc_share_web = sc_command_calls
+sc_share_desktop = sc_share_plan = sc_share_host = sc_share_park = sc_command_calls
+sc_share_slept = sc_share_asks = sc_command_calls
+
+
+def sc_share_tree(model, n, req):
+    # Each prompt starts a subagent that writes outside, which asks
+    if since_user(req) == 0:
+        yield from tool(model, n, "task", {"description": "Write outside",
+                                           "prompt": "Write the file outside.",
+                                           "model": second(model)})
+    else:
+        yield from answer(model, "Parent heard: " + tool_results(req)[0])
+
+
+def sc_share_tree_b(model, n, req):
+    # The subagent: one write, then how it went, whatever follows
+    if step(req) == 0:
+        yield from tool(model, n, "write", {"path": "../asked.txt",
+                                            "content": "from the child"})
+    else:
+        done = any(m.get("role") == "tool" and str(m.get("content", "")).startswith("Created")
+                   for m in req["messages"])
+        yield from answer(model, f"The child {'wrote it' if done else 'was refused'}.")
+
+
+def sc_share_deep(model, n, req):
+    # A subagent (the _b model), whose own, of the same model, writes outside
+    if since_user(req) == 0:
+        yield from tool(model, n, "task", {"description": "Hand it on",
+                                           "prompt": "Have the file written outside.",
+                                           "model": second(model)})
+    else:
+        yield from answer(model, "Top heard: " + tool_results(req)[0])
+
+
+def sc_share_deep_b(model, n, req):
+    if "Have the file" not in str([m for m in req["messages"] if m.get("role") == "user"][0]):
+        yield from sc_share_tree_b(model, n, req)
+    elif since_user(req) == 0:
+        yield from tool(model, n, "task", {"description": "Write outside",
+                                           "prompt": "Write the file outside.",
+                                           "model": model})
+    else:
+        yield from answer(model, "Middle heard: " + tool_results(req)[0])
+
+
+def sc_share_told(model, n, req):
+    # A notice that says "write it" has the agent do what asks the user
+    if "\nwrite it" not in (last_user_text(req) or ""):
+        yield from sc_command_calls(model, n, req)
+    elif since_user(req) == 0:
+        yield from tool(model, n, "write", {"path": "../asked.txt", "content": "outside"})
+    else:
+        yield from answer(model, "Tried.")
+
+
+def sc_share_wake(model, n, req):
+    # "go" starts a subagent, which asks. A message, or its report, starts a
+    # job, under way as the turn ends. Else the calls that the prompt gives
+    said = last_user(req)
+    if said == "go":
+        todo = [["task", {"description": "Write outside", "prompt": "Write the file outside.",
+                          "model": second(model)}]]
+    elif said.startswith("[["):
+        todo = json.loads(said)
+    else:
+        todo = [["shell", {"command": "echo up > job.up; sleep 60", "background": True}],
+                ["shell", {"command": "until [ -s job.up ]; do sleep 0.02; done; rm job.up"}]]
+    k = since_user(req)
+    if k < len(todo):
+        yield from tool(model, n, *todo[k])
+    else:
+        yield from answer(model, "Done.")
+
+
+sc_share_wake_b = sc_share_tree_b
 
 
 def sc_command_reopen(model, n, req):

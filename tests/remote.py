@@ -1496,6 +1496,30 @@ def idle_busy(t):
 
 
 @scenario
+def idle_shared(t):
+    """No client and no turn, but a session shared with phones: the host
+    stays for them until sharing ends, here by itself, after a day of
+    4.3 s. A client that doesn't have it open hears of it as well."""
+    c = Client(t)
+    s = c.attach(extra=("--idle", "1"), env=dict(t.env, PROSPERO_TEST_MINUTE_MS="3"))
+    c.call("hello")
+    pid = t.hostpids()[0]
+    other = Client(t)
+    so = other.attach()
+    other.call("hello")
+    sid = c.call("new", cwd=t.work)["sid"]
+    t.check(c.call("share", sid=sid).get("ok") == 1, "shared")
+    so.wait(lambda r: r.get("ev") == "share" and r.get("sid") == sid and r["on"] == 1,
+            what="the other client's share record")
+    so.disconnect()
+    s.disconnect()
+    t.check(not gone(pid, 3.5), "the host exited while a session was shared")
+    t.check(gone(pid, 10), "the host exited once sharing ended")
+    t.check(not os.path.exists(os.path.join(t.state, "sessions", sid, "shared")),
+            "which its sidecar no longer says")
+
+
+@scenario
 def garbage(t):
     """Garbage on a stream drops that stream, not the host."""
     c = Client(t)
@@ -3878,7 +3902,7 @@ def far_quit(t):
 
 
 @scenario
-def far_attend(t):
+def far_attend(t, share=0):
     """Attended while its parent is: the subagent's ask waits there; once
     the parent is closed here, it is denied at once."""
     t.write_config(t.args.url, "[guard]\nask_timeout = 60\ntemp = ask\n")
@@ -3895,6 +3919,8 @@ def far_attend(t):
         log = f.ylog(kid)
         t.check(any(r.get("ev") == "ask" for r in log) and
                 not any(r.get("ev") == "answer" for r in log), "the ask waits")
+        if share:
+            t.check(f.x.call("share", sid=sid).get("ok") == 1, "shared")
         f.x.call("close", sid=sid)
         deadline = time.monotonic() + 10
         ans = []
@@ -3905,6 +3931,13 @@ def far_attend(t):
                 f"answered {ans}")
     finally:
         f.quit()
+
+
+@scenario
+def far_shared(t):
+    """Nor does it wait where the parent is shared with phones, which
+    don't see the asks of a subagent on another host."""
+    far_attend(t, share=1)
 
 
 @scenario

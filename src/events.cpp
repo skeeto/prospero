@@ -90,6 +90,7 @@ enum : i32 {
                   // here, that it is this engine's now: open it again
     EV_TASKLIVE,  // a task call's subagent: how far it has come (#156)
     EV_DEBUG,     // plugins being debugged have news: ask for it (debug)
+    EV_SHARE,     // a session shared with phones, and what one may do in it
     EV_COUNT,
 };
 
@@ -167,6 +168,7 @@ static EvInfo evinfo[] = {
     {"released",   0, 0},
     {"task.live",  0, 0},
     {"debug",      0, 0},
+    {"share",      0, 0},
 };
 static_assert(countof(evinfo) == EV_COUNT);
 
@@ -246,6 +248,7 @@ enum : i32 {
     CMD_PLUGINS,     // the plugins, their states, and their logs' latest lines
     CMD_DEBUG,       // debugging them: begun, stopped, stepped (debughost.cpp), late
     CMD_TASKNET,     // what a subagent's parent on another host has of the network
+    CMD_SHARE,       // a session shared with phones, or no longer (share.cpp)
     CMD_COUNT,
 };
 
@@ -263,6 +266,7 @@ static Str cmdnames[] = {
     "term.input", "term.resize", "term.ack", "term.close", "fs.read", "fs.stat",
     "pause", "continue",
     "skill.fetch", "grants", "grant", "effort", "plugins", "debug", "task.network",
+    "share",
 };
 static_assert(countof(cmdnames) == CMD_COUNT);
 
@@ -483,6 +487,22 @@ static Str capnames[] = {
                        // as parent
     "close.keep",      // close {keep}: a subagent under the session that
                        // stays open and attended (host.cpp)
+    "share",           // share {sid, on}: phones may see a session and its
+                       // subagents, and steer them as far as its sandbox
+                       // reaches, until on 0, or once none had it open for
+                       // a day; its asks then wait with no deadline, and
+                       // close leaves it running. A phone's commands name
+                       // it (phone), as do the user and answer records and
+                       // the queue's items they make, and are held to what
+                       // phonegate allows; share {sid, seen: 1, phone}
+                       // says that one has it open. Records share {on,
+                       // until, steer, why?, ask: {req, allow, why?}} say
+                       // what a phone may do now, also to a frontend that
+                       // opens the session (none comes if it isn't shared);
+                       // list has shared (until), and status counts them
+                       // (shared). Where one may steer, the desktop asks
+                       // each time, and so do subagents on other hosts
+                       // (asks of kind host)
 };
 
 static Str evname(i32 ev)

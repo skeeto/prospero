@@ -566,6 +566,19 @@ struct UpShell {
     b32   unknown;  // it could not be read
 };
 
+// A session shared with phones (share.cpp), the top of its tree.
+struct Share {
+    Str sid;
+    i64 used;  // epoch ms: when a phone last had it open, or it was shared
+};
+
+// A session that its frontends closed while phones share it: it closes
+// once that ends, with forget or not (closesession).
+enum : i32 {
+    LEFT_CLOSE = 1,
+    LEFT_FORGET,
+};
+
 struct Parked {
     Str sid;
     Str model;
@@ -575,6 +588,8 @@ struct Parked {
     b32 closed;
     b32 alone;
     b32 forget;
+    i32 left;      // as Session.left
+    Str top;       // and then the top of its tree (sharetop)
     Str blwhich;   // a built-in endpoint that may hold a sequence of its
                    // (Session.blwhich), else null
     i64 blpeer;    // and the computer it went to (Session.blpeer)
@@ -856,7 +871,7 @@ struct Approval {
 struct Ask {
     Str       req;
     i32       tool;
-    GuardPath gp;
+    GuardPath gp;       // the path, or of a task's container what it copies
     GuardHint hint;
     i64       opened;   // ticks
     Str       grant;    // what "always" would allow (guardgrant), or a
@@ -879,6 +894,8 @@ struct Ask {
     Str       cmdwho;   // and "NAME's read" or "NAME's write", as the
                         // guard's texts name the tool
     i32       cmdslot;  // and the path's index among the call's paths
+    b32       far;      // a task's subagent on another host, which asks in
+                        // a session shared with phones (share.cpp)
     b32       plugin;   // plugins asked it (plugask)
     b32       agent;    // a plugin tool's request for the agent, as it runs:
     i64       agentid;  // the request's id (plugagentfind)
@@ -938,6 +955,7 @@ struct Queued {
     Slice<MsgSess>  sessions;
     Str             skill;  // the one it invokes, if any (skillinvoke)
     i64             at;     // the log's last record as it was typed
+    Str             phone;  // the phone it is from, by its name, if any
 };
 
 // A worktree session's worktree, as its session record has it, and its
@@ -1225,6 +1243,9 @@ struct Session {
                              // here: no jobs, nor turns for them
     b32          alone;      // but that it was woken since (beginturn), and
                              // has both, until it is closed again
+    i32          left;       // LEFT_*: closed while phones share it
+    u64          sharesig;   // of what sharetell last told, 0 for nothing,
+    b32          shareask;   // with an ask that waits
     b32          listedbusy; // frontends list it at work, or with jobs,
                              // and are told once it isn't (listagain)
     b32          stopped;    // the user stopped it, and has started no
@@ -1553,6 +1574,10 @@ struct Engine {
     i64         wtendsat; // ticks: when wtends is due
     Slice<WtWait> wtwaits;  // subagents' worktrees not merged yet
     i64         trashat;  // ticks: when the Trash is next purged (trashpurge)
+    Slice<Share> shares;  // sessions shared with phones, here or elsewhere
+    Slice<Share> shareends;  // and those that no longer are, though their
+                          // sidecars, as of then, couldn't go (shareget)
+    b32         sharesread;  // once they were read (sharescan)
     PrefillLine plines[16];  // prompt processing's lines, by endpoint and model
     u64         pserial;
 };
@@ -1881,7 +1906,7 @@ static void sendqueue(Session *s, Arena scratch)
     iz budget = mailmax(s->e->out) / 8;
     iz share  = budget / (n ? n : 1);
     share = share<(iz)QUEUE_SHOW ? share : (iz)QUEUE_SHOW;
-    Buf   b(&scratch, 256 + n*(64 + share));
+    Buf   b(&scratch, 256 + n*(128 + share));
     EvOut w = sbegin(s, &b, EV_QUEUE);
     putkey(&w.json, "items");
     putarray(&w.json);
@@ -1909,6 +1934,9 @@ static void sendqueue(Session *s, Arena scratch)
         if (q.files.len) {
             putintkey(&w.json, "files", q.files.len);
         }
+        if (q.phone.len) {
+            putstrkey(&w.json, "phone", q.phone);
+        }
         putend(&w.json);
     }
     putend(&w.json);
@@ -1932,9 +1960,9 @@ static void setstate(Session *s, i32 state)
     }
 }
 
-// Whether a frontend can answer the session's asks: one that has it
-// open attended, or has one of its ancestors so, for a subagent's.
-static b32 attending(Session *s)
+// Whether a frontend has the session open attended, or one of its
+// ancestors, for a subagent's.
+static b32 opened(Session *s)
 {
     for (i32 n = 0; s && n<=TASK_DEPTH; s = s->parent, n++) {
         if (s->attended) {
@@ -1942,6 +1970,15 @@ static b32 attending(Session *s)
         }
     }
     return 0;
+}
+
+static b32 shared(Session *);  // share.cpp
+
+// Whether anyone can answer the session's asks: a frontend, or a phone
+// that it is shared with, which may come at any time.
+static b32 attending(Session *s)
+{
+    return opened(s) || (s && shared(s));
 }
 
 static b32 planning(Session *s)
@@ -2225,12 +2262,13 @@ static Slice<Str> geturls(Arena *a, Json *list)
 static void lastactput(Session *, Arena, i64);
 
 // Log a user record and append its message: the images in perm. A
-// task's names the URLs in its prompt that the parent saw (webvouch).
-// It says so if a stranger's text still counts after it: its parent's, for
-// a task, or one that came after it was typed (userinput).
+// task's names the URLs in its prompt that the parent saw (webvouch),
+// and one from a phone names that. It says so if a stranger's text still
+// counts after it: its parent's, for a task, or one that came after it
+// was typed (userinput).
 static void adduser(Session *s, Arena scratch, Str text, Str via,
                     Slice<MsgImage> images = {}, Slice<MsgFile> files = {},
-                    Slice<MsgSess> refs = {})
+                    Slice<MsgSess> refs = {}, Str phone = {})
 {
     Slice<Str> urls = via=="task" ? webvouched(s->parent, &scratch, text) : Slice<Str>{};
     iz    reflen = 0;
@@ -2241,8 +2279,11 @@ static void adduser(Session *s, Arena scratch, Str text, Str via,
     EvOut w = sbegin(s, &b, EV_USER);
     putstrkey(&w.json, "text", text);
     putstrkey(&w.json, "via", via);
+    if (phone.len) {
+        putstrkey(&w.json, "phone", phone);
+    }
     SkillCall sc = skillcalled(text);  // a skill the user invoked
-    if (sc.ok) {
+    if (sc.ok && !phone.len) {         // a phone's only looks like it
         putstrkey(&w.json, "skill", sc.name);
         putstrkey(&w.json, "args", sc.args);
     }
@@ -3722,6 +3763,22 @@ static void wtrestore(Engine *, Arena, Str sid);
 static WtJob *wtjobfor(Engine *, Str path);
 static WtSess wtkept(Engine *, WtSess *);
 static void wtagain(Engine *);
+
+// Sessions shared with phones (share.cpp)
+static b32  phoned(Session *);
+static void shareheed(Session *);
+static Str  sharetop(Session *);
+static void shareread(Session *, Arena);
+static void shareforget(Engine *, Str sid);
+static Str  shareend(Engine *, Arena, Str sid);
+static i64  shareuntil(Engine *, Arena, Str sid);
+static i64  sharecount(Engine *, Arena);
+static i64  sharenext(Engine *);
+static void sharetick(Engine *, Arena);
+static Str  phoneof(Json *);
+static b32  phonegate(Engine *, Arena, i64 id, i32 cmd, Json *);
+static void cmdshare(Engine *, Arena, i64 id, Json *);
+
 static void taskcheck(Session *, Arena, Str why, Str err);
 static b32  taskbudget(Session *, Arena);
 static b32  taskwake(Session *);
@@ -3975,7 +4032,7 @@ static void takesteers(Session *s, Arena scratch)
     for (iz i = 0; i < s->steers.len; i++) {
         userinput(s, s->steers[i].at);
         adduser(s, scratch, s->steers[i].text, "steer", s->steers[i].images,
-                s->steers[i].files, s->steers[i].sessions);
+                s->steers[i].files, s->steers[i].sessions, s->steers[i].phone);
         skilljoin(s, scratch, s->steers[i].skill);
     }
     if (s->steers.len) {
@@ -6267,15 +6324,18 @@ static i64 questiondelay(Engine *e)
 
 // Arm a waiting ask's deadline, from now, and keep its delay for the
 // user's touches to start over (askclock). A delay of 0 waits with no
-// deadline ([guard] ask_timeout = 0).
+// deadline ([guard] ask_timeout = 0), and so does every ask of a session
+// shared with phones, until that ends: hours may pass before the user
+// looks at one.
 static void askarm(Session *s, i64 delay)
 {
+    s->ask.delay = delay;
+    delay = shared(s) ? 0 : delay;
     if (delay) {
         arm(s, T_ASK, delay);
     } else {
         disarm(s, T_ASK);
     }
-    s->ask.delay    = delay;
     s->ask.deadline = delay ? os_time(s->e->os) + delay/MS : 0;
 }
 
@@ -6284,7 +6344,7 @@ static void askarm(Session *s, i64 delay)
 static i64 askdue(Session *s, b32 wait, i64 delay)
 {
     i64 now = os_time(s->e->os);
-    return !wait ? now : delay ? now + delay/MS : 0;
+    return !wait ? now : delay && !shared(s) ? now + delay/MS : 0;
 }
 
 // The clock of a waiting ask, from now with restart, as the user works
@@ -6292,11 +6352,12 @@ static i64 askdue(Session *s, b32 wait, i64 delay)
 // The agent's questions have none in plan mode, where the user means to
 // review a plan soon, else question_timeout; other asks keep the delay
 // they were armed with, and one that waits with none keeps none, as
-// does one the user chose to keep waiting (ask.hold). A
-// changed deadline goes to the frontends as an ask.deadline record,
-// unless it moved by under a tenth of the delay (5 s at most), so a
-// stream of touches logs little: the deadline they show is then at most
-// that early.
+// does one the user chose to keep waiting (ask.hold). None has one while
+// the session is shared with phones, and each has its own again, from
+// then on, once that ends. A changed deadline goes to the frontends as
+// an ask.deadline record, unless it moved by under a tenth of the delay
+// (5 s at most), so a stream of touches logs little: the deadline they
+// show is then at most that early.
 static void askclock(Session *s, Arena scratch, b32 restart)
 {
     Ask *k = &s->ask;
@@ -6306,12 +6367,10 @@ static void askclock(Session *s, Arena scratch, b32 restart)
     Engine *e     = s->e;
     i64     delay = k->delay;
     b32     armed = s->timers[T_ASK] != 0;
-    if (k->held) {
+    if (k->held || shared(s)) {
         delay = 0;
     } else if (k->tool == TOOL_ASKUSER) {
         delay = planning(s) ? 0 : questiondelay(e);
-    } else if (!armed || !delay) {
-        return;
     }
     i64 at = k->deadline;
     if (!delay && armed) {
@@ -8043,9 +8102,9 @@ static void plugagentanswered(Session *, Arena, b32 allow, i32 by, Str note, i64
 // which old frontends take as a plain allow. With trust as well, an
 // MCP ask's project server is trusted for good (mcpprojtrust). qa is
 // the answers to an ask of ask_user, checked; an allow without them
-// takes the recommended options.
+// takes the recommended options. phone names the one the user answered on.
 static void resolve(Session *s, Arena scratch, b32 allow, i32 by, Str note,
-                    b32 always = 0, b32 trust = 0, QAnswers *qa = 0)
+                    b32 always = 0, b32 trust = 0, QAnswers *qa = 0, Str phone = {})
 {
     Engine *e = s->e;
     Ask    *k = &s->ask;
@@ -8085,6 +8144,9 @@ static void resolve(Session *s, Arena scratch, b32 allow, i32 by, Str note,
         putstrkey(&w.json, "decision", allow ? Str("allow") : Str("deny"));
         putstrkey(&w.json, "by", bynames[by]);
         putstrkey(&w.json, "note", why);
+        if (phone.len) {
+            putstrkey(&w.json, "phone", phone);
+        }
         if (always) {
             putintkey(&w.json, "always", 1);
         }
@@ -14088,8 +14150,10 @@ static void deskrecord(Session *s, Arena scratch, Record r)
 
 // A desktop call, asked about first if need be: unless a grant covers
 // its class (see "Grants"), or in Bypass mode, any class, even run's.
-// Returns 1 if the call finished, 0 if it goes on (asking, or waiting
-// for the helper).
+// But where a phone may steer the session (phoned), each one is asked
+// about, and only the user's answer counts, once: the desktop has
+// Prospero's own window on it. Returns 1 if the call finished, 0 if it
+// goes on (asking, or waiting for the helper).
 static b32 deskcall(Session *s, Arena scratch, DeskArgs *d)
 {
     Engine *e   = s->e;
@@ -14102,8 +14166,10 @@ static b32 deskcall(Session *s, Arena scratch, DeskArgs *d)
         toolstart(s, scratch);
         toolend(s, scratch, "error", why, 0, 0, {}, 0);
         return 1;
-    } else if (bypassing(s) || !cfgbool(cfgget(e->cfg, "desktop", "", "ask", 0)) ||
-               (deskcovers(cls) && hasgrant(s, g))) {
+    }
+    b32 once = phoned(s);
+    if (bypassing(s) || (!once && (!cfgbool(cfgget(e->cfg, "desktop", "", "ask", 0)) ||
+                                   (deskcovers(cls) && hasgrant(s, g))))) {
         toolstart(s, scratch);
         return deskrun(s, scratch, d);
     }
@@ -14113,7 +14179,7 @@ static b32 deskcall(Session *s, Arena scratch, DeskArgs *d)
     k->req    = clone(&s->perm, concat(&scratch, c->id, "/ask"));
     k->tool   = TOOL_DESKTOP;
     k->opened = os_ticks(e->os);
-    if (deskcovers(cls)) {
+    if (deskcovers(cls) && !once) {
         k->grant  = deskclassnames[cls];  // static
         k->gclass = cls;
     }
@@ -14139,7 +14205,7 @@ static b32 deskcall(Session *s, Arena scratch, DeskArgs *d)
         putstrkey(&w.json, "dflt", "deny");
         ssend(s, &w);
     }
-    if (plugallowed(s).len) {
+    if (!once && plugallowed(s).len) {
         resolve(s, scratch, 1, DENY_PLUGIN, plugallowed(s));  // as askpath
         return 1;
     }
@@ -16874,8 +16940,7 @@ static b32 plancall(Session *s, Arena scratch, i32 tool)
         putstrkey(&w.json, "path", s->planfile);
         putstrkey(&w.json, "detail", what);
         // A plan waits for its answer: 0 is no deadline
-        i64 at = !wait ? os_time(e->os) : delay ? os_time(e->os)+delay/MS : 0;
-        putintkey(&w.json, "deadline", at);
+        putintkey(&w.json, "deadline", askdue(s, wait, delay));
         putstrkey(&w.json, "dflt", "deny");
         ssend(s, &w);
     }
@@ -24484,6 +24549,7 @@ static PlugTarget plugtarget(Engine *e, Arena scratch, Str sid, Str plugin, b32 
         }
         r.fresh   = 1;
         s->closed = 1;  // as it was: no frontend has it open
+        shareheed(s);
     }
     if (s->readonly || reportedkid(s)) {
         if (r.fresh) {
@@ -26446,10 +26512,11 @@ static void released(Engine *e, Arena scratch, Str sid, b32 here)
 }
 
 // Whether none has the session open, or none that could answer it, as a
-// host's last client left it: they show it as they had it listed.
+// host's last client left it: they show it as they had it listed. That
+// phones share it changes nothing for them.
 static b32 listedonly(Session *s)
 {
-    return s->closed || (s->e->stays && !attending(s));
+    return s->closed || s->left || (s->e->stays && !opened(s));
 }
 
 // The same where a turn begins or ends, or a job ends, in such a session.
@@ -26467,7 +26534,7 @@ static void beginturn(Session *s, Arena scratch, Str via)
 {
     s->listedbusy |= listedonly(s);
     listagain(s, scratch);
-    if (s->closed) {
+    if (s->closed || s->left) {
         s->alone |= s->e->stays && (via=="plugin" || via=="message" || via=="task");
     }
     asideend(s, scratch);  // the turn has the slot
@@ -26534,13 +26601,14 @@ static void turnready(Session *s, Arena scratch)
 // that waited in the queue was typed at that record (Queued.at).
 static void startturn(Session *s, Arena scratch, Str text, Str via,
                       Slice<MsgImage> images = {}, Slice<MsgFile> files = {},
-                      Slice<MsgSess> refs = {}, Str skill = {}, i64 at = I64MAX)
+                      Slice<MsgSess> refs = {}, Str skill = {}, i64 at = I64MAX,
+                      Str phone = {})
 {
     s->cancelled = 0;
     if (via != "task") {
         userinput(s, at);
     }
-    adduser(s, scratch, text, via, images, files, refs);
+    adduser(s, scratch, text, via, images, files, refs, phone);
     skilljoin(s, scratch, skill);
     if (!s->title.len) {
         Str title = cleantitle(&scratch, skilltyped(&scratch, text), TITLE_MAX);
@@ -26589,7 +26657,8 @@ static void startqueued(Session *s, Arena scratch)
     s->queued.len--;
     s->queued.cap--;
     setpause(s, scratch, 0);
-    startturn(s, scratch, q.text, "queue", q.images, q.files, q.sessions, q.skill, q.at);
+    startturn(s, scratch, q.text, "queue", q.images, q.files, q.sessions, q.skill, q.at,
+              q.phone);
     sendqueue(s, scratch);
 }
 
@@ -29900,10 +29969,12 @@ static void starttasks(Session *s, Arena scratch)
 
 // A task call's container needs the user's approval: an image not in
 // [container] images, or network access, unless granted or bypassing.
+// So does a subagent on another host where a phone may steer the session
+// (phoned), as this computer's sandbox doesn't hold it there.
 static b32 taskneedsask(Session *s, Arena scratch, Args *args)
 {
     if (!args->image.len) {
-        return 0;
+        return args->host.len && phoned(s);
     } else if (bypassing(s)) {
         // One with the network, which leads to this computer too by its
         // gateway, is more than the session's own commands get where
@@ -29944,7 +30015,7 @@ static Args taskargs(Session *s, Arena *a, Str raw)
 }
 
 // Before the task calls from the current one on start: ask the user
-// about the first whose container needs it and has no answer yet.
+// about the first whose container, or host, needs it and has no answer yet.
 // Returns whether every one is answered, so that they may start.
 static b32 taskasks(Session *s, Arena scratch)
 {
@@ -29967,8 +30038,12 @@ static b32 taskasks(Session *s, Arena scratch)
         *q = {};
         q->req    = clone(&s->perm, concat(&a, c->id, "/ask"));
         q->tool   = TOOL_TASK;
-        q->ctrnet = args.network;
-        q->grant  = args.network ? Str{} : clone(&s->perm, args.image);
+        q->far    = !args.image.len;
+        q->ctrnet = args.network && !q->far;
+        q->grant  = q->far || args.network ? Str{} : clone(&s->perm, args.image);
+        if (args.copy.len && !q->far) {
+            q->gp.path = clone(&s->perm, guardlex(&a, &s->guard, args.copy));
+        }
         q->opened = os_ticks(e->os);
         b32 wait  = attending(s);
         i64 delay = cfgwaitms(e->cfg, "guard", "ask_timeout")*MS;
@@ -29976,11 +30051,20 @@ static b32 taskasks(Session *s, Arena scratch)
             askarm(s, delay);
         }
         {
-            Buf b(&a, 512 + args.image.len + args.copy.len);
-            print(&b, "start a subagent in a new container of ");
-            print(&b, args.image);
-            print(&b, args.network ? Str(", with network access") : Str(", with no network"));
-            if (args.copy.len) {
+            Buf b(&a, 512 + args.host.len + args.image.len + args.copy.len);
+            if (q->far) {
+                print(&b, "start a subagent on ");
+                print(&b, args.host);
+                print(&b, ", which asks first while the session is shared with "
+                          "mobile devices, as this computer's sandbox doesn't hold "
+                          "it there");
+            } else {
+                print(&b, "start a subagent in a new container of ");
+                print(&b, args.image);
+                print(&b, args.network ? Str(", with network access")
+                                       : Str(", with no network"));
+            }
+            if (args.copy.len && !q->far) {
                 print(&b, ", a copy of ");
                 print(&b, args.copy);
                 print(&b, " in it");
@@ -29990,12 +30074,16 @@ static b32 taskasks(Session *s, Arena scratch)
             EvOut w = sbegin(s, &o, EV_ASK);
             putstrkey(&w.json, "req", q->req);
             putstrkey(&w.json, "call", c->id);
-            putstrkey(&w.json, "kind", "container");
+            putstrkey(&w.json, "kind", q->far ? Str("host") : Str("container"));
             putstrkey(&w.json, "tool", "task");
             putstrkey(&w.json, "detail", what);
-            putstrkey(&w.json, "image", args.image);
-            putkey(&w.json, "network");
-            putbool(&w.json, args.network);
+            if (q->far) {
+                putstrkey(&w.json, "host", args.host);
+            } else {
+                putstrkey(&w.json, "image", args.image);
+                putkey(&w.json, "network");
+                putbool(&w.json, args.network);
+            }
             if (q->grant.len) {
                 putstrkey(&w.json, "always", q->grant);
                 putstrkey(&w.json, "scope", "container");
@@ -30013,21 +30101,26 @@ static b32 taskasks(Session *s, Arena scratch)
     return 1;
 }
 
-// The answer about a task call's container (resolve): kept, for
+// The answer about a task call's container, or host (resolve): kept, for
 // starttasks.
 static void taskanswered(Session *s, b32 allow, i32 by, Str note, i64 wait)
 {
     Str call = cuttail(s->ask.req, 4);  // ID/ask
+    Str what = s->ask.far ? Str("a subagent on another host") : Str("a container");
     Buf b(&s->perm, 512 + note.len);
     switch (by) {
     case DENY_POLICY:
-        print(&b, "No subagent was started: a container needs the user's "
-                  "approval, and nobody is there to give it in this run. "
-                  "Use an image the configuration allows, without network, "
-                  "or do the work another way.");
+        print(&b, "No subagent was started: ");
+        print(&b, what);
+        print(&b, " needs the user's approval, and nobody is there to give it in "
+                  "this run. ");
+        print(&b, s->ask.far ? Str("Give no host, or do the work another way.")
+                             : Str("Use an image the configuration allows, without "
+                                   "network, or do the work another way."));
         break;
     case DENY_USER:
-        print(&b, "No subagent was started: the user denied this container.");
+        print(&b, "No subagent was started: the user denied ");
+        print(&b, s->ask.far ? Str("this host.") : Str("this container."));
         if (note.len) {
             print(&b, " The user's note: ");
             print(&b, note);
@@ -30036,8 +30129,9 @@ static void taskanswered(Session *s, b32 allow, i32 by, Str note, i64 wait)
         }
         break;
     case DENY_TIMEOUT:
-        print(&b, "No subagent was started: a container needs the user's "
-                  "approval, and nobody answered within ");
+        print(&b, "No subagent was started: ");
+        print(&b, what);
+        print(&b, " needs the user's approval, and nobody answered within ");
         print(&b, wait);
         print(&b, " seconds.");
         break;
@@ -30455,6 +30549,7 @@ static Session *bgparent(Engine *e, Arena scratch, Str psid)
         return 0;
     } else if (fresh) {
         p->closed = 1;  // as it was: no frontend has it open
+        shareheed(p);
     }
     return p;
 }
@@ -30669,6 +30764,16 @@ static i64 parkafter(Engine *e)
     return scaled(e, PARK_IDLE);
 }
 
+// It is closed from now on: if the time to park it has just come, that
+// comes anew, as a closed one lets go of its lock then (T_PARK).
+static void parkanew(Session *s)
+{
+    if (s->parkme) {
+        s->parkme = 0;
+        arm(s, T_PARK, parkafter(s->e));
+    }
+}
+
 // Whether a subagent of s, or one of its own, is at work, whoever set it
 // to: s, or the user, who may prompt a finished one.
 static b32 kidsatwork(Session *s)
@@ -30737,6 +30842,8 @@ static void park(Engine *e, Session *s)
     k.closed   = s->closed;
     k.alone    = s->alone;
     k.forget   = s->forget;
+    k.left     = s->left;
+    k.top      = s->left ? clone(&e->perm, sharetop(s)) : Str{};
     k.blwhich  = s->blwhich.len ? clone(&e->perm, s->blwhich) : Str{};
     k.blpeer   = s->blpeer;
     k.holds    = shellclone(&e->perm, s->te.shell).holds;
@@ -30782,6 +30889,20 @@ static void forget(Engine *e, Session *s)
     dropsession(e, s);
 }
 
+// The same for a parked one.
+static void parkforget(Engine *e, Arena scratch, iz at)
+{
+    Parked k = e->parked[at];
+    if (k.blwhich.len) {
+        blforgetsid(e, scratch, 0, k.sid, k.blwhich, k.blpeer);
+    }
+    if (k.lock >= 0) {
+        os_unlockfile(e->os, k.lock);
+    }
+    e->parked[at] = e->parked[e->parked.len-1];
+    e->parked.len--;
+}
+
 static iz parkedat(Engine *e, Str sid)
 {
     for (iz i = 0; i < e->parked.len; i++) {
@@ -30823,6 +30944,8 @@ static Session *revive(Engine *e, Arena scratch, Str sid, Str model,
         s->closed   = k.closed;
         s->alone    = k.alone;
         s->forget   = k.forget;
+        s->left     = k.left;
+        shareheed(s);
         s->blwhich  = k.blwhich;
         s->blpeer   = k.blpeer;
         netunpark(k.holds, &s->te.shell);
@@ -31011,6 +31134,7 @@ static Session *claimsession(Engine *e, Arena scratch, Str sid)
         return 0;
     }
     s->closed = closed;
+    shareheed(s);
     Str    path  = join(&scratch, s->dir, "events.jsonl");
     Arena  lines = newarena(e->replay);
     Replay rp    = logreplayat(e->os, &lines, scratch, path, sid, from, off, LOG_MAX);
@@ -31069,6 +31193,7 @@ struct ListEntry {
     b32       parked;
     b32       archived;
     i64       trashed;   // when it went to the Trash (epoch ms), else 0
+    i64       shared;    // when its sharing ends if unused (shareuntil), else 0
     b32       nofolder;  // in a folder of its own
     WtSess    wt;        // a worktree session's worktree
     b32       wtgone;    // and it is not there
@@ -31174,6 +31299,7 @@ static SessScan scansessions(Engine *e, Arena *a)
         en.work     = jsonstr(jsonget(rec.root, "work"));
         en.group    = sidecarget(e, a, d->name, "group", GROUP_MAX);
         en.archived = sidecarget(e, a, d->name, "archived", 16).data != 0;
+        en.shared   = shareuntil(e, *a, d->name);
         en.trashed  = trashedat(e, *a, d->name);
         en.nofolder = jsonint(jsonget(rec.root, "nofolder"), 0) == 1;
         en.wt       = wtfrom(a, jsonget(rec.root, "worktree"));
@@ -31534,6 +31660,7 @@ static void toolmessage(Session *s, Arena scratch, Args *args)
             }
         } else if (fresh) {
             t->closed = 1;  // as it was: no frontend has it open
+            shareheed(t);
         }
     }
     if (err.len) {
@@ -33007,6 +33134,7 @@ static Session *loadsession(Engine *e, Arena scratch, Str sid, Str model,
     ctxheed(s);
     replayjobs(s, scratch);
     sessionready(s, scratch);
+    shareread(s, scratch);
     planheed(s, scratch);  // a notice of the mode lost with its process
     shellheed(s, scratch);  // and of the shell
     netkeep(s, scratch);
@@ -33220,8 +33348,10 @@ static void cmdopen(Engine *e, Arena scratch, i64 id, Json *j)
         mcpaskagain(s);
     }
     sendsnapshot(s, scratch);
-    s->closed = 0;
-    s->forget = 0;  // closed with it just now, and not gone yet
+    s->closed   = 0;
+    s->forget   = 0;  // closed with it just now, and not gone yet
+    s->left     = 0;
+    s->sharesig = 0;  // the frontend hears of it, if it is shared (sharetell)
 
     // With the unsent prompt kept (draft), unless the reply would then
     // be too long for the frontend's mailbox
@@ -34844,6 +34974,9 @@ static void listput(Engine *e, JsonOut *w, Slice<ListEntry> list, iz i, i32 dept
     if (en->group.len) {
         putstrkey(w, "group", en->group);
     }
+    if (en->shared) {
+        putintkey(w, "shared", en->shared);
+    }
     if (en->wt.name.len) {
         putkey(w, "worktree");
         putobject(w);
@@ -34934,13 +35067,13 @@ static void cmdrename(Engine *e, Arena scratch, i64 id, Json *j)
 // archive {sid, on}, group {sid, name} and draft {sid, text, typing}:
 // what is kept beside a session's log (sidecars), set whether it is open
 // here or not, and never waking it if parked. Archived (on, 1 if absent)
-// is for a frontend to set the session aside, its subagents with it. A
-// group is named by one line of text, and null or empty leaves it. A
-// draft is a frontend's unsent prompt, which open returns, and prompt
-// and steer remove; the last to write it wins, as two frontends may
-// each have the session open. Empty text removes it. Typing (1) says
-// the user paused in typing it, which may warm the built-in model for
-// the session's next turn (warmstart).
+// is for a frontend to set the session aside, its subagents with it, and
+// ends its sharing with phones (shareend). A group is named by one line
+// of text, and null or empty leaves it. A draft is a frontend's unsent
+// prompt, which open returns, and prompt and steer remove; the last to
+// write it wins, as two frontends may each have the session open. Empty
+// text removes it. Typing (1) says the user paused in typing it, which
+// may warm the built-in model for the session's next turn (warmstart).
 static void cmdsidecar(Engine *e, Arena scratch, i64 id, i32 cmd, Json *j)
 {
     Str sid = jsonstr(jsonget(j, "sid"));
@@ -34954,6 +35087,7 @@ static void cmdsidecar(Engine *e, Arena scratch, i64 id, i32 cmd, Json *j)
         b32 on = jsonflag(jsonget(j, "on"), 1);
         err = sidecarput(e, scratch, sid, "archived", on ? Str("1") : Str{});
         if (!err.len && on) {
+            shareend(e, scratch, sid);
             e->wtdue = push(&e->perm, e->wtdue, clone(&e->perm, sid));
         } else if (!err.len) {
             wtrestore(e, scratch, sid);
@@ -36238,6 +36372,7 @@ static Str deletetree(Engine *e, Arena *a, SessScan *sc, Slice<iz> tree,
             return concat(a, "cannot move the session's directory away: ", msid);
         }
         *deleted = push(a, *deleted, msid);
+        shareforget(e, msid);
         if (mine.len) {
             *mines = push(a, *mines, mine);
         }
@@ -36325,8 +36460,9 @@ enum : i64 {
 // subagents, once each of them is checked as for delete (treebusy), as
 // it leaves memory here; or back out of it, restored (on false), its
 // worktree made again unless it is archived. Only a root goes, as its
-// subagents belong with it. The reply lists the sessions trashed,
-// children first; one already in the Trash keeps its time there.
+// subagents belong with it, and it is shared with phones no longer
+// (shareend). The reply lists the sessions trashed, children first; one
+// already in the Trash keeps its time there.
 static void cmdtrash(Engine *e, Arena scratch, i64 id, Json *j)
 {
     Str sid = jsonstr(jsonget(j, "sid"));
@@ -36368,6 +36504,7 @@ static void cmdtrash(Engine *e, Arena scratch, i64 id, Json *j)
         reply(e, scratch, id, 0, err, sid);
         return;
     }
+    shareend(e, scratch, sid);
     Slice<Str> trashed = {};
     for (iz n = tree.len-1; n >= 0; n--) {
         Str      msid = sc.list[tree[n]].sid;
@@ -36377,13 +36514,7 @@ static void cmdtrash(Engine *e, Arena scratch, i64 id, Json *j)
             blforget(s, scratch);
             forget(e, s);  // its lock let go
         } else if (park >= 0) {
-            if (e->parked[park].blwhich.len) {
-                blforgetsid(e, scratch, 0, msid, e->parked[park].blwhich,
-                            e->parked[park].blpeer);
-            }
-            os_unlockfile(e->os, e->parked[park].lock);
-            e->parked[park] = e->parked[e->parked.len-1];
-            e->parked.len--;
+            parkforget(e, scratch, park);
         }
         trashed = push(&scratch, trashed, msid);
         termhangupall(e, -1, msid);
@@ -38748,6 +38879,46 @@ static void cmdbackground(Engine *e, Session *s, Arena scratch, i64 id, Json *j)
     reply(e, scratch, id, !why.data, why, s->sid);
 }
 
+// A session that no frontend has open any more: nobody is left to answer
+// asks, nor to need background jobs. With forget, it leaves memory, its
+// lock released, as soon as nothing goes on in it (enginethread): an
+// eval's runs are many, and none is opened again. So does one that
+// another process has, once its subagents here are at rest too, for what
+// comes for it later, a message or a plugin's notice, to find whether
+// that is still so. One that is shared with phones goes on as if open,
+// and closes as that ends (shareend).
+static void closesession(Session *s, Arena scratch, b32 forget)
+{
+    if (s->purpose == REQ_WARM) {
+        asideend(s, scratch);  // nobody types there now
+    }
+    s->attended = 0;
+    s->alone    = 0;
+    s->tailing  = 0;
+    disarm(s, T_TAIL);
+    if (!s->readonly && shared(s)) {
+        s->left = forget ? LEFT_FORGET : LEFT_CLOSE;
+        unattend(s->e, scratch);  // at work, it's listed so from now on
+        return;
+    }
+    s->left   = 0;
+    s->closed = 1;
+    s->forget = s->readonly || forget;
+    parkanew(s);
+    if (!s->readonly) {
+        stopjobs(s, scratch, 0);
+        if (s->forget) {
+            stopkids(s, scratch);
+        }
+        taskquit(s, scratch);
+    }
+    if (s->state==S_ASK && !attending(s)) {
+        resolve(s, scratch, 0, DENY_POLICY, "the user closed the session");
+        nexttool(s, scratch);
+    }
+    unattend(s->e, scratch);  // its subagents' asks
+}
+
 static b32 allidle(Engine *e)
 {
     for (Session *s = e->sessions; s; s = s->next) {
@@ -38804,6 +38975,7 @@ static void command(Engine *e, Arena scratch, Str line)
         case CMD_EFFORT:
         case CMD_GIT:
         case CMD_TERMOPEN:
+        case CMD_SHARE:
             reply(e, scratch, id, 0, "the engine is stopping", sid);
             return;
         case CMD_DIR:
@@ -38813,6 +38985,12 @@ static void command(Engine *e, Arena scratch, Str line)
             fspost(e, scratch, id, {}, "the engine is stopping");
             return;
         }
+    }
+    if (jsonget(j, "phone")->type != JSON_MISSING) {
+        if (!phonegate(e, scratch, id, cmd, j)) {
+            return;
+        }
+        s = findsession(e, sid);  // in memory now, if it was parked
     }
     switch (cmd) {
     case CMD_HELLO: {
@@ -38870,7 +39048,7 @@ static void command(Engine *e, Arena scratch, Str line)
         // What runs: turns (asks and queued requests included) and
         // commands, those being stopped too, over every open session,
         // and subagents on other hosts, counted as turns
-        i64 open = 0, turns = farcount(e), jobs = 0;
+        i64 open = 0, turns = farcount(e), jobs = 0, phones = sharecount(e, scratch);
         for (Session *t = e->sessions; t; t = t->next) {
             open++;
             turns += busy(t);
@@ -38889,6 +39067,7 @@ static void command(Engine *e, Arena scratch, Str line)
         putintkey(&w.json, "jobs", jobs);
         putintkey(&w.json, "terms", termcount(e, -1));
         putintkey(&w.json, "debugs", debugcount(e));
+        putintkey(&w.json, "shared", phones);
         termstatus(e, &w.json);
         emit(e, evend(&w));
     } return;
@@ -38908,6 +39087,9 @@ static void command(Engine *e, Arena scratch, Str line)
         // Commands on a session's directory, open here or not, which
         // need not wake one parked
         cmdsidecar(e, scratch, id, cmd, j);
+        return;
+    case CMD_SHARE:
+        cmdshare(e, scratch, id, j);  // likewise
         return;
     case CMD_DELETE:
         cmddelete(e, scratch, id, j);  // on a session open here or not
@@ -39042,35 +39224,8 @@ static void command(Engine *e, Arena scratch, Str line)
         cmdfile(e, s, scratch, id, j);
         return;
     case CMD_CLOSE:
-        // Nobody is left to answer asks, nor to need background jobs.
-        // With forget, the session leaves memory, its lock released, as
-        // soon as nothing goes on in it (enginethread): an eval's runs
-        // are many, and none is opened again. So does one that another
-        // process has, once its subagents here are at rest too, for what
-        // comes for it later, a message or a plugin's notice, to find
-        // whether that is still so.
         reply(e, scratch, id, 1, {}, sid);
-        if (s->purpose == REQ_WARM) {
-            asideend(s, scratch);  // nobody types there now
-        }
-        s->attended = 0;
-        s->closed   = 1;
-        s->alone    = 0;
-        s->forget   = s->readonly || jsonflag(jsonget(j, "forget"), 0);
-        s->tailing  = 0;
-        disarm(s, T_TAIL);
-        if (!s->readonly) {
-            stopjobs(s, scratch, 0);
-            if (s->forget) {
-                stopkids(s, scratch);
-            }
-            taskquit(s, scratch);
-        }
-        if (s->state==S_ASK && !attending(s)) {
-            resolve(s, scratch, 0, DENY_POLICY, "the user closed the session");
-            nexttool(s, scratch);
-        }
-        unattend(e, scratch);  // its subagents' asks
+        closesession(s, scratch, jsonflag(jsonget(j, "forget"), 0));
         return;
     case CMD_REWIND:
         cmdrewind(e, s, scratch, id, j);
@@ -39170,15 +39325,19 @@ static void command(Engine *e, Arena scratch, Str line)
             return;
         }
         Slice<MsgImage> imgs = at.images;
+        Str phone = phoneof(j);
+        phone = phone.len ? clone(&s->perm, phone) : Str{};
         reply(e, scratch, id, 1, {}, sid);
-        sidecarwrite(e, scratch, s->sid, "draft", {});  // sent, so no draft
+        if (!phone.len) {
+            sidecarwrite(e, scratch, s->sid, "draft", {});  // sent, so no draft
+        }
         if (!busy(s)) {
             setpause(s, scratch, 0);  // the user's prompt: it goes
             startturn(s, scratch, text, cmd==CMD_PROMPT ? Str("prompt") : Str("steer"), imgs,
-                      at.files, at.sessions, uses);
+                      at.files, at.sessions, uses, I64MAX, phone);
         } else if (cmd == CMD_PROMPT) {
             Queued q = {clone(&s->perm, text), ++s->queueid, imgs, at.files, at.sessions,
-                        uses, s->log.seq};
+                        uses, s->log.seq, phone};
             s->queued  = push(&s->perm, s->queued, q);
             s->stopped = 0;  // what a Stop left goes too, ahead of it
             sendqueue(s, scratch);
@@ -39187,7 +39346,7 @@ static void command(Engine *e, Arena scratch, Str line)
             // then is answered: a steer never answers an ask, which the
             // user may not have seen when writing it
             Queued q = {clone(&s->perm, text), ++s->queueid, imgs, at.files, at.sessions,
-                        uses, s->log.seq};
+                        uses, s->log.seq, phone};
             s->steers = push(&s->perm, s->steers, q);
             sendqueue(s, scratch);
             if (s->paused) {
@@ -39279,7 +39438,7 @@ static void command(Engine *e, Arena scratch, Str line)
                 reply(e, scratch, id, 1, {}, sid);
                 Str note = jsonstr(jsonget(j, "note"));
                 resolve(s, scratch, decision!="deny", DENY_USER, note, 0, 0,
-                        decision!="deny" ? &q.qa : 0);
+                        decision!="deny" ? &q.qa : 0, phoneof(j));
                 nexttool(s, scratch);
             }
         } else if (jsonget(j, "answers")->type != JSON_MISSING) {
@@ -39291,7 +39450,7 @@ static void command(Engine *e, Arena scratch, Str line)
             b32 trust = decision == "trust";
             s->planclear = decision == "clear";  // planresolve takes it
             resolve(s, scratch, decision!="deny", DENY_USER, note,
-                    decision=="always" || trust, trust);
+                    decision=="always" || trust, trust, 0, phoneof(j));
             nexttool(s, scratch);
         }
     } return;
@@ -39659,6 +39818,7 @@ static void enginethread(void *arg)
         next = e->wtlaterat && !e->quitting && e->wtlaterat<next ? e->wtlaterat : next;
         next = e->wtends.len && e->wtendsat<next ? (e->wtendsat<now ? now : e->wtendsat) : next;
         next = !e->quitting && e->trashat<next ? e->trashat : next;
+        next = sharenext(e)<next ? sharenext(e) : next;
         next = relaynext(e, now)<next ? relaynext(e, now) : next;
         next = termnext(e, now)<next ? termnext(e, now) : next;
         next = skillfetchnext(e)<next ? skillfetchnext(e) : next;
@@ -39752,6 +39912,7 @@ static void enginethread(void *arg)
             configwaiters(e, newarena(e->scratch));
         }
         debugtick(e, newarena(e->scratch));
+        sharetick(e, newarena(e->scratch));
         for (Session **p = &e->sessions; *p;) {
             Session *s = *p;
             keepwaiting(s, newarena(e->scratch));

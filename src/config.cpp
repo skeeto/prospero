@@ -543,12 +543,14 @@ static CfgKey cfgschema[] = {
     {"guard", "ask_timeout", CFG_SECONDS, "60", {}, {}, "guard",
      "Seconds to wait for an answer when a tool asks to leave the roots, "
      "or asks for anything else, then deny; 0 waits until answered while "
-     "a window has the session open (with none, asks are denied at once)"},
+     "a window has the session open (with none, asks are denied at once); "
+     "no limit while the session is shared with mobile devices"},
     {"guard", "question_timeout", CFG_SECONDS, "300", {}, {}, "guard",
      "Seconds to wait for answers to the agent's questions (ask_user), "
      "counted again whenever the user works on them, then skip them; in "
-     "plan mode they wait with no limit; 0 waits until answered while a "
-     "window has the session open (with none, they are skipped at once)"},
+     "plan mode they wait with no limit; 0 waits until answered while a window "
+     "has the session open (with none, they are skipped at once); no limit "
+     "while the session is shared with mobile devices"},
     {"guard", "temp", CFG_ENUM, "allow", {}, "allow ask", "guard",
      "The system's temporary directory: allow the file tools there without "
      "asking, or ask as for any directory outside the roots"},
@@ -730,8 +732,9 @@ static CfgKey cfgschema[] = {
      "answers in time; false lets the agent act unattended"},
     {"desktop", "ask_timeout", CFG_SECONDS, "60", {}, {}, "desktop",
      "Seconds to wait for an answer to a desktop action, then deny; 0 "
-     "waits until answered while a window has the session open (with "
-     "none, actions are denied at once)"},
+     "waits until answered while a window has the session open (with none, "
+     "actions are denied at once); no limit while the session is shared with "
+     "mobile devices"},
 
     {"web", "search", CFG_ENUM, "none", {}, "none searxng exa keenable anthropic", "web",
      "The service web_search uses: none (no web_search), searxng (an "
@@ -1011,8 +1014,8 @@ static CfgKey cfgschema[] = {
      "commands. Off, Run goes by the last key typed"},
 
     {"host", "idle_exit", CFG_SECONDS, "600", {}, {}, "host",
-     "Seconds a host waits with no client connected and nothing running, "
-     "then exits"},
+     "Seconds a host waits with no client connected, nothing running and "
+     "no session shared with mobile devices, then exits"},
     {"host", "grace", CFG_SECONDS, "10800", {}, {}, "host",
      "Seconds a host keeps the place of a client whose connection broke, "
      "its records kept for when it comes back"},

@@ -1371,7 +1371,8 @@ static void hostreplied(Host *h, Arena scratch, EvRec *r, Str line)
             i64 jobs  = jsonint(jsonget(r->root, "jobs"), 0);
             i64 terms = jsonint(jsonget(r->root, "terms"), 0);  // away clients'
             i64 debugs = jsonint(jsonget(r->root, "debugs"), 0);  // for them too
-            if (turns || jobs || terms || debugs) {
+            i64 shared = jsonint(jsonget(r->root, "shared"), 0);  // with phones
+            if (turns || jobs || terms || debugs || shared) {
                 h->busyat = now;
             }
             hostquiet(h, scratch, now, 1);
@@ -1532,11 +1533,11 @@ static void hostrecord(Host *h, Arena scratch, Str line)
     } else if (r.ev == EV_RELAYDATA) {
         hostserved(h, scratch, &r);
         return;
-    } else if (r.ev==EV_CONFIG || r.ev==EV_WORKTREE || r.ev==EV_RELIST) {
-        // The configuration loaded again, a worktree's news, or sessions
-        // come by no command: for every client, but a client behind
-        // misses it (it asks for the configuration when it next shows
-        // it, and lists sessions)
+    } else if (r.ev==EV_CONFIG || r.ev==EV_WORKTREE || r.ev==EV_RELIST || r.ev==EV_SHARE) {
+        // The configuration loaded again, a worktree's news, sessions
+        // come by no command, or one shared with phones: for every
+        // client, but a client behind misses it (it asks for the
+        // configuration when it next shows it, and lists sessions)
         for (HostClient *c = h->clients; c; c = c->next) {
             if (!c->gone) {
                 hostput(c, line, hostreserve(c));

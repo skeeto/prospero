@@ -981,13 +981,14 @@ static void farmail(Engine *e, Arena scratch, HostLink *l, Record r)
 }
 
 // Open each child attended while its parent is, and not while it is
-// not, so that its asks wait only for a frontend that can answer them.
+// not, so that its asks wait only for a frontend that can answer them:
+// a phone that the parent is shared with doesn't see them.
 static void farattend(Engine *e, Arena scratch)
 {
     for (HostLink *l = e->links; l; l = l->next) {
         for (HostKid *k = l->kids; k; k = k->next) {
             Session *p   = findsession(e, k->psid);
-            b32      att = p && attending(p);
+            b32      att = p && opened(p);
             if (k->sid.len && !k->cancel && att!=k->attended && l->r) {
                 k->attended = att;
                 farcmd(l, scratch, "open", k->sid, k->lastseq, att);
@@ -1048,7 +1049,7 @@ static b32 farstart(Session *s, Arena scratch, iz k, Args *args, TaskRun *t)
     kid->title  = cleantitle(&l->perm, args->desc.len ? args->desc : args->prompt,
                              TITLE_MAX);
     kid->newid  = ++l->nextid;
-    kid->attended = attending(s);
+    kid->attended = opened(s);
     upfresh(s, scratch);
     kid->net    = farallowed(e, l, s);
 

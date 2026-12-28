@@ -1007,6 +1007,7 @@ static u32     os_guilimits(Os *);
 #include "fileref.cpp"  // after guard.cpp and mcp.cpp: normpath, hexval
 #include "help.cpp"   // after config.cpp and mcp.cpp: cfgkinds, hexval
 #include "engine.cpp"
+#include "share.cpp"  // after engine.cpp and sandbox.cpp
 #include "relay.cpp"
 #include "ariel.h"
 #include "termset.cpp"

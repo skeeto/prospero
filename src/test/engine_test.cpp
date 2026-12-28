@@ -470,6 +470,67 @@ static void testgrantreal(Test *t)
     }
 }
 
+// Whether a phone may steer a session (phonesteer), by the shells that
+// its agent may name. On Windows the sandbox can't hold all of them,
+// which it can wherever the scenarios run.
+static void testphonesteer(Test *t)
+{
+    Str   out  = "the session's commands run outside the sandbox";
+    Shell cmd  = {};
+    cmd.name = "cmd";
+    cmd.path = "C:/Windows/System32/cmd.exe";
+    cmd.kind = SHELL_CMD;
+    Shell bash = {};
+    bash.name   = "bash";
+    bash.path   = "C:/Program Files/Git/bin/bash.exe";
+    bash.kind   = SHELL_SH;
+    bash.flavor = FLAVOR_MSYS;
+    Shell wsl  = {};
+    wsl.name = "wsl";
+    wsl.path = "C:/Windows/System32/wsl.exe";
+    wsl.kind = SHELL_WSL;
+
+    Str no = "[shell bash]\nsandbox = no\n";
+    struct { Str what; Str mode; Str ini; Shell own; Shell other; u32 deny; Str want; } cases[] = {
+        {"cmd",             "auto",     {}, cmd,  {},   0, {}},
+        {"Git Bash",        "auto",     {}, bash, {},   0, out},
+        {"cmd or Git Bash", "auto",     {}, cmd,  bash, 0, out},
+        {"cmd or WSL",      "auto",     {}, cmd,  wsl,  0, out},
+        {"no shell tool",   "auto",     {}, bash, {},   1<<TOOL_SHELL, {}},
+        {"cmd, and the user may switch to Git Bash", "auto", no, cmd, bash, 0, {}},
+        {"switched to it",  "auto",     no, bash, cmd,  0, out},
+        {"required",        "required", {}, bash, cmd,  0, {}},
+        {"off",             "off",      {}, cmd,  {},   0, out},
+    };
+    for (iz i = 0; i < countof(cases); i++) {
+        Arena  a = t->perm;
+        CfgEnv v = newcfgenv(&a);
+        Str    ini = concat(&a, "[sandbox]\nmode = ", concat(&a, cases[i].mode, "\n"));
+        ini = concat(&a, ini, cases[i].ini);
+        os_write(v.os, a, "/r/h.ini", ini);
+        Engine *e = alloc<Engine>(&a);
+        e->os              = v.os;
+        e->cfg             = newconfig(v.os, &a, v.scratch, "/r/h.ini", 0);
+        e->ini             = e->cfg->ini;
+        e->te.self         = "C:/prospero.exe";
+        e->sbprobed        = 1;
+        e->sbbwrap         = trim(cfgget(e->cfg, "sandbox", "", "bwrap", 0));
+        e->sbprobe.backend = SANDBOX_BASECONTAINER;
+        Session *s = alloc<Session>(&a);
+        s->e        = e;
+        s->te.shell = cases[i].own;
+        s->te.deny  = cases[i].deny;
+        if (cases[i].other.path.len) {
+            s->te.shells = push(&a, s->te.shells, cases[i].own);
+            s->te.shells = push(&a, s->te.shells, cases[i].other);
+        }
+        expect(t, concat(&a, "phonesteer: ", cases[i].what), phonesteer(s), cases[i].want);
+        s->mode = MODE_BYPASS;
+        expect(t, concat(&a, "phonesteer in Bypass mode: ", cases[i].what), phonesteer(s),
+               "Bypass mode is on");
+    }
+}
+
 // Sessions in a state directory of the test platform, each a session
 // record with the parent given, if any.
 struct MadeSession {
@@ -809,6 +870,152 @@ static void testtrash(Test *t)
         putbyte(&emptied, os_stat(v.os, a, dir).type==STAT_DIR ? '1' : '0');
     }
     expect(t, "trash empty", finish(&emptied), "+ dddd000");
+}
+
+// What the sandbox hides from a session's commands (phonehides), where
+// paths are Windows': one that reaches a device or over the network
+// counts, and is never looked up, which may send credentials to its host.
+// A link counts by where it led as the agent asked, as that is opened.
+static void testphonehides(Test *t)
+{
+    Arena    a = t->perm;
+    CfgEnv   v = newcfgenv(&a);
+    Engine  *e = alloc<Engine>(&a);
+    Session *s = alloc<Session>(&a);
+    e->os    = v.os;
+    s->e     = e;
+    s->guard = newguard(v.os, &a, "C:/work", "C:/Users/me", {}, {}, 1);
+    Str files[] = {"C:/work/a.txt", "C:/out/a.txt", "C:/Users/me/notes.txt",
+                   "C:/Users/me/open.txt", "C:/Users/me/sec/s.txt"};
+    for (iz i = 0; i < countof(files); i++) {
+        os_write(v.os, a, files[i], "x");
+    }
+    struct { Str path; b32 far; } cases[] = {
+        {"C:/Users/me/notes.txt",                 0},
+        {"C:/work/a.txt",                         0},
+        {"//host.example/share/a.txt",            1},
+        {"//?/UNC/host.example/share/a.txt",      1},
+        {"//?/GLOBALROOT/Device/Mup/host/share",  1},
+        {"//./pipe/name",                         1},
+        {"C:/work/COM1",                          1},
+    };
+    for (iz i = 0; i < countof(cases); i++) {
+        i32       had  = v.os->realpaths;
+        GuardPath gp   = guardpath(v.os, &a, &s->guard, cases[i].path, 1);
+        b32       hid  = phonehides(s, a, &gp);
+        b32       look = v.os->realpaths != had;
+        expect(t, concat(&a, "phonehides: ", cases[i].path), hid ? Str("hidden") : Str("not"),
+               cases[i].far ? Str("hidden") : Str("not"));
+        expect(t, concat(&a, "phonehides looks: ", cases[i].path), look ? Str("yes") : Str("no"),
+               cases[i].far ? Str("no") : Str("yes"));
+    }
+
+    guarddeny(v.os, &a, &s->guard, "C:/Users/me/sec");
+    vlink(v.os, "C:/out/link", "C:/out/a.txt");
+    struct { Str to; Str since; b32 hid; } links[] = {
+        {"C:/Users/me/open.txt",    "C:/Users/me/open.txt",   0},
+        {"C:/Users/me/open.txt",    "C:/Users/me/sec/s.txt",  0},
+        {"C:/Users/me/sec/s.txt",   "C:/Users/me/open.txt",   1},
+        {"C:/Users/me",             "C:/out",                 1},
+        {"//host.example/share/a",  "C:/Users/me/open.txt",   1},
+    };
+    for (iz i = 0; i < countof(links); i++) {
+        v.os->links->to = links[i].to;
+        GuardPath gp = guardpath(v.os, &a, &s->guard, "C:/out/link", 1);
+        v.os->links->to = links[i].since;
+        i32 had = v.os->realpaths;
+        b32 hid = phonehides(s, a, &gp);
+        expect(t, concat(&a, "phonehides, a link to ", links[i].to), hid ? Str("hidden") : Str("not"),
+               links[i].hid ? Str("hidden") : Str("not"));
+        expect(t, "phonehides, whatever it leads to since", istr(&a, v.os->realpaths-had), "0");
+        gp.real = {};
+        expect(t, "phonehides, where nothing is known", istr(&a, phonehides(s, a, &gp)), "1");
+    }
+}
+
+// What a phone may send to a session shared with phones (phonerefuse),
+// of every command there is, and until when: a day after one had it open.
+static void testphonerefuse(Test *t)
+{
+    Arena  a = t->perm;
+    CfgEnv v = newcfgenv(&a);
+    os_write(v.os, a, "/r/h.ini", "[sandbox]\nmode = auto\n");
+    v.os->now = 100*SHARE_DAY;
+    Engine *e = alloc<Engine>(&a);
+    e->os              = v.os;
+    e->cfg             = newconfig(v.os, &a, v.scratch, "/r/h.ini", 0);
+    e->ini             = e->cfg->ini;
+    e->statedir        = "/s";
+    e->perm            = carve(&a, 1<<16);
+    e->minute          = 60*SEC;
+    e->te.self         = "/bin/prospero";
+    e->sbprobed        = 1;
+    e->sbbwrap         = trim(cfgget(e->cfg, "sandbox", "", "bwrap", 0));
+    e->sbprobe.backend = SANDBOX_SEATBELT;
+    MadeSession made[] = {{"20260101-000000-aaaa", {}}};
+    makesessions(v.os, &a, {made, countof(made)});
+    Session *s = alloc<Session>(&a);
+    s->e             = e;
+    s->sid           = made[0].sid;
+    s->lock          = os_lockfile(v.os, a, "/s/sessions/20260101-000000-aaaa/lock");
+    s->te.shell.name = "sh";
+    s->te.shell.path = "/bin/sh";
+    s->te.shell.kind = SHELL_SH;
+    e->sessions      = s;
+
+    i64   now = os_time(e->os);
+    i64   day = (i64)SHARE_DAY/MS;
+    Json *any = jsonparse(&a, "{\"sid\":\"20260101-000000-aaaa\",\"phone\":\"S22\"}").root;
+    Str   no  = "this session isn't shared with mobile devices";
+    expect(t, "a phone where nothing is shared", phonerefuse(e, &a, CMD_CANCEL, any), no);
+    shareset(e, s->sid, now);
+    expect(t, "a phone's continue, with nothing to go on from",
+           phonerefuse(e, &a, CMD_CONTINUE, any),
+           "nothing to continue: the last turn was not cut short");
+    s->endcut = 1;
+    Buf b(&a, 1024);
+    for (i32 cmd = CMD_NONE; cmd < CMD_COUNT; cmd++) {
+        if (!phonerefuse(e, &a, cmd, any).len) {
+            print(&b, cmdname(cmd));
+            putbyte(&b, ' ');
+        }
+    }
+    expect(t, "a phone's commands", finish(&b), "prompt steer cancel answer job.kill unqueue "
+           "background call.stop pause continue ");
+
+    struct { Str what; Str json; i32 cmd; Str want; } cases[] = {
+        {"seen",        "\"phone\":\"S22\",\"seen\":1", CMD_SHARE, {}},
+        {"off",         "\"phone\":\"S22\",\"on\":0",   CMD_SHARE, {}},
+        {"on",          "\"phone\":\"S22\",\"on\":1",   CMD_SHARE,
+         "a session is shared at the computer"},
+        {"a file",      "\"phone\":\"S22\",\"files\":[]", CMD_PROMPT,
+         "a mobile device sends text alone"},
+        {"no name",     "\"phone\":\" \"",   CMD_PROMPT,
+         "phone must name the phone, in a line of at most 64 bytes"},
+        {"two lines",   "\"phone\":\"S\\n22\"", CMD_CANCEL,
+         "phone must name the phone, in a line of at most 64 bytes"},
+    };
+    for (iz i = 0; i < countof(cases); i++) {
+        Str line = concat(&a, "{\"sid\":\"20260101-000000-aaaa\",", concat(&a, cases[i].json, "}"));
+        expect(t, concat(&a, "a phone's command: ", cases[i].what),
+               phonerefuse(e, &a, cases[i].cmd, jsonparse(&a, line).root), cases[i].want);
+    }
+
+    struct { Str what; i64 ago; b32 want; } times[] = {
+        {"a minute later",         60*1000, 1},
+        {"just within the day",    day-1,   1},
+        {"a day later",            day,     0},
+        {"a year later",           365*day, 0},
+        {"the clock was set back", -3*day,  1},
+    };
+    for (iz i = 0; i < countof(times); i++) {
+        shareset(e, s->sid, now-times[i].ago);
+        Str why  = phonerefuse(e, &a, CMD_CANCEL, any);
+        i64 used = shareof(e, s->sid)->used;
+        expect(t, concat(&a, "a phone, ", times[i].what), why, times[i].want ? Str{} : no);
+        expect(t, concat(&a, "a phone's use, ", times[i].what), istr(&a, now-used),
+               istr(&a, times[i].want && times[i].ago!=60*1000 ? 0 : times[i].ago));
+    }
 }
 
 // Sessions that a plugin's notice is refused for, before anything of them
@@ -2224,6 +2431,9 @@ static void test_engine(Test *t)
     testcmdstatus(t);
     testcmdwritable(t);
     testgrantreal(t);
+    testphonesteer(t);
+    testphonehides(t);
+    testphonerefuse(t);
     testlist(t);
     testsidecars(t);
     testdelete(t);

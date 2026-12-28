@@ -799,6 +799,14 @@ static Guard newguard(Os *os, Arena *perm, Str cwd, Str home, Slice<Str> extra,
     return g;
 }
 
+// A tool's path argument, absolute and normalized: its links are not
+// followed, so nothing is looked up.
+static Str guardlex(Arena *a, Guard *g, Str path)
+{
+    path = g->win ? msysdrive(a, path) : path;
+    return normpath(a, g->cwd, expandhome(a, path, g->home, g->win), g->win);
+}
+
 struct GuardPath {
     Str path;      // lexical: absolute and normalized, what the tool shows
     Str real;      // symlinks resolved, what it opens (guardreal): null
@@ -899,8 +907,7 @@ static GuardPath guardpath(Os *os, Arena *a, Guard *g, Str path, b32 read)
         r.path = path;
         return r;  // names nothing: never inside
     }
-    path    = g->win ? msysdrive(a, path) : path;
-    r.path  = normpath(a, g->cwd, expandhome(a, path, g->home, g->win), g->win);
+    r.path  = guardlex(a, g, path);
     b32 far = devicepath(r.path, g->win) || netpath(r.path, g->win);
     if (!far || guardhasdeny(g) || guardnamed(g, r.path, read)) {
         r.real = realpathof(os, a, r.path, g->win);

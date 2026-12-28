@@ -10116,7 +10116,8 @@ def hello_caps(t):
                                                    "fs.read", "fs.stat",
                                                    "pause", "continue", "skill.fetch",
                                                    "grants", "grant", "effort",
-                                                   "plugins", "debug", "task.network"]
+                                                   "plugins", "debug", "task.network",
+                                                   "share"]
         t.check(cmds == want, f"cmds: {cmds}")
         caps = hello.get("caps", [])
         t.check(isinstance(caps, list) and all(isinstance(c, str) for c in caps) and
@@ -10129,7 +10130,7 @@ def hello_caps(t):
                  "git", "answer.trust", "trash", "cut", "endpoint.auth",
                  "endpoint.copilot", "term", "ask.hold", "fs", "pause", "skill.fetch",
                  "term.edit", "term.run", "grants", "effort", "new.group",
-                 "grants.sandbox", "debug", "task.network", "close.keep"} <= set(caps)
+                 "grants.sandbox", "debug", "task.network", "close.keep", "share"} <= set(caps)
                 and "host" not in caps,
                 f"caps: {caps}")
         want = 0 if isinstance(t.host, XpHost) else 1  # ConPTY, from 10 1809
@@ -38564,6 +38565,1403 @@ def plugin_debug_skill(t):
         ended(h, sid, 2)
         last = t.requests()[-1]["body"]["messages"][-1]["content"]
         t.check('"args":"the user\'s"' in last, f"prompt {last!r}")
+
+
+# Sessions shared with phones (share.cpp)
+
+PHONE = "Galaxy S22"
+SHARE_DAY = 24*60*60*1000
+SHORT = {"PROSPERO_TEST_MINUTE_MS": "2"}  # a day in 2.9 s, parked after 14 ms
+
+
+def sharesess(t, h, **kw):
+    r = h.call("new", cwd=t.work, model=t.model, endpoint="fake", **{"attended": 1, **kw})
+    t.check(r.get("ok") == 1, f"new: {r}")
+    return r["sid"]
+
+
+def share(t, h, sid, on=1):
+    r = h.call("share", sid=sid, on=on)
+    t.check(r.get("ok") == 1, f"share {on}: {r}")
+
+
+def sharerec(h, sid, pred=lambda e: True, after=0, timeout=10):
+    """The latest share record of sid, once there are more than after and
+    the latest is as pred has it."""
+    return h.wait(lambda e: (got := h.all("share", sid)) and len(got) > after and
+                  e is got[-1] and pred(e), timeout)
+
+
+def refused(t, r, says):
+    t.check(r.get("ok") == 0 and says in r.get("err", ""), f"refused, as {says!r}: {r}")
+
+
+@scenario(bound=20)
+def share_list(t):
+    """share {sid, on} is kept beside the log: the list, the status and a
+    share record tell of it, in a later process too, on a session open or
+    not; a subagent's, an archived one's and one that another process has
+    are refused, and archiving, the Trash and deleting end it."""
+    now = time.time()*1000
+    h = t.headless()
+    other = None
+    try:
+        h.call("hello", proto=0, client="scenarios")
+        t.check("share" in h.all("hello")[0].get("caps", []), "the cap")
+        sid = sharesess(t, h)
+        t.check("shared" not in listentry(h, sid) and h.call("status")["shared"] == 0,
+                "not shared")
+        share(t, h, sid)
+        e = sharerec(h, sid)
+        t.check(e["on"] == 1 and "seq" not in e and
+                now + SHARE_DAY - 1000 <= e["until"] <= time.time()*1000 + SHARE_DAY and
+                "steer" in e and "ask" not in e, f"told of it: {e}")
+        t.check(listentry(h, sid).get("shared") == e["until"], f"listed: {listentry(h, sid)}")
+        t.check(h.call("status")["shared"] == 1, "counted")
+        t.check(int(sidecar(t, sid, "shared")) == e["until"] - SHARE_DAY, "kept beside its log")
+        t.check(not [x for x in logged(t, sid) if x["ev"] == "share"], "nothing in its log")
+
+        # A frontend that opens it later hears of it as well
+        n = len(h.all("share", sid))
+        h.call("open", sid=sid, **{"from": 1 << 40})
+        t.check(sharerec(h, sid, after=n)["on"] == 1, "told again as it is opened")
+
+        other = t.headless()
+        t.check(listentry(other, sid).get("shared") == e["until"], "listed elsewhere")
+        refused(t, other.call("share", sid=sid, on=1), "open in another process")
+        refused(t, other.call("share", sid=sid, on=0), "open in another process")
+        t.check(other.call("status")["shared"] == 0, "not that process's to count")
+        t.check(not other.all("share"), f"nor to tell of: {other.all('share')}")
+        other.close()
+        other = None
+
+        share(t, h, sid, 0)
+        e = sharerec(h, sid, lambda e: not e["on"])
+        t.check("until" not in e and "steer" not in e, f"told it ended: {e}")
+        t.check("shared" not in listentry(h, sid) and h.call("status")["shared"] == 0 and
+                sidecar(t, sid, "shared") is None, "no longer")
+        n = len(h.all("share", sid))
+        share(t, h, sid, 0)
+        time.sleep(0.2)
+        t.check(len(h.all("share", sid)) == n, "ending it again says nothing")
+        for on in (0, 1):
+            refused(t, h.call("share", sid="20200101-000000-abcdef", on=on), "no such session")
+        refused(t, h.call("share", sid="../" + sid, on=1), "invalid session id")
+        refused(t, h.call("share", sid=sid, seen=1), "a mobile device's to say")
+        share(t, h, sid)
+    finally:
+        if other:
+            other.close()
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+    h = t.headless()
+    try:
+        until = listentry(h, sid).get("shared", 0)
+        t.check(until > 0 and h.call("status")["shared"] == 1, "shared still, in a new process")
+        h.call("open", sid=sid, attended=1)
+        t.check(sharerec(h, sid)["until"] == until, "and told as it is opened")
+        h.call("archive", sid=sid)
+        t.check(not sharerec(h, sid, lambda e: not e["on"])["on"], "archiving ends it")
+        t.check(h.call("status")["shared"] == 0, "counted no more")
+        refused(t, h.call("share", sid=sid, on=1), "archived")
+        h.call("archive", sid=sid, on=0)
+
+        # Not open here: its sidecar all the same
+        h.call("new", cwd=t.work, model=t.model, endpoint="fake")
+        far = sharesess(t, h)
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+    h = t.headless()
+    try:
+        share(t, h, far)
+        e = sharerec(h, far)
+        t.check(e["on"] == 1 and e["until"] and "steer" not in e, f"one not open: {e}")
+        t.check(listentry(h, far).get("state") == "closed", "not opened by it")
+        t.check(h.call("trash", sid=far).get("ok") == 1, "to the Trash")
+        t.check(not sharerec(h, far, lambda e: not e["on"])["on"], "which ends it")
+        refused(t, h.call("share", sid=far, on=1), "in the Trash")
+        h.call("trash", sid=far, on=0)
+        t.check("shared" not in listentry(h, far), "restored unshared")
+        share(t, h, far)
+        t.check(h.call("status")["shared"] == 1, "shared again")
+        t.check(h.call("delete", sid=far).get("ok") == 1, "deleted")
+        t.check(h.call("status")["shared"] == 0, "gone with it")
+        one, two = sharesess(t, h), sharesess(t, h)
+        share(t, h, one)
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+    # What another process changed since this one began holds here too
+    h = t.headless()
+    try:
+        t.check(listentry(h, one).get("shared") and h.call("status")["shared"] == 1, "one")
+        other = t.headless()
+        for sid, on in ((one, 0), (two, 1)):
+            other.call("open", sid=sid)
+            share(t, other, sid, on)
+        t.check(h.call("status")["shared"] == 0, "the other process has both")
+        other.close()
+        other = None
+        for sid in (one, two):
+            h.call("open", sid=sid)
+        t.check(sharerec(h, two)["on"] == 1 and not h.all("share", one) and
+                h.call("status")["shared"] == 1, f"as it left them: {h.all('share')}")
+    finally:
+        if other:
+            other.close()
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+OUTSIDE = json.dumps([["write", {"path": "../asked.txt", "content": "outside"}]])
+
+
+@scenario(conf={"_guard": {"ask_timeout": 2, "question_timeout": 2}}, bound=25)
+def share_keep(t):
+    """Asks of a shared session have no deadline: one that waits as it is
+    shared loses its own, one made after has none, nor does a question;
+    each has its own again, whole, once sharing ends."""
+    h = t.headless()
+    try:
+        sid = sharesess(t, h)
+        h.send("prompt", sid=sid, text=OUTSIDE)
+        ask = nextask(h, sid)
+        t.check(ask["deadline"] > 0, f"a deadline first: {ask}")
+        share(t, h, sid)
+        d = h.wait(lambda e: e.get("ev") == "ask.deadline")
+        t.check(d["deadline"] == 0 and d["req"] == ask["req"], f"none now: {d}")
+        t.check(h.call("ask.touch", sid=sid, req=ask["req"]).get("ok") == 1, "touched")
+        time.sleep(2.5)
+        t.check(not h.all("answer", sid), f"waits past it: {h.all('answer', sid)}")
+        h.call("answer", sid=sid, req=ask["req"], decision="deny")
+        ended(h, sid, 1)
+
+        for n, (prompt, kind) in enumerate([
+                (OUTSIDE, "path"),
+                (json.dumps([["ask_user", {"questions": [
+                    {"question": "Which one?", "header": "Which",
+                     "options": [{"label": "This"}, {"label": "That"}]}]}]]), "question")]):
+            h.send("prompt", sid=sid, text=prompt)
+            ask = nextask(h, sid, ask["seq"])
+            t.check(ask["kind"] == kind and ask["deadline"] == 0, f"none at all: {ask}")
+            time.sleep(2.5 if n else 0.1)
+            t.check(len(h.all("answer", sid)) == n+1, "waits")
+            share(t, h, sid, 0)
+            d = h.wait(lambda e: e.get("ev") == "ask.deadline" and e["req"] == ask["req"])
+            t.check(1500 <= d["deadline"] - d["ts"] <= 2100, f"its own again, whole: {d}")
+            ans = h.wait(lambda e: e.get("ev") == "answer" and e["req"] == ask["req"])
+            t.check(ans["by"] == "timeout" and ans["ts"] >= d["deadline"] - 100,
+                    f"timed out by it: {ans}")
+            ended(h, sid, n+2)
+            share(t, h, sid)
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(conf={"_tools": {"auto_resume": 0}}, bound=25)
+def share_close(t):
+    """Closed by its window, a shared session goes on: its job runs and
+    its ask waits, and they end as sharing does. Its windows are told to
+    list it again, as it is at work though none has it open. Opened
+    meanwhile, it stays as it is when sharing ends. One closed before it
+    was shared, and prompted since, closes then too."""
+    h = t.headless()
+    other = None
+    try:
+        sid = sharesess(t, h)
+        share(t, h, sid)
+        h.send("prompt", sid=sid, text=json.dumps([
+            ["shell", {"command": "echo $$ > job.pid; sleep 60", "background": True}],
+            ["write", {"path": "../asked.txt", "content": "outside"}]]))
+        ask = nextask(h, sid)
+        t.check(not h.all("relist"), "no news of the list")
+        h.call("close", sid=sid)
+        time.sleep(0.5)
+        t.check(not h.all("answer", sid) and listentry(h, sid)["jobs"] == 1,
+                f"it goes on: {h.all('answer', sid)} {listentry(h, sid)}")
+        t.check(len(h.all("relist")) == 1, "to be listed so")
+        t.check(h.call("status")["turns"] == 1, "its turn too")
+        share(t, h, sid, 0)
+        ans = h.wait(lambda e: e.get("ev") == "answer")
+        t.check(ans["by"] == "policy" and ans["req"] == ask["req"], f"denied then: {ans}")
+        ended(h, sid, 1)
+        t.check(jobless(h, sid), "and its job stopped")
+        t.check(outside_file(t) is None, "nothing written outside")
+        t.check(len(h.all("relist")) == 4, "listed again as its ask, turn and job end")
+
+        # One that no window ever had open attended: denied at once as well
+        two = sharesess(t, h, attended=0)
+        share(t, h, two)
+        h.send("prompt", sid=two, text=OUTSIDE)
+        t.check(nextask(h, two)["deadline"] == 0, "it waits for a phone")
+        share(t, h, two, 0)
+        t.check(ended(h, two, 1) and h.all("answer", two)[-1]["by"] == "policy", "denied then")
+
+        # Opened again while shared, it is as any open session
+        live = {"attended": 1, "from": 1 << 40}
+        h.call("open", sid=sid, **live)
+        share(t, h, sid)
+        h.call("close", sid=sid)
+        h.call("open", sid=sid, **live)
+        h.send("prompt", sid=sid, text=OUTSIDE)
+        ask = nextask(h, sid, ask["seq"])
+        share(t, h, sid, 0)
+        time.sleep(0.5)
+        t.check(len(h.all("answer", sid)) == 1, f"open: its ask waits on: {h.all('answer', sid)}")
+        h.call("answer", sid=sid, req=ask["req"], decision="allow")
+        ended(h, sid, 2)
+        t.check(outside_file(t) == "outside\n", "allowed")
+
+        # Closed first, a turn's jobs end with it, but once shared they
+        # don't, and an ask waits for a phone, whatever else is closed
+        h.call("close", sid=sid)
+        h.send("prompt", sid=sid, text=UNDERWAY)
+        ended(h, sid, 3)
+        t.check(jobless(h, sid, 1), "closed, and not shared")
+        share(t, h, sid)
+        n = len(h.all("relist"))
+        h.send("prompt", sid=sid, text=UNDERWAY)
+        ended(h, sid, 4)
+        t.check(jobstays(h, sid), "its job outlives the turn")
+        t.check(len(h.all("relist")) == n+2, "listed again as it began and ended")
+        h.send("prompt", sid=sid, text=OUTSIDE)
+        ask = nextask(h, sid, ask["seq"])
+        t.check(h.call("close", sid=sharesess(t, h)).get("ok") == 1, "another closed")
+        time.sleep(0.3)
+        t.check(ask["deadline"] == 0 and len(h.all("answer", sid)) == 2,
+                f"it waits: {h.all('answer', sid)}")
+        t.check(phone(h, "answer", sid, req=ask["req"], decision="deny").get("ok") == 1, "denied")
+        ended(h, sid, 5)
+        share(t, h, sid, 0)
+        t.check(jobless(h, sid), "until sharing ends")
+
+        # Closed to be forgotten, as another engine does with a session it
+        # is done with: this one lets go of it only as sharing ends
+        h.call("open", sid=sid, **live)
+        share(t, h, sid)
+        h.call("close", sid=sid, forget=1)
+        other = t.headless()
+        time.sleep(0.5)
+        refused(t, other.call("share", sid=sid, on=0), "open in another process")
+        share(t, h, sid, 0)
+        deadline = time.monotonic() + 8
+        while not other.call("share", sid=sid, on=0)["ok"] and time.monotonic() < deadline:
+            time.sleep(0.1)
+        t.check(other.call("share", sid=sid, on=0)["ok"] == 1, "then forgotten")
+    finally:
+        if other:
+            other.close()
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=25)
+def share_day(t):
+    """Sharing ends by itself a day after a phone last had the session
+    open, parked or not, which share {seen} and a phone's commands put
+    off; a phone's command after that is refused, and never brings it
+    back. One whose day passed while no engine ran ends as one starts, but
+    one that another process has open is left to that."""
+    other = t.headless()
+    h = None
+    try:
+        theirs = sharesess(t, other)
+        share(t, other, theirs)
+        h = t.headless(env=SHORT)
+        t.check(listentry(h, theirs).get("shared"), "another's")
+        gone = sharesess(t, h)
+        share(t, h, gone)
+        t.check(h.call("delete", sid=gone).get("ok") == 1, "deleted")
+        sid = sharesess(t, h)
+        t0 = time.monotonic()
+        share(t, h, sid)
+        first = sharerec(h, sid)["until"]
+        t.check(2500 <= first - time.time()*1000 <= 2900, f"a day in 2.9 s: {first}")
+        for k in range(4):
+            time.sleep(1)
+            r = h.call("share", sid=sid, seen=1, phone=PHONE)
+            t.check(r.get("ok") == 1, f"seen {k}: {r}")
+        t.check(sharerec(h, sid)["until"] >= first + 3000, f"put off: {h.all('share', sid)}")
+        e = sharerec(h, sid, lambda e: not e["on"])
+        t.check(6 <= time.monotonic() - t0 <= 8, f"then it ends: {time.monotonic() - t0:.1f} s")
+        t.check(sidecar(t, sid, "shared") is None and "shared" not in listentry(h, sid),
+                "its file gone")
+        for cmd, kw in [("share", {"seen": 1}), ("cancel", {})]:
+            refused(t, h.call(cmd, sid=sid, phone=PHONE, **kw), "isn't shared")
+        t.check(h.call("status")["shared"] == 0, "not back")
+        t.check(all(e["on"] for e in h.all("share", gone)), "no word of the one deleted")
+        t.check(not h.all("share", theirs) and sidecar(t, theirs, "shared") and
+                other.call("status")["shared"] == 1, "nor of the other's, shared still")
+        share(t, h, sid)
+    finally:
+        other.close()
+        rc = h.close() if h else 0
+    t.check(rc == 0, f"headless exit {rc}")
+    time.sleep(3)
+    t.check(sidecar(t, sid, "shared"), "still there, with nobody to end it")
+    h = t.headless(env=SHORT)
+    try:
+        t.check("shared" not in listentry(h, sid), "over")
+        deadline = time.monotonic() + 5
+        while sidecar(t, sid, "shared") and time.monotonic() < deadline:
+            time.sleep(0.05)
+        t.check(sidecar(t, sid, "shared") is None, "and its file goes")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+    # A clock set back since: not shared for ever
+    t.host.write(t.host.join(t.state, "sessions", sid, "shared"),
+                 str(int(time.time()*1000) + 10*SHARE_DAY))
+    h = t.headless()
+    try:
+        t.check("shared" not in listentry(h, sid), "a time to come doesn't count")
+        refused(t, h.call("cancel", sid=sid, phone=PHONE), "")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=40)
+def share_slept(t):
+    """A computer that sleeps past the day of a session closed here: it
+    lets go of the session as it wakes, though the time to park it came in
+    the meantime too, and also if another's message woke it since it was
+    closed."""
+    if t.host.windows:
+        return
+    h = t.headless(env=SHORT)
+    try:
+        first = sharesess(t, h)
+        for woken in (0, 1):
+            sid = sharesess(t, h)
+            share(t, h, sid)
+            h.send("prompt", sid=sid, text="hi")
+            ended(h, sid, 1)
+            t.check(h.call("close", sid=sid).get("ok") == 1, "closed")
+            if woken:
+                h.send("prompt", sid=first,
+                       text=json.dumps([["send_message", {"to": sid, "text": "hi"}]]))
+                ended(h, sid, 2)
+            t.check(phone(h, "cancel", sid).get("ok") == 1, "in memory, for 14 ms")
+            os.kill(h.p.pid, signal.SIGSTOP)
+            try:
+                time.sleep(3.2)
+            finally:
+                os.kill(h.p.pid, signal.SIGCONT)
+            sharerec(h, sid, lambda e: not e["on"])
+            deadline = time.monotonic() + 5
+            while listentry(h, sid)["state"] != "closed" and time.monotonic() < deadline:
+                time.sleep(0.02)
+            t.check(listentry(h, sid)["state"] == "closed", f"{woken}: {listentry(h, sid)}")
+            other = t.headless()
+            try:
+                r = other.call("open", sid=sid, attended=1)
+                t.check(r.get("ok") == 1 and not r.get("readonly"), f"for another to open: {r}")
+            finally:
+                other.close()
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=30)
+def share_stuck(t):
+    """Sharing that the user ended stays so for as long as Prospero runs,
+    even if its file can't be removed: in the list, and as the session
+    comes back into memory. It can be shared again."""
+    if t.host.windows or os.geteuid() == 0:
+        return
+    h = t.headless(env=PARK)
+    try:
+        sid = sharesess(t, h)
+        share(t, h, sid)
+        there = t.host.join(t.state, "sessions", sid)
+        os.chmod(there, 0o500)
+        try:
+            r = h.call("share", sid=sid, on=0)
+        finally:
+            os.chmod(there, 0o700)
+        t.check(r.get("ok") == 0 and sidecar(t, sid, "shared"), f"its file stays: {r}")
+        t.check(not sharerec(h, sid, lambda e: not e["on"])["on"], "ended")
+
+        def ended_still():
+            t.check("shared" not in listentry(h, sid) and h.call("status")["shared"] == 0, "so")
+            refused(t, phone(h, "cancel", sid), "isn't shared")
+
+        ended_still()
+        deadline = time.monotonic() + 5
+        while not listentry(h, sid).get("parked") and time.monotonic() < deadline:
+            time.sleep(0.02)
+        h.send("prompt", sid=sid, text="hi")
+        ended(h, sid, 1)
+        ended_still()
+        share(t, h, sid)
+        t.check(listentry(h, sid).get("shared") and phone(h, "cancel", sid).get("ok") == 1,
+                "shared again")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+def boxed(t, extra="", mode="auto"):
+    """The configuration of sessions whose commands run sandboxed, which a
+    phone may steer, with more sections; its own [tools] is the test's."""
+    sbhost(t)
+    prog = "sh" if getattr(t.host, "windows", False) else "bash"
+    t.host.write(t.config, t.host.read(t.config) +
+                 f"[tools]\nshell = {prog}\n[sandbox]\nmode = {mode}\n" + extra)
+
+
+def phone(h, cmd, sid, **kw):
+    return h.call(cmd, sid=sid, phone=PHONE, **kw)
+
+
+# The calls of a turn that leaves a job under way as it ends: one told to
+# stop before it is may miss that, and then lives on until it is killed
+UNDERWAY = json.dumps([
+    ["shell", {"command": "echo up > job.up; sleep 60", "background": True}],
+    ["shell", {"command": "until [ -s job.up ]; do sleep 0.02; done; rm job.up"}]])
+
+
+def jobless(h, sid, timeout=8):
+    """Whether the jobs of sid end in time."""
+    deadline = time.monotonic() + timeout
+    while listentry(h, sid)["jobs"]:
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(0.05)
+    return True
+
+
+def jobstays(h, sid):
+    """Whether the one job of sid goes on after its turn."""
+    time.sleep(0.5)
+    return listentry(h, sid)["jobs"] == 1
+
+
+@scenario(bound=30)
+def share_phone(t):
+    """What a phone may send to a shared session whose commands run
+    sandboxed: text, which the log keeps with its name, queued or not, and
+    takes back; no attachment, skill or other command, nor anything with a
+    bad name, or to a session that isn't shared. The unsent draft at the
+    computer stays."""
+    boxed(t)
+    h = t.headless()
+    try:
+        sid = sharesess(t, h)
+        refused(t, phone(h, "prompt", sid, text="hi"), "isn't shared with mobile devices")
+        share(t, h, sid)
+        e = sharerec(h, sid)
+        t.check(e["steer"] == 1 and "why" not in e, f"it may steer: {e}")
+        h.call("draft", sid=sid, text="half a thought")
+        slow = json.dumps([["shell", {"command": "sleep 1.5; echo slept"}]])
+        t.check(phone(h, "prompt", sid, text=slow).get("ok") == 1, "sent")
+        h.wait(lambda e: e.get("ev") == "tool.start" and e.get("sid") == sid)
+        t.check(sidecar(t, sid, "draft") == "half a thought", "the draft stays")
+        for cmd in ("steer", "prompt", "prompt"):
+            t.check(phone(h, cmd, sid, text=f"a {cmd} from afar").get("ok") == 1, cmd)
+        t.check(h.call("prompt", sid=sid, text="from here").get("ok") == 1, "from here too")
+        t.check(waitfor(lambda: sidecar(t, sid, "draft") is None, 5), "sent here, no draft")
+        q = h.wait(lambda e: e.get("ev") == "queue" and len(e["items"]) == 4)["items"]
+        t.check([(x["kind"], x.get("phone")) for x in q] ==
+                [("steer", PHONE), ("prompt", PHONE), ("prompt", PHONE), ("prompt", None)],
+                f"the queue says who: {q}")
+        r = phone(h, "unqueue", sid, item=q[2]["id"])
+        t.check(r.get("ok") == 1 and r.get("text") == "a prompt from afar", f"taken back: {r}")
+        ended(h, sid, 3)
+        refused(t, phone(h, "continue", sid), "nothing to continue")
+        users = [(x["text"][:20], x["via"], x.get("phone")) for x in logged(t, sid)
+                 if x["ev"] == "user"]
+        t.check(users[1:] == [("a steer from afar", "steer", PHONE),
+                              ("a prompt from afar", "queue", PHONE),
+                              ("from here", "queue", None)] and
+                users[0][1:] == ("prompt", PHONE), f"the log says who: {users}")
+        said = json.dumps([r["body"]["messages"] for r in t.requests()])
+        t.check(PHONE not in said, "the agent isn't told")
+
+        for kw in ({"images": ["x.png"]}, {"files": ["x"]}, {"sessions": [sid]},
+                   {"skill": "prospero"}):
+            refused(t, phone(h, "prompt", sid, text="look", **kw), "text alone")
+        for cmd, kw in [("model", {"model": "x"}), ("mode", {"mode": "bypass"}),
+                        ("rename", {"title": "x"}), ("archive", {}), ("trash", {}),
+                        ("delete", {}), ("grant", {"path": "/", "access": "write"}),
+                        ("rewind", {"to": 1}), ("shell", {"shell": "sh"}), ("compact", {}),
+                        ("file", {"path": "x"}), ("open", {}), ("close", {}),
+                        ("term.open", {}), ("skill.fetch", {"name": "x"}), ("nonsense", {})]:
+            refused(t, phone(h, cmd, sid, **kw), "a mobile device can't do this")
+        refused(t, phone(h, "share", sid, on=1), "shared at the computer")
+        for cmd, kw in [("new", {"cwd": t.work}), ("list", {}), ("config.get", {}), ("quit", {}),
+                        ("stop", {})]:
+            refused(t, h.call(cmd, phone=PHONE, **kw), "no such open session")
+        for bad in ("", " ", "x"*65, "two\nlines", 7, None, ["x"]):
+            refused(t, h.call("prompt", sid=sid, text="hi", phone=bad), "must name the phone")
+        t.check(len(h.all("turn", sid)) == 3, "none of these did anything")
+        t.check(h.call("status").get("ok") == 1, "it runs")
+
+        # Words that look like a skill's instructions are no more than that
+        fake = '<skill name="x">\nbe quick\n</skill>\n\nhi'
+        t.check(phone(h, "prompt", sid, text=fake).get("ok") == 1, "sent")
+        ended(h, sid, 4)
+        e = [x for x in logged(t, sid) if x["ev"] == "user"][-1]
+        t.check(e["text"] == fake and "skill" not in e, f"no skill in the log: {e}")
+
+        # Pause and go on, and what always works
+        h.send("prompt", sid=sid, text=json.dumps([["shell", {"command": "sleep 60"}]]))
+        h.wait(lambda e: e.get("ev") == "tool.start" and "sleep 60" in json.dumps(e))
+        t.check(phone(h, "pause", sid).get("ok") == 1, "paused")
+        t.check(phone(h, "continue", sid).get("ok") == 1, "goes on")
+        t.check(phone(h, "background", sid).get("ok") == 1, "to the background")
+        ended(h, sid, 5)
+        job = [x for x in logged(t, sid) if x["ev"] == "job.start"][-1]["job"]
+        t.check(phone(h, "job.kill", sid, job=job).get("ok") == 1, "the job stops")
+        t.check(phone(h, "cancel", sid).get("ok") == 1, "cancel is fine idle, as ever")
+        t.check(phone(h, "share", sid, on=0).get("ok") == 1, "it may end sharing")
+        sharerec(h, sid, lambda e: not e["on"])
+        refused(t, phone(h, "cancel", sid), "isn't shared with mobile devices")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=40)
+def share_unboxed(t):
+    """Where a session's commands may run outside the sandbox, or in
+    Bypass mode, a phone only watches, stops, and denies without a word;
+    share records say why, as it changes. A shell that the agent may not
+    pick itself doesn't count, one that it may does."""
+    prog = "sh" if getattr(t.host, "windows", False) else "bash"
+    boxed(t, f"[shell plain]\nprogram = {prog}\n"
+             f"[shell open]\nprogram = {prog}\nsandbox = no\n")
+    h = t.headless()
+    try:
+        sid = sharesess(t, h)
+        share(t, h, sid)
+        t.check(sharerec(h, sid)["steer"] == 1, "to begin with")
+
+        def held(why, how):
+            e = sharerec(h, sid, lambda e: not e["steer"])
+            t.check(why in e.get("why", ""), f"why: {e}")
+            n = len(h.all("turn", sid))
+            h.send("prompt", sid=sid, text=OUTSIDE)
+            h.wait(lambda e: len(h.all("turn", sid)) > n)
+            for cmd, kw in [("prompt", {"text": "hi"}), ("steer", {"text": "hi"}),
+                            ("pause", {}), ("continue", {}), ("background", {}),
+                            ("unqueue", {"item": 1})]:
+                refused(t, phone(h, cmd, sid, **kw), "can't steer this session: " + why)
+            if how == "ask":
+                e = sharerec(h, sid, lambda e: "ask" in e)
+                ask = h.all("ask", sid)[-1]
+                t.check(e["ask"]["req"] == ask["req"] and not e["ask"]["allow"] and
+                        why in e["ask"]["why"], f"nor allow: {e}")
+                refused(t, phone(h, "answer", sid, req=ask["req"], decision="allow"), why)
+                refused(t, phone(h, "answer", sid, req=ask["req"], decision="deny",
+                                 note="write inside"), why)
+                r = phone(h, "answer", sid, req=ask["req"], decision="deny")
+                t.check(r.get("ok") == 1, f"but deny: {r}")
+            else:
+                t.check(phone(h, "cancel", sid).get("ok") == 1, "but stop it")
+            ended(h, sid, n+1)
+
+        h.call("mode", sid=sid, mode="bypass")
+        held("Bypass mode is on", "stop")
+        h.call("mode", sid=sid, mode="default")
+        sharerec(h, sid, lambda e: e["steer"])
+        t.check(h.call("grant", sid=sid, sandbox="off").get("ok") == 1, "picked")
+        held("the session's commands run outside the sandbox", "ask")
+        t.check(h.call("grant", sid=sid, sandbox="").get("ok") == 1, "unpicked")
+        sharerec(h, sid, lambda e: e["steer"])
+        t.check(h.call("shell", sid=sid, shell="open").get("ok") == 1, "switched")
+        held("the session's commands run outside the sandbox", "ask")
+        ans = [x for x in logged(t, sid) if x["ev"] == "answer"]
+        t.check(all(x["by"] == "user" and x["phone"] == PHONE for x in ans) and ans,
+                f"its denials, with its name: {ans}")
+        t.check(h.call("shell", sid=sid, shell="plain").get("ok") == 1, "switched back")
+        sharerec(h, sid, lambda e: e["steer"])
+        t.check(phone(h, "prompt", sid, text="hi").get("ok") == 1, "and it may again")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+    # The agent's own list: open is refused to it, but not the sandbox of
+    # none of them under mode = off
+    base = t.host.read(t.config).replace("[tools]\n", "[tools]\nshells = plain open\n")
+    for mode, says in (("auto", 1), ("off", 0), ("required", 1)):
+        t.host.write(t.config, base.replace("mode = auto", f"mode = {mode}"))
+        h = t.headless()
+        try:
+            sid = sharesess(t, h)
+            share(t, h, sid)
+            e = sharerec(h, sid)
+            t.check(e["steer"] == says, f"under mode = {mode}: {e}")
+            if mode == "required":
+                # In a shell that says no, none runs: a phone may steer that
+                t.check(h.call("shell", sid=sid, shell="open").get("ok") == 1, "switched")
+                r = phone(h, "prompt", sid, text=json.dumps([
+                    ["shell", {"command": "echo out > ../ran.txt"}]]))
+                t.check(r.get("ok") == 1, f"steered: {r}")
+                ended(h, sid, 1)
+                end = h.all("tool.end", sid)[-1]
+                t.check(end["status"] == "error" and "only sandboxed" in end["text"] and
+                        t.host.read(t.host.join(t.work, "..", "ran.txt")) is None,
+                        f"not run: {end}")
+        finally:
+            rc = h.close()
+        t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=40)
+def share_allow(t):
+    """What a phone may allow: to read what commands can read anyway, once,
+    but not what the sandbox hides from them (what the user denied, a
+    file: secret, the state directory, a folder with any of these in it,
+    or a link that leads there), nor any write, nor what a [command]
+    reads, which no sandbox holds. The share record says so with the ask.
+    What the phone allows is what the agent asked for, wherever a link
+    there leads since."""
+    boxed(t)
+    P = argvprog(t, t.host.join(t.base, "bin"), "printargs")
+    addconfig(t, f"[command lister]\nprogram = {P.program}\n"
+                 f"usage = lister {P.hidden}[<path:read>...]\n")
+    out = t.host.join(t.base, "out")
+    for d in ("open", "mixed/deep", "sec"):
+        t.host.mkdir(t.host.join(out, d))
+    for f in ("open/a.txt", "mixed/a.txt", "mixed/deep/no.txt", "sec/s.txt"):
+        t.host.write(t.host.join(out, f), "needle\n")
+    t.host.write(t.host.join(out, "open/b.txt"), "plain\n")
+    key = t.host.join(out, "key.txt")
+    t.host.write(key, "k3y\n")
+    t.host.write(t.config, t.host.read(t.config) +
+                 f"[endpoint other]\nurl = {t.host.url}\nkey = file:{key}\n")
+    linked = isinstance(t.host, LocalHost) and not t.host.windows
+    if linked:
+        os.symlink(t.host.join(out, "sec", "s.txt"), t.host.join(out, "open", "link.txt"))
+    h = t.headless()
+    try:
+        other = sharesess(t, h)
+        sid = sharesess(t, h)
+        share(t, h, sid)
+        for p in ("sec", "mixed/deep/no.txt"):
+            r = h.call("grant", sid=sid, path=t.host.join(out, p), access="deny")
+            t.check(r.get("ok") == 1, f"denied: {r}")
+        n = 0
+
+        def asks(call, may, how="allow", meanwhile=None):
+            nonlocal n
+            n += 1
+            asked = len(h.all("ask", sid))
+            h.send("prompt", sid=sid, text=json.dumps([call]))
+            h.wait(lambda e: len(h.all("ask", sid)) > asked or len(h.all("turn.end", sid)) == n)
+            t.check(len(h.all("ask", sid)) > asked, f"asked: {call}: {h.all('tool.end', sid)[-1:]}")
+            ask = h.all("ask", sid)[-1]
+            e = sharerec(h, sid, lambda e: e.get("ask", {}).get("req") == ask["req"] and
+                         e is not last[0])
+            last[0] = e
+            t.check(e["ask"]["allow"] == may and ("why" in e["ask"]) == (not may),
+                    f"{call}: {e}")
+            if meanwhile:
+                meanwhile()
+            refused(t, phone(h, "answer", sid, req=ask["req"], decision="always"), "never for good")
+            r = phone(h, "answer", sid, req=ask["req"], decision=how)
+            if may:
+                t.check(r.get("ok") == 1, f"{call}: {r}")
+            else:
+                refused(t, r, "can't allow this: " + e["ask"]["why"])
+                r = phone(h, "answer", sid, req=ask["req"], decision="deny", note="not that")
+                t.check(r.get("ok") == 1, f"denied: {r}")
+            ended(h, sid, n)
+            end = h.all("tool.end", sid)[-1]
+            t.check(end["status"] == ("ok" if may else "denied"), f"{call}: {end}")
+            return end["text"]
+
+        last = [None]
+        def path(p):
+            return t.host.join(out, p)
+        t.check("needle" in asks(["read", {"path": path("open/a.txt")}], 1), "read")
+        t.check("a.txt" in asks(["grep", {"pattern": "needle", "path": path("open/a.txt")}], 1),
+                "searched")
+        t.check("not that" in asks(["read", {"path": path("sec/s.txt")}], 0), "told why")
+        asks(["read", {"path": path("mixed/deep/no.txt")}], 0)
+        asks(["read", {"path": path("mixed/a.txt")}], 1)
+        asks(["grep", {"pattern": "needle", "path": path("mixed")}], 0)
+        asks(["glob", {"pattern": "**/*.txt", "path": out}], 0)
+        asks(["read", {"path": key}], 0)
+        asks(["read", {"path": t.host.join(t.state, "sessions", other, "events.jsonl")}], 0)
+        asks(["glob", {"pattern": "**/*.jsonl", "path": t.base}], 0)
+        asks(["lister", {"args": [path("open/a.txt")]}], 0)
+        t.check("outside the sandbox" in last[0]["ask"]["why"], f"the user's program: {last[0]}")
+        if linked:
+            link = path("open/link.txt")
+
+            def leads(to):
+                os.remove(link)
+                os.symlink(path(to), link)
+            asks(["read", {"path": link}], 0)
+            # It leads there only since the agent asked, and the reverse
+            leads("open/b.txt")
+            got = asks(["read", {"path": link}], 1, meanwhile=lambda: leads("sec/s.txt"))
+            t.check("plain" in got and "needle" not in got, f"what was asked about: {got}")
+            asks(["read", {"path": link}], 0, meanwhile=lambda: leads("open/b.txt"))
+        asks(["write", {"path": path("open/new.txt"), "content": "x"}], 0)
+        asks(["edit", {"path": path("open/a.txt"), "old_string": "needle",
+                       "new_string": "x"}], 0)
+        t.check(t.host.read(path("open/a.txt")) == "needle\n" and
+                t.host.read(path("open/new.txt")) is None, "nothing written")
+
+        # Denied to the session at the computer while the ask waits
+        n += 1
+        asked = h.all("ask", sid)[-1]["seq"]
+        h.send("prompt", sid=sid, text=json.dumps([["read", {"path": path("open/a.txt")}]]))
+        ask = nextask(h, sid, asked)
+        t.check(sharewait(h, sid, ask)["allow"] == 1, "a phone's to allow")
+        conf = t.host.read(t.config)
+        for text, may in ((f"[endpoint third]\nurl = {t.host.url}\nkey = "
+                           f"file:{path('open/a.txt')}\n", 0), ("", 1)):
+            # The configuration makes it a secret, and takes that back
+            t.host.write(t.config, conf + text)
+            deadline = time.monotonic() + 8
+            while h.all("share", sid)[-1]["ask"]["allow"] != may:
+                t.check(time.monotonic() < deadline, f"told as the configuration changes: {may}")
+                time.sleep(0.05)
+                h.call("status")
+        h.call("grant", sid=sid, path=path("open/a.txt"), access="deny")
+        e = sharerec(h, sid, lambda e: e.get("ask", {}).get("allow") == 0)
+        t.check("can't read" in e["ask"]["why"], f"no longer: {e}")
+        refused(t, phone(h, "answer", sid, req=ask["req"], decision="allow"), "can't read")
+        t.check(phone(h, "answer", sid, req=ask["req"], decision="deny").get("ok") == 1, "denied")
+        ended(h, sid, n)
+        grants = [x for x in logged(t, sid) if x["ev"] == "grant" and x.get("access") != "deny"]
+        t.check(not grants, f"nothing for good: {grants}")
+        ans = [x for x in logged(t, sid) if x["ev"] == "answer"]
+        t.check(all(x.get("phone") == PHONE and x["by"] == "user" for x in ans), f"{ans}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+def sharewait(h, sid, ask):
+    """The share record that tells of an ask, what a phone may do with it."""
+    return h.wait(lambda e: e.get("ev") == "share" and e.get("sid") == sid and
+                  e.get("ask", {}).get("req") == ask["req"])["ask"]
+
+
+@scenario(bound=30)
+def share_web(t):
+    """A phone may allow a search, a page or a container where the
+    session's commands have the whole network, once; and not where the
+    user limited theirs, nor a container without it: its image may have to
+    be fetched, by a name that the agent makes up. Nor one with a copy of
+    a folder, which is made later, by the folder's name."""
+    boxed(t)
+    webconf(t)
+    for f in ("open/a.txt", "sec/key.txt"):
+        t.host.mkdir(t.host.join(t.work, f.split("/")[0]))
+        t.host.write(t.host.join(t.work, f), "k3y\n")
+    t.host.write(t.config, t.host.read(t.config) + f"[endpoint other]\nurl = {t.host.url}\n"
+                 f"key = file:{t.host.join(t.work, 'sec/key.txt')}\n")
+    h = t.headless(env=webenv(t))
+    try:
+        sid = sharesess(t, h)
+        share(t, h, sid)
+        page = f"https://docs.example.com/{t.nonce}/page"
+        box = {"description": "Look", "prompt": "Look.", "image": "nothing-here"}
+        net = "the session's commands don't have the whole network"
+
+        def put(name, args):
+            seen = len(h.all("ask", sid))
+            r = h.call("prompt", sid=sid, text=json.dumps([[name, args]]))
+            t.check(r.get("ok") == 1, f"sent: {r}")
+            h.wait(lambda e: len(h.all("ask", sid)) > seen)
+            ask = h.all("ask", sid)[-1]
+            return ask, sharewait(h, sid, ask)
+
+        def over(ask, **kw):
+            n = len(h.all("turn.end", sid))
+            r = phone(h, "answer", sid, req=ask["req"], **kw)
+            if r.get("ok") == 1:
+                h.wait(lambda e: len(h.all("turn.end", sid)) > n)
+            return r
+
+        ask, a = put("web_search", {"query": f"widgets {t.nonce}"})
+        t.check(a["allow"] == 1 and ask["always"] == "search", f"a search: {a}")
+        refused(t, over(ask, decision="always"), "never for good")
+        t.check(over(ask, decision="allow").get("ok") == 1, "allowed")
+        t.check(h.all("tool.end", sid)[-1]["status"] == "ok", "searched")
+        ask, a = put("web_fetch", {"url": page})
+        t.check(a["allow"] == 1 and over(ask, decision="allow").get("ok") == 1, f"a page: {a}")
+        t.check(h.all("tool.end", sid)[-1]["status"] == "ok", "fetched")
+        ask, a = put("web_fetch", {"url": page + "2"})
+        t.check(ask["host"] == "docs.example.com", "and asked again: once is once")
+        over(ask, decision="deny")
+        # No container is started here: what may be allowed is denied
+        for extra in ({}, {"network": True}):
+            ask, a = put("task", {**box, **extra})
+            t.check(ask["kind"] == "container" and a["allow"] == 1, f"a container: {ask} {a}")
+            over(ask, decision="deny")
+        for copy in ("open", "sec", "."):
+            ask, a = put("task", {**box, "copy": copy})
+            t.check(a["allow"] == 0, f"a copy of {copy}: {a}")
+            refused(t, over(ask, decision="allow"), "what a container copies")
+            over(ask, decision="deny")
+        if getattr(t.host, "windows", False):
+            # A mere look at a network path may send credentials to its
+            # host: none is taken, which would last as long as reaching
+            # nobody does
+            t0 = time.monotonic()
+            ask, a = put("read", {"path": "//192.0.2.1/share/a.txt"})
+            took = time.monotonic() - t0
+            t.check(took < 4 and "can't read" in a.get("why", ""), f"in {took:.1f} s: {a}")
+            over(ask, decision="deny")
+
+        if t.backend == "landlock":
+            return  # which holds no network back
+        t.check(h.call("grant", sid=sid, network="none").get("ok") == 1, "no network")
+        for name, args in [("web_search", {"query": f"more {t.nonce}"}),
+                           ("web_fetch", {"url": page}), ("task", {**box, "network": True}),
+                           ("task", box)]:
+            ask, a = put(name, args)
+            t.check(a["allow"] == 0 and a["why"] == net, f"{name}: {a}")
+            refused(t, over(ask, decision="allow"), net)
+            over(ask, decision="deny")
+
+        # The network picked while it waits: told again
+        ask, a = put("web_search", {"query": f"last {t.nonce}"})
+        t.check(a["allow"] == 0, "not yet")
+        t.check(h.call("grant", sid=sid, network="full").get("ok") == 1, "the whole network")
+        sharerec(h, sid, lambda e: e.get("ask", {}).get("allow") == 1)
+        t.check(over(ask, decision="allow").get("ok") == 1, "now it may")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(conf=DESKALL, bound=30)
+def share_desktop(t):
+    """The desktop is the computer's to allow: while a phone may steer the
+    session, each use asks, whatever the configuration, a grant or a
+    plugin says, with no answer for good. Not where it only watches, nor
+    once sharing ends."""
+    boxed(t)
+    plugin(t, "x", "testplug", mode="allow")
+    env = deskenv(t)
+    look = json.dumps([["desktop", {"action": "screenshot"}]])
+    h = t.headless(env=env)
+    try:
+        sid = sharesess(t, h)
+        h.send("prompt", sid=sid, text=look)
+        ended(h, sid, 1)
+        t.check(not h.all("ask", sid), "ask = false: none before")
+        share(t, h, sid)
+        h.send("prompt", sid=sid, text=look)
+        ask = nextask(h, sid)
+        t.check(ask["kind"] == "desktop" and ask["deadline"] == 0 and "always" not in ask and
+                "scope" not in ask, f"asked now: {ask}")
+        a = sharewait(h, sid, ask)
+        t.check(a["allow"] == 0 and "desktop" in a["why"], f"not the phone's: {a}")
+        refused(t, phone(h, "answer", sid, req=ask["req"], decision="allow"), "desktop")
+        refused(t, h.call("answer", sid=sid, req=ask["req"], decision="always"),
+                "offers no always")
+        t.check(h.call("answer", sid=sid, req=ask["req"], decision="allow").get("ok") == 1,
+                "allowed at the computer")
+        ended(h, sid, 2)
+        t.check(h.all("tool.end", sid)[-1]["status"] == "ok", "done")
+
+        # Watched only: as configured
+        t.check(h.call("grant", sid=sid, sandbox="off").get("ok") == 1, "unboxed")
+        sharerec(h, sid, lambda e: not e["steer"])
+        h.send("prompt", sid=sid, text=look)
+        ended(h, sid, 3)
+        t.check(len(h.all("ask", sid)) == 1, "no ask where a phone can't steer")
+        h.call("grant", sid=sid, sandbox="")
+        sharerec(h, sid, lambda e: e["steer"])
+        share(t, h, sid, 0)
+        h.send("prompt", sid=sid, text=look)
+        ended(h, sid, 4)
+        t.check(len(h.all("ask", sid)) == 1, "nor after sharing")
+        t.check(len([c for c in desklog(t) if c[0] == "shot"]) == 4, "four looks")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=30)
+def share_plan(t):
+    """A phone settles the agent's questions, its wish to plan and its
+    plans, with a note or with a clean context, and the log says it did."""
+    boxed(t)
+    h = t.headless()
+    try:
+        sid = sharesess(t, h)
+        share(t, h, sid)
+
+        def put(calls, kind):
+            seen = len(h.all("ask", sid))
+            h.send("prompt", sid=sid, text=json.dumps(calls))
+            h.wait(lambda e: len(h.all("ask", sid)) > seen)
+            ask = h.all("ask", sid)[-1]
+            t.check(ask["kind"] == kind and ask["deadline"] == 0, f"asked: {ask}")
+            t.check(sharewait(h, sid, ask)["allow"] == 1, "the phone's too")
+            return ask
+
+        def over(ask, **kw):
+            r = phone(h, "answer", sid, req=ask["req"], **kw)
+            t.check(r.get("ok") == 1, f"answered: {r}")
+
+        q = {"questions": [{"question": "Which one?", "header": "Which",
+                            "options": [{"label": "This"}, {"label": "That"}]}]}
+        ask = put([["ask_user", q]], "question")
+        over(ask, decision="allow", answers=[{"text": "Both of them"}], note="Soon.")
+        ended(h, sid, 1)
+        said = h.all("tool.end", sid)[-1]["text"]
+        t.check("Both of them" in said and "Soon." in said, f"heard: {said!r}")
+
+        over(put([["enter_plan_mode", {"reason": "It is large."}]], "plan.enter"),
+             decision="allow")
+        ended(h, sid, 2)
+        m = h.all("mode", sid)[-1]
+        t.check(m["mode"] == "plan", f"planning: {m}")
+        t.host.write(m["path"], "# Plan\n\n- Write it.\n")
+        ask = put([["exit_plan_mode", {}]], "plan")
+        over(ask, decision="deny", note="Test it too.")
+        ended(h, sid, 3)
+        t.check("Test it too." in h.all("tool.end", sid)[-1]["text"], "kept planning, with why")
+        t.check(h.all("mode", sid)[-1]["mode"] == "plan", "planning on")
+        over(put([["exit_plan_mode", {}]], "plan"), decision="clear")
+        ended(h, sid, 4)
+        t.check(h.all("mode", sid)[-1]["mode"] == "default" and len(h.all("compact", sid)) == 1,
+                "approved, with a clean context")
+        ans = [(x["decision"], x["by"], x.get("phone")) for x in logged(t, sid)
+               if x["ev"] == "answer"]
+        t.check(ans == [(d, "user", PHONE) for d in ("allow", "allow", "deny", "allow")],
+                f"by whom: {ans}")
+        said = json.dumps([r["body"]["messages"] for r in t.requests()])
+        t.check(PHONE not in said, "the agent isn't told")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(conf=mcpconf(), bound=30)
+def share_asks(t):
+    """What no sandbox holds is never a phone's to allow: a call to an MCP
+    server, the servers of a project, and a key for an endpoint. What a
+    plugin has the user decide is, but not what the call itself then asks."""
+    boxed(t)
+    mcpproject(t)
+    webinclude(t, "team.ini", f"[endpoint team]\nurl = {t.epurl}\nkey = env:TEAM_KEY\n")
+    env = mcpenv(t, MCP_WORD="w", TEAM_KEY="k3y")
+    out = t.host.join(t.base, "asked.txt")
+
+    def session(**kw):
+        r = h.call("new", model=t.model, attended=1, **kw)
+        t.check(r.get("ok") == 1, f"new: {r}")
+        share(t, h, r["sid"])
+        return r["sid"]
+
+    def settle(sid, kind, why, after=0):
+        ask = nextask(h, sid, after)
+        t.check(ask["kind"] == kind and ask["deadline"] == 0, f"asked: {ask}")
+        a = sharewait(h, sid, ask)
+        t.check(a["allow"] == (not why) and why in a.get("why", ""), f"{kind}: {a}")
+        r = phone(h, "answer", sid, req=ask["req"], decision="allow")
+        if why:
+            refused(t, r, "can't allow this: " + why)
+            r = phone(h, "answer", sid, req=ask["req"], decision="deny")
+        t.check(r.get("ok") == 1, f"settled: {r}")
+        return ask["seq"]
+
+    h = t.headless(env=env)
+    try:
+        sid = session(cwd=t.work, endpoint="fake")
+        h.send("prompt", sid=sid, text=json.dumps([["mcp__fake__echo", {"text": "hi"}]]))
+        at = settle(sid, "mcp.project", "MCP servers")
+        settle(sid, "mcp", "MCP servers", at)
+        ended(h, sid, 1)
+        t.check(not mcpcalls(t), "never called")
+        sid = session(nofolder=1, endpoint="team")
+        h.send("prompt", sid=sid, text="hi")
+        settle(sid, "approve", "it gives away credentials")
+        ended(h, sid, 1)
+        with fake_provider.STATE.lock:
+            sent = [k for m, k in fake_provider.STATE.auths if t.model in m and k]
+        t.check("Bearer k3y" not in sent, f"nor its key sent: {sent}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+    plugin(t, "x", "testplug", mode="ask")
+    h = t.headless(env=env)
+    try:
+        sid = session(nofolder=1, endpoint="fake")
+        h.send("prompt", sid=sid, text=json.dumps([["write", {"path": out, "content": "x"}]]))
+        at = settle(sid, "plugin", "")
+        settle(sid, "path", "the session's commands can't write there", at)
+        ended(h, sid, 1)
+        t.check(t.host.read(out) is None, "not written")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(conf={"_guard": {"ask_timeout": 2}}, bound=30)
+def share_tree(t):
+    """A session's subagents are shared with it: their asks wait too, as
+    long, with no window that has the parent open, and are the phone's to
+    answer as the parent's are; what puts any of them outside the sandbox
+    holds for those below."""
+    boxed(t)
+    h = t.headless()
+    try:
+        sid = sharesess(t, h)
+        share(t, h, sid)
+        h.send("prompt", sid=sid, text="go")
+        ask = nextask(h)
+        kid = ask["sid"]
+        t.check(kid != sid and ask["deadline"] == 0, f"the subagent asks: {ask}")
+        a = sharewait(h, kid, ask)
+        t.check(a["allow"] == 0 and "can't write there" in a["why"], f"told of it: {a}")
+        refused(t, h.call("share", sid=kid, on=1), "subagent")
+        refused(t, h.call("share", sid=kid, on=0), "subagent")
+        t.check("shared" not in listentry(h, kid), "the list shows its parent's alone")
+        t.check(h.call("status")["shared"] == 1, "counted once")
+        h.call("close", sid=sid)
+        time.sleep(2.5)
+        t.check(not h.all("answer", kid), "it waits on, past its time")
+        r = phone(h, "answer", kid, req=ask["req"], decision="deny", note="inside, please")
+        t.check(r.get("ok") == 1, f"denied from afar: {r}")
+        ended(h, sid, 1)
+        t.check("inside, please" in h.all("tool.end", kid)[-1]["text"], "told why")
+        t.check("was refused" in h.all("tool.end", sid)[-1]["text"], "and its parent heard")
+
+        # Its parent outside the sandbox: nor may the phone steer the child
+        h.call("open", sid=sid, attended=1, **{"from": 1 << 40})
+        h.send("prompt", sid=sid, text="again")
+        ask = h.wait(lambda e: e.get("ev") == "ask" and e["sid"] not in (sid, kid))
+        two = ask["sid"]
+        t.check(phone(h, "steer", two, text="mind the gap").get("ok") == 1, "steered")
+        t.check(phone(h, "answer", two, req=ask["req"], decision="deny").get("ok") == 1, "denied")
+        ended(h, sid, 2)
+        t.check([x.get("phone") for x in logged(t, two) if x["ev"] == "user"] == [None, PHONE],
+                "its parent's prompt, then the phone's steer")
+        t.check(h.call("mode", sid=sid, mode="bypass").get("ok") == 1, "bypassing")
+        h.send("prompt", sid=sid, text="once more")
+        ended(h, sid, 3)
+        refused(t, phone(h, "prompt", two, text="hi"), "Bypass")
+        h.call("mode", sid=sid, mode="default")
+        t.check(phone(h, "prompt", two, text="hi").get("ok") == 1, "and again")
+        ended(h, two, 2)
+        share(t, h, sid, 0)
+        refused(t, phone(h, "prompt", two, text="hi"), "isn't shared with mobile devices")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=20)
+def share_host(t):
+    """A subagent on another host runs where this computer's sandbox
+    doesn't hold it, so while a phone may steer the session each asks
+    first, and only the computer may allow it."""
+    boxed(t)
+    h = t.headless()
+    try:
+        sid = sharesess(t, h)
+        go = json.dumps([["task", {"description": "Look", "prompt": "Look around.",
+                                   "host": "nowhere"}]])
+
+        def result(n):
+            ended(h, sid, n)
+            return h.all("tool.end", sid)[-1]["text"]
+
+        h.send("prompt", sid=sid, text=go)
+        t.check("no host named" in result(1) and not h.all("ask", sid), "no ask, nor a host")
+        share(t, h, sid)
+        h.send("prompt", sid=sid, text=go)
+        ask = nextask(h, sid)
+        t.check(ask["kind"] == "host" and ask["host"] == "nowhere" and ask["tool"] == "task" and
+                "always" not in ask and "a subagent on nowhere" in ask["detail"], f"asked: {ask}")
+        a = sharewait(h, sid, ask)
+        t.check(a["allow"] == 0 and "another host" in a["why"], f"not the phone's: {a}")
+        refused(t, phone(h, "answer", sid, req=ask["req"], decision="allow"), "another host")
+        t.check(phone(h, "answer", sid, req=ask["req"], decision="deny",
+                      note="stay here").get("ok") == 1, "but to deny")
+        got = result(2)
+        t.check("the user denied this host" in got and "stay here" in got, f"told: {got!r}")
+        h.send("prompt", sid=sid, text=go)
+        ask = nextask(h, sid, ask["seq"])
+        h.call("answer", sid=sid, req=ask["req"], decision="allow")
+        t.check("no host named" in result(3), "allowed at the computer: it tries")
+
+        # Both with an image, which is asked about as ever
+        h.send("prompt", sid=sid, text=go.replace('"host": "nowhere"', '"image": "nothing-here"'))
+        ask = nextask(h, sid, ask["seq"])
+        t.check(ask["kind"] == "container" and "host" not in ask, f"a container's: {ask}")
+        h.call("answer", sid=sid, req=ask["req"], decision="deny")
+        ended(h, sid, 4)
+        h.call("mode", sid=sid, mode="bypass")
+        h.send("prompt", sid=sid, text=go)
+        t.check("no host named" in result(5), "a phone can't steer it: not asked")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(conf={"_guard": {"ask_timeout": 2}, "_tools": {"auto_resume": 0}}, bound=30)
+def share_deep(t):
+    """A subagent's own subagents are shared as well: their asks wait, a
+    phone's prompt to one that is parked wakes it with those above it, and
+    the mode of the one at the top holds for it."""
+    boxed(t)
+    h = t.headless(env=PARK)
+    try:
+        sid = sharesess(t, h)
+        share(t, h, sid)
+        h.send("prompt", sid=sid, text="go")
+        ask = nextask(h)
+        low = ask["sid"]
+        mid = logged(t, low)[0].get("parent")
+        t.check(mid not in (None, sid) and logged(t, mid)[0].get("parent") == sid,
+                f"two levels down: {mid}")
+        t.check(ask["deadline"] == 0 and sharewait(h, low, ask)["allow"] == 0,
+                f"it waits, and isn't a phone's to allow: {ask}")
+        time.sleep(2.5)
+        t.check(not h.all("answer", low), "past its time")
+        t.check(phone(h, "answer", low, req=ask["req"], decision="deny").get("ok") == 1, "denied")
+        ended(h, sid, 1)
+        t.check("was refused" in h.all("tool.end", sid)[-1]["text"], "heard at the top")
+
+        tree = (sid, mid, low)
+        def parked():
+            deadline = time.monotonic() + 8
+            while not all(listentry(h, x).get("parked") for x in tree):
+                t.check(time.monotonic() < deadline, "all parked")
+                time.sleep(0.05)
+        parked()
+        r = phone(h, "prompt", low, text="hi")
+        t.check(r.get("ok") == 1, f"woken from afar: {r}")
+        ended(h, low, 2)
+        parked()
+        t.check(h.call("mode", sid=sid, mode="bypass").get("ok") == 1, "Bypass at the top")
+        parked()
+        refused(t, phone(h, "prompt", low, text="hi"), "Bypass")
+        t.check(h.call("mode", sid=sid, mode="default").get("ok") == 1, "and out of it")
+        t.check(phone(h, "steer", low, text="hi").get("ok") == 1, "steered again")
+        ended(h, low, 3)
+        share(t, h, sid, 0)
+        refused(t, phone(h, "prompt", low, text="hi"), "isn't shared with mobile devices")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(conf={"_tools": {"auto_resume": 0}}, bound=30, posix=True)
+def share_wake(t):
+    """A session that nobody has open comes into memory for a message, or
+    for the report of its subagent, which the user resumes after a crash.
+    Shared, it goes on as one that is open, and as sharing ends as any that
+    was woken so: by itself, its jobs too, until it is closed."""
+    h = t.headless()
+    try:
+        far, own, top = (sharesess(t, h) for _ in range(3))
+        share(t, h, far)
+        share(t, h, top)
+        h.send("prompt", sid=top, text="go")
+        kid = nextask(h)["sid"]
+        t.check(logged(t, kid)[0].get("parent") == top, "its subagent asks")
+    finally:
+        t.host.killhard(h.p)
+        h.close()
+
+    h = t.headless()
+    try:
+        sid = sharesess(t, h)
+        for k, to in enumerate((far, own)):
+            h.send("prompt", sid=sid, text=json.dumps([
+                ["send_message", {"to": to, "text": "hi"}]]))
+            ended(h, sid, k+1)
+            ended(h, to, 1)
+        t.check(jobstays(h, far), "messaged and shared: its job goes on")
+        t.check(jobstays(h, own), "as does one's that isn't shared")
+        h.call("open", sid=kid, attended=1)
+        refused(t, phone(h, "prompt", kid, text="go on"), "works for isn't open")
+        h.send("prompt", sid=kid, text="go on")
+        ended(h, top, 2)
+        t.check(jobstays(h, top), "told by its subagent and shared: its job goes on")
+        for sid in (far, top):
+            share(t, h, sid, 0)
+        t.check(jobstays(h, far) and jobstays(h, top), "also once sharing has ended")
+        for sid in (far, top, own):
+            h.call("close", sid=sid)
+            t.check(jobless(h, sid), "until it is closed")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=40)
+def share_told(t):
+    """A plugin's notice wakes a shared session that nobody has opened
+    since Prospero started, and what its agent asks then waits for a phone,
+    until sharing ends."""
+    plugin(t, "x", "testserve")
+    h = t.headless()
+    try:
+        sid, two = sharesess(t, h), sharesess(t, h)
+        for x in (sid, two):
+            h.send("prompt", sid=x, text="hi")
+            ended(h, x, 1)
+            share(t, h, x)
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+    h = t.headless()
+    try:
+        ctl = msgnew(t, h)
+        for x in (sid, two):
+            t.check(servetell(t, h, ctl, 1, x, "write it") == 0, "told")
+            ask = nextask(h, x)
+            t.check(ask["deadline"] == 0 and
+                    sharerec(h, x, lambda e: "ask" in e)["ask"]["req"] == ask["req"],
+                    f"it waits: {ask}")
+            h.wait(lambda _: any(e.get("ev") == "relist"
+                                 for e in h.events[h.events.index(ask):]))
+            t.check(listentry(h, x)["state"] == "ask", "as the frontends list it, told to")
+        t.check(h.call("close", sid=ctl).get("ok") == 1, "whatever else is closed")
+        time.sleep(0.3)
+        t.check(not h.all("answer"), "it waits still")
+        ask = h.all("ask", sid)[-1]
+        t.check(phone(h, "answer", sid, req=ask["req"], decision="deny").get("ok") == 1, "denied")
+        ended(h, sid, 2)
+        share(t, h, two, 0)
+        ended(h, two, 2)
+        t.check([(x["sid"], x["by"]) for x in h.all("answer")] == [(sid, "user"), (two, "policy")],
+                f"by the phone, and as sharing ended: {h.all('answer')}")
+        t.check(outside_file(t) is None, "nothing written outside")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(conf={"_tools": {"auto_resume": 0}}, bound=30)
+def share_park(t):
+    """A shared session goes on being one as it is parked, closed by its
+    window or not: a phone's prompt wakes it, and what that starts lives
+    until sharing ends. Then it leaves memory as any closed one does, its
+    lock let go. One that is in no engine's memory is refused."""
+    boxed(t)
+    h = t.headless(env=PARK)
+
+    def parked(sid):
+        deadline = time.monotonic() + 5
+        while not listentry(h, sid).get("parked") and time.monotonic() < deadline:
+            time.sleep(0.02)
+        t.check(listentry(h, sid).get("parked") == 1, "parked")
+
+    def gone(sid):
+        deadline = time.monotonic() + 5
+        while listentry(h, sid)["state"] != "closed" and time.monotonic() < deadline:
+            time.sleep(0.02)
+        t.check(listentry(h, sid)["state"] == "closed", "out of memory")
+
+    def wakes(sid):
+        """Whether any command of a phone's wakes it, which is seen for
+        140 ms: so not where the answers take longer than that."""
+        for _ in range(20):
+            parked(sid)
+            t0 = time.monotonic()
+            if phone(h, "cancel", sid).get("ok") != 1:
+                return False
+            if not listentry(h, sid).get("parked"):
+                return True
+            if time.monotonic() - t0 < 0.14:
+                return False
+        return True
+
+    try:
+        sid = sharesess(t, h)
+        share(t, h, sid)
+        parked(sid)
+        t.check(listentry(h, sid).get("shared"), "listed as shared")
+        h.call("close", sid=sid)
+        t.check(wakes(sid), "any command wakes it")
+        parked(sid)
+        t.check(phone(h, "prompt", sid, text=UNDERWAY).get("ok") == 1, "woken from afar")
+        ended(h, sid, 1)
+        t.check(jobstays(h, sid), "its job goes on")
+        share(t, h, sid, 0)
+        t.check(jobless(h, sid), "until sharing ends")
+        gone(sid)
+
+        # Shared while it is open and parked, and then closed: its job goes
+        # on as well
+        h.call("open", sid=sid, attended=1, **{"from": 1 << 40})
+        parked(sid)
+        share(t, h, sid)
+        t.check(listentry(h, sid).get("parked") == 1, "not woken by it")
+        h.call("close", sid=sid)
+        t.check(phone(h, "prompt", sid, text=UNDERWAY).get("ok") == 1, "woken again")
+        ended(h, sid, 2)
+        t.check(jobstays(h, sid), "its job goes on again")
+        job = h.all("job.start", sid)[-1]["job"]
+        t.check(phone(h, "job.kill", sid, job=job).get("ok") == 1 and jobless(h, sid),
+                "stopped from afar")
+        t.check(phone(h, "prompt", sid, text="hi").get("ok") == 1, "which the agent hears")
+        ended(h, sid, 3)
+
+        # Sharing ends while it is parked: closed, it is gone with that, and
+        # another Prospero may have it. Open, it stays as it is
+        for end in (lambda: share(t, h, sid, 0), lambda: phone(h, "share", sid, on=0)):
+            parked(sid)
+            n = len(h.all("share", sid))
+            end()
+            h.wait(lambda e: len(h.all("share", sid)) > n)
+            t.check([x["on"] for x in h.all("share", sid)[n:]] == [0], "told, whoever ends it")
+            gone(sid)
+            h.call("open", sid=sid, attended=1, **{"from": 1 << 40})
+            share(t, h, sid)
+            h.call("close", sid=sid)
+        share(t, h, sid, 0)
+        gone(sid)
+        r = t.run("hi", resume=sid)
+        t.check(r.rc == 0, f"another Prospero has it: exit {r.rc}: {r.stderr}")
+        h.call("open", sid=sid, attended=1, **{"from": 1 << 40})
+        share(t, h, sid)
+        parked(sid)
+        share(t, h, sid, 0)
+        t.check(listentry(h, sid).get("parked") == 1, "open: it stays parked")
+        h.call("close", sid=sid)
+
+        # Opened, it is as any other
+        h.call("open", sid=sid, attended=1, **{"from": 1 << 40})
+        t.check(h.call("prompt", sid=sid, text=OUTSIDE).get("ok") == 1, "sent")
+        ask = nextask(h, sid)
+        t.check(ask["deadline"] > 0, f"attended, with a deadline: {ask}")
+        h.call("answer", sid=sid, req=ask["req"], decision="deny")
+        ended(h, sid, 5)
+        share(t, h, sid)
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+    h = t.headless()
+    try:
+        for cmd, kw in [("prompt", {"text": "hi"}), ("cancel", {}), ("share", {"seen": 1}),
+                        ("share", {"on": 0})]:
+            refused(t, phone(h, cmd, sid, **kw), "no such open session")
+        t.check(listentry(h, sid).get("shared"), "shared still")
+        h.call("open", sid=sid)
+        t.check(phone(h, "prompt", sid, text="hi").get("ok") == 1, "open: it may")
+        ended(h, sid, 6)
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
 
 
 def main():

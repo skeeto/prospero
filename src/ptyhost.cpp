@@ -2767,6 +2767,7 @@ static Session *termnoticeto(Engine *e, Arena scratch, Str sid)
         return 0;
     } else if (s && fresh) {
         s->closed = 1;  // as it was: no frontend has it open
+        shareheed(s);
     }
     return s;
 }
