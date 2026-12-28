@@ -947,4 +947,22 @@ static void test_guard(Test *t)
                      : concat(a, "subst ", Str{&d.onto, 1});
         expect(t, concat(a, "dosdrive ", targets[i].target), got, targets[i].want);
     }
+
+    // A path over the network, before the user let anyone go there: looked
+    // up for neither a read nor a write, but for a deny
+    {
+        Arena tmp = *a;
+        Os   *os  = newos(&tmp, 1<<18);
+        os_mkdirs(os, tmp, "C:/w");
+        os_mkdirs(os, tmp, "//h/s/d");
+        Guard g = newguard(os, &tmp, "C:/w", "C:/u", {}, {}, 1);
+        for (i32 i = 0; i < 4; i++) {
+            if (i == 2) {
+                guarddeny(os, &tmp, &g, "C:/w/no");
+            }
+            GuardPath gp = guardpath(os, &tmp, &g, "//h/s/d/f.txt", i&1);
+            expect(t, concat(&tmp, "guard far looked up ", istr(&tmp, i)),
+                   istr(&tmp, !!gp.real.data), istr(&tmp, i>=2));
+        }
+    }
 }

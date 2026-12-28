@@ -868,9 +868,9 @@ static void guardjudge(Guard *g, GuardPath *r, b32 read)
 
 // Resolve a tool's path argument and judge it. Where it leads is looked
 // up once, here, and what was judged is what the tool opens (guardreal):
-// a link that takes its place since leads nowhere. For a read on a
-// device or over the network it is not looked up, but for a deny, as the
-// user has not let anyone go there yet.
+// a link that takes its place since leads nowhere. On a device or over
+// the network it is not looked up, but for a deny, as the user has not
+// let anyone go there yet.
 static GuardPath guardpath(Os *os, Arena *a, Guard *g, Str path, b32 read)
 {
     GuardPath r = {};
@@ -881,7 +881,7 @@ static GuardPath guardpath(Os *os, Arena *a, Guard *g, Str path, b32 read)
     path    = g->win ? msysdrive(a, path) : path;
     r.path  = normpath(a, g->cwd, expandhome(a, path, g->home, g->win), g->win);
     b32 far = devicepath(r.path, g->win) || netpath(r.path, g->win);
-    if (!far || !read || guardhasdeny(g) || guardnamed(g, r.path, read)) {
+    if (!far || guardhasdeny(g) || guardnamed(g, r.path, read)) {
         r.real = realpathof(os, a, r.path, g->win);
     }
     guardjudge(g, &r, read);
