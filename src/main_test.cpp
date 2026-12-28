@@ -20,13 +20,14 @@ struct VFile {
     i64    mtime;     // os_time when last written
     b32    exists;
     b32    isdir;
-    b32    shut;      // a folder that can't be listed
+    b32    shut;      // a folder that can't be listed, nor anything in it found
+    b32    exec;      // a program
 };
 
 struct VLink {
     VLink *next;
     Str    from;  // absolute
-    Str    to;    // absolute
+    Str    to;
 };
 
 // A canned HTTP response, for a GET of its URL.
@@ -43,7 +44,7 @@ struct VRoute {
 struct Os {
     Arena      mem;       // file contents and names live here
     VFile     *files;
-    VLink     *links;     // symlinks, followed by os_realpath only
+    VLink     *links;     // symlinks, for what is not there by its own path
     VRoute    *routes;    // HTTP responses by URL
     Str        request;   // the headers of the latest HTTP request
     i32        requests;  // os_http calls
@@ -87,6 +88,50 @@ static VFile *vfind(Os *os, Str path, b32 create)
     f->next   = os->files;
     os->files = f;
     return f;
+}
+
+// Where path leads by the links on its way, null if they go round.
+static Str vfollow(Os *os, Arena *a, Str path)
+{
+    path = find(path, "/../")<0 ? path : normpath(a, path, path, 0);
+    for (i32 hops = 0; hops < 40; hops++) {
+        VLink *l = os->links;
+        for (; l; l = l->next) {
+            if (startswith(path, l->from) &&
+                    (path.len==l->from.len || path[l->from.len]=='/')) {
+                break;
+            }
+        }
+        if (!l) {
+            return path;
+        }
+        b32 rel = l->to[0]!='/' && find(l->to, ":")<0;
+        Str to  = rel ? normpath(a, parentdir(l->from), l->to, 0) : l->to;
+        path = concat(a, to, cuthead(path, l->from.len));
+    }
+    return {};
+}
+
+// What the system finds at path, by links too: null if nothing is there,
+// or if it can't be told, as a folder above it is shut.
+static VFile *vlook(Os *os, Arena scratch, Str path, b32 *shut = 0)
+{
+    b32 in = path.len>2 && endswith(path, "/.");  // in that folder, itself
+    path = in ? cuttail(path, 2) : path;
+    VFile *f = vfind(os, path, 0);
+    if ((!f || !f->exists) && (os->links || find(path, "/../")>=0)) {
+        path = vfollow(os, &scratch, path);
+        f    = path.len ? vfind(os, path, 0) : 0;
+    }
+    b32 no = 0;
+    for (VFile *d = os->files; d; d = d->next) {
+        no |= d->shut && startswith(path, d->path) &&
+              (path.len>d->path.len ? path[d->path.len]=='/' : in);
+    }
+    if (shut) {
+        *shut = no;
+    }
+    return f && f->exists && !no ? f : 0;
 }
 
 [[noreturn]] static void os_oom() { __builtin_trap(); }
@@ -267,10 +312,11 @@ static u64 os_random(Os *os)
 
 static Read os_read(Os *os, Arena *a, Str path, iz max)
 {
-    Read   r = {};
-    VFile *f = vfind(os, path, 0);
-    if (!f || !f->exists) {
-        r.err = READ_NOTFOUND;
+    Read   r    = {};
+    b32    shut = 0;
+    VFile *f    = vlook(os, *a, path, &shut);
+    if (!f) {
+        r.err = shut ? READ_IO : READ_NOTFOUND;
     } else if (f->isdir) {
         r.err = READ_NOTFILE;
     } else if (f->data.len > max) {
@@ -316,31 +362,42 @@ static b32 os_mkdirs(Os *os, Arena, Str path)
     return 1;
 }
 
-static Dirent *os_list(Os *os, Arena *a, Str path, b32, b32 *part)
+static Dirent *os_list(Os *os, Arena *a, Str path, i32 also, b32 *part)
 {
     Dirent *head = 0;
     if (path.len && path[path.len-1]=='/') {
         path.len--;  // a root's entries, "/x" and "C:/x"
     }
-    VFile *dir  = vfind(os, path, 0);
-    b32    shut = dir && dir->shut;
+    b32    shut = 0;
+    VFile *dir  = vlook(os, *a, path, &shut);
+    shut |= dir && dir->shut;
+    path  = dir ? dir->path : path;
     if (part) {
         *part = shut;
     }
     if (shut) {
         return 0;
     }
+    auto in = [&](Str p) {  // an entry of this folder
+        return p.len>path.len+1 && startswith(p, path) && p[path.len]=='/' &&
+               !cut(cuthead(p, path.len+1), '/').ok;
+    };
+    for (VLink *l = also&LIST_LINKS ? os->links : 0; l; l = l->next) {
+        if (in(l->from)) {
+            Dirent *d = alloc<Dirent>(a);
+            d->name = clone(a, cuthead(l->from, path.len+1));
+            d->link = 1;
+            d->next = head;
+            head = d;
+        }
+    }
     for (VFile *f = os->files; f; f = f->next) {
         Str p = f->path;
-        if (!f->exists || p.len<=path.len+1 || !startswith(p, path) ||
-                p[path.len]!='/') {
+        if (!f->exists || !in(p) || (also&LIST_LINKS && os_readlink(os, a, p).len)) {
             continue;
         }
-        Str name = cuthead(p, path.len+1);
-        if (cut(name, '/').ok) {
-            continue;
-        }
-        Dirent *d = alloc<Dirent>(a);
+        Str     name = cuthead(p, path.len+1);
+        Dirent *d    = alloc<Dirent>(a);
         d->name  = clone(a, name);
         d->size  = f->data.len;
         d->isdir = f->isdir;
@@ -410,11 +467,12 @@ static Stat os_stat(Os *os, Arena scratch, Str path)
         wide[2*i+1] = 0;
     }
     Stat   s = {};
-    VFile *f = vfind(os, path, 0);
-    if (f && f->exists) {
+    VFile *f = vlook(os, scratch, path);
+    if (f) {
         s.type  = f->isdir ? STAT_DIR : STAT_FILE;
         s.size  = f->data.len;
         s.mtime = f->mtime;
+        s.exec  = f->exec;
     }
     return s;
 }
@@ -561,7 +619,7 @@ static Read os_readat(Os *os, Arena *a, Str path, i64 off, iz max)
     return r;
 }
 
-// A symlink at from, to an absolute target.
+// A symlink at from.
 static void vlink(Os *os, Str from, Str to)
 {
     VLink *l = alloc<VLink>(&os->mem);
@@ -678,28 +736,15 @@ static iz os_logopen(Os *os, Arena scratch, Real path)
 static Str os_realpath(Os *os, Arena *a, Str path)
 {
     os->realpaths++;
-    for (i32 hops = 0; hops < 40; hops++) {
-        VLink *l = os->links;
-        for (; l; l = l->next) {
-            Str f = l->from;
-            if (startswith(path, f) && (path.len==f.len || path[f.len]=='/')) {
-                break;
-            }
-        }
-        if (!l) {
-            VFile *f = vfind(os, path, 0);
-            if (!f || !f->exists) {
-                return {};
-            }
-            Str r = clone(a, path);
-            for (iz i = 0; os->winreal && r.len>1 && r[1]==':' && i < r.len; i++) {
-                r.data[i] = r[i]=='/' ? '\\' : r[i];
-            }
-            return r;
-        }
-        path = concat(a, l->to, cuthead(path, l->from.len));
+    path = vfollow(os, a, path);
+    if (!path.len || !vlook(os, *a, path)) {
+        return {};
     }
-    return {};
+    Str r = clone(a, path);
+    for (iz i = 0; os->winreal && r.len>1 && r[1]==':' && i < r.len; i++) {
+        r.data[i] = r[i]=='/' ? '\\' : r[i];
+    }
+    return r;
 }
 
 // Links are only os_realpath's, so the tree never reaches through one.
@@ -981,6 +1026,7 @@ static Str istr(Arena *a, i64 v)
 #include "test/git_test.cpp"     // after engine's: makesessions
 #include "test/worktree_test.cpp"
 #include "test/gitbox_test.cpp"
+#include "test/gitrepo_test.cpp"  // after gitbox_test.cpp: vdirs
 #include "test/deploy_test.cpp"
 #include "test/host_test.cpp"
 #include "test/hostlink_test.cpp"
@@ -1134,6 +1180,12 @@ int main(int argc, char **argv)
     test_gitbox(&t);
     test_gitsubs(&t);
     test_gitsums(&t);
+    test_gitconf(&t);
+    test_gitindex(&t);
+    test_gitarms(&t);
+    test_gitwalk(&t);
+    test_gitlimits(&t);
+    test_gitleft(&t);
     test_command(&t);
     test_config(&t);
     test_mcp(&t);

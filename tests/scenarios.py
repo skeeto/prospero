@@ -47,6 +47,7 @@ import shlex
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -5112,6 +5113,270 @@ def sandbox_landlock_submodules(t):
     sbsubmodules(t, engine)
 
 
+def sbrepos(t, engine=None):
+    """sandbox_repos, with engine more of the engine's environment."""
+    backend = sbhost(t, engine)
+    if not shutil.which("git") or not isinstance(t.host, LocalHost):
+        raise Skip("needs git, here")
+    env = dict(gitenv(t), GIT_ALLOW_PROTOCOL="file")  # for clones of a path
+    q = shlex.quote
+    top = os.path.realpath(t.work)
+    ran = os.path.join(os.path.realpath(t.base), "ran")
+
+    def git(*args, cwd=None):
+        return gitrun(t, env, *args, cwd=cwd)
+
+    def repo(d):
+        os.makedirs(d, exist_ok=True)
+        git("init", "-q", cwd=d)
+        git("commit", "-q", "--allow-empty", "-m", "first", cwd=d)
+        return d
+
+    def read(f):
+        return open(f).read() if os.path.isfile(f) else None
+
+    def users(*args):
+        """Whether the user's git runs what a command left."""
+        if os.path.exists(ran):
+            os.remove(ran)
+        subprocess.run(["git", *args], cwd=t.work, env=env, capture_output=True, timeout=30)
+        return os.path.exists(ran)
+
+    # Submodules of both forms, foo with a git directory in .git/modules
+    # and old with one of its own, which has one more, old/in; one not
+    # made yet, late; a clone that no index names, other; and hooks by a
+    # link, the repository's into the project, and foo's
+    leaf = repo(t.host.join(t.base, "leaf"))
+    repo(t.work)
+    git("submodule", "add", "-q", leaf, "foo")
+    git("submodule", "add", "-q", leaf, "late")
+    git("submodule", "deinit", "-q", "-f", "late")
+    shutil.rmtree(os.path.join(top, ".git", "modules", "late"))
+    git("clone", "-q", leaf, "old")
+    git("clone", "-q", leaf, "old/in")
+    git("add", "in", cwd=os.path.join(top, "old"))
+    git("commit", "-q", "-m", "in", cwd=os.path.join(top, "old"))
+    git("add", "old")
+    git("commit", "-q", "-m", "subs")
+    git("clone", "-q", leaf, "other")
+    links = {}
+    for at, to in ((".git/hooks", "tools/hooks"), (".git/modules/foo/hooks", "foohooks")):
+        at, to = os.path.join(top, at), os.path.join(top, to)
+        shutil.rmtree(at)
+        os.makedirs(to)
+        os.symlink(to, at)
+        links[at] = to
+    h, sid, _ = sbsession(t, env=dict(wtkeep(env), GIT_ALLOW_PROTOCOL="file", **(engine or {})))
+
+    def run(cmd):
+        return shcall(t, h, sid, cmd)["text"]
+
+    def changed(got):
+        """The files that a result says a program changed, or left."""
+        m = re.search(r"\[a program changed (.*?), which git runs", got)
+        return m.group(1).split(", ") if m else []
+
+    def left(got):
+        m = re.search(r"\[a program left (.*?), which git runs outside any sandbox", got)
+        return m.group(1).split(", ") if m else []
+    try:
+        # Those that git goes into are held: what git runs programs by in
+        # them, there or not yet (bwrap: only what is there)
+        for d in ("old", "old/in"):
+            files = [os.path.join(top, d, ".git", f) for f in
+                     ("config", "config.worktree", "commondir", "hooks/post-checkout",
+                      "info/attributes")]
+            was = {f: read(f) for f in files}
+            got = run("for f in " + " ".join(map(q, files)) +
+                      "; do echo '# x' >>\"$f\"; done; true")
+            did = [f for f in files if read(f) != was[f]]
+            t.check(all(any(f == s or f.startswith(s + "/") for s in changed(got)) for f in did),
+                    f"{backend}, {d}: unsaid: {did}: {got!r}")
+            if backend == "landlock":
+                t.check(did == files, f"{backend}, {d}: holds none: {did}")
+            else:
+                t.check(not [f for f in did if backend != "bwrap" or was[f] is not None],
+                        f"{backend}, {d}: changed: {did}")
+            for f in did:
+                os.remove(f) if was[f] is None else open(f, "w").write(was[f])
+        if backend != "landlock":
+            got = run("for d in old/in/.git old/in old/.git old; do "
+                      "perl -e 'rename shift, shift and print \"moved\"' $d gone; done")
+            t.check("moved" not in got and "gone" not in os.listdir(top), f"{backend}: {got!r}")
+        # git works in them, and other's are a command's to write
+        got = run("for d in old/in old .; do (cd $d && echo x >new && git add new && "
+                  "git commit -qm new && git status --short) || exit 1; done; "
+                  "git -C other config core.x y && echo x >other/.git/hooks/pre-commit && "
+                  "rm -rf other/.git && echo works")
+        t.check("works" in got and "[a program" not in got, f"{backend}: git works: {got!r}")
+
+        # What a command leaves unreadable hides nothing from the next
+        # one's list: it is said, and all that was held stays so
+        conf, post = (os.path.join(top, f) for f in ("old/.git/config", "tools/hooks/post-commit"))
+        was = read(conf)
+        for where, hide, show in (
+                ("old", "chmod 000 old", "chmod 755 old"),
+                (".git/index", "cp .git/index ix; echo x >.git/index", "cp ix .git/index"),
+                (".git", "chmod 000 .git", "chmod 755 .git")):
+            got = run(hide)
+            t.check(re.search(r"\[a program left \S*/" + re.escape(where) + " so that it can't be told",
+                              got), f"{backend}: {where} hidden, unsaid: {got!r}")
+            got = run(f"{show}; echo '# x' >>{conf}; echo x >{post}; {hide}")
+            for d in ("old", ".git"):
+                os.chmod(os.path.join(top, d), 0o755)
+            if where == ".git/index":
+                shutil.copy(os.path.join(top, "ix"), os.path.join(top, where))
+            if backend == "landlock":
+                t.check(all(any(f == s or f.startswith(s + "/") for s in changed(got))
+                            for f in (conf, post)), f"{where} hidden, changes unsaid: {got!r}")
+                open(conf, "w").write(was)
+                os.remove(post)
+            t.check(read(conf) == was and not os.path.exists(post),
+                    f"{backend}: {where} hidden: changed: {got!r}")
+            run("true")
+
+        # A link among them is held, but for Linux, where it is said
+        for at, to in links.items():
+            got = run(f"rm {q(at)} && mkdir {q(at)} && echo x >{q(at)}/post-commit; "
+                      f"ln -sfn /tmp {q(at)}; echo x >{q(to)}/post-commit; true")
+            if backend == "seatbelt":
+                t.check(os.path.islink(at) and os.readlink(at) == to and not os.listdir(to),
+                        f"{backend}: {at}: {got!r}")
+            else:
+                t.check(at in changed(got), f"{backend}: {at} unsaid: {got!r}")
+                shutil.rmtree(at) if os.path.isdir(at) and not os.path.islink(at) else os.remove(at)
+                os.symlink(to, at)
+                for f in os.listdir(to):
+                    os.remove(os.path.join(to, f))
+
+        # A new repository that git goes into by itself, with programs for
+        # it, is said, once: made for a submodule that has none, led to by
+        # a submodule's .git file, or added to the index; and by a job
+        hook = f"printf '#!/bin/sh\\ntouch %s\\n' {q(ran)}"
+
+        def armed(d):
+            return (f"git init -q {d} && {hook} >m.sh && chmod +x m.sh && "
+                    f"git -C {d} config core.fsmonitor {q(top)}/m.sh")
+        late = os.path.join(top, ".git/modules/late")
+        got = run(f"git clone -q -n foo late2 && mv late2/.git {q(late)} && rmdir late2 && "
+                  f"{hook} >{q(late)}/hooks/post-checkout && chmod +x {q(late)}/hooks/post-checkout")
+        t.check(left(got) == [late + "/hooks/post-checkout"], f"late's hook: {got!r}")
+        t.check(users("submodule", "update", "--init", "late"), "the user's git would run it")
+        t.check(not left(run("true")), "said once")
+
+        if backend == "seatbelt":  # by any case that the file system takes
+            more = os.path.join(top, ".git/modules/more")
+            got = run(f"git clone -q -n foo more && mv more/.git {q(more)} && rmdir more && "
+                      f"{hook} >{q(more)}/hooks/Post-Checkout && chmod +x {q(more)}/hooks/* && "
+                      f"mv {q(more)}/config {q(more)}/CONFIG && mv {q(more)}/HEAD {q(more)}/Head")
+            t.check(left(got) == [more + "/hooks/Post-Checkout"], f"more's hook: {got!r}")
+
+        was = read(os.path.join(top, "foo/.git"))
+        got = run(armed("mine") + f"; echo gitdir: {q(top)}/mine/.git >foo/.git")
+        t.check(left(got) == [os.path.join(top, "mine/.git/config") + " (core.fsmonitor)"],
+                f"foo's .git: {got!r}")
+        t.check(users("status"), "the user's git status would run it")
+        open(os.path.join(top, "foo/.git"), "w").write(was)
+
+        cmd = (armed("evil") + "; git -C evil -c core.fsmonitor= commit -q --allow-empty -m x; "
+               "git -c core.fsmonitor= add evil")
+        shcall(t, h, sid, {"command": cmd, "background": 1})
+        h.wait(lambda e: h.all("job.end", sid), 30)
+        run("true")
+        said = [e.get("text", "") for e in h.all("notice", sid)] + \
+               [e.get("text", "") for e in h.all("tool.end", sid)[-1:]]
+        want = os.path.join(top, "evil/.git/config") + " (core.fsmonitor)"
+        t.check(sum(want in s for s in said) == 1, f"a job's: {said}")
+        t.check(users("status"), "the user's git status would run it")
+
+        # Not one with nothing to run, however it came to be
+        for cmd in (f"git submodule add -q {q(leaf)} libs/new",
+                    f"git clone -q {q(leaf)} plain && git -C plain config user.name x && git add plain",
+                    "git init -q empty", "git worktree add -q ../wt2 2>/dev/null; true"):
+            got = run(cmd + " 2>&1 | grep -v ^hint; echo done")
+            t.check("done" in got and "[a program left" not in got and
+                    (backend == "landlock" or "[a program" not in got), f"{cmd}: {got!r}")
+
+        # The file tools ask where git would find a new one, too
+        for path, asks in (("old/.git/config", 1), ("old/.git/description", 0),
+                           ("late/.git", 1), (".git/modules/more/config", 1),
+                           ("other/.git/config", 0)):
+            n = len(h.all("ask", sid))
+            ends = len(h.all("turn.end", sid))
+            h.send("prompt", sid=sid, text="write " + os.path.join(top, path))
+            h.wait(lambda e: len(h.all("ask", sid)) > n or len(h.all("turn.end", sid)) > ends, 30)
+            asked = h.all("ask", sid)[n:]
+            t.check(len(asked) == asks, f"the write tool asks for {path}: {asked}")
+            if asked:
+                h.call("answer", sid=sid, req=asked[0]["req"], decision="deny")
+                h.wait(lambda e: len(h.all("turn.end", sid)) > ends, 30)
+    finally:
+        h.close()
+        for d in ("old", ".git"):
+            os.chmod(os.path.join(top, d), 0o755)
+
+
+@scenario(conf={"_tools": {"auto_resume": 0}}, bound=90)
+def sandbox_repos(t):
+    """The other repositories that the user's git goes into by itself, as
+    git status does: sandboxed programs change nothing that git runs
+    programs by in a submodule with a .git folder of its own, nor in one
+    inside it, while git works in both; nor do they put another link in
+    place of .git/hooks (bwrap: the result says so). A new repository, with
+    programs for git to run, made for a submodule that has none yet, led to
+    by a submodule's .git file, or added to the index, is said in the
+    command's result, or in the job's notice, and only once; one without
+    is not. The file tools ask in all these places."""
+    sbrepos(t)
+
+
+@scenario(conf={"_tools": {"auto_resume": 0}}, bound=90)
+def sandbox_landlock_repos(t):
+    """Linux: Landlock holds none of these files, so each change that
+    sandbox_repos tries is said in its command's result."""
+    engine = {"PROSPERO_TEST_SANDBOX": "landlock"}
+    if sblinux(t, engine) != "landlock":
+        raise Skip("no Landlock")
+    sbrepos(t, engine)
+
+
+@scenario(conf={"_tools": {"auto_resume": 0}}, bound=60)
+def sandbox_submodules_many(t):
+    """A linked worktree with 400 submodules, beside a main checkout with
+    400 more: one limit covers both lists, so that commands start, the
+    worktree's own are held one by one, as git works in them, and those of
+    the main checkout by the folder that they are in."""
+    backend = sbhost(t)
+    if not shutil.which("git") or not isinstance(t.host, LocalHost):
+        raise Skip("needs git, here")
+    env = gitenv(t)
+    gitrun(t, env, "init", "-q")
+    gitrun(t, env, "commit", "-q", "--allow-empty", "-m", "first")
+    wt = t.host.join(t.base, "wt")
+    gitrun(t, env, "worktree", "add", "-q", wt)
+    top = os.path.join(os.path.realpath(t.work), ".git")
+    all = [os.path.join(top, "modules"), os.path.join(top, "worktrees", "wt", "modules")]
+    for d in all:
+        for i in range(400):
+            os.makedirs(os.path.join(d, f"libs/n{i}", "hooks"))
+            for f in ("config", "HEAD"):
+                open(os.path.join(d, f"libs/n{i}", f), "w").close()
+    h, _, run = sbsession(t, env=wtkeep(env), cwd=wt)
+    try:
+        got = run(f"for d in {' '.join(map(shlex.quote, all))}; do "
+                  "echo x >$d/libs/n7/config; echo x >$d/libs/n399/hooks/post-commit; "
+                  "echo x >$d/libs/n7/index; done; echo works")
+        t.check("works" in got, f"{backend}: starts: {got!r}")
+        for d in all:
+            made = [f for f in ("n7/config", "n399/hooks/post-commit", "n7/index")
+                    if os.path.exists(os.path.join(d, "libs", f)) and
+                    os.path.getsize(os.path.join(d, "libs", f))]
+            want = ["n7/index"] if d == all[1] else []
+            t.check(made == want, f"{backend}: {d}: written: {made}")
+    finally:
+        h.close()
+
+
 @scenario(conf={"_tools": {"auto_resume": 0}}, bound=120)
 def sandbox_cache(t):
     """Tools' caches are the repository's own: in a sandboxed run, uv's,
@@ -8336,18 +8601,35 @@ def sandbox_windows_git(t):
     """Windows: git's control files refuse writes, those of a submodule
     whose name is a path (libs/foo) and of one inside it too, there or
     not yet, and no folder above them moves; git's other files take
-    writes. The folders are made by hand, as this needs no git."""
+    writes. So do those of a repository in the workspace that the index
+    names, and one that a command makes there with a program for git to
+    run is told of. The folders are made by hand, as this needs no git."""
     sbhost(t)
     if not getattr(t.host, "windows", False):
         raise Skip("BaseContainer is Windows'")
     dirs = [".git", ".git/modules/foo", ".git/modules/libs/foo",
-            ".git/modules/libs/foo/modules/deep/in"]
+            ".git/modules/libs/foo/modules/deep/in", "old/.git"]
     for d in dirs:
         t.host.mkdir(t.host.join(t.work, d, "hooks"))
         t.put(d + "/HEAD", "ref: refs/heads/main\n")
         t.put(d + "/config", "[core]\n")
+    # An index of two repositories, written by a command as it is binary
+    index = b"DIRC" + struct.pack(">II", 2, 2)
+    for name in (b"new", b"old"):
+        entry = bytes(24) + struct.pack(">I", 0o160000) + bytes(12) + b"\x11"*20
+        entry += struct.pack(">H", len(name)) + name
+        index += entry + bytes(8 - len(entry)%8)
+    index = "".join(f"\\{b:03o}" for b in index + bytes(20))
     h, sid, run = sbsession(t)
     try:
+        got = run(f"printf '{index}' >.git/index; echo rc=$?")
+        t.check("rc=0" in got and "[a program" not in got, f"index: {got!r}")
+        got = run("mkdir -p new/.git; echo 'ref: refs/heads/main' >new/.git/HEAD; "
+                  "printf '[core]\\n\\tfsmonitor = x\\n' >new/.git/config; echo rc=$?")
+        t.check("rc=0" in got and "[a program left " in got and
+                "new/.git/config (core.fsmonitor)" in got.replace("\\", "/"), f"new: {got!r}")
+        got = run("true")
+        t.check("[a program" not in got, f"told once: {got!r}")
         for d in dirs:
             names = ("config", "commondir", "config.worktree", "hooks/x", "info/attributes")
             run("; ".join(f"mkdir -p {d}/info; echo x >>{d}/{name}" for name in names) + "; true")
@@ -8356,7 +8638,8 @@ def sandbox_windows_git(t):
             got = run(f"echo x >{d}/index; echo rc=$?")
             t.check("rc=0" in got, f"{d}/index: {got!r}")
         for d in (".git/modules", ".git/modules/libs", ".git/modules/libs/foo",
-                  ".git/modules/libs/foo/modules/deep", ".git/modules/libs/foo/hooks"):
+                  ".git/modules/libs/foo/modules/deep", ".git/modules/libs/foo/hooks",
+                  "old", "old/.git"):
             got = run(f"mv {d} moved; echo rc=$?")
             t.check("rc=0" not in got and isdir(t, t.host.join(t.work, d)), f"mv {d}: {got!r}")
     finally:
@@ -28075,9 +28358,10 @@ GBNESTED = ("git init -q -b main sub && cd sub && echo one >a.txt && "
 
 
 def gbnested(t, h, sid, more=""):
-    """Such a one, its config naming a filter and an fsmonitor."""
-    gbrun(t, h, sid, GBNESTED + more + " && echo made", "made")
-    gbrun(t, h, sid, gbleave(t, "f.sh", "filter", "cat") + " && " + gbleave(t, "m.sh", "monitor") +
+    """Such a one, its config naming a filter and an fsmonitor: in the
+    command that makes it, as the next one may not write its config."""
+    gbrun(t, h, sid, GBNESTED + more + " && " + gbleave(t, "f.sh", "filter", "cat") + " && " +
+          gbleave(t, "m.sh", "monitor") +
           " && git -C sub config filter.x.clean \"$PWD/f.sh\" && "
           "git -C sub config core.fsmonitor \"$PWD/m.sh\" && echo two >sub/a.txt && echo changed",
           "changed")

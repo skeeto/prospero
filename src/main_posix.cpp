@@ -878,7 +878,7 @@ static b32 os_mkdirs(Os *os, Arena scratch, Real real)
     return 1;
 }
 
-static Dirent *listfd(Arena *a, i32 fd, b32 sockets, b32 *part)
+static Dirent *listfd(Arena *a, i32 fd, i32 also, b32 *part)
 {
     b32 unused;
     part  = part ? part : &unused;
@@ -906,8 +906,9 @@ static Dirent *listfd(Arena *a, i32 fd, b32 sockets, b32 *part)
             *part |= errno != ENOENT;  // else gone since
             continue;
         }
-        b32 sock = sockets && S_ISSOCK(st.st_mode);
-        if (!S_ISDIR(st.st_mode) && !S_ISREG(st.st_mode) && !sock) {
+        b32 sock = also&LIST_SOCKETS && S_ISSOCK(st.st_mode);
+        b32 link = also&LIST_LINKS && S_ISLNK(st.st_mode);
+        if (!S_ISDIR(st.st_mode) && !S_ISREG(st.st_mode) && !sock && !link) {
             continue;
         }
         Dirent *d = alloc<Dirent>(a);
@@ -915,6 +916,7 @@ static Dirent *listfd(Arena *a, i32 fd, b32 sockets, b32 *part)
         d->size   = (i64)st.st_size;
         d->mtime  = mtimems(&st);
         d->isdir  = S_ISDIR(st.st_mode);
+        d->link   = link;
         d->next  = head;
         head = d;
     }
@@ -923,11 +925,11 @@ static Dirent *listfd(Arena *a, i32 fd, b32 sockets, b32 *part)
     return head;
 }
 
-static Dirent *os_list(Os *, Arena *a, Str path, b32 sockets, b32 *part)
+static Dirent *os_list(Os *, Arena *a, Str path, i32 also, b32 *part)
 {
     Arena tmp = *a;
     i32   fd  = atopen(atpath(&tmp, path), O_RDONLY|O_DIRECTORY);
-    return listfd(a, fd, sockets, part);
+    return listfd(a, fd, also, part);
 }
 
 static Dirent *os_list(Os *os, Arena *a, Real path)

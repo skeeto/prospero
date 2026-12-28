@@ -147,11 +147,31 @@ in one folder share one, and folders alike in both share a statement
 ask (`gitcontrol`) and Linux's sums (`shgitsnap`) alike, from what is
 there as a run starts. `gitsubs` finds the submodules' git directories,
 which are at any depth in `.git/modules` as a name may be a path, in
-each other's `modules`, and in a linked worktree's record. Commands
-write in the same folders, so what one leaves there must not hide a git
-directory from the next one's list: a folder that can't be listed is
-held whole, as is all of `modules` past 500 git directories or 2048
-folders.
+each other's `modules`, and in a linked worktree's record. `gitwalk`
+goes on into each repository that an index names (`gitindex`), as git's
+status, diff and commit do by themselves, by its `.git` folder, file or
+link. `src/gitrepo.cpp` reads what git does: configuration, indexes and
+hooks. Where it can't tell what git would find there, it says so
+(`odd`), never that there is nothing. A link among these files is a
+`GUARDP_LINK`, which only Seatbelt holds: a mount is on what it leads
+to.
+
+Commands write in the same folders, so what one leaves there must not
+hide a git directory from the next one's list: a folder that can't be
+listed is held whole, as is all of a `modules` that there is no room
+for; and while something is odd, what the session's last run held is
+held on, unless it is gone (`sandboxgits`). One budget is for the whole
+list (`GITKEEP_MOST`, 500 folders and links), for bwrap takes 9000
+arguments, and at most 100 repositories that an index names are in it.
+
+What a command makes or leads git to can't be on its own list. `gitknow`
+notes before a run which repositories git goes into and what would run a
+program in each (`gitarms`: settings but for those known to start none,
+hooks but for samples, Git LFS's and copies of those that the session's
+own repository has), and `gitleft` looks again after it, and at a
+background job's end, and says what is new, once. A submodule's `.git`
+file is not held, so that `git rm` and moving a folder work; where it
+leads is told of so.
 
 `sbconfine` decodes nothing itself: given the guard, it builds the
 plan, moves TMPDIR, makes the plan's folders, and applies Seatbelt or

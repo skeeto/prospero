@@ -83,6 +83,13 @@ struct Dirent {
     i64     size;
     i64     mtime;  // Unix epoch milliseconds
     b32     isdir;
+    b32     link;   // a link itself, which only LIST_LINKS lists
+};
+
+// What os_list lists too, any of these.
+enum : i32 {
+    LIST_SOCKETS = 1 << 0,  // unix sockets
+    LIST_LINKS   = 1 << 1,  // symlinks, not followed; Windows: junctions too
 };
 
 struct Listing {
@@ -171,11 +178,11 @@ static i32     os_writenew(Os *, Arena, Real, Str data);
 static b32     os_mkdirs(Os *, Arena, Str path);
 static b32     os_mkdirs(Os *, Arena, Real);
 // List a directory, excluding "." and "..", symlinks, and special files.
-// Folders and regular files, and with sockets, unix sockets too (never
-// links, devices or pipes). *part, if any, is set to whether the list may
+// Folders and regular files, and what also names (LIST_*), but never
+// devices or pipes. *part, if any, is set to whether the list may
 // lack some: a folder that is there but could not be read to its end, or
 // something in it that could not be looked at.
-static Dirent *os_list(Os *, Arena *, Str path, b32 sockets = 0, b32 *part = 0);
+static Dirent *os_list(Os *, Arena *, Str path, i32 also = 0, b32 *part = 0);
 static Dirent *os_list(Os *, Arena *, Real);
 // List a directory for a person to pick from (path completion): as
 // os_list, but symlinks are what they name, a link to a directory one
@@ -974,6 +981,7 @@ static u32     os_guilimits(Os *);
 #include "guard.cpp"
 #include "sandboxguard.cpp"  // after sandboxargs.cpp and guard.cpp
 #include "sandbox.cpp"       // after sandboxguard.cpp
+#include "gitrepo.cpp"       // after sandboxguard.cpp and image.cpp: loadbe32
 #include "fswork.cpp"    // after guard.cpp and mailbox.cpp: normpath, mailpost
 #include "editjump.cpp"  // after tools.cpp and guard.cpp: basename, pathroot
 #include "search.cpp"

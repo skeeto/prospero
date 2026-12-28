@@ -45,11 +45,44 @@ enum : i32 {
     GUARDP_KEEP,      // Linux: inside XDG_RUNTIME_DIR, kept reachable
     GUARDP_RUNDIR,    // Linux: XDG_RUNTIME_DIR itself
     GUARDP_DIRNOW,    // a directory, as GUARDP_DIR, that is there now
+    GUARDP_LINK,      // a link that is there now: itself, not what it leads to
 };
 
 struct SbGuardPath {
     Str path;
     i32 kind;
+};
+
+// A repository that git goes into by itself from the session's, or that
+// one (sandboxgit), all real paths.
+struct GitRepo {
+    Str git;     // its git directory
+    Str common;  // the one with its configuration and hooks, itself or another
+    Str at;      // the folder that git finds it from, if known
+    Str tree;    // where its files are, if known
+    b32 told;    // by its configuration, not by at
+    i32 hash;    // the length of its objects' names, 0 before a look
+    i32 from;    // which of gitfrom led to it
+    b32 kept;    // its control files are in gitkeep
+    Str odd;     // what git may find more in than was found, if anything
+};
+
+// Those repositories as they were when looked at last, to tell of what
+// programs left in one since (gitknow, gitleft).
+struct GitKnown {
+    struct One {
+        Str git;    // its git directory
+        u64 arms;   // what git would run there (gitarms), a hash, if loose
+        b32 loose;  // programs may change that: it isn't held, or wasn't
+                    //   as one that still runs began
+        b32 odd;    // it has something odd
+        b32 here;
+    };
+    Slice<One> all;
+    Slice<Str> from;     // the session's folders then (gitfrom)
+    Str        ours;     // its repository's hooks (githooks)
+    i32        sandbox;  // the backend, by which there is more room or less
+    b32        on;
 };
 
 struct SbGuard {
@@ -72,7 +105,7 @@ struct SbGuard {
     Slice<SbGuardPath> caches;   // GUARDP_WRITABLE: [sandbox] writable
     Slice<Str>       gitdirs;   // git dirs above or beside the roots, writable
     Slice<SbGuardPath> gitkeep;  // git's control files: GUARDP_FILE, _DIR,
-                                 //   _DIRNOW
+                                 //   _DIRNOW, _LINK
     Slice<Str>       gitown;    // records of worktrees, in .git/worktrees,
                                 //   where this run may write these alone
     Slice<SbGuardPath> sockets;  // hidden services
@@ -91,15 +124,30 @@ struct SbGuard {
                                 //   the file, which the session's runs share
                                 //   whatever shell each is in
     b32              ok;
+
+    // The engine's own, not in the file: how sandboxgit made the lists
+    Slice<GitRepo>     gitrepos;
+    Slice<Str>         gitfrom;   // the session's folders it began at
+    b32                asking;    // for the file tools (gitcontrol), which ask
+    Slice<SbGuardPath> gitasks;   //   where git would go into a new one, too
+    Slice<Str>         gitwhole;  // folders of submodules held whole
+    Str                githooks;  // the session's own repository's
+    iz                 gitnow;    // gitkeep's length without those only held on to
+    Map<iz>           *gitat;     // gitrepos by git directory, from 1
+    Map<i32>          *gitseen;   // paths in gitkeep, and folders above them (GITSEEN_*)
+    Map<b32>          *gitgone;   // repositories gone into, each with its tree
+    i32                githeld;   // how much of GITKEEP_MOST is used,
+    i32                gitnested; //   of GITNEST_MOST
+    i32                gitwent;   //   and of GITWALK_MOST
 };
 
 // Bump it with any change to the format, so that a binary replaced
 // under a running engine says so (sbguardwhy) rather than "bad".
-static Str const sbguardmagic = "prospero-guard 11";
+static Str const sbguardmagic = "prospero-guard 12";
 
 static Str const sandboxnames[] = {"off", "seatbelt", "bwrap", "landlock", "basecontainer"};
 
-static Str const guardpkinds = "fdcwtpkrn";
+static Str const guardpkinds = "fdcwtpkrnl";
 
 static void sbguardpaths(Buf *b, Str key, Slice<SbGuardPath> ps)
 {
@@ -355,7 +403,7 @@ static b32 sbguardgit(SbGuard *bg, Str lex, Str real)
     b32 win = bg->g.win;
     for (iz i = 0; i < bg->gitkeep.len; i++) {
         SbGuardPath *k = &bg->gitkeep[i];
-        if (k->kind != GUARDP_FILE) {
+        if (k->kind!=GUARDP_FILE && k->kind!=GUARDP_LINK) {
             if (within(k->path, lex, win) || (real.data && within(k->path, real, win))) {
                 return 1;
             }

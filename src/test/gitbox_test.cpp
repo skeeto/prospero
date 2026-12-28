@@ -431,7 +431,7 @@ static void test_gitsubs(Test *t)
         all += dirs[i].want=="repo" ? 5 : dirs[i].want=="tree" ? 3 : dirs[i].want.len>0;
     }
     {
-        GitSubs s    = gitsubs(os, a, root);
+        GitSubs s    = gitsubs(os, a, root, GITKEEP_MOST, 1);
         auto    held = [&](Str dir, Str name, i32 kind) {
             Str at = name.len ? join(a, dir, name) : dir;
             i64 n  = 0;
@@ -444,7 +444,7 @@ static void test_gitsubs(Test *t)
             Str dir  = dirs[i].dir;
             i64 repo = 0;
             for (iz k = 0; k < s.repos.len; k++) {
-                repo += s.repos[k] == dir;
+                repo += s.repos[k].git==dir && s.repos[k].common==dir;
             }
             i64 runs = held(dir, "config.worktree", GUARDP_FILE) &
                        held(dir, "commondir", GUARDP_FILE);
@@ -458,7 +458,7 @@ static void test_gitsubs(Test *t)
             expect(t, concat(a, "gitsubs ", dir), got, dirs[i].want);
         }
         expect(t, "gitsubs no more", istr(a, s.keep.len), istr(a, all));
-        GitSubs none = gitsubs(os, a, "/m/.git/hooks/modules");
+        GitSubs none = gitsubs(os, a, "/m/.git/hooks/modules", GITKEEP_MOST, 1);
         expect(t, "gitsubs none", istr(a, none.repos.len + none.keep.len), "0");
     }
 
@@ -530,7 +530,9 @@ static void test_gitsubs(Test *t)
         // Worktrees that can't be listed
         VFile *all = vfind(os, "/m/.git/worktrees", 0);
         all->shut = 1;
-        bg.gitkeep = {};
+        bg = {};
+        bg.g       = newguard(os, a, cwd, "/home/u", {}, {}, 0);
+        bg.sandbox = SANDBOX_SEATBELT;
         sandboxgit(os, a, &bg, cwd, {});
         p = sandboxplan(a, &bg, 0);
         expect(t, concat(a, "sandboxgit shut worktrees ", cwd),
@@ -556,8 +558,8 @@ static void test_gitsubs(Test *t)
     // Past the limits all of modules is held, since what is left out
     // would not be: too many of them, or of folders to look at
     struct { Str root, marks; i32 n; b32 all; } many[] = {
-        {"/a1/.git/modules", "c", GITSUBS_HELD,   0},
-        {"/a2/.git/modules", "c", GITSUBS_HELD+1, 1},
+        {"/a1/.git/modules", "c", GITKEEP_MOST,   0},
+        {"/a2/.git/modules", "c", GITKEEP_MOST+1, 1},
         {"/a3/.git/modules", "",  GITSUBS_DIRS-1, 0},
         {"/a4/.git/modules", "",  GITSUBS_DIRS,   1},
     };
@@ -568,7 +570,7 @@ static void test_gitsubs(Test *t)
             vsubmodule(big, &scratch, join(&scratch, many[i].root, istr(&scratch, k)),
                        many[i].marks);
         }
-        GitSubs s = gitsubs(big, &scratch, many[i].root);
+        GitSubs s = gitsubs(big, &scratch, many[i].root, GITKEEP_MOST, 1);
         b32 all   = s.keep.len==1 && s.keep[0].path==many[i].root && !s.repos.len;
         iz  want  = many[i].all ? 0 : many[i].marks.len*many[i].n;
         expect(t, concat(&scratch, "gitsubs limit ", many[i].root), istr(&scratch, all),
@@ -632,6 +634,7 @@ static void test_gitsums(Test *t)
         for (i32 n = 0; n < k->n; n++) {
             bg.gitkeep = push(a, bg.gitkeep, k->list[n]);
         }
+        bg.gitnow = bg.gitkeep.len;
         j->state = k->job ? JOB_RUN : JOB_DONE;
         Str text = istr(a, i+2);
         if (k->before.len) {

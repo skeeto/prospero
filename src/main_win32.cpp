@@ -1318,7 +1318,7 @@ static b32 os_mkdirs(Os *os, Arena scratch, Real path)
     return dir && CloseHandle(dir);
 }
 
-static Dirent *os_list(Os *, Arena *a, Str path, b32, b32 *part)
+static Dirent *os_list(Os *, Arena *a, Str path, i32 also, b32 *part)
 {
     b32 unused;
     part  = part ? part : &unused;
@@ -1363,8 +1363,9 @@ static Dirent *os_list(Os *, Arena *a, Str path, b32, b32 *part)
         if (fd.attr & FILE_ATTRIBUTE_DEVICE) {
             continue;
         }
-        if (fd.attr&FILE_ATTRIBUTE_REPARSE_POINT &&
-                fd.reparsetag&IO_REPARSE_TAG_NAME_SURROGATE) {
+        b32 link = fd.attr&FILE_ATTRIBUTE_REPARSE_POINT &&
+                   fd.reparsetag&IO_REPARSE_TAG_NAME_SURROGATE;
+        if (link && !(also&LIST_LINKS)) {
             continue;
         }
         iz namelen = 0;
@@ -1373,7 +1374,8 @@ static Dirent *os_list(Os *, Arena *a, Str path, b32, b32 *part)
         d->name  = fromwide(a, name, namelen);
         d->size  = (i64)fd.sizehi<<32 | fd.sizelo;
         d->mtime = unixms(fd.mtime);
-        d->isdir = !!(fd.attr & FILE_ATTRIBUTE_DIRECTORY);
+        d->isdir = !link && fd.attr&FILE_ATTRIBUTE_DIRECTORY;
+        d->link  = link;
         d->next  = head;
         head = d;
     } while (FindNextFileW(h, &fd));
@@ -5706,14 +5708,16 @@ static b32 psecleft(uz job)
 
     // Each pin held open, without FILE_SHARE_DELETE, so that it cannot
     // move while the command runs, which would carry what it protects
-    // out of its rule: one missing needs nothing, nor does a file that the
-    // user opened, which programs replace as they save it
+    // out of its rule, and a link to a folder itself, for no other to take
+    // its place: one missing needs nothing, nor does a file that the user
+    // opened, which programs replace as they save it
     for (iz i = 0; i < pol.pins.len; i++) {
         if (os_stat(os, a, pol.pins[i]).type == STAT_FILE) {
             continue;
         }
         uz h = CreateFileW(towide(&a, pol.pins[i]).data, (i32)FILE_LIST_DIRECTORY|SYNCHRONIZE,
-                           3, 0, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, 0);
+                           3, 0, OPEN_EXISTING,
+                           FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT, 0);
         i32 err = h==INVALID_HANDLE_VALUE ? GetLastError() : 0;
         if (err && err!=ERROR_FILE_NOT_FOUND && err!=ERROR_PATH_NOT_FOUND) {
             Str msg = concat(&a, concat(&a, "a protected folder could not be held (",

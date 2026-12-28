@@ -225,8 +225,9 @@ struct GitBox {
     SbGuard    bg;     // the session's part of the guard
     Str        guard;  // the guard file
     Str        state;  // where bwrap's host leaves its mark (shpending)
-    Slice<Str> keep;   // git's control files that the backend may not hold
+    Slice<SbGuardPath> keep;  // git's control files that the backend may not hold
     Slice<u64> sums;   // and what they held before the job (gitboxloose)
+    GitKnown   known;  // the repositories that git goes into, before it
 };
 
 static GitBox gitboxparse(Arena *a, Json *j, Str errpath)
@@ -370,9 +371,12 @@ static void gitstores(Os *os, Arena *a, SbGuard *bg, Str dir)
 {
     static Str const names[] = {"lfs", "annex", "objects"};
     Str     modules = join(a, dir, "modules");
-    GitSubs subs    = sbreal(os, a, modules)==modules ? gitsubs(os, a, modules) : GitSubs{};
+    GitSubs subs    = {};
+    if (sbreal(os, a, modules) == modules) {
+        subs = gitsubs(os, a, modules, GITKEEP_MOST, 0);
+    }
     for (iz i = -1; i < subs.repos.len; i++) {
-        Str git = i<0 ? dir : subs.repos[i];
+        Str git = i<0 ? dir : subs.repos[i].git;
         for (Str name : names) {
             Str store = join(a, git, name);
             if (os_stat(os, *a, store).type==STAT_DIR && sbreal(os, a, store)==store &&
@@ -431,8 +435,9 @@ static Str gitboxread(Os *os, Arena *a, Arena scratch, GitBox *b, Str root,
     return gitboxwrite(os, scratch, b, &bg);
 }
 
-// What a job changed of git's control files, which the Linux backends may
-// leave to be changed (shgitsnap), for a note, in a, else null.
+// What a job changed of git's control files that the sandbox may not hold
+// (shgitheld), or left for git to find (gitleft), for a note, in a, else
+// null.
 static Str gitboxloose(Os *os, Arena *a, Arena scratch, GitBox *b)
 {
     Buf n(a, 256);
@@ -440,13 +445,15 @@ static Str gitboxloose(Os *os, Arena *a, Arena scratch, GitBox *b)
         if (shgitsum(os, scratch, b->keep[i]) != b->sums[i]) {
             print(&n, n.len ? Str(", ") : Str("A hook or filter of the repository's "
                                               "changed "));
-            print(&n, b->keep[i]);
+            print(&n, b->keep[i].path);
         }
     }
     if (n.len) {
         print(&n, ", which git runs outside any sandbox and this system's cannot hold: "
                   "look at it before running git.");
     }
+    gitleftsay(&n, gitleft(os, 0, &scratch, &b->known),
+               "A hook or filter of the repository's left ", ": look at it before running git.");
     return finish(&n);
 }
 
@@ -546,12 +553,15 @@ static Str gitboxwork(Os *os, Arena *a, Arena scratch, GitBox *b, Str main, Str 
 
     b->keep = {};
     b->sums = {};
-    b32 loose = bg.sandbox==SANDBOX_BWRAP || bg.sandbox==SANDBOX_LANDLOCK;
-    for (iz i = 0; loose && i < bg.gitkeep.len; i++) {
-        Str path = clone(a, bg.gitkeep[i].path);
-        b->keep = push(a, b->keep, path);
-        b->sums = push(a, b->sums, shgitsum(os, scratch, path));
+    for (iz i = 0; i < bg.gitkeep.len; i++) {
+        SbGuardPath k = bg.gitkeep[i];
+        if (!shgitheld(bg.sandbox, k.kind)) {
+            k.path  = clone(a, k.path);
+            b->keep = push(a, b->keep, k);
+            b->sums = push(a, b->sums, shgitsum(os, scratch, k));
+        }
     }
+    gitknow(os, a, scratch, &b->known, &bg, 0);
     return gitboxwrite(os, scratch, b, &bg);
 }
 

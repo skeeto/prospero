@@ -382,10 +382,14 @@ static SandboxPlan sandboxplan(Arena *a, SbGuard *bg, i32 platform)
         for (iz i = 0; i < bg->gitkeep.len; i++) {
             // One that is there needs no folding: it is matched by its true
             // name. Seatbelt takes its time over each regex, and a
-            // repository may have many worktrees
+            // repository may have many worktrees. A link is its own only to
+            // Seatbelt: a mount, or BaseContainer's rule, is where it leads
             SbGuardPath *k = &bg->gitkeep[i];
-            sbrule(&w, k->path, k->kind!=GUARDP_FILE, SBR_DENY, 3,
-                   k->kind!=GUARDP_DIRNOW, 1);
+            b32 now  = k->kind==GUARDP_DIRNOW || k->kind==GUARDP_LINK;
+            b32 tree = k->kind==GUARDP_DIR    || k->kind==GUARDP_DIRNOW;
+            if (k->kind!=GUARDP_LINK || p.backend==SANDBOX_SEATBELT) {
+                sbrule(&w, k->path, tree, SBR_DENY, 3, !now, 1);
+            }
         }
     }
     for (iz i = 0; i < bg->keys.len; i++) {
@@ -411,7 +415,7 @@ static SandboxPlan sandboxplan(Arena *a, SbGuard *bg, i32 platform)
     }
     p.writes  = sbsorted(&w, *a);
     p.reads   = sbsorted(&r, *a);
-    p.gitkeep = bg->gitkeep;
+    p.gitkeep = bypass ? Slice<SbGuardPath>{} : bg->gitkeep;
 
     // Pins: each writable folder above a protected path, which a rename
     // would carry it out of its rule; and each folder opened for writes,
@@ -1618,7 +1622,7 @@ static void sbsockets(Arena *a, Os *os, SandboxPlan *p, Slice<SbPoint> *ps)
             for (; n>1 && s->path[n-1]!='/'; n--) {}
             Str dir    = n>1 ? takehead(s->path, n-1) : Str("/");
             Str prefix = cuthead(s->path, n);
-            for (Dirent *d = os_list(os, a, dir, 1); d; d = d->next) {
+            for (Dirent *d = os_list(os, a, dir, LIST_SOCKETS); d; d = d->next) {
                 if (startswith(d->name, prefix)) {
                     sbpoint(a, ps, sbjoin(a, dir, d->name), d->isdir, SBM_HIDE);
                 }
@@ -1632,7 +1636,8 @@ static void sbsockets(Arena *a, Os *os, SandboxPlan *p, Slice<SbPoint> *ps)
 // /proc/PID/root (the host's fence, sandbox.cpp's callers). A path that
 // must be held but is missing, inside a writable mount, gets an empty
 // read-only folder or file (which bwrap leaves behind, empty); what
-// stays unheld goes to gaps. One missing under a read-only mount needs
+// stays unheld goes to gaps, as do git's links, since a mount would be on
+// what they lead to. One missing under a read-only mount needs
 // nothing, nor does a missing socket, with no service behind it.
 static Slice<Str> sandboxbwrap(Arena *a, Os *os, SandboxPlan *p, b32 pidns, Slice<Str> *gaps)
 {
@@ -1781,6 +1786,11 @@ static Slice<Str> sandboxbwrap(Arena *a, Os *os, SandboxPlan *p, b32 pidns, Slic
         arg("--remount-ro");
         arg(remount[i]);
     }
+    for (iz i = 0; i < p->gitkeep.len; i++) {
+        if (p->gitkeep[i].kind == GUARDP_LINK) {
+            *gaps = push(a, *gaps, p->gitkeep[i].path);  // no mount is on a link
+        }
+    }
     if (p->cwd.len) {
         arg("--chdir");
         arg(p->cwd);
@@ -1882,7 +1892,8 @@ static void sbllwalk(SbLLWalk *w, Str dir, i32 state, i32 depth)
     if (!w->write && sbllgood(w, state)) {
         sbllrule(w, dir, LL_READ_DIR);  // names show, their contents not
     }
-    for (Dirent *d = os_list(w->os, w->a, dir, 1); d && !w->ll->err.len; d = d->next) {
+    Dirent *list = os_list(w->os, w->a, dir, LIST_SOCKETS);
+    for (Dirent *d = list; d && !w->ll->err.len; d = d->next) {
         Str c   = sbjoin(w->a, dir, d->name);
         b32 has = 0;
         for (iz i = 0; i<w->ps.len && !has; i++) {
@@ -1997,7 +2008,8 @@ static SandboxLandlock sandboxlandlock(Arena *a, Os *os, SandboxPlan *p, i32 abi
 // show, as under Seatbelt, so that git, which stats each folder above a
 // repository, and fails on a refusal, still works there; its files'
 // contents stay out. A host without fs_enumerate denies it. Pins are
-// left to the host, which holds each open, so that it cannot move.
+// left to the host, which holds each open, so that it cannot move, as it
+// does git's links, themselves and not what they lead to.
 
 struct PsecPolicy {
     Slice<Str> rw;      // Win32 paths, \\?\ past MAX_PATH
@@ -2175,6 +2187,11 @@ static PsecPolicy sandboxpsec(Arena *a, Os *os, SandboxPlan *p, Slice<Str> drive
     }
     for (iz i = 0; i < p->pins.len; i++) {
         r.pins = push(a, r.pins, psecpath(a, p->pins[i]));
+    }
+    for (iz i = 0; i < p->gitkeep.len; i++) {
+        if (p->gitkeep[i].kind == GUARDP_LINK) {
+            r.pins = push(a, r.pins, psecpath(a, p->gitkeep[i].path));
+        }
     }
     r.egress = !(p->net & SBNET_LOCALHOST);
     r.caps   = psecnetcaps[p->net & 3];

@@ -975,8 +975,9 @@ struct Session {
     i32          shboxmode; //   and mode (GUARD_*)
     i32          shnet;     // the last sandboxed command's network, SBNET_*
     b32          sbtold;    // told what the sandbox lets programs write
-    Slice<Str>   shgitkeep; // git's control files, which the Linux backends
-    Slice<u64>   shgitsum;  //   leave to the hook, summed before a run
+    Slice<SbGuardPath> shgitkeep; // git's control files, held in a run, and
+    Slice<u64>   shgitsum;  //   sums of those that its sandbox may not hold, else 0
+    GitKnown     gitknown;  // the repositories that git goes into from here
     Str          movedfrom; // the folder of the session it forked from into
                             // this one's (fork {cwd}), else null
     b32          wtfresh;   // its worktree made since its guard was built
@@ -6962,19 +6963,19 @@ struct PatchGuard {
     GuardPath deny;  // in Bypass, a file the user denied: refused
 };
 
-static b32 gitcontrol(Session *, Arena, GuardPath *);
+static b32 gitcontrol(Session *, Arena *, SbGuard **, GuardPath *);
 
 // Whether a change of a path judged is asked about every time.
-static b32 patchasks(Session *s, Arena scratch, GuardPath *gp)
+static b32 patchasks(Session *s, Arena *a, SbGuard **git, GuardPath *gp)
 {
     Str at = guardreal(gp).path;
-    return (cfgfile(s, scratch, at) && !cfggranted(s, scratch, at)) ||
-           gitcontrol(s, scratch, gp);
+    return (cfgfile(s, *a, at) && !cfggranted(s, *a, at)) || gitcontrol(s, a, git, gp);
 }
 
 static PatchGuard patchguard(Session *s, Arena *a, Patch *p, GuardPath *allowed)
 {
-    PatchGuard r = {};
+    PatchGuard r   = {};
+    SbGuard   *git = 0;
     for (iz i = 0; i < p->files.len; i++) {
         PatchFile *f = &p->files[i];
         for (i32 k = 0; k < 2; k++) {
@@ -6997,8 +6998,8 @@ static PatchGuard patchguard(Session *s, Arena *a, Patch *p, GuardPath *allowed)
             }
             GuardPath own = g;  // itself, where a link goes
             own.real = g.link;
-            g.config = !bypassing(s) && (patchasks(s, *a, &g) ||
-                                         (g.link.data && patchasks(s, *a, &own)));
+            g.config = !bypassing(s) && (patchasks(s, a, &git, &g) ||
+                                         (g.link.data && patchasks(s, a, &git, &own)));
             // Bypass, turned on as the user was asked, refuses what it does
             if ((g.inside && !g.config) || (ok && !bypassing(s)) || g.path==r.out.path ||
                     isplanfile(s, g.path)) {
@@ -7148,10 +7149,12 @@ static PathPre pathpre(Session *s, Arena *a, b32 read, Str who, Str path,
     b32 mine = isplanfile(s, r.gp.path) ||  // the harness's own file
                (read && !r.gp.deny.data && ancestorplan(s, r.gp.real));
     b32 plan = planning(s) && !read;  // refused
-    Str at   = guardreal(&r.gp).path;
+    Str      at  = guardreal(&r.gp).path;
+    Arena    t   = *a;
+    SbGuard *git = 0;
     r.gp.config = !read && !mine && !plan && !bypass &&
-                  ((cfgfile(s, *a, at) && !cfggranted(s, *a, at)) ||
-                   gitcontrol(s, *a, &r.gp));
+                  ((cfgfile(s, t, at) && !cfggranted(s, t, at)) ||
+                   gitcontrol(s, &t, &git, &r.gp));
     b32 ask = (!r.gp.inside || r.gp.config) && !mine && !plan && !bypass;
     r.how = ask ? PV_ASK : PV_RUN;
     return r;
@@ -9712,7 +9715,7 @@ static Slice<SbGuardPath> sandboxnetsockets(Engine *e, Arena *a)
         // GNUPGHOME's are in a folder of its own there, d.HASH
         Str gpg = join(a, dirs[i], "gnupg");
         file(join(a, gpg, "S.dirmngr"));
-        for (Dirent *d = os_list(e->os, a, gpg, 1); d; d = d->next) {
+        for (Dirent *d = os_list(e->os, a, gpg, LIST_SOCKETS); d; d = d->next) {
             if (d->isdir) {
                 file(join(a, join(a, gpg, d->name), "S.dirmngr"));
             }
@@ -9788,7 +9791,7 @@ static Slice<SbGuardPath> sandboxruntime(Engine *e, Arena *a)
             }
         };
         auto named = [&](Str prefix) {
-            for (Dirent *d = os_list(e->os, a, rundir, 1); d; d = d->next) {
+            for (Dirent *d = os_list(e->os, a, rundir, LIST_SOCKETS); d; d = d->next) {
                 if (startswith(d->name, prefix)) {
                     keep(join(a, rundir, d->name));
                 }
@@ -9887,15 +9890,73 @@ static SbGuardPath const gitrecords[] = {
     {"gitdir",          GUARDP_FILE},
 };
 
-// A git directory's submodules (gitsubs), all real paths.
-struct GitSubs {
-    Slice<Str>         repos;  // their own git directories
-    Slice<SbGuardPath> keep;   // what of theirs sandboxed programs may not write
+// All that a session's list has room for, however many repositories
+// there are, for bwrap takes 9000 arguments, and Seatbelt 1500 rules
+// (SB_MAXRULES) if it is not to take seconds.
+enum : i32 {
+    GITKEEP_MOST = 500,   // folders with something held or held in place, and links
+    GITNEST_MOST = 100,   // repositories that an index names, among them
+    GITSUBS_DIRS = 2048,  // folders of one modules folder looked at
+    GITSKIP_DIRS = 256,   // and of those that a sparse index leaves out
+    GITWALK_MOST = 4096,  // repositories gone into
 };
 
 enum : i32 {
-    GITSUBS_HELD = 500,   // folders with something held: bwrap takes 9000 arguments
-    GITSUBS_DIRS = 2048,  // folders looked at
+    GITSEEN_ABOVE = 1<<30,  // a folder above what is held, itself held in place
+    GITSEEN_DONE  = 1<<29,  // a git directory whose list is made
+};
+
+// Keep path, a real one, from sandboxed programs, once.
+static void gitput(Arena *a, SbGuard *bg, Str path, i32 kind)
+{
+    i32 *seen = upsert(&bg->gitseen, path, a);
+    if (path.len && !(*seen & 1<<kind)) {  // null: its links go round
+        *seen |= 1 << kind;
+        bg->gitkeep  = push(a, bg->gitkeep, SbGuardPath{path, kind});
+        bg->githeld += kind == GUARDP_LINK;
+    }
+}
+
+// Where path leads, be anything there or not, by its real path. Each
+// link on the way goes in links.
+static Str gitway(Os *os, Arena *a, Str path, Slice<Str> *links)
+{
+    Str real = gitreal(os, a, path);
+    if (HOST_WINDOWS ? equalfold(real, path) : real==path) {
+        return real;
+    }
+    Str to = gitlinkway(os, a, path, links);
+    return real.len ? real : to;
+}
+
+// The same, each of the links kept.
+static Str gitwaykept(Os *os, Arena *a, SbGuard *bg, Str path)
+{
+    Slice<Str> links = {};
+    Str        r     = gitway(os, a, path, &links);
+    for (iz i = 0; i < links.len; i++) {
+        gitput(a, bg, links[i], GUARDP_LINK);
+    }
+    return r;
+}
+
+// Where one of git's control files is, name in dir, a real folder of
+// which list is what it has: missing, itself, or where a link leads.
+static Str gitcontrolat(Os *os, Arena *a, Str dir, Dirent *list, Str name, Slice<Str> *links)
+{
+    Dirent *d  = list;
+    Str     at = join(a, dir, name);
+    for (; d && d->name!=name; d = d->next) {}
+    b32 as = d ? !d->link : os_stat(os, *a, at).type==STAT_MISSING;
+    return as ? at : gitway(os, a, at, links);
+}
+
+// A git directory's submodules (gitsubs), all real paths.
+struct GitSubs {
+    Slice<GitRepo>     repos;  // each, but not where its files are
+    Slice<SbGuardPath> keep;   // what of theirs sandboxed programs may not write
+    Slice<Str>         shut;   // folders that could not be looked through, held whole
+    i32                held;   // how much of GITKEEP_MOST that is
 };
 
 // The submodules in modules, a git directory's folder for them, its real
@@ -9907,8 +9968,9 @@ enum : i32 {
 // held once found, or a HEAD. Only in one with a config are git's own
 // folders passed over, so none may be made in a folder that is just part
 // of a name. A folder that can't be listed, as its permissions may say, is
-// held whole; past the limits all of modules is. Links are not followed.
-static GitSubs gitsubs(Os *os, Arena *a, Str modules)
+// held whole; past the limits, of which room is left, all of modules is.
+// Links are followed only with follow, as git does, and held.
+static GitSubs gitsubs(Os *os, Arena *a, Str modules, i32 room, b32 follow)
 {
     static Str const gits[] = {
         "annex", "branches", "hooks", "info", "lfs", "logs", "objects", "refs",
@@ -9922,27 +9984,31 @@ static GitSubs gitsubs(Os *os, Arena *a, Str modules)
     };
     GitSubs     r     = {};
     Slice<Look> todo  = {};
+    Slice<Look> far   = {};  // by a link, after all the others
     Slice<Str>  parts = {};
-    iz          held  = 0;
-    // A name in a real folder, list what is there: real too if it is
-    // listed, which no link is, or missing
+    Slice<Str>  links = {};
+    Map<b32>   *seen  = 0;
     auto keep = [&](Str dir, Dirent *list, SbGuardPath k) {
-        Dirent *d  = list;
-        Str     at = join(a, dir, k.path);
-        for (; d && d->name!=k.path; d = d->next) {}
-        k.path = d || os_stat(os, *a, at).type==STAT_MISSING ? at : sbreal(os, a, at);
+        k.path = gitcontrolat(os, a, dir, list, k.path, &links);
         r.keep = push(a, r.keep, k);
     };
     todo = push(a, todo, Look{modules, NAMES, {}});
-    for (iz i = 0; i<todo.len && todo.len<=GITSUBS_DIRS && held<=GITSUBS_HELD; i++) {
+    for (iz i = 0; i<todo.len && todo.len<=GITSUBS_DIRS && r.held+links.len<=room; i++) {
         Look    at   = todo[i];
         b32     part = 0;
-        Dirent *list = os_list(os, a, at.dir, 0, &part);
+        Dirent *list = os_list(os, a, at.dir, follow ? (i32)LIST_LINKS : 0, &part);
         b32     conf = 0;
         b32     head = 0;
+        b32     away = 0;
+        auto is = [&](Str name, Str want) {  // to the file system, which may fold case
+            Arena t    = *a;
+            Str   path = equalfold(name, want) ? join(&t, at.dir, want) : Str{};
+            return name==want || (path.len && os_stat(os, t, path).type!=STAT_MISSING);
+        };
         for (Dirent *d = list; d; d = d->next) {
-            conf |= !d->isdir && d->name=="config";
-            head |= !d->isdir && d->name=="HEAD";
+            conf |= !d->isdir && is(d->name, "config");
+            head |= !d->isdir && is(d->name, "HEAD");
+            away |= is(d->name, "commondir");
         }
         b32 repo = at.kind==NAME && (conf || head);
         b32 git  = repo && conf;
@@ -9953,29 +10019,36 @@ static GitSubs gitsubs(Os *os, Arena *a, Str modules)
                 if (!k) {
                     parts = push(a, parts, up);
                     keep(up, 0, gitruns[0]);
-                    held++;
+                    r.held++;
                 }
             }
         }
+        if (follow) {
+            *upsert(&seen, at.dir, a) = 1;
+        }
         if (part) {
             r.keep = push(a, r.keep, SbGuardPath{at.dir, GUARDP_DIRNOW});
-            held++;
-            continue;
+            r.shut = push(a, r.shut, at.dir);
+            r.held++;
+            list = 0;
         } else if (repo) {
-            r.repos = push(a, r.repos, at.dir);
+            GitRepo g = {};
+            g.git    = at.dir;
+            g.common = away ? gitcommonof(os, a, at.dir) : at.dir;
+            r.repos  = push(a, r.repos, g);
             for (SbGuardPath k : gitruns) {
                 keep(at.dir, list, k);
             }
-            held++;
+            r.held++;
         } else if (at.kind == TREE) {
             for (SbGuardPath k : gitrecords) {
                 keep(at.dir, list, k);
             }
-            held++;
+            r.held++;
         }
         for (Dirent *d = list; d; d = d->next) {
             Look next = {join(a, at.dir, d->name), NAME, at.base};
-            b32  skip = !d->isdir;
+            b32  skip = !d->isdir && !d->link;
             for (iz k = 0; git && !skip && k<countof(gits); k++) {
                 skip = d->name == gits[k];
             }
@@ -9990,20 +10063,285 @@ static GitSubs gitsubs(Os *os, Arena *a, Str modules)
             } else if (repo || at.kind==NAMES) {
                 next.base = at.dir;
             }
-            if (!skip) {
+            if (!skip && d->link) {
+                far = push(a, far, next);
+            } else if (!skip) {
+                todo = push(a, todo, next);
+            }
+        }
+        while (i+1==todo.len && far.len) {
+            Look next = far[far.len-1];
+            iz   had  = links.len;
+            far.len--;
+            next.dir  = gitway(os, a, next.dir, &links);
+            next.base = parentdir(next.dir);
+            if (os_stat(os, *a, next.dir).type != STAT_DIR) {
+                links.len = had;  // a repository there would be a new one
+            } else if (!upsert(&seen, next.dir, (Arena *)0)) {
                 todo = push(a, todo, next);
             }
         }
     }
-    if (todo.len>GITSUBS_DIRS || held>GITSUBS_HELD) {
+    r.held += (i32)links.len;
+    if (todo.len>GITSUBS_DIRS || r.held>room) {
         r = {};
         r.keep = push(a, r.keep, SbGuardPath{modules, GUARDP_DIRNOW});
+        r.shut = push(a, r.shut, modules);
+        r.held = 1;
+        return r;
+    }
+    for (iz i = 0; i < links.len; i++) {
+        r.keep = push(a, r.keep, SbGuardPath{links[i], GUARDP_LINK});
     }
     return r;
 }
 
+// The repositories that git goes into by itself, as they are found, to
+// look at the index of each in turn.
+struct GitWalk {
+    Os            *os;
+    Arena         *a;
+    SbGuard       *bg;
+    Slice<GitRepo> todo;
+    i32            skipped;  // of GITSKIP_DIRS
+};
+
+// What is left of GITKEEP_MOST. Landlock, which only has it summed, has
+// no limit but the time that takes.
+static i32 gitroom(SbGuard *bg)
+{
+    i32 most = bg->sandbox==SANDBOX_LANDLOCK ? 4*GITKEEP_MOST : GITKEEP_MOST;
+    return bg->githeld<most ? most-bg->githeld : 0;
+}
+
+static GitRepo *gitrepoof(SbGuard *bg, Str git)
+{
+    iz *i = upsert(&bg->gitat, git, (Arena *)0);
+    return i ? &bg->gitrepos[*i-1] : 0;
+}
+
+static void gitfound(GitWalk *w, GitRepo r)
+{
+    GitRepo *had = gitrepoof(w->bg, r.git);
+    if (!had) {
+        r.from = (i32)w->bg->gitfrom.len - 1;
+        w->bg->gitrepos = push(w->a, w->bg->gitrepos, r);
+        *upsert(&w->bg->gitat, r.git, w->a) = w->bg->gitrepos.len;
+    } else if (!had->common.len) {  // gitunseen's
+        r.from = had->from;
+        r.odd  = had->odd;
+        *had   = r;
+    } else if (!had->at.len) {
+        had->at = r.at;
+    }
+    w->todo = push(w->a, w->todo, r);
+}
+
+// Something that may lead to more, but it can't be told, as a program may
+// have seen to: a .git file, or with whole a folder, held whole.
+static void gitunseen(GitWalk *w, Str path, b32 whole)
+{
+    GitRepo r = {};
+    r.git  = path;
+    r.odd  = path;
+    r.kept = 1;
+    if (!gitrepoof(w->bg, path)) {
+        gitfound(w, r);
+        w->todo.len--;  // nothing to look at
+    }
+    if (whole) {
+        gitput(w->a, w->bg, path, GUARDP_DIRNOW);
+        w->bg->gitwhole = push(w->a, w->bg->gitwhole, path);
+        w->bg->githeld++;
+    }
+}
+
+// Keep the control files that names lists of a git directory, dir, and
+// its submodules, the folders above it held in place: whether it did, or
+// had, as there may be no room for a nested one.
+static b32 gitkeepdir(GitWalk *w, Str dir, SbGuardPath const *names, iz len, b32 nested)
+{
+    Os      *os   = w->os;
+    Arena   *a    = w->a;
+    SbGuard *bg   = w->bg;
+    i32     *seen = upsert(&bg->gitseen, dir, a);
+    if (*seen & GITSEEN_DONE) {
+        return 1;
+    }
+    i32 need = 1;
+    for (i32 pass = 0; pass < 2; pass++) {
+        for (Str up = parentdir(dir); up.len > 1; up = parentdir(up)) {
+            i32 *above = upsert(&bg->gitseen, up, a);
+            if (*above & GITSEEN_ABOVE) {
+                break;
+            }
+            need   += !pass;
+            *above |= pass ? (i32)GITSEEN_ABOVE : 0;
+        }
+        if (nested && (bg->gitnested>=GITNEST_MOST || need>gitroom(bg))) {
+            return 0;
+        }
+    }
+    *seen |= GITSEEN_DONE;
+    bg->githeld   += need;
+    bg->gitnested += nested;
+
+    Slice<Str> links = {};
+    b32        part  = 0;
+    Dirent    *list  = os_list(os, a, dir, LIST_LINKS, &part);
+    if (part) {
+        gitunseen(w, dir, 1);
+        return 1;
+    }
+    for (iz i = 0; i < len; i++) {
+        gitput(a, bg, gitcontrolat(os, a, dir, list, names[i].path, &links), names[i].kind);
+    }
+    Str modules = gitcontrolat(os, a, dir, list, "modules", &links);
+    for (iz i = 0; i < links.len; i++) {
+        gitput(a, bg, links[i], GUARDP_LINK);
+    }
+    GitSubs subs = gitsubs(os, a, modules, gitroom(bg), 1);
+    for (iz i = 0; i < subs.keep.len; i++) {
+        gitput(a, bg, subs.keep[i].path, subs.keep[i].kind);
+        subs.held -= subs.keep[i].kind == GUARDP_LINK;  // which gitput counts
+    }
+    bg->githeld += subs.held;
+    for (iz i = 0; i < subs.shut.len; i++) {
+        gitunseen(w, subs.shut[i], 1);
+    }
+    for (iz i = 0; i < subs.repos.len; i++) {
+        GitRepo r = subs.repos[i];
+        r.kept = 1;
+        if (r.common != r.git) {
+            gitkeepdir(w, r.common, gitruns, countof(gitruns), 0);
+        }
+        gitfound(w, r);
+    }
+    return 1;
+}
+
+// What git finds in the folder at, which the index of a repository names
+// as one, its files in tree: kept too, as many as there is room for.
+static void gitvisit(GitWalk *w, Str at, Str tree)
+{
+    Os      *os     = w->os;
+    Arena   *a      = w->a;
+    SbGuard *bg     = w->bg;
+    Str      dotgit = join(a, at, ".git");
+    i32      type   = os_stat(os, *a, dotgit).type;
+    if (bg->asking && type!=STAT_DIR) {
+        bg->gitasks = push(a, bg->gitasks, SbGuardPath{dotgit, GUARDP_DIR});
+    }
+    if (type!=STAT_DIR && type!=STAT_FILE) {
+        Str shut = gitshut(os, *a, tree, at);
+        if (shut.len) {
+            gitunseen(w, shut, 1);
+        }
+        return;
+    }
+    Slice<Str> links = {};
+    GitRepo    r     = {};
+    b32        bad   = 0;
+    r.git = gitway(os, a, dotgit, &links);
+    if (type == STAT_FILE) {
+        Str to = gitpathin(os, a, at, ".git", "gitdir: ", &bad);
+        r.git = to.len ? gitway(os, a, to, &links) : Str{};
+    }
+    if (!r.git.len || os_stat(os, *a, r.git).type!=STAT_DIR) {
+        // git stops at it, for as long as it is so
+        if (bad || gitshut(os, *a, {}, r.git).len) {
+            gitunseen(w, dotgit, 0);
+        }
+        return;
+    }
+    r.common = gitcommonof(os, a, r.git, &bad);
+    r.odd    = bad ? join(a, r.git, "commondir") : Str{};
+    r.at     = gitreal(os, a, at);
+    for (iz i = 0; i<bg->gitwhole.len && !r.kept; i++) {
+        r.kept = within(bg->gitwhole[i], r.git, HOST_WINDOWS);
+    }
+    if (r.kept) {
+        r.kept = bg->sandbox != SANDBOX_LANDLOCK;  // which holds no folder whole
+    } else if (!gitrepoof(bg, r.git)) {
+        r.kept = gitkeepdir(w, r.common, gitruns, countof(gitruns), 1) &&
+                 (r.common==r.git ||
+                  gitkeepdir(w, r.git, gitrecords, countof(gitrecords), 1));
+    }
+    for (iz i = 0; i<links.len && gitroom(bg); i++) {
+        gitput(a, bg, links[i], GUARDP_LINK);
+    }
+    gitfound(w, r);
+}
+
+// Go into each repository found, and on into those that its index names,
+// as git's status, diff and commit do by themselves.
+static void gitwalk(GitWalk *w)
+{
+    Os      *os = w->os;
+    Arena   *a  = w->a;
+    SbGuard *bg = w->bg;
+    for (iz i = 0; i < w->todo.len; i++) {
+        GitRepo  q = w->todo[i];
+        GitRepo *r = gitrepoof(bg, q.git);
+        if (!r->hash) {
+            GitForm f = gitform(os, a, r->git, r->common);
+            r->hash = f.hash;
+            r->tree = f.tree.len ? gitreal(os, a, f.tree) : Str{};
+            r->told = !!f.tree.len;
+        }
+        Str tree = r->told ? r->tree : q.at;
+        if (!tree.len) {
+            continue;
+        }
+        r->tree = tree;
+        b32 *gone = upsert(&bg->gitgone, concat(a, concat(a, q.git, Str{(u8 *)"", 1}), tree), a);
+        if (*gone) {
+            continue;
+        }
+        *gone = 1;
+        GitIndex x = gitindex(os, a, q.git, r->hash);
+        if (++bg->gitwent > GITWALK_MOST) {
+            x = {{}, 1};
+        }
+        for (Cut c = cut(x.names, 0); c.ok; c = cut(c.tail, 0)) {
+            Str name = cuthead(c.head, 1);
+            name = endswith(name, "/") ? cuttail(name, 1) : name;  // as a folder's does
+            Str at = join(a, tree, name);
+            if (c.head[0] == 'r') {
+                gitvisit(w, at, tree);
+                continue;
+            }
+            // One that a sparse index leaves out, but if it is there, git
+            // reads again what it had
+            Slice<Str> dirs = {};
+            dirs = push(a, dirs, at);
+            for (iz k = 0; k<dirs.len && !x.odd; k++) {
+                b32 part = 0;
+                for (Dirent *d = os_list(os, a, dirs[k], LIST_LINKS, &part); d; d = d->next) {
+                    if (equalfold(d->name, ".git")) {
+                        gitvisit(w, dirs[k], tree);
+                    } else if (d->isdir) {
+                        dirs = push(a, dirs, join(a, dirs[k], d->name));
+                    }
+                }
+                if (part) {
+                    gitunseen(w, dirs[k], 1);
+                }
+                x.odd |= ++w->skipped > GITSKIP_DIRS;
+            }
+        }
+        r = gitrepoof(bg, q.git);
+        if (x.odd && !r->odd.len) {
+            r->odd = join(a, q.git, "index");
+        }
+    }
+    w->todo.len = 0;
+}
+
 // git's control files for the repository holding dir, which git runs
-// unsandboxed (hooks, config), and a git dir sandboxed programs may
+// unsandboxed (hooks, config), and of those that git goes into from it by
+// itself, its submodules and any other that an index names (gitrepos has
+// them all); and a git dir sandboxed programs may
 // write: a linked worktree's when it is Prospero's own worktree, mine,
 // or git's back-link names this one, never on a file's word alone that a
 // command could have written, while a protection may rest on one; and
@@ -10019,10 +10357,23 @@ static void sandboxgit(Os *os, Arena *a, SbGuard *bg, Str dir, Str mine, Str mak
     Str top   = sbreal(os, a, dir);
     Str start = top;
     Str g     = {};
+    bg->gitfrom = push(a, bg->gitfrom, start);
+    if (bg->asking && start.len) {
+        Str dotgit = join(a, start, ".git");
+        if (os_stat(os, *a, dotgit).type == STAT_MISSING) {
+            bg->gitasks = push(a, bg->gitasks, SbGuardPath{dotgit, GUARDP_DIR});
+        }
+    }
+    GitWalk w = {};
+    w.os = os;
+    w.a  = a;
+    w.bg = bg;
     for (i32 n = 0; top.len && n < 64; n++) {
         g = gitdirat(os, a, top, win);
         if (g.len) {
             break;
+        } else if (gitshut(os, *a, top, top).len) {
+            gitunseen(&w, top, 1);
         }
         Str up = parentdir(top);
         if (!up.len || up==top) {
@@ -10033,41 +10384,21 @@ static void sandboxgit(Os *os, Arena *a, SbGuard *bg, Str dir, Str mine, Str mak
     if (!g.len) {
         return;
     }
-    Str dotgit = join(a, top, ".git");
-    g = sbreal(os, a, g);
-    Str c = g;
-    Str common = gitline(os, a, join(a, g, "commondir"));
-    if (common.len) {
-        c = sbreal(os, a, normpath(a, g, common, win));
+    // Where git finds it, else where what it can't take may have meant
+    Str dotgit = gitwaykept(os, a, bg, join(a, top, ".git"));
+    b32 file   = os_stat(os, *a, dotgit).type == STAT_FILE;
+    Str to     = file ? gitpathin(os, a, top, ".git", "gitdir: ") : dotgit;
+    to = to.len ? gitwaykept(os, a, bg, to) : to;
+    g  = to.len ? to : sbreal(os, a, g);
+    Str c = gitpathin(os, a, g, "commondir", {});
+    c = c.len ? gitwaykept(os, a, bg, c) : c;
+    c = c.len ? c : g;
+    if (g != c) {
+        // First, as it has submodules of its own, which there is to be room for
+        gitkeepdir(&w, g, gitrecords, countof(gitrecords), 0);
     }
-    // A git directory and its submodules, but for what is there from the
-    // call for another of the session's folders
-    iz   had   = bg->gitkeep.len;
-    auto known = [&](Str path) {
-        iz i = 0;
-        for (; i<had && bg->gitkeep[i].path!=path; i++) {}
-        return i < had;
-    };
-    auto keep     = [&](Str path, i32 kind) { sbpath(os, a, &bg->gitkeep, path, kind); };
-    auto keepsubs = [&](Str d) {
-        GitSubs subs = gitsubs(os, a, sbreal(os, a, join(a, d, "modules")));
-        for (iz i = 0; i < subs.keep.len; i++) {
-            if (!known(subs.keep[i].path)) {
-                bg->gitkeep = push(a, bg->gitkeep, subs.keep[i]);
-            }
-        }
-    };
-    auto keepgit = [&](Str d, auto &names) {
-        if (known(join(a, d, names[0].path))) {
-            return;
-        }
-        for (SbGuardPath k : names) {
-            keep(join(a, d, k.path), k.kind);
-        }
-        keepsubs(d);
-    };
-    keepgit(c, gitruns);
-    Str all    = join(a, c, "worktrees");
+    gitkeepdir(&w, c, gitruns, countof(gitruns), 0);
+    Str all    = gitwaykept(os, a, bg, join(a, c, "worktrees"));
     Str made   = making.len ? sbreal(os, a, join(a, making, ".git")) : Str{};
     Str its    = {};  // the record of making that is there
     b32 byname = making.len && bg->sandbox==SANDBOX_SEATBELT;
@@ -10075,45 +10406,51 @@ static void sandboxgit(Os *os, Arena *a, SbGuard *bg, Str dir, Str mine, Str mak
     b32 part   = 0;
     for (Dirent *d = os_list(os, a, all, 0, &part); d; d = d->next) {
         Str at   = join(a, all, d->name);
-        Str w    = sbreal(os, a, at);
-        Str back = made.len ? gitline(os, a, join(a, w, "gitdir")) : Str{};
-        if (!d->isdir || w==g) {
+        Str rec  = sbreal(os, a, at);
+        Str back = made.len ? gitline(os, a, join(a, rec, "gitdir")) : Str{};
+        if (!d->isdir || rec==g) {
             // none, or the checkout's own
-        } else if (w==at && back.len && sbreal(os, a, normpath(a, w, back, win))==made) {
-            its = w;
+        } else if (rec==at && back.len && sbreal(os, a, normpath(a, rec, back, win))==made) {
+            its = rec;
         } else if (byname) {
             others = 1;
         } else {
-            keep(w, GUARDP_DIRNOW);  // another worktree's admin dir
+            gitput(a, bg, rec, GUARDP_DIRNOW);  // another worktree's admin dir
             if (bg->sandbox == SANDBOX_LANDLOCK) {
-                keepsubs(w);  // not held with it, but summed (shgitsnap)
+                gitkeepdir(&w, rec, 0, 0, 0);  // not held with it, but summed (shgitsnap)
             }
         }
     }
     if (part) {
-        keep(all, GUARDP_DIRNOW);  // as in gitsubs
+        gitput(a, bg, all, GUARDP_DIRNOW);  // as in gitsubs
     }
     if (others) {
         bg->gitown = push(a, bg->gitown, gitrecordname(os, a, all, basename(making), its));
         bg->gitown = its.len ? push(a, bg->gitown, its) : bg->gitown;
     }
-    if (g != c) {
-        keepgit(g, gitrecords);  // which has submodules of its own
+    if (file) {
+        gitput(a, bg, dotgit, GUARDP_FILE);
     }
-    if (os_stat(os, *a, dotgit).type == STAT_FILE) {
-        keep(dotgit, GUARDP_FILE);
+    if (!bg->githooks.len) {
+        bg->githooks = join(a, c, "hooks");
     }
+    GitRepo own = {};
+    own.git    = g;
+    own.common = c;
+    own.at     = top;
+    own.kept   = 1;
+    gitfound(&w, own);
+    gitwalk(&w);
     b32 writable = 0;
     if (g == c) {
         // A main checkout: its own .git folder, not a file naming one
         // elsewhere, which only matters above the top, out of reach
-        writable = top!=start && os_stat(os, *a, dotgit).type==STAT_DIR &&
-                   sbreal(os, a, dotgit)==g;
+        writable = top!=start && !file;
     } else {
         Str back = gitline(os, a, join(a, g, "gitdir"));
         Str link = back.len ? sbreal(os, a, normpath(a, g, back, win)) : Str{};
         b32 ours = mine.len && sbreal(os, a, mine)==top;
-        writable = ours || (link.len && link==sbreal(os, a, dotgit));
+        writable = ours || (link.len && link==dotgit);
     }
     if (writable) {
         for (iz i = 0; i < bg->gitdirs.len; i++) {
@@ -10127,7 +10464,8 @@ static void sandboxgit(Os *os, Arena *a, SbGuard *bg, Str dir, Str mine, Str mak
 
 // git's control files for the working directory and the write roots,
 // but those in temp, scratch and the state directory: bg's temps,
-// scratch and state (real) as the guard file has them.
+// scratch and state (real) as the guard file has them. Past gitnow are
+// those that the session's last run had, and this list only holds on to.
 static void sandboxgits(Session *s, Arena *a, SbGuard *bg)
 {
     sandboxgit(s->e->os, a, bg, s->cwd, s->wt.path);
@@ -10145,6 +10483,24 @@ static void sandboxgits(Session *s, Arena *a, SbGuard *bg)
         if (!r->read && !temp && !state) {
             sandboxgit(s->e->os, a, bg, r->real, s->wt.path);
         }
+    }
+
+    // Where it can't be told now, a command may have seen to that: what
+    // was held at the last run is held on, but for what is gone
+    Os *os  = s->e->os;
+    b32 odd = 0;
+    for (iz i = 0; i < bg->gitrepos.len; i++) {
+        odd |= bg->gitrepos[i].odd.len > 0;
+    }
+    bg->gitnow = bg->gitkeep.len;
+    for (iz i = 0; odd && i<s->shgitkeep.len && gitroom(bg); i++) {
+        SbGuardPath k   = s->shgitkeep[i];
+        Str         in  = k.kind==GUARDP_DIRNOW ? k.path : parentdir(k.path);
+        iz          had = bg->gitkeep.len;
+        if (os_stat(os, *a, in).type!=STAT_MISSING || gitshut(os, *a, {}, in).len) {
+            gitput(a, bg, k.path, k.kind);
+        }
+        bg->githeld += bg->gitkeep.len > had;
     }
 }
 
@@ -10219,22 +10575,42 @@ static Str sandboxcachedir(Os *os, Arena *a, Str dir, Str statereal, b32 plan)
     return run;
 }
 
-// Whether the file tools' write of a judged path reaches git's control
-// files, which git runs outside any sandbox: asked about every time, as
-// the configuration is (Build and Plan; Bypass asks about nothing).
-static b32 gitcontrol(Session *s, Arena scratch, GuardPath *gp)
+static SbGuard *gitcontrols(Session *s, Arena *a)
+{
+    SbGuard *bg = alloc<SbGuard>(a);
+    bg->g = s->guard;
+    bg->scratchreal = scratchreal(s, a);
+    if (s->e->statedir.len) {
+        bg->statereal = sbreal(s->e, a, s->e->statedir);
+    }
+    bg->asking = 1;
+    sandboxgits(s, a, bg);
+    for (iz i = 0; i < bg->gitasks.len; i++) {
+        bg->gitkeep = push(a, bg->gitkeep, bg->gitasks[i]);
+    }
+    return bg;
+}
+
+// Whether the file tools' write of a judged path reaches git's control files,
+// which git runs outside any sandbox, or puts a repository where git goes
+// into it by itself: asked about every time, as the configuration is
+// (Build and Plan; Bypass asks about nothing). git gets the list of them,
+// in *a, made for the first path of a call.
+static b32 gitcontrol(Session *s, Arena *a, SbGuard **git, GuardPath *gp)
 {
     if (!gp->path.len || cut(gp->path, 0).ok) {
         return 0;
     }
-    SbGuard bg = {};
-    bg.g = s->guard;
-    bg.scratchreal = scratchreal(s, &scratch);
-    if (s->e->statedir.len) {
-        bg.statereal = sbreal(s->e, &scratch, s->e->statedir);
+    *git = *git ? *git : gitcontrols(s, a);
+    SbGuard *bg   = *git;
+    Str      real = guardreal(gp).path;
+    iz       most = 0;  // the git directory that it is in, the innermost
+    for (iz i = 0; i < bg->gitrepos.len; i++) {
+        Str at = bg->gitrepos[i].git;
+        most = at.len>most && within(at, real, HOST_WINDOWS) ? at.len : most;
     }
-    sandboxgits(s, &scratch, &bg);
-    return sbguardgit(&bg, gp->path, gp->real);
+    return (most && startswith(cuthead(real, most), "/modules/")) ||  // a new submodule's
+           sbguardgit(bg, gp->path, gp->real);
 }
 
 // The guard file's sandbox fields (sandbox.cpp) that are the same in
@@ -10278,12 +10654,14 @@ static i32 jobsrunning(Session *);
 
 // git's control files, as they are: a sum of what each holds and
 // whether it may run (never its time: git touches worktrees/NAME/gitdir
-// as it uses that worktree); a folder by its entries, any order. Of
-// another worktree's admin folder (worktrees/NAME), only what git reads
-// as configuration, not its index and refs, which its own git changes.
-static u64 shgitsum(Os *os, Arena scratch, Str path)
+// as it uses that worktree); a folder by its entries, any order; a link
+// by where it leads. Of another worktree's admin folder (worktrees/NAME),
+// only what git reads as configuration, not its index and refs, which its
+// own git changes.
+static u64 shgitsum(Os *os, Arena scratch, SbGuardPath k)
 {
-    u64  h   = 0;
+    Str  path = k.path;
+    u64  h    = 0;
     auto mix = [&](u64 x, Str d) {
         x ^= 0x9e3779b97f4a7c15u;
         for (iz i = 0; i < d.len; i++) {
@@ -10295,6 +10673,12 @@ static u64 shgitsum(Os *os, Arena scratch, Str path)
         Read rd = os_read(os, &t, p, 1<<20);
         return mix((u64)st.size*4 + (u64)st.exec*2 + 1, rd.data);
     };
+    auto link = [&](Arena t, Str p) {
+        return mix(6, HOST_WINDOWS ? os_realpath(os, &t, p) : os_readlink(os, &t, p));
+    };
+    if (k.kind == GUARDP_LINK) {
+        return link(scratch, path) | 1;
+    }
     Stat st = os_stat(os, scratch, path);
     if (st.type == STAT_FILE) {
         h = file(scratch, path, st);
@@ -10308,21 +10692,178 @@ static u64 shgitsum(Os *os, Arena scratch, Str path)
                 Stat f = os_stat(os, scratch, p);
                 h += mix(f.type==STAT_FILE ? file(scratch, p, f) : 3, n);
             }
-            return h;
+            return h | 1;
         }
-        for (Dirent *d = os_list(os, &scratch, path); d; d = d->next) {
+        for (Dirent *d = os_list(os, &scratch, path, LIST_LINKS); d; d = d->next) {
             Arena t = scratch;
             Str   p = join(&t, path, d->name);
-            u64   x = d->isdir ? 5 : file(t, p, os_stat(os, t, p));
+            u64   x = d->isdir ? 5 : d->link ? link(t, p) : file(t, p, os_stat(os, t, p));
             h += mix(x, d->name);
         }
     }
-    return h;
+    return h | 1;
 }
 
-// Linux: what a run's programs might change unseen, as neither backend
-// holds it all (Landlock leaves git's files to the hook, bwrap a missing
-// one), summed now for shgitcheck after the run.
+// Before a run: the repositories that git goes into by itself (gitrepos),
+// as they are, are what was there before it. While a job runs, one that is
+// new may be its doing, and is left for gitleft to find, but for one from
+// a folder that the session has got since.
+static void gitknow(Os *os, Arena *perm, Arena scratch, GitKnown *k, SbGuard *bg, b32 jobs)
+{
+    Map<iz> *at = 0;
+    for (iz i = 0; i < k->all.len; i++) {
+        k->all[i].here = 0;
+        *upsert(&at, k->all[i].git, &scratch) = i + 1;
+    }
+    b32 *newly = alloc<b32>(&scratch, bg->gitfrom.len);
+    for (iz i = 0; i < bg->gitfrom.len; i++) {
+        iz j = 0;
+        for (; j<k->from.len && k->from[j]!=bg->gitfrom[i]; j++) {}
+        newly[i] = !k->on || j==k->from.len;
+    }
+    for (iz i = 0; i < bg->gitrepos.len; i++) {
+        GitRepo *r   = &bg->gitrepos[i];
+        iz      *had = upsert(&at, r->git, (Arena *)0);
+        b32      was = !jobs || newly[r->from];
+        if (!had && !was) {
+            continue;
+        } else if (!had) {
+            GitKnown::One o = {};
+            o.git  = clone(perm, r->git);
+            k->all = push(perm, k->all, o);
+        }
+        GitKnown::One *o = &k->all[had ? *had-1 : k->all.len-1];
+        o->here = 1;
+        if (was) {
+            o->odd   = r->odd.len > 0;
+            o->loose = !r->kept;
+        }
+        if (was && o->loose) {
+            Arena t = scratch;
+            o->arms = hash(r->common.len ? gitarms(os, &t, r, k->ours) : Str{});
+        }
+    }
+    iz n = 0;
+    for (iz i = 0; i < k->all.len; i++) {
+        if (k->all[i].here) {  // else gone
+            k->all[n++] = k->all[i];
+        }
+    }
+    k->all.len = n;
+    for (iz i = 0; i < bg->gitfrom.len; i++) {
+        if (i>=k->from.len || k->from[i]!=bg->gitfrom[i]) {
+            k->from.len = i<k->from.len ? i : k->from.len;
+            k->from     = push(perm, k->from, clone(perm, bg->gitfrom[i]));
+        }
+    }
+    k->from.len = bg->gitfrom.len;
+    if (k->ours != bg->githooks) {
+        k->ours = clone(perm, bg->githooks);
+    }
+    k->sandbox = bg->sandbox;
+    k->on      = 1;
+}
+
+// What programs left since for git to run, outside any sandbox: in a
+// repository that is new where git goes into it by itself, or in one that
+// isn't held. And where it can't be told now which ones there are. Lists
+// of paths, in a, each said once, but with no perm to keep it, k is left
+// as it was.
+struct GitLeft {
+    Str runs;
+    Str odd;
+};
+
+static GitLeft gitleft(Os *os, Arena *perm, Arena *a, GitKnown *k)
+{
+    enum { MOST = 4 };  // repositories named
+    Arena   tmp = *a;
+    SbGuard bg  = {};
+    bg.sandbox = k->sandbox;
+    for (iz i = 0; k->on && i < k->from.len; i++) {
+        sandboxgit(os, &tmp, &bg, k->from[i], {});
+    }
+    Map<iz> *at = 0;
+    for (iz i = 0; i < k->all.len; i++) {
+        *upsert(&at, k->all[i].git, &tmp) = i + 1;
+    }
+    Slice<Str> said[2] = {};
+    for (iz i = 0; i < bg.gitrepos.len; i++) {
+        GitRepo      *r   = &bg.gitrepos[i];
+        iz           *had = upsert(&at, r->git, (Arena *)0);
+        GitKnown::One o   = {};
+        o.loose = 1;  // whatever runs still, it began before this
+        o       = had ? k->all[*had-1] : o;
+        if (r->odd.len && !o.odd) {
+            said[1] = push(&tmp, said[1], r->odd);
+        }
+        o.odd = r->odd.len > 0;
+        if (o.loose && r->common.len) {
+            Str arms = gitarms(os, &tmp, r, k->ours);
+            if (arms.len && hash(arms)!=o.arms) {
+                said[0] = push(&tmp, said[0], arms);
+            }
+            o.arms = hash(arms);
+        }
+        if (perm && had) {
+            k->all[*had-1] = o;
+        } else if (perm) {
+            o.git  = clone(perm, r->git);
+            k->all = push(perm, k->all, o);
+        }
+    }
+    Buf b(&tmp, 1<<10);
+    iz  runs = 0;
+    for (i32 n = 0; n < 2; n++) {
+        for (iz i = 0; i<said[n].len && i<MOST; i++) {
+            print(&b, i ? Str(", ") : Str{});
+            print(&b, said[n][i]);
+        }
+        if (said[n].len > MOST) {
+            print(&b, ", and more in ");
+            print(&b, said[n].len-MOST);
+            print(&b, said[n].len-MOST==1 ? Str(" other") : Str(" others"));
+        }
+        runs = n ? runs : b.len;
+    }
+    // Behind the scratch, then moved down to the front
+    Str s = {allocbytes(a, b.len), b.len};
+    __builtin_memmove(s.data, b.data, (uz)b.len);
+    return {takehead(s, runs), cuthead(s, runs)};
+}
+
+// The same in words, on lines of their own in b: each from beg, who left
+// it, to end, what to do.
+static void gitleftsay(Buf *b, GitLeft left, Str beg, Str end)
+{
+    if (left.runs.len) {
+        print(b, b->len ? Str("\n") : Str{});
+        print(b, beg);
+        print(b, left.runs);
+        print(b, ", which git runs outside any sandbox as it goes into the repository there "
+                 "by itself");
+        print(b, end);
+    }
+    if (left.odd.len) {
+        print(b, b->len ? Str("\n") : Str{});
+        print(b, beg);
+        print(b, left.odd);
+        print(b, " so that it can't be told which repositories git goes into from there by "
+                 "itself, and what it runs in them outside any sandbox");
+        print(b, end);
+    }
+}
+
+// Whether the sandbox holds all of one of git's control files: Landlock
+// leaves them to the hook, bwrap a missing one and links, and Windows'
+// links alone.
+static b32 shgitheld(i32 sandbox, i32 kind)
+{
+    return sandbox==SANDBOX_SEATBELT || (sandbox==SANDBOX_BASECONTAINER && kind!=GUARDP_LINK);
+}
+
+// What a run's programs may not write of git's control files, and sums of
+// what they might change unseen (shgitheld), for shgitcheck after the run.
 static void shgitsnap(Session *s, Arena *a, SbGuard *bg)
 {
     // While a background job runs, a change since the last look may be
@@ -10335,13 +10876,16 @@ static void shgitsnap(Session *s, Arena *a, SbGuard *bg)
     s->shgitsum.len = had;
     for (iz i = 0; i < bg->gitkeep.len; i++) {
         SbGuardPath *k   = &bg->gitkeep[i];
-        u64          now = shgitsum(s->e->os, *a, k->path);
+        u64          now = shgitheld(bg->sandbox, k->kind) ? 0 : shgitsum(s->e->os, *a, *k);
         iz           n   = 0;
-        for (; n<had && s->shgitkeep[(at+n)%had]!=k->path; n++) {}
+        for (; n<had && (s->shgitkeep[(at+n)%had].kind!=k->kind ||
+                         s->shgitkeep[(at+n)%had].path!=k->path); n++) {}
         if (n < had) {
             n = (at+n) % had;
             here[n] = 1;
-            s->shgitsum[n] = jobs ? s->shgitsum[n] : now;
+            if (!jobs && i<bg->gitnow) {
+                s->shgitsum[n] = now;
+            }
             at = n + 1;
             continue;
         }
@@ -10349,8 +10893,9 @@ static void shgitsnap(Session *s, Arena *a, SbGuard *bg)
         // could not be looked through (gitsubs) can't be told: said once
         b32 blind = bg->sandbox==SANDBOX_LANDLOCK && k->kind==GUARDP_DIRNOW &&
                     !endswith(parentdir(k->path), "/worktrees");
-        s->shgitkeep = push(&s->perm, s->shgitkeep, clone(&s->perm, k->path));
-        s->shgitsum  = push(&s->perm, s->shgitsum, blind ? ~now : now);
+        s->shgitkeep = push(&s->perm, s->shgitkeep,
+                            SbGuardPath{clone(&s->perm, k->path), k->kind});
+        s->shgitsum  = push(&s->perm, s->shgitsum, blind ? ~now|1 : now);
     }
     iz n = 0;
     for (iz i = 0; i < s->shgitkeep.len; i++) {
@@ -10361,28 +10906,31 @@ static void shgitsnap(Session *s, Arena *a, SbGuard *bg)
     }
     s->shgitkeep.len = n;
     s->shgitsum.len  = n;
+    gitknow(s->e->os, &s->perm, *a, &s->gitknown, bg, jobs);
 }
 
-// Which of git's control files programs changed since the sums, as git
-// would run them outside any sandbox: a note, or none. Those said are
-// summed again, to be said once.
+// Which of git's control files programs changed since the sums, and what
+// they left for git to find (gitleft), as git would run them outside any
+// sandbox: a note, or none. Those said are summed again, to be said once.
 static Str shgitchanged(Session *s, Arena *a)
 {
+    static Str const tell = ": tell the user, and look at it before running git]";
     Buf b(a, 256);
     iz  n = 0;
     for (iz i = 0; i < s->shgitkeep.len; i++) {
-        u64 now = shgitsum(s->e->os, *a, s->shgitkeep[i]);
+        u64 now = s->shgitsum[i] ? shgitsum(s->e->os, *a, s->shgitkeep[i]) : 0;
         if (now != s->shgitsum[i]) {
             s->shgitsum[i] = now;
             print(&b, n++ ? Str(", ") : Str("[a program changed "));
-            print(&b, s->shgitkeep[i]);
+            print(&b, s->shgitkeep[i].path);
         }
     }
-    if (!n) {
-        return {};
+    if (n) {
+        print(&b, ", which git runs outside any sandbox and this system's cannot hold");
+        print(&b, tell);
     }
-    print(&b, ", which git runs outside any sandbox and this system's cannot hold: "
-              "tell the user, and look at it before running git]");
+    GitLeft left = gitleft(s->e->os, &s->perm, a, &s->gitknown);
+    gitleftsay(&b, left, "[a program left ", tell);
     return finish(&b);
 }
 
@@ -10509,10 +11057,11 @@ static Str shellguardfile(Session *s, Arena *a)
         os_mkdirs(os, t, parentdir(s->planfile));
         os_write(os, t, s->planfile, "");
     }
-    if ((sb==SANDBOX_LANDLOCK || sb==SANDBOX_BWRAP) && bg.mode!=GUARD_BYPASS) {
+    if (sb!=SANDBOX_OFF && bg.mode!=GUARD_BYPASS) {
         shgitsnap(s, &t, &bg);
     } else {
         s->shgitkeep.len = 0;
+        s->gitknown.on   = 0;
     }
     s->shbox     = sb;
     s->shboxmode = bg.mode;
@@ -21355,6 +21904,7 @@ static b32 cmdcall(Session *s, Arena scratch, CmdTool *ct)
     // bit in cmdok, and the call runs again (resolve), asking about the
     // next path not covered, under the next request id, ID/ask.2 and on.
     Slice<Str> writes = {};
+    SbGuard   *git    = 0;
     for (iz i = 0; i < m.paths.len; i++) {
         GuardPath *g      = &gps[i];
         b32        read   = !m.paths[i].write;
@@ -21368,7 +21918,7 @@ static b32 cmdcall(Session *s, Arena scratch, CmdTool *ct)
             Str real = cfgreal(s, &scratch, held[k]);
             config |= !cfggranted(s, scratch, real);
         }
-        config |= !read && gitcontrol(s, scratch, g);
+        config |= !read && gitcontrol(s, &scratch, &git, g);
         if (!read) {
             writes = push(&scratch, writes, g->path);
             for (iz k = 0; k < held.len; k++) {

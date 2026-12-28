@@ -551,6 +551,7 @@ sc_sandbox_proc = sc_say
 sc_sandbox_systemd = sc_say
 sc_sandbox_landlock = sc_say
 sc_sandbox_submodules = sc_sandbox_landlock_submodules = sc_say
+sc_sandbox_repos = sc_sandbox_landlock_repos = sc_sandbox_submodules_many = sc_say
 sc_sandbox_nostart = sc_say
 sc_sandbox_stop = sc_say
 sc_shell_builtin_gone = sc_say

@@ -553,14 +553,30 @@ directory (but the session's work folder), and but in
 Bypass never Prospero's configuration files (unless granted), git's
 control files (`config`, `config.worktree`, `commondir`, even before
 it exists, `hooks/`, `info/`, the same in the git folder of each
-submodule there is, a submodule's own too, other worktrees' admin
+submodule there is, a submodule's own too, and of each repository that
+the project's index names, other worktrees' admin
 folders, a linked worktree's `.git` file), nor other sessions'
 worktrees and scratch; renaming a folder that holds one is refused too.
+Where one of these is a link, what it leads to is held, and on macOS
+the link.
 So `git submodule update` fails for a submodule that is already there,
 as it writes the submodule's `config` even when nothing changes; `git
 submodule foreach 'git fetch && git checkout $sha1'` does its work
-without. Past 500 submodules all of `.git/modules` is refused, and with
-it commits in them. They read anything
+without. In a submodule with a `.git` folder of its own, `git config`
+and `git remote add` fail, and it can't be moved or deleted. Any other
+repository in the workspace, such as a clone in a folder of them, is
+open to programs, as `git init` and `git clone` need. Past about 500
+submodules all of `.git/modules` is refused, and with it commits in
+them; past 100 other repositories that the index names, the rest are
+only watched, as follows.
+
+git goes into the repositories that the index names by itself, for a
+`git status` too, and runs what their `config` and `hooks/` say. A
+program can still make a new one there, lead a submodule's `.git` file
+to one, or make the git folder of a submodule that isn't cloned yet:
+where one would run a program that it did not before, the command's
+result tells the agent to tell you. Look at what it names before
+running git: nothing stops git from running it. They read anything
 but denied paths, the state directory (but the session's own records,
 plan files and memory) and `file:` secrets' files. Prospero's sockets,
 and ssh to this computer (macOS, though not by its IPv4 address written
@@ -750,10 +766,11 @@ what it said (without a sandbox too). What git keeps of the worktree
 (`.git/worktrees/NAME`) is looked at once it is made: a `config.worktree`
 that a hook gave it is taken back, with a note, and one that leads to
 another repository is not used. Where Linux cannot hold git's control
-files (Landlock, and bubblewrap those that aren't there yet), a change
-to them is reported, as for commands. Files that the user denied the
-session are left out of the Changes pane, and a repository in a folder
-denied is an error there.
+files (Landlock, and bubblewrap links and those that aren't there yet),
+a change to them is reported, as for commands, and so is a repository
+that a hook or filter left for git to run programs from. Files that the
+user denied the session are left out of the Changes pane, and a
+repository in a folder denied is an error there.
 
 Where such a git runs sandboxed, what says where it works must be true.
 A `.git` file must name a repository that has it on record, else
@@ -836,7 +853,8 @@ buses on abstract sockets stay reachable. If bwrap then fails to start,
 the command does not run, and Prospero checks again. It costs about 15
 ms a run. Without a working bubblewrap, Landlock applies in place,
 holding less: denies, holes and git's control files inside writable
-folders are not held (a change to git's is reported), sockets stay
+folders are not held (a change to git's is reported, those of the
+repositories that the index names too), sockets stay
 reachable by path, Prospero's own among them and WSL's interop (a
 program that speaks its protocol can still start a Windows program), the
 names inside hidden folders show, files made during a run right beside
@@ -859,7 +877,8 @@ Programs reach the internet, the local network and
 loopback, so a local sshd, with the user's keys readable, is a way
 out, as on Linux. Windows sets its own TMP, TEMP and LOCALAPPDATA in a
 container; the run's are put back, and the caches' variables set. While a command runs the folders
-above git's control files in the workspace (`.git`, `.git/modules/M`)
+above git's control files in the workspace (`.git`, `.git/modules/M`,
+a submodule with a `.git` folder of its own)
 are held open and cannot be renamed, by the user either. MSYS2 and
 Cygwin programs fail to start in it, refused the folder their runtime
 makes under `\BaseNamedObjects` (a fatal `NtCreateDirectoryObject`
